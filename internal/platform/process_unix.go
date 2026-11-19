@@ -1,0 +1,20 @@
+//go:build darwin || linux
+
+package platform
+
+import (
+	"os/exec"
+	"syscall"
+)
+
+func startOwned(cmd *exec.Cmd) (func(), error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	pid := cmd.Process.Pid
+	return func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }, nil
+}
+
+func hide(*exec.Cmd)       {}
+func Detach(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }

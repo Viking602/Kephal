@@ -1,0 +1,44 @@
+# akivli
+
+用 Go 和 MyGo 构建的本地多 Agent 开发工作台。桌面界面通过本地 IPC 连接 daemon。关闭窗口后，daemon 继续运行会话、验证和终端。
+
+## 启动
+
+Windows 便携包解压后可运行 `akivli.exe`。从源码构建需要 Go 1.27.4 和 Git。
+
+```powershell
+go build -o bin/akivli.exe ./cmd/akivli
+.\bin\akivli.exe
+```
+
+在 Windows 上运行 `scripts\package-windows.ps1` 可重新生成便携包，其中包含终端库和依赖许可。
+
+在 macOS 或 Linux 上可用 `go run ./cmd/akivli gui`。终端使用 MyGo 的 Ghostty VT 库，源码构建首次使用时由 MyGo 按固定哈希下载。浏览器验证使用已安装的 Chrome 或 Chromium。
+
+1. 在设置中确认运行时能被检测到，再导入一个已有提交的 Git 目录。
+2. 创建会话并发送任务。会话会生成独立分支和 worktree。在「工作区」可打开文件、比较变更、查看协作任务和浏览器证据。
+3. 在下方运行验证命令或打开终端。验证记录保留退出码、输出和对应代码快照。日常关闭窗口会保留后台，显式停止后台可在设置中操作。
+
+## 协作与审查
+
+在来源会话的「协作」面板选择另一个项目的目标会话。任务使用目标会话的运行时和基线创建独立执行会话。需求、可选契约文本及验证命令随任务保存。验证通过后，结果写入来源会话。勾选「验证通过后继续来源会话」可同时排入一轮后续消息。
+
+Codex 任务可选 Claude 审查，也可从当前 Codex 会话发起独立审查任务。Claude 读取冻结的 patch、需求、契约及测试证据，返回结构化结论。要求修改时最多排入三轮修正，每轮重新冻结并验证。点击「接收交付」时会再次比对工作树快照。
+
+浏览器验证接受本地 HTTP(S) 地址、CSS 选择器和预期文本，可选启动开发服务、填值和点击。Chrome 使用独立配置目录。检查记录保留页面、Target、断言、截图和诊断日志。
+
+## 运行时与数据目录
+
+- Windows 默认数据目录为 `%APPDATA%\akivli`。macOS 使用 `~/Library/Application Support/akivli`，Linux 使用 `$XDG_CONFIG_HOME/akivli` 或 `~/.config/akivli`。
+- 可通过 `AKIVLI_DATA_DIR` 或 `--data-dir` 切换数据库、worktree 和工件目录。
+- `AKIVLI_CODEX`、`AKIVLI_CLAUDE`、`AKIVLI_AGY`、`AKIVLI_CHROME` 可指定可执行文件路径。Windows 使用实际的 `.exe`。运行时沿用 CLI 自身的认证方式，模型可在新建会话时指定。
+- `akivli doctor` 检查 CLI 和本地后台。支持 `gui`、`daemon`、`mcp`、`doctor`、`ctl` 入口。`mcp` 由 Codex 运行时拉起，访问范围绑定到活跃回合和已关联的协作任务。
+
+```powershell
+.\bin\akivli.exe doctor
+.\bin\akivli.exe ctl snapshot
+go test ./...
+go vet ./...
+```
+
+见 [验收记录](docs/acceptance.md)。

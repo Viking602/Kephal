@@ -1,0 +1,5 @@
+/bin/
+/dist/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

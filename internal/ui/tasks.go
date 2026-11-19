@@ -1,0 +1,369 @@
+package ui
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"akivli/internal/app"
+	"akivli/internal/domain"
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/choice"
+	"github.com/lobehub/lobe-mygo/pkg/display"
+	"github.com/lobehub/lobe-mygo/pkg/feedback"
+	"github.com/lobehub/lobe-mygo/pkg/field"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+)
+
+type handoffView struct {
+	open                            bool
+	source, target                  string
+	title, request, contract, check string
+	wake                            bool
+	review                          bool
+	reviewerModel                   string
+}
+
+func (s *desktop) targets(from domain.Thread) ([]string, map[string]string) {
+	var choices []string
+	ids := make(map[string]string)
+	for _, t := range s.snapshot.Threads {
+		if t.ProjectID == from.ProjectID || t.TaskID != "" {
+			continue
+		}
+		label := s.projectFor(t.ProjectID).Name + " / " + t.Title + " · " + t.ID[:min(6, len(t.ID))]
+		choices = append(choices, label)
+		ids[label] = t.ID
+	}
+	if from.ID != "" && from.Runtime == "codex" && s.probes["claude"].Available {
+		label := s.tr("This session with Claude review")
+		choices = append(choices, label)
+		ids[label] = from.ID
+	}
+	sort.Strings(choices)
+	return choices, ids
+}
+
+func taskTagColor(state domain.TaskState) display.TagColor {
+	switch state {
+	case domain.TaskAccepted:
+		return display.TagSuccess
+	case domain.TaskReady:
+		return display.TagInfo
+	case domain.TaskImplementing, domain.TaskVerifying, domain.TaskReviewing:
+		return display.TagProcessing
+	case domain.TaskBlocked, domain.TaskReconcile:
+		return display.TagWarning
+	case domain.TaskCancelled:
+		return display.TagGray
+	default:
+		return display.TagGray
+	}
+}
+
+func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
+	targets, _ := s.targets(thread)
+	ui.Row(c).Padding(8, 12).Gap(8).AlignItems(ui.Center).Shrink(0).
+		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+		ui.Text(c, fmt.Sprintf("%s · %d", s.tr("Handoffs"), len(s.snapshot.Tasks))).
+			FontSize(12).FontWeight(540).TextColor(p.TextMuted).Grow(1)
+		lobeBtn(c, p, "open-handoff", s.tr("Delegate task"), btnOpts{
+			Variant:  action.Primary,
+			Size:     ltheme.Small,
+			Icon:     lucide.GitPullRequest(),
+			Disabled: len(targets) == 0 || thread.TaskID != "" || !s.connected,
+		}).OnClick(func() {
+			s.handoff = handoffView{open: true, source: thread.ID, target: targets[0]}
+		})
+	})
+
+	ui.Scroll(c).Grow(1).MinHeight(0).Padding(10, 12).Children(func() {
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			if len(s.snapshot.Tasks) == 0 {
+				desc := s.tr("No handoffs yet.")
+				if len(targets) == 0 {
+					desc = s.tr("Create a session in another project to hand off work.")
+				}
+				display.Empty(c, display.EmptyProps{
+					Icon:        lucide.GitPullRequest(),
+					Title:       s.tr("Handoffs"),
+					Description: desc,
+				})
+				return
+			}
+			for _, item := range s.snapshot.Tasks {
+				task := item
+				ui.Column(c.Key(task.ID)).Padding(12).Radius(10).Gap(8).
+					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, task.Title).FontSize(13.5).FontWeight(620).TextColor(p.Text).Grow(1).MinWidth(0)
+						display.Tag(c, s.taskStatus(task.State), display.TagProps{
+							Color: taskTagColor(task.State),
+							Size:  ltheme.Small,
+							Round: true,
+						})
+					})
+
+					if task.ReviewerThreadID != "" {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							runtimeLogo(c, "claude", 13)
+							ui.Text(c, fmt.Sprintf("Claude · %s %d", s.tr("Attempt"), task.Attempt)).
+								FontSize(11.5).TextColor(p.TextMuted)
+						})
+					}
+
+					if task.Detail != "" {
+						ui.Text(c, task.Detail).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).Selectable()
+					}
+
+					if task.ContractDigest != "" || task.EvidenceID != "" {
+						ui.Row(c).Wrap().Gap(6).Children(func() {
+							if task.ContractDigest != "" {
+								ui.Text(c, s.tr("Contract revision 1")+" · "+task.ContractDigest[:min(8, len(task.ContractDigest))]).
+									Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface)
+							}
+							if task.EvidenceID != "" {
+								ui.Text(c, s.tr("Evidence")+" "+task.EvidenceID[:min(12, len(task.EvidenceID))]).
+									Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface).Selectable()
+							}
+						})
+					}
+
+					ui.Row(c).Wrap().Gap(6).Children(func() {
+						if worker, ok := s.thread(task.WorkerThreadID); ok && worker.ID != thread.ID {
+							lobeBtn(c, p, "worker-"+task.ID, s.tr("Open worker"), btnOpts{
+								Variant: action.Default,
+								Size:    ltheme.Small,
+							}).OnClick(func() { s.selectThread(worker) })
+						}
+						if task.State == domain.TaskReady {
+							lobeBtn(c, p, "accept-"+task.ID, s.tr("Accept handoff"), btnOpts{
+								Variant: action.Primary,
+								Size:    ltheme.Small,
+								Icon:    lucide.Check(),
+							}).OnClick(func() {
+								s.call("task.accept", app.TaskParams{ID: task.ID}, nil, nil)
+							})
+						}
+						if task.ReviewID != "" {
+							lobeBtn(c, p, "review-"+task.ID, s.tr("View review"), btnOpts{
+								Variant: action.Default,
+								Size:    ltheme.Small,
+							}).OnClick(func() { s.openReview(task.ReviewID) })
+						}
+					})
+				})
+			}
+		})
+	})
+}
+
+func (s *desktop) thread(id string) (domain.Thread, bool) {
+	for _, t := range s.snapshot.Threads {
+		if t.ID == id {
+			return t, true
+		}
+	}
+	return domain.Thread{}, false
+}
+
+func (s *desktop) handoffDialog(c *ui.Context, p palette) {
+	h := &s.handoff
+	feedback.Modal(c.Key("handoff-modal"), &h.open, feedback.ModalProps{
+		Title:    s.tr("Delegate task"),
+		Width:    520,
+		NoFooter: true,
+	}, func() {
+		source, _ := s.thread(h.source)
+		choices, ids := s.targets(source)
+		selected, _ := s.thread(ids[h.target])
+		useReview := selected.ID == source.ID || h.review
+		canReview := selected.Runtime == "codex" && s.probes["claude"].Available
+
+		opts := make([]field.SelectOption, 0, len(choices))
+		for _, ch := range choices {
+			icon := lucide.GitBranch()
+			if th, ok := s.thread(ids[ch]); ok {
+				icon = aiBrandSVG(th.Runtime, false)
+			}
+			opts = append(opts, field.SelectOption{Value: ch, Label: ch, Icon: icon})
+		}
+
+		ui.Column(c).Gap(12).Children(func() {
+			ui.Column(c).Gap(5).Children(func() {
+				fieldLabel(c, p, s.tr("Target session"))
+				field.Select(c.Key("handoff-target"), &h.target, field.SelectProps{
+					Options:     opts,
+					Placeholder: s.tr("Target session"),
+				}).Label(s.tr("Target session"))
+			})
+			ui.Column(c).Gap(5).Children(func() {
+				fieldLabel(c, p, s.tr("Task title"))
+				field.Input(c.Key("handoff-title"), &h.title, field.InputProps{
+					Placeholder: s.tr("Task title"),
+				}).Label(s.tr("Task title"))
+			})
+			ui.Column(c).Gap(5).Children(func() {
+				fieldLabel(c, p, s.tr("Requirements and acceptance criteria"))
+				field.TextArea(c.Key("handoff-request"), &h.request, field.TextAreaProps{
+					Placeholder: s.tr("Requirements and acceptance criteria"),
+					MinRows:     3,
+					MaxRows:     6,
+				}).Label(s.tr("Requirements and acceptance criteria"))
+			})
+			ui.Column(c).Gap(5).Children(func() {
+				fieldLabel(c, p, s.tr("Contract (optional)"))
+				field.TextArea(c.Key("handoff-contract"), &h.contract, field.TextAreaProps{
+					Placeholder: s.tr("Contract (optional)"),
+					MinRows:     2,
+					MaxRows:     5,
+				}).Label(s.tr("Contract (optional)"))
+			})
+			ui.Column(c).Gap(5).Children(func() {
+				fieldLabel(c, p, s.tr("Verification command"))
+				field.Input(c.Key("handoff-check"), &h.check, field.InputProps{
+					Placeholder: "go test ./...",
+					Prefix:      lucide.Terminal(),
+				}).Label(s.tr("Verification command")).Font("monospace")
+			})
+
+			if canReview {
+				if selected.ID != source.ID {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						choice.Checkbox(c.Key("handoff-review"), &h.review, s.tr("Require Claude review"), choice.CheckboxProps{})
+						runtimeLogo(c, "claude", 14)
+					})
+				}
+				if useReview {
+					ui.Column(c).Gap(5).Children(func() {
+						fieldLabel(c, p, s.tr("Claude model (optional)"))
+						field.Input(c.Key("reviewer-model"), &h.reviewerModel, field.InputProps{
+							Placeholder: s.tr("Claude model (optional)"),
+						}).Label(s.tr("Claude model (optional)"))
+					})
+				}
+			}
+
+			choice.Checkbox(c.Key("handoff-wake"), &h.wake, s.tr("Continue source session after verification"), choice.CheckboxProps{})
+
+			ui.Row(c).Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
+				lobeBtn(c, p, "handoff-cancel", s.tr("Cancel"), btnOpts{Variant: action.Default}).
+					OnClick(func() { h.open = false })
+				lobeBtn(c, p, "handoff-send", s.tr("Delegate task"), btnOpts{
+					Variant:  action.Primary,
+					Icon:     lucide.GitPullRequest(),
+					Disabled: ids[h.target] == "" || strings.TrimSpace(h.title) == "" || strings.TrimSpace(h.request) == "" || strings.TrimSpace(h.check) == "",
+				}).OnClick(func() {
+					req := app.DelegateParams{
+						SourceThreadID: h.source, TargetThreadID: ids[h.target], Title: h.title,
+						Request: h.request, Contract: h.contract, Check: h.check, WakeSource: h.wake,
+						Review: canReview && useReview, ReviewerModel: h.reviewerModel,
+					}
+					h.open = false
+					s.call("task.delegate", req, nil, func(err error) {
+						if err != nil {
+							h.open = true
+						}
+					})
+				})
+			})
+		})
+	})
+}
+
+var taskLabels = map[domain.TaskState]string{
+	domain.TaskQueued: "Queued", domain.TaskImplementing: "Implementing", domain.TaskVerifying: "Verifying",
+	domain.TaskReady: "Ready for acceptance", domain.TaskAccepted: "Accepted", domain.TaskBlocked: "Blocked",
+	domain.TaskCancelled: "Cancelled", domain.TaskReconcile: "Needs reconciliation",
+	domain.TaskReviewing: "In review",
+}
+
+func (s *desktop) openReview(id string) {
+	if s.ctx == nil {
+		return
+	}
+	go func() {
+		var review domain.Review
+		err := s.client.Call(s.ctx, "review.get", "", app.TaskParams{ID: id}, &review)
+		s.post(func() {
+			if err != nil {
+				s.notice = err.Error()
+				return
+			}
+			s.review, s.reviewOpen = review, true
+		})
+	}()
+}
+
+func (s *desktop) reviewDialog(c *ui.Context, p palette) {
+	feedback.Modal(c.Key("review-modal"), &s.reviewOpen, feedback.ModalProps{
+		Title:    s.tr("Claude review"),
+		Width:    540,
+		NoFooter: true,
+	}, func() {
+		review := s.review
+		verdictColor := display.TagGray
+		switch review.Verdict.Decision {
+		case "accepted":
+			verdictColor = display.TagSuccess
+		case "revision_requested":
+			verdictColor = display.TagWarning
+		case "blocked":
+			verdictColor = display.TagError
+		}
+		ui.Column(c).Gap(12).Children(func() {
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				runtimeLogo(c, "claude", 20)
+				display.Tag(c, s.tr(review.Verdict.Decision), display.TagProps{
+					Color: verdictColor,
+					Size:  ltheme.Middle,
+					Round: true,
+				})
+				ui.Spacer(c)
+				if review.SnapshotID != "" {
+					ui.Text(c, s.tr("Snapshot")+" "+review.SnapshotID[:min(12, len(review.SnapshotID))]).
+						Font("monospace").FontSize(11).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface).Selectable()
+				}
+			})
+			if review.Stale {
+				feedback.Alert(c, s.tr("This review is stale."), feedback.AlertProps{
+					Type:    feedback.Warning,
+					Variant: feedback.Soft,
+				})
+			}
+			ui.Scroll(c).MaxHeight(340).FillWidth().Children(func() {
+				ui.Column(c).Gap(8).FillWidth().Children(func() {
+					if len(review.Verdict.Findings) == 0 {
+						display.Empty(c, display.EmptyProps{
+							Icon:  lucide.CircleCheck(),
+							Title: s.tr("No findings reported."),
+						})
+					}
+					for i, finding := range review.Verdict.Findings {
+						ui.Column(c.Key(fmt.Sprintf("finding-%d", i))).Padding(10, 12).Gap(4).Radius(8).
+							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+							if finding.File != "" {
+								ui.Text(c, fmt.Sprintf("%s:%d", finding.File, finding.Line)).
+									Font("monospace").FontSize(12).FontWeight(600).TextColor(p.Accent).Selectable()
+							}
+							ui.Text(c, finding.Issue).FontSize(13).LineHeight(1.5).TextColor(p.Text).Selectable()
+						})
+					}
+				})
+			})
+			ui.Row(c).Justify(ui.End).Children(func() {
+				lobeBtn(c, p, "close-review", s.tr("Done"), btnOpts{Variant: action.Primary}).
+					OnClick(func() { s.reviewOpen = false })
+			})
+		})
+	})
+}
+
+func (s *desktop) taskStatus(state domain.TaskState) string {
+	if label := taskLabels[state]; label != "" {
+		return s.tr(label)
+	}
+	return string(state)
+}

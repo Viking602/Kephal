@@ -1,0 +1,243 @@
+package ui
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"akivli/internal/app"
+	"akivli/internal/domain"
+	"akivli/internal/ipc"
+	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/feedback"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+)
+
+type terminalConn struct {
+	client ipc.Client
+	ctx    context.Context
+	cancel context.CancelFunc
+	params app.TerminalParams
+	ready  chan struct{}
+	term   *terminal.Terminal
+	after  int64
+	data   []byte
+	ended  bool
+	report func(error)
+}
+
+func (c *terminalConn) Read(b []byte) (int, error) {
+	select {
+	case <-c.ready:
+	case <-c.ctx.Done():
+		return 0, io.EOF
+	}
+	for len(c.data) == 0 {
+		if c.ended {
+			return 0, io.EOF
+		}
+		p := c.params
+		p.After = c.after
+		var f app.TerminalFrame
+		if err := c.client.Call(c.ctx, "terminal.frame", "", p, &f); err != nil {
+			if c.ctx.Err() == nil {
+				c.report(err)
+			}
+			return 0, io.EOF
+		}
+		if f.Cols > 0 && f.Rows > 0 {
+			cols, rows := c.term.Size()
+			if cols != f.Cols || rows != f.Rows {
+				c.term.Resize(f.Cols, f.Rows)
+			}
+		}
+		c.after, c.data, c.ended = f.Sequence, f.Data, f.Ended
+		if len(c.data) == 0 && !c.ended {
+			select {
+			case <-c.ctx.Done():
+				return 0, io.EOF
+			case <-time.After(85 * time.Millisecond):
+			}
+		}
+	}
+	n := copy(b, c.data)
+	c.data = c.data[n:]
+	return n, nil
+}
+
+func (c *terminalConn) Write(b []byte) (int, error) {
+	p := c.params
+	p.Input = b
+	if err := c.client.Call(c.ctx, "terminal.input", "", p, nil); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func (c *terminalConn) Resize(cols, rows int) error {
+	p := c.params
+	p.Cols, p.Rows = max(cols, 10), max(rows, 3)
+	return c.client.Call(c.ctx, "terminal.resize", "", p, nil)
+}
+
+func (c *terminalConn) Close() error {
+	c.cancel()
+	return nil
+}
+
+func (s *desktop) openTerminal(id string) {
+	pv := s.panel(id)
+	if pv.terminalBusy || pv.terminal != nil || s.ctx == nil {
+		return
+	}
+	pv.terminalBusy = true
+	pv.terminalIssue = ""
+	preset := s.prefs.Theme
+	go func() {
+		params := app.TerminalParams{ThreadID: id, Attachment: domain.ID()}
+		err := s.client.Call(s.ctx, "terminal.attach", "", params, nil)
+		var term *terminal.Terminal
+		if err == nil {
+			ctx, cancel := context.WithCancel(s.ctx)
+			conn := &terminalConn{client: s.client, ctx: ctx, cancel: cancel, params: params, ready: make(chan struct{}),
+				report: func(err error) { s.post(func() { pv.terminalIssue = err.Error() }) }}
+			lt, dt := terminalThemes(preset, ui.Preferences{})
+			term, err = terminal.New(terminal.Options{
+				Conn: conn, ResizeByConn: true, Scrollback: 1 << 20, NoClipboardWrite: true, ImageLimit: 1,
+				Theme: lt, DarkTheme: dt,
+			})
+			if err != nil {
+				cancel()
+			} else {
+				conn.term = term
+				close(conn.ready)
+			}
+		}
+		s.post(func() {
+			pv.terminalBusy = false
+			if err != nil {
+				pv.terminalIssue = err.Error()
+				return
+			}
+			pv.terminal, pv.attachment, pv.terminalThemeKey = term, params.Attachment, preset
+		})
+	}()
+}
+
+func (s *desktop) stopTerminal(id string, pv *panelView) {
+	attachment := pv.attachment
+	s.call("terminal.stop", app.TerminalParams{ThreadID: id, Attachment: attachment}, nil, func(err error) {
+		if err == nil && pv.attachment == attachment && pv.terminal != nil {
+			_ = pv.terminal.Close()
+			pv.terminal, pv.attachment, pv.terminalIssue, pv.terminalThemeKey = nil, "", "", ""
+		}
+	})
+}
+
+func (s *desktop) tryAttachTerminal(id string) {
+	pv := s.panel(id)
+	if pv.terminal != nil || pv.terminalBusy || s.ctx == nil {
+		return
+	}
+	go func() {
+		var exists bool
+		err := s.client.Call(s.ctx, "terminal.status", "", app.TerminalParams{ThreadID: id}, &exists)
+		if err == nil && exists {
+			s.post(func() { s.openTerminal(id) })
+		}
+	}()
+}
+
+func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool) {
+	pv := s.panel(t.ID)
+	container := ui.Column(c.Key("bottom-"+t.ID)).FillWidth().MinHeight(0).
+		Background(p.Sidebar).BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder)
+	if !compact {
+		container.Fill()
+	}
+
+	container.Children(func() {
+		// T3 Code Terminal Drawer Header Bar
+		ui.Row(c).Height(38).Padding(0, 12).Gap(8).AlignItems(ui.Center).Shrink(0).
+			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).Children(func() {
+			seg := action.Segmented(c.Key("bottom-tabs"), &s.prefs.BottomTab, []string{
+				s.tr("Verification"),
+				s.tr("Terminal"),
+			}, action.SegmentedProps{Size: ltheme.Small})
+			if seg.Changed() && s.prefs.BottomTab == 1 {
+				s.tryAttachTerminal(t.ID)
+			}
+
+			if s.prefs.BottomTab == 1 && pv.terminal != nil {
+				feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeSuccess, Text: s.tr("Attached")}, nil).FontSize(11).AlignSelf(ui.Center)
+			}
+
+			if t.Branch != "" {
+				ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle)
+					ui.Text(c, t.Branch).Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(160)
+				})
+			}
+
+			ui.Spacer(c)
+
+			if s.prefs.BottomTab == 1 && pv.terminal != nil {
+				lobeBtn(c, p, "terminal-stop", s.tr("Stop terminal"), btnOpts{
+					Variant: action.Default,
+					Size:    ltheme.Small,
+					Icon:    lucide.Square(),
+					Danger:  true,
+				}).OnClick(func() { s.stopTerminal(t.ID, pv) })
+			}
+			if !compact {
+				toolbarIconBtn(c, p, "toggle-checks", s.tr("Hide"), "mod+j", lucide.X(), false, false).
+					OnClick(func() { s.prefs.ShowChecks = false })
+			}
+		})
+
+		if s.prefs.BottomTab == 0 {
+			s.checkBar(c, p, t)
+			return
+		}
+
+		if pv.terminalIssue != "" {
+			ui.Column(c).Padding(8, 12, 0, 12).Shrink(0).Children(func() {
+				feedback.Alert(c, pv.terminalIssue, feedback.AlertProps{
+					Type:       feedback.Warning,
+					Variant:    feedback.Soft,
+					Selectable: true,
+				})
+			})
+		}
+
+		if pv.terminal == nil {
+			ui.Column(c).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
+				ui.Icon(c, lucide.Terminal()).FontSize(22).TextColor(p.TextSubtle)
+				ui.Text(c, s.tr("Session terminal runs inside this worktree and persists in the daemon.")).
+					FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
+				lobeBtn(c, p, "terminal-open", s.tr("Open terminal"), btnOpts{
+					Variant:  action.Primary,
+					Size:     ltheme.Small,
+					Icon:     lucide.Terminal(),
+					Loading:  pv.terminalBusy,
+					Disabled: !s.connected,
+				}).OnClick(func() { s.openTerminal(t.ID) })
+			})
+		} else {
+			if pv.terminalThemeKey != s.prefs.Theme {
+				lt, dt := terminalThemes(s.prefs.Theme, c.Preferences())
+				pv.terminal.SetTheme(lt, dt)
+				pv.terminalThemeKey = s.prefs.Theme
+			}
+			view := terminal.View(c.Key("terminal-view"), pv.terminal).FillWidth()
+			if compact {
+				view.Height(180)
+			} else {
+				view.Grow(1).MinHeight(0)
+			}
+		}
+	})
+}
