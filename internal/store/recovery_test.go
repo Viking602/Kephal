@@ -75,17 +75,12 @@ func TestRecoveryQuarantinesDispatchAndDeduplicatesCommands(t *testing.T) {
 	}
 	r, err := db.Run(first.ID)
 	must(t, err)
-	if r.State != domain.NeedsReconcile {
-		t.Fatalf("uncertain work entered state %s", r.State)
-	}
-	if _, _, err = db.Claim(ctx); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("queue started despite unconfirmed work: %v", err)
+	if r.State != domain.Interrupted {
+		t.Fatalf("abandoned work entered state %s, want interrupted", r.State)
 	}
 	if err := db.Finish(ctx, run, domain.Completed, "test", "", nil, Followup{}); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("late result changed recovered run: %v", err)
 	}
-	_, err = db.Command(ctx, "ack", "hash", func(c *Command) (any, error) { return c.Reconcile(first.ID) })
-	must(t, err)
 	next, _, err := db.Claim(ctx)
 	must(t, err)
 	if next.ID != second.ID || next.Epoch <= run.Epoch || next.InstanceID == run.InstanceID {
@@ -97,6 +92,45 @@ func TestRecoveryQuarantinesDispatchAndDeduplicatesCommands(t *testing.T) {
 		if event.Seq <= before.CutoffSeq || (i > 0 && event.Seq <= events[i-1].Seq) {
 			t.Fatalf("events out of order: %+v", events)
 		}
+	}
+}
+
+func TestRecoveryUnblocksLegacyNeedsReconcileRuns(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := Open(ctx, dir)
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	thread := domain.Thread{ID: "thread-legacy", ProjectID: "project", Worktree: "worktree-legacy"}
+	_, err = db.Command(ctx, "project", "hash", func(c *Command) (any, error) {
+		return c.Import(domain.Project{ID: thread.ProjectID, Path: "project-path"}, "project-path")
+	})
+	must(t, err)
+	_, err = db.Command(ctx, "thread", "hash", func(c *Command) (any, error) { return c.CreateThread(thread) })
+	must(t, err)
+	_, err = db.Command(ctx, "first", "hash", func(c *Command) (any, error) {
+		return c.Enqueue(thread.ID, "first", "agent", true)
+	})
+	must(t, err)
+	run, _, err := db.Claim(ctx)
+	must(t, err)
+	must(t, db.Finish(ctx, run, domain.NeedsReconcile, "host", "legacy unknown", nil, Followup{}))
+	leased, err := db.IsLeased(thread.Worktree)
+	must(t, err)
+	if !leased {
+		t.Fatal("expected legacy needs_reconcile run to hold lease prior to recovery")
+	}
+
+	must(t, db.Recover(ctx))
+	recovered, err := db.Run(run.ID)
+	must(t, err)
+	if recovered.State != domain.Interrupted {
+		t.Fatalf("legacy needs_reconcile state=%s, want interrupted", recovered.State)
+	}
+	leased, err = db.IsLeased(thread.Worktree)
+	must(t, err)
+	if leased {
+		t.Fatal("expected recovery to release legacy needs_reconcile lease")
 	}
 }
 

@@ -303,42 +303,42 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 	} else {
 		p = palette{
 			Dark:               false,
-			Canvas:             ui.Hex("#ffffff"),
-			Toolbar:            ui.Hex("#fcfcfd"),
-			ToolbarBorder:      ui.Hex("#e9e9ef"),
-			Sidebar:            ui.Hex("#f5f5f8"),
-			SidebarBorder:      ui.Hex("#e6e6ed"),
-			SidebarControl:     ui.Hex("#ececf1"),
-			SidebarRowHover:    ui.Hex("#ebebf1"),
-			SidebarRowSelected: ui.Hex("#e2e4ec"),
-			Surface:            ui.Hex("#f5f5f8"),
+			Canvas:             ui.Hex("#f9fafc"),
+			Toolbar:            ui.Hex("#f9fafc"),
+			ToolbarBorder:      ui.Hex("#e8ecf3"),
+			Sidebar:            ui.Hex("#edf1f7"),
+			SidebarBorder:      ui.Hex("#e0e5ef"),
+			SidebarControl:     ui.Hex("#e5eaf2"),
+			SidebarRowHover:    ui.Hex("#e3e9f2"),
+			SidebarRowSelected: ui.Hex("#dbe3ef"),
+			Surface:            ui.Hex("#f0f3f8"),
 			SurfaceRaised:      ui.Hex("#ffffff"),
-			SurfaceHover:       ui.Hex("#ededf2"),
-			SurfacePressed:     ui.Hex("#e2e2ea"),
-			Border:             ui.Hex("#e2e2ea"),
-			BorderSubtle:       ui.Hex("#ececf2"),
-			BorderStrong:       ui.Hex("#ceced9"),
-			Text:               ui.Hex("#111116"),
-			TextMuted:          ui.Hex("#646474"),
-			TextSubtle:         ui.Hex("#8a8a9b"),
-			IconMuted:          ui.Hex("#737384"),
-			Accent:             ui.Hex("#4f6ef7"),
+			SurfaceHover:       ui.Hex("#e7ecf4"),
+			SurfacePressed:     ui.Hex("#dce3ee"),
+			Border:             ui.Hex("#dfe4ee"),
+			BorderSubtle:       ui.Hex("#e8ecf4"),
+			BorderStrong:       ui.Hex("#c6cfde"),
+			Text:               ui.Hex("#18202c"),
+			TextMuted:          ui.Hex("#5e6b7e"),
+			TextSubtle:         ui.Hex("#8794a7"),
+			IconMuted:          ui.Hex("#6d7a8d"),
+			Accent:             ui.Hex("#3b6cf5"),
 			AccentFg:           ui.Hex("#ffffff"),
-			Primary:            ui.Hex("#16161b"),
+			Primary:            ui.Hex("#36455d"),
 			PrimaryFg:          ui.Hex("#ffffff"),
-			PrimaryHover:       ui.Hex("#2a2a33"),
-			PrimaryPressed:     ui.Hex("#0a0a0d"),
-			MessageSurface:     ui.Hex("#f3f4f7"),
-			MessageBorder:      ui.Hex("#e2e4ec"),
-			CodeBg:             ui.Hex("#f6f7fa"),
-			CodeBorder:         ui.Hex("#e4e5ed"),
+			PrimaryHover:       ui.Hex("#263246"),
+			PrimaryPressed:     ui.Hex("#18212f"),
+			MessageSurface:     ui.Hex("#eef1f6"),
+			MessageBorder:      ui.Hex("#e2e7f0"),
+			CodeBg:             ui.Hex("#f4f6fa"),
+			CodeBorder:         ui.Hex("#e2e7f0"),
 			Success:            ui.Hex("#15803d"),
 			Warning:            ui.Hex("#b45309"),
 			Danger:             ui.Hex("#dc2626"),
 			Info:               ui.Hex("#2563eb"),
-			TerminalBg:         ui.Hex("#f8f8fb"),
-			TerminalFg:         ui.Hex("#16161b"),
-			Shadow:             ui.RGBA(15, 15, 25, 0.08),
+			TerminalBg:         ui.Hex("#f5f7fb"),
+			TerminalFg:         ui.Hex("#18202c"),
+			Shadow:             ui.RGBA(15, 23, 42, 0.08),
 		}
 		switch preset {
 		case "ocean":
@@ -444,6 +444,43 @@ var monogramSwatchesLight = [][2]string{
 	{"#fce7f3", "#be185d"},
 	{"#fef9c3", "#a16207"},
 	{"#ccfbf1", "#0f766e"},
+}
+
+type projectColorSwatch struct {
+	Key        string
+	LightBg    string
+	LightFg    string
+	DarkBg     string
+	DarkFg     string
+	SwatchDot  string
+}
+
+var projectColorSwatches = []projectColorSwatch{
+	{Key: "rose", LightBg: "#fee2e2", LightFg: "#dc2626", DarkBg: "#3b1c24", DarkFg: "#fda4af", SwatchDot: "#ef4444"},
+	{Key: "blue", LightBg: "#e0e9ff", LightFg: "#1d4ed8", DarkBg: "#1e2a45", DarkFg: "#8fb3ff", SwatchDot: "#3b82f6"},
+	{Key: "emerald", LightBg: "#dcfce7", LightFg: "#15803d", DarkBg: "#19302a", DarkFg: "#6ee7b7", SwatchDot: "#10b981"},
+	{Key: "violet", LightBg: "#ede9fe", LightFg: "#6d28d9", DarkBg: "#2e223d", DarkFg: "#c4b5fd", SwatchDot: "#8b5cf6"},
+	{Key: "orange", LightBg: "#ffedd5", LightFg: "#c2410c", DarkBg: "#362519", DarkFg: "#fdba74", SwatchDot: "#f97316"},
+	{Key: "cyan", LightBg: "#e0f2fe", LightFg: "#0369a1", DarkBg: "#192d38", DarkFg: "#7dd3fc", SwatchDot: "#06b6d4"},
+	{Key: "amber", LightBg: "#fef9c3", LightFg: "#a16207", DarkBg: "#2c2d19", DarkFg: "#fde047", SwatchDot: "#eab308"},
+	{Key: "teal", LightBg: "#ccfbf1", LightFg: "#0f766e", DarkBg: "#1d2e2e", DarkFg: "#5eead4", SwatchDot: "#14b8a6"},
+}
+
+func projectSwatchColors(colorKey, fallbackName string, dark bool) (bg, fg, border ui.Color) {
+	key := strings.ToLower(strings.TrimSpace(colorKey))
+	if key != "" {
+		for _, sw := range projectColorSwatches {
+			if sw.Key == key {
+				if dark {
+					bg, fg = ui.Hex(sw.DarkBg), ui.Hex(sw.DarkFg)
+				} else {
+					bg, fg = ui.Hex(sw.LightBg), ui.Hex(sw.LightFg)
+				}
+				return bg, fg, fg.Alpha(0.16)
+			}
+		}
+	}
+	return monogramStyle(fallbackName, dark)
 }
 
 func monogramStyle(name string, dark bool) (bg, fg, border ui.Color) {

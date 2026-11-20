@@ -95,10 +95,24 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 			}
 			for _, item := range s.snapshot.Tasks {
 				task := item
-				ui.Column(c.Key(task.ID)).Padding(12).Radius(10).Gap(8).
+				worker, hasWorker := s.thread(task.WorkerThreadID)
+				tileBg, tileBorder, tileFg := p.AccentSurface, p.Accent.Alpha(0.24), p.Accent
+				switch task.State {
+				case domain.TaskAccepted, domain.TaskReady:
+					tileBg, tileBorder, tileFg = p.SuccessSurface, p.Success.Alpha(0.24), p.Success
+				case domain.TaskBlocked, domain.TaskReconcile:
+					tileBg, tileBorder, tileFg = p.WarningSurface, p.Warning.Alpha(0.24), p.Warning
+				case domain.TaskCancelled:
+					tileBg, tileBorder, tileFg = p.SurfaceHover, p.BorderSubtle, p.TextMuted
+				}
+				ui.Column(c.Key(task.ID)).Padding(10, 12).Radius(10).Gap(8).
 					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, task.Title).FontSize(13.5).FontWeight(620).TextColor(p.Text).Grow(1).MinWidth(0)
+						ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).
+							Background(tileBg).Border(1, tileBorder).Children(func() {
+							ui.Icon(c, lucide.Bot()).FontSize(12.5).TextColor(tileFg)
+						})
+						ui.Text(c, task.Title).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 						display.Tag(c, s.taskStatus(task.State), display.TagProps{
 							Color: taskTagColor(task.State),
 							Size:  ltheme.Small,
@@ -106,11 +120,23 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 						})
 					})
 
-					if task.ReviewerThreadID != "" {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							runtimeLogo(c, "claude", 13)
-							ui.Text(c, fmt.Sprintf("Claude · %s %d", s.tr("Attempt"), task.Attempt)).
-								FontSize(11.5).TextColor(p.TextMuted)
+					if hasWorker || task.ReviewerThreadID != "" {
+						ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+							if hasWorker && worker.Runtime != "" {
+								ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(5).AlignItems(ui.Center).
+									Background(p.SurfaceHover).Border(1, p.BorderSubtle).Children(func() {
+									runtimeLogo(c, worker.Runtime, 11)
+									ui.Text(c, runtimeName(worker.Runtime)).FontSize(10.5).FontWeight(500).TextColor(p.TextMuted).SingleLine()
+								})
+							}
+							if task.ReviewerThreadID != "" {
+								ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(5).AlignItems(ui.Center).
+									Background(p.SurfaceHover).Border(1, p.BorderSubtle).Children(func() {
+									runtimeLogo(c, "claude", 11)
+									ui.Text(c, fmt.Sprintf("Claude · %s %d", s.tr("Attempt"), task.Attempt)).
+										FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+								})
+							}
 						})
 					}
 
@@ -132,7 +158,7 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 					}
 
 					ui.Row(c).Wrap().Gap(6).Children(func() {
-						if worker, ok := s.thread(task.WorkerThreadID); ok && worker.ID != thread.ID {
+						if hasWorker && worker.ID != thread.ID {
 							lobeBtn(c, p, "worker-"+task.ID, s.tr("Open worker"), btnOpts{
 								Variant: action.Default,
 								Size:    ltheme.Small,

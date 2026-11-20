@@ -54,34 +54,59 @@ func (s *Store) init(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	files := []string{"migrations/001_initial.sql", "migrations/002_tasks.sql", "migrations/003_reviews.sql", "migrations/004_tools.sql"}
+	files := []string{
+		"migrations/001_initial.sql",
+		"migrations/002_tasks.sql",
+		"migrations/003_reviews.sql",
+		"migrations/004_tools.sql",
+		"migrations/005_plain_dirs.sql",
+	}
 	if version > len(files) {
 		return fmt.Errorf("database version %d requires a newer akivli", version)
 	}
-	if version > 0 && version < len(files) {
-		dir := filepath.Join(s.dir, "backups")
-		if err := os.MkdirAll(dir, 0700); err != nil {
+	if version < len(files) {
+		if version > 0 {
+			dir := filepath.Join(s.dir, "backups")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				return err
+			}
+			name := filepath.Join(dir, fmt.Sprintf("akivli-schema-%d-%s.sqlite", version, time.Now().UTC().Format("20060102T150405.000000000Z")))
+			if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", name); err != nil {
+				return fmt.Errorf("database backup before migration: %w", err)
+			}
+		}
+		if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 			return err
 		}
-		name := filepath.Join(dir, fmt.Sprintf("akivli-schema-%d-%s.sqlite", version, time.Now().UTC().Format("20060102T150405.000000000Z")))
-		if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", name); err != nil {
-			return fmt.Errorf("database backup before migration: %w", err)
+		for _, filename := range files[version:] {
+			schema, err := migrations.ReadFile(filename)
+			if err != nil {
+				_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
+				return err
+			}
+			version++
+			if err := s.write(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.Exec(string(schema)); err != nil {
+					return err
+				}
+				_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", version))
+				return err
+			}); err != nil {
+				_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
+				return err
+			}
 		}
-	}
-	for _, filename := range files[version:] {
-		schema, err := migrations.ReadFile(filename)
+		if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+			return err
+		}
+		rows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
 		if err != nil {
 			return err
 		}
-		version++
-		if err := s.write(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.Exec(string(schema)); err != nil {
-				return err
-			}
-			_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", version))
-			return err
-		}); err != nil {
-			return err
+		hasViolation := rows.Next()
+		_ = rows.Close()
+		if hasViolation {
+			return errors.New("database foreign key check failed after migration")
 		}
 	}
 	return nil
@@ -195,7 +220,10 @@ func (s *Store) Events(ctx context.Context, after int64) ([]domain.Event, error)
 	return out, rows.Err()
 }
 
-const historyPage = 24
+const (
+	historyPage       = 240
+	historyRunSnapCap = 600
+)
 
 func timeline(q reader, thread string, before int64) ([]domain.Entry, bool, error) {
 	if before == 0 {
@@ -204,14 +232,81 @@ func timeline(q reader, thread string, before int64) ([]domain.Entry, bool, erro
 	rows, err := many[domain.Entry](q, `SELECT data FROM (
 		SELECT seq,data FROM timeline WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?
 	) ORDER BY seq`, thread, before, historyPage+1)
-	if len(rows) > historyPage {
-		return rows[1:], true, err
+	if err != nil {
+		return nil, false, err
 	}
-	return rows, false, err
+	if len(rows) <= historyPage {
+		return rows, false, nil
+	}
+	// Keep the newest historyPage entries, then extend backwards through the
+	// oldest included RunID so a single turn with many tool calls is never
+	// split in half (hiding the user's prompt or earlier tool steps behind
+	// "Load earlier messages").
+	rows = rows[1:]
+	if oldestRun := rows[0].RunID; oldestRun != "" {
+		extra, err := many[domain.Entry](q, `SELECT data FROM (
+			SELECT seq,data FROM timeline
+			WHERE thread_id=? AND seq<? AND json_extract(data,'$.RunID')=?
+			ORDER BY seq DESC LIMIT ?
+		) ORDER BY seq`, thread, rows[0].Seq, oldestRun, historyRunSnapCap)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(extra) > 0 {
+			rows = append(extra, rows...)
+		}
+	}
+	var older int
+	if err := q.QueryRow(`SELECT 1 FROM timeline WHERE thread_id=? AND seq<? LIMIT 1`, thread, rows[0].Seq).Scan(&older); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return rows, false, nil
+		}
+		return nil, false, err
+	}
+	return rows, true, nil
 }
 
 func (s *Store) History(thread string, before int64) ([]domain.Entry, bool, error) {
 	return timeline(s.db, thread, before)
+}
+
+func (s *Store) ThreadTimeline(thread string) ([]domain.Entry, error) {
+	return many[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? ORDER BY seq", thread)
+}
+
+func backfillRunTimings(q reader, runs []domain.Run) {
+	for i := range runs {
+		r := &runs[i]
+		needStart := r.StartedAt.IsZero()
+		isTerminal := r.State == domain.Completed || r.State == domain.Failed || r.State == domain.Interrupted || r.State == domain.Cancelled
+		needEnd := isTerminal && r.FinishedAt.IsZero()
+		if !needStart && !needEnd {
+			continue
+		}
+		rows, err := q.Query(`SELECT kind, at FROM events WHERE run_id=? AND kind IN ('RunDispatching','RunFinished') ORDER BY seq`, r.ID)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var kind, rawAt string
+			if err := rows.Scan(&kind, &rawAt); err != nil {
+				continue
+			}
+			ts, err := time.Parse(time.RFC3339Nano, rawAt)
+			if err != nil {
+				continue
+			}
+			if kind == "RunDispatching" && r.StartedAt.IsZero() {
+				r.StartedAt = ts
+			} else if kind == "RunFinished" && isTerminal && r.FinishedAt.IsZero() {
+				r.FinishedAt = ts
+			}
+		}
+		_ = rows.Close()
+		if r.StartedAt.IsZero() && !r.CreatedAt.IsZero() {
+			r.StartedAt = r.CreatedAt
+		}
+	}
 }
 
 func (s *Store) Snapshot(ctx context.Context, thread string) (domain.Snapshot, error) {
@@ -245,6 +340,7 @@ func (s *Store) Snapshot(ctx context.Context, thread string) (domain.Snapshot, e
 	if err != nil {
 		return out, err
 	}
+	backfillRunTimings(tx, out.Runs)
 	out.Timeline, out.HasOlder, err = timeline(tx, thread, 0)
 	if err != nil {
 		return out, err
@@ -328,6 +424,17 @@ func (c *Command) Import(project domain.Project, pathKey string) (domain.Project
 	old, err := one[domain.Project](c.tx, "SELECT data FROM projects WHERE path=?", pathKey)
 	if err == nil {
 		project.ID = old.ID
+		if strings.TrimSpace(old.Name) != "" {
+			project.Name = old.Name
+		}
+		project.Icon = old.Icon
+		project.Pinned = old.Pinned
+		project.Archived = old.Archived
+		project.DefaultRuntime = old.DefaultRuntime
+		project.DefaultModel = old.DefaultModel
+		project.DefaultEffort = old.DefaultEffort
+		project.DefaultServiceTier = old.DefaultServiceTier
+		project.WorkspaceMode = old.WorkspaceMode
 	} else if !errors.Is(err, domain.ErrNotFound) {
 		return project, err
 	}
@@ -337,6 +444,215 @@ func (c *Command) Import(project domain.Project, pathKey string) (domain.Project
 	}
 	return project, put(c.tx, project, `INSERT INTO projects(id,path,data) VALUES(?,?,?)
 		ON CONFLICT(path) DO UPDATE SET data=excluded.data`, project.ID, pathKey)
+}
+
+// ProjectPatch specifies partial updates to a persisted project's metadata and defaults.
+type ProjectPatch struct {
+	Name               *string
+	Icon               *domain.ProjectIcon
+	ResetIcon          bool
+	Pinned             *bool
+	Archived           *bool
+	DefaultRuntime     *string
+	DefaultModel       *string
+	DefaultEffort      *domain.EffortLevel
+	DefaultServiceTier *domain.ServiceTier
+	ResetModelDefaults bool
+	WorkspaceMode      *domain.WorkspaceMode
+}
+
+// UpdateProject applies partial settings updates to an existing project record.
+func (c *Command) UpdateProject(id string, patch ProjectPatch) (domain.Project, error) {
+	proj, err := one[domain.Project](c.tx, "SELECT data FROM projects WHERE id=?", id)
+	if err != nil {
+		return proj, err
+	}
+	if patch.Name != nil {
+		name := strings.TrimSpace(*patch.Name)
+		if name == "" {
+			return proj, fmt.Errorf("%w: project name cannot be empty", domain.ErrInvalid)
+		}
+		proj.Name = name
+	}
+	if patch.ResetIcon {
+		proj.Icon = nil
+	} else if patch.Icon != nil {
+		if patch.Icon.IsZero() {
+			proj.Icon = nil
+		} else {
+			ic := *patch.Icon
+			proj.Icon = &ic
+		}
+	}
+	if patch.Pinned != nil {
+		proj.Pinned = *patch.Pinned
+	}
+	if patch.Archived != nil {
+		proj.Archived = *patch.Archived
+	}
+	if patch.ResetModelDefaults {
+		proj.DefaultRuntime = ""
+		proj.DefaultModel = ""
+		proj.DefaultEffort = domain.EffortDefault
+		proj.DefaultServiceTier = domain.TierDefault
+	} else {
+		if patch.DefaultRuntime != nil {
+			proj.DefaultRuntime = strings.ToLower(strings.TrimSpace(*patch.DefaultRuntime))
+		}
+		if patch.DefaultModel != nil {
+			proj.DefaultModel = strings.TrimSpace(*patch.DefaultModel)
+		}
+		if patch.DefaultEffort != nil {
+			proj.DefaultEffort = domain.NormalizeEffortLevel(*patch.DefaultEffort)
+		}
+		if patch.DefaultServiceTier != nil {
+			proj.DefaultServiceTier = domain.NormalizeServiceTier(*patch.DefaultServiceTier)
+		}
+	}
+	if patch.WorkspaceMode != nil {
+		proj.WorkspaceMode = domain.NormalizeWorkspaceMode(*patch.WorkspaceMode)
+	}
+	if _, err := event(c.tx, "ProjectUpdated", "host", "", "", 0); err != nil {
+		return proj, err
+	}
+	b, err := json.Marshal(proj)
+	if err != nil {
+		return proj, err
+	}
+	_, err = c.tx.Exec("UPDATE projects SET data=? WHERE id=?", b, id)
+	return proj, err
+}
+
+// RemoveProject removes a project and its in-app session metadata from SQLite
+// without touching any directory or files on disk. Returns the removed thread IDs.
+func (c *Command) RemoveProject(id string) ([]string, error) {
+	if _, err := one[domain.Project](c.tx, "SELECT data FROM projects WHERE id=?", id); err != nil {
+		return nil, err
+	}
+	var active int
+	if err := c.tx.QueryRow(`SELECT COUNT(*) FROM runs r
+		JOIN threads t ON t.id = r.thread_id
+		WHERE t.project_id=? AND r.state IN ('dispatching','running','cancelling','needs_reconcile')`, id).Scan(&active); err != nil {
+		return nil, err
+	}
+	if active > 0 {
+		return nil, fmt.Errorf("%w: stop active runs in this project before removing it", domain.ErrConflict)
+	}
+
+	rows, err := c.tx.Query("SELECT id FROM threads WHERE project_id=?", id)
+	if err != nil {
+		return nil, err
+	}
+	var threadIDs []string
+	for rows.Next() {
+		var tid string
+		if err := rows.Scan(&tid); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		threadIDs = append(threadIDs, tid)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	stmts := []struct {
+		sql  string
+		args []any
+	}{
+		{
+			`DELETE FROM mailbox_notes
+			 WHERE sender_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    OR target_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    OR task_id IN (
+			        SELECT id FROM tasks
+			        WHERE source_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			           OR target_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			           OR worker_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    )`,
+			[]any{id, id, id, id, id},
+		},
+		{
+			`DELETE FROM messages
+			 WHERE sender_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    OR target_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    OR task_id IN (
+			        SELECT id FROM tasks
+			        WHERE source_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			           OR target_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			           OR worker_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    )`,
+			[]any{id, id, id, id, id},
+		},
+		{
+			`DELETE FROM reviews
+			 WHERE run_id IN (SELECT id FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?))
+			    OR task_id IN (
+			        SELECT id FROM tasks
+			        WHERE source_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			           OR target_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			           OR worker_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    )`,
+			[]any{id, id, id, id},
+		},
+		{
+			`DELETE FROM tasks
+			 WHERE source_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    OR target_thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    OR worker_thread_id IN (SELECT id FROM threads WHERE project_id=?)`,
+			[]any{id, id, id},
+		},
+		{
+			`DELETE FROM published_artifacts
+			 WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)
+			    OR artifact_id IN (SELECT id FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)))`,
+			[]any{id, id},
+		},
+		{
+			`DELETE FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?))`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?))`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM outbox WHERE run_id IN (SELECT id FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?))`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM leases WHERE run_id IN (SELECT id FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?))`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM timeline WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM threads WHERE project_id=?`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM projects WHERE id=?`,
+			[]any{id},
+		},
+	}
+	for _, st := range stmts {
+		if _, err := c.tx.Exec(st.sql, st.args...); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := event(c.tx, "ProjectRemoved", "host", "", "", 0); err != nil {
+		return nil, err
+	}
+	return threadIDs, nil
 }
 
 func (c *Command) CreateThread(thread domain.Thread) (domain.Thread, error) {
@@ -361,10 +677,10 @@ func (c *Command) Draft(id, text string) (bool, error) {
 }
 
 func (c *Command) SetThreadMode(id string, mode domain.PermissionMode) (domain.Thread, error) {
-	return c.UpdateThreadConfig(id, nil, nil, &mode, nil)
+	return c.UpdateThreadConfig(id, nil, nil, nil, &mode, nil)
 }
 
-func (c *Command) UpdateThreadConfig(id string, model *string, effort *domain.EffortLevel, mode *domain.PermissionMode, tier *domain.ServiceTier) (domain.Thread, error) {
+func (c *Command) UpdateThreadConfig(id string, runtimeID *string, model *string, effort *domain.EffortLevel, mode *domain.PermissionMode, tier *domain.ServiceTier) (domain.Thread, error) {
 	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", id)
 	if err != nil {
 		return domain.Thread{}, err
@@ -379,6 +695,77 @@ func (c *Command) UpdateThreadConfig(id string, model *string, effort *domain.Ef
 	if active > 0 {
 		return domain.Thread{}, fmt.Errorf("%w: wait for the active run to finish before changing session settings", domain.ErrConflict)
 	}
+
+	switchedRuntime := false
+	var (
+		handoffEntryID string
+		handoffOrigin  string
+		handoffUnsync  int
+	)
+	if runtimeID != nil {
+		nextRT := strings.ToLower(strings.TrimSpace(*runtimeID))
+		if nextRT != "" && nextRT != t.Runtime {
+			prevRT := t.Runtime
+			switchedRuntime = true
+			var maxConvSeq int64
+			if err := c.tx.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM timeline
+				WHERE thread_id=? AND json_extract(CAST(data AS TEXT),'$.Kind') IN ('input','steer','assistant','tool','task','result')`,
+				t.ID).Scan(&maxConvSeq); err != nil {
+				return domain.Thread{}, err
+			}
+			if t.RuntimeSessions == nil {
+				t.RuntimeSessions = make(map[string]string)
+			}
+			if t.RuntimeSessionSeqs == nil {
+				t.RuntimeSessionSeqs = make(map[string]int64)
+			}
+			if t.ProviderID != "" {
+				t.RuntimeSessions[prevRT] = t.ProviderID
+				if t.RuntimeSessionSeqs[prevRT] == 0 && maxConvSeq > 0 {
+					// Legacy single-runtime thread: outgoing native session owns all prior turns.
+					t.RuntimeSessionSeqs[prevRT] = maxConvSeq
+				}
+			}
+			t.Runtime = nextRT
+			t.ProviderID = t.RuntimeSessions[nextRT]
+			if model == nil {
+				t.Model = ""
+			}
+			if nextRT != "codex" && tier == nil {
+				t.ServiceTier = ""
+			}
+			if effort == nil && t.Effort != domain.EffortDefault {
+				supported := false
+				norm := domain.NormalizeEffortLevel(t.Effort)
+				for _, lvl := range domain.SupportedEfforts(nextRT) {
+					if lvl == norm {
+						supported = true
+						break
+					}
+				}
+				if !supported {
+					t.Effort = domain.EffortDefault
+				}
+			}
+			targetSeq := t.RuntimeSessionSeqs[nextRT]
+			if err := c.tx.QueryRow(`SELECT COUNT(*) FROM timeline
+				WHERE thread_id=? AND seq>? AND json_extract(CAST(data AS TEXT),'$.Kind') IN ('input','steer','assistant','task')`,
+				t.ID, targetSeq).Scan(&handoffUnsync); err != nil {
+				return domain.Thread{}, err
+			}
+			handoffEntryID = fmt.Sprintf("%s/handoff/%d", t.ID, maxConvSeq)
+			if handoffUnsync > 0 {
+				handoffOrigin = prevRT
+				if t.PendingHandoffFrom != "" {
+					handoffOrigin = t.PendingHandoffFrom
+				}
+				t.PendingHandoffFrom = handoffOrigin
+			} else {
+				t.PendingHandoffFrom = ""
+			}
+		}
+	}
+
 	if model != nil {
 		t.Model = strings.TrimSpace(*model)
 	}
@@ -391,8 +778,28 @@ func (c *Command) UpdateThreadConfig(id string, model *string, effort *domain.Ef
 	if tier != nil {
 		t.ServiceTier = domain.NormalizeServiceTier(*tier)
 	}
-	if _, err := event(c.tx, "ThreadConfigChanged", "host", t.ID, "", t.Epoch); err != nil {
+	seq, err := event(c.tx, "ThreadConfigChanged", "host", t.ID, "", t.Epoch)
+	if err != nil {
 		return domain.Thread{}, err
+	}
+	if switchedRuntime && handoffEntryID != "" {
+		if handoffUnsync > 0 {
+			if err := saveEntry(c.tx, t.ID, domain.Entry{
+				Seq:    seq,
+				ID:     handoffEntryID,
+				Kind:   "handoff",
+				Title:  handoffOrigin + "->" + t.Runtime,
+				Text:   t.Model,
+				Status: "pending",
+			}); err != nil {
+				return domain.Thread{}, err
+			}
+		} else {
+			if _, err := c.tx.Exec(`DELETE FROM timeline WHERE thread_id=? AND id=? AND json_extract(CAST(data AS TEXT),'$.Status')='pending'`,
+				t.ID, handoffEntryID); err != nil {
+				return domain.Thread{}, err
+			}
+		}
 	}
 	return t, saveThread(c.tx, t)
 }
@@ -421,10 +828,18 @@ func saveEntry(tx *sql.Tx, thread string, e domain.Entry) error {
 }
 
 func (c *Command) Enqueue(threadID, input, kind string, clearDraft bool) (domain.Run, error) {
-	return c.enqueue(threadID, input, kind, clearDraft, "")
+	return c.enqueueWithAttachments(threadID, input, kind, clearDraft, "", nil)
+}
+
+func (c *Command) EnqueueWithAttachments(threadID, input, kind string, clearDraft bool, attachments []domain.Attachment) (domain.Run, error) {
+	return c.enqueueWithAttachments(threadID, input, kind, clearDraft, "", attachments)
 }
 
 func (c *Command) enqueue(threadID, input, kind string, clearDraft bool, taskID string) (domain.Run, error) {
+	return c.enqueueWithAttachments(threadID, input, kind, clearDraft, taskID, nil)
+}
+
+func (c *Command) enqueueWithAttachments(threadID, input, kind string, clearDraft bool, taskID string, attachments []domain.Attachment) (domain.Run, error) {
 	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", threadID)
 	if err != nil {
 		return domain.Run{}, err
@@ -439,7 +854,15 @@ func (c *Command) enqueue(threadID, input, kind string, clearDraft bool, taskID 
 	if queued >= 32 {
 		return domain.Run{}, fmt.Errorf("%w: the session queue is full", domain.ErrConflict)
 	}
-	r := domain.Run{ID: domain.ID(), ThreadID: threadID, Input: input, Kind: kind, State: domain.Queued, CreatedAt: time.Now().UTC(), TaskID: taskID}
+	var atts []domain.Attachment
+	if len(attachments) > 0 {
+		atts = append([]domain.Attachment(nil), attachments...)
+	}
+	r := domain.Run{
+		ID: domain.ID(), ThreadID: threadID, Input: input, Kind: kind,
+		State: domain.Queued, CreatedAt: time.Now().UTC(), TaskID: taskID,
+		Attachments: atts,
+	}
 	seq, err := event(c.tx, "RunQueued", "host", threadID, r.ID, t.Epoch)
 	if err != nil {
 		return r, err
@@ -447,7 +870,7 @@ func (c *Command) enqueue(threadID, input, kind string, clearDraft bool, taskID 
 	if err := put(c.tx, r, "INSERT INTO runs(id,thread_id,state,ordinal,data) VALUES(?,?,?,?,?)", r.ID, threadID, r.State, seq); err != nil {
 		return r, err
 	}
-	if _, err := c.tx.Exec("INSERT INTO outbox(run_id,state,ordinal) VALUES(?,'queued',?)", r.ID, seq); err != nil {
+	if _, err := txExecOutbox(c.tx, r.ID, seq); err != nil {
 		return r, err
 	}
 	if clearDraft && (t.Draft == input || strings.TrimSpace(t.Draft) == strings.TrimSpace(input)) {
@@ -462,7 +885,14 @@ func (c *Command) enqueue(threadID, input, kind string, clearDraft bool, taskID 
 		// mid-stream with an active assistant response.
 		return r, nil
 	}
-	return r, saveEntry(c.tx, threadID, domain.Entry{Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input", Title: inputTitle(kind), Text: input})
+	return r, saveEntry(c.tx, threadID, domain.Entry{
+		Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
+		Title: inputTitle(kind), Text: input, Attachments: atts,
+	})
+}
+
+func txExecOutbox(tx *sql.Tx, runID string, seq int64) (sql.Result, error) {
+	return tx.Exec("INSERT INTO outbox(run_id,state,ordinal) VALUES(?,'queued',?)", runID, seq)
 }
 
 func inputTitle(kind string) string {

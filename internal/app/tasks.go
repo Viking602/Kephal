@@ -48,6 +48,9 @@ func (a *App) delegate(ctx context.Context, commandID string, p DelegateParams, 
 	if err != nil {
 		return nil, err
 	}
+	if !project.HasGitBaseline() || !target.HasGitBaseline() {
+		return nil, fmt.Errorf("%w: cross-project delegation requires a Git repository with an initial commit", domain.ErrInvalid)
+	}
 	project.BaseCommit = target.BaseCommit
 	id := domain.Digest([]byte("task/" + commandID))[:24]
 	worker := domain.Thread{ID: domain.Digest([]byte("worker/" + commandID))[:24], ProjectID: target.ProjectID,

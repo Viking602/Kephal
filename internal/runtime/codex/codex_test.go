@@ -54,6 +54,41 @@ func serveFixture() error {
 			if err := reply(map[string]string{"userAgent": "fixture"}); err != nil {
 				return err
 			}
+		case "account/read":
+			if err := reply(map[string]any{"account": map[string]string{"type": "chatgpt"}, "requiresOpenaiAuth": false}); err != nil {
+				return err
+			}
+		case "model/list":
+			if err := reply(map[string]any{
+				"data": []map[string]any{
+					{
+						"id":                     "gpt-6.2-sol",
+						"model":                  "gpt-6.2-sol",
+						"displayName":            "GPT-6.2-Sol",
+						"description":            "Fast, go-to model for coding.",
+						"hidden":                 false,
+						"isDefault":              true,
+						"defaultReasoningEffort": "low",
+						"supportedReasoningEfforts": []map[string]string{
+							{"reasoningEffort": "low"},
+							{"reasoningEffort": "medium"},
+							{"reasoningEffort": "high"},
+							{"reasoningEffort": "xhigh"},
+							{"reasoningEffort": "max"},
+							{"reasoningEffort": "ultra"},
+						},
+					},
+					{
+						"id":          "hidden-internal",
+						"model":       "hidden-internal",
+						"displayName": "Hidden",
+						"hidden":      true,
+					},
+				},
+				"nextCursor": "",
+			}); err != nil {
+				return err
+			}
 		case "thread/start", "thread/resume":
 			if m.Method == "thread/resume" {
 				var p struct{ ThreadID string }
@@ -165,7 +200,7 @@ func TestAppServerApprovalsLargeFramesAndInterrupt(t *testing.T) {
 }
 
 func TestBuildArgsModesAndPreview(t *testing.T) {
-	// Default mode: supervised workspace-write
+	// Default mode (empty) resolves to full-access (T3 Code & Synara default)
 	args, params, err := BuildArgs(domain.Thread{Worktree: "/repo"}, domain.RuntimeConfig{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -173,8 +208,26 @@ func TestBuildArgsModesAndPreview(t *testing.T) {
 	if len(args) < 3 || args[0] != "app-server" {
 		t.Fatalf("unexpected default args: %v", args)
 	}
-	if params["approvalPolicy"] != "on-request" || params["approvalsReviewer"] != "user" || params["sandbox"] != "workspace-write" {
-		t.Fatalf("unexpected default RPC params: %+v", params)
+	if params["approvalPolicy"] != "never" || params["sandbox"] != "danger-full-access" {
+		t.Fatalf("unexpected default full-access RPC params: %+v", params)
+	}
+
+	// Approval-required mode: read-only sandbox + untrusted approval
+	_, reqParams, err := BuildArgs(domain.Thread{Worktree: "/repo", PermissionMode: domain.ModeApprovalRequired}, domain.RuntimeConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqParams["approvalPolicy"] != "untrusted" || reqParams["approvalsReviewer"] != "user" || reqParams["sandbox"] != "read-only" {
+		t.Fatalf("unexpected approval-required RPC params: %+v", reqParams)
+	}
+
+	// Auto-accept-edits mode: workspace-write sandbox + user reviewer on-request
+	_, editsParams, err := BuildArgs(domain.Thread{Worktree: "/repo", PermissionMode: domain.ModeAutoAcceptEdits}, domain.RuntimeConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if editsParams["approvalPolicy"] != "on-request" || editsParams["approvalsReviewer"] != "user" || editsParams["sandbox"] != "workspace-write" {
+		t.Fatalf("unexpected auto-accept-edits RPC params: %+v", editsParams)
 	}
 
 	// Auto mode: auto_review reviewer
@@ -186,9 +239,9 @@ func TestBuildArgsModesAndPreview(t *testing.T) {
 		t.Fatalf("unexpected auto RPC params: %+v", autoParams)
 	}
 
-	// Bypass mode: never + danger-full-access + CLI -c flags + effort + extra args + default model fallback
+	// Full-access mode: never + danger-full-access + CLI -c flags + effort + extra args + default model fallback
 	bypassCfg := domain.RuntimeConfig{
-		Mode:      domain.ModeBypass,
+		Mode:      domain.ModeFullAccess,
 		Model:     "gpt-5.3-codex",
 		Effort:    domain.EffortHigh,
 		ExtraArgs: "--enable web_search_request",
@@ -239,5 +292,136 @@ func TestBuildArgsModesAndPreview(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(stdArgs, " "), "service_tier=ultrafast") || stdParams["serviceTier"] != nil {
 		t.Fatalf("explicit standard tier should override runtime ultrafast: args=%v params=%+v", stdArgs, stdParams)
+	}
+}
+
+func TestParseModelListPage(t *testing.T) {
+	raw := json.RawMessage(`{
+		"data": [
+			{
+				"id": "gpt-6.2-sol",
+				"model": "gpt-6.2-sol",
+				"displayName": "GPT-6.2-Sol",
+				"description": "Fast, go-to model for coding.",
+				"hidden": false,
+				"isDefault": true,
+				"defaultReasoningEffort": "low",
+				"supportedReasoningEfforts": [
+					{"reasoningEffort": "low"},
+					{"reasoningEffort": "medium"},
+					{"reasoningEffort": "high"},
+					{"reasoningEffort": "xhigh"},
+					{"reasoningEffort": "max"},
+					{"reasoningEffort": "ultra"}
+				],
+				"serviceTiers": [
+					{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"},
+					{"id": "ultrafast", "name": "Ultrafast", "description": "Fastest responses"}
+				]
+			},
+			{
+				"id": "gpt-6-hidden",
+				"model": "gpt-6-hidden",
+				"displayName": "Hidden Model",
+				"hidden": true
+			},
+			{
+				"id": "gpt-6.1-terra",
+				"model": "gpt-6.1-terra",
+				"displayName": "GPT-6.1 Terra",
+				"hidden": false,
+				"isDefault": false,
+				"defaultReasoningEffort": "low",
+				"supportedReasoningEfforts": [
+					{"reasoningEffort": "low"},
+					{"reasoningEffort": "medium"},
+					{"reasoningEffort": "high"}
+				],
+				"serviceTiers": [
+					{"id": "priority", "name": "Fast", "description": "1.5x speed"}
+				]
+			}
+		],
+		"nextCursor": "page-2"
+	}`)
+	models, next, err := ParseModelListPage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next != "page-2" {
+		t.Fatalf("expected nextCursor=page-2, got %q", next)
+	}
+	if len(models) != 2 {
+		t.Fatalf("expected 2 visible models, got %+v", models)
+	}
+	if models[0].ID != "gpt-6.2-sol" || models[0].Name != "GPT-6.2-Sol" || !models[0].IsDefault || models[0].DefaultEffort != domain.EffortLow {
+		t.Fatalf("unexpected first model: %+v", models[0])
+	}
+	if len(models[0].Efforts) != 6 || models[0].Efforts[5] != domain.EffortUltra {
+		t.Fatalf("expected ultra effort on gpt-6.2-sol, got %+v", models[0].Efforts)
+	}
+	if len(models[0].ServiceTiers) != 3 || !models[0].SupportsServiceTier(domain.TierUltrafast) {
+		t.Fatalf("expected 3 service tiers (standard/fast/ultrafast) on gpt-6.2-sol, got %+v", models[0].ServiceTiers)
+	}
+	if models[1].ID != "gpt-6.1-terra" || len(models[1].ServiceTiers) != 2 || models[1].SupportsServiceTier(domain.TierUltrafast) {
+		t.Fatalf("gpt-6.1-terra should only support standard+fast (no ultrafast), got %+v", models[1].ServiceTiers)
+	}
+
+	// Overlay user ~/.codex/config.toml defaults via ApplyConfigDefaults
+	applied := ApplyConfigDefaults(models, ConfigDefaults{
+		Model:       "gpt-6.1-terra",
+		Effort:      domain.EffortMax,
+		ServiceTier: domain.TierUltrafast,
+	})
+	if applied[0].IsDefault || !applied[1].IsDefault {
+		t.Fatalf("expected configured model gpt-6.1-terra to become default: %+v", applied)
+	}
+	// gpt-6.2-sol supports both max and ultrafast
+	if applied[0].DefaultEffort != domain.EffortMax || applied[0].DefaultServiceTier != domain.TierUltrafast {
+		t.Fatalf("expected gpt-6.2-sol to inherit max+ultrafast, got eff=%s tier=%s", applied[0].DefaultEffort, applied[0].DefaultServiceTier)
+	}
+	// gpt-6.1-terra (fixture above) supports neither max nor ultrafast, so it keeps its model-native defaults
+	if applied[1].DefaultEffort != domain.EffortLow || applied[1].DefaultServiceTier != domain.TierStandard {
+		t.Fatalf("expected unsupported config defaults not to override gpt-6.1-terra, got eff=%s tier=%s", applied[1].DefaultEffort, applied[1].DefaultServiceTier)
+	}
+}
+
+func TestCollabAgentToolCallCaptured(t *testing.T) {
+	if !isToolItemType("collabAgentToolCall") {
+		t.Fatal("expected collabAgentToolCall to be treated as a tool item type")
+	}
+	raw := []byte(`{
+		"type": "collabAgentToolCall",
+		"id": "collab-1",
+		"tool": "wait",
+		"status": "completed",
+		"senderThreadId": "thr-root",
+		"receiverThreadIds": ["thr-sub-1", "thr-sub-2"],
+		"prompt": "Audit auth middleware and router guards",
+		"model": "gpt-6.2-sol",
+		"reasoningEffort": "high",
+		"agentsStates": {
+			"thr-sub-1": {"status": "completed", "message": "Found missing origin check in guard.ts"},
+			"thr-sub-2": {"status": "running", "message": null}
+		}
+	}`)
+	var it item
+	if err := json.Unmarshal(raw, &it); err != nil {
+		t.Fatal(err)
+	}
+	u := itemUpdate(it, true)
+	if u.Kind != "tool" || u.Title != "collab:wait" || u.Status != "completed" {
+		t.Fatalf("unexpected collab update: %+v", u)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(u.Text), &payload); err != nil {
+		t.Fatalf("expected structured JSON payload in Text, got %q: %v", u.Text, err)
+	}
+	if payload["provider"] != "codex" || payload["model"] != "gpt-6.2-sol" || payload["reasoningEffort"] != "high" {
+		t.Fatalf("missing metadata in collab payload: %+v", payload)
+	}
+	states, ok := payload["agentsStates"].(map[string]any)
+	if !ok || len(states) != 2 {
+		t.Fatalf("expected 2 agentsStates entries, got %+v", payload["agentsStates"])
 	}
 }

@@ -6,31 +6,57 @@ import "strings"
 type PermissionMode string
 
 const (
-	ModeDefault PermissionMode = "default"
-	ModeAuto    PermissionMode = "auto"
-	ModeBypass  PermissionMode = "bypass"
+	ModeApprovalRequired PermissionMode = "approval-required"
+	ModeAutoAcceptEdits  PermissionMode = "auto-accept-edits"
+	ModeAuto             PermissionMode = "auto"
+	ModeFullAccess       PermissionMode = "full-access"
+
+	// DefaultPermissionMode is the default mode for new sessions (matching T3 Code & Synara).
+	DefaultPermissionMode PermissionMode = ModeFullAccess
+
+	// Legacy aliases kept for compatibility with callers and tests.
+	ModeDefault PermissionMode = ModeApprovalRequired
+	ModeBypass  PermissionMode = ModeFullAccess
 )
 
 // KnownRuntimes lists the supported agent runtime IDs in display order.
 var KnownRuntimes = []string{"codex", "claude", "agy"}
 
-// NormalizePermissionMode canonicalizes a permission mode string.
-// Unknown or empty values normalize to ModeDefault.
-func NormalizePermissionMode(mode PermissionMode) PermissionMode {
-	switch strings.ToLower(strings.TrimSpace(string(mode))) {
-	case string(ModeBypass):
-		return ModeBypass
-	case string(ModeAuto):
-		return ModeAuto
-	default:
-		return ModeDefault
+// SupportedPermissionModes returns all canonical permission modes from most restrictive to most open.
+func SupportedPermissionModes() []PermissionMode {
+	return []PermissionMode{
+		ModeApprovalRequired,
+		ModeAutoAcceptEdits,
+		ModeAuto,
+		ModeFullAccess,
 	}
 }
 
-// ValidPermissionMode reports whether mode is empty or a recognized permission mode.
+// NormalizePermissionMode canonicalizes a permission mode string (accepting legacy aliases).
+// Unknown or empty values normalize to DefaultPermissionMode (ModeFullAccess).
+func NormalizePermissionMode(mode PermissionMode) PermissionMode {
+	switch strings.ToLower(strings.TrimSpace(string(mode))) {
+	case string(ModeFullAccess), "bypass", "bypasspermissions", "yolo":
+		return ModeFullAccess
+	case string(ModeAuto), "auto-review":
+		return ModeAuto
+	case string(ModeAutoAcceptEdits), "acceptedits", "accept-edits", "auto_edit":
+		return ModeAutoAcceptEdits
+	case string(ModeApprovalRequired), "default", "ask", "supervised":
+		return ModeApprovalRequired
+	default:
+		return DefaultPermissionMode
+	}
+}
+
+// ValidPermissionMode reports whether mode is empty or a recognized permission mode (or legacy alias).
 func ValidPermissionMode(mode PermissionMode) bool {
 	switch strings.ToLower(strings.TrimSpace(string(mode))) {
-	case "", string(ModeDefault), string(ModeAuto), string(ModeBypass):
+	case "",
+		string(ModeApprovalRequired), "default", "ask", "supervised",
+		string(ModeAutoAcceptEdits), "acceptedits", "accept-edits", "auto_edit",
+		string(ModeAuto), "auto-review",
+		string(ModeFullAccess), "bypass", "bypasspermissions", "yolo":
 		return true
 	default:
 		return false
@@ -56,6 +82,7 @@ const (
 	EffortHigh    EffortLevel = "high"
 	EffortXHigh   EffortLevel = "xhigh"
 	EffortMax     EffortLevel = "max"
+	EffortUltra   EffortLevel = "ultra"
 )
 
 // NormalizeEffortLevel canonicalizes a thinking effort value.
@@ -71,6 +98,8 @@ func NormalizeEffortLevel(e EffortLevel) EffortLevel {
 		return EffortXHigh
 	case string(EffortMax):
 		return EffortMax
+	case string(EffortUltra):
+		return EffortUltra
 	default:
 		return EffortDefault
 	}
@@ -79,7 +108,7 @@ func NormalizeEffortLevel(e EffortLevel) EffortLevel {
 // ValidEffortLevel reports whether e is empty or a recognized effort level.
 func ValidEffortLevel(e EffortLevel) bool {
 	switch strings.ToLower(strings.TrimSpace(string(e))) {
-	case "", string(EffortLow), string(EffortMedium), string(EffortHigh), string(EffortXHigh), string(EffortMax):
+	case "", string(EffortLow), string(EffortMedium), string(EffortHigh), string(EffortXHigh), string(EffortMax), string(EffortUltra):
 		return true
 	default:
 		return false
@@ -155,28 +184,78 @@ func SupportedServiceTiers(runtimeID string) []ServiceTier {
 	return nil
 }
 
-// SupportedEfforts returns the ordered thinking effort ladder for a runtime.
+// SupportedEfforts returns the fallback thinking effort ladder for a runtime
+// when a live model entry does not specify its own supported effort levels.
 func SupportedEfforts(runtimeID string) []EffortLevel {
 	switch strings.ToLower(strings.TrimSpace(runtimeID)) {
 	case "codex":
-		return []EffortLevel{EffortDefault, EffortLow, EffortMedium, EffortHigh, EffortXHigh}
+		return []EffortLevel{EffortDefault, EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax, EffortUltra}
 	default:
 		return []EffortLevel{EffortDefault, EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}
 	}
 }
 
-// KnownModels returns curated model names for a runtime.
-func KnownModels(runtimeID string) []string {
-	switch strings.ToLower(strings.TrimSpace(runtimeID)) {
-	case "codex":
-		return []string{"gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini", "o3"}
-	case "claude":
-		return []string{"claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5", "sonnet", "opus"}
-	case "agy":
-		return []string{"gemini-3-pro", "gemini-3-flash", "gemini-2.5-pro", "claude-sonnet-4-6", "claude-opus-4-6"}
-	default:
-		return nil
+// ServiceTierOption describes an inference speed tier advertised by a live model.
+type ServiceTierOption struct {
+	Tier        ServiceTier `json:"tier"`
+	Name        string      `json:"name"`
+	Description string      `json:"description,omitempty"`
+}
+
+// ModelInfo describes a live model advertised by a locally installed agent CLI.
+type ModelInfo struct {
+	ID                 string              `json:"id"`
+	Name               string              `json:"name"`
+	ResolvedID         string              `json:"resolved_id,omitempty"`
+	Description        string              `json:"description,omitempty"`
+	IsDefault          bool                `json:"is_default,omitempty"`
+	Efforts            []EffortLevel       `json:"efforts,omitempty"`
+	DefaultEffort      EffortLevel         `json:"default_effort,omitempty"`
+	ServiceTiers       []ServiceTierOption `json:"service_tiers,omitempty"`
+	DefaultServiceTier ServiceTier         `json:"default_service_tier,omitempty"`
+}
+
+// SupportsEffort reports whether the model explicitly advertises effort e.
+func (m ModelInfo) SupportsEffort(e EffortLevel) bool {
+	norm := NormalizeEffortLevel(e)
+	if norm == EffortDefault {
+		return false
 	}
+	for _, lvl := range m.Efforts {
+		if NormalizeEffortLevel(lvl) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsServiceTier reports whether the model explicitly advertises speed tier t.
+func (m ModelInfo) SupportsServiceTier(t ServiceTier) bool {
+	norm := NormalizeServiceTier(t)
+	if norm == TierDefault {
+		return false
+	}
+	for _, opt := range m.ServiceTiers {
+		if NormalizeServiceTier(opt.Tier) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesID reports whether raw matches this model's ID, ResolvedID, or Name (case-insensitive).
+func (m ModelInfo) MatchesID(raw string) bool {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return false
+	}
+	if strings.EqualFold(m.ID, q) {
+		return true
+	}
+	if m.ResolvedID != "" && strings.EqualFold(m.ResolvedID, q) {
+		return true
+	}
+	return m.Name != "" && strings.EqualFold(m.Name, q)
 }
 
 // EnvVar represents a user-configured environment variable override.
@@ -205,7 +284,7 @@ type RuntimeSettings struct {
 func DefaultRuntimeSettings() RuntimeSettings {
 	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, len(KnownRuntimes))}
 	for _, rt := range KnownRuntimes {
-		out.Runtimes[rt] = RuntimeConfig{Mode: ModeDefault}
+		out.Runtimes[rt] = RuntimeConfig{Mode: DefaultPermissionMode}
 	}
 	return out
 }
@@ -214,7 +293,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 func (s RuntimeSettings) Clone() RuntimeSettings {
 	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, max(len(s.Runtimes), len(KnownRuntimes)))}
 	for _, rt := range KnownRuntimes {
-		out.Runtimes[rt] = RuntimeConfig{Mode: ModeDefault}
+		out.Runtimes[rt] = RuntimeConfig{Mode: DefaultPermissionMode}
 	}
 	for k, v := range s.Runtimes {
 		c := v

@@ -4,10 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,15 +35,19 @@ type prefs struct {
 	Sidebar, Main, TerminalSplit float32
 	SidebarHidden                bool
 	ShowWorkspace, ShowChecks    bool
+	HideOverview                 bool
 	DiffSplit                    bool
 	BottomTab                    int
 	Settled                      map[string]bool
 	SettledCollapsed             bool
+	ProjectsCollapsed            bool
+	FavoriteModels               map[string]bool
 	LastRuntime, LastModel       string
 }
 
 func clonePrefs(p prefs) prefs {
 	p.Settled = maps.Clone(p.Settled)
+	p.FavoriteModels = maps.Clone(p.FavoriteModels)
 	return p
 }
 
@@ -53,12 +63,15 @@ func prefsEqual(a, b prefs) bool {
 		a.SidebarHidden == b.SidebarHidden &&
 		a.ShowWorkspace == b.ShowWorkspace &&
 		a.ShowChecks == b.ShowChecks &&
+		a.HideOverview == b.HideOverview &&
 		a.DiffSplit == b.DiffSplit &&
 		a.BottomTab == b.BottomTab &&
 		a.SettledCollapsed == b.SettledCollapsed &&
+		a.ProjectsCollapsed == b.ProjectsCollapsed &&
 		a.LastRuntime == b.LastRuntime &&
 		a.LastModel == b.LastModel &&
-		maps.Equal(a.Settled, b.Settled)
+		maps.Equal(a.Settled, b.Settled) &&
+		maps.Equal(a.FavoriteModels, b.FavoriteModels)
 }
 
 type sessionView struct {
@@ -66,6 +79,7 @@ type sessionView struct {
 	loadedDraft       bool
 	editingDraft      bool
 	sending           bool
+	attachments       []domain.Attachment
 	list              ui.ListState
 	timelineCount     int
 	history           []domain.Entry
@@ -87,6 +101,7 @@ func shortcut(key string) string {
 
 type panelView struct {
 	dir                                        string
+	fileFilter                                 string
 	files                                      []workspace.FileNode
 	changes                                    []workspace.Change
 	file                                       workspace.File
@@ -116,6 +131,7 @@ type desktop struct {
 	connected    bool
 	starting     bool
 	shuttingDown bool
+	closing      atomic.Bool
 	snapshot     domain.Snapshot
 	selected     string
 	project      string
@@ -125,13 +141,28 @@ type desktop struct {
 	lastPrefs    prefs
 	draftTimer   *time.Timer
 	notice       string
-	needsConfirm bool
-	confirmLabel string
-	confirm      func()
-	settings         bool
-	settingsTab      int
-	settingsRuntime  string
-	runtimeSettings  domain.RuntimeSettings
+	needsConfirm  bool
+	confirmTitle  string
+	confirmLabel  string
+	confirmAction string
+	confirm       func()
+	settings               bool
+	settingsTab            int
+	settingsRuntime        string
+	settingsRuntimeQuery   string
+	settingsRuntimePopOpen bool
+	settingsProjectID              string
+	settingsProjectPopOpen         bool
+	settingsProjectQuery           string
+	settingsProjectNameID          string
+	settingsProjectNameDraft       string
+	settingsProjectNameFocused     bool
+	settingsProjectIconPopOpen     bool
+	settingsProjectIconText        string
+	settingsProjectModelPopOpen    bool
+	settingsProjectEffortPopOpen   bool
+	settingsProjectWorkspaceMenu   bool
+	runtimeSettings        domain.RuntimeSettings
 	settingsDraft    domain.RuntimeSettings
 	settingsEnvText  map[string]string
 	settingsEnvOpen  bool
@@ -147,12 +178,15 @@ type desktop struct {
 	picker           projectPickerState
 	composingNew         bool
 	newDraft             string
+	newAttachments       []domain.Attachment
 	newDraftFocus        bool
 	newSending           bool
 	newModel             string
 	newRuntime           string
 	newEffort            domain.EffortLevel
 	newServiceTier       domain.ServiceTier
+	newPermMode          domain.PermissionMode
+	newPermMenuOpen      bool
 	newModelPopOpen      bool
 	newEffortPopOpen     bool
 	newSpeedPopOpen      bool
@@ -160,29 +194,43 @@ type desktop struct {
 	modelPopOpen         bool
 	effortPopOpen        bool
 	speedPopOpen         bool
+	effortSliders        map[string]*effortSliderState
+	ultraHints           map[string]*ultraHintState
+	modelSearch          string
+	modelSearchFocus     bool
+	modelProviderTab     string
+	modelPermMenuOpen    bool
+	quickSpeedMenuOpen   bool
 	settingsModelPopOpen bool
 	customModelDraft     string
 	modeMenuOpen         bool
+	hostName             string
+	navHistory           []string
+	navPos               int
 	handoff      handoffView
 	review       domain.Review
 	reviewOpen   bool
 	page         int
 	narrowPage   int
-	search           string
-	searchFocus      bool
-	filterMenuOpen   bool
-	filterProject    string
-	filterActiveOnly bool
+	search             string
+	searchFocus        bool
+	filterMenuOpen     bool
+	projectFilterQuery string
+	projectFilterFocus bool
+	filterProject      string
+	filterProjects     []string
+	filterActiveOnly   bool
 	collapsed        map[string]bool
 	probes               map[string]agent.Info
 	probing              bool
+	probingRT            map[string]bool
 	installJobs          map[string]app.InstallJob
 	installOptions       map[string][]app.InstallOption
 	installPolling       bool
 	installMethodMenu    bool
 }
 
-func Run(client ipc.Client, ensure func(context.Context) error) error {
+func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &desktop{
@@ -200,6 +248,8 @@ func Run(client ipc.Client, ensure func(context.Context) error) error {
 		settingsDraft:   domain.DefaultRuntimeSettings(),
 		settingsEnvText: make(map[string]string),
 		settingsDataDir: client.DataDir,
+		hostName:        localHostDisplayName(),
+		navPos:          -1,
 	}
 	s.prefs = prefs{
 		Language:      "zh-Hans",
@@ -212,6 +262,13 @@ func Run(client ipc.Client, ensure func(context.Context) error) error {
 	}
 	if b, err := os.ReadFile(filepath.Join(client.DataDir, "layout.json")); err == nil {
 		_ = json.Unmarshal(b, &s.prefs)
+	}
+	if loadedSettings, err := app.LoadRuntimeSettings(client.DataDir); err == nil {
+		s.runtimeSettings = loadedSettings
+		s.settingsDraft = loadedSettings.Clone()
+	}
+	if cachedProbes := app.LoadProbeCache(client.DataDir, s.runtimeSettings); len(cachedProbes) > 0 {
+		s.probes = cachedProbes
 	}
 	if s.prefs.LayoutVersion < 2 {
 		s.prefs.LayoutVersion = 2
@@ -232,24 +289,37 @@ func Run(client ipc.Client, ensure func(context.Context) error) error {
 	s.lastPrefs = clonePrefs(s.prefs)
 	s.selected = s.prefs.Thread
 	s.target.Store(s.selected)
+	var closeOnce sync.Once
+	shutdownAll := func() {
+		closeOnce.Do(func() {
+			s.closing.Store(true)
+			s.close()
+			cancel()
+			if onExit != nil {
+				onExit()
+			}
+		})
+	}
+	mygo.App.OnQuit(shutdownAll)
 	mygo.App.WhenReady(func() {
 		s.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:           "akivli",
-			Width:           1420,
-			Height:          900,
-			MinWidth:        700,
-			MinHeight:       540,
-			TitleBarStyle:   mygo.TitleBarHiddenInset,
-			TitleBarHeight:  44,
-			BackgroundColor: "light-dark(#ffffff, #0c0c0f)",
-			Content:         ui.View(s.view),
+			Title:                "Akivli",
+			Width:                1420,
+			Height:               900,
+			MinWidth:             700,
+			MinHeight:            540,
+			TitleBarStyle:        mygo.TitleBarHidden,
+			TitleBarHeight:       44,
+			TrafficLightPosition: &mygo.Point{X: 16, Y: 15},
+			BackgroundColor:      "light-dark(#ffffff, #0c0c0f)",
+			Content:              ui.View(s.view),
 		})
 		s.win.OnClosed(func() { mygo.App.Quit() })
 		go s.writeLoop()
 		go s.watch()
 	})
 	err := mygo.App.Run()
-	s.close()
+	shutdownAll()
 	return err
 }
 
@@ -327,8 +397,11 @@ func (s *desktop) wake() {
 
 func (s *desktop) watch() {
 	attached := false
-	for s.ctx.Err() == nil {
+	for s.ctx.Err() == nil && !s.closing.Load() {
 		if !attached {
+			if s.closing.Load() {
+				return
+			}
 			err := s.ensure(s.ctx)
 			if err != nil {
 				s.post(func() { s.starting, s.connected, s.notice = false, false, err.Error() })
@@ -384,7 +457,18 @@ func (s *desktop) follow(id string, seq int64) bool {
 			}
 		}
 		if len(events) > 0 {
-			_ = s.wait(30 * time.Millisecond)
+			live := false
+			for _, e := range events {
+				switch e.Kind {
+				case "TextDelta", "ToolStarted", "ToolUpdated", "ToolFinished", "RunFinished":
+					live = true
+				}
+			}
+			if live {
+				_ = s.wait(8 * time.Millisecond)
+			} else {
+				_ = s.wait(18 * time.Millisecond)
+			}
 			return true
 		}
 	}
@@ -407,10 +491,27 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 		return
 	}
 	s.snapshot = snap
+	if s.filterProject != "" && s.projectFor(s.filterProject).ID == "" {
+		s.filterProject = ""
+	}
+	if s.project != "" && s.projectFor(s.project).ID == "" {
+		s.project = ""
+	}
 	if s.project == "" && len(snap.Projects) > 0 {
 		s.project = snap.Projects[0].ID
 	}
-	if id == "" && len(snap.Threads) > 0 {
+	if s.selected != "" {
+		if _, ok := s.current(); !ok {
+			s.selected = ""
+			s.prefs.Thread = ""
+			s.target.Store("")
+			if len(snap.Threads) > 0 && !s.composingNew {
+				s.selectThread(snap.Threads[0])
+			}
+			return
+		}
+	}
+	if id == "" && len(snap.Threads) > 0 && !s.composingNew {
 		s.selectThread(snap.Threads[0])
 		return
 	}
@@ -428,6 +529,26 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			if s.prefs.BottomTab == 1 {
 				s.tryAttachTerminal(t.ID)
 			}
+		}
+		if len(view.history) > 0 {
+			present := make(map[string]struct{}, len(snap.Timeline))
+			for _, e := range snap.Timeline {
+				present[e.ID] = struct{}{}
+			}
+			minSeq := int64(0)
+			if len(snap.Timeline) > 0 {
+				minSeq = snap.Timeline[0].Seq
+			}
+			view.history = slices.DeleteFunc(view.history, func(e domain.Entry) bool {
+				if e.Kind != "handoff" || e.Status != "pending" {
+					return false
+				}
+				if snap.HasOlder && e.Seq < minSeq {
+					return false
+				}
+				_, ok := present[e.ID]
+				return !ok
+			})
 		}
 		view.merge(snap.Timeline, snap.HasOlder)
 	}
@@ -462,13 +583,54 @@ func (s *desktop) current() (domain.Thread, bool) {
 	return domain.Thread{}, false
 }
 
+func localHostDisplayName() string {
+	if runtime.GOOS == "darwin" {
+		if out, err := exec.Command("scutil", "--get", "ComputerName").Output(); err == nil {
+			if name := strings.TrimSpace(string(out)); name != "" {
+				return name
+			}
+		}
+	}
+	h, err := os.Hostname()
+	if err != nil || strings.TrimSpace(h) == "" {
+		return "Workstation"
+	}
+	h = strings.TrimSuffix(strings.TrimSpace(h), ".local")
+	h = strings.ReplaceAll(h, "-", " ")
+	return h
+}
+
+func (s *desktop) displayHostName() string {
+	if s.hostName != "" {
+		return s.hostName
+	}
+	s.hostName = localHostDisplayName()
+	return s.hostName
+}
+
 func (s *desktop) selectThread(t domain.Thread) {
+	s.selectThreadWithHistory(t, true)
+}
+
+func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	if s.collapsed == nil {
 		s.collapsed = make(map[string]bool)
 	}
 	s.collapsed[t.ProjectID] = false
 	s.composingNew = false
 	s.settings = false
+	if record && t.ID != "" {
+		if s.navPos < 0 || s.navPos >= len(s.navHistory) || s.navHistory[s.navPos] != t.ID {
+			if s.navPos >= 0 && s.navPos+1 < len(s.navHistory) {
+				s.navHistory = s.navHistory[:s.navPos+1]
+			}
+			s.navHistory = append(s.navHistory, t.ID)
+			if len(s.navHistory) > 32 {
+				s.navHistory = s.navHistory[len(s.navHistory)-32:]
+			}
+			s.navPos = len(s.navHistory) - 1
+		}
+	}
 	if t.ID == s.selected {
 		return
 	}
@@ -481,7 +643,51 @@ func (s *desktop) selectThread(t domain.Thread) {
 	s.refreshPanel()
 }
 
+func (s *desktop) canNavBack() bool {
+	return s.navPos > 0 && len(s.navHistory) > 1
+}
+
+func (s *desktop) canNavForward() bool {
+	return s.navPos >= 0 && s.navPos+1 < len(s.navHistory)
+}
+
+func (s *desktop) navBack() {
+	if !s.canNavBack() {
+		return
+	}
+	s.navPos--
+	id := s.navHistory[s.navPos]
+	for _, th := range s.snapshot.Threads {
+		if th.ID == id {
+			s.selectThreadWithHistory(th, false)
+			return
+		}
+	}
+}
+
+func (s *desktop) navForward() {
+	if !s.canNavForward() {
+		return
+	}
+	s.navPos++
+	id := s.navHistory[s.navPos]
+	for _, th := range s.snapshot.Threads {
+		if th.ID == id {
+			s.selectThreadWithHistory(th, false)
+			return
+		}
+	}
+}
+
 func (s *desktop) call(method string, args, result any, after func(error)) {
+	s.callWithNotice(method, args, result, true, after)
+}
+
+func (s *desktop) callQuiet(method string, args, result any, after func(error)) {
+	s.callWithNotice(method, args, result, false, after)
+}
+
+func (s *desktop) callWithNotice(method string, args, result any, reportNotice bool, after func(error)) {
 	id := domain.ID()
 	s.queue(func(ctx context.Context) {
 		err := s.client.Call(ctx, method, id, args, result)
@@ -490,7 +696,7 @@ func (s *desktop) call(method string, args, result any, after func(error)) {
 			err = s.client.Call(ctx, method, id, args, result)
 		}
 		s.post(func() {
-			if err != nil {
+			if err != nil && reportNotice {
 				s.notice = err.Error()
 			}
 			if after != nil {
@@ -534,11 +740,16 @@ func (s *desktop) steer(id, run string) {
 
 func (s *desktop) sendDraft(id, method, run string) {
 	v := s.session(id)
-	if strings.TrimSpace(v.draft) == "" || v.sending {
+	rawDraft := v.draft
+	text := strings.TrimSpace(rawDraft)
+	var atts []domain.Attachment
+	if method == "run.send" && len(v.attachments) > 0 {
+		atts = append([]domain.Attachment(nil), v.attachments...)
+	}
+	if (text == "" && len(atts) == 0) || v.sending {
 		return
 	}
 	s.setSettled(id, false)
-	text := v.draft
 	if s.writes == nil {
 		// Headless/demo mode: simulate queue or mid-turn steer locally.
 		if method == "run.steer" {
@@ -551,16 +762,20 @@ func (s *desktop) sendDraft(id, method, run string) {
 			newRun := domain.Run{
 				ID: "run-q-" + domain.ID()[:8], ThreadID: id, Kind: "agent",
 				State: domain.Queued, Input: text, CreatedAt: time.Now().UTC(),
+				Attachments: atts,
 			}
 			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
 		}
 		v.draft, v.savedDraft, v.editingDraft = "", "", false
+		if method == "run.send" {
+			v.attachments = nil
+		}
 		v.list.ScrollToEnd()
 		return
 	}
 	s.flushDraft(id)
 	v.sending = true
-	var input any = app.TextParams{ThreadID: id, Text: text}
+	var input any = app.TextParams{ThreadID: id, Text: text, Attachments: atts}
 	if method == "run.steer" {
 		input = app.SteerParams{RunID: run, Text: text}
 	}
@@ -568,7 +783,10 @@ func (s *desktop) sendDraft(id, method, run string) {
 		v.sending = false
 		if err == nil {
 			v.savedDraft = ""
-			if text == v.draft {
+			if method == "run.send" {
+				v.attachments = nil
+			}
+			if rawDraft == v.draft || strings.TrimSpace(v.draft) == text {
 				v.draft = ""
 			}
 			v.editingDraft = v.draft != ""
@@ -682,6 +900,183 @@ func (s *desktop) pickProject() {
 	s.openProjectPicker()
 }
 
+func (s *desktop) projectThreadCount(projectID string) int {
+	n := 0
+	for _, th := range s.snapshot.Threads {
+		if th.ProjectID == projectID {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *desktop) projectHasActiveRun(projectID string) bool {
+	for _, th := range s.snapshot.Threads {
+		if th.ProjectID != projectID {
+			continue
+		}
+		switch s.threadState(th.ID) {
+		case domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
+			return true
+		}
+	}
+	return false
+}
+
+func (s *desktop) upsertProjectLocally(proj domain.Project) {
+	if proj.ID == "" {
+		return
+	}
+	for i := range s.snapshot.Projects {
+		if s.snapshot.Projects[i].ID == proj.ID {
+			s.snapshot.Projects[i] = proj
+			return
+		}
+	}
+	s.snapshot.Projects = append(s.snapshot.Projects, proj)
+}
+
+func (s *desktop) confirmRemoveProject(proj domain.Project) {
+	if proj.ID == "" {
+		return
+	}
+	if s.projectHasActiveRun(proj.ID) {
+		s.notice = fmt.Sprintf(s.tr("Project %q still has an active running session. Stop it before removing."), proj.Name)
+		return
+	}
+	count := s.projectThreadCount(proj.ID)
+	var msg string
+	if count > 0 {
+		msg = fmt.Sprintf(s.tr("Remove project %q from Akivili? This clears %d in-app session(s) only. Local files will NOT be touched:\n%s"), proj.Name, count, proj.Path)
+	} else {
+		msg = fmt.Sprintf(s.tr("Remove project %q from Akivili? Local files will NOT be touched:\n%s"), proj.Name, proj.Path)
+	}
+	s.askWith(s.tr("Remove project"), msg, s.tr("Remove from Akivili"), func() {
+		s.removeProject(proj)
+	})
+}
+
+func (s *desktop) removeProject(proj domain.Project) {
+	if proj.ID == "" {
+		return
+	}
+	if s.writes == nil {
+		s.applyProjectRemovedLocally(proj.ID)
+		return
+	}
+	s.call("project.remove", app.ProjectRemoveParams{ProjectID: proj.ID}, nil, func(err error) {
+		if err == nil {
+			s.applyProjectRemovedLocally(proj.ID)
+		}
+	})
+}
+
+func (s *desktop) applyProjectRemovedLocally(projectID string) {
+	removedThreads := make(map[string]bool)
+	keptThreads := make([]domain.Thread, 0, len(s.snapshot.Threads))
+	for _, th := range s.snapshot.Threads {
+		if th.ProjectID == projectID {
+			removedThreads[th.ID] = true
+			delete(s.sessions, th.ID)
+			delete(s.panels, th.ID)
+			if s.prefs.Settled != nil {
+				delete(s.prefs.Settled, th.ID)
+			}
+			continue
+		}
+		keptThreads = append(keptThreads, th)
+	}
+	s.snapshot.Threads = keptThreads
+
+	keptProjects := make([]domain.Project, 0, len(s.snapshot.Projects))
+	for _, pr := range s.snapshot.Projects {
+		if pr.ID != projectID {
+			keptProjects = append(keptProjects, pr)
+		}
+	}
+	s.snapshot.Projects = keptProjects
+
+	if len(removedThreads) > 0 {
+		keptRuns := make([]domain.Run, 0, len(s.snapshot.Runs))
+		for _, r := range s.snapshot.Runs {
+			if !removedThreads[r.ThreadID] {
+				keptRuns = append(keptRuns, r)
+			}
+		}
+		s.snapshot.Runs = keptRuns
+
+		keptApprovals := make([]domain.Approval, 0, len(s.snapshot.Approvals))
+		for _, a := range s.snapshot.Approvals {
+			if !removedThreads[a.ThreadID] {
+				keptApprovals = append(keptApprovals, a)
+			}
+		}
+		s.snapshot.Approvals = keptApprovals
+
+		keptTasks := make([]domain.Task, 0, len(s.snapshot.Tasks))
+		for _, tk := range s.snapshot.Tasks {
+			if !removedThreads[tk.SourceThreadID] && !removedThreads[tk.TargetThreadID] && !removedThreads[tk.WorkerThreadID] {
+				keptTasks = append(keptTasks, tk)
+			}
+		}
+		s.snapshot.Tasks = keptTasks
+
+		keptNav := make([]string, 0, len(s.navHistory))
+		for _, tid := range s.navHistory {
+			if !removedThreads[tid] {
+				keptNav = append(keptNav, tid)
+			}
+		}
+		s.navHistory = keptNav
+		if s.navPos >= len(s.navHistory) {
+			s.navPos = len(s.navHistory) - 1
+		}
+	}
+
+	if s.filterProject == projectID {
+		s.filterProject = ""
+	}
+	if len(s.filterProjects) > 0 {
+		s.filterProjects = slices.DeleteFunc(slices.Clone(s.filterProjects), func(id string) bool {
+			return id == projectID
+		})
+		if len(s.filterProjects) == 1 {
+			s.filterProject = s.filterProjects[0]
+		}
+	}
+	if s.settingsProjectID == projectID {
+		s.settingsProjectID = ""
+		s.settingsProjectNameID = ""
+		if all := s.sortedAllProjects(); len(all) > 0 {
+			s.settingsProjectID = all[0].ID
+		}
+	}
+	if s.project == projectID {
+		if vis := s.sortedVisibleProjects(); len(vis) > 0 {
+			s.project = vis[0].ID
+		} else if len(s.snapshot.Projects) > 0 {
+			s.project = s.snapshot.Projects[0].ID
+		} else {
+			s.project = ""
+		}
+	}
+	if removedThreads[s.selected] {
+		s.selected = ""
+		s.prefs.Thread = ""
+		s.target.Store("")
+		if len(s.snapshot.Threads) > 0 {
+			s.selectThreadWithHistory(s.snapshot.Threads[0], false)
+		} else {
+			s.composingNew = false
+		}
+	} else if len(s.snapshot.Projects) == 0 {
+		s.composingNew = false
+	}
+	if s.writes != nil {
+		s.wake()
+	}
+}
+
 func (s *desktop) openNewFor(projectID string) {
 	if projectID != "" {
 		s.project = projectID
@@ -696,16 +1091,26 @@ func (s *desktop) openNew() {
 	s.newDraftFocus = true
 	s.newModelPopOpen = false
 	s.newEffortPopOpen = false
+	s.quickSpeedMenuOpen = false
 	s.newProjectMenuOpen = false
 	s.narrowPage = 1
 
-	if s.project == "" && len(s.snapshot.Projects) > 0 {
-		s.project = s.snapshot.Projects[0].ID
+	if s.project == "" {
+		if vis := s.sortedVisibleProjects(); len(vis) > 0 {
+			s.project = vis[0].ID
+		} else if len(s.snapshot.Projects) > 0 {
+			s.project = s.snapshot.Projects[0].ID
+		}
 	}
+	activeProj := s.projectFor(s.project)
 
-	// Remember last-used available runtime + model just like T3 Code
+	// Prefer project-specific default runtime/model/effort/speed when configured;
+	// otherwise remember last-used available runtime + model just like T3 Code.
 	chosenRT := ""
-	if s.prefs.LastRuntime != "" && s.probes[s.prefs.LastRuntime].Available {
+	if activeProj.DefaultRuntime != "" && s.probes[activeProj.DefaultRuntime].Available {
+		chosenRT = activeProj.DefaultRuntime
+	}
+	if chosenRT == "" && s.prefs.LastRuntime != "" && s.probes[s.prefs.LastRuntime].Available {
 		chosenRT = s.prefs.LastRuntime
 	}
 	if chosenRT == "" {
@@ -719,18 +1124,38 @@ func (s *desktop) openNew() {
 	}
 	s.newRuntime = chosenRT
 	cfg := s.runtimeSettings.ConfigFor(chosenRT)
-	if s.prefs.LastRuntime == chosenRT && s.prefs.LastModel != "" {
+	liveModels := s.runtimeModels(chosenRT)
+	projMatchesRT := activeProj.DefaultRuntime == "" || activeProj.DefaultRuntime == chosenRT
+	if projMatchesRT && activeProj.DefaultModel != "" {
+		s.newModel = activeProj.DefaultModel
+	} else if s.prefs.LastRuntime == chosenRT && s.prefs.LastModel != "" &&
+		(len(liveModels) == 0 || s.hasLiveModel(chosenRT, s.prefs.LastModel)) {
 		s.newModel = s.prefs.LastModel
 	} else if cfg.Model != "" {
 		s.newModel = cfg.Model
-	} else if models := domain.KnownModels(chosenRT); len(models) > 0 {
-		s.newModel = models[0]
+	} else if def, ok := s.defaultModelFor(chosenRT); ok {
+		s.newModel = def.ID
 	} else {
 		s.newModel = ""
 	}
-	s.newEffort = cfg.Effort
+	if len(liveModels) == 0 && !s.isProbingRuntime(chosenRT) {
+		s.probe()
+	}
+	if projMatchesRT && activeProj.DefaultEffort != domain.EffortDefault {
+		s.newEffort = activeProj.DefaultEffort
+	} else {
+		s.newEffort = cfg.Effort
+	}
+	s.newPermMode = domain.EffectiveMode("", cfg.Mode)
+	s.newPermMenuOpen = false
 	if chosenRT == "codex" {
-		s.newServiceTier = domain.EffectiveServiceTier("", cfg.ServiceTier)
+		if projMatchesRT && activeProj.DefaultServiceTier != domain.TierDefault {
+			s.newServiceTier = domain.NormalizeServiceTier(activeProj.DefaultServiceTier)
+		} else {
+			// Preserve TierDefault ("") when Akivili settings leave speed blank so each
+			// Codex model inherits its real probed default (including ~/.codex/config.toml).
+			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
+		}
 	} else {
 		s.newServiceTier = domain.TierDefault
 	}
@@ -744,10 +1169,20 @@ func (s *desktop) selectNewModel(rt, model string) {
 	s.prefs.LastRuntime = rt
 	s.prefs.LastModel = s.newModel
 	if prevRT != rt {
-		s.newEffort = s.runtimeSettings.ConfigFor(rt).Effort
+		cfg := s.runtimeSettings.ConfigFor(rt)
+		s.newEffort = cfg.Effort
+		s.newPermMode = domain.EffectiveMode("", cfg.Mode)
 		if rt == "codex" {
-			s.newServiceTier = domain.EffectiveServiceTier("", s.runtimeSettings.ConfigFor(rt).ServiceTier)
+			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
 		} else {
+			s.newServiceTier = domain.TierDefault
+		}
+	}
+	if m, ok := s.findModel(rt, s.newModel); ok {
+		if s.newEffort != domain.EffortDefault && !m.SupportsEffort(s.newEffort) {
+			s.newEffort = domain.EffortDefault
+		}
+		if s.newServiceTier != domain.TierDefault && !m.SupportsServiceTier(s.newServiceTier) {
 			s.newServiceTier = domain.TierDefault
 		}
 	}
@@ -824,7 +1259,8 @@ func deriveSessionTitle(prompt, fallback string) string {
 
 func (s *desktop) sendNewSession() {
 	text := strings.TrimSpace(s.newDraft)
-	if s.project == "" || text == "" || len(s.newDraft) > app.MaxInput || s.newSending {
+	atts := append([]domain.Attachment(nil), s.newAttachments...)
+	if s.project == "" || (text == "" && len(atts) == 0) || len(s.newDraft) > app.MaxInput || s.newSending {
 		return
 	}
 	if len(s.availableRuntimes()) == 0 {
@@ -839,16 +1275,22 @@ func (s *desktop) sendNewSession() {
 	}
 	cfg := s.runtimeSettings.ConfigFor(rt)
 	proj := s.projectFor(s.project)
-	title := deriveSessionTitle(text, proj.Name)
-	rawText := s.newDraft
+	titleFallback := proj.Name
+	if text == "" && len(atts) > 0 {
+		titleFallback = s.tr("Image message")
+	}
+	title := deriveSessionTitle(text, titleFallback)
+	rawText := text
 
 	s.prefs.LastRuntime = rt
 	s.prefs.LastModel = strings.TrimSpace(s.newModel)
 	s.newModelPopOpen = false
 	s.newEffortPopOpen = false
+	s.quickSpeedMenuOpen = false
 	s.newSpeedPopOpen = false
 	s.newProjectMenuOpen = false
 
+	effMode := domain.EffectiveMode(s.newPermMode, cfg.Mode)
 	var tier domain.ServiceTier
 	if rt == "codex" {
 		tier = domain.EffectiveServiceTier(s.newServiceTier, cfg.ServiceTier)
@@ -862,13 +1304,14 @@ func (s *desktop) sendNewSession() {
 			Title:          title,
 			Runtime:        rt,
 			Model:          strings.TrimSpace(s.newModel),
-			PermissionMode: cfg.Mode,
+			PermissionMode: effMode,
 			Effort:         domain.NormalizeEffortLevel(s.newEffort),
 			ServiceTier:    tier,
 			Branch:         proj.Branch,
 		}
 		s.snapshot.Threads = append([]domain.Thread{created}, s.snapshot.Threads...)
 		s.newDraft = ""
+		s.newAttachments = nil
 		s.composingNew = false
 		s.selectThread(created)
 		return
@@ -881,7 +1324,7 @@ func (s *desktop) sendNewSession() {
 		Title:          title,
 		Model:          strings.TrimSpace(s.newModel),
 		Runtime:        rt,
-		PermissionMode: cfg.Mode,
+		PermissionMode: effMode,
 		Effort:         domain.NormalizeEffortLevel(s.newEffort),
 		ServiceTier:    tier,
 	}, &t, func(err error) {
@@ -890,9 +1333,10 @@ func (s *desktop) sendNewSession() {
 			return
 		}
 		s.newDraft = ""
+		s.newAttachments = nil
 		s.composingNew = false
 		s.selectThread(t)
-		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText}, nil, func(sendErr error) {
+		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText, Attachments: atts}, nil, func(sendErr error) {
 			s.newSending = false
 			if sendErr == nil {
 				s.session(t.ID).list.ScrollToEnd()
@@ -903,16 +1347,37 @@ func (s *desktop) sendNewSession() {
 
 func (s *desktop) setThreadMode(threadID string, mode domain.PermissionMode) {
 	m := domain.NormalizePermissionMode(mode)
-	s.updateThreadConfig(threadID, nil, nil, &m, nil)
+	s.updateThreadConfig(threadID, nil, nil, nil, &m, nil)
 }
 
-func (s *desktop) updateThreadConfig(threadID string, model *string, effort *domain.EffortLevel, mode *domain.PermissionMode, tier *domain.ServiceTier) {
+func (s *desktop) updateThreadConfig(threadID string, runtimeID *string, model *string, effort *domain.EffortLevel, mode *domain.PermissionMode, tier *domain.ServiceTier) {
 	if threadID == "" {
 		return
 	}
-	// Update local snapshot optimistically so dragging sliders and picking models feels instantaneous.
+	// Update local snapshot optimistically so switching agents, dragging sliders,
+	// and picking models feels instantaneous.
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == threadID {
+			if runtimeID != nil {
+				nextRT := strings.ToLower(strings.TrimSpace(*runtimeID))
+				if nextRT != "" && nextRT != s.snapshot.Threads[i].Runtime {
+					prevRT := s.snapshot.Threads[i].Runtime
+					if s.snapshot.Threads[i].RuntimeSessions == nil {
+						s.snapshot.Threads[i].RuntimeSessions = make(map[string]string)
+					}
+					if s.snapshot.Threads[i].ProviderID != "" {
+						s.snapshot.Threads[i].RuntimeSessions[prevRT] = s.snapshot.Threads[i].ProviderID
+					}
+					s.snapshot.Threads[i].Runtime = nextRT
+					s.snapshot.Threads[i].ProviderID = s.snapshot.Threads[i].RuntimeSessions[nextRT]
+					if model == nil {
+						s.snapshot.Threads[i].Model = ""
+					}
+					if nextRT != "codex" && tier == nil {
+						s.snapshot.Threads[i].ServiceTier = ""
+					}
+				}
+			}
 			if model != nil {
 				s.snapshot.Threads[i].Model = strings.TrimSpace(*model)
 			}
@@ -923,7 +1388,11 @@ func (s *desktop) updateThreadConfig(threadID string, model *string, effort *dom
 				s.snapshot.Threads[i].PermissionMode = domain.NormalizePermissionMode(*mode)
 			}
 			if tier != nil {
-				s.snapshot.Threads[i].ServiceTier = domain.NormalizeServiceTier(*tier)
+				if s.snapshot.Threads[i].Runtime == "codex" {
+					s.snapshot.Threads[i].ServiceTier = domain.NormalizeServiceTier(*tier)
+				} else {
+					s.snapshot.Threads[i].ServiceTier = ""
+				}
 			}
 			break
 		}
@@ -933,6 +1402,7 @@ func (s *desktop) updateThreadConfig(threadID string, model *string, effort *dom
 	}
 	s.call("thread.config", app.ThreadConfigParams{
 		ThreadID:       threadID,
+		Runtime:        runtimeID,
 		Model:          model,
 		Effort:         effort,
 		PermissionMode: mode,
@@ -961,9 +1431,12 @@ func (s *desktop) effectiveThreadEffort(t domain.Thread) domain.EffortLevel {
 func (s *desktop) effectiveThreadSpeed(t domain.Thread) domain.ServiceTier {
 	s.ensureSettingsInit()
 	if t.Runtime != "codex" {
-		return domain.TierStandard
+		return domain.TierDefault
 	}
-	return domain.EffectiveServiceTier(t.ServiceTier, s.runtimeSettings.ConfigFor("codex").ServiceTier)
+	if strings.TrimSpace(string(t.ServiceTier)) != "" {
+		return domain.NormalizeServiceTier(t.ServiceTier)
+	}
+	return domain.NormalizeServiceTier(s.runtimeSettings.ConfigFor("codex").ServiceTier)
 }
 
 func (s *desktop) ensureSettingsInit() {
@@ -1021,6 +1494,254 @@ func (s *desktop) openSettings(tab int, rt string) {
 			s.probe()
 		}
 	}
+}
+
+// openProjectSettings jumps straight into Settings -> Projects focused on projectID.
+func (s *desktop) openProjectSettings(projectID string) {
+	s.filterMenuOpen = false
+	s.newProjectMenuOpen = false
+	s.settingsProjectPopOpen = false
+	s.settingsProjectIconPopOpen = false
+	s.settingsProjectModelPopOpen = false
+	s.settingsProjectEffortPopOpen = false
+	s.settingsProjectWorkspaceMenu = false
+	if projectID != "" {
+		s.settingsProjectID = projectID
+	} else if s.settingsProjectID == "" {
+		if all := s.sortedAllProjects(); len(all) > 0 {
+			s.settingsProjectID = all[0].ID
+		}
+	}
+	s.settingsProjectNameID = ""
+	s.openSettings(5, "")
+}
+
+// sortedVisibleProjects returns non-archived projects sorted pinned-first, then alphabetically.
+func (s *desktop) sortedVisibleProjects() []domain.Project {
+	out := make([]domain.Project, 0, len(s.snapshot.Projects))
+	for _, pr := range s.snapshot.Projects {
+		if !pr.Archived {
+			out = append(out, pr)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Pinned != out[j].Pinned {
+			return out[i].Pinned
+		}
+		ni, nj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return out[i].Path < out[j].Path
+	})
+	return out
+}
+
+// sortedAllProjects returns active projects (pinned first, alphabetical) followed by archived projects.
+func (s *desktop) sortedAllProjects() []domain.Project {
+	active := s.sortedVisibleProjects()
+	archived := make([]domain.Project, 0)
+	for _, pr := range s.snapshot.Projects {
+		if pr.Archived {
+			archived = append(archived, pr)
+		}
+	}
+	sort.SliceStable(archived, func(i, j int) bool {
+		ni, nj := strings.ToLower(archived[i].Name), strings.ToLower(archived[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return archived[i].Path < archived[j].Path
+	})
+	return append(active, archived...)
+}
+
+// activeFilterProjectIDs returns the currently selected sidebar project filter IDs,
+// skipping removed or archived projects and staying compatible with single-project s.filterProject.
+func (s *desktop) activeFilterProjectIDs() []string {
+	var raw []string
+	if len(s.filterProjects) > 0 {
+		raw = s.filterProjects
+	} else if s.filterProject != "" {
+		raw = []string{s.filterProject}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, id := range raw {
+		if id == "" || seen[id] {
+			continue
+		}
+		pr := s.projectFor(id)
+		if pr.ID == "" || pr.Archived {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func (s *desktop) isProjectFiltered(projectID string) bool {
+	return slices.Contains(s.activeFilterProjectIDs(), projectID)
+}
+
+func (s *desktop) setSingleProjectFilter(projectID string) {
+	if projectID == "" {
+		s.clearProjectFilter()
+		return
+	}
+	s.filterProject = projectID
+	s.filterProjects = []string{projectID}
+}
+
+func (s *desktop) toggleProjectFilterKey(projectID string) {
+	if projectID == "" {
+		return
+	}
+	cur := s.activeFilterProjectIDs()
+	if idx := slices.Index(cur, projectID); idx >= 0 {
+		cur = slices.Delete(cur, idx, idx+1)
+	} else {
+		cur = append(cur, projectID)
+	}
+	s.filterProjects = cur
+	if len(cur) == 1 {
+		s.filterProject = cur[0]
+	} else {
+		s.filterProject = ""
+	}
+}
+
+func (s *desktop) clearProjectFilter() {
+	s.filterProject = ""
+	s.filterProjects = nil
+}
+
+func (s *desktop) updateProject(params app.ProjectUpdateParams) {
+	if strings.TrimSpace(params.ProjectID) == "" {
+		return
+	}
+	s.applyProjectUpdatedLocally(params)
+	if s.writes == nil {
+		return
+	}
+	var updated domain.Project
+	s.call("project.update", params, &updated, func(err error) {
+		if err == nil && updated.ID != "" {
+			s.upsertProjectLocally(updated)
+		}
+	})
+}
+
+func (s *desktop) applyProjectUpdatedLocally(params app.ProjectUpdateParams) {
+	for i := range s.snapshot.Projects {
+		pr := &s.snapshot.Projects[i]
+		if pr.ID != params.ProjectID {
+			continue
+		}
+		if params.Name != nil {
+			if name := strings.TrimSpace(*params.Name); name != "" {
+				pr.Name = name
+			}
+		}
+		if params.ResetIcon {
+			pr.Icon = nil
+		} else if params.Icon != nil {
+			if params.Icon.IsZero() {
+				pr.Icon = nil
+			} else {
+				ic := *params.Icon
+				pr.Icon = &ic
+			}
+		}
+		if params.Pinned != nil {
+			pr.Pinned = *params.Pinned
+		}
+		if params.Archived != nil {
+			pr.Archived = *params.Archived
+			if pr.Archived {
+				// Archived projects are removed from active sidebar filters (matching T3 Code).
+				if s.filterProject == pr.ID {
+					s.filterProject = ""
+				}
+				if len(s.filterProjects) > 0 {
+					s.filterProjects = slices.DeleteFunc(slices.Clone(s.filterProjects), func(id string) bool {
+						return id == pr.ID
+					})
+					if len(s.filterProjects) == 1 {
+						s.filterProject = s.filterProjects[0]
+					}
+				}
+			}
+		}
+		if params.ResetModelDefaults {
+			pr.DefaultRuntime = ""
+			pr.DefaultModel = ""
+			pr.DefaultEffort = domain.EffortDefault
+			pr.DefaultServiceTier = domain.TierDefault
+		} else {
+			if params.DefaultRuntime != nil {
+				pr.DefaultRuntime = strings.ToLower(strings.TrimSpace(*params.DefaultRuntime))
+			}
+			if params.DefaultModel != nil {
+				pr.DefaultModel = strings.TrimSpace(*params.DefaultModel)
+			}
+			if params.DefaultEffort != nil {
+				pr.DefaultEffort = domain.NormalizeEffortLevel(*params.DefaultEffort)
+			}
+			if params.DefaultServiceTier != nil {
+				pr.DefaultServiceTier = domain.NormalizeServiceTier(*params.DefaultServiceTier)
+			}
+		}
+		if params.WorkspaceMode != nil {
+			pr.WorkspaceMode = domain.NormalizeWorkspaceMode(*params.WorkspaceMode)
+		}
+		break
+	}
+}
+
+func (s *desktop) isFavoriteModel(rt, modelID string) bool {
+	if s.prefs.FavoriteModels == nil {
+		return false
+	}
+	return s.prefs.FavoriteModels[strings.ToLower(strings.TrimSpace(rt))+":"+strings.ToLower(strings.TrimSpace(modelID))]
+}
+
+func (s *desktop) toggleFavoriteModel(rt, modelID string) {
+	key := strings.ToLower(strings.TrimSpace(rt)) + ":" + strings.ToLower(strings.TrimSpace(modelID))
+	if key == ":" {
+		return
+	}
+	if s.prefs.FavoriteModels == nil {
+		s.prefs.FavoriteModels = make(map[string]bool)
+	}
+	if s.prefs.FavoriteModels[key] {
+		delete(s.prefs.FavoriteModels, key)
+	} else {
+		s.prefs.FavoriteModels[key] = true
+	}
+}
+
+func (s *desktop) openFolderInOS(dirPath string) {
+	p := strings.TrimSpace(dirPath)
+	if p == "" {
+		return
+	}
+	go func() {
+		var cmd *exec.Cmd
+		switch runtime.GOOS {
+		case "darwin":
+			cmd = exec.Command("open", p)
+		case "windows":
+			cmd = exec.Command("explorer", p)
+		default:
+			cmd = exec.Command("xdg-open", p)
+		}
+		_ = cmd.Start()
+	}()
 }
 
 func (s *desktop) anyInstallRunning() bool {
@@ -1251,7 +1972,7 @@ func (s *desktop) saveRuntimeSettings() {
 
 func (s *desktop) resetRuntimeDraft(rt string) {
 	s.ensureSettingsInit()
-	s.settingsDraft.Runtimes[rt] = domain.RuntimeConfig{Mode: domain.ModeDefault}
+	s.settingsDraft.Runtimes[rt] = domain.RuntimeConfig{Mode: domain.DefaultPermissionMode}
 	s.settingsEnvText[rt] = ""
 	s.settingsErr = ""
 	s.settingsSaved = false
@@ -1276,21 +1997,92 @@ func (s *desktop) pickExecutable(rt string) {
 	}()
 }
 
+func (s *desktop) isProbingRuntime(rt string) bool {
+	if s.probingRT != nil && s.probingRT[rt] {
+		return true
+	}
+	return s.probing && len(s.probingRT) == 0
+}
+
 func (s *desktop) probe() {
-	if s.probing || s.ctx == nil {
+	s.probeWith(false)
+}
+
+func (s *desktop) probeForce() {
+	s.probeWith(true)
+}
+
+func (s *desktop) probeWith(force bool) {
+	if s.ctx == nil {
 		return
 	}
-	s.probing = true
-	go func() {
-		var data map[string]agent.Info
-		err := s.client.Call(s.ctx, "probe", "", nil, &data)
-		s.post(func() {
-			s.probing = false
-			if err == nil {
-				s.probes = data
+	if s.probes == nil {
+		s.probes = make(map[string]agent.Info, len(domain.KnownRuntimes))
+	}
+	if s.probingRT == nil {
+		s.probingRT = make(map[string]bool, len(domain.KnownRuntimes))
+	}
+	// If local UI cache wasn't populated yet, hydrate immediately from the daemon's cached catalog
+	// (<1ms) while live per-runtime probes refresh silently in the background.
+	if !force && len(s.probes) == 0 {
+		go func() {
+			var cached map[string]agent.Info
+			if err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{CachedOnly: true}, &cached); err == nil && len(cached) > 0 {
+				s.post(func() {
+					if s.probes == nil {
+						s.probes = make(map[string]agent.Info, len(domain.KnownRuntimes))
+					}
+					for k, v := range cached {
+						if cur, exists := s.probes[k]; !exists || len(cur.Models) == 0 {
+							s.probes[k] = v
+						}
+					}
+				})
 			}
-		})
-	}()
+		}()
+	}
+	launched := false
+	for _, rtID := range domain.KnownRuntimes {
+		rt := rtID
+		if s.probingRT[rt] {
+			continue
+		}
+		s.probingRT[rt] = true
+		launched = true
+		go func() {
+			var data map[string]agent.Info
+			err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, Force: force}, &data)
+			s.post(func() {
+				delete(s.probingRT, rt)
+				s.probing = len(s.probingRT) > 0
+				if err == nil {
+					if s.probes == nil {
+						s.probes = make(map[string]agent.Info, len(domain.KnownRuntimes))
+					}
+					for k, v := range data {
+						s.probes[k] = v
+					}
+					// If composer is open and waiting on real models (or holding a stale non-existent LastModel),
+					// hydrate it with the provider's real default model.
+					if info, ok := data[rt]; ok && len(info.Models) > 0 {
+						if s.composingNew && s.newRuntime == rt {
+							staleLast := s.newModel != "" && s.newModel == s.prefs.LastModel && !s.hasLiveModel(rt, s.newModel)
+							if s.newModel == "" || staleLast {
+								if cfgModel := strings.TrimSpace(s.runtimeSettings.ConfigFor(rt).Model); cfgModel != "" {
+									s.newModel = cfgModel
+								} else if def, ok := s.defaultModelFor(rt); ok {
+									s.newModel = def.ID
+								}
+							}
+						}
+					}
+				}
+			})
+		}()
+	}
+	if launched {
+		s.probing = true
+	}
 }
 
 func (s *desktop) isSettled(id string) bool {

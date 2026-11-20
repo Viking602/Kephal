@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"akivli/internal/domain"
 	agent "akivli/internal/runtime"
@@ -32,9 +33,12 @@ type ThreadModeParams struct {
 	PermissionMode domain.PermissionMode `json:"PermissionMode"`
 }
 
-// ThreadConfigParams updates an existing session's model, thinking effort, permission mode, and/or speed tier.
+// ThreadConfigParams updates an existing session's runtime agent, model, thinking effort,
+// permission mode, and/or speed tier. Switching runtime mid-session preserves per-agent
+// native session bindings and prepares seamless context conversion for the target agent.
 type ThreadConfigParams struct {
 	ThreadID       string                 `json:"ThreadID"`
+	Runtime        *string                `json:"Runtime,omitempty"`
 	Model          *string                `json:"Model,omitempty"`
 	Effort         *domain.EffortLevel    `json:"Effort,omitempty"`
 	PermissionMode *domain.PermissionMode `json:"PermissionMode,omitempty"`
@@ -170,7 +174,167 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 		return SettingsState{}, err
 	}
 	a.settings = clean
+	a.invalidateProbeCache("")
 	return a.settingsState(clean), nil
+}
+
+func (a *App) invalidateProbeCache(rt string) {
+	a.probeMu.Lock()
+	if a.probeCache != nil {
+		if rt == "" {
+			clear(a.probeCache)
+		} else {
+			delete(a.probeCache, rt)
+		}
+	}
+	snap := a.snapshotProbeCacheLocked()
+	a.probeMu.Unlock()
+	a.persistProbeCache(snap)
+}
+
+func (a *App) snapshotProbeCacheLocked() map[string]cachedProbe {
+	snap := make(map[string]cachedProbe, len(a.probeCache))
+	for k, v := range a.probeCache {
+		snap[k] = v
+	}
+	return snap
+}
+
+func (a *App) persistProbeCache(snap map[string]cachedProbe) {
+	if strings.TrimSpace(a.dataDir) == "" {
+		return
+	}
+	a.probeSaveMu.Lock()
+	defer a.probeSaveMu.Unlock()
+	_ = saveProbeCacheEntries(a.dataDir, snap)
+}
+
+func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, force bool) agent.Info {
+	cfgHash := probeConfigHash(rt, cfg)
+	a.probeMu.Lock()
+	if !force {
+		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
+			ttl := probeFreshTTL
+			if !entry.info.Available || len(entry.info.Models) == 0 {
+				// Retry empty/unavailable probes quickly instead of pinning an empty picker.
+				ttl = probeEmptyTTL
+			}
+			if time.Since(entry.updatedAt) < ttl {
+				a.probeMu.Unlock()
+				return entry.info
+			}
+		}
+	}
+	if a.probeInFlight == nil {
+		a.probeInFlight = make(map[string]*probeCall)
+	}
+	// Singleflight: join an already-running live probe for the same runtime+config
+	// instead of spawning duplicate CLI subprocesses on startup.
+	if existing, ok := a.probeInFlight[rt]; ok && existing.configHash == cfgHash && (!force || existing.force) {
+		a.probeMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.info
+		case <-ctx.Done():
+			a.probeMu.Lock()
+			entry, hasCached := a.probeCache[rt]
+			a.probeMu.Unlock()
+			if hasCached && entry.configHash == cfgHash {
+				return entry.info
+			}
+			return agent.Info{}
+		}
+	}
+	call := &probeCall{done: make(chan struct{}), configHash: cfgHash, force: force}
+	a.probeInFlight[rt] = call
+	a.probeMu.Unlock()
+
+	var info agent.Info
+	if c, ok := ad.(agent.Configurable); ok {
+		info = c.ProbeWith(ctx, cfg)
+	} else {
+		info = ad.Probe(ctx)
+	}
+
+	a.probeMu.Lock()
+	if a.probeCache == nil {
+		a.probeCache = make(map[string]cachedProbe)
+	}
+	a.probeCache[rt] = cachedProbe{info: info, configHash: cfgHash, updatedAt: time.Now()}
+	if a.probeInFlight[rt] == call {
+		delete(a.probeInFlight, rt)
+	}
+	call.info = info
+	close(call.done)
+	snap := a.snapshotProbeCacheLocked()
+	a.probeMu.Unlock()
+
+	a.persistProbeCache(snap)
+	return info
+}
+
+// WarmProbes refreshes stale or missing runtime probes in parallel in the background
+// right after daemon startup so fresh model lists are ready without blocking the UI.
+func (a *App) WarmProbes(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	settings := a.runtimeSettings()
+	var workers sync.WaitGroup
+	for key, adapter := range a.adapters {
+		k, ad := key, adapter
+		cfg := settings.ConfigFor(k)
+		workers.Go(func() {
+			_ = a.probeOne(ctx, k, ad, cfg, false)
+		})
+	}
+	workers.Wait()
+}
+
+func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[string]agent.Info {
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	out := make(map[string]agent.Info, len(a.probeCache))
+	for k, entry := range a.probeCache {
+		if rt != "" && k != rt {
+			continue
+		}
+		if entry.configHash == probeConfigHash(k, settings.ConfigFor(k)) && entry.info.Available {
+			out[k] = entry.info
+		}
+	}
+	return out
+}
+
+func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent.Info {
+	settings := a.runtimeSettings()
+	rt := strings.ToLower(strings.TrimSpace(p.Runtime))
+	if p.CachedOnly {
+		return a.cachedRuntimes(settings, rt)
+	}
+	if rt != "" {
+		ad, ok := a.adapters[rt]
+		if !ok {
+			return map[string]agent.Info{}
+		}
+		info := a.probeOne(ctx, rt, ad, settings.ConfigFor(rt), p.Force)
+		return map[string]agent.Info{rt: info}
+	}
+	out := make(map[string]agent.Info, len(a.adapters))
+	var workers sync.WaitGroup
+	var mu sync.Mutex
+	for key, adapter := range a.adapters {
+		k, ad := key, adapter
+		cfg := settings.ConfigFor(k)
+		workers.Go(func() {
+			info := a.probeOne(ctx, k, ad, cfg, p.Force)
+			mu.Lock()
+			out[k] = info
+			mu.Unlock()
+		})
+	}
+	workers.Wait()
+	return out
 }
 
 // ProbeAllWithConfig probes every registered runtime using persisted launch settings.

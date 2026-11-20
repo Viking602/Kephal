@@ -3,9 +3,14 @@
 package platform
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
+
+func ShutdownSignals() []os.Signal {
+	return []os.Signal{os.Interrupt, syscall.SIGTERM}
+}
 
 func startOwned(cmd *exec.Cmd) (func(), error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

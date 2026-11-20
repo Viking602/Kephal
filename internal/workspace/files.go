@@ -216,6 +216,9 @@ func SaveFile(dir, rel, expected, text string) (File, error) {
 }
 
 func Diff(ctx context.Context, t domain.Thread, change Change) (FileDiff, error) {
+	if !t.HasGitBaseline() {
+		return FileDiff{}, fmt.Errorf("%w: git diff requires a Git repository with an initial commit", domain.ErrInvalid)
+	}
 	name, err := fileName(change.Path)
 	if err != nil {
 		return FileDiff{}, err

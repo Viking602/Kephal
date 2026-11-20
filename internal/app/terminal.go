@@ -128,6 +128,27 @@ func (a *App) terminal(_ context.Context, req ipc.Request) (any, error) {
 	}
 }
 
+func (a *App) closeThreadTerminals(threadIDs []string) {
+	if len(threadIDs) == 0 {
+		return
+	}
+	a.terminals.mu.Lock()
+	var toClose []*terminalSession
+	for _, tid := range threadIDs {
+		if s, ok := a.terminals.sessions[tid]; ok {
+			delete(a.terminals.sessions, tid)
+			toClose = append(toClose, s)
+		}
+	}
+	a.terminals.mu.Unlock()
+	for _, s := range toClose {
+		if s.mirror != nil {
+			s.mirror.Close()
+		}
+		_ = s.term.Close()
+	}
+}
+
 func (a *App) closeTerminals() {
 	a.terminals.mu.Lock()
 	defer a.terminals.mu.Unlock()

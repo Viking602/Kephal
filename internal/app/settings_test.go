@@ -57,34 +57,34 @@ func TestRuntimeSettingsAndThreadPermissionModes(t *testing.T) {
 		return nil
 	}
 
-	// Default settings.get returns clean defaults and command previews
+	// Default settings.get returns clean full-access defaults (T3 Code & Synara convention) and command previews
 	var state SettingsState
 	if err := call("settings.get", "", nil, &state); err != nil {
 		t.Fatalf("settings.get: %v", err)
 	}
-	if state.Settings.ConfigFor("codex").Mode != domain.ModeDefault || state.DataDir != root {
+	if state.Settings.ConfigFor("codex").Mode != domain.ModeFullAccess || state.DataDir != root {
 		t.Fatalf("unexpected initial settings: %+v", state)
 	}
-	if !strings.Contains(state.Previews["claude"].CommandLine, "--permission-mode plan") {
+	if !strings.Contains(state.Previews["claude"].CommandLine, "--dangerously-skip-permissions") {
 		t.Fatalf("unexpected default claude preview: %+v", state.Previews["claude"])
 	}
 
-	// Save bypass settings for all three runtimes
+	// Save explicit permission modes (including legacy "bypass" / "default" alias normalization)
 	updated := domain.DefaultRuntimeSettings()
-	updated.Runtimes["codex"] = domain.RuntimeConfig{Mode: domain.ModeBypass, Model: "gpt-5.3-codex"}
-	updated.Runtimes["claude"] = domain.RuntimeConfig{Mode: domain.ModeBypass, ExtraArgs: "--max-budget-usd 5"}
-	updated.Runtimes["agy"] = domain.RuntimeConfig{Mode: domain.ModeBypass}
+	updated.Runtimes["codex"] = domain.RuntimeConfig{Mode: domain.ModeFullAccess, Model: "gpt-5.3-codex"}
+	updated.Runtimes["claude"] = domain.RuntimeConfig{Mode: domain.PermissionMode("bypass"), ExtraArgs: "--max-budget-usd 5"}
+	updated.Runtimes["agy"] = domain.RuntimeConfig{Mode: domain.ModeAutoAcceptEdits}
 	if err := call("settings.save", "save-settings-1", updated, &state); err != nil {
 		t.Fatalf("settings.save: %v", err)
 	}
 	if !strings.Contains(state.Previews["codex"].CommandLine, "approval_policy=never") {
-		t.Fatalf("codex preview missing bypass: %+v", state.Previews["codex"])
+		t.Fatalf("codex preview missing full-access: %+v", state.Previews["codex"])
 	}
 	if !strings.Contains(state.Previews["claude"].CommandLine, "--dangerously-skip-permissions") {
-		t.Fatalf("claude preview missing bypass: %+v", state.Previews["claude"])
+		t.Fatalf("claude preview missing full-access: %+v", state.Previews["claude"])
 	}
-	if !strings.Contains(state.Previews["agy"].CommandLine, "--dangerously-skip-permissions") {
-		t.Fatalf("agy preview missing bypass: %+v", state.Previews["agy"])
+	if !strings.Contains(state.Previews["agy"].CommandLine, "--mode accept-edits") {
+		t.Fatalf("agy preview missing accept-edits: %+v", state.Previews["agy"])
 	}
 
 	// Invalid extra args must fail validation

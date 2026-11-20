@@ -28,7 +28,8 @@ type Info struct {
 	Name, Path, Version, Diagnostic string
 	Available                       bool
 	Capabilities                    map[string]Capability
-	Launch                          *LaunchPreview `json:"Launch,omitempty"`
+	Models                          []domain.ModelInfo `json:"Models,omitempty"`
+	Launch                          *LaunchPreview     `json:"Launch,omitempty"`
 }
 
 type Spec struct {

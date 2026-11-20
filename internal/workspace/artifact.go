@@ -24,6 +24,9 @@ type Snapshot struct {
 }
 
 func Capture(ctx context.Context, t domain.Thread) (Snapshot, error) {
+	if !t.HasGitBaseline() {
+		return Snapshot{Files: []SnapshotFile{}}, nil
+	}
 	changes, err := Changes(ctx, t)
 	if err != nil {
 		return Snapshot{}, err

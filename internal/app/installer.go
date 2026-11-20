@@ -424,4 +424,7 @@ func (a *App) finishInstall(rt string, state InstallState, message, binPath, ver
 	j.FinishedAt = time.Now().UTC()
 	a.installer.jobs[rt] = j
 	a.installer.mu.Unlock()
+	if state == InstallSucceeded {
+		a.invalidateProbeCache(rt)
+	}
 }

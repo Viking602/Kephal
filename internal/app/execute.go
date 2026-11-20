@@ -44,7 +44,7 @@ func (s *streamSink) Update(u agent.Update) error {
 	} else {
 		s.batch = append(s.batch, store.Update(u))
 	}
-	if len(s.batch) >= 32 {
+	if len(s.batch) >= 16 {
 		s.flushLocked()
 	}
 	return s.err
@@ -104,7 +104,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 	stop := make(chan struct{})
 	go func() {
 		defer close(drained)
-		tick := time.NewTicker(33 * time.Millisecond)
+		tick := time.NewTicker(18 * time.Millisecond)
 		defer tick.Stop()
 		for {
 			select {
@@ -134,6 +134,11 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		}
 	} else if adapter := a.adapters[t.Runtime]; adapter != nil {
 		spec := agent.Spec{Thread: t, Run: r, Config: a.runtimeConfig(t.Runtime)}
+		if r.Kind == "agent" {
+			if bridged, ok := a.prepareSessionInput(t, r); ok {
+				spec.Run.Input = bridged
+			}
+		}
 		if t.Runtime == "codex" && r.Kind == "agent" {
 			var revoke func()
 			spec.Tools, revoke = a.issueTools(r)
@@ -167,13 +172,17 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 	}
 	close(stop)
 	<-drained
-	if err := sink.flush(); err != nil {
-		outcome = agent.Result(domain.NeedsReconcile, "Could not persist the runtime stream: "+err.Error())
+	if (parent.Err() != nil || a.isStopping()) && outcome.State != domain.Completed && outcome.State != domain.Cancelled {
+		outcome = agent.Result(domain.Interrupted, "Stopped when the application closed.")
+		follow = store.Followup{}
+	}
+	if err := sink.flush(); err != nil && outcome.State != domain.Interrupted {
+		outcome = agent.Result(domain.Failed, "Could not persist the runtime stream: "+err.Error())
 		follow = store.Followup{}
 	}
 	if outcome.State != domain.Completed && outcome.State != domain.Failed && outcome.State != domain.Cancelled &&
 		outcome.State != domain.Interrupted && outcome.State != domain.NeedsReconcile {
-		outcome = agent.Result(domain.NeedsReconcile, "The provider did not report a known terminal state.")
+		outcome = agent.Result(domain.Failed, "The provider did not report a known terminal state.")
 	}
 	if err := a.db.Finish(journal, r, outcome.State, source, outcome.Detail, artifact, follow); err != nil {
 		slog.Error("persist terminal state", "run", r.ID, "error", err)

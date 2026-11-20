@@ -1,0 +1,636 @@
+package ui
+
+import (
+	"net/url"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"akivli/internal/domain"
+	"github.com/egoist/mygo/ui"
+	mmd "github.com/egoist/mygo/ui/markdown"
+	"github.com/lobehub/lobe-mygo/pkg/code"
+	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
+	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+)
+
+// Pure-vector full-color file-type icons (viewBox 0 0 24 24, no <text> elements
+// so MyGo's native SVG rasterizer renders them sharp at every HiDPI scale).
+var (
+	fileIconGo = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M11.3 9.2A4.5 4.5 0 1 0 11.6 12.6H7.6" stroke="#00ADD8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+		<ellipse cx="17.6" cy="12" rx="4.2" ry="4.5" stroke="#00ADD8" stroke-width="2.6"/>
+	</svg>`))
+
+	fileIconTS = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="2" y="2" width="20" height="20" rx="4" fill="#3178C6"/>
+		<path d="M5.2 10.5H12.2M8.7 10.5V18.3" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round"/>
+		<path d="M18.6 11.7C18 10.8 17 10.4 15.9 10.5C14.5 10.6 13.7 11.4 13.7 12.4C13.7 13.5 14.5 14 16.1 14.4C17.7 14.8 18.8 15.4 18.8 16.7C18.8 17.9 17.6 18.7 16 18.7C14.6 18.7 13.6 18.1 13 17.2" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconJS = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="2" y="2" width="20" height="20" rx="4" fill="#F0C419"/>
+		<path d="M10.4 10.3V16.1C10.4 17.6 9.4 18.6 7.9 18.6C6.8 18.6 6 18.1 5.5 17.3" stroke="#1E293B" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+		<path d="M18.6 11.7C18 10.8 17 10.4 15.9 10.5C14.5 10.6 13.7 11.4 13.7 12.4C13.7 13.5 14.5 14 16.1 14.4C17.7 14.8 18.8 15.4 18.8 16.7C18.8 17.9 17.6 18.7 16 18.7C14.6 18.7 13.6 18.1 13 17.2" stroke="#1E293B" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconTSX = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<circle cx="12" cy="12" r="2.2" fill="#2563EB"/>
+		<ellipse cx="12" cy="12" rx="9.5" ry="3.9" stroke="#2563EB" stroke-width="1.7"/>
+		<ellipse cx="12" cy="12" rx="9.5" ry="3.9" transform="rotate(60 12 12)" stroke="#2563EB" stroke-width="1.7"/>
+		<ellipse cx="12" cy="12" rx="9.5" ry="3.9" transform="rotate(120 12 12)" stroke="#2563EB" stroke-width="1.7"/>
+	</svg>`))
+
+	fileIconJSX = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<circle cx="12" cy="12" r="2.2" fill="#06B6D4"/>
+		<ellipse cx="12" cy="12" rx="9.5" ry="3.9" stroke="#06B6D4" stroke-width="1.7"/>
+		<ellipse cx="12" cy="12" rx="9.5" ry="3.9" transform="rotate(60 12 12)" stroke="#06B6D4" stroke-width="1.7"/>
+		<ellipse cx="12" cy="12" rx="9.5" ry="3.9" transform="rotate(120 12 12)" stroke="#06B6D4" stroke-width="1.7"/>
+	</svg>`))
+
+	fileIconVue = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<polygon points="1.8,4 6.2,4 12,14 17.8,4 22.2,4 12,21.4" fill="#41B883"/>
+		<polygon points="6.2,4 9.7,4 12,8 14.3,4 17.8,4 12,14" fill="#35495E"/>
+	</svg>`))
+
+	fileIconSvelte = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M16.8 4.4C14.7 2.8 11.7 3 9.8 4.7L6.3 7.8C4.8 9.2 4.4 11.4 5.3 13.2C4.6 15.1 5.2 17.4 7 18.8C9.1 20.4 12.1 20.2 14 18.5L17.5 15.4C19 14 19.4 11.8 18.5 10C19.2 8.1 18.6 5.8 16.8 4.4Z" stroke="#FF3E00" stroke-width="2.2" stroke-linejoin="round"/>
+		<path d="M9.6 14.5C8.5 13.7 8.4 12.1 9.4 11.2L12.8 8.2C13.7 7.4 15.1 7.5 15.9 8.3" stroke="#FF3E00" stroke-width="2" stroke-linecap="round"/>
+		<path d="M14.4 9.5C15.5 10.3 15.6 11.9 14.6 12.8L11.2 15.8C10.3 16.6 8.9 16.5 8.1 15.7" stroke="#FF3E00" stroke-width="2" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconHTML = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M8.5 7 3.2 12l5.3 5M15.5 7l5.3 5-5.3 5M13.6 5.2 10.4 18.8" stroke="#E34F26" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconCSS = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M9.5 4.2 7.2 19.8M16.8 4.2 14.5 19.8M4.5 9.2h15.6M3.9 14.8h15.6" stroke="#2563EB" stroke-width="2.3" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconSCSS = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M9.5 4.2 7.2 19.8M16.8 4.2 14.5 19.8M4.5 9.2h15.6M3.9 14.8h15.6" stroke="#CD6799" stroke-width="2.3" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconJSON = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M8.8 4.5C6.8 4.5 6.2 5.7 6.2 7.5V9.5C6.2 10.8 5.2 11.7 3.8 12C5.2 12.3 6.2 13.2 6.2 14.5V16.5C6.2 18.3 6.8 19.5 8.8 19.5" stroke="#D97706" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+		<path d="M15.2 4.5C17.2 4.5 17.8 5.7 17.8 7.5V9.5C17.8 10.8 18.8 11.7 20.2 12C18.8 12.3 17.8 13.2 17.8 14.5V16.5C17.8 18.3 17.2 19.5 15.2 19.5" stroke="#D97706" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconMarkdown = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="2" y="4.5" width="20" height="15" rx="2.8" stroke="#3B82F6" stroke-width="2"/>
+		<path d="M5.5 15.2V8.8l3.1 3.6 3.1-3.6v6.4" stroke="#3B82F6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+		<path d="M16.8 8.8v6.2m0 0-2.2-2.2m2.2 2.2 2.2-2.2" stroke="#3B82F6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconPython = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M11.9 3C8.5 3 8.8 4.5 8.8 4.5V6.6H12.1V7.3H7.4C7.4 7.3 5 7 5 10.5C5 14 7 13.9 7 13.9H8.3V12.2C8.3 12.2 8.2 10.2 10.3 10.2H13.7C13.7 10.2 15.6 10.2 15.6 8.3V5.1C15.6 5.1 15.9 3 11.9 3Z" fill="#3776AB"/>
+		<circle cx="10.2" cy="5.1" r="0.9" fill="#FFFFFF"/>
+		<path d="M12.1 21C15.5 21 15.2 19.5 15.2 19.5V17.4H11.9V16.7H16.6C16.6 16.7 19 17 19 13.5C19 10 17 10.1 17 10.1H15.7V11.8C15.7 11.8 15.8 13.8 13.7 13.8H10.3C10.3 13.8 8.4 13.8 8.4 15.7V18.9C8.4 18.9 8.1 21 12.1 21Z" fill="#EAB308"/>
+		<circle cx="13.8" cy="18.9" r="0.9" fill="#FFFFFF"/>
+	</svg>`))
+
+	fileIconRust = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<circle cx="12" cy="12" r="7.2" stroke="#DE5833" stroke-width="2.4" stroke-dasharray="3.2 2.4"/>
+		<circle cx="12" cy="12" r="5" stroke="#DE5833" stroke-width="1.8"/>
+		<circle cx="12" cy="12" r="2" fill="#DE5833"/>
+	</svg>`))
+
+	fileIconShell = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="2.2" y="3.8" width="19.6" height="16.4" rx="3.2" fill="#0F766E"/>
+		<path d="M6.8 9.2 10.4 12l-3.6 2.8M12.4 15.2h4.8" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconEnv = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<circle cx="8.5" cy="12" r="4.5" stroke="#D97706" stroke-width="2.2"/>
+		<circle cx="8.5" cy="12" r="1.3" fill="#D97706"/>
+		<path d="M13 12h8M17.8 12v3M20.8 12v2.2" stroke="#D97706" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconConfig = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M4 7h16M4 12h16M4 17h16" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round"/>
+		<circle cx="9" cy="7" r="2.2" fill="#8B5CF6"/>
+		<circle cx="15.5" cy="12" r="2.2" fill="#8B5CF6"/>
+		<circle cx="10.5" cy="17" r="2.2" fill="#8B5CF6"/>
+	</svg>`))
+
+	fileIconSQL = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<ellipse cx="12" cy="6.2" rx="7.2" ry="3" stroke="#0284C7" stroke-width="2"/>
+		<path d="M4.8 6.2v11.6c0 1.6 3.2 3 7.2 3s7.2-1.4 7.2-3V6.2" stroke="#0284C7" stroke-width="2"/>
+		<path d="M4.8 12c0 1.6 3.2 3 7.2 3s7.2-1.4 7.2-3" stroke="#0284C7" stroke-width="1.9"/>
+	</svg>`))
+
+	fileIconDocker = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="4" y="10" width="3.4" height="3.2" rx="0.6" fill="#0EA5E9"/>
+		<rect x="8.3" y="10" width="3.4" height="3.2" rx="0.6" fill="#0EA5E9"/>
+		<rect x="12.6" y="10" width="3.4" height="3.2" rx="0.6" fill="#0EA5E9"/>
+		<rect x="8.3" y="5.8" width="3.4" height="3.2" rx="0.6" fill="#0EA5E9"/>
+		<rect x="12.6" y="5.8" width="3.4" height="3.2" rx="0.6" fill="#0EA5E9"/>
+		<path d="M2.5 14.4h17.2c.8 0 1.5-.3 1.9-.9.5.9.1 2.7-1.5 3.9-1.7 1.3-4.2 2-7.4 2-5.4 0-9.6-2.2-10.2-5Z" fill="#0284C7"/>
+	</svg>`))
+
+	fileIconGit = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<circle cx="7" cy="6.5" r="2.4" stroke="#F05032" stroke-width="2.1"/>
+		<circle cx="7" cy="17.5" r="2.4" stroke="#F05032" stroke-width="2.1"/>
+		<circle cx="17" cy="11.5" r="2.4" stroke="#F05032" stroke-width="2.1"/>
+		<path d="M7 9v6M14.6 11.5H10.5C8.5 11.5 7 10.5 7 8.9" stroke="#F05032" stroke-width="2.1" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconC = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<polygon points="12,2.4 20.3,7.2 20.3,16.8 12,21.6 3.7,16.8 3.7,7.2" fill="#00599C"/>
+		<path d="M15.4 9.2A4.4 4.4 0 1 0 15.4 14.8" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconJava = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M6 10.5h9.5v4.5a4.5 4.5 0 0 1-4.5 4.5H10.5A4.5 4.5 0 0 1 6 15v-4.5Z" stroke="#EA2D2E" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M15.5 11.5H17a2.2 2.2 0 0 1 0 4.4h-1.5" stroke="#EA2D2E" stroke-width="2" stroke-linecap="round"/>
+		<path d="M9.5 4.5c-.8 1 .8 2 0 3M13 4.5c-.8 1 .8 2 0 3" stroke="#EA2D2E" stroke-width="1.9" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconKotlin = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<polygon points="3.5,3.5 20.5,3.5 12,12 20.5,20.5 3.5,20.5" fill="#7F52FF"/>
+		<polygon points="3.5,3.5 13,3.5 3.5,13" fill="#E44857"/>
+	</svg>`))
+
+	fileIconSwift = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="2.2" y="2.2" width="19.6" height="19.6" rx="4.5" fill="#F05138"/>
+		<path d="M17.8 16.4c-.9.8-2.4 1.3-4.2 1.1-3-.3-5.7-2.2-7.4-4.7 2.2 1.2 4.4 1.6 6.1 1.1-2-1.5-3.9-3.6-5-5.8 1.9 1.3 4.1 2.5 5.9 3-1.2-1.6-2.3-3.4-2.8-5.1 2.7 1.8 5.2 4.3 6.2 7 .5 1.3.4 2.4 1.2 3.4Z" fill="#FFFFFF"/>
+	</svg>`))
+
+	fileIconRuby = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<polygon points="6.5,4.2 17.5,4.2 21.5,9.5 12,20.2 2.5,9.5" fill="#CC342D"/>
+		<polyline points="2.5,9.5 21.5,9.5" stroke="#FCA5A5" stroke-width="1.4"/>
+		<polyline points="8.5,4.2 12,9.5 15.5,4.2" stroke="#FCA5A5" stroke-width="1.4" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconPHP = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<ellipse cx="12" cy="12" rx="10" ry="6.8" fill="#777BB4"/>
+		<path d="M7.5 14.8V9.2h2.2a1.7 1.7 0 0 1 0 3.4H7.5M14.5 14.8V9.2h2.2a1.7 1.7 0 0 1 0 3.4h-2.2" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconGraphQL = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<polygon points="12,3.2 19.6,7.6 19.6,16.4 12,20.8 4.4,16.4 4.4,7.6" stroke="#E10098" stroke-width="1.8" stroke-linejoin="round"/>
+		<polygon points="12,3.2 19.6,16.4 4.4,16.4" stroke="#E10098" stroke-width="1.6" stroke-linejoin="round"/>
+		<circle cx="12" cy="3.2" r="1.6" fill="#E10098"/>
+		<circle cx="19.6" cy="7.6" r="1.6" fill="#E10098"/>
+		<circle cx="19.6" cy="16.4" r="1.6" fill="#E10098"/>
+		<circle cx="12" cy="20.8" r="1.6" fill="#E10098"/>
+		<circle cx="4.4" cy="16.4" r="1.6" fill="#E10098"/>
+		<circle cx="4.4" cy="7.6" r="1.6" fill="#E10098"/>
+	</svg>`))
+
+	fileIconImage = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="2.8" y="3.8" width="18.4" height="16.4" rx="2.8" stroke="#14B8A6" stroke-width="2"/>
+		<circle cx="8.5" cy="9" r="1.8" fill="#14B8A6"/>
+		<path d="M3.8 17.8 9.2 12.6l3.4 3.2 2.8-2.6 4.8 4.6" stroke="#14B8A6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+	</svg>`))
+
+	fileIconSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M5 17.5C5 10 10.5 6.5 19 6.5" stroke="#F59E0B" stroke-width="2.1" stroke-linecap="round"/>
+		<circle cx="5" cy="17.5" r="2.2" fill="#F59E0B"/>
+		<circle cx="19" cy="6.5" r="2.2" fill="#F59E0B"/>
+		<rect x="10.2" y="10.2" width="3.8" height="3.8" rx="0.8" fill="#EA580C"/>
+	</svg>`))
+
+	fileIconPDF = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M6 2.8h8.2L19.2 7.8v13.4a1.2 1.2 0 0 1-1.2 1.2H6a1.2 1.2 0 0 1-1.2-1.2V4A1.2 1.2 0 0 1 6 2.8Z" stroke="#DC2626" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M14 2.8V8h5.2" stroke="#DC2626" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M8.5 14.5h7M8.5 17.5h4.5" stroke="#DC2626" stroke-width="2" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconLock = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="4.5" y="10.5" width="15" height="10.2" rx="2.4" stroke="#64748B" stroke-width="2.1"/>
+		<path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" stroke="#64748B" stroke-width="2.1" stroke-linecap="round"/>
+		<circle cx="12" cy="15.6" r="1.4" fill="#64748B"/>
+	</svg>`))
+
+	fileIconFolder = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M2.5 6.2A2.2 2.2 0 0 1 4.7 4h4.7c.7 0 1.3.3 1.7.9l1.1 1.4h7.1a2.2 2.2 0 0 1 2.2 2.2v1.8H2.5V6.2Z" fill="#3B82F6"/>
+		<path d="M2.5 9.2h19v8.6A2.2 2.2 0 0 1 19.3 20H4.7a2.2 2.2 0 0 1-2.2-2.2V9.2Z" fill="#60A5FA"/>
+	</svg>`))
+
+	fileIconGeneric = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M6.2 2.8h7.8L19 7.8v13.2a1.2 1.2 0 0 1-1.2 1.2H6.2A1.2 1.2 0 0 1 5 21V4a1.2 1.2 0 0 1 1.2-1.2Z" stroke="#64748B" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M14 2.8V8h5" stroke="#64748B" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M8.5 12.8h7M8.5 16.3h5" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round"/>
+	</svg>`))
+)
+
+var (
+	fileLineSuffixRe = regexp.MustCompile(`:(\d+)(?::\d+)?$`)
+	hashLineRe       = regexp.MustCompile(`^L?(\d+)(?:-L?\d+)?$`)
+)
+
+type parsedFileLink struct {
+	Path string // normalized file path (absolute or relative)
+	Line int    // optional 1-based line number (0 if none)
+}
+
+// parseFileLinkDest parses a Markdown link destination into a local file path.
+// Web URLs (http/https/mailto/conversation), empty strings, and bare #anchors
+// return ok=false so only real file references receive file-type icons.
+func parseFileLinkDest(dest string) (parsedFileLink, bool) {
+	raw := strings.TrimSpace(dest)
+	if raw == "" || strings.HasPrefix(raw, "#") {
+		return parsedFileLink{}, false
+	}
+	lower := strings.ToLower(raw)
+	for _, scheme := range []string{"http://", "https://", "mailto:", "tel:", "data:", "javascript:", "conversation://"} {
+		if strings.HasPrefix(lower, scheme) {
+			return parsedFileLink{}, false
+		}
+	}
+
+	var p string
+	var line int
+	if strings.HasPrefix(lower, "file://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return parsedFileLink{}, false
+		}
+		p = u.Path
+		if u.Host != "" && u.Host != "localhost" {
+			p = "//" + u.Host + p
+		}
+		if frag := strings.TrimSpace(u.Fragment); frag != "" {
+			if m := hashLineRe.FindStringSubmatch(frag); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil {
+					line = n
+				}
+			}
+		}
+	} else {
+		// Reject other unknown URI schemes (e.g. "vscode://", "slack://") except Windows drive letters (`C:\...`).
+		if idx := strings.Index(raw, "://"); idx > 0 {
+			return parsedFileLink{}, false
+		}
+		p = raw
+		if idx := strings.IndexByte(p, '#'); idx >= 0 {
+			frag := strings.TrimSpace(p[idx+1:])
+			p = p[:idx]
+			if m := hashLineRe.FindStringSubmatch(frag); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil {
+					line = n
+				}
+			}
+		}
+		if idx := strings.IndexByte(p, '?'); idx >= 0 {
+			p = p[:idx]
+		}
+		if unesc, err := url.PathUnescape(p); err == nil {
+			p = unesc
+		}
+	}
+
+	if m := fileLineSuffixRe.FindStringSubmatchIndex(p); m != nil {
+		if n, err := strconv.Atoi(p[m[2]:m[3]]); err == nil && line == 0 {
+			line = n
+		}
+		p = p[:m[0]]
+	}
+	p = strings.TrimSpace(p)
+	if p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) {
+		return parsedFileLink{}, false
+	}
+
+	// Accept absolute paths, relative paths with slashes, dotfiles, or known filenames/extensions.
+	base := path.Base(strings.ReplaceAll(p, `\`, `/`))
+	if base == "" || base == "." || base == ".." {
+		return parsedFileLink{}, false
+	}
+	hasSlash := strings.ContainsAny(p, `/\`)
+	hasDot := strings.Contains(base, ".")
+	if !hasSlash && !hasDot && !isKnownSpecialFilename(base) {
+		return parsedFileLink{}, false
+	}
+	return parsedFileLink{Path: p, Line: line}, true
+}
+
+func isKnownSpecialFilename(base string) bool {
+	switch strings.ToLower(base) {
+	case "dockerfile", "makefile", "justfile", "procfile", "gemfile", "rakefile", "vagrantfile", "license", "readme", "changelog":
+		return true
+	}
+	return false
+}
+
+// fileIconForPath selects a crisp full-color vector file-type SVG for a file path or filename.
+func fileIconForPath(filePath string) *ui.SVG {
+	clean := strings.ReplaceAll(strings.TrimSpace(filePath), `\`, `/`)
+	base := strings.ToLower(path.Base(clean))
+	if base == "" || base == "." {
+		return fileIconGeneric
+	}
+
+	// Exact special filenames and dotfiles first
+	switch {
+	case base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") || base == ".dockerignore" || strings.HasPrefix(base, "docker-compose."):
+		return fileIconDocker
+	case base == ".gitignore" || base == ".gitattributes" || base == ".gitmodules":
+		return fileIconGit
+	case base == ".env" || strings.HasPrefix(base, ".env."):
+		return fileIconEnv
+	case base == "go.mod":
+		return fileIconGo
+	case base == "go.sum" || base == "package-lock.json" || base == "pnpm-lock.yaml" || base == "yarn.lock" || base == "cargo.lock" || strings.HasSuffix(base, ".lock"):
+		return fileIconLock
+	case base == "cargo.toml":
+		return fileIconRust
+	case base == "makefile" || base == "justfile":
+		return fileIconShell
+	}
+
+	ext := strings.ToLower(path.Ext(base))
+	switch ext {
+	case ".go":
+		return fileIconGo
+	case ".ts", ".mts", ".cts":
+		return fileIconTS
+	case ".tsx":
+		return fileIconTSX
+	case ".js", ".mjs", ".cjs":
+		return fileIconJS
+	case ".jsx":
+		return fileIconJSX
+	case ".vue":
+		return fileIconVue
+	case ".svelte":
+		return fileIconSvelte
+	case ".html", ".htm", ".xml", ".plist":
+		return fileIconHTML
+	case ".css":
+		return fileIconCSS
+	case ".scss", ".sass", ".less", ".styl":
+		return fileIconSCSS
+	case ".json", ".jsonc", ".json5":
+		return fileIconJSON
+	case ".md", ".mdx", ".markdown":
+		return fileIconMarkdown
+	case ".py", ".pyi", ".ipynb":
+		return fileIconPython
+	case ".rs":
+		return fileIconRust
+	case ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd":
+		return fileIconShell
+	case ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg", ".properties", ".editorconfig":
+		return fileIconConfig
+	case ".sql", ".sqlite", ".sqlite3", ".db", ".prisma":
+		return fileIconSQL
+	case ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".cs":
+		return fileIconC
+	case ".java":
+		return fileIconJava
+	case ".kt", ".kts":
+		return fileIconKotlin
+	case ".swift":
+		return fileIconSwift
+	case ".rb":
+		return fileIconRuby
+	case ".php":
+		return fileIconPHP
+	case ".graphql", ".gql":
+		return fileIconGraphQL
+	case ".svg":
+		return fileIconSVG
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif", ".bmp":
+		return fileIconImage
+	case ".pdf":
+		return fileIconPDF
+	default:
+		return fileIconGeneric
+	}
+}
+
+// fileIconView renders a full-color file-type icon element for lists, tool rows, and file headers.
+func fileIconView(c *ui.Context, filePath string, size float32) ui.Element {
+	svg := fileIconForPath(filePath)
+	return ui.Image(c, svg).Size(size, size).Fit(ui.Contain).Shrink(0)
+}
+
+// folderIconView renders a crisp filled two-tone folder icon for workspace trees.
+func folderIconView(c *ui.Context, size float32) ui.Element {
+	return ui.Image(c, fileIconFolder).Size(size, size).Fit(ui.Contain).Shrink(0)
+}
+
+// fileLinkInlineIcon implements mmd.Options.LinkIcon, drawing a crisp baseline-aligned
+// colored file-type icon immediately before every local file link in Markdown.
+func fileLinkInlineIcon(dest string, size float32) (mmd.InlineObject, bool) {
+	parsed, ok := parseFileLinkDest(dest)
+	if !ok {
+		return mmd.InlineObject{}, false
+	}
+	svg := fileIconForPath(parsed.Path)
+	iconSize := size * 0.96
+	gap := size * 0.28
+	return mmd.InlineObject{
+		Width:  iconSize + gap,
+		Height: iconSize * 0.80,
+		Depth:  iconSize * 0.20,
+		Draw: func(p *ui.Painter, r ui.Rect) {
+			box := ui.Rect{X: r.X, Y: r.Y, W: iconSize, H: iconSize}
+			p.Image(svg, box, ui.Contain)
+		},
+	}, true
+}
+
+func resolveFilePathForThread(filePath, worktree string) (absPath string, relPath string, inWorktree bool) {
+	cleaned := filepath.Clean(filePath)
+	wt := strings.TrimSpace(worktree)
+	if wt != "" {
+		wtClean := filepath.Clean(wt)
+		if filepath.IsAbs(cleaned) {
+			absPath = cleaned
+		} else {
+			absPath = filepath.Join(wtClean, cleaned)
+		}
+		if rel, err := filepath.Rel(wtClean, absPath); err == nil && rel != "" && rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." {
+			return absPath, filepath.ToSlash(rel), true
+		}
+		return absPath, "", false
+	}
+	return cleaned, "", false
+}
+
+func (s *desktop) openMarkdownLink(t domain.Thread, dest string) {
+	raw := strings.TrimSpace(dest)
+	if raw == "" {
+		return
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
+		s.openFolderInOS(raw)
+		return
+	}
+	parsed, ok := parseFileLinkDest(raw)
+	if !ok {
+		return
+	}
+	absPath, relPath, inWT := resolveFilePathForThread(parsed.Path, t.Worktree)
+	if inWT && t.ID != "" {
+		s.prefs.ShowWorkspace = true
+		s.page = 0
+		s.openFile(t.ID, relPath)
+		return
+	}
+	if absPath != "" {
+		s.openFolderInOS(absPath)
+	}
+}
+
+func (s *desktop) revealFileInOS(filePath string) {
+	p := strings.TrimSpace(filePath)
+	if p == "" {
+		return
+	}
+	go func() {
+		var cmd *exec.Cmd
+		switch runtime.GOOS {
+		case "darwin":
+			cmd = exec.Command("open", "-R", p)
+		case "windows":
+			cmd = exec.Command("explorer", "/select,"+p)
+		default:
+			cmd = exec.Command("xdg-open", filepath.Dir(p))
+		}
+		_ = cmd.Start()
+	}()
+}
+
+type chatMarkdownViewState struct {
+	opts     mmd.Options
+	dark     bool
+	fontSize float32
+	lineH    float32
+	set      bool
+}
+
+func chatMarkdownTheme(tk *ltheme.Tokens, fontSize, lineHeight float32) *mmd.Theme {
+	if fontSize <= 0 {
+		fontSize = 14
+	}
+	if lineHeight <= 0 {
+		lineHeight = 1.6
+	}
+	th := &mmd.Theme{
+		FontSize:         fontSize,
+		CodeFont:         "monospace",
+		LineHeight:       lineHeight,
+		Text:             tk.Text,
+		Muted:            tk.TextSecondary,
+		Link:             tk.InfoText,
+		Strong:           tk.Text,
+		StrongWeight:     600,
+		Code:             tk.Text,
+		CodeBackground:   tk.FillSecondary,
+		CodeSize:         0.875,
+		BlockSpacing:     0.5,
+		ItemSpacing:      0.33,
+		QuoteBar:         tk.Border,
+		QuoteText:        tk.TextSecondary,
+		QuoteBarWidth:    4,
+		Alerts:           [5]ui.Color{tk.Info, tk.Success, tk.Purple, tk.Warning, tk.Error},
+		Rule:             tk.Border,
+		TableBorder:      tk.BorderSecondary,
+		TableHeader:      tk.FillQuaternary,
+		TableCellPadding: [2]float32{1, 0.75},
+		Checkbox:         tk.Primary,
+	}
+	grow := [6]float32{1.5, 1, 0.5, 0.25, 0, 0}
+	for i := range th.Headings {
+		size := 1 + grow[i]*0.25
+		room := max(0.25*0.4*size, 1)
+		th.Headings[i] = mmd.HeadingStyle{Size: size, Weight: 700, Color: tk.Text, Top: room, Bottom: room}
+	}
+	return th
+}
+
+// chatMarkdown renders Markdown with Lobe's chat typography, syntax-highlighted code blocks,
+// T3 Code-style colored inline file-type icons on file links, click-to-open in Workspace,
+// and right-click file actions.
+func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
+	tk := ltheme.TokensOf(c)
+	fontSize := p.FontSize
+	if fontSize <= 0 {
+		fontSize = 14
+	}
+	lineH := p.LineHeight
+	if lineH <= 0 {
+		lineH = 1.6
+	}
+
+	root := ui.Column(c.Key(key)).AlignSelf(ui.Stretch)
+	st := ui.Local(root, "chat-md", func() *chatMarkdownViewState { return &chatMarkdownViewState{} })
+	if !(*st).set || (*st).dark != tk.Dark || (*st).fontSize != fontSize || (*st).lineH != lineH {
+		(*st).opts.Theme = chatMarkdownTheme(tk, fontSize, lineH)
+		(*st).dark, (*st).fontSize, (*st).lineH, (*st).set = tk.Dark, fontSize, lineH, true
+	}
+	o := &(*st).opts
+	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 120 * time.Millisecond, Fade: 300 * time.Millisecond}
+	switch p.Smoothing {
+	case lmarkdown.Realtime:
+		reveal.CatchUp = 40 * time.Millisecond
+	case lmarkdown.Silky:
+		reveal.CatchUp = 170 * time.Millisecond
+	}
+	if p.Granularity == lmarkdown.ByWord {
+		reveal.Unit = mmd.ByWord
+	}
+	o.Reveal = &reveal
+	o.LinkIcon = fileLinkInlineIcon
+	o.OnLink = func(dest string) {
+		s.openMarkdownLink(t, dest)
+	}
+	o.LinkMenu = func(m *ui.Menu, dest string) {
+		if parsed, ok := parseFileLinkDest(dest); ok {
+			absPath, relPath, inWT := resolveFilePathForThread(parsed.Path, t.Worktree)
+			if inWT && t.ID != "" {
+				if m.Item(s.tr("Open file")).Chosen() {
+					s.prefs.ShowWorkspace = true
+					s.page = 0
+					s.openFile(t.ID, relPath)
+				}
+			}
+			if m.Item(s.tr("Copy path")).Chosen() {
+				copyVal := absPath
+				if copyVal == "" {
+					copyVal = parsed.Path
+				}
+				c.WriteClipboard(copyVal)
+			}
+			if absPath != "" {
+				if m.Item(s.tr("Reveal in Finder")).Chosen() {
+					s.revealFileInOS(absPath)
+				}
+			}
+			m.Separator()
+		}
+		m.EditItems()
+	}
+
+	codeSize := o.Theme.FontSize * 0.85
+	full := p.FullFeaturedCodeBlock
+	o.CodeBlock = func(c *ui.Context, b *mmd.CodeBlockView) {
+		body := b.Code()
+		trimmed := strings.TrimRight(body, "\n")
+		if !full && !strings.Contains(trimmed, "\n") && utf8.RuneCountInString(trimmed) <= 32 {
+			code.Snippet(c, body, code.SnippetProps{Language: b.Language, FontSize: codeSize})
+			return
+		}
+		code.Highlighter(c, body, code.HighlighterProps{Language: b.Language, FullFeatured: full, FontSize: codeSize})
+	}
+
+	var md ui.Element
+	root.Children(func() {
+		if p.Animated {
+			md = mmd.Stream(c, src, o)
+		} else {
+			md = mmd.View(c, src, o)
+		}
+	})
+	return md
+}

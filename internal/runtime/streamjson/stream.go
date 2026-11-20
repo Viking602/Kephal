@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
-	"unicode/utf8"
 
 	"akivli/internal/domain"
 	"akivli/internal/platform"
@@ -23,6 +22,13 @@ type Codec interface {
 	Decode(json.RawMessage) (Event, error)
 }
 
+// RichInputCodec is optionally implemented by stream-json codecs that
+// accept attached images/files alongside the user prompt text.
+type RichInputCodec interface {
+	Codec
+	InputWithAttachments(text string, attachments []domain.Attachment) any
+}
+
 // ConfigurableCodec is optionally implemented by stream-json codecs that
 // accept per-runtime launch settings (mode, default model, extra args).
 type ConfigurableCodec interface {
@@ -30,9 +36,23 @@ type ConfigurableCodec interface {
 	ArgsFor(domain.Thread, domain.RuntimeConfig) ([]string, error)
 }
 
+// ModelProber is optionally implemented by stream-json codecs that can query
+// the local CLI for its real live model catalog.
+type ModelProber interface {
+	ProbeModels(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) []domain.ModelInfo
+}
+
+type SubagentStep struct {
+	ParentID string `json:"-"`
+	Tool     string `json:"tool"`
+	Target   string `json:"target,omitempty"`
+	Status   string `json:"status,omitempty"`
+}
+
 type Event struct {
 	SessionID, Model string
 	Updates          []agent.Update
+	ChildSteps       []SubagentStep
 	Usage            *domain.UsageMetrics
 	Result           *agent.Outcome
 	Denied           bool
@@ -97,7 +117,7 @@ func (a Adapter) Probe(parent context.Context) agent.Info {
 }
 
 func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) agent.Info {
-	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()
 	preview := a.Preview(domain.Thread{Runtime: a.Command}, cfg)
 	info := agent.Info{
@@ -120,13 +140,31 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	}
 	info.Path = resolved.DisplayPath
 	preview.ResolvedPath = resolved.DisplayPath
-	info.Version, err = platform.VersionWith(ctx, resolved.Path, resolved.PrefixArgs)
-	if err != nil {
+
+	// Run --version and live model discovery concurrently to cut cold-probe latency.
+	var (
+		ver    string
+		verErr error
+		models []domain.ModelInfo
+		wg     sync.WaitGroup
+	)
+	wg.Go(func() {
+		ver, verErr = platform.VersionWith(ctx, resolved.Path, resolved.PrefixArgs)
+	})
+	if mp, ok := a.Codec.(ModelProber); ok {
+		wg.Go(func() {
+			models = mp.ProbeModels(ctx, resolved, cfg)
+		})
+	}
+	wg.Wait()
+	if verErr != nil {
 		info.Diagnostic = "CLI was found, but its version could not be read."
 		return info
 	}
+	info.Version = ver
 	info.Available = true
 	info.Diagnostic = "CLI detected. " + a.Restriction
+	info.Models = models
 	return info
 }
 
@@ -148,12 +186,27 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	}
 	defer p.Close()
 	select {
-	case <-controls:
-		return agent.Result(domain.Cancelled, "Cancelled before sending the message.")
+	case <-ctx.Done():
+		p.Kill()
+		_ = p.Wait()
+		return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+	case c := <-controls:
+		if c.Kind == "cancel" {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message.")
+		}
 	default:
 	}
-	if err := p.Write(a.Input(spec.Run.Input)); err != nil {
-		return agent.Result(domain.NeedsReconcile, "The provider input could not be confirmed.")
+	var inputPayload any
+	if rc, ok := a.Codec.(RichInputCodec); ok && len(spec.Run.Attachments) > 0 {
+		inputPayload = rc.InputWithAttachments(spec.Run.Input, spec.Run.Attachments)
+	} else {
+		inputPayload = a.Input(spec.Run.Input)
+	}
+	if err := p.Write(inputPayload); err != nil {
+		if ctx.Err() != nil {
+			return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+		}
+		return agent.Result(domain.Failed, "The provider input could not be confirmed.")
 	}
 	bootTimer := time.NewTimer(45 * time.Second)
 	defer bootTimer.Stop()
@@ -161,56 +214,36 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	bound := spec.Thread.ProviderID
 	received := false
 	denied := false
-	turnStart := time.Now()
-	var firstDeltaAt time.Time
-	var lastSpeedEmit time.Time
-	var asciiChars, nonASCIIRunes float64
-	var lastUsage domain.UsageMetrics
-	exactUsage := false
-
-	addDelta := func(delta string) {
-		if delta == "" {
-			return
+	phase := 0
+	sawTextInPhase := false
+	lastAssistantID := ""
+	sawToolAfterAssistant := false
+	seenTools := make(map[string]struct{}, 8)
+	toolInputs := make(map[string]string, 8)
+	subagentSteps := make(map[string][]SubagentStep, 4)
+	speed := agent.NewSpeedTracker(time.Now(), "")
+	emitUsage := func(now time.Time) error {
+		m := speed.Snapshot(now)
+		if m.OutputTokens == 0 && m.TotalTokens == 0 {
+			return nil
 		}
-		if firstDeltaAt.IsZero() {
-			firstDeltaAt = time.Now()
-		}
-		for i := 0; i < len(delta); {
-			if delta[i] < utf8.RuneSelf {
-				asciiChars++
-				i++
-				continue
-			}
-			_, size := utf8.DecodeRuneInString(delta[i:])
-			nonASCIIRunes++
-			i += size
-		}
-	}
-	estTokens := func() int64 {
-		est := asciiChars/4.0 + nonASCIIRunes/1.5
-		if est < 1 {
-			return 0
-		}
-		return int64(math.Round(est))
-	}
-	genElapsed := func() time.Duration {
-		base := firstDeltaAt
-		if base.IsZero() {
-			base = turnStart
-		}
-		d := time.Since(base)
-		if d < 150*time.Millisecond {
-			d = 150 * time.Millisecond
-		}
-		return d
+		speed.MarkEmitted(now, m)
+		return sink.Update(agent.Update{
+			ID:    "usage",
+			Kind:  "usage",
+			Title: "Token usage",
+			Text:  domain.MarshalUsage(m),
+		})
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			return agent.Result(domain.NeedsReconcile, ctx.Err().Error())
+			p.Kill()
+			_ = p.Wait()
+			return agent.Result(domain.Interrupted, "Stopped when the application closed.")
 		case <-awaitInit:
-			return agent.Result(domain.NeedsReconcile, "The provider did not initialize its session before the timeout.")
+			return agent.Result(domain.Failed, "The provider did not initialize its session before the timeout.")
 		case c := <-controls:
 			if c.Kind == "cancel" {
 				p.Kill()
@@ -219,120 +252,149 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 			}
 		case packet, ok := <-p.Packets:
 			if !ok {
+				if ctx.Err() != nil {
+					return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+				}
 				detail := "Provider exited without a result."
 				if err := p.Wait(); err != nil {
 					detail += " " + err.Error()
 				}
-				return agent.Result(domain.NeedsReconcile, detail)
+				return agent.Result(domain.Failed, detail)
 			}
 			if packet.Err != nil {
-				return agent.Result(domain.NeedsReconcile, packet.Err.Error())
+				if ctx.Err() != nil {
+					return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+				}
+				return agent.Result(domain.Failed, packet.Err.Error())
 			}
 			e, err := a.Decode(packet.JSON)
 			if err != nil {
-				return agent.Result(domain.NeedsReconcile, err.Error())
+				return agent.Result(domain.Failed, err.Error())
 			}
 			denied = denied || e.Denied
 			if e.SessionID != "" && bound != "" && e.SessionID != bound {
-				return agent.Result(domain.NeedsReconcile, "Provider returned a different session ID.")
+				return agent.Result(domain.Failed, "Provider returned a different session ID.")
 			}
 			if !received && e.SessionID != "" {
 				bound, received, awaitInit = e.SessionID, true, nil
 				if err := sink.Bound(bound, e.Model); err != nil {
-					return agent.Result(domain.NeedsReconcile, err.Error())
+					return agent.Result(domain.Failed, err.Error())
 				}
 				if err := sink.Started(""); err != nil {
-					return agent.Result(domain.NeedsReconcile, err.Error())
+					return agent.Result(domain.Failed, err.Error())
 				}
 			} else if received && e.Model != "" {
 				if err := sink.Bound(bound, e.Model); err != nil {
-					return agent.Result(domain.NeedsReconcile, err.Error())
+					return agent.Result(domain.Failed, err.Error())
 				}
 			}
-			sawAssistantDelta := false
+			sawStreamDelta := false
+			now := time.Now()
+			for _, st := range e.ChildSteps {
+				if st.ParentID == "" || st.Tool == "" {
+					continue
+				}
+				subagentSteps[st.ParentID] = append(subagentSteps[st.ParentID], st)
+				if rawIn := toolInputs[st.ParentID]; rawIn != "" {
+					enriched := injectSubagentSteps(rawIn, subagentSteps[st.ParentID])
+					if err := sink.Update(agent.Update{
+						ID:     st.ParentID,
+						Kind:   "tool",
+						Text:   enriched,
+						Status: "inProgress",
+					}); err != nil {
+						return agent.Result(domain.Failed, err.Error())
+					}
+				}
+			}
 			for _, update := range e.Updates {
 				if update.Kind == "usage" && e.Usage != nil {
 					continue
 				}
-				if update.Kind == "assistant" && update.Append && update.Text != "" {
-					addDelta(update.Text)
-					sawAssistantDelta = true
+				if update.Kind == "tool" {
+					_, seen := seenTools[update.ID]
+					if !seen {
+						if update.ID != "" {
+							seenTools[update.ID] = struct{}{}
+						}
+						if sawTextInPhase {
+							phase++
+							sawTextInPhase = false
+						}
+						if lastAssistantID != "" {
+							sawToolAfterAssistant = true
+						}
+					}
+					if update.ID != "" {
+						trimmed := strings.TrimSpace(update.Text)
+						if update.Title != "" && update.Status == "inProgress" && strings.HasPrefix(trimmed, "{") {
+							toolInputs[update.ID] = trimmed
+						} else if update.Title == "" {
+							// Preserve Claude's original tool_use JSON input (plus any nested subagent steps)
+							// when a subsequent tool_result arrives with only output text.
+							if saved := toolInputs[update.ID]; saved != "" {
+								header := injectSubagentSteps(saved, subagentSteps[update.ID])
+								if trimmed == "" {
+									update.Text = header
+								} else if !strings.HasPrefix(trimmed, header) {
+									update.Text = header + "\n" + trimmed
+								}
+							}
+						}
+					}
+				} else if update.Kind == "assistant" || update.Kind == "reasoning" {
+					// Preserve strict chronological ordering across multi-step tool loops:
+					// - AGY's final `result` packet emits ID "agy-reply" (!Append). If the
+					//   final assistant step was already streamed after the last tool, update
+					//   that entry in place; otherwise place it in the current phase after tools.
+					// - Claude/AGY block indices reset or collide across tool boundaries, so
+					//   prefix subsequent phases (`p1/...`) to keep new Seq strictly after tools.
+					if update.Kind == "assistant" && update.ID == "agy-reply" && !update.Append {
+						if lastAssistantID != "" && !sawToolAfterAssistant {
+							update.ID = lastAssistantID
+						} else if phase > 0 {
+							update.ID = fmt.Sprintf("p%d/%s", phase, update.ID)
+						}
+					} else if phase > 0 && update.ID != "" {
+						update.ID = fmt.Sprintf("p%d/%s", phase, update.ID)
+					}
+					if update.Text != "" {
+						sawTextInPhase = true
+						if update.Kind == "assistant" {
+							lastAssistantID = update.ID
+							sawToolAfterAssistant = false
+						}
+					}
+				}
+				if (update.Kind == "assistant" || update.Kind == "reasoning") && update.Append && update.Text != "" {
+					speed.RecordDelta(now, update.Text)
+					sawStreamDelta = true
+				} else if update.Kind == "tool" {
+					if update.Status == "inProgress" {
+						speed.PauseGeneration(now)
+					} else if update.Status != "" {
+						speed.ResumeGeneration(now)
+					}
 				}
 				if err := sink.Update(update); err != nil {
-					return agent.Result(domain.NeedsReconcile, err.Error())
+					return agent.Result(domain.Failed, err.Error())
 				}
 			}
 			if e.Usage != nil && (e.Usage.TotalTokens > 0 || e.Usage.OutputTokens > 0) {
-				m := *e.Usage
-				if m.OutputTokens == 0 {
-					m.OutputTokens = estTokens()
-					m.Estimated = m.OutputTokens > 0
+				speed.RecordStreamTotalUsage(now, e.Usage.OutputTokens, e.Usage.InputTokens, e.Usage.TotalTokens)
+				if err := emitUsage(now); err != nil {
+					return agent.Result(domain.Failed, err.Error())
 				}
-				if m.TotalTokens == 0 && (m.InputTokens > 0 || m.OutputTokens > 0) {
-					m.TotalTokens = m.InputTokens + m.OutputTokens
-				}
-				elapsed := genElapsed()
-				if m.OutputTokens > 0 && elapsed > 0 {
-					m.TokensPerSec = float64(m.OutputTokens) / elapsed.Seconds()
-					m.DurationMs = elapsed.Milliseconds()
-				}
-				exactUsage = true
-				lastUsage = m
-				lastSpeedEmit = time.Now()
-				if err := sink.Update(agent.Update{
-					ID:    "usage",
-					Kind:  "usage",
-					Title: "Token usage",
-					Text:  domain.MarshalUsage(m),
-				}); err != nil {
-					return agent.Result(domain.NeedsReconcile, err.Error())
-				}
-			} else if sawAssistantDelta {
-				now := time.Now()
-				if lastSpeedEmit.IsZero() || now.Sub(lastSpeedEmit) >= 350*time.Millisecond {
-					if outTok := estTokens(); outTok >= 4 {
-						elapsed := genElapsed()
-						m := lastUsage
-						if !exactUsage || outTok > m.OutputTokens {
-							m.OutputTokens = outTok
-							m.Estimated = !exactUsage
-						}
-						m.TokensPerSec = float64(m.OutputTokens) / elapsed.Seconds()
-						m.DurationMs = elapsed.Milliseconds()
-						lastUsage = m
-						lastSpeedEmit = now
-						if err := sink.Update(agent.Update{
-							ID:    "usage",
-							Kind:  "usage",
-							Title: "Token usage",
-							Text:  domain.MarshalUsage(m),
-						}); err != nil {
-							return agent.Result(domain.NeedsReconcile, err.Error())
-						}
-					}
+			} else if sawStreamDelta && speed.ShouldEmit(now) {
+				if err := emitUsage(now); err != nil {
+					return agent.Result(domain.Failed, err.Error())
 				}
 			}
 			if e.Result != nil {
-				if !exactUsage {
-					if outTok := estTokens(); outTok > 0 {
-						elapsed := genElapsed()
-						m := domain.UsageMetrics{
-							OutputTokens: outTok,
-							TokensPerSec: float64(outTok) / elapsed.Seconds(),
-							DurationMs:   elapsed.Milliseconds(),
-							Estimated:    true,
-						}
-						_ = sink.Update(agent.Update{
-							ID:    "usage",
-							Kind:  "usage",
-							Title: "Token usage",
-							Text:  domain.MarshalUsage(m),
-						})
-					}
-				}
+				_ = emitUsage(time.Now())
 				exitErr := p.CloseInputAndWait(ctx, 4*time.Second)
 				if !received && e.Result.State == domain.Completed {
-					return agent.Result(domain.NeedsReconcile, "Successful result arrived without a provider session ID.")
+					return agent.Result(domain.Failed, "Successful result arrived without a provider session ID.")
 				}
 				if denied && e.Result.State == domain.Completed {
 					return agent.Result(domain.Failed, "The runtime reported a permission denial.")
@@ -344,6 +406,27 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 			}
 		}
 	}
+}
+
+func injectSubagentSteps(rawInput string, steps []SubagentStep) string {
+	if len(steps) == 0 {
+		return rawInput
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(rawInput), &obj); err != nil || obj == nil {
+		return rawInput
+	}
+	recent := steps
+	if len(recent) > 24 {
+		recent = recent[len(recent)-24:]
+	}
+	obj["_steps"] = recent
+	obj["_stepCount"] = len(steps)
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return rawInput
+	}
+	return string(b)
 }
 
 func childEnv(extra []domain.EnvVar) []string {

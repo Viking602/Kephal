@@ -216,7 +216,7 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 		if pv.terminal == nil {
 			ui.Column(c).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
 				ui.Icon(c, lucide.Terminal()).FontSize(22).TextColor(p.TextSubtle)
-				ui.Text(c, s.tr("Session terminal runs inside this worktree and persists in the daemon.")).
+				ui.Text(c, s.tr("Session terminal runs inside this worktree.")).
 					FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
 				lobeBtn(c, p, "terminal-open", s.tr("Open terminal"), btnOpts{
 					Variant:  action.Primary,

@@ -19,43 +19,99 @@ import (
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
+func shortWorkspaceLabel(branch, projName, fallback string) string {
+	b := strings.TrimSpace(branch)
+	if b == "" {
+		if strings.TrimSpace(projName) != "" {
+			return projName
+		}
+		return fallback
+	}
+	if suffix, ok := strings.CutPrefix(b, "akivli/"); ok && len(suffix) > 12 {
+		isHex := true
+		for i := 0; i < len(suffix); i++ {
+			ch := suffix[i]
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+				isHex = false
+				break
+			}
+		}
+		if isHex {
+			return "akivli/" + suffix[:8]
+		}
+	}
+	return b
+}
+
 func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 	pv := s.panel(t.ID)
+	proj := s.projectFor(t.ProjectID)
 	ui.Column(c.Key(t.ID + "/workspace")).Fill().Grow(1).MinWidth(0).MinHeight(0).
 		Background(p.Sidebar).BorderWidth(0, 0, 0, 1).BorderColor(p.SidebarBorder).Children(func() {
-		// Inspector header
-		ui.Column(c).Padding(10, 12, 8, 12).Gap(8).Shrink(0).BorderWidth(0, 0, 1, 0).BorderColor(p.SidebarBorder).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, lucide.GitBranch()).FontSize(13).TextColor(p.Accent).Shrink(0)
-				label := s.tr("Workspace")
-				if t.Branch != "" {
-					label = t.Branch
+		// Sleek 2-row T3 Code × Linear Inspector Header
+		ui.Column(c).Padding(9, 12, 0, 12).Gap(6).Shrink(0).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.SidebarBorder).Children(func() {
+			// Row 1: Compact workspace identity pill + quiet icon actions
+			ui.Row(c).Height(28).AlignItems(ui.Center).Gap(6).Children(func() {
+				wsIcon := lucide.GitBranch()
+				if t.Branch == "" {
+					wsIcon = lucide.Folder()
 				}
-				ui.Text(c, label).Font("monospace").FontSize(12).FontWeight(600).TextColor(p.Text).
-					SingleLine().Ellipsis("…").Grow(1).MinWidth(0).Selectable()
+				label := shortWorkspaceLabel(t.Branch, proj.Name, s.tr("Workspace"))
+				tip := t.Worktree
+				if t.Branch != "" && t.Worktree != "" {
+					tip = t.Branch + "\n" + t.Worktree
+				} else if t.Branch != "" {
+					tip = t.Branch
+				}
+				pill := ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
+					Background(p.Canvas.Alpha(0.7)).Border(1, p.BorderSubtle).MinWidth(0)
+				pill.Children(func() {
+					ui.Icon(c, wsIcon).FontSize(12).TextColor(p.Accent).Shrink(0)
+					ui.Text(c, label).Font("monospace").FontSize(11.5).FontWeight(580).TextColor(p.Text).
+						SingleLine().Ellipsis("…").MinWidth(0)
+				})
+				if tip != "" {
+					overlay.Tooltip(c, pill, tip, overlay.TooltipProps{})
+				}
+
+				if proj.HasChanges {
+					warnBadge := ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0).
+						Background(p.WarningSurface.Alpha(0.75)).Border(1, p.Warning.Alpha(0.28))
+					warnBadge.Children(func() {
+						ui.Icon(c, lucide.TriangleAlert()).FontSize(12).TextColor(p.Warning)
+					})
+					overlay.Tooltip(c, warnBadge, s.tr("Original checkout has changes")+" — "+s.tr("The imported repository has local changes. This worktree starts from its committed baseline."), overlay.TooltipProps{})
+				}
+
+				ui.Spacer(c)
+
 				if t.Worktree != "" {
+					openBtn := ui.ButtonBase(c.Key("ws-open-finder")).Label(s.tr("Open in Finder")).
+						Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+					if openBtn.Hovered() {
+						openBtn.Background(p.SidebarRowHover)
+					}
+					openBtn.Children(func() {
+						ui.Icon(c, lucide.FolderOpen()).FontSize(13).TextColor(p.IconMuted)
+					}).OnClick(func() { s.openFolderInOS(t.Worktree) })
+					overlay.Tooltip(c, openBtn, s.tr("Open in Finder"), overlay.TooltipProps{})
+
 					cp := action.CopyButton(c.Key("copy-worktree"), t.Worktree, action.CopyButtonProps{Size: ltheme.Small})
 					overlay.Tooltip(c, cp, s.tr("Copy worktree path"), overlay.TooltipProps{})
 				}
-				toolbarIconBtn(c, p, "close-workspace", s.tr("Hide workspace"), "mod+\\", lucide.X(), false, false).
-					OnClick(func() { s.prefs.ShowWorkspace = false })
+				closeBtn := ui.ButtonBase(c.Key("close-workspace")).Label(s.tr("Hide workspace")).
+					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				if closeBtn.Hovered() {
+					closeBtn.Background(p.SidebarRowHover)
+				}
+				closeBtn.Children(func() {
+					ui.Icon(c, lucide.X()).FontSize(13.5).TextColor(p.IconMuted)
+				}).OnClick(func() { s.prefs.ShowWorkspace = false })
+				overlay.Tooltip(c, closeBtn, s.tr("Hide workspace"), overlay.TooltipProps{Hotkey: "mod+\\"})
 			})
 
-			if t.Worktree != "" {
-				ui.Text(c, t.Worktree).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).
-					SingleLine().Ellipsis("…").MinWidth(0).Tooltip(t.Worktree)
-			}
-
-			if project := s.projectFor(t.ProjectID); project.HasChanges {
-				tag := display.Tag(c, s.tr("Original checkout has changes"), display.TagProps{
-					Color: display.TagWarning,
-					Icon:  lucide.TriangleAlert(),
-					Size:  ltheme.Small,
-				})
-				overlay.Tooltip(c, tag, s.tr("The imported repository has local changes. This worktree starts from its committed baseline."), overlay.TooltipProps{})
-			}
-
-			// Compact T3 Code pill tab strip with live badges
+			// Row 2: Clean underline tab bar (no clunky nested border boxes)
 			tabs := []struct {
 				label string
 				icon  *ui.SVG
@@ -63,32 +119,49 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 			}{
 				{s.tr("Files"), lucide.Folder(), ""},
 				{s.tr("Changes"), lucide.FileDiff(), countBadge(len(pv.changes))},
-				{s.tr("Runs"), lucide.Activity(), ""},
+				{s.tr("Runs short"), lucide.Activity(), ""},
 				{s.tr("Handoffs"), lucide.GitPullRequest(), countBadge(len(s.snapshot.Tasks))},
 				{s.tr("Browser"), lucide.Globe(), ""},
 			}
-			ui.Row(c.Key("workspace-tabs")).FillWidth().Padding(3).Gap(2).Radius(8).
-				Background(p.Canvas).Border(1, p.BorderSubtle).Wrap().Children(func() {
+			ui.Row(c.Key("workspace-tabs")).FillWidth().Gap(2).AlignItems(ui.End).Children(func() {
 				for i, tab := range tabs {
 					idx := i
 					active := s.page == idx
-					b := ui.ButtonBase(c.Key(fmt.Sprintf("ws-tab-%d", idx))).Label(tab.label).
-						Height(26).Padding(0, 8).Gap(5).Radius(6).AlignItems(ui.Center).
+					btn := ui.ButtonBase(c.Key(fmt.Sprintf("ws-tab-%d", idx))).Label(tab.label).
+						Height(32).Padding(0, 7).Column().Justify(ui.SpaceBetween).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Transition(uiButtonTransition)
 					fg := p.TextMuted
+					icCol := p.IconMuted
 					if active {
-						b.Background(p.SurfaceHover).Border(1, p.Border)
 						fg = p.Text
-					} else if b.Hovered() {
-						b.Background(p.Surface)
+						icCol = p.Accent
+					} else if btn.Hovered() {
 						fg = p.Text
+						icCol = p.TextMuted
 					}
-					b.Children(func() {
-						ui.Icon(c, tab.icon).FontSize(12.5).TextColor(fg).Shrink(0)
-						ui.Text(c, tab.label).FontSize(11.5).FontWeight(540).TextColor(fg).SingleLine()
-						if tab.badge != "" {
-							ui.Text(c, tab.badge).FontSize(10).FontWeight(620).FontFeatures("tnum").
-								TextColor(p.Accent).Padding(0, 4).Radius(999).Background(p.AccentSurface).SingleLine()
+					btn.Children(func() {
+						ui.Row(c).Grow(1).AlignItems(ui.Center).Gap(5).Children(func() {
+							ui.Icon(c, tab.icon).FontSize(12.5).TextColor(icCol).Shrink(0)
+							fw := 480
+							if active {
+								fw = 600
+							}
+							ui.Text(c, tab.label).FontSize(12).FontWeight(fw).TextColor(fg).SingleLine()
+							if tab.badge != "" {
+								badgeBg := p.SurfaceHover
+								badgeFg := p.TextMuted
+								if active {
+									badgeBg = p.AccentSurface
+									badgeFg = p.Accent
+								}
+								ui.Text(c, tab.badge).FontSize(10).FontWeight(620).FontFeatures("tnum").
+									TextColor(badgeFg).Padding(0, 4.5).Radius(999).Background(badgeBg).SingleLine()
+							}
+						})
+						if active {
+							ui.Box(c).FillWidth().Height(2).Radius(2, 2, 0, 0).Background(p.Accent)
+						} else {
+							ui.Box(c).FillWidth().Height(2)
 						}
 					}).OnClick(func() {
 						s.page = idx
@@ -172,18 +245,141 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		s.fileEditor(c, p, t, pv)
 		return
 	}
-	ui.Row(c).Padding(8, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-		toolbarIconBtn(c, p, "file-up", s.tr("Parent folder"), "", lucide.ArrowLeft(), false, pv.dir == ".").
-			OnClick(func() { s.loadFiles(t.ID, path.Dir(pv.dir)) })
-		dirLabel := pv.dir
-		if dirLabel == "." {
-			dirLabel = "/"
+
+	// Build clickable breadcrumb segments
+	cleanDir := strings.Trim(strings.ReplaceAll(pv.dir, `\`, `/`), "/")
+	var crumbs []struct{ label, path string }
+	crumbs = append(crumbs, struct{ label, path string }{s.tr("Root"), "."})
+	if cleanDir != "" && cleanDir != "." {
+		acc := ""
+		for _, seg := range strings.Split(cleanDir, "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if acc == "" {
+				acc = seg
+			} else {
+				acc += "/" + seg
+			}
+			crumbs = append(crumbs, struct{ label, path string }{seg, acc})
 		}
-		ui.Text(c, dirLabel).Font("monospace").FontSize(11.5).TextColor(p.TextMuted).Grow(1).SingleLine().Ellipsis("…")
-		toolbarIconBtn(c, p, "file-refresh", s.tr("Refresh"), "", lucide.RefreshCw(), false, pv.busy).
-			OnClick(func() { s.loadFiles(t.ID, pv.dir) })
+	}
+
+	// Filter files in the active directory
+	q := strings.ToLower(strings.TrimSpace(pv.fileFilter))
+	filtered := pv.files
+	if q != "" {
+		filtered = make([]workspace.FileNode, 0, len(pv.files))
+		for _, f := range pv.files {
+			if strings.Contains(strings.ToLower(f.Name), q) {
+				filtered = append(filtered, f)
+			}
+		}
+	}
+
+	// Compact breadcrumb + count + refresh bar
+	ui.Column(c).Shrink(0).Padding(8, 10, 6, 10).Gap(7).Children(func() {
+		ui.Row(c).FillWidth().Height(24).Gap(4).AlignItems(ui.Center).Children(func() {
+			canUp := len(crumbs) > 1
+			upBtn := ui.ButtonBase(c.Key("file-up")).Label(s.tr("Parent folder")).Disabled(!canUp).
+				Size(24, 24).Radius(6).Center().Shrink(0).Transition(uiButtonTransition)
+			upFg := p.IconMuted
+			if !canUp {
+				upFg = p.TextSubtle.Alpha(0.45)
+			} else {
+				upBtn.Cursor(ui.CursorPointer)
+				if upBtn.Hovered() {
+					upBtn.Background(p.SidebarRowHover)
+					upFg = p.Text
+				}
+			}
+			upBtn.Children(func() {
+				ui.Icon(c, lucide.ArrowLeft()).FontSize(13).TextColor(upFg)
+			}).OnClick(func() {
+				pv.fileFilter = ""
+				s.loadFiles(t.ID, path.Dir(pv.dir))
+			})
+
+			// Clickable breadcrumb trail (show last 3 segments cleanly if deeply nested)
+			startCrumb := 0
+			if len(crumbs) > 3 {
+				startCrumb = len(crumbs) - 3
+			}
+			ui.Row(c).Grow(1).MinWidth(0).Gap(2).AlignItems(ui.Center).Children(func() {
+				if startCrumb > 0 {
+					ui.Text(c, "…").FontSize(11.5).TextColor(p.TextSubtle).Padding(0, 2).SingleLine()
+					ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).Shrink(0)
+				}
+				for idx := startCrumb; idx < len(crumbs); idx++ {
+					cr := crumbs[idx]
+					isLast := idx == len(crumbs)-1
+					if idx > startCrumb {
+						ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).Shrink(0)
+					}
+					cb := ui.ButtonBase(c.Key("crumb-"+cr.path)).Label(cr.label).Disabled(isLast).
+						Height(22).Padding(0, 5).Radius(5).AlignItems(ui.Center).Transition(uiButtonTransition)
+					fg := p.TextMuted
+					fw := 460
+					if isLast {
+						fg = p.Text
+						fw = 580
+					} else {
+						cb.Cursor(ui.CursorPointer)
+						if cb.Hovered() {
+							cb.Background(p.SidebarRowHover)
+							fg = p.Text
+						}
+					}
+					cb.Children(func() {
+						ui.Text(c, cr.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine().Ellipsis("…")
+					}).OnClick(func() {
+						pv.fileFilter = ""
+						s.loadFiles(t.ID, cr.path)
+					})
+				}
+			})
+
+			if len(pv.files) > 0 {
+				ui.Text(c, fmt.Sprintf("%d %s", len(filtered), s.tr("items"))).
+					FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0).Padding(0, 2)
+			}
+
+			refBtn := ui.ButtonBase(c.Key("file-refresh")).Label(s.tr("Refresh")).Disabled(pv.busy).
+				Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+			if refBtn.Hovered() && !pv.busy {
+				refBtn.Background(p.SidebarRowHover)
+			}
+			refBtn.Children(func() {
+				ui.Icon(c, lucide.RefreshCw()).FontSize(12.5).TextColor(p.IconMuted)
+			}).OnClick(func() { s.loadFiles(t.ID, pv.dir) })
+			overlay.Tooltip(c, refBtn, s.tr("Refresh"), overlay.TooltipProps{})
+		})
+
+		// Sleek inline filter box
+		searchBox := ui.Row(c.Key("ws-file-filter-box")).FillWidth().Height(28).Padding(0, 8).Gap(6).
+			Radius(8).AlignItems(ui.Center).Background(p.Canvas).Border(1, p.BorderSubtle).Transition(uiButtonTransition)
+		if searchBox.FocusWithin() {
+			searchBox.BorderColor(p.Accent.Alpha(0.55))
+		}
+		searchBox.Children(func() {
+			ui.Icon(c, lucide.Search()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+			ui.TextInputBase(c.Key("ws-file-filter"), &pv.fileFilter).
+				Placeholder(s.tr("Filter files…")).PlaceholderColor(p.TextSubtle).
+				Label(s.tr("Filter files…")).Grow(1).MinWidth(0).
+				FontSize(12).TextColor(p.Text).FocusRing(false)
+			if pv.fileFilter != "" {
+				clr := ui.ButtonBase(c.Key("ws-file-filter-clear")).Label(s.tr("Clear search")).
+					Size(18, 18).Radius(9).Center().Cursor(ui.CursorPointer)
+				if clr.Hovered() {
+					clr.Background(p.SurfaceHover)
+				}
+				clr.Children(func() {
+					ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted)
+				}).OnClick(func() { pv.fileFilter = "" })
+			}
+		})
 	})
+
 	if len(pv.files) == 0 && !pv.busy && pv.loaded {
 		display.Empty(c, display.EmptyProps{
 			Icon:  lucide.Folder(),
@@ -191,31 +387,65 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		})
 		return
 	}
-	ui.List(c.Key("file-list-"+pv.dir), &pv.fileList, len(pv.files), func(i int) {
-		f := pv.files[i]
-		row := ui.ButtonBase(c.Key(f.Path)).Label(f.Name).FillWidth().MinHeight(32).Padding(5, 10).
-			Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-		if row.Hovered() {
+	if len(filtered) == 0 && q != "" {
+		display.Empty(c, display.EmptyProps{
+			Icon:  lucide.Search(),
+			Title: s.tr("No matching files"),
+		})
+		return
+	}
+
+	ui.List(c.Key("file-list-"+pv.dir), &pv.fileList, len(filtered), func(i int) {
+		f := filtered[i]
+		row := ui.Row(c.Key("frow-"+f.Path)).FillWidth().Height(30).Padding(0, 8, 0, 10).
+			AlignItems(ui.Center).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+		hovered := row.Hovered()
+		if hovered {
 			row.Background(p.SidebarRowHover)
 		}
+		actionClicked := false
 		row.Children(func() {
 			if f.Directory {
-				ui.Icon(c, lucide.Folder()).FontSize(14).TextColor(p.Accent).Shrink(0)
+				folderIconView(c, 15.5)
 			} else {
-				ui.Icon(c, lucide.File()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
+				fileIconView(c, f.Name, 15)
 			}
-			ui.Text(c, f.Name).FontSize(12.5).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+			fw := 440
 			if f.Directory {
-				ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+				fw = 510
 			}
-		}).OnClick(func() {
+			ui.Text(c, f.Name).FontSize(12.5).FontWeight(fw).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 			if f.Directory {
+				chevCol := p.TextSubtle.Alpha(0.65)
+				if hovered {
+					chevCol = p.TextMuted
+				}
+				ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(chevCol).Shrink(0)
+			} else if hovered {
+				cpBtn := ui.ButtonBase(c.Key("fcopy-"+f.Path)).Label(s.tr("Copy relative path")).
+					Size(22, 22).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
+				if cpBtn.Hovered() {
+					cpBtn.Background(p.SidebarRowSelected)
+				}
+				cpBtn.Children(func() {
+					ui.Icon(c, lucide.Copy()).FontSize(11.5).TextColor(p.IconMuted)
+				})
+				overlay.Tooltip(c, cpBtn, s.tr("Copy relative path"), overlay.TooltipProps{})
+				if cpBtn.Clicked() {
+					actionClicked = true
+					c.WriteClipboard(f.Path)
+				}
+			}
+		})
+		if row.Clicked() && !actionClicked {
+			if f.Directory {
+				pv.fileFilter = ""
 				s.loadFiles(t.ID, f.Path)
 			} else {
 				s.openFile(t.ID, f.Path)
 			}
-		})
-	}).Grow(1).MinHeight(0).Padding(6, 8)
+		}
+	}).Grow(1).MinHeight(0).Padding(0, 8, 10, 8).Gap(1)
 }
 
 func (s *desktop) openFile(id, name string) {
@@ -260,6 +490,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 			}
 		})
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).MinWidth(0).Children(func() {
+			fileIconView(c, pv.file.Path, 14)
 			ui.Text(c, path.Base(pv.file.Path)).Font("monospace").FontSize(12).FontWeight(560).
 				TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 			if dirty {
@@ -381,16 +612,16 @@ func (s *desktop) openDiff(id, name string) {
 	}()
 }
 
-func gitStatusColor(status string) display.TagColor {
+func gitStatusPalette(p palette, status string) (bg, fg ui.Color) {
 	switch strings.TrimSpace(status) {
 	case "A", "?", "??":
-		return display.TagSuccess
+		return p.SuccessSurface, p.Success
 	case "D":
-		return display.TagError
+		return p.DangerSurface, p.Danger
 	case "R", "C":
-		return display.TagInfo
+		return p.AccentSurface, p.Accent
 	default:
-		return display.TagWarning
+		return p.WarningSurface, p.Warning
 	}
 }
 
@@ -400,6 +631,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		if pv.diffPath != "" {
 			toolbarIconBtn(c, p, "changes-back", s.tr("Back to changes"), "", lucide.ChevronLeft(), false, false).
 				OnClick(func() { pv.diff, pv.diffPath, pv.binaryDiff = nil, "", false })
+			fileIconView(c, pv.diffPath, 14)
 			ui.Text(c, pv.diffPath).Font("monospace").FontSize(11.5).FontWeight(550).TextColor(p.Text).
 				Grow(1).SingleLine().Ellipsis("…").MinWidth(0)
 			diffIcon := lucide.Columns2()
@@ -436,6 +668,14 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		return
 	}
 	if pv.diffPath == "" {
+		if !t.HasGitBaseline() {
+			display.Empty(c, display.EmptyProps{
+				Icon:        lucide.Folder(),
+				Title:       s.tr("Plain folder mode"),
+				Description: s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."),
+			})
+			return
+		}
 		if len(pv.changes) == 0 && !pv.listingChanges {
 			display.Empty(c, display.EmptyProps{
 				Icon:        lucide.CircleCheck(),
@@ -448,24 +688,30 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			change := pv.changes[i]
 			base := path.Base(change.Path)
 			dir := path.Dir(change.Path)
-			row := ui.ButtonBase(c.Key(change.Path)).Label(change.Path).FillWidth().MinHeight(36).Padding(6, 10).
+			row := ui.ButtonBase(c.Key(change.Path)).Label(change.Path).FillWidth().MinHeight(38).Padding(5, 10).
 				Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
 			if row.Hovered() {
 				row.Background(p.SidebarRowHover)
 			}
 			row.Children(func() {
-				display.Tag(c, change.Status, display.TagProps{
-					Color: gitStatusColor(change.Status),
-					Size:  ltheme.Small,
-				}).Font("monospace")
+				stBg, stFg := gitStatusPalette(p, change.Status)
+				stTxt := strings.TrimSpace(change.Status)
+				if stTxt == "" {
+					stTxt = "M"
+				}
+				ui.Box(c).MinWidth(18).Height(18).Padding(0, 4).Radius(5).Center().Shrink(0).
+					Background(stBg).Border(1, stFg.Alpha(0.24)).Children(func() {
+					ui.Text(c, stTxt).Font("monospace").FontSize(10).FontWeight(680).TextColor(stFg).SingleLine()
+				})
+				fileIconView(c, change.Path, 15)
 				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, base).FontSize(12.5).FontWeight(550).TextColor(p.Text).SingleLine().Ellipsis("…")
+					ui.Text(c, base).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
 					if dir != "." && dir != "" {
 						ui.Text(c, dir).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 					}
 				})
 			}).OnClick(func() { s.openDiff(t.ID, change.Path) })
-		}).Grow(1).MinHeight(0).Padding(6, 8)
+		}).Grow(1).MinHeight(0).Padding(4, 8, 10, 8).Gap(2)
 	}
 }
 

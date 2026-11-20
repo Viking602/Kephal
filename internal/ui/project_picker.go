@@ -647,7 +647,7 @@ func (s *desktop) submitLocalProject(osPath string, initGit bool) {
 	s.picker.initGitPath = ""
 
 	var proj domain.Project
-	s.call("project.import", app.ProjectParams{Path: osPath, InitGit: initGit}, &proj, func(err error) {
+	s.callQuiet("project.import", app.ProjectParams{Path: osPath, InitGit: initGit}, &proj, func(err error) {
 		s.picker.submitting = false
 		if err != nil {
 			msg := err.Error()
@@ -660,6 +660,7 @@ func (s *desktop) submitLocalProject(osPath string, initGit bool) {
 			return
 		}
 		s.closeProjectPicker()
+		s.upsertProjectLocally(proj)
 		s.project = proj.ID
 		s.openNew()
 	})
@@ -674,7 +675,7 @@ func (s *desktop) submitCreateProject() {
 	s.picker.submitErr = ""
 
 	var proj domain.Project
-	s.call("project.create", app.ProjectCreateParams{
+	s.callQuiet("project.create", app.ProjectCreateParams{
 		ParentDir: strings.TrimSpace(s.picker.destParent),
 		Name:      name,
 	}, &proj, func(err error) {
@@ -684,6 +685,7 @@ func (s *desktop) submitCreateProject() {
 			return
 		}
 		s.closeProjectPicker()
+		s.upsertProjectLocally(proj)
 		s.project = proj.ID
 		s.openNew()
 	})
@@ -698,7 +700,7 @@ func (s *desktop) submitCloneProject() {
 	s.picker.submitErr = ""
 
 	var proj domain.Project
-	s.call("project.clone", app.ProjectCloneParams{
+	s.callQuiet("project.clone", app.ProjectCloneParams{
 		URL:       raw,
 		ParentDir: strings.TrimSpace(s.picker.destParent),
 	}, &proj, func(err error) {
@@ -708,13 +710,14 @@ func (s *desktop) submitCloneProject() {
 			return
 		}
 		s.closeProjectPicker()
+		s.upsertProjectLocally(proj)
 		s.project = proj.ID
 		s.openNew()
 	})
 }
 
 func (s *desktop) openNativeFolderDialog(forDestParent bool) {
-	title := s.tr("Open Git project")
+	title := s.tr("Open project")
 	if forDestParent {
 		title = s.tr("Choose parent folder")
 	}
@@ -917,12 +920,16 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 	submitTarget := s.resolveLocalSubmitPath()
 	canSubmit := submitTarget != "" && !s.picker.submitting
 
-	// Top bar: ← | D:/code | [添加 [Enter]] (exact match to Screenshot 2)
+	// Top bar: ← | /path/to/folder | [添加 [Enter]]
+	pathPlaceholder := s.tr("Type a folder path (e.g. ~/Projects)…")
+	if runtime.GOOS == "windows" {
+		pathPlaceholder = s.tr("Type a folder path (e.g. D:/code)…")
+	}
 	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 			in := field.Input(c.Key("picker-local-path"), &s.picker.pathInput, field.InputProps{
-				Placeholder: s.tr("Type a folder path (e.g. D:/code)…"),
+				Placeholder: pathPlaceholder,
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
 			}).FontSize(14).Label(s.tr("Folder path"))

@@ -96,7 +96,12 @@ func Import(ctx context.Context, path string) (domain.Project, error) {
 	}
 	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return p, fmt.Errorf("select a Git project with an existing commit: %w", err)
+		// Allow importing plain non-Git directories directly without requiring git init.
+		return domain.Project{
+			ID:   domain.ID(),
+			Name: filepath.Base(dir),
+			Path: dir,
+		}, nil
 	}
 	gitRoot := filepath.Clean(filepath.FromSlash(strings.TrimRight(string(root), "\r\n")))
 	gitRoot, err = filepath.EvalSymlinks(gitRoot)
@@ -105,7 +110,13 @@ func Import(ctx context.Context, path string) (domain.Project, error) {
 	}
 	head, err := git(ctx, gitRoot, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
-		return p, fmt.Errorf("project must have an existing commit: %w", err)
+		// Git repository exists but has no commits yet: allow opening in plain directory mode.
+		return domain.Project{
+			ID:      domain.ID(),
+			Name:    filepath.Base(gitRoot),
+			Path:    gitRoot,
+			GitRoot: gitRoot,
+		}, nil
 	}
 	branch, err := git(ctx, gitRoot, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
@@ -285,6 +296,28 @@ func resolveParentDir(parentDir string) (string, error) {
 }
 
 func Prepare(ctx context.Context, dataDir string, project domain.Project, thread *domain.Thread) error {
+	if !project.HasGitBaseline() || project.EffectiveWorkspaceMode() == domain.WorkspaceLocal {
+		dir := strings.TrimSpace(project.Path)
+		if dir == "" {
+			return fmt.Errorf("%w: project directory is empty", domain.ErrInvalid)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: project path must be a directory", domain.ErrInvalid)
+		}
+		thread.Worktree = dir
+		if project.HasGitBaseline() {
+			thread.Branch = project.Branch
+			thread.BaseCommit = project.BaseCommit
+		} else {
+			thread.Branch = ""
+			thread.BaseCommit = ""
+		}
+		return nil
+	}
 	parent := filepath.Join(dataDir, "worktrees")
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return err
@@ -316,6 +349,9 @@ type Change struct {
 }
 
 func Changes(ctx context.Context, t domain.Thread) ([]Change, error) {
+	if !t.HasGitBaseline() {
+		return []Change{}, nil
+	}
 	raw, err := git(ctx, t.Worktree, "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", t.BaseCommit, "--")
 	if err != nil {
 		return nil, err

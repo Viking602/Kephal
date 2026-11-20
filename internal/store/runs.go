@@ -35,6 +35,9 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 		t.Epoch++
 		t.InstanceID = domain.ID()
 		r.State, r.Epoch, r.InstanceID = domain.Dispatching, t.Epoch, t.InstanceID
+		if r.StartedAt.IsZero() {
+			r.StartedAt = time.Now().UTC()
+		}
 		if err := saveThread(tx, t); err != nil {
 			return err
 		}
@@ -52,7 +55,10 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 			return err
 		}
 		if r.Kind == "agent" {
-			e := domain.Entry{Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input", Title: inputTitle(r.Kind), Text: r.Input}
+			e := domain.Entry{
+				Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
+				Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments,
+			}
 			if err := put(tx, e, `INSERT INTO timeline(id,thread_id,seq,data) VALUES(?,?,?,?)
 				ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,data=excluded.data`, e.ID, t.ID, e.Seq); err != nil {
 				return err
@@ -84,6 +90,10 @@ func (s *Store) Bind(ctx context.Context, expected domain.Run, providerID, model
 		}
 		if providerID != "" {
 			t.ProviderID = providerID
+			if t.RuntimeSessions == nil {
+				t.RuntimeSessions = make(map[string]string)
+			}
+			t.RuntimeSessions[t.Runtime] = providerID
 		}
 		if model != "" {
 			t.Model = model
@@ -186,7 +196,7 @@ func updateEntry(tx *sql.Tx, r domain.Run, source string, u Update) error {
 	switch {
 	case u.Kind == "steer":
 		kind = "RunSteered"
-	case u.Kind == "assistant":
+	case u.Kind == "assistant", u.Kind == "reasoning", u.Kind == "usage":
 		kind = "TextDelta"
 	case u.Kind == "diagnostic":
 		kind = "Diagnostic"
@@ -425,6 +435,9 @@ func finish(tx *sql.Tx, r domain.Run, source string, artifact *domain.Artifact, 
 			return err
 		}
 	}
+	if r.FinishedAt.IsZero() {
+		r.FinishedAt = time.Now().UTC()
+	}
 	if err := saveRun(tx, r); err != nil {
 		return err
 	}
@@ -434,6 +447,11 @@ func finish(tx *sql.Tx, r domain.Run, source string, artifact *domain.Artifact, 
 	if err := settleSteer(tx, r); err != nil {
 		return err
 	}
+	if err := settleInFlightEntries(tx, r); err != nil {
+		return err
+	}
+	var prevOutboxState string
+	_ = tx.QueryRow("SELECT state FROM outbox WHERE run_id=?", r.ID).Scan(&prevOutboxState)
 	outboxState := "settled"
 	if r.State == domain.NeedsReconcile {
 		outboxState = "unknown"
@@ -452,7 +470,51 @@ func finish(tx *sql.Tx, r domain.Run, source string, artifact *domain.Artifact, 
 	}); err != nil {
 		return err
 	}
+	if r.Kind == "agent" && (r.State == domain.Completed || (r.State == domain.Interrupted && prevOutboxState == "acknowledged")) {
+		if err := markRuntimeSessionSynced(tx, r.ThreadID, seq); err != nil {
+			return err
+		}
+	}
 	return advanceTask(tx, r, follow)
+}
+
+func markRuntimeSessionSynced(tx *sql.Tx, threadID string, seq int64) error {
+	t, err := one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", threadID)
+	if err != nil {
+		return err
+	}
+	if t.Runtime == "" {
+		return nil
+	}
+	if t.RuntimeSessionSeqs == nil {
+		t.RuntimeSessionSeqs = make(map[string]int64)
+	}
+	if seq > t.RuntimeSessionSeqs[t.Runtime] {
+		t.RuntimeSessionSeqs[t.Runtime] = seq
+	}
+	if t.ProviderID != "" {
+		if t.RuntimeSessions == nil {
+			t.RuntimeSessions = make(map[string]string)
+		}
+		t.RuntimeSessions[t.Runtime] = t.ProviderID
+	}
+	t.PendingHandoffFrom = ""
+	if err := saveThread(tx, t); err != nil {
+		return err
+	}
+	pending, err := many[domain.Entry](tx, `SELECT data FROM timeline WHERE thread_id=?
+		AND json_extract(CAST(data AS TEXT),'$.Kind')='handoff'
+		AND json_extract(CAST(data AS TEXT),'$.Status')='pending'`, threadID)
+	if err != nil {
+		return err
+	}
+	for _, e := range pending {
+		e.Status = "synced"
+		if err := saveEntry(tx, threadID, e); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func settleSteer(tx *sql.Tx, r domain.Run) error {
@@ -476,15 +538,39 @@ func settleSteer(tx *sql.Tx, r domain.Run) error {
 	return nil
 }
 
+func settleInFlightEntries(tx *sql.Tx, r domain.Run) error {
+	rows, err := many[domain.Entry](tx, `SELECT data FROM timeline WHERE thread_id=?
+		AND json_extract(CAST(data AS TEXT),'$.RunID')=?
+		AND json_extract(CAST(data AS TEXT),'$.Kind') IN ('tool','reasoning','assistant')
+		AND json_extract(CAST(data AS TEXT),'$.Status') IN ('inProgress','running')`, r.ThreadID, r.ID)
+	if err != nil {
+		return err
+	}
+	nextStatus := "completed"
+	switch r.State {
+	case domain.Interrupted, domain.Cancelled:
+		nextStatus = "interrupted"
+	case domain.Failed:
+		nextStatus = "failed"
+	}
+	for _, e := range rows {
+		e.Status = nextStatus
+		if err := saveEntry(tx, r.ThreadID, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) Recover(ctx context.Context) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
-		runs, err := many[domain.Run](tx, "SELECT data FROM runs WHERE state IN ('dispatching','running','cancelling')")
+		runs, err := many[domain.Run](tx, "SELECT data FROM runs WHERE state IN ('dispatching','running','cancelling','needs_reconcile')")
 		if err != nil {
 			return err
 		}
 		for _, r := range runs {
-			r.State = domain.NeedsReconcile
-			r.Detail = "The daemon stopped before confirming this turn. Inspect the worktree before acknowledging."
+			r.State = domain.Interrupted
+			r.Detail = "Stopped when the application closed."
 			if err := finish(tx, r, "host", nil, Followup{}); err != nil {
 				return err
 			}

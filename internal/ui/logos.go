@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"akivli/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -38,10 +39,12 @@ func aiBrandSlug(id string) string {
 func modelBrandSlug(runtimeID, model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	switch {
+	case strings.Contains(m, "orchestrator"):
+		return "antigravity"
 	case strings.HasPrefix(m, "gpt"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"),
 		strings.HasPrefix(m, "o4"), strings.Contains(m, "codex"), strings.Contains(m, "chatgpt"):
 		return "openai"
-	case strings.HasPrefix(m, "claude"), m == "sonnet", m == "opus", m == "haiku":
+	case strings.HasPrefix(m, "claude"), m == "sonnet", m == "opus", m == "haiku", m == "fable":
 		return "claude"
 	case strings.HasPrefix(m, "gemini"):
 		return "gemini"
@@ -167,6 +170,25 @@ func toolbarIconBtn(c *ui.Context, p palette, key, title, hk string, icon *ui.SV
 	return b
 }
 
+func sidebarIconBtn(c *ui.Context, p palette, key, title, hk string, icon *ui.SVG, active, disabled bool) ui.Element {
+	b := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
+		Variant:   action.ActionIconBorderless,
+		BlockSize: 26,
+		GlyphSize: 14.5,
+		Active:    active,
+	}).Disabled(disabled).Label(title)
+	if disabled {
+		b.Opacity(0.42).Cursor(ui.CursorNotAllowed)
+	}
+	if active {
+		b.Background(p.SurfaceHover).Border(1, p.Border).TextColor(p.Text)
+	}
+	if title != "" {
+		overlay.Tooltip(c, b, title, overlay.TooltipProps{Hotkey: hk})
+	}
+	return b
+}
+
 func toolbarPill(c *ui.Context, p palette, key, label, tip, hk string, icon *ui.SVG, badge string, active bool) ui.Element {
 	b := ui.ButtonBase(c.Key(key)).Label(label).
 		Height(28).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
@@ -195,6 +217,89 @@ func toolbarPill(c *ui.Context, p palette, key, label, tip, hk string, icon *ui.
 		overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
 	}
 	return b
+}
+
+type projectSymbolSpec struct {
+	Key  string
+	Icon func() *ui.SVG
+}
+
+var projectSymbols = []projectSymbolSpec{
+	{Key: "folder", Icon: lucide.Folder},
+	{Key: "code", Icon: lucide.Code},
+	{Key: "terminal", Icon: lucide.Terminal},
+	{Key: "rocket", Icon: lucide.Rocket},
+	{Key: "globe", Icon: lucide.Globe},
+	{Key: "layers", Icon: lucide.Layers},
+	{Key: "cpu", Icon: lucide.Cpu},
+	{Key: "sparkles", Icon: lucide.Sparkles},
+	{Key: "database", Icon: lucide.Database},
+	{Key: "box", Icon: lucide.Box},
+	{Key: "wrench", Icon: lucide.Wrench},
+	{Key: "flame", Icon: lucide.Flame},
+}
+
+func projectSymbolSVG(key string) *ui.SVG {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, spec := range projectSymbols {
+		if spec.Key == k {
+			return spec.Icon()
+		}
+	}
+	return lucide.Folder()
+}
+
+func projectBadge(c *ui.Context, proj domain.Project, dark bool, size float32) ui.Element {
+	colorKey := ""
+	if proj.Icon != nil {
+		colorKey = proj.Icon.Color
+	}
+	bg, fg, border := projectSwatchColors(colorKey, proj.Name, dark)
+	radius := size * 0.28
+	return ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0).
+		Background(bg).Border(1, border).Children(func() {
+		if proj.Icon != nil && proj.Icon.Kind == "lucide" && proj.Icon.Name != "" {
+			iconSz := size * 0.58
+			if iconSz < 10 {
+				iconSz = 10
+			}
+			ui.Icon(c, projectSymbolSVG(proj.Icon.Name)).FontSize(iconSz).TextColor(fg)
+			return
+		}
+		text := monogramLetters(proj.Name)
+		if proj.Icon != nil && strings.TrimSpace(proj.Icon.Text) != "" {
+			text = strings.ToUpper(strings.TrimSpace(proj.Icon.Text))
+		}
+		fontSize := size * 0.48
+		if fontSize < 8.5 {
+			fontSize = 8.5
+		}
+		ui.Text(c, text).FontSize(fontSize).FontWeight(700).TextColor(fg).SingleLine()
+	})
+}
+
+func projectBadgeMuted(c *ui.Context, proj domain.Project, p palette, size float32) ui.Element {
+	radius := size * 0.28
+	return ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0).
+		Background(p.SidebarControl).Children(func() {
+		if proj.Icon != nil && proj.Icon.Kind == "lucide" && proj.Icon.Name != "" {
+			iconSz := size * 0.56
+			if iconSz < 10 {
+				iconSz = 10
+			}
+			ui.Icon(c, projectSymbolSVG(proj.Icon.Name)).FontSize(iconSz).TextColor(p.TextSubtle)
+			return
+		}
+		text := monogramLetters(proj.Name)
+		if proj.Icon != nil && strings.TrimSpace(proj.Icon.Text) != "" {
+			text = strings.ToUpper(strings.TrimSpace(proj.Icon.Text))
+		}
+		fontSize := size * 0.46
+		if fontSize < 8.5 {
+			fontSize = 8.5
+		}
+		ui.Text(c, text).FontSize(fontSize).FontWeight(700).TextColor(p.TextSubtle).SingleLine()
+	})
 }
 
 func projectMonogram(c *ui.Context, name string, dark bool, size float32) ui.Element {
