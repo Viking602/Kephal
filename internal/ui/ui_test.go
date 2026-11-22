@@ -1986,19 +1986,21 @@ func TestLiveStatusInlineUnderWorkDivider(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	// V1 Breathing Trace: quiet agent identity header + sole bottom NowLine (status + 17s timer + Esc 中断);
-	// no duplicate "正在工作 …" divider above it.
-	timer, okTimer := tt.Access("17s")
+	// V1 Breathing Trace: quiet agent identity header + sole bottom NowLine (status + Esc 中断,
+	// with no duration shown on thinking and no duplicate "正在工作 …" divider above it).
 	status, okStatus := tt.Access("思考中")
-	_, okStop := tt.AccessByRole(ui.RoleButton, "中断")
-	if !okTimer || !okStatus || !okStop {
-		t.Fatalf("expected V1 NowLine with status, timer, and Esc 中断 (timer=%v status=%v stop=%v)", okTimer, okStatus, okStop)
+	stop, okStop := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStatus || !okStop {
+		t.Fatalf("expected V1 NowLine with status and Esc 中断 (status=%v stop=%v)", okStatus, okStop)
+	}
+	if tt.HasText("17s") {
+		t.Fatal("thinking row must not display duration")
 	}
 	if tt.HasText("正在工作 17 秒") {
 		t.Fatal("live turn must not render a second \"正在工作\" header above the live row")
 	}
-	if dy := (timer.Bounds.Y + timer.Bounds.H/2) - (status.Bounds.Y + status.Bounds.H/2); dy < -4 || dy > 4 || timer.Bounds.X <= status.Bounds.X {
-		t.Fatalf("expected timer on the same NowLine row right of status, got status=%+v timer=%+v", status.Bounds, timer.Bounds)
+	if dy := (stop.Bounds.Y + stop.Bounds.H/2) - (status.Bounds.Y + status.Bounds.H/2); dy < -4 || dy > 4 || stop.Bounds.X <= status.Bounds.X {
+		t.Fatalf("expected Esc 中断 on the same NowLine row right of status, got status=%+v stop=%+v", status.Bounds, stop.Bounds)
 	}
 	if in, ok := tt.Access("继续分析"); ok {
 		if dy := status.Bounds.Y - (in.Bounds.Y + in.Bounds.H); dy < 0 || dy > 140 {
@@ -2211,18 +2213,21 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 		t.Fatal("settled turn intermediate tools should be folded inside the work receipt by default")
 	}
 
-	// 2. Live turn shows quiet AGY top header ABOVE tools and ONE bottom V1 NowLine (24s + 中断) BELOW tools.
+	// 2. Live turn shows quiet AGY top header ABOVE tools and ONE bottom V1 NowLine (思考中 + 中断, no thinking timer) BELOW tools.
 	liveTools, okTools := tt.Find("2 个文件")
-	liveTimer, okTimer := tt.Access("24s")
-	if !okTimer || !okTools {
-		t.Fatalf("expected live ExploreGroup ('2 个文件') and bottom V1 NowLine timer ('24s') (timer=%v tools=%v)", okTimer, okTools)
+	liveStop, okStop := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStop || !okTools || !tt.HasText("思考中") {
+		t.Fatalf("expected live ExploreGroup ('2 个文件') and bottom V1 NowLine ('思考中' + '中断') (stop=%v tools=%v)", okStop, okTools)
+	}
+	if tt.HasText("24s") {
+		t.Fatal("thinking NowLine must not display elapsed timer")
 	}
 	if tt.HasText("正在工作 24 秒") {
 		t.Fatal("live turn must not duplicate the timer in a separate working header")
 	}
-	if !(liveTools.Y < liveTimer.Bounds.Y) {
-		t.Fatalf("expected bottom V1 NowLine below live tools, got tools.Y=%.1f timer.Y=%.1f",
-			liveTools.Y, liveTimer.Bounds.Y)
+	if !(liveTools.Y < liveStop.Bounds.Y) {
+		t.Fatalf("expected bottom V1 NowLine below live tools, got tools.Y=%.1f stop.Y=%.1f",
+			liveTools.Y, liveStop.Bounds.Y)
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {

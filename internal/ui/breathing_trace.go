@@ -1136,81 +1136,110 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 	}
 	countDesc := formatExploreCounts(stats, zh)
 
-	ui.Column(c.Key(key + "/wrap")).FillWidth().Gap(0).Children(func() {
-		tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).
-			FillWidth().Height(26).Padding(0, 6, 0, 4).Gap(8).Radius(7).
-			AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition).
-			OnClick(func() { v.toggleTimelineDetails(key) })
-		if tr.Hovered() {
-			tr.Background(p.SurfaceHover.Alpha(0.70))
-		}
-		prog := tr.Animate("fold", boolToF32(open), 170*time.Millisecond)
-
-		tr.Children(func() {
-			if live {
-				v1LiveStepIcon(c, key+"/live-ic", lucide.Layers(), 13.5, p.RunAccent, reduceMotion)
-			} else {
-				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-					ui.Icon(c, lucide.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-				})
+	ownsNowStop := false
+	stopRunID := ""
+	if live {
+		if run, info, ok := s.activeRunNowOwner(row.runID, v.history, now); ok && info.owner == nowOwnerToolStep {
+			for _, item := range row.tools {
+				if item.ID == info.ownerEntryID {
+					ownsNowStop = true
+					stopRunID = run.ID
+					break
+				}
 			}
+		}
+	}
 
-			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				verb := s.tr("Explored")
-				if zh {
-					verb = "探索"
-				}
+	ui.Column(c.Key(key + "/wrap")).FillWidth().Gap(0).Children(func() {
+		renderTrigger := func(grow bool) {
+			tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).
+				Height(26).Padding(0, 6, 0, 4).Gap(8).Radius(7).
+				AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition).
+				OnClick(func() { v.toggleTimelineDetails(key) })
+			if grow {
+				tr.Grow(1).MinWidth(0)
+			} else {
+				tr.FillWidth()
+			}
+			if tr.Hovered() {
+				tr.Background(p.SurfaceHover.Alpha(0.70))
+			}
+			prog := tr.Animate("fold", boolToF32(open), 170*time.Millisecond)
+
+			tr.Children(func() {
 				if live {
-					verb = s.tr("Exploring")
-					if zh {
-						verb = "正在探索"
-					}
-					if reduceMotion {
-						ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-					} else {
-						display.Text(c, verb, display.TextProps{
-							FontSize: 13,
-							Type:     display.TextDefault,
-							Rows:     1,
-							Shiny:    true,
-						}).FontWeight(600).Shrink(0)
-					}
+					v1LiveStepIcon(c, key+"/live-ic", lucide.Layers(), 13.5, p.RunAccent, reduceMotion)
 				} else {
-					ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-				}
-				ui.Text(c, countDesc).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
-				if stats.RunningN > 1 {
-					parLbl := fmt.Sprintf("并行 %d", stats.RunningN)
-					if !zh {
-						parLbl = fmt.Sprintf("parallel %d", stats.RunningN)
-					}
-					ui.Box(c).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
-						Background(p.RunAccent.Alpha(0.14)).Children(func() {
-						ui.Text(c, parLbl).FontSize(10.5).FontWeight(600).TextColor(p.RunAccent).SingleLine()
+					ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+						ui.Icon(c, lucide.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
 					})
 				}
-			})
 
-			// Right meta: benign note + duration + chevron
-			ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
-				if stats.Benign > 0 && !narrow {
-					bLbl := fmt.Sprintf("%d 次无匹配", stats.Benign)
-					if !zh {
-						bLbl = fmt.Sprintf("%d empty", stats.Benign)
+				ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+					verb := s.tr("Explored")
+					if zh {
+						verb = "探索"
 					}
-					ui.Text(c, bLbl).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-				}
-				if stats.Duration >= time.Second && !narrow {
-					dCol := p.TextSubtle
 					if live {
-						dCol = p.RunAccent
+						verb = s.tr("Exploring")
+						if zh {
+							verb = "正在探索"
+						}
+						if reduceMotion {
+							ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+						} else {
+							display.Text(c, verb, display.TextProps{
+								FontSize: 13,
+								Type:     display.TextDefault,
+								Rows:     1,
+								Shiny:    true,
+							}).FontWeight(600).Shrink(0)
+						}
+					} else {
+						ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
 					}
-					ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font("monospace").FontFeatures("tnum").
-						FontSize(11).TextColor(dCol).SingleLine()
-				}
-				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+					ui.Text(c, countDesc).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					if stats.RunningN > 1 {
+						parLbl := fmt.Sprintf("并行 %d", stats.RunningN)
+						if !zh {
+							parLbl = fmt.Sprintf("parallel %d", stats.RunningN)
+						}
+						ui.Box(c).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
+							Background(p.RunAccent.Alpha(0.14)).Children(func() {
+							ui.Text(c, parLbl).FontSize(10.5).FontWeight(600).TextColor(p.RunAccent).SingleLine()
+						})
+					}
+				})
+
+				// Right meta: benign note + duration + chevron
+				ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
+					if stats.Benign > 0 && !narrow {
+						bLbl := fmt.Sprintf("%d 次无匹配", stats.Benign)
+						if !zh {
+							bLbl = fmt.Sprintf("%d empty", stats.Benign)
+						}
+						ui.Text(c, bLbl).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+					}
+					if stats.Duration >= time.Second && !narrow {
+						dCol := p.TextSubtle
+						if live {
+							dCol = p.RunAccent
+						}
+						ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font("monospace").FontFeatures("tnum").
+							FontSize(11).TextColor(dCol).SingleLine()
+					}
+					ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				})
 			})
-		})
+		}
+		if ownsNowStop {
+			ui.Row(c).FillWidth().Padding(0, 6, 0, 0).Gap(4).AlignItems(ui.Center).Children(func() {
+				renderTrigger(true)
+				s.v1InterruptButton(c, p, stopRunID, zh)
+			})
+		} else {
+			renderTrigger(false)
+		}
 
 		// While live & not manually expanded: show ONE fixed 24px FlipSlot showing the active exploration step!
 		if live && !open && len(row.tools) > 0 {
@@ -1327,13 +1356,31 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 	openPtr := syncDisclosureState(acc.Root, v.expanded, e.ID)
 	expanded := *openPtr
 
+	ownsNowStop := false
+	stopRunID := ""
+	if !inGroup && pt.IsRunning {
+		if run, info, ok := s.activeRunNowOwner(e.RunID, v.history, c.Now()); ok && info.owner == nowOwnerToolStep && info.ownerEntryID == e.ID {
+			ownsNowStop = true
+			stopRunID = run.ID
+		}
+	}
+
 	outer := acc.Root.FillWidth()
 
 	outer.Children(func() {
 		sec := acc.Item(openPtr)
 		prog := sec.Progress()
 
-		tr := sec.Trigger.FillWidth().MinHeight(rowH).Padding(0, 6, 0, 4).Radius(7).
+		rightPad := float32(6)
+		if ownsNowStop {
+			if zh {
+				rightPad = 76
+			} else {
+				rightPad = 104
+			}
+		}
+
+		tr := sec.Trigger.FillWidth().MinHeight(rowH).Padding(0, rightPad, 0, 4).Radius(7).
 			Gap(8).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
 		if hasDetails {
 			tr.Cursor(ui.CursorPointer)
@@ -1384,6 +1431,12 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 
 		if pt.RawCommand != "" && !expanded {
 			tr.Tooltip(truncateInline(pt.RawCommand, 160))
+		}
+
+		if ownsNowStop {
+			ui.Box(c).Absolute().Top(2).Right(4).Height(22).AlignItems(ui.Center).Children(func() {
+				s.v1InterruptButton(c, p, stopRunID, zh)
+			})
 		}
 
 		// LiveSlice: ONLY for commands running ≥3s with live output (SPEC §5.1, §5.2).
@@ -1692,7 +1745,51 @@ const (
 	nowKindQueued  nowLineKind = "queued"
 )
 
-func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []domain.Entry, now time.Time) (nowLineKind, string, orbPhase, []subagentPanelItem) {
+type nowLineOwnerKind uint8
+
+const (
+	nowOwnerNone nowLineOwnerKind = iota
+	nowOwnerReasoning
+	nowOwnerToolStep
+)
+
+type nowLineInfo struct {
+	kind         nowLineKind
+	subText      string
+	phase        orbPhase
+	runningSubs  []subagentPanelItem
+	owner        nowLineOwnerKind
+	ownerEntryID string
+}
+
+// isReasoningEntryLive reports whether a reasoning entry is currently streaming
+// (not explicitly finished and not already superseded by a later work entry in the run).
+func isReasoningEntryLive(e domain.Entry, history []domain.Entry, isRunActive bool) bool {
+	if !isRunActive || e.Kind != "reasoning" {
+		return false
+	}
+	lowSt := strings.ToLower(strings.TrimSpace(e.Status))
+	if lowSt == "completed" || lowSt == "failed" || lowSt == "interrupted" || lowSt == "cancelled" {
+		return false
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		cand := history[i]
+		if cand.RunID != e.RunID {
+			continue
+		}
+		if cand.ID == e.ID {
+			return true
+		}
+		if cand.Kind == "usage" || cand.Kind == "diagnostic" {
+			continue
+		}
+		// A later tool/assistant/reasoning/result entry exists in this run.
+		return false
+	}
+	return true
+}
+
+func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []domain.Entry, now time.Time) nowLineInfo {
 	zh := s.isZH()
 	pendingApprovals := 0
 	for _, a := range s.snapshot.Approvals {
@@ -1713,17 +1810,18 @@ func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []
 		if !zh {
 			sub = fmt.Sprintf("%d pending approval", pendingApprovals)
 		}
-		return nowKindWait, sub, phaseApproval, runningSubs
+		return nowLineInfo{kind: nowKindWait, subText: sub, phase: phaseApproval, runningSubs: runningSubs}
 	}
 
 	if run.State == domain.Dispatching || run.State == domain.Queued {
-		return nowKindQueued, "", phaseThinking, runningSubs
+		return nowLineInfo{kind: nowKindQueued, phase: phaseThinking, runningSubs: runningSubs}
 	}
 
-	// Scan running regular tools, active assistant streaming, and latest reasoning heading.
+	// Scan running regular tools, active assistant streaming, and in-flight reasoning.
 	var runningTools []domain.Entry
 	var longTool *domain.Entry
-	var latestThinkHeading string
+	var liveReasoningID string
+	var liveThinkHeading string
 	var streamingAsst bool
 	for i := range history {
 		e := history[i]
@@ -1745,8 +1843,12 @@ func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []
 				}
 			}
 		case "reasoning":
-			if h := cleanReasoningTitle(e.Text); h != "" {
-				latestThinkHeading = h
+			if isReasoningEntryLive(e, history, true) {
+				body := strings.TrimSpace(e.Text)
+				if body != "" || entryDuration(e, now, true) >= 2500*time.Millisecond {
+					liveReasoningID = e.ID
+					liveThinkHeading = cleanReasoningTitle(body)
+				}
 			}
 		case "assistant":
 			if inFlight && strings.TrimSpace(e.Text) != "" {
@@ -1779,7 +1881,19 @@ func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []
 				parts = append(parts, fmt.Sprintf("%d subagents in background", len(runningSubs)))
 			}
 		}
-		return nowKindExec, strings.Join(parts, " · "), toolCategoryOrbPhase(pt), runningSubs
+		info := nowLineInfo{
+			kind:        nowKindExec,
+			subText:     strings.Join(parts, " · "),
+			phase:       toolCategoryOrbPhase(pt),
+			runningSubs: runningSubs,
+		}
+		// When a single tool is running (no parallel tools or subagents), that live row
+		// already shows the exact status above; absorb [Esc] 中断 there instead of duplicating.
+		if len(runningTools) == 1 && len(runningSubs) == 0 {
+			info.owner = nowOwnerToolStep
+			info.ownerEntryID = runningTools[0].ID
+		}
+		return info
 	}
 
 	if len(runningSubs) > 0 {
@@ -1806,17 +1920,86 @@ func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []
 				subParts = append(subParts, name)
 			}
 		}
-		return nowKindWaitSub, strings.Join(subParts, " · "), phaseThinking, runningSubs
+		return nowLineInfo{
+			kind:        nowKindWaitSub,
+			subText:     strings.Join(subParts, " · "),
+			phase:       phaseThinking,
+			runningSubs: runningSubs,
+		}
 	}
 
 	if streamingAsst {
-		return nowKindWrite, "", phaseStreaming, runningSubs
+		return nowLineInfo{kind: nowKindWrite, phase: phaseStreaming, runningSubs: runningSubs}
 	}
 
-	return nowKindThink, latestThinkHeading, phaseThinking, runningSubs
+	info := nowLineInfo{
+		kind:        nowKindThink,
+		subText:     liveThinkHeading,
+		phase:       phaseThinking,
+		runningSubs: runningSubs,
+	}
+	// If a live reasoningEntry is already rendered for this run, let it carry [Esc] 中断
+	// so we never render two duplicate "思考中 ..." rows stacked on top of each other.
+	if liveReasoningID != "" {
+		info.owner = nowOwnerReasoning
+		info.ownerEntryID = liveReasoningID
+	}
+	return info
 }
 
-// v1NowLine renders the bottom sole "is it alive" bar for an active turn (SPEC §5.5).
+func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []domain.Entry, now time.Time) (nowLineKind, string, orbPhase, []subagentPanelItem) {
+	info := s.deriveNowLineInfo(t, run, history, now)
+	return info.kind, info.subText, info.phase, info.runningSubs
+}
+
+func (s *desktop) activeRunNowOwner(runID string, history []domain.Entry, now time.Time) (domain.Run, nowLineInfo, bool) {
+	if runID == "" {
+		return domain.Run{}, nowLineInfo{}, false
+	}
+	run, ok := s.run(runID)
+	if !ok || (run.State != domain.Running && run.State != domain.Dispatching && run.State != domain.Cancelling) {
+		return domain.Run{}, nowLineInfo{}, false
+	}
+	var th domain.Thread
+	for _, cand := range s.snapshot.Threads {
+		if cand.ID == run.ThreadID {
+			th = cand
+			break
+		}
+	}
+	if th.ID == "" {
+		th.ID = run.ThreadID
+	}
+	return run, s.deriveNowLineInfo(th, run, history, now), true
+}
+
+func (s *desktop) v1InterruptButton(c *ui.Context, p palette, runID string, zh bool) {
+	stopLbl := s.tr("Interrupt")
+	if zh {
+		stopLbl = "中断"
+	}
+	escBtn := ui.ButtonBase(c.Key("v1-now-stop-"+runID)).Label(stopLbl).
+		Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+		Cursor(ui.CursorPointer).Transition(p.Transition).
+		OnClick(func() { s.changeRun("run.cancel", runID) })
+	if escBtn.Hovered() {
+		escBtn.Background(p.FailAccent.Alpha(0.10))
+	}
+	escBtn.Children(func() {
+		ui.Box(c).Height(17).Padding(0, 4).Radius(4).Center().
+			Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+			ui.Text(c, "Esc").Font("monospace").FontSize(10).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+		})
+		stopFg := p.TextSubtle
+		if escBtn.Hovered() {
+			stopFg = p.FailAccent
+		}
+		ui.Text(c, stopLbl).FontSize(11.5).FontWeight(520).TextColor(stopFg).SingleLine()
+	})
+}
+
+// v1NowLine renders the bottom live status bar for an active turn when not already
+// represented by a single live reasoning or tool row directly above it.
 func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
 	run, ok := s.run(row.runID)
 	if !ok {
@@ -1830,7 +2013,12 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 	width, _ := c.Size()
 	narrow := width < 480
 
-	kind, subText, phase, runningSubs := s.deriveNowLineState(t, run, v.history, c.Now())
+	info := s.deriveNowLineInfo(t, run, v.history, c.Now())
+	if info.owner != nowOwnerNone {
+		// Absorbed by the live reasoning/tool row right above to prevent duplicate display.
+		return
+	}
+	kind, subText, phase, runningSubs := info.kind, info.subText, info.phase, info.runningSubs
 	elapsed, hasElapsed := liveRunElapsed(c, run)
 
 	label := ""
@@ -1951,33 +2139,12 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 			ui.Spacer(c)
 		}
 
-		// Right side: continuous turn timer + clickable [Esc] 中断
-		if hasElapsed && !narrow {
+		// Right side: continuous turn timer (omitted on thinking) + clickable [Esc] 中断
+		if hasElapsed && !narrow && kind != nowKindThink {
 			ui.Text(c, fmtTraceDur(elapsed, zh)).Font("monospace").FontFeatures("tnum").
 				FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
-		stopLbl := s.tr("Interrupt")
-		if zh {
-			stopLbl = "中断"
-		}
-		escBtn := ui.ButtonBase(c.Key("v1-now-stop-"+run.ID)).Label(stopLbl).
-			Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-			Cursor(ui.CursorPointer).Transition(p.Transition).
-			OnClick(func() { s.changeRun("run.cancel", run.ID) })
-		if escBtn.Hovered() {
-			escBtn.Background(p.FailAccent.Alpha(0.10))
-		}
-		escBtn.Children(func() {
-			ui.Box(c).Height(17).Padding(0, 4).Radius(4).Center().
-				Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-				ui.Text(c, "Esc").Font("monospace").FontSize(10).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
-			})
-			stopFg := p.TextSubtle
-			if escBtn.Hovered() {
-				stopFg = p.FailAccent
-			}
-			ui.Text(c, stopLbl).FontSize(11.5).FontWeight(520).TextColor(stopFg).SingleLine()
-		})
+		s.v1InterruptButton(c, p, run.ID, zh)
 	})
 }
 

@@ -2463,7 +2463,7 @@ func boolToF32(v bool) float32 {
 	return 0
 }
 
-func cleanReasoningTitle(body string) string {
+func cleanReasoningFirstLine(body string) string {
 	line := ""
 	for _, raw := range strings.Split(body, "\n") {
 		if t := strings.TrimSpace(raw); t != "" {
@@ -2480,7 +2480,43 @@ func cleanReasoningTitle(body string) string {
 	line = strings.ReplaceAll(line, "__", "")
 	line = strings.ReplaceAll(line, "`", "")
 	line = strings.Trim(line, "*_ ")
-	return truncateInline(strings.TrimSpace(line), 64)
+	return strings.TrimSpace(line)
+}
+
+func cleanReasoningTitle(body string) string {
+	return truncateInline(cleanReasoningFirstLine(body), 64)
+}
+
+// reasoningBodyWithoutHeadline strips a leading heading line that is already shown
+// on the live thinking header so the same sentence is not rendered twice back-to-back.
+func reasoningBodyWithoutHeadline(body, headline string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || headline == "" {
+		return trimmed
+	}
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	firstIdx := -1
+	for i, raw := range lines {
+		if strings.TrimSpace(raw) != "" {
+			firstIdx = i
+			break
+		}
+	}
+	if firstIdx < 0 {
+		return ""
+	}
+	if cleanReasoningFirstLine(lines[firstIdx]) != headline {
+		return trimmed
+	}
+	rest := strings.TrimSpace(strings.Join(lines[firstIdx+1:], "\n"))
+	if rest != "" {
+		return rest
+	}
+	// Single-line thought: only show body while live if the line is long enough to truncate.
+	if len([]rune(headline)) > 48 {
+		return trimmed
+	}
+	return ""
 }
 
 func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key string, live bool) *bool {
@@ -2519,7 +2555,7 @@ func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key st
 func pickReasoningGroupHeadline(entries []domain.Entry) string {
 	fallback := ""
 	for i := len(entries) - 1; i >= 0; i-- {
-		h := cleanReasoningTitle(entries[i].Text)
+		h := cleanReasoningFirstLine(entries[i].Text)
 		if h == "" {
 			continue
 		}
@@ -2535,9 +2571,8 @@ func pickReasoningGroupHeadline(entries []domain.Entry) string {
 	return fallback
 }
 
-// reasoningGroupEntry renders one or more consecutive reasoning entries on the unified
-// trace axis: animated Thinking Particle Orb while live, crisp monochrome Sparkles icon
-// (0 FPS) once settled, collapsing consecutive settled thoughts into one clean row.
+// reasoningGroupEntry renders consecutive settled reasoning entries on the unified trace axis:
+// collapsed shows the headline directly (no "思考" prefix, no duration); expanded shows "已思考 · N 段".
 func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive bool) {
 	if len(entries) == 0 {
 		return
@@ -2588,27 +2623,29 @@ func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread,
 			})
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				verb := s.tr("Thought")
-				if totalDur >= time.Second {
-					if zh {
-						verb = fmt.Sprintf("思考 %s · %d 段", fmtTraceDur(totalDur, zh), len(entries))
-					} else {
-						verb = fmt.Sprintf("Thought %s · %d notes", fmtTraceDur(totalDur, zh), len(entries))
+				if open || headline == "" {
+					lbl := fmt.Sprintf("已思考 · %d 段", len(entries))
+					if !zh {
+						lbl = fmt.Sprintf("Thought · %d notes", len(entries))
 					}
-				} else if zh {
-					verb = fmt.Sprintf("思考 · %d 段", len(entries))
+					ui.Text(c, lbl).FontSize(12.5).FontWeight(580).TextColor(p.TextMuted).SingleLine().Shrink(0)
 				} else {
-					verb = fmt.Sprintf("Thought · %d notes", len(entries))
-				}
-				ui.Text(c, verb).FontSize(12.5).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
-				if headline != "" {
-					ui.Text(c, headline).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
+					ui.Text(c, headline).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 				}
 			})
 
-			if hasBody && (tr.Hovered() || open) {
-				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
-			}
+			ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+				if !open && headline != "" {
+					cntLbl := fmt.Sprintf("%d 段", len(entries))
+					if !zh {
+						cntLbl = fmt.Sprintf("%d notes", len(entries))
+					}
+					ui.Text(c, cntLbl).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+				}
+				if hasBody && (tr.Hovered() || open) {
+					ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				}
+			})
 		})
 
 		if hasBody {
@@ -2634,11 +2671,13 @@ func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread,
 	})
 }
 
-// reasoningEntry renders the V1 Breathing Trace ThinkLine: animated Thinking Particle
-// Orb while live, unified crisp monochrome Sparkles icon (0 FPS) once settled.
+// reasoningEntry renders a single reasoning step on the unified trace axis:
+// - live: breathing Sparkles + "思考中" + first line (no duration), with sibling [Esc] 中断 when tail.
+// - settled collapsed: crisp Sparkles + first line directly truncated with … (no "思考" prefix, no duration).
+// - settled expanded: crisp Sparkles + "已思考" header + full untruncated thought body below.
 func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry, isRunActive bool) {
 	body := strings.TrimSpace(e.Text)
-	live := isRunActive && e.Status != "completed" && e.Status != "failed" && e.Status != "interrupted"
+	live := isReasoningEntryLive(e, v.history, isRunActive)
 	dur := entryDuration(e, c.Now(), live)
 	if body == "" {
 		// SPEC §5.3: Hide empty reasoning blocks shorter than 2.5s.
@@ -2651,22 +2690,46 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 	}
 	key := e.ID + "/reasoning"
 	zh := s.isZH()
-	firstLine := cleanReasoningTitle(body)
+	firstLine := cleanReasoningFirstLine(body)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+
+	ownsNowStop := false
+	stopRunID := ""
+	if live {
+		if run, info, ok := s.activeRunNowOwner(e.RunID, v.history, c.Now()); ok && info.owner == nowOwnerReasoning && info.ownerEntryID == e.ID {
+			ownsNowStop = true
+			stopRunID = run.ID
+		}
+	}
+
+	displayBody := body
+	if live {
+		displayBody = reasoningBodyWithoutHeadline(body, firstLine)
+	}
+	hasBody := body != ""
+	hasPanel := hasBody && (!live || displayBody != "")
 
 	acc := ui.AccordionBase(c.Key(key + "/acc"))
 	openPtr := syncLiveReasoningDisclosure(acc.Root, v.expanded, key, live)
 	open := *openPtr
-	hasBody := body != ""
 	acc.Root.FillWidth().Children(func() {
 		sec := acc.Item(openPtr)
 		prog := sec.Progress()
 
-		tr := sec.Trigger.FillWidth().Height(26).Padding(0, 6, 0, 4).
+		rightPad := float32(6)
+		if ownsNowStop {
+			if zh {
+				rightPad = 76
+			} else {
+				rightPad = 104
+			}
+		}
+
+		tr := sec.Trigger.FillWidth().Height(26).Padding(0, rightPad, 0, 4).
 			Gap(8).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
-		if hasBody {
+		if hasPanel {
 			tr.Cursor(ui.CursorPointer)
-			if tr.Hovered() || open {
+			if tr.Hovered() || (open && !live) {
 				tr.Background(p.SurfaceHover.Alpha(0.68))
 			}
 		} else {
@@ -2701,30 +2764,29 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 					if firstLine != "" {
 						ui.Text(c, firstLine).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 					}
+				} else if open || firstLine == "" {
+					doneLbl := "Thought"
+					if zh {
+						doneLbl = "已思考"
+					}
+					ui.Text(c, doneLbl).FontSize(12.5).FontWeight(580).TextColor(p.TextMuted).SingleLine().Shrink(0)
 				} else {
-					verb := s.tr("Thought")
-					if dur >= time.Second {
-						if zh {
-							verb = "思考 " + fmtTraceDur(dur, zh)
-						} else {
-							verb = "Thought " + fmtTraceDur(dur, zh)
-						}
-					} else if firstLine == "" {
-						verb = s.tr("Thought process")
-					}
-					ui.Text(c, verb).FontSize(12.5).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
-					if firstLine != "" {
-						ui.Text(c, firstLine).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
-					}
+					ui.Text(c, firstLine).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 				}
 			})
 
-			if hasBody && (tr.Hovered() || open || live) {
+			if hasPanel && (tr.Hovered() || open || live) {
 				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 			}
 		})
 
-		if hasBody {
+		if ownsNowStop {
+			ui.Box(c).Absolute().Top(2).Right(4).Height(22).AlignItems(ui.Center).Children(func() {
+				s.v1InterruptButton(c, p, stopRunID, zh)
+			})
+		}
+
+		if hasPanel {
 			panel := sec.Panel(func() {
 				borderCol := p.BorderSubtle
 				barW := float32(1.5)
@@ -2733,7 +2795,7 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 					barW = 2
 				}
 				renderBody := func() {
-					s.chatMarkdown(c, t, e.ID+"/think-md", body, lmarkdown.MarkdownProps{
+					s.chatMarkdown(c, t, e.ID+"/think-md", displayBody, lmarkdown.MarkdownProps{
 						Variant:     lmarkdown.Chat,
 						FontSize:    12.5,
 						LineHeight:  1.52,

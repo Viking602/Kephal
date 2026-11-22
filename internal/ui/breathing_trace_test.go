@@ -282,11 +282,20 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		if !tt.HasText("2 个文件 · 1 次搜索") {
 			t.Fatalf("expected V1 ExploreGroup summary, texts=%v", tt.Texts())
 		}
+		if !tt.HasText("定位订单取消的并发竞态路径") || tt.HasText("思考 3.0s") {
+			t.Fatalf("expected settled thought to display first line directly without '思考' or duration, texts=%v", tt.Texts())
+		}
 		if !tt.HasText("TestOrderCancel 失败") || !tt.HasText("完整输出 · 48 行") {
 			t.Fatalf("expected auto-expanded ErrorCard with key lines & full output button, texts=%v", tt.Texts())
 		}
-		if !tt.HasText("正在测试") || !tt.HasText("中断") {
-			t.Fatalf("expected bottom V1 NowLine with 正在测试 + Esc 中断, texts=%v", tt.Texts())
+		testingCount := 0
+		for _, txt := range tt.Texts() {
+			if txt == "正在测试" {
+				testingCount++
+			}
+		}
+		if testingCount != 1 || !tt.HasText("中断") {
+			t.Fatalf("expected single non-duplicated 正在测试 row with Esc 中断 (got count=%d), texts=%v", testingCount, tt.Texts())
 		}
 		if !tt.HasText("--- PASS: TestOrderCancelConcurrent (0.31s)") {
 			t.Fatalf("expected 3-line LiveSlice under >=3s running command, texts=%v", tt.Texts())
@@ -609,8 +618,8 @@ func TestV3PerActivityParticleEffects(t *testing.T) {
 	if tz.FramePending() {
 		t.Fatal("settled trace must settle strictly to 0 FPS")
 	}
-	if !tz.HasText("思考 16s · 6 段") || !tz.HasText("Verifying Windows GUI subsystem & binary output") {
-		t.Fatalf("expected 6 consecutive settled thoughts collapsed with meaningful headline, texts=%v", tz.Texts())
+	if !tz.HasText("Verifying Windows GUI subsystem & binary output") || !tz.HasText("6 段") || tz.HasText("16s") || tz.HasText("思考 16s") {
+		t.Fatalf("expected 6 consecutive settled thoughts collapsed without '思考' prefix or duration, texts=%v", tz.Texts())
 	}
 	if tz.HasText("@'") {
 		t.Fatalf("raw PowerShell here-string leaked into trace: %v", tz.Texts())
