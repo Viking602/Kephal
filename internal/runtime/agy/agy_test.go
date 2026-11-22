@@ -3,7 +3,9 @@ package agy
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"akivli/internal/domain"
@@ -118,6 +120,7 @@ func TestParseModelsOutput(t *testing.T) {
 func TestAGYInputWithAttachmentsIncludesSavedPath(t *testing.T) {
 	payload := (Codec{}).InputWithAttachments("", []domain.Attachment{
 		{ID: "a1", Name: "ui.png", Path: "/tmp/ui.png", MIMEType: "image/png"},
+		{ID: "a2", Name: "tasks.csv", Path: "/tmp/tasks.csv", MIMEType: "text/csv"},
 	})
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -125,5 +128,174 @@ func TestAGYInputWithAttachmentsIncludesSavedPath(t *testing.T) {
 	}
 	if !bytes.Contains(raw, []byte(`/tmp/ui.png`)) || !bytes.Contains(raw, []byte(`Attached image`)) {
 		t.Fatalf("expected AGY input to carry saved image path, got %s", string(raw))
+	}
+	if !bytes.Contains(raw, []byte("/tmp/tasks.csv")) || !bytes.Contains(raw, []byte("Attached file")) {
+		t.Fatalf("expected AGY input to carry saved file path, got %s", string(raw))
+	}
+}
+
+func TestAGYFullStreamEventsAndEmptyDoneFinalization(t *testing.T) {
+	codec := Codec{}
+
+	// 1. Terminal DONE frame with empty text_delta MUST emit Status="completed" so streaming stops!
+	evDone, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"step_type":"agent_response","state":"DONE","text_delta":""}}`))
+	if err != nil || len(evDone.Updates) != 1 || evDone.Updates[0].Status != "completed" || !evDone.Updates[0].Append {
+		t.Fatalf("expected DONE frame with empty text_delta to finalize assistant status, got %+v err=%v", evDone, err)
+	}
+
+	// 2. Clean tool payload (no literal "null") + live step usage
+	evTool, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"step_type":"tool","tool_name":"edit_file","state":"RUNNING","tool_info":{"parameters":{"Path":"a.go"},"output":null},"usage":{"input_tokens":500,"output_tokens":120,"total_tokens":620}}}`))
+	if err != nil || len(evTool.Updates) != 1 || bytes.Contains([]byte(evTool.Updates[0].Text), []byte("null")) || evTool.Usage == nil || evTool.Usage.OutputTokens != 120 {
+		t.Fatalf("expected clean tool payload and live step usage, got %+v err=%v", evTool, err)
+	}
+
+	// 3. Plan, checkpoint, and top-level error events
+	evPlan, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"step_type":"plan","state":"RUNNING","plan":[{"step":"Inspect CLI","status":"completed"},{"step":"Render UI","status":"inProgress"}]}}`))
+	if err != nil || len(evPlan.Updates) != 1 || evPlan.Updates[0].Kind != "plan" {
+		t.Fatalf("expected plan update, got %+v err=%v", evPlan, err)
+	}
+	evCp, err := codec.Decode(json.RawMessage(`{"event":"checkpoint","conversation_id":"c1","checkpoint":{"summary":"Before refactor"}}`))
+	if err != nil || len(evCp.Updates) != 1 || evCp.Updates[0].Kind != "event" || evCp.Updates[0].Title != "checkpoint" {
+		t.Fatalf("expected checkpoint event, got %+v err=%v", evCp, err)
+	}
+	evErr, err := codec.Decode(json.RawMessage(`{"event":"error","conversation_id":"c1","message":"upstream timeout"}`))
+	if err != nil || len(evErr.Updates) != 1 || evErr.Updates[0].Kind != "diagnostic" || evErr.Updates[0].Title != "error" {
+		t.Fatalf("expected diagnostic error event, got %+v err=%v", evErr, err)
+	}
+	evCancel, err := codec.Decode(json.RawMessage(`{"event":"result","result":{"conversation_id":"c1","status":"CANCELLED","message":"User cancelled"}}`))
+	if err != nil || evCancel.Result == nil || evCancel.Result.State != domain.Cancelled {
+		t.Fatalf("expected CANCELLED result mapping, got %+v err=%v", evCancel, err)
+	}
+}
+
+func TestAGYEnvDisablesAutoUpdateByDefault(t *testing.T) {
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "")
+	// t.Setenv sets an empty value; unset explicitly to exercise the default path.
+	env := agyEnv([]domain.EnvVar{{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "false"}})
+	if !slices.Contains(env, "AGY_CLI_DISABLE_AUTO_UPDATE=false") {
+		t.Fatalf("expected explicit user override to win, got %v", env)
+	}
+	if slices.Contains(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("default must not duplicate explicit override, got %v", env)
+	}
+}
+
+func TestAGYEnvDefaultsTrueWhenUnset(t *testing.T) {
+	// Ensure default value is literally "true" (AGY ignores "1").
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "placeholder")
+	// Remove from process env for this subtest so agyEnv injects the default.
+	// Using os.Unsetenv is safe because t.Setenv already registered restoration.
+	if err := os.Unsetenv("AGY_CLI_DISABLE_AUTO_UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	env := agyEnv(nil)
+	if !slices.Contains(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("expected AGY_CLI_DISABLE_AUTO_UPDATE=true by default, got %v", env)
+	}
+}
+
+func TestAGYCacheReadAndWriteTokens(t *testing.T) {
+	codec := Codec{}
+
+	// Standard AGY stream-json result usage (input_tokens is uncached; total = input + output + cache_read + cache_write)
+	evRes, err := codec.Decode(json.RawMessage(`{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Done.","usage":{"input_tokens":139406,"output_tokens":12833,"cache_read_tokens":2382158,"cache_write_tokens":0,"total_tokens":2534397}}}`))
+	if err != nil || evRes.Usage == nil {
+		t.Fatalf("expected AGY result usage, got %+v err=%v", evRes, err)
+	}
+	if evRes.Usage.InputTokens != 139406 || evRes.Usage.CacheReadTokens != 2382158 || evRes.Usage.OutputTokens != 12833 || evRes.Usage.TotalTokens != 2534397 {
+		t.Fatalf("unexpected AGY cache usage: %+v", evRes.Usage)
+	}
+	if hit, ok := evRes.Usage.CacheHitRate(); !ok || hit < 94.4 || hit > 94.5 {
+		t.Fatalf("expected ~94.5%% cache hit rate, got %.2f%% ok=%v", hit, ok)
+	}
+
+	// Guard against inclusive input_tokens variant (e.g. OpenAI-style cached_tokens included inside input_tokens)
+	evInc, err := codec.Decode(json.RawMessage(`{"event":"usage","conversation_id":"c1","usage":{"input_tokens":20000,"cached_tokens":18000,"output_tokens":500,"total_tokens":20500}}`))
+	if err != nil || evInc.Usage == nil {
+		t.Fatalf("expected AGY usage event, got %+v err=%v", evInc, err)
+	}
+	if evInc.Usage.InputTokens != 2000 || evInc.Usage.CacheReadTokens != 18000 || evInc.Usage.TotalTokens != 20500 {
+		t.Fatalf("expected inclusive cached_tokens to normalize to uncached 2000, got %+v", evInc.Usage)
+	}
+
+	// Real live AGY v1.5.13 wire format:
+	// 1) Turn 1 cold cache: explicit cache_read_tokens=0 -> CacheKnown=true, 0.0% hit
+	dec1 := codec.NewDecoder()
+	evT1, err := dec1.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":10025,"output_tokens":21,"thinking_tokens":19,"cache_read_tokens":0,"total_tokens":10046}}}`))
+	if err != nil || evT1.Usage == nil || !evT1.Usage.CacheKnown || evT1.Usage.InputTokens != 10025 || evT1.Usage.TotalTokens != 10046 {
+		t.Fatalf("unexpected AGY Turn 1 cold-cache usage: %+v err=%v", evT1.Usage, err)
+	}
+	if hit, ok := evT1.Usage.CacheHitRate(); !ok || hit != 0 {
+		t.Fatalf("expected explicit 0.0%% hit on cold AGY turn, got %.2f%% ok=%v", hit, ok)
+	}
+
+	// 2) Turn 2 resumed conversation: step_update.usage is per-step (total_tokens excludes cache_read_tokens),
+	//    while result.usage is conversation-cumulative (12311 = Turn 1 + Turn 2).
+	//    Decoder MUST keep Turn 2's exact per-turn step sum (2286 in, 7968 cache_read, 24 out, 10278 total)
+	//    and NEVER double-count Turn 1 or subtract cache_read_tokens from input_tokens!
+	dec2 := codec.NewDecoder()
+	evStep4, err := dec2.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":2286,"output_tokens":24,"thinking_tokens":21,"cache_read_tokens":7968,"total_tokens":2310}}}`))
+	if err != nil || evStep4.Usage == nil {
+		t.Fatalf("expected step 4 usage, got %+v err=%v", evStep4, err)
+	}
+	if evStep4.Usage.InputTokens != 2286 || evStep4.Usage.CacheReadTokens != 7968 || evStep4.Usage.OutputTokens != 24 || evStep4.Usage.TotalTokens != 10278 {
+		t.Fatalf("unexpected AGY Turn 2 step usage: %+v", evStep4.Usage)
+	}
+	evRes2, err := dec2.Decode(json.RawMessage(`{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"OK2\n","num_turns":2,"usage":{"input_tokens":12311,"output_tokens":45,"thinking_tokens":40,"cache_read_tokens":7968,"total_tokens":12356}}}`))
+	if err != nil || evRes2.Usage == nil {
+		t.Fatalf("expected Turn 2 result usage, got %+v err=%v", evRes2, err)
+	}
+	if evRes2.Usage.InputTokens != 2286 || evRes2.Usage.CacheReadTokens != 7968 || evRes2.Usage.OutputTokens != 24 || evRes2.Usage.TotalTokens != 10278 {
+		t.Fatalf("Turn 2 result must NOT double-count Turn 1 from cumulative result.usage, got %+v", evRes2.Usage)
+	}
+
+	// 3) Input > cache_read when AGY total_tokens == input + output (must NOT subtract cache_read from input!)
+	evNoSub, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":5000,"output_tokens":24,"cache_read_tokens":1000,"total_tokens":5024}}}`))
+	if err != nil || evNoSub.Usage == nil || evNoSub.Usage.InputTokens != 5000 || evNoSub.Usage.CacheReadTokens != 1000 || evNoSub.Usage.TotalTokens != 6024 {
+		t.Fatalf("AGY uncached input_tokens must never be reduced by cache_read_tokens: %+v err=%v", evNoSub.Usage, err)
+	}
+
+	// 4) Multi-step AGY turn: ContextTokens must reflect the highest step_index occupancy, NOT sum of all steps!
+	decMulti := codec.NewDecoder()
+	_, err = decMulti.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c2","step_index":1,"state":"DONE","step_type":"tool","usage":{"input_tokens":4000,"cache_read_tokens":20000,"output_tokens":100,"total_tokens":4100}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evS2, err := decMulti.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c2","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":1500,"cache_read_tokens":25000,"output_tokens":200,"total_tokens":1700}}}`))
+	if err != nil || evS2.Usage == nil {
+		t.Fatalf("expected step 2 usage: %+v err=%v", evS2, err)
+	}
+	if evS2.Usage.TotalTokens != (24100+26700) || evS2.Usage.ContextTokens != 26700 {
+		t.Fatalf("expected multi-step TotalTokens=%d ContextTokens=26700 (step 2 only), got %+v", 24100+26700, evS2.Usage)
+	}
+}
+
+func TestAGYThinkingFieldVariants(t *testing.T) {
+	codec := Codec{}
+	ev1, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"reasoning","thinking_delta":"Comparing options"}}`))
+	if err != nil || len(ev1.Updates) != 1 || ev1.Updates[0].Kind != "reasoning" || ev1.Updates[0].Text != "Comparing options" {
+		t.Fatalf("expected reasoning step_type thinking_delta decoded, got %+v err=%v", ev1.Updates, err)
+	}
+	ev2, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"ACTIVE","step_type":"agent_response","thought_delta":"Checking edge case","text_delta":"Answer"}}`))
+	if err != nil || len(ev2.Updates) != 2 || ev2.Updates[0].Kind != "reasoning" || ev2.Updates[1].Kind != "assistant" {
+		t.Fatalf("expected inline thought_delta + text_delta decoded, got %+v err=%v", ev2.Updates, err)
+	}
+
+	// Polymorphic AGY fields: array content, wrapped object plan, string checkpoint, tool_info.name fallback.
+	evArr, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"agent_response","content":[{"type":"text","text":"Part A"},{"type":"text","text":"Part B"}]}}`))
+	if err != nil || len(evArr.Updates) != 1 || evArr.Updates[0].Text != "Part A\nPart B" {
+		t.Fatalf("expected array step_update.content decoded cleanly, got %+v err=%v", evArr.Updates, err)
+	}
+	evPlan, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"ACTIVE","step_type":"plan","plan":{"steps":[{"step":"Audit codecs","status":"completed"}]}}}`))
+	if err != nil || len(evPlan.Updates) != 1 || evPlan.Updates[0].Kind != "plan" || !strings.Contains(evPlan.Updates[0].Text, "Audit codecs") {
+		t.Fatalf("expected object-wrapped step_update.plan decoded cleanly, got %+v err=%v", evPlan.Updates, err)
+	}
+	evCp, err := codec.Decode(json.RawMessage(`{"event":"checkpoint","conversation_id":"c1","checkpoint":"Saved snapshot"}`))
+	if err != nil || len(evCp.Updates) != 1 || evCp.Updates[0].Kind != "event" || !strings.Contains(evCp.Updates[0].Text, "Saved snapshot") {
+		t.Fatalf("expected string checkpoint decoded cleanly, got %+v err=%v", evCp.Updates, err)
+	}
+	evTool, err := codec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"go.mod"},"output":"ok"}}}`))
+	if err != nil || len(evTool.Updates) != 1 || evTool.Updates[0].Title != "read_file" {
+		t.Fatalf("expected tool_info.name fallback when tool_name is omitted, got %+v err=%v", evTool.Updates, err)
 	}
 }

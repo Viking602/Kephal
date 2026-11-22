@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +19,38 @@ import (
 	"akivli/internal/runtime/stdio"
 )
 
-type Adapter struct{ Executable string }
+type Adapter struct {
+	Executable string
+	pool       *serverPool
+}
+
+// NewAdapter creates a Codex adapter backed by a warm app-server process pool
+// so repeated turns on a thread avoid cold-spawning Codex and its MCP servers.
+func NewAdapter(exe string) Adapter {
+	return newAdapterWithPool(exe, defaultCodexIdleTTL, defaultCodexMaxIdle)
+}
+
+func newAdapterWithPool(exe string, idleTTL time.Duration, maxIdle int) Adapter {
+	return Adapter{
+		Executable: exe,
+		pool:       newServerPool(idleTTL, maxIdle),
+	}
+}
+
+func (a Adapter) EvictThread(threadID string) {
+	if a.pool != nil {
+		a.pool.evictThread(threadID)
+	}
+}
+
+func (a Adapter) Close() error {
+	if a.pool != nil {
+		a.pool.closeAll()
+	}
+	return nil
+}
+
+const windowsUTF8DeveloperInstructions = "Running on Windows where Windows PowerShell 5.1 defaults to the system ANSI code page (such as CP936/GBK) instead of UTF-8. Whenever running PowerShell commands that read, write, or print text files (such as Get-Content, Set-Content, Out-File, or stdout containing non-ASCII characters), always prefix with `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8` and pass `-Encoding UTF8` (or prefer `rg` / `git` / `python -X utf8`)."
 
 func (a Adapter) commandName(cfg domain.RuntimeConfig) string {
 	if exe := strings.TrimSpace(cfg.Executable); exe != "" {
@@ -33,6 +66,10 @@ func (a Adapter) resolve(cfg domain.RuntimeConfig) (platform.ResolvedExecutable,
 	return platform.ResolveExecutable(a.commandName(cfg))
 }
 
+func hasExplicitReasoningSummary(extraArgs string) bool {
+	return strings.Contains(strings.ToLower(extraArgs), "model_reasoning_summary")
+}
+
 // BuildArgs returns the structured CLI arguments and JSON-RPC thread params
 // for launching Codex app-server under the given thread and runtime config.
 func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess) ([]string, map[string]any, error) {
@@ -45,6 +82,9 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 	}
 	if effort != "" {
 		args = append(args, "-c", "model_reasoning_effort="+string(effort))
+	}
+	if !hasExplicitReasoningSummary(cfg.ExtraArgs) {
+		args = append(args, "-c", "model_reasoning_summary=detailed")
 	}
 	switch tier {
 	case domain.TierFast:
@@ -100,9 +140,15 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 	}
 	if model != "" {
 		params["model"] = model
+		if t.Runtime == "codex" && t.ContextWindow > 0 {
+			params["config"] = map[string]any{"model_context_window": t.ContextWindow}
+		}
 	}
 	if tier == domain.TierFast || tier == domain.TierUltrafast {
 		params["serviceTier"] = string(tier)
+	}
+	if goruntime.GOOS == "windows" {
+		params["developerInstructions"] = windowsUTF8DeveloperInstructions
 	}
 	return args, params, nil
 }
@@ -125,6 +171,9 @@ func (a Adapter) Preview(t domain.Thread, cfg domain.RuntimeConfig) agent.Launch
 	}
 	if effort != "" {
 		rpcParams["effort"] = string(effort)
+	}
+	if !hasExplicitReasoningSummary(cfg.ExtraArgs) {
+		rpcParams["summary"] = "detailed"
 	}
 	preview.Args = args
 	preview.RPCParams = rpcParams
@@ -161,14 +210,18 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	info.Path = resolved.DisplayPath
 	preview.ResolvedPath = resolved.DisplayPath
 
-	// Run --version in parallel with starting codex app-server to reduce cold-probe time.
+	// Run --version and upstream latest-version check in parallel with starting codex app-server.
 	var (
-		ver    string
-		verErr error
-		verWg  sync.WaitGroup
+		ver       string
+		verErr    error
+		latestVer string
+		verWg     sync.WaitGroup
 	)
 	verWg.Go(func() {
 		ver, verErr = platform.VersionWith(ctx, resolved.Path, resolved.PrefixArgs)
+	})
+	verWg.Go(func() {
+		latestVer, _ = agent.CheckLatestVersion(ctx, "codex", "")
 	})
 
 	probeArgs := append(append([]string(nil), resolved.PrefixArgs...), "app-server", "--listen", "stdio://")
@@ -188,10 +241,12 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 		info.Diagnostic = "Codex app-server did not complete its stdio handshake: " + agent.SafeText(err.Error(), 400)
 		return info
 	}
-	// Discover live models and user config defaults concurrently BEFORE account/read, because
+	// Discover live models, skills, and user config defaults concurrently BEFORE account/read, because
 	// account/read can stall 15s+ on workspace routing discovery and starve model/list.
 	var (
 		models      []domain.ModelInfo
+		skills      []domain.AgentCommand
+		windows     map[string]domain.ContextWindowInfo
 		cfgDefaults ConfigDefaults
 		hasDefaults bool
 		metaWg      sync.WaitGroup
@@ -200,27 +255,68 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 		models = listModels(ctx, rpc)
 	})
 	metaWg.Go(func() {
+		skills = listSkills(ctx, rpc)
+	})
+	metaWg.Go(func() {
 		cfgDefaults, hasDefaults = readConfigDefaults(ctx, rpc)
 	})
+	metaWg.Go(func() {
+		windows = probeContextWindows(ctx, resolved, env, cfg.ExtraArgs)
+	})
 	metaWg.Wait()
+	for i := range models {
+		if window, ok := windows[strings.ToLower(models[i].ID)]; ok {
+			models[i].ContextWindow = &window
+		}
+	}
 	if hasDefaults {
 		models = ApplyConfigDefaults(models, cfgDefaults)
 	}
 	info.Models = models
+	info.Commands = agent.DiscoverRuntimeCommands("codex", "", skills)
 
-	accCtx, accCancel := context.WithTimeout(ctx, 900*time.Millisecond)
-	var account struct {
-		Account            json.RawMessage `json:"account"`
-		RequiresOpenaiAuth bool            `json:"requiresOpenaiAuth"`
-	}
-	if err := rpc.call(accCtx, "account/read", map[string]bool{"refreshToken": false}, &account); err != nil {
+	statusCtx, cancelStatus := context.WithTimeout(ctx, 10*time.Second)
+	var (
+		accRaw     json.RawMessage
+		accErr     error
+		rlRaw      json.RawMessage
+		rlErr      error
+		statusWg   sync.WaitGroup
+	)
+	statusWg.Go(func() {
+		accErr = rpc.call(statusCtx, "account/read", map[string]bool{"refreshToken": false}, &accRaw)
+	})
+	statusWg.Go(func() {
+		rlErr = rpc.call(statusCtx, "account/rateLimits/read", map[string]any{}, &rlRaw)
+	})
+	statusWg.Wait()
+	cancelStatus()
+
+	if accErr != nil {
 		info.Diagnostic = "The app-server handshake passed. Authentication could not be determined."
-	} else if account.RequiresOpenaiAuth && (len(account.Account) == 0 || string(account.Account) == "null") {
-		info.Diagnostic = "The app-server handshake passed. Sign in with the official Codex CLI if required."
 	} else {
-		info.Diagnostic = "The app-server handshake passed."
+		accInfo, requiresAuth := parseCodexAccount(accRaw)
+		info.Account = accInfo
+		if requiresAuth && (accInfo == nil || !accInfo.LoggedIn) {
+			info.Diagnostic = "The app-server handshake passed. Sign in with the official Codex CLI if required."
+		} else {
+			info.Diagnostic = "The app-server handshake passed."
+		}
 	}
-	accCancel()
+	if rlErr == nil && len(rlRaw) > 0 {
+		quota, planType := parseCodexRateLimits(rlRaw)
+		info.Quota = quota
+		if planType != "" && info.Account != nil && info.Account.Plan == "" {
+			info.Account.Plan = formatCodexPlan(planType)
+		}
+	} else if rlErr != nil && (info.Account == nil || (info.Account.LoggedIn && info.Account.AuthMethod == "chatgpt")) {
+		note := "Quota refresh failed"
+		if errors.Is(rlErr, context.DeadlineExceeded) {
+			note = "Quota request timed out"
+		}
+		info.Quota = &agent.QuotaInfo{Note: note}
+		info.Diagnostic += " " + note + "."
+	}
 
 	verWg.Wait()
 	if verErr != nil {
@@ -228,15 +324,260 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 		return info
 	}
 	info.Version = ver
+	info.LatestVersion = latestVer
+	info.UpdateAvailable = agent.IsNewerVersion(ver, latestVer)
 	info.Available = true
 	return info
 }
 
+func formatCodexPlan(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	switch strings.ToLower(s) {
+	case "free":
+		return "Free"
+	case "plus":
+		return "Plus"
+	case "pro":
+		return "Pro"
+	case "team":
+		return "Team"
+	case "enterprise":
+		return "Enterprise"
+	case "edu":
+		return "Edu"
+	default:
+		return strings.ToUpper(s[:1]) + s[1:]
+	}
+}
+
+func formatCodexWindowLabel(mins int) string {
+	switch {
+	case mins <= 0:
+		return "Quota"
+	case mins == 300:
+		return "5h"
+	case mins == 10080:
+		return "7d"
+	case mins >= 1440 && mins%1440 == 0:
+		return fmt.Sprintf("%dd", mins/1440)
+	case mins >= 60 && mins%60 == 0:
+		return fmt.Sprintf("%dh", mins/60)
+	default:
+		return fmt.Sprintf("%dm", mins)
+	}
+}
+
+func parseCodexAccount(raw json.RawMessage) (*agent.AccountInfo, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var resp struct {
+		Account *struct {
+			Type          string `json:"type"`
+			Email         string `json:"email"`
+			PlanType      string `json:"planType"`
+			WorkspaceName string `json:"workspaceName"`
+		} `json:"account"`
+		RequiresOpenaiAuth bool `json:"requiresOpenaiAuth"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return nil, false
+	}
+	if resp.Account == nil {
+		return &agent.AccountInfo{LoggedIn: false}, resp.RequiresOpenaiAuth
+	}
+	return &agent.AccountInfo{
+		LoggedIn:   true,
+		AuthMethod: strings.TrimSpace(resp.Account.Type),
+		Email:      strings.TrimSpace(resp.Account.Email),
+		Plan:       formatCodexPlan(resp.Account.PlanType),
+		Workspace:  strings.TrimSpace(resp.Account.WorkspaceName),
+	}, resp.RequiresOpenaiAuth
+}
+
+type codexRateLimitWindow struct {
+	UsedPercent        float64 `json:"usedPercent"`
+	WindowDurationMins int     `json:"windowDurationMins"`
+	ResetsAt           int64   `json:"resetsAt"`
+}
+
+type codexRateLimitSnap struct {
+	LimitID   string                `json:"limitId"`
+	LimitName string                `json:"limitName"`
+	Primary   *codexRateLimitWindow `json:"primary"`
+	Secondary *codexRateLimitWindow `json:"secondary"`
+	Credits   *struct {
+		HasCredits bool   `json:"hasCredits"`
+		Unlimited  bool   `json:"unlimited"`
+		Balance    string `json:"balance"`
+	} `json:"credits"`
+	PlanType string `json:"planType"`
+}
+
+func parseCodexRateLimits(raw json.RawMessage) (*agent.QuotaInfo, string) {
+	if len(raw) == 0 {
+		return nil, ""
+	}
+	var resp struct {
+		RateLimits          *codexRateLimitSnap            `json:"rateLimits"`
+		RateLimitsByLimitID map[string]*codexRateLimitSnap `json:"rateLimitsByLimitId"`
+		ResetCredits        *struct {
+			AvailableCount int `json:"availableCount"`
+		} `json:"rateLimitResetCredits"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return nil, ""
+	}
+
+	quota := &agent.QuotaInfo{UpdatedAt: time.Now().Unix()}
+	planType := ""
+	seenLimitID := map[string]bool{}
+
+	appendSnap := func(snap *codexRateLimitSnap, defaultGroup string) {
+		if snap == nil {
+			return
+		}
+		if snap.PlanType != "" && planType == "" {
+			planType = snap.PlanType
+		}
+		id := strings.TrimSpace(snap.LimitID)
+		if id != "" {
+			if seenLimitID[id] {
+				return
+			}
+			seenLimitID[id] = true
+		}
+		group := strings.TrimSpace(snap.LimitName)
+		if group == "" {
+			group = defaultGroup
+		}
+		if snap.Primary != nil {
+			quota.Buckets = append(quota.Buckets, agent.QuotaBucket{
+				ID:            id + ":primary",
+				Group:         group,
+				Label:         formatCodexWindowLabel(snap.Primary.WindowDurationMins),
+				UsedPercent:   clampPercent(snap.Primary.UsedPercent),
+				ResetsAt:      snap.Primary.ResetsAt,
+				WindowMinutes: snap.Primary.WindowDurationMins,
+			})
+		}
+		if snap.Secondary != nil {
+			quota.Buckets = append(quota.Buckets, agent.QuotaBucket{
+				ID:            id + ":secondary",
+				Group:         group,
+				Label:         formatCodexWindowLabel(snap.Secondary.WindowDurationMins),
+				UsedPercent:   clampPercent(snap.Secondary.UsedPercent),
+				ResetsAt:      snap.Secondary.ResetsAt,
+				WindowMinutes: snap.Secondary.WindowDurationMins,
+			})
+		}
+		if snap.Credits != nil && snap.Credits.HasCredits {
+			if snap.Credits.Unlimited {
+				quota.Unlimited = true
+			} else if bal := agent.FormatCredits(snap.Credits.Balance); bal != "" && quota.Credits == "" {
+				quota.Credits = bal
+			}
+		}
+	}
+
+	if resp.RateLimits != nil {
+		appendSnap(resp.RateLimits, "Codex")
+	}
+	for id, snap := range resp.RateLimitsByLimitID {
+		if snap == nil {
+			continue
+		}
+		if snap.LimitID == "" {
+			snap.LimitID = id
+		}
+		group := strings.TrimSpace(snap.LimitName)
+		if group == "" && id != "" && id != "codex" {
+			group = id
+		}
+		appendSnap(snap, group)
+	}
+	if resp.ResetCredits != nil && resp.ResetCredits.AvailableCount > 0 {
+		quota.ResetCredits = resp.ResetCredits.AvailableCount
+	}
+
+	if len(quota.Buckets) == 0 && quota.Credits == "" && !quota.Unlimited && quota.ResetCredits == 0 {
+		return nil, planType
+	}
+	return quota, planType
+}
+
+func clampPercent(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+// probeContextWindows reads the native catalog because model/list omits per-model window limits.
+func probeContextWindows(parent context.Context, resolved platform.ResolvedExecutable, env []string, extraArgs string) map[string]domain.ContextWindowInfo {
+	extra, err := agent.SplitArgs(extraArgs)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
+	defer cancel()
+	args := append(append([]string(nil), resolved.PrefixArgs...), "debug", "models")
+	cmd := exec.CommandContext(ctx, resolved.Path, append(args, extra...)...)
+	cmd.Env = env
+	platform.Hide(cmd)
+	output, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	return parseContextWindows(output)
+}
+
+func parseContextWindows(raw []byte) map[string]domain.ContextWindowInfo {
+	var catalog struct {
+		Models []struct {
+			Slug             string `json:"slug"`
+			ContextWindow    int64  `json:"context_window"`
+			MaxContextWindow int64  `json:"max_context_window"`
+			EffectivePercent int64  `json:"effective_context_window_percent"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(raw, &catalog) != nil {
+		return nil
+	}
+	windows := make(map[string]domain.ContextWindowInfo, len(catalog.Models))
+	for _, model := range catalog.Models {
+		slug := strings.ToLower(strings.TrimSpace(model.Slug))
+		nominal := model.ContextWindow
+		if nominal <= 0 {
+			nominal = model.MaxContextWindow
+		}
+		if slug == "" || nominal <= 0 {
+			continue
+		}
+		if model.MaxContextWindow > 0 {
+			nominal = min(nominal, model.MaxContextWindow)
+		}
+		windows[slug] = domain.ContextWindowInfo{
+			Default:          nominal,
+			Max:              model.MaxContextWindow,
+			EffectivePercent: model.EffectivePercent,
+		}
+	}
+	return windows
+}
+
 // ConfigDefaults holds user-level defaults read from Codex app-server `config/read`.
 type ConfigDefaults struct {
-	Model       string
-	Effort      domain.EffortLevel
-	ServiceTier domain.ServiceTier
+	Model         string
+	Effort        domain.EffortLevel
+	ServiceTier   domain.ServiceTier
+	ContextWindow int64
 }
 
 // ParseModelListPage decodes one Codex app-server model/list result payload into
@@ -393,6 +734,14 @@ func ApplyConfigDefaults(models []domain.ModelInfo, cfg ConfigDefaults) []domain
 	}
 
 	for i := range out {
+		if cfg.ContextWindow > 0 && out[i].ContextWindow != nil {
+			window := *out[i].ContextWindow
+			window.Default = cfg.ContextWindow
+			if window.Max > 0 {
+				window.Default = min(window.Default, window.Max)
+			}
+			out[i].ContextWindow = &window
+		}
 		if cfg.Effort != domain.EffortDefault && out[i].SupportsEffort(cfg.Effort) {
 			out[i].DefaultEffort = cfg.Effort
 		}
@@ -409,6 +758,7 @@ func readConfigDefaults(ctx context.Context, r *rpc) (ConfigDefaults, bool) {
 			Model                string `json:"model"`
 			ModelReasoningEffort string `json:"model_reasoning_effort"`
 			ServiceTier          string `json:"service_tier"`
+			ContextWindow        int64  `json:"model_context_window"`
 		} `json:"config"`
 	}
 	if err := r.call(ctx, "config/read", map[string]any{"includeLayers": false}, &resp); err != nil {
@@ -417,23 +767,33 @@ func readConfigDefaults(ctx context.Context, r *rpc) (ConfigDefaults, bool) {
 	return ConfigDefaults{
 		Model:       strings.TrimSpace(resp.Config.Model),
 		Effort:      domain.NormalizeEffortLevel(domain.EffortLevel(resp.Config.ModelReasoningEffort)),
-		ServiceTier: domain.NormalizeServiceTier(domain.ServiceTier(resp.Config.ServiceTier)),
+		ServiceTier:   domain.NormalizeServiceTier(domain.ServiceTier(resp.Config.ServiceTier)),
+		ContextWindow: resp.Config.ContextWindow,
 	}, true
 }
 
 func codexEnv(extra []domain.EnvVar) []string {
 	env := agent.BuildEnv(os.Environ(), []string{"CODEX_THREAD_ID", agent.ToolTokenEnv}, extra)
 	// Preserve a desktop originator so Codex app-server's startup refresh does not
-	// overwrite ~/.codex/models_cache.json with plain-CLI stripped models.
-	hasOriginator := false
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE=") {
-			hasOriginator = true
-			break
-		}
+	// overwrite ~/.codex/models_cache.json with plain-CLI stripped models, and
+	// default Python tools to UTF-8 to avoid Windows ANSI code-page mojibake.
+	defaults := []struct{ key, val string }{
+		{"CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Akivli"},
+		{"PYTHONUTF8", "1"},
+		{"PYTHONIOENCODING", "utf-8"},
 	}
-	if !hasOriginator {
-		env = append(env, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Akivli")
+	for _, d := range defaults {
+		found := false
+		for _, kv := range env {
+			name, _, _ := strings.Cut(kv, "=")
+			if strings.EqualFold(name, d.key) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			env = append(env, d.key+"="+d.val)
+		}
 	}
 	return env
 }
@@ -471,15 +831,217 @@ func listModels(ctx context.Context, r *rpc) []domain.ModelInfo {
 	return all
 }
 
-func open(ctx context.Context, resolved platform.ResolvedExecutable, cwd string, args []string, cfg domain.RuntimeConfig, tool *agent.ToolAccess) (*stdio.Process, error) {
-	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
-	fullArgs = append(fullArgs, resolved.PrefixArgs...)
-	fullArgs = append(fullArgs, args...)
+// ParseSkillsList decodes a Codex app-server `skills/list` result payload into
+// Akivili AgentCommand skill entries.
+func ParseSkillsList(raw json.RawMessage) []domain.AgentCommand {
+	var resp struct {
+		Data []struct {
+			Cwd    string `json:"cwd"`
+			Skills []struct {
+				Name             string  `json:"name"`
+				Description      string  `json:"description"`
+				ShortDescription string  `json:"shortDescription"`
+				Path             string  `json:"path"`
+				Scope            string  `json:"scope"`
+				Enabled          *bool   `json:"enabled"`
+				PluginID         *string `json:"pluginId"`
+				Interface        *struct {
+					DisplayName      string `json:"displayName"`
+					ShortDescription string `json:"shortDescription"`
+				} `json:"interface"`
+			} `json:"skills"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil
+	}
+	var out []domain.AgentCommand
+	for _, entry := range resp.Data {
+		for _, sk := range entry.Skills {
+			if sk.Enabled != nil && !*sk.Enabled {
+				continue
+			}
+			name := strings.TrimSpace(sk.Name)
+			if name == "" {
+				continue
+			}
+			scope := strings.ToLower(strings.TrimSpace(sk.Scope))
+			switch scope {
+			case "repo":
+				scope = "project"
+			case "admin":
+				scope = "system"
+			case "":
+				scope = "user"
+			}
+			if sk.PluginID != nil && strings.TrimSpace(*sk.PluginID) != "" && scope != "project" {
+				scope = "plugin"
+			}
+			displayName := ""
+			desc := ""
+			if sk.Interface != nil {
+				displayName = strings.TrimSpace(sk.Interface.DisplayName)
+				desc = strings.TrimSpace(sk.Interface.ShortDescription)
+			}
+			if desc == "" {
+				desc = strings.TrimSpace(sk.ShortDescription)
+			}
+			if desc == "" {
+				desc = strings.TrimSpace(sk.Description)
+			}
+			skillPath := strings.TrimSpace(sk.Path)
+			if skillPath != "" {
+				skillPath = platform.CanonicalPath(skillPath)
+			}
+			out = append(out, domain.AgentCommand{
+				Name:        name,
+				DisplayName: displayName,
+				Description: desc,
+				Kind:        domain.CommandKindSkill,
+				Scope:       scope,
+				Path:        skillPath,
+				Source:      "codex",
+			})
+		}
+	}
+	return out
+}
+
+func listSkills(ctx context.Context, r *rpc) []domain.AgentCommand {
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var raw json.RawMessage
+	if err := r.call(callCtx, "skills/list", map[string]any{}, &raw); err != nil {
+		return nil
+	}
+	return ParseSkillsList(raw)
+}
+
+func buildCodexTurnInputs(worktree, input string, attachments []domain.Attachment, skills []domain.SkillInvocation, catalog []domain.AgentCommand) []map[string]any {
+	body := input
+	if expanded, ok := agent.ExpandCodexPromptCommand(worktree, body); ok {
+		body = expanded
+	} else if expanded, ok := agent.ExpandCodexBuiltinCommand(body); ok {
+		body = expanded
+	}
+
+	var imageInputs []map[string]any
+	var files []domain.Attachment
+	for _, att := range attachments {
+		path := strings.TrimSpace(att.Path)
+		if path == "" {
+			continue
+		}
+		if att.ImageMIME() != "" {
+			imageInputs = append(imageInputs, map[string]any{"type": "localImage", "path": path})
+		} else {
+			files = append(files, att)
+		}
+	}
+	body = agent.AppendAttachmentPaths(body, files)
+
+	inlineMentions := agent.ExtractInlineSkillMentions(body)
+	needCatalog := len(inlineMentions) > 0
+	if !needCatalog {
+		for _, sk := range skills {
+			if strings.TrimSpace(sk.Path) == "" && strings.TrimSpace(sk.Name) != "" {
+				needCatalog = true
+				break
+			}
+		}
+	}
+	skillByName := make(map[string]domain.AgentCommand)
+	if needCatalog {
+		if len(catalog) == 0 {
+			catalog = agent.DiscoverRuntimeCommands("codex", worktree, nil)
+		}
+		for _, item := range catalog {
+			if item.Kind == domain.CommandKindSkill && item.Path != "" {
+				skillByName[strings.ToLower(item.Name)] = item
+			}
+		}
+	}
+
+	var skillInputs []map[string]any
+	var unresolvedSkills []string
+	seenSkill := make(map[string]struct{})
+	addSkill := func(name, path string) {
+		name = strings.TrimLeft(strings.TrimSpace(name), "/$")
+		path = strings.TrimSpace(path)
+		if name == "" {
+			return
+		}
+		if path == "" {
+			if matched, ok := skillByName[strings.ToLower(name)]; ok {
+				name = matched.Name
+				path = matched.Path
+			}
+		}
+		key := strings.ToLower(name)
+		if _, dup := seenSkill[key]; dup {
+			return
+		}
+		seenSkill[key] = struct{}{}
+		if path != "" {
+			skillInputs = append(skillInputs, map[string]any{
+				"type": "skill",
+				"name": name,
+				"path": path,
+			})
+		} else {
+			unresolvedSkills = append(unresolvedSkills, name)
+		}
+	}
+	for _, sk := range skills {
+		addSkill(sk.Name, sk.Path)
+	}
+	for _, mention := range inlineMentions {
+		if matched, ok := skillByName[strings.ToLower(mention)]; ok {
+			addSkill(matched.Name, matched.Path)
+		}
+	}
+	if len(unresolvedSkills) > 0 {
+		prefix := "Use skill(s): $" + strings.Join(unresolvedSkills, ", $")
+		if strings.TrimSpace(body) == "" {
+			body = prefix
+		} else {
+			body = prefix + "\n\n" + body
+		}
+	}
+	if strings.TrimSpace(body) == "" {
+		if len(skillInputs) > 0 {
+			body = "Apply the selected skill(s) to this workspace."
+		} else if len(imageInputs) > 0 {
+			body = "Please inspect the attached image(s)."
+		}
+	}
+
+	turnInputs := make([]map[string]any, 0, 1+len(imageInputs)+len(skillInputs))
+	if strings.TrimSpace(body) != "" {
+		turnInputs = append(turnInputs, map[string]any{"type": "text", "text": body})
+	}
+	turnInputs = append(turnInputs, imageInputs...)
+	turnInputs = append(turnInputs, skillInputs...)
+	return turnInputs
+}
+
+func buildCodexExecEnv(cfg domain.RuntimeConfig, tool *agent.ToolAccess) []string {
 	env := codexEnv(cfg.Env)
 	if tool != nil {
 		env = append(env, agent.ToolTokenEnv+"="+tool.Token)
 	}
+	return env
+}
+
+func openWithEnv(ctx context.Context, resolved platform.ResolvedExecutable, cwd string, args []string, env []string) (*stdio.Process, error) {
+	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
+	fullArgs = append(fullArgs, resolved.PrefixArgs...)
+	fullArgs = append(fullArgs, args...)
 	return stdio.Open(ctx, resolved.Path, cwd, fullArgs, env)
+}
+
+func open(ctx context.Context, resolved platform.ResolvedExecutable, cwd string, args []string, cfg domain.RuntimeConfig, tool *agent.ToolAccess) (*stdio.Process, error) {
+	return openWithEnv(ctx, resolved, cwd, args, buildCodexExecEnv(cfg, tool))
 }
 
 func initialize(ctx context.Context, r *rpc) error {
@@ -511,118 +1073,298 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if err != nil {
 		return fail(err)
 	}
-	life, closeLife := context.WithCancel(ctx)
-	p, err := open(life, resolved, spec.Thread.Worktree, args, spec.Config, spec.Tools)
-	if err != nil {
-		closeLife()
-		return fail(err)
-	}
-	defer closeLife()
-	defer p.Close()
-	r := connect(life, p)
+	env := buildCodexExecEnv(spec.Config, spec.Tools)
+	usePool := a.pool != nil && spec.Thread.ID != ""
+	launchSig := codexLaunchSig(resolved, spec.Thread.Worktree, args, env)
+	threadSig := codexThreadSig(params)
 
-	boot, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	if err := initialize(boot, r); err != nil {
-		if ctx.Err() != nil {
-			return stoppedOnShutdown()
+	releaseServer := func(srv *codexServer, keep bool) {
+		if srv == nil {
+			return
 		}
-		return fail(err)
-	}
-	method := "thread/start"
-	if spec.Thread.ProviderID != "" {
-		method = "thread/resume"
-	}
-	var thread struct {
-		Thread struct{ ID string }
-		Model  string
-	}
-	if err := r.call(boot, method, params, &thread); err != nil {
-		if ctx.Err() != nil {
-			return stoppedOnShutdown()
+		if usePool {
+			a.pool.release(srv, keep)
+			return
 		}
-		return fail(err)
-	}
-	if thread.Thread.ID == "" || (spec.Thread.ProviderID != "" && spec.Thread.ProviderID != thread.Thread.ID) {
-		return fail(errors.New("Codex did not return the expected session ID"))
-	}
-	if err := sink.Bound(thread.Thread.ID, thread.Model); err != nil {
-		if ctx.Err() != nil {
-			return stoppedOnShutdown()
-		}
-		return fail(err)
-	}
-	select {
-	case <-ctx.Done():
-		return stoppedOnShutdown()
-	case control := <-controls:
-		if control.Kind == "cancel" {
-			return agent.Result(domain.Cancelled, "Cancelled before the user message reached Codex.")
-		}
-	default:
+		srv.close()
 	}
 
-	turnInputs := make([]map[string]any, 0, 1+len(spec.Run.Attachments))
-	if strings.TrimSpace(spec.Run.Input) != "" {
-		turnInputs = append(turnInputs, map[string]any{"type": "text", "text": spec.Run.Input})
-	} else if len(spec.Run.Attachments) > 0 {
-		turnInputs = append(turnInputs, map[string]any{"type": "text", "text": "Please inspect the attached image(s)."})
-	}
-	for _, att := range spec.Run.Attachments {
-		if p := strings.TrimSpace(att.Path); p != "" {
-			turnInputs = append(turnInputs, map[string]any{"type": "localImage", "path": p})
-		}
-	}
-	turnParams := map[string]any{
-		"threadId": thread.Thread.ID, "clientUserMessageId": spec.Run.ID,
-		"input": turnInputs,
-	}
-	if model, ok := params["model"].(string); ok && model != "" {
-		turnParams["model"] = model
-	}
-	if effort := domain.EffectiveEffort(spec.Thread.Effort, spec.Config.Effort); effort != "" {
-		turnParams["effort"] = string(effort)
-	}
-	explicitStd := domain.NormalizeServiceTier(spec.Thread.ServiceTier) == domain.TierStandard ||
-		(strings.TrimSpace(string(spec.Thread.ServiceTier)) == "" && domain.NormalizeServiceTier(spec.Config.ServiceTier) == domain.TierStandard)
+	isCompact := strings.EqualFold(strings.TrimSpace(spec.Run.Input), "/compact") &&
+		len(spec.Run.Attachments) == 0 && len(spec.Run.Skills) == 0
 	tier := domain.EffectiveServiceTier(spec.Thread.ServiceTier, spec.Config.ServiceTier)
-	if tier == domain.TierFast || tier == domain.TierUltrafast {
-		turnParams["serviceTier"] = string(tier)
-	} else if explicitStd {
-		turnParams["serviceTier"] = "default"
-		if spec.Thread.ProviderID != "" {
+
+	var (
+		srv         *codexServer
+		boundID     string
+		boundModel  string
+		turnID      string
+		turnStarted time.Time
+		compactOnly bool
+	)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		reused := false
+		if attempt == 0 && usePool {
+			if warm := a.pool.acquire(spec.Thread.ID, launchSig); warm != nil {
+				srv = warm
+				reused = true
+			}
+		}
+		if srv == nil {
+			var life context.Context
+			var closeLife context.CancelFunc
+			if usePool {
+				// Pooled app-servers outlive individual turn contexts; cleanup is
+				// governed by idle TTL, LRU eviction, EvictThread, and Close().
+				life, closeLife = context.WithCancel(context.Background())
+			} else {
+				life, closeLife = context.WithCancel(ctx)
+			}
+			p, err := openWithEnv(life, resolved, spec.Thread.Worktree, args, env)
+			if err != nil {
+				closeLife()
+				return fail(err)
+			}
+			r := connect(life, p)
+			initCtx, cancelInit := context.WithTimeout(ctx, 25*time.Second)
+			err = initialize(initCtx, r)
+			cancelInit()
+			if err != nil {
+				closeLife()
+				p.Close()
+				if ctx.Err() != nil {
+					return stoppedOnShutdown()
+				}
+				return fail(err)
+			}
+			srv = &codexServer{
+				threadKey: spec.Thread.ID,
+				launchSig: launchSig,
+				proc:      p,
+				rpc:       r,
+				life:      life,
+				closeLife: closeLife,
+			}
+			if usePool {
+				a.pool.register(srv)
+			}
+		}
+
+		r := srv.rpc
+		boundSent := false
+		if reused && spec.Thread.ProviderID != "" && srv.loadedThreadID == spec.Thread.ProviderID && srv.loadedThreadSig == threadSig {
+			boundID = srv.loadedThreadID
+			boundModel = srv.loadedModel
+			if model, ok := params["model"].(string); ok && model != "" {
+				boundModel = model
+			}
+		} else {
+			method := "thread/start"
+			if spec.Thread.ProviderID != "" {
+				method = "thread/resume"
+			}
+			var thread struct {
+				Thread struct{ ID string }
+				Model  string
+			}
+			boot, cancelBoot := context.WithTimeout(ctx, 25*time.Second)
+			err := r.call(boot, method, params, &thread)
+			cancelBoot()
+			if err != nil {
+				releaseServer(srv, false)
+				srv = nil
+				if ctx.Err() != nil {
+					return stoppedOnShutdown()
+				}
+				var rejected *rpcError
+				if reused && attempt == 0 && !errors.As(err, &rejected) {
+					continue
+				}
+				return fail(err)
+			}
+			if thread.Thread.ID == "" || (spec.Thread.ProviderID != "" && spec.Thread.ProviderID != thread.Thread.ID) {
+				releaseServer(srv, false)
+				return fail(errors.New("Codex did not return the expected session ID"))
+			}
+			srv.loadedThreadID = thread.Thread.ID
+			srv.loadedThreadSig = threadSig
+			srv.loadedModel = thread.Model
+			boundID = thread.Thread.ID
+			boundModel = thread.Model
+			if !reused {
+				if err := sink.Bound(boundID, boundModel); err != nil {
+					releaseServer(srv, false)
+					if ctx.Err() != nil {
+						return stoppedOnShutdown()
+					}
+					return fail(err)
+				}
+				boundSent = true
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			releaseServer(srv, false)
+			return stoppedOnShutdown()
+		case control := <-controls:
+			if control.Kind == "cancel" {
+				releaseServer(srv, false)
+				return agent.Result(domain.Cancelled, "Cancelled before the user message reached Codex.")
+			}
+		default:
+		}
+
+		if isCompact {
+			if spec.Thread.ProviderID == "" {
+				if !boundSent {
+					if err := sink.Bound(boundID, boundModel); err != nil {
+						releaseServer(srv, false)
+						if ctx.Err() != nil {
+							return stoppedOnShutdown()
+						}
+						return fail(err)
+					}
+				}
+				if err := sink.Started("compact-noop"); err != nil {
+					releaseServer(srv, false)
+					return fail(err)
+				}
+				_ = sink.Update(agent.Update{
+					ID:     "compact-noop",
+					Kind:   "assistant",
+					Title:  "Codex",
+					Text:   "No conversation history to compact yet.",
+					Status: "completed",
+				})
+				releaseServer(srv, usePool && ctx.Err() == nil && srv.rpc.alive())
+				return agent.Result(domain.Completed, "")
+			}
+			turnStarted = time.Now()
+			boot, cancelBoot := context.WithTimeout(ctx, 25*time.Second)
+			err := r.call(boot, "thread/compact/start", map[string]any{"threadId": boundID}, nil)
+			cancelBoot()
+			if err != nil {
+				releaseServer(srv, false)
+				srv = nil
+				if ctx.Err() != nil {
+					return stoppedOnShutdown()
+				}
+				var rejected *rpcError
+				if reused && attempt == 0 && !errors.As(err, &rejected) {
+					continue
+				}
+				return fail(err)
+			}
+			if !boundSent {
+				if err := sink.Bound(boundID, boundModel); err != nil {
+					releaseServer(srv, false)
+					if ctx.Err() != nil {
+						return stoppedOnShutdown()
+					}
+					return fail(err)
+				}
+			}
+			if err := sink.Started("compact"); err != nil {
+				releaseServer(srv, false)
+				if ctx.Err() != nil {
+					return stoppedOnShutdown()
+				}
+				return fail(err)
+			}
+			compactOnly = true
+			turnID = ""
+			break
+		}
+
+		turnInputs := buildCodexTurnInputs(spec.Thread.Worktree, spec.Run.Input, spec.Run.Attachments, spec.Run.Skills, nil)
+		turnParams := map[string]any{
+			"threadId": boundID, "clientUserMessageId": spec.Run.ID,
+			"input": turnInputs,
+		}
+		if model, ok := params["model"].(string); ok && model != "" {
+			turnParams["model"] = model
+		}
+		if effort := domain.EffectiveEffort(spec.Thread.Effort, spec.Config.Effort); effort != "" {
+			turnParams["effort"] = string(effort)
+		}
+		if !hasExplicitReasoningSummary(spec.Config.ExtraArgs) {
+			turnParams["summary"] = "detailed"
+		}
+		explicitStd := domain.NormalizeServiceTier(spec.Thread.ServiceTier) == domain.TierStandard ||
+			(strings.TrimSpace(string(spec.Thread.ServiceTier)) == "" && domain.NormalizeServiceTier(spec.Config.ServiceTier) == domain.TierStandard)
+		if tier == domain.TierFast || tier == domain.TierUltrafast {
+			turnParams["serviceTier"] = string(tier)
+		} else if explicitStd {
+			turnParams["serviceTier"] = "default"
+			if spec.Thread.ProviderID != "" {
+				turnParams["serviceTierForTurn"] = "default"
+			}
+		} else if spec.Thread.ProviderID != "" {
+			// Explicitly reset resumed thread turns to standard speed per Codex app-server TurnStartParams.
 			turnParams["serviceTierForTurn"] = "default"
 		}
-	} else if spec.Thread.ProviderID != "" {
-		// Explicitly reset resumed thread turns to standard speed per Codex app-server TurnStartParams.
-		turnParams["serviceTierForTurn"] = "default"
-	}
-	turnStartedAt := time.Now()
-	var started struct{ Turn turn }
-	if err := r.call(boot, "turn/start", turnParams, &started); err != nil {
-		if ctx.Err() != nil {
-			return stoppedOnShutdown()
+		turnStarted = time.Now()
+		var started struct{ Turn turn }
+		boot, cancelBoot := context.WithTimeout(ctx, 25*time.Second)
+		err := r.call(boot, "turn/start", turnParams, &started)
+		cancelBoot()
+		if err != nil {
+			releaseServer(srv, false)
+			srv = nil
+			if ctx.Err() != nil {
+				return stoppedOnShutdown()
+			}
+			var rejected *rpcError
+			if reused && attempt == 0 && !errors.As(err, &rejected) {
+				continue
+			}
+			if errors.As(err, &rejected) {
+				return fail(err)
+			}
+			return fail(fmt.Errorf("turn/start confirmation was lost: %w", err))
 		}
-		var rejected *rpcError
-		if errors.As(err, &rejected) {
+		if started.Turn.ID == "" {
+			releaseServer(srv, false)
+			return fail(errors.New("Codex accepted the request without a turn ID"))
+		}
+		if boundModel != "" {
+			srv.loadedModel = boundModel
+		}
+		if !boundSent {
+			if err := sink.Bound(boundID, boundModel); err != nil {
+				releaseServer(srv, false)
+				if ctx.Err() != nil {
+					return stoppedOnShutdown()
+				}
+				return fail(err)
+			}
+		}
+		if err := sink.Started(started.Turn.ID); err != nil {
+			releaseServer(srv, false)
+			if ctx.Err() != nil {
+				return stoppedOnShutdown()
+			}
 			return fail(err)
 		}
-		return fail(fmt.Errorf("turn/start confirmation was lost: %w", err))
+		turnID = started.Turn.ID
+		break
 	}
-	if started.Turn.ID == "" {
-		return fail(errors.New("Codex accepted the request without a turn ID"))
+
+	speedTier := string(tier)
+	if compactOnly {
+		speedTier = ""
 	}
-	if err := sink.Started(started.Turn.ID); err != nil {
-		if ctx.Err() != nil {
-			return stoppedOnShutdown()
-		}
-		return fail(err)
+	rn := &run{
+		rpc: srv.rpc, thread: boundID, turn: turnID, compactOnly: compactOnly, sink: sink,
+		pending:   make(map[string]pendingApproval),
+		subagents: make(map[string]*subAgentState),
+		speed:     agent.NewSpeedTracker(turnStarted, speedTier),
 	}
-	return (&run{
-		rpc: r, thread: thread.Thread.ID, turn: started.Turn.ID, sink: sink,
-		pending: make(map[string]pendingApproval),
-		speed:   agent.NewSpeedTracker(turnStartedAt, string(tier)),
-	}).stream(ctx, controls)
+	outcome, cleanCompleted := rn.stream(ctx, controls)
+	keep := usePool && cleanCompleted && outcome.State == domain.Completed && !rn.cancelling && ctx.Err() == nil && len(rn.pending) == 0 && srv.rpc.alive()
+	releaseServer(srv, keep)
+	return outcome
 }
 
 func fail(err error) agent.Outcome {
@@ -639,30 +1381,35 @@ func stoppedOnShutdown() agent.Outcome {
 func unknown(err error) agent.Outcome { return fail(err) }
 
 type pendingApproval struct {
-	wireID    json.RawMessage
-	expires   time.Time
-	canAccept bool
+	wireID           json.RawMessage
+	method           string
+	expires          time.Time
+	canAccept        bool
+	canAcceptSession bool
+	permissions      json.RawMessage
 }
 
 type run struct {
 	*rpc
 	thread, turn string
+	compactOnly  bool
 	sink         agent.Sink
 	pending      map[string]pendingApproval
+	subagents    map[string]*subAgentState
 	cancelling   bool
 	speed        *agent.SpeedTracker
 }
 
-func (r *run) stream(ctx context.Context, controls <-chan agent.Control) agent.Outcome {
+func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.Outcome, bool) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var stopAfter <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
-			return stoppedOnShutdown()
+			return stoppedOnShutdown(), false
 		case <-stopAfter:
-			return agent.Result(domain.Interrupted, "Stopped after waiting for Codex to interrupt.")
+			return agent.Result(domain.Interrupted, "Stopped after waiting for Codex to interrupt."), false
 		case control := <-controls:
 			switch control.Kind {
 			case "steer":
@@ -679,24 +1426,26 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) agent.O
 					if err != nil {
 						var rejected *rpcError
 						if !errors.As(err, &rejected) {
-							return unknown(fmt.Errorf("steer confirmation was lost: %w", err))
+							return unknown(fmt.Errorf("steer confirmation was lost: %w", err)), false
 						}
 						u.Status = "declined"
 					}
 				}
 				if err := r.sink.Update(u); err != nil {
-					return unknown(err)
+					return unknown(err), false
 				}
 			case "cancel":
 				if r.cancelling {
 					continue
 				}
 				r.cancelling = true
-				callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				err := r.call(callCtx, "turn/interrupt", map[string]string{"threadId": r.thread, "turnId": r.turn}, nil)
-				cancel()
-				if err != nil {
-					_ = r.sink.Update(agent.Update{ID: "interrupt", Kind: "diagnostic", Title: "Interrupt", Text: err.Error()})
+				if r.turn != "" {
+					callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					err := r.call(callCtx, "turn/interrupt", map[string]string{"threadId": r.thread, "turnId": r.turn}, nil)
+					cancel()
+					if err != nil {
+						_ = r.sink.Update(agent.Update{ID: "interrupt", Kind: "diagnostic", Title: "Interrupt", Text: err.Error()})
+					}
 				}
 				stopAfter = time.After(8 * time.Second)
 			case "approval":
@@ -704,11 +1453,8 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) agent.O
 				if !ok || r.cancelling || !time.Now().Before(p.expires) {
 					continue
 				}
-				if control.Decision == "accept" && !p.canAccept {
-					control.Decision = "decline"
-				}
-				if err := r.answer(p.wireID, control.Decision); err != nil {
-					return unknown(err)
+				if err := r.respondApproval(p, control.Decision); err != nil {
+					return unknown(err), false
 				}
 				// Keep the wire identity until the provider explicitly resolves
 				// the request or the run becomes terminal.
@@ -718,11 +1464,11 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) agent.O
 		case now := <-ticker.C:
 			for id, approval := range r.pending {
 				if !approval.expires.IsZero() && !now.Before(approval.expires) {
-					if err := r.answer(approval.wireID, "decline"); err != nil {
-						return unknown(err)
+					if err := r.respondApproval(approval, "decline"); err != nil {
+						return unknown(err), false
 					}
 					if err := r.sink.ApprovalResolved(id, "expired"); err != nil {
-						return unknown(err)
+						return unknown(err), false
 					}
 					delete(r.pending, id)
 				}
@@ -731,19 +1477,19 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) agent.O
 			if !ok {
 				<-r.done
 				if ctx.Err() != nil {
-					return stoppedOnShutdown()
+					return stoppedOnShutdown(), false
 				}
 				if r.cancelling {
-					return agent.Result(domain.Interrupted, "Codex confirmed interruption.")
+					return agent.Result(domain.Interrupted, "Codex confirmed interruption."), false
 				}
-				return fail(r.readErr)
+				return fail(r.readErr), false
 			}
-			outcome, err := r.handle(msg)
+			outcome, err := r.handle(ctx, msg)
 			if err != nil {
-				return unknown(err)
+				return unknown(err), false
 			}
 			if outcome != nil {
-				return *outcome
+				return *outcome, true
 			}
 		}
 	}

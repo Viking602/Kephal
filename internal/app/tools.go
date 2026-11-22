@@ -16,8 +16,9 @@ import (
 )
 
 type toolsState struct {
-	mu     sync.RWMutex
-	grants map[string]domain.Run
+	mu           sync.RWMutex
+	threadTokens map[string]string
+	grants       map[string]domain.Run
 }
 
 func (a *App) issueTools(r domain.Run) (*agent.ToolAccess, func()) {
@@ -25,15 +26,46 @@ func (a *App) issueTools(r domain.Run) (*agent.ToolAccess, func()) {
 	if err != nil {
 		return nil, func() {}
 	}
-	token := domain.ID() + domain.ID()
 	a.tools.mu.Lock()
+	if a.tools.threadTokens == nil {
+		a.tools.threadTokens = make(map[string]string)
+	}
+	if a.tools.grants == nil {
+		a.tools.grants = make(map[string]domain.Run)
+	}
+	token := ""
+	if r.ThreadID != "" {
+		token = a.tools.threadTokens[r.ThreadID]
+	}
+	if token == "" {
+		token = domain.ID() + domain.ID()
+		if r.ThreadID != "" {
+			a.tools.threadTokens[r.ThreadID] = token
+		}
+	}
 	a.tools.grants[token] = r
 	a.tools.mu.Unlock()
 	return &agent.ToolAccess{Executable: exe, DataDir: a.dataDir, Token: token}, func() {
 		a.tools.mu.Lock()
-		delete(a.tools.grants, token)
+		if cur, ok := a.tools.grants[token]; ok && cur.ID == r.ID && cur.Epoch == r.Epoch {
+			delete(a.tools.grants, token)
+		}
 		a.tools.mu.Unlock()
 	}
+}
+
+func (a *App) revokeThreadTokens(threadIDs []string) {
+	if len(threadIDs) == 0 {
+		return
+	}
+	a.tools.mu.Lock()
+	for _, tid := range threadIDs {
+		if tok, ok := a.tools.threadTokens[tid]; ok {
+			delete(a.tools.grants, tok)
+			delete(a.tools.threadTokens, tid)
+		}
+	}
+	a.tools.mu.Unlock()
 }
 
 type ToolParams struct {

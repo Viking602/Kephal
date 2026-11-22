@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -91,16 +90,7 @@ func (s *desktop) hasLiveModel(rt, id string) bool {
 }
 
 func (s *desktop) defaultModelFor(rt string) (domain.ModelInfo, bool) {
-	models := s.runtimeModels(rt)
-	if len(models) == 0 {
-		return domain.ModelInfo{}, false
-	}
-	for _, m := range models {
-		if m.IsDefault {
-			return m, true
-		}
-	}
-	return models[0], true
+	return domain.DefaultModel(s.runtimeModels(rt))
 }
 
 func (s *desktop) effectiveModelID(rt, model, fallback string) string {
@@ -336,7 +326,7 @@ func (s *desktop) modelSelectorPill(
 	}
 	btn := ui.ButtonBase(c.Key(key)).Label(shown).
 		Padding(0, 9).Gap(6).AlignItems(ui.Center).Disabled(disabled).
-		Background(p.Surface).Border(1, p.BorderSubtle).Transition(uiButtonTransition)
+		Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition)
 	if fullWidth {
 		btn.FillWidth().Height(34).Radius(8).Justify(ui.Start)
 	} else {
@@ -404,7 +394,7 @@ func (s *desktop) modelSelectorPill(
 							(activeModel == "" && fallbackModel != "" && info.MatchesID(fallbackModel))
 						row := ui.ButtonBase(c.Key(key+"-opt-"+info.ID)).Label(info.Name).
 							FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
-							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 						if selected {
 							row.Background(p.AccentSurface)
 						} else if row.Hovered() {
@@ -495,90 +485,67 @@ func (s *desktop) modelSelectorPill(
 	})
 }
 
-type cosmicStar struct {
-	fx, fy     float32
-	rad, alpha float32
-	driftX     float32
-	driftY     float32
-	freq       float64
-	phase      float64
-	sparkle    bool
+type stardustNode struct {
+	fx, fy   float32 // normalized position inside track
+	rad      float32 // base particle radius
+	alpha    float32 // peak opacity
+	speedMul float64 // parallax drift multiplier
+	freq     float64 // breathing / twinkle frequency
+	phase    float64 // initial phase offset
+	hero     bool    // hero 4-point star / bright firefly / lead data glint
+	lane     int     // discrete vertical lane for Codex precision data stream
 }
 
-var ultraStarField = []cosmicStar{
-	// Hero 4-point glowing sparkle stars (foreground)
-	{fx: 0.145, fy: 0.56, rad: 1.55, alpha: 0.96, driftX: 0.016, driftY: -0.008, freq: 2.3, phase: 0.4, sparkle: true},
-	{fx: 0.505, fy: 0.48, rad: 1.75, alpha: 0.98, driftX: 0.019, driftY: -0.010, freq: 1.9, phase: 1.9, sparkle: true},
-	{fx: 0.755, fy: 0.58, rad: 1.65, alpha: 0.95, driftX: 0.015, driftY: 0.007, freq: 2.5, phase: 3.7, sparkle: true},
-	// Midground twinkling constellation stars
-	{fx: 0.068, fy: 0.48, rad: 1.25, alpha: 0.85, driftX: 0.012, driftY: -0.005, freq: 2.7, phase: 0.9},
-	{fx: 0.098, fy: 0.36, rad: 0.90, alpha: 0.62, driftX: 0.009, driftY: 0.004, freq: 3.1, phase: 2.1},
-	{fx: 0.210, fy: 0.68, rad: 1.05, alpha: 0.70, driftX: 0.011, driftY: -0.006, freq: 2.4, phase: 4.2},
-	{fx: 0.265, fy: 0.31, rad: 0.95, alpha: 0.58, driftX: 0.008, driftY: 0.005, freq: 2.9, phase: 1.3},
-	{fx: 0.325, fy: 0.55, rad: 1.30, alpha: 0.82, driftX: 0.014, driftY: -0.007, freq: 2.1, phase: 5.0},
-	{fx: 0.388, fy: 0.38, rad: 0.85, alpha: 0.54, driftX: 0.009, driftY: 0.004, freq: 3.4, phase: 0.2},
-	{fx: 0.435, fy: 0.62, rad: 1.35, alpha: 0.88, driftX: 0.013, driftY: -0.005, freq: 2.6, phase: 2.8},
-	{fx: 0.478, fy: 0.34, rad: 1.10, alpha: 0.74, driftX: 0.010, driftY: 0.006, freq: 2.2, phase: 4.6},
-	{fx: 0.568, fy: 0.66, rad: 1.05, alpha: 0.66, driftX: 0.011, driftY: -0.006, freq: 3.0, phase: 1.7},
-	{fx: 0.622, fy: 0.41, rad: 1.20, alpha: 0.80, driftX: 0.013, driftY: 0.005, freq: 2.5, phase: 3.3},
-	{fx: 0.678, fy: 0.30, rad: 0.95, alpha: 0.60, driftX: 0.008, driftY: -0.004, freq: 3.3, phase: 5.5},
-	{fx: 0.708, fy: 0.69, rad: 0.85, alpha: 0.55, driftX: 0.009, driftY: 0.004, freq: 2.8, phase: 0.7},
-	{fx: 0.812, fy: 0.39, rad: 1.15, alpha: 0.72, driftX: 0.012, driftY: -0.005, freq: 2.3, phase: 2.4},
-	{fx: 0.868, fy: 0.57, rad: 1.25, alpha: 0.80, driftX: 0.014, driftY: 0.006, freq: 2.9, phase: 4.1},
-	{fx: 0.925, fy: 0.44, rad: 0.90, alpha: 0.58, driftX: 0.010, driftY: -0.004, freq: 3.2, phase: 1.5},
-	// Deep background dust stars (slow parallax)
-	{fx: 0.175, fy: 0.42, rad: 0.70, alpha: 0.42, driftX: 0.005, driftY: -0.002, freq: 1.7, phase: 3.0},
-	{fx: 0.360, fy: 0.67, rad: 0.75, alpha: 0.44, driftX: 0.006, driftY: 0.002, freq: 1.6, phase: 1.1},
-	{fx: 0.595, fy: 0.53, rad: 0.72, alpha: 0.45, driftX: 0.005, driftY: -0.003, freq: 1.8, phase: 4.8},
-	{fx: 0.840, fy: 0.68, rad: 0.70, alpha: 0.40, driftX: 0.005, driftY: 0.002, freq: 1.5, phase: 2.2},
-}
-
-type speedParticle struct {
-	fx, fy     float32
-	rad, alpha float32
-	speedMul   float64
-	freq       float64
-	phase      float64
-}
-
-// speedParticleField defines luminous streaming particles inside the filled
-// slider track when Codex Fast or Ultrafast speed tiers are enabled.
-var speedParticleField = []speedParticle{
-	{fx: 0.06, fy: 0.34, rad: 1.15, alpha: 0.84, speedMul: 0.92, freq: 2.1, phase: 0.3},
-	{fx: 0.12, fy: 0.68, rad: 1.45, alpha: 0.94, speedMul: 1.24, freq: 1.8, phase: 1.5},
-	{fx: 0.17, fy: 0.48, rad: 0.90, alpha: 0.62, speedMul: 0.78, freq: 2.7, phase: 2.9},
-	{fx: 0.23, fy: 0.26, rad: 1.00, alpha: 0.72, speedMul: 1.05, freq: 2.3, phase: 4.1},
-	{fx: 0.29, fy: 0.74, rad: 1.30, alpha: 0.88, speedMul: 1.16, freq: 1.9, phase: 0.8},
-	{fx: 0.36, fy: 0.42, rad: 1.50, alpha: 0.96, speedMul: 1.32, freq: 2.0, phase: 3.4},
-	{fx: 0.42, fy: 0.62, rad: 0.85, alpha: 0.56, speedMul: 0.74, freq: 2.9, phase: 5.0},
-	{fx: 0.49, fy: 0.29, rad: 1.20, alpha: 0.82, speedMul: 1.08, freq: 2.4, phase: 1.2},
-	{fx: 0.55, fy: 0.55, rad: 1.05, alpha: 0.76, speedMul: 0.95, freq: 2.2, phase: 4.6},
-	{fx: 0.62, fy: 0.72, rad: 1.35, alpha: 0.90, speedMul: 1.28, freq: 1.7, phase: 2.1},
-	{fx: 0.68, fy: 0.36, rad: 0.95, alpha: 0.68, speedMul: 0.84, freq: 2.6, phase: 0.6},
-	{fx: 0.74, fy: 0.58, rad: 1.40, alpha: 0.92, speedMul: 1.20, freq: 2.1, phase: 3.8},
-	{fx: 0.81, fy: 0.28, rad: 1.10, alpha: 0.78, speedMul: 1.02, freq: 2.5, phase: 5.3},
-	{fx: 0.87, fy: 0.66, rad: 1.25, alpha: 0.86, speedMul: 1.14, freq: 1.9, phase: 1.9},
-	{fx: 0.93, fy: 0.44, rad: 0.90, alpha: 0.64, speedMul: 0.80, freq: 2.8, phase: 4.2},
-	{fx: 0.98, fy: 0.52, rad: 1.30, alpha: 0.88, speedMul: 1.36, freq: 2.2, phase: 2.6},
+// stardustField defines 18 harmoniously spaced, non-clumping celestial/firefly/data-stream points.
+// Earlier indices wake up first so higher thinking levels smoothly illuminate richer constellations.
+var stardustField = []stardustNode{
+	// Core sparse points (visible gently even at Low / Medium)
+	{fx: 0.14, fy: 0.48, rad: 1.35, alpha: 0.92, speedMul: 0.92, freq: 2.0, phase: 0.4, hero: true, lane: 1},
+	{fx: 0.26, fy: 0.34, rad: 1.20, alpha: 0.84, speedMul: 0.74, freq: 2.5, phase: 2.1, hero: false, lane: 0},
+	{fx: 0.42, fy: 0.64, rad: 1.40, alpha: 0.94, speedMul: 1.10, freq: 1.8, phase: 3.9, hero: true, lane: 2},
+	// Medium tier awakening
+	{fx: 0.08, fy: 0.62, rad: 1.05, alpha: 0.78, speedMul: 0.68, freq: 2.8, phase: 1.2, hero: false, lane: 2},
+	{fx: 0.56, fy: 0.38, rad: 1.25, alpha: 0.86, speedMul: 0.86, freq: 2.2, phase: 4.6, hero: false, lane: 0},
+	{fx: 0.72, fy: 0.56, rad: 1.15, alpha: 0.82, speedMul: 1.02, freq: 2.6, phase: 0.8, hero: false, lane: 1},
+	{fx: 0.84, fy: 0.34, rad: 1.35, alpha: 0.92, speedMul: 0.90, freq: 2.1, phase: 5.2, hero: true, lane: 0},
+	// High tier awakening
+	{fx: 0.27, fy: 0.44, rad: 1.45, alpha: 0.94, speedMul: 1.16, freq: 1.9, phase: 2.8, hero: true, lane: 1},
+	{fx: 0.62, fy: 0.70, rad: 1.25, alpha: 0.86, speedMul: 0.94, freq: 2.3, phase: 1.5, hero: false, lane: 2},
+	{fx: 0.91, fy: 0.36, rad: 1.05, alpha: 0.76, speedMul: 0.80, freq: 2.9, phase: 4.1, hero: false, lane: 0},
+	{fx: 0.14, fy: 0.68, rad: 0.90, alpha: 0.66, speedMul: 0.56, freq: 3.2, phase: 3.3, hero: false, lane: 2},
+	{fx: 0.49, fy: 0.56, rad: 1.35, alpha: 0.92, speedMul: 1.08, freq: 2.1, phase: 0.2, hero: true, lane: 1},
+	// XHigh / Max / Ultra full brilliance awakening
+	{fx: 0.76, fy: 0.28, rad: 1.10, alpha: 0.82, speedMul: 0.88, freq: 2.7, phase: 5.7, hero: false, lane: 0},
+	{fx: 0.05, fy: 0.56, rad: 0.85, alpha: 0.62, speedMul: 0.52, freq: 2.4, phase: 1.9, hero: false, lane: 1},
+	{fx: 0.39, fy: 0.40, rad: 0.95, alpha: 0.72, speedMul: 0.76, freq: 3.0, phase: 4.8, hero: false, lane: 0},
+	{fx: 0.67, fy: 0.56, rad: 1.45, alpha: 0.96, speedMul: 1.22, freq: 1.7, phase: 2.4, hero: true, lane: 1},
+	{fx: 0.86, fy: 0.48, rad: 1.00, alpha: 0.78, speedMul: 0.96, freq: 2.6, phase: 0.9, hero: false, lane: 1},
+	{fx: 0.23, fy: 0.26, rad: 0.88, alpha: 0.64, speedMul: 0.64, freq: 3.3, phase: 3.6, hero: false, lane: 0},
 }
 
 // effortSliderState retains continuous pointer-drag progress and smoothly
 // integrated particle travel distance per slider instance so dragging feels
-// fluid and switching Fast <-> Ultrafast accelerates smoothly without jumps.
+// fluid, switching Codex/Claude/AGY & thinking levels animates smoothly, and
+// idle periods settle cleanly to 0 FPS once kinetic bursts finish.
 type effortSliderState struct {
-	rawVal       float64
-	wasDragging  bool
-	initialized  bool
-	lastLevel    domain.EffortLevel
-	lastCount    int
-	particleDist float64
-	lastAnimAt   time.Time
-	speedRate    float64
+	rawVal         float64
+	wasDragging    bool
+	initialized    bool
+	lastLevel      domain.EffortLevel
+	lastSpeed      domain.ServiceTier
+	lastRuntime    string
+	lastCount      int
+	particleDist   float64
+	lastAnimAt     time.Time
+	kineticUntil   time.Time
+	speedRate      float64
+	switchAt       time.Time
+	switchDir      float32
+	switchFromFrac float32
 }
 
 // ultraHintState tracks the brief transient "Uses quota faster" notice shown in
-// the Effort Card's subtitle slot right after entering Ultra, before flipping
-// smoothly back to the active model switcher label.
+// the Thinking Level header right after entering Ultra.
 type ultraHintState struct {
 	initialized bool
 	wasUltra    bool
@@ -597,7 +564,7 @@ func (s *desktop) ultraHintStateFor(key string) *ultraHintState {
 	return st
 }
 
-func (s *desktop) effortSliderStateFor(key string, idx int, level domain.EffortLevel, count int) *effortSliderState {
+func (s *desktop) effortSliderStateFor(key string, idx int, level domain.EffortLevel, speed domain.ServiceTier, count int) *effortSliderState {
 	if s.effortSliders == nil {
 		s.effortSliders = make(map[string]*effortSliderState, 8)
 	}
@@ -607,6 +574,7 @@ func (s *desktop) effortSliderStateFor(key string, idx int, level domain.EffortL
 			rawVal:       float64(idx),
 			initialized:  true,
 			lastLevel:    level,
+			lastSpeed:    speed,
 			lastCount:    count,
 			particleDist: 0.14,
 		}
@@ -617,51 +585,92 @@ func (s *desktop) effortSliderStateFor(key string, idx int, level domain.EffortL
 
 func ultraAccentColor(dark bool) ui.Color {
 	if dark {
-		return ui.Hex("#A78BFA")
+		return ui.Hex("#F472B6")
 	}
-	return ui.Hex("#7C4DFF")
+	return ui.Hex("#BE185D")
 }
 
-func clampF32(v, lo, hi float32) float32 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
+// flowCapsuleStars defines deterministic celestial star coordinates inside the Flow Capsule.
+var flowCapsuleStars = [7]struct {
+	fx, fy float32
+	rad    float32
+	phase  float64
+	freq   float64
+}{
+	{0.12, 0.36, 1.35, 0.4, 2.2},
+	{0.24, 0.68, 1.05, 1.9, 2.8},
+	{0.38, 0.34, 1.45, 3.1, 2.0},
+	{0.53, 0.66, 1.15, 0.9, 2.6},
+	{0.67, 0.38, 1.40, 4.4, 2.3},
+	{0.80, 0.62, 1.10, 2.5, 2.9},
+	{0.91, 0.42, 1.30, 5.1, 2.1},
 }
 
-// tactileEffortSlider renders a compact Codex-Desktop style interactive pill slider with:
-//   - Continuous pixel-accurate pointer dragging with gentle magnetic detent pull
-//   - SwiftUI-style spring glide & settle + press lift + drag velocity stretch
-//   - Speed-driven streaming particles (Fast vs ~3.2x faster Ultrafast warp streaks)
-//   - GPU-cache-optimal 3-layer separation:
-//     1) sl.Draw: static track, fill, cosmic Oklab gradient & aura (ZERO AnimationFrame / stop churn)
-//     2) PassThrough particle child: pure-SDF pt.Fill particles at capped 60fps (0 gradient stops,
-//        0 shadows, 0 heap allocs -> 100% MyGo repaintParts partial-damage GPU fast path!)
-//     3) sl.DrawOver: crisp elevated pure-white thumb knob & rim layered cleanly above particles
-func (s *desktop) tactileEffortSlider(
+// flowCapsuleSlider renders the Nebula Glass v10/v11-light Flow Capsule (流光胶囊) slider
+// (Spec 3.3, 3.7, R-06, R-16, R-22, R-46, R-47, R-48):
+//   - Interaction backed by ui.SliderBase with integer Step(1) (R-46)
+//   - Appearance fully custom painted with Element.Draw (track, gradient fill, white inner highlight,
+//     white tick dots, default-effort indicator dot, white stretching thumb with Bouncy snap,
+//     and floating drag tooltip)
+//   - Looping shimmer & star particles run ONLY while dragging or in EffortUltra at <= 24 FPS,
+//     respecting Preferences().ReduceMotion (R-48); strictly 0 FPS when resting on non-Ultra levels!
+//   - When len(levels) == 0 (no-effort model), renders a full-width non-draggable "默认" capsule
+//     with dimmed (~10%) static sheen and zero star particles (R-22).
+func (s *desktop) flowCapsuleSlider(
 	c *ui.Context,
 	p palette,
 	key string,
+	runtimeID string,
 	levels []domain.EffortLevel,
 	current domain.EffortLevel,
-	speed domain.ServiceTier,
+	defaultEffort domain.EffortLevel,
+	readOnly bool,
 	disabled bool,
 	onChange func(domain.EffortLevel),
 ) {
-	if len(levels) < 2 {
+	spec := agentColors(runtimeID, p.Dark)
+	locked := readOnly || disabled
+
+	// No-effort model -> full-width non-draggable "默认" capsule (R-22).
+	if len(levels) == 0 {
+		ui.Column(c.Key(key+"-none")).FillWidth().Height(66).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+			pill := ui.Box(c.Key(key+"-default-pill")).FillWidth().Height(18).Radius(9).Center()
+			pill.Draw(func(pt *ui.Painter, r ui.Rect) {
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 90,
+					Oklab: true,
+					Stops: []ui.GradientStop{
+						{Color: spec.GradFrom, At: 0},
+						{Color: spec.GradTo, At: 1},
+					},
+				}, 9)
+				pt.Clip(r, 9, func() {
+					// Top crisp highlight rim (R-06)
+					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1.5}, ui.RGBA(255, 255, 255, 0.24), 0)
+					// Dimmed static ~10% shimmer sheen, zero stars, 0 FPS (R-22)
+					shX := r.X + r.W*0.28
+					pt.FillGradient(ui.Rect{X: shX, Y: r.Y, W: 54, H: r.H}, ui.LinearGradient{
+						Angle: 100,
+						Stops: []ui.GradientStop{
+							{Color: ui.RGBA(255, 255, 255, 0), At: 0},
+							{Color: ui.RGBA(255, 255, 255, 0.10), At: 0.5},
+							{Color: ui.RGBA(255, 255, 255, 0), At: 1},
+						},
+					}, 0)
+				})
+			})
+			pill.Children(func() {
+				ui.Text(c, s.tr("Effort default")).FontSize(10.5).FontWeight(620).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+			})
+		})
 		return
 	}
+
 	idx := effortIndex(levels, current)
 	activeLevel := levels[idx]
-	maxIdx := float64(len(levels) - 1)
-	hasUltraStop := levels[len(levels)-1] == domain.EffortUltra
-	normSpeed := domain.EffectiveServiceTier(speed, domain.TierStandard)
+	maxIdx := float64(max(1, len(levels)-1))
+	st := s.effortSliderStateFor(key, idx, activeLevel, domain.TierStandard, len(levels))
 
-	st := s.effortSliderStateFor(key, idx, activeLevel, len(levels))
-	// Sync external state changes (tick clicks, reset button, model switch) when not mid-drag.
 	if !st.wasDragging && (st.lastLevel != activeLevel || st.lastCount != len(levels)) {
 		st.rawVal = float64(idx)
 		st.lastLevel = activeLevel
@@ -674,11 +683,446 @@ func (s *desktop) tactileEffortSlider(
 	}
 
 	const (
-		boxH   float32 = 36
-		trackH float32 = 26
-		thumbD float32 = 28
-		padX   float32 = 15
+		sliderH   float32 = 44 // top 22px headroom (drag bubble + default dot) + 18px track + 4px bottom
+		trackTop  float32 = 22
+		trackH    float32 = 18
+		trackRad  float32 = 9
+		thumbBase float32 = 14
+		padX      float32 = 9
 	)
+
+	defIdx := -1
+	if defaultEffort != domain.EffortDefault {
+		for i, lvl := range levels {
+			if lvl == defaultEffort {
+				defIdx = i
+				break
+			}
+		}
+	}
+
+	ui.Column(c.Key(key+"-wrap")).FillWidth().Gap(0).Children(func() {
+		// Integer-step SliderBase (R-46)
+		sl := ui.SliderBase(c.Key(key), &st.rawVal, 0, maxIdx).Step(1).
+			FillWidth().Height(sliderH).PaddingX(padX).
+			Disabled(locked).Label(s.tr("Thinking level")).FocusRing(false)
+		if locked {
+			sl.Cursor(ui.CursorNotAllowed)
+		} else {
+			sl.Cursor(ui.CursorGrab)
+		}
+
+		btn, isHeld := sl.PressedButton()
+		dragging := !locked && isHeld && btn == 0
+		if dragging {
+			sl.Cursor(ui.CursorGrabbing)
+		}
+
+		if !locked && (dragging || sl.Changed() || st.wasDragging) {
+			snapped := int(math.Round(st.rawVal))
+			snapped = max(0, min(len(levels)-1, snapped))
+			if !dragging {
+				st.rawVal = float64(snapped)
+			}
+			if levels[snapped] != activeLevel {
+				activeLevel = levels[snapped]
+				idx = snapped
+				st.lastLevel = activeLevel
+				if onChange != nil {
+					onChange(activeLevel)
+				}
+			}
+		}
+		st.wasDragging = dragging
+
+		isUltra := activeLevel == domain.EffortUltra
+		targetFrac := float32(0)
+		if len(levels) > 1 {
+			targetFrac = clampF32(float32(idx)/float32(len(levels)-1), 0, 1)
+		} else {
+			targetFrac = 1
+		}
+
+		// Bouncy spring snap on release, tight follow while dragging (Section 3.7, R-47).
+		posAnim := ui.Bouncy
+		if dragging {
+			posAnim = ui.Animation{Spring: ui.SpringOptions{Duration: 90 * time.Millisecond, Bounce: 0.04, Precision: 0.001}}
+		}
+		animFrac := clampF32(sl.AnimateTo("flow-pos", targetFrac, posAnim), 0, 1)
+
+		stretchTarget := float32(0)
+		if dragging {
+			stretchTarget = 1
+		}
+		stretch := clampF32(sl.AnimateTo("flow-stretch", stretchTarget, ui.Bouncy), 0, 1.25)
+
+		ultraTarget := float32(0)
+		if isUltra {
+			ultraTarget = 1
+		}
+		ultraBlend := clampF32(sl.AnimateTo("flow-ultra", ultraTarget, ui.Animation{Duration: 240 * time.Millisecond, NonMotion: true}), 0, 1)
+
+		// Smoothly interpolate agent gradient colors across model switches.
+		gradFrom := sl.AnimateColor("flow-gf", spec.GradFrom, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
+		gradTo := sl.AnimateColor("flow-gt", spec.GradTo, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
+		accAnim := sl.AnimateColor("flow-acc", spec.Acc, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
+
+		sl.Draw(func(pt *ui.Painter, r ui.Rect) {
+			if r.W <= trackH+4 {
+				return
+			}
+			trackR := ui.Rect{X: r.X, Y: r.Y + trackTop, W: r.W, H: trackH}
+			cy := trackR.Y + trackRad
+			minX := trackR.X + trackRad
+			maxX := trackR.X + trackR.W - trackRad
+			span := max(float32(1), maxX-minX)
+			cx := clampF32(minX+span*animFrac, minX, maxX)
+
+			// 1. Default effort indicator dot (4px above track)
+			if defIdx >= 0 && len(levels) > 1 {
+				df := float32(defIdx) / float32(len(levels)-1)
+				dx := minX + span*df
+				dy := trackR.Y - 6
+				dotCol := accAnim
+				if locked {
+					dotCol = dotCol.Alpha(0.5)
+				}
+				pt.Shadow(ui.Rect{X: dx - 2, Y: dy - 2, W: 4, H: 4}, 2, 0, 0, 4, 0, dotCol.Alpha(0.7))
+				pt.Fill(ui.Rect{X: dx - 2, Y: dy - 2, W: 4, H: 4}, dotCol, 2)
+			}
+
+			// 2. Unfilled capsule track (Section 3.3 exact dark/light values)
+			trackBg := ui.RGBA(34, 26, 82, 0.06)
+			trackBd := ui.RGBA(34, 26, 82, 0.10)
+			if p.Dark {
+				trackBg = ui.RGBA(255, 255, 255, 0.08)
+				trackBd = ui.RGBA(255, 255, 255, 0.12)
+			}
+			pt.Fill(trackR, trackBg, trackRad)
+			pt.Stroke(trackR, trackBd, trackRad, 1)
+
+			// 3. Filled capsule gradient + outer glow + white specular highlight (R-06)
+			fillEnd := clampF32(cx+trackRad, trackR.X+trackH, trackR.X+trackR.W)
+			fillR := ui.Rect{X: trackR.X, Y: trackR.Y, W: max(trackH, fillEnd-trackR.X), H: trackH}
+
+			glowCol := accAnim.Alpha(0.50)
+			if ultraBlend > 0.3 {
+				glowCol = p.UltraGrad[1].Alpha(0.65)
+			}
+			if !locked {
+				blur := float32(10) + ultraBlend*5 + stretch*3
+				pt.Shadow(fillR, trackRad, 0, 0, blur, 0, glowCol)
+			}
+
+			// Blend normal 2-stop agent gradient with Ultra 3-stop purple->pink->gold gradient.
+			s0 := gradFrom.Mix(p.UltraGrad[0], ultraBlend)
+			s1 := gradFrom.Mix(gradTo, 0.5).Mix(p.UltraGrad[1], ultraBlend)
+			s2 := gradTo.Mix(p.UltraGrad[2], ultraBlend)
+			pt.FillGradient(fillR, ui.LinearGradient{
+				Angle: 90,
+				Oklab: true,
+				Stops: []ui.GradientStop{
+					{Color: s0, At: 0},
+					{Color: s1, At: 0.52},
+					{Color: s2, At: 1},
+				},
+			}, trackRad)
+
+			// 4. Inner specular highlight, shimmer sweep & star particles (R-06, R-48)
+			loopActive := !locked && !pt.Preferences().ReduceMotion && (dragging || isUltra)
+			var animPhase float64
+			if loopActive {
+				pt.AnimationFrameRate(24) // Strictly <= 24 FPS (R-48)
+				animPhase = float64(pt.Now().UnixMilli()%60000) / 1000.0
+			}
+
+			pt.Clip(fillR, trackRad, func() {
+				// Crisp white top specular highlight so Light theme never looks gray (R-06)
+				pt.Fill(ui.Rect{X: fillR.X, Y: fillR.Y, W: fillR.W, H: 1.5}, ui.RGBA(255, 255, 255, 0.36), 0)
+
+				// Diagonal shimmer band
+				shimmerW := float32(48)
+				var shX float32
+				if loopActive {
+					t := float32(math.Mod(animPhase*0.62, 1.35)) - 0.18
+					shX = fillR.X + (fillR.W+shimmerW)*t - shimmerW
+				} else {
+					shX = fillR.X + min(fillR.W*0.32, 34)
+				}
+				shAlpha := float32(0.32)
+				if loopActive {
+					shAlpha = 0.48
+				}
+				pt.FillGradient(ui.Rect{X: shX, Y: fillR.Y, W: shimmerW, H: fillR.H}, ui.LinearGradient{
+					Angle: 100,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(255, 255, 255, 0), At: 0},
+						{Color: ui.RGBA(255, 255, 255, shAlpha*0.65), At: 0.42},
+						{Color: ui.RGBA(255, 255, 255, shAlpha), At: 0.50},
+						{Color: ui.RGBA(255, 255, 255, shAlpha*0.65), At: 0.58},
+						{Color: ui.RGBA(255, 255, 255, 0), At: 1},
+					},
+				}, 0)
+
+				// Star particles ONLY while dragging or in Ultra tier (R-48)!
+				if loopActive {
+					for _, star := range flowCapsuleStars {
+						drift := float32(math.Mod(float64(star.fx)+animPhase*0.14, 1.0))
+						sx := fillR.X + 8 + max(float32(0), fillR.W-22)*drift
+						sy := fillR.Y + 3 + (fillR.H-6)*star.fy
+						twinkle := float32(0.45) + 0.55*float32(0.5+0.5*math.Sin(animPhase*star.freq+star.phase))
+						sr := star.rad * (0.75 + 0.35*twinkle)
+						pt.Fill(ui.Rect{X: sx - sr*1.7, Y: sy - sr*1.7, W: sr * 3.4, H: sr * 3.4}, ui.RGBA(255, 255, 255, 0.25*twinkle), sr*1.7)
+						pt.Fill(ui.Rect{X: sx - sr, Y: sy - sr, W: sr * 2, H: sr * 2}, ui.RGBA(255, 255, 255, 0.92*twinkle), sr)
+					}
+				}
+			})
+
+			// 5. White tick dots on filled stops; muted tick dots on unfilled stops
+			unfilledDot := ui.RGBA(34, 26, 82, 0.18)
+			if p.Dark {
+				unfilledDot = ui.RGBA(255, 255, 255, 0.24)
+			}
+			for i := range levels {
+				var tx float32
+				if len(levels) > 1 {
+					tx = minX + span*(float32(i)/float32(len(levels)-1))
+				} else {
+					tx = maxX
+				}
+				if absF32(tx-cx) < 8 {
+					continue
+				}
+				dc := unfilledDot
+				if tx < cx {
+					dc = ui.RGBA(255, 255, 255, 0.88)
+				}
+				pt.Fill(ui.Rect{X: tx - 1.5, Y: cy - 1.5, W: 3, H: 3}, dc, 1.5)
+			}
+		})
+
+		// 6. White stretching pill thumb + floating drag tooltip above thumb
+		sl.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			if r.W <= trackH+4 {
+				return
+			}
+			trackR := ui.Rect{X: r.X, Y: r.Y + trackTop, W: r.W, H: trackH}
+			cy := trackR.Y + trackRad
+			minX := trackR.X + trackRad
+			maxX := trackR.X + trackR.W - trackRad
+			span := max(float32(1), maxX-minX)
+			cx := clampF32(minX+span*animFrac, minX, maxX)
+
+			// Thumb stretches horizontally during drag & bounces back on release (R-16, Section 3.7).
+			wKnob := thumbBase + stretch*5.5
+			hKnob := thumbBase - stretch*1.0
+			thumbR := ui.Rect{X: cx - wKnob/2, Y: cy - hKnob/2, W: wKnob, H: hKnob}
+			thumbRad := min(wKnob, hKnob) / 2
+
+			ringCol := accAnim
+			if ultraBlend > 0.3 {
+				ringCol = p.UltraGrad[1]
+			}
+			pt.Shadow(thumbR, thumbRad, 0, 1, 8, 0, ringCol.Alpha(0.75))
+			pt.Stroke(ui.Rect{X: thumbR.X - 1, Y: thumbR.Y - 1, W: thumbR.W + 2, H: thumbR.H + 2}, ringCol.Alpha(0.45), thumbRad+1, 2)
+			pt.Fill(thumbR, ui.Hex("#FFFFFF"), thumbRad)
+
+			// Floating drag tooltip pill right above thumb (Section 3.3, R-16)
+			if dragging {
+				lbl := s.effortLabel(activeLevel)
+				tw, _ := pt.MeasureText(120, ui.Span{Text: lbl, Size: 10.5, Weight: 650})
+				bw := max(float32(34), tw+14)
+				bh := float32(18)
+				bx := clampF32(cx-bw/2, trackR.X, trackR.X+trackR.W-bw)
+				by := trackR.Y - bh - 4
+				bR := ui.Rect{X: bx, Y: by, W: bw, H: bh}
+				pillFill := spec.Acc2
+				if isUltra {
+					pillFill = p.Accent2Fill
+				}
+				pt.Shadow(bR, 6, 0, 4, 10, 0, p.Shadow.Alpha(0.55))
+				pt.Fill(bR, pillFill, 6)
+				pt.Text(bx+(bw-tw)/2, by+3, lbl, 10.5, ui.Hex("#FFFFFF"))
+			}
+		})
+
+		// 7. Clickable effort labels aligned cleanly beneath the track
+		ui.Row(c).FillWidth().Height(20).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			for _, lvl := range levels {
+				step := lvl
+				isCur := step == activeLevel
+				stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(s.effortLabel(step)).
+					Height(18).Padding(0, 3).Radius(4).Center().Disabled(locked).Transition(p.Transition)
+				if !locked {
+					stepBtn.Cursor(ui.CursorPointer)
+					if !isCur && stepBtn.Hovered() {
+						stepBtn.Background(p.SurfaceHover)
+					}
+				}
+				fg := p.TextSubtle
+				fw := 460
+				if isCur {
+					fw = 650
+					if step == domain.EffortUltra {
+						fg = p.Accent2
+					} else {
+						fg = p.Text
+					}
+				} else if !locked && stepBtn.Hovered() {
+					fg = p.Text
+				}
+				stepBtn.Children(func() {
+					ui.Text(c, s.effortLabel(step)).FontSize(10).FontWeight(fw).TextColor(fg).SingleLine()
+				}).OnClick(func() {
+					if !locked && onChange != nil && step != activeLevel {
+						onChange(step)
+					}
+				})
+			}
+		})
+	})
+}
+
+func clampF32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// tactileEffortSlider renders a refined Light/Dark-harmonious interactive pill slider with:
+//   - Continuous pixel-accurate pointer dragging with gentle magnetic detent pull
+//   - Spring glide & settle + press lift + subtle drag velocity stretch
+//   - Harmonious Light & Dark track/fill palettes (never a harsh black bar on white!)
+//   - Kinetic particle bursts on speed/Ultra transitions and while hovering/dragging,
+//     settling smoothly back to 0 FPS when resting untouched.
+var (
+	sliderIconOpenAI *ui.SVG
+	sliderIconClaude *ui.SVG
+	sliderIconGemini *ui.SVG
+	sliderIconAGY    *ui.SVG
+)
+
+func sliderVendorSVGs() (openaiSVG, claudeSVG, geminiSVG, agySVG *ui.SVG) {
+	if sliderIconOpenAI == nil {
+		sliderIconOpenAI = aiBrandSVG("openai", false)
+		sliderIconClaude = aiBrandSVG("claude", false)
+		sliderIconGemini = aiBrandSVG("gemini", false)
+		sliderIconAGY = aiBrandSVG("agy", false)
+	}
+	return sliderIconOpenAI, sliderIconClaude, sliderIconGemini, sliderIconAGY
+}
+
+func (s *desktop) tactileEffortSlider(
+	c *ui.Context,
+	p palette,
+	key string,
+	levels []domain.EffortLevel,
+	current domain.EffortLevel,
+	speed domain.ServiceTier,
+	disabled bool,
+	onChange func(domain.EffortLevel),
+) {
+	s.tactileEffortSliderStyled(c, p, key, "agy", levels, current, speed, p.Accent, p.Accent.Mix(ui.Hex("#38BDF8"), 0.45), false, disabled, onChange)
+}
+
+func (s *desktop) tactileEffortSliderStyled(
+	c *ui.Context,
+	p palette,
+	key string,
+	runtimeStyle string,
+	levels []domain.EffortLevel,
+	current domain.EffortLevel,
+	speed domain.ServiceTier,
+	brandAccent ui.Color,
+	brandSecondary ui.Color,
+	compact bool,
+	disabled bool,
+	onChange func(domain.EffortLevel),
+) {
+	if len(levels) < 2 {
+		return
+	}
+	if brandAccent.A == 0 {
+		brandAccent = p.Accent
+	}
+	if brandSecondary.A == 0 {
+		brandSecondary = brandAccent
+	}
+	normRT := strings.ToLower(strings.TrimSpace(runtimeStyle))
+	if normRT != "codex" && normRT != "claude" && normRT != "agy" {
+		normRT = "agy"
+	}
+	idx := effortIndex(levels, current)
+	activeLevel := levels[idx]
+	maxIdx := float64(len(levels) - 1)
+	hasUltraStop := levels[len(levels)-1] == domain.EffortUltra
+	normSpeed := domain.EffectiveServiceTier(speed, domain.TierStandard)
+	nowFrame := c.Now()
+
+	st := s.effortSliderStateFor(key, idx, activeLevel, normSpeed, len(levels))
+	triggerSwitchBurst := func(prevIdx, nextIdx int) {
+		if prevIdx == nextIdx {
+			return
+		}
+		st.switchAt = nowFrame
+		if nextIdx > prevIdx {
+			st.switchDir = 1
+		} else {
+			st.switchDir = -1
+		}
+		if maxIdx > 0 {
+			st.switchFromFrac = clampF32(float32(prevIdx)/float32(maxIdx), 0, 1)
+		}
+		st.kineticUntil = nowFrame.Add(1800 * time.Millisecond)
+	}
+	// Trigger a snappy 640ms kinetic showcase immediately when switching Codex <-> Claude <-> AGY tab/model!
+	if st.lastRuntime == "" {
+		st.lastRuntime = normRT
+	} else if st.lastRuntime != normRT {
+		st.lastRuntime = normRT
+		st.switchAt = nowFrame
+		st.switchDir = 1
+		st.kineticUntil = nowFrame.Add(640 * time.Millisecond)
+	}
+	// Trigger kinetic showcase on speed tier switch, then settle cleanly back to 0 FPS when untouched.
+	if st.lastSpeed != normSpeed {
+		st.lastSpeed = normSpeed
+		if normSpeed == domain.TierFast || normSpeed == domain.TierUltrafast {
+			st.kineticUntil = nowFrame.Add(1800 * time.Millisecond)
+		}
+	}
+	// Sync external state changes (step label clicks, reset button, model switch) when not mid-drag.
+	if !st.wasDragging && (st.lastLevel != activeLevel || st.lastCount != len(levels)) {
+		prevIdx := effortIndex(levels, st.lastLevel)
+		if st.lastCount == len(levels) && st.lastLevel != activeLevel {
+			triggerSwitchBurst(prevIdx, idx)
+		} else if activeLevel == domain.EffortUltra && st.lastLevel != domain.EffortUltra {
+			st.kineticUntil = nowFrame.Add(1800 * time.Millisecond)
+		}
+		st.rawVal = float64(idx)
+		st.lastLevel = activeLevel
+		st.lastCount = len(levels)
+	}
+	if st.rawVal < 0 {
+		st.rawVal = 0
+	} else if st.rawVal > maxIdx {
+		st.rawVal = maxIdx
+	}
+
+	boxH := float32(28)
+	trackH := float32(20)
+	thumbD := float32(16)
+	padX := float32(10)
+	if compact {
+		boxH = 26
+		trackH = 18
+		thumbD = 14
+		padX = 9
+	}
 
 	// Continuous SliderBase (no Step(1)!) so dragging follows the pointer smoothly every frame.
 	sl := ui.SliderBase(c.Key(key), &st.rawVal, 0, maxIdx).
@@ -710,6 +1154,7 @@ func (s *desktop) tactileEffortSlider(
 			stepTo = len(levels) - 1
 		}
 		if stepTo >= 0 && stepTo != idx {
+			triggerSwitchBurst(idx, stepTo)
 			st.rawVal = float64(stepTo)
 			st.lastLevel = levels[stepTo]
 			activeLevel = levels[stepTo]
@@ -725,6 +1170,7 @@ func (s *desktop) tactileEffortSlider(
 		previewIdx := int(math.Round(st.rawVal))
 		previewIdx = max(0, min(len(levels)-1, previewIdx))
 		if levels[previewIdx] != activeLevel {
+			triggerSwitchBurst(idx, previewIdx)
 			activeLevel = levels[previewIdx]
 			idx = previewIdx
 			st.lastLevel = activeLevel
@@ -737,6 +1183,7 @@ func (s *desktop) tactileEffortSlider(
 		snapped = max(0, min(len(levels)-1, snapped))
 		st.rawVal = float64(snapped)
 		if levels[snapped] != activeLevel {
+			triggerSwitchBurst(idx, snapped)
 			activeLevel = levels[snapped]
 			idx = snapped
 			st.lastLevel = activeLevel
@@ -749,6 +1196,7 @@ func (s *desktop) tactileEffortSlider(
 		snapped = max(0, min(len(levels)-1, snapped))
 		st.rawVal = float64(snapped)
 		if levels[snapped] != activeLevel {
+			triggerSwitchBurst(idx, snapped)
 			activeLevel = levels[snapped]
 			idx = snapped
 			st.lastLevel = activeLevel
@@ -775,12 +1223,13 @@ func (s *desktop) tactileEffortSlider(
 	if dragging {
 		posSpring = ui.SpringOptions{Stiffness: 920, Damping: 46, Precision: 0.0005}
 	} else {
-		posSpring = ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0.24, Precision: 0.0005}
+		posSpring = ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.20, Precision: 0.0005}
 	}
-	animFrac := clampF32(sl.Spring("pos", targetFrac, posSpring), -0.02, 1.02)
+	animFrac := clampF32(sl.Spring("pos", targetFrac, posSpring), 0, 1)
 
+	hovered := !disabled && sl.Hovered()
 	hoverTarget := float32(0)
-	if !disabled && (sl.Hovered() || dragging) {
+	if hovered || dragging {
 		hoverTarget = 1
 	}
 	pressTarget := float32(0)
@@ -788,16 +1237,16 @@ func (s *desktop) tactileEffortSlider(
 		pressTarget = 1
 	}
 	hoverAmt := clampF32(sl.Spring("hover", hoverTarget, ui.SpringOptions{Duration: 180 * time.Millisecond, Bounce: 0}), 0, 1)
-	pressAmt := clampF32(sl.Spring("press", pressTarget, ui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.25}), 0, 1.25)
+	pressAmt := clampF32(sl.Spring("press", pressTarget, ui.SpringOptions{Duration: 190 * time.Millisecond, Bounce: 0.20}), 0, 1.2)
 
 	vx, _ := sl.DragVelocity()
 	stretchTarget := float32(0)
 	if dragging {
-		stretchTarget = clampF32(float32(math.Abs(float64(vx)))/2200.0, 0, 0.13)
+		stretchTarget = clampF32(float32(math.Abs(float64(vx)))/2400.0, 0, 0.14)
 	}
-	stretchAmt := clampF32(sl.Spring("stretch", stretchTarget, ui.SpringOptions{Duration: 140 * time.Millisecond, Bounce: 0}), 0, 0.15)
+	stretchAmt := clampF32(sl.Spring("stretch", stretchTarget, ui.SpringOptions{Duration: 140 * time.Millisecond, Bounce: 0}), 0, 0.14)
 
-	// Continuous cosmic Ultra morph
+	// Continuous Ultra cosmic-indigo morph
 	ultraTarget := float32(0)
 	if hasUltraStop {
 		if dragging {
@@ -807,7 +1256,7 @@ func (s *desktop) tactileEffortSlider(
 			ultraTarget = 1
 		}
 	}
-	ultraBlend := clampF32(sl.Spring("ultra", ultraTarget, ui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
+	ultraBlend := clampF32(sl.Spring("ultra", ultraTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
 
 	// Smooth speed tier blends (Standard -> Fast -> Ultrafast)
 	fastTarget := float32(0)
@@ -818,336 +1267,447 @@ func (s *desktop) tactileEffortSlider(
 		fastTarget = 1
 		hyperTarget = 1
 	}
-	fastBlend := clampF32(sl.Spring("fast", fastTarget, ui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
-	hyperBlend := clampF32(sl.Spring("hyper", hyperTarget, ui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
+	fastBlend := clampF32(sl.Spring("fast", fastTarget, ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
+	hyperBlend := clampF32(sl.Spring("hyper", hyperTarget, ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
 
+	// Smooth cross-fade weights between the 3 agent cosmic worlds (Codex Emerald Stream | Claude Golden Fireflies | AGY Sapphire-Violet Starlight)
+	codexTarget, claudeTarget, agyTarget := float32(0), float32(0), float32(0)
+	switch normRT {
+	case "codex":
+		codexTarget = 1
+	case "claude":
+		claudeTarget = 1
+	default:
+		agyTarget = 1
+	}
+	codexW := clampF32(sl.Spring("rt-codex", codexTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
+	claudeW := clampF32(sl.Spring("rt-claude", claudeTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
+	agyW := clampF32(sl.Spring("rt-agy", agyTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
+
+	// Geometry: Tall pure-flat capsule (18px compact / 20px regular) with concentric inset flat thumb (14px / 16px).
 	geometry := func(r ui.Rect) (cy, trackRad, minX, maxX, span, cx float32, trackR, fillR ui.Rect, ok bool) {
-		if r.W <= thumbD+4 {
+		if r.W <= trackH+6 {
 			return
 		}
 		cy = r.Y + r.H/2
-		trackR = ui.Rect{X: r.X + 2, Y: cy - trackH/2, W: r.W - 4, H: trackH}
+		trackR = ui.Rect{X: r.X + 1, Y: cy - trackH/2, W: r.W - 2, H: trackH}
 		trackRad = trackH / 2
 		minX = trackR.X + trackRad
 		maxX = trackR.X + trackR.W - trackRad
 		span = max(float32(1), maxX-minX)
-		cx = clampF32(minX+span*animFrac, minX-2, maxX+2)
+		cx = clampF32(minX+span*animFrac, minX, maxX)
 		fillEnd := clampF32(cx+trackRad, trackR.X+trackH, trackR.X+trackR.W)
 		fillR = ui.Rect{X: trackR.X, Y: trackR.Y, W: max(trackH, fillEnd-trackR.X), H: trackH}
 		ok = true
 		return
 	}
 
-	// LAYER 1 (Static/Cached in scene): Track recess, solid ink fill, stop dots, and cosmic gradient.
-	// Never calls AnimationFrame so Oklab gradient stops and outer shadows never churn the GPU cache.
+	// Deep, pure-flat per-agent night-sky palette that visibly deepens & enriches from 低 -> 极高 -> Ultra!
+	intelFrac := clampF32(animFrac, 0, 1)
+	activeDeepColors := func() (startCol, midCol, endCol, coreCol ui.Color) {
+		// Curated deep pure-flat 3-stop spectrum per agent:
+		// Codex:  Deep Obsidian Forest-Emerald
+		// Claude: Deep Velvet Espresso-Amber
+		// AGY:    Deep Midnight Sapphire-Violet Cosmos
+		codexS, codexM, codexE := ui.Hex("#021F1A"), ui.Hex("#065F46"), ui.Hex("#0F766E")
+		claudeS, claudeM, claudeE := ui.Hex("#260E07"), ui.Hex("#7C2D12"), ui.Hex("#B45309")
+		agyS, agyM, agyE := ui.Hex("#080E2B"), ui.Hex("#1E1B5E"), ui.Hex("#4338CA")
+		if p.Dark {
+			codexS, codexM, codexE = ui.Hex("#04241E"), ui.Hex("#065F46"), ui.Hex("#10B981")
+			claudeS, claudeM, claudeE = ui.Hex("#2B1109"), ui.Hex("#8A3416"), ui.Hex("#D97706")
+			agyS, agyM, agyE = ui.Hex("#0B1130"), ui.Hex("#262270"), ui.Hex("#4F46E5")
+		}
+
+		// Smoothly blend the 3 agent palettes via spring weights
+		wSum := max(float32(0.001), codexW+claudeW+agyW)
+		mix3 := func(c1, c2, c3 ui.Color) ui.Color {
+			c12 := c1.Mix(c2, claudeW/max(float32(0.001), codexW+claudeW))
+			return c12.Mix(c3, agyW/wSum)
+		}
+		rtStart := mix3(codexS, claudeS, agyS)
+		rtMid := mix3(codexM, claudeM, agyM)
+		rtEnd := mix3(codexE, claudeE, agyE)
+
+		// Low starts calm deep slate-tinted; rising intelligence deepens & charges the full sky!
+		lowBase := ui.Hex("#2D3548").Mix(rtMid, 0.35)
+		if p.Dark {
+			lowBase = ui.Hex("#32394D").Mix(rtMid, 0.35)
+		}
+		charge := clampF32(0.22+intelFrac*0.78, 0, 1)
+		startCol = lowBase.Mix(rtStart, charge)
+		midCol = lowBase.Mix(rtMid, charge)
+		endCol = lowBase.Mix(rtEnd, clampF32(0.40+intelFrac*0.60, 0, 1))
+
+		// Fast / Ultrafast cyber-emerald-cyan boost (primarily Codex)
+		if fastBlend > 0.005 {
+			fS, fM, fE := ui.Hex("#04262E"), ui.Hex("#0E5A7A"), ui.Hex("#06B6D4")
+			hS, hM, hE := ui.Hex("#021E26"), ui.Hex("#0D6E6E"), ui.Hex("#2DD4BF")
+			startCol = startCol.Mix(fS.Mix(hS, hyperBlend), fastBlend*0.85)
+			midCol = midCol.Mix(fM.Mix(hM, hyperBlend), fastBlend*0.85)
+			endCol = endCol.Mix(fE.Mix(hE, hyperBlend), fastBlend*0.85)
+		}
+
+		// Ultra grand deep-space obsidian-violet cosmos
+		if ultraBlend > 0.005 {
+			uS, uM, uE := ui.Hex("#070B1E"), ui.Hex("#2E1065"), ui.Hex("#5B21B6")
+			startCol = startCol.Mix(uS, ultraBlend)
+			midCol = midCol.Mix(uM, ultraBlend)
+			endCol = endCol.Mix(uE, ultraBlend)
+		}
+		coreCol = midCol.Mix(endCol, 0.45)
+		return
+	}
+
+	// LAYER 1 (Pure-flat deep night-sky capsule, zero 3D shadow, zero glossy reflection, crisp unfilled stops).
 	sl.Draw(func(pt *ui.Painter, r ui.Rect) {
 		cy, trackRad, minX, _, span, cx, trackR, fillR, ok := geometry(r)
 		if !ok {
 			return
 		}
 
-		// Subtle static ambient cosmic aura on Ultra
-		if ultraBlend > 0.01 {
-			auraAlpha := float32(0.34) * ultraBlend
-			if p.Dark {
-				auraAlpha = float32(0.46) * ultraBlend
-			}
-			pt.Shadow(trackR, trackRad, 0, 2, 13*ultraBlend, 1.0*ultraBlend, ui.RGBA(124, 77, 255, auraAlpha))
-		}
-
-		// Base recessed pill track
-		trackBg := ui.Hex("#EAEAEF")
+		// Clean flat neutral unfilled track (ZERO drop shadow, ZERO 3D bevel)
+		trackBg := ui.Hex("#D5DCE8")
 		if p.Dark {
-			trackBg = ui.Hex("#252730")
+			trackBg = ui.Hex("#1B1F2E")
 		}
 		pt.Fill(trackR, trackBg, trackRad)
 
+		startCol, midCol, endCol, _ := activeDeepColors()
 		pt.Clip(trackR, trackRad, func() {
-			// Normal solid ink fill
-			inkAlpha := clampF32(1.0-ultraBlend*0.92, 0, 1)
-			if inkAlpha > 0.01 {
-				fillCol := ui.Hex("#0B0B0F")
-				if p.Dark {
-					// In dark mode, standard uses crisp bright ink; Fast/Ultrafast morphs to deep
-					// obsidian-indigo so luminous streaming particles shine with high contrast.
-					fillCol = ui.Hex("#ECECF2").Mix(ui.Hex("#14192C"), fastBlend)
-				}
-				pt.Fill(fillR, fillCol.Alpha(inkAlpha), trackRad)
-				if p.Dark && fastBlend > 0.05 {
-					pt.Stroke(fillR, ui.RGBA(130, 155, 240, 0.34*fastBlend*inkAlpha), trackRad, 1)
-				}
+			targetFillR := fillR
+			if ultraBlend > 0.5 {
+				targetFillR = trackR
 			}
-
-			// Discrete stop dots:
-			// - Unfilled dots (right of thumb) stay crisp during Fast/Ultrafast (like Codex Desktop)
-			// - Filled dots (left of thumb) fade cleanly as speed particles light up the filled bar
-			unfilledLayerAlpha := clampF32(1.0-ultraBlend*1.35, 0, 1)
-			filledLayerAlpha := unfilledLayerAlpha * clampF32(1.0-fastBlend*1.15, 0, 1)
-			if unfilledLayerAlpha > 0.01 {
-				filledDot := ui.Hex("#666670")
-				unfilledDot := ui.Hex("#B8B8C4")
-				if p.Dark {
-					filledDot = ui.Hex("#888894")
-					unfilledDot = ui.Hex("#545664")
-				}
-				for i := range levels {
-					tx := minX + span*(float32(i)/float32(len(levels)-1))
-					dist := float32(math.Abs(float64(tx - cx)))
-					if dist < thumbD/2-2 {
-						continue
-					}
-					isLeft := tx < cx
-					dotAlpha := unfilledLayerAlpha
-					dc := unfilledDot
-					if isLeft {
-						dotAlpha = filledLayerAlpha
-						dc = filledDot
-					}
-					if dotAlpha <= 0.01 {
-						continue
-					}
-					prox := clampF32(1.0-(dist-(thumbD/2-2))/24.0, 0, 1)
-					dotR := float32(1.9) + 0.45*prox
-					if prox > 0.05 && dragging {
-						dc = dc.Mix(ui.Hex("#FFFFFF"), 0.25*prox)
-					}
-					pt.Fill(ui.Rect{X: tx - dotR, Y: cy - dotR, W: dotR * 2, H: dotR * 2}, dc.Alpha(dotAlpha), dotR)
-				}
+			fillGrad := ui.LinearGradient{
+				Angle: 90,
+				Oklab: true,
+				Stops: []ui.GradientStop{
+					{Color: startCol, At: 0.00},
+					{Color: midCol, At: 0.52},
+					{Color: endCol, At: 1.00},
+				},
 			}
-
-			// Static 5-stop Oklab cosmic Ultra gradient (cached cleanly in Layer 1)
-			if ultraBlend > 0.005 {
-				cosmic := ui.LinearGradient{
+			if ultraBlend > 0.01 && ultraBlend < 0.99 {
+				pt.FillGradient(fillR, fillGrad, trackRad)
+				pt.FillGradient(trackR, ui.LinearGradient{
 					Angle: 90,
 					Oklab: true,
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#0A36A6").Alpha(ultraBlend), At: 0.00},
-						{Color: ui.Hex("#3646E8").Alpha(ultraBlend), At: 0.28},
-						{Color: ui.Hex("#8B46F8").Alpha(ultraBlend), At: 0.58},
-						{Color: ui.Hex("#7856F9").Alpha(ultraBlend), At: 0.82},
-						{Color: ui.Hex("#A17EFC").Alpha(ultraBlend), At: 1.00},
+						{Color: ui.Hex("#070B1E").Alpha(ultraBlend), At: 0.00},
+						{Color: ui.Hex("#2E1065").Alpha(ultraBlend), At: 0.50},
+						{Color: ui.Hex("#5B21B6").Alpha(ultraBlend), At: 1.00},
 					},
+				}, trackRad)
+			} else {
+				pt.FillGradient(targetFillR, fillGrad, trackRad)
+			}
+
+			// Minimal crisp unfilled stop dots ahead of the thumb
+			unfilledDot := ui.Hex("#8A94A8")
+			if p.Dark {
+				unfilledDot = ui.Hex("#4E566E")
+			}
+			for i := range levels {
+				tx := minX + span*(float32(i)/float32(len(levels)-1))
+				if tx <= cx+trackRad+2 || ultraBlend > 0.5 {
+					continue
 				}
-				pt.FillGradient(trackR, cosmic, trackRad)
+				dotR := float32(1.7)
+				pt.Fill(ui.Rect{X: tx - dotR, Y: cy - dotR, W: dotR * 2, H: dotR * 2}, unfilledDot, dotR)
 			}
 		})
 	})
 
-	// LAYER 2 (GPU-cache-friendly animated particle pass):
-	// Mounted ONLY when Fast, Ultrafast, or Ultra is active. Uses ONLY pure-SDF pt.Fill
-	// primitives (zero gradient stops, zero shadows, zero heap allocations) at capped 60fps
-	// so MyGo stays in its repaintParts() Metal partial-damage fast path indefinitely.
-	if ultraBlend > 0.005 || fastBlend > 0.005 {
-		sl.Children(func() {
-			ui.Box(c.Key(key+"-particles")).Absolute().Fill().PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
-				_, trackRad, _, _, _, cx, trackR, fillR, ok := geometry(r)
-				if !ok {
-					return
-				}
+	// LAYER 2 (Vendor-Fused Pure-Flat Deep Stardust / Firefly / Code-Stream Track):
+	// Fuses each Coding Agent vendor's unmistakable brand DNA cleanly into the 18px flat deep capsule:
+	//   - Codex (OpenAI):      Left `>_` terminal prompt + 3-lane emerald-mint code data streams & block cursor tips
+	//   - Claude (Anthropic):  Left warm Claude sunburst watermark + drifting warm golden fireflies & miniature ✳ bursts
+	//   - AGY (Antigravity):   Left levitating Antigravity `A` arch + deep sapphire-violet starfield & real Gemini ✦ sparkles
+	//                          with whisper-soft Google 4-tone celestial halos
+	// Animates continuously at 60 FPS whenever visible (respecting ReduceMotion); closes cleanly to 0 FPS once popover dismisses.
+	iqDensity := clampF32(sl.Spring("iq-density", max(intelFrac, ultraBlend), ui.SpringOptions{
+		Duration:  340 * time.Millisecond,
+		Bounce:    0.06,
+		Precision: 0.004,
+	}), 0, 1)
+	openaiSVG, claudeSVG, geminiSVG, agySVG := sliderVendorSVGs()
 
-				// Smoothly integrate particle travel distance so switching Fast <-> Ultrafast
-				// accelerates/decelerates cleanly with zero teleportation.
-				targetRate := 0.032 // serene Ultra drift on Standard
-				switch normSpeed {
-				case domain.TierFast:
-					targetRate = 0.24 // crisp 1.5x streaming cruise
-				case domain.TierUltrafast:
-					targetRate = 0.78 // ~3.25x faster hyper-velocity warp stream
-				}
+	sl.Children(func() {
+		ui.Box(c.Key(key+"-intel-fx")).Absolute().Fill().PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
+			cy, trackRad, _, _, _, cx, trackR, fillR, ok := geometry(r)
+			if !ok {
+				return
+			}
+			nowDraw := pt.Now()
+			kineticActive := !disabled && !pt.Preferences().ReduceMotion
 
-				var phase float64
-				if pt.Preferences().ReduceMotion {
-					phase = 1.2
+			// Flow velocity scales gently by agent character + intelligence level + Codex speed tier
+			baseRate := 0.026*float64(agyW) + 0.020*float64(claudeW) + 0.052*float64(codexW)
+			targetRate := baseRate + 0.032*float64(iqDensity) + 0.028*float64(ultraBlend)
+			switch normSpeed {
+			case domain.TierFast:
+				targetRate = 0.24
+			case domain.TierUltrafast:
+				targetRate = 0.78
+			}
+
+			var phase float64
+			if !kineticActive {
+				// Respect ReduceMotion / disabled with a crisp static composition (0 FPS)
+				phase = 1.35 + float64(iqDensity)*1.8
+				st.speedRate = targetRate
+				st.lastAnimAt = time.Time{}
+			} else {
+				now := nowDraw
+				if st.lastAnimAt.IsZero() {
+					st.lastAnimAt = now
 					st.speedRate = targetRate
 				} else {
-					now := pt.Now()
-					if st.lastAnimAt.IsZero() {
-						st.lastAnimAt = now
-						st.speedRate = targetRate
-					} else {
-						dt := now.Sub(st.lastAnimAt).Seconds()
-						st.lastAnimAt = now
-						if dt < 0 {
-							dt = 0
-						} else if dt > 0.05 {
-							dt = 0.05
-						}
-						ease := min(1.0, dt*7.5)
-						st.speedRate += (targetRate - st.speedRate) * ease
-						st.particleDist = math.Mod(st.particleDist+dt*st.speedRate, 1000.0)
+					dt := now.Sub(st.lastAnimAt).Seconds()
+					st.lastAnimAt = now
+					if dt < 0 {
+						dt = 0
+					} else if dt > 0.05 {
+						dt = 0.05
 					}
-					phase = float64(now.UnixMilli()%3600000) / 1000.0
-					pt.AnimationFrameRate(60)
+					ease := min(1.0, dt*7.5)
+					st.speedRate += (targetRate - st.speedRate) * ease
+					st.particleDist = math.Mod(st.particleDist+dt*st.speedRate, 1000.0)
 				}
-				dist := st.particleDist
+				phase = float64(now.UnixMilli()%3600000) / 1000.0
+				pt.AnimationFrameRate(60)
+			}
+			dist := st.particleDist
 
-				// 2A. Fast / Ultrafast streaming luminous particles flowing right-to-left out from the thumb
-				speedAlpha := fastBlend * clampF32(1.0-ultraBlend*0.95, 0, 1)
-				if speedAlpha > 0.01 && fillR.W > trackH+2 {
-					rightEdge := cx - 2
-					pt.Clip(fillR, trackRad, func() {
-						for _, sp := range speedParticleField {
-							px := math.Mod(float64(sp.fx)-dist*sp.speedMul, 1.0)
-							if px < 0 {
-								px += 1.0
-							}
-							sx := trackR.X + trackR.W*float32(px)
-							if sx < fillR.X-10 || sx > rightEdge+8 {
-								continue
-							}
-							// Smooth emergence from behind the thumb and soft fade at left cap
-							leftFade := clampF32((sx-fillR.X)/12.0, 0, 1)
-							rightFade := clampF32((rightEdge-sx)/10.0, 0, 1)
-							edgeFade := min(leftFade, rightFade)
-							if edgeFade <= 0.01 {
-								continue
-							}
-							// Subtle vertical bob on Fast; tightens into pure velocity streams on Ultrafast
-							bobAmp := float32(0.035) * (1.0 - 0.72*hyperBlend)
-							fy := clampF32(sp.fy+float32(math.Sin(phase*sp.freq+sp.phase))*bobAmp, 0.18, 0.82)
-							sy := trackR.Y + trackR.H*fy
-							twinkle := float32(0.76) + float32(0.24)*float32(math.Sin(phase*sp.freq+sp.phase))
-							alpha := sp.alpha * twinkle * edgeFade * speedAlpha
-							sr := sp.rad * (0.90 + 0.16*twinkle)
+			clipR := fillR
+			rightEdge := cx - thumbD/2 - 2
+			if ultraBlend > 0.5 {
+				clipR = trackR
+				rightEdge = trackR.X + trackR.W - 2
+			}
+			if clipR.W <= trackH+2 {
+				return
+			}
 
-							if hyperBlend > 0.02 {
-								// Ultrafast warp-streak tail trailing rightward behind leftward-moving particles
-								trailLen := (2.6 + sr*4.4) * hyperBlend * float32(0.75+0.35*sp.speedMul)
-								haloH := sr * 2.5
-								haloW := trailLen + haloH
-								pt.Fill(
-									ui.Rect{X: sx - haloH*0.5, Y: sy - haloH/2, W: haloW, H: haloH},
-									ui.RGBA(198, 214, 255, alpha*0.24),
-									haloH/2,
-								)
-								innerLen := trailLen * 0.62
-								innerH := sr * 1.35
-								pt.Fill(
-									ui.Rect{X: sx - sr*0.9, Y: sy - innerH/2, W: innerLen + sr*1.3, H: innerH},
-									ui.RGBA(238, 244, 255, alpha*0.58),
-									innerH/2,
-								)
-							} else {
-								// Fast crisp glowing star halo (matches Codex Desktop speed dots)
-								haloR := sr * 2.15
-								pt.Fill(
-									ui.Rect{X: sx - haloR, Y: sy - haloR, W: haloR * 2, H: haloR * 2},
-									ui.RGBA(255, 255, 255, alpha*0.22),
-									haloR,
-								)
-							}
-							// Crisp bright leading particle core
-							pt.Fill(
-								ui.Rect{X: sx - sr, Y: sy - sr, W: sr * 2, H: sr * 2},
-								ui.RGBA(255, 255, 255, alpha),
-								sr,
-							)
+			// Active visibility budget: Low wakes ~18% (soft/restrained), High ~75%, XHigh/Max/Ultra 100%!
+			activeBudget := clampF32(0.16+iqDensity*0.86+ultraBlend*0.25+fastBlend*0.20, 0, 1.05)
+
+			// Left origin space reserved cleanly for the vendor anchor emblem when bar is wide enough
+			anchorFade := clampF32((rightEdge-(trackR.X+22))/16.0, 0, 1)
+			streamStartX := trackR.X + 4 + anchorFade*14
+
+			pt.Clip(clipR, trackRad, func() {
+				// ─── LEFT VENDOR ORIGIN ANCHOR (Clean subtle brand DNA at track entry) ───
+				if anchorFade > 0.05 {
+					ax := trackR.X + 10.5
+					// Codex: Crisp minimalist `>_` terminal CLI prompt!
+					if codexW > 0.02 {
+						ca := anchorFade * codexW * (0.68 + 0.28*iqDensity)
+						promptCol := ui.Hex("#D1FAE5").Alpha(ca)
+						if fastBlend > 0.3 {
+							promptCol = ui.Hex("#A5F3FC").Alpha(ca)
 						}
-					})
+						// Crisp '>' chevron
+						pt.Line(ax-3.5, cy-2.8, ax-0.5, cy, 1.4, promptCol)
+						pt.Line(ax-0.5, cy, ax-3.5, cy+2.8, 1.4, promptCol)
+						// '_' cursor bar gently pulsing
+						curPulse := float32(0.65) + 0.35*float32(math.Sin(phase*5.0))
+						pt.Fill(ui.Rect{X: ax + 0.8, Y: cy + 2.0, W: 3.6, H: 1.25}, ui.RGBA(255, 255, 255, ca*curPulse), 0.5)
+					}
+					// Claude: Subtle warm Anthropic sunburst watermark gently breathing
+					if claudeW > 0.02 && claudeSVG != nil {
+						la := anchorFade * claudeW * (0.42 + 0.30*iqDensity)
+						sz := float32(8.5)
+						rot := float32(phase * 14.0)
+						pt.Transform(ui.Rotation(rot), ax, cy, func() {
+							pt.Icon(claudeSVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2, W: sz, H: sz}, ui.Hex("#FEF3C7").Alpha(la))
+						})
+					}
+					// AGY: Subtle Antigravity `A` arch gently levitating in zero gravity
+					if agyW > 0.02 && agySVG != nil {
+						ga := anchorFade * agyW * (0.48 + 0.32*iqDensity)
+						sz := float32(8.5)
+						hoverY := float32(math.Sin(phase*1.8)) * 0.75
+						pt.Icon(agySVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2 + hoverY, W: sz, H: sz}, ui.Hex("#E0F2FE").Alpha(ga))
+					}
 				}
 
-				// 2B. Cosmic Ultra parallax starfield (flowing right-to-left) + pure-SDF 4-point sparkles
-				if ultraBlend > 0.01 {
-					pt.Clip(trackR, trackRad, func() {
-						for _, cs := range ultraStarField {
-							mul := 0.55 + float64(cs.driftX)*32.0
-							px := math.Mod(float64(cs.fx)-dist*mul, 1.0)
-							if px < 0 {
-								px += 1.0
-							}
-							fy := clampF32(cs.fy+float32(math.Sin(phase*0.85+cs.phase))*0.055*(1.0-0.65*hyperBlend), 0.18, 0.82)
-							twinkle := float32(0.68) + float32(0.32)*float32(math.Sin(phase*cs.freq+cs.phase))
-							sx := trackR.X + trackR.W*float32(px)
-							sy := trackR.Y + trackR.H*fy
-							alpha := cs.alpha * twinkle * ultraBlend
-							sr := cs.rad * 0.86 * (0.88 + 0.18*twinkle)
+				// ─── VENDOR-DNA STARDUST / FIREFLY / CODE-STREAM PARTICLES ───
+				googleHalos := [4]ui.Color{
+					ui.Hex("#60A5FA"), // Google Sapphire Blue
+					ui.Hex("#C4B5FD"), // DeepMind Celestial Violet
+					ui.Hex("#34D399"), // Google Mint
+					ui.Hex("#FBBF24"), // Google Warm Gold
+				}
 
-							if hyperBlend > 0.02 {
-								trailLen := (2.2 + sr*4.0) * hyperBlend * float32(0.75+0.4*mul)
-								th := max(float32(0.9), sr*1.25)
-								pt.Fill(
-									ui.Rect{X: sx - sr, Y: sy - th/2, W: trailLen + sr, H: th},
-									ui.RGBA(232, 220, 255, alpha*0.42),
-									th/2,
-								)
-							}
-							if cs.sparkle {
-								// Pure SDF layered glow + 4-point star glint (zero radial gradient churn!)
-								glowR := sr * 2.5
-								pt.Fill(
-									ui.Rect{X: sx - glowR, Y: sy - glowR, W: glowR * 2, H: glowR * 2},
-									ui.RGBA(235, 222, 255, 0.22*alpha),
-									glowR,
-								)
-								arm := sr * 2.05
-								thick := max(float32(0.8), sr*0.42)
-								pt.Fill(ui.Rect{X: sx - arm, Y: sy - thick/2, W: arm * 2, H: thick}, ui.RGBA(255, 255, 255, 0.86*alpha), thick/2)
-								pt.Fill(ui.Rect{X: sx - thick/2, Y: sy - arm, W: thick, H: arm * 2}, ui.RGBA(255, 255, 255, 0.86*alpha), thick/2)
-							}
-							pt.Fill(ui.Rect{X: sx - sr, Y: sy - sr, W: sr * 2, H: sr * 2}, ui.RGBA(255, 255, 255, alpha), sr)
+				for i, sp := range stardustField {
+					thresh := float32(i) / float32(len(stardustField))
+					vis := clampF32((activeBudget-thresh)/0.18, 0, 1)
+					if vis <= 0.02 {
+						continue
+					}
+
+					// Horizontal travel: Codex streams right (+dist out of `>_`), Claude/AGY drift serenely
+					var px float64
+					if codexW > 0.5 && ultraBlend < 0.5 {
+						px = math.Mod(float64(sp.fx)+dist*sp.speedMul, 1.0)
+					} else {
+						px = math.Mod(float64(sp.fx)-dist*sp.speedMul, 1.0)
+						if px < 0 {
+							px += 1.0
 						}
-					})
+					}
+					sx := trackR.X + trackR.W*float32(px)
+					if sx < streamStartX || sx > rightEdge+4 {
+						continue
+					}
+					edgeFade := min(clampF32((sx-streamStartX)/10.0, 0, 1), clampF32((rightEdge-sx)/10.0, 0, 1))
+					if edgeFade <= 0.02 {
+						continue
+					}
+
+					levelBright := float32(0.45) + 0.55*iqDensity + 0.15*ultraBlend
+					twinkle := float32(0.62) + float32(0.38)*float32(math.Sin(phase*sp.freq+sp.phase))
+					baseAlpha := clampF32(sp.alpha*twinkle*edgeFade*vis*levelBright, 0, 0.96)
+
+					// ─── 1. CODEX: Precision Terminal Emerald Code/Token Streams ───
+					if codexW > 0.02 && ultraBlend < 0.95 {
+						cw := codexW * (1.0 - ultraBlend*0.85)
+						a := baseAlpha * cw
+						laneY := trackR.Y + 4.5 + float32(sp.lane)*4.5
+						dashLen := (float32(2.8) + sp.rad*1.7 + iqDensity*1.8) * (1.0 + fastBlend*0.9 + hyperBlend*2.1)
+						dashH := float32(1.5)
+						if sp.hero {
+							dashH = 2.0
+						}
+						tailCol := ui.Hex("#6EE7B7")
+						if fastBlend > 0.3 {
+							tailCol = ui.Hex("#67E8F9")
+						}
+						// Crisp terminal code stream bar + crisp square CLI block cursor tip!
+						pt.Fill(ui.Rect{X: sx - dashLen, Y: laneY - dashH/2, W: dashLen, H: dashH}, tailCol.Alpha(a*0.56), 0.75)
+						blk := dashH + 0.3
+						pt.Fill(ui.Rect{X: sx - blk/2, Y: laneY - blk/2, W: blk, H: blk}, ui.RGBA(255, 255, 255, a*0.96), 0.5)
+						if sp.hero && (iqDensity > 0.65 || fastBlend > 0.3) {
+							hr := float32(2.8)
+							pt.Fill(ui.Rect{X: sx - hr, Y: laneY - hr, W: hr * 2, H: hr * 2}, tailCol.Alpha(a*0.22), hr)
+						}
+					}
+
+					// ─── 2. CLAUDE: Warm Golden Fireflies + Miniature Claude Sunburst Asterisks (✳) ───
+					if claudeW > 0.02 && ultraBlend < 0.95 {
+						lw := claudeW * (1.0 - ultraBlend*0.85)
+						a := baseAlpha * lw
+						bob := float32(math.Sin(phase*(sp.freq*0.65)+sp.phase)) * 0.13
+						fy := clampF32(sp.fy+bob, 0.22, 0.78)
+						sy := trackR.Y + trackR.H*fy
+						rOrb := sp.rad * (0.85 + 0.25*twinkle)
+						warmHalo := ui.Hex("#F59E0B")
+						warmCore := ui.Hex("#FEF3C7")
+						if sp.hero && claudeSVG != nil && iqDensity > 0.38 {
+							// Miniature authentic Claude Sunburst asterisk floating inside warm amber aura!
+							h2 := rOrb * 2.6
+							pt.Fill(ui.Rect{X: sx - h2, Y: sy - h2, W: h2 * 2, H: h2 * 2}, warmHalo.Alpha(a*0.20), h2)
+							sz := float32(5.6) + rOrb*1.1
+							rot := float32(phase*20.0 + sp.phase*57.0)
+							pt.Transform(ui.Rotation(rot), sx, sy, func() {
+								pt.Icon(claudeSVG, ui.Rect{X: sx - sz/2, Y: sy - sz/2, W: sz, H: sz}, ui.Hex("#FFFBEB").Alpha(a*0.95))
+							})
+						} else {
+							h1 := rOrb * 2.0
+							pt.Fill(ui.Rect{X: sx - h1, Y: sy - h1, W: h1 * 2, H: h1 * 2}, warmHalo.Alpha(a*0.24), h1)
+							pt.Fill(ui.Rect{X: sx - rOrb, Y: sy - rOrb, W: rOrb * 2, H: rOrb * 2}, warmCore.Alpha(a*0.92), rOrb)
+						}
+					}
+
+					// ─── 3. AGY & ULTRA: Deep Sapphire-Violet Starlight + Real Gemini Sparkles (✦) ───
+					starWeight := max(agyW, ultraBlend)
+					if starWeight > 0.02 {
+						a := baseAlpha * starWeight
+						bob := float32(math.Sin(phase*0.8+sp.phase)) * 0.04 * (1.0 - 0.7*hyperBlend)
+						fy := clampF32(sp.fy+bob, 0.20, 0.80)
+						sy := trackR.Y + trackR.H*fy
+						rStar := sp.rad * (0.82 + 0.22*twinkle)
+
+						tintHalo := googleHalos[i%2] // icy sapphire & celestial violet by default
+						if agyW > 0.5 && ultraBlend < 0.4 && iqDensity > 0.65 {
+							// Whisper-subtle Google 4-tone celestial halo accent on high intelligence
+							tintHalo = googleHalos[i%len(googleHalos)]
+						}
+
+						// Warp streak when combined with Ultrafast
+						if hyperBlend > 0.05 {
+							trailW := (3.0 + rStar*4.2) * hyperBlend
+							th := max(float32(1.0), rStar*1.1)
+							pt.Fill(ui.Rect{X: sx - rStar, Y: sy - th/2, W: trailW, H: th}, tintHalo.Alpha(a*0.42), th/2)
+						}
+
+						if sp.hero && geminiSVG != nil && (iqDensity > 0.36 || ultraBlend > 0.2) {
+							// Authentic Gemini 4-point sparkle SVG floating over soft flat celestial halo!
+							sz := (float32(5.4) + rStar*1.6) * (0.88 + 0.20*twinkle)
+							hr := sz * 0.62
+							pt.Fill(ui.Rect{X: sx - hr, Y: sy - hr, W: hr * 2, H: hr * 2}, tintHalo.Alpha(a*0.22), hr)
+							pt.Icon(geminiSVG, ui.Rect{X: sx - sz/2, Y: sy - sz/2, W: sz, H: sz}, ui.RGBA(255, 255, 255, a*0.96))
+						} else {
+							hr := rStar * 2.0
+							pt.Fill(ui.Rect{X: sx - hr, Y: sy - hr, W: hr * 2, H: hr * 2}, tintHalo.Alpha(a*0.22), hr)
+							pt.Fill(ui.Rect{X: sx - rStar, Y: sy - rStar, W: rStar * 2, H: rStar * 2}, ui.RGBA(255, 255, 255, a*0.94), rStar)
+						}
+					}
 				}
 			})
 		})
-	}
+	})
 
-	// LAYER 3 (Static/Cached above particles): Outer rim + tactile elevated pure-white thumb knob.
+	// LAYER 3 (Flush Inset Pure-Flat Thumb housing the Authentic Vendor Brand Dial — ZERO 3D shadow!):
+	//   - Codex:  OpenAI Hexagonal Blossom SVG smoothly rotating 0° -> 180° as thinking depth rises!
+	//   - Claude: Anthropic 12-Ray Sunburst SVG smoothly blooming & rotating 0° -> 60°!
+	//   - AGY:    Gemini 4-Point Sparkle SVG smoothly scaling & intensifying with thinking depth!
 	sl.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-		cy, trackRad, _, _, _, cx, trackR, _, ok := geometry(r)
+		cy, _, _, _, _, cx, _, _, ok := geometry(r)
 		if !ok {
 			return
 		}
 
-		trackBorder := ui.RGBA(0, 0, 0, 0.07)
-		if p.Dark {
-			trackBorder = ui.RGBA(255, 255, 255, 0.09)
-		}
-		if ultraBlend > 0.01 {
-			pt.Stroke(trackR, ui.RGBA(205, 185, 255, 0.34*ultraBlend), trackRad, 1)
-		}
-		if ultraBlend < 0.99 {
-			pt.Stroke(trackR, trackBorder.Alpha(1-ultraBlend), trackRad, 1)
-		}
+		_, _, _, coreCol := activeDeepColors()
 
-		// Tactile elevated pure-white circular thumb knob with spring lift & drag stretch
-		baseScale := float32(1.0) + 0.03*hoverAmt + 0.08*pressAmt
-		wKnob := thumbD * baseScale * (1.0 + stretchAmt)
-		hKnob := thumbD * baseScale * (1.0 - stretchAmt*0.32)
+		switchPulse := float32(0)
+		if !st.switchAt.IsZero() && !pt.Preferences().ReduceMotion {
+			el := float32(pt.Now().Sub(st.switchAt).Seconds())
+			if el >= 0 && el < 0.34 {
+				switchPulse = float32(math.Sin(float64(el/0.34)*math.Pi)) * 0.10
+			}
+		}
+		baseScale := float32(1.0) + 0.03*hoverAmt + 0.06*pressAmt + switchPulse
+		wKnob := thumbD * baseScale * (1.0 + stretchAmt*0.45)
+		hKnob := thumbD * baseScale * (1.0 - stretchAmt*0.15)
 		thumbR := ui.Rect{X: cx - wKnob/2, Y: cy - hKnob/2, W: wKnob, H: hKnob}
 		thumbRad := min(wKnob, hKnob) / 2
 
-		ringAmt := max(hoverAmt*0.35, pressAmt)
-		if ringAmt > 0.01 {
-			ringExpand := 2.2 * ringAmt
-			ringR := ui.Rect{X: thumbR.X - ringExpand, Y: thumbR.Y - ringExpand, W: thumbR.W + ringExpand*2, H: thumbR.H + ringExpand*2}
-			ringCol := ui.RGBA(0, 0, 0, 0.08*ringAmt)
-			if p.Dark {
-				ringCol = ui.RGBA(255, 255, 255, 0.14*ringAmt)
-			}
-			if ultraBlend > 0.05 {
-				ringCol = ringCol.Mix(ui.RGBA(167, 139, 250, 0.34*ringAmt), ultraBlend)
-			}
-			pt.Fill(ringR, ringCol, thumbRad+ringExpand)
-		}
-
-		shadowY := 1.8 + 2.2*pressAmt
-		shadowBlur := 6.0 + 6.5*pressAmt + 1.8*hoverAmt
-		shadowCol := ui.RGBA(0, 0, 0, 0.16+0.10*pressAmt)
-		if ultraBlend > 0.1 {
-			shadowCol = shadowCol.Mix(ui.RGBA(76, 29, 149, 0.32+0.14*pressAmt), ultraBlend)
-		}
-		pt.Shadow(thumbR, thumbRad, 0, shadowY, shadowBlur, 0, shadowCol)
+		// Pure flat white disc tucked flush inside the 18px deep starry capsule (ZERO drop shadow!)
 		pt.Fill(thumbR, ui.Hex("#FFFFFF"), thumbRad)
 
-		rim := ui.RGBA(0, 0, 0, 0.10)
-		if p.Dark {
-			rim = ui.RGBA(0, 0, 0, 0.26)
+		// Intelligence scales emblem presence smoothly from Low (0.80) -> XHigh/Max/Ultra (1.05)
+		emblemSz := (thumbD * 0.64) * (0.82 + 0.24*intelFrac + 0.06*ultraBlend + switchPulse*0.9)
+		emblemAlpha := float32(0.76) + 0.24*intelFrac
+		emblemRect := ui.Rect{X: cx - emblemSz/2, Y: cy - emblemSz/2, W: emblemSz, H: emblemSz}
+
+		// Cross-fade authentic vendor emblems seamlessly during tab/agent switches
+		if codexW > 0.02 && openaiSVG != nil {
+			rot := intelFrac*180.0 + ultraBlend*60.0 + switchPulse*45.0
+			pt.Transform(ui.Rotation(rot), cx, cy, func() {
+				pt.Icon(openaiSVG, emblemRect, coreCol.Alpha(emblemAlpha*codexW))
+			})
 		}
-		if ultraBlend > 0.05 {
-			rim = rim.Mix(ui.RGBA(139, 92, 246, 0.36), ultraBlend)
+		if claudeW > 0.02 && claudeSVG != nil {
+			rot := intelFrac*60.0 + switchPulse*30.0
+			pt.Transform(ui.Rotation(rot), cx, cy, func() {
+				pt.Icon(claudeSVG, emblemRect, coreCol.Alpha(emblemAlpha*claudeW))
+			})
 		}
-		pt.Stroke(thumbR, rim, thumbRad, 1)
+		if agyW > 0.02 && geminiSVG != nil {
+			pt.Icon(geminiSVG, emblemRect, coreCol.Alpha(emblemAlpha*agyW))
+		}
 	})
 }
 
@@ -1155,9 +1715,11 @@ func (s *desktop) prepareFullModelPicker(allowSwitchRT bool, runtimeID string) {
 	s.modelSearch = ""
 	s.modelSearchFocus = true
 	s.modelPermMenuOpen = false
+	s.modelAgentMenuRT = ""
+	s.modelManageOpen = false
 	if !allowSwitchRT {
 		s.modelProviderTab = runtimeID
-	} else if slices.Contains(domain.KnownRuntimes, runtimeID) {
+	} else if domain.IsKnownRuntime(runtimeID) {
 		// Start focused on the active session's provider tab while keeping all
 		// other agents and All/Favorites one click away on the left rail.
 		s.modelProviderTab = runtimeID
@@ -1165,7 +1727,8 @@ func (s *desktop) prepareFullModelPicker(allowSwitchRT bool, runtimeID string) {
 		s.modelProviderTab = ""
 	}
 	// Trigger live CLI model probe if any available runtime still has no models loaded.
-	for _, rt := range domain.KnownRuntimes {
+	for _, desc := range domain.RegisteredRuntimes() {
+		rt := desc.ID
 		if s.probes[rt].Available && len(s.probes[rt].Models) == 0 && !s.isProbingRuntime(rt) {
 			s.probe()
 			break
@@ -1213,7 +1776,8 @@ func (s *desktop) effortSliderControl(
 		})
 
 		if len(levels) > 1 {
-			s.tactileEffortSlider(c, p, key+"-slider", levels, activeLevel, domain.TierStandard, sliderDisabled, onChange)
+			rtB1, rtB2 := providerBrandPalette(runtimeID, p)
+			s.tactileEffortSliderStyled(c, p, key+"-slider", runtimeID, levels, activeLevel, domain.TierStandard, rtB1, rtB2, false, sliderDisabled, onChange)
 
 			// Clickable step tick labels aligned along the track
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
@@ -1221,7 +1785,7 @@ func (s *desktop) effortSliderControl(
 					stepLvl := lvl
 					isCur := i == idx
 					tick := ui.ButtonBase(c.Key(key+"-tick-"+string(stepLvl))).Label(s.effortLabel(stepLvl)).
-						Padding(2, 4).Radius(5).Disabled(sliderDisabled).Transition(uiButtonTransition)
+						Padding(2, 4).Radius(5).Disabled(sliderDisabled).Transition(p.Transition)
 					if !sliderDisabled {
 						tick.Cursor(ui.CursorPointer)
 						if tick.Hovered() && !isCur {
@@ -1281,7 +1845,7 @@ func (s *desktop) unifiedModelSelectorPill(
 	btn := ui.ButtonBase(c.Key(key)).Label(shown).
 		Height(26).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).
 		Shrink(1).MinWidth(0).Disabled(disabled).
-		Background(p.Surface).Border(1, p.BorderSubtle).Transition(uiButtonTransition)
+		Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition)
 	if disabled {
 		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
 	} else {
@@ -1322,8 +1886,8 @@ func (s *desktop) unifiedModelSelectorPill(
 
 			ui.Scroll(c.Key(key+"-scroll")).MaxHeight(300).FillWidth().Children(func() {
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
-					for gi, rtID := range domain.KnownRuntimes {
-						rt := rtID
+					for gi, desc := range domain.RegisteredRuntimes() {
+						rt := desc.ID
 						avail := s.probes[rt].Available
 						if gi > 0 {
 							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 6, 4, 6)
@@ -1346,7 +1910,7 @@ func (s *desktop) unifiedModelSelectorPill(
 									inst := ui.ButtonBase(c.Key(key+"-install-"+rt)).Label(s.tr("Install now")+" "+runtimeName(rt)).
 										Height(22).Padding(0, 8).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
 										Cursor(ui.CursorPointer).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).
-										Transition(uiButtonTransition)
+										Transition(p.Transition)
 									if inst.Hovered() {
 										inst.Background(p.Accent.Alpha(0.22)).BorderColor(p.Accent)
 									}
@@ -1367,7 +1931,7 @@ func (s *desktop) unifiedModelSelectorPill(
 							selected := rt == currentRT && info.MatchesID(activeModel)
 							row := ui.ButtonBase(c.Key(key+"-"+rt+"-"+info.ID)).Label(info.Name).
 								FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
-								Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+								Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 							if selected {
 								row.Background(p.AccentSurface)
 							} else if row.Hovered() {
@@ -1452,7 +2016,7 @@ func (s *desktop) effortPopoverPill(
 
 	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Thinking level")+" · "+label).
 		Height(height).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Disabled(disabled).Transition(uiButtonTransition)
+		Disabled(disabled).Transition(p.Transition)
 	bg, border, fg := p.Surface, p.BorderSubtle, p.TextMuted
 	if eff != domain.EffortDefault {
 		bg, border, fg = p.AccentSurface, p.Accent.Alpha(0.35), p.Accent
@@ -1561,17 +2125,21 @@ func speedTierColors(p palette, tier domain.ServiceTier) (bg, border, fg ui.Colo
 	}
 }
 
-// speedTierBadge renders a compact read-only badge for Fast / Ultrafast in headers or timeline stats.
+// speedTierBadge renders a compact, understated read-only tag for Fast / Ultrafast in timeline stats.
 func (s *desktop) speedTierBadge(c *ui.Context, p palette, tier domain.ServiceTier) {
 	eff := domain.EffectiveServiceTier(tier, domain.TierStandard)
 	if eff == domain.TierStandard {
 		return
 	}
-	bg, border, fg, ic := speedTierColors(p, eff)
-	ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-		Background(bg).Border(1, border).Children(func() {
-		ui.Icon(c, ic).FontSize(11).TextColor(fg).Shrink(0)
-		ui.Text(c, s.speedTierLabel(eff)).FontSize(10.5).FontWeight(640).TextColor(fg).SingleLine()
+	bg, _, fg, ic := speedTierColors(p, eff)
+	wash := bg.Alpha(0.75)
+	if p.Dark {
+		wash = bg.Alpha(0.85)
+	}
+	ui.Row(c).Height(18).Padding(0, 6).Gap(3.5).Radius(5).AlignItems(ui.Center).Shrink(0).
+		Background(wash).Children(func() {
+		ui.Icon(c, ic).Size(10.5, 10.5).FontSize(10.5).TextColor(fg).Shrink(0)
+		ui.Text(c, s.speedTierLabel(eff)).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
 	})
 }
 
@@ -1592,7 +2160,7 @@ func (s *desktop) speedTierPill(
 
 	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Speed tier")+" · "+label).
 		Height(height).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Disabled(disabled).Background(bg).Border(1, border).Transition(uiButtonTransition)
+		Disabled(disabled).Background(bg).Border(1, border).Transition(p.Transition)
 	if disabled {
 		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
 	} else {
@@ -1623,7 +2191,7 @@ func (s *desktop) speedTierPill(
 				optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
 				row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt.tier))).Label(opt.label).
 					FillWidth().Padding(8, 10).Gap(9).Radius(8).AlignItems(ui.Center).
-					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 				if selected {
 					if opt.tier == domain.TierStandard {
 						row.Background(p.AccentSurface)
@@ -1672,13 +2240,16 @@ func (s *desktop) speedTierPill(
 type composerPickerOpts struct {
 	Key            string
 	AllowSwitchRT  bool
+	ReadOnly       bool
+	Disabled       bool
+	DisabledReason string
 	RuntimeID      string
 	Model          string
 	FallbackModel  string
 	Effort         domain.EffortLevel
+	ModelEfforts   map[string]domain.EffortLevel
 	SpeedTier      domain.ServiceTier
 	PermissionMode domain.PermissionMode
-	Disabled       bool
 	QuickOpen      *bool
 	FullOpen       *bool
 	StartFull      bool
@@ -1752,7 +2323,7 @@ func (s *desktop) permissionModeList(
 			selected := effMode == opt
 			row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt))).Label(s.permissionModeFullLabel(opt)).
 				FillWidth().Padding(6, 9).Gap(8).Radius(7).AlignItems(ui.Start).
-				Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 			switch {
 			case selected:
 				row.Background(p.SidebarRowSelected)
@@ -1804,7 +2375,7 @@ func (s *desktop) permissionModePopover(
 	effMode := domain.NormalizePermissionMode(current)
 	btn := ui.ButtonBase(c.Key(key)).Label(s.permissionModeFullLabel(effMode)).
 		Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+		Cursor(ui.CursorPointer).Transition(p.Transition)
 	if btn.Hovered() || *open {
 		btn.Background(p.SurfaceHover)
 	}
@@ -1834,1014 +2405,178 @@ func (s *desktop) permissionModePopover(
 	})
 }
 
-// composerModelPopover renders the fused Codex-style single capsule trigger
-// ([Logo] Model Effort ⌄) that opens a compact tactile effort-slider card first
-// (with speed toggle, hoverable Model › switcher, and reset button) and seamlessly
-// expands in-place into the 3-pane Model + Thinking Level + Speed + Permission picker.
-func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPickerOpts) {
-	effModelID := s.effectiveModelID(opts.RuntimeID, opts.Model, opts.FallbackModel)
-	shownModel := displayModelName(s, opts.RuntimeID, opts.Model, opts.FallbackModel)
-	levels := s.pickerEffortsForModel(opts.RuntimeID, effModelID)
-	effActive := s.resolvedEffort(opts.RuntimeID, effModelID, opts.Effort)
-	defEff := s.defaultEffortForModel(opts.RuntimeID, effModelID)
-	speedSpecs := s.serviceTiersForModel(opts.RuntimeID, effModelID)
-	effSpeed := s.resolvedServiceTier(opts.RuntimeID, effModelID, opts.SpeedTier)
-	isUltra := effActive == domain.EffortUltra
-	hasEffort := len(levels) > 0 && effActive != domain.EffortDefault
-	canQuick := len(levels) >= 2 && opts.QuickOpen != nil
-
-	if opts.FullOpen != nil && *opts.FullOpen && opts.QuickOpen != nil && *opts.QuickOpen {
-		*opts.QuickOpen = false
+// composerSpeedToolbarBtn renders the standalone composer toolbar Speed control (R-38).
+// Speed tiers are only enabled for runtimes declaring Capabilities.SpeedTiers (Codex);
+// other agents show the button disabled with a clear tooltip.
+func (s *desktop) composerSpeedToolbarBtn(
+	c *ui.Context,
+	p palette,
+	key, runtimeID, modelID string,
+	current domain.ServiceTier,
+	open *bool,
+	locked bool,
+	onChange func(domain.ServiceTier),
+) {
+	supported := domain.RuntimeSupportsSpeed(runtimeID)
+	specs := s.serviceTiersForModel(runtimeID, modelID)
+	if supported && len(specs) == 0 {
+		specs = s.codexSpeedSpecs()
 	}
-	if opts.QuickOpen != nil && *opts.QuickOpen && !canQuick {
-		*opts.QuickOpen = false
-		if opts.FullOpen != nil {
-			*opts.FullOpen = true
+	eff := domain.TierStandard
+	if supported {
+		eff = s.resolvedServiceTier(runtimeID, modelID, current)
+	}
+	label := s.speedTierLabel(eff)
+	disabled := locked || !supported || len(specs) <= 1
+
+	fg := p.TextSubtle
+	if !disabled {
+		if eff != domain.TierStandard {
+			_, _, fg, _ = speedTierColors(p, eff)
+		} else {
+			fg = p.TextMuted
 		}
 	}
-
-	isQuick := opts.QuickOpen != nil && *opts.QuickOpen
-	isFull := opts.FullOpen != nil && *opts.FullOpen
-	popOpen := isQuick || isFull
-
-	closeAll := func() {
-		s.quickSpeedMenuOpen = false
-		if opts.QuickOpen != nil {
-			*opts.QuickOpen = false
-		}
-		if opts.FullOpen != nil {
-			*opts.FullOpen = false
-		}
+	ic := lucide.Zap()
+	if supported && eff == domain.TierUltrafast {
+		ic = lucide.Rocket()
 	}
 
-	triggerLabel := shownModel
-	if hasEffort {
-		triggerLabel = shownModel + " " + s.effortLabel(effActive)
-	}
-
-	btn := ui.ButtonBase(c.Key(opts.Key)).Label(triggerLabel).
-		Height(28).Padding(0, 9, 0, 9).Gap(5).Radius(999).AlignItems(ui.Center).
-		Shrink(1).MinWidth(0).Disabled(opts.Disabled).Transition(uiButtonTransition)
-	if opts.Disabled {
-		btn.Opacity(0.5).Cursor(ui.CursorNotAllowed).Background(p.SurfaceHover.Alpha(0.5)).Border(1, ui.Transparent)
+	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Speed tier")+" · "+label).
+		Height(26).Padding(0, 7).Gap(4.5).Radius(7).AlignItems(ui.Center).Shrink(0).
+		Disabled(disabled).Transition(p.Transition)
+	if disabled {
+		btn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
 	} else {
 		btn.Cursor(ui.CursorPointer)
-		if popOpen {
-			bCol := p.Border
-			if p.Dark {
-				bCol = p.BorderStrong
+		if *open || btn.Hovered() {
+			btn.Background(p.SurfaceHover)
+			if eff == domain.TierStandard {
+				fg = p.Text
 			}
-			if isUltra {
-				bCol = ultraAccentColor(p.Dark).Alpha(0.38)
-			}
-			btn.Background(p.SurfaceHover).Border(1, bCol)
-		} else if btn.Hovered() {
-			btn.Background(p.SurfaceHover).Border(1, p.BorderSubtle)
-		} else if p.Dark {
-			btn.Background(p.SurfaceHover.Alpha(0.72)).Border(1, p.BorderSubtle.Alpha(0.65))
-		} else {
-			btn.Background(p.SurfaceHover.Alpha(0.62)).Border(1, ui.Transparent)
 		}
 	}
-
-	chevTarget := float32(0)
-	if popOpen {
-		chevTarget = 180
-	}
-	chevRot := btn.Spring("chev-rot", chevTarget, ui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.1})
-
 	btn.Children(func() {
-		modelLogo(c, opts.RuntimeID, effModelID, 14)
-		ui.Text(c, shownModel).FontSize(12).FontWeight(550).TextColor(p.Text).
-			SingleLine().Ellipsis("…").MinWidth(0)
-
-		if (len(speedSpecs) > 1 && effSpeed != domain.TierStandard) || hasEffort {
-			ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if len(speedSpecs) > 1 && effSpeed != domain.TierStandard {
-					_, _, spdFg, spdIc := speedTierColors(p, effSpeed)
-					ui.Icon(c, spdIc).FontSize(11.5).TextColor(spdFg).Shrink(0)
-				}
-				if hasEffort {
-					effCol := p.TextMuted
-					effWeight := 460
-					if isUltra {
-						effCol = ultraAccentColor(p.Dark)
-						effWeight = 600
-					}
-					ui.Text(c, s.effortLabel(effActive)).FontSize(12).FontWeight(effWeight).
-						TextColor(effCol).SingleLine()
-				}
-			})
-		}
-
-		chev := ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-		if chevRot != 0 {
-			chev.Rotate(chevRot)
-		}
+		ui.Icon(c, ic).FontSize(12).TextColor(fg).Shrink(0)
+		ui.Text(c, label).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
+		ui.Icon(c, lucide.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 	})
 
-	if opts.Disabled {
-		closeAll()
+	if !supported {
+		overlay.Tooltip(c, btn, s.tr("Only Codex supports speed tiers"), overlay.TooltipProps{})
+	}
+	if disabled {
+		if open != nil {
+			*open = false
+		}
 		return
 	}
-	if btn.Clicked() {
-		s.quickSpeedMenuOpen = false
-		if popOpen {
-			closeAll()
-		} else if !opts.StartFull && canQuick {
-			*opts.QuickOpen = true
-			if opts.FullOpen != nil {
-				*opts.FullOpen = false
+
+	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{
+		Placement: overlay.Top,
+	}, func() {
+		ui.Column(c).Width(244).Gap(3).Children(func() {
+			ui.Text(c, s.tr("Speed tier")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
+			for _, spec := range specs {
+				opt := spec
+				selected := eff == opt.tier
+				optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
+				row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt.tier))).Label(opt.label).
+					FillWidth().Padding(6, 9).Gap(8).Radius(7).AlignItems(ui.Center).
+					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+				if selected {
+					if opt.tier == domain.TierStandard {
+						row.Background(p.SidebarRowSelected)
+					} else {
+						row.Background(optBg)
+					}
+				} else if row.Hovered() {
+					row.Background(p.SurfaceHover)
+				}
+				row.Children(func() {
+					icCol := optFg
+					if opt.tier == domain.TierStandard && selected {
+						icCol = p.Accent
+					}
+					ui.Icon(c, optIcon).FontSize(13).TextColor(icCol).Shrink(0)
+					ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
+						w := 520
+						if selected {
+							w = 620
+						}
+						txtCol := p.Text
+						if selected && opt.tier != domain.TierStandard {
+							txtCol = optFg
+						}
+						ui.Text(c, opt.label).FontSize(12).FontWeight(w).TextColor(txtCol).SingleLine()
+						if sub := s.speedMenuSubtitle(opt); sub != "" {
+							ui.Text(c, sub).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+						}
+					})
+					if selected {
+						ui.Icon(c, lucide.Check()).FontSize(12.5).TextColor(icCol).Shrink(0)
+					}
+				}).OnClick(func() {
+					*open = false
+					if onChange != nil {
+						onChange(opt.tier)
+					}
+				})
 			}
-		} else {
-			if opts.QuickOpen != nil {
-				*opts.QuickOpen = false
+		})
+	})
+}
+
+// composerPermToolbarBtn renders the standalone composer toolbar Permission control (R-38).
+func (s *desktop) composerPermToolbarBtn(
+	c *ui.Context,
+	p palette,
+	key string,
+	current domain.PermissionMode,
+	open *bool,
+	disabled bool,
+	onSelect func(domain.PermissionMode),
+) {
+	effMode := domain.NormalizePermissionMode(current)
+	fg := p.TextMuted
+	if effMode != domain.DefaultPermissionMode {
+		fg = p.Accent
+	}
+	btn := ui.ButtonBase(c.Key(key)).Label(s.permissionModeFullLabel(effMode)).
+		Height(26).Padding(0, 7).Gap(4.5).Radius(7).AlignItems(ui.Center).Shrink(0).
+		Disabled(disabled).Transition(p.Transition)
+	if disabled {
+		btn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+	} else {
+		btn.Cursor(ui.CursorPointer)
+		if *open || btn.Hovered() {
+			btn.Background(p.SurfaceHover)
+			if effMode == domain.DefaultPermissionMode {
+				fg = p.Text
 			}
-			if opts.FullOpen != nil {
-				*opts.FullOpen = true
-			}
-			s.prepareFullModelPicker(opts.AllowSwitchRT, opts.RuntimeID)
 		}
 	}
+	btn.Children(func() {
+		ui.Icon(c, permissionModeIcon(effMode)).FontSize(12).TextColor(fg).Shrink(0)
+		ui.Text(c, s.permissionModeFullLabel(effMode)).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
+		ui.Icon(c, lucide.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+	})
 
-	showFull := (opts.FullOpen != nil && *opts.FullOpen) || !canQuick
-	activeOpen := opts.FullOpen
-	if !showFull && opts.QuickOpen != nil {
-		activeOpen = opts.QuickOpen
-	}
-	if activeOpen == nil {
+	if disabled {
+		if open != nil {
+			*open = false
+		}
 		return
 	}
-	if !*activeOpen {
-		if s.quickSpeedMenuOpen {
-			s.quickSpeedMenuOpen = false
-		}
-		if st := s.ultraHints[opts.Key]; st != nil {
-			st.initialized = false
-			st.until = time.Time{}
-		}
-	}
 
-	ui.PopoverBase(c.Key(opts.Key+"-pop"), btn, activeOpen, func(panel ui.Element) {
-		panel.AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 8, 0).AttachedOrigin()
-		panel.TextColor(p.Text)
-
-		// Single unified morphing shell: smoothly springs between:
-		//   morph = 0 -> Compact Effort + Speed Slider Card (258 x 100, constant height even on Ultra)
-		//   morph = 1 -> Compact 2-Pane Model Picker (328 x 312, NO duplicate right effort pane!)
-		const (
-			effortW float32 = 258
-			effortH float32 = 100
-			modelW  float32 = 328
-			modelH  float32 = 312
-			railW   float32 = 44
-			hdrH    float32 = 36
-			footerH float32 = 34
-		)
-
-		// Track transient Ultra quota notice in the center subtitle slot (~2s then return to model name)
-		now := c.Now()
-		uh := s.ultraHintStateFor(opts.Key)
-		if !uh.initialized {
-			uh.initialized = true
-			uh.wasUltra = isUltra
-			uh.until = time.Time{}
-		} else if isUltra && !uh.wasUltra {
-			uh.wasUltra = true
-			uh.until = now.Add(2000 * time.Millisecond)
-		} else if !isUltra && uh.wasUltra {
-			uh.wasUltra = false
-			uh.until = time.Time{}
-		}
-
-		morphTarget := float32(0)
-		if showFull {
-			morphTarget = 1
-		}
-		morph := clampF32(panel.Spring("morph", morphTarget, ui.SpringOptions{
-			Duration:  270 * time.Millisecond,
-			Bounce:    0.12,
-			Precision: 0.002,
-		}), 0, 1)
-
-		curW := effortW + (modelW-effortW)*morph
-		curH := effortH + (modelH-effortH)*morph
-		curRad := float32(18) - 2*morph
-
-		spdTarget := float32(0)
-		if !showFull && s.quickSpeedMenuOpen && len(speedSpecs) > 1 && opts.OnSelectSpeed != nil {
-			spdTarget = 1
-		}
-		spdAnim := clampF32(panel.Spring("spd-menu", spdTarget, ui.SpringOptions{
-			Duration:  190 * time.Millisecond,
-			Bounce:    0.10,
-			Precision: 0.005,
-		}), 0, 1)
-
-		goToModels := func() {
-			s.quickSpeedMenuOpen = false
-			uh.until = time.Time{}
-			if opts.QuickOpen != nil {
-				*opts.QuickOpen = false
+	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{
+		Placement: overlay.Top,
+	}, func() {
+		s.permissionModeList(c, p, key, effMode, func(opt domain.PermissionMode) {
+			*open = false
+			if onSelect != nil {
+				onSelect(opt)
 			}
-			if opts.FullOpen != nil {
-				*opts.FullOpen = true
-			}
-			s.prepareFullModelPicker(opts.AllowSwitchRT, opts.RuntimeID)
-		}
-		goToEffort := func() {
-			s.modelPermMenuOpen = false
-			s.quickSpeedMenuOpen = false
-			if opts.FullOpen != nil {
-				*opts.FullOpen = false
-			}
-			if opts.QuickOpen != nil {
-				*opts.QuickOpen = true
-			}
-		}
-		afterSelectModel := func(rt, modelID string) {
-			nextLevels := s.pickerEffortsForModel(rt, modelID)
-			if len(nextLevels) >= 2 && opts.QuickOpen != nil {
-				goToEffort()
-			} else {
-				closeAll()
-			}
-		}
-
-		// Render Effort + Speed Quick View content
-		renderEffortView := func() {
-			ui.Column(c).FillWidth().Padding(10, 12, 9, 12).Gap(5).Children(func() {
-				// Top row: [Speed ⚡] | [Effort + Model › hover card] | [Reset ↻]
-				ui.Row(c).FillWidth().Height(38).AlignItems(ui.Start).Gap(4).Children(func() {
-					// Left: Speed tier menu trigger (only when this model supports >1 speed tier)
-					if len(speedSpecs) > 1 && opts.OnSelectSpeed != nil {
-						spBg, spBorder, spFg, spIc := speedTierColors(p, effSpeed)
-						iconSVG := lucide.Zap()
-						if effSpeed == domain.TierUltrafast {
-							iconSVG = spIc
-						}
-						icCol := p.IconMuted
-						if effSpeed != domain.TierStandard {
-							icCol = spFg
-						}
-						spdBtn := ui.ButtonBase(c.Key(opts.Key+"-quick-spd")).Label(s.tr("Speed tier")).
-							Size(26, 26).Radius(8).Center().Shrink(0).Margin(3, 0, 0, 0).
-							Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-						if s.quickSpeedMenuOpen {
-							if effSpeed != domain.TierStandard {
-								spdBtn.Background(spBg).Border(1, spBorder)
-							} else {
-								spdBtn.Background(p.SurfaceHover).Border(1, p.BorderSubtle)
-							}
-						} else if effSpeed != domain.TierStandard {
-							spdBtn.Background(spBg).Border(1, spBorder)
-						} else if spdBtn.Hovered() {
-							spdBtn.Background(p.SurfaceHover).Border(1, ui.Transparent)
-						} else {
-							spdBtn.Border(1, ui.Transparent)
-						}
-						spdBtn.Children(func() {
-							ui.Icon(c, iconSVG).FontSize(14).TextColor(icCol)
-						}).OnClick(func() {
-							s.quickSpeedMenuOpen = !s.quickSpeedMenuOpen
-						})
-						if !s.quickSpeedMenuOpen {
-							curLabel := s.tr("Speed tier")
-							for _, sp := range speedSpecs {
-								if sp.tier == effSpeed {
-									curLabel = sp.label + " · " + s.speedMenuSubtitle(sp)
-									break
-								}
-							}
-							overlay.Tooltip(c, spdBtn, curLabel, overlay.TooltipProps{})
-						}
-					} else {
-						ui.Box(c).Size(26, 26).Shrink(0)
-					}
-
-					// Center: Unified clickable hover-card wrapping Effort title + Model › switcher
-					titleColTarget := p.Text
-					if isUltra {
-						titleColTarget = ultraAccentColor(p.Dark)
-					}
-					titleCol := panel.AnimateColor("quick-eff-title-col", titleColTarget, ui.Animation{
-						Duration:  220 * time.Millisecond,
-						Oklab:     true,
-						NonMotion: true,
-					})
-					ui.Column(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
-						mBtn := ui.ButtonBase(c.Key(opts.Key+"-open-models")).Label(s.tr("Select model") + ": " + shownModel).
-							Padding(3, 8, 4, 8).MinWidth(136).Radius(10).AlignItems(ui.Center).Justify(ui.Center).
-							Background(p.SurfaceHover.Alpha(0)).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-						if mBtn.Pressed() {
-							mBtn.Background(p.SurfacePressed)
-						} else if mBtn.Hovered() {
-							mBtn.Background(p.SurfaceHover)
-							if !uh.until.IsZero() {
-								uh.until = time.Time{}
-							}
-						}
-						subCol := p.TextMuted
-						chevCol := p.TextSubtle
-						if mBtn.Hovered() {
-							subCol = p.Text
-							chevCol = p.TextMuted
-						}
-
-						showUltraHint := !showFull && isUltra && !uh.until.IsZero() && now.Before(uh.until)
-						if showUltraHint {
-							if rem := uh.until.Sub(now); rem > 0 {
-								c.After(rem)
-							}
-						}
-						hintTarget := float32(0)
-						if showUltraHint {
-							hintTarget = 1
-						}
-						hintMix := clampF32(panel.Spring("ultra-hint-mix", hintTarget, ui.SpringOptions{
-							Duration:  220 * time.Millisecond,
-							Bounce:    0.08,
-							Precision: 0.005,
-						}), 0, 1)
-
-						renderModelSub := func() {
-							ui.Row(c).Gap(2.5).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-								ui.Text(c, shownModel).FontSize(11.5).FontWeight(460).
-									TextColor(subCol).SingleLine().Ellipsis("…").MaxWidth(122)
-								ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(chevCol).Shrink(0)
-							})
-						}
-						renderUltraHintSub := func() {
-							ui.Text(c, s.tr("Uses quota faster")).FontSize(11).FontWeight(540).
-								TextColor(ultraAccentColor(p.Dark).Alpha(0.92)).SingleLine()
-						}
-
-						mBtn.Children(func() {
-							ui.Column(c).Gap(1).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, s.effortLabel(effActive)).FontSize(15).FontWeight(650).
-									TextColor(titleCol).SingleLine()
-								ui.Box(c).Width(136).Height(16).Center().Clip().Children(func() {
-									switch {
-									case hintMix <= 0.01 && hintTarget == 0:
-										renderModelSub()
-									case hintMix >= 0.99 && hintTarget == 1:
-										renderUltraHintSub()
-									default:
-										modOp := clampF32(1.0-hintMix*1.7, 0, 1)
-										if modOp > 0.01 {
-											ui.Box(c).Absolute().Fill().Center().
-												Opacity(modOp).Translate(0, -6*hintMix).Children(renderModelSub)
-										}
-										hintOp := clampF32((hintMix-0.25)/0.75, 0, 1)
-										if hintOp > 0.01 {
-											ui.Box(c).Absolute().Fill().Center().
-												Opacity(hintOp).Translate(0, 6*(1-hintMix)).Children(renderUltraHintSub)
-										}
-									}
-								})
-							})
-						}).OnClick(goToModels)
-					})
-
-					// Right: Reset to model default thinking level
-					atDefault := defEff == domain.EffortDefault || effActive == defEff
-					rstBtn := ui.ButtonBase(c.Key(opts.Key+"-quick-reset")).Label(s.tr("Reset thinking level")).
-						Size(26, 26).Radius(8).Center().Shrink(0).Margin(3, 0, 0, 0).
-						Disabled(atDefault).Transition(uiButtonTransition)
-					if atDefault {
-						rstBtn.Opacity(0.36)
-					} else {
-						rstBtn.Cursor(ui.CursorPointer)
-						if rstBtn.Hovered() {
-							rstBtn.Background(p.SurfaceHover)
-						}
-					}
-					rstBtn.Children(func() {
-						ui.Icon(c, lucide.RotateCcw()).FontSize(13.5).TextColor(p.IconMuted)
-					}).OnClick(func() {
-						if opts.OnSelectEffort != nil {
-							opts.OnSelectEffort(domain.EffortDefault)
-						}
-					})
-					overlay.Tooltip(c, rstBtn, s.tr("Reset thinking level"), overlay.TooltipProps{})
-				})
-
-				// Compact GPU-cached tactile speed/cosmic particle slider
-				s.tactileEffortSlider(c, p, opts.Key+"-quick-tactile", levels, effActive, effSpeed, false, func(next domain.EffortLevel) {
-					if opts.OnSelectEffort != nil {
-						opts.OnSelectEffort(next)
-					}
-				})
-			})
-		}
-
-		// Render Focused 2-Pane Model Picker View (Agent Rail + Search & Grouped Model List, NO duplicate effort pane!)
-		renderModelListView := func() {
-			type modelCandidate struct {
-				rt   string
-				info domain.ModelInfo
-			}
-
-			var runtimesToList []string
-			if !opts.AllowSwitchRT {
-				runtimesToList = []string{opts.RuntimeID}
-			} else if s.modelProviderTab != "" {
-				runtimesToList = []string{s.modelProviderTab}
-			} else {
-				runtimesToList = domain.KnownRuntimes
-			}
-
-			query := strings.ToLower(strings.TrimSpace(s.modelSearch))
-			activeModel := strings.TrimSpace(opts.Model)
-			var candidates []modelCandidate
-			var unavailableRTs []string
-			exactMatch := false
-			anyLoading := false
-
-			for _, rt := range runtimesToList {
-				if opts.AllowSwitchRT && !s.probes[rt].Available {
-					if s.isProbingRuntime(rt) {
-						anyLoading = true
-					} else {
-						unavailableRTs = append(unavailableRTs, rt)
-					}
-					continue
-				}
-				models := append([]domain.ModelInfo(nil), s.runtimeModels(rt)...)
-				if len(models) == 0 && s.isProbingRuntime(rt) {
-					anyLoading = true
-				}
-				if rt == opts.RuntimeID && activeModel != "" && !s.hasLiveModel(rt, activeModel) {
-					models = append([]domain.ModelInfo{{ID: activeModel, Name: activeModel}}, models...)
-				}
-				for _, m := range models {
-					if query != "" &&
-						!strings.Contains(strings.ToLower(m.Name), query) &&
-						!strings.Contains(strings.ToLower(m.ID), query) &&
-						!strings.Contains(strings.ToLower(m.ResolvedID), query) &&
-						!strings.Contains(strings.ToLower(runtimeName(rt)), query) &&
-						!strings.Contains(strings.ToLower(rt), query) {
-						continue
-					}
-					if query != "" && m.MatchesID(s.modelSearch) {
-						exactMatch = true
-					}
-					candidates = append(candidates, modelCandidate{rt: rt, info: m})
-				}
-			}
-
-			var favCandidates, regularCandidates []modelCandidate
-			for _, cand := range candidates {
-				if s.isFavoriteModel(cand.rt, cand.info.ID) {
-					favCandidates = append(favCandidates, cand)
-				} else {
-					regularCandidates = append(regularCandidates, cand)
-				}
-			}
-			orderedCandidates := make([]modelCandidate, 0, len(candidates))
-			orderedCandidates = append(orderedCandidates, favCandidates...)
-			orderedCandidates = append(orderedCandidates, regularCandidates...)
-
-			railBg := p.Sidebar
-			if p.Dark {
-				railBg = p.Canvas
-			}
-
-			ui.Column(c).Fill().Children(func() {
-				// Top aligned header across both panes: [‹ Back] | [🔍 Search models…  count]
-				ui.Row(c).FillWidth().Height(hdrH).AlignItems(ui.Center).Shrink(0).
-					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-					// Top-left cell (44px): Back button to morph smoothly back to Effort Card
-					ui.Row(c).Width(railW).FillHeight().Center().Shrink(0).
-						Background(railBg).BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-						if canQuick {
-							bk := ui.ButtonBase(c.Key(opts.Key+"-back-effort")).Label(s.tr("Back")).
-								Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-							if bk.Hovered() {
-								bk.Background(p.SurfaceHover)
-							}
-							bk.Children(func() {
-								ui.Icon(c, lucide.ChevronLeft()).FontSize(14.5).TextColor(p.TextMuted)
-							}).OnClick(goToEffort)
-							overlay.Tooltip(c, bk, s.tr("Thinking level"), overlay.TooltipProps{})
-						} else {
-							modelLogo(c, opts.RuntimeID, effModelID, 15)
-						}
-					})
-
-					// Search input bar
-					searchWrap := ui.Row(c).Grow(1).MinWidth(0).FillHeight().Padding(0, 10).Gap(6).AlignItems(ui.Center)
-					searchWrap.Children(func() {
-						sIconCol := p.IconMuted
-						if searchWrap.FocusWithin() || s.modelSearch != "" {
-							sIconCol = p.Accent
-						}
-						ui.Icon(c, lucide.Search()).FontSize(13).TextColor(sIconCol).Shrink(0)
-						in := ui.TextInputBase(c.Key(opts.Key+"-search"), &s.modelSearch).
-							Placeholder(s.tr("Search models…")).PlaceholderColor(p.TextSubtle).
-							Label(s.tr("Search models…")).Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false)
-						if s.modelSearchFocus && showFull {
-							s.modelSearchFocus = false
-							in.Focus()
-						}
-						in.OnTextKey(func(tk ui.TextKey) bool {
-							switch tk.Key {
-							case ui.KeyEscape:
-								closeAll()
-								return true
-							case ui.KeyEnter:
-								raw := strings.TrimSpace(tk.Text())
-								if len(orderedCandidates) > 0 && (raw == "" || exactMatch) {
-									chosen := orderedCandidates[0]
-									if opts.OnSelectModel != nil {
-										opts.OnSelectModel(chosen.rt, chosen.info.ID)
-									}
-									afterSelectModel(chosen.rt, chosen.info.ID)
-									return true
-								}
-								if raw != "" {
-									targetRT := opts.RuntimeID
-									if opts.AllowSwitchRT && s.modelProviderTab != "" {
-										targetRT = s.modelProviderTab
-									}
-									if opts.OnSelectModel != nil {
-										opts.OnSelectModel(targetRT, raw)
-									}
-									s.modelSearch = ""
-									afterSelectModel(targetRT, raw)
-									return true
-								}
-							}
-							if tk.Mods == ui.Cmd && tk.Key >= ui.Key1 && tk.Key <= ui.Key9 {
-								idx := int(tk.Key - ui.Key1)
-								if idx >= 0 && idx < len(orderedCandidates) {
-									chosen := orderedCandidates[idx]
-									if opts.OnSelectModel != nil {
-										opts.OnSelectModel(chosen.rt, chosen.info.ID)
-									}
-									afterSelectModel(chosen.rt, chosen.info.ID)
-									return true
-								}
-							}
-							return false
-						})
-						if s.modelSearch != "" {
-							clr := ui.ButtonBase(c.Key(opts.Key+"-search-clr")).Label(s.tr("Clear search")).
-								Size(17, 17).Radius(9).Center().Shrink(0).Cursor(ui.CursorPointer)
-							if clr.Hovered() {
-								clr.Background(p.SurfaceHover)
-							}
-							clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
-								OnClick(func() { s.modelSearch = ""; s.modelSearchFocus = true })
-						} else if len(orderedCandidates) > 0 {
-							ui.Text(c, fmt.Sprint(len(orderedCandidates))).Font("monospace").FontFeatures("tnum").
-								FontSize(10.5).TextColor(p.TextSubtle).Padding(1, 5).Radius(999).
-								Background(p.Surface).SingleLine().Shrink(0)
-						}
-					})
-				})
-
-				// Main 2-pane body: [Provider Rail] | [Scrollable Grouped Model List]
-				ui.Row(c).FillWidth().Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-					// Pane 1: Soft-tinted Left Provider Rail with spring-sliding active indicator
-					railCol := ui.Column(c.Key(opts.Key+"-rail")).Width(railW).Shrink(0).FillHeight().
-						Padding(6, 0).Gap(3).AlignItems(ui.Center).
-						Background(railBg).BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle)
-
-					activeRailIdx := 0
-					if opts.AllowSwitchRT {
-						for i, rtID := range domain.KnownRuntimes {
-							if s.modelProviderTab == rtID {
-								activeRailIdx = i + 1
-								break
-							}
-						}
-					}
-					targetRailY := float32(6 + 8)
-					if opts.AllowSwitchRT && activeRailIdx > 0 {
-						targetRailY = float32(6+32+3+7+3+(activeRailIdx-1)*35) + 8
-					}
-					animRailY := railCol.Spring("rail-y", targetRailY, ui.SpringOptions{
-						Duration: 220 * time.Millisecond,
-						Bounce:   0.16,
-					})
-
-					railCol.Children(func() {
-						if len(domain.KnownRuntimes) <= 5 || !opts.AllowSwitchRT {
-							ui.Box(c).Absolute().Right(1).Top(animRailY).Width(2.5).Height(16).Radius(2).Background(p.Accent)
-						}
-
-						railBtn := func(keyID, label, tip string, active, enabled, showDot bool, renderIcon func()) {
-							item := ui.Row(c).FillWidth().Height(32).AlignItems(ui.Center).Justify(ui.Center)
-							item.Children(func() {
-								b := ui.ButtonBase(c.Key(opts.Key+"-rail-"+keyID)).Label(label).
-									Size(30, 30).Radius(8).Center().Disabled(!enabled).Transition(uiButtonTransition)
-								if !enabled {
-									b.Opacity(0.35).Cursor(ui.CursorNotAllowed)
-								} else {
-									b.Cursor(ui.CursorPointer)
-									if active {
-										b.Background(p.SurfaceRaised).Border(1, p.Border)
-									} else if b.Hovered() {
-										b.Background(p.SurfaceHover)
-									}
-								}
-								b.Children(func() {
-									renderIcon()
-									if showDot {
-										ui.Box(c).Absolute().Top(3).Right(3).Size(5, 5).Radius(3).
-											Background(p.Warning).Border(1, railBg)
-									}
-								}).OnClick(func() {
-									s.modelProviderTab = keyID
-								})
-								if tip != "" {
-									overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
-								}
-							})
-						}
-
-						if opts.AllowSwitchRT {
-							railBtn("", s.tr("All models"), s.tr("Favorites & all models"), s.modelProviderTab == "", true, false, func() {
-								col := p.IconMuted
-								if s.modelProviderTab == "" {
-									col = ui.Hex("#F59E0B")
-								}
-								ui.Icon(c, lucide.Star()).FontSize(15).TextColor(col)
-							})
-							ui.Box(c).Width(20).Height(1).Background(p.BorderSubtle).Margin(3, 0)
-							renderProviders := func() {
-								for _, rtID := range domain.KnownRuntimes {
-									rt := rtID
-									active := s.modelProviderTab == rt
-									n := len(s.runtimeModels(rt))
-									tip := runtimeName(rt)
-									if n > 0 {
-										tip = fmt.Sprintf("%s · %d", runtimeName(rt), n)
-									}
-									unavailable := !s.probes[rt].Available && !s.isProbingRuntime(rt)
-									railBtn(rt, runtimeName(rt), tip, active, true, unavailable, func() {
-										runtimeLogo(c, rt, 16)
-									})
-								}
-							}
-							if len(domain.KnownRuntimes) > 5 {
-								ui.Scroll(c.Key(opts.Key+"-rail-scroll")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-									ui.Column(c).FillWidth().Gap(3).AlignItems(ui.Center).Children(renderProviders)
-								})
-							} else {
-								renderProviders()
-							}
-						} else {
-							railBtn(opts.RuntimeID, runtimeName(opts.RuntimeID), runtimeName(opts.RuntimeID), true, true, false, func() {
-								runtimeLogo(c, opts.RuntimeID, 16)
-							})
-						}
-					})
-
-					// Pane 2: Focused Model List (clicking a model selects it & morphs straight to Thinking Level!)
-					ui.Scroll(c.Key(opts.Key+"-models-scroll")).Grow(1).MinWidth(0).FillHeight().Children(func() {
-						ui.Column(c).FillWidth().Padding(5, 11, 6, 6).Gap(1.5).Children(func() {
-							renderModelRow := func(rowIdx int, item modelCandidate, keyPrefix string) {
-								selected := item.rt == opts.RuntimeID &&
-									(item.info.MatchesID(activeModel) ||
-										(activeModel == "" && item.info.MatchesID(opts.FallbackModel)) ||
-										(activeModel == "" && opts.FallbackModel == "" && item.info.IsDefault))
-								fav := s.isFavoriteModel(item.rt, item.info.ID)
-								starClicked := false
-
-								row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%s-%s-%s", opts.Key, keyPrefix, item.rt, item.info.ID))).
-									Label(item.info.Name).FillWidth().Height(29).Padding(0, 7, 0, 8).Gap(6).Radius(7).
-									AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-								if selected {
-									row.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24))
-								} else if row.Hovered() {
-									row.Background(p.SurfaceHover).Border(1, ui.Transparent)
-								} else {
-									row.Border(1, ui.Transparent)
-								}
-								row.Children(func() {
-									modelLogo(c, item.rt, item.info.ID, 14.5)
-									weight := 490
-									if selected {
-										weight = 620
-									}
-									ui.Text(c, item.info.Name).FontSize(12).FontWeight(weight).TextColor(p.Text).
-										SingleLine().Ellipsis("…").MinWidth(0)
-									if item.info.IsDefault {
-										ui.Text(c, s.tr("Effort default")).FontSize(9).FontWeight(540).TextColor(p.TextSubtle).
-											Padding(1, 4).Radius(4).Background(p.Surface).Border(1, p.BorderSubtle).SingleLine().Shrink(0)
-									}
-									ui.Spacer(c)
-
-									ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-										if fav || row.Hovered() {
-											starTip := s.tr("Add to favorites")
-											if fav {
-												starTip = s.tr("Remove from favorites")
-											}
-											stBtn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-star-%s-%s-%s", opts.Key, keyPrefix, item.rt, item.info.ID))).
-												Label(starTip + ": " + item.info.Name).
-												Size(18, 18).Radius(5).Center().Cursor(ui.CursorPointer)
-											if stBtn.Hovered() {
-												stBtn.Background(p.SurfaceHover)
-											}
-											stCol := p.IconMuted
-											if fav {
-												stCol = ui.Hex("#F59E0B")
-											}
-											stBtn.Children(func() {
-												ui.Icon(c, lucide.Star()).FontSize(11).TextColor(stCol)
-											})
-											overlay.Tooltip(c, stBtn, starTip, overlay.TooltipProps{})
-											if stBtn.Clicked() {
-												starClicked = true
-												s.toggleFavoriteModel(item.rt, item.info.ID)
-											}
-										}
-										if rowIdx < 9 {
-											ui.Text(c, shortcut(fmt.Sprint(rowIdx+1))).Font("monospace").FontFeatures("tnum").
-												FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine()
-										}
-										if selected {
-											ui.Icon(c, lucide.Check()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
-										}
-									})
-								})
-								if row.Clicked() && !starClicked {
-									if opts.OnSelectModel != nil {
-										opts.OnSelectModel(item.rt, item.info.ID)
-									}
-									afterSelectModel(item.rt, item.info.ID)
-								}
-							}
-
-							rowIdx := 0
-							if len(favCandidates) > 0 {
-								ui.Row(c).FillWidth().Padding(3, 7, 2, 7).Gap(4).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, lucide.Star()).FontSize(10.5).TextColor(ui.Hex("#F59E0B")).Shrink(0)
-									ui.Text(c, s.tr("Favorites")).FontSize(10.5).FontWeight(600).TextColor(p.TextSubtle).SingleLine()
-								})
-								for _, item := range favCandidates {
-									renderModelRow(rowIdx, item, "fav")
-									rowIdx++
-								}
-								if len(regularCandidates) > 0 {
-									ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(3, 5)
-								}
-							}
-
-							multiProvider := opts.AllowSwitchRT && s.modelProviderTab == "" && len(runtimesToList) > 1
-							lastRT := ""
-							for _, item := range regularCandidates {
-								if multiProvider && item.rt != lastRT {
-									if lastRT != "" {
-										ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 5, 2, 5)
-									}
-									ui.Row(c).FillWidth().Padding(3, 7, 2, 7).Gap(5).AlignItems(ui.Center).Children(func() {
-										runtimeLogo(c, item.rt, 11.5)
-										ui.Text(c, runtimeName(item.rt)).FontSize(10.5).FontWeight(600).TextColor(p.TextSubtle).SingleLine()
-									})
-									lastRT = item.rt
-								}
-								renderModelRow(rowIdx, item, "m")
-								rowIdx++
-							}
-
-							if len(orderedCandidates) > 0 && anyLoading && query == "" {
-								ui.Row(c).FillWidth().Padding(5, 8).Gap(6).AlignItems(ui.Center).Children(func() {
-									spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(11.5).TextColor(p.Accent).Shrink(0)
-									spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
-									ui.Text(c, s.tr("Loading models…")).FontSize(11).TextColor(p.TextSubtle)
-								})
-							}
-
-							if raw := strings.TrimSpace(s.modelSearch); raw != "" && !exactMatch {
-								targetRT := opts.RuntimeID
-								if opts.AllowSwitchRT && s.modelProviderTab != "" {
-									targetRT = s.modelProviderTab
-								}
-								customRow := ui.ButtonBase(c.Key(opts.Key+"-use-custom")).Label(raw).
-									FillWidth().Height(29).Padding(0, 8).Gap(6).Radius(7).
-									AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
-									Background(p.AccentSurface).Transition(uiButtonTransition)
-								customRow.Children(func() {
-									ui.Icon(c, lucide.Plus()).FontSize(13).TextColor(p.Accent).Shrink(0)
-									ui.Text(c, s.tr("Use custom model")+": "+raw).FontSize(12).FontWeight(560).TextColor(p.Accent).
-										SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								}).OnClick(func() {
-									if opts.OnSelectModel != nil {
-										opts.OnSelectModel(targetRT, raw)
-									}
-									s.modelSearch = ""
-									afterSelectModel(targetRT, raw)
-								})
-							}
-
-							for _, rtID := range unavailableRTs {
-								rt := rtID
-								installing := s.installJobs[rt].State == app.InstallRunning
-								ui.Row(c).FillWidth().Padding(6, 8).Gap(6).Radius(7).AlignItems(ui.Center).
-									Background(p.Surface.Alpha(0.65)).Children(func() {
-									ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Opacity(0.7).Children(func() {
-										runtimeLogo(c, rt, 14)
-										ui.Text(c, runtimeName(rt)).FontSize(12).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-									})
-									if installing {
-										ui.Text(c, s.tr("Installing…")).FontSize(10.5).FontWeight(560).TextColor(p.Accent).SingleLine()
-									} else {
-										inst := ui.ButtonBase(c.Key(opts.Key+"-inst-"+rt)).Label(s.tr("Install now")+" "+runtimeName(rt)).
-											Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-											Cursor(ui.CursorPointer).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32))
-										if inst.Hovered() {
-											inst.Background(p.Accent.Alpha(0.22))
-										}
-										inst.Children(func() {
-											ui.Icon(c, lucide.Download()).FontSize(10.5).TextColor(p.Accent).Shrink(0)
-											ui.Text(c, s.tr("Install")).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
-										}).OnClick(func() {
-											closeAll()
-											s.openSettings(1, rt)
-											s.startInstall(rt, "")
-										})
-									}
-								})
-							}
-
-							if len(orderedCandidates) == 0 && len(unavailableRTs) == 0 && query == "" {
-								if anyLoading {
-									ui.Row(c).FillWidth().Padding(20, 10).Gap(7).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-										spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13).TextColor(p.Accent).Shrink(0)
-										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
-										ui.Text(c, s.tr("Loading models from local CLI…")).FontSize(12).TextColor(p.TextMuted)
-									})
-								} else {
-									ui.Column(c).FillWidth().Padding(18, 10).Gap(8).AlignItems(ui.Center).Children(func() {
-										ui.Text(c, s.tr("No models available")).FontSize(12).TextColor(p.TextMuted)
-										ref := ui.ButtonBase(c.Key(opts.Key+"-reprobe")).Label(s.tr("Re-detect")).
-											Height(24).Padding(0, 9).Gap(5).Radius(6).AlignItems(ui.Center).
-											Cursor(ui.CursorPointer).Background(p.Surface).Border(1, p.BorderSubtle).
-											Transition(uiButtonTransition)
-										if ref.Hovered() {
-											ref.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-										}
-										ref.Children(func() {
-											ui.Icon(c, lucide.RefreshCw()).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
-											ui.Text(c, s.tr("Re-detect")).FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
-										}).OnClick(s.probeForce)
-									})
-								}
-							}
-						})
-					})
-				})
-
-				// Compact Bottom Footer Bar (34px): Settings | Quick hint | Permission Mode pill
-				ui.Row(c).FillWidth().Height(footerH).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
-					Background(railBg.Alpha(0.65)).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-					cfgBtn := ui.ButtonBase(c.Key(opts.Key+"-settings")).Label(s.tr("Settings")).
-						Height(23).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-					if cfgBtn.Hovered() {
-						cfgBtn.Background(p.SurfaceHover)
-					}
-					cfgBtn.Children(func() {
-						ui.Icon(c, lucide.Settings()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-						ui.Text(c, s.tr("Settings")).FontSize(11.5).FontWeight(520).TextColor(p.TextMuted).SingleLine()
-					}).OnClick(func() {
-						closeAll()
-						s.openSettings(1, opts.RuntimeID)
-					})
-
-					ui.Text(c, shortcut("1–9")).Font("monospace").FontFeatures("tnum").
-						FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine()
-
-					ui.Spacer(c)
-
-					if opts.OnSelectMode != nil {
-						effMode := domain.NormalizePermissionMode(opts.PermissionMode)
-						pBtn := ui.ButtonBase(c.Key(opts.Key+"-perm-menu")).Label(s.permissionModeFullLabel(effMode)).
-							Height(23).Padding(0, 8).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-							Background(p.SurfaceRaised).Border(1, p.BorderSubtle).
-							Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-						if pBtn.Hovered() || s.modelPermMenuOpen {
-							pBtn.Background(p.SurfaceHover).BorderColor(p.Border)
-						}
-						fg := p.TextMuted
-						if s.modelPermMenuOpen || effMode != domain.DefaultPermissionMode {
-							fg = p.Text
-						}
-						pBtn.Children(func() {
-							ui.Icon(c, permissionModeIcon(effMode)).FontSize(12).TextColor(fg).Shrink(0)
-							ui.Text(c, s.permissionModeFullLabel(effMode)).FontSize(11.5).FontWeight(540).TextColor(fg).SingleLine()
-							ui.Icon(c, lucide.ChevronUp()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-						}).OnClick(func() {
-							s.modelPermMenuOpen = !s.modelPermMenuOpen
-						})
-					}
-				})
-
-				// Inline permission sub-popover rendered inside the compact panel bounds
-				if opts.OnSelectMode != nil && s.modelPermMenuOpen {
-					effMode := domain.NormalizePermissionMode(opts.PermissionMode)
-					ui.Box(c.Key(opts.Key+"-perm-inline-pop")).Absolute().Right(8).Bottom(38).
-						Padding(6).Radius(11).Background(p.SurfaceRaised).Border(1, p.Border).
-						Shadow(0, 10, 28, 0, p.Shadow).Children(func() {
-						s.permissionModeList(c, p, opts.Key+"-perm-menu", effMode, func(opt domain.PermissionMode) {
-							s.modelPermMenuOpen = false
-							opts.OnSelectMode(opt)
-						})
-					})
-				}
-			})
-		}
-
-		// Compose transparent vertical wrapper: optional animated Speed Menu above + unified morphing card below
-		panel.Children(func() {
-			ui.Column(c).Gap(6).AlignItems(ui.End).Children(func() {
-				// Animated Speed Menu floating cleanly above ⚡ (only in Effort Mode)
-				if (spdAnim > 0.01 || spdTarget > 0) && len(speedSpecs) > 1 && opts.OnSelectSpeed != nil {
-					spdWrap := ui.Row(c).Width(curW).Justify(ui.Start)
-					spdWrap.Children(func() {
-						menu := ui.Column(c.Key(opts.Key+"-quick-spd-menu")).Width(224).Padding(6).Gap(2).Radius(16).
-							Background(p.SurfaceRaised).Border(1, p.Border).Shadow(0, 12, 32, 0, p.Shadow).
-							Opacity(clampF32(max(float32(0.02), spdAnim), 0, 1)).Translate(0, (1-spdAnim)*6)
-						if spdTarget == 0 {
-							menu.PassThrough()
-						}
-						menu.Children(func() {
-							for _, spec := range speedSpecs {
-								sp := spec
-								isCur := effSpeed == sp.tier
-								row := ui.ButtonBase(c.Key(opts.Key+"-qspd-"+string(sp.tier))).Label(sp.label).
-									FillWidth().Padding(8, 10).Gap(10).Radius(10).
-									AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-								if isCur {
-									row.Background(p.Surface)
-								} else if row.Hovered() {
-									row.Background(p.SurfaceHover)
-								}
-								row.Children(func() {
-									ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-										weight := 540
-										if isCur {
-											weight = 620
-										}
-										ui.Text(c, sp.label).FontSize(13).FontWeight(weight).TextColor(p.Text).SingleLine()
-										ui.Text(c, s.speedMenuSubtitle(sp)).FontSize(11).LineHeight(1.32).TextColor(p.TextMuted)
-									})
-									if isCur {
-										ui.Icon(c, lucide.Check()).FontSize(14).TextColor(p.Text).Shrink(0)
-									}
-								}).OnClick(func() {
-									opts.OnSelectSpeed(sp.tier)
-									s.quickSpeedMenuOpen = false
-								})
-							}
-						})
-					})
-				}
-
-				// ONE unified spring-morphing card shell shared across Effort Mode <-> Model Picker Mode
-				borderCol := p.Border
-				if isUltra && morph < 0.99 {
-					borderCol = p.Border.Mix(ultraAccentColor(p.Dark).Alpha(0.38), 1-morph)
-				}
-				card := ui.Box(c.Key(opts.Key+"-morph-card")).Size(curW, curH).Radius(curRad).
-					Background(p.SurfaceRaised).Border(1, borderCol).Shadow(0, 14, 36, 0, p.Shadow).Clip()
-
-				card.Children(func() {
-					switch {
-					case morph <= 0.005 && !showFull:
-						// Pure resting Effort + Speed Card (zero extra layers)
-						renderEffortView()
-					case morph >= 0.995 && showFull:
-						// Pure resting 2-Pane Model Picker (zero particle animation frames)
-						renderModelListView()
-					default:
-						// Active spring morph: bottom-right-grounded Dynamic-Island crossfade + directional push/pop slide.
-						// Because the popover anchors its bottom-right corner above the trigger pill, anchoring effLayer
-						// to Right(0).Bottom(0) keeps it visually grounded in place as the card expands up & left.
-						effOpacity := clampF32(1.0-morph*2.4, 0, 1)
-						if effOpacity > 0.01 || !showFull {
-							effLayer := ui.Box(c.Key(opts.Key+"-morph-eff")).Absolute().Right(0).Bottom(0).Width(effortW).Height(effortH).
-								Opacity(max(float32(0.02), effOpacity)).Translate(-22*morph, 0)
-							if showFull {
-								effLayer.PassThrough()
-							}
-							effLayer.Children(renderEffortView)
-						}
-						modOpacity := clampF32((morph-0.24)/0.76, 0, 1)
-						if modOpacity > 0.01 || showFull {
-							modLayer := ui.Box(c.Key(opts.Key+"-morph-mod")).Absolute().Left(0).Top(0).Width(modelW).Height(modelH).
-								Opacity(max(float32(0.02), modOpacity)).Translate(22*(1-morph), 0)
-							if !showFull {
-								modLayer.PassThrough()
-							}
-							modLayer.Children(renderModelListView)
-						}
-					}
-				})
-			})
 		})
 	})
 }

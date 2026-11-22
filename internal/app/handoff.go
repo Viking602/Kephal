@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"akivli/internal/domain"
+	agent "akivli/internal/runtime"
 )
 
 const (
@@ -64,26 +65,7 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 		}
 		switch e.Kind {
 		case "input":
-			txt := normalizeHandoffText(e.Text)
-			if len(e.Attachments) > 0 {
-				var attNotes []string
-				for _, att := range e.Attachments {
-					if p := strings.TrimSpace(att.Path); p != "" {
-						name := strings.TrimSpace(att.Name)
-						if name == "" {
-							name = "image.png"
-						}
-						attNotes = append(attNotes, fmt.Sprintf("[Attached image %q at %s]", name, p))
-					}
-				}
-				if len(attNotes) > 0 {
-					if txt != "" {
-						txt += "\n" + strings.Join(attNotes, "\n")
-					} else {
-						txt = strings.Join(attNotes, "\n")
-					}
-				}
-			}
+			txt := agent.AppendAttachmentPaths(normalizeHandoffText(e.Text), e.Attachments)
 			if txt == "" {
 				continue
 			}

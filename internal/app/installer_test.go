@@ -3,12 +3,17 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"akivli/internal/domain"
 	"akivli/internal/ipc"
 	agent "akivli/internal/runtime"
 	"akivli/internal/store"
@@ -110,5 +115,151 @@ func TestInAppInstallerLifecycle(t *testing.T) {
 	}
 	if status.Jobs["codex"].State != InstallFailed || !strings.Contains(status.Jobs["codex"].Output, "download error") {
 		t.Fatalf("failed install was not captured: %+v", status.Jobs["codex"])
+	}
+}
+
+type versionedProbeRuntime struct {
+	mu      sync.Mutex
+	version string
+	latest  string
+}
+
+func (v *versionedProbeRuntime) Probe(context.Context) agent.Info {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return agent.Info{
+		Name:            "AGY",
+		Path:            "/bin/agy",
+		Version:         v.version,
+		LatestVersion:   v.latest,
+		UpdateAvailable: agent.IsNewerVersion(v.version, v.latest),
+		Available:       true,
+	}
+}
+
+func (v *versionedProbeRuntime) Execute(context.Context, agent.Spec, agent.Sink, <-chan agent.Control) agent.Outcome {
+	return agent.Result(domain.Completed, "")
+}
+
+func TestResolveInstallCommandUsesNativeUpdateForInstalledCLI(t *testing.T) {
+	ctx := context.Background()
+	fakeDir := t.TempDir()
+	fakeName := "fake-agy"
+	if goruntime.GOOS == "windows" {
+		fakeName = "fake-agy.exe"
+	}
+	fakePath := filepath.Join(fakeDir, fakeName)
+	if err := os.WriteFile(fakePath, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd, method, err := resolveInstallCommand(ctx, "agy", "official", true, domain.RuntimeConfig{Executable: fakePath})
+	if err != nil {
+		t.Fatalf("resolveInstallCommand update: %v", err)
+	}
+	if method != "official" || !strings.EqualFold(cmd.Path, fakePath) || !slices.Equal(cmd.Args[len(cmd.Args)-1:], []string{"update"}) {
+		t.Fatalf("expected `<cli> update` for already-installed AGY, got method=%q path=%q args=%v", method, cmd.Path, cmd.Args)
+	}
+
+	cmdCodex, _, err := resolveInstallCommand(ctx, "codex", "official", true, domain.RuntimeConfig{Executable: fakePath})
+	if err != nil {
+		t.Fatalf("resolveInstallCommand codex update: %v", err)
+	}
+	if !strings.EqualFold(cmdCodex.Path, fakePath) || !slices.Equal(cmdCodex.Args[len(cmdCodex.Args)-1:], []string{"update"}) {
+		t.Fatalf("expected `<codex> update`, got path=%q args=%v", cmdCodex.Path, cmdCodex.Args)
+	}
+
+	cmdNPM, _, err := resolveInstallCommand(ctx, "codex", "npm", true, domain.RuntimeConfig{})
+	if err != nil {
+		t.Fatalf("resolveInstallCommand npm update: %v", err)
+	}
+	if !slices.Contains(cmdNPM.Args, "@openai/codex@latest") {
+		t.Fatalf("expected npm @latest package for codex update, got args=%v", cmdNPM.Args)
+	}
+
+	if goruntime.GOOS == "windows" {
+		cmdWG, _, err := resolveInstallCommand(ctx, "codex", "winget", true, domain.RuntimeConfig{})
+		if err != nil {
+			t.Fatalf("resolveInstallCommand winget update: %v", err)
+		}
+		if len(cmdWG.Args) < 2 || cmdWG.Args[1] != "upgrade" {
+			t.Fatalf("expected `winget upgrade` for update action, got args=%v", cmdWG.Args)
+		}
+	}
+}
+
+func TestUpdateDetectsNoOpAndRefreshesProbeCacheOnSuccess(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	db, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	rtAdapter := &versionedProbeRuntime{version: "1.5.13", latest: "1.5.14"}
+	a, err := New(ctx, root, db, map[string]agent.Adapter{
+		"codex": scriptedRuntime{}, "claude": scriptedRuntime{}, "agy": rtAdapter,
+	}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); a.Wait() }()
+
+	// Seed probe cache with outdated 1.5.13
+	probed := a.probeRuntimes(ctx, ProbeParams{Runtime: "agy", Force: true})
+	if !probed["agy"].UpdateAvailable {
+		t.Fatalf("expected initial probe to report UpdateAvailable, got %+v", probed["agy"])
+	}
+
+	// 1. No-op updater (exits 0 without changing version) MUST fail cleanly with explanation instead of fake success!
+	a.installer.buildCmd = func(c context.Context, rt, method string) (*exec.Cmd, string, error) {
+		if goruntime.GOOS == "windows" {
+			return exec.CommandContext(c, "cmd.exe", "/c", "echo already installed noop"), "official", nil
+		}
+		return exec.CommandContext(c, "sh", "-c", "echo already installed noop"), "official", nil
+	}
+	if _, err := a.startInstall(ctx, InstallParams{Runtime: "agy", Update: true}); err != nil {
+		t.Fatalf("startInstall noop: %v", err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := a.installStatus().Jobs["agy"]; st.State != InstallRunning {
+			if st.State != InstallFailed || st.Action != "update" || !strings.Contains(st.Message, "1.5.13") || !strings.Contains(st.Output, "already installed noop") {
+				t.Fatalf("expected no-op update to fail with diagnostic + preserved log, got %+v", st)
+			}
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 2. Real updater bumps version to 1.5.14 -> succeeds and refreshes probe cache immediately!
+	a.installer.buildCmd = func(c context.Context, rt, method string) (*exec.Cmd, string, error) {
+		rtAdapter.mu.Lock()
+		rtAdapter.version = "1.5.14"
+		rtAdapter.mu.Unlock()
+		if goruntime.GOOS == "windows" {
+			return exec.CommandContext(c, "cmd.exe", "/c", "echo updated agy to 1.5.14"), "official", nil
+		}
+		return exec.CommandContext(c, "sh", "-c", "echo updated agy to 1.5.14"), "official", nil
+	}
+	if _, err := a.startInstall(ctx, InstallParams{Runtime: "agy", Update: true}); err != nil {
+		t.Fatalf("startInstall real update: %v", err)
+	}
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := a.installStatus().Jobs["agy"]; st.State != InstallRunning {
+			if st.State != InstallSucceeded || st.Action != "update" || st.Version != "1.5.14" {
+				t.Fatalf("expected successful update to 1.5.14, got %+v", st)
+			}
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Non-forced probe MUST now immediately see the refreshed 1.5.14 (UpdateAvailable == false)!
+	after := a.probeRuntimes(ctx, ProbeParams{Runtime: "agy", Force: false})
+	if after["agy"].Version != "1.5.14" || after["agy"].UpdateAvailable {
+		t.Fatalf("expected refreshed probe cache with 1.5.14 and UpdateAvailable=false, got %+v", after["agy"])
 	}
 }

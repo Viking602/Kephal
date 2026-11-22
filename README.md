@@ -7,7 +7,7 @@
 Windows 便携包解压后可运行 `akivli.exe`。从源码构建需要 Go 1.27.4 和 Git。
 
 ```powershell
-go build -o bin/akivli.exe ./cmd/akivli
+go build -ldflags="-H windowsgui" -o bin/akivli.exe ./cmd/akivli
 .\bin\akivli.exe
 ```
 

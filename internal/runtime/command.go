@@ -134,6 +134,33 @@ func BuildEnv(base []string, strip []string, extra []domain.EnvVar) []string {
 	return out
 }
 
+// WithDefaultEnv appends each default KEY=VALUE to env when KEY is not already
+// present (matched case-insensitively), so explicit user/system settings win.
+func WithDefaultEnv(env []string, defaults ...domain.EnvVar) []string {
+	if len(defaults) == 0 {
+		return env
+	}
+	out := env
+	for _, d := range defaults {
+		key := strings.TrimSpace(d.Key)
+		if key == "" {
+			continue
+		}
+		found := false
+		for _, kv := range out {
+			name, _, _ := strings.Cut(kv, "=")
+			if strings.EqualFold(name, key) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, key+"="+d.Value)
+		}
+	}
+	return out
+}
+
 // EnvKeys returns the ordered list of configured custom environment variable names.
 func EnvKeys(extra []domain.EnvVar) []string {
 	if len(extra) == 0 {

@@ -1,0 +1,2320 @@
+package ui
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"akivli/internal/domain"
+	"akivli/internal/platform"
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/code"
+	"github.com/lobehub/lobe-mygo/pkg/display"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+)
+
+// Additional V1 Breathing Trace tool categories (tool-calls-v3 §5.3).
+const (
+	toolCatList   toolCategory = "list"
+	toolCatGit    toolCategory = "git"
+	toolCatScript toolCategory = "script"
+	toolCatBuild  toolCategory = "build"
+	toolCatTest   toolCategory = "test"
+	toolCatMCP    toolCategory = "mcp"
+	toolCatImage  toolCategory = "image"
+)
+
+type testSummary struct {
+	Pass   int
+	Fail   int
+	Skip   int
+	Failed []string
+}
+
+var (
+	// Handles quoted Windows executable paths ("C:\WINDOWS\...\powershell.exe" -Command ...)
+	// as well as POSIX /bin/zsh -lc and double-escaped backslashes (SPEC §5.8, §7.1 #10).
+	quotedShellLauncherRe = regexp.MustCompile(`(?i)^(?:"[^"]*(?:powershell|pwsh|cmd|bash|zsh|sh)(?:\.exe)?"|'[^']*(?:powershell|pwsh|cmd|bash|zsh|sh)(?:\.exe)?'|(?:[a-z]:[\\/]+|/)(?:[^\s]*[\\/]+)?(?:powershell|pwsh|cmd|bash|zsh|sh)(?:\.exe)?)\s+(?:(?:-NoProfile|-NoLogo|-NonInteractive|-ExecutionPolicy\s+\S+|-WindowStyle\s+\S+)\s+)*(?:-(?:l?c|Command|EncodedCommand)|/[cCkK])\s+`)
+	psUTF8BoilerplateRe   = regexp.MustCompile(`(?i)^(?:\[Console\]::(?:Output|Input)Encoding\s*=\s*[^;\n]+[;\s]*|\$OutputEncoding\s*=\s*[^;\n]+[;\s]*|\$ErrorActionPreference\s*=\s*[^;\n]+[;\s]*|chcp\s+65001(?:\s*(?:>\s*\$null|\|\s*Out-Null))?[;\s]*)+`)
+	goTestFailLineRe      = regexp.MustCompile(`^\s*---\s+FAIL:\s+(\S+)`)
+	goTestOkPkgRe         = regexp.MustCompile(`^ok\s+\S+`)
+	goTestPassLineRe      = regexp.MustCompile(`^\s*---\s+PASS:\s+\S+`)
+	goFileLocRe           = regexp.MustCompile(`([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|py|rs|java|c|cpp|h|md|json|yaml|yml):\d+(?::\d+)?)`)
+	pyFileWriteRe         = regexp.MustCompile(`(?i)(?:write_text|write_bytes|open\([^)]*['"][wa]\+?b?['"]|os\.replace|shutil\.move|Set-Content|Out-File)`)
+	scriptFileRefRe       = regexp.MustCompile(`['"]([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|py|rs|md|json|yaml|yml|css|html|ps1|sh))['"]`)
+	sedRangeRe            = regexp.MustCompile(`^(\d+),(\d+)p$`)
+	psSkipFirstRe         = regexp.MustCompile(`(?i)-Skip\s+(\d+).*-First\s+(\d+)`)
+	psTotalCountRe        = regexp.MustCompile(`(?i)-TotalCount\s+(\d+)`)
+	sensitiveRedactRe     = regexp.MustCompile(`(?i)(?:sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{12,}|gho_[a-z0-9]{12,}|Bearer\s+[A-Za-z0-9._-]{16,}|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`)
+	v1EaseOutStrong       = ui.CubicBezier(0.22, 1, 0.36, 1)
+)
+
+// stripPSBoilerplate removes leading Windows PowerShell UTF-8 encoding / chcp
+// preamble statements so the user sees the actual command body (SPEC §5.8).
+func stripPSBoilerplate(s string) string {
+	s = strings.TrimSpace(s)
+	for {
+		next := strings.TrimSpace(psUTF8BoilerplateRe.ReplaceAllString(s, ""))
+		if next == s {
+			break
+		}
+		s = next
+	}
+	return s
+}
+
+// unwrapShellCommandV3 cleans shell launcher wrappers including quoted Windows
+// paths, double-escaped backslashes, and UTF-8 PowerShell preambles.
+func unwrapShellCommandV3(raw string) string {
+	s := strings.TrimSpace(raw)
+	// Collapse doubled backslashes inside quoted Windows executable paths at the start.
+	if strings.HasPrefix(s, `"`) && strings.Contains(s, `\\`) {
+		if end := strings.IndexByte(s[1:], '"'); end > 0 {
+			head := strings.ReplaceAll(s[:end+2], `\\`, `\`)
+			s = head + s[end+2:]
+		}
+	}
+	if loc := quotedShellLauncherRe.FindStringIndex(s); loc != nil {
+		inner := strings.TrimSpace(s[loc[1]:])
+		if len(inner) >= 2 {
+			first, last := inner[0], inner[len(inner)-1]
+			if first == '\'' && last == '\'' {
+				inner = strings.ReplaceAll(inner[1:len(inner)-1], "''", "'")
+			} else if first == '"' && last == '"' {
+				inner = unescapeShellDoubleQuoted(inner[1 : len(inner)-1])
+			} else if first == '"' || first == '\'' {
+				inner = inner[1:]
+			}
+		}
+		return stripPSBoilerplate(inner)
+	}
+	if loc := shellLauncherPrefixRe.FindStringIndex(s); loc != nil {
+		inner := strings.TrimSpace(s[loc[1]:])
+		if len(inner) >= 2 {
+			first, last := inner[0], inner[len(inner)-1]
+			if first == '\'' && last == '\'' {
+				inner = strings.ReplaceAll(inner[1:len(inner)-1], "''", "'")
+			} else if first == '"' && last == '"' {
+				inner = unescapeShellDoubleQuoted(inner[1 : len(inner)-1])
+			} else if first == '"' || first == '\'' {
+				inner = inner[1:]
+			}
+		}
+		return stripPSBoilerplate(inner)
+	}
+	if len(s) >= 2 {
+		first, last := s[0], s[len(s)-1]
+		if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
+			s = s[1 : len(s)-1]
+		}
+	}
+	return stripPSBoilerplate(s)
+}
+
+// splitChainedReadOnlyStatements splits `;` or `&&` top-level segments (outside quotes)
+// so compound PowerShell exploration commands like `git status; Get-Content foo.go`
+// can be detected as read-only exploration groups (SPEC §5.4).
+func splitTopLevelShellSegments(cmd string) []string {
+	s := strings.TrimSpace(cmd)
+	if s == "" {
+		return nil
+	}
+	var out []string
+	var cur strings.Builder
+	var inSingle, inDouble, escaped bool
+	flush := func() {
+		if t := strings.TrimSpace(cur.String()); t != "" {
+			out = append(out, t)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			cur.WriteByte(ch)
+			continue
+		}
+		if !inSingle && !inDouble {
+			if ch == ';' || ch == '\n' {
+				flush()
+				continue
+			}
+			if ch == '&' && i+1 < len(s) && s[i+1] == '&' {
+				flush()
+				i++
+				continue
+			}
+		}
+		cur.WriteByte(ch)
+	}
+	flush()
+	return out
+}
+
+func isReadOnlyGitSubcommand(sub string) bool {
+	switch strings.ToLower(strings.TrimSpace(sub)) {
+	case "", "status", "diff", "log", "show", "branch", "rev-parse", "ls-files", "describe", "shortlog", "blame", "grep", "tag", "remote", "config", "reflog", "ls-tree":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExploreToolCategory(cat toolCategory) bool {
+	return cat == toolCatRead || cat == toolCatSearch || cat == toolCatList || cat == toolCatGit
+}
+
+func fmtTraceDur(d time.Duration, zh bool) string {
+	if d < 0 {
+		d = 0
+	}
+	secs := d.Seconds()
+	if secs < 10 {
+		return fmt.Sprintf("%.1fs", secs)
+	}
+	if secs < 60 {
+		return fmt.Sprintf("%ds", int(math.Round(secs)))
+	}
+	total := int(math.Round(secs))
+	m := total / 60
+	rem := total % 60
+	if zh {
+		return fmt.Sprintf("%d分%02d秒", m, rem)
+	}
+	return fmt.Sprintf("%dm%02ds", m, rem)
+}
+
+func entryDuration(e domain.Entry, now time.Time, running bool) time.Duration {
+	if e.StartedAt.IsZero() {
+		return 0
+	}
+	end := e.EndedAt
+	if running || end.IsZero() {
+		if !running {
+			return 0
+		}
+		end = now
+	}
+	d := end.Sub(e.StartedAt)
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// isBenignNonZero implements SPEC §5.4 benign non-zero rules so expected probe /
+// empty-search / diff-check exit codes show calm gray text instead of red failure.
+func classifyBenignNonZero(cat toolCategory, rawCmd, output string, exitCode *int, zh bool) (bool, string) {
+	if exitCode == nil || *exitCode == 0 {
+		return false, ""
+	}
+	lowCmd := strings.ToLower(strings.TrimSpace(rawCmd))
+	lowOut := strings.ToLower(output)
+	code := *exitCode
+
+	// 1. Explicit `|| true` or `; exit 0`
+	if strings.Contains(lowCmd, "|| true") || strings.Contains(lowCmd, "; exit 0") {
+		if zh {
+			return true, "已忽略"
+		}
+		return true, "ignored"
+	}
+
+	// 2. rg / grep / findstr / Select-String exit 1 without regex/parse error
+	if cat == toolCatSearch && code == 1 {
+		if !strings.Contains(lowOut, "regex parse error") &&
+			!strings.Contains(lowOut, "invalid regex") &&
+			!strings.Contains(lowOut, "syntax error") &&
+			!strings.Contains(lowOut, "unrecognized option") {
+			if zh {
+				return true, "无匹配"
+			}
+			return true, "no matches"
+		}
+	}
+
+	// 3. git diff --exit-code or --quiet exit 1
+	if cat == toolCatGit && code == 1 && (strings.Contains(lowCmd, "--exit-code") || strings.Contains(lowCmd, "--quiet")) {
+		if zh {
+			return true, "有差异"
+		}
+		return true, "has diff"
+	}
+
+	// 4. Test-Path returning False
+	if strings.Contains(lowCmd, "test-path") {
+		if strings.TrimSpace(lowOut) == "false" || code == 1 {
+			if zh {
+				return true, "不存在"
+			}
+			return true, "not found"
+		}
+	}
+
+	// 5. Probe commands (where / which / Get-Command / command -v) not found
+	seg := firstShellSegment(rawCmd)
+	toks := tokenizeShellWords(seg)
+	if len(toks) > 0 {
+		base := strings.ToLower(path.Base(strings.ReplaceAll(toks[0], `\`, `/`)))
+		switch base {
+		case "where", "where.exe", "which", "get-command", "gcm":
+			if zh {
+				return true, "未找到"
+			}
+			return true, "not found"
+		case "command":
+			if len(toks) > 1 && toks[1] == "-v" {
+				if zh {
+					return true, "未找到"
+				}
+				return true, "not found"
+			}
+		}
+	}
+
+	// 6. Read probe when command explicitly tests existence or silently ignores missing file
+	if cat == toolCatRead && (strings.Contains(lowCmd, "-erroraction silentlycontinue") || strings.Contains(lowCmd, "2>/dev/null")) {
+		if zh {
+			return true, "文件不存在"
+		}
+		return true, "not found"
+	}
+
+	return false, ""
+}
+
+// parseTestOutputSummary extracts package pass/fail counts and failed test names
+// from Go test / pytest / generic test output (SPEC §5.3, §7.1 #7).
+func parseTestOutputSummary(output string) testSummary {
+	var ts testSummary
+	if strings.TrimSpace(output) == "" {
+		return ts
+	}
+	seenFailed := make(map[string]struct{}, 4)
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if goTestOkPkgRe.MatchString(line) {
+			ts.Pass++
+		} else if strings.HasPrefix(line, "FAIL\t") || strings.HasPrefix(line, "FAIL ") {
+			ts.Fail++
+		} else if strings.HasPrefix(line, "?\t") && strings.Contains(line, "[no test files]") {
+			ts.Skip++
+		} else if m := goTestFailLineRe.FindStringSubmatch(line); len(m) == 2 {
+			name := m[1]
+			if _, dup := seenFailed[name]; !dup {
+				seenFailed[name] = struct{}{}
+				ts.Failed = append(ts.Failed, name)
+			}
+		}
+	}
+	if ts.Pass == 0 {
+		// Single `-run TestXxx` invocation may only emit `--- PASS:`.
+		for _, raw := range strings.Split(output, "\n") {
+			if goTestPassLineRe.MatchString(strings.TrimRight(raw, "\r")) {
+				ts.Pass++
+			}
+		}
+	}
+	return ts
+}
+
+// extractErrorDetails extracts a clear failure title and up to 3 key error lines
+// per tool category (SPEC §5.6-3).
+func extractErrorDetails(pt parsedTool, output string, zh bool) (string, []string) {
+	lines := nonEmptyTrimmedLines(output)
+	var keyLines []string
+
+	switch pt.Category {
+	case toolCatTest:
+		rawLines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+		for i, raw := range rawLines {
+			line := strings.TrimSpace(raw)
+			if goTestFailLineRe.MatchString(line) {
+				// Include up to 2 preceding file:line context lines before `--- FAIL:`.
+				start := max(0, i-2)
+				for j := start; j <= i; j++ {
+					l := strings.TrimSpace(rawLines[j])
+					if l != "" && !strings.HasPrefix(l, "=== RUN") {
+						keyLines = append(keyLines, l)
+					}
+				}
+				if len(keyLines) >= 3 {
+					keyLines = keyLines[:3]
+					break
+				}
+			}
+		}
+		if len(pt.TestInfo.Failed) > 0 {
+			name := pt.TestInfo.Failed[0]
+			if len(pt.TestInfo.Failed) > 1 {
+				if zh {
+					return fmt.Sprintf("%s 等 %d 个测试失败", name, len(pt.TestInfo.Failed)), fallbackTailLines(keyLines, lines, 3)
+				}
+				return fmt.Sprintf("%s (+%d failed)", name, len(pt.TestInfo.Failed)-1), fallbackTailLines(keyLines, lines, 3)
+			}
+			if zh {
+				return name + " 失败", fallbackTailLines(keyLines, lines, 3)
+			}
+			return name + " failed", fallbackTailLines(keyLines, lines, 3)
+		}
+		if zh {
+			return "测试失败", fallbackTailLines(keyLines, lines, 3)
+		}
+		return "Tests failed", fallbackTailLines(keyLines, lines, 3)
+
+	case toolCatBuild:
+		for _, l := range lines {
+			if goFileLocRe.MatchString(l) || strings.Contains(strings.ToLower(l), "error") {
+				keyLines = append(keyLines, l)
+				if len(keyLines) >= 3 {
+					break
+				}
+			}
+		}
+		if zh {
+			if len(keyLines) > 0 {
+				return fmt.Sprintf("编译失败 · %d 处错误", len(keyLines)), keyLines
+			}
+			return "编译失败", fallbackTailLines(keyLines, lines, 3)
+		}
+		return "Build failed", fallbackTailLines(keyLines, lines, 3)
+
+	case toolCatScript:
+		for i := len(lines) - 1; i >= 0; i-- {
+			l := lines[i]
+			if strings.HasPrefix(l, "File ") || strings.Contains(l, "Error:") || strings.Contains(l, "Exception:") {
+				keyLines = append([]string{l}, keyLines...)
+				if len(keyLines) >= 3 {
+					break
+				}
+			}
+		}
+		if zh {
+			return "脚本出错", fallbackTailLines(keyLines, lines, 3)
+		}
+		return "Script failed", fallbackTailLines(keyLines, lines, 3)
+	}
+
+	title := "命令失败"
+	if !zh {
+		title = "Command failed"
+	}
+	switch pt.Category {
+	case toolCatRead:
+		if zh {
+			title = "找不到文件"
+		} else {
+			title = "File not found"
+		}
+	case toolCatSearch:
+		if zh {
+			title = "搜索表达式有误"
+		} else {
+			title = "Invalid search pattern"
+		}
+	case toolCatList:
+		if zh {
+			title = "没有权限"
+		} else {
+			title = "Access denied"
+		}
+	case toolCatGit:
+		if zh {
+			title = "git 命令失败"
+		} else {
+			title = "git command failed"
+		}
+	case toolCatEdit:
+		if zh {
+			title = "补丁没有应用"
+		} else {
+			title = "Patch failed"
+		}
+	case toolCatMCP:
+		if zh {
+			title = "MCP 调用失败"
+		} else {
+			title = "MCP call failed"
+		}
+	case toolCatWeb:
+		if zh {
+			title = "抓取失败"
+		} else {
+			title = "Fetch failed"
+		}
+	case toolCatImage:
+		if zh {
+			title = "图片打不开"
+		} else {
+			title = "Cannot open image"
+		}
+	case toolCatSubagent:
+		if zh {
+			title = "子智能体没有完成"
+		} else {
+			title = "Subagent failed"
+		}
+	}
+	return title, fallbackTailLines(keyLines, lines, 3)
+}
+
+func nonEmptyTrimmedLines(s string) []string {
+	var out []string
+	for _, raw := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(raw); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func fallbackTailLines(primary, all []string, maxN int) []string {
+	if len(primary) > 0 {
+		if len(primary) > maxN {
+			return primary[:maxN]
+		}
+		return primary
+	}
+	if len(all) <= maxN {
+		return all
+	}
+	return all[len(all)-maxN:]
+}
+
+func redactSensitiveText(s string) string {
+	return sensitiveRedactRe.ReplaceAllStringFunc(s, func(match string) string {
+		if strings.Contains(match, "@") {
+			parts := strings.SplitN(match, "@", 2)
+			if len(parts[0]) > 2 {
+				return parts[0][:2] + "***@" + parts[1]
+			}
+			return "***@" + parts[1]
+		}
+		if len(match) > 8 {
+			return match[:4] + "••••" + match[len(match)-4:]
+		}
+		return "••••"
+	})
+}
+
+func extractScriptTouchedFiles(cmd string) []fileEditStat {
+	matches := scriptFileRefRe.FindAllStringSubmatch(cmd, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(matches))
+	var out []fileEditStat
+	for _, m := range matches {
+		fp := strings.TrimSpace(m[1])
+		if fp == "" {
+			continue
+		}
+		key := normalizeEditFileKey(fp)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, fileEditStat{Path: fp})
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
+}
+
+func liveSliceLines(e domain.Entry) []string {
+	src := e.OutputTail
+	if strings.TrimSpace(src) == "" {
+		src = e.Text
+	}
+	lines := nonEmptyTrimmedLines(platform.RepairMojibake(src))
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	return lines
+}
+
+// ============================================================================
+// V1 Breathing Trace Visual Primitives (SPEC §5.1–§5.13)
+// ============================================================================
+
+// currentThreadRuntime returns the active thread's runtime ID (defaulting to "codex")
+// so V1 Breathing Trace particle orbs inherit the executing agent's brand palette & tempo.
+func (s *desktop) currentThreadRuntime() string {
+	if t, ok := s.current(); ok && strings.TrimSpace(t.Runtime) != "" {
+		return t.Runtime
+	}
+	return "codex"
+}
+
+// v1StepGlyph renders the 20×20 icon slot for any V1 StepLine state (SPEC §5.2, §5.10).
+// All normal steps share one unified 18px 3D particle orb visual language (matching Thinking):
+// animated while running, static 0 FPS at canonical still frame once settled.
+func v1StepGlyph(c *ui.Context, p palette, key, runtimeID string, pt parsedTool, reduceMotion bool) {
+	switch {
+	case pt.IsRealError:
+		ui.Box(c.Key(key+"/fail-ic")).Size(20, 20).Center().Shrink(0).Children(func() {
+			ui.Icon(c, lucide.X()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.FailAccent).Shrink(0)
+		})
+	case pt.IsInterrupted:
+		ui.Box(c.Key(key+"/cancel-ic")).Size(20, 20).Center().Shrink(0).Children(func() {
+			ui.Icon(c, lucide.Ban()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.TextSubtle).Shrink(0)
+		})
+	default:
+		ph := toolCategoryOrbPhase(pt)
+		live := pt.IsRunning
+		orbBox := ui.Box(c.Key(key+"/orb-box")).Size(20, 20).Center().Shrink(0)
+		if !live {
+			if pt.IsBenign {
+				orbBox.Opacity(0.62)
+			} else {
+				orbBox.Opacity(0.86)
+			}
+		}
+		orbBox.Children(func() {
+			agentOrb(c, key+"/orb", runtimeID, ph, 18, live, agentOrbOpts{
+				Dark:         p.Dark,
+				ReduceMotion: reduceMotion,
+				DisableAura:  true,
+				UseFixedTime: !live,
+				FixedTime:    settledOrbFixedTime(ph),
+			}, ui.Element{}, 0, 0)
+		})
+	}
+}
+
+// v1VerbText renders the V1 step verb (13px weight 600; Shiny while running).
+func v1VerbText(c *ui.Context, p palette, pt parsedTool, reduceMotion bool) {
+	verb := pt.VerbDone
+	if pt.IsRunning {
+		verb = pt.VerbRunning
+	}
+	if verb == "" {
+		verb = pt.Label
+	}
+	if pt.IsRunning && !reduceMotion {
+		display.Text(c, verb, display.TextProps{
+			FontSize: 13,
+			Type:     display.TextDefault,
+			Rows:     1,
+			Shiny:    true,
+		}).FontWeight(600).Shrink(0)
+		return
+	}
+	fg := p.Text
+	if pt.IsInterrupted || pt.IsBenign {
+		fg = p.TextMuted
+	}
+	ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
+}
+
+// v1ObjectSpan renders the V1 step object (mono 12px --muted; highlight pill for search/web;
+// python script chip; repeat ×n badge).
+func v1ObjectSpan(c *ui.Context, p palette, pt parsedTool, repeatCount int) {
+	obj := strings.TrimSpace(pt.Object)
+	if obj != "" {
+		if pt.Category == toolCatSearch || pt.Category == toolCatWeb {
+			ui.Box(c).Padding(0.5, 5).Radius(4).Background(p.HighlightBg).Shrink(1).MinWidth(0).Children(func() {
+				ui.Text(c, obj).Font("monospace").FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+			})
+		} else {
+			fg := p.TextMuted
+			if pt.Category == toolCatScript || pt.Category == toolCatSubagent {
+				fg = p.Text
+			}
+			if pt.IsInterrupted {
+				fg = p.TextSubtle
+			}
+			txt := ui.Text(c, obj).FontSize(12).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+			if pt.Category != toolCatScript && pt.Category != toolCatSubagent {
+				txt.Font("monospace")
+			}
+		}
+	}
+	if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
+		ui.Text(c, sub).Font("monospace").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+	}
+	if pt.Chip != "" {
+		ui.Text(c, pt.Chip).Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+	}
+	if repeatCount > 1 {
+		ui.Text(c, fmt.Sprintf("×%d", repeatCount)).Font("monospace").FontFeatures("tnum").
+			FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+	}
+}
+
+// v1StepRightMeta renders right-aligned result summary, diff stats, verify check,
+// failure badge, and duration (shown ONLY when ≥1s per SPEC §5.2).
+func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parsedTool, dur time.Duration, narrow bool) {
+	zh := s.isZH()
+	switch {
+	case pt.IsRunning:
+		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && (pt.Added > 0 || pt.Removed > 0) {
+			animatedDiffStats(c, p, key+"/diff", pt.Added, pt.Removed, true)
+		} else if pt.Category == toolCatTest && pt.TestInfo.Pass > 0 {
+			lbl := fmt.Sprintf("%d 通过", pt.TestInfo.Pass)
+			if !zh {
+				lbl = fmt.Sprintf("%d passed", pt.TestInfo.Pass)
+			}
+			ui.Text(c, lbl).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+		}
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+				FontSize(11).TextColor(p.RunAccent).SingleLine().Shrink(0)
+		}
+		return
+
+	case pt.IsInterrupted:
+		ui.Text(c, s.tr("Interrupted")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		return
+
+	case pt.IsRealError:
+		errTxt := pt.ResultText
+		if errTxt == "" {
+			if pt.ErrorTitle != "" {
+				errTxt = pt.ErrorTitle
+			} else if pt.ExitCode != nil && *pt.ExitCode != 0 {
+				if zh {
+					errTxt = fmt.Sprintf("退出码 %d", *pt.ExitCode)
+				} else {
+					errTxt = fmt.Sprintf("exit %d", *pt.ExitCode)
+				}
+			} else {
+				errTxt = s.tr("failed")
+			}
+		}
+		ui.Text(c, errTxt).FontSize(11.5).FontWeight(600).TextColor(p.FailAccent).SingleLine().Ellipsis("…").MaxWidth(200).Shrink(0)
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		return
+
+	case pt.IsBenign:
+		if pt.ResultText != "" {
+			ui.Text(c, pt.ResultText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		return
+	}
+
+	if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && (pt.Added > 0 || pt.Removed > 0) {
+		animatedDiffStats(c, p, key+"/diff", pt.Added, pt.Removed, pt.IsRunning)
+	} else if pt.IsVerify && pt.ResultText != "" {
+		ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
+			ui.Icon(c, lucide.Check()).Size(12, 12).FontSize(12).TextColor(p.OkText).Shrink(0)
+			ui.Text(c, pt.ResultText).FontSize(11.5).FontWeight(560).FontFeatures("tnum").TextColor(p.OkText).SingleLine()
+		})
+	} else if pt.ResultText != "" {
+		ui.Text(c, pt.ResultText).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+	}
+	if dur >= time.Second && !narrow {
+		ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+			FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+	}
+}
+
+// v1LiveSlice renders a borderless 3-line real-time output stream along the left
+// trace rail for commands running ≥3s (no card box).
+func v1LiveSlice(c *ui.Context, p palette, key string, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	rail := ui.Column(c.Key(key)).FillWidth().Margin(1, 0, 4, 13).Padding(2, 0, 2, 14).Gap(1).
+		BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Clip()
+	rail.Children(func() {
+		for i, line := range lines {
+			fg := p.TextMuted
+			if i == len(lines)-1 {
+				fg = p.Text
+			}
+			ui.Text(c, line).Font("monospace").FontSize(11.5).LineHeight(1.42).
+				TextColor(fg).SingleLine().Ellipsis("…").FillWidth()
+		}
+	})
+}
+
+// v1ErrorCard renders a flat borderless red left-rail diagnostic block directly beneath
+// a failed step with extracted key lines and ghost action links (no card box).
+func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, totalLines int) {
+	zh := s.isZH()
+	title := pt.ErrorTitle
+	if title == "" {
+		title = s.tr("Command failed")
+	}
+	rawOut := strings.Trim(platform.RepairMojibake(e.Text), "\r\n")
+	keyLines := pt.ErrorKeyLines
+	if len(keyLines) == 0 && rawOut != "" {
+		keyLines = fallbackTailLines(nil, nonEmptyTrimmedLines(rawOut), 3)
+	}
+
+	ui.Column(c.Key("v1-err-"+e.ID)).FillWidth().Margin(2, 0, 6, 13).Padding(2, 0, 3, 14).Gap(4).
+		BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).Children(func() {
+		// Error headline
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Icon(c, lucide.TriangleAlert()).Size(13, 13).FontSize(13).TextColor(p.FailAccent).Shrink(0)
+			ui.Text(c, title).FontSize(12.5).FontWeight(600).TextColor(p.FailAccent).SingleLine().Ellipsis("…").MinWidth(0)
+		})
+
+		// Up to 3 extracted key error lines directly on the canvas
+		if len(keyLines) > 0 {
+			ui.Column(c).FillWidth().Gap(1).Padding(1, 0, 2, 0).Children(func() {
+				for i, line := range keyLines {
+					fg := p.TextMuted
+					low := strings.ToLower(line)
+					if strings.Contains(low, "fail") || strings.Contains(low, "error") || strings.Contains(low, "fatal") || strings.Contains(low, "denied") {
+						fg = p.FailAccent
+					} else if goFileLocRe.MatchString(line) {
+						fg = p.Text
+					}
+					ui.Text(c.Key(fmt.Sprintf("v1-err-l-%s-%d", e.ID, i)), line).
+						Font("monospace").FontSize(11.5).LineHeight(1.48).TextColor(fg).
+						SingleLine().Ellipsis("…").FillWidth().Selectable()
+				}
+			})
+		}
+
+		// Borderless ghost action links
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			outLbl := s.tr("Full output")
+			if totalLines > 3 {
+				if zh {
+					outLbl = fmt.Sprintf("完整输出 · %d 行", totalLines)
+				} else {
+					outLbl = fmt.Sprintf("Full output · %d lines", totalLines)
+				}
+			}
+			open := v.expanded[e.ID]
+			outBtn := ui.ButtonBase(c.Key("v1-err-out-"+e.ID)).Label(outLbl).
+				Height(22).Padding(0, 6).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
+				Cursor(ui.CursorPointer).Transition(p.Transition)
+			if outBtn.Hovered() || open {
+				outBtn.Background(p.SurfaceHover.Alpha(0.72))
+			}
+			outBtn.Children(func() {
+				ui.Icon(c, lucide.ScrollText()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+				ui.Text(c, outLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+			}).OnClick(func() {
+				v.toggleTimelineDetails(e.ID)
+			})
+
+			copyPayload := strings.Join(keyLines, "\n")
+			if copyPayload == "" {
+				copyPayload = rawOut
+			}
+			if copyPayload != "" {
+				action.CopyButton(c.Key("v1-err-copy-"+e.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
+			}
+		})
+	})
+}
+
+// v1FileChips renders flat borderless inline file links with +added/-removed counts along
+// the left trace rail under multi-file edit or python script steps.
+func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain.Entry, files []fileEditStat, running bool) {
+	if len(files) == 0 {
+		return
+	}
+	const maxChips = 6
+	visible := files
+	extra := 0
+	if len(files) > maxChips {
+		visible = files[:5]
+		extra = len(files) - 5
+	}
+	ui.Row(c.Key("v1-fchips-"+e.ID)).FillWidth().Wrap().Margin(1, 0, 4, 13).Padding(1, 0, 1, 14).Gap(10).
+		AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+		for i, f := range visible {
+			item := f
+			chip := ui.ButtonBase(c.Key(fmt.Sprintf("v1-fc-%s-%d", e.ID, i))).Label(shortBasePath(item.Path)).
+				Height(20).Padding(0, 4).Gap(5).Radius(4).AlignItems(ui.Center).Shrink(0).
+				Cursor(ui.CursorPointer).Transition(p.Transition)
+			if chip.Hovered() {
+				chip.Background(p.SurfaceHover.Alpha(0.70))
+			}
+			chip.Children(func() {
+				fileIconView(c, item.Path, 12)
+				ui.Text(c, shortBasePath(item.Path)).Font("monospace").FontSize(11.5).FontWeight(500).
+					TextColor(p.TextMuted).SingleLine()
+				if item.Added > 0 || item.Removed > 0 {
+					animatedDiffStats(c, p, fmt.Sprintf("v1-fcd-%s-%d", e.ID, i), item.Added, item.Removed, running)
+				}
+			}).OnClick(func() {
+				v.toggleTimelineDetails(e.ID)
+			})
+		}
+		if extra > 0 {
+			moreLbl := fmt.Sprintf("+%d", extra)
+			if s.isZH() {
+				moreLbl = fmt.Sprintf("还有 %d 个", extra)
+			}
+			ui.Text(c, moreLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+	})
+}
+
+// ============================================================================
+// FlipSlot (SPEC §5.12): In-place 24px odometer flip with dwell & burst folding
+// ============================================================================
+
+const (
+	flipSlotDur   = 220 * time.Millisecond
+	flipSlotDwell = 400 * time.Millisecond
+	flipSlotBurst = 300 * time.Millisecond
+)
+
+type flipSlotState struct {
+	initialized bool
+	curKey      string
+	prevKey     string
+	curLabel    string
+	prevLabel   string
+	curIdx      int
+	prevIdx     int
+	shownAt     time.Time
+	flipStart   time.Time
+	skipped     int
+	pendingIdx  int
+	pendingKey  string
+	pendingAt   time.Time
+	hasPending  bool
+}
+
+// v1FlipSlot renders a fixed-height (24px) slot that flips smoothly in place
+// whenever the active step changes, enforcing a 400ms minimum dwell and folding
+// <300ms rapid bursts into a `+n` accent badge (SPEC §5.12).
+func v1FlipSlot(c *ui.Context, p palette, key string, h float32, latestIdx int, latestKey string, reduceMotion bool, render func(idx int, burstCap int)) {
+	slot := ui.Box(c.Key(key)).FillWidth().Height(h).Clip()
+	st := ui.Local(slot, "flip-st", func() flipSlotState { return flipSlotState{} })
+	now := c.Now()
+
+	if !st.initialized {
+		st.initialized = true
+		st.curIdx = latestIdx
+		st.curKey = latestKey
+		st.shownAt = now
+	} else if latestKey != st.curKey {
+		elapsedDwell := now.Sub(st.shownAt)
+		if elapsedDwell < flipSlotDwell {
+			// Still within minimum dwell window: queue latest and fold <300ms bursts into +n.
+			if st.hasPending && st.pendingKey != latestKey && now.Sub(st.pendingAt) < flipSlotBurst {
+				st.skipped++
+			}
+			st.pendingIdx = latestIdx
+			st.pendingKey = latestKey
+			st.pendingAt = now
+			st.hasPending = true
+			c.After(flipSlotDwell - elapsedDwell)
+		} else {
+			st.prevIdx = st.curIdx
+			st.prevKey = st.curKey
+			st.curIdx = latestIdx
+			st.curKey = latestKey
+			st.shownAt = now
+			st.flipStart = now
+			st.hasPending = false
+		}
+	} else if st.hasPending && now.Sub(st.shownAt) >= flipSlotDwell {
+		st.prevIdx = st.curIdx
+		st.prevKey = st.curKey
+		st.curIdx = st.pendingIdx
+		st.curKey = st.pendingKey
+		st.shownAt = now
+		st.flipStart = now
+		st.hasPending = false
+	}
+
+	dur := flipSlotDur
+	if reduceMotion {
+		dur = 150 * time.Millisecond
+	}
+	flipping := !st.flipStart.IsZero() && st.prevKey != "" && now.Sub(st.flipStart) < dur
+	var progress float32 = 1
+	if flipping {
+		raw := clamp01(float32(now.Sub(st.flipStart)) / float32(dur))
+		if reduceMotion {
+			progress = raw
+		} else {
+			progress = v1EaseOutStrong(raw)
+		}
+		c.AnimationFrame()
+	}
+
+	curIdx := st.curIdx
+	prevIdx := st.prevIdx
+	burstCap := st.skipped
+
+	slot.Children(func() {
+		if !flipping {
+			render(curIdx, burstCap)
+			return
+		}
+		// Outgoing line slides up and foreshortens (rotateX 0 -> 72deg) while fading out.
+		outWrap := ui.Box(c.Key(key + "/out")).Absolute().Top(0).Left(0).Right(0).Height(h).Opacity(1 - progress)
+		if !reduceMotion {
+			outWrap.Translate(0, -progress*h).Scale(1, max(0.35, 1-progress*0.65))
+		}
+		outWrap.Children(func() {
+			render(prevIdx, 0)
+		})
+
+		// Incoming line rises from below and unfolds into place.
+		inWrap := ui.Box(c.Key(key + "/in")).Absolute().Top(0).Left(0).Right(0).Height(h).Opacity(progress)
+		if !reduceMotion {
+			inWrap.Translate(0, (1-progress)*h).Scale(1, max(0.35, 0.35+progress*0.65))
+		}
+		inWrap.Children(func() {
+			render(curIdx, burstCap)
+		})
+	})
+}
+
+// ============================================================================
+// V1 ExploreGroup (SPEC §5.1, §5.4, §5.12)
+// ============================================================================
+
+type exploreGroupStats struct {
+	Files    int
+	Searches int
+	Lists    int
+	Gits     int
+	Benign   int
+	Fails    int
+	RunningN int
+	Duration time.Duration
+}
+
+func computeExploreGroupStats(entries []domain.Entry, parsed []parsedTool, now time.Time) exploreGroupStats {
+	var st exploreGroupStats
+	fileSet := make(map[string]struct{}, len(parsed))
+	var minStart, maxEnd time.Time
+	for i, pt := range parsed {
+		if pt.IsRunning {
+			st.RunningN++
+		}
+		if pt.IsBenign {
+			st.Benign++
+		}
+		if pt.IsRealError {
+			st.Fails++
+		}
+		switch pt.Category {
+		case toolCatRead:
+			if pt.FileKey != "" {
+				fileSet[normalizeEditFileKey(pt.FileKey)] = struct{}{}
+			} else {
+				st.Files++
+			}
+		case toolCatSearch:
+			st.Searches++
+		case toolCatList:
+			st.Lists++
+		case toolCatGit:
+			st.Gits++
+		}
+		if i < len(entries) && !entries[i].StartedAt.IsZero() {
+			sAt := entries[i].StartedAt
+			if minStart.IsZero() || sAt.Before(minStart) {
+				minStart = sAt
+			}
+			eAt := entries[i].EndedAt
+			if pt.IsRunning || eAt.IsZero() {
+				eAt = now
+			}
+			if eAt.After(maxEnd) {
+				maxEnd = eAt
+			}
+		}
+	}
+	st.Files += len(fileSet)
+	if !minStart.IsZero() && maxEnd.After(minStart) {
+		st.Duration = maxEnd.Sub(minStart)
+	}
+	return st
+}
+
+func formatExploreCounts(st exploreGroupStats, zh bool) string {
+	var parts []string
+	if zh {
+		if st.Files > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个文件", st.Files))
+		}
+		if st.Searches > 0 {
+			parts = append(parts, fmt.Sprintf("%d 次搜索", st.Searches))
+		}
+		if st.Lists > 0 {
+			parts = append(parts, fmt.Sprintf("列目录 %d", st.Lists))
+		}
+		if st.Gits > 0 {
+			parts = append(parts, fmt.Sprintf("git %d", st.Gits))
+		}
+		if len(parts) == 0 {
+			return "工作区"
+		}
+		return strings.Join(parts, " · ")
+	}
+	if st.Files > 0 {
+		parts = append(parts, fmt.Sprintf("%d files", st.Files))
+	}
+	if st.Searches > 0 {
+		parts = append(parts, fmt.Sprintf("%d searches", st.Searches))
+	}
+	if st.Lists > 0 {
+		parts = append(parts, fmt.Sprintf("%d lists", st.Lists))
+	}
+	if st.Gits > 0 {
+		parts = append(parts, fmt.Sprintf("%d git", st.Gits))
+	}
+	if len(parts) == 0 {
+		return "workspace"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *timelineRow) {
+	summary := s.toolSummary(row)
+	key := row.key + "/group"
+	open := v.expanded[key]
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	zh := s.isZH()
+	now := c.Now()
+	width, _ := c.Size()
+	narrow := width < 520
+
+	stats := computeExploreGroupStats(row.tools, summary.tools, now)
+	live := stats.RunningN > 0
+	if live {
+		c.After(250 * time.Millisecond)
+	}
+	countDesc := formatExploreCounts(stats, zh)
+
+	ui.Column(c.Key(key + "/wrap")).FillWidth().Gap(0).Children(func() {
+		tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).
+			FillWidth().Height(26).Padding(0, 6, 0, 4).Gap(8).Radius(7).
+			AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition).
+			OnClick(func() { v.toggleTimelineDetails(key) })
+		if tr.Hovered() {
+			tr.Background(p.SurfaceHover.Alpha(0.70))
+		}
+		prog := tr.Animate("fold", boolToF32(open), 170*time.Millisecond)
+
+		tr.Children(func() {
+			orbBox := ui.Box(c.Key(key+"/orb-box")).Size(20, 20).Center().Shrink(0)
+			if !live {
+				orbBox.Opacity(0.86)
+			}
+			orbBox.Children(func() {
+				agentOrb(c, key+"/orb", s.currentThreadRuntime(), phaseToolSearch, 18, live, agentOrbOpts{
+					Dark:         p.Dark,
+					ReduceMotion: reduceMotion,
+					DisableAura:  true,
+					UseFixedTime: !live,
+					FixedTime:    settledOrbFixedTime(phaseToolSearch),
+				}, ui.Element{}, 0, 0)
+			})
+
+			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				verb := s.tr("Explored")
+				if zh {
+					verb = "探索"
+				}
+				if live {
+					verb = s.tr("Exploring")
+					if zh {
+						verb = "正在探索"
+					}
+					if reduceMotion {
+						ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+					} else {
+						display.Text(c, verb, display.TextProps{
+							FontSize: 13,
+							Type:     display.TextDefault,
+							Rows:     1,
+							Shiny:    true,
+						}).FontWeight(600).Shrink(0)
+					}
+				} else {
+					ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+				}
+				ui.Text(c, countDesc).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+				if stats.RunningN > 1 {
+					parLbl := fmt.Sprintf("并行 %d", stats.RunningN)
+					if !zh {
+						parLbl = fmt.Sprintf("parallel %d", stats.RunningN)
+					}
+					ui.Box(c).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
+						Background(p.RunAccent.Alpha(0.14)).Children(func() {
+						ui.Text(c, parLbl).FontSize(10.5).FontWeight(600).TextColor(p.RunAccent).SingleLine()
+					})
+				}
+			})
+
+			// Right meta: benign note + duration + chevron
+			ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
+				if stats.Benign > 0 && !narrow {
+					bLbl := fmt.Sprintf("%d 次无匹配", stats.Benign)
+					if !zh {
+						bLbl = fmt.Sprintf("%d empty", stats.Benign)
+					}
+					ui.Text(c, bLbl).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+				}
+				if stats.Duration >= time.Second && !narrow {
+					dCol := p.TextSubtle
+					if live {
+						dCol = p.RunAccent
+					}
+					ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font("monospace").FontFeatures("tnum").
+						FontSize(11).TextColor(dCol).SingleLine()
+				}
+				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			})
+		})
+
+		// While live & not manually expanded: show ONE fixed 24px FlipSlot showing the active exploration step!
+		if live && !open && len(row.tools) > 0 {
+			latestIdx := len(row.tools) - 1
+			for i := len(summary.tools) - 1; i >= 0; i-- {
+				if summary.tools[i].IsRunning {
+					latestIdx = i
+					break
+				}
+			}
+			latestKey := row.tools[latestIdx].ID + "|" + summary.tools[latestIdx].Object
+			ui.Box(c.Key(key+"/flip-wrap")).FillWidth().Margin(1, 0, 2, 13).Padding(0, 0, 0, 12).
+				BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+				v1FlipSlot(c, p, key+"/flip", 24, latestIdx, latestKey, reduceMotion, func(idx int, burstCap int) {
+					if idx < 0 || idx >= len(summary.tools) {
+						idx = len(summary.tools) - 1
+					}
+					pt := summary.tools[idx]
+					extraPar := stats.RunningN - 1
+					capN := burstCap
+					if extraPar > capN {
+						capN = extraPar
+					}
+					ui.Row(c).FillWidth().Height(24).Gap(6).AlignItems(ui.Center).Children(func() {
+						ph := toolCategoryOrbPhase(pt)
+						ui.Box(c).Size(16, 16).Center().Shrink(0).Opacity(0.80).Children(func() {
+							agentOrb(c, fmt.Sprintf("%s/flip-orb-%d", key, idx), s.currentThreadRuntime(), ph, 14, false, agentOrbOpts{
+								Dark:         p.Dark,
+								ReduceMotion: reduceMotion,
+								DisableAura:  true,
+								UseFixedTime: true,
+								FixedTime:    settledOrbFixedTime(ph),
+							}, ui.Element{}, 0, 0)
+						})
+						verb := pt.VerbRunning
+						if !pt.IsRunning {
+							verb = pt.VerbDone
+						}
+						ui.Text(c, verb).FontSize(12.5).FontWeight(560).TextColor(p.Text).SingleLine().Shrink(0)
+						v1ObjectSpan(c, p, pt, 1)
+						if capN > 0 {
+							ui.Box(c).Height(17).Padding(0, 5).Radius(4).Center().Shrink(0).
+								Background(p.RunAccent.Alpha(0.14)).Children(func() {
+								ui.Text(c, fmt.Sprintf("+%d", capN)).Font("monospace").FontFeatures("tnum").
+									FontSize(10.5).FontWeight(620).TextColor(p.RunAccent).SingleLine()
+							})
+						}
+						ui.Spacer(c)
+						if pt.ResultText != "" && !pt.IsRunning {
+							ui.Text(c, pt.ResultText).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+						}
+					})
+				})
+			})
+		}
+	})
+}
+
+// ============================================================================
+// V1 StepLine + LiveSlice + ErrorCard + FileChips + Expanded Inspector
+// ============================================================================
+
+func (s *desktop) v1StepRow(c *ui.Context, p palette, v *sessionView, row *timelineRow) {
+	if len(row.tools) == 0 {
+		return
+	}
+	// Latest entry holds the final state & output; repeatCount > 1 merges identical consecutive steps.
+	e := row.tools[len(row.tools)-1]
+	pt := s.classifyToolEntry(e)
+	repeatCount := len(row.tools)
+
+	// Sum durations across merged consecutive runs if StartedAt/EndedAt exist.
+	now := c.Now()
+	totalDur := time.Duration(0)
+	for _, item := range row.tools {
+		d := entryDuration(item, now, item.ID == e.ID && pt.IsRunning)
+		totalDur += d
+	}
+	if pt.IsRunning {
+		c.After(250 * time.Millisecond)
+	}
+
+	s.v1RenderStep(c, p, v, e, pt, repeatCount, totalDur, row.parallelTotal, row.parallelIndex, false)
+}
+
+func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, repeatCount int, dur time.Duration, parallelTotal, parallelIndex int, inGroup bool) {
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	zh := s.isZH()
+	width, _ := c.Size()
+	narrow := width < 480
+
+	hasDetails := strings.TrimSpace(e.Text) != "" || pt.RawCommand != "" || e.OutputLines > 0
+	var imagePath string
+	var imageSrc ui.ImageSource
+	if pt.Category == toolCatRead || pt.Category == toolCatImage {
+		filePath := pt.FileKey
+		if strings.Contains(filePath, "://") {
+			parsed, _ := parseFileLinkDest(filePath)
+			filePath = parsed.Path
+		}
+		if isPreviewableImagePath(filePath) {
+			t, _ := s.current()
+			imagePath, _, _ = resolveFilePathForThread(filePath, t.Worktree)
+			imageSrc, _, _ = loadPreviewImageSource(imagePath)
+		}
+	}
+
+	totalLines := e.OutputLines
+	if totalLines == 0 && strings.TrimSpace(e.Text) != "" {
+		totalLines = countTextLines(e.Text)
+	}
+
+	rowH := float32(26)
+	if inGroup {
+		rowH = 24
+	}
+
+	acc := ui.AccordionBase(c.Key("v1-step-" + e.ID))
+	openPtr := syncDisclosureState(acc.Root, v.expanded, e.ID)
+	expanded := *openPtr
+
+	outer := acc.Root.FillWidth()
+	if parallelTotal > 1 {
+		outer.Padding(0, 0, 0, 8).BorderWidth(0, 0, 0, 2).BorderColor(p.RunAccent.Alpha(0.78))
+	}
+
+	outer.Children(func() {
+		sec := acc.Item(openPtr)
+		prog := sec.Progress()
+
+		tr := sec.Trigger.FillWidth().MinHeight(rowH).Padding(0, 6, 0, 4).Radius(7).
+			Gap(8).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
+		if hasDetails {
+			tr.Cursor(ui.CursorPointer)
+			if tr.Hovered() || expanded {
+				tr.Background(p.SurfaceHover.Alpha(0.72))
+			}
+		} else {
+			tr.Disabled(true)
+		}
+		if pt.IsRunning && !tr.Hovered() && p.Nebula {
+			tr.Background(p.RunAccent.Alpha(0.055))
+		}
+
+		tr.Children(func() {
+			v1StepGlyph(c, p, "g-"+e.ID, s.currentThreadRuntime(), pt, reduceMotion)
+
+			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				v1VerbText(c, p, pt, reduceMotion)
+				v1ObjectSpan(c, p, pt, repeatCount)
+				if parallelTotal > 1 && parallelIndex == 0 {
+					parLbl := fmt.Sprintf("并行 %d", parallelTotal)
+					if !zh {
+						parLbl = fmt.Sprintf("parallel %d", parallelTotal)
+					}
+					ui.Box(c).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
+						Background(p.RunAccent.Alpha(0.14)).Children(func() {
+						ui.Text(c, parLbl).FontSize(10.5).FontWeight(600).TextColor(p.RunAccent).SingleLine()
+					})
+				}
+			})
+
+			ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
+				if imagePath != "" && imageSrc == nil {
+					prevChip := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).Label(s.tr("Preview image")).
+						Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn).Transition(p.Transition)
+					if prevChip.Hovered() {
+						prevChip.Background(p.SurfaceHover).BorderColor(p.Border)
+					}
+					prevChip.Children(func() {
+						ui.Icon(c, lucide.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
+						ui.Text(c, s.tr("Preview image")).FontSize(10.5).FontWeight(520).TextColor(p.TextMuted).SingleLine()
+					}).OnClick(func() { s.openImageFile(imagePath, "") })
+				}
+				s.v1StepRightMeta(c, p, "rm-"+e.ID, pt, dur, narrow)
+				if hasDetails && (tr.Hovered() || expanded) {
+					ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				}
+			})
+		})
+
+		if pt.RawCommand != "" && !expanded {
+			tr.Tooltip(truncateInline(pt.RawCommand, 160))
+		}
+
+		// LiveSlice: ONLY for commands running ≥3s with live output (SPEC §5.1, §5.2).
+		if pt.IsRunning && !expanded && dur >= 3*time.Second &&
+			(pt.Category == toolCatTest || pt.Category == toolCatBuild || pt.Category == toolCatCommand || pt.Category == toolCatScript || pt.Category == toolCatGit) {
+			if lines := liveSliceLines(e); len(lines) > 0 {
+				v1LiveSlice(c, p, "slice-"+e.ID, lines)
+			}
+		}
+
+		// ErrorCard: auto-expanded on real failure when full output isn't manually open (SPEC §5.1, §5.2).
+		if pt.IsRealError && !pt.IsRunning && !expanded {
+			s.v1ErrorCard(c, p, v, e, pt, totalLines)
+		}
+
+		// FileChips: under edit (>1 files) or script steps (SPEC §5.1).
+		if !pt.IsRunning && !pt.IsRealError && !expanded && len(pt.EditFiles) > 0 &&
+			(pt.Category == toolCatScript || (pt.Category == toolCatEdit && len(pt.EditFiles) > 1)) {
+			s.v1FileChips(c, p, v, e, pt.EditFiles, pt.IsRunning)
+		}
+
+		// Image thumbnail (SPEC §5.3: 168×104 preview for viewed images).
+		if imageSrc != nil {
+			w, h := ui.ImageSize(imageSrc)
+			const maxW, maxH = 168, 104
+			if w <= 0 || h <= 0 {
+				w, h = maxW, maxH
+			}
+			scale := min(1, maxW/w, maxH/h)
+			preview := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).
+				Label(s.tr("Preview image")).AlignSelf(ui.Start).Margin(3, 0, 5, 28).
+				Size(max(24, w*scale), max(24, h*scale)).MaxWidthPercent(92).
+				Radius(7).Background(p.Surface).Border(1, p.BorderSubtle).Clip().
+				Cursor(ui.CursorZoomIn).Transition(p.Transition)
+			if preview.Hovered() || preview.FocusVisible() {
+				preview.BorderColor(p.Border)
+			}
+			preview.Children(func() {
+				ui.Image(c, imageSrc).Fill().Fit(ui.Contain).Label(shortBasePath(imagePath))
+			}).OnClick(func() { s.openImageFile(imagePath, "") })
+		}
+
+		// Expanded inspector panel (SPEC §5.6)
+		if hasDetails {
+			panel := sec.Panel(func() {
+				s.v1ExpandedInspector(c, p, acc.Root, e, pt, totalLines)
+			})
+			if panel != (ui.Element{}) {
+				panel.Opacity(prog)
+			}
+		}
+	})
+}
+
+type inspectorViewState struct {
+	filterErrOnly bool
+	rawJSON       bool
+	showAllFolded bool
+}
+
+// v1ExpandedInspector renders the upgraded SPEC §5.6 expanded view:
+// - Output viewer with All / Errors-only filter, long-output head+tail folding bar, copy command & copy output
+// - Search results grouped by file with hit counts
+// - MCP structured key-value view with sensitive token/email redaction + Raw JSON toggle
+// - Diff file chips header for multi-file edits
+func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element, e domain.Entry, pt parsedTool, totalLines int) {
+	zh := s.isZH()
+	st := ui.Local(owner, "insp-st:"+e.ID, func() inspectorViewState {
+		return inspectorViewState{}
+	})
+	rawOutText := strings.Trim(e.Text, "\r\n")
+	hasCmd := strings.TrimSpace(pt.RawCommand) != ""
+	hasOut := strings.TrimSpace(rawOutText) != ""
+
+	outText := rawOutText
+	if hasOut {
+		cache := ui.Local(owner, "mojibake:"+e.ID, func() repairedTextCache { return repairedTextCache{} })
+		if cache.raw != rawOutText {
+			cache.raw = rawOutText
+			cache.fixed = platform.RepairMojibake(rawOutText)
+		}
+		outText = cache.fixed
+	}
+
+	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 13).Padding(2, 0, 4, 14).Gap(6).
+		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+		// Multi-file edit flat inline links (no card or bordered chips)
+		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
+			ui.Row(c.Key("tool-edit-files-"+e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+				for i, f := range pt.EditFiles {
+					ui.Row(c.Key(fmt.Sprintf("edit-f-%s-%d", e.ID, i))).Height(20).Gap(5).
+						AlignItems(ui.Center).Children(func() {
+						fileIconView(c, f.Path, 12)
+						ui.Text(c, shortBasePath(f.Path)).Font("monospace").FontSize(11).FontWeight(520).
+							TextColor(p.TextMuted).SingleLine()
+						if f.Added > 0 || f.Removed > 0 {
+							animatedDiffStats(c, p, fmt.Sprintf("fdiff-%s-%d", e.ID, i), f.Added, f.Removed, pt.IsRunning)
+						}
+					})
+				}
+			})
+		}
+
+		// Command line directly on the trace rail (no card header strip)
+		if hasCmd {
+			cmdText := strings.Trim(pt.RawCommand, "\r\n")
+			cmdDisplay := "$ " + cmdText
+			cmdBar := ui.Row(c.Key("tool-cmd-bar-"+e.ID)).FillWidth().AlignItems(ui.Start).Gap(6)
+			cmdBar.Children(func() {
+				ui.Scroll(c.Key("tool-cmd-" + e.ID)).MaxHeight(120).Grow(1).MinWidth(0).Children(func() {
+					code.Highlighter(c.Key("cmd-hl-"+e.ID), cmdDisplay, code.HighlighterProps{
+						Language:     "bash",
+						Variant:      code.Borderless,
+						Wrap:         true,
+						HideLanguage: true,
+						NoCopy:       true,
+						FontSize:     11.5,
+					})
+				})
+				ui.Row(c).Padding(3, 2, 2, 4).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if pt.ExitCode != nil && *pt.ExitCode != 0 {
+						ecCol := p.TextSubtle
+						if pt.IsRealError {
+							ecCol = p.FailAccent
+						}
+						ecLbl := fmt.Sprintf("exit %d", *pt.ExitCode)
+						if zh {
+							ecLbl = fmt.Sprintf("退出码 %d", *pt.ExitCode)
+						}
+						ui.Text(c, ecLbl).Font("monospace").FontSize(10.5).FontWeight(600).TextColor(ecCol).SingleLine()
+					}
+					action.CopyButton(c.Key("copy-cmd-"+e.ID), cmdText, action.CopyButtonProps{Size: ltheme.Small})
+				})
+			})
+			if hasOut {
+				ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.75))
+			}
+		}
+
+		// Flat text filter links (no boxed toolbar or bordered pills)
+		showErrFilter := hasOut && (pt.IsRealError || pt.Category == toolCatTest || pt.Category == toolCatBuild)
+		showMCPToggle := hasOut && pt.Category == toolCatMCP
+		if showErrFilter || showMCPToggle {
+			ui.Row(c.Key("insp-bar-"+e.ID)).FillWidth().Height(22).Gap(10).AlignItems(ui.Center).Children(func() {
+				tabBtn := func(k, label string, active bool, onClick func()) {
+					btn := ui.ButtonBase(c.Key(k)).Label(label).Height(20).Padding(0, 4).Radius(4).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+					fg := p.TextSubtle
+					fw := 500
+					if active {
+						fg = p.Text
+						fw = 620
+					} else if btn.Hovered() {
+						fg = p.TextMuted
+					}
+					btn.Children(func() {
+						ui.Text(c, label).FontSize(11).FontWeight(fw).TextColor(fg).SingleLine()
+					}).OnClick(onClick)
+				}
+				if showErrFilter {
+					allLbl := s.tr("All")
+					if totalLines > 0 {
+						allLbl = fmt.Sprintf("%s %d", allLbl, totalLines)
+					}
+					errLbl := s.tr("Errors only")
+					if zh {
+						errLbl = "只看错误"
+					}
+					tabBtn("f-all-"+e.ID, allLbl, !st.filterErrOnly, func() { st.filterErrOnly = false })
+					tabBtn("f-err-"+e.ID, errLbl, st.filterErrOnly, func() { st.filterErrOnly = true })
+				}
+				if showMCPToggle {
+					structLbl := "结构化"
+					rawLbl := "原始 JSON"
+					if !zh {
+						structLbl = "Structured"
+						rawLbl = "Raw JSON"
+					}
+					tabBtn("mcp-st-"+e.ID, structLbl, !st.rawJSON, func() { st.rawJSON = false })
+					tabBtn("mcp-raw-"+e.ID, rawLbl, st.rawJSON, func() { st.rawJSON = true })
+				}
+				ui.Spacer(c)
+				if e.OutputBytes > 64*1024 {
+					kb := float64(e.OutputBytes) / 1024.0
+					lbl := fmt.Sprintf("超过 64 KB (%.0f KB)", kb)
+					if !zh {
+						lbl = fmt.Sprintf(">64 KB (%.0f KB)", kb)
+					}
+					ui.Text(c, lbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+				}
+			})
+		}
+
+		// Structured MCP view directly on the rail
+		if showMCPToggle && !st.rawJSON {
+			if obj, _ := splitLeadingJSONObject(outText); len(obj) > 0 {
+				keys := make([]string, 0, len(obj))
+				for k := range obj {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				ui.Column(c.Key("mcp-kv-"+e.ID)).FillWidth().Gap(4).Children(func() {
+					limit := min(len(keys), 12)
+					for _, k := range keys[:limit] {
+						valBytes, _ := json.Marshal(obj[k])
+						valStr := redactSensitiveText(truncateInline(strings.Trim(string(valBytes), `"`), 120))
+						ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+							ui.Text(c, k).Font("monospace").FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Width(116).SingleLine().Ellipsis("…").Shrink(0)
+							ui.Text(c, valStr).Font("monospace").FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).Selectable()
+						})
+					}
+				})
+				return
+			}
+		}
+
+		// Long-output Head + Folded Middle + Tail view (borderless hairline divider)
+		if hasOut && !st.filterErrOnly && e.OutputHead != "" && e.OutputTail != "" && e.OutputLines > 400 && !st.showAllFolded {
+			omitted := max(1, e.OutputLines-400)
+			foldLbl := fmt.Sprintf("中间 %d 行已折叠 · 只保留头 200 行和尾 200 行 (共 %.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
+			if !zh {
+				foldLbl = fmt.Sprintf("%d middle lines folded · head 200 & tail 200 kept (%.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
+			}
+			ui.Scroll(c.Key("tool-output-ht-"+e.ID)).MaxHeight(260).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					code.Highlighter(c.Key("hl-head-"+e.ID), platform.RepairMojibake(e.OutputHead), code.HighlighterProps{
+						Variant: code.Borderless, Wrap: true, HideLanguage: true, NoCopy: true, FontSize: 11.5,
+					})
+					ui.Row(c).FillWidth().Height(22).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Width(16).Height(1).Background(p.BorderSubtle).Shrink(0)
+						ui.Text(c, foldLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+						ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
+					})
+					code.Highlighter(c.Key("hl-tail-"+e.ID), platform.RepairMojibake(e.OutputTail), code.HighlighterProps{
+						Variant: code.Borderless, Wrap: true, HideLanguage: true, NoCopy: true, FontSize: 11.5,
+					})
+				})
+			})
+			return
+		}
+
+		// Standard output or Errors-only filtered output directly on the rail
+		if hasOut {
+			displayOut := outText
+			if st.filterErrOnly {
+				var filtered []string
+				for _, raw := range strings.Split(strings.ReplaceAll(outText, "\r\n", "\n"), "\n") {
+					low := strings.ToLower(raw)
+					if strings.Contains(low, "fail") || strings.Contains(low, "error") ||
+						strings.Contains(low, "panic") || strings.Contains(low, "fatal") ||
+						goFileLocRe.MatchString(raw) {
+						filtered = append(filtered, raw)
+					}
+				}
+				if len(filtered) > 0 {
+					displayOut = strings.Join(filtered, "\n")
+				} else if zh {
+					displayOut = "(未匹配到错误行)"
+				} else {
+					displayOut = "(No matching error lines)"
+				}
+			}
+			lang := ""
+			if pt.IsDiff {
+				lang = "diff"
+			}
+			outWrap := ui.Box(c.Key("tool-out-wrap-" + e.ID)).FillWidth()
+			outWrap.Children(func() {
+				ui.Scroll(c.Key("tool-output-" + e.ID)).MaxHeight(240).FillWidth().Children(func() {
+					code.Highlighter(c.Key("hl-"+e.ID), displayOut, code.HighlighterProps{
+						Language:     lang,
+						Variant:      code.Borderless,
+						Wrap:         true,
+						HideLanguage: lang == "",
+						NoCopy:       true,
+						FontSize:     11.5,
+					})
+				})
+				showOutCopy := outWrap.Hovered() || outWrap.FocusWithin()
+				outCopyOp := outWrap.Animate("out-copy-op", boolToF32(showOutCopy), 130*time.Millisecond)
+				copyWrap := ui.Box(c).Absolute().Top(2).Right(2).Radius(5).
+					Background(p.Canvas.Alpha(0.88)).Opacity(outCopyOp)
+				if !showOutCopy {
+					copyWrap.PassThrough()
+				}
+				copyWrap.Children(func() {
+					action.CopyButton(c.Key("copy-out-"+e.ID), displayOut, action.CopyButtonProps{Size: ltheme.Small})
+				})
+			})
+		}
+	})
+}
+
+// ============================================================================
+// V1 NowLine (Bottom sole live status bar, SPEC §5.5, `13-V1-anatomy` G)
+// ============================================================================
+
+type nowLineKind string
+
+const (
+	nowKindExec    nowLineKind = "exec"
+	nowKindThink   nowLineKind = "think"
+	nowKindWrite   nowLineKind = "write"
+	nowKindWait    nowLineKind = "wait"
+	nowKindWaitSub nowLineKind = "waitsub"
+	nowKindQueued  nowLineKind = "queued"
+)
+
+func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []domain.Entry, now time.Time) (nowLineKind, string, orbPhase, []subagentPanelItem) {
+	zh := s.isZH()
+	pendingApprovals := 0
+	for _, a := range s.snapshot.Approvals {
+		if a.ThreadID == t.ID && a.Decision == "" {
+			pendingApprovals++
+		}
+	}
+	subItems, _ := s.collectSubagentsForRun(history, run.ID, t.Runtime)
+	var runningSubs []subagentPanelItem
+	for _, it := range subItems {
+		if it.Info.IsRunning {
+			runningSubs = append(runningSubs, it)
+		}
+	}
+
+	if pendingApprovals > 0 {
+		sub := fmt.Sprintf("%d 个待批准", pendingApprovals)
+		if !zh {
+			sub = fmt.Sprintf("%d pending approval", pendingApprovals)
+		}
+		return nowKindWait, sub, phaseApproval, runningSubs
+	}
+
+	if run.State == domain.Dispatching || run.State == domain.Queued {
+		return nowKindQueued, "", phaseThinking, runningSubs
+	}
+
+	// Scan running regular tools, active assistant streaming, and latest reasoning heading.
+	var runningTools []domain.Entry
+	var longTool *domain.Entry
+	var latestThinkHeading string
+	var streamingAsst bool
+	for i := range history {
+		e := history[i]
+		if e.RunID != run.ID {
+			continue
+		}
+		lowSt := strings.ToLower(strings.TrimSpace(e.Status))
+		inFlight := lowSt == "" || lowSt == "inprogress" || lowSt == "running"
+		switch e.Kind {
+		case "tool":
+			if isSubagentToolEntry(e) {
+				continue
+			}
+			if inFlight {
+				runningTools = append(runningTools, e)
+				if longTool == nil && entryDuration(e, now, true) >= 3*time.Second {
+					ee := e
+					longTool = &ee
+				}
+			}
+		case "reasoning":
+			if h := cleanReasoningTitle(e.Text); h != "" {
+				latestThinkHeading = h
+			}
+		case "assistant":
+			if inFlight && strings.TrimSpace(e.Text) != "" {
+				streamingAsst = true
+			}
+		}
+	}
+
+	if len(runningTools) > 0 {
+		var parts []string
+		if len(runningTools) > 1 {
+			if zh {
+				parts = append(parts, fmt.Sprintf("%d 个并行步骤", len(runningTools)))
+			} else {
+				parts = append(parts, fmt.Sprintf("%d parallel steps", len(runningTools)))
+			}
+		}
+		target := runningTools[len(runningTools)-1]
+		if longTool != nil {
+			target = *longTool
+		}
+		pt := s.classifyToolEntry(target)
+		if obj := strings.TrimSpace(pt.Object); obj != "" {
+			parts = append(parts, truncateInline(obj, 46))
+		}
+		if len(runningSubs) > 0 {
+			if zh {
+				parts = append(parts, fmt.Sprintf("另有 %d 个子智能体在后台", len(runningSubs)))
+			} else {
+				parts = append(parts, fmt.Sprintf("%d subagents in background", len(runningSubs)))
+			}
+		}
+		return nowKindExec, strings.Join(parts, " · "), toolCategoryOrbPhase(pt), runningSubs
+	}
+
+	if len(runningSubs) > 0 {
+		var subParts []string
+		for _, it := range runningSubs {
+			name := subagentDisplayName(it.Info)
+			steps := max(it.Info.ChildCount, len(it.Info.ChildSteps))
+			what := ""
+			if len(it.Info.ChildSteps) > 0 {
+				lbl, _ := s.formatChildStepLabel(it.Info.ChildSteps[len(it.Info.ChildSteps)-1])
+				what = truncateInline(lbl, 28)
+			}
+			if zh {
+				if steps > 0 && what != "" {
+					subParts = append(subParts, fmt.Sprintf("%s 第 %d 步 · %s", name, steps, what))
+				} else if what != "" {
+					subParts = append(subParts, fmt.Sprintf("%s · %s", name, what))
+				} else {
+					subParts = append(subParts, name)
+				}
+			} else if steps > 0 {
+				subParts = append(subParts, fmt.Sprintf("%s step %d", name, steps))
+			} else {
+				subParts = append(subParts, name)
+			}
+		}
+		return nowKindWaitSub, strings.Join(subParts, " · "), phaseThinking, runningSubs
+	}
+
+	if streamingAsst {
+		return nowKindWrite, "", phaseStreaming, runningSubs
+	}
+
+	return nowKindThink, latestThinkHeading, phaseThinking, runningSubs
+}
+
+// v1NowLine renders the bottom sole "is it alive" bar for an active turn (SPEC §5.5).
+func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+	run, ok := s.run(row.runID)
+	if !ok {
+		return
+	}
+	if run.State != domain.Running && run.State != domain.Dispatching && run.State != domain.Cancelling {
+		return
+	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	zh := s.isZH()
+	width, _ := c.Size()
+	narrow := width < 480
+
+	kind, subText, phase, runningSubs := s.deriveNowLineState(t, run, v.history, c.Now())
+	elapsed, hasElapsed := liveRunElapsed(c, run)
+
+	label := ""
+	switch kind {
+	case nowKindExec:
+		switch phase {
+		case phaseToolSearch:
+			label = s.tr("Searching")
+			if zh {
+				label = "正在搜索"
+			}
+		case phaseToolEdit:
+			label = s.tr("Editing")
+			if zh {
+				label = "正在编辑"
+			}
+		case phaseToolTest:
+			label = s.tr("Testing")
+			if zh {
+				label = "正在测试"
+			}
+		case phaseToolWeb:
+			label = s.tr("Fetching")
+			if zh {
+				label = "正在检索"
+			}
+		default:
+			label = s.tr("Running")
+			if zh {
+				label = "正在运行"
+			}
+		}
+	case nowKindThink:
+		label = s.tr("Thinking")
+		if zh {
+			label = "思考中"
+		}
+	case nowKindWrite:
+		label = s.tr("Replying")
+		if zh {
+			label = "正在回复"
+		}
+	case nowKindWait:
+		label = s.tr("Waiting for your approval")
+		if zh {
+			label = "等待你批准"
+		}
+	case nowKindWaitSub:
+		if zh {
+			if len(runningSubs) > 1 {
+				label = fmt.Sprintf("等待 %d 个子智能体", len(runningSubs))
+			} else {
+				label = "等待子智能体"
+			}
+		} else if len(runningSubs) > 1 {
+			label = fmt.Sprintf("Waiting for %d subagents", len(runningSubs))
+		} else {
+			label = "Waiting for subagent"
+		}
+	default:
+		label = s.tr("Queued")
+		if zh {
+			label = "排队中"
+		}
+	}
+
+	line := ui.Row(c.Key("v1-now-"+run.ID)).FillWidth().Height(32).Padding(0, 6, 0, 4).Gap(8).
+		AlignItems(ui.Center)
+	if kind == nowKindWait {
+		line.Padding(0, 6, 0, 10).BorderWidth(0, 0, 0, 2).BorderColor(p.WaitAccent)
+	}
+
+	line.Children(func() {
+		// 20px morphing orb (triangle exec <-> sphere think, frozen when awaiting approval)
+		agentOrb(c, "v1-now-orb-"+run.ID, t.Runtime, phase, 20, kind != nowKindWait, agentOrbOpts{
+			Effort:       s.effectiveThreadEffort(t),
+			Dark:         p.Dark,
+			ReduceMotion: reduceMotion,
+			DisableAura:  true,
+			UseFixedTime: kind == nowKindWait,
+			FixedTime:    2.0,
+		}, line, 14, 16)
+
+		// Status label (Shiny while active; static amber while awaiting approval)
+		if kind == nowKindWait {
+			ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(p.WaitAccent).SingleLine().Shrink(0)
+		} else if reduceMotion {
+			ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+		} else {
+			display.Text(c, label, display.TextProps{
+				FontSize: 13,
+				Type:     display.TextDefault,
+				Rows:     1,
+				Shiny:    true,
+			}).FontWeight(600).Shrink(0)
+		}
+
+		// Subagent mini avatars when in waitsub mode
+		if kind == nowKindWaitSub && len(runningSubs) > 0 {
+			ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+				limit := min(len(runningSubs), 3)
+				for _, it := range runningSubs[:limit] {
+					v1SubagentAvatar(c, p, "now-sav-"+it.Entry.ID, it.Spec.Executor, it.Info, 18, reduceMotion)
+				}
+			})
+		}
+
+		// Supplementary text (cross-faded on change)
+		if subText != "" && !narrow {
+			stEl := ui.Text(c.Key("v1-now-sub-"+run.ID), subText).FontSize(12.5).
+				TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+			if !reduceMotion {
+				stEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
+			}
+		} else {
+			ui.Spacer(c)
+		}
+
+		// Right side: continuous turn timer + clickable [Esc] 中断
+		if hasElapsed && !narrow {
+			ui.Text(c, fmtTraceDur(elapsed, zh)).Font("monospace").FontFeatures("tnum").
+				FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		stopLbl := s.tr("Interrupt")
+		if zh {
+			stopLbl = "中断"
+		}
+		escBtn := ui.ButtonBase(c.Key("v1-now-stop-"+run.ID)).Label(stopLbl).
+			Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+			Cursor(ui.CursorPointer).Transition(p.Transition).
+			OnClick(func() { s.changeRun("run.cancel", run.ID) })
+		if escBtn.Hovered() {
+			escBtn.Background(p.FailAccent.Alpha(0.10))
+		}
+		escBtn.Children(func() {
+			ui.Box(c).Height(17).Padding(0, 4).Radius(4).Center().
+				Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+				ui.Text(c, "Esc").Font("monospace").FontSize(10).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+			})
+			stopFg := p.TextSubtle
+			if escBtn.Hovered() {
+				stopFg = p.FailAccent
+			}
+			ui.Text(c, stopLbl).FontSize(11.5).FontWeight(520).TextColor(stopFg).SingleLine()
+		})
+	})
+}
+
+// ============================================================================
+// V1 TurnSummary Receipt & Interrupted / Failed Turn Bars (SPEC §5.7, §5.8)
+// ============================================================================
+
+type turnTraceStats struct {
+	Steps          int
+	EditedFiles    int
+	HasVerify      bool
+	VerifyPassed   bool
+	VerifyLabel    string
+	RealFailures   int
+	FailuresFixed  bool
+	Subagents      int
+	SubagentFailed int
+	ThoughtCount   int
+}
+
+func (s *desktop) collectTurnTraceStats(rows []timelineRow, turnChanges *domain.TurnChanges) turnTraceStats {
+	var st turnTraceStats
+	fileSet := make(map[string]struct{}, 8)
+	if turnChanges != nil {
+		for _, f := range turnChanges.Files {
+			fileSet[normalizeEditFileKey(f.Path)] = struct{}{}
+		}
+	}
+	for _, r := range rows {
+		switch r.kind {
+		case timelineRowToolGroup, timelineRowToolStep:
+			for _, e := range r.tools {
+				pt := s.classifyToolEntry(e)
+				st.Steps++
+				if pt.Category == toolCatEdit || pt.Category == toolCatScript {
+					for _, f := range pt.EditFiles {
+						if k := normalizeEditFileKey(f.Path); k != "" {
+							fileSet[k] = struct{}{}
+						}
+					}
+					if pt.FileKey != "" {
+						fileSet[normalizeEditFileKey(pt.FileKey)] = struct{}{}
+					}
+				}
+				if pt.IsRealError {
+					st.RealFailures++
+				}
+				if pt.IsVerify && !pt.IsRunning && !pt.IsInterrupted {
+					st.HasVerify = true
+					st.VerifyPassed = !pt.IsRealError
+					if pt.Category == toolCatTest {
+						st.VerifyLabel = "test"
+					} else {
+						st.VerifyLabel = "build"
+					}
+				}
+			}
+		case timelineRowSubagentGroup:
+			for _, e := range r.tools {
+				info := s.parseSubagentEntry(e)
+				st.Steps++
+				st.Subagents++
+				if info.IsError {
+					st.SubagentFailed++
+				}
+			}
+		case timelineRowEntry:
+			if r.entry.Kind == "reasoning" && strings.TrimSpace(r.entry.Text) != "" {
+				st.ThoughtCount++
+			}
+		}
+	}
+	st.EditedFiles = len(fileSet)
+	if st.RealFailures > 0 && st.HasVerify && st.VerifyPassed {
+		st.FailuresFixed = true
+	}
+	return st
+}
+
+// v1TurnSummary renders a flat borderless horizontal disclosure line for completed,
+// interrupted, or failed turns (zero card box, zero bordered pills).
+func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+	zh := s.isZH()
+	runState := s.runStateFor(row.runID)
+	stats := row.traceStats
+	open := v.expanded[row.key]
+	expandable := len(row.folded) > 0
+
+	leadLbl := s.workHeaderLabel(row.duration, false)
+	titleCol := p.TextMuted
+	if runState == domain.Failed {
+		if zh {
+			if row.duration > 0 {
+				leadLbl = "运行失败 " + fmtTraceDur(row.duration, zh)
+			} else {
+				leadLbl = "运行失败"
+			}
+		} else {
+			leadLbl = "Run failed"
+		}
+		titleCol = p.FailAccent
+	} else if runState == domain.Interrupted {
+		if zh {
+			if row.duration > 0 {
+				leadLbl = "已中断 " + fmtTraceDur(row.duration, zh)
+			} else {
+				leadLbl = "已中断"
+			}
+		} else {
+			leadLbl = "Interrupted"
+		}
+		titleCol = p.TextMuted
+	}
+
+	ui.Row(c.Key(row.key+"/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		metaSep := func() {
+			ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+		}
+		metaItem := func(icon *ui.SVG, text string, fg ui.Color) {
+			metaSep()
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if icon != nil {
+					ui.Icon(c, icon).Size(11.5, 11.5).FontSize(11.5).TextColor(fg).Shrink(0)
+				}
+				ui.Text(c, text).FontSize(11.5).FontWeight(500).FontFeatures("tnum").TextColor(fg).SingleLine()
+			})
+		}
+
+		renderContents := func(prog float32) {
+			ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
+				runtimeLogo(c, t.Runtime, 13.5)
+			})
+
+			ui.Text(c, leadLbl).FontSize(12).FontWeight(580).FontFeatures("tnum").TextColor(titleCol).SingleLine().Shrink(0)
+
+			if stats.Steps > 0 {
+				stepTxt := fmt.Sprintf("%d 步", stats.Steps)
+				if !zh {
+					stepTxt = fmt.Sprintf("%d steps", stats.Steps)
+				}
+				metaItem(nil, stepTxt, p.TextSubtle)
+			}
+
+			if stats.EditedFiles > 0 {
+				lbl := fmt.Sprintf("编辑 %d 个文件", stats.EditedFiles)
+				if !zh {
+					lbl = fmt.Sprintf("Edited %d files", stats.EditedFiles)
+				}
+				metaItem(nil, lbl, p.TextSubtle)
+			}
+			if stats.RealFailures > 0 {
+				if stats.FailuresFixed {
+					lbl := fmt.Sprintf("%d 次失败 · 已修复", stats.RealFailures)
+					if !zh {
+						lbl = fmt.Sprintf("%d failed · fixed", stats.RealFailures)
+					}
+					metaItem(lucide.RotateCw(), lbl, p.TextSubtle)
+				} else {
+					lbl := fmt.Sprintf("%d 次失败", stats.RealFailures)
+					if !zh {
+						lbl = fmt.Sprintf("%d failed", stats.RealFailures)
+					}
+					metaItem(lucide.X(), lbl, p.FailAccent)
+				}
+			}
+			if stats.Subagents > 0 {
+				lbl := fmt.Sprintf("%d 个子智能体", stats.Subagents)
+				if stats.SubagentFailed > 0 {
+					lbl = fmt.Sprintf("子智能体 %d 个 · %d 失败", stats.Subagents, stats.SubagentFailed)
+				} else if !zh {
+					lbl = fmt.Sprintf("%d subagents", stats.Subagents)
+				}
+				fg := subagentPanelAccent(p)
+				if stats.SubagentFailed > 0 {
+					fg = p.FailAccent
+				}
+				metaItem(nil, lbl, fg)
+			}
+			if stats.ThoughtCount > 0 && stats.Steps == 0 {
+				s.thoughtCountChip(c, p, t.Runtime, row.key+"/thoughts", stats.ThoughtCount)
+			}
+
+			// Hairline rule stretching across (pure flat editorial separator, zero card)
+			ui.Box(c).Grow(1).Height(1).Margin(0, 4, 0, 6).Background(p.BorderSubtle.Alpha(0.75))
+
+			if expandable {
+				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			}
+		}
+
+		if expandable {
+			bar := ui.ButtonBase(c.Key(row.key+"/toggle")).Expanded(open).
+				Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).Radius(6).
+				AlignItems(ui.Center).Justify(ui.Start).
+				Cursor(ui.CursorPointer).Transition(p.Transition).
+				OnClick(func() {
+					willOpen := !v.expanded[row.key]
+					v.toggleTimelineDetails(row.key)
+					if willOpen && len(row.folded) == 1 && row.folded[0].kind == timelineRowEntry && row.folded[0].entry.Kind == "reasoning" {
+						v.expanded[row.folded[0].entry.ID+"/reasoning"] = true
+					}
+				})
+			if bar.Hovered() {
+				bar.Background(p.SurfaceHover.Alpha(0.55))
+			}
+			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
+			bar.Children(func() { renderContents(prog) })
+		} else {
+			ui.Row(c.Key(row.key+"/bar")).Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).
+				AlignItems(ui.Center).Justify(ui.Start).
+				Children(func() { renderContents(0) })
+		}
+
+		s.turnWarnings(c, p, row.key, row.warnings)
+	})
+}
+
+// v1InterruptedBar renders a flat borderless continuation line on an interrupted turn (no card box).
+func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+	zh := s.isZH()
+	st := row.traceStats
+	var noteParts []string
+	if detail := strings.TrimRight(strings.TrimSpace(s.tr(strings.TrimSpace(row.entry.Text))), "。."); detail != "" && detail != s.tr("Interrupted") {
+		noteParts = append(noteParts, detail)
+	}
+	if st.Steps > 0 {
+		if zh {
+			noteParts = append(noteParts, fmt.Sprintf("已完成 %d 步", st.Steps))
+		} else {
+			noteParts = append(noteParts, fmt.Sprintf("%d steps completed", st.Steps))
+		}
+	}
+	if st.EditedFiles > 0 {
+		if zh {
+			noteParts = append(noteParts, "已完成的改动保留在工作区")
+		} else {
+			noteParts = append(noteParts, "completed edits preserved in worktree")
+		}
+	}
+	note := strings.Join(noteParts, " · ")
+	if note == "" {
+		if zh {
+			note = "你在执行中途按了 Esc · 已完成的改动保留在工作区"
+		} else {
+			note = "Interrupted · completed changes stay in the workspace"
+		}
+	}
+
+	ui.Row(c.Key("v1-intr-bar-"+row.runID)).FillWidth().Height(32).Margin(4, 0, 0, 0).Padding(4, 4, 0, 4).Gap(8).
+		AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+		ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
+			runtimeLogo(c, t.Runtime, 13.5)
+		})
+		ui.Text(c, s.tr("Interrupted")).FontSize(12).FontWeight(580).TextColor(p.TextMuted).SingleLine().Shrink(0)
+		ui.Text(c, note).FontSize(12).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+
+		contLbl := s.tr("Continue")
+		if zh {
+			contLbl = "继续"
+		}
+		contBtn := ui.ButtonBase(c.Key("v1-intr-cont-"+row.runID)).Label(contLbl).
+			Height(24).Padding(0, 8).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
+			Cursor(ui.CursorPointer).Transition(p.Transition).
+			Disabled(!s.connected)
+		if contBtn.Hovered() {
+			contBtn.Background(p.SurfaceHover)
+		}
+		contBtn.Children(func() {
+			ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
+			ui.Text(c, contLbl).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
+		}).OnClick(func() {
+			v.draft = contLbl
+			s.send(t.ID)
+		})
+	})
+}
+
+// v1SubagentAvatar renders the 24px/20px/34px V1 subagent avatar:
+// running -> particle orb + 0.9s rotating cyan ring; settled -> brand mark + corner status badge (SPEC §5.13).
+func v1SubagentAvatar(c *ui.Context, p palette, key, executor string, info subagentInfo, size float32, reduceMotion bool) {
+	live := info.IsRunning
+	wrap := ui.Box(c.Key(key)).Size(size, size).Center().Shrink(0)
+	if live {
+		var angle float64
+		if !reduceMotion {
+			angle = float64(wrap.Loop("sav-ring", 900*time.Millisecond, ui.Linear)) * 2 * math.Pi
+		}
+		wrap.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			cx := r.X + r.W*0.5
+			cy := r.Y + r.H*0.5
+			rad := min(r.W, r.H)*0.5 - 1.1
+			pt.Stroke(ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2}, p.RunAccent.Alpha(0.20), rad, 1.4)
+			const segs = 16
+			pts := make([][2]float32, segs+1)
+			startA := angle - math.Pi*0.5
+			for i := 0; i <= segs; i++ {
+				a := startA + (math.Pi*0.55)*float64(i)/float64(segs)
+				pts[i] = [2]float32{cx + float32(math.Cos(a))*rad, cy + float32(math.Sin(a))*rad}
+			}
+			pt.StrokePolyline(pts, 1.6, p.RunAccent)
+		})
+	}
+
+	wrap.Children(func() {
+		coreSz := max(14, size-4)
+		if live {
+			agentOrb(c, key+"/orb", executor, subagentOrbPhase(info), coreSz, true, agentOrbOpts{
+				Dark:         p.Dark,
+				ReduceMotion: reduceMotion,
+				DisableAura:  true,
+				StartMark:    false,
+			}, ui.Element{}, 0, 0)
+			return
+		}
+		ui.Box(c).Size(coreSz, coreSz).Radius(coreSz * 0.30).Center().
+			Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+			runtimeLogo(c, executor, coreSz*0.66)
+		})
+
+		// Corner status badge (✓ / × / ⊘)
+		badgeSz := max(9, size*0.42)
+		var bgCol ui.Color
+		var ic *ui.SVG
+		switch {
+		case info.IsError:
+			bgCol = p.FailAccent
+			ic = lucide.X()
+		case info.IsInterrupted:
+			bgCol = p.TextSubtle
+			ic = lucide.Ban()
+		default:
+			bgCol = p.OkText
+			ic = lucide.Check()
+		}
+		ui.Box(c).Absolute().Bottom(-1).Right(-1).Size(badgeSz, badgeSz).Radius(badgeSz * 0.5).Center().
+			Background(bgCol).Border(1, p.PanelOpaque).Children(func() {
+			ui.Icon(c, ic).Size(badgeSz*0.65, badgeSz*0.65).FontSize(badgeSz * 0.65).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
+		})
+	})
+}

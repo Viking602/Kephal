@@ -30,8 +30,14 @@ func startOwned(cmd *exec.Cmd) (func(), error) {
 	}
 	attr := cmd.SysProcAttr
 	if attr == nil {
-		attr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+		attr = &syscall.SysProcAttr{}
 		cmd.SysProcAttr = attr
+	}
+	if attr.CreationFlags&windows.CREATE_NEW_CONSOLE == 0 {
+		attr.HideWindow = true
+	}
+	if attr.CreationFlags&(windows.DETACHED_PROCESS|windows.CREATE_NEW_CONSOLE) == 0 {
+		attr.CreationFlags |= windows.CREATE_NO_WINDOW
 	}
 	attr.CreationFlags |= windows.CREATE_SUSPENDED
 	if err := cmd.Start(); err != nil {
@@ -84,9 +90,18 @@ func enrollAndResume(job windows.Handle, pid uint32) error {
 }
 
 func hide(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+	if cmd.SysProcAttr.CreationFlags&(windows.DETACHED_PROCESS|windows.CREATE_NEW_CONSOLE) == 0 {
+		cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+	}
 }
 
 func Detach(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+	}
 }

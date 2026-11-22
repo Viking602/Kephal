@@ -1,0 +1,464 @@
+package ui
+
+import (
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"akivli/internal/domain"
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
+)
+
+type changeTreeNode struct {
+	Key      string
+	Name     string
+	IsDir    bool
+	Status   string
+	Added    int
+	Removed  int
+	Binary   bool
+	Children []*changeTreeNode
+}
+
+// buildChangeTree builds a sorted, path-compressed directory/file tree for a
+// turn's changed files summary card (e.g. collapsing single-child directory
+// chains like internal -> ui into "internal/ui", while keeping branching dirs
+// like "internal" collapsed at the top level).
+func buildChangeTree(files []domain.ChangedFile) []*changeTreeNode {
+	root := &changeTreeNode{IsDir: true}
+	for _, f := range files {
+		clean := normalizeChangedDisplayPath(f.Path, "")
+		if clean == "" {
+			continue
+		}
+		parts := strings.Split(clean, "/")
+		cur := root
+		acc := ""
+		for i, part := range parts {
+			if part == "" {
+				continue
+			}
+			if acc == "" {
+				acc = part
+			} else {
+				acc += "/" + part
+			}
+			isLast := i == len(parts)-1
+			if isLast {
+				cur.Children = append(cur.Children, &changeTreeNode{
+					Key:     clean,
+					Name:    part,
+					IsDir:   false,
+					Status:  f.Status,
+					Added:   f.Added,
+					Removed: f.Removed,
+					Binary:  f.Binary,
+				})
+				break
+			}
+			var next *changeTreeNode
+			for _, ch := range cur.Children {
+				if ch.IsDir && ch.Name == part {
+					next = ch
+					break
+				}
+			}
+			if next == nil {
+				next = &changeTreeNode{
+					Key:   acc,
+					Name:  part,
+					IsDir: true,
+				}
+				cur.Children = append(cur.Children, next)
+			}
+			next.Added += f.Added
+			next.Removed += f.Removed
+			cur = next
+		}
+	}
+	finalizeChangeTree(root.Children)
+	return root.Children
+}
+
+func finalizeChangeTree(nodes []*changeTreeNode) {
+	for _, n := range nodes {
+		if !n.IsDir {
+			continue
+		}
+		for len(n.Children) == 1 && n.Children[0].IsDir {
+			only := n.Children[0]
+			n.Name = n.Name + "/" + only.Name
+			n.Key = only.Key
+			n.Children = only.Children
+		}
+		finalizeChangeTree(n.Children)
+	}
+	slices.SortFunc(nodes, func(a, b *changeTreeNode) int {
+		if a.IsDir != b.IsDir {
+			if a.IsDir {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+}
+
+func collectChangeTreeDirKeys(rowKey string, nodes []*changeTreeNode, out *[]string) {
+	for _, n := range nodes {
+		if !n.IsDir {
+			continue
+		}
+		*out = append(*out, rowKey+"/dir/"+n.Key)
+		collectChangeTreeDirKeys(rowKey, n.Children, out)
+	}
+}
+
+func normalizeChangedDisplayPath(rawPath, worktree string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	p = strings.ReplaceAll(p, `\`, `/`)
+	if wt := strings.TrimSpace(worktree); wt != "" {
+		wtSlash := strings.TrimRight(strings.ReplaceAll(filepath.Clean(wt), `\`, `/`), "/")
+		if wtSlash != "" {
+			prefix := wtSlash + "/"
+			if runtime.GOOS == "windows" {
+				if len(p) > len(prefix) && strings.EqualFold(p[:len(prefix)], prefix) {
+					p = p[len(prefix):]
+				}
+			} else if strings.HasPrefix(p, prefix) {
+				p = p[len(prefix):]
+			}
+		}
+	}
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimLeft(p, "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func isEditToolTitle(title string) bool {
+	lowerTitle := strings.ToLower(strings.TrimSpace(title))
+	return title == "File changes" || lowerTitle == "edit" || lowerTitle == "write" || lowerTitle == "multiedit" ||
+		lowerTitle == "edit_file" || lowerTitle == "write_file" || lowerTitle == "write_to_file" ||
+		lowerTitle == "replace_file_content" || lowerTitle == "multi_replace_file_content"
+}
+
+// extractTurnChangesFromTools synthesizes a TurnChanges summary from parsed edit
+// tool calls when a completed run has no persisted Git "changes" entry (for
+// plain non-Git folders or older pre-feature runs in history).
+func (s *desktop) extractTurnChangesFromTools(rows []timelineRow, worktree string) *domain.TurnChanges {
+	var files []domain.ChangedFile
+	indexByKey := make(map[string]int)
+
+	addFile := func(rawPath, status string, added, removed int) {
+		norm := normalizeChangedDisplayPath(rawPath, worktree)
+		if norm == "" {
+			return
+		}
+		key := norm
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(norm)
+		}
+		if idx, ok := indexByKey[key]; ok {
+			files[idx].Added += added
+			files[idx].Removed += removed
+			if files[idx].Status == "" && status != "" {
+				files[idx].Status = status
+			}
+			return
+		}
+		indexByKey[key] = len(files)
+		files = append(files, domain.ChangedFile{
+			Path:    norm,
+			Status:  status,
+			Added:   added,
+			Removed: removed,
+		})
+	}
+
+	var scan func(list []timelineRow)
+	scan = func(list []timelineRow) {
+		for _, r := range list {
+			if len(r.folded) > 0 {
+				scan(r.folded)
+			}
+			if r.kind != timelineRowToolGroup && r.kind != timelineRowToolStep {
+				continue
+			}
+			for _, tool := range r.tools {
+				if !isEditToolTitle(tool.Title) {
+					continue
+				}
+				stats := s.cachedEditStatsFor(tool, tool.Title == "File changes")
+				lowerTitle := strings.ToLower(strings.TrimSpace(tool.Title))
+				isWrite := lowerTitle == "write" || lowerTitle == "write_file" || lowerTitle == "write_to_file"
+				for _, f := range stats.files {
+					st := "M"
+					if isWrite && f.Removed == 0 {
+						st = "A"
+					}
+					addFile(f.Path, st, f.Added, f.Removed)
+				}
+			}
+		}
+	}
+	scan(rows)
+
+	if len(files) == 0 {
+		return nil
+	}
+	slices.SortFunc(files, func(a, b domain.ChangedFile) int {
+		if c := strings.Compare(strings.ToLower(a.Path), strings.ToLower(b.Path)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	var totalAdd, totalRem int
+	for _, f := range files {
+		totalAdd += f.Added
+		totalRem += f.Removed
+	}
+	return &domain.TurnChanges{
+		Files:   files,
+		Added:   totalAdd,
+		Removed: totalRem,
+	}
+}
+
+func (s *desktop) openTurnChangesDiff(t domain.Thread, tc domain.TurnChanges, filePath string) {
+	s.prefs.ShowWorkspace = true
+	pv := s.panel(t.ID)
+	if t.HasGitBaseline() {
+		s.page = 1
+		if filePath != "" {
+			s.openDiff(t.ID, filePath)
+			s.loadChanges(true)
+			return
+		}
+		if len(tc.Files) == 1 && tc.Files[0].Path != "" {
+			s.openDiff(t.ID, tc.Files[0].Path)
+			s.loadChanges(true)
+			return
+		}
+		pv.diff, pv.diffPath, pv.binaryDiff = nil, "", false
+		s.loadChanges(true)
+		return
+	}
+	// Plain folder fallback: open the target file in Workspace -> Files tab.
+	s.page = 0
+	target := filePath
+	if target == "" && len(tc.Files) > 0 {
+		target = tc.Files[0].Path
+	}
+	if target != "" {
+		s.openFile(t.ID, target)
+	} else {
+		s.loadFiles(t.ID, pv.dir)
+	}
+}
+
+func (s *desktop) turnChangesTitle(count int) string {
+	if s.isZH() {
+		return fmt.Sprintf("%d 个已更改的文件", count)
+	}
+	if count == 1 {
+		return "1 changed file"
+	}
+	return fmt.Sprintf("%d changed files", count)
+}
+
+func renderDiffDeltaPair(c *ui.Context, p palette, added, removed int, fontSize float32, fontWeight int) {
+	if added <= 0 && removed <= 0 {
+		return
+	}
+	ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+		if added > 0 {
+			ui.Text(c, fmt.Sprintf("+%d", added)).
+				Font("monospace").FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+				TextColor(p.Success).SingleLine()
+		}
+		if removed > 0 {
+			ui.Text(c, fmt.Sprintf("-%d", removed)).
+				Font("monospace").FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+				TextColor(p.Danger).SingleLine()
+		}
+	})
+}
+
+func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+	if row.turnChanges == nil || len(row.turnChanges.Files) == 0 {
+		return
+	}
+	tc := *row.turnChanges
+	tree := row.changeTree
+	if len(tree) == 0 {
+		tree = buildChangeTree(tc.Files)
+	}
+	var dirKeys []string
+	collectChangeTreeDirKeys(row.key, tree, &dirKeys)
+	hasDirs := len(dirKeys) > 0
+	allExpanded := hasDirs
+	for _, k := range dirKeys {
+		if !v.expanded[k] {
+			allExpanded = false
+			break
+		}
+	}
+
+	card := ui.Column(c.Key(row.key)).FillWidth().Margin(4, 0, 2, 0).Padding(8, 0, 2, 0).Gap(4).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle)
+
+	card.Children(func() {
+		// Header row: "17 个已更改的文件  +425  -241              ↕  [diff] 打开差异"
+		ui.Row(c).FillWidth().MinHeight(24).AlignItems(ui.Center).Gap(8).Children(func() {
+			fileCount := len(tc.Files) + tc.TruncatedCount
+			ui.Text(c, s.turnChangesTitle(fileCount)).
+				FontSize(12.5).FontWeight(580).FontFeatures("tnum").
+				TextColor(p.TextMuted).SingleLine()
+			renderDiffDeltaPair(c, p, tc.Added, tc.Removed, 12, 580)
+
+			ui.Spacer(c)
+
+			if hasDirs {
+				toggleTip := s.tr("Expand all")
+				toggleIcon := lucide.ChevronsUpDown()
+				if allExpanded {
+					toggleTip = s.tr("Collapse all")
+					toggleIcon = lucide.ChevronsDownUp()
+				}
+				toggleBtn := ui.ButtonBase(c.Key(row.key+"/toggle-all")).Label(toggleTip).
+					Size(26, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+				icCol := p.IconMuted
+				if toggleBtn.Hovered() {
+					toggleBtn.Background(p.SurfaceHover)
+					icCol = p.Text
+				}
+				toggleBtn.Children(func() {
+					ui.Icon(c, toggleIcon).Size(13.5, 13.5).FontSize(13.5).TextColor(icCol)
+				}).OnClick(func() {
+					next := !allExpanded
+					for _, k := range dirKeys {
+						if next {
+							v.expanded[k] = true
+						} else {
+							delete(v.expanded, k)
+						}
+					}
+					v.list.HoldPlace()
+				})
+				overlay.Tooltip(c, toggleBtn, toggleTip, overlay.TooltipProps{})
+			}
+
+			diffBtn := ui.ButtonBase(c.Key(row.key+"/open-diff")).Label(s.tr("Open diff")).
+				Height(24).Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
+				Cursor(ui.CursorPointer).Transition(p.Transition)
+			diffFg := p.TextMuted
+			if diffBtn.Hovered() {
+				diffBtn.Background(p.SurfaceHover)
+				diffFg = p.Text
+			}
+			diffBtn.Children(func() {
+				ui.Icon(c, lucide.FileDiff()).Size(13, 13).FontSize(13).TextColor(diffFg).Shrink(0)
+				ui.Text(c, s.tr("Open diff")).FontSize(12).FontWeight(520).TextColor(diffFg).SingleLine()
+			}).OnClick(func() {
+				s.openTurnChangesDiff(t, tc, "")
+			})
+		})
+
+		// Flat borderless collapsible folder/file tree along left rail (no nested card)
+		ui.Column(c.Key(row.key+"/tree")).FillWidth().Margin(0, 0, 0, 4).Padding(2, 0, 2, 10).Gap(1).
+			BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+			var renderNodes func(nodes []*changeTreeNode, depth int)
+			renderNodes = func(nodes []*changeTreeNode, depth int) {
+				for _, node := range nodes {
+					n := node
+					if n.IsDir {
+						dirKey := row.key + "/dir/" + n.Key
+						open := v.expanded[dirKey]
+						leftPad := float32(8 + depth*16)
+						dirBtn := ui.ButtonBase(c.Key(dirKey)).Label(n.Name).Expanded(open).
+							FillWidth().Height(30).Padding(0, 10, 0, leftPad).Gap(7).Radius(6).
+							Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						if dirBtn.Hovered() {
+							dirBtn.Background(p.SurfaceHover)
+						}
+						prog := dirBtn.Animate("open", boolToF32(open), 140*time.Millisecond)
+						dirBtn.Children(func() {
+							ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).
+								TextColor(p.IconMuted).Shrink(0).Rotate(90 * prog)
+							folderIcon := lucide.Folder()
+							if open {
+								folderIcon = lucide.FolderOpen()
+							}
+							ui.Icon(c, folderIcon).Size(14, 14).FontSize(14).TextColor(p.IconMuted).Shrink(0)
+							ui.Text(c, n.Name).Font("monospace").FontSize(12.5).FontWeight(460).
+								TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
+						}).OnClick(func() {
+							v.toggleTimelineDetails(dirKey)
+						})
+						if open && len(n.Children) > 0 {
+							renderNodes(n.Children, depth+1)
+						}
+						continue
+					}
+
+					fileKey := row.key + "/file/" + n.Key
+					leftPad := float32(8 + depth*16 + 19)
+					if !hasDirs && depth == 0 {
+						leftPad = 10
+					}
+					fileBtn := ui.ButtonBase(c.Key(fileKey)).Label(n.Key).
+						FillWidth().Height(28).Padding(0, 10, 0, leftPad).Gap(7).Radius(6).
+						Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+					if fileBtn.Hovered() {
+						fileBtn.Background(p.SurfaceHover)
+					}
+					fileBtn.Children(func() {
+						fileIconView(c, n.Key, 14)
+						ui.Text(c, n.Name).Font("monospace").FontSize(12).FontWeight(450).
+							TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						if n.Status == "A" || n.Status == "?" {
+							ui.Text(c, "A").Font("monospace").FontSize(10).FontWeight(650).
+								TextColor(p.Success).Padding(0, 4.5).Radius(4).Background(p.SuccessSurface).SingleLine().Shrink(0)
+						} else if n.Status == "D" {
+							ui.Text(c, "D").Font("monospace").FontSize(10).FontWeight(650).
+								TextColor(p.Danger).Padding(0, 4.5).Radius(4).Background(p.DangerSurface).SingleLine().Shrink(0)
+						}
+						if n.Binary {
+							ui.Text(c, s.tr("Binary")).Font("monospace").FontSize(11).
+								TextColor(p.TextSubtle).SingleLine().Shrink(0)
+						} else {
+							renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
+						}
+					}).OnClick(func() {
+						s.openTurnChangesDiff(t, tc, n.Key)
+					})
+				}
+			}
+			renderNodes(tree, 0)
+			if tc.TruncatedCount > 0 {
+				moreText := fmt.Sprintf("…and %d more files", tc.TruncatedCount)
+				if s.isZH() {
+					moreText = fmt.Sprintf("…另有 %d 个文件", tc.TruncatedCount)
+				}
+				ui.Row(c).FillWidth().Padding(4, 10, 2, 10).Children(func() {
+					ui.Text(c, moreText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+				})
+			}
+		})
+	})
+}

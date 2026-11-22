@@ -175,22 +175,35 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 				feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeSuccess, Text: s.tr("Attached")}, nil).FontSize(11).AlignSelf(ui.Center)
 			}
 
-			if t.Branch != "" {
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle)
-					ui.Text(c, t.Branch).Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(160)
+			if branch := displayThreadBranch(t, s.projectFor(t.ProjectID)); branch != "" {
+				pill := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center)
+				if p.Nebula {
+					pill.Background(p.Surface).Border(1, p.BorderSubtle)
+				}
+				pill.Children(func() {
+					ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.Accent)
+					ui.Text(c, branch).Font("monospace").FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
 				})
+			}
+			if p.Nebula && s.prefs.BottomTab == 1 && !compact {
+				ui.Text(c, s.tr("Session terminal runs inside this worktree.")).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
 			}
 
 			ui.Spacer(c)
 
 			if s.prefs.BottomTab == 1 && pv.terminal != nil {
-				lobeBtn(c, p, "terminal-stop", s.tr("Stop terminal"), btnOpts{
-					Variant: action.Default,
-					Size:    ltheme.Small,
-					Icon:    lucide.Square(),
-					Danger:  true,
-				}).OnClick(func() { s.stopTerminal(t.ID, pv) })
+				if p.Nebula {
+					nebulaDangerButton(c, p, "terminal-stop", s.tr("Stop terminal"), lucide.Square(), 24, false, false, func() {
+						s.stopTerminal(t.ID, pv)
+					})
+				} else {
+					lobeBtn(c, p, "terminal-stop", s.tr("Stop terminal"), btnOpts{
+						Variant: action.Default,
+						Size:    ltheme.Small,
+						Icon:    lucide.Square(),
+						Danger:  true,
+					}).OnClick(func() { s.stopTerminal(t.ID, pv) })
+				}
 			}
 			if !compact {
 				toolbarIconBtn(c, p, "toggle-checks", s.tr("Hide"), "mod+j", lucide.X(), false, false).
@@ -215,16 +228,27 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 
 		if pv.terminal == nil {
 			ui.Column(c).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
-				ui.Icon(c, lucide.Terminal()).FontSize(22).TextColor(p.TextSubtle)
-				ui.Text(c, s.tr("Session terminal runs inside this worktree.")).
-					FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
-				lobeBtn(c, p, "terminal-open", s.tr("Open terminal"), btnOpts{
-					Variant:  action.Primary,
-					Size:     ltheme.Small,
-					Icon:     lucide.Terminal(),
-					Loading:  pv.terminalBusy,
-					Disabled: !s.connected,
-				}).OnClick(func() { s.openTerminal(t.ID) })
+				if p.Nebula {
+					ui.Box(c).Size(40, 40).Radius(12).Center().Background(p.Surface).Border(1, p.Border).Children(func() {
+						ui.Icon(c, lucide.Terminal()).FontSize(19).TextColor(p.Accent)
+					})
+					ui.Text(c, s.tr("Session terminal runs inside this worktree.")).
+						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
+					nebulaGradientButton(c, p, "terminal-open", s.tr("Open terminal"), lucide.Terminal(), 28, !s.connected || pv.terminalBusy, func() {
+						s.openTerminal(t.ID)
+					})
+				} else {
+					ui.Icon(c, lucide.Terminal()).FontSize(22).TextColor(p.TextSubtle)
+					ui.Text(c, s.tr("Session terminal runs inside this worktree.")).
+						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
+					lobeBtn(c, p, "terminal-open", s.tr("Open terminal"), btnOpts{
+						Variant:  action.Primary,
+						Size:     ltheme.Small,
+						Icon:     lucide.Terminal(),
+						Loading:  pv.terminalBusy,
+						Disabled: !s.connected,
+					}).OnClick(func() { s.openTerminal(t.ID) })
+				}
 			})
 		} else {
 			if pv.terminalThemeKey != s.prefs.Theme {

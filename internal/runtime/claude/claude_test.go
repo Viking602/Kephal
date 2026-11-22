@@ -177,12 +177,18 @@ func TestParseInitModels(t *testing.T) {
 }
 
 func TestClaudeInputWithAttachmentsEncodesBase64ImageBlock(t *testing.T) {
-	imgPath := filepath.Join(t.TempDir(), "shot.png")
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "shot.png")
+	docPath := filepath.Join(dir, "report.txt")
+	if err := os.WriteFile(docPath, []byte("report contents"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(imgPath, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	payload := (Codec{}).InputWithAttachments("检查一下UI", []domain.Attachment{
 		{ID: "a1", Name: "shot.png", Path: imgPath, MIMEType: "image/png"},
+		{ID: "a2", Name: "report.txt", Path: docPath, MIMEType: "text/plain"},
 	})
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -191,5 +197,224 @@ func TestClaudeInputWithAttachmentsEncodesBase64ImageBlock(t *testing.T) {
 	s := string(raw)
 	if !strings.Contains(s, `"type":"image"`) || !strings.Contains(s, `"type":"base64"`) || !strings.Contains(s, `"media_type":"image/png"`) || !strings.Contains(s, "检查一下UI") {
 		t.Fatalf("unexpected claude multimodal payload: %s", s)
+	}
+	if strings.Count(s, `"type":"image"`) != 1 || !strings.Contains(s, "Attached file") || !strings.Contains(s, "report.txt") {
+		t.Fatalf("expected the document to be referenced by path: %s", s)
+	}
+}
+
+func TestClaudeStreamingToolInputDeltaAndSystemEvents(t *testing.T) {
+	dec := (Codec{}).NewDecoder()
+
+	// 1. Streaming tool_use via content_block_start + input_json_delta + content_block_stop
+	ev1, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_edit_1","name":"Edit"}}}`))
+	if err != nil || len(ev1.Updates) != 1 || ev1.Updates[0].ID != "toolu_edit_1" || ev1.Updates[0].Title != "Edit" || ev1.Updates[0].Status != "inProgress" {
+		t.Fatalf("expected immediate tool_use start update, got %+v err=%v", ev1, err)
+	}
+
+	ev2, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"internal/ui/chat.go\",\"old_string\":\"a\\n\",\"new_string\":\"a\\nb\\nc\\n\"}"}}}`))
+	if err != nil || ev2.DeltaText == "" || len(ev2.Updates) != 1 || !strings.Contains(ev2.Updates[0].Text, "chat.go") {
+		t.Fatalf("expected streaming input_json_delta update + DeltaText, got %+v err=%v", ev2, err)
+	}
+
+	// 2. TodoWrite converts cleanly to Kind="plan"
+	evTodo, err := dec.Decode(json.RawMessage(`{"type":"assistant","session_id":"s1","message":{"content":[{"type":"tool_use","id":"toolu_todo","name":"TodoWrite","input":{"todos":[{"content":"Audit protocols","status":"completed"},{"content":"Design UI","status":"in_progress"}]}}]}}`))
+	if err != nil || len(evTodo.Updates) != 1 || evTodo.Updates[0].Kind != "plan" || !strings.Contains(evTodo.Updates[0].Text, "Audit protocols") {
+		t.Fatalf("expected TodoWrite to map to Kind=plan, got %+v err=%v", evTodo, err)
+	}
+
+	// 3. compact_boundary, rate_limit_event, hook_response, auth_status
+	evCompact, err := dec.Decode(json.RawMessage(`{"type":"system","subtype":"compact_boundary","session_id":"s1","compact_metadata":{"trigger":"auto","pre_tokens":120000,"post_tokens":24000}}`))
+	if err != nil || len(evCompact.Updates) != 1 || evCompact.Updates[0].Kind != "event" || evCompact.Updates[0].Title != "compact" {
+		t.Fatalf("expected compact_boundary event, got %+v err=%v", evCompact, err)
+	}
+	evRL, err := dec.Decode(json.RawMessage(`{"type":"rate_limit_event","session_id":"s1","rate_limit_info":{"status":"allowed_warning","utilization":0.87,"resetsAt":1795180000,"rateLimitType":"five_hour"}}`))
+	if err != nil || len(evRL.Updates) != 1 || evRL.Updates[0].Kind != "event" || evRL.Updates[0].Title != "ratelimit" {
+		t.Fatalf("expected rate_limit_event update, got %+v err=%v", evRL, err)
+	}
+	evHook, err := dec.Decode(json.RawMessage(`{"type":"system","subtype":"hook_response","session_id":"s1","hook_id":"h1","hook_event":"PreToolUse","hook_name":"lint","outcome":"success","output":"ok"}`))
+	if err != nil || len(evHook.Updates) != 1 || evHook.Updates[0].Kind != "event" || evHook.Updates[0].Title != "hook" {
+		t.Fatalf("expected hook_response event, got %+v err=%v", evHook, err)
+	}
+	evAuth, err := dec.Decode(json.RawMessage(`{"type":"auth_status","session_id":"s1","isAuthenticating":false,"error":"Token expired"}`))
+	if err != nil || len(evAuth.Updates) != 1 || evAuth.Updates[0].Kind != "diagnostic" || evAuth.Updates[0].Title != "auth" {
+		t.Fatalf("expected auth_status diagnostic, got %+v err=%v", evAuth, err)
+	}
+}
+
+func TestClaudeEnvDisablesAutoUpdaterByDefault(t *testing.T) {
+	t.Setenv("DISABLE_AUTOUPDATER", "placeholder")
+	if err := os.Unsetenv("DISABLE_AUTOUPDATER"); err != nil {
+		t.Fatal(err)
+	}
+	env := claudeEnv(nil)
+	if !slices.Contains(env, "DISABLE_AUTOUPDATER=1") {
+		t.Fatalf("expected DISABLE_AUTOUPDATER=1 by default, got %v", env)
+	}
+	overridden := claudeEnv([]domain.EnvVar{{Key: "DISABLE_AUTOUPDATER", Value: "0"}})
+	if !slices.Contains(overridden, "DISABLE_AUTOUPDATER=0") || slices.Contains(overridden, "DISABLE_AUTOUPDATER=1") {
+		t.Fatalf("expected explicit user override to win, got %v", overridden)
+	}
+}
+
+func TestClaudeCacheReadAndWriteTokens(t *testing.T) {
+	dec := (Codec{}).NewDecoder()
+
+	evStart, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":320,"cache_read_input_tokens":48000,"cache_creation_input_tokens":1680,"output_tokens":4}}}}`))
+	if err != nil || evStart.Usage == nil {
+		t.Fatalf("expected message_start usage, got %+v err=%v", evStart, err)
+	}
+	if evStart.Usage.InputTokens != 320 || evStart.Usage.CacheReadTokens != 48000 || evStart.Usage.CacheWriteTokens != 1680 || evStart.Usage.TotalTokens != 50004 {
+		t.Fatalf("unexpected message_start cache breakdown: %+v", evStart.Usage)
+	}
+
+	evRes, err := dec.Decode(json.RawMessage(`{"type":"result","subtype":"success","session_id":"s1","usage":{"input_tokens":1200,"cache_read_input_tokens":180000,"cache_creation_input_tokens":4800,"output_tokens":2400}}`))
+	if err != nil || evRes.Usage == nil {
+		t.Fatalf("expected result usage, got %+v err=%v", evRes, err)
+	}
+	if evRes.Usage.InputTokens != 1200 || evRes.Usage.CacheReadTokens != 180000 || evRes.Usage.CacheWriteTokens != 4800 || evRes.Usage.OutputTokens != 2400 || evRes.Usage.TotalTokens != 188400 {
+		t.Fatalf("unexpected result cache breakdown: %+v", evRes.Usage)
+	}
+	if hit, ok := evRes.Usage.CacheHitRate(); !ok || hit < 96.7 || hit > 96.8 {
+		t.Fatalf("expected ~96.8%% cache hit rate, got %.2f%% (ok=%v)", hit, ok)
+	}
+
+	// Multi-step turn: message_start + message_delta (with cache_read) + assistant.message.usage across 2 messages,
+	// plus fallback when result omits top-level usage.
+	decMulti := (Codec{}).NewDecoder()
+	_, err = decMulti.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s2","event":{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":500,"cache_read_input_tokens":20000,"cache_creation_input_tokens":1000,"output_tokens":2}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evDelta, err := decMulti.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s2","event":{"type":"message_delta","usage":{"output_tokens":120,"cache_read_input_tokens":20000}}}`))
+	if err != nil || evDelta.Usage == nil || evDelta.Usage.OutputTokens != 120 || evDelta.Usage.CacheReadTokens != 20000 {
+		t.Fatalf("message_delta must preserve cache_read and update output: %+v err=%v", evDelta.Usage, err)
+	}
+	evAsst, err := decMulti.Decode(json.RawMessage(`{"type":"assistant","session_id":"s2","message":{"id":"msg_2","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":300,"cache_read_input_tokens":25000,"cache_creation_input_tokens":0,"output_tokens":80}}}`))
+	if err != nil || evAsst.Usage == nil {
+		t.Fatalf("assistant.message.usage must be decoded and summed across steps: %+v err=%v", evAsst, err)
+	}
+	if evAsst.Usage.InputTokens != 800 || evAsst.Usage.CacheReadTokens != 45000 || evAsst.Usage.CacheWriteTokens != 1000 || evAsst.Usage.OutputTokens != 200 || !evAsst.Usage.CacheKnown {
+		t.Fatalf("unexpected multi-step summed Claude usage: %+v", evAsst.Usage)
+	}
+	// ContextTokens must reflect the latest single API message (msg_2: 300+25000+80 = 25380), NOT the summed total across steps!
+	if evAsst.Usage.ContextTokens != 25380 {
+		t.Fatalf("expected multi-step ContextTokens=25380 (latest msg_2), got %+v", evAsst.Usage)
+	}
+
+	// Result fallback to modelUsage when top-level usage is absent, capturing contextWindow too
+	decMU := (Codec{}).NewDecoder()
+	evMU, err := decMU.Decode(json.RawMessage(`{"type":"result","subtype":"success","session_id":"s3","modelUsage":{"claude-opus-5-5":{"inputTokens":400,"outputTokens":100,"cacheReadInputTokens":19600,"cacheCreationInputTokens":0,"contextWindow":1000000}}}`))
+	if err != nil || evMU.Usage == nil || evMU.Usage.CacheReadTokens != 19600 || evMU.Usage.InputTokens != 400 || !evMU.Usage.CacheKnown || evMU.Usage.ContextWindow != 1000000 || evMU.Usage.ContextTokens != 20100 {
+		t.Fatalf("expected result.modelUsage fallback with contextWindow=1000000, got %+v err=%v", evMU.Usage, err)
+	}
+}
+
+func TestClaudeThinkingLifecycleAndDeduplication(t *testing.T) {
+	dec := (Codec{}).NewDecoder()
+	_, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"message_start","message":{"id":"msg_1"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evStart, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}}`))
+	if err != nil || len(evStart.Updates) != 1 || evStart.Updates[0].Kind != "reasoning" || evStart.Updates[0].Status != "inProgress" {
+		t.Fatalf("expected inProgress reasoning update on thinking block start, got %+v err=%v", evStart.Updates, err)
+	}
+	evDelta, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Inspecting handlers"}}}`))
+	if err != nil || len(evDelta.Updates) != 1 || evDelta.Updates[0].Text != "Inspecting handlers" || !evDelta.Updates[0].Append {
+		t.Fatalf("expected streamed thinking delta, got %+v err=%v", evDelta.Updates, err)
+	}
+	evStop, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_stop","index":0}}`))
+	if err != nil || len(evStop.Updates) != 1 || evStop.Updates[0].Kind != "reasoning" || evStop.Updates[0].Status != "completed" || !evStop.Updates[0].Append {
+		t.Fatalf("expected thinking block stop to finalize reasoning status, got %+v err=%v", evStop.Updates, err)
+	}
+	// Summary assistant frame after streaming must not duplicate the already-streamed thinking block.
+	evAsst, err := dec.Decode(json.RawMessage(`{"type":"assistant","session_id":"s1","message":{"id":"msg_1","content":[{"type":"thinking","thinking":"Inspecting handlers"},{"type":"text","text":"Done"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range evAsst.Updates {
+		if u.Kind == "reasoning" {
+			t.Fatalf("expected streamed thinking not to be duplicated on assistant summary frame, got %+v", evAsst.Updates)
+		}
+	}
+}
+
+func TestClaudePolymorphicWireFieldsAndTextDedup(t *testing.T) {
+	dec := (Codec{}).NewDecoder()
+
+	// 1. type="user" with plain string content (not []block) must decode cleanly without error.
+	if _, err := dec.Decode(json.RawMessage(`{"type":"user","session_id":"s1","message":{"role":"user","content":"Hello plain text"}}`)); err != nil {
+		t.Fatalf("expected user string content to decode cleanly, got err=%v", err)
+	}
+
+	// 2. Top-level API error event with object error payload must emit failed diagnostic.
+	evErr, err := dec.Decode(json.RawMessage(`{"type":"error","session_id":"s1","error":{"type":"overloaded_error","message":"Upstream overloaded"}}`))
+	if err != nil || len(evErr.Updates) != 1 || evErr.Updates[0].Kind != "diagnostic" || !strings.Contains(evErr.Updates[0].Text, "Upstream overloaded") {
+		t.Fatalf("expected object error decoded as diagnostic, got %+v err=%v", evErr.Updates, err)
+	}
+
+	// 3. Result error with object entries in errors[] must decode cleanly.
+	evRes, err := dec.Decode(json.RawMessage(`{"type":"result","subtype":"error","is_error":true,"session_id":"s1","errors":[{"type":"rate_limit","message":"Too many requests"}]}`))
+	if err != nil || evRes.Result == nil || evRes.Result.State != domain.Failed || !strings.Contains(evRes.Result.Detail, "Too many requests") {
+		t.Fatalf("expected object errors[] decoded cleanly, got %+v err=%v", evRes.Result, err)
+	}
+
+	// 4. Streamed text_delta finalized at content_block_stop must not be duplicated by assistant summary frame.
+	if _, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"message_start","message":{"id":"msg_t1"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Checking files"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	evStop, err := dec.Decode(json.RawMessage(`{"type":"stream_event","session_id":"s1","event":{"type":"content_block_stop","index":0}}`))
+	if err != nil || len(evStop.Updates) != 1 || evStop.Updates[0].Kind != "assistant" || evStop.Updates[0].Status != "completed" {
+		t.Fatalf("expected text content_block_stop to finalize status, got %+v err=%v", evStop.Updates, err)
+	}
+	evAsst, err := dec.Decode(json.RawMessage(`{"type":"assistant","session_id":"s1","message":{"id":"msg_t1","content":[{"type":"text","text":"Checking files"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evAsst.Updates) != 0 {
+		t.Fatalf("expected already-streamed assistant text not to duplicate, got %+v", evAsst.Updates)
+	}
+}
+
+func TestParseInitCatalogDecodesModelsAndCommands(t *testing.T) {
+	raw := []byte(`{
+		"type": "control_response",
+		"response": {
+			"subtype": "success",
+			"response": {
+				"commands": [
+					{"name": "compact", "description": "Clear conversation history", "argumentHint": "[instructions]"},
+					{"name": "sc:analyze", "description": "Deep analysis", "argumentHint": "[target]"},
+					{"name": "__internal_debug", "description": "Hidden internal command"}
+				],
+				"models": [
+					{"value": "default", "resolvedModel": "claude-opus-4-6", "displayName": "Default"},
+					{"value": "opus", "resolvedModel": "claude-opus-4-6", "displayName": "Opus", "description": "Opus 4.6 · Complex reasoning", "supportedEffortLevels": ["low","medium","high","max"]}
+				]
+			}
+		}
+	}`)
+	models, cmds, ok := ParseInitCatalog(raw)
+	if !ok {
+		t.Fatal("expected ParseInitCatalog ok=true")
+	}
+	if len(models) != 1 || models[0].ID != "opus" || !models[0].IsDefault {
+		t.Fatalf("unexpected models: %+v", models)
+	}
+	if len(cmds) != 2 {
+		t.Fatalf("expected 2 non-internal commands, got %+v", cmds)
+	}
+	if cmds[0].Name != "compact" || cmds[0].Scope != "builtin" {
+		t.Fatalf("unexpected first command: %+v", cmds[0])
+	}
+	if cmds[1].Name != "sc:analyze" || cmds[1].Scope != "plugin" {
+		t.Fatalf("unexpected plugin command: %+v", cmds[1])
 	}
 }

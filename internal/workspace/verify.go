@@ -29,7 +29,9 @@ func checkCommand(cwd, text string) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	script := "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()\n" +
+	script := "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+		"$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+		"$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" +
 		"$ProgressPreference = 'SilentlyContinue'\n$global:LASTEXITCODE = 0\n" + text +
 		"\n$akivliSucceeded = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $akivliSucceeded) { exit 1 }\nexit 0"
 	units := utf16.Encode([]rune(script))
@@ -60,6 +62,7 @@ func Verify(ctx context.Context, cwd, text string, controls <-chan agent.Control
 	}
 	defer reader.Close()
 	cmd.Stdout, cmd.Stderr = writer, writer
+	platform.Hide(cmd)
 	child, err := platform.Start(cmd)
 	_ = writer.Close()
 	if err != nil {

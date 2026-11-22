@@ -2,7 +2,9 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"akivli/internal/app"
@@ -88,7 +90,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 
 				if t.Worktree != "" {
 					openBtn := ui.ButtonBase(c.Key("ws-open-finder")).Label(s.tr("Open in Finder")).
-						Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+						Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if openBtn.Hovered() {
 						openBtn.Background(p.SidebarRowHover)
 					}
@@ -101,7 +103,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					overlay.Tooltip(c, cp, s.tr("Copy worktree path"), overlay.TooltipProps{})
 				}
 				closeBtn := ui.ButtonBase(c.Key("close-workspace")).Label(s.tr("Hide workspace")).
-					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 				if closeBtn.Hovered() {
 					closeBtn.Background(p.SidebarRowHover)
 				}
@@ -129,7 +131,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					active := s.page == idx
 					btn := ui.ButtonBase(c.Key(fmt.Sprintf("ws-tab-%d", idx))).Label(tab.label).
 						Height(32).Padding(0, 7).Column().Justify(ui.SpaceBetween).AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+						Cursor(ui.CursorPointer).Transition(p.Transition)
 					fg := p.TextMuted
 					icCol := p.IconMuted
 					if active {
@@ -282,7 +284,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		ui.Row(c).FillWidth().Height(24).Gap(4).AlignItems(ui.Center).Children(func() {
 			canUp := len(crumbs) > 1
 			upBtn := ui.ButtonBase(c.Key("file-up")).Label(s.tr("Parent folder")).Disabled(!canUp).
-				Size(24, 24).Radius(6).Center().Shrink(0).Transition(uiButtonTransition)
+				Size(24, 24).Radius(6).Center().Shrink(0).Transition(p.Transition)
 			upFg := p.IconMuted
 			if !canUp {
 				upFg = p.TextSubtle.Alpha(0.45)
@@ -317,7 +319,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).Shrink(0)
 					}
 					cb := ui.ButtonBase(c.Key("crumb-"+cr.path)).Label(cr.label).Disabled(isLast).
-						Height(22).Padding(0, 5).Radius(5).AlignItems(ui.Center).Transition(uiButtonTransition)
+						Height(22).Padding(0, 5).Radius(5).AlignItems(ui.Center).Transition(p.Transition)
 					fg := p.TextMuted
 					fw := 460
 					if isLast {
@@ -345,7 +347,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			}
 
 			refBtn := ui.ButtonBase(c.Key("file-refresh")).Label(s.tr("Refresh")).Disabled(pv.busy).
-				Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 			if refBtn.Hovered() && !pv.busy {
 				refBtn.Background(p.SidebarRowHover)
 			}
@@ -357,7 +359,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 
 		// Sleek inline filter box
 		searchBox := ui.Row(c.Key("ws-file-filter-box")).FillWidth().Height(28).Padding(0, 8).Gap(6).
-			Radius(8).AlignItems(ui.Center).Background(p.Canvas).Border(1, p.BorderSubtle).Transition(uiButtonTransition)
+			Radius(8).AlignItems(ui.Center).Background(p.Canvas).Border(1, p.BorderSubtle).Transition(p.Transition)
 		if searchBox.FocusWithin() {
 			searchBox.BorderColor(p.Accent.Alpha(0.55))
 		}
@@ -381,24 +383,46 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 	})
 
 	if len(pv.files) == 0 && !pv.busy && pv.loaded {
-		display.Empty(c, display.EmptyProps{
-			Icon:  lucide.Folder(),
-			Title: s.tr("This folder is empty."),
-		})
+		if p.Nebula {
+			nebulaEmptyState(c, p, lucide.Folder(), s.tr("This folder is empty."), "", "", nil)
+		} else {
+			display.Empty(c, display.EmptyProps{
+				Icon:  lucide.Folder(),
+				Title: s.tr("This folder is empty."),
+			})
+		}
 		return
 	}
 	if len(filtered) == 0 && q != "" {
-		display.Empty(c, display.EmptyProps{
-			Icon:  lucide.Search(),
-			Title: s.tr("No matching files"),
-		})
+		if p.Nebula {
+			nebulaEmptyState(c, p, lucide.Search(), s.tr("No matching files"), "", "", nil)
+		} else {
+			display.Empty(c, display.EmptyProps{
+				Icon:  lucide.Search(),
+				Title: s.tr("No matching files"),
+			})
+		}
 		return
+	}
+
+	// Map modified file paths for Nebula status badges (M/A/D) on workspace file tree rows (Spec 5.7).
+	changedMap := make(map[string]string, len(pv.changes))
+	for _, ch := range pv.changes {
+		st := strings.TrimSpace(ch.Status)
+		if st == "" {
+			st = "M"
+		}
+		changedMap[strings.ReplaceAll(ch.Path, `\`, `/`)] = st
 	}
 
 	ui.List(c.Key("file-list-"+pv.dir), &pv.fileList, len(filtered), func(i int) {
 		f := filtered[i]
-		row := ui.Row(c.Key("frow-"+f.Path)).FillWidth().Height(30).Padding(0, 8, 0, 10).
-			AlignItems(ui.Center).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+		rowH := float32(30)
+		if p.Nebula {
+			rowH = 26
+		}
+		row := ui.Row(c.Key("frow-"+f.Path)).FillWidth().Height(rowH).Padding(0, 8, 0, 10).
+			AlignItems(ui.Center).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(p.Transition)
 		hovered := row.Hovered()
 		if hovered {
 			row.Background(p.SidebarRowHover)
@@ -406,15 +430,25 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		actionClicked := false
 		row.Children(func() {
 			if f.Directory {
-				folderIconView(c, 15.5)
+				if p.Nebula {
+					ui.Icon(c, lucide.Folder()).FontSize(14).TextColor(p.Accent).Shrink(0)
+				} else {
+					folderIconView(c, 15.5)
+				}
 			} else {
-				fileIconView(c, f.Name, 15)
+				fileIconView(c, f.Name, 14.5)
 			}
 			fw := 440
 			if f.Directory {
-				fw = 510
+				fw = 520
 			}
 			ui.Text(c, f.Name).FontSize(12.5).FontWeight(fw).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+			if !f.Directory {
+				if st, ok := changedMap[strings.ReplaceAll(f.Path, `\`, `/`)]; ok {
+					_, stFg := gitStatusPalette(p, st)
+					ui.Text(c, st).Font("monospace").FontSize(10.5).FontWeight(680).TextColor(stFg).SingleLine().Shrink(0)
+				}
+			}
 			if f.Directory {
 				chevCol := p.TextSubtle.Alpha(0.65)
 				if hovered {
@@ -451,6 +485,16 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 func (s *desktop) openFile(id, name string) {
 	pv := s.panel(id)
 	pv.issue, pv.busy, pv.requestFile = "", true, name
+	if isPreviewableImagePath(name) {
+		for _, th := range s.snapshot.Threads {
+			if th.ID == id && th.Worktree != "" {
+				pv.file = workspace.File{Path: name, Binary: true}
+				pv.edit = nil
+				pv.busy = false
+				return
+			}
+		}
+	}
 	if s.ctx == nil {
 		pv.busy = false
 		return
@@ -479,6 +523,14 @@ func (s *desktop) openFile(id, name string) {
 
 func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
 	dirty := pv.edit != nil && pv.edit.Buffer.Modified()
+	isImgFile := pv.file.Binary && isPreviewableImagePath(pv.file.Path) && t.Worktree != ""
+	var imgAbsPath string
+	var imgSrc ui.ImageSource
+	var imgSize int64
+	if isImgFile {
+		imgAbsPath = filepath.Join(t.Worktree, filepath.FromSlash(pv.file.Path))
+		imgSrc, imgSize, _ = loadPreviewImageSource(imgAbsPath)
+	}
 	ui.Row(c).Padding(6, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		toolbarIconBtn(c, p, "file-close", s.tr("Back to files"), "", lucide.ChevronLeft(), false, false).OnClick(func() {
@@ -493,25 +545,70 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 			fileIconView(c, pv.file.Path, 14)
 			ui.Text(c, path.Base(pv.file.Path)).Font("monospace").FontSize(12).FontWeight(560).
 				TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+			if isImgFile && imgSrc != nil {
+				if iw, ih := ui.ImageSize(imgSrc); iw > 0 && ih > 0 {
+					ui.Text(c, fmt.Sprintf("%d×%d", int(math.Round(float64(iw))), int(math.Round(float64(ih))))).
+						Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				}
+			}
 			if dirty {
 				ui.Box(c).Size(7, 7).Radius(3.5).Background(p.Warning).Shrink(0)
 			}
 		})
-		toolbarIconBtn(c, p, "reload-file", s.tr("Reload"), "", lucide.RefreshCw(), false, pv.busy).OnClick(func() {
-			reload := func() { s.openFile(t.ID, pv.file.Path) }
-			if dirty {
-				s.ask(s.tr("Discard unsaved edits?"), reload)
-			} else {
-				reload()
-			}
-		})
-		lobeBtn(c, p, "save-file", s.tr("Save"), btnOpts{
-			Variant:  action.Primary,
-			Size:     ltheme.Small,
-			Disabled: !dirty || pv.saving,
-			Loading:  pv.saving,
-		}).OnClick(func() { s.saveFile(t.ID, pv) })
+		if isImgFile {
+			lobeBtn(c, p, "open-img-viewer", s.tr("Open in viewer"), btnOpts{
+				Variant: action.Default,
+				Size:    ltheme.Small,
+				Icon:    lucide.Maximize2(),
+			}).OnClick(func() {
+				s.openWorkspaceImageGallery(t, pv, pv.file.Path)
+			})
+		} else {
+			toolbarIconBtn(c, p, "reload-file", s.tr("Reload"), "", lucide.RefreshCw(), false, pv.busy).OnClick(func() {
+				reload := func() { s.openFile(t.ID, pv.file.Path) }
+				if dirty {
+					s.ask(s.tr("Discard unsaved edits?"), reload)
+				} else {
+					reload()
+				}
+			})
+			lobeBtn(c, p, "save-file", s.tr("Save"), btnOpts{
+				Variant:  action.Primary,
+				Size:     ltheme.Small,
+				Disabled: !dirty || pv.saving,
+				Loading:  pv.saving,
+			}).OnClick(func() { s.saveFile(t.ID, pv) })
+		}
 	})
+	if isImgFile {
+		ui.Column(c).Grow(1).FillWidth().MinHeight(0).Padding(16).Gap(10).Center().Background(p.CodeBg).Children(func() {
+			if imgSrc == nil {
+				display.Empty(c, display.EmptyProps{
+					Icon:  lucide.ImageOff(),
+					Title: s.tr("Unable to load image"),
+				})
+				return
+			}
+			previewBtn := ui.ButtonBase(c.Key("ws-img-preview-"+pv.file.Path)).Label(s.tr("Open in viewer")).
+				Grow(1).FillWidth().MinHeight(0).Center().Radius(10).Padding(12).
+				Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn).Clip()
+			previewBtn.Children(func() {
+				ui.Image(c, imgSrc).Fill().Fit(ui.Contain).Label(path.Base(pv.file.Path))
+			}).OnClick(func() {
+				s.openWorkspaceImageGallery(t, pv, pv.file.Path)
+			})
+			var metaParts []string
+			if iw, ih := ui.ImageSize(imgSrc); iw > 0 && ih > 0 {
+				metaParts = append(metaParts, fmt.Sprintf("%d × %d", int(math.Round(float64(iw))), int(math.Round(float64(ih)))))
+			}
+			if sz := formatByteSize(imgSize); sz != "" {
+				metaParts = append(metaParts, sz)
+			}
+			metaParts = append(metaParts, s.tr("Click image to zoom"))
+			ui.Text(c, strings.Join(metaParts, " · ")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+		})
+		return
+	}
 	if pv.file.Binary {
 		display.Empty(c, display.EmptyProps{
 			Icon:  lucide.File(),
@@ -634,17 +731,64 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			fileIconView(c, pv.diffPath, 14)
 			ui.Text(c, pv.diffPath).Font("monospace").FontSize(11.5).FontWeight(550).TextColor(p.Text).
 				Grow(1).SingleLine().Ellipsis("…").MinWidth(0)
-			diffIcon := lucide.Columns2()
-			diffTip := s.tr("Split diff")
-			if s.prefs.DiffSplit {
-				diffIcon = lucide.AlignLeft()
-				diffTip = s.tr("Unified diff")
+			if p.Nebula {
+				// Spec 5.7, 22-turn-changes-diff / 23-side-by-side-diff: inline Unified / Split segmented control
+				ui.Row(c).Padding(2).Gap(2).Radius(8).Background(p.Surface).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
+					uBtn := ui.ButtonBase(c.Key("diff-mode-unified")).Label(s.tr("Unified diff")).
+						Height(22).Padding(0, 7).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
+					if !s.prefs.DiffSplit {
+						uBtn.Background(p.SurfaceRaised).Border(1, p.BorderStrong)
+					} else if uBtn.Hovered() {
+						uBtn.Background(p.SurfaceHover)
+					}
+					uCol := p.TextMuted
+					uW := 500
+					if !s.prefs.DiffSplit {
+						uCol = p.Text
+						uW = 620
+					}
+					uBtn.Children(func() {
+						ui.Text(c, s.tr("Unified")).FontSize(11).FontWeight(uW).TextColor(uCol).SingleLine()
+					}).OnClick(func() { s.prefs.DiffSplit = false })
+
+					sBtn := ui.ButtonBase(c.Key("diff-mode-split")).Label(s.tr("Split diff")).
+						Height(22).Padding(0, 7).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
+					if s.prefs.DiffSplit {
+						sBtn.Background(p.SurfaceRaised).Border(1, p.BorderStrong)
+					} else if sBtn.Hovered() {
+						sBtn.Background(p.SurfaceHover)
+					}
+					sCol := p.TextMuted
+					sW := 500
+					if s.prefs.DiffSplit {
+						sCol = p.Text
+						sW = 620
+					}
+					sBtn.Children(func() {
+						ui.Text(c, s.tr("Side by side")).FontSize(11).FontWeight(sW).TextColor(sCol).SingleLine()
+					}).OnClick(func() { s.prefs.DiffSplit = true })
+				})
+			} else {
+				diffIcon := lucide.Columns2()
+				diffTip := s.tr("Split diff")
+				if s.prefs.DiffSplit {
+					diffIcon = lucide.AlignLeft()
+					diffTip = s.tr("Unified diff")
+				}
+				toolbarIconBtn(c, p, "toggle-diff-layout", diffTip, "", diffIcon, s.prefs.DiffSplit, false).OnClick(func() {
+					s.prefs.DiffSplit = !s.prefs.DiffSplit
+				})
 			}
-			toolbarIconBtn(c, p, "toggle-diff-layout", diffTip, "", diffIcon, s.prefs.DiffSplit, false).OnClick(func() {
-				s.prefs.DiffSplit = !s.prefs.DiffSplit
-			})
 		} else {
-			ui.Text(c, fmt.Sprintf("%d %s", len(pv.changes), s.tr("changed files"))).FontSize(12).FontWeight(540).TextColor(p.TextMuted).Grow(1)
+			var totalAdded, totalRemoved int
+			for _, ch := range pv.changes {
+				totalAdded += ch.Added
+				totalRemoved += ch.Removed
+			}
+			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(7).Children(func() {
+				ui.Text(c, fmt.Sprintf("%d %s", len(pv.changes), s.tr("changed files"))).FontSize(12).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+				renderDiffDeltaPair(c, p, totalAdded, totalRemoved, 11.5, 560)
+			})
 		}
 		toolbarIconBtn(c, p, "refresh-changes", s.tr("Refresh"), "", lucide.RefreshCw(), false, pv.listingChanges).
 			OnClick(func() { s.loadChanges(false) })
@@ -660,6 +804,22 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 	if pv.diff != nil {
 		if s.prefs.DiffSplit {
 			pv.diff.Layout = editor.DiffSplit
+			if p.Nebula {
+				// Spec 5.7, 23-side-by-side-diff: Baseline vs Worktree header bar
+				ui.Row(c).FillWidth().Height(26).Background(p.Surface).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Shrink(0).Children(func() {
+					baseLbl := s.tr("Baseline")
+					if t.BaseCommit != "" {
+						baseLbl += " · " + t.BaseCommit[:min(7, len(t.BaseCommit))]
+					}
+					ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).
+						BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+						ui.Text(c, baseLbl).Font("monospace").FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+					})
+					ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, s.tr("Worktree")).Font("monospace").FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
+					})
+				})
+			}
 		} else {
 			pv.diff.Layout = editor.DiffUnified
 		}
@@ -669,19 +829,29 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 	}
 	if pv.diffPath == "" {
 		if !t.HasGitBaseline() {
-			display.Empty(c, display.EmptyProps{
-				Icon:        lucide.Folder(),
-				Title:       s.tr("Plain folder mode"),
-				Description: s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."),
-			})
+			if p.Nebula {
+				nebulaEmptyState(c, p, lucide.Folder(), s.tr("Plain folder mode"),
+					s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."), "", nil)
+			} else {
+				display.Empty(c, display.EmptyProps{
+					Icon:        lucide.Folder(),
+					Title:       s.tr("Plain folder mode"),
+					Description: s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."),
+				})
+			}
 			return
 		}
 		if len(pv.changes) == 0 && !pv.listingChanges {
-			display.Empty(c, display.EmptyProps{
-				Icon:        lucide.CircleCheck(),
-				Title:       s.tr("Working tree clean"),
-				Description: s.tr("Modified files in this session's worktree will appear here."),
-			})
+			if p.Nebula {
+				nebulaEmptyState(c, p, lucide.CircleCheck(), s.tr("Working tree clean"),
+					s.tr("Modified files in this session's worktree will appear here."), "", nil)
+			} else {
+				display.Empty(c, display.EmptyProps{
+					Icon:        lucide.CircleCheck(),
+					Title:       s.tr("Working tree clean"),
+					Description: s.tr("Modified files in this session's worktree will appear here."),
+				})
+			}
 			return
 		}
 		ui.List(c.Key("changes-list"), &pv.changeList, len(pv.changes), func(i int) {
@@ -689,7 +859,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			base := path.Base(change.Path)
 			dir := path.Dir(change.Path)
 			row := ui.ButtonBase(c.Key(change.Path)).Label(change.Path).FillWidth().MinHeight(38).Padding(5, 10).
-				Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(p.Transition)
 			if row.Hovered() {
 				row.Background(p.SidebarRowHover)
 			}
@@ -710,6 +880,11 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						ui.Text(c, dir).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 					}
 				})
+				if change.Binary {
+					ui.Text(c, s.tr("Binary")).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				} else {
+					renderDiffDeltaPair(c, p, change.Added, change.Removed, 11, 560)
+				}
 			}).OnClick(func() { s.openDiff(t.ID, change.Path) })
 		}).Grow(1).MinHeight(0).Padding(4, 8, 10, 8).Gap(2)
 	}

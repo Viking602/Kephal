@@ -656,6 +656,14 @@ func (c *Command) RemoveProject(id string) ([]string, error) {
 }
 
 func (c *Command) CreateThread(thread domain.Thread) (domain.Thread, error) {
+	if k := domain.ModelEffortKey(thread.Runtime, thread.Model); k != "" && thread.Effort != domain.EffortDefault {
+		if thread.ModelEfforts == nil {
+			thread.ModelEfforts = make(map[string]domain.EffortLevel)
+		}
+		if _, exists := thread.ModelEfforts[k]; !exists {
+			thread.ModelEfforts[k] = domain.NormalizeEffortLevel(thread.Effort)
+		}
+	}
 	seq, err := event(c.tx, "ThreadCreated", "host", thread.ID, "", 0)
 	if err != nil {
 		return thread, err
@@ -676,11 +684,21 @@ func (c *Command) Draft(id, text string) (bool, error) {
 	return true, saveThread(c.tx, t)
 }
 
-func (c *Command) SetThreadMode(id string, mode domain.PermissionMode) (domain.Thread, error) {
-	return c.UpdateThreadConfig(id, nil, nil, nil, &mode, nil)
+type ThreadConfigUpdate struct {
+	Runtime        *string
+	Model          *string
+	Effort         *domain.EffortLevel
+	PermissionMode *domain.PermissionMode
+	ServiceTier    *domain.ServiceTier
+	ContextWindow  *domain.ContextWindowSelection
+	DefaultModel   string // Effective Codex default when the session has no explicit model.
 }
 
-func (c *Command) UpdateThreadConfig(id string, runtimeID *string, model *string, effort *domain.EffortLevel, mode *domain.PermissionMode, tier *domain.ServiceTier) (domain.Thread, error) {
+func (c *Command) SetThreadMode(id string, mode domain.PermissionMode) (domain.Thread, error) {
+	return c.UpdateThreadConfig(id, ThreadConfigUpdate{PermissionMode: &mode})
+}
+
+func (c *Command) UpdateThreadConfig(id string, update ThreadConfigUpdate) (domain.Thread, error) {
 	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", id)
 	if err != nil {
 		return domain.Thread{}, err
@@ -696,14 +714,23 @@ func (c *Command) UpdateThreadConfig(id string, runtimeID *string, model *string
 		return domain.Thread{}, fmt.Errorf("%w: wait for the active run to finish before changing session settings", domain.ErrConflict)
 	}
 
+	previousRT, previousModel, previousWindow := t.Runtime, t.Model, t.ContextWindow
+	if prevKey := domain.ModelEffortKey(previousRT, previousModel); prevKey != "" && t.Effort != domain.EffortDefault {
+		if t.ModelEfforts == nil {
+			t.ModelEfforts = make(map[string]domain.EffortLevel)
+		}
+		if _, exists := t.ModelEfforts[prevKey]; !exists {
+			t.ModelEfforts[prevKey] = domain.NormalizeEffortLevel(t.Effort)
+		}
+	}
 	switchedRuntime := false
 	var (
 		handoffEntryID string
 		handoffOrigin  string
 		handoffUnsync  int
 	)
-	if runtimeID != nil {
-		nextRT := strings.ToLower(strings.TrimSpace(*runtimeID))
+	if update.Runtime != nil {
+		nextRT := strings.ToLower(strings.TrimSpace(*update.Runtime))
 		if nextRT != "" && nextRT != t.Runtime {
 			prevRT := t.Runtime
 			switchedRuntime = true
@@ -728,23 +755,39 @@ func (c *Command) UpdateThreadConfig(id string, runtimeID *string, model *string
 			}
 			t.Runtime = nextRT
 			t.ProviderID = t.RuntimeSessions[nextRT]
-			if model == nil {
+			if update.Model == nil {
 				t.Model = ""
 			}
-			if nextRT != "codex" && tier == nil {
+			if !domain.RuntimeSupportsSpeed(nextRT) && update.ServiceTier == nil {
 				t.ServiceTier = ""
 			}
-			if effort == nil && t.Effort != domain.EffortDefault {
-				supported := false
-				norm := domain.NormalizeEffortLevel(t.Effort)
-				for _, lvl := range domain.SupportedEfforts(nextRT) {
-					if lvl == norm {
-						supported = true
-						break
+			if update.Effort == nil {
+				nextModel := ""
+				if update.Model != nil {
+					nextModel = strings.TrimSpace(*update.Model)
+				}
+				if nextModel == "" {
+					nextModel = strings.TrimSpace(update.DefaultModel)
+				}
+				restored := false
+				if k := domain.ModelEffortKey(nextRT, nextModel); k != "" && t.ModelEfforts != nil {
+					if mem, ok := t.ModelEfforts[k]; ok {
+						t.Effort = domain.NormalizeEffortLevel(mem)
+						restored = true
 					}
 				}
-				if !supported {
-					t.Effort = domain.EffortDefault
+				if !restored && t.Effort != domain.EffortDefault {
+					supported := false
+					norm := domain.NormalizeEffortLevel(t.Effort)
+					for _, lvl := range domain.SupportedEfforts(nextRT) {
+						if lvl == norm {
+							supported = true
+							break
+						}
+					}
+					if !supported {
+						t.Effort = domain.EffortDefault
+					}
 				}
 			}
 			targetSeq := t.RuntimeSessionSeqs[nextRT]
@@ -766,21 +809,61 @@ func (c *Command) UpdateThreadConfig(id string, runtimeID *string, model *string
 		}
 	}
 
-	if model != nil {
-		t.Model = strings.TrimSpace(*model)
+	if update.Model != nil {
+		nextModel := strings.TrimSpace(*update.Model)
+		if !switchedRuntime && update.Effort == nil && !strings.EqualFold(nextModel, previousModel) {
+			if k := domain.ModelEffortKey(t.Runtime, nextModel); k != "" && t.ModelEfforts != nil {
+				if mem, ok := t.ModelEfforts[k]; ok {
+					t.Effort = domain.NormalizeEffortLevel(mem)
+				}
+			}
+		}
+		t.Model = nextModel
 	}
-	if effort != nil {
-		t.Effort = domain.NormalizeEffortLevel(*effort)
+	if update.Effort != nil {
+		t.Effort = domain.NormalizeEffortLevel(*update.Effort)
 	}
-	if mode != nil {
-		t.PermissionMode = domain.NormalizePermissionMode(*mode)
+	if update.PermissionMode != nil {
+		t.PermissionMode = domain.NormalizePermissionMode(*update.PermissionMode)
 	}
-	if tier != nil {
-		t.ServiceTier = domain.NormalizeServiceTier(*tier)
+	if update.ServiceTier != nil {
+		t.ServiceTier = domain.NormalizeServiceTier(*update.ServiceTier)
+	}
+	modelChanged := switchedRuntime || !strings.EqualFold(t.Model, previousModel)
+	if modelChanged {
+		t.ContextWindow = 0
+	}
+	if choice := update.ContextWindow; choice != nil {
+		model := t.Model
+		if model == "" {
+			model = update.DefaultModel
+		}
+		if t.Runtime != "codex" || model == "" || !strings.EqualFold(model, choice.Model) {
+			return domain.Thread{}, fmt.Errorf("%w: the session model changed before the context window was saved", domain.ErrConflict)
+		}
+		if t.Model == "" && choice.Tokens > 0 {
+			t.Model = model
+		}
+		t.ContextWindow = choice.Tokens
+	}
+	if update.Effort != nil || update.Model != nil || switchedRuntime {
+		effModel := strings.TrimSpace(t.Model)
+		if effModel == "" {
+			effModel = strings.TrimSpace(update.DefaultModel)
+		}
+		if k := domain.ModelEffortKey(t.Runtime, effModel); k != "" {
+			if t.ModelEfforts == nil {
+				t.ModelEfforts = make(map[string]domain.EffortLevel)
+			}
+			t.ModelEfforts[k] = domain.NormalizeEffortLevel(t.Effort)
+		}
 	}
 	seq, err := event(c.tx, "ThreadConfigChanged", "host", t.ID, "", t.Epoch)
 	if err != nil {
 		return domain.Thread{}, err
+	}
+	if modelChanged || t.ContextWindow != previousWindow {
+		t.ContextWindowSeq = seq
 	}
 	if switchedRuntime && handoffEntryID != "" {
 		if handoffUnsync > 0 {
@@ -828,18 +911,22 @@ func saveEntry(tx *sql.Tx, thread string, e domain.Entry) error {
 }
 
 func (c *Command) Enqueue(threadID, input, kind string, clearDraft bool) (domain.Run, error) {
-	return c.enqueueWithAttachments(threadID, input, kind, clearDraft, "", nil)
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", nil, nil)
 }
 
 func (c *Command) EnqueueWithAttachments(threadID, input, kind string, clearDraft bool, attachments []domain.Attachment) (domain.Run, error) {
-	return c.enqueueWithAttachments(threadID, input, kind, clearDraft, "", attachments)
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", attachments, nil)
+}
+
+func (c *Command) EnqueueWithAttachmentsAndSkills(threadID, input, kind string, clearDraft bool, attachments []domain.Attachment, skills []domain.SkillInvocation) (domain.Run, error) {
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", attachments, skills)
 }
 
 func (c *Command) enqueue(threadID, input, kind string, clearDraft bool, taskID string) (domain.Run, error) {
-	return c.enqueueWithAttachments(threadID, input, kind, clearDraft, taskID, nil)
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, taskID, nil, nil)
 }
 
-func (c *Command) enqueueWithAttachments(threadID, input, kind string, clearDraft bool, taskID string, attachments []domain.Attachment) (domain.Run, error) {
+func (c *Command) enqueueWithMedia(threadID, input, kind string, clearDraft bool, taskID string, attachments []domain.Attachment, skills []domain.SkillInvocation) (domain.Run, error) {
 	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", threadID)
 	if err != nil {
 		return domain.Run{}, err
@@ -858,10 +945,14 @@ func (c *Command) enqueueWithAttachments(threadID, input, kind string, clearDraf
 	if len(attachments) > 0 {
 		atts = append([]domain.Attachment(nil), attachments...)
 	}
+	var sks []domain.SkillInvocation
+	if len(skills) > 0 {
+		sks = append([]domain.SkillInvocation(nil), skills...)
+	}
 	r := domain.Run{
 		ID: domain.ID(), ThreadID: threadID, Input: input, Kind: kind,
 		State: domain.Queued, CreatedAt: time.Now().UTC(), TaskID: taskID,
-		Attachments: atts,
+		Attachments: atts, Skills: sks,
 	}
 	seq, err := event(c.tx, "RunQueued", "host", threadID, r.ID, t.Epoch)
 	if err != nil {
@@ -887,7 +978,7 @@ func (c *Command) enqueueWithAttachments(threadID, input, kind string, clearDraf
 	}
 	return r, saveEntry(c.tx, threadID, domain.Entry{
 		Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
-		Title: inputTitle(kind), Text: input, Attachments: atts,
+		Title: inputTitle(kind), Text: input, Attachments: atts, Skills: sks,
 	})
 }
 

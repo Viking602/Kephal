@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os/exec"
 	"strings"
 	"testing"
@@ -130,5 +131,48 @@ func TestRuntimeSettingsAndThreadPermissionModes(t *testing.T) {
 	}
 	if thr.Model != "claude-opus-4-6" || thr.Effort != domain.EffortMax || thr.ServiceTier != domain.TierUltrafast {
 		t.Fatalf("thread.config did not update model/effort/tier: %+v", thr)
+	}
+
+	codexRuntime, codexModel := "codex", "gpt-6.2-sol"
+	a.probeMu.Lock()
+	a.probeCache[codexRuntime] = cachedProbe{
+		configHash: probeConfigHash(codexRuntime, updated.ConfigFor(codexRuntime)),
+		info: agent.Info{Available: true, Models: []domain.ModelInfo{
+			{ID: codexModel, ContextWindow: &domain.ContextWindowInfo{Default: 500_000, Max: 872_000}},
+		}},
+	}
+	a.probeMu.Unlock()
+
+	choice := domain.ContextWindowSelection{Model: codexModel, Tokens: 272_000}
+	windowParams := ThreadConfigParams{ThreadID: thr.ID, ContextWindow: &choice}
+	if err := call("thread.config", "cfg-window-other-runtime", windowParams, nil); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("Claude session must reject Codex window settings, got %v", err)
+	}
+	if err := call("thread.config", "cfg-window-codex", ThreadConfigParams{ThreadID: thr.ID, Runtime: &codexRuntime, Model: &codexModel}, &thr); err != nil {
+		t.Fatal(err)
+	}
+	choice.Tokens = 1_000_000
+	if err := call("thread.config", "cfg-window-over-cap", windowParams, nil); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("unsupported 1M window should be rejected, got %v", err)
+	}
+	choice.Tokens = 272_000
+	if err := call("thread.config", "cfg-window-supported", windowParams, &thr); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := db.Thread(thr.ID)
+	if err != nil || persisted.ContextWindow != choice.Tokens || persisted.ContextWindowSeq != thr.ContextWindowSeq || persisted.ContextWindowSeq == 0 {
+		t.Fatalf("session window was not persisted: %+v, %v", persisted, err)
+	}
+
+	otherModel := "gpt-6.2-astra"
+	var switched domain.Thread
+	if err := call("thread.config", "cfg-window-switch-model", ThreadConfigParams{ThreadID: thr.ID, Model: &otherModel}, &switched); err != nil {
+		t.Fatal(err)
+	}
+	if switched.ContextWindow != 0 || switched.ContextWindowSeq <= persisted.ContextWindowSeq {
+		t.Fatalf("model switch kept the previous window: %+v", switched)
+	}
+	if err := call("thread.config", "cfg-window-stale", windowParams, nil); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("stale model choice should be rejected, got %v", err)
 	}
 }

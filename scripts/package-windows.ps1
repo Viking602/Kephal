@@ -13,7 +13,7 @@ try {
     $null = New-Item -ItemType Directory -Path $stage -Force
     $licenses = Join-Path $stage 'licenses'
     $null = New-Item -ItemType Directory -Path $licenses -Force
-    go build -trimpath -tags mygo_noinspector -o (Join-Path $stage 'akivli.exe') ./cmd/akivli
+    go build -trimpath -tags mygo_noinspector -ldflags="-H windowsgui" -o (Join-Path $stage 'akivli.exe') ./cmd/akivli
     if ($LASTEXITCODE -ne 0) { throw 'akivli build failed' }
 
     $mygo = go list -m -f '{{.Dir}}' github.com/egoist/mygo

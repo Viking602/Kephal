@@ -15,11 +15,22 @@ import (
 	"akivli/internal/runtime/stdio"
 )
 
+type Decoder interface {
+	Decode(json.RawMessage) (Event, error)
+}
+
 type Codec interface {
 	Name() string
 	Args(domain.Thread) []string
 	Input(string) any
 	Decode(json.RawMessage) (Event, error)
+}
+
+// StatefulCodec is optionally implemented by codecs that track per-run streaming
+// state (such as Anthropic content_block_start / input_json_delta buffers).
+type StatefulCodec interface {
+	Codec
+	NewDecoder() Decoder
 }
 
 // RichInputCodec is optionally implemented by stream-json codecs that
@@ -42,6 +53,24 @@ type ModelProber interface {
 	ProbeModels(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) []domain.ModelInfo
 }
 
+// CatalogProber is optionally implemented by stream-json codecs that can query
+// both live models and live slash commands / skills in a single probe round-trip.
+type CatalogProber interface {
+	ProbeCatalog(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) ([]domain.ModelInfo, []domain.AgentCommand)
+}
+
+// CommandProber is optionally implemented by stream-json codecs that discover
+// agent-specific slash commands and skills.
+type CommandProber interface {
+	ProbeCommands(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) []domain.AgentCommand
+}
+
+// StatusProber is optionally implemented by stream-json codecs that can query
+// the local CLI for logged-in account details and real-time quota buckets.
+type StatusProber interface {
+	ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo)
+}
+
 type SubagentStep struct {
 	ParentID string `json:"-"`
 	Tool     string `json:"tool"`
@@ -53,6 +82,7 @@ type Event struct {
 	SessionID, Model string
 	Updates          []agent.Update
 	ChildSteps       []SubagentStep
+	DeltaText        string
 	Usage            *domain.UsageMetrics
 	Result           *agent.Outcome
 	Denied           bool
@@ -61,6 +91,20 @@ type Event struct {
 type Adapter struct {
 	Codec
 	Command, Executable, Restriction string
+	Pool                             *SessionPool
+}
+
+func (a Adapter) EvictThread(threadID string) {
+	if a.Pool != nil {
+		a.Pool.EvictThread(threadID)
+	}
+}
+
+func (a Adapter) Close() error {
+	if a.Pool != nil {
+		a.Pool.Close()
+	}
+	return nil
 }
 
 func (a Adapter) commandName(cfg domain.RuntimeConfig) string {
@@ -141,19 +185,42 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	info.Path = resolved.DisplayPath
 	preview.ResolvedPath = resolved.DisplayPath
 
-	// Run --version and live model discovery concurrently to cut cold-probe latency.
+	// Run --version, live model/command discovery, account/quota probe, and latest-version check concurrently.
 	var (
-		ver    string
-		verErr error
-		models []domain.ModelInfo
-		wg     sync.WaitGroup
+		ver       string
+		verErr    error
+		latestVer string
+		models    []domain.ModelInfo
+		commands  []domain.AgentCommand
+		account   *agent.AccountInfo
+		quota     *agent.QuotaInfo
+		wg        sync.WaitGroup
 	)
 	wg.Go(func() {
-		ver, verErr = platform.VersionWith(ctx, resolved.Path, resolved.PrefixArgs)
+		ver, verErr = platform.VersionWithEnv(ctx, resolved.Path, resolved.PrefixArgs, childEnv(cfg.Env))
 	})
-	if mp, ok := a.Codec.(ModelProber); ok {
+	wg.Go(func() {
+		latestVer, _ = agent.CheckLatestVersion(ctx, a.Command, "")
+	})
+	if cp, ok := a.Codec.(CatalogProber); ok {
 		wg.Go(func() {
-			models = mp.ProbeModels(ctx, resolved, cfg)
+			models, commands = cp.ProbeCatalog(ctx, resolved, cfg)
+		})
+	} else {
+		if mp, ok := a.Codec.(ModelProber); ok {
+			wg.Go(func() {
+				models = mp.ProbeModels(ctx, resolved, cfg)
+			})
+		}
+		if cp, ok := a.Codec.(CommandProber); ok {
+			wg.Go(func() {
+				commands = cp.ProbeCommands(ctx, resolved, cfg)
+			})
+		}
+	}
+	if sp, ok := a.Codec.(StatusProber); ok {
+		wg.Go(func() {
+			account, quota = sp.ProbeStatus(ctx, resolved, cfg)
 		})
 	}
 	wg.Wait()
@@ -162,9 +229,14 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 		return info
 	}
 	info.Version = ver
+	info.LatestVersion = latestVer
+	info.UpdateAvailable = agent.IsNewerVersion(ver, latestVer)
+	info.Account = account
+	info.Quota = quota
 	info.Available = true
 	info.Diagnostic = "CLI detected. " + a.Restriction
 	info.Models = models
+	info.Commands = commands
 	return info
 }
 
@@ -180,39 +252,135 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
 	fullArgs = append(fullArgs, resolved.PrefixArgs...)
 	fullArgs = append(fullArgs, args...)
-	p, err := stdio.Open(ctx, resolved.Path, spec.Thread.Worktree, fullArgs, childEnv(spec.Config.Env))
-	if err != nil {
-		return agent.Result(domain.Failed, err.Error())
+	env := childEnv(spec.Config.Env)
+
+	usePool := a.Pool != nil && spec.Thread.ID != "" && spec.Thread.Role != "reviewer"
+	var launchSig string
+	if usePool {
+		tNoResume := spec.Thread
+		tNoResume.ProviderID = ""
+		argsNoResume, err := a.buildArgs(tNoResume, spec.Config)
+		if err != nil {
+			return agent.Result(domain.Failed, err.Error())
+		}
+		launchSig = streamLaunchSig(resolved, spec.Thread.Worktree, argsNoResume, env)
 	}
-	defer p.Close()
+
+	inputText := agent.FormatSkillsForStreamPrompt(a.Command, spec.Run.Input, spec.Run.Skills)
+	var inputPayload any
+	if rc, ok := a.Codec.(RichInputCodec); ok && len(spec.Run.Attachments) > 0 {
+		inputPayload = rc.InputWithAttachments(inputText, spec.Run.Attachments)
+	} else {
+		inputPayload = a.Input(inputText)
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		outcome, retry := a.executeAttempt(ctx, spec, sink, controls, resolved, fullArgs, env, inputPayload, usePool, launchSig, attempt == 0)
+		if !retry {
+			return outcome
+		}
+	}
+	return agent.Result(domain.Failed, "Provider exited without a result.")
+}
+
+func (a Adapter) executeAttempt(
+	ctx context.Context,
+	spec agent.Spec,
+	sink agent.Sink,
+	controls <-chan agent.Control,
+	resolved platform.ResolvedExecutable,
+	fullArgs []string,
+	env []string,
+	inputPayload any,
+	usePool bool,
+	launchSig string,
+	allowReuse bool,
+) (agent.Outcome, bool) {
+	var (
+		sess    *warmSession
+		proc    *stdio.Process
+		reused  bool
+		keep    bool
+		packets <-chan stdio.Packet
+		detach  = func() {}
+	)
+	if usePool {
+		if allowReuse {
+			if warm := a.Pool.acquire(spec.Thread.ID, launchSig, spec.Thread.ProviderID); warm != nil {
+				sess = warm
+				proc = warm.proc
+				reused = true
+			}
+		}
+		if sess == nil {
+			life, closeLife := context.WithCancel(context.Background())
+			p, err := stdio.Open(life, resolved.Path, spec.Thread.Worktree, fullArgs, env)
+			if err != nil {
+				closeLife()
+				return agent.Result(domain.Failed, err.Error()), false
+			}
+			sess = newWarmSession(spec.Thread.ID, launchSig, p, life, closeLife)
+			a.Pool.register(sess)
+			proc = p
+		}
+	} else {
+		p, err := stdio.Open(ctx, resolved.Path, spec.Thread.Worktree, fullArgs, env)
+		if err != nil {
+			return agent.Result(domain.Failed, err.Error()), false
+		}
+		proc = p
+	}
+	defer func() {
+		detach()
+		if usePool {
+			a.Pool.release(sess, keep)
+		} else if proc != nil {
+			proc.Close()
+		}
+	}()
+
 	select {
 	case <-ctx.Done():
-		p.Kill()
-		_ = p.Wait()
-		return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+		proc.Kill()
+		_ = proc.Wait()
+		return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 	case c := <-controls:
 		if c.Kind == "cancel" {
-			return agent.Result(domain.Cancelled, "Cancelled before sending the message.")
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
 		}
 	default:
 	}
-	var inputPayload any
-	if rc, ok := a.Codec.(RichInputCodec); ok && len(spec.Run.Attachments) > 0 {
-		inputPayload = rc.InputWithAttachments(spec.Run.Input, spec.Run.Attachments)
-	} else {
-		inputPayload = a.Input(spec.Run.Input)
-	}
-	if err := p.Write(inputPayload); err != nil {
-		if ctx.Err() != nil {
-			return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+
+	if usePool {
+		var ch <-chan stdio.Packet
+		ch, detach = sess.beginTurn()
+		if ch == nil {
+			if reused && allowReuse && ctx.Err() == nil {
+				return agent.Outcome{}, true
+			}
+			return agent.Result(domain.Failed, "Provider exited before accepting input."), false
 		}
-		return agent.Result(domain.Failed, "The provider input could not be confirmed.")
+		packets = ch
+	} else {
+		packets = proc.Packets
 	}
+
+	if err := proc.Write(inputPayload); err != nil {
+		if ctx.Err() != nil {
+			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+		}
+		if reused && allowReuse {
+			return agent.Outcome{}, true
+		}
+		return agent.Result(domain.Failed, "The provider input could not be confirmed."), false
+	}
+
 	bootTimer := time.NewTimer(45 * time.Second)
 	defer bootTimer.Stop()
 	awaitInit := bootTimer.C
 	bound := spec.Thread.ProviderID
 	received := false
+	sawAnyPacket := false
 	denied := false
 	phase := 0
 	sawTextInPhase := false
@@ -221,10 +389,18 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	seenTools := make(map[string]struct{}, 8)
 	toolInputs := make(map[string]string, 8)
 	subagentSteps := make(map[string][]SubagentStep, 4)
+	activeModel := strings.TrimSpace(spec.Thread.Model)
+	if activeModel == "" {
+		activeModel = strings.TrimSpace(spec.Config.Model)
+	}
 	speed := agent.NewSpeedTracker(time.Now(), "")
+	var dec Decoder = a.Codec
+	if sc, ok := a.Codec.(StatefulCodec); ok {
+		dec = sc.NewDecoder()
+	}
 	emitUsage := func(now time.Time) error {
 		m := speed.Snapshot(now)
-		if m.OutputTokens == 0 && m.TotalTokens == 0 {
+		if m.OutputTokens == 0 && m.TotalTokens == 0 && m.ContextTokens == 0 {
 			return nil
 		}
 		speed.MarkEmitted(now, m)
@@ -239,57 +415,74 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	for {
 		select {
 		case <-ctx.Done():
-			p.Kill()
-			_ = p.Wait()
-			return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+			proc.Kill()
+			_ = proc.Wait()
+			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 		case <-awaitInit:
-			return agent.Result(domain.Failed, "The provider did not initialize its session before the timeout.")
+			return agent.Result(domain.Failed, "The provider did not initialize its session before the timeout."), false
 		case c := <-controls:
 			if c.Kind == "cancel" {
-				p.Kill()
-				_ = p.Wait()
-				return agent.Result(domain.Interrupted, "The managed provider process exited after interruption.")
+				proc.Kill()
+				_ = proc.Wait()
+				return agent.Result(domain.Interrupted, "The managed provider process exited after interruption."), false
 			}
-		case packet, ok := <-p.Packets:
+		case packet, ok := <-packets:
 			if !ok {
 				if ctx.Err() != nil {
-					return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+					return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+				}
+				if reused && allowReuse && !sawAnyPacket {
+					return agent.Outcome{}, true
 				}
 				detail := "Provider exited without a result."
-				if err := p.Wait(); err != nil {
+				if err := proc.Wait(); err != nil {
 					detail += " " + err.Error()
 				}
-				return agent.Result(domain.Failed, detail)
+				return agent.Result(domain.Failed, detail), false
 			}
 			if packet.Err != nil {
 				if ctx.Err() != nil {
-					return agent.Result(domain.Interrupted, "Stopped when the application closed.")
+					return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 				}
-				return agent.Result(domain.Failed, packet.Err.Error())
+				if reused && allowReuse && !sawAnyPacket {
+					return agent.Outcome{}, true
+				}
+				return agent.Result(domain.Failed, packet.Err.Error()), false
 			}
-			e, err := a.Decode(packet.JSON)
+			e, err := dec.Decode(packet.JSON)
 			if err != nil {
-				return agent.Result(domain.Failed, err.Error())
+				return agent.Result(domain.Failed, err.Error()), false
+			}
+			sawAnyPacket = true
+			if reused && !received && e.SessionID == "" && sess != nil && sess.sessionID != "" {
+				e.SessionID = sess.sessionID
+				if e.Model == "" && sess.model != "" {
+					e.Model = sess.model
+				}
 			}
 			denied = denied || e.Denied
 			if e.SessionID != "" && bound != "" && e.SessionID != bound {
-				return agent.Result(domain.Failed, "Provider returned a different session ID.")
+				return agent.Result(domain.Failed, "Provider returned a different session ID."), false
 			}
 			if !received && e.SessionID != "" {
 				bound, received, awaitInit = e.SessionID, true, nil
 				if err := sink.Bound(bound, e.Model); err != nil {
-					return agent.Result(domain.Failed, err.Error())
+					return agent.Result(domain.Failed, err.Error()), false
 				}
 				if err := sink.Started(""); err != nil {
-					return agent.Result(domain.Failed, err.Error())
+					return agent.Result(domain.Failed, err.Error()), false
 				}
 			} else if received && e.Model != "" {
 				if err := sink.Bound(bound, e.Model); err != nil {
-					return agent.Result(domain.Failed, err.Error())
+					return agent.Result(domain.Failed, err.Error()), false
 				}
 			}
 			sawStreamDelta := false
 			now := time.Now()
+			if e.DeltaText != "" {
+				speed.RecordDelta(now, e.DeltaText)
+				sawStreamDelta = true
+			}
 			for _, st := range e.ChildSteps {
 				if st.ParentID == "" || st.Tool == "" {
 					continue
@@ -303,7 +496,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 						Text:   enriched,
 						Status: "inProgress",
 					}); err != nil {
-						return agent.Result(domain.Failed, err.Error())
+						return agent.Result(domain.Failed, err.Error()), false
 					}
 				}
 			}
@@ -329,6 +522,16 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 						trimmed := strings.TrimSpace(update.Text)
 						if update.Title != "" && update.Status == "inProgress" && strings.HasPrefix(trimmed, "{") {
 							toolInputs[update.ID] = trimmed
+						} else if update.Title == "" && update.Status == "inProgress" {
+							// Live progress tick (e.g. Claude tool_progress) must not clobber saved input JSON.
+							if saved := toolInputs[update.ID]; saved != "" {
+								header := injectSubagentSteps(saved, subagentSteps[update.ID])
+								if trimmed == "" {
+									update.Text = header
+								} else if !strings.HasPrefix(trimmed, header) {
+									update.Text = header + "\n" + trimmed
+								}
+							}
 						} else if update.Title == "" {
 							// Preserve Claude's original tool_use JSON input (plus any nested subagent steps)
 							// when a subsequent tool_result arrives with only output text.
@@ -377,32 +580,55 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 					}
 				}
 				if err := sink.Update(update); err != nil {
-					return agent.Result(domain.Failed, err.Error())
+					return agent.Result(domain.Failed, err.Error()), false
 				}
 			}
-			if e.Usage != nil && (e.Usage.TotalTokens > 0 || e.Usage.OutputTokens > 0) {
-				speed.RecordStreamTotalUsage(now, e.Usage.OutputTokens, e.Usage.InputTokens, e.Usage.TotalTokens)
+			if e.Model != "" {
+				activeModel = strings.TrimSpace(e.Model)
+			}
+			if e.Usage != nil && (e.Usage.TotalTokens > 0 || e.Usage.OutputTokens > 0 || e.Usage.InputTokens > 0 || e.Usage.CacheReadTokens > 0 || e.Usage.CacheWriteTokens > 0 || e.Usage.ContextTokens > 0) {
+				u := *e.Usage
+				if u.ContextWindow <= 0 {
+					u.ContextWindow = domain.InferModelContextWindow(a.Command, activeModel)
+				}
+				speed.RecordStreamUsage(now, u, e.Result != nil)
 				if err := emitUsage(now); err != nil {
-					return agent.Result(domain.Failed, err.Error())
+					return agent.Result(domain.Failed, err.Error()), false
 				}
 			} else if sawStreamDelta && speed.ShouldEmit(now) {
 				if err := emitUsage(now); err != nil {
-					return agent.Result(domain.Failed, err.Error())
+					return agent.Result(domain.Failed, err.Error()), false
 				}
 			}
 			if e.Result != nil {
 				_ = emitUsage(time.Now())
-				exitErr := p.CloseInputAndWait(ctx, 4*time.Second)
+				if usePool {
+					if !received && e.Result.State == domain.Completed {
+						return agent.Result(domain.Failed, "Successful result arrived without a provider session ID."), false
+					}
+					if denied && e.Result.State == domain.Completed {
+						return agent.Result(domain.Failed, "The runtime reported a permission denial."), false
+					}
+					if e.Result.State == domain.Completed && !denied && received && bound != "" && ctx.Err() == nil && sess.alive() {
+						sess.sessionID = bound
+						if activeModel != "" {
+							sess.model = activeModel
+						}
+						keep = true
+					}
+					return *e.Result, false
+				}
+				exitErr := proc.CloseInputAndWait(ctx, 4*time.Second)
 				if !received && e.Result.State == domain.Completed {
-					return agent.Result(domain.Failed, "Successful result arrived without a provider session ID.")
+					return agent.Result(domain.Failed, "Successful result arrived without a provider session ID."), false
 				}
 				if denied && e.Result.State == domain.Completed {
-					return agent.Result(domain.Failed, "The runtime reported a permission denial.")
+					return agent.Result(domain.Failed, "The runtime reported a permission denial."), false
 				}
 				if exitErr != nil && e.Result.State == domain.Completed {
-					return agent.Result(domain.Failed, "Provider did not exit cleanly: "+exitErr.Error())
+					return agent.Result(domain.Failed, "Provider did not exit cleanly: "+exitErr.Error()), false
 				}
-				return *e.Result
+				return *e.Result, false
 			}
 		}
 	}
@@ -430,5 +656,15 @@ func injectSubagentSteps(rawInput string, steps []SubagentStep) string {
 }
 
 func childEnv(extra []domain.EnvVar) []string {
-	return agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID"}, extra)
+	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID"}, extra)
+	// Suppress background CLI auto-updaters (notably AGY's detached `--bg-updater`
+	// which spawns `agy.exe --version` without CREATE_NO_WINDOW / SW_HIDE on Windows
+	// and briefly flashes a console window every 15 minutes), and default Python tools
+	// to UTF-8 to avoid Windows ANSI code-page mojibake.
+	return agent.WithDefaultEnv(env,
+		domain.EnvVar{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
+		domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"},
+		domain.EnvVar{Key: "PYTHONUTF8", Value: "1"},
+		domain.EnvVar{Key: "PYTHONIOENCODING", Value: "utf-8"},
+	)
 }

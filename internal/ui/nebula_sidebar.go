@@ -1,0 +1,569 @@
+package ui
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"akivli/internal/domain"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
+)
+
+// nebulaSidebar renders the Nebula Glass sidebar exactly as the approved
+// C-picker-v10 workbench mock (04/05-workbench): a floating glass card with
+// wordmark + nav, a gradient 「新建会话 Ctrl N」 button, a full-width
+// 「搜索会话或命令… Ctrl K」 field, 项目 chips, 会话 · N with 仅看运行中,
+// tile-style session rows with a state badge, 已收尾 docked at the bottom
+// (collapsed by default) and a two-icon footer (appearance, settings).
+func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func()) {
+	bar := c.TitleBar()
+	topPad := float32(10)
+	leftPad := float32(14)
+	if bar.Left > 0 {
+		leftPad = max(leftPad, bar.Left+6)
+	}
+
+	cardBorder := ui.Hex("#FFFFFF").Alpha(0.12)
+	if !p.Dark {
+		cardBorder = ui.Hex("#1C1838").Alpha(0.10)
+	}
+
+	ui.Box(c).Fill().MinHeight(0).Padding(topPad, 8, 10, 10).Children(func() {
+		card := ui.Column(c).Fill().MinHeight(0).Radius(14).Clip().
+			Background(p.Sidebar).Border(1, cardBorder)
+		if p.Dark {
+			card.Shadow(0, 20, 60, 0, ui.Hex("#000000").Alpha(0.38))
+		} else {
+			card.Shadow(0, 14, 40, 0, ui.Hex("#6D28D9").Alpha(0.10))
+		}
+		card.Children(func() {
+			// ── Top: wordmark + nav ──
+			ui.Row(c).Height(52).Padding(0, 10, 0, leftPad).Gap(10).AlignItems(ui.Center).Shrink(0).DragWindow().Children(func() {
+				badge := ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0)
+				badge.Draw(func(pt *ui.Painter, r ui.Rect) {
+					pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
+						{Color: p.SendGrad[0], At: 0}, {Color: p.SendGrad[1], At: 1},
+					}}, 6)
+				})
+				badge.Children(func() { ui.Icon(c, akivliBrandIcon).FontSize(13).TextColor(ui.Hex("#FFFFFF")) })
+				ui.Text(c, "Akivili").FontSize(15).FontWeight(700).TextColor(p.Text).SingleLine()
+				ui.Spacer(c)
+				ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
+					sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", lucide.ChevronLeft(), false, !s.canNavBack()).OnClick(s.navBack)
+					sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", lucide.ChevronRight(), false, !s.canNavForward()).OnClick(s.navForward)
+				})
+			})
+
+			// ── New session + search ──
+			ui.Column(c).Padding(4, 12, 4, 12).Gap(6).Shrink(0).Children(func() {
+				disabled := !s.connected
+				nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).FillWidth().Height(34).
+					Padding(0, 8, 0, 11).Gap(8).Radius(10).AlignItems(ui.Center).Disabled(disabled).Transition(p.Transition)
+				if disabled {
+					nb.Opacity(0.5).Cursor(ui.CursorNotAllowed)
+				} else {
+					nb.Cursor(ui.CursorPointer)
+				}
+				hov := nb.Hovered()
+				nb.Draw(func(pt *ui.Painter, r ui.Rect) {
+					a := float32(0.80)
+					if hov {
+						a = 0.92
+					}
+					pt.Shadow(r, 10, 0, 0, 20, 0, p.SendGrad[0].Alpha(0.33))
+					pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
+						{Color: p.SendGrad[0].Alpha(a), At: 0}, {Color: p.SendGrad[1].Alpha(a * 0.75), At: 1},
+					}}, 10)
+				})
+				nb.Children(func() {
+					ui.Icon(c, lucide.SquarePen()).FontSize(15).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
+					ui.Text(c, s.tr("New session")).FontSize(13).FontWeight(620).TextColor(ui.Hex("#FFFFFF")).SingleLine().Grow(1)
+					nebulaKbd(c, shortcut("N"), ui.Hex("#FFFFFF"), ui.Hex("#FFFFFF").Alpha(0.34))
+				}).OnClick(openNewSession)
+
+				searchRow := ui.Row(c).FillWidth().Height(34).Padding(0, 8, 0, 11).Gap(8).Radius(10).
+					AlignItems(ui.Center).Background(p.SidebarControl).Border(1, p.Border).Transition(p.Transition)
+				if searchRow.FocusWithin() {
+					searchRow.Background(p.Surface).BorderColor(p.Accent.Alpha(0.60)).Shadow(0, 0, 0, 3, p.Accent.Alpha(0.16))
+				} else if searchRow.Hovered() {
+					searchRow.BorderColor(p.BorderStrong)
+				}
+				searchRow.Children(func() {
+					ui.Icon(c, lucide.Search()).FontSize(14).TextColor(p.TextSubtle).Shrink(0)
+					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
+						Placeholder(s.tr("Search sessions or commands…")).PlaceholderColor(p.TextSubtle).
+						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
+					if s.searchFocus {
+						s.searchFocus = false
+						in.Focus()
+					}
+					if s.search != "" {
+						clr := ui.ButtonBase(c.Key("clear-search")).Label(s.tr("Clear search")).
+							Size(18, 18).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
+						if clr.Hovered() {
+							clr.Background(p.SurfaceHover)
+						}
+						clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11.5).TextColor(p.TextMuted) }).
+							OnClick(func() { s.search = ""; s.searchFocus = true })
+					} else {
+						nebulaKbd(c, shortcut("K"), p.TextMuted, p.Border)
+					}
+				})
+			})
+
+			// ── 项目 chips ──
+			projects := s.sortedVisibleProjects()
+			ui.Row(c).Padding(12, 14, 6, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Text(c, s.tr("Projects")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1)
+				addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(20, 20).Radius(6).Center().
+					Disabled(!s.connected).Cursor(ui.CursorPointer)
+				if addBtn.Hovered() {
+					addBtn.Background(p.SurfaceHover)
+				}
+				addBtn.Children(func() { ui.Icon(c, lucide.FolderPlus()).FontSize(13).TextColor(p.TextSubtle) }).OnClick(s.pickProject)
+				overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
+			})
+			if len(projects) > 0 {
+				// Searchable selector instead of chips: scales to any number of projects.
+				ui.Row(c).Padding(0, 12, 0, 12).Shrink(0).Children(func() {
+					s.sidebarProjectFilterPopover(c, p, true)
+				})
+			}
+
+			query := strings.ToLower(strings.TrimSpace(s.search))
+			now := c.Now()
+			var activeThreads, settledThreads []domain.Thread
+			if len(s.snapshot.Projects) > 0 {
+				activeThreads, settledThreads = s.splitInboxThreads(query)
+			}
+			// Direction D (Timeline Groups): live sessions float as glass cards under 「进行中 · N」,
+			// stopped sessions fall into 今天 / 昨天 / 更早 by their last activity.
+			liveThreads, dayGroups := s.groupSidebarThreads(activeThreads, now)
+
+			// ── 会话 · N + 仅看运行中 ──
+			ui.Row(c).Padding(10, 12, 4, 18).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).FontSize(11).FontWeight(620).
+					FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
+				ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).Height(20).Padding(0, 6).Radius(6).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				fg := p.TextSubtle
+				if s.filterActiveOnly {
+					ro.Background(p.AccentSurface)
+					fg = p.Accent
+				} else if ro.Hovered() {
+					ro.Background(p.SurfaceHover)
+					fg = p.TextMuted
+				}
+				ro.Children(func() { ui.Text(c, s.tr("Running only")).FontSize(11).FontWeight(500).TextColor(fg).SingleLine() }).
+					OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
+			})
+
+			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Padding(0, 8, 10, 8).Gap(2).Children(func() {
+					if len(s.snapshot.Projects) == 0 {
+						ui.Column(c).Margin(6, 8).Padding(20, 14).Gap(10).Radius(12).AlignItems(ui.Center).
+							Background(p.Surface).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
+							ui.Text(c, s.tr("No projects yet.")).FontSize(13).FontWeight(580).TextColor(p.Text)
+							ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
+								FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
+							nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), lucide.FolderPlus(), 28, !s.connected, s.pickProject)
+						})
+						return
+					}
+					if len(activeThreads) == 0 {
+						msg := s.tr("No sessions yet")
+						if query != "" || len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly {
+							msg = s.tr("No matching sessions.")
+						}
+						nebulaEmptyState(c, p, lucide.Search(), msg, "", "", nil)
+						return
+					}
+					for _, th := range liveThreads {
+						s.nebulaSessionRow(c, p, th, now, query)
+					}
+					for _, g := range dayGroups {
+						if len(g.threads) == 0 {
+							continue
+						}
+						ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(26).Padding(8, 10, 0, 10).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
+						})
+						for _, th := range g.threads {
+							s.nebulaSessionRow(c, p, th, now, query)
+						}
+					}
+				})
+			})
+
+			// ── 已收尾 (docked bottom, collapsed by default) ──
+			if len(settledThreads) > 0 {
+				s.settledSection(c, p, settledThreads, query, now)
+			}
+
+			// ── Footer: appearance + settings ──
+			ui.Row(c).Shrink(0).Height(42).BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder).
+				Padding(0, 10).Gap(2).AlignItems(ui.Center).Justify(ui.End).Children(func() {
+				themeTip := s.tr("Switch to dark mode")
+				if p.Dark {
+					themeTip = s.tr("Switch to light mode")
+				}
+				sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", lucide.Contrast(), false, false).
+					OnClick(func() {
+						if p.Dark {
+							s.prefs.Appearance = "light"
+						} else {
+							s.prefs.Appearance = "dark"
+						}
+					})
+				sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+comma", lucide.SlidersHorizontal(), false, false).
+					OnClick(func() { s.openSettings(-1, "") })
+			})
+		})
+	})
+}
+
+func nebulaKbd(c *ui.Context, label string, fg, border ui.Color) {
+	ui.Row(c).Height(18).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).Border(1, border).Children(func() {
+		ui.Text(c, label).Font("monospace").FontSize(10).TextColor(fg).SingleLine()
+	})
+}
+
+// nebulaSessionStatus maps a thread to the Section 2.2 + Section 11 phase-aware status badge (label + hue).
+func (s *desktop) nebulaSessionStatus(p palette, t domain.Thread, state domain.State) (string, ui.Color) {
+	phase := s.threadOrbPhase(t, state)
+	zh := s.isZH()
+	if s.threadHasPendingApproval(t.ID) {
+		return orbPhaseShortBadge(phaseApproval, zh), nebulaSessionStatusColor(p.Dark, "approval")
+	}
+	switch state {
+	case domain.Running, domain.Dispatching:
+		return orbPhaseShortBadge(phase, zh), nebulaSessionStatusColor(p.Dark, "running")
+	case domain.Queued:
+		return s.tr("Queued"), nebulaSessionStatusColor(p.Dark, "running")
+	case domain.Cancelling, domain.NeedsReconcile:
+		return orbPhaseShortBadge(phaseConfirm, zh), nebulaSessionStatusColor(p.Dark, "confirm")
+	case domain.Failed:
+		return orbPhaseShortBadge(phaseError, zh), nebulaSessionStatusColor(p.Dark, "failed")
+	case domain.Interrupted:
+		return orbPhaseShortBadge(phaseInterrupted, zh), nebulaSessionStatusColor(p.Dark, "approval")
+	case domain.Completed:
+		return s.tr("Completed"), nebulaSessionStatusColor(p.Dark, "done")
+	default:
+		return s.tr("Idle"), nebulaSessionStatusColor(p.Dark, "idle")
+	}
+}
+
+// sidebarDayGroup buckets stopped sessions for the Direction D timeline headers.
+type sidebarDayGroup struct {
+	key, label string
+	threads    []domain.Thread
+}
+
+// threadIsLive reports whether a session belongs in 「进行中」: the agent is working, or it
+// is waiting on Ice (approval / confirmation).
+func (s *desktop) threadIsLive(t domain.Thread) bool {
+	state := s.threadState(t.ID)
+	if state == domain.Running || state == domain.Dispatching {
+		return true
+	}
+	phase := s.threadOrbPhase(t, state)
+	return phase == phaseApproval || phase == phaseConfirm || s.threadHasPendingApproval(t.ID)
+}
+
+// groupSidebarThreads splits the active (non-settled) sessions into live cards and
+// 今天 / 昨天 / 更早 groups, keeping the existing recency order inside each group.
+// Sessions with no run yet count as 今天.
+func (s *desktop) groupSidebarThreads(threads []domain.Thread, now time.Time) (live []domain.Thread, groups []sidebarDayGroup) {
+	groups = []sidebarDayGroup{{key: "today", label: "Today"}, {key: "yesterday", label: "Yesterday"}, {key: "earlier", label: "Earlier"}}
+	for _, th := range threads {
+		if s.threadIsLive(th) {
+			live = append(live, th)
+			continue
+		}
+		g := &groups[sidebarDayIndex(now, s.threadActivityTime(th.ID))]
+		g.threads = append(g.threads, th)
+	}
+	return live, groups
+}
+
+// sidebarDayIndex returns 0 for today (or no activity yet), 1 for yesterday and 2 for earlier,
+// using local calendar days.
+func sidebarDayIndex(now, at time.Time) int {
+	if at.IsZero() {
+		return 0
+	}
+	n, a := now.Local(), at.Local()
+	y, m, d := n.Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, n.Location())
+	switch {
+	case !a.Before(today):
+		return 0
+	case !a.Before(today.AddDate(0, 0, -1)):
+		return 1
+	default:
+		return 2
+	}
+}
+
+// sidebarRowTime is the right-aligned time on a stopped row: HH:MM for today and
+// yesterday (the group header already says which day), a short date otherwise.
+func (s *desktop) sidebarRowTime(now, at time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	a := at.Local()
+	if sidebarDayIndex(now, at) < 2 {
+		return a.Format("15:04")
+	}
+	sameYear := a.Year() == now.Local().Year()
+	if s.isZH() {
+		if sameYear {
+			return fmt.Sprintf("%d月%d日", int(a.Month()), a.Day())
+		}
+		return a.Format("2006/1/2")
+	}
+	if sameYear {
+		return a.Format("Jan 2")
+	}
+	return a.Format("Jan 2, 2006")
+}
+
+// nebulaSessionRow renders one session in the Direction D sidebar: live sessions as glass
+// cards (orb tile + live status + progress), stopped sessions as flat rows with a
+// brand-tinted icon square, dot + word for 失败 / 已中断 / 已排队 and a right-aligned time.
+func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, now time.Time, query string) {
+	selected := !s.composingNew && t.ID == s.selected
+	proj := s.projectFor(t.ProjectID)
+	state := s.threadState(t.ID)
+	phase := s.threadOrbPhase(t, state)
+	_, subs := s.threadSubagents(t)
+	activity := s.threadActivityTime(t.ID)
+	rawBranch := strings.TrimSpace(t.Branch)
+	if rawBranch == "" {
+		rawBranch = strings.TrimSpace(proj.Branch)
+	}
+	where := displayThreadBranch(t, proj)
+	if where == "" {
+		where = s.tr("Local folder")
+	}
+	label, hue := s.nebulaSessionStatus(p, t, state)
+	spec := agentColors(t.Runtime, p.Dark)
+	running := state == domain.Running || state == domain.Dispatching
+	live := s.threadIsLive(t)
+	// Waiting on Ice (approval / confirmation) reads as paused: no spinning arc, no progress sweep.
+	waiting := phase == phaseApproval || phase == phaseConfirm || s.threadHasPendingApproval(t.ID)
+	working := running && !waiting
+	canSettle := !running && state != domain.Cancelling && state != domain.NeedsReconcile && state != domain.Queued
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+
+	actionClicked := false
+	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(10).
+		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+	moreOpen := ui.Local(row, "sb-more-open", func() bool { return false })
+	hovered := row.Hovered() || *moreOpen
+	if live {
+		border := p.Border
+		if selected {
+			border = p.BorderStrong
+		}
+		row.Padding(9, 10, 10, 10).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
+			Shadow(0, 6, 18, -10, spec.Acc2.Alpha(0.55))
+		if hovered && !selected {
+			row.Background(p.SurfaceRaised.Alpha(1))
+		}
+	} else {
+		row.Padding(7, 10).Gap(10)
+		switch {
+		case selected:
+			row.Background(p.SidebarRowSelected).Border(1, p.BorderStrong)
+		case hovered:
+			row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
+		default:
+			row.Background(ui.Transparent).Border(1, ui.Transparent)
+		}
+	}
+
+	title := func(weight int, fg ui.Color) {
+		if query != "" {
+			ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+				renderHighlightedLabel(c, p, t.Title, query, 13, weight, fg)
+			})
+			return
+		}
+		ui.Text(c, t.Title).FontSize(13).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+	}
+	// Hover (or an open 更多 menu) swaps the time for 收尾 + 更多.
+	trailing := func(timeText string, timeColor ui.Color) {
+		if hovered {
+			ui.Row(c).Gap(0).AlignItems(ui.Center).Shrink(0).Margin(-4, -4, -4, 0).Children(func() {
+				if canSettle {
+					settleBtn := ui.ButtonBase(c.Key("settle-"+t.ID)).Label(s.tr("Settle session")).
+						Size(22, 22).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer)
+					if settleBtn.Hovered() {
+						settleBtn.Background(p.SurfaceHover)
+					}
+					settleBtn.Children(func() { ui.Icon(c, lucide.Archive()).FontSize(13).TextColor(p.TextMuted) })
+					overlay.Tooltip(c, settleBtn, s.tr("Settle session"), overlay.TooltipProps{})
+					if settleBtn.Clicked() {
+						actionClicked = true
+						s.setSettled(t.ID, true)
+					}
+				}
+				key := overlay.DropdownMenu(c, moreOpen, overlay.DropdownMenuProps{Items: s.threadMenuItems(t, rawBranch, false)}, func(tr ui.Element) {
+					tr.Label(s.tr("More actions")).Size(22, 22).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer)
+					if tr.Hovered() || *moreOpen {
+						tr.Background(p.SurfaceHover)
+					}
+					if tr.Clicked() {
+						actionClicked = true
+					}
+					tr.Children(func() { ui.Icon(c, lucide.Ellipsis()).FontSize(13).TextColor(p.TextMuted) })
+				})
+				if key != "" {
+					actionClicked = true
+					s.handleThreadMenu(c, key, t, rawBranch, false)
+				}
+			})
+			return
+		}
+		if timeText != "" {
+			ui.Text(c, timeText).FontSize(11).FontFeatures("tnum").TextColor(timeColor).SingleLine().Shrink(0)
+		}
+	}
+	extras := func() {
+		if len(subs) > 0 {
+			stackedSubagentLogos(c, p, "sb-subs-"+t.ID, subs, 13, 3)
+		}
+		if t.TaskID != "" {
+			ui.Text(c, s.tr("Task")).FontSize(10).FontWeight(580).TextColor(p.Accent).
+				Padding(0, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
+		}
+	}
+
+	row.Children(func() {
+		if live {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(8).Children(func() {
+				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+					// Live orb tile, unchanged: brand-tinted 30×30 + 26px orb + spinning arc while running.
+					tile := ui.Box(c).Size(30, 30).Radius(10).Center().Shrink(0).
+						Background(spec.Acc.Alpha(0.13)).Border(1, spec.Acc.Alpha(0.27))
+					if working {
+						tile.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+							var rot float64
+							if !reduceMotion {
+								pt.AnimationFrameRate(24)
+								rot = float64(pt.Now().UnixMilli()%1600) / 1600.0 * 2 * math.Pi
+							}
+							cx, cy := r.X+r.W/2, r.Y+r.H/2
+							rad := r.W/2 + 1.5
+							paintOrbArc(pt, cx, cy, rad, rad, float32(rot), float32(math.Pi*1.15), 2.0, p.Accent)
+							paintOrbArc(pt, cx, cy, rad, rad, float32(rot+math.Pi*1.15), float32(math.Pi*0.85), 2.0, p.Primary.Alpha(0.75))
+						})
+					}
+					tile.Children(func() {
+						agentOrb(c, "card-orb-"+t.ID, t.Runtime, phase, 26, running, agentOrbOpts{
+							Effort:       s.effectiveThreadEffort(t),
+							Dark:         p.Dark,
+							ReduceMotion: reduceMotion,
+							DisableAura:  true,
+							StartMark:    true,
+						}, ui.Element{}, 0, 0)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+						ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
+							title(620, p.Text)
+							if hovered {
+								trailing("", p.TextSubtle)
+							}
+						})
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, label).FontSize(11.5).FontWeight(620).TextColor(hue).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+							ui.Spacer(c)
+							extras()
+							// Live run duration (same source as the turn header), ticking every second.
+							liveTime := s.formatRelativeTime(now, activity)
+							if ar, ok := s.active(t.ID); ok {
+								if el, ok := liveRunElapsed(c, ar); ok {
+									liveTime = formatWorkDuration(el, s.isZH(), true)
+								}
+							}
+							ui.Text(c.Key("sb-dur-"+t.ID), liveTime).FontSize(11).FontWeight(560).FontFeatures("tnum").
+								TextColor(hue).SingleLine().Shrink(0)
+						})
+					})
+				})
+				if working {
+					// 2px progress track under the text column; indeterminate sweep (static under reduced motion).
+					ui.Row(c).FillWidth().Padding(0, 0, 0, 40).Children(func() {
+						ui.Box(c.Key("sb-prog-" + t.ID)).Grow(1).Height(2).Radius(1).
+							Background(p.BorderSubtle).Draw(func(pt *ui.Painter, r ui.Rect) {
+							w := r.W * 0.46
+							x := r.X
+							if !reduceMotion {
+								pt.AnimationFrameRate(24)
+								k := float32(pt.Now().UnixMilli()%2400) / 2400
+								x = r.X - w + (r.W+w)*k
+							}
+							seg := ui.Rect{X: max(r.X, x), Y: r.Y, W: min(r.X+r.W, x+w) - max(r.X, x), H: r.H}
+							if seg.W > 0 {
+								pt.FillGradient(seg, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
+									{Color: p.Accent, At: 0}, {Color: p.Primary, At: 1},
+								}}, 1)
+							}
+						})
+					})
+				}
+			})
+			return
+		}
+
+		// Stopped: 24px brand-tinted square + official logo.
+		ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).Margin(0, 3).Background(spec.Acc2.Alpha(0.09)).Children(func() {
+			if hasBrandLogo(t.Runtime) {
+				runtimeLogoTinted(c, t.Runtime, 13, spec.LogoMono)
+				return
+			}
+			name := runtimeName(t.Runtime)
+			if name == "" {
+				name = t.Runtime
+			}
+			ui.Text(c, monogramLetters(name)).FontSize(10).FontWeight(750).TextColor(spec.Acc).SingleLine()
+		})
+		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+			ui.Row(c).FillWidth().Height(18).Gap(8).AlignItems(ui.Center).Children(func() {
+				weight, fg := 540, p.Text.Alpha(0.84)
+				if selected {
+					weight, fg = 640, p.Text
+				}
+				title(weight, fg)
+				trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
+			})
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				if state == domain.Failed || state == domain.Interrupted || state == domain.Queued {
+					wordCol := p.TextSubtle
+					if state == domain.Failed {
+						wordCol = hue
+					}
+					ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(wordCol)
+					word := label
+					if state == domain.Failed {
+						word = s.tr("Failed")
+					}
+					ui.Text(c, word).FontSize(11.5).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
+					ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				}
+				ui.Text(c, where).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+				extras()
+			})
+		})
+	})
+	if row.Clicked() && !actionClicked {
+		s.selectThread(t)
+		s.narrowPage = 1
+	}
+	s.threadContextMenu(c, row, t, rawBranch, false)
+}

@@ -133,6 +133,12 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			follow.ReviewPrompt = prompt
 		}
 	} else if adapter := a.adapters[t.Runtime]; adapter != nil {
+		var turnBase workspace.TurnBaseline
+		if r.Kind == "agent" && t.Worktree != "" {
+			baseCtx, cancelBase := context.WithTimeout(ctx, 5*time.Second)
+			turnBase = workspace.CaptureTurnBaseline(baseCtx, t.Worktree)
+			cancelBase()
+		}
 		spec := agent.Spec{Thread: t, Run: r, Config: a.runtimeConfig(t.Runtime)}
 		if r.Kind == "agent" {
 			if bridged, ok := a.prepareSessionInput(t, r); ok {
@@ -145,6 +151,21 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			defer revoke()
 		}
 		outcome = adapter.Execute(ctx, spec, sink, controls)
+		if r.Kind == "agent" && turnBase.HasGit {
+			diffCtx, cancelDiff := context.WithTimeout(journal, 5*time.Second)
+			if tc, err := workspace.DiffTurn(diffCtx, turnBase); err == nil && len(tc.Files) > 0 {
+				if payload := domain.FormatTurnChanges(tc); payload != "" {
+					_ = sink.Update(agent.Update{
+						ID:     "turn-changes",
+						Kind:   "changes",
+						Title:  "Changed files",
+						Text:   payload,
+						Status: string(outcome.State),
+					})
+				}
+			}
+			cancelDiff()
+		}
 		if outcome.State == domain.Completed && r.Kind == "review" {
 			review, err := a.finalizeReview(ctx, r, outcome.Structured)
 			if err == nil {

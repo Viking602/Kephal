@@ -68,34 +68,45 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 	ui.Row(c).Padding(8, 12).Gap(8).AlignItems(ui.Center).Shrink(0).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		ui.Text(c, fmt.Sprintf("%s · %d", s.tr("Handoffs"), len(s.snapshot.Tasks))).
-			FontSize(12).FontWeight(540).TextColor(p.TextMuted).Grow(1)
-		lobeBtn(c, p, "open-handoff", s.tr("Delegate task"), btnOpts{
-			Variant:  action.Primary,
-			Size:     ltheme.Small,
-			Icon:     lucide.GitPullRequest(),
-			Disabled: len(targets) == 0 || thread.TaskID != "" || !s.connected,
-		}).OnClick(func() {
-			s.handoff = handoffView{open: true, source: thread.ID, target: targets[0]}
-		})
+			FontSize(12).FontWeight(560).TextColor(p.TextMuted).Grow(1)
+		if p.Nebula {
+			nebulaGradientButton(c, p, "open-handoff", s.tr("Delegate task"), lucide.GitPullRequest(), 26, len(targets) == 0 || thread.TaskID != "" || !s.connected, func() {
+				s.handoff = handoffView{open: true, source: thread.ID, target: targets[0]}
+			})
+		} else {
+			lobeBtn(c, p, "open-handoff", s.tr("Delegate task"), btnOpts{
+				Variant:  action.Primary,
+				Size:     ltheme.Small,
+				Icon:     lucide.GitPullRequest(),
+				Disabled: len(targets) == 0 || thread.TaskID != "" || !s.connected,
+			}).OnClick(func() {
+				s.handoff = handoffView{open: true, source: thread.ID, target: targets[0]}
+			})
+		}
 	})
 
 	ui.Scroll(c).Grow(1).MinHeight(0).Padding(10, 12).Children(func() {
-		ui.Column(c).FillWidth().Gap(8).Children(func() {
+		ui.Column(c).FillWidth().Gap(10).Children(func() {
 			if len(s.snapshot.Tasks) == 0 {
 				desc := s.tr("No handoffs yet.")
 				if len(targets) == 0 {
 					desc = s.tr("Create a session in another project to hand off work.")
 				}
-				display.Empty(c, display.EmptyProps{
-					Icon:        lucide.GitPullRequest(),
-					Title:       s.tr("Handoffs"),
-					Description: desc,
-				})
+				if p.Nebula {
+					nebulaEmptyState(c, p, lucide.GitPullRequest(), s.tr("Handoffs"), desc, "", nil)
+				} else {
+					display.Empty(c, display.EmptyProps{
+						Icon:        lucide.GitPullRequest(),
+						Title:       s.tr("Handoffs"),
+						Description: desc,
+					})
+				}
 				return
 			}
 			for _, item := range s.snapshot.Tasks {
 				task := item
 				worker, hasWorker := s.thread(task.WorkerThreadID)
+				source, hasSource := s.thread(task.SourceThreadID)
 				tileBg, tileBorder, tileFg := p.AccentSurface, p.Accent.Alpha(0.24), p.Accent
 				switch task.State {
 				case domain.TaskAccepted, domain.TaskReady:
@@ -105,20 +116,61 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 				case domain.TaskCancelled:
 					tileBg, tileBorder, tileFg = p.SurfaceHover, p.BorderSubtle, p.TextMuted
 				}
-				ui.Column(c.Key(task.ID)).Padding(10, 12).Radius(10).Gap(8).
-					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+				cardBg := p.SurfaceRaised
+				cardBorder := p.BorderSubtle
+				cardRad := float32(10)
+				if p.Nebula {
+					cardBg = p.Surface
+					cardBorder = p.Border
+					cardRad = 12
+					if task.State == domain.TaskReady {
+						cardBorder = p.Success.Alpha(0.38)
+					} else if task.State == domain.TaskImplementing || task.State == domain.TaskVerifying || task.State == domain.TaskReviewing {
+						cardBorder = p.Accent.Alpha(0.36)
+					}
+				}
+				ui.Column(c.Key(task.ID)).Padding(11, 13).Radius(cardRad).Gap(8).
+					Background(cardBg).Border(1, cardBorder).Children(func() {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).
 							Background(tileBg).Border(1, tileBorder).Children(func() {
 							ui.Icon(c, lucide.Bot()).FontSize(12.5).TextColor(tileFg)
 						})
-						ui.Text(c, task.Title).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						display.Tag(c, s.taskStatus(task.State), display.TagProps{
-							Color: taskTagColor(task.State),
-							Size:  ltheme.Small,
-							Round: true,
-						})
+						ui.Text(c, task.Title).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						if p.Nebula {
+							nebulaStatusPill(c, s.taskStatus(task.State), tileFg)
+						} else {
+							display.Tag(c, s.taskStatus(task.State), display.TagProps{
+								Color: taskTagColor(task.State),
+								Size:  ltheme.Small,
+								Round: true,
+							})
+						}
 					})
+
+					// Source -> Target project handoff strip (Spec 5.8, 29-collaboration-tasks)
+					if p.Nebula && (hasSource || hasWorker) {
+						srcProj := s.projectFor(source.ProjectID)
+						dstProj := s.projectFor(worker.ProjectID)
+						if srcProj.Name != "" || dstProj.Name != "" {
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								if srcProj.Name != "" {
+									projectBadge(c, srcProj, p.Dark, 16)
+									ui.Text(c, srcProj.Name).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+								}
+								ui.Icon(c, lucide.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+								if dstProj.Name != "" {
+									projectBadge(c, dstProj, p.Dark, 16)
+									ui.Text(c, dstProj.Name).FontSize(11).FontWeight(540).TextColor(p.Text).SingleLine()
+								}
+							})
+						}
+					}
+
+					// 5-stage Nebula pipeline indicator (Spec 5.8: 已排队 → 实现中 → 验证中 → 审查中 → 待接收)
+					if p.Nebula {
+						s.taskPipelineStrip(c, p, task.State)
+					}
 
 					if hasWorker || task.ReviewerThreadID != "" {
 						ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -158,31 +210,115 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 					}
 
 					ui.Row(c).Wrap().Gap(6).Children(func() {
-						if hasWorker && worker.ID != thread.ID {
-							lobeBtn(c, p, "worker-"+task.ID, s.tr("Open worker"), btnOpts{
-								Variant: action.Default,
-								Size:    ltheme.Small,
-							}).OnClick(func() { s.selectThread(worker) })
-						}
 						if task.State == domain.TaskReady {
-							lobeBtn(c, p, "accept-"+task.ID, s.tr("Accept handoff"), btnOpts{
-								Variant: action.Primary,
-								Size:    ltheme.Small,
-								Icon:    lucide.Check(),
-							}).OnClick(func() {
-								s.call("task.accept", app.TaskParams{ID: task.ID}, nil, nil)
-							})
+							if p.Nebula {
+								nebulaGradientButton(c, p, "accept-"+task.ID, s.tr("Accept handoff"), lucide.Check(), 26, false, func() {
+									s.call("task.accept", app.TaskParams{ID: task.ID}, nil, nil)
+								})
+							} else {
+								lobeBtn(c, p, "accept-"+task.ID, s.tr("Accept handoff"), btnOpts{
+									Variant: action.Primary,
+									Size:    ltheme.Small,
+									Icon:    lucide.Check(),
+								}).OnClick(func() {
+									s.call("task.accept", app.TaskParams{ID: task.ID}, nil, nil)
+								})
+							}
+						}
+						if hasWorker && worker.ID != thread.ID {
+							if p.Nebula {
+								nebulaSecondaryButton(c, p, "worker-"+task.ID, s.tr("Open worker"), nil, 26, false, func() {
+									s.selectThread(worker)
+								})
+							} else {
+								lobeBtn(c, p, "worker-"+task.ID, s.tr("Open worker"), btnOpts{
+									Variant: action.Default,
+									Size:    ltheme.Small,
+								}).OnClick(func() { s.selectThread(worker) })
+							}
 						}
 						if task.ReviewID != "" {
-							lobeBtn(c, p, "review-"+task.ID, s.tr("View review"), btnOpts{
-								Variant: action.Default,
-								Size:    ltheme.Small,
-							}).OnClick(func() { s.openReview(task.ReviewID) })
+							if p.Nebula {
+								nebulaSecondaryButton(c, p, "review-"+task.ID, s.tr("View review"), nil, 26, false, func() {
+									s.openReview(task.ReviewID)
+								})
+							} else {
+								lobeBtn(c, p, "review-"+task.ID, s.tr("View review"), btnOpts{
+									Variant: action.Default,
+									Size:    ltheme.Small,
+								}).OnClick(func() { s.openReview(task.ReviewID) })
+							}
 						}
 					})
 				})
 			}
 		})
+	})
+}
+
+func (s *desktop) taskPipelineStrip(c *ui.Context, p palette, state domain.TaskState) {
+	stages := []struct {
+		label string
+		step  int
+	}{
+		{s.tr("Queued stage"), 0},
+		{s.tr("Implementing stage"), 1},
+		{s.tr("Verifying stage"), 2},
+		{s.tr("Reviewing stage"), 3},
+		{s.tr("Ready stage"), 4},
+	}
+	activeStep := 0
+	allDone := false
+	switch state {
+	case domain.TaskQueued:
+		activeStep = 0
+	case domain.TaskImplementing:
+		activeStep = 1
+	case domain.TaskVerifying:
+		activeStep = 2
+	case domain.TaskReviewing:
+		activeStep = 3
+	case domain.TaskReady:
+		activeStep = 4
+	case domain.TaskAccepted:
+		activeStep = 5
+		allDone = true
+	default:
+		activeStep = -1
+	}
+	ui.Row(c).FillWidth().Gap(3).AlignItems(ui.Center).Children(func() {
+		for _, st := range stages {
+			done := allDone || (activeStep >= 0 && st.step < activeStep)
+			cur := !allDone && activeStep == st.step
+			barCol := p.BorderSubtle
+			lblCol := p.TextSubtle
+			fw := 480
+			if done {
+				barCol = p.Success
+				lblCol = p.TextMuted
+			} else if cur {
+				barCol = p.Accent
+				lblCol = p.Accent
+				fw = 640
+			}
+			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(3).Children(func() {
+				bar := ui.Box(c).FillWidth().Height(3).Radius(1.5)
+				if cur {
+					bar.Draw(func(pt *ui.Painter, r ui.Rect) {
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 90,
+							Stops: []ui.GradientStop{
+								{Color: p.SendGrad[0], At: 0},
+								{Color: p.SendGrad[1], At: 1},
+							},
+						}, 1.5)
+					})
+				} else {
+					bar.Background(barCol)
+				}
+				ui.Text(c, st.label).FontSize(9.5).FontWeight(fw).TextColor(lblCol).SingleLine().Ellipsis("…")
+			})
+		}
 	})
 }
 
@@ -275,25 +411,44 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 			choice.Checkbox(c.Key("handoff-wake"), &h.wake, s.tr("Continue source session after verification"), choice.CheckboxProps{})
 
 			ui.Row(c).Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
-				lobeBtn(c, p, "handoff-cancel", s.tr("Cancel"), btnOpts{Variant: action.Default}).
-					OnClick(func() { h.open = false })
-				lobeBtn(c, p, "handoff-send", s.tr("Delegate task"), btnOpts{
-					Variant:  action.Primary,
-					Icon:     lucide.GitPullRequest(),
-					Disabled: ids[h.target] == "" || strings.TrimSpace(h.title) == "" || strings.TrimSpace(h.request) == "" || strings.TrimSpace(h.check) == "",
-				}).OnClick(func() {
-					req := app.DelegateParams{
-						SourceThreadID: h.source, TargetThreadID: ids[h.target], Title: h.title,
-						Request: h.request, Contract: h.contract, Check: h.check, WakeSource: h.wake,
-						Review: canReview && useReview, ReviewerModel: h.reviewerModel,
-					}
-					h.open = false
-					s.call("task.delegate", req, nil, func(err error) {
-						if err != nil {
-							h.open = true
+				if p.Nebula {
+					nebulaSecondaryButton(c, p, "handoff-cancel", s.tr("Cancel"), nil, 30, false, func() { h.open = false })
+					nebulaGradientButton(c, p, "handoff-send", s.tr("Delegate task"), lucide.GitPullRequest(), 30,
+						ids[h.target] == "" || strings.TrimSpace(h.title) == "" || strings.TrimSpace(h.request) == "" || strings.TrimSpace(h.check) == "",
+						func() {
+							req := app.DelegateParams{
+								SourceThreadID: h.source, TargetThreadID: ids[h.target], Title: h.title,
+								Request: h.request, Contract: h.contract, Check: h.check, WakeSource: h.wake,
+								Review: canReview && useReview, ReviewerModel: h.reviewerModel,
+							}
+							h.open = false
+							s.call("task.delegate", req, nil, func(err error) {
+								if err != nil {
+									h.open = true
+								}
+							})
+						})
+				} else {
+					lobeBtn(c, p, "handoff-cancel", s.tr("Cancel"), btnOpts{Variant: action.Default}).
+						OnClick(func() { h.open = false })
+					lobeBtn(c, p, "handoff-send", s.tr("Delegate task"), btnOpts{
+						Variant:  action.Primary,
+						Icon:     lucide.GitPullRequest(),
+						Disabled: ids[h.target] == "" || strings.TrimSpace(h.title) == "" || strings.TrimSpace(h.request) == "" || strings.TrimSpace(h.check) == "",
+					}).OnClick(func() {
+						req := app.DelegateParams{
+							SourceThreadID: h.source, TargetThreadID: ids[h.target], Title: h.title,
+							Request: h.request, Contract: h.contract, Check: h.check, WakeSource: h.wake,
+							Review: canReview && useReview, ReviewerModel: h.reviewerModel,
 						}
+						h.open = false
+						s.call("task.delegate", req, nil, func(err error) {
+							if err != nil {
+								h.open = true
+							}
+						})
 					})
-				})
+				}
 			})
 		})
 	})

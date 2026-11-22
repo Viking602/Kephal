@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"path"
 	"regexp"
 	"strconv"
@@ -10,14 +11,12 @@ import (
 	"time"
 
 	"akivli/internal/domain"
+	"akivli/internal/platform"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/code"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
-	"github.com/lobehub/lobe-mygo/pkg/overlay"
-	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 )
 
 type toolCategory string
@@ -32,17 +31,47 @@ const (
 	toolCatTool     toolCategory = "tool"
 )
 
+type fileEditStat struct {
+	Path    string
+	Added   int
+	Removed int
+}
+
+type cachedEditStats struct {
+	raw     string
+	files   []fileEditStat
+	added   int
+	removed int
+	isDiff  bool
+}
+
 type parsedTool struct {
 	Category      toolCategory
 	Icon          *ui.SVG
 	Label         string
+	VerbRunning   string
+	VerbDone      string
+	Object        string
+	ObjectSub     string
+	Chip          string
+	ResultText    string
+	ErrorTitle    string
+	ErrorKeyLines []string
 	RawCommand    string
 	FileKey       string
+	EditFiles     []fileEditStat
+	Added         int
+	Removed       int
 	IsDiff        bool
+	IsVerify      bool
+	IsExplore     bool
+	IsBenign      bool
 	IsRunning     bool
 	IsInterrupted bool
 	IsRealError   bool
 	ExitCode      *int
+	Duration      time.Duration
+	TestInfo      testSummary
 }
 
 var (
@@ -50,33 +79,10 @@ var (
 	exitCodeParenRe       = regexp.MustCompile(`\((\-?\d+)\)\s*$`)
 )
 
-// unwrapShellCommand strips only an authentic leading shell launcher wrapper
-// (e.g. `/bin/zsh -lc "..."` or `powershell -Command "..."`) without accidentally
-// splitting mid-command flags like `wc -c` or `rg -c`.
+// unwrapShellCommand strips authentic leading shell launcher wrappers including
+// quoted Windows paths, doubled backslashes, and PowerShell UTF-8 preambles.
 func unwrapShellCommand(raw string) string {
-	s := strings.TrimSpace(raw)
-	if loc := shellLauncherPrefixRe.FindStringIndex(s); loc != nil {
-		inner := strings.TrimSpace(s[loc[1]:])
-		if len(inner) >= 2 {
-			first, last := inner[0], inner[len(inner)-1]
-			if first == '\'' && last == '\'' {
-				inner = inner[1 : len(inner)-1]
-			} else if first == '"' && last == '"' {
-				inner = unescapeShellDoubleQuoted(inner[1 : len(inner)-1])
-			} else if first == '"' || first == '\'' {
-				// Occasionally truncated shell wrappers omit the closing quote.
-				inner = inner[1:]
-			}
-		}
-		return strings.TrimSpace(inner)
-	}
-	if len(s) >= 2 {
-		first, last := s[0], s[len(s)-1]
-		if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
-			s = s[1 : len(s)-1]
-		}
-	}
-	return strings.TrimSpace(s)
+	return unwrapShellCommandV3(raw)
 }
 
 func unescapeShellDoubleQuoted(s string) string {
@@ -336,7 +342,7 @@ func extractJSONField(raw string, keys ...string) string {
 	}
 	var obj map[string]any
 	if err := json.NewDecoder(strings.NewReader(trimmed)).Decode(&obj); err != nil {
-		return ""
+		return strings.TrimSpace(extractPartialJSONString(trimmed, keys...))
 	}
 	for _, k := range keys {
 		if v, ok := obj[k]; ok {
@@ -359,23 +365,420 @@ func extractJSONField(raw string, keys ...string) string {
 	return ""
 }
 
-func extractChangedFileNames(diffText string) []string {
-	var files []string
-	seen := make(map[string]struct{}, 4)
-	for _, block := range strings.Split(diffText, "\n\n") {
-		line := strings.TrimSpace(block)
-		if idx := strings.IndexByte(line, '\n'); idx >= 0 {
-			line = strings.TrimSpace(line[:idx])
-		}
-		if line == "" || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, "@@") {
+// extractPartialJSONString extracts a string property from incomplete streaming
+// JSON (such as Anthropic `input_json_delta` chunks before the closing `}`).
+func extractPartialJSONString(raw string, keys ...string) string {
+	lowerRaw := strings.ToLower(raw)
+	for _, key := range keys {
+		needle := `"` + strings.ToLower(key) + `"`
+		idx := strings.Index(lowerRaw, needle)
+		if idx < 0 {
 			continue
 		}
-		if _, dup := seen[line]; !dup {
-			seen[line] = struct{}{}
-			files = append(files, line)
+		rest := raw[idx+len(needle):]
+		colon := strings.IndexByte(rest, ':')
+		if colon < 0 {
+			continue
+		}
+		rest = strings.TrimLeft(rest[colon+1:], " \t\r\n")
+		if !strings.HasPrefix(rest, `"`) {
+			continue
+		}
+		var out strings.Builder
+		escaped := false
+		for i := 1; i < len(rest); i++ {
+			ch := rest[i]
+			if escaped {
+				switch ch {
+				case 'n':
+					out.WriteByte('\n')
+				case 'r':
+					out.WriteByte('\r')
+				case 't':
+					out.WriteByte('\t')
+				case '"', '\\', '/':
+					out.WriteByte(ch)
+				default:
+					out.WriteByte(ch)
+				}
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				break
+			}
+			out.WriteByte(ch)
+		}
+		if out.Len() > 0 {
+			return out.String()
+		}
+	}
+	return ""
+}
+
+func extractChangedFileNames(diffText string) []string {
+	stats, _, _ := parseUnifiedDiffEditStats(diffText)
+	if len(stats) == 0 {
+		return nil
+	}
+	files := make([]string, 0, len(stats))
+	for _, st := range stats {
+		if st.Path != "" {
+			files = append(files, st.Path)
 		}
 	}
 	return files
+}
+
+func normalizeEditFileKey(raw string) string {
+	s := strings.TrimSpace(strings.Trim(raw, `"'`))
+	s = strings.ReplaceAll(s, `\`, `/`)
+	return s
+}
+
+// parseUnifiedDiffEditStats parses Codex `File changes` blocks (path header + unified diff)
+// as well as standard git unified diffs into per-file +added/-removed line counts.
+func parseUnifiedDiffEditStats(diffText string) ([]fileEditStat, int, int) {
+	if strings.TrimSpace(diffText) == "" {
+		return nil, 0, 0
+	}
+	var files []fileEditStat
+	indexByPath := make(map[string]int, 4)
+	curIdx := -1
+	totalAdded, totalRemoved := 0, 0
+	prevBlank := true
+
+	ensureFile := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		key := normalizeEditFileKey(p)
+		if idx, ok := indexByPath[key]; ok {
+			curIdx = idx
+			return
+		}
+		indexByPath[key] = len(files)
+		curIdx = len(files)
+		files = append(files, fileEditStat{Path: p})
+	}
+
+	for _, rawLine := range strings.Split(diffText, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			prevBlank = true
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "diff --git "),
+			strings.HasPrefix(line, "index "),
+			strings.HasPrefix(line, "new file mode"),
+			strings.HasPrefix(line, "deleted file mode"),
+			strings.HasPrefix(line, "old mode"),
+			strings.HasPrefix(line, "new mode"),
+			strings.HasPrefix(line, "rename from "),
+			strings.HasPrefix(line, "rename to "),
+			strings.HasPrefix(line, "similarity index "),
+			strings.HasPrefix(line, "Binary files "),
+			strings.HasPrefix(line, "--- "),
+			strings.HasPrefix(line, "@@"),
+			strings.HasPrefix(line, `\ No newline`):
+			prevBlank = false
+			continue
+		case strings.HasPrefix(line, "+++ "):
+			if curIdx < 0 {
+				p := strings.TrimSpace(line[4:])
+				p = strings.TrimPrefix(p, "b/")
+				if p != "" && p != "/dev/null" {
+					ensureFile(p)
+				}
+			}
+			prevBlank = false
+			continue
+		case strings.HasPrefix(line, "+"):
+			totalAdded++
+			if curIdx >= 0 {
+				files[curIdx].Added++
+			}
+			prevBlank = false
+			continue
+		case strings.HasPrefix(line, "-"):
+			totalRemoved++
+			if curIdx >= 0 {
+				files[curIdx].Removed++
+			}
+			prevBlank = false
+			continue
+		case strings.HasPrefix(line, " "):
+			prevBlank = false
+			continue
+		}
+		if prevBlank || curIdx < 0 {
+			ensureFile(trimmed)
+		}
+		prevBlank = false
+	}
+	return files, totalAdded, totalRemoved
+}
+
+func splitDiffLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	norm = strings.TrimSuffix(norm, "\n")
+	if norm == "" {
+		return []string{""}
+	}
+	return strings.Split(norm, "\n")
+}
+
+func countTextLines(s string) int {
+	return len(splitDiffLines(s))
+}
+
+// diffBlockLines estimates minimal added/removed lines between oldStr and newStr by
+// stripping common prefix/suffix lines and running LCS on bounded hunks so context
+// lines around a 1-line edit do not inflate the line count.
+func diffBlockLines(oldStr, newStr string) (added, removed int) {
+	a := splitDiffLines(oldStr)
+	b := splitDiffLines(newStr)
+	if len(a) == 0 {
+		return len(b), 0
+	}
+	if len(b) == 0 {
+		return 0, len(a)
+	}
+	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+		a = a[1:]
+		b = b[1:]
+	}
+	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
+		a = a[:len(a)-1]
+		b = b[:len(b)-1]
+	}
+	if len(a) == 0 {
+		return len(b), 0
+	}
+	if len(b) == 0 {
+		return 0, len(a)
+	}
+	if len(a)*len(b) <= 40_000 {
+		prev := make([]int, len(b)+1)
+		curr := make([]int, len(b)+1)
+		for i := 1; i <= len(a); i++ {
+			clear(curr)
+			for j := 1; j <= len(b); j++ {
+				if a[i-1] == b[j-1] {
+					curr[j] = prev[j-1] + 1
+				} else if prev[j] >= curr[j-1] {
+					curr[j] = prev[j]
+				} else {
+					curr[j] = curr[j-1]
+				}
+			}
+			prev, curr = curr, prev
+		}
+		lcs := prev[len(b)]
+		return len(b) - lcs, len(a) - lcs
+	}
+	// Multiset fallback for very large edits.
+	counts := make(map[string]int, len(a))
+	for _, line := range a {
+		counts[line]++
+	}
+	common := 0
+	for _, line := range b {
+		if counts[line] > 0 {
+			counts[line]--
+			common++
+		}
+	}
+	return len(b) - common, len(a) - common
+}
+
+func jsonRawStringField(obj map[string]any, keys ...string) (string, bool) {
+	if len(obj) == 0 {
+		return "", false
+	}
+	for _, k := range keys {
+		if v, ok := obj[k]; ok {
+			if s, ok := v.(string); ok {
+				return s, true
+			}
+		}
+	}
+	for k, v := range obj {
+		lk := strings.ToLower(k)
+		for _, want := range keys {
+			if lk == strings.ToLower(want) {
+				if s, ok := v.(string); ok {
+					return s, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// extractJSONEditStats computes file path and +added/-removed line counts for
+// Claude (`Edit`, `Write`, `MultiEdit`) and AGY (`edit_file`, `write_file`,
+// `replace_file_content`, `multi_replace_file_content`) JSON payloads, including
+// partial streaming JSON chunks (`input_json_delta`).
+func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
+	obj, trailing := splitLeadingJSONObject(raw)
+	if obj == nil {
+		trimmed := strings.TrimSpace(raw)
+		if !strings.HasPrefix(trimmed, "{") {
+			return nil, 0, 0, false
+		}
+		// Partial streaming JSON fallback (e.g. Claude `input_json_delta` mid-edit).
+		fp := strings.TrimSpace(extractPartialJSONString(trimmed, "file_path", "filePath", "path", "targetFile", "target_file"))
+		oldStr := extractPartialJSONString(trimmed, "old_string", "oldString", "Target", "TargetContent")
+		newStr := extractPartialJSONString(trimmed, "new_string", "newString", "Replacement", "ReplacementContent")
+		added, removed := 0, 0
+		if oldStr != "" || newStr != "" {
+			added, removed = diffBlockLines(oldStr, newStr)
+		} else if content := extractPartialJSONString(trimmed, "content", "Content", "CodeContent"); content != "" {
+			added = countTextLines(content)
+		}
+		var files []fileEditStat
+		if fp != "" {
+			files = []fileEditStat{{Path: fp, Added: added, Removed: removed}}
+		}
+		return files, added, removed, false
+	}
+	fp := jsonStringField(obj, "file_path", "filePath", "path", "targetFile", "target_file")
+	added, removed := 0, 0
+
+	if edits, ok := obj["edits"].([]any); ok && len(edits) > 0 {
+		for _, item := range edits {
+			if m, ok := item.(map[string]any); ok {
+				oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "target")
+				newStr, _ := jsonRawStringField(m, "new_string", "newString", "replacement")
+				a, r := diffBlockLines(oldStr, newStr)
+				added += a
+				removed += r
+			}
+		}
+	} else if chunks, ok := obj["ReplacementChunks"].([]any); ok && len(chunks) > 0 {
+		for _, item := range chunks {
+			if m, ok := item.(map[string]any); ok {
+				oldStr, _ := jsonRawStringField(m, "TargetContent", "targetContent", "target")
+				newStr, _ := jsonRawStringField(m, "ReplacementContent", "replacementContent", "replacement")
+				a, r := diffBlockLines(oldStr, newStr)
+				added += a
+				removed += r
+			}
+		}
+	} else {
+		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "Target", "TargetContent", "targetContent")
+		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "Replacement", "ReplacementContent", "replacementContent")
+		if hasOld || hasNew {
+			added, removed = diffBlockLines(oldStr, newStr)
+		} else if content, hasContent := jsonRawStringField(obj, "content", "Content", "CodeContent", "codeContent"); hasContent {
+			added = countTextLines(content)
+		}
+	}
+
+	isDiff := strings.Contains(trailing, "\n+") || strings.Contains(trailing, "\n-")
+	if added == 0 && removed == 0 && trailing != "" && isDiff {
+		tFiles, ta, tr := parseUnifiedDiffEditStats(trailing)
+		if ta > 0 || tr > 0 {
+			if len(tFiles) > 0 && fp == "" {
+				return tFiles, ta, tr, true
+			}
+			added, removed = ta, tr
+		}
+	}
+
+	var files []fileEditStat
+	if fp != "" {
+		files = []fileEditStat{{Path: fp, Added: added, Removed: removed}}
+	}
+	return files, added, removed, isDiff
+}
+
+func (s *desktop) cachedEditStatsFor(e domain.Entry, isFileChanges bool) cachedEditStats {
+	if e.ID != "" && s.editStatsCache != nil {
+		if prev, ok := s.editStatsCache[e.ID]; ok && prev.raw == e.Text {
+			return prev
+		}
+	}
+	var res cachedEditStats
+	res.raw = e.Text
+	trimmed := strings.TrimSpace(e.Text)
+	if isFileChanges || !strings.HasPrefix(trimmed, "{") {
+		files, added, removed := parseUnifiedDiffEditStats(e.Text)
+		res.files = files
+		res.added = added
+		res.removed = removed
+		res.isDiff = isFileChanges || added > 0 || removed > 0 || strings.Contains(e.Text, "\n+") || strings.Contains(e.Text, "\n-")
+	}
+	if len(res.files) == 0 && res.added == 0 && res.removed == 0 && strings.HasPrefix(trimmed, "{") {
+		files, added, removed, isDiff := extractJSONEditStats(e.Text)
+		res.files = files
+		res.added = added
+		res.removed = removed
+		res.isDiff = isDiff
+	}
+	if e.ID != "" {
+		if s.editStatsCache == nil {
+			s.editStatsCache = make(map[string]cachedEditStats, 32)
+		}
+		s.editStatsCache[e.ID] = res
+	}
+	return res
+}
+
+func extractLineRangeFromJSON(raw string) string {
+	obj, _ := splitLeadingJSONObject(raw)
+	if obj == nil {
+		return ""
+	}
+	numField := func(keys ...string) (int, bool) {
+		for _, k := range keys {
+			if v, ok := obj[k]; ok {
+				if f, ok := v.(float64); ok && f > 0 {
+					return int(f), true
+				}
+			}
+		}
+		return 0, false
+	}
+	if start, ok := numField("StartLine", "start_line", "startLine"); ok {
+		if end, ok2 := numField("EndLine", "end_line", "endLine"); ok2 && end >= start {
+			return fmt.Sprintf("L%d–%d", start, end)
+		}
+		return fmt.Sprintf("L%d+", start)
+	}
+	if off, ok := numField("offset", "Offset"); ok {
+		if lim, ok2 := numField("limit", "Limit"); ok2 && lim > 0 {
+			return fmt.Sprintf("L%d–%d", off, off+lim-1)
+		}
+		return fmt.Sprintf("L%d+", off)
+	}
+	return ""
+}
+
+func formatMCPObjectTitle(title string) (string, bool) {
+	t := strings.TrimSpace(title)
+	if strings.Contains(t, " / ") {
+		return t, true
+	}
+	low := strings.ToLower(t)
+	if rest, ok := strings.CutPrefix(low, "mcp_"); ok {
+		if idx := strings.IndexByte(rest, '_'); idx > 0 && idx+1 < len(rest) {
+			return rest[:idx] + " / " + rest[idx+1:], true
+		}
+		return rest, true
+	}
+	return "", false
 }
 
 func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *int) parsedTool {
@@ -393,13 +796,33 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		}
 		return fmt.Sprintf("%s (+%d cmds)", label, cmdLines-1)
 	}
+	attachMultiSub := func(p *parsedTool) {
+		if cmdLines < 2 {
+			return
+		}
+		note := fmt.Sprintf("+%d cmds", cmdLines-1)
+		if zh {
+			note = fmt.Sprintf("等 %d 条命令", cmdLines)
+		}
+		if p.ObjectSub != "" {
+			p.ObjectSub += " · " + note
+		} else {
+			p.ObjectSub = note
+		}
+	}
 
 	pt := parsedTool{
-		Category:   toolCatCommand,
-		Icon:       lucide.Terminal(),
-		RawCommand: unwrapped,
-		IsRunning:  running,
-		ExitCode:   exitCode,
+		Category:    toolCatCommand,
+		Icon:        lucide.SquareTerminal(),
+		RawCommand:  unwrapped,
+		IsRunning:   running,
+		ExitCode:    exitCode,
+		VerbRunning: "正在运行",
+		VerbDone:    "运行",
+	}
+	if !zh {
+		pt.VerbRunning = "Running"
+		pt.VerbDone = "Ran"
 	}
 	if len(tokens) == 0 {
 		if running {
@@ -410,7 +833,8 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		return pt
 	}
 
-	tool := strings.ToLower(path.Base(tokens[0]))
+	rawTool := strings.ToLower(path.Base(strings.ReplaceAll(tokens[0], `\`, `/`)))
+	tool := strings.TrimSuffix(rawTool, ".exe")
 	args := tokens[1:]
 
 	// Pick non-flag positional arguments (skipping option values for common short flags)
@@ -433,38 +857,162 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		return out
 	}
 
+	// PowerShell named parameter extractor (case-insensitive, e.g. -Path foo or positional)
+	psParam := func(names ...string) string {
+		for i := 0; i < len(args); i++ {
+			low := strings.ToLower(args[i])
+			for _, name := range names {
+				if low == "-"+name && i+1 < len(args) {
+					return strings.Trim(args[i+1], `"'`)
+				}
+			}
+		}
+		return ""
+	}
+	psPositional := func() string {
+		skipNext := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			low := strings.ToLower(a)
+			if strings.HasPrefix(low, "-") {
+				switch low {
+				case "-path", "-literalpath", "-encoding", "-totalcount", "-head", "-tail",
+					"-pattern", "-filter", "-depth", "-include", "-exclude", "-erroraction",
+					"-ea", "-delimiter", "-readcount":
+					skipNext = true
+				}
+				continue
+			}
+			return strings.Trim(a, `"'`)
+		}
+		return ""
+	}
+
+	// Detect PowerShell line range flags in full command string.
+	detectPSRange := func(full string) string {
+		if m := psSkipFirstRe.FindStringSubmatch(full); len(m) == 3 {
+			skip, _ := strconv.Atoi(m[1])
+			first, _ := strconv.Atoi(m[2])
+			if first > 0 {
+				return fmt.Sprintf("L%d–%d", skip+1, skip+first)
+			}
+		}
+		if m := psTotalCountRe.FindStringSubmatch(full); len(m) == 2 {
+			total, _ := strconv.Atoi(m[1])
+			if total > 0 {
+				return fmt.Sprintf("L1–%d", total)
+			}
+		}
+		return ""
+	}
+
+	// Check chained commands: if multiple top-level segments exist and any mutates state,
+	// avoid treating the entire chain as a read-only ExploreGroup step.
+	allSegmentsReadOnly := func() bool {
+		segs := splitTopLevelShellSegments(unwrapped)
+		if len(segs) <= 1 {
+			return true
+		}
+		for _, sg := range segs {
+			toks := tokenizeShellWords(firstShellSegment(sg))
+			if len(toks) == 0 {
+				continue
+			}
+			t0 := strings.TrimSuffix(strings.ToLower(path.Base(strings.ReplaceAll(toks[0], `\`, `/`))), ".exe")
+			switch t0 {
+			case "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type",
+				"rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr", "select-string", "sls",
+				"ls", "tree", "dir", "find", "fd", "get-childitem", "gci", "pwd", "wc", "stat",
+				"test-path", "where", "which", "get-command", "gcm":
+				continue
+			case "sed":
+				for _, a := range toks[1:] {
+					if a == "-i" || strings.HasPrefix(a, "-i") {
+						return false
+					}
+				}
+				continue
+			case "git":
+				sub := ""
+				if len(toks) > 1 {
+					sub = toks[1]
+				}
+				if !isReadOnlyGitSubcommand(sub) {
+					return false
+				}
+				continue
+			default:
+				return false
+			}
+		}
+		return true
+	}
+
 	switch tool {
-	case "cat", "nl", "head", "tail", "less", "more", "bat":
+	case "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type":
 		pt.Category = toolCatRead
 		pt.Icon = lucide.FileText()
-		pos := positionals("nbcw")
-		target := ""
-		if len(pos) > 0 {
-			pt.FileKey = pos[len(pos)-1]
-			target = shortBasePath(pt.FileKey)
+		pt.IsExplore = allSegmentsReadOnly()
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Reading", "Read"
 		}
+		if tool == "get-content" || tool == "gc" || tool == "type" {
+			fp := psParam("path", "literalpath")
+			if fp == "" {
+				fp = psPositional()
+			}
+			pt.FileKey = fp
+			pt.ObjectSub = detectPSRange(unwrapped)
+		} else {
+			pos := positionals("nbcw")
+			if len(pos) > 0 {
+				pt.FileKey = pos[len(pos)-1]
+			}
+			for i := 0; i < len(args); i++ {
+				if args[i] == "-n" && i+1 < len(args) {
+					if n, err := strconv.Atoi(strings.TrimPrefix(args[i+1], "+")); err == nil && n > 0 {
+						if tool == "head" {
+							pt.ObjectSub = fmt.Sprintf("L1–%d", n)
+						} else if tool == "tail" {
+							pt.ObjectSub = fmt.Sprintf("末尾 %d 行", n)
+							if !zh {
+								pt.ObjectSub = fmt.Sprintf("last %d", n)
+							}
+						}
+					}
+				}
+			}
+		}
+		target := shortBasePath(pt.FileKey)
+		pt.Object = target
 		if target == "" {
 			if zh {
+				pt.Object = "文件"
 				if running {
 					pt.Label = "正在读取文件"
 				} else {
 					pt.Label = "读取文件"
 				}
-			} else if running {
-				pt.Label = "Reading file"
 			} else {
-				pt.Label = "Read file"
+				pt.Object = "file"
+				if running {
+					pt.Label = "Reading file"
+				} else {
+					pt.Label = "Read file"
+				}
 			}
-		} else if zh {
-			if running {
-				pt.Label = "正在读取 " + target
-			} else {
-				pt.Label = "读取 " + target
-			}
-		} else if running {
-			pt.Label = "Reading " + target
 		} else {
-			pt.Label = "Read " + target
+			if running {
+				pt.Label = pt.VerbRunning + " " + target
+			} else {
+				pt.Label = pt.VerbDone + " " + target
+			}
 		}
 		return pt
 
@@ -481,31 +1029,33 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		fileArg := ""
 		if len(pos) >= 2 {
 			fileArg = pos[len(pos)-1]
+			if m := sedRangeRe.FindStringSubmatch(strings.Trim(pos[0], `"'`)); len(m) == 3 {
+				pt.ObjectSub = fmt.Sprintf("L%s–%s", m[1], m[2])
+			}
 		} else if len(pos) == 1 && (strings.Contains(pos[0], "/") || strings.Contains(pos[0], ".")) {
 			fileArg = pos[0]
 		}
 		if !isInPlace && fileArg != "" {
 			pt.Category = toolCatRead
 			pt.Icon = lucide.FileText()
+			pt.IsExplore = allSegmentsReadOnly()
 			pt.FileKey = fileArg
 			target := shortBasePath(fileArg)
+			pt.Object = target
 			if zh {
-				if running {
-					pt.Label = "正在读取 " + target
-				} else {
-					pt.Label = "读取 " + target
-				}
-			} else if running {
-				pt.Label = "Reading " + target
+				pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
 			} else {
-				pt.Label = "Read " + target
+				pt.VerbRunning, pt.VerbDone = "Reading", "Read"
+			}
+			if running {
+				pt.Label = pt.VerbRunning + " " + target
+			} else {
+				pt.Label = pt.VerbDone + " " + target
 			}
 			return pt
 		}
 
-	case "rg", "grep", "egrep", "fgrep", "ag", "ack":
-		pt.Category = toolCatSearch
-		pt.Icon = lucide.Search()
+	case "rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr", "select-string", "sls":
 		isFilesMode := false
 		for _, a := range args {
 			if a == "--files" || a == "-l" || a == "--files-with-matches" {
@@ -513,36 +1063,66 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 				break
 			}
 		}
-		pos := positionals("gtemABCGf")
 		if isFilesMode && tool == "rg" {
+			pt.Category = toolCatList
+			pt.Icon = lucide.FolderTree()
+			pt.IsExplore = allSegmentsReadOnly()
+			pos := positionals("gtemABCGf")
 			scope := ""
 			if len(pos) > 0 {
 				scope = compactPathTail(pos[0])
 			}
+			if scope == "" {
+				scope = "."
+			}
+			pt.Object = scope
 			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在列目录", "列目录"
 				if running {
 					pt.Label = strings.TrimSpace("正在查找文件 " + scope)
 				} else {
 					pt.Label = strings.TrimSpace("查找文件 " + scope)
 				}
-			} else if running {
-				pt.Label = strings.TrimSpace("Listing files " + scope)
 			} else {
-				pt.Label = strings.TrimSpace("Listed files " + scope)
+				pt.VerbRunning, pt.VerbDone = "Listing", "Listed"
+				if running {
+					pt.Label = strings.TrimSpace("Listing files " + scope)
+				} else {
+					pt.Label = strings.TrimSpace("Listed files " + scope)
+				}
 			}
 			return pt
 		}
-		pattern, scope := "", ""
-		if len(pos) > 0 {
-			pattern = cleanSearchPattern(pos[0])
-		}
-		if len(pos) > 1 {
-			scope = compactPathTail(pos[len(pos)-1])
-		}
+		pt.Category = toolCatSearch
+		pt.Icon = lucide.Search()
+		pt.IsExplore = allSegmentsReadOnly()
 		if zh {
-			verb := "搜索"
+			pt.VerbRunning, pt.VerbDone = "正在搜索", "搜索"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Searching", "Searched"
+		}
+		pattern, scope := "", ""
+		if tool == "select-string" || tool == "sls" {
+			pattern = cleanSearchPattern(psParam("pattern"))
+			scope = compactPathTail(psParam("path"))
+			if pattern == "" {
+				pattern = cleanSearchPattern(psPositional())
+			}
+		} else {
+			pos := positionals("gtemABCGf")
+			if len(pos) > 0 {
+				pattern = cleanSearchPattern(pos[0])
+			}
+			if len(pos) > 1 {
+				scope = compactPathTail(pos[len(pos)-1])
+			}
+		}
+		pt.Object = pattern
+		pt.ObjectSub = scope
+		if zh {
+			verb := pt.VerbDone
 			if running {
-				verb = "正在搜索"
+				verb = pt.VerbRunning
 			}
 			switch {
 			case pattern != "" && scope != "":
@@ -553,9 +1133,9 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 				pt.Label = verb + "代码"
 			}
 		} else {
-			verb := "Searched"
+			verb := pt.VerbDone
 			if running {
-				verb = "Searching"
+				verb = pt.VerbRunning
 			}
 			switch {
 			case pattern != "" && scope != "":
@@ -567,68 +1147,86 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 			}
 		}
 		pt.Label = withMultiSuffix(pt.Label)
+		attachMultiSub(&pt)
 		return pt
 
-	case "ls", "tree", "dir":
-		pt.Category = toolCatSearch
-		pt.Icon = lucide.Folder()
-		pos := positionals("")
-		scope := ""
-		if len(pos) > 0 {
-			scope = compactPathTail(pos[len(pos)-1])
-		}
+	case "ls", "tree", "dir", "find", "fd", "get-childitem", "gci":
+		pt.Category = toolCatList
+		pt.Icon = lucide.FolderTree()
+		pt.IsExplore = allSegmentsReadOnly()
 		if zh {
-			verb := "列出目录"
-			if running {
-				verb = "正在列出目录"
-			}
-			pt.Label = strings.TrimSpace(verb + " " + scope)
+			pt.VerbRunning, pt.VerbDone = "正在列目录", "列目录"
 		} else {
-			verb := "Listed"
-			if running {
-				verb = "Listing"
-			}
+			pt.VerbRunning, pt.VerbDone = "Listing", "Listed"
+		}
+		scope := ""
+		if tool == "get-childitem" || tool == "gci" {
+			scope = compactPathTail(psParam("path", "literalpath"))
 			if scope == "" {
-				scope = "directory"
+				scope = compactPathTail(psPositional())
 			}
-			pt.Label = verb + " " + scope
-		}
-		return pt
-
-	case "find", "fd":
-		pt.Category = toolCatSearch
-		pt.Icon = lucide.Search()
-		pos := positionals("")
-		scope := ""
-		if len(pos) > 0 {
-			scope = compactPathTail(pos[0])
-		}
-		if zh {
-			verb := "查找文件"
-			if running {
-				verb = "正在查找文件"
-			}
-			pt.Label = strings.TrimSpace(verb + " " + scope)
 		} else {
-			verb := "Found files"
-			if running {
-				verb = "Finding files"
+			pos := positionals("")
+			if len(pos) > 0 {
+				if tool == "find" || tool == "fd" {
+					scope = compactPathTail(pos[0])
+				} else {
+					scope = compactPathTail(pos[len(pos)-1])
+				}
 			}
-			if scope != "" {
-				pt.Label = verb + " in " + scope
+		}
+		if scope == "" {
+			scope = "."
+		}
+		pt.Object = scope
+		if zh {
+			if running {
+				pt.Label = strings.TrimSpace("正在列出目录 " + scope)
 			} else {
-				pt.Label = verb
+				pt.Label = strings.TrimSpace("列出目录 " + scope)
+			}
+		} else {
+			if running {
+				pt.Label = "Listing " + scope
+			} else {
+				pt.Label = "Listed " + scope
 			}
 		}
 		return pt
 
 	case "git":
-		pt.Category = toolCatCommand
+		pt.Category = toolCatGit
 		pt.Icon = lucide.GitBranch()
 		sub := ""
 		if len(args) > 0 {
 			sub = args[0]
 		}
+		// Handle `git -C <dir> <subcmd>`
+		if sub == "-C" && len(args) >= 3 {
+			sub = args[2]
+		}
+		ro := isReadOnlyGitSubcommand(sub)
+		pt.IsExplore = ro && allSegmentsReadOnly()
+		pt.VerbRunning = "正在查 git"
+		pt.VerbDone = "git"
+		if !zh {
+			pt.VerbRunning = "Checking git"
+			pt.VerbDone = "git"
+		}
+		if !ro {
+			if zh {
+				pt.VerbRunning = "正在运行"
+				pt.VerbDone = "git"
+			} else {
+				pt.VerbRunning = "Running"
+				pt.VerbDone = "git"
+			}
+		}
+		restObj := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(seg), tokens[0]))
+		if restObj == "" {
+			restObj = sub
+		}
+		pt.Object = cleanInlineCommandPreview(restObj, 48)
 		if zh {
 			switch sub {
 			case "status":
@@ -652,11 +1250,146 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 			pt.Label = verb + " " + cleanInlineCommandPreview(seg, 46)
 		}
 		pt.Label = withMultiSuffix(pt.Label)
+		attachMultiSub(&pt)
 		return pt
 
-	case "python", "python3", "node", "bun", "deno", "ruby", "perl":
-		pt.Category = toolCatCommand
-		pt.Icon = lucide.Terminal()
+	case "go":
+		sub := ""
+		if len(args) > 0 {
+			sub = strings.ToLower(args[0])
+		}
+		rest := strings.TrimSpace(strings.Join(args[min(1, len(args)):], " "))
+		switch sub {
+		case "test":
+			pt.Category = toolCatTest
+			pt.Icon = lucide.FlaskConical()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+			}
+			pt.Object = cleanInlineCommandPreview("go test "+rest, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		case "build", "vet", "install":
+			pt.Category = toolCatBuild
+			pt.Icon = lucide.Hammer()
+			pt.IsVerify = true
+			if sub == "vet" {
+				if zh {
+					pt.VerbRunning, pt.VerbDone = "正在检查", "检查"
+				} else {
+					pt.VerbRunning, pt.VerbDone = "Checking", "Checked"
+				}
+			} else if zh {
+				pt.VerbRunning, pt.VerbDone = "正在编译", "编译"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Building", "Built"
+			}
+			pt.Object = cleanInlineCommandPreview("go "+sub+" "+rest, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
+
+	case "gofmt", "tsc", "eslint", "clippy", "golangci-lint", "cmake", "make":
+		pt.Category = toolCatBuild
+		pt.Icon = lucide.Hammer()
+		pt.IsVerify = true
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在检查", "检查"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Checking", "Checked"
+		}
+		if tool == "cmake" || tool == "make" {
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在编译", "编译"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Building", "Built"
+			}
+		}
+		pt.Object = cleanInlineCommandPreview(seg, 54)
+		pt.Label = pt.VerbDone + " " + pt.Object
+		if running {
+			pt.Label = pt.VerbRunning + " " + pt.Object
+		}
+		return pt
+
+	case "pytest", "vitest", "jest":
+		pt.Category = toolCatTest
+		pt.Icon = lucide.FlaskConical()
+		pt.IsVerify = true
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+		}
+		pt.Object = cleanInlineCommandPreview(seg, 54)
+		pt.Label = pt.VerbDone + " " + pt.Object
+		if running {
+			pt.Label = pt.VerbRunning + " " + pt.Object
+		}
+		return pt
+
+	case "cargo", "npm", "pnpm", "yarn", "dotnet", "mvn", "gradle":
+		joined := strings.ToLower(strings.Join(args, " "))
+		if strings.HasPrefix(joined, "test") || strings.Contains(joined, " run test") {
+			pt.Category = toolCatTest
+			pt.Icon = lucide.FlaskConical()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+			}
+			pt.Object = cleanInlineCommandPreview(seg, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
+		if strings.HasPrefix(joined, "build") || strings.HasPrefix(joined, "check") || strings.HasPrefix(joined, "clippy") || strings.Contains(joined, " run build") || strings.HasPrefix(joined, "compile") {
+			pt.Category = toolCatBuild
+			pt.Icon = lucide.Hammer()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在编译", "编译"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Building", "Built"
+			}
+			pt.Object = cleanInlineCommandPreview(seg, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
+
+	case "python", "python3", "py", "node", "bun", "deno", "ruby", "perl":
+		// Check `python -m pytest`
+		if strings.Contains(strings.ToLower(seg), "-m pytest") || strings.Contains(strings.ToLower(seg), "-m unittest") {
+			pt.Category = toolCatTest
+			pt.Icon = lucide.FlaskConical()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+			}
+			pt.Object = cleanInlineCommandPreview(seg, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
 		inline := false
 		for _, a := range args {
 			if a == "-e" || a == "-c" || a == "-" || strings.HasPrefix(a, "<<") {
@@ -665,6 +1398,47 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 			}
 		}
 		if inline || strings.Contains(unwrapped, "\n") {
+			pt.Category = toolCatScript
+			pt.Icon = lucide.WandSparkles()
+			chipName := tool
+			if chipName == "python3" || chipName == "py" {
+				chipName = "python"
+			}
+			pt.Chip = chipName
+			touched := extractScriptTouchedFiles(unwrapped)
+			pt.EditFiles = touched
+			isWriteScript := pyFileWriteRe.MatchString(unwrapped)
+			if isWriteScript && len(touched) > 0 {
+				if zh {
+					pt.VerbRunning, pt.VerbDone = "正在脚本修改", "脚本修改"
+					if len(touched) == 1 {
+						pt.Object = shortBasePath(touched[0].Path)
+					} else {
+						pt.Object = fmt.Sprintf("%d 个文件", len(touched))
+					}
+				} else {
+					pt.VerbRunning, pt.VerbDone = "Script editing", "Script edited"
+					if len(touched) == 1 {
+						pt.Object = shortBasePath(touched[0].Path)
+					} else {
+						pt.Object = fmt.Sprintf("%d files", len(touched))
+					}
+				}
+			} else if zh {
+				pt.VerbRunning, pt.VerbDone = "正在运行脚本", "运行脚本"
+				if len(touched) == 1 {
+					pt.Object = shortBasePath(touched[0].Path)
+				} else if len(touched) > 1 {
+					pt.Object = fmt.Sprintf("%d 个文件", len(touched))
+				}
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Running script", "Ran script"
+				if len(touched) == 1 {
+					pt.Object = shortBasePath(touched[0].Path)
+				} else if len(touched) > 1 {
+					pt.Object = fmt.Sprintf("%d files", len(touched))
+				}
+			}
 			if zh {
 				if running {
 					pt.Label = "正在运行 " + tool + " 脚本"
@@ -681,7 +1455,8 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 	}
 
 	// Default shell command
-	compact := cleanInlineCommandPreview(seg, 46)
+	compact := cleanInlineCommandPreview(seg, 52)
+	pt.Object = compact
 	if zh {
 		if running {
 			pt.Label = "正在运行 " + compact
@@ -694,6 +1469,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		pt.Label = "Ran " + compact
 	}
 	pt.Label = withMultiSuffix(pt.Label)
+	attachMultiSub(&pt)
 	return pt
 }
 
@@ -707,6 +1483,112 @@ func (s *desktop) runStateFor(runID string) domain.State {
 	return ""
 }
 
+func (s *desktop) enrichToolResult(e domain.Entry, pt *parsedTool, isErr bool, exitCode *int) {
+	zh := s.isZH()
+	rawOut := platform.RepairMojibake(e.Text)
+
+	if isErr {
+		if benign, reason := classifyBenignNonZero(pt.Category, pt.RawCommand, rawOut, exitCode, zh); benign {
+			pt.IsBenign = true
+			pt.IsRealError = false
+			pt.ResultText = reason
+		} else {
+			pt.IsRealError = true
+		}
+	}
+
+	if pt.Category == toolCatTest {
+		pt.TestInfo = parseTestOutputSummary(rawOut)
+		if !pt.IsRunning && !pt.IsInterrupted {
+			if pt.IsRealError {
+				if len(pt.TestInfo.Failed) > 0 {
+					if zh {
+						if pt.TestInfo.Pass > 0 {
+							pt.ResultText = fmt.Sprintf("%d 通过 · %d 失败", pt.TestInfo.Pass, len(pt.TestInfo.Failed))
+						} else {
+							pt.ResultText = fmt.Sprintf("%d 失败", len(pt.TestInfo.Failed))
+						}
+					} else {
+						pt.ResultText = fmt.Sprintf("%d failed", len(pt.TestInfo.Failed))
+					}
+				} else if pt.TestInfo.Fail > 0 {
+					if zh {
+						pt.ResultText = fmt.Sprintf("%d 失败", pt.TestInfo.Fail)
+					} else {
+						pt.ResultText = fmt.Sprintf("%d failed", pt.TestInfo.Fail)
+					}
+				}
+			} else if pt.TestInfo.Pass > 0 {
+				if zh {
+					pt.ResultText = fmt.Sprintf("%d 通过", pt.TestInfo.Pass)
+				} else {
+					pt.ResultText = fmt.Sprintf("%d passed", pt.TestInfo.Pass)
+				}
+			} else if zh {
+				pt.ResultText = "通过"
+			} else {
+				pt.ResultText = "passed"
+			}
+		}
+	} else if pt.Category == toolCatBuild && !pt.IsRunning && !pt.IsRealError && !pt.IsInterrupted {
+		if zh {
+			pt.ResultText = "通过"
+		} else {
+			pt.ResultText = "ok"
+		}
+	}
+
+	// Lightweight right-side factual summary for settled read/search/list/git steps
+	if !pt.IsRunning && !pt.IsRealError && !pt.IsBenign && !pt.IsInterrupted && pt.ResultText == "" {
+		totalLines := e.OutputLines
+		if totalLines == 0 && strings.TrimSpace(rawOut) != "" {
+			totalLines = countTextLines(rawOut)
+		}
+		switch pt.Category {
+		case toolCatRead:
+			if totalLines > 0 {
+				if zh {
+					pt.ResultText = fmt.Sprintf("%d 行", totalLines)
+				} else {
+					pt.ResultText = fmt.Sprintf("%d lines", totalLines)
+				}
+			}
+		case toolCatSearch:
+			if totalLines == 0 {
+				if zh {
+					pt.ResultText = "无匹配"
+				} else {
+					pt.ResultText = "0 hits"
+				}
+			} else if zh {
+				pt.ResultText = fmt.Sprintf("%d 处命中", totalLines)
+			} else {
+				pt.ResultText = fmt.Sprintf("%d hits", totalLines)
+			}
+		case toolCatList:
+			if totalLines > 0 {
+				if zh {
+					pt.ResultText = fmt.Sprintf("%d 项", totalLines)
+				} else {
+					pt.ResultText = fmt.Sprintf("%d items", totalLines)
+				}
+			}
+		case toolCatGit:
+			if totalLines == 0 && strings.Contains(strings.ToLower(pt.Object), "status") {
+				if zh {
+					pt.ResultText = "工作区干净"
+				} else {
+					pt.ResultText = "clean"
+				}
+			}
+		}
+	}
+
+	if pt.IsRealError {
+		pt.ErrorTitle, pt.ErrorKeyLines = extractErrorDetails(*pt, rawOut, zh)
+	}
+}
+
 func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 	title := strings.TrimSpace(e.Title)
 	lowerStatus := strings.ToLower(strings.TrimSpace(e.Status))
@@ -715,8 +1597,11 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 	runLive := runState == domain.Dispatching || runState == domain.Running || runState == domain.Cancelling
 	running := runLive && rawInFlight
 	interrupted := lowerStatus == "interrupted" || (!runLive && rawInFlight && runState != domain.Completed)
-	exitCode := parseExitCode(lowerStatus)
-	isErr := strings.HasPrefix(lowerStatus, "failed") || strings.HasPrefix(lowerStatus, "declined")
+	exitCode := e.ExitCode
+	if exitCode == nil {
+		exitCode = parseExitCode(lowerStatus)
+	}
+	isErr := strings.HasPrefix(lowerStatus, "failed") || strings.HasPrefix(lowerStatus, "declined") || strings.HasPrefix(lowerStatus, "error")
 	zh := s.isZH()
 
 	// 0. Subagent / multi-agent delegation calls (Codex collab, Claude Agent/Task, AGY invoke_subagent/swarm, MCP delegate_task)
@@ -731,64 +1616,79 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 		case subActionManage:
 			ic = lucide.GitFork()
 		}
+		verbRun, verbDone := "正在委派", "委派"
+		if !zh {
+			verbRun, verbDone = "Delegating", "Delegated"
+		}
 		return parsedTool{
 			Category:      toolCatSubagent,
 			Icon:          ic,
 			Label:         info.Role,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        info.Role,
 			IsRunning:     info.IsRunning,
 			IsInterrupted: info.IsInterrupted,
 			IsRealError:   info.IsError,
+			Duration:      entryDuration(e, time.Now(), info.IsRunning),
 		}
 	}
 
 	// 1. Codex Shell commands (`Shell · ...`)
 	if rawCmd, ok := strings.CutPrefix(title, "Shell · "); ok {
 		pt := s.classifyShellCommand(rawCmd, running, exitCode)
-		// For grep/rg, exit code 1 means "no matches found", which is normal rather than an error.
-		if isErr && pt.Category == toolCatSearch && exitCode != nil && *exitCode == 1 {
-			isErr = false
-		}
-		pt.IsRealError = isErr
 		pt.IsInterrupted = interrupted
+		pt.Duration = entryDuration(e, time.Now(), running)
+		s.enrichToolResult(e, &pt, isErr, exitCode)
 		return pt
 	}
 
 	// 2. File changes (`File changes` / `Edit` / `Write` / `edit_file`)
 	lowerTitle := strings.ToLower(title)
 	if title == "File changes" || lowerTitle == "edit" || lowerTitle == "write" || lowerTitle == "multiedit" ||
-		lowerTitle == "edit_file" || lowerTitle == "write_file" || lowerTitle == "replace_file_content" || lowerTitle == "multi_replace_file_content" {
-		var files []string
-		if title == "File changes" || !strings.HasPrefix(strings.TrimSpace(e.Text), "{") {
-			files = extractChangedFileNames(e.Text)
-		}
-		if fp := extractJSONField(e.Text, "file_path", "filePath", "path", "targetFile", "target_file"); fp != "" && len(files) == 0 {
-			files = []string{fp}
+		lowerTitle == "edit_file" || lowerTitle == "write_file" || lowerTitle == "write_to_file" ||
+		lowerTitle == "replace_file_content" || lowerTitle == "multi_replace_file_content" {
+		stats := s.cachedEditStatsFor(e, title == "File changes")
+		files := stats.files
+		verbRun, verbDone := "正在编辑", "编辑"
+		if !zh {
+			verbRun, verbDone = "Editing", "Edited"
 		}
 		pt := parsedTool{
 			Category:      toolCatEdit,
-			Icon:          lucide.Pencil(),
-			IsDiff:        title == "File changes" || strings.Contains(e.Text, "\n+") || strings.Contains(e.Text, "\n-"),
+			Icon:          lucide.FilePenLine(),
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			EditFiles:     files,
+			Added:         stats.added,
+			Removed:       stats.removed,
+			IsDiff:        stats.isDiff,
 			IsRunning:     running,
 			IsInterrupted: interrupted,
-			IsRealError:   isErr,
 			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
 		}
 		switch len(files) {
 		case 0:
 			if zh {
+				pt.Object = "文件"
 				if running {
 					pt.Label = "正在编辑文件"
 				} else {
 					pt.Label = "编辑文件"
 				}
-			} else if running {
-				pt.Label = "Editing file"
 			} else {
-				pt.Label = "Edited file"
+				pt.Object = "file"
+				if running {
+					pt.Label = "Editing file"
+				} else {
+					pt.Label = "Edited file"
+				}
 			}
 		case 1:
-			pt.FileKey = files[0]
-			name := shortBasePath(files[0])
+			pt.FileKey = files[0].Path
+			name := shortBasePath(files[0].Path)
+			pt.Object = name
 			if zh {
 				if running {
 					pt.Label = "正在编辑 " + name
@@ -801,13 +1701,24 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 				pt.Label = "Edited " + name
 			}
 		default:
-			pt.FileKey = files[0]
+			pt.FileKey = files[0].Path
 			if zh {
-				pt.Label = fmt.Sprintf("编辑 %s 等 %d 个文件", shortBasePath(files[0]), len(files))
+				pt.Object = fmt.Sprintf("%d 个文件", len(files))
+				if running {
+					pt.Label = fmt.Sprintf("正在编辑 %s 等 %d 个文件", shortBasePath(files[0].Path), len(files))
+				} else {
+					pt.Label = fmt.Sprintf("编辑 %s 等 %d 个文件", shortBasePath(files[0].Path), len(files))
+				}
 			} else {
-				pt.Label = fmt.Sprintf("Edited %d files", len(files))
+				pt.Object = fmt.Sprintf("%d files", len(files))
+				if running {
+					pt.Label = fmt.Sprintf("Editing %d files", len(files))
+				} else {
+					pt.Label = fmt.Sprintf("Edited %d files", len(files))
+				}
 			}
 		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
 		return pt
 	}
 
@@ -816,6 +1727,10 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 	case "read", "read_file", "view_file":
 		fp := extractJSONField(e.Text, "file_path", "filePath", "path", "absolutePath", "targetFile", "uri")
 		name := shortBasePath(fp)
+		verbRun, verbDone := "正在读取", "读取"
+		if !zh {
+			verbRun, verbDone = "Reading", "Read"
+		}
 		lbl := s.tr("Read file")
 		if name == "" && running {
 			if zh {
@@ -824,35 +1739,49 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 				lbl = "Reading file"
 			}
 		} else if name != "" {
-			if zh {
-				if running {
-					lbl = "正在读取 " + name
-				} else {
-					lbl = "读取 " + name
-				}
-			} else if running {
-				lbl = "Reading " + name
+			if running {
+				lbl = verbRun + " " + name
 			} else {
-				lbl = "Read " + name
+				lbl = verbDone + " " + name
 			}
 		}
-		return parsedTool{
+		pt := parsedTool{
 			Category:      toolCatRead,
 			Icon:          lucide.FileText(),
 			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        name,
+			ObjectSub:     extractLineRangeFromJSON(e.Text),
 			FileKey:       fp,
+			IsExplore:     true,
 			IsRunning:     running,
 			IsInterrupted: interrupted,
-			IsRealError:   isErr,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
 		}
+		if pt.Object == "" {
+			if zh {
+				pt.Object = "文件"
+			} else {
+				pt.Object = "file"
+			}
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+
 	case "grep", "grep_search", "search":
-		pat := truncateInline(extractJSONField(e.Text, "pattern", "query"), 28)
+		pat := truncateInline(extractJSONField(e.Text, "pattern", "query"), 30)
 		scope := compactPathTail(extractJSONField(e.Text, "path", "directory", "searchPath", "search_path"))
+		verbRun, verbDone := "正在搜索", "搜索"
+		if !zh {
+			verbRun, verbDone = "Searching", "Searched"
+		}
 		lbl := s.tr("Searched codebase")
 		if zh {
-			verb := "搜索"
+			verb := verbDone
 			if running {
-				verb = "正在搜索"
+				verb = verbRun
 			}
 			switch {
 			case pat != "" && scope != "":
@@ -863,24 +1792,37 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 				lbl = verb + "代码"
 			}
 		} else {
-			verb := "Searched"
+			verb := verbDone
 			if running {
-				verb = "Searching"
+				verb = verbRun
 			}
 			if pat != "" {
 				lbl = fmt.Sprintf("%s %q", verb, pat)
 			}
 		}
-		return parsedTool{
+		pt := parsedTool{
 			Category:      toolCatSearch,
 			Icon:          lucide.Search(),
 			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        pat,
+			ObjectSub:     scope,
+			IsExplore:     true,
 			IsRunning:     running,
 			IsInterrupted: interrupted,
-			IsRealError:   isErr,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
 		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+
 	case "glob", "find_by_name", "list_dir":
-		pat := truncateInline(extractJSONField(e.Text, "pattern", "path", "directory", "searchDirectory", "directoryPath"), 32)
+		pat := truncateInline(extractJSONField(e.Text, "pattern", "path", "directory", "searchDirectory", "directoryPath"), 34)
+		verbRun, verbDone := "正在列目录", "列目录"
+		if !zh {
+			verbRun, verbDone = "Listing", "Listed"
+		}
 		lbl := s.tr("Found files")
 		if zh {
 			verb := "查找文件"
@@ -891,101 +1833,264 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 		} else if pat != "" {
 			lbl = "Found " + pat
 		}
-		return parsedTool{
-			Category:      toolCatSearch,
-			Icon:          lucide.Search(),
+		pt := parsedTool{
+			Category:      toolCatList,
+			Icon:          lucide.FolderTree(),
 			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        pat,
+			IsExplore:     true,
 			IsRunning:     running,
 			IsInterrupted: interrupted,
-			IsRealError:   isErr,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
 		}
+		if pt.Object == "" {
+			pt.Object = "."
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+
 	case "bash", "run_command", "shell":
 		if cmd := extractJSONField(e.Text, "command", "cmd", "commandLine", "command_line"); cmd != "" {
 			pt := s.classifyShellCommand(cmd, running, exitCode)
-			if isErr && pt.Category == toolCatSearch && exitCode != nil && *exitCode == 1 {
-				isErr = false
-			}
-			pt.IsRealError = isErr
 			pt.IsInterrupted = interrupted
+			pt.Duration = entryDuration(e, time.Now(), running)
+			s.enrichToolResult(e, &pt, isErr, exitCode)
 			return pt
 		}
 	}
 
-	// 4. Web search / WebFetch
+	// 4. Web search / WebFetch / Image view & generation / Sleep / MCP
+	if imgPath, ok := strings.CutPrefix(title, "Image · "); ok {
+		name := shortBasePath(strings.TrimSpace(imgPath))
+		verbRun, verbDone := "正在查看图片", "查看图片"
+		if !zh {
+			verbRun, verbDone = "Viewing image", "Viewed image"
+		}
+		lbl := s.tr("Viewed image")
+		if name != "" {
+			if zh {
+				lbl = "查看图片 " + name
+			} else {
+				lbl = "Viewed " + name
+			}
+		}
+		pt := parsedTool{
+			Category:      toolCatImage,
+			Icon:          lucide.Image(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        name,
+			FileKey:       strings.TrimSpace(imgPath),
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+	if lowerTitle == "image generation" || lowerTitle == "image_generation" || lowerTitle == "generate_image" {
+		verbRun, verbDone := "正在生成图片", "生成图片"
+		if !zh {
+			verbRun, verbDone = "Generating image", "Generated image"
+		}
+		lbl := s.tr("Generated image")
+		if running {
+			lbl = s.tr("Generating image…")
+		}
+		pt := parsedTool{
+			Category:      toolCatImage,
+			Icon:          lucide.Image(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+	if lowerTitle == "sleep" {
+		dur := strings.TrimSpace(e.Text)
+		verbRun, verbDone := "正在等待", "等待"
+		if !zh {
+			verbRun, verbDone = "Waiting", "Waited"
+		}
+		lbl := s.tr("Waited")
+		if running {
+			lbl = s.tr("Waiting")
+		}
+		if dur != "" {
+			lbl += " " + dur
+		}
+		return parsedTool{
+			Category:      toolCatTool,
+			Icon:          lucide.Clock(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        dur,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			IsRealError:   isErr,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+	}
 	if q, ok := strings.CutPrefix(title, "Web search"); ok {
 		q = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(q), "·"))
+		verbRun, verbDone := "正在搜索网页", "搜索网页"
+		if !zh {
+			verbRun, verbDone = "Searching web", "Web search"
+		}
 		lbl := s.tr("Web search")
 		if q != "" {
 			lbl += " · " + truncateInline(q, 38)
 		}
-		return parsedTool{
+		pt := parsedTool{
 			Category:      toolCatWeb,
 			Icon:          lucide.Globe(),
 			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        truncateInline(q, 42),
 			IsRunning:     running,
 			IsInterrupted: interrupted,
-			IsRealError:   isErr,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
 		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
 	}
-	if lowerTitle == "webfetch" || lowerTitle == "web_fetch" {
-		u := truncateInline(extractJSONField(e.Text, "url", "uri"), 42)
+	if lowerTitle == "webfetch" || lowerTitle == "web_fetch" || lowerTitle == "search_web" || lowerTitle == "websearch" || lowerTitle == "web_search" {
+		u := truncateInline(extractJSONField(e.Text, "url", "uri", "query"), 44)
+		verbRun, verbDone := "正在抓取", "抓取"
+		if lowerTitle == "search_web" || lowerTitle == "websearch" || lowerTitle == "web_search" {
+			verbRun, verbDone = "正在搜索网页", "搜索网页"
+		}
+		if !zh {
+			verbRun, verbDone = "Fetching", "Fetched"
+			if lowerTitle == "search_web" {
+				verbRun, verbDone = "Searching web", "Web search"
+			}
+		}
 		lbl := s.tr("Fetched page")
 		if u != "" {
 			lbl = lbl + " · " + u
 		}
-		return parsedTool{
+		pt := parsedTool{
 			Category:      toolCatWeb,
 			Icon:          lucide.Globe(),
 			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        u,
 			IsRunning:     running,
 			IsInterrupted: interrupted,
-			IsRealError:   isErr,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
 		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+
+	if mcpObj, isMCP := formatMCPObjectTitle(title); isMCP {
+		verbRun, verbDone := "正在调用", "调用"
+		if !zh {
+			verbRun, verbDone = "Calling", "Called"
+		}
+		pt := parsedTool{
+			Category:      toolCatMCP,
+			Icon:          lucide.Plug(),
+			Label:         mcpObj,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        mcpObj,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
 	}
 
 	if title == "" {
 		title = s.tr("Tool output")
 	}
-	return parsedTool{
+	verbRun, verbDone := "正在执行", "执行"
+	if !zh {
+		verbRun, verbDone = "Running", "Ran"
+	}
+	pt := parsedTool{
 		Category:      toolCatTool,
-		Icon:          lucide.Wrench(),
+		Icon:          lucide.Plug(),
 		Label:         s.tr(title),
+		VerbRunning:   verbRun,
+		VerbDone:      verbDone,
+		Object:        s.tr(title),
 		IsRunning:     running,
 		IsInterrupted: interrupted,
-		IsRealError:   isErr,
 		ExitCode:      exitCode,
+		Duration:      entryDuration(e, time.Now(), running),
 	}
+	s.enrichToolResult(e, &pt, isErr, exitCode)
+	return pt
 }
 
-func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *ui.SVG, errorCount int, interruptedCount int) {
+func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *ui.SVG, totalAdded int, totalRemoved int, interruptedCount int) {
 	if len(parsed) == 0 {
-		return s.tr("Tool activity"), lucide.Wrench(), 0, 0
+		return s.tr("Tool activity"), lucide.Plug(), 0, 0, 0
 	}
 	icon = parsed[0].Icon
 	counts := map[toolCategory]int{}
 	distinctFiles := map[toolCategory]map[string]struct{}{}
 	for _, pt := range parsed {
-		if pt.IsRealError {
-			errorCount++
-		}
 		if pt.IsInterrupted {
 			interruptedCount++
+		}
+		if pt.Category == toolCatEdit {
+			totalAdded += pt.Added
+			totalRemoved += pt.Removed
+			if len(pt.EditFiles) > 0 {
+				if distinctFiles[toolCatEdit] == nil {
+					distinctFiles[toolCatEdit] = make(map[string]struct{}, len(pt.EditFiles))
+				}
+				for _, f := range pt.EditFiles {
+					if key := normalizeEditFileKey(f.Path); key != "" {
+						distinctFiles[toolCatEdit][key] = struct{}{}
+					}
+				}
+				continue
+			}
 		}
 		if (pt.Category == toolCatRead || pt.Category == toolCatEdit) && pt.FileKey != "" {
 			if distinctFiles[pt.Category] == nil {
 				distinctFiles[pt.Category] = make(map[string]struct{}, 4)
 			}
-			distinctFiles[pt.Category][pt.FileKey] = struct{}{}
+			distinctFiles[pt.Category][normalizeEditFileKey(pt.FileKey)] = struct{}{}
 			continue
 		}
-		counts[pt.Category]++
+		cat := pt.Category
+		switch cat {
+		case toolCatList:
+			cat = toolCatSearch
+		case toolCatGit, toolCatScript, toolCatBuild, toolCatTest:
+			cat = toolCatCommand
+		}
+		counts[cat]++
 	}
 	for cat, set := range distinctFiles {
 		counts[cat] += len(set)
 	}
 
 	zh := s.isZH()
-	order := []toolCategory{toolCatSubagent, toolCatRead, toolCatSearch, toolCatEdit, toolCatCommand, toolCatWeb, toolCatTool}
+	order := []toolCategory{toolCatSubagent, toolCatRead, toolCatSearch, toolCatEdit, toolCatCommand, toolCatWeb, toolCatMCP, toolCatImage, toolCatTool}
 	var parts []string
 	for _, cat := range order {
 		n := counts[cat]
@@ -995,7 +2100,7 @@ func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *u
 		if zh {
 			switch cat {
 			case toolCatSubagent:
-				parts = append(parts, fmt.Sprintf("调度了 %d 个子代理", n))
+				parts = append(parts, fmt.Sprintf("调度了 %d 个子智能体", n))
 			case toolCatRead:
 				parts = append(parts, fmt.Sprintf("读取了 %d 个文件", n))
 			case toolCatSearch:
@@ -1039,14 +2144,144 @@ func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *u
 		sep = "、"
 	}
 	if len(parts) == 0 {
-		return fmt.Sprintf("%s · %d", s.tr("Tool activity"), len(parsed)), icon, errorCount, interruptedCount
+		return fmt.Sprintf("%s · %d", s.tr("Tool activity"), len(parsed)), icon, totalAdded, totalRemoved, interruptedCount
 	}
-	return strings.Join(parts, sep), icon, errorCount, interruptedCount
+	return strings.Join(parts, sep), icon, totalAdded, totalRemoved, interruptedCount
 }
 
 type disclosureOpenState struct {
 	open bool
 	last bool
+}
+
+type repairedTextCache struct {
+	raw   string
+	fixed string
+}
+
+type diffCounterAnimState struct {
+	initialized bool
+	wasLive     bool
+	lastAdded   int
+	lastRemoved int
+}
+
+func clamp01(v float32) float32 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// animatedDiffStats renders crisp tabular +added / -removed line counts.
+// While an edit is actively streaming (or transitioning from live -> settled),
+// counts roll smoothly between updates with an upward spring hop and subtle
+// surface glow; already-settled historical entries render statically without bounce.
+func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int, running bool) {
+	if added <= 0 && removed <= 0 {
+		return
+	}
+	row := ui.Row(c.Key(key)).AlignItems(ui.Center).Gap(3).Shrink(0)
+	st := ui.Local(row, "diff-anim", func() diffCounterAnimState {
+		return diffCounterAnimState{}
+	})
+	if !st.initialized {
+		st.initialized = true
+		st.wasLive = running
+		if running {
+			row.Jump("add-val", 0)
+			row.Jump("del-val", 0)
+			if added > 0 {
+				row.Jump("add-hop", 1)
+			}
+			if removed > 0 {
+				row.Jump("del-hop", 1)
+			}
+		} else {
+			row.Jump("add-val", float32(added))
+			row.Jump("del-val", float32(removed))
+			row.Jump("add-hop", 0)
+			row.Jump("del-hop", 0)
+		}
+		st.lastAdded, st.lastRemoved = added, removed
+	} else {
+		if running {
+			st.wasLive = true
+		}
+		if st.wasLive || running {
+			if added != st.lastAdded {
+				row.Jump("add-hop", 1)
+				st.lastAdded = added
+			}
+			if removed != st.lastRemoved {
+				row.Jump("del-hop", 1)
+				st.lastRemoved = removed
+			}
+		} else {
+			row.Jump("add-val", float32(added))
+			row.Jump("del-val", float32(removed))
+			st.lastAdded, st.lastRemoved = added, removed
+		}
+	}
+
+	addF := row.AnimateTo("add-val", float32(added), motion.Smooth(340*time.Millisecond))
+	delF := row.AnimateTo("del-val", float32(removed), motion.Smooth(340*time.Millisecond))
+	addHop := row.AnimateTo("add-hop", 0, motion.Bouncy(380*time.Millisecond))
+	delHop := row.AnimateTo("del-hop", 0, motion.Bouncy(380*time.Millisecond))
+	liveF := row.AnimateTo("live-glow", boolToF32(running), ui.Animation{Duration: 220 * time.Millisecond, NonMotion: true})
+
+	pulse := float32(1)
+	if running {
+		phase := row.Loop("diff-pulse", 1300*time.Millisecond, ui.Linear)
+		pulse = 0.82 + 0.18*float32(0.5+0.5*math.Sin(float64(phase)*2*math.Pi))
+	}
+
+	dispAdded := max(0, int(math.Round(float64(addF))))
+	dispRemoved := max(0, int(math.Round(float64(delF))))
+
+	row.Children(func() {
+		if added > 0 || dispAdded > 0 {
+			glow := clamp01(addHop)
+			bgAlpha := clamp01(0.52*liveF*pulse + 0.42*glow)
+			chip := ui.Box(c.Key(key+"/add")).Padding(0, 3.5).Radius(4).Shrink(0)
+			if bgAlpha > 0.01 {
+				chip.Background(p.SuccessSurface.Alpha(bgAlpha))
+			}
+			if addHop != 0 {
+				chip.Translate(0, -3.0*addHop)
+			}
+			if glow > 0.005 {
+				sc := 1 + 0.07*glow
+				chip.Scale(sc, sc)
+			}
+			chip.Children(func() {
+				ui.Text(c, fmt.Sprintf("+%d", dispAdded)).Font("monospace").FontFeatures("tnum").
+					FontSize(11.5).FontWeight(620).TextColor(p.DiffAdd).SingleLine()
+			})
+		}
+		if removed > 0 || dispRemoved > 0 {
+			glow := clamp01(delHop)
+			bgAlpha := clamp01(0.52*liveF*pulse + 0.42*glow)
+			chip := ui.Box(c.Key(key+"/del")).Padding(0, 3.5).Radius(4).Shrink(0)
+			if bgAlpha > 0.01 {
+				chip.Background(p.DangerSurface.Alpha(bgAlpha))
+			}
+			if delHop != 0 {
+				chip.Translate(0, -3.0*delHop)
+			}
+			if glow > 0.005 {
+				sc := 1 + 0.07*glow
+				chip.Scale(sc, sc)
+			}
+			chip.Children(func() {
+				ui.Text(c, fmt.Sprintf("-%d", dispRemoved)).Font("monospace").FontFeatures("tnum").
+					FontSize(11.5).FontWeight(620).TextColor(p.DiffDel).SingleLine()
+			})
+		}
+	})
 }
 
 func syncDisclosureState(el ui.Element, expanded map[string]bool, key string) *bool {
@@ -1062,244 +2297,93 @@ func syncDisclosureState(el ui.Element, expanded map[string]bool, key string) *b
 	return &st.open
 }
 
-// toolGroup renders a T3 Code × Synara semantic disclosure row for a consecutive run of
-// tool calls: settled runs fold into a quiet natural-language summary ("读取了 6 个文件、搜索了 9 次"),
-// while live runs shimmer with the latest active call via Lobe UI's Shiny text.
-func (s *desktop) toolGroup(c *ui.Context, p palette, v *sessionView, items []domain.Entry) {
-	if len(items) == 0 {
-		return
+type toolGroupSummary struct {
+	language         string
+	tools            []parsedTool
+	live             *parsedTool
+	label            string
+	icon             *ui.SVG
+	added, removed   int
+	interruptedCount int
+}
+
+func (s *desktop) toolSummary(row *timelineRow) *toolGroupSummary {
+	if summary := row.toolSummary; summary != nil && summary.language == s.prefs.Language {
+		return summary
 	}
-	parsed := make([]parsedTool, len(items))
-	var liveEntry *parsedTool
-	for i, it := range items {
-		parsed[i] = s.classifyToolEntry(it)
-		if parsed[i].IsRunning {
-			pt := parsed[i]
-			liveEntry = &pt
+	summary := &toolGroupSummary{
+		language: s.prefs.Language,
+		tools:    make([]parsedTool, len(row.tools)),
+	}
+	for i, item := range row.tools {
+		summary.tools[i] = s.classifyToolEntry(item)
+		if summary.tools[i].IsRunning {
+			summary.live = &summary.tools[i]
 		}
 	}
+	summary.label, summary.icon, summary.added, summary.removed, summary.interruptedCount = s.summarizeToolGroup(summary.tools)
+	row.toolSummary = summary
+	return summary
+}
 
-	key := items[0].ID + "/group"
-	summaryLabel, leadIcon, errCount, interruptedCount := s.summarizeToolGroup(parsed)
-
-	acc := ui.AccordionBase(c.Key(key + "/acc"))
-	openPtr := syncDisclosureState(acc.Root, v.expanded, key)
-	open := *openPtr
-	acc.Root.FillWidth().Children(func() {
-		sec := acc.Item(openPtr)
-		prog := sec.Progress()
-
-		tr := sec.Trigger.AlignSelf(ui.Start).MaxWidth(760).Height(26).Padding(0, 6, 0, 2).
-			Gap(6).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-		if tr.Hovered() {
-			tr.Background(p.SurfaceHover.Alpha(0.65))
+func toolCategoryOrbPhase(pt parsedTool) orbPhase {
+	switch pt.Category {
+	case toolCatRead, toolCatSearch, toolCatList, toolCatImage:
+		return phaseToolSearch
+	case toolCatEdit, toolCatScript:
+		return phaseToolEdit
+	case toolCatWeb, toolCatMCP:
+		return phaseToolWeb
+	case toolCatTest, toolCatBuild:
+		return phaseToolTest
+	case toolCatCommand, toolCatGit:
+		low := strings.ToLower(pt.RawCommand + " " + pt.Label)
+		if strings.Contains(low, "test") || strings.Contains(low, "vet") || strings.Contains(low, "build") || strings.Contains(low, "pytest") {
+			return phaseToolTest
 		}
-		fg := p.TextMuted
-		icCol := p.IconMuted
-		if tr.Hovered() || open {
-			fg = p.Text
-			icCol = p.TextMuted
-		}
+		return phaseToolShell
+	default:
+		return phaseToolShell
+	}
+}
 
-		tr.Children(func() {
-			if liveEntry != nil {
-				spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
-				spin.Rotate(spin.Loop("spin", 1100*time.Millisecond, ui.Linear) * 360)
-				display.Text(c, liveEntry.Label, display.TextProps{
-					FontSize: 12.5,
-					Type:     display.TextSecondary,
-					Rows:     1,
-					Shiny:    true,
-				}).Ellipsis("…").MinWidth(0)
-				if len(items) > 1 {
-					ui.Text(c, fmt.Sprintf("· %d", len(items))).Font("monospace").FontFeatures("tnum").
-						FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				}
-			} else {
-				ui.Icon(c, leadIcon).FontSize(13).TextColor(icCol).Shrink(0)
-				ui.Text(c, summaryLabel).FontSize(12.5).FontWeight(480).TextColor(fg).
-					SingleLine().Ellipsis("…").MinWidth(0)
-				if errCount > 0 {
-					errText := fmt.Sprintf("· %d %s", errCount, s.tr("failed"))
-					ui.Text(c, errText).FontSize(11.5).TextColor(p.Danger.Alpha(0.85)).SingleLine().Shrink(0)
-				}
-				if interruptedCount > 0 {
-					ui.Text(c, "· "+s.tr("stopped")).FontSize(11.5).TextColor(p.Warning.Alpha(0.85)).SingleLine().Shrink(0)
-				}
-			}
-			ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
-		})
+func (s *desktop) toolGroup(c *ui.Context, p palette, v *sessionView, row *timelineRow) {
+	s.v1ExploreGroup(c, p, v, row)
+}
 
-		panel := sec.Panel(func() {
-			// Quiet Synara-style vertical rail timeline — no boxed table, no noisy green pills
-			ui.Column(c).FillWidth().Margin(3, 0, 2, 7).Padding(2, 0, 2, 12).
-				BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Gap(2).Children(func() {
-				for i, item := range items {
-					s.toolEntryRow(c, p, v, item, parsed[i])
-				}
-			})
-		})
-		if panel != (ui.Element{}) {
-			panel.Opacity(prog)
-		}
+func (s *desktop) toolGroupEntry(c *ui.Context, p palette, v *sessionView, row *timelineRow, index int) {
+	top, bottom := float32(0), float32(0)
+	if index == 0 {
+		top = 2
+	}
+	if index == len(row.tools)-1 {
+		bottom = 2
+	}
+	summary := s.toolSummary(row)
+	e := row.tools[index]
+	pt := summary.tools[index]
+	dur := entryDuration(e, c.Now(), pt.IsRunning)
+	if pt.IsRunning {
+		c.After(250 * time.Millisecond)
+	}
+	ui.Column(c).FillWidth().Margin(top, 0, bottom, 13).Padding(1, 0, bottom, 12).
+		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+		s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, true)
 	})
 }
 
 func (s *desktop) toolItem(c *ui.Context, p palette, v *sessionView, e domain.Entry) {
-	s.toolEntryRow(c, p, v, e, s.classifyToolEntry(e))
+	pt := s.classifyToolEntry(e)
+	dur := entryDuration(e, c.Now(), pt.IsRunning)
+	if pt.IsRunning {
+		c.After(250 * time.Millisecond)
+	}
+	s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, false)
 }
 
 func (s *desktop) toolEntryRow(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool) {
-	hasDetails := strings.TrimSpace(e.Text) != "" || pt.RawCommand != ""
-
-	acc := ui.AccordionBase(c.Key("tool-acc-" + e.ID))
-	openPtr := syncDisclosureState(acc.Root, v.expanded, e.ID)
-	expanded := *openPtr
-	acc.Root.FillWidth().Children(func() {
-		sec := acc.Item(openPtr)
-		prog := sec.Progress()
-
-		row := sec.Trigger.AlignSelf(ui.Start).MaxWidth(720).MinHeight(26).Padding(2, 6, 2, 4).Radius(6).
-			Gap(6).AlignItems(ui.Center).Justify(ui.Start).Transition(uiButtonTransition)
-		if hasDetails {
-			row.Cursor(ui.CursorPointer)
-			if row.Hovered() {
-				row.Background(p.SurfaceHover.Alpha(0.65))
-			}
-		} else {
-			row.Disabled(true)
-		}
-
-		fg := p.TextMuted
-		icCol := p.IconMuted
-		if row.Hovered() || expanded {
-			fg = p.Text
-			icCol = p.TextMuted
-		}
-		if pt.IsRealError {
-			icCol = p.Danger.Alpha(0.85)
-		} else if pt.IsInterrupted {
-			icCol = p.Warning.Alpha(0.82)
-		}
-
-		row.Children(func() {
-			if pt.IsRunning {
-				spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
-				spin.Rotate(spin.Loop("spin", 1100*time.Millisecond, ui.Linear) * 360)
-				display.Text(c, pt.Label, display.TextProps{
-					FontSize: 12.5,
-					Type:     display.TextSecondary,
-					Rows:     1,
-					Shiny:    true,
-				}).Ellipsis("…").MinWidth(0)
-			} else {
-				if pt.FileKey != "" && (pt.Category == toolCatRead || pt.Category == toolCatEdit) {
-					fileIconView(c, pt.FileKey, 13.5)
-				} else {
-					ui.Icon(c, pt.Icon).FontSize(12.5).TextColor(icCol).Shrink(0)
-				}
-				ui.Text(c, pt.Label).FontSize(12.5).FontWeight(460).TextColor(fg).
-					SingleLine().Ellipsis("…").MinWidth(0)
-			}
-
-			if pt.IsRealError {
-				errLbl := s.tr("failed")
-				if pt.ExitCode != nil && *pt.ExitCode != 0 {
-					errLbl = fmt.Sprintf("%s (%d)", s.tr("failed"), *pt.ExitCode)
-				}
-				ui.Text(c, "· "+errLbl).FontSize(11).TextColor(p.Danger.Alpha(0.85)).SingleLine().Shrink(0)
-			} else if pt.IsInterrupted {
-				ui.Text(c, "· "+s.tr("stopped")).FontSize(11).TextColor(p.Warning.Alpha(0.85)).SingleLine().Shrink(0)
-			}
-
-			if hasDetails && (row.Hovered() || expanded) {
-				ui.Icon(c, lucide.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
-			}
-		})
-
-		if pt.RawCommand != "" && !expanded {
-			overlay.Tooltip(c, row, truncateInline(pt.RawCommand, 160), overlay.TooltipProps{})
-		}
-
-		if hasDetails {
-			outText := strings.Trim(e.Text, "\r\n")
-			hasCmd := strings.TrimSpace(pt.RawCommand) != ""
-			hasOut := strings.TrimSpace(outText) != ""
-			cmdHeaderBg := p.Surface
-			if p.Dark {
-				cmdHeaderBg = p.SurfaceRaised.Alpha(0.55)
-			}
-
-			panel := sec.Panel(func() {
-				ui.Column(c).FillWidth().Padding(4, 2, 8, 18).Children(func() {
-					// Single unified terminal/inspector card (never double-stacked or line-clipped)
-					card := ui.Column(c.Key("tool-card-"+e.ID)).FillWidth().Radius(10).
-						Background(p.CodeBg).Border(1, p.CodeBorder).Clip()
-					if !p.Dark {
-						card.Shadow(0, 1, 3, 0, ui.RGBA(15, 23, 42, 0.04))
-					}
-					card.Children(func() {
-						if hasCmd {
-							cmdText := strings.Trim(pt.RawCommand, "\r\n")
-							cmdDisplay := "$ " + cmdText
-							cmdBar := ui.Row(c.Key("tool-cmd-bar-"+e.ID)).FillWidth().AlignItems(ui.Start).
-								Background(cmdHeaderBg)
-							if hasOut {
-								cmdBar.BorderWidth(0, 0, 1, 0).BorderColor(p.CodeBorder)
-							}
-							cmdBar.Children(func() {
-								ui.Scroll(c.Key("tool-cmd-"+e.ID)).MaxHeight(132).Grow(1).MinWidth(0).Children(func() {
-									code.Highlighter(c.Key("cmd-hl-"+e.ID), cmdDisplay, code.HighlighterProps{
-										Language:     "bash",
-										Variant:      code.Borderless,
-										Wrap:         true,
-										HideLanguage: true,
-										NoCopy:       true,
-										FontSize:     11.5,
-									})
-								})
-								ui.Box(c).Padding(6, 6, 4, 2).Shrink(0).Children(func() {
-									action.CopyButton(c.Key("copy-cmd-"+e.ID), cmdText, action.CopyButtonProps{Size: ltheme.Small})
-								})
-							})
-						}
-						if hasOut {
-							lang := ""
-							if pt.IsDiff {
-								lang = "diff"
-							}
-							outWrap := ui.Box(c.Key("tool-out-wrap-"+e.ID)).FillWidth()
-							outWrap.Children(func() {
-								ui.Scroll(c.Key("tool-output-"+e.ID)).MaxHeight(240).FillWidth().Children(func() {
-									code.Highlighter(c.Key("hl-"+e.ID), outText, code.HighlighterProps{
-										Language:     lang,
-										Variant:      code.Borderless,
-										Wrap:         true,
-										HideLanguage: lang == "",
-										NoCopy:       true,
-										FontSize:     11.5,
-									})
-								})
-								showOutCopy := outWrap.Hovered() || outWrap.FocusWithin()
-								outCopyOp := outWrap.Animate("out-copy-op", boolToF32(showOutCopy), 130*time.Millisecond)
-								copyWrap := ui.Box(c).Absolute().Top(6).Right(6).Radius(6).
-									Background(p.CodeBg.Alpha(0.92)).Opacity(outCopyOp)
-								if !showOutCopy {
-									copyWrap.PassThrough()
-								}
-								copyWrap.Children(func() {
-									action.CopyButton(c.Key("copy-out-"+e.ID), outText, action.CopyButtonProps{Size: ltheme.Small})
-								})
-							})
-						}
-					})
-				})
-			})
-			if panel != (ui.Element{}) {
-				panel.Opacity(prog)
-			}
-		}
-	})
+	dur := entryDuration(e, c.Now(), pt.IsRunning)
+	s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, false)
 }
 
 func boolToF32(v bool) float32 {
@@ -1329,74 +2413,163 @@ func cleanReasoningTitle(body string) string {
 	return truncateInline(strings.TrimSpace(line), 64)
 }
 
-// reasoningEntry renders collapsible agent reasoning / thinking trace using Lobe UI's
-// Shiny text while live and quiet Accordion disclosure once settled.
+func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key string, live bool) *bool {
+	type reasoningDisclosureState struct {
+		open    bool
+		last    bool
+		userSet bool
+		wasLive bool
+	}
+	st := ui.Local(el, "open:"+key, func() reasoningDisclosureState {
+		cur := live
+		if explicit, ok := expanded[key]; ok {
+			cur = explicit
+		}
+		return reasoningDisclosureState{open: cur, last: cur, wasLive: live}
+	})
+	if st.open != st.last {
+		st.userSet = true
+		expanded[key] = st.open
+	}
+	if st.userSet {
+		st.open = expanded[key]
+	} else if explicit, ok := expanded[key]; ok {
+		st.open = explicit
+	} else if live != st.wasLive {
+		st.open = live
+	}
+	st.wasLive = live
+	st.last = st.open
+	return &st.open
+}
+
+// reasoningEntry renders the V1 Breathing Trace ThinkLine: Brain/Orb glyph,
+// `思考 Xs` duration label + summary headline, auto-expanded while live and
+// quietly collapsible once completed (SPEC §5.1, §5.3).
 func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry, isRunActive bool) {
 	body := strings.TrimSpace(e.Text)
-	if body == "" {
-		return
-	}
 	live := isRunActive && e.Status != "completed" && e.Status != "failed" && e.Status != "interrupted"
+	dur := entryDuration(e, c.Now(), live)
+	if body == "" {
+		// SPEC §5.3: Hide empty reasoning blocks shorter than 2.5s.
+		if dur < 2500*time.Millisecond {
+			return
+		}
+	}
+	if live {
+		c.After(250 * time.Millisecond)
+	}
 	key := e.ID + "/reasoning"
-
+	zh := s.isZH()
 	firstLine := cleanReasoningTitle(body)
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	acc := ui.AccordionBase(c.Key(key + "/acc"))
-	openPtr := syncDisclosureState(acc.Root, v.expanded, key)
+	openPtr := syncLiveReasoningDisclosure(acc.Root, v.expanded, key, live)
 	open := *openPtr
+	hasBody := body != ""
 	acc.Root.FillWidth().Children(func() {
 		sec := acc.Item(openPtr)
 		prog := sec.Progress()
 
-		tr := sec.Trigger.AlignSelf(ui.Start).MaxWidth(760).Height(26).Padding(0, 6, 0, 2).
-			Gap(6).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-		if tr.Hovered() {
-			tr.Background(p.SurfaceHover.Alpha(0.65))
-		}
-		fg := p.TextMuted
-		if tr.Hovered() || open {
-			fg = p.Text
+		tr := sec.Trigger.FillWidth().Height(26).Padding(0, 6, 0, 4).
+			Gap(8).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
+		if hasBody {
+			tr.Cursor(ui.CursorPointer)
+			if tr.Hovered() || open {
+				tr.Background(p.SurfaceHover.Alpha(0.68))
+			}
+		} else {
+			tr.Disabled(true)
 		}
 
 		tr.Children(func() {
-			ui.Icon(c, lucide.Lightbulb()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-			if live {
-				lbl := s.tr("Thinking…")
-				if firstLine != "" {
-					lbl = firstLine
-				}
-				display.Text(c, lbl, display.TextProps{
-					FontSize: 12.5,
-					Type:     display.TextSecondary,
-					Rows:     1,
-					Shiny:    true,
-				}).Ellipsis("…").MinWidth(0)
-			} else {
-				lbl := s.tr("Thought process")
-				if firstLine != "" {
-					lbl = firstLine
-				}
-				ui.Text(c, lbl).FontSize(12.5).FontWeight(460).TextColor(fg).
-					SingleLine().Ellipsis("…").MinWidth(0)
+			orbBox := ui.Box(c).Size(20, 20).Center().Shrink(0)
+			if !live {
+				orbBox.Opacity(0.86)
 			}
-			ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			orbBox.Children(func() {
+				agentOrb(c, key+"/think-orb", t.Runtime, phaseThinking, 18, live, agentOrbOpts{
+					Dark:         p.Dark,
+					ReduceMotion: reduceMotion,
+					DisableAura:  true,
+					UseFixedTime: !live,
+					FixedTime:    settledOrbFixedTime(phaseThinking),
+				}, ui.Element{}, 0, 0)
+			})
+
+			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				if live {
+					verb := s.tr("Thinking…")
+					if zh {
+						verb = "思考中"
+					}
+					if reduceMotion {
+						ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+					} else {
+						display.Text(c, verb, display.TextProps{
+							FontSize: 13,
+							Type:     display.TextDefault,
+							Rows:     1,
+							Shiny:    true,
+						}).FontWeight(600).Shrink(0)
+					}
+					if firstLine != "" {
+						ui.Text(c, firstLine).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					}
+				} else {
+					verb := s.tr("Thought")
+					if dur >= time.Second {
+						if zh {
+							verb = "思考 " + fmtTraceDur(dur, zh)
+						} else {
+							verb = "Thought " + fmtTraceDur(dur, zh)
+						}
+					} else if firstLine == "" {
+						verb = s.tr("Thought process")
+					}
+					ui.Text(c, verb).FontSize(12.5).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+					if firstLine != "" {
+						ui.Text(c, firstLine).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
+					}
+				}
+			})
+
+			if hasBody && (tr.Hovered() || open || live) {
+				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			}
 		})
 
-		panel := sec.Panel(func() {
-			ui.Column(c).FillWidth().Margin(3, 0, 2, 7).Padding(4, 4, 4, 12).
-				BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
-				s.chatMarkdown(c, t, e.ID+"/think-md", body, lmarkdown.MarkdownProps{
-					Variant:     lmarkdown.Chat,
-					FontSize:    12.5,
-					LineHeight:  1.5,
-					Animated:    live,
-					Smoothing:   lmarkdown.Balanced,
-					Granularity: lmarkdown.ByChar,
+		if hasBody {
+			panel := sec.Panel(func() {
+				borderCol := p.BorderSubtle
+				barW := float32(1.5)
+				if live {
+					borderCol = p.RunAccent.Alpha(0.45)
+					barW = 2
+				}
+				renderBody := func() {
+					s.chatMarkdown(c, t, e.ID+"/think-md", body, lmarkdown.MarkdownProps{
+						Variant:     lmarkdown.Chat,
+						FontSize:    12.5,
+						LineHeight:  1.52,
+						Animated:    live,
+						Smoothing:   lmarkdown.Balanced,
+						Granularity: lmarkdown.ByChar,
+					})
+				}
+				ui.Column(c).FillWidth().Margin(3, 0, 2, 13).Padding(4, 6, 4, 12).
+					BorderWidth(0, 0, 0, barW).BorderColor(borderCol).Opacity(0.86).Children(func() {
+					if live {
+						ui.Scroll(c.Key(key + "/live-scroll")).MaxHeight(200).FillWidth().Children(renderBody)
+					} else {
+						renderBody()
+					}
 				})
 			})
-		})
-		if panel != (ui.Element{}) {
-			panel.Opacity(prog)
+			if panel != (ui.Element{}) {
+				panel.Opacity(prog)
+			}
 		}
 	})
 }

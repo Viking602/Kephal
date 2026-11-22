@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -12,12 +13,10 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/code"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/feedback"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -64,31 +63,41 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 	rtCfg := s.runtimeSettings.ConfigFor(s.newRuntime)
 	effMode := domain.EffectiveMode(s.newPermMode, rtCfg.Mode)
 
-	// speedPopOpen opens the Effort Card with its Speed Selection Menu open.
-	if s.newSpeedPopOpen {
-		s.newModelPopOpen = false
-		s.newEffortPopOpen = true
-		s.quickSpeedMenuOpen = true
-		s.newSpeedPopOpen = false
+	// Stand-alone speed popover is now directly on the toolbar.
+	canvasBg := p.Canvas
+	if p.Nebula {
+		canvasBg = ui.Transparent
 	}
-
-	ui.Column(c.Key("new-session-canvas")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(p.Canvas).Children(func() {
+	ui.Column(c.Key("new-session-canvas")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(canvasBg).Children(func() {
 		// Centered T3-Code hero + inline composer + subtle workspace metadata strip
 		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(24, 24, 56, 24).Children(func() {
 			ui.Column(c).MaxWidth(660).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
-				// 1. Clean centered headline + subtle project switcher link
-				ui.Column(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, fmt.Sprintf(s.tr("What shall we build in %s?"), proj.Name)).
-						FontSize(26).FontWeight(620).TextColor(p.Text).TextAlign(ui.Center)
+				// 1. Clean centered Brand Hero + headline + provider readiness pills + project switcher (Spec 07-new-session)
+				ui.Column(c).Gap(10).AlignItems(ui.Center).Children(func() {
+					if p.Nebula {
+						nebulaBrandSquircle(c, p, 48, 14)
+						ui.Text(c, fmt.Sprintf(s.tr("What shall we build in %s?"), proj.Name)).
+							FontSize(26).FontWeight(700).TextColor(p.Text).TextAlign(ui.Center)
+						s.welcomeProviderReadinessStrip(c, p)
+					} else {
+						ui.Row(c).AlignItems(ui.Center).Gap(12).Margin(0, 0, 2, 0).Children(func() {
+							projectBadge(c, proj, p.Dark, 38)
+							ui.Box(c).Size(4, 4).Radius(2).Background(p.BorderStrong)
+							heroOrbSquircle(c, p, "new-session-hero-orb", 56, modelBrandSlug(s.newRuntime, s.newModel))
+						})
+						ui.Text(c, fmt.Sprintf(s.tr("What shall we build in %s?"), proj.Name)).
+							FontSize(26).FontWeight(640).TextColor(p.Text).TextAlign(ui.Center)
+					}
 
 					switchBtn := ui.ButtonBase(c.Key("new-project-menu")).Label(s.tr("Switch project")).
-						Height(26).Padding(0, 8).Gap(4).Radius(6).AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+						Height(26).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).
+						Background(p.Surface).Border(1, p.BorderSubtle).
+						Cursor(ui.CursorPointer).Transition(p.Transition)
 					if switchBtn.Hovered() || s.newProjectMenuOpen {
-						switchBtn.Background(p.SurfaceHover)
+						switchBtn.Background(p.SurfaceHover).BorderColor(p.Border)
 					}
 					switchBtn.Children(func() {
-						ui.Text(c, s.tr("Switch project")).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
+						ui.Text(c, s.tr("Switch project")).FontSize(12).FontWeight(500).TextColor(p.TextMuted).SingleLine()
 						ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 					})
 
@@ -100,7 +109,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								ui.Text(c, s.tr("Projects")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Grow(1)
 								addRow := ui.ButtonBase(c.Key("new-proj-pop-add")).Label(s.tr("Add project")).
 									Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
-									Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+									Cursor(ui.CursorPointer).Transition(p.Transition)
 								if addRow.Hovered() {
 									addRow.Background(p.SurfaceHover)
 								}
@@ -121,7 +130,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 										actionClicked := false
 										row := ui.ButtonBase(c.Key("new-proj-opt-"+item.ID)).Label(item.Name).
 											FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).
-											Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+											Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 										switch {
 										case selected:
 											row.Background(p.SidebarRowSelected)
@@ -212,18 +221,18 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							}).OnClick(func() { s.openSettings(1, "") })
 						})
 						ui.Row(c).FillWidth().Gap(8).Children(func() {
-							for _, rtID := range domain.KnownRuntimes {
-								rt := rtID
+							for _, rtDesc := range domain.RegisteredRuntimes() {
+								rt := rtDesc.ID
 								installing := s.installJobs[rt].State == app.InstallRunning
 								card := ui.ButtonBase(c.Key("quick-install-"+rt)).Label(s.tr("Install")+" "+runtimeName(rt)).
 									Grow(1).Basis(0).Padding(10, 10).Gap(6).Radius(10).Column().AlignItems(ui.Center).
 									Cursor(ui.CursorPointer).Background(p.Surface).Border(1, p.BorderSubtle).
-									Disabled(!s.connected || installing).Transition(uiButtonTransition)
+									Disabled(!s.connected || installing).Transition(p.Transition)
 								if card.Hovered() && !installing {
 									card.Background(p.SurfaceHover).BorderColor(p.Accent)
 								}
 								card.Children(func() {
-									runtimeLogo(c, rt, 20)
+									agentTileBadge(c, rt, p.Dark, 26, false)
 									ui.Text(c, runtimeName(rt)).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
 									if installing {
 										ui.Text(c, s.tr("Installing…")).FontSize(11).TextColor(p.Accent).SingleLine()
@@ -242,17 +251,41 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 					})
 				}
 
-				// 2. Centered T3-Code Composer Card
-				ui.Column(c).FillWidth().Gap(8).Margin(4, 0, 0, 0).Children(func() {
-					card := ui.Column(c.Key("new-composer-card")).FillWidth().Gap(10).Padding(14, 16, 10, 16).Radius(16).
-						Background(p.Surface).Border(1, p.Border).Transition(uiButtonTransition)
+				// 2. Centered Nebula Glass Studio Composer Card
+				ui.Column(c).FillWidth().Gap(10).Margin(4, 0, 0, 0).Children(func() {
+					cardRad := float32(12)
+					if p.Nebula {
+						cardRad = 16
+					}
+					card := ui.Column(c.Key("new-composer-card")).FillWidth().Gap(10).Padding(13, 15, 11, 15).
+						Radius(cardRad).Transition(p.Transition)
 					newDragOver := s.handleComposerDrop(card, &s.newAttachments)
-					if newDragOver {
-						card.Background(p.SurfaceRaised).BorderColor(p.Accent).Shadow(0, 6, 20, 0, p.Accent.Alpha(0.18))
-					} else if card.FocusWithin() {
-						card.Background(p.SurfaceRaised).BorderColor(p.Accent.Alpha(0.55)).Shadow(0, 6, 20, 0, p.Shadow)
+					newFocused := card.FocusWithin()
+					paintComposerChrome(card, p, newFocused, newDragOver, cardRad, false)
+					var newSlashTarget slashMenuTarget
+					newSlashTarget = slashMenuTarget{
+						keyPrefix: "new",
+						isNew:     true,
+						runtimeID: s.newRuntime,
+						worktree:  proj.Path,
+						draft:     &s.newDraft,
+						skills:    &s.newSkills,
+						menu:      &s.newSlashMenu,
+						onSend: func() {
+							if !s.tryExecuteHostSlashCommand(newSlashTarget) {
+								s.sendNewSession()
+							}
+						},
 					}
 					card.Children(func() {
+						if newDragOver && p.Nebula {
+							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
+								Background(p.Accent.Alpha(0.11)).Border(1, p.Accent.Alpha(0.45)).Children(func() {
+								ui.Icon(c, lucide.Upload()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								ui.Text(c, s.tr("Drop to attach files (paste or drag supported)")).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
+							})
+						}
+						s.composerSkillsStrip(c, p, "new", &s.newSkills)
 						s.composerAttachmentsStrip(c, p, "new", &s.newAttachments)
 						in := ui.TextAreaBase(c.Key("new-compose-input"), &s.newDraft).
 							Placeholder(s.tr("Ask anything…")).PlaceholderColor(p.TextSubtle).
@@ -262,49 +295,64 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								return s.handleComposerPaste(c, &s.newAttachments, pasted)
 							}).
 							OnTextKey(func(key ui.TextKey) bool {
+								if s.handleComposerSlashKey(key, newSlashTarget) {
+									return true
+								}
 								if key.Key != ui.KeyEnter || (key.Mods != 0 && key.Mods != ui.Cmd) || !s.connected || s.newSending || len(avail) == 0 {
 									return false
 								}
 								text := strings.TrimSpace(key.Text())
-								if (text == "" && len(s.newAttachments) == 0) || len(text) > app.MaxInput {
+								if (text == "" && len(s.newAttachments) == 0 && len(s.newSkills) == 0) || len(text) > app.MaxInput {
 									return true
 								}
 								s.newDraft = text
+								if s.tryExecuteHostSlashCommand(newSlashTarget) {
+									return true
+								}
 								s.sendNewSession()
 								return true
 							})
-						if s.newDraftFocus {
+						if s.newDraftFocus || s.newSlashMenu.refocusInput {
 							s.newDraftFocus = false
+							s.newSlashMenu.refocusInput = false
 							in.Focus()
 						}
 
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							// Attach image button (also supports Cmd+V paste & drag-and-drop)
-							attachBtn := ui.ButtonBase(c.Key("new-attach-image")).Label(s.tr("Attach images")).
-								Size(28, 28).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-							if attachBtn.Hovered() {
-								attachBtn.Background(p.SurfaceHover)
-							}
-							attachBtn.Children(func() {
-								ui.Icon(c, lucide.ImagePlus()).FontSize(14.5).TextColor(p.IconMuted)
-							}).OnClick(func() {
-								s.openImageAttachmentPicker(&s.newAttachments)
+						// Toolbar order (R-38 + Q-03): [Attachment] [Speed] [Permission] [Commands] — Spacer — [Model Capsule] [Send]
+						ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+							s.composerAttachmentButton(c, p, "new-attach-file", 26, &s.newAttachments)
+							s.composerSpeedToolbarBtn(c, p, "new-speed-ctl", s.newRuntime, s.newModel, s.newServiceTier, &s.newSpeedPopOpen, !s.connected || len(avail) == 0, func(next domain.ServiceTier) {
+								s.newServiceTier = next
 							})
-							overlay.Tooltip(c, attachBtn, s.tr("Attach images (or paste with Cmd+V)"), overlay.TooltipProps{})
+							s.composerPermToolbarBtn(c, p, "new-perm-ctl", effMode, &s.newPermMenuOpen, !s.connected, func(next domain.PermissionMode) {
+								s.newPermMode = next
+							})
+							if !p.Nebula { // v10 design toolbar has no slash/skills buttons; "/" still opens the menu
+								s.composerCommandToolbarButtons(c, p, newSlashTarget, 26)
+							}
 
 							ui.Spacer(c)
 
-							// Fused Codex-style single capsule ([Logo] Model Effort ⌄) opening Quick Slider Card -> 3-Pane Picker
+							newPickerDisabled := !s.connected || len(avail) == 0
+							newDisabledReason := ""
+							if !s.connected {
+								newDisabledReason = s.tr("Backend disconnected · Reconnect to switch agent / model")
+							} else if len(avail) == 0 {
+								newDisabledReason = s.tr("No available agents")
+							}
+
 							s.composerModelPopover(c, p, composerPickerOpts{
 								Key:            "new-unified-model",
 								AllowSwitchRT:  true,
+								Disabled:       newPickerDisabled,
+								DisabledReason: newDisabledReason,
 								RuntimeID:      s.newRuntime,
 								Model:          s.newModel,
 								FallbackModel:  rtCfg.Model,
 								Effort:         s.newEffort,
+								ModelEfforts:   s.newModelEfforts,
 								SpeedTier:      s.newServiceTier,
 								PermissionMode: effMode,
-								Disabled:       len(avail) == 0,
 								QuickOpen:      &s.newEffortPopOpen,
 								FullOpen:       &s.newModelPopOpen,
 								OnSelectModel: func(rt, model string) {
@@ -312,6 +360,13 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								},
 								OnSelectEffort: func(next domain.EffortLevel) {
 									s.newEffort = next
+									if s.newModelEfforts == nil {
+										s.newModelEfforts = make(map[string]domain.EffortLevel, 4)
+									}
+									effID := s.effectiveModelID(s.newRuntime, s.newModel, rtCfg.Model)
+									if k := domain.ModelEffortKey(s.newRuntime, effID); k != "" {
+										s.newModelEfforts[k] = next
+									}
 								},
 								OnSelectSpeed: func(next domain.ServiceTier) {
 									s.newServiceTier = next
@@ -321,31 +376,34 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								},
 							})
 
-							disabled := !s.connected || len(avail) == 0 || (strings.TrimSpace(s.newDraft) == "" && len(s.newAttachments) == 0) || len(s.newDraft) > app.MaxInput || s.newSending
-							sendBtn := ui.ButtonBase(c.Key("send-new-session")).Label(s.tr("Send")).Disabled(disabled).
-								Size(32, 32).Radius(16).Center().Shrink(0).Transition(uiButtonTransition)
-							if disabled {
-								sendBtn.Background(p.Primary.Alpha(0.32)).TextColor(p.PrimaryFg).Cursor(ui.CursorNotAllowed)
-							} else {
-								bg := p.Primary
-								if sendBtn.Pressed() {
-									bg = p.PrimaryPressed
-								} else if sendBtn.Hovered() {
-									bg = p.PrimaryHover
-								}
-								sendBtn.Background(bg).TextColor(p.PrimaryFg).Cursor(ui.CursorPointer)
+							disabled := !s.connected || len(avail) == 0 || (strings.TrimSpace(s.newDraft) == "" && len(s.newAttachments) == 0 && len(s.newSkills) == 0) || len(s.newDraft) > app.MaxInput || s.newSending
+							sendRad := float32(8)
+							if p.Nebula {
+								sendRad = 15
 							}
+							sendBtn := ui.ButtonBase(c.Key("send-new-session")).Label(s.tr("Send")).Disabled(disabled).
+								Size(30, 30).Radius(sendRad).Center().Shrink(0).Transition(p.Transition)
+							styleComposerSendButton(sendBtn, p, disabled, sendRad)
 							sendBtn.Children(func() {
 								if s.newSending {
 									spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(15)
 									spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 								} else {
-									ui.Icon(c, lucide.ArrowUp()).FontSize(16)
+									ui.Icon(c, lucide.ArrowUp()).FontSize(15)
 								}
-							}).OnClick(s.sendNewSession)
-							overlay.Tooltip(c, sendBtn, s.tr("Send"), overlay.TooltipProps{Hotkey: "mod+enter"})
+							}).OnClick(func() {
+								if !s.tryExecuteHostSlashCommand(newSlashTarget) {
+									s.sendNewSession()
+								}
+							})
+							sendTip := s.tr("Send")
+							if !s.connected {
+								sendTip = s.tr("Backend disconnected · Reconnecting…")
+							}
+							overlay.Tooltip(c, sendBtn, sendTip, overlay.TooltipProps{Hotkey: "mod+enter"})
 						})
 					})
+					s.composerSlashMenu(c, p, card, newSlashTarget)
 
 					// 3. Subtle Metadata Strip directly beneath Composer Card
 					ui.Row(c).FillWidth().Padding(0, 6).Gap(12).AlignItems(ui.Center).Children(func() {
@@ -365,22 +423,58 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						if proj.Branch != "" {
 							ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 								ui.Icon(c, lucide.GitBranch()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-								ui.Text(c, proj.Branch).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(150)
+								ui.Text(c, proj.Branch).Font("monospace").FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(150)
 							})
 						}
-
-						s.permissionModePopover(
-							c, p,
-							"new-meta-perm",
-							effMode,
-							&s.newPermMenuOpen,
-							overlay.Bottom,
-							false,
-							func(next domain.PermissionMode) {
-								s.newPermMode = next
-							},
-						)
 					})
+
+					// 4. Nebula Glass quick-start prompt cards (Spec 07-new-session)
+					if p.Nebula && len(avail) > 0 {
+						starters := []struct {
+							key, title, desc, prompt string
+							icon                     *ui.SVG
+						}{
+							{
+								key:    "new-start-arch",
+								title:  s.tr("Map the repository"),
+								desc:   s.tr("Explore key packages, build setup, and main entry points."),
+								prompt: s.tr("Explore this repository and summarize its structure, build steps, and entry points."),
+								icon:   lucide.FolderTree(),
+							},
+							{
+								key:    "new-start-changes",
+								title:  s.tr("Inspect recent changes"),
+								desc:   s.tr("Check git status and recent commits for risks or follow-ups."),
+								prompt: s.tr("Check git status and recent commits, and highlight anything that needs attention."),
+								icon:   lucide.GitCompare(),
+							},
+							{
+								key:    "new-start-tests",
+								title:  s.tr("Run tests and diagnose"),
+								desc:   s.tr("Run the test suite, locate failures, and propose minimal fixes."),
+								prompt: s.tr("Run the project test suite, explain any failures, and suggest minimal fixes."),
+								icon:   lucide.FlaskConical(),
+							},
+						}
+						ui.Row(c).FillWidth().Gap(10).Margin(8, 0, 0, 0).AlignItems(ui.Stretch).Children(func() {
+							for _, st := range starters {
+								item := st
+								card := ui.ButtonBase(c.Key(item.key)).Label(item.title).
+									Grow(1).Basis(0).Padding(12, 13).Gap(6).Radius(12).Column().AlignItems(ui.Start).Justify(ui.Start).
+									Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
+								if card.Hovered() {
+									card.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
+								}
+								card.Children(func() {
+									ui.Icon(c, item.icon).FontSize(15).TextColor(p.Accent).Shrink(0)
+									ui.Text(c, item.title).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…")
+									ui.Text(c, item.desc).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).MaxLines(3).Ellipsis("…")
+								}).OnClick(func() {
+									s.newDraft = item.prompt
+								})
+							}
+						})
+					}
 				})
 			})
 		})
@@ -403,32 +497,59 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	view := s.session(t.ID)
 	state := s.threadState(t.ID)
 	queued := s.queuedAgentRuns(t.ID)
-	_, hasActive := s.active(t.ID)
+	activeRun, hasActive := s.active(t.ID)
 
 	// Reserve clean bottom scroll inset so the newest message rests above the
 	// floating frosted-glass composer while older content scrolls transparently
-	// right behind the composer and floating jump-to-bottom pill.
-	bottomInset := float32(28)
+	// right behind the composer, floating plan capsule, and jump-to-bottom pill.
+	bottomInset := float32(76)
 	if t.TaskID == "" {
 		bottomInset = 156
+		if len(view.history) > 0 || hasActive || len(queued) > 0 {
+			bottomInset += 70
+		}
+		if ps, ok := latestThreadPlan(view.history); ok && ps.TotalSteps > 0 && view.planDismissedID != ps.EntryID && (hasActive || !ps.AllDone || view.planCapsuleOpen) {
+			bottomInset += 50
+		}
 		if len(view.attachments) > 0 {
 			bottomInset += 68
 		}
 	}
 	if len(s.snapshot.Approvals) > 0 {
-		bottomInset += 220
+		extra := float32(240)
+		for _, a := range s.snapshot.Approvals {
+			if a.Method == "item/tool/requestUserInput" {
+				extra = 300
+				break
+			}
+		}
+		bottomInset += extra
 	}
 
-	ui.Column(c.Key(t.ID + "/conversation")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(p.Canvas).Children(func() {
+	convBg := p.Canvas
+	if p.Nebula {
+		convBg = ui.Transparent
+	}
+	conversation := ui.Column(c.Key(t.ID + "/conversation")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(convBg)
+	view.sentMessage.lift = 0
+	if t.TaskID == "" && len(s.snapshot.Approvals) == 0 && view.sentMessageIsLatest(queued) {
+		// Keep the higher landing position after the animation settles. Use
+		// the pane's height so the composer and terminal drawer can share space.
+		const maxLift, minTimelineRoom = 96, 264
+		height := conversation.LayoutBounds().H
+		view.sentMessage.lift = min(maxLift, max(0, height-bottomInset-minTimelineRoom))
+		bottomInset += view.sentMessage.lift
+	}
+
+	conversation.Children(func() {
 		if len(view.history) == 0 && len(queued) == 0 && !hasActive {
 			s.welcomeCanvas(c, p, t, view, bottomInset)
 		} else {
 			s.timeline(c, p, t, view, queued, bottomInset)
 		}
+		scrolling := view.timelineScrolling(c)
 
-		// Floating transparent pass-through bottom dock: messages scroll visibly
-		// behind the empty gutters, around the jump-to-bottom pill, and through
-		// the frosted-glass composer card.
+		// Let the timeline scroll behind the floating dock and its gutters.
 		ui.Column(c.Key(t.ID + "/bottom-dock")).Absolute().Bottom(0).Left(0).Right(0).
 			PassThrough().Children(func() {
 			if len(view.history) > 0 && !view.list.AtEnd() {
@@ -448,12 +569,17 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 				}
 				ui.Row(c).FillWidth().Justify(ui.Center).Padding(0, 22, 10, 22).PassThrough().Children(func() {
 					jb := ui.ButtonBase(c.Key("jump-latest")).Label(jumpLabel).
-						Radius(999).Material(glass.Blur{Radius: 14}).
+						Radius(999).
 						Border(1, pillBorder).Shadow(0, 4, 14, 0, pillShadow).
-						Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+						Cursor(ui.CursorPointer).Transition(motion.Toward(motion.Popup(), motion.Top))
 					tint := pillTint
 					if jb.Hovered() || jb.Pressed() {
 						tint = pillHoverTint
+					}
+					if scrolling {
+						tint.A = 255
+					} else {
+						jb.Material(glass.Blur{Radius: 10})
 					}
 					jb.Children(func() {
 						ui.Row(c).Height(30).Padding(0, 13).Gap(5).Radius(999).AlignItems(ui.Center).
@@ -466,7 +592,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 			}
 
 			if len(s.snapshot.Approvals) > 0 {
-				ui.Scroll(c.Key("approvals")).MaxHeight(250).FillWidth().Shrink(0).PassThrough().Children(func() {
+				ui.Scroll(c.Key("approvals")).MaxHeight(340).FillWidth().Shrink(0).PassThrough().Children(func() {
 					ui.Column(c).FillWidth().Padding(4, 22, 6, 22).Gap(8).PassThrough().Children(func() {
 						chatLanePassThrough(c, func() {
 							ui.Column(c).FillWidth().Gap(8).Children(func() {
@@ -479,7 +605,11 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 				})
 			}
 
-			s.composer(c, p, t, state, view)
+			if t.TaskID == "" {
+				s.floatingPlanCapsule(c, p, t, view, activeRun, hasActive)
+			}
+
+			s.composer(c, p, t, state, view, scrolling)
 		})
 	})
 }
@@ -491,12 +621,10 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 	effEffort := s.effectiveThreadEffort(t)
 	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(28, 22, bottomInset+20, 22).Children(func() {
 		ui.Column(c).MaxWidth(600).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
 				projectBadge(c, proj, p.Dark, 38)
-				ui.Box(c).Width(1).Height(22).Background(p.Border)
-				ui.Box(c).Size(38, 38).Radius(10).Center().Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
-					modelLogo(c, t.Runtime, effModel, 22)
-				})
+				ui.Box(c).Size(4, 4).Radius(2).Background(p.BorderStrong)
+				heroOrbSquircle(c, p, "welcome-hero-orb-"+t.ID, 56, modelBrandSlug(t.Runtime, effModel))
 			})
 
 			ui.Column(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -504,24 +632,24 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 				ui.Text(c, s.tr("Describe the change and how to verify it.")).FontSize(13.5).TextColor(p.TextMuted).TextAlign(ui.Center)
 			})
 
-			ui.Row(c).Wrap().Justify(ui.Center).Gap(8).AlignItems(ui.Center).Children(func() {
-				if t.Branch != "" {
-					display.Tag(c, t.Branch, display.TagProps{Icon: lucide.GitBranch(), Variant: display.TagOutlined, Size: ltheme.Middle})
+			ui.Row(c).Wrap().Justify(ui.Center).Gap(7).AlignItems(ui.Center).Children(func() {
+				if branch := displayThreadBranch(t, proj); branch != "" {
+					display.Tag(c, branch, display.TagProps{Icon: lucide.GitBranch(), Variant: display.TagOutlined, Size: ltheme.Middle})
 				} else {
 					display.Tag(c, s.tr("Local folder"), display.TagProps{Icon: lucide.Folder(), Variant: display.TagOutlined, Size: ltheme.Middle})
 				}
-				ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(6).AlignItems(ui.Center).
+				ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
 					Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 					modelLogo(c, t.Runtime, effModel, 13)
 					ui.Text(c, modelLabel).FontSize(11.5).FontWeight(520).TextColor(p.Text).SingleLine()
 				})
 				if t.Role != "reviewer" && effEffort != domain.EffortDefault {
-					effBg, effBorder, effFg := p.AccentSurface, p.Accent.Alpha(0.32), p.Accent
+					effBg, effBorder, effFg := p.Surface, p.Border, p.Text
 					if effEffort == domain.EffortUltra {
 						uc := ultraAccentColor(p.Dark)
 						effBg, effBorder, effFg = uc.Alpha(0.14), uc.Alpha(0.40), uc
 					}
-					ui.Row(c).Height(24).Padding(0, 8).Gap(5).Radius(6).AlignItems(ui.Center).
+					ui.Row(c).Height(24).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).
 						Background(effBg).Border(1, effBorder).Children(func() {
 						ui.Icon(c, lucide.Lightbulb()).FontSize(12).TextColor(effFg).Shrink(0)
 						ui.Text(c, s.effortLabel(effEffort)).FontSize(11).FontWeight(580).TextColor(effFg).SingleLine()
@@ -531,7 +659,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 					s.permissionModeBadge(c, p, s.effectiveThreadMode(t))
 				}
 				if t.Worktree != "" {
-					ui.Row(c).Height(24).Padding(0, 4, 0, 8).Gap(4).Radius(6).AlignItems(ui.Center).
+					ui.Row(c).Height(24).Padding(0, 5, 0, 8).Gap(4).Radius(7).AlignItems(ui.Center).
 						Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 						ui.Text(c, t.Worktree).Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(210)
 						action.CopyButton(c.Key("welcome-copy-wt"), t.Worktree, action.CopyButtonProps{Size: ltheme.Small})
@@ -540,30 +668,40 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 			})
 
 			if t.TaskID == "" {
-				starters := []struct{ key, title, prompt string }{
-					{"starter-arch", s.tr("Map the repository"), s.tr("Inspect this repository structure, build setup, and key entry points, then summarize how it works.")},
-					{"starter-diff", s.tr("Review local changes"), s.tr("Inspect the current git status and recent commits, and highlight anything that needs attention.")},
-					{"starter-test", s.tr("Run tests & fix issues"), s.tr("Run the test suite, report any failures with root causes, and propose minimal fixes.")},
+				starters := []struct {
+					key, title, prompt string
+					icon               *ui.SVG
+				}{
+					{"starter-arch", s.tr("Map the repository"), s.tr("Inspect this repository structure, build setup, and key entry points, then summarize how it works."), lucide.Layers()},
+					{"starter-diff", s.tr("Review local changes"), s.tr("Inspect the current git status and recent commits, and highlight anything that needs attention."), lucide.FileDiff()},
+					{"starter-test", s.tr("Run tests & fix issues"), s.tr("Run the test suite, report any failures with root causes, and propose minimal fixes."), lucide.Terminal()},
 				}
-				ui.Row(c).Wrap().Justify(ui.Center).Gap(8).FillWidth().Margin(6, 0, 0, 0).Children(func() {
+				ui.Row(c).Wrap().Justify(ui.Center).Gap(10).FillWidth().Margin(6, 0, 0, 0).Children(func() {
 					for _, st := range starters {
 						item := st
-						card := layout.Block(c.Key(item.key), layout.BlockProps{
-							Variant:   layout.BlockOutlined,
-							Clickable: true,
-						}).Width(186).Padding(10, 12).Gap(4).Radius(10)
+						card := ui.ButtonBase(c.Key(item.key)).Label(item.title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
+							Width(188).Padding(12, 13).Gap(7).Radius(10).
+							Background(p.SurfaceRaised).Border(1, p.Border).
+							Cursor(ui.CursorPointer).Transition(p.Transition)
+						if card.Hovered() {
+							card.Background(p.Surface).BorderColor(p.BorderStrong)
+						}
 						card.Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Icon(c, lucide.Sparkles()).FontSize(13).TextColor(p.Accent).Shrink(0)
-								ui.Text(c, item.title).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…")
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Box(c).Size(23, 23).Radius(6).Center().Shrink(0).
+									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+									ui.Icon(c, item.icon).FontSize(13).TextColor(p.Text)
+								})
+								ui.Text(c, item.title).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
 							})
-							ui.Text(c, item.prompt).FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
+							ui.Text(c, item.prompt).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
 						}).OnClick(func() {
 							v.draft = item.prompt
 							s.changeDraft(t.ID)
 						})
 					}
 				})
+				s.welcomeProviderReadinessStrip(c, p)
 			}
 		})
 	})
@@ -571,7 +709,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 
 func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *sessionView, queued []domain.Run, bottomInset float32) {
 	v.list.FollowEnd = true
-	rows := s.buildTimelineRows(t.ID, v.history)
+	rows := s.timelineListRows(t.ID, v)
 	hasOlder := v.older
 	offset := 0
 	if hasOlder {
@@ -607,24 +745,37 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			}
 			idx := i - offset
 			if hasQueue && idx == len(rows) {
+				if i > 0 {
+					ui.Box(c).Height(16)
+				}
 				s.queuedStack(c, p, t, v, queued)
 				return
 			}
 			row := rows[idx]
-			switch row.kind {
-			case timelineRowWorkHeader:
-				s.workHeaderRow(c, p, t, v, row)
-			case timelineRowLiveStatus:
-				s.liveStatusRow(c, p, t, v, row)
-			case timelineRowToolGroup:
-				s.toolGroup(c, p, v, row.tools)
-			case timelineRowSubagentGroup:
-				s.subagentGroup(c, p, t, v, row.tools)
-			default:
-				s.entry(c, p, t, v, row.entry, row.forceHeader)
+			gap := row.gap
+			if idx == 0 && hasOlder {
+				gap = 16
 			}
+			if gap > 0 {
+				ui.Box(c).Height(gap)
+			}
+			s.renderTimelineListRow(c, p, t, v, row)
 		})
-	}).Grow(1).MinHeight(0).Fill().Padding(18, 22, bottomInset, 22).Gap(16).Label(s.tr("Conversation"))
+	}).Grow(1).MinHeight(0).Fill().Padding(18, 22, bottomInset, 22).
+		TrackScroll(&v.timelineScroll).Label(s.tr("Conversation"))
+}
+
+func (v *sessionView) timelineScrolling(c *ui.Context) bool {
+	now := c.Now()
+	if y := v.timelineScroll.Y; y != v.lastTimelineY {
+		v.lastTimelineY = y
+		v.scrollUntil = now.Add(150 * time.Millisecond)
+	}
+	if delay := v.scrollUntil.Sub(now); delay > 0 {
+		c.After(delay)
+		return true
+	}
+	return false
 }
 
 type timelineRowKind int
@@ -632,22 +783,269 @@ type timelineRowKind int
 const (
 	timelineRowEntry timelineRowKind = iota
 	timelineRowToolGroup
+	timelineRowToolStep
 	timelineRowSubagentGroup
 	timelineRowWorkHeader
 	timelineRowLiveStatus
+	timelineRowNowLine
+	timelineRowInterruptedBar
+	timelineRowChanges
 )
 
 type timelineRow struct {
-	kind        timelineRowKind
-	key         string
-	runID       string
-	entry       domain.Entry
-	tools       []domain.Entry
-	folded      []timelineRow
-	isLive      bool
-	forceHeader bool
-	startedAt   time.Time
-	duration    time.Duration
+	kind          timelineRowKind
+	key           string
+	runID         string
+	entry         domain.Entry
+	tools         []domain.Entry
+	folded        []timelineRow
+	warnings      []string
+	isLive        bool
+	forceHeader   bool
+	startedAt     time.Time
+	duration      time.Duration
+	toolSummary   *toolGroupSummary
+	turnChanges   *domain.TurnChanges
+	changeTree    []*changeTreeNode
+	parallelTotal int
+	parallelIndex int
+	traceStats    turnTraceStats
+}
+
+type timelineListRowKind uint8
+
+const (
+	timelineListContent timelineListRowKind = iota
+	timelineListTool
+	timelineListDivider
+)
+
+type timelineListRow struct {
+	kind      timelineListRowKind
+	key       string
+	model     *timelineRow
+	gap       float32
+	folded    bool
+	toolIndex int
+}
+
+func isTraceStepRow(r *timelineRow) bool {
+	if r == nil {
+		return false
+	}
+	switch r.kind {
+	case timelineRowToolGroup, timelineRowToolStep:
+		return true
+	case timelineRowEntry:
+		return r.entry.Kind == "reasoning"
+	default:
+		return false
+	}
+}
+
+func (s *desktop) timelineListRows(threadID string, v *sessionView) []timelineListRow {
+	rows := s.cachedTimelineRows(threadID, v.history)
+	cache := &s.timelineCache
+	if cache.listRows != nil && maps.Equal(cache.expanded, v.expanded) {
+		return cache.listRows
+	}
+
+	// Hand each visible detail to the same virtual list, so opening a long
+	// tool group does not turn it into a single oversized row.
+	listRows := make([]timelineListRow, 0, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		gap := float32(14)
+		if i == 0 {
+			gap = 0
+		} else {
+			prev := &rows[i-1]
+			switch {
+			case isTraceStepRow(row) && (isTraceStepRow(prev) || prev.kind == timelineRowLiveStatus || prev.kind == timelineRowWorkHeader):
+				gap = 2
+			case row.kind == timelineRowNowLine || row.kind == timelineRowInterruptedBar:
+				gap = 6
+			case row.kind == timelineRowSubagentGroup && (isTraceStepRow(prev) || prev.kind == timelineRowLiveStatus):
+				gap = 6
+			case row.kind == timelineRowChanges:
+				gap = 10
+			}
+		}
+		listRows = appendTimelineListRows(listRows, row, v.expanded, gap, false)
+		if len(row.folded) > 0 && v.expanded[row.key] {
+			fgap := float32(4)
+			for j := range row.folded {
+				if j > 0 {
+					if isTraceStepRow(&row.folded[j]) && isTraceStepRow(&row.folded[j-1]) {
+						fgap = 2
+					} else {
+						fgap = 7
+					}
+				}
+				listRows = appendTimelineListRows(listRows, &row.folded[j], v.expanded, fgap, true)
+			}
+			listRows = append(listRows, timelineListRow{kind: timelineListDivider, key: row.key + "/divider", gap: 10})
+		}
+	}
+	cache.expanded = maps.Clone(v.expanded)
+	cache.listRows = listRows
+	return listRows
+}
+
+func appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded map[string]bool, gap float32, folded bool) []timelineListRow {
+	rows = append(rows, timelineListRow{kind: timelineListContent, key: row.key, model: row, gap: gap, folded: folded})
+	if row.kind == timelineRowToolGroup && expanded[row.key+"/group"] {
+		for i, tool := range row.tools {
+			rows = append(rows, timelineListRow{kind: timelineListTool, key: row.key + "/tool/" + tool.ID, model: row, toolIndex: i})
+		}
+	}
+	return rows
+}
+
+func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+	switch row.kind {
+	case timelineListTool:
+		s.toolGroupEntry(c, p, v, row.model, row.toolIndex)
+		return
+	case timelineListDivider:
+		workDivider(c, p)
+		return
+	}
+
+	model := row.model
+	switch model.kind {
+	case timelineRowWorkHeader:
+		if model.isLive {
+			s.workHeaderRow(c, p, t, v, *model)
+		} else {
+			s.v1TurnSummary(c, p, t, v, *model)
+		}
+	case timelineRowLiveStatus:
+		s.liveStatusRow(c, p, t, v, *model)
+	case timelineRowNowLine:
+		s.v1NowLine(c, p, t, v, *model)
+	case timelineRowInterruptedBar:
+		s.v1InterruptedBar(c, p, t, v, *model)
+	case timelineRowToolGroup:
+		s.toolGroup(c, p, v, model)
+	case timelineRowToolStep:
+		s.v1StepRow(c, p, v, model)
+	case timelineRowSubagentGroup:
+		s.subagentGroup(c, p, t, v, model.tools)
+	case timelineRowChanges:
+		s.turnChangesCard(c, p, t, v, *model)
+	default:
+		if row.folded {
+			switch model.entry.Kind {
+			case "reasoning":
+				s.reasoningEntry(c, p, t, v, model.entry, false)
+				return
+			case "assistant":
+				s.foldedPreambleEntry(c, p, t, model.entry)
+				return
+			}
+		}
+		s.entry(c, p, t, v, *model)
+	}
+}
+
+type timelineCache struct {
+	threadID string
+	history  []domain.Entry
+	runs     []domain.Run
+	rows     []timelineRow
+	expanded map[string]bool
+	listRows []timelineListRow
+}
+
+func (s *desktop) cachedTimelineRows(threadID string, history []domain.Entry) []timelineRow {
+	cache := &s.timelineCache
+	runs := s.snapshot.Runs
+	if cache.rows != nil && cache.threadID == threadID &&
+		slices.EqualFunc(cache.history, history, sameTimelineEntry) &&
+		slices.EqualFunc(cache.runs, runs, sameTimelineRun) {
+		return cache.rows
+	}
+	cache.threadID = threadID
+	cache.history = slices.Clone(history)
+	cache.runs = slices.Clone(runs)
+	cache.rows = s.buildTimelineRows(threadID, history)
+	cache.listRows = nil
+	return cache.rows
+}
+
+func sameIntPtr(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func sameTimelineEntry(a, b domain.Entry) bool {
+	return a.Seq == b.Seq && a.ID == b.ID && a.RunID == b.RunID && a.Kind == b.Kind &&
+		a.Title == b.Title && a.Text == b.Text && a.Status == b.Status &&
+		a.StartedAt.Equal(b.StartedAt) && a.EndedAt.Equal(b.EndedAt) &&
+		sameIntPtr(a.ExitCode, b.ExitCode) &&
+		a.OutputLines == b.OutputLines && a.OutputBytes == b.OutputBytes &&
+		slices.Equal(a.Attachments, b.Attachments) && slices.Equal(a.Skills, b.Skills)
+}
+
+func sameTimelineRun(a, b domain.Run) bool {
+	return a.ID == b.ID && a.ThreadID == b.ThreadID && a.Kind == b.Kind && a.TaskID == b.TaskID &&
+		a.State == b.State && a.StartedAt == b.StartedAt && a.CreatedAt == b.CreatedAt && a.FinishedAt == b.FinishedAt
+}
+
+// markParallelSteps annotates consecutive overlapping timelineRowToolStep rows
+// so V1 renders a 2px cyan left rail + `并行 n` cap (SPEC §5.1, §5.4).
+func markParallelSteps(rows []timelineRow) {
+	isRunningStatus := func(st string) bool {
+		low := strings.ToLower(strings.TrimSpace(st))
+		return low == "inprogress" || low == "running"
+	}
+	overlaps := func(a, b timelineRow) bool {
+		if a.kind != timelineRowToolStep || b.kind != timelineRowToolStep || len(a.tools) == 0 || len(b.tools) == 0 {
+			return false
+		}
+		ea := a.tools[len(a.tools)-1]
+		eb := b.tools[0]
+		if isRunningStatus(ea.Status) && isRunningStatus(eb.Status) {
+			return true
+		}
+		if !ea.StartedAt.IsZero() && !ea.EndedAt.IsZero() && !eb.StartedAt.IsZero() {
+			return eb.StartedAt.Before(ea.EndedAt)
+		}
+		return false
+	}
+	for i := 0; i < len(rows); {
+		if rows[i].kind != timelineRowToolStep {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(rows) && overlaps(rows[j-1], rows[j]) {
+			j++
+		}
+		if count := j - i; count >= 2 {
+			for k := 0; k < count; k++ {
+				rows[i+k].parallelTotal = count
+				rows[i+k].parallelIndex = k
+			}
+		}
+		i = j
+	}
+}
+
+// demoteSingletonExploreGroups turns any 1-entry ExploreGroup into a clean standalone
+// StepLine so a single `Read README.md` doesn't get wrapped in an unnecessary group header.
+func demoteSingletonExploreGroups(rows []timelineRow) {
+	for i := range rows {
+		if rows[i].kind == timelineRowToolGroup && len(rows[i].tools) == 1 {
+			rows[i].kind = timelineRowToolStep
+		}
+	}
 }
 
 func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []timelineRow {
@@ -656,8 +1054,14 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		if e.Kind == "usage" || (e.Kind == "result" && e.Status == string(domain.Completed) && e.Text == "") {
 			continue
 		}
-		if (e.Kind == "assistant" || e.Kind == "reasoning") && strings.TrimSpace(e.Text) == "" {
+		if e.Kind == "assistant" && strings.TrimSpace(e.Text) == "" {
 			continue
+		}
+		if e.Kind == "reasoning" && strings.TrimSpace(e.Text) == "" {
+			// SPEC §5.3: Skip empty reasoning shorter than 2.5s.
+			if entryDuration(e, time.Now(), false) < 2500*time.Millisecond {
+				continue
+			}
 		}
 		if e.Kind == "input" && e.RunID != "" {
 			if r, ok := s.run(e.RunID); ok && (r.State == domain.Queued || (r.State == domain.Cancelled && r.Kind == "agent" && r.TaskID == "")) {
@@ -680,16 +1084,40 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			})
 			continue
 		}
-		if e.Kind == "tool" && e.RunID != "" && len(raw) > 0 {
-			prev := &raw[len(raw)-1]
-			if prev.kind == timelineRowToolGroup && prev.runID == e.RunID {
-				prev.tools = append(prev.tools, e)
+		if e.Kind == "tool" {
+			pt := s.classifyToolEntry(e)
+			// SPEC §5.4: ONLY consecutive read-only exploration steps without real errors join ExploreGroup.
+			if pt.IsExplore && !pt.IsRealError {
+				if e.RunID != "" && len(raw) > 0 {
+					prev := &raw[len(raw)-1]
+					if prev.kind == timelineRowToolGroup && prev.runID == e.RunID {
+						prev.tools = append(prev.tools, e)
+						continue
+					}
+				}
+				raw = append(raw, timelineRow{
+					kind:  timelineRowToolGroup,
+					key:   e.ID,
+					runID: e.RunID,
+					tools: []domain.Entry{e},
+				})
 				continue
 			}
-		}
-		if e.Kind == "tool" {
+			// Standalone step (edit / script / build / test / cmd / mcp / web / image / real failure):
+			// merge consecutive identical settled steps into ×n repeat badge (SPEC §5.4).
+			if e.RunID != "" && len(raw) > 0 && !pt.IsRunning && !pt.IsRealError && !pt.IsInterrupted && pt.Object != "" {
+				prev := &raw[len(raw)-1]
+				if prev.kind == timelineRowToolStep && prev.runID == e.RunID && len(prev.tools) > 0 {
+					prevPT := s.classifyToolEntry(prev.tools[len(prev.tools)-1])
+					if !prevPT.IsRunning && !prevPT.IsRealError && !prevPT.IsInterrupted &&
+						prevPT.Category == pt.Category && prevPT.Object == pt.Object && prevPT.ObjectSub == pt.ObjectSub {
+						prev.tools = append(prev.tools, e)
+						continue
+					}
+				}
+			}
 			raw = append(raw, timelineRow{
-				kind:  timelineRowToolGroup,
+				kind:  timelineRowToolStep,
 				key:   e.ID,
 				runID: e.RunID,
 				tools: []domain.Entry{e},
@@ -703,13 +1131,35 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			entry: e,
 		})
 	}
+	demoteSingletonExploreGroups(raw)
 
-	out := make([]timelineRow, 0, len(raw)+4)
+	out := make([]timelineRow, 0, len(raw)+6)
+	warnings := make(map[string][]string)
+	worktree := ""
+	for _, th := range s.snapshot.Threads {
+		if th.ID == threadID {
+			worktree = th.Worktree
+			break
+		}
+	}
 	activeRun, hasActive := s.active(threadID)
 	emittedActive := false
 	for i := 0; i < len(raw); {
 		item := raw[i]
 		if item.runID == "" {
+			if item.kind == timelineRowEntry && item.entry.Kind == "changes" {
+				if parsed, ok := domain.ParseTurnChanges(item.entry.Text); ok && len(parsed.Files) > 0 {
+					tc := parsed
+					out = append(out, timelineRow{
+						kind:        timelineRowChanges,
+						key:         "turn-changes/" + item.key,
+						turnChanges: &tc,
+						changeTree:  buildChangeTree(tc.Files),
+					})
+				}
+				i++
+				continue
+			}
 			out = append(out, item)
 			i++
 			continue
@@ -728,23 +1178,42 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			out = append(out, span[0])
 			startIdx = 1
 		}
-		body := span[startIdx:]
+		var turnChanges *domain.TurnChanges
+		body := slices.DeleteFunc(span[startIdx:], func(row timelineRow) bool {
+			e := row.entry
+			if row.kind == timelineRowEntry && e.Kind == "changes" {
+				if parsed, ok := domain.ParseTurnChanges(e.Text); ok && len(parsed.Files) > 0 {
+					tc := parsed
+					turnChanges = &tc
+				}
+				return true
+			}
+			if e.Kind != "diagnostic" || !strings.EqualFold(strings.TrimSpace(e.Title), "warning") {
+				return false
+			}
+			obj, trailing := splitLeadingJSONObject(e.Text)
+			if message := runtimeEventMessage(obj, trailing); message != "" {
+				if pth := jsonStringField(obj, "path"); pth != "" && !strings.Contains(message, pth) {
+					message += "\n" + pth
+				}
+				if !slices.Contains(warnings[runID], message) {
+					warnings[runID] = append(warnings[runID], message)
+				}
+			}
+			return true
+		})
+		markParallelSteps(body)
 		startedAt, duration, isLive := s.runWorkTiming(runID, history)
+		runState := s.runStateFor(runID)
 
 		if isLive {
-			// Active turn: show live ticking header + hairline divider at top,
-			// anchor the live agent status + speed indicator directly beneath
-			// the divider, and stream tool calls / assistant output below it.
+			// Active V1 Breathing Trace turn:
+			// Quiet agent identity row at top, live steps/groups/subagents in the middle,
+			// and ONE bottom NowLine (`timelineRowNowLine`) as the sole "is it alive" bar!
 			if hasActive && runID == activeRun.ID {
 				emittedActive = true
 			}
-			out = append(out, timelineRow{
-				kind:      timelineRowWorkHeader,
-				key:       "work-hdr/" + runID,
-				runID:     runID,
-				isLive:    true,
-				startedAt: startedAt,
-			})
+			_ = startedAt
 			out = append(out, timelineRow{
 				kind:   timelineRowLiveStatus,
 				key:    "live-status/" + runID,
@@ -752,29 +1221,20 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				isLive: true,
 			})
 			out = append(out, body...)
-			continue
-		}
-
-		if len(body) == 0 {
-			continue
-		}
-
-		// Preserve any user-authored steering messages inline; never hide them inside a collapsed work group.
-		hasSteer := false
-		for _, b := range body {
-			if b.kind == timelineRowEntry && b.entry.Kind == "steer" {
-				hasSteer = true
-				break
-			}
-		}
-		if hasSteer {
 			out = append(out, timelineRow{
-				kind:     timelineRowWorkHeader,
-				key:      "work-hdr/" + runID,
-				runID:    runID,
-				duration: duration,
+				kind:   timelineRowNowLine,
+				key:    "now-line/" + runID,
+				runID:  runID,
+				isLive: true,
 			})
-			out = append(out, body...)
+			continue
+		}
+
+		if turnChanges == nil {
+			turnChanges = s.extractTurnChangesFromTools(body, worktree)
+		}
+
+		if len(body) == 0 && len(warnings[runID]) == 0 && turnChanges == nil {
 			continue
 		}
 
@@ -785,12 +1245,97 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		}
 		workAndReply := body[:tailResultStart]
 		trailingResults := body[tailResultStart:]
+		traceStats := s.collectTurnTraceStats(workAndReply, turnChanges)
 
-		// Keep the final assistant output cleanly visible below the hairline divider
-		// and fold ONLY intermediate steps (reasoning, tool calls, earlier preambles).
-		// Also recover legacy AGY/Claude turns whose updated assistant entry retained
-		// an earlier Seq than its tool calls so final output is never folded away.
-		var folded []timelineRow
+		// Detect interrupted or failed turn from runState or trailing result entries.
+		isInterruptedTurn := runState == domain.Interrupted
+		isFailedTurn := runState == domain.Failed
+		if !isInterruptedTurn && !isFailedTurn {
+			for _, tr := range trailingResults {
+				switch domain.State(tr.entry.Status) {
+				case domain.Interrupted:
+					isInterruptedTurn = true
+				case domain.Failed:
+					isFailedTurn = true
+				}
+			}
+		}
+
+		// Preserve any user-authored steering messages inline; never hide them inside a collapsed work group.
+		hasSteer := false
+		for _, b := range workAndReply {
+			if b.kind == timelineRowEntry && b.entry.Kind == "steer" {
+				hasSteer = true
+				break
+			}
+		}
+
+		// SPEC §5.7 / §5.8: Interrupted turns NEVER fold! Keep every executed step visible
+		// plus a bottom V1 interrupted continuation bar (`v1InterruptedBar`).
+		if isInterruptedTurn {
+			var intrDetail domain.Entry
+			for _, tr := range trailingResults {
+				if strings.TrimSpace(tr.entry.Text) != "" {
+					intrDetail = tr.entry
+					break
+				}
+			}
+			if len(workAndReply) > 0 || duration > 0 || len(warnings[runID]) > 0 {
+				out = append(out, timelineRow{
+					kind:       timelineRowWorkHeader,
+					key:        "work-hdr/" + runID,
+					runID:      runID,
+					duration:   duration,
+					traceStats: traceStats,
+				})
+			}
+			out = append(out, workAndReply...)
+			out = append(out, timelineRow{
+				kind:       timelineRowInterruptedBar,
+				key:        "intr-bar/" + runID,
+				runID:      runID,
+				entry:      intrDetail,
+				duration:   duration,
+				traceStats: traceStats,
+			})
+			if turnChanges != nil {
+				out = append(out, timelineRow{
+					kind:        timelineRowChanges,
+					key:         "turn-changes/" + runID,
+					runID:       runID,
+					turnChanges: turnChanges,
+					changeTree:  buildChangeTree(turnChanges.Files),
+				})
+			}
+			continue
+		}
+
+		// SPEC §5.7 / §5.8: Failed turns and steered turns keep all executed steps visible in place.
+		if isFailedTurn || hasSteer {
+			out = append(out, timelineRow{
+				kind:       timelineRowWorkHeader,
+				key:        "work-hdr/" + runID,
+				runID:      runID,
+				duration:   duration,
+				traceStats: traceStats,
+			})
+			out = append(out, workAndReply...)
+			out = append(out, trailingResults...)
+			if turnChanges != nil {
+				out = append(out, timelineRow{
+					kind:        timelineRowChanges,
+					key:         "turn-changes/" + runID,
+					runID:       runID,
+					turnChanges: turnChanges,
+					changeTree:  buildChangeTree(turnChanges.Files),
+				})
+			}
+			continue
+		}
+
+		// Completed turn: separate intermediate steps from final assistant replies
+		// (preserving legacy AGY/Claude out-of-order assistant recovery).
+		var interSteps []timelineRow
 		var finalReplies []timelineRow
 		if len(workAndReply) > 0 {
 			trailStart := len(workAndReply)
@@ -799,7 +1344,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			}
 			if trailStart < len(workAndReply) {
 				if trailStart > 0 {
-					folded = append([]timelineRow(nil), workAndReply[:trailStart]...)
+					interSteps = append([]timelineRow(nil), workAndReply[:trailStart]...)
 				}
 				finalReplies = append([]timelineRow(nil), workAndReply[trailStart:]...)
 				finalReplies[0].forceHeader = true
@@ -815,48 +1360,120 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 					reply := workAndReply[lastAsstIdx]
 					reply.forceHeader = true
 					finalReplies = []timelineRow{reply}
-					folded = make([]timelineRow, 0, len(workAndReply)-1)
-					folded = append(folded, workAndReply[:lastAsstIdx]...)
-					folded = append(folded, workAndReply[lastAsstIdx+1:]...)
+					interSteps = make([]timelineRow, 0, len(workAndReply)-1)
+					interSteps = append(interSteps, workAndReply[:lastAsstIdx]...)
+					interSteps = append(interSteps, workAndReply[lastAsstIdx+1:]...)
 				} else {
-					// Ended on tools/reasoning without any assistant reply (e.g., interrupted mid-tool).
-					folded = append([]timelineRow(nil), workAndReply...)
+					interSteps = append([]timelineRow(nil), workAndReply...)
 				}
 			}
 		}
 
-		out = append(out, timelineRow{
-			kind:     timelineRowWorkHeader,
-			key:      "work-hdr/" + runID,
-			runID:    runID,
-			folded:   folded,
-			duration: duration,
-		})
+		// SPEC §5.7 Short Turn Rule:
+		// Fold intermediate steps into the 32px TurnSummary receipt ONLY when >3 steps
+		// (or has subagents / reasoning thoughts / earlier preamble messages);
+		// simple short turns (≤3 steps, no subagents/thoughts) stay crisp & inline!
+		hasPreamble := false
+		for _, r := range interSteps {
+			if r.kind == timelineRowEntry && r.entry.Kind == "assistant" {
+				hasPreamble = true
+				break
+			}
+		}
+		shouldFold := len(interSteps) > 0 && (traceStats.Steps > 3 || traceStats.Subagents > 0 || traceStats.ThoughtCount > 0 || hasPreamble)
+
+		if shouldFold {
+			out = append(out, timelineRow{
+				kind:       timelineRowWorkHeader,
+				key:        "work-hdr/" + runID,
+				runID:      runID,
+				folded:     interSteps,
+				duration:   duration,
+				traceStats: traceStats,
+			})
+		} else {
+			if len(warnings[runID]) > 0 && len(finalReplies) == 0 {
+				out = append(out, timelineRow{
+					kind:       timelineRowWorkHeader,
+					key:        "work-hdr/" + runID,
+					runID:      runID,
+					duration:   duration,
+					traceStats: traceStats,
+				})
+			}
+			if len(interSteps) > 0 {
+				out = append(out, interSteps...)
+			} else if duration > 0 && len(warnings[runID]) == 0 {
+				out = append(out, timelineRow{
+					kind:       timelineRowWorkHeader,
+					key:        "work-hdr/" + runID,
+					runID:      runID,
+					duration:   duration,
+					traceStats: traceStats,
+				})
+			}
+		}
 		out = append(out, finalReplies...)
 		out = append(out, trailingResults...)
-	}
-	if hasActive && !emittedActive {
-		start := activeRun.StartedAt
-		if start.IsZero() {
-			start = activeRun.CreatedAt
-		}
-		if activeRun.State != domain.NeedsReconcile {
+		if turnChanges != nil {
 			out = append(out, timelineRow{
-				kind:      timelineRowWorkHeader,
-				key:       "work-hdr/" + activeRun.ID,
-				runID:     activeRun.ID,
-				isLive:    true,
-				startedAt: start,
+				kind:        timelineRowChanges,
+				key:         "turn-changes/" + runID,
+				runID:       runID,
+				turnChanges: turnChanges,
+				changeTree:  buildChangeTree(turnChanges.Files),
 			})
 		}
+	}
+	if hasActive && !emittedActive {
 		out = append(out, timelineRow{
 			kind:   timelineRowLiveStatus,
 			key:    "live-status/" + activeRun.ID,
 			runID:  activeRun.ID,
 			isLive: true,
 		})
+		out = append(out, timelineRow{
+			kind:   timelineRowNowLine,
+			key:    "now-line/" + activeRun.ID,
+			runID:  activeRun.ID,
+			isLive: true,
+		})
 	}
+	placeTurnWarnings(out, warnings)
 	return out
+}
+
+func placeTurnWarnings(rows []timelineRow, warnings map[string][]string) {
+	// For an active run, anchor warnings directly on its unified live status header
+	// so we never render a duplicate agent header row on streaming/preamble replies.
+	// Once the run settles (liveStatusRow disappears), anchor warnings on the final
+	// visible reply header (or fall back to the work header if there is no reply).
+	for i := range rows {
+		row := &rows[i]
+		if row.kind != timelineRowLiveStatus {
+			continue
+		}
+		if messages := warnings[row.runID]; len(messages) > 0 {
+			row.warnings = messages
+			delete(warnings, row.runID)
+		}
+	}
+	for _, kind := range [...]timelineRowKind{timelineRowEntry, timelineRowWorkHeader} {
+		if len(warnings) == 0 {
+			return
+		}
+		for i := range rows {
+			row := &rows[i]
+			if row.kind != kind || (kind == timelineRowEntry && row.entry.Kind != "assistant") {
+				continue
+			}
+			if messages := warnings[row.runID]; len(messages) > 0 {
+				row.warnings = messages
+				row.forceHeader = row.forceHeader || kind == timelineRowEntry
+				delete(warnings, row.runID)
+			}
+		}
+	}
 }
 
 func (s *desktop) runWorkTiming(runID string, history []domain.Entry) (time.Time, time.Duration, bool) {
@@ -942,15 +1559,140 @@ func (s *desktop) workHeaderLabel(d time.Duration, live bool) string {
 	return s.tr("Work details")
 }
 
-// workHeaderRow renders the Codex × Synara turn-work status header and full-width
-// hairline divider ("已工作 56 秒" / "正在工作 12 秒" + 1px divider). For settled turns
-// with intermediate reasoning, tools, or preambles, clicking the label smoothly expands
-// the folded work directly above the divider.
-func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+func countReasoningInRows(rows []timelineRow) int {
+	n := 0
+	for _, r := range rows {
+		if r.kind == timelineRowEntry && r.entry.Kind == "reasoning" && strings.TrimSpace(r.entry.Text) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func isRunActivelyThinking(history []domain.Entry, runID string) bool {
+	if runID == "" {
+		return false
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		e := history[i]
+		if e.RunID != runID {
+			continue
+		}
+		switch e.Kind {
+		case "usage", "event", "diagnostic", "plan", "changes":
+			continue
+		case "reasoning":
+			return e.Status == "" || e.Status == "inProgress" || e.Status == "running"
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// messageAppear returns the arrival progress (0→1, ease-out over 240ms) of an assistant
+// message and whether it was first seen while streaming. History and already-seen
+// messages return 1 at once; ReduceMotion disables the motion.
+func (s *desktop) messageAppear(c *ui.Context, id string, streaming, reduceMotion bool) (float32, bool) {
+	if s.msgAppear == nil || len(s.msgAppear) > 4096 {
+		s.msgAppear = make(map[string]time.Time, 64)
+	}
+	at, ok := s.msgAppear[id]
+	if !ok {
+		if streaming {
+			at = c.Now()
+		}
+		s.msgAppear[id] = at
+	}
+	if at.IsZero() {
+		return 1, false
+	}
+	if reduceMotion {
+		return 1, true
+	}
+	const dur = 240 * time.Millisecond
+	el := c.Now().Sub(at)
+	if el >= dur {
+		return 1, true
+	}
+	c.AnimationFrame()
+	return ui.EaseOut(clamp01(float32(el) / float32(dur))), true
+}
+
+// softenStreamingBlocks makes blocks appended to a streaming reply arrive softly: the
+// reply's height eases open (220ms ease-out) instead of snapping, and its newest line
+// sits under a short bottom fade, so a new paragraph / list item / heading / code block
+// fades and rises in rather than popping. Only while text is still arriving.
+func softenStreamingBlocks(md ui.Element) {
+	type mdHeight struct{ h float32 }
+	st := ui.Local(md, "soft-stream-h", func() *mdHeight { return &mdHeight{} })
+	md.Transition(ui.ElementTransition{Height: true, Duration: 220 * time.Millisecond, Ease: ui.EaseOut}).Clip()
+	md.DrawOver(func(_ *ui.Painter, r ui.Rect) { (*st).h = r.H })
+	if h := (*st).h; h > 48 {
+		f := min(float32(30)/h, 0.5)
+		black := ui.RGB(0, 0, 0)
+		md.MaskLinearGradient(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+			{Color: black, At: 0}, {Color: black, At: 1 - f}, {Color: ui.RGBA(0, 0, 0, 0.28), At: 1},
+		}})
+	}
+}
+
+// liveRunElapsed is THE live run duration (turn header, sidebar card, title pill all read
+// it): now − StartedAt (or CreatedAt), refreshed every second.
+func liveRunElapsed(c *ui.Context, run domain.Run) (time.Duration, bool) {
+	start := run.StartedAt
+	if start.IsZero() {
+		start = run.CreatedAt
+	}
+	if start.IsZero() {
+		return 0, false
+	}
+	el := c.Now().Sub(start)
+	if el < 0 {
+		el = 0
+	}
+	c.After(time.Second)
+	return el, true
+}
+
+// thoughtCountChip is the "思考 N 次" chip; its glyph is the static 思考 orb form.
+func (s *desktop) thoughtCountChip(c *ui.Context, p palette, runtimeID, key string, n int) {
+	lbl := s.tr("Thought")
+	if n > 1 {
+		if s.isZH() {
+			lbl = fmt.Sprintf("思考 %d 次", n)
+		} else {
+			lbl = fmt.Sprintf("%d thoughts", n)
+		}
+	}
+	ui.Row(c.Key(key)).Height(18).Padding(0, 6, 0, 3).Gap(3).Radius(999).AlignItems(ui.Center).Shrink(0).
+		Background(p.SurfaceHover.Alpha(0.75)).Border(1, p.BorderSubtle).Children(func() {
+		agentOrb(c, key+"/orb", runtimeID, phaseThinking, 13, false, agentOrbOpts{
+			Dark: p.Dark, DisableAura: true, UseFixedTime: true, FixedTime: 2.6,
+		}, ui.Element{}, 0, 0)
+		ui.Text(c, lbl).FontSize(10.5).FontWeight(540).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+	})
+}
+
+func workDivider(c *ui.Context, p palette) {
 	dividerCol := p.BorderSubtle
 	if p.Dark {
 		dividerCol = p.Border.Alpha(0.75)
 	}
+	ui.Box(c).FillWidth().Height(1).Background(dividerCol)
+}
+
+// workHeaderRow shows the turn's duration and controls its intermediate steps.
+// The list places the divider after those steps when they are expanded.
+func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+	hairlineCol := p.BorderSubtle
+	if p.Dark {
+		hairlineCol = p.Border.Alpha(0.68)
+	}
+	extendLine := func() {
+		ui.Box(c).Grow(1).MinWidth(16).Height(1).Background(hairlineCol)
+	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	if row.isLive {
 		var elapsed time.Duration
@@ -962,92 +1704,149 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 			c.After(time.Second)
 		}
 		lbl := s.workHeaderLabel(elapsed, true)
-		ui.Column(c.Key(row.key)).FillWidth().Padding(2, 0, 0, 0).Children(func() {
-			ui.Row(c).FillWidth().Padding(0, 0, 8, 0).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, lbl).FontSize(13).FontWeight(450).FontFeatures("tnum").
+		livePhase := s.threadOrbPhase(t, domain.Running)
+		liveThoughts := 0
+		for _, item := range v.history {
+			if item.RunID == row.runID && item.Kind == "reasoning" && strings.TrimSpace(item.Text) != "" {
+				liveThoughts++
+			}
+		}
+		ui.Row(c.Key(row.key)).FillWidth().MinHeight(30).Padding(2, 0, 2, 0).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Height(26).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+				// Spec 11.8: Turn Working Header 18px orb
+				agentOrb(c, row.key+"/hdr-orb", t.Runtime, livePhase, 18, true, agentOrbOpts{
+					Effort:       s.effectiveThreadEffort(t),
+					Dark:         p.Dark,
+					ReduceMotion: reduceMotion,
+					DisableAura:  true,
+					StartMark:    true,
+				}, ui.Element{}, 0, 0)
+				ui.Text(c, lbl).FontSize(12).FontWeight(540).FontFeatures("tnum").
 					TextColor(p.TextMuted).SingleLine()
+				if liveThoughts > 0 {
+					tLbl := s.tr("Thought")
+					if liveThoughts > 1 {
+						if s.isZH() {
+							tLbl = fmt.Sprintf("思考 %d 次", liveThoughts)
+						} else {
+							tLbl = fmt.Sprintf("%d thoughts", liveThoughts)
+						}
+					}
+					ui.Text(c, "· "+tLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				}
 			})
-			ui.Box(c).FillWidth().Height(1).Background(dividerCol)
+			extendLine()
 		})
 		return
 	}
 
 	lbl := s.workHeaderLabel(row.duration, false)
+	runState := s.runStateFor(row.runID)
+	settledOrbIcon := func() {
+		if runState == domain.Interrupted || runState == domain.Failed {
+			ph := phaseInterrupted
+			if runState == domain.Failed {
+				ph = phaseError
+			}
+			agentOrb(c, row.key+"/settled-orb", t.Runtime, ph, 16, false, agentOrbOpts{
+				Dark:         p.Dark,
+				ReduceMotion: reduceMotion,
+				DisableAura:  true,
+				UseFixedTime: true,
+				FixedTime:    2.0,
+			}, ui.Element{}, 0, 0)
+			return
+		}
+		ui.Icon(c, lucide.Clock()).Size(11, 11).FontSize(11).TextColor(p.IconMuted).Shrink(0)
+	}
 	if len(row.folded) == 0 {
-		ui.Column(c.Key(row.key)).FillWidth().Padding(2, 0, 0, 0).Children(func() {
-			ui.Row(c).FillWidth().Padding(0, 0, 8, 0).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, lbl).FontSize(13).FontWeight(450).FontFeatures("tnum").
+		ui.Row(c.Key(row.key)).FillWidth().Padding(4, 0, 6, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Height(23).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
+				Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+				settledOrbIcon()
+				ui.Text(c, lbl).FontSize(11.5).FontWeight(500).FontFeatures("tnum").
 					TextColor(p.TextMuted).SingleLine()
 			})
-			ui.Box(c).FillWidth().Height(1).Background(dividerCol)
+			s.turnWarnings(c, p, row.key, row.warnings)
+			extendLine()
 		})
 		return
 	}
 
-	ui.Column(c.Key(row.key)).FillWidth().Padding(2, 0, 0, 0).Children(func() {
-		acc := ui.AccordionBase(c.Key(row.key + "/acc"))
-		openPtr := syncDisclosureState(acc.Root, v.expanded, row.key)
-		open := *openPtr
-		acc.Root.FillWidth().Children(func() {
-			sec := acc.Item(openPtr)
-			prog := sec.Progress()
-
-			tr := sec.Trigger.AlignSelf(ui.Start).Padding(0, 4, 8, 0).Gap(5).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-			fg := p.TextMuted
-			if tr.Hovered() || open {
-				fg = p.Text
-			}
-			chevTarget := float32(0.55)
-			if tr.Hovered() || open {
-				chevTarget = 0.95
-			}
-			chevOp := tr.Animate("chev-op", chevTarget, 140*time.Millisecond)
-			subCount := countSubagentsInRows(row.folded)
-			tr.Children(func() {
-				ui.Text(c, lbl).FontSize(13).FontWeight(450).FontFeatures("tnum").
-					TextColor(fg).SingleLine()
-				if subCount > 0 {
-					subLbl := fmt.Sprintf("%d %s", subCount, s.tr("subagents"))
-					if !s.isZH() && subCount == 1 {
-						subLbl = "1 subagent"
-					}
-					ui.Row(c).Height(19).Padding(0, 6).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-						Background(p.AccentSurface.Alpha(0.70)).Border(1, p.Accent.Alpha(0.18)).Children(func() {
-						ui.Icon(c, lucide.GitFork()).FontSize(10.5).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, subLbl).FontSize(10.5).FontWeight(540).TextColor(p.Accent).SingleLine()
-					})
+	ui.Row(c.Key(row.key)).FillWidth().Padding(4, 0, 6, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+		open := v.expanded[row.key]
+		tr := ui.ButtonBase(c.Key(row.key+"/toggle")).Expanded(open).
+			Height(23).Padding(0, 8, 0, 8).Gap(5).Radius(7).
+			AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition).
+			OnClick(func() {
+				willOpen := !v.expanded[row.key]
+				v.toggleTimelineDetails(row.key)
+				// Single-click convenience: if this turn only folded a single reasoning block,
+				// open its thought body immediately when expanding the work pill.
+				if willOpen && len(row.folded) == 1 && row.folded[0].kind == timelineRowEntry && row.folded[0].entry.Kind == "reasoning" {
+					v.expanded[row.folded[0].entry.ID+"/reasoning"] = true
 				}
-				ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(p.TextSubtle).
-					Shrink(0).Opacity(chevOp).Rotate(90 * prog)
 			})
-
-			panel := sec.Panel(func() {
-				ui.Column(c).FillWidth().Gap(10).Padding(2, 0, 12, 0).Children(func() {
-					for _, sub := range row.folded {
-						switch sub.kind {
-						case timelineRowToolGroup:
-							s.toolGroup(c, p, v, sub.tools)
-						case timelineRowSubagentGroup:
-							s.subagentGroup(c, p, t, v, sub.tools)
-						case timelineRowEntry:
-							if sub.entry.Kind == "reasoning" {
-								s.reasoningEntry(c, p, t, v, sub.entry, false)
-							} else if sub.entry.Kind == "assistant" {
-								s.foldedPreambleEntry(c, p, t, sub.entry)
-							} else {
-								s.entry(c, p, t, v, sub.entry, false)
-							}
-						}
+		pillBg := p.Surface.Alpha(0.75)
+		pillBorder := p.BorderSubtle
+		fg := p.TextMuted
+		chevTarget := float32(0.62)
+		if open {
+			pillBg = p.SurfaceRaised
+			pillBorder = p.Border
+			fg = p.Text
+			chevTarget = 0.95
+		} else if tr.Hovered() {
+			pillBg = p.SurfaceHover
+			pillBorder = p.Border
+			fg = p.Text
+			chevTarget = 0.95
+		}
+		tr.Background(pillBg).Border(1, pillBorder)
+		chevOp := tr.Animate("chev-op", chevTarget, 140*time.Millisecond)
+		prog := tr.Animate("fold", boolToF32(open), 170*time.Millisecond)
+		thinkCount := countReasoningInRows(row.folded)
+		subCount := countSubagentsInRows(row.folded)
+		tr.Children(func() {
+			settledOrbIcon()
+			ui.Text(c, lbl).FontSize(11.5).FontWeight(520).FontFeatures("tnum").
+				TextColor(fg).SingleLine()
+			if thinkCount > 0 {
+				thinkLbl := s.tr("Thought")
+				if thinkCount > 1 {
+					if s.isZH() {
+						thinkLbl = fmt.Sprintf("思考 %d 次", thinkCount)
+					} else {
+						thinkLbl = fmt.Sprintf("%d thoughts", thinkCount)
 					}
-				})
-			})
-			if panel != (ui.Element{}) {
-				panel.Opacity(prog)
+				}
+				_ = thinkLbl
+				s.thoughtCountChip(c, p, t.Runtime, row.key+"/thoughts", thinkCount)
 			}
+			if subCount > 0 {
+				subLbl := fmt.Sprintf("%d %s", subCount, s.tr("subagents"))
+				if !s.isZH() && subCount == 1 {
+					subLbl = "1 subagent"
+				}
+				ui.Row(c).Height(17).Padding(0, 5).Gap(3).Radius(999).AlignItems(ui.Center).Shrink(0).
+					Background(p.AccentSurface.Alpha(0.75)).Border(1, p.Accent.Alpha(0.20)).Children(func() {
+					ui.Icon(c, lucide.GitFork()).Size(9.5, 9.5).FontSize(9.5).TextColor(p.Accent).Shrink(0)
+					ui.Text(c, subLbl).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
+				})
+			}
+			ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.IconMuted).
+				Shrink(0).Opacity(chevOp).Rotate(90 * prog)
 		})
-		ui.Box(c).FillWidth().Height(1).Background(dividerCol)
+		s.turnWarnings(c, p, row.key, row.warnings)
+		if !open {
+			extendLine()
+		}
 	})
+}
+
+func (v *sessionView) toggleTimelineDetails(key string) {
+	v.expanded[key] = !v.expanded[key]
+	v.list.HoldPlace()
 }
 
 func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
@@ -1056,30 +1855,110 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 		return
 	}
 	liveUsage, hasLiveUsage := usageForRun(v.history, run.ID)
-	ui.Row(c.Key(row.key)).FillWidth().Gap(8).AlignItems(ui.Center).Padding(0, 2).Children(func() {
-		if run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling {
-			feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
-		} else {
-			ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(p.Warning).Shrink(0)
-		}
-		runtimeLogo(c, t.Runtime, 14)
-		statusLine := runtimeName(t.Runtime) + " · " + s.state(run.State) + "…"
-		if run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling {
-			display.Text(c, statusLine, display.TextProps{
-				FontSize: 12.5,
-				Type:     display.TextSecondary,
-				Rows:     1,
-				Shiny:    true,
+	active := run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling
+
+	if run.State == domain.NeedsReconcile && p.Nebula {
+		// Spec 5.6, 04-workbench-needs-confirm: Full-width Accent2 45% card with unknown outcome badge & actions.
+		ui.Column(c.Key(row.key)).FillWidth().Padding(14, 16).Radius(14).Gap(10).
+			Background(p.Surface).Border(1, p.Accent2.Alpha(0.45)).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, lucide.CircleHelp()).FontSize(16).TextColor(p.Accent2).Shrink(0)
+				ui.Text(c, s.tr("Needs reconciliation")+" · "+s.tr("Stopped when the application closed.")).
+					FontSize(13).FontWeight(640).TextColor(p.Text).Grow(1).MinWidth(0)
+				nebulaStatusPill(c, s.tr("Outcome unknown"), p.Accent2)
+			})
+			if detail := strings.TrimSpace(run.Detail); detail != "" {
+				ui.Text(c, detail).FontSize(12.5).LineHeight(1.5).TextColor(p.TextMuted).Selectable()
+			}
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				nebulaGradientButton(c, p, "ack-reconcile", s.tr("I checked the worktree, resume queue."), lucide.Check(), 30, false, func() {
+					s.changeRun("run.reconcile", run.ID)
+				})
+				nebulaSecondaryButton(c, p, "reconcile-term-"+run.ID, s.tr("Open terminal"), lucide.Terminal(), 30, false, func() {
+					s.prefs.ShowChecks = true
+					s.prefs.BottomTab = 1
+					s.openTerminal(t.ID)
+				})
+				ui.Spacer(c)
+				skipBtn := ui.ButtonBase(c.Key("reconcile-skip-"+run.ID)).Label(s.tr("Skip unconfirmed turn")).
+					Height(28).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+				if skipBtn.Hovered() {
+					skipBtn.Background(p.SurfaceHover)
+				}
+				skipBtn.Children(func() {
+					ui.Icon(c, lucide.SkipForward()).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
+					ui.Text(c, s.tr("Skip unconfirmed turn")).FontSize(12).TextColor(p.TextMuted).SingleLine()
+				}).OnClick(func() {
+					s.changeRun("run.reconcile", run.ID)
+				})
+			})
+		})
+		return
+	}
+
+	ui.Row(c.Key(row.key)).FillWidth().Height(28).Gap(8).AlignItems(ui.Center).Padding(0, 2).Children(func() {
+		_, subs := s.collectSubagentsForRun(v.history, run.ID, t.Runtime)
+		zh := s.isZH()
+		agentTitle := runtimeName(t.Runtime)
+
+		if active {
+			// V1 Breathing Trace top agent identity row: lightweight brand mark + agent name +
+			// optional subagent panel toggle; the sole live orb, status text, timer, and [Esc] 中断
+			// live in v1NowLine at the bottom of the active turn (SPEC §5.1, §5.5).
+			ui.Row(c.Key(row.key+"/live-hdr")).Height(26).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Box(c).Size(20, 20).Radius(6).Center().Shrink(0).
+					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+					runtimeLogo(c, t.Runtime, 12.5)
+				})
+				ui.Text(c, agentTitle).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
+
+				if len(subs) > 0 {
+					ui.Box(c).Width(1).Height(13).Background(p.Border).Shrink(0)
+					subBtn := ui.ButtonBase(c.Key(row.key+"/subs-toggle")).Label(s.tr("Toggle subagents panel")).
+						Height(22).Padding(0, 7, 0, 5).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
+						Cursor(ui.CursorPointer).Transition(p.Transition)
+					if s.subagentPanelOpen {
+						subBtn.Background(p.Primary.Alpha(0.14))
+					} else if subBtn.Hovered() {
+						subBtn.Background(p.SurfaceHover)
+					}
+					subBtn.Children(func() {
+						stackedSubagentLogos(c, p, row.key+"/subs-logos", subs, 15, 3)
+						subTxt := fmt.Sprintf("%d %s", len(subs), s.tr("subagents"))
+						if !zh && len(subs) == 1 {
+							subTxt = "1 subagent"
+						}
+						ui.Text(c, subTxt).FontSize(11).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+					}).OnClick(func() {
+						s.subagentPanelOpen = !s.subagentPanelOpen
+					})
+					overlay.Tooltip(c, subBtn, s.tr("Toggle subagents panel"), overlay.TooltipProps{})
+				}
 			})
 		} else {
-			ui.Text(c, statusLine).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
+			avatar := ui.Box(c).Size(22, 22).Radius(7).Center().Shrink(0).
+				Background(p.SurfaceRaised).Border(1, p.Border)
+			avatar.Children(func() {
+				runtimeLogoTinted(c, t.Runtime, 13.5, p.Text)
+			})
+			ui.Icon(c, lucide.TriangleAlert()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.Warning).Shrink(0)
+			ui.Text(c, agentTitle+" · "+s.state(run.State)).FontSize(12.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+		}
+		s.turnWarnings(c, p, row.key, row.warnings)
+
+		if active {
+			hairline := p.BorderSubtle
+			if p.Dark {
+				hairline = p.Border.Alpha(0.68)
+			}
+			ui.Box(c).Grow(1).MinWidth(16).Height(1).Background(hairline)
+		} else {
+			ui.Spacer(c)
 		}
 
-		ui.Spacer(c)
-
 		if hasLiveUsage && (liveUsage.TokensPerSec > 0 || liveUsage.OutputTokens > 0) {
-			livePill := ui.Row(c.Key("live-speed-"+run.ID)).Height(22).Padding(0, 8).Gap(5).Radius(7).
-				AlignItems(ui.Center).Shrink(0).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.28))
+			livePill := ui.Row(c.Key("live-speed-"+run.ID)).Height(24).Padding(0, 8).Gap(6).Radius(7).
+				AlignItems(ui.Center).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
 			animTPS := float64(livePill.Spring("live-tps", float32(liveUsage.TokensPerSec), ui.SpringOptions{
 				Duration:  220 * time.Millisecond,
 				Bounce:    0.04,
@@ -1096,25 +1975,31 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			if animOut < 0 {
 				animOut = 0
 			}
+			effTier := domain.EffectiveServiceTier(domain.ServiceTier(liveUsage.ServiceTier), domain.TierStandard)
 			livePill.Children(func() {
-				ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.Success).Shrink(0)
+				ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Success).Shrink(0)
 				if animTPS > 0 {
 					ui.Text(c, formatSpeedTPS(animTPS)).Font("monospace").FontFeatures("tnum").
-						FontSize(11).FontWeight(600).TextColor(p.Success).SingleLine()
+						FontSize(11).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 				}
 				if animOut > 0 {
 					if animTPS > 0 {
-						ui.Text(c, "·").FontSize(10.5).TextColor(p.Success.Alpha(0.65)).SingleLine()
+						ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 					}
 					ui.Text(c, formatTokenCount(animOut)+" tok").Font("monospace").FontFeatures("tnum").
-						FontSize(10.5).TextColor(p.Success.Alpha(0.9)).SingleLine()
+						FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+				}
+				if effTier != domain.TierStandard {
+					_, _, tierFg, tierIc := speedTierColors(p, effTier)
+					ui.Box(c).Width(1).Height(10).Background(p.Border).Shrink(0)
+					ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Icon(c, tierIc).Size(10.5, 10.5).FontSize(10.5).TextColor(tierFg).Shrink(0)
+						ui.Text(c, s.speedTierLabel(effTier)).FontSize(10.5).FontWeight(580).TextColor(tierFg).SingleLine()
+					})
 				}
 			})
 			if tip := s.formatUsageTooltip(liveUsage); tip != "" {
 				overlay.Tooltip(c, livePill, tip, overlay.TooltipProps{})
-			}
-			if liveUsage.ServiceTier != "" {
-				s.speedTierBadge(c, p, domain.ServiceTier(liveUsage.ServiceTier))
 			}
 		}
 
@@ -1130,6 +2015,78 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			})
 		}
 	})
+}
+
+type turnWarningsState struct {
+	open, pinned, dismissed bool
+	closeAt                 time.Time
+}
+
+func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []string) {
+	if len(messages) == 0 {
+		return
+	}
+	icon := ui.ButtonBase(c.Key(key+"/warnings")).Label(s.tr("Warning")).
+		Size(22, 19).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
+	state := ui.Local(icon, "warnings", func() turnWarningsState { return turnWarningsState{} })
+	hovered := icon.Hovered()
+	if !hovered {
+		state.dismissed = false
+	}
+	if icon.Clicked() {
+		state.pinned = !state.pinned
+		state.open = state.pinned
+		state.dismissed = !state.pinned
+	}
+	if hovered && !state.dismissed {
+		state.open = true
+	}
+	if hovered || state.open || icon.FocusVisible() {
+		icon.Background(p.Warning.Alpha(0.12))
+	}
+	icon.Children(func() {
+		ui.Icon(c, lucide.TriangleAlert()).FontSize(13).TextColor(p.Warning)
+	})
+
+	panel := ui.PopoverBase(c.Key(key+"/warning-popover"), icon, &state.open, func(panel ui.Element) {
+		width, height := c.Size()
+		panel.AttachTo(icon, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 5, 0).
+			Width(min(400, max(0, width-20))).Padding(5).Radius(9).
+			Background(p.PanelOpaque).Border(1, p.Border)
+		ltheme.TokensOf(c).Elevate(panel, ltheme.BoxShadowSecondary)
+		ui.Scroll(c.Key(key + "/warning-list")).Label(s.tr("Warnings in this turn")).
+			MaxHeight(min(280, max(0, height-48))).FillWidth().KeepScrollbars(true).Children(func() {
+			ui.Column(c).FillWidth().Children(func() {
+				for i, message := range messages {
+					if i > 0 {
+						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+					}
+					ui.Text(c, message).FillWidth().Padding(7, 8).
+						FontSize(12).LineHeight(1.4).TextColor(p.Text).Selectable()
+				}
+			})
+		})
+	})
+	panelHovered := panel.Hovered()
+	switch {
+	case panel.Dismissed():
+		*state = turnWarningsState{dismissed: hovered}
+		c.After(0)
+	case !state.open || state.pinned || hovered || panelHovered:
+		state.closeAt = time.Time{}
+	default:
+		now := c.Now()
+		if state.closeAt.IsZero() {
+			// Leave a short gap for the pointer to move from the icon into the panel.
+			state.closeAt = now.Add(180 * time.Millisecond)
+		}
+		remaining := state.closeAt.Sub(now)
+		if remaining <= 0 {
+			state.open = false
+		}
+		c.After(max(0, remaining))
+	}
+	icon.Expanded(state.open)
 }
 
 func (s *desktop) foldedPreambleEntry(c *ui.Context, p palette, t domain.Thread, e domain.Entry) {
@@ -1167,12 +2124,13 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 		bubbleBg = p.Canvas
 	}
 
-	ui.Column(c.Key("queue-stack-col-"+t.ID)).FillWidth().AlignItems(ui.End).Gap(10).Children(func() {
+	ui.Column(c.Key("queue-stack-col-" + t.ID)).FillWidth().AlignItems(ui.End).Gap(10).Children(func() {
 		if v.queueCollapsed && len(queued) > 1 {
 			summary := ui.ButtonBase(c.Key("queue-collapsed-summary")).Label(s.tr("Expand")).
 				MaxWidth(580).Padding(9, 14).Radius(16).Gap(8).AlignItems(ui.Center).
 				Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed).
-				Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				Cursor(ui.CursorPointer).Transition(p.Transition)
+			v.animateSentMessage(c, summary, queued[len(queued)-1].ID)
 			if summary.Hovered() {
 				summary.Background(p.SurfaceHover.Alpha(0.75))
 			}
@@ -1189,7 +2147,7 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 			ui.Row(c).FillWidth().Justify(ui.End).Padding(0, 4).Children(func() {
 				exp := ui.ButtonBase(c.Key("queue-expand-btn")).Label(s.tr("Expand")).
 					Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+					Cursor(ui.CursorPointer).Transition(p.Transition)
 				if exp.Hovered() {
 					exp.Background(p.SurfaceHover)
 				}
@@ -1219,7 +2177,7 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 			ui.Row(c).FillWidth().Justify(ui.End).Padding(0, 4).Children(func() {
 				col := ui.ButtonBase(c.Key("queue-collapse-btn")).Label(s.tr("Collapse")).
 					Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+					Cursor(ui.CursorPointer).Transition(p.Transition)
 				if col.Hovered() {
 					col.Background(p.SurfaceHover)
 				}
@@ -1237,7 +2195,9 @@ func (s *desktop) queuedMessageItem(
 	r domain.Run, timestamp, sendNowTip string,
 	bubbleBg, dashedBorder ui.Color,
 ) {
-	ui.Column(c.Key("queued-item-"+r.ID)).FillWidth().AlignItems(ui.End).Gap(4).Children(func() {
+	item := ui.Column(c.Key("queued-item-" + r.ID)).FillWidth().AlignItems(ui.End).Gap(4)
+	v.animateSentMessage(c, item, r.ID)
+	item.Children(func() {
 		if v.editingQueueID == r.ID {
 			ui.Column(c.Key("queued-edit-card-"+r.ID)).FillWidth().MaxWidth(580).Padding(10, 12, 8, 12).Radius(16).
 				Gap(8).Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.75)).Shadow(0, 4, 14, 0, p.Shadow).Children(func() {
@@ -1274,6 +2234,9 @@ func (s *desktop) queuedMessageItem(
 		// Dashed rounded queued message bubble matching T3 Code
 		ui.Column(c).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
 			Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed).Children(func() {
+			if len(r.Skills) > 0 {
+				s.messageSkillBadges(c, p, "q-"+r.ID, r.Skills)
+			}
 			if len(r.Attachments) > 0 {
 				s.messageAttachmentGrid(c, p, "q-"+r.ID, r.Attachments)
 			}
@@ -1290,7 +2253,7 @@ func (s *desktop) queuedMessageItem(
 
 			sendNow := ui.ButtonBase(c.Key("queued-send-now-"+r.ID)).Label(s.tr("Send now")).
 				Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				Cursor(ui.CursorPointer).Transition(p.Transition)
 			fg := p.TextMuted
 			if sendNow.Hovered() {
 				sendNow.Background(p.SurfaceHover)
@@ -1303,7 +2266,7 @@ func (s *desktop) queuedMessageItem(
 			overlay.Tooltip(c, sendNow, sendNowTip, overlay.TooltipProps{})
 
 			editBtn := ui.ButtonBase(c.Key("queued-edit-"+r.ID)).Label(s.tr("Edit")).
-				Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 			editFg := p.TextMuted
 			if editBtn.Hovered() {
 				editBtn.Background(p.SurfaceHover)
@@ -1315,7 +2278,7 @@ func (s *desktop) queuedMessageItem(
 			overlay.Tooltip(c, editBtn, s.tr("Edit"), overlay.TooltipProps{})
 
 			delBtn := ui.ButtonBase(c.Key("queued-cancel-"+r.ID)).Label(s.tr("Remove from queue")).
-				Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+				Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 			delFg := p.TextMuted
 			if delBtn.Hovered() {
 				delBtn.Background(p.DangerSurface)
@@ -1402,7 +2365,7 @@ func formatSpeedTPS(tps float64) string {
 }
 
 func (s *desktop) formatUsageTooltip(m domain.UsageMetrics) string {
-	parts := make([]string, 0, 5)
+	parts := make([]string, 0, 6)
 	if m.TokensPerSec > 0 {
 		lbl := s.tr("Output speed") + " " + formatSpeedTPS(m.TokensPerSec)
 		if m.Estimated {
@@ -1415,6 +2378,9 @@ func (s *desktop) formatUsageTooltip(m domain.UsageMetrics) string {
 	}
 	if m.TotalTokens > 0 {
 		parts = append(parts, s.tr("Total")+" "+formatTokenCount(m.TotalTokens)+" tok")
+	}
+	if hitPct, ok := m.CacheHitRate(); ok {
+		parts = append(parts, fmt.Sprintf("%s %.1f%% (%s %s)", s.tr("Cache hit"), hitPct, s.tr("Read"), formatTokenCount(m.CacheReadTokens)))
 	}
 	if m.DurationMs > 0 {
 		parts = append(parts, fmt.Sprintf("%s %.1fs", s.tr("Duration"), float64(m.DurationMs)/1000.0))
@@ -1473,7 +2439,8 @@ func (s *desktop) history(id string, v *sessionView) {
 	}()
 }
 
-func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry, forceHeader bool) {
+func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+	e := row.entry
 	isRunActive := false
 	if r, ok := s.run(e.RunID); ok && (r.State == domain.Running || r.State == domain.Dispatching) {
 		isRunActive = true
@@ -1489,16 +2456,34 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		ui.Column(c.Key("user-msg-"+e.ID)).FillWidth().AlignItems(ui.End).Margin(0, 0, -6, 0).Children(func() {
 			// Shrink-wrapped bubble + reserved copy footer row so hovering ONLY the bubble
 			// fades in the copy icon smoothly with zero vertical layout shift.
-			bubbleWrap := ui.Column(c.Key("user-wrap-"+e.ID)).AlignItems(ui.End).MaxWidth(580).Gap(0)
+			bubbleWrap := ui.Column(c.Key("user-wrap-" + e.ID)).AlignItems(ui.End).MaxWidth(580).Gap(0)
+			v.animateSentMessage(c, bubbleWrap, e.RunID)
 			bubbleWrap.Children(func() {
-				bubble := ui.Column(c).Gap(6).MinWidth(0).MaxWidth(580).Padding(9, 14).Radius(18).
-					Background(p.MessageSurface).Border(1, p.MessageBorder)
-				if body == "" && len(e.Attachments) > 0 && (e.Title == "" || e.Title == "User") {
-					bubble.Padding(6).Radius(14)
+				bubble := ui.Column(c).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+				if p.Nebula {
+					bBorder := p.MessageBorder
+					bubble.Draw(func(pt *ui.Painter, r ui.Rect) {
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 135,
+							Stops: []ui.GradientStop{
+								{Color: p.PrimaryFill.Alpha(0.33), At: 0},
+								{Color: p.AccentFill.Alpha(0.20), At: 1},
+							},
+						}, 18)
+						pt.Stroke(r, bBorder, 18, 1)
+					})
+				} else {
+					bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
+				}
+				if body == "" && len(e.Attachments) > 0 && len(e.Skills) == 0 && (e.Title == "" || e.Title == "User") {
+					bubble.Padding(7).Radius(14)
 				}
 				bubble.Children(func() {
 					if e.Title != "User" && e.Title != "" {
 						display.Tag(c, label, display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
+					}
+					if len(e.Skills) > 0 {
+						s.messageSkillBadges(c, p, e.ID, e.Skills)
 					}
 					if len(e.Attachments) > 0 {
 						s.messageAttachmentGrid(c, p, e.ID, e.Attachments)
@@ -1557,15 +2542,47 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			headerName = runtimeName(rt)
 		}
 		isStreaming := isRunActive && e.Status != "completed" && e.Status != "failed" && e.Status != "interrupted"
-		showHeader := forceHeader || isFirstAssistantInRun(v.history, e)
+		// During an active run, liveStatusRow directly above already serves as the
+		// unified agent avatar + name + status + warning header; avoid stacking a duplicate
+		// header or mid-turn final-usage footer underneath it.
+		showHeader := !isRunActive && (row.forceHeader || isFirstAssistantInRun(v.history, e))
 
-		ui.Column(c.Key("asst-msg-"+e.ID)).Gap(6).Padding(1, 2).MinWidth(0).FillWidth().Children(func() {
+		msgReduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+		appearK, seenLive := s.messageAppear(c, e.ID, isStreaming, msgReduceMotion)
+		asstCol := ui.Column(c.Key("asst-msg-"+e.ID)).Gap(7).Padding(2, 2).MinWidth(0).FillWidth()
+		if appearK < 1 {
+			// New reply arriving: fade in and rise 5px, 240ms ease-out (once per message).
+			asstCol.Opacity(appearK).Translate(0, (1-appearK)*5)
+		}
+		asstCol.Children(func() {
+			m, hasUsage := usageForAssistant(v.history, e)
+			showUsage := !isRunActive && hasUsage && (m.TokensPerSec > 0 || m.TotalTokens > 0 || m.OutputTokens > 0)
+			showHeaderCopy := showHeader && !isStreaming && !showUsage && (asstCol.Hovered() || asstCol.FocusWithin())
+
 			if showHeader {
-				ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
-					ui.Box(c).Size(19, 19).Radius(6).Center().Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-						runtimeLogo(c, rt, 12.5)
+				ui.Row(c).FillWidth().Height(24).AlignItems(ui.Center).Gap(8).Children(func() {
+					avatar := ui.Box(c).Size(22, 22).Radius(7).Center().Shrink(0).
+						Background(p.SurfaceRaised).Border(1, p.Border)
+					avatar.Children(func() {
+						runtimeLogo(c, rt, 13.5)
 					})
-					ui.Text(c, headerName).FontSize(12).FontWeight(580).TextColor(p.TextMuted).SingleLine()
+					ui.Text(c, headerName).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
+					s.turnWarnings(c, p, row.key, row.warnings)
+					ui.Spacer(c)
+					if !isStreaming && !showUsage {
+						opTarget := float32(0)
+						if showHeaderCopy {
+							opTarget = 1
+						}
+						copyOp := asstCol.Animate("asst-hdr-copy", opTarget, 140*time.Millisecond)
+						copyBox := ui.Row(c).AlignItems(ui.Center).Shrink(0).Opacity(copyOp)
+						if !showHeaderCopy {
+							copyBox.PassThrough()
+						}
+						copyBox.Children(func() {
+							action.CopyButton(c.Key(e.ID+"/copy-asst-hdr"), e.Text, action.CopyButtonProps{Size: ltheme.Small})
+						})
+					}
 				})
 			}
 
@@ -1577,22 +2594,24 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				Granularity:           lmarkdown.ByChar,
 			})
 			revealed := !isStreaming && lmarkdown.Revealed(mdEl)
+			if seenLive && !msgReduceMotion && (isStreaming || !lmarkdown.Revealed(mdEl)) {
+				softenStreamingBlocks(mdEl)
+			}
 
-			m, hasUsage := usageForAssistant(v.history, e)
-			showUsage := hasUsage && (m.TokensPerSec > 0 || m.TotalTokens > 0 || m.OutputTokens > 0)
 			if revealed && showUsage {
-				ui.Row(c.Key(e.ID+"/footer")).AlignItems(ui.Center).Gap(8).Padding(1, 0, 0, 0).Children(func() {
+				showFooterCopy := asstCol.Hovered() || asstCol.FocusWithin()
+				copyTarget := float32(0)
+				if showFooterCopy {
+					copyTarget = 1
+				}
+				copyOp := asstCol.Animate("asst-foot-copy", copyTarget, 140*time.Millisecond)
+
+				ui.Row(c.Key(e.ID+"/footer")).FillWidth().Height(22).AlignItems(ui.Center).Gap(7).Padding(2, 0, 0, 0).Children(func() {
 					if m.TokensPerSec > 0 {
-						ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-							icCol := p.IconMuted
-							spdCol := p.TextMuted
-							if isRunActive {
-								icCol = p.Success
-								spdCol = p.Success
-							}
-							ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(icCol).Shrink(0)
+						ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+							ui.Icon(c, lucide.Activity()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 							ui.Text(c, formatSpeedTPS(m.TokensPerSec)).Font("monospace").FontFeatures("tnum").
-								FontSize(11).FontWeight(560).TextColor(spdCol).SingleLine()
+								FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 						})
 					}
 					var parts []string
@@ -1606,18 +2625,48 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 						parts = append(parts, fmt.Sprintf("%.1fs", float64(m.DurationMs)/1000.0))
 					}
 					if len(parts) > 0 {
+						if m.TokensPerSec > 0 {
+							ui.Text(c, "·").Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						}
 						ui.Text(c, strings.Join(parts, " · ")).Font("monospace").FontFeatures("tnum").
 							FontSize(11).TextColor(p.TextSubtle).SingleLine()
+					}
+					if hitPct, ok := m.CacheHitRate(); ok {
+						hitLbl := fmt.Sprintf("%s %.1f%%", s.tr("Hit"), hitPct)
+						if !s.isZH() {
+							hitLbl = fmt.Sprintf("%.1f%% cache", hitPct)
+						}
+						if hitPct >= 50 {
+							ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
+								Background(p.SuccessSurface.Alpha(0.78)).Children(func() {
+								ui.Text(c, hitLbl).Font("monospace").FontFeatures("tnum").
+									FontSize(10.5).FontWeight(560).TextColor(p.Success).SingleLine()
+							})
+						} else {
+							if len(parts) > 0 || m.TokensPerSec > 0 {
+								ui.Text(c, "·").Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+							}
+							ui.Text(c, hitLbl).Font("monospace").FontFeatures("tnum").
+								FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
+						}
 					}
 					if m.ServiceTier != "" {
 						s.speedTierBadge(c, p, domain.ServiceTier(m.ServiceTier))
 					}
+					ui.Spacer(c)
+					copyBox := ui.Row(c).AlignItems(ui.Center).Shrink(0).Opacity(copyOp)
+					if !showFooterCopy {
+						copyBox.PassThrough()
+					}
+					copyBox.Children(func() {
+						action.CopyButton(c.Key(e.ID+"/copy-asst"), e.Text, action.CopyButtonProps{Size: ltheme.Small})
+					})
 				})
 			}
 		})
 
 	case "result":
-		s.resultNotice(c, p, e)
+		s.resultNotice(c, p, t, v, e)
 
 	case "usage":
 		if m, ok := domain.ParseUsage(e.Text); ok {
@@ -1643,6 +2692,21 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					ui.Text(c, strings.Join(parts, " · ")).Font("monospace").FontFeatures("tnum").
 						FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				}
+				if hitPct, ok := m.CacheHitRate(); ok {
+					if len(parts) > 0 {
+						ui.Text(c, "·").Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+					}
+					hitCol := p.TextSubtle
+					if hitPct >= 50 {
+						hitCol = p.Success
+					}
+					hitLbl := fmt.Sprintf("%s %.1f%%", s.tr("Hit"), hitPct)
+					if !s.isZH() {
+						hitLbl = fmt.Sprintf("%.1f%% cache", hitPct)
+					}
+					ui.Text(c, hitLbl).Font("monospace").FontFeatures("tnum").
+						FontSize(11).FontWeight(540).TextColor(hitCol).SingleLine()
+				}
 				if m.ServiceTier != "" {
 					s.speedTierBadge(c, p, domain.ServiceTier(m.ServiceTier))
 				}
@@ -1652,7 +2716,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		}
 
 	case "steer":
-		ui.Column(c.Key("steer-"+e.ID)).FillWidth().AlignItems(ui.End).Gap(4).Children(func() {
+		ui.Column(c.Key("steer-" + e.ID)).FillWidth().AlignItems(ui.End).Gap(4).Children(func() {
 			ui.Column(c).MaxWidth(580).Padding(9, 14).Radius(18).
 				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32)).Children(func() {
 				ui.Text(c, strings.TrimSpace(e.Text)).FontSize(13.5).LineHeight(1.5).TextColor(p.Text).Selectable()
@@ -1685,27 +2749,28 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		if e.Status == "pending" {
 			note = s.tr("Switched agent · next message carries session context")
 		}
-		ui.Row(c.Key("handoff-"+e.ID)).FillWidth().AlignItems(ui.Center).Gap(10).Padding(4, 0).Children(func() {
-			ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
-			ui.Row(c).Height(26).Padding(0, 10).Gap(6).Radius(999).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-				if fromRT != "" {
-					runtimeLogo(c, fromRT, 12)
-					ui.Text(c, runtimeName(fromRT)).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-					ui.Icon(c, lucide.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-				}
-				if toRT != "" {
-					runtimeLogo(c, toRT, 12)
-					ui.Text(c, runtimeName(toRT)).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-				}
-				ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle).SingleLine()
-				ui.Text(c, note).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-			})
-			ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
+		s.centeredEventDivider(c, p, "handoff-"+e.ID, func() {
+			if fromRT != "" {
+				runtimeLogo(c, fromRT, 12)
+				ui.Text(c, runtimeName(fromRT)).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
+				ui.Icon(c, lucide.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+			}
+			if toRT != "" {
+				runtimeLogo(c, toRT, 12)
+				ui.Text(c, runtimeName(toRT)).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+			}
+			dividerDot(c, p)
+			ui.Text(c, note).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 		})
 
 	case "task":
 		s.taskTimelineCard(c, p, t, e)
+
+	case "plan":
+		s.planCard(c, p, t, v, e, isRunActive)
+
+	case "event", "diagnostic":
+		s.runtimeEventEntry(c, p, v, e, isRunActive)
 
 	default:
 		s.toolItem(c, p, v, e)
@@ -1724,37 +2789,28 @@ func resultDisplayWidth(s string) int {
 	return cols
 }
 
-func (s *desktop) resultNotice(c *ui.Context, p palette, e domain.Entry) {
+func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry) {
 	state := domain.State(e.Status)
 	title := s.state(state)
 	detail := strings.TrimSpace(s.tr(strings.TrimSpace(e.Text)))
 	detail = strings.TrimRight(detail, "。.")
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	iconSVG := lucide.Info()
 	accent := p.TextMuted
-	bg := p.Surface
-	border := p.BorderSubtle
 	switch state {
 	case domain.Failed:
 		iconSVG = lucide.CircleAlert()
 		accent = p.Danger
-		bg = p.DangerSurface.Alpha(0.50)
-		border = p.Danger.Alpha(0.22)
 	case domain.Interrupted, domain.NeedsReconcile:
 		iconSVG = lucide.CircleStop()
 		accent = p.Warning
-		bg = p.WarningSurface.Alpha(0.45)
-		border = p.Warning.Alpha(0.20)
 	case domain.Cancelled:
 		iconSVG = lucide.CircleSlash()
 		accent = p.TextMuted
-		bg = p.Surface
-		border = p.BorderSubtle
 	case domain.Completed:
 		iconSVG = lucide.CircleCheck()
 		accent = p.Success
-		bg = p.SuccessSurface.Alpha(0.48)
-		border = p.Success.Alpha(0.22)
 	}
 
 	titleCol := p.Text
@@ -1762,42 +2818,85 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, e domain.Entry) {
 		titleCol = p.Danger
 	}
 
-	isMultiLine := strings.Contains(detail, "\n") || resultDisplayWidth(detail) > 68
-	if !isMultiLine {
-		ui.Row(c.Key("result-"+e.ID)).AlignSelf(ui.Start).MaxWidth(680).MinHeight(26).
-			Padding(3, 10).Gap(6).Radius(7).AlignItems(ui.Center).
-			Background(bg).Border(1, border).Children(func() {
-			ui.Icon(c, iconSVG).FontSize(12.5).TextColor(accent).Shrink(0)
-			ui.Text(c, title).FontSize(12).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
+	if state == domain.Failed && detail != "" {
+		// Flat borderless red left-rail failure trace (no card box): error detail + Retry + Copy diagnostics.
+		ui.Column(c.Key("failed-card-"+e.ID)).FillWidth().Margin(4, 0, 6, 4).Padding(2, 0, 4, 14).Gap(6).
+			BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.80)).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				agentOrb(c, "failed-orb-"+e.ID, t.Runtime, phaseError, 22, false, agentOrbOpts{
+					Dark:         p.Dark,
+					ReduceMotion: reduceMotion,
+					DisableAura:  true,
+					UseFixedTime: true,
+					FixedTime:    2.0,
+				}, ui.Element{}, 0, 0)
+				ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseError, s.isZH())).
+						FontSize(12.5).FontWeight(620).TextColor(p.FailAccent).SingleLine()
+					ui.Text(c, s.tr("Runtime error")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+				})
+				if r, ok := s.run(e.RunID); ok && strings.TrimSpace(r.Input) != "" {
+					retryInput := r.Input
+					retryBtn := ui.ButtonBase(c.Key("failed-retry-"+e.ID)).Label(s.tr("Retry")).
+						Height(22).Padding(0, 7).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
+						Cursor(ui.CursorPointer).Disabled(!s.connected).Transition(p.Transition)
+					if retryBtn.Hovered() {
+						retryBtn.Background(p.SurfaceHover)
+					}
+					retryBtn.Children(func() {
+						ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
+						ui.Text(c, s.tr("Retry")).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
+					}).OnClick(func() {
+						v.draft = retryInput
+						s.send(t.ID)
+					})
+				}
+				diagPayload := fmt.Sprintf("runtime=%s run=%s\n%s", t.Runtime, e.RunID, detail)
+				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Text(c, s.tr("Copy diagnostics")).FontSize(11).TextColor(p.TextMuted).SingleLine()
+					action.CopyButton(c.Key("failed-copy-"+e.ID), diagPayload, action.CopyButtonProps{Size: ltheme.Small})
+				})
+			})
+			ui.Scroll(c.Key("failed-scroll-"+e.ID)).MaxHeight(130).FillWidth().Padding(2, 0).Children(func() {
+				ui.Text(c, detail).Font("monospace").FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
+			})
+		})
+		return
+	}
+
+	if state == domain.Interrupted && p.Nebula {
+		// Flat borderless interrupted trace row (no pill card).
+		ui.Row(c.Key("interrupted-card-"+e.ID)).FillWidth().Height(30).Padding(0, 4).Gap(8).AlignItems(ui.Center).Children(func() {
+			agentOrb(c, "interrupted-orb-"+e.ID, t.Runtime, phaseInterrupted, 20, false, agentOrbOpts{
+				Dark:         p.Dark,
+				ReduceMotion: reduceMotion,
+				DisableAura:  true,
+				UseFixedTime: true,
+				FixedTime:    2.0,
+			}, ui.Element{}, 0, 0)
+			ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseInterrupted, s.isZH())).
+				FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 			if detail != "" && detail != title {
-				ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				ui.Text(c, detail).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Selectable()
+				ui.Text(c, "· "+detail).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(320)
 			}
 		})
 		return
 	}
 
-	card := ui.Column(c.Key("result-"+e.ID)).AlignSelf(ui.Start).MaxWidth(640).
-		Padding(8, 11).Gap(5).Radius(9).Background(bg).Border(1, border)
-	card.Children(func() {
-		ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, iconSVG).FontSize(12.5).TextColor(accent).Shrink(0)
-			ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(titleCol).SingleLine()
-			ui.Spacer(c)
-			showCopy := card.Hovered() || card.FocusWithin()
-			copyOp := card.Animate("err-copy-op", boolToF32(showCopy), 130*time.Millisecond)
-			cp := ui.Box(c).Opacity(copyOp)
-			if !showCopy {
-				cp.PassThrough()
+	isMultiLine := strings.Contains(detail, "\n") || resultDisplayWidth(detail) > 76
+	if !isMultiLine {
+		s.centeredEventDivider(c, p, "result-"+e.ID, func() {
+			ui.Icon(c, iconSVG).FontSize(12).TextColor(accent).Shrink(0)
+			ui.Text(c, title).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
+			if detail != "" && detail != title {
+				dividerDot(c, p)
+				ui.Text(c, detail).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 			}
-			cp.Children(func() {
-				action.CopyButton(c.Key("copy-res-"+e.ID), detail, action.CopyButtonProps{Size: ltheme.Small})
-			})
 		})
-		ui.Scroll(c.Key("result-body-"+e.ID)).MaxHeight(140).FillWidth().Children(func() {
-			ui.Text(c, detail).FontSize(12).LineHeight(1.48).TextColor(p.TextMuted).Selectable()
-		})
-	})
+		return
+	}
+
+	s.expandableCenteredEventDivider(c, p, v, "result:"+e.ID, iconSVG, accent, false, title, titleCol, detail)
 }
 
 func (s *desktop) run(id string) (domain.Run, bool) {
@@ -1822,8 +2921,121 @@ func (s *desktop) active(id string) (domain.Run, bool) {
 	return domain.Run{}, false
 }
 
-func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state domain.State, v *sessionView) {
+type messageLaunch struct {
+	runID      string
+	acceptedAt time.Time
+	startedAt  time.Time
+	lift       float32
+}
+
+const messageFadeDuration = 120 * time.Millisecond
+const messageLaunchDuration = 270 * time.Millisecond
+
+var messageLaunchEase = ui.CubicBezier(0.22, 1.42, 0.36, 1)
+
+func (v *sessionView) markMessageSent(runID string) {
+	v.sentMessage = messageLaunch{runID: runID, acceptedAt: time.Now()}
+}
+
+func (v *sessionView) sentMessageIsLatest(queued []domain.Run) bool {
+	runID := v.sentMessage.runID
+	if runID == "" {
+		return false
+	}
+	if len(queued) > 0 {
+		return queued[len(queued)-1].ID == runID
+	}
+	for _, entry := range slices.Backward(v.history) {
+		if entry.Kind == "input" {
+			return entry.RunID == runID
+		}
+	}
+	return false
+}
+
+func (v *sessionView) animateSentMessage(c *ui.Context, bubble ui.Element, runID string) {
+	launch := &v.sentMessage
+	if runID != launch.runID || launch.acceptedAt.IsZero() {
+		return
+	}
+	if launch.startedAt.IsZero() {
+		// A send can arrive while its session or queue is hidden.
+		if time.Since(launch.acceptedAt) > time.Second {
+			launch.acceptedAt = time.Time{}
+			return
+		}
+		launch.startedAt = c.Now()
+	}
+	elapsed := c.Now().Sub(launch.startedAt)
+	duration := messageLaunchDuration
+	reduce := c.Preferences().ReduceMotion
+	if reduce {
+		duration = messageFadeDuration
+	}
+	if elapsed >= duration {
+		launch.acceptedAt = time.Time{}
+		launch.startedAt = time.Time{}
+		return
+	}
+
+	fade := min(1, float32(elapsed)/float32(messageFadeDuration))
+	bubble.Opacity(0.24 + 0.76*ui.EaseOut(fade))
+	if !reduce {
+		travel := messageLaunchEase(float32(elapsed) / float32(duration))
+		scale := 0.96 + 0.04*travel
+		bubble.Translate(0, (48+launch.lift)*(1-travel)).Scale(scale, scale)
+	}
+	c.After(min(16*time.Millisecond, duration-elapsed))
+}
+
+func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state domain.State, v *sessionView, scrolling bool) {
+	fallbackModel := s.runtimeSettings.ConfigFor(t.Runtime).Model
 	if t.TaskID != "" {
+		// Task & Reviewer sessions do not accept manual chat prompts,
+		// but surface a compact read-only footer bar with either the read-only
+		// locked model picker (R-34) or a static Reviewer model pill (R-35).
+		ui.Column(c).Padding(4, 22, 16, 22).Shrink(0).PassThrough().Children(func() {
+			chatLanePassThrough(c, func() {
+				barBg := p.PanelOpaque
+				barBd := p.Border
+				ui.Row(c.Key("task-readonly-bar-"+t.ID)).FillWidth().Height(42).Padding(0, 12).Gap(8).
+					Radius(12).AlignItems(ui.Center).Background(barBg).Border(1, barBd).Children(func() {
+					if t.Role == "reviewer" {
+						ui.Text(c, s.tr("Reviewer")+" · "+s.tr("Read-only")).FontSize(11.5).FontWeight(560).
+							TextColor(p.TextMuted).SingleLine()
+					} else {
+						ui.Text(c, fmt.Sprintf(s.tr("Task session locked to %s · Read-only"), runtimeName(t.Runtime))).
+							FontSize(11.5).FontWeight(560).TextColor(p.Warning).SingleLine().Ellipsis("…").MinWidth(0)
+					}
+					ui.Spacer(c)
+					if t.Role == "reviewer" {
+						shown := displayModelName(s, t.Runtime, t.Model, fallbackModel)
+						ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(13).AlignItems(ui.Center).
+							Background(p.Surface).Border(1, p.Border).Shrink(0).Children(func() {
+							agentTileBadge(c, t.Runtime, p.Dark, 16, false)
+							ui.Text(c, shown).FontSize(11.5).FontWeight(540).
+								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(164)
+						})
+					} else {
+						s.composerModelPopover(c, p, composerPickerOpts{
+							Key:            "composer-model-" + t.ID,
+							AllowSwitchRT:  false,
+							ReadOnly:       true,
+							Disabled:       false,
+							RuntimeID:      t.Runtime,
+							Model:          t.Model,
+							FallbackModel:  fallbackModel,
+							Effort:         s.effectiveThreadEffort(t),
+							ModelEfforts:   t.ModelEfforts,
+							SpeedTier:      s.effectiveThreadSpeed(t),
+							PermissionMode: s.effectiveThreadMode(t),
+							QuickOpen:      &s.effortPopOpen,
+							FullOpen:       &s.modelPopOpen,
+						})
+					}
+				})
+			})
+		})
 		return
 	}
 	activeRun, running := s.active(t.ID)
@@ -1834,357 +3046,455 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 	} else if running {
 		placeholder = s.tr("Type a message to queue…")
 	}
-	fallbackModel := s.runtimeSettings.ConfigFor(t.Runtime).Model
-	usageMetrics, hasUsage := latestUsageMetrics(v.history)
+	now := c.Now()
+	if running {
+		// Low-cost 1Hz timer ONLY while running (zero GPU redraws when idle!).
+		c.After(time.Second)
+	}
+	sessionStats := s.computeSessionStats(t, v, activeRun, running, now)
 
 	if s.speedPopOpen {
-		s.modelPopOpen = false
-		s.effortPopOpen = true
-		s.quickSpeedMenuOpen = true
+		s.effortPopOpen = false
+		s.modelPopOpen = true
 		s.speedPopOpen = false
 	}
 
 	ui.Column(c).Padding(4, 22, 18, 22).Shrink(0).PassThrough().Children(func() {
 		chatLanePassThrough(c, func() {
-			card := ui.Column(c.Key("composer-card-"+t.ID)).FillWidth().Radius(20).
-				Material(glass.Blur{Radius: 18}).Transition(uiButtonTransition)
+			cardRad := float32(12)
+			if p.Nebula {
+				cardRad = 16
+			}
+			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().Radius(cardRad).Transition(p.Transition)
 			dragOver := s.handleComposerDrop(card, &v.attachments)
 			focused := card.FocusWithin()
-			cardTint := ui.RGBA(246, 248, 251, 0.72)
-			borderCol := ui.RGBA(15, 23, 42, 0.10)
-			shadowCol := ui.RGBA(15, 23, 42, 0.08)
-			rimCol := ui.RGBA(255, 255, 255, 0.70)
-			if p.Dark {
-				cardTint = p.Surface.Alpha(0.72)
-				borderCol = p.BorderStrong.Alpha(0.75)
-				shadowCol = ui.RGBA(0, 0, 0, 0.36)
-				rimCol = ui.RGBA(255, 255, 255, 0.08)
-			}
-			if dragOver {
-				borderCol = p.Accent
-				shadowCol = p.Accent.Alpha(0.22)
-			} else if focused {
+			cardTint := ui.RGBA(255, 255, 255, 0.96)
+			if p.Nebula {
 				if p.Dark {
-					cardTint = p.SurfaceRaised.Alpha(0.84)
-					shadowCol = ui.RGBA(0, 0, 0, 0.44)
+					cardTint = ui.RGBA(22, 17, 50, 0.88)
+					if focused {
+						cardTint = ui.RGBA(24, 18, 56, 0.95)
+					}
 				} else {
-					cardTint = ui.RGBA(255, 255, 255, 0.84)
-					shadowCol = ui.RGBA(15, 23, 42, 0.11)
+					cardTint = ui.RGBA(242, 241, 248, 0.95)
+					if focused {
+						cardTint = ui.Hex("#F1F0F8")
+					}
 				}
-				borderCol = p.Accent.Alpha(0.50)
+			} else if p.Dark {
+				cardTint = ui.RGBA(22, 22, 28, 0.94)
+				if focused {
+					cardTint = ui.RGBA(24, 24, 31, 0.98)
+				}
+			} else if focused {
+				cardTint = ui.RGBA(255, 255, 255, 0.99)
 			}
-			card.Border(1, borderCol).Shadow(0, 6, 22, 0, shadowCol).InsetShadow(0, 1, 0, 0, rimCol)
+			if scrolling {
+				cardTint.A = 255
+			} else {
+				card.Material(glass.Blur{Radius: 8})
+			}
+			paintComposerChrome(card, p, focused, dragOver, cardRad, true)
+
+			var sessSlashTarget slashMenuTarget
+			sessSlashTarget = slashMenuTarget{
+				keyPrefix: "sess-" + t.ID,
+				isNew:     false,
+				threadID:  t.ID,
+				runtimeID: t.Runtime,
+				worktree:  t.Worktree,
+				draft:     &v.draft,
+				skills:    &v.skills,
+				menu:      &v.slashMenu,
+				onDraft:   func() { s.changeDraft(t.ID) },
+				onSend: func() {
+					if !s.tryExecuteHostSlashCommand(sessSlashTarget) {
+						s.send(t.ID)
+					}
+				},
+			}
 
 			card.Children(func() {
-				// Non-absolute frosted tint wraps inner content so text and buttons paint crisp on top of the blur.
-				ui.Column(c).FillWidth().Radius(20).Background(cardTint).Gap(8).Padding(12, 14, 10, 14).Children(func() {
-					s.composerAttachmentsStrip(c, p, "sess-"+t.ID, &v.attachments)
-					ui.TextAreaBase(c.Key("compose-"+t.ID), &v.draft).
-						Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
-						Label(s.tr("Message")).FillWidth().Lines(2, 7).Padding(2, 0).
-						FontSize(14).LineHeight(1.5).TextColor(p.Text).FocusRing(false).
-						OnChange(func() { s.changeDraft(t.ID) }).
-						OnPaste(func(pasted string) bool {
-							return s.handleComposerPaste(c, &v.attachments, pasted)
-						}).
-						OnTextKey(func(key ui.TextKey) bool {
-							if key.Key != ui.KeyEnter || !s.connected || v.sending {
-								return false
-							}
-							if key.Mods == ui.Alt && canSteer {
+				// Paint text and controls above the dock's background.
+				ui.Column(c).FillWidth().Radius(cardRad).Background(cardTint).Clip().Children(func() {
+					ui.Column(c).FillWidth().Gap(8).Padding(13, 15, 11, 15).Children(func() {
+						if dragOver && p.Nebula {
+							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
+								Background(p.Accent.Alpha(0.11)).Border(1, p.Accent.Alpha(0.45)).Children(func() {
+								ui.Icon(c, lucide.Upload()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								ui.Text(c, s.tr("Drop to attach files (paste or drag supported)")).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
+							})
+						}
+						s.composerSkillsStrip(c, p, "sess-"+t.ID, &v.skills)
+						s.composerAttachmentsStrip(c, p, "sess-"+t.ID, &v.attachments)
+						in := ui.TextAreaBase(c.Key("compose-"+t.ID), &v.draft).
+							Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
+							Label(s.tr("Message")).FillWidth().Lines(2, 7).Padding(2, 0).
+							FontSize(14).LineHeight(1.5).TextColor(p.Text).FocusRing(false).
+							OnChange(func() { s.changeDraft(t.ID) }).
+							OnPaste(func(pasted string) bool {
+								return s.handleComposerPaste(c, &v.attachments, pasted)
+							}).
+							OnTextKey(func(key ui.TextKey) bool {
+								if s.handleComposerSlashKey(key, sessSlashTarget) {
+									return true
+								}
+								if key.Key != ui.KeyEnter || !s.connected || v.sending {
+									return false
+								}
+								if key.Mods == ui.Alt && canSteer {
+									text := strings.TrimSpace(key.Text())
+									if text == "" || len(text) > app.MaxInput {
+										return true
+									}
+									v.draft, v.editingDraft = text, true
+									s.steer(t.ID, activeRun.ID)
+									return true
+								}
+								if key.Mods != 0 && key.Mods != ui.Cmd {
+									return false
+								}
 								text := strings.TrimSpace(key.Text())
-								if text == "" || len(text) > app.MaxInput {
+								if (text == "" && len(v.attachments) == 0 && len(v.skills) == 0) || len(text) > app.MaxInput {
 									return true
 								}
 								v.draft, v.editingDraft = text, true
-								s.steer(t.ID, activeRun.ID)
-								return true
-							}
-							if key.Mods != 0 && key.Mods != ui.Cmd {
-								return false
-							}
-							text := strings.TrimSpace(key.Text())
-							if (text == "" && len(v.attachments) == 0) || len(text) > app.MaxInput {
-								return true
-							}
-							v.draft, v.editingDraft = text, true
-							s.send(t.ID)
-							return true
-						})
-
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					// Attach image button (supports Cmd+V paste, drag-and-drop, and file dialog)
-					attachBtn := ui.ButtonBase(c.Key("composer-attach-"+t.ID)).Label(s.tr("Attach images")).
-						Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-					if attachBtn.Hovered() {
-						attachBtn.Background(p.SurfaceHover)
-					}
-					attachBtn.Children(func() {
-						ui.Icon(c, lucide.ImagePlus()).FontSize(14.5).TextColor(p.IconMuted)
-					}).OnClick(func() {
-						s.openImageAttachmentPicker(&v.attachments)
-					})
-					overlay.Tooltip(c, attachBtn, s.tr("Attach images (or paste with Cmd+V)"), overlay.TooltipProps{})
-
-					// Idle token speed & usage summary on left
-					if !running && hasUsage {
-						pill := ui.Row(c.Key("composer-usage-"+t.ID)).Height(24).Padding(0, 6).Gap(5).Radius(6).
-							AlignItems(ui.Center).Shrink(0)
-						pill.Children(func() {
-							if usageMetrics.TokensPerSec > 0 {
-								ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-								ui.Text(c, formatSpeedTPS(usageMetrics.TokensPerSec)).Font("monospace").FontFeatures("tnum").
-									FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-								if usageMetrics.TotalTokens > 0 {
-									ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-									ui.Text(c, formatTokenCount(usageMetrics.TotalTokens)).Font("monospace").FontFeatures("tnum").
-										FontSize(11).TextColor(p.TextSubtle).SingleLine()
+								if s.tryExecuteHostSlashCommand(sessSlashTarget) {
+									return true
 								}
-							} else if usageMetrics.TotalTokens > 0 {
-								ui.Text(c, formatTokenCount(usageMetrics.TotalTokens)+" tok").Font("monospace").FontFeatures("tnum").
-									FontSize(11).TextColor(p.TextSubtle).SingleLine()
-							}
-						})
-						if tip := s.formatUsageTooltip(usageMetrics); tip != "" {
-							overlay.Tooltip(c, pill, tip, overlay.TooltipProps{})
+								s.send(t.ID)
+								return true
+							})
+						if v.slashMenu.refocusInput {
+							v.slashMenu.refocusInput = false
+							in.Focus()
 						}
-					}
 
-					ui.Spacer(c)
-
-					// Fused Codex-style single capsule ([Logo] Model Effort ⌄) opening Quick Slider Card -> 2-Pane Picker
-					// Mid-session agent switching is enabled for normal sessions; switching agents
-					// seamlessly converts the current session history into the target agent's session.
-					if t.Role != "reviewer" {
-						s.composerModelPopover(c, p, composerPickerOpts{
-							Key:            "composer-model-" + t.ID,
-							AllowSwitchRT:  t.TaskID == "",
-							RuntimeID:      t.Runtime,
-							Model:          t.Model,
-							FallbackModel:  fallbackModel,
-							Effort:         s.effectiveThreadEffort(t),
-							SpeedTier:      s.effectiveThreadSpeed(t),
-							PermissionMode: s.effectiveThreadMode(t),
-							Disabled:       !s.connected || running,
-							QuickOpen:      &s.effortPopOpen,
-							FullOpen:       &s.modelPopOpen,
-							OnSelectModel: func(chosenRT string, chosen string) {
-								var rtPtr *string
-								var effPtr *domain.EffortLevel
-								var tierPtr *domain.ServiceTier
-								m := chosen
-								if chosenRT != "" && chosenRT != t.Runtime {
-									rt := chosenRT
-									rtPtr = &rt
-									if t.Effort != domain.EffortDefault {
-										nextLevels := s.pickerEffortsForModel(rt, m)
-										if !slices.Contains(nextLevels, domain.NormalizeEffortLevel(t.Effort)) {
-											def := domain.EffortDefault
-											effPtr = &def
-										}
-									}
-									if rt != "codex" && t.ServiceTier != domain.TierDefault {
-										defTier := domain.TierDefault
-										tierPtr = &defTier
-									}
-								}
-								s.updateThreadConfig(t.ID, rtPtr, &m, effPtr, nil, tierPtr)
-							},
-							OnSelectEffort: func(next domain.EffortLevel) {
-								lvl := next
-								s.updateThreadConfig(t.ID, nil, nil, &lvl, nil, nil)
-							},
-							OnSelectSpeed: func(next domain.ServiceTier) {
+						// Toolbar order (R-38 + Q-03): [Attachment] [Speed] [Permission] [Commands] — Spacer — [Context] [Model Capsule] [Send]
+						ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+							s.composerAttachmentButton(c, p, "composer-attach-"+t.ID, 26, &v.attachments)
+							s.composerSpeedToolbarBtn(c, p, "composer-speed-"+t.ID, t.Runtime, t.Model, s.effectiveThreadSpeed(t), &s.composerSpeedMenuOpen, !s.connected || running || t.TaskID != "" || t.Role == "reviewer", func(next domain.ServiceTier) {
 								tier := next
 								s.updateThreadConfig(t.ID, nil, nil, nil, nil, &tier)
-							},
-							OnSelectMode: func(next domain.PermissionMode) {
+							})
+							s.composerPermToolbarBtn(c, p, "composer-perm-"+t.ID, s.effectiveThreadMode(t), &s.composerPermMenuOpen, !s.connected || t.TaskID != "" || t.Role == "reviewer", func(next domain.PermissionMode) {
 								s.setThreadMode(t.ID, next)
-							},
-						})
-					} else {
-						shown := displayModelName(s, t.Runtime, t.Model, fallbackModel)
-						ui.Row(c).Height(26).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
-							Background(p.SurfaceHover).Shrink(0).Children(func() {
-							modelLogo(c, t.Runtime, shown, 14)
-							ui.Text(c, shown).FontSize(12).FontWeight(520).
-								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(164)
-						})
-					}
-
-					hasTextDraft := strings.TrimSpace(v.draft) != ""
-					hasDraft := hasTextDraft || len(v.attachments) > 0
-					validDraft := hasDraft && len(v.draft) <= app.MaxInput
-					validSteer := hasTextDraft && len(v.draft) <= app.MaxInput
-					canStop := running && activeRun.State != domain.NeedsReconcile
-					stopping := activeRun.State == domain.Cancelling
-
-					// Composer bottom-right action cluster (T3 Code × Synara):
-					// - Running + empty draft: the primary circular slot IS the crisp Stop button!
-					// - Running + draft typed: compact Steer (Codex) + compact Stop + primary Queue/Send button!
-					// - Idle: primary circular Send button.
-					if canStop && !hasDraft {
-						stopBtn := ui.ButtonBase(c.Key("stop-run-primary")).Label(s.tr("Stop generation")).Disabled(stopping).
-							Size(32, 32).Radius(16).Center().Shrink(0).Transition(uiButtonTransition)
-						if stopping {
-							stopBtn.Background(p.Primary.Alpha(0.45)).TextColor(p.PrimaryFg).Cursor(ui.CursorNotAllowed)
-						} else {
-							bg := p.Primary
-							if stopBtn.Pressed() {
-								bg = p.Danger.Mix(ui.RGB(0, 0, 0), 0.12)
-							} else if stopBtn.Hovered() {
-								bg = p.Danger
+							})
+							if !p.Nebula { // v10 design toolbar: attach · speed · permission only
+								s.composerCommandToolbarButtons(c, p, sessSlashTarget, 26)
 							}
-							stopBtn.Background(bg).TextColor(p.PrimaryFg).Cursor(ui.CursorPointer)
-						}
-						stopBtn.Children(func() {
-							if stopping {
-								spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(15).TextColor(p.PrimaryFg)
-								spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+
+							ui.Spacer(c)
+
+							// Crisp circular Context Window Gauge pill (click for detailed occupancy popover)
+							s.composerContextPill(c, p, t, sessionStats)
+
+							// Model picker capsule (v10/v11-light) or static Reviewer tag (R-35).
+							if t.Role != "reviewer" {
+								pickerDisabled := !s.connected || running
+								disabledReason := ""
+								if !s.connected {
+									disabledReason = s.tr("Backend disconnected · Reconnect to switch agent / model")
+								} else if running {
+									disabledReason = s.tr("Running · Finish current turn to switch agent / model / level")
+								}
+								s.composerModelPopover(c, p, composerPickerOpts{
+									Key:            "composer-model-" + t.ID,
+									AllowSwitchRT:  t.TaskID == "",
+									ReadOnly:       t.TaskID != "",
+									Disabled:       pickerDisabled,
+									DisabledReason: disabledReason,
+									RuntimeID:      t.Runtime,
+									Model:          t.Model,
+									FallbackModel:  fallbackModel,
+									Effort:         s.effectiveThreadEffort(t),
+									ModelEfforts:   t.ModelEfforts,
+									SpeedTier:      s.effectiveThreadSpeed(t),
+									PermissionMode: s.effectiveThreadMode(t),
+									QuickOpen:      &s.effortPopOpen,
+									FullOpen:       &s.modelPopOpen,
+									OnSelectModel: func(chosenRT string, chosen string) {
+										targetRT := t.Runtime
+										var rtPtr *string
+										var tierPtr *domain.ServiceTier
+										m := chosen
+										if chosenRT != "" && chosenRT != t.Runtime {
+											rt := chosenRT
+											rtPtr = &rt
+											targetRT = rt
+											if !domain.RuntimeSupportsSpeed(rt) && t.ServiceTier != domain.TierDefault {
+												defTier := domain.TierDefault
+												tierPtr = &defTier
+											}
+										}
+										// Section 4.2 (R-30/R-31/R-32): resolve target effort for both cross-agent and same-agent switches.
+										curEff := s.resolvedEffort(t.Runtime, s.effectiveModelID(t.Runtime, t.Model, fallbackModel), s.effectiveThreadEffort(t))
+										nextEff := s.resolveEffortOnModelSelect(t.ModelEfforts, targetRT, m, curEff)
+										effPtr := &nextEff
+										s.updateThreadConfig(t.ID, rtPtr, &m, effPtr, nil, tierPtr)
+									},
+									OnSelectEffort: func(next domain.EffortLevel) {
+										lvl := next
+										s.updateThreadConfig(t.ID, nil, nil, &lvl, nil, nil)
+									},
+									OnSelectSpeed: func(next domain.ServiceTier) {
+										tier := next
+										s.updateThreadConfig(t.ID, nil, nil, nil, nil, &tier)
+									},
+									OnSelectMode: func(next domain.PermissionMode) {
+										s.setThreadMode(t.ID, next)
+									},
+								})
 							} else {
-								// Crisp solid rounded stop square matching Synara & Codex
-								fg := p.PrimaryFg
-								if stopBtn.Hovered() || stopBtn.Pressed() {
-									fg = ui.RGB(255, 255, 255)
-								}
-								ui.Box(c).Size(10, 10).Radius(2.5).Background(fg)
-							}
-						}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
-						overlay.Tooltip(c, stopBtn, s.tr("Stop generation"), overlay.TooltipProps{})
-					} else {
-						if canStop {
-							if canSteer {
-								steerDisabled := !s.connected || v.sending || !validSteer
-								steerBtn := ui.ButtonBase(c.Key("steer-run")).Label(s.tr("Steer now")).
-									Disabled(steerDisabled).
-									Height(28).Padding(0, 9).Gap(4).Radius(14).AlignItems(ui.Center).Shrink(0).
-									Background(p.SurfaceHover).Border(1, p.Border).
-									Cursor(ui.CursorPointer).Transition(uiButtonTransition)
-								if steerBtn.Hovered() && !steerDisabled {
-									steerBtn.Background(p.AccentSurface).BorderColor(p.Accent.Alpha(0.42))
-								}
-								steerBtn.Children(func() {
-									ui.Icon(c, lucide.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
-									ui.Text(c, s.tr("Steer short")).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
-								}).OnClick(func() { s.steer(t.ID, activeRun.ID) })
-								overlay.Tooltip(c, steerBtn, s.tr("Inject as steering message into active turn"), overlay.TooltipProps{Hotkey: "alt+enter"})
+								shown := displayModelName(s, t.Runtime, t.Model, fallbackModel)
+								ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(13).AlignItems(ui.Center).
+									Background(p.Surface).Border(1, p.Border).Shrink(0).Children(func() {
+									agentTileBadge(c, t.Runtime, p.Dark, 16, false)
+									ui.Text(c, shown).FontSize(11.5).FontWeight(540).
+										TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(164)
+								})
 							}
 
-							stopBtn := ui.ButtonBase(c.Key("stop-run-compact")).Label(s.tr("Stop generation")).Disabled(stopping).
-								Size(30, 30).Radius(15).Center().Shrink(0).Transition(uiButtonTransition)
-							if stopping {
-								stopBtn.Background(p.DangerSurface.Alpha(0.5)).Border(1, p.Danger.Alpha(0.2)).Cursor(ui.CursorNotAllowed)
-							} else {
-								bg := p.DangerSurface
-								bd := p.Danger.Alpha(0.32)
-								if stopBtn.Pressed() {
-									bg = p.Danger.Alpha(0.24)
-									bd = p.Danger.Alpha(0.55)
-								} else if stopBtn.Hovered() {
-									bg = p.Danger.Alpha(0.18)
-									bd = p.Danger.Alpha(0.48)
+							hasTextDraft := strings.TrimSpace(v.draft) != ""
+							hasDraft := hasTextDraft || len(v.attachments) > 0 || len(v.skills) > 0
+							validDraft := hasDraft && len(v.draft) <= app.MaxInput
+							validSteer := hasTextDraft && len(v.draft) <= app.MaxInput
+							canStop := running && activeRun.State != domain.NeedsReconcile
+							stopping := activeRun.State == domain.Cancelling
+
+							// Composer bottom-right action cluster (T3 Code × Synara):
+							// - Running + empty draft: the primary circular slot IS the crisp Stop button!
+							// - Running + draft typed: compact Steer (Codex) + compact Stop + primary Queue/Send button!
+							// - Idle: primary circular Send button.
+							if canStop && !hasDraft {
+								stopRad := float32(8)
+								if p.Nebula {
+									stopRad = 15
 								}
-								stopBtn.Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
-							}
-							stopBtn.Children(func() {
+								stopBtn := ui.ButtonBase(c.Key("stop-run-primary")).Label(s.tr("Stop generation")).Disabled(stopping).
+									Size(30, 30).Radius(stopRad).Center().Shrink(0).Transition(p.Transition)
 								if stopping {
-									spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13.5).TextColor(p.Danger)
-									spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+									stopBtn.Background(p.Danger.Alpha(0.35)).Cursor(ui.CursorNotAllowed)
+								} else if p.Nebula {
+									bg := p.Danger.Alpha(0.16)
+									bd := p.Danger.Alpha(0.42)
+									if stopBtn.Pressed() {
+										bg = p.Danger.Alpha(0.28)
+									} else if stopBtn.Hovered() {
+										bg = p.Danger.Alpha(0.24)
+										bd = p.Danger.Alpha(0.60)
+									}
+									stopBtn.Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
 								} else {
-									ui.Box(c).Size(9, 9).Radius(2).Background(p.Danger)
+									bg := p.Danger
+									if stopBtn.Pressed() {
+										bg = p.Danger.Mix(ui.RGB(0, 0, 0), 0.16)
+									} else if stopBtn.Hovered() {
+										bg = p.Danger.Mix(ui.RGB(0, 0, 0), 0.08)
+									}
+									stopBtn.Background(bg).TextColor(ui.RGB(255, 255, 255)).Cursor(ui.CursorPointer)
 								}
-							}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
-							overlay.Tooltip(c, stopBtn, s.tr("Stop generation"), overlay.TooltipProps{})
-						}
-
-						label := s.tr("Send")
-						if running || state == domain.Dispatching || state == domain.Running || state == domain.Cancelling || state == domain.NeedsReconcile {
-							label = s.tr("Queue message")
-						}
-						disabled := !s.connected || !validDraft || v.sending
-
-						sendBtn := ui.ButtonBase(c.Key("send-message")).Label(label).Disabled(disabled).
-							Size(32, 32).Radius(16).Center().Shrink(0).Transition(uiButtonTransition)
-						if disabled {
-							sendBtn.Background(p.Primary.Alpha(0.32)).TextColor(p.PrimaryFg).Cursor(ui.CursorNotAllowed)
-						} else {
-							bg := p.Primary
-							if sendBtn.Pressed() {
-								bg = p.PrimaryPressed
-							} else if sendBtn.Hovered() {
-								bg = p.PrimaryHover
-							}
-							sendBtn.Background(bg).TextColor(p.PrimaryFg).Cursor(ui.CursorPointer)
-						}
-						sendBtn.Children(func() {
-							if v.sending {
-								spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(15)
-								spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+								stopBtn.Children(func() {
+									sqCol := ui.RGB(255, 255, 255)
+									if p.Nebula {
+										sqCol = p.Danger
+									}
+									if stopping {
+										spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(14).TextColor(sqCol)
+										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+									} else {
+										ui.Box(c).Size(9, 9).Radius(2).Background(sqCol)
+									}
+								}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
+								overlay.Tooltip(c, stopBtn, s.tr("Stop generation (Esc)"), overlay.TooltipProps{})
 							} else {
-								ui.Icon(c, lucide.ArrowUp()).FontSize(16)
+								if canStop {
+									if canSteer {
+										steerDisabled := !s.connected || v.sending || !validSteer
+										steerBtn := ui.ButtonBase(c.Key("steer-run")).Label(s.tr("Steer now")).
+											Disabled(steerDisabled).
+											Height(28).Padding(0, 9).Gap(4).Radius(8).AlignItems(ui.Center).Shrink(0).
+											Background(p.SurfaceHover).Border(1, p.Border).
+											Cursor(ui.CursorPointer).Transition(p.Transition)
+										if steerBtn.Hovered() && !steerDisabled {
+											steerBtn.Background(p.AccentSurface).BorderColor(p.Accent.Alpha(0.42))
+										}
+										steerBtn.Children(func() {
+											ui.Icon(c, lucide.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
+											ui.Text(c, s.tr("Steer short")).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
+										}).OnClick(func() { s.steer(t.ID, activeRun.ID) })
+										overlay.Tooltip(c, steerBtn, s.tr("Inject as steering message into active turn"), overlay.TooltipProps{Hotkey: "alt+enter"})
+									}
+
+									stopBtn := ui.ButtonBase(c.Key("stop-run-compact")).Label(s.tr("Stop generation")).Disabled(stopping).
+										Size(30, 30).Radius(8).Center().Shrink(0).Transition(p.Transition)
+									if stopping {
+										stopBtn.Background(p.DangerSurface.Alpha(0.5)).Border(1, p.Danger.Alpha(0.2)).Cursor(ui.CursorNotAllowed)
+									} else {
+										bg := p.DangerSurface
+										bd := p.Danger.Alpha(0.32)
+										if stopBtn.Pressed() {
+											bg = p.Danger.Alpha(0.24)
+											bd = p.Danger.Alpha(0.55)
+										} else if stopBtn.Hovered() {
+											bg = p.Danger.Alpha(0.18)
+											bd = p.Danger.Alpha(0.48)
+										}
+										stopBtn.Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
+									}
+									stopBtn.Children(func() {
+										if stopping {
+											spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13.5).TextColor(p.Danger)
+											spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+										} else {
+											ui.Box(c).Size(9, 9).Radius(2).Background(p.Danger)
+										}
+									}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
+									overlay.Tooltip(c, stopBtn, s.tr("Stop generation"), overlay.TooltipProps{})
+								}
+
+								label := s.tr("Send")
+								if running || state == domain.Dispatching || state == domain.Running || state == domain.Cancelling || state == domain.NeedsReconcile {
+									label = s.tr("Queue message")
+								}
+								disabled := !s.connected || !validDraft || v.sending
+
+								sendRad := float32(8)
+								if p.Nebula {
+									sendRad = 15
+								}
+								sendBtn := ui.ButtonBase(c.Key("send-message")).Label(label).Disabled(disabled).
+									Size(30, 30).Radius(sendRad).Center().Shrink(0).Transition(p.Transition)
+								styleComposerSendButton(sendBtn, p, disabled, sendRad)
+								sendBtn.Children(func() {
+									if v.sending {
+										spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(15)
+										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+									} else {
+										ui.Icon(c, lucide.ArrowUp()).FontSize(15)
+									}
+								}).OnClick(func() {
+									if !s.tryExecuteHostSlashCommand(sessSlashTarget) {
+										s.send(t.ID)
+									}
+								})
+								sendTip := label
+								if !s.connected {
+									sendTip = s.tr("Backend disconnected · Reconnecting…")
+								}
+								overlay.Tooltip(c, sendBtn, sendTip, overlay.TooltipProps{Hotkey: "enter"})
 							}
-						}).OnClick(func() { s.send(t.ID) })
-						overlay.Tooltip(c, sendBtn, label, overlay.TooltipProps{Hotkey: "enter"})
-					}
-				})
+						})
+					})
+					s.composerStatsBar(c, p, t, sessionStats, activeRun, running)
 				})
 			})
+			s.composerSlashMenu(c, p, card, sessSlashTarget)
 		})
 	})
 }
 
-func (s *desktop) approval(c *ui.Context, p palette, a domain.Approval) {
-	methodLabel := s.tr("Shell")
-	if a.Method == "item/fileChange/requestApproval" {
-		methodLabel = s.tr("File changes")
-	}
-	ui.Column(c.Key(a.ID)).FillWidth().Padding(12, 14).Radius(12).Gap(10).
-		Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.35)).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, lucide.Shield()).FontSize(16).TextColor(p.Warning).Shrink(0)
-			ui.Text(c, s.tr("Approval required")).FontSize(13.5).FontWeight(640).TextColor(p.Text)
-			display.Tag(c, methodLabel, display.TagProps{Color: display.TagWarning, Size: ltheme.Small, Round: true})
-			ui.Spacer(c)
-			ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
-		})
-
-		ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-			ui.Text(c, a.Summary).Font("monospace").FontSize(12).LineHeight(1.45).TextColor(p.Text).Selectable()
-		})
-
-		if a.Method == "item/fileChange/requestApproval" {
-			for _, entry := range s.session(a.ThreadID).history {
-				if entry.ID == a.RunID+"/"+a.ItemID && entry.Text != "" {
-					ui.Scroll(c.Key("proposed-diff-"+a.ID)).MaxHeight(120).FillWidth().Radius(8).
-						Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-						code.Highlighter(c.Key("approval-hl-"+a.ID), entry.Text, code.HighlighterProps{
-							Language: "diff",
-							Variant:  code.Borderless,
-							Wrap:     true,
-							NoCopy:   true,
-							FontSize: 11.5,
-						})
-					})
-					break
-				}
-			}
+func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad float32, hasInnerFill bool) {
+	if !p.Nebula {
+		borderCol := p.Border
+		shadowCol := ui.RGBA(9, 9, 11, 0.04)
+		if p.Dark {
+			borderCol = p.BorderStrong.Alpha(0.85)
+			shadowCol = ui.RGBA(0, 0, 0, 0.30)
 		}
+		if dragOver {
+			borderCol = p.Accent
+			shadowCol = p.Accent.Alpha(0.16)
+		} else if focused {
+			borderCol = p.BorderStrong
+		}
+		if !hasInnerFill {
+			card.Background(p.SurfaceRaised)
+		}
+		card.Border(1, borderCol).Shadow(0, 2, 10, 0, shadowCol)
+		return
+	}
 
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			lobeBtn(c, p, a.ID+"/decline", s.tr("Decline"), btnOpts{
-				Variant: action.Default,
-				Size:    ltheme.Small,
-				Icon:    lucide.X(),
-			}).OnClick(func() {
-				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil)
-			})
-			lobeBtn(c, p, a.ID+"/accept", s.tr("Allow once"), btnOpts{
-				Variant: action.Primary,
-				Size:    ltheme.Small,
-				Icon:    lucide.Check(),
-			}).OnClick(func() {
-				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "accept"}, nil, nil)
-			})
+	// Nebula Glass composer chrome (Section 3.1 + v10/v11-light .v4 .cmp / .cmp.focus).
+	idleBg := ui.RGBA(242, 241, 248, 0.95)
+	focusBg := ui.Hex("#F1F0F8")
+	idleBd := ui.RGBA(34, 26, 82, 0.09)
+	if p.Dark {
+		idleBg = ui.RGBA(22, 17, 50, 0.80)
+		focusBg = ui.RGBA(24, 18, 56, 0.95)
+		idleBd = ui.RGBA(255, 255, 255, 0.11)
+	}
+	if !hasInnerFill {
+		if focused {
+			card.Background(focusBg)
+		} else {
+			card.Background(idleBg)
+		}
+	}
+	if dragOver {
+		card.Background(p.Accent.Alpha(0.07)).Border(1.5, p.Accent.Alpha(0.65)).Shadow(0, 0, 24, 0, p.Accent.Alpha(0.28))
+		return
+	}
+	if focused {
+		card.Border(1, ui.Transparent).Shadow(0, 0, 22, 0, p.PrimaryFill.Alpha(0.22))
+		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			// Crisp conic Nebula focus gradient rim (#8B5CF6 -> #22D3EE -> #F472B6 -> #8B5CF6)
+			pt.Stroke(r, p.PrimaryFill.Alpha(0.42), rad, 1.3)
+			pt.Stroke(ui.Rect{X: r.X - 1.5, Y: r.Y - 1.5, W: r.W + 3, H: r.H + 3}, p.PrimaryFill.Alpha(0.14), rad+1.5, 2.5)
 		})
+		return
+	}
+	card.Border(1, idleBd).Shadow(0, 12, 32, 0, p.Shadow.Alpha(0.35))
+}
+
+func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float32) {
+	if !p.Nebula {
+		if disabled {
+			btn.Background(p.SurfaceHover).Border(1, p.BorderSubtle).TextColor(p.TextSubtle).Cursor(ui.CursorNotAllowed)
+			return
+		}
+		bg := p.Primary
+		if btn.Pressed() {
+			bg = p.PrimaryPressed
+		} else if btn.Hovered() {
+			bg = p.PrimaryHover
+		}
+		btn.Background(bg).Border(1, ui.Transparent).TextColor(p.PrimaryFg).Cursor(ui.CursorPointer)
+		return
+	}
+
+	if disabled {
+		offBg := ui.RGBA(34, 26, 82, 0.08)
+		if p.Dark {
+			offBg = ui.RGBA(255, 255, 255, 0.08)
+		}
+		btn.Background(offBg).Border(1, ui.Transparent).TextColor(p.TextSubtle).Cursor(ui.CursorNotAllowed)
+		return
+	}
+	btn.TextColor(ui.Hex("#FFFFFF")).Cursor(ui.CursorPointer)
+	pressed := btn.Pressed()
+	hovered := btn.Hovered()
+	btn.Draw(func(pt *ui.Painter, r ui.Rect) {
+		c0, c1 := p.SendGrad[0], p.SendGrad[1]
+		if pressed {
+			c0 = c0.Mix(ui.Hex("#000000"), 0.14)
+			c1 = c1.Mix(ui.Hex("#000000"), 0.14)
+		} else if hovered {
+			c0 = c0.Mix(ui.Hex("#FFFFFF"), 0.08)
+			c1 = c1.Mix(ui.Hex("#FFFFFF"), 0.08)
+		}
+		pt.Shadow(r, rad, 0, 4, 14, 0, p.PrimaryFill.Alpha(0.45))
+		pt.FillGradient(r, ui.LinearGradient{
+			Angle: 135,
+			Oklab: true,
+			Stops: []ui.GradientStop{
+				{Color: c0, At: 0},
+				{Color: c1, At: 1},
+			},
+		}, rad)
 	})
+}
+
+func (s *desktop) approval(c *ui.Context, p palette, a domain.Approval) {
+	s.approvalCard(c, p, a)
 }

@@ -52,4 +52,16 @@ func TestBuildEnvAndParseLines(t *testing.T) {
 	if FormatEnvLines([]domain.EnvVar{{Key: "A", Value: "1"}, {Key: "B", Value: "2"}}) != "A=1\nB=2" {
 		t.Fatal("FormatEnvLines mismatch")
 	}
+
+	withDefaults := WithDefaultEnv(
+		[]string{"PATH=/usr/bin", "agy_cli_disable_auto_update=false"},
+		domain.EnvVar{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
+		domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"},
+	)
+	if slices.Contains(withDefaults, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("WithDefaultEnv must preserve existing case-insensitive key: %v", withDefaults)
+	}
+	if !slices.Contains(withDefaults, "DISABLE_AUTOUPDATER=1") {
+		t.Fatalf("WithDefaultEnv must append missing default: %v", withDefaults)
+	}
 }

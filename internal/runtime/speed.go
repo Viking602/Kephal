@@ -30,13 +30,22 @@ type SpeedTracker struct {
 	//   liveOutputTokens = confirmedOut + round(pendingEstOut)
 	// pendingEstOut resets to 0 whenever an exact server usage report arrives,
 	// so multi-step turns always keep counting up live during step 2, 3, ...
-	confirmedOut   int64
-	pendingEstOut  float64
-	totalTokens    int64
-	inputTokens    int64
-	hasExactUsage  bool
-	seenTotalOut   int64
-	hasSeenTotal   bool
+	confirmedOut        int64
+	pendingEstOut       float64
+	totalTokens         int64
+	inputTokens         int64
+	cacheReadTokens     int64
+	cacheWriteTokens    int64
+	cacheKnown          bool
+	contextTokens       int64
+	contextWindow       int64
+	hasExactUsage       bool
+	seenTotalOut        int64
+	seenTotalIn         int64
+	seenTotalCacheRead  int64
+	seenTotalCacheWrite int64
+	seenTotalAll        int64
+	hasSeenTotal        bool
 
 	// Rolling 3-second sliding window + EMA for smooth, responsive live tok/s.
 	window      []speedSample
@@ -154,19 +163,94 @@ func (t *SpeedTracker) ResumeGeneration(now time.Time) {
 // while threadTotalOut/threadTotalAll optionally provide cumulative thread totals
 // (e.g. Codex `total`).
 func (t *SpeedTracker) RecordExactUsage(now time.Time, stepOut, stepIn, stepTotal, threadTotalOut, threadTotalAll int64) {
+	t.RecordExactUsageSample(
+		now,
+		domain.UsageMetrics{
+			OutputTokens: stepOut,
+			InputTokens:  stepIn,
+			TotalTokens:  stepTotal,
+		},
+		domain.UsageMetrics{
+			OutputTokens: threadTotalOut,
+			TotalTokens:  threadTotalAll,
+		},
+	)
+}
+
+// RecordExactUsageSample folds an authoritative per-step + optional thread-cumulative
+// usage breakdown (including prompt-cache read/write tokens) into the turn tracker.
+// On multi-turn resumed threads, per-turn deltas are accumulated without double-counting
+// earlier turns or duplicate notifications.
+func (t *SpeedTracker) RecordExactUsageSample(now time.Time, step, threadTotal domain.UsageMetrics) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	deltaOut := stepOut
-	if threadTotalOut > 0 {
-		if t.hasSeenTotal && threadTotalOut >= t.seenTotalOut {
-			if diff := threadTotalOut - t.seenTotalOut; diff > 0 {
-				deltaOut = diff
+	hasThread := threadTotal.TotalTokens > 0 || threadTotal.OutputTokens > 0 ||
+		threadTotal.InputTokens > 0 || threadTotal.CacheReadTokens > 0 || threadTotal.CacheWriteTokens > 0
+
+	var (
+		deltaOut = step.OutputTokens
+		deltaIn  = step.InputTokens
+		deltaCR  = step.CacheReadTokens
+		deltaCW  = step.CacheWriteTokens
+		deltaAll = step.TotalTokens
+	)
+	if step.ContextWindow > 0 {
+		t.contextWindow = step.ContextWindow
+	} else if threadTotal.ContextWindow > 0 {
+		t.contextWindow = threadTotal.ContextWindow
+	}
+	if step.ContextTokens > 0 {
+		t.contextTokens = step.ContextTokens
+	} else if step.TotalTokens > 0 {
+		t.contextTokens = step.TotalTokens
+	} else if sum := step.InputTokens + step.CacheReadTokens + step.CacheWriteTokens + step.OutputTokens; sum > 0 {
+		t.contextTokens = sum
+	}
+
+	if hasThread {
+		if t.hasSeenTotal {
+			if threadTotal.TotalTokens == t.seenTotalAll &&
+				threadTotal.OutputTokens == t.seenTotalOut &&
+				threadTotal.InputTokens == t.seenTotalIn &&
+				threadTotal.CacheReadTokens == t.seenTotalCacheRead &&
+				threadTotal.CacheWriteTokens == t.seenTotalCacheWrite {
+				// Exact duplicate notification for the same API step; ignore.
+				return
 			}
-		} else if !t.hasSeenTotal && deltaOut <= 0 {
-			deltaOut = threadTotalOut
+			if threadTotal.OutputTokens >= t.seenTotalOut {
+				deltaOut = threadTotal.OutputTokens - t.seenTotalOut
+			}
+			if threadTotal.InputTokens >= t.seenTotalIn && (threadTotal.InputTokens > 0 || t.seenTotalIn > 0) {
+				deltaIn = threadTotal.InputTokens - t.seenTotalIn
+			}
+			if threadTotal.CacheReadTokens >= t.seenTotalCacheRead && (threadTotal.CacheReadTokens > 0 || t.seenTotalCacheRead > 0) {
+				deltaCR = threadTotal.CacheReadTokens - t.seenTotalCacheRead
+			}
+			if threadTotal.CacheWriteTokens >= t.seenTotalCacheWrite && (threadTotal.CacheWriteTokens > 0 || t.seenTotalCacheWrite > 0) {
+				deltaCW = threadTotal.CacheWriteTokens - t.seenTotalCacheWrite
+			}
+			if threadTotal.TotalTokens >= t.seenTotalAll && (threadTotal.TotalTokens > 0 || t.seenTotalAll > 0) {
+				deltaAll = threadTotal.TotalTokens - t.seenTotalAll
+			}
+		} else {
+			if deltaOut <= 0 && threadTotal.OutputTokens > 0 {
+				deltaOut = threadTotal.OutputTokens
+			}
+			if deltaIn <= 0 && deltaCR <= 0 && deltaCW <= 0 {
+				deltaIn = threadTotal.InputTokens
+				deltaCR = threadTotal.CacheReadTokens
+				deltaCW = threadTotal.CacheWriteTokens
+			}
+			if deltaAll <= 0 && threadTotal.TotalTokens > 0 {
+				deltaAll = threadTotal.TotalTokens
+			}
 		}
-		t.seenTotalOut = threadTotalOut
+		t.seenTotalOut = threadTotal.OutputTokens
+		t.seenTotalIn = threadTotal.InputTokens
+		t.seenTotalCacheRead = threadTotal.CacheReadTokens
+		t.seenTotalCacheWrite = threadTotal.CacheWriteTokens
+		t.seenTotalAll = threadTotal.TotalTokens
 		t.hasSeenTotal = true
 	}
 
@@ -190,15 +274,22 @@ func (t *SpeedTracker) RecordExactUsage(now time.Time, stepOut, stepIn, stepTota
 	t.inBurst = false
 	t.stepStartAt = now
 
-	if stepIn > 0 {
-		t.inputTokens = stepIn
+	if deltaIn > 0 {
+		t.inputTokens += deltaIn
 	}
-	if threadTotalAll > 0 {
-		t.totalTokens = threadTotalAll
-	} else if stepTotal > 0 {
-		t.totalTokens = stepTotal
-	} else if t.inputTokens > 0 || t.confirmedOut > 0 {
-		t.totalTokens = t.inputTokens + t.confirmedOut
+	if deltaCR > 0 {
+		t.cacheReadTokens += deltaCR
+	}
+	if deltaCW > 0 {
+		t.cacheWriteTokens += deltaCW
+	}
+	if deltaAll > 0 {
+		t.totalTokens += deltaAll
+	} else if sum := deltaIn + deltaCR + deltaCW + deltaOut; sum > 0 {
+		t.totalTokens += sum
+	}
+	if step.CacheKnown || threadTotal.CacheKnown || t.cacheReadTokens > 0 || t.cacheWriteTokens > 0 {
+		t.cacheKnown = true
 	}
 	t.hasExactUsage = true
 
@@ -214,20 +305,63 @@ func (t *SpeedTracker) RecordExactUsage(now time.Time, stepOut, stepIn, stepTota
 // RecordStreamTotalUsage folds a single-turn cumulative usage snapshot (used by
 // Claude Code and AGY stream-json where Usage reflects the turn's running total).
 func (t *SpeedTracker) RecordStreamTotalUsage(now time.Time, outTok, inTok, totalTok int64) {
+	t.RecordStreamUsage(now, domain.UsageMetrics{
+		OutputTokens: outTok,
+		InputTokens:  inTok,
+		TotalTokens:  totalTok,
+	}, false)
+}
+
+// RecordStreamUsage folds a stream-json UsageMetrics frame (including cache read/write).
+// When final is true (e.g. terminal `result` event), exact turn totals replace earlier
+// per-step streaming estimates; otherwise high-water marks advance monotonically.
+func (t *SpeedTracker) RecordStreamUsage(now time.Time, u domain.UsageMetrics, final bool) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if outTok > t.confirmedOut {
-		t.confirmedOut = outTok
-		t.pendingEstOut = 0
+	if final {
+		if u.OutputTokens > 0 {
+			t.confirmedOut = u.OutputTokens
+			t.pendingEstOut = 0
+		}
+		if u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 || u.TotalTokens > 0 {
+			t.inputTokens = u.InputTokens
+			t.cacheReadTokens = u.CacheReadTokens
+			t.cacheWriteTokens = u.CacheWriteTokens
+		}
+		if u.TotalTokens > 0 {
+			t.totalTokens = u.TotalTokens
+		} else if sum := t.inputTokens + t.cacheReadTokens + t.cacheWriteTokens + t.confirmedOut; sum > 0 {
+			t.totalTokens = sum
+		}
+	} else {
+		if u.OutputTokens > t.confirmedOut {
+			t.confirmedOut = u.OutputTokens
+			t.pendingEstOut = 0
+		}
+		if u.InputTokens > t.inputTokens {
+			t.inputTokens = u.InputTokens
+		}
+		if u.CacheReadTokens > t.cacheReadTokens {
+			t.cacheReadTokens = u.CacheReadTokens
+		}
+		if u.CacheWriteTokens > t.cacheWriteTokens {
+			t.cacheWriteTokens = u.CacheWriteTokens
+		}
+		if u.TotalTokens > t.totalTokens {
+			t.totalTokens = u.TotalTokens
+		} else if sum := t.inputTokens + t.cacheReadTokens + t.cacheWriteTokens + t.confirmedOut; sum > t.totalTokens {
+			t.totalTokens = sum
+		}
 	}
-	if inTok > 0 {
-		t.inputTokens = inTok
+	if u.ContextTokens > 0 {
+		t.contextTokens = u.ContextTokens
 	}
-	if totalTok > 0 {
-		t.totalTokens = totalTok
-	} else if t.inputTokens > 0 || t.confirmedOut > 0 {
-		t.totalTokens = t.inputTokens + t.confirmedOut
+	if u.ContextWindow > 0 {
+		t.contextWindow = u.ContextWindow
+	}
+	if u.CacheKnown || t.cacheReadTokens > 0 || t.cacheWriteTokens > 0 {
+		t.cacheKnown = true
 	}
 	t.hasExactUsage = true
 	if avg := t.averageTPS(); avg > 0 {
@@ -295,17 +429,25 @@ func (t *SpeedTracker) Snapshot(now time.Time) domain.UsageMetrics {
 		dur = 150 * time.Millisecond
 	}
 	total := t.totalTokens
-	if total < outTok && (t.inputTokens > 0 || total > 0) {
-		total = t.inputTokens + outTok
+	partsSum := t.inputTokens + t.cacheReadTokens + t.cacheWriteTokens + outTok
+	if total < outTok && partsSum > 0 {
+		total = partsSum
+	} else if total == 0 && partsSum > 0 {
+		total = partsSum
 	}
 	return domain.UsageMetrics{
-		TotalTokens:  total,
-		OutputTokens: outTok,
-		InputTokens:  t.inputTokens,
-		TokensPerSec: tps,
-		DurationMs:   dur.Milliseconds(),
-		ServiceTier:  t.tierLabel(),
-		Estimated:    !t.hasExactUsage || t.pendingEstOut >= 1,
+		TotalTokens:      total,
+		OutputTokens:     outTok,
+		InputTokens:      t.inputTokens,
+		CacheReadTokens:  t.cacheReadTokens,
+		CacheWriteTokens: t.cacheWriteTokens,
+		CacheKnown:       t.cacheKnown || t.cacheReadTokens > 0 || t.cacheWriteTokens > 0,
+		ContextTokens:    t.contextTokens,
+		ContextWindow:    t.contextWindow,
+		TokensPerSec:     tps,
+		DurationMs:       dur.Milliseconds(),
+		ServiceTier:      t.tierLabel(),
+		Estimated:        !t.hasExactUsage || t.pendingEstOut >= 1,
 	}
 }
 

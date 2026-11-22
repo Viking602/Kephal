@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -13,9 +15,12 @@ import (
 	"unicode/utf8"
 
 	"akivli/internal/domain"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	mmd "github.com/egoist/mygo/ui/markdown"
+	mdparser "github.com/egoist/mygo/ui/markdown/parser"
 	"github.com/lobehub/lobe-mygo/pkg/code"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -254,8 +259,10 @@ func parseFileLinkDest(dest string) (parsedFileLink, bool) {
 			return parsedFileLink{}, false
 		}
 		p = u.Path
-		if u.Host != "" && u.Host != "localhost" {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 			p = "//" + u.Host + p
+		} else if runtime.GOOS == "windows" && strings.HasPrefix(p, "/") && filepath.IsAbs(p[1:]) {
+			p = p[1:]
 		}
 		if frag := strings.TrimSpace(u.Fragment); frag != "" {
 			if m := hashLineRe.FindStringSubmatch(frag); len(m) == 2 {
@@ -294,7 +301,7 @@ func parseFileLinkDest(dest string) (parsedFileLink, bool) {
 		p = p[:m[0]]
 	}
 	p = strings.TrimSpace(p)
-	if p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) {
+	if p == "" || strings.ContainsRune(p, 0) || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) {
 		return parsedFileLink{}, false
 	}
 
@@ -471,6 +478,10 @@ func (s *desktop) openMarkdownLink(t domain.Thread, dest string) {
 		return
 	}
 	absPath, relPath, inWT := resolveFilePathForThread(parsed.Path, t.Worktree)
+	if absPath != "" && isPreviewableImagePath(absPath) {
+		s.openImageFile(absPath, "")
+		return
+	}
 	if inWT && t.ID != "" {
 		s.prefs.ShowWorkspace = true
 		s.page = 0
@@ -570,7 +581,8 @@ func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, 
 		(*st).dark, (*st).fontSize, (*st).lineH, (*st).set = tk.Dark, fontSize, lineH, true
 	}
 	o := &(*st).opts
-	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 120 * time.Millisecond, Fade: 300 * time.Millisecond}
+	// Streamed text fades in softly (420ms) and in small runs, never popping glyph by glyph.
+	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 140 * time.Millisecond, Fade: 420 * time.Millisecond}
 	switch p.Smoothing {
 	case lmarkdown.Realtime:
 		reveal.CatchUp = 40 * time.Millisecond
@@ -588,11 +600,20 @@ func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, 
 	o.LinkMenu = func(m *ui.Menu, dest string) {
 		if parsed, ok := parseFileLinkDest(dest); ok {
 			absPath, relPath, inWT := resolveFilePathForThread(parsed.Path, t.Worktree)
-			if inWT && t.ID != "" {
+			if absPath != "" && isPreviewableImagePath(absPath) {
+				if m.Item(s.tr("Preview image")).Chosen() {
+					s.openImageFile(absPath, "")
+				}
+			} else if inWT && t.ID != "" {
 				if m.Item(s.tr("Open file")).Chosen() {
 					s.prefs.ShowWorkspace = true
 					s.page = 0
 					s.openFile(t.ID, relPath)
+				}
+			}
+			if filepath.IsAbs(absPath) && m.Item(s.tr("Open with default app")).Chosen() {
+				if err := mygo.Shell.OpenPath(absPath); err != nil {
+					s.notice = fmt.Sprintf("%s: %v", s.tr("Could not open file"), err)
 				}
 			}
 			if m.Item(s.tr("Copy path")).Chosen() {
@@ -610,6 +631,128 @@ func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, 
 			m.Separator()
 		}
 		m.EditItems()
+	}
+
+	resolveLocalImg := func(raw string) string {
+		dest := strings.TrimSpace(raw)
+		if dest == "" {
+			return ""
+		}
+		lower := strings.ToLower(dest)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
+			return ""
+		}
+		if parsed, ok := parseFileLinkDest(dest); ok {
+			abs, _, _ := resolveFilePathForThread(parsed.Path, t.Worktree)
+			if abs != "" && isPreviewableImagePath(abs) {
+				return abs
+			}
+		}
+		abs, _, _ := resolveFilePathForThread(dest, t.Worktree)
+		if abs != "" && isPreviewableImagePath(abs) {
+			return abs
+		}
+		return ""
+	}
+	o.LoadImage = func(dest string) (ui.ImageSource, error) {
+		abs := resolveLocalImg(dest)
+		if abs == "" {
+			return nil, os.ErrNotExist
+		}
+		src, _, err := loadPreviewImageSource(abs)
+		return src, err
+	}
+	o.Block = func(bc *ui.Context, d *mdparser.Document, blockIdx int) bool {
+		b := d.Block(blockIdx)
+		if b.Kind != mdparser.Paragraph {
+			return false
+		}
+		inlines := d.Inlines(blockIdx)
+		if len(inlines) == 0 {
+			return false
+		}
+		type mdImgRef struct {
+			abs  string
+			alt  string
+			src  ui.ImageSource
+			size int64
+		}
+		var refs []mdImgRef
+		for k := 0; k < len(inlines); k = inlines[k].Next {
+			n := &inlines[k]
+			switch n.Kind {
+			case mdparser.Image:
+				if n.Pending {
+					return false
+				}
+				abs := resolveLocalImg(n.Dest)
+				if abs == "" {
+					return false
+				}
+				alt := strings.TrimSpace(mdparser.PlainText(inlines[k+1 : n.Next]))
+				if alt == "" {
+					alt = filepath.Base(abs)
+				}
+				src, sz, _ := loadPreviewImageSource(abs)
+				refs = append(refs, mdImgRef{abs: abs, alt: alt, src: src, size: sz})
+			case mdparser.Text:
+				if strings.TrimSpace(n.Text) != "" {
+					return false
+				}
+			case mdparser.SoftBreak, mdparser.LineBreak:
+			default:
+				return false
+			}
+		}
+		if len(refs) == 0 {
+			return false
+		}
+		gallery := make([]imageViewerItem, len(refs))
+		for i, r := range refs {
+			gallery[i] = imageViewerItem{Path: r.abs, Name: r.alt, Src: r.src, SizeBytes: r.size}
+		}
+		ui.Row(bc.Key(fmt.Sprintf("%s-mdimgs-%d", key, blockIdx))).Wrap().Gap(8).AlignSelf(ui.Stretch).Margin(4, 0).Children(func() {
+			for idx, r := range refs {
+				i := idx
+				ref := r
+				if ref.src == nil {
+					ui.Row(bc).Padding(6, 10).Gap(6).Radius(8).AlignItems(ui.Center).
+						Background(tk.FillSecondary).Border(1, tk.BorderSecondary).Children(func() {
+						ui.Icon(bc, lucide.Image()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
+						ui.Text(bc, ref.alt).FontSize(12).TextColor(tk.TextSecondary).SingleLine()
+					})
+					continue
+				}
+				iw, ih := ui.ImageSize(ref.src)
+				dispW, dispH := iw, ih
+				if dispW <= 0 || dispH <= 0 {
+					dispW, dispH = 320, 200
+				}
+				maxW, maxH := float32(480), float32(320)
+				if len(refs) > 1 {
+					maxW, maxH = 260, 200
+				}
+				if scale := min(maxW/dispW, maxH/dispH, 1); scale < 1 {
+					dispW *= scale
+					dispH *= scale
+				}
+				btn := ui.ButtonBase(bc.Key(fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i))).Label(ref.alt).
+					Size(dispW, dispH).Radius(10).Clip().Cursor(ui.CursorZoomIn).
+					Background(tk.FillQuaternary).Border(1, tk.BorderSecondary)
+				btn.Children(func() {
+					ui.Image(bc, ref.src).Fill().Fit(ui.Contain).Label(ref.alt)
+					if btn.Hovered() {
+						ui.Row(bc).Absolute().Top(8).Right(8).Size(26, 26).Radius(7).Center().
+							Background(ui.RGBA(15, 23, 42, 0.72)).Children(func() {
+							ui.Icon(bc, lucide.Maximize2()).FontSize(13).TextColor(ui.RGB(255, 255, 255))
+						})
+					}
+				}).OnClick(func() {
+					s.openImageViewer(gallery, i)
+				})
+			}
+		})
+		return true
 	}
 
 	codeSize := o.Theme.FontSize * 0.85

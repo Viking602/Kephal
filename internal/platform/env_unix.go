@@ -43,3 +43,6 @@ func FreshPathDirs() []string {
 	}
 	return out
 }
+
+// CanonicalPath returns p unchanged on case-sensitive Unix filesystems.
+func CanonicalPath(p string) string { return p }

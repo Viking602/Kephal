@@ -1,8 +1,11 @@
 package runtime
 
 import (
+	"math"
 	"testing"
 	"time"
+
+	"akivli/internal/domain"
 )
 
 func TestSpeedTrackerExcludesToolPausesAndUpdatesAcrossSteps(t *testing.T) {
@@ -37,5 +40,72 @@ func TestSpeedTrackerExcludesToolPausesAndUpdatesAcrossSteps(t *testing.T) {
 	}
 	if m2.TokensPerSec < 80 {
 		t.Fatalf("tool execution pause diluted tok/s (got %.1f tok/s, expected >= 80): %+v", m2.TokensPerSec, m2)
+	}
+}
+
+func TestSpeedTrackerCacheDeltasMultiTurnNoDoubleCount(t *testing.T) {
+	t0 := time.Date(2026, 11, 21, 5, 0, 0, 0, time.UTC)
+
+	// Turn 1 (2 steps)
+	st1 := NewSpeedTracker(t0, "")
+	st1.RecordExactUsageSample(t0.Add(200*time.Millisecond),
+		domain.UsageMetrics{InputTokens: 2000, CacheReadTokens: 10000, OutputTokens: 400, TotalTokens: 12400},
+		domain.UsageMetrics{InputTokens: 2000, CacheReadTokens: 10000, OutputTokens: 400, TotalTokens: 12400},
+	)
+	st1.RecordExactUsageSample(t0.Add(600*time.Millisecond),
+		domain.UsageMetrics{InputTokens: 500, CacheReadTokens: 12500, OutputTokens: 300, TotalTokens: 13300},
+		domain.UsageMetrics{InputTokens: 2500, CacheReadTokens: 22500, OutputTokens: 700, TotalTokens: 25700},
+	)
+	m1 := st1.Snapshot(t0.Add(600 * time.Millisecond))
+	if m1.TotalTokens != 25700 || m1.InputTokens != 2500 || m1.CacheReadTokens != 22500 || m1.OutputTokens != 700 {
+		t.Fatalf("unexpected Turn 1 metrics: %+v", m1)
+	}
+	if hit, ok := m1.CacheHitRate(); !ok || math.Abs(hit-90.0) > 0.01 {
+		t.Fatalf("expected 90.0%% cache hit rate on Turn 1, got %.2f%% (ok=%v)", hit, ok)
+	}
+
+	// Turn 2 on resumed Codex thread (threadTotal starts cumulative from Turn 1!)
+	st2 := NewSpeedTracker(t0.Add(5*time.Second), "")
+	// Step 1 of Turn 2
+	st2.RecordExactUsageSample(t0.Add(5200*time.Millisecond),
+		domain.UsageMetrics{InputTokens: 800, CacheReadTokens: 14000, OutputTokens: 200, TotalTokens: 15000},
+		domain.UsageMetrics{InputTokens: 3300, CacheReadTokens: 36500, OutputTokens: 900, TotalTokens: 40700},
+	)
+	// Exact duplicate notification must be ignored
+	st2.RecordExactUsageSample(t0.Add(5250*time.Millisecond),
+		domain.UsageMetrics{InputTokens: 800, CacheReadTokens: 14000, OutputTokens: 200, TotalTokens: 15000},
+		domain.UsageMetrics{InputTokens: 3300, CacheReadTokens: 36500, OutputTokens: 900, TotalTokens: 40700},
+	)
+	// Step 2 of Turn 2
+	st2.RecordExactUsageSample(t0.Add(5600*time.Millisecond),
+		domain.UsageMetrics{InputTokens: 300, CacheReadTokens: 15000, CacheWriteTokens: 100, OutputTokens: 150, TotalTokens: 15550},
+		domain.UsageMetrics{InputTokens: 3600, CacheReadTokens: 51500, CacheWriteTokens: 100, OutputTokens: 1050, TotalTokens: 56250},
+	)
+	m2 := st2.Snapshot(t0.Add(5600 * time.Millisecond))
+	if m2.TotalTokens != 30550 || m2.InputTokens != 1100 || m2.CacheReadTokens != 29000 || m2.CacheWriteTokens != 100 || m2.OutputTokens != 350 {
+		t.Fatalf("Turn 2 double-counted Turn 1 or duplicate event: %+v", m2)
+	}
+	if m1.TotalTokens+m2.TotalTokens != 56250 {
+		t.Fatalf("sum of turns (%d) must equal Codex thread total (56250)", m1.TotalTokens+m2.TotalTokens)
+	}
+}
+
+func TestSpeedTrackerStreamUsageFinalOverwrite(t *testing.T) {
+	t0 := time.Date(2026, 11, 21, 5, 0, 0, 0, time.UTC)
+	st := NewSpeedTracker(t0, "")
+	// Streaming intermediate step usage
+	st.RecordStreamUsage(t0.Add(100*time.Millisecond), domain.UsageMetrics{
+		InputTokens: 500, CacheReadTokens: 10000, CacheWriteTokens: 2000, OutputTokens: 80, TotalTokens: 12580,
+	}, false)
+	// Final authoritative result usage across multi-step turn
+	st.RecordStreamUsage(t0.Add(500*time.Millisecond), domain.UsageMetrics{
+		InputTokens: 900, CacheReadTokens: 28000, CacheWriteTokens: 2000, OutputTokens: 420, TotalTokens: 31320,
+	}, true)
+	m := st.Snapshot(t0.Add(500 * time.Millisecond))
+	if m.TotalTokens != 31320 || m.InputTokens != 900 || m.CacheReadTokens != 28000 || m.CacheWriteTokens != 2000 || m.OutputTokens != 420 {
+		t.Fatalf("unexpected final stream usage: %+v", m)
+	}
+	if hit, ok := m.CacheHitRate(); !ok || math.Abs(hit-90.61) > 0.1 {
+		t.Fatalf("unexpected cache hit rate: %.2f%% ok=%v", hit, ok)
 	}
 }

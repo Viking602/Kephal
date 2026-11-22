@@ -12,15 +12,17 @@ import (
 	"time"
 
 	"akivli/internal/domain"
+	"akivli/internal/platform"
 	agent "akivli/internal/runtime"
 )
 
 const (
 	probeCacheFileName = "probe_cache.json"
-	probeCacheVersion  = 1
+	probeCacheVersion  = 3
 	probeFreshTTL      = 5 * time.Minute
 	probeEmptyTTL      = 3 * time.Second
 	probeDiskMaxAge    = 7 * 24 * time.Hour
+	codexQuotaStaleTTL = 15 * time.Minute
 )
 
 type persistedProbeEntry struct {
@@ -32,6 +34,62 @@ type persistedProbeEntry struct {
 type persistedProbeCache struct {
 	Version int                            `json:"version"`
 	Entries map[string]persistedProbeEntry `json:"entries"`
+}
+
+func codexQuotaIncomplete(info agent.Info) bool {
+	if info.Quota != nil && info.Quota.Note != "" {
+		return true
+	}
+	expectsQuota := info.Account == nil || (info.Account.LoggedIn && info.Account.AuthMethod == "chatgpt")
+	return info.Available && expectsQuota && (info.Quota == nil || len(info.Quota.Buckets) == 0)
+}
+
+func hasQuotaData(q *agent.QuotaInfo) bool {
+	return q != nil && (len(q.Buckets) > 0 || q.Credits != "" || q.Unlimited || q.ResetCredits > 0)
+}
+
+func cachedCodexInfo(info agent.Info, now time.Time) agent.Info {
+	if q := info.Quota; q != nil {
+		if q.Note != "" {
+			info.Diagnostic = strings.TrimSuffix(info.Diagnostic, " "+q.Note+".")
+		}
+		if !hasQuotaData(q) || (q.Note != "" && !recentQuota(q, now)) {
+			info.Quota = nil
+		}
+	}
+	return info
+}
+
+func recentQuota(q *agent.QuotaInfo, now time.Time) bool {
+	if q == nil || len(q.Buckets) == 0 || q.UpdatedAt <= 0 || now.Sub(time.Unix(q.UpdatedAt, 0)) >= codexQuotaStaleTTL {
+		return false
+	}
+	for _, bucket := range q.Buckets {
+		if bucket.ResetsAt > 0 && bucket.ResetsAt <= now.Unix() {
+			return false
+		}
+	}
+	return true
+}
+
+func retainCodexQuota(info *agent.Info, previous agent.Info, now time.Time) {
+	live := info.Quota
+	if !info.Available || !previous.Available || (live != nil && len(live.Buckets) > 0) ||
+		info.Account == nil || !info.Account.LoggedIn || info.Account.Email == "" ||
+		previous.Account == nil || *info.Account != *previous.Account || !recentQuota(previous.Quota, now) {
+		return
+	}
+	lastKnown := *previous.Quota
+	if hasQuotaData(live) {
+		lastKnown = *live
+		lastKnown.Buckets = previous.Quota.Buckets
+		lastKnown.UpdatedAt = previous.Quota.UpdatedAt
+	}
+	lastKnown.Note = "No live quota reported yet."
+	if live != nil && live.Note != "" {
+		lastKnown.Note = live.Note
+	}
+	info.Quota = &lastKnown
 }
 
 func probeConfigHash(rt string, cfg domain.RuntimeConfig) string {
@@ -70,7 +128,7 @@ func probeConfigHash(rt string, cfg domain.RuntimeConfig) string {
 }
 
 func loadProbeCacheEntries(dataDir string, settings domain.RuntimeSettings) map[string]cachedProbe {
-	out := make(map[string]cachedProbe, len(domain.KnownRuntimes))
+	out := make(map[string]cachedProbe, len(domain.RegisteredRuntimes()))
 	if strings.TrimSpace(dataDir) == "" {
 		return out
 	}
@@ -93,6 +151,12 @@ func loadProbeCacheEntries(dataDir string, settings domain.RuntimeSettings) map[
 		wantHash := probeConfigHash(rt, settings.ConfigFor(rt))
 		if entry.ConfigHash != wantHash {
 			continue
+		}
+		if entry.Info.Path != "" {
+			entry.Info.Path = platform.CanonicalPath(entry.Info.Path)
+		}
+		if rt == "codex" {
+			entry.Info = cachedCodexInfo(entry.Info, now)
 		}
 		out[rt] = cachedProbe{
 			info:       entry.Info,

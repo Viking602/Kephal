@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,12 +39,34 @@ type ThreadModeParams struct {
 // permission mode, and/or speed tier. Switching runtime mid-session preserves per-agent
 // native session bindings and prepares seamless context conversion for the target agent.
 type ThreadConfigParams struct {
-	ThreadID       string                 `json:"ThreadID"`
-	Runtime        *string                `json:"Runtime,omitempty"`
-	Model          *string                `json:"Model,omitempty"`
-	Effort         *domain.EffortLevel    `json:"Effort,omitempty"`
-	PermissionMode *domain.PermissionMode `json:"PermissionMode,omitempty"`
-	ServiceTier    *domain.ServiceTier    `json:"ServiceTier,omitempty"`
+	ThreadID       string                         `json:"ThreadID"`
+	Runtime        *string                        `json:"Runtime,omitempty"`
+	Model          *string                        `json:"Model,omitempty"`
+	Effort         *domain.EffortLevel            `json:"Effort,omitempty"`
+	PermissionMode *domain.PermissionMode         `json:"PermissionMode,omitempty"`
+	ServiceTier    *domain.ServiceTier            `json:"ServiceTier,omitempty"`
+	ContextWindow  *domain.ContextWindowSelection `json:"ContextWindow,omitempty"`
+}
+
+// validateContextWindow uses the same Codex model catalog sent to the desktop.
+func (a *App) validateContextWindow(choice domain.ContextWindowSelection) (string, error) {
+	models := a.cachedRuntimes(a.settings, "codex")["codex"].Models
+	defaultModel := strings.TrimSpace(a.settings.ConfigFor("codex").Model)
+	if defaultModel == "" {
+		if m, ok := domain.DefaultModel(models); ok {
+			defaultModel = m.ID
+		}
+	}
+	if choice.Tokens == 0 {
+		return defaultModel, nil
+	}
+	for _, model := range models {
+		if strings.EqualFold(choice.Model, model.ID) && model.ContextWindow != nil &&
+			slices.Contains(model.ContextWindow.Choices(), choice.Tokens) {
+			return defaultModel, nil
+		}
+	}
+	return "", fmt.Errorf("%w: context window %d is unavailable for model %q", domain.ErrInvalid, choice.Tokens, choice.Model)
 }
 
 // LoadRuntimeSettings reads persisted runtime settings from dataDir/settings.json,
@@ -90,14 +114,7 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	clean := domain.DefaultRuntimeSettings()
 	for id, cfg := range settings.Runtimes {
 		id = strings.ToLower(strings.TrimSpace(id))
-		known := false
-		for _, k := range domain.KnownRuntimes {
-			if k == id {
-				known = true
-				break
-			}
-		}
-		if !known {
+		if !domain.IsKnownRuntime(id) {
 			return clean, fmt.Errorf("%w: unknown runtime %q", domain.ErrInvalid, id)
 		}
 		cfg.Executable = strings.TrimSpace(cfg.Executable)
@@ -146,8 +163,10 @@ func (a *App) runtimeConfig(id string) domain.RuntimeConfig {
 }
 
 func (a *App) settingsState(settings domain.RuntimeSettings) SettingsState {
-	previews := make(map[string]agent.LaunchPreview, len(domain.KnownRuntimes))
-	for _, id := range domain.KnownRuntimes {
+	rts := domain.RegisteredRuntimes()
+	previews := make(map[string]agent.LaunchPreview, len(rts))
+	for _, desc := range rts {
+		id := desc.ID
 		cfg := settings.ConfigFor(id)
 		t := domain.Thread{Runtime: id, PermissionMode: cfg.Mode}
 		if adapter, ok := a.adapters[id]; ok {
@@ -180,43 +199,40 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 
 func (a *App) invalidateProbeCache(rt string) {
 	a.probeMu.Lock()
-	if a.probeCache != nil {
-		if rt == "" {
-			clear(a.probeCache)
-		} else {
-			delete(a.probeCache, rt)
-		}
+	if rt == "" {
+		clear(a.probeCache)
+		clear(a.probeInFlight)
+	} else {
+		delete(a.probeCache, rt)
+		delete(a.probeInFlight, rt)
 	}
-	snap := a.snapshotProbeCacheLocked()
 	a.probeMu.Unlock()
-	a.persistProbeCache(snap)
+	a.persistProbeCache()
 }
 
-func (a *App) snapshotProbeCacheLocked() map[string]cachedProbe {
-	snap := make(map[string]cachedProbe, len(a.probeCache))
-	for k, v := range a.probeCache {
-		snap[k] = v
-	}
-	return snap
-}
-
-func (a *App) persistProbeCache(snap map[string]cachedProbe) {
+func (a *App) persistProbeCache() {
 	if strings.TrimSpace(a.dataDir) == "" {
 		return
 	}
 	a.probeSaveMu.Lock()
 	defer a.probeSaveMu.Unlock()
+	// Snapshot under the save lock so a delayed writer sees the latest entries.
+	a.probeMu.Lock()
+	snap := maps.Clone(a.probeCache)
+	a.probeMu.Unlock()
 	_ = saveProbeCacheEntries(a.dataDir, snap)
 }
 
 func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, force bool) agent.Info {
+	if force {
+		agent.InvalidateVersionCache(rt)
+	}
 	cfgHash := probeConfigHash(rt, cfg)
 	a.probeMu.Lock()
 	if !force {
-		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
+		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash && (rt != "codex" || !codexQuotaIncomplete(entry.info)) {
 			ttl := probeFreshTTL
 			if !entry.info.Available || len(entry.info.Models) == 0 {
-				// Retry empty/unavailable probes quickly instead of pinning an empty picker.
 				ttl = probeEmptyTTL
 			}
 			if time.Since(entry.updatedAt) < ttl {
@@ -257,19 +273,29 @@ func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg dom
 	}
 
 	a.probeMu.Lock()
-	if a.probeCache == nil {
-		a.probeCache = make(map[string]cachedProbe)
-	}
-	a.probeCache[rt] = cachedProbe{info: info, configHash: cfgHash, updatedAt: time.Now()}
-	if a.probeInFlight[rt] == call {
+	publish := a.probeInFlight[rt] == call
+	if publish {
+		updatedAt := time.Now()
+		cacheInfo := info
+		if rt == "codex" {
+			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
+				retainCodexQuota(&info, entry.info, updatedAt)
+			}
+			cacheInfo = cachedCodexInfo(info, updatedAt)
+		}
+		if a.probeCache == nil {
+			a.probeCache = make(map[string]cachedProbe)
+		}
+		a.probeCache[rt] = cachedProbe{info: cacheInfo, configHash: cfgHash, updatedAt: updatedAt}
 		delete(a.probeInFlight, rt)
 	}
 	call.info = info
 	close(call.done)
-	snap := a.snapshotProbeCacheLocked()
 	a.probeMu.Unlock()
 
-	a.persistProbeCache(snap)
+	if publish {
+		a.persistProbeCache()
+	}
 	return info
 }
 
@@ -304,6 +330,18 @@ func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[str
 		}
 	}
 	return out
+}
+
+func (a *App) runtimeCommands(p RuntimeCommandsParams) []domain.AgentCommand {
+	rt := strings.ToLower(strings.TrimSpace(p.Runtime))
+	if rt == "" {
+		rt = "codex"
+	}
+	var probed []domain.AgentCommand
+	if cached, ok := a.cachedRuntimes(a.runtimeSettings(), rt)[rt]; ok {
+		probed = cached.Commands
+	}
+	return agent.DiscoverRuntimeCommands(rt, p.Worktree, probed)
 }
 
 func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent.Info {

@@ -7,8 +7,77 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
+
+// CanonicalPath resolves the true on-disk NTFS casing of an absolute path on
+// Windows (e.g. `c:\users\foo\.local\bin\claude.exe` -> `C:\Users\foo\.local\bin\claude.exe`)
+// without dereferencing symlinks.
+// Note: Windows GetLongPathNameW skips path components longer than 8.3 chars,
+// so we query each segment's actual directory entry via FindFirstFileW instead.
+func CanonicalPath(p string) string {
+	if p == "" {
+		return p
+	}
+	clean := filepath.Clean(p)
+	vol := filepath.VolumeName(clean)
+	if vol == "" {
+		return p
+	}
+	rest := clean[len(vol):]
+	if len(vol) == 2 && vol[1] == ':' && vol[0] >= 'a' && vol[0] <= 'z' {
+		vol = string(vol[0]-'a'+'A') + ":"
+	}
+	if !strings.HasPrefix(rest, `\`) {
+		return vol + rest
+	}
+	cur := vol + `\`
+	for _, seg := range strings.Split(strings.TrimPrefix(rest, `\`), `\`) {
+		if seg == "" {
+			continue
+		}
+		probe := cur + seg
+		if !strings.HasSuffix(cur, `\`) {
+			probe = cur + `\` + seg
+		}
+		actual := lookupSegmentName(probe, seg)
+		if strings.HasSuffix(cur, `\`) {
+			cur += actual
+		} else {
+			cur += `\` + actual
+		}
+	}
+	return cur
+}
+
+func lookupSegmentName(probe, fallback string) string {
+	if strings.ContainsAny(fallback, "*?") {
+		return fallback
+	}
+	query := probe
+	if len(query) >= 248 && !strings.HasPrefix(query, `\\?\`) {
+		if strings.HasPrefix(query, `\\`) {
+			query = `\\?\UNC\` + strings.TrimPrefix(query, `\\`)
+		} else {
+			query = `\\?\` + query
+		}
+	}
+	ptr, err := windows.UTF16PtrFromString(query)
+	if err != nil {
+		return fallback
+	}
+	var fd windows.Win32finddata
+	h, err := windows.FindFirstFile(ptr, &fd)
+	if err != nil {
+		return fallback
+	}
+	_ = windows.FindClose(h)
+	if name := windows.UTF16ToString(fd.FileName[:]); name != "" && name != "." && name != ".." {
+		return name
+	}
+	return fallback
+}
 
 // FreshPathDirs returns PATH directories combining the current process PATH,
 // live Windows User/System registry PATH entries (so newly installed CLIs are

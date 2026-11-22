@@ -20,8 +20,13 @@ import (
 type Codec struct{}
 
 func Adapter(exe string) streamjson.Adapter {
-	return streamjson.Adapter{Codec: Codec{}, Command: "claude", Executable: exe,
-		Restriction: "Supports supervised plan, auto-accept edits, auto, and full-access modes."}
+	return streamjson.Adapter{
+		Codec:       Codec{},
+		Command:     "claude",
+		Executable:  exe,
+		Restriction: "Supports supervised plan, auto-accept edits, auto, and full-access modes.",
+		Pool:        streamjson.NewPool(),
+	}
 }
 
 func (Codec) Name() string { return "Claude Code" }
@@ -115,24 +120,14 @@ func (Codec) InputWithAttachments(text string, attachments []domain.Attachment) 
 	}
 	const maxImageBytes = 15 << 20
 	blocks := make([]map[string]any, 0, 1+len(attachments))
-	var pathNotes []string
 	for _, att := range attachments {
-		p := strings.TrimSpace(att.Path)
-		if p == "" {
+		mime, path := att.ImageMIME(), strings.TrimSpace(att.Path)
+		if mime == "" || path == "" {
 			continue
 		}
-		name := strings.TrimSpace(att.Name)
-		if name == "" {
-			name = "image.png"
-		}
-		pathNotes = append(pathNotes, fmt.Sprintf("[Attached image %q is saved at: %s]", name, p))
-		b, err := os.ReadFile(p)
+		b, err := os.ReadFile(path)
 		if err != nil || len(b) == 0 || len(b) > maxImageBytes {
 			continue
-		}
-		mime := strings.TrimSpace(att.MIMEType)
-		if mime == "" {
-			mime = "image/png"
 		}
 		blocks = append(blocks, map[string]any{
 			"type": "image",
@@ -145,12 +140,9 @@ func (Codec) InputWithAttachments(text string, attachments []domain.Attachment) 
 	}
 	body := strings.TrimSpace(text)
 	if body == "" {
-		body = "Please inspect the attached image(s)."
+		body = "Please inspect the attachments."
 	}
-	if len(pathNotes) > 0 {
-		body += "\n\n" + strings.Join(pathNotes, "\n")
-	}
-	blocks = append(blocks, map[string]any{"type": "text", "text": body})
+	blocks = append(blocks, map[string]any{"type": "text", "text": agent.AppendAttachmentPaths(body, attachments)})
 	return map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": blocks}}
 }
 
@@ -162,45 +154,298 @@ type block struct {
 	Content                        json.RawMessage
 }
 
+type activeToolBlock struct {
+	id           string
+	name         string
+	buf          strings.Builder
+	emittedBytes int
+}
+
+type claudeUsage struct {
+	InputTokens              int64  `json:"input_tokens"`
+	OutputTokens             int64  `json:"output_tokens"`
+	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+}
+
+func (u claudeUsage) toMetrics() (domain.UsageMetrics, bool) {
+	var cacheRead, cacheWrite int64
+	cacheKnown := false
+	if u.CacheReadInputTokens != nil {
+		cacheRead = *u.CacheReadInputTokens
+		cacheKnown = true
+	}
+	if u.CacheCreationInputTokens != nil {
+		cacheWrite = *u.CacheCreationInputTokens
+		cacheKnown = true
+	}
+	if cacheRead < 0 {
+		cacheRead = 0
+	}
+	if cacheWrite < 0 {
+		cacheWrite = 0
+	}
+	total := u.InputTokens + cacheRead + cacheWrite + u.OutputTokens
+	if total <= 0 && u.OutputTokens <= 0 && !cacheKnown {
+		return domain.UsageMetrics{}, false
+	}
+	return domain.UsageMetrics{
+		InputTokens:      u.InputTokens,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+		CacheKnown:       cacheKnown || cacheRead > 0 || cacheWrite > 0,
+		OutputTokens:     u.OutputTokens,
+		TotalTokens:      total,
+	}, total > 0 || u.OutputTokens > 0
+}
+
+type claudeModelUsage struct {
+	InputTokens              int64 `json:"inputTokens"`
+	OutputTokens             int64 `json:"outputTokens"`
+	CacheReadInputTokens     int64 `json:"cacheReadInputTokens"`
+	CacheCreationInputTokens int64 `json:"cacheCreationInputTokens"`
+	ContextWindow            int64 `json:"contextWindow"`
+}
+
+type streamDecoder struct {
+	blocks            map[int]*activeToolBlock
+	thinkingBlocks    map[int]bool
+	streamedThinking  map[int]bool
+	textBlocks        map[int]bool
+	streamedText      map[int]bool
+	msgUsages         map[string]domain.UsageMetrics
+	activeMsgID       string
+	msgSeq            int
+	lastContextTokens int64
+	contextWindow     int64
+}
+
+func (Codec) NewDecoder() streamjson.Decoder {
+	return &streamDecoder{
+		blocks:           make(map[int]*activeToolBlock, 4),
+		thinkingBlocks:   make(map[int]bool, 2),
+		streamedThinking: make(map[int]bool, 2),
+		textBlocks:       make(map[int]bool, 2),
+		streamedText:     make(map[int]bool, 2),
+		msgUsages:        make(map[string]domain.UsageMetrics, 4),
+	}
+}
+
 func (Codec) Decode(raw json.RawMessage) (streamjson.Event, error) {
+	return (&streamDecoder{
+		blocks:           make(map[int]*activeToolBlock, 4),
+		thinkingBlocks:   make(map[int]bool, 2),
+		streamedThinking: make(map[int]bool, 2),
+		textBlocks:       make(map[int]bool, 2),
+		streamedText:     make(map[int]bool, 2),
+		msgUsages:        make(map[string]domain.UsageMetrics, 4),
+	}).Decode(raw)
+}
+
+func (d *streamDecoder) mergeMsgUsage(id string, u domain.UsageMetrics) *domain.UsageMetrics {
+	if id == "" {
+		if d.activeMsgID == "" {
+			d.msgSeq++
+			d.activeMsgID = "msg-" + strconv.Itoa(d.msgSeq)
+		}
+		id = d.activeMsgID
+	} else {
+		d.activeMsgID = id
+	}
+	cur := d.msgUsages[id]
+	if u.InputTokens > cur.InputTokens {
+		cur.InputTokens = u.InputTokens
+	}
+	if u.CacheReadTokens > cur.CacheReadTokens {
+		cur.CacheReadTokens = u.CacheReadTokens
+	}
+	if u.CacheWriteTokens > cur.CacheWriteTokens {
+		cur.CacheWriteTokens = u.CacheWriteTokens
+	}
+	if u.OutputTokens > cur.OutputTokens {
+		cur.OutputTokens = u.OutputTokens
+	}
+	if u.CacheKnown || cur.CacheReadTokens > 0 || cur.CacheWriteTokens > 0 {
+		cur.CacheKnown = true
+	}
+	cur.TotalTokens = cur.InputTokens + cur.CacheReadTokens + cur.CacheWriteTokens + cur.OutputTokens
+	d.msgUsages[id] = cur
+	if cur.TotalTokens > 0 {
+		d.lastContextTokens = cur.TotalTokens
+	}
+	return d.sumMsgUsages()
+}
+
+func (d *streamDecoder) sumMsgUsages() *domain.UsageMetrics {
+	if len(d.msgUsages) == 0 {
+		return nil
+	}
+	var sum domain.UsageMetrics
+	for _, u := range d.msgUsages {
+		sum.InputTokens += u.InputTokens
+		sum.CacheReadTokens += u.CacheReadTokens
+		sum.CacheWriteTokens += u.CacheWriteTokens
+		sum.OutputTokens += u.OutputTokens
+		sum.TotalTokens += u.TotalTokens
+		if u.CacheKnown {
+			sum.CacheKnown = true
+		}
+	}
+	sum.ContextTokens = d.lastContextTokens
+	sum.ContextWindow = d.contextWindow
+	if sum.TotalTokens <= 0 && sum.OutputTokens <= 0 {
+		return nil
+	}
+	return &sum
+}
+
+func formatClaudeTodoPlan(rawInput json.RawMessage) (string, string, bool) {
+	var body struct {
+		Todos []struct {
+			Content    string `json:"content"`
+			Status     string `json:"status"`
+			ActiveForm string `json:"activeForm"`
+		} `json:"todos"`
+	}
+	if err := json.Unmarshal(rawInput, &body); err != nil || len(body.Todos) == 0 {
+		return "", "", false
+	}
+	type planStep struct {
+		Step   string `json:"step"`
+		Status string `json:"status"`
+	}
+	steps := make([]planStep, 0, len(body.Todos))
+	allDone := true
+	for _, td := range body.Todos {
+		label := strings.TrimSpace(td.Content)
+		if label == "" {
+			label = strings.TrimSpace(td.ActiveForm)
+		}
+		if label == "" {
+			continue
+		}
+		st := "pending"
+		switch strings.ToLower(strings.TrimSpace(td.Status)) {
+		case "completed", "done":
+			st = "completed"
+		case "in_progress", "inprogress", "running":
+			st = "inProgress"
+			allDone = false
+		default:
+			allDone = false
+		}
+		steps = append(steps, planStep{Step: label, Status: st})
+	}
+	if len(steps) == 0 {
+		return "", "", false
+	}
+	raw, err := json.Marshal(map[string]any{"steps": steps})
+	if err != nil {
+		return "", "", false
+	}
+	status := "inProgress"
+	if allDone {
+		status = "completed"
+	}
+	return string(raw), status, true
+}
+
+func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 	var m struct {
-		Type, Subtype, Model, Result string
-		SessionID                    string `json:"session_id"`
-		ParentToolUseID              string `json:"parent_tool_use_id"`
-		IsError                      bool   `json:"is_error"`
-		Errors                       []string
-		StructuredOutput             json.RawMessage `json:"structured_output"`
-		PermissionDenials            []struct {
+		Type, Subtype, Model string
+		Result               json.RawMessage `json:"result"`
+		SessionID            string          `json:"session_id"`
+		ParentToolUseID      string          `json:"parent_tool_use_id"`
+		IsError              bool            `json:"is_error"`
+		IsReplay             bool            `json:"isReplay"`
+		Error                json.RawMessage `json:"error"`
+		Errors               []json.RawMessage
+		Status               json.RawMessage `json:"status"`
+		Summary              string          `json:"summary"`
+		StructuredOutput     json.RawMessage `json:"structured_output"`
+		PermissionDenials    []struct {
 			ToolName string `json:"tool_name"`
 		} `json:"permission_denials"`
-		Usage struct {
-			InputTokens          int64 `json:"input_tokens"`
-			OutputTokens         int64 `json:"output_tokens"`
-			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
-		} `json:"usage"`
+		Usage      claudeUsage                 `json:"usage"`
+		ModelUsage map[string]claudeModelUsage `json:"modelUsage"`
+		CompactMetadata *struct {
+			Trigger    string `json:"trigger"`
+			PreTokens  int64  `json:"pre_tokens"`
+			PostTokens int64  `json:"post_tokens"`
+		} `json:"compact_metadata"`
+		CompactMetadataCamel *struct {
+			Trigger    string `json:"trigger"`
+			PreTokens  int64  `json:"preTokens"`
+			PostTokens int64  `json:"postTokens"`
+		} `json:"compactMetadata"`
+		// Hook / background task system fields
+		HookID           string   `json:"hook_id"`
+		HookName         string   `json:"hook_name"`
+		HookEvent        string   `json:"hook_event"`
+		Outcome          string   `json:"outcome"`
+		Output           string   `json:"output"`
+		Stderr           string   `json:"stderr"`
+		TaskID           string   `json:"task_id"`
+		ToolUseID        string   `json:"tool_use_id"`
+		ToolName         string   `json:"tool_name"`
+		Description      string   `json:"description"`
+		TaskType         string   `json:"task_type"`
+		LastToolName     string   `json:"last_tool_name"`
+		ElapsedSeconds   float64  `json:"elapsed_time_seconds"`
+		IsAuthenticating bool     `json:"isAuthenticating"`
+		AuthOutput       []string `json:"output_lines"`
+		RateLimitInfo    *struct {
+			Status        string  `json:"status"`
+			ResetsAt      int64   `json:"resetsAt"`
+			Utilization   float64 `json:"utilization"`
+			RateLimitType string  `json:"rateLimitType"`
+		} `json:"rate_limit_info"`
 		Message struct {
 			ID      string
-			Content []block
+			Model   string
+			Content json.RawMessage
+			Usage   *claudeUsage `json:"usage"`
 		}
 		Event struct {
-			Type  string
-			Index int
-			Delta struct{ Type, Text, Thinking string }
-			Usage struct {
-				OutputTokens int64 `json:"output_tokens"`
-			} `json:"usage"`
+			Type         string
+			Index        int
+			ContentBlock *struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"content_block"`
+			Delta struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				Thinking    string `json:"thinking"`
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+			Message *struct {
+				ID    string      `json:"id"`
+				Model string      `json:"model"`
+				Usage claudeUsage `json:"usage"`
+			} `json:"message"`
+			Usage claudeUsage `json:"usage"`
 		}
 	}
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return streamjson.Event{}, fmt.Errorf("decode Claude stream-json: %w", err)
 	}
 	out := streamjson.Event{SessionID: m.SessionID}
+	if m.IsReplay {
+		return out, nil
+	}
+	msgBlocks := decodeClaudeBlocks(m.Message.Content)
+	statusText := decodeClaudeText(m.Status)
+	errText, errCode := decodeClaudeError(m.Error)
+	resultText := decodeClaudeText(m.Result)
 	// Nested subagent messages carry parent_tool_use_id; keep their internal text/tool
 	// frames from polluting the parent timeline and instead surface child tool steps
 	// on the parent Agent/Task subagent card.
 	if parentID := strings.TrimSpace(m.ParentToolUseID); parentID != "" {
-		if m.Type == "assistant" {
-			for _, item := range m.Message.Content {
+		switch m.Type {
+		case "assistant":
+			for _, item := range msgBlocks {
 				if item.Type == "tool_use" && strings.TrimSpace(item.Name) != "" {
 					out.ChildSteps = append(out.ChildSteps, streamjson.SubagentStep{
 						ParentID: parentID,
@@ -210,38 +455,427 @@ func (Codec) Decode(raw json.RawMessage) (streamjson.Event, error) {
 					})
 				}
 			}
+		case "tool_progress":
+			if strings.TrimSpace(m.ToolName) != "" {
+				target := ""
+				if m.ElapsedSeconds >= 1 {
+					target = fmt.Sprintf("%.0fs", m.ElapsedSeconds)
+				}
+				out.ChildSteps = append(out.ChildSteps, streamjson.SubagentStep{
+					ParentID: parentID,
+					Tool:     strings.TrimSpace(m.ToolName),
+					Target:   target,
+					Status:   "inProgress",
+				})
+			}
 		}
 		return out, nil
 	}
+
 	switch m.Type {
 	case "system":
-		if m.Subtype == "init" {
+		switch m.Subtype {
+		case "init":
 			out.Model = m.Model
+		case "compact_boundary":
+			trigger := "auto"
+			var preTok, postTok int64
+			if m.CompactMetadata != nil {
+				if m.CompactMetadata.Trigger != "" {
+					trigger = m.CompactMetadata.Trigger
+				}
+				preTok, postTok = m.CompactMetadata.PreTokens, m.CompactMetadata.PostTokens
+			} else if m.CompactMetadataCamel != nil {
+				if m.CompactMetadataCamel.Trigger != "" {
+					trigger = m.CompactMetadataCamel.Trigger
+				}
+				preTok, postTok = m.CompactMetadataCamel.PreTokens, m.CompactMetadataCamel.PostTokens
+			}
+			if postTok > 0 {
+				d.lastContextTokens = postTok
+			}
+			b, _ := json.Marshal(map[string]any{
+				"trigger":    trigger,
+				"preTokens":  preTok,
+				"postTokens": postTok,
+			})
+			out.Updates = append(out.Updates, agent.Update{
+				ID:     "compact-" + domain.ID()[:8],
+				Kind:   "event",
+				Title:  "compact",
+				Status: "completed",
+				Text:   string(b),
+			})
+		case "status":
+			if st := strings.TrimSpace(statusText); st != "" {
+				b, _ := json.Marshal(map[string]any{"status": st})
+				out.Updates = append(out.Updates, agent.Update{
+					ID:     "claude-status",
+					Kind:   "event",
+					Title:  "status",
+					Status: "inProgress",
+					Text:   string(b),
+				})
+			}
+		case "hook_started", "hook_progress", "hook_response":
+			hid := strings.TrimSpace(m.HookID)
+			if hid == "" {
+				hid = strings.TrimSpace(m.HookName)
+			}
+			if hid == "" {
+				hid = domain.ID()[:8]
+			}
+			status := "inProgress"
+			if m.Subtype == "hook_response" {
+				if strings.EqualFold(m.Outcome, "error") || strings.EqualFold(m.Outcome, "failed") || strings.EqualFold(m.Outcome, "blocked") {
+					status = "failed"
+				} else {
+					status = "completed"
+				}
+			}
+			msgText := strings.TrimSpace(m.Output)
+			if errTxt := strings.TrimSpace(m.Stderr); errTxt != "" {
+				if msgText != "" {
+					msgText += "\n" + errTxt
+				} else {
+					msgText = errTxt
+				}
+			}
+			b, _ := json.Marshal(map[string]any{
+				"eventName":   m.HookEvent,
+				"handlerType": m.HookName,
+				"status":      m.Outcome,
+				"message":     msgText,
+			})
+			out.Updates = append(out.Updates, agent.Update{
+				ID:     "hook-" + hid,
+				Kind:   "event",
+				Title:  "hook",
+				Status: status,
+				Text:   string(b),
+			})
+		case "task_started", "task_progress", "task_notification":
+			tid := strings.TrimSpace(m.ToolUseID)
+			if tid == "" {
+				tid = strings.TrimSpace(m.TaskID)
+			}
+			if tid == "" {
+				break
+			}
+			if m.Subtype == "task_progress" && strings.TrimSpace(m.LastToolName) != "" {
+				out.ChildSteps = append(out.ChildSteps, streamjson.SubagentStep{
+					ParentID: tid,
+					Tool:     strings.TrimSpace(m.LastToolName),
+					Target:   strings.TrimSpace(m.Description),
+					Status:   "inProgress",
+				})
+				break
+			}
+			status := "inProgress"
+			if m.Subtype == "task_notification" {
+				switch strings.ToLower(strings.TrimSpace(statusText)) {
+				case "failed", "error":
+					status = "failed"
+				case "stopped", "cancelled", "interrupted":
+					status = "interrupted"
+				default:
+					status = "completed"
+				}
+			}
+			payload := map[string]any{
+				"provider":    "claude",
+				"taskId":      m.TaskID,
+				"description": strings.TrimSpace(m.Description),
+				"agentType":   strings.TrimSpace(m.TaskType),
+				"output":      strings.TrimSpace(m.Summary),
+			}
+			if raw, err := json.Marshal(payload); err == nil {
+				out.Updates = append(out.Updates, agent.Update{
+					ID:     "task-" + tid,
+					Kind:   "tool",
+					Title:  "Agent",
+					Status: status,
+					Text:   string(raw),
+				})
+			}
 		}
+
 	case "stream_event":
-		if m.Event.Type == "content_block_delta" && m.Event.Delta.Type == "text_delta" {
-			out.Updates = []agent.Update{{ID: "claude-text-" + strconv.Itoa(m.Event.Index),
-				Kind: "assistant", Title: "Claude Code", Text: m.Event.Delta.Text, Status: "inProgress", Append: true}}
-		} else if m.Event.Type == "content_block_delta" && m.Event.Delta.Type == "thinking_delta" && m.Event.Delta.Thinking != "" {
-			out.Updates = []agent.Update{{ID: "claude-think-" + strconv.Itoa(m.Event.Index),
-				Kind: "reasoning", Title: "Thinking", Text: m.Event.Delta.Thinking, Status: "inProgress", Append: true}}
-		} else if m.Event.Type == "message_delta" && m.Event.Usage.OutputTokens > 0 {
-			out.Usage = &domain.UsageMetrics{OutputTokens: m.Event.Usage.OutputTokens}
+		switch m.Event.Type {
+		case "message_start":
+			clear(d.thinkingBlocks)
+			clear(d.streamedThinking)
+			clear(d.textBlocks)
+			clear(d.streamedText)
+			if m.Event.Message != nil {
+				if m.Event.Message.Model != "" {
+					out.Model = m.Event.Message.Model
+				}
+				msgID := strings.TrimSpace(m.Event.Message.ID)
+				if msgID == "" {
+					d.msgSeq++
+					msgID = "msg-" + strconv.Itoa(d.msgSeq)
+				}
+				d.activeMsgID = msgID
+				if um, ok := m.Event.Message.Usage.toMetrics(); ok {
+					out.Usage = d.mergeMsgUsage(msgID, um)
+				}
+			}
+		case "content_block_start":
+			if m.Event.ContentBlock != nil {
+				switch m.Event.ContentBlock.Type {
+				case "text":
+					d.textBlocks[m.Event.Index] = true
+				case "thinking":
+					d.thinkingBlocks[m.Event.Index] = true
+					out.Updates = append(out.Updates, agent.Update{
+						ID:     "claude-think-" + strconv.Itoa(m.Event.Index),
+						Kind:   "reasoning",
+						Title:  "Thinking",
+						Status: "inProgress",
+					})
+				case "tool_use":
+					if m.Event.ContentBlock.ID != "" {
+						b := &activeToolBlock{
+							id:   m.Event.ContentBlock.ID,
+							name: m.Event.ContentBlock.Name,
+						}
+						d.blocks[m.Event.Index] = b
+						if !strings.EqualFold(b.name, "TodoWrite") {
+							out.Updates = append(out.Updates, agent.Update{
+								ID:     b.id,
+								Kind:   "tool",
+								Title:  b.name,
+								Status: "inProgress",
+							})
+						}
+					}
+				}
+			}
+		case "content_block_delta":
+			switch m.Event.Delta.Type {
+			case "text_delta":
+				if m.Event.Delta.Text != "" {
+					d.textBlocks[m.Event.Index] = true
+					d.streamedText[m.Event.Index] = true
+				}
+				out.Updates = []agent.Update{{ID: "claude-text-" + strconv.Itoa(m.Event.Index),
+					Kind: "assistant", Title: "Claude Code", Text: m.Event.Delta.Text, Status: "inProgress", Append: true}}
+			case "thinking_delta":
+				if m.Event.Delta.Thinking != "" {
+					d.thinkingBlocks[m.Event.Index] = true
+					d.streamedThinking[m.Event.Index] = true
+					out.Updates = []agent.Update{{ID: "claude-think-" + strconv.Itoa(m.Event.Index),
+						Kind: "reasoning", Title: "Thinking", Text: m.Event.Delta.Thinking, Status: "inProgress", Append: true}}
+				}
+			case "input_json_delta":
+				if chunk := m.Event.Delta.PartialJSON; chunk != "" {
+					out.DeltaText = chunk
+					if b := d.blocks[m.Event.Index]; b != nil {
+						b.buf.WriteString(chunk)
+						if strings.EqualFold(b.name, "TodoWrite") {
+							if planJSON, planStatus, ok := formatClaudeTodoPlan(json.RawMessage(b.buf.String())); ok {
+								out.Updates = append(out.Updates, agent.Update{
+									ID:     "claude-plan",
+									Kind:   "plan",
+									Title:  "Plan",
+									Text:   planJSON,
+									Status: planStatus,
+								})
+							}
+						} else if b.buf.Len()-b.emittedBytes >= 48 || strings.Contains(chunk, `\n`) {
+							b.emittedBytes = b.buf.Len()
+							out.Updates = append(out.Updates, agent.Update{
+								ID:     b.id,
+								Kind:   "tool",
+								Title:  b.name,
+								Text:   b.buf.String(),
+								Status: "inProgress",
+							})
+						}
+					}
+				}
+			}
+		case "content_block_stop":
+			if d.thinkingBlocks[m.Event.Index] {
+				out.Updates = append(out.Updates, agent.Update{
+					ID:     "claude-think-" + strconv.Itoa(m.Event.Index),
+					Kind:   "reasoning",
+					Title:  "Thinking",
+					Status: "completed",
+					Append: true,
+				})
+				delete(d.thinkingBlocks, m.Event.Index)
+			}
+			if d.textBlocks[m.Event.Index] {
+				if d.streamedText[m.Event.Index] {
+					out.Updates = append(out.Updates, agent.Update{
+						ID:     "claude-text-" + strconv.Itoa(m.Event.Index),
+						Kind:   "assistant",
+						Title:  "Claude Code",
+						Status: "completed",
+						Append: true,
+					})
+				}
+				delete(d.textBlocks, m.Event.Index)
+			}
+			if b := d.blocks[m.Event.Index]; b != nil {
+				if b.buf.Len() > 0 {
+					if strings.EqualFold(b.name, "TodoWrite") {
+						if planJSON, planStatus, ok := formatClaudeTodoPlan(json.RawMessage(b.buf.String())); ok {
+							out.Updates = append(out.Updates, agent.Update{
+								ID:     "claude-plan",
+								Kind:   "plan",
+								Title:  "Plan",
+								Text:   planJSON,
+								Status: planStatus,
+							})
+						}
+					} else if b.buf.Len() > b.emittedBytes {
+						out.Updates = append(out.Updates, agent.Update{
+							ID:     b.id,
+							Kind:   "tool",
+							Title:  b.name,
+							Text:   b.buf.String(),
+							Status: "inProgress",
+						})
+					}
+				}
+				delete(d.blocks, m.Event.Index)
+			}
+		case "message_delta":
+			if um, ok := m.Event.Usage.toMetrics(); ok {
+				out.Usage = d.mergeMsgUsage(d.activeMsgID, um)
+			}
 		}
+
+	case "tool_progress":
+		if strings.TrimSpace(m.ToolUseID) != "" && m.ElapsedSeconds >= 1 {
+			out.Updates = append(out.Updates, agent.Update{
+				ID:     strings.TrimSpace(m.ToolUseID),
+				Kind:   "tool",
+				Status: "inProgress",
+			})
+		}
+
+	case "tool_use_summary":
+		if sum := strings.TrimSpace(m.Summary); sum != "" {
+			b, _ := json.Marshal(map[string]any{"message": sum})
+			out.Updates = append(out.Updates, agent.Update{
+				ID:     "summary-" + domain.ID()[:8],
+				Kind:   "event",
+				Title:  "status",
+				Status: "completed",
+				Text:   string(b),
+			})
+		}
+
+	case "rate_limit_event":
+		if m.RateLimitInfo != nil {
+			st := strings.ToLower(strings.TrimSpace(m.RateLimitInfo.Status))
+			if st == "allowed_warning" || st == "rejected" || m.RateLimitInfo.Utilization >= 0.8 {
+				status := "warning"
+				if st == "rejected" {
+					status = "failed"
+				}
+				pct := int(m.RateLimitInfo.Utilization * 100)
+				if m.RateLimitInfo.Utilization > 1 {
+					pct = int(m.RateLimitInfo.Utilization)
+				}
+				b, _ := json.Marshal(map[string]any{
+					"status":      m.RateLimitInfo.Status,
+					"limitName":   m.RateLimitInfo.RateLimitType,
+					"usedPercent": pct,
+					"resetsAt":    m.RateLimitInfo.ResetsAt,
+				})
+				out.Updates = append(out.Updates, agent.Update{
+					ID:     "ratelimit",
+					Kind:   "event",
+					Title:  "ratelimit",
+					Status: status,
+					Text:   string(b),
+				})
+			}
+		}
+
+	case "auth_status":
+		if errText != "" || m.IsAuthenticating {
+			status := "warning"
+			if errText != "" {
+				status = "failed"
+			}
+			msgText := errText
+			if msgText == "" {
+				msgText = strings.TrimSpace(strings.Join(m.AuthOutput, "\n"))
+			}
+			if msgText == "" && m.IsAuthenticating {
+				msgText = "Authenticating with Claude…"
+			}
+			b, _ := json.Marshal(map[string]any{"message": msgText, "isAuthenticating": m.IsAuthenticating})
+			out.Updates = append(out.Updates, agent.Update{
+				ID:     "claude-auth",
+				Kind:   "diagnostic",
+				Title:  "auth",
+				Status: status,
+				Text:   string(b),
+			})
+		}
+
+	case "error":
+		if errText != "" {
+			b, _ := json.Marshal(map[string]any{"message": errText, "code": errCode})
+			out.Updates = append(out.Updates, agent.Update{
+				ID:     "err-" + domain.ID()[:8],
+				Kind:   "diagnostic",
+				Title:  "error",
+				Status: "failed",
+				Text:   string(b),
+			})
+		}
+
 	case "assistant", "user":
-		for i, item := range m.Message.Content {
+		if m.Type == "assistant" {
+			if m.Message.Usage != nil {
+				if um, ok := m.Message.Usage.toMetrics(); ok {
+					out.Usage = d.mergeMsgUsage(strings.TrimSpace(m.Message.ID), um)
+				}
+			}
+			if errText != "" {
+				b, _ := json.Marshal(map[string]any{"message": errText, "code": errCode})
+				out.Updates = append(out.Updates, agent.Update{
+					ID:     "err-" + domain.ID()[:8],
+					Kind:   "diagnostic",
+					Title:  "error",
+					Status: "failed",
+					Text:   string(b),
+				})
+			}
+		}
+		for i, item := range msgBlocks {
 			switch item.Type {
 			case "text":
-				if m.Type == "assistant" {
+				if m.Type == "assistant" && !d.streamedText[i] {
 					out.Updates = append(out.Updates, agent.Update{ID: "claude-text-" + strconv.Itoa(i),
 						Kind: "assistant", Title: "Claude Code", Text: item.Text, Status: "completed"})
 				}
 			case "thinking":
-				if m.Type == "assistant" && item.Thinking != "" {
+				if m.Type == "assistant" && item.Thinking != "" && !d.streamedThinking[i] {
 					out.Updates = append(out.Updates, agent.Update{ID: "claude-think-" + strconv.Itoa(i),
 						Kind: "reasoning", Title: "Thinking", Text: item.Thinking, Status: "completed"})
 				}
 			case "tool_use":
+				if strings.EqualFold(item.Name, "TodoWrite") {
+					if planJSON, planStatus, ok := formatClaudeTodoPlan(item.Input); ok {
+						out.Updates = append(out.Updates, agent.Update{
+							ID:     "claude-plan",
+							Kind:   "plan",
+							Title:  "Plan",
+							Text:   planJSON,
+							Status: planStatus,
+						})
+						continue
+					}
+				}
 				out.Updates = append(out.Updates, agent.Update{ID: item.ID, Kind: "tool", Title: item.Name, Text: string(item.Input), Status: "inProgress"})
 			case "tool_result":
 				status := "completed"
@@ -251,15 +885,25 @@ func (Codec) Decode(raw json.RawMessage) (streamjson.Event, error) {
 				out.Updates = append(out.Updates, agent.Update{ID: item.ToolUseID, Kind: "tool", Text: formatToolResultContent(item.Content), Status: status})
 			}
 		}
+
 	case "result":
 		state, detail := domain.Completed, ""
 		switch {
-		case strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.Result)), "not logged in"):
+		case strings.HasPrefix(strings.ToLower(strings.TrimSpace(resultText)), "not logged in"):
 			state, detail = domain.Failed, "Claude Code requires CLI authentication for this model."
 		case m.IsError || m.Subtype != "success":
-			state, detail = domain.Failed, strings.Join(m.Errors, "\n")
+			var errs []string
+			for _, rawErr := range m.Errors {
+				if msg, _ := decodeClaudeError(rawErr); msg != "" {
+					errs = append(errs, msg)
+				}
+			}
+			state, detail = domain.Failed, strings.Join(errs, "\n")
 			if detail == "" {
-				detail = m.Result
+				detail = resultText
+			}
+			if detail == "" {
+				detail = errText
 			}
 			if detail == "" {
 				detail = "Claude returned " + m.Subtype
@@ -270,15 +914,110 @@ func (Codec) Decode(raw json.RawMessage) (streamjson.Event, error) {
 		result := agent.Result(state, detail)
 		result.Structured = m.StructuredOutput
 		out.Result = &result
-		if total := m.Usage.InputTokens + m.Usage.CacheReadInputTokens + m.Usage.OutputTokens; total > 0 || m.Usage.OutputTokens > 0 {
-			out.Usage = &domain.UsageMetrics{
-				InputTokens:  m.Usage.InputTokens + m.Usage.CacheReadInputTokens,
-				OutputTokens: m.Usage.OutputTokens,
-				TotalTokens:  total,
+		var modelCtxWin int64
+		for _, mu := range m.ModelUsage {
+			if mu.ContextWindow > modelCtxWin {
+				modelCtxWin = mu.ContextWindow
+			}
+		}
+		if modelCtxWin > 0 {
+			d.contextWindow = modelCtxWin
+		}
+		if um, ok := m.Usage.toMetrics(); ok {
+			out.Usage = &um
+		} else if sum := d.sumMsgUsages(); sum != nil {
+			out.Usage = sum
+		} else if len(m.ModelUsage) > 0 {
+			var agg domain.UsageMetrics
+			for _, mu := range m.ModelUsage {
+				agg.InputTokens += mu.InputTokens
+				agg.CacheReadTokens += mu.CacheReadInputTokens
+				agg.CacheWriteTokens += mu.CacheCreationInputTokens
+				agg.OutputTokens += mu.OutputTokens
+			}
+			agg.TotalTokens = agg.InputTokens + agg.CacheReadTokens + agg.CacheWriteTokens + agg.OutputTokens
+			if agg.TotalTokens > 0 || agg.OutputTokens > 0 {
+				agg.CacheKnown = true
+				out.Usage = &agg
+			}
+		}
+		if out.Usage != nil {
+			if d.lastContextTokens > 0 {
+				out.Usage.ContextTokens = d.lastContextTokens
+			} else if out.Usage.ContextTokens == 0 && out.Usage.TotalTokens > 0 {
+				out.Usage.ContextTokens = out.Usage.TotalTokens
+			}
+			if d.contextWindow > 0 {
+				out.Usage.ContextWindow = d.contextWindow
 			}
 		}
 	}
 	return out, nil
+}
+
+func decodeClaudeBlocks(raw json.RawMessage) []block {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed[0] != '[' {
+		return nil
+	}
+	var blocks []block
+	if json.Unmarshal(raw, &blocks) != nil {
+		return nil
+	}
+	return blocks
+}
+
+func decodeClaudeText(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Text    string `json:"text"`
+		Status  string `json:"status"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		for _, v := range []string{obj.Message, obj.Text, obj.Status} {
+			if t := strings.TrimSpace(v); t != "" {
+				return t
+			}
+		}
+	}
+	return trimmed
+}
+
+func decodeClaudeError(raw json.RawMessage) (msg, code string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		s = strings.TrimSpace(s)
+		return s, s
+	}
+	var obj struct {
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		code = strings.TrimSpace(obj.Code)
+		if code == "" {
+			code = strings.TrimSpace(obj.Type)
+		}
+		msg = strings.TrimSpace(obj.Message)
+		if msg == "" {
+			msg = code
+		}
+		return msg, code
+	}
+	return trimmed, ""
 }
 
 func formatToolResultContent(raw json.RawMessage) string {
@@ -333,9 +1072,24 @@ func summarizeChildToolTarget(input json.RawMessage) string {
 	return ""
 }
 
+func claudeEnv(extra []domain.EnvVar) []string {
+	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID", agent.ToolTokenEnv}, extra)
+	// Suppress background CLI self-updater during Akivili-managed invocations;
+	// updates are surfaced explicitly in Akivili Settings.
+	return agent.WithDefaultEnv(env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
+}
+
 // ProbeModels queries the local Claude Code CLI via stream-json control_request
 // initialize (zero LLM turns / zero tokens) and returns the real available models.
-func (Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) []domain.ModelInfo {
+func (c Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) []domain.ModelInfo {
+	models, _ := c.ProbeCatalog(ctx, resolved, cfg)
+	return models
+}
+
+// ProbeCatalog queries the local Claude Code CLI via stream-json control_request
+// initialize (zero LLM turns / zero tokens) and returns both the real available
+// models and all discovered slash commands & skills in one round-trip.
+func (Codec) ProbeCatalog(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) ([]domain.ModelInfo, []domain.AgentCommand) {
 	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
@@ -343,10 +1097,10 @@ func (Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutab
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
 		"--verbose", "--settings", `{"disableAllHooks":true}`,
 	)
-	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID", agent.ToolTokenEnv}, cfg.Env)
+	env := claudeEnv(cfg.Env)
 	p, err := stdio.Open(probeCtx, resolved.Path, "", args, env)
 	if err != nil {
-		return nil
+		return nil, agent.DiscoverRuntimeCommands("claude", "", nil)
 	}
 	defer p.Close()
 
@@ -355,22 +1109,22 @@ func (Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutab
 		"request_id": "akivli-probe",
 		"request":    map[string]any{"subtype": "initialize"},
 	}); err != nil {
-		return nil
+		return nil, agent.DiscoverRuntimeCommands("claude", "", nil)
 	}
 
 	for {
 		select {
 		case <-probeCtx.Done():
-			return nil
+			return nil, agent.DiscoverRuntimeCommands("claude", "", nil)
 		case packet, ok := <-p.Packets:
 			if !ok {
-				return nil
+				return nil, agent.DiscoverRuntimeCommands("claude", "", nil)
 			}
 			if packet.Err != nil {
 				continue
 			}
-			if models, ok := ParseInitModels(packet.JSON); ok {
-				return models
+			if models, cmds, ok := ParseInitCatalog(packet.JSON); ok {
+				return models, agent.DiscoverRuntimeCommands("claude", "", cmds)
 			}
 		}
 	}
@@ -380,11 +1134,23 @@ func (Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutab
 // initialize and extracts the real model catalog. Returns ok=true when the
 // packet was a valid control_response payload.
 func ParseInitModels(raw []byte) ([]domain.ModelInfo, bool) {
+	models, _, ok := ParseInitCatalog(raw)
+	return models, ok
+}
+
+// ParseInitCatalog parses a Claude Code stream-json control_response for
+// initialize and extracts both the real model catalog and live slash commands.
+func ParseInitCatalog(raw []byte) ([]domain.ModelInfo, []domain.AgentCommand, bool) {
 	var msg struct {
 		Type     string `json:"type"`
 		Response struct {
 			Subtype  string `json:"subtype"`
 			Response struct {
+				Commands []struct {
+					Name         string `json:"name"`
+					Description  string `json:"description"`
+					ArgumentHint string `json:"argumentHint"`
+				} `json:"commands"`
 				Models []struct {
 					Value                 string   `json:"value"`
 					ResolvedModel         string   `json:"resolvedModel"`
@@ -396,11 +1162,30 @@ func ParseInitModels(raw []byte) ([]domain.ModelInfo, bool) {
 		} `json:"response"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil || msg.Type != "control_response" {
-		return nil, false
+		return nil, nil, false
+	}
+	cmds := make([]domain.AgentCommand, 0, len(msg.Response.Response.Commands))
+	for _, c := range msg.Response.Response.Commands {
+		name := strings.TrimSpace(strings.TrimPrefix(c.Name, "/"))
+		if name == "" || strings.HasPrefix(name, "__") {
+			continue
+		}
+		scope := "builtin"
+		if strings.Contains(name, ":") {
+			scope = "plugin"
+		}
+		cmds = append(cmds, domain.AgentCommand{
+			Name:         name,
+			Description:  strings.TrimSpace(c.Description),
+			ArgumentHint: strings.TrimSpace(c.ArgumentHint),
+			Kind:         domain.CommandKindSlash,
+			Scope:        scope,
+			Source:       "claude",
+		})
 	}
 	entries := msg.Response.Response.Models
 	if len(entries) == 0 {
-		return nil, true
+		return nil, cmds, true
 	}
 
 	defaultResolved := ""
@@ -461,7 +1246,7 @@ func ParseInitModels(raw []byte) ([]domain.ModelInfo, bool) {
 	if !hasDefault && len(out) > 0 {
 		out[0].IsDefault = true
 	}
-	return out, true
+	return out, cmds, true
 }
 
 func formatClaudeModelName(value, displayName, description string) string {

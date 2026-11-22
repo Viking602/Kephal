@@ -1,6 +1,9 @@
 package domain
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // PermissionMode controls how a runtime handles tool and command approvals.
 type PermissionMode string
@@ -20,7 +23,8 @@ const (
 )
 
 // KnownRuntimes lists the supported agent runtime IDs in display order.
-var KnownRuntimes = []string{"codex", "claude", "agy"}
+// Derived from the runtime registry and kept as a compatibility slice; prefer RegisteredRuntimes().
+var KnownRuntimes = RegisteredRuntimeIDs()
 
 // SupportedPermissionModes returns all canonical permission modes from most restrictive to most open.
 func SupportedPermissionModes() []PermissionMode {
@@ -176,9 +180,9 @@ func EffectiveServiceTier(threadTier, runtimeDefault ServiceTier) ServiceTier {
 	return n
 }
 
-// SupportedServiceTiers returns the ordered speed tiers for a runtime (Codex only).
+// SupportedServiceTiers returns the ordered speed tiers for a runtime (when supported by its capabilities).
 func SupportedServiceTiers(runtimeID string) []ServiceTier {
-	if strings.EqualFold(strings.TrimSpace(runtimeID), "codex") {
+	if RuntimeSupportsSpeed(runtimeID) {
 		return []ServiceTier{TierStandard, TierFast, TierUltrafast}
 	}
 	return nil
@@ -213,6 +217,69 @@ type ModelInfo struct {
 	DefaultEffort      EffortLevel         `json:"default_effort,omitempty"`
 	ServiceTiers       []ServiceTierOption `json:"service_tiers,omitempty"`
 	DefaultServiceTier ServiceTier         `json:"default_service_tier,omitempty"`
+	ContextWindow      *ContextWindowInfo  `json:"context_window,omitempty"`
+}
+
+// ContextWindowInfo contains the model's nominal capacity and its reserved headroom.
+type ContextWindowInfo struct {
+	Default          int64 `json:"default"`
+	Max              int64 `json:"max,omitempty"`
+	EffectivePercent int64 `json:"effective_percent,omitempty"`
+}
+
+// Choices returns the nominal window sizes this model can use.
+func (w ContextWindowInfo) Choices() []int64 {
+	if w.Default <= 0 || w.Max < w.Default {
+		return nil
+	}
+	windows := []int64{w.Default}
+	for _, size := range []int64{272_000, 500_000, 1_000_000} {
+		if size <= w.Max {
+			windows = append(windows, size)
+		}
+	}
+	if w.Max < 1_000_000 {
+		windows = append(windows, w.Max)
+	}
+	slices.Sort(windows)
+	windows = slices.Compact(windows)
+	if len(windows) < 2 {
+		return nil
+	}
+	return windows
+}
+
+// Usable estimates the available context before the runtime reports the exact value.
+func (w ContextWindowInfo) Usable(tokens int64) int64 {
+	if tokens <= 0 {
+		tokens = w.Default
+	}
+	if w.Max > 0 {
+		tokens = min(tokens, w.Max)
+	}
+	if w.EffectivePercent > 0 && w.EffectivePercent < 100 {
+		tokens = tokens/100*w.EffectivePercent + tokens%100*w.EffectivePercent/100
+	}
+	return tokens
+}
+
+// ContextWindowSelection binds a session setting to the model displayed when it was chosen.
+type ContextWindowSelection struct {
+	Model  string
+	Tokens int64 // Zero follows the configured model default.
+}
+
+// DefaultModel returns the catalog's default, or its first model if none is marked.
+func DefaultModel(models []ModelInfo) (ModelInfo, bool) {
+	for _, model := range models {
+		if model.IsDefault {
+			return model, true
+		}
+	}
+	if len(models) > 0 {
+		return models[0], true
+	}
+	return ModelInfo{}, false
 }
 
 // SupportsEffort reports whether the model explicitly advertises effort e.
@@ -280,20 +347,22 @@ type RuntimeSettings struct {
 	Runtimes map[string]RuntimeConfig `json:"runtimes"`
 }
 
-// DefaultRuntimeSettings returns a clean default configuration map for all known runtimes.
+// DefaultRuntimeSettings returns a clean default configuration map for all registered runtimes.
 func DefaultRuntimeSettings() RuntimeSettings {
-	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, len(KnownRuntimes))}
-	for _, rt := range KnownRuntimes {
-		out.Runtimes[rt] = RuntimeConfig{Mode: DefaultPermissionMode}
+	rts := RegisteredRuntimes()
+	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, len(rts))}
+	for _, rt := range rts {
+		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}
 	}
 	return out
 }
 
 // Clone returns a deep copy of RuntimeSettings.
 func (s RuntimeSettings) Clone() RuntimeSettings {
-	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, max(len(s.Runtimes), len(KnownRuntimes)))}
-	for _, rt := range KnownRuntimes {
-		out.Runtimes[rt] = RuntimeConfig{Mode: DefaultPermissionMode}
+	rts := RegisteredRuntimes()
+	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, max(len(s.Runtimes), len(rts)))}
+	for _, rt := range rts {
+		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}
 	}
 	for k, v := range s.Runtimes {
 		c := v

@@ -2,11 +2,14 @@ package ui
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -155,8 +158,8 @@ func demoDesktop() *desktop {
 			Approvals: []domain.Approval{
 				{
 					ID: "appr-1", ThreadID: "thr-1", RunID: "run-1", ItemID: "item-9",
-					Method: "item/commandExecution/requestApproval",
-					Summary: "go test -race ./... && go vet ./...",
+					Method:    "item/commandExecution/requestApproval",
+					Summary:   "go test -race ./... && go vet ./...",
 					ExpiresAt: now.Add(2 * time.Minute),
 				},
 			},
@@ -389,27 +392,27 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		// Focused 2-pane Model Picker: shows real probed models cleanly WITHOUT a duplicate thinking-level pane!
-		if !tt.HasText("GPT-6.2-Sol") || !tt.HasText("Claude Opus 5.5") || tt.HasText("思考等级") {
-			t.Fatal("focused 2-pane unified model picker did not render real probed models cleanly without duplicate effort pane")
+		// Unified All-in-One Model Studio Popover: shows real probed models AND integrated Thinking Level + Speed controls in one click!
+		if !tt.HasText("GPT-6.2-Sol") || !tt.HasText("Claude Opus 5.5") || !tt.HasText("思考等级") {
+			t.Fatal("unified model studio popover did not render real probed models alongside integrated thinking level controls")
 		}
 		if tt.HasText("gpt-5.4") || tt.HasText("claude-sonnet-4-6") {
 			t.Fatal("model picker leaked hardcoded mock models")
 		}
 		saveSnapshot(t, dir, "22-model-picker-2pane-light", tt)
 
-		// Selecting a model automatically morphs straight into the Thinking Level + Speed slider card!
+		// Selecting a different model updates in-place inside the unified popover so Thinking Level & Speed adapt immediately!
 		if err := tt.Click("GPT-6.2-Sol"); err != nil {
 			t.Fatalf("select GPT-6.2-Sol: %v", err)
 		}
-		if !s.newEffortPopOpen || s.newModelPopOpen {
-			t.Fatalf("selecting model did not transition to Effort Card (quick=%v full=%v)", s.newEffortPopOpen, s.newModelPopOpen)
+		if !s.newModelPopOpen || s.newModel != "gpt-6.2-sol" {
+			t.Fatalf("selecting model should keep unified popover open for parameter tuning (open=%v model=%q)", s.newModelPopOpen, s.newModel)
 		}
 
-		// Drag slider in the morphed Effort Card all the way to Ultra and verify cosmic quota hint!
+		// Drag integrated Flow Capsule slider all the way to Ultra (no descriptive bloat per R-24!)
 		slInfo, ok := tt.AccessByRole(ui.RoleSlider, "思考等级")
 		if !ok || slInfo.Bounds.W < 80 {
-			t.Fatalf("expected tactile slider after selecting model, got ok=%v bounds=%+v", ok, slInfo.Bounds)
+			t.Fatalf("expected integrated Flow Capsule slider inside unified popover, got ok=%v bounds=%+v", ok, slInfo.Bounds)
 		}
 		cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
 		tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.50, cy)
@@ -420,48 +423,12 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		}
 		tt.Release(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
 		tt.Advance(400 * time.Millisecond)
-		if !tt.HasText("Ultra") || !tt.HasText("使用额度消耗更快") {
-			t.Fatal("Effort Card did not briefly show Ultra quota warning in top subtitle slot after drag")
+		if !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
+			t.Fatal("unified popover should show Ultra cleanly without descriptive quota bloat (R-24)")
 		}
 		saveSnapshot(t, dir, "22b-model-picker-effort-ultra-light", tt)
-		// After ~2s, the transient Ultra quota warning automatically returns to showing the model name
-		tt.Advance(1800 * time.Millisecond)
-		if tt.HasText("使用额度消耗更快") {
-			t.Fatal("transient Ultra quota warning did not return to showing model name after 2s")
-		}
 
-		// Verify GPT-6.2-Sol advertises Ultrafast in its speed menu
-		if err := tt.Click("响应速度"); err != nil {
-			t.Fatalf("open speed menu on GPT-6.2-Sol: %v", err)
-		}
-		if !tt.HasText("超快") {
-			t.Fatal("gpt-6.2-sol should advertise Ultrafast speed tier")
-		}
-
-		// Click center Model › header to morph back to Model List, pick GPT-6.1 Terra -> must hide Ultrafast!
-		if err := tt.Click("选择模型: GPT-6.2-Sol"); err != nil {
-			t.Fatalf("click center Model › card: %v", err)
-		}
-		if err := tt.Click("GPT-6.1 Terra"); err != nil {
-			t.Fatalf("select GPT-6.1 Terra: %v", err)
-		}
-		if !s.newEffortPopOpen || s.newModelPopOpen {
-			t.Fatalf("selecting GPT-6.1 Terra did not morph to Effort Card (quick=%v full=%v)", s.newEffortPopOpen, s.newModelPopOpen)
-		}
-		if err := tt.Click("响应速度"); err != nil {
-			t.Fatalf("open speed menu on GPT-6.1 Terra: %v", err)
-		}
-		if tt.HasText("超快") {
-			t.Fatal("GPT-6.1 Terra must not show unsupported Ultrafast speed tier")
-		}
-		if !tt.HasText("快速") {
-			t.Fatal("GPT-6.1 Terra should still show Fast speed tier")
-		}
-
-		// Switch to GPT-6-Luna -> must not allow Ultra thinking level!
-		if err := tt.Click("选择模型: GPT-6.1 Terra"); err != nil {
-			t.Fatalf("click center Model › card for Luna: %v", err)
-		}
+		// Switch directly to GPT-6-Luna -> must not allow Ultra thinking level!
 		if err := tt.Click("GPT-6-Luna"); err != nil {
 			t.Fatalf("select GPT-6-Luna: %v", err)
 		}
@@ -469,7 +436,29 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 			t.Fatal("GPT-6-Luna must not show unsupported Ultra thinking level")
 		}
 
-		// Open Model List again and verify empty live probe never falls back to hardcoded mock models
+		// Verify standalone toolbar Speed button advertises Ultrafast for GPT-6.2-Sol and hides it for GPT-6.1 Terra (R-38)
+		if err := tt.Click("GPT-6.2-Sol"); err != nil {
+			t.Fatalf("select GPT-6.2-Sol: %v", err)
+		}
+		s.newModelPopOpen = false
+		s.newSpeedPopOpen = true
+		tt.Frame()
+		if !tt.HasText("超快") {
+			t.Fatal("gpt-6.2-sol should advertise Ultrafast speed tier in standalone toolbar speed menu")
+		}
+		s.newSpeedPopOpen = false
+		s.newModel = "gpt-6.1-terra"
+		s.newSpeedPopOpen = true
+		tt.Frame()
+		if tt.HasText("超快") {
+			t.Fatal("GPT-6.1 Terra must not show unsupported Ultrafast speed tier")
+		}
+		if !tt.HasText("快速") {
+			t.Fatal("GPT-6.1 Terra should still show Fast speed tier in standalone toolbar speed menu")
+		}
+		s.newSpeedPopOpen = false
+
+		// Verify empty live probe never falls back to hardcoded mock models
 		s.newEffortPopOpen = false
 		s.newModelPopOpen = true
 		s.probes["codex"] = agent.Info{Available: true, Version: "0.171.0"}
@@ -542,38 +531,33 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 			t.Fatalf("expected switched project proj-2, got %q", s.project)
 		}
 
-		// Also verify clicking the fused Codex pill on an active thread opens the Quick Effort Card first,
-		// clicking its center Model › card seamlessly expands into the 3-pane picker in place,
-		// and clicking the footer permission button opens the inline permission sub-popover cleanly.
+		// Also verify clicking the fused Codex pill on an active thread opens the v10/v11-light
+		// Model Picker directly, while the standalone Permission toolbar button opens permission mode (R-38).
 		s.composingNew = false
 		s.selected = "thr-1"
 		s.modelPopOpen = false
 		s.effortPopOpen = false
-		s.modelPermMenuOpen = false
+		s.composerPermMenuOpen = false
 		tt.Frame()
 		if err := tt.Click("GPT-6.2-Sol 高"); err != nil {
 			t.Fatalf("click fused thread model+effort pill: %v", err)
 		}
-		if !s.effortPopOpen || s.modelPopOpen || !tt.HasText("高") || !tt.HasText("GPT-6.2-Sol") {
-			t.Fatalf("fused pill did not open quick effort card first (quick=%v full=%v)", s.effortPopOpen, s.modelPopOpen)
+		if !s.modelPopOpen || !tt.HasText("GPT-6.2-Astra") || !tt.HasText("思考等级") || !tt.HasText("高") {
+			t.Fatalf("fused pill did not open unified model studio popover directly (open=%v)", s.modelPopOpen)
 		}
-		if err := tt.Click("选择模型: GPT-6.2-Sol"); err != nil {
-			t.Fatalf("click center Model › card to morph to focused 2-pane model picker: %v", err)
-		}
-		if !s.modelPopOpen || s.effortPopOpen || !tt.HasText("GPT-6.2-Astra") || tt.HasText("思考等级") {
-			t.Fatalf("center Model › card did not morph cleanly into focused 2-pane model picker (quick=%v full=%v)", s.effortPopOpen, s.modelPopOpen)
-		}
+		s.modelPopOpen = false
+		tt.Frame()
 		if err := tt.Click("完全访问"); err != nil {
-			t.Fatalf("click footer permission trigger inside model picker: %v", err)
+			t.Fatalf("click standalone toolbar permission button on active thread: %v", err)
 		}
-		if !s.modelPermMenuOpen || !tt.HasText("权限模式") {
-			t.Fatalf("inline permission popover inside model picker did not open (open=%v)", s.modelPermMenuOpen)
+		if !s.composerPermMenuOpen || !tt.HasText("权限模式") {
+			t.Fatalf("standalone toolbar permission popover did not open (open=%v)", s.composerPermMenuOpen)
 		}
 		if err := tt.Click("允许编辑"); err != nil {
-			t.Fatalf("select auto-accept-edits from inline permission popover: %v", err)
+			t.Fatalf("select auto-accept-edits from toolbar permission popover: %v", err)
 		}
-		if cur, ok := s.current(); !ok || cur.PermissionMode != domain.ModeAutoAcceptEdits || s.modelPermMenuOpen {
-			t.Fatalf("expected thread mode auto-accept-edits and sub-popover closed, got mode=%s open=%v", cur.PermissionMode, s.modelPermMenuOpen)
+		if cur, ok := s.current(); !ok || cur.PermissionMode != domain.ModeAutoAcceptEdits || s.composerPermMenuOpen {
+			t.Fatalf("expected thread mode auto-accept-edits and permission popover closed, got mode=%s open=%v", cur.PermissionMode, s.composerPermMenuOpen)
 		}
 	})
 
@@ -594,143 +578,84 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		tt.Frame()
 		saveSnapshot(t, dir, "26b-fused-pill-closed-light", tt)
 
-		// Open floating Codex tactile slider card via a real user click on the single fused pill
+		// Verify standalone Speed toolbar popover selects Fast / Ultrafast cleanly (R-38)
+		s.newSpeedPopOpen = true
+		tt.Frame()
+		if !tt.HasText("标准") || !tt.HasText("快速") || !tt.HasText("超快") {
+			t.Fatal("standalone speed toolbar popover did not render speed tiers")
+		}
+		if err := tt.Click("快速"); err != nil {
+			t.Fatalf("select Fast from speed popover: %v", err)
+		}
+		if s.newServiceTier != domain.TierFast {
+			t.Fatalf("expected Fast selected, got tier=%q", s.newServiceTier)
+		}
+		s.newSpeedPopOpen = true
+		tt.Frame()
+		if err := tt.Click("超快"); err != nil {
+			t.Fatalf("select Ultrafast from speed popover: %v", err)
+		}
+		if s.newServiceTier != domain.TierUltrafast {
+			t.Fatalf("expected Ultrafast selected, got tier=%q", s.newServiceTier)
+		}
+		s.newSpeedPopOpen = false
+		tt.Frame()
+
+		// Open v10/v11-light Model Picker popover via a real user click on the collapsed capsule
 		if err := tt.Click("GPT-6.2-Sol 极高"); err != nil {
 			t.Fatalf("click fused model+effort pill: %v", err)
 		}
-		if !s.newEffortPopOpen || s.newModelPopOpen || !tt.HasText("极高") || !tt.HasText("GPT-6.2-Sol") {
-			t.Fatalf("fused tactile effort slider popover (xhigh) did not open via real click (quick=%v full=%v)", s.newEffortPopOpen, s.newModelPopOpen)
+		if !s.newModelPopOpen || !tt.HasText("极高") || !tt.HasText("GPT-6.2-Sol") || !tt.HasText("思考等级") {
+			t.Fatalf("unified model studio popover did not open via real click with models + effort (open=%v)", s.newModelPopOpen)
 		}
 		saveSnapshot(t, dir, "27-effort-slider-xhigh-light", tt)
 
-		// Hover center Model › header card to verify Codex hover highlight state
-		if modelCard, ok := tt.AccessByRole(ui.RoleButton, "选择模型: GPT-6.2-Sol"); ok {
-			tt.Move(modelCard.Bounds.X+modelCard.Bounds.W/2, modelCard.Bounds.Y+modelCard.Bounds.H/2)
-			tt.Advance(200 * time.Millisecond)
-			saveSnapshot(t, dir, "27b-effort-slider-hover-model-light", tt)
-		}
-
-		// Click left ⚡ button to open the Codex Speed Selection Menu (标准 / 快速 / 超快)
-		if err := tt.Click("响应速度"); err != nil {
-			t.Fatalf("click speed menu button: %v", err)
-		}
-		if !s.quickSpeedMenuOpen || !tt.HasText("标准") || !tt.HasText("快速") || !tt.HasText("超快") || !tt.HasText("1.5 倍速度，用量更多") {
-			t.Fatalf("quick speed menu did not open with expected tiers (open=%v)", s.quickSpeedMenuOpen)
-		}
-		saveSnapshot(t, dir, "27c-quick-speed-menu-light", tt)
-
-		// Select 快速 (Fast) from the menu and verify smooth speed particles inside the black fill
-		if err := tt.Click("快速"); err != nil {
-			t.Fatalf("select Fast from quick speed menu: %v", err)
-		}
-		if s.newServiceTier != domain.TierFast || s.quickSpeedMenuOpen {
-			t.Fatalf("expected Fast selected and speed menu closed, got tier=%q open=%v", s.newServiceTier, s.quickSpeedMenuOpen)
-		}
+		// Real pointer drag across the Flow Capsule slider (no ReduceMotion!)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
-		for range 12 {
-			tt.Advance(24 * time.Millisecond)
-		}
-		stFast := s.effortSliders["new-unified-model-quick-tactile"]
-		if stFast == nil || stFast.speedRate <= 0.15 {
-			t.Fatalf("expected Fast particle velocity to ramp up smoothly, got st=%+v", stFast)
-		}
-		fastRate := stFast.speedRate
-		saveSnapshot(t, dir, "27d-effort-slider-fast-particles-light", tt)
-
-		// Re-open ⚡ menu, select 超快 (Ultrafast), and verify significantly higher particle velocity + warp streaks
-		if err := tt.Click("响应速度"); err != nil {
-			t.Fatalf("reopen speed menu button: %v", err)
-		}
-		if err := tt.Click("超快"); err != nil {
-			t.Fatalf("select Ultrafast from quick speed menu: %v", err)
-		}
-		if s.newServiceTier != domain.TierUltrafast || s.quickSpeedMenuOpen {
-			t.Fatalf("expected Ultrafast selected and speed menu closed, got tier=%q open=%v", s.newServiceTier, s.quickSpeedMenuOpen)
-		}
-		for range 16 {
-			tt.Advance(24 * time.Millisecond)
-		}
-		if stFast.speedRate <= fastRate*2.2 {
-			t.Fatalf("expected Ultrafast particle velocity (>2.2x Fast), got fast=%.3f ultrafast=%.3f", fastRate, stFast.speedRate)
-		}
-		saveSnapshot(t, dir, "27e-effort-slider-ultrafast-particles-light", tt)
-
-		// Real continuous pointer drag across the quick tactile slider (no ReduceMotion!)
+		tt.Frame()
 		slInfo, ok := tt.AccessByRole(ui.RoleSlider, "思考等级")
 		if !ok || slInfo.Bounds.W < 100 {
-			t.Fatalf("expected quick tactile slider role, got ok=%v bounds=%+v", ok, slInfo.Bounds)
+			t.Fatalf("expected integrated Flow Capsule slider role, got ok=%v bounds=%+v", ok, slInfo.Bounds)
 		}
 		cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
-		// Press near middle and smoothly drag continuously toward Ultra
+		// Press near middle and drag smoothly to Ultra (94%)
 		tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.60, cy)
-		tt.Move(slInfo.Bounds.X+slInfo.Bounds.W*0.72, cy)
-		tt.Advance(16 * time.Millisecond)
-		st := s.effortSliders["new-unified-model-quick-tactile"]
-		if st == nil || st.rawVal == float64(int(st.rawVal)) {
-			t.Fatalf("expected continuous fractional rawVal while dragging (not rigid step snap), got st=%+v", st)
-		}
-		// Drag to 94% (blazing into cosmic Ultra!)
 		tt.Move(slInfo.Bounds.X+slInfo.Bounds.W*0.94, cy)
 		tt.Advance(48 * time.Millisecond)
 		if s.newEffort != domain.EffortUltra {
 			t.Fatalf("expected live Ultra transition while dragging, got %q", s.newEffort)
 		}
 		saveSnapshot(t, dir, "28a-effort-slider-dragging-ultra-light", tt)
-		// Release and let the spring settle cleanly into the Ultra detent; subtitle slot briefly shows quota hint
+		// Release into Ultra; no descriptive quota warning text (R-24)
 		tt.Release(slInfo.Bounds.X+slInfo.Bounds.W*0.94, cy)
 		tt.Advance(420 * time.Millisecond)
-		if !tt.HasText("Ultra") || !tt.HasText("使用额度消耗更快") {
-			t.Fatal("tactile effort slider popover (ultra) did not briefly show cosmic quota warning in subtitle slot")
-		}
-		saveSnapshot(t, dir, "28-effort-slider-ultra-hint-light", tt)
-		// After ~2s, subtitle slot smoothly rolls back to displaying the active model name
-		tt.Advance(1750 * time.Millisecond)
-		for range 14 {
-			tt.Advance(24 * time.Millisecond)
-		}
-		if tt.HasText("使用额度消耗更快") || !tt.HasText("GPT-6.2-Sol") {
-			t.Fatal("Ultra subtitle slot did not return to showing GPT-6.2-Sol after transient notice")
+		if !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
+			t.Fatal("Ultra Flow Capsule should render cleanly without descriptive bloat")
 		}
 		saveSnapshot(t, dir, "28-effort-slider-ultra-light", tt)
 
-		// Click right reset button to restore default thinking level
-		if err := tt.Click("恢复默认思考等级"); err != nil {
-			t.Fatalf("click reset effort button: %v", err)
+		// Click aligned step label directly beneath slider ("中")
+		if err := tt.Click("中"); err != nil {
+			t.Fatalf("click step label 中: %v", err)
 		}
-		tt.Advance(420 * time.Millisecond)
-		if s.newEffort != domain.EffortDefault {
-			t.Fatalf("expected reset button to restore default effort, got %q", s.newEffort)
+		if s.newEffort != domain.EffortMedium {
+			t.Fatalf("expected Medium after clicking step label 中, got %q", s.newEffort)
 		}
 
-		// Click center Model › card to spring-morph seamlessly into the focused 2-pane Model Picker
-		if err := tt.Click("选择模型: GPT-6.2-Sol"); err != nil {
-			t.Fatalf("click center Model › card from quick slider: %v", err)
-		}
-		if !s.newModelPopOpen || s.newEffortPopOpen {
-			t.Fatalf("expected seamless morph to focused model picker (quick=%v full=%v)", s.newEffortPopOpen, s.newModelPopOpen)
-		}
-		// Capture mid-morph spring animation frame (~80ms into 270ms spring) and settled 2-pane frame!
-		tt.Advance(80 * time.Millisecond)
-		saveSnapshot(t, dir, "28b-morph-mid-transition-light", tt)
-		for range 16 {
-			tt.Advance(24 * time.Millisecond)
-		}
-		if !tt.HasText("GPT-6.2-Astra") || tt.HasText("思考等级") {
-			t.Fatal("settled 2-pane model picker should show model list without duplicate thinking level pane")
-		}
-		saveSnapshot(t, dir, "28c-morph-2pane-settled-light", tt)
-
-		// Click a model (GPT-6.2-Astra) -> selects it and smoothly morphs back to Effort Card!
+		// Pick another model (GPT-6.2-Astra) directly in the same popover -> updates in place!
 		if err := tt.Click("GPT-6.2-Astra"); err != nil {
-			t.Fatalf("pick GPT-6.2-Astra from morphed model list: %v", err)
+			t.Fatalf("pick GPT-6.2-Astra: %v", err)
 		}
-		if s.newModel != "gpt-6.2-astra" || !s.newEffortPopOpen || s.newModelPopOpen {
-			t.Fatalf("picking model did not morph back to Effort Card (model=%q quick=%v full=%v)", s.newModel, s.newEffortPopOpen, s.newModelPopOpen)
+		if s.newModel != "gpt-6.2-astra" || !s.newModelPopOpen {
+			t.Fatalf("picking new model did not update in place inside unified popover (model=%q open=%v)", s.newModel, s.newModelPopOpen)
 		}
-		for range 16 {
-			tt.Advance(24 * time.Millisecond)
+		// Clicking the already-selected model closes the popover cleanly!
+		if err := tt.Click("GPT-6.2-Astra"); err != nil {
+			t.Fatalf("click active GPT-6.2-Astra to close: %v", err)
 		}
-		saveSnapshot(t, dir, "28d-morph-back-to-effort-light", tt)
+		if s.newModelPopOpen {
+			t.Fatal("clicking already-selected model did not close unified popover")
+		}
 	})
 
 	t.Run("project-add-remove-light", func(t *testing.T) {
@@ -1083,7 +1008,7 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		s.snapshot.Approvals = nil
 		s.prefs.ShowChecks = false
 		s.prefs.ShowWorkspace = false
-		s.speedPopOpen = true
+		s.composerSpeedMenuOpen = true
 		tt := ui.NewTester(s.view, 1420, 900)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
@@ -1239,9 +1164,10 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		for range 8 {
 			tt.Advance(24 * time.Millisecond)
 		}
-		// Semantic tool group summary must appear without raw shell pipes or noisy green completed pills
-		if !tt.HasText("读取了 1 个文件、搜索了 2 次、运行了 2 条命令") {
-			t.Fatal("expected humanized semantic tool summary label")
+		// V1 Breathing Trace: read/search/list join ExploreGroup (`探索` + `1 个文件 · 1 次搜索 · 列目录 1`),
+		// while non-readonly git and failed python3 script stand cleanly outside with auto-expanded ErrorCard.
+		if !tt.HasText("1 个文件 · 1 次搜索 · 列目录 1") || !tt.HasText("运行脚本") {
+			t.Fatalf("expected V1 ExploreGroup summary and standalone python script step, got texts=%v", tt.Texts())
 		}
 		if tt.HasText("completed (0)") || tt.HasText("| sort") {
 			t.Fatal("tool group leaked raw shell pipes or noisy completed (0) badges")
@@ -1273,17 +1199,17 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 			tt.Advance(24 * time.Millisecond)
 		}
 
-		// Expand the tool group & first command row to inspect Synara vertical rail + Lobe code.Snippet
-		if err := tt.Click("读取了 1 个文件、搜索了 2 次、运行了 2 条命令"); err != nil {
-			t.Fatalf("expand semantic tool group: %v", err)
+		// Expand the V1 ExploreGroup & first command row to inspect indented steps + unified inspector
+		if err := tt.Click("1 个文件 · 1 次搜索 · 列目录 1"); err != nil {
+			t.Fatalf("expand V1 ExploreGroup: %v", err)
 		}
 		for range 12 {
 			tt.Advance(24 * time.Millisecond)
 		}
-		if !tt.HasText("读取 axios.ts") || !tt.HasText("查找文件 views/iteration") || !tt.HasText("运行 python3 脚本") {
-			t.Fatal("expanded tool group did not display humanized rows")
+		if !tt.HasText("axios.ts") || !tt.HasText("views/iteration") || !tt.HasText("运行脚本") {
+			t.Fatal("expanded ExploreGroup did not display humanized rows")
 		}
-		if err := tt.Click("读取 axios.ts"); err != nil {
+		if err := tt.Click("axios.ts"); err != nil {
 			t.Fatalf("expand axios.ts tool details: %v", err)
 		}
 		for range 12 {
@@ -1435,7 +1361,7 @@ func TestUIInteractions(t *testing.T) {
 		t.Fatal("Escape did not close Settings workspace")
 	}
 
-	// Interactive Model selector -> auto-morphs to Effort Card -> drag slider to Ultra
+	// Interactive Unified Model Studio Popover -> select model -> drag integrated slider to Ultra
 	s.modelPopOpen = true
 	tt.Frame()
 	if err := tt.Click("GPT-6.2-Astra"); err != nil {
@@ -1444,12 +1370,12 @@ func TestUIInteractions(t *testing.T) {
 	if cur, ok := s.current(); !ok || cur.Model != "gpt-6.2-astra" {
 		t.Fatalf("model did not update to gpt-6.2-astra: %+v", cur)
 	}
-	if !s.effortPopOpen || s.modelPopOpen {
-		t.Fatalf("selecting model did not auto-morph to Effort Card (quick=%v full=%v)", s.effortPopOpen, s.modelPopOpen)
+	if !s.modelPopOpen {
+		t.Fatalf("selecting different model should keep unified popover open for parameter tuning")
 	}
 	slInfo, ok := tt.AccessByRole(ui.RoleSlider, "思考等级")
 	if !ok {
-		t.Fatal("expected tactile thinking slider in Effort Card after selecting model")
+		t.Fatal("expected integrated tactile thinking slider inside unified popover")
 	}
 	cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
 	tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
@@ -1458,33 +1384,33 @@ func TestUIInteractions(t *testing.T) {
 	if cur, ok := s.current(); !ok || cur.Effort != domain.EffortUltra {
 		t.Fatalf("effort did not update to ultra: %+v", cur)
 	}
-	if !tt.HasText("使用额度消耗更快") {
-		t.Fatal("entering Ultra did not briefly display quota warning in subtitle slot")
+	if tt.HasText("使用额度消耗更快") {
+		t.Fatal("v10/v11-light thinking deck must not show descriptive quota warning text (R-24)")
 	}
-	s.effortPopOpen = false
+	s.modelPopOpen = false
 	tt.Frame()
 
-	// Fused pill opens Codex floating tactile effort slider card: real click to open + reset to default
+	// Fused pill reopens v10/v11-light Model Picker cleanly + clicking step label restores effort
 	if err := tt.Click("GPT-6.2-Astra Ultra"); err != nil {
 		t.Fatalf("click fused model+effort pill: %v", err)
 	}
-	if !s.effortPopOpen || !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
-		t.Fatalf("fused tactile effort slider popover did not reopen cleanly showing model name (open=%v)", s.effortPopOpen)
+	if !s.modelPopOpen || !tt.HasText("Ultra") {
+		t.Fatalf("unified model studio popover did not reopen cleanly (open=%v)", s.modelPopOpen)
 	}
-	if err := tt.Click("恢复默认思考等级"); err != nil {
-		t.Fatalf("click reset thinking level button: %v", err)
+	if err := tt.Click("高"); err != nil {
+		t.Fatalf("click effort step label 高: %v", err)
 	}
-	if cur, ok := s.current(); !ok || cur.Effort != domain.EffortDefault {
-		t.Fatalf("reset thinking level did not restore default, got %q", cur.Effort)
+	if cur, ok := s.current(); !ok || cur.Effort != domain.EffortHigh {
+		t.Fatalf("clicking step label 高 did not update effort, got %q", cur.Effort)
 	}
-	s.effortPopOpen = false
+	s.modelPopOpen = false
 
 	// Mid-session agent switching inside existing Codex thread: open picker, switch rail to Claude Code, select Claude Opus 5.5
 	s.modelPopOpen = true
 	s.modelProviderTab = ""
 	tt.Frame()
 	if err := tt.Click("Claude Code"); err != nil {
-		t.Fatalf("click Claude Code provider rail in existing session picker: %v", err)
+		t.Fatalf("click Claude Code rail button in existing session picker: %v", err)
 	}
 	if err := tt.Click("Claude Opus 5.5"); err != nil {
 		t.Fatalf("select Claude Opus 5.5 mid-session: %v", err)
@@ -1500,35 +1426,33 @@ func TestUIInteractions(t *testing.T) {
 	tt.Frame()
 	tt.Frame()
 
-	// GPT-6.2-Astra does NOT support Ultrafast; switch back to GPT-6.2-Sol to test Ultrafast -> Standard
-	s.speedPopOpen = true
+	// GPT-6.2-Astra does NOT support Ultrafast; switch back to GPT-6.2-Sol then use standalone toolbar Speed button (R-38)
+	s.composerSpeedMenuOpen = true
 	tt.Frame()
 	if tt.HasText("超快") {
 		t.Fatal("GPT-6.2-Astra should not offer Ultrafast speed tier")
 	}
-	if err := tt.Click("选择模型: GPT-6.2-Astra"); err != nil {
-		t.Fatalf("open model list from Effort Card: %v", err)
-	}
-	if err := tt.Click("GPT-6.2-Sol"); err != nil {
-		t.Fatalf("switch back to GPT-6.2-Sol: %v", err)
-	}
-	if err := tt.Click("响应速度"); err != nil {
-		t.Fatalf("open speed menu on GPT-6.2-Sol: %v", err)
-	}
+	s.composerSpeedMenuOpen = false
+	mSol := "gpt-6.2-sol"
+	s.updateThreadConfig(s.selected, &rtBack, &mSol, nil, nil, nil)
+	s.composerSpeedMenuOpen = true
+	tt.Frame()
 	if err := tt.Click("超快"); err != nil {
-		t.Fatalf("select Ultrafast from speed popover: %v", err)
+		t.Fatalf("select Ultrafast from standalone toolbar speed popover: %v", err)
 	}
 	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierUltrafast {
 		t.Fatalf("speed tier did not update to ultrafast: %+v", cur)
 	}
-	s.speedPopOpen = true
+	s.composerSpeedMenuOpen = true
 	tt.Frame()
 	if err := tt.Click("标准"); err != nil {
-		t.Fatalf("select Standard from speed popover: %v", err)
+		t.Fatalf("select Standard from standalone toolbar speed popover: %v", err)
 	}
 	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierStandard {
 		t.Fatalf("speed tier did not update to explicit standard: %+v", cur)
 	}
+	s.composerSpeedMenuOpen = false
+	s.modelPopOpen = false
 	tt.Frame()
 
 	// Usage metrics parsing backwards compatibility (legacy integer vs structured JSON)
@@ -1729,7 +1653,6 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = false
-	s.prefs.HideOverview = true
 	s.snapshot.Approvals = nil
 	now := time.Now().UTC()
 	s.snapshot.Runs = []domain.Run{{
@@ -1760,8 +1683,8 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 	if !tt.HasText("所有检查均已通过。") {
 		t.Fatal("expected final assistant reply visible below work divider")
 	}
-	if tt.HasText("检查回归测试") || tt.HasText("读取了 1 个文件") {
-		t.Fatal("expected intermediate reasoning and tool group collapsed inside '已工作 56 秒' by default")
+	if tt.HasText("检查回归测试") || tt.HasText("README.md") {
+		t.Fatal("expected intermediate reasoning and tool step collapsed inside '已工作 56 秒' by default")
 	}
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "work-divider-collapsed", tt)
@@ -1771,11 +1694,104 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 	if err := tt.Click("已工作 56 秒"); err != nil {
 		t.Fatalf("click '已工作 56 秒' disclosure: %v", err)
 	}
-	if !tt.HasText("检查回归测试") || !tt.HasText("读取了 1 个文件") || !tt.HasText("我先看一下文档。") {
-		t.Fatal("expanding '已工作 56 秒' did not reveal folded reasoning, tool group, and preamble")
+	if !tt.HasText("检查回归测试") || !tt.HasText("README.md") || !tt.HasText("我先看一下文档。") {
+		t.Fatal("expanding '已工作 56 秒' did not reveal folded reasoning, tool step, and preamble")
 	}
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "work-divider-expanded", tt)
+	}
+}
+
+func TestComposerMessageLaunch(t *testing.T) {
+	const message = "检查消息发送时的动效。"
+	for _, tc := range []struct {
+		name   string
+		reduce bool
+	}{
+		{"click", false},
+		{"keyboard-reduced-motion", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Appearance = "light"
+			s.prefs.ShowChecks, s.prefs.ShowWorkspace = false, false
+			s.snapshot.Approvals = nil
+			v := s.session(s.selected)
+			v.draft = message
+			tt := ui.NewTester(s.view, 1160, 640)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.reduce, TextScale: 1})
+			tt.Frame()
+			if !tc.reduce {
+				saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-resting-spacing", tt)
+			}
+			if tc.reduce {
+				if err := tt.Click(s.tr("Message")); err != nil {
+					t.Fatal(err)
+				}
+				tt.Key(ui.Cmd, ui.KeyEnter)
+			} else if err := tt.Click(s.tr("Send")); err != nil {
+				t.Fatal(err)
+			}
+			tt.Advance(24 * time.Millisecond)
+			launch := v.sentMessage
+			inFlight, ok := tt.Find(message)
+			if v.draft != "" || launch.runID == "" || launch.startedAt.IsZero() || !ok {
+				t.Fatalf("expected the sent message to leave the composer and animate: %+v", launch)
+			}
+			if !tc.reduce {
+				saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-in-flight", tt)
+			}
+
+			tt.Advance(110 * time.Millisecond)
+			if v.sentMessage.acceptedAt.IsZero() != tc.reduce {
+				t.Fatal("reduced motion should settle after the fade, while the launch is still moving")
+			}
+			tt.Advance(messageLaunchDuration)
+			settled, ok := tt.Find(message)
+			if !ok || !v.sentMessage.acceptedAt.IsZero() {
+				t.Fatalf("expected the sent message to settle in the queue: %+v", v.sentMessage)
+			}
+			composer, ok := tt.Find(s.tr("Message"))
+			if !ok || composer.Y-settled.Y-settled.H < 140 {
+				t.Fatalf("expected a higher landing above the composer: message y=%v h=%v, composer y=%v", settled.Y, settled.H, composer.Y)
+			}
+			if tc.reduce {
+				if inFlight.Y != settled.Y {
+					t.Fatalf("reduced motion moved the message from y=%v to y=%v", inFlight.Y, settled.Y)
+				}
+				return
+			}
+			if inFlight.Y <= settled.Y+48 {
+				t.Fatalf("message did not travel upward from y=%v to y=%v", inFlight.Y, settled.Y)
+			}
+			saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-settled", tt)
+
+			// Dispatching an already sent item must not replay the composer animation.
+			run := s.snapshot.Runs[0]
+			run.State = domain.Completed
+			s.snapshot.Runs[0] = run
+			v.history = append(v.history, domain.Entry{
+				Seq: 6, ID: run.ID + "/input", RunID: run.ID,
+				Kind: "input", Title: "User", Text: run.Input,
+			})
+			tt.Frame()
+			persisted, ok := tt.Find(message)
+			if !v.sentMessage.acceptedAt.IsZero() || !ok {
+				t.Fatal("dispatch must leave the message settled in the timeline")
+			}
+			if composer.Y-persisted.Y-persisted.H < 140 {
+				t.Fatalf("dispatch lost the higher landing: y=%v, queued y=%v", persisted.Y, settled.Y)
+			}
+			saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-dispatched", tt)
+
+			// Opening the drawer reduces the height available for the landing.
+			s.prefs.ShowChecks = true
+			tt.Frame()
+			tt.Frame()
+			if v.sentMessage.lift != 0 || !tt.HasText(message) {
+				t.Fatalf("expected the sent message to stay visible in the shorter pane, lift=%v", v.sentMessage.lift)
+			}
+		})
 	}
 }
 
@@ -1786,7 +1802,6 @@ func TestFloatingFrostedComposerPassThrough(t *testing.T) {
 			s.prefs.Appearance = appearance
 			s.prefs.ShowChecks = false
 			s.prefs.ShowWorkspace = false
-			s.prefs.HideOverview = true
 			s.snapshot.Approvals = nil
 			now := time.Now().UTC()
 			s.snapshot.Runs = []domain.Run{
@@ -1823,7 +1838,6 @@ func TestToolCardMultiLineAndLightbulbIcon(t *testing.T) {
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = false
-	s.prefs.HideOverview = true
 	s.snapshot.Approvals = nil
 	now := time.Now().UTC()
 	s.snapshot.Runs = []domain.Run{{
@@ -1881,6 +1895,9 @@ func TestToolCardMultiLineAndLightbulbIcon(t *testing.T) {
 	if !tt.HasText("等 4 条命令") {
 		t.Fatal("expected compound 4-line shell script to indicate multi-command count")
 	}
+	if !tt.HasText("退出码 1") {
+		t.Fatal("expanded failed tool row should show exit code 1")
+	}
 	if !tt.HasText("核查 .env.local 与登录路由注册情况") {
 		t.Fatal("expected cleaned reasoning heading")
 	}
@@ -1889,12 +1906,63 @@ func TestToolCardMultiLineAndLightbulbIcon(t *testing.T) {
 	}
 }
 
+func TestTimelineVirtualizesExpandedTools(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	s.snapshot.Approvals = nil
+	finished := time.Now()
+	const runID = "scroll-tools"
+	s.snapshot.Runs = []domain.Run{
+		{ID: runID, ThreadID: s.selected, Kind: "agent", State: domain.Completed, StartedAt: finished.Add(-12 * time.Second), FinishedAt: finished},
+	}
+	v := s.session(s.selected)
+	v.history = []domain.Entry{{Seq: 1, ID: "scroll-input", RunID: runID, Kind: "input", Text: "检查日志"}}
+	for i := range 120 {
+		v.history = append(v.history, domain.Entry{
+			Seq: int64(i + 2), ID: fmt.Sprintf("scroll-file-%03d", i), RunID: runID,
+			Kind: "tool", Title: "Read", Status: "completed", Text: fmt.Sprintf(`{"path":"log-%03d.txt"}`, i),
+		})
+	}
+	v.history = append(v.history, domain.Entry{Seq: 122, ID: "scroll-reply", RunID: runID, Kind: "assistant", Text: "日志已检查。"})
+
+	tt := ui.NewTester(s.view, 1000, 720)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if err := tt.Click("已工作 12 秒"); err != nil {
+		t.Fatal(err)
+	}
+	const group = "120 个文件"
+	if err := tt.Click(group); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("log-000.txt") || tt.HasText("log-119.txt") {
+		t.Fatal("the expanded ExploreGroup should build the nearby tools only")
+	}
+
+	before := v.timelineScroll.Y
+	tt.Scroll(640, 360, 0, 5000)
+	if !tt.HasText("log-119.txt") || tt.HasText("log-000.txt") {
+		t.Fatal("scrolling should realize the later tools and release the earlier ones")
+	}
+	if v.timelineScroll.Y <= before || v.scrollUntil.IsZero() {
+		t.Fatal("the floating composer should track timeline scrolling")
+	}
+	lastTool := v.history[len(v.history)-2]
+	lastTool.Text = `{"path":"updated-log.txt"}`
+	v.merge([]domain.Entry{lastTool}, false)
+	tt.Frame()
+	if !tt.HasText("updated-log.txt") || tt.HasText("log-119.txt") {
+		t.Fatal("the visible tool row should update when history changes")
+	}
+}
+
 func TestLiveStatusInlineUnderWorkDivider(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = false
-	s.prefs.HideOverview = true
 	s.snapshot.Approvals = nil
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == s.selected {
@@ -1918,14 +1986,24 @@ func TestLiveStatusInlineUnderWorkDivider(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	hdr, okHdr := tt.Access("正在工作 17 秒")
-	status, okStatus := tt.Access("AGY · 执行中…")
-	if !okHdr || !okStatus {
-		t.Fatalf("expected inline working header and AGY status row (hdr=%v status=%v)", okHdr, okStatus)
+	// V1 Breathing Trace: quiet agent identity header + sole bottom NowLine (status + 17s timer + Esc 中断);
+	// no duplicate "正在工作 …" divider above it.
+	timer, okTimer := tt.Access("17s")
+	status, okStatus := tt.Access("思考中")
+	_, okStop := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okTimer || !okStatus || !okStop {
+		t.Fatalf("expected V1 NowLine with status, timer, and Esc 中断 (timer=%v status=%v stop=%v)", okTimer, okStatus, okStop)
 	}
-	// Live status MUST sit directly below the "正在工作 17 秒" divider, NOT down above the composer!
-	if deltaY := status.Bounds.Y - (hdr.Bounds.Y + hdr.Bounds.H); deltaY < 0 || deltaY > 44 {
-		t.Fatalf("expected AGY status directly beneath working divider, got hdr=%+v status=%+v (deltaY=%.1f)", hdr.Bounds, status.Bounds, deltaY)
+	if tt.HasText("正在工作 17 秒") {
+		t.Fatal("live turn must not render a second \"正在工作\" header above the live row")
+	}
+	if dy := (timer.Bounds.Y + timer.Bounds.H/2) - (status.Bounds.Y + status.Bounds.H/2); dy < -4 || dy > 4 || timer.Bounds.X <= status.Bounds.X {
+		t.Fatalf("expected timer on the same NowLine row right of status, got status=%+v timer=%+v", status.Bounds, timer.Bounds)
+	}
+	if in, ok := tt.Access("继续分析"); ok {
+		if dy := status.Bounds.Y - (in.Bounds.Y + in.Bounds.H); dy < 0 || dy > 140 {
+			t.Fatalf("expected V1 NowLine directly below the turn header & prompt, got prompt=%+v status=%+v", in.Bounds, status.Bounds)
+		}
 	}
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "live-status-under-divider", tt)
@@ -1937,7 +2015,6 @@ func TestInterruptedToolsStopSpinningAndCompactResultNotices(t *testing.T) {
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = false
-	s.prefs.HideOverview = true
 	s.snapshot.Approvals = nil
 
 	now := time.Now().UTC()
@@ -2049,17 +2126,17 @@ func TestInterruptedToolsStopSpinningAndCompactResultNotices(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	if !tt.HasText("读取了 3 个文件") {
-		t.Fatal("expected interrupted tool group to render settled summary '读取了 3 个文件' instead of spinning live label")
+	if !tt.HasText("3 个文件") {
+		t.Fatalf("expected interrupted ExploreGroup to render '3 个文件' (never folded), got texts=%v", tt.Texts())
 	}
-	if !tt.HasText("· 已终止") {
-		t.Fatal("expected interrupted tool group and interrupted item to show '· 已终止'")
+	if !tt.HasText("已中断") || !tt.HasText("继续") {
+		t.Fatal("expected interrupted step and V1 interrupted continuation bar ('已中断' + '继续')")
 	}
 	if tt.HasText("正在读取") {
 		t.Fatal("interrupted run must not show live '正在读取' text")
 	}
 	if !tt.HasText("已中断当前回合") || !tt.HasText("已跳过未确认回合") || !tt.HasText("已停止当前执行") {
-		t.Fatal("expected compact localized result notices")
+		t.Fatalf("expected compact localized result notices, got texts=%v", tt.Texts())
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
@@ -2075,7 +2152,6 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = false
-	s.prefs.HideOverview = true
 	s.snapshot.Approvals = nil
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == s.selected {
@@ -2127,24 +2203,26 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 	tt.Frame()
 
 	// 1. Settled turn MUST keep final assistant report visible (NOT folded away into "已工作 1 分 50 秒"),
-	// while its intermediate tools ("读取了 3 个文件、运行了 1 条命令") ARE folded.
+	// while its 4 intermediate tools ARE folded into the V1 TurnSummary receipt.
 	if !tt.HasText("核心逻辑与稳定性隐患") {
-		t.Fatal("settled turn must keep final assistant report visible below the divider")
+		t.Fatal("settled turn must keep final assistant report visible below the receipt")
 	}
-	if tt.HasText("读取了 3 个文件、运行了 1 条命令") {
-		t.Fatal("settled turn intermediate tools should be folded inside the work header by default")
+	if tt.HasText("axios.ts") && tt.HasText("router.ts") {
+		t.Fatal("settled turn intermediate tools should be folded inside the work receipt by default")
 	}
 
-	// 2. Live turn MUST place "AGY · 执行中…" directly below "正在工作 24 秒" and ABOVE the tool group!
-	liveHdr, okHdr := tt.Access("正在工作 24 秒")
-	liveStatus, okStatus := tt.Access("AGY · 执行中…")
-	liveTools, okTools := tt.Access("读取了 2 个文件、运行了 1 条命令")
-	if !okHdr || !okStatus || !okTools {
-		t.Fatalf("expected live header, live status, and live tool group (hdr=%v status=%v tools=%v)", okHdr, okStatus, okTools)
+	// 2. Live turn shows quiet AGY top header ABOVE tools and ONE bottom V1 NowLine (24s + 中断) BELOW tools.
+	liveTools, okTools := tt.Find("2 个文件")
+	liveTimer, okTimer := tt.Access("24s")
+	if !okTimer || !okTools {
+		t.Fatalf("expected live ExploreGroup ('2 个文件') and bottom V1 NowLine timer ('24s') (timer=%v tools=%v)", okTimer, okTools)
 	}
-	if !(liveHdr.Bounds.Y < liveStatus.Bounds.Y && liveStatus.Bounds.Y < liveTools.Bounds.Y) {
-		t.Fatalf("expected order hdr < status < tools, got hdr.Y=%.1f status.Y=%.1f tools.Y=%.1f",
-			liveHdr.Bounds.Y, liveStatus.Bounds.Y, liveTools.Bounds.Y)
+	if tt.HasText("正在工作 24 秒") {
+		t.Fatal("live turn must not duplicate the timer in a separate working header")
+	}
+	if !(liveTools.Y < liveTimer.Bounds.Y) {
+		t.Fatalf("expected bottom V1 NowLine below live tools, got tools.Y=%.1f timer.Y=%.1f",
+			liveTools.Y, liveTimer.Bounds.Y)
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
@@ -2154,6 +2232,10 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 
 func TestFileLinkAndToolFileIcons(t *testing.T) {
 	// 1. Unit checks for parseFileLinkDest
+	windowsFileURIPath := "/C:/work/Build report.txt"
+	if runtime.GOOS == "windows" {
+		windowsFileURIPath = windowsFileURIPath[1:]
+	}
 	for _, tc := range []struct {
 		dest     string
 		wantOK   bool
@@ -2161,6 +2243,8 @@ func TestFileLinkAndToolFileIcons(t *testing.T) {
 		wantLine int
 	}{
 		{"file:///Users/dev/Akivili/internal/store/timeline_test.go#L68-L115", true, "/Users/dev/Akivili/internal/store/timeline_test.go", 68},
+		{"file:///C:/work/Build%20report.txt#L12", true, windowsFileURIPath, 12},
+		{"src/invalid%00name.txt", false, "", 0},
 		{"/Users/dev/repo/src/axios.ts:42:10", true, "/Users/dev/repo/src/axios.ts", 42},
 		{"src/views/WorkflowNode.vue", true, "src/views/WorkflowNode.vue", 0},
 		{".env.local", true, ".env.local", 0},
@@ -2201,7 +2285,6 @@ func TestFileLinkAndToolFileIcons(t *testing.T) {
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = true
-	s.prefs.HideOverview = true
 	s.snapshot.Approvals = nil
 	s.page = 0
 	pv := s.panel(s.selected)
@@ -2275,6 +2358,49 @@ func TestFileLinkAndToolFileIcons(t *testing.T) {
 	}
 }
 
+func TestFileLinkDefaultAppMenu(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.snapshot.Threads[0].Worktree = t.TempDir()
+	external := filepath.ToSlash(filepath.Join(t.TempDir(), "other document.pdf"))
+	v := s.session(s.selected)
+	v.history = []domain.Entry{{
+		ID: "assistant/file-menu", Kind: "assistant", Title: "Codex",
+		Text: "本地 [报告](docs/Build%20report.txt:42)\n\n图片 [预览](images/preview.png)\n\n" +
+			"附件 [外部文档](<" + external + ">)\n\n网页 [网站](https://example.invalid)",
+	}}
+	tt := ui.NewTester(s.view, 1100, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	for _, tc := range []struct {
+		link string
+		want []string
+	}{
+		{"\uFFFC\u2060报告", []string{"打开文件", "用默认程序打开", "复制路径"}},
+		{"\uFFFC\u2060预览", []string{"预览图片", "用默认程序打开", "复制路径"}},
+		{"\uFFFC\u2060外部文档", []string{"用默认程序打开", "复制路径"}},
+	} {
+		if err := tt.RightClick(tc.link); err != nil {
+			t.Fatal(err)
+		}
+		items := tt.Menu()
+		if len(items) < len(tc.want) || !slices.Equal(items[:len(tc.want)], tc.want) {
+			t.Fatalf("menu for %q = %v, want prefix %v", tc.link, items, tc.want)
+		}
+		tt.CloseMenu()
+	}
+	if err := tt.RightClick("网站"); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(tt.Menu(), "用默认程序打开") {
+		t.Fatal("the default file app action was shown for a web link")
+	}
+}
+
 func makeSamplePNG(w, h int, c1, c2 color.RGBA) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
@@ -2301,13 +2427,87 @@ func makeSamplePNG(w, h int, c1, c2 color.RGBA) []byte {
 	return buf.Bytes()
 }
 
+func TestComposerFileAttachments(t *testing.T) {
+	s := demoDesktop()
+	s.settingsDataDir = t.TempDir()
+	s.snapshot.Approvals = nil
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks, s.prefs.ShowWorkspace = false, false
+	dir := t.TempDir()
+	report := filepath.Join(dir, "项目说明.md")
+	sheet := filepath.Join(dir, "tasks.csv")
+	body := []byte("# 项目说明\n")
+	if err := os.WriteFile(report, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sheet, []byte("task,status\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tt := ui.NewTester(s.view, 1160, 720)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if !tt.HasText("添加附件") {
+		t.Fatal("expected a general attachment button")
+	}
+	if err := tt.Click(s.tr("Message")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := transfer.FileData(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt.SetClipboardData(data)
+	tt.Key(ui.Cmd, ui.KeyV)
+	tt.Frame()
+
+	composer, ok := tt.Find(s.tr("Message"))
+	if !ok || !tt.DropFiles(composer.X+8, composer.Y+8, sheet) {
+		t.Fatal("expected the composer to accept a dropped CSV")
+	}
+	v := s.session(s.selected)
+	if len(v.attachments) != 2 || v.draft != "" {
+		t.Fatalf("expected pasted and dropped files to stage without adding text: %+v", v.attachments)
+	}
+	for i, path := range []string{report, sheet} {
+		att := v.attachments[i]
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(att.Path)
+		if err != nil || !bytes.Equal(raw, want) || att.Path == path ||
+			att.Name != filepath.Base(path) || filepath.Ext(att.Path) != filepath.Ext(path) || att.ImageMIME() != "" {
+			t.Fatalf("expected an unchanged local copy of %q: %+v (%v)", path, att, err)
+		}
+		if !tt.HasText(att.Name) {
+			t.Fatalf("expected a card with the attachment filename %q", att.Name)
+		}
+	}
+	saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-file-attachments", tt)
+
+	if err := tt.Click(s.tr("Send")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(messageFadeDuration)
+	runs := s.queuedAgentRuns(s.selected)
+	if len(runs) != 1 || len(runs[0].Attachments) != 2 || len(v.attachments) != 0 || !tt.HasText(filepath.Base(report)) {
+		t.Fatal("expected an attachment-only message with both file cards in the queue")
+	}
+
+	s.openNew()
+	tt.Frame()
+	if !tt.HasText("添加附件") {
+		t.Fatal("expected the new session to offer the same attachment button")
+	}
+}
+
 func TestImagePasteAndRedesignedWorkspaceSidebar(t *testing.T) {
 	s := demoDesktop()
 	s.settingsDataDir = t.TempDir()
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = true
-	s.prefs.HideOverview = true
 	s.snapshot.Approvals = nil
 	s.page = 0
 
@@ -2442,7 +2642,6 @@ func TestSubagentDisplayCards(t *testing.T) {
 	s.prefs.Appearance = "light"
 	s.prefs.ShowChecks = false
 	s.prefs.ShowWorkspace = false
-	s.prefs.HideOverview = true
 	s.prefs.SidebarHidden = true
 	s.snapshot.Approvals = nil
 
@@ -2544,14 +2743,14 @@ func TestSubagentDisplayCards(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	if !tt.HasText("2 个子代理") {
-		t.Fatal("expected settled turn header to show '2 个子代理' badge")
+	if !tt.HasText("2 个子智能体") {
+		t.Fatal("expected settled turn header to show '2 个子智能体' badge")
 	}
-	if !tt.HasText("深度扫描拦截器与会话状态") || !tt.HasText("Explore") || !tt.HasText("worktree") {
-		t.Fatal("expected live Claude subagent card title and chips")
+	if !tt.HasText("3 个子智能体") || !tt.HasText("深度扫描拦截器与会话状态") || !tt.HasText("Explore") {
+		t.Fatal("expected live V1 compact SubagentGroup header, Claude subagent title, and Explore role")
 	}
 	if !tt.HasText("端到端回归测试执行") {
-		t.Fatal("expected failed AGY subagent card title")
+		t.Fatal("expected failed AGY subagent row title")
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
@@ -2580,5 +2779,858 @@ func TestSubagentDisplayCards(t *testing.T) {
 		s.prefs.Appearance = "dark"
 		tt.Frame()
 		saveSnapshot(t, dir, "subagents-settled-dark", tt)
+	}
+}
+
+func TestCodexSubAgentMojibakeRepairAndNoOverviewCard(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	s.prefs.SidebarHidden = false
+	s.snapshot.Approvals = nil
+
+	thr := s.snapshot.Threads[0]
+	now := time.Now()
+	s.snapshot.Runs = []domain.Run{
+		{
+			ID:        "run-codex-sub",
+			ThreadID:  thr.ID,
+			Kind:      "agent",
+			State:     domain.Running,
+			CreatedAt: now.Add(-15 * time.Second),
+			StartedAt: now.Add(-15 * time.Second),
+		},
+	}
+
+	v := s.session(thr.ID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "c1/in", RunID: "run-codex-sub", Kind: "input", Title: "User", Text: "读取 README 并启动个 subagent 输出个你好"},
+		{
+			Seq: 2, ID: "c1/ps-mojibake", RunID: "run-codex-sub", Kind: "tool",
+			Title:  `Shell · "C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -Command 'Get-Content -Raw -LiteralPath README.md'`,
+			Status: "completed (0)",
+			Text:   "# akivli\r\n\r\n鐢?Go 鍜?MyGo 鏋勫缓鐨勬湰鍦板\ue63f Agent 寮€鍙戝伐浣滃彴銆?\r\n\r\n## 鍚\ue21a姩\r\n",
+		},
+		{
+			Seq: 3, ID: "c1/codex-sub", RunID: "run-codex-sub", Kind: "tool",
+			Title:  "collab:subAgent",
+			Status: "completed",
+			Text:   `{"provider":"codex","tool":"subAgent","kind":"completed","agentThreadId":"01a1f8d6-9abc-76a2-81dd-057e10a315a8","agentPath":"/root/greet","role":"greet","nickname":"Sartre","model":"gpt-6.2-sol","reasoningEffort":"max","output":"你好"}`,
+		},
+		{Seq: 4, ID: "c1/asst", RunID: "run-codex-sub", Kind: "assistant", Title: "Codex", Status: "completed", Text: "子代理回复「你好」。"},
+	}
+
+	info := s.parseSubagentEntry(v.history[2])
+	if info.Action != subActionSpawn || info.Role != "greet" || info.AgentType != "Sartre" || info.Model != "gpt-6.2-sol" || info.Effort != "max" || info.Output != "你好" || info.AgentID != "01a1f8d6-9abc-76a2-81dd-057e10a315a8" {
+		t.Fatalf("unexpected parsed Codex subAgentActivity info: %+v", info)
+	}
+
+	// Expand both the shell command group/row and the Codex subagent card.
+	v.expanded["c1/ps-mojibake/group"] = true
+	v.expanded["c1/ps-mojibake"] = true
+	v.expanded["sub:c1/codex-sub"] = true
+
+	// Render at wide desktop resolution (1280x900) where the removed floating overview card used to appear.
+	tt := ui.NewTester(s.view, 1280, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// 1. Floating overview card must be completely absent.
+	if tt.HasText("浏览工作区文件") || tt.HasText("刷新变更") || tt.HasText("Browse workspace files") {
+		t.Fatal("floating workspace overview card should be removed")
+	}
+
+	// 2. Codex subagent card must be rendered with role, nickname chip, model, and reply.
+	if !tt.HasText("greet") || !tt.HasText("Sartre") || !tt.HasText("GPT-6.2-Sol") || !tt.HasText("你好") {
+		t.Fatal("expected Codex subAgentActivity card to render role, nickname, model, and output")
+	}
+
+	// 3. On Windows, PowerShell CP936 mojibake output should be cleanly repaired in display.
+	if runtime.GOOS == "windows" {
+		if !tt.HasText("构建的本地多 Agent 开发工作台") || !tt.HasText("启动") {
+			t.Fatal("expected Windows PowerShell CP936 mojibake in tool output to be repaired for display")
+		}
+	}
+
+	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "codex-subagent-mojibake-no-overview", tt)
+	}
+}
+
+func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
+	// 1. Multi-file Codex `File changes` diff stats
+	twoFileDiff := strings.Join([]string{
+		`C:\repo\internal\ui\chat.go`,
+		`@@ -10,3 +10,6 @@`,
+		` func render() {`,
+		`-	oldLine()`,
+		`+	newLine1()`,
+		`+	newLine2()`,
+		`+	newLine3()`,
+		`+	newLine4()`,
+		` }`,
+		``,
+		`C:\repo\internal\ui\ui_test.go`,
+		`@@ -20,2 +20,4 @@`,
+		`-	t.Fatal("old")`,
+		`+	t.Log("ok")`,
+		`+	t.Log("pass")`,
+		`+	t.Log("done")`,
+	}, "\n")
+
+	files, added, removed := parseUnifiedDiffEditStats(twoFileDiff)
+	if len(files) != 2 || added != 7 || removed != 2 {
+		t.Fatalf("expected 2 files +7 -2, got files=%+v +%d -%d", files, added, removed)
+	}
+	if files[0].Added != 4 || files[0].Removed != 1 || files[1].Added != 3 || files[1].Removed != 1 {
+		t.Fatalf("unexpected per-file counts: %+v", files)
+	}
+
+	// 2. Claude Edit JSON with surrounding context lines should compute minimal changed lines (+2 -1, not +4 -3)
+	claudeEdit := `{"file_path":"internal/ui/layout.go","old_string":"line1\noldMid\nline3\n","new_string":"line1\nnewMidA\nnewMidB\nline3\n"}`
+	cFiles, cAdd, cDel, _ := extractJSONEditStats(claudeEdit)
+	if len(cFiles) != 1 || cAdd != 2 || cDel != 1 {
+		t.Fatalf("expected minimal Claude Edit stats +2 -1, got files=%+v +%d -%d", cFiles, cAdd, cDel)
+	}
+
+	// 3. Claude Write & AGY MultiReplace JSON stats
+	writeJSON := `{"file_path":"internal/ui/new.go","content":"package ui\n\nfunc hi() {}\n"}`
+	_, wAdd, wDel, _ := extractJSONEditStats(writeJSON)
+	if wAdd != 3 || wDel != 0 {
+		t.Fatalf("expected Write stats +3 -0, got +%d -%d", wAdd, wDel)
+	}
+	agyMulti := `{"TargetFile":"internal/ui/app.go","ReplacementChunks":[{"TargetContent":"a\nb","ReplacementContent":"a\nb2\nb3"},{"TargetContent":"x","ReplacementContent":"y"}]}`
+	_, mAdd, mDel, _ := extractJSONEditStats(agyMulti)
+	if mAdd != 3 || mDel != 2 {
+		t.Fatalf("expected AGY multi-replace stats +3 -2, got +%d -%d", mAdd, mDel)
+	}
+
+	// 4. Group summary must count ALL edited files (2, not 1!) and sum total +added/-removed
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	s.prefs.SidebarHidden = false
+	s.snapshot.Approvals = nil
+
+	thr := s.snapshot.Threads[0]
+	now := time.Now()
+	s.snapshot.Runs = []domain.Run{
+		{ID: "run-edit-done", ThreadID: thr.ID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-40 * time.Second), StartedAt: now.Add(-40 * time.Second), FinishedAt: now.Add(-15 * time.Second)},
+		{ID: "run-edit-live", ThreadID: thr.ID, Kind: "agent", State: domain.Running, CreatedAt: now.Add(-8 * time.Second), StartedAt: now.Add(-8 * time.Second)},
+	}
+
+	editEntry := domain.Entry{
+		Seq: 2, ID: "e1/fc", RunID: "run-edit-done", Kind: "tool", Title: "File changes", Status: "completed", Text: twoFileDiff,
+	}
+	cmdEntry := domain.Entry{
+		Seq: 3, ID: "e1/cmd", RunID: "run-edit-done", Kind: "tool", Title: "Shell · go test ./...", Status: "completed (0)", Text: "ok",
+	}
+	lbl, _, gAdd, gDel, _ := s.summarizeToolGroup([]parsedTool{s.classifyToolEntry(editEntry), s.classifyToolEntry(cmdEntry)})
+	if !strings.Contains(lbl, "编辑了 2 个文件") || gAdd != 7 || gDel != 2 {
+		t.Fatalf("expected group summary with 2 edited files and +7 -2, got label=%q +%d -%d", lbl, gAdd, gDel)
+	}
+
+	// 5. Rolling animation test: verify live streaming edit counts tick upward through intermediate numbers!
+	liveChunk1 := "internal/ui/tool_activity.go\n@@ -1,2 +1,12 @@\n-old1\n-old2\n" + strings.Repeat("+added line\n", 12)
+	liveChunk2 := liveChunk1 + strings.Repeat("+more line\n", 18) + "-old3\n-old4\n"
+
+	v := s.session(thr.ID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "e1/in", RunID: "run-edit-done", Kind: "input", Title: "User", Text: "修复编辑文件行数展示与动画"},
+		editEntry,
+		cmdEntry,
+		{Seq: 4, ID: "e1/asst", RunID: "run-edit-done", Kind: "assistant", Title: "Codex", Status: "completed", Text: "已完成基础文件变更。"},
+		{Seq: 5, ID: "e2/in", RunID: "run-edit-live", Kind: "input", Title: "User", Text: "继续补齐流式跳动动画"},
+		{Seq: 6, ID: "e2/live-fc", RunID: "run-edit-live", Kind: "tool", Title: "File changes", Status: "inProgress", Text: liveChunk1},
+	}
+	v.expanded["work-hdr/run-edit-done"] = true
+	v.expanded["e1/fc/group"] = true
+	v.expanded["e1/fc"] = true
+	v.expanded["e2/live-fc/group"] = true
+
+	tt := ui.NewTester(s.view, 1180, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+
+	// Advance partway through the 340ms count-up animation from 0 -> 12
+	tt.Advance(90 * time.Millisecond)
+	midTexts := tt.Texts()
+	sawRollingIntermediate := false
+	for _, txt := range midTexts {
+		if strings.HasPrefix(txt, "+") && len(txt) > 1 {
+			var n int
+			if _, err := fmt.Sscanf(txt, "+%d", &n); err == nil && n > 0 && n < 12 {
+				sawRollingIntermediate = true
+				break
+			}
+		}
+	}
+	if !sawRollingIntermediate {
+		t.Fatalf("expected live edit counter to roll through an intermediate value (0 < n < 12) at 90ms, texts=%v", midTexts)
+	}
+
+	// Stream a second patch chunk (+30 -4) while still running, then advance to settle
+	v.history[5].Text = liveChunk2
+	tt.Advance(90 * time.Millisecond)
+	tt.Advance(500 * time.Millisecond)
+
+	if !tt.HasText("2 个文件") || !tt.HasText("tool_activity.go") || !tt.HasText("chat.go") {
+		t.Fatal("expected settled V1 edit step to report 2 edited files with file chips")
+	}
+	if !tt.HasText("+7") || !tt.HasText("-2") || !tt.HasText("+4") || !tt.HasText("+3") {
+		t.Fatal("expected settled row and per-file +N -M diff counts")
+	}
+	if !tt.HasText("+30") || !tt.HasText("-4") {
+		t.Fatal("expected live streaming edit counter to settle on updated +30 -4")
+	}
+
+	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "edit-diff-stats-light", tt)
+	}
+
+	// 6. Switching Light -> Dark must snap selected sidebar card background immediately (no white-on-light flash)
+	s.prefs.Appearance = "dark"
+	tt.Frame()
+	if rect, ok := tt.Find("重绘 T3 Code 风格工作台 UI"); ok {
+		img := tt.Image()
+		px := img.RGBAAt(int(rect.X), int(rect.Y)-10)
+		if px.R > 80 || px.G > 80 || px.B > 90 {
+			t.Fatalf("selected sidebar card flashed bright background on Light->Dark switch: rgba=%+v", px)
+		}
+	}
+	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "edit-diff-stats-dark", tt)
+	}
+}
+
+func TestRuntimeEventsPlansAndInteractiveUserInputUI(t *testing.T) {
+	// Verify partial streaming JSON extraction (Claude input_json_delta before closing '}')
+	partialEdit := `{"file_path":"internal/ui/chat.go","old_string":"line1\nold\n","new_string":"line1\nnewA\nnewB\nnewC`
+	pFiles, pAdd, pDel, _ := extractJSONEditStats(partialEdit)
+	if len(pFiles) != 1 || shortBasePath(pFiles[0].Path) != "chat.go" || pAdd != 3 || pDel != 1 {
+		t.Fatalf("expected partial streaming JSON edit stats for chat.go (+3 -1), got files=%+v +%d -%d", pFiles, pAdd, pDel)
+	}
+
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	s.prefs.SidebarHidden = false
+
+	thr := s.snapshot.Threads[0]
+	now := time.Now()
+	s.snapshot.Runs = []domain.Run{
+		{ID: "run-events-live", ThreadID: thr.ID, Kind: "agent", State: domain.Running, CreatedAt: now.Add(-18 * time.Second), StartedAt: now.Add(-18 * time.Second)},
+	}
+	s.snapshot.Approvals = []domain.Approval{
+		{
+			ID:        "appr-q1",
+			ThreadID:  thr.ID,
+			RunID:     "run-events-live",
+			Method:    "item/tool/requestUserInput",
+			Summary:   `{"questions":[{"id":"q1","header":"部署目标","question":"请选择本次发布的目标环境","isOther":true,"options":[{"label":"Staging 预发环境","description":"先部署到预发环境做自动化回归"},{"label":"Production 生产环境","description":"直接发布至线上主干"}]}]}`,
+			Digest:    "dig-q1",
+			State:     "pending",
+			ExpiresAt: now.Add(4 * time.Minute),
+		},
+	}
+
+	v := s.session(thr.ID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "ev/in", RunID: "run-events-live", Kind: "input", Title: "User", Text: "排查全链路事件并准备发布"},
+		{Seq: 2, ID: "ev/plan", RunID: "run-events-live", Kind: "plan", Title: "Plan", Status: "inProgress", Text: `{"explanation":"按协议层到 UI 层逐步完成事件覆盖","steps":[{"step":"补齐 Codex / Claude / AGY 流式协议解析","status":"completed"},{"step":"接入实时计划卡片与上下文压缩提醒","status":"completed"},{"step":"渲染交互式提问与权限升级卡片","status":"inProgress"},{"step":"执行端到端单测与视觉截图验收","status":"pending"}]}`},
+		{Seq: 3, ID: "ev/compact", RunID: "run-events-live", Kind: "event", Title: "compact", Status: "completed", Text: `{"trigger":"auto","preTokens":128000,"postTokens":24000}`},
+		{Seq: 4, ID: "ev/reroute", RunID: "run-events-live", Kind: "event", Title: "reroute", Status: "completed", Text: `{"fromModel":"gpt-6.2-sol","toModel":"gpt-6.2-safe","reason":"highRiskCyberActivity"}`},
+		{Seq: 5, ID: "ev/rl", RunID: "run-events-live", Kind: "event", Title: "ratelimit", Status: "warning", Text: `{"limitName":"5h","usedPercent":86,"resetsAt":1795182000}`},
+		{Seq: 6, ID: "ev/hook", RunID: "run-events-live", Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"PreToolUse","durationMs":24,"message":"lint passed"}`},
+		{Seq: 7, ID: "ev/guard", RunID: "run-events-live", Kind: "event", Title: "guardian", Status: "completed", Text: `{"status":"approved","riskLevel":"low","rationale":"Read-only command"}`},
+		{Seq: 8, ID: "ev/retry", RunID: "run-events-live", Kind: "diagnostic", Title: "retry", Status: "warning", Text: `{"message":"HTTP 429 rate limited, retrying in 2s","willRetry":true}`},
+	}
+
+	tt := ui.NewTester(s.view, 1220, 920)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	for _, want := range []string{"执行计划", "2/4", "上下文已自动压缩", "模型已切换", "配额提醒", "自动安全审查", "自动重试中", "需要你的输入", "Staging 预发环境", "提交回答"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected UI to render %q, texts=%v", want, tt.Texts())
+		}
+	}
+
+	// Click an option in the interactive user-input card to verify selection works cleanly
+	if err := tt.Click("Staging 预发环境"); err != nil {
+		t.Fatalf("click interactive option failed: %v", err)
+	}
+	tt.Frame()
+
+	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "runtime-events-and-prompts-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		saveSnapshot(t, dir, "runtime-events-and-prompts-dark", tt)
+	}
+}
+
+func TestTurnWarningsPopover(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	s.snapshot.Approvals = nil
+	th := s.snapshot.Threads[0]
+	now := time.Now()
+	const runID = "warning-run"
+	const configMessage = "Codex is ignoring 1 unrecognized configuration setting.\ncomputer_use.windows.always_allowed_app_ids is ignored."
+	s.snapshot.Runs = []domain.Run{
+		{ID: runID, ThreadID: th.ID, Kind: "agent", State: domain.Running, StartedAt: now.Add(-8 * time.Second)},
+	}
+	v := s.session(th.ID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "input", RunID: runID, Kind: "input", Title: "User", Text: "检查当前项目"},
+		{Seq: 2, ID: "config-warning", RunID: runID, Kind: "diagnostic", Title: "warning", Status: "warning", Text: fmt.Sprintf(`{"source":"configWarning","message":%q}`, configMessage)},
+		{Seq: 3, ID: "warning-duplicate", RunID: runID, Kind: "diagnostic", Title: "warning", Status: "warning", Text: fmt.Sprintf(`{"source":"warning","message":%q}`, configMessage)},
+		{Seq: 4, ID: "feature-warning", RunID: runID, Kind: "diagnostic", Title: "warning", Status: "warning", Text: "Under-development features enabled: async_compaction. Under-development features are incomplete and may behave unpredictably."},
+		{Seq: 5, ID: "retry", RunID: runID, Kind: "diagnostic", Title: "retry", Status: "warning", Text: "Retrying after a transient error."},
+		{Seq: 6, ID: "quota", RunID: runID, Kind: "event", Title: "ratelimit", Status: "warning", Text: `{"usedPercent":86}`},
+	}
+
+	tt := ui.NewTester(s.view, 1220, 800)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if _, ok := tt.Find("提醒"); !ok {
+		t.Fatal("missing warning icon before the assistant reply")
+	}
+	if !tt.HasText("配额提醒") || !tt.HasText("自动重试中") {
+		t.Fatal("quota and retry must still appear inline")
+	}
+
+	const lastWarning = "Last warning: verify the new configuration."
+	for i := 0; i < 12; i++ {
+		message := fmt.Sprintf("Warning %d: A configuration setting will be removed in an upcoming release.", i+1)
+		if i == 11 {
+			message = lastWarning
+		}
+		v.history = append(v.history, domain.Entry{
+			Seq: int64(len(v.history) + 1), ID: fmt.Sprintf("warning-%d", i), RunID: runID,
+			Kind: "diagnostic", Title: "warning", Status: "warning", Text: message,
+		})
+	}
+	seq := int64(len(v.history))
+	v.history = append(v.history,
+		domain.Entry{Seq: seq + 1, ID: "preamble", RunID: runID, Kind: "assistant", Title: "Codex", Text: "我先检查项目入口。"},
+		domain.Entry{Seq: seq + 2, ID: "thinking", RunID: runID, Kind: "reasoning", Text: "检查依赖和测试。"},
+		domain.Entry{Seq: seq + 3, ID: "reply", RunID: runID, Kind: "assistant", Title: "Codex", Text: "项目入口和测试已经检查完毕。"},
+	)
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = now
+	tt.Frame()
+
+	var anchors []string
+	for _, row := range s.buildTimelineRows(th.ID, v.history) {
+		if len(row.warnings) > 0 {
+			anchors = append(anchors, row.key)
+		}
+	}
+	if !slices.Equal(anchors, []string{"reply"}) {
+		t.Fatalf("expected one warning icon on the visible reply, got %v", anchors)
+	}
+	if tt.HasText("computer_use.windows.always_allowed_app_ids") || tt.HasText("async_compaction") {
+		t.Fatal("ordinary warnings should be hidden until hovering")
+	}
+	bounds, ok := tt.Find("提醒")
+	if !ok {
+		t.Fatal("missing warning icon on the reply")
+	}
+	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
+	saveSnapshot(t, dir, "turn-warnings-idle", tt)
+	tt.Move(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+	if !tt.HasText("computer_use.windows.always_allowed_app_ids") || !tt.HasText("async_compaction") {
+		t.Fatalf("expected both full warnings on initial hover, got %v", tt.Texts())
+	}
+	if count := strings.Count(strings.Join(tt.Texts(), "\n"), "computer_use.windows.always_allowed_app_ids"); count != 1 {
+		t.Fatalf("expected one copy of the repeated warning, got %d", count)
+	}
+	saveSnapshot(t, dir, "turn-warnings-hover", tt)
+	list, ok := tt.Find("本轮提醒")
+	if !ok {
+		t.Fatal("missing warning list on hover")
+	}
+	x, y := list.X+list.W/2, list.Y+list.H/2
+	tt.Move(x, y)
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("async_compaction") {
+		t.Fatal("warning list closed while moving into it")
+	}
+	tt.Scroll(x, y, 0, 1500)
+	tt.Advance(250 * time.Millisecond)
+	last, ok := tt.Find(lastWarning)
+	if !ok || last.Y < list.Y || last.Y+last.H > list.Y+list.H {
+		t.Fatalf("scroll did not bring the last warning into view, list=%+v last=%+v", list, last)
+	}
+	saveSnapshot(t, dir, "turn-warnings-scrolled", tt)
+	tt.Move(10, 10)
+	tt.Advance(300 * time.Millisecond)
+	if tt.HasText("async_compaction") {
+		t.Fatal("warning list stayed open after leaving the icon and panel")
+	}
+	if err := tt.Click("提醒"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Move(10, 10)
+	tt.Advance(300 * time.Millisecond)
+	if _, ok := tt.Find("本轮提醒"); !ok {
+		t.Fatal("click should keep the warning list open after the pointer leaves")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if _, ok := tt.Find("本轮提醒"); ok {
+		t.Fatal("Escape should close the pinned warning list")
+	}
+
+	v.history = v.history[:6]
+	tt.Frame()
+	if _, ok := tt.Find("提醒"); !ok {
+		t.Fatal("warning icon was lost for a turn that ended without a reply")
+	}
+	if err := tt.Click("提醒"); err != nil {
+		t.Fatal(err)
+	}
+	if v.expanded["work-hdr/"+runID] {
+		t.Fatal("opening warnings should not expand the work details")
+	}
+}
+
+func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	now := time.Now()
+
+	// Codex: update available (0.167.2 -> 0.171.0) + ChatGPT Pro account + credits + 7d/5h quota
+	codexInfo := s.probes["codex"]
+	codexInfo.Version = "codex-cli 0.167.2"
+	codexInfo.Path = `C:\Users\19000\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe`
+	codexInfo.LatestVersion = "0.171.0"
+	codexInfo.UpdateAvailable = true
+	codexInfo.Account = &agent.AccountInfo{
+		LoggedIn:   true,
+		AuthMethod: "chatgpt",
+		Email:      "viking962@icloud.com",
+		Plan:       "Pro",
+	}
+	codexInfo.Quota = &agent.QuotaInfo{
+		Credits:      "47,960",
+		ResetCredits: 3,
+		Buckets: []agent.QuotaBucket{
+			{ID: "codex:5h", Group: "Codex", Label: "5h", UsedPercent: 18, ResetsAt: now.Add(2*time.Hour + 15*time.Minute).Unix(), WindowMinutes: 300},
+			{ID: "codex:7d", Group: "Codex", Label: "7d", UsedPercent: 4, ResetsAt: now.Add(5*24*time.Hour + 6*time.Hour).Unix(), WindowMinutes: 10080},
+		},
+	}
+	s.probes["codex"] = codexInfo
+
+	// Claude Code: update available (2.1.292 -> 2.1.329) + OAuth Max 20x + 5h/7d quota
+	claudeInfo := s.probes["claude"]
+	claudeInfo.Version = "2.1.292 (Claude Code)"
+	claudeInfo.Path = `C:\Users\19000\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode\claude.exe`
+	claudeInfo.LatestVersion = "2.1.329"
+	claudeInfo.UpdateAvailable = true
+	claudeInfo.Account = &agent.AccountInfo{
+		LoggedIn:   true,
+		AuthMethod: "oauth",
+		Email:      "dev@anthropic-team.io",
+		Plan:       "Max 20x",
+		Workspace:  "Akivili Studio",
+	}
+	claudeInfo.Quota = &agent.QuotaInfo{
+		Buckets: []agent.QuotaBucket{
+			{ID: "five_hour", Group: "Claude", Label: "5h", UsedPercent: 74, ResetsAt: now.Add(1*time.Hour + 40*time.Minute).Unix(), WindowMinutes: 300},
+			{ID: "seven_day", Group: "Claude", Label: "7d", UsedPercent: 28, ResetsAt: now.Add(4 * 24 * time.Hour).Unix(), WindowMinutes: 10080},
+		},
+	}
+	s.probes["claude"] = claudeInfo
+
+	// AGY: already up to date (1.5.13 == 1.5.13 -> NO Update button!) + 2 model quota groups
+	agyInfo := s.probes["agy"]
+	agyInfo.Available = true
+	agyInfo.Version = "1.5.13"
+	agyInfo.Path = `C:\Users\19000\AppData\Local\agy\bin\agy.exe`
+	agyInfo.LatestVersion = "1.5.13"
+	agyInfo.UpdateAvailable = false
+	agyInfo.Account = &agent.AccountInfo{
+		LoggedIn:   true,
+		AuthMethod: "google",
+	}
+	agyInfo.Quota = &agent.QuotaInfo{
+		Buckets: []agent.QuotaBucket{
+			{ID: "gemini-5h", Group: "Gemini Models", Label: "5h", UsedPercent: 15.4, ResetsAt: now.Add(2*time.Hour + 8*time.Minute).Unix(), WindowMinutes: 300},
+			{ID: "gemini-weekly", Group: "Gemini Models", Label: "7d", UsedPercent: 52.5, ResetsAt: now.Add(5*24*time.Hour + 11*time.Hour).Unix(), WindowMinutes: 10080},
+			{ID: "3p-5h", Group: "Claude and GPT models", Label: "5h", UsedPercent: 0, ResetsAt: now.Add(5 * time.Hour).Unix(), WindowMinutes: 300},
+			{ID: "3p-weekly", Group: "Claude and GPT models", Label: "7d", UsedPercent: 7.5, ResetsAt: now.Add(4*24*time.Hour + 18*time.Hour).Unix(), WindowMinutes: 10080},
+		},
+	}
+	s.probes["agy"] = agyInfo
+
+	s.openSettings(1, "agy")
+	tt := ui.NewTester(s.view, 1420, 920)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// AGY is up-to-date: must NOT show Update button; must show "已是最新" and both quota groups
+	if tt.HasText("更新至") || tt.HasText("更新") {
+		t.Fatalf("up-to-date AGY must not render Update button, texts=%v", tt.Texts())
+	}
+	for _, want := range []string{"v1.5.13", "已是最新", "账号与额度", "Gemini 模型", "Claude 与 GPT 模型", "剩余 85%", "剩余 48%", "剩余 100%", "剩余 93%"} {
+		if !tt.HasText(want) {
+			t.Fatalf("AGY provider page missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	// Sidebar must show clean semver for Codex (not "codex-cli")
+	if tt.HasText("codex-cli ·") {
+		t.Fatal("sidebar should display parsed semver for Codex rather than 'codex-cli'")
+	}
+
+	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "providers-agy-light", tt)
+	}
+
+	// Switch to Codex: must show Update button + email + Pro + credits + reset credits + quota
+	s.settingsRuntime = "codex"
+	tt.Frame()
+	tt.Advance(220 * time.Millisecond)
+	for _, want := range []string{"v0.167.2", "更新至 v0.171.0", "viking962@icloud.com", "Pro", "47,960", "可用重置 ×3", "剩余 82%", "剩余 96%"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Codex provider page missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "providers-codex-light", tt)
+	}
+
+	// Switch to Claude Code: must show Update button + OAuth account + Max 20x + 5h/7d quota
+	s.settingsRuntime = "claude"
+	tt.Frame()
+	tt.Advance(220 * time.Millisecond)
+	for _, want := range []string{"v2.1.292", "更新至 v2.1.329", "dev@anthropic-team.io", "Max 20x", "剩余 26%", "剩余 72%"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Claude provider page missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "providers-claude-light", tt)
+		s.prefs.Appearance = "dark"
+		s.settingsRuntime = "agy"
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		saveSnapshot(t, dir, "providers-agy-dark", tt)
+		s.settingsRuntime = "codex"
+		tt.Frame()
+		tt.Advance(220 * time.Millisecond)
+		saveSnapshot(t, dir, "providers-codex-dark", tt)
+	}
+}
+
+func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
+	// Unit checks for displayThreadBranch & isAutoWorktreeBranch.
+	projMain := domain.Project{ID: "proj-1", Name: "Akivili", Branch: "main"}
+	projPlain := domain.Project{ID: "proj-plain", Name: "Notes", Branch: ""}
+	cases := []struct {
+		name   string
+		thread domain.Thread
+		proj   domain.Project
+		want   string
+	}{
+		{
+			name:   "auto worktree hex id resolves to project branch",
+			thread: domain.Thread{ID: "1364c07e0eb50a3ff88c0961", Branch: "akivli/1364c07e0eb50a3ff88c0961"},
+			proj:   projMain,
+			want:   "main",
+		},
+		{
+			name:   "auto worktree matching thread id resolves to project branch",
+			thread: domain.Thread{ID: "thr-custom-id", Branch: "akivli/thr-custom-id"},
+			proj:   projMain,
+			want:   "main",
+		},
+		{
+			name:   "human named akivli branch preserved",
+			thread: domain.Thread{ID: "thr-1", Branch: "akivli/ui-redesign"},
+			proj:   projMain,
+			want:   "akivli/ui-redesign",
+		},
+		{
+			name:   "regular feature branch preserved",
+			thread: domain.Thread{ID: "thr-2", Branch: "feat/sidebar-polish"},
+			proj:   projMain,
+			want:   "feat/sidebar-polish",
+		},
+		{
+			name:   "empty thread branch falls back to project branch",
+			thread: domain.Thread{ID: "thr-3", Branch: ""},
+			proj:   projMain,
+			want:   "main",
+		},
+		{
+			name:   "plain non-git folder returns empty string",
+			thread: domain.Thread{ID: "thr-4", Branch: ""},
+			proj:   projPlain,
+			want:   "",
+		},
+	}
+	for _, tc := range cases {
+		if got := displayThreadBranch(tc.thread, tc.proj); got != tc.want {
+			t.Fatalf("%s: displayThreadBranch = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	now := time.Now().UTC()
+	s.snapshot.Threads = []domain.Thread{
+		{
+			ID:        "1364c07e0eb50a3ff88c0961",
+			ProjectID: "proj-1",
+			Title:     "扫描一下当前项目",
+			Runtime:   "agy",
+			Model:     "gemini-3.1-pro",
+			Branch:    "akivli/1364c07e0eb50a3ff88c0961",
+			Worktree:  `C:\Users\dev\AppData\Roaming\akivli\worktrees\1364c07e0eb50a3ff88c0961`,
+		},
+		{
+			ID:        "a9f12c40e12b9d7711223344",
+			ProjectID: "proj-2",
+			Title:     "优化侧边栏卡片交互与分支展示",
+			Runtime:   "codex",
+			Model:     "gpt-5.4",
+			Branch:    "akivli/a9f12c40e12b9d7711223344",
+			Worktree:  `C:\Users\dev\AppData\Roaming\akivli\worktrees\a9f12c40e12b9d7711223344`,
+		},
+	}
+	s.snapshot.Runs = []domain.Run{
+		{
+			ID:        "r-card-1",
+			ThreadID:  "1364c07e0eb50a3ff88c0961",
+			Kind:      "agent",
+			State:     domain.Completed,
+			CreatedAt: now.Add(-1 * time.Hour),
+		},
+		{
+			ID:        "r-card-2",
+			ThreadID:  "a9f12c40e12b9d7711223344",
+			Kind:      "agent",
+			State:     domain.Completed,
+			CreatedAt: now.Add(-2 * time.Hour),
+		},
+	}
+	s.selected = "1364c07e0eb50a3ff88c0961"
+
+	tt := ui.NewTester(s.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// Verify auto worktree branch IDs are NOT rendered; real branch names ARE rendered.
+	for _, forbidden := range []string{"akivli/1364c07e0eb50a3ff88c0961", "akivli/a9f12c40e12b9d7711223344"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("sidebar card should not render raw auto worktree branch %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	for _, want := range []string{"main", "feat/ui-v2"} {
+		if !tt.HasText(want) {
+			t.Fatalf("sidebar card should render clean branch name %q, texts=%v", want, tt.Texts())
+		}
+	}
+
+	card1Idle, ok1 := tt.AccessByRole(ui.RoleButton, "扫描一下当前项目")
+	card2Idle, ok2 := tt.AccessByRole(ui.RoleButton, "优化侧边栏卡片交互与分支展示")
+	if !ok1 || !ok2 {
+		t.Fatalf("expected both sidebar session cards in accessibility tree (ok1=%v ok2=%v)", ok1, ok2)
+	}
+
+	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "sidebar-cards-idle-light", tt)
+	}
+
+	// Hover the first (selected) card: "收尾" appears, height & sibling position must remain identical (0px jump).
+	tt.Move(card1Idle.Bounds.X+card1Idle.Bounds.W*0.5, card1Idle.Bounds.Y+card1Idle.Bounds.H*0.5)
+	tt.Advance(200 * time.Millisecond)
+
+	if !tt.HasText("收尾") {
+		t.Fatalf("expected hover settle action '收尾' on card1, texts=%v", tt.Texts())
+	}
+	card1Hover, ok1h := tt.AccessByRole(ui.RoleButton, "扫描一下当前项目")
+	card2AfterHover1, ok2h := tt.AccessByRole(ui.RoleButton, "优化侧边栏卡片交互与分支展示")
+	if !ok1h || !ok2h {
+		t.Fatalf("expected cards present while hovered (ok1=%v ok2=%v)", ok1h, ok2h)
+	}
+	if math.Abs(float64(card1Hover.Bounds.H-card1Idle.Bounds.H)) > 0.01 {
+		t.Fatalf("selected card grew on hover: idle H=%.2f -> hover H=%.2f", card1Idle.Bounds.H, card1Hover.Bounds.H)
+	}
+	if math.Abs(float64(card2AfterHover1.Bounds.Y-card2Idle.Bounds.Y)) > 0.01 {
+		t.Fatalf("sibling card shifted vertically on hover: idle Y=%.2f -> hover Y=%.2f", card2Idle.Bounds.Y, card2AfterHover1.Bounds.Y)
+	}
+
+	if dir != "" {
+		saveSnapshot(t, dir, "sidebar-cards-hover1-light", tt)
+	}
+
+	// Hover the second (unselected) card: must also remain identically sized.
+	tt.Move(card2Idle.Bounds.X+card2Idle.Bounds.W*0.5, card2Idle.Bounds.Y+card2Idle.Bounds.H*0.5)
+	tt.Advance(200 * time.Millisecond)
+
+	card2Hover, ok2b := tt.AccessByRole(ui.RoleButton, "优化侧边栏卡片交互与分支展示")
+	if !ok2b {
+		t.Fatal("expected card2 present while hovered")
+	}
+	if math.Abs(float64(card2Hover.Bounds.H-card2Idle.Bounds.H)) > 0.01 {
+		t.Fatalf("unselected card grew on hover: idle H=%.2f -> hover H=%.2f", card2Idle.Bounds.H, card2Hover.Bounds.H)
+	}
+
+	if dir != "" {
+		saveSnapshot(t, dir, "sidebar-cards-hover2-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		saveSnapshot(t, dir, "sidebar-cards-hover2-dark", tt)
+	}
+}
+
+func TestModelStudioFixedHeightAcrossTabs(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+
+	// Configure an AGY thread (4 thinking levels) plus rich models across Codex, Claude, AGY.
+	agyInfo := s.probes["agy"]
+	agyInfo.Available = true
+	agyInfo.Models = []domain.ModelInfo{
+		{ID: "gemini-4-neon", Name: "Gemini 4 Neon", Description: "Fast multimodal flagship", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}, DefaultEffort: domain.EffortXHigh},
+		{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon", Description: "High-throughput coding model", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}},
+	}
+	s.probes["agy"] = agyInfo
+	s.snapshot.Threads[0].Runtime = "agy"
+	s.snapshot.Threads[0].Model = "gemini-4-neon"
+	s.snapshot.Threads[0].Effort = domain.EffortXHigh
+	s.modelPopOpen = true
+	s.modelProviderTab = "" // 全部 (many models across Codex, Claude, AGY)
+
+	tt := ui.NewTester(s.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+
+	searchAll, okS := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
+	sliderAll, okF := tt.AccessByRole(ui.RoleSlider, "思考等级")
+	if !okS || !okF {
+		t.Fatalf("expected search input and Flow Capsule slider in 330x456 popover (okS=%v okF=%v)", okS, okF)
+	}
+	allHeightSpan := sliderAll.Bounds.Y - searchAll.Bounds.Y
+
+	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "studio-v4-all-agy-light", tt)
+	}
+
+	// Switch to 常用 (fewer models): popover height MUST remain strictly fixed (zero shrinking, R-19).
+	if err := tt.Click("常用"); err != nil {
+		t.Fatalf("click 常用 rail button: %v", err)
+	}
+	tt.Advance(400 * time.Millisecond)
+
+	searchFreq, okSF := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
+	sliderFreq, okFF := tt.AccessByRole(ui.RoleSlider, "思考等级")
+	if !okSF || !okFF {
+		t.Fatalf("expected search input and slider on 常用 tab (okSF=%v okFF=%v)", okSF, okFF)
+	}
+	freqHeightSpan := sliderFreq.Bounds.Y - searchFreq.Bounds.Y
+	if math.Abs(float64(freqHeightSpan-allHeightSpan)) > 0.5 {
+		t.Fatalf("popover height shrank on 常用 tab: allSpan=%.2f vs freqSpan=%.2f (allTop=%.2f freqTop=%.2f)",
+			allHeightSpan, freqHeightSpan, searchAll.Bounds.Y, searchFreq.Bounds.Y)
+	}
+	if math.Abs(float64(searchFreq.Bounds.Y-searchAll.Bounds.Y)) > 0.5 {
+		t.Fatalf("popover top shifted vertically on 常用 tab: allTop=%.2f vs freqTop=%.2f", searchAll.Bounds.Y, searchFreq.Bounds.Y)
+	}
+
+	if dir != "" {
+		saveSnapshot(t, dir, "studio-v4-frequent-light", tt)
+	}
+
+	// Filter to a query with 0 catalog matches (only custom model row): height must still stay identical.
+	s.modelSearch = "nonexistent-model-xyz"
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	searchEmpty, okSE := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
+	sliderEmpty, okFE := tt.AccessByRole(ui.RoleSlider, "思考等级")
+	if !okSE || !okFE {
+		t.Fatalf("expected search input and slider on empty search (okSE=%v okFE=%v)", okSE, okFE)
+	}
+	emptyHeightSpan := sliderEmpty.Bounds.Y - searchEmpty.Bounds.Y
+	if math.Abs(float64(emptyHeightSpan-allHeightSpan)) > 0.5 {
+		t.Fatalf("popover height shrank on narrow search: allSpan=%.2f vs emptySpan=%.2f", allHeightSpan, emptyHeightSpan)
+	}
+
+	if dir != "" {
+		s.modelSearch = ""
+		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+		clickTab := func(label string) {
+			if info, ok := tt.AccessByRole(ui.RoleButton, label); ok {
+				tt.ClickAt(info.Bounds.X+info.Bounds.W*0.5, info.Bounds.Y+info.Bounds.H*0.5)
+			}
+		}
+
+		// 1) AGY tab active + XHigh (full 3-layer interconnected neural lattice + corner stars)
+		s.snapshot.Threads[0].Runtime = "agy"
+		s.snapshot.Threads[0].Model = "gemini-4-neon"
+		s.snapshot.Threads[0].Effort = domain.EffortXHigh
+		s.modelPopOpen = true
+		tt.Frame()
+		clickTab("AGY")
+		tt.Advance(140 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-agy-mid-light", tt)
+		tt.Advance(420 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-agy-xhigh-light", tt)
+
+		// 2) Codex tab active + High (emerald brackets + scanline + dual-branch reasoning graph)
+		s.snapshot.Threads[0].Runtime = "codex"
+		s.snapshot.Threads[0].Model = "gpt-6.2-sol"
+		s.snapshot.Threads[0].Effort = domain.EffortHigh
+		tt.Frame()
+		clickTab("Codex")
+		tt.Advance(140 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-codex-mid-light", tt)
+		tt.Advance(420 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-codex-high-light", tt)
+
+		// 3) Claude tab active + XHigh (warm velvet fireflies + floating Claude sunbursts)
+		s.snapshot.Threads[0].Runtime = "claude"
+		s.snapshot.Threads[0].Model = "opus"
+		s.snapshot.Threads[0].Effort = domain.EffortXHigh
+		tt.Frame()
+		clickTab("Claude Code")
+		tt.Advance(140 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-claude-mid-light", tt)
+		tt.Advance(420 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-claude-med-light", tt)
+
+		// 4) Low effort (direct single-spine reflex path)
+		s.snapshot.Threads[0].Effort = domain.EffortLow
+		tt.Frame()
+		tt.Advance(450 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-claude-low-light", tt)
+
+		// 5) Dark mode Codex Ultra (deep space multi-agent synthesis constellation + 4-point star hubs)
+		s.prefs.Appearance = "dark"
+		s.snapshot.Threads[0].Runtime = "codex"
+		s.snapshot.Threads[0].Model = "gpt-6.2-sol"
+		s.snapshot.Threads[0].Effort = domain.EffortUltra
+		tt.Frame()
+		clickTab("Codex")
+		tt.Advance(480 * time.Millisecond)
+		saveSnapshot(t, dir, "studio-v8-codex-ultra-dark", tt)
 	}
 }

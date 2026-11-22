@@ -32,7 +32,15 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 	ui.Scroll(c.Key("browser-body")).Grow(1).MinHeight(0).Padding(12).Children(func() {
 		ui.Column(c).Gap(12).FillWidth().Children(func() {
 			if t.TaskID == "" {
-				ui.Column(c).Padding(12).Gap(10).Radius(10).Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+				cardBg := p.SurfaceRaised
+				cardBorder := p.BorderSubtle
+				cardRad := float32(10)
+				if p.Nebula {
+					cardBg = p.Surface
+					cardBorder = p.Border
+					cardRad = 12
+				}
+				ui.Column(c).Padding(12).Gap(10).Radius(cardRad).Background(cardBg).Border(1, cardBorder).Children(func() {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						runtimeLogo(c, "chrome", 16)
 						ui.Text(c, s.tr("Browser check")).FontSize(13).FontWeight(620).TextColor(p.Text)
@@ -84,16 +92,24 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 							}).Label(s.tr("Click CSS selector")).Font("monospace")
 						})
 					}
-					lobeBtn(c, p, "browser-run", s.tr("Run browser check"), btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Small,
-						Icon:     lucide.Play(),
-						Disabled: !s.connected || v.spec.Validate() != nil,
-					}).AlignSelf(ui.Start).OnClick(func() {
-						spec := v.spec
-						spec.URL = strings.TrimSpace(spec.URL)
-						s.call("run.browser", app.BrowserParams{ThreadID: t.ID, Spec: spec}, nil, nil)
-					})
+					if p.Nebula {
+						nebulaGradientButton(c, p, "browser-run", s.tr("Run browser check"), lucide.Play(), 28, !s.connected || v.spec.Validate() != nil, func() {
+							spec := v.spec
+							spec.URL = strings.TrimSpace(spec.URL)
+							s.call("run.browser", app.BrowserParams{ThreadID: t.ID, Spec: spec}, nil, nil)
+						}).AlignSelf(ui.Start)
+					} else {
+						lobeBtn(c, p, "browser-run", s.tr("Run browser check"), btnOpts{
+							Variant:  action.Primary,
+							Size:     ltheme.Small,
+							Icon:     lucide.Play(),
+							Disabled: !s.connected || v.spec.Validate() != nil,
+						}).AlignSelf(ui.Start).OnClick(func() {
+							spec := v.spec
+							spec.URL = strings.TrimSpace(spec.URL)
+							s.call("run.browser", app.BrowserParams{ThreadID: t.ID, Spec: spec}, nil, nil)
+						})
+					}
 				})
 			}
 
@@ -102,21 +118,31 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 					continue
 				}
 				runItem := r
-				ui.Column(c).Padding(12).Gap(8).Radius(10).Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+				ui.Column(c).Padding(12).Gap(8).Radius(12).Background(p.Surface).Border(1, p.Border).Children(func() {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						display.Tag(c, s.state(runItem.State), display.TagProps{
-							Color: s.stateTagColor(runItem.State),
-							Size:  ltheme.Small,
-							Round: true,
-						})
+						if p.Nebula {
+							nebulaStatusPill(c, s.state(runItem.State), nebulaSessionStatusColor(p.Dark, string(runItem.State)))
+						} else {
+							display.Tag(c, s.state(runItem.State), display.TagProps{
+								Color: s.stateTagColor(runItem.State),
+								Size:  ltheme.Small,
+								Round: true,
+							})
+						}
 						ui.Text(c, runItem.CreatedAt.Local().Format("15:04")).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle)
 						ui.Spacer(c)
 						if runItem.ArtifactID != "" {
-							lobeBtn(c, p, "browser-evidence", s.tr("View evidence"), btnOpts{
-								Variant: action.Default,
-								Size:    ltheme.Small,
-								Loading: v.loading,
-							}).OnClick(func() { s.openBrowserEvidence(v, runItem.ArtifactID) })
+							if p.Nebula {
+								nebulaSecondaryButton(c, p, "browser-evidence", s.tr("View evidence"), nil, 24, v.loading, func() {
+									s.openBrowserEvidence(v, runItem.ArtifactID)
+								})
+							} else {
+								lobeBtn(c, p, "browser-evidence", s.tr("View evidence"), btnOpts{
+									Variant: action.Default,
+									Size:    ltheme.Small,
+									Loading: v.loading,
+								}).OnClick(func() { s.openBrowserEvidence(v, runItem.ArtifactID) })
+							}
 						}
 					})
 					if v.artifact != runItem.ArtifactID && runItem.Detail != "" {
@@ -140,10 +166,26 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 					ui.Text(c, e.URL).Font("monospace").FontSize(11.5).TextColor(p.Accent).Selectable()
 					ui.Text(c, e.Selector+"  ·  "+e.Observed).Font("monospace").FontSize(11.5).TextColor(p.Text).Selectable()
 					if v.image != nil {
-						ui.Column(c).Padding(6).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-							ui.Image(c, v.image).FillWidth().Height(196).Fit(ui.Contain).Label(s.tr("Captured browser screenshot"))
+						shotBtn := ui.ButtonBase(c.Key("browser-shot-open")).Label(s.tr("Captured browser screenshot")).
+							FillWidth().Height(208).Padding(6).Radius(8).Center().Clip().
+							Background(p.CodeBg).Border(1, p.CodeBorder).Cursor(ui.CursorZoomIn)
+						shotBtn.Children(func() {
+							ui.Image(c, v.image).Fill().Fit(ui.Contain).Label(s.tr("Captured browser screenshot"))
+							if shotBtn.Hovered() {
+								ui.Row(c).Absolute().Top(10).Right(10).Size(26, 26).Radius(7).Center().
+									Background(ui.RGBA(15, 23, 42, 0.74)).Children(func() {
+									ui.Icon(c, lucide.Maximize2()).FontSize(13).TextColor(ui.RGB(255, 255, 255))
+								})
+							}
+						}).OnClick(func() {
+							title := strings.TrimSpace(e.URL)
+							if title == "" {
+								title = s.tr("Captured browser screenshot")
+							}
+							s.openImageBitmap(v.image, title)
 						})
-						ui.Text(c, e.CapturedAt.Local().Format("2006-01-02 15:04:05")).Font("monospace").FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle)
+						ui.Text(c, e.CapturedAt.Local().Format("2006-01-02 15:04:05")+"  ·  "+s.tr("Click image to zoom")).
+							Font("monospace").FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle)
 					}
 					if e.Detail != "" {
 						feedback.Alert(c, e.Detail, feedback.AlertProps{

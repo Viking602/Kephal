@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"akivli/internal/runtime/stdio"
 )
@@ -32,6 +33,7 @@ type rpc struct {
 	p       *stdio.Process
 	inbox   chan envelope
 	done    chan struct{}
+	active  atomic.Bool
 	mu      sync.Mutex
 	next    int
 	pending map[string]chan envelope
@@ -40,6 +42,7 @@ type rpc struct {
 
 func connect(ctx context.Context, p *stdio.Process) *rpc {
 	r := &rpc{p: p, inbox: make(chan envelope, 512), done: make(chan struct{}), pending: make(map[string]chan envelope)}
+	r.active.Store(true)
 	go func() {
 		defer close(r.done)
 		defer close(r.inbox)
@@ -63,6 +66,14 @@ func connect(ctx context.Context, p *stdio.Process) *rpc {
 				}
 				continue
 			}
+			if !r.active.Load() {
+				// While the pooled app-server sits idle between turns, discard stray
+				// notifications so r.inbox never blocks or leaks into the next turn.
+				if len(msg.ID) != 0 {
+					_ = r.reject(msg.ID)
+				}
+				continue
+			}
 			select {
 			case r.inbox <- msg:
 			case <-ctx.Done():
@@ -73,6 +84,32 @@ func connect(ctx context.Context, p *stdio.Process) *rpc {
 		r.readErr = errors.New("Codex closed stdout")
 	}()
 	return r
+}
+
+func (r *rpc) setActive(v bool) {
+	r.active.Store(v)
+}
+
+func (r *rpc) alive() bool {
+	select {
+	case <-r.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (r *rpc) drainInbox() {
+	for {
+		select {
+		case _, ok := <-r.inbox:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
 }
 
 func (r *rpc) call(ctx context.Context, method string, params any, v any) error {
@@ -121,6 +158,10 @@ func (r *rpc) notify(method string) error {
 
 func (r *rpc) answer(id json.RawMessage, decision string) error {
 	return r.p.Write(map[string]any{"id": id, "result": map[string]string{"decision": decision}})
+}
+
+func (r *rpc) respond(id json.RawMessage, result any) error {
+	return r.p.Write(map[string]any{"id": id, "result": result})
 }
 
 func (r *rpc) reject(id json.RawMessage) error {

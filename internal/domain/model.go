@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -107,12 +108,26 @@ type Thread struct {
 	Epoch                                            int64
 	TaskID                                           string
 	Role                                             string
-	PermissionMode                                   PermissionMode    `json:"PermissionMode,omitempty"`
-	Effort                                           EffortLevel       `json:"Effort,omitempty"`
-	ServiceTier                                      ServiceTier       `json:"ServiceTier,omitempty"`
-	RuntimeSessions                                  map[string]string `json:"RuntimeSessions,omitempty"`
-	RuntimeSessionSeqs                               map[string]int64  `json:"RuntimeSessionSeqs,omitempty"`
-	PendingHandoffFrom                               string            `json:"PendingHandoffFrom,omitempty"`
+	PermissionMode                                   PermissionMode         `json:"PermissionMode,omitempty"`
+	Effort                                           EffortLevel            `json:"Effort,omitempty"`
+	ModelEfforts                                     map[string]EffortLevel `json:"ModelEfforts,omitempty"`
+	ServiceTier                                      ServiceTier            `json:"ServiceTier,omitempty"`
+	RuntimeSessions                                  map[string]string      `json:"RuntimeSessions,omitempty"`
+	RuntimeSessionSeqs                               map[string]int64       `json:"RuntimeSessionSeqs,omitempty"`
+	PendingHandoffFrom                               string                 `json:"PendingHandoffFrom,omitempty"`
+	ContextWindow                                    int64                  `json:"ContextWindow,omitempty"`
+	ContextWindowSeq                                 int64                  `json:"ContextWindowSeq,omitempty"` // Ignore window reports recorded before this configuration change.
+}
+
+// ModelEffortKey returns the canonical per-session effort memory key ("<runtime>/<model>").
+// Both components are trimmed and lowercased. Returns "" if either is empty.
+func ModelEffortKey(runtimeID, modelID string) string {
+	rt := strings.ToLower(strings.TrimSpace(runtimeID))
+	m := strings.ToLower(strings.TrimSpace(modelID))
+	if rt == "" || m == "" {
+		return ""
+	}
+	return rt + "/" + m
 }
 
 // HasGitBaseline reports whether this thread has a Git commit baseline for worktree diffs and snapshots.
@@ -143,6 +158,28 @@ type Attachment struct {
 	SizeBytes int64  `json:"sizeBytes,omitempty"`
 }
 
+// ImageMIME returns the media type accepted by the runtimes' native image input.
+// Older attachments with no media type can be identified by their saved extension.
+func (a Attachment) ImageMIME() string {
+	mime := strings.ToLower(strings.TrimSpace(a.MIMEType))
+	switch mime {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return mime
+	case "":
+		switch strings.ToLower(filepath.Ext(a.Path)) {
+		case ".png":
+			return "image/png"
+		case ".jpg", ".jpeg":
+			return "image/jpeg"
+		case ".gif":
+			return "image/gif"
+		case ".webp":
+			return "image/webp"
+		}
+	}
+	return ""
+}
+
 type Run struct {
 	ID, ThreadID, Kind, Input, ProviderID, InstanceID, Detail, ArtifactID string
 	State                                                                 State
@@ -151,13 +188,22 @@ type Run struct {
 	StartedAt                                                             time.Time    `json:"StartedAt,omitempty"`
 	FinishedAt                                                            time.Time    `json:"FinishedAt,omitempty"`
 	TaskID                                                                string
-	Attachments                                                           []Attachment `json:"Attachments,omitempty"`
+	Attachments                                                           []Attachment      `json:"Attachments,omitempty"`
+	Skills                                                                []SkillInvocation `json:"Skills,omitempty"`
 }
 
 type Entry struct {
 	Seq                                  int64
 	ID, RunID, Kind, Title, Text, Status string
-	Attachments                          []Attachment `json:"Attachments,omitempty"`
+	Attachments                          []Attachment      `json:"Attachments,omitempty"`
+	Skills                               []SkillInvocation `json:"Skills,omitempty"`
+	StartedAt                            time.Time         `json:"StartedAt,omitempty"`
+	EndedAt                              time.Time         `json:"EndedAt,omitempty"`
+	ExitCode                             *int              `json:"ExitCode,omitempty"`
+	OutputHead                           string            `json:"OutputHead,omitempty"`
+	OutputTail                           string            `json:"OutputTail,omitempty"`
+	OutputLines                          int               `json:"OutputLines,omitempty"`
+	OutputBytes                          int               `json:"OutputBytes,omitempty"`
 }
 
 type Approval struct {

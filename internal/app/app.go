@@ -76,7 +76,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 	a := &App{dataDir: dataDir, db: db, adapters: adapters, settings: settings, cancel: cancel,
 		active: make(map[string]chan agent.Control), done: make(chan struct{}),
 		terminals:     terminals{sessions: make(map[string]*terminalSession)},
-		tools:         toolsState{grants: make(map[string]domain.Run)},
+		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
 		installer:     newInstallerState(),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
 		probeInFlight: make(map[string]*probeCall)}
@@ -120,12 +120,18 @@ type CreateParams struct {
 	ProjectID, Title, Runtime, Model, ProviderID string
 	PermissionMode                               domain.PermissionMode
 	Effort                                       domain.EffortLevel
+	ModelEfforts                                 map[string]domain.EffortLevel `json:"ModelEfforts,omitempty"`
 	ServiceTier                                  domain.ServiceTier
 }
 type TextParams struct {
-	ThreadID    string              `json:"ThreadID"`
-	Text        string              `json:"Text"`
-	Attachments []domain.Attachment `json:"Attachments,omitempty"`
+	ThreadID    string                   `json:"ThreadID"`
+	Text        string                   `json:"Text"`
+	Attachments []domain.Attachment      `json:"Attachments,omitempty"`
+	Skills      []domain.SkillInvocation `json:"Skills,omitempty"`
+}
+type RuntimeCommandsParams struct {
+	Runtime  string `json:"Runtime"`
+	Worktree string `json:"Worktree,omitempty"`
 }
 type RunParams struct{ RunID string }
 type EditRunParams struct{ RunID, Text string }
@@ -194,8 +200,16 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return a.probeRuntimes(ctx, p), nil
+	case "runtime.commands":
+		p, err := params[RuntimeCommandsParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.runtimeCommands(p), nil
 	case "settings.get":
 		return a.settingsState(a.runtimeSettings()), nil
+	case "usage.stats":
+		return a.db.UsageStats(ctx, time.Now())
 	case "runtime.install.status":
 		return a.installStatus(), nil
 	case "files", "file", "changes", "diff":
@@ -377,6 +391,8 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		a.closeThreadTerminals(removedThreads)
+		a.evictThreadSessions(removedThreads)
+		a.revokeThreadTokens(removedThreads)
 		return res, nil
 	case "project.update":
 		p, err := params[ProjectUpdateParams](req)
@@ -474,8 +490,35 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		if p.ServiceTier != nil && !domain.ValidServiceTier(*p.ServiceTier) {
 			return nil, fmt.Errorf("%w: unsupported service tier %q", domain.ErrInvalid, *p.ServiceTier)
 		}
+		update := store.ThreadConfigUpdate{
+			Runtime: p.Runtime, Model: p.Model, Effort: p.Effort,
+			PermissionMode: p.PermissionMode, ServiceTier: p.ServiceTier,
+			ContextWindow: p.ContextWindow,
+		}
+		if p.ContextWindow != nil {
+			update.DefaultModel, err = a.validateContextWindow(*p.ContextWindow)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			rtID := ""
+			if p.Runtime != nil {
+				rtID = strings.ToLower(strings.TrimSpace(*p.Runtime))
+			} else if th, terr := a.db.Thread(p.ThreadID); terr == nil {
+				rtID = th.Runtime
+			}
+			if rtID != "" {
+				defM := strings.TrimSpace(a.settings.ConfigFor(rtID).Model)
+				if defM == "" {
+					if m, ok := domain.DefaultModel(a.cachedRuntimes(a.settings, rtID)[rtID].Models); ok {
+						defM = m.ID
+					}
+				}
+				update.DefaultModel = defM
+			}
+		}
 		return save(func(c *store.Command) (any, error) {
-			return c.UpdateThreadConfig(p.ThreadID, p.Runtime, p.Model, p.Effort, p.PermissionMode, p.ServiceTier)
+			return c.UpdateThreadConfig(p.ThreadID, update)
 		})
 	case "settings.save":
 		p, err := params[domain.RuntimeSettings](req)
@@ -513,6 +556,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		var atts []domain.Attachment
+		var skills []domain.SkillInvocation
 		if req.Method == "run.send" && len(p.Attachments) > 0 {
 			if len(p.Attachments) > 10 {
 				return nil, fmt.Errorf("%w: too many attachments (max 10)", domain.ErrInvalid)
@@ -525,13 +569,29 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 				if strings.TrimSpace(a.Name) == "" {
 					a.Name = filepath.Base(a.Path)
 				}
-				if strings.TrimSpace(a.MIMEType) == "" {
-					a.MIMEType = "image/png"
-				}
 				atts = append(atts, a)
 			}
 		}
-		if len(p.Text) > MaxInput || (req.Method != "draft.save" && strings.TrimSpace(p.Text) == "" && len(atts) == 0) {
+		if req.Method == "run.send" && len(p.Skills) > 0 {
+			if len(p.Skills) > 10 {
+				return nil, fmt.Errorf("%w: too many skills (max 10)", domain.ErrInvalid)
+			}
+			seenSk := make(map[string]struct{}, len(p.Skills))
+			for _, sk := range p.Skills {
+				sk.Name = strings.TrimLeft(strings.TrimSpace(sk.Name), "/$")
+				sk.Path = strings.TrimSpace(sk.Path)
+				if sk.Name == "" {
+					continue
+				}
+				key := strings.ToLower(sk.Name)
+				if _, dup := seenSk[key]; dup {
+					continue
+				}
+				seenSk[key] = struct{}{}
+				skills = append(skills, sk)
+			}
+		}
+		if len(p.Text) > MaxInput || (req.Method != "draft.save" && strings.TrimSpace(p.Text) == "" && len(atts) == 0 && len(skills) == 0) {
 			return nil, fmt.Errorf("%w: message is empty or exceeds %d KiB", domain.ErrInvalid, MaxInput>>10)
 		}
 		return save(func(c *store.Command) (any, error) {
@@ -541,7 +601,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			case "run.check":
 				return c.Enqueue(p.ThreadID, p.Text, "check", false)
 			default:
-				return c.EnqueueWithAttachments(p.ThreadID, p.Text, "agent", true, atts)
+				return c.EnqueueWithAttachmentsAndSkills(p.ThreadID, p.Text, "agent", true, atts, skills)
 			}
 		})
 	case "run.browser":
@@ -597,7 +657,12 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		if err != nil {
 			return nil, err
 		}
-		if p.Decision != "accept" && p.Decision != "decline" {
+		validDecision := p.Decision == "accept" || p.Decision == "acceptForSession" || p.Decision == "decline"
+		if !validDecision && strings.HasPrefix(p.Decision, "answer:") {
+			payload := strings.TrimPrefix(p.Decision, "answer:")
+			validDecision = len(payload) <= 64<<10 && json.Valid([]byte(payload))
+		}
+		if !validDecision {
 			return nil, domain.ErrInvalid
 		}
 		return a.decide(p, save)
@@ -666,9 +731,28 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 		}
 		tier = domain.EffectiveServiceTier(tierIn, rtCfg.ServiceTier)
 	}
+	var modelEfforts map[string]domain.EffortLevel
+	if len(p.ModelEfforts) > 0 {
+		modelEfforts = make(map[string]domain.EffortLevel, len(p.ModelEfforts))
+		for rawK, rawV := range p.ModelEfforts {
+			rtPart, modPart, ok := strings.Cut(rawK, "/")
+			if !ok || !domain.ValidEffortLevel(rawV) {
+				continue
+			}
+			if k := domain.ModelEffortKey(rtPart, modPart); k != "" {
+				modelEfforts[k] = domain.NormalizeEffortLevel(rawV)
+			}
+		}
+	}
+	if k := domain.ModelEffortKey(p.Runtime, model); k != "" {
+		if modelEfforts == nil {
+			modelEfforts = make(map[string]domain.EffortLevel)
+		}
+		modelEfforts[k] = effort
+	}
 	t := domain.Thread{ID: domain.Digest([]byte("worktree/" + commandID))[:24],
 		ProjectID: project.ID, Title: p.Title, Runtime: p.Runtime, Model: model,
-		PermissionMode: mode, Effort: effort, ServiceTier: tier}
+		PermissionMode: mode, Effort: effort, ModelEfforts: modelEfforts, ServiceTier: tier}
 	ioCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := workspace.Prepare(ioCtx, a.dataDir, project, &t); err != nil {
@@ -844,6 +928,7 @@ func ProbeAll(ctx context.Context, adapters map[string]agent.Adapter) map[string
 
 func (a *App) schedule(ctx context.Context) {
 	defer close(a.done)
+	defer a.closeAdapters()
 	defer a.closeTerminals()
 	defer a.cancelInstalls()
 	defer a.workers.Wait()
@@ -887,6 +972,27 @@ func (a *App) isStopping() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.stopping
+}
+
+func (a *App) closeAdapters() {
+	for _, ad := range a.adapters {
+		if sm, ok := ad.(agent.SessionManager); ok {
+			_ = sm.Close()
+		}
+	}
+}
+
+func (a *App) evictThreadSessions(threadIDs []string) {
+	if len(threadIDs) == 0 {
+		return
+	}
+	for _, ad := range a.adapters {
+		if sm, ok := ad.(agent.SessionManager); ok {
+			for _, tid := range threadIDs {
+				sm.EvictThread(tid)
+			}
+		}
+	}
 }
 
 func (a *App) RequestShutdown() {

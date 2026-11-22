@@ -17,8 +17,14 @@ var akivliBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000
 
 var githubBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>`))
 
+var opencodeBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/></svg>`))
+
 func aiBrandSlug(id string) string {
-	switch strings.ToLower(strings.TrimSpace(id)) {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if desc, ok := domain.RuntimeByID(norm); ok && strings.TrimSpace(desc.LogoSlug) != "" {
+		return strings.ToLower(strings.TrimSpace(desc.LogoSlug))
+	}
+	switch norm {
 	case "codex", "openai", "chatgpt":
 		return "openai"
 	case "claude", "claude code", "claudecode":
@@ -27,13 +33,77 @@ func aiBrandSlug(id string) string {
 		return "gemini"
 	case "agy", "antigravity":
 		return "antigravity"
+	case "opencode", "open code":
+		return "opencode"
 	case "chrome":
 		return "chrome"
 	case "git":
 		return "git"
 	default:
-		return strings.ToLower(strings.TrimSpace(id))
+		return norm
 	}
+}
+
+func hasBrandLogo(id string) bool {
+	slug := aiBrandSlug(id)
+	if slug == "" {
+		return false
+	}
+	if slug == "opencode" {
+		return true
+	}
+	if _, err := ailogo.Parse(slug, ailogo.Color); err == nil {
+		return true
+	}
+	if _, err := ailogo.Parse(slug, ailogo.Mono); err == nil {
+		return true
+	}
+	return false
+}
+
+// agentTileBadge renders the signature per-agent square rounded tile (R-12, R-13, R-14):
+// distinct tile background + border (rainbow gradient rim for AGY) + official logo or
+// 1-2 letter monogram badge when no brand logo exists.
+func agentTileBadge(c *ui.Context, runtimeID string, dark bool, size float32, glow bool) ui.Element {
+	spec := agentColors(runtimeID, dark)
+	rad := size * 0.30
+	iconSz := size * 0.62
+	box := ui.Box(c).Size(size, size).Radius(rad).Center().Shrink(0)
+	if spec.RainbowRim {
+		box.Draw(func(pt *ui.Painter, r ui.Rect) {
+			pt.FillGradient(r, ui.LinearGradient{
+				Angle: 135,
+				Stops: []ui.GradientStop{
+					{Color: ui.Hex("#4285F4"), At: 0},
+					{Color: ui.Hex("#A142F4"), At: 0.5},
+					{Color: ui.Hex("#F4B400"), At: 1},
+				},
+			}, rad)
+			inner := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: max(float32(0), r.W-2), H: max(float32(0), r.H-2)}
+			pt.Fill(inner, spec.Tile, max(float32(0), rad-1))
+		})
+	} else {
+		box.Background(spec.Tile).Border(1, spec.Acc2.Alpha(0.53))
+	}
+	if glow {
+		box.Shadow(0, 0, 8, 0, spec.Acc2.Alpha(0.22))
+	}
+	return box.Children(func() {
+		if hasBrandLogo(runtimeID) {
+			runtimeLogoTinted(c, runtimeID, iconSz, spec.LogoMono)
+			return
+		}
+		// Fallback monogram badge when an agent has no logo (R-12)
+		name := runtimeName(runtimeID)
+		if name == "" {
+			name = runtimeID
+		}
+		fs := size * 0.50
+		if fs < 8 {
+			fs = 8
+		}
+		ui.Text(c, monogramLetters(name)).FontSize(fs).FontWeight(750).TextColor(spec.Acc).SingleLine()
+	})
 }
 
 func modelBrandSlug(runtimeID, model string) string {
@@ -55,6 +125,12 @@ func modelBrandSlug(runtimeID, model string) string {
 
 func aiBrandSVG(id string, color bool) *ui.SVG {
 	slug := aiBrandSlug(id)
+	if slug == "opencode" {
+		if svg, err := ailogo.Parse(slug, ailogo.Mono); err == nil {
+			return svg
+		}
+		return opencodeBrandIcon
+	}
 	variant := ailogo.Mono
 	if color && slug != "openai" {
 		variant = ailogo.Color
@@ -69,8 +145,8 @@ func aiBrandSVG(id string, color bool) *ui.SVG {
 }
 
 func brandMark(c *ui.Context, slug string, size float32) ui.Element {
-	if slug == "openai" {
-		return ui.Icon(c, aiBrandSVG("openai", false)).FontSize(size).Shrink(0)
+	if slug == "openai" || slug == "opencode" {
+		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).Shrink(0)
 	}
 	svg := aiBrandSVG(slug, true)
 	return ui.Image(c, svg).Size(size, size).Fit(ui.Contain).Shrink(0)
@@ -78,6 +154,14 @@ func brandMark(c *ui.Context, slug string, size float32) ui.Element {
 
 func runtimeLogo(c *ui.Context, runtimeID string, size float32) ui.Element {
 	return brandMark(c, aiBrandSlug(runtimeID), size)
+}
+
+func runtimeLogoTinted(c *ui.Context, runtimeID string, size float32, monoCol ui.Color) ui.Element {
+	slug := aiBrandSlug(runtimeID)
+	if slug == "openai" || slug == "opencode" {
+		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).TextColor(monoCol).Shrink(0)
+	}
+	return brandMark(c, slug, size)
 }
 
 func modelLogo(c *ui.Context, runtimeID, model string, size float32) ui.Element {
@@ -192,7 +276,7 @@ func sidebarIconBtn(c *ui.Context, p palette, key, title, hk string, icon *ui.SV
 func toolbarPill(c *ui.Context, p palette, key, label, tip, hk string, icon *ui.SVG, badge string, active bool) ui.Element {
 	b := ui.ButtonBase(c.Key(key)).Label(label).
 		Height(28).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+		Cursor(ui.CursorPointer).Transition(p.Transition)
 	fg := p.TextMuted
 	if active {
 		b.Background(p.SurfaceHover).Border(1, p.Border)

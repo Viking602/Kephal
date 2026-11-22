@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"akivli/internal/workspace"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestParseDirQuery(t *testing.T) {
@@ -152,5 +153,148 @@ func TestWorkspaceCreateInitAndNormalizeCloneURL(t *testing.T) {
 	}
 	if proj2.Name != "plain-folder" || proj2.BaseCommit == "" {
 		t.Fatalf("unexpected initialized project: %+v", proj2)
+	}
+}
+
+func TestParentBrowsePathAndTabComplete(t *testing.T) {
+	p, ok := parentBrowsePath(parseDirQuery("D:/code/", ""), true)
+	if !ok || p != "D:/" {
+		t.Fatalf("parentBrowsePath(D:/code/) = (%q, %v), want (D:/, true)", p, ok)
+	}
+	p, ok = parentBrowsePath(parseDirQuery("D:/", ""), true)
+	if !ok || p != "" {
+		t.Fatalf("parentBrowsePath(D:/) = (%q, %v), want (\"\", true)", p, ok)
+	}
+	if _, ok := parentBrowsePath(parseDirQuery("/", ""), false); ok {
+		t.Fatal("Unix root / should not browse up")
+	}
+
+	rows := []dirRowItem{
+		{name: "..", fullPath: "D:/", isUp: true},
+		{name: "Akivili", fullPath: "D:/code/Akivili"},
+		{name: "akivli-docs", fullPath: "D:/code/akivli-docs"},
+		{name: "cindy", fullPath: "D:/code/cindy"},
+	}
+	// Unique prefix match completes and enters
+	if name, full, done := tabCompleteDir(rows, "ci"); name != "cindy" || full != "D:/code/cindy" || !done {
+		t.Fatalf("unique tabCompleteDir = (%q, %q, %v)", name, full, done)
+	}
+	// Multiple matches extend longest common prefix without entering
+	if name, full, done := tabCompleteDir(rows, "a"); name != "Akiv" || full != "" || done {
+		t.Fatalf("common-prefix tabCompleteDir = (%q, %q, %v)", name, full, done)
+	}
+}
+
+func TestProjectPickerEnterNavigatesLikeT3Code(t *testing.T) {
+	root := t.TempDir()
+	codeDir := filepath.Join(root, "code")
+	akiviliDir := filepath.Join(codeDir, "Akivili")
+	cindyDir := filepath.Join(codeDir, "cindy")
+	if err := os.MkdirAll(akiviliDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cindyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	s := demoDesktop()
+	s.snapshot.Approvals = nil
+	s.prefs.ShowChecks = false
+	s.openProjectPicker()
+	s.enterPickerMode(pickerModeLocal)
+
+	// Seed RAM cache for deterministic zero-async test
+	rootListing, err := scanDirectoryBounded(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codeListing, err := scanDirectoryBounded(context.Background(), codeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	akListing, err := scanDirectoryBounded(context.Background(), akiviliDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.putDirCache(cacheKeyForDir(root), rootListing)
+	s.putDirCache(cacheKeyForDir(codeDir), codeListing)
+	s.putDirCache(cacheKeyForDir(akiviliDir), akListing)
+
+	codeSlash := toSlashPath(codeDir) + "/"
+	akSlash := toSlashPath(akiviliDir) + "/"
+	rootSlash := toSlashPath(root) + "/"
+
+	s.picker.pathInput = codeSlash
+	s.picker.dirIndex = -1
+	s.picker.needFocus = true
+	s.refreshDirBrowser(false)
+
+	tt := ui.NewTester(s.view, 1420, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// Initial state: no row highlighted -> plain Enter submits (button shows "Enter")
+	if s.picker.dirIndex != -1 {
+		t.Fatalf("expected dirIndex=-1 initially, got %d", s.picker.dirIndex)
+	}
+	if len(s.picker.visibleDirs) != 3 || !s.picker.visibleDirs[0].isUp || s.picker.visibleDirs[1].name != "Akivili" {
+		t.Fatalf("expected [.., Akivili, cindy], got %+v", s.picker.visibleDirs)
+	}
+	if tt.HasText("Ctrl Enter") || tt.HasText("⌘ Enter") {
+		t.Fatal("submit button should show plain Enter when no row is highlighted")
+	}
+
+	// ArrowDown highlights ".." (row 0), switches submit badge to Ctrl/Cmd Enter and shows Enter folder hint
+	tt.Key(0, ui.KeyDown)
+	if s.picker.dirIndex != 0 {
+		t.Fatalf("expected dirIndex=0 after first ArrowDown, got %d", s.picker.dirIndex)
+	}
+	if !tt.HasText("进入") || (!tt.HasText("Ctrl Enter") && !tt.HasText("⌘ Enter")) {
+		t.Fatal("highlighting a directory row should switch submit shortcut to Ctrl/Cmd+Enter and show Enter hint")
+	}
+
+	// Save visual snapshot if requested
+	if dir := os.Getenv("AKIVLI_UI_SNAPSHOTS"); dir != "" {
+		saveSnapshot(t, dir, "25-project-picker-highlighted-enter", tt)
+	}
+
+	// ArrowDown highlights "Akivili" (row 1); pressing Enter ENTERS the folder instead of submitting!
+	tt.Key(0, ui.KeyDown)
+	if s.picker.dirIndex != 1 {
+		t.Fatalf("expected dirIndex=1 (Akivili), got %d", s.picker.dirIndex)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if !s.picker.open {
+		t.Fatal("Enter on highlighted folder should enter the folder, not close/submit")
+	}
+	if s.picker.pathInput != akSlash {
+		t.Fatalf("expected pathInput %q after Enter on Akivili, got %q", akSlash, s.picker.pathInput)
+	}
+	if s.picker.dirIndex != -1 {
+		t.Fatalf("expected dirIndex reset to -1 after entering folder, got %d", s.picker.dirIndex)
+	}
+
+	// ArrowDown highlights ".." inside Akivili; pressing Enter navigates back up to code/
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyEnter)
+	if s.picker.pathInput != codeSlash {
+		t.Fatalf("expected pathInput %q after Enter on .., got %q", codeSlash, s.picker.pathInput)
+	}
+
+	// ArrowDown highlights ".." inside code/; pressing Enter navigates up to root/
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyEnter)
+	if s.picker.pathInput != rootSlash {
+		t.Fatalf("expected pathInput %q after Enter on .., got %q", rootSlash, s.picker.pathInput)
+	}
+
+	// ArrowUp from dirIndex=0 returns to dirIndex=-1 (unhighlighted)
+	tt.Key(0, ui.KeyDown)
+	if s.picker.dirIndex != 0 {
+		t.Fatalf("expected dirIndex=0, got %d", s.picker.dirIndex)
+	}
+	tt.Key(0, ui.KeyUp)
+	if s.picker.dirIndex != -1 {
+		t.Fatalf("expected ArrowUp from row 0 to clear highlight (-1), got %d", s.picker.dirIndex)
 	}
 }

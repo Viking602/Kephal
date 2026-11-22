@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"akivli/internal/domain"
@@ -143,5 +144,76 @@ func TestEnqueueWithAttachmentsPersistsOnRunAndTimelineEntry(t *testing.T) {
 	must(t, err)
 	if len(snap.Timeline) == 0 || len(snap.Timeline[0].Attachments) != 1 || snap.Timeline[0].Attachments[0].Name != "shot.png" {
 		t.Fatalf("expected input timeline entry to carry attachments, got %+v", snap.Timeline)
+	}
+}
+
+func TestToolEntryTimingExitCodeAndOutputRingBuffer(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = db.Close() }()
+
+	thread := domain.Thread{ID: "thr-ring", ProjectID: "proj-ring", Runtime: "codex", Worktree: "wt-ring"}
+	_, err = db.Command(ctx, "setup-ring", "setup", func(c *Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: thread.ProjectID, Path: "path-ring"}, "path-ring"); err != nil {
+			return nil, err
+		}
+		return c.CreateThread(thread)
+	})
+	must(t, err)
+
+	_, err = db.Command(ctx, "enq-ring", "enq-ring", func(c *Command) (any, error) {
+		return c.Enqueue(thread.ID, "run long test", "agent", true)
+	})
+	must(t, err)
+	active, _, err := db.Claim(ctx)
+	must(t, err)
+
+	wantID := active.ID + "/tool-1"
+	// Start tool entry -> StartedAt stamped, EndedAt empty
+	must(t, db.Updates(ctx, active, "codex", []Update{{
+		ID: "tool-1", Kind: "tool", Title: "Shell · go test ./...", Status: "inProgress", Text: "line 1\n",
+	}}))
+	snap1, err := db.Snapshot(ctx, thread.ID)
+	must(t, err)
+	var entry1 domain.Entry
+	for _, e := range snap1.Timeline {
+		if e.ID == wantID {
+			entry1 = e
+		}
+	}
+	if entry1.StartedAt.IsZero() || !entry1.EndedAt.IsZero() {
+		t.Fatalf("expected StartedAt set and EndedAt zero while running: %+v", entry1)
+	}
+
+	// Stream 520 lines + finish with ExitCode=1 -> ring buffer keeps head 200 & tail 200 and records OutputLines/ExitCode/EndedAt
+	var big strings.Builder
+	for i := 1; i <= 520; i++ {
+		fmt.Fprintf(&big, "output-line-%03d\n", i)
+	}
+	ec := 1
+	must(t, db.Updates(ctx, active, "codex", []Update{{
+		ID: "tool-1", Kind: "tool", Title: "Shell · go test ./...", Status: "failed (1)",
+		Text: big.String(), ExitCode: &ec,
+	}}))
+	snap2, err := db.Snapshot(ctx, thread.ID)
+	must(t, err)
+	var entry2 domain.Entry
+	for _, e := range snap2.Timeline {
+		if e.ID == wantID {
+			entry2 = e
+		}
+	}
+	if entry2.EndedAt.IsZero() || entry2.EndedAt.Before(entry2.StartedAt) {
+		t.Fatalf("expected EndedAt >= StartedAt: %+v", entry2)
+	}
+	if entry2.ExitCode == nil || *entry2.ExitCode != 1 {
+		t.Fatalf("expected ExitCode=1 persisted, got %+v", entry2.ExitCode)
+	}
+	if entry2.OutputLines < 500 || entry2.OutputBytes < 4000 {
+		t.Fatalf("expected OutputLines>=500 and OutputBytes>=4000, got lines=%d bytes=%d", entry2.OutputLines, entry2.OutputBytes)
+	}
+	if !strings.Contains(entry2.OutputHead, "output-line-001") || !strings.Contains(entry2.OutputTail, "output-line-520") {
+		t.Fatalf("expected head/tail ring buffer to retain first and last lines")
 	}
 }

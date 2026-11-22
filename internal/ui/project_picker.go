@@ -2,6 +2,8 @@ package ui
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,6 +58,7 @@ type dirRowItem struct {
 	fullPath string // clean slash-normalized display path (e.g. "D:/code")
 	hint     string // optional secondary hint (e.g. "主目录", "磁盘")
 	isRoot   bool
+	isUp     bool
 }
 
 type parsedDirQuery struct {
@@ -177,7 +180,7 @@ func (s *desktop) enterPickerMode(mode projectPickerMode) {
 			initial := s.defaultLocalBrowsePath()
 			s.picker.pathInput = initial
 		}
-		s.picker.dirIndex = 0
+		s.picker.dirIndex = -1
 		s.refreshDirBrowser(false)
 	case pickerModeCreate, pickerModeGitURL, pickerModeGitHub:
 		s.picker.nameOrURL = ""
@@ -443,7 +446,7 @@ func (s *desktop) refreshDirBrowser(debounce bool) {
 	if cached, ok := s.picker.cache[key]; ok && time.Since(cached.fetchedAt) < dirCacheTTL {
 		s.cancelDirScan()
 		rows, total, exactFound := filterCachedEntries(q, cached)
-		s.picker.visibleDirs = rows
+		s.picker.visibleDirs = prependUpRow(q, rows, len(s.picker.driveRoots) > 0)
 		s.picker.totalMatches = total
 		s.picker.truncatedScan = cached.truncated
 		s.picker.exactDirValid = exactFound
@@ -493,6 +496,7 @@ func (s *desktop) refreshDirBrowser(debounce bool) {
 				s.picker.truncatedScan = false
 				s.picker.exactDirValid = false
 				s.picker.scanErr = ""
+				s.clampDirIndex()
 				return
 			}
 			s.putDirCache(cacheKey, listing)
@@ -500,7 +504,7 @@ func (s *desktop) refreshDirBrowser(debounce bool) {
 			curQ := parseDirQuery(s.picker.pathInput, s.picker.homeDir)
 			if cacheKeyForDir(curQ.parentDir) == cacheKey {
 				rows, total, exactFound := filterCachedEntries(curQ, listing)
-				s.picker.visibleDirs = rows
+				s.picker.visibleDirs = prependUpRow(curQ, rows, len(s.picker.driveRoots) > 0)
 				s.picker.totalMatches = total
 				s.picker.truncatedScan = listing.truncated
 				s.picker.exactDirValid = exactFound
@@ -508,6 +512,75 @@ func (s *desktop) refreshDirBrowser(debounce bool) {
 			}
 		})
 	}(ctx, q, key, gen, delay)
+}
+
+func parentBrowsePath(q parsedDirQuery, hasDriveRoots bool) (string, bool) {
+	if q.isRootList || q.parentSlash == "" {
+		return "", false
+	}
+	trimmed := strings.TrimRight(q.parentSlash, "/")
+	if trimmed == "" {
+		// Unix filesystem root "/"
+		return "", false
+	}
+	idx := strings.LastIndexByte(trimmed, '/')
+	if idx < 0 {
+		// Windows drive root (e.g. "D:") -> step up to quick roots / drives list
+		if hasDriveRoots {
+			return "", true
+		}
+		return "", false
+	}
+	return trimmed[:idx+1], true
+}
+
+func prependUpRow(q parsedDirQuery, rows []dirRowItem, hasDriveRoots bool) []dirRowItem {
+	if q.prefix != "" && !strings.HasPrefix("..", q.prefix) {
+		return rows
+	}
+	parent, ok := parentBrowsePath(q, hasDriveRoots)
+	if !ok {
+		return rows
+	}
+	out := make([]dirRowItem, 0, len(rows)+1)
+	out = append(out, dirRowItem{name: "..", fullPath: parent, isUp: true})
+	out = append(out, rows...)
+	return out
+}
+
+// tabCompleteDir mirrors T3 Code's shell-style Tab completion:
+// a single prefix match enters the folder directly; multiple matches extend to their longest common prefix.
+func tabCompleteDir(rows []dirRowItem, prefix string) (name string, fullPath string, complete bool) {
+	lowerPrefix := strings.ToLower(prefix)
+	var matches []dirRowItem
+	for _, r := range rows {
+		if r.isUp {
+			continue
+		}
+		if lowerPrefix == "" || strings.HasPrefix(strings.ToLower(r.name), lowerPrefix) {
+			matches = append(matches, r)
+		}
+	}
+	if len(matches) == 0 {
+		return "", "", false
+	}
+	if len(matches) == 1 {
+		return matches[0].name, matches[0].fullPath, true
+	}
+	common := []rune(matches[0].name)
+	for _, m := range matches[1:] {
+		other := []rune(m.name)
+		n := 0
+		for n < len(common) && n < len(other) && strings.EqualFold(string(common[n]), string(other[n])) {
+			n++
+		}
+		common = common[:n]
+	}
+	joined := string(common)
+	if len(strings.ToLower(joined)) > len(lowerPrefix) {
+		return joined, "", false
+	}
+	return "", "", false
 }
 
 func (s *desktop) putDirCache(key string, listing *cachedDirListing) {
@@ -544,7 +617,7 @@ func scanDirectoryBounded(ctx context.Context, dir string) (*cachedDirListing, e
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if readErr != nil && len(rawEntries) == 0 {
+	if readErr != nil && !errors.Is(readErr, io.EOF) && len(rawEntries) == 0 {
 		return nil, readErr
 	}
 	truncated := len(rawEntries) > maxDirScanEntries
@@ -581,55 +654,59 @@ func scanDirectoryBounded(ctx context.Context, dir string) (*cachedDirListing, e
 	}, nil
 }
 
+func (s *desktop) hasHighlightedDir() bool {
+	return s.picker.dirIndex >= 0 && s.picker.dirIndex < len(s.picker.visibleDirs)
+}
+
 func (s *desktop) clampDirIndex() {
-	if len(s.picker.visibleDirs) == 0 {
-		s.picker.dirIndex = 0
+	if len(s.picker.visibleDirs) == 0 || s.picker.dirIndex >= len(s.picker.visibleDirs) {
+		s.picker.dirIndex = -1
 		return
 	}
-	if s.picker.dirIndex < 0 {
-		s.picker.dirIndex = len(s.picker.visibleDirs) - 1
-	} else if s.picker.dirIndex >= len(s.picker.visibleDirs) {
-		s.picker.dirIndex = 0
+	if s.picker.dirIndex < -1 {
+		s.picker.dirIndex = -1
 	}
 }
 
-func (s *desktop) drillIntoDir(fullPath string) {
-	next := strings.TrimRight(toSlashPath(fullPath), "/") + "/"
-	if len(fullPath) == 3 && fullPath[1] == ':' && fullPath[2] == '/' {
-		next = fullPath
-	} else if fullPath == "/" {
-		next = "/"
+func formatBrowsedDirPath(fullPath string) string {
+	norm := toSlashPath(fullPath)
+	if norm == "" {
+		return ""
 	}
-	s.picker.pathInput = next
-	s.picker.dirIndex = 0
+	if norm == "/" || (len(norm) == 3 && norm[1] == ':' && norm[2] == '/') {
+		return norm
+	}
+	return strings.TrimRight(norm, "/") + "/"
+}
+
+func (s *desktop) drillIntoDir(fullPath string) {
+	s.picker.pathInput = formatBrowsedDirPath(fullPath)
+	s.picker.dirIndex = -1
 	s.picker.submitErr = ""
 	s.picker.canInitGit = false
 	s.picker.needFocus = true
 	s.refreshDirBrowser(false)
 }
 
+func (s *desktop) browseUpDir(parentPath string) {
+	s.picker.pathInput = formatBrowsedDirPath(parentPath)
+	s.picker.dirIndex = -1
+	s.picker.submitErr = ""
+	s.picker.canInitGit = false
+	s.picker.needFocus = true
+	s.refreshDirBrowser(false)
+}
+
+func (s *desktop) enterDirRow(item dirRowItem) {
+	if item.isUp {
+		s.browseUpDir(item.fullPath)
+		return
+	}
+	s.drillIntoDir(item.fullPath)
+}
+
 func (s *desktop) resolveLocalSubmitPath() string {
 	q := parseDirQuery(s.picker.pathInput, s.picker.homeDir)
-	// When the typed path itself is a valid existing directory and either matches the
-	// highlighted row or no row is selected, prefer the typed path directly (matches Screenshot 2).
-	if s.picker.exactDirValid && q.exactPath != "" {
-		if len(s.picker.visibleDirs) == 0 || s.picker.dirIndex >= len(s.picker.visibleDirs) {
-			return filepath.FromSlash(q.exactPath)
-		}
-		sel := s.picker.visibleDirs[s.picker.dirIndex]
-		if strings.EqualFold(strings.TrimRight(sel.fullPath, "/"), strings.TrimRight(q.exactPath, "/")) {
-			return filepath.FromSlash(sel.fullPath)
-		}
-		// If input ends with "/" and user moved selection to a child directory, submit that child;
-		// otherwise submit the typed directory itself.
-		if q.prefix == "" && s.picker.dirIndex > 0 {
-			return filepath.FromSlash(sel.fullPath)
-		}
-		return filepath.FromSlash(q.exactPath)
-	}
-	if len(s.picker.visibleDirs) > 0 && s.picker.dirIndex >= 0 && s.picker.dirIndex < len(s.picker.visibleDirs) {
-		return filepath.FromSlash(s.picker.visibleDirs[s.picker.dirIndex].fullPath)
-	}
 	if q.exactPath != "" {
 		return filepath.FromSlash(q.exactPath)
 	}
@@ -750,14 +827,20 @@ func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 	s.ensurePickerInit()
 
 	backdropCol := ui.RGBA(0, 0, 0, 0.16)
-	if p.Dark {
+	panelRad := float32(14)
+	panelBorder := p.Border
+	if p.Nebula {
+		backdropCol = nebulaModalBackdropColor(p.Dark)
+		panelRad = 16
+		panelBorder = p.BorderStrong
+	} else if p.Dark {
 		backdropCol = ui.RGBA(0, 0, 0, 0.54)
 	}
 
 	ui.DialogBase(c.Key("project-picker-dialog"), &s.picker.open, func(backdrop, panel ui.Element) {
 		backdrop.Background(backdropCol).Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16)
-		panel.Width(560).MaxWidth(560).Radius(14).Background(p.SurfaceRaised).
-			Border(1, p.Border).Shadow(0, 20, 56, 0, p.Shadow).Clip().Children(func() {
+		panel.Width(560).MaxWidth(560).Radius(panelRad).Background(p.PanelOpaque).
+			Border(1, panelBorder).Shadow(0, 30, 80, 0, p.Shadow).Clip().Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
 				switch s.picker.mode {
 				case pickerModeSources:
@@ -888,17 +971,32 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 				item := src
 				active := i == s.picker.sourceIndex
 				row := ui.ButtonBase(c.Key(item.id)).Label(item.title).
-					FillWidth().Padding(9, 10).Gap(12).Radius(9).AlignItems(ui.Center).
-					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+					FillWidth().MinHeight(50).Padding(9, 10).Gap(12).Radius(10).AlignItems(ui.Center).
+					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 				if active {
-					row.Background(p.SurfaceHover)
+					if p.Nebula {
+						row.Background(p.SidebarRowSelected).Border(1, p.Accent.Alpha(0.28))
+					} else {
+						row.Background(p.SurfaceHover)
+					}
 				} else if row.Hovered() {
-					row.Background(p.Surface)
+					row.Background(p.SurfaceHover)
 				}
 				row.Children(func() {
-					ui.Icon(c, item.icon).FontSize(18).TextColor(p.IconMuted).Shrink(0)
+					if p.Nebula {
+						tileBg, tileBd, tileFg := p.Surface, p.BorderSubtle, p.IconMuted
+						if active {
+							tileBg, tileBd, tileFg = p.AccentSurface, p.Accent.Alpha(0.32), p.Accent
+						}
+						ui.Box(c).Size(32, 32).Radius(9).Center().Shrink(0).
+							Background(tileBg).Border(1, tileBd).Children(func() {
+							ui.Icon(c, item.icon).FontSize(16).TextColor(tileFg)
+						})
+					} else {
+						ui.Icon(c, item.icon).FontSize(18).TextColor(p.IconMuted).Shrink(0)
+					}
 					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, item.title).FontSize(13.5).FontWeight(560).TextColor(p.Text).SingleLine()
+						ui.Text(c, item.title).FontSize(13.5).FontWeight(580).TextColor(p.Text).SingleLine()
 						ui.Text(c, item.desc).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 					})
 				}).OnClick(func() { s.enterPickerMode(item.mode) })
@@ -919,8 +1017,17 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 	submitTarget := s.resolveLocalSubmitPath()
 	canSubmit := submitTarget != "" && !s.picker.submitting
+	hasHighlighted := s.hasHighlightedDir()
+	addShortcut := "Enter"
+	if hasHighlighted {
+		if ui.Cmd == ui.Super {
+			addShortcut = "⌘ Enter"
+		} else {
+			addShortcut = "Ctrl Enter"
+		}
+	}
 
-	// Top bar: ← | /path/to/folder | [添加 [Enter]]
+	// Top bar: ← | /path/to/folder | [添加 [Enter / Ctrl Enter]]
 	pathPlaceholder := s.tr("Type a folder path (e.g. ~/Projects)…")
 	if runtime.GOOS == "windows" {
 		pathPlaceholder = s.tr("Type a folder path (e.g. D:/code)…")
@@ -940,40 +1047,84 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 			if in.Changed() {
 				s.picker.submitErr = ""
 				s.picker.canInitGit = false
-				s.picker.dirIndex = 0
+				s.picker.dirIndex = -1
 				s.refreshDirBrowser(true)
 			}
 			in.OnTextKey(func(key ui.TextKey) bool {
 				switch key.Key {
 				case ui.KeyDown:
 					if len(s.picker.visibleDirs) > 0 {
-						s.picker.dirIndex = (s.picker.dirIndex + 1) % len(s.picker.visibleDirs)
+						if s.picker.dirIndex < 0 {
+							s.picker.dirIndex = 0
+						} else {
+							s.picker.dirIndex = (s.picker.dirIndex + 1) % len(s.picker.visibleDirs)
+						}
 					}
 					return true
 				case ui.KeyUp:
 					if len(s.picker.visibleDirs) > 0 {
-						s.picker.dirIndex = (s.picker.dirIndex - 1 + len(s.picker.visibleDirs)) % len(s.picker.visibleDirs)
+						if s.picker.dirIndex < 0 {
+							s.picker.dirIndex = len(s.picker.visibleDirs) - 1
+						} else if s.picker.dirIndex == 0 {
+							s.picker.dirIndex = -1
+						} else {
+							s.picker.dirIndex--
+						}
 					}
 					return true
 				case ui.KeyTab:
-					// Autocomplete & drill into highlighted directory without disk stalls
-					if len(s.picker.visibleDirs) > 0 && s.picker.dirIndex < len(s.picker.visibleDirs) {
-						chosen := s.picker.visibleDirs[s.picker.dirIndex]
-						next := strings.TrimRight(toSlashPath(chosen.fullPath), "/") + "/"
-						if chosen.fullPath == "/" || (len(chosen.fullPath) == 3 && chosen.fullPath[1] == ':') {
-							next = chosen.fullPath
-						}
-						key.SetText(next)
-						s.picker.pathInput = next
-						s.picker.dirIndex = 0
-						s.picker.submitErr = ""
-						s.picker.canInitGit = false
-						s.refreshDirBrowser(false)
+					// T3 Code shell-style Tab completion:
+					// if a row is highlighted, enter it (or go up on "..");
+					// otherwise enter a unique prefix match or extend to the longest common prefix.
+					if s.hasHighlightedDir() {
+						s.enterDirRow(s.picker.visibleDirs[s.picker.dirIndex])
+						key.SetText(s.picker.pathInput)
 						return true
 					}
+					q := parseDirQuery(s.picker.pathInput, s.picker.homeDir)
+					if name, fullPath, complete := tabCompleteDir(s.picker.visibleDirs, q.prefix); name != "" {
+						if complete {
+							s.drillIntoDir(fullPath)
+							key.SetText(s.picker.pathInput)
+						} else if !q.isRootList {
+							next := q.parentSlash + name
+							s.picker.pathInput = next
+							s.picker.dirIndex = -1
+							key.SetText(next)
+							s.refreshDirBrowser(false)
+						}
+						return true
+					}
+					return true
 				case ui.KeyEnter:
+					// T3 Code behavior:
+					// - Ctrl/Cmd+Enter always adds the current typed directory path.
+					// - Plain Enter enters the highlighted folder row (or ".." to go up).
+					// - Plain Enter with no row highlighted adds the current typed directory path.
+					if key.Mods == ui.Cmd {
+						if target := s.resolveLocalSubmitPath(); target != "" {
+							s.submitLocalProject(target, false)
+							return true
+						}
+						return true
+					}
+					if s.hasHighlightedDir() {
+						s.enterDirRow(s.picker.visibleDirs[s.picker.dirIndex])
+						key.SetText(s.picker.pathInput)
+						return true
+					}
+					if !s.picker.exactDirValid && !s.picker.scanning && len(s.picker.visibleDirs) == 1 && !s.picker.visibleDirs[0].isUp {
+						s.enterDirRow(s.picker.visibleDirs[0])
+						key.SetText(s.picker.pathInput)
+						return true
+					}
 					if target := s.resolveLocalSubmitPath(); target != "" {
 						s.submitLocalProject(target, false)
+						return true
+					}
+					if len(s.picker.visibleDirs) > 0 {
+						s.enterDirRow(s.picker.visibleDirs[0])
+						key.SetText(s.picker.pathInput)
 						return true
 					}
 				case ui.KeyBackspace:
@@ -989,7 +1140,7 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 			})
 		})
 
-		s.pickerSubmitKeyBtn(c, p, "picker-local-add", s.tr("Add"), s.picker.submitting, !canSubmit, func() {
+		s.pickerSubmitKeyBtn(c, p, "picker-local-add", s.tr("Add"), addShortcut, s.picker.submitting, !canSubmit, func() {
 			s.submitLocalProject(submitTarget, false)
 		})
 	})
@@ -1035,31 +1186,42 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 					for i, item := range s.picker.visibleDirs {
 						entry := item
 						active := i == s.picker.dirIndex
-						row := ui.ButtonBase(c.Key("dir-row-"+entry.fullPath)).Label(entry.name).
+						rowKey := "dir-row-" + entry.fullPath
+						if entry.isUp {
+							rowKey = "dir-row-up"
+						}
+						row := ui.ButtonBase(c.Key(rowKey)).Label(entry.name).
 							FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(8).
-							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 						if active {
 							row.Background(p.SurfaceHover)
 						} else if row.Hovered() {
 							row.Background(p.Surface)
 						}
 						row.Children(func() {
-							ui.Icon(c, lucide.Folder()).FontSize(15).TextColor(p.IconMuted).Shrink(0)
+							ic := lucide.Folder()
+							if entry.isUp {
+								ic = lucide.CornerLeftUp()
+							}
+							ui.Icon(c, ic).FontSize(15).TextColor(p.IconMuted).Shrink(0)
 							ui.Text(c, entry.name).FontSize(13.5).FontWeight(480).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 							if entry.hint != "" {
 								ui.Text(c, entry.hint).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 							}
-						}).OnClick(func() { s.drillIntoDir(entry.fullPath) })
+						}).OnClick(func() { s.enterDirRow(entry) })
 					}
 				})
 			})
 		}
 	})
 
-	// Footer: [↑] [↓] 移动  [Backspace] 返回  [Esc] 关闭      在 文件资源管理器 中打开
-	ui.Row(c).FillWidth().Height(40).Padding(0, 14).Gap(12).AlignItems(ui.Center).
+	// Footer: [↑] [↓] 移动  ([Enter] 进入 when highlighted)  [Backspace] 返回  [Esc] 关闭      在 文件资源管理器 中打开
+	ui.Row(c).FillWidth().Height(40).Padding(0, 14).Gap(10).AlignItems(ui.Center).
 		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
 		s.pickerKeyHintPair(c, p, []string{"↑", "↓"}, s.tr("Move"))
+		if hasHighlighted {
+			s.pickerKeyHintPair(c, p, []string{"Enter"}, s.tr("Enter folder"))
+		}
 		s.pickerKeyHintPair(c, p, []string{"Backspace"}, s.tr("Back"))
 		s.pickerKeyHintPair(c, p, []string{"Esc"}, s.tr("Close"))
 		ui.Spacer(c)
@@ -1071,7 +1233,7 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 			openLabel = s.tr("Open in File Manager")
 		}
 		nativeBtn := ui.ButtonBase(c.Key("picker-open-native-fm")).Label(openLabel).
-			Height(26).Padding(0, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+			Height(26).Padding(0, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 		if nativeBtn.Hovered() {
 			nativeBtn.Background(p.SurfaceHover)
 		}
@@ -1120,7 +1282,7 @@ func (s *desktop) projectPickerCreateView(c *ui.Context, p palette) {
 				return false
 			})
 		})
-		s.pickerSubmitKeyBtn(c, p, "picker-create-btn", s.tr("Create"), s.picker.submitting, !canCreate, s.submitCreateProject)
+		s.pickerSubmitKeyBtn(c, p, "picker-create-btn", s.tr("Create"), "Enter", s.picker.submitting, !canCreate, s.submitCreateProject)
 	})
 
 	s.pickerDestAndErrorBody(c, p, s.tr("Create in"), func() string {
@@ -1180,7 +1342,7 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 				return false
 			})
 		})
-		s.pickerSubmitKeyBtn(c, p, "picker-clone-btn", s.tr("Clone"), s.picker.submitting, !canClone, s.submitCloneProject)
+		s.pickerSubmitKeyBtn(c, p, "picker-clone-btn", s.tr("Clone"), "Enter", s.picker.submitting, !canClone, s.submitCloneProject)
 	})
 
 	preview := ""
@@ -1234,7 +1396,7 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 
 func (s *desktop) pickerHeaderBackBtn(c *ui.Context, p palette, onBack func()) {
 	btn := ui.ButtonBase(c.Key("picker-back")).Label(s.tr("Back")).
-		Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+		Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if btn.Hovered() {
 		btn.Background(p.SurfaceHover)
 	}
@@ -1243,11 +1405,62 @@ func (s *desktop) pickerHeaderBackBtn(c *ui.Context, p palette, onBack func()) {
 	}).OnClick(onBack)
 }
 
-func (s *desktop) pickerSubmitKeyBtn(c *ui.Context, p palette, key, label string, loading, disabled bool, onClick func()) {
+func (s *desktop) pickerSubmitKeyBtn(c *ui.Context, p palette, key, label, shortcut string, loading, disabled bool, onClick func()) {
+	if shortcut == "" {
+		shortcut = "Enter"
+	}
+	if p.Nebula {
+		btn := ui.ButtonBase(c.Key(key)).Label(label).
+			Height(30).Padding(0, 8, 0, 12).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
+			Disabled(disabled).Transition(p.Transition)
+		if disabled {
+			btn.Background(p.SurfaceHover).Opacity(0.45).Cursor(ui.CursorNotAllowed)
+		} else {
+			btn.Cursor(ui.CursorPointer)
+			hov := btn.Hovered()
+			prs := btn.Pressed()
+			btn.Draw(func(pt *ui.Painter, r ui.Rect) {
+				c0, c1 := p.SendGrad[0], p.SendGrad[1]
+				if prs {
+					c0 = c0.Mix(ui.RGB(0, 0, 0), 0.10)
+					c1 = c1.Mix(ui.RGB(0, 0, 0), 0.10)
+				} else if hov {
+					c0 = c0.Mix(ui.RGB(255, 255, 255), 0.08)
+					c1 = c1.Mix(ui.RGB(255, 255, 255), 0.08)
+				}
+				pt.Shadow(r, 8, 0, 2, 12, 0, p.SendGrad[0].Alpha(0.28))
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 135,
+					Stops: []ui.GradientStop{
+						{Color: c0, At: 0},
+						{Color: c1, At: 1},
+					},
+				}, 8)
+			})
+		}
+		fg := ui.Hex("#FFFFFF")
+		kbdBg := ui.RGBA(255, 255, 255, 0.18)
+		kbdBd := ui.RGBA(255, 255, 255, 0.25)
+		if disabled {
+			fg = p.TextSubtle
+			kbdBg = p.Surface
+			kbdBd = p.BorderSubtle
+		}
+		btn.Children(func() {
+			if loading {
+				feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
+			}
+			ui.Text(c, label).FontSize(12.5).FontWeight(600).TextColor(fg).SingleLine()
+			ui.Box(c).Padding(1, 5).Radius(5).Background(kbdBg).Border(1, kbdBd).Children(func() {
+				ui.Text(c, shortcut).Font("monospace").FontSize(10.5).FontWeight(540).TextColor(fg).SingleLine()
+			})
+		}).OnClick(onClick)
+		return
+	}
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
 		Height(30).Padding(0, 6, 0, 10).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
 		Background(p.Canvas).Border(1, p.Border).Disabled(disabled).
-		Cursor(ui.CursorPointer).Transition(uiButtonTransition)
+		Cursor(ui.CursorPointer).Transition(p.Transition)
 	if disabled {
 		btn.Opacity(0.5)
 	} else if btn.Hovered() {
@@ -1259,7 +1472,7 @@ func (s *desktop) pickerSubmitKeyBtn(c *ui.Context, p palette, key, label string
 		}
 		ui.Text(c, label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine()
 		ui.Box(c).Padding(1, 5).Radius(5).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-			ui.Text(c, "Enter").FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
+			ui.Text(c, shortcut).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
 		})
 	}).OnClick(onClick)
 }

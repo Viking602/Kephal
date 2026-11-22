@@ -57,7 +57,7 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 		if r.Kind == "agent" {
 			e := domain.Entry{
 				Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
-				Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments,
+				Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments, Skills: r.Skills,
 			}
 			if err := put(tx, e, `INSERT INTO timeline(id,thread_id,seq,data) VALUES(?,?,?,?)
 				ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,data=excluded.data`, e.ID, t.ID, e.Seq); err != nil {
@@ -95,14 +95,18 @@ func (s *Store) Bind(ctx context.Context, expected domain.Run, providerID, model
 			}
 			t.RuntimeSessions[t.Runtime] = providerID
 		}
-		if model != "" {
-			t.Model = model
-		}
-		if err := saveThread(tx, t); err != nil {
+		seq, err := event(tx, "SessionBound", t.Runtime, t.ID, r.ID, r.Epoch)
+		if err != nil {
 			return err
 		}
-		_, err = event(tx, "SessionBound", t.Runtime, t.ID, r.ID, r.Epoch)
-		return err
+		if model != "" {
+			if t.Model != "" && !strings.EqualFold(model, t.Model) {
+				t.ContextWindow = 0
+				t.ContextWindowSeq = seq
+			}
+			t.Model = model
+		}
+		return saveThread(tx, t)
 	})
 }
 
@@ -146,9 +150,112 @@ func (s *Store) Started(ctx context.Context, expected domain.Run, turnID, source
 type Update struct {
 	ID, Kind, Title, Text, Status string
 	Append                        bool
+	ExitCode                      *int
 }
 
-const MaxEntryText = 64 * 1024
+const (
+	MaxEntryText    = 64 * 1024
+	outputRingLines = 200
+	outputRingBytes = 32 * 1024
+)
+
+func limitedRing(text string, fromEnd bool, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	if fromEnd {
+		text = text[len(text)-maxBytes:]
+		for len(text) > 0 && !utf8.RuneStart(text[0]) {
+			text = text[1:]
+		}
+		return text
+	}
+	text = text[:maxBytes]
+	for len(text) > 0 && !utf8.ValidString(text) {
+		text = text[:len(text)-1]
+	}
+	return text
+}
+
+func countNewlines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n")
+}
+
+func takeFirstLines(s string, maxLines int) string {
+	if maxLines <= 0 || s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= maxLines {
+		return s
+	}
+	return strings.Join(lines[:maxLines], "\n")
+}
+
+func takeLastLines(s string, maxLines int) string {
+	if maxLines <= 0 || s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= maxLines {
+		return s
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
+}
+
+func updateToolOutputRing(e *domain.Entry, text string, appendMode bool) {
+	if !appendMode {
+		if text == "" {
+			return
+		}
+		e.OutputBytes = len(text)
+		norm := strings.ReplaceAll(text, "\r\n", "\n")
+		trimmed := strings.TrimSuffix(norm, "\n")
+		if trimmed == "" {
+			e.OutputLines = 0
+			e.OutputHead = ""
+			e.OutputTail = ""
+			return
+		}
+		lines := strings.Split(trimmed, "\n")
+		e.OutputLines = len(lines)
+		if len(lines) > outputRingLines*2 || len(text) > MaxEntryText {
+			e.OutputHead = limitedRing(strings.Join(lines[:min(len(lines), outputRingLines)], "\n"), false, outputRingBytes)
+			tailStart := max(0, len(lines)-outputRingLines)
+			e.OutputTail = limitedRing(strings.Join(lines[tailStart:], "\n"), true, outputRingBytes)
+		} else {
+			e.OutputHead = ""
+			e.OutputTail = limitedRing(strings.Join(lines[max(0, len(lines)-12):], "\n"), true, 4096)
+		}
+		return
+	}
+	if text == "" {
+		return
+	}
+	prevBytes := e.OutputBytes
+	e.OutputBytes += len(text)
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	if prevBytes == 0 {
+		trimmed := strings.TrimSuffix(norm, "\n")
+		if trimmed != "" {
+			e.OutputLines = strings.Count(trimmed, "\n") + 1
+		}
+	} else {
+		e.OutputLines += countNewlines(norm)
+		if e.OutputLines == 0 && strings.TrimSpace(norm) != "" {
+			e.OutputLines = 1
+		}
+	}
+	// Populate OutputHead until it reaches outputRingLines (first 200 lines).
+	if countNewlines(e.OutputHead) < outputRingLines && len(e.OutputHead) < outputRingBytes {
+		e.OutputHead = limitedRing(takeFirstLines(e.OutputHead+norm, outputRingLines), false, outputRingBytes)
+	}
+	// Always keep the trailing 200 lines in OutputTail for LiveSlice & long-output folding.
+	e.OutputTail = limitedRing(takeLastLines(e.OutputTail+norm, outputRingLines), true, outputRingBytes)
+}
 
 func limited(text string, fromEnd bool) string {
 	if len(text) <= MaxEntryText {
@@ -198,6 +305,12 @@ func updateEntry(tx *sql.Tx, r domain.Run, source string, u Update) error {
 		kind = "RunSteered"
 	case u.Kind == "assistant", u.Kind == "reasoning", u.Kind == "usage":
 		kind = "TextDelta"
+	case u.Kind == "plan":
+		kind = "PlanUpdated"
+	case u.Kind == "changes":
+		kind = "TurnChanges"
+	case u.Kind == "event":
+		kind = "RuntimeEvent"
 	case u.Kind == "diagnostic":
 		kind = "Diagnostic"
 	case e.Seq == 0:
@@ -209,14 +322,25 @@ func updateEntry(tx *sql.Tx, r domain.Run, source string, u Update) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	if e.Seq == 0 {
-		e = domain.Entry{Seq: seq, ID: id, RunID: r.ID, Kind: u.Kind}
+		e = domain.Entry{Seq: seq, ID: id, RunID: r.ID, Kind: u.Kind, StartedAt: now}
 	}
 	if u.Title != "" {
 		e.Title = limited(u.Title, false)
 	}
 	if u.Status != "" {
 		e.Status = u.Status
+		if u.Status != "inProgress" && u.Status != "running" && e.EndedAt.IsZero() {
+			e.EndedAt = now
+		}
+	}
+	if u.ExitCode != nil {
+		code := *u.ExitCode
+		e.ExitCode = &code
+	}
+	if u.Kind == "tool" {
+		updateToolOutputRing(&e, u.Text, u.Append)
 	}
 	if u.Append {
 		e.Text = limited(e.Text+u.Text, u.Kind == "tool")

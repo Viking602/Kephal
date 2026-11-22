@@ -345,7 +345,9 @@ func Prepare(ctx context.Context, dataDir string, project domain.Project, thread
 }
 
 type Change struct {
-	Path, Status string
+	Path, Status   string
+	Added, Removed int  `json:",omitempty"`
+	Binary         bool `json:",omitempty"`
 }
 
 func Changes(ctx context.Context, t domain.Thread) ([]Change, error) {
@@ -356,11 +358,23 @@ func Changes(ctx context.Context, t domain.Thread) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
+	var numstats map[string]gitNumstat
+	if nsRaw, nsErr := git(ctx, t.Worktree, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", t.BaseCommit, "--"); nsErr == nil {
+		numstats = parseGitNumstatZ(nsRaw)
+	}
 	out := make([]Change, 0)
 	items := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
 	for i := 0; i+1 < len(items); i += 2 {
-		if visible(string(items[i+1])) {
-			out = append(out, Change{Path: string(items[i+1]), Status: string(items[i])})
+		p := string(items[i+1])
+		if visible(p) {
+			ns := numstats[p]
+			out = append(out, Change{
+				Path:    p,
+				Status:  string(items[i]),
+				Added:   ns.added,
+				Removed: ns.removed,
+				Binary:  ns.binary,
+			})
 		}
 	}
 	raw, err = git(ctx, t.Worktree, "ls-files", "--others", "--exclude-standard", "-z")
@@ -368,8 +382,15 @@ func Changes(ctx context.Context, t domain.Thread) ([]Change, error) {
 		return nil, err
 	}
 	for _, name := range bytes.Split(raw, []byte{0}) {
-		if visible(string(name)) {
-			out = append(out, Change{Path: string(name), Status: "?"})
+		p := string(name)
+		if visible(p) {
+			added, bin := countUntrackedFileLines(t.Worktree, p)
+			out = append(out, Change{
+				Path:   p,
+				Status: "?",
+				Added:  added,
+				Binary: bin,
+			})
 		}
 	}
 	return out, nil

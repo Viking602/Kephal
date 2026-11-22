@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,7 +18,7 @@ import (
 type slowCountingProbeAdapter struct {
 	delay  time.Duration
 	calls  atomic.Int32
-	models []domain.ModelInfo
+	info   agent.Info
 }
 
 func (a *slowCountingProbeAdapter) Probe(ctx context.Context) agent.Info {
@@ -27,16 +30,27 @@ func (a *slowCountingProbeAdapter) Probe(ctx context.Context) agent.Info {
 			return agent.Info{}
 		}
 	}
-	return agent.Info{
-		Name:      "AGY",
-		Available: true,
-		Version:   "2.0.0",
-		Models:    append([]domain.ModelInfo(nil), a.models...),
-	}
+	return a.info
 }
 
 func (a *slowCountingProbeAdapter) Execute(context.Context, agent.Spec, agent.Sink, <-chan agent.Control) agent.Outcome {
 	return agent.Result(domain.Completed, "")
+}
+
+type blockedProbeAdapter struct {
+	*slowCountingProbeAdapter
+	started chan struct{}
+	release chan struct{}
+}
+
+func (a blockedProbeAdapter) Probe(ctx context.Context) agent.Info {
+	close(a.started)
+	select {
+	case <-a.release:
+		return a.slowCountingProbeAdapter.Probe(ctx)
+	case <-ctx.Done():
+		return agent.Info{}
+	}
 }
 
 func TestProbeCachePersistsAcrossColdStartsAndDeduplicatesSingleflight(t *testing.T) {
@@ -50,8 +64,9 @@ func TestProbeCachePersistsAcrossColdStartsAndDeduplicatesSingleflight(t *testin
 	}
 	ad1 := &slowCountingProbeAdapter{
 		delay: 120 * time.Millisecond,
-		models: []domain.ModelInfo{
-			{ID: "gemini-4-neon", Name: "Gemini 4 Neon", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortHigh}},
+		info: agent.Info{
+			Available: true,
+			Models:    []domain.ModelInfo{{ID: "gemini-4-neon", Name: "Gemini 4 Neon", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortHigh}}},
 		},
 	}
 	app1, err := New(ctx, dir, db1, map[string]agent.Adapter{"agy": ad1}, cancel)
@@ -94,8 +109,9 @@ func TestProbeCachePersistsAcrossColdStartsAndDeduplicatesSingleflight(t *testin
 	defer func() { _ = db2.Close() }()
 	ad2 := &slowCountingProbeAdapter{
 		delay: 120 * time.Millisecond,
-		models: []domain.ModelInfo{
-			{ID: "gemini-4-neon", Name: "Gemini 4 Neon v2", IsDefault: true},
+		info: agent.Info{
+			Available: true,
+			Models:    []domain.ModelInfo{{ID: "gemini-4-neon", Name: "Gemini 4 Neon v2", IsDefault: true}},
 		},
 	}
 	app2, err := New(ctx2, dir, db2, map[string]agent.Adapter{"agy": ad2}, cancel2)
@@ -131,5 +147,160 @@ func TestProbeCachePersistsAcrossColdStartsAndDeduplicatesSingleflight(t *testin
 	reloaded := LoadProbeCache(dir, domain.DefaultRuntimeSettings())
 	if len(reloaded["agy"].Models) != 1 || reloaded["agy"].Models[0].Name != "Gemini 4 Neon v2" {
 		t.Fatalf("expected Force probe to persist refreshed catalog to disk, got %+v", reloaded)
+	}
+}
+
+func TestRetainCodexQuotaAfterFailedRefresh(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	account := agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro", Email: "account@example.test"}
+	quota := agent.QuotaInfo{
+		UpdatedAt: now.Add(-probeFreshTTL - time.Second).Unix(),
+		Buckets:   []agent.QuotaBucket{{WindowMinutes: 10080, ResetsAt: now.Add(time.Hour).Unix()}},
+	}
+	previous := agent.Info{Available: true, Account: &account, Quota: &quota}
+	failed := &agent.QuotaInfo{Note: "Quota request timed out"}
+	info := agent.Info{Available: true, Account: &account, Quota: failed}
+
+	retainCodexQuota(&info, previous, now)
+	if len(info.Quota.Buckets) != 1 || info.Quota.Note != failed.Note || info.Quota.UpdatedAt != quota.UpdatedAt || quota.Note != "" {
+		t.Fatalf("expected last-known quota with the refresh failure and original timestamp, got %+v", info.Quota)
+	}
+	if !codexQuotaIncomplete(info) {
+		t.Fatal("retained quota should still be eligible for an early refresh")
+	}
+
+	info.Quota = &agent.QuotaInfo{Credits: "0", UpdatedAt: now.Unix()}
+	retainCodexQuota(&info, previous, now)
+	if len(info.Quota.Buckets) != 1 || info.Quota.Credits != "0" || info.Quota.Note == "" ||
+		info.Quota.UpdatedAt != quota.UpdatedAt {
+		t.Fatalf("expected current credits alongside the previous window, got %+v", info.Quota)
+	}
+
+	info.Quota = failed
+	retainCodexQuota(&info, previous, now.Add(codexQuotaStaleTTL))
+	if info.Quota != failed {
+		t.Fatal("retained an expired snapshot")
+	}
+
+	quota.Buckets[0].ResetsAt = now.Unix()
+	retainCodexQuota(&info, previous, now)
+	if info.Quota != failed {
+		t.Fatal("retained a quota window that had already reset")
+	}
+	quota.Buckets[0].ResetsAt = now.Add(time.Hour).Unix()
+
+	otherAccount := account
+	otherAccount.Email = "other@example.test"
+	info.Account = &otherAccount
+	retainCodexQuota(&info, previous, now)
+	if info.Quota != failed {
+		t.Fatal("retained quota from a different account")
+	}
+}
+
+func TestCodexQuotaCacheRetriesEmptyResults(t *testing.T) {
+	a := &App{dataDir: t.TempDir()}
+	settings := domain.DefaultRuntimeSettings()
+	const handshake = "The app-server handshake passed."
+	const timeout = "Quota request timed out"
+	ad := &slowCountingProbeAdapter{info: agent.Info{
+		Available:  true,
+		Diagnostic: handshake,
+		Account:    &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Email: "account@example.test"},
+		Models:     []domain.ModelInfo{{ID: "test-model"}},
+	}}
+	probe := func(force bool) agent.Info {
+		return a.probeOne(t.Context(), "codex", ad, settings.ConfigFor("codex"), force)
+	}
+
+	if got := probe(false); got.Quota != nil {
+		t.Fatalf("expected an empty first response, got %+v", got.Quota)
+	}
+	ad.info.Quota = &agent.QuotaInfo{Note: timeout}
+	ad.info.Diagnostic = handshake + " " + timeout + "."
+	if got := probe(false); ad.calls.Load() != 2 || got.Quota == nil || got.Quota.Note != timeout {
+		t.Fatalf("expected an immediate retry with the live error, got %+v", got)
+	}
+
+	cacheBytes, err := os.ReadFile(filepath.Join(a.dataDir, probeCacheFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk persistedProbeCache
+	if err := json.Unmarshal(cacheBytes, &disk); err != nil {
+		t.Fatal(err)
+	}
+	for name, cached := range map[string]agent.Info{
+		"memory": a.cachedRuntimes(settings, "codex")["codex"],
+		"disk":   disk.Entries["codex"].Info,
+	} {
+		if cached.Quota != nil || cached.Diagnostic != handshake || len(cached.Models) != 1 {
+			t.Fatalf("%s cache should keep models without the empty quota response, got %+v", name, cached)
+		}
+	}
+
+	ad.info.Diagnostic = handshake
+	ad.info.Quota = &agent.QuotaInfo{
+		UpdatedAt: time.Now().Unix(),
+		Buckets:   []agent.QuotaBucket{{WindowMinutes: 10080}},
+	}
+	if got := probe(false); ad.calls.Load() != 3 || !hasQuotaData(got.Quota) {
+		t.Fatalf("expected the next query to fetch a valid quota, got %+v", got.Quota)
+	}
+	if got := probe(false); ad.calls.Load() != 3 || !hasQuotaData(got.Quota) {
+		t.Fatalf("expected a cache hit for the valid quota, got %+v", got.Quota)
+	}
+
+	lastGoodQuota := ad.info.Quota
+	ad.info.Quota = nil
+	if got := probe(true); ad.calls.Load() != 4 || !hasQuotaData(got.Quota) || got.Quota.Note == "" ||
+		got.Quota.UpdatedAt != lastGoodQuota.UpdatedAt {
+		t.Fatalf("expected an empty refresh to keep the last successful quota marked stale, got %+v", got.Quota)
+	}
+	ad.info.Quota = lastGoodQuota
+	if got := probe(false); ad.calls.Load() != 5 || !hasQuotaData(got.Quota) || got.Quota.Note != "" {
+		t.Fatalf("expected a live query after showing the last successful quota, got %+v", got.Quota)
+	}
+}
+
+func TestSupersededProbeKeepsNewerCodexQuota(t *testing.T) {
+	a := &App{dataDir: t.TempDir()}
+	settings := domain.DefaultRuntimeSettings()
+	cfg := settings.ConfigFor("codex")
+	probeResult := func(email string, used float64) *slowCountingProbeAdapter {
+		return &slowCountingProbeAdapter{info: agent.Info{
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Email: email},
+			Models:    []domain.ModelInfo{{ID: "test-model"}},
+			Quota: &agent.QuotaInfo{
+				UpdatedAt: time.Now().Unix(),
+				Buckets:   []agent.QuotaBucket{{WindowMinutes: 10080, UsedPercent: used}},
+			},
+		}}
+	}
+	older := blockedProbeAdapter{
+		slowCountingProbeAdapter: probeResult("old@example.test", 72),
+		started:                  make(chan struct{}),
+		release:                  make(chan struct{}),
+	}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		a.probeOne(t.Context(), "codex", older, cfg, false)
+	}()
+	<-older.started
+	newer := probeResult("new@example.test", 8)
+	a.probeOne(t.Context(), "codex", newer, cfg, true)
+	close(older.release)
+	<-finished
+
+	for name, info := range map[string]agent.Info{
+		"memory": a.cachedRuntimes(settings, "codex")["codex"],
+		"disk":   LoadProbeCache(a.dataDir, settings)["codex"],
+	} {
+		if info.Account == nil || info.Account.Email != newer.info.Account.Email ||
+			info.Quota == nil || len(info.Quota.Buckets) != 1 || info.Quota.Buckets[0].UsedPercent != 8 {
+			t.Fatalf("%s cache lost the newer account and quota: %+v", name, info)
+		}
 	}
 }

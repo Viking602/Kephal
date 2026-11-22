@@ -34,6 +34,7 @@ const maxLine = 8 << 20
 func Open(ctx context.Context, exe, cwd string, args []string, env []string) (*Process, error) {
 	cmd := exec.Command(exe, args...)
 	cmd.Dir, cmd.Env = cwd, env
+	platform.Hide(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

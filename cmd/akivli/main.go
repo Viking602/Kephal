@@ -41,6 +41,16 @@ func run(args []string) error {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		mode, args = args[0], args[1:]
 	}
+	if mode != "gui" && mode != "daemon" && mode != "mcp" {
+		platform.AttachParentConsole()
+	} else {
+		for _, a := range args {
+			if a == "-h" || a == "-help" || a == "--help" {
+				platform.AttachParentConsole()
+				break
+			}
+		}
+	}
 	var dataDir string
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 	flags.StringVar(&dataDir, "data-dir", os.Getenv("AKIVLI_DATA_DIR"), "local database, worktrees and artifacts")
@@ -64,7 +74,7 @@ func run(args []string) error {
 		return err
 	}
 	adapters := map[string]agent.Adapter{
-		"codex":  codex.Adapter{Executable: os.Getenv("AKIVLI_CODEX")},
+		"codex":  codex.NewAdapter(os.Getenv("AKIVLI_CODEX")),
 		"claude": claude.Adapter(os.Getenv("AKIVLI_CLAUDE")),
 		"agy":    agy.Adapter(os.Getenv("AKIVLI_AGY")),
 	}

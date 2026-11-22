@@ -69,6 +69,7 @@ func ResolveExecutable(name string) (ResolvedExecutable, error) {
 	if runtime.GOOS == "windows" && isBare {
 		if exePath, err := exec.LookPath(name + ".exe"); err == nil {
 			if abs, err := filepath.Abs(exePath); err == nil {
+				abs = CanonicalPath(abs)
 				return ResolvedExecutable{Path: abs, DisplayPath: abs}, nil
 			}
 		}
@@ -86,6 +87,7 @@ func ResolveExecutable(name string) (ResolvedExecutable, error) {
 	if err != nil {
 		return ResolvedExecutable{}, err
 	}
+	path = CanonicalPath(path)
 	if runtime.GOOS != "windows" {
 		return ResolvedExecutable{Path: path, DisplayPath: path}, nil
 	}
@@ -95,6 +97,7 @@ func ResolveExecutable(name string) (ResolvedExecutable, error) {
 	}
 	if ext == ".cmd" || ext == ".bat" {
 		if unwrapped, ok := unwrapWindowsShim(path); ok {
+			unwrapped.Path = CanonicalPath(unwrapped.Path)
 			unwrapped.DisplayPath = path
 			return unwrapped, nil
 		}
@@ -207,10 +210,17 @@ func Version(ctx context.Context, path string) (string, error) {
 }
 
 func VersionWith(ctx context.Context, path string, prefixArgs []string) (string, error) {
+	return VersionWithEnv(ctx, path, prefixArgs, nil)
+}
+
+func VersionWithEnv(ctx context.Context, path string, prefixArgs, env []string) (string, error) {
 	args := make([]string, 0, len(prefixArgs)+1)
 	args = append(args, prefixArgs...)
 	args = append(args, "--version")
 	c := exec.CommandContext(ctx, path, args...)
+	if len(env) > 0 {
+		c.Env = env
+	}
 	hide(c)
 	b, err := c.Output()
 	return strings.TrimSpace(string(b)), err
