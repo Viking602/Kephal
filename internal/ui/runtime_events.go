@@ -151,11 +151,8 @@ func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *session
 		tileBg, tileBorder, tileFg = p.SuccessSurface, p.Success.Alpha(0.24), p.Success
 	}
 
-	// Default expanded while live or compact; remember explicit user toggle in v.expanded.
+	// Start collapsed by default; remember explicit user toggle in v.expanded.
 	expKey := "plan:" + e.ID
-	if _, exists := v.expanded[expKey]; !exists {
-		v.expanded[expKey] = isLive || totalSteps <= 8
-	}
 
 	acc := ui.AccordionBase(c.Key("plan-acc-" + e.ID))
 	openPtr := syncDisclosureState(acc.Root, v.expanded, expKey)

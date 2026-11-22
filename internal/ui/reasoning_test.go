@@ -43,8 +43,8 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 		tt.Advance(50 * time.Millisecond)
 	}
 
-	// 1. Live thinking must render EXACTLY ONCE (no duplicate NowLine row), carry [Esc] 中断,
-	//    omit duration on thinking, and NOT duplicate the heading line inside the live expanded body.
+	// 1. Live thinking must render collapsed by default into ONE unified live bar (no duplicate row,
+	//    no duration on thinking, and no unasked auto-expanded body).
 	thinkCount := 0
 	headingCount := 0
 	for _, txt := range tt.Texts() {
@@ -59,10 +59,10 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 		t.Fatalf("expected exactly 1 live '思考中' row with '中断' (got thinkCount=%d), texts=%v", thinkCount, tt.Texts())
 	}
 	if headingCount != 1 {
-		t.Fatalf("expected live reasoning heading rendered once (not duplicated in body/NowLine), got %d, texts=%v", headingCount, tt.Texts())
+		t.Fatalf("expected live reasoning heading rendered once on live bar, got %d, texts=%v", headingCount, tt.Texts())
 	}
-	if !tt.HasText("default_reasoning_summary") {
-		t.Fatalf("expected live streaming reasoning body auto-expanded while inProgress, got texts=%v", tt.Texts())
+	if tt.HasText("default_reasoning_summary") {
+		t.Fatalf("expected live reasoning body collapsed by default until user expands, got texts=%v", tt.Texts())
 	}
 	if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
 		saveSnapshot(t, dir, "reasoning-live-light", tt)
@@ -73,8 +73,38 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 		tt.Frame()
 	}
 
-	// 2. Once run settles with a final reply, work header indicates "思考", and 1-click expands
-	//    straight to the thought body with "已思考" on top (no duration).
+	// 1b. Clicking the live work bar reveals the 1-line thought row STILL collapsed by default;
+	//     user clicks the thought row itself to expand its body.
+	if err := tt.Click("思考中"); err != nil {
+		t.Fatalf("click live work bar to expand: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("正在工作") || !tt.HasText("检查 Codex reasoning summary 配置") {
+		t.Fatalf("expected clicking live work bar to switch bar to '正在工作' and show collapsed thought row, got texts=%v", tt.Texts())
+	}
+	if tt.HasText("default_reasoning_summary") {
+		t.Fatalf("live thought body must NOT auto-expand when opening the turn bar, got texts=%v", tt.Texts())
+	}
+	if err := tt.Click("检查 Codex reasoning summary 配置"); err != nil {
+		t.Fatalf("click live thought row to expand body: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("default_reasoning_summary") {
+		t.Fatalf("expected clicking live thought row to reveal full thought body, got texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
+		saveSnapshot(t, dir, "reasoning-live-expanded-light", tt)
+	}
+	// Collapse back before settling to verify settled default-collapsed state.
+	if err := tt.Click("正在工作"); err != nil {
+		t.Fatalf("collapse live work bar: %v", err)
+	}
+	delete(v.expanded, "th-rs/reasoning")
+	tt.Frame()
+
+	// 2. Once run settles with a final reply, work header indicates "思考", expanding the header
+	//    reveals the 1-line collapsed thought (first line directly, no "已思考", no duration),
+	//    and clicking the thought itself opens "已思考" + full body.
 	s.snapshot.Runs[0].State = domain.Completed
 	s.snapshot.Runs[0].FinishedAt = now
 	v.history[1].Status = "completed"
@@ -97,6 +127,13 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 		t.Fatalf("click settled work header: %v", err)
 	}
 	tt.Frame()
+	if !tt.HasText("检查 Codex reasoning summary 配置") || tt.HasText("已思考") || tt.HasText("default_reasoning_summary") || tt.HasText("7.0s") {
+		t.Fatalf("expected settled thought row to stay collapsed (first line only, no '已思考'/body/duration) when opening work header, got texts=%v", tt.Texts())
+	}
+	if err := tt.Click("检查 Codex reasoning summary 配置"); err != nil {
+		t.Fatalf("click settled thought row to expand: %v", err)
+	}
+	tt.Frame()
 	if !tt.HasText("已思考") || !tt.HasText("default_reasoning_summary") {
 		t.Fatalf("expected expanded settled thought to display '已思考' header + full body, got texts=%v", tt.Texts())
 	}
@@ -104,7 +141,7 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 		saveSnapshot(t, dir, "reasoning-settled-expanded-light", tt)
 	}
 
-	// 3. Collapsing the settled thought shows ONLY the first line (no "思考" prefix, no duration).
+	// 3. Collapsing the settled thought returns to first line directly (no "已思考", no duration).
 	if err := tt.Click("已思考"); err != nil {
 		t.Fatalf("collapse settled thought: %v", err)
 	}

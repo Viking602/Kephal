@@ -177,7 +177,7 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 
 	rows := s.buildTimelineRows(thID, history)
 
-	var shortFolded, intrHasBar, intrFolded, foundExplore2, foundErrStandalone, foundRepeat2, foundPar2, foundNowLine bool
+	var shortFolded, intrHasBar, intrFolded, foundLiveHeader, foundExplore2, foundErrStandalone, foundRepeat2, foundPar2 bool
 	for _, r := range rows {
 		if r.runID == "r-short" && r.kind == timelineRowWorkHeader && len(r.folded) > 0 {
 			shortFolded = true
@@ -188,33 +188,33 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 		if r.runID == "r-intr" && r.kind == timelineRowInterruptedBar {
 			intrHasBar = true
 		}
-		if r.runID == "r-live" {
-			if r.kind == timelineRowToolGroup && len(r.tools) == 2 {
-				foundExplore2 = true
-			}
-			if r.kind == timelineRowToolStep && len(r.tools) == 1 && r.tools[0].ID == "l/err" {
-				foundErrStandalone = true
-			}
-			if r.kind == timelineRowToolStep && len(r.tools) == 2 && r.tools[0].ID == "l/rep1" {
-				foundRepeat2 = true
-			}
-			if r.kind == timelineRowToolStep && r.parallelTotal == 2 {
-				foundPar2 = true
-			}
-			if r.kind == timelineRowNowLine {
-				foundNowLine = true
+		if r.runID == "r-live" && r.kind == timelineRowWorkHeader && r.isLive {
+			foundLiveHeader = true
+			for _, f := range r.folded {
+				if f.kind == timelineRowToolGroup && len(f.tools) == 2 {
+					foundExplore2 = true
+				}
+				if f.kind == timelineRowToolStep && len(f.tools) == 1 && f.tools[0].ID == "l/err" {
+					foundErrStandalone = true
+				}
+				if f.kind == timelineRowToolStep && len(f.tools) == 2 && f.tools[0].ID == "l/rep1" {
+					foundRepeat2 = true
+				}
+				if f.kind == timelineRowToolStep && f.parallelTotal == 2 {
+					foundPar2 = true
+				}
 			}
 		}
 	}
-	if shortFolded {
-		t.Fatal("short turn (<=3 steps) must NOT fold intermediate steps")
+	if !shortFolded {
+		t.Fatal("all completed turns (including short turns) must fold intermediate steps by default")
 	}
-	if intrFolded || !intrHasBar {
-		t.Fatalf("interrupted turn must NEVER fold and must emit InterruptedBar (folded=%v bar=%v)", intrFolded, intrHasBar)
+	if !intrFolded || !intrHasBar {
+		t.Fatalf("interrupted turn must fold intermediate steps by default and emit InterruptedBar (folded=%v bar=%v)", intrFolded, intrHasBar)
 	}
-	if !foundExplore2 || !foundErrStandalone || !foundRepeat2 || !foundPar2 || !foundNowLine {
-		t.Fatalf("live trace structure mismatch: explore2=%v errStandalone=%v repeat2=%v par2=%v nowLine=%v",
-			foundExplore2, foundErrStandalone, foundRepeat2, foundPar2, foundNowLine)
+	if !foundLiveHeader || !foundExplore2 || !foundErrStandalone || !foundRepeat2 || !foundPar2 {
+		t.Fatalf("live trace structure mismatch: liveHeader=%v explore2=%v errStandalone=%v repeat2=%v par2=%v",
+			foundLiveHeader, foundExplore2, foundErrStandalone, foundRepeat2, foundPar2)
 	}
 }
 
@@ -279,39 +279,61 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Advance(500 * time.Millisecond)
 
-		if !tt.HasText("2 个文件 · 1 次搜索") {
-			t.Fatalf("expected V1 ExploreGroup summary, texts=%v", tt.Texts())
-		}
-		if !tt.HasText("定位订单取消的并发竞态路径") || tt.HasText("思考 3.0s") {
-			t.Fatalf("expected settled thought to display first line directly without '思考' or duration, texts=%v", tt.Texts())
-		}
-		if !tt.HasText("order_test.go:142: expected status=cancelled, got paid") || !tt.HasText("完整输出 · 48 行") {
-			t.Fatalf("expected auto-expanded error lines & full output button, texts=%v", tt.Texts())
-		}
-		if tt.HasText("TestOrderCancel 失败") || tt.HasText("1 失败") {
-			t.Fatalf("expected no redundant error title banner or right-side failure badge, texts=%v", tt.Texts())
-		}
+		// Default live turn is collapsed into ONE unified calm bar (zero unasked expansion).
 		testingCount := 0
 		for _, txt := range tt.Texts() {
 			if txt == "正在测试" {
 				testingCount++
 			}
 		}
-		if testingCount != 1 || !tt.HasText("中断") {
-			t.Fatalf("expected single non-duplicated 正在测试 row with Esc 中断 (got count=%d), texts=%v", testingCount, tt.Texts())
+		if testingCount != 1 || !tt.HasText("6 步") || !tt.HasText("中断") {
+			t.Fatalf("expected single collapsed live bar ('正在测试' + '6 步' + '中断', count=%d), texts=%v", testingCount, tt.Texts())
 		}
-		if !tt.HasText("--- PASS: TestOrderCancelConcurrent (0.31s)") {
-			t.Fatalf("expected 3-line LiveSlice under >=3s running command, texts=%v", tt.Texts())
+		if tt.HasText("2 个文件 · 1 次搜索") || tt.HasText("--- PASS: TestOrderCancelConcurrent (0.31s)") {
+			t.Fatalf("live turn steps must stay collapsed by default until user clicks to expand, texts=%v", tt.Texts())
+		}
+		if dir != "" {
+			saveSnapshot(t, dir, "v3-live-collapsed-light", tt)
+			s.prefs.Appearance = "dark"
+			tt.Advance(80 * time.Millisecond)
+			saveSnapshot(t, dir, "v3-live-collapsed-dark", tt)
+			s.prefs.Appearance = "light"
+			tt.Advance(80 * time.Millisecond)
+		}
+
+		// User clicks the live work bar to inspect live steps on demand.
+		v.expanded["work-hdr/"+runID] = true
+		tt.Advance(240 * time.Millisecond)
+
+		if !tt.HasText("2 个文件 · 1 次搜索") {
+			t.Fatalf("expected V1 ExploreGroup summary when live bar expanded, texts=%v", tt.Texts())
+		}
+		if !tt.HasText("定位订单取消的并发竞态路径") || tt.HasText("思考 3.0s") {
+			t.Fatalf("expected settled thought to display first line directly without '思考' or duration, texts=%v", tt.Texts())
+		}
+		if tt.HasText("order_test.go:142: expected status=cancelled, got paid") || tt.HasText("order_service.go") {
+			t.Fatalf("failed test output and multi-file edit chips must stay collapsed until clicked, texts=%v", tt.Texts())
+		}
+		if tt.HasText("TestOrderCancel 失败") || tt.HasText("1 失败") {
+			t.Fatalf("expected no redundant error title banner or right-side failure badge, texts=%v", tt.Texts())
+		}
+		if tt.HasText("--- PASS: TestOrderCancelConcurrent (0.31s)") {
+			t.Fatalf("running command must not auto-expand LiveSlice output until user clicks the step, texts=%v", tt.Texts())
 		}
 		if dir != "" {
 			saveSnapshot(t, dir, "v3-live-trace-light", tt)
 			s.prefs.Appearance = "dark"
 			tt.Advance(80 * time.Millisecond)
 			saveSnapshot(t, dir, "v3-live-trace-dark", tt)
-			// Verify expanded command inspector renders cleanly as a flat borderless left rail (zero card box).
 			s.prefs.Appearance = "light"
-			v.expanded["a/fail"] = true
-			tt.Advance(220 * time.Millisecond)
+		}
+		// Clicking a failed step opens its flat borderless inspector on demand.
+		v.expanded["a/fail"] = true
+		tt.Advance(220 * time.Millisecond)
+		if !tt.HasText("order_test.go:142: expected status=cancelled, got paid") {
+			t.Fatalf("expected failed step output when user clicks to expand, texts=%v", tt.Texts())
+		}
+		if dir != "" {
 			saveSnapshot(t, dir, "v3-expanded-inspector-light", tt)
 		}
 	}

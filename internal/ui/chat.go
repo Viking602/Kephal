@@ -870,7 +870,7 @@ func (s *desktop) timelineListRows(threadID string, v *sessionView) []timelineLi
 				gap = 2
 			case row.kind == timelineRowNowLine || row.kind == timelineRowInterruptedBar:
 				gap = 6
-			case row.kind == timelineRowSubagentGroup && (isTraceStepRow(prev) || prev.kind == timelineRowLiveStatus):
+			case row.kind == timelineRowSubagentGroup && (isTraceStepRow(prev) || prev.kind == timelineRowLiveStatus || prev.kind == timelineRowWorkHeader):
 				gap = 6
 			case row.kind == timelineRowChanges:
 				gap = 10
@@ -921,7 +921,7 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 	switch model.kind {
 	case timelineRowWorkHeader:
 		if model.isLive {
-			s.workHeaderRow(c, p, t, v, *model)
+			s.v1LiveWorkBar(c, p, t, v, *model)
 		} else {
 			s.v1TurnSummary(c, p, t, v, *model)
 		}
@@ -943,10 +943,14 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		if row.folded {
 			switch model.entry.Kind {
 			case "reasoning":
+				activeRun := false
+				if r, ok := s.run(model.runID); ok && (r.State == domain.Running || r.State == domain.Dispatching || r.State == domain.Cancelling) {
+					activeRun = true
+				}
 				if len(model.tools) > 1 {
-					s.reasoningGroupEntry(c, p, t, v, model.tools, false)
+					s.reasoningGroupEntry(c, p, t, v, model.tools, activeRun)
 				} else {
-					s.reasoningEntry(c, p, t, v, model.entry, false)
+					s.reasoningEntry(c, p, t, v, model.entry, activeRun)
 				}
 				return
 			case "assistant":
@@ -1241,26 +1245,58 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		runState := s.runStateFor(runID)
 
 		if isLive {
-			// Active V1 Breathing Trace turn:
-			// Quiet agent identity row at top, live steps/groups/subagents in the middle,
-			// and ONE bottom NowLine (`timelineRowNowLine`) as the sole "is it alive" bar!
 			if hasActive && runID == activeRun.ID {
 				emittedActive = true
 			}
-			_ = startedAt
+			if runState == domain.NeedsReconcile {
+				out = append(out, timelineRow{
+					kind:   timelineRowLiveStatus,
+					key:    "live-status/" + runID,
+					runID:  runID,
+					isLive: true,
+				})
+				out = append(out, body...)
+				continue
+			}
+
+			// Compact live turn: fold intermediate work steps inside ONE clickable live work bar
+			// (work-hdr/<runID>) so running turns stay calm and zero-jump by default; users can
+			// click to expand live steps anytime. Keep subagents, steers, plans/events, and any
+			// trailing streaming assistant reply visible below the bar.
+			trailStart := len(body)
+			for trailStart > 0 && body[trailStart-1].kind == timelineRowEntry && body[trailStart-1].entry.Kind == "assistant" {
+				trailStart--
+			}
+			liveTrailingReplies := body[trailStart:]
+
+			var liveFolded []timelineRow
+			var liveInline []timelineRow
+			for _, b := range body[:trailStart] {
+				switch b.kind {
+				case timelineRowToolGroup, timelineRowToolStep:
+					liveFolded = append(liveFolded, b)
+				case timelineRowEntry:
+					if b.entry.Kind == "reasoning" || b.entry.Kind == "assistant" {
+						liveFolded = append(liveFolded, b)
+					} else {
+						liveInline = append(liveInline, b)
+					}
+				default:
+					liveInline = append(liveInline, b)
+				}
+			}
+
 			out = append(out, timelineRow{
-				kind:   timelineRowLiveStatus,
-				key:    "live-status/" + runID,
-				runID:  runID,
-				isLive: true,
+				kind:       timelineRowWorkHeader,
+				key:        "work-hdr/" + runID,
+				runID:      runID,
+				isLive:     true,
+				startedAt:  startedAt,
+				folded:     liveFolded,
+				traceStats: s.collectTurnTraceStats(body, nil),
 			})
-			out = append(out, body...)
-			out = append(out, timelineRow{
-				kind:   timelineRowNowLine,
-				key:    "now-line/" + runID,
-				runID:  runID,
-				isLive: true,
-			})
+			out = append(out, liveInline...)
+			out = append(out, liveTrailingReplies...)
 			continue
 		}
 
@@ -1304,8 +1340,8 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			}
 		}
 
-		// SPEC §5.7 / §5.8: Interrupted turns NEVER fold! Keep every executed step visible
-		// plus a bottom V1 interrupted continuation bar (`v1InterruptedBar`).
+		// Interrupted turns fold intermediate work into the work header by default
+		// and keep the bottom continuation bar (`v1InterruptedBar`) directly visible.
 		if isInterruptedTurn {
 			var intrDetail domain.Entry
 			for _, tr := range trailingResults {
@@ -1314,16 +1350,26 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 					break
 				}
 			}
-			if len(workAndReply) > 0 || duration > 0 || len(warnings[runID]) > 0 {
+			var intrFolded []timelineRow
+			var intrInline []timelineRow
+			for _, b := range workAndReply {
+				if b.kind == timelineRowEntry && b.entry.Kind == "steer" {
+					intrInline = append(intrInline, b)
+				} else {
+					intrFolded = append(intrFolded, b)
+				}
+			}
+			if len(intrFolded) > 0 || duration > 0 || len(warnings[runID]) > 0 {
 				out = append(out, timelineRow{
 					kind:       timelineRowWorkHeader,
 					key:        "work-hdr/" + runID,
 					runID:      runID,
+					folded:     intrFolded,
 					duration:   duration,
 					traceStats: traceStats,
 				})
 			}
-			out = append(out, workAndReply...)
+			out = append(out, intrInline...)
 			out = append(out, timelineRow{
 				kind:       timelineRowInterruptedBar,
 				key:        "intr-bar/" + runID,
@@ -1344,16 +1390,27 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			continue
 		}
 
-		// SPEC §5.7 / §5.8: Failed turns and steered turns keep all executed steps visible in place.
+		// Failed turns and steered turns keep steering messages and final failure notices
+		// visible directly, while folding intermediate tool/reasoning steps by default.
 		if isFailedTurn || hasSteer {
+			var fFolded []timelineRow
+			var fInline []timelineRow
+			for _, b := range workAndReply {
+				if b.kind == timelineRowEntry && (b.entry.Kind == "steer" || b.entry.Kind == "assistant") {
+					fInline = append(fInline, b)
+				} else {
+					fFolded = append(fFolded, b)
+				}
+			}
 			out = append(out, timelineRow{
 				kind:       timelineRowWorkHeader,
 				key:        "work-hdr/" + runID,
 				runID:      runID,
+				folded:     fFolded,
 				duration:   duration,
 				traceStats: traceStats,
 			})
-			out = append(out, workAndReply...)
+			out = append(out, fInline...)
 			out = append(out, trailingResults...)
 			if turnChanges != nil {
 				out = append(out, timelineRow{
@@ -1403,18 +1460,9 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			}
 		}
 
-		// SPEC §5.7 Short Turn Rule:
-		// Fold intermediate steps into the 32px TurnSummary receipt ONLY when >3 steps
-		// (or has subagents / reasoning thoughts / earlier preamble messages);
-		// simple short turns (≤3 steps, no subagents/thoughts) stay crisp & inline!
-		hasPreamble := false
-		for _, r := range interSteps {
-			if r.kind == timelineRowEntry && r.entry.Kind == "assistant" {
-				hasPreamble = true
-				break
-			}
-		}
-		shouldFold := len(interSteps) > 0 && (traceStats.Steps > 3 || traceStats.Subagents > 0 || traceStats.ThoughtCount > 0 || hasPreamble)
+		// Always fold completed intermediate work (tools, thoughts, subagents, preambles)
+		// inside the TurnSummary receipt by default so short turns never pop open on completion.
+		shouldFold := len(interSteps) > 0
 
 		if shouldFold {
 			out = append(out, timelineRow{
@@ -1460,31 +1508,33 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		}
 	}
 	if hasActive && !emittedActive {
-		out = append(out, timelineRow{
-			kind:   timelineRowLiveStatus,
-			key:    "live-status/" + activeRun.ID,
-			runID:  activeRun.ID,
-			isLive: true,
-		})
-		out = append(out, timelineRow{
-			kind:   timelineRowNowLine,
-			key:    "now-line/" + activeRun.ID,
-			runID:  activeRun.ID,
-			isLive: true,
-		})
+		if activeRun.State == domain.NeedsReconcile {
+			out = append(out, timelineRow{
+				kind:   timelineRowLiveStatus,
+				key:    "live-status/" + activeRun.ID,
+				runID:  activeRun.ID,
+				isLive: true,
+			})
+		} else {
+			out = append(out, timelineRow{
+				kind:      timelineRowWorkHeader,
+				key:       "work-hdr/" + activeRun.ID,
+				runID:     activeRun.ID,
+				isLive:    true,
+				startedAt: activeRun.StartedAt,
+			})
+		}
 	}
 	placeTurnWarnings(out, warnings)
 	return out
 }
 
 func placeTurnWarnings(rows []timelineRow, warnings map[string][]string) {
-	// For an active run, anchor warnings directly on its unified live status header
-	// so we never render a duplicate agent header row on streaming/preamble replies.
-	// Once the run settles (liveStatusRow disappears), anchor warnings on the final
-	// visible reply header (or fall back to the work header if there is no reply).
+	// For an active run, anchor warnings directly on its unified live work/status bar.
+	// Once settled, anchor warnings on the final visible reply header (or fall back to work header).
 	for i := range rows {
 		row := &rows[i]
-		if row.kind != timelineRowLiveStatus {
+		if row.kind != timelineRowLiveStatus && !(row.kind == timelineRowWorkHeader && row.isLive) {
 			continue
 		}
 		if messages := warnings[row.runID]; len(messages) > 0 {
@@ -1802,13 +1852,7 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 			Height(23).Padding(0, 8, 0, 8).Gap(5).Radius(7).
 			AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition).
 			OnClick(func() {
-				willOpen := !v.expanded[row.key]
 				v.toggleTimelineDetails(row.key)
-				// Single-click convenience: if this turn only folded a single reasoning block,
-				// open its thought body immediately when expanding the work pill.
-				if willOpen && len(row.folded) == 1 && row.folded[0].kind == timelineRowEntry && row.folded[0].entry.Kind == "reasoning" {
-					v.expanded[row.folded[0].entry.ID+"/reasoning"] = true
-				}
 			})
 		pillBg := p.Surface.Alpha(0.75)
 		pillBorder := p.BorderSubtle

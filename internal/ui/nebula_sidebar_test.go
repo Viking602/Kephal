@@ -149,69 +149,85 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(240 * time.Millisecond)
-	if !tt.HasText("思考中") || !tt.HasText("Checking current workspace") {
-		t.Fatalf("expected live reasoning row, texts=%v", tt.Texts())
+	if !tt.HasText("思考中") || !tt.HasText("Checking current workspace") || !tt.HasText("中断") {
+		t.Fatalf("expected collapsed live work bar with 思考中 + heading + 中断, texts=%v", tt.Texts())
+	}
+	stop0, okStop0 := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStop0 {
+		t.Fatal("expected [Esc] 中断 button on live work bar")
 	}
 
-	// 1. Reasoning finishes -> 80ms inter-command gap must NOT false-flash a standalone NowLine!
+	// 1. Reasoning finishes and rapid consecutive commands arrive (rg -> git status --short).
+	//    The live work bar stays collapsed (zero height jump, [Esc] 中断 never moves vertically)
+	//    and morphs cleanly after its 320ms anti-strobe dwell.
 	v.history[1].Status = "completed"
 	v.history[1].EndedAt = tt.Now()
-	tt.Frame()
-	tt.Advance(80 * time.Millisecond)
-	if !tt.FramePending() {
-		t.Fatal("expected smooth live->settled transition animation on reasoning row at 80ms")
-	}
-	if tt.HasText("中断") {
-		t.Fatalf("expected anti-flicker dwell to suppress premature NowLine during 80ms inter-step gap, texts=%v", tt.Texts())
-	}
-
-	// 2. Rapid consecutive explore commands (rg -> git status -> git diff) promote smoothly with FlipSlot hold.
 	v.history = append(v.history,
 		domain.Entry{Seq: 3, ID: "tm-rg", RunID: runID, Kind: "tool", Title: `Shell · rg -n "traceRow" internal/ui`, Status: "completed (0)", StartedAt: tt.Now().Add(-500 * time.Millisecond), EndedAt: tt.Now(), Text: "a.go:1:x\n"},
 		domain.Entry{Seq: 4, ID: "tm-g1", RunID: runID, Kind: "tool", Title: "Shell · git status --short", Status: "inProgress", StartedAt: tt.Now()},
 	)
 	tt.Frame()
-	tt.Advance(90 * time.Millisecond)
-	if !tt.HasText("正在探索") || !tt.HasText("中断") {
-		t.Fatalf("expected live ExploreGroup with 正在探索 + 中断, texts=%v", tt.Texts())
+	tt.Advance(360 * time.Millisecond)
+	if !tt.HasText("正在查 git") || !tt.HasText("status --short") || !tt.HasText("2 步") {
+		t.Fatalf("expected collapsed live bar to morph cleanly to git status --short (2 步), texts=%v", tt.Texts())
+	}
+	if tt.HasText("1 次搜索 · git 1") {
+		t.Fatalf("intermediate explore group must remain collapsed by default during live run, texts=%v", tt.Texts())
+	}
+	stop1, _ := tt.AccessByRole(ui.RoleButton, "中断")
+	if dy := stop1.Bounds.Y - stop0.Bounds.Y; dy < -1 || dy > 1 {
+		t.Fatalf("expected zero vertical jump on live work bar across command switch: y0=%.1f y1=%.1f", stop0.Bounds.Y, stop1.Bounds.Y)
 	}
 	dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR")
 	if dir != "" {
-		saveSnapshot(t, dir, "trace-motion-1-exploring", tt)
+		saveSnapshot(t, dir, "trace-motion-1-collapsed", tt)
 	}
 
-	// Complete git status -> FlipSlot holds smoothly for 350ms without collapsing before git diff starts.
+	// 2. Complete git status -> during 100ms inter-command gap, live bar holds calmly without strobing to 思考中.
 	v.history[3].Status = "completed (0)"
 	v.history[3].EndedAt = tt.Now()
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 	if !tt.HasText("status --short") {
-		t.Fatalf("expected FlipSlot to hold calmly across 100ms inter-command gap, texts=%v", tt.Texts())
+		t.Fatalf("expected live bar dwell to hold status --short across 100ms inter-command gap, texts=%v", tt.Texts())
 	}
 
-	// Start git diff 100ms later -> after FlipSlot's 400ms readability dwell, odometer-flips smoothly inside the same FlipSlot.
+	// 3. Start git diff 100ms later -> after 320ms dwell, bar smoothly transitions in-place to git diff --stat (3 步).
 	v.history = append(v.history,
 		domain.Entry{Seq: 5, ID: "tm-g2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
 	)
 	tt.Frame()
-	tt.Advance(260 * time.Millisecond)
-	if !tt.HasText("diff --stat") {
-		t.Fatalf("expected FlipSlot to transition to git diff --stat, texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "trace-motion-2-flip", tt)
+	tt.Advance(360 * time.Millisecond)
+	if !tt.HasText("diff --stat") || !tt.HasText("3 步") {
+		t.Fatalf("expected live bar to transition cleanly to git diff --stat (3 步), texts=%v", tt.Texts())
 	}
 
-	// Complete git diff and wait > 400ms -> FlipSlot smoothly folds and NowLine "思考中" + "中断" fades in.
+	// 4. User clicks the live bar to expand intermediate live steps on demand, then collapses back.
+	if err := tt.Click("正在查 git"); err != nil {
+		t.Fatalf("click live work bar to expand: %v", err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("1 次搜索 · git 2") {
+		t.Fatalf("expected expanded live trace to reveal explore group on demand, texts=%v", tt.Texts())
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "trace-motion-2-expanded", tt)
+	}
+	if err := tt.Click("正在工作"); err != nil {
+		t.Fatalf("collapse live work bar: %v", err)
+	}
+	tt.Advance(240 * time.Millisecond)
+
+	// 5. Complete git diff and wait > 320ms -> calm 思考中 + 中断 remains anchored.
 	v.history[4].Status = "completed (0)"
 	v.history[4].EndedAt = tt.Now()
 	tt.Frame()
-	tt.Advance(420 * time.Millisecond)
-	if !tt.HasText("中断") {
-		t.Fatalf("expected calm NowLine ('思考中' + '中断') after dwell elapses, texts=%v", tt.Texts())
+	tt.Advance(360 * time.Millisecond)
+	if !tt.HasText("思考中") || !tt.HasText("中断") {
+		t.Fatalf("expected calm 思考中 + 中断 after dwell elapses, texts=%v", tt.Texts())
 	}
 
-	// Run completes -> trace folds cleanly and settles strictly to 0 FPS.
+	// 6. Run completes -> work bar morphs in-place to settled receipt and settles strictly to 0 FPS.
 	s.snapshot.Runs[0].State = domain.Completed
 	s.snapshot.Runs[0].FinishedAt = tt.Now()
 	v.history = append(v.history, domain.Entry{

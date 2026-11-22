@@ -1164,10 +1164,18 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		for range 8 {
 			tt.Advance(24 * time.Millisecond)
 		}
-		// V1 Breathing Trace: read/search/list join ExploreGroup (`探索` + `1 个文件 · 1 次搜索 · 列目录 1`),
-		// while non-readonly git and failed python3 script stand cleanly outside with auto-expanded ErrorCard.
+		// Default live turn stays collapsed into ONE calm live bar above the streaming reply.
+		if !tt.HasText("正在回复") || !tt.HasText("5 步") || !tt.HasText("中断") {
+			t.Fatalf("expected collapsed live work bar ('正在回复' + '5 步' + '中断'), got texts=%v", tt.Texts())
+		}
+		if tt.HasText("1 个文件 · 1 次搜索 · 列目录 1") {
+			t.Fatalf("live intermediate steps should stay collapsed by default, got texts=%v", tt.Texts())
+		}
+		// Expand live work bar on demand to verify ExploreGroup & standalone python script step.
+		v.expanded["work-hdr/run-1"] = true
+		tt.Frame()
 		if !tt.HasText("1 个文件 · 1 次搜索 · 列目录 1") || !tt.HasText("运行脚本") {
-			t.Fatalf("expected V1 ExploreGroup summary and standalone python script step, got texts=%v", tt.Texts())
+			t.Fatalf("expected V1 ExploreGroup summary and standalone python script step when expanded, got texts=%v", tt.Texts())
 		}
 		if tt.HasText("completed (0)") || tt.HasText("| sort") {
 			t.Fatal("tool group leaked raw shell pipes or noisy completed (0) badges")
@@ -1879,7 +1887,8 @@ func TestToolCardMultiLineAndLightbulbIcon(t *testing.T) {
 			Text:   "123",
 		},
 	}
-	// Pre-expand group and both multi-line tools to inspect unified terminal cards & labels
+	// Pre-expand live work bar, group, and both multi-line tools to inspect unified terminal cards & labels
+	v.expanded["work-hdr/run-ml"] = true
 	v.expanded["ml/t1/group"] = true
 	v.expanded["ml/t1"] = true
 	v.expanded["ml/t2"] = true
@@ -2213,21 +2222,31 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 		t.Fatal("settled turn intermediate tools should be folded inside the work receipt by default")
 	}
 
-	// 2. Live turn shows quiet AGY top header ABOVE tools and ONE bottom V1 NowLine (思考中 + 中断, no thinking timer) BELOW tools.
-	liveTools, okTools := tt.Find("2 个文件")
+	// 2. Live turn stays collapsed by default into ONE unified live bar ('思考中' + '3 步' + '中断', no thinking timer).
 	liveStop, okStop := tt.AccessByRole(ui.RoleButton, "中断")
-	if !okStop || !okTools || !tt.HasText("思考中") {
-		t.Fatalf("expected live ExploreGroup ('2 个文件') and bottom V1 NowLine ('思考中' + '中断') (stop=%v tools=%v)", okStop, okTools)
+	if !okStop || !tt.HasText("思考中") || !tt.HasText("3 步") {
+		t.Fatalf("expected collapsed live work bar ('思考中' + '3 步' + '中断') (stop=%v), texts=%v", okStop, tt.Texts())
+	}
+	if tt.HasText("2 个文件") {
+		t.Fatal("live turn tools should remain collapsed by default until user clicks to expand")
 	}
 	if tt.HasText("24s") {
-		t.Fatal("thinking NowLine must not display elapsed timer")
+		t.Fatal("thinking live bar must not display elapsed timer")
 	}
 	if tt.HasText("正在工作 24 秒") {
 		t.Fatal("live turn must not duplicate the timer in a separate working header")
 	}
-	if !(liveTools.Y < liveStop.Bounds.Y) {
-		t.Fatalf("expected bottom V1 NowLine below live tools, got tools.Y=%.1f stop.Y=%.1f",
-			liveTools.Y, liveStop.Bounds.Y)
+
+	// 3. Clicking the live work bar expands live tools cleanly directly BELOW the bar.
+	if err := tt.Click("思考中"); err != nil {
+		t.Fatalf("click live work bar to expand: %v", err)
+	}
+	tt.Frame()
+	liveTools, okTools := tt.Find("2 个文件")
+	liveStop, _ = tt.AccessByRole(ui.RoleButton, "中断")
+	if !okTools || !(liveStop.Bounds.Y < liveTools.Y) {
+		t.Fatalf("expected expanded live tools ('2 个文件') directly below live work bar, got stop.Y=%.1f tools.Y=%.1f ok=%v",
+			liveStop.Bounds.Y, liveTools.Y, okTools)
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
@@ -2831,7 +2850,8 @@ func TestCodexSubAgentMojibakeRepairAndNoOverviewCard(t *testing.T) {
 		t.Fatalf("unexpected parsed Codex subAgentActivity info: %+v", info)
 	}
 
-	// Expand both the shell command group/row and the Codex subagent card.
+	// Expand live work bar, shell command group/row, and Codex subagent card.
+	v.expanded["work-hdr/run-codex-sub"] = true
 	v.expanded["c1/ps-mojibake/group"] = true
 	v.expanded["c1/ps-mojibake"] = true
 	v.expanded["sub:c1/codex-sub"] = true
@@ -2953,6 +2973,7 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	v.expanded["work-hdr/run-edit-done"] = true
 	v.expanded["e1/fc/group"] = true
 	v.expanded["e1/fc"] = true
+	v.expanded["work-hdr/run-edit-live"] = true
 	v.expanded["e2/live-fc/group"] = true
 
 	tt := ui.NewTester(s.view, 1180, 860)

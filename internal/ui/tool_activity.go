@@ -2524,14 +2524,13 @@ func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key st
 		open    bool
 		last    bool
 		userSet bool
-		wasLive bool
 	}
 	st := ui.Local(el, "open:"+key, func() reasoningDisclosureState {
-		cur := live
+		cur := false
 		if explicit, ok := expanded[key]; ok {
 			cur = explicit
 		}
-		return reasoningDisclosureState{open: cur, last: cur, wasLive: live}
+		return reasoningDisclosureState{open: cur, last: cur}
 	})
 	if st.open != st.last {
 		st.userSet = true
@@ -2541,10 +2540,7 @@ func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key st
 		st.open = expanded[key]
 	} else if explicit, ok := expanded[key]; ok {
 		st.open = explicit
-	} else if live != st.wasLive {
-		st.open = live
 	}
-	st.wasLive = live
 	st.last = st.open
 	return &st.open
 }
@@ -2679,7 +2675,7 @@ func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread,
 }
 
 // reasoningEntry renders a single reasoning step on the unified trace axis:
-// - live: breathing Sparkles + "思考中" + first line (no duration), with sibling [Esc] 中断 when tail.
+// - live: breathing Sparkles + "思考中" + first line (no duration, collapsed by default; click to expand).
 // - settled collapsed: crisp Sparkles + first line directly truncated with … (no "思考" prefix, no duration).
 // - settled expanded: crisp Sparkles + "已思考" header + full untruncated thought body below.
 func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry, isRunActive bool) {
@@ -2699,15 +2695,6 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 	zh := s.isZH()
 	firstLine := cleanReasoningFirstLine(body)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-
-	ownsNowStop := false
-	stopRunID := ""
-	if live {
-		if run, info, ok := s.activeRunNowOwner(e.RunID, v.history, c.Now()); ok && info.owner == nowOwnerReasoning && info.ownerEntryID == e.ID {
-			ownsNowStop = true
-			stopRunID = run.ID
-		}
-	}
 
 	displayBody := body
 	if live {
@@ -2746,20 +2733,11 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 		sec := acc.Item(openPtr)
 		prog := sec.Progress()
 
-		rightPad := float32(6)
-		if ownsNowStop {
-			if zh {
-				rightPad = 76
-			} else {
-				rightPad = 104
-			}
-		}
-
-		tr := sec.Trigger.FillWidth().Height(26).Padding(0, rightPad, 0, 4).
+		tr := sec.Trigger.FillWidth().Height(26).Padding(0, 6, 0, 4).
 			Gap(8).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
 		if hasPanel {
 			tr.Cursor(ui.CursorPointer)
-			if tr.Hovered() || (open && !live) {
+			if tr.Hovered() || open {
 				tr.Background(p.SurfaceHover.Alpha(0.68))
 			}
 		} else {
@@ -2825,13 +2803,6 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 			}
 		})
 
-		if ownsNowStop {
-			ui.Box(c.Key("v1-stop-think-"+e.ID)).Absolute().Top(2).Right(4).Height(22).AlignItems(ui.Center).
-				Transition(traceStopBtnTransition(p, reduceMotion)).Children(func() {
-				s.v1InterruptButton(c, p, stopRunID, zh)
-			})
-		}
-
 		if hasPanel {
 			panel := sec.Panel(func() {
 				borderCol := p.BorderSubtle
@@ -2845,7 +2816,7 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 						Variant:     lmarkdown.Chat,
 						FontSize:    12.5,
 						LineHeight:  1.52,
-						Animated:    live,
+						Animated:    live && !reduceMotion,
 						Smoothing:   lmarkdown.Balanced,
 						Granularity: lmarkdown.ByChar,
 					})
