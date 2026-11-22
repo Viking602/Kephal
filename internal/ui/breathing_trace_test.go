@@ -285,8 +285,11 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		if !tt.HasText("定位订单取消的并发竞态路径") || tt.HasText("思考 3.0s") {
 			t.Fatalf("expected settled thought to display first line directly without '思考' or duration, texts=%v", tt.Texts())
 		}
-		if !tt.HasText("TestOrderCancel 失败") || !tt.HasText("完整输出 · 48 行") {
-			t.Fatalf("expected auto-expanded ErrorCard with key lines & full output button, texts=%v", tt.Texts())
+		if !tt.HasText("order_test.go:142: expected status=cancelled, got paid") || !tt.HasText("完整输出 · 48 行") {
+			t.Fatalf("expected auto-expanded error lines & full output button, texts=%v", tt.Texts())
+		}
+		if tt.HasText("TestOrderCancel 失败") || tt.HasText("1 失败") {
+			t.Fatalf("expected no redundant error title banner or right-side failure badge, texts=%v", tt.Texts())
 		}
 		testingCount := 0
 		for _, txt := range tt.Texts() {

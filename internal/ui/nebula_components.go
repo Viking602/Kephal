@@ -290,9 +290,9 @@ func nebulaSessionStatusColor(dark bool, kind string) ui.Color {
 		return ui.Hex("#9A4A06")
 	case "running":
 		if dark {
-			return ui.Hex("#22D3EE")
+			return ui.Hex("#60A5FA")
 		}
-		return ui.Hex("#0E7490")
+		return ui.Hex("#2563EB")
 	case "confirm":
 		if dark {
 			return ui.Hex("#F472B6")

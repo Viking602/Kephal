@@ -91,13 +91,13 @@ type palette struct {
 	InfoSurface    ui.Color
 
 	// V1 Breathing Trace (tool-calls-v3 §5.10) tokens
-	RunAccent   ui.Color // --st-run: #0E7490 (light) / #22D3EE (dark)
+	RunAccent   ui.Color // --st-run: #2563EB (light) / #60A5FA (dark)
 	OkText      ui.Color // --ok:     #047857 (light) / #34D399 (dark)
 	DiffAdd     ui.Color // --add:    #047857 (light) / #34D399 (dark)
 	DiffDel     ui.Color // --del:    #BE123C (light) / #FB7185 (dark)
 	FailAccent  ui.Color // --st-fail:#BE123C (light) / #F87171 (dark)
 	WaitAccent  ui.Color // --st-wait:#9A4A06 (light) / #FBBF24 (dark)
-	HighlightBg ui.Color // --hl:     rgba(8,145,178,.12) / rgba(34,211,238,.18)
+	HighlightBg ui.Color // --hl:     rgba(37,99,235,.10) / rgba(96,165,250,.16)
 
 	TerminalBg     ui.Color
 	TerminalFg     ui.Color
@@ -584,21 +584,21 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 
 	// V1 Breathing Trace (tool-calls-v3 §5.10) state & highlight tokens.
 	if dark {
-		p.RunAccent = ui.Hex("#22D3EE")
+		p.RunAccent = ui.Hex("#60A5FA")
 		p.OkText = ui.Hex("#34D399")
 		p.DiffAdd = ui.Hex("#34D399")
 		p.DiffDel = ui.Hex("#FB7185")
 		p.FailAccent = ui.Hex("#F87171")
 		p.WaitAccent = ui.Hex("#FBBF24")
-		p.HighlightBg = ui.RGBA(34, 211, 238, 0.18)
+		p.HighlightBg = ui.RGBA(96, 165, 250, 0.16)
 	} else {
-		p.RunAccent = ui.Hex("#0E7490")
+		p.RunAccent = ui.Hex("#2563EB")
 		p.OkText = ui.Hex("#047857")
 		p.DiffAdd = ui.Hex("#047857")
 		p.DiffDel = ui.Hex("#BE123C")
 		p.FailAccent = ui.Hex("#BE123C")
 		p.WaitAccent = ui.Hex("#9A4A06")
-		p.HighlightBg = ui.RGBA(8, 145, 178, 0.12)
+		p.HighlightBg = ui.RGBA(37, 99, 235, 0.10)
 	}
 
 	if prefs.HighContrast {

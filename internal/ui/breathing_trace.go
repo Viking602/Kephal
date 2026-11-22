@@ -711,21 +711,6 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 		return
 
 	case pt.IsRealError:
-		errTxt := pt.ResultText
-		if errTxt == "" {
-			if pt.ErrorTitle != "" {
-				errTxt = pt.ErrorTitle
-			} else if pt.ExitCode != nil && *pt.ExitCode != 0 {
-				if zh {
-					errTxt = fmt.Sprintf("退出码 %d", *pt.ExitCode)
-				} else {
-					errTxt = fmt.Sprintf("exit %d", *pt.ExitCode)
-				}
-			} else {
-				errTxt = s.tr("failed")
-			}
-		}
-		ui.Text(c, errTxt).FontSize(11.5).FontWeight(600).TextColor(p.FailAccent).SingleLine().Ellipsis("…").MaxWidth(200).Shrink(0)
 		if dur >= time.Second && !narrow {
 			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
 				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
@@ -783,27 +768,20 @@ func v1LiveSlice(c *ui.Context, p palette, key string, lines []string) {
 }
 
 // v1ErrorCard renders a flat borderless red left-rail diagnostic block directly beneath
-// a failed step with extracted key lines and ghost action links (no card box).
+// a failed step with extracted key lines and ghost action links (no card box, no redundant error banner).
 func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, totalLines int) {
 	zh := s.isZH()
-	title := pt.ErrorTitle
-	if title == "" {
-		title = s.tr("Command failed")
-	}
 	rawOut := strings.Trim(platform.RepairMojibake(e.Text), "\r\n")
 	keyLines := pt.ErrorKeyLines
 	if len(keyLines) == 0 && rawOut != "" {
 		keyLines = fallbackTailLines(nil, nonEmptyTrimmedLines(rawOut), 3)
 	}
+	if len(keyLines) == 0 && totalLines == 0 {
+		return
+	}
 
 	ui.Column(c.Key("v1-err-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 3, 16.5).Gap(4).
 		BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).Children(func() {
-		// Error headline
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Icon(c, lucide.TriangleAlert()).Size(13, 13).FontSize(13).TextColor(p.FailAccent).Shrink(0)
-			ui.Text(c, title).FontSize(12.5).FontWeight(600).TextColor(p.FailAccent).SingleLine().Ellipsis("…").MinWidth(0)
-		})
-
 		// Up to 3 extracted key error lines directly on the canvas
 		if len(keyLines) > 0 {
 			ui.Column(c).FillWidth().Gap(1).Padding(1, 0, 2, 0).Children(func() {

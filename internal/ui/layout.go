@@ -354,10 +354,6 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 			}
 		}
 
-		if !narrow && width >= 980 && found && !s.composingNew {
-			s.headerRunningCapsule(c, p, t)
-		}
-
 		if !narrow && width >= 980 {
 			s.headerQuotaPill(c, p)
 		}
@@ -403,115 +399,6 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 				OnClick(func() { s.openSettings(-1, "") })
 		}
 	})
-}
-
-// headerRunningCapsule renders the Section 11 Titlebar Running Capsule (H=28, R=14, Padding(0,10,0,6), 16px orb)
-// right before the Quota Pill when width >= 980px (Spec 11.8 / S6 / R01-R04 / S1-S3).
-func (s *desktop) headerRunningCapsule(c *ui.Context, p palette, t domain.Thread) {
-	state := s.threadState(t.ID)
-	running := state == domain.Running || state == domain.Dispatching || state == domain.Cancelling
-	awaitApproval := s.threadHasPendingApproval(t.ID)
-	_, subs := s.threadSubagents(t)
-	show := running || awaitApproval || state == domain.NeedsReconcile || state == domain.Failed || state == domain.Interrupted || len(subs) > 0
-	if !show {
-		return
-	}
-
-	phase := s.threadOrbPhase(t, state)
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	zh := s.isZH()
-
-	spec := agentColors(t.Runtime, p.Dark)
-	accent := spec.Acc
-	switch phase {
-	case phaseApproval:
-		accent = orbStateAccentColor(p.Dark, stateAccentWait)
-	case phaseConfirm:
-		accent = orbStateAccentColor(p.Dark, stateAccentConfirm)
-	case phaseError:
-		accent = orbStateAccentColor(p.Dark, stateAccentFail)
-	case phaseInterrupted:
-		accent = p.TextMuted
-	}
-
-	elapsedStr := ""
-	if activeRun, ok := s.active(t.ID); ok && running {
-		start := activeRun.StartedAt
-		if start.IsZero() {
-			start = activeRun.CreatedAt
-		}
-		if !start.IsZero() {
-			el := c.Now().Sub(start)
-			if el < 0 {
-				el = 0
-			}
-			c.After(time.Second)
-			secs := int(el / time.Second)
-			elapsedStr = fmt.Sprintf("%d:%02d", secs/60, secs%60)
-		}
-	}
-
-	shortName := orbAgentShortName(t.Runtime)
-	phaseBadge := orbPhaseShortBadge(phase, zh)
-	if !running && len(subs) > 0 && phase == phaseDone {
-		phaseBadge = s.tr("Completed")
-	}
-	pillBg := p.Surface
-	if !p.Dark {
-		pillBg = p.SurfaceRaised
-	}
-	pillBorder := accent.Alpha(0.32)
-	if s.subagentPanelOpen {
-		pillBg = accent.Alpha(0.14)
-		pillBorder = accent.Alpha(0.55)
-	}
-
-	btn := ui.ButtonBase(c.Key("header-running-capsule-"+t.ID)).
-		Label(shortName+" · "+phaseBadge).
-		Height(28).Padding(0, 10, 0, 6).Gap(6).Radius(14).
-		AlignItems(ui.Center).Shrink(0).
-		Background(pillBg).Border(1, pillBorder).Transition(p.Transition)
-	if len(subs) > 0 {
-		btn.Cursor(ui.CursorPointer)
-		if btn.Hovered() {
-			btn.BorderColor(accent.Alpha(0.60))
-		}
-	}
-
-	settledStatic := !running && (phase == phaseError || phase == phaseInterrupted || phase == phaseDone || phase == phaseIdle)
-	btn.Children(func() {
-		agentOrb(c, "hdr-orb-"+t.ID, t.Runtime, phase, 16, running, agentOrbOpts{
-			Effort:       s.effectiveThreadEffort(t),
-			Dark:         p.Dark,
-			ReduceMotion: reduceMotion,
-			DisableAura:  true,
-			StartMark:    true,
-			UseFixedTime: settledStatic,
-			FixedTime:    2.0,
-		}, ui.Element{}, 0, 0)
-
-		ui.Text(c, shortName+" · "+phaseBadge).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-
-		if elapsedStr != "" {
-			ui.Text(c, elapsedStr).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
-		}
-
-		if len(subs) > 0 {
-			ui.Box(c).Width(1).Height(12).Background(p.Border).Shrink(0)
-			stackedSubagentLogos(c, p, "hdr-subs-"+t.ID, subs, 15, 3)
-			subLbl := fmt.Sprintf("%d %s", len(subs), s.tr("Subagent"))
-			if !zh && len(subs) > 1 {
-				subLbl = fmt.Sprintf("%d subagents", len(subs))
-			}
-			ui.Text(c, subLbl).FontSize(11).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-		}
-	})
-	if len(subs) > 0 {
-		btn.OnClick(func() {
-			s.subagentPanelOpen = !s.subagentPanelOpen
-		})
-		overlay.Tooltip(c, btn, s.tr("Toggle subagents panel"), overlay.TooltipProps{})
-	}
 }
 
 func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found bool) {
