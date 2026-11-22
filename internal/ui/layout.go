@@ -687,16 +687,21 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 						idleThreads = append(idleThreads, thread)
 					}
 				}
+				reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+				hdrTr := sidebarGroupHeaderTransition(p, reduceMotion)
 				if len(runningThreads) > 0 {
-					ui.Row(c).FillWidth().Padding(2, 4, 0, 4).AlignItems(ui.Center).Children(func() {
+					ui.Row(c.Key("sb-hdr-running")).FillWidth().Padding(2, 4, 0, 4).AlignItems(ui.Center).Transition(hdrTr).Children(func() {
 						ui.Text(c, s.tr("Running")).FontSize(11).FontWeight(580).TextColor(p.TextMuted).Grow(1)
-						ui.Text(c, fmt.Sprint(len(runningThreads))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+						cntEl := ui.Text(c.Key("sb-run-cnt"), fmt.Sprint(len(runningThreads))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+						if !reduceMotion && p.Transition.Duration >= 0 {
+							cntEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
+						}
 					})
 					for _, thread := range runningThreads {
 						s.sidebarRunningCard(c, p, thread, now)
 					}
 					if len(idleThreads) > 0 {
-						ui.Row(c).FillWidth().Padding(6, 4, 0, 4).AlignItems(ui.Center).Children(func() {
+						ui.Row(c.Key("sb-hdr-sessions")).FillWidth().Padding(6, 4, 0, 4).AlignItems(ui.Center).Transition(hdrTr).Children(func() {
 							ui.Text(c, s.tr("Sessions")).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Grow(1)
 						})
 					}
@@ -1420,8 +1425,9 @@ func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now tim
 	displayBranch := displayThreadBranch(t, proj)
 
 	actionClicked := false
+	cardTr := sidebarRowTransition(p, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 	card := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
-		FillWidth().Padding(8, 10, 8, 11).Gap(5).Radius(8).Cursor(ui.CursorPointer).Transition(p.Transition)
+		FillWidth().Padding(8, 10, 8, 11).Gap(5).Radius(8).Cursor(ui.CursorPointer).Transition(cardTr)
 
 	switch {
 	case selected:

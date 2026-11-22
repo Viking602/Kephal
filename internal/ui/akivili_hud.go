@@ -1841,10 +1841,11 @@ func (s *desktop) sidebarRunningCard(c *ui.Context, p palette, t domain.Thread, 
 		cardBorder = p.BorderStrong
 	}
 
-	card := ui.ButtonBase(c.Key("running-"+t.ID)).Label(t.Title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
+	cardTr := sidebarRowTransition(p, reduceMotion || s.prefs.ReduceMotion)
+	card := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
 		FillWidth().Padding(8, 10, 8, 10).Gap(5).Radius(8).Cursor(ui.CursorPointer).
 		Background(p.SurfaceRaised).Border(1, cardBorder).Clip().
-		Transition(p.Transition)
+		Transition(cardTr)
 	if card.Hovered() && !selected {
 		card.BorderColor(p.BorderStrong)
 	}

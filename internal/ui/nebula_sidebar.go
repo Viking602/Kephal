@@ -10,8 +10,101 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
+
+func sidebarRowTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 {
+		return p.Transition
+	}
+	if reduceMotion {
+		return ui.ElementTransition{Duration: 120 * time.Millisecond, Colors: true}
+	}
+	return ui.ElementTransition{
+		Duration:     240 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 160 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Position:     true,
+		Size:         true,
+		Colors:       true,
+		Shadows:      true,
+		Enter:        &ui.Motion{Opacity: 0, Y: -6, Scale: 0.985},
+		Exit:         &ui.Motion{Opacity: 0, Y: -4, Scale: 0.985},
+	}
+}
+
+func sidebarGroupHeaderTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 {
+		return p.Transition
+	}
+	if reduceMotion {
+		return ui.ElementTransition{Duration: 120 * time.Millisecond, Colors: true}
+	}
+	return ui.ElementTransition{
+		Duration:     240 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 150 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Position:     true,
+		Colors:       true,
+		Enter:        &ui.Motion{Opacity: 0, Y: -4},
+		Exit:         &ui.Motion{Opacity: 0, Y: -4},
+	}
+}
+
+func sidebarTileTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 {
+		return p.Transition
+	}
+	if reduceMotion {
+		return ui.ElementTransition{Duration: 120 * time.Millisecond, Colors: true}
+	}
+	return ui.ElementTransition{
+		Duration: 240 * time.Millisecond,
+		Ease:     motion.SoftEase,
+		Position: true,
+		Size:     true,
+		Colors:   true,
+	}
+}
+
+func sidebarCrossfadeTransition(p palette, reduceMotion bool, scale, dy float32) ui.ElementTransition {
+	if p.Transition.Duration < 0 {
+		return p.Transition
+	}
+	if reduceMotion {
+		return ui.ElementTransition{
+			Duration:     140 * time.Millisecond,
+			ExitDuration: 120 * time.Millisecond,
+			Enter:        &ui.Motion{Opacity: 0},
+			Exit:         &ui.Motion{Opacity: 0},
+		}
+	}
+	return ui.ElementTransition{
+		Duration:     200 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 150 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Y: dy, Scale: scale},
+		Exit:         &ui.Motion{Opacity: 0, Y: -dy, Scale: scale},
+	}
+}
+
+func sidebarProgressTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration:     220 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 170 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Collapse: true},
+		Exit:         &ui.Motion{Opacity: 0, Collapse: true},
+	}
+}
 
 // nebulaSidebar renders the Nebula Glass sidebar exactly as the approved
 // C-picker-v10 workbench mock (04/05-workbench): a floating glass card with
@@ -143,13 +236,17 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 			// Direction D (Timeline Groups): live sessions float as glass cards under 「进行中 · N」,
 			// stopped sessions fall into 今天 / 昨天 / 更早 by their last activity.
 			liveThreads, dayGroups := s.groupSidebarThreads(activeThreads, now)
+			reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 			// ── 会话 · N + 仅看运行中 ──
 			ui.Row(c).Padding(10, 12, 4, 18).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Text(c, fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).FontSize(11).FontWeight(620).
+				cntEl := ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).FontSize(11).FontWeight(620).
 					FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
+				if !reduceMotion && p.Transition.Duration >= 0 {
+					cntEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
+				}
 				ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).Height(20).Padding(0, 6).Radius(6).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 				fg := p.TextSubtle
 				if s.filterActiveOnly {
 					ro.Background(p.AccentSurface)
@@ -179,9 +276,12 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 						if query != "" || len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly {
 							msg = s.tr("No matching sessions.")
 						}
-						nebulaEmptyState(c, p, lucide.Search(), msg, "", "", nil)
+						ui.Box(c.Key("sb-empty-state")).FillWidth().Transition(sidebarGroupHeaderTransition(p, reduceMotion)).Children(func() {
+							nebulaEmptyState(c, p, lucide.Search(), msg, "", "", nil)
+						})
 						return
 					}
+					groupTr := sidebarGroupHeaderTransition(p, reduceMotion)
 					for _, th := range liveThreads {
 						s.nebulaSessionRow(c, p, th, now, query)
 					}
@@ -189,7 +289,8 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 						if len(g.threads) == 0 {
 							continue
 						}
-						ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(26).Padding(8, 10, 0, 10).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(26).Padding(8, 10, 0, 10).
+							AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
 							ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
 						})
 						for _, th := range g.threads {
@@ -362,7 +463,8 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 
 	actionClicked := false
 	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(10).
-		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
+		Transition(sidebarRowTransition(p, reduceMotion))
 	moreOpen := ui.Local(row, "sb-more-open", func() bool { return false })
 	hovered := row.Hovered() || *moreOpen
 	if live {
@@ -376,7 +478,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 			row.Background(p.SurfaceRaised.Alpha(1))
 		}
 	} else {
-		row.Padding(7, 10).Gap(10)
+		row.Padding(7, 10).Margin(0, 0, 0, 0)
 		switch {
 		case selected:
 			row.Background(p.SidebarRowSelected).Border(1, p.BorderStrong)
@@ -444,12 +546,18 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		}
 	}
 
+	tileTr := sidebarTileTransition(p, reduceMotion)
+	iconFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 0.82, 0)
+	subFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 1, 3)
+	progTr := sidebarProgressTransition(p, reduceMotion)
+
 	row.Children(func() {
-		if live {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(8).Children(func() {
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-					// Live orb tile, unchanged: brand-tinted 30×30 + 26px orb + spinning arc while running.
-					tile := ui.Box(c).Size(30, 30).Radius(10).Center().Shrink(0).
+		ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+				// Persistent icon tile smoothly morphs 30×30 live orb tile <-> 24×24 stopped brand square.
+				tile := ui.Box(c.Key("sb-tile-"+t.ID)).Center().Shrink(0).Transition(tileTr)
+				if live {
+					tile.Size(30, 30).Radius(10).Margin(0, 0).
 						Background(spec.Acc.Alpha(0.13)).Border(1, spec.Acc.Alpha(0.27))
 					if working {
 						tile.DrawOver(func(pt *ui.Painter, r ui.Rect) {
@@ -460,31 +568,57 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 							}
 							cx, cy := r.X+r.W/2, r.Y+r.H/2
 							rad := r.W/2 + 1.5
-							paintOrbArc(pt, cx, cy, rad, rad, float32(rot), float32(math.Pi*1.15), 2.0, p.Accent)
+							paintOrbArc(pt, cx, cy, rad, rad, float32(rot), float32(math.Pi*1.15), 2.0, p.RunAccent)
 							paintOrbArc(pt, cx, cy, rad, rad, float32(rot+math.Pi*1.15), float32(math.Pi*0.85), 2.0, p.Primary.Alpha(0.75))
 						})
 					}
-					tile.Children(func() {
-						agentOrb(c, "card-orb-"+t.ID, t.Runtime, phase, 26, running, agentOrbOpts{
-							Effort:       s.effectiveThreadEffort(t),
-							Dark:         p.Dark,
-							ReduceMotion: reduceMotion,
-							DisableAura:  true,
-							StartMark:    true,
-						}, ui.Element{}, 0, 0)
-					})
-					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+				} else {
+					tile.Size(24, 24).Radius(7).Margin(0, 3).
+						Background(spec.Acc2.Alpha(0.09)).Border(1, ui.Transparent)
+				}
+				tile.Children(func() {
+					if live {
+						ui.Box(c.Key("sb-orb-wrap-"+t.ID)).Center().Transition(iconFadeTr).Children(func() {
+							agentOrb(c, "card-orb-"+t.ID, t.Runtime, phase, 26, running, agentOrbOpts{
+								Effort:       s.effectiveThreadEffort(t),
+								Dark:         p.Dark,
+								ReduceMotion: reduceMotion,
+								DisableAura:  true,
+								StartMark:    true,
+							}, ui.Element{}, 0, 0)
+						})
+					} else {
+						ui.Box(c.Key("sb-logo-wrap-"+t.ID)).Center().Transition(iconFadeTr).Children(func() {
+							if hasBrandLogo(t.Runtime) {
+								runtimeLogoTinted(c, t.Runtime, 13, spec.LogoMono)
+								return
+							}
+							name := runtimeName(t.Runtime)
+							if name == "" {
+								name = t.Runtime
+							}
+							ui.Text(c, monogramLetters(name)).FontSize(10).FontWeight(750).TextColor(spec.Acc).SingleLine()
+						})
+					}
+				})
+
+				// Persistent text column: title stays rock-steady while subtitle crossfades live <-> stopped.
+				textGap := float32(2)
+				if live {
+					textGap = 3
+				}
+				ui.Column(c.Key("sb-text-"+t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
+					if live {
 						ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
 							title(620, p.Text)
 							if hovered {
 								trailing("", p.TextSubtle)
 							}
 						})
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Row(c.Key("sb-sub-live-"+t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
 							ui.Text(c, label).FontSize(11.5).FontWeight(620).TextColor(hue).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 							ui.Spacer(c)
 							extras()
-							// Live run duration (same source as the turn header), ticking every second.
 							liveTime := s.formatRelativeTime(now, activity)
 							if ar, ok := s.active(t.ID); ok {
 								if el, ok := liveRunElapsed(c, ar); ok {
@@ -494,71 +628,57 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 							ui.Text(c.Key("sb-dur-"+t.ID), liveTime).FontSize(11).FontWeight(560).FontFeatures("tnum").
 								TextColor(hue).SingleLine().Shrink(0)
 						})
+					} else {
+						ui.Row(c).FillWidth().Height(18).Gap(8).AlignItems(ui.Center).Children(func() {
+							weight, fg := 540, p.Text.Alpha(0.84)
+							if selected {
+								weight, fg = 640, p.Text
+							}
+							title(weight, fg)
+							trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
+						})
+						ui.Row(c.Key("sb-sub-stop-"+t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+							if state == domain.Failed || state == domain.Interrupted || state == domain.Queued {
+								wordCol := p.TextSubtle
+								if state == domain.Failed {
+									wordCol = hue
+								}
+								ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(wordCol)
+								word := label
+								if state == domain.Failed {
+									word = s.tr("Failed")
+								}
+								ui.Text(c, word).FontSize(11.5).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
+								ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+							}
+							ui.Text(c, where).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+							extras()
+						})
+					}
+				})
+			})
+
+			if live && working {
+				// 2px progress track under the text column; smoothly expands/collapses on state transition.
+				ui.Row(c.Key("sb-prog-wrap-"+t.ID)).FillWidth().Padding(8, 0, 0, 40).Transition(progTr).Children(func() {
+					ui.Box(c.Key("sb-prog-" + t.ID)).Grow(1).Height(2).Radius(1).
+						Background(p.BorderSubtle).Draw(func(pt *ui.Painter, r ui.Rect) {
+						w := r.W * 0.46
+						x := r.X
+						if !reduceMotion {
+							pt.AnimationFrameRate(24)
+							k := float32(pt.Now().UnixMilli()%2400) / 2400
+							x = r.X - w + (r.W+w)*k
+						}
+						seg := ui.Rect{X: max(r.X, x), Y: r.Y, W: min(r.X+r.W, x+w) - max(r.X, x), H: r.H}
+						if seg.W > 0 {
+							pt.FillGradient(seg, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
+								{Color: p.RunAccent, At: 0}, {Color: p.Primary, At: 1},
+							}}, 1)
+						}
 					})
 				})
-				if working {
-					// 2px progress track under the text column; indeterminate sweep (static under reduced motion).
-					ui.Row(c).FillWidth().Padding(0, 0, 0, 40).Children(func() {
-						ui.Box(c.Key("sb-prog-" + t.ID)).Grow(1).Height(2).Radius(1).
-							Background(p.BorderSubtle).Draw(func(pt *ui.Painter, r ui.Rect) {
-							w := r.W * 0.46
-							x := r.X
-							if !reduceMotion {
-								pt.AnimationFrameRate(24)
-								k := float32(pt.Now().UnixMilli()%2400) / 2400
-								x = r.X - w + (r.W+w)*k
-							}
-							seg := ui.Rect{X: max(r.X, x), Y: r.Y, W: min(r.X+r.W, x+w) - max(r.X, x), H: r.H}
-							if seg.W > 0 {
-								pt.FillGradient(seg, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
-									{Color: p.Accent, At: 0}, {Color: p.Primary, At: 1},
-								}}, 1)
-							}
-						})
-					})
-				}
-			})
-			return
-		}
-
-		// Stopped: 24px brand-tinted square + official logo.
-		ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).Margin(0, 3).Background(spec.Acc2.Alpha(0.09)).Children(func() {
-			if hasBrandLogo(t.Runtime) {
-				runtimeLogoTinted(c, t.Runtime, 13, spec.LogoMono)
-				return
 			}
-			name := runtimeName(t.Runtime)
-			if name == "" {
-				name = t.Runtime
-			}
-			ui.Text(c, monogramLetters(name)).FontSize(10).FontWeight(750).TextColor(spec.Acc).SingleLine()
-		})
-		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-			ui.Row(c).FillWidth().Height(18).Gap(8).AlignItems(ui.Center).Children(func() {
-				weight, fg := 540, p.Text.Alpha(0.84)
-				if selected {
-					weight, fg = 640, p.Text
-				}
-				title(weight, fg)
-				trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
-			})
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				if state == domain.Failed || state == domain.Interrupted || state == domain.Queued {
-					wordCol := p.TextSubtle
-					if state == domain.Failed {
-						wordCol = hue
-					}
-					ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(wordCol)
-					word := label
-					if state == domain.Failed {
-						word = s.tr("Failed")
-					}
-					ui.Text(c, word).FontSize(11.5).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
-					ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				}
-				ui.Text(c, where).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-				extras()
-			})
 		})
 	})
 	if row.Clicked() && !actionClicked {
