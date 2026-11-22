@@ -17,6 +17,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/code"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -558,8 +559,80 @@ func liveSliceLines(e domain.Entry) []string {
 }
 
 // ============================================================================
-// V1 Breathing Trace Visual Primitives (SPEC §5.1–§5.13)
+// V1 Breathing Trace Motion & Visual Primitives (SPEC §5.1–§5.13)
 // ============================================================================
+
+func traceRowEnterTransition(p palette, reduceMotion, liveRun bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion || !liveRun {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration: 220 * time.Millisecond,
+		Ease:     motion.SoftEase,
+		Colors:   true,
+		Enter:    &ui.Motion{Opacity: 0, Y: 6},
+	}
+}
+
+func traceIconCrossfadeTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 {
+		return p.Transition
+	}
+	if reduceMotion {
+		return ui.ElementTransition{
+			Duration:     120 * time.Millisecond,
+			ExitDuration: 100 * time.Millisecond,
+			Enter:        &ui.Motion{Opacity: 0},
+			Exit:         &ui.Motion{Opacity: 0},
+		}
+	}
+	return ui.ElementTransition{
+		Duration:     190 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 140 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Scale: 0.72},
+		Exit:         &ui.Motion{Opacity: 0, Scale: 0.72},
+	}
+}
+
+func traceCollapseTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration:     210 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 160 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Collapse: true},
+		Exit:         &ui.Motion{Opacity: 0, Collapse: true},
+	}
+}
+
+func traceStopBtnTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration:     180 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 140 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Scale: 0.94},
+		Exit:         &ui.Motion{Opacity: 0, Scale: 0.94},
+	}
+}
+
+func traceTextMorph(reduceMotion bool, numeric bool) ui.ContentTransition {
+	if reduceMotion {
+		return ui.ContentTransition{Animation: &ui.Animation{Duration: -1}}
+	}
+	return ui.ContentTransition{
+		Numeric:   numeric,
+		Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
+	}
+}
 
 // v1LiveStepIcon renders a crisp monochrome/accent Lucide vector icon inside a 20×20
 // trace slot with a gentle breathing pulse while active (0 FPS under ReduceMotion).
@@ -570,8 +643,8 @@ func v1LiveStepIcon(c *ui.Context, key string, icon *ui.SVG, size float32, color
 	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
 	op := float32(1.0)
 	if !reduceMotion {
-		ph := float64(box.Loop("v1-pulse", 1400*time.Millisecond, ui.Linear)) * 2 * math.Pi
-		op = float32(0.45 + 0.55*(0.5+0.5*math.Sin(ph)))
+		ph := float64(box.Loop("v1-pulse", 1600*time.Millisecond, ui.Linear)) * 2 * math.Pi
+		op = float32(0.52 + 0.48*(0.5+0.5*math.Sin(ph)))
 	}
 	box.Opacity(op).Children(func() {
 		ui.Icon(c, icon).Size(size, size).FontSize(size).TextColor(color).Shrink(0)
@@ -592,37 +665,41 @@ func v1SpinningLoaderIcon(c *ui.Context, key string, size float32, color ui.Colo
 }
 
 // v1StepGlyph renders the 20×20 icon slot for any V1 StepLine state (SPEC §5.2, §5.10).
-// Both active and settled steps use one unified crisp 13.5px Lucide vector icon set:
-// breathing softly in accent color while running, calm muted icon (0 FPS) once settled.
+// Both active and settled steps share a persistent 20×20 slot with smooth in-place crossfade.
 func v1StepGlyph(c *ui.Context, p palette, key string, pt parsedTool, reduceMotion bool) {
-	switch {
-	case pt.IsRunning:
-		v1LiveStepIcon(c, key+"/live-ic", pt.Icon, 13.5, p.RunAccent, reduceMotion)
-	case pt.IsRealError:
-		ui.Box(c.Key(key+"/fail-ic")).Size(20, 20).Center().Shrink(0).Children(func() {
-			ui.Icon(c, lucide.X()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.FailAccent).Shrink(0)
-		})
-	case pt.IsInterrupted:
-		ui.Box(c.Key(key+"/cancel-ic")).Size(20, 20).Center().Shrink(0).Children(func() {
-			ui.Icon(c, lucide.Ban()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.TextSubtle).Shrink(0)
-		})
-	default:
-		col := p.IconMuted
-		if pt.IsBenign {
-			col = p.TextSubtle.Alpha(0.75)
+	icTr := traceIconCrossfadeTransition(p, reduceMotion)
+	ui.Box(c.Key(key+"/slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+		switch {
+		case pt.IsRunning:
+			ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				v1LiveStepIcon(c, key+"/live-ic", pt.Icon, 13.5, p.RunAccent, reduceMotion)
+			})
+		case pt.IsRealError:
+			ui.Box(c.Key(key+"/fail-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				ui.Icon(c, lucide.X()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.FailAccent).Shrink(0)
+			})
+		case pt.IsInterrupted:
+			ui.Box(c.Key(key+"/cancel-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				ui.Icon(c, lucide.Ban()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.TextSubtle).Shrink(0)
+			})
+		default:
+			col := p.IconMuted
+			if pt.IsBenign {
+				col = p.TextSubtle.Alpha(0.75)
+			}
+			ic := pt.Icon
+			if ic == nil {
+				ic = lucide.Terminal()
+			}
+			ui.Box(c.Key(key+"/ok-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				ui.Icon(c, ic).Size(13.5, 13.5).FontSize(13.5).TextColor(col).Shrink(0)
+			})
 		}
-		ic := pt.Icon
-		if ic == nil {
-			ic = lucide.Terminal()
-		}
-		ui.Box(c.Key(key+"/ok-ic")).Size(20, 20).Center().Shrink(0).Children(func() {
-			ui.Icon(c, ic).Size(13.5, 13.5).FontSize(13.5).TextColor(col).Shrink(0)
-		})
-	}
+	})
 }
 
-// v1VerbText renders the V1 step verb (13px weight 600; Shiny while running).
-func v1VerbText(c *ui.Context, p palette, pt parsedTool, reduceMotion bool) {
+// v1VerbText renders the V1 step verb (13px weight 600; Shiny while running; smooth morph on settle).
+func v1VerbText(c *ui.Context, p palette, key string, pt parsedTool, reduceMotion bool) {
 	verb := pt.VerbDone
 	if pt.IsRunning {
 		verb = pt.VerbRunning
@@ -631,7 +708,7 @@ func v1VerbText(c *ui.Context, p palette, pt parsedTool, reduceMotion bool) {
 		verb = pt.Label
 	}
 	if pt.IsRunning && !reduceMotion {
-		display.Text(c, verb, display.TextProps{
+		display.Text(c.Key(key+"/shiny"), verb, display.TextProps{
 			FontSize: 13,
 			Type:     display.TextDefault,
 			Rows:     1,
@@ -643,12 +720,15 @@ func v1VerbText(c *ui.Context, p palette, pt parsedTool, reduceMotion bool) {
 	if pt.IsInterrupted || pt.IsBenign {
 		fg = p.TextMuted
 	}
-	ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
+	el := ui.Text(c.Key(key+"/verb"), verb).FontSize(13).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
+	if !reduceMotion {
+		el.ContentTransition(traceTextMorph(false, false))
+	}
 }
 
 // v1ObjectSpan renders the V1 step object (mono 12px --muted; highlight pill for search/web;
 // python script chip; repeat ×n badge).
-func v1ObjectSpan(c *ui.Context, p palette, pt parsedTool, repeatCount int) {
+func v1ObjectSpan(c *ui.Context, p palette, key string, pt parsedTool, repeatCount int, reduceMotion bool) {
 	obj := strings.TrimSpace(pt.Object)
 	if obj != "" {
 		if pt.Category == toolCatSearch || pt.Category == toolCatWeb {
@@ -676,8 +756,11 @@ func v1ObjectSpan(c *ui.Context, p palette, pt parsedTool, repeatCount int) {
 		ui.Text(c, pt.Chip).Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 	}
 	if repeatCount > 1 {
-		ui.Text(c, fmt.Sprintf("×%d", repeatCount)).Font("monospace").FontFeatures("tnum").
+		rep := ui.Text(c.Key(key+"/rep"), fmt.Sprintf("×%d", repeatCount)).Font("monospace").FontFeatures("tnum").
 			FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		if !reduceMotion {
+			rep.ContentTransition(traceTextMorph(false, true)).Transition(traceStopBtnTransition(p, false))
+		}
 	}
 }
 
@@ -745,8 +828,8 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 }
 
 // v1LiveSlice renders a borderless 3-line real-time output stream along the left
-// trace rail for commands running ≥3s (no card box).
-func v1LiveSlice(c *ui.Context, p palette, key string, lines []string) {
+// trace rail for commands running ≥3s (no card box; smooth unfold/fold).
+func v1LiveSlice(c *ui.Context, p palette, key string, lines []string, reduceMotion bool) {
 	if len(lines) == 0 {
 		return
 	}
@@ -754,15 +837,19 @@ func v1LiveSlice(c *ui.Context, p palette, key string, lines []string) {
 		lines = lines[len(lines)-3:]
 	}
 	rail := ui.Column(c.Key(key)).FillWidth().Margin(1, 0, 4, 13.5).Padding(2, 0, 2, 17).Gap(1).
-		BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Clip()
+		BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Clip().
+		Transition(traceCollapseTransition(p, reduceMotion))
 	rail.Children(func() {
 		for i, line := range lines {
 			fg := p.TextMuted
 			if i == len(lines)-1 {
 				fg = p.Text
 			}
-			ui.Text(c, line).Font("monospace").FontSize(11.5).LineHeight(1.42).
+			el := ui.Text(c.Key(fmt.Sprintf("%s/l%d", key, i)), line).Font("monospace").FontSize(11.5).LineHeight(1.42).
 				TextColor(fg).SingleLine().Ellipsis("…").FillWidth()
+			if !reduceMotion {
+				el.ContentTransition(traceTextMorph(false, false))
+			}
 		}
 	})
 }
@@ -771,6 +858,7 @@ func v1LiveSlice(c *ui.Context, p palette, key string, lines []string) {
 // a failed step with extracted key lines and ghost action links (no card box, no redundant error banner).
 func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, totalLines int) {
 	zh := s.isZH()
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	rawOut := strings.Trim(platform.RepairMojibake(e.Text), "\r\n")
 	keyLines := pt.ErrorKeyLines
 	if len(keyLines) == 0 && rawOut != "" {
@@ -781,7 +869,8 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 	}
 
 	ui.Column(c.Key("v1-err-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 3, 16.5).Gap(4).
-		BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).Children(func() {
+		BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).
+		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
 		// Up to 3 extracted key error lines directly on the canvas
 		if len(keyLines) > 0 {
 			ui.Column(c).FillWidth().Gap(1).Padding(1, 0, 2, 0).Children(func() {
@@ -848,8 +937,10 @@ func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain
 		visible = files[:5]
 		extra = len(files) - 5
 	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	ui.Row(c.Key("v1-fchips-"+e.ID)).FillWidth().Wrap().Margin(1, 0, 4, 13.5).Padding(1, 0, 1, 17).Gap(10).
-		AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+		AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).
+		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
 		for i, f := range visible {
 			item := f
 			chip := ui.ButtonBase(c.Key(fmt.Sprintf("v1-fc-%s-%d", e.ID, i))).Label(shortBasePath(item.Path)).
@@ -1114,10 +1205,12 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 	}
 	countDesc := formatExploreCounts(stats, zh)
 
+	isRunActive := false
 	ownsNowStop := false
 	stopRunID := ""
-	if live {
-		if run, info, ok := s.activeRunNowOwner(row.runID, v.history, now); ok && info.owner == nowOwnerToolStep {
+	if run, info, ok := s.activeRunNowOwner(row.runID, v.history, now); ok {
+		isRunActive = true
+		if live && info.owner == nowOwnerToolStep {
 			for _, item := range row.tools {
 				if item.ID == info.ownerEntryID {
 					ownsNowStop = true
@@ -1128,7 +1221,37 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 		}
 	}
 
-	ui.Column(c.Key(key + "/wrap")).FillWidth().Gap(0).Children(func() {
+	wrap := ui.Column(c.Key(key + "/wrap")).FillWidth().Gap(0).
+		Transition(traceRowEnterTransition(p, reduceMotion, isRunActive))
+
+	// Hold the 24px FlipSlot open briefly (350ms) between rapid back-to-back explore commands
+	// inside an active run so the group height never bounces open/closed/open on 100ms gaps.
+	type exploreFlipHoldState struct {
+		wasLive   bool
+		holdUntil time.Time
+	}
+	hold := ui.Local(wrap, "exp-hold:"+key, func() exploreFlipHoldState {
+		return exploreFlipHoldState{wasLive: live}
+	})
+	if live {
+		hold.wasLive = true
+		hold.holdUntil = time.Time{}
+	} else if !isRunActive || open || reduceMotion {
+		hold.wasLive = false
+		hold.holdUntil = time.Time{}
+	} else if hold.wasLive {
+		hold.wasLive = false
+		hold.holdUntil = now.Add(350 * time.Millisecond)
+	}
+	showFlip := !open && len(row.tools) > 0 && (live || (isRunActive && !hold.holdUntil.IsZero() && now.Before(hold.holdUntil)))
+	if !live && showFlip {
+		if rem := hold.holdUntil.Sub(now); rem > 0 {
+			c.After(rem)
+		}
+	}
+
+	icTr := traceIconCrossfadeTransition(p, reduceMotion)
+	wrap.Children(func() {
 		renderTrigger := func(grow bool) {
 			tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).
 				Height(26).Padding(0, 6, 0, 4).Gap(8).Radius(7).
@@ -1145,13 +1268,17 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 			prog := tr.Animate("fold", boolToF32(open), 170*time.Millisecond)
 
 			tr.Children(func() {
-				if live {
-					v1LiveStepIcon(c, key+"/live-ic", lucide.Layers(), 13.5, p.RunAccent, reduceMotion)
-				} else {
-					ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-						ui.Icon(c, lucide.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-					})
-				}
+				ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+					if live {
+						ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+							v1LiveStepIcon(c, key+"/live-ic", lucide.Layers(), 13.5, p.RunAccent, reduceMotion)
+						})
+					} else {
+						ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+							ui.Icon(c, lucide.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+						})
+					}
+				})
 
 				ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 					verb := s.tr("Explored")
@@ -1164,9 +1291,9 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 							verb = "正在探索"
 						}
 						if reduceMotion {
-							ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+							ui.Text(c.Key(key+"/verb"), verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
 						} else {
-							display.Text(c, verb, display.TextProps{
+							display.Text(c.Key(key+"/verb-shiny"), verb, display.TextProps{
 								FontSize: 13,
 								Type:     display.TextDefault,
 								Rows:     1,
@@ -1174,16 +1301,22 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 							}).FontWeight(600).Shrink(0)
 						}
 					} else {
-						ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+						vEl := ui.Text(c.Key(key+"/verb"), verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+						if !reduceMotion {
+							vEl.ContentTransition(traceTextMorph(false, false))
+						}
 					}
-					ui.Text(c, countDesc).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					cntEl := ui.Text(c.Key(key+"/cnt"), countDesc).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					if !reduceMotion {
+						cntEl.ContentTransition(traceTextMorph(false, false))
+					}
 					if stats.RunningN > 1 {
 						parLbl := fmt.Sprintf("并行 %d", stats.RunningN)
 						if !zh {
 							parLbl = fmt.Sprintf("parallel %d", stats.RunningN)
 						}
-						ui.Box(c).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
-							Background(p.RunAccent.Alpha(0.14)).Children(func() {
+						ui.Box(c.Key(key+"/par")).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
+							Background(p.RunAccent.Alpha(0.14)).Transition(traceStopBtnTransition(p, reduceMotion)).Children(func() {
 							ui.Text(c, parLbl).FontSize(10.5).FontWeight(600).TextColor(p.RunAccent).SingleLine()
 						})
 					}
@@ -1213,14 +1346,17 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 		if ownsNowStop {
 			ui.Row(c).FillWidth().Padding(0, 6, 0, 0).Gap(4).AlignItems(ui.Center).Children(func() {
 				renderTrigger(true)
-				s.v1InterruptButton(c, p, stopRunID, zh)
+				ui.Box(c.Key(key+"/stop-wrap")).Shrink(0).Transition(traceStopBtnTransition(p, reduceMotion)).Children(func() {
+					s.v1InterruptButton(c, p, stopRunID, zh)
+				})
 			})
 		} else {
 			renderTrigger(false)
 		}
 
-		// While live & not manually expanded: show ONE fixed 24px FlipSlot showing the active exploration step!
-		if live && !open && len(row.tools) > 0 {
+		// While live (or briefly held between rapid explore calls) & not manually expanded:
+		// show ONE smoothly unfolding/folding 24px FlipSlot for the active exploration step.
+		if showFlip {
 			latestIdx := len(row.tools) - 1
 			for i := len(summary.tools) - 1; i >= 0; i-- {
 				if summary.tools[i].IsRunning {
@@ -1230,7 +1366,8 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 			}
 			latestKey := row.tools[latestIdx].ID + "|" + summary.tools[latestIdx].Object
 			ui.Box(c.Key(key+"/flip-wrap")).FillWidth().Margin(1, 0, 2, 13.5).Padding(0, 0, 0, 17).
-				BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+				BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).
+				Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
 				v1FlipSlot(c, p, key+"/flip", 24, latestIdx, latestKey, reduceMotion, func(idx int, burstCap int) {
 					if idx < 0 || idx >= len(summary.tools) {
 						idx = len(summary.tools) - 1
@@ -1252,7 +1389,7 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 							verb = pt.VerbDone
 						}
 						ui.Text(c, verb).FontSize(12.5).FontWeight(560).TextColor(p.Text).SingleLine().Shrink(0)
-						v1ObjectSpan(c, p, pt, 1)
+						v1ObjectSpan(c, p, key+"/flip-obj", pt, 1, reduceMotion)
 						if capN > 0 {
 							ui.Box(c).Height(17).Padding(0, 5).Radius(4).Center().Shrink(0).
 								Background(p.RunAccent.Alpha(0.14)).Children(func() {
@@ -1334,16 +1471,20 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 	openPtr := syncDisclosureState(acc.Root, v.expanded, e.ID)
 	expanded := *openPtr
 
+	isRunActive := false
 	ownsNowStop := false
 	stopRunID := ""
-	if !inGroup && pt.IsRunning {
-		if run, info, ok := s.activeRunNowOwner(e.RunID, v.history, c.Now()); ok && info.owner == nowOwnerToolStep && info.ownerEntryID == e.ID {
-			ownsNowStop = true
-			stopRunID = run.ID
+	if !inGroup {
+		if run, info, ok := s.activeRunNowOwner(e.RunID, v.history, c.Now()); ok {
+			isRunActive = true
+			if pt.IsRunning && info.owner == nowOwnerToolStep && info.ownerEntryID == e.ID {
+				ownsNowStop = true
+				stopRunID = run.ID
+			}
 		}
 	}
 
-	outer := acc.Root.FillWidth()
+	outer := acc.Root.FillWidth().Transition(traceRowEnterTransition(p, reduceMotion, isRunActive))
 
 	outer.Children(func() {
 		sec := acc.Item(openPtr)
@@ -1376,8 +1517,8 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 			v1StepGlyph(c, p, "g-"+e.ID, pt, reduceMotion)
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				v1VerbText(c, p, pt, reduceMotion)
-				v1ObjectSpan(c, p, pt, repeatCount)
+				v1VerbText(c, p, "vb-"+e.ID, pt, reduceMotion)
+				v1ObjectSpan(c, p, "ob-"+e.ID, pt, repeatCount, reduceMotion)
 				if parallelTotal > 1 && parallelIndex == 0 && pt.IsRunning {
 					parLbl := fmt.Sprintf("并行 %d", parallelTotal)
 					if !zh {
@@ -1412,7 +1553,8 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 		}
 
 		if ownsNowStop {
-			ui.Box(c).Absolute().Top(2).Right(4).Height(22).AlignItems(ui.Center).Children(func() {
+			ui.Box(c.Key("v1-stop-step-"+e.ID)).Absolute().Top(2).Right(4).Height(22).AlignItems(ui.Center).
+				Transition(traceStopBtnTransition(p, reduceMotion)).Children(func() {
 				s.v1InterruptButton(c, p, stopRunID, zh)
 			})
 		}
@@ -1421,7 +1563,7 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 		if pt.IsRunning && !expanded && dur >= 3*time.Second &&
 			(pt.Category == toolCatTest || pt.Category == toolCatBuild || pt.Category == toolCatCommand || pt.Category == toolCatScript || pt.Category == toolCatGit) {
 			if lines := liveSliceLines(e); len(lines) > 0 {
-				v1LiveSlice(c, p, "slice-"+e.ID, lines)
+				v1LiveSlice(c, p, "slice-"+e.ID, lines, reduceMotion)
 			}
 		}
 
@@ -1990,13 +2132,39 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 	zh := s.isZH()
 	width, _ := c.Size()
 	narrow := width < 480
+	now := c.Now()
 
-	info := s.deriveNowLineInfo(t, run, v.history, c.Now())
+	info := s.deriveNowLineInfo(t, run, v.history, now)
 	if info.owner != nowOwnerNone {
 		// Absorbed by the live reasoning/tool row right above to prevent duplicate display.
 		return
 	}
 	kind, subText, phase, runningSubs := info.kind, info.subText, info.phase, info.runningSubs
+
+	// Anti-flicker dwell: when a tool/thought just finished < 280ms ago, wait briefly before
+	// revealing the standalone "思考中" row so rapid back-to-back commands don't bounce the trace.
+	if kind == nowKindThink && !reduceMotion {
+		var lastEnded time.Time
+		for i := len(v.history) - 1; i >= 0; i-- {
+			e := v.history[i]
+			if e.RunID != run.ID {
+				continue
+			}
+			if (e.Kind == "tool" || e.Kind == "reasoning") && !e.EndedAt.IsZero() {
+				if e.EndedAt.After(lastEnded) {
+					lastEnded = e.EndedAt
+				}
+			}
+		}
+		if !lastEnded.IsZero() {
+			const interStepDwell = 280 * time.Millisecond
+			if since := now.Sub(lastEnded); since >= 0 && since < interStepDwell {
+				c.After(interStepDwell - since)
+				return
+			}
+		}
+	}
+
 	elapsed, hasElapsed := liveRunElapsed(c, run)
 
 	label := ""
@@ -2064,31 +2232,41 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 	}
 
 	line := ui.Row(c.Key("v1-now-"+run.ID)).FillWidth().Height(32).Padding(0, 6, 0, 4).Gap(8).
-		AlignItems(ui.Center)
+		AlignItems(ui.Center).Transition(traceCollapseTransition(p, reduceMotion))
 	if kind == nowKindWait {
 		line.Padding(0, 6, 0, 10).BorderWidth(0, 0, 0, 2).BorderColor(p.WaitAccent)
 	}
 
+	icTr := traceIconCrossfadeTransition(p, reduceMotion)
 	line.Children(func() {
-		// Crisp 14px vector status glyph inside 20×20 slot (no tiny speckled particle orb)
-		switch kind {
-		case nowKindWait:
-			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-				ui.Icon(c, lucide.Clock()).Size(14, 14).FontSize(14).TextColor(p.WaitAccent).Shrink(0)
-			})
-		case nowKindThink:
-			v1LiveStepIcon(c, "v1-now-ic-"+run.ID, lucide.Sparkles(), 14, p.RunAccent, reduceMotion)
-		default:
-			v1SpinningLoaderIcon(c, "v1-now-ic-"+run.ID, 14, p.RunAccent, reduceMotion)
-		}
+		// Crisp 14px vector status glyph inside persistent 20×20 slot with smooth crossfade
+		ui.Box(c.Key("v1-now-ic-slot-"+run.ID)).Size(20, 20).Center().Shrink(0).Children(func() {
+			switch kind {
+			case nowKindWait:
+				ui.Box(c.Key("v1-now-ic-wait-"+run.ID)).Size(20, 20).Center().Transition(icTr).Children(func() {
+					ui.Icon(c, lucide.Clock()).Size(14, 14).FontSize(14).TextColor(p.WaitAccent).Shrink(0)
+				})
+			case nowKindThink:
+				ui.Box(c.Key("v1-now-ic-think-"+run.ID)).Size(20, 20).Center().Transition(icTr).Children(func() {
+					v1LiveStepIcon(c, "v1-now-ic-"+run.ID, lucide.Sparkles(), 14, p.RunAccent, reduceMotion)
+				})
+			default:
+				ui.Box(c.Key("v1-now-ic-spin-"+run.ID)).Size(20, 20).Center().Transition(icTr).Children(func() {
+					v1SpinningLoaderIcon(c, "v1-now-ic-"+run.ID, 14, p.RunAccent, reduceMotion)
+				})
+			}
+		})
 
 		// Status label (Shiny while active; static amber while awaiting approval)
 		if kind == nowKindWait {
-			ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(p.WaitAccent).SingleLine().Shrink(0)
+			lblEl := ui.Text(c.Key("v1-now-lbl-"+run.ID), label).FontSize(13).FontWeight(600).TextColor(p.WaitAccent).SingleLine().Shrink(0)
+			if !reduceMotion {
+				lblEl.ContentTransition(traceTextMorph(false, false))
+			}
 		} else if reduceMotion {
-			ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+			ui.Text(c.Key("v1-now-lbl-"+run.ID), label).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
 		} else {
-			display.Text(c, label, display.TextProps{
+			display.Text(c.Key("v1-now-lbl-shiny-"+run.ID), label, display.TextProps{
 				FontSize: 13,
 				Type:     display.TextDefault,
 				Rows:     1,
@@ -2111,7 +2289,7 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 			stEl := ui.Text(c.Key("v1-now-sub-"+run.ID), subText).FontSize(12.5).
 				TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 			if !reduceMotion {
-				stEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
+				stEl.ContentTransition(traceTextMorph(false, false))
 			}
 		} else {
 			ui.Spacer(c)

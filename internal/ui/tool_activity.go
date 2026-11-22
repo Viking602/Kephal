@@ -2596,13 +2596,14 @@ func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread,
 	lead := entries[0]
 	key := lead.ID + "/reasoning-grp"
 	zh := s.isZH()
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	headline := pickReasoningGroupHeadline(entries)
 	hasBody := len(nonEmpty) > 0
 
 	acc := ui.AccordionBase(c.Key(key + "/acc"))
 	openPtr := syncLiveReasoningDisclosure(acc.Root, v.expanded, key, false)
 	open := *openPtr
-	acc.Root.FillWidth().Children(func() {
+	acc.Root.FillWidth().Transition(traceRowEnterTransition(p, reduceMotion, isRunActive)).Children(func() {
 		sec := acc.Item(openPtr)
 		prog := sec.Progress()
 
@@ -2628,9 +2629,15 @@ func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread,
 					if !zh {
 						lbl = fmt.Sprintf("Thought · %d notes", len(entries))
 					}
-					ui.Text(c, lbl).FontSize(12.5).FontWeight(580).TextColor(p.TextMuted).SingleLine().Shrink(0)
+					el := ui.Text(c.Key(key+"/hdr-txt"), lbl).FontSize(12.5).FontWeight(580).TextColor(p.TextMuted).SingleLine().Shrink(0)
+					if !reduceMotion {
+						el.ContentTransition(traceTextMorph(false, false))
+					}
 				} else {
-					ui.Text(c, headline).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					el := ui.Text(c.Key(key+"/hdr-txt"), headline).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					if !reduceMotion {
+						el.ContentTransition(traceTextMorph(false, false))
+					}
 				}
 			})
 
@@ -2712,7 +2719,30 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 	acc := ui.AccordionBase(c.Key(key + "/acc"))
 	openPtr := syncLiveReasoningDisclosure(acc.Root, v.expanded, key, live)
 	open := *openPtr
-	acc.Root.FillWidth().Children(func() {
+	icTr := traceIconCrossfadeTransition(p, reduceMotion)
+	headlineSlideTr := ui.ElementTransition{Duration: -1}
+	liveVerbFadeTr := ui.ElementTransition{Duration: -1}
+	if !reduceMotion && p.Transition.Duration >= 0 {
+		headlineSlideTr = ui.ElementTransition{
+			Duration:     200 * time.Millisecond,
+			Ease:         motion.SoftEase,
+			ExitDuration: 140 * time.Millisecond,
+			ExitEase:     motion.SoftEase,
+			Position:     true,
+			Colors:       true,
+			Enter:        &ui.Motion{Opacity: 0},
+			Exit:         &ui.Motion{Opacity: 0},
+		}
+		liveVerbFadeTr = ui.ElementTransition{
+			Duration:     180 * time.Millisecond,
+			Ease:         motion.SoftEase,
+			ExitDuration: 150 * time.Millisecond,
+			ExitEase:     motion.SoftEase,
+			Enter:        &ui.Motion{Opacity: 0},
+			Exit:         &ui.Motion{Opacity: 0},
+		}
+	}
+	acc.Root.FillWidth().Transition(traceRowEnterTransition(p, reduceMotion, isRunActive)).Children(func() {
 		sec := acc.Item(openPtr)
 		prog := sec.Progress()
 
@@ -2737,13 +2767,17 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 		}
 
 		tr.Children(func() {
-			if live {
-				v1LiveStepIcon(c, key+"/live-ic", lucide.Sparkles(), 13.5, p.RunAccent, reduceMotion)
-			} else {
-				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-					ui.Icon(c, lucide.Sparkles()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-				})
-			}
+			ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+				if live {
+					ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+						v1LiveStepIcon(c, key+"/live-ic", lucide.Sparkles(), 13.5, p.RunAccent, reduceMotion)
+					})
+				} else {
+					ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+						ui.Icon(c, lucide.Sparkles()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+					})
+				}
+			})
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 				if live {
@@ -2751,27 +2785,38 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 					if zh {
 						verb = "思考中"
 					}
-					if reduceMotion {
-						ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-					} else {
-						display.Text(c, verb, display.TextProps{
-							FontSize: 13,
-							Type:     display.TextDefault,
-							Rows:     1,
-							Shiny:    true,
-						}).FontWeight(600).Shrink(0)
-					}
+					ui.Box(c.Key(key+"/live-verb")).Shrink(0).Transition(liveVerbFadeTr).Children(func() {
+						if reduceMotion {
+							ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+						} else {
+							display.Text(c, verb, display.TextProps{
+								FontSize: 13,
+								Type:     display.TextDefault,
+								Rows:     1,
+								Shiny:    true,
+							}).FontWeight(600).Shrink(0)
+						}
+					})
 					if firstLine != "" {
-						ui.Text(c, firstLine).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+						hl := ui.Text(c.Key(key+"/headline"), firstLine).FontSize(12.5).TextColor(p.TextMuted).
+							SingleLine().Ellipsis("…").MinWidth(0).Transition(headlineSlideTr)
+						if !reduceMotion {
+							hl.ContentTransition(traceTextMorph(false, false))
+						}
 					}
 				} else if open || firstLine == "" {
 					doneLbl := "Thought"
 					if zh {
 						doneLbl = "已思考"
 					}
-					ui.Text(c, doneLbl).FontSize(12.5).FontWeight(580).TextColor(p.TextMuted).SingleLine().Shrink(0)
+					ui.Text(c.Key(key+"/done-lbl"), doneLbl).FontSize(12.5).FontWeight(580).TextColor(p.TextMuted).
+						SingleLine().Shrink(0).Transition(liveVerbFadeTr)
 				} else {
-					ui.Text(c, firstLine).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					hl := ui.Text(c.Key(key+"/headline"), firstLine).FontSize(12.5).TextColor(p.TextMuted).
+						SingleLine().Ellipsis("…").MinWidth(0).Transition(headlineSlideTr)
+					if !reduceMotion {
+						hl.ContentTransition(traceTextMorph(false, false))
+					}
 				}
 			})
 
@@ -2781,7 +2826,8 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 		})
 
 		if ownsNowStop {
-			ui.Box(c).Absolute().Top(2).Right(4).Height(22).AlignItems(ui.Center).Children(func() {
+			ui.Box(c.Key("v1-stop-think-"+e.ID)).Absolute().Top(2).Right(4).Height(22).AlignItems(ui.Center).
+				Transition(traceStopBtnTransition(p, reduceMotion)).Children(func() {
 				s.v1InterruptButton(c, p, stopRunID, zh)
 			})
 		}

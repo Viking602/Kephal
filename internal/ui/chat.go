@@ -709,6 +709,11 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 
 func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *sessionView, queued []domain.Run, bottomInset float32) {
 	v.list.FollowEnd = true
+	if c.Preferences().ReduceMotion || s.prefs.ReduceMotion {
+		v.list.FollowAnimation = nil
+	} else {
+		v.list.FollowAnimation = &ui.Animation{Duration: 220 * time.Millisecond, Ease: motion.SoftEase}
+	}
 	rows := s.timelineListRows(t.ID, v)
 	hasOlder := v.older
 	offset := 0

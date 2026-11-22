@@ -117,3 +117,109 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 		t.Fatal("expected Nebula sidebar Idle -> Running transition to animate at 90ms")
 	}
 }
+
+func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "nebula"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	thID := s.selected
+	runID := "trace-motion-run"
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-5 * time.Second),
+		StartedAt: now.Add(-4 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "tm-in", RunID: runID, Kind: "input", Title: "User", Text: "提交并推送代码"},
+		{Seq: 2, ID: "tm-rs", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress", StartedAt: now.Add(-3 * time.Second), Text: "Checking current workspace"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("思考中") || !tt.HasText("Checking current workspace") {
+		t.Fatalf("expected live reasoning row, texts=%v", tt.Texts())
+	}
+
+	// 1. Reasoning finishes -> 80ms inter-command gap must NOT false-flash a standalone NowLine!
+	v.history[1].Status = "completed"
+	v.history[1].EndedAt = tt.Now()
+	tt.Frame()
+	tt.Advance(80 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected smooth live->settled transition animation on reasoning row at 80ms")
+	}
+	if tt.HasText("中断") {
+		t.Fatalf("expected anti-flicker dwell to suppress premature NowLine during 80ms inter-step gap, texts=%v", tt.Texts())
+	}
+
+	// 2. Rapid consecutive explore commands (rg -> git status -> git diff) promote smoothly with FlipSlot hold.
+	v.history = append(v.history,
+		domain.Entry{Seq: 3, ID: "tm-rg", RunID: runID, Kind: "tool", Title: `Shell · rg -n "traceRow" internal/ui`, Status: "completed (0)", StartedAt: tt.Now().Add(-500 * time.Millisecond), EndedAt: tt.Now(), Text: "a.go:1:x\n"},
+		domain.Entry{Seq: 4, ID: "tm-g1", RunID: runID, Kind: "tool", Title: "Shell · git status --short", Status: "inProgress", StartedAt: tt.Now()},
+	)
+	tt.Frame()
+	tt.Advance(90 * time.Millisecond)
+	if !tt.HasText("正在探索") || !tt.HasText("中断") {
+		t.Fatalf("expected live ExploreGroup with 正在探索 + 中断, texts=%v", tt.Texts())
+	}
+	dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "trace-motion-1-exploring", tt)
+	}
+
+	// Complete git status -> FlipSlot holds smoothly for 350ms without collapsing before git diff starts.
+	v.history[3].Status = "completed (0)"
+	v.history[3].EndedAt = tt.Now()
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+	if !tt.HasText("status --short") {
+		t.Fatalf("expected FlipSlot to hold calmly across 100ms inter-command gap, texts=%v", tt.Texts())
+	}
+
+	// Start git diff 100ms later -> after FlipSlot's 400ms readability dwell, odometer-flips smoothly inside the same FlipSlot.
+	v.history = append(v.history,
+		domain.Entry{Seq: 5, ID: "tm-g2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
+	)
+	tt.Frame()
+	tt.Advance(260 * time.Millisecond)
+	if !tt.HasText("diff --stat") {
+		t.Fatalf("expected FlipSlot to transition to git diff --stat, texts=%v", tt.Texts())
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "trace-motion-2-flip", tt)
+	}
+
+	// Complete git diff and wait > 400ms -> FlipSlot smoothly folds and NowLine "思考中" + "中断" fades in.
+	v.history[4].Status = "completed (0)"
+	v.history[4].EndedAt = tt.Now()
+	tt.Frame()
+	tt.Advance(420 * time.Millisecond)
+	if !tt.HasText("中断") {
+		t.Fatalf("expected calm NowLine ('思考中' + '中断') after dwell elapses, texts=%v", tt.Texts())
+	}
+
+	// Run completes -> trace folds cleanly and settles strictly to 0 FPS.
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = tt.Now()
+	v.history = append(v.history, domain.Entry{
+		Seq: 6, ID: "tm-asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已核对改动。",
+	})
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected completed trace to settle strictly to 0 FPS")
+	}
+}
