@@ -561,20 +561,43 @@ func liveSliceLines(e domain.Entry) []string {
 // V1 Breathing Trace Visual Primitives (SPEC §5.1–§5.13)
 // ============================================================================
 
-// currentThreadRuntime returns the active thread's runtime ID (defaulting to "codex")
-// so V1 Breathing Trace particle orbs inherit the executing agent's brand palette & tempo.
-func (s *desktop) currentThreadRuntime() string {
-	if t, ok := s.current(); ok && strings.TrimSpace(t.Runtime) != "" {
-		return t.Runtime
+// v1LiveStepIcon renders a crisp monochrome/accent Lucide vector icon inside a 20×20
+// trace slot with a gentle breathing pulse while active (0 FPS under ReduceMotion).
+func v1LiveStepIcon(c *ui.Context, key string, icon *ui.SVG, size float32, color ui.Color, reduceMotion bool) {
+	if icon == nil {
+		icon = lucide.Terminal()
 	}
-	return "codex"
+	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
+	op := float32(1.0)
+	if !reduceMotion {
+		ph := float64(box.Loop("v1-pulse", 1400*time.Millisecond, ui.Linear)) * 2 * math.Pi
+		op = float32(0.45 + 0.55*(0.5+0.5*math.Sin(ph)))
+	}
+	box.Opacity(op).Children(func() {
+		ui.Icon(c, icon).Size(size, size).FontSize(size).TextColor(color).Shrink(0)
+	})
+}
+
+// v1SpinningLoaderIcon renders a crisp 14px smoothly rotating vector loader inside a
+// 20×20 slot for the bottom live status line (0 FPS under ReduceMotion).
+func v1SpinningLoaderIcon(c *ui.Context, key string, size float32, color ui.Color, reduceMotion bool) {
+	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
+	var deg float32
+	if !reduceMotion {
+		deg = box.Loop("v1-spin", 1100*time.Millisecond, ui.Linear) * 360
+	}
+	box.Children(func() {
+		ui.Icon(c, lucide.Loader()).Size(size, size).FontSize(size).TextColor(color).Shrink(0).Rotate(deg)
+	})
 }
 
 // v1StepGlyph renders the 20×20 icon slot for any V1 StepLine state (SPEC §5.2, §5.10).
-// All normal steps share one unified 18px 3D particle orb visual language (matching Thinking):
-// animated while running, static 0 FPS at canonical still frame once settled.
-func v1StepGlyph(c *ui.Context, p palette, key, runtimeID string, pt parsedTool, reduceMotion bool) {
+// Both active and settled steps use one unified crisp 13.5px Lucide vector icon set:
+// breathing softly in accent color while running, calm muted icon (0 FPS) once settled.
+func v1StepGlyph(c *ui.Context, p palette, key string, pt parsedTool, reduceMotion bool) {
 	switch {
+	case pt.IsRunning:
+		v1LiveStepIcon(c, key+"/live-ic", pt.Icon, 13.5, p.RunAccent, reduceMotion)
 	case pt.IsRealError:
 		ui.Box(c.Key(key+"/fail-ic")).Size(20, 20).Center().Shrink(0).Children(func() {
 			ui.Icon(c, lucide.X()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.FailAccent).Shrink(0)
@@ -584,24 +607,16 @@ func v1StepGlyph(c *ui.Context, p palette, key, runtimeID string, pt parsedTool,
 			ui.Icon(c, lucide.Ban()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.TextSubtle).Shrink(0)
 		})
 	default:
-		ph := toolCategoryOrbPhase(pt)
-		live := pt.IsRunning
-		orbBox := ui.Box(c.Key(key+"/orb-box")).Size(20, 20).Center().Shrink(0)
-		if !live {
-			if pt.IsBenign {
-				orbBox.Opacity(0.62)
-			} else {
-				orbBox.Opacity(0.86)
-			}
+		col := p.IconMuted
+		if pt.IsBenign {
+			col = p.TextSubtle.Alpha(0.75)
 		}
-		orbBox.Children(func() {
-			agentOrb(c, key+"/orb", runtimeID, ph, 18, live, agentOrbOpts{
-				Dark:         p.Dark,
-				ReduceMotion: reduceMotion,
-				DisableAura:  true,
-				UseFixedTime: !live,
-				FixedTime:    settledOrbFixedTime(ph),
-			}, ui.Element{}, 0, 0)
+		ic := pt.Icon
+		if ic == nil {
+			ic = lucide.Terminal()
+		}
+		ui.Box(c.Key(key+"/ok-ic")).Size(20, 20).Center().Shrink(0).Children(func() {
+			ui.Icon(c, ic).Size(13.5, 13.5).FontSize(13.5).TextColor(col).Shrink(0)
 		})
 	}
 }
@@ -753,7 +768,7 @@ func v1LiveSlice(c *ui.Context, p palette, key string, lines []string) {
 	if len(lines) > 3 {
 		lines = lines[len(lines)-3:]
 	}
-	rail := ui.Column(c.Key(key)).FillWidth().Margin(1, 0, 4, 13).Padding(2, 0, 2, 14).Gap(1).
+	rail := ui.Column(c.Key(key)).FillWidth().Margin(1, 0, 4, 13.5).Padding(2, 0, 2, 17).Gap(1).
 		BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Clip()
 	rail.Children(func() {
 		for i, line := range lines {
@@ -781,7 +796,7 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 		keyLines = fallbackTailLines(nil, nonEmptyTrimmedLines(rawOut), 3)
 	}
 
-	ui.Column(c.Key("v1-err-"+e.ID)).FillWidth().Margin(2, 0, 6, 13).Padding(2, 0, 3, 14).Gap(4).
+	ui.Column(c.Key("v1-err-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 3, 16.5).Gap(4).
 		BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).Children(func() {
 		// Error headline
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
@@ -855,7 +870,7 @@ func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain
 		visible = files[:5]
 		extra = len(files) - 5
 	}
-	ui.Row(c.Key("v1-fchips-"+e.ID)).FillWidth().Wrap().Margin(1, 0, 4, 13).Padding(1, 0, 1, 14).Gap(10).
+	ui.Row(c.Key("v1-fchips-"+e.ID)).FillWidth().Wrap().Margin(1, 0, 4, 13.5).Padding(1, 0, 1, 17).Gap(10).
 		AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
 		for i, f := range visible {
 			item := f
@@ -1132,19 +1147,13 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 		prog := tr.Animate("fold", boolToF32(open), 170*time.Millisecond)
 
 		tr.Children(func() {
-			orbBox := ui.Box(c.Key(key+"/orb-box")).Size(20, 20).Center().Shrink(0)
-			if !live {
-				orbBox.Opacity(0.86)
+			if live {
+				v1LiveStepIcon(c, key+"/live-ic", lucide.Layers(), 13.5, p.RunAccent, reduceMotion)
+			} else {
+				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+					ui.Icon(c, lucide.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+				})
 			}
-			orbBox.Children(func() {
-				agentOrb(c, key+"/orb", s.currentThreadRuntime(), phaseToolSearch, 18, live, agentOrbOpts{
-					Dark:         p.Dark,
-					ReduceMotion: reduceMotion,
-					DisableAura:  true,
-					UseFixedTime: !live,
-					FixedTime:    settledOrbFixedTime(phaseToolSearch),
-				}, ui.Element{}, 0, 0)
-			})
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 				verb := s.tr("Explored")
@@ -1213,7 +1222,7 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 				}
 			}
 			latestKey := row.tools[latestIdx].ID + "|" + summary.tools[latestIdx].Object
-			ui.Box(c.Key(key+"/flip-wrap")).FillWidth().Margin(1, 0, 2, 13).Padding(0, 0, 0, 12).
+			ui.Box(c.Key(key+"/flip-wrap")).FillWidth().Margin(1, 0, 2, 13.5).Padding(0, 0, 0, 17).
 				BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
 				v1FlipSlot(c, p, key+"/flip", 24, latestIdx, latestKey, reduceMotion, func(idx int, burstCap int) {
 					if idx < 0 || idx >= len(summary.tools) {
@@ -1226,16 +1235,11 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 						capN = extraPar
 					}
 					ui.Row(c).FillWidth().Height(24).Gap(6).AlignItems(ui.Center).Children(func() {
-						ph := toolCategoryOrbPhase(pt)
-						ui.Box(c).Size(16, 16).Center().Shrink(0).Opacity(0.80).Children(func() {
-							agentOrb(c, fmt.Sprintf("%s/flip-orb-%d", key, idx), s.currentThreadRuntime(), ph, 14, false, agentOrbOpts{
-								Dark:         p.Dark,
-								ReduceMotion: reduceMotion,
-								DisableAura:  true,
-								UseFixedTime: true,
-								FixedTime:    settledOrbFixedTime(ph),
-							}, ui.Element{}, 0, 0)
-						})
+						ic := pt.Icon
+						if ic == nil {
+							ic = lucide.Search()
+						}
+						ui.Icon(c, ic).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
 						verb := pt.VerbRunning
 						if !pt.IsRunning {
 							verb = pt.VerbDone
@@ -1324,9 +1328,6 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 	expanded := *openPtr
 
 	outer := acc.Root.FillWidth()
-	if parallelTotal > 1 {
-		outer.Padding(0, 0, 0, 8).BorderWidth(0, 0, 0, 2).BorderColor(p.RunAccent.Alpha(0.78))
-	}
 
 	outer.Children(func() {
 		sec := acc.Item(openPtr)
@@ -1347,20 +1348,17 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 		}
 
 		tr.Children(func() {
-			v1StepGlyph(c, p, "g-"+e.ID, s.currentThreadRuntime(), pt, reduceMotion)
+			v1StepGlyph(c, p, "g-"+e.ID, pt, reduceMotion)
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 				v1VerbText(c, p, pt, reduceMotion)
 				v1ObjectSpan(c, p, pt, repeatCount)
-				if parallelTotal > 1 && parallelIndex == 0 {
+				if parallelTotal > 1 && parallelIndex == 0 && pt.IsRunning {
 					parLbl := fmt.Sprintf("并行 %d", parallelTotal)
 					if !zh {
 						parLbl = fmt.Sprintf("parallel %d", parallelTotal)
 					}
-					ui.Box(c).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
-						Background(p.RunAccent.Alpha(0.14)).Children(func() {
-						ui.Text(c, parLbl).FontSize(10.5).FontWeight(600).TextColor(p.RunAccent).SingleLine()
-					})
+					ui.Text(c, "· "+parLbl).FontSize(11).FontWeight(560).TextColor(p.RunAccent).SingleLine().Shrink(0)
 				}
 			})
 
@@ -1470,7 +1468,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 		outText = cache.fixed
 	}
 
-	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 13).Padding(2, 0, 4, 14).Gap(6).
+	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 4, 17).Gap(6).
 		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
 		// Multi-file edit flat inline links (no card or bordered chips)
 		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
@@ -1906,15 +1904,17 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 	}
 
 	line.Children(func() {
-		// 20px morphing orb (triangle exec <-> sphere think, frozen when awaiting approval)
-		agentOrb(c, "v1-now-orb-"+run.ID, t.Runtime, phase, 20, kind != nowKindWait, agentOrbOpts{
-			Effort:       s.effectiveThreadEffort(t),
-			Dark:         p.Dark,
-			ReduceMotion: reduceMotion,
-			DisableAura:  true,
-			UseFixedTime: kind == nowKindWait,
-			FixedTime:    2.0,
-		}, line, 14, 16)
+		// Crisp 14px vector status glyph inside 20×20 slot (no tiny speckled particle orb)
+		switch kind {
+		case nowKindWait:
+			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+				ui.Icon(c, lucide.Clock()).Size(14, 14).FontSize(14).TextColor(p.WaitAccent).Shrink(0)
+			})
+		case nowKindThink:
+			v1LiveStepIcon(c, "v1-now-ic-"+run.ID, lucide.Sparkles(), 14, p.RunAccent, reduceMotion)
+		default:
+			v1SpinningLoaderIcon(c, "v1-now-ic-"+run.ID, 14, p.RunAccent, reduceMotion)
+		}
 
 		// Status label (Shiny while active; static amber while awaiting approval)
 		if kind == nowKindWait {
@@ -2045,8 +2045,12 @@ func (s *desktop) collectTurnTraceStats(rows []timelineRow, turnChanges *domain.
 				}
 			}
 		case timelineRowEntry:
-			if r.entry.Kind == "reasoning" && strings.TrimSpace(r.entry.Text) != "" {
-				st.ThoughtCount++
+			if r.entry.Kind == "reasoning" {
+				if len(r.tools) > 1 {
+					st.ThoughtCount += len(r.tools)
+				} else if strings.TrimSpace(r.entry.Text) != "" {
+					st.ThoughtCount++
+				}
 			}
 		}
 	}
@@ -2284,12 +2288,9 @@ func v1SubagentAvatar(c *ui.Context, p palette, key, executor string, info subag
 	wrap.Children(func() {
 		coreSz := max(14, size-4)
 		if live {
-			agentOrb(c, key+"/orb", executor, subagentOrbPhase(info), coreSz, true, agentOrbOpts{
-				Dark:         p.Dark,
-				ReduceMotion: reduceMotion,
-				DisableAura:  true,
-				StartMark:    false,
-			}, ui.Element{}, 0, 0)
+			ui.Box(c).Size(coreSz, coreSz).Radius(coreSz * 0.5).Center().Children(func() {
+				runtimeLogo(c, executor, coreSz*0.68)
+			})
 			return
 		}
 		ui.Box(c).Size(coreSz, coreSz).Radius(coreSz * 0.30).Center().

@@ -1299,18 +1299,9 @@ func (s *desktop) subagentCardInner(c *ui.Context, p palette, t domain.Thread, v
 								idx = len(info.ChildSteps) - 1
 							}
 							st := info.ChildSteps[idx]
-							lbl, _ := s.formatChildStepLabel(st)
-							ph := childStepOrbPhase(st)
+							lbl, ic := s.formatChildStepLabel(st)
 							ui.Row(c).FillWidth().Height(24).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Box(c).Size(16, 16).Center().Shrink(0).Opacity(0.86).Children(func() {
-									agentOrb(c, fmt.Sprintf("sub-flip-orb-%s-%d", e.ID, idx), execAgent, ph, 14, false, agentOrbOpts{
-										Dark:         p.Dark,
-										ReduceMotion: reduceMotion,
-										DisableAura:  true,
-										UseFixedTime: true,
-										FixedTime:    settledOrbFixedTime(ph),
-									}, ui.Element{}, 0, 0)
-								})
+								v1LiveStepIcon(c, fmt.Sprintf("sub-flip-ic-%s-%d", e.ID, idx), ic, 12.5, p.RunAccent, reduceMotion)
 								ui.Text(c, lbl).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 								if burstCap > 0 {
 									ui.Box(c).Height(16).Padding(0, 4).Radius(4).Center().Background(p.RunAccent.Alpha(0.14)).Children(func() {
@@ -1539,22 +1530,15 @@ func (s *desktop) subagentChildStepsSection(c *ui.Context, p palette, entryID, e
 		ui.Scroll(c.Key("sub-steps-scroll-" + entryID)).MaxHeight(132).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Margin(0, 0, 0, 4).Padding(2, 0, 2, 10).
 				BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Gap(3).Children(func() {
-				for idx, st := range steps {
-					lbl, _ := s.formatChildStepLabel(st)
-					ph := childStepOrbPhase(st)
+				for _, st := range steps {
+					lbl, ic := s.formatChildStepLabel(st)
 					rowH := float32(20)
 					if p.Nebula {
-						rowH = 28
+						rowH = 26
 					}
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).MinHeight(rowH).Children(func() {
-						ui.Box(c).Size(16, 16).Center().Shrink(0).Opacity(0.82).Children(func() {
-							agentOrb(c, fmt.Sprintf("sub-step-orb-%s-%d", entryID, idx), execAgent, ph, 14, false, agentOrbOpts{
-								Dark:         p.Dark,
-								ReduceMotion: reduceMotion,
-								DisableAura:  true,
-								UseFixedTime: true,
-								FixedTime:    settledOrbFixedTime(ph),
-							}, ui.Element{}, 0, 0)
+						ui.Box(c).Size(16, 16).Center().Shrink(0).Children(func() {
+							ui.Icon(c, ic).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
 						})
 						ui.Text(c, lbl).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 					})
@@ -2322,23 +2306,16 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
 							for idx, st := range info.ChildSteps {
 								isLastRunning := info.IsRunning && idx == len(info.ChildSteps)-1
-								lbl, _ := s.formatChildStepLabel(st)
-								ph := childStepOrbPhase(st)
+								lbl, ic := s.formatChildStepLabel(st)
 								ui.Row(c.Key(fmt.Sprintf("sp-st-%s-%d", item.Entry.ID, idx))).FillWidth().MinHeight(24).
 									Gap(7).AlignItems(ui.Center).Children(func() {
-									orbBox := ui.Box(c.Key(fmt.Sprintf("sp-orb-box-%s-%d", item.Entry.ID, idx))).Size(18, 18).Center().Shrink(0)
-									if !isLastRunning {
-										orbBox.Opacity(0.82)
+									if isLastRunning {
+										v1LiveStepIcon(c, fmt.Sprintf("sp-ic-%s-%d", item.Entry.ID, idx), ic, 12.5, p.RunAccent, reduceMotion)
+									} else {
+										ui.Box(c.Key(fmt.Sprintf("sp-ic-box-%s-%d", item.Entry.ID, idx))).Size(20, 20).Center().Shrink(0).Children(func() {
+											ui.Icon(c, ic).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
+										})
 									}
-									orbBox.Children(func() {
-										agentOrb(c, fmt.Sprintf("sp-orb-%s-%d", item.Entry.ID, idx), item.Spec.Executor, ph, 16, isLastRunning, agentOrbOpts{
-											Dark:         p.Dark,
-											ReduceMotion: reduceMotion,
-											DisableAura:  true,
-											UseFixedTime: !isLastRunning,
-											FixedTime:    settledOrbFixedTime(ph),
-										}, ui.Element{}, 0, 0)
-									})
 									txtCol := p.TextMuted
 									if isLastRunning {
 										txtCol = p.Text

@@ -64,6 +64,20 @@ func TestV3ShellUnwrapAndToolClassification(t *testing.T) {
 	if strings.Contains(redacted, "eyJhbGciOiJIUzI1NiJ9") || strings.Contains(redacted, "alice@example.com") {
 		t.Fatalf("expected sensitive credentials redacted, got %q", redacted)
 	}
+
+	// 6. PowerShell here-string inline script & git -c flag stripping
+	psHere := "@'\nimport sqlite3\nprint('ok')\n'@ | python -"
+	if lines := countShellCommandLines(psHere); lines != 1 {
+		t.Fatalf("expected PowerShell here-string to count as 1 logical command, got %d", lines)
+	}
+	ptHere := s.classifyShellCommand(psHere, false, nil)
+	if ptHere.Category != toolCatScript || strings.Contains(ptHere.Object, "@'") || ptHere.Chip != "python" {
+		t.Fatalf("PowerShell here-string leaked raw syntax or misclassified: %+v", ptHere)
+	}
+	ptGitC := s.classifyShellCommand("git -c core.safecrlf=false status --short", false, nil)
+	if ptGitC.Category != toolCatGit || !ptGitC.IsExplore || !strings.HasPrefix(ptGitC.Object, "status") {
+		t.Fatalf("git -c flag should resolve cleanly to read-only status, got %+v", ptGitC)
+	}
 }
 
 func TestV3BenignNonZeroAndRealFailureExtraction(t *testing.T) {
@@ -550,9 +564,11 @@ func TestV3PerActivityParticleEffects(t *testing.T) {
 		}
 	}
 
-	// 3. Settled trace steps (thinking + search + edit + test + shell + web) must render strictly at 0 FPS.
+	// 3. Settled trace (incl. consecutive settled thoughts + interleaved commentary + PowerShell here-string + git -c)
+	//    must collapse consecutive thoughts, align cleanly with zero cards/bars, and settle strictly to 0 FPS.
 	sSettled := demoDesktop()
 	sSettled.prefs.Language = "zh-CN"
+	sSettled.prefs.Appearance = "light"
 	sSettled.prefs.ShowWorkspace = false
 	sSettled.prefs.ShowChecks = false
 	sSettled.snapshot.Approvals = nil
@@ -560,20 +576,49 @@ func TestV3PerActivityParticleEffects(t *testing.T) {
 	thID := sSettled.selected
 	sSettled.snapshot.Runs = []domain.Run{{
 		ID: "settled-0fps-run", ThreadID: thID, Kind: "agent", State: domain.Completed,
-		StartedAt: now.Add(-12 * time.Second), FinishedAt: now.Add(-2 * time.Second),
+		StartedAt: now.Add(-53 * time.Second), FinishedAt: now.Add(-1 * time.Second),
 	}}
 	vSettled := sSettled.session(thID)
 	vSettled.history = []domain.Entry{
-		{Seq: 1, ID: "z/in", RunID: "settled-0fps-run", Kind: "input", Text: "核对会话计数"},
-		{Seq: 2, ID: "z/th", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", Text: "核对 Akivili 数据目录"},
-		{Seq: 3, ID: "z/sr", RunID: "settled-0fps-run", Kind: "tool", Title: "Grep", Status: "completed", Text: `{"pattern":"case"}`},
-		{Seq: 4, ID: "z/sh", RunID: "settled-0fps-run", Kind: "tool", Title: "Shell · git status --short", Status: "completed (0)"},
-		{Seq: 5, ID: "z/as", RunID: "settled-0fps-run", Kind: "assistant", Title: "Codex", Status: "completed", Text: "核对完成。"},
+		{Seq: 1, ID: "z/in", RunID: "settled-0fps-run", Kind: "input", Text: "检查分支状态并运行测试和 Windows 构建"},
+		{Seq: 2, ID: "z/th1", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-52 * time.Second), EndedAt: now.Add(-49 * time.Second), Text: "Checking workspace branch status"},
+		{Seq: 3, ID: "z/th2", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-49 * time.Second), EndedAt: now.Add(-46 * time.Second), Text: "Preparing git & build verification"},
+		{Seq: 4, ID: "z/cm1", RunID: "settled-0fps-run", Kind: "assistant", Title: "Codex", Status: "completed", Text: "我会在 `D:\\code\\Akivili` 检查分支状态，随后运行测试和 Windows 构建。"},
+		{Seq: 5, ID: "z/g1", RunID: "settled-0fps-run", Kind: "tool", Title: "Shell · git rev-parse --abbrev-ref HEAD", Status: "completed (0)", StartedAt: now.Add(-45 * time.Second), EndedAt: now.Add(-44 * time.Second)},
+		{Seq: 6, ID: "z/sh1", RunID: "settled-0fps-run", Kind: "tool", Title: "Shell · @'\nimport sqlite3\nprint(1)\n'@ | python -", Status: "completed (0)", StartedAt: now.Add(-44 * time.Second), EndedAt: now.Add(-42 * time.Second)},
+		{Seq: 7, ID: "z/sr1", RunID: "settled-0fps-run", Kind: "tool", Title: "Shell · rg -n \"breathing\" internal/ui", Status: "completed (0)", StartedAt: now.Add(-42 * time.Second), EndedAt: now.Add(-40 * time.Second), Text: "a.go:1:x\nb.go:2:y\n"},
+		{Seq: 8, ID: "z/cm2", RunID: "settled-0fps-run", Kind: "assistant", Title: "Codex", Status: "completed", Text: "已核对改动，开始编译与单元测试。"},
+		{Seq: 9, ID: "z/bd1", RunID: "settled-0fps-run", Kind: "tool", Title: "Shell · go build ./cmd/akivli", Status: "completed (0)", StartedAt: now.Add(-39 * time.Second), EndedAt: now.Add(-34 * time.Second)},
+		{Seq: 10, ID: "z/ts1", RunID: "settled-0fps-run", Kind: "tool", Title: "Shell · go test ./internal/ui", Status: "completed (0)", StartedAt: now.Add(-34 * time.Second), EndedAt: now.Add(-26 * time.Second), Text: "ok  \takivli/internal/ui\t8.0s"},
+		{Seq: 11, ID: "z/g2", RunID: "settled-0fps-run", Kind: "tool", Title: "Shell · git -c core.safecrlf=false status --short", Status: "completed (0)", StartedAt: now.Add(-26 * time.Second), EndedAt: now.Add(-25 * time.Second)},
+		// 6 consecutive thoughts (incl. polling filler) -> must collapse into 1 crisp row!
+		{Seq: 12, ID: "z/p1", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-24 * time.Second), EndedAt: now.Add(-21 * time.Second), Text: "Verifying Windows GUI subsystem & binary output"},
+		{Seq: 13, ID: "z/p2", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-21 * time.Second), EndedAt: now.Add(-19 * time.Second), Text: "Polling test task status"},
+		{Seq: 14, ID: "z/p3", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-19 * time.Second), EndedAt: now.Add(-16 * time.Second), Text: "Polling test output"},
+		{Seq: 15, ID: "z/p4", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-16 * time.Second), EndedAt: now.Add(-14 * time.Second), Text: "Waiting on final pass"},
+		{Seq: 16, ID: "z/p5", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-14 * time.Second), EndedAt: now.Add(-11 * time.Second), Text: "Waiting on build check"},
+		{Seq: 17, ID: "z/p6", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-11 * time.Second), EndedAt: now.Add(-8 * time.Second), Text: "Awaiting completion"},
+		{Seq: 18, ID: "z/as", RunID: "settled-0fps-run", Kind: "assistant", Title: "Codex", Status: "completed", Text: "测试与 Windows 构建均已通过。"},
 	}
-	tz := ui.NewTester(sSettled.view, 1280, 820)
+	// Expand the folded turn receipt so we inspect the full expanded trace.
+	vSettled.expanded["work-hdr/settled-0fps-run"] = true
+
+	tz := ui.NewTester(sSettled.view, 1280, 960)
 	tz.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tz.Advance(450 * time.Millisecond)
 	if tz.FramePending() {
-		t.Fatal("settled trace with unified static particle orbs must settle strictly to 0 FPS")
+		t.Fatal("settled trace must settle strictly to 0 FPS")
+	}
+	if !tz.HasText("思考 16s · 6 段") || !tz.HasText("Verifying Windows GUI subsystem & binary output") {
+		t.Fatalf("expected 6 consecutive settled thoughts collapsed with meaningful headline, texts=%v", tz.Texts())
+	}
+	if tz.HasText("@'") {
+		t.Fatalf("raw PowerShell here-string leaked into trace: %v", tz.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "v3-real-trace-light", tz)
+		sSettled.prefs.Appearance = "dark"
+		tz.Frame()
+		saveSnapshot(t, dir, "v3-real-trace-dark", tz)
 	}
 }

@@ -115,7 +115,7 @@ func countShellCommandLines(cmd string) int {
 	for _, raw := range lines {
 		trimmed := strings.TrimSpace(raw)
 		if heredocDelim != "" {
-			if trimmed == heredocDelim {
+			if trimmed == heredocDelim || strings.HasPrefix(trimmed, heredocDelim+" ") || strings.HasPrefix(trimmed, heredocDelim+"|") || strings.HasPrefix(trimmed, heredocDelim+";") {
 				heredocDelim = ""
 			}
 			continue
@@ -125,6 +125,15 @@ func countShellCommandLines(cmd string) int {
 				continue
 			}
 			count++
+			// PowerShell here-strings (`@'` ... `'@` and `@"` ... `"@`)
+			if strings.HasSuffix(trimmed, "@'") {
+				heredocDelim = "'@"
+				continue
+			}
+			if strings.HasSuffix(trimmed, `@"`) {
+				heredocDelim = `"@`
+				continue
+			}
 			if idx := strings.Index(trimmed, "<<"); idx >= 0 {
 				rest := strings.TrimSpace(trimmed[idx+2:])
 				rest = strings.TrimLeft(rest, "-")
@@ -813,7 +822,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	pt := parsedTool{
 		Category:    toolCatCommand,
-		Icon:        lucide.SquareTerminal(),
+		Icon:        lucide.Terminal(),
 		RawCommand:  unwrapped,
 		IsRunning:   running,
 		ExitCode:    exitCode,
@@ -823,6 +832,62 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 	if !zh {
 		pt.VerbRunning = "Running"
 		pt.VerbDone = "Ran"
+	}
+	// Detect PowerShell here-string inline scripts (`@' ... '@ | python -`, `$code = @' ... '@`, etc.)
+	// so we never leak raw `@'` / `@'"'` as the command summary.
+	trimmedSeg := strings.TrimSpace(seg)
+	if strings.HasPrefix(trimmedSeg, "@'") || strings.HasPrefix(trimmedSeg, `@"`) ||
+		strings.HasSuffix(trimmedSeg, "@'") || strings.HasSuffix(trimmedSeg, `@"`) {
+		lowFull := strings.ToLower(unwrapped)
+		runner := "PowerShell"
+		chip := "pwsh"
+		switch {
+		case strings.Contains(lowFull, "python") || strings.Contains(lowFull, "py -"):
+			runner = "python"
+			chip = "python"
+		case strings.Contains(lowFull, "node ") || strings.Contains(lowFull, "| node"):
+			runner = "node"
+			chip = "node"
+		case strings.Contains(lowFull, "sqlite3"):
+			runner = "sqlite3"
+			chip = "sql"
+		case strings.Contains(lowFull, "go run"):
+			runner = "go"
+			chip = "go"
+		}
+		pt.Category = toolCatScript
+		pt.Icon = lucide.Terminal()
+		pt.Chip = chip
+		touched := extractScriptTouchedFiles(unwrapped)
+		pt.EditFiles = touched
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在运行脚本", "运行脚本"
+			if len(touched) == 1 {
+				pt.Object = shortBasePath(touched[0].Path)
+			} else if len(touched) > 1 {
+				pt.Object = fmt.Sprintf("%d 个文件", len(touched))
+			} else {
+				pt.Object = runner + " 内联脚本"
+			}
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Running script", "Ran script"
+			if len(touched) == 1 {
+				pt.Object = shortBasePath(touched[0].Path)
+			} else if len(touched) > 1 {
+				pt.Object = fmt.Sprintf("%d files", len(touched))
+			} else {
+				pt.Object = runner + " inline script"
+			}
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+		}
+		return pt
 	}
 	if len(tokens) == 0 {
 		if running {
@@ -1197,13 +1262,13 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 	case "git":
 		pt.Category = toolCatGit
 		pt.Icon = lucide.GitBranch()
-		sub := ""
-		if len(args) > 0 {
-			sub = args[0]
+		subIdx := 0
+		for subIdx+1 < len(args) && (args[subIdx] == "-C" || args[subIdx] == "-c") {
+			subIdx += 2
 		}
-		// Handle `git -C <dir> <subcmd>`
-		if sub == "-C" && len(args) >= 3 {
-			sub = args[2]
+		sub := ""
+		if subIdx < len(args) {
+			sub = args[subIdx]
 		}
 		ro := isReadOnlyGitSubcommand(sub)
 		pt.IsExplore = ro && allSegmentsReadOnly()
@@ -1222,7 +1287,12 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 				pt.VerbDone = "git"
 			}
 		}
-		restObj := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(seg), tokens[0]))
+		restObj := ""
+		if subIdx < len(args) {
+			restObj = strings.Join(args[subIdx:], " ")
+		} else {
+			restObj = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(seg), tokens[0]))
+		}
 		if restObj == "" {
 			restObj = sub
 		}
@@ -2443,9 +2513,129 @@ func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key st
 	return &st.open
 }
 
-// reasoningEntry renders the V1 Breathing Trace ThinkLine: Brain/Orb glyph,
-// `思考 Xs` duration label + summary headline, auto-expanded while live and
-// quietly collapsible once completed (SPEC §5.1, §5.3).
+// pickReasoningGroupHeadline chooses the most informative summary line across a
+// merged group of consecutive settled reasoning blocks (preferring real analytical
+// headings over routine "Polling..." / "Waiting..." filler).
+func pickReasoningGroupHeadline(entries []domain.Entry) string {
+	fallback := ""
+	for i := len(entries) - 1; i >= 0; i-- {
+		h := cleanReasoningTitle(entries[i].Text)
+		if h == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = h
+		}
+		low := strings.ToLower(h)
+		if strings.HasPrefix(low, "polling") || strings.HasPrefix(low, "waiting") || strings.HasPrefix(low, "awaiting") {
+			continue
+		}
+		return h
+	}
+	return fallback
+}
+
+// reasoningGroupEntry renders one or more consecutive reasoning entries on the unified
+// trace axis: animated Thinking Particle Orb while live, crisp monochrome Sparkles icon
+// (0 FPS) once settled, collapsing consecutive settled thoughts into one clean row.
+func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive bool) {
+	if len(entries) == 0 {
+		return
+	}
+	if len(entries) == 1 {
+		s.reasoningEntry(c, p, t, v, entries[0], isRunActive)
+		return
+	}
+	// Multiple consecutive settled thoughts merged into one crisp row.
+	var totalDur time.Duration
+	var nonEmpty []domain.Entry
+	for _, e := range entries {
+		totalDur += entryDuration(e, c.Now(), false)
+		if strings.TrimSpace(e.Text) != "" {
+			nonEmpty = append(nonEmpty, e)
+		}
+	}
+	if len(nonEmpty) == 0 && totalDur < 2500*time.Millisecond {
+		return
+	}
+	lead := entries[0]
+	key := lead.ID + "/reasoning-grp"
+	zh := s.isZH()
+	headline := pickReasoningGroupHeadline(entries)
+	hasBody := len(nonEmpty) > 0
+
+	acc := ui.AccordionBase(c.Key(key + "/acc"))
+	openPtr := syncLiveReasoningDisclosure(acc.Root, v.expanded, key, false)
+	open := *openPtr
+	acc.Root.FillWidth().Children(func() {
+		sec := acc.Item(openPtr)
+		prog := sec.Progress()
+
+		tr := sec.Trigger.FillWidth().Height(26).Padding(0, 6, 0, 4).
+			Gap(8).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
+		if hasBody {
+			tr.Cursor(ui.CursorPointer)
+			if tr.Hovered() || open {
+				tr.Background(p.SurfaceHover.Alpha(0.68))
+			}
+		} else {
+			tr.Disabled(true)
+		}
+
+		tr.Children(func() {
+			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+				ui.Icon(c, lucide.Sparkles()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+			})
+
+			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				verb := s.tr("Thought")
+				if totalDur >= time.Second {
+					if zh {
+						verb = fmt.Sprintf("思考 %s · %d 段", fmtTraceDur(totalDur, zh), len(entries))
+					} else {
+						verb = fmt.Sprintf("Thought %s · %d notes", fmtTraceDur(totalDur, zh), len(entries))
+					}
+				} else if zh {
+					verb = fmt.Sprintf("思考 · %d 段", len(entries))
+				} else {
+					verb = fmt.Sprintf("Thought · %d notes", len(entries))
+				}
+				ui.Text(c, verb).FontSize(12.5).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+				if headline != "" {
+					ui.Text(c, headline).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
+				}
+			})
+
+			if hasBody && (tr.Hovered() || open) {
+				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			}
+		})
+
+		if hasBody {
+			panel := sec.Panel(func() {
+				ui.Column(c).FillWidth().Margin(2, 0, 4, 13.5).Padding(2, 6, 2, 17).Gap(8).
+					BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Opacity(0.88).Children(func() {
+					for i, item := range nonEmpty {
+						if i > 0 {
+							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.60))
+						}
+						s.chatMarkdown(c, t, item.ID+"/think-grp-md", strings.TrimSpace(item.Text), lmarkdown.MarkdownProps{
+							Variant:    lmarkdown.Chat,
+							FontSize:   12.5,
+							LineHeight: 1.52,
+						})
+					}
+				})
+			})
+			if panel != (ui.Element{}) {
+				panel.Opacity(prog)
+			}
+		}
+	})
+}
+
+// reasoningEntry renders the V1 Breathing Trace ThinkLine: animated Thinking Particle
+// Orb while live, unified crisp monochrome Sparkles icon (0 FPS) once settled.
 func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry, isRunActive bool) {
 	body := strings.TrimSpace(e.Text)
 	live := isRunActive && e.Status != "completed" && e.Status != "failed" && e.Status != "interrupted"
@@ -2484,19 +2674,13 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 		}
 
 		tr.Children(func() {
-			orbBox := ui.Box(c).Size(20, 20).Center().Shrink(0)
-			if !live {
-				orbBox.Opacity(0.86)
+			if live {
+				v1LiveStepIcon(c, key+"/live-ic", lucide.Sparkles(), 13.5, p.RunAccent, reduceMotion)
+			} else {
+				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+					ui.Icon(c, lucide.Sparkles()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+				})
 			}
-			orbBox.Children(func() {
-				agentOrb(c, key+"/think-orb", t.Runtime, phaseThinking, 18, live, agentOrbOpts{
-					Dark:         p.Dark,
-					ReduceMotion: reduceMotion,
-					DisableAura:  true,
-					UseFixedTime: !live,
-					FixedTime:    settledOrbFixedTime(phaseThinking),
-				}, ui.Element{}, 0, 0)
-			})
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 				if live {
@@ -2558,8 +2742,8 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 						Granularity: lmarkdown.ByChar,
 					})
 				}
-				ui.Column(c).FillWidth().Margin(3, 0, 2, 13).Padding(4, 6, 4, 12).
-					BorderWidth(0, 0, 0, barW).BorderColor(borderCol).Opacity(0.86).Children(func() {
+				ui.Column(c).FillWidth().Margin(2, 0, 4, 13.5).Padding(2, 6, 2, 17).
+					BorderWidth(0, 0, 0, barW).BorderColor(borderCol).Opacity(0.88).Children(func() {
 					if live {
 						ui.Scroll(c.Key(key + "/live-scroll")).MaxHeight(200).FillWidth().Children(renderBody)
 					} else {

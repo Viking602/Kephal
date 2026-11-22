@@ -938,7 +938,11 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		if row.folded {
 			switch model.entry.Kind {
 			case "reasoning":
-				s.reasoningEntry(c, p, t, v, model.entry, false)
+				if len(model.tools) > 1 {
+					s.reasoningGroupEntry(c, p, t, v, model.tools, false)
+				} else {
+					s.reasoningEntry(c, p, t, v, model.entry, false)
+				}
 				return
 			case "assistant":
 				s.foldedPreambleEntry(c, p, t, model.entry)
@@ -1014,8 +1018,8 @@ func markParallelSteps(rows []timelineRow) {
 		if isRunningStatus(ea.Status) && isRunningStatus(eb.Status) {
 			return true
 		}
-		if !ea.StartedAt.IsZero() && !ea.EndedAt.IsZero() && !eb.StartedAt.IsZero() {
-			return eb.StartedAt.Before(ea.EndedAt)
+		if !ea.StartedAt.IsZero() && !ea.EndedAt.IsZero() && !eb.StartedAt.IsZero() && !ea.StartedAt.Equal(ea.EndedAt) {
+			return eb.StartedAt.Add(100 * time.Millisecond).Before(ea.EndedAt)
 		}
 		return false
 	}
@@ -1123,6 +1127,31 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				tools: []domain.Entry{e},
 			})
 			continue
+		}
+		if e.Kind == "reasoning" && e.RunID != "" && len(raw) > 0 {
+			isSettledReasoning := func(ent domain.Entry) bool {
+				lowSt := strings.ToLower(strings.TrimSpace(ent.Status))
+				if lowSt == "completed" || lowSt == "failed" || lowSt == "interrupted" {
+					return true
+				}
+				if lowSt == "inprogress" || lowSt == "running" {
+					return false
+				}
+				if r, ok := s.run(ent.RunID); ok {
+					return r.State != domain.Running && r.State != domain.Dispatching && r.State != domain.Cancelling
+				}
+				return false
+			}
+			prev := &raw[len(raw)-1]
+			if prev.kind == timelineRowEntry && prev.entry.Kind == "reasoning" && prev.runID == e.RunID &&
+				isSettledReasoning(prev.entry) && isSettledReasoning(e) {
+				if len(prev.tools) == 0 {
+					prev.tools = []domain.Entry{prev.entry, e}
+				} else {
+					prev.tools = append(prev.tools, e)
+				}
+				continue
+			}
 		}
 		raw = append(raw, timelineRow{
 			kind:  timelineRowEntry,
@@ -1562,8 +1591,12 @@ func (s *desktop) workHeaderLabel(d time.Duration, live bool) string {
 func countReasoningInRows(rows []timelineRow) int {
 	n := 0
 	for _, r := range rows {
-		if r.kind == timelineRowEntry && r.entry.Kind == "reasoning" && strings.TrimSpace(r.entry.Text) != "" {
-			n++
+		if r.kind == timelineRowEntry && r.entry.Kind == "reasoning" {
+			if len(r.tools) > 1 {
+				n += len(r.tools)
+			} else if strings.TrimSpace(r.entry.Text) != "" {
+				n++
+			}
 		}
 	}
 	return n
@@ -1655,8 +1688,9 @@ func liveRunElapsed(c *ui.Context, run domain.Run) (time.Duration, bool) {
 	return el, true
 }
 
-// thoughtCountChip is the "思考 N 次" chip; its glyph is the static 思考 orb form.
+// thoughtCountChip renders the flat "思考 N 次" metadata item (no pill border, no particle orb).
 func (s *desktop) thoughtCountChip(c *ui.Context, p palette, runtimeID, key string, n int) {
+	_ = runtimeID
 	lbl := s.tr("Thought")
 	if n > 1 {
 		if s.isZH() {
@@ -1665,12 +1699,10 @@ func (s *desktop) thoughtCountChip(c *ui.Context, p palette, runtimeID, key stri
 			lbl = fmt.Sprintf("%d thoughts", n)
 		}
 	}
-	ui.Row(c.Key(key)).Height(18).Padding(0, 6, 0, 3).Gap(3).Radius(999).AlignItems(ui.Center).Shrink(0).
-		Background(p.SurfaceHover.Alpha(0.75)).Border(1, p.BorderSubtle).Children(func() {
-		agentOrb(c, key+"/orb", runtimeID, phaseThinking, 13, false, agentOrbOpts{
-			Dark: p.Dark, DisableAura: true, UseFixedTime: true, FixedTime: 2.6,
-		}, ui.Element{}, 0, 0)
-		ui.Text(c, lbl).FontSize(10.5).FontWeight(540).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+	ui.Row(c.Key(key)).Height(20).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+		ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle.Alpha(0.60)).SingleLine().Shrink(0)
+		ui.Icon(c, lucide.Sparkles()).Size(11, 11).FontSize(11).TextColor(p.IconMuted).Shrink(0)
+		ui.Text(c, lbl).FontSize(12).FontWeight(500).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
 	})
 }
 
@@ -1704,7 +1736,6 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 			c.After(time.Second)
 		}
 		lbl := s.workHeaderLabel(elapsed, true)
-		livePhase := s.threadOrbPhase(t, domain.Running)
 		liveThoughts := 0
 		for _, item := range v.history {
 			if item.RunID == row.runID && item.Kind == "reasoning" && strings.TrimSpace(item.Text) != "" {
@@ -1713,14 +1744,7 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 		}
 		ui.Row(c.Key(row.key)).FillWidth().MinHeight(30).Padding(2, 0, 2, 0).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Height(26).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
-				// Spec 11.8: Turn Working Header 18px orb
-				agentOrb(c, row.key+"/hdr-orb", t.Runtime, livePhase, 18, true, agentOrbOpts{
-					Effort:       s.effectiveThreadEffort(t),
-					Dark:         p.Dark,
-					ReduceMotion: reduceMotion,
-					DisableAura:  true,
-					StartMark:    true,
-				}, ui.Element{}, 0, 0)
+				v1SpinningLoaderIcon(c, row.key+"/hdr-loader", 13.5, p.RunAccent, reduceMotion)
 				ui.Text(c, lbl).FontSize(12).FontWeight(540).FontFeatures("tnum").
 					TextColor(p.TextMuted).SingleLine()
 				if liveThoughts > 0 {
@@ -1743,18 +1767,12 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 	lbl := s.workHeaderLabel(row.duration, false)
 	runState := s.runStateFor(row.runID)
 	settledOrbIcon := func() {
-		if runState == domain.Interrupted || runState == domain.Failed {
-			ph := phaseInterrupted
-			if runState == domain.Failed {
-				ph = phaseError
-			}
-			agentOrb(c, row.key+"/settled-orb", t.Runtime, ph, 16, false, agentOrbOpts{
-				Dark:         p.Dark,
-				ReduceMotion: reduceMotion,
-				DisableAura:  true,
-				UseFixedTime: true,
-				FixedTime:    2.0,
-			}, ui.Element{}, 0, 0)
+		if runState == domain.Failed {
+			ui.Icon(c, lucide.CircleAlert()).Size(12, 12).FontSize(12).TextColor(p.FailAccent).Shrink(0)
+			return
+		}
+		if runState == domain.Interrupted {
+			ui.Icon(c, lucide.CirclePause()).Size(12, 12).FontSize(12).TextColor(p.TextMuted).Shrink(0)
 			return
 		}
 		ui.Icon(c, lucide.Clock()).Size(11, 11).FontSize(11).TextColor(p.IconMuted).Shrink(0)
@@ -2094,7 +2112,7 @@ func (s *desktop) foldedPreambleEntry(c *ui.Context, p palette, t domain.Thread,
 	if body == "" {
 		return
 	}
-	ui.Column(c.Key("folded-asst-"+e.ID)).FillWidth().Padding(2, 0, 2, 10).
+	ui.Column(c.Key("folded-asst-"+e.ID)).FillWidth().Margin(3, 0, 3, 13.5).Padding(2, 0, 2, 17).
 		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
 		s.chatMarkdown(c, t, e.ID+"/folded-md", body, lmarkdown.MarkdownProps{
 			Variant:    lmarkdown.Chat,
@@ -2522,7 +2540,11 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		})
 
 	case "reasoning":
-		s.reasoningEntry(c, p, t, v, e, isRunActive)
+		if len(row.tools) > 1 {
+			s.reasoningGroupEntry(c, p, t, v, row.tools, isRunActive)
+		} else {
+			s.reasoningEntry(c, p, t, v, e, isRunActive)
+		}
 
 	case "assistant":
 		if strings.TrimSpace(e.Text) == "" {
@@ -2794,7 +2816,6 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 	title := s.state(state)
 	detail := strings.TrimSpace(s.tr(strings.TrimSpace(e.Text)))
 	detail = strings.TrimRight(detail, "。.")
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	iconSVG := lucide.Info()
 	accent := p.TextMuted
@@ -2823,13 +2844,9 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 		ui.Column(c.Key("failed-card-"+e.ID)).FillWidth().Margin(4, 0, 6, 4).Padding(2, 0, 4, 14).Gap(6).
 			BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.80)).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				agentOrb(c, "failed-orb-"+e.ID, t.Runtime, phaseError, 22, false, agentOrbOpts{
-					Dark:         p.Dark,
-					ReduceMotion: reduceMotion,
-					DisableAura:  true,
-					UseFixedTime: true,
-					FixedTime:    2.0,
-				}, ui.Element{}, 0, 0)
+				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+					ui.Icon(c, lucide.CircleAlert()).Size(14, 14).FontSize(14).TextColor(p.FailAccent).Shrink(0)
+				})
 				ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseError, s.isZH())).
 						FontSize(12.5).FontWeight(620).TextColor(p.FailAccent).SingleLine()
@@ -2867,13 +2884,9 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 	if state == domain.Interrupted && p.Nebula {
 		// Flat borderless interrupted trace row (no pill card).
 		ui.Row(c.Key("interrupted-card-"+e.ID)).FillWidth().Height(30).Padding(0, 4).Gap(8).AlignItems(ui.Center).Children(func() {
-			agentOrb(c, "interrupted-orb-"+e.ID, t.Runtime, phaseInterrupted, 20, false, agentOrbOpts{
-				Dark:         p.Dark,
-				ReduceMotion: reduceMotion,
-				DisableAura:  true,
-				UseFixedTime: true,
-				FixedTime:    2.0,
-			}, ui.Element{}, 0, 0)
+			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+				ui.Icon(c, lucide.CirclePause()).Size(14, 14).FontSize(14).TextColor(p.TextMuted).Shrink(0)
+			})
 			ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseInterrupted, s.isZH())).
 				FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 			if detail != "" && detail != title {
