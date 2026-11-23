@@ -515,29 +515,41 @@ func (s *desktop) revealFileInOS(filePath string) {
 type chatMarkdownViewState struct {
 	opts     mmd.Options
 	dark     bool
+	spring   bool
 	fontSize float32
 	lineH    float32
 	set      bool
 }
 
 func chatMarkdownTheme(tk *ltheme.Tokens, fontSize, lineHeight float32) *mmd.Theme {
+	return chatMarkdownThemeFor(tk, false, fontSize, lineHeight)
+}
+
+func chatMarkdownThemeFor(tk *ltheme.Tokens, spring bool, fontSize, lineHeight float32) *mmd.Theme {
 	if fontSize <= 0 {
 		fontSize = 14
 	}
 	if lineHeight <= 0 {
 		lineHeight = 1.6
 	}
+	codeFg := tk.Text
+	codeBg := tk.FillSecondary
+	if spring && !tk.Dark {
+		codeFg = ui.Hex("#117A6D")
+		codeBg = ui.RGBA(36, 179, 162, 0.095)
+	}
 	th := &mmd.Theme{
 		FontSize:         fontSize,
-		CodeFont:         "monospace",
+		Font:             defaultUIFont,
+		CodeFont:         defaultAppFont,
 		LineHeight:       lineHeight,
 		Text:             tk.Text,
 		Muted:            tk.TextSecondary,
 		Link:             tk.InfoText,
 		Strong:           tk.Text,
 		StrongWeight:     600,
-		Code:             tk.Text,
-		CodeBackground:   tk.FillSecondary,
+		Code:             codeFg,
+		CodeBackground:   codeBg,
 		CodeSize:         0.875,
 		BlockSpacing:     0.5,
 		ItemSpacing:      0.33,
@@ -565,6 +577,7 @@ func chatMarkdownTheme(tk *ltheme.Tokens, fontSize, lineHeight float32) *mmd.The
 // and right-click file actions.
 func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
 	tk := ltheme.TokensOf(c)
+	spring := s.prefs.Theme == "spring-missive"
 	fontSize := p.FontSize
 	if fontSize <= 0 {
 		fontSize = 14
@@ -576,9 +589,9 @@ func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, 
 
 	root := ui.Column(c.Key(key)).AlignSelf(ui.Stretch)
 	st := ui.Local(root, "chat-md", func() *chatMarkdownViewState { return &chatMarkdownViewState{} })
-	if !(*st).set || (*st).dark != tk.Dark || (*st).fontSize != fontSize || (*st).lineH != lineH {
-		(*st).opts.Theme = chatMarkdownTheme(tk, fontSize, lineH)
-		(*st).dark, (*st).fontSize, (*st).lineH, (*st).set = tk.Dark, fontSize, lineH, true
+	if !(*st).set || (*st).dark != tk.Dark || (*st).spring != spring || (*st).fontSize != fontSize || (*st).lineH != lineH {
+		(*st).opts.Theme = chatMarkdownThemeFor(tk, spring, fontSize, lineH)
+		(*st).dark, (*st).spring, (*st).fontSize, (*st).lineH, (*st).set = tk.Dark, spring, fontSize, lineH, true
 	}
 	o := &(*st).opts
 	// Streamed text fades in softly (420ms) and in small runs, never popping glyph by glyph.
@@ -761,10 +774,66 @@ func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, 
 		body := b.Code()
 		trimmed := strings.TrimRight(body, "\n")
 		if !full && !strings.Contains(trimmed, "\n") && utf8.RuneCountInString(trimmed) <= 32 {
-			code.Snippet(c, body, code.SnippetProps{Language: b.Language, FontSize: codeSize})
+			code.Snippet(c, body, code.SnippetProps{Language: b.Language, FontSize: codeSize}).Font(defaultAppFont)
 			return
 		}
-		code.Highlighter(c, body, code.HighlighterProps{Language: b.Language, FullFeatured: full, FontSize: codeSize})
+		if spring && !tk.Dark && full {
+			langLabel := code.LanguageName(b.Language)
+			if strings.TrimSpace(langLabel) == "" {
+				langLabel = "Code"
+			}
+			card := ui.Column(c).FillWidth().Radius(11).Clip().Background(ui.Hex("#FFFFFF")).
+				Border(1, ui.Hex("#E2DED2")).Shadow(0, 3, 10, 0, ui.RGBA(36, 42, 53, 0.04))
+			copiedAt := ui.Local(card, "sc-copied", func() time.Time { return time.Time{} })
+			card.Children(func() {
+				hdr := ui.Row(c).FillWidth().Height(28).Padding(0, 10, 0, 12).Gap(7).AlignItems(ui.Center)
+				hdr.Draw(func(pt *ui.Painter, r ui.Rect) {
+					pt.FillGradient(r, ui.LinearGradient{
+						Angle: 90,
+						Stops: []ui.GradientStop{
+							{Color: ui.Hex("#F8F6F0"), At: 0},
+							{Color: ui.Hex("#F1FAF8"), At: 1},
+						},
+					}, 0)
+					pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, ui.Hex("#ECE8DD"), 0)
+				})
+				hdr.Children(func() {
+					// Antique brass gold dot (v2 Light Porcelain Code Header)
+					ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(ui.Hex("#B8904C")).Shrink(0)
+					ui.Text(c, langLabel).Font(defaultAppFont).FontSize(10.5).FontWeight(580).TextColor(ui.Hex("#515A6A")).SingleLine()
+					ui.Spacer(c)
+					copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
+					copyBtn := ui.ButtonBase(c).Label(s.tr("Copy")).Height(20).Padding(0, 7).Gap(4).Radius(5).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if copyBtn.Hovered() {
+						copyBtn.Background(ui.Hex("#EEEBE0"))
+					}
+					copyCol := ui.Hex("#60697A")
+					copyIcon := lucide.Copy()
+					if copied {
+						copyCol = ui.Hex("#117A6D")
+						copyIcon = lucide.Check()
+					}
+					copyBtn.Children(func() {
+						ui.Icon(c, copyIcon).FontSize(11).TextColor(copyCol).Shrink(0)
+					}).OnClick(func() {
+						c.WriteClipboard(body)
+						*copiedAt = c.Now()
+					})
+				})
+				ui.Box(c).FillWidth().Padding(0, 2, 2, 2).Background(ui.Hex("#FFFFFF")).Children(func() {
+					code.Highlighter(c, body, code.HighlighterProps{
+						Language:     b.Language,
+						Variant:      code.Borderless,
+						NoCopy:       true,
+						HideLanguage: true,
+						FontSize:     codeSize,
+					}).Font(defaultAppFont)
+				})
+			})
+			return
+		}
+		code.Highlighter(c, body, code.HighlighterProps{Language: b.Language, FullFeatured: full, FontSize: codeSize}).Font(defaultAppFont)
 	}
 
 	var md ui.Element

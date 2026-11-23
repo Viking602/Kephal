@@ -287,12 +287,12 @@ func renderDiffDeltaPair(c *ui.Context, p palette, added, removed int, fontSize 
 	ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
 		if added > 0 {
 			ui.Text(c, fmt.Sprintf("+%d", added)).
-				Font("monospace").FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+				Font(defaultAppFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
 				TextColor(p.Success).SingleLine()
 		}
 		if removed > 0 {
 			ui.Text(c, fmt.Sprintf("-%d", removed)).
-				Font("monospace").FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+				Font(defaultAppFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
 				TextColor(p.Danger).SingleLine()
 		}
 	})
@@ -407,7 +407,7 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 								folderIcon = lucide.FolderOpen()
 							}
 							ui.Icon(c, folderIcon).Size(14, 14).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, n.Name).Font("monospace").FontSize(12.5).FontWeight(460).
+							ui.Text(c, n.Name).Font(defaultAppFont).FontSize(12.5).FontWeight(460).
 								TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 							renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
 						}).OnClick(func() {
@@ -432,17 +432,17 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 					}
 					fileBtn.Children(func() {
 						fileIconView(c, n.Key, 14)
-						ui.Text(c, n.Name).Font("monospace").FontSize(12).FontWeight(450).
+						ui.Text(c, n.Name).Font(defaultAppFont).FontSize(12).FontWeight(450).
 							TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 						if n.Status == "A" || n.Status == "?" {
-							ui.Text(c, "A").Font("monospace").FontSize(10).FontWeight(650).
+							ui.Text(c, "A").Font(defaultAppFont).FontSize(10).FontWeight(650).
 								TextColor(p.Success).Padding(0, 4.5).Radius(4).Background(p.SuccessSurface).SingleLine().Shrink(0)
 						} else if n.Status == "D" {
-							ui.Text(c, "D").Font("monospace").FontSize(10).FontWeight(650).
+							ui.Text(c, "D").Font(defaultAppFont).FontSize(10).FontWeight(650).
 								TextColor(p.Danger).Padding(0, 4.5).Radius(4).Background(p.DangerSurface).SingleLine().Shrink(0)
 						}
 						if n.Binary {
-							ui.Text(c, s.tr("Binary")).Font("monospace").FontSize(11).
+							ui.Text(c, s.tr("Binary")).Font(defaultAppFont).FontSize(11).
 								TextColor(p.TextSubtle).SingleLine().Shrink(0)
 						} else {
 							renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)

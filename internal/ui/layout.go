@@ -134,9 +134,9 @@ func (s *desktop) view(c *ui.Context) {
 
 	root := ui.Column(c).Fill().TextColor(p.Text)
 	if p.Nebula {
-		// Draw Nebula Glass gradient + 3 radial glows ONCE on the root canvas (Section 3.1, 5.7).
+		// Draw theme atmospheric gradient + glows ONCE on the root canvas.
 		root.Draw(func(pt *ui.Painter, r ui.Rect) {
-			drawNebulaBackdrop(pt, r, p.Dark)
+			drawThemeBackdropRounded(pt, r, p, 0)
 		})
 	} else {
 		root.Background(p.Canvas)
@@ -146,6 +146,8 @@ func (s *desktop) view(c *ui.Context) {
 			s.header(c, p, t, found, true)
 			s.noticeBar(c, p)
 			s.compactLayout(c, p, t, found, resetPanels)
+		} else if p.Spring {
+			s.springShell(c, p, t, found, resetPanels)
 		} else {
 			s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
 			shellWrap := ui.Row(c.Key("desktop-shell")).Grow(1).FillWidth().MinHeight(0)
@@ -414,7 +416,12 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 	width, _ := c.Size()
 	narrow := width < 840
 
-	ui.Row(c).Height(headerH).Padding(0, rightPad, 0, leftPad).Gap(8).AlignItems(ui.Center).Shrink(0).
+	topPad := float32(0)
+	if p.Spring {
+		topPad = 3
+		headerH = max(headerH, 50)
+	}
+	ui.Row(c).Height(headerH).Padding(topPad, rightPad, 0, leftPad).Gap(8).AlignItems(ui.Center).Shrink(0).
 		Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).DragWindow().Children(func() {
 		if fullWidth && s.prefs.SidebarHidden {
 			sidebarIconBtn(c, p, "expand-sidebar", s.tr("Show sidebar"), "mod+b", lucide.PanelLeft(), false, false).
@@ -711,7 +718,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 					} else {
 						ui.Row(c).Height(18).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).
 							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-							ui.Text(c, shortcut("K")).Font("monospace").FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(c, shortcut("K")).Font(defaultAppFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
 						})
 					}
 				})
@@ -2132,7 +2139,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 						})
 						if s.confirmPath != "" {
 							ui.Row(c).FillWidth().Padding(8, 12).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-								ui.Text(c, s.confirmPath).Font("monospace").FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
+								ui.Text(c, s.confirmPath).Font(defaultAppFont).FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
 							})
 						}
 						ui.Row(c).FillWidth().Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {

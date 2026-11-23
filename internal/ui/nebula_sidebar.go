@@ -114,17 +114,21 @@ func sidebarProgressTransition(p palette, reduceMotion bool) ui.ElementTransitio
 // (collapsed by default) and a two-icon footer (appearance, settings).
 func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func()) {
 	bar := c.TitleBar()
-	const (
-		outerLeft   = float32(8)
-		outerRight  = float32(8)
-		outerBottom = float32(8)
-		cardRadius  = float32(14)
-	)
+	outerLeft := float32(8)
+	outerRight := float32(8)
+	outerBottom := float32(8)
+	cardRadius := float32(14)
 	outerTop := float32(8)
 	if bar.Left > 0 {
 		// Center the card's top-left corner arc at (8+14, 7+14) = (22, 21),
 		// concentric with macOS TrafficLightPosition (16, 15) + 6px dot radius.
 		outerTop = 7
+	}
+	if p.Spring {
+		// Scheme B (萤光手信 · 极简无套娃双栏): seamless full-bleed frosted sidebar
+		// directly meeting the open ivory canvas with a single antique-gold hairline.
+		outerLeft, outerRight, outerBottom, cardRadius = 0, 0, 0, 0
+		outerTop = 3 // sit cleanly beneath the 3px top sailor-collar ribbon
 	}
 	cardLeftInset := outerLeft + 1
 	cardTopInset := outerTop + 1
@@ -132,6 +136,9 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 	leftPad := float32(14)
 	rightPad := float32(10)
 	headerH := float32(44)
+	if p.Spring {
+		headerH = 47
+	}
 	headerPadTop := float32(0)
 	headerPadBottom := float32(0)
 	if bar.Left > 0 {
@@ -155,12 +162,16 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 	}
 
 	ui.Box(c).Fill().MinHeight(0).Padding(outerTop, outerRight, outerBottom, outerLeft).Children(func() {
-		card := ui.Column(c).Fill().MinHeight(0).Radius(cardRadius).Clip().
-			Background(p.Sidebar).Border(1, cardBorder)
-		if p.Dark {
-			card.Shadow(0, 18, 48, 0, ui.Hex("#000000").Alpha(0.40))
+		card := ui.Column(c).Fill().MinHeight(0).Clip().Background(p.Sidebar)
+		if p.Spring {
+			card.BorderWidth(0, 1, 0, 0).BorderColor(p.SidebarBorder)
 		} else {
-			card.Shadow(0, 12, 32, 0, ui.Hex("#6D28D9").Alpha(0.085))
+			card.Radius(cardRadius).Border(1, cardBorder)
+			if p.Dark {
+				card.Shadow(0, 18, 48, 0, ui.Hex("#000000").Alpha(0.40))
+			} else {
+				card.Shadow(0, 12, 32, 0, ui.Hex("#6D28D9").Alpha(0.085))
+			}
 		}
 		card.Children(func() {
 			// ── Top: Escape Orbit brand mark + native wordmark + nav ──
@@ -211,6 +222,19 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				}
 				hov := nb.Hovered()
 				nb.Draw(func(pt *ui.Painter, r ui.Rect) {
+					if p.Spring {
+						a := float32(0.95)
+						if hov {
+							a = 1.0
+						}
+						pt.Shadow(r, 10, 0, 3, 14, 0, p.SendGrad[0].Alpha(0.28))
+						pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
+							{Color: p.SendGrad[0].Alpha(a), At: 0},
+							{Color: p.SendGrad[1].Alpha(a), At: 1},
+						}}, 10)
+						pt.Fill(ui.Rect{X: r.X + 4, Y: r.Y + 0.5, W: max(float32(0), r.W-8), H: 1}, ui.RGBA(255, 255, 255, 0.36), 0.5)
+						return
+					}
 					a := float32(0.80)
 					if hov {
 						a = 0.92
@@ -377,7 +401,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 
 func nebulaKbd(c *ui.Context, label string, fg, border ui.Color) {
 	ui.Row(c).Height(18).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).Border(1, border).Children(func() {
-		ui.Text(c, label).Font("monospace").FontSize(10).TextColor(fg).SingleLine()
+		ui.Text(c, label).Font(defaultAppFont).FontSize(10).TextColor(fg).SingleLine()
 	})
 }
 
@@ -390,8 +414,14 @@ func (s *desktop) nebulaSessionStatus(p palette, t domain.Thread, state domain.S
 	}
 	switch state {
 	case domain.Running, domain.Dispatching:
+		if p.Spring {
+			return orbPhaseShortBadge(phase, zh), p.RunAccent
+		}
 		return orbPhaseShortBadge(phase, zh), nebulaSessionStatusColor(p.Dark, "running")
 	case domain.Queued:
+		if p.Spring {
+			return s.tr("Queued"), p.RunAccent
+		}
 		return s.tr("Queued"), nebulaSessionStatusColor(p.Dark, "running")
 	case domain.Cancelling, domain.NeedsReconcile:
 		return orbPhaseShortBadge(phaseConfirm, zh), nebulaSessionStatusColor(p.Dark, "confirm")
@@ -519,15 +549,25 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		border := p.Border
 		if selected {
 			border = p.BorderStrong
+			if p.Spring {
+				border = p.AccentFill.Alpha(0.38)
+			}
+		}
+		shadowCol := spec.Acc2.Alpha(0.55)
+		if p.Spring && !p.Dark {
+			shadowCol = p.AccentFill.Alpha(0.20)
 		}
 		row.Padding(9, 10, 10, 10).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
-			Shadow(0, 6, 18, -10, spec.Acc2.Alpha(0.55))
+			Shadow(0, 6, 18, -10, shadowCol)
 		if hovered && !selected {
 			row.Background(p.SurfaceRaised.Alpha(1))
 		}
 	} else {
 		row.Padding(7, 10).Margin(0, 0, 0, 0)
 		switch {
+		case selected && p.Spring:
+			row.Background(p.SidebarRowSelected).Border(1, p.AccentFill.Alpha(0.34)).
+				Shadow(0, 3, 10, 0, p.Shadow.Alpha(0.42))
 		case selected:
 			row.Background(p.SidebarRowSelected).Border(1, p.BorderStrong)
 		case hovered:
@@ -535,6 +575,23 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		default:
 			row.Background(ui.Transparent).Border(1, ui.Transparent)
 		}
+	}
+	if selected && p.Spring {
+		// Scheme B signature 3px left vertical Firefly ribbon (Mint -> Champagne Gold)
+		row.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			barH := max(float32(0), r.H-14)
+			if barH <= 0 {
+				return
+			}
+			pt.FillGradient(ui.Rect{X: r.X + 0.5, Y: r.Y + 7, W: 3, H: barH}, ui.LinearGradient{
+				Angle: 180,
+				Stops: []ui.GradientStop{
+					{Color: ui.Hex("#24B3A2"), At: 0},
+					{Color: ui.Hex("#6AEAD6"), At: 0.55},
+					{Color: ui.Hex("#E5C787"), At: 1},
+				},
+			}, 1.5)
+		})
 	}
 
 	title := func(weight int, fg ui.Color) {

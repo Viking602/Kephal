@@ -402,19 +402,19 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		panel.TextColor(p.Text)
 
 		const (
-			panelW       float32 = 330
-			searchH      float32 = 42
+			panelW       float32 = 364
+			searchH      float32 = 44
 			railW        float32 = 48
 			railTopH     float32 = 74
 			railBotH     float32 = 34
-			listW        float32 = panelW - railW - 1 // 281
+			listW        float32 = panelW - railW - 1 // 315
 			modelTabFreq         = "frequent"
 		)
 		middleH := float32(308)
-		deckH := float32(106)
+		deckH := float32(108)
 		if isOrch {
 			middleH = 278
-			deckH = 172
+			deckH = 186
 		}
 		railScrollH := middleH - railTopH - railBotH
 		panelH := searchH + middleH + deckH
@@ -654,7 +654,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			s.modelSelectedIdx = len(kbItems) - 1
 		}
 
-		// Visual palette constants matching v10 (Dark) & v11-light (Light)
+		// Visual palette constants matching v10 (Dark), v11-light (Light), and Spring Missive v2
 		panelBorder := ui.RGBA(34, 26, 82, 0.090)
 		panelShadow := ui.RGBA(60, 44, 130, 0.213)
 		divColor := ui.RGBA(34, 26, 82, 0.060)
@@ -665,7 +665,18 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		searchFocusBg := ui.RGBA(34, 26, 82, 0.060)
 		kbdBg := ui.RGBA(34, 26, 82, 0.030)
 		kbdBd := ui.RGBA(34, 26, 82, 0.120)
-		if p.Dark {
+		if p.Spring && !p.Dark {
+			panelBorder = ui.Hex("#CCC5B5")
+			panelShadow = ui.RGBA(36, 42, 53, 0.14)
+			divColor = ui.Hex("#ECE8DD")
+			searchDivider = ui.Hex("#ECE8DD")
+			deckDivider = ui.Hex("#ECE8DD")
+			railBg = ui.Hex("#F3F1E9")
+			searchBg = ui.Hex("#F8F7F2")
+			searchFocusBg = ui.Hex("#FFFFFF")
+			kbdBg = ui.Hex("#FFFFFF")
+			kbdBd = ui.Hex("#E2DED2")
+		} else if p.Dark {
 			panelBorder = ui.RGBA(255, 255, 255, 0.12)
 			panelShadow = ui.RGBA(0, 0, 0, 0.62)
 			divColor = ui.RGBA(255, 255, 255, 0.08)
@@ -703,11 +714,11 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						searchPill.Opacity(0.60)
 					}
 					searchPill.Children(func() {
-						ui.Icon(c, lucide.Search()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+						ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 						in := ui.TextInputBase(c.Key(opts.Key+"-search"), &s.modelSearch).
 							Placeholder(s.tr("Search agent or model")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Search agent or model")).Grow(1).MinWidth(0).
-							FontSize(11.5).TextColor(p.Text).FocusRing(false).Disabled(opts.ReadOnly || opts.Disabled)
+							FontSize(12.5).TextColor(p.Text).FocusRing(false).Disabled(opts.ReadOnly || opts.Disabled)
 						if s.modelSearchFocus && !opts.ReadOnly && !opts.Disabled {
 							s.modelSearchFocus = false
 							in.Focus()
@@ -824,9 +835,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(10.5).TextColor(p.TextMuted) }).
 								OnClick(func() { s.modelSearch = ""; s.modelSearchFocus = true })
 						} else {
-							ui.Row(c).Height(18).Padding(0, 5).Radius(5).Center().
+							ui.Row(c).Height(20).Padding(0, 6).Radius(5).Center().
 								Background(kbdBg).Border(1, kbdBd).Shrink(0).Children(func() {
-								ui.Text(c, "Ctrl M").Font("monospace").FontSize(9.5).TextColor(p.TextMuted).SingleLine()
+								ui.Text(c, "Ctrl M").Font(defaultAppFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
 							})
 						}
 					})
@@ -1141,10 +1152,10 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 						renderGroupHeader := func(rt string, modelCount int) {
 							spec := agentColors(rt, p.Dark)
-							ui.Row(c).FillWidth().Height(30).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-								agentTileBadge(c, rt, p.Dark, 16, false)
-								ui.Text(c, runtimeName(rt)).FontSize(12).FontWeight(650).TextColor(spec.Acc).SingleLine()
-								ui.Text(c, fmt.Sprintf("· "+s.tr("%d models"), modelCount)).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								agentTileBadge(c, rt, p.Dark, 18, false)
+								ui.Text(c, runtimeName(rt)).FontSize(12.5).FontWeight(650).TextColor(spec.Acc).SingleLine()
+								ui.Text(c, fmt.Sprintf("· "+s.tr("%d models"), modelCount)).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 								ui.Spacer(c)
 								if !opts.ReadOnly && opts.AllowSwitchRT {
 									moreBtn := ui.ButtonBase(c.Key(opts.Key+"-more-"+rt)).Label(s.tr("More actions")).
@@ -1195,7 +1206,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							}
 
 							row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%s-%s-%s", opts.Key, keyPrefix, rt, m.ID))).
-								Label(m.Name).FillWidth().Height(36).Padding(0, 8).Gap(8).Radius(8).
+								Label(m.Name).FillWidth().Height(40).Padding(0, 10).Gap(8).Radius(8).
 								AlignItems(ui.Center).Justify(ui.Start).Disabled(opts.ReadOnly || opts.Disabled).
 								Transition(p.Transition)
 							if opts.ReadOnly || opts.Disabled {
@@ -1229,25 +1240,25 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 							row.Children(func() {
 								if showAgentTile {
-									agentTileBadge(c, rt, p.Dark, 16, false)
+									agentTileBadge(c, rt, p.Dark, 18, false)
 								} else {
-									modelLogo(c, rt, m.ID, 14)
+									modelLogo(c, rt, m.ID, 16)
 								}
 
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+								ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
 									weight := 480
 									if selected {
 										weight = 620
 									}
-									renderHighlightedLabel(c, p, m.Name, query, 12, weight, p.Text)
+									renderHighlightedLabel(c, p, m.Name, query, 13, weight, p.Text)
 									if desc != "" {
-										ui.Text(c, desc).FontSize(10).TextColor(p.TextSubtle).
+										ui.Text(c, desc).FontSize(11).TextColor(p.TextSubtle).
 											SingleLine().Ellipsis("…").FillWidth()
 									}
 								})
 
 								ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-									ui.Text(c, effCountText).FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
+									ui.Text(c, effCountText).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 									if !opts.ReadOnly && (fav || rowHovered) {
 										stTip := s.tr("Add to favorites")
 										if fav {
@@ -1270,9 +1281,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 											starClicked = true
 											s.toggleFavoriteModel(rt, m.ID)
 										}
-									}
-									if selected {
-										ui.Icon(c, lucide.Check()).FontSize(12).TextColor(spec.Acc).Shrink(0)
 									}
 								})
 							})
@@ -1321,7 +1329,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 													ui.Text(c, fmt.Sprintf("agent · "+s.tr("%d models"), n)).
 														FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
 												})
-												ui.Text(c, "⏎").Font("monospace").FontSize(10).TextColor(p.TextMuted).
+												ui.Text(c, "⏎").Font(defaultAppFont).FontSize(10).TextColor(p.TextMuted).
 													Height(18).Padding(0, 5).Radius(5).Background(kbdBg).Border(1, kbdBd).SingleLine().Shrink(0)
 											}).OnClick(func() {
 												s.modelSearch = ""
@@ -1531,9 +1539,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 				})
 
-				// ─── ZONE 3: Fixed Bottom Thinking Deck (Height 106, ALWAYS committed model; R-15..R-24, R-29) ───
+				// ─── ZONE 3: Fixed Bottom Thinking Deck (Height 108, ALWAYS committed model; R-15..R-24, R-29) ───
 				deck := ui.Column(c.Key(opts.Key+"-thinking-deck")).FillWidth().Height(deckH).
-					Padding(8, 10, 6, 10).Gap(4).Shrink(0).Clip()
+					Padding(10, 12, 10, 12).Gap(4).Shrink(0).Clip()
 
 				deckBrand := deck.AnimateColor("deck-brand", committedSpec.Acc2, ui.Animation{
 					Duration:  240 * time.Millisecond,
@@ -1546,9 +1554,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 				deckDelta := absF32(float32(s.modelDeckSwitchGen) - deckFadeAnim)
 
 				deck.Draw(func(pt *ui.Painter, r ui.Rect) {
-					topA := float32(0.08)
+					topA := float32(0.045)
 					if p.Dark {
-						topA = 0.09
+						topA = 0.06
 					}
 					pt.FillGradient(r, ui.LinearGradient{
 						Angle: 180,
@@ -1573,22 +1581,22 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							s.orchestratorStudioDeck(c, p, opts.Key+"-orch", opts.RuntimeID, effModelID, opts.Orchestrator, opts.ReadOnly, opts.Disabled, opts.OnSelectOrchestrator)
 							return
 						}
-						// Row 1 (H=18): "思考等级" · 14px agent tile · committed model name · Spacer · [🔒 只读] · effort name
-						ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-							ui.Text(c, s.tr("Thinking level")).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-							agentTileBadge(c, opts.RuntimeID, p.Dark, 14, false)
-							ui.Text(c, shownModel).FontSize(11).FontWeight(600).TextColor(p.Text).
+						// Row 1 (H=24): "思考等级" · 18px agent tile · committed model name · Spacer · [🔒 只读] · effort name
+						ui.Row(c).FillWidth().Height(24).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, s.tr("Thinking level")).FontSize(12).FontWeight(520).TextColor(p.TextMuted).SingleLine().Shrink(0)
+							agentTileBadge(c, opts.RuntimeID, p.Dark, 18, false)
+							ui.Text(c, shownModel).FontSize(13).FontWeight(650).TextColor(p.Text).
 								SingleLine().Ellipsis("…").MinWidth(0)
 							ui.Spacer(c)
 							if opts.ReadOnly {
-								ui.Text(c, s.tr("Read-only badge")).FontSize(9.5).FontWeight(560).
+								ui.Text(c, s.tr("Read-only badge")).FontSize(11).FontWeight(560).
 									TextColor(p.Warning).SingleLine().Shrink(0)
 							}
 							effLabelCol := committedSpec.Acc
 							if isUltra {
 								effLabelCol = p.Accent2
 							}
-							ui.Text(c, effDisplay).FontSize(11).FontWeight(650).TextColor(effLabelCol).SingleLine().Shrink(0)
+							ui.Text(c, effDisplay).FontSize(12.5).FontWeight(650).TextColor(effLabelCol).SingleLine().Shrink(0)
 						})
 
 						// Row 2: Flow Capsule slider (or full-width "默认" pill for no-effort models)

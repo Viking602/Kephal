@@ -105,6 +105,9 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 		if p.Dark {
 			sheetBg = p.PanelOpaque
 			sheetBorder = ui.Hex("#FFFFFF").Alpha(0.14)
+		} else if p.Spring {
+			sheetBg = p.Canvas
+			sheetBorder = ui.Hex("#B68D47").Alpha(0.30)
 		} else {
 			sheetBg = p.Canvas
 			sheetBorder = ui.Hex("#4C3896").Alpha(0.16)
@@ -155,10 +158,12 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 				// Paint the signature luminous Nebula Glass atmospheric canvas inside the modal
 				// using sheetRadius so all 4 corners curve cleanly with zero square bleed-out.
 				sheet.Draw(func(pt *ui.Painter, r ui.Rect) {
-					drawNebulaBackdropRounded(pt, r, p.Dark, sheetRadius)
+					drawThemeBackdropRounded(pt, r, p, sheetRadius)
 				})
 				if p.Dark {
 					sheet.Shadow(0, 32, 96, 0, ui.Hex("#000000").Alpha(0.62))
+				} else if p.Spring {
+					sheet.Shadow(0, 22, 64, 0, ui.Hex("#232935").Alpha(0.18))
 				} else {
 					sheet.Shadow(0, 24, 72, 0, ui.Hex("#1C1838").Alpha(0.22))
 				}
@@ -366,7 +371,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 						switch {
 						case active && p.Nebula && !p.Dark:
 							btn.Background(ui.Hex("#FFFFFF")).Border(1, p.Accent.Alpha(0.28)).
-								Shadow(0, 2, 8, 0, ui.Hex("#6D28D9").Alpha(0.08))
+								Shadow(0, 2, 8, 0, p.PrimaryFill.Alpha(0.10))
 						case active && p.Nebula:
 							btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28))
 						case active:
@@ -396,7 +401,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 								if active && p.Nebula {
 									metaCol = p.Accent
 								}
-								ui.Text(c, entry.meta).Font("monospace").FontFeatures("tnum").FontSize(11).
+								ui.Text(c, entry.meta).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).
 									TextColor(metaCol).SingleLine().Shrink(0)
 							}
 						}).OnClick(func() {
@@ -1076,7 +1081,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							if ver := shortVersionLabel(info.Version); ver != "" {
 								ui.Row(c).Height(20).Padding(0, 7).Radius(6).AlignItems(ui.Center).Shrink(0).
 									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Text(c, "v"+ver).Font("monospace").FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+									ui.Text(c, "v"+ver).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 								})
 							}
 							switch {
@@ -1106,7 +1111,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							if pathText == "" {
 								pathText = s.tr("Not detected on PATH — install directly inside Akivili or pick an executable below.")
 							}
-							ui.Text(c, pathText).Font("monospace").FontSize(11.5).TextColor(p.TextSubtle).
+							ui.Text(c, pathText).Font(defaultAppFont).FontSize(11.5).TextColor(p.TextSubtle).
 								SingleLine().Ellipsis("…").Selectable().Grow(1).MinWidth(0)
 							if info.Path != "" {
 								action.CopyButton(c.Key("copy-rt-path-"+rt), info.Path, action.CopyButtonProps{Size: ltheme.Small})
@@ -1385,7 +1390,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							Placeholder: exePlaceholder,
 							Variant:     field.InputOutlined,
 							Size:        ltheme.Small,
-						}).Font("monospace").FontSize(12).Label(s.tr("Executable path"))
+						}).Font(defaultAppFont).FontSize(12).Label(s.tr("Executable path"))
 						if in.Changed() {
 							updated := s.settingsDraft.ConfigFor(rt)
 							updated.Executable = exeVal
@@ -1441,7 +1446,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
 						Invalid:     extraErr != nil,
-					}).Font("monospace").FontSize(12).Label(s.tr("Extra CLI arguments"))
+					}).Font(defaultAppFont).FontSize(12).Label(s.tr("Extra CLI arguments"))
 					if in.Changed() {
 						updated := s.settingsDraft.ConfigFor(rt)
 						updated.ExtraArgs = extraVal
@@ -1464,7 +1469,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 					ui.Icon(c, chev).FontSize(14).TextColor(p.IconMuted).Shrink(0)
 					ui.Text(c, s.tr("Custom environment variables")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1)
 					if len(parsedEnv) > 0 {
-						ui.Text(c, fmt.Sprintf("%d", len(parsedEnv))).Font("monospace").FontFeatures("tnum").
+						ui.Text(c, fmt.Sprintf("%d", len(parsedEnv))).Font(defaultAppFont).FontFeatures("tnum").
 							FontSize(12).TextColor(p.Accent).SingleLine()
 					} else {
 						ui.Text(c, s.tr("Optional")).FontSize(12).TextColor(p.TextSubtle).SingleLine()
@@ -1480,7 +1485,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							MinRows:     2,
 							MaxRows:     4,
 							Invalid:     envErr != nil,
-						}).Font("monospace").FontSize(12).Label(s.tr("Custom environment variables"))
+						}).Font(defaultAppFont).FontSize(12).Label(s.tr("Custom environment variables"))
 						if ta.Changed() {
 							s.settingsEnvText[rt] = envBuf
 							s.settingsSaved = false
@@ -1585,7 +1590,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 								ui.Icon(c, lucide.Coins()).FontSize(12).TextColor(p.Accent).Shrink(0)
 								ui.Text(c, s.tr("Credits")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-								ui.Text(c, quota.Credits).Font("monospace").FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
+								ui.Text(c, quota.Credits).Font(defaultAppFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
 							})
 						}
 						if quota.ResetCredits > 0 {
@@ -1593,7 +1598,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 								ui.Icon(c, lucide.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 								ui.Text(c, fmt.Sprintf("%s ×%d", s.tr("Quota resets"), quota.ResetCredits)).
-									Font("monospace").FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+									Font(defaultAppFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 							})
 						}
 					})
@@ -1694,7 +1699,7 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 			if remInt <= 0 {
 				remText = s.tr("Credits depleted")
 			}
-			ui.Text(c, remText).Font("monospace").FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(barCol).SingleLine().Shrink(0)
+			ui.Text(c, remText).Font(defaultAppFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(barCol).SingleLine().Shrink(0)
 		})
 
 		// Fluid remaining-capacity progress bar
@@ -1713,12 +1718,12 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 			if s.isZH() {
 				usedLbl = fmt.Sprintf("已使用 %d%%", usedInt)
 			}
-			ui.Text(c, usedLbl).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+			ui.Text(c, usedLbl).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
 			ui.Spacer(c)
 			if resetStr := s.formatQuotaReset(b.ResetsAt); resetStr != "" {
 				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 					ui.Icon(c, lucide.Clock()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, resetStr).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted).SingleLine()
+					ui.Text(c, resetStr).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted).SingleLine()
 				})
 			}
 		})
@@ -1862,13 +1867,13 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 			ui.Text(c, job.Message).FontSize(11.5).TextColor(p.TextMuted).Selectable()
 		}
 		if job.State == app.InstallSucceeded && job.BinaryPath != "" {
-			ui.Text(c, job.BinaryPath).Font("monospace").FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Selectable()
+			ui.Text(c, job.BinaryPath).Font(defaultAppFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Selectable()
 		}
 		if strings.TrimSpace(job.Output) != "" && (job.State == app.InstallRunning || job.State == app.InstallFailed) {
 			ui.Scroll(c.Key("install-log-" + rt)).MaxHeight(120).FillWidth().Radius(6).
 				Background(p.CodeBg).Children(func() {
 				ui.Column(c).FillWidth().Padding(8, 10).Children(func() {
-					ui.Text(c, strings.TrimSpace(job.Output)).Font("monospace").FontSize(11).LineHeight(1.45).
+					ui.Text(c, strings.TrimSpace(job.Output)).Font(defaultAppFont).FontSize(11).LineHeight(1.45).
 						TextColor(p.TextMuted).Selectable()
 				})
 			})
@@ -2130,7 +2135,7 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 		s.settingsFlatRow(c, p, s.tr("Detected agents"), s.tr("CLI availability and version detection for this machine."), true, func() {
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Text(c, fmt.Sprintf("%d / %d %s", readyCount, totalCount, s.tr("ready"))).
-					Font("monospace").FontFeatures("tnum").FontSize(12.5).TextColor(p.TextMuted).SingleLine()
+					Font(defaultAppFont).FontFeatures("tnum").FontSize(12.5).TextColor(p.TextMuted).SingleLine()
 				manageBtn := ui.ButtonBase(c.Key("storage-manage-agents")).Label(s.tr("Manage")).
 					Height(28).Padding(0, 8, 0, 10).Gap(4).Radius(7).AlignItems(ui.Center).
 					Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -2146,7 +2151,7 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 
 		s.settingsFlatRow(c, p, s.tr("Data directory"), s.tr("Stores SQLite state, isolated Git worktrees, logs, and settings."), settingsPath != "", func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, dataDir).Font("monospace").FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280).Selectable()
+				ui.Text(c, dataDir).Font(defaultAppFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280).Selectable()
 				if dataDir != "" {
 					action.CopyButton(c.Key("copy-data-dir"), dataDir, action.CopyButtonProps{Size: ltheme.Small})
 				}
@@ -2156,7 +2161,7 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 		if settingsPath != "" {
 			s.settingsFlatRow(c, p, s.tr("Runtime settings file"), s.tr("Persisted JSON file for CLI executables, permissions, and extra args."), false, func() {
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, settingsPath).Font("monospace").FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280).Selectable()
+					ui.Text(c, settingsPath).Font(defaultAppFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280).Selectable()
 					action.CopyButton(c.Key("copy-settings-file"), settingsPath, action.CopyButtonProps{Size: ltheme.Small})
 				})
 			})
@@ -2634,7 +2639,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 						ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).
 							Background(p.Surface).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
 							ui.Icon(c, lucide.GitBranch()).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, proj.Branch).Font("monospace").FontSize(11).TextColor(p.TextMuted).SingleLine()
+							ui.Text(c, proj.Branch).Font(defaultAppFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
 						})
 					} else {
 						ui.Text(c, s.tr("Plain folder mode")).FontSize(11).TextColor(p.TextSubtle).
@@ -2642,7 +2647,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 					}
 				})
 				if proj.Path != "" {
-					ui.Text(c, proj.Path).Font("monospace").FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Selectable()
+					ui.Text(c, proj.Path).Font(defaultAppFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Selectable()
 				}
 			})
 
@@ -2787,7 +2792,7 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 									}
 									ui.Text(c, item.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Ellipsis("…")
 									if item.Path != "" {
-										ui.Text(c, item.Path).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+										ui.Text(c, item.Path).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 									}
 								})
 								if item.Pinned && !item.Archived {

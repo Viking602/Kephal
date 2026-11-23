@@ -187,18 +187,18 @@ func (s *desktop) orchestratorStudioDeck(
 		}
 
 		ui.Column(c.Key(key + "-" + roleKey)).FillWidth().Gap(1).Children(func() {
-			// Line 1 (H=24): [Role pill]  [◂  Model Name  1/4  ▸]  ActiveEffort
-			ui.Row(c).FillWidth().Height(24).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Height(20).Padding(0, 6).Radius(5).Center().Shrink(0).
+			// Line 1 (H=26): [Role pill]  [◂  Model Name  1/4  ▸]  ActiveEffort
+			ui.Row(c).FillWidth().Height(26).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Height(22).Padding(0, 7).Radius(5).Center().Shrink(0).
 					Background(roleBadgeBg).Border(1, spec.Acc.Alpha(0.24)).Children(func() {
-					ui.Text(c, roleLabel).FontSize(10.5).FontWeight(650).TextColor(spec.Acc).SingleLine()
+					ui.Text(c, roleLabel).FontSize(11.5).FontWeight(650).TextColor(spec.Acc).SingleLine()
 				})
 
-				selRow := ui.Row(c).Grow(1).MinWidth(0).Height(24).Padding(0, 3).Gap(2).Radius(7).
+				selRow := ui.Row(c).Grow(1).MinWidth(0).Height(26).Padding(0, 3).Gap(2).Radius(7).
 					AlignItems(ui.Center).Background(pillBg).Border(1, p.BorderSubtle)
 				selRow.Children(func() {
 					prevBtn := ui.ButtonBase(c.Key(key+"-"+roleKey+"-prev")).Label(roleLabel+" prev").
-						Size(18, 18).Radius(5).Center().Shrink(0).Disabled(!canCycle)
+						Size(20, 20).Radius(5).Center().Shrink(0).Disabled(!canCycle)
 					if canCycle {
 						prevBtn.Cursor(ui.CursorPointer)
 						if prevBtn.Hovered() {
@@ -208,7 +208,7 @@ func (s *desktop) orchestratorStudioDeck(
 						prevBtn.Opacity(0.32)
 					}
 					prevBtn.Children(func() {
-						ui.Icon(c, lucide.ChevronLeft()).FontSize(11).TextColor(p.TextMuted)
+						ui.Icon(c, lucide.ChevronLeft()).FontSize(12).TextColor(p.TextMuted)
 					}).OnClick(func() {
 						nextM := cycleRoleModel(candidates, curModel, -1)
 						nextE := s.resolvedEffort(rt, nextM, curEff)
@@ -216,7 +216,7 @@ func (s *desktop) orchestratorStudioDeck(
 					})
 
 					midBtn := ui.ButtonBase(c.Key(key+"-"+roleKey+"-name")).Label(s.orchestratorModelDisplayName(rt, curModel)).
-						Grow(1).MinWidth(0).Height(20).Padding(0, 4).Gap(5).Radius(5).AlignItems(ui.Center).Justify(ui.Center).
+						Grow(1).MinWidth(0).Height(22).Padding(0, 4).Gap(5).Radius(5).AlignItems(ui.Center).Justify(ui.Center).
 						Disabled(!canCycle)
 					if canCycle {
 						midBtn.Cursor(ui.CursorPointer)
@@ -226,10 +226,10 @@ func (s *desktop) orchestratorStudioDeck(
 					}
 					midBtn.Children(func() {
 						ui.Text(c, s.orchestratorModelDisplayName(rt, curModel)).
-							FontSize(11).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+							FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 						if len(candidates) > 1 {
 							ui.Text(c, fmt.Sprintf("%d/%d", idx+1, len(candidates))).
-								Font("monospace").FontFeatures("tnum").FontSize(9.5).TextColor(p.TextSubtle).
+								Font(defaultAppFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
 								SingleLine().Shrink(0)
 						}
 					}).OnClick(func() {
@@ -239,7 +239,7 @@ func (s *desktop) orchestratorStudioDeck(
 					})
 
 					nextBtn := ui.ButtonBase(c.Key(key+"-"+roleKey+"-next")).Label(roleLabel+" next").
-						Size(18, 18).Radius(5).Center().Shrink(0).Disabled(!canCycle)
+						Size(20, 20).Radius(5).Center().Shrink(0).Disabled(!canCycle)
 					if canCycle {
 						nextBtn.Cursor(ui.CursorPointer)
 						if nextBtn.Hovered() {
@@ -249,7 +249,7 @@ func (s *desktop) orchestratorStudioDeck(
 						nextBtn.Opacity(0.32)
 					}
 					nextBtn.Children(func() {
-						ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextMuted)
+						ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(p.TextMuted)
 					}).OnClick(func() {
 						nextM := cycleRoleModel(candidates, curModel, 1)
 						nextE := s.resolvedEffort(rt, nextM, curEff)
@@ -257,7 +257,7 @@ func (s *desktop) orchestratorStudioDeck(
 					})
 				})
 
-				ui.Text(c, effText).FontSize(10.5).FontWeight(650).TextColor(effCol).
+				ui.Text(c, effText).FontSize(11.5).FontWeight(650).TextColor(effCol).
 					SingleLine().Shrink(0)
 			})
 

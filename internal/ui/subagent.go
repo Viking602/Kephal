@@ -10,7 +10,6 @@ import (
 	"akivli/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -1265,13 +1264,8 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 
 			switch {
 			case info.IsRunning:
-				if reduceMotion {
-					ui.Text(c, s.tr("Running")).FontSize(11).FontWeight(580).TextColor(p.RunAccent).SingleLine()
-				} else {
-					display.Text(c, s.tr("Running"), display.TextProps{
-						FontSize: 11, Type: display.TextDefault, Rows: 1, Shiny: true,
-					}).FontWeight(580).TextColor(p.RunAccent).Shrink(0)
-				}
+				liveText(c, "sub-run-lbl-"+item.ID, s.tr("Running"), true, reduceMotion).
+					FontSize(11).FontWeight(580).TextColor(p.RunAccent).SingleLine().Shrink(0)
 			case info.IsError:
 				ui.Text(c, s.tr("Failed")).FontSize(11).FontWeight(580).TextColor(p.FailAccent).SingleLine()
 			case info.IsInterrupted:
@@ -1285,7 +1279,7 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 				if info.IsRunning {
 					dCol = p.RunAccent
 				}
-				ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+				ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
 					FontSize(11).TextColor(dCol).SingleLine()
 			}
 
@@ -1332,7 +1326,7 @@ func (s *desktop) subagentTargetsSection(c *ui.Context, p palette, t domain.Thre
 				ui.Column(c.Key(fmt.Sprintf("sub-tg-%s-%d", entryID, i))).FillWidth().Gap(3).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 						ui.Box(c).Size(6, 6).Radius(999).Background(dotCol).Shrink(0)
-						ui.Text(c, "#"+shortAgentRef(tg.ID)).Font("monospace").FontSize(11).FontWeight(560).
+						ui.Text(c, "#"+shortAgentRef(tg.ID)).Font(defaultAppFont).FontSize(11).FontWeight(560).
 							TextColor(p.Text).SingleLine().Selectable()
 						ui.Spacer(c)
 						ui.Text(c, stLbl).FontSize(10.5).FontWeight(560).TextColor(badgeFg).SingleLine().Shrink(0)
@@ -1859,7 +1853,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							s.cycleSubagentPanelTab(t, -1)
 						})
 						ui.Text(c, fmt.Sprintf("%d/%d", activeIdx+1, len(filtered))).
-							Font("monospace").FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
+							Font(defaultAppFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
 							Padding(0, 2).SingleLine()
 						iconBtn("sub-panel-next", nextTip, nextTip, lucide.ChevronRight(), func() {
 							s.cycleSubagentPanelTab(t, 1)
@@ -2035,7 +2029,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							}
 							if dur >= time.Second {
 								metaDot()
-								ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+								ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
 									FontSize(11).TextColor(p.TextSubtle).SingleLine()
 							}
 							if stepsCount > 0 {
@@ -2056,7 +2050,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							}
 							if modelTxt != "" {
 								metaDot()
-								ui.Text(c, modelTxt).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+								ui.Text(c, modelTxt).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 							}
 							if item.IsCross {
 								metaDot()

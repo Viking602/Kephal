@@ -546,8 +546,8 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 									}, ui.Element{}, 0, 0)
 								})
 								ui.Text(c, rw.verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-								ui.Text(c, rw.obj).Font("monospace").FontSize(12).TextColor(p.TextMuted).SingleLine().Grow(1).MinWidth(0)
-								ui.Text(c, rw.meta).Font("monospace").FontSize(11).TextColor(p.RunAccent).SingleLine().Shrink(0)
+								ui.Text(c, rw.obj).Font(defaultAppFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Grow(1).MinWidth(0)
+								ui.Text(c, rw.meta).Font(defaultAppFont).FontSize(11).TextColor(p.RunAccent).SingleLine().Shrink(0)
 							})
 						}
 					})

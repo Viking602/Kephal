@@ -145,7 +145,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 												}
 												ui.Text(c, item.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Ellipsis("…")
 												if item.Path != "" {
-													ui.Text(c, item.Path).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+													ui.Text(c, item.Path).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 												}
 											})
 											if row.Hovered() {
@@ -426,7 +426,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						if proj.Branch != "" {
 							ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 								ui.Icon(c, lucide.GitBranch()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-								ui.Text(c, proj.Branch).Font("monospace").FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(150)
+								ui.Text(c, proj.Branch).Font(defaultAppFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(150)
 							})
 						}
 					})
@@ -664,7 +664,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 				if t.Worktree != "" {
 					ui.Row(c).Height(24).Padding(0, 5, 0, 8).Gap(4).Radius(7).AlignItems(ui.Center).
 						Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-						ui.Text(c, t.Worktree).Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(210)
+						ui.Text(c, t.Worktree).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(210)
 						action.CopyButton(c.Key("welcome-copy-wt"), t.Worktree, action.CopyButtonProps{Size: ltheme.Small})
 					})
 				}
@@ -2160,14 +2160,14 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			livePill.Children(func() {
 				ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Success).Shrink(0)
 				if animTPS > 0 {
-					ui.Text(c, formatSpeedTPS(animTPS)).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, formatSpeedTPS(animTPS)).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(11).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 				}
 				if animOut > 0 {
 					if animTPS > 0 {
 						ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 					}
-					ui.Text(c, formatTokenCount(animOut)+" tok").Font("monospace").FontFeatures("tnum").
+					ui.Text(c, formatTokenCount(animOut)+" tok").Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 				}
 				if effTier != domain.TierStandard {
@@ -2640,7 +2640,22 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			v.animateSentMessage(c, bubbleWrap, e.RunID)
 			bubbleWrap.Children(func() {
 				bubble := ui.Column(c).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
-				if p.Nebula {
+				if p.Spring && !p.Dark {
+					bubble.Draw(func(pt *ui.Painter, r ui.Rect) {
+						pt.Shadow(r, 14, 0, 3, 14, 0, ui.Hex("#24B3A2").Alpha(0.10))
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 135,
+							Stops: []ui.GradientStop{
+								{Color: ui.Hex("#E2FAF4"), At: 0},
+								{Color: ui.Hex("#ECEFFE"), At: 0.56},
+								{Color: ui.Hex("#FDECF4"), At: 1},
+							},
+						}, 14)
+						pt.Stroke(r, ui.Hex("#24B3A2").Alpha(0.32), 14, 1)
+						// Delicate antique-gold stationery top highlight accent
+						pt.Fill(ui.Rect{X: r.X + 16, Y: r.Y + 0.5, W: min(float32(36), max(float32(0), r.W-32)), H: 1.5}, ui.Hex("#E5C787").Alpha(0.85), 0.75)
+					})
+				} else if p.Nebula {
 					bBorder := p.MessageBorder
 					bubble.Draw(func(pt *ui.Painter, r ui.Rect) {
 						pt.FillGradient(r, ui.LinearGradient{
@@ -2795,7 +2810,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					if m.TokensPerSec > 0 {
 						ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
 							ui.Icon(c, lucide.Activity()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, formatSpeedTPS(m.TokensPerSec)).Font("monospace").FontFeatures("tnum").
+							ui.Text(c, formatSpeedTPS(m.TokensPerSec)).Font(defaultAppFont).FontFeatures("tnum").
 								FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 						})
 					}
@@ -2811,9 +2826,9 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					}
 					if len(parts) > 0 {
 						if m.TokensPerSec > 0 {
-							ui.Text(c, "·").Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(c, "·").Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 						}
-						ui.Text(c, strings.Join(parts, " · ")).Font("monospace").FontFeatures("tnum").
+						ui.Text(c, strings.Join(parts, " · ")).Font(defaultAppFont).FontFeatures("tnum").
 							FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					}
 					if hitPct, ok := m.CacheHitRate(); ok {
@@ -2824,14 +2839,14 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 						if hitPct >= 50 {
 							ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
 								Background(p.SuccessSurface.Alpha(0.78)).Children(func() {
-								ui.Text(c, hitLbl).Font("monospace").FontFeatures("tnum").
+								ui.Text(c, hitLbl).Font(defaultAppFont).FontFeatures("tnum").
 									FontSize(10.5).FontWeight(560).TextColor(p.Success).SingleLine()
 							})
 						} else {
 							if len(parts) > 0 || m.TokensPerSec > 0 {
-								ui.Text(c, "·").Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+								ui.Text(c, "·").Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 							}
-							ui.Text(c, hitLbl).Font("monospace").FontFeatures("tnum").
+							ui.Text(c, hitLbl).Font(defaultAppFont).FontFeatures("tnum").
 								FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
 						}
 					}
@@ -2859,7 +2874,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				if m.TokensPerSec > 0 {
 					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
 						ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.Success).Shrink(0)
-						ui.Text(c, formatSpeedTPS(m.TokensPerSec)).Font("monospace").FontFeatures("tnum").
+						ui.Text(c, formatSpeedTPS(m.TokensPerSec)).Font(defaultAppFont).FontFeatures("tnum").
 							FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 					})
 				}
@@ -2874,12 +2889,12 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					parts = append(parts, fmt.Sprintf("%.1fs", float64(m.DurationMs)/1000.0))
 				}
 				if len(parts) > 0 {
-					ui.Text(c, strings.Join(parts, " · ")).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, strings.Join(parts, " · ")).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				}
 				if hitPct, ok := m.CacheHitRate(); ok {
 					if len(parts) > 0 {
-						ui.Text(c, "·").Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						ui.Text(c, "·").Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					}
 					hitCol := p.TextSubtle
 					if hitPct >= 50 {
@@ -2889,7 +2904,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					if !s.isZH() {
 						hitLbl = fmt.Sprintf("%.1f%% cache", hitPct)
 					}
-					ui.Text(c, hitLbl).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, hitLbl).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(11).FontWeight(540).TextColor(hitCol).SingleLine()
 				}
 				if m.ServiceTier != "" {
@@ -2897,7 +2912,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				}
 			})
 		} else {
-			ui.Text(c, s.tr(e.Title)+"  "+e.Text).FontSize(11.5).Font("monospace").TextColor(p.TextSubtle)
+			ui.Text(c, s.tr(e.Title)+"  "+e.Text).FontSize(11.5).Font(defaultAppFont).TextColor(p.TextSubtle)
 		}
 
 	case "steer":
@@ -3038,7 +3053,7 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 				})
 			})
 			ui.Scroll(c.Key("failed-scroll-"+e.ID)).MaxHeight(130).FillWidth().Padding(2, 0).Children(func() {
-				ui.Text(c, detail).Font("monospace").FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
+				ui.Text(c, detail).Font(defaultAppFont).FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
 			})
 		})
 		return
@@ -3246,7 +3261,19 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 			dragOver := s.handleComposerDrop(card, &v.attachments)
 			focused := card.FocusWithin()
 			cardTint := ui.RGBA(255, 255, 255, 0.96)
-			if p.Nebula {
+			if p.Spring {
+				if p.Dark {
+					cardTint = ui.RGBA(24, 30, 50, 0.90)
+					if focused {
+						cardTint = ui.RGBA(28, 35, 58, 0.96)
+					}
+				} else {
+					cardTint = ui.RGBA(255, 255, 255, 0.95)
+					if focused {
+						cardTint = ui.Hex("#FFFFFF")
+					}
+				}
+			} else if p.Nebula {
 				if p.Dark {
 					cardTint = ui.RGBA(22, 17, 50, 0.88)
 					if focused {
@@ -3596,6 +3623,64 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 		return
 	}
 
+	if p.Spring {
+		idleBg := ui.RGBA(255, 255, 255, 0.94)
+		focusBg := ui.Hex("#FFFFFF")
+		idleBd := ui.RGBA(182, 141, 71, 0.30)
+		if p.Dark {
+			idleBg = ui.RGBA(24, 30, 50, 0.88)
+			focusBg = ui.RGBA(28, 35, 58, 0.96)
+			idleBd = ui.RGBA(229, 199, 135, 0.24)
+		}
+		if !hasInnerFill {
+			if focused {
+				card.Background(focusBg)
+			} else {
+				card.Background(idleBg)
+			}
+		}
+		if dragOver {
+			card.Background(p.AccentFill.Alpha(0.08)).Border(1.5, p.AccentFill.Alpha(0.68)).Shadow(0, 0, 22, 0, p.AccentFill.Alpha(0.24))
+			return
+		}
+		if focused {
+			card.Border(1, ui.Transparent).Shadow(0, 8, 26, 0, p.AccentFill.Alpha(0.16))
+			card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+				pt.Stroke(r, p.AccentFill.Alpha(0.46), rad, 1.3)
+				pt.Stroke(ui.Rect{X: r.X - 1.5, Y: r.Y - 1.5, W: r.W + 3, H: r.H + 3}, p.AccentFill.Alpha(0.14), rad+1.5, 2.2)
+				// Signature mint -> champagne-gold top hairline accent
+				if r.W > 64 {
+					pt.FillGradient(ui.Rect{X: r.X + 24, Y: r.Y, W: r.W - 48, H: 1.8}, ui.LinearGradient{
+						Angle: 90,
+						Stops: []ui.GradientStop{
+							{Color: ui.Hex("#24B3A2").Alpha(0), At: 0},
+							{Color: ui.Hex("#24B3A2").Alpha(0.75), At: 0.32},
+							{Color: ui.Hex("#E5C787").Alpha(0.85), At: 0.68},
+							{Color: ui.Hex("#E5C787").Alpha(0), At: 1},
+						},
+					}, 1)
+				}
+			})
+			return
+		}
+		card.Border(1, idleBd).Shadow(0, 10, 28, 0, p.Shadow.Alpha(0.50))
+		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			// Subtle Scheme B top mint-to-gold hairline ornament on idle composer
+			if r.W > 64 {
+				pt.FillGradient(ui.Rect{X: r.X + 28, Y: r.Y, W: r.W - 56, H: 1.5}, ui.LinearGradient{
+					Angle: 90,
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#24B3A2").Alpha(0), At: 0},
+						{Color: ui.Hex("#24B3A2").Alpha(0.42), At: 0.35},
+						{Color: ui.Hex("#E5C787").Alpha(0.55), At: 0.65},
+						{Color: ui.Hex("#E5C787").Alpha(0), At: 1},
+					},
+				}, 0.75)
+			}
+		})
+		return
+	}
+
 	// Nebula Glass composer chrome (Section 3.1 + v10/v11-light .v4 .cmp / .cmp.focus).
 	idleBg := ui.RGBA(242, 241, 248, 0.95)
 	focusBg := ui.Hex("#F1F0F8")
@@ -3646,7 +3731,9 @@ func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float
 
 	if disabled {
 		offBg := ui.RGBA(34, 26, 82, 0.08)
-		if p.Dark {
+		if p.Spring && !p.Dark {
+			offBg = ui.RGBA(35, 41, 53, 0.08)
+		} else if p.Dark {
 			offBg = ui.RGBA(255, 255, 255, 0.08)
 		}
 		btn.Background(offBg).Border(1, ui.Transparent).TextColor(p.TextSubtle).Cursor(ui.CursorNotAllowed)

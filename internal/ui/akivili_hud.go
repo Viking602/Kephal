@@ -813,7 +813,7 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 						if v.planCapsuleOpen {
 							ui.Row(c).Height(18).Padding(0, 5).Radius(4).AlignItems(ui.Center).Shrink(0).
 								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-								ui.Text(c, "Esc").Font("monospace").FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
+								ui.Text(c, "Esc").Font(defaultAppFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
 							})
 						}
 						ui.Icon(c, lucide.ChevronUp()).FontSize(13).TextColor(p.IconMuted).Shrink(0).Rotate(180 * prog)
@@ -1184,7 +1184,7 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 	}
 	btn.Children(func() {
 		contextRingGauge(c, "ctx-ring-"+t.ID, 14, 1.8, st.ContextPercent, fg, trackCol)
-		ui.Text(c, pctText).Font("monospace").FontFeatures("tnum").
+		ui.Text(c, pctText).Font(defaultAppFont).FontFeatures("tnum").
 			FontSize(11.5).FontWeight(550).TextColor(txtCol).SingleLine()
 	}).OnClick(func() {
 		s.contextPopOpen = !s.contextPopOpen
@@ -1238,7 +1238,7 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 					}
 					ui.Row(c).Height(20).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
 						Background(badgeBg).Children(func() {
-						ui.Text(c, badgeText).Font("monospace").FontFeatures("tnum").
+						ui.Text(c, badgeText).Font(defaultAppFont).FontFeatures("tnum").
 							FontSize(11).FontWeight(620).TextColor(badgeCol).SingleLine()
 					})
 				})
@@ -1253,14 +1253,14 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 						} else if st.ContextTokens > 0 {
 							usedStr = formatCompactContext(st.ContextTokens)
 						}
-						ui.Text(c, usedStr).Font("monospace").FontFeatures("tnum").
+						ui.Text(c, usedStr).Font(defaultAppFont).FontFeatures("tnum").
 							FontSize(18).FontWeight(680).TextColor(p.Text).SingleLine()
-						ui.Text(c, "/ "+formatCompactContext(st.ContextWindow)+" tokens").Font("monospace").FontFeatures("tnum").
+						ui.Text(c, "/ "+formatCompactContext(st.ContextWindow)+" tokens").Font(defaultAppFont).FontFeatures("tnum").
 							FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 						ui.Spacer(c)
 						if !st.ContextLegacy {
 							rem := max(st.ContextWindow-st.ContextTokens, 0)
-							ui.Text(c, s.tr("Remaining")+" "+formatCompactContext(rem)).Font("monospace").FontFeatures("tnum").
+							ui.Text(c, s.tr("Remaining")+" "+formatCompactContext(rem)).Font(defaultAppFont).FontFeatures("tnum").
 								FontSize(11).TextColor(p.TextMuted).SingleLine()
 						}
 					})
@@ -1328,7 +1328,7 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 						ui.Text(c, label).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
 						ui.Spacer(c)
-						ui.Text(c, val).Font("monospace").FontFeatures("tnum").
+						ui.Text(c, val).Font(defaultAppFont).FontFeatures("tnum").
 							FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
 					})
 				}
@@ -1372,7 +1372,7 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 		ui.Spacer(c)
 		value := formatCompactContext(st.ContextWindow)
 		if !canChange {
-			ui.Text(c, value).Font("monospace").FontFeatures("tnum").
+			ui.Text(c, value).Font(defaultAppFont).FontFeatures("tnum").
 				FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
 			return
 		}
@@ -1383,7 +1383,7 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 			button.Background(p.SurfaceHover)
 		}
 		button.Children(func() {
-			ui.Text(c, value).Font("monospace").FontFeatures("tnum").
+			ui.Text(c, value).Font(defaultAppFont).FontFeatures("tnum").
 				FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
 			icon := lucide.ChevronDown()
 			if s.contextWindowOptionsOpen {
@@ -1417,7 +1417,7 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 					fg = p.Text
 				}
 				option.Children(func() {
-					ui.Text(c, label).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, label).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(11.5).FontWeight(550).TextColor(fg).SingleLine()
 				}).OnClick(func() {
 					tokens := size
@@ -1513,6 +1513,12 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 					FixedTime:    2.0,
 				}, ui.Element{}, 0, 0)
 				dispSummary := orbAgentShortName(t.Runtime) + " · " + orbPhaseShortBadge(phase, zh) + " · " + leftSummary
+				if running && phase != phaseApproval && phase != phaseConfirm {
+					// While a turn is running the chat's live bar right above already names the
+					// current step ("正在测试 …"); repeating a coarser phase word here ("思考中")
+					// put two different status words on screen at once.
+					dispSummary = orbAgentShortName(t.Runtime) + " · " + leftSummary
+				}
 				ui.Text(c, dispSummary).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
 			} else {
 				ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
@@ -1521,7 +1527,7 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 		})
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 			if rightSummary != "" {
-				ui.Text(c, rightSummary).Font("monospace").FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+				ui.Text(c, rightSummary).Font(defaultAppFont).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 			}
 			if hasSessionCache {
 				hitTxt := fmt.Sprintf("%s %.1f%%", s.tr("Hit"), sessionHitPct)
@@ -1531,13 +1537,13 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 				if sessionHitPct >= 50 {
 					ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
 						Background(p.SuccessSurface.Alpha(0.82)).Children(func() {
-						ui.Text(c, hitTxt).Font("monospace").FontSize(10.5).FontWeight(580).FontFeatures("tnum").TextColor(p.Success).SingleLine()
+						ui.Text(c, hitTxt).Font(defaultAppFont).FontSize(10.5).FontWeight(580).FontFeatures("tnum").TextColor(p.Success).SingleLine()
 					})
 				} else {
 					if rightSummary != "" {
-						ui.Text(c, "·").Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						ui.Text(c, "·").Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					}
-					ui.Text(c, hitTxt).Font("monospace").FontSize(11).FontWeight(560).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+					ui.Text(c, hitTxt).Font(defaultAppFont).FontSize(11).FontWeight(560).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
 				}
 			}
 			ui.Icon(c, lucide.ChevronUp()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
@@ -1652,7 +1658,7 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 										FontSize(11).FontWeight(620).FontFeatures("tnum").TextColor(hitCol).SingleLine()
 								})
 								rwTxt := fmt.Sprintf("%s %s · %s %s", s.tr("Read"), formatTokenCount(st.CacheReadTokens), s.tr("Write"), formatTokenCount(st.CacheWriteTokens))
-								ui.Text(c, rwTxt).Font("monospace").FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+								ui.Text(c, rwTxt).Font(defaultAppFont).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 							})
 							// Row 2: Uncached Input + Output
 							ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(6).Children(func() {
@@ -2692,18 +2698,18 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 										Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
 										ui.Row(c).AlignItems(ui.Center).Gap(4).MinWidth(0).Children(func() {
 											ui.Box(c).Size(5, 5).Radius(2.5).Background(ev.Accent).Shrink(0)
-											ui.Text(c, ev.ClockStr).Font("monospace").FontFeatures("tnum").
+											ui.Text(c, ev.ClockStr).Font(defaultAppFont).FontFeatures("tnum").
 												FontSize(10).FontWeight(600).TextColor(p.Text).SingleLine()
 										})
 										if !narrow {
-											ui.Text(c, ev.ShortTag).Font("monospace").FontSize(9.5).
+											ui.Text(c, ev.ShortTag).Font(defaultAppFont).FontSize(9.5).
 												TextColor(p.TextSubtle).SingleLine().Shrink(0)
 										}
 									})
 								}
 								if len(dayEvs) > maxChips {
 									ui.Text(c, fmt.Sprintf("+%d", len(dayEvs)-maxChips)).
-										Font("monospace").FontSize(9.5).TextColor(p.TextSubtle).Padding(0, 2).SingleLine()
+										Font(defaultAppFont).FontSize(9.5).TextColor(p.TextSubtle).Padding(0, 2).SingleLine()
 								}
 							})
 						}
@@ -2776,7 +2782,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 						ui.Row(c).Width(106).Height(24).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
 							Background(badgeBg).Children(func() {
 							ui.Box(c).Size(5.5, 5.5).Radius(3).Background(item.Accent).Shrink(0)
-							ui.Text(c, item.MilestoneStr).Font("monospace").FontFeatures("tnum").
+							ui.Text(c, item.MilestoneStr).Font(defaultAppFont).FontFeatures("tnum").
 								FontSize(11).FontWeight(580).TextColor(badgeTxt).SingleLine()
 						})
 
@@ -2796,14 +2802,14 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 								})
 								if item.Remaining < 99.5 {
 									ui.Row(c).Width(84).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
-										ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(item.Remaining))).Font("monospace").FontFeatures("tnum").
+										ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(item.Remaining))).Font(defaultAppFont).FontFeatures("tnum").
 											FontSize(11.5).FontWeight(650).TextColor(item.Accent).SingleLine()
-										ui.Text(c, "→ 100%").Font("monospace").FontFeatures("tnum").
+										ui.Text(c, "→ 100%").Font(defaultAppFont).FontFeatures("tnum").
 											FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 									})
 								} else {
 									ui.Row(c).Width(84).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-										ui.Text(c, "100%").Font("monospace").FontFeatures("tnum").
+										ui.Text(c, "100%").Font(defaultAppFont).FontFeatures("tnum").
 											FontSize(11.5).FontWeight(620).TextColor(p.Success).SingleLine()
 										ui.Text(c, s.tr("Full")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 									})
@@ -3481,8 +3487,8 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 							}
 						}
 						ui.Column(c).AlignItems(ui.End).Gap(1).Shrink(0).Children(func() {
-							ui.Text(c, valTxt).Font("monospace").FontFeatures("tnum").FontSize(12.5).FontWeight(640).TextColor(p.Text).SingleLine()
-							ui.Text(c, fmt.Sprintf("%d%%", pct)).Font("monospace").FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(c, valTxt).Font(defaultAppFont).FontFeatures("tnum").FontSize(12.5).FontWeight(640).TextColor(p.Text).SingleLine()
+							ui.Text(c, fmt.Sprintf("%d%%", pct)).Font(defaultAppFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 						})
 					})
 				}
@@ -3526,7 +3532,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 			pCard.Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 					ui.Text(c, s.tr("Project activity")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
-					ui.Text(c, fmt.Sprintf("%d", len(s.snapshot.Projects))).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, fmt.Sprintf("%d", len(s.snapshot.Projects))).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				})
 
@@ -3575,7 +3581,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 										} else {
 											ui.Icon(c, lucide.Folder()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 										}
-										ui.Text(c, branchLbl).Font("monospace").FontSize(10).TextColor(p.TextMuted).SingleLine()
+										ui.Text(c, branchLbl).Font(defaultAppFont).FontSize(10).TextColor(p.TextMuted).SingleLine()
 									})
 								})
 								ui.Row(c).FillWidth().Height(4).Radius(2).Background(p.Surface).Clip().Children(func() {
@@ -3602,7 +3608,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 								if ps.TotalTokens > 0 {
 									topVal = formatTokenCount(ps.TotalTokens) + " tok"
 								}
-								ui.Text(c, topVal).Font("monospace").FontFeatures("tnum").FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
+								ui.Text(c, topVal).Font(defaultAppFont).FontFeatures("tnum").FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
 								ui.Text(c, fmt.Sprintf("%d %s · %d %s", ps.Turns, s.tr("Turns"), ps.Threads, s.tr("Conversation"))).
 									FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 							})
@@ -3624,7 +3630,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 				limit := min(5, len(stats.ByModel))
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 					ui.Text(c, s.tr("Top models")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
-					ui.Text(c, fmt.Sprintf("%d", len(stats.ByModel))).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, fmt.Sprintf("%d", len(stats.ByModel))).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				})
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
@@ -3653,7 +3659,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 								if ms.TotalTokens > 0 {
 									valTxt = formatTokenCount(ms.TotalTokens)
 								}
-								ui.Text(c, valTxt).Font("monospace").FontFeatures("tnum").FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
+								ui.Text(c, valTxt).Font(defaultAppFont).FontFeatures("tnum").FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
 								if ms.TotalTokens > 0 {
 									ui.Text(c, fmt.Sprintf("%d %s", ms.Turns, s.tr("Turns"))).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 								}

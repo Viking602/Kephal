@@ -107,6 +107,7 @@ func (s *desktop) openTerminal(id string) {
 			lt, dt := terminalThemes(preset, ui.Preferences{})
 			term, err = terminal.New(terminal.Options{
 				Conn: conn, ResizeByConn: true, Scrollback: 1 << 20, NoClipboardWrite: true, ImageLimit: 1,
+				Font:  terminal.Font{Family: defaultAppFont},
 				Theme: lt, DarkTheme: dt,
 			})
 			if err != nil {
@@ -182,7 +183,7 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 				}
 				pill.Children(func() {
 					ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.Accent)
-					ui.Text(c, branch).Font("monospace").FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
+					ui.Text(c, branch).Font(defaultAppFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
 				})
 			}
 			if p.Nebula && s.prefs.BottomTab == 1 && !compact {

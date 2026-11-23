@@ -361,8 +361,8 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	}
 	s.prefs = prefs{
 		Language:         "zh-Hans",
-		Appearance:       "dark",
-		Theme:            "nebula",
+		Appearance:       "light",
+		Theme:            "spring-missive",
 		Sidebar:          sidebarDefaultWidth,
 		Main:             62,
 		TerminalSplit:    70,
@@ -389,8 +389,15 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 			s.prefs.Theme = "nebula"
 		}
 	}
+	if s.prefs.LayoutVersion < 4 {
+		s.prefs.LayoutVersion = 4
+		if s.prefs.Theme == "" || s.prefs.Theme == "nebula" || s.prefs.Theme == "t3-code" {
+			s.prefs.Theme = "spring-missive"
+			s.prefs.Appearance = "light"
+		}
+	}
 	if s.prefs.Theme == "" {
-		s.prefs.Theme = "nebula"
+		s.prefs.Theme = "spring-missive"
 	}
 	if s.prefs.TerminalSplit == 0 {
 		s.prefs.TerminalSplit = 70

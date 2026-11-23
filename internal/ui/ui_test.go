@@ -2180,8 +2180,13 @@ func TestInterruptedToolsStopSpinningAndCompactResultNotices(t *testing.T) {
 	if tt.HasText("正在读取") {
 		t.Fatal("interrupted run must not show live '正在读取' text")
 	}
-	if !tt.HasText("已中断当前回合") || !tt.HasText("已跳过未确认回合") || !tt.HasText("已停止当前执行") {
+	if !tt.HasText("已跳过未确认回合") || !tt.HasText("已停止当前执行") {
 		t.Fatalf("expected compact localized result notices, got texts=%v", tt.Texts())
+	}
+	// "已中断当前回合" only restates the bar's own "已中断" lead label, so it is dropped
+	// instead of reading "已中断 4 分 52 秒 · 已中断当前回合".
+	if tt.HasText("已中断当前回合") {
+		t.Fatalf("interrupted bar must not repeat the interruption in its note, got texts=%v", tt.Texts())
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {

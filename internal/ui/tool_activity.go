@@ -13,7 +13,6 @@ import (
 	"akivli/internal/domain"
 	"akivli/internal/platform"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
@@ -2328,7 +2327,7 @@ func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int,
 				chip.Scale(sc, sc)
 			}
 			chip.Children(func() {
-				ui.Text(c, fmt.Sprintf("+%d", dispAdded)).Font("monospace").FontFeatures("tnum").
+				ui.Text(c, fmt.Sprintf("+%d", dispAdded)).Font(defaultAppFont).FontFeatures("tnum").
 					FontSize(11.5).FontWeight(620).TextColor(p.DiffAdd).SingleLine()
 			})
 		}
@@ -2347,7 +2346,7 @@ func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int,
 				chip.Scale(sc, sc)
 			}
 			chip.Children(func() {
-				ui.Text(c, fmt.Sprintf("-%d", dispRemoved)).Font("monospace").FontFeatures("tnum").
+				ui.Text(c, fmt.Sprintf("-%d", dispRemoved)).Font(defaultAppFont).FontFeatures("tnum").
 					FontSize(11.5).FontWeight(620).TextColor(p.DiffDel).SingleLine()
 			})
 		}
@@ -2616,7 +2615,9 @@ func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread,
 
 		tr.Children(func() {
 			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-				ui.Icon(c, lucide.Sparkles()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+				// Narration glyph: quieter than tool icons so model thoughts read as an aside
+				// between the bold action rows, not as another action.
+				ui.Icon(c, lucide.Sparkles()).Size(12.5, 12.5).FontSize(12.5).TextColor(reasoningNarrationIcon(p)).Shrink(0)
 			})
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -2630,7 +2631,7 @@ func (s *desktop) reasoningGroupEntry(c *ui.Context, p palette, t domain.Thread,
 						el.ContentTransition(traceTextMorph(false, false))
 					}
 				} else {
-					el := ui.Text(c.Key(key+"/hdr-txt"), headline).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					el := ui.Text(c.Key(key+"/hdr-txt"), headline).FontSize(12.5).FontWeight(400).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 					if !reduceMotion {
 						el.ContentTransition(traceTextMorph(false, false))
 					}
@@ -2752,7 +2753,7 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 					})
 				} else {
 					ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						ui.Icon(c, lucide.Sparkles()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, lucide.Sparkles()).Size(12.5, 12.5).FontSize(12.5).TextColor(reasoningNarrationIcon(p)).Shrink(0)
 					})
 				}
 			})
@@ -2764,16 +2765,8 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 						verb = "思考中"
 					}
 					ui.Box(c.Key(key+"/live-verb")).Shrink(0).Transition(liveVerbFadeTr).Children(func() {
-						if reduceMotion {
-							ui.Text(c, verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-						} else {
-							display.Text(c, verb, display.TextProps{
-								FontSize: 13,
-								Type:     display.TextDefault,
-								Rows:     1,
-								Shiny:    true,
-							}).FontWeight(600).Shrink(0)
-						}
+						liveText(c, key+"/live-verb-t", verb, true, reduceMotion).
+							FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
 					})
 					if firstLine != "" {
 						hl := ui.Text(c.Key(key+"/headline"), firstLine).FontSize(12.5).TextColor(p.TextMuted).
@@ -2790,7 +2783,7 @@ func (s *desktop) reasoningEntry(c *ui.Context, p palette, t domain.Thread, v *s
 					ui.Text(c.Key(key+"/done-lbl"), doneLbl).FontSize(12.5).FontWeight(580).TextColor(p.TextMuted).
 						SingleLine().Shrink(0).Transition(liveVerbFadeTr)
 				} else {
-					hl := ui.Text(c.Key(key+"/headline"), firstLine).FontSize(12.5).TextColor(p.TextMuted).
+					hl := ui.Text(c.Key(key+"/headline"), firstLine).FontSize(12.5).FontWeight(400).TextColor(p.TextMuted).
 						SingleLine().Ellipsis("…").MinWidth(0).Transition(headlineSlideTr)
 					if !reduceMotion {
 						hl.ContentTransition(traceTextMorph(false, false))

@@ -119,7 +119,7 @@ func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *session
 			}
 			ui.Icon(c, lucide.ListChecks()).FontSize(13.5).TextColor(icCol).Shrink(0)
 			ui.Text(c, s.tr("Execution plan")).FontSize(12.5).FontWeight(500).TextColor(p.TextMuted).SingleLine().Shrink(0)
-			ui.Text(c, fmt.Sprintf("%d/%d", doneCount, totalSteps)).Font("monospace").FontFeatures("tnum").
+			ui.Text(c, fmt.Sprintf("%d/%d", doneCount, totalSteps)).Font(defaultAppFont).FontFeatures("tnum").
 				FontSize(12).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
 			if activeStep != "" {
 				ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).SingleLine().Shrink(0)
@@ -190,7 +190,7 @@ func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *session
 				}
 				ui.Row(c).Height(19).Padding(0, 6).Radius(999).AlignItems(ui.Center).Shrink(0).
 					Background(badgeBg).Children(func() {
-					ui.Text(c, fmt.Sprintf("%d/%d", doneCount, totalSteps)).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, fmt.Sprintf("%d/%d", doneCount, totalSteps)).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(10.5).FontWeight(600).TextColor(badgeFg).SingleLine()
 				})
 
@@ -264,11 +264,8 @@ func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *session
 									ui.Text(c, st.Step).FontSize(12.5).LineHeight(1.45).TextColor(p.TextMuted).MinWidth(0).Grow(1)
 								case "inprogress", "in_progress", "running":
 									if isRunActive {
-										display.Text(c, st.Step, display.TextProps{
-											FontSize: 12.5,
-											Type:     display.TextDefault,
-											Shiny:    true,
-										}).MinWidth(0).Grow(1)
+										liveText(c, fmt.Sprintf("plan-step-txt-%s-%d", e.ID, i), st.Step, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
+											FontSize(12.5).FontWeight(560).LineHeight(1.45).TextColor(p.Text).MinWidth(0).Grow(1)
 									} else {
 										ui.Text(c, st.Step).FontSize(12.5).FontWeight(560).LineHeight(1.45).TextColor(p.Text).MinWidth(0).Grow(1)
 									}
@@ -423,7 +420,7 @@ func (s *desktop) expandableCenteredEventDivider(
 					})
 					ui.Scroll(c.Key("body-"+key)).MaxHeight(140).FillWidth().Padding(6, 9).Radius(7).
 						Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-						ui.Text(c, fullText).Font("monospace").FontSize(11.5).LineHeight(1.48).TextColor(p.TextMuted).Selectable()
+						ui.Text(c, fullText).Font(defaultAppFont).FontSize(11.5).LineHeight(1.48).TextColor(p.TextMuted).Selectable()
 					})
 				})
 			})
@@ -649,7 +646,8 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			if running {
 				sp := ui.Icon(c, lucide.LoaderCircle()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
 				sp.Rotate(sp.Loop("st-spin", 1100*time.Millisecond, ui.Linear) * 360)
-				display.Text(c, label, display.TextProps{FontSize: 11.5, Type: display.TextSecondary, Rows: 1, Shiny: true}).Ellipsis("…").MinWidth(0).Shrink(1)
+				liveText(c, "ev-st-lbl-"+e.ID, label, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
+					FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 			} else {
 				ui.Icon(c, lucide.Sparkles()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 				ui.Text(c, label).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
@@ -739,7 +737,8 @@ func (s *desktop) expandableQuietEventRow(c *ui.Context, p palette, v *sessionVi
 			if running {
 				sp := ui.Icon(c, lucide.LoaderCircle()).FontSize(12.5).TextColor(icCol).Shrink(0)
 				sp.Rotate(sp.Loop("qev-spin", 1100*time.Millisecond, ui.Linear) * 360)
-				display.Text(c, label, display.TextProps{FontSize: 12, Type: display.TextSecondary, Rows: 1, Shiny: true}).Ellipsis("…").MinWidth(0)
+				liveText(c, key+"/live-lbl", label, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
+					FontSize(12).FontWeight(480).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 			} else {
 				ui.Icon(c, ic).FontSize(12.5).TextColor(icCol).Shrink(0)
 				ui.Text(c, label).FontSize(12).FontWeight(480).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
@@ -752,7 +751,7 @@ func (s *desktop) expandableQuietEventRow(c *ui.Context, p palette, v *sessionVi
 			panel := sec.Panel(func() {
 				ui.Box(c).FillWidth().MaxWidth(680).Margin(3, 0, 4, 18).Padding(7, 10).Radius(8).
 					Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-					ui.Text(c, detail).Font("monospace").FontSize(11.5).LineHeight(1.46).TextColor(p.TextMuted).Selectable()
+					ui.Text(c, detail).Font(defaultAppFont).FontSize(11.5).LineHeight(1.46).TextColor(p.TextMuted).Selectable()
 				})
 			})
 			if panel != (ui.Element{}) {
@@ -1143,7 +1142,7 @@ func (s *desktop) renderHookInspectorPopover(
 				if dur := formatHookDuration(totalMs); dur != "" {
 					meta += " · " + dur
 				}
-				ui.Text(c, meta).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				ui.Text(c, meta).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				ui.Spacer(c)
 				switch {
 				case failed > 0:
@@ -1183,18 +1182,18 @@ func (s *desktop) renderHookInspectorPopover(
 								ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 								ui.Text(c, st.label).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
 								if st.rawName != "" && !strings.EqualFold(st.rawName, st.label) {
-									ui.Text(c, st.rawName).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+									ui.Text(c, st.rawName).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 								}
 								ui.Spacer(c)
 								if st.count > 1 {
 									ui.Row(c).Height(17).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).
 										Background(p.SurfaceHover).Children(func() {
-										ui.Text(c, fmt.Sprintf("×%d", st.count)).Font("monospace").FontFeatures("tnum").
+										ui.Text(c, fmt.Sprintf("×%d", st.count)).Font(defaultAppFont).FontFeatures("tnum").
 											FontSize(10.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 									})
 								}
 								if dur := formatHookDuration(st.totalMs); dur != "" {
-									ui.Text(c, dur).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+									ui.Text(c, dur).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 								}
 							})
 							for _, note := range st.notes {
@@ -1207,7 +1206,7 @@ func (s *desktop) renderHookInspectorPopover(
 									bdCol = p.Danger.Alpha(0.24)
 								}
 								ui.Box(c).FillWidth().Padding(5, 8).Radius(6).Background(bgCol).Border(1, bdCol).Children(func() {
-									ui.Text(c, note.text).Font("monospace").FontSize(11).LineHeight(1.4).TextColor(txtCol).Selectable()
+									ui.Text(c, note.text).Font(defaultAppFont).FontSize(11).LineHeight(1.4).TextColor(txtCol).Selectable()
 								})
 							}
 						})
@@ -1276,7 +1275,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 			}
 			ui.Spacer(c)
 			if !a.ExpiresAt.IsZero() {
-				ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
+				ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
 			}
 		})
 
@@ -1478,14 +1477,14 @@ func (s *desktop) permissionsApprovalCard(c *ui.Context, p palette, a domain.App
 			} else {
 				display.Tag(c, s.tr("Permissions"), display.TagProps{Color: display.TagWarning, Size: ltheme.Small, Round: true})
 				if !a.ExpiresAt.IsZero() {
-					ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
+					ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
 				}
 			}
 		})
 
 		ui.Scroll(c.Key("perm-detail-"+a.ID)).MaxHeight(100).FillWidth().Padding(8, 10).Radius(8).
 			Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-			ui.Text(c, detail).Font("monospace").FontSize(11.5).LineHeight(1.45).TextColor(p.Text).Selectable()
+			ui.Text(c, detail).Font(defaultAppFont).FontSize(11.5).LineHeight(1.45).TextColor(p.Text).Selectable()
 		})
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1546,12 +1545,12 @@ func (s *desktop) approvalCard(c *ui.Context, p palette, a domain.Approval) {
 			ui.Text(c, s.tr("Approval required")+" · "+methodLabel).FontSize(13.5).FontWeight(640).TextColor(p.Text)
 			ui.Spacer(c)
 			if !a.ExpiresAt.IsZero() {
-				ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle)
+				ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle)
 			}
 		})
 
 		ui.Column(c).FillWidth().Padding(10, 12).Radius(9).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-			ui.Text(c, a.Summary).Font("monospace").FontSize(12).LineHeight(1.5).TextColor(p.Text).Selectable()
+			ui.Text(c, a.Summary).Font(defaultAppFont).FontSize(12).LineHeight(1.5).TextColor(p.Text).Selectable()
 		})
 
 		if a.Method == "item/fileChange/requestApproval" {
@@ -1572,7 +1571,7 @@ func (s *desktop) approvalCard(c *ui.Context, p palette, a domain.Approval) {
 							Wrap:     true,
 							NoCopy:   true,
 							FontSize: 11.5,
-						})
+						}).Font(defaultAppFont)
 					})
 					break
 				}

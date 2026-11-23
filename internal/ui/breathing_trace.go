@@ -15,7 +15,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/code"
-	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -644,8 +643,9 @@ func v1LiveStepIcon(c *ui.Context, key string, icon *ui.SVG, size float32, color
 	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
 	op := float32(1.0)
 	if !reduceMotion {
-		ph := float64(box.Loop("v1-pulse", 1600*time.Millisecond, ui.Linear)) * 2 * math.Pi
-		op = float32(0.52 + 0.48*(0.5+0.5*math.Sin(ph)))
+		// Shared clock (live_shimmer.go): every live glyph breathes in phase with the
+		// shimmering verbs instead of on its own mount-relative loop.
+		op = liveBreath(c)
 	}
 	box.Opacity(op).Children(func() {
 		ui.Icon(c, icon).Size(size, size).FontSize(size).TextColor(color).Shrink(0)
@@ -708,20 +708,14 @@ func v1VerbText(c *ui.Context, p palette, key string, pt parsedTool, reduceMotio
 	if verb == "" {
 		verb = pt.Label
 	}
-	if pt.IsRunning && !reduceMotion {
-		display.Text(c.Key(key+"/shiny"), verb, display.TextProps{
-			FontSize: 13,
-			Type:     display.TextDefault,
-			Rows:     1,
-			Shiny:    true,
-		}).FontWeight(600).Shrink(0)
-		return
-	}
 	fg := p.Text
-	if pt.IsInterrupted || pt.IsBenign {
+	if !pt.IsRunning && (pt.IsInterrupted || pt.IsBenign) {
 		fg = p.TextMuted
 	}
-	el := ui.Text(c.Key(key+"/verb"), verb).FontSize(13).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
+	// One element for running and settled: the shimmer fades out in place and the verb
+	// morphs ("正在测试" → "运行测试") instead of a shiny label being swapped for a plain one.
+	el := liveText(c, key+"/verb", verb, pt.IsRunning, reduceMotion).
+		FontSize(13).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
 	if !reduceMotion {
 		el.ContentTransition(traceTextMorph(false, false))
 	}
@@ -734,7 +728,7 @@ func v1ObjectSpan(c *ui.Context, p palette, key string, pt parsedTool, repeatCou
 	if obj != "" {
 		if pt.Category == toolCatSearch || pt.Category == toolCatWeb {
 			ui.Box(c).Padding(0.5, 5).Radius(4).Background(p.HighlightBg).Shrink(1).MinWidth(0).Children(func() {
-				ui.Text(c, obj).Font("monospace").FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+				ui.Text(c, obj).Font(defaultAppFont).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 			})
 		} else {
 			fg := p.TextMuted
@@ -746,18 +740,18 @@ func v1ObjectSpan(c *ui.Context, p palette, key string, pt parsedTool, repeatCou
 			}
 			txt := ui.Text(c, obj).FontSize(12).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
 			if pt.Category != toolCatScript && pt.Category != toolCatSubagent {
-				txt.Font("monospace")
+				txt.Font(defaultAppFont)
 			}
 		}
 	}
 	if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
-		ui.Text(c, sub).Font("monospace").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+		ui.Text(c, sub).Font(defaultAppFont).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 	}
 	if pt.Chip != "" {
-		ui.Text(c, pt.Chip).Font("monospace").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		ui.Text(c, pt.Chip).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 	}
 	if repeatCount > 1 {
-		rep := ui.Text(c.Key(key+"/rep"), fmt.Sprintf("×%d", repeatCount)).Font("monospace").FontFeatures("tnum").
+		rep := ui.Text(c.Key(key+"/rep"), fmt.Sprintf("×%d", repeatCount)).Font(defaultAppFont).FontFeatures("tnum").
 			FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		if !reduceMotion {
 			rep.ContentTransition(traceTextMorph(false, true)).Transition(traceStopBtnTransition(p, false))
@@ -781,7 +775,7 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 			ui.Text(c, lbl).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
 		}
 		if dur >= time.Second && !narrow {
-			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
 				FontSize(11).TextColor(p.RunAccent).SingleLine().Shrink(0)
 		}
 		return
@@ -789,14 +783,14 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 	case pt.IsInterrupted:
 		ui.Text(c, s.tr("Interrupted")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		if dur >= time.Second && !narrow {
-			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
 				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 		return
 
 	case pt.IsRealError:
 		if dur >= time.Second && !narrow {
-			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
 				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 		return
@@ -806,7 +800,7 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 			ui.Text(c, pt.ResultText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 		if dur >= time.Second && !narrow {
-			ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
 				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 		return
@@ -823,7 +817,7 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 		ui.Text(c, pt.ResultText).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 	}
 	if dur >= time.Second && !narrow {
-		ui.Text(c, fmtTraceDur(dur, zh)).Font("monospace").FontFeatures("tnum").
+		ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
 			FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 	}
 }
@@ -846,7 +840,7 @@ func v1LiveSlice(c *ui.Context, p palette, key string, lines []string, reduceMot
 			if i == len(lines)-1 {
 				fg = p.Text
 			}
-			el := ui.Text(c.Key(fmt.Sprintf("%s/l%d", key, i)), line).Font("monospace").FontSize(11.5).LineHeight(1.42).
+			el := ui.Text(c.Key(fmt.Sprintf("%s/l%d", key, i)), line).Font(defaultAppFont).FontSize(11.5).LineHeight(1.42).
 				TextColor(fg).SingleLine().Ellipsis("…").FillWidth()
 			if !reduceMotion {
 				el.ContentTransition(traceTextMorph(false, false))
@@ -884,7 +878,7 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 						fg = p.Text
 					}
 					ui.Text(c.Key(fmt.Sprintf("v1-err-l-%s-%d", e.ID, i)), line).
-						Font("monospace").FontSize(11.5).LineHeight(1.48).TextColor(fg).
+						Font(defaultAppFont).FontSize(11.5).LineHeight(1.48).TextColor(fg).
 						SingleLine().Ellipsis("…").FillWidth().Selectable()
 				}
 			})
@@ -952,7 +946,7 @@ func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain
 			}
 			chip.Children(func() {
 				fileIconView(c, item.Path, 12)
-				ui.Text(c, shortBasePath(item.Path)).Font("monospace").FontSize(11.5).FontWeight(500).
+				ui.Text(c, shortBasePath(item.Path)).Font(defaultAppFont).FontSize(11.5).FontWeight(500).
 					TextColor(p.TextMuted).SingleLine()
 				if item.Added > 0 || item.Removed > 0 {
 					animatedDiffStats(c, p, fmt.Sprintf("v1-fcd-%s-%d", e.ID, i), item.Added, item.Removed, running)
@@ -1248,21 +1242,11 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 					if zh {
 						verb = "正在探索"
 					}
-					if reduceMotion {
-						ui.Text(c.Key(key+"/verb"), verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-					} else {
-						display.Text(c.Key(key+"/verb-shiny"), verb, display.TextProps{
-							FontSize: 13,
-							Type:     display.TextDefault,
-							Rows:     1,
-							Shiny:    true,
-						}).FontWeight(600).Shrink(0)
-					}
-				} else {
-					vEl := ui.Text(c.Key(key+"/verb"), verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-					if !reduceMotion {
-						vEl.ContentTransition(traceTextMorph(false, false))
-					}
+				}
+				vEl := liveText(c, key+"/verb", verb, live, reduceMotion).
+					FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+				if !reduceMotion {
+					vEl.ContentTransition(traceTextMorph(false, false))
 				}
 				cntEl := ui.Text(c.Key(key+"/cnt"), countDesc).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 				if !reduceMotion {
@@ -1294,7 +1278,7 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 					if live {
 						dCol = p.RunAccent
 					}
-					ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font("monospace").FontFeatures("tnum").
+					ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font(defaultAppFont).FontFeatures("tnum").
 						FontSize(11).TextColor(dCol).SingleLine()
 				}
 				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
@@ -1504,7 +1488,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 					ui.Row(c.Key(fmt.Sprintf("edit-f-%s-%d", e.ID, i))).Height(20).Gap(5).
 						AlignItems(ui.Center).Children(func() {
 						fileIconView(c, f.Path, 12)
-						ui.Text(c, shortBasePath(f.Path)).Font("monospace").FontSize(11).FontWeight(520).
+						ui.Text(c, shortBasePath(f.Path)).Font(defaultAppFont).FontSize(11).FontWeight(520).
 							TextColor(p.TextMuted).SingleLine()
 						if f.Added > 0 || f.Removed > 0 {
 							animatedDiffStats(c, p, fmt.Sprintf("fdiff-%s-%d", e.ID, i), f.Added, f.Removed, pt.IsRunning)
@@ -1528,7 +1512,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 						HideLanguage: true,
 						NoCopy:       true,
 						FontSize:     11.5,
-					})
+					}).Font(defaultAppFont)
 				})
 				ui.Row(c).Padding(3, 2, 2, 4).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if pt.ExitCode != nil && *pt.ExitCode != 0 {
@@ -1540,7 +1524,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 						if zh {
 							ecLbl = fmt.Sprintf("退出码 %d", *pt.ExitCode)
 						}
-						ui.Text(c, ecLbl).Font("monospace").FontSize(10.5).FontWeight(600).TextColor(ecCol).SingleLine()
+						ui.Text(c, ecLbl).Font(defaultAppFont).FontSize(10.5).FontWeight(600).TextColor(ecCol).SingleLine()
 					}
 					action.CopyButton(c.Key("copy-cmd-"+e.ID), cmdText, action.CopyButtonProps{Size: ltheme.Small})
 				})
@@ -1618,8 +1602,8 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 						valBytes, _ := json.Marshal(obj[k])
 						valStr := redactSensitiveText(truncateInline(strings.Trim(string(valBytes), `"`), 120))
 						ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
-							ui.Text(c, k).Font("monospace").FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Width(116).SingleLine().Ellipsis("…").Shrink(0)
-							ui.Text(c, valStr).Font("monospace").FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).Selectable()
+							ui.Text(c, k).Font(defaultAppFont).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Width(116).SingleLine().Ellipsis("…").Shrink(0)
+							ui.Text(c, valStr).Font(defaultAppFont).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).Selectable()
 						})
 					}
 				})
@@ -1638,7 +1622,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					code.Highlighter(c.Key("hl-head-"+e.ID), platform.RepairMojibake(e.OutputHead), code.HighlighterProps{
 						Variant: code.Borderless, Wrap: true, HideLanguage: true, NoCopy: true, FontSize: 11.5,
-					})
+					}).Font(defaultAppFont)
 					ui.Row(c).FillWidth().Height(22).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Width(16).Height(1).Background(p.BorderSubtle).Shrink(0)
 						ui.Text(c, foldLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
@@ -1646,7 +1630,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 					})
 					code.Highlighter(c.Key("hl-tail-"+e.ID), platform.RepairMojibake(e.OutputTail), code.HighlighterProps{
 						Variant: code.Borderless, Wrap: true, HideLanguage: true, NoCopy: true, FontSize: 11.5,
-					})
+					}).Font(defaultAppFont)
 				})
 			})
 			return
@@ -1687,7 +1671,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 						HideLanguage: lang == "",
 						NoCopy:       true,
 						FontSize:     11.5,
-					})
+					}).Font(defaultAppFont)
 				})
 				showOutCopy := outWrap.Hovered() || outWrap.FocusWithin()
 				outCopyOp := outWrap.Animate("out-copy-op", boolToF32(showOutCopy), 130*time.Millisecond)
@@ -1986,7 +1970,7 @@ func (s *desktop) v1InterruptButton(c *ui.Context, p palette, runID string, zh b
 	escBtn.Children(func() {
 		ui.Box(c).Height(17).Padding(0, 4).Radius(4).Center().
 			Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-			ui.Text(c, "Esc").Font("monospace").FontSize(10).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+			ui.Text(c, "Esc").Font(defaultAppFont).FontSize(10).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
 		})
 		stopFg := p.TextSubtle
 		if escBtn.Hovered() {
@@ -2134,21 +2118,44 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				}
 			})
 
-			// 2. Status verb (Shiny while running, static amber when awaiting approval)
-			if shownKind == nowKindWait {
-				lblEl := ui.Text(c.Key(row.key+"/live-lbl"), barVerb).FontSize(13).FontWeight(600).TextColor(p.WaitAccent).SingleLine().Shrink(0)
+			// 2. Status verb — same type ramp as the settled receipt ("已工作 52 秒") so the
+			// live → settled morph keeps its size, weight and baseline. One element in every
+			// state: shimmer while running, solid amber while awaiting approval.
+			waiting := shownKind == nowKindWait
+			lblFg := p.Text
+			if waiting {
+				lblFg = p.WaitAccent
+			}
+			lblEl := liveText(c, row.key+"/live-lbl", barVerb, !waiting, reduceMotion).
+				FontSize(12.5).FontWeight(600).TextColor(lblFg).SingleLine().Shrink(0)
+			if !reduceMotion {
+				lblEl.ContentTransition(traceTextMorph(false, false))
+			}
+
+			// 2b. Turn timer + step count sit right after the verb, exactly where the settled
+			// receipt puts "52 秒 · 4 步", using the same truncating formatter as the sidebar
+			// card and composer telemetry (so all three read the same second).
+			metaSep := func() {
+				ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+			}
+			if hasElapsed {
+				durEl := ui.Text(c.Key(row.key+"/live-dur"), formatWorkDuration(elapsed, zh, true)).
+					FontSize(11.5).FontWeight(500).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 				if !reduceMotion {
-					lblEl.ContentTransition(traceTextMorph(false, false))
+					durEl.ContentTransition(traceTextMorph(false, true))
 				}
-			} else if reduceMotion {
-				ui.Text(c.Key(row.key+"/live-lbl"), barVerb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-			} else {
-				display.Text(c.Key(row.key+"/live-lbl-shiny"), barVerb, display.TextProps{
-					FontSize: 13,
-					Type:     display.TextDefault,
-					Rows:     1,
-					Shiny:    true,
-				}).FontWeight(600).Shrink(0)
+			}
+			if stats.Steps > 0 {
+				metaSep()
+				stepTxt := fmt.Sprintf("%d 步", stats.Steps)
+				if !zh {
+					stepTxt = fmt.Sprintf("%d steps", stats.Steps)
+				}
+				stepEl := ui.Text(c.Key(row.key+"/live-steps"), stepTxt).FontSize(11.5).FontWeight(500).
+					FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				if !reduceMotion {
+					stepEl.ContentTransition(traceTextMorph(false, true))
+				}
 			}
 
 			// 3. Mini subagent avatars when waiting on subagents
@@ -2163,6 +2170,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 
 			// 4. Activity preview when collapsed (never duplicated above expanded steps) or flat hairline rule
 			if !open && shownSub != "" && !narrow {
+				metaSep()
 				subEl := ui.Text(c.Key(row.key+"/live-sub"), shownSub).FontSize(12.5).
 					TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 				if !reduceMotion {
@@ -2172,38 +2180,16 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				ui.Box(c).Grow(1).Height(1).Margin(0, 4, 0, 6).Background(p.BorderSubtle.Alpha(0.75))
 			}
 
-			// 5. Right-aligned compact metadata cluster: steps · live speed/tier · elapsed (no dangling separator)
-			hasMeta := false
-			metaSep := func() {
-				if hasMeta {
-					ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
-				}
-				hasMeta = true
-			}
-
-			if stats.Steps > 0 {
-				metaSep()
-				stepTxt := fmt.Sprintf("%d 步", stats.Steps)
-				if !zh {
-					stepTxt = fmt.Sprintf("%d steps", stats.Steps)
-				}
-				stepEl := ui.Text(c.Key(row.key+"/live-steps"), stepTxt).FontSize(11.5).FontWeight(500).
-					FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				if !reduceMotion {
-					stepEl.ContentTransition(traceTextMorph(false, true))
-				}
-			}
-
-			// Flat inline token speed & service tier (no boxed pill)
+			// 5. Right-aligned: live token speed & service tier only (flat, no boxed pill).
+			// Steps and the timer moved next to the verb (2b) to mirror the settled receipt.
 			if hasLiveUsage && !narrow && (liveUsage.TokensPerSec > 0 || liveUsage.OutputTokens > 0) {
 				effTier := domain.EffectiveServiceTier(domain.ServiceTier(liveUsage.ServiceTier), domain.TierStandard)
 				if liveUsage.TokensPerSec > 0 || effTier != domain.TierStandard {
-					metaSep()
 					spdRow := ui.Row(c.Key("live-speed-" + run.ID)).Gap(5).AlignItems(ui.Center).Shrink(0)
 					spdRow.Children(func() {
 						if liveUsage.TokensPerSec > 0 {
 							spdEl := ui.Text(c.Key("live-tps-"+run.ID), formatSpeedTPS(liveUsage.TokensPerSec)).
-								Font("monospace").FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
+								Font(defaultAppFont).FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
 							if !reduceMotion {
 								spdEl.ContentTransition(traceTextMorph(false, true))
 							}
@@ -2222,13 +2208,6 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				}
 			}
 
-			// Continuous turn timer (never shown on thinking)
-			if hasElapsed && !narrow && shownKind != nowKindThink {
-				metaSep()
-				ui.Text(c, fmtTraceDur(elapsed, zh)).Font("monospace").FontFeatures("tnum").
-					FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-			}
-
 			// 8. Expand chevron when intermediate steps exist
 			if expandable {
 				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
@@ -2237,7 +2216,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 
 		if expandable {
 			bar := ui.ButtonBase(c.Key(row.key+"/toggle")).Expanded(open).
-				Grow(1).MinWidth(0).Height(30).Padding(0, 6, 0, 4).Gap(7).Radius(7).
+				Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).Radius(7).
 				AlignItems(ui.Center).Justify(ui.Start).
 				Cursor(ui.CursorPointer).Transition(p.Transition).
 				OnClick(func() {
@@ -2249,7 +2228,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
 			bar.Children(func() { renderContents(prog) })
 		} else {
-			ui.Row(c.Key(row.key+"/bar")).Grow(1).MinWidth(0).Height(30).Padding(0, 6, 0, 4).Gap(7).
+			ui.Row(c.Key(row.key+"/bar")).Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).
 				AlignItems(ui.Center).Justify(ui.Start).
 				Children(func() { renderContents(0) })
 		}
@@ -2429,21 +2408,17 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 			}
 		})
 
-		// Status label (Shiny while active; static amber while awaiting approval)
-		if kind == nowKindWait {
-			lblEl := ui.Text(c.Key("v1-now-lbl-"+run.ID), label).FontSize(13).FontWeight(600).TextColor(p.WaitAccent).SingleLine().Shrink(0)
-			if !reduceMotion {
-				lblEl.ContentTransition(traceTextMorph(false, false))
-			}
-		} else if reduceMotion {
-			ui.Text(c.Key("v1-now-lbl-"+run.ID), label).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-		} else {
-			display.Text(c.Key("v1-now-lbl-shiny-"+run.ID), label, display.TextProps{
-				FontSize: 13,
-				Type:     display.TextDefault,
-				Rows:     1,
-				Shiny:    true,
-			}).FontWeight(600).Shrink(0)
+		// Status label: one element in every state (shimmer while active, solid amber while
+		// awaiting approval) so state changes morph instead of remounting.
+		waiting := kind == nowKindWait
+		lblFg := p.Text
+		if waiting {
+			lblFg = p.WaitAccent
+		}
+		lblEl := liveText(c, "v1-now-lbl-"+run.ID, label, !waiting, reduceMotion).
+			FontSize(12.5).FontWeight(600).TextColor(lblFg).SingleLine().Shrink(0)
+		if !reduceMotion {
+			lblEl.ContentTransition(traceTextMorph(false, false))
 		}
 
 		// Subagent mini avatars when in waitsub mode
@@ -2467,9 +2442,10 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 			ui.Spacer(c)
 		}
 
-		// Right side: continuous turn timer (omitted on thinking) + clickable [Esc] 中断
-		if hasElapsed && !narrow && kind != nowKindThink {
-			ui.Text(c, fmtTraceDur(elapsed, zh)).Font("monospace").FontFeatures("tnum").
+		// Right side: continuous turn timer (same formatter as the sidebar card and
+		// composer telemetry, always shown so the row never changes width) + [Esc] 中断
+		if hasElapsed && !narrow {
+			ui.Text(c, formatWorkDuration(elapsed, zh, true)).FontFeatures("tnum").
 				FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 		s.v1InterruptButton(c, p, run.ID, zh)
@@ -2571,7 +2547,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 	if runState == domain.Failed {
 		if zh {
 			if row.duration > 0 {
-				leadLbl = "运行失败 " + fmtTraceDur(row.duration, zh)
+				leadLbl = "运行失败 " + formatWorkDuration(row.duration, zh, false)
 			} else {
 				leadLbl = "运行失败"
 			}
@@ -2582,7 +2558,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 	} else if runState == domain.Interrupted {
 		if zh {
 			if row.duration > 0 {
-				leadLbl = "已中断 " + fmtTraceDur(row.duration, zh)
+				leadLbl = "已中断 " + formatWorkDuration(row.duration, zh, false)
 			} else {
 				leadLbl = "已中断"
 			}
@@ -2607,11 +2583,13 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 		}
 
 		renderContents := func(prog float32) {
-			ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
+			// 20×20 slot, the same as the live bar and every step row below it, so the
+			// leading column stays on one vertical line through the whole turn.
+			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
 				runtimeLogo(c, t.Runtime, 13.5)
 			})
 
-			ui.Text(c, leadLbl).FontSize(12).FontWeight(580).FontFeatures("tnum").TextColor(titleCol).SingleLine().Shrink(0)
+			ui.Text(c, leadLbl).FontSize(12.5).FontWeight(600).FontFeatures("tnum").TextColor(titleCol).SingleLine().Shrink(0)
 
 			if stats.Steps > 0 {
 				stepTxt := fmt.Sprintf("%d 步", stats.Steps)
@@ -2706,11 +2684,13 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 
 	leadLbl := s.tr("Interrupted")
 	if row.duration > 0 {
-		leadLbl = fmt.Sprintf("%s %s", leadLbl, fmtTraceDur(row.duration, zh))
+		leadLbl = fmt.Sprintf("%s %s", leadLbl, formatWorkDuration(row.duration, zh, false))
 	}
 
 	var noteParts []string
-	if detail := strings.TrimRight(strings.TrimSpace(s.tr(strings.TrimSpace(row.entry.Text))), "。."); detail != "" && detail != s.tr("Interrupted") {
+	// The runtime's own confirmation ("已中断当前回合", "Codex confirmed interruption.")
+	// only repeats the lead label, so it is dropped rather than shown twice in one line.
+	if detail := strings.TrimRight(strings.TrimSpace(s.tr(strings.TrimSpace(row.entry.Text))), "。."); detail != "" && !isRedundantInterruptNote(detail, s.tr("Interrupted")) {
 		noteParts = append(noteParts, detail)
 	}
 	if st.Steps > 0 {
@@ -2738,13 +2718,13 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 
 	ui.Row(c.Key("v1-intr-bar-" + row.runID)).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 		renderContents := func(prog float32) {
-			ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
+			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
 				runtimeLogo(c, t.Runtime, 13.5)
 			})
-			ui.Text(c, leadLbl).FontSize(12).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+			ui.Text(c, leadLbl).FontSize(12.5).FontWeight(600).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
 			if note != "" {
-				ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
-				ui.Text(c, note).FontSize(12).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+				ui.Text(c, note).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 			} else {
 				ui.Spacer(c)
 			}
@@ -2858,4 +2838,21 @@ func v1SubagentAvatar(c *ui.Context, p palette, key, executor string, info subag
 			ui.Icon(c, ic).Size(badgeSz*0.65, badgeSz*0.65).FontSize(badgeSz * 0.65).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
 		})
 	})
+}
+
+// isRedundantInterruptNote reports whether a runtime's interruption detail only restates
+// the "已中断" / "Interrupted" lead label of the interrupted bar.
+func isRedundantInterruptNote(detail, lead string) bool {
+	d := strings.ToLower(strings.TrimSpace(detail))
+	if d == "" {
+		return true
+	}
+	if l := strings.ToLower(strings.TrimSpace(lead)); l != "" && d == l {
+		return true
+	}
+	if strings.Contains(d, "中断") || strings.Contains(d, "interrupt") {
+		// Keep genuinely informative notes (e.g. a reason after the verb) when they are long.
+		return len([]rune(d)) <= 32
+	}
+	return false
 }

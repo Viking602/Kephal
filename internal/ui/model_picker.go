@@ -407,9 +407,6 @@ func (s *desktop) modelSelectorPill(
 								weight = 620
 							}
 							ui.Text(c, info.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							if selected {
-								ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
-							}
 						}).OnClick(func() {
 							*open = false
 							if onSelect != nil {
@@ -450,7 +447,7 @@ func (s *desktop) modelSelectorPill(
 						Placeholder: s.tr("Custom model ID…"),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
-					}).Font("monospace").FontSize(11.5).Label(s.tr("Custom model ID…"))
+					}).Font(defaultAppFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
 					in.OnTextKey(func(tk ui.TextKey) bool {
 						if tk.Key == ui.KeyEnter {
 							v := strings.TrimSpace(tk.Text())
@@ -590,32 +587,14 @@ func ultraAccentColor(dark bool) ui.Color {
 	return ui.Hex("#BE185D")
 }
 
-// flowCapsuleStars defines deterministic celestial star coordinates inside the Flow Capsule.
-var flowCapsuleStars = [7]struct {
-	fx, fy float32
-	rad    float32
-	phase  float64
-	freq   float64
-}{
-	{0.12, 0.36, 1.35, 0.4, 2.2},
-	{0.24, 0.68, 1.05, 1.9, 2.8},
-	{0.38, 0.34, 1.45, 3.1, 2.0},
-	{0.53, 0.66, 1.15, 0.9, 2.6},
-	{0.67, 0.38, 1.40, 4.4, 2.3},
-	{0.80, 0.62, 1.10, 2.5, 2.9},
-	{0.91, 0.42, 1.30, 5.1, 2.1},
-}
-
-// flowCapsuleSlider renders the Nebula Glass v10/v11-light Flow Capsule (流光胶囊) slider
-// (Spec 3.3, 3.7, R-06, R-16, R-22, R-46, R-47, R-48):
+// flowCapsuleSlider renders the full-bodied capsule thinking-level slider:
 //   - Interaction backed by ui.SliderBase with integer Step(1) (R-46)
-//   - Appearance fully custom painted with Element.Draw (track, gradient fill, white inner highlight,
-//     white tick dots, default-effort indicator dot, white stretching thumb with Bouncy snap,
-//     and floating drag tooltip)
-//   - Looping shimmer & star particles run ONLY while dragging or in EffortUltra at <= 24 FPS,
-//     respecting Preferences().ReduceMotion (R-48); strictly 0 FPS when resting on non-Ultra levels!
-//   - When len(levels) == 0 (no-effort model), renders a full-width non-draggable "默认" capsule
-//     with dimmed (~10%) static sheen and zero star particles (R-22).
+//   - 20px regular / 16px compact matte-gradient capsule track with concentric inset white thumb,
+//     precision brand center pip, integrated detent pips (and subtle default-stop ring),
+//     Bouncy spring snap, and floating pill drag tooltip
+//   - Strictly 0 FPS at rest across all levels; smooth spring feedback during hover/drag
+//   - Mathematically aligned clickable capsule step pills beneath every detent stop
+//   - When len(levels) == 0 (no-effort model), renders a clean minimal read-only default capsule.
 type flowCapsuleOpts struct {
 	Compact     bool
 	SliderLabel string
@@ -653,40 +632,25 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 	spec := agentColors(runtimeID, p.Dark)
 	locked := readOnly || disabled
 
-	// No-effort model -> full-width non-draggable "默认" capsule (R-22).
+	// No-effort model -> clean minimal read-only default capsule (0 FPS, R-22).
 	if len(levels) == 0 {
-		noneH := float32(66)
+		noneH := float32(58)
+		pillH := float32(28)
 		if opts.Compact {
 			noneH = 34
+			pillH = 24
 		}
 		ui.Column(c.Key(key + "-none")).FillWidth().Height(noneH).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-			pill := ui.Box(c.Key(key + "-default-pill")).FillWidth().Height(18).Radius(9).Center()
-			pill.Draw(func(pt *ui.Painter, r ui.Rect) {
-				pt.FillGradient(r, ui.LinearGradient{
-					Angle: 90,
-					Oklab: true,
-					Stops: []ui.GradientStop{
-						{Color: spec.GradFrom, At: 0},
-						{Color: spec.GradTo, At: 1},
-					},
-				}, 9)
-				pt.Clip(r, 9, func() {
-					// Top crisp highlight rim (R-06)
-					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1.5}, ui.RGBA(255, 255, 255, 0.24), 0)
-					// Dimmed static ~10% shimmer sheen, zero stars, 0 FPS (R-22)
-					shX := r.X + r.W*0.28
-					pt.FillGradient(ui.Rect{X: shX, Y: r.Y, W: 54, H: r.H}, ui.LinearGradient{
-						Angle: 100,
-						Stops: []ui.GradientStop{
-							{Color: ui.RGBA(255, 255, 255, 0), At: 0},
-							{Color: ui.RGBA(255, 255, 255, 0.10), At: 0.5},
-							{Color: ui.RGBA(255, 255, 255, 0), At: 1},
-						},
-					}, 0)
-				})
-			})
-			pill.Children(func() {
-				ui.Text(c, s.tr("Effort default")).FontSize(10.5).FontWeight(620).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+			pillBg := spec.Acc2.Alpha(0.08)
+			pillBd := spec.Acc2.Alpha(0.22)
+			if p.Dark {
+				pillBg = spec.Acc2.Alpha(0.12)
+				pillBd = spec.Acc2.Alpha(0.28)
+			}
+			ui.Row(c.Key(key+"-default-pill")).FillWidth().Height(pillH).Radius(pillH*0.5).Center().Gap(6).
+				Background(pillBg).Border(1, pillBd).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(spec.Acc).Shrink(0)
+				ui.Text(c, s.tr("Effort default")).FontSize(12).FontWeight(580).TextColor(spec.Acc).SingleLine()
 			})
 		})
 		return
@@ -709,22 +673,20 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 	}
 
 	var (
-		sliderH   float32 = 44 // top 22px headroom (drag bubble + default dot) + 18px track + 4px bottom
-		trackTop  float32 = 22
-		trackH    float32 = 18
-		trackRad  float32 = 9
+		sliderH   float32 = 34 // 20px full-bodied capsule track + concentric 14px inset thumb
+		trackH    float32 = 20
+		trackRad  float32 = 10
 		thumbBase float32 = 14
-		padX      float32 = 9
-		labelRowH float32 = 20
+		padX      float32 = 10
+		labelRowH float32 = 24
 	)
 	if opts.Compact {
 		sliderH = 26
-		trackTop = 7
-		trackH = 15
-		trackRad = 7.5
-		thumbBase = 12
+		trackH = 16
+		trackRad = 8
+		thumbBase = 11
 		padX = 8
-		labelRowH = 18
+		labelRowH = 20
 	}
 	sliderLabel := strings.TrimSpace(opts.SliderLabel)
 	if sliderLabel == "" {
@@ -741,7 +703,7 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 		}
 	}
 
-	ui.Column(c.Key(key + "-wrap")).FillWidth().Gap(0).Children(func() {
+	ui.Column(c.Key(key + "-wrap")).FillWidth().Gap(2).Children(func() {
 		// Integer-step SliderBase (R-46)
 		sl := ui.SliderBase(c.Key(key), &st.rawVal, 0, maxIdx).Step(1).
 			FillWidth().Height(sliderH).PaddingX(padX).
@@ -754,6 +716,7 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 
 		btn, isHeld := sl.PressedButton()
 		dragging := !locked && isHeld && btn == 0
+		hovered := !locked && (sl.Hovered() || dragging)
 		if dragging {
 			sl.Cursor(ui.CursorGrabbing)
 		}
@@ -796,13 +759,19 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 		}
 		stretch := clampF32(sl.AnimateTo("flow-stretch", stretchTarget, ui.Bouncy), 0, 1.25)
 
+		hoverTarget := float32(0)
+		if hovered {
+			hoverTarget = 1
+		}
+		hoverAmt := clampF32(sl.AnimateTo("flow-hover", hoverTarget, ui.Animation{Duration: 150 * time.Millisecond}), 0, 1)
+
 		ultraTarget := float32(0)
 		if isUltra {
 			ultraTarget = 1
 		}
 		ultraBlend := clampF32(sl.AnimateTo("flow-ultra", ultraTarget, ui.Animation{Duration: 240 * time.Millisecond, NonMotion: true}), 0, 1)
 
-		// Smoothly interpolate agent gradient colors across model switches.
+		// Smoothly interpolate agent colors across model switches.
 		gradFrom := sl.AnimateColor("flow-gf", spec.GradFrom, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
 		gradTo := sl.AnimateColor("flow-gt", spec.GradTo, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
 		accAnim := sl.AnimateColor("flow-acc", spec.Acc, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
@@ -811,58 +780,40 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			if r.W <= trackH+4 {
 				return
 			}
-			trackR := ui.Rect{X: r.X, Y: r.Y + trackTop, W: r.W, H: trackH}
-			cy := trackR.Y + trackRad
+			cy := r.Y + r.H*0.5
+			trackR := ui.Rect{X: r.X, Y: cy - trackH*0.5, W: r.W, H: trackH}
 			minX := trackR.X + trackRad
 			maxX := trackR.X + trackR.W - trackRad
 			span := max(float32(1), maxX-minX)
 			cx := clampF32(minX+span*animFrac, minX, maxX)
 
-			// 1. Default effort indicator dot above track
-			if defIdx >= 0 && len(levels) > 1 {
-				df := float32(defIdx) / float32(len(levels)-1)
-				dx := minX + span*df
-				dy := trackR.Y - 6
-				dotR := float32(2)
-				if opts.Compact {
-					dy = trackR.Y - 4.5
-					dotR = 1.75
-				}
-				dotCol := accAnim
-				if locked {
-					dotCol = dotCol.Alpha(0.5)
-				}
-				pt.Shadow(ui.Rect{X: dx - dotR, Y: dy - dotR, W: dotR * 2, H: dotR * 2}, dotR, 0, 0, 4, 0, dotCol.Alpha(0.7))
-				pt.Fill(ui.Rect{X: dx - dotR, Y: dy - dotR, W: dotR * 2, H: dotR * 2}, dotCol, dotR)
-			}
-
-			// 2. Unfilled capsule track (Section 3.3 exact dark/light values)
-			trackBg := ui.RGBA(34, 26, 82, 0.06)
+			// 1. Recessed full-bodied capsule track
+			trackBg := ui.RGBA(34, 26, 82, 0.075)
 			trackBd := ui.RGBA(34, 26, 82, 0.10)
 			if p.Dark {
-				trackBg = ui.RGBA(255, 255, 255, 0.08)
+				trackBg = ui.RGBA(255, 255, 255, 0.095)
 				trackBd = ui.RGBA(255, 255, 255, 0.12)
+			} else if p.Spring {
+				trackBg = ui.RGBA(36, 42, 53, 0.085)
+				trackBd = ui.RGBA(36, 42, 53, 0.10)
 			}
 			pt.Fill(trackR, trackBg, trackRad)
 			pt.Stroke(trackR, trackBd, trackRad, 1)
 
-			// 3. Filled capsule gradient + outer glow + white specular highlight (R-06)
+			// 2. Active filled capsule in brand / Ultra gradient
 			fillEnd := clampF32(cx+trackRad, trackR.X+trackH, trackR.X+trackR.W)
 			fillR := ui.Rect{X: trackR.X, Y: trackR.Y, W: max(trackH, fillEnd-trackR.X), H: trackH}
 
-			glowCol := accAnim.Alpha(0.50)
-			if ultraBlend > 0.3 {
-				glowCol = p.UltraGrad[1].Alpha(0.65)
-			}
-			if !locked {
-				blur := float32(10) + ultraBlend*5 + stretch*3
-				pt.Shadow(fillR, trackRad, 0, 0, blur, 0, glowCol)
-			}
-
-			// Blend normal 2-stop agent gradient with Ultra 3-stop purple->pink->gold gradient.
 			s0 := gradFrom.Mix(p.UltraGrad[0], ultraBlend)
 			s1 := gradFrom.Mix(gradTo, 0.5).Mix(p.UltraGrad[1], ultraBlend)
 			s2 := gradTo.Mix(p.UltraGrad[2], ultraBlend)
+			if !locked && (ultraBlend > 0.3 || dragging) {
+				glowCol := accAnim.Alpha(0.22)
+				if ultraBlend > 0.3 {
+					glowCol = p.UltraGrad[1].Alpha(0.30)
+				}
+				pt.Shadow(fillR, trackRad, 0, 0, 6, 0, glowCol)
+			}
 			pt.FillGradient(fillR, ui.LinearGradient{
 				Angle: 90,
 				Oklab: true,
@@ -872,61 +823,23 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 					{Color: s2, At: 1},
 				},
 			}, trackRad)
-
-			// 4. Inner specular highlight, shimmer sweep & star particles (R-06, R-48)
-			loopActive := !locked && !pt.Preferences().ReduceMotion && (dragging || isUltra)
-			var animPhase float64
-			if loopActive {
-				pt.AnimationFrameRate(24) // Strictly <= 24 FPS (R-48)
-				animPhase = float64(pt.Now().UnixMilli()%60000) / 1000.0
-			}
-
 			pt.Clip(fillR, trackRad, func() {
-				// Crisp white top specular highlight so Light theme never looks gray (R-06)
-				pt.Fill(ui.Rect{X: fillR.X, Y: fillR.Y, W: fillR.W, H: 1.5}, ui.RGBA(255, 255, 255, 0.36), 0)
-
-				// Diagonal shimmer band
-				shimmerW := float32(48)
-				var shX float32
-				if loopActive {
-					t := float32(math.Mod(animPhase*0.62, 1.35)) - 0.18
-					shX = fillR.X + (fillR.W+shimmerW)*t - shimmerW
-				} else {
-					shX = fillR.X + min(fillR.W*0.32, 34)
-				}
-				shAlpha := float32(0.32)
-				if loopActive {
-					shAlpha = 0.48
-				}
-				pt.FillGradient(ui.Rect{X: shX, Y: fillR.Y, W: shimmerW, H: fillR.H}, ui.LinearGradient{
-					Angle: 100,
-					Stops: []ui.GradientStop{
-						{Color: ui.RGBA(255, 255, 255, 0), At: 0},
-						{Color: ui.RGBA(255, 255, 255, shAlpha*0.65), At: 0.42},
-						{Color: ui.RGBA(255, 255, 255, shAlpha), At: 0.50},
-						{Color: ui.RGBA(255, 255, 255, shAlpha*0.65), At: 0.58},
-						{Color: ui.RGBA(255, 255, 255, 0), At: 1},
-					},
-				}, 0)
-
-				// Star particles ONLY while dragging or in Ultra tier (R-48)!
-				if loopActive {
-					for _, star := range flowCapsuleStars {
-						drift := float32(math.Mod(float64(star.fx)+animPhase*0.14, 1.0))
-						sx := fillR.X + 8 + max(float32(0), fillR.W-22)*drift
-						sy := fillR.Y + 3 + (fillR.H-6)*star.fy
-						twinkle := float32(0.45) + 0.55*float32(0.5+0.5*math.Sin(animPhase*star.freq+star.phase))
-						sr := star.rad * (0.75 + 0.35*twinkle)
-						pt.Fill(ui.Rect{X: sx - sr*1.7, Y: sy - sr*1.7, W: sr * 3.4, H: sr * 3.4}, ui.RGBA(255, 255, 255, 0.25*twinkle), sr*1.7)
-						pt.Fill(ui.Rect{X: sx - sr, Y: sy - sr, W: sr * 2, H: sr * 2}, ui.RGBA(255, 255, 255, 0.92*twinkle), sr)
-					}
-				}
+				// Subtle top inner highlight for a sculpted matte capsule rim
+				pt.Fill(ui.Rect{X: fillR.X + 1, Y: fillR.Y + 0.5, W: max(float32(0), fillR.W-2), H: 1.2}, ui.RGBA(255, 255, 255, 0.24), 0.6)
 			})
 
-			// 5. White tick dots on filled stops; muted tick dots on unfilled stops
-			unfilledDot := ui.RGBA(34, 26, 82, 0.18)
+			// 3. Integrated detent stops directly inside the capsule
+			unfilledPip := ui.RGBA(15, 23, 42, 0.22)
 			if p.Dark {
-				unfilledDot = ui.RGBA(255, 255, 255, 0.24)
+				unfilledPip = ui.RGBA(255, 255, 255, 0.25)
+			}
+			filledPipR := float32(1.6)
+			unfilledPipR := float32(1.75)
+			defRingR := float32(3.2)
+			if opts.Compact {
+				filledPipR = 1.35
+				unfilledPipR = 1.45
+				defRingR = 2.6
 			}
 			for i := range levels {
 				var tx float32
@@ -935,65 +848,114 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 				} else {
 					tx = maxX
 				}
-				if absF32(tx-cx) < 8 {
+				if absF32(tx-cx) < thumbBase*0.65 {
 					continue
 				}
-				dc := unfilledDot
 				if tx < cx {
-					dc = ui.RGBA(255, 255, 255, 0.88)
+					// Filled stop: crisp soft white dot inside active capsule
+					pt.Fill(ui.Rect{X: tx - filledPipR, Y: cy - filledPipR, W: filledPipR * 2, H: filledPipR * 2}, ui.RGBA(255, 255, 255, 0.72), filledPipR)
+				} else if i == defIdx {
+					// Unfilled built-in default stop: subtle integrated accent ring inside capsule
+					pt.Fill(ui.Rect{X: tx - defRingR, Y: cy - defRingR, W: defRingR * 2, H: defRingR * 2}, p.PanelOpaque.Alpha(0.85), defRingR)
+					pt.Stroke(ui.Rect{X: tx - defRingR, Y: cy - defRingR, W: defRingR * 2, H: defRingR * 2}, accAnim.Alpha(0.75), defRingR, 1.35)
+				} else {
+					// Unfilled stop: clean minimal detent pip
+					pt.Fill(ui.Rect{X: tx - unfilledPipR, Y: cy - unfilledPipR, W: unfilledPipR * 2, H: unfilledPipR * 2}, unfilledPip, unfilledPipR)
 				}
-				pt.Fill(ui.Rect{X: tx - 1.5, Y: cy - 1.5, W: 3, H: 3}, dc, 1.5)
 			}
 		})
 
-		// 6. White stretching pill thumb + floating drag tooltip above thumb
+		// 4. Concentric inset white thumb + precision brand center grip pip
 		sl.DrawOver(func(pt *ui.Painter, r ui.Rect) {
 			if r.W <= trackH+4 {
 				return
 			}
-			trackR := ui.Rect{X: r.X, Y: r.Y + trackTop, W: r.W, H: trackH}
-			cy := trackR.Y + trackRad
+			cy := r.Y + r.H*0.5
+			trackR := ui.Rect{X: r.X, Y: cy - trackH*0.5, W: r.W, H: trackH}
 			minX := trackR.X + trackRad
 			maxX := trackR.X + trackR.W - trackRad
 			span := max(float32(1), maxX-minX)
 			cx := clampF32(minX+span*animFrac, minX, maxX)
 
-			// Thumb stretches horizontally during drag & bounces back on release (R-16, Section 3.7).
-			wKnob := thumbBase + stretch*5.5
-			hKnob := thumbBase - stretch*1.0
-			thumbR := ui.Rect{X: cx - wKnob/2, Y: cy - hKnob/2, W: wKnob, H: hKnob}
-			thumbRad := min(wKnob, hKnob) / 2
+			// Thumb smoothly elongates horizontally while staying strictly inside the capsule
+			var wKnob, hKnob float32
+			if opts.Compact {
+				wKnob = thumbBase + stretch*3.5
+				hKnob = thumbBase - stretch*0.8
+			} else {
+				wKnob = thumbBase + stretch*4.5
+				hKnob = thumbBase - stretch*1.0
+			}
+			halfW := wKnob * 0.5
+			knobInset := max(float32(1.5), (trackH-hKnob)*0.5)
+			kx := clampF32(cx, trackR.X+knobInset+halfW, trackR.X+trackR.W-knobInset-halfW)
+			thumbR := ui.Rect{X: kx - halfW, Y: cy - hKnob*0.5, W: wKnob, H: hKnob}
+			thumbRad := min(wKnob, hKnob) * 0.5
 
 			ringCol := accAnim
 			if ultraBlend > 0.3 {
 				ringCol = p.UltraGrad[1]
 			}
-			pt.Shadow(thumbR, thumbRad, 0, 1, 8, 0, ringCol.Alpha(0.75))
-			pt.Stroke(ui.Rect{X: thumbR.X - 1, Y: thumbR.Y - 1, W: thumbR.W + 2, H: thumbR.H + 2}, ringCol.Alpha(0.45), thumbRad+1, 2)
+
+			// Subtle interactive hover/drag ring contained inside the capsule
+			if hoverAmt > 0.01 {
+				hPad := float32(1.5) * hoverAmt
+				haloR := ui.Rect{X: thumbR.X - hPad, Y: thumbR.Y - hPad, W: thumbR.W + hPad*2, H: thumbR.H + hPad*2}
+				pt.Fill(haloR, ui.RGBA(255, 255, 255, 0.28*hoverAmt), thumbRad+hPad)
+			}
+
+			// Clean physical contact shadow inside capsule
+			shAlpha := float32(0.20)
+			if p.Dark {
+				shAlpha = 0.38
+			}
+			pt.Shadow(thumbR, thumbRad, 0, 1, 3.5, 0, ui.RGBA(0, 0, 0, shAlpha))
+
+			// Pure white inset cap framed by the colored capsule
 			pt.Fill(thumbR, ui.Hex("#FFFFFF"), thumbRad)
 
-			// Floating drag tooltip pill right above thumb (Section 3.3, R-16)
+			// Precision center brand grip pip (elongates into micro-bar while dragging)
+			pipW := float32(4.2) + stretch*2.8
+			pipH := float32(4.2) - stretch*0.8
+			if opts.Compact {
+				pipW = float32(3.2) + stretch*2.0
+				pipH = float32(3.2) - stretch*0.6
+			}
+			pipR := min(pipW, pipH) * 0.5
+			pt.Fill(ui.Rect{X: kx - pipW*0.5, Y: cy - pipH*0.5, W: pipW, H: pipH}, ringCol, pipR)
+
+			// Minimal floating drag tooltip pill directly above capsule while dragging
 			if dragging {
 				lbl := s.effortLabel(activeLevel)
-				tw, _ := pt.MeasureText(120, ui.Span{Text: lbl, Size: 10.5, Weight: 650})
-				bw := max(float32(34), tw+14)
-				bh := float32(18)
-				bx := clampF32(cx-bw/2, trackR.X, trackR.X+trackR.W-bw)
+				tw, _ := pt.MeasureText(140, ui.Span{Text: lbl, Size: 11, Weight: 620})
+				bw := max(float32(36), tw+14)
+				bh := float32(19)
+				bRad := bh * 0.5
+				bx := clampF32(kx-bw*0.5, r.X, r.X+r.W-bw)
 				by := trackR.Y - bh - 4
 				bR := ui.Rect{X: bx, Y: by, W: bw, H: bh}
 				pillFill := spec.Acc2
 				if isUltra {
 					pillFill = p.Accent2Fill
 				}
-				pt.Shadow(bR, 6, 0, 4, 10, 0, p.Shadow.Alpha(0.55))
-				pt.Fill(bR, pillFill, 6)
-				pt.Text(bx+(bw-tw)/2, by+3, lbl, 10.5, ui.Hex("#FFFFFF"))
+				pt.Shadow(bR, bRad, 0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.24))
+				pt.Fill(bR, pillFill, bRad)
+				pt.Text(bx+(bw-tw)*0.5, by+3, lbl, 11, ui.Hex("#FFFFFF"))
 			}
 		})
 
-		// 7. Clickable effort labels aligned cleanly beneath the track
-		ui.Row(c).FillWidth().Height(labelRowH).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			for _, lvl := range levels {
+		// 5. Mathematically aligned clickable effort capsule pills beneath every detent stop:
+		//    flex weights [1, 2, 2, ..., 2, 1] place intermediate stop k's exact center at k/(N-1).
+		stepFontSize := float32(11.5)
+		stepH := float32(20)
+		stepPadX := float32(7)
+		if opts.Compact {
+			stepFontSize = 11
+			stepH = 18
+			stepPadX = 5
+		}
+		ui.Row(c).FillWidth().Height(labelRowH).AlignItems(ui.Center).Children(func() {
+			for i, lvl := range levels {
 				step := lvl
 				isCur := step == activeLevel
 				stepLbl := s.effortLabel(step)
@@ -1001,32 +963,47 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 				if opts.StepPrefix != "" {
 					accessLbl = opts.StepPrefix + " " + stepLbl
 				}
-				stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(accessLbl).
-					Height(18).Padding(0, 3).Radius(4).Center().Disabled(locked).Transition(p.Transition)
-				if !locked {
-					stepBtn.Cursor(ui.CursorPointer)
-					if !isCur && stepBtn.Hovered() {
-						stepBtn.Background(p.SurfaceHover)
-					}
+				cell := ui.Row(c).Height(labelRowH).AlignItems(ui.Center).MinWidth(0)
+				switch {
+				case len(levels) == 1:
+					cell.Grow(1).Justify(ui.Center)
+				case i == 0:
+					cell.Grow(1).Justify(ui.Start)
+				case i == len(levels)-1:
+					cell.Grow(1).Justify(ui.End)
+				default:
+					cell.Grow(2).Justify(ui.Center)
 				}
-				fg := p.TextSubtle
-				fw := 460
-				if isCur {
-					fw = 650
-					if step == domain.EffortUltra {
-						fg = p.Accent2
-					} else {
+				cell.Children(func() {
+					stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(accessLbl).
+						Height(stepH).Padding(0, stepPadX).Radius(stepH*0.5).Center().Disabled(locked).Transition(p.Transition)
+					if !locked {
+						stepBtn.Cursor(ui.CursorPointer)
+						if !isCur && stepBtn.Hovered() {
+							stepBtn.Background(p.SurfaceHover)
+						}
+					}
+					fg := p.TextMuted
+					fw := 480
+					if isCur {
+						fw = 650
+						if step == domain.EffortUltra {
+							fg = p.Accent2
+							stepBtn.Background(p.Accent2.Alpha(0.12))
+						} else {
+							fg = spec.Acc
+							stepBtn.Background(spec.Acc.Alpha(0.11))
+						}
+					} else if !locked && stepBtn.Hovered() {
 						fg = p.Text
 					}
-				} else if !locked && stepBtn.Hovered() {
-					fg = p.Text
-				}
-				stepBtn.Children(func() {
-					ui.Text(c, stepLbl).FontSize(10).FontWeight(fw).TextColor(fg).SingleLine()
-				}).OnClick(func() {
-					if !locked && onChange != nil && step != activeLevel {
-						onChange(step)
-					}
+					stepBtn.Children(func() {
+						ui.Text(c, stepLbl).FontSize(stepFontSize).FontWeight(fw).TextColor(fg).SingleLine()
+					}).OnClick(func() {
+						if !locked && onChange != nil && step != activeLevel {
+							onChange(step)
+						}
+					})
 				})
 			}
 		})
@@ -1994,9 +1971,6 @@ func (s *desktop) unifiedModelSelectorPill(
 									weight = 620
 								}
 								ui.Text(c, info.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								if selected {
-									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
-								}
 							}).OnClick(func() {
 								*open = false
 								if onSelect != nil {
@@ -2016,7 +1990,7 @@ func (s *desktop) unifiedModelSelectorPill(
 						Placeholder: s.tr("Custom model ID…"),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
-					}).Font("monospace").FontSize(11.5).Label(s.tr("Custom model ID…"))
+					}).Font(defaultAppFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
 					in.OnTextKey(func(tk ui.TextKey) bool {
 						if tk.Key == ui.KeyEnter {
 							v := strings.TrimSpace(tk.Text())

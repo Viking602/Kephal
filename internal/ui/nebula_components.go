@@ -7,11 +7,29 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
-// nebulaBrandSquircle renders the Escape Orbit vivid purple squircle brand badge
-// (white orbit + amber Trailblazer star on #9A6BFF -> #5B33D6 gradient).
+// nebulaBrandSquircle renders the vivid brand squircle badge:
+// Crystal Mint -> Champagne Gold starlight crest in Spring Missive, or Escape Orbit purple in Nebula.
 func nebulaBrandSquircle(c *ui.Context, p palette, size, radius float32) {
 	iconSz := size * 0.64
 	box := ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0)
+	if p.Spring {
+		box.Draw(func(pt *ui.Painter, r ui.Rect) {
+			pt.Shadow(r, radius, 0, 3, 12, 0, ui.Hex("#24B3A2").Alpha(0.28))
+			pt.FillGradient(r, ui.LinearGradient{
+				Angle: 135,
+				Stops: []ui.GradientStop{
+					{Color: ui.Hex("#1FA998"), At: 0},
+					{Color: ui.Hex("#58E4CE"), At: 0.58},
+					{Color: ui.Hex("#E8CA8C"), At: 1},
+				},
+			}, radius)
+			pt.Stroke(r, ui.RGBA(255, 255, 255, 0.85), radius, 1)
+		})
+		box.Children(func() {
+			ui.Image(c, springStarMark).Size(iconSz, iconSz).Fit(ui.Contain).Shrink(0)
+		})
+		return
+	}
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
 		pt.Shadow(r, radius, 0, 4, 16, 0, ui.Hex("#6D28D9").Alpha(0.32))
 		pt.FillGradient(r, ui.LinearGradient{
@@ -28,10 +46,12 @@ func nebulaBrandSquircle(c *ui.Context, p palette, size, radius float32) {
 	})
 }
 
-// akiviliBrandMark renders the open full-color Escape Orbit brand mark for hero,
-// empty, and compact chrome surfaces, automatically picking the ≤24px optical-weight
-// variant and dark/light gradient stops.
+// akiviliBrandMark renders the open full-color brand mark for hero, empty, and compact chrome surfaces.
 func akiviliBrandMark(c *ui.Context, p palette, size float32) {
+	if p.Spring {
+		nebulaBrandSquircle(c, p, size, max(float32(7), size*0.28))
+		return
+	}
 	var mark *ui.SVG
 	switch {
 	case size <= 24 && p.Dark:
@@ -46,9 +66,19 @@ func akiviliBrandMark(c *ui.Context, p palette, size float32) {
 	ui.Image(c, mark).Size(size, size).Fit(ui.Contain).Shrink(0)
 }
 
-// akiviliSidebarBrand renders the compact optically-corrected Escape Orbit mark
-// paired with crisp native wordmark typography inside the Nebula floating glass card.
+// akiviliSidebarBrand renders the compact brand mark + wordmark (+ champagne-gold Spring badge in Spring Missive).
 func akiviliSidebarBrand(c *ui.Context, p palette) ui.Element {
+	if p.Spring {
+		return ui.Row(c).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+			nebulaBrandSquircle(c, p, 24, 7.5)
+			ui.Text(c, "Akivili").FontSize(14.5).FontWeight(700).LetterSpacing(-0.2).
+				TextColor(p.Text).SingleLine().Shrink(0)
+			ui.Row(c).Height(18).Padding(0, 6).Radius(9).AlignItems(ui.Center).Shrink(0).
+				Background(p.Accent2Fill.Alpha(0.22)).Border(1, p.Accent2Fill.Alpha(0.55)).Children(func() {
+				ui.Text(c, "萤光").FontSize(10).FontWeight(660).TextColor(p.Accent2).SingleLine()
+			})
+		})
+	}
 	return ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 		akiviliBrandMark(c, p, 18)
 		ui.Text(c, "Akivili").FontSize(14.5).FontWeight(650).LetterSpacing(-0.25).

@@ -813,6 +813,36 @@ func inferActiveOrbPhase(history []domain.Entry, runID string, state domain.Stat
 	if runID == "" {
 		return phaseThinking
 	}
+	toolPhase := func(e domain.Entry) orbPhase {
+		switch classifyActiveToolOrbMode(e) {
+		case orbSearching:
+			return phaseToolSearch
+		case orbSolving:
+			return phaseToolTest
+		case orbGenerating:
+			return phaseToolEdit
+		case orbListening:
+			return phaseToolWeb
+		case orbWaiting:
+			return phaseApproval
+		default:
+			return phaseToolShell
+		}
+	}
+	inFlight := func(st string) bool { return st == "" || st == "inProgress" || st == "running" }
+	// runningTool finds the newest still-running tool of the run. Runtimes stream reasoning
+	// summaries while a long command is executing; the chat's live bar keeps showing the
+	// command ("正在测试"), so the sidebar card and composer telemetry must not flip to
+	// "思考中" just because a reasoning entry landed after it.
+	runningTool := func() (orbPhase, bool) {
+		for i := len(history) - 1; i >= 0; i-- {
+			e := history[i]
+			if e.RunID == runID && e.Kind == "tool" && inFlight(e.Status) {
+				return toolPhase(e), true
+			}
+		}
+		return phaseIdle, false
+	}
 	for i := len(history) - 1; i >= 0; i-- {
 		e := history[i]
 		if e.RunID != runID {
@@ -824,25 +854,15 @@ func inferActiveOrbPhase(history []domain.Entry, runID string, state domain.Stat
 		case "plan":
 			return phaseToolTest
 		case "reasoning":
-			if e.Status == "" || e.Status == "inProgress" || e.Status == "running" {
+			if inFlight(e.Status) {
+				if ph, ok := runningTool(); ok {
+					return ph
+				}
 				return phaseThinking
 			}
 		case "tool":
-			if e.Status == "" || e.Status == "inProgress" || e.Status == "running" {
-				switch classifyActiveToolOrbMode(e) {
-				case orbSearching:
-					return phaseToolSearch
-				case orbSolving:
-					return phaseToolTest
-				case orbGenerating:
-					return phaseToolEdit
-				case orbListening:
-					return phaseToolWeb
-				case orbWaiting:
-					return phaseApproval
-				default:
-					return phaseToolShell
-				}
+			if inFlight(e.Status) {
+				return toolPhase(e)
 			}
 		case "assistant":
 			if strings.TrimSpace(e.Text) != "" && e.Status != "completed" && e.Status != "failed" && e.Status != "interrupted" {
