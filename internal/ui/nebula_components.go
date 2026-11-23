@@ -7,23 +7,52 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
-// nebulaBrandSquircle renders the Nebula Glass SendGrad 135° brand badge (Spec 5.1, 07-new-session).
+// nebulaBrandSquircle renders the Escape Orbit vivid purple squircle brand badge
+// (white orbit + amber Trailblazer star on #9A6BFF -> #5B33D6 gradient).
 func nebulaBrandSquircle(c *ui.Context, p palette, size, radius float32) {
-	iconSz := size * 0.58
+	iconSz := size * 0.64
 	box := ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0)
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
-		pt.Shadow(r, radius, 0, 4, 16, 0, p.SendGrad[0].Alpha(0.32))
+		pt.Shadow(r, radius, 0, 4, 16, 0, ui.Hex("#6D28D9").Alpha(0.32))
 		pt.FillGradient(r, ui.LinearGradient{
-			Angle: 135,
+			Angle: 155,
 			Stops: []ui.GradientStop{
-				{Color: p.SendGrad[0], At: 0},
-				{Color: p.SendGrad[1], At: 1},
+				{Color: ui.Hex("#9A6BFF"), At: 0},
+				{Color: ui.Hex("#5B33D6"), At: 1},
 			},
 		}, radius)
 		pt.Fill(ui.Rect{X: r.X + 2, Y: r.Y + 0.5, W: max(float32(0), r.W-4), H: 1}, ui.RGBA(255, 255, 255, 0.28), 0.5)
 	})
 	box.Children(func() {
-		ui.Icon(c, akivliBrandIcon).FontSize(iconSz).TextColor(ui.Hex("#FFFFFF"))
+		ui.Image(c, akiviliMarkOnVivid).Size(iconSz, iconSz).Fit(ui.Contain).Shrink(0)
+	})
+}
+
+// akiviliBrandMark renders the open full-color Escape Orbit brand mark for hero,
+// empty, and compact chrome surfaces, automatically picking the ≤24px optical-weight
+// variant and dark/light gradient stops.
+func akiviliBrandMark(c *ui.Context, p palette, size float32) {
+	var mark *ui.SVG
+	switch {
+	case size <= 24 && p.Dark:
+		mark = akiviliSmallMarkDark
+	case size <= 24:
+		mark = akiviliSmallMarkLight
+	case p.Dark:
+		mark = akiviliMarkDark
+	default:
+		mark = akiviliMarkLight
+	}
+	ui.Image(c, mark).Size(size, size).Fit(ui.Contain).Shrink(0)
+}
+
+// akiviliSidebarBrand renders the compact optically-corrected Escape Orbit mark
+// paired with crisp native wordmark typography inside the Nebula floating glass card.
+func akiviliSidebarBrand(c *ui.Context, p palette) ui.Element {
+	return ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+		akiviliBrandMark(c, p, 18)
+		ui.Text(c, "Akivili").FontSize(14.5).FontWeight(650).LetterSpacing(-0.25).
+			TextColor(p.Text).SingleLine().Shrink(0)
 	})
 }
 

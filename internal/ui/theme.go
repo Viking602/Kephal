@@ -755,6 +755,12 @@ func monogramLetters(name string) string {
 // drawNebulaBackdrop paints the C Nebula Glass window canvas once behind the shell:
 // a 135° linear gradient overlaid with the three soft radial nebula glows (purple, cyan, rose).
 func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
+	drawNebulaBackdropRounded(pt, r, dark, 0)
+}
+
+// drawNebulaBackdropRounded paints the Nebula Glass atmospheric canvas clipped to
+// a rounded rectangle of the given corner radius (used by floating modal sheets).
+func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
 	if r.W <= 0 || r.H <= 0 {
 		return
 	}
@@ -763,7 +769,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 			From:  ui.Hex("#120E2A"),
 			To:    ui.Hex("#0B1528"),
 			Angle: 135,
-		}, 0)
+		}, radius)
 		// Top-left violet glow (#6D28D9 @ 33%)
 		pt.FillRadialGradient(r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.0},
@@ -772,7 +778,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 				{Color: ui.Hex("#6D28D9").Alpha(0.33), At: 0},
 				{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.62},
 			},
-		}, 0)
+		}, radius)
 		// Bottom-right cyan glow (#0891B2 @ 33%)
 		pt.FillRadialGradient(r, ui.RadialGradient{
 			Center: ui.Point{X: 1.0, Y: 1.0},
@@ -781,7 +787,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 				{Color: ui.Hex("#0891B2").Alpha(0.33), At: 0},
 				{Color: ui.Hex("#0891B2").Alpha(0), At: 0.62},
 			},
-		}, 0)
+		}, radius)
 		// Upper-center-right magenta glow (#DB2777 @ 20%)
 		pt.FillRadialGradient(r, ui.RadialGradient{
 			Center: ui.Point{X: 0.62, Y: 0.30},
@@ -790,7 +796,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 				{Color: ui.Hex("#DB2777").Alpha(0.20), At: 0},
 				{Color: ui.Hex("#DB2777").Alpha(0), At: 0.65},
 			},
-		}, 0)
+		}, radius)
 		return
 	}
 	// Light v11-light soft nebula mist
@@ -798,7 +804,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 		From:  ui.Hex("#F7F4FF"),
 		To:    ui.Hex("#EEF5FB"),
 		Angle: 135,
-	}, 0)
+	}, radius)
 	pt.FillRadialGradient(r, ui.RadialGradient{
 		Center: ui.Point{X: 0.08, Y: 0.0},
 		Radius: max(r.W*0.48, 420),
@@ -806,7 +812,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 			{Color: ui.Hex("#C4B5FD").Alpha(0.45), At: 0},
 			{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.62},
 		},
-	}, 0)
+	}, radius)
 	pt.FillRadialGradient(r, ui.RadialGradient{
 		Center: ui.Point{X: 1.0, Y: 1.0},
 		Radius: max(r.W*0.52, 460),
@@ -814,7 +820,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 			{Color: ui.Hex("#A5F3FC").Alpha(0.45), At: 0},
 			{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.62},
 		},
-	}, 0)
+	}, radius)
 	pt.FillRadialGradient(r, ui.RadialGradient{
 		Center: ui.Point{X: 0.62, Y: 0.30},
 		Radius: max(r.W*0.36, 340),
@@ -822,7 +828,7 @@ func drawNebulaBackdrop(pt *ui.Painter, r ui.Rect, dark bool) {
 			{Color: ui.Hex("#FBCFE8").Alpha(0.35), At: 0},
 			{Color: ui.Hex("#FBCFE8").Alpha(0), At: 0.65},
 		},
-	}, 0)
+	}, radius)
 }
 
 // ─── Agent Color System (Spec Section 3.2, R-09 ~ R-14) ───

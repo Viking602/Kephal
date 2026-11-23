@@ -49,16 +49,10 @@ func (s *desktop) view(c *ui.Context) {
 	if c.Shortcut(ui.Cmd, ui.KeyN) && s.connected && s.project != "" {
 		s.openNew()
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyComma) {
-		if s.settings {
-			s.settings = false
-		} else {
-			s.openSettings(-1, "")
-		}
+	if !s.settings && c.Shortcut(ui.Cmd, ui.KeyComma) {
+		s.openSettings(-1, "")
 	}
-	if s.settings && !s.imageViewer.open && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.handoff.open && !s.reviewOpen && c.Shortcut(0, ui.KeyEscape) {
-		s.settings = false
-	} else if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
+	if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
 		s.composingNew = false
 	} else if found && !s.imageViewer.open && !s.settings && !s.composingNew && !s.paletteOpen && !s.picker.open && s.sessions[t.ID] != nil && s.sessions[t.ID].planCapsuleOpen && c.Shortcut(0, ui.KeyEscape) {
 		s.sessions[t.ID].planCapsuleOpen = false
@@ -114,20 +108,22 @@ func (s *desktop) view(c *ui.Context) {
 		root.Background(p.Canvas)
 	}
 	root.Children(func() {
-		if s.settings {
-			s.settingsView(c, p, narrow)
-		} else if narrow {
+		if narrow {
 			s.header(c, p, t, found, true)
 			s.noticeBar(c, p)
 			s.compactLayout(c, p, t, found)
 		} else if s.prefs.SidebarHidden {
 			s.mainArea(c, p, t, found, false)
 		} else {
+			s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
 			ui.Split(c.Key("shell"), &s.prefs.Sidebar, func() {
 				s.sidebar(c, p, false)
 			}, func() {
 				s.mainArea(c, p, t, found, true)
-			}).Grow(1).MinHeight(0)
+			}).SplitReset(sidebarDefaultWidth).Grow(1).MinHeight(0)
+		}
+		if s.settings {
+			s.settingsView(c, p, narrow)
 		}
 		s.dialogs(c, p)
 		s.commandPalette(c, p)
@@ -493,26 +489,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 	}
 
 	brandMarkBadge := func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Children(func() {
-			badge := ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0)
-			if p.Nebula {
-				badge.Draw(func(pt *ui.Painter, r ui.Rect) {
-					pt.FillGradient(r, ui.LinearGradient{
-						Angle: 135,
-						Stops: []ui.GradientStop{
-							{Color: p.SendGrad[0], At: 0},
-							{Color: p.SendGrad[1], At: 1},
-						},
-					}, 6)
-				})
-			} else {
-				badge.Background(p.Primary)
-			}
-			badge.Children(func() {
-				ui.Icon(c, akivliBrandIcon).FontSize(13).TextColor(p.PrimaryFg)
-			})
-			ui.Text(c, "Akivli").FontSize(14).FontWeight(700).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-		})
+		ui.Text(c, "Akivli").FontSize(14).FontWeight(700).TextColor(p.Text).SingleLine().Shrink(0)
 	}
 
 	if p.Nebula {
@@ -1561,7 +1538,7 @@ func (s *desktop) empty(c *ui.Context, p palette, title, body, actionLabel strin
 	ui.Column(c).Grow(1).MinHeight(0).MinWidth(0).FillWidth().Center().Padding(28).Background(emptyBg).Children(func() {
 		ui.Column(c).MaxWidth(440).Gap(14).AlignItems(ui.Center).Children(func() {
 			if p.Nebula {
-				nebulaBrandSquircle(c, p, 48, 14)
+				akiviliBrandMark(c, p, 52)
 			} else {
 				heroOrbSquircle(c, p, "empty-hero-orb", 56, "")
 			}

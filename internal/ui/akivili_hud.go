@@ -3665,54 +3665,6 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 	})
 }
 
-// ============================================================================
-// 6. Welcome Canvas Provider Readiness Strip
-// ============================================================================
-
-func (s *desktop) welcomeProviderReadinessStrip(c *ui.Context, p palette) {
-	if len(s.probes) == 0 {
-		return
-	}
-	ui.Row(c.Key("welcome-providers-strip")).Wrap().Justify(ui.Center).Gap(8).Margin(4, 0, 0, 0).Children(func() {
-		for _, rtDesc := range domain.RegisteredRuntimes() {
-			rt := rtDesc.ID
-			info, ok := s.probes[rt]
-			if !ok {
-				continue
-			}
-			statusLbl := s.tr("Not installed")
-			badgeBg := p.Surface
-			badgeFg := p.TextSubtle
-			switch {
-			case info.Available && (info.Account == nil || info.Account.LoggedIn):
-				statusLbl = s.tr("Ready")
-				badgeBg = p.SuccessSurface
-				badgeFg = p.Success
-			case info.Available && info.Account != nil && !info.Account.LoggedIn:
-				statusLbl = s.tr("Needs login")
-				badgeBg = p.WarningSurface
-				badgeFg = p.Warning
-			}
-
-			chip := ui.ButtonBase(c.Key("welcome-rt-"+rt)).Label(runtimeName(rt) + " " + statusLbl).
-				Height(28).Padding(0, 9).Gap(6).Radius(8).AlignItems(ui.Center).
-				Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
-			if chip.Hovered() {
-				chip.BorderColor(p.BorderStrong)
-			}
-			chip.Children(func() {
-				runtimeLogo(c, rt, 13.5)
-				ui.Text(c, runtimeName(rt)).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
-				ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Background(badgeBg).Children(func() {
-					ui.Text(c, statusLbl).FontSize(10).FontWeight(580).TextColor(badgeFg).SingleLine()
-				})
-			}).OnClick(func() {
-				s.openSettings(1, rt)
-			})
-		}
-	})
-}
-
 // nebulaTightestWindow returns the short window label ("5h" / "周" / "日") and
 // remaining percent of the provider's most constrained quota bucket.
 func nebulaTightestWindow(s *desktop, it providerQuotaOverview) (string, float64) {

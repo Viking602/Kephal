@@ -72,13 +72,12 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 		// Centered T3-Code hero + inline composer + subtle workspace metadata strip
 		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(24, 24, 56, 24).Children(func() {
 			ui.Column(c).MaxWidth(660).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
-				// 1. Clean centered Brand Hero + headline + provider readiness pills + project switcher (Spec 07-new-session)
+				// 1. Clean centered Brand Hero + headline + project switcher
 				ui.Column(c).Gap(10).AlignItems(ui.Center).Children(func() {
 					if p.Nebula {
-						nebulaBrandSquircle(c, p, 48, 14)
+						akiviliBrandMark(c, p, 52)
 						ui.Text(c, fmt.Sprintf(s.tr("What shall we build in %s?"), proj.Name)).
 							FontSize(26).FontWeight(700).TextColor(p.Text).TextAlign(ui.Center)
-						s.welcomeProviderReadinessStrip(c, p)
 					} else {
 						ui.Row(c).AlignItems(ui.Center).Gap(12).Margin(0, 0, 2, 0).Children(func() {
 							projectBadge(c, proj, p.Dark, 38)
@@ -701,7 +700,6 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 						})
 					}
 				})
-				s.welcomeProviderReadinessStrip(c, p)
 			}
 		})
 	})
@@ -790,6 +788,7 @@ const (
 	timelineRowToolGroup
 	timelineRowToolStep
 	timelineRowSubagentGroup
+	timelineRowHookGroup
 	timelineRowWorkHeader
 	timelineRowLiveStatus
 	timelineRowNowLine
@@ -803,6 +802,7 @@ type timelineRow struct {
 	runID         string
 	entry         domain.Entry
 	tools         []domain.Entry
+	hooks         []domain.Entry
 	folded        []timelineRow
 	warnings      []string
 	isLive        bool
@@ -937,6 +937,8 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		s.v1StepRow(c, p, v, model)
 	case timelineRowSubagentGroup:
 		s.subagentGroup(c, p, t, v, model.tools)
+	case timelineRowHookGroup:
+		s.hookGroupDivider(c, p, *model)
 	case timelineRowChanges:
 		s.turnChangesCard(c, p, t, v, *model)
 	default:
@@ -1162,6 +1164,18 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				continue
 			}
 		}
+		if isHookEntry(e) && e.RunID == "" && !isHookFailed(e) {
+			if len(raw) > 0 && raw[len(raw)-1].kind == timelineRowHookGroup && raw[len(raw)-1].runID == "" {
+				raw[len(raw)-1].hooks = append(raw[len(raw)-1].hooks, e)
+				continue
+			}
+			raw = append(raw, timelineRow{
+				kind:  timelineRowHookGroup,
+				key:   "hook-grp/" + e.ID,
+				hooks: []domain.Entry{e},
+			})
+			continue
+		}
 		raw = append(raw, timelineRow{
 			kind:  timelineRowEntry,
 			key:   e.ID,
@@ -1173,6 +1187,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 
 	out := make([]timelineRow, 0, len(raw)+6)
 	warnings := make(map[string][]string)
+	turnHooks := make(map[string][]domain.Entry)
 	worktree := ""
 	for _, th := range s.snapshot.Threads {
 		if th.ID == threadID {
@@ -1225,6 +1240,12 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 					turnChanges = &tc
 				}
 				return true
+			}
+			if row.kind == timelineRowEntry && isHookEntry(e) {
+				turnHooks[runID] = append(turnHooks[runID], e)
+				// Routine hooks fold quietly into the turn's Hook inspector badge;
+				// keep failed/blocked hooks inline so actionable errors never vanish.
+				return !isHookFailed(e)
 			}
 			if e.Kind != "diagnostic" || !strings.EqualFold(strings.TrimSpace(e.Title), "warning") {
 				return false
@@ -1304,7 +1325,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			turnChanges = s.extractTurnChangesFromTools(body, worktree)
 		}
 
-		if len(body) == 0 && len(warnings[runID]) == 0 && turnChanges == nil {
+		if len(body) == 0 && len(warnings[runID]) == 0 && len(turnHooks[runID]) == 0 && turnChanges == nil {
 			continue
 		}
 
@@ -1460,6 +1481,20 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			}
 		}
 
+		// Surface failed/blocked hooks directly inline instead of hiding them inside folded work steps.
+		var failedHooks []timelineRow
+		if len(interSteps) > 0 {
+			filtered := interSteps[:0]
+			for _, step := range interSteps {
+				if step.kind == timelineRowEntry && isHookEntry(step.entry) && isHookFailed(step.entry) {
+					failedHooks = append(failedHooks, step)
+					continue
+				}
+				filtered = append(filtered, step)
+			}
+			interSteps = filtered
+		}
+
 		// Always fold completed intermediate work (tools, thoughts, subagents, preambles)
 		// inside the TurnSummary receipt by default so short turns never pop open on completion.
 		shouldFold := len(interSteps) > 0
@@ -1495,6 +1530,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				})
 			}
 		}
+		out = append(out, failedHooks...)
 		out = append(out, finalReplies...)
 		out = append(out, trailingResults...)
 		if turnChanges != nil {
@@ -1526,6 +1562,70 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		}
 	}
 	placeTurnWarnings(out, warnings)
+	out = placeTurnHooks(out, turnHooks)
+	return out
+}
+
+func placeTurnHooks(rows []timelineRow, hooksByRun map[string][]domain.Entry) []timelineRow {
+	if len(hooksByRun) == 0 {
+		return rows
+	}
+	// Prefer the turn's work/live bar so routine hooks stay unobtrusive alongside
+	// turn metadata; fall back to the assistant reply header if there was no work bar.
+	for i := range rows {
+		row := &rows[i]
+		if row.kind != timelineRowWorkHeader && row.kind != timelineRowLiveStatus {
+			continue
+		}
+		if entries := hooksByRun[row.runID]; len(entries) > 0 {
+			row.hooks = entries
+			delete(hooksByRun, row.runID)
+		}
+	}
+	for i := range rows {
+		if len(hooksByRun) == 0 {
+			break
+		}
+		row := &rows[i]
+		if row.kind != timelineRowEntry || row.entry.Kind != "assistant" {
+			continue
+		}
+		if entries := hooksByRun[row.runID]; len(entries) > 0 {
+			row.hooks = entries
+			row.forceHeader = true
+			delete(hooksByRun, row.runID)
+		}
+	}
+	// If any turn consisted solely of hooks (no tools, reasoning, or reply yet),
+	// emit a single compact grouped divider right after its leading input bubble.
+	if len(hooksByRun) == 0 {
+		return rows
+	}
+	out := make([]timelineRow, 0, len(rows)+len(hooksByRun))
+	for _, row := range rows {
+		out = append(out, row)
+		if row.kind == timelineRowEntry && row.entry.Kind == "input" {
+			if entries := hooksByRun[row.runID]; len(entries) > 0 {
+				out = append(out, timelineRow{
+					kind:  timelineRowHookGroup,
+					key:   "hook-grp/" + row.runID,
+					runID: row.runID,
+					hooks: entries,
+				})
+				delete(hooksByRun, row.runID)
+			}
+		}
+	}
+	for runID, entries := range hooksByRun {
+		if len(entries) > 0 {
+			out = append(out, timelineRow{
+				kind:  timelineRowHookGroup,
+				key:   "hook-grp/" + runID,
+				runID: runID,
+				hooks: entries,
+			})
+		}
+	}
 	return out
 }
 
@@ -1840,6 +1940,7 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 				ui.Text(c, lbl).FontSize(11.5).FontWeight(500).FontFeatures("tnum").
 					TextColor(p.TextMuted).SingleLine()
 			})
+			s.turnHooks(c, p, row.key, row.hooks, false)
 			s.turnWarnings(c, p, row.key, row.warnings)
 			extendLine()
 		})
@@ -1904,6 +2005,7 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 			ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.IconMuted).
 				Shrink(0).Opacity(chevOp).Rotate(90 * prog)
 		})
+		s.turnHooks(c, p, row.key, row.hooks, false)
 		s.turnWarnings(c, p, row.key, row.warnings)
 		if !open {
 			extendLine()
@@ -1972,7 +2074,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			// V1 Breathing Trace top agent identity row: lightweight brand mark + agent name +
 			// optional subagent panel toggle; the sole live orb, status text, timer, and [Esc] 中断
 			// live in v1NowLine at the bottom of the active turn (SPEC §5.1, §5.5).
-			ui.Row(c.Key(row.key+"/live-hdr")).Height(26).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Row(c.Key(row.key + "/live-hdr")).Height(26).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Box(c).Size(20, 20).Radius(6).Center().Shrink(0).
 					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
 					runtimeLogo(c, t.Runtime, 12.5)
@@ -2011,6 +2113,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			ui.Icon(c, lucide.TriangleAlert()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.Warning).Shrink(0)
 			ui.Text(c, agentTitle+" · "+s.state(run.State)).FontSize(12.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 		}
+		s.turnHooks(c, p, row.key, row.hooks, active)
 		s.turnWarnings(c, p, row.key, row.warnings)
 
 		if active {
@@ -2639,6 +2742,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					})
 					ui.Text(c, headerName).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
 					s.turnWarnings(c, p, row.key, row.warnings)
+					s.turnHooks(c, p, row.key, row.hooks, isStreaming)
 					ui.Spacer(c)
 					if !isStreaming && !showUsage {
 						opTarget := float32(0)

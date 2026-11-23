@@ -114,40 +114,88 @@ func sidebarProgressTransition(p palette, reduceMotion bool) ui.ElementTransitio
 // (collapsed by default) and a two-icon footer (appearance, settings).
 func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func()) {
 	bar := c.TitleBar()
-	topPad := float32(10)
-	leftPad := float32(14)
+	const (
+		outerLeft   = float32(8)
+		outerRight  = float32(8)
+		outerBottom = float32(8)
+		cardRadius  = float32(14)
+	)
+	outerTop := float32(8)
 	if bar.Left > 0 {
-		leftPad = max(leftPad, bar.Left+6)
+		// Center the card's top-left corner arc at (8+14, 7+14) = (22, 21),
+		// concentric with macOS TrafficLightPosition (16, 15) + 6px dot radius.
+		outerTop = 7
+	}
+	cardLeftInset := outerLeft + 1
+	cardTopInset := outerTop + 1
+
+	leftPad := float32(14)
+	rightPad := float32(10)
+	headerH := float32(44)
+	headerPadTop := float32(0)
+	headerPadBottom := float32(0)
+	if bar.Left > 0 {
+		// Keep native macOS traffic lights untouched while centering the brand mark,
+		// wordmark, and nav buttons on the exact traffic-light axis (bar.Height / 2),
+		// and landing the "New session" CTA right on the 48px right-header horizon.
+		const contentH = float32(24)
+		axisY := float32(21)
+		if bar.Height > 0 {
+			axisY = bar.Height / 2
+		}
+		headerH = 36
+		headerPadTop = max(float32(0), axisY-cardTopInset-contentH/2)
+		headerPadBottom = max(float32(0), headerH-contentH-headerPadTop)
+		leftPad = max(leftPad, bar.Left-cardLeftInset+12)
 	}
 
-	cardBorder := ui.Hex("#FFFFFF").Alpha(0.12)
+	cardBorder := ui.Hex("#FFFFFF").Alpha(0.11)
 	if !p.Dark {
-		cardBorder = ui.Hex("#1C1838").Alpha(0.10)
+		cardBorder = ui.Hex("#4C3896").Alpha(0.095)
 	}
 
-	ui.Box(c).Fill().MinHeight(0).Padding(topPad, 8, 10, 10).Children(func() {
-		card := ui.Column(c).Fill().MinHeight(0).Radius(14).Clip().
+	ui.Box(c).Fill().MinHeight(0).Padding(outerTop, outerRight, outerBottom, outerLeft).Children(func() {
+		card := ui.Column(c).Fill().MinHeight(0).Radius(cardRadius).Clip().
 			Background(p.Sidebar).Border(1, cardBorder)
 		if p.Dark {
-			card.Shadow(0, 20, 60, 0, ui.Hex("#000000").Alpha(0.38))
+			card.Shadow(0, 18, 48, 0, ui.Hex("#000000").Alpha(0.40))
 		} else {
-			card.Shadow(0, 14, 40, 0, ui.Hex("#6D28D9").Alpha(0.10))
+			card.Shadow(0, 12, 32, 0, ui.Hex("#6D28D9").Alpha(0.085))
 		}
 		card.Children(func() {
-			// ── Top: wordmark + nav ──
-			ui.Row(c).Height(52).Padding(0, 10, 0, leftPad).Gap(10).AlignItems(ui.Center).Shrink(0).DragWindow().Children(func() {
-				badge := ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0)
-				badge.Draw(func(pt *ui.Painter, r ui.Rect) {
-					pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
-						{Color: p.SendGrad[0], At: 0}, {Color: p.SendGrad[1], At: 1},
-					}}, 6)
-				})
-				badge.Children(func() { ui.Icon(c, akivliBrandIcon).FontSize(13).TextColor(ui.Hex("#FFFFFF")) })
-				ui.Text(c, "Akivili").FontSize(15).FontWeight(700).TextColor(p.Text).SingleLine()
+			// ── Top: Escape Orbit brand mark + native wordmark + nav ──
+			ui.Row(c).Height(headerH).Padding(headerPadTop, rightPad, headerPadBottom, leftPad).Gap(4).AlignItems(ui.Center).Shrink(0).DragWindow().Children(func() {
+				akiviliSidebarBrand(c, p)
 				ui.Spacer(c)
-				ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
-					sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", lucide.ChevronLeft(), false, !s.canNavBack()).OnClick(s.navBack)
-					sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", lucide.ChevronRight(), false, !s.canNavForward()).OnClick(s.navForward)
+				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+					navBtn := func(key, title string, icon *ui.SVG, disabled bool, onClick func()) {
+						if bar.Left > 0 {
+							b := ui.ButtonBase(c.Key(key)).Label(title).Size(22, 22).Radius(6).Center().
+								Disabled(disabled).Transition(p.Transition)
+							fg := p.TextMuted
+							if disabled {
+								fg = p.IconMuted
+								if p.Dark {
+									b.Opacity(0.55)
+								} else {
+									b.Opacity(0.48)
+								}
+								b.Cursor(ui.CursorNotAllowed)
+							} else {
+								b.Cursor(ui.CursorPointer)
+								if b.Hovered() {
+									fg = p.Text
+									b.Background(p.SurfaceHover)
+								}
+							}
+							b.Children(func() { ui.Icon(c, icon).FontSize(13.5).TextColor(fg) }).OnClick(onClick)
+							overlay.Tooltip(c, b, title, overlay.TooltipProps{})
+							return
+						}
+						sidebarIconBtn(c, p, key, title, "", icon, false, disabled).OnClick(onClick)
+					}
+					navBtn("nav-back", s.tr("Back"), lucide.ChevronLeft(), !s.canNavBack(), s.navBack)
+					navBtn("nav-forward", s.tr("Forward"), lucide.ChevronRight(), !s.canNavForward(), s.navForward)
 				})
 			})
 
@@ -555,7 +603,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 				// Persistent icon tile smoothly morphs 30×30 live orb tile <-> 24×24 stopped brand square.
-				tile := ui.Box(c.Key("sb-tile-"+t.ID)).Center().Shrink(0).Transition(tileTr)
+				tile := ui.Box(c.Key("sb-tile-" + t.ID)).Center().Shrink(0).Transition(tileTr)
 				if live {
 					tile.Size(30, 30).Radius(10).Margin(0, 0).
 						Background(spec.Acc.Alpha(0.13)).Border(1, spec.Acc.Alpha(0.27))
@@ -578,7 +626,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 				}
 				tile.Children(func() {
 					if live {
-						ui.Box(c.Key("sb-orb-wrap-"+t.ID)).Center().Transition(iconFadeTr).Children(func() {
+						ui.Box(c.Key("sb-orb-wrap-" + t.ID)).Center().Transition(iconFadeTr).Children(func() {
 							agentOrb(c, "card-orb-"+t.ID, t.Runtime, phase, 26, running, agentOrbOpts{
 								Effort:       s.effectiveThreadEffort(t),
 								Dark:         p.Dark,
@@ -588,7 +636,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 							}, ui.Element{}, 0, 0)
 						})
 					} else {
-						ui.Box(c.Key("sb-logo-wrap-"+t.ID)).Center().Transition(iconFadeTr).Children(func() {
+						ui.Box(c.Key("sb-logo-wrap-" + t.ID)).Center().Transition(iconFadeTr).Children(func() {
 							if hasBrandLogo(t.Runtime) {
 								runtimeLogoTinted(c, t.Runtime, 13, spec.LogoMono)
 								return
@@ -607,7 +655,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 				if live {
 					textGap = 3
 				}
-				ui.Column(c.Key("sb-text-"+t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
+				ui.Column(c.Key("sb-text-" + t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
 					if live {
 						ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
 							title(620, p.Text)
@@ -615,7 +663,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 								trailing("", p.TextSubtle)
 							}
 						})
-						ui.Row(c.Key("sb-sub-live-"+t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
 							ui.Text(c, label).FontSize(11.5).FontWeight(620).TextColor(hue).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 							ui.Spacer(c)
 							extras()
@@ -637,7 +685,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 							title(weight, fg)
 							trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
 						})
-						ui.Row(c.Key("sb-sub-stop-"+t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+						ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
 							if state == domain.Failed || state == domain.Interrupted || state == domain.Queued {
 								wordCol := p.TextSubtle
 								if state == domain.Failed {

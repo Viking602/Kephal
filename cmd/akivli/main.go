@@ -37,6 +37,17 @@ func main() {
 }
 
 func run(args []string) error {
+	// Strip legacy macOS LaunchServices process serial number flag (e.g. -psn_0_12345)
+	// passed when launching from a .app bundle via Finder / open.
+	filtered := make([]string, 0, len(args))
+	for _, a := range args {
+		if strings.HasPrefix(a, "-psn_") {
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	args = filtered
+
 	mode := "gui"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		mode, args = args[0], args[1:]

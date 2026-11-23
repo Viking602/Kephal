@@ -28,6 +28,22 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 )
 
+const (
+	sidebarMinWidth     float32 = 278
+	sidebarDefaultWidth float32 = 278
+	sidebarMaxWidth     float32 = 420
+)
+
+func clampSidebarWidth(w float32) float32 {
+	if w < sidebarMinWidth {
+		return sidebarMinWidth
+	}
+	if w > sidebarMaxWidth {
+		return sidebarMaxWidth
+	}
+	return w
+}
+
 type prefs struct {
 	LayoutVersion                int
 	Thread, Language, Appearance string
@@ -343,7 +359,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 		Language:         "zh-Hans",
 		Appearance:       "dark",
 		Theme:            "nebula",
-		Sidebar:          264,
+		Sidebar:          sidebarDefaultWidth,
 		Main:             62,
 		TerminalSplit:    70,
 		BottomTab:        1,
@@ -375,7 +391,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	if s.prefs.TerminalSplit == 0 {
 		s.prefs.TerminalSplit = 70
 	}
-	s.prefs.Sidebar = max(200, min(360, s.prefs.Sidebar))
+	s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
 	s.prefs.Main = max(42, min(78, s.prefs.Main))
 	s.prefs.TerminalSplit = max(40, min(84, s.prefs.TerminalSplit))
 	if s.prefs.Settled == nil {
@@ -397,10 +413,13 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	}
 	mygo.App.OnQuit(shutdownAll)
 	mygo.App.WhenReady(func() {
+		if runtime.GOOS == "darwin" && len(akiviliMacDockIconPNG) > 0 {
+			_ = mygo.App.Dock.SetIcon(akiviliMacDockIconPNG)
+		}
 		workArea := mygo.Screen.PrimaryDisplay().WorkArea
 		initW, initH, initMax := resolveInitialWindowSize(s.prefs, workArea.Width, workArea.Height)
 		s.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:                "Akivli",
+			Title:                "Akivili",
 			Width:                initW,
 			Height:               initH,
 			MinWidth:             windowMinW,
@@ -412,6 +431,9 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 			BackgroundColor:      "light-dark(#F4F1FF, #110E24)",
 			Content:              ui.View(s.view),
 		})
+		if runtime.GOOS != "darwin" && len(akiviliWinAppIconPNG) > 0 {
+			_ = s.win.SetIcon(akiviliWinAppIconPNG)
+		}
 		s.attachWindowSizeTracking(initW, initH, initMax)
 		s.win.OnClosed(func() { mygo.App.Quit() })
 		go s.writeLoop()
@@ -2528,6 +2550,7 @@ func (s *desktop) setSettled(id string, settled bool) {
 }
 
 func (s *desktop) persistLayout() {
+	s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
 	if prefsEqual(s.prefs, s.lastPrefs) || s.writes == nil {
 		return
 	}

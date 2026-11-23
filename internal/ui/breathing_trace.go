@@ -1499,7 +1499,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
 		// Multi-file edit flat inline links (no card or bordered chips)
 		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
-			ui.Row(c.Key("tool-edit-files-"+e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key("tool-edit-files-" + e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
 				for i, f := range pt.EditFiles {
 					ui.Row(c.Key(fmt.Sprintf("edit-f-%s-%d", e.ID, i))).Height(20).Gap(5).
 						AlignItems(ui.Center).Children(func() {
@@ -1518,7 +1518,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 		if hasCmd {
 			cmdText := strings.Trim(pt.RawCommand, "\r\n")
 			cmdDisplay := "$ " + cmdText
-			cmdBar := ui.Row(c.Key("tool-cmd-bar-"+e.ID)).FillWidth().AlignItems(ui.Start).Gap(6)
+			cmdBar := ui.Row(c.Key("tool-cmd-bar-" + e.ID)).FillWidth().AlignItems(ui.Start).Gap(6)
 			cmdBar.Children(func() {
 				ui.Scroll(c.Key("tool-cmd-" + e.ID)).MaxHeight(120).Grow(1).MinWidth(0).Children(func() {
 					code.Highlighter(c.Key("cmd-hl-"+e.ID), cmdDisplay, code.HighlighterProps{
@@ -1554,7 +1554,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 		showErrFilter := hasOut && (pt.IsRealError || pt.Category == toolCatTest || pt.Category == toolCatBuild)
 		showMCPToggle := hasOut && pt.Category == toolCatMCP
 		if showErrFilter || showMCPToggle {
-			ui.Row(c.Key("insp-bar-"+e.ID)).FillWidth().Height(22).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key("insp-bar-" + e.ID)).FillWidth().Height(22).Gap(10).AlignItems(ui.Center).Children(func() {
 				tabBtn := func(k, label string, active bool, onClick func()) {
 					btn := ui.ButtonBase(c.Key(k)).Label(label).Height(20).Padding(0, 4).Radius(4).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -1612,7 +1612,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 					keys = append(keys, k)
 				}
 				sort.Strings(keys)
-				ui.Column(c.Key("mcp-kv-"+e.ID)).FillWidth().Gap(4).Children(func() {
+				ui.Column(c.Key("mcp-kv-" + e.ID)).FillWidth().Gap(4).Children(func() {
 					limit := min(len(keys), 12)
 					for _, k := range keys[:limit] {
 						valBytes, _ := json.Marshal(obj[k])
@@ -1634,7 +1634,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			if !zh {
 				foldLbl = fmt.Sprintf("%d middle lines folded · head 200 & tail 200 kept (%.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
 			}
-			ui.Scroll(c.Key("tool-output-ht-"+e.ID)).MaxHeight(260).FillWidth().Children(func() {
+			ui.Scroll(c.Key("tool-output-ht-" + e.ID)).MaxHeight(260).FillWidth().Children(func() {
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					code.Highlighter(c.Key("hl-head-"+e.ID), platform.RepairMojibake(e.OutputHead), code.HighlighterProps{
 						Variant: code.Borderless, Wrap: true, HideLanguage: true, NoCopy: true, FontSize: 11.5,
@@ -2026,7 +2026,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 	targetSub := info.subText
 	targetIcon := info.toolIcon
 
-	wrap := ui.Row(c.Key(row.key+"/wrap")).FillWidth().AlignItems(ui.Center).Gap(6)
+	wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6)
 
 	// Anti-strobe 320ms dwell so rapid back-to-back commands morph smoothly without flickering,
 	// and brief empty-thinking gaps between tools don't flash "思考中".
@@ -2199,7 +2199,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				effTier := domain.EffectiveServiceTier(domain.ServiceTier(liveUsage.ServiceTier), domain.TierStandard)
 				if liveUsage.TokensPerSec > 0 || effTier != domain.TierStandard {
 					metaSep()
-					spdRow := ui.Row(c.Key("live-speed-"+run.ID)).Gap(5).AlignItems(ui.Center).Shrink(0)
+					spdRow := ui.Row(c.Key("live-speed-" + run.ID)).Gap(5).AlignItems(ui.Center).Shrink(0)
 					spdRow.Children(func() {
 						if liveUsage.TokensPerSec > 0 {
 							spdEl := ui.Text(c.Key("live-tps-"+run.ID), formatSpeedTPS(liveUsage.TokensPerSec)).
@@ -2277,6 +2277,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 			overlay.Tooltip(c, subBtn, s.tr("Toggle subagents panel"), overlay.TooltipProps{})
 		}
 
+		s.turnHooks(c, p, row.key, row.hooks, true)
 		s.turnWarnings(c, p, row.key, row.warnings)
 		s.v1InterruptButton(c, p, run.ID, zh)
 	})
@@ -2491,7 +2492,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 		titleCol = p.TextMuted
 	}
 
-	ui.Row(c.Key(row.key+"/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+	ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 		metaSep := func() {
 			ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
 		}
@@ -2586,6 +2587,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 				Children(func() { renderContents(0) })
 		}
 
+		s.turnHooks(c, p, row.key, row.hooks, false)
 		s.turnWarnings(c, p, row.key, row.warnings)
 	})
 }
@@ -2684,7 +2686,7 @@ func v1SubagentAvatar(c *ui.Context, p palette, key, executor string, info subag
 			})
 			return
 		}
-		ui.Box(c).Size(coreSz, coreSz).Radius(coreSz * 0.30).Center().
+		ui.Box(c).Size(coreSz, coreSz).Radius(coreSz*0.30).Center().
 			Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
 			runtimeLogo(c, executor, coreSz*0.66)
 		})
@@ -2704,7 +2706,7 @@ func v1SubagentAvatar(c *ui.Context, p palette, key, executor string, info subag
 			bgCol = p.OkText
 			ic = lucide.Check()
 		}
-		ui.Box(c).Absolute().Bottom(-1).Right(-1).Size(badgeSz, badgeSz).Radius(badgeSz * 0.5).Center().
+		ui.Box(c).Absolute().Bottom(-1).Right(-1).Size(badgeSz, badgeSz).Radius(badgeSz*0.5).Center().
 			Background(bgCol).Border(1, p.PanelOpaque).Children(func() {
 			ui.Icon(c, ic).Size(badgeSz*0.65, badgeSz*0.65).FontSize(badgeSz * 0.65).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
 		})

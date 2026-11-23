@@ -11,120 +11,252 @@ import (
 	"akivli/internal/app"
 	"akivli/internal/domain"
 	agent "akivli/internal/runtime"
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 const settingsContentMaxW float32 = 760
 
+func (s *desktop) hasSettingsChildOverlay() bool {
+	return s.needsConfirm ||
+		s.picker.open ||
+		s.paletteOpen ||
+		s.imageViewer.open ||
+		s.handoff.open ||
+		s.reviewOpen ||
+		s.quotaCockpitOpen ||
+		s.settingsModelPopOpen ||
+		s.settingsProjectPopOpen ||
+		s.settingsProjectIconPopOpen ||
+		s.installMethodMenu ||
+		s.settingsRuntimePopOpen
+}
+
+func (s *desktop) settingsTabTitle() string {
+	switch s.settingsTab {
+	case 0:
+		return s.tr("General & Appearance")
+	case 1:
+		return s.tr("Agent providers")
+	case 2:
+		return s.tr("Shortcuts")
+	case 4:
+		return s.tr("Usage & stats")
+	case 5:
+		return s.tr("Projects")
+	default:
+		return s.tr("Data & Storage")
+	}
+}
+
+func settingsModalTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration:     180 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 130 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Y: 10, Scale: 0.985},
+		Exit:         &ui.Motion{Opacity: 0, Y: 6, Scale: 0.99},
+	}
+}
+
+func settingsScrimTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration:     160 * time.Millisecond,
+		Ease:         ui.EaseOut,
+		ExitDuration: 120 * time.Millisecond,
+		ExitEase:     ui.EaseIn,
+		Enter:        &ui.Motion{Opacity: 0},
+		Exit:         &ui.Motion{Opacity: 0},
+	}
+}
+
 func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	s.ensureSettingsInit()
 	bar := c.TitleBar()
-	headerH := max(bar.Height, 44)
-	leftPad := float32(14)
-	if bar.Left > 0 {
-		leftPad = max(leftPad, bar.Left+14)
-	}
-	rightPad := float32(16)
-	if bar.Right > 0 {
-		rightPad = max(rightPad, bar.Right+10)
-	}
+	winW, winH := c.Size()
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
-	settingsBg := p.Canvas
+	scrimBg := ui.RGBA(0, 0, 0, 0.36)
+	if p.Dark {
+		scrimBg = ui.RGBA(0, 0, 0, 0.56)
+	}
 	if p.Nebula {
-		settingsBg = ui.Transparent
+		scrimBg = nebulaModalBackdropColor(p.Dark)
 	}
+
+	sheetBg := p.Canvas
+	sheetBorder := p.BorderStrong
+	if p.Nebula {
+		if p.Dark {
+			sheetBg = p.PanelOpaque
+			sheetBorder = ui.Hex("#FFFFFF").Alpha(0.14)
+		} else {
+			sheetBg = p.Canvas
+			sheetBorder = ui.Hex("#4C3896").Alpha(0.16)
+		}
+	}
+
+	sideInset := clampF32(winW*0.038, 24, 56)
+	topInset := clampF32(winH*0.036, 28, 44)
+	if bar.Left > 0 {
+		// Keep modal cleanly below macOS traffic lights (y = 15..27) while expanding smoothly with window size.
+		topInset = max(topInset, bar.Height-8)
+	}
+	bottomInset := clampF32(winH*0.032, 20, 40)
+	modalW := max(winW-2*sideInset, 720)
+	modalH := max(winH-topInset-bottomInset, 500)
+	sheetRadius := float32(18)
 	if narrow {
-		ui.Column(c.Key("settings-workspace")).Fill().MinWidth(0).MinHeight(0).Background(settingsBg).Children(func() {
-			ui.Row(c).Height(headerH).Padding(0, rightPad, 0, leftPad).Gap(8).AlignItems(ui.Center).Shrink(0).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).DragWindow().Children(func() {
-				s.settingsBackButton(c, p, false)
-				ui.Text(c, s.tr("Settings")).FontSize(14).FontWeight(620).TextColor(p.Text).SingleLine()
-				ui.Spacer(c)
-				if s.settingsTab == 1 {
-					lobeBtn(c, p, "settings-probe-top", s.tr("Refresh status"), btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-						Icon:    lucide.RefreshCw(),
-						Loading: s.probing,
-					}).OnClick(s.probeForce)
-				}
-				s.settingsCloseButton(c, p)
-			})
-			s.noticeBar(c, p)
-			// Flat horizontal underline tab strip on narrow windows
-			narrowTabs := []struct {
-				idx   int
-				label string
-			}{
-				{0, s.tr("Appearance")},
-				{1, s.tr("Agents")},
-				{5, s.tr("Projects")},
-				{2, s.tr("Shortcuts")},
-				{4, s.tr("Usage & stats")},
-				{3, s.tr("Data & Storage")},
-			}
-			ui.Row(c).FillWidth().Padding(0, 14).Gap(16).AlignItems(ui.Center).Shrink(0).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				for _, tab := range narrowTabs {
-					tb := tab
-					active := s.settingsTab == tb.idx
-					btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-narrow-tab-%d", tb.idx))).Label(tb.label).
-						Height(36).Padding(0, 2).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-					if active {
-						btn.BorderWidth(0, 0, 2, 0).BorderColor(p.Accent)
-					} else {
-						btn.BorderWidth(0, 0, 2, 0).BorderColor(ui.Transparent)
-					}
-					txtCol, weight := p.TextMuted, 500
-					if active {
-						txtCol, weight = p.Text, 600
-					}
-					btn.Children(func() {
-						ui.Text(c, tb.label).FontSize(12.5).FontWeight(weight).TextColor(txtCol).SingleLine()
-					}).OnClick(func() {
-						s.settingsTab = tb.idx
-						if tb.idx == 4 {
-							s.loadUsageStats()
-						}
-					})
-				}
-			})
-			s.settingsContent(c, p, true, true)
-		})
-		return
+		topInset = max(bar.Height, 14)
+		sideInset = 10
+		bottomInset = 14
+		modalW = max(winW-2*sideInset, 320)
+		modalH = max(winH-topInset-bottomInset, 420)
+		sheetRadius = 16
 	}
+	navW := clampF32(modalW*0.18, 212, 256)
 
-	// Desktop flat editorial settings shell (T3 Code × Cindy × Synara):
-	// quiet left nav rail + frameless full-height panes separated only by 1px hairlines (zero card-in-card).
-	winW, _ := c.Size()
-	compactProviders := winW < 980
-	ui.Row(c.Key("settings-workspace")).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Background(settingsBg).Children(func() {
-		s.settingsNavRail(c, p, headerH, leftPad)
-
-		// When viewing Agent Providers on desktop, render a full-height frameless scrollable
-		// provider list column separated by a single 1px vertical hairline so 3 or 30+ agents
-		// all browse cleanly without nested cards or overflowing horizontal tabs.
-		if s.settingsTab == 1 && !compactProviders {
-			s.settingsProviderListColumn(c, p, headerH)
+	ui.Overlay(c.Key("settings-modal"), func() {
+		ov := ui.Column(c.Key("settings-modal-scrim")).Fill().Modal().
+			Background(scrimBg).
+			Padding(topInset, sideInset, bottomInset, sideInset).
+			AlignItems(ui.Center).Justify(ui.Center).
+			Transition(settingsScrimTransition(p, reduceMotion))
+		if p.Nebula {
+			ov.Material(glass.Blur{Radius: 6})
 		}
 
-		ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Background(settingsBg).Children(func() {
-			// Frameless top drag strip with quiet Esc/Close on the right (no redundant breadcrumb bar)
-			ui.Row(c).Height(headerH).Padding(0, rightPad, 0, 24).AlignItems(ui.Center).Shrink(0).
-				DragWindow().Children(func() {
-				ui.Spacer(c)
-				s.settingsCloseButton(c, p)
-			})
+		if !s.hasSettingsChildOverlay() && (ov.OverlayShortcut(0, ui.KeyEscape) || ov.OverlayShortcut(ui.Cmd, ui.KeyComma)) {
+			s.settings = false
+		}
 
-			s.noticeBar(c, p)
-			s.settingsContent(c, p, false, compactProviders)
+		ov.Children(func() {
+			sheet := ui.Box(c.Key("settings-workspace")).Role(ui.RoleDialog).Label(s.tr("Settings")).
+				Width(modalW).Height(modalH).MaxWidth(modalW).MaxHeight(modalH).
+				Radius(sheetRadius).Clip().
+				Border(1, sheetBorder).
+				Transition(settingsModalTransition(p, reduceMotion))
+			if p.Nebula {
+				// Paint the signature luminous Nebula Glass atmospheric canvas inside the modal
+				// using sheetRadius so all 4 corners curve cleanly with zero square bleed-out.
+				sheet.Draw(func(pt *ui.Painter, r ui.Rect) {
+					drawNebulaBackdropRounded(pt, r, p.Dark, sheetRadius)
+				})
+				if p.Dark {
+					sheet.Shadow(0, 32, 96, 0, ui.Hex("#000000").Alpha(0.62))
+				} else {
+					sheet.Shadow(0, 24, 72, 0, ui.Hex("#1C1838").Alpha(0.22))
+				}
+			} else {
+				sheet.Background(sheetBg).Shadow(0, 24, 72, 0, p.Shadow)
+			}
+			if !s.hasSettingsChildOverlay() && sheet.PressedOutside() {
+				s.settings = false
+			}
+
+			sheet.Children(func() {
+				if narrow {
+					ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
+						ui.Row(c).Height(44).Padding(0, 12, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).
+							BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+							if p.Nebula {
+								akiviliBrandMark(c, p, 17)
+							} else {
+								ui.Icon(c, lucide.SlidersHorizontal()).FontSize(15).TextColor(p.IconMuted).Shrink(0)
+							}
+							ui.Text(c, s.tr("Settings")).FontSize(14.5).FontWeight(650).TextColor(p.Text).SingleLine()
+							ui.Spacer(c)
+							if s.settingsTab == 1 {
+								lobeBtn(c, p, "settings-probe-top", s.tr("Refresh status"), btnOpts{
+									Variant: action.Default,
+									Size:    ltheme.Small,
+									Icon:    lucide.RefreshCw(),
+									Loading: s.probing,
+								}).OnClick(s.probeForce)
+							}
+							s.settingsCloseButton(c, p)
+						})
+						s.noticeBar(c, p)
+						narrowTabs := []struct {
+							idx   int
+							label string
+						}{
+							{0, s.tr("Appearance")},
+							{1, s.tr("Agents")},
+							{5, s.tr("Projects")},
+							{2, s.tr("Shortcuts")},
+							{4, s.tr("Usage & stats")},
+							{3, s.tr("Data & Storage")},
+						}
+						ui.Row(c).FillWidth().Padding(0, 14).Gap(14).AlignItems(ui.Center).Shrink(0).
+							BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+							for _, tab := range narrowTabs {
+								tb := tab
+								active := s.settingsTab == tb.idx
+								btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-narrow-tab-%d", tb.idx))).Label(tb.label).
+									Height(34).Padding(0, 2).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
+								if active {
+									btn.BorderWidth(0, 0, 2, 0).BorderColor(p.Accent)
+								} else {
+									btn.BorderWidth(0, 0, 2, 0).BorderColor(ui.Transparent)
+								}
+								txtCol, weight := p.TextMuted, 500
+								if active {
+									txtCol, weight = p.Text, 600
+								}
+								btn.Children(func() {
+									ui.Text(c, tb.label).FontSize(12.5).FontWeight(weight).TextColor(txtCol).SingleLine()
+								}).OnClick(func() {
+									s.settingsTab = tb.idx
+									if tb.idx == 4 {
+										s.loadUsageStats()
+										s.probe()
+									}
+								})
+							}
+						})
+						s.settingsContent(c, p, true, modalW)
+					})
+					return
+				}
+
+				// Desktop centered Nebula Glass modal sheet:
+				// fluid left nav rail + spacious right content pane scaling with window size.
+				ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
+					s.settingsNavRail(c, p, navW, reduceMotion)
+
+					ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
+						// Quiet modal top strip: subtle breadcrumb + Esc close
+						ui.Row(c).Height(40).Padding(0, 12, 0, 26).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								ui.Text(c, s.tr("Settings")).FontSize(12).FontWeight(520).TextColor(p.TextSubtle).SingleLine()
+								ui.Icon(c, lucide.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.7)).Shrink(0)
+								ui.Text(c, s.settingsTabTitle()).FontSize(12).FontWeight(580).TextColor(p.TextMuted).SingleLine()
+							})
+							ui.Spacer(c)
+							s.settingsCloseButton(c, p)
+						})
+
+						s.noticeBar(c, p)
+						s.settingsContent(c, p, false, modalW-navW)
+					})
+				})
+			})
 		})
 	})
 }
@@ -161,7 +293,7 @@ func (s *desktop) settingsCloseButton(c *ui.Context, p palette) {
 	}).OnClick(func() { s.settings = false })
 }
 
-func (s *desktop) settingsNavRail(c *ui.Context, p palette, headerH, leftPad float32) {
+func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduceMotion bool) {
 	readyCount := len(s.availableRuntimes())
 
 	type navEntry struct {
@@ -179,6 +311,12 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, headerH, leftPad flo
 			title: s.tr("App"),
 			items: []navEntry{
 				{idx: 0, label: s.tr("General & Appearance"), icon: lucide.Palette()},
+				{idx: 5, label: s.tr("Projects"), icon: lucide.PanelsTopLeft(), meta: func() string {
+					if n := len(s.sortedVisibleProjects()); n > 0 {
+						return fmt.Sprint(n)
+					}
+					return ""
+				}()},
 				{idx: 2, label: s.tr("Shortcuts"), icon: lucide.Keyboard()},
 			},
 		},
@@ -187,37 +325,31 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, headerH, leftPad flo
 			items: []navEntry{
 				{idx: 1, label: s.tr("Agent providers"), icon: lucide.Bot(), meta: fmt.Sprintf("%d/%d", readyCount, len(domain.RegisteredRuntimes()))},
 				{idx: 4, label: s.tr("Usage & stats"), icon: lucide.BarChart()},
-			},
-		},
-		{
-			title: s.tr("Code"),
-			items: []navEntry{
-				{idx: 5, label: s.tr("Projects"), icon: lucide.PanelsTopLeft(), meta: func() string {
-					if n := len(s.sortedVisibleProjects()); n > 0 {
-						return fmt.Sprint(n)
-					}
-					return ""
-				}()},
-			},
-		},
-		{
-			title: s.tr("Local & System"),
-			items: []navEntry{
 				{idx: 3, label: s.tr("Data & Storage"), icon: lucide.HardDrive()},
 			},
 		},
 	}
 
-	ui.Column(c.Key("settings-nav-rail")).Width(216).Shrink(0).FillHeight().
-		Background(p.Sidebar).BorderWidth(0, 1, 0, 0).BorderColor(p.SidebarBorder).Children(func() {
-		// Top integrated back strip aligned with macOS traffic lights
-		ui.Row(c).Height(headerH).Padding(0, 10, 0, leftPad).Gap(6).AlignItems(ui.Center).Shrink(0).
-			DragWindow().Children(func() {
-			s.settingsBackButton(c, p, true)
+	railBg := p.Sidebar
+	railBorder := p.SidebarBorder
+	if !p.Nebula {
+		railBorder = p.BorderSubtle
+	}
+
+	ui.Column(c.Key("settings-nav-rail")).Width(navW).Shrink(0).FillHeight().
+		Background(railBg).BorderWidth(0, 1, 0, 0).BorderColor(railBorder).Children(func() {
+		// Modal sheet title header
+		ui.Row(c).Height(50).Padding(0, 14, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if p.Nebula {
+				akiviliBrandMark(c, p, 18)
+			} else {
+				ui.Icon(c, lucide.SlidersHorizontal()).FontSize(15).TextColor(p.IconMuted).Shrink(0)
+			}
+			ui.Text(c, s.tr("Settings")).FontSize(14.5).FontWeight(650).TextColor(p.Text).SingleLine()
 		})
 
-		// Grouped navigation sections (Synara / T3 Code flat list rhythm)
-		ui.Column(c).Grow(1).MinHeight(0).Padding(10, 10, 14, 10).Gap(18).Children(func() {
+		// Grouped navigation list (compact 2 groups, zero visual clutter)
+		ui.Column(c).Grow(1).MinHeight(0).Padding(4, 10, 14, 10).Gap(16).Children(func() {
 			for _, g := range groups {
 				grp := g
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
@@ -226,30 +358,46 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, headerH, leftPad flo
 						entry := it
 						active := s.settingsTab == entry.idx
 						btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-nav-%d", entry.idx))).Label(entry.label).
-							FillWidth().Height(32).Padding(0, 10).Gap(9).Radius(8).
-							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+							FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(9).
+							Justify(ui.Start).Cursor(ui.CursorPointer)
+						if !reduceMotion {
+							btn.Transition(p.Transition)
+						}
 						switch {
+						case active && p.Nebula && !p.Dark:
+							btn.Background(ui.Hex("#FFFFFF")).Border(1, p.Accent.Alpha(0.28)).
+								Shadow(0, 2, 8, 0, ui.Hex("#6D28D9").Alpha(0.08))
+						case active && p.Nebula:
+							btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28))
 						case active:
-							btn.Background(p.SidebarRowSelected)
+							btn.Background(p.SidebarRowSelected).Border(1, ui.Transparent)
 						case btn.Hovered():
-							btn.Background(p.SidebarRowHover)
+							btn.Background(p.SurfaceHover).Border(1, ui.Transparent)
 						default:
-							btn.Background(ui.Transparent)
+							btn.Background(ui.Transparent).Border(1, ui.Transparent)
 						}
 						btn.Children(func() {
 							iconColor := p.IconMuted
 							textColor := p.TextMuted
 							weight := 500
 							if active {
-								iconColor = p.Text
+								if p.Nebula {
+									iconColor = p.Accent
+								} else {
+									iconColor = p.Text
+								}
 								textColor = p.Text
-								weight = 600
+								weight = 620
 							}
 							ui.Icon(c, entry.icon).FontSize(15).TextColor(iconColor).Shrink(0)
 							ui.Text(c, entry.label).FontSize(13).FontWeight(weight).TextColor(textColor).SingleLine().Grow(1).MinWidth(0)
 							if entry.meta != "" {
+								metaCol := p.TextSubtle
+								if active && p.Nebula {
+									metaCol = p.Accent
+								}
 								ui.Text(c, entry.meta).Font("monospace").FontFeatures("tnum").FontSize(11).
-									TextColor(p.TextSubtle).SingleLine().Shrink(0)
+									TextColor(metaCol).SingleLine().Shrink(0)
 							}
 						}).OnClick(func() {
 							s.settingsTab = entry.idx
@@ -262,35 +410,51 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, headerH, leftPad flo
 				})
 			}
 		})
+
+		// Quiet modal footer mirroring main sidebar appearance toggle
+		ui.Row(c).Shrink(0).Height(44).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
+			Padding(0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
+			s.settingsBackButton(c, p, true)
+			ui.Spacer(c)
+			themeTip := s.tr("Switch to dark mode")
+			if p.Dark {
+				themeTip = s.tr("Switch to light mode")
+			}
+			sidebarIconBtn(c, p, "settings-toggle-appearance", themeTip, "", lucide.Contrast(), false, false).
+				OnClick(func() {
+					if p.Dark {
+						s.prefs.Appearance = "light"
+					} else {
+						s.prefs.Appearance = "dark"
+					}
+				})
+		})
 	})
 }
 
-func (s *desktop) settingsContent(c *ui.Context, p palette, narrow, compactProviders bool) {
-	padX := float32(40)
+func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW float32) {
+	padX := clampF32(paneW*0.032, 24, 44)
 	if narrow {
-		padX = 18
-	} else if s.settingsTab == 1 && !compactProviders {
-		padX = 36
+		padX = 16
 	}
-	maxW := settingsContentMaxW
-	if s.settingsTab == 1 && !compactProviders {
-		maxW = 700
-	} else if s.settingsTab == 4 {
-		maxW = 980
+	innerW := max(paneW-2*padX, 480)
+	maxW := min(innerW, float32(980))
+	if s.settingsTab == 4 {
+		maxW = min(innerW, float32(1280))
+	} else if s.settingsTab == 1 {
+		maxW = min(innerW, float32(1040))
 	}
-	topPad := float32(8)
-	if s.settingsTab == 1 && !compactProviders {
-		topPad = 4
-	}
+	topPad := float32(2)
+	sectionGap := float32(16)
 	ui.Column(c).Grow(1).FillHeight().MinHeight(0).MinWidth(0).Children(func() {
 		ui.Scroll(c.Key("settings-scroll")).Grow(1).FillHeight().MinHeight(0).MinWidth(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(topPad, padX, 44, padX).Children(func() {
-				ui.Column(c).FillWidth().MaxWidth(maxW).MinWidth(0).Gap(28).Children(func() {
+			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(topPad, padX, 24, padX).Children(func() {
+				ui.Column(c).FillWidth().MaxWidth(maxW).MinWidth(0).Gap(sectionGap).Children(func() {
 					switch s.settingsTab {
 					case 0:
 						s.settingsAppearancePage(c, p, narrow)
 					case 1:
-						s.settingsRuntimesPage(c, p, narrow, compactProviders)
+						s.settingsRuntimesPage(c, p, narrow)
 					case 2:
 						s.settingsShortcutsPage(c, p)
 					case 4:
@@ -309,14 +473,14 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow, compactProvi
 	})
 }
 
-// --- Shared Flat Editorial Primitives (zero card-in-card nesting) ---
+// --- Shared Section Primitives (unified Nebula glass cards / classic editorial rows) ---
 
 func (s *desktop) settingsPageHeader(c *ui.Context, p palette, title, subtitle string, trailing func()) {
 	ui.Row(c).FillWidth().AlignItems(ui.End).Gap(16).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
-			ui.Text(c, title).FontSize(22).FontWeight(650).TextColor(p.Text)
+			ui.Text(c, title).FontSize(20).FontWeight(650).TextColor(p.Text)
 			if subtitle != "" {
-				ui.Text(c, subtitle).FontSize(13).LineHeight(1.5).TextColor(p.TextMuted)
+				ui.Text(c, subtitle).FontSize(12.5).LineHeight(1.5).TextColor(p.TextMuted)
 			}
 		})
 		if trailing != nil {
@@ -325,9 +489,18 @@ func (s *desktop) settingsPageHeader(c *ui.Context, p palette, title, subtitle s
 	})
 }
 
-// settingsFlatGroup renders a flat editorial section directly on canvas:
-// quiet section title above, hairline-separated content directly underneath (no outer box).
+// settingsFlatGroup renders a section group: unified Nebula glass card in Nebula mode,
+// or quiet flat hairline section in classic themes.
 func (s *desktop) settingsFlatGroup(c *ui.Context, p palette, title string, build func()) {
+	if p.Nebula {
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			if title != "" {
+				ui.Text(c, title).FontSize(12).FontWeight(620).TextColor(p.TextSubtle).Padding(0, 4)
+			}
+			ui.Column(c).FillWidth().Radius(12).Background(p.Surface).Border(1, p.Border).Children(build)
+		})
+		return
+	}
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
 		if title != "" {
 			ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(p.TextSubtle).Padding(0, 0, 8, 0)
@@ -337,12 +510,16 @@ func (s *desktop) settingsFlatGroup(c *ui.Context, p palette, title string, buil
 	})
 }
 
-// settingsFlatRow renders a single flat horizontal setting row directly on canvas.
+// settingsFlatRow renders a single horizontal setting row inside settingsFlatGroup.
 func (s *desktop) settingsFlatRow(c *ui.Context, p palette, title, desc string, dividerBelow bool, control func()) {
+	padY, padX := float32(15), float32(0)
+	if p.Nebula {
+		padY, padX = 13, 16
+	}
 	ui.Column(c).FillWidth().Children(func() {
-		ui.Row(c).FillWidth().Padding(15, 0).Gap(20).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Padding(padY, padX).Gap(18).AlignItems(ui.Center).Children(func() {
 			ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-				ui.Text(c, title).FontSize(13.5).FontWeight(550).TextColor(p.Text)
+				ui.Text(c, title).FontSize(13.5).FontWeight(560).TextColor(p.Text)
 				if desc != "" {
 					ui.Text(c, desc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 				}
@@ -389,7 +566,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			for _, item := range modes {
 				m := item
 				selected := s.prefs.Appearance == m.id || (s.prefs.Appearance == "" && m.id == "system")
-				tile := ui.ButtonBase(c.Key("appearance-tile-"+m.id)).Label(m.label).
+				tile := ui.ButtonBase(c.Key("appearance-tile-" + m.id)).Label(m.label).
 					Column().AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Transition(p.Transition)
 				if narrow {
 					tile.Width(132)
@@ -607,45 +784,31 @@ func renderMiniWindowRightHalf(c *ui.Context, pp palette) {
 	})
 }
 
-// settingsProviderListColumn renders the full-height frameless vertical Agent provider list
-// separated only by a 1px vertical hairline so 3, 10, or 30+ agents all browse cleanly with search.
-func (s *desktop) settingsProviderListColumn(c *ui.Context, p palette, headerH float32) {
+// Tab 1: Agent Providers — Sleek inline provider card strip inside the modal sheet
+// (no jarring 3rd column) with automatic search filter when >5 agents are registered.
+func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 	rt := s.settingsRuntime
 	if rt == "" {
 		rt = "codex"
 	}
 
-	colBg := p.Canvas
-	colBorder := p.BorderSubtle
-	colW := float32(238)
-	if p.Nebula {
-		colBg = p.Sidebar
-		colBorder = p.SidebarBorder
-		colW = 240
-	}
-	ui.Column(c.Key("settings-provider-list-col")).Width(colW).Shrink(0).FillHeight().
-		Background(colBg).BorderWidth(0, 1, 0, 0).BorderColor(colBorder).Children(func() {
-		// Top aligned header matching window drag strip
-		ui.Row(c).Height(headerH).Padding(0, 10, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).
-			DragWindow().Children(func() {
-			ui.Text(c, s.tr("Agent providers")).FontSize(14).FontWeight(620).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
-			refreshBtn := ui.ButtonBase(c.Key("settings-probe-top")).Label(s.tr("Refresh status")).
-				Size(26, 26).Radius(6).Center().Shrink(0).Disabled(s.probing).Cursor(ui.CursorPointer).Transition(p.Transition)
-			if refreshBtn.Hovered() {
-				refreshBtn.Background(p.SurfaceHover)
+	s.settingsPageHeader(c, p, s.tr("Agent providers"),
+		s.tr("Configure local Agent CLIs, installation, default permissions, models, and thinking levels."),
+		func() {
+			if !narrow {
+				lobeBtn(c, p, "settings-probe-top", s.tr("Refresh status"), btnOpts{
+					Variant: action.Default,
+					Size:    ltheme.Small,
+					Icon:    lucide.RefreshCw(),
+					Loading: s.probing,
+				}).OnClick(s.probeForce)
 			}
-			refreshBtn.Children(func() {
-				ic := ui.Icon(c, lucide.RefreshCw()).FontSize(13.5).TextColor(p.TextMuted)
-				if s.probing {
-					ic.Rotate(ic.Loop("probe-refresh-spin", 1000*time.Millisecond, ui.Linear) * 360)
-				}
-			}).OnClick(s.probeForce)
-			overlay.Tooltip(c, refreshBtn, s.tr("Refresh status"), overlay.TooltipProps{})
 		})
 
-		// Quiet borderless search input for scaling smoothly to many agents
-		ui.Row(c).FillWidth().Height(36).Padding(0, 12, 0, 14).Gap(7).AlignItems(ui.Center).Shrink(0).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+	regRTs := domain.RegisteredRuntimes()
+	if len(regRTs) > 5 {
+		ui.Row(c).FillWidth().Height(34).Padding(0, 10, 0, 12).Gap(7).Radius(9).AlignItems(ui.Center).
+			Background(p.Surface).Border(1, p.Border).Children(func() {
 			ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 			ui.TextInputBase(c.Key("settings-agent-search"), &s.settingsRuntimeQuery).
 				Placeholder(s.tr("Search agents…")).PlaceholderColor(p.TextSubtle).
@@ -662,189 +825,118 @@ func (s *desktop) settingsProviderListColumn(c *ui.Context, p palette, headerH f
 				}).OnClick(func() { s.settingsRuntimeQuery = "" })
 			}
 		})
-
-		// Scrollable flat provider rows (zero row borders, clean pill selection like nav rail)
-		query := strings.ToLower(strings.TrimSpace(s.settingsRuntimeQuery))
-		ui.Scroll(c.Key("settings-provider-scroll")).Grow(1).FillHeight().MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(8, 8, 16, 8).Gap(2).Children(func() {
-				matched := 0
-				for _, rtDesc := range domain.RegisteredRuntimes() {
-					itemRT := rtDesc.ID
-					name := runtimeName(itemRT)
-					info := s.probes[itemRT]
-					if query != "" &&
-						!strings.Contains(strings.ToLower(name), query) &&
-						!strings.Contains(strings.ToLower(itemRT), query) &&
-						!strings.Contains(strings.ToLower(info.Path), query) {
-						continue
-					}
-					matched++
-					selected := rt == itemRT
-					cfg := s.settingsDraft.ConfigFor(itemRT)
-					job := s.installJobs[itemRT]
-
-					row := ui.ButtonBase(c.Key("settings-rt-row-"+itemRT)).Label(name).
-						FillWidth().Padding(9, 10).Gap(10).Radius(8).AlignItems(ui.Center).
-						Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-					switch {
-					case selected:
-						row.Background(p.SidebarRowSelected)
-					case row.Hovered():
-						row.Background(p.SurfaceHover)
-					default:
-						row.Background(ui.Transparent)
-					}
-					row.Children(func() {
-						if p.Nebula {
-							agentTileBadge(c, itemRT, p.Dark, 26, selected)
-						} else {
-							runtimeLogo(c, itemRT, 18)
-						}
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-								weight := 520
-								txtCol := p.TextMuted
-								if selected {
-									weight = 620
-									txtCol = p.Text
-								} else if row.Hovered() {
-									txtCol = p.Text
-								}
-								ui.Text(c, name).FontSize(13).FontWeight(weight).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								switch {
-								case job.State == app.InstallRunning:
-									ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
-								case info.Available && info.UpdateAvailable && info.LatestVersion != "":
-									ui.Row(c).Height(16).Padding(0, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
-										Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-										ui.Icon(c, lucide.ArrowUp()).FontSize(9.5).TextColor(p.Accent)
-									})
-								case info.Available:
-									ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
-								default:
-									ui.Box(c).Size(6, 6).Radius(3).Background(p.TextSubtle.Alpha(0.42)).Shrink(0)
-								}
-							})
-							var sub string
-							switch {
-							case job.State == app.InstallRunning:
-								if job.Action == "update" {
-									sub = s.tr("Updating…")
-								} else {
-									sub = s.tr("Installing…")
-								}
-							case info.Available:
-								ver := shortVersionLabel(info.Version)
-								meta := s.permissionModeLabel(cfg.Mode)
-								if info.Account != nil && info.Account.Plan != "" {
-									meta = info.Account.Plan
-								}
-								if ver != "" {
-									sub = ver + " · " + meta
-								} else {
-									sub = meta
-								}
-							default:
-								sub = s.tr("Not installed")
-							}
-							subCol := p.TextSubtle
-							if job.State == app.InstallRunning {
-								subCol = p.Accent
-							}
-							ui.Text(c, sub).FontSize(11.5).TextColor(subCol).SingleLine().Ellipsis("…")
-						})
-					}).OnClick(func() {
-						s.settingsRuntime = itemRT
-						s.settingsModelPopOpen = false
-						s.installMethodMenu = false
-						s.settingsErr = ""
-					})
-				}
-				if matched == 0 {
-					ui.Text(c, s.tr("No matching agents")).FontSize(12).TextColor(p.TextSubtle).Padding(16, 10)
-				}
-			})
-		})
-	})
-}
-
-// Tab 1: Agent Providers — Full-height frameless list on desktop, scalable dropdown switcher on compact windows.
-func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow, compactProviders bool) {
-	rt := s.settingsRuntime
-	if rt == "" {
-		rt = "codex"
 	}
 
-	if compactProviders {
-		s.settingsPageHeader(c, p, s.tr("Agent providers"),
-			s.tr("Configure local Agent CLIs, installation, default permissions, models, and thinking levels."),
-			func() {
-				if !narrow {
-					lobeBtn(c, p, "settings-probe-top", s.tr("Refresh status"), btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-						Icon:    lucide.RefreshCw(),
-						Loading: s.probing,
-					}).OnClick(s.probeForce)
-				}
-			})
-
-		// Scalable dropdown switcher (handles 3 or 30+ agents cleanly without horizontal tab wrapping)
-		regRTs := domain.RegisteredRuntimes()
-		items := make([]overlay.MenuItem, 0, len(regRTs))
+	query := strings.ToLower(strings.TrimSpace(s.settingsRuntimeQuery))
+	ui.Row(c.Key("settings-provider-strip")).FillWidth().Wrap().Gap(8).Children(func() {
+		matched := 0
 		for _, rtDesc := range regRTs {
-			id := rtDesc.ID
-			info := s.probes[id]
-			lbl := runtimeName(id)
-			if info.Available {
-				if ver := shortVersionLabel(info.Version); ver != "" {
-					lbl += "  " + ver
-				}
-			} else {
-				lbl += " · " + s.tr("Not installed")
+			itemRT := rtDesc.ID
+			name := runtimeName(itemRT)
+			info := s.probes[itemRT]
+			if query != "" &&
+				!strings.Contains(strings.ToLower(name), query) &&
+				!strings.Contains(strings.ToLower(itemRT), query) &&
+				!strings.Contains(strings.ToLower(info.Path), query) {
+				continue
 			}
-			items = append(items, overlay.MenuItem{
-				Key:   id,
-				Label: lbl,
-				Icon:  filterCheckIcon(rt == id),
-			})
-		}
-		chosen := overlay.DropdownMenu(c.Key("compact-provider-picker"), &s.settingsRuntimePopOpen, overlay.DropdownMenuProps{
-			Items: items,
-		}, func(trigger ui.Element) {
-			trigger.FillWidth().Height(40).Padding(0, 12).Gap(9).Radius(9).AlignItems(ui.Center).
-				Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(p.Transition)
-			if trigger.Hovered() || s.settingsRuntimePopOpen {
-				trigger.Background(p.SurfaceHover).BorderColor(p.Border)
-			}
-			info := s.probes[rt]
-			trigger.Children(func() {
-				if p.Nebula {
-					agentTileBadge(c, rt, p.Dark, 20, false)
-				} else {
-					runtimeLogo(c, rt, 17)
-				}
-				ui.Text(c, runtimeName(rt)).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine()
-				if info.Available {
-					ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
-				} else {
-					ui.Box(c).Size(6, 6).Radius(3).Background(p.TextSubtle.Alpha(0.45)).Shrink(0)
-				}
-				ui.Spacer(c)
-				ui.Icon(c, lucide.ChevronDown()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-			})
-		})
-		if chosen != "" && chosen != rt {
-			s.settingsRuntime = chosen
-			s.settingsModelPopOpen = false
-			s.installMethodMenu = false
-			s.settingsErr = ""
-			rt = chosen
-		}
-	}
+			matched++
+			selected := rt == itemRT
+			cfg := s.settingsDraft.ConfigFor(itemRT)
+			job := s.installJobs[itemRT]
 
-	// Flat provider detail form directly on canvas
-	ui.Column(c.Key("rt-editor-"+rt)).FillWidth().Children(func() {
+			card := ui.ButtonBase(c.Key("settings-rt-row-"+itemRT)).Label(name).
+				Padding(9, 12).Gap(10).Radius(11).AlignItems(ui.Center).
+				Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+			if !narrow && len(regRTs) <= 4 {
+				card.Grow(1).Basis(0).MinWidth(160)
+			} else {
+				card.Shrink(0)
+			}
+			switch {
+			case selected && p.Nebula:
+				card.Background(p.AccentSurface).Border(1.5, p.Accent)
+				card.Shadow(0, 4, 14, 0, p.Accent.Alpha(0.14))
+			case selected:
+				card.Background(p.SidebarRowSelected).Border(1.5, p.Accent)
+			case card.Hovered():
+				card.Background(p.SurfaceHover).Border(1, p.BorderStrong)
+			default:
+				card.Background(p.Surface).Border(1, p.Border)
+			}
+			card.Children(func() {
+				if p.Nebula {
+					agentTileBadge(c, itemRT, p.Dark, 26, selected)
+				} else {
+					runtimeLogo(c, itemRT, 18)
+				}
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						weight := 540
+						txtCol := p.TextMuted
+						if selected {
+							weight = 640
+							txtCol = p.Text
+						} else if card.Hovered() {
+							txtCol = p.Text
+						}
+						ui.Text(c, name).FontSize(13).FontWeight(weight).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						switch {
+						case job.State == app.InstallRunning:
+							ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
+						case info.Available && info.UpdateAvailable && info.LatestVersion != "":
+							ui.Row(c).Height(16).Padding(0, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
+								Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
+								ui.Icon(c, lucide.ArrowUp()).FontSize(9.5).TextColor(p.Accent)
+							})
+						case info.Available:
+							ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
+						default:
+							ui.Box(c).Size(6, 6).Radius(3).Background(p.TextSubtle.Alpha(0.42)).Shrink(0)
+						}
+					})
+					var sub string
+					switch {
+					case job.State == app.InstallRunning:
+						if job.Action == "update" {
+							sub = s.tr("Updating…")
+						} else {
+							sub = s.tr("Installing…")
+						}
+					case info.Available:
+						ver := shortVersionLabel(info.Version)
+						meta := s.permissionModeLabel(cfg.Mode)
+						if info.Account != nil && info.Account.Plan != "" {
+							meta = info.Account.Plan
+						}
+						if ver != "" {
+							sub = ver + " · " + meta
+						} else {
+							sub = meta
+						}
+					default:
+						sub = s.tr("Not installed")
+					}
+					subCol := p.TextSubtle
+					if job.State == app.InstallRunning {
+						subCol = p.Accent
+					}
+					ui.Text(c, sub).FontSize(11).TextColor(subCol).SingleLine().Ellipsis("…")
+				})
+			}).OnClick(func() {
+				s.settingsRuntime = itemRT
+				s.settingsModelPopOpen = false
+				s.installMethodMenu = false
+				s.settingsErr = ""
+			})
+		}
+		if matched == 0 {
+			ui.Text(c, s.tr("No matching agents")).FontSize(12).TextColor(p.TextSubtle).Padding(12, 6)
+		}
+	})
+
+	// Provider detail form
+	ui.Column(c.Key("rt-editor-" + rt)).FillWidth().Children(func() {
 		s.settingsProviderDetail(c, p, rt, narrow)
 	})
 }
@@ -1358,7 +1450,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 			// Custom Environment Variables
 			envOpen := s.settingsEnvOpen || strings.TrimSpace(envText) != "" || envErr != nil
 			ui.Column(c).FillWidth().Padding(10, 18, 12, 18).Gap(10).Children(func() {
-				hdr := ui.ButtonBase(c.Key("toggle-env-"+rt)).Label(s.tr("Custom environment variables")).
+				hdr := ui.ButtonBase(c.Key("toggle-env-" + rt)).Label(s.tr("Custom environment variables")).
 					FillWidth().Height(30).Gap(7).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 				hdr.Children(func() {
 					chev := lucide.ChevronRight()
@@ -1761,7 +1853,7 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 			ui.Text(c, job.BinaryPath).Font("monospace").FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Selectable()
 		}
 		if strings.TrimSpace(job.Output) != "" && (job.State == app.InstallRunning || job.State == app.InstallFailed) {
-			ui.Scroll(c.Key("install-log-"+rt)).MaxHeight(120).FillWidth().Radius(6).
+			ui.Scroll(c.Key("install-log-" + rt)).MaxHeight(120).FillWidth().Radius(6).
 				Background(p.CodeBg).Children(func() {
 				ui.Column(c).FillWidth().Padding(8, 10).Children(func() {
 					ui.Text(c, strings.TrimSpace(job.Output)).Font("monospace").FontSize(11).LineHeight(1.45).
@@ -2120,16 +2212,16 @@ func (s *desktop) settingsBoxGroup(c *ui.Context, p palette, title string, fn fu
 	if p.Nebula {
 		bg = p.Surface
 	}
-	ui.Column(c).FillWidth().Gap(10).Children(func() {
+	ui.Column(c).FillWidth().Gap(7).Children(func() {
 		if title != "" {
-			ui.Text(c, title).FontSize(14.5).FontWeight(650).TextColor(p.Text).Padding(0, 4)
+			ui.Text(c, title).FontSize(13.5).FontWeight(640).TextColor(p.Text).Padding(0, 4)
 		}
 		ui.Column(c).FillWidth().Radius(12).Background(bg).Border(1, p.Border).Children(fn)
 	})
 }
 
 func (s *desktop) settingsBoxRow(c *ui.Context, p palette, title, desc string, divider bool, resetFn, control func()) {
-	row := ui.Row(c).FillWidth().Padding(14, 18).Gap(18).AlignItems(ui.Center)
+	row := ui.Row(c).FillWidth().Padding(11, 16).Gap(16).AlignItems(ui.Center)
 	if divider {
 		row.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 	}
@@ -2493,7 +2585,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 				chosenWS := overlay.DropdownMenu(c.Key("proj-ws-mode-"+proj.ID), &s.settingsProjectWorkspaceMenu, overlay.DropdownMenuProps{
 					Items: wsItems,
 				}, func(trigger ui.Element) {
-					trigger.Label(s.tr("Workspace") + ": " + wsLabel).
+					trigger.Label(s.tr("Workspace")+": "+wsLabel).
 						Height(30).Padding(0, 10).Gap(8).Radius(8).AlignItems(ui.Center).
 						Background(p.Canvas).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if trigger.Hovered() || s.settingsProjectWorkspaceMenu {
@@ -2601,7 +2693,7 @@ func lastPathSegment(raw string) string {
 }
 
 func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current domain.Project, allProjects []domain.Project) {
-	trigger := ui.ButtonBase(c.Key("settings-project-scope-trigger")).Label(s.tr("Project") + ": " + current.Name).
+	trigger := ui.ButtonBase(c.Key("settings-project-scope-trigger")).Label(s.tr("Project")+": "+current.Name).
 		Height(30).Padding(0, 10, 0, 8).Gap(7).Radius(8).AlignItems(ui.Center).
 		Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if trigger.Hovered() || s.settingsProjectPopOpen {
@@ -2780,7 +2872,7 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 					// Style segmented tabs: Monogram vs Lucide Symbol
 					ui.Row(c).FillWidth().Gap(4).Padding(3).Radius(9).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 						tabBtn := func(key, label string, active bool, onClick func()) {
-							tb := ui.ButtonBase(c.Key("icon-tab-"+key)).Label(label).
+							tb := ui.ButtonBase(c.Key("icon-tab-" + key)).Label(label).
 								Grow(1).Basis(0).Height(26).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 							if active {
 								tb.Background(p.SurfaceRaised).Border(1, p.Border)

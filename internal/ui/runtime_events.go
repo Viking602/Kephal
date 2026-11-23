@@ -16,6 +16,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -195,7 +196,7 @@ func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *session
 
 				// Smooth animated progress bar
 				ratio := float32(doneCount) / float32(totalSteps)
-				track := ui.Box(c.Key("plan-bar-"+e.ID)).Width(54).Height(4).Radius(999).
+				track := ui.Box(c.Key("plan-bar-" + e.ID)).Width(54).Height(4).Radius(999).
 					Background(p.SurfaceHover).Clip().Shrink(0)
 				fillW := track.AnimateTo("fill", 54*ratio, motion.Smooth(280*time.Millisecond))
 				fillCol := p.Accent
@@ -581,48 +582,55 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 		})
 		return
 
-	case "hook", "guardian":
+	case "hook":
+		hk := parseHookEntry(e)
+		stage := hookStageLabel(hk.eventName, hk.handler, zh)
+		if hk.failed {
+			label := "Hook blocked"
+			if zh {
+				label = "钩子拦截"
+			}
+			if stage != "" {
+				label += " · " + stage
+			}
+			detail := hk.message
+			if detail == "" {
+				detail = s.tr("Failed")
+			}
+			if !strings.Contains(detail, "\n") && resultDisplayWidth(detail) <= 72 {
+				s.centeredEventDivider(c, p, "ev-hook-err-"+e.ID, func() {
+					ui.Icon(c, lucide.Zap()).FontSize(12).TextColor(p.Danger).Shrink(0)
+					ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(p.Danger).SingleLine().Shrink(0)
+					dividerDot(c, p)
+					ui.Text(c, detail).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+				})
+			} else {
+				s.expandableCenteredEventDivider(c, p, v, "ev-hook-err:"+e.ID, lucide.Zap(), p.Danger, false, label, p.Danger, detail)
+			}
+			return
+		}
+		s.hookGroupDivider(c, p, timelineRow{key: "ev-" + e.ID, hooks: []domain.Entry{e}, isLive: isRunActive})
+		return
+
+	case "guardian":
 		running := isRunActive && (strings.EqualFold(e.Status, "inProgress") || strings.EqualFold(e.Status, "running"))
 		failed := strings.EqualFold(e.Status, "failed")
-		ic := lucide.Webhook()
-		icCol := p.IconMuted
-		label := ""
-		if titleKey == "hook" {
-			evName := jsonStringField(obj, "eventName")
-			handler := jsonStringField(obj, "handlerType")
-			durMs := jsonInt64Field(obj, "durationMs")
-			label = "Hook"
-			if evName != "" {
-				label += " · " + evName
-			} else if handler != "" {
-				label += " · " + handler
-			}
-			if running {
-				label += " · " + s.tr("Running")
-			} else if failed {
-				label += " · " + s.tr("Failed")
-				icCol = p.Danger
-			} else if durMs > 0 {
-				label += fmt.Sprintf(" · %dms", durMs)
-			}
+		ic := lucide.ShieldCheck()
+		icCol := p.Success
+		risk := jsonStringField(obj, "riskLevel")
+		label := s.tr("Auto safety review")
+		if running {
+			label += " · " + s.tr("Reviewing…")
+			icCol = p.Accent
+		} else if failed {
+			ic = lucide.ShieldAlert()
+			icCol = p.Danger
+			label += " · " + s.tr("Blocked")
 		} else {
-			ic = lucide.ShieldCheck()
-			risk := jsonStringField(obj, "riskLevel")
-			label = s.tr("Auto safety review")
-			if running {
-				label += " · " + s.tr("Reviewing…")
-				icCol = p.Accent
-			} else if failed {
-				ic = lucide.ShieldAlert()
-				icCol = p.Danger
-				label += " · " + s.tr("Blocked")
-			} else {
-				icCol = p.Success
-				label += " · " + s.tr("Approved")
-			}
-			if risk != "" {
-				label += " (" + risk + ")"
-			}
+			label += " · " + s.tr("Approved")
+		}
+		if risk != "" {
+			label += " (" + risk + ")"
 		}
 		s.expandableQuietEventRow(c, p, v, "ev-"+e.ID, ic, icCol, label, msgText, running)
 		return
@@ -751,6 +759,462 @@ func (s *desktop) expandableQuietEventRow(c *ui.Context, p palette, v *sessionVi
 				panel.Opacity(prog)
 			}
 		}
+	})
+}
+
+type parsedHookEvent struct {
+	eventName  string
+	handler    string
+	durationMs int64
+	message    string
+	running    bool
+	failed     bool
+}
+
+type hookStageSummary struct {
+	key     string
+	rawName string
+	label   string
+	count   int
+	failed  int
+	running int
+	totalMs int64
+	notes   []hookNoteItem
+}
+
+type hookNoteItem struct {
+	text   string
+	failed bool
+}
+
+func isHookEntry(e domain.Entry) bool {
+	return e.Kind == "event" && strings.EqualFold(strings.TrimSpace(e.Title), "hook")
+}
+
+func isHookFailed(e domain.Entry) bool {
+	if strings.EqualFold(strings.TrimSpace(e.Status), "failed") {
+		return true
+	}
+	obj, _ := splitLeadingJSONObject(e.Text)
+	st := strings.ToLower(strings.TrimSpace(jsonStringField(obj, "status")))
+	return st == "failed" || st == "error" || st == "blocked"
+}
+
+func parseHookEntry(e domain.Entry) parsedHookEvent {
+	obj, trailing := splitLeadingJSONObject(e.Text)
+	stLow := strings.ToLower(strings.TrimSpace(e.Status))
+	jsonSt := strings.ToLower(strings.TrimSpace(jsonStringField(obj, "status")))
+	failed := stLow == "failed" || jsonSt == "failed" || jsonSt == "error" || jsonSt == "blocked"
+	running := !failed && (stLow == "inprogress" || stLow == "running" || jsonSt == "running")
+	return parsedHookEvent{
+		eventName:  strings.TrimSpace(jsonStringField(obj, "eventName")),
+		handler:    strings.TrimSpace(jsonStringField(obj, "handlerType")),
+		durationMs: jsonInt64Field(obj, "durationMs"),
+		message:    strings.TrimSpace(runtimeEventMessage(obj, trailing)),
+		running:    running,
+		failed:     failed,
+	}
+}
+
+func hookStageLabel(eventName, handler string, zh bool) string {
+	norm := strings.ToLower(strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.TrimSpace(eventName)))
+	switch norm {
+	case "sessionstart":
+		if zh {
+			return "会话启动"
+		}
+		return "Session start"
+	case "sessionend":
+		if zh {
+			return "会话结束"
+		}
+		return "Session end"
+	case "userpromptsubmit":
+		if zh {
+			return "提交提示"
+		}
+		return "Prompt submit"
+	case "pretooluse":
+		if zh {
+			return "工具调用前"
+		}
+		return "Pre-tool"
+	case "posttooluse":
+		if zh {
+			return "工具调用后"
+		}
+		return "Post-tool"
+	case "posttoolusefailure":
+		if zh {
+			return "工具失败后"
+		}
+		return "Post-tool failure"
+	case "stop":
+		if zh {
+			return "轮次结束"
+		}
+		return "Turn stop"
+	case "subagentstart":
+		if zh {
+			return "子智能体启动"
+		}
+		return "Subagent start"
+	case "subagentstop":
+		if zh {
+			return "子智能体结束"
+		}
+		return "Subagent stop"
+	case "precompact":
+		if zh {
+			return "上下文压缩前"
+		}
+		return "Pre-compact"
+	case "notification":
+		if zh {
+			return "通知"
+		}
+		return "Notification"
+	case "permissionrequest":
+		if zh {
+			return "权限请求"
+		}
+		return "Permission request"
+	}
+	if strings.TrimSpace(eventName) != "" {
+		return strings.TrimSpace(eventName)
+	}
+	if strings.TrimSpace(handler) != "" {
+		return strings.TrimSpace(handler)
+	}
+	if zh {
+		return "钩子"
+	}
+	return "Hook"
+}
+
+func formatHookDuration(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+}
+
+func summarizeHookStages(entries []domain.Entry, zh bool) (stages []hookStageSummary, total, failed, running int, totalMs int64) {
+	byKey := make(map[string]int, 6)
+	for _, e := range entries {
+		hk := parseHookEntry(e)
+		total++
+		if hk.failed {
+			failed++
+		} else if hk.running {
+			running++
+		}
+		if hk.durationMs > 0 {
+			totalMs += hk.durationMs
+		}
+		rawName := hk.eventName
+		if rawName == "" {
+			rawName = hk.handler
+		}
+		key := strings.ToLower(strings.TrimSpace(rawName))
+		if key == "" {
+			key = "hook"
+		}
+		idx, ok := byKey[key]
+		if !ok {
+			idx = len(stages)
+			byKey[key] = idx
+			stages = append(stages, hookStageSummary{
+				key:     key,
+				rawName: rawName,
+				label:   hookStageLabel(hk.eventName, hk.handler, zh),
+			})
+		}
+		st := &stages[idx]
+		st.count++
+		if hk.failed {
+			st.failed++
+		} else if hk.running {
+			st.running++
+		}
+		if hk.durationMs > 0 {
+			st.totalMs += hk.durationMs
+		}
+		if hk.message != "" {
+			dup := false
+			for _, n := range st.notes {
+				if n.text == hk.message && n.failed == hk.failed {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				st.notes = append(st.notes, hookNoteItem{text: hk.message, failed: hk.failed})
+			}
+		}
+	}
+	return stages, total, failed, running, totalMs
+}
+
+type turnHooksPopoverState struct {
+	open bool
+}
+
+// turnHooks renders an ultra-quiet turn-level hook badge alongside turnWarnings,
+// opening a grouped Nebula Glass Hook Inspector popover on click (zero timeline spam).
+func (s *desktop) turnHooks(c *ui.Context, p palette, key string, entries []domain.Entry, isLive bool) {
+	if len(entries) == 0 {
+		return
+	}
+	zh := s.isZH()
+	stages, total, failed, running, totalMs := summarizeHookStages(entries, zh)
+	active := isLive && running > 0
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+
+	label := fmt.Sprintf("Hooks (%d)", total)
+	if zh {
+		label = fmt.Sprintf("钩子 (%d)", total)
+	}
+	btn := ui.ButtonBase(c.Key(key+"/hooks")).Label(label).
+		Height(20).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+		Cursor(ui.CursorPointer).Transition(p.Transition)
+	state := ui.Local(btn, "hooks-pop", func() turnHooksPopoverState { return turnHooksPopoverState{} })
+	if btn.Clicked() {
+		state.open = !state.open
+	}
+
+	fg := p.TextSubtle
+	if failed > 0 {
+		fg = p.FailAccent
+		btn.Background(p.Danger.Alpha(0.11))
+		if btn.Hovered() || state.open {
+			btn.Background(p.Danger.Alpha(0.18))
+		}
+	} else if active {
+		fg = p.RunAccent
+		if btn.Hovered() || state.open {
+			btn.Background(p.SurfaceHover.Alpha(0.8))
+		}
+	} else if btn.Hovered() || state.open || btn.FocusVisible() {
+		fg = p.TextMuted
+		btn.Background(p.SurfaceHover.Alpha(0.75))
+	}
+
+	btn.Children(func() {
+		if active && !reduceMotion {
+			sp := ui.Icon(c, lucide.LoaderCircle()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
+			sp.Rotate(sp.Loop("hk-spin", 1100*time.Millisecond, ui.Linear) * 360)
+		} else {
+			ui.Icon(c, lucide.Zap()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
+		}
+		txt := fmt.Sprintf("%d", total)
+		if failed > 0 {
+			if zh {
+				txt = fmt.Sprintf("%d 失败", failed)
+			} else {
+				txt = fmt.Sprintf("%d failed", failed)
+			}
+		}
+		ui.Text(c, txt).FontSize(10.5).FontWeight(560).FontFeatures("tnum").TextColor(fg).SingleLine()
+	})
+	btn.Expanded(state.open)
+
+	if !state.open {
+		tip := fmt.Sprintf("%d hooks", total)
+		if zh {
+			tip = fmt.Sprintf("已执行 %d 个钩子", total)
+		}
+		if dur := formatHookDuration(totalMs); dur != "" {
+			tip += " · " + dur
+		}
+		overlay.Tooltip(c, btn, tip, overlay.TooltipProps{})
+	}
+
+	s.renderHookInspectorPopover(c, p, key+"/hooks-pop", btn, &state.open, stages, total, failed, running, totalMs, isLive, zh)
+}
+
+// hookGroupDivider renders a single quiet centered divider for standalone hooks
+// outside any turn (e.g., sessionStart hooks before the first prompt), clickable
+// to open the grouped Hook Inspector popover.
+func (s *desktop) hookGroupDivider(c *ui.Context, p palette, row timelineRow) {
+	if len(row.hooks) == 0 {
+		return
+	}
+	zh := s.isZH()
+	stages, total, failed, running, totalMs := summarizeHookStages(row.hooks, zh)
+
+	summary := ""
+	if zh {
+		summary = fmt.Sprintf("已执行 %d 个钩子", total)
+		if len(stages) == 1 && stages[0].label != "" {
+			summary = fmt.Sprintf("%s · %d 个钩子", stages[0].label, total)
+		}
+	} else {
+		summary = fmt.Sprintf("%d hooks ran", total)
+		if total == 1 {
+			summary = "1 hook ran"
+		}
+		if len(stages) == 1 && stages[0].label != "" {
+			summary = fmt.Sprintf("%s · %d", stages[0].label, total)
+		}
+	}
+	if dur := formatHookDuration(totalMs); dur != "" {
+		summary += " · " + dur
+	}
+
+	ui.Row(c.Key("hk-div-"+row.key)).FillWidth().Padding(4, 0).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
+		trigger := ui.ButtonBase(c.Key("hk-div-btn-"+row.key)).Label(summary).
+			Height(22).Padding(0, 8).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
+			Cursor(ui.CursorPointer).Transition(p.Transition)
+		state := ui.Local(trigger, "hk-div-pop", func() turnHooksPopoverState { return turnHooksPopoverState{} })
+		if trigger.Clicked() {
+			state.open = !state.open
+		}
+		fg := p.TextMuted
+		icCol := p.IconMuted
+		if failed > 0 {
+			fg = p.FailAccent
+			icCol = p.FailAccent
+			trigger.Background(p.Danger.Alpha(0.10))
+		} else if trigger.Hovered() || state.open {
+			trigger.Background(p.SurfaceHover.Alpha(0.75))
+		}
+		trigger.Children(func() {
+			ui.Icon(c, lucide.Zap()).Size(11.5, 11.5).FontSize(11.5).TextColor(icCol).Shrink(0)
+			ui.Text(c, summary).FontSize(11.5).FontWeight(500).FontFeatures("tnum").TextColor(fg).SingleLine()
+			ui.Icon(c, lucide.ChevronDown()).Size(11, 11).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+		})
+		trigger.Expanded(state.open)
+		s.renderHookInspectorPopover(c, p, row.key+"/div-hooks-pop", trigger, &state.open, stages, total, failed, running, totalMs, row.isLive, zh)
+		ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
+	})
+}
+
+func (s *desktop) renderHookInspectorPopover(
+	c *ui.Context,
+	p palette,
+	key string,
+	anchor ui.Element,
+	open *bool,
+	stages []hookStageSummary,
+	total, failed, running int,
+	totalMs int64,
+	isLive, zh bool,
+) {
+	unfinishedLabel, unfinishedColor := "Incomplete", p.TextSubtle
+	if zh {
+		unfinishedLabel = "未完成"
+	}
+	if isLive {
+		unfinishedLabel, unfinishedColor = "Running", p.RunAccent
+		if zh {
+			unfinishedLabel = "运行中"
+		}
+	}
+	ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
+		width, height := c.Size()
+		panel.AttachTo(anchor, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 6, 0).
+			Width(min(372, max(240, width-24))).Radius(12).Clip().
+			Background(p.PanelOpaque).Border(1, p.Border)
+		ltheme.TokensOf(c).Elevate(panel, ltheme.BoxShadowSecondary)
+
+		ui.Column(c).FillWidth().Children(func() {
+			// Popover header: summary count, aggregate duration, and status pill
+			ui.Row(c).FillWidth().Padding(10, 12).Gap(7).AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+				headerIcCol := p.Accent
+				if failed > 0 {
+					headerIcCol = p.FailAccent
+				}
+				ui.Icon(c, lucide.Zap()).Size(13, 13).FontSize(13).TextColor(headerIcCol).Shrink(0)
+				hdrTitle := "Hooks"
+				if zh {
+					hdrTitle = "钩子执行记录"
+				}
+				ui.Text(c, hdrTitle).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
+				meta := fmt.Sprintf("%d", total)
+				if zh {
+					meta = fmt.Sprintf("%d 次", total)
+				}
+				if dur := formatHookDuration(totalMs); dur != "" {
+					meta += " · " + dur
+				}
+				ui.Text(c, meta).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				ui.Spacer(c)
+				switch {
+				case failed > 0:
+					pillTxt := fmt.Sprintf("%d failed", failed)
+					if zh {
+						pillTxt = fmt.Sprintf("%d 失败", failed)
+					}
+					nebulaStatusPill(c, pillTxt, p.FailAccent)
+				case running > 0:
+					nebulaStatusPill(c, unfinishedLabel, unfinishedColor)
+				default:
+					pillTxt := "Passed"
+					if zh {
+						pillTxt = "全部通过"
+					}
+					nebulaStatusPill(c, pillTxt, p.OkText)
+				}
+			})
+
+			// Grouped lifecycle stage list (4 concise stage rows instead of 16 raw spam rows)
+			ui.Scroll(c.Key(key + "/list")).MaxHeight(min(300, max(120, height-100))).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Padding(6, 8, 8, 8).Gap(4).Children(func() {
+					for _, st := range stages {
+						dotCol := p.OkText
+						if st.failed > 0 {
+							dotCol = p.FailAccent
+						} else if st.running > 0 {
+							dotCol = unfinishedColor
+						}
+						rowBg := p.Surface
+						if st.failed > 0 {
+							rowBg = p.Danger.Alpha(0.08)
+						}
+						ui.Column(c).FillWidth().Padding(7, 10).Gap(5).Radius(8).
+							Background(rowBg).Border(1, p.BorderSubtle).Children(func() {
+							ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
+								ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+								ui.Text(c, st.label).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
+								if st.rawName != "" && !strings.EqualFold(st.rawName, st.label) {
+									ui.Text(c, st.rawName).Font("monospace").FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+								}
+								ui.Spacer(c)
+								if st.count > 1 {
+									ui.Row(c).Height(17).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).
+										Background(p.SurfaceHover).Children(func() {
+										ui.Text(c, fmt.Sprintf("×%d", st.count)).Font("monospace").FontFeatures("tnum").
+											FontSize(10.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
+									})
+								}
+								if dur := formatHookDuration(st.totalMs); dur != "" {
+									ui.Text(c, dur).Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+								}
+							})
+							for _, note := range st.notes {
+								txtCol := p.TextMuted
+								bgCol := p.CodeBg
+								bdCol := p.CodeBorder
+								if note.failed {
+									txtCol = p.FailAccent
+									bgCol = p.Danger.Alpha(0.08)
+									bdCol = p.Danger.Alpha(0.24)
+								}
+								ui.Box(c).FillWidth().Padding(5, 8).Radius(6).Background(bgCol).Border(1, bdCol).Children(func() {
+									ui.Text(c, note.text).Font("monospace").FontSize(11).LineHeight(1.4).TextColor(txtCol).Selectable()
+								})
+							}
+						})
+					}
+				})
+			})
+		})
 	})
 }
 
@@ -1025,9 +1489,15 @@ func (s *desktop) permissionsApprovalCard(c *ui.Context, p palette, a domain.App
 		})
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			onDecline := func() { s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil) }
-			onSession := func() { s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "acceptForSession"}, nil, nil) }
-			onTurn := func() { s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "accept"}, nil, nil) }
+			onDecline := func() {
+				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil)
+			}
+			onSession := func() {
+				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "acceptForSession"}, nil, nil)
+			}
+			onTurn := func() {
+				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "accept"}, nil, nil)
+			}
 			if p.Nebula {
 				nebulaSecondaryButton(c, p, a.ID+"/accept", s.tr("Allow for turn"), lucide.Check(), 28, false, onTurn)
 				nebulaSecondaryButton(c, p, a.ID+"/session", s.tr("Allow for session"), lucide.ShieldCheck(), 28, false, onSession)
@@ -1110,9 +1580,15 @@ func (s *desktop) approvalCard(c *ui.Context, p palette, a domain.Approval) {
 		}
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			onDecline := func() { s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil) }
-			onSession := func() { s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "acceptForSession"}, nil, nil) }
-			onOnce := func() { s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "accept"}, nil, nil) }
+			onDecline := func() {
+				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil)
+			}
+			onSession := func() {
+				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "acceptForSession"}, nil, nil)
+			}
+			onOnce := func() {
+				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "accept"}, nil, nil)
+			}
 			if p.Nebula {
 				nebulaGradientButton(c, p, a.ID+"/accept", s.tr("Allow once"), lucide.Check(), 30, false, onOnce)
 				nebulaSecondaryButton(c, p, a.ID+"/session", s.tr("Allow for session"), lucide.ShieldCheck(), 30, false, onSession)

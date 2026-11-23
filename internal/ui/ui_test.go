@@ -44,7 +44,7 @@ func demoDesktop() *desktop {
 			Language:      "zh-Hans",
 			Appearance:    "dark",
 			Theme:         "t3-code",
-			Sidebar:       264,
+			Sidebar:       sidebarDefaultWidth,
 			Main:          62,
 			TerminalSplit: 70,
 			ShowWorkspace: true,
@@ -1707,6 +1707,39 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 	}
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "work-divider-expanded", tt)
+	}
+}
+
+func TestSettingsKeepsComposerInactive(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Approvals = nil
+	v := s.session(s.selected)
+	const draft = "Keep this draft open"
+	v.draft = draft
+	tt := ui.NewTester(s.view, 1160, 640)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if err := tt.Click(s.tr("Message")); err != nil {
+		t.Fatal(err)
+	}
+
+	runs := len(s.snapshot.Runs)
+	tt.Key(ui.Cmd, ui.KeyComma)
+	if !s.settings {
+		t.Fatal("settings did not open")
+	}
+	tt.Key(0, ui.KeyEnter)
+	if v.draft != draft || len(s.snapshot.Runs) != runs {
+		t.Fatal("Enter reached the composer while settings was open")
+	}
+
+	tt.Key(ui.Cmd, ui.KeyComma)
+	if s.settings {
+		t.Fatal("settings did not close")
+	}
+	tt.Key(0, ui.KeyEnter)
+	if v.draft != "" || len(s.snapshot.Runs) != runs+1 {
+		t.Fatal("composer focus was not restored after closing settings")
 	}
 }
 
