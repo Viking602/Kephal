@@ -16,16 +16,50 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
+const (
+	sidePanelOpenDur  = 220 * time.Millisecond
+	sidePanelCloseDur = 175 * time.Millisecond
+)
+
+// panelRevealProgress drives smooth 0<->1 slide/reveal transitions for all sidebars
+// and drawers. Jumps immediately when ReduceMotion is enabled or resetNow is true
+// (e.g. after switching threads, so panels from the previous session never ghost).
+func panelRevealProgress(el ui.Element, key string, open, reduceMotion, resetNow bool) float32 {
+	target := boolToF32(open)
+	if reduceMotion || resetNow {
+		return el.Jump(key, target)
+	}
+	dur := sidePanelOpenDur
+	if !open {
+		dur = sidePanelCloseDur
+	}
+	return clampF32(el.AnimateTo(key, target, ui.Animation{
+		Duration: dur,
+		Ease:     motion.SoftEase,
+	}), 0, 1)
+}
+
 func (s *desktop) view(c *ui.Context) {
 	_, p := s.applyTheme(c)
+	// Defense-in-depth: if the active thread changed via any path, ensure all
+	// session-scoped sidebars/drawers close immediately without cross-thread ghosting.
+	if s.lastRenderedThreadID != "" && s.selected != s.lastRenderedThreadID {
+		s.closeSessionSidePanels()
+	}
+	s.lastRenderedThreadID = s.selected
+	resetPanels := s.panelResetAnim
+	s.panelResetAnim = false
+
 	t, found := s.current()
 	width, _ := c.Size()
 	narrow := width < 840
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	if c.Shortcut(ui.Cmd, ui.KeyK) {
 		if s.paletteOpen {
@@ -111,16 +145,35 @@ func (s *desktop) view(c *ui.Context) {
 		if narrow {
 			s.header(c, p, t, found, true)
 			s.noticeBar(c, p)
-			s.compactLayout(c, p, t, found)
-		} else if s.prefs.SidebarHidden {
-			s.mainArea(c, p, t, found, false)
+			s.compactLayout(c, p, t, found, resetPanels)
 		} else {
 			s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
-			ui.Split(c.Key("shell"), &s.prefs.Sidebar, func() {
-				s.sidebar(c, p, false)
-			}, func() {
-				s.mainArea(c, p, t, found, true)
-			}).SplitReset(sidebarDefaultWidth).Grow(1).MinHeight(0)
+			shellWrap := ui.Row(c.Key("desktop-shell")).Grow(1).FillWidth().MinHeight(0)
+			sideOpen := !s.prefs.SidebarHidden
+			sideProg := panelRevealProgress(shellWrap, "left-sidebar-open", sideOpen, reduceMotion, false)
+			shellWrap.Children(func() {
+				if sideOpen && sideProg >= 0.995 {
+					ui.Split(c.Key("shell"), &s.prefs.Sidebar, func() {
+						s.sidebar(c, p, false)
+					}, func() {
+						s.mainArea(c, p, t, found, true, resetPanels)
+					}).SplitReset(sidebarDefaultWidth).Grow(1).Fill().MinHeight(0)
+				} else if sideProg > 0.005 {
+					sideW := s.prefs.Sidebar
+					ui.Box(c.Key("left-sidebar-slot")).Width(sideW * sideProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+						ui.Box(c).Width(sideW).FillHeight().MinHeight(0).
+							Opacity(clampF32(sideProg*1.12, 0, 1)).
+							Translate(-(1-sideProg)*22, 0).Children(func() {
+							s.sidebar(c, p, false)
+						})
+					})
+					ui.Box(c.Key("main-area-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
+						s.mainArea(c, p, t, found, sideProg > 0.5, resetPanels)
+					})
+				} else {
+					s.mainArea(c, p, t, found, false, resetPanels)
+				}
+			})
 		}
 		if s.settings {
 			s.settingsView(c, p, narrow)
@@ -134,11 +187,14 @@ func (s *desktop) view(c *ui.Context) {
 	s.persistLayout()
 }
 
-func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, withSidebar bool) {
+func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, withSidebar, resetPanels bool) {
 	mainBg := p.Canvas
 	if p.Nebula {
 		mainBg = ui.Transparent
 	}
+	winW, winH := c.Size()
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+
 	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Background(mainBg).Children(func() {
 		s.header(c, p, t, found, !withSidebar)
 		s.noticeBar(c, p)
@@ -146,43 +202,105 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 		ui.Column(c).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
 			if s.composingNew {
 				s.newSessionCanvas(c, p)
-			} else {
-				topWorkArea := func() {
-					if s.prefs.ShowWorkspace && found {
+				return
+			}
+
+			// Right Workspace Inspector (session-scoped, smooth slide open/close + draggable split when settled)
+			topWorkArea := func() {
+				wsWrap := ui.Row(c.Key("ws-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+				wsOpen := s.prefs.ShowWorkspace && found
+				wsProg := panelRevealProgress(wsWrap, "ws-panel-open", wsOpen, reduceMotion, resetPanels)
+				wsWrap.Children(func() {
+					if wsOpen && wsProg >= 0.995 {
 						ui.SplitPercent(c.Key("workspace-split"), &s.prefs.Main,
 							func() { s.conversation(c, p, t, true) },
 							func() { s.workspace(c, p, t) },
 						).Grow(1).MinHeight(0).Fill()
+					} else if wsProg > 0.005 && found {
+						availW := winW
+						if withSidebar {
+							availW = max(availW-s.prefs.Sidebar, 420)
+						}
+						wsTargetW := clampF32(availW*(1-s.prefs.Main/100), 280, max(320, availW*0.62))
+						ui.Column(c.Key("conv-anim-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
+							s.conversation(c, p, t, true)
+						})
+						ui.Box(c.Key("ws-anim-slot")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+							ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
+								Opacity(clampF32(wsProg*1.15, 0, 1)).
+								Translate((1-wsProg)*24, 0).Children(func() {
+								s.workspace(c, p, t)
+							})
+						})
 					} else {
 						s.conversation(c, p, t, found)
 					}
-				}
-				renderWork := func() {
-					if s.prefs.ShowChecks && found {
+				})
+			}
+
+			// Bottom Terminal / Verification Drawer (session-scoped, smooth vertical slide + draggable split when settled)
+			renderWork := func() {
+				chkWrap := ui.Column(c.Key("checks-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+				chkOpen := s.prefs.ShowChecks && found
+				chkProg := panelRevealProgress(chkWrap, "checks-panel-open", chkOpen, reduceMotion, resetPanels)
+				chkWrap.Children(func() {
+					if chkOpen && chkProg >= 0.995 {
 						ui.SplitVerticalPercent(c.Key("terminal-split"), &s.prefs.TerminalSplit,
 							topWorkArea,
 							func() { s.bottom(c, p, t, false) },
 						).Grow(1).MinHeight(0).Fill()
+					} else if chkProg > 0.005 && found {
+						availH := max(winH-56, 360)
+						chkTargetH := clampF32(availH*(1-s.prefs.TerminalSplit/100), 180, max(220, availH*0.65))
+						ui.Column(c.Key("top-work-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(topWorkArea)
+						ui.Box(c.Key("checks-anim-slot")).FillWidth().Height(chkTargetH * chkProg).Clip().Shrink(0).Children(func() {
+							ui.Box(c).FillWidth().Height(chkTargetH).
+								Opacity(clampF32(chkProg*1.15, 0, 1)).
+								Translate(0, (1-chkProg)*20).Children(func() {
+								s.bottom(c, p, t, false)
+							})
+						})
 					} else {
 						topWorkArea()
 					}
-				}
-				if s.subagentPanelOpen && found {
-					winW, _ := c.Size()
-					if winW < 1100 {
-						ui.Column(c).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
-							ui.Column(c).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(renderWork)
-							s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-						})
-					} else {
-						ui.Row(c).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
-							ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderWork)
-							s.subagentPanel(c, p, t, s.sessions[t.ID], false)
+				})
+			}
+
+			// Right / Bottom Floating Subagent Side Panel (session-scoped, smooth non-reflow slide)
+			compactSub := winW < 1100
+			subOpen := s.subagentPanelOpen && found
+			if compactSub {
+				stage := ui.Column(c.Key("sub-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+				subProg := panelRevealProgress(stage, "sub-panel-open", subOpen, reduceMotion, resetPanels)
+				stage.Children(func() {
+					ui.Column(c.Key("work-main-col")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(renderWork)
+					if subProg > 0.005 && found {
+						drawerH := clampF32(winH*0.48, 260, 440)
+						ui.Box(c.Key("sub-panel-slot")).FillWidth().Height(drawerH * subProg).Clip().Shrink(0).Children(func() {
+							ui.Box(c).FillWidth().Height(drawerH).
+								Opacity(clampF32(subProg*1.15, 0, 1)).
+								Translate(0, (1-subProg)*22).Children(func() {
+								s.subagentPanel(c, p, t, s.sessions[t.ID], true)
+							})
 						})
 					}
-				} else {
-					renderWork()
-				}
+				})
+			} else {
+				stage := ui.Row(c.Key("sub-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+				subProg := panelRevealProgress(stage, "sub-panel-open", subOpen, reduceMotion, resetPanels)
+				stage.Children(func() {
+					ui.Column(c.Key("work-main-col")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderWork)
+					if subProg > 0.005 && found {
+						const panelW = float32(438)
+						ui.Box(c.Key("sub-panel-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+							ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
+								Opacity(clampF32(subProg*1.15, 0, 1)).
+								Translate((1-subProg)*26, 0).Children(func() {
+								s.subagentPanel(c, p, t, s.sessions[t.ID], false)
+							})
+						})
+					}
+				})
 			}
 		})
 	})
@@ -397,7 +515,8 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 	})
 }
 
-func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found bool) {
+func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	ui.Row(c).Padding(8, 14).Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		nav.Tabs(c.Key("compact-tabs"), &s.narrowPage, nav.TabsProps{
 			Variant: nav.TabsRounded,
@@ -415,25 +534,46 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 	case 1:
 		if s.composingNew {
 			s.newSessionCanvas(c, p)
-		} else if s.subagentPanelOpen && found {
-			width, _ := c.Size()
-			if width < 640 {
+			return
+		}
+		width, height := c.Size()
+		subOpen := s.subagentPanelOpen && found
+		if width < 640 {
+			stage := ui.Column(c.Key("compact-sub-stage")).Grow(1).FillWidth().MinHeight(0)
+			subProg := panelRevealProgress(stage, "compact-sub-open", subOpen, reduceMotion, resetPanels)
+			stage.Children(func() {
 				ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-					ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-						s.conversation(c, p, t, found)
-					})
-					s.subagentPanel(c, p, t, s.sessions[t.ID], true)
+					s.conversation(c, p, t, found)
 				})
-			} else {
-				ui.Row(c).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
-					ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
-						s.conversation(c, p, t, found)
+				if subProg > 0.005 && found {
+					drawerH := clampF32(height*0.48, 260, 440)
+					ui.Box(c.Key("compact-sub-slot")).FillWidth().Height(drawerH * subProg).Clip().Shrink(0).Children(func() {
+						ui.Box(c).FillWidth().Height(drawerH).
+							Opacity(clampF32(subProg*1.15, 0, 1)).
+							Translate(0, (1-subProg)*22).Children(func() {
+							s.subagentPanel(c, p, t, s.sessions[t.ID], true)
+						})
 					})
-					s.subagentPanel(c, p, t, s.sessions[t.ID], false)
-				})
-			}
+				}
+			})
 		} else {
-			s.conversation(c, p, t, found)
+			stage := ui.Row(c.Key("compact-sub-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+			subProg := panelRevealProgress(stage, "compact-sub-open", subOpen, reduceMotion, resetPanels)
+			stage.Children(func() {
+				ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
+					s.conversation(c, p, t, found)
+				})
+				if subProg > 0.005 && found {
+					const panelW = float32(438)
+					ui.Box(c.Key("compact-sub-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+						ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
+							Opacity(clampF32(subProg*1.15, 0, 1)).
+							Translate((1-subProg)*26, 0).Children(func() {
+							s.subagentPanel(c, p, t, s.sessions[t.ID], false)
+						})
+					})
+				}
+			})
 		}
 	default:
 		if found && !s.composingNew {

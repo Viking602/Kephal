@@ -713,3 +713,145 @@ func TestNebulaGlassVisualSnapshots(t *testing.T) {
 		saveSnapshot(t, dir, "32-narrow-sidebar-"+appearance, ttNar2)
 	}
 }
+
+func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.snapshot.Approvals = nil
+
+	agyInfo := s.probes["agy"]
+	agyInfo.Available = true
+	agyInfo.Models = []domain.ModelInfo{
+		{ID: "gemini-4-neon", Name: "Gemini 4 Neon", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}, DefaultEffort: domain.EffortHigh},
+		{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, DefaultEffort: domain.EffortHigh},
+		{ID: "gemini-4-argon", Name: "Gemini 4 Argon", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, DefaultEffort: domain.EffortHigh},
+		{ID: "gemini-4-hydrogen", Name: "Gemini 4 Hydrogen", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}, DefaultEffort: domain.EffortHigh},
+		{
+			ID:      "gemini-pro-orchestrator-neon",
+			Name:    "Orchestrator",
+			Aliases: []string{"gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"},
+			Orchestrator: &domain.OrchestratorRoleOptions{
+				Planners:        []string{"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"},
+				Executors:       []string{"gemini-4-hydrogen", "claude-sonnet-5-5"},
+				DefaultPlanner:  "gemini-4-neon",
+				DefaultExecutor: "gemini-4-hydrogen",
+			},
+		},
+		{ID: "claude-opus-5-5", Name: "Claude Opus 5.5", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, DefaultEffort: domain.EffortHigh},
+		{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, DefaultEffort: domain.EffortHigh},
+	}
+	s.probes["agy"] = agyInfo
+
+	// Switch active thread to AGY Orchestrator and open Model Studio popover.
+	s.snapshot.Threads[0].Runtime = "agy"
+	s.snapshot.Threads[0].Model = "gemini-pro-orchestrator-neon"
+	s.selected = s.snapshot.Threads[0].ID
+	s.modelPopOpen = true
+	s.modelProviderTab = "agy"
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if snapDir := os.Getenv("NEBULA_SNAP_DIR"); snapDir != "" {
+		saveSnapshot(t, snapDir, "orchestrator-popover-light", tt)
+	}
+
+	for _, want := range []string{"Orchestrator", "Neon / Hydrogen", "计划", "执行", "Gemini 4 Neon", "Gemini 4 Hydrogen", "1/4", "1/2"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected Orchestrator dual-role deck text %q, got texts=%v", want, tt.Texts())
+		}
+	}
+	if tt.HasText("Think...") || tt.HasText("Thinking") {
+		t.Fatalf("expected no truncated 'Thinking' label in Orchestrator deck, texts=%v", tt.Texts())
+	}
+	// Both Planner and Executor must expose native draggable Slider controls
+	// and sit comfortably inside the popover bounds without clipping.
+	var plannerSlider, executorSlider ui.AccessInfo
+	for _, slLabel := range []string{"计划 思考等级", "执行 思考等级"} {
+		n, ok := tt.AccessByRole(ui.RoleSlider, slLabel)
+		if !ok {
+			t.Fatalf("expected draggable slider %q in Orchestrator deck", slLabel)
+		}
+		if n.Bounds.W < 240 {
+			t.Fatalf("expected full-width draggable slider %q (>=240px), got bounds=%+v", slLabel, n.Bounds)
+		}
+		if slLabel == "计划 思考等级" {
+			plannerSlider = n
+		} else {
+			executorSlider = n
+		}
+	}
+	if executorSlider.Bounds.Y <= plannerSlider.Bounds.Y {
+		t.Fatalf("expected Executor slider below Planner slider: planner=%+v executor=%+v", plannerSlider.Bounds, executorSlider.Bounds)
+	}
+
+	// Verify actual pointer dragging on the Planner Flow Capsule slider updates PlannerEffort (from high -> low).
+	startX := plannerSlider.Bounds.X + plannerSlider.Bounds.W*0.75
+	endX := plannerSlider.Bounds.X + 10
+	midY := plannerSlider.Bounds.Y + plannerSlider.Bounds.H*0.55
+	tt.Press(startX, midY)
+	tt.Frame()
+	tt.Move(endX, midY)
+	tt.Frame()
+	tt.Release(endX, midY)
+	tt.Frame()
+	if s.snapshot.Threads[0].Orchestrator == nil || s.snapshot.Threads[0].Orchestrator.PlannerEffort != domain.EffortLow {
+		t.Fatalf("expected dragging Planner slider to set PlannerEffort=low, got %+v", s.snapshot.Threads[0].Orchestrator)
+	}
+
+	clickBtn := func(label string) {
+		t.Helper()
+		b, ok := tt.AccessByRole(ui.RoleButton, label)
+		if !ok {
+			t.Fatalf("missing button %q, texts=%v", label, tt.Texts())
+		}
+		tt.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+		tt.Frame()
+	}
+
+	// Cycle Planner to Gemini 4 Carbon and change Executor to Claude Sonnet 5.5 + Medium effort.
+	clickBtn("计划 next")
+	clickBtn("执行 next")
+	clickBtn("执行 中")
+
+	orch := s.snapshot.Threads[0].Orchestrator
+	if orch == nil || orch.PlannerModel != "gemini-4-carbon" || orch.ExecutorModel != "claude-sonnet-5-5" || orch.ExecutorEffort != domain.EffortMedium {
+		t.Fatalf("unexpected updated thread orchestrator config: %+v", orch)
+	}
+	if !tt.HasText("Carbon / Sonnet 5.5") {
+		t.Fatalf("expected collapsed capsule updated to 'Carbon / Sonnet 5.5', texts=%v", tt.Texts())
+	}
+
+	// Settings -> Agents -> AGY with default model = Orchestrator shows Planner & Executor rows + draggable sliders.
+	s.modelPopOpen = false
+	cfg := s.settingsDraft.ConfigFor("agy")
+	cfg.Model = "gemini-pro-orchestrator-neon"
+	s.runtimeSettings.Runtimes["agy"] = cfg
+	s.settingsDraft.Runtimes["agy"] = cfg
+	s.openSettings(1, "agy")
+	tt.Frame()
+	if snapDir := os.Getenv("NEBULA_SNAP_DIR"); snapDir != "" {
+		saveSnapshot(t, snapDir, "orchestrator-settings-light", tt)
+	}
+	for _, want := range []string{"计划模型", "执行模型"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected AGY settings orchestrator row %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, slLabel := range []string{"计划模型 思考等级", "执行模型 思考等级"} {
+		if _, ok := tt.AccessByRole(ui.RoleSlider, slLabel); !ok {
+			t.Fatalf("expected draggable slider %q in AGY Settings orchestrator rows", slLabel)
+		}
+	}
+	cfg.Orchestrator = &domain.OrchestratorConfig{PlannerModel: "gemini-4-carbon", PlannerEffort: domain.EffortLow}
+	s.settingsDraft.Runtimes["agy"] = cfg
+	if !s.settingsDirty() {
+		t.Fatal("editing only an AGY role must enable settings save")
+	}
+	s.saveRuntimeSettings()
+	saved := s.runtimeSettings.ConfigFor("agy").Orchestrator
+	if saved == nil || *saved != *cfg.Orchestrator || s.settingsDirty() {
+		t.Fatalf("role-only edit did not persist: %+v", saved)
+	}
+}

@@ -178,22 +178,29 @@ func renderHighlightedLabel(c *ui.Context, p palette, text, query string, fontSi
 //   - Collapsed capsule (H=26, R=13): 18px agent tile · model name · 24×7 mini Flow Capsule · effort · ▾
 //     with Smooth 300ms color transition on agent switch.
 //   - Opaque 330 × 456 popover attached upward 6px, right-aligned to capsule right edge:
-//       * Zone 1 (H=42): Search bar ("搜索 agent 或模型" + Ctrl M badge + full keyboard nav)
-//       * Zone 2 (H=308, Grow(1)):
-//           - Left 48px narrow rail (All 2×2 grid, Favorites ★, scrollable agents with 18px fades,
-//             animated Snappy 240ms left bar, hover tooltips, bottom fixed dashed ＋)
-//           - Right 281px model list (scrollable with 14px fades, Smooth 200ms + 14px slide on switch,
-//             group header + ⋯ menu, selected gradient row + 2px left bar, uninstalled install card,
-//             Task ReadOnly amber lock bar, unified agent + model search with highlighted matches)
-//       * Zone 3 (H=106): Fixed bottom thinking deck always bound to the COMMITTED model
-//         (Smooth 240ms crossfade on model commit, Flow Capsule slider or full-width "默认" pill)
+//   - Zone 1 (H=42): Search bar ("搜索 agent 或模型" + Ctrl M badge + full keyboard nav)
+//   - Zone 2 (H=308, Grow(1)):
+//   - Left 48px narrow rail (All 2×2 grid, Favorites ★, scrollable agents with 18px fades,
+//     animated Snappy 240ms left bar, hover tooltips, bottom fixed dashed ＋)
+//   - Right 281px model list (scrollable with 14px fades, Smooth 200ms + 14px slide on switch,
+//     group header + ⋯ menu, selected gradient row + 2px left bar, uninstalled install card,
+//     Task ReadOnly amber lock bar, unified agent + model search with highlighted matches)
+//   - Zone 3 (H=106): Fixed bottom thinking deck always bound to the COMMITTED model
+//     (Smooth 240ms crossfade on model commit, Flow Capsule slider or full-width "默认" pill)
 //   - Floating opaque overlays inside the 330×456 panel for ⋯ agent menu and ＋ Manage Agents.
 func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPickerOpts) {
 	effModelID := s.effectiveModelID(opts.RuntimeID, opts.Model, opts.FallbackModel)
 	shownModel := displayModelName(s, opts.RuntimeID, opts.Model, opts.FallbackModel)
+	isOrch := s.isAGYOrchestrator(opts.RuntimeID, effModelID)
 	levels := s.pickerEffortsForModel(opts.RuntimeID, effModelID)
 	effActive := s.resolvedEffort(opts.RuntimeID, effModelID, opts.Effort)
 	defEff := s.defaultEffortForModel(opts.RuntimeID, effModelID)
+	var orchResolved domain.OrchestratorConfig
+	if isOrch {
+		orchResolved = s.resolvedOrchestratorConfig(opts.RuntimeID, effModelID, opts.Orchestrator)
+		levels = s.pickerEffortsForModel(opts.RuntimeID, orchResolved.PlannerModel)
+		effActive = orchResolved.PlannerEffort
+	}
 	isUltra := len(levels) > 0 && effActive == domain.EffortUltra
 	committedSpec := agentColors(opts.RuntimeID, p.Dark)
 
@@ -225,7 +232,15 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 	}
 
 	effDisplay := s.tr("Effort default")
-	if len(levels) > 0 {
+	if isOrch {
+		pTag := s.orchestratorModelShortTag(opts.RuntimeID, orchResolved.PlannerModel)
+		eTag := s.orchestratorModelShortTag(opts.RuntimeID, orchResolved.ExecutorModel)
+		if pTag != "" && eTag != "" {
+			effDisplay = pTag + " / " + eTag
+		} else if pTag != "" {
+			effDisplay = pTag
+		}
+	} else if len(levels) > 0 {
 		effDisplay = s.effortLabel(effActive)
 	}
 	triggerLabel := shownModel + " " + effDisplay
@@ -293,8 +308,11 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		agentTileBadge(c, opts.RuntimeID, p.Dark, 18, popOpen)
 
 		// Model name
-		ui.Text(c, shownModel).FontSize(11.5).FontWeight(600).TextColor(p.Text).
+		modelTxt := ui.Text(c, shownModel).FontSize(11.5).FontWeight(600).TextColor(p.Text).
 			SingleLine().Ellipsis("…").MinWidth(0)
+		if isOrch {
+			modelTxt.Shrink(0)
+		}
 
 		// 24×7 mini Flow Capsule bar (R-22, R-28)
 		ui.Box(c.Key(opts.Key+"-mini-cap")).Size(24, 7).Radius(3.5).Shrink(0).Draw(func(pt *ui.Painter, r ui.Rect) {
@@ -329,14 +347,19 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			}
 		})
 
-		// Effort label (pink when Ultra, "默认" when no-effort)
+		// Effort label (pink when Ultra, "默认" when no-effort; dual-role tag ellipsizes gracefully in narrow widths)
 		effCol := p.Text
 		effW := 500
 		if isUltra {
 			effCol = p.Accent2
 			effW = 650
 		}
-		ui.Text(c, effDisplay).FontSize(11.5).FontWeight(effW).TextColor(effCol).SingleLine().Shrink(0)
+		effTxt := ui.Text(c, effDisplay).FontSize(11.5).FontWeight(effW).TextColor(effCol).SingleLine()
+		if isOrch {
+			effTxt.Ellipsis("…").MinWidth(0)
+		} else {
+			effTxt.Shrink(0)
+		}
 
 		chev := ui.Icon(c, lucide.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
 		if chevRot != 0 {
@@ -380,17 +403,21 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 		const (
 			panelW       float32 = 330
-			panelH       float32 = 456
 			searchH      float32 = 42
-			middleH      float32 = 308
-			deckH        float32 = 106
 			railW        float32 = 48
 			railTopH     float32 = 74
 			railBotH     float32 = 34
-			railScrollH  float32 = middleH - railTopH - railBotH // 200 (matches ~198 + 2px borders)
-			listW        float32 = panelW - railW - 1            // 281
+			listW        float32 = panelW - railW - 1 // 281
 			modelTabFreq         = "frequent"
 		)
+		middleH := float32(308)
+		deckH := float32(106)
+		if isOrch {
+			middleH = 278
+			deckH = 172
+		}
+		railScrollH := middleH - railTopH - railBotH
+		panelH := searchH + middleH + deckH
 
 		// Enforce task session read-only view onto the locked runtime.
 		if opts.ReadOnly || !opts.AllowSwitchRT {
@@ -811,7 +838,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					if s.modelRailItemRects == nil {
 						s.modelRailItemRects = make(map[string]ui.Rect, len(visibleRTs)+2)
 					}
-					railCol := ui.Column(c.Key(opts.Key+"-rail")).Width(railW).Height(middleH).Shrink(0).
+					railCol := ui.Column(c.Key(opts.Key + "-rail")).Width(railW).Height(middleH).Shrink(0).
 						Background(railBg)
 					railCol.Draw(func(pt *ui.Painter, r ui.Rect) {
 						pt.Fill(ui.Rect{X: r.X + r.W - 1, Y: r.Y, W: 1, H: r.H}, divColor, 0)
@@ -937,7 +964,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						// Scrollable agent rail with top/bottom 18px fades (R-18, R-49)
 						railScrollWrap := ui.Box(c).FillWidth().Grow(1).Height(railScrollH).Clip()
 						railScrollWrap.Children(func() {
-							ui.Scroll(c.Key(opts.Key+"-rail-scroll")).TrackScroll(&s.modelRailScroll).
+							ui.Scroll(c.Key(opts.Key + "-rail-scroll")).TrackScroll(&s.modelRailScroll).
 								FillWidth().Height(railScrollH).Children(func() {
 								ui.Column(c).FillWidth().Padding(6, 6, 8, 6).Gap(4).AlignItems(ui.Center).Children(func() {
 									renderAgentBtn := func(rt string) {
@@ -1097,7 +1124,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 
 					// ── Right 281px Model List (R-15, R-25, R-26, R-29, R-34, R-47, R-49) ──
-					listClip := ui.Box(c.Key(opts.Key+"-list-clip")).Width(listW).Grow(1).Height(middleH).Clip()
+					listClip := ui.Box(c.Key(opts.Key + "-list-clip")).Width(listW).Grow(1).Height(middleH).Clip()
 					listSlide := listClip.AnimateTo("list-switch", float32(s.modelTabSwitchGen), ui.Animation{
 						Duration: 200 * time.Millisecond,
 					})
@@ -1105,7 +1132,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					absListDelta := absF32(listDelta)
 
 					listClip.Children(func() {
-						listScroll := ui.Scroll(c.Key(opts.Key+"-models-scroll")).TrackScroll(&s.modelListScroll).
+						listScroll := ui.Scroll(c.Key(opts.Key + "-models-scroll")).TrackScroll(&s.modelListScroll).
 							FillWidth().Height(middleH)
 						if !reduceMotion && absListDelta > 0.01 {
 							// Smooth 200ms crossfade + 14px horizontal slide (Section 3.7, R-47).
@@ -1158,7 +1185,12 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							}
 							mEfforts := s.pickerEffortsForModel(rt, m.ID)
 							effCountText := s.tr("No thinking")
-							if len(mEfforts) > 0 {
+							if s.isAGYOrchestrator(rt, m.ID) {
+								effCountText = s.tr("Dual-model")
+								if desc == "" {
+									desc = s.tr("Planner · Executor")
+								}
+							} else if len(mEfforts) > 0 {
 								effCountText = fmt.Sprintf(s.tr("%d levels"), len(mEfforts))
 							}
 
@@ -1222,7 +1254,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 											stTip = s.tr("Remove from favorites")
 										}
 										stBtn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-star-%s-%s-%s", opts.Key, keyPrefix, rt, m.ID))).
-											Label(stTip + ": " + m.Name).Size(18, 18).Radius(5).Center().Cursor(ui.CursorPointer)
+											Label(stTip+": "+m.Name).Size(18, 18).Radius(5).Center().Cursor(ui.CursorPointer)
 										if stBtn.Hovered() {
 											stBtn.Background(p.SurfaceHover)
 										}
@@ -1537,6 +1569,10 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						inner.Opacity(clampF32(1.0-deckDelta*0.65, 0.35, 1.0))
 					}
 					inner.Children(func() {
+						if isOrch {
+							s.orchestratorStudioDeck(c, p, opts.Key+"-orch", opts.RuntimeID, effModelID, opts.Orchestrator, opts.ReadOnly, opts.Disabled, opts.OnSelectOrchestrator)
+							return
+						}
 						// Row 1 (H=18): "思考等级" · 14px agent tile · committed model name · Spacer · [🔒 只读] · effort name
 						ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 							ui.Text(c, s.tr("Thinking level")).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
@@ -1655,7 +1691,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						})
 
 						// Agent rows
-						ui.Scroll(c.Key(opts.Key+"-mng-scroll")).FillWidth().MaxHeight(264).Children(func() {
+						ui.Scroll(c.Key(opts.Key + "-mng-scroll")).FillWidth().MaxHeight(264).Children(func() {
 							ui.Column(c).FillWidth().Padding(4, 0).Gap(2).Children(func() {
 								for i, rtID := range allOrdered {
 									rt := rtID

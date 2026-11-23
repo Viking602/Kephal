@@ -112,6 +112,7 @@ type Thread struct {
 	Effort                                           EffortLevel            `json:"Effort,omitempty"`
 	ModelEfforts                                     map[string]EffortLevel `json:"ModelEfforts,omitempty"`
 	ServiceTier                                      ServiceTier            `json:"ServiceTier,omitempty"`
+	Orchestrator                                     *OrchestratorConfig    `json:"Orchestrator,omitempty"`
 	RuntimeSessions                                  map[string]string      `json:"RuntimeSessions,omitempty"`
 	RuntimeSessionSeqs                               map[string]int64       `json:"RuntimeSessionSeqs,omitempty"`
 	PendingHandoffFrom                               string                 `json:"PendingHandoffFrom,omitempty"`
@@ -185,8 +186,8 @@ type Run struct {
 	State                                                                 State
 	Epoch                                                                 int64
 	CreatedAt                                                             time.Time
-	StartedAt                                                             time.Time    `json:"StartedAt,omitempty"`
-	FinishedAt                                                            time.Time    `json:"FinishedAt,omitempty"`
+	StartedAt                                                             time.Time `json:"StartedAt,omitempty"`
+	FinishedAt                                                            time.Time `json:"FinishedAt,omitempty"`
 	TaskID                                                                string
 	Attachments                                                           []Attachment      `json:"Attachments,omitempty"`
 	Skills                                                                []SkillInvocation `json:"Skills,omitempty"`

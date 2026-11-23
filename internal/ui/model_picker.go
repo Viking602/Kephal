@@ -386,7 +386,7 @@ func (s *desktop) modelSelectorPill(
 				}
 			})
 
-			ui.Scroll(c.Key(key+"-scroll")).MaxHeight(260).FillWidth().Children(func() {
+			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(260).FillWidth().Children(func() {
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
 					for _, m := range models {
 						info := m
@@ -616,6 +616,12 @@ var flowCapsuleStars = [7]struct {
 //     respecting Preferences().ReduceMotion (R-48); strictly 0 FPS when resting on non-Ultra levels!
 //   - When len(levels) == 0 (no-effort model), renders a full-width non-draggable "默认" capsule
 //     with dimmed (~10%) static sheen and zero star particles (R-22).
+type flowCapsuleOpts struct {
+	Compact     bool
+	SliderLabel string
+	StepPrefix  string
+}
+
 func (s *desktop) flowCapsuleSlider(
 	c *ui.Context,
 	p palette,
@@ -628,13 +634,33 @@ func (s *desktop) flowCapsuleSlider(
 	disabled bool,
 	onChange func(domain.EffortLevel),
 ) {
+	s.flowCapsuleSliderWithOpts(c, p, key, runtimeID, levels, current, defaultEffort, readOnly, disabled, flowCapsuleOpts{}, onChange)
+}
+
+func (s *desktop) flowCapsuleSliderWithOpts(
+	c *ui.Context,
+	p palette,
+	key string,
+	runtimeID string,
+	levels []domain.EffortLevel,
+	current domain.EffortLevel,
+	defaultEffort domain.EffortLevel,
+	readOnly bool,
+	disabled bool,
+	opts flowCapsuleOpts,
+	onChange func(domain.EffortLevel),
+) {
 	spec := agentColors(runtimeID, p.Dark)
 	locked := readOnly || disabled
 
 	// No-effort model -> full-width non-draggable "默认" capsule (R-22).
 	if len(levels) == 0 {
-		ui.Column(c.Key(key+"-none")).FillWidth().Height(66).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-			pill := ui.Box(c.Key(key+"-default-pill")).FillWidth().Height(18).Radius(9).Center()
+		noneH := float32(66)
+		if opts.Compact {
+			noneH = 34
+		}
+		ui.Column(c.Key(key + "-none")).FillWidth().Height(noneH).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+			pill := ui.Box(c.Key(key + "-default-pill")).FillWidth().Height(18).Radius(9).Center()
 			pill.Draw(func(pt *ui.Painter, r ui.Rect) {
 				pt.FillGradient(r, ui.LinearGradient{
 					Angle: 90,
@@ -682,14 +708,28 @@ func (s *desktop) flowCapsuleSlider(
 		st.rawVal = maxIdx
 	}
 
-	const (
+	var (
 		sliderH   float32 = 44 // top 22px headroom (drag bubble + default dot) + 18px track + 4px bottom
 		trackTop  float32 = 22
 		trackH    float32 = 18
 		trackRad  float32 = 9
 		thumbBase float32 = 14
 		padX      float32 = 9
+		labelRowH float32 = 20
 	)
+	if opts.Compact {
+		sliderH = 26
+		trackTop = 7
+		trackH = 15
+		trackRad = 7.5
+		thumbBase = 12
+		padX = 8
+		labelRowH = 18
+	}
+	sliderLabel := strings.TrimSpace(opts.SliderLabel)
+	if sliderLabel == "" {
+		sliderLabel = s.tr("Thinking level")
+	}
 
 	defIdx := -1
 	if defaultEffort != domain.EffortDefault {
@@ -701,11 +741,11 @@ func (s *desktop) flowCapsuleSlider(
 		}
 	}
 
-	ui.Column(c.Key(key+"-wrap")).FillWidth().Gap(0).Children(func() {
+	ui.Column(c.Key(key + "-wrap")).FillWidth().Gap(0).Children(func() {
 		// Integer-step SliderBase (R-46)
 		sl := ui.SliderBase(c.Key(key), &st.rawVal, 0, maxIdx).Step(1).
 			FillWidth().Height(sliderH).PaddingX(padX).
-			Disabled(locked).Label(s.tr("Thinking level")).FocusRing(false)
+			Disabled(locked).Label(sliderLabel).FocusRing(false)
 		if locked {
 			sl.Cursor(ui.CursorNotAllowed)
 		} else {
@@ -778,17 +818,22 @@ func (s *desktop) flowCapsuleSlider(
 			span := max(float32(1), maxX-minX)
 			cx := clampF32(minX+span*animFrac, minX, maxX)
 
-			// 1. Default effort indicator dot (4px above track)
+			// 1. Default effort indicator dot above track
 			if defIdx >= 0 && len(levels) > 1 {
 				df := float32(defIdx) / float32(len(levels)-1)
 				dx := minX + span*df
 				dy := trackR.Y - 6
+				dotR := float32(2)
+				if opts.Compact {
+					dy = trackR.Y - 4.5
+					dotR = 1.75
+				}
 				dotCol := accAnim
 				if locked {
 					dotCol = dotCol.Alpha(0.5)
 				}
-				pt.Shadow(ui.Rect{X: dx - 2, Y: dy - 2, W: 4, H: 4}, 2, 0, 0, 4, 0, dotCol.Alpha(0.7))
-				pt.Fill(ui.Rect{X: dx - 2, Y: dy - 2, W: 4, H: 4}, dotCol, 2)
+				pt.Shadow(ui.Rect{X: dx - dotR, Y: dy - dotR, W: dotR * 2, H: dotR * 2}, dotR, 0, 0, 4, 0, dotCol.Alpha(0.7))
+				pt.Fill(ui.Rect{X: dx - dotR, Y: dy - dotR, W: dotR * 2, H: dotR * 2}, dotCol, dotR)
 			}
 
 			// 2. Unfilled capsule track (Section 3.3 exact dark/light values)
@@ -947,11 +992,16 @@ func (s *desktop) flowCapsuleSlider(
 		})
 
 		// 7. Clickable effort labels aligned cleanly beneath the track
-		ui.Row(c).FillWidth().Height(20).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+		ui.Row(c).FillWidth().Height(labelRowH).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 			for _, lvl := range levels {
 				step := lvl
 				isCur := step == activeLevel
-				stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(s.effortLabel(step)).
+				stepLbl := s.effortLabel(step)
+				accessLbl := stepLbl
+				if opts.StepPrefix != "" {
+					accessLbl = opts.StepPrefix + " " + stepLbl
+				}
+				stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(accessLbl).
 					Height(18).Padding(0, 3).Radius(4).Center().Disabled(locked).Transition(p.Transition)
 				if !locked {
 					stepBtn.Cursor(ui.CursorPointer)
@@ -972,7 +1022,7 @@ func (s *desktop) flowCapsuleSlider(
 					fg = p.Text
 				}
 				stepBtn.Children(func() {
-					ui.Text(c, s.effortLabel(step)).FontSize(10).FontWeight(fw).TextColor(fg).SingleLine()
+					ui.Text(c, stepLbl).FontSize(10).FontWeight(fw).TextColor(fg).SingleLine()
 				}).OnClick(func() {
 					if !locked && onChange != nil && step != activeLevel {
 						onChange(step)
@@ -1433,7 +1483,7 @@ func (s *desktop) tactileEffortSliderStyled(
 	openaiSVG, claudeSVG, geminiSVG, agySVG := sliderVendorSVGs()
 
 	sl.Children(func() {
-		ui.Box(c.Key(key+"-intel-fx")).Absolute().Fill().PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
+		ui.Box(c.Key(key + "-intel-fx")).Absolute().Fill().PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
 			cy, trackRad, _, _, _, cx, trackR, fillR, ok := geometry(r)
 			if !ok {
 				return
@@ -1884,7 +1934,7 @@ func (s *desktop) unifiedModelSelectorPill(
 				})
 			})
 
-			ui.Scroll(c.Key(key+"-scroll")).MaxHeight(300).FillWidth().Children(func() {
+			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(300).FillWidth().Children(func() {
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
 					for gi, desc := range domain.RegisteredRuntimes() {
 						rt := desc.ID
@@ -2238,25 +2288,27 @@ func (s *desktop) speedTierPill(
 }
 
 type composerPickerOpts struct {
-	Key            string
-	AllowSwitchRT  bool
-	ReadOnly       bool
-	Disabled       bool
-	DisabledReason string
-	RuntimeID      string
-	Model          string
-	FallbackModel  string
-	Effort         domain.EffortLevel
-	ModelEfforts   map[string]domain.EffortLevel
-	SpeedTier      domain.ServiceTier
-	PermissionMode domain.PermissionMode
-	QuickOpen      *bool
-	FullOpen       *bool
-	StartFull      bool
-	OnSelectModel  func(rt, model string)
-	OnSelectEffort func(domain.EffortLevel)
-	OnSelectSpeed  func(domain.ServiceTier)
-	OnSelectMode   func(domain.PermissionMode)
+	Key                  string
+	AllowSwitchRT        bool
+	ReadOnly             bool
+	Disabled             bool
+	DisabledReason       string
+	RuntimeID            string
+	Model                string
+	FallbackModel        string
+	Effort               domain.EffortLevel
+	ModelEfforts         map[string]domain.EffortLevel
+	SpeedTier            domain.ServiceTier
+	Orchestrator         *domain.OrchestratorConfig
+	PermissionMode       domain.PermissionMode
+	QuickOpen            *bool
+	FullOpen             *bool
+	StartFull            bool
+	OnSelectModel        func(rt, model string)
+	OnSelectEffort       func(domain.EffortLevel)
+	OnSelectSpeed        func(domain.ServiceTier)
+	OnSelectOrchestrator func(*domain.OrchestratorConfig)
+	OnSelectMode         func(domain.PermissionMode)
 }
 
 func shortModelDisplay(name string) string {

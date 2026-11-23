@@ -277,11 +277,11 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 
 	statusCtx, cancelStatus := context.WithTimeout(ctx, 10*time.Second)
 	var (
-		accRaw     json.RawMessage
-		accErr     error
-		rlRaw      json.RawMessage
-		rlErr      error
-		statusWg   sync.WaitGroup
+		accRaw   json.RawMessage
+		accErr   error
+		rlRaw    json.RawMessage
+		rlErr    error
+		statusWg sync.WaitGroup
 	)
 	statusWg.Go(func() {
 		accErr = rpc.call(statusCtx, "account/read", map[string]bool{"refreshToken": false}, &accRaw)
@@ -292,24 +292,42 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	statusWg.Wait()
 	cancelStatus()
 
-	if accErr != nil {
-		info.Diagnostic = "The app-server handshake passed. Authentication could not be determined."
-	} else {
-		accInfo, requiresAuth := parseCodexAccount(accRaw)
-		info.Account = accInfo
-		if requiresAuth && (accInfo == nil || !accInfo.LoggedIn) {
-			info.Diagnostic = "The app-server handshake passed. Sign in with the official Codex CLI if required."
-		} else {
-			info.Diagnostic = "The app-server handshake passed."
-		}
+	var (
+		rpcAcc       *agent.AccountInfo
+		requiresAuth bool
+	)
+	if accErr == nil {
+		rpcAcc, requiresAuth = parseCodexAccount(accRaw)
 	}
+	var (
+		planType     string
+		hasLiveQuota bool
+	)
 	if rlErr == nil && len(rlRaw) > 0 {
-		quota, planType := parseCodexRateLimits(rlRaw)
+		quota, pt := parseCodexRateLimits(rlRaw)
 		info.Quota = quota
-		if planType != "" && info.Account != nil && info.Account.Plan == "" {
-			info.Account.Plan = formatCodexPlan(planType)
-		}
-	} else if rlErr != nil && (info.Account == nil || (info.Account.LoggedIn && info.Account.AuthMethod == "chatgpt")) {
+		planType = pt
+		hasLiveQuota = quota != nil && (len(quota.Buckets) > 0 || quota.Credits != "" || quota.Unlimited)
+	}
+
+	var localAcc *agent.AccountInfo
+	if rpcAcc == nil || (rpcAcc.LoggedIn && (rpcAcc.Email == "" || rpcAcc.Plan == "")) {
+		localAcc = codexReadLocalAccountFn(env)
+	}
+	info.Account = mergeCodexAccount(rpcAcc, localAcc, planType, hasLiveQuota)
+
+	switch {
+	case info.Account != nil && info.Account.LoggedIn:
+		info.Diagnostic = "The app-server handshake passed."
+	case accErr != nil:
+		info.Diagnostic = "The app-server handshake passed. Authentication could not be determined."
+	case requiresAuth && (info.Account == nil || !info.Account.LoggedIn):
+		info.Diagnostic = "The app-server handshake passed. Sign in with the official Codex CLI if required."
+	default:
+		info.Diagnostic = "The app-server handshake passed."
+	}
+
+	if rlErr != nil && (info.Account == nil || (info.Account.LoggedIn && info.Account.AuthMethod == "chatgpt")) {
 		note := "Quota refresh failed"
 		if errors.Is(rlErr, context.DeadlineExceeded) {
 			note = "Quota request timed out"
@@ -765,8 +783,8 @@ func readConfigDefaults(ctx context.Context, r *rpc) (ConfigDefaults, bool) {
 		return ConfigDefaults{}, false
 	}
 	return ConfigDefaults{
-		Model:       strings.TrimSpace(resp.Config.Model),
-		Effort:      domain.NormalizeEffortLevel(domain.EffortLevel(resp.Config.ModelReasoningEffort)),
+		Model:         strings.TrimSpace(resp.Config.Model),
+		Effort:        domain.NormalizeEffortLevel(domain.EffortLevel(resp.Config.ModelReasoningEffort)),
 		ServiceTier:   domain.NormalizeServiceTier(domain.ServiceTier(resp.Config.ServiceTier)),
 		ContextWindow: resp.Config.ContextWindow,
 	}, true

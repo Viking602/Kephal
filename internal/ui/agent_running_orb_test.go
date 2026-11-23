@@ -240,9 +240,20 @@ func TestSubagentPanelOverflowFilteringAndCompactDrawer(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	// 1. Timeline overflow: 8 subagents should show "展开其余 4 个子智能体" button.
+	// 0. Content-first default: 8 live subagents stay folded inside work-hdr/run-ov until expanded,
+	// with a quiet clickable "8 个子智能体" chip on the work bar.
+	if !tt.HasText("8 个子智能体") {
+		t.Fatalf("expected compact '8 个子智能体' chip on collapsed live work bar, texts=%v", tt.Texts())
+	}
+	if tt.HasText("展开其余 4 个子智能体") {
+		t.Fatal("live subagents should stay folded by default so main conversation stays content-first")
+	}
+
+	// 1. Expand live work bar -> timeline overflow: 8 subagents show "展开其余 4 个子智能体" button.
+	s.sessions[thID].expanded["work-hdr/run-ov"] = true
+	tt.Frame()
 	if err := tt.Click("展开其余 4 个子智能体"); err != nil {
-		t.Fatalf("expected 6+ timeline overflow button, got err: %v", err)
+		t.Fatalf("expected 6+ timeline overflow button after expanding work-hdr, got err: %v", err)
 	}
 	tt.Frame()
 	if !s.sessions[thID].expanded["sub-more-sub-1"] {

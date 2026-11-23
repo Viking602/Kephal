@@ -318,8 +318,12 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 		}
 	}
 
-	card := ui.Column(c.Key(row.key)).FillWidth().Margin(4, 0, 2, 0).Padding(8, 0, 2, 0).Gap(4).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle)
+	cardBg := p.Surface.Alpha(0.42)
+	if !p.Dark {
+		cardBg = p.PanelOpaque.Alpha(0.54)
+	}
+	card := ui.Column(c.Key(row.key)).FillWidth().Margin(2, 0, 2, 0).Padding(7, 10, 7, 10).Gap(4).
+		Radius(10).Background(cardBg).Border(1, p.BorderSubtle)
 
 	card.Children(func() {
 		// Header row: "17 个已更改的文件  +425  -241              ↕  [diff] 打开差异"
@@ -378,9 +382,8 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 			})
 		})
 
-		// Flat borderless collapsible folder/file tree along left rail (no nested card)
-		ui.Column(c.Key(row.key+"/tree")).FillWidth().Margin(0, 0, 0, 4).Padding(2, 0, 2, 10).Gap(1).
-			BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+		// Clean collapsible folder/file tree without vertical left rail line
+		ui.Column(c.Key(row.key+"/tree")).FillWidth().Padding(2, 0, 0, 0).Gap(1).Children(func() {
 			var renderNodes func(nodes []*changeTreeNode, depth int)
 			renderNodes = func(nodes []*changeTreeNode, depth int) {
 				for _, node := range nodes {
@@ -388,9 +391,9 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 					if n.IsDir {
 						dirKey := row.key + "/dir/" + n.Key
 						open := v.expanded[dirKey]
-						leftPad := float32(8 + depth*16)
+						leftPad := float32(6 + depth*16)
 						dirBtn := ui.ButtonBase(c.Key(dirKey)).Label(n.Name).Expanded(open).
-							FillWidth().Height(30).Padding(0, 10, 0, leftPad).Gap(7).Radius(6).
+							FillWidth().Height(30).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
 							Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 						if dirBtn.Hovered() {
 							dirBtn.Background(p.SurfaceHover)
@@ -417,12 +420,12 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 					}
 
 					fileKey := row.key + "/file/" + n.Key
-					leftPad := float32(8 + depth*16 + 19)
+					leftPad := float32(6 + depth*16 + 19)
 					if !hasDirs && depth == 0 {
-						leftPad = 10
+						leftPad = 8
 					}
 					fileBtn := ui.ButtonBase(c.Key(fileKey)).Label(n.Key).
-						FillWidth().Height(28).Padding(0, 10, 0, leftPad).Gap(7).Radius(6).
+						FillWidth().Height(28).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
 						Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if fileBtn.Hovered() {
 						fileBtn.Background(p.SurfaceHover)
@@ -455,7 +458,7 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 				if s.isZH() {
 					moreText = fmt.Sprintf("…另有 %d 个文件", tc.TruncatedCount)
 				}
-				ui.Row(c).FillWidth().Padding(4, 10, 2, 10).Children(func() {
+				ui.Row(c).FillWidth().Padding(4, 8, 2, 8).Children(func() {
 					ui.Text(c, moreText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 				})
 			}

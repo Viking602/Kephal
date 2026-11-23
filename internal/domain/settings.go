@@ -208,16 +208,129 @@ type ServiceTierOption struct {
 
 // ModelInfo describes a live model advertised by a locally installed agent CLI.
 type ModelInfo struct {
-	ID                 string              `json:"id"`
-	Name               string              `json:"name"`
-	ResolvedID         string              `json:"resolved_id,omitempty"`
-	Description        string              `json:"description,omitempty"`
-	IsDefault          bool                `json:"is_default,omitempty"`
-	Efforts            []EffortLevel       `json:"efforts,omitempty"`
-	DefaultEffort      EffortLevel         `json:"default_effort,omitempty"`
-	ServiceTiers       []ServiceTierOption `json:"service_tiers,omitempty"`
-	DefaultServiceTier ServiceTier         `json:"default_service_tier,omitempty"`
-	ContextWindow      *ContextWindowInfo  `json:"context_window,omitempty"`
+	ID                 string                   `json:"id"`
+	Name               string                   `json:"name"`
+	ResolvedID         string                   `json:"resolved_id,omitempty"`
+	Aliases            []string                 `json:"aliases,omitempty"`
+	Description        string                   `json:"description,omitempty"`
+	IsDefault          bool                     `json:"is_default,omitempty"`
+	Efforts            []EffortLevel            `json:"efforts,omitempty"`
+	DefaultEffort      EffortLevel              `json:"default_effort,omitempty"`
+	ServiceTiers       []ServiceTierOption      `json:"service_tiers,omitempty"`
+	DefaultServiceTier ServiceTier              `json:"default_service_tier,omitempty"`
+	ContextWindow      *ContextWindowInfo       `json:"context_window,omitempty"`
+	Orchestrator       *OrchestratorRoleOptions `json:"orchestrator,omitempty"`
+}
+
+// OrchestratorRoleOptions advertises the eligible Planner and Executor base model IDs
+// and defaults for an Orchestrator entry (such as AGY's Orchestrator mode).
+type OrchestratorRoleOptions struct {
+	Planners        []string `json:"planners,omitempty"`
+	Executors       []string `json:"executors,omitempty"`
+	DefaultPlanner  string   `json:"default_planner,omitempty"`
+	DefaultExecutor string   `json:"default_executor,omitempty"`
+}
+
+// OrchestratorConfig selects per-role models and thinking efforts for AGY's Orchestrator mode
+// (serialized to `agy --settings '{"orchestrator":{"planner":"...","executor":"..."}}'`).
+type OrchestratorConfig struct {
+	PlannerModel   string      `json:"planner_model,omitempty"`
+	PlannerEffort  EffortLevel `json:"planner_effort,omitempty"`
+	ExecutorModel  string      `json:"executor_model,omitempty"`
+	ExecutorEffort EffortLevel `json:"executor_effort,omitempty"`
+}
+
+// IsOrchestratorModel reports whether modelID identifies an Orchestrator multi-role model.
+func IsOrchestratorModel(modelID string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(modelID)), "orchestrator")
+}
+
+// NormalizeOrchestratorConfig trims model IDs and canonicalizes efforts.
+// Returns nil when all fields are empty.
+func NormalizeOrchestratorConfig(cfg *OrchestratorConfig) *OrchestratorConfig {
+	if cfg == nil {
+		return nil
+	}
+	clean := OrchestratorConfig{
+		PlannerModel:   strings.TrimSpace(cfg.PlannerModel),
+		PlannerEffort:  NormalizeEffortLevel(cfg.PlannerEffort),
+		ExecutorModel:  strings.TrimSpace(cfg.ExecutorModel),
+		ExecutorEffort: NormalizeEffortLevel(cfg.ExecutorEffort),
+	}
+	if clean.PlannerModel == "" && clean.PlannerEffort == EffortDefault &&
+		clean.ExecutorModel == "" && clean.ExecutorEffort == EffortDefault {
+		return nil
+	}
+	return &clean
+}
+
+// EffectiveOrchestratorConfig merges a session override on top of runtime defaults.
+func EffectiveOrchestratorConfig(threadCfg, runtimeCfg *OrchestratorConfig) *OrchestratorConfig {
+	t := NormalizeOrchestratorConfig(threadCfg)
+	r := NormalizeOrchestratorConfig(runtimeCfg)
+	if t == nil && r == nil {
+		return nil
+	}
+	var out OrchestratorConfig
+	if r != nil {
+		out = *r
+	}
+	if t != nil {
+		if t.PlannerModel != "" {
+			out.PlannerModel = t.PlannerModel
+		}
+		if t.PlannerEffort != EffortDefault {
+			out.PlannerEffort = t.PlannerEffort
+		}
+		if t.ExecutorModel != "" {
+			out.ExecutorModel = t.ExecutorModel
+		}
+		if t.ExecutorEffort != EffortDefault {
+			out.ExecutorEffort = t.ExecutorEffort
+		}
+	}
+	return NormalizeOrchestratorConfig(&out)
+}
+
+var orchestratorEffortSuffixes = []struct {
+	suffix string
+	effort EffortLevel
+}{
+	{"-xhigh", EffortXHigh},
+	{"-medium", EffortMedium},
+	{"-high", EffortHigh},
+	{"-low", EffortLow},
+	{"-max", EffortMax},
+}
+
+// SplitOrchestratorVariantID splits an AGY variant slug such as "gemini-4-neon-high"
+// into its base model ID ("gemini-4-neon") and thinking effort (EffortHigh).
+func SplitOrchestratorVariantID(variant string) (string, EffortLevel) {
+	v := strings.TrimSpace(variant)
+	low := strings.ToLower(v)
+	for _, sfx := range orchestratorEffortSuffixes {
+		if strings.HasSuffix(low, sfx.suffix) && len(v) > len(sfx.suffix) {
+			return strings.TrimSpace(v[:len(v)-len(sfx.suffix)]), sfx.effort
+		}
+	}
+	return v, EffortDefault
+}
+
+// OrchestratorVariantID builds an AGY CLI variant slug (e.g. "gemini-4-neon-high")
+// from a base model ID and effort level.
+func OrchestratorVariantID(baseModel string, effort EffortLevel) string {
+	base, embedded := SplitOrchestratorVariantID(baseModel)
+	if base == "" {
+		return ""
+	}
+	eff := NormalizeEffortLevel(effort)
+	if eff == EffortDefault {
+		eff = embedded
+	}
+	if eff == EffortDefault {
+		return base
+	}
+	return base + "-" + string(eff)
 }
 
 // ContextWindowInfo contains the model's nominal capacity and its reserved headroom.
@@ -322,6 +435,11 @@ func (m ModelInfo) MatchesID(raw string) bool {
 	if m.ResolvedID != "" && strings.EqualFold(m.ResolvedID, q) {
 		return true
 	}
+	for _, alias := range m.Aliases {
+		if strings.EqualFold(strings.TrimSpace(alias), q) {
+			return true
+		}
+	}
 	return m.Name != "" && strings.EqualFold(m.Name, q)
 }
 
@@ -333,13 +451,14 @@ type EnvVar struct {
 
 // RuntimeConfig holds launch configuration for a single agent CLI runtime.
 type RuntimeConfig struct {
-	Executable  string         `json:"executable,omitempty"`
-	Mode        PermissionMode `json:"mode,omitempty"`
-	Model       string         `json:"model,omitempty"`
-	Effort      EffortLevel    `json:"effort,omitempty"`
-	ServiceTier ServiceTier    `json:"service_tier,omitempty"`
-	ExtraArgs   string         `json:"extra_args,omitempty"`
-	Env         []EnvVar       `json:"env,omitempty"`
+	Executable   string              `json:"executable,omitempty"`
+	Mode         PermissionMode      `json:"mode,omitempty"`
+	Model        string              `json:"model,omitempty"`
+	Effort       EffortLevel         `json:"effort,omitempty"`
+	ServiceTier  ServiceTier         `json:"service_tier,omitempty"`
+	Orchestrator *OrchestratorConfig `json:"orchestrator,omitempty"`
+	ExtraArgs    string              `json:"extra_args,omitempty"`
+	Env          []EnvVar            `json:"env,omitempty"`
 }
 
 // RuntimeSettings persists user-configured launch settings across runtimes.
@@ -369,6 +488,7 @@ func (s RuntimeSettings) Clone() RuntimeSettings {
 		c.Mode = NormalizePermissionMode(c.Mode)
 		c.Effort = NormalizeEffortLevel(c.Effort)
 		c.ServiceTier = NormalizeServiceTier(c.ServiceTier)
+		c.Orchestrator = NormalizeOrchestratorConfig(c.Orchestrator)
 		if len(v.Env) > 0 {
 			c.Env = append([]EnvVar(nil), v.Env...)
 		}
@@ -383,6 +503,7 @@ func (s RuntimeSettings) ConfigFor(runtimeID string) RuntimeConfig {
 	cfg.Mode = NormalizePermissionMode(cfg.Mode)
 	cfg.Effort = NormalizeEffortLevel(cfg.Effort)
 	cfg.ServiceTier = NormalizeServiceTier(cfg.ServiceTier)
+	cfg.Orchestrator = NormalizeOrchestratorConfig(cfg.Orchestrator)
 	if len(cfg.Env) > 0 {
 		cfg.Env = append([]EnvVar(nil), cfg.Env...)
 	}

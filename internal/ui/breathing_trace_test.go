@@ -177,16 +177,19 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 
 	rows := s.buildTimelineRows(thID, history)
 
-	var shortFolded, intrHasBar, intrFolded, foundLiveHeader, foundExplore2, foundErrStandalone, foundRepeat2, foundPar2 bool
+	var shortFolded, intrHasBar, intrFolded, intrHasDupWorkHdr, foundLiveHeader, foundExplore2, foundErrStandalone, foundRepeat2, foundPar2 bool
 	for _, r := range rows {
 		if r.runID == "r-short" && r.kind == timelineRowWorkHeader && len(r.folded) > 0 {
 			shortFolded = true
 		}
-		if r.runID == "r-intr" && r.kind == timelineRowWorkHeader && len(r.folded) > 0 {
-			intrFolded = true
+		if r.runID == "r-intr" && r.kind == timelineRowWorkHeader {
+			intrHasDupWorkHdr = true
 		}
 		if r.runID == "r-intr" && r.kind == timelineRowInterruptedBar {
 			intrHasBar = true
+			if len(r.folded) > 0 {
+				intrFolded = true
+			}
 		}
 		if r.runID == "r-live" && r.kind == timelineRowWorkHeader && r.isLive {
 			foundLiveHeader = true
@@ -209,8 +212,8 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 	if !shortFolded {
 		t.Fatal("all completed turns (including short turns) must fold intermediate steps by default")
 	}
-	if !intrFolded || !intrHasBar {
-		t.Fatalf("interrupted turn must fold intermediate steps by default and emit InterruptedBar (folded=%v bar=%v)", intrFolded, intrHasBar)
+	if intrHasDupWorkHdr || !intrFolded || !intrHasBar {
+		t.Fatalf("interrupted turn must emit ONE unified InterruptedBar holding folded steps with no duplicate WorkHeader (dupHdr=%v folded=%v bar=%v)", intrHasDupWorkHdr, intrFolded, intrHasBar)
 	}
 	if !foundLiveHeader || !foundExplore2 || !foundErrStandalone || !foundRepeat2 || !foundPar2 {
 		t.Fatalf("live trace structure mismatch: liveHeader=%v explore2=%v errStandalone=%v repeat2=%v par2=%v",
@@ -419,23 +422,30 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 				Text: `{"nickname":"AuthAuditor","agentPath":"/root/auth_audit","description":"审查 JWT 刷新链路","model":"claude-sonnet-4-6","effort":"high","prompt":"检查 internal/auth 下所有 JWT 校验与过期刷新逻辑，确认是否存在竞态。","_stepCount":5,"_steps":[{"tool":"Glob","target":"internal/auth/**/*.go"},{"tool":"Read","target":"internal/auth/jwt.go"},{"tool":"Grep","target":"RefreshToken"},{"tool":"Read","target":"internal/auth/middleware.go"},{"tool":"Bash","target":"go test ./internal/auth"}]}` + "\n已完成审计：发现 `middleware.go:88` 在并发刷新令牌时未加单飞锁，建议引入 `singleflight.Group` 避免重复签发。"},
 			{Seq: 3, ID: "c/sub2", RunID: runID, Kind: "tool", Title: "Agent", Status: "inProgress",
 				StartedAt: now.Add(-14 * time.Second),
-				Text: `{"nickname":"RouteScanner","agentPath":"/root/route_scan","description":"扫描前端路由权限守卫","model":"gpt-5.4","effort":"medium","executorAgent":"codex","prompt":"遍历前端路由表，核对所有需要鉴权的页面是否正确接入 beforeEach 守卫。","_stepCount":3,"_steps":[{"tool":"Glob","target":"src/router/**"},{"tool":"Read","target":"src/router/guard.ts"},{"tool":"Grep","target":"requiresAuth"}]}`},
+				Text:      `{"nickname":"RouteScanner","agentPath":"/root/route_scan","description":"扫描前端路由权限守卫","model":"gpt-5.4","effort":"medium","executorAgent":"codex","prompt":"遍历前端路由表，核对所有需要鉴权的页面是否正确接入 beforeEach 守卫。","_stepCount":3,"_steps":[{"tool":"Glob","target":"src/router/**"},{"tool":"Read","target":"src/router/guard.ts"},{"tool":"Grep","target":"requiresAuth"}]}`},
 		}
 
 		tt := ui.NewTester(s.view, 1420, 860)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 
-		// Click "查看会话" on the first card to open the 448px right-side SubagentPanel
-		if err := tt.Click("查看会话"); err != nil {
-			t.Fatalf("expected '查看会话' button on V1 SubagentCard, err=%v", err)
+		// Content-first: collapsed work bar exposes the quiet "2 个子智能体" chip without cluttering main prose.
+		if !tt.HasText("2 个子智能体") {
+			t.Fatalf("expected compact '2 个子智能体' chip on live work bar, texts=%v", tt.Texts())
+		}
+
+		// Expand work trace and click the compact AuthAuditor row directly to open the 448px right-side SubagentPanel
+		v.expanded["work-hdr/"+runID] = true
+		tt.Frame()
+		if err := tt.Click("AuthAuditor"); err != nil {
+			t.Fatalf("expected compact 'AuthAuditor' row inside expanded trace, err=%v", err)
 		}
 		tt.Frame()
 		if !s.subagentPanelOpen || s.selectedSubagentID != "c/sub1" {
-			t.Fatalf("expected clicking 查看会话 to open SubagentPanel for c/sub1, open=%v sel=%q", s.subagentPanelOpen, s.selectedSubagentID)
+			t.Fatalf("expected clicking AuthAuditor row to open SubagentPanel for c/sub1, open=%v sel=%q", s.subagentPanelOpen, s.selectedSubagentID)
 		}
-		if !tt.HasText("主会话") || !tt.HasText("正在侧边面板查看") || !tt.HasText("在主会话中定位") {
-			t.Fatalf("expected V1 SubagentPanel chrome & highlight badge, texts=%v", tt.Texts())
+		if !tt.HasText("子智能体") || !tt.HasText("查看中") || !tt.HasText("1/2") {
+			t.Fatalf("expected redesigned SubagentPanel header & highlight badge, texts=%v", tt.Texts())
 		}
 		if dir != "" {
 			saveSnapshot(t, dir, "v3-subagent-panel-light", tt)

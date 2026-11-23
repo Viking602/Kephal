@@ -716,7 +716,7 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 
 				// Smoothly collapsing/expanding vertical rail checklist (no duplicate header row!)
 				panel := sec.Panel(func() {
-					ui.Scroll(c.Key("plan-track-scroll-"+t.ID)).MaxHeight(228).FillWidth().Children(func() {
+					ui.Scroll(c.Key("plan-track-scroll-" + t.ID)).MaxHeight(228).FillWidth().Children(func() {
 						ui.Column(c).FillWidth().Padding(8, 12, 10, 12).Gap(0).Children(func() {
 							for idx, step := range ps.Plan.Steps {
 								st := strings.ToLower(strings.TrimSpace(step.Status))
@@ -819,7 +819,7 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 						ui.Icon(c, lucide.ChevronUp()).FontSize(13).TextColor(p.IconMuted).Shrink(0).Rotate(180 * prog)
 					})
 					// Razor-thin animated progress ribbon integrated into bottom edge (SendGrad in Nebula)
-					ribbon := ui.Box(c.Key("plan-ribbon-"+t.ID)).FillWidth().Height(2.5)
+					ribbon := ui.Box(c.Key("plan-ribbon-" + t.ID)).FillWidth().Height(2.5)
 					shownPct := ribbon.AnimateTo("ribbon-pct", pct, hudRibbonAnim)
 					ribbon.Draw(func(pt *ui.Painter, r ui.Rect) {
 						pt.Fill(r, p.BorderSubtle.Alpha(0.75), 0)
@@ -1270,7 +1270,7 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 					if p.Dark {
 						barTrack = p.BorderStrong.Alpha(0.55)
 					}
-					barBox := ui.Box(c.Key("ctx-pop-bar-"+t.ID)).FillWidth().Height(6.5)
+					barBox := ui.Box(c.Key("ctx-pop-bar-" + t.ID)).FillWidth().Height(6.5)
 					animPct := barBox.AnimateTo("ctx-bar", float32(st.ContextPercent), hudBarAnim)
 					barBox.Draw(func(pt *ui.Painter, r ui.Rect) {
 						rad := r.H / 2
@@ -1617,7 +1617,7 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 						writePct := float32(float64(st.CacheWriteTokens) * 100 / sum)
 						inPct := float32(float64(st.InputTokens) * 100 / sum)
 						ui.Column(c).FillWidth().Gap(6).Children(func() {
-							distBar := ui.Box(c.Key("stats-dist-"+t.ID)).FillWidth().Height(6.5)
+							distBar := ui.Box(c.Key("stats-dist-" + t.ID)).FillWidth().Height(6.5)
 							animRead := distBar.AnimateTo("cr-pct", readPct, hudBarAnim)
 							animWrite := distBar.AnimateTo("cw-pct", writePct, hudBarAnim)
 							animIn := distBar.AnimateTo("in-pct", inPct, hudBarAnim)
@@ -1674,7 +1674,7 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 					inPct := float32(float64(st.InputTokens) * 100 / sum)
 					outPct := 100 - inPct
 					ui.Column(c).FillWidth().Gap(5).Children(func() {
-						distBar := ui.Box(c.Key("stats-dist-"+t.ID)).FillWidth().Height(6)
+						distBar := ui.Box(c.Key("stats-dist-" + t.ID)).FillWidth().Height(6)
 						animIn := distBar.AnimateTo("in-pct", inPct, hudBarAnim)
 						distBar.Draw(func(pt *ui.Painter, r ui.Rect) {
 							pt.Fill(r, p.Info.Alpha(0.75), 3)
@@ -1871,7 +1871,7 @@ func (s *desktop) sidebarRunningCard(c *ui.Context, p palette, t domain.Thread, 
 
 		// Row 2 (fixed 18px): Crisp monochrome track bar + status + vendor logo
 		ui.Row(c).FillWidth().Height(18).AlignItems(ui.Center).Gap(7).Children(func() {
-			track := ui.Box(c.Key("run-track-"+t.ID)).Width(46).Height(3.5).Shrink(0)
+			track := ui.Box(c.Key("run-track-" + t.ID)).Width(46).Height(3.5).Shrink(0)
 			shownPct := track.AnimateTo("run-pct", planPct, hudRibbonAnim)
 			track.Draw(func(pt *ui.Painter, r ui.Rect) {
 				rad := r.H / 2
@@ -2001,7 +2001,8 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 		if info.Quota != nil {
 			note = info.Quota.Note
 		}
-		if note == "" && rt == "codex" && info.Account != nil && info.Account.LoggedIn && info.Account.AuthMethod == "chatgpt" {
+		if note == "" && info.Account != nil && info.Account.LoggedIn &&
+			((rt == "codex" && info.Account.AuthMethod == "chatgpt") || rt == "agy") {
 			note = "No live quota reported yet."
 		}
 		customProviders = append(customProviders, connectedNoQuota{
@@ -2132,7 +2133,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 							meta = s.tr("Connected without quota")
 						}
 						ui.Text(c, meta).FontSize(11.5).LineHeight(1.5).TextColor(p.TextMuted).TextAlign(ui.Center)
-						cfgBtn := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure") + " " + runtimeName(prov.rt)).
+						cfgBtn := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure")+" "+runtimeName(prov.rt)).
 							Height(26).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).
 							Background(p.SurfaceRaised).Border(1, p.Border).Transition(p.Transition)
 						if cfgBtn.Hovered() {
@@ -2184,7 +2185,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 						ui.Text(c, fmt.Sprintf("%d %s", prov.models, s.tr("models available"))).
 							FontSize(11).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
 					}
-					cfgLink := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure") + " " + runtimeName(prov.rt)).
+					cfgLink := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure")+" "+runtimeName(prov.rt)).
 						Height(24).Padding(0, 8).Gap(3).Radius(7).AlignItems(ui.Center).Shrink(0).
 						Cursor(ui.CursorPointer).Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition)
 					if cfgLink.Hovered() {
@@ -2631,7 +2632,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 					wk, md := formatDayTitle(dayIdx)
 
 					dayCard := ui.ButtonBase(c.Key(fmt.Sprintf("sched-day-%d", dayIdx))).
-						Label(wk + " " + md).
+						Label(wk+" "+md).
 						Grow(1).Basis(0).MinWidth(0).MinHeight(86).Padding(8, 8, 8, 8).Gap(6).Radius(10).
 						Column().AlignItems(ui.Stretch).Justify(ui.Start).Transition(p.Transition)
 					if hasEv {

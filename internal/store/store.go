@@ -690,6 +690,7 @@ type ThreadConfigUpdate struct {
 	Effort         *domain.EffortLevel
 	PermissionMode *domain.PermissionMode
 	ServiceTier    *domain.ServiceTier
+	Orchestrator   *domain.OrchestratorConfig
 	ContextWindow  *domain.ContextWindowSelection
 	DefaultModel   string // Effective Codex default when the session has no explicit model.
 }
@@ -828,6 +829,9 @@ func (c *Command) UpdateThreadConfig(id string, update ThreadConfigUpdate) (doma
 	}
 	if update.ServiceTier != nil {
 		t.ServiceTier = domain.NormalizeServiceTier(*update.ServiceTier)
+	}
+	if update.Orchestrator != nil {
+		t.Orchestrator = domain.NormalizeOrchestratorConfig(update.Orchestrator)
 	}
 	modelChanged := switchedRuntime || !strings.EqualFold(t.Model, previousModel)
 	if modelChanged {

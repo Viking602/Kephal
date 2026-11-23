@@ -2015,7 +2015,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 
 	info := s.deriveNowLineInfo(t, run, v.history, now)
 	liveUsage, hasLiveUsage := usageForRun(v.history, run.ID)
-	_, subs := s.collectSubagentsForRun(v.history, run.ID, t.Runtime)
+	subItems, subs := s.collectSubagentsForRun(v.history, run.ID, t.Runtime)
 	elapsed, hasElapsed := liveRunElapsed(c, run)
 	stats := row.traceStats
 	expandable := len(row.folded) > 0
@@ -2255,32 +2255,131 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 		}
 
 		// Right sibling controls (never nested inside toggle button)
-		if len(subs) > 0 {
-			subBtn := ui.ButtonBase(c.Key(row.key+"/subs-toggle")).Label(s.tr("Toggle subagents panel")).
-				Height(22).Padding(0, 7, 0, 5).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			if s.subagentPanelOpen {
-				subBtn.Background(p.Primary.Alpha(0.14))
-			} else if subBtn.Hovered() {
-				subBtn.Background(p.SurfaceHover)
-			}
-			subBtn.Children(func() {
-				stackedSubagentLogos(c, p, row.key+"/subs-logos", subs, 15, 3)
-				subTxt := fmt.Sprintf("%d %s", len(subs), s.tr("subagents"))
-				if !zh && len(subs) == 1 {
-					subTxt = "1 subagent"
-				}
-				ui.Text(c, subTxt).FontSize(11).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-			}).OnClick(func() {
-				s.subagentPanelOpen = !s.subagentPanelOpen
-			})
-			overlay.Tooltip(c, subBtn, s.tr("Toggle subagents panel"), overlay.TooltipProps{})
-		}
-
+		s.turnSubagentsChip(c, p, row.key, subItems, subs)
 		s.turnHooks(c, p, row.key, row.hooks, true)
 		s.turnWarnings(c, p, row.key, row.warnings)
 		s.v1InterruptButton(c, p, run.ID, zh)
 	})
+}
+
+// turnSubagentsChip renders a unified, whisper-quiet subagent summary chip on both
+// live work bars and settled turn receipts. Clicking opens the dedicated right-side
+// subagentPanel focused on this turn's subagents while keeping main prose unobstructed.
+func (s *desktop) turnSubagentsChip(c *ui.Context, p palette, key string, items []subagentPanelItem, subs []satOrbSpec) {
+	if len(items) == 0 || len(subs) == 0 {
+		return
+	}
+	zh := s.isZH()
+	runningCount, errCount := 0, 0
+	viewingThisRun := false
+	focusID := items[0].Entry.ID
+	pickedFocus := false
+	for _, it := range items {
+		if it.Entry.ID == s.selectedSubagentID {
+			viewingThisRun = true
+		}
+		if it.Info.IsRunning {
+			runningCount++
+			if !pickedFocus {
+				focusID = it.Entry.ID
+				pickedFocus = true
+			}
+		} else if it.Info.IsError {
+			errCount++
+		}
+	}
+	if !pickedFocus {
+		for _, it := range items {
+			if it.Info.IsError {
+				focusID = it.Entry.ID
+				break
+			}
+		}
+	}
+
+	subTxt := fmt.Sprintf("%d %s", len(items), s.tr("subagents"))
+	if zh {
+		subTxt = fmt.Sprintf("%d 个子智能体", len(items))
+	} else if len(items) == 1 {
+		subTxt = "1 subagent"
+	}
+
+	activeOpen := s.subagentPanelOpen && viewingThisRun
+	subBtn := ui.ButtonBase(c.Key(key+"/subs-toggle")).Label(s.tr("Toggle subagents panel")).
+		Height(22).Padding(0, 7, 0, 5).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
+		Cursor(ui.CursorPointer).Transition(p.Transition)
+
+	txtCol := p.TextMuted
+	switch {
+	case activeOpen:
+		acc := subagentPanelAccent(p)
+		subBtn.Background(acc.Alpha(0.13)).Border(1, acc.Alpha(0.32))
+		txtCol = acc
+	case errCount > 0:
+		subBtn.Background(p.FailAccent.Alpha(0.10))
+		txtCol = p.FailAccent
+	case runningCount > 0:
+		subBtn.Background(p.RunAccent.Alpha(0.09))
+		txtCol = p.RunAccent
+	case subBtn.Hovered():
+		subBtn.Background(p.SurfaceHover)
+		txtCol = p.Text
+	}
+	if !activeOpen && subBtn.Hovered() {
+		subBtn.Background(p.SurfaceHover)
+	}
+
+	subBtn.Children(func() {
+		// Show deduplicated executor logos (max 3, no redundant "+N" count badge since
+		// the exact count is already printed right beside the logos).
+		var uniqExecs []string
+		for _, it := range items {
+			exec := it.Spec.Executor
+			if exec == "" {
+				continue
+			}
+			seen := false
+			for _, ex := range uniqExecs {
+				if ex == exec {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				uniqExecs = append(uniqExecs, exec)
+				if len(uniqExecs) >= 3 {
+					break
+				}
+			}
+		}
+		if len(uniqExecs) > 0 {
+			ui.Row(c.Key(key + "/subs-logos")).AlignItems(ui.Center).Shrink(0).Children(func() {
+				for i, exec := range uniqExecs {
+					mLeft := float32(0)
+					if i > 0 {
+						mLeft = -4
+					}
+					ui.Box(c).Size(15, 15).Radius(7.5).Center().Margin(0, 0, 0, mLeft).
+						Background(p.PanelOpaque).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
+						runtimeLogo(c, exec, 10)
+					})
+				}
+			})
+		}
+		ui.Text(c, subTxt).FontSize(11).FontWeight(570).FontFeatures("tnum").TextColor(txtCol).SingleLine()
+		if errCount > 0 {
+			errTxt := fmt.Sprintf("· %d", errCount)
+			ui.Text(c, errTxt).FontSize(10.5).FontWeight(600).FontFeatures("tnum").TextColor(p.FailAccent).SingleLine()
+		}
+	}).OnClick(func() {
+		if activeOpen {
+			s.subagentPanelOpen = false
+			return
+		}
+		s.selectedSubagentID = focusID
+		s.subagentPanelOpen = true
+	})
+	overlay.Tooltip(c, subBtn, s.tr("Toggle subagents panel"), overlay.TooltipProps{})
 }
 
 // v1NowLine renders a fallback standalone live status bar when explicitly emitted.
@@ -2465,6 +2564,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 	stats := row.traceStats
 	open := v.expanded[row.key]
 	expandable := len(row.folded) > 0
+	subItems, subs := s.collectSubagentsForRun(v.history, row.runID, t.Runtime)
 
 	leadLbl := s.workHeaderLabel(row.duration, false)
 	titleCol := p.TextMuted
@@ -2543,7 +2643,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 					metaItem(lucide.X(), lbl, p.FailAccent)
 				}
 			}
-			if stats.Subagents > 0 {
+			if stats.Subagents > 0 && len(subItems) == 0 {
 				lbl := fmt.Sprintf("%d 个子智能体", stats.Subagents)
 				if stats.SubagentFailed > 0 {
 					lbl = fmt.Sprintf("子智能体 %d 个 · %d 失败", stats.Subagents, stats.SubagentFailed)
@@ -2587,15 +2687,28 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 				Children(func() { renderContents(0) })
 		}
 
+		s.turnSubagentsChip(c, p, row.key, subItems, subs)
 		s.turnHooks(c, p, row.key, row.hooks, false)
 		s.turnWarnings(c, p, row.key, row.warnings)
 	})
 }
 
-// v1InterruptedBar renders a flat borderless continuation line on an interrupted turn (no card box).
+// v1InterruptedBar renders a single unified, borderless bar for an interrupted turn.
+// It doubles as the disclosure toggle for folded steps (when present) and hosts turn
+// subagents/hooks/warnings plus the Continue action (on the latest stopped turn only),
+// eliminating duplicate "已中断" headers and stacked horizontal divider lines.
 func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
 	zh := s.isZH()
 	st := row.traceStats
+	open := v.expanded[row.key]
+	expandable := len(row.folded) > 0
+	subItems, subs := s.collectSubagentsForRun(v.history, row.runID, t.Runtime)
+
+	leadLbl := s.tr("Interrupted")
+	if row.duration > 0 {
+		leadLbl = fmt.Sprintf("%s %s", leadLbl, fmtTraceDur(row.duration, zh))
+	}
+
 	var noteParts []string
 	if detail := strings.TrimRight(strings.TrimSpace(s.tr(strings.TrimSpace(row.entry.Text))), "。."); detail != "" && detail != s.tr("Interrupted") {
 		noteParts = append(noteParts, detail)
@@ -2615,40 +2728,74 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 		}
 	}
 	note := strings.Join(noteParts, " · ")
-	if note == "" {
+	if note == "" && !expandable {
 		if zh {
-			note = "你在执行中途按了 Esc · 已完成的改动保留在工作区"
+			note = "你在执行中途按了 Esc"
 		} else {
-			note = "Interrupted · completed changes stay in the workspace"
+			note = "Stopped before completion"
 		}
 	}
 
-	ui.Row(c.Key("v1-intr-bar-"+row.runID)).FillWidth().Height(32).Margin(4, 0, 0, 0).Padding(4, 4, 0, 4).Gap(8).
-		AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-		ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
-			runtimeLogo(c, t.Runtime, 13.5)
-		})
-		ui.Text(c, s.tr("Interrupted")).FontSize(12).FontWeight(580).TextColor(p.TextMuted).SingleLine().Shrink(0)
-		ui.Text(c, note).FontSize(12).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+	ui.Row(c.Key("v1-intr-bar-" + row.runID)).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		renderContents := func(prog float32) {
+			ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
+				runtimeLogo(c, t.Runtime, 13.5)
+			})
+			ui.Text(c, leadLbl).FontSize(12).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+			if note != "" {
+				ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+				ui.Text(c, note).FontSize(12).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+			} else {
+				ui.Spacer(c)
+			}
+			if expandable {
+				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			}
+		}
 
-		contLbl := s.tr("Continue")
-		if zh {
-			contLbl = "继续"
+		if expandable {
+			bar := ui.ButtonBase(c.Key(row.key+"/toggle")).Expanded(open).
+				Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).Radius(7).
+				AlignItems(ui.Center).Justify(ui.Start).
+				Cursor(ui.CursorPointer).Transition(p.Transition).
+				OnClick(func() {
+					v.toggleTimelineDetails(row.key)
+				})
+			if bar.Hovered() {
+				bar.Background(p.SurfaceHover.Alpha(0.55))
+			}
+			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
+			bar.Children(func() { renderContents(prog) })
+		} else {
+			ui.Row(c.Key(row.key+"/bar")).Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).
+				AlignItems(ui.Center).Justify(ui.Start).
+				Children(func() { renderContents(0) })
 		}
-		contBtn := ui.ButtonBase(c.Key("v1-intr-cont-"+row.runID)).Label(contLbl).
-			Height(24).Padding(0, 8).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
-			Cursor(ui.CursorPointer).Transition(p.Transition).
-			Disabled(!s.connected)
-		if contBtn.Hovered() {
-			contBtn.Background(p.SurfaceHover)
+
+		s.turnSubagentsChip(c, p, row.key, subItems, subs)
+		s.turnHooks(c, p, row.key, row.hooks, false)
+		s.turnWarnings(c, p, row.key, row.warnings)
+
+		if row.showContinue {
+			contLbl := s.tr("Continue")
+			if zh {
+				contLbl = "继续"
+			}
+			contBtn := ui.ButtonBase(c.Key("v1-intr-cont-"+row.runID)).Label(contLbl).
+				Height(24).Padding(0, 8).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
+				Cursor(ui.CursorPointer).Transition(p.Transition).
+				Disabled(!s.connected)
+			if contBtn.Hovered() {
+				contBtn.Background(p.SurfaceHover)
+			}
+			contBtn.Children(func() {
+				ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
+				ui.Text(c, contLbl).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
+			}).OnClick(func() {
+				v.draft = contLbl
+				s.send(t.ID)
+			})
 		}
-		contBtn.Children(func() {
-			ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
-			ui.Text(c, contLbl).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
-		}).OnClick(func() {
-			v.draft = contLbl
-			s.send(t.ID)
-		})
 	})
 }
 

@@ -1825,9 +1825,10 @@ func TestComposerMessageLaunch(t *testing.T) {
 			}
 			saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-dispatched", tt)
 
-			// Opening the drawer reduces the height available for the landing.
+			// Opening the drawer animates it into view and reduces the height available for the landing.
 			s.prefs.ShowChecks = true
 			tt.Frame()
+			tt.Advance(250 * time.Millisecond)
 			tt.Frame()
 			if v.sentMessage.lift != 0 || !tt.HasText(message) {
 				t.Fatalf("expected the sent message to stay visible in the shorter pane, lift=%v", v.sentMessage.lift)
@@ -2759,26 +2760,30 @@ func TestSubagentDisplayCards(t *testing.T) {
 		},
 	}
 
-	// Verify timeline row partitioning: subagents are first-class rows, never merged into generic toolGroup.
+	// Verify content-first timeline row partitioning: both settled and live subagents
+	// fold cleanly inside their turn's work header so main conversation prose always comes first.
 	rows := s.buildTimelineRows(thr.ID, v.history)
-	foundFoldedSubBadge := false
-	foundLiveSubGroup := false
+	foundSettledSubFold := false
+	foundLiveSubFold := false
 	for _, r := range rows {
 		if r.kind == timelineRowWorkHeader && r.runID == "run-settled-sub" {
 			if got := countSubagentsInRows(r.folded); got != 2 {
 				t.Fatalf("expected 2 folded subagents on settled turn header, got %d", got)
 			}
-			foundFoldedSubBadge = true
+			foundSettledSubFold = true
 		}
-		if r.kind == timelineRowSubagentGroup && r.runID == "run-live-sub" {
-			if len(r.tools) != 3 {
-				t.Fatalf("expected 3 grouped live subagent items, got %d", len(r.tools))
+		if r.kind == timelineRowWorkHeader && r.runID == "run-live-sub" {
+			if got := countSubagentsInRows(r.folded); got != 3 {
+				t.Fatalf("expected 3 folded live subagent items on live turn header, got %d", got)
 			}
-			foundLiveSubGroup = true
+			foundLiveSubFold = true
+		}
+		if r.kind == timelineRowSubagentGroup {
+			t.Fatalf("subagent group %q should not sit at top-level outside work-hdr (content-first)", r.key)
 		}
 	}
-	if !foundFoldedSubBadge || !foundLiveSubGroup {
-		t.Fatalf("missing expected subagent timeline rows: folded=%v live=%v", foundFoldedSubBadge, foundLiveSubGroup)
+	if !foundSettledSubFold || !foundLiveSubFold {
+		t.Fatalf("missing expected folded subagent timeline rows: settled=%v live=%v", foundSettledSubFold, foundLiveSubFold)
 	}
 
 	// Verify parser extracts structured fields across AGY, Codex, Claude.
@@ -2795,27 +2800,45 @@ func TestSubagentDisplayCards(t *testing.T) {
 		t.Fatalf("unexpected parsed Claude live subagent info: %+v", claudeInfo)
 	}
 
-	// Render collapsed view first
+	// Render collapsed view first: main reply stays primary; subagents are calm work-bar chips.
 	tt := ui.NewTester(s.view, 1180, 920)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
 	if !tt.HasText("2 个子智能体") {
-		t.Fatal("expected settled turn header to show '2 个子智能体' badge")
+		t.Fatal("expected settled turn header to show '2 个子智能体' chip")
 	}
-	if !tt.HasText("3 个子智能体") || !tt.HasText("深度扫描拦截器与会话状态") || !tt.HasText("Explore") {
-		t.Fatal("expected live V1 compact SubagentGroup header, Claude subagent title, and Explore role")
+	if !tt.HasText("3 个子智能体") {
+		t.Fatal("expected live turn work bar to show '3 个子智能体' chip")
 	}
-	if !tt.HasText("端到端回归测试执行") {
-		t.Fatal("expected failed AGY subagent row title")
+	if tt.HasText("端到端回归测试执行") {
+		t.Fatal("live subagent rows should remain folded until user expands work-hdr or opens side panel")
+	}
+
+	// Expand live work bar: compact subagent group appears seamlessly inside the turn trace with zero divider line.
+	v.expanded["work-hdr/run-live-sub"] = true
+	tt.Frame()
+	if !tt.HasText("深度扫描拦截器与会话状态") || !tt.HasText("Explore") || !tt.HasText("端到端回归测试执行") {
+		t.Fatal("expected compact subagent group rows inside expanded live turn trace")
+	}
+
+	// Clicking a compact subagent row opens the dedicated right-side subagent panel.
+	if err := tt.Click("深度扫描拦截器与会话状态"); err != nil {
+		t.Fatalf("clicking compact subagent row failed: %v", err)
+	}
+	tt.Frame()
+	if !s.subagentPanelOpen || s.selectedSubagentID != "s2/sub-claude-live" {
+		t.Fatalf("expected subagent panel open for s2/sub-claude-live, open=%v sel=%q", s.subagentPanelOpen, s.selectedSubagentID)
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
+		s.subagentPanelOpen = false
+		v.expanded["work-hdr/run-live-sub"] = false
+		tt.Frame()
 		saveSnapshot(t, dir, "subagents-light-collapsed", tt)
 
-		// Expand live Claude subagent + failed AGY subagent
-		v.expanded["sub:s2/sub-claude-live"] = true
-		v.expanded["sub:s2/sub-err"] = true
+		v.expanded["work-hdr/run-live-sub"] = true
+		s.subagentPanelOpen = true
 		tt.Frame()
 		saveSnapshot(t, dir, "subagents-light-expanded", tt)
 
@@ -2823,13 +2846,12 @@ func TestSubagentDisplayCards(t *testing.T) {
 		tt.Frame()
 		saveSnapshot(t, dir, "subagents-dark-expanded", tt)
 
-		// Also snapshot settled turn expanded (showing `已工作 48 秒 · 2 个子代理` + AGY Markdown result + Codex multi-agent targets)
+		// Also snapshot settled turn expanded
 		s.prefs.Appearance = "light"
+		s.subagentPanelOpen = false
 		v.history = v.history[:5]
 		s.snapshot.Runs = s.snapshot.Runs[:1]
 		v.expanded["work-hdr/run-settled-sub"] = true
-		v.expanded["sub:s1/sub-agy-1"] = true
-		v.expanded["sub:s1/sub-codex-wait"] = true
 		tt.Frame()
 		saveSnapshot(t, dir, "subagents-settled-light", tt)
 
@@ -3349,6 +3371,27 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 		t.Fatal("sidebar should display parsed semver for Codex rather than 'codex-cli'")
 	}
 
+	// Switch to Codex: must show account email, plan badge, and quota.
+	s.openSettings(1, "codex")
+	tt.Frame()
+	for _, want := range []string{"账号与额度", "viking962@icloud.com", "Pro", "每周额度"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Codex provider page missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+
+	// Even if a probe transiently has Quota buckets without Account, still render a signed-in header row.
+	codexNoAcc := s.probes["codex"]
+	codexNoAcc.Account = nil
+	s.probes["codex"] = codexNoAcc
+	tt.Frame()
+	if !tt.HasText("已登录 · ChatGPT 账号") {
+		t.Fatalf("expected fallback signed-in account row when Account is nil alongside quota buckets, texts=%v", tt.Texts())
+	}
+	s.probes["codex"] = codexInfo
+	s.openSettings(1, "agy")
+	tt.Frame()
+
 	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
 	if dir != "" {
 		saveSnapshot(t, dir, "providers-agy-light", tt)
@@ -3691,5 +3734,59 @@ func TestModelStudioFixedHeightAcrossTabs(t *testing.T) {
 		clickTab("Codex")
 		tt.Advance(480 * time.Millisecond)
 		saveSnapshot(t, dir, "studio-v8-codex-ultra-dark", tt)
+	}
+}
+
+func TestSubagentIdentityCardNoRightOverflow(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+
+	threadID := s.selected
+	runID := "run-sub-overflow-1"
+	s.snapshot.Runs = []domain.Run{{
+		ID:         runID,
+		ThreadID:   threadID,
+		Kind:       "agent",
+		State:      domain.Completed,
+		CreatedAt:  now.Add(-60 * time.Second),
+		StartedAt:  now.Add(-58 * time.Second),
+		FinishedAt: now.Add(-7 * time.Second),
+	}}
+	v := s.session(threadID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "e-in", RunID: runID, Kind: "input", Title: "User", Text: "检查子智能体面板排版"},
+		{
+			Seq: 2, ID: "sub-kuhn", RunID: runID, Kind: "tool", Title: "spawn_agent", Status: "completed",
+			StartedAt: now.Add(-58 * time.Second), EndedAt: now.Add(-7 * time.Second),
+			Text: `{"nickname":"Kuhn","agent_path":"/root/scale_review","model":"gpt-6.2-sol","reasoning_effort":"max","result":"长会话审查未发现必须阻止推送的问题。"}`,
+		},
+		{Seq: 3, ID: "e-asst", RunID: runID, Kind: "assistant", Title: "Codex", Text: "已完成审查。", Status: "completed"},
+	}
+	s.selectedSubagentID = "sub-kuhn"
+	s.subagentPanelOpen = true
+
+	const winW = 1280
+	tt := ui.NewTester(s.view, winW, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+
+	// The identity card's copy button must sit comfortably inside the floating panel's right inset
+	// (panel right margin 10 + card outer padding 12 + card inner padding 12 = 34px from window right edge).
+	copyBtn, ok := tt.AccessByRole(ui.RoleButton, "Copy")
+	if !ok {
+		copyBtn, ok = tt.AccessByRole(ui.RoleButton, "复制")
+	}
+	if !ok {
+		t.Fatalf("expected identity card copy button in subagent panel, texts=%v", tt.Texts())
+	}
+	rightGap := float32(winW) - (copyBtn.Bounds.X + copyBtn.Bounds.W)
+	if rightGap < 28 {
+		t.Fatalf("subagent identity card copy button overflowed/clipped right edge: bounds=%+v rightGap=%.1fpx (want >=28px)", copyBtn.Bounds, rightGap)
 	}
 }

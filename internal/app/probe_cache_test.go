@@ -16,9 +16,9 @@ import (
 )
 
 type slowCountingProbeAdapter struct {
-	delay  time.Duration
-	calls  atomic.Int32
-	info   agent.Info
+	delay time.Duration
+	calls atomic.Int32
+	info  agent.Info
 }
 
 func (a *slowCountingProbeAdapter) Probe(ctx context.Context) agent.Info {
@@ -196,6 +196,20 @@ func TestRetainCodexQuotaAfterFailedRefresh(t *testing.T) {
 	if info.Quota != failed {
 		t.Fatal("retained quota from a different account")
 	}
+
+	// If account/read timed out (Account == nil) while previous probe knew the logged-in account,
+	// retain both the account identity and the last-known quota, and keep it eligible for refresh.
+	noAcc := agent.Info{Available: true, Quota: &agent.QuotaInfo{
+		UpdatedAt: now.Unix(),
+		Buckets:   []agent.QuotaBucket{{WindowMinutes: 10080, UsedPercent: 6, ResetsAt: now.Add(time.Hour).Unix()}},
+	}}
+	if !codexQuotaIncomplete(noAcc) {
+		t.Fatal("codex probe with nil Account must be considered incomplete so it does not cache missing account info")
+	}
+	retainCodexQuota(&noAcc, previous, now)
+	if noAcc.Account == nil || noAcc.Account.Email != account.Email || noAcc.Account.Plan != account.Plan {
+		t.Fatalf("expected retainCodexQuota to preserve last-known logged-in account when live Account is nil, got %+v", noAcc.Account)
+	}
 }
 
 func TestCodexQuotaCacheRetriesEmptyResults(t *testing.T) {
@@ -302,5 +316,99 @@ func TestSupersededProbeKeepsNewerCodexQuota(t *testing.T) {
 			info.Quota == nil || len(info.Quota.Buckets) != 1 || info.Quota.Buckets[0].UsedPercent != 8 {
 			t.Fatalf("%s cache lost the newer account and quota: %+v", name, info)
 		}
+	}
+}
+
+func TestRetainAGYQuotaAndRetryIncomplete(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	account := agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Plan: "Google AI Pro", Email: "agy@example.test"}
+	quota := agent.QuotaInfo{
+		UpdatedAt: now.Add(-probeFreshTTL - time.Second).Unix(),
+		Buckets:   []agent.QuotaBucket{{ID: "gemini-5h", Group: "Gemini", Label: "5h", UsedPercent: 25, WindowMinutes: 300, ResetsAt: now.Add(2 * time.Hour).Unix()}},
+	}
+	previous := agent.Info{Available: true, Account: &account, Quota: &quota}
+	failed := &agent.QuotaInfo{Note: "Quota request timed out"}
+	info := agent.Info{Available: true, Account: &account, Quota: failed}
+
+	retainRuntimeQuota("agy", &info, previous, now)
+	if len(info.Quota.Buckets) != 1 || info.Quota.Note != failed.Note || info.Quota.UpdatedAt != quota.UpdatedAt {
+		t.Fatalf("expected retained AGY quota with failure note, got %+v", info.Quota)
+	}
+	if !runtimeQuotaIncomplete("agy", info) {
+		t.Fatal("retained AGY quota with failure note should trigger early refresh")
+	}
+
+	// Reject retention when signed out, different email, expired snapshot, or past reset time.
+	signedOut := account
+	signedOut.LoggedIn = false
+	info.Account = &signedOut
+	info.Quota = failed
+	retainRuntimeQuota("agy", &info, previous, now)
+	if info.Quota != failed {
+		t.Fatal("retained AGY quota for signed-out account")
+	}
+
+	other := account
+	other.Email = "other@example.test"
+	info.Account = &other
+	info.Quota = failed
+	retainRuntimeQuota("agy", &info, previous, now)
+	if info.Quota != failed {
+		t.Fatal("retained AGY quota from different account")
+	}
+
+	other.Email = ""
+	retainRuntimeQuota("agy", &info, previous, now)
+	if info.Quota != failed {
+		t.Fatal("retained AGY quota without a confirmed account")
+	}
+	info.Account = nil
+	retainRuntimeQuota("agy", &info, previous, now)
+	if info.Account != nil || info.Quota != failed {
+		t.Fatal("reused cached AGY identity without a confirmed account")
+	}
+
+	info.Account = &account
+	info.Quota = failed
+	retainRuntimeQuota("agy", &info, previous, now.Add(codexQuotaStaleTTL))
+	if info.Quota != failed {
+		t.Fatal("retained expired AGY quota snapshot")
+	}
+
+	// Verify probeOne retries incomplete AGY quota instead of pinning it for probeFreshTTL,
+	// and preserves the last valid AGY quota across a transient failure.
+	a := &App{dataDir: t.TempDir()}
+	settings := domain.DefaultRuntimeSettings()
+	ad := &slowCountingProbeAdapter{info: agent.Info{
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "agy@example.test"},
+		Models:    []domain.ModelInfo{{ID: "gemini-4-neon"}},
+		Quota:     &agent.QuotaInfo{Note: "Quota request timed out"},
+	}}
+	probe := func(force bool) agent.Info {
+		return a.probeOne(t.Context(), "agy", ad, settings.ConfigFor("agy"), force)
+	}
+
+	if got := probe(false); got.Quota == nil || got.Quota.Note != "Quota request timed out" {
+		t.Fatalf("expected initial error note, got %+v", got.Quota)
+	}
+	ad.info.Quota = &agent.QuotaInfo{
+		UpdatedAt: time.Now().Unix(),
+		Buckets:   []agent.QuotaBucket{{ID: "gemini-5h", Group: "Gemini", Label: "5h", UsedPercent: 12, WindowMinutes: 300, ResetsAt: time.Now().Add(time.Hour).Unix()}},
+	}
+	if got := probe(false); ad.calls.Load() != 2 || !hasQuotaData(got.Quota) || got.Quota.Note != "" {
+		t.Fatalf("expected immediate retry on incomplete AGY quota, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
+	}
+	if got := probe(false); ad.calls.Load() != 2 || !hasQuotaData(got.Quota) {
+		t.Fatalf("expected fresh cache hit once valid AGY quota is cached, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
+	}
+	lastGood := ad.info.Quota
+	ad.info.Quota = &agent.QuotaInfo{Note: "Quota request timed out"}
+	if got := probe(true); ad.calls.Load() != 3 || !hasQuotaData(got.Quota) || got.Quota.Note != "Quota request timed out" || got.Quota.UpdatedAt != lastGood.UpdatedAt {
+		t.Fatalf("expected failed force refresh to retain last valid AGY quota, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
+	}
+	ad.info.Quota = lastGood
+	if got := probe(false); ad.calls.Load() != 4 || !hasQuotaData(got.Quota) || got.Quota.Note != "" {
+		t.Fatalf("expected next non-forced probe after retained stale AGY quota to retry live, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
 	}
 }

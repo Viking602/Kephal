@@ -24,18 +24,18 @@ const (
 )
 
 type App struct {
-	dataDir    string
-	db         *store.Store
-	adapters   map[string]agent.Adapter
-	settings   domain.RuntimeSettings
-	cancel     context.CancelFunc
-	mu         sync.Mutex
-	active     map[string]chan agent.Control
-	workers    sync.WaitGroup
-	done       chan struct{}
-	terminals  terminals
-	stopping   bool
-	tools      toolsState
+	dataDir       string
+	db            *store.Store
+	adapters      map[string]agent.Adapter
+	settings      domain.RuntimeSettings
+	cancel        context.CancelFunc
+	mu            sync.Mutex
+	active        map[string]chan agent.Control
+	workers       sync.WaitGroup
+	done          chan struct{}
+	terminals     terminals
+	stopping      bool
+	tools         toolsState
 	installer     installerState
 	probeMu       sync.Mutex
 	probeSaveMu   sync.Mutex
@@ -122,6 +122,7 @@ type CreateParams struct {
 	Effort                                       domain.EffortLevel
 	ModelEfforts                                 map[string]domain.EffortLevel `json:"ModelEfforts,omitempty"`
 	ServiceTier                                  domain.ServiceTier
+	Orchestrator                                 *domain.OrchestratorConfig `json:"Orchestrator,omitempty"`
 }
 type TextParams struct {
 	ThreadID    string                   `json:"ThreadID"`
@@ -490,9 +491,16 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		if p.ServiceTier != nil && !domain.ValidServiceTier(*p.ServiceTier) {
 			return nil, fmt.Errorf("%w: unsupported service tier %q", domain.ErrInvalid, *p.ServiceTier)
 		}
+		if p.Orchestrator != nil {
+			if len(strings.TrimSpace(p.Orchestrator.PlannerModel)) > 128 || len(strings.TrimSpace(p.Orchestrator.ExecutorModel)) > 128 ||
+				!domain.ValidEffortLevel(p.Orchestrator.PlannerEffort) || !domain.ValidEffortLevel(p.Orchestrator.ExecutorEffort) {
+				return nil, fmt.Errorf("%w: invalid orchestrator settings", domain.ErrInvalid)
+			}
+		}
 		update := store.ThreadConfigUpdate{
 			Runtime: p.Runtime, Model: p.Model, Effort: p.Effort,
 			PermissionMode: p.PermissionMode, ServiceTier: p.ServiceTier,
+			Orchestrator:  p.Orchestrator,
 			ContextWindow: p.ContextWindow,
 		}
 		if p.ContextWindow != nil {
@@ -709,6 +717,12 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 	if !domain.ValidServiceTier(p.ServiceTier) {
 		return nil, fmt.Errorf("%w: unsupported service tier %q", domain.ErrInvalid, p.ServiceTier)
 	}
+	if p.Orchestrator != nil {
+		if len(strings.TrimSpace(p.Orchestrator.PlannerModel)) > 128 || len(strings.TrimSpace(p.Orchestrator.ExecutorModel)) > 128 ||
+			!domain.ValidEffortLevel(p.Orchestrator.PlannerEffort) || !domain.ValidEffortLevel(p.Orchestrator.ExecutorEffort) {
+			return nil, fmt.Errorf("%w: invalid orchestrator settings", domain.ErrInvalid)
+		}
+	}
 	if p.Title == "" {
 		p.Title = project.Name
 	}
@@ -750,9 +764,14 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 		}
 		modelEfforts[k] = effort
 	}
+	var orchCfg *domain.OrchestratorConfig
+	if p.Runtime == "agy" {
+		orchCfg = domain.EffectiveOrchestratorConfig(p.Orchestrator, rtCfg.Orchestrator)
+	}
 	t := domain.Thread{ID: domain.Digest([]byte("worktree/" + commandID))[:24],
 		ProjectID: project.ID, Title: p.Title, Runtime: p.Runtime, Model: model,
-		PermissionMode: mode, Effort: effort, ModelEfforts: modelEfforts, ServiceTier: tier}
+		PermissionMode: mode, Effort: effort, ModelEfforts: modelEfforts, ServiceTier: tier,
+		Orchestrator: orchCfg}
 	ioCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := workspace.Prepare(ioCtx, a.dataDir, project, &t); err != nil {

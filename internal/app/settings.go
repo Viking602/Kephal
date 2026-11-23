@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,9 +24,9 @@ const settingsFileName = "settings.json"
 
 // SettingsState is returned by settings.get and settings.save IPC methods.
 type SettingsState struct {
-	Settings domain.RuntimeSettings        `json:"settings"`
+	Settings domain.RuntimeSettings         `json:"settings"`
 	Previews map[string]agent.LaunchPreview `json:"previews"`
-	DataDir  string                        `json:"data_dir"`
+	DataDir  string                         `json:"data_dir"`
 }
 
 // ThreadModeParams updates an existing session's permission mode.
@@ -45,6 +45,7 @@ type ThreadConfigParams struct {
 	Effort         *domain.EffortLevel            `json:"Effort,omitempty"`
 	PermissionMode *domain.PermissionMode         `json:"PermissionMode,omitempty"`
 	ServiceTier    *domain.ServiceTier            `json:"ServiceTier,omitempty"`
+	Orchestrator   *domain.OrchestratorConfig     `json:"Orchestrator,omitempty"`
 	ContextWindow  *domain.ContextWindowSelection `json:"ContextWindow,omitempty"`
 }
 
@@ -126,6 +127,7 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 		cfg.Mode = domain.NormalizePermissionMode(cfg.Mode)
 		cfg.Effort = domain.NormalizeEffortLevel(cfg.Effort)
 		cfg.ServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
+		cfg.Orchestrator = domain.NormalizeOrchestratorConfig(cfg.Orchestrator)
 		clean.Runtimes[id] = cfg
 	}
 	return clean, nil
@@ -230,7 +232,7 @@ func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg dom
 	cfgHash := probeConfigHash(rt, cfg)
 	a.probeMu.Lock()
 	if !force {
-		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash && (rt != "codex" || !codexQuotaIncomplete(entry.info)) {
+		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash && !runtimeQuotaIncomplete(rt, entry.info) {
 			ttl := probeFreshTTL
 			if !entry.info.Available || len(entry.info.Models) == 0 {
 				ttl = probeEmptyTTL
@@ -277,9 +279,9 @@ func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg dom
 	if publish {
 		updatedAt := time.Now()
 		cacheInfo := info
-		if rt == "codex" {
+		if rt == "codex" || rt == "agy" {
 			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
-				retainCodexQuota(&info, entry.info, updatedAt)
+				retainRuntimeQuota(rt, &info, entry.info, updatedAt)
 			}
 			cacheInfo = cachedCodexInfo(info, updatedAt)
 		}

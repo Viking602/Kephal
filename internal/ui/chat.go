@@ -351,6 +351,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								Effort:         s.newEffort,
 								ModelEfforts:   s.newModelEfforts,
 								SpeedTier:      s.newServiceTier,
+								Orchestrator:   s.newOrchestrator,
 								PermissionMode: effMode,
 								QuickOpen:      &s.newEffortPopOpen,
 								FullOpen:       &s.newModelPopOpen,
@@ -369,6 +370,9 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								},
 								OnSelectSpeed: func(next domain.ServiceTier) {
 									s.newServiceTier = next
+								},
+								OnSelectOrchestrator: func(next *domain.OrchestratorConfig) {
+									s.newOrchestrator = domain.NormalizeOrchestratorConfig(next)
 								},
 								OnSelectMode: func(next domain.PermissionMode) {
 									s.newPermMode = next
@@ -806,6 +810,7 @@ type timelineRow struct {
 	folded        []timelineRow
 	warnings      []string
 	isLive        bool
+	showContinue  bool
 	forceHeader   bool
 	startedAt     time.Time
 	duration      time.Duration
@@ -822,7 +827,6 @@ type timelineListRowKind uint8
 const (
 	timelineListContent timelineListRowKind = iota
 	timelineListTool
-	timelineListDivider
 )
 
 type timelineListRow struct {
@@ -883,13 +887,14 @@ func (s *desktop) timelineListRows(threadID string, v *sessionView) []timelineLi
 				if j > 0 {
 					if isTraceStepRow(&row.folded[j]) && isTraceStepRow(&row.folded[j-1]) {
 						fgap = 2
+					} else if row.folded[j].kind == timelineRowSubagentGroup || row.folded[j-1].kind == timelineRowSubagentGroup {
+						fgap = 5
 					} else {
 						fgap = 7
 					}
 				}
 				listRows = appendTimelineListRows(listRows, &row.folded[j], v.expanded, fgap, true)
 			}
-			listRows = append(listRows, timelineListRow{kind: timelineListDivider, key: row.key + "/divider", gap: 10})
 		}
 	}
 	cache.expanded = maps.Clone(v.expanded)
@@ -908,12 +913,8 @@ func appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded m
 }
 
 func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
-	switch row.kind {
-	case timelineListTool:
+	if row.kind == timelineListTool {
 		s.toolGroupEntry(c, p, v, row.model, row.toolIndex)
-		return
-	case timelineListDivider:
-		workDivider(c, p)
 		return
 	}
 
@@ -956,7 +957,7 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 				}
 				return
 			case "assistant":
-				s.foldedPreambleEntry(c, p, t, model.entry)
+				s.foldedPreambleEntry(c, t, model.entry)
 				return
 			}
 		}
@@ -1063,8 +1064,30 @@ func demoteSingletonExploreGroups(rows []timelineRow) {
 	}
 }
 
+// coalesceAdjacentTimelineGroups merges adjacent subagent groups or explore groups
+// within a single turn span after filtering out non-step entries (warnings/changes).
+func coalesceAdjacentTimelineGroups(rows []timelineRow) []timelineRow {
+	if len(rows) < 2 {
+		return rows
+	}
+	out := rows[:0]
+	for _, r := range rows {
+		if len(out) > 0 {
+			prev := &out[len(out)-1]
+			if prev.kind == r.kind && prev.runID == r.runID &&
+				(r.kind == timelineRowSubagentGroup || r.kind == timelineRowToolGroup) {
+				prev.tools = append(prev.tools, r.tools...)
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []timelineRow {
 	var raw []timelineRow
+	turnHooks := make(map[string][]domain.Entry)
 	for _, e := range history {
 		if e.Kind == "usage" || (e.Kind == "result" && e.Status == string(domain.Completed) && e.Text == "") {
 			continue
@@ -1080,6 +1103,28 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		}
 		if e.Kind == "input" && e.RunID != "" {
 			if r, ok := s.run(e.RunID); ok && (r.State == domain.Queued || (r.State == domain.Cancelled && r.Kind == "agent" && r.TaskID == "")) {
+				continue
+			}
+		}
+		// Extract routine turn hooks BEFORE grouping so interleaved preToolUse/postToolUse
+		// hooks never fragment consecutive subagents or read-only explore steps.
+		// Failed/blocked hooks stay inline while still being counted in turnHooks in order.
+		if isHookEntry(e) {
+			if e.RunID != "" {
+				turnHooks[e.RunID] = append(turnHooks[e.RunID], e)
+				if !isHookFailed(e) {
+					continue
+				}
+			} else if !isHookFailed(e) {
+				if len(raw) > 0 && raw[len(raw)-1].kind == timelineRowHookGroup && raw[len(raw)-1].runID == "" {
+					raw[len(raw)-1].hooks = append(raw[len(raw)-1].hooks, e)
+					continue
+				}
+				raw = append(raw, timelineRow{
+					kind:  timelineRowHookGroup,
+					key:   "hook-grp/" + e.ID,
+					hooks: []domain.Entry{e},
+				})
 				continue
 			}
 		}
@@ -1164,18 +1209,6 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				continue
 			}
 		}
-		if isHookEntry(e) && e.RunID == "" && !isHookFailed(e) {
-			if len(raw) > 0 && raw[len(raw)-1].kind == timelineRowHookGroup && raw[len(raw)-1].runID == "" {
-				raw[len(raw)-1].hooks = append(raw[len(raw)-1].hooks, e)
-				continue
-			}
-			raw = append(raw, timelineRow{
-				kind:  timelineRowHookGroup,
-				key:   "hook-grp/" + e.ID,
-				hooks: []domain.Entry{e},
-			})
-			continue
-		}
 		raw = append(raw, timelineRow{
 			kind:  timelineRowEntry,
 			key:   e.ID,
@@ -1187,7 +1220,6 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 
 	out := make([]timelineRow, 0, len(raw)+6)
 	warnings := make(map[string][]string)
-	turnHooks := make(map[string][]domain.Entry)
 	worktree := ""
 	for _, th := range s.snapshot.Threads {
 		if th.ID == threadID {
@@ -1241,12 +1273,6 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				}
 				return true
 			}
-			if row.kind == timelineRowEntry && isHookEntry(e) {
-				turnHooks[runID] = append(turnHooks[runID], e)
-				// Routine hooks fold quietly into the turn's Hook inspector badge;
-				// keep failed/blocked hooks inline so actionable errors never vanish.
-				return !isHookFailed(e)
-			}
 			if e.Kind != "diagnostic" || !strings.EqualFold(strings.TrimSpace(e.Title), "warning") {
 				return false
 			}
@@ -1261,6 +1287,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			}
 			return true
 		})
+		body = coalesceAdjacentTimelineGroups(body)
 		markParallelSteps(body)
 		startedAt, duration, isLive := s.runWorkTiming(runID, history)
 		runState := s.runStateFor(runID)
@@ -1280,10 +1307,10 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				continue
 			}
 
-			// Compact live turn: fold intermediate work steps inside ONE clickable live work bar
-			// (work-hdr/<runID>) so running turns stay calm and zero-jump by default; users can
-			// click to expand live steps anytime. Keep subagents, steers, plans/events, and any
-			// trailing streaming assistant reply visible below the bar.
+			// Content-first live turn: keep ALL background/delegated work (tools, reasoning,
+			// subagents, preambles) folded inside ONE clickable live work bar (work-hdr/<runID>)
+			// with zero divider splits, so primary conversation replies (正文) always stay first.
+			// Users can inspect subagents in one click via the work bar chip or expand the turn.
 			trailStart := len(body)
 			for trailStart > 0 && body[trailStart-1].kind == timelineRowEntry && body[trailStart-1].entry.Kind == "assistant" {
 				trailStart--
@@ -1294,7 +1321,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			var liveInline []timelineRow
 			for _, b := range body[:trailStart] {
 				switch b.kind {
-				case timelineRowToolGroup, timelineRowToolStep:
+				case timelineRowToolGroup, timelineRowToolStep, timelineRowSubagentGroup:
 					liveFolded = append(liveFolded, b)
 				case timelineRowEntry:
 					if b.entry.Kind == "reasoning" || b.entry.Kind == "assistant" {
@@ -1361,8 +1388,9 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			}
 		}
 
-		// Interrupted turns fold intermediate work into the work header by default
-		// and keep the bottom continuation bar (`v1InterruptedBar`) directly visible.
+		// Interrupted turns emit ONE unified borderless bar (`timelineRowInterruptedBar`)
+		// that holds folded steps, timing, hooks, warnings, and (for the latest stopped turn
+		// only) the Continue action — avoiding duplicate "已中断" headers and stacked dividers.
 		if isInterruptedTurn {
 			var intrDetail domain.Entry
 			for _, tr := range trailingResults {
@@ -1380,25 +1408,17 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 					intrFolded = append(intrFolded, b)
 				}
 			}
-			if len(intrFolded) > 0 || duration > 0 || len(warnings[runID]) > 0 {
-				out = append(out, timelineRow{
-					kind:       timelineRowWorkHeader,
-					key:        "work-hdr/" + runID,
-					runID:      runID,
-					folded:     intrFolded,
-					duration:   duration,
-					traceStats: traceStats,
-				})
-			}
-			out = append(out, intrInline...)
 			out = append(out, timelineRow{
-				kind:       timelineRowInterruptedBar,
-				key:        "intr-bar/" + runID,
-				runID:      runID,
-				entry:      intrDetail,
-				duration:   duration,
-				traceStats: traceStats,
+				kind:         timelineRowInterruptedBar,
+				key:          "work-hdr/" + runID,
+				runID:        runID,
+				entry:        intrDetail,
+				folded:       intrFolded,
+				duration:     duration,
+				traceStats:   traceStats,
+				showContinue: !hasActive && i >= len(raw),
 			})
+			out = append(out, intrInline...)
 			if turnChanges != nil {
 				out = append(out, timelineRow{
 					kind:        timelineRowChanges,
@@ -1574,7 +1594,7 @@ func placeTurnHooks(rows []timelineRow, hooksByRun map[string][]domain.Entry) []
 	// turn metadata; fall back to the assistant reply header if there was no work bar.
 	for i := range rows {
 		row := &rows[i]
-		if row.kind != timelineRowWorkHeader && row.kind != timelineRowLiveStatus {
+		if row.kind != timelineRowWorkHeader && row.kind != timelineRowLiveStatus && row.kind != timelineRowInterruptedBar {
 			continue
 		}
 		if entries := hooksByRun[row.runID]; len(entries) > 0 {
@@ -1642,7 +1662,7 @@ func placeTurnWarnings(rows []timelineRow, warnings map[string][]string) {
 			delete(warnings, row.runID)
 		}
 	}
-	for _, kind := range [...]timelineRowKind{timelineRowEntry, timelineRowWorkHeader} {
+	for _, kind := range [...]timelineRowKind{timelineRowEntry, timelineRowWorkHeader, timelineRowInterruptedBar} {
 		if len(warnings) == 0 {
 			return
 		}
@@ -1861,16 +1881,7 @@ func (s *desktop) thoughtCountChip(c *ui.Context, p palette, runtimeID, key stri
 	})
 }
 
-func workDivider(c *ui.Context, p palette) {
-	dividerCol := p.BorderSubtle
-	if p.Dark {
-		dividerCol = p.Border.Alpha(0.75)
-	}
-	ui.Box(c).FillWidth().Height(1).Background(dividerCol)
-}
-
 // workHeaderRow shows the turn's duration and controls its intermediate steps.
-// The list places the divider after those steps when they are expanded.
 func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
 	hairlineCol := p.BorderSubtle
 	if p.Dark {
@@ -2259,13 +2270,12 @@ func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []
 	icon.Expanded(state.open)
 }
 
-func (s *desktop) foldedPreambleEntry(c *ui.Context, p palette, t domain.Thread, e domain.Entry) {
+func (s *desktop) foldedPreambleEntry(c *ui.Context, t domain.Thread, e domain.Entry) {
 	body := strings.TrimSpace(e.Text)
 	if body == "" {
 		return
 	}
-	ui.Column(c.Key("folded-asst-"+e.ID)).FillWidth().Margin(3, 0, 3, 13.5).Padding(2, 0, 2, 17).
-		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+	ui.Column(c.Key("folded-asst-"+e.ID)).FillWidth().MinWidth(0).Padding(4, 2).Children(func() {
 		s.chatMarkdown(c, t, e.ID+"/folded-md", body, lmarkdown.MarkdownProps{
 			Variant:    lmarkdown.Chat,
 			FontSize:   13,
@@ -3194,6 +3204,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 							Effort:         s.effectiveThreadEffort(t),
 							ModelEfforts:   t.ModelEfforts,
 							SpeedTier:      s.effectiveThreadSpeed(t),
+							Orchestrator:   t.Orchestrator,
 							PermissionMode: s.effectiveThreadMode(t),
 							QuickOpen:      &s.effortPopOpen,
 							FullOpen:       &s.modelPopOpen,
@@ -3376,6 +3387,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 									Effort:         s.effectiveThreadEffort(t),
 									ModelEfforts:   t.ModelEfforts,
 									SpeedTier:      s.effectiveThreadSpeed(t),
+									Orchestrator:   t.Orchestrator,
 									PermissionMode: s.effectiveThreadMode(t),
 									QuickOpen:      &s.effortPopOpen,
 									FullOpen:       &s.modelPopOpen,
@@ -3406,6 +3418,9 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 									OnSelectSpeed: func(next domain.ServiceTier) {
 										tier := next
 										s.updateThreadConfig(t.ID, nil, nil, nil, nil, &tier)
+									},
+									OnSelectOrchestrator: func(next *domain.OrchestratorConfig) {
+										s.setThreadOrchestrator(t.ID, next)
 									},
 									OnSelectMode: func(next domain.PermissionMode) {
 										s.setThreadMode(t.ID, next)

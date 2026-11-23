@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -182,6 +183,8 @@ type desktop struct {
 	closing                      atomic.Bool
 	snapshot                     domain.Snapshot
 	selected                     string
+	lastRenderedThreadID         string
+	panelResetAnim               bool
 	project                      string
 	sessions                     map[string]*sessionView
 	panels                       map[string]*panelView
@@ -243,6 +246,7 @@ type desktop struct {
 	newEffort                    domain.EffortLevel
 	newModelEfforts              map[string]domain.EffortLevel
 	newServiceTier               domain.ServiceTier
+	newOrchestrator              *domain.OrchestratorConfig
 	newPermMode                  domain.PermissionMode
 	newPermMenuOpen              bool
 	newModelPopOpen              bool
@@ -665,6 +669,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 	}
 	if s.selected != "" {
 		if _, ok := s.current(); !ok {
+			s.closeSessionSidePanels()
 			s.selected = ""
 			s.prefs.Thread = ""
 			s.target.Store("")
@@ -771,6 +776,19 @@ func (s *desktop) displayHostName() string {
 	return s.hostName
 }
 
+// closeSessionSidePanels closes all session-scoped sidebars and drawers
+// (subagent panel, right workspace inspector, bottom terminal/verification drawer,
+// and image viewer) so panels from one thread never leak into another thread.
+func (s *desktop) closeSessionSidePanels() {
+	s.subagentPanelOpen = false
+	s.selectedSubagentID = ""
+	s.subagentFilterAgent = ""
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.imageViewer.open = false
+	s.panelResetAnim = true
+}
+
 func (s *desktop) selectThread(t domain.Thread) {
 	s.selectThreadWithHistory(t, true)
 }
@@ -800,6 +818,7 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 		return
 	}
 	s.flushDraft(s.selected)
+	s.closeSessionSidePanels()
 	s.selected, s.project, s.prefs.Thread = t.ID, t.ProjectID, t.ID
 	s.snapshot.Approvals = nil
 	s.target.Store(t.ID)
@@ -1239,6 +1258,7 @@ func (s *desktop) applyProjectRemovedLocally(projectID string) {
 		}
 	}
 	if removedThreads[s.selected] {
+		s.closeSessionSidePanels()
 		s.selected = ""
 		s.prefs.Thread = ""
 		s.target.Store("")
@@ -1264,6 +1284,7 @@ func (s *desktop) openNewFor(projectID string) {
 
 func (s *desktop) openNew() {
 	s.ensureSettingsInit()
+	s.closeSessionSidePanels()
 	s.settings = false
 	s.composingNew = true
 	s.newDraftFocus = true
@@ -1342,6 +1363,11 @@ func (s *desktop) openNew() {
 	} else {
 		s.newServiceTier = domain.TierDefault
 	}
+	if chosenRT == "agy" {
+		s.newOrchestrator = domain.NormalizeOrchestratorConfig(cfg.Orchestrator)
+	} else {
+		s.newOrchestrator = nil
+	}
 	s.newSlashMenu.manualOpen = false
 	s.newSlashMenu.query = ""
 	s.newSlashMenu.selected = 0
@@ -1400,6 +1426,11 @@ func (s *desktop) selectNewModel(rt, model string) {
 			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
 		} else {
 			s.newServiceTier = domain.TierDefault
+		}
+		if rt == "agy" {
+			s.newOrchestrator = domain.NormalizeOrchestratorConfig(cfg.Orchestrator)
+		} else {
+			s.newOrchestrator = nil
 		}
 		s.newSlashMenu.selected = 0
 		s.newSlashMenu.lastFilterKey = ""
@@ -1604,6 +1635,11 @@ func (s *desktop) sendNewSession() {
 		tier = domain.EffectiveServiceTier(s.newServiceTier, cfg.ServiceTier)
 	}
 
+	var orchCfg *domain.OrchestratorConfig
+	if rt == "agy" {
+		orchCfg = domain.EffectiveOrchestratorConfig(s.newOrchestrator, cfg.Orchestrator)
+	}
+
 	if s.writes == nil {
 		// Headless/demo mode: create thread locally so UI tests can exercise the full flow.
 		memCopy := maps.Clone(s.newModelEfforts)
@@ -1624,6 +1660,7 @@ func (s *desktop) sendNewSession() {
 			Effort:         domain.NormalizeEffortLevel(s.newEffort),
 			ModelEfforts:   memCopy,
 			ServiceTier:    tier,
+			Orchestrator:   orchCfg,
 			Branch:         proj.Branch,
 		}
 		s.snapshot.Threads = append([]domain.Thread{created}, s.snapshot.Threads...)
@@ -1652,6 +1689,7 @@ func (s *desktop) sendNewSession() {
 		Effort:         domain.NormalizeEffortLevel(s.newEffort),
 		ModelEfforts:   maps.Clone(s.newModelEfforts),
 		ServiceTier:    tier,
+		Orchestrator:   orchCfg,
 	}, &t, func(err error) {
 		if err != nil {
 			s.newSending = false
@@ -1677,6 +1715,30 @@ func (s *desktop) sendNewSession() {
 func (s *desktop) setThreadMode(threadID string, mode domain.PermissionMode) {
 	m := domain.NormalizePermissionMode(mode)
 	s.updateThreadConfig(threadID, nil, nil, nil, &m, nil)
+}
+
+func (s *desktop) setThreadOrchestrator(threadID string, orch *domain.OrchestratorConfig) {
+	if threadID == "" {
+		return
+	}
+	clean := domain.NormalizeOrchestratorConfig(orch)
+	for i := range s.snapshot.Threads {
+		if s.snapshot.Threads[i].ID == threadID {
+			s.snapshot.Threads[i].Orchestrator = clean
+			break
+		}
+	}
+	if s.writes == nil {
+		return
+	}
+	payload := clean
+	if payload == nil {
+		payload = &domain.OrchestratorConfig{}
+	}
+	s.call("thread.config", app.ThreadConfigParams{
+		ThreadID:     threadID,
+		Orchestrator: payload,
+	}, nil, nil)
 }
 
 func (s *desktop) updateThreadConfig(threadID string, runtimeID *string, model *string, effort *domain.EffortLevel, mode *domain.PermissionMode, tier *domain.ServiceTier) {
@@ -1893,7 +1955,7 @@ func (s *desktop) openSettings(tab int, rt string) {
 		if s.settingsTab == 4 {
 			s.loadUsageStats()
 		}
-		if s.settingsTab == 4 || len(s.probes) == 0 {
+		if s.settingsTab == 1 || s.settingsTab == 4 || len(s.probes) == 0 {
 			s.probe()
 		}
 	}
@@ -2364,6 +2426,7 @@ func (s *desktop) settingsDirty() bool {
 			domain.NormalizePermissionMode(a.Mode) != domain.NormalizePermissionMode(b.Mode) ||
 			domain.NormalizeEffortLevel(a.Effort) != domain.NormalizeEffortLevel(b.Effort) ||
 			strings.TrimSpace(a.Model) != strings.TrimSpace(b.Model) ||
+			!reflect.DeepEqual(a.Orchestrator, b.Orchestrator) ||
 			strings.TrimSpace(a.ExtraArgs) != strings.TrimSpace(b.ExtraArgs) ||
 			strings.TrimSpace(agent.FormatEnvLines(a.Env)) != strings.TrimSpace(s.settingsEnvText[rt]) {
 			return true

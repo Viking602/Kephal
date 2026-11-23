@@ -299,3 +299,101 @@ func TestAGYThinkingFieldVariants(t *testing.T) {
 		t.Fatalf("expected tool_info.name fallback when tool_name is omitted, got %+v err=%v", evTool.Updates, err)
 	}
 }
+
+func TestAGYOrchestratorCatalogConsolidationAndLaunchArgs(t *testing.T) {
+	raw := strings.Join([]string{
+		"gemini-4-neon-high             Gemini 4 Neon (High)",
+		"gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)",
+		"gemini-4-neon-medium           Gemini 4 Neon (Medium)",
+		"gemini-4-neon-low              Gemini 4 Neon (Low)",
+		"gemini-4-carbon-high           Gemini 4 Carbon (High)",
+		"gemini-4-carbon-low            Gemini 4 Carbon (Low)",
+		"gemini-4-argon-high            Gemini 4 Argon (High)",
+		"gemini-4-argon-low             Gemini 4 Argon (Low)",
+		"gemini-4-hydrogen-high         Gemini 4 Hydrogen (High)",
+		"gemini-4-hydrogen-xhigh        Gemini 4 Hydrogen (XHigh)",
+		"gemini-4-hydrogen-low          Gemini 4 Hydrogen (Low)",
+		"gemini-pro-orchestrator-neon   Orchestrator (Neon)",
+		"gemini-pro-orchestrator        Orchestrator (Carbon)",
+		"gemini-pro-orchestrator-argon  Orchestrator (Argon)",
+		"claude-opus-5-5-high           Claude Opus 5.5 (High)",
+		"claude-opus-5-5-low            Claude Opus 5.5 (Low)",
+		"claude-sonnet-5-5-high         Claude Sonnet 5.5 (High)",
+		"claude-sonnet-5-5-low          Claude Sonnet 5.5 (Low)",
+	}, "\n")
+
+	models := ParseModelsOutput(raw)
+	var orch *domain.ModelInfo
+	orchCount := 0
+	for i := range models {
+		if domain.IsOrchestratorModel(models[i].ID) {
+			orch = &models[i]
+			orchCount++
+		}
+	}
+	if orchCount != 1 || orch == nil {
+		t.Fatalf("expected 3 orchestrator variants collapsed into 1 row, got count=%d models=%+v", orchCount, models)
+	}
+	if orch.ID != "gemini-pro-orchestrator-neon" || orch.Name != "Orchestrator" {
+		t.Fatalf("unexpected unified orchestrator entry: %+v", *orch)
+	}
+	if !orch.MatchesID("gemini-pro-orchestrator") || !orch.MatchesID("gemini-pro-orchestrator-argon") {
+		t.Fatalf("expected unified orchestrator to match legacy variant aliases, got %+v", orch.Aliases)
+	}
+	if orch.Orchestrator == nil || len(orch.Orchestrator.Planners) != 4 || len(orch.Orchestrator.Executors) != 2 {
+		t.Fatalf("expected 4 planners and 2 executors, got %+v", orch.Orchestrator)
+	}
+	if orch.Orchestrator.Planners[0] != "gemini-4-neon" || orch.Orchestrator.Planners[3] != "claude-opus-5-5" {
+		t.Fatalf("unexpected planner order: %+v", orch.Orchestrator.Planners)
+	}
+	if orch.Orchestrator.Executors[0] != "gemini-4-hydrogen" || orch.Orchestrator.Executors[1] != "claude-sonnet-5-5" {
+		t.Fatalf("unexpected executor order: %+v", orch.Orchestrator.Executors)
+	}
+
+	// Orchestrator launch MUST omit --effort (AGY CLI rejects --effort on orchestrator models)
+	// and pass Planner/Executor variants via --settings.
+	args, err := (Codec{}).ArgsFor(
+		domain.Thread{
+			Runtime: "agy",
+			Model:   "gemini-pro-orchestrator-neon",
+			Effort:  domain.EffortHigh,
+			Orchestrator: &domain.OrchestratorConfig{
+				PlannerModel:   "claude-opus-5-5",
+				PlannerEffort:  domain.EffortHigh,
+				ExecutorModel:  "gemini-4-hydrogen",
+				ExecutorEffort: domain.EffortXHigh,
+			},
+		},
+		domain.RuntimeConfig{Effort: domain.EffortMedium},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range args {
+		if a == "--effort" {
+			t.Fatalf("orchestrator args must not include --effort, got %v", args)
+		}
+	}
+	settingsIdx := -1
+	for i, a := range args {
+		if a == "--settings" && i+1 < len(args) {
+			settingsIdx = i + 1
+			break
+		}
+	}
+	if settingsIdx < 0 {
+		t.Fatalf("expected --settings in orchestrator args, got %v", args)
+	}
+	var parsed struct {
+		Orchestrator struct {
+			Planner  string `json:"planner"`
+			Executor string `json:"executor"`
+		} `json:"orchestrator"`
+	}
+	if err := json.Unmarshal([]byte(args[settingsIdx]), &parsed); err != nil {
+		t.Fatalf("invalid --settings JSON %q: %v", args[settingsIdx], err)
+	}
+	if parsed.Orchestrator.Planner != "claude-opus-5-5-high" || parsed.Orchestrator.Executor != "gemini-4-hydrogen-xhigh" {
+		t.Fatalf("unexpected orchestrator settings payload: %+v", parsed.Orchestrator)
+	}
+}

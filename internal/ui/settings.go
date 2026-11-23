@@ -1306,63 +1306,67 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				})
 			}
 
-			// Row C: Default Thinking Level (sleek segmented track matching Permissions & Speed tier)
-			effortLevels := s.effortsForModel(rt, cfg.Model)
-			activeEffort := effortLevels[effortIndex(effortLevels, cfg.Effort)]
-			effortDesc := s.effortDescription(activeEffort)
-			if activeEffort == domain.EffortDefault {
-				if def := s.defaultEffortForModel(rt, cfg.Model); def != domain.EffortDefault {
-					effortDesc += " (" + s.effortLabel(def) + ")"
+			// Row C: Default Thinking Level (or AGY Orchestrator Planner & Executor rows)
+			if s.isAGYOrchestrator(rt, cfg.Model) {
+				s.settingsOrchestratorRows(c, p, rt, cfg, narrow)
+			} else {
+				effortLevels := s.effortsForModel(rt, cfg.Model)
+				activeEffort := effortLevels[effortIndex(effortLevels, cfg.Effort)]
+				effortDesc := s.effortDescription(activeEffort)
+				if activeEffort == domain.EffortDefault {
+					if def := s.defaultEffortForModel(rt, cfg.Model); def != domain.EffortDefault {
+						effortDesc += " (" + s.effortLabel(def) + ")"
+					}
 				}
-			}
-			ui.Column(c).FillWidth().Padding(14, 18).Gap(8).Children(func() {
-				effTop := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
-				if narrow {
-					effTop.Column().AlignItems(ui.Stretch)
-				}
-				effTop.Children(func() {
-					ui.Text(c, s.tr("Thinking level")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
+				ui.Column(c).FillWidth().Padding(14, 18).Gap(8).Children(func() {
+					effTop := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
+					if narrow {
+						effTop.Column().AlignItems(ui.Stretch)
+					}
+					effTop.Children(func() {
+						ui.Text(c, s.tr("Thinking level")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
 
-					ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).AlignItems(ui.Center).
-						Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-						for _, lvl := range effortLevels {
-							stepLvl := lvl
-							active := activeEffort == stepLvl
-							lbl := s.effortLabel(stepLvl)
-							pill := ui.ButtonBase(c.Key("settings-effort-"+rt+"-"+string(stepLvl))).Label(lbl).
-								Height(28).Padding(0, 9).Radius(7).AlignItems(ui.Center).Shrink(0).
-								Cursor(ui.CursorPointer).Transition(p.Transition)
-							switch {
-							case active && stepLvl == domain.EffortUltra:
-								uc := ultraAccentColor(p.Dark)
-								pill.Background(uc.Alpha(0.14)).Border(1, uc.Alpha(0.38))
-							case active:
-								pill.Background(p.SurfaceRaised).Border(1, p.Border)
-							case pill.Hovered():
-								pill.Background(p.SurfaceHover).Border(1, ui.Transparent)
-							default:
-								pill.Background(ui.Transparent).Border(1, ui.Transparent)
-							}
-							pill.Children(func() {
-								txtCol, weight := p.TextMuted, 500
-								if active {
-									txtCol, weight = p.Text, 600
-									if stepLvl == domain.EffortUltra {
-										txtCol = ultraAccentColor(p.Dark)
-									}
+						ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).AlignItems(ui.Center).
+							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+							for _, lvl := range effortLevels {
+								stepLvl := lvl
+								active := activeEffort == stepLvl
+								lbl := s.effortLabel(stepLvl)
+								pill := ui.ButtonBase(c.Key("settings-effort-"+rt+"-"+string(stepLvl))).Label(lbl).
+									Height(28).Padding(0, 9).Radius(7).AlignItems(ui.Center).Shrink(0).
+									Cursor(ui.CursorPointer).Transition(p.Transition)
+								switch {
+								case active && stepLvl == domain.EffortUltra:
+									uc := ultraAccentColor(p.Dark)
+									pill.Background(uc.Alpha(0.14)).Border(1, uc.Alpha(0.38))
+								case active:
+									pill.Background(p.SurfaceRaised).Border(1, p.Border)
+								case pill.Hovered():
+									pill.Background(p.SurfaceHover).Border(1, ui.Transparent)
+								default:
+									pill.Background(ui.Transparent).Border(1, ui.Transparent)
 								}
-								ui.Text(c, lbl).FontSize(12).FontWeight(weight).TextColor(txtCol).SingleLine()
-							}).OnClick(func() {
-								updated := s.settingsDraft.ConfigFor(rt)
-								updated.Effort = stepLvl
-								s.settingsDraft.Runtimes[rt] = updated
-								s.settingsSaved = false
-							})
-						}
+								pill.Children(func() {
+									txtCol, weight := p.TextMuted, 500
+									if active {
+										txtCol, weight = p.Text, 600
+										if stepLvl == domain.EffortUltra {
+											txtCol = ultraAccentColor(p.Dark)
+										}
+									}
+									ui.Text(c, lbl).FontSize(12).FontWeight(weight).TextColor(txtCol).SingleLine()
+								}).OnClick(func() {
+									updated := s.settingsDraft.ConfigFor(rt)
+									updated.Effort = stepLvl
+									s.settingsDraft.Runtimes[rt] = updated
+									s.settingsSaved = false
+								})
+							}
+						})
 					})
+					ui.Text(c, effortDesc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 				})
-				ui.Text(c, effortDesc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-			})
+			}
 		})
 
 		// 4. Runtime & CLI Card
@@ -1498,6 +1502,11 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 	quota := info.Quota
 	hasBuckets := quota != nil && len(quota.Buckets) > 0
 	hasQuotaNote := quota != nil && quota.Note != ""
+	if acc == nil && hasBuckets {
+		// Defensive fallback: if live quota buckets are available while account/read timed out,
+		// still render an account header row instead of showing orphan quota bars.
+		acc = &agent.AccountInfo{LoggedIn: true}
+	}
 	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key")
 
 	s.settingsBoxGroup(c, p, s.tr("Account & quota"), func() {
@@ -1526,7 +1535,10 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 							if acc.Email != "" {
 								primary = acc.Email
 							} else if acc.LoggedIn {
-								primary = s.tr("Signed in") + " · " + s.authMethodDisplay(rt, acc.AuthMethod)
+								primary = s.tr("Signed in")
+								if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" && m != primary {
+									primary += " · " + m
+								}
 							}
 							ui.Text(c, primary).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
 							if acc.Plan != "" {

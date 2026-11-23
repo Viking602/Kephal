@@ -59,7 +59,13 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	if effort := domain.EffectiveEffort(t.Effort, cfg.Effort); effort != "" {
+	if domain.IsOrchestratorModel(model) {
+		// AGY rejects `--effort` on Orchestrator models; Planner and Executor models/efforts
+		// are supplied per-session via `--settings '{"orchestrator":{"planner":"...","executor":"..."}}'`.
+		if settingsJSON := buildAGYOrchestratorSettingsJSON(domain.EffectiveOrchestratorConfig(t.Orchestrator, cfg.Orchestrator)); settingsJSON != "" {
+			args = append(args, "--settings", settingsJSON)
+		}
+	} else if effort := domain.EffectiveEffort(t.Effort, cfg.Effort); effort != "" {
 		args = append(args, "--effort", string(effort))
 	}
 	extra, err := agent.SplitArgs(cfg.ExtraArgs)
@@ -257,7 +263,7 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 			Error          json.RawMessage `json:"error"`
 			Usage          *agyUsage       `json:"usage"`
 			Tool           struct {
-				Name                      string          `json:"name"`
+				Name                      string `json:"name"`
 				Parameters, Output, Error json.RawMessage
 				OutputDelta               string          `json:"output_delta"`
 				Summary                   json.RawMessage `json:"summary"`
@@ -848,8 +854,117 @@ func ParseModelsOutput(raw string) []domain.ModelInfo {
 			out[i].Efforts = ordered
 		}
 	}
+	out = consolidateAGYOrchestratorModels(out)
 	if len(out) > 0 {
 		out[0].IsDefault = true
+	}
+	return out
+}
+
+// agyDefaultPlannerOrder and agyDefaultExecutorOrder mirror AGY CLI 1.5.14+'s
+// built-in Orchestrator role lists, filtered dynamically against the live model catalog.
+var (
+	agyDefaultPlannerOrder  = []string{"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"}
+	agyDefaultExecutorOrder = []string{"gemini-4-hydrogen", "claude-sonnet-5-5"}
+)
+
+func buildAGYOrchestratorSettingsJSON(cfg *domain.OrchestratorConfig) string {
+	norm := domain.NormalizeOrchestratorConfig(cfg)
+	if norm == nil {
+		return ""
+	}
+	planner := domain.OrchestratorVariantID(norm.PlannerModel, norm.PlannerEffort)
+	executor := domain.OrchestratorVariantID(norm.ExecutorModel, norm.ExecutorEffort)
+	if planner == "" && executor == "" {
+		return ""
+	}
+	orch := make(map[string]string, 2)
+	if planner != "" {
+		orch["planner"] = planner
+	}
+	if executor != "" {
+		orch["executor"] = executor
+	}
+	b, err := json.Marshal(map[string]any{"orchestrator": orch})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func consolidateAGYOrchestratorModels(models []domain.ModelInfo) []domain.ModelInfo {
+	var orchIndices []int
+	for i, m := range models {
+		if domain.IsOrchestratorModel(m.ID) {
+			orchIndices = append(orchIndices, i)
+		}
+	}
+	if len(orchIndices) == 0 {
+		return models
+	}
+
+	// Build available base model lookup for filtering eligible Planner / Executor lists.
+	liveByLower := make(map[string]string, len(models))
+	var nonOrchIDs []string
+	for _, m := range models {
+		if domain.IsOrchestratorModel(m.ID) {
+			continue
+		}
+		liveByLower[strings.ToLower(m.ID)] = m.ID
+		nonOrchIDs = append(nonOrchIDs, m.ID)
+	}
+
+	pickRole := func(preferred []string) []string {
+		out := make([]string, 0, len(preferred))
+		for _, want := range preferred {
+			if actual, ok := liveByLower[strings.ToLower(want)]; ok {
+				out = append(out, actual)
+			}
+		}
+		if len(out) == 0 && len(nonOrchIDs) > 0 {
+			return append([]string(nil), nonOrchIDs...)
+		}
+		return out
+	}
+
+	planners := pickRole(agyDefaultPlannerOrder)
+	executors := pickRole(agyDefaultExecutorOrder)
+	roleOpts := &domain.OrchestratorRoleOptions{
+		Planners:  planners,
+		Executors: executors,
+	}
+	if len(planners) > 0 {
+		roleOpts.DefaultPlanner = planners[0]
+	}
+	if len(executors) > 0 {
+		roleOpts.DefaultExecutor = executors[0]
+	}
+
+	firstIdx := orchIndices[0]
+	primary := models[firstIdx]
+	primary.Orchestrator = roleOpts
+	if len(orchIndices) >= 2 {
+		// Multiple orchestrator entries (Neon / Carbon / Argon) collapse into a single
+		// Orchestrator row matching AGY CLI 1.5.14+'s `/model` selector while keeping all
+		// raw IDs as Aliases so existing sessions continue matching seamlessly.
+		primary.Name = "Orchestrator"
+		aliases := make([]string, 0, len(orchIndices)-1)
+		for _, idx := range orchIndices[1:] {
+			aliases = append(aliases, models[idx].ID)
+		}
+		primary.Aliases = aliases
+	}
+
+	out := make([]domain.ModelInfo, 0, len(models)-len(orchIndices)+1)
+	for i, m := range models {
+		if i == firstIdx {
+			out = append(out, primary)
+			continue
+		}
+		if domain.IsOrchestratorModel(m.ID) {
+			continue
+		}
+		out = append(out, m)
 	}
 	return out
 }

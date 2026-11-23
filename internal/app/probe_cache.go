@@ -18,7 +18,7 @@ import (
 
 const (
 	probeCacheFileName = "probe_cache.json"
-	probeCacheVersion  = 3
+	probeCacheVersion  = 4
 	probeFreshTTL      = 5 * time.Minute
 	probeEmptyTTL      = 3 * time.Second
 	probeDiskMaxAge    = 7 * 24 * time.Hour
@@ -40,8 +40,28 @@ func codexQuotaIncomplete(info agent.Info) bool {
 	if info.Quota != nil && info.Quota.Note != "" {
 		return true
 	}
+	if info.Available && info.Account == nil {
+		return true
+	}
 	expectsQuota := info.Account == nil || (info.Account.LoggedIn && info.Account.AuthMethod == "chatgpt")
 	return info.Available && expectsQuota && (info.Quota == nil || len(info.Quota.Buckets) == 0)
+}
+
+func runtimeQuotaIncomplete(rt string, info agent.Info) bool {
+	switch rt {
+	case "codex":
+		return codexQuotaIncomplete(info)
+	case "agy":
+		if !info.Available {
+			return false
+		}
+		if info.Quota != nil && info.Quota.Note != "" {
+			return true
+		}
+		return info.Account != nil && !hasQuotaData(info.Quota)
+	default:
+		return false
+	}
 }
 
 func hasQuotaData(q *agent.QuotaInfo) bool {
@@ -72,11 +92,28 @@ func recentQuota(q *agent.QuotaInfo, now time.Time) bool {
 	return true
 }
 
+func sameQuotaAccount(rt string, cur, prev *agent.AccountInfo) bool {
+	if cur == nil || prev == nil || !cur.LoggedIn || !prev.LoggedIn {
+		return false
+	}
+	if rt == "codex" {
+		return cur.Email != "" && *cur == *prev
+	}
+	return cur.Email != "" && strings.EqualFold(cur.Email, prev.Email)
+}
+
 func retainCodexQuota(info *agent.Info, previous agent.Info, now time.Time) {
+	retainRuntimeQuota("codex", info, previous, now)
+}
+
+func retainRuntimeQuota(rt string, info *agent.Info, previous agent.Info, now time.Time) {
+	if rt == "codex" && info.Available && previous.Available && info.Account == nil && previous.Account != nil && previous.Account.LoggedIn {
+		accCopy := *previous.Account
+		info.Account = &accCopy
+	}
 	live := info.Quota
 	if !info.Available || !previous.Available || (live != nil && len(live.Buckets) > 0) ||
-		info.Account == nil || !info.Account.LoggedIn || info.Account.Email == "" ||
-		previous.Account == nil || *info.Account != *previous.Account || !recentQuota(previous.Quota, now) {
+		!sameQuotaAccount(rt, info.Account, previous.Account) || !recentQuota(previous.Quota, now) {
 		return
 	}
 	lastKnown := *previous.Quota
@@ -155,7 +192,7 @@ func loadProbeCacheEntries(dataDir string, settings domain.RuntimeSettings) map[
 		if entry.Info.Path != "" {
 			entry.Info.Path = platform.CanonicalPath(entry.Info.Path)
 		}
-		if rt == "codex" {
+		if rt == "codex" || rt == "agy" {
 			entry.Info = cachedCodexInfo(entry.Info, now)
 		}
 		out[rt] = cachedProbe{

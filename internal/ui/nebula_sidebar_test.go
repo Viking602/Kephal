@@ -2,6 +2,7 @@ package ui
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -497,5 +498,376 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("钩子拦截") || !tt.HasText("blocked rm -rf by guard hook") {
 		t.Fatalf("expected failed hook to surface inline with reason, texts=%v", tt.Texts())
+	}
+}
+
+func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
+	now := time.Now().UTC()
+	s := nebulaDemoDesktop("light")
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+
+	thID := s.snapshot.Threads[0].ID
+	s.selected = thID
+	runID := "run-sub-redesign"
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-82 * time.Second),
+		StartedAt: now.Add(-82 * time.Second),
+	}}
+
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "sr-in", RunID: runID, Kind: "input", Title: "User", Text: "审查设置弹窗和 Hook 收纳改动，重点看焦点隔离与渲染边界。"},
+		{Seq: 2, ID: "sr-r1", RunID: runID, Kind: "tool", Title: "Read", Status: "completed", StartedAt: now.Add(-80 * time.Second), EndedAt: now.Add(-79 * time.Second), Text: `{"file_path":"internal/ui/settings.go"}`},
+		{Seq: 3, ID: "sr-hk1", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"postToolUse","durationMs":14}`},
+		{Seq: 4, ID: "sr-g1", RunID: runID, Kind: "tool", Title: "Grep", Status: "completed", StartedAt: now.Add(-78 * time.Second), EndedAt: now.Add(-77 * time.Second), Text: `{"pattern":"TestSettingsModal|\\.Modal\\(\\)","path":"internal/ui"}`},
+		// 5 parallel Codex subagents with interleaved preToolUse/postToolUse hooks — must coalesce into ONE group!
+		{
+			Seq: 5, ID: "sr-sub1", RunID: runID, Kind: "tool", Title: "collab:subAgent", Status: "completed",
+			StartedAt: now.Add(-77 * time.Second), EndedAt: now.Add(-2 * time.Second),
+			Text: `{"provider":"codex","tool":"subAgent","agentPath":"/root/assumption_review","role":"assumption_review","nickname":"Feynman","model":"gpt-6.2-sol","reasoningEffort":"max","_stepCount":33,"output":"阻断项 Settings 改成覆盖层后，聊天区仍在后台运行，遮罩缺少 MyGo 的 .Modal()。[settings.go](/Users/viking/GolandProjects/Akivili/internal/ui/settings.go:134)"}`,
+		},
+		{Seq: 6, ID: "sr-hk2", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"preToolUse","durationMs":8}`},
+		{
+			Seq: 7, ID: "sr-sub2", RunID: runID, Kind: "tool", Title: "collab:subAgent", Status: "completed",
+			StartedAt: now.Add(-65 * time.Second), EndedAt: now.Add(-3 * time.Second),
+			Text: `{"provider":"codex","tool":"subAgent","agentPath":"/root/composition_review","role":"composition_review","nickname":"Russell","model":"gpt-6.2-sol","reasoningEffort":"max","_stepCount":26,"output":"Two concrete issues in the frozen candidate: modal focus scoping and backdrop corner clipping."}`,
+		},
+		{Seq: 8, ID: "sr-hk3", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"postToolUse","durationMs":19}`},
+		{
+			Seq: 9, ID: "sr-sub3", RunID: runID, Kind: "tool", Title: "collab:subAgent", Status: "inProgress",
+			StartedAt: now.Add(-55 * time.Second),
+			Text:      `{"provider":"codex","tool":"subAgent","agentPath":"/root/state_review","role":"state_review","model":"gpt-6.2-sol","reasoningEffort":"max","_stepCount":14,"_steps":[{"tool":"Read","target":"internal/ui/layout.go"}]}`,
+		},
+		{Seq: 10, ID: "sr-hk4", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"postToolUse","durationMs":11}`},
+		{
+			Seq: 11, ID: "sr-sub4", RunID: runID, Kind: "tool", Title: "collab:subAgent", Status: "inProgress",
+			StartedAt: now.Add(-47 * time.Second),
+			Text:      `{"provider":"codex","tool":"subAgent","agentPath":"/root/scale_review","role":"scale_review","model":"gpt-6.2-sol","reasoningEffort":"max"}`,
+		},
+		{Seq: 12, ID: "sr-hk5", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"postToolUse","durationMs":12}`},
+		{
+			Seq: 13, ID: "sr-sub5", RunID: runID, Kind: "tool", Title: "collab:subAgent", Status: "completed",
+			StartedAt: now.Add(-40 * time.Second), EndedAt: now.Add(-8 * time.Second),
+			Text: `{"provider":"codex","tool":"subAgent","agentPath":"/root/path_review","role":"path_review","nickname":"Arendt","model":"gpt-6.2-sol","reasoningEffort":"max","_stepCount":7,"output":"No high-severity security blocker found. [runtime_events.go](/tmp/akivili-source-check-una2v1au/source/internal/ui/runtime_ev..."}`,
+		},
+		{Seq: 14, ID: "sr-test", RunID: runID, Kind: "tool", Title: "Bash", Status: "inProgress", StartedAt: now.Add(-4 * time.Second), Text: `{"command":"go test ./internal/ui -run TestSettings"}`},
+		{Seq: 15, ID: "sr-asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "正在汇总多视角审查结论：已确认设置弹窗遮罩需要补充 `.Modal()` 焦点隔离，其余回归用例正在验证中。"},
+	}
+
+	// 1. Structural assertions: hooks did not fragment subagents, subagents stay inside work-hdr, and zero top-level subagent spam.
+	rows := s.buildTimelineRows(thID, v.history)
+	var hdr *timelineRow
+	for i := range rows {
+		if rows[i].kind == timelineRowSubagentGroup {
+			t.Fatalf("subagent group must stay folded inside work-hdr, never at top level")
+		}
+		if rows[i].kind == timelineRowWorkHeader && rows[i].runID == runID {
+			hdr = &rows[i]
+		}
+	}
+	if hdr == nil {
+		t.Fatal("missing work-hdr for live subagent turn")
+	}
+	subGroups := 0
+	for _, f := range hdr.folded {
+		if f.kind == timelineRowSubagentGroup {
+			subGroups++
+			if len(f.tools) != 5 {
+				t.Fatalf("expected all 5 hook-interleaved subagents merged into 1 group, got group size %d", len(f.tools))
+			}
+		}
+	}
+	if subGroups != 1 {
+		t.Fatalf("expected exactly 1 coalesced subagent group inside folded trace, got %d", subGroups)
+	}
+
+	// 2. Content-first collapsed state: main reply (正文) is immediately visible; subagents are NOT dumped inline.
+	tt := ui.NewTester(s.view, 1280, 860)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	if !tt.HasText("正在汇总多视角审查结论") {
+		t.Fatalf("main conversation prose (正文) must be immediately visible in collapsed state, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("5 个子智能体") {
+		t.Fatalf("expected compact '5 个子智能体' chip on work bar, texts=%v", tt.Texts())
+	}
+	if tt.HasText("Feynman") || tt.HasText("Arendt") {
+		t.Fatal("subagent rows must stay folded by default so main prose comes first")
+	}
+
+	dir := os.Getenv("AKIVLI_SUBAGENT_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "sub-1-collapsed-content-first-light", tt)
+	}
+
+	// 3. Expanded state: unified trace with ZERO divider row, deduplicated names, zero /root/ noise, zero raw markdown URLs.
+	v.expanded["work-hdr/"+runID] = true
+	tt.Frame()
+
+	for _, lr := range s.timelineListRows(thID, v) {
+		if strings.HasSuffix(lr.key, "/divider") {
+			t.Fatalf("expanded work trace must not insert a dividing line row: %q", lr.key)
+		}
+	}
+	for _, want := range []string{"5 个子智能体", "Feynman", "assumption_review", "Russell", "state_review", "scale_review", "Arendt", "settings.go", "正在汇总多视角审查结论"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expanded subagent group missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"/root/assumption_review", "/root/scale_review", "/root/path_review", "(/Users/viking", "(/tmp/akivili", "查看会话"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("expanded subagent row must not leak noisy text %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "sub-2-expanded-unified-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "sub-3-expanded-unified-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// 4. Clicking a compact subagent row opens the dedicated right-side subagentPanel with full model & markdown details.
+	if err := tt.Click("Feynman"); err != nil {
+		t.Fatalf("clicking Feynman row failed: %v", err)
+	}
+	tt.Frame()
+	if !s.subagentPanelOpen || s.selectedSubagentID != "sr-sub1" {
+		t.Fatalf("expected side panel open for sr-sub1, open=%v sel=%q", s.subagentPanelOpen, s.selectedSubagentID)
+	}
+	if !tt.HasText("gpt-6.2-sol · max") || !tt.HasText("1/5") {
+		t.Fatalf("expected clean metadata & pager inside floating subagent side panel, texts=%v", tt.Texts())
+	}
+	for _, panelNoise := range []string{"任务提示已由运行时省略或加密", "同 agent", "由 Codex 委派 → Codex 执行"} {
+		if tt.HasText(panelNoise) {
+			t.Fatalf("redesigned subagent side panel must not render low-signal noise %q, texts=%v", panelNoise, tt.Texts())
+		}
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "sub-4-panel-open-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "sub-5-panel-open-dark", tt)
+	}
+}
+
+func TestRepeatedInterruptContinueStopNoDuplicateDividers(t *testing.T) {
+	now := time.Now().UTC()
+	s := nebulaDemoDesktop("light")
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+
+	thID := s.snapshot.Threads[0].ID
+	s.selected = thID
+	s.snapshot.Runs = []domain.Run{
+		{ID: "run-stop-1", ThreadID: thID, Kind: "agent", State: domain.Interrupted, StartedAt: now.Add(-60 * time.Second), FinishedAt: now.Add(-18 * time.Second)},
+		{ID: "run-stop-2", ThreadID: thID, Kind: "agent", State: domain.Interrupted, StartedAt: now.Add(-12 * time.Second), FinishedAt: now.Add(-8 * time.Second)},
+	}
+
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "st1/in", RunID: "run-stop-1", Kind: "input", Title: "User", Text: "帮我跑完测试并提交代码"},
+		{Seq: 2, ID: "st1/t1", RunID: "run-stop-1", Kind: "tool", Title: "File changes", Status: "completed", Text: "internal/ui/runtime_events.go\n@@ -1,2 +1,4 @@\n-old\n+new1\n+new2\n"},
+		{Seq: 3, ID: "st1/t2", RunID: "run-stop-1", Kind: "tool", Title: "Shell · go test ./...", Status: "completed (0)", StartedAt: now.Add(-45 * time.Second), EndedAt: now.Add(-22 * time.Second), Text: "ok akivli/internal/ui 23s"},
+		{Seq: 4, ID: "st1/res", RunID: "run-stop-1", Kind: "result", Status: string(domain.Interrupted), Text: "Codex confirmed interruption."},
+		// User clicked "继续", then interrupted again after 4s with 0 steps + 3 hooks + 1 warning
+		{Seq: 5, ID: "st2/in", RunID: "run-stop-2", Kind: "input", Title: "User", Text: "继续"},
+		{Seq: 6, ID: "st2/hk1", RunID: "run-stop-2", Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"sessionStart","durationMs":12}`},
+		{Seq: 7, ID: "st2/hk2", RunID: "run-stop-2", Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"userPromptSubmit","durationMs":18}`},
+		{Seq: 8, ID: "st2/hk3", RunID: "run-stop-2", Kind: "event", Title: "hook", Status: "completed", Text: `{"eventName":"stop","durationMs":9}`},
+		{Seq: 9, ID: "st2/warn", RunID: "run-stop-2", Kind: "diagnostic", Title: "warning", Status: "completed", Text: `{"message":"turn interrupted by user"}`},
+		{Seq: 10, ID: "st2/res", RunID: "run-stop-2", Kind: "result", Status: string(domain.Interrupted), Text: "Codex confirmed interruption."},
+	}
+
+	// Verify structural invariants:
+	// 1. Each interrupted run emits ONE unified timelineRowInterruptedBar and ZERO duplicate timelineRowWorkHeader.
+	// 2. Only the latest stopped run shows the Continue CTA; superseded historical interrupted runs omit stale Continue.
+	// 3. Hooks & warnings anchor directly on the unified interrupted bar.
+	rows := s.buildTimelineRows(thID, v.history)
+	var stop1Bar, stop2Bar *timelineRow
+	for i := range rows {
+		r := &rows[i]
+		if r.kind == timelineRowWorkHeader && (r.runID == "run-stop-1" || r.runID == "run-stop-2") {
+			t.Fatalf("interrupted run %q must not emit a duplicate timelineRowWorkHeader", r.runID)
+		}
+		if r.kind == timelineRowInterruptedBar && r.runID == "run-stop-1" {
+			stop1Bar = r
+		}
+		if r.kind == timelineRowInterruptedBar && r.runID == "run-stop-2" {
+			stop2Bar = r
+		}
+	}
+	if stop1Bar == nil || stop2Bar == nil {
+		t.Fatalf("expected unified interrupted bars for both runs, got stop1=%v stop2=%v", stop1Bar != nil, stop2Bar != nil)
+	}
+	if stop1Bar.showContinue {
+		t.Fatal("superseded earlier interrupted run must not keep a stale Continue button")
+	}
+	if !stop2Bar.showContinue {
+		t.Fatal("latest interrupted run must show the Continue button")
+	}
+	if len(stop2Bar.hooks) != 3 || len(stop2Bar.warnings) != 1 {
+		t.Fatalf("expected hooks (3) and warnings (1) anchored on unified interrupted bar, got hooks=%d warnings=%d", len(stop2Bar.hooks), len(stop2Bar.warnings))
+	}
+
+	tt := ui.NewTester(s.view, 1240, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// Exactly ONE "继续" button (only on the latest stopped turn, not duplicated on the superseded turn).
+	contBtns := 0
+	for _, node := range tt.AccessAll() {
+		if node.Role == ui.RoleButton && node.Name == "继续" {
+			contBtns++
+		}
+	}
+	if contBtns != 1 {
+		t.Fatalf("expected exactly 1 Continue button (on latest stopped turn only), got %d", contBtns)
+	}
+
+	if dir := os.Getenv("AKIVLI_INTR_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "intr-1-collapsed-light", tt)
+		v.expanded["work-hdr/run-stop-1"] = true
+		tt.Frame()
+		saveSnapshot(t, dir, "intr-2-expanded-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "intr-3-expanded-dark", tt)
+	}
+}
+
+func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
+	now := time.Now().UTC()
+	s := nebulaDemoDesktop("light")
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.prefs.SidebarHidden = false
+	s.prefs.ReduceMotion = false
+	s.snapshot.Approvals = nil
+
+	if len(s.snapshot.Threads) < 2 {
+		t.Fatalf("expected at least 2 demo threads, got %d", len(s.snapshot.Threads))
+	}
+	th1 := s.snapshot.Threads[0]
+	th2 := s.snapshot.Threads[1]
+	s.selected = th1.ID
+	s.sessions[th1.ID] = &sessionView{
+		history: []domain.Entry{
+			{Seq: 1, ID: "a-in", RunID: "run-a", Kind: "input", Title: "User", Text: "启动子智能体分析"},
+			{
+				Seq: 2, ID: "a-sub", RunID: "run-a", Kind: "tool", Title: "collab:subAgent", Status: "completed",
+				StartedAt: now.Add(-15 * time.Second), EndedAt: now.Add(-2 * time.Second),
+				Text: `{"provider":"codex","tool":"subAgent","nickname":"Feynman","role":"audit","output":"分析完成"}`,
+			},
+			{Seq: 3, ID: "a-asst", RunID: "run-a", Kind: "assistant", Title: "Codex", Status: "completed", Text: "已完成分析。"},
+		},
+		expanded: map[string]bool{},
+	}
+
+	// Render with ReduceMotion=false so panel open/close animations actively interpolate.
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+
+	// 1. Subagent side panel smoothly animates open and closed.
+	s.selectedSubagentID = "a-sub"
+	s.subagentPanelOpen = true
+	tt.Frame()
+	tt.Advance(80 * time.Millisecond)
+	midCloseBtn, okMid := tt.AccessByRole(ui.RoleButton, "关闭")
+	if !okMid {
+		t.Fatal("expected subagent panel close button mid-open animation")
+	}
+	tt.Advance(220 * time.Millisecond)
+	fullCloseBtn, okFull := tt.AccessByRole(ui.RoleButton, "关闭")
+	if !okFull {
+		t.Fatal("expected subagent panel settled open")
+	}
+	// As the right-side panel slides left into view, its close button X moves leftward (or stabilizes).
+	if midCloseBtn.Bounds.X < fullCloseBtn.Bounds.X-1 {
+		t.Fatalf("expected right panel to slide inward from right, midX=%.1f fullX=%.1f", midCloseBtn.Bounds.X, fullCloseBtn.Bounds.X)
+	}
+
+	// Close subagent panel: stays animating mid-flight at 70ms, then unmounts cleanly after 180ms.
+	s.subagentPanelOpen = false
+	tt.Frame()
+	tt.Advance(70 * time.Millisecond)
+	if _, stillClosing := tt.AccessByRole(ui.RoleButton, "关闭"); !stillClosing {
+		t.Fatal("expected subagent panel to animate out rather than disappearing instantaneously on close")
+	}
+	tt.Advance(180 * time.Millisecond)
+	if _, stillOpen := tt.AccessByRole(ui.RoleButton, "关闭"); stillOpen {
+		t.Fatal("expected subagent panel to unmount completely after close animation completes")
+	}
+
+	// 2. Open ALL session-scoped side panels on Thread 1 (Subagent + Workspace + Bottom Drawer).
+	s.selectedSubagentID = "a-sub"
+	s.subagentPanelOpen = true
+	s.prefs.ShowWorkspace = true
+	s.prefs.ShowChecks = true
+	s.imageViewer.open = true
+	tt.Frame()
+	tt.Advance(260 * time.Millisecond)
+	if !tt.HasText("Feynman") {
+		t.Fatal("expected Thread 1 subagent panel visible before switching threads")
+	}
+
+	// 3. Switch to Thread 2: ALL session-scoped sidebars/drawers MUST close immediately with zero ghosting,
+	// while the global left navigation sidebar stays open.
+	s.selectThread(th2)
+	if s.subagentPanelOpen || s.selectedSubagentID != "" || s.prefs.ShowWorkspace || s.prefs.ShowChecks || s.imageViewer.open {
+		t.Fatalf("switching thread must close all session-scoped panels: sub=%v sel=%q ws=%v chk=%v img=%v",
+			s.subagentPanelOpen, s.selectedSubagentID, s.prefs.ShowWorkspace, s.prefs.ShowChecks, s.imageViewer.open)
+	}
+	if s.prefs.SidebarHidden {
+		t.Fatal("global left navigation sidebar must remain open when switching threads")
+	}
+	tt.Frame()
+	if tt.HasText("Feynman") {
+		t.Fatal("previous thread's subagent panel must not ghost onto the newly selected thread")
+	}
+	if _, hasWSClose := tt.AccessByRole(ui.RoleButton, "隐藏工作区"); hasWSClose {
+		t.Fatal("previous thread's workspace panel must not ghost onto the newly selected thread")
+	}
+
+	// 4. Opening New Session also closes any open session-scoped sidebars.
+	s.prefs.ShowWorkspace = true
+	s.prefs.ShowChecks = true
+	s.subagentPanelOpen = true
+	tt.Frame()
+	s.openNew()
+	if s.subagentPanelOpen || s.prefs.ShowWorkspace || s.prefs.ShowChecks {
+		t.Fatalf("openNew must close all session-scoped side panels: sub=%v ws=%v chk=%v",
+			s.subagentPanelOpen, s.prefs.ShowWorkspace, s.prefs.ShowChecks)
+	}
+
+	// 5. Left navigation sidebar smoothly animates hide/show via Cmd+B.
+	s.composingNew = false
+	s.selectThread(th2)
+	tt.Frame()
+	s.prefs.SidebarHidden = true
+	tt.Frame()
+	tt.Advance(70 * time.Millisecond)
+	if !tt.HasText("新建会话") {
+		t.Fatal("expected left sidebar to animate smoothly out mid-close")
+	}
+	tt.Advance(180 * time.Millisecond)
+	if tt.HasText("新建会话") {
+		t.Fatal("expected left sidebar to hide completely after close animation")
 	}
 }
