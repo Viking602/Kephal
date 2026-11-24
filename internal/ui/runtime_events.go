@@ -978,14 +978,14 @@ func (s *desktop) turnHooks(c *ui.Context, p palette, key string, entries []doma
 		label = fmt.Sprintf("钩子 (%d)", total)
 	}
 	btn := ui.ButtonBase(c.Key(key+"/hooks")).Label(label).
-		Height(20).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+		Height(20).Padding(0, 5).Gap(3.5).Radius(6).AlignItems(ui.Center).Shrink(0).
 		Cursor(ui.CursorPointer).Transition(p.Transition)
 	state := ui.Local(btn, "hooks-pop", func() turnHooksPopoverState { return turnHooksPopoverState{} })
 	if btn.Clicked() {
 		state.open = !state.open
 	}
 
-	fg := p.TextSubtle
+	fg := p.TextSubtle.Alpha(0.78)
 	if failed > 0 {
 		fg = p.FailAccent
 		btn.Background(p.Danger.Alpha(0.11))

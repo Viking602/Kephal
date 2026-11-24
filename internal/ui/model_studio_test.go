@@ -8,9 +8,7 @@ import (
 
 	"akivli/internal/domain"
 	agent "akivli/internal/runtime"
-	"akivli/internal/workspace"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 )
 
 func nebulaDemoDesktop(appearance string) *desktop {
@@ -78,18 +76,26 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			baseSpan := baseSliderY - baseSearchY
 
 			// Verify strictly fixed panel geometry across All, Frequent, Claude, AGY, and empty search (R-19).
-			for _, tab := range []string{"", "frequent", "claude", "agy"} {
-				s.modelProviderTab = tab
-				s.modelSearch = ""
-				tt.Frame()
+			for _, tab := range []struct{ label, id string }{
+				{"全部模型", ""},
+				{"常用", "frequent"},
+				{"Claude Code", "claude"},
+				{"AGY", "agy"},
+			} {
+				if err := tt.Click(tab.label); err != nil {
+					t.Fatalf("click %q: %v", tab.label, err)
+				}
+				if s.modelProviderTab != tab.id {
+					t.Fatalf("click %q selected tab %q, want %q", tab.label, s.modelProviderTab, tab.id)
+				}
 				s2, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
 				sl2, ok2 := tt.AccessByRole(ui.RoleSlider, "思考等级")
 				if !ok1 || !ok2 {
-					t.Fatalf("tab %q missing search/slider", tab)
+					t.Fatalf("tab %q missing search/slider", tab.label)
 				}
 				if math.Abs(float64(s2.Bounds.Y-baseSearchY)) > 0.5 || math.Abs(float64((sl2.Bounds.Y-s2.Bounds.Y)-baseSpan)) > 0.5 {
 					t.Fatalf("tab %q changed fixed panel height: searchY=%.1f->%.1f span=%.1f->%.1f",
-						tab, baseSearchY, s2.Bounds.Y, baseSpan, sl2.Bounds.Y-s2.Bounds.Y)
+						tab.label, baseSearchY, s2.Bounds.Y, baseSpan, sl2.Bounds.Y-s2.Bounds.Y)
 				}
 			}
 
@@ -365,352 +371,6 @@ func TestNebulaWorkbenchLocksToolbarBannerSettledAndShortcuts(t *testing.T) {
 	tt.Key(ui.Cmd, ui.KeyM)
 	if s.modelPopOpen {
 		t.Fatal("second Ctrl+M shortcut should close model picker")
-	}
-}
-
-func TestNebulaGlassVisualSnapshots(t *testing.T) {
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir == "" {
-		t.Skip("AKIVLI_SNAPSHOT_DIR not set; skipping visual snapshot generation")
-	}
-
-	for _, appearance := range []string{"dark", "light"} {
-		// 1. Main Workbench (settled collapsed, picker open above composer right-aligned to capsule)
-		s := nebulaDemoDesktop(appearance)
-		s.modelPopOpen = true
-		s.modelProviderTab = "codex"
-		tt := ui.NewTester(s.view, 1420, 880)
-		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		tt.Advance(350 * time.Millisecond)
-		saveSnapshot(t, dir, "01-workbench-"+appearance, tt)
-
-		// 2. Workbench with settled expanded & Ultra Flow Capsule active
-		s.prefs.SettledCollapsed = false
-		s.snapshot.Threads[0].Effort = domain.EffortUltra
-		tt.Frame()
-		tt.Advance(350 * time.Millisecond)
-		saveSnapshot(t, dir, "02-workbench-settled-ultra-"+appearance, tt)
-
-		// 3. Picker state: Browse Claude while committed stays Codex Ultra (R-29)
-		s.modelProviderTab = "claude"
-		tt.Frame()
-		tt.Advance(350 * time.Millisecond)
-		saveSnapshot(t, dir, "03-picker-browse-other-"+appearance, tt)
-
-		// 4. Picker state: No-effort model (Claude Haiku 5.5 -> full-width "默认" pill, R-22)
-		s.snapshot.Threads[0].Runtime = "claude"
-		s.snapshot.Threads[0].Model = "haiku"
-		s.snapshot.Threads[0].Effort = domain.EffortDefault
-		tt.Frame()
-		tt.Advance(350 * time.Millisecond)
-		saveSnapshot(t, dir, "04-picker-no-effort-"+appearance, tt)
-
-		// 5. Picker state: Unified search ("gem", R-25)
-		s.snapshot.Threads[0].Runtime = "codex"
-		s.snapshot.Threads[0].Model = "gpt-6.2-sol"
-		s.snapshot.Threads[0].Effort = domain.EffortHigh
-		s.modelProviderTab = ""
-		s.modelSearch = "gem"
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "05-picker-search-"+appearance, tt)
-
-		// 6. Picker state: Uninstalled agent install card (R-26)
-		s.modelSearch = ""
-		s.probes["agy"] = agent.Info{Name: "AGY", Available: false, Diagnostic: "Not installed"}
-		s.modelProviderTab = "agy"
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "06-picker-uninstalled-"+appearance, tt)
-
-		// 7. Picker state: ⋯ agent menu overlay (R-27)
-		s.modelProviderTab = "claude"
-		s.modelAgentMenuRT = "claude"
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "07-picker-agent-menu-"+appearance, tt)
-		s.modelAgentMenuRT = ""
-
-		// 8. Picker state: ＋ Manage Agents overlay (R-27)
-		s.modelManageOpen = true
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "08-picker-manage-agents-"+appearance, tt)
-		s.modelManageOpen = false
-
-		// 9. Picker state: Task read-only amber lock bar (R-34)
-		s.snapshot.Threads[0].TaskID = "task-99"
-		s.snapshot.Threads[0].Role = "implementer"
-		s.modelProviderTab = "codex"
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "09-picker-task-readonly-"+appearance, tt)
-		s.snapshot.Threads[0].TaskID = ""
-		s.snapshot.Threads[0].Role = ""
-
-		// 10. Disconnected amber top banner + disabled capsule (R-33, R-41)
-		s.modelPopOpen = false
-		s.connected = false
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "10-disconnected-banner-"+appearance, tt)
-
-		// 11. Reconnected green top banner (R-41)
-		s.connected = true
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "11-reconnected-banner-"+appearance, tt)
-		s.reconnectedUntil = time.Time{}
-
-		// 12. New Session canvas with picker open (R-38)
-		sNew := nebulaDemoDesktop(appearance)
-		sNew.openNew()
-		sNew.newModelPopOpen = true
-		sNew.modelProviderTab = "codex"
-		ttNew := ui.NewTester(sNew.view, 1420, 880)
-		ttNew.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttNew.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttNew.Frame()
-		ttNew.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "12-new-session-"+appearance, ttNew)
-
-		// 13. Settings Appearance & Agents pages (Stage 6)
-		sSet := nebulaDemoDesktop(appearance)
-		sSet.openSettings(0, "")
-		ttSet := ui.NewTester(sSet.view, 1420, 880)
-		ttSet.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttSet.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttSet.Frame()
-		saveSnapshot(t, dir, "13-settings-appearance-"+appearance, ttSet)
-
-		sSet.openSettings(1, "codex")
-		ttSet.Frame()
-		saveSnapshot(t, dir, "14-settings-agents-"+appearance, ttSet)
-
-		// 14. Narrow window layout (960×700)
-		sNar := nebulaDemoDesktop(appearance)
-		sNar.modelPopOpen = true
-		sNar.modelProviderTab = "codex"
-		ttNar := ui.NewTester(sNar.view, 960, 700)
-		ttNar.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttNar.Frame()
-		ttNar.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "15-narrow-layout-"+appearance, ttNar)
-
-		// --- D-full-spec Remaining Screens Coverage (Spec Section 10) ---
-		now := time.Now()
-
-		// 16. Workbench Running + Execution Track + Soft Danger Stop Button
-		sRun := nebulaDemoDesktop(appearance)
-		sRun.snapshot.Runs = []domain.Run{{ID: "run-live", ThreadID: "thr-1", State: domain.Running, CreatedAt: now.Add(-42 * time.Second)}}
-		svRun := sRun.session("thr-1")
-		svRun.history = append(svRun.history,
-			domain.Entry{ID: "e-plan", RunID: "run-live", Kind: "plan", Title: "Plan", Text: "[completed] 检查主题 token 对比度\n[in_progress] 升级工作区与终端抽屉\n[pending] 运行全量测试并导出截图"},
-			domain.Entry{ID: "e-tool-live", RunID: "run-live", Kind: "tool", Title: "Shell", Status: "running", Text: `{"command":"go test ./internal/ui/..."}`},
-		)
-		svRun.planCapsuleOpen = true
-		ttRun := ui.NewTester(sRun.view, 1420, 880)
-		ttRun.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttRun.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttRun.Frame()
-		saveSnapshot(t, dir, "16-workbench-running-track-"+appearance, ttRun)
-
-		// 17. Workbench Command Approval + Extra Permission Card
-		sApp := nebulaDemoDesktop(appearance)
-		sApp.snapshot.Approvals = []domain.Approval{
-			{ID: "app-cmd", ThreadID: "thr-1", RunID: "run-1", Method: "item/commandExecution/requestApproval", Summary: "git push --force-with-lease origin feat/nebula-full", State: "pending"},
-			{ID: "app-perm", ThreadID: "thr-1", RunID: "run-1", Method: "item/permissions/requestApproval", Summary: "Allow outbound HTTPS network access to api.github.com", State: "pending"},
-		}
-		ttApp := ui.NewTester(sApp.view, 1420, 880)
-		ttApp.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttApp.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttApp.Frame()
-		saveSnapshot(t, dir, "17-workbench-approval-"+appearance, ttApp)
-
-		// 18. Workbench Needs-Confirm (NeedsReconcile) + Ask-User Question + Failed Card
-		sRec := nebulaDemoDesktop(appearance)
-		sRec.snapshot.Runs = []domain.Run{{ID: "run-rec", ThreadID: "thr-1", State: domain.NeedsReconcile, Detail: "主程序已退出，当前回合已终止"}}
-		svRec := sRec.session("thr-1")
-		svRec.history = append(svRec.history,
-			domain.Entry{ID: "e-fail-1", RunID: "run-old", Kind: "result", Status: string(domain.Failed), Text: "exit status 1: internal/ui/theme.go:42: undefined: ui.InvalidColor\nFAIL akivli/internal/ui [build failed]"},
-		)
-		sRec.snapshot.Approvals = []domain.Approval{
-			{
-				ID: "app-q", ThreadID: "thr-1", RunID: "run-rec", Method: "item/tool/requestUserInput", State: "pending",
-				Summary: `{"questions":[{"id":"q1","header":"部署策略","question":"是否保留工作区右侧并排差异默认展开？","options":[{"label":"仅在查看文件变更时展开","description":"保持主对话区 760px 居中视野"},{"label":"始终固定展开","description":"宽屏下随时预览代码变更"}]}]}`,
-			},
-		}
-		ttRec := ui.NewTester(sRec.view, 1420, 880)
-		ttRec.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttRec.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttRec.Frame()
-		saveSnapshot(t, dir, "18-workbench-reconcile-failed-question-"+appearance, ttRec)
-
-		// 19. Sidebar Multi-Select Project Filter + Empty No-Project State
-		sFilt := nebulaDemoDesktop(appearance)
-		sFilt.filterMenuOpen = true
-		ttFilt := ui.NewTester(sFilt.view, 1420, 880)
-		ttFilt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttFilt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttFilt.Frame()
-		saveSnapshot(t, dir, "19-sidebar-project-filter-"+appearance, ttFilt)
-
-		sEmpty := nebulaDemoDesktop(appearance)
-		sEmpty.snapshot.Projects = nil
-		sEmpty.snapshot.Threads = nil
-		sEmpty.selected = ""
-		ttEmpty := ui.NewTester(sEmpty.view, 1420, 880)
-		ttEmpty.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttEmpty.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttEmpty.Frame()
-		saveSnapshot(t, dir, "20-sidebar-empty-noproject-"+appearance, ttEmpty)
-
-		// 20. Popovers: Header Quota Snapshot, Context Window, Session Telemetry
-		sPop := nebulaDemoDesktop(appearance)
-		codexP := sPop.probes["codex"]
-		codexP.Account = &agent.AccountInfo{Plan: "ChatGPT Pro", Email: "dev@akivili.app"}
-		codexP.Quota = &agent.QuotaInfo{
-			Buckets: []agent.QuotaBucket{
-				{Label: "5h window", UsedPercent: 38, WindowMinutes: 300, ResetsAt: now.Add(2*time.Hour + 15*time.Minute).Unix()},
-				{Label: "Weekly", UsedPercent: 24, WindowMinutes: 10080, ResetsAt: now.Add(72 * time.Hour).Unix()},
-			},
-		}
-		sPop.probes["codex"] = codexP
-		claudeP := sPop.probes["claude"]
-		claudeP.Account = &agent.AccountInfo{Plan: "Claude Max"}
-		claudeP.Quota = &agent.QuotaInfo{
-			Buckets: []agent.QuotaBucket{
-				{Label: "5h window", UsedPercent: 68, WindowMinutes: 300, ResetsAt: now.Add(95 * time.Minute).Unix()},
-				{Label: "Weekly", UsedPercent: 82, WindowMinutes: 10080, ResetsAt: now.Add(30 * time.Hour).Unix()},
-			},
-		}
-		sPop.probes["claude"] = claudeP
-		sPop.quotaPopOpen = true
-		ttPop := ui.NewTester(sPop.view, 1420, 880)
-		ttPop.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttPop.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttPop.Frame()
-		saveSnapshot(t, dir, "21-popover-quota-"+appearance, ttPop)
-
-		sPop2 := nebulaDemoDesktop(appearance)
-		sPop2.statsPopOpen = true
-		ttPop2 := ui.NewTester(sPop2.view, 1420, 880)
-		ttPop2.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttPop2.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttPop2.Frame()
-		saveSnapshot(t, dir, "22-popover-telemetry-"+appearance, ttPop2)
-
-		// 21. Workspace Split Diff + Terminal Drawer + Collaboration Tasks (5-stage pipeline) + Browser Panel
-		sWs := nebulaDemoDesktop(appearance)
-		sWs.prefs.ShowWorkspace = true
-		sWs.prefs.ShowChecks = true
-		sWs.prefs.BottomTab = 1 // Terminal drawer
-		sWs.page = 1            // Changes tab
-		sWs.prefs.DiffSplit = true
-		pvWs := sWs.panel("thr-1")
-		pvWs.changes = []workspace.Change{
-			{Path: "internal/ui/theme.go", Status: "M", Added: 24, Removed: 6},
-			{Path: "internal/ui/nebula_components.go", Status: "A", Added: 317, Removed: 0},
-		}
-		pvWs.diffPath = "internal/ui/theme.go"
-		oldBuf := editor.NewBuffer("func resolvePalette() {\n\treturn darkTheme\n}\n")
-		newBuf := editor.NewBuffer("func resolvePalette() {\n\t// Nebula Glass tokens\n\treturn nebulaTheme\n}\n")
-		pvWs.diff = &editor.DiffState{Old: oldBuf, New: newBuf, Layout: editor.DiffSplit, Wrap: true}
-		ttWs := ui.NewTester(sWs.view, 1420, 880)
-		ttWs.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttWs.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttWs.Frame()
-		saveSnapshot(t, dir, "23-workspace-split-diff-terminal-"+appearance, ttWs)
-
-		sWs.page = 3 // Handoffs / Collaboration Tasks
-		sWs.prefs.ShowChecks = false
-		sWs.snapshot.Tasks = []domain.Task{
-			{
-				ID: "task-1", Title: "重构 Nebula 主题设置与配额看板", State: domain.TaskReady,
-				SourceThreadID: "thr-1", WorkerThreadID: "thr-2", ReviewerThreadID: "thr-3",
-				Attempt: 1, ContractDigest: "a83f91c2e104", EvidenceID: "ev-browser-001",
-				Detail: "所有 53 个画面已按 Nebula Glass 规范完成对齐，全部单测通过。",
-			},
-			{
-				ID: "task-2", Title: "验证暗亮模式无障碍对比度", State: domain.TaskVerifying,
-				SourceThreadID: "thr-1", WorkerThreadID: "thr-2",
-				Detail: "正在运行 WCAG 对比度与快照回归检查。",
-			},
-		}
-		ttWs.Frame()
-		saveSnapshot(t, dir, "24-collaboration-tasks-"+appearance, ttWs)
-
-		sWs.page = 4 // Browser Verification
-		ttWs.Frame()
-		saveSnapshot(t, dir, "25-browser-panel-"+appearance, ttWs)
-
-		// 22. Modals: Command Palette, Add Project, Confirm Remove Project
-		sMod := nebulaDemoDesktop(appearance)
-		sMod.paletteOpen = true
-		ttMod := ui.NewTester(sMod.view, 1420, 880)
-		ttMod.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttMod.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttMod.Frame()
-		saveSnapshot(t, dir, "26-command-palette-"+appearance, ttMod)
-
-		sMod.paletteOpen = false
-		sMod.openProjectPicker()
-		ttMod.Frame()
-		saveSnapshot(t, dir, "27-add-project-modal-"+appearance, ttMod)
-
-		sMod.closeProjectPicker()
-		sMod.confirmRemoveProject(sMod.snapshot.Projects[1])
-		ttMod.Frame()
-		saveSnapshot(t, dir, "28-confirm-remove-modal-"+appearance, ttMod)
-
-		// 23. Settings: Usage Cockpit (270° dials + reset schedule) & Projects & Narrow Settings (<840)
-		sSet2 := nebulaDemoDesktop(appearance)
-		sSet2.probes["codex"] = codexP
-		sSet2.probes["claude"] = claudeP
-		sSet2.usageStatsLoaded = true
-		sSet2.usageStats = domain.UsageStats{
-			Projects:      2,
-			Threads:       14,
-			CompletedRuns: 86,
-			TotalTokens:   1240000,
-			InputTokens:   820000,
-			OutputTokens:  420000,
-			AvgTokPerSec:  102,
-			ByProject: []domain.ProjectUsageStat{
-				{ProjectID: "proj-1", Threads: 10, Turns: 64, TotalTokens: 980000},
-				{ProjectID: "proj-2", Threads: 4, Turns: 22, TotalTokens: 260000},
-			},
-			ByModel: []domain.ModelUsageStat{
-				{Runtime: "codex", Model: "gpt-6.2-sol", Turns: 52, TotalTokens: 820000, AvgTokPerSec: 118},
-				{Runtime: "claude", Model: "opus", Turns: 34, TotalTokens: 420000, AvgTokPerSec: 84},
-			},
-		}
-		sSet2.openSettings(4, "")
-		ttSet2 := ui.NewTester(sSet2.view, 1420, 880)
-		ttSet2.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttSet2.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttSet2.Frame()
-		ttSet2.Advance(500 * time.Millisecond)
-		saveSnapshot(t, dir, "29-settings-usage-cockpit-"+appearance, ttSet2)
-
-		sSet2.openProjectSettings("proj-1")
-		ttSet2.Frame()
-		saveSnapshot(t, dir, "30-settings-projects-"+appearance, ttSet2)
-
-		// Narrow (<840) Settings + Narrow Sidebar + Narrow Conversation
-		sNar2 := nebulaDemoDesktop(appearance)
-		sNar2.openSettings(0, "")
-		ttNar2 := ui.NewTester(sNar2.view, 760, 740)
-		ttNar2.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttNar2.Frame()
-		saveSnapshot(t, dir, "31-narrow-settings-"+appearance, ttNar2)
-
-		sNar2.settings = false
-		sNar2.narrowPage = 0
-		ttNar2.Frame()
-		saveSnapshot(t, dir, "32-narrow-sidebar-"+appearance, ttNar2)
 	}
 }
 

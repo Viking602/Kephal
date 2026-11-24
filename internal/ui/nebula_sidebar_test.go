@@ -158,9 +158,8 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 		t.Fatal("expected [Esc] 中断 button on live work bar")
 	}
 
-	// 1. Reasoning finishes and rapid consecutive commands arrive (rg -> git status --short).
-	//    The live work bar stays collapsed (zero height jump, [Esc] 中断 never moves vertically)
-	//    and morphs cleanly after its 320ms anti-strobe dwell.
+	// 1. Reasoning finishes (staying visible inline!) and rapid consecutive commands arrive (rg -> git status --short).
+	//    Tool steps fold cleanly below the reasoning block and morph after the 320ms anti-strobe dwell.
 	v.history[1].Status = "completed"
 	v.history[1].EndedAt = tt.Now()
 	v.history = append(v.history,
@@ -169,15 +168,18 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	)
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
+	if !tt.HasText("Checking current workspace") {
+		t.Fatalf("settled reasoning text must stay visible inline above tool bar, texts=%v", tt.Texts())
+	}
 	if !tt.HasText("正在查 git") || !tt.HasText("status --short") || !tt.HasText("2 步") {
 		t.Fatalf("expected collapsed live bar to morph cleanly to git status --short (2 步), texts=%v", tt.Texts())
 	}
 	if tt.HasText("1 次搜索 · git 1") {
 		t.Fatalf("intermediate explore group must remain collapsed by default during live run, texts=%v", tt.Texts())
 	}
-	stop1, _ := tt.AccessByRole(ui.RoleButton, "中断")
-	if dy := stop1.Bounds.Y - stop0.Bounds.Y; dy < -1 || dy > 1 {
-		t.Fatalf("expected zero vertical jump on live work bar across command switch: y0=%.1f y1=%.1f", stop0.Bounds.Y, stop1.Bounds.Y)
+	stop1, okStop1 := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStop1 || stop1.Bounds.Y <= stop0.Bounds.Y {
+		t.Fatalf("expected live tool bar [Esc] 中断 below visible reasoning row (y0=%.1f y1=%.1f)", stop0.Bounds.Y, stop1.Bounds.Y)
 	}
 	dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR")
 	if dir != "" {
@@ -193,7 +195,8 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 		t.Fatalf("expected live bar dwell to hold status --short across 100ms inter-command gap, texts=%v", tt.Texts())
 	}
 
-	// 3. Start git diff 100ms later -> after 320ms dwell, bar smoothly transitions in-place to git diff --stat (3 步).
+	// 3. Start git diff 100ms later -> after 320ms dwell, bar smoothly transitions in-place to git diff --stat (3 步)
+	//    with ZERO vertical jump across the command switch!
 	v.history = append(v.history,
 		domain.Entry{Seq: 5, ID: "tm-g2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
 	)
@@ -201,6 +204,13 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	tt.Advance(360 * time.Millisecond)
 	if !tt.HasText("diff --stat") || !tt.HasText("3 步") {
 		t.Fatalf("expected live bar to transition cleanly to git diff --stat (3 步), texts=%v", tt.Texts())
+	}
+	stop2, okStop2 := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStop2 {
+		t.Fatal("expected [Esc] 中断 on live tool bar after command switch")
+	}
+	if dy := stop2.Bounds.Y - stop1.Bounds.Y; dy < -1 || dy > 1 {
+		t.Fatalf("expected zero vertical jump on live tool bar across command switch: y1=%.1f y2=%.1f", stop1.Bounds.Y, stop2.Bounds.Y)
 	}
 
 	// 4. User clicks the live bar to expand intermediate live steps on demand, then collapses back.

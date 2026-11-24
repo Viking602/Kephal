@@ -512,47 +512,200 @@ func (s *desktop) revealFileInOS(filePath string) {
 	}()
 }
 
+// streamPacer smooths bursty or ultra-fast LLM output into a steady 60fps liquid flow
+// so fast models (200–1000+ tok/s) still show a visible, FlowDown-style multi-line ink
+// fade wave instead of slamming entire paragraphs onto screen in one frame.
+type streamPacer struct {
+	initialized bool
+	liveSeen    bool
+	shown       int
+	carry       float64
+	lastAt      time.Time
+}
+
+func (sp *streamPacer) step(now time.Time, src string, active, reduceMotion bool) (string, bool) {
+	if reduceMotion {
+		sp.initialized = true
+		sp.shown = len(src)
+		sp.carry = 0
+		return src, false
+	}
+	if !sp.initialized {
+		sp.initialized = true
+		if !active {
+			// Historical message loaded already complete: render immediately at 0 FPS.
+			sp.shown = len(src)
+			return src, false
+		}
+		sp.liveSeen = true
+		sp.shown = 0
+		sp.lastAt = now
+	}
+	if active {
+		sp.liveSeen = true
+	}
+	if !sp.liveSeen {
+		sp.shown = len(src)
+		return src, false
+	}
+	if sp.shown > len(src) {
+		sp.shown = len(src)
+	}
+	if sp.shown >= len(src) {
+		sp.lastAt = now
+		sp.carry = 0
+		return src, false
+	}
+
+	dt := now.Sub(sp.lastAt)
+	if sp.lastAt.IsZero() || dt <= 0 || dt > 50*time.Millisecond {
+		dt = 16 * time.Millisecond
+	}
+	sp.lastAt = now
+
+	backlog := len(src) - sp.shown
+	// Anti-burst liquid velocity curve (bytes/sec):
+	// - Brisk base (210 B/s ≈ 70 CJK chars/s) keeps trickle responsive.
+	// - Soft ceiling (720 B/s ≈ 12 B/frame) during fast output so every 16ms frame
+	//   stamps a distinct fade mark and forms a lush 2–4 line ink wave.
+	// - Gentle escape ramp (up to 1400 B/s) for massive >1.2 KB backlogs.
+	rate := 210.0 + float64(backlog)*0.55
+	if rate > 720.0 {
+		if backlog > 1200 {
+			rate = min(720.0+float64(backlog-1200)*0.45, 1400.0)
+		} else {
+			rate = 720.0
+		}
+	}
+	sp.carry += rate * dt.Seconds()
+	adv := int(sp.carry)
+	if adv < 1 {
+		return src[:sp.shown], true
+	}
+
+	next := min(sp.shown+adv, len(src))
+	next = snapStreamBoundary(src, next, len(src))
+	sp.carry -= float64(next - sp.shown)
+	if sp.carry < -12 {
+		sp.carry = -12
+	}
+	sp.shown = next
+	return src[:sp.shown], sp.shown < len(src)
+}
+
+// snapStreamBoundary advances i to a clean UTF-8 rune boundary, snapping short Latin
+// words to word end so English prose never wraps mid-word while CJK flows char-by-char.
+func snapStreamBoundary(src string, i, limit int) int {
+	for i < limit && !utf8.RuneStart(src[i]) {
+		i++
+	}
+	if i >= limit || i == 0 {
+		return min(i, limit)
+	}
+	r, _ := utf8.DecodeRuneInString(src[i:])
+	if isStreamASCIIWordByte(r) {
+		end := i
+		for end < limit && end-i < 16 {
+			nr, sz := utf8.DecodeRuneInString(src[end:])
+			if !isStreamASCIIWordByte(nr) {
+				break
+			}
+			end += sz
+		}
+		if end < limit && end-i < 16 {
+			return end
+		}
+	}
+	return i
+}
+
+func isStreamASCIIWordByte(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+}
+
 type chatMarkdownViewState struct {
-	opts     mmd.Options
-	dark     bool
-	spring   bool
-	fontSize float32
-	lineH    float32
-	set      bool
+	opts      mmd.Options
+	pacer     streamPacer
+	lastLen   int
+	fadeUntil time.Time
+	dark      bool
+	spring    bool
+	muted     bool
+	fontSize  float32
+	lineH     float32
+	set       bool
+}
+
+// chatMarkdownRevealed reports whether a chatMarkdown element has finished both
+// rate-smoothed pacing and per-span ink fade-in.
+func chatMarkdownRevealed(el ui.Element) bool {
+	pacing := ui.Local(el, "chat-md-pacing", func() *bool { b := false; return &b })
+	if pacing != nil && *pacing != nil && **pacing {
+		return false
+	}
+	return lmarkdown.Revealed(el)
 }
 
 func chatMarkdownTheme(tk *ltheme.Tokens, fontSize, lineHeight float32) *mmd.Theme {
-	return chatMarkdownThemeFor(tk, false, fontSize, lineHeight)
+	return chatMarkdownThemeFor(tk, false, false, fontSize, lineHeight)
 }
 
-func chatMarkdownThemeFor(tk *ltheme.Tokens, spring bool, fontSize, lineHeight float32) *mmd.Theme {
+func chatMarkdownThemeFor(tk *ltheme.Tokens, spring, muted bool, fontSize, lineHeight float32) *mmd.Theme {
 	if fontSize <= 0 {
 		fontSize = 14
 	}
 	if lineHeight <= 0 {
 		lineHeight = 1.6
 	}
+	textFg := tk.Text
+	strongFg := tk.Text
+	strongWeight := 600
+	blockSpacing := float32(0.5)
+	itemSpacing := float32(0.33)
 	codeFg := tk.Text
 	codeBg := tk.FillSecondary
 	if spring && !tk.Dark {
 		codeFg = ui.Hex("#117A6D")
 		codeBg = ui.RGBA(36, 179, 162, 0.095)
 	}
+	if muted {
+		// Calm editorial narration tone for reasoning/thinking blocks: stays clearly
+		// legible on warm ivory porcelain and dark slate without competing against main prose.
+		textFg = tk.TextSecondary
+		strongFg = tk.TextSecondary
+		strongWeight = 520
+		blockSpacing = 0.36
+		itemSpacing = 0.28
+		if spring && !tk.Dark {
+			textFg = ui.Hex("#646D7D")
+			strongFg = ui.Hex("#505968")
+			codeFg = ui.Hex("#4B6463")
+			codeBg = ui.RGBA(36, 179, 162, 0.065)
+		} else if spring && tk.Dark {
+			textFg = ui.Hex("#8E98B0")
+			strongFg = ui.Hex("#A4AEC6")
+			codeFg = ui.Hex("#84C6BD")
+			codeBg = ui.RGBA(79, 226, 205, 0.08)
+		} else {
+			codeFg = tk.TextSecondary
+			codeBg = tk.FillQuaternary
+		}
+	}
 	th := &mmd.Theme{
 		FontSize:         fontSize,
 		Font:             defaultUIFont,
 		CodeFont:         defaultAppFont,
 		LineHeight:       lineHeight,
-		Text:             tk.Text,
+		Text:             textFg,
 		Muted:            tk.TextSecondary,
 		Link:             tk.InfoText,
-		Strong:           tk.Text,
-		StrongWeight:     600,
+		Strong:           strongFg,
+		StrongWeight:     strongWeight,
 		Code:             codeFg,
 		CodeBackground:   codeBg,
 		CodeSize:         0.875,
-		BlockSpacing:     0.5,
-		ItemSpacing:      0.33,
+		BlockSpacing:     blockSpacing,
+		ItemSpacing:      itemSpacing,
 		QuoteBar:         tk.Border,
 		QuoteText:        tk.TextSecondary,
 		QuoteBarWidth:    4,
@@ -565,6 +718,11 @@ func chatMarkdownThemeFor(tk *ltheme.Tokens, spring bool, fontSize, lineHeight f
 	}
 	grow := [6]float32{1.5, 1, 0.5, 0.25, 0, 0}
 	for i := range th.Headings {
+		if muted {
+			size := 1 + grow[i]*0.08
+			th.Headings[i] = mmd.HeadingStyle{Size: size, Weight: 550, Color: strongFg, Top: 0.35, Bottom: 0.25}
+			continue
+		}
 		size := 1 + grow[i]*0.25
 		room := max(0.25*0.4*size, 1)
 		th.Headings[i] = mmd.HeadingStyle{Size: size, Weight: 700, Color: tk.Text, Top: room, Bottom: room}
@@ -576,6 +734,16 @@ func chatMarkdownThemeFor(tk *ltheme.Tokens, spring bool, fontSize, lineHeight f
 // T3 Code-style colored inline file-type icons on file links, click-to-open in Workspace,
 // and right-click file actions.
 func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
+	return s.chatMarkdownWith(c, t, key, src, p, false)
+}
+
+// chatMarkdownNarration renders muted editorial Markdown for reasoning/thinking narration,
+// keeping bold summaries calm and whisper-light beneath primary assistant prose.
+func (s *desktop) chatMarkdownNarration(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
+	return s.chatMarkdownWith(c, t, key, src, p, true)
+}
+
+func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps, muted bool) ui.Element {
 	tk := ltheme.TokensOf(c)
 	spring := s.prefs.Theme == "spring-missive"
 	fontSize := p.FontSize
@@ -589,20 +757,43 @@ func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, 
 
 	root := ui.Column(c.Key(key)).AlignSelf(ui.Stretch)
 	st := ui.Local(root, "chat-md", func() *chatMarkdownViewState { return &chatMarkdownViewState{} })
-	if !(*st).set || (*st).dark != tk.Dark || (*st).spring != spring || (*st).fontSize != fontSize || (*st).lineH != lineH {
-		(*st).opts.Theme = chatMarkdownThemeFor(tk, spring, fontSize, lineH)
-		(*st).dark, (*st).spring, (*st).fontSize, (*st).lineH, (*st).set = tk.Dark, spring, fontSize, lineH, true
+	if !(*st).set || (*st).dark != tk.Dark || (*st).spring != spring || (*st).muted != muted || (*st).fontSize != fontSize || (*st).lineH != lineH {
+		(*st).opts.Theme = chatMarkdownThemeFor(tk, spring, muted, fontSize, lineH)
+		(*st).dark, (*st).spring, (*st).muted, (*st).fontSize, (*st).lineH, (*st).set = tk.Dark, spring, muted, fontSize, lineH, true
 	}
 	o := &(*st).opts
-	// Streamed text fades in softly (420ms) and in small runs, never popping glyph by glyph.
-	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 140 * time.Millisecond, Fade: 420 * time.Millisecond}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	now := c.Now()
+	displaySrc := src
+	pacing := false
+	if p.Smoothing == lmarkdown.Silky {
+		displaySrc, pacing = (*st).pacer.step(now, src, p.Animated, reduceMotion)
+		if pacing {
+			c.AnimationFrame()
+		}
+	}
+	// Each paced 16ms slice enters mmd.Stream immediately and blooms smoothly across a
+	// lush 680ms ink fade (matching FlowDown / Lakr233's liquid multi-line fade trail).
+	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 120 * time.Millisecond, Fade: 360 * time.Millisecond}
 	switch p.Smoothing {
 	case lmarkdown.Realtime:
 		reveal.CatchUp = 40 * time.Millisecond
 	case lmarkdown.Silky:
-		reveal.CatchUp = 170 * time.Millisecond
+		reveal.Unit = mmd.ByCharacter
+		reveal.CatchUp = 16 * time.Millisecond
+		reveal.Fade = 680 * time.Millisecond
 	}
-	if p.Granularity == lmarkdown.ByWord {
+	if reduceMotion {
+		(*st).fadeUntil = time.Time{}
+	} else if pacing || (p.Animated && len(displaySrc) > (*st).lastLen) {
+		(*st).fadeUntil = now.Add(reveal.Fade)
+	}
+	(*st).lastLen = len(displaySrc)
+	fading := !reduceMotion && !(*st).fadeUntil.IsZero() && now.Before((*st).fadeUntil)
+	if fading {
+		c.AnimationFrame()
+	}
+	if p.Granularity == lmarkdown.ByWord && p.Smoothing != lmarkdown.Silky {
 		reveal.Unit = mmd.ByWord
 	}
 	o.Reveal = &reveal
@@ -837,12 +1028,15 @@ func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, 
 	}
 
 	var md ui.Element
+	streamNow := (p.Animated || pacing || fading) && !reduceMotion
 	root.Children(func() {
-		if p.Animated {
-			md = mmd.Stream(c, src, o)
+		if streamNow {
+			md = mmd.Stream(c, displaySrc, o)
 		} else {
-			md = mmd.View(c, src, o)
+			md = mmd.View(c, displaySrc, o)
 		}
 	})
+	pFlag := ui.Local(md, "chat-md-pacing", func() *bool { b := false; return &b })
+	**pFlag = pacing || fading
 	return md
 }

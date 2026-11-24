@@ -108,29 +108,38 @@ func prefsEqual(a, b prefs) bool {
 }
 
 type sessionView struct {
-	draft, savedDraft string
-	loadedDraft       bool
-	editingDraft      bool
-	sending           bool
-	sentMessage       messageLaunch
-	attachments       []domain.Attachment
-	skills            []domain.SkillInvocation
-	slashMenu         slashMenuState
-	list              ui.ListState
-	timelineScroll    ui.ScrollState
-	lastTimelineY     float32
-	scrollUntil       time.Time
-	timelineCount     int
-	history           []domain.Entry
-	older             bool
-	paged             bool
-	fetching          bool
-	expanded          map[string]bool
-	queueCollapsed    bool
-	editingQueueID    string
-	editingQueueDraft string
-	planCapsuleOpen   bool
-	planDismissedID   string
+	draft, savedDraft     string
+	loadedDraft           bool
+	editingDraft          bool
+	sending               bool
+	sentMessage           messageLaunch
+	attachments           []domain.Attachment
+	skills                []domain.SkillInvocation
+	slashMenu             slashMenuState
+	list                  ui.ListState
+	timelineScroll        ui.ScrollState
+	lastTimelineY         float32
+	scrollUntil           time.Time
+	timelineCount         int
+	history               []domain.Entry
+	older                 bool
+	paged                 bool
+	fetching              bool
+	expanded              map[string]bool
+	seenLiveRuns          map[string]bool
+	seenLiveReasoning     map[string]bool
+	streamedRuns          map[string]bool
+	entryRevealing        map[string]bool
+	turnSettle            map[string]*runSettleState
+	liveSegGrace          map[string]time.Time
+	liveSegGraceActive    map[string]bool
+	liveReasonGrace       map[string]time.Time
+	liveReasonGraceActive map[string]bool
+	queueCollapsed        bool
+	editingQueueID        string
+	editingQueueDraft     string
+	planCapsuleOpen       bool
+	planDismissedID       string
 }
 
 func shortcut(key string) string {

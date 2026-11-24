@@ -1164,14 +1164,15 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		for range 8 {
 			tt.Advance(24 * time.Millisecond)
 		}
-		// Default live turn stays collapsed into ONE calm live bar above the streaming reply.
-		if !tt.HasText("正在回复") || !tt.HasText("5 步") || !tt.HasText("中断") {
-			t.Fatalf("expected collapsed live work bar ('正在回复' + '5 步' + '中断'), got texts=%v", tt.Texts())
+		// Completed tool segment above the streaming reply stays collapsed into ONE calm tool chip
+		// while reasoning and assistant prose remain visible inline.
+		if !tt.HasText("调用了 5 个工具") || !tt.HasText("1 次失败") || !tt.HasText("确认当前工作树") {
+			t.Fatalf("expected collapsed completed tool segment ('调用了 5 个工具' + '1 次失败') above streaming reply, got texts=%v", tt.Texts())
 		}
 		if tt.HasText("1 个文件 · 1 次搜索 · 列目录 1") {
 			t.Fatalf("live intermediate steps should stay collapsed by default, got texts=%v", tt.Texts())
 		}
-		// Expand live work bar on demand to verify ExploreGroup & standalone python script step.
+		// Expand the 5-tool segment on demand to verify ExploreGroup & standalone python script step.
 		v.expanded["work-hdr/run-1"] = true
 		tt.Frame()
 		if !tt.HasText("1 个文件 · 1 次搜索 · 列目录 1") || !tt.HasText("运行脚本") {
@@ -1684,26 +1685,26 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	// Settled turn must show "已工作 56 秒" divider and keep final reply visible while folding intermediate work.
+	// Settled turn folds intermediate process (reasoning + tools) inside '已工作 56 秒' keeping ONLY final replies visible!
 	if !tt.HasText("已工作 56 秒") {
-		t.Fatal("expected settled turn work-duration divider label '已工作 56 秒'")
+		t.Fatal("expected settled turn tool-bar divider label '已工作 56 秒'")
 	}
-	if !tt.HasText("所有检查均已通过。") {
-		t.Fatal("expected final assistant reply visible below work divider")
+	if !tt.HasText("我先看一下文档。") || !tt.HasText("所有检查均已通过。") {
+		t.Fatal("expected final assistant replies immediately visible inline")
 	}
 	if tt.HasText("检查回归测试") || tt.HasText("README.md") {
-		t.Fatal("expected intermediate reasoning and tool step collapsed inside '已工作 56 秒' by default")
+		t.Fatal("expected intermediate reasoning & tool step collapsed inside '已工作 56 秒' by default")
 	}
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "work-divider-collapsed", tt)
 	}
 
-	// Clicking "已工作 56 秒" must smoothly expand the folded work above the hairline divider!
+	// Clicking "已工作 56 秒" must smoothly expand the folded reasoning & tool step!
 	if err := tt.Click("已工作 56 秒"); err != nil {
 		t.Fatalf("click '已工作 56 秒' disclosure: %v", err)
 	}
-	if !tt.HasText("检查回归测试") || !tt.HasText("README.md") || !tt.HasText("我先看一下文档。") {
-		t.Fatal("expanding '已工作 56 秒' did not reveal folded reasoning, tool step, and preamble")
+	if !tt.HasText("检查回归测试") || !tt.HasText("README.md") {
+		t.Fatal("expanding '已工作 56 秒' did not reveal folded reasoning & tool step")
 	}
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "work-divider-expanded", tt)
@@ -2276,16 +2277,16 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 		t.Fatal("live turn must not duplicate the timer in a separate working header")
 	}
 
-	// 3. Clicking the live work bar expands live tools cleanly directly BELOW the bar.
-	if err := tt.Click("思考中"); err != nil {
-		t.Fatalf("click live work bar to expand: %v", err)
+	// 3. Clicking the completed tool bar ('3 步') expands the folded tools cleanly above the bottom '思考中' indicator.
+	if err := tt.Click("3 步"); err != nil {
+		t.Fatalf("click tool bar ('3 步') to expand: %v", err)
 	}
 	tt.Frame()
 	liveTools, okTools := tt.Find("2 个文件")
 	liveStop, _ = tt.AccessByRole(ui.RoleButton, "中断")
-	if !okTools || !(liveStop.Bounds.Y < liveTools.Y) {
-		t.Fatalf("expected expanded live tools ('2 个文件') directly below live work bar, got stop.Y=%.1f tools.Y=%.1f ok=%v",
-			liveStop.Bounds.Y, liveTools.Y, okTools)
+	if !okTools || !(liveTools.Y < liveStop.Bounds.Y) {
+		t.Fatalf("expected expanded tools ('2 个文件') directly above bottom live indicator, got tools.Y=%.1f stop.Y=%.1f ok=%v",
+			liveTools.Y, liveStop.Bounds.Y, okTools)
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
@@ -3602,143 +3603,6 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 		tt.Frame()
 		tt.Advance(300 * time.Millisecond)
 		saveSnapshot(t, dir, "sidebar-cards-hover2-dark", tt)
-	}
-}
-
-func TestModelStudioFixedHeightAcrossTabs(t *testing.T) {
-	s := demoDesktop()
-	s.prefs.Appearance = "light"
-	s.prefs.ShowWorkspace = false
-	s.prefs.ShowChecks = false
-	s.snapshot.Approvals = nil
-
-	// Configure an AGY thread (4 thinking levels) plus rich models across Codex, Claude, AGY.
-	agyInfo := s.probes["agy"]
-	agyInfo.Available = true
-	agyInfo.Models = []domain.ModelInfo{
-		{ID: "gemini-4-neon", Name: "Gemini 4 Neon", Description: "Fast multimodal flagship", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}, DefaultEffort: domain.EffortXHigh},
-		{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon", Description: "High-throughput coding model", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}},
-	}
-	s.probes["agy"] = agyInfo
-	s.snapshot.Threads[0].Runtime = "agy"
-	s.snapshot.Threads[0].Model = "gemini-4-neon"
-	s.snapshot.Threads[0].Effort = domain.EffortXHigh
-	s.modelPopOpen = true
-	s.modelProviderTab = "" // 全部 (many models across Codex, Claude, AGY)
-
-	tt := ui.NewTester(s.view, 1280, 760)
-	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	tt.Frame()
-	tt.Advance(400 * time.Millisecond)
-
-	searchAll, okS := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
-	sliderAll, okF := tt.AccessByRole(ui.RoleSlider, "思考等级")
-	if !okS || !okF {
-		t.Fatalf("expected search input and Flow Capsule slider in 330x456 popover (okS=%v okF=%v)", okS, okF)
-	}
-	allHeightSpan := sliderAll.Bounds.Y - searchAll.Bounds.Y
-
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "studio-v4-all-agy-light", tt)
-	}
-
-	// Switch to 常用 (fewer models): popover height MUST remain strictly fixed (zero shrinking, R-19).
-	if err := tt.Click("常用"); err != nil {
-		t.Fatalf("click 常用 rail button: %v", err)
-	}
-	tt.Advance(400 * time.Millisecond)
-
-	searchFreq, okSF := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
-	sliderFreq, okFF := tt.AccessByRole(ui.RoleSlider, "思考等级")
-	if !okSF || !okFF {
-		t.Fatalf("expected search input and slider on 常用 tab (okSF=%v okFF=%v)", okSF, okFF)
-	}
-	freqHeightSpan := sliderFreq.Bounds.Y - searchFreq.Bounds.Y
-	if math.Abs(float64(freqHeightSpan-allHeightSpan)) > 0.5 {
-		t.Fatalf("popover height shrank on 常用 tab: allSpan=%.2f vs freqSpan=%.2f (allTop=%.2f freqTop=%.2f)",
-			allHeightSpan, freqHeightSpan, searchAll.Bounds.Y, searchFreq.Bounds.Y)
-	}
-	if math.Abs(float64(searchFreq.Bounds.Y-searchAll.Bounds.Y)) > 0.5 {
-		t.Fatalf("popover top shifted vertically on 常用 tab: allTop=%.2f vs freqTop=%.2f", searchAll.Bounds.Y, searchFreq.Bounds.Y)
-	}
-
-	if dir != "" {
-		saveSnapshot(t, dir, "studio-v4-frequent-light", tt)
-	}
-
-	// Filter to a query with 0 catalog matches (only custom model row): height must still stay identical.
-	s.modelSearch = "nonexistent-model-xyz"
-	tt.Frame()
-	tt.Advance(300 * time.Millisecond)
-	searchEmpty, okSE := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
-	sliderEmpty, okFE := tt.AccessByRole(ui.RoleSlider, "思考等级")
-	if !okSE || !okFE {
-		t.Fatalf("expected search input and slider on empty search (okSE=%v okFE=%v)", okSE, okFE)
-	}
-	emptyHeightSpan := sliderEmpty.Bounds.Y - searchEmpty.Bounds.Y
-	if math.Abs(float64(emptyHeightSpan-allHeightSpan)) > 0.5 {
-		t.Fatalf("popover height shrank on narrow search: allSpan=%.2f vs emptySpan=%.2f", allHeightSpan, emptyHeightSpan)
-	}
-
-	if dir != "" {
-		s.modelSearch = ""
-		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
-		clickTab := func(label string) {
-			if info, ok := tt.AccessByRole(ui.RoleButton, label); ok {
-				tt.ClickAt(info.Bounds.X+info.Bounds.W*0.5, info.Bounds.Y+info.Bounds.H*0.5)
-			}
-		}
-
-		// 1) AGY tab active + XHigh (full 3-layer interconnected neural lattice + corner stars)
-		s.snapshot.Threads[0].Runtime = "agy"
-		s.snapshot.Threads[0].Model = "gemini-4-neon"
-		s.snapshot.Threads[0].Effort = domain.EffortXHigh
-		s.modelPopOpen = true
-		tt.Frame()
-		clickTab("AGY")
-		tt.Advance(140 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-agy-mid-light", tt)
-		tt.Advance(420 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-agy-xhigh-light", tt)
-
-		// 2) Codex tab active + High (emerald brackets + scanline + dual-branch reasoning graph)
-		s.snapshot.Threads[0].Runtime = "codex"
-		s.snapshot.Threads[0].Model = "gpt-6.2-sol"
-		s.snapshot.Threads[0].Effort = domain.EffortHigh
-		tt.Frame()
-		clickTab("Codex")
-		tt.Advance(140 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-codex-mid-light", tt)
-		tt.Advance(420 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-codex-high-light", tt)
-
-		// 3) Claude tab active + XHigh (warm velvet fireflies + floating Claude sunbursts)
-		s.snapshot.Threads[0].Runtime = "claude"
-		s.snapshot.Threads[0].Model = "opus"
-		s.snapshot.Threads[0].Effort = domain.EffortXHigh
-		tt.Frame()
-		clickTab("Claude Code")
-		tt.Advance(140 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-claude-mid-light", tt)
-		tt.Advance(420 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-claude-med-light", tt)
-
-		// 4) Low effort (direct single-spine reflex path)
-		s.snapshot.Threads[0].Effort = domain.EffortLow
-		tt.Frame()
-		tt.Advance(450 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-claude-low-light", tt)
-
-		// 5) Dark mode Codex Ultra (deep space multi-agent synthesis constellation + 4-point star hubs)
-		s.prefs.Appearance = "dark"
-		s.snapshot.Threads[0].Runtime = "codex"
-		s.snapshot.Threads[0].Model = "gpt-6.2-sol"
-		s.snapshot.Threads[0].Effort = domain.EffortUltra
-		tt.Frame()
-		clickTab("Codex")
-		tt.Advance(480 * time.Millisecond)
-		saveSnapshot(t, dir, "studio-v8-codex-ultra-dark", tt)
 	}
 }
 

@@ -311,10 +311,10 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		if !tt.HasText("2 个文件 · 1 次搜索") {
 			t.Fatalf("expected V1 ExploreGroup summary when live bar expanded, texts=%v", tt.Texts())
 		}
-		if !tt.HasText("定位订单取消的并发竞态路径") || tt.HasText("思考 3.0s") {
-			t.Fatalf("expected settled thought to display first line directly without '思考' or duration, texts=%v", tt.Texts())
+		if !tt.HasText("定位订单取消的并发竞态路径") || !tt.HasText("先核查 order_service.go") {
+			t.Fatalf("expected reasoning text directly visible inline, texts=%v", tt.Texts())
 		}
-		if tt.HasText("order_test.go:142: expected status=cancelled, got paid") || tt.HasText("order_service.go") {
+		if tt.HasText("order_test.go:142: expected status=cancelled, got paid") || tt.HasText("internal/order/order_service.go") {
 			t.Fatalf("failed test output and multi-file edit chips must stay collapsed until clicked, texts=%v", tt.Texts())
 		}
 		if tt.HasText("TestOrderCancel 失败") || tt.HasText("1 失败") {
@@ -644,17 +644,30 @@ func TestV3PerActivityParticleEffects(t *testing.T) {
 		{Seq: 17, ID: "z/p6", RunID: "settled-0fps-run", Kind: "reasoning", Status: "completed", StartedAt: now.Add(-11 * time.Second), EndedAt: now.Add(-8 * time.Second), Text: "Awaiting completion"},
 		{Seq: 18, ID: "z/as", RunID: "settled-0fps-run", Kind: "assistant", Title: "Codex", Status: "completed", Text: "测试与 Windows 构建均已通过。"},
 	}
-	// Expand the folded turn receipt so we inspect the full expanded trace.
-	vSettled.expanded["work-hdr/settled-0fps-run"] = true
-
+	// First render collapsed: settled turn folds intermediate process (thoughts, preambles, tools)
+	// into ONE TurnSummary receipt ("已工作 52 秒"), keeping ONLY the final reply visible and 0 FPS.
 	tz := ui.NewTester(sSettled.view, 1280, 960)
 	tz.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tz.Advance(450 * time.Millisecond)
 	if tz.FramePending() {
 		t.Fatal("settled trace must settle strictly to 0 FPS")
 	}
-	if !tz.HasText("Verifying Windows GUI subsystem & binary output") || !tz.HasText("6 段") || tz.HasText("16s") || tz.HasText("思考 16s") {
-		t.Fatalf("expected 6 consecutive settled thoughts collapsed without '思考' prefix or duration, texts=%v", tz.Texts())
+	if !tz.HasText("已工作 52 秒") || !tz.HasText("测试与 Windows 构建均已通过。") {
+		t.Fatalf("settled turn must show collapsed work receipt and final output, texts=%v", tz.Texts())
+	}
+	if tz.HasText("Checking workspace branch status") || tz.HasText("已核对改动，开始编译与单元测试。") {
+		t.Fatalf("settled turn must fold intermediate process behind work receipt by default, texts=%v", tz.Texts())
+	}
+
+	// Expand the settled work receipt to verify grouped thoughts, preambles, PowerShell here-string cleanup, and 0 FPS settle.
+	vSettled.expanded["work-hdr/settled-0fps-run"] = true
+	tz.Frame()
+	tz.Advance(450 * time.Millisecond)
+	if tz.FramePending() {
+		t.Fatal("expanded settled trace must settle strictly to 0 FPS")
+	}
+	if !tz.HasText("Verifying Windows GUI subsystem & binary output") || !tz.HasText("6 段") || !tz.HasText("已核对改动，开始编译与单元测试。") {
+		t.Fatalf("expected expanding settled receipt to reveal grouped thoughts and intermediate prose, texts=%v", tz.Texts())
 	}
 	if tz.HasText("@'") {
 		t.Fatalf("raw PowerShell here-string leaked into trace: %v", tz.Texts())
@@ -664,5 +677,693 @@ func TestV3PerActivityParticleEffects(t *testing.T) {
 		sSettled.prefs.Appearance = "dark"
 		tz.Frame()
 		saveSnapshot(t, dir, "v3-real-trace-dark", tz)
+	}
+}
+
+func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+
+	// 1. Live multi-segment turn: BOTH reasoning AND assistant prose must stay visible inline,
+	//    NEVER swallowed into a turn-level collapse; ONLY tool segments fold.
+	liveRunID := "interleaved-live"
+	s.snapshot.Runs = []domain.Run{{
+		ID: liveRunID, ThreadID: thID, Kind: "agent", State: domain.Running,
+		StartedAt: now.Add(-12 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "il/in", RunID: liveRunID, Kind: "input", Title: "User", Text: "帮我检查系统环境并查询配置"},
+		{Seq: 2, ID: "il/th1", RunID: liveRunID, Kind: "reasoning", Status: "completed", StartedAt: now.Add(-12 * time.Second), EndedAt: now.Add(-10 * time.Second), Text: "先确认运行平台，看看是 macOS 还是 Linux。"},
+		{Seq: 3, ID: "il/a1", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "completed", Text: "好，我先检查一下当前机器的运行环境。"},
+		{Seq: 4, ID: "il/t1", RunID: liveRunID, Kind: "tool", Title: "Shell · uname -a", Status: "completed (0)", StartedAt: now.Add(-9 * time.Second), EndedAt: now.Add(-8 * time.Second), Text: "Darwin arm64"},
+		{Seq: 5, ID: "il/a2", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "completed", Text: "确认是 macOS arm64，接下来查看详细配置文件。"},
+		{Seq: 6, ID: "il/t2", RunID: liveRunID, Kind: "tool", Title: "Read", Status: "inProgress", StartedAt: now.Add(-3 * time.Second), Text: `{"path":"internal/ui/chat.go"}`},
+	}
+
+	rows := s.buildTimelineRows(thID, v.history)
+	var inlineAsst, inlineReason, workBars, liveBars int
+	for _, r := range rows {
+		if r.runID != liveRunID {
+			continue
+		}
+		if r.kind == timelineRowEntry && r.entry.Kind == "assistant" {
+			inlineAsst++
+			if r.isStreaming {
+				t.Fatalf("earlier assistant %q before running tool must not be marked isStreaming", r.entry.ID)
+			}
+		}
+		if r.kind == timelineRowEntry && r.entry.Kind == "reasoning" {
+			inlineReason++
+		}
+		if r.kind == timelineRowWorkHeader {
+			workBars++
+			if r.isLive {
+				liveBars++
+			}
+			for _, f := range r.folded {
+				if f.kind == timelineRowEntry && (f.entry.Kind == "assistant" || f.entry.Kind == "reasoning") {
+					t.Fatalf("%s %q must NEVER be folded inside tool bar %q", f.entry.Kind, f.entry.ID, r.key)
+				}
+			}
+		}
+	}
+	if inlineAsst != 2 || inlineReason != 1 || workBars != 2 || liveBars != 1 {
+		t.Fatalf("expected 2 inline assistant rows, 1 inline reasoning row, 2 tool segment bars, 1 live bar; got asst=%d reason=%d bars=%d live=%d", inlineAsst, inlineReason, workBars, liveBars)
+	}
+
+	tt := ui.NewTester(s.view, 1280, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Advance(400 * time.Millisecond)
+
+	if !tt.HasText("先确认运行平台，看看是 macOS 还是 Linux。") || !tt.HasText("好，我先检查一下当前机器的运行环境。") || !tt.HasText("确认是 macOS arm64，接下来查看详细配置文件。") {
+		t.Fatalf("reasoning and all intermediate assistant prose must be visible inline during live turn, texts=%v", tt.Texts())
+	}
+	if tt.HasText("Darwin arm64") {
+		t.Fatalf("folded tool output must stay collapsed by default, texts=%v", tt.Texts())
+	}
+
+	// 2. Final reply streams smoothly below the settled tool segments, then settles cleanly to 0 FPS!
+	v.history[5].Status = "completed"
+	v.history[5].EndedAt = now.Add(-2 * time.Second)
+	v.history = append(v.history, domain.Entry{
+		Seq: 7, ID: "il/a3", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "inProgress",
+		Text: "排查完成：这是流畅的流式输出测试段落，包含英文 identifier 和中文内容。",
+	})
+	s.timelineCache.rows = nil
+	tt.Frame()
+	tt.Advance(60 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected smooth silky streaming reveal to keep animating frames while text fades in")
+	}
+
+	// Complete the run: settled turn collapses intermediate process into ONE work receipt,
+	// keeps ONLY the final reply visible, and finishes pacing + 680ms ink fade cleanly to 0 FPS!
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = now
+	v.history[6].Status = "completed"
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 120 {
+		tt.Advance(20 * time.Millisecond)
+	}
+	if !tt.HasText("排查完成：这是流畅的流式输出测试段落，包含英文 identifier 和中文内容。") {
+		t.Fatalf("expected full streamed reply revealed after settle, texts=%v", tt.Texts())
+	}
+	if tt.HasText("好，我先检查一下当前机器的运行环境。") {
+		t.Fatalf("settled turn must fold intermediate preambles behind the TurnSummary receipt, texts=%v", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatal("streamed reply must settle strictly to 0 FPS after pacer & fade complete")
+	}
+
+	// 3. Interrupted turn collapses intermediate process inside ONE unified InterruptedBar with Continue button!
+	intrRunID := "interleaved-intr"
+	s.snapshot.Runs = append(s.snapshot.Runs, domain.Run{
+		ID: intrRunID, ThreadID: thID, Kind: "agent", State: domain.Interrupted,
+		StartedAt: now.Add(-5 * time.Second), FinishedAt: now.Add(-1 * time.Second),
+	})
+	v.history = append(v.history,
+		domain.Entry{Seq: 8, ID: "ii/in", RunID: intrRunID, Kind: "input", Title: "User", Text: "继续重构"},
+		domain.Entry{Seq: 9, ID: "ii/a1", RunID: intrRunID, Kind: "assistant", Title: "AGY", Status: "completed", Text: "我已经开始重构，先运行一次测试。"},
+		domain.Entry{Seq: 10, ID: "ii/t1", RunID: intrRunID, Kind: "tool", Title: "Shell · go test ./...", Status: "interrupted", StartedAt: now.Add(-4 * time.Second), EndedAt: now.Add(-1 * time.Second)},
+		domain.Entry{Seq: 11, ID: "ii/res", RunID: intrRunID, Kind: "result", Status: string(domain.Interrupted), Text: "Interrupted"},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	if !tt.HasText("继续") || tt.HasText("我已经开始重构，先运行一次测试。") {
+		t.Fatalf("interrupted turn must fold intermediate steps inside InterruptedBar with Continue button, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "interleaved-prose-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "interleaved-prose-dark", tt)
+	}
+}
+
+// TestSpringMissiveLiveReasoningAndSmoothStreaming verifies both visual harmony and
+// jitter-free streaming physics explicitly under the "spring-missive" (荧光手信 · Spring)
+// theme in Light and Dark modes, reproducing the exact multi-summary Codex reasoning +
+// live turn + streaming prose flow.
+func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+	runID := "spring-live-run"
+
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-21 * time.Second),
+		StartedAt: now.Add(-21 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "sp/in", RunID: runID, Kind: "input", Title: "User", Text: "再看看现在有多少行代码"},
+		{Seq: 2, ID: "sp/warn", RunID: runID, Kind: "diagnostic", Title: "warning", Status: "warning", Text: "Codex ignored 1 config setting."},
+		{Seq: 3, ID: "sp/hk1", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"stage":"preToolUse","name":"guard","durationMs":12}`},
+		{Seq: 4, ID: "sp/hk2", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"stage":"postToolUse","name":"audit","durationMs":18}`},
+		{Seq: 5, ID: "sp/a1", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "我会按上次的口径重算 Akivili 主工作树，核对清理后的行数。"},
+		{Seq: 6, ID: "sp/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-16 * time.Second), EndedAt: now.Add(-11 * time.Second),
+			Text: "**正在按同一标准核对代码行数**\n\n**我先按同一口径核对当前代码行数**\n\n**我先核对当前工作树与行数**"},
+		{Seq: 7, ID: "sp/usage", RunID: runID, Kind: "usage", Title: "usage",
+			Text: `{"input_tokens":18000,"cache_read_tokens":124000,"output_tokens":420,"total_tokens":142420,"cache_known":true,"context_tokens":142420,"context_window":475000,"duration_ms":21000,"tok_per_sec":23.1,"service_tier":"ultrafast"}`},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(240 * time.Millisecond)
+
+	// 1. Live telemetry (23.1 tok/s & Ultrafast) belongs in composerStatsBar, NOT cluttering the live timeline row.
+	if !tt.HasText("23.1 tok/s") || !tt.HasText("Ultrafast") {
+		t.Fatalf("expected live speed & tier cleanly inside composer telemetry strip, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("思考了 5 秒") || !tt.HasText("正在按同一标准核对代码行数") || !tt.HasText("思考中") {
+		t.Fatalf("expected reasoning narration + calm live indicator visible, texts=%v", tt.Texts())
+	}
+	// Verify timer tick across a full second (21 秒 -> 22 秒) renders cleanly without stray artifacts.
+	tt.Advance(1050 * time.Millisecond)
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-missive-live-reasoning-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-missive-live-reasoning-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// 2. Append a tool segment and blast a large FAST multi-paragraph reply in ONE shot (simulating
+	//    500+ tok/s Ultrafast burst); verify the rate-smoothed stream pacer still glides smoothly across
+	//    multiple frames with a visible liquid ink-fade trail (NEVER dumping the full burst in 1 frame)
+	//    and zero vertical anchor jump!
+	v.history = append(v.history,
+		domain.Entry{Seq: 8, ID: "sp/t1", RunID: runID, Kind: "tool", Title: "Shell · git ls-files | xargs wc -l", Status: "completed (0)",
+			StartedAt: now.Add(-10 * time.Second), EndedAt: now.Add(-8 * time.Second), Text: " 64210 total"},
+		domain.Entry{Seq: 9, ID: "sp/a2", RunID: runID, Kind: "assistant", Title: "Codex", Status: "inProgress",
+			Text: "统计已完成：当前 Akivili 主工作树共包含 **64,210 行**有效源码，相比上一轮清理减少了 `1,840` 行冗余实现。\n\n主要变化集中在以下三个维度：\n- `internal/ui/chat.go`：由单一临界阻尼滚动控制器驱动，彻底消除多弹簧叠加抖动。\n- `internal/ui/file_icons.go`：引入抗突发的平滑节拍器与 680ms 逐词淡入曲线，即使极速模型输出也保持丝滑液态渐显。\n- `internal/ui/breathing_trace.go`：结束后自动折叠中间过程只保留最终回答，并保留每轮对话之间的柔和分隔线。"},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+
+	anchorY := func() (float32, bool) {
+		r, ok := tt.Find("我会按上次的口径重算 Akivili 主工作树，核对清理后的行数。")
+		return r.Y, ok
+	}
+	y0, ok := anchorY()
+	if !ok {
+		t.Fatal("missing intro assistant prose anchor")
+	}
+
+	// After just 1 frame of a huge burst, the final tail sentence must NOT have slammed onto screen yet!
+	if tt.HasText("柔和分隔线") {
+		t.Fatal("fast burst output slammed entire multi-paragraph reply in 1 frame instead of smoothly pacing")
+	}
+	prevY := y0
+	for range 28 {
+		tt.Advance(16 * time.Millisecond)
+		if y, ok := anchorY(); ok {
+			diff := y - prevY
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 1.5 {
+				t.Fatalf("streaming line wrap caused anchor Y jump: prev=%.2f now=%.2f", prevY, y)
+			}
+			prevY = y
+		}
+	}
+
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-missive-streaming-reply-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-missive-streaming-reply-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// 3. Complete Turn 2 while its streaming reply is STILL mid-reveal (exactly like 499 tok/s Ultrafast!):
+	//    Verify smooth Live -> Settled choreography:
+	//    - Does NOT abruptly rip out intermediate rows mid-stream (waits for liquid reveal + breathing beat);
+	//    - Smoothly collapses intermediate rows over 340ms (zero >32px single-frame teleport on the final reply);
+	//    - Settles strictly to 0 FPS with collapsed "已工作 21 秒" receipt + ONLY final output + multi-turn divider!
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = now
+	v.history[len(v.history)-1].Status = "completed"
+	s.timelineCache.rows = nil
+	tt.Frame()
+
+	// Immediately on turn/completed (while sp/a2 is still revealing), intro prose MUST still stay in place!
+	if !tt.HasText("我会按上次的口径重算 Akivili 主工作树") {
+		t.Fatalf("must NOT abruptly fold intermediate process while final reply is still streaming; seen=%v streamed=%v revealing=%v settle=%+v",
+			v.seenLiveRuns, v.streamedRuns, v.entryRevealing, v.turnSettle[runID])
+	}
+
+	replyY := func() (float32, bool) {
+		r, ok := tt.Find("统计已完成：当前 Akivili 主工作树共包含 64,210 行有效源码，相比上一轮清理减少了 1,840 行冗余实现。")
+		return r.Y, ok
+	}
+	prevRY, hasRY := replyY()
+	var maxStepJump float32
+	midCaptured := false
+	for range 160 {
+		tt.Advance(16 * time.Millisecond)
+		if st := v.turnSettle[runID]; st != nil && st.phase == settleFolding && st.progress > 0.35 && st.progress < 0.75 && !midCaptured {
+			midCaptured = true
+			if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+				saveSnapshot(t, dir, "spring-missive-mid-fold-light", tt)
+			}
+		}
+		if y, ok := replyY(); ok {
+			if hasRY {
+				d := y - prevRY
+				if d < 0 {
+					d = -d
+				}
+				if d > maxStepJump {
+					maxStepJump = d
+				}
+			}
+			prevRY, hasRY = y, true
+		}
+	}
+	if !midCaptured {
+		t.Fatal("expected smooth multi-frame settleFolding animation phase between Live and Settled")
+	}
+	if maxStepJump > 40 {
+		t.Fatalf("Live -> Settled transition jumped abruptly by %.1fpx in one 16ms frame (expected smooth glide)", maxStepJump)
+	}
+	if tt.HasText("我会按上次的口径重算 Akivili 主工作树") || tt.HasText("正在按同一标准核对代码行数") {
+		t.Fatalf("completed turn must fold intermediate prose & reasoning behind TurnSummary receipt, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("已工作 21 秒") || !tt.HasText("柔和分隔线") {
+		t.Fatalf("completed turn must show collapsed '已工作 21 秒' receipt and full final reply, texts=%v", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatal("Spring Missive streamed turn must settle strictly to 0 FPS after completion")
+	}
+
+	// Prepend a prior completed turn to verify the clean multi-turn divider in Spring Missive Light & Dark.
+	prevRunID := "spring-prev-run"
+	s.snapshot.Runs = append([]domain.Run{{
+		ID: prevRunID, ThreadID: thID, Kind: "agent", State: domain.Completed,
+		CreatedAt: now.Add(-90 * time.Second), StartedAt: now.Add(-90 * time.Second), FinishedAt: now.Add(-82 * time.Second),
+	}}, s.snapshot.Runs...)
+	v.history = append([]domain.Entry{
+		{Seq: -2, ID: "sp0/in", RunID: prevRunID, Kind: "input", Title: "User", Text: "帮我清理一下多余的测试文件"},
+		{Seq: -1, ID: "sp0/a1", RunID: prevRunID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已完成清理，移除了冗余快照脚本并保留核心回归用例。"},
+	}, v.history...)
+	s.timelineCache.rows = nil
+	tt.Frame()
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-missive-settled-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-missive-settled-dark", tt)
+	}
+}
+
+// TestSpringMissiveThinkingToolTransitions verifies the complete Thinking <-> Tool Call
+// cycle explicitly in "spring-missive" (荧光手信 · Spring) Light & Dark:
+//  1. Thinking[1] -> Tool[1] -> 100ms gap -> Tool[2] (stays on 1 stationary bar, zero strobe);
+//  2. Tool[2] finishes -> >260ms pause -> tool bar settles cleanly in-place as "调用了 2 个工具"
+//     (NEVER turning a finished tool bar into "思考中 · 2 步"!) while a calm bottom "思考中" glides in;
+//  3. Thinking[2] starts -> settled tool bar stays rock-steady while Thinking[2] unfolds cleanly below it.
+func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+	runID := "spring-think-tool"
+
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-6 * time.Second),
+		StartedAt: now.Add(-6 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "st/in", RunID: runID, Kind: "input", Title: "User", Text: "排查一下流式思考和工具切换的过渡"},
+		{Seq: 2, ID: "st/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+			StartedAt: now.Add(-5 * time.Second),
+			Text:      "**先定位思考与工具段切换逻辑**\n检查 `internal/ui/chat.go` 中的 `buildTimelineRows` 和 `v1LiveWorkBar`。"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("思考中") || !tt.HasText("先定位思考与工具段切换逻辑") {
+		t.Fatalf("expected live Thinking[1] visible, texts=%v", tt.Texts())
+	}
+
+	// 0b. Thinking[1] finishes on the backend, followed by a 180ms gap before Tool[1] starts:
+	//     MUST NOT flash a phantom second "思考中" row or snap prematurely while revealing/in 380ms grace!
+	v.history[1].Status = "completed"
+	v.history[1].EndedAt = tt.Now()
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 10 {
+		tt.Advance(18 * time.Millisecond)
+	}
+	// Sidebar card shows 1 "思考中" badge; timeline must have ONLY Thinking[1] (never a second phantom live-tail row).
+	thinkGapCount := 0
+	for _, txt := range tt.Texts() {
+		if txt == "思考中" {
+			thinkGapCount++
+		}
+	}
+	if thinkGapCount != 2 || tt.HasText("思考了") || !(v.entryRevealing["st/th1"] || v.liveReasonGraceActive["st/th1"]) {
+		t.Fatalf("expected Thinking[1] to stay smoothly active without flashing a phantom live-tail row during 180ms Thinking->Tool gap (thinkCount=%d revealing=%v grace=%v), texts=%v",
+			thinkGapCount, v.entryRevealing["st/th1"], v.liveReasonGraceActive["st/th1"], tt.Texts())
+	}
+
+	// 1. Tool[1] starts directly below Thinking[1] inside the same unified live-trace spine.
+	v.history = append(v.history,
+		domain.Entry{Seq: 3, ID: "st/t1", RunID: runID, Kind: "tool", Title: `Shell · rg -n "v1LiveWorkBar" internal/ui`, Status: "inProgress", StartedAt: tt.Now()},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+	tt.Advance(360 * time.Millisecond)
+	if !tt.HasText("正在搜索") || !tt.HasText("1 步") {
+		t.Fatalf("expected Tool[1] live bar below settled Thinking[1], texts=%v", tt.Texts())
+	}
+	stopTool1, okStop1 := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStop1 {
+		t.Fatal("missing [Esc] 中断 during Tool[1]")
+	}
+
+	// 2. Tool[1] finishes -> 100ms inter-tool gap (<320ms grace): MUST hold stationary without spawning a separate 思考中 row!
+	v.history[2].Status = "completed (0)"
+	v.history[2].EndedAt = tt.Now()
+	s.timelineCache.rows = nil
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+	if tt.HasText("调用了 1 个工具") {
+		t.Fatalf("tail tool bar must hold 320ms grace across 100ms inter-command gap without strobing, texts=%v", tt.Texts())
+	}
+
+	// 3. Tool[2] arrives 100ms later -> morphs cleanly in-place on the exact same row (zero Y jump)!
+	v.history = append(v.history,
+		domain.Entry{Seq: 4, ID: "st/t2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+	tt.Advance(360 * time.Millisecond)
+	if !tt.HasText("正在查 git") || !tt.HasText("2 步") {
+		t.Fatalf("expected Tool[2] to morph cleanly on same bar (2 步), texts=%v", tt.Texts())
+	}
+	stopTool2, okStop2 := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStop2 {
+		t.Fatal("missing [Esc] 中断 during Tool[2]")
+	}
+	if dy := stopTool2.Bounds.Y - stopTool1.Bounds.Y; dy < -1.5 || dy > 1.5 {
+		t.Fatalf("expected zero vertical jump across Tool[1] -> 100ms -> Tool[2]: y1=%.1f y2=%.1f", stopTool1.Bounds.Y, stopTool2.Bounds.Y)
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-think-to-tool-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-think-to-tool-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// 3b. Click live tool bar to verify expanded tools render smoothly along the vertical spine, then collapse back.
+	if err := tt.Click("正在查 git"); err != nil {
+		t.Fatalf("expand live tool segment: %v", err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("1 次搜索 · git 1") {
+		t.Fatalf("expected expanded live tool segment to reveal explore group, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-tool-expanded-light", tt)
+	}
+	if err := tt.Click("正在工作"); err != nil {
+		t.Fatalf("collapse live tool segment: %v", err)
+	}
+	tt.Advance(240 * time.Millisecond)
+
+	// 4. Tool[2] completes and pauses > 320ms -> tool bar settles cleanly in-place as "调用了 2 个工具"
+	//    with clean explore hint ("1 次搜索 · git 1") while calm bottom "思考中" glides open right below it!
+	v.history[3].Status = "completed (0)"
+	v.history[3].EndedAt = tt.Now()
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 30 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("调用了 2 个工具") || !tt.HasText("1 次搜索 · git 1") || !tt.HasText("思考中") {
+		t.Fatalf("expected settled tool chip '调用了 2 个工具' + '1 次搜索 · git 1' + calm bottom '思考中' after 320ms grace, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-tool-settled-waiting-light", tt)
+	}
+	toolChipRect, okChip := tt.Find("调用了 2 个工具")
+	if !okChip {
+		t.Fatal("missing settled '调用了 2 个工具' chip rect")
+	}
+
+	// 5. Thinking[2] starts below -> settled '调用了 2 个工具' stays rock-steady while Thinking[2] glides open!
+	v.history = append(v.history,
+		domain.Entry{Seq: 5, ID: "st/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+			StartedAt: tt.Now(),
+			Text:      "**已确认工具返回结果，准备整理最终回复**\n核心改动收敛在 `syncLiveTraceGrace` 与统一竖脊过渡。"},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 32 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	toolChipRectAfter, okChipAfter := tt.Find("调用了 2 个工具")
+	if !okChipAfter {
+		t.Fatal("expected '调用了 2 个工具' to remain visible after Thinking[2] starts")
+	}
+	if dy := toolChipRectAfter.Y - toolChipRect.Y; dy < -1.5 || dy > 1.5 {
+		t.Fatalf("settled tool chip jumped when Thinking[2] started: before=%.1f after=%.1f", toolChipRect.Y, toolChipRectAfter.Y)
+	}
+	if !tt.HasText("已确认工具返回结果，准备整理最终回复") {
+		t.Fatalf("expected Thinking[2] body streaming smoothly below tool chip, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-tool-to-think2-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-tool-to-think2-dark", tt)
+	}
+}
+
+// TestSpringMissiveSegmentedReasoningSmoothMerge verifies that consecutive multi-segment
+// reasoning entries within a live turn stay unified inside ONE persistent block and vertical
+// rail (never splitting into "思考了 11 秒 · 2 段" + "思考中 2 秒" and never abruptly snapping
+// or teleporting text when each segment completes), explicitly under "spring-missive"
+// (荧光手信 · Spring) Light & Dark.
+func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+	runID := "spring-seg-think"
+
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-14 * time.Second),
+		StartedAt: now.Add(-14 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "seg/in", RunID: runID, Kind: "input", Title: "User", Text: "检查当前分支改动并复核工作树差异"},
+		{Seq: 2, ID: "seg/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+			StartedAt: now.Add(-13 * time.Second),
+			Text:      "**检查当前代码改动**\n先核对工作树中的未提交修改与测试状态。"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	rSeg1, ok1 := tt.Find("检查当前代码改动")
+	if !ok1 {
+		t.Fatalf("expected segment 1 visible, texts=%v", tt.Texts())
+	}
+
+	// Segment 1 completes and Segment 2 starts immediately in the same run.
+	v.history[1].Status = "completed"
+	v.history[1].EndedAt = now.Add(-7 * time.Second)
+	v.history = append(v.history, domain.Entry{
+		Seq: 3, ID: "seg/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+		StartedAt: now.Add(-7 * time.Second),
+		Text:      "**核对当前分支改动**\nChecking prior notes and git worktree diff.",
+	})
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 26 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	// Must stay ONE unified live block (never split into a settled "思考了" block + a separate "思考中" block).
+	if tt.HasText("思考了") {
+		t.Fatalf("segmented live reasoning must stay ONE unified block without splitting into settled + live headers, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("检查当前代码改动") || !tt.HasText("核对当前分支改动") {
+		t.Fatalf("expected both segment 1 and segment 2 visible inside unified rail, texts=%v", tt.Texts())
+	}
+	rSeg1After2, ok1After2 := tt.Find("检查当前代码改动")
+	if !ok1After2 {
+		t.Fatal("segment 1 disappeared when segment 2 joined")
+	}
+	if dy := rSeg1After2.Y - rSeg1.Y; dy < -1.5 || dy > 1.5 {
+		t.Fatalf("segment 1 Y jumped when segment 2 joined: before=%.1f after=%.1f", rSeg1.Y, rSeg1After2.Y)
+	}
+
+	// Segment 2 completes and Segment 3 ("Reviewing source changes") starts streaming.
+	v.history[2].Status = "completed"
+	v.history[2].EndedAt = now.Add(-2 * time.Second)
+	v.history = append(v.history, domain.Entry{
+		Seq: 4, ID: "seg/th3", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+		StartedAt: now.Add(-2 * time.Second),
+		Text:      "**Reviewing source changes**",
+	})
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 12 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.HasText("思考了") || tt.HasText("2 段") {
+		t.Fatalf("segment 3 streaming must remain inside ONE unified live block without '2 段' split, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("Reviewing") {
+		t.Fatalf("expected segment 3 streaming smoothly below segment 2, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-segmented-thinking-live-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-segmented-thinking-live-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// Segment 3 completes -> verify ZERO jump/snap on segments 1, 2, 3 and smooth hold during reveal/grace,
+	// then a tool call unfolds directly below and the ONE header morphs cleanly in place to "思考了 ... · 3 段".
+	rSeg2BeforeComplete, ok2Before := tt.Find("核对当前分支改动")
+	if !ok2Before {
+		t.Fatal("missing segment 2 rect before segment 3 completion")
+	}
+	rSeg3BeforeComplete, ok3Before := tt.Find("Reviewing source changes")
+	if !ok3Before {
+		t.Fatalf("missing segment 3 rect before completion, texts=%v", tt.Texts())
+	}
+	v.history[3].Status = "completed"
+	v.history[3].EndedAt = now
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 10 {
+		tt.Advance(16 * time.Millisecond)
+		if r1, ok := tt.Find("检查当前代码改动"); ok {
+			if dy := r1.Y - rSeg1.Y; dy < -1.5 || dy > 1.5 {
+				t.Fatalf("segment 1 teleported upon segment 3 completion: base=%.1f now=%.1f", rSeg1.Y, r1.Y)
+			}
+		}
+		if r2, ok := tt.Find("核对当前分支改动"); ok {
+			if dy := r2.Y - rSeg2BeforeComplete.Y; dy < -1.5 || dy > 1.5 {
+				t.Fatalf("segment 2 teleported upon segment 3 completion: base=%.1f now=%.1f", rSeg2BeforeComplete.Y, r2.Y)
+			}
+		}
+		if r3, ok := tt.Find("Reviewing source changes"); ok {
+			if dy := r3.Y - rSeg3BeforeComplete.Y; dy < -1.5 || dy > 1.5 {
+				t.Fatalf("segment 3 teleported upon completion: base=%.1f now=%.1f", rSeg3BeforeComplete.Y, r3.Y)
+			}
+		}
+	}
+
+	// Tool call starts right below the unified 3-segment thinking block.
+	v.history = append(v.history, domain.Entry{
+		Seq: 5, ID: "seg/t1", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat",
+		Status: "inProgress", StartedAt: tt.Now(),
+	})
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 28 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("3 段") || !tt.HasText("正在查 git") || !tt.HasText("Reviewing source changes") {
+		t.Fatalf("expected unified block settled in-place as '3 段' with tool running below, texts=%v", tt.Texts())
+	}
+	if r3, ok := tt.Find("Reviewing source changes"); ok {
+		if dy := r3.Y - rSeg3BeforeComplete.Y; dy < -1.5 || dy > 1.5 {
+			t.Fatalf("segment 3 shifted when settling into '3 段' + tool: before=%.1f after=%.1f", rSeg3BeforeComplete.Y, r3.Y)
+		}
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-segmented-thinking-settled-to-tool-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-segmented-thinking-settled-to-tool-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// Finish tool & turn -> settles smoothly to 0 FPS.
+	v.history[4].Status = "completed (0)"
+	v.history[4].EndedAt = tt.Now()
+	v.history = append(v.history, domain.Entry{
+		Seq: 6, ID: "seg/asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
+		Text: "已完成所有分段思考与差异核对，无异常冲突。",
+	})
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = tt.Now()
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 120 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("已完成所有分段思考与差异核对，无异常冲突。") {
+		t.Fatalf("expected final answer visible after smooth fold, texts=%v", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatal("segmented thinking turn must settle strictly to 0 FPS after completion")
 	}
 }

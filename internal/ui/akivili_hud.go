@@ -875,6 +875,7 @@ type liveSessionStats struct {
 	TurnCacheWrite   int64
 	TurnCacheKnown   bool
 	TurnSpeed        float64
+	TurnServiceTier  string
 	OverallSpeed     float64
 	Running          bool
 	HasData          bool
@@ -998,6 +999,7 @@ func (s *desktop) computeSessionStats(t domain.Thread, v *sessionView, activeRun
 			st.TurnCacheWrite = m.CacheWriteTokens
 			st.TurnCacheKnown = m.HasCache()
 			st.TurnSpeed = m.TokensPerSec
+			st.TurnServiceTier = m.ServiceTier
 		} else if liveChars > 0 {
 			st.TurnTotal = liveChars
 			st.TurnOutput = liveChars
@@ -1016,6 +1018,7 @@ func (s *desktop) computeSessionStats(t domain.Thread, v *sessionView, activeRun
 			st.TurnCacheWrite = m.CacheWriteTokens
 			st.TurnCacheKnown = m.HasCache()
 			st.TurnSpeed = m.TokensPerSec
+			st.TurnServiceTier = m.ServiceTier
 			if st.TurnDuration <= 0 && m.DurationMs > 0 {
 				st.TurnDuration = time.Duration(m.DurationMs) * time.Millisecond
 			}
@@ -1520,6 +1523,21 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 					dispSummary = orbAgentShortName(t.Runtime) + " · " + leftSummary
 				}
 				ui.Text(c, dispSummary).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+				if running {
+					effTier := domain.EffectiveServiceTier(domain.ServiceTier(st.TurnServiceTier), domain.TierStandard)
+					if st.TurnSpeed > 0 {
+						ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+						ui.Text(c.Key("live-tps-"+activeRun.ID), formatSpeedTPS(st.TurnSpeed)).
+							Font(defaultAppFont).FontFeatures("tnum").FontSize(11).FontWeight(520).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+					}
+					if effTier != domain.TierStandard {
+						_, _, tierFg, tierIc := speedTierColors(p, effTier)
+						ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Icon(c, tierIc).Size(10.5, 10.5).FontSize(10.5).TextColor(tierFg).Shrink(0)
+							ui.Text(c, s.speedTierLabel(effTier)).FontSize(10.5).FontWeight(560).TextColor(tierFg).SingleLine()
+						})
+					}
+				}
 			} else {
 				ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 				ui.Text(c, leftSummary).FontSize(11).FontWeight(500).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()

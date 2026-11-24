@@ -567,10 +567,10 @@ func traceRowEnterTransition(p palette, reduceMotion, liveRun bool) ui.ElementTr
 		return ui.ElementTransition{Duration: -1}
 	}
 	return ui.ElementTransition{
-		Duration: 220 * time.Millisecond,
+		Duration: 180 * time.Millisecond,
 		Ease:     motion.SoftEase,
 		Colors:   true,
-		Enter:    &ui.Motion{Opacity: 0, Y: 6},
+		Enter:    &ui.Motion{Opacity: 0},
 	}
 }
 
@@ -605,6 +605,7 @@ func traceCollapseTransition(p palette, reduceMotion bool) ui.ElementTransition 
 		Ease:         motion.SoftEase,
 		ExitDuration: 160 * time.Millisecond,
 		ExitEase:     motion.SoftEase,
+		Colors:       true,
 		Enter:        &ui.Motion{Opacity: 0, Collapse: true},
 		Exit:         &ui.Motion{Opacity: 0, Collapse: true},
 	}
@@ -624,13 +625,13 @@ func traceStopBtnTransition(p palette, reduceMotion bool) ui.ElementTransition {
 	}
 }
 
-func traceTextMorph(reduceMotion bool, numeric bool) ui.ContentTransition {
+func traceTextMorph(reduceMotion bool, _ bool) ui.ContentTransition {
 	if reduceMotion {
 		return ui.ContentTransition{Animation: &ui.Animation{Duration: -1}}
 	}
+	// Pure in-place cross-fade (never unclipped vertical Numeric roll that bleeds stray digits).
 	return ui.ContentTransition{
-		Numeric:   numeric,
-		Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
+		Animation: &ui.Animation{Duration: 160 * time.Millisecond, Ease: ui.EaseOut},
 	}
 }
 
@@ -1960,24 +1961,56 @@ func (s *desktop) v1InterruptButton(c *ui.Context, p palette, runID string, zh b
 	if zh {
 		stopLbl = "中断"
 	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	escBtn := ui.ButtonBase(c.Key("v1-now-stop-"+runID)).Label(stopLbl).
-		Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition).
+		Height(22).Padding(0, 6).Gap(4).Radius(7).AlignItems(ui.Center).Shrink(0).
+		Cursor(ui.CursorPointer).Transition(traceStopBtnTransition(p, reduceMotion)).
 		OnClick(func() { s.changeRun("run.cancel", runID) })
 	if escBtn.Hovered() {
-		escBtn.Background(p.FailAccent.Alpha(0.10))
+		escBtn.Background(p.FailAccent.Alpha(0.09))
 	}
 	escBtn.Children(func() {
-		ui.Box(c).Height(17).Padding(0, 4).Radius(4).Center().
-			Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-			ui.Text(c, "Esc").Font(defaultAppFont).FontSize(10).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+		capBg := p.Surface.Alpha(0.85)
+		capBd := p.Border.Alpha(0.75)
+		if escBtn.Hovered() {
+			capBg = p.FailAccent.Alpha(0.10)
+			capBd = p.FailAccent.Alpha(0.28)
+		}
+		ui.Box(c).Height(16).Padding(0, 4.5).Radius(4).Center().
+			Background(capBg).Border(1, capBd).Children(func() {
+			capFg := p.TextSubtle.Alpha(0.85)
+			if escBtn.Hovered() {
+				capFg = p.FailAccent
+			}
+			ui.Text(c, "Esc").Font(defaultAppFont).FontSize(9.5).FontWeight(540).TextColor(capFg).SingleLine()
 		})
 		stopFg := p.TextSubtle
 		if escBtn.Hovered() {
 			stopFg = p.FailAccent
 		}
-		ui.Text(c, stopLbl).FontSize(11.5).FontWeight(520).TextColor(stopFg).SingleLine()
+		ui.Text(c, stopLbl).FontSize(11.5).FontWeight(500).TextColor(stopFg).SingleLine()
 	})
+}
+
+// segmentLiveDuration returns the elapsed wall time since the earliest tool in a live
+// segment started, so mid-turn tool segments show their own duration rather than
+// repeating the whole turn's elapsed clock.
+func segmentLiveDuration(rows []timelineRow, now time.Time) time.Duration {
+	var minStart time.Time
+	for _, r := range rows {
+		for _, tool := range r.tools {
+			if !tool.StartedAt.IsZero() && (minStart.IsZero() || tool.StartedAt.Before(minStart)) {
+				minStart = tool.StartedAt
+			}
+		}
+		if !r.entry.StartedAt.IsZero() && (minStart.IsZero() || r.entry.StartedAt.Before(minStart)) {
+			minStart = r.entry.StartedAt
+		}
+	}
+	if minStart.IsZero() || now.Before(minStart) {
+		return 0
+	}
+	return now.Sub(minStart)
 }
 
 // v1LiveWorkBar renders the unified collapsed-by-default live progress bar for an active turn.
@@ -1998,19 +2031,38 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 	now := c.Now()
 
 	info := s.deriveNowLineInfo(t, run, v.history, now)
-	liveUsage, hasLiveUsage := usageForRun(v.history, run.ID)
-	subItems, subs := s.collectSubagentsForRun(v.history, run.ID, t.Runtime)
+	subItems, subs := s.subagentsForWorkRow(v.history, t.Runtime, row)
 	elapsed, hasElapsed := liveRunElapsed(c, run)
 	stats := row.traceStats
 	expandable := len(row.folded) > 0
 	open := expandable && v.expanded[row.key]
+	// Mid-turn tool segments track their own segment duration (matching settled v1TurnSummary)
+	// while pure thinking / waiting indicators omit redundant turn timers (already in composer bar).
+	var shownDur time.Duration
+	showDur := false
+	if stats.Steps > 0 {
+		if row.isSegment {
+			if segDur := segmentLiveDuration(row.folded, now); segDur >= 2*time.Second {
+				shownDur = segDur
+				showDur = true
+			}
+		} else if hasElapsed && elapsed >= 2*time.Second {
+			shownDur = elapsed
+			showDur = true
+		}
+	}
 
 	targetKind := info.kind
 	targetVerb := s.liveBarVerbLabel(info, zh)
 	targetSub := info.subText
 	targetIcon := info.toolIcon
 
-	wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6)
+	wrapTr := traceRowEnterTransition(p, reduceMotion, row.isSegment)
+	if row.isSegment || row.afterReasoning || row.afterToolSeg {
+		wrapTr = traceCollapseTransition(p, reduceMotion)
+	}
+	wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).
+		Transition(wrapTr)
 
 	// Anti-strobe 320ms dwell so rapid back-to-back commands morph smoothly without flickering,
 	// and brief empty-thinking gaps between tools don't flash "思考中".
@@ -2092,58 +2144,61 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 	icTr := traceIconCrossfadeTransition(p, reduceMotion)
 	wrap.Children(func() {
 		renderContents := func(prog float32) {
-			// 1. Persistent 20x20 icon slot with smooth crossfade
+			// 1. Persistent 20x20 icon slot aligned on the same vertical gutter as reasoning & tool steps.
+			// When sitting directly beneath a settled reasoning block with no tools yet, use the calm
+			// loader instead of repeating the Sparkles glyph right under "✨ 思考了 N 秒".
 			ui.Box(c.Key(row.key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
 				switch barIconKind {
 				case nowKindWait:
 					ui.Box(c.Key(row.key+"/ic-wait")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						ui.Icon(c, lucide.Clock()).Size(14, 14).FontSize(14).TextColor(p.WaitAccent).Shrink(0)
+						ui.Icon(c, lucide.Clock()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.WaitAccent).Shrink(0)
 					})
 				case nowKindThink:
-					ui.Box(c.Key(row.key+"/ic-think")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						v1LiveStepIcon(c, row.key+"/ic-think-v", lucide.Sparkles(), 14, p.RunAccent, reduceMotion)
-					})
+					if (row.afterReasoning || row.afterToolSeg) && !expandable {
+						ui.Box(c.Key(row.key+"/ic-spin")).Size(20, 20).Center().Transition(icTr).Children(func() {
+							v1SpinningLoaderIcon(c, row.key+"/ic-spin-v", 12.5, p.RunAccent.Alpha(0.85), reduceMotion)
+						})
+					} else {
+						ui.Box(c.Key(row.key+"/ic-think")).Size(20, 20).Center().Transition(icTr).Children(func() {
+							v1LiveStepIcon(c, row.key+"/ic-think-v", lucide.Sparkles(), 13, p.RunAccent, reduceMotion)
+						})
+					}
 				case nowKindExec:
 					ic := shownIcon
 					if ic == nil {
 						ic = lucide.Terminal()
 					}
 					ui.Box(c.Key(row.key+"/ic-exec")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						v1LiveStepIcon(c, row.key+"/ic-exec-v", ic, 14, p.RunAccent, reduceMotion)
+						v1LiveStepIcon(c, row.key+"/ic-exec-v", ic, 13, p.RunAccent, reduceMotion)
 					})
 				default:
 					ui.Box(c.Key(row.key+"/ic-spin")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						v1SpinningLoaderIcon(c, row.key+"/ic-spin-v", 14, p.RunAccent, reduceMotion)
+						v1SpinningLoaderIcon(c, row.key+"/ic-spin-v", 13, p.RunAccent, reduceMotion)
 					})
 				}
 			})
 
-			// 2. Status verb — same type ramp as the settled receipt ("已工作 52 秒") so the
-			// live → settled morph keeps its size, weight and baseline. One element in every
-			// state: shimmer while running, solid amber while awaiting approval.
+			// 2. Status verb — calm editorial medium weight matching reasoning & settled receipts,
+			// shimmering subtly while active and solid amber while awaiting approval.
 			waiting := shownKind == nowKindWait
-			lblFg := p.Text
+			lblFg := p.TextMuted
 			if waiting {
 				lblFg = p.WaitAccent
 			}
 			lblEl := liveText(c, row.key+"/live-lbl", barVerb, !waiting, reduceMotion).
-				FontSize(12.5).FontWeight(600).TextColor(lblFg).SingleLine().Shrink(0)
+				FontSize(12).FontWeight(540).TextColor(lblFg).SingleLine().Shrink(0)
 			if !reduceMotion {
 				lblEl.ContentTransition(traceTextMorph(false, false))
 			}
 
-			// 2b. Turn timer + step count sit right after the verb, exactly where the settled
-			// receipt puts "52 秒 · 4 步", using the same truncating formatter as the sidebar
-			// card and composer telemetry (so all three read the same second).
+			// 2b. Tabular elapsed timer + step count (plain tnum, zero unclipped rolling digits).
 			metaSep := func() {
-				ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+				ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.65)).SingleLine().Shrink(0)
 			}
-			if hasElapsed {
-				durEl := ui.Text(c.Key(row.key+"/live-dur"), formatWorkDuration(elapsed, zh, true)).
-					FontSize(11.5).FontWeight(500).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				if !reduceMotion {
-					durEl.ContentTransition(traceTextMorph(false, true))
-				}
+			if showDur {
+				metaSep()
+				ui.Text(c.Key(row.key+"/live-dur"), formatWorkDuration(shownDur, zh, true)).
+					FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 			}
 			if stats.Steps > 0 {
 				metaSep()
@@ -2151,11 +2206,8 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				if !zh {
 					stepTxt = fmt.Sprintf("%d steps", stats.Steps)
 				}
-				stepEl := ui.Text(c.Key(row.key+"/live-steps"), stepTxt).FontSize(11.5).FontWeight(500).
+				ui.Text(c.Key(row.key+"/live-steps"), stepTxt).FontSize(11.5).FontWeight(480).
 					FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				if !reduceMotion {
-					stepEl.ContentTransition(traceTextMorph(false, true))
-				}
 			}
 
 			// 3. Mini subagent avatars when waiting on subagents
@@ -2168,47 +2220,17 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				})
 			}
 
-			// 4. Activity preview when collapsed (never duplicated above expanded steps) or flat hairline rule
+			// 4. Concise inline activity hint when collapsed (chevron hugs right beside it!).
 			if !open && shownSub != "" && !narrow {
 				metaSep()
-				subEl := ui.Text(c.Key(row.key+"/live-sub"), shownSub).FontSize(12.5).
-					TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				subEl := ui.Text(c.Key(row.key+"/live-sub"), shownSub).FontSize(11.5).
+					TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 				if !reduceMotion {
 					subEl.ContentTransition(traceTextMorph(false, false))
 				}
-			} else {
-				ui.Box(c).Grow(1).Height(1).Margin(0, 4, 0, 6).Background(p.BorderSubtle.Alpha(0.75))
 			}
 
-			// 5. Right-aligned: live token speed & service tier only (flat, no boxed pill).
-			// Steps and the timer moved next to the verb (2b) to mirror the settled receipt.
-			if hasLiveUsage && !narrow && (liveUsage.TokensPerSec > 0 || liveUsage.OutputTokens > 0) {
-				effTier := domain.EffectiveServiceTier(domain.ServiceTier(liveUsage.ServiceTier), domain.TierStandard)
-				if liveUsage.TokensPerSec > 0 || effTier != domain.TierStandard {
-					spdRow := ui.Row(c.Key("live-speed-" + run.ID)).Gap(5).AlignItems(ui.Center).Shrink(0)
-					spdRow.Children(func() {
-						if liveUsage.TokensPerSec > 0 {
-							spdEl := ui.Text(c.Key("live-tps-"+run.ID), formatSpeedTPS(liveUsage.TokensPerSec)).
-								Font(defaultAppFont).FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
-							if !reduceMotion {
-								spdEl.ContentTransition(traceTextMorph(false, true))
-							}
-						}
-						if effTier != domain.TierStandard {
-							_, _, tierFg, tierIc := speedTierColors(p, effTier)
-							ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-								ui.Icon(c, tierIc).Size(10.5, 10.5).FontSize(10.5).TextColor(tierFg).Shrink(0)
-								ui.Text(c, s.speedTierLabel(effTier)).FontSize(10.5).FontWeight(580).TextColor(tierFg).SingleLine()
-							})
-						}
-					})
-					if tip := s.formatUsageTooltip(liveUsage); tip != "" {
-						overlay.Tooltip(c, spdRow, tip, overlay.TooltipProps{})
-					}
-				}
-			}
-
-			// 8. Expand chevron when intermediate steps exist
+			// 5. Expand chevron sits right beside the label/hint (never stranded across the row).
 			if expandable {
 				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 			}
@@ -2216,7 +2238,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 
 		if expandable {
 			bar := ui.ButtonBase(c.Key(row.key+"/toggle")).Expanded(open).
-				Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).Radius(7).
+				Shrink(1).MinWidth(0).Height(26).Padding(0, 8, 0, 2).Gap(6).Radius(7).
 				AlignItems(ui.Center).Justify(ui.Start).
 				Cursor(ui.CursorPointer).Transition(p.Transition).
 				OnClick(func() {
@@ -2224,14 +2246,18 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				})
 			if bar.Hovered() {
 				bar.Background(p.SurfaceHover.Alpha(0.55))
+			} else if shownKind == nowKindExec && p.Spring {
+				bar.Background(p.RunAccent.Alpha(0.045))
 			}
 			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
 			bar.Children(func() { renderContents(prog) })
 		} else {
-			ui.Row(c.Key(row.key+"/bar")).Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).
+			ui.Row(c.Key(row.key+"/bar")).Shrink(1).MinWidth(0).Height(26).Padding(0, 6, 0, 2).Gap(6).
 				AlignItems(ui.Center).Justify(ui.Start).
 				Children(func() { renderContents(0) })
 		}
+
+		ui.Spacer(c)
 
 		// Right sibling controls (never nested inside toggle button)
 		s.turnSubagentsChip(c, p, row.key, subItems, subs)
@@ -2532,19 +2558,201 @@ func (s *desktop) collectTurnTraceStats(rows []timelineRow, turnChanges *domain.
 	return st
 }
 
+// subagentsForWorkRow returns the subagents relevant to a work header or interrupted bar.
+// Whole-turn bars report the full run's subagents; interleaved segment bars only report
+// subagents that belong to that segment so chips never duplicate across segments.
+func (s *desktop) subagentsForWorkRow(history []domain.Entry, parentRuntime string, row timelineRow) ([]subagentPanelItem, []satOrbSpec) {
+	items, sats := s.collectSubagentsForRun(history, row.runID, parentRuntime)
+	if !row.isSegment || len(items) == 0 {
+		return items, sats
+	}
+	want := make(map[string]struct{}, 4)
+	for _, f := range row.folded {
+		if f.kind == timelineRowSubagentGroup {
+			for _, tool := range f.tools {
+				want[tool.ID] = struct{}{}
+			}
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	var outItems []subagentPanelItem
+	var outSats []satOrbSpec
+	for i, it := range items {
+		if _, ok := want[it.Entry.ID]; ok {
+			outItems = append(outItems, it)
+			outSats = append(outSats, sats[i])
+		}
+	}
+	return outItems, outSats
+}
+
+// segmentPreviewHint returns a concise inline hint for a collapsed tool/thought segment bar
+// (such as a single command target or reasoning headline) so users can scan what happened
+// between assistant replies without expanding.
+func (s *desktop) segmentPreviewHint(folded []timelineRow) string {
+	if len(folded) == 0 {
+		return ""
+	}
+	// Prefer a single tool step's crisp verb+object, or a single explore group's summary.
+	if len(folded) == 1 {
+		f := folded[0]
+		switch f.kind {
+		case timelineRowToolStep:
+			if len(f.tools) > 0 {
+				pt := s.classifyToolEntry(f.tools[len(f.tools)-1])
+				verb := strings.TrimSpace(pt.VerbDone)
+				obj := strings.TrimSpace(pt.Object)
+				switch {
+				case verb != "" && obj != "":
+					return truncateInline(verb+" "+obj, 48)
+				case obj != "":
+					return truncateInline(obj, 48)
+				}
+			}
+		case timelineRowToolGroup:
+			if sum := s.toolSummary(&f); sum != nil {
+				if desc := formatExploreCounts(computeExploreGroupStats(f.tools, sum.tools, time.Now()), s.isZH()); desc != "" {
+					return truncateInline(desc, 48)
+				}
+				if sum.label != "" {
+					return truncateInline(sum.label, 48)
+				}
+			}
+		case timelineRowEntry:
+			if f.entry.Kind == "reasoning" {
+				if len(f.tools) > 1 {
+					return truncateInline(pickReasoningGroupHeadline(f.tools), 48)
+				}
+				return truncateInline(cleanReasoningFirstLine(f.entry.Text), 48)
+			}
+		}
+		return ""
+	}
+	// When a segment mixes 1 thought + 1 tool step (very common in agent loops), show the tool hint.
+	var lastToolHint string
+	toolRowCount := 0
+	for _, f := range folded {
+		switch f.kind {
+		case timelineRowToolStep:
+			toolRowCount++
+			if len(f.tools) > 0 {
+				pt := s.classifyToolEntry(f.tools[len(f.tools)-1])
+				if v, o := strings.TrimSpace(pt.VerbDone), strings.TrimSpace(pt.Object); v != "" && o != "" {
+					lastToolHint = truncateInline(v+" "+o, 44)
+				} else if o != "" {
+					lastToolHint = truncateInline(o, 44)
+				}
+			}
+		case timelineRowToolGroup:
+			toolRowCount++
+			if sum := s.toolSummary(&f); sum != nil {
+				if desc := formatExploreCounts(computeExploreGroupStats(f.tools, sum.tools, time.Now()), s.isZH()); desc != "" {
+					lastToolHint = truncateInline(desc, 44)
+				} else if sum.label != "" {
+					lastToolHint = truncateInline(sum.label, 44)
+				}
+			}
+		}
+	}
+	if toolRowCount == 1 {
+		return lastToolHint
+	}
+	return ""
+}
+
+// segmentLeadIcon picks a calm semantic Lucide icon for an interleaved tool/thought segment bar
+// instead of repeating the agent brand mark on every intermediate segment within one turn.
+func (s *desktop) segmentLeadIcon(folded []timelineRow) *ui.SVG {
+	var found *ui.SVG
+	distinct := 0
+	allExplore := true
+	consider := func(ic *ui.SVG) {
+		if ic == nil {
+			return
+		}
+		if found == nil {
+			found = ic
+			distinct = 1
+		} else if ic != found {
+			distinct++
+		}
+	}
+	for _, f := range folded {
+		switch f.kind {
+		case timelineRowToolStep:
+			allExplore = false
+			if len(f.tools) > 0 {
+				consider(s.classifyToolEntry(f.tools[len(f.tools)-1]).Icon)
+			}
+		case timelineRowToolGroup:
+			for _, tool := range f.tools {
+				consider(s.classifyToolEntry(tool).Icon)
+			}
+		case timelineRowSubagentGroup:
+			allExplore = false
+			consider(lucide.GitFork())
+		}
+	}
+	if distinct == 1 && found != nil {
+		return found
+	}
+	if allExplore && distinct > 1 {
+		return lucide.Layers()
+	}
+	return lucide.Wrench()
+}
+
 // v1TurnSummary renders a flat borderless horizontal disclosure line for completed,
-// interrupted, or failed turns (zero card box, zero bordered pills).
+// interrupted, failed, or interleaved tool/thought segment bars (zero card box).
 func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
 	zh := s.isZH()
 	runState := s.runStateFor(row.runID)
 	stats := row.traceStats
 	open := v.expanded[row.key]
 	expandable := len(row.folded) > 0
-	subItems, subs := s.collectSubagentsForRun(v.history, row.runID, t.Runtime)
+	subItems, subs := s.subagentsForWorkRow(v.history, t.Runtime, row)
 
 	leadLbl := s.workHeaderLabel(row.duration, false)
 	titleCol := p.TextMuted
-	if runState == domain.Failed {
+	segHint := ""
+	showStepMeta := stats.Steps > 0
+	if row.isSegment {
+		segHint = s.segmentPreviewHint(row.folded)
+		switch {
+		case stats.Steps > 0 && stats.ThoughtCount > 0:
+			if zh {
+				leadLbl = fmt.Sprintf("思考并调用了 %d 个工具", stats.Steps)
+			} else if stats.Steps == 1 {
+				leadLbl = "Thought · 1 tool"
+			} else {
+				leadLbl = fmt.Sprintf("Thought · %d tools", stats.Steps)
+			}
+			showStepMeta = false
+		case stats.Steps > 0:
+			if zh {
+				leadLbl = fmt.Sprintf("调用了 %d 个工具", stats.Steps)
+			} else if stats.Steps == 1 {
+				leadLbl = "1 tool call"
+			} else {
+				leadLbl = fmt.Sprintf("%d tool calls", stats.Steps)
+			}
+			showStepMeta = false
+		case stats.ThoughtCount > 0:
+			if row.duration >= time.Second {
+				if zh {
+					leadLbl = "思考了 " + formatWorkDuration(row.duration, true, false)
+				} else {
+					leadLbl = "Thought for " + formatWorkDuration(row.duration, false, false)
+				}
+			} else if zh {
+				leadLbl = "已思考"
+			} else {
+				leadLbl = "Thought"
+			}
+		}
+	} else if runState == domain.Failed {
 		if zh {
 			if row.duration > 0 {
 				leadLbl = "运行失败 " + formatWorkDuration(row.duration, zh, false)
@@ -2568,7 +2776,12 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 		titleCol = p.TextMuted
 	}
 
-	ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6)
+	if row.isSegment {
+		wrap.Transition(traceCollapseTransition(p, reduceMotion))
+	}
+	wrap.Children(func() {
 		metaSep := func() {
 			ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
 		}
@@ -2582,21 +2795,42 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 			})
 		}
 
+		icTr := traceIconCrossfadeTransition(p, reduceMotion)
+
 		renderContents := func(prog float32) {
-			// 20×20 slot, the same as the live bar and every step row below it, so the
-			// leading column stays on one vertical line through the whole turn.
-			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-				runtimeLogo(c, t.Runtime, 13.5)
+			// Shared ic-slot & live-lbl keys with v1LiveWorkBar so a live tool segment morphs
+			// smoothly in place (190ms icon crossfade + 280ms shimmer ease-out + verb crossfade)
+			// instead of remounting and flashing when its command finishes.
+			ui.Box(c.Key(row.key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+				ui.Box(c.Key(row.key+"/ic-done")).Size(20, 20).Center().Transition(icTr).Children(func() {
+					if row.isSegment {
+						if stats.Steps == 0 && stats.ThoughtCount > 0 {
+							ui.Icon(c, lucide.Sparkles()).Size(12.5, 12.5).FontSize(12.5).TextColor(reasoningNarrationIcon(p)).Shrink(0)
+						} else {
+							ui.Icon(c, s.segmentLeadIcon(row.folded)).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
+						}
+					} else {
+						runtimeLogo(c, t.Runtime, 13.5)
+					}
+				})
 			})
 
-			ui.Text(c, leadLbl).FontSize(12.5).FontWeight(600).FontFeatures("tnum").TextColor(titleCol).SingleLine().Shrink(0)
+			lblEl := liveText(c, row.key+"/live-lbl", leadLbl, false, reduceMotion).
+				FontSize(12).FontWeight(540).FontFeatures("tnum").TextColor(titleCol).SingleLine().Shrink(0)
+			if !reduceMotion {
+				lblEl.ContentTransition(traceTextMorph(false, false))
+			}
 
-			if stats.Steps > 0 {
+			if showStepMeta {
 				stepTxt := fmt.Sprintf("%d 步", stats.Steps)
 				if !zh {
 					stepTxt = fmt.Sprintf("%d steps", stats.Steps)
 				}
 				metaItem(nil, stepTxt, p.TextSubtle)
+			}
+
+			if row.isSegment && stats.Steps > 0 && row.duration >= 2*time.Second {
+				metaItem(nil, formatWorkDuration(row.duration, zh, false), p.TextSubtle)
 			}
 
 			if stats.EditedFiles > 0 {
@@ -2634,12 +2868,26 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 				}
 				metaItem(nil, lbl, fg)
 			}
-			if stats.ThoughtCount > 0 && stats.Steps == 0 {
+			if !row.isSegment && stats.ThoughtCount > 0 && stats.Steps == 0 {
 				s.thoughtCountChip(c, p, t.Runtime, row.key+"/thoughts", stats.ThoughtCount)
 			}
 
-			// Hairline rule stretching across (pure flat editorial separator, zero card)
-			ui.Box(c).Grow(1).Height(1).Margin(0, 4, 0, 6).Background(p.BorderSubtle.Alpha(0.75))
+			if !open && segHint != "" {
+				metaSep()
+				subEl := ui.Text(c.Key(row.key+"/live-sub"), segHint).FontSize(11.5).TextColor(p.TextSubtle).
+					SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+				if !reduceMotion {
+					subEl.ContentTransition(traceTextMorph(false, false))
+				}
+			} else if !row.isSegment {
+				// Settled turn receipt keeps a crisp flat editorial divider separating the folded
+				// process summary from the final answer below.
+				ruleCol := p.BorderSubtle.Alpha(0.85)
+				if p.Spring && !p.Dark {
+					ruleCol = ui.Hex("#E5E0D3").Alpha(0.82)
+				}
+				ui.Box(c).Grow(1).Height(1).Margin(0, 6, 0, 8).Background(ruleCol)
+			}
 
 			if expandable {
 				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
@@ -2648,21 +2896,35 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 
 		if expandable {
 			bar := ui.ButtonBase(c.Key(row.key+"/toggle")).Expanded(open).
-				Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).Radius(6).
+				MinWidth(0).Height(26).Padding(0, 8, 0, 2).Gap(6).Radius(7).
 				AlignItems(ui.Center).Justify(ui.Start).
 				Cursor(ui.CursorPointer).Transition(p.Transition).
 				OnClick(func() {
 					v.toggleTimelineDetails(row.key)
 				})
+			if !row.isSegment {
+				bar.Grow(1)
+			} else {
+				bar.Shrink(1)
+			}
 			if bar.Hovered() {
 				bar.Background(p.SurfaceHover.Alpha(0.55))
 			}
 			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
 			bar.Children(func() { renderContents(prog) })
 		} else {
-			ui.Row(c.Key(row.key+"/bar")).Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).
-				AlignItems(ui.Center).Justify(ui.Start).
-				Children(func() { renderContents(0) })
+			bar := ui.Row(c.Key(row.key+"/bar")).MinWidth(0).Height(26).Padding(0, 6, 0, 2).Gap(6).
+				AlignItems(ui.Center).Justify(ui.Start)
+			if !row.isSegment {
+				bar.Grow(1)
+			} else {
+				bar.Shrink(1)
+			}
+			bar.Children(func() { renderContents(0) })
+		}
+
+		if row.isSegment {
+			ui.Spacer(c)
 		}
 
 		s.turnSubagentsChip(c, p, row.key, subItems, subs)
@@ -2680,7 +2942,7 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 	st := row.traceStats
 	open := v.expanded[row.key]
 	expandable := len(row.folded) > 0
-	subItems, subs := s.collectSubagentsForRun(v.history, row.runID, t.Runtime)
+	subItems, subs := s.subagentsForWorkRow(v.history, t.Runtime, row)
 
 	leadLbl := s.tr("Interrupted")
 	if row.duration > 0 {

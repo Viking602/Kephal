@@ -114,3 +114,21 @@ func liveBreath(c *ui.Context) float32 {
 func reasoningNarrationIcon(p palette) ui.Color {
 	return p.TextSubtle.Alpha(0.85)
 }
+
+// traceSpineColor is the whisper-soft 1.5px vertical editorial thread connecting
+// thinking blocks and tool calls inside a live or expanded trace.
+func traceSpineColor(p palette, live bool) ui.Color {
+	if live {
+		if p.Dark {
+			return p.RunAccent.Alpha(0.34)
+		}
+		return p.RunAccent.Alpha(0.30)
+	}
+	if p.Spring && !p.Dark {
+		return ui.Hex("#DFD9C9")
+	}
+	if p.Dark {
+		return p.Border.Alpha(0.55)
+	}
+	return p.BorderSubtle.Alpha(0.95)
+}
