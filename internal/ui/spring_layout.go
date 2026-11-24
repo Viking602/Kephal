@@ -387,17 +387,20 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 				ui.Box(c).Width(1).Height(13).Background(p.BorderStrong.Alpha(0.55)).Shrink(0)
 				ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).Shrink(0).
 					Background(p.SidebarControl).Border(1, p.Border).Children(func() {
-					projectBadge(c, proj, p.Dark, 17)
+					projectBadge(c, proj, p.Dark, 18)
 					if projLabel != "" {
-						ui.Text(c, projLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(580).
-							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(120)
+						ui.Text(c, projLabel).Font(defaultAppFont).FontSize(12).FontWeight(640).
+							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(168).Shrink(0)
 					}
 					if branchLabel != "" && branchLabel != projLabel {
 						if projLabel != "" {
-							ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.65)).SingleLine().Shrink(0)
+							ui.Box(c).Width(1).Height(11).Background(p.BorderStrong.Alpha(0.50)).Shrink(0)
 						}
-						ui.Text(c, branchLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(500).
-							TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(148)
+						ui.Row(c).Gap(3.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
+							ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).Shrink(0)
+							ui.Text(c, branchLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(500).
+								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(148)
+						})
 					}
 				})
 			}

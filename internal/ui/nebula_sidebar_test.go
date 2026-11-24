@@ -1120,12 +1120,26 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 	now := time.Now()
 	dir := os.Getenv("AKIVLI_SIDEBAR_PROJ_SNAPSHOT_DIR")
 
-	for _, appearance := range []string{"light", "dark"} {
-		t.Run(appearance, func(t *testing.T) {
+	cases := []struct {
+		name       string
+		theme      string
+		appearance string
+		sidebarW   float32
+		hoverTitle string
+	}{
+		{name: "light", theme: "spring-missive", appearance: "light", sidebarW: sidebarDefaultWidth},
+		{name: "dark", theme: "spring-missive", appearance: "dark", sidebarW: sidebarDefaultWidth},
+		{name: "narrow-light", theme: "spring-missive", appearance: "light", sidebarW: sidebarMinWidth, hoverTitle: "分析一下这个项目"},
+		{name: "nebula-dark", theme: "nebula", appearance: "dark", sidebarW: sidebarDefaultWidth},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			s := demoDesktop()
-			s.prefs.Theme = "spring-missive"
-			s.prefs.Appearance = appearance
+			s.prefs.Theme = tc.theme
+			s.prefs.Appearance = tc.appearance
 			s.prefs.Language = "zh-Hans"
+			s.prefs.Sidebar = tc.sidebarW
 			s.prefs.ShowWorkspace = false
 			s.prefs.ShowChecks = false
 			s.prefs.SettledCollapsed = false
@@ -1133,13 +1147,13 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 			s.probes = seedHUDProbes(now)
 
 			s.snapshot.Projects = []domain.Project{
-				{ID: "p-order", Name: "order-svc", Path: "/code/order-svc", Branch: "master"},
+				{ID: "p-order", Name: "order-svc", Path: "/code/order-svc", Branch: "master", Icon: &domain.ProjectIcon{Kind: "lucide", Name: "rocket", Color: "blue"}},
 				{ID: "p-akivili", Name: "Akivili", Path: "/code/Akivili", Branch: "main"},
 				{ID: "p-h5", Name: "bc-core-h5", Path: "/code/bc-core-h5", Branch: "spring_bc-core-h5_S280411_release"},
 				{ID: "p-lobe", Name: "lobe-workbench", Path: "/code/lobe-workbench", Branch: "feat/glass"},
 			}
 			s.snapshot.Threads = []domain.Thread{
-				{ID: "t-live", ProjectID: "p-order", Title: "排查线上支付回调延迟", Runtime: "codex", Branch: "master"},
+				{ID: "t-live", ProjectID: "p-order", Title: "排查线上支付回调延迟", Runtime: "codex", Branch: "master", TaskID: "task-live"},
 				{ID: "t-1", ProjectID: "p-order", Title: "查一下线上最近两天的异常日志", Runtime: "codex", Branch: "master"},
 				{ID: "t-2", ProjectID: "p-akivili", Title: "分析当前有多少代码没有提交", Runtime: "codex", Branch: "main"},
 				{ID: "t-3", ProjectID: "p-h5", Title: "分析一下这个项目", Runtime: "agy", Branch: "spring_bc-core-h5_S280411_release"},
@@ -1152,7 +1166,7 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 				{ID: "r-live", ThreadID: "t-live", Kind: "agent", State: domain.Running, CreatedAt: now.Add(-12 * time.Second), StartedAt: now.Add(-12 * time.Second)},
 				{ID: "r-1", ThreadID: "t-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-15 * time.Minute), StartedAt: now.Add(-15 * time.Minute), FinishedAt: now.Add(-14 * time.Minute)},
 				{ID: "r-2", ThreadID: "t-2", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-30 * time.Minute), StartedAt: now.Add(-30 * time.Minute), FinishedAt: now.Add(-29 * time.Minute)},
-				{ID: "r-3", ThreadID: "t-3", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-96 * time.Hour), StartedAt: now.Add(-96 * time.Hour), FinishedAt: now.Add(-95 * time.Hour)},
+				{ID: "r-3", ThreadID: "t-3", Kind: "agent", State: domain.Failed, CreatedAt: now.Add(-96 * time.Hour), StartedAt: now.Add(-96 * time.Hour), FinishedAt: now.Add(-95 * time.Hour)},
 				{ID: "r-4", ThreadID: "t-4", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-120 * time.Hour), StartedAt: now.Add(-120 * time.Hour), FinishedAt: now.Add(-119 * time.Hour)},
 			}
 			s.session("t-live").history = []domain.Entry{
@@ -1165,13 +1179,58 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 
-			for _, want := range []string{"order-svc", "master", "Akivili", "main", "bc-core-h5", "lobe-workbench"} {
+			for _, want := range []string{"order-svc", "master", "Akivili", "main", "bc-core-h5", "lobe-workbench", "失败"} {
 				if !tt.HasText(want) {
-					t.Fatalf("%s sidebar/topbar missing expected project or branch text %q (texts=%v)", appearance, want, tt.Texts())
+					t.Fatalf("%s sidebar/topbar missing expected project/branch/status text %q (texts=%v)", tc.name, want, tt.Texts())
 				}
 			}
+
+			// Verify project names sit in their own top header band of each card (well above the card
+			// midpoint) and are never squeezed down to tiny widths even on narrow sidebars or
+			// failed/live rows with long branches.
+			for _, pair := range []struct {
+				proj, title string
+				minW        float32
+			}{
+				{proj: "order-svc", title: "排查线上支付回调延迟", minW: 48},
+				{proj: "bc-core-h5", title: "分析一下这个项目", minW: 54},
+				{proj: "lobe-workbench", title: "初始化仓库脚手架", minW: 68},
+			} {
+				pb, okP := tt.Find(pair.proj)
+				card, okC := tt.AccessByRole(ui.RoleButton, pair.title)
+				if !okP || !okC {
+					t.Fatalf("%s missing bounds for project=%q (%v) or card=%q (%v)", tc.name, pair.proj, okP, pair.title, okC)
+				}
+				if pb.W < pair.minW {
+					t.Fatalf("%s project label %q looks squeezed: width=%.1f < %.1f (bounds=%+v)", tc.name, pair.proj, pb.W, pair.minW, pb)
+				}
+				cardMidY := card.Bounds.Y + card.Bounds.H*0.5
+				if pb.Y < card.Bounds.Y || pb.Y+pb.H > cardMidY {
+					t.Fatalf("%s expected project pill %q inside top half of card %q (projY=%.1f..%.1f cardY=%.1f midY=%.1f)", tc.name, pair.proj, pair.title, pb.Y, pb.Y+pb.H, card.Bounds.Y, cardMidY)
+				}
+			}
+
+			if tc.hoverTitle != "" {
+				cardIdle, okCard := tt.AccessByRole(ui.RoleButton, tc.hoverTitle)
+				if !okCard {
+					t.Fatalf("%s missing hover target card %q", tc.name, tc.hoverTitle)
+				}
+				tt.Move(cardIdle.Bounds.X+cardIdle.Bounds.W*0.5, cardIdle.Bounds.Y+cardIdle.Bounds.H*0.5)
+				tt.Frame()
+				cardHover, okCardH := tt.AccessByRole(ui.RoleButton, tc.hoverTitle)
+				if !okCardH {
+					t.Fatalf("%s missing card %q after hover", tc.name, tc.hoverTitle)
+				}
+				if dy := cardHover.Bounds.H - cardIdle.Bounds.H; dy < -0.1 || dy > 0.1 {
+					t.Fatalf("%s hovered card height jumped: idle=%.2f hover=%.2f", tc.name, cardIdle.Bounds.H, cardHover.Bounds.H)
+				}
+				if !tt.HasText("bc-core-h5") {
+					t.Fatalf("%s project pill disappeared on hover at narrow sidebar", tc.name)
+				}
+			}
+
 			if dir != "" {
-				saveSnapshot(t, dir, "sidebar-proj-"+appearance, tt)
+				saveSnapshot(t, dir, "sidebar-proj-"+tc.name, tt)
 			}
 		})
 	}

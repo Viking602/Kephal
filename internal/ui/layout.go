@@ -1353,8 +1353,8 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 	where := displayThreadBranch(t, proj)
 
 	actionClicked := false
-	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).FillWidth().Padding(6, 10).
-		Gap(8).Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).Column().FillWidth().Padding(6, 10, 6, 11).
+		Gap(3.5).Radius(9).AlignItems(ui.Stretch).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 	switch {
 	case selected:
 		border := p.Border
@@ -1368,65 +1368,72 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 		row.Background(ui.Transparent).Border(1, ui.Transparent)
 	}
 
-	row.Children(func() {
-		// Direction D: 22px brand-tinted square, same family as the stopped rows above.
-		spec := agentColors(t.Runtime, p.Dark)
-		ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(spec.Acc2.Alpha(0.09)).Children(func() {
-			if hasBrandLogo(t.Runtime) {
-				runtimeLogoTinted(c, t.Runtime, 12, spec.LogoMono)
-				return
+	showBranch := where != "" && where != projName
+	reopenOrTime := func() {
+		if row.Hovered() {
+			reopen := ui.ButtonBase(c.Key("reopen-"+t.ID)).Label(s.tr("Reopen session")).
+				Size(18, 18).Radius(5.5).Center().Shrink(0).Cursor(ui.CursorPointer)
+			if reopen.Hovered() {
+				reopen.Background(p.SurfaceHover)
 			}
-			name := runtimeName(t.Runtime)
-			if name == "" {
-				name = t.Runtime
+			reopen.Children(func() { ui.Icon(c, lucide.RotateCcw()).FontSize(12).TextColor(p.TextMuted) })
+			overlay.Tooltip(c, reopen, s.tr("Reopen session"), overlay.TooltipProps{})
+			if reopen.Clicked() {
+				actionClicked = true
+				s.setSettled(t.ID, false)
 			}
-			ui.Text(c, monogramLetters(name)).FontSize(9).FontWeight(750).TextColor(spec.Acc).SingleLine()
-		})
-		titleColor := p.TextMuted
-		weight := 480
-		if selected || row.Hovered() {
-			titleColor = p.Text
-			if selected {
-				weight = 560
-			}
+		} else if relTime != "" {
+			ui.Text(c, relTime).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
-		ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, t.Title).FontSize(12.5).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-				if row.Hovered() {
-					reopen := ui.ButtonBase(c.Key("reopen-"+t.ID)).Label(s.tr("Reopen session")).
-						Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-					if reopen.Hovered() {
-						reopen.Background(p.SurfaceHover)
-					}
-					reopen.Children(func() { ui.Icon(c, lucide.RotateCcw()).FontSize(12.5).TextColor(p.TextMuted) })
-					overlay.Tooltip(c, reopen, s.tr("Reopen session"), overlay.TooltipProps{})
-					if reopen.Clicked() {
-						actionClicked = true
-						s.setSettled(t.ID, false)
-					}
-				} else if relTime != "" {
-					ui.Text(c, relTime).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				}
+	}
+
+	row.Children(func() {
+		// Band 1: Full-width compact Project Pill + time / reopen action.
+		if projName != "" {
+			ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
+					sidebarProjectPill(c, p, proj, true)
+				})
+				reopenOrTime()
 			})
-			showBranch := where != "" && where != projName
-			if projName != "" || showBranch {
-				ui.Row(c).FillWidth().Gap(4.5).AlignItems(ui.Center).Children(func() {
-					if projName != "" {
-						maxW := float32(104)
-						if !showBranch {
-							maxW = 0
-						}
-						sidebarProjectTag(c, p, proj, maxW, !showBranch)
-					}
-					if showBranch {
-						if projName != "" {
-							ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
-						}
-						ui.Text(c, where).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.80)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+		}
+
+		// Band 2: Brand icon square + full-width title + optional branch.
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			spec := agentColors(t.Runtime, p.Dark)
+			ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(spec.Acc2.Alpha(0.09)).Children(func() {
+				if hasBrandLogo(t.Runtime) {
+					runtimeLogoTinted(c, t.Runtime, 12, spec.LogoMono)
+					return
+				}
+				name := runtimeName(t.Runtime)
+				if name == "" {
+					name = t.Runtime
+				}
+				ui.Text(c, monogramLetters(name)).FontSize(9).FontWeight(750).TextColor(spec.Acc).SingleLine()
+			})
+			titleColor := p.TextMuted
+			weight := 480
+			if selected || row.Hovered() {
+				titleColor = p.Text
+				if selected {
+					weight = 560
+				}
+			}
+			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, t.Title).FontSize(12.5).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+					if projName == "" {
+						reopenOrTime()
 					}
 				})
-			}
+				if showBranch {
+					ui.Row(c).FillWidth().Gap(3).AlignItems(ui.Center).Children(func() {
+						ui.Icon(c, lucide.GitBranch()).FontSize(9.5).TextColor(p.TextSubtle.Alpha(0.68)).Shrink(0)
+						ui.Text(c, where).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.80)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+					})
+				}
+			})
 		})
 	})
 	if row.Clicked() && !actionClicked {

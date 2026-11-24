@@ -508,35 +508,43 @@ func (s *desktop) sidebarRowTime(now, at time.Time) string {
 	return a.Format("Jan 2, 2006")
 }
 
-func projectAccentColor(proj domain.Project, dark bool) ui.Color {
+func sidebarProjectColors(proj domain.Project, dark bool) (bg, fg, border ui.Color) {
 	colorKey := ""
 	if proj.Icon != nil {
 		colorKey = proj.Icon.Color
 	}
-	_, fg, _ := projectSwatchColors(colorKey, proj.Name, dark)
-	return fg
+	swBg, swFg, _ := projectSwatchColors(colorKey, proj.Name, dark)
+	if dark {
+		return swFg.Alpha(0.15), swFg, swFg.Alpha(0.28)
+	}
+	return swBg.Alpha(0.86), swFg, swFg.Alpha(0.24)
 }
 
-// sidebarProjectTag renders a compact, color-coded project identity (hue dot + project name)
-// inside sidebar session metadata sublines so multi-project sessions are scannable at a glance.
-func sidebarProjectTag(c *ui.Context, p palette, proj domain.Project, maxW float32, canShrink bool) {
+// sidebarProjectPill renders a high-recognition, color-coded project badge pill
+// (folder/custom symbol + project name) inside a dedicated full-width header row
+// on sidebar session cards so multi-project sessions are unmistakable at a glance
+// and never squeezed out by branch names, statuses, or live durations.
+func sidebarProjectPill(c *ui.Context, p palette, proj domain.Project, compact bool) {
 	name := strings.TrimSpace(proj.Name)
 	if name == "" {
 		return
 	}
-	dotCol := projectAccentColor(proj, p.Dark)
-	tag := ui.Row(c).Gap(4.5).AlignItems(ui.Center).MinWidth(0)
-	if canShrink {
-		tag.Shrink(1)
-	} else {
-		tag.Shrink(0)
+	pillBg, pillFg, pillBd := sidebarProjectColors(proj, p.Dark)
+	h, rad, iconSz, fontSz := float32(19), float32(5.5), float32(10.5), float32(11.5)
+	padL, padR, gap, weight := float32(5), float32(6.5), float32(4), 640
+	if compact {
+		h, rad, iconSz, fontSz = 17, 5, 9.5, 10.5
+		padL, padR, gap, weight = 4.5, 5.5, 3.5, 620
 	}
-	if maxW > 0 {
-		tag.MaxWidth(maxW)
+	icon := lucide.Folder()
+	if proj.Icon != nil && proj.Icon.Kind == "lucide" && proj.Icon.Name != "" {
+		icon = projectSymbolSVG(proj.Icon.Name)
 	}
-	tag.Children(func() {
-		ui.Box(c).Size(5.5, 5.5).Radius(2.75).Shrink(0).Background(dotCol.Alpha(0.88))
-		ui.Text(c, name).FontSize(11).FontWeight(560).TextColor(p.TextMuted).
+	ui.Row(c).Height(h).Padding(0, padR, 0, padL).Gap(gap).Radius(rad).
+		AlignItems(ui.Center).MinWidth(0).Shrink(1).
+		Background(pillBg).Border(1, pillBd).Children(func() {
+		ui.Icon(c, icon).FontSize(iconSz).TextColor(pillFg.Alpha(0.92)).Shrink(0)
+		ui.Text(c, name).FontSize(fontSz).FontWeight(weight).TextColor(pillFg).
 			SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 	})
 }
@@ -587,13 +595,13 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		if !p.Dark {
 			shadowCol = p.Shadow.Alpha(0.35)
 		}
-		row.Padding(9, 11, 9, 11).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
+		row.Padding(8, 10, 8, 11).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
 			Shadow(0, 4, 14, -6, shadowCol)
 		if hovered && !selected {
 			row.Background(p.SurfaceRaised.Alpha(1))
 		}
 	} else {
-		row.Padding(8, 10, 8, 12).Margin(0, 0, 0, 0)
+		row.Padding(7, 10, 7, 11).Margin(0, 0, 0, 0)
 		switch {
 		case selected:
 			selBd := p.AccentFill.Alpha(0.28)
@@ -636,17 +644,17 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		}
 		ui.Text(c, t.Title).FontSize(13).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 	}
-	// Hover (or an open 更多 menu) swaps the time for 收尾 + 更多.
+	// Hover (or an open 更多 menu) swaps the time for 收尾 + 更多 inside a fixed 20px slot (0px height jump).
 	trailing := func(timeText string, timeColor ui.Color) {
 		if hovered {
-			ui.Row(c).Gap(0).AlignItems(ui.Center).Shrink(0).Margin(-4, -4, -4, 0).Children(func() {
+			ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Margin(0, -2, 0, 0).Children(func() {
 				if canSettle {
 					settleBtn := ui.ButtonBase(c.Key("settle-"+t.ID)).Label(s.tr("Settle session")).
-						Size(22, 22).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer)
+						Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
 					if settleBtn.Hovered() {
 						settleBtn.Background(p.SurfaceHover)
 					}
-					settleBtn.Children(func() { ui.Icon(c, lucide.Archive()).FontSize(13).TextColor(p.TextMuted) })
+					settleBtn.Children(func() { ui.Icon(c, lucide.Archive()).FontSize(12.5).TextColor(p.TextMuted) })
 					overlay.Tooltip(c, settleBtn, s.tr("Settle session"), overlay.TooltipProps{})
 					if settleBtn.Clicked() {
 						actionClicked = true
@@ -654,14 +662,14 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 					}
 				}
 				key := liquidDropdownMenu(c, "more-menu-"+t.ID, moreOpen, s.threadMenuItems(t, rawBranch, false), p, s.themeWave.active, func(tr ui.Element) {
-					tr.Label(s.tr("More actions")).Size(22, 22).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer)
+					tr.Label(s.tr("More actions")).Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
 					if tr.Hovered() || *moreOpen {
 						tr.Background(p.SurfaceHover)
 					}
 					if tr.Clicked() {
 						actionClicked = true
 					}
-					tr.Children(func() { ui.Icon(c, lucide.Ellipsis()).FontSize(13).TextColor(p.TextMuted) })
+					tr.Children(func() { ui.Icon(c, lucide.Ellipsis()).FontSize(12.5).TextColor(p.TextMuted) })
 				})
 				if key != "" {
 					actionClicked = true
@@ -673,6 +681,15 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		if timeText != "" {
 			ui.Text(c, timeText).FontSize(11).FontFeatures("tnum").TextColor(timeColor).SingleLine().Shrink(0)
 		}
+	}
+	liveTimeText := func() string {
+		lt := s.formatRelativeTime(now, activity)
+		if ar, ok := s.active(t.ID); ok {
+			if el, ok := liveRunElapsed(c, ar); ok {
+				lt = formatWorkDuration(el, s.isZH(), true)
+			}
+		}
+		return lt
 	}
 	extras := func() {
 		if len(subs) > 0 {
@@ -688,11 +705,39 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	iconFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 0.82, 0)
 	subFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 1, 3)
 	progTr := sidebarProgressTransition(p, reduceMotion)
+	showBranch := where != "" && where != projName
 
 	row.Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-				// Persistent icon tile smoothly morphs 30×30 live orb tile <-> 24×24 stopped brand square.
+			// Band 1: Dedicated full-width Project Pill header + right-aligned timing / hover actions.
+			// Gives the project maximum visibility and guarantees it is never squeezed by branch,
+			// run status, subagent logos, or task badges.
+			if projName != "" {
+				hdrBotGap := float32(4)
+				if live {
+					hdrBotGap = 5
+				}
+				ui.Row(c.Key("sb-proj-hdr-"+t.ID)).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).
+					Margin(0, 0, hdrBotGap, 0).Children(func() {
+					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
+						sidebarProjectPill(c, p, proj, false)
+					})
+					if live {
+						if hovered {
+							trailing("", p.TextSubtle)
+						} else if lt := liveTimeText(); lt != "" {
+							ui.Text(c.Key("sb-dur-"+t.ID), lt).FontSize(11).FontWeight(580).FontFeatures("tnum").
+								TextColor(hue).SingleLine().Shrink(0)
+						}
+					} else {
+						trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.80))
+					}
+				})
+			}
+
+			// Band 2: Persistent Agent tile + full-width Title & secondary branch/status metadata.
+			ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
+				// Persistent icon tile smoothly morphs 30×30 live orb tile <-> 26×26 stopped brand square.
 				tile := ui.Box(c.Key("sb-tile-" + t.ID)).Center().Shrink(0).Transition(tileTr)
 				if live {
 					tile.Size(30, 30).Radius(10).Margin(0, 0).
@@ -750,84 +795,81 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 				})
 
 				// Persistent text column: title stays rock-steady while subtitle crossfades live <-> stopped.
-				textGap := float32(2)
+				textGap := float32(1.5)
 				if live {
-					textGap = 3
+					textGap = 2.5
 				}
 				ui.Column(c.Key("sb-text-" + t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
 					if live {
 						ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
 							title(620, p.Text)
-							if hovered {
-								trailing("", p.TextSubtle)
+							if projName == "" {
+								if hovered {
+									trailing("", p.TextSubtle)
+								} else if lt := liveTimeText(); lt != "" {
+									ui.Text(c.Key("sb-dur-"+t.ID), lt).FontSize(11).FontWeight(580).FontFeatures("tnum").
+										TextColor(hue).SingleLine().Shrink(0)
+								}
 							}
 						})
 						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(4.5).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-							ui.Text(c, label).FontSize(11.5).FontWeight(620).TextColor(hue).SingleLine().Shrink(0)
-							if projName != "" {
+							ui.Text(c, label).FontSize(11).FontWeight(620).TextColor(hue).SingleLine().Shrink(0)
+							if showBranch {
 								ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
-								sidebarProjectTag(c, p, proj, 96, true)
+								ui.Row(c).Gap(3).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
+									ui.Icon(c, lucide.GitBranch()).FontSize(10).TextColor(p.TextSubtle.Alpha(0.70)).Shrink(0)
+									ui.Text(c, where).FontSize(11).TextColor(p.TextSubtle.Alpha(0.84)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+								})
 							}
 							ui.Spacer(c)
 							extras()
-							liveTime := s.formatRelativeTime(now, activity)
-							if ar, ok := s.active(t.ID); ok {
-								if el, ok := liveRunElapsed(c, ar); ok {
-									liveTime = formatWorkDuration(el, s.isZH(), true)
-								}
-							}
-							ui.Text(c.Key("sb-dur-"+t.ID), liveTime).FontSize(11).FontWeight(560).FontFeatures("tnum").
-								TextColor(hue).SingleLine().Shrink(0)
 						})
 					} else {
-						ui.Row(c).FillWidth().Height(19).Gap(8).AlignItems(ui.Center).Children(func() {
-							weight, fg := 520, p.Text.Alpha(0.88)
+						ui.Row(c).FillWidth().Height(19).Gap(6).AlignItems(ui.Center).Children(func() {
+							weight, fg := 520, p.Text.Alpha(0.90)
 							if selected {
 								weight, fg = 620, p.Text
 							}
 							title(weight, fg)
-							trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.78))
+							if projName == "" {
+								trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.78))
+							}
 						})
-						ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(4.5).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-							hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
-							if hasStatus {
-								wordCol := p.TextSubtle
-								if state == domain.Failed {
-									wordCol = hue
+						hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
+						if hasStatus || showBranch || len(subs) > 0 || t.TaskID != "" {
+							ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(4.5).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+								if hasStatus {
+									wordCol := p.TextSubtle
+									if state == domain.Failed {
+										wordCol = hue
+									}
+									ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(wordCol)
+									word := label
+									if state == domain.Failed {
+										word = s.tr("Failed")
+									}
+									ui.Text(c, word).FontSize(11).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
+									if showBranch {
+										ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
+									}
 								}
-								ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(wordCol)
-								word := label
-								if state == domain.Failed {
-									word = s.tr("Failed")
+								if showBranch {
+									ui.Row(c).Gap(3).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
+										ui.Icon(c, lucide.GitBranch()).FontSize(10).TextColor(p.TextSubtle.Alpha(0.70)).Shrink(0)
+										ui.Text(c, where).FontSize(11).TextColor(p.TextSubtle.Alpha(0.84)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+									})
 								}
-								ui.Text(c, word).FontSize(11).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
-								ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
-							}
-							showBranch := where != "" && where != projName
-							if projName != "" {
-								maxProjW := float32(108)
-								if !showBranch {
-									maxProjW = 0
-								} else if hasStatus {
-									maxProjW = 72
-								}
-								sidebarProjectTag(c, p, proj, maxProjW, hasStatus || !showBranch)
-							}
-							if showBranch {
-								if projName != "" {
-									ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
-								}
-								ui.Text(c, where).FontSize(11).TextColor(p.TextSubtle.Alpha(0.84)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-							}
-							extras()
-						})
+								ui.Spacer(c)
+								extras()
+							})
+						}
 					}
 				})
 			})
 
 			if live && working {
 				// 2px progress track under the text column; smoothly expands/collapses on state transition.
-				ui.Row(c.Key("sb-prog-wrap-"+t.ID)).FillWidth().Padding(8, 0, 0, 40).Transition(progTr).Children(func() {
+				ui.Row(c.Key("sb-prog-wrap-"+t.ID)).FillWidth().Padding(7, 0, 0, 39).Transition(progTr).Children(func() {
 					ui.Box(c.Key("sb-prog-" + t.ID)).Grow(1).Height(2).Radius(1).
 						Background(p.BorderSubtle).Draw(func(pt *ui.Painter, r ui.Rect) {
 						w := r.W * 0.46
