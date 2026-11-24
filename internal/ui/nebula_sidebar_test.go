@@ -1115,3 +1115,64 @@ func TestAppearanceCircularExpandWave(t *testing.T) {
 		t.Fatalf("expected instant switch with no wave under ReduceMotion, appearance=%q active=%v", s.prefs.Appearance, s.themeWave.active)
 	}
 }
+
+func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
+	now := time.Now()
+	dir := os.Getenv("AKIVLI_SIDEBAR_PROJ_SNAPSHOT_DIR")
+
+	for _, appearance := range []string{"light", "dark"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Theme = "spring-missive"
+			s.prefs.Appearance = appearance
+			s.prefs.Language = "zh-Hans"
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.prefs.SettledCollapsed = false
+			s.snapshot.Approvals = nil
+			s.probes = seedHUDProbes(now)
+
+			s.snapshot.Projects = []domain.Project{
+				{ID: "p-order", Name: "order-svc", Path: "/code/order-svc", Branch: "master"},
+				{ID: "p-akivili", Name: "Akivili", Path: "/code/Akivili", Branch: "main"},
+				{ID: "p-h5", Name: "bc-core-h5", Path: "/code/bc-core-h5", Branch: "spring_bc-core-h5_S280411_release"},
+				{ID: "p-lobe", Name: "lobe-workbench", Path: "/code/lobe-workbench", Branch: "feat/glass"},
+			}
+			s.snapshot.Threads = []domain.Thread{
+				{ID: "t-live", ProjectID: "p-order", Title: "排查线上支付回调延迟", Runtime: "codex", Branch: "master"},
+				{ID: "t-1", ProjectID: "p-order", Title: "查一下线上最近两天的异常日志", Runtime: "codex", Branch: "master"},
+				{ID: "t-2", ProjectID: "p-akivili", Title: "分析当前有多少代码没有提交", Runtime: "codex", Branch: "main"},
+				{ID: "t-3", ProjectID: "p-h5", Title: "分析一下这个项目", Runtime: "agy", Branch: "spring_bc-core-h5_S280411_release"},
+				{ID: "t-4", ProjectID: "p-lobe", Title: "初始化仓库脚手架", Runtime: "codex", Branch: "feat/glass"},
+			}
+			s.selected = "t-2"
+			s.project = "p-akivili"
+			s.prefs.Settled = map[string]bool{"t-4": true}
+			s.snapshot.Runs = []domain.Run{
+				{ID: "r-live", ThreadID: "t-live", Kind: "agent", State: domain.Running, CreatedAt: now.Add(-12 * time.Second), StartedAt: now.Add(-12 * time.Second)},
+				{ID: "r-1", ThreadID: "t-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-15 * time.Minute), StartedAt: now.Add(-15 * time.Minute), FinishedAt: now.Add(-14 * time.Minute)},
+				{ID: "r-2", ThreadID: "t-2", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-30 * time.Minute), StartedAt: now.Add(-30 * time.Minute), FinishedAt: now.Add(-29 * time.Minute)},
+				{ID: "r-3", ThreadID: "t-3", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-96 * time.Hour), StartedAt: now.Add(-96 * time.Hour), FinishedAt: now.Add(-95 * time.Hour)},
+				{ID: "r-4", ThreadID: "t-4", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-120 * time.Hour), StartedAt: now.Add(-120 * time.Hour), FinishedAt: now.Add(-119 * time.Hour)},
+			}
+			s.session("t-live").history = []domain.Entry{
+				{Seq: 1, ID: "lv-1", RunID: "r-live", Kind: "input", Text: "排查线上支付回调延迟"},
+				{Seq: 2, ID: "lv-2", RunID: "r-live", Kind: "reasoning", Status: "inProgress", Text: "Checking webhook latency"},
+			}
+
+			tt := ui.NewTester(s.view, 1280, 820)
+			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+
+			for _, want := range []string{"order-svc", "master", "Akivili", "main", "bc-core-h5", "lobe-workbench"} {
+				if !tt.HasText(want) {
+					t.Fatalf("%s sidebar/topbar missing expected project or branch text %q (texts=%v)", appearance, want, tt.Texts())
+				}
+			}
+			if dir != "" {
+				saveSnapshot(t, dir, "sidebar-proj-"+appearance, tt)
+			}
+		})
+	}
+}

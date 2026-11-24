@@ -1344,15 +1344,17 @@ func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread
 func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time.Time) {
 	selected := !s.composingNew && t.ID == s.selected
 	proj := s.projectFor(t.ProjectID)
+	projName := strings.TrimSpace(proj.Name)
 	relTime := s.formatRelativeTime(now, s.threadActivityTime(t.ID))
 	branch := t.Branch
 	if branch == "" {
 		branch = proj.Branch
 	}
+	where := displayThreadBranch(t, proj)
 
 	actionClicked := false
-	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).FillWidth().Height(30).Padding(0, 10).
-		Gap(8).Radius(9).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).FillWidth().Padding(6, 10).
+		Gap(8).Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 	switch {
 	case selected:
 		border := p.Border
@@ -1367,9 +1369,9 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 	}
 
 	row.Children(func() {
-		// Direction D: 20px brand-tinted square, same family as the stopped rows above.
+		// Direction D: 22px brand-tinted square, same family as the stopped rows above.
 		spec := agentColors(t.Runtime, p.Dark)
-		ui.Box(c).Size(20, 20).Radius(6).Center().Shrink(0).Margin(0, 2).Background(spec.Acc2.Alpha(0.09)).Children(func() {
+		ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(spec.Acc2.Alpha(0.09)).Children(func() {
 			if hasBrandLogo(t.Runtime) {
 				runtimeLogoTinted(c, t.Runtime, 12, spec.LogoMono)
 				return
@@ -1381,29 +1383,51 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 			ui.Text(c, monogramLetters(name)).FontSize(9).FontWeight(750).TextColor(spec.Acc).SingleLine()
 		})
 		titleColor := p.TextMuted
-		weight := 460
+		weight := 480
 		if selected || row.Hovered() {
 			titleColor = p.Text
 			if selected {
-				weight = 540
+				weight = 560
 			}
 		}
-		ui.Text(c, t.Title).FontSize(12.5).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-		if row.Hovered() {
-			reopen := ui.ButtonBase(c.Key("reopen-"+t.ID)).Label(s.tr("Reopen session")).
-				Size(22, 22).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-			if reopen.Hovered() {
-				reopen.Background(p.SurfaceHover)
+		ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, t.Title).FontSize(12.5).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+				if row.Hovered() {
+					reopen := ui.ButtonBase(c.Key("reopen-"+t.ID)).Label(s.tr("Reopen session")).
+						Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
+					if reopen.Hovered() {
+						reopen.Background(p.SurfaceHover)
+					}
+					reopen.Children(func() { ui.Icon(c, lucide.RotateCcw()).FontSize(12.5).TextColor(p.TextMuted) })
+					overlay.Tooltip(c, reopen, s.tr("Reopen session"), overlay.TooltipProps{})
+					if reopen.Clicked() {
+						actionClicked = true
+						s.setSettled(t.ID, false)
+					}
+				} else if relTime != "" {
+					ui.Text(c, relTime).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				}
+			})
+			showBranch := where != "" && where != projName
+			if projName != "" || showBranch {
+				ui.Row(c).FillWidth().Gap(4.5).AlignItems(ui.Center).Children(func() {
+					if projName != "" {
+						maxW := float32(104)
+						if !showBranch {
+							maxW = 0
+						}
+						sidebarProjectTag(c, p, proj, maxW, !showBranch)
+					}
+					if showBranch {
+						if projName != "" {
+							ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
+						}
+						ui.Text(c, where).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.80)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+					}
+				})
 			}
-			reopen.Children(func() { ui.Icon(c, lucide.RotateCcw()).FontSize(13).TextColor(p.TextMuted) })
-			overlay.Tooltip(c, reopen, s.tr("Reopen session"), overlay.TooltipProps{})
-			if reopen.Clicked() {
-				actionClicked = true
-				s.setSettled(t.ID, false)
-			}
-		} else if relTime != "" {
-			ui.Text(c, relTime).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-		}
+		})
 	})
 	if row.Clicked() && !actionClicked {
 		s.selectThread(t)

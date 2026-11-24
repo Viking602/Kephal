@@ -508,12 +508,46 @@ func (s *desktop) sidebarRowTime(now, at time.Time) string {
 	return a.Format("Jan 2, 2006")
 }
 
+func projectAccentColor(proj domain.Project, dark bool) ui.Color {
+	colorKey := ""
+	if proj.Icon != nil {
+		colorKey = proj.Icon.Color
+	}
+	_, fg, _ := projectSwatchColors(colorKey, proj.Name, dark)
+	return fg
+}
+
+// sidebarProjectTag renders a compact, color-coded project identity (hue dot + project name)
+// inside sidebar session metadata sublines so multi-project sessions are scannable at a glance.
+func sidebarProjectTag(c *ui.Context, p palette, proj domain.Project, maxW float32, canShrink bool) {
+	name := strings.TrimSpace(proj.Name)
+	if name == "" {
+		return
+	}
+	dotCol := projectAccentColor(proj, p.Dark)
+	tag := ui.Row(c).Gap(4.5).AlignItems(ui.Center).MinWidth(0)
+	if canShrink {
+		tag.Shrink(1)
+	} else {
+		tag.Shrink(0)
+	}
+	if maxW > 0 {
+		tag.MaxWidth(maxW)
+	}
+	tag.Children(func() {
+		ui.Box(c).Size(5.5, 5.5).Radius(2.75).Shrink(0).Background(dotCol.Alpha(0.88))
+		ui.Text(c, name).FontSize(11).FontWeight(560).TextColor(p.TextMuted).
+			SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+	})
+}
+
 // nebulaSessionRow renders one session in the Direction D sidebar: live sessions as glass
 // cards (orb tile + live status + progress), stopped sessions as flat rows with a
 // brand-tinted icon square, dot + word for 失败 / 已中断 / 已排队 and a right-aligned time.
 func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, now time.Time, query string) {
 	selected := !s.composingNew && t.ID == s.selected
 	proj := s.projectFor(t.ProjectID)
+	projName := strings.TrimSpace(proj.Name)
 	state := s.threadState(t.ID)
 	phase := s.threadOrbPhase(t, state)
 	_, subs := s.threadSubagents(t)
@@ -522,8 +556,9 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	if rawBranch == "" {
 		rawBranch = strings.TrimSpace(proj.Branch)
 	}
-	where := displayThreadBranch(t, proj)
-	if where == "" {
+	branchName := displayThreadBranch(t, proj)
+	where := branchName
+	if where == "" && projName == "" {
 		where = s.tr("Local folder")
 	}
 	label, hue := s.nebulaSessionStatus(p, t, state)
@@ -727,8 +762,12 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 								trailing("", p.TextSubtle)
 							}
 						})
-						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-							ui.Text(c, label).FontSize(11.5).FontWeight(620).TextColor(hue).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(4.5).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+							ui.Text(c, label).FontSize(11.5).FontWeight(620).TextColor(hue).SingleLine().Shrink(0)
+							if projName != "" {
+								ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
+								sidebarProjectTag(c, p, proj, 96, true)
+							}
 							ui.Spacer(c)
 							extras()
 							liveTime := s.formatRelativeTime(now, activity)
@@ -749,8 +788,9 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 							title(weight, fg)
 							trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.78))
 						})
-						ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-							if state == domain.Failed || state == domain.Interrupted || state == domain.Queued {
+						ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(4.5).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+							hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
+							if hasStatus {
 								wordCol := p.TextSubtle
 								if state == domain.Failed {
 									wordCol = hue
@@ -760,10 +800,25 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 								if state == domain.Failed {
 									word = s.tr("Failed")
 								}
-								ui.Text(c, word).FontSize(11.5).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
-								ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+								ui.Text(c, word).FontSize(11).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
+								ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
 							}
-							ui.Text(c, where).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.88)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+							showBranch := where != "" && where != projName
+							if projName != "" {
+								maxProjW := float32(108)
+								if !showBranch {
+									maxProjW = 0
+								} else if hasStatus {
+									maxProjW = 72
+								}
+								sidebarProjectTag(c, p, proj, maxProjW, hasStatus || !showBranch)
+							}
+							if showBranch {
+								if projName != "" {
+									ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
+								}
+								ui.Text(c, where).FontSize(11).TextColor(p.TextSubtle.Alpha(0.84)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+							}
 							extras()
 						})
 					}

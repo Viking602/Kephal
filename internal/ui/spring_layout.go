@@ -378,28 +378,27 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 			var branchLabel string
 			if s.composingNew {
 				proj = s.projectFor(s.project)
-				branchLabel = proj.Name
 			} else if found {
 				proj = s.projectFor(t.ProjectID)
 				branchLabel = displayThreadBranch(t, proj)
-				if branchLabel == "" {
-					branchLabel = proj.Name
-				}
 			}
-			if branchLabel != "" {
+			projLabel := strings.TrimSpace(proj.Name)
+			if projLabel != "" || branchLabel != "" {
 				ui.Box(c).Width(1).Height(13).Background(p.BorderStrong.Alpha(0.55)).Shrink(0)
 				ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).Shrink(0).
 					Background(p.SidebarControl).Border(1, p.Border).Children(func() {
-					mono := monogramLetters(proj.Name)
-					if mono == "" {
-						mono = "AK"
+					projectBadge(c, proj, p.Dark, 17)
+					if projLabel != "" {
+						ui.Text(c, projLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(580).
+							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(120)
 					}
-					ui.Box(c).Size(17, 17).Radius(5.5).Center().Shrink(0).
-						Background(chrome.BrandChipBg).Border(1, chrome.BrandChipBd).Children(func() {
-						ui.Text(c, mono).Font(defaultAppFont).FontSize(8.5).FontWeight(700).TextColor(chrome.BrandChipFg).SingleLine()
-					})
-					ui.Text(c, branchLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(540).
-						TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(170)
+					if branchLabel != "" && branchLabel != projLabel {
+						if projLabel != "" {
+							ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.65)).SingleLine().Shrink(0)
+						}
+						ui.Text(c, branchLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(500).
+							TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(148)
+					}
 				})
 			}
 
