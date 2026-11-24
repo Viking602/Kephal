@@ -1218,7 +1218,7 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 		if tr.Hovered() {
 			tr.Background(p.SurfaceHover.Alpha(0.70))
 		}
-		prog := tr.Animate("fold", boolToF32(open), 170*time.Millisecond)
+		prog := tr.Animate("fold", boolToF32(open), 220*time.Millisecond)
 
 		tr.Children(func() {
 			ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
@@ -2249,7 +2249,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 			} else if shownKind == nowKindExec && p.Spring {
 				bar.Background(p.RunAccent.Alpha(0.045))
 			}
-			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
+			prog := bar.Animate("fold", boolToF32(open), 220*time.Millisecond)
 			bar.Children(func() { renderContents(prog) })
 		} else {
 			ui.Row(c.Key(row.key+"/bar")).Shrink(1).MinWidth(0).Height(26).Padding(0, 6, 0, 2).Gap(6).
@@ -2910,7 +2910,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 			if bar.Hovered() {
 				bar.Background(p.SurfaceHover.Alpha(0.55))
 			}
-			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
+			prog := bar.Animate("fold", boolToF32(open), 220*time.Millisecond)
 			bar.Children(func() { renderContents(prog) })
 		} else {
 			bar := ui.Row(c.Key(row.key+"/bar")).MinWidth(0).Height(26).Padding(0, 6, 0, 2).Gap(6).
@@ -3006,7 +3006,7 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 			if bar.Hovered() {
 				bar.Background(p.SurfaceHover.Alpha(0.55))
 			}
-			prog := bar.Animate("fold", boolToF32(open), 170*time.Millisecond)
+			prog := bar.Animate("fold", boolToF32(open), 220*time.Millisecond)
 			bar.Children(func() { renderContents(prog) })
 		} else {
 			ui.Row(c.Key(row.key+"/bar")).Grow(1).MinWidth(0).Height(28).Padding(0, 6, 0, 4).Gap(6).

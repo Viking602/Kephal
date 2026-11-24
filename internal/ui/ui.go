@@ -131,6 +131,7 @@ type sessionView struct {
 	streamedRuns          map[string]bool
 	entryRevealing        map[string]bool
 	turnSettle            map[string]*runSettleState
+	disclosureAnims       map[string]*disclosureAnim
 	liveSegGrace          map[string]time.Time
 	liveSegGraceActive    map[string]bool
 	liveReasonGrace       map[string]time.Time

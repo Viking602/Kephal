@@ -1367,3 +1367,257 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 		t.Fatal("segmented thinking turn must settle strictly to 0 FPS after completion")
 	}
 }
+
+// TestSpringMissiveTurnSummaryExpandCollapseAnimation verifies smooth 60fps expand,
+// collapse, nested ExploreGroup expand, and mid-flight reversal animations when clicking
+// the settled TurnSummary receipt ("已工作 1 分 46 秒 · 14 步 · 1 次失败 · 已修复"),
+// explicitly under "spring-missive" (荧光手信 · Spring) Light & Dark.
+func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+	runID := "spring-expand-anim"
+	hdrKey := "work-hdr/" + runID
+
+	exitFail := 1
+	exitOK := 0
+	s.snapshot.Runs = []domain.Run{{
+		ID:         runID,
+		ThreadID:   thID,
+		Kind:       "agent",
+		State:      domain.Completed,
+		CreatedAt:  now.Add(-106 * time.Second),
+		StartedAt:  now.Add(-106 * time.Second),
+		FinishedAt: now,
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "ex/in", RunID: runID, Kind: "input", Title: "User", Text: "排查并修复流式渲染与展开动画问题"},
+		{Seq: 2, ID: "ex/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-105 * time.Second), EndedAt: now.Add(-96 * time.Second),
+			Text: "**先定位列表展开与折叠的渲染链路**\n检查 `timelineListRows` 和 `v1TurnSummary` 的点击切换逻辑。"},
+		{Seq: 3, ID: "ex/t1", RunID: runID, Kind: "tool", Title: `Shell · rg -n "toggleTimelineDetails" internal/ui`, Status: "completed (0)", ExitCode: &exitOK,
+			StartedAt: now.Add(-95 * time.Second), EndedAt: now.Add(-90 * time.Second), Text: "internal/ui/chat.go:2927\n"},
+		{Seq: 4, ID: "ex/t2", RunID: runID, Kind: "tool", Title: "Shell · sed -n '1370,1415p' internal/ui/chat.go", Status: "completed (0)", ExitCode: &exitOK,
+			StartedAt: now.Add(-90 * time.Second), EndedAt: now.Add(-86 * time.Second), Text: "appendTimelineListRows...\n"},
+		{Seq: 5, ID: "ex/t3", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat internal/ui/chat.go", Status: "completed (0)", ExitCode: &exitOK,
+			StartedAt: now.Add(-86 * time.Second), EndedAt: now.Add(-82 * time.Second), Text: "chat.go | 48 ++++\n"},
+		{Seq: 6, ID: "ex/t4", RunID: runID, Kind: "tool", Title: "Shell · go test ./internal/ui", Status: "failed (1)", ExitCode: &exitFail,
+			StartedAt: now.Add(-78 * time.Second), EndedAt: now.Add(-52 * time.Second), Text: "FAIL internal/ui"},
+		{Seq: 7, ID: "ex/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-52 * time.Second), EndedAt: now.Add(-44 * time.Second),
+			Text: "**修正首帧测量高度与 ClipY 裁剪**\n避免展开首帧闪烁全高度，改为 0px 裁剪测量后平滑展开。"},
+		{Seq: 8, ID: "ex/t5", RunID: runID, Kind: "tool", Title: "Shell · go test -count=1 ./internal/ui", Status: "completed (0)", ExitCode: &exitOK,
+			StartedAt: now.Add(-40 * time.Second), EndedAt: now.Add(-6 * time.Second), Text: "ok akivli/internal/ui 25.1s"},
+		{Seq: 9, ID: "ex/hk1", RunID: runID, Kind: "event", Title: "hook", Status: "completed", Text: `{"stage":"postToolUse","name":"audit","durationMs":14}`},
+		{Seq: 10, ID: "ex/asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
+			Text: "已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("initial settled turn must rest at 0 FPS")
+	}
+	hdrRect0, okHdr0 := tt.Find("已工作 1 分 46 秒")
+	if !okHdr0 {
+		t.Fatalf("missing settled '已工作 1 分 46 秒' receipt, texts=%v", tt.Texts())
+	}
+	replyRect0, okReply0 := tt.Find("已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。")
+	if !okReply0 {
+		t.Fatal("missing final reply rect")
+	}
+
+	// 1. Click to expand: Frame 0 must NOT flash full expanded height (zero 1-frame slam!),
+	//    then intermediate frames must smoothly glide the final reply downward over ~280ms.
+	if err := tt.Click("已工作 1 分 46 秒"); err != nil {
+		t.Fatalf("click to expand turn summary: %v", err)
+	}
+	tt.Frame()
+	replyAfterClick, okAfterClick := tt.Find("已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。")
+	if !okAfterClick {
+		t.Fatal("final reply missing on expand frame 0")
+	}
+	if dy := replyAfterClick.Y - replyRect0.Y; dy > 12 {
+		t.Fatalf("expand frame 0 flashed full height instead of starting smoothly from 0px: y0=%.1f yFrame0=%.1f", replyRect0.Y, replyAfterClick.Y)
+	}
+
+	prevY := replyAfterClick.Y
+	midYCount := 0
+	midSnapSaved := false
+	for range 26 {
+		tt.Advance(16 * time.Millisecond)
+		if anim := v.disclosureAnims[hdrKey]; anim != nil && anim.progress > 0.25 && anim.progress < 0.78 && !midSnapSaved {
+			midSnapSaved = true
+			if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+				saveSnapshot(t, dir, "spring-turn-summary-expanding-light", tt)
+			}
+		}
+		if r, ok := tt.Find("已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。"); ok {
+			if r.Y > prevY+1 {
+				midYCount++
+			}
+			prevY = r.Y
+		}
+	}
+	if !midSnapSaved || midYCount < 4 {
+		t.Fatalf("expected smooth multi-frame expansion glide (midSnap=%v steps=%d)", midSnapSaved, midYCount)
+	}
+	if len(v.disclosureAnims) != 0 {
+		t.Fatalf("expected disclosure animation to finish cleanly, remaining=%v", v.disclosureAnims)
+	}
+	if tt.FramePending() {
+		t.Fatal("expanded turn summary must settle strictly to 0 FPS")
+	}
+	if !tt.HasText("先定位列表展开与折叠的渲染链路") || !tt.HasText("修正首帧测量高度与 ClipY 裁剪") {
+		t.Fatalf("expected all expanded folded steps visible after handoff, texts=%v", tt.Texts())
+	}
+	hdrRectOpen, _ := tt.Find("已工作 1 分 46 秒")
+	if dy := hdrRectOpen.Y - hdrRect0.Y; dy < -1.5 || dy > 1.5 {
+		t.Fatalf("clicked summary header drifted during expand: before=%.1f after=%.1f", hdrRect0.Y, hdrRectOpen.Y)
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-turn-summary-expanded-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-turn-summary-expanded-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// 2. Click nested ExploreGroup ("探索") inside expanded turn -> verify smooth multi-frame expansion too.
+	if err := tt.Click("探索"); err != nil {
+		t.Fatalf("click nested ExploreGroup: %v", err)
+	}
+	tt.Frame()
+	if len(v.disclosureAnims) == 0 {
+		t.Fatal("expected nested ExploreGroup click to start disclosureAnim")
+	}
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if len(v.disclosureAnims) != 0 || tt.FramePending() {
+		t.Fatalf("nested ExploreGroup expand must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FramePending())
+	}
+
+	// 2b. Click nested Thinking block ("思考了 9 秒") to collapse & re-expand -> verify smooth
+	//     multi-frame height glide of sibling rows below it (never 0ms snap!) and 0 FPS rest.
+	exploreBeforeFold, okExpBefore := tt.Find("探索")
+	if !okExpBefore {
+		t.Fatal("missing nested ExploreGroup rect before thinking collapse")
+	}
+	if err := tt.Click("思考了 9 秒"); err != nil {
+		t.Fatalf("click thinking block to collapse: %v", err)
+	}
+	tt.Frame()
+	prevExpY := exploreBeforeFold.Y
+	thinkCollapseSteps := 0
+	thinkCollapseSnap := false
+	for range 22 {
+		tt.Advance(16 * time.Millisecond)
+		if r, ok := tt.Find("探索"); ok {
+			if r.Y < prevExpY-1 {
+				thinkCollapseSteps++
+				if !thinkCollapseSnap && thinkCollapseSteps >= 3 {
+					thinkCollapseSnap = true
+					if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+						saveSnapshot(t, dir, "spring-thinking-collapsing-light", tt)
+					}
+				}
+			}
+			prevExpY = r.Y
+		}
+	}
+	if thinkCollapseSteps < 3 {
+		t.Fatalf("expected thinking block collapse to smoothly glide sibling rows over multiple frames (steps=%d)", thinkCollapseSteps)
+	}
+	if tt.HasText("timelineListRows") || !tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FramePending() {
+		t.Fatalf("collapsed thinking block must hide body, show headline preview, and rest at 0 FPS (pending=%v)", tt.FramePending())
+	}
+	exploreFolded, _ := tt.Find("探索")
+	if err := tt.Click("思考了 9 秒"); err != nil {
+		t.Fatalf("click thinking block to re-expand: %v", err)
+	}
+	tt.Frame()
+	prevExpY = exploreFolded.Y
+	thinkExpandSteps := 0
+	thinkExpandSnap := false
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+		if r, ok := tt.Find("探索"); ok {
+			if r.Y > prevExpY+1 {
+				thinkExpandSteps++
+				if !thinkExpandSnap && thinkExpandSteps >= 3 {
+					thinkExpandSnap = true
+					if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+						saveSnapshot(t, dir, "spring-thinking-expanding-light", tt)
+					}
+				}
+			}
+			prevExpY = r.Y
+		}
+	}
+	if thinkExpandSteps < 3 {
+		t.Fatalf("expected thinking block expand to smoothly glide sibling rows over multiple frames (steps=%d)", thinkExpandSteps)
+	}
+	if !tt.HasText("timelineListRows") || tt.FramePending() {
+		t.Fatalf("re-expanded thinking block must show body and settle to 0 FPS (pending=%v)", tt.FramePending())
+	}
+
+	// 3. Click "已工作 1 分 46 秒" again to collapse -> verify smooth multi-frame collapse & 0 FPS rest.
+	replyOpenRect, _ := tt.Find("已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。")
+	if err := tt.Click("已工作 1 分 46 秒"); err != nil {
+		t.Fatalf("click to collapse turn summary: %v", err)
+	}
+	tt.Frame()
+	prevY = replyOpenRect.Y
+	collapseSteps := 0
+	collapseSnapSaved := false
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+		if anim := v.disclosureAnims[hdrKey]; anim != nil && anim.progress > 0.20 && anim.progress < 0.78 && !collapseSnapSaved {
+			collapseSnapSaved = true
+			if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+				saveSnapshot(t, dir, "spring-turn-summary-collapsing-light", tt)
+			}
+		}
+		if r, ok := tt.Find("已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。"); ok {
+			if r.Y < prevY-1 {
+				collapseSteps++
+			}
+			prevY = r.Y
+		}
+	}
+	if !collapseSnapSaved || collapseSteps < 3 {
+		t.Fatalf("expected smooth multi-frame collapse glide (snap=%v steps=%d)", collapseSnapSaved, collapseSteps)
+	}
+	if tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FramePending() {
+		t.Fatalf("collapsed turn summary must hide folded steps and settle to 0 FPS (pending=%v)", tt.FramePending())
+	}
+
+	// 4. Interruptible mid-flight reversal: click Open, advance 96ms, immediately click Close -> smooth return to 0 FPS.
+	if err := tt.Click("已工作 1 分 46 秒"); err != nil {
+		t.Fatalf("re-open for reversal check: %v", err)
+	}
+	for range 6 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if err := tt.Click("已工作 1 分 46 秒"); err != nil {
+		t.Fatalf("mid-flight reverse close: %v", err)
+	}
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if v.expanded[hdrKey] || len(v.disclosureAnims) != 0 || tt.FramePending() {
+		t.Fatalf("mid-flight reversal must cleanly finish closed at 0 FPS (expanded=%v anims=%d pending=%v)", v.expanded[hdrKey], len(v.disclosureAnims), tt.FramePending())
+	}
+}

@@ -720,6 +720,9 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 	}
 	s.syncTurnSettleStates(c, t, v, reduceMotion)
 	s.syncLiveTraceGrace(c, t, v, reduceMotion)
+	if s.syncDisclosureAnims(c, t, v, reduceMotion) {
+		v.list.HoldPlace()
+	}
 	rows := s.timelineListRows(t.ID, v)
 	hasOlder := v.older
 	offset := 0
@@ -857,9 +860,114 @@ type runSettleState struct {
 	liveItems   []timelineRow
 }
 
+type disclosureAnim struct {
+	opening   bool
+	from      float32
+	startedAt time.Time
+	naturalH  float32
+	progress  float32
+}
+
+func easeOutQuad(t float32) float32 {
+	t = clamp01(t)
+	return 1 - (1-t)*(1-t)
+}
+
 func smoothEaseInOut(t float32) float32 {
 	t = clamp01(t)
 	return t * t * (3 - 2*t)
+}
+
+// syncDisclosureAnims drives smooth 60fps height/opacity/glide animations for list-level
+// disclosures (settled turn summaries, interrupted turn bars, and explore tool groups)
+// triggered by user clicks, then hands off invisibly to virtualized ui.List rows at 0 FPS.
+func (s *desktop) syncDisclosureAnims(c *ui.Context, t domain.Thread, v *sessionView, reduceMotion bool) bool {
+	if v == nil || len(v.disclosureAnims) == 0 {
+		return false
+	}
+	if reduceMotion {
+		clear(v.disclosureAnims)
+		return false
+	}
+	rows := s.cachedTimelineRows(t.ID, v.history)
+	validKeys := make(map[string]struct{}, 8)
+	for i := range rows {
+		row := &rows[i]
+		// Active-turn trace rows live inside renderLiveTraceSpine, which already animates
+		// natively via MyGo's Collapse transition.
+		if s.isRunActiveState(row.runID) && isLiveTraceBundleRow(row) {
+			continue
+		}
+		if len(row.folded) > 0 && (row.kind == timelineRowWorkHeader || row.kind == timelineRowInterruptedBar) {
+			validKeys[row.key] = struct{}{}
+			if v.expanded[row.key] {
+				for j := range row.folded {
+					if row.folded[j].kind == timelineRowToolGroup {
+						validKeys[row.folded[j].key+"/group"] = struct{}{}
+					}
+				}
+			}
+		} else if row.kind == timelineRowToolGroup {
+			validKeys[row.key+"/group"] = struct{}{}
+		}
+	}
+
+	const (
+		expandDur   = 280 * time.Millisecond
+		collapseDur = 220 * time.Millisecond
+		minRevDur   = 90 * time.Millisecond
+	)
+	now := c.Now()
+	anyActive := false
+	for key, anim := range v.disclosureAnims {
+		if _, ok := validKeys[key]; !ok || anim == nil {
+			delete(v.disclosureAnims, key)
+			continue
+		}
+		target := float32(0)
+		baseDur := collapseDur
+		if anim.opening {
+			target = 1
+			baseDur = expandDur
+		}
+		span := target - anim.from
+		absSpan := span
+		if absSpan < 0 {
+			absSpan = -absSpan
+		}
+		if absSpan < 0.001 {
+			delete(v.disclosureAnims, key)
+			continue
+		}
+		dur := time.Duration(float32(baseDur) * absSpan)
+		if dur < minRevDur {
+			dur = minRevDur
+		}
+		if anim.startedAt.IsZero() {
+			anim.startedAt = now
+			anim.progress = anim.from
+			anyActive = true
+			c.AnimationFrame()
+			continue
+		}
+		el := now.Sub(anim.startedAt)
+		if el >= dur {
+			anim.progress = target
+			delete(v.disclosureAnims, key)
+			continue
+		}
+		frac := float32(el) / float32(dur)
+		var eased float32
+		if anim.opening {
+			eased = easeOutQuad(frac)
+		} else {
+			eased = smoothEaseInOut(frac)
+		}
+		anim.progress = clamp01(anim.from + span*eased)
+		anyActive = true
+		c.AnimationFrame()
+	}
+	return anyActive
 }
 
 // syncTurnSettleStates orchestrates a silky Live -> Settled transition for completed runs:
@@ -981,14 +1089,17 @@ const (
 	timelineListTool
 	timelineListLiveTrace
 	timelineListFoldingProcess
+	timelineListDisclosureAnim
 )
 
 type timelineListRow struct {
 	kind          timelineListRowKind
 	key           string
+	animKey       string
 	model         *timelineRow
 	items         []timelineRow
 	settle        *runSettleState
+	disclosure    *disclosureAnim
 	settleOpacity float32
 	gap           float32
 	turnDivider   bool
@@ -1200,7 +1311,7 @@ func hasActiveTurnSettle(v *sessionView) bool {
 	if v == nil {
 		return false
 	}
-	if len(v.liveSegGraceActive) > 0 || len(v.liveReasonGraceActive) > 0 || len(v.entryRevealing) > 0 {
+	if len(v.liveSegGraceActive) > 0 || len(v.liveReasonGraceActive) > 0 || len(v.entryRevealing) > 0 || len(v.disclosureAnims) > 0 {
 		return true
 	}
 	for _, st := range v.turnSettle {
@@ -1254,7 +1365,7 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 			turnDiv = false
 		}
 		if !isLiveTraceBundleRow(row) {
-			listRows = appendTimelineListRows(listRows, row, v.expanded, gap, turnDiv, false)
+			listRows = appendTimelineListRows(listRows, row, v.expanded, nil, gap, turnDiv, false)
 			i++
 			continue
 		}
@@ -1373,20 +1484,21 @@ func (s *desktop) timelineListRows(threadID string, v *sessionView) []timelineLi
 				}
 			}
 		}
-		listRows = appendTimelineListRows(listRows, row, v.expanded, gap, turnDiv, false)
-		if len(row.folded) > 0 && v.expanded[row.key] {
-			fgap := float32(4)
-			for j := range row.folded {
-				if j > 0 {
-					if isTraceStepRow(&row.folded[j]) && isTraceStepRow(&row.folded[j-1]) {
-						fgap = 2
-					} else if row.folded[j].kind == timelineRowSubagentGroup || row.folded[j-1].kind == timelineRowSubagentGroup {
-						fgap = 5
-					} else {
-						fgap = 7
-					}
+		listRows = appendTimelineListRows(listRows, row, v.expanded, v.disclosureAnims, gap, turnDiv, false)
+		if len(row.folded) > 0 {
+			if anim := v.disclosureAnims[row.key]; anim != nil {
+				listRows = append(listRows, timelineListRow{
+					kind:       timelineListDisclosureAnim,
+					key:        "disc-anim/" + row.key,
+					animKey:    row.key,
+					model:      row,
+					disclosure: anim,
+					gap:        4 * anim.progress,
+				})
+			} else if v.expanded[row.key] {
+				for j := range row.folded {
+					listRows = appendTimelineListRows(listRows, &row.folded[j], v.expanded, v.disclosureAnims, foldedRowGap(row.folded, j), false, true)
 				}
-				listRows = appendTimelineListRows(listRows, &row.folded[j], v.expanded, fgap, false, true)
 			}
 		}
 		i++
@@ -1400,11 +1512,35 @@ func (s *desktop) timelineListRows(threadID string, v *sessionView) []timelineLi
 	return listRows
 }
 
-func appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded map[string]bool, gap float32, turnDivider, folded bool) []timelineListRow {
+func foldedRowGap(folded []timelineRow, j int) float32 {
+	if j == 0 {
+		return 4
+	}
+	if isTraceStepRow(&folded[j]) && isTraceStepRow(&folded[j-1]) {
+		return 2
+	}
+	if folded[j].kind == timelineRowSubagentGroup || folded[j-1].kind == timelineRowSubagentGroup {
+		return 5
+	}
+	return 7
+}
+
+func appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, gap float32, turnDivider, folded bool) []timelineListRow {
 	rows = append(rows, timelineListRow{kind: timelineListContent, key: row.key, model: row, gap: gap, turnDivider: turnDivider, folded: folded})
-	if row.kind == timelineRowToolGroup && expanded[row.key+"/group"] {
-		for i, tool := range row.tools {
-			rows = append(rows, timelineListRow{kind: timelineListTool, key: row.key + "/tool/" + tool.ID, model: row, toolIndex: i})
+	if row.kind == timelineRowToolGroup {
+		gkey := row.key + "/group"
+		if anim := discAnims[gkey]; anim != nil {
+			rows = append(rows, timelineListRow{
+				kind:       timelineListDisclosureAnim,
+				key:        "disc-anim/" + gkey,
+				animKey:    gkey,
+				model:      row,
+				disclosure: anim,
+			})
+		} else if expanded[gkey] {
+			for i, tool := range row.tools {
+				rows = append(rows, timelineListRow{kind: timelineListTool, key: row.key + "/tool/" + tool.ID, model: row, toolIndex: i})
+			}
 		}
 	}
 	return rows
@@ -1421,6 +1557,10 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 	}
 	if row.kind == timelineListFoldingProcess {
 		s.renderFoldingProcessRow(c, p, t, v, row.settle)
+		return
+	}
+	if row.kind == timelineListDisclosureAnim {
+		s.renderDisclosureAnimRow(c, p, t, v, row)
 		return
 	}
 
@@ -1553,6 +1693,72 @@ func (s *desktop) renderFoldingProcessRow(c *ui.Context, p palette, t domain.Thr
 			}
 		})
 	})
+}
+
+// renderDisclosureAnimRow renders a height-clipped, fading, gently sliding curtain for a
+// user-toggled list disclosure (settled turn summary, interrupted bar, or explore tool group).
+// Using ClipY() with a Shrink(0) inner column measures true intrinsic height on Frame 0 while
+// clipping at 0px on expand (zero 1-frame flash) and matching full height on collapse (zero pop),
+// handing off invisibly to virtualized ui.List rows once settled.
+func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+	anim := row.disclosure
+	model := row.model
+	if anim == nil || model == nil {
+		return
+	}
+	k := clamp01(anim.progress)
+	clip := ui.Column(c.Key("disc-clip-" + row.animKey)).FillWidth().Shrink(0)
+	var inner ui.Element
+	clip.Children(func() {
+		inner = ui.Column(c.Key("disc-inner-" + row.animKey)).FillWidth().Shrink(0)
+		if k < 0.999 {
+			opScale := float32(1.45)
+			if !anim.opening {
+				opScale = 1.35
+			}
+			inner.Opacity(clamp01(k*opScale)).Translate(0, -(1-k)*8)
+		}
+		inner.Children(func() {
+			if model.kind == timelineRowToolGroup {
+				limit := min(len(model.tools), 40)
+				for idx := range limit {
+					s.toolGroupEntry(c, p, v, model, idx)
+				}
+				return
+			}
+			limit := min(len(model.folded), 32)
+			for j := range limit {
+				if j > 0 {
+					if gap := foldedRowGap(model.folded, j); gap > 0 {
+						ui.Box(c).Height(gap)
+					}
+				}
+				f := model.folded[j]
+				s.renderTimelineListRow(c, p, t, v, timelineListRow{
+					kind:   timelineListContent,
+					key:    f.key,
+					model:  &f,
+					folded: true,
+				})
+				if f.kind == timelineRowToolGroup && v.expanded[f.key+"/group"] {
+					tLimit := min(len(f.tools), 24)
+					for idx := range tLimit {
+						s.toolGroupEntry(c, p, v, &f, idx)
+					}
+				}
+			}
+		})
+	})
+	if h := inner.Bounds().H; h > 0 {
+		anim.naturalH = h
+	}
+	if anim.naturalH > 0 {
+		if k < 0.999 {
+			clip.ClipY().Height(anim.naturalH * k)
+		}
+	} else if anim.opening {
+		clip.ClipY().Height(0)
+	}
 }
 
 type timelineCache struct {
@@ -2719,8 +2925,28 @@ func (s *desktop) workHeaderRow(c *ui.Context, p palette, t domain.Thread, v *se
 }
 
 func (v *sessionView) toggleTimelineDetails(key string) {
-	v.expanded[key] = !v.expanded[key]
+	opening := !v.expanded[key]
+	v.expanded[key] = opening
 	v.list.HoldPlace()
+	if v.disclosureAnims == nil {
+		v.disclosureAnims = make(map[string]*disclosureAnim, 4)
+	}
+	if prev := v.disclosureAnims[key]; prev != nil {
+		// Smoothly reverse mid-flight from current progress without restarting or jumping.
+		prev.opening = opening
+		prev.from = prev.progress
+		prev.startedAt = time.Time{}
+		return
+	}
+	start := float32(1)
+	if opening {
+		start = 0
+	}
+	v.disclosureAnims[key] = &disclosureAnim{
+		opening:  opening,
+		from:     start,
+		progress: start,
+	}
 }
 
 func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {

@@ -2678,7 +2678,16 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 	if appearK < 1 {
 		root.Opacity(appearK)
 	}
-	prog := root.Animate("fold", boolToF32(open), 170*time.Millisecond)
+	foldDur := 200 * time.Millisecond
+	foldEase := ui.EaseInOut
+	if open {
+		foldDur = 240 * time.Millisecond
+		foldEase = ui.EaseOut
+	}
+	prog := root.AnimateWith("fold", boolToF32(open), foldDur, foldEase)
+	if v != nil && prog > 0.001 && prog < 0.999 {
+		v.list.HoldPlace()
+	}
 	root.Children(func() {
 		hdrRow := ui.Row(c.Key(key + "/hdr-row")).FillWidth().AlignItems(ui.Center).Gap(6)
 		if seenLive && !reduceMotion {
@@ -2691,6 +2700,9 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 			if hasBody {
 				tr.Cursor(ui.CursorPointer).OnClick(func() {
 					*openPtr = !*openPtr
+					if v != nil {
+						v.list.HoldPlace()
+					}
 				})
 				if tr.Hovered() {
 					tr.Background(p.SurfaceHover.Alpha(0.55))
@@ -2759,14 +2771,19 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 							Transition(traceStopBtnTransition(p, reduceMotion))
 					}
 
-					if !open && headline != "" {
-						ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
-						ui.Text(c.Key(key+"/headline"), headline).FontSize(12).TextColor(p.TextSubtle).
-							SingleLine().Ellipsis("…").MinWidth(0)
+					if (!open || prog < 0.85) && headline != "" {
+						prevOp := clamp01((1 - prog) * 1.45)
+						if prevOp > 0.01 {
+							ui.Row(c.Key(key + "/prev-wrap")).Gap(6).AlignItems(ui.Center).MinWidth(0).Shrink(1).Opacity(prevOp).Children(func() {
+								ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+								ui.Text(c.Key(key+"/headline"), headline).FontSize(12).TextColor(p.TextSubtle).
+									SingleLine().Ellipsis("…").MinWidth(0)
+							})
+						}
 					}
 				})
 
-				if hasBody && (tr.Hovered() || !open) {
+				if hasBody && (tr.Hovered() || !open || prog < 0.999) {
 					ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			})
@@ -2776,42 +2793,70 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 			}
 		})
 
-		if hasBody && open {
-			ui.Column(c.Key(key+"/body")).FillWidth().Gap(6).
-				Margin(0, 0, 2, 11.25).Padding(2, 4, 4, 16).
-				BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, live)).
-				Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
-				for idx, item := range nonEmpty {
-					itemRawLive := isReasoningEntryLive(item, v.history, isRunActive)
-					seg := ui.Box(c.Key(item.ID + "/seg")).FillWidth()
-					if !reduceMotion && idx > 0 && (itemRawLive || live || seenLive) {
-						seg.Transition(traceCollapseTransition(p, false))
+		if hasBody && (open || prog > 0.001) {
+			clip := ui.Column(c.Key(key + "/body-clip")).FillWidth().Shrink(0)
+			var inner ui.Element
+			clip.Children(func() {
+				inner = ui.Column(c.Key(key+"/body-inner")).FillWidth().Shrink(0).Padding(0, 0, 2, 11.25)
+				if prog < 0.999 {
+					opScale := float32(1.45)
+					if !open {
+						opScale = 1.35
 					}
-					seg.Children(func() {
-						mdEl := s.chatMarkdownNarration(c, t, item.ID+"/think-md", normalizeReasoningMarkdown(item.Text), lmarkdown.MarkdownProps{
-							Variant:     lmarkdown.Chat,
-							FontSize:    12.5,
-							LineHeight:  1.55,
-							Animated:    itemRawLive && !reduceMotion,
-							Smoothing:   lmarkdown.Silky,
-							Granularity: lmarkdown.ByWord,
+					inner.Opacity(clamp01(prog*opScale)).Translate(0, -(1-prog)*6)
+				}
+				inner.Children(func() {
+					bodyCol := ui.Column(c.Key(key+"/body")).FillWidth().Gap(6).
+						Padding(2, 4, 4, 16).
+						BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, live))
+					if !reduceMotion {
+						bodyCol.Transition(ui.ElementTransition{
+							Duration: 220 * time.Millisecond,
+							Ease:     motion.SoftEase,
+							Colors:   true,
 						})
-						if isRunActive && v != nil {
-							revealed := !itemRawLive && chatMarkdownRevealed(mdEl)
-							if v.entryRevealing == nil {
-								v.entryRevealing = make(map[string]bool, 16)
+					}
+					bodyCol.Children(func() {
+						for idx, item := range nonEmpty {
+							itemRawLive := isReasoningEntryLive(item, v.history, isRunActive)
+							seg := ui.Box(c.Key(item.ID + "/seg")).FillWidth()
+							if !reduceMotion && idx > 0 && (itemRawLive || live || seenLive) {
+								seg.Transition(traceCollapseTransition(p, false))
 							}
-							if revealed {
-								delete(v.entryRevealing, item.ID)
-							} else if itemRawLive || v.entryRevealing[item.ID] {
-								v.entryRevealing[item.ID] = true
-							}
-						} else if v != nil {
-							delete(v.entryRevealing, item.ID)
+							seg.Children(func() {
+								mdEl := s.chatMarkdownNarration(c, t, item.ID+"/think-md", normalizeReasoningMarkdown(item.Text), lmarkdown.MarkdownProps{
+									Variant:     lmarkdown.Chat,
+									FontSize:    12.5,
+									LineHeight:  1.55,
+									Animated:    itemRawLive && !reduceMotion,
+									Smoothing:   lmarkdown.Silky,
+									Granularity: lmarkdown.ByWord,
+								})
+								if isRunActive && open && v != nil {
+									revealed := !itemRawLive && chatMarkdownRevealed(mdEl)
+									if v.entryRevealing == nil {
+										v.entryRevealing = make(map[string]bool, 16)
+									}
+									if revealed {
+										delete(v.entryRevealing, item.ID)
+									} else if itemRawLive || v.entryRevealing[item.ID] {
+										v.entryRevealing[item.ID] = true
+									}
+								} else if v != nil {
+									delete(v.entryRevealing, item.ID)
+								}
+							})
 						}
 					})
-				}
+				})
 			})
+			measuredH := ui.Local(root, "body-h:"+key, func() *float32 { h := float32(0); return &h })
+			if bh := inner.Bounds().H; bh > 0 {
+				**measuredH = bh
+			}
+			if prog < 0.999 {
+				clip.ClipY().Height(prog * **measuredH)
+			}
 		} else if v != nil {
 			for _, item := range entries {
 				delete(v.entryRevealing, item.ID)
