@@ -1735,3 +1735,269 @@ func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
 		t.Fatalf("fast completed final reply must finish streaming, fold process smoothly, and settle to 0 FPS (pending=%v)", tt.FramePending())
 	}
 }
+
+func TestAGYEditLineCountsMergedDiffAndThinking(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	thID := s.snapshot.Threads[0].ID
+	s.snapshot.Threads[0].Runtime = "agy"
+	s.selected = thID
+	const runID = "run-agy-edits"
+	s.snapshot.Runs = []domain.Run{{
+		ID:         runID,
+		ThreadID:   thID,
+		Kind:       "agent",
+		State:      domain.Completed,
+		CreatedAt:  now.Add(-25 * time.Second),
+		StartedAt:  now.Add(-25 * time.Second),
+		FinishedAt: now,
+	}}
+
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "agy/in", RunID: runID, Kind: "input", Title: "User", Text: "优化项目显示"},
+		{Seq: 2, ID: "agy/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-24 * time.Second), EndedAt: now.Add(-19 * time.Second),
+			Text: "**检查侧边栏项目胶囊宽度与层级**\n将项目标签升级为独立的顶行胶囊，防止被会话标题挤压。"},
+		{Seq: 3, ID: "agy/e1", RunID: runID, Kind: "tool", Title: "edit_file", Status: "completed",
+			StartedAt: now.Add(-18 * time.Second), EndedAt: now.Add(-16 * time.Second),
+			Text: `{"Path":"C:/repo/internal/ui/nebula_sidebar.go","Target":"tag := oldTag()\nreturn tag","Replacement":"pill := projectPill()\npill.Grow(0)\nreturn pill"}` + "\nMade 1 replacement in nebula_sidebar.go starting at line 42 (+2/-1 lines)."},
+		{Seq: 4, ID: "agy/e2", RunID: runID, Kind: "tool", Title: "edit_file", Status: "completed",
+			StartedAt: now.Add(-16 * time.Second), EndedAt: now.Add(-14 * time.Second),
+			Text: `{"Path":"C:/repo/internal/ui/nebula_sidebar.go","Target":"gap := 4\npad := 6","Replacement":"gap := 8\npad := 10\nradius := 6"}` + "\nMade 1 replacement in nebula_sidebar.go starting at line 90 (+3/-2 lines)."},
+		{Seq: 5, ID: "agy/e3", RunID: runID, Kind: "tool", Title: "edit_file", Status: "completed",
+			StartedAt: now.Add(-14 * time.Second), EndedAt: now.Add(-12 * time.Second),
+			Text: `{"Path":"C:/repo/internal/ui/layout.go"}` + "\nMade 1 replacement in layout.go starting at line 12 (+4/-2 lines)."},
+		{Seq: 6, ID: "agy/w1", RunID: runID, Kind: "tool", Title: "write_file", Status: "completed",
+			StartedAt: now.Add(-12 * time.Second), EndedAt: now.Add(-10 * time.Second),
+			Text: `{"Path":"C:/repo/internal/ui/pill_helper.go","Content":"package ui\n\nfunc pillColor() string { return \"#3B82F6\" }\n","Overwrite":true}`},
+		{Seq: 7, ID: "agy/asst", RunID: runID, Kind: "assistant", Title: "AGY", Status: "completed",
+			Text: "已完成侧边栏项目显示优化。"},
+	}
+
+	// Verify unit-level diff parsing & summary fallback before rendering.
+	files, a3, r3, _ := extractJSONEditStats(v.history[4].Text)
+	if len(files) != 1 || a3 != 4 || r3 != 2 {
+		t.Fatalf("expected AGY (+4/-2 lines) summary fallback, got files=%+v +%d/-%d", files, a3, r3)
+	}
+	mergedDiff, okDiff := formatEditEntriesAsDiff([]domain.Entry{v.history[2], v.history[3]})
+	if !okDiff || !strings.Contains(mergedDiff, "@@ #1 (+3 -2) @@") || !strings.Contains(mergedDiff, "@@ #2 (+3 -2) @@") ||
+		!strings.Contains(mergedDiff, "-tag := oldTag()") || !strings.Contains(mergedDiff, "+pill := projectPill()") ||
+		!strings.Contains(mergedDiff, "+radius := 6") {
+		t.Fatalf("expected clean merged unified diff for ×2 edits, got ok=%v:\n%s", okDiff, mergedDiff)
+	}
+
+	// Expand the settled turn receipt directly so we inspect thinking + edit rows + expanded diff.
+	v.expanded["work-hdr/"+runID] = true
+	v.expanded["agy/e2"] = true // latest entry ID of the merged `nebula_sidebar.go ×2` row
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
+
+	// 1. AGY thinking block is rendered.
+	if !tt.HasText("检查侧边栏项目胶囊宽度与层级") {
+		t.Fatalf("expected AGY thinking headline visible, texts=%v", tt.Texts())
+	}
+	// 2. Merged `nebula_sidebar.go ×2` shows summed +6 -4 (from +3/-2 + +3/-2),
+	//    `layout.go` shows +4 -2 (from AGY summary fallback), `pill_helper.go` shows +3.
+	if !tt.HasText("×2") || !tt.HasText("+6") || !tt.HasText("-4") {
+		t.Fatalf("expected merged AGY edit row to sum +6/-4 across ×2 edits, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("+4") || !tt.HasText("-2") || !tt.HasText("+3") {
+		t.Fatalf("expected AGY edit/write line counts (+4/-2 and +3) rendered, texts=%v", tt.Texts())
+	}
+	// 3. Expanding `nebula_sidebar.go ×2` shows clean unified diff lines, NOT raw JSON keys.
+	if !tt.HasText("pill := projectPill()") || !tt.HasText("radius := 6") {
+		t.Fatalf("expected expanded AGY edit diff content rendered, texts=%v", tt.Texts())
+	}
+	if tt.HasText(`"Replacement"`) {
+		t.Fatalf("expanded AGY edit must show formatted unified diff, not raw JSON, texts=%v", tt.Texts())
+	}
+
+	if dir := os.Getenv("AKIVLI_AGY_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "agy-edits-and-thinking-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "agy-edits-and-thinking-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+}
+
+func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
+	runCase := func(t *testing.T, liveRun bool) {
+		t.Helper()
+		now := time.Now().UTC()
+		s := demoDesktop()
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Language = "zh-CN"
+		s.prefs.Appearance = "light"
+		s.prefs.ShowWorkspace = false
+		s.prefs.ShowChecks = false
+		s.snapshot.Approvals = nil
+		s.probes = seedHUDProbes(now)
+
+		thID := s.snapshot.Threads[0].ID
+		s.snapshot.Threads[0].Runtime = "agy"
+		s.selected = thID
+		runID := "run-explore-settled"
+		runState := domain.Completed
+		fin := now
+		if liveRun {
+			runID = "run-explore-live"
+			runState = domain.Running
+			fin = time.Time{}
+		}
+		s.snapshot.Runs = []domain.Run{{
+			ID:         runID,
+			ThreadID:   thID,
+			Kind:       "agent",
+			State:      runState,
+			CreatedAt:  now.Add(-40 * time.Second),
+			StartedAt:  now.Add(-40 * time.Second),
+			FinishedAt: fin,
+		}}
+
+		v := s.session(thID)
+		v.history = []domain.Entry{
+			{Seq: 1, ID: "eg/in", RunID: runID, Kind: "input", Title: "User", Text: "检查侧边栏文件"},
+			{Seq: 2, ID: "eg/r1", RunID: runID, Kind: "tool", Title: "read_file", Status: "completed",
+				StartedAt: now.Add(-38 * time.Second), EndedAt: now.Add(-35 * time.Second),
+				Text: `{"Path":"C:/repo/internal/ui/nebula_sidebar.go","StartLine":1,"EndLine":120}`},
+			{Seq: 3, ID: "eg/r2", RunID: runID, Kind: "tool", Title: "read_file", Status: "completed",
+				StartedAt: now.Add(-35 * time.Second), EndedAt: now.Add(-32 * time.Second),
+				Text: `{"Path":"C:/repo/internal/ui/layout.go","StartLine":1,"EndLine":80}`},
+			{Seq: 4, ID: "eg/s1", RunID: runID, Kind: "tool", Title: "grep_search", Status: "completed",
+				StartedAt: now.Add(-32 * time.Second), EndedAt: now.Add(-30 * time.Second),
+				Text: `{"Query":"sidebarProjectPill","SearchPath":"internal/ui"}`},
+			{Seq: 5, ID: "eg/r3", RunID: runID, Kind: "tool", Title: "read_file", Status: "completed",
+				StartedAt: now.Add(-30 * time.Second), EndedAt: now.Add(-28 * time.Second),
+				Text: `{"Path":"C:/repo/internal/ui/spring_layout.go","StartLine":1,"EndLine":60}`},
+			{Seq: 6, ID: "eg/edit", RunID: runID, Kind: "tool", Title: "edit_file", Status: "completed",
+				StartedAt: now.Add(-26 * time.Second), EndedAt: now.Add(-22 * time.Second),
+				Text: `{"Path":"C:/repo/internal/ui/edit_target.go","Target":"old","Replacement":"new1\nnew2"}`},
+		}
+		if !liveRun {
+			v.history = append(v.history, domain.Entry{
+				Seq: 7, ID: "eg/asst", RunID: runID, Kind: "assistant", Title: "AGY", Status: "completed",
+				Text: "已检查完所有相关文件并完成修改。",
+			})
+		}
+
+		// Start with the work header open so the ExploreGroup ("探索") and sibling row ("edit_target.go") are visible.
+		v.expanded["work-hdr/"+runID] = true
+
+		tt := ui.NewTester(s.view, 1280, 820)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+		tt.Frame()
+		for range 12 {
+			tt.Advance(16 * time.Millisecond)
+		}
+
+		anchorText := "edit_target.go"
+		anchor0, okA0 := tt.Find(anchorText)
+		if !okA0 {
+			t.Fatalf("missing sibling anchor %q before ExploreGroup click, texts=%v", anchorText, tt.Texts())
+		}
+
+		// 1. Click "探索" to expand: Frame 0 must NOT jump straight to full expanded height,
+		//    and subsequent frames must smoothly glide the sibling row downward across >= 3 frames.
+		if err := tt.Click("探索"); err != nil {
+			t.Fatalf("click ExploreGroup to expand: %v", err)
+		}
+		tt.Frame()
+		if len(v.disclosureAnims) == 0 {
+			t.Fatalf("expected active disclosureAnim on ExploreGroup expand (live=%v)", liveRun)
+		}
+		anchorF0, okAF0 := tt.Find(anchorText)
+		if !okAF0 {
+			t.Fatal("sibling anchor missing on expand frame 0")
+		}
+		if dy := anchorF0.Y - anchor0.Y; dy > 8 {
+			t.Fatalf("ExploreGroup expand frame 0 snapped instead of starting smoothly (live=%v y0=%.1f yF0=%.1f)", liveRun, anchor0.Y, anchorF0.Y)
+		}
+
+		prevY := anchorF0.Y
+		expandSteps := 0
+		for range 26 {
+			tt.Advance(16 * time.Millisecond)
+			if r, ok := tt.Find(anchorText); ok {
+				if r.Y > prevY+1 {
+					expandSteps++
+				}
+				prevY = r.Y
+			}
+		}
+		if expandSteps < 3 {
+			t.Fatalf("expected smooth multi-frame ExploreGroup expand glide (live=%v steps=%d y0=%.1f yEnd=%.1f)", liveRun, expandSteps, anchor0.Y, prevY)
+		}
+		if len(v.disclosureAnims) != 0 {
+			t.Fatalf("ExploreGroup expand anim did not settle cleanly (live=%v remaining=%v)", liveRun, v.disclosureAnims)
+		}
+		if !tt.HasText("spring_layout.go") || !tt.HasText("sidebarProjectPill") {
+			t.Fatalf("expected expanded ExploreGroup children visible (live=%v), texts=%v", liveRun, tt.Texts())
+		}
+		if !liveRun && tt.FramePending() {
+			t.Fatal("settled ExploreGroup expand must rest at 0 FPS")
+		}
+
+		// 2. Click "探索" again to collapse -> sibling row must smoothly glide upward across >= 3 frames.
+		anchorOpen, _ := tt.Find(anchorText)
+		if err := tt.Click("探索"); err != nil {
+			t.Fatalf("click ExploreGroup to collapse: %v", err)
+		}
+		tt.Frame()
+		if len(v.disclosureAnims) == 0 {
+			t.Fatalf("expected active disclosureAnim on ExploreGroup collapse (live=%v)", liveRun)
+		}
+		prevY = anchorOpen.Y
+		collapseSteps := 0
+		for range 24 {
+			tt.Advance(16 * time.Millisecond)
+			if r, ok := tt.Find(anchorText); ok {
+				if r.Y < prevY-1 {
+					collapseSteps++
+				}
+				prevY = r.Y
+			}
+		}
+		if collapseSteps < 3 {
+			t.Fatalf("expected smooth multi-frame ExploreGroup collapse glide (live=%v steps=%d yOpen=%.1f yEnd=%.1f)", liveRun, collapseSteps, anchorOpen.Y, prevY)
+		}
+		if len(v.disclosureAnims) != 0 || tt.HasText("spring_layout.go") {
+			t.Fatalf("ExploreGroup collapse must settle closed cleanly (live=%v anims=%d hasChild=%v)", liveRun, len(v.disclosureAnims), tt.HasText("spring_layout.go"))
+		}
+
+		// 3. Interruptible mid-flight reversal: open -> 96ms -> click close -> settles closed cleanly.
+		if err := tt.Click("探索"); err != nil {
+			t.Fatalf("re-open ExploreGroup for reversal: %v", err)
+		}
+		for range 6 {
+			tt.Advance(16 * time.Millisecond)
+		}
+		if err := tt.Click("探索"); err != nil {
+			t.Fatalf("mid-flight reverse close ExploreGroup: %v", err)
+		}
+		for range 24 {
+			tt.Advance(16 * time.Millisecond)
+		}
+		if len(v.disclosureAnims) != 0 || tt.HasText("spring_layout.go") {
+			t.Fatalf("ExploreGroup mid-flight reversal must settle closed cleanly (live=%v anims=%d)", liveRun, len(v.disclosureAnims))
+		}
+	}
+
+	t.Run("settled", func(t *testing.T) { runCase(t, false) })
+	t.Run("live-spine", func(t *testing.T) { runCase(t, true) })
+}

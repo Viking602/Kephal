@@ -634,6 +634,8 @@ func jsonRawStringField(obj map[string]any, keys ...string) (string, bool) {
 	return "", false
 }
 
+var agyEditSummaryRe = regexp.MustCompile(`\(\+(\d+)\s*/\s*-(\d+)\s+lines?\)`)
+
 // extractJSONEditStats computes file path and +added/-removed line counts for
 // Claude (`Edit`, `Write`, `MultiEdit`) and AGY (`edit_file`, `write_file`,
 // `replace_file_content`, `multi_replace_file_content`) JSON payloads, including
@@ -663,8 +665,10 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 	}
 	fp := jsonStringField(obj, "file_path", "filePath", "path", "targetFile", "target_file")
 	added, removed := 0, 0
+	hasStructuredEdit := false
 
 	if edits, ok := obj["edits"].([]any); ok && len(edits) > 0 {
+		hasStructuredEdit = true
 		for _, item := range edits {
 			if m, ok := item.(map[string]any); ok {
 				oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "target")
@@ -675,6 +679,7 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 			}
 		}
 	} else if chunks, ok := obj["ReplacementChunks"].([]any); ok && len(chunks) > 0 {
+		hasStructuredEdit = true
 		for _, item := range chunks {
 			if m, ok := item.(map[string]any); ok {
 				oldStr, _ := jsonRawStringField(m, "TargetContent", "targetContent", "target")
@@ -688,28 +693,333 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "Target", "TargetContent", "targetContent")
 		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "Replacement", "ReplacementContent", "replacementContent")
 		if hasOld || hasNew {
+			hasStructuredEdit = true
 			added, removed = diffBlockLines(oldStr, newStr)
 		} else if content, hasContent := jsonRawStringField(obj, "content", "Content", "CodeContent", "codeContent"); hasContent {
+			hasStructuredEdit = true
 			added = countTextLines(content)
 		}
 	}
 
-	isDiff := strings.Contains(trailing, "\n+") || strings.Contains(trailing, "\n-")
-	if added == 0 && removed == 0 && trailing != "" && isDiff {
-		tFiles, ta, tr := parseUnifiedDiffEditStats(trailing)
-		if ta > 0 || tr > 0 {
-			if len(tFiles) > 0 && fp == "" {
-				return tFiles, ta, tr, true
+	trailingHasDiff := strings.Contains(trailing, "\n+") || strings.Contains(trailing, "\n-")
+	if added == 0 && removed == 0 && trailing != "" {
+		if trailingHasDiff {
+			tFiles, ta, tr := parseUnifiedDiffEditStats(trailing)
+			if ta > 0 || tr > 0 {
+				if len(tFiles) > 0 && fp == "" {
+					return tFiles, ta, tr, true
+				}
+				added, removed = ta, tr
 			}
-			added, removed = ta, tr
+		}
+		if added == 0 && removed == 0 {
+			if m := agyEditSummaryRe.FindStringSubmatch(trailing); len(m) == 3 {
+				if a, err := strconv.Atoi(m[1]); err == nil {
+					added = a
+				}
+				if r, err := strconv.Atoi(m[2]); err == nil {
+					removed = r
+				}
+			}
 		}
 	}
 
+	isDiff := hasStructuredEdit || trailingHasDiff
 	var files []fileEditStat
 	if fp != "" {
 		files = []fileEditStat{{Path: fp, Added: added, Removed: removed}}
 	}
 	return files, added, removed, isDiff
+}
+
+// buildUnifiedDiffLines produces compact unified diff lines (` `, `-`, `+`, and `@@`
+// separators) between oldStr and newStr with up to 3 lines of surrounding context.
+func buildUnifiedDiffLines(oldStr, newStr string) []string {
+	a := splitDiffLines(oldStr)
+	b := splitDiffLines(newStr)
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	if len(a) == 0 {
+		out := make([]string, 0, len(b))
+		for _, line := range b {
+			out = append(out, "+"+line)
+		}
+		return out
+	}
+	if len(b) == 0 {
+		out := make([]string, 0, len(a))
+		for _, line := range a {
+			out = append(out, "-"+line)
+		}
+		return out
+	}
+
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(a)-prefix && suffix < len(b)-prefix && a[len(a)-1-suffix] == b[len(b)-1-suffix] {
+		suffix++
+	}
+	if prefix+suffix == len(a) && prefix+suffix == len(b) {
+		return nil
+	}
+
+	type diffOp struct {
+		kind byte // ' ', '-', '+'
+		line string
+	}
+	midA := a[prefix : len(a)-suffix]
+	midB := b[prefix : len(b)-suffix]
+
+	ops := make([]diffOp, 0, len(a)+len(b))
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffOp{kind: ' ', line: a[i]})
+	}
+
+	if len(midA) == 0 {
+		for _, line := range midB {
+			ops = append(ops, diffOp{kind: '+', line: line})
+		}
+	} else if len(midB) == 0 {
+		for _, line := range midA {
+			ops = append(ops, diffOp{kind: '-', line: line})
+		}
+	} else if len(midA)*len(midB) <= 40_000 {
+		m, n := len(midA), len(midB)
+		dp := make([][]int, m+1)
+		for i := range dp {
+			dp[i] = make([]int, n+1)
+		}
+		for i := m - 1; i >= 0; i-- {
+			for j := n - 1; j >= 0; j-- {
+				if midA[i] == midB[j] {
+					dp[i][j] = dp[i+1][j+1] + 1
+				} else if dp[i+1][j] >= dp[i][j+1] {
+					dp[i][j] = dp[i+1][j]
+				} else {
+					dp[i][j] = dp[i][j+1]
+				}
+			}
+		}
+		i, j := 0, 0
+		for i < m && j < n {
+			if midA[i] == midB[j] {
+				ops = append(ops, diffOp{kind: ' ', line: midA[i]})
+				i++
+				j++
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				ops = append(ops, diffOp{kind: '-', line: midA[i]})
+				i++
+			} else {
+				ops = append(ops, diffOp{kind: '+', line: midB[j]})
+				j++
+			}
+		}
+		for i < m {
+			ops = append(ops, diffOp{kind: '-', line: midA[i]})
+			i++
+		}
+		for j < n {
+			ops = append(ops, diffOp{kind: '+', line: midB[j]})
+			j++
+		}
+	} else {
+		for _, line := range midA {
+			ops = append(ops, diffOp{kind: '-', line: line})
+		}
+		for _, line := range midB {
+			ops = append(ops, diffOp{kind: '+', line: line})
+		}
+	}
+
+	for i := len(a) - suffix; i < len(a); i++ {
+		ops = append(ops, diffOp{kind: ' ', line: a[i]})
+	}
+
+	// Keep up to 3 context lines around changes and insert `@@` between distant hunks.
+	const ctxLines = 3
+	keep := make([]bool, len(ops))
+	for i, op := range ops {
+		if op.kind == ' ' {
+			continue
+		}
+		lo := max(0, i-ctxLines)
+		hi := min(len(ops)-1, i+ctxLines)
+		for k := lo; k <= hi; k++ {
+			keep[k] = true
+		}
+	}
+	out := make([]string, 0, len(ops))
+	inHunk := false
+	for i, op := range ops {
+		if !keep[i] {
+			if inHunk {
+				inHunk = false
+			}
+			continue
+		}
+		if !inHunk && len(out) > 0 {
+			out = append(out, "@@")
+		}
+		inHunk = true
+		out = append(out, string(op.kind)+op.line)
+	}
+	return out
+}
+
+func jsonIntField(obj map[string]any, keys ...string) int {
+	if len(obj) == 0 {
+		return 0
+	}
+	for _, k := range keys {
+		if v, ok := obj[k]; ok {
+			if f, ok := v.(float64); ok && f > 0 {
+				return int(f)
+			}
+		}
+	}
+	return 0
+}
+
+// formatJSONEditAsDiff converts structured JSON edit/write tool payloads (AGY edit_file /
+// write_file / replace_file_content / multi_replace_file_content, Claude Edit / Write /
+// MultiEdit) into clean unified diff text suitable for syntax-highlighted inspection.
+func formatJSONEditAsDiff(raw string) (string, bool) {
+	const maxDiffLines = 400
+	obj, trailing := splitLeadingJSONObject(raw)
+	if obj == nil {
+		return "", false
+	}
+	fp := jsonStringField(obj, "file_path", "filePath", "path", "targetFile", "target_file")
+	var lines []string
+
+	appendHunk := func(header string, hunk []string) {
+		if len(hunk) == 0 {
+			return
+		}
+		if header != "" {
+			lines = append(lines, header)
+		}
+		lines = append(lines, hunk...)
+	}
+
+	if edits, ok := obj["edits"].([]any); ok && len(edits) > 0 {
+		for idx, item := range edits {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "target")
+			newStr, _ := jsonRawStringField(m, "new_string", "newString", "replacement")
+			hdr := ""
+			if len(edits) > 1 {
+				hdr = fmt.Sprintf("@@ #%d @@", idx+1)
+			}
+			appendHunk(hdr, buildUnifiedDiffLines(oldStr, newStr))
+		}
+	} else if chunks, ok := obj["ReplacementChunks"].([]any); ok && len(chunks) > 0 {
+		for idx, item := range chunks {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			oldStr, _ := jsonRawStringField(m, "TargetContent", "targetContent", "target")
+			newStr, _ := jsonRawStringField(m, "ReplacementContent", "replacementContent", "replacement")
+			start := jsonIntField(m, "StartLine", "start_line", "startLine")
+			end := jsonIntField(m, "EndLine", "end_line", "endLine")
+			hdr := ""
+			if start > 0 && end >= start {
+				hdr = fmt.Sprintf("@@ L%d-%d @@", start, end)
+			} else if len(chunks) > 1 {
+				hdr = fmt.Sprintf("@@ #%d @@", idx+1)
+			}
+			appendHunk(hdr, buildUnifiedDiffLines(oldStr, newStr))
+		}
+	} else {
+		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "Target", "TargetContent", "targetContent")
+		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "Replacement", "ReplacementContent", "replacementContent")
+		if hasOld || hasNew {
+			start := jsonIntField(obj, "StartLine", "start_line", "startLine")
+			end := jsonIntField(obj, "EndLine", "end_line", "endLine")
+			hdr := ""
+			if start > 0 && end >= start {
+				hdr = fmt.Sprintf("@@ L%d-%d @@", start, end)
+			}
+			appendHunk(hdr, buildUnifiedDiffLines(oldStr, newStr))
+		} else if content, hasContent := jsonRawStringField(obj, "content", "Content", "CodeContent", "codeContent"); hasContent {
+			if fp != "" {
+				lines = append(lines, "+++ b/"+shortBasePath(fp))
+			}
+			for _, l := range splitDiffLines(content) {
+				lines = append(lines, "+"+l)
+			}
+		}
+	}
+
+	if len(lines) == 0 {
+		trimmedTrail := strings.TrimSpace(trailing)
+		if trimmedTrail != "" && (strings.Contains(trailing, "\n+") || strings.Contains(trailing, "\n-")) {
+			return trimmedTrail, true
+		}
+		return "", false
+	}
+
+	if len(lines) > maxDiffLines {
+		extra := len(lines) - maxDiffLines
+		lines = append(lines[:maxDiffLines], fmt.Sprintf("... (+%d more lines)", extra))
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+// formatEditEntriesAsDiff merges one or more edit entries (such as consecutive edits merged
+// into a `×N` step) into a unified diff suitable for the expanded inspector.
+func formatEditEntriesAsDiff(entries []domain.Entry) (string, bool) {
+	if len(entries) == 0 {
+		return "", false
+	}
+	var sections []string
+	for idx, entry := range entries {
+		fixed := strings.Trim(platform.RepairMojibake(entry.Text), "\r\n")
+		if strings.TrimSpace(fixed) == "" {
+			continue
+		}
+		var sec string
+		if strings.HasPrefix(strings.TrimSpace(fixed), "{") {
+			d, ok := formatJSONEditAsDiff(fixed)
+			if !ok {
+				continue
+			}
+			sec = d
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(entry.Status)), "failed") {
+				if _, trailing := splitLeadingJSONObject(fixed); strings.TrimSpace(trailing) != "" {
+					sec += "\n" + strings.TrimSpace(trailing)
+				}
+			}
+		} else if strings.Contains(fixed, "\n+") || strings.Contains(fixed, "\n-") || strings.HasPrefix(fixed, "+++ ") || strings.HasPrefix(fixed, "--- ") || strings.HasPrefix(fixed, "diff --git ") {
+			sec = fixed
+		} else {
+			continue
+		}
+		if len(entries) > 1 {
+			_, a, r, _ := extractJSONEditStats(fixed)
+			if a == 0 && r == 0 && !strings.HasPrefix(strings.TrimSpace(fixed), "{") {
+				_, a, r = parseUnifiedDiffEditStats(fixed)
+			}
+			hdr := fmt.Sprintf("@@ #%d @@", idx+1)
+			if a > 0 || r > 0 {
+				hdr = fmt.Sprintf("@@ #%d (+%d -%d) @@", idx+1, a, r)
+			}
+			sec = hdr + "\n" + sec
+		}
+		sections = append(sections, sec)
+	}
+	if len(sections) == 0 {
+		return "", false
+	}
+	return strings.Join(sections, "\n\n"), true
 }
 
 func (s *desktop) cachedEditStatsFor(e domain.Entry, isFileChanges bool) cachedEditStats {

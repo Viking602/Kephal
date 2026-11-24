@@ -190,13 +190,23 @@ func (u agyUsage) toMetrics() *domain.UsageMetrics {
 // across all earlier turns. Summing distinct step_index usages per turn prevents
 // double-counting prior turns and preserves multi-step totals even if interrupted.
 func (Codec) NewDecoder() streamjson.Decoder {
-	return &streamDecoder{stepUsages: make(map[int]domain.UsageMetrics), latestStepIdx: -1}
+	return &streamDecoder{
+		stepUsages:         make(map[int]domain.UsageMetrics),
+		latestStepIdx:      -1,
+		latestAgentStep:    -1,
+		checkedActiveThink: make(map[int]bool),
+		tx:                 newAGYTranscriptSync(),
+	}
 }
 
 type streamDecoder struct {
-	stepUsages    map[int]domain.UsageMetrics
-	latestStepIdx int
-	contextWindow int64
+	convID             string
+	stepUsages         map[int]domain.UsageMetrics
+	latestStepIdx      int
+	latestAgentStep    int
+	contextWindow      int64
+	checkedActiveThink map[int]bool
+	tx                 *agyTranscriptSync
 }
 
 func (d *streamDecoder) sumStepUsages() *domain.UsageMetrics {
@@ -232,7 +242,13 @@ func (d *streamDecoder) sumStepUsages() *domain.UsageMetrics {
 }
 
 func (Codec) Decode(raw json.RawMessage) (streamjson.Event, error) {
-	return (&streamDecoder{stepUsages: make(map[int]domain.UsageMetrics), latestStepIdx: -1}).Decode(raw)
+	return (&streamDecoder{
+		stepUsages:         make(map[int]domain.UsageMetrics),
+		latestStepIdx:      -1,
+		latestAgentStep:    -1,
+		checkedActiveThink: make(map[int]bool),
+		tx:                 newAGYTranscriptSync(),
+	}).Decode(raw)
 }
 
 func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
@@ -288,10 +304,18 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 	toolSummary := decodeAGYText(m.Step.Tool.Summary)
 	switch strings.ToLower(strings.TrimSpace(m.Event)) {
 	case "init":
+		if m.ConversationID != "" {
+			d.convID = m.ConversationID
+			d.tx.seedExisting(m.ConversationID)
+		}
 		out.Model = m.Init.Model
 	case "step_update":
 		if m.Step.ConversationID != "" {
 			out.SessionID = m.Step.ConversationID
+		}
+		convID := firstNonEmpty(m.Step.ConversationID, m.ConversationID, d.convID)
+		if convID != "" {
+			d.convID = convID
 		}
 		if m.Step.Usage != nil {
 			if u := m.Step.Usage.toMetrics(); u != nil {
@@ -311,10 +335,26 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 		case "user_input":
 			// Already recorded as the user's input bubble.
 		case "agent_response":
+			if m.Step.Index > d.latestAgentStep {
+				d.latestAgentStep = m.Step.Index
+			}
 			if td := firstNonEmpty(m.Step.ThinkingDelta, m.Step.ThoughtDelta); td != "" {
+				d.tx.markThinkingEmitted(m.Step.Index)
 				out.Updates = append(out.Updates, agent.Update{ID: id + "-think", Kind: "reasoning", Title: "Thinking", Text: td, Status: status, Append: true})
 			} else if tf := firstNonEmpty(m.Step.Thinking, m.Step.Thought); tf != "" {
+				d.tx.markThinkingEmitted(m.Step.Index)
 				out.Updates = append(out.Updates, agent.Update{ID: id + "-think", Kind: "reasoning", Title: "Thinking", Text: tf, Status: status})
+			} else if convID != "" && (status != "inProgress" || !d.checkedActiveThink[m.Step.Index]) {
+				// AGY CLI's stream-json stdout omits thinking text on agent_response frames
+				// even when thinking_tokens > 0, while synchronously flushing the full thinking
+				// text to transcript_full.jsonl for the same step_index.
+				if status == "inProgress" {
+					d.checkedActiveThink[m.Step.Index] = true
+				}
+				d.tx.sync(convID)
+				if th := d.tx.takeThinking(m.Step.Index); th != "" {
+					out.Updates = append(out.Updates, agent.Update{ID: id + "-think", Kind: "reasoning", Title: "Thinking", Text: th, Status: "completed"})
+				}
 			}
 			if m.Step.Text != "" {
 				out.Updates = append(out.Updates, agent.Update{ID: id, Kind: "assistant", Title: "AGY", Text: m.Step.Text, Status: status, Append: true})
@@ -325,6 +365,7 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 				out.Updates = append(out.Updates, agent.Update{ID: id, Kind: "assistant", Title: "AGY", Status: status, Append: true})
 			}
 		case "thinking", "thought", "reasoning", "planner_thought":
+			d.tx.markThinkingEmitted(m.Step.Index)
 			if delta := firstNonEmpty(m.Step.Text, m.Step.ThinkingDelta, m.Step.ThoughtDelta); delta != "" {
 				out.Updates = []agent.Update{{ID: id, Kind: "reasoning", Title: "Thinking", Text: delta, Status: status, Append: true}}
 			} else if full := firstNonEmpty(m.Step.FullText, stepContent, m.Step.Thinking, m.Step.Thought); full != "" {
@@ -333,14 +374,38 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 				out.Updates = []agent.Update{{ID: id, Kind: "reasoning", Title: "Thinking", Status: status, Append: true}}
 			}
 		case "tool", "tool_info", "command", "shell":
+			title := firstNonEmpty(m.Step.Name, m.Step.Tool.Name, m.Step.Type)
+			rawParams := m.Step.Tool.Parameters
+			plannerStep := -1
+			if convID != "" {
+				d.tx.sync(convID)
+				rawParams, plannerStep = d.tx.enrichToolParams(m.Step.Index, title, rawParams)
+				if plannerStep >= 0 {
+					if th := d.tx.takeThinking(plannerStep); th != "" {
+						out.Updates = append(out.Updates, agent.Update{
+							ID:     "step-" + strconv.Itoa(plannerStep) + "-think",
+							Kind:   "reasoning",
+							Title:  "Thinking",
+							Text:   th,
+							Status: "completed",
+						})
+					}
+				}
+			}
 			var parts []string
-			if params := cleanRawJSON(m.Step.Tool.Parameters); params != "" {
+			if params := cleanRawJSON(rawParams); params != "" {
 				parts = append(parts, params)
 			}
 			if output := cleanRawJSON(m.Step.Tool.Output); output != "" {
 				parts = append(parts, output)
 			} else if m.Step.Tool.OutputDelta != "" {
 				parts = append(parts, m.Step.Tool.OutputDelta)
+			} else if status != "inProgress" && convID != "" {
+				if txOut := d.tx.toolOutput(m.Step.Index); txOut != "" {
+					parts = append(parts, txOut)
+				} else if toolSummary != "" && len(parts) == 0 {
+					parts = append(parts, toolSummary)
+				}
 			} else if toolSummary != "" && len(parts) == 0 {
 				parts = append(parts, toolSummary)
 			}
@@ -354,8 +419,7 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 				errorText := strings.ToLower(errRaw)
 				out.Denied = strings.Contains(errorText, "permission") || strings.Contains(errorText, "approval")
 			}
-			title := firstNonEmpty(m.Step.Name, m.Step.Tool.Name, m.Step.Type)
-			out.Updates = []agent.Update{{ID: id, Kind: "tool", Title: title, Text: strings.Join(parts, "\n"), Status: status}}
+			out.Updates = append(out.Updates, agent.Update{ID: id, Kind: "tool", Title: title, Text: strings.Join(parts, "\n"), Status: status})
 		case "plan", "task_plan", "todo", "checklist":
 			if rawPlan, ok := decodeAGYPlan(m.Step.Plan); ok {
 				out.Updates = []agent.Update{{ID: "agy-plan", Kind: "plan", Title: "Plan", Text: rawPlan, Status: status}}
@@ -444,6 +508,18 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 	case "result":
 		if m.Result.ConversationID != "" {
 			out.SessionID = m.Result.ConversationID
+		}
+		if convID := firstNonEmpty(m.Result.ConversationID, m.ConversationID, d.convID); convID != "" && d.latestAgentStep >= 0 {
+			d.tx.sync(convID)
+			if th := d.tx.takeThinking(d.latestAgentStep); th != "" {
+				out.Updates = append(out.Updates, agent.Update{
+					ID:     "step-" + strconv.Itoa(d.latestAgentStep) + "-think",
+					Kind:   "reasoning",
+					Title:  "Thinking",
+					Text:   th,
+					Status: "completed",
+				})
+			}
 		}
 		resResponse := decodeAGYText(m.Result.Response)
 		resMessage := decodeAGYText(m.Result.Message)

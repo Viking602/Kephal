@@ -885,12 +885,34 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, t domain.Thread, v *session
 	}
 	rows := s.cachedTimelineRows(t.ID, v.history)
 	validKeys := make(map[string]struct{}, 8)
+	registerExploreKeys := func(list []timelineRow) {
+		for idx := range list {
+			r := &list[idx]
+			if r.kind == timelineRowToolGroup {
+				validKeys[r.key+"/group"] = struct{}{}
+			} else if len(r.folded) > 0 && (r.kind == timelineRowWorkHeader || r.kind == timelineRowInterruptedBar) {
+				if v.expanded[r.key] {
+					for j := range r.folded {
+						if r.folded[j].kind == timelineRowToolGroup {
+							validKeys[r.folded[j].key+"/group"] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
 	for i := range rows {
 		row := &rows[i]
-		// Active-turn trace rows live inside renderLiveTraceSpine, which already animates
-		// natively via MyGo's Collapse transition.
+		// Active-turn work headers animate via renderLiveTraceSpine's Collapse transition,
+		// while ExploreGroups inside them use disclosureAnims for smooth expand/collapse.
 		if s.isRunActiveState(row.runID) && isLiveTraceBundleRow(row) {
+			registerExploreKeys(rows[i : i+1])
 			continue
+		}
+		if row.kind == timelineRowWorkHeader && !row.isLive && !row.isSegment && len(row.folded) > 0 {
+			if st := v.turnSettle[row.runID]; st != nil && st.phase == settleWaitingReveal && !v.expanded[row.key] {
+				registerExploreKeys(st.liveItems)
+			}
 		}
 		if len(row.folded) > 0 && (row.kind == timelineRowWorkHeader || row.kind == timelineRowInterruptedBar) {
 			validKeys[row.key] = struct{}{}
@@ -1653,6 +1675,30 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 	}
 }
 
+func (s *desktop) renderLiveExploreChildren(c *ui.Context, p palette, t domain.Thread, v *sessionView, grp *timelineRow) {
+	if grp == nil || grp.kind != timelineRowToolGroup {
+		return
+	}
+	gkey := grp.key + "/group"
+	if anim := v.disclosureAnims[gkey]; anim != nil {
+		s.renderDisclosureAnimRow(c, p, t, v, timelineListRow{
+			kind:       timelineListDisclosureAnim,
+			key:        "disc-anim/" + gkey,
+			animKey:    gkey,
+			model:      grp,
+			disclosure: anim,
+		})
+		return
+	}
+	if v.expanded[gkey] {
+		ui.Column(c.Key("live-grp-body-" + gkey)).FillWidth().Children(func() {
+			for k := range grp.tools {
+				s.toolGroupEntry(c, p, v, grp, k)
+			}
+		})
+	}
+}
+
 // renderLiveTraceSpine renders a contiguous live trace span (thinking blocks, tool bars,
 // expanded tool details, and waiting indicators) inside ONE persistent Column connected by a
 // whisper-soft 1.5px vertical hairline down the 20x20 icon gutter. Because sibling rows share
@@ -1677,24 +1723,34 @@ func (s *desktop) renderLiveTraceSpine(c *ui.Context, p palette, t domain.Thread
 				key:   item.key,
 				model: &item,
 			})
+			if item.kind == timelineRowToolGroup {
+				s.renderLiveExploreChildren(c, p, t, v, &item)
+			}
 			if item.kind == timelineRowWorkHeader && len(item.folded) > 0 && v.expanded[item.key] {
 				ui.Column(c.Key(item.key+"/folded-col")).FillWidth().
 					Margin(2, 0, 2, 11.25).Padding(2, 0, 4, 14).Gap(3).
 					BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, item.isLive)).
-					Transition(collapseTr).Children(func() {
+					Clip().Transition(collapseTr).Children(func() {
 					for j := range item.folded {
 						f := item.folded[j]
+						if f.kind == timelineRowToolGroup {
+							ui.Column(c.Key(f.key + "/grp-wrap")).FillWidth().Children(func() {
+								s.renderTimelineListRow(c, p, t, v, timelineListRow{
+									kind:   timelineListContent,
+									key:    f.key,
+									model:  &f,
+									folded: true,
+								})
+								s.renderLiveExploreChildren(c, p, t, v, &f)
+							})
+							continue
+						}
 						s.renderTimelineListRow(c, p, t, v, timelineListRow{
 							kind:   timelineListContent,
 							key:    f.key,
 							model:  &f,
 							folded: true,
 						})
-						if f.kind == timelineRowToolGroup && v.expanded[f.key+"/group"] {
-							for k := range f.tools {
-								s.toolGroupEntry(c, p, v, &f, k)
-							}
-						}
 					}
 				})
 			}

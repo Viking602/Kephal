@@ -1301,27 +1301,70 @@ func (s *desktop) v1StepRow(c *ui.Context, p palette, v *sessionView, row *timel
 	pt := s.classifyToolEntry(e)
 	repeatCount := len(row.tools)
 
-	// Sum durations across merged consecutive runs if StartedAt/EndedAt exist.
+	// Sum durations across merged consecutive runs if StartedAt/EndedAt exist,
+	// and aggregate +added/-removed line counts across merged consecutive edits (e.g. `编辑 foo.go ×2`).
 	now := c.Now()
 	totalDur := time.Duration(0)
-	for _, item := range row.tools {
-		d := entryDuration(item, now, item.ID == e.ID && pt.IsRunning)
-		totalDur += d
+	if repeatCount > 1 && pt.Category == toolCatEdit {
+		totalAdded, totalRemoved := 0, 0
+		var mergedFiles []fileEditStat
+		fileIdx := make(map[string]int, 2)
+		for _, item := range row.tools {
+			itemPT := s.classifyToolEntry(item)
+			totalDur += entryDuration(item, now, item.ID == e.ID && pt.IsRunning)
+			totalAdded += itemPT.Added
+			totalRemoved += itemPT.Removed
+			if itemPT.IsDiff {
+				pt.IsDiff = true
+			}
+			for _, f := range itemPT.EditFiles {
+				key := strings.ToLower(strings.TrimSpace(f.Path))
+				if idx, ok := fileIdx[key]; ok {
+					mergedFiles[idx].Added += f.Added
+					mergedFiles[idx].Removed += f.Removed
+				} else {
+					fileIdx[key] = len(mergedFiles)
+					mergedFiles = append(mergedFiles, f)
+				}
+			}
+		}
+		pt.Added = totalAdded
+		pt.Removed = totalRemoved
+		if len(mergedFiles) > 0 {
+			pt.EditFiles = mergedFiles
+		}
+	} else {
+		for _, item := range row.tools {
+			d := entryDuration(item, now, item.ID == e.ID && pt.IsRunning)
+			totalDur += d
+		}
 	}
 	if pt.IsRunning {
 		c.After(250 * time.Millisecond)
 	}
 
-	s.v1RenderStep(c, p, v, e, pt, repeatCount, totalDur, row.parallelTotal, row.parallelIndex, false)
+	s.v1RenderStepTools(c, p, v, row.tools, e, pt, repeatCount, totalDur, row.parallelTotal, row.parallelIndex, false)
 }
 
 func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, repeatCount int, dur time.Duration, parallelTotal, parallelIndex int, inGroup bool) {
+	s.v1RenderStepTools(c, p, v, []domain.Entry{e}, e, pt, repeatCount, dur, parallelTotal, parallelIndex, inGroup)
+}
+
+func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, tools []domain.Entry, e domain.Entry, pt parsedTool, repeatCount int, dur time.Duration, parallelTotal, parallelIndex int, inGroup bool) {
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	zh := s.isZH()
 	width, _ := c.Size()
 	narrow := width < 480
 
 	hasDetails := strings.TrimSpace(e.Text) != "" || pt.RawCommand != "" || e.OutputLines > 0
+	if !hasDetails {
+		for _, item := range tools {
+			if strings.TrimSpace(item.Text) != "" || item.OutputLines > 0 {
+				hasDetails = true
+				break
+			}
+		}
+	}
 	var imagePath string
 	var imageSrc ui.ImageSource
 	if pt.Category == toolCatRead || pt.Category == toolCatImage {
@@ -1441,7 +1484,7 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 		// Expanded inspector panel (SPEC §5.6)
 		if hasDetails {
 			panel := sec.Panel(func() {
-				s.v1ExpandedInspector(c, p, acc.Root, e, pt, totalLines)
+				s.v1ExpandedInspector(c, p, acc.Root, tools, e, pt, totalLines)
 			})
 			if panel != (ui.Element{}) {
 				panel.Opacity(prog)
@@ -1461,7 +1504,7 @@ type inspectorViewState struct {
 // - Search results grouped by file with hit counts
 // - MCP structured key-value view with sensitive token/email redaction + Raw JSON toggle
 // - Diff file chips header for multi-file edits
-func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element, e domain.Entry, pt parsedTool, totalLines int) {
+func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element, tools []domain.Entry, e domain.Entry, pt parsedTool, totalLines int) {
 	zh := s.isZH()
 	st := ui.Local(owner, "insp-st:"+e.ID, func() inspectorViewState {
 		return inspectorViewState{}
@@ -1469,6 +1512,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 	rawOutText := strings.Trim(e.Text, "\r\n")
 	hasCmd := strings.TrimSpace(pt.RawCommand) != ""
 	hasOut := strings.TrimSpace(rawOutText) != ""
+	formattedEditDiff := false
 
 	outText := rawOutText
 	if hasOut {
@@ -1478,6 +1522,17 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			cache.fixed = platform.RepairMojibake(rawOutText)
 		}
 		outText = cache.fixed
+	}
+	if pt.Category == toolCatEdit && !st.filterErrOnly {
+		if diffOut, ok := formatEditEntriesAsDiff(tools); ok && strings.TrimSpace(diffOut) != "" {
+			outText = diffOut
+			hasOut = true
+			pt.IsDiff = true
+			formattedEditDiff = true
+		} else if obj, trailing := splitLeadingJSONObject(outText); obj != nil && strings.TrimSpace(trailing) != "" {
+			outText = strings.TrimSpace(trailing)
+			hasOut = true
+		}
 	}
 
 	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 4, 17).Gap(6).
@@ -1613,7 +1668,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 		}
 
 		// Long-output Head + Folded Middle + Tail view (borderless hairline divider)
-		if hasOut && !st.filterErrOnly && e.OutputHead != "" && e.OutputTail != "" && e.OutputLines > 400 && !st.showAllFolded {
+		if hasOut && !formattedEditDiff && !st.filterErrOnly && e.OutputHead != "" && e.OutputTail != "" && e.OutputLines > 400 && !st.showAllFolded {
 			omitted := max(1, e.OutputLines-400)
 			foldLbl := fmt.Sprintf("中间 %d 行已折叠 · 只保留头 200 行和尾 200 行 (共 %.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
 			if !zh {

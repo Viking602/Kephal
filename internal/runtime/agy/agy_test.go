@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -395,5 +396,154 @@ func TestAGYOrchestratorCatalogConsolidationAndLaunchArgs(t *testing.T) {
 	}
 	if parsed.Orchestrator.Planner != "claude-opus-5-5-high" || parsed.Orchestrator.Executor != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("unexpected orchestrator settings payload: %+v", parsed.Orchestrator)
+	}
+}
+
+func TestAGYTranscriptRecoversThinkingEditArgsAndOutput(t *testing.T) {
+	root := t.TempDir()
+	prevRootFn := agyTranscriptRootFn
+	agyTranscriptRootFn = func() string { return root }
+	t.Cleanup(func() { agyTranscriptRootFn = prevRootFn })
+
+	const convID = "conv-live-tx-1"
+	logsDir := filepath.Join(root, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	txPath := filepath.Join(logsDir, "transcript_full.jsonl")
+	appendLine := func(line string) {
+		t.Helper()
+		f, err := os.OpenFile(txPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		if _, err := f.WriteString(line + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	codec := Codec{}
+	dec := codec.NewDecoder()
+
+	// 1. Init event on fresh conversation.
+	if _, err := dec.Decode(json.RawMessage(`{"event":"init","conversation_id":"` + convID + `","init":{"model":"gemini-4-neon-high"}}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. AGY flushes PLANNER_RESPONSE (step 1) with thinking + parallel edit_file & write_file args.
+	appendLine(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Need to widen sidebar project pills and add a helper file.","tool_calls":[{"name":"edit_file","args":{"Path":"C:/repo/internal/ui/nebula_sidebar.go","Target":"oldLine := 1\nkeep := 2","Replacement":"newLineA := 1\nnewLineB := 2\nkeep := 2"}},{"name":"write_file","args":{"Path":"C:/repo/internal/ui/helper.go","Content":"package ui\n\nfunc helper() {}\n","Overwrite":true}}]}`)
+
+	// stdout emits agent_response DONE with thinking_tokens > 0 and NO thinking text field.
+	evThink, err := dec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"","usage":{"input_tokens":1200,"output_tokens":45,"thinking_tokens":91,"total_tokens":1245}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evThink.Updates) < 2 || evThink.Updates[0].Kind != "reasoning" || !strings.Contains(evThink.Updates[0].Text, "widen sidebar project pills") {
+		t.Fatalf("expected thinking recovered from transcript_full.jsonl, got %+v", evThink.Updates)
+	}
+
+	// 3. stdout emits ACTIVE edit_file (step 2) with Target/Replacement stripped (Path only).
+	evEditActive, err := dec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"C:/repo/internal/ui/nebula_sidebar.go"},"output":null}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evEditActive.Updates) != 1 || evEditActive.Updates[0].Kind != "tool" {
+		t.Fatalf("expected 1 tool update (without duplicate thinking), got %+v", evEditActive.Updates)
+	}
+	if !strings.Contains(evEditActive.Updates[0].Text, `"Target"`) || !strings.Contains(evEditActive.Updates[0].Text, `"Replacement"`) {
+		t.Fatalf("expected enriched Target/Replacement on ACTIVE edit_file, got %q", evEditActive.Updates[0].Text)
+	}
+
+	// 4. AGY flushes GENERIC tool result for step 2, then stdout emits DONE with output:null.
+	appendLine(`{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-24T20:00:00Z\nCompleted At: 2026-11-24T20:00:01Z\nMade 1 replacement in C:/repo/internal/ui/nebula_sidebar.go starting at line 10 (+2/-1 lines)."}`)
+	evEditDone, err := dec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":2,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"C:/repo/internal/ui/nebula_sidebar.go"},"output":null}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evEditDone.Updates) != 1 || !strings.Contains(evEditDone.Updates[0].Text, `"Replacement"`) ||
+		!strings.Contains(evEditDone.Updates[0].Text, `(+2/-1 lines)`) ||
+		strings.Contains(evEditDone.Updates[0].Text, "Created At:") {
+		t.Fatalf("expected enriched edit_file DONE payload + clean output summary, got %q", evEditDone.Updates[0].Text)
+	}
+
+	// 5. Parallel write_file (step 3) recovers Content from transcript.
+	evWriteDone, err := dec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":3,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"parameters":{"Path":"C:/repo/internal/ui/helper.go"},"output":null}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evWriteDone.Updates) != 1 || !strings.Contains(evWriteDone.Updates[0].Text, `"Content"`) || !strings.Contains(evWriteDone.Updates[0].Text, "func helper()") {
+		t.Fatalf("expected enriched Content on write_file, got %q", evWriteDone.Updates[0].Text)
+	}
+
+	// 6. Pure tool-only planner step (step 4) where stdout jumps straight to tool step 5
+	//    without emitting agent_response DONE: tool frame must emit step 4's thinking right before the tool.
+	appendLine(`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Verify layout.go spacing next.","tool_calls":[{"name":"edit_file","args":{"Path":"C:/repo/internal/ui/layout.go","Target":"gap := 4","Replacement":"gap := 6"}}]}`)
+	evToolWithThink, err := dec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"C:/repo/internal/ui/layout.go"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evToolWithThink.Updates) != 2 || evToolWithThink.Updates[0].Kind != "reasoning" ||
+		!strings.Contains(evToolWithThink.Updates[0].Text, "Verify layout.go spacing") ||
+		evToolWithThink.Updates[1].Kind != "tool" || !strings.Contains(evToolWithThink.Updates[1].Text, "gap := 6") {
+		t.Fatalf("expected planner thinking prepended before tool update, got %+v", evToolWithThink.Updates)
+	}
+
+	// 7. Resumed Turn 2: seedExisting on `init` prevents re-emitting Turn 1's thinking.
+	decTurn2 := codec.NewDecoder()
+	if _, err := decTurn2.Decode(json.RawMessage(`{"event":"init","conversation_id":"` + convID + `","init":{"model":"gemini-4-neon-high"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(`{"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Turn 2 fresh reasoning."}`)
+	evOldReplay, err := decTurn2.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":""}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range evOldReplay.Updates {
+		if u.Kind == "reasoning" {
+			t.Fatalf("resumed turn must NOT re-emit prior turn thinking, got %+v", evOldReplay.Updates)
+		}
+	}
+	evTurn2Think, err := decTurn2.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":8,"state":"DONE","step_type":"agent_response","text_delta":""}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evTurn2Think.Updates) < 2 || evTurn2Think.Updates[0].Kind != "reasoning" || evTurn2Think.Updates[0].Text != "Turn 2 fresh reasoning." {
+		t.Fatalf("expected Turn 2 thinking emitted cleanly, got %+v", evTurn2Think.Updates)
+	}
+}
+
+func TestAGYCompactTranscriptDoubleEncodedArgsFallback(t *testing.T) {
+	root := t.TempDir()
+	prevRootFn := agyTranscriptRootFn
+	agyTranscriptRootFn = func() string { return root }
+	t.Cleanup(func() { agyTranscriptRootFn = prevRootFn })
+
+	const convID = "conv-compact-tx"
+	logsDir := filepath.Join(root, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	compactPath := filepath.Join(logsDir, "transcript.jsonl")
+	// Compact transcript.jsonl sometimes double-encodes string values like `"\"a\""`.
+	line := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Compact thought","tool_calls":[{"name":"edit_file","args":{"Path":"\"C:/repo/a.go\"","Target":"\"alpha\"","Replacement":"\"beta\\ngamma\""}}]}` + "\n"
+	if err := os.WriteFile(compactPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dec := (Codec{}).NewDecoder()
+	ev, err := dec.Decode(json.RawMessage(`{"event":"step_update","step_update":{"conversation_id":"` + convID + `","step_index":2,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"C:/repo/a.go"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ev.Updates) != 2 || ev.Updates[0].Kind != "reasoning" || ev.Updates[1].Kind != "tool" {
+		t.Fatalf("expected reasoning + enriched tool from compact transcript, got %+v", ev.Updates)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(ev.Updates[1].Text), &obj); err != nil {
+		t.Fatalf("expected valid JSON tool text, got %q err=%v", ev.Updates[1].Text, err)
+	}
+	if obj["Target"] != "alpha" || obj["Replacement"] != "beta\ngamma" {
+		t.Fatalf("expected double-encoded compact strings normalized cleanly, got %+v", obj)
 	}
 }
