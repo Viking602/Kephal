@@ -174,11 +174,11 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	if !tt.HasText("Checking current workspace") {
 		t.Fatalf("settled reasoning text must stay visible inline above tool bar, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("正在查 git") || !tt.HasText("status --short") || !tt.HasText("2 步") {
-		t.Fatalf("expected collapsed live bar to morph cleanly to git status --short (2 步), texts=%v", tt.Texts())
+	if !tt.HasText("正在查 git") || !tt.HasText("调用了 2 个工具") {
+		t.Fatalf("expected collapsed live bar to morph cleanly to git summary (调用了 2 个工具), texts=%v", tt.Texts())
 	}
-	if tt.HasText("1 次搜索 · git 1") {
-		t.Fatalf("intermediate explore group must remain collapsed by default during live run, texts=%v", tt.Texts())
+	if tt.HasText("status --short") || tt.HasText("1 次搜索 · git 1") {
+		t.Fatalf("collapsed live tool bar must hide raw commands and keep explore details folded, texts=%v", tt.Texts())
 	}
 	stop1, okStop1 := tt.AccessByRole(ui.RoleButton, "中断")
 	if !okStop1 || stop1.Bounds.Y <= stop0.Bounds.Y {
@@ -194,19 +194,19 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	v.history[3].EndedAt = tt.Now()
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
-	if !tt.HasText("status --short") {
-		t.Fatalf("expected live bar dwell to hold status --short across 100ms inter-command gap, texts=%v", tt.Texts())
+	if !tt.HasText("正在查 git") || !tt.HasText("调用了 2 个工具") {
+		t.Fatalf("expected live bar dwell to hold across 100ms inter-command gap, texts=%v", tt.Texts())
 	}
 
-	// 3. Start git diff 100ms later -> after 320ms dwell, bar smoothly transitions in-place to git diff --stat (3 步)
+	// 3. Start git diff 100ms later -> after 320ms dwell, bar smoothly transitions in-place to 3 tools
 	//    with ZERO vertical jump across the command switch!
 	v.history = append(v.history,
 		domain.Entry{Seq: 5, ID: "tm-g2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
 	)
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
-	if !tt.HasText("diff --stat") || !tt.HasText("3 步") {
-		t.Fatalf("expected live bar to transition cleanly to git diff --stat (3 步), texts=%v", tt.Texts())
+	if !tt.HasText("正在查 git") || !tt.HasText("调用了 3 个工具") || tt.HasText("diff --stat") {
+		t.Fatalf("expected live bar to update cleanly to 调用了 3 个工具 without raw args, texts=%v", tt.Texts())
 	}
 	stop2, okStop2 := tt.AccessByRole(ui.RoleButton, "中断")
 	if !okStop2 {

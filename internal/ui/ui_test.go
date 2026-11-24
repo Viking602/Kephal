@@ -2262,10 +2262,10 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 		t.Fatal("settled turn intermediate tools should be folded inside the work receipt by default")
 	}
 
-	// 2. Live turn stays collapsed by default into ONE unified live bar ('思考中' + '3 步' + '中断', no thinking timer).
+	// 2. Live turn stays collapsed by default into compact tool count ('调用了 3 个工具') + calm '思考中' + '中断'.
 	liveStop, okStop := tt.AccessByRole(ui.RoleButton, "中断")
-	if !okStop || !tt.HasText("思考中") || !tt.HasText("3 步") {
-		t.Fatalf("expected collapsed live work bar ('思考中' + '3 步' + '中断') (stop=%v), texts=%v", okStop, tt.Texts())
+	if !okStop || !tt.HasText("思考中") || !tt.HasText("调用了 3 个工具") {
+		t.Fatalf("expected collapsed live work bar ('思考中' + '调用了 3 个工具' + '中断') (stop=%v), texts=%v", okStop, tt.Texts())
 	}
 	if tt.HasText("2 个文件") {
 		t.Fatal("live turn tools should remain collapsed by default until user clicks to expand")
@@ -2277,9 +2277,9 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 		t.Fatal("live turn must not duplicate the timer in a separate working header")
 	}
 
-	// 3. Clicking the completed tool bar ('3 步') expands the folded tools cleanly above the bottom '思考中' indicator.
-	if err := tt.Click("3 步"); err != nil {
-		t.Fatalf("click tool bar ('3 步') to expand: %v", err)
+	// 3. Clicking the completed tool bar ('调用了 3 个工具') expands the folded tools cleanly above the bottom '思考中' indicator.
+	if err := tt.Click("调用了 3 个工具"); err != nil {
+		t.Fatalf("click tool bar ('调用了 3 个工具') to expand: %v", err)
 	}
 	tt.Frame()
 	liveTools, okTools := tt.Find("2 个文件")

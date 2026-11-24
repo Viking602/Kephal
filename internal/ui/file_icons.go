@@ -551,10 +551,17 @@ func (sp *streamPacer) step(now time.Time, src string, active, reduceMotion bool
 	if sp.shown > len(src) {
 		sp.shown = len(src)
 	}
-	if sp.shown >= len(src) {
+	limit := len(src)
+	if active {
+		limit = safeMarkdownStreamEnd(src, true)
+		if limit < sp.shown {
+			limit = sp.shown
+		}
+	}
+	if sp.shown >= limit {
 		sp.lastAt = now
 		sp.carry = 0
-		return src, false
+		return src[:sp.shown], false
 	}
 
 	dt := now.Sub(sp.lastAt)
@@ -563,7 +570,7 @@ func (sp *streamPacer) step(now time.Time, src string, active, reduceMotion bool
 	}
 	sp.lastAt = now
 
-	backlog := len(src) - sp.shown
+	backlog := limit - sp.shown
 	// Anti-burst liquid velocity curve (bytes/sec):
 	// - Brisk base (210 B/s ≈ 70 CJK chars/s) keeps trickle responsive.
 	// - Soft ceiling (720 B/s ≈ 12 B/frame) during fast output so every 16ms frame
@@ -583,14 +590,14 @@ func (sp *streamPacer) step(now time.Time, src string, active, reduceMotion bool
 		return src[:sp.shown], true
 	}
 
-	next := min(sp.shown+adv, len(src))
-	next = snapStreamBoundary(src, next, len(src))
-	sp.carry -= float64(next - sp.shown)
-	if sp.carry < -12 {
-		sp.carry = -12
+	next := min(sp.shown+adv, limit)
+	next, visCost := snapMarkdownStreamBoundary(src, sp.shown, next, limit)
+	sp.carry -= float64(visCost)
+	if sp.carry < -24 {
+		sp.carry = -24
 	}
 	sp.shown = next
-	return src[:sp.shown], sp.shown < len(src)
+	return src[:sp.shown], sp.shown < limit
 }
 
 // snapStreamBoundary advances i to a clean UTF-8 rune boundary, snapping short Latin
@@ -766,35 +773,33 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	now := c.Now()
 	displaySrc := src
 	pacing := false
-	if p.Smoothing == lmarkdown.Silky {
+	usePacer := p.Smoothing == lmarkdown.Silky || p.Animated || (*st).pacer.liveSeen
+	if usePacer {
 		displaySrc, pacing = (*st).pacer.step(now, src, p.Animated, reduceMotion)
 		if pacing {
 			c.AnimationFrame()
 		}
 	}
-	// Each paced 16ms slice enters mmd.Stream immediately and blooms smoothly across a
-	// lush 680ms ink fade (matching FlowDown / Lakr233's liquid multi-line fade trail).
-	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 120 * time.Millisecond, Fade: 360 * time.Millisecond}
+	// streamPacer already paces and snaps to syntax-safe Markdown boundaries (complete
+	// links, table rows, emphasis delimiters, code fences). Give mmd.Stream a 1µs CatchUp
+	// so high-refresh displays (120/144/240Hz) never split an atomic link or table row back
+	// apart mid-frame while still stamping a fresh revealMark for the smooth ink bloom.
+	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 1 * time.Microsecond, Fade: 360 * time.Millisecond}
 	switch p.Smoothing {
 	case lmarkdown.Realtime:
-		reveal.CatchUp = 40 * time.Millisecond
+		reveal.Fade = 200 * time.Millisecond
 	case lmarkdown.Silky:
-		reveal.Unit = mmd.ByCharacter
-		reveal.CatchUp = 16 * time.Millisecond
 		reveal.Fade = 680 * time.Millisecond
 	}
 	if reduceMotion {
 		(*st).fadeUntil = time.Time{}
-	} else if pacing || (p.Animated && len(displaySrc) > (*st).lastLen) {
+	} else if pacing || (len(displaySrc) > (*st).lastLen && (p.Animated || (*st).pacer.liveSeen)) {
 		(*st).fadeUntil = now.Add(reveal.Fade)
 	}
 	(*st).lastLen = len(displaySrc)
 	fading := !reduceMotion && !(*st).fadeUntil.IsZero() && now.Before((*st).fadeUntil)
 	if fading {
 		c.AnimationFrame()
-	}
-	if p.Granularity == lmarkdown.ByWord && p.Smoothing != lmarkdown.Silky {
-		reveal.Unit = mmd.ByWord
 	}
 	o.Reveal = &reveal
 	o.LinkIcon = fileLinkInlineIcon

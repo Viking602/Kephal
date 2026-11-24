@@ -289,8 +289,11 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 				testingCount++
 			}
 		}
-		if testingCount != 1 || !tt.HasText("6 步") || !tt.HasText("中断") {
-			t.Fatalf("expected single collapsed live bar ('正在测试' + '6 步' + '中断', count=%d), texts=%v", testingCount, tt.Texts())
+		if testingCount != 1 || !tt.HasText("调用了 6 个工具") || !tt.HasText("编辑了 1 次") || !tt.HasText("中断") {
+			t.Fatalf("expected single collapsed live bar ('正在测试' + '调用了 6 个工具' + '编辑了 1 次' + '中断', count=%d), texts=%v", testingCount, tt.Texts())
+		}
+		if tt.HasText("go test -race") || tt.HasText("internal/order/order_service.go") {
+			t.Fatalf("collapsed live tool bar must not display raw tool commands or file paths, texts=%v", tt.Texts())
 		}
 		if tt.HasText("2 个文件 · 1 次搜索") || tt.HasText("--- PASS: TestOrderCancelConcurrent (0.31s)") {
 			t.Fatalf("live turn steps must stay collapsed by default until user clicks to expand, texts=%v", tt.Texts())
@@ -1076,7 +1079,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	s.timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
-	if !tt.HasText("正在搜索") || !tt.HasText("1 步") {
+	if !tt.HasText("正在搜索") || !tt.HasText("调用了 1 个工具") {
 		t.Fatalf("expected Tool[1] live bar below settled Thinking[1], texts=%v", tt.Texts())
 	}
 	stopTool1, okStop1 := tt.AccessByRole(ui.RoleButton, "中断")
@@ -1090,7 +1093,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	s.timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
-	if tt.HasText("调用了 1 个工具") {
+	if !tt.HasText("正在搜索") || !tt.HasText("中断") {
 		t.Fatalf("tail tool bar must hold 320ms grace across 100ms inter-command gap without strobing, texts=%v", tt.Texts())
 	}
 
@@ -1101,8 +1104,11 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	s.timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
-	if !tt.HasText("正在查 git") || !tt.HasText("2 步") {
-		t.Fatalf("expected Tool[2] to morph cleanly on same bar (2 步), texts=%v", tt.Texts())
+	if !tt.HasText("正在查 git") || !tt.HasText("调用了 2 个工具") {
+		t.Fatalf("expected Tool[2] to morph cleanly on same bar (调用了 2 个工具), texts=%v", tt.Texts())
+	}
+	if tt.HasText("diff --stat") {
+		t.Fatalf("collapsed live tool bar must not display raw git args, texts=%v", tt.Texts())
 	}
 	stopTool2, okStop2 := tt.AccessByRole(ui.RoleButton, "中断")
 	if !okStop2 {
@@ -2000,4 +2006,173 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 
 	t.Run("settled", func(t *testing.T) { runCase(t, false) })
 	t.Run("live-spine", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestInitialDispatchDoesNotShowQueuedAndTurnHeaderLayout(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+	runID := "cold-start-dispatch"
+
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Dispatching,
+		CreatedAt: now.Add(-2 * time.Second),
+		StartedAt: now.Add(-2 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "cs/in", RunID: runID, Kind: "input", Title: "User", Text: "首次启动检查状态"},
+	}
+
+	// 1. deriveNowLineInfo must treat initial Dispatching (and lone Queued) as Thinking,
+	//    never "排队中", while still returning nowKindQueued when queued behind an active run.
+	th, _ := s.current()
+	if info := s.deriveNowLineInfo(th, s.snapshot.Runs[0], v.history, now); info.kind != nowKindThink {
+		t.Fatalf("initial Dispatching run must derive nowKindThink, got %q", info.kind)
+	}
+	loneQueued := domain.Run{ID: "lone-q", ThreadID: thID, Kind: "agent", State: domain.Queued, CreatedAt: now}
+	s.snapshot.Runs = []domain.Run{loneQueued}
+	if info := s.deriveNowLineInfo(th, loneQueued, nil, now); info.kind != nowKindThink {
+		t.Fatalf("lone Queued run with no other active run must derive nowKindThink, got %q", info.kind)
+	}
+	s.snapshot.Runs = []domain.Run{
+		loneQueued,
+		{ID: runID, ThreadID: thID, Kind: "agent", State: domain.Running, StartedAt: now.Add(-2 * time.Second)},
+	}
+	if info := s.deriveNowLineInfo(th, loneQueued, nil, now); info.kind != nowKindQueued {
+		t.Fatalf("Queued run waiting behind an active run must derive nowKindQueued, got %q", info.kind)
+	}
+
+	// 2. Render initial Dispatching run: must show live turn header ("已工作 2 秒") + "思考中",
+	//    and must NEVER display "排队中" or "已排队".
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Dispatching,
+		CreatedAt: now.Add(-2 * time.Second),
+		StartedAt: now.Add(-2 * time.Second),
+	}}
+	s.timelineCache.rows = nil
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if tt.HasText("排队中") || tt.HasText("已排队") {
+		t.Fatalf("initial Dispatching launch must never display 排队中/已排队, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("已工作 2 秒") || !tt.HasText("思考中") {
+		t.Fatalf("expected live turn header '已工作 2 秒' and '思考中' during initial Dispatching, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "initial-dispatch-light", tt)
+	}
+}
+
+func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+	runID := "tool-unfold-run"
+
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-12 * time.Second),
+		StartedAt: now.Add(-12 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "tu/in", RunID: runID, Kind: "input", Title: "User", Text: "检查改动并提交"},
+		{Seq: 2, ID: "tu/a1", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "我先暂存相关文件并检查编辑差异。"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+
+	// 1. A new tool call arrives AFTER assistant prose (creating a brand-new live-trace list row).
+	//    It must unfold smoothly across multiple frames instead of slamming at full height on Frame 0,
+	//    and while collapsed must show ONLY summary counts (never raw command/path arguments).
+	v.history = append(v.history,
+		domain.Entry{Seq: 3, ID: "tu/ed1", RunID: runID, Kind: "tool", Title: "File changes", Status: "completed",
+			StartedAt: tt.Now().Add(-4 * time.Second), EndedAt: tt.Now().Add(-2 * time.Second),
+			Text: "internal/ui/nebula_sidebar.go\n@@ -1 +1,2 @@\n-old\n+new\n"},
+		domain.Entry{Seq: 4, ID: "tu/git1", RunID: runID, Kind: "tool", Title: "Shell · git add internal/ui/nebula_sidebar.go internal/ui/chat.go",
+			Status: "inProgress", StartedAt: tt.Now().Add(-9 * time.Second)},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+
+	if !v.liveArrived["tu/ed1"] || !v.liveArrived["tu/git1"] {
+		t.Fatalf("expected newly arrived live tools to be marked in v.liveArrived, got %+v", v.liveArrived)
+	}
+	if !tt.FramePending() {
+		t.Fatal("newly arrived tool bar must animate smoothly across frames instead of snapping in 1 frame")
+	}
+	// On Frame 0, entrance progress starts at 0 and smoothly unfolds over 240ms.
+	midFrames := 0
+	for range 18 {
+		tt.Advance(16 * time.Millisecond)
+		if tt.FramePending() {
+			midFrames++
+		}
+	}
+	if midFrames < 8 {
+		t.Fatalf("expected smooth multi-frame tool unfold animation (~240ms), got only %d animating frames", midFrames)
+	}
+
+	if !tt.HasText("调用了 2 个工具") || !tt.HasText("编辑了 1 次") {
+		t.Fatalf("expected collapsed live tool bar summary ('调用了 2 个工具' + '编辑了 1 次'), texts=%v", tt.Texts())
+	}
+	if tt.HasText("add internal/ui/nebula_sidebar.go") || tt.HasText("nebula_sidebar.go") {
+		t.Fatalf("collapsed live tool bar must NOT display raw tool command/paths, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "tool-collapsed-summary-only-light", tt)
+	}
+
+	// 2. When the tool finishes and settles as a mid-turn segment, it still hides raw tool arguments
+	//    and shows ONLY summary counts until clicked to expand.
+	v.history[3].Status = "completed (0)"
+	v.history[3].EndedAt = tt.Now()
+	s.timelineCache.rows = nil
+	tt.Frame()
+	for range 30 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("调用了 2 个工具") || !tt.HasText("编辑了 1 次") {
+		t.Fatalf("expected settled collapsed tool segment summary ('调用了 2 个工具' + '编辑了 1 次'), texts=%v", tt.Texts())
+	}
+	if tt.HasText("add internal/ui/nebula_sidebar.go") || tt.HasText("nebula_sidebar.go") {
+		t.Fatalf("collapsed settled tool segment must NOT display raw tool command/paths, texts=%v", tt.Texts())
+	}
+
+	// Expanding on demand reveals the underlying edited file / command details cleanly.
+	if err := tt.Click("调用了 2 个工具"); err != nil {
+		t.Fatalf("click to expand collapsed tool segment: %v", err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("nebula_sidebar.go") {
+		t.Fatalf("expanding tool segment should reveal individual tool details, texts=%v", tt.Texts())
+	}
 }
