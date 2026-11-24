@@ -84,8 +84,8 @@ func TestRuntimeSettingsAndThreadPermissionModes(t *testing.T) {
 	if !strings.Contains(state.Previews["claude"].CommandLine, "--dangerously-skip-permissions") {
 		t.Fatalf("claude preview missing full-access: %+v", state.Previews["claude"])
 	}
-	if !strings.Contains(state.Previews["agy"].CommandLine, "--mode accept-edits") {
-		t.Fatalf("agy preview missing accept-edits: %+v", state.Previews["agy"])
+	if !strings.Contains(state.Previews["agy"].CommandLine, "acp") || state.Previews["agy"].RPCParams["mode"] != "accept-edits" {
+		t.Fatalf("agy preview missing ACP accept-edits: %+v", state.Previews["agy"])
 	}
 
 	// Invalid extra args must fail validation

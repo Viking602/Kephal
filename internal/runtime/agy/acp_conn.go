@@ -1,0 +1,513 @@
+package agy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"akivli/internal/platform"
+	"akivli/internal/runtime/stdio"
+)
+
+// ACP (Agent Client Protocol) transport for `agy acp`.
+//
+// AGY's print-mode `--output-format stream-json` reports only a `thinking_tokens` count and
+// never the thought text, so reasoning could not be shown. The ACP server streams
+// `agent_thought_chunk` updates with the full text, plus first-class tool calls, permission
+// requests and per-session configuration (model, thinking level, mode), so Akivili now
+// speaks ACP to AGY. This file is the JSON-RPC 2.0 connection; acp.go is the adapter.
+
+const acpProtocolVersion = 1
+
+// rpcMsg is one JSON-RPC 2.0 frame in either direction.
+type rpcMsg struct {
+	JSONRPC string          `json:"jsonrpc,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *acpError       `json:"error,omitempty"`
+}
+
+// acpError is a JSON-RPC error returned by the agent.
+type acpError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+func (e *acpError) Error() string {
+	msg := strings.TrimSpace(e.Message)
+	if d := strings.TrimSpace(string(e.Data)); d != "" && d != "null" {
+		msg += " " + d
+	}
+	return fmt.Sprintf("AGY ACP error %d: %s", e.Code, msg)
+}
+
+const (
+	rpcMethodNotFound = -32601
+	rpcInternalError  = -32603
+)
+
+func isMethodNotFound(err error) bool {
+	var ae *acpError
+	return errors.As(err, &ae) && ae.Code == rpcMethodNotFound
+}
+
+// acpSessionState mirrors the session's live configuration (from session/new, resume,
+// set_config_option responses and config_option_update / current_mode_update notices).
+type acpSessionState struct {
+	model, thought, mode string
+	modelOptions         map[string]bool
+	thoughtOptions       map[string]bool // nil when the model has no thinking-level option
+	modeOptions          map[string]bool
+	contextUsed          int64
+	contextSize          int64
+}
+
+// acpConn is one `agy acp` process speaking JSON-RPC over stdio. A single reader goroutine
+// routes responses to their callers and forwards notifications / agent requests to the
+// turn currently attached; between turns agent requests are answered conservatively.
+type acpConn struct {
+	threadKey string
+	launchSig string
+
+	proc      *stdio.Process
+	life      context.Context
+	closeLife context.CancelFunc
+	dead      chan struct{}
+	lastErr   atomic.Value // error
+
+	nextID atomic.Int64
+
+	mu      sync.Mutex
+	waiters map[string]chan rpcMsg
+	turnCh  chan rpcMsg
+	turnEnd chan struct{}
+	state   acpSessionState
+
+	// sessionID is owned by whichever turn currently holds the connection.
+	sessionID string
+
+	// Pool-owned fields guarded by acpPool.mu.
+	inUse          bool
+	evictOnRelease bool
+	lastUsed       time.Time
+	timer          *time.Timer
+	closeOnce      sync.Once
+}
+
+// openACPConn starts `agy acp` and completes the ACP initialize handshake.
+func openACPConn(ctx context.Context, threadKey, launchSig string, resolved platform.ResolvedExecutable, cwd string, args, env []string) (*acpConn, error) {
+	full := make([]string, 0, len(resolved.PrefixArgs)+len(args))
+	full = append(full, resolved.PrefixArgs...)
+	full = append(full, args...)
+	life, closeLife := context.WithCancel(context.Background())
+	proc, err := stdio.Open(life, resolved.Path, cwd, full, env)
+	if err != nil {
+		closeLife()
+		return nil, err
+	}
+	c := &acpConn{
+		threadKey: threadKey,
+		launchSig: launchSig,
+		proc:      proc,
+		life:      life,
+		closeLife: closeLife,
+		dead:      make(chan struct{}),
+		waiters:   make(map[string]chan rpcMsg),
+	}
+	go c.pump()
+	initCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	var init struct {
+		ProtocolVersion int `json:"protocolVersion"`
+	}
+	if err := c.call(initCtx, "initialize", map[string]any{
+		"protocolVersion": acpProtocolVersion,
+		"clientCapabilities": map[string]any{
+			"fs":       map[string]bool{"readTextFile": false, "writeTextFile": false},
+			"terminal": false,
+		},
+		"clientInfo": map[string]string{"name": "akivli", "title": "Akivili"},
+	}, &init); err != nil {
+		c.close()
+		return nil, fmt.Errorf("AGY ACP initialize failed: %w", err)
+	}
+	if init.ProtocolVersion != 0 && init.ProtocolVersion != acpProtocolVersion {
+		c.close()
+		return nil, fmt.Errorf("AGY ACP protocol version %d is not supported", init.ProtocolVersion)
+	}
+	return c, nil
+}
+
+func idKey(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if unq, err := strconv.Unquote(s); err == nil {
+		return unq
+	}
+	return s
+}
+
+func (c *acpConn) pump() {
+	defer func() {
+		c.mu.Lock()
+		ch := c.turnCh
+		c.turnCh, c.turnEnd = nil, nil
+		c.mu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+		close(c.dead)
+	}()
+	for pkt := range c.proc.Packets {
+		if pkt.Err != nil {
+			c.lastErr.Store(pkt.Err)
+			continue
+		}
+		acpTrace("<<", pkt.JSON)
+		var m rpcMsg
+		if err := json.Unmarshal(pkt.JSON, &m); err != nil {
+			continue
+		}
+		if m.Method == "" {
+			if len(m.ID) == 0 {
+				continue
+			}
+			key := idKey(m.ID)
+			c.mu.Lock()
+			w := c.waiters[key]
+			delete(c.waiters, key)
+			c.mu.Unlock()
+			if w != nil {
+				w <- m
+			}
+			continue
+		}
+		c.observe(m)
+		c.mu.Lock()
+		ch, end := c.turnCh, c.turnEnd
+		c.mu.Unlock()
+		if ch == nil {
+			c.answerIdle(m)
+			continue
+		}
+		select {
+		case ch <- m:
+		case <-end:
+			c.answerIdle(m)
+		case <-c.life.Done():
+			return
+		}
+	}
+}
+
+// answerIdle replies to an agent request that arrived while no turn was listening.
+func (c *acpConn) answerIdle(m rpcMsg) {
+	if len(m.ID) == 0 {
+		return
+	}
+	if m.Method == "session/request_permission" {
+		_ = c.respond(m.ID, map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
+		return
+	}
+	_ = c.respondError(m.ID, rpcMethodNotFound, "Method not supported by Akivili: "+m.Method)
+}
+
+// observe folds configuration notices into the session state before routing.
+func (c *acpConn) observe(m rpcMsg) {
+	if m.Method != "session/update" {
+		return
+	}
+	var env struct {
+		Update json.RawMessage `json:"update"`
+	}
+	if json.Unmarshal(m.Params, &env) != nil || len(env.Update) == 0 {
+		return
+	}
+	var head struct {
+		Kind string `json:"sessionUpdate"`
+	}
+	if json.Unmarshal(env.Update, &head) != nil {
+		return
+	}
+	switch head.Kind {
+	case "config_option_update":
+		var u struct {
+			ConfigOptions json.RawMessage `json:"configOptions"`
+		}
+		if json.Unmarshal(env.Update, &u) == nil {
+			c.applyConfigOptions(u.ConfigOptions)
+		}
+	case "current_mode_update":
+		var u struct {
+			CurrentModeID string `json:"currentModeId"`
+		}
+		if json.Unmarshal(env.Update, &u) == nil {
+			if id := strings.TrimSpace(u.CurrentModeID); id != "" {
+				c.mu.Lock()
+				c.state.mode = id
+				c.mu.Unlock()
+			}
+		}
+	case "usage_update":
+		var u struct {
+			Used int64 `json:"used"`
+			Size int64 `json:"size"`
+		}
+		if json.Unmarshal(env.Update, &u) == nil {
+			c.mu.Lock()
+			if u.Used > 0 {
+				c.state.contextUsed = u.Used
+			}
+			if u.Size > 0 {
+				c.state.contextSize = u.Size
+			}
+			c.mu.Unlock()
+		}
+	}
+}
+
+type acpConfigOption struct {
+	ID           string `json:"id"`
+	Category     string `json:"category"`
+	CurrentValue string `json:"currentValue"`
+	Options      []struct {
+		Value   string `json:"value"`
+		Options []struct {
+			Value string `json:"value"`
+		} `json:"options"`
+	} `json:"options"`
+}
+
+// applyConfigOptions replaces the known model / thought_level / mode selections.
+func (c *acpConn) applyConfigOptions(raw json.RawMessage) {
+	var rawOpts []json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &rawOpts) != nil || len(rawOpts) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sawThought := false
+	for _, item := range rawOpts {
+		var o acpConfigOption
+		if json.Unmarshal(item, &o) != nil {
+			continue
+		}
+		values := make(map[string]bool, len(o.Options))
+		for _, v := range o.Options {
+			if s := strings.TrimSpace(v.Value); s != "" {
+				values[s] = true
+			}
+			for _, nested := range v.Options {
+				if s := strings.TrimSpace(nested.Value); s != "" {
+					values[s] = true
+				}
+			}
+		}
+		switch firstNonEmpty(o.Category, o.ID) {
+		case "model":
+			c.state.model, c.state.modelOptions = o.CurrentValue, values
+		case "thought_level":
+			sawThought = true
+			c.state.thought, c.state.thoughtOptions = o.CurrentValue, values
+		case "mode":
+			c.state.mode, c.state.modeOptions = o.CurrentValue, values
+		}
+	}
+	if !sawThought {
+		// Orchestrator models drop the thinking-level option entirely.
+		c.state.thought, c.state.thoughtOptions = "", nil
+	}
+}
+
+// applySessionResult reads the configuration a session/new|resume|load result carries.
+func (c *acpConn) applySessionResult(raw json.RawMessage) {
+	var r struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+		Modes         struct {
+			CurrentModeID string `json:"currentModeId"`
+		} `json:"modes"`
+	}
+	if json.Unmarshal(raw, &r) != nil {
+		return
+	}
+	c.applyConfigOptions(r.ConfigOptions)
+	if id := strings.TrimSpace(r.Modes.CurrentModeID); id != "" {
+		c.mu.Lock()
+		if c.state.mode == "" {
+			c.state.mode = id
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *acpConn) snapshot() acpSessionState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state
+}
+
+// call sends a request and waits for its response, decoding the result into out.
+func (c *acpConn) call(ctx context.Context, method string, params any, out any) error {
+	raw, err := c.callRaw(ctx, method, params)
+	if err != nil {
+		return err
+	}
+	if out != nil && len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("decode %s result: %w", method, err)
+		}
+	}
+	return nil
+}
+
+func (c *acpConn) callRaw(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	id := c.nextID.Add(1)
+	key := strconv.FormatInt(id, 10)
+	ch := make(chan rpcMsg, 1)
+	c.mu.Lock()
+	c.waiters[key] = ch
+	c.mu.Unlock()
+	unregister := func() {
+		c.mu.Lock()
+		delete(c.waiters, key)
+		c.mu.Unlock()
+	}
+	if err := c.write(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+		unregister()
+		return nil, fmt.Errorf("send %s: %w", method, err)
+	}
+	select {
+	case m := <-ch:
+		if m.Error != nil {
+			return nil, m.Error
+		}
+		return m.Result, nil
+	case <-ctx.Done():
+		unregister()
+		return nil, ctx.Err()
+	case <-c.dead:
+		unregister()
+		return nil, c.exitError(method)
+	}
+}
+
+func (c *acpConn) exitError(method string) error {
+	msg := "AGY ACP server exited"
+	if method != "" {
+		msg += " during " + method
+	}
+	if err, ok := c.lastErr.Load().(error); ok && err != nil {
+		msg += ": " + err.Error()
+	}
+	return errors.New(msg)
+}
+
+func (c *acpConn) write(v any) error {
+	if os.Getenv(acpTraceEnv) != "" {
+		if b, err := json.Marshal(v); err == nil {
+			acpTrace(">>", b)
+		}
+	}
+	return c.proc.Write(v)
+}
+
+// acpTraceEnv names a file that receives every ACP frame (debugging aid; may contain
+// prompts and tool output, so it is never enabled by default).
+const acpTraceEnv = "AKIVLI_AGY_ACP_TRACE"
+
+var acpTraceMu sync.Mutex
+
+func acpTrace(dir string, b []byte) {
+	path := os.Getenv(acpTraceEnv)
+	if path == "" {
+		return
+	}
+	acpTraceMu.Lock()
+	defer acpTraceMu.Unlock()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %s %s\n", time.Now().Format("15:04:05.000"), dir, b)
+}
+
+func (c *acpConn) notify(method string, params any) error {
+	return c.write(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+func (c *acpConn) respond(id json.RawMessage, result any) error {
+	return c.write(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+func (c *acpConn) respondError(id json.RawMessage, code int, msg string) error {
+	return c.write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}})
+}
+
+// attach routes notifications and agent requests to the returned channel until detach.
+func (c *acpConn) attach() (<-chan rpcMsg, func()) {
+	c.mu.Lock()
+	select {
+	case <-c.dead:
+		c.mu.Unlock()
+		return nil, func() {}
+	default:
+	}
+	ch := make(chan rpcMsg, 256)
+	end := make(chan struct{})
+	c.turnCh, c.turnEnd = ch, end
+	c.mu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if c.turnCh == ch {
+				c.turnCh, c.turnEnd = nil, nil
+			}
+			c.mu.Unlock()
+			close(end)
+		})
+	}
+}
+
+func (c *acpConn) alive() bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.dead:
+		return false
+	default:
+		return true
+	}
+}
+
+func (c *acpConn) kill() {
+	if c != nil && c.proc != nil {
+		c.proc.Kill()
+	}
+}
+
+func (c *acpConn) close() {
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		if c.proc != nil {
+			c.proc.Close()
+		}
+		if c.closeLife != nil {
+			c.closeLife()
+		}
+		<-c.dead
+	})
+}

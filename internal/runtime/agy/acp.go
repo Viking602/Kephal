@@ -1,0 +1,345 @@
+package agy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"akivli/internal/domain"
+	"akivli/internal/platform"
+	agent "akivli/internal/runtime"
+	"akivli/internal/runtime/streamjson"
+)
+
+// TransportEnv selects how Akivili talks to AGY. The default is the ACP server
+// (`agy acp`); "stream-json" restores the legacy print-mode adapter, which cannot show
+// reasoning text.
+const TransportEnv = "AKIVLI_AGY_TRANSPORT"
+
+const agyRestriction = "Supports supervised, auto-accept edits, auto, and full-access modes."
+
+// Runtime is what the AGY adapter provides to the app.
+type Runtime interface {
+	agent.Adapter
+	agent.Configurable
+	agent.SessionManager
+}
+
+// Adapter returns the AGY runtime adapter for exe (empty means `agy` on PATH).
+func Adapter(exe string) Runtime {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv(TransportEnv)), "stream-json") {
+		return StreamAdapter(exe)
+	}
+	return NewACPAdapter(exe)
+}
+
+// StreamAdapter is the legacy print-mode adapter (`agy --output-format stream-json`).
+// It is also used for probing (version, `agy models`, account and quota status).
+func StreamAdapter(exe string) streamjson.Adapter {
+	return streamjson.Adapter{
+		Codec:       Codec{},
+		Command:     "agy",
+		Executable:  exe,
+		Restriction: agyRestriction,
+		Pool:        streamjson.NewPool(),
+	}
+}
+
+// ACPAdapter drives AGY through its Agent Client Protocol server.
+type ACPAdapter struct {
+	Executable string
+	probe      streamjson.Adapter
+	pool       *acpPool
+}
+
+// NewACPAdapter returns an ACP adapter with its own warm-process pool.
+func NewACPAdapter(exe string) *ACPAdapter {
+	probe := StreamAdapter(exe)
+	probe.Pool = nil
+	return &ACPAdapter{Executable: exe, probe: probe, pool: newACPPool()}
+}
+
+func (a *ACPAdapter) EvictThread(threadID string) { a.pool.EvictThread(threadID) }
+
+func (a *ACPAdapter) Close() error {
+	a.pool.Close()
+	return nil
+}
+
+func (a *ACPAdapter) commandName(cfg domain.RuntimeConfig) string {
+	if exe := strings.TrimSpace(cfg.Executable); exe != "" {
+		return exe
+	}
+	if exe := strings.TrimSpace(a.Executable); exe != "" {
+		return exe
+	}
+	return "agy"
+}
+
+// acpArgs builds the `agy acp` command line. Model, thinking level and mode are not CLI
+// flags in ACP mode; they are applied per session with session/set_config_option.
+func acpArgs(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error) {
+	args := []string{"acp"}
+	if domain.EffectiveMode(t.PermissionMode, cfg.Mode) == domain.ModeFullAccess {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	extra, err := agent.SplitArgs(cfg.ExtraArgs)
+	if err != nil {
+		return nil, err
+	}
+	return append(args, extra...), nil
+}
+
+// acpDesired is the session configuration a turn asks for.
+type acpDesired struct {
+	Model        string
+	Effort       domain.EffortLevel
+	Mode         string
+	Orchestrator bool
+}
+
+func desiredACPConfig(t domain.Thread, cfg domain.RuntimeConfig) acpDesired {
+	var d acpDesired
+	d.Model = strings.TrimSpace(t.Model)
+	if d.Model == "" {
+		d.Model = strings.TrimSpace(cfg.Model)
+	}
+	d.Orchestrator = domain.IsOrchestratorModel(d.Model)
+	if !d.Orchestrator {
+		d.Effort = domain.EffectiveEffort(t.Effort, cfg.Effort)
+	}
+	switch domain.EffectiveMode(t.PermissionMode, cfg.Mode) {
+	case domain.ModeAuto:
+		d.Mode = "auto"
+	case domain.ModeAutoAcceptEdits:
+		d.Mode = "accept-edits"
+	case domain.ModeApprovalRequired:
+		d.Mode = "default"
+	}
+	return d
+}
+
+func acpEnv(extra []domain.EnvVar) []string {
+	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID"}, extra)
+	return agent.WithDefaultEnv(env,
+		domain.EnvVar{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
+		domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"},
+		domain.EnvVar{Key: "PYTHONUTF8", Value: "1"},
+		domain.EnvVar{Key: "PYTHONIOENCODING", Value: "utf-8"},
+	)
+}
+
+func acpLaunchSig(resolved platform.ResolvedExecutable, cwd string, args, env []string) string {
+	sorted := append([]string(nil), env...)
+	sort.Strings(sorted)
+	b, _ := json.Marshal(struct {
+		Path   string   `json:"p"`
+		Prefix []string `json:"x"`
+		Cwd    string   `json:"c"`
+		Args   []string `json:"a"`
+		Env    []string `json:"e"`
+	}{resolved.Path, resolved.PrefixArgs, cwd, args, sorted})
+	return domain.Digest(b)
+}
+
+// Preview shows the exact `agy acp` launch plus the session configuration it applies.
+func (a *ACPAdapter) Preview(t domain.Thread, cfg domain.RuntimeConfig) agent.LaunchPreview {
+	cmd := a.commandName(cfg)
+	preview := agent.LaunchPreview{
+		Executable: cmd,
+		Mode:       domain.EffectiveMode(t.PermissionMode, cfg.Mode),
+		EnvKeys:    agent.EnvKeys(cfg.Env),
+	}
+	args, err := acpArgs(t, cfg)
+	if err != nil {
+		preview.Error = err.Error()
+		preview.CommandLine = agent.FormatCommand(cmd, []string{"acp"})
+		return preview
+	}
+	preview.Args = args
+	if resolved, rerr := platform.ResolveExecutable(cmd); rerr == nil {
+		preview.ResolvedPath = resolved.DisplayPath
+	}
+	preview.CommandLine = agent.FormatCommand(cmd, args)
+	d := desiredACPConfig(t, cfg)
+	params := map[string]any{"protocol": "acp"}
+	if d.Model != "" {
+		params["model"] = d.Model
+	}
+	if d.Effort != "" {
+		params["thought_level"] = string(d.Effort)
+	}
+	if d.Mode != "" {
+		params["mode"] = d.Mode
+	}
+	preview.RPCParams = params
+	return preview
+}
+
+func (a *ACPAdapter) Probe(ctx context.Context) agent.Info {
+	return a.ProbeWith(ctx, domain.RuntimeConfig{})
+}
+
+// ProbeWith reuses the CLI probes (version, `agy models`, commands, account/quota) and
+// reports ACP launch details and capabilities.
+func (a *ACPAdapter) ProbeWith(ctx context.Context, cfg domain.RuntimeConfig) agent.Info {
+	info := a.probe.ProbeWith(ctx, cfg)
+	preview := a.Preview(domain.Thread{Runtime: "agy"}, cfg)
+	if info.Path != "" {
+		preview.ResolvedPath = info.Path
+	}
+	info.Launch = &preview
+	info.Capabilities = map[string]agent.Capability{
+		"approval":  {State: "supported"},
+		"bypass":    {State: "supported"},
+		"resume":    {State: "supported"},
+		"stream":    {State: "supported"},
+		"reasoning": {State: "supported"},
+		"interrupt": {State: "supported", Reason: "Sends ACP session/cancel and waits for the turn to stop."},
+		"steer":     {State: "unsupported"},
+		"queue":     {State: "host_managed"},
+	}
+	return info
+}
+
+// Execute runs one turn over ACP.
+func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control) agent.Outcome {
+	resolved, err := platform.ResolveExecutable(a.commandName(spec.Config))
+	if err != nil {
+		return agent.Result(domain.Failed, err.Error())
+	}
+	args, err := acpArgs(spec.Thread, spec.Config)
+	if err != nil {
+		return agent.Result(domain.Failed, err.Error())
+	}
+	env := acpEnv(spec.Config.Env)
+	cwd := spec.Thread.Worktree
+	usePool := spec.Thread.ID != "" && spec.Thread.Role != "reviewer"
+	sig := acpLaunchSig(resolved, cwd, args, env)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		outcome, retry := a.executeAttempt(ctx, spec, sink, controls, resolved, cwd, args, env, sig, usePool, attempt == 0)
+		if !retry {
+			return outcome
+		}
+	}
+	return agent.Result(domain.Failed, "AGY ACP server exited without a result.")
+}
+
+func (a *ACPAdapter) executeAttempt(
+	ctx context.Context, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control,
+	resolved platform.ResolvedExecutable, cwd string, args, env []string, sig string, usePool, allowReuse bool,
+) (agent.Outcome, bool) {
+	var (
+		conn   *acpConn
+		reused bool
+		keep   bool
+	)
+	if usePool && allowReuse {
+		if warm := a.pool.acquire(spec.Thread.ID, sig, spec.Thread.ProviderID); warm != nil {
+			conn, reused = warm, true
+		}
+	}
+	if conn == nil {
+		threadKey := ""
+		if usePool {
+			threadKey = spec.Thread.ID
+		}
+		c, err := openACPConn(ctx, threadKey, sig, resolved, cwd, args, env)
+		if err != nil {
+			if ctx.Err() != nil {
+				return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+			}
+			return agent.Result(domain.Failed, err.Error()), false
+		}
+		conn = c
+		if usePool {
+			a.pool.register(conn)
+		}
+	}
+	defer func() {
+		if usePool {
+			a.pool.release(conn, keep)
+		} else {
+			conn.close()
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+	case c := <-controls:
+		if c.Kind == "cancel" {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+		}
+	default:
+	}
+
+	if !reused {
+		if err := a.openSession(ctx, conn, spec.Thread.ProviderID, cwd); err != nil {
+			if ctx.Err() != nil {
+				return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+			}
+			return agent.Result(domain.Failed, err.Error()), false
+		}
+	}
+
+	t := newACPTurn(conn, spec, sink)
+	if err := t.configure(ctx, desiredACPConfig(spec.Thread, spec.Config)); err != nil {
+		if !conn.alive() && reused && allowReuse {
+			return agent.Outcome{}, true
+		}
+		if ctx.Err() != nil {
+			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+		}
+		return agent.Result(domain.Failed, err.Error()), false
+	}
+	outcome, clean := t.run(ctx, controls)
+	if outcome.State == "" && reused && allowReuse && !t.sawUpdate {
+		return agent.Outcome{}, true
+	}
+	keep = clean && ctx.Err() == nil && conn.alive()
+	return outcome, false
+}
+
+// openSession resumes the thread's AGY conversation (falling back to session/load, whose
+// history replay is discarded because no turn is attached yet) or starts a new one.
+func (a *ACPAdapter) openSession(ctx context.Context, conn *acpConn, sessionID, cwd string) error {
+	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+	if sessionID != "" {
+		params["sessionId"] = sessionID
+		raw, err := conn.callRaw(callCtx, "session/resume", params)
+		if err != nil {
+			if !conn.alive() {
+				return err
+			}
+			var loadErr error
+			raw, loadErr = conn.callRaw(callCtx, "session/load", params)
+			if loadErr != nil {
+				return fmt.Errorf("AGY could not resume conversation %s: %v (load: %v)", sessionID, err, loadErr)
+			}
+		}
+		conn.applySessionResult(raw)
+		conn.sessionID = sessionID
+		return nil
+	}
+	raw, err := conn.callRaw(callCtx, "session/new", params)
+	if err != nil {
+		return fmt.Errorf("AGY could not start a session: %w", err)
+	}
+	var r struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(raw, &r) != nil || strings.TrimSpace(r.SessionID) == "" {
+		return fmt.Errorf("AGY session/new returned no session ID")
+	}
+	conn.applySessionResult(raw)
+	conn.sessionID = strings.TrimSpace(r.SessionID)
+	return nil
+}

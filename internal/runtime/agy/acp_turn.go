@@ -1,0 +1,915 @@
+package agy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"akivli/internal/domain"
+	agent "akivli/internal/runtime"
+)
+
+// acpApprovalTTL bounds how long an AGY permission request waits for a decision.
+const acpApprovalTTL = 5 * time.Minute
+
+type acpPermOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+type acpPending struct {
+	wireID  json.RawMessage
+	options []acpPermOption
+	expires time.Time
+}
+
+type acpTool struct {
+	name, title, kind, status string
+	input, output, errText    string
+	exitCode                  *int
+}
+
+// acpTurn maps one session/prompt round-trip onto Akivili timeline updates.
+type acpTurn struct {
+	conn  *acpConn
+	spec  agent.Spec
+	sink  agent.Sink
+	speed *agent.SpeedTracker
+
+	model      string
+	openKind   string // "assistant" | "reasoning" while a text entry is streaming
+	openID     string
+	seq        int
+	tools      map[string]*acpTool
+	toolOrder  []string
+	pending    map[string]acpPending
+	cancelling bool
+	sawUpdate  bool
+	ctxUsed    int64
+	ctxSize    int64
+}
+
+func newACPTurn(conn *acpConn, spec agent.Spec, sink agent.Sink) *acpTurn {
+	return &acpTurn{
+		conn:    conn,
+		spec:    spec,
+		sink:    sink,
+		speed:   agent.NewSpeedTracker(time.Now(), ""),
+		tools:   make(map[string]*acpTool, 8),
+		pending: make(map[string]acpPending, 2),
+	}
+}
+
+func (t *acpTurn) diag(key, msg string) {
+	b, _ := json.Marshal(map[string]any{"message": msg})
+	_ = t.sink.Update(agent.Update{ID: "acp-" + key, Kind: "diagnostic", Title: "warning", Status: "warning", Text: string(b)})
+}
+
+// configure applies model, thinking level and mode with session/set_config_option. Unknown
+// values are reported as warnings instead of failing the turn.
+func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
+	st := t.conn.snapshot()
+	if model := d.Model; model != "" {
+		if st.modelOptions != nil && !st.modelOptions[model] {
+			if base, eff, ok := splitAGYVariantID(model); ok && st.modelOptions[base] {
+				model = base
+				if d.Effort == "" && !d.Orchestrator {
+					d.Effort = eff
+				}
+			}
+		}
+		switch {
+		case st.model == model:
+		case st.modelOptions != nil && !st.modelOptions[model]:
+			t.diag("model", fmt.Sprintf("AGY does not offer model %q; continuing with %q.", model, st.model))
+		default:
+			if err := t.setOption(ctx, "model", model, d); err != nil {
+				return err
+			}
+		}
+	}
+	st = t.conn.snapshot()
+	if d.Effort != "" && st.thoughtOptions != nil {
+		if lvl := pickThoughtLevel(d.Effort, st.thoughtOptions); lvl != "" && lvl != st.thought {
+			if err := t.setOption(ctx, "thought_level", lvl, d); err != nil {
+				return err
+			}
+		}
+	}
+	st = t.conn.snapshot()
+	if d.Mode != "" && st.mode != d.Mode && (st.modeOptions == nil || st.modeOptions[d.Mode]) {
+		if err := t.setOption(ctx, "mode", d.Mode, d); err != nil {
+			return err
+		}
+	}
+	t.model = t.conn.snapshot().model
+	if t.model == "" {
+		t.model = d.Model
+	}
+	return nil
+}
+
+// setOption returns an error only when the connection is gone; rejected values become
+// warnings so a stale model or mode never blocks the user's message.
+func (t *acpTurn) setOption(ctx context.Context, id, value string, d acpDesired) error {
+	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	sid := t.conn.sessionID
+	raw, err := t.conn.callRaw(callCtx, "session/set_config_option", map[string]any{"sessionId": sid, "configId": id, "value": value})
+	if err == nil {
+		var r struct {
+			ConfigOptions json.RawMessage `json:"configOptions"`
+		}
+		if json.Unmarshal(raw, &r) == nil {
+			t.conn.applyConfigOptions(r.ConfigOptions)
+		}
+		return nil
+	}
+	if isMethodNotFound(err) {
+		// Older ACP servers: fall back to the dedicated setters.
+		switch id {
+		case "mode":
+			err = t.conn.call(callCtx, "session/set_mode", map[string]any{"sessionId": sid, "modeId": value}, nil)
+			if err == nil {
+				t.conn.mu.Lock()
+				t.conn.state.mode = value
+				t.conn.mu.Unlock()
+			}
+		case "model", "thought_level":
+			model, lvl := value, string(d.Effort)
+			if id == "thought_level" {
+				model, lvl = t.conn.snapshot().model, value
+			}
+			variant := model
+			if lvl != "" && !d.Orchestrator {
+				variant = model + "-" + lvl
+			}
+			err = t.conn.call(callCtx, "session/set_model", map[string]any{"sessionId": sid, "modelId": variant}, nil)
+			if err == nil {
+				t.conn.mu.Lock()
+				t.conn.state.model = model
+				if id == "thought_level" {
+					t.conn.state.thought = lvl
+				}
+				t.conn.mu.Unlock()
+			}
+		}
+		if err == nil {
+			return nil
+		}
+	}
+	if !t.conn.alive() {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	t.diag(id, fmt.Sprintf("AGY rejected %s %q: %v", id, value, err))
+	return nil
+}
+
+func pickThoughtLevel(effort domain.EffortLevel, opts map[string]bool) string {
+	chain := []string{string(effort)}
+	switch effort {
+	case domain.EffortMax:
+		chain = append(chain, "xhigh", "high")
+	case domain.EffortXHigh:
+		chain = append(chain, "high")
+	}
+	for _, c := range chain {
+		if opts[c] {
+			return c
+		}
+	}
+	return ""
+}
+
+// splitAGYVariantID splits a combined ACP model ID such as "gemini-4-neon-high".
+func splitAGYVariantID(id string) (string, domain.EffortLevel, bool) {
+	low := strings.ToLower(id)
+	for _, sfx := range agyEffortSuffixes {
+		if strings.HasSuffix(low, sfx.idSuffix) {
+			if base := strings.TrimSpace(id[:len(id)-len(sfx.idSuffix)]); base != "" {
+				return base, sfx.effort, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+type promptResult struct {
+	raw json.RawMessage
+	err error
+}
+
+func (t *acpTurn) promptBlocks() []map[string]any {
+	text := agent.FormatSkillsForStreamPrompt("agy", t.spec.Run.Input, t.spec.Run.Skills)
+	if len(t.spec.Run.Attachments) > 0 {
+		body := strings.TrimSpace(text)
+		if body == "" {
+			body = "Please inspect the attachments."
+		}
+		text = agent.AppendAttachmentPaths(body, t.spec.Run.Attachments)
+	}
+	return []map[string]any{{"type": "text", "text": text}}
+}
+
+// run sends session/prompt and streams updates until the prompt response arrives. clean
+// reports whether the ACP server is still in a reusable state.
+func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent.Outcome, bool) {
+	sid := t.conn.sessionID
+	if err := t.sink.Bound(sid, t.model); err != nil {
+		return agent.Result(domain.Failed, err.Error()), false
+	}
+	if err := t.sink.Started(""); err != nil {
+		return agent.Result(domain.Failed, err.Error()), false
+	}
+	events, detach := t.conn.attach()
+	defer detach()
+	if events == nil {
+		return agent.Outcome{}, false
+	}
+	promptCtx, cancelPrompt := context.WithCancel(context.Background())
+	defer cancelPrompt()
+	results := make(chan promptResult, 1)
+	go func() {
+		raw, err := t.conn.callRaw(promptCtx, "session/prompt", map[string]any{"sessionId": sid, "prompt": t.promptBlocks()})
+		results <- promptResult{raw, err}
+	}()
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var stopAfter <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			t.conn.kill()
+			t.end("interrupted")
+			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+		case c := <-controls:
+			switch c.Kind {
+			case "cancel":
+				if !t.cancelling {
+					t.cancel()
+					stopAfter = time.After(10 * time.Second)
+				}
+			case "approval":
+				t.decide(c.ID, c.Decision)
+			}
+		case <-stopAfter:
+			t.conn.kill()
+			t.end("interrupted")
+			return agent.Result(domain.Interrupted, "AGY did not stop after interruption; the ACP server was terminated."), false
+		case now := <-ticker.C:
+			t.expire(now)
+		case m, ok := <-events:
+			if !ok {
+				t.end("failed")
+				if t.cancelling {
+					return agent.Result(domain.Interrupted, "AGY confirmed interruption."), false
+				}
+				return agent.Result(domain.Failed, t.conn.exitError("session/prompt").Error()), false
+			}
+			t.handle(m)
+		case res := <-results:
+			// Every notification the server sent before its response is already queued.
+			for drained := false; !drained; {
+				select {
+				case m, ok := <-events:
+					if !ok {
+						drained = true
+						break
+					}
+					t.handle(m)
+				default:
+					drained = true
+				}
+			}
+			return t.finish(res)
+		}
+	}
+}
+
+func (t *acpTurn) finish(res promptResult) (agent.Outcome, bool) {
+	for id, p := range t.pending {
+		_ = t.conn.respond(p.wireID, map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
+		_ = t.sink.ApprovalResolved(id, "expired")
+		delete(t.pending, id)
+	}
+	if res.err != nil {
+		if t.cancelling {
+			t.end("interrupted")
+			return agent.Result(domain.Interrupted, "AGY confirmed interruption."), t.conn.alive()
+		}
+		t.end("failed")
+		return agent.Result(domain.Failed, res.err.Error()), false
+	}
+	var r struct {
+		StopReason string `json:"stopReason"`
+		Usage      *struct {
+			Input      int64 `json:"inputTokens"`
+			Output     int64 `json:"outputTokens"`
+			CacheRead  int64 `json:"cachedReadTokens"`
+			CacheWrite int64 `json:"cachedWriteTokens"`
+			Thought    int64 `json:"thoughtTokens"`
+			Total      int64 `json:"totalTokens"`
+		} `json:"usage"`
+	}
+	_ = json.Unmarshal(res.raw, &r)
+	now := time.Now()
+	var u domain.UsageMetrics
+	if r.Usage != nil {
+		out := max(r.Usage.Output, r.Usage.Thought)
+		u = domain.UsageMetrics{
+			InputTokens:      r.Usage.Input,
+			CacheReadTokens:  r.Usage.CacheRead,
+			CacheWriteTokens: r.Usage.CacheWrite,
+			CacheKnown:       true,
+			OutputTokens:     out,
+			TotalTokens:      max(r.Usage.Total, r.Usage.Input+r.Usage.CacheRead+r.Usage.CacheWrite+out),
+		}
+	}
+	st := t.conn.snapshot()
+	u.ContextTokens = max(t.ctxUsed, st.contextUsed)
+	if u.ContextTokens == 0 {
+		u.ContextTokens = u.TotalTokens
+	}
+	u.ContextWindow = max(t.ctxSize, st.contextSize)
+	if u.ContextWindow <= 0 {
+		u.ContextWindow = domain.InferModelContextWindow("agy", t.model)
+	}
+	if u.OutputTokens > 0 || u.TotalTokens > 0 || u.ContextTokens > 0 {
+		t.speed.RecordStreamUsage(now, u, true)
+	}
+	t.emitUsage(now)
+
+	switch r.StopReason {
+	case "", "end_turn":
+		t.end("completed")
+		return agent.Result(domain.Completed, ""), true
+	case "max_tokens":
+		t.end("completed")
+		return agent.Result(domain.Completed, "AGY stopped because the response reached its token limit."), true
+	case "max_turn_requests":
+		t.end("completed")
+		return agent.Result(domain.Completed, "AGY stopped after reaching its model request limit for this turn."), true
+	case "refusal":
+		t.end("failed")
+		return agent.Result(domain.Failed, "AGY refused to continue this request."), true
+	case "cancelled":
+		t.end("interrupted")
+		return agent.Result(domain.Interrupted, "AGY confirmed interruption."), true
+	default:
+		t.end("completed")
+		return agent.Result(domain.Completed, "AGY stopped: "+r.StopReason), true
+	}
+}
+
+func (t *acpTurn) emitUsage(now time.Time) {
+	m := t.speed.Snapshot(now)
+	if m.OutputTokens == 0 && m.TotalTokens == 0 && m.ContextTokens == 0 {
+		return
+	}
+	t.speed.MarkEmitted(now, m)
+	_ = t.sink.Update(agent.Update{ID: "usage", Kind: "usage", Title: "Token usage", Text: domain.MarshalUsage(m)})
+}
+
+// cancel asks AGY to stop the turn (ACP session/cancel) and withdraws open permission
+// requests, which the protocol requires to be answered as cancelled.
+func (t *acpTurn) cancel() {
+	t.cancelling = true
+	for id, p := range t.pending {
+		_ = t.conn.respond(p.wireID, map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
+		_ = t.sink.ApprovalResolved(id, "expired")
+		delete(t.pending, id)
+	}
+	if err := t.conn.notify("session/cancel", map[string]any{"sessionId": t.conn.sessionID}); err != nil {
+		t.conn.kill()
+	}
+}
+
+func (t *acpTurn) handle(m rpcMsg) {
+	switch m.Method {
+	case "session/update":
+		var p struct {
+			SessionID string          `json:"sessionId"`
+			Update    json.RawMessage `json:"update"`
+		}
+		if json.Unmarshal(m.Params, &p) != nil {
+			return
+		}
+		if p.SessionID != "" && p.SessionID != t.conn.sessionID {
+			return
+		}
+		t.sawUpdate = true
+		t.update(p.Update)
+	case "session/request_permission":
+		if len(m.ID) > 0 {
+			t.permission(m)
+		}
+	default:
+		if len(m.ID) > 0 {
+			_ = t.conn.respondError(m.ID, rpcMethodNotFound, "Method not supported by Akivili: "+m.Method)
+		}
+	}
+}
+
+func (t *acpTurn) update(raw json.RawMessage) {
+	var head struct {
+		Kind string `json:"sessionUpdate"`
+	}
+	if json.Unmarshal(raw, &head) != nil {
+		return
+	}
+	switch head.Kind {
+	case "agent_message_chunk", "agent_thought_chunk":
+		var u struct {
+			Content struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(raw, &u) != nil {
+			return
+		}
+		if head.Kind == "agent_thought_chunk" {
+			t.text("reasoning", u.Content.Text)
+		} else {
+			t.text("assistant", u.Content.Text)
+		}
+	case "tool_call", "tool_call_update":
+		t.tool(raw)
+	case "plan":
+		var u struct {
+			Entries []struct {
+				Content string `json:"content"`
+				Status  string `json:"status"`
+			} `json:"entries"`
+		}
+		if json.Unmarshal(raw, &u) == nil {
+			t.plan(u.Entries)
+		}
+	case "usage_update":
+		var u struct {
+			Used int64 `json:"used"`
+			Size int64 `json:"size"`
+		}
+		if json.Unmarshal(raw, &u) == nil {
+			if u.Used > 0 {
+				t.ctxUsed = u.Used
+			}
+			if u.Size > 0 {
+				t.ctxSize = u.Size
+			}
+		}
+	}
+}
+
+// text streams assistant / reasoning chunks. Each run of one kind becomes its own entry so
+// the timeline keeps strict chronological order around tool calls.
+func (t *acpTurn) text(kind, chunk string) {
+	if chunk == "" {
+		return
+	}
+	if t.openKind != kind || t.openID == "" {
+		t.finishOpen("completed")
+		t.seq++
+		prefix := "msg"
+		if kind == "reasoning" {
+			prefix = "think"
+		}
+		t.openKind, t.openID = kind, fmt.Sprintf("%s-%d", prefix, t.seq)
+	}
+	_ = t.sink.Update(agent.Update{ID: t.openID, Kind: kind, Title: textTitle(kind), Text: chunk, Status: "inProgress", Append: true})
+	now := time.Now()
+	t.speed.RecordDelta(now, chunk)
+	if t.speed.ShouldEmit(now) {
+		t.emitUsage(now)
+	}
+}
+
+func textTitle(kind string) string {
+	if kind == "reasoning" {
+		return "Thinking"
+	}
+	return "AGY"
+}
+
+func (t *acpTurn) finishOpen(status string) {
+	if t.openID == "" {
+		return
+	}
+	_ = t.sink.Update(agent.Update{ID: t.openID, Kind: t.openKind, Title: textTitle(t.openKind), Status: status, Append: true})
+	t.openID, t.openKind = "", ""
+}
+
+// end finalizes the streaming text entry and closes tool calls AGY never reported as
+// finished (for example a command it moved to the background), so no step keeps spinning
+// after the turn.
+func (t *acpTurn) end(status string) {
+	toolStatus := status
+	if status == "interrupted" {
+		toolStatus = "cancelled"
+	}
+	for _, id := range t.toolOrder {
+		st := t.tools[id]
+		if st == nil || acpToolStatus(st.status) != "inProgress" {
+			continue
+		}
+		st.status = toolStatus
+		_ = t.sink.Update(agent.Update{
+			ID: id, Kind: "tool", Title: firstNonEmpty(st.name, st.title, st.kind, "tool"),
+			Text: st.text(), Status: acpToolStatus(st.status), ExitCode: st.exitCode,
+		})
+	}
+	t.finishOpen(status)
+}
+
+type acpToolUpdate struct {
+	ID        string          `json:"toolCallId"`
+	Name      string          `json:"name"`
+	Title     string          `json:"title"`
+	Kind      string          `json:"kind"`
+	Status    string          `json:"status"`
+	RawInput  json.RawMessage `json:"rawInput"`
+	Args      json.RawMessage `json:"args"`
+	RawOutput json.RawMessage `json:"rawOutput"`
+	Content   json.RawMessage `json:"content"`
+}
+
+func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
+	var u acpToolUpdate
+	if json.Unmarshal(raw, &u) != nil || strings.TrimSpace(u.ID) == "" {
+		return nil
+	}
+	st := t.tools[u.ID]
+	if st == nil {
+		st = &acpTool{}
+		t.tools[u.ID] = st
+		t.toolOrder = append(t.toolOrder, u.ID)
+		t.finishOpen("completed")
+	}
+	mergeACPTool(st, u)
+	status := acpToolStatus(st.status)
+	if status == "completed" && st.exitCode != nil && *st.exitCode != 0 {
+		status = "failed"
+	}
+	now := time.Now()
+	if status == "inProgress" {
+		t.speed.PauseGeneration(now)
+	} else {
+		t.speed.ResumeGeneration(now)
+	}
+	_ = t.sink.Update(agent.Update{
+		ID:       u.ID,
+		Kind:     "tool",
+		Title:    firstNonEmpty(st.name, st.title, st.kind, "tool"),
+		Text:     st.text(),
+		Status:   status,
+		ExitCode: st.exitCode,
+	})
+	return st
+}
+
+func mergeACPTool(st *acpTool, u acpToolUpdate) {
+	if s := strings.TrimSpace(u.Name); s != "" {
+		st.name = s
+	}
+	if s := strings.TrimSpace(u.Title); s != "" {
+		st.title = s
+	}
+	if s := strings.TrimSpace(u.Kind); s != "" {
+		st.kind = s
+	}
+	if s := strings.TrimSpace(u.Status); s != "" {
+		st.status = s
+	}
+	if in := compactJSON(u.RawInput); in != "" {
+		st.input = in
+	} else if in := compactJSON(u.Args); in != "" && st.input == "" {
+		st.input = in
+	}
+	if out, errText, code, ok := decodeACPRawOutput(u.RawOutput); ok {
+		if out != "" {
+			st.output = out
+		}
+		if errText != "" {
+			st.errText = errText
+		}
+		if code != nil {
+			st.exitCode = code
+		}
+	}
+	if contentOut, hasDiff := decodeACPToolContent(u.Content); contentOut != "" {
+		if st.output == "" {
+			st.output = contentOut
+		} else if hasDiff && !strings.Contains(st.output, "\n@@ ") {
+			st.output = st.output + "\n" + contentOut
+		}
+	}
+}
+
+func (st *acpTool) text() string {
+	parts := make([]string, 0, 3)
+	if st.input != "" {
+		parts = append(parts, st.input)
+	}
+	if st.output != "" {
+		parts = append(parts, st.output)
+	}
+	if st.errText != "" && !strings.Contains(st.output, st.errText) {
+		parts = append(parts, st.errText)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func acpToolStatus(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "completed":
+		return "completed"
+	case "failed":
+		return "failed"
+	case "cancelled", "canceled":
+		return "interrupted"
+	default:
+		return "inProgress"
+	}
+}
+
+func compactJSON(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == "{}" {
+		return ""
+	}
+	var buf strings.Builder
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return s
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return s
+	}
+	buf.Write(b)
+	return buf.String()
+}
+
+// decodeACPRawOutput reads AGY's rawOutput: {"output":..., "exit_code":..., "error":...}, a
+// bare string, or any other JSON value.
+func decodeACPRawOutput(raw json.RawMessage) (out, errText string, code *int, ok bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return "", "", nil, false
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return str, "", nil, true
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil {
+		known := false
+		for _, k := range []string{"output", "stdout", "result", "content", "text"} {
+			if v, has := obj[k]; has {
+				known = true
+				if json.Unmarshal(v, &str) == nil {
+					out = str
+				} else {
+					out = compactJSON(v)
+				}
+				break
+			}
+		}
+		for _, k := range []string{"error", "stderr"} {
+			if v, has := obj[k]; has {
+				known = true
+				if json.Unmarshal(v, &str) == nil {
+					errText = str
+				} else {
+					errText = compactJSON(v)
+				}
+				break
+			}
+		}
+		for _, k := range []string{"exit_code", "exitCode"} {
+			if v, has := obj[k]; has {
+				var n int
+				if json.Unmarshal(v, &n) == nil {
+					known = true
+					code = &n
+				}
+				break
+			}
+		}
+		if !known {
+			out = compactJSON(raw)
+		}
+		return out, errText, code, true
+	}
+	return s, "", nil, true
+}
+
+// decodeACPToolContent flattens ACP tool content: text blocks and file diffs.
+func decodeACPToolContent(raw json.RawMessage) (string, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", false
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		items = []json.RawMessage{raw}
+	}
+	var parts []string
+	hasDiff := false
+	for _, item := range items {
+		var c struct {
+			Type    string `json:"type"`
+			Content struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			Path    string  `json:"path"`
+			OldText *string `json:"oldText"`
+			NewText string  `json:"newText"`
+		}
+		if json.Unmarshal(item, &c) != nil {
+			continue
+		}
+		switch c.Type {
+		case "content":
+			if c.Content.Text != "" {
+				parts = append(parts, c.Content.Text)
+			}
+		case "diff":
+			old := ""
+			if c.OldText != nil {
+				old = *c.OldText
+			}
+			if d := simpleUnifiedDiff(c.Path, old, c.NewText); d != "" {
+				parts = append(parts, d)
+				hasDiff = true
+			}
+		}
+	}
+	return strings.Join(parts, "\n"), hasDiff
+}
+
+// simpleUnifiedDiff renders one hunk covering the changed middle of a file (common leading
+// and trailing lines trimmed), enough for the timeline's +/− statistics and preview.
+func simpleUnifiedDiff(path, oldText, newText string) string {
+	if oldText == newText {
+		return ""
+	}
+	split := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	}
+	a, b := split(oldText), split(newText)
+	pre := 0
+	for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
+		pre++
+	}
+	suf := 0
+	for suf < len(a)-pre && suf < len(b)-pre && a[len(a)-1-suf] == b[len(b)-1-suf] {
+		suf++
+	}
+	oldMid, newMid := a[pre:len(a)-suf], b[pre:len(b)-suf]
+	var sb strings.Builder
+	from := "a/" + path
+	if oldText == "" {
+		from = "/dev/null"
+	}
+	fmt.Fprintf(&sb, "--- %s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n", from, path, pre+1, len(oldMid), pre+1, len(newMid))
+	for _, l := range oldMid {
+		sb.WriteString("-" + l + "\n")
+	}
+	for _, l := range newMid {
+		sb.WriteString("+" + l + "\n")
+	}
+	return strings.TrimSuffix(sb.String(), "\n")
+}
+
+func (t *acpTurn) plan(entries []struct {
+	Content string `json:"content"`
+	Status  string `json:"status"`
+}) {
+	type step struct {
+		Step   string `json:"step"`
+		Status string `json:"status"`
+	}
+	steps := make([]step, 0, len(entries))
+	done := len(entries) > 0
+	for _, e := range entries {
+		if s := strings.TrimSpace(e.Content); s != "" {
+			steps = append(steps, step{Step: s, Status: e.Status})
+			if e.Status != "completed" {
+				done = false
+			}
+		}
+	}
+	if len(steps) == 0 {
+		return
+	}
+	b, _ := json.Marshal(map[string]any{"steps": steps})
+	status := "inProgress"
+	if done {
+		status = "completed"
+	}
+	_ = t.sink.Update(agent.Update{ID: "agy-plan", Kind: "plan", Title: "Plan", Text: string(b), Status: status})
+}
+
+// permission turns session/request_permission into an Akivili approval card.
+func (t *acpTurn) permission(m rpcMsg) {
+	var p struct {
+		ToolCall json.RawMessage `json:"toolCall"`
+		Options  []acpPermOption `json:"options"`
+	}
+	if json.Unmarshal(m.Params, &p) != nil {
+		_ = t.conn.respondError(m.ID, rpcInternalError, "invalid permission request")
+		return
+	}
+	cancelled := map[string]any{"outcome": map[string]string{"outcome": "cancelled"}}
+	if t.cancelling || len(t.pending) >= 8 || len(p.Options) == 0 {
+		_ = t.conn.respond(m.ID, cancelled)
+		return
+	}
+	var tu acpToolUpdate
+	_ = json.Unmarshal(p.ToolCall, &tu)
+	st := t.tool(p.ToolCall)
+	method := "item/commandExecution/requestApproval"
+	kind, title, input := tu.Kind, tu.Title, compactJSON(tu.RawInput)
+	if st != nil {
+		kind, title, input = firstNonEmpty(st.kind, kind), firstNonEmpty(st.title, title), firstNonEmpty(st.input, input)
+	}
+	switch kind {
+	case "edit", "delete", "move":
+		method = "item/fileChange/requestApproval"
+	}
+	summary := strings.TrimSpace(strings.Join([]string{title, input}, "\n"))
+	if summary == "" {
+		summary = "AGY asks for permission to run a tool. Inspect the corresponding step before deciding."
+	}
+	now := time.Now().UTC()
+	a := agent.ApprovalRequest{
+		ID: domain.ID(), ItemID: tu.ID, Method: method,
+		Summary: agent.SafeText(summary, 3000), Digest: domain.Digest(m.Params), ExpiresAt: now.Add(acpApprovalTTL),
+	}
+	if err := t.sink.Approval(a); err != nil {
+		_ = t.conn.respond(m.ID, cancelled)
+		return
+	}
+	t.pending[a.ID] = acpPending{wireID: m.ID, options: p.Options, expires: a.ExpiresAt}
+}
+
+func pickPermissionOption(options []acpPermOption, decision string) string {
+	var kinds []string
+	switch decision {
+	case "accept":
+		kinds = []string{"allow_once", "allow_always"}
+	case "acceptForSession":
+		kinds = []string{"allow_always", "allow_once"}
+	default:
+		kinds = []string{"reject_once", "reject_always"}
+	}
+	for _, k := range kinds {
+		for _, o := range options {
+			if o.Kind == k {
+				return o.OptionID
+			}
+		}
+	}
+	return ""
+}
+
+func (t *acpTurn) decide(id, decision string) {
+	p, ok := t.pending[id]
+	if !ok || t.cancelling {
+		return
+	}
+	delete(t.pending, id)
+	outcome := map[string]any{"outcome": "cancelled"}
+	if opt := pickPermissionOption(p.options, decision); opt != "" {
+		outcome = map[string]any{"outcome": "selected", "optionId": opt}
+	}
+	_ = t.conn.respond(p.wireID, map[string]any{"outcome": outcome})
+	_ = t.sink.ApprovalResolved(id, "resolved")
+}
+
+func (t *acpTurn) expire(now time.Time) {
+	for id, p := range t.pending {
+		if p.expires.IsZero() || now.Before(p.expires) {
+			continue
+		}
+		outcome := map[string]any{"outcome": "cancelled"}
+		if opt := pickPermissionOption(p.options, "decline"); opt != "" {
+			outcome = map[string]any{"outcome": "selected", "optionId": opt}
+		}
+		_ = t.conn.respond(p.wireID, map[string]any{"outcome": outcome})
+		_ = t.sink.ApprovalResolved(id, "expired")
+		delete(t.pending, id)
+	}
+}

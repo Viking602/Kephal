@@ -19,17 +19,10 @@ import (
 	"akivli/internal/runtime/streamjson"
 )
 
+// Codec decodes AGY's print-mode stream-json output. It backs the legacy transport
+// (StreamAdapter, AKIVLI_AGY_TRANSPORT=stream-json) and the CLI probes; live turns use the
+// ACP adapter in acp.go.
 type Codec struct{}
-
-func Adapter(exe string) streamjson.Adapter {
-	return streamjson.Adapter{
-		Codec:       Codec{},
-		Command:     "agy",
-		Executable:  exe,
-		Restriction: "Supports supervised, auto-accept edits, auto, and full-access modes.",
-		Pool:        streamjson.NewPool(),
-	}
-}
 
 func (Codec) Name() string { return "AGY" }
 
