@@ -1117,9 +1117,9 @@ func (s *desktop) renderHookInspectorPopover(
 	ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
 		width, height := c.Size()
 		panel.AttachTo(anchor, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 6, 0).
-			Width(min(372, max(240, width-24))).Radius(12).Clip().
-			Background(p.PanelOpaque).Border(1, p.Border)
-		ltheme.TokensOf(c).Elevate(panel, ltheme.BoxShadowSecondary)
+			Width(min(372, max(240, width-24))).Radius(14).Clip().
+			Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
+			Shadow(0, 14, 34, 0, liquidGlassShadow(p))
 
 		ui.Column(c).FillWidth().Children(func() {
 			// Popover header: summary count, aggregate duration, and status pill

@@ -743,22 +743,13 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 	skillCount, cmdCount := countCommandsAndSkills(all)
 
 	ui.Overlay(c, func() {
-		shadow := ui.RGBA(12, 14, 24, 0.14)
-		border := p.Border
-		if p.Dark {
-			shadow = ui.RGBA(0, 0, 0, 0.54)
-			border = p.BorderStrong
-		}
-		panelRad := float32(14)
-		if p.Nebula {
-			panelRad = 12
-		}
+		shadow := liquidGlassShadow(p)
 		panel := ui.Column(c.Key(tgt.keyPrefix+"-slash-menu")).
 			AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorBottomLeft).
 			Margin(0, 0, 8, 0).
-			Width(520).Radius(panelRad).
-			Background(p.PanelOpaque).Border(1, border).
-			Shadow(0, 12, 32, 0, shadow).Clip()
+			Width(520).Radius(16).
+			Material(liquidDropdownMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+			Shadow(0, 16, 38, 0, shadow).Clip()
 		if panel.PressedOutside() {
 			menu.manualOpen = false
 			menu.query = ""

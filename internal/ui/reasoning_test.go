@@ -14,6 +14,7 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "zh-CN"
 	s.prefs.Appearance = "light"
+	s.prefs.SidebarHidden = true
 	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
 	s.snapshot.Approvals = nil

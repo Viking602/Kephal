@@ -122,8 +122,8 @@ func TestScanDirectoryBoundedCapsLargeDirectories(t *testing.T) {
 }
 
 func TestWorkspaceCreateInitAndNormalizeCloneURL(t *testing.T) {
-	url, name, err := workspace.NormalizeCloneURL("pingdotgg/t3code")
-	if err != nil || url != "https://github.com/pingdotgg/t3code.git" || name != "t3code" {
+	url, name, err := workspace.NormalizeCloneURL("akivili-dev/akivili")
+	if err != nil || url != "https://github.com/akivili-dev/akivili.git" || name != "akivili" {
 		t.Fatalf("NormalizeCloneURL shorthand = (%q, %q, %v)", url, name, err)
 	}
 	url, name, err = workspace.NormalizeCloneURL("git@github.com:org/my-repo.git")
@@ -185,7 +185,7 @@ func TestParentBrowsePathAndTabComplete(t *testing.T) {
 	}
 }
 
-func TestProjectPickerEnterNavigatesLikeT3Code(t *testing.T) {
+func TestProjectPickerEnterNavigatesDirectories(t *testing.T) {
 	root := t.TempDir()
 	codeDir := filepath.Join(root, "code")
 	akiviliDir := filepath.Join(codeDir, "Akivili")

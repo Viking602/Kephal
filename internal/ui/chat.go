@@ -10,7 +10,6 @@ import (
 
 	"akivli/internal/app"
 	"akivli/internal/domain"
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -69,7 +68,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 		canvasBg = ui.Transparent
 	}
 	ui.Column(c.Key("new-session-canvas")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(canvasBg).Children(func() {
-		// Centered T3-Code hero + inline composer + subtle workspace metadata strip
+		// Centered hero + inline composer + subtle workspace metadata strip
 		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(24, 24, 56, 24).Children(func() {
 			ui.Column(c).MaxWidth(660).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
 				// 1. Clean centered Brand Hero + headline + project switcher
@@ -100,9 +99,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 					})
 
-					overlay.Popover(c.Key("new-project-menu-pop"), switchBtn, &s.newProjectMenuOpen, overlay.PopoverProps{
-						Placement: overlay.Bottom,
-					}, func() {
+					liquidPopover(c, "new-project-menu-pop", switchBtn, &s.newProjectMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 						ui.Column(c).Width(312).Gap(3).Children(func() {
 							ui.Row(c).FillWidth().Padding(2, 6, 4, 8).AlignItems(ui.Center).Children(func() {
 								ui.Text(c, s.tr("Projects")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Grow(1)
@@ -560,33 +557,29 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 				if len(queued) > 0 {
 					jumpLabel = fmt.Sprintf("%s · %d %s", jumpLabel, len(queued), s.tr("queued short"))
 				}
-				pillShadow := ui.RGBA(15, 23, 42, 0.08)
-				pillTint := ui.RGBA(255, 255, 255, 0.78)
-				pillHoverTint := ui.RGBA(255, 255, 255, 0.92)
-				pillBorder := ui.RGBA(15, 23, 42, 0.10)
+				pillShadow := ui.RGBA(15, 23, 42, 0.14)
+				pillTint := ui.RGBA(255, 255, 255, 0.10)
+				pillHoverTint := ui.RGBA(255, 255, 255, 0.22)
+				pillFallback := ui.RGBA(255, 255, 255, 1.0)
+				pillBorder := liquidGlassBorder(p)
 				if p.Dark {
-					pillShadow = ui.RGBA(0, 0, 0, 0.34)
-					pillTint = p.SurfaceRaised.Alpha(0.74)
-					pillHoverTint = p.SurfaceRaised.Alpha(0.88)
-					pillBorder = p.BorderStrong
+					pillShadow = ui.RGBA(0, 0, 0, 0.44)
+					pillTint = p.SurfaceRaised.Alpha(0.16)
+					pillHoverTint = p.SurfaceRaised.Alpha(0.28)
+					pillFallback = p.SurfaceRaised
 				}
 				ui.Row(c).FillWidth().Justify(ui.Center).Padding(0, 22, 10, 22).PassThrough().Children(func() {
 					jb := ui.ButtonBase(c.Key("jump-latest")).Label(jumpLabel).
 						Radius(999).
-						Border(1, pillBorder).Shadow(0, 4, 14, 0, pillShadow).
+						Border(1, pillBorder).Shadow(0, 6, 18, 0, pillShadow).
 						Cursor(ui.CursorPointer).Transition(motion.Toward(motion.Popup(), motion.Top))
 					tint := pillTint
 					if jb.Hovered() || jb.Pressed() {
 						tint = pillHoverTint
 					}
-					if scrolling {
-						tint.A = 255
-					} else {
-						jb.Material(glass.Blur{Radius: 10})
-					}
+					jb.Material(liquidPillMaterial(p, tint, pillFallback, true, s.themeWave.active))
 					jb.Children(func() {
-						ui.Row(c).Height(30).Padding(0, 13).Gap(5).Radius(999).AlignItems(ui.Center).
-							Background(tint).Children(func() {
+						ui.Row(c).Height(30).Padding(0, 13).Gap(5).Radius(999).AlignItems(ui.Center).Children(func() {
 							ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
 							ui.Text(c, jumpLabel).FontSize(12).FontWeight(520).TextColor(p.Text).SingleLine()
 						})
@@ -622,7 +615,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 	effModel := s.effectiveThreadModel(t)
 	modelLabel := displayModelName(s, t.Runtime, t.Model, s.runtimeSettings.ConfigFor(t.Runtime).Model)
 	effEffort := s.effectiveThreadEffort(t)
-	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(28, 22, bottomInset+20, 22).Children(func() {
+	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(64, 22, bottomInset+20, 22).Children(func() {
 		ui.Column(c).MaxWidth(600).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
 				projectBadge(c, proj, p.Dark, 38)
@@ -718,6 +711,7 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 		// Single critically-damped scroll-glide controller (no child height-clip springs fighting it).
 		v.list.FollowAnimation = &ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0}}
 	}
+	s.syncLiveEntryArrivals(v, reduceMotion)
 	s.syncTurnSettleStates(c, t, v, reduceMotion)
 	s.syncLiveTraceGrace(c, t, v, reduceMotion)
 	if s.syncDisclosureAnims(c, t, v, reduceMotion) {
@@ -783,7 +777,7 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			}
 			s.renderTimelineListRow(c, p, t, v, row)
 		})
-	}).Grow(1).MinHeight(0).Fill().Padding(18, 22, bottomInset, 22).
+	}).Grow(1).MinHeight(0).Fill().Padding(56, 22, bottomInset, 22).
 		TrackScroll(&v.timelineScroll).Label(s.tr("Conversation"))
 }
 
@@ -968,6 +962,58 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, t domain.Thread, v *session
 		c.AnimationFrame()
 	}
 	return anyActive
+}
+
+// syncLiveEntryArrivals seeds pre-existing history IDs on the first non-empty snapshot so
+// loaded history renders immediately at 0 FPS, and tags any assistant or reasoning entry
+// that arrives later during an active (or live-observed) run in v.liveArrived. That way
+// short mid-turn commentary prose or fast reasoning summaries that arrive already marked
+// "completed" alongside the next tool call STILL glide smoothly through streamPacer +
+// 680ms ink bloom instead of slamming onto screen in 0ms.
+func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
+	if v == nil || len(v.history) == 0 {
+		return
+	}
+	if v.knownEntries == nil {
+		v.knownEntries = make(map[string]struct{}, max(len(v.history), 16))
+	}
+	if !v.historySeeded {
+		for _, e := range v.history {
+			v.knownEntries[e.ID] = struct{}{}
+		}
+		v.historySeeded = true
+		return
+	}
+	for _, e := range v.history {
+		if _, seen := v.knownEntries[e.ID]; seen {
+			continue
+		}
+		v.knownEntries[e.ID] = struct{}{}
+		if reduceMotion || (e.Kind != "assistant" && e.Kind != "reasoning") {
+			continue
+		}
+		if e.RunID == "" {
+			continue
+		}
+		active := s.isRunActiveState(e.RunID)
+		if !active && !v.seenLiveRuns[e.RunID] {
+			continue
+		}
+		if v.liveArrived == nil {
+			v.liveArrived = make(map[string]bool, 16)
+		}
+		v.liveArrived[e.ID] = true
+		if e.Kind == "assistant" {
+			if v.streamedRuns == nil {
+				v.streamedRuns = make(map[string]bool, 8)
+			}
+			v.streamedRuns[e.RunID] = true
+			if v.entryRevealing == nil {
+				v.entryRevealing = make(map[string]bool, 16)
+			}
+			v.entryRevealing[e.ID] = true
+		}
+	}
 }
 
 // syncTurnSettleStates orchestrates a silky Live -> Settled transition for completed runs:
@@ -3156,9 +3202,9 @@ func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []
 	panel := ui.PopoverBase(c.Key(key+"/warning-popover"), icon, &state.open, func(panel ui.Element) {
 		width, height := c.Size()
 		panel.AttachTo(icon, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 5, 0).
-			Width(min(400, max(0, width-20))).Padding(5).Radius(9).
-			Background(p.PanelOpaque).Border(1, p.Border)
-		ltheme.TokensOf(c).Elevate(panel, ltheme.BoxShadowSecondary)
+			Width(min(400, max(0, width-20))).Padding(5).Radius(12).Clip().
+			Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+			Shadow(0, 12, 30, 0, liquidGlassShadow(p))
 		ui.Scroll(c.Key(key + "/warning-list")).Label(s.tr("Warnings in this turn")).
 			MaxHeight(min(280, max(0, height-48))).FillWidth().KeepScrollbars(true).Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
@@ -3335,7 +3381,7 @@ func (s *desktop) queuedMessageItem(
 			return
 		}
 
-		// Dashed rounded queued message bubble matching T3 Code
+		// Dashed rounded queued message bubble
 		ui.Column(c).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
 			Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed).Children(func() {
 			if len(r.Skills) > 0 {
@@ -3576,20 +3622,24 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 							},
 						}, 14)
 						pt.Stroke(r, ui.Hex("#24B3A2").Alpha(0.32), 14, 1)
-						// Delicate antique-gold stationery top highlight accent
-						pt.Fill(ui.Rect{X: r.X + 16, Y: r.Y + 0.5, W: min(float32(36), max(float32(0), r.W-32)), H: 1.5}, ui.Hex("#E5C787").Alpha(0.85), 0.75)
 					})
 				} else if p.Nebula {
 					bBorder := p.MessageBorder
+					a0, a1 := float32(0.16), float32(0.10)
+					bdCol := bBorder.Alpha(0.74)
+					if !p.Dark {
+						a0, a1 = 0.24, 0.15
+						bdCol = bBorder
+					}
 					bubble.Draw(func(pt *ui.Painter, r ui.Rect) {
 						pt.FillGradient(r, ui.LinearGradient{
 							Angle: 135,
 							Stops: []ui.GradientStop{
-								{Color: p.PrimaryFill.Alpha(0.33), At: 0},
-								{Color: p.AccentFill.Alpha(0.20), At: 1},
+								{Color: p.PrimaryFill.Alpha(a0), At: 0},
+								{Color: p.AccentFill.Alpha(a1), At: 1},
 							},
 						}, 18)
-						pt.Stroke(r, bBorder, 18, 1)
+						pt.Stroke(r, bdCol, 18, 1)
 					})
 				} else {
 					bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
@@ -3661,7 +3711,9 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			headerName = runtimeName(rt)
 		}
 		isStreaming := isRunActive && row.isStreaming
-		if isStreaming && e.RunID != "" {
+		liveArrived := v != nil && v.liveArrived[e.ID]
+		liveAnimate := isStreaming || liveArrived
+		if liveAnimate && e.RunID != "" {
 			if v.streamedRuns == nil {
 				v.streamedRuns = make(map[string]bool, 8)
 			}
@@ -3672,7 +3724,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		showHeader := !isRunActive && row.forceHeader
 
 		msgReduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-		appearK, seenLive := s.messageAppear(c, e.ID, isStreaming, msgReduceMotion)
+		appearK, seenLive := s.messageAppear(c, e.ID, liveAnimate, msgReduceMotion)
 		asstCol := ui.Column(c.Key("asst-msg-"+e.ID)).Gap(7).Padding(2, 2).MinWidth(0).FillWidth()
 		if appearK < 1 {
 			asstCol.Opacity(appearK)
@@ -3713,10 +3765,15 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			mdEl := s.chatMarkdown(c, t, e.ID+"/md", strings.TrimRight(e.Text, " \t\r\n"), lmarkdown.MarkdownProps{
 				Variant:               lmarkdown.Chat,
 				FullFeaturedCodeBlock: true,
-				Animated:              isStreaming && !msgReduceMotion,
+				Animated:              liveAnimate && !msgReduceMotion,
 				Smoothing:             lmarkdown.Silky,
 				Granularity:           lmarkdown.ByWord,
 			})
+			if liveArrived {
+				// One-shot kick: streamPacer (liveSeen) & fadeUntil now carry the entire
+				// liquid reveal and 680ms ink bloom to completion and settle cleanly at 0 FPS.
+				delete(v.liveArrived, e.ID)
+			}
 			revealed := !isStreaming && chatMarkdownRevealed(mdEl)
 			if v.entryRevealing == nil {
 				v.entryRevealing = make(map[string]bool, 16)
@@ -3775,10 +3832,16 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 								hitLbl = fmt.Sprintf("%.1f%% cache", hitPct)
 							}
 							if hitPct >= 50 {
+								hitBg := p.SuccessSurface.Alpha(0.78)
+								hitFg := p.Success
+								if p.Dark {
+									hitBg = p.Success.Alpha(0.10)
+									hitFg = p.Success.Alpha(0.86)
+								}
 								ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-									Background(p.SuccessSurface.Alpha(0.78)).Children(func() {
+									Background(hitBg).Children(func() {
 									ui.Text(c, hitLbl).Font(defaultAppFont).FontFeatures("tnum").
-										FontSize(10.5).FontWeight(560).TextColor(p.Success).SingleLine()
+										FontSize(10.5).FontWeight(540).TextColor(hitFg).SingleLine()
 								})
 							} else {
 								if len(parts) > 0 || m.TokensPerSec > 0 {
@@ -4199,44 +4262,41 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().Radius(cardRad).Transition(p.Transition)
 			dragOver := s.handleComposerDrop(card, &v.attachments)
 			focused := card.FocusWithin()
-			cardTint := ui.RGBA(255, 255, 255, 0.96)
+			cardTint := ui.RGBA(255, 255, 255, 0.18)
 			if p.Spring {
 				if p.Dark {
-					cardTint = ui.RGBA(24, 30, 50, 0.90)
+					cardTint = ui.RGBA(24, 30, 50, 0.22)
 					if focused {
-						cardTint = ui.RGBA(28, 35, 58, 0.96)
+						cardTint = ui.RGBA(28, 35, 58, 0.30)
 					}
 				} else {
-					cardTint = ui.RGBA(255, 255, 255, 0.95)
+					cardTint = ui.RGBA(255, 255, 255, 0.16)
 					if focused {
-						cardTint = ui.Hex("#FFFFFF")
+						cardTint = ui.RGBA(255, 255, 255, 0.26)
 					}
 				}
 			} else if p.Nebula {
 				if p.Dark {
-					cardTint = ui.RGBA(22, 17, 50, 0.88)
+					cardTint = ui.RGBA(22, 17, 50, 0.20)
 					if focused {
-						cardTint = ui.RGBA(24, 18, 56, 0.95)
+						cardTint = ui.RGBA(24, 18, 56, 0.28)
 					}
 				} else {
-					cardTint = ui.RGBA(242, 241, 248, 0.95)
+					cardTint = ui.RGBA(244, 243, 250, 0.16)
 					if focused {
-						cardTint = ui.Hex("#F1F0F8")
+						cardTint = ui.RGBA(246, 245, 252, 0.26)
 					}
 				}
 			} else if p.Dark {
-				cardTint = ui.RGBA(22, 22, 28, 0.94)
+				cardTint = ui.RGBA(22, 22, 28, 0.24)
 				if focused {
-					cardTint = ui.RGBA(24, 24, 31, 0.98)
+					cardTint = ui.RGBA(24, 24, 31, 0.32)
 				}
 			} else if focused {
-				cardTint = ui.RGBA(255, 255, 255, 0.99)
+				cardTint = ui.RGBA(255, 255, 255, 0.28)
 			}
-			if scrolling {
-				cardTint.A = 255
-			} else {
-				card.Material(glass.Blur{Radius: 8})
-			}
+			_ = scrolling
+			card.Material(liquidDockMaterial(p, cardTint, frostedOpaqueFallback(cardTint), 0.46, s.themeWave.active))
 			paintComposerChrome(card, p, focused, dragOver, cardRad, true)
 
 			var sessSlashTarget slashMenuTarget
@@ -4258,8 +4318,8 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 			}
 
 			card.Children(func() {
-				// Paint text and controls above the dock's background.
-				ui.Column(c).FillWidth().Radius(cardRad).Background(cardTint).Clip().Children(func() {
+				// Paint text and controls cleanly over the frosted glass composer surface.
+				ui.Column(c).FillWidth().Radius(cardRad).Clip().Children(func() {
 					ui.Column(c).FillWidth().Gap(8).Padding(13, 15, 11, 15).Children(func() {
 						if dragOver && p.Nebula {
 							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
@@ -4409,7 +4469,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 							canStop := running && activeRun.State != domain.NeedsReconcile
 							stopping := activeRun.State == domain.Cancelling
 
-							// Composer bottom-right action cluster (T3 Code × Synara):
+							// Composer bottom-right action cluster:
 							// - Running + empty draft: the primary circular slot IS the crisp Stop button!
 							// - Running + draft typed: compact Steer (Codex) + compact Stop + primary Queue/Send button!
 							// - Idle: primary circular Send button.
@@ -4533,9 +4593,13 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 							}
 						})
 					})
-					s.composerStatsBar(c, p, t, sessionStats, activeRun, running)
 				})
 			})
+			if winW, _ := c.Size(); winW < 840 && sessionStats.HasData {
+				ui.Row(c).FillWidth().Padding(4, 2, 0, 2).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+					s.sessionTelemetryPill(c, p, t, sessionStats, activeRun, running, false)
+				})
+			}
 			s.composerSlashMenu(c, p, card, sessSlashTarget)
 		})
 	})
@@ -4569,7 +4633,7 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 		if p.Dark {
 			idleBg = ui.RGBA(24, 30, 50, 0.88)
 			focusBg = ui.RGBA(28, 35, 58, 0.96)
-			idleBd = ui.RGBA(229, 199, 135, 0.24)
+			idleBd = ui.RGBA(255, 255, 255, 0.10)
 		}
 		if !hasInnerFill {
 			if focused {
@@ -4579,40 +4643,52 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 			}
 		}
 		if dragOver {
-			card.Background(p.AccentFill.Alpha(0.08)).Border(1.5, p.AccentFill.Alpha(0.68)).Shadow(0, 0, 22, 0, p.AccentFill.Alpha(0.24))
+			card.Background(p.AccentFill.Alpha(0.08)).Border(1.5, p.AccentFill.Alpha(0.60)).Shadow(0, 0, 20, 0, p.AccentFill.Alpha(0.20))
 			return
 		}
 		if focused {
-			card.Border(1, ui.Transparent).Shadow(0, 8, 26, 0, p.AccentFill.Alpha(0.16))
+			focusStrokeA := float32(0.46)
+			haloA := float32(0.14)
+			topA1, topA2 := float32(0.75), float32(0.85)
+			if p.Dark {
+				focusStrokeA = 0.34
+				haloA = 0.09
+				topA1, topA2 = 0.46, 0.50
+			}
+			card.Border(1, ui.Transparent).Shadow(0, 8, 26, 0, p.AccentFill.Alpha(haloA))
 			card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-				pt.Stroke(r, p.AccentFill.Alpha(0.46), rad, 1.3)
-				pt.Stroke(ui.Rect{X: r.X - 1.5, Y: r.Y - 1.5, W: r.W + 3, H: r.H + 3}, p.AccentFill.Alpha(0.14), rad+1.5, 2.2)
+				pt.Stroke(r, p.AccentFill.Alpha(focusStrokeA), rad, 1.2)
+				pt.Stroke(ui.Rect{X: r.X - 1.5, Y: r.Y - 1.5, W: r.W + 3, H: r.H + 3}, p.AccentFill.Alpha(haloA), rad+1.5, 2.0)
 				// Signature mint -> champagne-gold top hairline accent
 				if r.W > 64 {
-					pt.FillGradient(ui.Rect{X: r.X + 24, Y: r.Y, W: r.W - 48, H: 1.8}, ui.LinearGradient{
+					pt.FillGradient(ui.Rect{X: r.X + 24, Y: r.Y, W: r.W - 48, H: 1.6}, ui.LinearGradient{
 						Angle: 90,
 						Stops: []ui.GradientStop{
-							{Color: ui.Hex("#24B3A2").Alpha(0), At: 0},
-							{Color: ui.Hex("#24B3A2").Alpha(0.75), At: 0.32},
-							{Color: ui.Hex("#E5C787").Alpha(0.85), At: 0.68},
-							{Color: ui.Hex("#E5C787").Alpha(0), At: 1},
+							{Color: ui.Hex("#248F83").Alpha(0), At: 0},
+							{Color: ui.Hex("#248F83").Alpha(topA1), At: 0.32},
+							{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.68},
+							{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
 						},
 					}, 1)
 				}
 			})
 			return
 		}
-		card.Border(1, idleBd).Shadow(0, 10, 28, 0, p.Shadow.Alpha(0.50))
+		card.Border(1, idleBd).Shadow(0, 10, 28, 0, p.Shadow.Alpha(0.45))
 		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
 			// Subtle Scheme B top mint-to-gold hairline ornament on idle composer
 			if r.W > 64 {
+				topA1, topA2 := float32(0.42), float32(0.55)
+				if p.Dark {
+					topA1, topA2 = 0.24, 0.28
+				}
 				pt.FillGradient(ui.Rect{X: r.X + 28, Y: r.Y, W: r.W - 56, H: 1.5}, ui.LinearGradient{
 					Angle: 90,
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#24B3A2").Alpha(0), At: 0},
-						{Color: ui.Hex("#24B3A2").Alpha(0.42), At: 0.35},
-						{Color: ui.Hex("#E5C787").Alpha(0.55), At: 0.65},
-						{Color: ui.Hex("#E5C787").Alpha(0), At: 1},
+						{Color: ui.Hex("#248F83").Alpha(0), At: 0},
+						{Color: ui.Hex("#248F83").Alpha(topA1), At: 0.35},
+						{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.65},
+						{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
 					},
 				}, 0.75)
 			}

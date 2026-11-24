@@ -118,7 +118,7 @@ func normalizedToolBaseName(title string) string {
 	}
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "mcp_") {
-		// Match common MCP delegation suffixes such as mcp_t3-code_delegate_task.
+		// Match common MCP delegation suffixes such as mcp_<server>_delegate_task.
 		for _, suffix := range []string{"_delegate_task", "_task_status", "_task_cancel", "_invoke_subagent", "_send_message", "_manage_subagents"} {
 			if strings.HasSuffix(lower, suffix) {
 				return strings.TrimPrefix(suffix, "_")

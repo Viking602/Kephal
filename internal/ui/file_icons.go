@@ -731,7 +731,7 @@ func chatMarkdownThemeFor(tk *ltheme.Tokens, spring, muted bool, fontSize, lineH
 }
 
 // chatMarkdown renders Markdown with Lobe's chat typography, syntax-highlighted code blocks,
-// T3 Code-style colored inline file-type icons on file links, click-to-open in Workspace,
+// colored inline file-type icons on file links, click-to-open in Workspace,
 // and right-click file actions.
 func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
 	return s.chatMarkdownWith(c, t, key, src, p, false)

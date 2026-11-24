@@ -43,7 +43,7 @@ func demoDesktop() *desktop {
 			LayoutVersion: 2,
 			Language:      "zh-Hans",
 			Appearance:    "dark",
-			Theme:         "t3-code",
+			Theme:         "cobalt",
 			Sidebar:       sidebarDefaultWidth,
 			Main:          62,
 			TerminalSplit: 70,
@@ -113,7 +113,7 @@ func demoDesktop() *desktop {
 			},
 			Threads: []domain.Thread{
 				{
-					ID: "thr-1", ProjectID: "proj-1", Title: "重绘 T3 Code 风格工作台 UI",
+					ID: "thr-1", ProjectID: "proj-1", Title: "重绘工作台桌面 UI",
 					Runtime: "codex", Model: "gpt-6.2-sol", PermissionMode: domain.ModeBypass, Effort: domain.EffortHigh, ServiceTier: domain.TierFast,
 					Branch: "akivli/ui-redesign", Worktree: `C:\Users\dev\AppData\Roaming\akivli\wt\thr-1`,
 				},
@@ -170,10 +170,10 @@ func demoDesktop() *desktop {
 	view := s.session("thr-1")
 	view.loadedDraft = true
 	view.history = []domain.Entry{
-		{Seq: 1, ID: "e-1", RunID: "run-1", Kind: "input", Title: "User", Text: "参考 T3 Code 的布局和质感，用 lobe-mygo 组件库和 ailogo 重绘整个 Akivili 桌面 UI。"},
+		{Seq: 1, ID: "e-1", RunID: "run-1", Kind: "input", Title: "User", Text: "用 lobe-mygo 组件库和 ailogo 重绘整个 Akivili 桌面 UI。"},
 		{Seq: 2, ID: "e-2", RunID: "run-1", Kind: "tool", Title: "Shell · powershell -Command \"go list -m all\"", Status: "completed (0)", Text: "github.com/lobehub/lobe-mygo\ngithub.com/yldm-tech/ai-logo/mygo"},
 		{Seq: 3, ID: "e-3", RunID: "run-1", Kind: "tool", Title: "File changes", Status: "completed", Text: "internal/ui/theme.go\n+func themeConfigFor(preset string) *ltheme.Config"},
-		{Seq: 4, ID: "e-4", RunID: "run-1", Kind: "assistant", Title: "Codex", Text: "已完成整体 UI 重绘，主要改进包括：\n\n- **T3 Code 布局架构**：无边框融合标题栏、可折叠侧边栏（带项目 Monogram 徽章与状态脉动点）、居中 760px 阅读流和底部可拖拽终端抽屉。\n- **Lobe MyGo 组件替换**：全面替换为 `lobe-mygo` 原生组件与内置 Lucide 图标。\n- **AI 品牌标识**：使用 `ai-logo` 渲染 Codex、Claude Code、AGY、Git 与 Chrome 矢量 Logo。\n\n```go\ncfg := themeConfigFor(s.prefs.Theme)\nc.SetTheme(cfg.Theme(dark))\n```"},
+		{Seq: 4, ID: "e-4", RunID: "run-1", Kind: "assistant", Title: "Codex", Text: "已完成整体 UI 重绘，主要改进包括：\n\n- **工作台布局架构**：无边框融合标题栏、可折叠侧边栏（带项目 Monogram 徽章与状态脉动点）、居中 760px 阅读流和底部可拖拽终端抽屉。\n- **Lobe MyGo 组件替换**：全面替换为 `lobe-mygo` 原生组件与内置 Lucide 图标。\n- **AI 品牌标识**：使用 `ai-logo` 渲染 Codex、Claude Code、AGY、Git 与 Chrome 矢量 Logo。\n\n```go\ncfg := themeConfigFor(s.prefs.Theme)\nc.SetTheme(cfg.Theme(dark))\n```"},
 		{Seq: 5, ID: "e-5", RunID: "run-1", Kind: "usage", Title: "Token usage", Text: domain.MarshalUsage(domain.UsageMetrics{
 			TotalTokens:  14820,
 			OutputTokens: 1240,
@@ -226,7 +226,7 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		tt := ui.NewTester(s.view, 1420, 900)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		if !tt.HasText("Akivli") || !tt.HasText("重绘 T3 Code 风格工作台 UI") {
+		if !tt.HasText("Akivili") || !tt.HasText("重绘工作台桌面 UI") {
 			t.Fatal("main workbench did not render expected titles")
 		}
 		saveSnapshot(t, dir, "01-dark-workbench", tt)
@@ -662,7 +662,7 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		s := demoDesktop()
 		s.prefs.Appearance = "light"
 		s.snapshot.Approvals = nil
-		// Open T3 Code style Settings -> Project page on proj-1 (Akivili with Git baseline)
+		// Open Settings -> Project page on proj-1 (Akivili with Git baseline)
 		s.snapshot.Projects[0].GitRoot = s.snapshot.Projects[0].Path
 		s.snapshot.Projects[0].BaseCommit = "deadbeef"
 		s.openProjectSettings("proj-1")
@@ -672,7 +672,7 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		tt.Frame()
 		for _, want := range []string{"设置应用于", "名称", "项目图标", "置顶", "归档", "新会话", "模型", "工作区", "工作副本", "危险操作", "移除项目", "独立工作树"} {
 			if !tt.HasText(want) {
-				t.Fatalf("settings Project page missing expected T3 section %q", want)
+				t.Fatalf("settings Project page missing expected section %q", want)
 			}
 		}
 		saveSnapshot(t, dir, "25-settings-projects-light", tt)
@@ -765,12 +765,12 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 
-		// Open T3 Code searchable project filter popover via real click
+		// Open searchable project filter popover via real click
 		if err := tt.Click("按项目筛选"); err != nil {
 			t.Fatalf("click sidebar project filter trigger: %v", err)
 		}
 		if !s.filterMenuOpen || !tt.HasText("全部项目") || !tt.HasText("仅看运行中") || !tt.HasText("项目设置") {
-			t.Fatalf("sidebar project filter popover did not render expected T3 Code rows (open=%v)", s.filterMenuOpen)
+			t.Fatalf("sidebar project filter popover did not render expected rows (open=%v)", s.filterMenuOpen)
 		}
 		saveSnapshot(t, dir, "29-sidebar-project-filter-light", tt)
 
@@ -930,7 +930,7 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 			{name: "Akivili", fullPath: "D:/code/Akivili"},
 			{name: "cindy", fullPath: "D:/code/cindy"},
 			{name: "lobe-workbench", fullPath: "D:/code/lobe-workbench"},
-			{name: "t3code", fullPath: "D:/code/t3code"},
+			{name: "mygo-studio", fullPath: "D:/code/mygo-studio"},
 		}
 		s.picker.totalMatches = 4
 		tt := ui.NewTester(s.view, 1420, 900)
@@ -963,7 +963,7 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		if !tt.HasText("Akivli") {
+		if !tt.HasText("Akivili") {
 			t.Fatal("macOS light sidebar did not render brand")
 		}
 		saveSnapshot(t, dir, "16-macos-sidebar-light", tt)
@@ -1065,7 +1065,7 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 			{ID: "run-q-2", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase.Add(10 * time.Second),
 				Input: "选择目录这里我很喜欢这种方式 复刻一下 并且注意性能"},
 			{ID: "run-q-1", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase,
-				Input: "并且支持一下像T3CODE一样的直接在应用程序里安装而不是额外还要需要用户去找单独下载安装的方式"},
+				Input: "并且支持一下直接在应用程序里安装而不是额外还要需要用户去找单独下载安装的方式"},
 		}
 		s.snapshot.Runs = append(queuedRuns, s.snapshot.Runs...)
 		tt := ui.NewTester(s.view, 1420, 900)
@@ -1474,7 +1474,7 @@ func TestUIInteractions(t *testing.T) {
 		t.Fatalf("structured ParseUsage failed: %+v ok=%v", m, ok)
 	}
 
-	// T3-Code / Cindy style New Session Canvas + Unified Multi-Provider Model Picker
+	// New Session Canvas + Unified Multi-Provider Model Picker
 	tt.Key(ui.Cmd, ui.KeyN)
 	if !s.composingNew {
 		t.Fatal("Cmd/Ctrl+N did not enter new session canvas")
@@ -3080,7 +3080,7 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	// 6. Switching Light -> Dark must snap selected sidebar card background immediately (no white-on-light flash)
 	s.prefs.Appearance = "dark"
 	tt.Frame()
-	if rect, ok := tt.Find("重绘 T3 Code 风格工作台 UI"); ok {
+	if rect, ok := tt.Find("重绘工作台桌面 UI"); ok {
 		img := tt.Image()
 		px := img.RGBAAt(int(rect.X), int(rect.Y)-10)
 		if px.R > 80 || px.G > 80 || px.B > 90 {

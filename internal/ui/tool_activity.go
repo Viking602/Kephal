@@ -2819,8 +2819,10 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 					bodyCol.Children(func() {
 						for idx, item := range nonEmpty {
 							itemRawLive := isReasoningEntryLive(item, v.history, isRunActive)
+							itemArrived := v != nil && v.liveArrived[item.ID]
+							itemLiveAnim := itemRawLive || itemArrived
 							seg := ui.Box(c.Key(item.ID + "/seg")).FillWidth()
-							if !reduceMotion && idx > 0 && (itemRawLive || live || seenLive) {
+							if !reduceMotion && idx > 0 && (itemLiveAnim || live || seenLive) {
 								seg.Transition(traceCollapseTransition(p, false))
 							}
 							seg.Children(func() {
@@ -2828,10 +2830,13 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 									Variant:     lmarkdown.Chat,
 									FontSize:    12.5,
 									LineHeight:  1.55,
-									Animated:    itemRawLive && !reduceMotion,
+									Animated:    itemLiveAnim && !reduceMotion,
 									Smoothing:   lmarkdown.Silky,
 									Granularity: lmarkdown.ByWord,
 								})
+								if itemArrived {
+									delete(v.liveArrived, item.ID)
+								}
 								if isRunActive && open && v != nil {
 									revealed := !itemRawLive && chatMarkdownRevealed(mdEl)
 									if v.entryRevealing == nil {
@@ -2839,7 +2844,7 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 									}
 									if revealed {
 										delete(v.entryRevealing, item.ID)
-									} else if itemRawLive || v.entryRevealing[item.ID] {
+									} else if itemLiveAnim || v.entryRevealing[item.ID] {
 										v.entryRevealing[item.ID] = true
 									}
 								} else if v != nil {

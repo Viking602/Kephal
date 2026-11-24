@@ -14,7 +14,7 @@ const (
 	ModeAuto             PermissionMode = "auto"
 	ModeFullAccess       PermissionMode = "full-access"
 
-	// DefaultPermissionMode is the default mode for new sessions (matching T3 Code & Synara).
+	// DefaultPermissionMode is the default mode for new sessions.
 	DefaultPermissionMode PermissionMode = ModeFullAccess
 
 	// Legacy aliases kept for compatibility with callers and tests.

@@ -271,7 +271,7 @@ func TestAppServerApprovalsLargeFramesAndInterrupt(t *testing.T) {
 }
 
 func TestBuildArgsModesAndPreview(t *testing.T) {
-	// Default mode (empty) resolves to full-access (T3 Code & Synara default)
+	// Default mode (empty) resolves to full-access
 	args, params, err := BuildArgs(domain.Thread{Worktree: "/repo"}, domain.RuntimeConfig{}, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -57,9 +57,8 @@ func (s *desktop) view(c *ui.Context) {
 	s.panelResetAnim = false
 
 	t, found := s.current()
-	width, _ := c.Size()
+	width, height := c.Size()
 	narrow := width < 840
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	if c.Shortcut(ui.Cmd, ui.KeyK) {
 		if s.paletteOpen {
@@ -133,49 +132,18 @@ func (s *desktop) view(c *ui.Context) {
 	}
 
 	root := ui.Column(c).Fill().TextColor(p.Text)
-	if p.Nebula {
-		// Draw theme atmospheric gradient + glows ONCE on the root canvas.
-		root.Draw(func(pt *ui.Painter, r ui.Rect) {
-			drawThemeBackdropRounded(pt, r, p, 0)
-		})
-	} else {
-		root.Background(p.Canvas)
-	}
+	// Draw the unified Atelier workbench atmospheric backdrop ONCE on the root canvas
+	// for every theme preset (Spring silk, Nebula aurora, and tailored tonal trays).
+	root.Draw(func(pt *ui.Painter, r ui.Rect) {
+		drawThemeBackdropRounded(pt, r, p, 0)
+	})
 	root.Children(func() {
 		if narrow {
 			s.header(c, p, t, found, true)
 			s.noticeBar(c, p)
 			s.compactLayout(c, p, t, found, resetPanels)
-		} else if p.Spring {
-			s.springShell(c, p, t, found, resetPanels)
 		} else {
-			s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
-			shellWrap := ui.Row(c.Key("desktop-shell")).Grow(1).FillWidth().MinHeight(0)
-			sideOpen := !s.prefs.SidebarHidden
-			sideProg := panelRevealProgress(shellWrap, "left-sidebar-open", sideOpen, reduceMotion, false)
-			shellWrap.Children(func() {
-				if sideOpen && sideProg >= 0.995 {
-					ui.Split(c.Key("shell"), &s.prefs.Sidebar, func() {
-						s.sidebar(c, p, false)
-					}, func() {
-						s.mainArea(c, p, t, found, true, resetPanels)
-					}).SplitReset(sidebarDefaultWidth).Grow(1).Fill().MinHeight(0)
-				} else if sideProg > 0.005 {
-					sideW := s.prefs.Sidebar
-					ui.Box(c.Key("left-sidebar-slot")).Width(sideW * sideProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-						ui.Box(c).Width(sideW).FillHeight().MinHeight(0).
-							Opacity(clampF32(sideProg*1.12, 0, 1)).
-							Translate(-(1-sideProg)*22, 0).Children(func() {
-							s.sidebar(c, p, false)
-						})
-					})
-					ui.Box(c.Key("main-area-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
-						s.mainArea(c, p, t, found, sideProg > 0.5, resetPanels)
-					})
-				} else {
-					s.mainArea(c, p, t, found, false, resetPanels)
-				}
-			})
+			s.atelierShell(c, p, t, found, resetPanels)
 		}
 		if s.settings {
 			s.settingsView(c, p, narrow)
@@ -185,6 +153,7 @@ func (s *desktop) view(c *ui.Context) {
 		s.handoffDialog(c, p)
 		s.reviewDialog(c, p)
 		s.imageViewerOverlay(c, p)
+		s.renderThemeRevealWave(c, p, width, height)
 	})
 	s.persistLayout()
 }
@@ -891,7 +860,7 @@ func filterCheckIcon(checked bool) *ui.SVG {
 	return nil
 }
 
-// sidebarProjectFilterPopover renders T3 Code's searchable project scope filter:
+// sidebarProjectFilterPopover renders the searchable project scope filter:
 // the trigger icon transforms into the selected project's icon (or stacked icons for multi-select),
 // and each row exposes hover Project Settings (⚙) and Pin (📌) controls.
 func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...bool) {
@@ -918,16 +887,16 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 	trigger := ui.ButtonBase(c.Key("sidebar-filter-menu")).Label(s.tr("Filter threads by project")).
 		Cursor(ui.CursorPointer).Transition(p.Transition)
 	if isWide {
-		// Nebula sidebar: one full-width, searchable project selector instead of chips,
-		// so it scales to any number of projects.
-		trigger.FillWidth().Height(30).Padding(0, 8, 0, 9).Gap(7).Radius(9).AlignItems(ui.Center).Border(1, p.Border)
+		// Unified searchable project selector matching the 32px / Radius 9 control family.
+		trigger.FillWidth().Height(32).Padding(0, 9, 0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
+			Background(p.SidebarControl).Border(1, p.Border)
 		switch {
 		case s.filterMenuOpen:
-			trigger.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
+			trigger.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
 		case len(selectedProjects) > 0:
-			trigger.Background(p.AccentSurface).BorderColor(p.Accent.Alpha(0.35))
+			trigger.Background(p.AccentSurface).BorderColor(p.AccentFill.Alpha(0.35))
 		case trigger.Hovered():
-			trigger.Background(p.Surface).BorderColor(p.BorderStrong)
+			trigger.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
 		}
 		label := s.tr("All projects")
 		switch {
@@ -951,8 +920,8 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 				ui.Icon(c, lucide.Folder()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
 			}
 			ui.Text(c, label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-			ui.Icon(c, lucide.ChevronsUpDown()).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
+			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle.Alpha(0.82)).SingleLine().Shrink(0)
+			ui.Icon(c, lucide.ChevronsUpDown()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 		})
 	} else {
 		trigger.Size(26, 26).Radius(6).Center().Shrink(0)
@@ -1004,12 +973,13 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 
 	ui.PopoverBase(c.Key("sidebar-filter-pop"), trigger, &s.filterMenuOpen, func(panel ui.Element) {
 		panel.AttachTo(trigger, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(284).Radius(12).Background(p.PanelOpaque).Border(1, p.Border).
-			Shadow(0, 12, 34, 0, p.Shadow).Clip().TextColor(p.Text)
+		panel.Width(284).Radius(14).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
+			Clip().TextColor(p.Text).Transition(motion.Popup())
 
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
-				// Top search input (T3 Code ComboboxSearchInput)
+				// Top search input (ComboboxSearchInput)
 				ui.Row(c).FillWidth().Height(38).Padding(0, 10).Gap(7).AlignItems(ui.Center).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 					ui.Icon(c, lucide.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
@@ -1343,22 +1313,20 @@ func (s *desktop) splitInboxThreads(query string) (active, settled []domain.Thre
 func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread, query string, now time.Time) {
 	open := query != "" || !s.prefs.SettledCollapsed
 	ui.Column(c.Key("settled-section")).Shrink(0).FillWidth().
-		BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder).
-		Padding(4, 8, 6, 8).Gap(4).Children(func() {
+		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
+		Padding(6, 6, 4, 6).Gap(4).Children(func() {
 		hdrLabel := fmt.Sprintf("%s · %d", s.tr("Settled"), len(items))
-		hdr := ui.ButtonBase(c.Key("settled-toggle")).Label(s.tr("Settled")).FillWidth().Height(30).
-			Padding(0, 8).Gap(6).Radius(8).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-		if hdr.Hovered() || open {
+		hdr := ui.ButtonBase(c.Key("settled-toggle")).Label(s.tr("Settled")).FillWidth().Height(28).
+			Padding(0, 8).Gap(6).Radius(8).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+		if hdr.Hovered() {
 			hdr.Background(p.SidebarRowHover)
 		}
+		prog := hdr.Animate("settled-fold", boolToF32(open), 200*time.Millisecond)
 		hdr.Children(func() {
-			ui.Text(c, hdrLabel).FontSize(11.5).FontWeight(620).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+			ui.Text(c, hdrLabel).FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 			ui.Spacer(c)
-			glyph := "▸"
-			if open {
-				glyph = "▾"
-			}
-			ui.Text(c, glyph).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+			ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.85)).
+				Shrink(0).Rotate(90 * prog)
 		}).OnClick(func() { s.prefs.SettledCollapsed = !s.prefs.SettledCollapsed })
 
 		if open {
@@ -1877,14 +1845,16 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 		// Spec 5.9, 30-command-palette: 600px opaque Nebula modal, 48px search header + Esc,
 		// 10.5/650 group headers, 34px rows, 30px keyboard footer.
 		ui.Overlay(c.Key("command-palette"), func() {
-			ov := ui.Column(c.Key("command-palette-scrim")).Fill().Background(nebulaModalBackdropColor(p.Dark)).
+			ov := ui.Column(c.Key("command-palette-scrim")).Fill().
+				Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).
 				AlignItems(ui.Center).Justify(ui.Start).Padding(110, 20, 20, 20)
 			if ov.OverlayShortcut(0, ui.KeyEscape) {
 				s.paletteOpen = false
 			}
 			ov.Children(func() {
-				card := ui.Column(c.Key("command-palette-card")).Width(600).MaxWidth(600).Radius(12).
-					Background(p.PanelOpaque).Border(1, p.BorderStrong).Shadow(0, 30, 80, 0, p.Shadow).Clip()
+				card := ui.Column(c.Key("command-palette-card")).Width(600).MaxWidth(600).Radius(16).
+					Material(liquidDialogMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+					Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip()
 				if card.PressedOutside() {
 					s.paletteOpen = false
 				}
@@ -2116,13 +2086,15 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 	if p.Nebula {
 		if s.needsConfirm {
 			ui.Overlay(c.Key("confirm-modal"), func() {
-				ov := ui.Column(c.Key("confirm-modal-scrim")).Fill().Background(nebulaModalBackdropColor(p.Dark)).Center().Padding(20)
+				ov := ui.Column(c.Key("confirm-modal-scrim")).Fill().
+					Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).Center().Padding(20)
 				if ov.OverlayShortcut(0, ui.KeyEscape) {
 					s.needsConfirm = false
 				}
 				ov.Children(func() {
-					card := ui.Column(c.Key("confirm-modal-card")).Width(440).MaxWidth(440).Padding(20).Gap(14).Radius(16).
-						Background(p.PanelOpaque).Border(1, p.BorderStrong).Shadow(0, 30, 80, 0, p.Shadow)
+					card := ui.Column(c.Key("confirm-modal-card")).Width(440).MaxWidth(440).Padding(20).Gap(14).Radius(18).
+						Material(liquidDialogMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+						Shadow(0, 30, 80, 0, liquidGlassShadow(p))
 					if card.PressedOutside() {
 						s.needsConfirm = false
 					}

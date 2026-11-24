@@ -30,9 +30,12 @@ import (
 )
 
 const (
-	sidebarMinWidth     float32 = 278
-	sidebarDefaultWidth float32 = 278
-	sidebarMaxWidth     float32 = 420
+	atelierRailWidth     float32 = 48
+	sidebarSnapThreshold float32 = 148
+	sidebarExpandDragMin float32 = 108
+	sidebarMinWidth      float32 = 216
+	sidebarDefaultWidth  float32 = 264
+	sidebarMaxWidth      float32 = 380
 )
 
 func clampSidebarWidth(w float32) float32 {
@@ -43,6 +46,18 @@ func clampSidebarWidth(w float32) float32 {
 		return sidebarMaxWidth
 	}
 	return w
+}
+
+const defaultGlassTransparency = 60
+
+func clampGlassTransparency(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }
 
 type prefs struct {
@@ -58,6 +73,7 @@ type prefs struct {
 	SettledCollapsed             bool
 	ProjectsCollapsed            bool
 	ReduceMotion                 bool
+	GlassTransparency            *int
 	FavoriteModels               map[string]bool
 	PinnedAgents                 []string
 	HiddenAgents                 []string
@@ -68,7 +84,23 @@ type prefs struct {
 	WindowCustomSize             bool
 }
 
+func (p prefs) glassTransparency() int {
+	if p.GlassTransparency == nil {
+		return defaultGlassTransparency
+	}
+	return clampGlassTransparency(*p.GlassTransparency)
+}
+
+func (p *prefs) setGlassTransparency(v int) {
+	clamped := clampGlassTransparency(v)
+	p.GlassTransparency = &clamped
+}
+
 func clonePrefs(p prefs) prefs {
+	if p.GlassTransparency != nil {
+		v := clampGlassTransparency(*p.GlassTransparency)
+		p.GlassTransparency = &v
+	}
 	p.Settled = maps.Clone(p.Settled)
 	p.FavoriteModels = maps.Clone(p.FavoriteModels)
 	p.PinnedAgents = slices.Clone(p.PinnedAgents)
@@ -94,6 +126,7 @@ func prefsEqual(a, b prefs) bool {
 		a.SettledCollapsed == b.SettledCollapsed &&
 		a.ProjectsCollapsed == b.ProjectsCollapsed &&
 		a.ReduceMotion == b.ReduceMotion &&
+		a.glassTransparency() == b.glassTransparency() &&
 		a.LastRuntime == b.LastRuntime &&
 		a.LastModel == b.LastModel &&
 		a.WindowWidth == b.WindowWidth &&
@@ -129,6 +162,9 @@ type sessionView struct {
 	seenLiveRuns          map[string]bool
 	seenLiveReasoning     map[string]bool
 	streamedRuns          map[string]bool
+	historySeeded         bool
+	knownEntries          map[string]struct{}
+	liveArrived           map[string]bool
 	entryRevealing        map[string]bool
 	turnSettle            map[string]*runSettleState
 	disclosureAnims       map[string]*disclosureAnim
@@ -195,12 +231,20 @@ type desktop struct {
 	selected                     string
 	lastRenderedThreadID         string
 	panelResetAnim               bool
+	sidebarDragActive            bool
+	sidebarDragMoved             bool
+	sidebarDragRawW              float32
+	sidebarDragStartCollapsed    bool
 	project                      string
 	sessions                     map[string]*sessionView
 	panels                       map[string]*panelView
 	editStatsCache               map[string]cachedEditStats
 	timelineCache                timelineCache
 	lastThemeKey                 string
+	themeSnapFrames              int
+	themeWave                    themeWaveState
+	glassSliderVal               float64
+	glassSliderDragging          bool
 	prefs                        prefs
 	lastPrefs                    prefs
 	draftTimer                   *time.Timer
@@ -395,18 +439,18 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	if s.prefs.LayoutVersion < 3 {
 		s.prefs.LayoutVersion = 3
 		s.prefs.SettledCollapsed = true
-		if s.prefs.Theme == "" || s.prefs.Theme == "t3-code" {
+		if !isValidThemePreset(s.prefs.Theme) {
 			s.prefs.Theme = "nebula"
 		}
 	}
 	if s.prefs.LayoutVersion < 4 {
 		s.prefs.LayoutVersion = 4
-		if s.prefs.Theme == "" || s.prefs.Theme == "nebula" || s.prefs.Theme == "t3-code" {
+		if !isValidThemePreset(s.prefs.Theme) || s.prefs.Theme == "nebula" || s.prefs.Theme == "cobalt" {
 			s.prefs.Theme = "spring-missive"
 			s.prefs.Appearance = "light"
 		}
 	}
-	if s.prefs.Theme == "" {
+	if !isValidThemePreset(s.prefs.Theme) {
 		s.prefs.Theme = "spring-missive"
 	}
 	if s.prefs.TerminalSplit == 0 {
@@ -1321,7 +1365,7 @@ func (s *desktop) openNew() {
 	activeProj := s.projectFor(s.project)
 
 	// Prefer project-specific default runtime/model/effort/speed when configured;
-	// otherwise remember last-used available runtime + model just like T3 Code.
+	// otherwise remember last-used available runtime + model.
 	chosenRT := ""
 	if activeProj.DefaultRuntime != "" && s.probes[activeProj.DefaultRuntime].Available {
 		chosenRT = activeProj.DefaultRuntime
@@ -2164,7 +2208,7 @@ func (s *desktop) applyProjectUpdatedLocally(params app.ProjectUpdateParams) {
 		if params.Archived != nil {
 			pr.Archived = *params.Archived
 			if pr.Archived {
-				// Archived projects are removed from active sidebar filters (matching T3 Code).
+				// Archived projects are removed from active sidebar filters.
 				if s.filterProject == pr.ID {
 					s.filterProject = ""
 				}

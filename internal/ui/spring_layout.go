@@ -9,11 +9,12 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func (s *desktop) springOpenNewSession() {
+func (s *desktop) atelierOpenNewSession() {
 	if len(s.snapshot.Projects) == 0 {
 		s.pickProject()
 		return
@@ -37,7 +38,7 @@ func (s *desktop) springOpenNewSession() {
 	s.openNewFor(targetProj)
 }
 
-func (s *desktop) springChangeStats(t domain.Thread, found bool) (files, added, removed int) {
+func (s *desktop) atelierChangeStats(t domain.Thread, found bool) (files, added, removed int) {
 	if !found {
 		return 0, 0, 0
 	}
@@ -53,136 +54,322 @@ func (s *desktop) springChangeStats(t domain.Thread, found bool) (files, added, 
 	return files, added, removed
 }
 
-// springShell renders the Spring Missive v2 "Floating Porcelain Atelier" 4-zone layout:
-//  1. Full-width unified frameless top command bar (brand + branch pill | mode switcher | quota + dock toggle)
-//  2. Far-left 42px floating activity rail (+ FAB, chats, workspace, subagents | search, theme, settings)
-//  3. Calm borderless session shelf resting directly on the silver-ash plaid tray
-//  4. Elevated floating ivory porcelain main stage island (+ collapsible right workspace/subagent islands)
-func (s *desktop) springShell(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
+// atelierShell renders the unified fused workbench shell shared across ALL color themes
+// (Spring Missive, Nebula Glass, and all coding presets):
+//  1. Full-width unified frameless top command bar (brand + branch chip + nav | quota + panel toggles)
+//  2. Single freely resizable left sidebar card that magnetically snaps into a 48px floating icon rail
+//  3. Elevated floating main stage island (+ collapsible right workspace & subagent floating islands)
+func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
 	winW, winH := c.Size()
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	chrome := resolveAtelierChrome(p)
 
-	s.springTopCommandBar(c, p, t, found)
+	s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
+	maxSideW := clampF32(winW*0.38, sidebarMinWidth, sidebarMaxWidth)
+	expandedTargetW := min(s.prefs.Sidebar, maxSideW)
+
+	s.atelierTopCommandBar(c, p, chrome, t, found)
 	s.noticeBar(c, p)
 
-	body := ui.Row(c.Key("spring-atelier-body")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).
-		Padding(8, 8, 8, 8).Gap(8)
+	body := ui.Row(c.Key("atelier-body")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).
+		Padding(10, 10, 10, 10).Gap(0)
 
-	shelfOpen := !s.prefs.SidebarHidden
-	shelfProg := panelRevealProgress(body, "spring-shelf-open", shelfOpen, reduceMotion, false)
-	wsOpen := s.prefs.ShowWorkspace && found && !s.composingNew
-	wsProg := panelRevealProgress(body, "spring-ws-open", wsOpen, reduceMotion, resetPanels)
-	subOpen := s.subagentPanelOpen && found && !s.composingNew
-	subProg := panelRevealProgress(body, "spring-sub-open", subOpen, reduceMotion, resetPanels)
-
-	shelfW := clampF32(s.prefs.Sidebar-62, 200, 310)
-	if shelfW < 200 {
-		shelfW = 216
+	// Compute current sidebar width: direct pointer tracking while dragging, smooth SoftEase
+	// morphing between expanded width [216..380] and 48px minimal icon rail otherwise.
+	var curSideW float32
+	if s.sidebarDragActive {
+		curSideW = clampF32(s.sidebarDragRawW, atelierRailWidth, maxSideW)
+		body.Jump("atelier-sidebar-w", curSideW)
+	} else {
+		targetW := expandedTargetW
+		dur := sidePanelOpenDur
+		if s.prefs.SidebarHidden {
+			targetW = atelierRailWidth
+			dur = sidePanelCloseDur
+		}
+		if reduceMotion {
+			curSideW = body.Jump("atelier-sidebar-w", targetW)
+		} else {
+			curSideW = clampF32(body.AnimateTo("atelier-sidebar-w", targetW, ui.Animation{
+				Duration: dur,
+				Ease:     motion.SoftEase,
+			}), atelierRailWidth, maxSideW)
+		}
 	}
 
+	wsOpen := s.prefs.ShowWorkspace && found && !s.composingNew
+	wsProg := panelRevealProgress(body, "atelier-ws-open", wsOpen, reduceMotion, resetPanels)
+	subOpen := s.subagentPanelOpen && found && !s.composingNew
+	subProg := panelRevealProgress(body, "atelier-sub-open", subOpen, reduceMotion, resetPanels)
+
 	body.Children(func() {
-		// ── Zone 2A: Slim Far-Left Floating Activity Rail (42px) ──
-		s.springActivityRail(c, p, t, found)
+		// ── Zone 2: Single Morphing Sidebar Card (Expanded <-> 48px Minimal Icon Rail) ──
+		s.atelierMorphSidebar(c, p, chrome, t, found, curSideW, expandedTargetW)
 
-		// ── Zone 2B: Calm Borderless Session Shelf on L0 Plaid Tray ──
-		if shelfOpen && shelfProg >= 0.995 {
-			ui.Box(c.Key("spring-shelf-slot")).Width(shelfW).FillHeight().MinHeight(0).Shrink(0).Children(func() {
-				s.springSessionShelf(c, p)
-			})
-		} else if shelfProg > 0.005 {
-			ui.Box(c.Key("spring-shelf-anim")).Width(shelfW * shelfProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-				ui.Box(c).Width(shelfW).FillHeight().MinHeight(0).
-					Opacity(clampF32(shelfProg*1.12, 0, 1)).
-					Translate(-(1-shelfProg)*18, 0).Children(func() {
-					s.springSessionShelf(c, p)
-				})
-			})
-		}
+		// ── Interactive 10px Resize Gutter with Magnetic Snap Feedback ──
+		s.atelierResizeGutter(c, p, chrome, curSideW, maxSideW)
 
-		// ── Zone 3 & 4: Main Floating Porcelain Island + Collapsible Right Islands ──
-		renderMainAndRight := func() {
-			s.springMainIsland(c, p, t, found, winH, reduceMotion, resetPanels)
-		}
+		// ── Zone 3 & 4: Main Stage Floating Island + Collapsible Right Floating Islands ──
+		ui.Row(c.Key("atelier-stage-wrap")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Gap(10).Children(func() {
+			renderMain := func() {
+				s.atelierMainIsland(c, p, chrome, t, found, winH, reduceMotion, resetPanels)
+			}
 
-		if wsOpen && wsProg >= 0.995 {
-			// Draggable split between Main Porcelain Island and Right Workspace Floating Island
-			ui.SplitPercent(c.Key("spring-workspace-split"), &s.prefs.Main,
-				func() {
-					ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 4, 0, 0).Children(renderMainAndRight)
-				},
-				func() {
-					ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 0, 0, 4).Children(func() {
-						s.springFloatingRightIsland(c, p, "spring-ws-island", func() {
+			if wsOpen && wsProg >= 0.995 {
+				ui.SplitPercent(c.Key("atelier-workspace-split"), &s.prefs.Main,
+					func() {
+						ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 4, 0, 0).Children(renderMain)
+					},
+					func() {
+						ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 0, 0, 4).Children(func() {
+							s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
+								s.workspace(c, p, t)
+							})
+						})
+					},
+				).Grow(1).Fill().MinWidth(0).MinHeight(0)
+			} else if wsProg > 0.005 && found && !s.composingNew {
+				availW := max(winW-curSideW-30, 420)
+				wsTargetW := clampF32(availW*(1-s.prefs.Main/100), 270, max(310, availW*0.58))
+				ui.Box(c.Key("atelier-main-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
+				ui.Box(c.Key("atelier-ws-anim")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+					ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
+						Opacity(clampF32(wsProg*1.15, 0, 1)).
+						Translate((1-wsProg)*22, 0).Children(func() {
+						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-anim", func() {
 							s.workspace(c, p, t)
 						})
 					})
-				},
-			).Grow(1).Fill().MinWidth(0).MinHeight(0)
-		} else if wsProg > 0.005 && found && !s.composingNew {
-			availW := max(winW-66-shelfW*shelfProg, 420)
-			wsTargetW := clampF32(availW*(1-s.prefs.Main/100), 270, max(310, availW*0.58))
-			ui.Box(c.Key("spring-main-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMainAndRight)
-			ui.Box(c.Key("spring-ws-anim")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-				ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
-					Opacity(clampF32(wsProg*1.15, 0, 1)).
-					Translate((1-wsProg)*22, 0).Children(func() {
-					s.springFloatingRightIsland(c, p, "spring-ws-island-anim", func() {
-						s.workspace(c, p, t)
+				})
+			} else {
+				ui.Box(c.Key("atelier-main-only")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
+			}
+
+			if subProg > 0.005 && found && !s.composingNew {
+				const panelW = float32(412)
+				ui.Box(c.Key("atelier-sub-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+					ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
+						Opacity(clampF32(subProg*1.15, 0, 1)).
+						Translate((1-subProg)*22, 0).Children(func() {
+						s.atelierFloatingRightIsland(c, p, chrome, "atelier-sub-island", func() {
+							s.subagentPanel(c, p, t, s.sessions[t.ID], false)
+						})
 					})
 				})
+			}
+		})
+	})
+}
+
+// atelierMorphSidebar renders the single floating left sidebar card that freely resizes
+// between [216..380] and smoothly morphs into the 48px minimal icon rail when collapsed.
+func (s *desktop) atelierMorphSidebar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, curW, expandedTargetW float32) {
+	sbLightA, sbDarkA := float32(0.76), float32(0.76)
+	if p.Nebula && !p.Spring {
+		sbLightA, sbDarkA = 0.68, 0.68
+	}
+	card := ui.Box(c.Key("atelier-sidebar-card")).Width(curW).FillHeight().MinHeight(0).Shrink(0).
+		Radius(14).Clip().
+		Material(translucentGlassMaterial(p, chrome.SidebarBg, sbLightA, sbDarkA)).
+		Border(1, chrome.SidebarBorder).
+		Shadow(0, 4, 18, 0, chrome.SidebarShadow)
+
+	settledCollapsed := !s.sidebarDragActive && s.prefs.SidebarHidden && curW <= atelierRailWidth+1.5
+	settledExpanded := !s.sidebarDragActive && !s.prefs.SidebarHidden && curW >= expandedTargetW-1.5
+
+	card.Children(func() {
+		if settledCollapsed {
+			ui.Box(c.Key("atelier-sb-rail-layer")).Fill().MinHeight(0).Children(func() {
+				s.atelierMinimalRail(c, p, chrome, t, found)
 			})
-		} else {
-			ui.Box(c.Key("spring-main-only")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMainAndRight)
+			return
+		}
+		if settledExpanded {
+			ui.Box(c.Key("atelier-sb-expanded-layer")).Fill().MinHeight(0).Children(func() {
+				s.atelierExpandedSidebar(c, p, chrome, t, found)
+			})
+			return
 		}
 
-		if subProg > 0.005 && found && !s.composingNew {
-			const panelW = float32(412)
-			ui.Box(c.Key("spring-sub-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-				ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
-					Opacity(clampF32(subProg*1.15, 0, 1)).
-					Translate((1-subProg)*22, 0).Children(func() {
-					s.springFloatingRightIsland(c, p, "spring-sub-island", func() {
-						s.subagentPanel(c, p, t, s.sessions[t.ID], false)
-					})
-				})
+		// Mid-drag or mid-animation crossfade between expanded sidebar and 48px minimal rail.
+		// During programmatic/magnetic snap transitions, lock inner width to expandedTargetW so
+		// session rows clip cleanly without triggering horizontal re-layout jitter; during live
+		// drags, track max(curW, sidebarMinWidth) fluidly.
+		innerW := expandedTargetW
+		if s.sidebarDragActive {
+			innerW = max(curW, sidebarMinWidth)
+		}
+		contentAlpha := clampF32((curW-64)/116, 0, 1)
+		railAlpha := clampF32((152-curW)/84, 0, 1)
+		if contentAlpha > 0.01 {
+			ui.Box(c.Key("atelier-sb-expanded-layer")).Absolute().Top(0).Bottom(0).Left(0).
+				Width(innerW).MinHeight(0).Opacity(contentAlpha).Children(func() {
+				s.atelierExpandedSidebar(c, p, chrome, t, found)
+			})
+		}
+		if railAlpha > 0.01 {
+			ui.Box(c.Key("atelier-sb-rail-layer")).Absolute().Top(0).Bottom(0).Left(0).
+				Width(atelierRailWidth).MinHeight(0).Opacity(railAlpha).Children(func() {
+				s.atelierMinimalRail(c, p, chrome, t, found)
 			})
 		}
 	})
 }
 
-func (s *desktop) springFloatingRightIsland(c *ui.Context, p palette, key string, content func()) {
-	bd := p.Border
-	bg := p.SurfaceRaised
-	sh := p.Shadow.Alpha(0.45)
-	if p.Dark {
-		bg = ui.Hex("#161C2E")
-		bd = ui.RGBA(255, 255, 255, 0.11)
-		sh = ui.RGBA(0, 0, 0, 0.42)
+// atelierResizeGutter renders the 10px interactive channel between the morphing sidebar
+// and main stage island, supporting live drag resizing, <148px magnetic snap to 48px rail,
+// >=108px drag-out expansion, double-click width reset, and keyboard arrow resizing.
+func (s *desktop) atelierResizeGutter(c *ui.Context, p palette, chrome atelierChrome, curW, maxSideW float32) {
+	gutter := ui.Box(c.Key("atelier-sidebar-splitter")).Width(10).FillHeight().MinHeight(0).Shrink(0).
+		Focusable().Role(ui.RoleSplitter).Label(s.tr("Resize sidebar")).Cursor(ui.CursorResizeEW)
+
+	if gutter.DoubleClicked() {
+		s.sidebarDragActive = false
+		s.sidebarDragMoved = false
+		s.prefs.SidebarHidden = false
+		s.prefs.Sidebar = sidebarDefaultWidth
+	} else {
+		if gutter.Shortcut(0, ui.KeyLeft) {
+			if !s.prefs.SidebarHidden {
+				next := s.prefs.Sidebar - 16
+				if next < sidebarMinWidth {
+					s.prefs.SidebarHidden = true
+				} else {
+					s.prefs.Sidebar = clampSidebarWidth(next)
+				}
+			}
+		}
+		if gutter.Shortcut(0, ui.KeyRight) {
+			if s.prefs.SidebarHidden {
+				s.prefs.SidebarHidden = false
+			} else {
+				s.prefs.Sidebar = clampSidebarWidth(min(s.prefs.Sidebar+16, maxSideW))
+			}
+		}
+
+		dx, _, held := gutter.Dragged()
+		_, _, ended := gutter.DragEnded()
+		canceled := gutter.PressCanceled()
+
+		if held {
+			if !s.sidebarDragActive {
+				s.sidebarDragActive = true
+				s.sidebarDragMoved = false
+				s.sidebarDragStartCollapsed = s.prefs.SidebarHidden
+				s.sidebarDragRawW = curW
+			}
+			if dx != 0 {
+				s.sidebarDragMoved = true
+				s.sidebarDragRawW += dx
+				liveW := clampF32(s.sidebarDragRawW, atelierRailWidth, maxSideW)
+				// Remember valid expanded width live while preserving >= sidebarMinWidth
+				// whenever the user drags down into the magnetic collapse zone.
+				if liveW >= sidebarMinWidth {
+					s.prefs.Sidebar = clampSidebarWidth(liveW)
+				}
+			}
+		} else if s.sidebarDragActive || ended || canceled {
+			if s.sidebarDragActive && s.sidebarDragMoved && !canceled {
+				liveW := clampF32(s.sidebarDragRawW, atelierRailWidth, maxSideW)
+				if !s.sidebarDragStartCollapsed {
+					if liveW < sidebarSnapThreshold {
+						s.prefs.SidebarHidden = true
+					} else {
+						s.prefs.SidebarHidden = false
+						s.prefs.Sidebar = clampSidebarWidth(max(liveW, sidebarMinWidth))
+					}
+				} else {
+					if liveW >= sidebarExpandDragMin {
+						s.prefs.SidebarHidden = false
+						if liveW >= sidebarMinWidth {
+							s.prefs.Sidebar = clampSidebarWidth(liveW)
+						}
+					} else {
+						s.prefs.SidebarHidden = true
+					}
+				}
+			}
+			s.sidebarDragActive = false
+			s.sidebarDragMoved = false
+		}
 	}
-	ui.Column(c.Key(key)).Fill().MinWidth(0).MinHeight(0).Radius(14).Clip().
-		Background(bg).Border(1, bd).Shadow(0, 6, 20, 0, sh).Children(content)
+
+	hov := gutter.Hovered()
+	focused := gutter.FocusVisible()
+	dragging := s.sidebarDragActive && s.sidebarDragMoved
+	inSnapZone := dragging && ((!s.sidebarDragStartCollapsed && curW < sidebarSnapThreshold) ||
+		(s.sidebarDragStartCollapsed && curW >= sidebarExpandDragMin))
+
+	gutter.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if !hov && !dragging && !focused {
+			return
+		}
+		pillW := float32(3)
+		pillH := float32(44)
+		col := p.BorderStrong.Alpha(0.75)
+		if dragging {
+			pillH = 58
+			col = p.AccentFill
+		}
+		if inSnapZone {
+			pillW = 3.5
+			pillH = 68
+			col = chrome.RibbonGrad[0]
+		} else if focused && !dragging {
+			col = p.AccentFill.Alpha(0.85)
+		}
+		pr := ui.Rect{
+			X: r.X + (r.W-pillW)/2,
+			Y: r.Y + (r.H-pillH)/2,
+			W: pillW,
+			H: min(pillH, max(float32(0), r.H-24)),
+		}
+		if pr.H > 0 {
+			pt.Fill(pr, col, pillW/2)
+		}
+	})
 }
 
-// springTopCommandBar renders Zone 1: the full-width unified frameless top bar.
-func (s *desktop) springTopCommandBar(c *ui.Context, p palette, t domain.Thread, found bool) {
+func (s *desktop) atelierFloatingRightIsland(c *ui.Context, p palette, chrome atelierChrome, key string, content func()) {
+	ui.Column(c.Key(key)).Fill().MinWidth(0).MinHeight(0).Radius(14).Clip().
+		Material(translucentGlassMaterial(p, chrome.RightIslandBg, 0.86, 0.84)).
+		Border(1, chrome.RightIslandBd).
+		Shadow(0, 6, 20, 0, chrome.RightIslandSh).Children(content)
+}
+
+// atelierTopCommandBar renders Zone 1: the full-width unified frameless top command bar.
+// Optically aligns brand crest, wordmark, and navigation controls to the macOS traffic-light axis.
+func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool) {
 	bar := c.TitleBar()
-	barH := max(bar.Height, 44)
-	leftPad := float32(12)
-	if bar.Left > 0 {
-		leftPad = max(leftPad, bar.Left+12)
+	barH := max(bar.Height, 46)
+	padTop := float32(2)
+	padBot := float32(0)
+	if bar.Left > 0 && bar.Height > 0 {
+		// Center controls on exact macOS traffic-light axis (bar.Height / 2).
+		barH = max(bar.Height, 44)
+		padTop = 0
+		padBot = max(float32(0), barH-bar.Height)
 	}
-	rightPad := float32(12)
+	leftPad := float32(14)
+	if bar.Left > 0 {
+		leftPad = max(leftPad, bar.Left+14)
+	}
+	rightPad := float32(14)
 	if bar.Right > 0 {
 		rightPad = max(rightPad, bar.Right+10)
 	}
 	winW, _ := c.Size()
-	changeFiles, _, _ := s.springChangeStats(t, found)
 
-	ui.Row(c.Key("spring-cmd-topbar")).FillWidth().Height(barH).Padding(3, rightPad, 0, leftPad).Gap(10).
+	topLightA, topDarkA := float32(0.72), float32(0.70)
+	if p.Nebula && !p.Spring {
+		topLightA, topDarkA = 0.58, 0.56
+	}
+	ui.Row(c.Key("atelier-cmd-topbar")).FillWidth().Height(barH).Padding(padTop, rightPad, padBot, leftPad).Gap(10).
 		AlignItems(ui.Center).Shrink(0).
-		Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).DragWindow().Children(func() {
-		// ── Left: Crystal Starlight Crest + Akivili + | + Project/Branch Pill + Nav ──
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+		Material(translucentGlassMaterial(p, chrome.TopbarBg, topLightA, topDarkA)).
+		BorderWidth(0, 0, 1, 0).BorderColor(chrome.TopbarBorder).DragWindow().Children(func() {
+		// ── Left: Brand Crest + Akivili + | + Project/Branch Chip + Nav ──
+		ui.Row(c).Gap(9).AlignItems(ui.Center).Shrink(0).Children(func() {
 			nebulaBrandSquircle(c, p, 24, 7.5)
 			ui.Text(c, "Akivili").Font(defaultAppFont).FontSize(13.5).FontWeight(700).LetterSpacing(-0.15).
 				TextColor(p.Text).SingleLine().Shrink(0)
@@ -200,37 +387,24 @@ func (s *desktop) springTopCommandBar(c *ui.Context, p palette, t domain.Thread,
 				}
 			}
 			if branchLabel != "" {
-				ui.Box(c).Width(1).Height(14).Background(p.BorderStrong.Alpha(0.75)).Shrink(0)
-				pillBg := ui.RGBA(255, 255, 255, 0.88)
-				if p.Dark {
-					pillBg = ui.RGBA(255, 255, 255, 0.08)
-				}
-				ui.Row(c).Height(25).Padding(0, 9, 0, 4).Gap(6).Radius(12.5).AlignItems(ui.Center).Shrink(0).
-					Background(pillBg).Border(1, p.Border).Children(func() {
-					// Antique champagne-gold monogram badge
+				ui.Box(c).Width(1).Height(13).Background(p.BorderStrong.Alpha(0.55)).Shrink(0)
+				ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).Shrink(0).
+					Background(p.SidebarControl).Border(1, p.Border).Children(func() {
 					mono := monogramLetters(proj.Name)
 					if mono == "" {
 						mono = "AK"
 					}
-					badgeBg := ui.Hex("#F7E9C8")
-					badgeBd := ui.Hex("#D8B874").Alpha(0.75)
-					badgeFg := ui.Hex("#6B501E")
-					if p.Dark {
-						badgeBg = ui.RGBA(226, 195, 133, 0.20)
-						badgeBd = ui.RGBA(226, 195, 133, 0.42)
-						badgeFg = ui.Hex("#E2C385")
-					}
-					ui.Box(c).Size(17, 17).Radius(8.5).Center().Shrink(0).
-						Background(badgeBg).Border(1, badgeBd).Children(func() {
-						ui.Text(c, mono).Font(defaultAppFont).FontSize(8.5).FontWeight(700).TextColor(badgeFg).SingleLine()
+					ui.Box(c).Size(17, 17).Radius(5.5).Center().Shrink(0).
+						Background(chrome.BrandChipBg).Border(1, chrome.BrandChipBd).Children(func() {
+						ui.Text(c, mono).Font(defaultAppFont).FontSize(8.5).FontWeight(700).TextColor(chrome.BrandChipFg).SingleLine()
 					})
-					ui.Text(c, branchLabel).Font(defaultAppFont).FontSize(11).FontWeight(540).
+					ui.Text(c, branchLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(540).
 						TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(170)
 				})
 			}
 
 			// Quiet Back / Forward history controls
-			ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Row(c).Gap(2).Margin(0, 0, 0, 2).AlignItems(ui.Center).Shrink(0).Children(func() {
 				sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", lucide.ChevronLeft(), false, !s.canNavBack()).OnClick(s.navBack)
 				sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", lucide.ChevronRight(), false, !s.canNavForward()).OnClick(s.navForward)
 			})
@@ -238,170 +412,133 @@ func (s *desktop) springTopCommandBar(c *ui.Context, p palette, t domain.Thread,
 
 		ui.Spacer(c)
 
-		// ── Center: Mode Segmented Capsule (对话 | 变更 N | 终端) ──
-		if found && !s.composingNew {
-			segBg := ui.RGBA(230, 226, 214, 0.76)
-			segBd := ui.RGBA(204, 197, 181, 0.70)
-			if p.Dark {
-				segBg = ui.RGBA(255, 255, 255, 0.06)
-				segBd = ui.RGBA(255, 255, 255, 0.11)
-			}
-			modeBtn := func(key, label string, count int, active bool, onClick func()) {
-				b := ui.ButtonBase(c.Key(key)).Label(label).Height(22).Padding(0, 10).Gap(5).Radius(11).
-					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-				fg := p.TextMuted
-				weight := 560
-				if active {
-					if p.Dark {
-						b.Background(ui.RGBA(41, 178, 161, 0.24)).Border(1, p.AccentFill.Alpha(0.45))
-						fg = p.Accent
-					} else {
-						b.Background(ui.Hex("#FFFFFF")).Border(1, ui.Transparent).Shadow(0, 1, 4, 0, ui.RGBA(36, 42, 53, 0.09))
-						fg = p.Primary
-					}
-					weight = 660
-				} else if b.Hovered() {
-					fg = p.Text
-					b.Background(p.SurfaceHover.Alpha(0.65))
-				}
-				b.Children(func() {
-					ui.Text(c, label).FontSize(11.5).FontWeight(weight).TextColor(fg).SingleLine()
-					if count > 0 {
-						ui.Row(c).Height(15).Padding(0, 5).Radius(7.5).AlignItems(ui.Center).
-							Background(p.AccentFill.Alpha(0.14)).Children(func() {
-							ui.Text(c, fmt.Sprintf("%d", count)).Font(defaultAppFont).FontSize(9.5).FontWeight(660).TextColor(p.Primary).SingleLine()
-						})
-					}
-				}).OnClick(onClick)
-			}
-
-			ui.Row(c.Key("spring-mode-capsule")).Height(28).Padding(3).Gap(2).Radius(14).
-				AlignItems(ui.Center).Shrink(0).Background(segBg).Border(1, segBd).Children(func() {
-				chatActive := !s.prefs.ShowWorkspace && !s.prefs.ShowChecks && !s.subagentPanelOpen
-				chatLabel := "Chat"
-				if s.isZH() {
-					chatLabel = "对话"
-				}
-				modeBtn("spring-mode-chat", chatLabel, 0, chatActive, func() {
-					s.prefs.ShowWorkspace = false
-					s.prefs.ShowChecks = false
-					s.subagentPanelOpen = false
-				})
-				modeBtn("spring-mode-diff", s.tr("Changes"), changeFiles, s.prefs.ShowWorkspace, func() {
-					s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-					if s.prefs.ShowWorkspace {
-						s.page = 1 // Changes tab
-						s.refreshPanel()
-					}
-				})
-				modeBtn("spring-mode-term", s.tr("Terminal"), 0, s.prefs.ShowChecks, func() {
-					s.toggleTerminal(t)
-				})
-			})
-		}
-
-		ui.Spacer(c)
-
-		// ── Right: Quota Pill + Right Workspace Island Toggle ──
-		ui.Row(c).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+		// ── Right: Quota Pill + Terminal / Workspace Dock Toggles (unified 28px / Radius 9) ──
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 			if winW >= 960 {
 				s.headerQuotaPill(c, p)
 			}
 			if found && !s.composingNew {
-				dockBtn := ui.ButtonBase(c.Key("toggle-workspace")).Label(s.tr("Toggle workspace panel")).
-					Size(28, 26).Radius(8).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-				icCol := p.IconMuted
-				if s.prefs.ShowWorkspace {
-					dockBtn.Background(p.AccentFill.Alpha(0.14)).Border(1, p.AccentFill.Alpha(0.36))
-					icCol = p.Primary
-				} else if dockBtn.Hovered() {
-					dockBtn.Background(p.SurfaceRaised).Border(1, p.BorderStrong)
-					icCol = p.Text
-				} else {
-					btnBg := ui.RGBA(255, 255, 255, 0.86)
-					if p.Dark {
-						btnBg = ui.RGBA(255, 255, 255, 0.06)
+				dockToggle := func(key, tip, hk string, icon *ui.SVG, active bool, onClick func()) {
+					b := ui.ButtonBase(c.Key(key)).Label(tip).
+						Size(24, 22).Radius(6.5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+					icCol := p.IconMuted
+					if active {
+						b.Background(chrome.RailActiveBg).Border(1, chrome.RailActiveBd)
+						icCol = chrome.RailActiveFg
+					} else if b.Hovered() {
+						b.Background(p.SurfaceHover.Alpha(0.85)).Border(1, ui.Transparent)
+						icCol = p.Text
+					} else {
+						b.Border(1, ui.Transparent)
 					}
-					dockBtn.Background(btnBg).Border(1, p.Border)
+					b.Children(func() {
+						ui.Icon(c, icon).FontSize(14).TextColor(icCol)
+					}).OnClick(onClick)
+					overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
 				}
-				dockBtn.Children(func() {
-					ui.Icon(c, lucide.PanelRight()).FontSize(14).TextColor(icCol)
-				}).OnClick(func() {
-					s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-					if s.prefs.ShowWorkspace {
-						s.refreshPanel()
-					}
+
+				ui.Row(c.Key("atelier-dock-toggles")).Height(28).Padding(0, 3).Gap(2).Radius(9).
+					AlignItems(ui.Center).Shrink(0).Background(p.SidebarControl).Border(1, p.Border).Children(func() {
+					dockToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", lucide.PanelBottom(), s.prefs.ShowChecks, func() {
+						s.toggleTerminal(t)
+					})
+					dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", lucide.PanelRight(), s.prefs.ShowWorkspace, func() {
+						s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
+						if s.prefs.ShowWorkspace {
+							s.refreshPanel()
+						}
+					})
 				})
-				overlay.Tooltip(c, dockBtn, s.tr("Toggle workspace panel"), overlay.TooltipProps{Hotkey: "mod+\\"})
 			}
 		})
 	})
 }
 
-// springActivityRail renders Zone 2A: the slim far-left floating icon rail (42px).
-func (s *desktop) springActivityRail(c *ui.Context, p palette, t domain.Thread, found bool) {
-	railBg := ui.RGBA(252, 251, 247, 0.80)
-	railBd := ui.RGBA(226, 222, 210, 0.92)
+// drawAtelierPrimaryCTA paints the primary New Session CTA in both the expanded sidebar
+// and the 48px minimal icon rail: silk daylight gradient in Light mode, and a calm
+// nocturnal jewel-glass fill (zero neon glare) in Dark mode.
+func drawAtelierPrimaryCTA(pt *ui.Painter, r ui.Rect, p palette, radius float32, hovered bool) {
 	if p.Dark {
-		railBg = ui.RGBA(22, 28, 46, 0.84)
-		railBd = ui.RGBA(255, 255, 255, 0.10)
+		a0, a1, rimA := float32(0.24), float32(0.14), float32(0.38)
+		if hovered {
+			a0, a1, rimA = 0.34, 0.22, 0.54
+		}
+		pt.Fill(r, p.SurfaceRaised.Alpha(0.42), radius)
+		pt.FillGradient(r, ui.LinearGradient{
+			Angle: 135,
+			Stops: []ui.GradientStop{
+				{Color: p.SendGrad[0].Alpha(a0), At: 0},
+				{Color: p.SendGrad[1].Alpha(a1), At: 1},
+			},
+		}, radius)
+		pt.Stroke(r, p.SendGrad[0].Alpha(rimA), radius, 1)
+		return
 	}
-	changeFiles, _, _ := s.springChangeStats(t, found)
+	a := float32(0.95)
+	if hovered {
+		a = 1.0
+	}
+	pt.Shadow(r, radius, 0, 2, 9, 0, p.SendGrad[0].Alpha(0.20))
+	pt.FillGradient(r, ui.LinearGradient{
+		Angle: 135,
+		Stops: []ui.GradientStop{
+			{Color: p.SendGrad[0].Alpha(a), At: 0},
+			{Color: p.SendGrad[1].Alpha(a), At: 1},
+		},
+	}, radius)
+	pt.Stroke(r, ui.RGBA(255, 255, 255, 0.28), radius, 1)
+}
+
+// atelierMinimalRail renders the collapsed 48px floating minimal icon rail:
+// [+] FAB | divider | [💬] [📁] [✨] | spacer | divider | [🔍] [🌙/☀️] [⚙].
+func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool) {
+	changeFiles, _, _ := s.atelierChangeStats(t, found)
 	_, subs := s.threadSubagents(t)
 
-	ui.Column(c.Key("spring-activity-rail")).Width(42).FillHeight().MinHeight(0).Shrink(0).
-		Radius(13).Background(railBg).Border(1, railBd).
-		Padding(7, 0, 7, 0).Gap(6).AlignItems(ui.Center).Children(func() {
-		// Top: Glowing Crystal Mint "+" New Session FAB
+	ui.Column(c.Key("atelier-minimal-rail")).Fill().MinHeight(0).
+		Padding(9, 0, 9, 0).Gap(7).AlignItems(ui.Center).Children(func() {
+		// Top: Theme "+" New Session button (32x32 Radius 9)
 		newDisabled := !s.connected
 		fab := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).
-			Size(30, 30).Radius(9).Center().Shrink(0).Disabled(newDisabled).Transition(p.Transition)
+			Size(32, 32).Radius(9).Center().Shrink(0).Disabled(newDisabled).Transition(p.Transition)
 		if newDisabled {
-			fab.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+			fab.Opacity(0.48).Cursor(ui.CursorNotAllowed)
 		} else {
 			fab.Cursor(ui.CursorPointer)
 		}
 		fabHov := fab.Hovered()
 		fab.Draw(func(pt *ui.Painter, r ui.Rect) {
-			a := float32(0.95)
-			if fabHov {
-				a = 1.0
-			}
-			pt.Shadow(r, 9, 0, 3, 10, 0, p.SendGrad[0].Alpha(0.32))
-			pt.FillGradient(r, ui.LinearGradient{
-				Angle: 135,
-				Stops: []ui.GradientStop{
-					{Color: p.SendGrad[0].Alpha(a), At: 0},
-					{Color: p.SendGrad[1].Alpha(a), At: 1},
-				},
-			}, 9)
-			pt.Stroke(r, ui.RGBA(255, 255, 255, 0.52), 9, 1)
+			drawAtelierPrimaryCTA(pt, r, p, 9, fabHov)
 		})
+		fabFg := ui.Hex("#FFFFFF")
+		if p.Dark {
+			fabFg = p.Text
+		}
 		fab.Children(func() {
-			ui.Icon(c, lucide.Plus()).FontSize(16).TextColor(ui.Hex("#FFFFFF"))
-		}).OnClick(s.springOpenNewSession)
+			ui.Icon(c, lucide.Plus()).FontSize(16).TextColor(fabFg)
+		}).OnClick(s.atelierOpenNewSession)
 		overlay.Tooltip(c, fab, s.tr("New session"), overlay.TooltipProps{Hotkey: "mod+n"})
 
-		railBtn := func(key, tip, hk string, icon *ui.SVG, active, disabled, goldDot bool, onClick func()) {
-			b := ui.ButtonBase(c.Key(key)).Label(tip).Size(30, 30).Radius(8.5).Center().Shrink(0).
+		// Subtle structural divider between primary action and navigation
+		ui.Box(c).Width(20).Height(1).Margin(1, 0).Background(p.Border.Alpha(0.75)).Shrink(0)
+
+		railBtn := func(key, tip, hk string, icon *ui.SVG, active, disabled, badgeDot bool, onClick func()) ui.Element {
+			b := ui.ButtonBase(c.Key(key)).Label(tip).Size(32, 32).Radius(9).Center().Shrink(0).
 				Disabled(disabled).Transition(p.Transition)
 			fg := p.IconMuted
 			if disabled {
-				b.Opacity(0.42).Cursor(ui.CursorNotAllowed)
+				b.Opacity(0.46).Border(1, ui.Transparent).Cursor(ui.CursorNotAllowed)
 			} else {
 				b.Cursor(ui.CursorPointer)
 				switch {
 				case active:
-					if p.Dark {
-						b.Background(ui.RGBA(41, 178, 161, 0.20)).Border(1, p.AccentFill.Alpha(0.45))
-						fg = p.Accent
-					} else {
-						b.Background(ui.Hex("#FFFFFF")).Border(1, p.AccentFill.Alpha(0.35)).
-							Shadow(0, 2, 6, 0, p.AccentFill.Alpha(0.14))
-						fg = p.Primary
+					b.Background(chrome.RailActiveBg).Border(1, chrome.RailActiveBd)
+					if !p.Dark {
+						b.Shadow(0, 1, 4, 0, p.Shadow.Alpha(0.32))
 					}
+					fg = chrome.RailActiveFg
 				case b.Hovered():
-					b.Background(p.SurfaceRaised.Alpha(0.85)).Border(1, ui.Transparent)
+					b.Background(p.SurfaceHover.Alpha(0.82)).Border(1, ui.Transparent)
 					fg = p.Text
 				default:
 					b.Border(1, ui.Transparent)
@@ -409,16 +546,21 @@ func (s *desktop) springActivityRail(c *ui.Context, p palette, t domain.Thread, 
 			}
 			b.Children(func() {
 				ui.Icon(c, icon).FontSize(15).TextColor(fg)
-				if goldDot {
-					ui.Box(c).Absolute().Top(4).Right(4).Size(5.5, 5.5).Radius(3).Background(ui.Hex("#B8904C"))
+				if badgeDot {
+					dotCol := chrome.BrandChipFg
+					if p.Spring {
+						dotCol = ui.Hex("#B8904C")
+					}
+					ui.Box(c).Absolute().Top(4).Right(4).Size(5.5, 5.5).Radius(3).Background(dotCol)
 				}
 			}).OnClick(onClick)
 			overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+			return b
 		}
 
-		// Middle navigation icons
-		railBtn("rail-sessions", s.tr("Sessions"), "mod+b", lucide.MessageSquare(), !s.prefs.SidebarHidden, false, false, func() {
-			s.prefs.SidebarHidden = !s.prefs.SidebarHidden
+		// Middle navigation icons: clicking Sessions smoothly expands back to remembered width.
+		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", lucide.MessageSquare(), true, false, false, func() {
+			s.prefs.SidebarHidden = false
 		})
 		railBtn("rail-workspace", s.tr("Workspace"), "mod+\\", lucide.Folder(), s.prefs.ShowWorkspace && found, !found || s.composingNew, changeFiles > 0, func() {
 			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
@@ -432,6 +574,8 @@ func (s *desktop) springActivityRail(c *ui.Context, p palette, t domain.Thread, 
 
 		ui.Spacer(c)
 
+		ui.Box(c).Width(20).Height(1).Margin(1, 0).Background(p.Border.Alpha(0.75)).Shrink(0)
+
 		// Bottom utility icons: Search (Cmd+K), Appearance toggle, Settings (Cmd+,)
 		railBtn("rail-search", s.tr("Command palette"), "mod+k", lucide.Search(), s.paletteOpen, false, false, func() {
 			s.openPalette()
@@ -442,12 +586,9 @@ func (s *desktop) springActivityRail(c *ui.Context, p palette, t domain.Thread, 
 			themeTip = s.tr("Switch to light mode")
 			themeIcon = lucide.Sun()
 		}
-		railBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
-			if p.Dark {
-				s.prefs.Appearance = "light"
-			} else {
-				s.prefs.Appearance = "dark"
-			}
+		var railThemeBtn ui.Element
+		railThemeBtn = railBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
+			s.toggleAppearanceFrom(c, p, railThemeBtn.Bounds())
 		})
 		railBtn("settings-button", s.tr("Settings"), "mod+,", lucide.Settings(), s.settings, false, false, func() {
 			s.openSettings(-1, "")
@@ -455,9 +596,9 @@ func (s *desktop) springActivityRail(c *ui.Context, p palette, t domain.Thread, 
 	})
 }
 
-// springSessionShelf renders Zone 2B: the calm borderless session shelf resting directly
-// on the L0 silver-ash plaid tray (only the selected/live session pops as a porcelain card).
-func (s *desktop) springSessionShelf(c *ui.Context, p palette) {
+// atelierExpandedSidebar renders the single-column expanded sidebar inside the morphing
+// floating card with 1:1 control parity with the 48px minimal icon rail.
+func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool) {
 	projects := s.sortedVisibleProjects()
 	query := strings.ToLower(strings.TrimSpace(s.search))
 	now := c.Now()
@@ -467,82 +608,142 @@ func (s *desktop) springSessionShelf(c *ui.Context, p palette) {
 	}
 	liveThreads, dayGroups := s.groupSidebarThreads(activeThreads, now)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	changeFiles, _, _ := s.atelierChangeStats(t, found)
+	_, subs := s.threadSubagents(t)
 
-	ui.Column(c.Key("spring-session-shelf")).Fill().MinHeight(0).Padding(2, 2, 0, 2).Gap(4).Children(func() {
-		// Compact project selector strip when projects exist
-		if len(projects) > 0 {
-			ui.Row(c).FillWidth().Padding(0, 4, 2, 4).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-					s.sidebarProjectFilterPopover(c, p, true)
+	ui.Column(c.Key("atelier-session-shelf")).Fill().MinHeight(0).Gap(0).Children(func() {
+		// ── Top Control Stack: [+ 新建会话 ⌘N] + [⇤]  &  [📁 全部项目 N ↕] + [📁+] ──
+		ui.Column(c).FillWidth().Padding(10, 10, 4, 10).Gap(7).Shrink(0).Children(func() {
+			// Primary Row: New Session CTA + Collapse-to-Rail button
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+				newDisabled := !s.connected
+				nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).
+					Grow(1).MinWidth(0).Height(32).Padding(0, 8, 0, 10).Gap(7).Radius(9).
+					AlignItems(ui.Center).Disabled(newDisabled).Transition(p.Transition)
+				if newDisabled {
+					nb.Opacity(0.48).Cursor(ui.CursorNotAllowed)
+				} else {
+					nb.Cursor(ui.CursorPointer)
+				}
+				nbHov := nb.Hovered()
+				nb.Draw(func(pt *ui.Painter, r ui.Rect) {
+					drawAtelierPrimaryCTA(pt, r, p, 9, nbHov)
 				})
-				addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(24, 24).Radius(7).Center().
-					Disabled(!s.connected).Cursor(ui.CursorPointer).Shrink(0)
-				if addBtn.Hovered() {
-					addBtn.Background(p.SurfaceRaised.Alpha(0.8))
+				ctaFg := ui.Hex("#FFFFFF")
+				ctaIconFg := ui.Hex("#FFFFFF")
+				kbdFg := ui.Hex("#FFFFFF")
+				kbdBd := ui.Hex("#FFFFFF").Alpha(0.32)
+				if p.Dark {
+					ctaFg = p.Text
+					ctaIconFg = p.Primary
+					kbdFg = p.TextMuted
+					kbdBd = p.SendGrad[0].Alpha(0.30)
 				}
-				addBtn.Children(func() { ui.Icon(c, lucide.FolderPlus()).FontSize(13.5).TextColor(p.TextSubtle) }).OnClick(s.pickProject)
-				overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
-			})
-		}
+				nb.Children(func() {
+					ui.Icon(c, lucide.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
+					ui.Text(c, s.tr("New session")).FontSize(12.5).FontWeight(600).TextColor(ctaFg).
+						SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+					nebulaKbd(c, shortcut("N"), kbdFg, kbdBd)
+				}).OnClick(s.atelierOpenNewSession)
+				overlay.Tooltip(c, nb, s.tr("New session"), overlay.TooltipProps{Hotkey: "mod+n"})
 
-		// Inline search strip only when a query is active (otherwise Cmd+K / rail search keeps shelf airy)
-		if s.search != "" || s.searchFocus {
-			searchRow := ui.Row(c).FillWidth().Height(30).Padding(0, 7, 0, 9).Gap(6).Radius(9).
-				AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.AccentFill.Alpha(0.40)).Shrink(0)
-			searchRow.Children(func() {
-				ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
-				in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
-					Placeholder(s.tr("Search sessions…")).PlaceholderColor(p.TextSubtle).
-					Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false)
-				if s.searchFocus {
-					s.searchFocus = false
-					in.Focus()
+				collapseBtn := ui.ButtonBase(c.Key("collapse-sidebar")).Label(s.tr("Hide sidebar")).
+					Size(32, 32).Radius(9).Center().Shrink(0).
+					Background(p.SidebarControl).Border(1, p.Border).
+					Cursor(ui.CursorPointer).Transition(p.Transition)
+				colFg := p.IconMuted
+				if collapseBtn.Hovered() {
+					collapseBtn.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
+					colFg = p.Text
 				}
-				clr := ui.ButtonBase(c.Key("clear-search")).Label(s.tr("Clear search")).
-					Size(18, 18).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-				if clr.Hovered() {
-					clr.Background(p.SurfaceHover)
-				}
-				clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
-					OnClick(func() { s.search = "" })
+				collapseBtn.Children(func() {
+					ui.Icon(c, lucide.PanelLeftClose()).FontSize(14).TextColor(colFg)
+				}).OnClick(func() {
+					s.prefs.SidebarHidden = true
+				})
+				overlay.Tooltip(c, collapseBtn, s.tr("Hide sidebar"), overlay.TooltipProps{Hotkey: "mod+b"})
 			})
-		}
 
-		// ── ✦ 进行中 · N  +  [运行中] pill ──
-		ui.Row(c).FillWidth().Padding(4, 6, 2, 6).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-			ui.Text(c, "✦").FontSize(10.5).TextColor(p.Accent2).SingleLine().Shrink(0)
+			// Project Selector Row: Unified 32px / Radius 9 selector + matched Add Project button
+			if len(projects) > 0 {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+						s.sidebarProjectFilterPopover(c, p, true)
+					})
+					addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(32, 32).Radius(9).Center().
+						Disabled(!s.connected).Background(p.SidebarControl).Border(1, p.Border).
+						Cursor(ui.CursorPointer).Shrink(0).Transition(p.Transition)
+					addFg := p.IconMuted
+					if !s.connected {
+						addBtn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+					} else if addBtn.Hovered() {
+						addBtn.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
+						addFg = p.Text
+					}
+					addBtn.Children(func() { ui.Icon(c, lucide.FolderPlus()).FontSize(14).TextColor(addFg) }).OnClick(s.pickProject)
+					overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
+				})
+			}
+
+			// Inline search strip only when a query is active (keeps top clean; Cmd+K / bottom 🔍 opens palette)
+			if s.search != "" || s.searchFocus {
+				searchRow := ui.Row(c).FillWidth().Height(32).Padding(0, 8, 0, 10).Gap(6).Radius(9).
+					AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.AccentFill.Alpha(0.38)).Shrink(0)
+				searchRow.Children(func() {
+					ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
+					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
+						Placeholder(s.tr("Search sessions…")).PlaceholderColor(p.TextSubtle).
+						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false)
+					if s.searchFocus {
+						s.searchFocus = false
+						in.Focus()
+					}
+					clr := ui.ButtonBase(c.Key("clear-search")).Label(s.tr("Clear search")).
+						Size(18, 18).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
+					if clr.Hovered() {
+						clr.Background(p.SurfaceHover)
+					}
+					clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
+						OnClick(func() { s.search = "" })
+				})
+			}
+		})
+
+		// ── ✦ 进行中 · N  +  quiet ghost [仅看运行中] toggle ──
+		ui.Row(c).FillWidth().Padding(4, 10, 4, 12).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+			starCol := p.TextSubtle.Alpha(0.75)
+			if len(liveThreads) > 0 {
+				starCol = p.Accent2
+			}
+			ui.Text(c, "✦").FontSize(10).TextColor(starCol).SingleLine().Shrink(0)
 			cntEl := ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).
-				FontSize(11).FontWeight(650).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
+				FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
 			if !reduceMotion && p.Transition.Duration >= 0 {
 				cntEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
 			}
 			ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).
-				Height(20).Padding(0, 7).Radius(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+				Height(22).Padding(0, 8).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 			fg := p.TextSubtle
 			if s.filterActiveOnly {
-				ro.Background(p.AccentFill.Alpha(0.14)).Border(1, p.AccentFill.Alpha(0.36))
-				fg = p.Primary
+				ro.Background(p.AccentFill.Alpha(0.14)).Border(1, p.AccentFill.Alpha(0.32))
+				fg = chrome.RailActiveFg
 			} else if ro.Hovered() {
-				ro.Background(p.SurfaceRaised).Border(1, p.Border)
+				ro.Background(p.SidebarRowHover).Border(1, ui.Transparent)
 				fg = p.Text
 			} else {
-				pillBg := ui.RGBA(255, 255, 255, 0.65)
-				if p.Dark {
-					pillBg = ui.RGBA(255, 255, 255, 0.06)
-				}
-				ro.Background(pillBg).Border(1, p.Border)
+				ro.Background(ui.Transparent).Border(1, ui.Transparent)
 			}
 			ro.Children(func() {
-				ui.Text(c, s.tr("Running only")).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
+				ui.Text(c, s.tr("Running only")).FontSize(11).FontWeight(540).TextColor(fg).SingleLine()
 			}).OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
 		})
 
-		// Scrollable borderless session list directly on the plaid tray
+		// ── Scrollable Session List ──
 		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(0, 2, 8, 2).Gap(3).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, 8, 10, 8).Gap(3).Children(func() {
 				if len(s.snapshot.Projects) == 0 {
 					ui.Column(c).Margin(6, 4).Padding(18, 12).Gap(10).Radius(12).AlignItems(ui.Center).
-						Background(p.SurfaceRaised.Alpha(0.85)).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
+						Background(p.SurfaceRaised.Alpha(0.88)).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
 						ui.Text(c, s.tr("No projects yet.")).FontSize(12.5).FontWeight(600).TextColor(p.Text)
 						ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
 							FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
@@ -564,14 +765,20 @@ func (s *desktop) springSessionShelf(c *ui.Context, p palette) {
 				for _, th := range liveThreads {
 					s.nebulaSessionRow(c, p, th, now, query)
 				}
+				firstGroup := true
 				for _, g := range dayGroups {
 					if len(g.threads) == 0 {
 						continue
 					}
-					ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(24).Padding(6, 6, 0, 6).
+					topPad := float32(10)
+					if firstGroup && len(liveThreads) == 0 {
+						topPad = 2
+					}
+					firstGroup = false
+					ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(22+topPad).Padding(topPad, 8, 2, 8).
 						AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
-						ui.Text(c, s.tr(g.label)).FontSize(10.5).FontWeight(640).TextColor(p.TextSubtle).SingleLine().Grow(1)
-						ui.Text(c, fmt.Sprintf("%d", len(g.threads))).Font(defaultAppFont).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+						ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(600).TextColor(p.TextSubtle.Alpha(0.88)).SingleLine().Grow(1)
+						ui.Text(c, fmt.Sprintf("%d", len(g.threads))).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.70)).SingleLine()
 					})
 					for _, th := range g.threads {
 						s.nebulaSessionRow(c, p, th, now, query)
@@ -580,48 +787,153 @@ func (s *desktop) springSessionShelf(c *ui.Context, p palette) {
 			})
 		})
 
-		// Docked Settled drawer at bottom of shelf
+		// ── Docked Settled Drawer ──
 		if len(settledThreads) > 0 {
 			s.settledSection(c, p, settledThreads, query, now)
 		}
+
+		// ── Compact Bottom Utility Bar (1:1 parity with 48px Minimal Icon Rail) ──
+		utilBtn := func(key, tip, hk string, icon *ui.SVG, active, disabled, badgeDot bool, onClick func()) ui.Element {
+			b := ui.ButtonBase(c.Key(key)).Label(tip).Size(28, 28).Radius(8).Center().Shrink(0).
+				Disabled(disabled).Transition(p.Transition)
+			fg := p.IconMuted
+			if disabled {
+				b.Opacity(0.44).Border(1, ui.Transparent).Cursor(ui.CursorNotAllowed)
+			} else {
+				b.Cursor(ui.CursorPointer)
+				switch {
+				case active:
+					b.Background(chrome.RailActiveBg).Border(1, chrome.RailActiveBd)
+					fg = chrome.RailActiveFg
+				case b.Hovered():
+					b.Background(p.SurfaceHover.Alpha(0.82)).Border(1, ui.Transparent)
+					fg = p.Text
+				default:
+					b.Border(1, ui.Transparent)
+				}
+			}
+			b.Children(func() {
+				ui.Icon(c, icon).FontSize(14).TextColor(fg)
+				if badgeDot {
+					dotCol := chrome.BrandChipFg
+					if p.Spring {
+						dotCol = ui.Hex("#B8904C")
+					}
+					ui.Box(c).Absolute().Top(4).Right(4).Size(5, 5).Radius(2.5).Background(dotCol)
+				}
+			}).OnClick(onClick)
+			overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+			return b
+		}
+
+		ui.Row(c.Key("atelier-sb-footer")).Shrink(0).FillWidth().Height(42).
+			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
+			Padding(0, 8).Gap(3).AlignItems(ui.Center).Children(func() {
+			utilBtn("rail-search", s.tr("Command palette"), "mod+k", lucide.Search(), s.paletteOpen, false, false, func() {
+				s.openPalette()
+			})
+			utilBtn("rail-workspace", s.tr("Workspace"), "mod+\\", lucide.Folder(), s.prefs.ShowWorkspace && found, !found || s.composingNew, changeFiles > 0, func() {
+				s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
+				if s.prefs.ShowWorkspace {
+					s.refreshPanel()
+				}
+			})
+			utilBtn("rail-subagents", s.tr("Subagents"), "", lucide.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
+				s.subagentPanelOpen = !s.subagentPanelOpen
+			})
+			ui.Spacer(c)
+			themeTip := s.tr("Switch to dark mode")
+			themeIcon := lucide.Moon()
+			if p.Dark {
+				themeTip = s.tr("Switch to light mode")
+				themeIcon = lucide.Sun()
+			}
+			var footerThemeBtn ui.Element
+			footerThemeBtn = utilBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
+				s.toggleAppearanceFrom(c, p, footerThemeBtn.Bounds())
+			})
+			utilBtn("settings-button", s.tr("Settings"), "mod+,", lucide.Settings(), s.settings, false, false, func() {
+				s.openSettings(-1, "")
+			})
+		})
 	})
 }
 
-// springMainIsland renders Zone 3: the Elevated Floating Ivory Porcelain Stage Island
-// containing the slim session sub-header, editorial conversation stream, optional collapsible
-// terminal drawer, and floating halo composer.
-func (s *desktop) springMainIsland(c *ui.Context, p palette, t domain.Thread, found bool, winH float32, reduceMotion, resetPanels bool) {
-	islandBd := ui.Hex("#E2DED2")
-	islandSh := ui.RGBA(36, 42, 53, 0.065)
-	if p.Dark {
-		islandBd = ui.RGBA(255, 255, 255, 0.11)
-		islandSh = ui.RGBA(0, 0, 0, 0.45)
-	}
-
-	island := ui.Column(c.Key("spring-porcelain-island")).Fill().MinWidth(0).MinHeight(0).
-		Radius(14).Clip().Border(1, islandBd).Shadow(0, 6, 22, 0, islandSh)
+// atelierMainIsland renders Zone 3: the Elevated Floating Stage Island containing the
+// slim session sub-header, conversation stream, collapsible terminal drawer, and composer.
+func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, winH float32, reduceMotion, resetPanels bool) {
+	island := ui.Column(c.Key("atelier-main-island")).Fill().MinWidth(0).MinHeight(0).
+		Radius(14).Clip().Border(1, chrome.IslandBorder).Shadow(0, 4, 18, 0, chrome.IslandShadow)
 	island.Draw(func(pt *ui.Painter, r ui.Rect) {
-		drawSpringIslandBg(pt, r, p.Dark, 14)
+		drawAtelierIslandBg(pt, r, p, 14)
 	})
 
 	island.Children(func() {
-		// ── Slim Island Session Sub-Header (38px) ──
-		if found && !s.composingNew {
-			subBg := ui.RGBA(255, 255, 255, 0.62)
-			if p.Dark {
-				subBg = ui.RGBA(255, 255, 255, 0.03)
+		// ── Main Stage Content (New Session OR Conversation + Collapsible Bottom Terminal) ──
+		if s.composingNew {
+			s.newSessionCanvas(c, p)
+			return
+		}
+
+		chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+		chkOpen := s.prefs.ShowChecks && found
+		chkProg := panelRevealProgress(chkWrap, "atelier-checks-open", chkOpen, reduceMotion, resetPanels)
+		chkWrap.Children(func() {
+			if chkOpen && chkProg >= 0.995 {
+				ui.SplitVerticalPercent(c.Key("atelier-terminal-split"), &s.prefs.TerminalSplit,
+					func() { s.conversation(c, p, t, found) },
+					func() { s.bottom(c, p, t, false) },
+				).Grow(1).MinHeight(0).Fill()
+			} else if chkProg > 0.005 && found {
+				availH := max(winH-110, 320)
+				chkTargetH := clampF32(availH*(1-s.prefs.TerminalSplit/100), 170, max(210, availH*0.58))
+				ui.Column(c.Key("atelier-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
+					s.conversation(c, p, t, found)
+				})
+				ui.Box(c.Key("atelier-term-anim")).FillWidth().Height(chkTargetH * chkProg).Clip().Shrink(0).Children(func() {
+					ui.Box(c).FillWidth().Height(chkTargetH).
+						Opacity(clampF32(chkProg*1.15, 0, 1)).
+						Translate(0, (1-chkProg)*18).Children(func() {
+						s.bottom(c, p, t, false)
+					})
+				})
+			} else {
+				s.conversation(c, p, t, found)
 			}
-			changeFiles, added, removed := s.springChangeStats(t, found)
-			ui.Row(c.Key("spring-island-hdr")).FillWidth().Height(38).Padding(0, 16).Gap(8).
-				AlignItems(ui.Center).Shrink(0).
-				Background(subBg).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				// Glowing Firefly crystal-mint status dot
+		})
+
+		// ── Slim Floating Frosted Session Sub-Header (40px, conversation scrolls softly underneath) ──
+		if found {
+			changeFiles, added, removed := s.atelierChangeStats(t, found)
+			activeRun, running := s.active(t.ID)
+			sessView := s.session(t.ID)
+			sessionStats := s.computeSessionStats(t, sessView, activeRun, running, c.Now())
+			hdrBase := p.Canvas
+			if p.Spring {
+				hdrBase = ui.Hex("#FCFBF8")
+				if p.Dark {
+					hdrBase = ui.Hex("#171E32")
+				}
+			} else if p.Nebula {
+				hdrBase = ui.Hex("#FFFFFF")
+				if p.Dark {
+					hdrBase = ui.Hex("#120F28")
+				}
+			} else if p.Dark {
+				hdrBase = p.Canvas.Mix(p.Surface, 0.55)
+			}
+			// Keep the 40px floating session header rendered with live frosted glass
+			// continuously while scrolling (only bypass during the full-window theme wave).
+			ui.Row(c.Key("atelier-island-hdr")).Absolute().Top(0).Left(0).Right(0).Height(40).Padding(0, 16).Gap(8).
+				AlignItems(ui.Center).
+				Material(shellGlassMaterial(p, hdrBase, 0.54, 0.56, 12, s.themeWave.active)).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 				dotCol := p.AccentFill
 				if state := s.threadState(t.ID); state == domain.Failed {
 					dotCol = p.Danger
 				}
-				ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shadow(0, 0, 0, 2.5, dotCol.Alpha(0.22)).Shrink(0)
-				ui.Text(c, t.Title).FontSize(13).FontWeight(660).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+				ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shadow(0, 0, 0, 2, dotCol.Alpha(0.18)).Shrink(0)
+				ui.Text(c, t.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 				if t.TaskID != "" {
 					display.Tag(c, s.tr("Worker"), display.TagProps{
 						Color: display.TagInfo,
@@ -633,21 +945,22 @@ func (s *desktop) springMainIsland(c *ui.Context, p palette, t domain.Thread, fo
 				if state := s.threadState(t.ID); state == domain.NeedsReconcile {
 					statusPill(c, s.state(state), p.Warning, p.WarningSurface, false)
 				}
+				s.sessionTelemetryPill(c, p, t, sessionStats, activeRun, running, true)
 				if changeFiles > 0 {
-					diffBtn := ui.ButtonBase(c.Key("spring-inline-diff")).Label(s.tr("Changes")).
-						Height(23).Padding(0, 9).Gap(6).Radius(11.5).AlignItems(ui.Center).Shrink(0).
-						Cursor(ui.CursorPointer).Background(p.AccentFill.Alpha(0.09)).
-						Border(1, p.AccentFill.Alpha(0.32)).Transition(p.Transition)
+					diffBtn := ui.ButtonBase(c.Key("atelier-inline-diff")).Label(s.tr("Changes")).
+						Height(24).Padding(0, 9).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
+						Cursor(ui.CursorPointer).Background(p.AccentFill.Alpha(0.08)).
+						Border(1, p.AccentFill.Alpha(0.26)).Transition(p.Transition)
 					if diffBtn.Hovered() {
-						diffBtn.Background(p.AccentFill.Alpha(0.16)).BorderColor(p.AccentFill)
+						diffBtn.Background(p.AccentFill.Alpha(0.14)).BorderColor(p.AccentFill.Alpha(0.55))
 					}
 					diffBtn.Children(func() {
 						filesLbl := fmt.Sprintf("%d files", changeFiles)
 						if s.isZH() {
 							filesLbl = fmt.Sprintf("%d 个文件", changeFiles)
 						}
-						ui.Text(c, filesLbl).FontSize(10.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
-						renderDiffDeltaPair(c, p, added, removed, 10.5, 650)
+						ui.Text(c, filesLbl).FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+						renderDiffDeltaPair(c, p, added, removed, 11, 640)
 					}).OnClick(func() {
 						s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
 						if s.prefs.ShowWorkspace {
@@ -658,38 +971,5 @@ func (s *desktop) springMainIsland(c *ui.Context, p palette, t domain.Thread, fo
 				}
 			})
 		}
-
-		// ── Main Stage Content (New Session OR Conversation + Collapsible Bottom Terminal) ──
-		if s.composingNew {
-			s.newSessionCanvas(c, p)
-			return
-		}
-
-		chkWrap := ui.Column(c.Key("spring-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-		chkOpen := s.prefs.ShowChecks && found
-		chkProg := panelRevealProgress(chkWrap, "spring-checks-open", chkOpen, reduceMotion, resetPanels)
-		chkWrap.Children(func() {
-			if chkOpen && chkProg >= 0.995 {
-				ui.SplitVerticalPercent(c.Key("spring-terminal-split"), &s.prefs.TerminalSplit,
-					func() { s.conversation(c, p, t, found) },
-					func() { s.bottom(c, p, t, false) },
-				).Grow(1).MinHeight(0).Fill()
-			} else if chkProg > 0.005 && found {
-				availH := max(winH-110, 320)
-				chkTargetH := clampF32(availH*(1-s.prefs.TerminalSplit/100), 170, max(210, availH*0.58))
-				ui.Column(c.Key("spring-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
-					s.conversation(c, p, t, found)
-				})
-				ui.Box(c.Key("spring-term-anim")).FillWidth().Height(chkTargetH * chkProg).Clip().Shrink(0).Children(func() {
-					ui.Box(c).FillWidth().Height(chkTargetH).
-						Opacity(clampF32(chkProg*1.15, 0, 1)).
-						Translate(0, (1-chkProg)*18).Children(func() {
-						s.bottom(c, p, t, false)
-					})
-				})
-			} else {
-				s.conversation(c, p, t, found)
-			}
-		})
 	})
 }

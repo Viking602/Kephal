@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
 	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
 	s.probes = seedHUDProbes(now)
 
 	thID := s.selected
@@ -72,8 +74,8 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 		saveSnapshot(t, dir, "nebula-sb-2-mid", tt)
 	}
 
-	// Settle after transition completes -> strictly 0 FPS.
-	tt.Advance(600 * time.Millisecond)
+	// Settle after smooth ink reveal + fold transition completes -> strictly 0 FPS.
+	tt.Advance(1600 * time.Millisecond)
 	if tt.FramePending() {
 		t.Fatal("expected Nebula sidebar transition to settle cleanly to 0 FPS")
 	}
@@ -128,6 +130,7 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
 	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
 	s.probes = seedHUDProbes(now)
 
 	thID := s.selected
@@ -245,7 +248,7 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 		Seq: 6, ID: "tm-asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已核对改动。",
 	})
 	tt.Frame()
-	tt.Advance(500 * time.Millisecond)
+	tt.Advance(1600 * time.Millisecond)
 	if tt.FramePending() {
 		t.Fatal("expected completed trace to settle strictly to 0 FPS")
 	}
@@ -866,18 +869,249 @@ func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
 			s.subagentPanelOpen, s.prefs.ShowWorkspace, s.prefs.ShowChecks)
 	}
 
-	// 5. Left navigation sidebar smoothly animates hide/show via Cmd+B.
+	// 5. Left navigation sidebar smoothly morphs between expanded card and 48px minimal icon rail via Cmd+B.
 	s.composingNew = false
 	s.selectThread(th2)
 	tt.Frame()
 	s.prefs.SidebarHidden = true
 	tt.Frame()
 	tt.Advance(70 * time.Millisecond)
-	if !tt.HasText("新建会话") {
-		t.Fatal("expected left sidebar to animate smoothly out mid-close")
+	if !tt.HasText("仅看运行中") {
+		t.Fatal("expected expanded left sidebar content to animate smoothly out mid-collapse")
 	}
-	tt.Advance(180 * time.Millisecond)
-	if tt.HasText("新建会话") {
-		t.Fatal("expected left sidebar to hide completely after close animation")
+	tt.Advance(220 * time.Millisecond)
+	if tt.HasText("仅看运行中") || tt.HasText("全部项目") {
+		t.Fatal("expected expanded sidebar content to unmount after morphing into 48px minimal icon rail")
+	}
+	if _, okExpand := tt.AccessByRole(ui.RoleButton, "展开侧边栏"); !okExpand {
+		t.Fatal("expected 48px minimal icon rail expand button after collapse animation completes")
+	}
+}
+
+func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.SidebarHidden = false
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.probes = seedHUDProbes(now)
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+
+	// 1. Free drag resize rightward increases sidebar width cleanly.
+	splitDiv, okDiv := tt.AccessByRole(ui.RoleSplitter, "")
+	if !okDiv {
+		t.Fatal("expected sidebar resize splitter with RoleSplitter")
+	}
+	cx := splitDiv.Bounds.X + splitDiv.Bounds.W/2
+	cy := splitDiv.Bounds.Y + splitDiv.Bounds.H/2
+	tt.Press(cx, cy)
+	tt.Move(cx+60, cy)
+	tt.Release(cx+60, cy)
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	if s.prefs.SidebarHidden || s.prefs.Sidebar < sidebarDefaultWidth+45 {
+		t.Fatalf("expected rightward drag to widen sidebar cleanly, hidden=%v width=%.1f", s.prefs.SidebarHidden, s.prefs.Sidebar)
+	}
+	rememberedW := s.prefs.Sidebar
+
+	// 2. Dragging left below snap threshold (< 148px) magnetically snaps into 48px minimal icon rail
+	//    while preserving last valid expanded width >= sidebarMinWidth, and settles strictly to 0 FPS.
+	splitDiv, okDiv = tt.AccessByRole(ui.RoleSplitter, "")
+	if !okDiv {
+		t.Fatal("expected sidebar splitter after resize")
+	}
+	cx = splitDiv.Bounds.X + splitDiv.Bounds.W/2
+	cy = splitDiv.Bounds.Y + splitDiv.Bounds.H/2
+	tt.Press(cx, cy)
+	tt.Move(cx-240, cy)
+	tt.Release(cx-240, cy)
+	tt.Frame()
+	tt.Advance(320 * time.Millisecond)
+	if !s.prefs.SidebarHidden {
+		t.Fatal("expected dragging below 148px to magnetically snap into 48px minimal rail")
+	}
+	if s.prefs.Sidebar < sidebarMinWidth {
+		t.Fatalf("expected remembered expanded width >= %.0f after snap, got %.1f", sidebarMinWidth, s.prefs.Sidebar)
+	}
+	if tt.HasText("全部项目") || tt.HasText("仅看运行中") {
+		t.Fatal("expected expanded shelf controls to unmount in 48px minimal rail mode")
+	}
+	splitAfterSnap, okSnap := tt.AccessByRole(ui.RoleSplitter, "")
+	if !okSnap || splitAfterSnap.Bounds.X > atelierRailWidth+24 {
+		t.Fatalf("expected 48px minimal icon rail geometry (splitter X near %.0f), got bounds=%+v", atelierRailWidth+10, splitAfterSnap.Bounds)
+	}
+	if tt.FramePending() {
+		t.Fatal("expected magnetic collapse animation to settle cleanly to 0 FPS")
+	}
+
+	// 3. Dragging rightward from 48px rail past 108px expands smoothly back to remembered width.
+	cx = splitAfterSnap.Bounds.X + splitAfterSnap.Bounds.W/2
+	cy = splitAfterSnap.Bounds.Y + splitAfterSnap.Bounds.H/2
+	tt.Press(cx, cy)
+	tt.Move(cx+90, cy)
+	tt.Release(cx+90, cy)
+	tt.Frame()
+	tt.Advance(520 * time.Millisecond)
+	if s.prefs.SidebarHidden {
+		t.Fatal("expected dragging right from 48px rail past 108px to expand sidebar")
+	}
+	if !tt.HasText("全部项目") || !tt.HasText("仅看运行中") {
+		t.Fatal("expected expanded sidebar controls restored after drag-out")
+	}
+	if tt.FramePending() {
+		t.Fatal("expected drag-out expansion to settle cleanly to 0 FPS")
+	}
+
+	// 4. Collapse button -> 48px rail, then rail 💬 button -> restores remembered width.
+	if err := tt.Click("收起侧边栏"); err != nil {
+		t.Fatalf("click collapse button: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+	if !s.prefs.SidebarHidden {
+		t.Fatal("expected collapse button to enter 48px minimal icon rail")
+	}
+	if err := tt.Click("展开侧边栏"); err != nil {
+		t.Fatalf("click rail sessions expand button: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+	if s.prefs.SidebarHidden {
+		t.Fatal("expected clicking 💬 on minimal rail to expand sidebar back")
+	}
+	_ = rememberedW
+
+	// 5. Verify ALL 8 theme presets render cleanly in both Light & Dark modes (expanded & 48px rail).
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	snapDir := os.Getenv("AKIVLI_FUSED_SNAPSHOT_DIR")
+	for _, preset := range themePresets {
+		for _, appearance := range []string{"light", "dark"} {
+			s.prefs.Theme = preset.ID
+			s.prefs.Appearance = appearance
+			s.prefs.Sidebar = sidebarDefaultWidth
+			s.prefs.SidebarHidden = false
+			tt.Frame()
+			if !tt.HasText("Akivili") || !tt.HasText("全部项目") {
+				t.Fatalf("preset %s (%s) expanded shell missing expected controls", preset.ID, appearance)
+			}
+			// Guard against stale Light->Dark color transition flash on topbar controls & removed mode tabs.
+			if tt.HasText("对话") {
+				t.Fatalf("preset %s (%s) topbar should no longer render center mode segmented tabs", preset.ID, appearance)
+			}
+			if appearance == "dark" {
+				if quotaBtn, okQuota := tt.AccessByRole(ui.RoleButton, "配额速览"); okQuota {
+					img := tt.Image()
+					px := img.RGBAAt(int(quotaBtn.Bounds.X+3), int(quotaBtn.Bounds.Y+quotaBtn.Bounds.H/2))
+					if px.R > 120 && px.G > 120 && px.B > 120 {
+						t.Fatalf("preset %s dark mode quota pill flashed light background on switch: rgba=%+v", preset.ID, px)
+					}
+				}
+			}
+			if snapDir != "" && (preset.ID == "spring-missive" || preset.ID == "nebula" || (preset.ID == "ocean" && appearance == "light") || (preset.ID == "ember" && appearance == "dark")) {
+				saveSnapshot(t, snapDir, fmt.Sprintf("fused-%s-expanded-%s", preset.ID, appearance), tt)
+			}
+
+			s.prefs.SidebarHidden = true
+			tt.Frame()
+			if _, okBtn := tt.AccessByRole(ui.RoleButton, "展开侧边栏"); !okBtn {
+				t.Fatalf("preset %s (%s) collapsed 48px rail missing expand button", preset.ID, appearance)
+			}
+			if snapDir != "" && (preset.ID == "spring-missive" || preset.ID == "nebula") {
+				saveSnapshot(t, snapDir, fmt.Sprintf("fused-%s-rail-%s", preset.ID, appearance), tt)
+			}
+		}
+	}
+}
+
+func TestAppearanceCircularExpandWave(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.SidebarHidden = false
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.probes = seedHUDProbes(now)
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+
+	btn, okBtn := tt.AccessByRole(ui.RoleButton, "切换到深色外观")
+	if !okBtn {
+		t.Fatal("expected appearance toggle button in expanded sidebar footer")
+	}
+	wantOX := btn.Bounds.X + btn.Bounds.W/2
+	wantOY := btn.Bounds.Y + btn.Bounds.H/2
+
+	// Click moon button: starts outward circular reveal wave from exact button center.
+	if err := tt.Click("切换到深色外观"); err != nil {
+		t.Fatalf("click appearance toggle: %v", err)
+	}
+	tt.Frame()
+	if s.prefs.Appearance != "dark" || !s.themeWave.active {
+		t.Fatalf("expected dark mode + active reveal wave on click, appearance=%q active=%v", s.prefs.Appearance, s.themeWave.active)
+	}
+	if dx := s.themeWave.originX - wantOX; dx < -2 || dx > 2 {
+		t.Fatalf("wave originX mismatch: got %.1f want %.1f", s.themeWave.originX, wantOX)
+	}
+	if dy := s.themeWave.originY - wantOY; dy < -2 || dy > 2 {
+		t.Fatalf("wave originY mismatch: got %.1f want %.1f", s.themeWave.originY, wantOY)
+	}
+
+	// Mid-flight (160ms): inside circle near button is dark, far top-right corner outside circle is still light!
+	tt.Advance(160 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected outward circular wave to keep animating at 160ms")
+	}
+	img := tt.Image()
+	insidePx := img.RGBAAt(int(wantOX), int(wantOY))
+	outsidePx := img.RGBAAt(1240, 28)
+	if insidePx.R > 90 || insidePx.G > 90 || insidePx.B > 110 {
+		t.Fatalf("expected dark theme revealed inside expanding circle near origin, got rgba=%+v", insidePx)
+	}
+	if outsidePx.R < 180 || outsidePx.G < 180 || outsidePx.B < 180 {
+		t.Fatalf("expected old light theme still visible outside expanding circle at far corner, got rgba=%+v", outsidePx)
+	}
+	if snapDir := os.Getenv("AKIVLI_WAVE_SNAPSHOT_DIR"); snapDir != "" {
+		saveSnapshot(t, snapDir, "theme-wave-mid-light-to-dark", tt)
+	}
+
+	// After 380ms duration finishes: wave clears cleanly and settles strictly to 0 FPS.
+	tt.Advance(320 * time.Millisecond)
+	if s.themeWave.active {
+		t.Fatal("expected circular wave state cleared after completion")
+	}
+	if tt.FramePending() {
+		t.Fatal("expected appearance wave to settle strictly to 0 FPS after completion")
+	}
+	settledFarPx := tt.Image().RGBAAt(1240, 28)
+	if settledFarPx.R > 90 || settledFarPx.G > 90 || settledFarPx.B > 110 {
+		t.Fatalf("expected far corner settled into dark theme after wave completion, got rgba=%+v", settledFarPx)
+	}
+
+	// ReduceMotion=true skips wave and switches instantaneously.
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	if err := tt.Click("切换到浅色外观"); err != nil {
+		t.Fatalf("click light mode toggle under ReduceMotion: %v", err)
+	}
+	tt.Frame()
+	if s.prefs.Appearance != "light" || s.themeWave.active {
+		t.Fatalf("expected instant switch with no wave under ReduceMotion, appearance=%q active=%v", s.prefs.Appearance, s.themeWave.active)
 	}
 }

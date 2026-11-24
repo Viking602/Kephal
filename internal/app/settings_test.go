@@ -58,7 +58,7 @@ func TestRuntimeSettingsAndThreadPermissionModes(t *testing.T) {
 		return nil
 	}
 
-	// Default settings.get returns clean full-access defaults (T3 Code & Synara convention) and command previews
+	// Default settings.get returns clean full-access defaults and command previews
 	var state SettingsState
 	if err := call("settings.get", "", nil, &state); err != nil {
 		t.Fatalf("settings.get: %v", err)

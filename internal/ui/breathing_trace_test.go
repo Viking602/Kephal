@@ -54,10 +54,10 @@ func TestV3ShellUnwrapAndToolClassification(t *testing.T) {
 
 	// 5. MCP tool & sensitive redaction
 	ptMCP := s.classifyToolEntry(domain.Entry{
-		Kind: "tool", Title: "t3-code / pull_request_read", Status: "completed",
+		Kind: "tool", Title: "github / pull_request_read", Status: "completed",
 		Text: `{"token":"sk-ant-1234567890abcdef","email":"alice@example.com"}`,
 	})
-	if ptMCP.Category != toolCatMCP || ptMCP.Object != "t3-code / pull_request_read" {
+	if ptMCP.Category != toolCatMCP || ptMCP.Object != "github / pull_request_read" {
 		t.Fatalf("unexpected MCP classification: %+v", ptMCP)
 	}
 	redacted := redactSensitiveText("Bearer eyJhbGciOiJIUzI1NiJ9.abcdef and alice@example.com")
@@ -471,7 +471,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 			{"v3-particle-effects-light", false},
 			{"v3-particle-effects-dark", true},
 		} {
-			p := resolvePalette("t3-code", tc.dark, ui.Preferences{})
+			p := resolvePalette("cobalt", tc.dark, ui.Preferences{})
 			type effectSpec struct {
 				key   string
 				zh    string
@@ -532,7 +532,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 							{"r-edit", "正在编辑", "order_service.go", "+12 -3", "claude", phaseToolEdit, 0.25},
 							{"r-test", "正在测试", "go test -race ./internal/order ./internal/store", "5.0s", "agy", phaseToolTest, 1.45},
 							{"r-shell", "正在运行", "git diff --stat HEAD", "1.8s", "codex", phaseToolShell, 2.1},
-							{"r-web", "正在检索", "t3-code / pull_request_read", "2.4s", "agy", phaseToolWeb, 1.9},
+							{"r-web", "正在检索", "github / pull_request_read", "2.4s", "agy", phaseToolWeb, 1.9},
 						}
 						for _, rw := range rows {
 							ui.Row(c.Key("pe-row-"+rw.key)).FillWidth().Height(28).Padding(0, 6, 0, 4).
@@ -580,7 +580,7 @@ func TestV3PerActivityParticleEffects(t *testing.T) {
 		{"go-build", domain.Entry{Kind: "tool", Title: "Shell · go build ./cmd/akivli", Status: "inProgress"}, phaseToolTest, loopSolve},
 		{"shell-cmd", domain.Entry{Kind: "tool", Title: "Shell · npm run dev", Status: "inProgress"}, phaseToolShell, loopOrbitWork},
 		{"web-fetch", domain.Entry{Kind: "tool", Title: "WebSearch", Status: "inProgress", Text: `{"query":"thinking orbs"}`}, phaseToolWeb, loopListen},
-		{"mcp-call", domain.Entry{Kind: "tool", Title: "t3-code / pull_request_read", Status: "inProgress", Text: `{}`}, phaseToolWeb, loopListen},
+		{"mcp-call", domain.Entry{Kind: "tool", Title: "github / pull_request_read", Status: "inProgress", Text: `{}`}, phaseToolWeb, loopListen},
 	}
 	for _, tc := range catCases {
 		pt := s.classifyToolEntry(tc.entry)
@@ -1619,5 +1619,119 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	}
 	if v.expanded[hdrKey] || len(v.disclosureAnims) != 0 || tt.FramePending() {
 		t.Fatalf("mid-flight reversal must cleanly finish closed at 0 FPS (expanded=%v anims=%d pending=%v)", v.expanded[hdrKey], len(v.disclosureAnims), tt.FramePending())
+	}
+}
+
+// TestSpringMissiveInterleavedCompletedProseSmoothReveal reproduces the exact scenario where
+// an agent emits a short mid-turn commentary line already marked "completed" in the same IPC
+// batch as the next tool call (e.g. "这 5 个文件的全量 Go 测试和 go vet 都已通过，正在提交并推送。"
+// immediately followed by a running script tool), verifying that it streams smoothly through
+// streamPacer + 680ms ink bloom instead of slamming onto screen in 0ms, under "spring-missive"
+// Light & Dark.
+func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	thID := s.selected
+	runID := "spring-mid-prose"
+	exitOK := 0
+
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-10 * time.Second),
+		StartedAt: now.Add(-10 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "mp/in", RunID: runID, Kind: "input", Title: "User", Text: "提交并推送当前改动"},
+		{Seq: 2, ID: "mp/t1", RunID: runID, Kind: "tool", Title: "Shell · git --no-pager diff fce15bf567cc30b568a3817585b", Status: "completed (0)", ExitCode: &exitOK,
+			StartedAt: now.Add(-9 * time.Second), EndedAt: now.Add(-6 * time.Second)},
+		{Seq: 3, ID: "mp/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+			StartedAt: now.Add(-6 * time.Second),
+			Text:      "**Preparing changes for commit**\n\n**Staging tested changes**"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for range 12 {
+		tt.Advance(16 * time.Millisecond)
+	}
+
+	// Mid-turn commentary arrives ALREADY "completed" in the SAME frame as the next running tool!
+	v.history[2].Status = "completed"
+	v.history[2].EndedAt = now.Add(-2 * time.Second)
+	v.history = append(v.history,
+		domain.Entry{Seq: 4, ID: "mp/c1", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
+			Text: "这 5 个文件的全量 Go 测试和 `go vet` 都已通过，正在提交并推送。"},
+		domain.Entry{Seq: 5, ID: "mp/t2", RunID: runID, Kind: "tool", Title: "Shell · python3 scripts/commit_and_push.py", Status: "inProgress",
+			StartedAt: tt.Now()},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+
+	// Frame 0 MUST NOT slam the entire mid-turn prose sentence onto screen instantaneously!
+	if tt.HasText("正在提交并推送。") {
+		t.Fatal("interleaved completed mid-turn prose slammed onto screen in 1 frame (0ms) instead of streaming smoothly")
+	}
+	if !v.entryRevealing["mp/c1"] {
+		t.Fatal("expected mid-turn prose to be actively revealing via streamPacer + ink fade")
+	}
+	if !tt.FramePending() {
+		t.Fatal("expected active animation frames while mid-turn prose streams in")
+	}
+
+	// Capture mid-stream liquid ink-bloom frame in spring-missive Light & Dark.
+	for range 6 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-mid-prose-streaming-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "spring-mid-prose-streaming-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// Advance until pacing + 680ms ink bloom finish: full sentence visible and entryRevealing cleared.
+	for range 65 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("正在提交并推送。") {
+		t.Fatalf("expected full mid-turn prose revealed after silky stream, texts=%v", tt.Texts())
+	}
+	if v.entryRevealing["mp/c1"] {
+		t.Fatal("mid-turn prose entryRevealing must clear once stream pacing and 680ms ink fade complete")
+	}
+
+	// Finish run with a fast 1-shot completed final reply -> must ALSO stream smoothly before folding & rest at 0 FPS!
+	v.history[4].Status = "completed (0)"
+	v.history[4].EndedAt = tt.Now()
+	v.history = append(v.history, domain.Entry{
+		Seq: 6, ID: "mp/final", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
+		Text: "已成功提交并推送至远端分支，所有测试和静态检查均已通过。",
+	})
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = tt.Now()
+	s.timelineCache.rows = nil
+	tt.Frame()
+	if tt.HasText("静态检查均已通过。") {
+		t.Fatal("fast 1-shot completed final reply slammed onto screen in 1 frame instead of streaming smoothly")
+	}
+	for range 120 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("静态检查均已通过。") || tt.FramePending() {
+		t.Fatalf("fast completed final reply must finish streaming, fold process smoothly, and settle to 0 FPS (pending=%v)", tt.FramePending())
 	}
 }

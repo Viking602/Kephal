@@ -161,7 +161,7 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 	}
 
 	container.Children(func() {
-		// T3 Code Terminal Drawer Header Bar
+		// Terminal Drawer Header Bar
 		ui.Row(c).Height(38).Padding(0, 12).Gap(8).AlignItems(ui.Center).Shrink(0).
 			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).Children(func() {
 			seg := action.Segmented(c.Key("bottom-tabs"), &s.prefs.BottomTab, []string{

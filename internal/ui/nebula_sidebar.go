@@ -125,10 +125,10 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 		outerTop = 7
 	}
 	if p.Spring {
-		// Scheme B (萤光手信 · 极简无套娃双栏): seamless full-bleed frosted sidebar
+		// FireFly seamless full-bleed frosted sidebar
 		// directly meeting the open ivory canvas with a single antique-gold hairline.
 		outerLeft, outerRight, outerBottom, cardRadius = 0, 0, 0, 0
-		outerTop = 3 // sit cleanly beneath the 3px top sailor-collar ribbon
+		outerTop = 0
 	}
 	cardLeftInset := outerLeft + 1
 	cardTopInset := outerTop + 1
@@ -384,14 +384,11 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				if p.Dark {
 					themeTip = s.tr("Switch to light mode")
 				}
-				sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", lucide.Contrast(), false, false).
-					OnClick(func() {
-						if p.Dark {
-							s.prefs.Appearance = "light"
-						} else {
-							s.prefs.Appearance = "dark"
-						}
-					})
+				var narrowThemeBtn ui.Element
+				narrowThemeBtn = sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", lucide.Contrast(), false, false)
+				narrowThemeBtn.OnClick(func() {
+					s.toggleAppearanceFrom(c, p, narrowThemeBtn.Bounds())
+				})
 				sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+comma", lucide.SlidersHorizontal(), false, false).
 					OnClick(func() { s.openSettings(-1, "") })
 			})
@@ -540,7 +537,8 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	actionClicked := false
-	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(10).
+	chrome := resolveAtelierChrome(p)
+	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(10.5).
 		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
 		Transition(sidebarRowTransition(p, reduceMotion))
 	moreOpen := ui.Local(row, "sb-more-open", func() bool { return false })
@@ -548,49 +546,49 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	if live {
 		border := p.Border
 		if selected {
-			border = p.BorderStrong
-			if p.Spring {
-				border = p.AccentFill.Alpha(0.38)
-			}
+			border = p.AccentFill.Alpha(0.34)
 		}
-		shadowCol := spec.Acc2.Alpha(0.55)
-		if p.Spring && !p.Dark {
-			shadowCol = p.AccentFill.Alpha(0.20)
+		shadowCol := spec.Acc2.Alpha(0.45)
+		if !p.Dark {
+			shadowCol = p.Shadow.Alpha(0.35)
 		}
-		row.Padding(9, 10, 10, 10).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
-			Shadow(0, 6, 18, -10, shadowCol)
+		row.Padding(9, 11, 9, 11).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
+			Shadow(0, 4, 14, -6, shadowCol)
 		if hovered && !selected {
 			row.Background(p.SurfaceRaised.Alpha(1))
 		}
 	} else {
-		row.Padding(7, 10).Margin(0, 0, 0, 0)
+		row.Padding(8, 10, 8, 12).Margin(0, 0, 0, 0)
 		switch {
-		case selected && p.Spring:
-			row.Background(p.SidebarRowSelected).Border(1, p.AccentFill.Alpha(0.34)).
-				Shadow(0, 3, 10, 0, p.Shadow.Alpha(0.42))
 		case selected:
-			row.Background(p.SidebarRowSelected).Border(1, p.BorderStrong)
+			selBd := p.AccentFill.Alpha(0.28)
+			if p.Dark {
+				selBd = p.AccentFill.Alpha(0.34)
+			}
+			row.Background(p.SidebarRowSelected).Border(1, selBd).
+				Shadow(0, 2, 8, 0, p.Shadow.Alpha(0.26))
 		case hovered:
 			row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
 		default:
 			row.Background(ui.Transparent).Border(1, ui.Transparent)
 		}
 	}
-	if selected && p.Spring {
-		// Scheme B signature 3px left vertical Firefly ribbon (Mint -> Champagne Gold)
+	if selected {
+		// Inset signature vertical gradient ribbon cleanly inside the card corner arc for every theme.
+		rib := chrome.RibbonGrad
 		row.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-			barH := max(float32(0), r.H-14)
+			barH := max(float32(0), r.H-18)
 			if barH <= 0 {
 				return
 			}
-			pt.FillGradient(ui.Rect{X: r.X + 0.5, Y: r.Y + 7, W: 3, H: barH}, ui.LinearGradient{
+			pt.FillGradient(ui.Rect{X: r.X + 2.5, Y: r.Y + 9, W: 2.5, H: barH}, ui.LinearGradient{
 				Angle: 180,
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#24B3A2"), At: 0},
-					{Color: ui.Hex("#6AEAD6"), At: 0.55},
-					{Color: ui.Hex("#E5C787"), At: 1},
+					{Color: rib[0], At: 0},
+					{Color: rib[1], At: 0.58},
+					{Color: rib[2], At: 1},
 				},
-			}, 1.5)
+			}, 1.25)
 		})
 	}
 
@@ -620,7 +618,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 						s.setSettled(t.ID, true)
 					}
 				}
-				key := overlay.DropdownMenu(c, moreOpen, overlay.DropdownMenuProps{Items: s.threadMenuItems(t, rawBranch, false)}, func(tr ui.Element) {
+				key := liquidDropdownMenu(c, "more-menu-"+t.ID, moreOpen, s.threadMenuItems(t, rawBranch, false), p, s.themeWave.active, func(tr ui.Element) {
 					tr.Label(s.tr("More actions")).Size(22, 22).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer)
 					if tr.Hovered() || *moreOpen {
 						tr.Background(p.SurfaceHover)
@@ -678,8 +676,17 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 						})
 					}
 				} else {
-					tile.Size(24, 24).Radius(7).Margin(0, 3).
-						Background(spec.Acc2.Alpha(0.09)).Border(1, ui.Transparent)
+					tileBg := spec.Acc2.Alpha(0.09)
+					tileBd := ui.Transparent
+					if p.Spring && !p.Dark {
+						tileBg = p.Surface.Mix(spec.Acc2, 0.08)
+						tileBd = p.BorderSubtle
+					} else if p.Spring && p.Dark {
+						tileBg = ui.RGBA(255, 255, 255, 0.06).Mix(spec.Acc2, 0.10)
+						tileBd = ui.RGBA(255, 255, 255, 0.07)
+					}
+					tile.Size(26, 26).Radius(8).Margin(0, 2).
+						Background(tileBg).Border(1, tileBd)
 				}
 				tile.Children(func() {
 					if live {
@@ -734,13 +741,13 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 								TextColor(hue).SingleLine().Shrink(0)
 						})
 					} else {
-						ui.Row(c).FillWidth().Height(18).Gap(8).AlignItems(ui.Center).Children(func() {
-							weight, fg := 540, p.Text.Alpha(0.84)
+						ui.Row(c).FillWidth().Height(19).Gap(8).AlignItems(ui.Center).Children(func() {
+							weight, fg := 520, p.Text.Alpha(0.88)
 							if selected {
-								weight, fg = 640, p.Text
+								weight, fg = 620, p.Text
 							}
 							title(weight, fg)
-							trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
+							trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.78))
 						})
 						ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
 							if state == domain.Failed || state == domain.Interrupted || state == domain.Queued {
@@ -756,7 +763,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 								ui.Text(c, word).FontSize(11.5).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
 								ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 							}
-							ui.Text(c, where).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+							ui.Text(c, where).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.88)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 							extras()
 						})
 					}

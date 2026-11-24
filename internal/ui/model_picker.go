@@ -358,7 +358,7 @@ func (s *desktop) modelSelectorPill(
 		return
 	}
 
-	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{Placement: placement}, func() {
+	liquidPopover(c, key+"-pop", btn, open, placement, p, s.themeWave.active, func() {
 		live := s.runtimeModels(runtimeID)
 		models := append([]domain.ModelInfo(nil), live...)
 		activeModel := strings.TrimSpace(currentModel)
@@ -482,7 +482,7 @@ func (s *desktop) modelSelectorPill(
 	})
 }
 
-type stardustNode struct {
+type sparkleNode struct {
 	fx, fy   float32 // normalized position inside track
 	rad      float32 // base particle radius
 	alpha    float32 // peak opacity
@@ -493,9 +493,9 @@ type stardustNode struct {
 	lane     int     // discrete vertical lane for Codex precision data stream
 }
 
-// stardustField defines 18 harmoniously spaced, non-clumping celestial/firefly/data-stream points.
+// sparkleField defines 18 harmoniously spaced, non-clumping celestial/firefly/data-stream points.
 // Earlier indices wake up first so higher thinking levels smoothly illuminate richer constellations.
-var stardustField = []stardustNode{
+var sparkleField = []sparkleNode{
 	// Core sparse points (visible gently even at Low / Medium)
 	{fx: 0.14, fy: 0.48, rad: 1.35, alpha: 0.92, speedMul: 0.92, freq: 2.0, phase: 0.4, hero: true, lane: 1},
 	{fx: 0.26, fy: 0.34, rad: 1.20, alpha: 0.84, speedMul: 0.74, freq: 2.5, phase: 2.1, hero: false, lane: 0},
@@ -1445,7 +1445,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		})
 	})
 
-	// LAYER 2 (Vendor-Fused Pure-Flat Deep Stardust / Firefly / Code-Stream Track):
+	// LAYER 2 (Vendor-Fused Pure-Flat Deep Sparkle / Firefly / Code-Stream Track):
 	// Fuses each Coding Agent vendor's unmistakable brand DNA cleanly into the 18px flat deep capsule:
 	//   - Codex (OpenAI):      Left `>_` terminal prompt + 3-lane emerald-mint code data streams & block cursor tips
 	//   - Claude (Anthropic):  Left warm Claude sunburst watermark + drifting warm golden fireflies & miniature ✳ bursts
@@ -1559,7 +1559,7 @@ func (s *desktop) tactileEffortSliderStyled(
 					}
 				}
 
-				// ─── VENDOR-DNA STARDUST / FIREFLY / CODE-STREAM PARTICLES ───
+				// ─── VENDOR-DNA SPARKLE / FIREFLY / CODE-STREAM PARTICLES ───
 				googleHalos := [4]ui.Color{
 					ui.Hex("#60A5FA"), // Google Sapphire Blue
 					ui.Hex("#C4B5FD"), // DeepMind Celestial Violet
@@ -1567,8 +1567,8 @@ func (s *desktop) tactileEffortSliderStyled(
 					ui.Hex("#FBBF24"), // Google Warm Gold
 				}
 
-				for i, sp := range stardustField {
-					thresh := float32(i) / float32(len(stardustField))
+				for i, sp := range sparkleField {
+					thresh := float32(i) / float32(len(sparkleField))
 					vis := clampF32((activeBudget-thresh)/0.18, 0, 1)
 					if vis <= 0.02 {
 						continue
@@ -1852,7 +1852,7 @@ func (s *desktop) effortSliderControl(
 	})
 }
 
-// unifiedModelSelectorPill renders a T3-Code / Cindy style unified multi-provider model selector
+// unifiedModelSelectorPill renders a unified multi-provider model selector
 // for creating a new session: the trigger displays only [Brand Icon] <model name> [⌄], and the
 // popover lets the user pick any model across all available runtimes (Codex/OpenAI, Claude, AGY)
 // without a separate runtime step.
@@ -1892,7 +1892,7 @@ func (s *desktop) unifiedModelSelectorPill(
 		return
 	}
 
-	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{Placement: placement}, func() {
+	liquidPopover(c, key+"-pop", btn, open, placement, p, s.themeWave.active, func() {
 		activeModel := strings.TrimSpace(currentModel)
 		ui.Column(c).Width(272).Gap(4).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Padding(2, 6, 4, 6).Children(func() {
@@ -2065,9 +2065,7 @@ func (s *desktop) effortPopoverPill(
 		return
 	}
 
-	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{
-		Placement: overlay.Top,
-	}, func() {
+	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
 		ui.Column(c).Width(288).Padding(2, 4).Children(func() {
 			s.effortSliderControl(c, p, key+"-slider-ctrl", runtimeID, "", eff, false, true, onChange)
 		})
@@ -2141,7 +2139,7 @@ func speedTierColors(p palette, tier domain.ServiceTier) (bg, border, fg ui.Colo
 		return p.AccentSurface, p.Accent.Alpha(0.42), p.Accent, lucide.Zap()
 	case domain.TierUltrafast:
 		if p.Dark {
-			return ui.Hex("#8b5cf6").Alpha(0.18), ui.Hex("#a78bfa").Alpha(0.45), ui.Hex("#c4b5fd"), lucide.Rocket()
+			return ui.Hex("#8b5cf6").Alpha(0.11), ui.Hex("#a78bfa").Alpha(0.32), ui.Hex("#b5a7e8"), lucide.Rocket()
 		}
 		return ui.Hex("#7c3aed").Alpha(0.11), ui.Hex("#7c3aed").Alpha(0.35), ui.Hex("#6d28d9"), lucide.Rocket()
 	default:
@@ -2158,12 +2156,13 @@ func (s *desktop) speedTierBadge(c *ui.Context, p palette, tier domain.ServiceTi
 	bg, _, fg, ic := speedTierColors(p, eff)
 	wash := bg.Alpha(0.75)
 	if p.Dark {
-		wash = bg.Alpha(0.85)
+		wash = fg.Alpha(0.10)
+		fg = fg.Alpha(0.86)
 	}
 	ui.Row(c).Height(18).Padding(0, 6).Gap(3.5).Radius(5).AlignItems(ui.Center).Shrink(0).
 		Background(wash).Children(func() {
 		ui.Icon(c, ic).Size(10.5, 10.5).FontSize(10.5).TextColor(fg).Shrink(0)
-		ui.Text(c, s.speedTierLabel(eff)).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
+		ui.Text(c, s.speedTierLabel(eff)).FontSize(10.5).FontWeight(540).TextColor(fg).SingleLine()
 	})
 }
 
@@ -2204,9 +2203,7 @@ func (s *desktop) speedTierPill(
 		return
 	}
 
-	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{
-		Placement: overlay.Top,
-	}, func() {
+	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
 		ui.Column(c).Width(256).Gap(4).Children(func() {
 			ui.Text(c, s.tr("Codex speed tier")).FontSize(11.5).FontWeight(620).TextColor(p.TextMuted).Padding(2, 8, 4, 8)
 			for _, spec := range s.codexSpeedSpecs() {
@@ -2334,7 +2331,7 @@ func (s *desktop) permissionModeShortDesc(mode domain.PermissionMode) string {
 	}
 }
 
-// permissionModeList renders the shared Cindy × T3 Code permission mode option rows.
+// permissionModeList renders the shared permission mode option rows.
 func (s *desktop) permissionModeList(
 	c *ui.Context,
 	p palette,
@@ -2386,7 +2383,7 @@ func (s *desktop) permissionModeList(
 	})
 }
 
-// permissionModePopover renders a clean Cindy × T3 Code style permission selector popover
+// permissionModePopover renders a clean permission selector popover
 // with aligned mode icons, concise descriptions, and right-aligned selection checkmarks.
 func (s *desktop) permissionModePopover(
 	c *ui.Context,
@@ -2419,9 +2416,7 @@ func (s *desktop) permissionModePopover(
 		ui.Icon(c, chev).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 	})
 
-	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{
-		Placement: placement,
-	}, func() {
+	liquidPopover(c, key+"-pop", btn, open, placement, p, s.themeWave.active, func() {
 		s.permissionModeList(c, p, key, effMode, func(opt domain.PermissionMode) {
 			*open = false
 			if onSelect != nil {
@@ -2498,9 +2493,7 @@ func (s *desktop) composerSpeedToolbarBtn(
 		return
 	}
 
-	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{
-		Placement: overlay.Top,
-	}, func() {
+	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
 		ui.Column(c).Width(244).Gap(3).Children(func() {
 			ui.Text(c, s.tr("Speed tier")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
 			for _, spec := range specs {
@@ -2508,7 +2501,7 @@ func (s *desktop) composerSpeedToolbarBtn(
 				selected := eff == opt.tier
 				optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
 				row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt.tier))).Label(opt.label).
-					FillWidth().Padding(6, 9).Gap(8).Radius(7).AlignItems(ui.Center).
+					FillWidth().Padding(6, 9).Gap(8).Radius(8).AlignItems(ui.Center).
 					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 				if selected {
 					if opt.tier == domain.TierStandard {
@@ -2595,9 +2588,7 @@ func (s *desktop) composerPermToolbarBtn(
 		return
 	}
 
-	overlay.Popover(c.Key(key+"-pop"), btn, open, overlay.PopoverProps{
-		Placement: overlay.Top,
-	}, func() {
+	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
 		s.permissionModeList(c, p, key, effMode, func(opt domain.PermissionMode) {
 			*open = false
 			if onSelect != nil {

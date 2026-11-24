@@ -410,19 +410,22 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 	}
 
 	pillBg := p.Surface
-	pillBorder := p.Border
-	if !p.Dark {
+	if p.Spring {
+		pillBg = p.SidebarControl
+	} else if !p.Dark {
 		pillBg = p.SurfaceRaised
 	}
 
-	btn := ui.ButtonBase(c.Key("header-quota-pill")).Label(s.tr("Provider quota")).
-		Height(28).Padding(0, 9, 0, 9).Gap(9).Radius(8).
-		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).
-		Background(pillBg).Border(1, pillBorder).
-		Transition(p.Transition)
-	if p.Nebula {
-		btn.Radius(14).Padding(0, 10, 0, 10)
+	pillTint := pillBg.Alpha(0.12)
+	if p.Dark {
+		pillTint = pillBg.Alpha(0.18)
 	}
+	btn := ui.ButtonBase(c.Key("header-quota-pill")).Label(s.tr("Provider quota")).
+		Height(28).Padding(0, 10, 0, 10).Gap(9).Radius(9).
+		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).
+		Material(liquidPillMaterial(p, pillTint, pillBg, true, s.themeWave.active)).
+		Border(1, liquidGlassBorder(p)).
+		Transition(p.Transition)
 	if btn.Hovered() || s.quotaPopOpen {
 		btn.BorderColor(p.BorderStrong)
 	}
@@ -472,18 +475,18 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 
 	ui.PopoverBase(c.Key("header-quota-pop"), btn, &s.quotaPopOpen, func(panel ui.Element) {
 		panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(348).Radius(14).Background(p.PanelOpaque).Border(1, p.Border).
-			Shadow(0, 14, 34, 0, p.Shadow).Clip().TextColor(p.Text).Transition(motion.Popup())
+		panel.Width(368).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(motion.Popup())
 		now := c.Now()
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Padding(14, 14, 10, 14).Gap(10).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Grow(1).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Grow(1).MinWidth(0).Children(func() {
 						ui.Icon(c, lucide.Gauge()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 						ui.Text(c, s.tr("Quota snapshot")).FontSize(13).FontWeight(640).TextColor(p.Text).SingleLine()
 					})
 					refBtn := ui.ButtonBase(c.Key("hdr-quota-refresh")).Label(s.tr("Refresh quota")).
-						Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if refBtn.Hovered() {
 						refBtn.Background(p.SurfaceHover)
 					}
@@ -527,7 +530,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 										ui.Text(c, resetTxt).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 									}
 									ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
-										FontFeatures("tnum").TextColor(barCol).Width(34).TextAlign(ui.End).SingleLine().Shrink(0)
+										FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0)
 								})
 								animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), time.Time{}, 0, barCol, trackCol)
 							})
@@ -683,17 +686,15 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 		accentCol = p.Success
 	}
 
-	// Solid crisp elevated surface (zero backdrop blur, zero alpha bleed -> minimal GPU overdraw & maximum legibility).
-	dockBg := p.PanelOpaque
-	dockBorder := p.Border
-	dockShadow := ui.RGBA(15, 23, 42, 0.08)
+	// Liquid Glass elevated dock floating above the scrolling timeline (falls back to opaque under ReduceTransparency).
+	dockTint := p.PanelOpaque.Alpha(0.18)
+	dockBorder := liquidGlassBorder(p)
+	dockShadow := liquidGlassShadow(p)
 	if p.Dark {
-		dockBg = p.PanelOpaque
-		dockBorder = p.BorderStrong.Alpha(0.85)
-		dockShadow = ui.RGBA(0, 0, 0, 0.38)
+		dockTint = p.PanelOpaque.Alpha(0.24)
 	}
 	if running && !ps.AllDone {
-		dockBorder = p.Accent.Alpha(0.32)
+		dockBorder = p.Accent.Alpha(0.36)
 	}
 
 	summaryText := ps.ActiveLabel
@@ -706,8 +707,9 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 		chatLanePassThrough(c, func() {
 			// Unified AccordionBase gives genuinely smooth animated expand/collapse height + opacity!
 			acc := ui.AccordionBase(c.Key("plan-track-acc-" + t.ID))
-			dock := acc.Root.FillWidth().Radius(14).Background(dockBg).
-				Border(1, dockBorder).Shadow(0, 6, 20, 0, dockShadow).Clip().
+			dock := acc.Root.FillWidth().Radius(16).
+				Material(liquidDockMaterial(p, dockTint, p.PanelOpaque, 0.46, s.themeWave.active)).
+				Border(1, dockBorder).Shadow(0, 10, 28, 0, dockShadow).Clip().
 				Transition(motion.Toward(motion.Popup(), motion.Top))
 
 			dock.Children(func() {
@@ -1219,8 +1221,8 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 
 	ui.PopoverBase(c.Key("composer-ctx-pop-"+t.ID), btn, &s.contextPopOpen, func(panel ui.Element) {
 		panel.AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 8, 0).AttachedOrigin()
-		panel.Width(316).Radius(14).Background(p.PanelOpaque).Border(1, p.Border).
-			Shadow(0, 14, 34, 0, p.Shadow).Clip().TextColor(p.Text).
+		panel.Width(316).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).
 			Transition(motion.Toward(motion.Popup(), motion.Top))
 
 		panel.Children(func() {
@@ -1436,136 +1438,126 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 		})
 }
 
-func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st liveSessionStats, activeRun domain.Run, running bool) {
+// sessionTelemetryPill renders a compact, whisper-quiet session telemetry trigger pill
+// (placed inline inside the 40px island header on desktop, or subtly beneath the composer
+// on narrow viewports) that pops open the full Turn Telemetry cockpit popover on click.
+func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread, st liveSessionStats, activeRun domain.Run, running, popDown bool) {
 	if !st.HasData {
 		return
 	}
 
 	zh := s.isZH()
 	sessionHitPct, hasSessionCache := domain.CacheHitRateKnown(st.InputTokens, st.CacheReadTokens, st.CacheWriteTokens, st.CacheKnown)
-	var leftSummary, rightSummary string
-	if running {
-		durTxt := formatWorkDuration(st.TurnDuration, zh, true)
-		if zh {
-			if st.Steps > 0 {
-				leftSummary = fmt.Sprintf("第 %d 轮 · %d 步 · %s", max(st.Turns, 1), st.Steps, durTxt)
-			} else {
-				leftSummary = fmt.Sprintf("第 %d 轮 · %s", max(st.Turns, 1), durTxt)
-			}
-		} else {
-			if st.Steps > 0 {
-				leftSummary = fmt.Sprintf("Turn %d · %d steps · %s", max(st.Turns, 1), st.Steps, durTxt)
-			} else {
-				leftSummary = fmt.Sprintf("Turn %d · %s", max(st.Turns, 1), durTxt)
-			}
-		}
+	state := s.threadState(t.ID)
+	phase := s.threadOrbPhase(t, state)
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+
+	pill := ui.ButtonBase(c.Key("composer-stats-"+t.ID)).Label(s.tr("Turn telemetry")).
+		Height(24).Padding(0, 8).Gap(5.5).Radius(8).
+		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+	if s.statsPopOpen {
+		pill.Background(p.SurfaceHover.Alpha(0.85)).Border(1, p.BorderStrong)
+	} else if pill.Hovered() {
+		pill.Background(p.SurfaceHover.Alpha(0.62)).Border(1, p.Border)
 	} else {
-		if zh {
-			if st.OverallSpeed > 0 {
-				leftSummary = fmt.Sprintf("%d 轮 · %d 步 · %.0f tok/s", max(st.Turns, 1), st.Steps, math.Round(st.OverallSpeed))
-			} else if st.TotalDuration > 0 {
-				leftSummary = fmt.Sprintf("%d 轮 · %d 步 · %s", max(st.Turns, 1), st.Steps, formatWorkDuration(st.TotalDuration, true, false))
-			} else {
-				leftSummary = fmt.Sprintf("%d 轮 · %d 步", max(st.Turns, 1), st.Steps)
-			}
-		} else {
-			if st.OverallSpeed > 0 {
-				leftSummary = fmt.Sprintf("%d turns · %d steps · %.0f tok/s", max(st.Turns, 1), st.Steps, math.Round(st.OverallSpeed))
-			} else {
-				leftSummary = fmt.Sprintf("%d turns · %d steps", max(st.Turns, 1), st.Steps)
-			}
-		}
+		pill.Background(ui.Transparent).Border(1, ui.Transparent)
 	}
 
-	if st.TotalTokens > 0 {
-		rightSummary = formatTokenCount(st.TotalTokens) + " tok"
-		if !hasSessionCache && st.OutputTokens > 0 && st.InputTokens > 0 {
-			if zh {
-				rightSummary += fmt.Sprintf(" · 输出 %s", formatTokenCount(st.OutputTokens))
-			} else {
-				rightSummary += fmt.Sprintf(" · %s out", formatTokenCount(st.OutputTokens))
-			}
-		}
+	dotSep := func() {
+		ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
 	}
 
-	bar := ui.ButtonBase(c.Key("composer-stats-"+t.ID)).Label(s.tr("Turn telemetry")).
-		FillWidth().Height(31).Padding(0, 15).Gap(12).
-		Justify(ui.SpaceBetween).AlignItems(ui.Center).Cursor(ui.CursorPointer).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Transition(p.Transition)
-	if bar.Hovered() || s.statsPopOpen {
-		bar.Background(p.SurfaceHover.Alpha(0.65))
-	} else if p.Dark {
-		bar.Background(p.Canvas.Alpha(0.45))
-	} else {
-		bar.Background(p.Surface.Alpha(0.62))
-	}
-	bar.Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-			state := s.threadState(t.ID)
-			phase := s.threadOrbPhase(t, state)
-			reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-			if running || phase == phaseApproval || phase == phaseConfirm || state == domain.Failed || state == domain.Interrupted {
-				// Spec 11.8: Composer Telemetry Row 12px orb + live phase prefix
-				settledStatic := !running && (state == domain.Failed || state == domain.Interrupted)
-				agentOrb(c, "comp-orb-"+t.ID, t.Runtime, phase, 12, running, agentOrbOpts{
-					Effort:       s.effectiveThreadEffort(t),
-					Dark:         p.Dark,
-					ReduceMotion: reduceMotion,
-					DisableAura:  true,
-					UseFixedTime: settledStatic,
-					FixedTime:    2.0,
-				}, ui.Element{}, 0, 0)
-				dispSummary := orbAgentShortName(t.Runtime) + " · " + orbPhaseShortBadge(phase, zh) + " · " + leftSummary
-				if running && phase != phaseApproval && phase != phaseConfirm {
-					// While a turn is running the chat's live bar right above already names the
-					// current step ("正在测试 …"); repeating a coarser phase word here ("思考中")
-					// put two different status words on screen at once.
-					dispSummary = orbAgentShortName(t.Runtime) + " · " + leftSummary
+	pill.Children(func() {
+		if running || phase == phaseApproval || phase == phaseConfirm || state == domain.Failed || state == domain.Interrupted {
+			settledStatic := !running && (state == domain.Failed || state == domain.Interrupted)
+			agentOrb(c, "comp-orb-"+t.ID, t.Runtime, phase, 11.5, running, agentOrbOpts{
+				Effort:       s.effectiveThreadEffort(t),
+				Dark:         p.Dark,
+				ReduceMotion: reduceMotion,
+				DisableAura:  true,
+				UseFixedTime: settledStatic,
+				FixedTime:    2.0,
+			}, ui.Element{}, 0, 0)
+
+			if running {
+				durTxt := formatWorkDuration(st.TurnDuration, zh, true)
+				liveMain := fmt.Sprintf("Turn %d · %s", max(st.Turns, 1), durTxt)
+				if zh {
+					liveMain = fmt.Sprintf("第 %d 轮 · %s", max(st.Turns, 1), durTxt)
 				}
-				ui.Text(c, dispSummary).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-				if running {
-					effTier := domain.EffectiveServiceTier(domain.ServiceTier(st.TurnServiceTier), domain.TierStandard)
-					if st.TurnSpeed > 0 {
-						ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
-						ui.Text(c.Key("live-tps-"+activeRun.ID), formatSpeedTPS(st.TurnSpeed)).
-							Font(defaultAppFont).FontFeatures("tnum").FontSize(11).FontWeight(520).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-					}
-					if effTier != domain.TierStandard {
-						_, _, tierFg, tierIc := speedTierColors(p, effTier)
-						ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-							ui.Icon(c, tierIc).Size(10.5, 10.5).FontSize(10.5).TextColor(tierFg).Shrink(0)
-							ui.Text(c, s.speedTierLabel(effTier)).FontSize(10.5).FontWeight(560).TextColor(tierFg).SingleLine()
-						})
-					}
+				if phase == phaseApproval || phase == phaseConfirm {
+					liveMain = orbPhaseShortBadge(phase, zh) + " · " + liveMain
 				}
-			} else {
-				ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-				ui.Text(c, leftSummary).FontSize(11).FontWeight(500).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-			}
-		})
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-			if rightSummary != "" {
-				ui.Text(c, rightSummary).Font(defaultAppFont).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-			}
-			if hasSessionCache {
-				hitTxt := fmt.Sprintf("%s %.1f%%", s.tr("Hit"), sessionHitPct)
-				if !zh {
-					hitTxt = fmt.Sprintf("%.1f%% hit", sessionHitPct)
+				ui.Text(c, liveMain).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+				if st.TurnSpeed > 0 {
+					dotSep()
+					ui.Text(c.Key("live-tps-"+activeRun.ID), formatSpeedTPS(st.TurnSpeed)).
+						Font(defaultAppFont).FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 				}
-				if sessionHitPct >= 50 {
-					ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-						Background(p.SuccessSurface.Alpha(0.82)).Children(func() {
-						ui.Text(c, hitTxt).Font(defaultAppFont).FontSize(10.5).FontWeight(580).FontFeatures("tnum").TextColor(p.Success).SingleLine()
+				effTier := domain.EffectiveServiceTier(domain.ServiceTier(st.TurnServiceTier), domain.TierStandard)
+				if effTier != domain.TierStandard {
+					_, _, tierFg, tierIc := speedTierColors(p, effTier)
+					ui.Row(c).Gap(2.5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Icon(c, tierIc).Size(10.5, 10.5).FontSize(10.5).TextColor(tierFg).Shrink(0)
+						ui.Text(c, s.speedTierLabel(effTier)).FontSize(10.5).FontWeight(580).TextColor(tierFg).SingleLine()
 					})
-				} else {
-					if rightSummary != "" {
-						ui.Text(c, "·").Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-					}
-					ui.Text(c, hitTxt).Font(defaultAppFont).FontSize(11).FontWeight(560).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
 				}
+			} else {
+				statusLabel := orbPhaseShortBadge(phase, zh)
+				if st.TotalTokens > 0 {
+					statusLabel += " · " + formatTokenCount(st.TotalTokens)
+				}
+				ui.Text(c, statusLabel).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
 			}
-			ui.Icon(c, lucide.ChevronUp()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
-		})
+		} else {
+			ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.IconMuted.Alpha(0.85)).Shrink(0)
+			// Compact scannable idle metrics: [9.4M · 18 tok/s · ● 命中 99.0%] or [6 轮 · 81 步]
+			shownPrimary := false
+			if st.TotalTokens > 0 {
+				ui.Text(c, formatTokenCount(st.TotalTokens)).Font(defaultAppFont).FontSize(11).FontWeight(520).
+					FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+				shownPrimary = true
+			}
+			if st.OverallSpeed > 0 {
+				if shownPrimary {
+					dotSep()
+				}
+				ui.Text(c, fmt.Sprintf("%.0f tok/s", math.Round(st.OverallSpeed))).
+					Font(defaultAppFont).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				shownPrimary = true
+			}
+			if !shownPrimary {
+				turnSummary := fmt.Sprintf("%d turns · %d steps", max(st.Turns, 1), st.Steps)
+				if zh {
+					turnSummary = fmt.Sprintf("%d 轮 · %d 步", max(st.Turns, 1), st.Steps)
+				}
+				ui.Text(c, turnSummary).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+			}
+		}
+
+		if hasSessionCache && !running {
+			dotSep()
+			hitTxt := fmt.Sprintf("%s %.1f%%", s.tr("Hit"), sessionHitPct)
+			if !zh {
+				hitTxt = fmt.Sprintf("%.1f%% hit", sessionHitPct)
+			}
+			if sessionHitPct >= 50 {
+				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Box(c).Size(4.5, 4.5).Radius(2.25).Background(p.Success.Alpha(0.88)).Shrink(0)
+					ui.Text(c, hitTxt).Font(defaultAppFont).FontSize(11).FontWeight(540).FontFeatures("tnum").
+						TextColor(p.Success.Alpha(0.92)).SingleLine()
+				})
+			} else {
+				ui.Text(c, hitTxt).Font(defaultAppFont).FontSize(11).FontWeight(520).FontFeatures("tnum").
+					TextColor(p.TextSubtle).SingleLine()
+			}
+		}
+
+		chev := lucide.ChevronDown()
+		if !popDown {
+			chev = lucide.ChevronUp()
+		}
+		ui.Icon(c, chev).FontSize(10.5).TextColor(p.IconMuted.Alpha(0.75)).Shrink(0)
 	}).OnClick(func() {
 		s.statsPopOpen = !s.statsPopOpen
 		if s.statsPopOpen {
@@ -1573,11 +1565,16 @@ func (s *desktop) composerStatsBar(c *ui.Context, p palette, t domain.Thread, st
 		}
 	})
 
-	ui.PopoverBase(c.Key("composer-stats-pop-"+t.ID), bar, &s.statsPopOpen, func(panel ui.Element) {
-		panel.AttachTo(bar, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).AttachedOrigin()
-		panel.Width(360).Radius(14).Background(p.PanelOpaque).Border(1, p.Border).
-			Shadow(0, 14, 34, 0, p.Shadow).Clip().TextColor(p.Text).
-			Transition(motion.Toward(motion.Popup(), motion.Top))
+	ui.PopoverBase(c.Key("composer-stats-pop-"+t.ID), pill, &s.statsPopOpen, func(panel ui.Element) {
+		if popDown {
+			panel.AttachTo(pill, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(8, 0, 0, 0).AttachedOrigin()
+			panel.Transition(motion.Toward(motion.Popup(), motion.Bottom))
+		} else {
+			panel.AttachTo(pill, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 8, 0).AttachedOrigin()
+			panel.Transition(motion.Toward(motion.Popup(), motion.Top))
+		}
+		panel.Width(360).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text)
 		fallbackModel := s.runtimeSettings.ConfigFor(t.Runtime).Model
 		effModel := displayModelName(s, t.Runtime, t.Model, fallbackModel)
 
@@ -2797,7 +2794,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 							badgeBg = p.AccentSurface.Alpha(0.75)
 							badgeTxt = p.Accent
 						}
-						ui.Row(c).Width(106).Height(24).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
+						ui.Row(c).MinWidth(106).Height(24).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
 							Background(badgeBg).Children(func() {
 							ui.Box(c).Size(5.5, 5.5).Radius(3).Background(item.Accent).Shrink(0)
 							ui.Text(c, item.MilestoneStr).Font(defaultAppFont).FontFeatures("tnum").
@@ -2819,14 +2816,14 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 									animatedFluidFuelBar(c, fmt.Sprintf("sched-rec-%s-%d", item.Runtime, i), 4.5, float32(item.Remaining), s.quotaCockpitEntered, time.Duration(i)*25*time.Millisecond, item.Accent, trackCol)
 								})
 								if item.Remaining < 99.5 {
-									ui.Row(c).Width(84).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
+									ui.Row(c).MinWidth(88).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
 										ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(item.Remaining))).Font(defaultAppFont).FontFeatures("tnum").
 											FontSize(11.5).FontWeight(650).TextColor(item.Accent).SingleLine()
 										ui.Text(c, "→ 100%").Font(defaultAppFont).FontFeatures("tnum").
 											FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 									})
 								} else {
-									ui.Row(c).Width(84).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+									ui.Row(c).MinWidth(88).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
 										ui.Text(c, "100%").Font(defaultAppFont).FontFeatures("tnum").
 											FontSize(11.5).FontWeight(620).TextColor(p.Success).SingleLine()
 										ui.Text(c, s.tr("Full")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
@@ -2842,7 +2839,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 							etaCol = p.Accent
 							etaWeight = 620
 						}
-						ui.Text(c, item.EtaShort).Width(98).TextAlign(ui.End).FontSize(11.5).FontWeight(etaWeight).
+						ui.Text(c, item.EtaShort).MinWidth(98).TextAlign(ui.End).FontSize(11.5).FontWeight(etaWeight).
 							FontFeatures("tnum").TextColor(etaCol).SingleLine().Shrink(0)
 					})
 				}

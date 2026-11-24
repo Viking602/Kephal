@@ -261,10 +261,11 @@ var zhHans = map[string]string{
 	"failed":                  "失败",
 	"inProgress":              "执行中",
 
-	// New T3 Code + Lobe UI labels
+	// Workbench + Lobe UI labels
 	"Show sidebar":                      "展开侧边栏",
 	"Hide sidebar":                      "收起侧边栏",
 	"Toggle sidebar":                    "切换侧边栏",
+	"Resize sidebar":                    "调节侧边栏宽度",
 	"Command palette":                   "命令面板",
 	"Jump to session or run a command…": "跳转到会话或执行命令…",
 	"Sessions":                          "会话列表",
@@ -531,7 +532,7 @@ var zhHans = map[string]string{
 	"Type a message to queue or steer…":           "输入下一条排队消息，或直接引导当前回合…",
 	"Type a message to queue…":                    "输入下一条排队消息，当前回合结束后自动发送…",
 
-	// T3 Code × Synara Redesign Labels
+	// Workbench Redesign Labels
 	"Forward":                        "前进",
 	"Settle":                         "收尾",
 	"Yesterday":                      "昨天",
@@ -573,7 +574,7 @@ var zhHans = map[string]string{
 	"Tracked tokens":  "已记录 Token",
 	"Agent breakdown": "Agent 使用分布",
 
-	// T3 Code Project Filter & Project Settings
+	// Project Filter & Project Settings
 	"Code":                  "代码",
 	"Project settings":      "项目设置",
 	"Applying settings for": "设置应用于",
@@ -872,6 +873,10 @@ var zhHans = map[string]string{
 	"Hold Shift to multi-select": "按住 Shift 可多选项目",
 	"Reduce motion":              "减少动效",
 	"Disable shimmer, particle orb, and spring animations (follows system Reduce Motion).": "关闭流光、粒子球与面板弹性动画（跟随系统「减少动态效果」）。",
+	"Glass transparency": "毛玻璃透明度",
+	"Adjust translucency and clarity of frosted bars, docks, popovers, and dropdowns (0% solid, 60% default).": "调节顶栏、侧栏、悬浮输入框、弹窗与下拉菜单的毛玻璃通透度（0% 为纯实心，默认 60%）。",
+	"System Reduce Transparency is active and currently overrides glass effects.":                              "系统已开启「降低透明度」，当前优先显示实心外观。",
+	"Reset glass transparency": "恢复默认毛玻璃透明度",
 	"Quota snapshot":               "配额速览",
 	"Connected · No quota buckets": "已连接 · 无配额桶",
 	"Open quota & usage cockpit":   "进入配额与用量看板",

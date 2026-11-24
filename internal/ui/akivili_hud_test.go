@@ -860,3 +860,111 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 		t.Fatalf("returning to the default must clear the override: %v", ttCtx.Texts())
 	}
 }
+
+func TestHeaderQuotaPopoverPercentNeverTruncates(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.probes = map[string]agent.Info{
+		"codex": {
+			Name:      "Codex",
+			Version:   "codex-cli 0.167.2",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro"},
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "codex-7d", Label: "7d", UsedPercent: 9, ResetsAt: now.Add(6*24*time.Hour + 5*time.Hour).Unix(), WindowMinutes: 10080},
+				},
+			},
+		},
+		"agy": {
+			Name:      "AGY",
+			Version:   "1.5.13",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Plan: "Google AI"},
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "gemini-5h", Group: "Gemini Models", Label: "5h", UsedPercent: 19, ResetsAt: now.Add(4*time.Hour + 12*time.Minute).Unix(), WindowMinutes: 300},
+					{ID: "gemini-7d", Group: "Gemini Models", Label: "7d", UsedPercent: 12, ResetsAt: now.Add(5*24*time.Hour + 3*time.Hour).Unix(), WindowMinutes: 10080},
+					{ID: "3p-5h", Group: "Claude and GPT models", Label: "5h", UsedPercent: 0, ResetsAt: now.Add(4*time.Hour + 59*time.Minute).Unix(), WindowMinutes: 300},
+					{ID: "3p-7d", Group: "Claude and GPT models", Label: "7d", UsedPercent: 32, ResetsAt: now.Add(4*24*time.Hour + 19*time.Hour).Unix(), WindowMinutes: 10080},
+				},
+			},
+		},
+	}
+
+	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
+	for _, scale := range []float32{1.0, 1.25} {
+		s.quotaPopOpen = true
+		s.prefs.Appearance = "light"
+		tt := ui.NewTester(s.view, 1360, 860)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: scale})
+		tt.Frame()
+
+		for _, want := range []string{"91%", "81%", "88%", "100%", "68%", "刷新配额"} {
+			if !tt.HasText(want) {
+				t.Fatalf("scale=%.2f quota popover missing %q, texts=%v", scale, want, tt.Texts())
+			}
+		}
+		// Verify the "100%" percentage node gets enough width so it never truncates to "10...".
+		rect100, ok := tt.Find("100%")
+		if !ok {
+			t.Fatalf("scale=%.2f could not locate layout node for 100%%", scale)
+		}
+		if rect100.W < 43 {
+			t.Fatalf("scale=%.2f 100%% text width %.1f is narrower than expected 43.0 (risk of 10... truncation)", scale, rect100.W)
+		}
+		// Verify the 100% label aligns cleanly on the right edge with sibling popover rows (81%, 88%).
+		rect81, ok81 := tt.Find("81%")
+		rect88, ok88 := tt.Find("88%")
+		if !ok81 || !ok88 {
+			t.Fatalf("scale=%.2f could not locate layout nodes for 81%%/88%%", scale)
+		}
+		right100 := rect100.X + rect100.W
+		right81 := rect81.X + rect81.W
+		right88 := rect88.X + rect88.W
+		if math.Abs(float64(right100-right81)) > 2 || math.Abs(float64(right100-right88)) > 2 {
+			t.Fatalf("scale=%.2f right edge misaligned: 100%% right=%.1f vs 81%% right=%.1f vs 88%% right=%.1f", scale, right100, right81, right88)
+		}
+
+		if dir != "" {
+			saveCroppedQuotaSnap := func(name string, src *image.RGBA) {
+				b := src.Bounds()
+				x0 := b.Max.X - 490
+				if x0 < b.Min.X {
+					x0 = b.Min.X
+				}
+				y1 := b.Min.Y + 460
+				if y1 > b.Max.Y {
+					y1 = b.Max.Y
+				}
+				sub := src.SubImage(image.Rect(x0, b.Min.Y, b.Max.X, y1))
+				f, err := os.Create(filepath.Join(dir, name+".png"))
+				if err != nil {
+					t.Fatalf("create crop %s: %v", name, err)
+				}
+				defer f.Close()
+				if err := png.Encode(f, sub); err != nil {
+					t.Fatalf("encode crop %s: %v", name, err)
+				}
+			}
+			if scale == 1.0 {
+				saveSnapshot(t, dir, "quota-popover-100pct-light", tt)
+				saveCroppedQuotaSnap("quota-popover-100pct-light-crop", tt.Image())
+				s.prefs.Appearance = "dark"
+				ttDark := ui.NewTester(s.view, 1360, 860)
+				ttDark.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1.0})
+				ttDark.Frame()
+				saveSnapshot(t, dir, "quota-popover-100pct-dark", ttDark)
+				saveCroppedQuotaSnap("quota-popover-100pct-dark-crop", ttDark.Image())
+			} else {
+				saveCroppedQuotaSnap("quota-popover-100pct-scale125-crop", tt.Image())
+			}
+		}
+	}
+}

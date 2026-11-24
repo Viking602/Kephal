@@ -11,7 +11,6 @@ import (
 	"akivli/internal/app"
 	"akivli/internal/domain"
 	agent "akivli/internal/runtime"
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -91,28 +90,27 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	winW, winH := c.Size()
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
-	scrimBg := ui.RGBA(0, 0, 0, 0.36)
+	scrimBg := ui.RGBA(24, 28, 42, 0.14)
+	scrimBlur := float32(4)
 	if p.Dark {
-		scrimBg = ui.RGBA(0, 0, 0, 0.56)
+		scrimBg = ui.RGBA(4, 6, 14, 0.30)
 	}
-	if p.Nebula {
-		scrimBg = nebulaModalBackdropColor(p.Dark)
+	if glassIsSolid(p.GlassLevel) {
+		scrimBlur = 0
+		if p.Nebula {
+			scrimBg = nebulaModalBackdropColor(p.Dark)
+		} else if p.Dark {
+			scrimBg = ui.RGBA(0, 0, 0, 0.56)
+		} else {
+			scrimBg = ui.RGBA(0, 0, 0, 0.36)
+		}
 	}
 
 	sheetBg := p.Canvas
-	sheetBorder := p.BorderStrong
-	if p.Nebula {
-		if p.Dark {
-			sheetBg = p.PanelOpaque
-			sheetBorder = ui.Hex("#FFFFFF").Alpha(0.14)
-		} else if p.Spring {
-			sheetBg = p.Canvas
-			sheetBorder = ui.Hex("#B68D47").Alpha(0.30)
-		} else {
-			sheetBg = p.Canvas
-			sheetBorder = ui.Hex("#4C3896").Alpha(0.16)
-		}
+	if p.Dark {
+		sheetBg = p.PanelOpaque
 	}
+	sheetBorder := liquidGlassBorder(p)
 
 	sideInset := clampF32(winW*0.038, 24, 56)
 	topInset := clampF32(winH*0.036, 28, 44)
@@ -136,13 +134,10 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 
 	ui.Overlay(c.Key("settings-modal"), func() {
 		ov := ui.Column(c.Key("settings-modal-scrim")).Fill().Modal().
-			Background(scrimBg).
+			Material(modalScrimGlassMaterial(p, scrimBg, scrimBlur)).
 			Padding(topInset, sideInset, bottomInset, sideInset).
 			AlignItems(ui.Center).Justify(ui.Center).
 			Transition(settingsScrimTransition(p, reduceMotion))
-		if p.Nebula {
-			ov.Material(glass.Blur{Radius: 6})
-		}
 
 		if !s.hasSettingsChildOverlay() && (ov.OverlayShortcut(0, ui.KeyEscape) || ov.OverlayShortcut(ui.Cmd, ui.KeyComma)) {
 			s.settings = false
@@ -152,24 +147,10 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 			sheet := ui.Box(c.Key("settings-workspace")).Role(ui.RoleDialog).Label(s.tr("Settings")).
 				Width(modalW).Height(modalH).MaxWidth(modalW).MaxHeight(modalH).
 				Radius(sheetRadius).Clip().
+				Material(liquidSettingsSheetMaterial(p, sheetBg, s.themeWave.active)).
 				Border(1, sheetBorder).
+				Shadow(0, 28, 84, 0, liquidGlassShadow(p)).
 				Transition(settingsModalTransition(p, reduceMotion))
-			if p.Nebula {
-				// Paint the signature luminous Nebula Glass atmospheric canvas inside the modal
-				// using sheetRadius so all 4 corners curve cleanly with zero square bleed-out.
-				sheet.Draw(func(pt *ui.Painter, r ui.Rect) {
-					drawThemeBackdropRounded(pt, r, p, sheetRadius)
-				})
-				if p.Dark {
-					sheet.Shadow(0, 32, 96, 0, ui.Hex("#000000").Alpha(0.62))
-				} else if p.Spring {
-					sheet.Shadow(0, 22, 64, 0, ui.Hex("#232935").Alpha(0.18))
-				} else {
-					sheet.Shadow(0, 24, 72, 0, ui.Hex("#1C1838").Alpha(0.22))
-				}
-			} else {
-				sheet.Background(sheetBg).Shadow(0, 24, 72, 0, p.Shadow)
-			}
 			if !s.hasSettingsChildOverlay() && sheet.PressedOutside() {
 				s.settings = false
 			}
@@ -298,6 +279,39 @@ func (s *desktop) settingsCloseButton(c *ui.Context, p palette) {
 	}).OnClick(func() { s.settings = false })
 }
 
+// settingsSurfaceBase returns a guaranteed opaque RGB surface base for glass cards
+// inside Settings. In Dark Nebula/Spring themes p.Surface is a low-alpha white wash
+// (e.g. rgba(255,255,255,0.05)), so using it directly with higher tint alpha would
+// brighten cards toward white; lifting p.PanelOpaque slightly preserves dark contrast.
+func settingsSurfaceBase(p palette) ui.Color {
+	if p.Surface.A >= 200 {
+		return p.Surface
+	}
+	if p.Dark {
+		return frostedOpaqueFallback(p.PanelOpaque).Mix(ui.Hex("#FFFFFF"), 0.06)
+	}
+	return frostedOpaqueFallback(p.PanelOpaque)
+}
+
+func settingsRailBase(p palette) ui.Color {
+	if p.Sidebar.A >= 200 {
+		return p.Sidebar
+	}
+	if p.Dark {
+		return frostedOpaqueFallback(p.PanelOpaque).Mix(p.Canvas, 0.45)
+	}
+	return frostedOpaqueFallback(p.PanelOpaque)
+}
+
+func settingsGlassTint(p palette, lightAlpha, darkAlpha float32) ui.Color {
+	base := settingsSurfaceBase(p)
+	a := lightAlpha
+	if p.Dark {
+		a = darkAlpha
+	}
+	return base.Alpha(scaleGlassTint(a, p.GlassLevel))
+}
+
 func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduceMotion bool) {
 	readyCount := len(s.availableRuntimes())
 
@@ -335,14 +349,15 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 		},
 	}
 
-	railBg := p.Sidebar
+	railBase := settingsRailBase(p)
 	railBorder := p.SidebarBorder
 	if !p.Nebula {
 		railBorder = p.BorderSubtle
 	}
 
 	ui.Column(c.Key("settings-nav-rail")).Width(navW).Shrink(0).FillHeight().
-		Background(railBg).BorderWidth(0, 1, 0, 0).BorderColor(railBorder).Children(func() {
+		Material(translucentGlassMaterial(p, railBase, 0.48, 0.46)).
+		BorderWidth(0, 1, 0, 0).BorderColor(railBorder).Children(func() {
 		// Modal sheet title header
 		ui.Row(c).Height(50).Padding(0, 14, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 			if p.Nebula {
@@ -370,7 +385,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 						}
 						switch {
 						case active && p.Nebula && !p.Dark:
-							btn.Background(ui.Hex("#FFFFFF")).Border(1, p.Accent.Alpha(0.28)).
+							btn.Background(ui.Hex("#FFFFFF").Alpha(scaleGlassTint(0.76, p.GlassLevel))).Border(1, p.Accent.Alpha(0.28)).
 								Shadow(0, 2, 8, 0, p.PrimaryFill.Alpha(0.10))
 						case active && p.Nebula:
 							btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28))
@@ -502,7 +517,9 @@ func (s *desktop) settingsFlatGroup(c *ui.Context, p palette, title string, buil
 			if title != "" {
 				ui.Text(c, title).FontSize(12).FontWeight(620).TextColor(p.TextSubtle).Padding(0, 4)
 			}
-			ui.Column(c).FillWidth().Radius(12).Background(p.Surface).Border(1, p.Border).Children(build)
+			ui.Column(c).FillWidth().Radius(12).Clip().
+				Material(translucentGlassMaterial(p, settingsSurfaceBase(p), 0.54, 0.46)).
+				Border(1, p.Border).Children(build)
 		})
 		return
 	}
@@ -539,14 +556,14 @@ func (s *desktop) settingsFlatRow(c *ui.Context, p palette, title, desc string, 
 	})
 }
 
-// Tab 0: General & Appearance (Cindy miniature window previews + T3 Code flat swatches + flat hairline rows)
+// Tab 0: General & Appearance (miniature window previews + flat theme swatches + flat hairline rows)
 func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) {
 	s.settingsPageHeader(c, p, s.tr("General & Appearance"),
 		s.tr("Customize visual theme presets, light or dark mode, language, and default workspace behavior."), nil)
 
 	activeThemeID := s.prefs.Theme
-	if activeThemeID == "" {
-		activeThemeID = "t3-code"
+	if !isValidThemePreset(activeThemeID) {
+		activeThemeID = "spring-missive"
 	}
 
 	// Appearance Mode: 3 Cindy-style miniature window previews directly on canvas
@@ -636,7 +653,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 				case chip.Hovered():
 					chip.Background(p.SurfaceHover).Border(1, p.BorderStrong)
 				default:
-					chip.Background(p.Surface).Border(1, p.BorderSubtle)
+					chip.Background(settingsGlassTint(p, 0.58, 0.52)).Border(1, p.BorderSubtle)
 				}
 				chip.Children(func() {
 					// Split dual-tone swatch dot (canvas tone + accent tone)
@@ -648,10 +665,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 					if active {
 						weight = 600
 					}
-					ui.Text(c, pr.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Grow(1)
-					if active {
-						ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
-					}
+					ui.Text(c, pr.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine()
 				}).OnClick(func() { s.prefs.Theme = pr.ID })
 			}
 		})
@@ -670,6 +684,8 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 				s.prefs.Language = langs[langIdx]
 			}
 		})
+
+		s.settingsGlassTransparencyRow(c, p, narrow)
 
 		s.settingsFlatRow(c, p, s.tr("Reduce motion"), s.tr("Disable shimmer, particle orb, and spring animations (follows system Reduce Motion)."), false, func() {
 			nebulaToggleSwitch(c, p, "reduce-motion-switch", s.tr("Reduce motion"), s.prefs.ReduceMotion, false, func(next bool) {
@@ -705,6 +721,212 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 				s.prefs.SettledCollapsed = colIdx == 1
 			}
 		})
+	})
+}
+
+func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow bool) {
+	padY, padX := float32(15), float32(0)
+	if p.Nebula {
+		padY, padX = 13, 16
+	}
+	curPct := s.prefs.glassTransparency()
+	sysOpaque := c.Preferences().ReduceTransparency
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+
+	if !s.glassSliderDragging {
+		s.glassSliderVal = float64(curPct)
+	}
+
+	renderControls := func() {
+		ui.Row(c.Key("glass-transparency-controls")).AlignItems(ui.Center).Gap(10).Shrink(0).Children(func() {
+			// Live miniature Liquid Glass optical preview swatch over a vibrant backdrop.
+			preview := ui.Box(c.Key("glass-transparency-preview")).
+				Size(68, 30).Radius(9).Clip().Border(1, p.Border).Shrink(0).Center()
+			preview.Draw(func(pt *ui.Painter, r ui.Rect) {
+				if p.Dark {
+					pt.FillGradient(r, ui.LinearGradient{
+						Angle: 135,
+						Stops: []ui.GradientStop{
+							{Color: ui.Hex("#1A3F4A"), At: 0},
+							{Color: ui.Hex("#392964"), At: 0.52},
+							{Color: ui.Hex("#6B2F52"), At: 1},
+						},
+					}, 9)
+					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(74, 212, 194, 0.65), 8)
+					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(182, 134, 255, 0.58), 8)
+				} else {
+					pt.FillGradient(r, ui.LinearGradient{
+						Angle: 135,
+						Stops: []ui.GradientStop{
+							{Color: ui.Hex("#78D9C5"), At: 0},
+							{Color: ui.Hex("#95B6F8"), At: 0.52},
+							{Color: ui.Hex("#F3B4D8"), At: 1},
+						},
+					}, 9)
+					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(255, 232, 152, 0.85), 8)
+					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(96, 174, 255, 0.72), 8)
+				}
+			})
+			preview.Children(func() {
+				ui.Box(c.Key("glass-transparency-preview-chip")).
+					Size(48, 19).Radius(6.5).Center().Clip().
+					Material(liquidPopoverMaterial(p, false)).
+					Border(1, liquidGlassBorder(p)).
+					Children(func() {
+						ui.Text(c, "Aa").FontSize(10.5).FontWeight(650).TextColor(p.Text).SingleLine()
+					})
+			})
+
+			// Smooth 0%..100% tactile slider with default 60% reference notch.
+			sliderW := float32(156)
+			if narrow {
+				sliderW = 136
+			}
+			const padSliderX = float32(8)
+			sl := ui.SliderBase(c.Key("glass-transparency-slider"), &s.glassSliderVal, 0, 100).
+				Step(5).Width(sliderW).Height(26).PaddingX(padSliderX).
+				Label(s.tr("Glass transparency")).FocusRing(false).Cursor(ui.CursorGrab)
+
+			btn, isHeld := sl.PressedButton()
+			dragging := isHeld && btn == 0
+			hovered := sl.Hovered() || dragging || sl.Focused()
+			if dragging {
+				sl.Cursor(ui.CursorGrabbing)
+			}
+			if dragging || sl.Changed() || s.glassSliderDragging {
+				snapped := clampGlassTransparency(int(math.Round(s.glassSliderVal/5.0)) * 5)
+				if !dragging {
+					s.glassSliderVal = float64(snapped)
+				}
+				if snapped != curPct {
+					s.prefs.setGlassTransparency(snapped)
+					curPct = snapped
+				}
+			}
+			s.glassSliderDragging = dragging
+
+			targetFrac := clampF32(float32(s.glassSliderVal)/100.0, 0, 1)
+			animFrac := targetFrac
+			if !dragging && !reduceMotion {
+				animFrac = clampF32(sl.AnimateTo("glass-slider-pos", targetFrac, ui.Animation{
+					Spring: ui.SpringOptions{Duration: 140 * time.Millisecond, Bounce: 0.05, Precision: 0.001},
+				}), 0, 1)
+			}
+			thumbScale := float32(1)
+			if dragging {
+				thumbScale = 1.12
+			} else if hovered {
+				thumbScale = 1.06
+			}
+
+			sl.Draw(func(pt *ui.Painter, r ui.Rect) {
+				trackX := r.X + padSliderX
+				trackW := max(r.W-padSliderX*2, 1)
+				trackH := float32(5)
+				trackY := r.Y + (r.H-trackH)*0.5
+
+				trackBg := p.BorderStrong.Alpha(0.50)
+				if p.Dark {
+					trackBg = ui.RGBA(255, 255, 255, 0.14)
+				}
+				pt.Fill(ui.Rect{X: trackX, Y: trackY, W: trackW, H: trackH}, trackBg, trackH*0.5)
+
+				// Calibrated default (60%) detent tick mark.
+				defX := trackX + trackW*defaultGlassLevel
+				tickCol := p.TextSubtle.Alpha(0.55)
+				pt.Fill(ui.Rect{X: defX - 0.75, Y: trackY - 2.5, W: 1.5, H: trackH + 5}, tickCol, 0.75)
+
+				// Active filled portion in theme accent.
+				fillW := trackW * animFrac
+				if fillW > 1 {
+					fillCol := p.Accent
+					if p.AccentFill.A > 0 {
+						fillCol = p.AccentFill
+					}
+					pt.Fill(ui.Rect{X: trackX, Y: trackY, W: fillW, H: trackH}, fillCol, trackH*0.5)
+				}
+
+				// Tactile circular thumb.
+				thumbD := float32(14) * thumbScale
+				cx := trackX + fillW
+				cy := r.Y + r.H*0.5
+				thumbR := ui.Rect{X: cx - thumbD*0.5, Y: cy - thumbD*0.5, W: thumbD, H: thumbD}
+				shadowCol := ui.RGBA(15, 23, 42, 0.18)
+				if p.Dark {
+					shadowCol = ui.RGBA(0, 0, 0, 0.45)
+				}
+				pt.Fill(ui.Rect{X: thumbR.X, Y: thumbR.Y + 1, W: thumbR.W, H: thumbR.H}, shadowCol, thumbD*0.5)
+				thumbFill := ui.Hex("#FFFFFF")
+				if p.Dark {
+					thumbFill = ui.Hex("#F3F6FA")
+				}
+				pt.Fill(thumbR, thumbFill, thumbD*0.5)
+				ringCol := p.Accent.Alpha(0.45)
+				if hovered {
+					ringCol = p.Accent.Alpha(0.85)
+				}
+				pt.Stroke(thumbR, ringCol, thumbD*0.5, 1.25)
+			})
+
+			// Right-aligned tabular percentage readout (never truncates "100%").
+			ui.Text(c, fmt.Sprintf("%d%%", curPct)).
+				FontSize(12.5).FontWeight(600).TextColor(p.Text).
+				FontFeatures("tnum").MinWidth(40).TextAlign(ui.End).SingleLine().Shrink(0)
+
+			// Stable-width reset button (interactive whenever value != default 60%).
+			isDefault := curPct == defaultGlassTransparency
+			resetBtn := ui.ButtonBase(c.Key("glass-transparency-reset")).
+				Label(s.tr("Reset glass transparency")).
+				Size(24, 24).Radius(7).Center().Shrink(0).
+				Disabled(isDefault).Transition(p.Transition)
+			if isDefault {
+				resetBtn.Opacity(0.32).Cursor(ui.CursorDefault)
+			} else {
+				resetBtn.Cursor(ui.CursorPointer)
+				if resetBtn.Hovered() {
+					resetBtn.Background(p.SurfaceHover).Border(1, p.BorderStrong)
+				} else {
+					resetBtn.Background(p.Surface).Border(1, p.BorderSubtle)
+				}
+			}
+			resetBtn.Children(func() {
+				ui.Icon(c, lucide.RotateCcw()).FontSize(12).TextColor(p.IconMuted)
+			}).OnClick(func() {
+				s.prefs.setGlassTransparency(defaultGlassTransparency)
+				s.glassSliderVal = float64(defaultGlassTransparency)
+			})
+		})
+	}
+
+	ui.Column(c).FillWidth().Children(func() {
+		if narrow {
+			ui.Column(c).FillWidth().Padding(padY, padX).Gap(10).Children(func() {
+				ui.Column(c).FillWidth().Gap(3).Children(func() {
+					ui.Text(c, s.tr("Glass transparency")).FontSize(13.5).FontWeight(560).TextColor(p.Text)
+					ui.Text(c, s.tr("Adjust translucency and clarity of frosted bars, docks, popovers, and dropdowns (0% solid, 60% default).")).
+						FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+					if sysOpaque {
+						ui.Text(c, s.tr("System Reduce Transparency is active and currently overrides glass effects.")).
+							FontSize(11.5).LineHeight(1.4).TextColor(p.Warning)
+					}
+				})
+				renderControls()
+			})
+		} else {
+			ui.Row(c).FillWidth().Padding(padY, padX).Gap(18).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+					ui.Text(c, s.tr("Glass transparency")).FontSize(13.5).FontWeight(560).TextColor(p.Text)
+					ui.Text(c, s.tr("Adjust translucency and clarity of frosted bars, docks, popovers, and dropdowns (0% solid, 60% default).")).
+						FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+					if sysOpaque {
+						ui.Text(c, s.tr("System Reduce Transparency is active and currently overrides glass effects.")).
+							FontSize(11.5).LineHeight(1.4).TextColor(p.Warning)
+					}
+				})
+				renderControls()
+			})
+		}
+		ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 	})
 }
 
@@ -867,7 +1089,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 			case card.Hovered():
 				card.Background(p.SurfaceHover).Border(1, p.BorderStrong)
 			default:
-				card.Background(p.Surface).Border(1, p.Border)
+				card.Background(settingsGlassTint(p, 0.58, 0.52)).Border(1, p.Border)
 			}
 			card.Children(func() {
 				if p.Nebula {
@@ -1782,9 +2004,7 @@ func (s *desktop) installActionButtons(c *ui.Context, p palette, rt string, opts
 					Disabled: !o.Available,
 				})
 			}
-			chosen := overlay.DropdownMenu(c.Key("install-method-menu-"+rt), &s.installMethodMenu, overlay.DropdownMenuProps{
-				Items: menuItems,
-			}, func(trigger ui.Element) {
+			chosen := liquidDropdownMenu(c, "install-method-menu-"+rt, &s.installMethodMenu, menuItems, p, s.themeWave.active, func(trigger ui.Element) {
 				trigger.Size(28, 28).Radius(7).Center().Shrink(0).Disabled(!s.connected).
 					Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 				if trigger.Hovered() || s.installMethodMenu {
@@ -2222,7 +2442,7 @@ func (s *desktop) settingsUsagePage(c *ui.Context, p palette, narrow bool) {
 	s.settingsUsageTelemetryDeck(c, p, narrow)
 }
 
-// --- Tab 5: Project Settings (T3 Code faithful single-layer grouped sections) ---
+// --- Tab 5: Project Settings (single-layer grouped sections) ---
 
 func (s *desktop) settingsBoxGroup(c *ui.Context, p palette, title string, fn func()) {
 	bg := p.SurfaceRaised
@@ -2330,7 +2550,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 		}).OnClick(s.pickProject)
 	})
 
-	// 2. Subtle Info Callout Strip (T3 Code exact aesthetic)
+	// 2. Subtle Info Callout Strip
 	ui.Row(c).FillWidth().Padding(11, 14).Gap(9).Radius(10).AlignItems(ui.Center).
 		Background(p.Info.Alpha(0.08)).Border(1, p.Info.Alpha(0.28)).Children(func() {
 		ui.Icon(c, lucide.Info()).FontSize(15).TextColor(p.Info).Shrink(0)
@@ -2599,9 +2819,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 						}(),
 					},
 				}
-				chosenWS := overlay.DropdownMenu(c.Key("proj-ws-mode-"+proj.ID), &s.settingsProjectWorkspaceMenu, overlay.DropdownMenuProps{
-					Items: wsItems,
-				}, func(trigger ui.Element) {
+				chosenWS := liquidDropdownMenu(c, "proj-ws-mode-"+proj.ID, &s.settingsProjectWorkspaceMenu, wsItems, p, s.themeWave.active, func(trigger ui.Element) {
 					trigger.Label(s.tr("Workspace")+": "+wsLabel).
 						Height(30).Padding(0, 10).Gap(8).Radius(8).AlignItems(ui.Center).
 						Background(p.Canvas).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -2734,8 +2952,9 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 
 	ui.PopoverBase(c.Key("settings-project-scope-pop"), trigger, &s.settingsProjectPopOpen, func(panel ui.Element) {
 		panel.AttachTo(trigger, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(296).Radius(12).Background(p.PanelOpaque).Border(1, p.Border).
-			Shadow(0, 12, 34, 0, p.Shadow).Clip().TextColor(p.Text)
+		panel.Width(296).Radius(14).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
+			Clip().TextColor(p.Text).Transition(motion.Popup())
 
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
@@ -2853,8 +3072,9 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 
 		ui.PopoverBase(c.Key("proj-icon-pop-"+proj.ID), btn, &s.settingsProjectIconPopOpen, func(panel ui.Element) {
 			panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-			panel.Width(284).Padding(14).Radius(14).Background(p.PanelOpaque).Border(1, p.Border).
-				Shadow(0, 12, 34, 0, p.Shadow).TextColor(p.Text)
+			panel.Width(284).Padding(14).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).
+				Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
+				Clip().TextColor(p.Text).Transition(motion.Popup())
 
 			curKind := "monogram"
 			curColor := ""

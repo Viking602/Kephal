@@ -50,7 +50,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 	proj := s.projectFor(t.ProjectID)
 	ui.Column(c.Key(t.ID + "/workspace")).Fill().Grow(1).MinWidth(0).MinHeight(0).
 		Background(p.Sidebar).BorderWidth(0, 0, 0, 1).BorderColor(p.SidebarBorder).Children(func() {
-		// Sleek 2-row T3 Code × Linear Inspector Header
+		// Sleek 2-row Inspector Header
 		ui.Column(c).Padding(9, 12, 0, 12).Gap(6).Shrink(0).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.SidebarBorder).Children(func() {
 			// Row 1: Compact workspace identity pill + quiet icon actions

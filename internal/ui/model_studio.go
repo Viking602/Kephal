@@ -666,18 +666,16 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		kbdBg := ui.RGBA(34, 26, 82, 0.030)
 		kbdBd := ui.RGBA(34, 26, 82, 0.120)
 		if p.Spring && !p.Dark {
-			panelBorder = ui.Hex("#CCC5B5")
-			panelShadow = ui.RGBA(36, 42, 53, 0.14)
-			divColor = ui.Hex("#ECE8DD")
-			searchDivider = ui.Hex("#ECE8DD")
-			deckDivider = ui.Hex("#ECE8DD")
-			railBg = ui.Hex("#F3F1E9")
-			searchBg = ui.Hex("#F8F7F2")
-			searchFocusBg = ui.Hex("#FFFFFF")
-			kbdBg = ui.Hex("#FFFFFF")
-			kbdBd = ui.Hex("#E2DED2")
+			panelShadow = ui.RGBA(36, 42, 53, 0.16)
+			divColor = ui.RGBA(182, 168, 140, 0.24)
+			searchDivider = ui.RGBA(182, 168, 140, 0.24)
+			deckDivider = ui.RGBA(182, 168, 140, 0.26)
+			railBg = ui.RGBA(182, 168, 140, 0.08)
+			searchBg = ui.RGBA(255, 255, 255, 0.45)
+			searchFocusBg = ui.RGBA(255, 255, 255, 0.72)
+			kbdBg = ui.RGBA(255, 255, 255, 0.52)
+			kbdBd = ui.RGBA(182, 168, 140, 0.35)
 		} else if p.Dark {
-			panelBorder = ui.RGBA(255, 255, 255, 0.12)
 			panelShadow = ui.RGBA(0, 0, 0, 0.62)
 			divColor = ui.RGBA(255, 255, 255, 0.08)
 			searchDivider = ui.RGBA(255, 255, 255, 0.07)
@@ -688,12 +686,14 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			kbdBg = ui.RGBA(255, 255, 255, 0.04)
 			kbdBd = ui.RGBA(255, 255, 255, 0.16)
 		}
+		_ = panelBorder
 
 		reduceMotion := c.Preferences().ReduceMotion
 		panel.Children(func() {
-			// Strictly opaque 330 × 456 card (R-05, R-19, R-49).
+			// Liquid Glass 330 × 456 model studio card (falls back to strictly opaque p.PanelOpaque under ReduceTransparency).
 			card := ui.Column(c.Key(opts.Key+"-studio-card")).Width(panelW).Height(panelH).
-				Radius(12).Background(p.PanelOpaque).Border(1, panelBorder).
+				Radius(16).Material(liquidPopoverMaterialAlpha(p, 0.30, 0.36, 0.42, s.themeWave.active)).
+				Border(1, liquidGlassBorder(p)).
 				Shadow(0, 18, 48, 0, panelShadow).Clip()
 
 			card.Children(func() {
@@ -1068,13 +1068,13 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								})
 							})
 
-							// Top & bottom 18px opaque-panel fades for rail scroll overflow (R-18, R-49).
+							// Top & bottom 18px frosted-panel fades for rail scroll overflow (R-18, R-49).
 							if s.modelRailScroll.Y > 2 {
 								ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(18).PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
 									pt.FillGradient(r, ui.LinearGradient{
 										Angle: 180,
 										Stops: []ui.GradientStop{
-											{Color: p.PanelOpaque, At: 0},
+											{Color: p.PanelOpaque.Alpha(0.80), At: 0},
 											{Color: p.PanelOpaque.Alpha(0), At: 1},
 										},
 									}, 0)
@@ -1086,7 +1086,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 										Angle: 180,
 										Stops: []ui.GradientStop{
 											{Color: p.PanelOpaque.Alpha(0), At: 0},
-											{Color: p.PanelOpaque, At: 1},
+											{Color: p.PanelOpaque.Alpha(0.80), At: 1},
 										},
 									}, 0)
 								})
@@ -1519,7 +1519,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								pt.FillGradient(r, ui.LinearGradient{
 									Angle: 180,
 									Stops: []ui.GradientStop{
-										{Color: p.PanelOpaque, At: 0},
+										{Color: p.PanelOpaque.Alpha(0.80), At: 0},
 										{Color: p.PanelOpaque.Alpha(0), At: 1},
 									},
 								}, 0)
@@ -1531,7 +1531,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									Angle: 180,
 									Stops: []ui.GradientStop{
 										{Color: p.PanelOpaque.Alpha(0), At: 0},
-										{Color: p.PanelOpaque, At: 1},
+										{Color: p.PanelOpaque.Alpha(0.80), At: 1},
 									},
 								}, 0)
 							})

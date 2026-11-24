@@ -548,7 +548,7 @@ func prependUpRow(q parsedDirQuery, rows []dirRowItem, hasDriveRoots bool) []dir
 	return out
 }
 
-// tabCompleteDir mirrors T3 Code's shell-style Tab completion:
+// tabCompleteDir implements shell-style Tab completion:
 // a single prefix match enters the folder directly; multiple matches extend to their longest common prefix.
 func tabCompleteDir(rows []dirRowItem, prefix string) (name string, fullPath string, complete bool) {
 	lowerPrefix := strings.ToLower(prefix)
@@ -819,7 +819,7 @@ func (s *desktop) openNativeFolderDialog(forDestParent bool) {
 	}()
 }
 
-// projectPickerModal renders the T3-Code-inspired Spotlight Add Project & Fast Directory Browser.
+// projectPickerModal renders the Spotlight Add Project & Fast Directory Browser.
 func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 	if !s.picker.open {
 		return
@@ -827,20 +827,18 @@ func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 	s.ensurePickerInit()
 
 	backdropCol := ui.RGBA(0, 0, 0, 0.16)
-	panelRad := float32(14)
-	panelBorder := p.Border
+	panelRad := float32(16)
 	if p.Nebula {
 		backdropCol = nebulaModalBackdropColor(p.Dark)
-		panelRad = 16
-		panelBorder = p.BorderStrong
 	} else if p.Dark {
 		backdropCol = ui.RGBA(0, 0, 0, 0.54)
 	}
 
 	ui.DialogBase(c.Key("project-picker-dialog"), &s.picker.open, func(backdrop, panel ui.Element) {
-		backdrop.Background(backdropCol).Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16)
-		panel.Width(560).MaxWidth(560).Radius(panelRad).Background(p.PanelOpaque).
-			Border(1, panelBorder).Shadow(0, 30, 80, 0, p.Shadow).Clip().Children(func() {
+		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16)
+		panel.Width(560).MaxWidth(560).Radius(panelRad).
+			Material(liquidDialogMaterial(p, s.themeWave.active)).
+			Border(1, liquidGlassBorder(p)).Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
 				switch s.picker.mode {
 				case pickerModeSources:
@@ -1073,7 +1071,7 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 					}
 					return true
 				case ui.KeyTab:
-					// T3 Code shell-style Tab completion:
+					// Shell-style Tab completion:
 					// if a row is highlighted, enter it (or go up on "..");
 					// otherwise enter a unique prefix match or extend to the longest common prefix.
 					if s.hasHighlightedDir() {
@@ -1097,7 +1095,7 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 					}
 					return true
 				case ui.KeyEnter:
-					// T3 Code behavior:
+					// Keyboard submit / navigation behavior:
 					// - Ctrl/Cmd+Enter always adds the current typed directory path.
 					// - Plain Enter enters the highlighted folder row (or ".." to go up).
 					// - Plain Enter with no row highlighted adds the current typed directory path.
@@ -1305,7 +1303,7 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 	canClone := raw != "" && !s.picker.submitting
 	placeholder := s.tr("https://github.com/owner/repo.git")
 	if isGitHub {
-		placeholder = s.tr("owner/repo (e.g. pingdotgg/t3code)")
+		placeholder = s.tr("owner/repo (e.g. org/akivili)")
 	}
 
 	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
