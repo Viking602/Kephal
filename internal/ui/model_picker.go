@@ -443,7 +443,7 @@ func (s *desktop) modelSelectorPill(
 						Placeholder: s.tr("Custom model ID…"),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
-					}).Font(defaultAppFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
+					}).Font(p.CodeFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
 					in.OnTextKey(func(tk ui.TextKey) bool {
 						if tk.Key == ui.KeyEnter {
 							v := strings.TrimSpace(tk.Text())
@@ -1986,7 +1986,7 @@ func (s *desktop) unifiedModelSelectorPill(
 						Placeholder: s.tr("Custom model ID…"),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
-					}).Font(defaultAppFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
+					}).Font(p.CodeFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
 					in.OnTextKey(func(tk ui.TextKey) bool {
 						if tk.Key == ui.KeyEnter {
 							v := strings.TrimSpace(tk.Text())

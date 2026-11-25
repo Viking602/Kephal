@@ -49,7 +49,7 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	// Scroll Settings Tab 0 down so the "任务标题生成" card is fully in view.
-	tt.Wheel(800, 480, 0, -320)
+	tt.Wheel(800, 480, 0, 520)
 	tt.Frame()
 
 	if !tt.HasText("任务标题生成") {

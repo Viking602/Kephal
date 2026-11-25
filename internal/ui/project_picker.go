@@ -1366,7 +1366,7 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 					Placeholder: s.defaultProjectParentDir(),
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
-				}).Font(defaultAppFont).FontSize(12).Label(destLabel)
+				}).Font(p.CodeFont).FontSize(12).Label(destLabel)
 			})
 			lobeBtn(c, p, "picker-browse-parent", s.tr("Browse…"), btnOpts{
 				Variant: action.Default,
@@ -1378,7 +1378,7 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 		if previewPath != "" {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, lucide.FolderGit2()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-				ui.Text(c, previewPath).Font(defaultAppFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+				ui.Text(c, previewPath).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 			})
 		}
 
@@ -1450,7 +1450,7 @@ func (s *desktop) pickerSubmitKeyBtn(c *ui.Context, p palette, key, label, short
 			}
 			ui.Text(c, label).FontSize(12.5).FontWeight(600).TextColor(fg).SingleLine()
 			ui.Box(c).Padding(1, 5).Radius(5).Background(kbdBg).Border(1, kbdBd).Children(func() {
-				ui.Text(c, shortcut).Font(defaultAppFont).FontSize(10.5).FontWeight(540).TextColor(fg).SingleLine()
+				ui.Text(c, shortcut).Font(p.CodeFont).FontSize(10.5).FontWeight(540).TextColor(fg).SingleLine()
 			})
 		}).OnClick(onClick)
 		return

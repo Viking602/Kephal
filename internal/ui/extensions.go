@@ -1038,7 +1038,7 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 					pill.Children(func() {
 						runtimeLogo(c, rt, 14)
 						ui.Text(c, runtimeShortName(rt)).FontSize(12).FontWeight(560).TextColor(nameCol).SingleLine()
-						ui.Text(c, fmt.Sprintf("%d", total)).Font(defaultAppFont).FontFeatures("tnum").
+						ui.Text(c, fmt.Sprintf("%d", total)).Font(p.CodeFont).FontFeatures("tnum").
 							FontSize(11).FontWeight(560).TextColor(cntCol).SingleLine()
 					}).OnClick(func() {
 						if s.ext.agentFilterRT == rt {
@@ -1063,7 +1063,7 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 						FontSize(11.5).FontWeight(600).TextColor(p.Accent).SingleLine()
 					ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d plugins · %d hooks"),
 						sum.EnabledSkillCount, sum.EnabledMCPCount, sum.EnabledPluginCount, sum.EnabledHookCount)).
-						Font(defaultAppFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+						Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 					ui.Spacer(c)
 					clr := ui.ButtonBase(c.Key("ext-lens-clear")).Label(s.tr("Show all agents")).
 						Height(22).Padding(0, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
@@ -1280,7 +1280,7 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 					Variant:     field.InputOutlined,
 					MinRows:     4,
 					MaxRows:     8,
-				}).Font(defaultAppFont).FontSize(12)
+				}).Font(p.CodeFont).FontSize(12)
 			})
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 				locIdx := 0
@@ -1311,7 +1311,7 @@ func (s *desktop) settingsSkillEditorCard(c *ui.Context, p palette) {
 	s.settingsFlatGroup(c, p, fmt.Sprintf("%s · %s", s.tr("SKILL.md"), s.ext.editSkillName), func() {
 		ui.Column(c).FillWidth().Padding(12, 16).Gap(8).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, s.ext.editSkillPath).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
+				ui.Text(c, s.ext.editSkillPath).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
 				settingsGlassButton(c, p, "ext-edit-skill-close", s.tr("Close"), lucide.X(), false, false, false, func() {
 					s.ext.editSkillKey = ""
 				})
@@ -1329,7 +1329,7 @@ func (s *desktop) settingsSkillEditorCard(c *ui.Context, p palette) {
 					Variant: field.InputOutlined,
 					MinRows: 8,
 					MaxRows: 16,
-				}).Font(defaultAppFont).FontSize(12)
+				}).Font(p.CodeFont).FontSize(12)
 			}
 		})
 	})
@@ -1406,7 +1406,7 @@ func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, 
 					endpoint = strings.TrimSpace(srv.Command + " " + strings.Join(srv.Args, " "))
 				}
 				if endpoint != "" {
-					ui.Text(c, endpoint).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+					ui.Text(c, endpoint).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				}
 				if hasProbe {
 					if probeRes.OK {
@@ -1499,7 +1499,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 						Variant:     field.InputOutlined,
 						MinRows:     6,
 						MaxRows:     12,
-					}).Font(defaultAppFont).FontSize(12)
+					}).Font(p.CodeFont).FontSize(12)
 				})
 			} else {
 				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
@@ -1545,7 +1545,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 							Variant:     field.InputOutlined,
 							MinRows:     2,
 							MaxRows:     4,
-						}).Font(defaultAppFont).FontSize(12)
+						}).Font(p.CodeFont).FontSize(12)
 					})
 				} else {
 					ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
@@ -1573,7 +1573,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 							Variant:     field.InputOutlined,
 							MinRows:     2,
 							MaxRows:     4,
-						}).Font(defaultAppFont).FontSize(12)
+						}).Font(p.CodeFont).FontSize(12)
 					})
 				}
 			}
@@ -1827,7 +1827,7 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 							ep = strings.TrimSpace(item.Config.Command + " " + strings.Join(item.Config.Args, " "))
 						}
 						if ep != "" {
-							ui.Text(c, ep).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(c, ep).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 						}
 					})
 					if item.Imported {

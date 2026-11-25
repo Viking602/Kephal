@@ -1,14 +1,31 @@
-package main
+package cli
 
 import (
 	"context"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"vortex/internal/ipc"
 	agent "vortex/internal/runtime"
 )
+
+func TestStripLaunchArgs(t *testing.T) {
+	got := stripLaunchArgs([]string{"-psn_0_12345", "doctor", "--data-dir", "/tmp/x", "-psn_99"})
+	want := []string{"doctor", "--data-dir", "/tmp/x"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stripLaunchArgs = %v, want %v", got, want)
+	}
+}
+
+func TestRunUnknownMode(t *testing.T) {
+	err := Run([]string{"bogus-mode", "--data-dir", t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), `unknown mode "bogus-mode"`) {
+		t.Fatalf("expected unknown mode error, got %v", err)
+	}
+}
 
 func TestDaemonExitsWhenParentPipeCloses(t *testing.T) {
 	dir := t.TempDir()
@@ -24,7 +41,7 @@ func TestDaemonExitsWhenParentPipeCloses(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- daemon(ctx, dir, map[string]agent.Adapter{}, pipeR)
+		done <- runDaemon(ctx, dir, map[string]agent.Adapter{}, pipeR)
 	}()
 
 	client := ipc.Client{DataDir: dir}

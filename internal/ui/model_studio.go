@@ -892,7 +892,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						} else if !opts.ModelOnly {
 							ui.Row(c).Height(20).Padding(0, 6).Radius(5).Center().
 								Background(kbdBg).Border(1, kbdBd).Shrink(0).Children(func() {
-								ui.Text(c, "Ctrl M").Font(defaultAppFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+								ui.Text(c, "Ctrl M").Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
 							})
 						}
 					})
@@ -1390,7 +1390,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 													ui.Text(c, fmt.Sprintf("agent · "+s.tr("%d models"), n)).
 														FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
 												})
-												ui.Text(c, "⏎").Font(defaultAppFont).FontSize(10).TextColor(p.TextMuted).
+												ui.Text(c, "⏎").Font(p.CodeFont).FontSize(10).TextColor(p.TextMuted).
 													Height(18).Padding(0, 5).Radius(5).Background(kbdBg).Border(1, kbdBd).SingleLine().Shrink(0)
 											}).OnClick(func() {
 												s.modelSearch = ""

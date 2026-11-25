@@ -937,7 +937,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 										ui.Text(c, prefix+item.Name).FontSize(12.5).FontWeight(600).
 											TextColor(p.Text).SingleLine().Ellipsis("…")
 										if item.ArgumentHint != "" {
-											ui.Text(c, item.ArgumentHint).Font(defaultAppFont).FontSize(10.5).
+											ui.Text(c, item.ArgumentHint).Font(p.CodeFont).FontSize(10.5).
 												TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 										}
 									})

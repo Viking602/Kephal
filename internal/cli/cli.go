@@ -1,0 +1,134 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+
+	"vortex/internal/ipc"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/agy"
+	"vortex/internal/runtime/claude"
+	"vortex/internal/runtime/codex"
+	"vortex/internal/tools"
+	"vortex/internal/ui"
+)
+
+// Run parses CLI arguments and dispatches to the requested Vortex mode
+// (gui, daemon, mcp, hook-shim, doctor, or ctl).
+func Run(args []string) error {
+	args = stripLaunchArgs(args)
+
+	mode := "gui"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		mode, args = args[0], args[1:]
+	}
+	if mode == "hook-shim" {
+		os.Exit(runHookShim(args))
+	}
+	attachConsoleIfNeeded(mode, args)
+
+	var dataDir string
+	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
+	flags.StringVar(&dataDir, "data-dir", os.Getenv("VORTEX_DATA_DIR"), "local database, worktrees and artifacts")
+	commandID := flags.String("command-id", "", "stable command ID for retrying a ctl mutation")
+	exitWithParent := flags.Bool("exit-with-parent", false, "shut down the daemon when stdin closes")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	dir, err := resolveDataDir(dataDir)
+	if err != nil {
+		return err
+	}
+	adapters := newAdapters()
+
+	ctx, cancel := signal.NotifyContext(context.Background(), platform.ShutdownSignals()...)
+	defer cancel()
+	client := ipc.Client{DataDir: dir}
+
+	switch mode {
+	case "gui":
+		_ = platform.DisableBackgroundThrottling()
+		ds := &daemonSession{client: client}
+		defer ds.Stop()
+		return ui.Run(client, ds.Ensure, ds.Stop)
+	case "daemon":
+		_ = platform.DisableBackgroundThrottling()
+		var parentPipe io.Reader
+		if *exitWithParent {
+			parentPipe = os.Stdin
+		}
+		return runDaemon(ctx, dir, adapters, parentPipe)
+	case "mcp":
+		return tools.Serve(ctx, client, os.Getenv(agent.ToolTokenEnv))
+	case "doctor":
+		return runDoctor(ctx, dir, client, adapters)
+	case "ctl":
+		return runCtl(ctx, client, *commandID, flags.Args())
+	default:
+		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, hook-shim, doctor or ctl", mode)
+	}
+}
+
+// stripLaunchArgs strips legacy macOS LaunchServices process serial number flags
+// (e.g. -psn_0_12345) passed when launching from a .app bundle via Finder / open.
+func stripLaunchArgs(args []string) []string {
+	filtered := make([]string, 0, len(args))
+	for _, a := range args {
+		if strings.HasPrefix(a, "-psn_") {
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	return filtered
+}
+
+func attachConsoleIfNeeded(mode string, args []string) {
+	if mode != "gui" && mode != "daemon" && mode != "mcp" {
+		platform.AttachParentConsole()
+		return
+	}
+	for _, a := range args {
+		if a == "-h" || a == "-help" || a == "--help" {
+			platform.AttachParentConsole()
+			return
+		}
+	}
+}
+
+func resolveDataDir(dataDir string) (string, error) {
+	if dataDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dataDir = filepath.Join(home, ".vortex")
+	}
+	return filepath.Abs(dataDir)
+}
+
+func newAdapters() map[string]agent.Adapter {
+	return map[string]agent.Adapter{
+		"codex":  codex.NewAdapter(os.Getenv("VORTEX_CODEX")),
+		"claude": claude.Adapter(os.Getenv("VORTEX_CLAUDE")),
+		"agy":    agy.Adapter(os.Getenv("VORTEX_AGY")),
+	}
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}

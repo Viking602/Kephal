@@ -200,11 +200,11 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 						ui.Row(c).Wrap().Gap(6).Children(func() {
 							if task.ContractDigest != "" {
 								ui.Text(c, s.tr("Contract revision 1")+" · "+task.ContractDigest[:min(8, len(task.ContractDigest))]).
-									Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface)
+									Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface)
 							}
 							if task.EvidenceID != "" {
 								ui.Text(c, s.tr("Evidence")+" "+task.EvidenceID[:min(12, len(task.EvidenceID))]).
-									Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface).Selectable()
+									Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface).Selectable()
 							}
 						})
 					}
@@ -384,7 +384,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 				field.Input(c.Key("handoff-check"), &h.check, field.InputProps{
 					Placeholder: "go test ./...",
 					Prefix:      lucide.Terminal(),
-				}).Label(s.tr("Verification command")).Font(defaultAppFont)
+				}).Label(s.tr("Verification command")).Font(p.CodeFont)
 			})
 
 			if canReview {
@@ -497,7 +497,7 @@ func (s *desktop) reviewDialog(c *ui.Context, p palette) {
 				ui.Spacer(c)
 				if review.SnapshotID != "" {
 					ui.Text(c, s.tr("Snapshot")+" "+review.SnapshotID[:min(12, len(review.SnapshotID))]).
-						Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).Padding(2, 7).Radius(6).
+						Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).Padding(2, 7).Radius(6).
 						Background(settingsGlassTint(p, 0.50, 0.34)).Border(1, settingsGlassCardBorder(p)).Selectable()
 				}
 			})
@@ -520,7 +520,7 @@ func (s *desktop) reviewDialog(c *ui.Context, p palette) {
 							Background(settingsGlassTint(p, 0.54, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
 							if finding.File != "" {
 								ui.Text(c, fmt.Sprintf("%s:%d", finding.File, finding.Line)).
-									Font(defaultAppFont).FontSize(12).FontWeight(600).TextColor(p.Accent).Selectable()
+									Font(p.CodeFont).FontSize(12).FontWeight(600).TextColor(p.Accent).Selectable()
 							}
 							ui.Text(c, finding.Issue).FontSize(13).LineHeight(1.5).TextColor(p.Text).Selectable()
 						})

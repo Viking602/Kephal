@@ -51,14 +51,14 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 							Placeholder: "http://127.0.0.1:3000",
 							Prefix:      lucide.Globe(),
 							Size:        ltheme.Small,
-						}).Label(s.tr("Local URL")).Font(defaultAppFont)
+						}).Label(s.tr("Local URL")).Font(p.CodeFont)
 					})
 					ui.Column(c).Gap(4).Children(func() {
 						fieldLabel(c, p, s.tr("Result CSS selector"))
 						field.Input(c.Key("browser-assert"), &v.spec.Assert, field.InputProps{
 							Placeholder: s.tr("Result CSS selector"),
 							Size:        ltheme.Small,
-						}).Label(s.tr("Result CSS selector")).Font(defaultAppFont)
+						}).Label(s.tr("Result CSS selector")).Font(p.CodeFont)
 					})
 					ui.Column(c).Gap(4).Children(func() {
 						fieldLabel(c, p, s.tr("Expected text"))
@@ -73,15 +73,15 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 							field.Input(c.Key("browser-service"), &v.spec.Service, field.InputProps{
 								Placeholder: s.tr("Dev service command (optional)"),
 								Size:        ltheme.Small,
-							}).Label(s.tr("Dev service command (optional)")).Font(defaultAppFont)
+							}).Label(s.tr("Dev service command (optional)")).Font(p.CodeFont)
 							field.Input(c.Key("browser-ready"), &v.spec.Ready, field.InputProps{
 								Placeholder: s.tr("Ready CSS selector"),
 								Size:        ltheme.Small,
-							}).Label(s.tr("Ready CSS selector")).Font(defaultAppFont)
+							}).Label(s.tr("Ready CSS selector")).Font(p.CodeFont)
 							field.Input(c.Key("browser-fill"), &v.spec.Fill, field.InputProps{
 								Placeholder: s.tr("Input CSS selector"),
 								Size:        ltheme.Small,
-							}).Label(s.tr("Input CSS selector")).Font(defaultAppFont)
+							}).Label(s.tr("Input CSS selector")).Font(p.CodeFont)
 							field.Input(c.Key("browser-value"), &v.spec.Value, field.InputProps{
 								Placeholder: s.tr("Test value"),
 								Size:        ltheme.Small,
@@ -89,7 +89,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 							field.Input(c.Key("browser-click"), &v.spec.Click, field.InputProps{
 								Placeholder: s.tr("Click CSS selector"),
 								Size:        ltheme.Small,
-							}).Label(s.tr("Click CSS selector")).Font(defaultAppFont)
+							}).Label(s.tr("Click CSS selector")).Font(p.CodeFont)
 						})
 					}
 					if p.Nebula {
@@ -129,7 +129,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 								Round: true,
 							})
 						}
-						ui.Text(c, runItem.CreatedAt.Local().Format("15:04")).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle)
+						ui.Text(c, runItem.CreatedAt.Local().Format("15:04")).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle)
 						ui.Spacer(c)
 						if runItem.ArtifactID != "" {
 							if p.Nebula {
@@ -163,8 +163,8 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 			if v.evidence != nil {
 				e := v.evidence.Evidence
 				ui.Column(c).Padding(12).Gap(8).Radius(10).Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
-					ui.Text(c, e.URL).Font(defaultAppFont).FontSize(11.5).TextColor(p.Accent).Selectable()
-					ui.Text(c, e.Selector+"  ·  "+e.Observed).Font(defaultAppFont).FontSize(11.5).TextColor(p.Text).Selectable()
+					ui.Text(c, e.URL).Font(p.CodeFont).FontSize(11.5).TextColor(p.Accent).Selectable()
+					ui.Text(c, e.Selector+"  ·  "+e.Observed).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).Selectable()
 					if v.image != nil {
 						shotBtn := ui.ButtonBase(c.Key("browser-shot-open")).Label(s.tr("Captured browser screenshot")).
 							FillWidth().Height(208).Padding(6).Radius(8).Center().Clip().
@@ -185,7 +185,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 							s.openImageBitmap(v.image, title)
 						})
 						ui.Text(c, e.CapturedAt.Local().Format("2006-01-02 15:04:05")+"  ·  "+s.tr("Click image to zoom")).
-							Font(defaultAppFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle)
+							Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle)
 					}
 					if e.Detail != "" {
 						feedback.Alert(c, e.Detail, feedback.AlertProps{
@@ -198,7 +198,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 						layout.Divider(c, layout.DividerProps{})
 						ui.Column(c).Padding(8).Radius(8).Gap(3).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
 							for _, entry := range e.Logs {
-								ui.Text(c, entry).Font(defaultAppFont).FontSize(11).Selectable().TextColor(p.TextMuted)
+								ui.Text(c, entry).Font(p.CodeFont).FontSize(11).Selectable().TextColor(p.TextMuted)
 							}
 						})
 					}

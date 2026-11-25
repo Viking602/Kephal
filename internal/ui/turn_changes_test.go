@@ -238,3 +238,104 @@ func TestTurnChangesFallbackFromToolEdits(t *testing.T) {
 		t.Fatalf("expected worktree-relative normalized paths, got %+v", found.Files)
 	}
 }
+
+func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	threadID := s.selected
+	runID := "run-live-changes-1"
+	s.snapshot.Runs = []domain.Run{
+		{
+			ID:        runID,
+			ThreadID:  threadID,
+			Kind:      "agent",
+			State:     domain.Running,
+			CreatedAt: now.Add(-12 * time.Second),
+			StartedAt: now.Add(-11 * time.Second),
+		},
+	}
+	v := s.session(threadID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "lc-in", RunID: runID, Kind: "input", Title: "User", Text: "完成改动并运行测试"},
+		{Seq: 2, ID: "lc-asst", RunID: runID, Kind: "assistant", Title: "AGY", Text: "已完成全部改动并通过全量测试。", Status: "inProgress"},
+	}
+
+	tester := ui.NewTester(s.view, 1280, 820)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tester.Frame()
+	if !v.seenLiveRuns[runID] {
+		t.Fatal("expected active run to be recorded in v.seenLiveRuns")
+	}
+
+	// Complete the run and emit TurnChanges (simulating task completion).
+	tc := domain.TurnChanges{
+		Added:   846,
+		Removed: 48,
+		Files: []domain.ChangedFile{
+			{Path: "cmd/vortex/main.go", Status: "M", Added: 2, Removed: 0},
+			{Path: "internal/ui/chat.go", Status: "M", Added: 420, Removed: 24},
+			{Path: "internal/ui/turn_changes.go", Status: "M", Added: 424, Removed: 24},
+		},
+	}
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = now
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "lc-in", RunID: runID, Kind: "input", Title: "User", Text: "完成改动并运行测试"},
+		{Seq: 2, ID: "lc-asst", RunID: runID, Kind: "assistant", Title: "AGY", Text: "已完成全部改动并通过全量测试。", Status: "completed"},
+		{Seq: 3, ID: "lc-usg", RunID: runID, Kind: "usage", Text: domain.MarshalUsage(domain.UsageMetrics{
+			OutputTokens: 1200, TotalTokens: 18000, TokensPerSec: 95.5, DurationMs: 12500,
+		})},
+		{Seq: 4, ID: "lc-chg", RunID: runID, Kind: "changes", Title: "Changed files", Text: domain.FormatTurnChanges(tc), Status: "completed"},
+	}
+	s.timelineCache.rows = nil
+	s.timelineCache.listRows = nil
+
+	// Frame right after completion: changes card waits for reveal + breathing beat instead of slamming in immediately.
+	tester.Frame()
+	revKey := "turn-changes/" + runID
+	rev := v.turnChangesReveal[revKey]
+	if rev == nil || rev.phase != changesWaitingReveal {
+		t.Fatalf("expected turnChangesReveal to enter changesWaitingReveal on completion, got %+v", rev)
+	}
+	if tester.HasText("3 个已更改的文件") {
+		t.Fatal("turn changes card should not pop onto screen prematurely during waiting/breath phase")
+	}
+
+	// Advance frame by frame and confirm smooth intermediate unfold frames (0 < progress < 1, naturalH > 0)
+	// before settling cleanly to changesDone at 0 FPS.
+	sawMidReveal := false
+	lastProgress := float32(-1)
+	for elapsed := time.Duration(0); elapsed < 3*time.Second; elapsed += 16 * time.Millisecond {
+		tester.Advance(16 * time.Millisecond)
+		st := v.turnChangesReveal[revKey]
+		if st != nil && st.phase == changesRevealing && st.naturalH > 0 && st.progress > 0.05 && st.progress < 0.95 {
+			if st.progress < lastProgress {
+				t.Fatalf("turn changes reveal progress moved backwards: %v -> %v", lastProgress, st.progress)
+			}
+			lastProgress = st.progress
+			sawMidReveal = true
+		}
+		if st != nil && st.phase == changesDone && !tester.FramePending() {
+			break
+		}
+	}
+	if !sawMidReveal {
+		t.Fatalf("expected smooth intermediate reveal frames (0 < progress < 1), final state=%+v", v.turnChangesReveal[revKey])
+	}
+	if st := v.turnChangesReveal[revKey]; st == nil || st.phase != changesDone || st.naturalH <= 0 {
+		t.Fatalf("expected turn changes reveal to finish at changesDone with measured height, got %+v", st)
+	}
+	if !tester.HasText("3 个已更改的文件") {
+		t.Fatalf("expected turn changes card visible after reveal, texts=%v", tester.Texts())
+	}
+	if tester.FramePending() {
+		t.Fatal("completed turn changes reveal must settle to 0 FPS")
+	}
+}

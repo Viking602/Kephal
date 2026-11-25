@@ -287,12 +287,12 @@ func renderDiffDeltaPair(c *ui.Context, p palette, added, removed int, fontSize 
 	ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
 		if added > 0 {
 			ui.Text(c, fmt.Sprintf("+%d", added)).
-				Font(defaultAppFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+				Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
 				TextColor(p.Success).SingleLine()
 		}
 		if removed > 0 {
 			ui.Text(c, fmt.Sprintf("-%d", removed)).
-				Font(defaultAppFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+				Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
 				TextColor(p.Danger).SingleLine()
 		}
 	})
@@ -322,146 +322,179 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 	if !p.Dark {
 		cardBg = p.PanelOpaque.Alpha(0.54)
 	}
-	card := ui.Column(c.Key(row.key)).FillWidth().Margin(2, 0, 2, 0).Padding(7, 10, 7, 10).Gap(4).
-		Radius(10).Background(cardBg).Border(1, p.BorderSubtle)
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion || s.bgResumeSnap
+	folderTr := traceCollapseTransition(p, reduceMotion)
 
-	card.Children(func() {
-		// Header row: "17 个已更改的文件  +425  -241              ↕  [diff] 打开差异"
-		ui.Row(c).FillWidth().MinHeight(24).AlignItems(ui.Center).Gap(8).Children(func() {
-			fileCount := len(tc.Files) + tc.TruncatedCount
-			ui.Text(c, s.turnChangesTitle(fileCount)).
-				FontSize(12.5).FontWeight(580).FontFeatures("tnum").
-				TextColor(p.TextMuted).SingleLine()
-			renderDiffDeltaPair(c, p, tc.Added, tc.Removed, 12, 580)
+	renderCard := func() {
+		card := ui.Column(c.Key(row.key)).FillWidth().Margin(2, 0, 2, 0).Padding(7, 10, 7, 10).Gap(4).
+			Radius(10).Background(cardBg).Border(1, p.BorderSubtle)
 
-			ui.Spacer(c)
+		card.Children(func() {
+			// Header row: "17 个已更改的文件  +425  -241              ↕  [diff] 打开差异"
+			ui.Row(c).FillWidth().MinHeight(24).AlignItems(ui.Center).Gap(8).Children(func() {
+				fileCount := len(tc.Files) + tc.TruncatedCount
+				ui.Text(c, s.turnChangesTitle(fileCount)).
+					FontSize(12.5).FontWeight(580).FontFeatures("tnum").
+					TextColor(p.TextMuted).SingleLine()
+				renderDiffDeltaPair(c, p, tc.Added, tc.Removed, 12, 580)
 
-			if hasDirs {
-				toggleTip := s.tr("Expand all")
-				toggleIcon := lucide.ChevronsUpDown()
-				if allExpanded {
-					toggleTip = s.tr("Collapse all")
-					toggleIcon = lucide.ChevronsDownUp()
-				}
-				toggleBtn := ui.ButtonBase(c.Key(row.key+"/toggle-all")).Label(toggleTip).
-					Size(26, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-				icCol := p.IconMuted
-				if toggleBtn.Hovered() {
-					toggleBtn.Background(p.SurfaceHover)
-					icCol = p.Text
-				}
-				toggleBtn.Children(func() {
-					ui.Icon(c, toggleIcon).Size(13.5, 13.5).FontSize(13.5).TextColor(icCol)
-				}).OnClick(func() {
-					next := !allExpanded
-					for _, k := range dirKeys {
-						if next {
-							v.expanded[k] = true
-						} else {
-							delete(v.expanded, k)
-						}
+				ui.Spacer(c)
+
+				if hasDirs {
+					toggleTip := s.tr("Expand all")
+					toggleIcon := lucide.ChevronsUpDown()
+					if allExpanded {
+						toggleTip = s.tr("Collapse all")
+						toggleIcon = lucide.ChevronsDownUp()
 					}
-					v.list.HoldPlace()
-				})
-				overlay.Tooltip(c, toggleBtn, toggleTip, overlay.TooltipProps{})
-			}
-
-			diffBtn := ui.ButtonBase(c.Key(row.key+"/open-diff")).Label(s.tr("Open diff")).
-				Height(24).Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			diffFg := p.TextMuted
-			if diffBtn.Hovered() {
-				diffBtn.Background(p.SurfaceHover)
-				diffFg = p.Text
-			}
-			diffBtn.Children(func() {
-				ui.Icon(c, lucide.FileDiff()).Size(13, 13).FontSize(13).TextColor(diffFg).Shrink(0)
-				ui.Text(c, s.tr("Open diff")).FontSize(12).FontWeight(520).TextColor(diffFg).SingleLine()
-			}).OnClick(func() {
-				s.openTurnChangesDiff(t, tc, "")
-			})
-		})
-
-		// Clean collapsible folder/file tree without vertical left rail line
-		ui.Column(c.Key(row.key+"/tree")).FillWidth().Padding(2, 0, 0, 0).Gap(1).Children(func() {
-			var renderNodes func(nodes []*changeTreeNode, depth int)
-			renderNodes = func(nodes []*changeTreeNode, depth int) {
-				for _, node := range nodes {
-					n := node
-					if n.IsDir {
-						dirKey := row.key + "/dir/" + n.Key
-						open := v.expanded[dirKey]
-						leftPad := float32(6 + depth*16)
-						dirBtn := ui.ButtonBase(c.Key(dirKey)).Label(n.Name).Expanded(open).
-							FillWidth().Height(30).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
-							Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if dirBtn.Hovered() {
-							dirBtn.Background(p.SurfaceHover)
-						}
-						prog := dirBtn.Animate("open", boolToF32(open), 140*time.Millisecond)
-						dirBtn.Children(func() {
-							ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).
-								TextColor(p.IconMuted).Shrink(0).Rotate(90 * prog)
-							folderIcon := lucide.Folder()
-							if open {
-								folderIcon = lucide.FolderOpen()
-							}
-							ui.Icon(c, folderIcon).Size(14, 14).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, n.Name).Font(defaultAppFont).FontSize(12.5).FontWeight(460).
-								TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
-						}).OnClick(func() {
-							v.toggleTimelineDetails(dirKey)
-						})
-						if open && len(n.Children) > 0 {
-							renderNodes(n.Children, depth+1)
-						}
-						continue
+					toggleBtn := ui.ButtonBase(c.Key(row.key+"/toggle-all")).Label(toggleTip).
+						Size(26, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+					icCol := p.IconMuted
+					if toggleBtn.Hovered() {
+						toggleBtn.Background(p.SurfaceHover)
+						icCol = p.Text
 					}
-
-					fileKey := row.key + "/file/" + n.Key
-					leftPad := float32(6 + depth*16 + 19)
-					if !hasDirs && depth == 0 {
-						leftPad = 8
-					}
-					fileBtn := ui.ButtonBase(c.Key(fileKey)).Label(n.Key).
-						FillWidth().Height(28).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
-						Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-					if fileBtn.Hovered() {
-						fileBtn.Background(p.SurfaceHover)
-					}
-					fileBtn.Children(func() {
-						fileIconView(c, n.Key, 14)
-						ui.Text(c, n.Name).Font(defaultAppFont).FontSize(12).FontWeight(450).
-							TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						if n.Status == "A" || n.Status == "?" {
-							ui.Text(c, "A").Font(defaultAppFont).FontSize(10).FontWeight(650).
-								TextColor(p.Success).Padding(0, 4.5).Radius(4).Background(p.SuccessSurface).SingleLine().Shrink(0)
-						} else if n.Status == "D" {
-							ui.Text(c, "D").Font(defaultAppFont).FontSize(10).FontWeight(650).
-								TextColor(p.Danger).Padding(0, 4.5).Radius(4).Background(p.DangerSurface).SingleLine().Shrink(0)
-						}
-						if n.Binary {
-							ui.Text(c, s.tr("Binary")).Font(defaultAppFont).FontSize(11).
-								TextColor(p.TextSubtle).SingleLine().Shrink(0)
-						} else {
-							renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
-						}
+					toggleBtn.Children(func() {
+						ui.Icon(c, toggleIcon).Size(13.5, 13.5).FontSize(13.5).TextColor(icCol)
 					}).OnClick(func() {
-						s.openTurnChangesDiff(t, tc, n.Key)
+						next := !allExpanded
+						for _, k := range dirKeys {
+							if next {
+								v.expanded[k] = true
+							} else {
+								delete(v.expanded, k)
+							}
+						}
+						v.list.HoldPlace()
+					})
+					overlay.Tooltip(c, toggleBtn, toggleTip, overlay.TooltipProps{})
+				}
+
+				diffBtn := ui.ButtonBase(c.Key(row.key+"/open-diff")).Label(s.tr("Open diff")).
+					Height(24).Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
+					Cursor(ui.CursorPointer).Transition(p.Transition)
+				diffFg := p.TextMuted
+				if diffBtn.Hovered() {
+					diffBtn.Background(p.SurfaceHover)
+					diffFg = p.Text
+				}
+				diffBtn.Children(func() {
+					ui.Icon(c, lucide.FileDiff()).Size(13, 13).FontSize(13).TextColor(diffFg).Shrink(0)
+					ui.Text(c, s.tr("Open diff")).FontSize(12).FontWeight(520).TextColor(diffFg).SingleLine()
+				}).OnClick(func() {
+					s.openTurnChangesDiff(t, tc, "")
+				})
+			})
+
+			// Clean collapsible folder/file tree without vertical left rail line
+			ui.Column(c.Key(row.key+"/tree")).FillWidth().Padding(2, 0, 0, 0).Gap(1).Children(func() {
+				var renderNodes func(nodes []*changeTreeNode, depth int)
+				renderNodes = func(nodes []*changeTreeNode, depth int) {
+					for _, node := range nodes {
+						n := node
+						if n.IsDir {
+							dirKey := row.key + "/dir/" + n.Key
+							open := v.expanded[dirKey]
+							leftPad := float32(6 + depth*16)
+							dirBtn := ui.ButtonBase(c.Key(dirKey)).Label(n.Name).Expanded(open).
+								FillWidth().Height(30).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
+								Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+							if dirBtn.Hovered() {
+								dirBtn.Background(p.SurfaceHover)
+							}
+							prog := dirBtn.Animate("open", boolToF32(open), 140*time.Millisecond)
+							dirBtn.Children(func() {
+								ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).
+									TextColor(p.IconMuted).Shrink(0).Rotate(90 * prog)
+								folderIcon := lucide.Folder()
+								if open {
+									folderIcon = lucide.FolderOpen()
+								}
+								ui.Icon(c, folderIcon).Size(14, 14).FontSize(14).TextColor(p.IconMuted).Shrink(0)
+								ui.Text(c, n.Name).Font(p.CodeFont).FontSize(12.5).FontWeight(460).
+									TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
+							}).OnClick(func() {
+								v.toggleTimelineDetails(dirKey)
+							})
+							if open && len(n.Children) > 0 {
+								ui.Column(c.Key(dirKey+"/children")).FillWidth().Gap(1).Clip().
+									Transition(folderTr).Children(func() {
+									renderNodes(n.Children, depth+1)
+								})
+							}
+							continue
+						}
+
+						fileKey := row.key + "/file/" + n.Key
+						leftPad := float32(6 + depth*16 + 19)
+						if !hasDirs && depth == 0 {
+							leftPad = 8
+						}
+						fileBtn := ui.ButtonBase(c.Key(fileKey)).Label(n.Key).
+							FillWidth().Height(28).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
+							Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						if fileBtn.Hovered() {
+							fileBtn.Background(p.SurfaceHover)
+						}
+						fileBtn.Children(func() {
+							fileIconView(c, n.Key, 14)
+							ui.Text(c, n.Name).Font(p.CodeFont).FontSize(12).FontWeight(450).
+								TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							if n.Status == "A" || n.Status == "?" {
+								ui.Text(c, "A").Font(p.CodeFont).FontSize(10).FontWeight(650).
+									TextColor(p.Success).Padding(0, 4.5).Radius(4).Background(p.SuccessSurface).SingleLine().Shrink(0)
+							} else if n.Status == "D" {
+								ui.Text(c, "D").Font(p.CodeFont).FontSize(10).FontWeight(650).
+									TextColor(p.Danger).Padding(0, 4.5).Radius(4).Background(p.DangerSurface).SingleLine().Shrink(0)
+							}
+							if n.Binary {
+								ui.Text(c, s.tr("Binary")).Font(p.CodeFont).FontSize(11).
+									TextColor(p.TextSubtle).SingleLine().Shrink(0)
+							} else {
+								renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
+							}
+						}).OnClick(func() {
+							s.openTurnChangesDiff(t, tc, n.Key)
+						})
+					}
+				}
+				renderNodes(tree, 0)
+				if tc.TruncatedCount > 0 {
+					moreText := fmt.Sprintf("…and %d more files", tc.TruncatedCount)
+					if s.isZH() {
+						moreText = fmt.Sprintf("…另有 %d 个文件", tc.TruncatedCount)
+					}
+					ui.Row(c).FillWidth().Padding(4, 8, 2, 8).Children(func() {
+						ui.Text(c, moreText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 					})
 				}
-			}
-			renderNodes(tree, 0)
-			if tc.TruncatedCount > 0 {
-				moreText := fmt.Sprintf("…and %d more files", tc.TruncatedCount)
-				if s.isZH() {
-					moreText = fmt.Sprintf("…另有 %d 个文件", tc.TruncatedCount)
-				}
-				ui.Row(c).FillWidth().Padding(4, 8, 2, 8).Children(func() {
-					ui.Text(c, moreText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-				})
-			}
+			})
 		})
-	})
+	}
+
+	if rev := v.turnChangesReveal[row.key]; rev != nil && rev.phase == changesRevealing && !reduceMotion {
+		k := clamp01(rev.progress)
+		clip := ui.Column(c.Key(row.key + "/reveal-clip")).FillWidth().Shrink(0)
+		var inner ui.Element
+		clip.Children(func() {
+			inner = ui.Column(c.Key(row.key + "/reveal-inner")).FillWidth().Shrink(0)
+			if k < 0.999 {
+				inner.Opacity(clamp01(k*1.45)).Translate(0, (1-k)*8)
+			}
+			inner.Children(renderCard)
+		})
+		if h := inner.Bounds().H; h > 0 {
+			rev.naturalH = h
+		}
+		if rev.naturalH > 0 {
+			if k < 0.999 {
+				clip.ClipY().Height(rev.naturalH * k)
+			}
+		} else {
+			clip.ClipY().Height(0)
+		}
+		return
+	}
+	renderCard()
 }

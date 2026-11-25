@@ -1,0 +1,1443 @@
+package ui
+
+import (
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+)
+
+func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *int) parsedTool {
+	unwrapped := unwrapShellCommand(rawCmd)
+	seg := firstShellSegment(unwrapped)
+	tokens := tokenizeShellWords(seg)
+	cmdLines := countShellCommandLines(unwrapped)
+	zh := s.isZH()
+	withMultiSuffix := func(label string) string {
+		if cmdLines < 2 || label == "" {
+			return label
+		}
+		if zh {
+			return fmt.Sprintf("%s 等 %d 条命令", label, cmdLines)
+		}
+		return fmt.Sprintf("%s (+%d cmds)", label, cmdLines-1)
+	}
+	attachMultiSub := func(p *parsedTool) {
+		if cmdLines < 2 {
+			return
+		}
+		note := fmt.Sprintf("+%d cmds", cmdLines-1)
+		if zh {
+			note = fmt.Sprintf("等 %d 条命令", cmdLines)
+		}
+		if p.ObjectSub != "" {
+			p.ObjectSub += " · " + note
+		} else {
+			p.ObjectSub = note
+		}
+	}
+
+	pt := parsedTool{
+		Category:    toolCatCommand,
+		Icon:        lucide.Terminal(),
+		RawCommand:  unwrapped,
+		IsRunning:   running,
+		ExitCode:    exitCode,
+		VerbRunning: "正在运行",
+		VerbDone:    "运行",
+	}
+	if !zh {
+		pt.VerbRunning = "Running"
+		pt.VerbDone = "Ran"
+	}
+	// Detect PowerShell here-string inline scripts (`@' ... '@ | python -`, `$code = @' ... '@`, etc.)
+	// so we never leak raw `@'` / `@'"'` as the command summary.
+	trimmedSeg := strings.TrimSpace(seg)
+	if strings.HasPrefix(trimmedSeg, "@'") || strings.HasPrefix(trimmedSeg, `@"`) ||
+		strings.HasSuffix(trimmedSeg, "@'") || strings.HasSuffix(trimmedSeg, `@"`) {
+		lowFull := strings.ToLower(unwrapped)
+		runner := "PowerShell"
+		chip := "pwsh"
+		switch {
+		case strings.Contains(lowFull, "python") || strings.Contains(lowFull, "py -"):
+			runner = "python"
+			chip = "python"
+		case strings.Contains(lowFull, "node ") || strings.Contains(lowFull, "| node"):
+			runner = "node"
+			chip = "node"
+		case strings.Contains(lowFull, "sqlite3"):
+			runner = "sqlite3"
+			chip = "sql"
+		case strings.Contains(lowFull, "go run"):
+			runner = "go"
+			chip = "go"
+		}
+		pt.Category = toolCatScript
+		pt.Icon = lucide.Terminal()
+		pt.Chip = chip
+		touched := extractScriptTouchedFiles(unwrapped)
+		pt.EditFiles = touched
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在运行脚本", "运行脚本"
+			if len(touched) == 1 {
+				pt.Object = shortBasePath(touched[0].Path)
+			} else if len(touched) > 1 {
+				pt.Object = fmt.Sprintf("%d 个文件", len(touched))
+			} else {
+				pt.Object = runner + " 内联脚本"
+			}
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Running script", "Ran script"
+			if len(touched) == 1 {
+				pt.Object = shortBasePath(touched[0].Path)
+			} else if len(touched) > 1 {
+				pt.Object = fmt.Sprintf("%d files", len(touched))
+			} else {
+				pt.Object = runner + " inline script"
+			}
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+		}
+		return pt
+	}
+	if len(tokens) == 0 {
+		if running {
+			pt.Label = s.tr("Running command…")
+		} else {
+			pt.Label = s.tr("Ran command")
+		}
+		return pt
+	}
+
+	rawTool := strings.ToLower(path.Base(strings.ReplaceAll(tokens[0], `\`, `/`)))
+	tool := strings.TrimSuffix(rawTool, ".exe")
+	args := tokens[1:]
+
+	// Pick non-flag positional arguments (skipping option values for common short flags)
+	positionals := func(skipValueFlags string) []string {
+		var out []string
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				out = append(out, args[i+1:]...)
+				break
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				if len(a) == 2 && strings.ContainsRune(skipValueFlags, rune(a[1])) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			out = append(out, a)
+		}
+		return out
+	}
+
+	// PowerShell named parameter extractor (case-insensitive, e.g. -Path foo or positional)
+	psParam := func(names ...string) string {
+		for i := 0; i < len(args); i++ {
+			low := strings.ToLower(args[i])
+			for _, name := range names {
+				if low == "-"+name && i+1 < len(args) {
+					return strings.Trim(args[i+1], `"'`)
+				}
+			}
+		}
+		return ""
+	}
+	psPositional := func() string {
+		skipNext := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			low := strings.ToLower(a)
+			if strings.HasPrefix(low, "-") {
+				switch low {
+				case "-path", "-literalpath", "-encoding", "-totalcount", "-head", "-tail",
+					"-pattern", "-filter", "-depth", "-include", "-exclude", "-erroraction",
+					"-ea", "-delimiter", "-readcount":
+					skipNext = true
+				}
+				continue
+			}
+			return strings.Trim(a, `"'`)
+		}
+		return ""
+	}
+
+	// Detect PowerShell line range flags in full command string.
+	detectPSRange := func(full string) string {
+		if m := psSkipFirstRe.FindStringSubmatch(full); len(m) == 3 {
+			skip, _ := strconv.Atoi(m[1])
+			first, _ := strconv.Atoi(m[2])
+			if first > 0 {
+				return fmt.Sprintf("L%d–%d", skip+1, skip+first)
+			}
+		}
+		if m := psTotalCountRe.FindStringSubmatch(full); len(m) == 2 {
+			total, _ := strconv.Atoi(m[1])
+			if total > 0 {
+				return fmt.Sprintf("L1–%d", total)
+			}
+		}
+		return ""
+	}
+
+	// Check chained commands: if multiple top-level segments exist and any mutates state,
+	// avoid treating the entire chain as a read-only ExploreGroup step.
+	allSegmentsReadOnly := func() bool {
+		segs := splitTopLevelShellSegments(unwrapped)
+		if len(segs) <= 1 {
+			return true
+		}
+		for _, sg := range segs {
+			toks := tokenizeShellWords(firstShellSegment(sg))
+			if len(toks) == 0 {
+				continue
+			}
+			t0 := strings.TrimSuffix(strings.ToLower(path.Base(strings.ReplaceAll(toks[0], `\`, `/`))), ".exe")
+			switch t0 {
+			case "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type",
+				"rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr", "select-string", "sls",
+				"ls", "tree", "dir", "find", "fd", "get-childitem", "gci", "pwd", "wc", "stat",
+				"test-path", "where", "which", "get-command", "gcm":
+				continue
+			case "sed":
+				for _, a := range toks[1:] {
+					if a == "-i" || strings.HasPrefix(a, "-i") {
+						return false
+					}
+				}
+				continue
+			case "git":
+				sub := ""
+				if len(toks) > 1 {
+					sub = toks[1]
+				}
+				if !isReadOnlyGitSubcommand(sub) {
+					return false
+				}
+				continue
+			default:
+				return false
+			}
+		}
+		return true
+	}
+
+	switch tool {
+	case "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type":
+		pt.Category = toolCatRead
+		pt.Icon = lucide.FileText()
+		pt.IsExplore = allSegmentsReadOnly()
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Reading", "Read"
+		}
+		if tool == "get-content" || tool == "gc" || tool == "type" {
+			fp := psParam("path", "literalpath")
+			if fp == "" {
+				fp = psPositional()
+			}
+			pt.FileKey = fp
+			pt.ObjectSub = detectPSRange(unwrapped)
+		} else {
+			pos := positionals("nbcw")
+			if len(pos) > 0 {
+				pt.FileKey = pos[len(pos)-1]
+			}
+			for i := 0; i < len(args); i++ {
+				if args[i] == "-n" && i+1 < len(args) {
+					if n, err := strconv.Atoi(strings.TrimPrefix(args[i+1], "+")); err == nil && n > 0 {
+						if tool == "head" {
+							pt.ObjectSub = fmt.Sprintf("L1–%d", n)
+						} else if tool == "tail" {
+							pt.ObjectSub = fmt.Sprintf("末尾 %d 行", n)
+							if !zh {
+								pt.ObjectSub = fmt.Sprintf("last %d", n)
+							}
+						}
+					}
+				}
+			}
+		}
+		target := shortBasePath(pt.FileKey)
+		pt.Object = target
+		if target == "" {
+			if zh {
+				pt.Object = "文件"
+				if running {
+					pt.Label = "正在读取文件"
+				} else {
+					pt.Label = "读取文件"
+				}
+			} else {
+				pt.Object = "file"
+				if running {
+					pt.Label = "Reading file"
+				} else {
+					pt.Label = "Read file"
+				}
+			}
+		} else {
+			if running {
+				pt.Label = pt.VerbRunning + " " + target
+			} else {
+				pt.Label = pt.VerbDone + " " + target
+			}
+		}
+		return pt
+
+	case "sed":
+		// `sed -n '1,200p' path/to/file` is a read; `sed -i` is an edit
+		isInPlace := false
+		for _, a := range args {
+			if a == "-i" || strings.HasPrefix(a, "-i") {
+				isInPlace = true
+				break
+			}
+		}
+		pos := positionals("ef")
+		fileArg := ""
+		if len(pos) >= 2 {
+			fileArg = pos[len(pos)-1]
+			if m := sedRangeRe.FindStringSubmatch(strings.Trim(pos[0], `"'`)); len(m) == 3 {
+				pt.ObjectSub = fmt.Sprintf("L%s–%s", m[1], m[2])
+			}
+		} else if len(pos) == 1 && (strings.Contains(pos[0], "/") || strings.Contains(pos[0], ".")) {
+			fileArg = pos[0]
+		}
+		if !isInPlace && fileArg != "" {
+			pt.Category = toolCatRead
+			pt.Icon = lucide.FileText()
+			pt.IsExplore = allSegmentsReadOnly()
+			pt.FileKey = fileArg
+			target := shortBasePath(fileArg)
+			pt.Object = target
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Reading", "Read"
+			}
+			if running {
+				pt.Label = pt.VerbRunning + " " + target
+			} else {
+				pt.Label = pt.VerbDone + " " + target
+			}
+			return pt
+		}
+
+	case "rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr", "select-string", "sls":
+		isFilesMode := false
+		for _, a := range args {
+			if a == "--files" || a == "-l" || a == "--files-with-matches" {
+				isFilesMode = true
+				break
+			}
+		}
+		if isFilesMode && tool == "rg" {
+			pt.Category = toolCatList
+			pt.Icon = lucide.FolderTree()
+			pt.IsExplore = allSegmentsReadOnly()
+			pos := positionals("gtemABCGf")
+			scope := ""
+			if len(pos) > 0 {
+				scope = compactPathTail(pos[0])
+			}
+			if scope == "" {
+				scope = "."
+			}
+			pt.Object = scope
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在列目录", "列目录"
+				if running {
+					pt.Label = strings.TrimSpace("正在查找文件 " + scope)
+				} else {
+					pt.Label = strings.TrimSpace("查找文件 " + scope)
+				}
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Listing", "Listed"
+				if running {
+					pt.Label = strings.TrimSpace("Listing files " + scope)
+				} else {
+					pt.Label = strings.TrimSpace("Listed files " + scope)
+				}
+			}
+			return pt
+		}
+		pt.Category = toolCatSearch
+		pt.Icon = lucide.Search()
+		pt.IsExplore = allSegmentsReadOnly()
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在搜索", "搜索"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Searching", "Searched"
+		}
+		pattern, scope := "", ""
+		if tool == "select-string" || tool == "sls" {
+			pattern = cleanSearchPattern(psParam("pattern"))
+			scope = compactPathTail(psParam("path"))
+			if pattern == "" {
+				pattern = cleanSearchPattern(psPositional())
+			}
+		} else {
+			pos := positionals("gtemABCGf")
+			if len(pos) > 0 {
+				pattern = cleanSearchPattern(pos[0])
+			}
+			if len(pos) > 1 {
+				scope = compactPathTail(pos[len(pos)-1])
+			}
+		}
+		pt.Object = pattern
+		pt.ObjectSub = scope
+		if zh {
+			verb := pt.VerbDone
+			if running {
+				verb = pt.VerbRunning
+			}
+			switch {
+			case pattern != "" && scope != "":
+				pt.Label = fmt.Sprintf(`%s "%s" · %s`, verb, pattern, scope)
+			case pattern != "":
+				pt.Label = fmt.Sprintf(`%s "%s"`, verb, pattern)
+			default:
+				pt.Label = verb + "代码"
+			}
+		} else {
+			verb := pt.VerbDone
+			if running {
+				verb = pt.VerbRunning
+			}
+			switch {
+			case pattern != "" && scope != "":
+				pt.Label = fmt.Sprintf(`%s "%s" in %s`, verb, pattern, scope)
+			case pattern != "":
+				pt.Label = fmt.Sprintf(`%s "%s"`, verb, pattern)
+			default:
+				pt.Label = verb + " codebase"
+			}
+		}
+		pt.Label = withMultiSuffix(pt.Label)
+		attachMultiSub(&pt)
+		return pt
+
+	case "ls", "tree", "dir", "find", "fd", "get-childitem", "gci":
+		pt.Category = toolCatList
+		pt.Icon = lucide.FolderTree()
+		pt.IsExplore = allSegmentsReadOnly()
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在列目录", "列目录"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Listing", "Listed"
+		}
+		scope := ""
+		if tool == "get-childitem" || tool == "gci" {
+			scope = compactPathTail(psParam("path", "literalpath"))
+			if scope == "" {
+				scope = compactPathTail(psPositional())
+			}
+		} else {
+			pos := positionals("")
+			if len(pos) > 0 {
+				if tool == "find" || tool == "fd" {
+					scope = compactPathTail(pos[0])
+				} else {
+					scope = compactPathTail(pos[len(pos)-1])
+				}
+			}
+		}
+		if scope == "" {
+			scope = "."
+		}
+		pt.Object = scope
+		if zh {
+			if running {
+				pt.Label = strings.TrimSpace("正在列出目录 " + scope)
+			} else {
+				pt.Label = strings.TrimSpace("列出目录 " + scope)
+			}
+		} else {
+			if running {
+				pt.Label = "Listing " + scope
+			} else {
+				pt.Label = "Listed " + scope
+			}
+		}
+		return pt
+
+	case "git":
+		pt.Category = toolCatGit
+		pt.Icon = lucide.GitBranch()
+		subIdx := 0
+		for subIdx+1 < len(args) && (args[subIdx] == "-C" || args[subIdx] == "-c") {
+			subIdx += 2
+		}
+		sub := ""
+		if subIdx < len(args) {
+			sub = args[subIdx]
+		}
+		ro := isReadOnlyGitSubcommand(sub)
+		pt.IsExplore = ro && allSegmentsReadOnly()
+		pt.VerbRunning = "正在查 git"
+		pt.VerbDone = "git"
+		if !zh {
+			pt.VerbRunning = "Checking git"
+			pt.VerbDone = "git"
+		}
+		if !ro {
+			if zh {
+				pt.VerbRunning = "正在运行"
+				pt.VerbDone = "git"
+			} else {
+				pt.VerbRunning = "Running"
+				pt.VerbDone = "git"
+			}
+		}
+		restObj := ""
+		if subIdx < len(args) {
+			restObj = strings.Join(args[subIdx:], " ")
+		} else {
+			restObj = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(seg), tokens[0]))
+		}
+		if restObj == "" {
+			restObj = sub
+		}
+		pt.Object = cleanInlineCommandPreview(restObj, 48)
+		if zh {
+			switch sub {
+			case "status":
+				pt.Label = "检查 Git 状态"
+			case "diff":
+				pt.Label = "查看 Git 变更"
+			case "log":
+				pt.Label = "查看 Git 提交记录"
+			default:
+				verb := "运行"
+				if running {
+					verb = "正在运行"
+				}
+				pt.Label = verb + " " + cleanInlineCommandPreview(seg, 44)
+			}
+		} else {
+			verb := "Ran"
+			if running {
+				verb = "Running"
+			}
+			pt.Label = verb + " " + cleanInlineCommandPreview(seg, 46)
+		}
+		pt.Label = withMultiSuffix(pt.Label)
+		attachMultiSub(&pt)
+		return pt
+
+	case "go":
+		sub := ""
+		if len(args) > 0 {
+			sub = strings.ToLower(args[0])
+		}
+		rest := strings.TrimSpace(strings.Join(args[min(1, len(args)):], " "))
+		switch sub {
+		case "test":
+			pt.Category = toolCatTest
+			pt.Icon = lucide.FlaskConical()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+			}
+			pt.Object = cleanInlineCommandPreview("go test "+rest, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		case "build", "vet", "install":
+			pt.Category = toolCatBuild
+			pt.Icon = lucide.Hammer()
+			pt.IsVerify = true
+			if sub == "vet" {
+				if zh {
+					pt.VerbRunning, pt.VerbDone = "正在检查", "检查"
+				} else {
+					pt.VerbRunning, pt.VerbDone = "Checking", "Checked"
+				}
+			} else if zh {
+				pt.VerbRunning, pt.VerbDone = "正在编译", "编译"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Building", "Built"
+			}
+			pt.Object = cleanInlineCommandPreview("go "+sub+" "+rest, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
+
+	case "gofmt", "tsc", "eslint", "clippy", "golangci-lint", "cmake", "make":
+		pt.Category = toolCatBuild
+		pt.Icon = lucide.Hammer()
+		pt.IsVerify = true
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在检查", "检查"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Checking", "Checked"
+		}
+		if tool == "cmake" || tool == "make" {
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在编译", "编译"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Building", "Built"
+			}
+		}
+		pt.Object = cleanInlineCommandPreview(seg, 54)
+		pt.Label = pt.VerbDone + " " + pt.Object
+		if running {
+			pt.Label = pt.VerbRunning + " " + pt.Object
+		}
+		return pt
+
+	case "pytest", "vitest", "jest":
+		pt.Category = toolCatTest
+		pt.Icon = lucide.FlaskConical()
+		pt.IsVerify = true
+		if zh {
+			pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+		} else {
+			pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+		}
+		pt.Object = cleanInlineCommandPreview(seg, 54)
+		pt.Label = pt.VerbDone + " " + pt.Object
+		if running {
+			pt.Label = pt.VerbRunning + " " + pt.Object
+		}
+		return pt
+
+	case "cargo", "npm", "pnpm", "yarn", "dotnet", "mvn", "gradle":
+		joined := strings.ToLower(strings.Join(args, " "))
+		if strings.HasPrefix(joined, "test") || strings.Contains(joined, " run test") {
+			pt.Category = toolCatTest
+			pt.Icon = lucide.FlaskConical()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+			}
+			pt.Object = cleanInlineCommandPreview(seg, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
+		if strings.HasPrefix(joined, "build") || strings.HasPrefix(joined, "check") || strings.HasPrefix(joined, "clippy") || strings.Contains(joined, " run build") || strings.HasPrefix(joined, "compile") {
+			pt.Category = toolCatBuild
+			pt.Icon = lucide.Hammer()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在编译", "编译"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Building", "Built"
+			}
+			pt.Object = cleanInlineCommandPreview(seg, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
+
+	case "python", "python3", "py", "node", "bun", "deno", "ruby", "perl":
+		// Check `python -m pytest`
+		if strings.Contains(strings.ToLower(seg), "-m pytest") || strings.Contains(strings.ToLower(seg), "-m unittest") {
+			pt.Category = toolCatTest
+			pt.Icon = lucide.FlaskConical()
+			pt.IsVerify = true
+			if zh {
+				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Testing", "Ran tests"
+			}
+			pt.Object = cleanInlineCommandPreview(seg, 54)
+			pt.Label = pt.VerbDone + " " + pt.Object
+			if running {
+				pt.Label = pt.VerbRunning + " " + pt.Object
+			}
+			return pt
+		}
+		inline := false
+		for _, a := range args {
+			if a == "-e" || a == "-c" || a == "-" || strings.HasPrefix(a, "<<") {
+				inline = true
+				break
+			}
+		}
+		if inline || strings.Contains(unwrapped, "\n") {
+			pt.Category = toolCatScript
+			pt.Icon = lucide.WandSparkles()
+			chipName := tool
+			if chipName == "python3" || chipName == "py" {
+				chipName = "python"
+			}
+			pt.Chip = chipName
+			touched := extractScriptTouchedFiles(unwrapped)
+			pt.EditFiles = touched
+			isWriteScript := pyFileWriteRe.MatchString(unwrapped)
+			if isWriteScript && len(touched) > 0 {
+				if zh {
+					pt.VerbRunning, pt.VerbDone = "正在脚本修改", "脚本修改"
+					if len(touched) == 1 {
+						pt.Object = shortBasePath(touched[0].Path)
+					} else {
+						pt.Object = fmt.Sprintf("%d 个文件", len(touched))
+					}
+				} else {
+					pt.VerbRunning, pt.VerbDone = "Script editing", "Script edited"
+					if len(touched) == 1 {
+						pt.Object = shortBasePath(touched[0].Path)
+					} else {
+						pt.Object = fmt.Sprintf("%d files", len(touched))
+					}
+				}
+			} else if zh {
+				pt.VerbRunning, pt.VerbDone = "正在运行脚本", "运行脚本"
+				if len(touched) == 1 {
+					pt.Object = shortBasePath(touched[0].Path)
+				} else if len(touched) > 1 {
+					pt.Object = fmt.Sprintf("%d 个文件", len(touched))
+				}
+			} else {
+				pt.VerbRunning, pt.VerbDone = "Running script", "Ran script"
+				if len(touched) == 1 {
+					pt.Object = shortBasePath(touched[0].Path)
+				} else if len(touched) > 1 {
+					pt.Object = fmt.Sprintf("%d files", len(touched))
+				}
+			}
+			if zh {
+				if running {
+					pt.Label = "正在运行 " + tool + " 脚本"
+				} else {
+					pt.Label = "运行 " + tool + " 脚本"
+				}
+			} else if running {
+				pt.Label = "Running " + tool + " script"
+			} else {
+				pt.Label = "Ran " + tool + " script"
+			}
+			return pt
+		}
+	}
+
+	// Default shell command
+	compact := cleanInlineCommandPreview(seg, 52)
+	pt.Object = compact
+	if zh {
+		if running {
+			pt.Label = "正在运行 " + compact
+		} else {
+			pt.Label = "运行 " + compact
+		}
+	} else if running {
+		pt.Label = "Running " + compact
+	} else {
+		pt.Label = "Ran " + compact
+	}
+	pt.Label = withMultiSuffix(pt.Label)
+	attachMultiSub(&pt)
+	return pt
+}
+
+func (s *desktop) runStateFor(runID string) domain.State {
+	if runID == "" {
+		return ""
+	}
+	if r, ok := s.run(runID); ok {
+		return r.State
+	}
+	return ""
+}
+
+func (s *desktop) enrichToolResult(e domain.Entry, pt *parsedTool, isErr bool, exitCode *int) {
+	zh := s.isZH()
+	rawOut := platform.RepairMojibake(e.Text)
+
+	if isErr {
+		if benign, reason := classifyBenignNonZero(pt.Category, pt.RawCommand, rawOut, exitCode, zh); benign {
+			pt.IsBenign = true
+			pt.IsRealError = false
+			pt.ResultText = reason
+		} else {
+			pt.IsRealError = true
+		}
+	}
+
+	if pt.Category == toolCatTest {
+		pt.TestInfo = parseTestOutputSummary(rawOut)
+		if !pt.IsRunning && !pt.IsInterrupted {
+			if pt.IsRealError {
+				if len(pt.TestInfo.Failed) > 0 {
+					if zh {
+						if pt.TestInfo.Pass > 0 {
+							pt.ResultText = fmt.Sprintf("%d 通过 · %d 失败", pt.TestInfo.Pass, len(pt.TestInfo.Failed))
+						} else {
+							pt.ResultText = fmt.Sprintf("%d 失败", len(pt.TestInfo.Failed))
+						}
+					} else {
+						pt.ResultText = fmt.Sprintf("%d failed", len(pt.TestInfo.Failed))
+					}
+				} else if pt.TestInfo.Fail > 0 {
+					if zh {
+						pt.ResultText = fmt.Sprintf("%d 失败", pt.TestInfo.Fail)
+					} else {
+						pt.ResultText = fmt.Sprintf("%d failed", pt.TestInfo.Fail)
+					}
+				}
+			} else if pt.TestInfo.Pass > 0 {
+				if zh {
+					pt.ResultText = fmt.Sprintf("%d 通过", pt.TestInfo.Pass)
+				} else {
+					pt.ResultText = fmt.Sprintf("%d passed", pt.TestInfo.Pass)
+				}
+			} else if zh {
+				pt.ResultText = "通过"
+			} else {
+				pt.ResultText = "passed"
+			}
+		}
+	} else if pt.Category == toolCatBuild && !pt.IsRunning && !pt.IsRealError && !pt.IsInterrupted {
+		if zh {
+			pt.ResultText = "通过"
+		} else {
+			pt.ResultText = "ok"
+		}
+	}
+
+	// Lightweight right-side factual summary for settled read/search/list/git steps
+	if !pt.IsRunning && !pt.IsRealError && !pt.IsBenign && !pt.IsInterrupted && pt.ResultText == "" {
+		totalLines := e.OutputLines
+		if totalLines == 0 && strings.TrimSpace(rawOut) != "" {
+			totalLines = countTextLines(rawOut)
+		}
+		switch pt.Category {
+		case toolCatRead:
+			if totalLines > 0 {
+				if zh {
+					pt.ResultText = fmt.Sprintf("%d 行", totalLines)
+				} else {
+					pt.ResultText = fmt.Sprintf("%d lines", totalLines)
+				}
+			}
+		case toolCatSearch:
+			if totalLines == 0 {
+				if zh {
+					pt.ResultText = "无匹配"
+				} else {
+					pt.ResultText = "0 hits"
+				}
+			} else if zh {
+				pt.ResultText = fmt.Sprintf("%d 处命中", totalLines)
+			} else {
+				pt.ResultText = fmt.Sprintf("%d hits", totalLines)
+			}
+		case toolCatList:
+			if totalLines > 0 {
+				if zh {
+					pt.ResultText = fmt.Sprintf("%d 项", totalLines)
+				} else {
+					pt.ResultText = fmt.Sprintf("%d items", totalLines)
+				}
+			}
+		case toolCatGit:
+			if totalLines == 0 && strings.Contains(strings.ToLower(pt.Object), "status") {
+				if zh {
+					pt.ResultText = "工作区干净"
+				} else {
+					pt.ResultText = "clean"
+				}
+			}
+		}
+	}
+
+	if pt.IsRealError {
+		pt.ErrorTitle, pt.ErrorKeyLines = extractErrorDetails(*pt, rawOut, zh)
+	}
+}
+
+func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
+	title := strings.TrimSpace(e.Title)
+	lowerStatus := strings.ToLower(strings.TrimSpace(e.Status))
+	rawInFlight := lowerStatus == "inprogress" || lowerStatus == "running"
+	runState := s.runStateFor(e.RunID)
+	runLive := runState == domain.Dispatching || runState == domain.Running || runState == domain.Cancelling
+	running := runLive && rawInFlight
+	interrupted := lowerStatus == "interrupted" || (!runLive && rawInFlight && runState != domain.Completed)
+	exitCode := e.ExitCode
+	if exitCode == nil {
+		exitCode = parseExitCode(lowerStatus)
+	}
+	isErr := strings.HasPrefix(lowerStatus, "failed") || strings.HasPrefix(lowerStatus, "declined") || strings.HasPrefix(lowerStatus, "error")
+	zh := s.isZH()
+
+	// 0. Subagent / multi-agent delegation calls (Codex collab, Claude Agent/Task, AGY invoke_subagent/swarm, MCP delegate_task)
+	if isSubagentToolEntry(e) {
+		info := s.parseSubagentEntry(e)
+		ic := lucide.Bot()
+		switch info.Action {
+		case subActionWait:
+			ic = lucide.Clock()
+		case subActionMessage:
+			ic = lucide.MessageSquare()
+		case subActionManage:
+			ic = lucide.GitFork()
+		}
+		verbRun, verbDone := "正在委派", "委派"
+		if !zh {
+			verbRun, verbDone = "Delegating", "Delegated"
+		}
+		return parsedTool{
+			Category:      toolCatSubagent,
+			Icon:          ic,
+			Label:         info.Role,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        info.Role,
+			IsRunning:     info.IsRunning,
+			IsInterrupted: info.IsInterrupted,
+			IsRealError:   info.IsError,
+			Duration:      entryDuration(e, time.Now(), info.IsRunning),
+		}
+	}
+
+	// 1. Codex Shell commands (`Shell · ...`)
+	if rawCmd, ok := strings.CutPrefix(title, "Shell · "); ok {
+		pt := s.classifyShellCommand(rawCmd, running, exitCode)
+		pt.IsInterrupted = interrupted
+		pt.Duration = entryDuration(e, time.Now(), running)
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+
+	// 2. File changes (`File changes` / `Edit` / `Write` / `edit_file`)
+	lowerTitle := strings.ToLower(title)
+	if title == "File changes" || lowerTitle == "edit" || lowerTitle == "write" || lowerTitle == "multiedit" ||
+		lowerTitle == "edit_file" || lowerTitle == "write_file" || lowerTitle == "write_to_file" ||
+		lowerTitle == "replace_file_content" || lowerTitle == "multi_replace_file_content" {
+		stats := s.cachedEditStatsFor(e, title == "File changes")
+		files := stats.files
+		verbRun, verbDone := "正在编辑", "编辑"
+		if !zh {
+			verbRun, verbDone = "Editing", "Edited"
+		}
+		pt := parsedTool{
+			Category:      toolCatEdit,
+			Icon:          lucide.FilePenLine(),
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			EditFiles:     files,
+			Added:         stats.added,
+			Removed:       stats.removed,
+			IsDiff:        stats.isDiff,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		switch len(files) {
+		case 0:
+			if zh {
+				pt.Object = "文件"
+				if running {
+					pt.Label = "正在编辑文件"
+				} else {
+					pt.Label = "编辑文件"
+				}
+			} else {
+				pt.Object = "file"
+				if running {
+					pt.Label = "Editing file"
+				} else {
+					pt.Label = "Edited file"
+				}
+			}
+		case 1:
+			pt.FileKey = files[0].Path
+			name := shortBasePath(files[0].Path)
+			pt.Object = name
+			if zh {
+				if running {
+					pt.Label = "正在编辑 " + name
+				} else {
+					pt.Label = "编辑 " + name
+				}
+			} else if running {
+				pt.Label = "Editing " + name
+			} else {
+				pt.Label = "Edited " + name
+			}
+		default:
+			pt.FileKey = files[0].Path
+			if zh {
+				pt.Object = fmt.Sprintf("%d 个文件", len(files))
+				if running {
+					pt.Label = fmt.Sprintf("正在编辑 %s 等 %d 个文件", shortBasePath(files[0].Path), len(files))
+				} else {
+					pt.Label = fmt.Sprintf("编辑 %s 等 %d 个文件", shortBasePath(files[0].Path), len(files))
+				}
+			} else {
+				pt.Object = fmt.Sprintf("%d files", len(files))
+				if running {
+					pt.Label = fmt.Sprintf("Editing %d files", len(files))
+				} else {
+					pt.Label = fmt.Sprintf("Edited %d files", len(files))
+				}
+			}
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+
+	// 3. Claude / AGY Read, Grep, Glob, Bash
+	switch lowerTitle {
+	case "read", "read_file", "view_file":
+		fp := extractJSONField(e.Text, "file_path", "filePath", "path", "absolutePath", "targetFile", "uri")
+		name := shortBasePath(fp)
+		verbRun, verbDone := "正在读取", "读取"
+		if !zh {
+			verbRun, verbDone = "Reading", "Read"
+		}
+		lbl := s.tr("Read file")
+		if name == "" && running {
+			if zh {
+				lbl = "正在读取文件"
+			} else {
+				lbl = "Reading file"
+			}
+		} else if name != "" {
+			if running {
+				lbl = verbRun + " " + name
+			} else {
+				lbl = verbDone + " " + name
+			}
+		}
+		pt := parsedTool{
+			Category:      toolCatRead,
+			Icon:          lucide.FileText(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        name,
+			ObjectSub:     extractLineRangeFromJSON(e.Text),
+			FileKey:       fp,
+			IsExplore:     true,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		if pt.Object == "" {
+			if zh {
+				pt.Object = "文件"
+			} else {
+				pt.Object = "file"
+			}
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+
+	case "grep", "grep_search", "search":
+		pat := truncateInline(extractJSONField(e.Text, "pattern", "query"), 30)
+		scope := compactPathTail(extractJSONField(e.Text, "path", "directory", "searchPath", "search_path"))
+		verbRun, verbDone := "正在搜索", "搜索"
+		if !zh {
+			verbRun, verbDone = "Searching", "Searched"
+		}
+		lbl := s.tr("Searched codebase")
+		if zh {
+			verb := verbDone
+			if running {
+				verb = verbRun
+			}
+			switch {
+			case pat != "" && scope != "":
+				lbl = fmt.Sprintf("%s %q · %s", verb, pat, scope)
+			case pat != "":
+				lbl = fmt.Sprintf("%s %q", verb, pat)
+			default:
+				lbl = verb + "代码"
+			}
+		} else {
+			verb := verbDone
+			if running {
+				verb = verbRun
+			}
+			if pat != "" {
+				lbl = fmt.Sprintf("%s %q", verb, pat)
+			}
+		}
+		pt := parsedTool{
+			Category:      toolCatSearch,
+			Icon:          lucide.Search(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        pat,
+			ObjectSub:     scope,
+			IsExplore:     true,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+
+	case "glob", "find_by_name", "list_dir":
+		pat := truncateInline(extractJSONField(e.Text, "pattern", "path", "directory", "searchDirectory", "directoryPath"), 34)
+		verbRun, verbDone := "正在列目录", "列目录"
+		if !zh {
+			verbRun, verbDone = "Listing", "Listed"
+		}
+		lbl := s.tr("Found files")
+		if zh {
+			verb := "查找文件"
+			if running {
+				verb = "正在查找文件"
+			}
+			lbl = strings.TrimSpace(verb + " " + pat)
+		} else if pat != "" {
+			lbl = "Found " + pat
+		}
+		pt := parsedTool{
+			Category:      toolCatList,
+			Icon:          lucide.FolderTree(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        pat,
+			IsExplore:     true,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		if pt.Object == "" {
+			pt.Object = "."
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+
+	case "bash", "run_command", "shell":
+		if cmd := extractJSONField(e.Text, "command", "cmd", "commandLine", "command_line"); cmd != "" {
+			pt := s.classifyShellCommand(cmd, running, exitCode)
+			pt.IsInterrupted = interrupted
+			pt.Duration = entryDuration(e, time.Now(), running)
+			s.enrichToolResult(e, &pt, isErr, exitCode)
+			return pt
+		}
+	}
+
+	// 4. Web search / WebFetch / Image view & generation / Sleep / MCP
+	if imgPath, ok := strings.CutPrefix(title, "Image · "); ok {
+		name := shortBasePath(strings.TrimSpace(imgPath))
+		verbRun, verbDone := "正在查看图片", "查看图片"
+		if !zh {
+			verbRun, verbDone = "Viewing image", "Viewed image"
+		}
+		lbl := s.tr("Viewed image")
+		if name != "" {
+			if zh {
+				lbl = "查看图片 " + name
+			} else {
+				lbl = "Viewed " + name
+			}
+		}
+		pt := parsedTool{
+			Category:      toolCatImage,
+			Icon:          lucide.Image(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        name,
+			FileKey:       strings.TrimSpace(imgPath),
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+	if lowerTitle == "image generation" || lowerTitle == "image_generation" || lowerTitle == "generate_image" {
+		verbRun, verbDone := "正在生成图片", "生成图片"
+		if !zh {
+			verbRun, verbDone = "Generating image", "Generated image"
+		}
+		lbl := s.tr("Generated image")
+		if running {
+			lbl = s.tr("Generating image…")
+		}
+		pt := parsedTool{
+			Category:      toolCatImage,
+			Icon:          lucide.Image(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+	if lowerTitle == "sleep" {
+		dur := strings.TrimSpace(e.Text)
+		verbRun, verbDone := "正在等待", "等待"
+		if !zh {
+			verbRun, verbDone = "Waiting", "Waited"
+		}
+		lbl := s.tr("Waited")
+		if running {
+			lbl = s.tr("Waiting")
+		}
+		if dur != "" {
+			lbl += " " + dur
+		}
+		return parsedTool{
+			Category:      toolCatTool,
+			Icon:          lucide.Clock(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        dur,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			IsRealError:   isErr,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+	}
+	if q, ok := strings.CutPrefix(title, "Web search"); ok {
+		q = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(q), "·"))
+		verbRun, verbDone := "正在搜索网页", "搜索网页"
+		if !zh {
+			verbRun, verbDone = "Searching web", "Web search"
+		}
+		lbl := s.tr("Web search")
+		if q != "" {
+			lbl += " · " + truncateInline(q, 38)
+		}
+		pt := parsedTool{
+			Category:      toolCatWeb,
+			Icon:          lucide.Globe(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        truncateInline(q, 42),
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+	if lowerTitle == "webfetch" || lowerTitle == "web_fetch" || lowerTitle == "search_web" || lowerTitle == "websearch" || lowerTitle == "web_search" {
+		u := truncateInline(extractJSONField(e.Text, "url", "uri", "query"), 44)
+		verbRun, verbDone := "正在抓取", "抓取"
+		if lowerTitle == "search_web" || lowerTitle == "websearch" || lowerTitle == "web_search" {
+			verbRun, verbDone = "正在搜索网页", "搜索网页"
+		}
+		if !zh {
+			verbRun, verbDone = "Fetching", "Fetched"
+			if lowerTitle == "search_web" {
+				verbRun, verbDone = "Searching web", "Web search"
+			}
+		}
+		lbl := s.tr("Fetched page")
+		if u != "" {
+			lbl = lbl + " · " + u
+		}
+		pt := parsedTool{
+			Category:      toolCatWeb,
+			Icon:          lucide.Globe(),
+			Label:         lbl,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        u,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+
+	if mcpObj, isMCP := formatMCPObjectTitle(title); isMCP {
+		verbRun, verbDone := "正在调用", "调用"
+		if !zh {
+			verbRun, verbDone = "Calling", "Called"
+		}
+		pt := parsedTool{
+			Category:      toolCatMCP,
+			Icon:          lucide.Plug(),
+			Label:         mcpObj,
+			VerbRunning:   verbRun,
+			VerbDone:      verbDone,
+			Object:        mcpObj,
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
+
+	if title == "" {
+		title = s.tr("Tool output")
+	}
+	verbRun, verbDone := "正在执行", "执行"
+	if !zh {
+		verbRun, verbDone = "Running", "Ran"
+	}
+	pt := parsedTool{
+		Category:      toolCatTool,
+		Icon:          lucide.Plug(),
+		Label:         s.tr(title),
+		VerbRunning:   verbRun,
+		VerbDone:      verbDone,
+		Object:        s.tr(title),
+		IsRunning:     running,
+		IsInterrupted: interrupted,
+		ExitCode:      exitCode,
+		Duration:      entryDuration(e, time.Now(), running),
+	}
+	s.enrichToolResult(e, &pt, isErr, exitCode)
+	return pt
+}
+
+func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *ui.SVG, totalAdded int, totalRemoved int, interruptedCount int) {
+	if len(parsed) == 0 {
+		return s.tr("Tool activity"), lucide.Plug(), 0, 0, 0
+	}
+	icon = parsed[0].Icon
+	counts := map[toolCategory]int{}
+	distinctFiles := map[toolCategory]map[string]struct{}{}
+	for _, pt := range parsed {
+		if pt.IsInterrupted {
+			interruptedCount++
+		}
+		if pt.Category == toolCatEdit {
+			totalAdded += pt.Added
+			totalRemoved += pt.Removed
+			if len(pt.EditFiles) > 0 {
+				if distinctFiles[toolCatEdit] == nil {
+					distinctFiles[toolCatEdit] = make(map[string]struct{}, len(pt.EditFiles))
+				}
+				for _, f := range pt.EditFiles {
+					if key := normalizeEditFileKey(f.Path); key != "" {
+						distinctFiles[toolCatEdit][key] = struct{}{}
+					}
+				}
+				continue
+			}
+		}
+		if (pt.Category == toolCatRead || pt.Category == toolCatEdit) && pt.FileKey != "" {
+			if distinctFiles[pt.Category] == nil {
+				distinctFiles[pt.Category] = make(map[string]struct{}, 4)
+			}
+			distinctFiles[pt.Category][normalizeEditFileKey(pt.FileKey)] = struct{}{}
+			continue
+		}
+		cat := pt.Category
+		switch cat {
+		case toolCatList:
+			cat = toolCatSearch
+		case toolCatGit, toolCatScript, toolCatBuild, toolCatTest:
+			cat = toolCatCommand
+		}
+		counts[cat]++
+	}
+	for cat, set := range distinctFiles {
+		counts[cat] += len(set)
+	}
+
+	zh := s.isZH()
+	order := []toolCategory{toolCatSubagent, toolCatRead, toolCatSearch, toolCatEdit, toolCatCommand, toolCatWeb, toolCatMCP, toolCatImage, toolCatTool}
+	var parts []string
+	for _, cat := range order {
+		n := counts[cat]
+		if n <= 0 {
+			continue
+		}
+		if zh {
+			switch cat {
+			case toolCatSubagent:
+				parts = append(parts, fmt.Sprintf("调度了 %d 个子智能体", n))
+			case toolCatRead:
+				parts = append(parts, fmt.Sprintf("读取了 %d 个文件", n))
+			case toolCatSearch:
+				parts = append(parts, fmt.Sprintf("搜索了 %d 次", n))
+			case toolCatEdit:
+				parts = append(parts, fmt.Sprintf("编辑了 %d 个文件", n))
+			case toolCatCommand:
+				parts = append(parts, fmt.Sprintf("运行了 %d 条命令", n))
+			case toolCatWeb:
+				parts = append(parts, fmt.Sprintf("联网检索 %d 次", n))
+			default:
+				parts = append(parts, fmt.Sprintf("调用了 %d 次工具", n))
+			}
+		} else {
+			plural := func(n int, sg, pl string) string {
+				if n == 1 {
+					return fmt.Sprintf("%d %s", n, sg)
+				}
+				return fmt.Sprintf("%d %s", n, pl)
+			}
+			switch cat {
+			case toolCatSubagent:
+				parts = append(parts, "Ran "+plural(n, "subagent", "subagents"))
+			case toolCatRead:
+				parts = append(parts, "Read "+plural(n, "file", "files"))
+			case toolCatSearch:
+				parts = append(parts, "Searched "+plural(n, "time", "times"))
+			case toolCatEdit:
+				parts = append(parts, "Edited "+plural(n, "file", "files"))
+			case toolCatCommand:
+				parts = append(parts, "Ran "+plural(n, "command", "commands"))
+			case toolCatWeb:
+				parts = append(parts, "Web searched "+plural(n, "time", "times"))
+			default:
+				parts = append(parts, "Used "+plural(n, "tool", "tools"))
+			}
+		}
+	}
+	sep := ", "
+	if zh {
+		sep = "、"
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%s · %d", s.tr("Tool activity"), len(parsed)), icon, totalAdded, totalRemoved, interruptedCount
+	}
+	return strings.Join(parts, sep), icon, totalAdded, totalRemoved, interruptedCount
+}

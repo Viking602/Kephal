@@ -127,8 +127,8 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	tt.Frame()
 	tt.Advance(420 * time.Millisecond)
 
-	// 1. Verify Topbar brand fuel capsule + Sidebar running rail + Floating Execution Track + Telemetry footer
-	for _, want := range []string{"48%", "72%", "2%", "运行中", "轨道进度 3/6", "运行零空闲 GPU 帧与交互回归测试", "第 2 轮", "tok"} {
+	// 1. Verify Topbar brand fuel capsule + Sidebar running rail + Top-center compact x/x pull-down tab + Telemetry footer
+	for _, want := range []string{"48%", "72%", "2%", "运行中", "3/6", "第 2 轮", "tok"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing expected Akivili HUD element %q, texts=%v", want, tt.Texts())
 		}
@@ -139,12 +139,12 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 		saveSnapshot(t, dir, "akivili-hud-hero-light", tt)
 	}
 
-	// 2. Click Execution Track dock -> smoothly animates open; Esc collapses
+	// 2. Click top-center x/x pull-down tab -> smoothly drops down full task names; Esc collapses
 	if err := tt.Click("执行轨道 3/6"); err != nil {
 		t.Fatalf("click execution track dock: %v", err)
 	}
 	tt.Advance(260 * time.Millisecond)
-	if !v.planCapsuleOpen || !tt.HasText("梳理主题与星轨配色体系") || !tt.HasText("Esc") {
+	if !v.planCapsuleOpen || !tt.HasText("梳理主题与星轨配色体系") || !tt.HasText("运行零空闲 GPU 帧与交互回归测试") || !tt.HasText("Esc") {
 		t.Fatalf("expected expanded execution track rail, open=%v texts=%v", v.planCapsuleOpen, tt.Texts())
 	}
 	if dir != "" {
@@ -1190,13 +1190,12 @@ func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
 	tt.Frame()
 	tt.Advance(240 * time.Millisecond)
 
-	// 1. Collapsed state: both timeline plan card and floating Liquid Glass plan dock show explicit "展开" affordance.
+	// 1. Collapsed state: inline timeline plan card shows summary & "展开", while top-center pull-down tab shows compact "1/5".
 	for _, want := range []string{
 		"模式切换 · auto",
 		"执行计划",
-		"轨道进度 1/5",
+		"1/5",
 		"1 失败",
-		"触发云上资源同步定时任务并核验执行结果 (+1 并行)",
 		"展开",
 	} {
 		if !tt.HasText(want) {

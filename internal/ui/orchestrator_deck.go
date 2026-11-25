@@ -229,7 +229,7 @@ func (s *desktop) orchestratorStudioDeck(
 							FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 						if len(candidates) > 1 {
 							ui.Text(c, fmt.Sprintf("%d/%d", idx+1, len(candidates))).
-								Font(defaultAppFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
+								Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
 								SingleLine().Shrink(0)
 						}
 					}).OnClick(func() {

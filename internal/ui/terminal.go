@@ -96,6 +96,7 @@ func (s *desktop) openTerminal(id string) {
 	pv.terminalBusy = true
 	pv.terminalIssue = ""
 	preset := s.prefs.Theme
+	codeFont := s.codeFontFamily()
 	go func() {
 		params := app.TerminalParams{ThreadID: id, Attachment: domain.ID()}
 		err := s.client.Call(s.ctx, "terminal.attach", "", params, nil)
@@ -107,7 +108,7 @@ func (s *desktop) openTerminal(id string) {
 			lt, dt := terminalThemes(preset, ui.Preferences{})
 			term, err = terminal.New(terminal.Options{
 				Conn: conn, ResizeByConn: true, Scrollback: 1 << 20, NoClipboardWrite: true, ImageLimit: 1,
-				Font:  terminal.Font{Family: defaultAppFont},
+				Font:  terminal.Font{Family: codeFont},
 				Theme: lt, DarkTheme: dt,
 			})
 			if err != nil {
@@ -123,7 +124,7 @@ func (s *desktop) openTerminal(id string) {
 				pv.terminalIssue = err.Error()
 				return
 			}
-			pv.terminal, pv.attachment, pv.terminalThemeKey = term, params.Attachment, preset
+			pv.terminal, pv.attachment, pv.terminalThemeKey, pv.terminalFontKey = term, params.Attachment, preset, codeFont
 		})
 	}()
 }
@@ -133,7 +134,7 @@ func (s *desktop) stopTerminal(id string, pv *panelView) {
 	s.call("terminal.stop", app.TerminalParams{ThreadID: id, Attachment: attachment}, nil, func(err error) {
 		if err == nil && pv.attachment == attachment && pv.terminal != nil {
 			_ = pv.terminal.Close()
-			pv.terminal, pv.attachment, pv.terminalIssue, pv.terminalThemeKey = nil, "", "", ""
+			pv.terminal, pv.attachment, pv.terminalIssue, pv.terminalThemeKey, pv.terminalFontKey = nil, "", "", "", ""
 		}
 	})
 }
@@ -188,7 +189,7 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 				}
 				pill.Children(func() {
 					ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.Accent)
-					ui.Text(c, branch).Font(defaultAppFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
+					ui.Text(c, branch).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
 				})
 			}
 			if p.Nebula && s.prefs.BottomTab == 1 && !compact {
@@ -265,6 +266,10 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 				lt, dt := terminalThemes(s.prefs.Theme, c.Preferences())
 				pv.terminal.SetTheme(lt, dt)
 				pv.terminalThemeKey = s.prefs.Theme
+			}
+			if pv.terminalFontKey != p.CodeFont {
+				pv.terminal.SetFont(terminal.Font{Family: p.CodeFont})
+				pv.terminalFontKey = p.CodeFont
 			}
 			view := terminal.View(c.Key("terminal-view"), pv.terminal).FillWidth()
 			if compact {

@@ -659,16 +659,16 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 					if origW > 0 && origH > 0 {
 						ui.Text(c, "·").FontSize(11).TextColor(pillMuted).Shrink(0)
 						ui.Text(c, fmt.Sprintf("%d × %d", int(math.Round(float64(origW))), int(math.Round(float64(origH))))).
-							Font(defaultAppFont).FontFeatures("tnum").FontSize(11.5).TextColor(pillMuted).SingleLine().Shrink(0)
+							Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(pillMuted).SingleLine().Shrink(0)
 					}
 					if sz := formatByteSize(item.SizeBytes); sz != "" {
 						ui.Text(c, "·").FontSize(11).TextColor(pillMuted).Shrink(0)
-						ui.Text(c, sz).Font(defaultAppFont).FontFeatures("tnum").FontSize(11.5).TextColor(pillMuted).SingleLine().Shrink(0)
+						ui.Text(c, sz).Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(pillMuted).SingleLine().Shrink(0)
 					}
 					if len(v.items) > 1 {
 						ui.Text(c, "·").FontSize(11).TextColor(pillMuted).Shrink(0)
 						ui.Text(c, fmt.Sprintf("%d / %d", v.index+1, len(v.items))).
-							Font(defaultAppFont).FontFeatures("tnum").FontSize(11.5).FontWeight(600).TextColor(pillFg).SingleLine().Shrink(0)
+							Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).FontWeight(600).TextColor(pillFg).SingleLine().Shrink(0)
 					}
 				})
 
@@ -744,7 +744,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 							pctBtn.Background(pillHover)
 						}
 						pctBtn.Children(func() {
-							ui.Text(c, fmt.Sprintf("%d%%", actualPct)).Font(defaultAppFont).FontFeatures("tnum").
+							ui.Text(c, fmt.Sprintf("%d%%", actualPct)).Font(p.CodeFont).FontFeatures("tnum").
 								FontSize(12).FontWeight(580).TextColor(pillFg).SingleLine()
 						})
 						overlay.Tooltip(c, pctBtn, s.tr("Fit to screen")+" (0)", overlay.TooltipProps{})

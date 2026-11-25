@@ -120,6 +120,7 @@ type Thread struct {
 	PendingHandoffFrom                               string                 `json:"PendingHandoffFrom,omitempty"`
 	ContextWindow                                    int64                  `json:"ContextWindow,omitempty"`
 	ContextWindowSeq                                 int64                  `json:"ContextWindowSeq,omitempty"` // Ignore window reports recorded before this configuration change.
+	WorkspaceMode                                    WorkspaceMode          `json:"WorkspaceMode,omitempty"`
 }
 
 // ModelEffortKey returns the canonical per-session effort memory key ("<runtime>/<model>").

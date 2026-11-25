@@ -1,0 +1,676 @@
+package ui
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+)
+
+type messageLaunch struct {
+	runID      string
+	acceptedAt time.Time
+	startedAt  time.Time
+	lift       float32
+}
+
+const messageFadeDuration = 120 * time.Millisecond
+const messageLaunchDuration = 270 * time.Millisecond
+
+var messageLaunchEase = ui.CubicBezier(0.22, 1.42, 0.36, 1)
+
+func (v *sessionView) markMessageSent(runID string) {
+	v.sentMessage = messageLaunch{runID: runID, acceptedAt: time.Now()}
+	if len(v.history) == 0 {
+		v.historySeeded = true
+	}
+}
+
+func (v *sessionView) sentMessageIsLatest(queued []domain.Run) bool {
+	runID := v.sentMessage.runID
+	if runID == "" {
+		return false
+	}
+	if len(queued) > 0 {
+		return queued[len(queued)-1].ID == runID
+	}
+	for _, entry := range slices.Backward(v.history) {
+		switch entry.Kind {
+		case "usage", "diagnostic":
+			continue
+		case "assistant":
+			if strings.TrimSpace(entry.Text) == "" {
+				continue
+			}
+			return false
+		case "result":
+			if entry.Status == string(domain.Completed) && strings.TrimSpace(entry.Text) == "" {
+				continue
+			}
+			return false
+		case "input":
+			return entry.RunID == runID
+		default:
+			if isHookEntry(entry) && !isHookFailed(entry) {
+				continue
+			}
+			// Once the agent has emitted visible work/reasoning/reply entries after the
+			// sent prompt, the user's bubble is no longer the latest item at the bottom
+			// and must not keep the extra +96px launch lift below the finished reply.
+			return false
+		}
+	}
+	return false
+}
+
+func (v *sessionView) animateSentMessage(c *ui.Context, bubble ui.Element, runID string) {
+	launch := &v.sentMessage
+	if runID != launch.runID || launch.acceptedAt.IsZero() {
+		return
+	}
+	if launch.startedAt.IsZero() {
+		// A send can arrive while its session or queue is hidden.
+		if time.Since(launch.acceptedAt) > time.Second {
+			launch.acceptedAt = time.Time{}
+			return
+		}
+		launch.startedAt = c.Now()
+	}
+	elapsed := c.Now().Sub(launch.startedAt)
+	duration := messageLaunchDuration
+	reduce := c.Preferences().ReduceMotion
+	if reduce {
+		duration = messageFadeDuration
+	}
+	if elapsed >= duration {
+		launch.acceptedAt = time.Time{}
+		launch.startedAt = time.Time{}
+		return
+	}
+
+	fade := min(1, float32(elapsed)/float32(messageFadeDuration))
+	bubble.Opacity(0.24 + 0.76*ui.EaseOut(fade))
+	if !reduce {
+		travel := messageLaunchEase(float32(elapsed) / float32(duration))
+		scale := 0.96 + 0.04*travel
+		bubble.Translate(0, (48+launch.lift)*(1-travel)).Scale(scale, scale)
+	}
+	c.After(min(16*time.Millisecond, duration-elapsed))
+}
+
+func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state domain.State, v *sessionView, scrolling bool) {
+	fallbackModel := s.runtimeSettings.ConfigFor(t.Runtime).Model
+	if t.TaskID != "" {
+		// Task & Reviewer sessions do not accept manual chat prompts,
+		// but surface a compact read-only footer bar with either the read-only
+		// locked model picker (R-34) or a static Reviewer model pill (R-35).
+		ui.Column(c).Padding(4, 22, 16, 22).Shrink(0).PassThrough().Children(func() {
+			chatLanePassThrough(c, func() {
+				barBg := p.PanelOpaque
+				barBd := p.Border
+				ui.Row(c.Key("task-readonly-bar-"+t.ID)).FillWidth().Height(42).Padding(0, 12).Gap(8).
+					Radius(12).AlignItems(ui.Center).Background(barBg).Border(1, barBd).Children(func() {
+					if t.Role == "reviewer" {
+						ui.Text(c, s.tr("Reviewer")+" · "+s.tr("Read-only")).FontSize(11.5).FontWeight(560).
+							TextColor(p.TextMuted).SingleLine()
+					} else {
+						ui.Text(c, fmt.Sprintf(s.tr("Task session locked to %s · Read-only"), runtimeName(t.Runtime))).
+							FontSize(11.5).FontWeight(560).TextColor(p.Warning).SingleLine().Ellipsis("…").MinWidth(0)
+					}
+					ui.Spacer(c)
+					if t.Role == "reviewer" {
+						shown := displayModelName(s, t.Runtime, t.Model, fallbackModel)
+						ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(13).AlignItems(ui.Center).
+							Background(p.Surface).Border(1, p.Border).Shrink(0).Children(func() {
+							agentTileBadge(c, t.Runtime, p.Dark, 16, false)
+							ui.Text(c, shown).FontSize(11.5).FontWeight(540).
+								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(164)
+						})
+					} else {
+						s.composerModelPopover(c, p, composerPickerOpts{
+							Key:            "composer-model-" + t.ID,
+							AllowSwitchRT:  false,
+							ReadOnly:       true,
+							Disabled:       false,
+							RuntimeID:      t.Runtime,
+							Model:          t.Model,
+							FallbackModel:  fallbackModel,
+							Effort:         s.effectiveThreadEffort(t),
+							ModelEfforts:   t.ModelEfforts,
+							SpeedTier:      s.effectiveThreadSpeed(t),
+							Orchestrator:   t.Orchestrator,
+							PermissionMode: s.effectiveThreadMode(t),
+							QuickOpen:      &s.effortPopOpen,
+							FullOpen:       &s.modelPopOpen,
+						})
+					}
+				})
+			})
+		})
+		return
+	}
+	activeRun, running := s.active(t.ID)
+	canSteer := running && activeRun.State == domain.Running && activeRun.Kind == "agent" && t.Runtime == "codex"
+	placeholder := s.tr("Ask anything…")
+	if canSteer {
+		placeholder = s.tr("Type a message to queue or steer…")
+	} else if running {
+		placeholder = s.tr("Type a message to queue…")
+	}
+	now := c.Now()
+	if running {
+		// Low-cost 1Hz timer ONLY while running (zero GPU redraws when idle!).
+		c.After(time.Second)
+	}
+	sessionStats := s.computeSessionStats(t, v, activeRun, running, now)
+
+	if s.speedPopOpen {
+		s.effortPopOpen = false
+		s.modelPopOpen = true
+		s.speedPopOpen = false
+	}
+
+	ui.Column(c).Padding(4, 22, 18, 22).Shrink(0).PassThrough().Children(func() {
+		chatLanePassThrough(c, func() {
+			cardRad := floatingDockRadius(p)
+			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().Radius(cardRad).Transition(p.Transition)
+			dragOver := s.handleComposerDrop(card, &v.attachments)
+			focused := card.FocusWithin()
+			cardTint := floatingDockGlassTint(p, focused)
+			_ = scrolling
+			card.Material(liquidDockMaterial(p, cardTint, frostedOpaqueFallback(cardTint), 0.46, s.themeWave.active))
+			paintComposerChrome(card, p, focused, dragOver, cardRad, true)
+
+			var sessSlashTarget slashMenuTarget
+			sessSlashTarget = slashMenuTarget{
+				keyPrefix: "sess-" + t.ID,
+				isNew:     false,
+				threadID:  t.ID,
+				runtimeID: t.Runtime,
+				worktree:  t.Worktree,
+				draft:     &v.draft,
+				skills:    &v.skills,
+				menu:      &v.slashMenu,
+				onDraft:   func() { s.changeDraft(t.ID) },
+				onSend: func() {
+					if !s.tryExecuteHostSlashCommand(sessSlashTarget) {
+						s.send(t.ID)
+					}
+				},
+			}
+
+			card.Children(func() {
+				// Paint text and controls cleanly over the frosted glass composer surface.
+				ui.Column(c).FillWidth().Radius(cardRad).Clip().Children(func() {
+					ui.Column(c).FillWidth().Gap(8).Padding(13, 15, 11, 15).Children(func() {
+						if dragOver && p.Nebula {
+							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
+								Background(p.Accent.Alpha(0.11)).Border(1, p.Accent.Alpha(0.45)).Children(func() {
+								ui.Icon(c, lucide.Upload()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								ui.Text(c, s.tr("Drop to attach files (paste or drag supported)")).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
+							})
+						}
+						s.composerSkillsStrip(c, p, "sess-"+t.ID, &v.skills)
+						s.composerAttachmentsStrip(c, p, "sess-"+t.ID, &v.attachments)
+						in := ui.TextAreaBase(c.Key("compose-"+t.ID), &v.draft).
+							Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
+							Label(s.tr("Message")).FillWidth().Lines(2, 7).Padding(2, 0).
+							FontSize(p.ChatFontSize).LineHeight(1.55).TextColor(p.Text).FocusRing(false).
+							OnChange(func() { s.changeDraft(t.ID) }).
+							OnPaste(func(pasted string) bool {
+								return s.handleComposerPaste(c, &v.attachments, pasted)
+							}).
+							OnTextKey(func(key ui.TextKey) bool {
+								if s.handleComposerSlashKey(key, sessSlashTarget) {
+									return true
+								}
+								if key.Key != ui.KeyEnter || !s.connected || v.sending {
+									return false
+								}
+								if key.Mods == ui.Alt && canSteer {
+									text := strings.TrimSpace(key.Text())
+									if text == "" || len(text) > app.MaxInput {
+										return true
+									}
+									v.draft, v.editingDraft = text, true
+									s.steer(t.ID, activeRun.ID)
+									return true
+								}
+								if key.Mods != 0 && key.Mods != ui.Cmd {
+									return false
+								}
+								text := strings.TrimSpace(key.Text())
+								if (text == "" && len(v.attachments) == 0 && len(v.skills) == 0) || len(text) > app.MaxInput {
+									return true
+								}
+								v.draft, v.editingDraft = text, true
+								if s.tryExecuteHostSlashCommand(sessSlashTarget) {
+									return true
+								}
+								s.send(t.ID)
+								return true
+							})
+						if v.slashMenu.refocusInput {
+							v.slashMenu.refocusInput = false
+							in.Focus()
+						}
+
+						// Toolbar order (R-38 + Q-03): [Attachment] [Speed] [Permission] [Commands] — Spacer — [Context] [Model Capsule] [Send]
+						ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+							s.composerAttachmentButton(c, p, "composer-attach-"+t.ID, 26, &v.attachments)
+							s.composerSpeedToolbarBtn(c, p, "composer-speed-"+t.ID, t.Runtime, t.Model, s.effectiveThreadSpeed(t), &s.composerSpeedMenuOpen, !s.connected || running || t.TaskID != "" || t.Role == "reviewer", func(next domain.ServiceTier) {
+								tier := next
+								s.updateThreadConfig(t.ID, nil, nil, nil, nil, &tier)
+							})
+							s.composerPermToolbarBtn(c, p, "composer-perm-"+t.ID, s.effectiveThreadMode(t), &s.composerPermMenuOpen, !s.connected || t.TaskID != "" || t.Role == "reviewer", func(next domain.PermissionMode) {
+								s.setThreadMode(t.ID, next)
+							})
+							if !p.Nebula { // v10 design toolbar: attach · speed · permission only
+								s.composerCommandToolbarButtons(c, p, sessSlashTarget, 26)
+							}
+
+							ui.Spacer(c)
+
+							// Crisp circular Context Window Gauge pill (click for detailed occupancy popover)
+							s.composerContextPill(c, p, t, sessionStats)
+
+							// Model picker capsule (v10/v11-light) or static Reviewer tag (R-35).
+							if t.Role != "reviewer" {
+								pickerDisabled := !s.connected || running
+								disabledReason := ""
+								if !s.connected {
+									disabledReason = s.tr("Backend disconnected · Reconnect to switch agent / model")
+								} else if running {
+									disabledReason = s.tr("Running · Finish current turn to switch agent / model / level")
+								}
+								s.composerModelPopover(c, p, composerPickerOpts{
+									Key:            "composer-model-" + t.ID,
+									AllowSwitchRT:  t.TaskID == "",
+									ReadOnly:       t.TaskID != "",
+									Disabled:       pickerDisabled,
+									DisabledReason: disabledReason,
+									RuntimeID:      t.Runtime,
+									Model:          t.Model,
+									FallbackModel:  fallbackModel,
+									Effort:         s.effectiveThreadEffort(t),
+									ModelEfforts:   t.ModelEfforts,
+									SpeedTier:      s.effectiveThreadSpeed(t),
+									Orchestrator:   t.Orchestrator,
+									PermissionMode: s.effectiveThreadMode(t),
+									QuickOpen:      &s.effortPopOpen,
+									FullOpen:       &s.modelPopOpen,
+									OnSelectModel: func(chosenRT string, chosen string) {
+										targetRT := t.Runtime
+										var rtPtr *string
+										var tierPtr *domain.ServiceTier
+										m := chosen
+										if chosenRT != "" && chosenRT != t.Runtime {
+											rt := chosenRT
+											rtPtr = &rt
+											targetRT = rt
+											if !domain.RuntimeSupportsSpeed(rt) && t.ServiceTier != domain.TierDefault {
+												defTier := domain.TierDefault
+												tierPtr = &defTier
+											}
+										}
+										// Section 4.2 (R-30/R-31/R-32): resolve target effort for both cross-agent and same-agent switches.
+										curEff := s.resolvedEffort(t.Runtime, s.effectiveModelID(t.Runtime, t.Model, fallbackModel), s.effectiveThreadEffort(t))
+										nextEff := s.resolveEffortOnModelSelect(t.ModelEfforts, targetRT, m, curEff)
+										effPtr := &nextEff
+										s.updateThreadConfig(t.ID, rtPtr, &m, effPtr, nil, tierPtr)
+									},
+									OnSelectEffort: func(next domain.EffortLevel) {
+										lvl := next
+										s.updateThreadConfig(t.ID, nil, nil, &lvl, nil, nil)
+									},
+									OnSelectSpeed: func(next domain.ServiceTier) {
+										tier := next
+										s.updateThreadConfig(t.ID, nil, nil, nil, nil, &tier)
+									},
+									OnSelectOrchestrator: func(next *domain.OrchestratorConfig) {
+										s.setThreadOrchestrator(t.ID, next)
+									},
+									OnSelectMode: func(next domain.PermissionMode) {
+										s.setThreadMode(t.ID, next)
+									},
+								})
+							} else {
+								shown := displayModelName(s, t.Runtime, t.Model, fallbackModel)
+								ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(13).AlignItems(ui.Center).
+									Background(p.Surface).Border(1, p.Border).Shrink(0).Children(func() {
+									agentTileBadge(c, t.Runtime, p.Dark, 16, false)
+									ui.Text(c, shown).FontSize(11.5).FontWeight(540).
+										TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(164)
+								})
+							}
+
+							hasTextDraft := strings.TrimSpace(v.draft) != ""
+							hasDraft := hasTextDraft || len(v.attachments) > 0 || len(v.skills) > 0
+							validDraft := hasDraft && len(v.draft) <= app.MaxInput
+							validSteer := hasTextDraft && len(v.draft) <= app.MaxInput
+							canStop := running && activeRun.State != domain.NeedsReconcile
+							stopping := activeRun.State == domain.Cancelling
+
+							// Composer bottom-right action cluster:
+							// - Running + empty draft: the primary circular slot IS the crisp Stop button!
+							// - Running + draft typed: compact Steer (Codex) + compact Stop + primary Queue/Send button!
+							// - Idle: primary circular Send button.
+							if canStop && !hasDraft {
+								stopRad := float32(8)
+								if p.Nebula {
+									stopRad = 15
+								}
+								stopBtn := ui.ButtonBase(c.Key("stop-run-primary")).Label(s.tr("Stop generation")).Disabled(stopping).
+									Size(30, 30).Radius(stopRad).Center().Shrink(0).Transition(p.Transition)
+								if stopping {
+									stopBtn.Background(p.Danger.Alpha(0.35)).Cursor(ui.CursorNotAllowed)
+								} else if p.Nebula {
+									bg := p.Danger.Alpha(0.16)
+									bd := p.Danger.Alpha(0.42)
+									if stopBtn.Pressed() {
+										bg = p.Danger.Alpha(0.28)
+									} else if stopBtn.Hovered() {
+										bg = p.Danger.Alpha(0.24)
+										bd = p.Danger.Alpha(0.60)
+									}
+									stopBtn.Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
+								} else {
+									bg := p.Danger
+									if stopBtn.Pressed() {
+										bg = p.Danger.Mix(ui.RGB(0, 0, 0), 0.16)
+									} else if stopBtn.Hovered() {
+										bg = p.Danger.Mix(ui.RGB(0, 0, 0), 0.08)
+									}
+									stopBtn.Background(bg).TextColor(ui.RGB(255, 255, 255)).Cursor(ui.CursorPointer)
+								}
+								stopBtn.Children(func() {
+									sqCol := ui.RGB(255, 255, 255)
+									if p.Nebula {
+										sqCol = p.Danger
+									}
+									if stopping {
+										spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(14).TextColor(sqCol)
+										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+									} else {
+										ui.Box(c).Size(9, 9).Radius(2).Background(sqCol)
+									}
+								}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
+								overlay.Tooltip(c, stopBtn, s.tr("Stop generation (Esc)"), overlay.TooltipProps{})
+							} else {
+								if canStop {
+									if canSteer {
+										steerDisabled := !s.connected || v.sending || !validSteer
+										steerBtn := ui.ButtonBase(c.Key("steer-run")).Label(s.tr("Steer now")).
+											Disabled(steerDisabled).
+											Height(28).Padding(0, 9).Gap(4).Radius(8).AlignItems(ui.Center).Shrink(0).
+											Background(p.SurfaceHover).Border(1, p.Border).
+											Cursor(ui.CursorPointer).Transition(p.Transition)
+										if steerBtn.Hovered() && !steerDisabled {
+											steerBtn.Background(p.AccentSurface).BorderColor(p.Accent.Alpha(0.42))
+										}
+										steerBtn.Children(func() {
+											ui.Icon(c, lucide.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
+											ui.Text(c, s.tr("Steer short")).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
+										}).OnClick(func() { s.steer(t.ID, activeRun.ID) })
+										overlay.Tooltip(c, steerBtn, s.tr("Inject as steering message into active turn"), overlay.TooltipProps{Hotkey: "alt+enter"})
+									}
+
+									stopBtn := ui.ButtonBase(c.Key("stop-run-compact")).Label(s.tr("Stop generation")).Disabled(stopping).
+										Size(30, 30).Radius(8).Center().Shrink(0).Transition(p.Transition)
+									if stopping {
+										stopBtn.Background(p.DangerSurface.Alpha(0.5)).Border(1, p.Danger.Alpha(0.2)).Cursor(ui.CursorNotAllowed)
+									} else {
+										bg := p.DangerSurface
+										bd := p.Danger.Alpha(0.32)
+										if stopBtn.Pressed() {
+											bg = p.Danger.Alpha(0.24)
+											bd = p.Danger.Alpha(0.55)
+										} else if stopBtn.Hovered() {
+											bg = p.Danger.Alpha(0.18)
+											bd = p.Danger.Alpha(0.48)
+										}
+										stopBtn.Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
+									}
+									stopBtn.Children(func() {
+										if stopping {
+											spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13.5).TextColor(p.Danger)
+											spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+										} else {
+											ui.Box(c).Size(9, 9).Radius(2).Background(p.Danger)
+										}
+									}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
+									overlay.Tooltip(c, stopBtn, s.tr("Stop generation"), overlay.TooltipProps{})
+								}
+
+								label := s.tr("Send")
+								if running || state == domain.Dispatching || state == domain.Running || state == domain.Cancelling || state == domain.NeedsReconcile {
+									label = s.tr("Queue message")
+								}
+								disabled := !s.connected || !validDraft || v.sending
+
+								sendRad := float32(8)
+								if p.Nebula {
+									sendRad = 15
+								}
+								sendBtn := ui.ButtonBase(c.Key("send-message")).Label(label).Disabled(disabled).
+									Size(30, 30).Radius(sendRad).Center().Shrink(0).Transition(p.Transition)
+								styleComposerSendButton(sendBtn, p, disabled, sendRad)
+								sendBtn.Children(func() {
+									if v.sending {
+										spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(15)
+										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+									} else {
+										ui.Icon(c, lucide.ArrowUp()).FontSize(15)
+									}
+								}).OnClick(func() {
+									if !s.tryExecuteHostSlashCommand(sessSlashTarget) {
+										s.send(t.ID)
+									}
+								})
+								sendTip := label
+								if !s.connected {
+									sendTip = s.tr("Backend disconnected · Reconnecting…")
+								}
+								overlay.Tooltip(c, sendBtn, sendTip, overlay.TooltipProps{Hotkey: "enter"})
+							}
+						})
+					})
+				})
+			})
+			if winW, _ := c.Size(); winW < 840 && sessionStats.HasData {
+				ui.Row(c).FillWidth().Padding(4, 2, 0, 2).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+					s.sessionTelemetryPill(c, p, t, sessionStats, activeRun, running, false)
+				})
+			}
+			s.composerSlashMenu(c, p, card, sessSlashTarget)
+		})
+	})
+}
+
+func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad float32, hasInnerFill bool) {
+	activeFocus := focused && !dragOver
+	focusT := card.AnimateTo("composer-focus-glow", boolToF32(activeFocus), ui.Animation{
+		Duration:  200 * time.Millisecond,
+		NonMotion: true,
+	})
+	// One-shot marquee sweep on focus activation; resets immediately on blur so the next
+	// focus always replays a crisp single lap, then stays settled at steady glow (0 idle fps).
+	sweepDur := composerMarqueeSweepDuration
+	if !activeFocus {
+		sweepDur = time.Millisecond
+	}
+	sweepT := card.AnimateTo("composer-focus-sweep", boolToF32(activeFocus), ui.Animation{
+		Duration: sweepDur,
+		Ease:     ui.Linear,
+	})
+
+	if !p.Nebula {
+		borderCol := p.Border
+		shadowCol := ui.RGBA(9, 9, 11, 0.04)
+		if p.Dark {
+			borderCol = p.BorderStrong.Alpha(0.85)
+			shadowCol = ui.RGBA(0, 0, 0, 0.30)
+		}
+		if dragOver {
+			borderCol = p.Accent
+			shadowCol = p.Accent.Alpha(0.16)
+		} else if focusT > 0.5 {
+			borderCol = ui.Transparent
+		}
+		if !hasInnerFill {
+			card.Background(p.SurfaceRaised)
+		}
+		card.Border(1, borderCol).Shadow(0, 2, 10, 0, shadowCol)
+		if focusT > 0.005 {
+			card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+				paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
+			})
+		}
+		return
+	}
+
+	if p.Spring {
+		idleBg := ui.RGBA(255, 255, 255, 0.94)
+		focusBg := ui.Hex("#FFFFFF")
+		idleBd := ui.RGBA(182, 141, 71, 0.30)
+		if p.Dark {
+			idleBg = ui.RGBA(24, 30, 50, 0.88)
+			focusBg = ui.RGBA(28, 35, 58, 0.96)
+			idleBd = ui.RGBA(255, 255, 255, 0.10)
+		}
+		if !hasInnerFill {
+			if focused {
+				card.Background(focusBg)
+			} else {
+				card.Background(idleBg)
+			}
+		}
+		if dragOver {
+			card.Background(p.AccentFill.Alpha(0.08)).Border(1.5, p.AccentFill.Alpha(0.60)).Shadow(0, 0, 20, 0, p.AccentFill.Alpha(0.20))
+			return
+		}
+		if focused {
+			haloA := float32(0.14)
+			if p.Dark {
+				haloA = 0.09
+			}
+			card.Border(1, ui.Transparent).Shadow(0, 8, 26, 0, p.AccentFill.Alpha(haloA))
+		} else {
+			card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 10, 28, 0, p.Shadow.Alpha(0.45))
+		}
+		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			// Cross-fade idle mint-to-gold top hairline out as the focused glow fades in.
+			idleVis := 1 - focusT
+			if idleVis > 0.01 && r.W > 64 {
+				topA1, topA2 := float32(0.42)*idleVis, float32(0.55)*idleVis
+				if p.Dark {
+					topA1, topA2 = 0.24*idleVis, 0.28*idleVis
+				}
+				pt.FillGradient(ui.Rect{X: r.X + 28, Y: r.Y, W: r.W - 56, H: 1.5}, ui.LinearGradient{
+					Angle: 90,
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#248F83").Alpha(0), At: 0},
+						{Color: ui.Hex("#248F83").Alpha(topA1), At: 0.35},
+						{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.65},
+						{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
+					},
+				}, 0.75)
+			}
+			if focusT > 0.005 {
+				paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
+			}
+		})
+		return
+	}
+
+	// Nebula Glass composer chrome (Section 3.1 + v10/v11-light .v4 .cmp / .cmp.focus).
+	idleBg := ui.RGBA(242, 241, 248, 0.95)
+	focusBg := ui.Hex("#F1F0F8")
+	idleBd := ui.RGBA(34, 26, 82, 0.09)
+	if p.Dark {
+		idleBg = ui.RGBA(22, 17, 50, 0.80)
+		focusBg = ui.RGBA(24, 18, 56, 0.95)
+		idleBd = ui.RGBA(255, 255, 255, 0.11)
+	}
+	if !hasInnerFill {
+		if focused {
+			card.Background(focusBg)
+		} else {
+			card.Background(idleBg)
+		}
+	}
+	if dragOver {
+		card.Background(p.Accent.Alpha(0.07)).Border(1.5, p.Accent.Alpha(0.65)).Shadow(0, 0, 24, 0, p.Accent.Alpha(0.28))
+		return
+	}
+	if focused {
+		card.Border(1, ui.Transparent).Shadow(0, 0, 22, 0, p.PrimaryFill.Alpha(0.22))
+	} else {
+		card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 12, 32, 0, p.Shadow.Alpha(0.35))
+	}
+	if focusT > 0.005 {
+		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
+		})
+	}
+}
+
+func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float32) {
+	if !p.Nebula {
+		if disabled {
+			btn.Background(p.SurfaceHover).Border(1, p.BorderSubtle).TextColor(p.TextSubtle).Cursor(ui.CursorNotAllowed)
+			return
+		}
+		bg := p.Primary
+		if btn.Pressed() {
+			bg = p.PrimaryPressed
+		} else if btn.Hovered() {
+			bg = p.PrimaryHover
+		}
+		btn.Background(bg).Border(1, ui.Transparent).TextColor(p.PrimaryFg).Cursor(ui.CursorPointer)
+		return
+	}
+
+	if disabled {
+		offBg := ui.RGBA(34, 26, 82, 0.08)
+		if p.Spring && !p.Dark {
+			offBg = ui.RGBA(35, 41, 53, 0.08)
+		} else if p.Dark {
+			offBg = ui.RGBA(255, 255, 255, 0.08)
+		}
+		btn.Background(offBg).Border(1, ui.Transparent).TextColor(p.TextSubtle).Cursor(ui.CursorNotAllowed)
+		return
+	}
+	btn.TextColor(ui.Hex("#FFFFFF")).Cursor(ui.CursorPointer)
+	pressed := btn.Pressed()
+	hovered := btn.Hovered()
+	btn.Draw(func(pt *ui.Painter, r ui.Rect) {
+		c0, c1 := p.SendGrad[0], p.SendGrad[1]
+		if pressed {
+			c0 = c0.Mix(ui.Hex("#000000"), 0.14)
+			c1 = c1.Mix(ui.Hex("#000000"), 0.14)
+		} else if hovered {
+			c0 = c0.Mix(ui.Hex("#FFFFFF"), 0.08)
+			c1 = c1.Mix(ui.Hex("#FFFFFF"), 0.08)
+		}
+		pt.Shadow(r, rad, 0, 4, 14, 0, p.PrimaryFill.Alpha(0.45))
+		pt.FillGradient(r, ui.LinearGradient{
+			Angle: 135,
+			Oklab: true,
+			Stops: []ui.GradientStop{
+				{Color: c0, At: 0},
+				{Color: c1, At: 1},
+			},
+		}, rad)
+	})
+}
+
+func (s *desktop) approval(c *ui.Context, p palette, a domain.Approval) {
+	s.approvalCard(c, p, a)
+}

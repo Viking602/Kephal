@@ -1,0 +1,1049 @@
+package ui
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"vortex/internal/domain"
+)
+
+type timelineRowKind int
+
+const (
+	timelineRowEntry timelineRowKind = iota
+	timelineRowToolGroup
+	timelineRowToolStep
+	timelineRowSubagentGroup
+	timelineRowHookGroup
+	timelineRowLiveTurnHeader
+	timelineRowWorkHeader
+	timelineRowLiveStatus
+	timelineRowNowLine
+	timelineRowInterruptedBar
+	timelineRowChanges
+)
+
+type timelineRow struct {
+	kind           timelineRowKind
+	key            string
+	runID          string
+	entry          domain.Entry
+	tools          []domain.Entry
+	hooks          []domain.Entry
+	folded         []timelineRow
+	warnings       []string
+	isLive         bool
+	isSegment      bool
+	isStreaming    bool
+	afterReasoning bool
+	afterToolSeg   bool
+	showContinue   bool
+	forceHeader    bool
+	startedAt      time.Time
+	duration       time.Duration
+	toolSummary    *toolGroupSummary
+	turnChanges    *domain.TurnChanges
+	changeTree     []*changeTreeNode
+	parallelTotal  int
+	parallelIndex  int
+	traceStats     turnTraceStats
+}
+
+type timelineCache struct {
+	threadID string
+	history  []domain.Entry
+	runs     []domain.Run
+	rows     []timelineRow
+	expanded map[string]bool
+	listRows []timelineListRow
+}
+
+func (s *desktop) cachedTimelineRows(threadID string, history []domain.Entry) []timelineRow {
+	cache := &s.timelineCache
+	runs := s.snapshot.Runs
+	if cache.rows != nil && cache.threadID == threadID &&
+		slices.EqualFunc(cache.history, history, sameTimelineEntry) &&
+		slices.EqualFunc(cache.runs, runs, sameTimelineRun) {
+		return cache.rows
+	}
+	cache.threadID = threadID
+	cache.history = slices.Clone(history)
+	cache.runs = slices.Clone(runs)
+	cache.rows = s.buildTimelineRows(threadID, history)
+	cache.listRows = nil
+	return cache.rows
+}
+
+func sameIntPtr(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func sameTimelineEntry(a, b domain.Entry) bool {
+	return a.Seq == b.Seq && a.ID == b.ID && a.RunID == b.RunID && a.Kind == b.Kind &&
+		a.Title == b.Title && a.Text == b.Text && a.Status == b.Status &&
+		a.StartedAt.Equal(b.StartedAt) && a.EndedAt.Equal(b.EndedAt) &&
+		sameIntPtr(a.ExitCode, b.ExitCode) &&
+		a.OutputLines == b.OutputLines && a.OutputBytes == b.OutputBytes &&
+		slices.Equal(a.Attachments, b.Attachments) && slices.Equal(a.Skills, b.Skills)
+}
+
+func sameTimelineRun(a, b domain.Run) bool {
+	return a.ID == b.ID && a.ThreadID == b.ThreadID && a.Kind == b.Kind && a.TaskID == b.TaskID &&
+		a.State == b.State && a.StartedAt == b.StartedAt && a.CreatedAt == b.CreatedAt && a.FinishedAt == b.FinishedAt
+}
+
+// markParallelSteps annotates consecutive overlapping timelineRowToolStep rows
+// so V1 renders a 2px cyan left rail + `并行 n` cap (SPEC §5.1, §5.4).
+func markParallelSteps(rows []timelineRow) {
+	isRunningStatus := func(st string) bool {
+		low := strings.ToLower(strings.TrimSpace(st))
+		return low == "inprogress" || low == "running"
+	}
+	overlaps := func(a, b timelineRow) bool {
+		if a.kind != timelineRowToolStep || b.kind != timelineRowToolStep || len(a.tools) == 0 || len(b.tools) == 0 {
+			return false
+		}
+		ea := a.tools[len(a.tools)-1]
+		eb := b.tools[0]
+		if isRunningStatus(ea.Status) && isRunningStatus(eb.Status) {
+			return true
+		}
+		if !ea.StartedAt.IsZero() && !ea.EndedAt.IsZero() && !eb.StartedAt.IsZero() && !ea.StartedAt.Equal(ea.EndedAt) {
+			return eb.StartedAt.Add(100 * time.Millisecond).Before(ea.EndedAt)
+		}
+		return false
+	}
+	for i := 0; i < len(rows); {
+		if rows[i].kind != timelineRowToolStep {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(rows) && overlaps(rows[j-1], rows[j]) {
+			j++
+		}
+		if count := j - i; count >= 2 {
+			for k := 0; k < count; k++ {
+				rows[i+k].parallelTotal = count
+				rows[i+k].parallelIndex = k
+			}
+		}
+		i = j
+	}
+}
+
+// demoteSingletonExploreGroups turns any 1-entry ExploreGroup into a clean standalone
+// StepLine so a single `Read README.md` doesn't get wrapped in an unnecessary group header.
+func demoteSingletonExploreGroups(rows []timelineRow) {
+	for i := range rows {
+		if rows[i].kind == timelineRowToolGroup && len(rows[i].tools) == 1 {
+			rows[i].kind = timelineRowToolStep
+		}
+	}
+}
+
+// coalesceAdjacentTimelineGroups merges adjacent subagent groups, explore groups, or
+// consecutive reasoning blocks within a single turn span after filtering out non-step entries.
+func coalesceAdjacentTimelineGroups(rows []timelineRow) []timelineRow {
+	if len(rows) < 2 {
+		return rows
+	}
+	out := rows[:0]
+	for _, r := range rows {
+		if len(out) > 0 {
+			prev := &out[len(out)-1]
+			if prev.kind == r.kind && prev.runID == r.runID &&
+				(r.kind == timelineRowSubagentGroup || r.kind == timelineRowToolGroup) {
+				prev.tools = append(prev.tools, r.tools...)
+				continue
+			}
+			if prev.kind == timelineRowEntry && prev.entry.Kind == "reasoning" &&
+				r.kind == timelineRowEntry && r.entry.Kind == "reasoning" && prev.runID == r.runID {
+				mergeReasoningIntoRow(prev, reasoningRowEntries(r)...)
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// isFoldableWorkRow reports whether a timeline row belongs to foldable tool/command/subagent
+// execution trace. Reasoning (thinking), assistant prose, user steering, failed hooks, plans,
+// and diagnostics NEVER fold into work-hdr — they remain directly visible in chronological order.
+func isFoldableWorkRow(row timelineRow) bool {
+	switch row.kind {
+	case timelineRowToolGroup, timelineRowToolStep, timelineRowSubagentGroup:
+		return true
+	default:
+		return false
+	}
+}
+
+func segmentHasRunningTool(rows []timelineRow) bool {
+	for _, r := range rows {
+		for _, tool := range r.tools {
+			st := strings.ToLower(strings.TrimSpace(tool.Status))
+			if st == "" || st == "inprogress" || st == "running" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// segmentWorkDuration returns the elapsed wall time covered by one contiguous folded work segment.
+func segmentWorkDuration(rows []timelineRow) time.Duration {
+	var minStart, maxEnd time.Time
+	consider := func(e domain.Entry) {
+		if !e.StartedAt.IsZero() && (minStart.IsZero() || e.StartedAt.Before(minStart)) {
+			minStart = e.StartedAt
+		}
+		end := e.EndedAt
+		if end.IsZero() {
+			end = e.StartedAt
+		}
+		if !end.IsZero() && (maxEnd.IsZero() || end.After(maxEnd)) {
+			maxEnd = end
+		}
+	}
+	for _, r := range rows {
+		if len(r.tools) > 0 {
+			for _, tool := range r.tools {
+				consider(tool)
+			}
+		} else {
+			consider(r.entry)
+		}
+	}
+	if minStart.IsZero() || maxEnd.IsZero() || maxEnd.Before(minStart) {
+		return 0
+	}
+	return maxEnd.Sub(minStart)
+}
+
+func workSegmentKey(runID string, segIdx int) string {
+	if segIdx == 0 {
+		return "work-hdr/" + runID
+	}
+	return fmt.Sprintf("work-hdr/%s/seg/%d", runID, segIdx)
+}
+
+// partitionTurnWorkSegments walks a turn's entries in strict chronological order, folding ONLY
+// contiguous spans of tools, subagents, and reasoning into compact work-header bars while
+// keeping every assistant reply, steering message, and non-tool entry visible inline.
+func (s *desktop) partitionTurnWorkSegments(runID string, body []timelineRow) ([]timelineRow, []int) {
+	items := make([]timelineRow, 0, len(body))
+	var segIndices []int
+	for i := 0; i < len(body); {
+		if !isFoldableWorkRow(body[i]) {
+			items = append(items, body[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(body) && isFoldableWorkRow(body[j]) {
+			j++
+		}
+		span := append([]timelineRow(nil), body[i:j]...)
+		segIdx := len(segIndices)
+		segIndices = append(segIndices, len(items))
+		items = append(items, timelineRow{
+			kind:       timelineRowWorkHeader,
+			key:        workSegmentKey(runID, segIdx),
+			runID:      runID,
+			folded:     span,
+			duration:   segmentWorkDuration(span),
+			traceStats: s.collectTurnTraceStats(span, nil),
+		})
+		i = j
+	}
+	return items, segIndices
+}
+
+func settledSegmentKey(runID string, segIdx int) string {
+	return fmt.Sprintf("work-seg/%s/%d", runID, segIdx)
+}
+
+// partitionSettledWorkSegments folds contiguous tool/explore/subagent spans inside a settled
+// turn's expanded process into compact collapsible `[Wrench] 调用了 N 个工具 >` segment bars,
+// matching the exact chronological structure shown while the turn ran instead of dumping raw
+// command/tool names directly when expanding `已工作 N 秒`.
+func (s *desktop) partitionSettledWorkSegments(runID string, steps []timelineRow) []timelineRow {
+	if len(steps) == 0 {
+		return steps
+	}
+	items := make([]timelineRow, 0, len(steps))
+	segIdx := 0
+	for i := 0; i < len(steps); {
+		if !isFoldableWorkRow(steps[i]) {
+			items = append(items, steps[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(steps) && isFoldableWorkRow(steps[j]) {
+			j++
+		}
+		span := append([]timelineRow(nil), steps[i:j]...)
+		items = append(items, timelineRow{
+			kind:       timelineRowWorkHeader,
+			key:        settledSegmentKey(runID, segIdx),
+			runID:      runID,
+			isSegment:  true,
+			folded:     span,
+			duration:   segmentWorkDuration(span),
+			traceStats: s.collectTurnTraceStats(span, nil),
+		})
+		segIdx++
+		i = j
+	}
+	return items
+}
+
+func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []timelineRow {
+	var raw []timelineRow
+	turnHooks := make(map[string][]domain.Entry)
+	for _, e := range history {
+		if e.Kind == "usage" || (e.Kind == "result" && e.Status == string(domain.Completed) && e.Text == "") {
+			continue
+		}
+		if e.Kind == "assistant" && strings.TrimSpace(e.Text) == "" {
+			continue
+		}
+		if e.Kind == "reasoning" && strings.TrimSpace(e.Text) == "" {
+			// SPEC §5.3: Skip empty reasoning shorter than 2.5s.
+			if entryDuration(e, time.Now(), false) < 2500*time.Millisecond {
+				continue
+			}
+		}
+		if e.Kind == "input" && e.RunID != "" {
+			if r, ok := s.run(e.RunID); ok && (r.State == domain.Queued || (r.State == domain.Cancelled && r.Kind == "agent" && r.TaskID == "")) {
+				continue
+			}
+		}
+		// Extract routine turn hooks BEFORE grouping so interleaved preToolUse/postToolUse
+		// hooks never fragment consecutive subagents or read-only explore steps.
+		// Failed/blocked hooks stay inline while still being counted in turnHooks in order.
+		if isHookEntry(e) {
+			if e.RunID != "" {
+				turnHooks[e.RunID] = append(turnHooks[e.RunID], e)
+				if !isHookFailed(e) {
+					continue
+				}
+			} else if !isHookFailed(e) {
+				if len(raw) > 0 && raw[len(raw)-1].kind == timelineRowHookGroup && raw[len(raw)-1].runID == "" {
+					raw[len(raw)-1].hooks = append(raw[len(raw)-1].hooks, e)
+					continue
+				}
+				raw = append(raw, timelineRow{
+					kind:  timelineRowHookGroup,
+					key:   "hook-grp/" + e.ID,
+					hooks: []domain.Entry{e},
+				})
+				continue
+			}
+		}
+		if e.Kind == "tool" && isSubagentToolEntry(e) {
+			if e.RunID != "" && len(raw) > 0 {
+				prev := &raw[len(raw)-1]
+				if prev.kind == timelineRowSubagentGroup && prev.runID == e.RunID {
+					prev.tools = append(prev.tools, e)
+					continue
+				}
+			}
+			raw = append(raw, timelineRow{
+				kind:  timelineRowSubagentGroup,
+				key:   e.ID,
+				runID: e.RunID,
+				tools: []domain.Entry{e},
+			})
+			continue
+		}
+		if e.Kind == "tool" {
+			pt := s.classifyToolEntry(e)
+			// SPEC §5.4: ONLY consecutive read-only exploration steps without real errors join ExploreGroup.
+			if pt.IsExplore && !pt.IsRealError {
+				if e.RunID != "" && len(raw) > 0 {
+					prev := &raw[len(raw)-1]
+					if prev.kind == timelineRowToolGroup && prev.runID == e.RunID {
+						prev.tools = append(prev.tools, e)
+						continue
+					}
+				}
+				raw = append(raw, timelineRow{
+					kind:  timelineRowToolGroup,
+					key:   e.ID,
+					runID: e.RunID,
+					tools: []domain.Entry{e},
+				})
+				continue
+			}
+			// Standalone step (edit / script / build / test / cmd / mcp / web / image / real failure):
+			// merge consecutive identical settled steps into ×n repeat badge (SPEC §5.4).
+			if e.RunID != "" && len(raw) > 0 && !pt.IsRunning && !pt.IsRealError && !pt.IsInterrupted && pt.Object != "" {
+				prev := &raw[len(raw)-1]
+				if prev.kind == timelineRowToolStep && prev.runID == e.RunID && len(prev.tools) > 0 {
+					prevPT := s.classifyToolEntry(prev.tools[len(prev.tools)-1])
+					if !prevPT.IsRunning && !prevPT.IsRealError && !prevPT.IsInterrupted &&
+						prevPT.Category == pt.Category && prevPT.Object == pt.Object && prevPT.ObjectSub == pt.ObjectSub {
+						prev.tools = append(prev.tools, e)
+						continue
+					}
+				}
+			}
+			raw = append(raw, timelineRow{
+				kind:  timelineRowToolStep,
+				key:   e.ID,
+				runID: e.RunID,
+				tools: []domain.Entry{e},
+			})
+			continue
+		}
+		// Merge consecutive reasoning entries within the same turn immediately (live or settled)
+		// so multi-segment thinking unfolds inside ONE continuous block and vertical rail instead
+		// of splitting into a second header that abruptly flashes/teleports upon completion.
+		if e.Kind == "reasoning" && e.RunID != "" && len(raw) > 0 {
+			prev := &raw[len(raw)-1]
+			if prev.kind == timelineRowEntry && prev.entry.Kind == "reasoning" && prev.runID == e.RunID {
+				mergeReasoningIntoRow(prev, e)
+				continue
+			}
+		}
+		raw = append(raw, timelineRow{
+			kind:  timelineRowEntry,
+			key:   e.ID,
+			runID: e.RunID,
+			entry: e,
+		})
+	}
+	demoteSingletonExploreGroups(raw)
+
+	out := make([]timelineRow, 0, len(raw)+6)
+	warnings := make(map[string][]string)
+	worktree := ""
+	for _, th := range s.snapshot.Threads {
+		if th.ID == threadID {
+			worktree = th.Worktree
+			break
+		}
+	}
+	activeRun, hasActive := s.active(threadID)
+	emittedActive := false
+	for i := 0; i < len(raw); {
+		item := raw[i]
+		if item.runID == "" {
+			if item.kind == timelineRowEntry && item.entry.Kind == "changes" {
+				if parsed, ok := domain.ParseTurnChanges(item.entry.Text); ok && len(parsed.Files) > 0 {
+					tc := parsed
+					out = append(out, timelineRow{
+						kind:        timelineRowChanges,
+						key:         "turn-changes/" + item.key,
+						turnChanges: &tc,
+						changeTree:  buildChangeTree(tc.Files),
+					})
+				}
+				i++
+				continue
+			}
+			out = append(out, item)
+			i++
+			continue
+		}
+		runID := item.runID
+		j := i
+		for j < len(raw) && raw[j].runID == runID {
+			j++
+		}
+		span := raw[i:j]
+		i = j
+
+		// Emit leading user input bubble first (if present in this span).
+		startIdx := 0
+		if span[0].kind == timelineRowEntry && span[0].entry.Kind == "input" {
+			out = append(out, span[0])
+			startIdx = 1
+		}
+		var turnChanges *domain.TurnChanges
+		body := slices.DeleteFunc(span[startIdx:], func(row timelineRow) bool {
+			e := row.entry
+			if row.kind == timelineRowEntry && e.Kind == "changes" {
+				if parsed, ok := domain.ParseTurnChanges(e.Text); ok && len(parsed.Files) > 0 {
+					tc := parsed
+					turnChanges = &tc
+				}
+				return true
+			}
+			if e.Kind != "diagnostic" || !strings.EqualFold(strings.TrimSpace(e.Title), "warning") {
+				return false
+			}
+			obj, trailing := splitLeadingJSONObject(e.Text)
+			if message := runtimeEventMessage(obj, trailing); message != "" {
+				if pth := jsonStringField(obj, "path"); pth != "" && !strings.Contains(message, pth) {
+					message += "\n" + pth
+				}
+				if !slices.Contains(warnings[runID], message) {
+					warnings[runID] = append(warnings[runID], message)
+				}
+			}
+			return true
+		})
+		body = coalesceAdjacentTimelineGroups(body)
+		markParallelSteps(body)
+		startedAt, duration, isLive := s.runWorkTiming(runID, history)
+		runState := s.runStateFor(runID)
+
+		if isLive {
+			if hasActive && runID == activeRun.ID {
+				emittedActive = true
+			}
+			if runState == domain.NeedsReconcile {
+				out = append(out, timelineRow{
+					kind:   timelineRowLiveStatus,
+					key:    "live-status/" + runID,
+					runID:  runID,
+					isLive: true,
+				})
+				out = append(out, body...)
+				continue
+			}
+
+			// Top live turn header ("已工作 N 秒" + full-width 1px bottom divider) anchors
+			// the turn in the exact same 32px slot that settled v1TurnSummary occupies.
+			out = append(out, timelineRow{
+				kind:      timelineRowLiveTurnHeader,
+				key:       "live-turn-hdr/" + runID,
+				runID:     runID,
+				isLive:    true,
+				startedAt: startedAt,
+			})
+
+			// Chronological tool-only folding: ONLY contiguous tool/command/subagent spans fold
+			// into compact work bars; BOTH reasoning (thinking) and assistant replies stream and
+			// remain visible directly inline in strict chronological order.
+			liveItems, segIndices := s.partitionTurnWorkSegments(runID, body)
+			if len(liveItems) > 0 {
+				last := &liveItems[len(liveItems)-1]
+				if last.kind == timelineRowEntry && last.entry.Kind == "assistant" {
+					st := strings.ToLower(strings.TrimSpace(last.entry.Status))
+					if st != "completed" && st != "failed" && st != "interrupted" {
+						last.isStreaming = true
+					}
+				}
+			}
+			if len(liveItems) == 0 {
+				out = append(out, timelineRow{
+					kind:      timelineRowWorkHeader,
+					key:       "live-init/" + runID,
+					runID:     runID,
+					isLive:    true,
+					startedAt: startedAt,
+				})
+				continue
+			}
+
+			hasLiveBar := false
+			for _, idx := range segIndices {
+				seg := &liveItems[idx]
+				seg.isSegment = true
+				// A tool segment is live ONLY while it actually has a running tool; once its
+				// tools finish, it settles cleanly in place as a completed tool chip instead of
+				// morphing back into "思考中 · N 步". (Rapid consecutive tools stay stationary
+				// via syncLiveToolGrace's 260ms anti-strobe grace window.)
+				if segmentHasRunningTool(seg.folded) {
+					seg.isLive = true
+					seg.startedAt = startedAt
+					hasLiveBar = true
+				}
+			}
+
+			// Avoid stacking a duplicate "思考中" bar when reasoning or assistant text is already
+			// visibly streaming at the tail; if the last item is settled while the run is still
+			// running (waiting for next step), append a calm bottom live indicator.
+			if !hasLiveBar {
+				last := liveItems[len(liveItems)-1]
+				tailStreaming := false
+				if last.kind == timelineRowEntry {
+					switch last.entry.Kind {
+					case "assistant":
+						tailStreaming = last.isStreaming
+					case "reasoning":
+						tailStreaming = isReasoningEntryLive(reasoningRowTail(last), history, true)
+					}
+				}
+				if !tailStreaming {
+					liveItems = append(liveItems, timelineRow{
+						kind:           timelineRowWorkHeader,
+						key:            "live-tail/" + runID,
+						runID:          runID,
+						isLive:         true,
+						afterReasoning: last.kind == timelineRowEntry && last.entry.Kind == "reasoning",
+						afterToolSeg:   last.kind == timelineRowWorkHeader && len(last.folded) > 0,
+						startedAt:      startedAt,
+					})
+				}
+			}
+			out = append(out, liveItems...)
+			continue
+		}
+
+		if turnChanges == nil {
+			turnChanges = s.extractTurnChangesFromTools(body, worktree)
+		}
+
+		if len(body) == 0 && len(warnings[runID]) == 0 && len(turnHooks[runID]) == 0 && turnChanges == nil {
+			continue
+		}
+
+		// Split trailing result alerts (interrupted/failed) from turn work/output.
+		tailResultStart := len(body)
+		for tailResultStart > 0 && body[tailResultStart-1].kind == timelineRowEntry && body[tailResultStart-1].entry.Kind == "result" {
+			tailResultStart--
+		}
+		workAndReply := body[:tailResultStart]
+		trailingResults := body[tailResultStart:]
+		traceStats := s.collectTurnTraceStats(workAndReply, turnChanges)
+
+		// Detect interrupted or failed turn from runState or trailing result entries.
+		isInterruptedTurn := runState == domain.Interrupted
+		isFailedTurn := runState == domain.Failed
+		if !isInterruptedTurn && !isFailedTurn {
+			for _, tr := range trailingResults {
+				switch domain.State(tr.entry.Status) {
+				case domain.Interrupted:
+					isInterruptedTurn = true
+				case domain.Failed:
+					isFailedTurn = true
+				}
+			}
+		}
+
+		// Preserve any user-authored steering messages inline; never hide them inside a collapsed work group.
+		hasSteer := false
+		for _, b := range workAndReply {
+			if b.kind == timelineRowEntry && b.entry.Kind == "steer" {
+				hasSteer = true
+				break
+			}
+		}
+
+		// Interrupted turns emit ONE unified borderless bar (`timelineRowInterruptedBar`)
+		// holding all folded intermediate process steps (keeping user steering inline) plus
+		// the Continue action on the latest stopped turn.
+		if isInterruptedTurn {
+			var intrDetail domain.Entry
+			for _, tr := range trailingResults {
+				if strings.TrimSpace(tr.entry.Text) != "" {
+					intrDetail = tr.entry
+					break
+				}
+			}
+			var intrFolded []timelineRow
+			var intrInline []timelineRow
+			for _, b := range workAndReply {
+				if b.kind == timelineRowEntry && b.entry.Kind == "steer" {
+					intrInline = append(intrInline, b)
+				} else {
+					intrFolded = append(intrFolded, b)
+				}
+			}
+			intrFolded = s.partitionSettledWorkSegments(runID, intrFolded)
+			out = append(out, timelineRow{
+				kind:         timelineRowInterruptedBar,
+				key:          "work-hdr/" + runID,
+				runID:        runID,
+				entry:        intrDetail,
+				folded:       intrFolded,
+				duration:     duration,
+				traceStats:   traceStats,
+				showContinue: !hasActive && i >= len(raw),
+			})
+			out = append(out, intrInline...)
+			if turnChanges != nil {
+				out = append(out, timelineRow{
+					kind:        timelineRowChanges,
+					key:         "turn-changes/" + runID,
+					runID:       runID,
+					turnChanges: turnChanges,
+					changeTree:  buildChangeTree(turnChanges.Files),
+				})
+			}
+			continue
+		}
+
+		// Failed turns and steered turns keep steering messages, assistant replies, and
+		// failure notices visible directly, while folding intermediate tool/reasoning steps.
+		if isFailedTurn || hasSteer {
+			var fFolded []timelineRow
+			var fInline []timelineRow
+			for _, b := range workAndReply {
+				if b.kind == timelineRowEntry && (b.entry.Kind == "steer" || b.entry.Kind == "assistant") {
+					fInline = append(fInline, b)
+				} else {
+					fFolded = append(fFolded, b)
+				}
+			}
+			fFolded = s.partitionSettledWorkSegments(runID, fFolded)
+			out = append(out, timelineRow{
+				kind:       timelineRowWorkHeader,
+				key:        "work-hdr/" + runID,
+				runID:      runID,
+				folded:     fFolded,
+				duration:   duration,
+				traceStats: traceStats,
+			})
+			out = append(out, fInline...)
+			out = append(out, trailingResults...)
+			if turnChanges != nil {
+				out = append(out, timelineRow{
+					kind:        timelineRowChanges,
+					key:         "turn-changes/" + runID,
+					runID:       runID,
+					turnChanges: turnChanges,
+					changeTree:  buildChangeTree(turnChanges.Files),
+				})
+			}
+			continue
+		}
+
+		// Completed turn: collapse intermediate process (thoughts, tools, subagents, preambles)
+		// into ONE unified TurnSummary receipt and keep ONLY the final assistant output visible
+		// directly below it (clicking the receipt expands the full process on demand).
+		var interSteps []timelineRow
+		var finalReplies []timelineRow
+		if len(workAndReply) > 0 {
+			trailStart := len(workAndReply)
+			for trailStart > 0 && workAndReply[trailStart-1].kind == timelineRowEntry && workAndReply[trailStart-1].entry.Kind == "assistant" {
+				trailStart--
+			}
+			if trailStart < len(workAndReply) {
+				if trailStart > 0 {
+					interSteps = append([]timelineRow(nil), workAndReply[:trailStart]...)
+				}
+				finalReplies = append([]timelineRow(nil), workAndReply[trailStart:]...)
+				finalReplies[0].forceHeader = true
+			} else {
+				lastAsstIdx := -1
+				for k := len(workAndReply) - 1; k >= 0; k-- {
+					if workAndReply[k].kind == timelineRowEntry && workAndReply[k].entry.Kind == "assistant" {
+						lastAsstIdx = k
+						break
+					}
+				}
+				if lastAsstIdx >= 0 {
+					reply := workAndReply[lastAsstIdx]
+					reply.forceHeader = true
+					finalReplies = []timelineRow{reply}
+					interSteps = make([]timelineRow, 0, len(workAndReply)-1)
+					interSteps = append(interSteps, workAndReply[:lastAsstIdx]...)
+					interSteps = append(interSteps, workAndReply[lastAsstIdx+1:]...)
+				} else {
+					interSteps = append([]timelineRow(nil), workAndReply...)
+				}
+			}
+		}
+
+		// Surface failed/blocked hooks directly inline instead of hiding them inside folded work steps.
+		var failedHooks []timelineRow
+		if len(interSteps) > 0 {
+			filtered := interSteps[:0]
+			for _, step := range interSteps {
+				if step.kind == timelineRowEntry && isHookEntry(step.entry) && isHookFailed(step.entry) {
+					failedHooks = append(failedHooks, step)
+					continue
+				}
+				filtered = append(filtered, step)
+			}
+			interSteps = filtered
+		}
+
+		hasWorkReceipt := len(interSteps) > 0 || (len(warnings[runID]) > 0 && len(finalReplies) == 0) || (duration > 0 && len(warnings[runID]) == 0)
+		if hasWorkReceipt && len(finalReplies) > 0 {
+			// The settled TurnSummary receipt ("已工作 N 秒") directly above already displays
+			// the agent logo; avoid stacking a duplicate agent avatar header or popping +31px on settle.
+			finalReplies[0].forceHeader = false
+		}
+		if len(interSteps) > 0 {
+			interSteps = s.partitionSettledWorkSegments(runID, interSteps)
+			out = append(out, timelineRow{
+				kind:       timelineRowWorkHeader,
+				key:        "work-hdr/" + runID,
+				runID:      runID,
+				folded:     interSteps,
+				duration:   duration,
+				traceStats: traceStats,
+			})
+		} else if (len(warnings[runID]) > 0 && len(finalReplies) == 0) || (duration > 0 && len(warnings[runID]) == 0) {
+			out = append(out, timelineRow{
+				kind:       timelineRowWorkHeader,
+				key:        "work-hdr/" + runID,
+				runID:      runID,
+				duration:   duration,
+				traceStats: traceStats,
+			})
+		}
+		out = append(out, failedHooks...)
+		out = append(out, finalReplies...)
+		out = append(out, trailingResults...)
+		if turnChanges != nil {
+			out = append(out, timelineRow{
+				kind:        timelineRowChanges,
+				key:         "turn-changes/" + runID,
+				runID:       runID,
+				turnChanges: turnChanges,
+				changeTree:  buildChangeTree(turnChanges.Files),
+			})
+		}
+	}
+	if hasActive && !emittedActive {
+		if activeRun.State == domain.NeedsReconcile {
+			out = append(out, timelineRow{
+				kind:   timelineRowLiveStatus,
+				key:    "live-status/" + activeRun.ID,
+				runID:  activeRun.ID,
+				isLive: true,
+			})
+		} else {
+			out = append(out,
+				timelineRow{
+					kind:      timelineRowLiveTurnHeader,
+					key:       "live-turn-hdr/" + activeRun.ID,
+					runID:     activeRun.ID,
+					isLive:    true,
+					startedAt: activeRun.StartedAt,
+				},
+				timelineRow{
+					kind:      timelineRowWorkHeader,
+					key:       "live-init/" + activeRun.ID,
+					runID:     activeRun.ID,
+					isLive:    true,
+					startedAt: activeRun.StartedAt,
+				},
+			)
+		}
+	}
+	placeTurnWarnings(out, warnings)
+	out = placeTurnHooks(out, turnHooks)
+	return out
+}
+
+func placeTurnHooks(rows []timelineRow, hooksByRun map[string][]domain.Entry) []timelineRow {
+	if len(hooksByRun) == 0 {
+		return rows
+	}
+	// Prefer the turn's work/live bar so routine hooks stay unobtrusive alongside
+	// turn metadata; fall back to the assistant reply header if there was no work bar.
+	for i := range rows {
+		row := &rows[i]
+		if row.kind != timelineRowWorkHeader && row.kind != timelineRowLiveStatus && row.kind != timelineRowInterruptedBar {
+			continue
+		}
+		if entries := hooksByRun[row.runID]; len(entries) > 0 {
+			row.hooks = entries
+			delete(hooksByRun, row.runID)
+		}
+	}
+	for i := range rows {
+		if len(hooksByRun) == 0 {
+			break
+		}
+		row := &rows[i]
+		if row.kind != timelineRowEntry || row.entry.Kind != "assistant" {
+			continue
+		}
+		if entries := hooksByRun[row.runID]; len(entries) > 0 {
+			row.hooks = entries
+			row.forceHeader = true
+			delete(hooksByRun, row.runID)
+		}
+	}
+	// If any turn consisted solely of hooks (no tools, reasoning, or reply yet),
+	// emit a single compact grouped divider right after its leading input bubble.
+	if len(hooksByRun) == 0 {
+		return rows
+	}
+	out := make([]timelineRow, 0, len(rows)+len(hooksByRun))
+	for _, row := range rows {
+		out = append(out, row)
+		if row.kind == timelineRowEntry && row.entry.Kind == "input" {
+			if entries := hooksByRun[row.runID]; len(entries) > 0 {
+				out = append(out, timelineRow{
+					kind:  timelineRowHookGroup,
+					key:   "hook-grp/" + row.runID,
+					runID: row.runID,
+					hooks: entries,
+				})
+				delete(hooksByRun, row.runID)
+			}
+		}
+	}
+	for runID, entries := range hooksByRun {
+		if len(entries) > 0 {
+			out = append(out, timelineRow{
+				kind:  timelineRowHookGroup,
+				key:   "hook-grp/" + runID,
+				runID: runID,
+				hooks: entries,
+			})
+		}
+	}
+	return out
+}
+
+func placeTurnWarnings(rows []timelineRow, warnings map[string][]string) {
+	// For an active run, anchor warnings directly on its unified live work/status bar.
+	// Once settled, anchor warnings on the final visible reply header (or fall back to work header).
+	for i := range rows {
+		row := &rows[i]
+		if row.kind != timelineRowLiveStatus && !(row.kind == timelineRowWorkHeader && row.isLive) {
+			continue
+		}
+		if messages := warnings[row.runID]; len(messages) > 0 {
+			row.warnings = messages
+			delete(warnings, row.runID)
+		}
+	}
+	for _, kind := range [...]timelineRowKind{timelineRowEntry, timelineRowWorkHeader, timelineRowInterruptedBar} {
+		if len(warnings) == 0 {
+			return
+		}
+		for i := len(rows) - 1; i >= 0; i-- {
+			row := &rows[i]
+			if row.kind != kind || (kind == timelineRowEntry && row.entry.Kind != "assistant") {
+				continue
+			}
+			if messages := warnings[row.runID]; len(messages) > 0 {
+				row.warnings = messages
+				if kind == timelineRowEntry && !row.forceHeader {
+					// Avoid forcing a duplicate agent avatar header if an earlier assistant
+					// message or settled work receipt in the same turn already owns the header;
+					// the reply's footer hosts the warning icon cleanly instead.
+					hasTurnHeader := false
+					for j := 0; j < i; j++ {
+						if rows[j].runID != row.runID {
+							continue
+						}
+						if rows[j].kind == timelineRowWorkHeader || (rows[j].kind == timelineRowEntry && rows[j].entry.Kind == "assistant" && rows[j].forceHeader) {
+							hasTurnHeader = true
+							break
+						}
+					}
+					if !hasTurnHeader {
+						row.forceHeader = true
+					}
+				}
+				delete(warnings, row.runID)
+			}
+		}
+	}
+}
+
+func (s *desktop) runWorkTiming(runID string, history []domain.Entry) (time.Time, time.Duration, bool) {
+	if r, ok := s.run(runID); ok {
+		start := r.StartedAt
+		if start.IsZero() {
+			start = r.CreatedAt
+		}
+		switch r.State {
+		case domain.Dispatching, domain.Running, domain.Cancelling:
+			return start, 0, true
+		}
+		if !start.IsZero() && !r.FinishedAt.IsZero() && !r.FinishedAt.Before(start) {
+			return start, r.FinishedAt.Sub(start), false
+		}
+	}
+	if m, ok := usageForRun(history, runID); ok && m.DurationMs > 0 {
+		return time.Time{}, time.Duration(m.DurationMs) * time.Millisecond, false
+	}
+	return time.Time{}, 0, false
+}
+
+func formatWorkDuration(d time.Duration, zh bool, live bool) string {
+	if d < 0 {
+		d = 0
+	}
+	secs := int(d / time.Second)
+	if !live && d > 0 && secs == 0 {
+		if zh {
+			return "不到 1 秒"
+		}
+		return "<1s"
+	}
+	if secs < 60 {
+		if zh {
+			return fmt.Sprintf("%d 秒", secs)
+		}
+		return fmt.Sprintf("%ds", secs)
+	}
+	hours := secs / 3600
+	mins := (secs % 3600) / 60
+	remSecs := secs % 60
+	if hours > 0 {
+		if zh {
+			if mins > 0 {
+				return fmt.Sprintf("%d 小时 %d 分", hours, mins)
+			}
+			return fmt.Sprintf("%d 小时", hours)
+		}
+		if mins > 0 {
+			return fmt.Sprintf("%dh %dm", hours, mins)
+		}
+		return fmt.Sprintf("%dh", hours)
+	}
+	if zh {
+		if remSecs > 0 {
+			return fmt.Sprintf("%d 分 %d 秒", mins, remSecs)
+		}
+		return fmt.Sprintf("%d 分", mins)
+	}
+	if remSecs > 0 {
+		return fmt.Sprintf("%dm %ds", mins, remSecs)
+	}
+	return fmt.Sprintf("%dm", mins)
+}
+
+func (s *desktop) workHeaderLabel(d time.Duration, live bool) string {
+	zh := s.prefs.Language != "en"
+	if live {
+		dur := formatWorkDuration(d, zh, true)
+		if zh {
+			return "正在工作 " + dur
+		}
+		return "Working for " + dur
+	}
+	if d > 0 {
+		dur := formatWorkDuration(d, zh, false)
+		if zh {
+			return "已工作 " + dur
+		}
+		return "Worked for " + dur
+	}
+	return s.tr("Work details")
+}
+
+// liveRunElapsed is THE live run duration (turn header, sidebar card, title pill all read
+// it): now − StartedAt (or CreatedAt), refreshed every second.
+func liveRunElapsed(c *ui.Context, run domain.Run) (time.Duration, bool) {
+	start := run.StartedAt
+	if start.IsZero() {
+		start = run.CreatedAt
+	}
+	if start.IsZero() {
+		return 0, false
+	}
+	el := c.Now().Sub(start)
+	if el < 0 {
+		el = 0
+	}
+	c.After(time.Second)
+	return el, true
+}

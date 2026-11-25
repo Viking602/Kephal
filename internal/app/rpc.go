@@ -1,0 +1,304 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
+	"vortex/internal/workspace"
+)
+
+// ProbeParams optionally scopes a probe RPC call to a single runtime,
+// forces bypassing the cache, or returns immediately with cached entries only.
+type ProbeParams struct {
+	Runtime    string `json:"Runtime,omitempty"`
+	Force      bool   `json:"Force,omitempty"`
+	CachedOnly bool   `json:"CachedOnly,omitempty"`
+}
+
+type ThreadParams struct{ ThreadID string }
+type ProjectParams struct {
+	Path    string
+	InitGit bool
+}
+type ProjectCreateParams struct {
+	ParentDir string
+	Name      string
+}
+type ProjectCloneParams struct {
+	URL       string
+	ParentDir string
+}
+type ProjectRemoveParams struct {
+	ProjectID string
+}
+type ProjectUpdateParams struct {
+	ProjectID          string                `json:"ProjectID"`
+	Name               *string               `json:"Name,omitempty"`
+	Icon               *domain.ProjectIcon   `json:"Icon,omitempty"`
+	ResetIcon          bool                  `json:"ResetIcon,omitempty"`
+	Pinned             *bool                 `json:"Pinned,omitempty"`
+	Archived           *bool                 `json:"Archived,omitempty"`
+	DefaultRuntime     *string               `json:"DefaultRuntime,omitempty"`
+	DefaultModel       *string               `json:"DefaultModel,omitempty"`
+	DefaultEffort      *domain.EffortLevel   `json:"DefaultEffort,omitempty"`
+	DefaultServiceTier *domain.ServiceTier   `json:"DefaultServiceTier,omitempty"`
+	ResetModelDefaults bool                  `json:"ResetModelDefaults,omitempty"`
+	WorkspaceMode      *domain.WorkspaceMode `json:"WorkspaceMode,omitempty"`
+}
+type CreateParams struct {
+	ProjectID, Title, Runtime, Model, ProviderID string
+	PermissionMode                               domain.PermissionMode
+	Effort                                       domain.EffortLevel
+	ModelEfforts                                 map[string]domain.EffortLevel `json:"ModelEfforts,omitempty"`
+	ServiceTier                                  domain.ServiceTier
+	Orchestrator                                 *domain.OrchestratorConfig `json:"Orchestrator,omitempty"`
+	WorkspaceMode                                domain.WorkspaceMode       `json:"WorkspaceMode,omitempty"`
+}
+type TextParams struct {
+	ThreadID    string                   `json:"ThreadID"`
+	Text        string                   `json:"Text"`
+	Attachments []domain.Attachment      `json:"Attachments,omitempty"`
+	Skills      []domain.SkillInvocation `json:"Skills,omitempty"`
+}
+type RuntimeCommandsParams struct {
+	Runtime     string `json:"Runtime"`
+	Worktree    string `json:"Worktree,omitempty"`
+	ProjectPath string `json:"ProjectPath,omitempty"`
+}
+type RunParams struct{ RunID string }
+type EditRunParams struct{ RunID, Text string }
+type SteerParams struct{ RunID, Text string }
+type ApprovalParams struct{ ID, Digest, Decision string }
+type HistoryParams struct {
+	ThreadID string
+	Before   int64
+}
+type History struct {
+	Entries  []domain.Entry
+	HasOlder bool
+}
+type FileParams struct{ ThreadID, Path string }
+type SaveParams struct{ ThreadID, Path, Digest, Text string }
+type ArtifactParams struct{ ID string }
+type ConnectInfo struct{ Version, Backend string }
+type EventsParams struct {
+	After      int64
+	WaitMillis int
+}
+
+func params[T any](req ipc.Request) (T, error) {
+	var p T
+	if len(req.Params) == 0 {
+		return p, nil
+	}
+	if err := json.Unmarshal(req.Params, &p); err != nil {
+		return p, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
+	}
+	return p, nil
+}
+
+func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
+	if strings.HasPrefix(req.Method, "terminal.") {
+		return a.terminal(ctx, req)
+	}
+	if strings.HasPrefix(req.Method, "tool.") {
+		return a.tool(ctx, req)
+	}
+	switch req.Method {
+	case "ping":
+		return ConnectInfo{Version: "0.1.0", Backend: "vortex"}, nil
+	case "snapshot":
+		p, err := params[ThreadParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.db.Snapshot(ctx, p.ThreadID)
+	case "events":
+		p, err := params[EventsParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.events(ctx, p.After, p.WaitMillis)
+	case "history":
+		p, err := params[HistoryParams](req)
+		if err != nil {
+			return nil, err
+		}
+		entries, older, err := a.db.History(p.ThreadID, p.Before)
+		return History{Entries: entries, HasOlder: older}, err
+	case "probe":
+		p, err := params[ProbeParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.probeRuntimes(ctx, p), nil
+	case "runtime.commands":
+		p, err := params[RuntimeCommandsParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.runtimeCommands(p), nil
+	case "settings.get":
+		return a.settingsState(a.runtimeSettings()), nil
+	case "extensions.get":
+		p, err := params[ExtensionsQueryParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.buildExtensionsState(a.extensionSettings(), p.Worktree, p.ProjectPath, p.IncludeHost), nil
+	case "extensions.probe_mcp":
+		p, err := params[domain.MCPServerConfig](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.probeMCPServer(ctx, p), nil
+	case "extensions.test_hook":
+		p, err := params[TestHookParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.testExtensionHook(ctx, p), nil
+	case "extensions.skill.read":
+		p, err := params[SkillContentParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.readSkillContent(p)
+	case "usage.stats":
+		return a.db.UsageStats(ctx, time.Now())
+	case "runtime.install.status":
+		return a.installStatus(), nil
+	case "files", "file", "changes", "diff":
+		return a.workspace(ctx, req)
+	case "artifact":
+		p, err := params[ArtifactParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.db.Artifact(p.ID)
+	case "artifact.content":
+		p, err := params[ArtifactParams](req)
+		if err != nil {
+			return nil, err
+		}
+		artifact, err := a.db.Artifact(p.ID)
+		if err != nil {
+			return nil, err
+		}
+		content, err := workspace.LoadArtifact(a.dataDir, artifact)
+		return json.RawMessage(content), err
+	case "task.get":
+		p, err := params[TaskParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.db.Task(p.ID)
+	case "review.get":
+		p, err := params[TaskParams](req)
+		if err != nil {
+			return nil, err
+		}
+		review, err := a.db.Review(p.ID)
+		if err != nil {
+			return nil, err
+		}
+		task, err := a.db.Task(review.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		review.Stale = task.SnapshotID != review.SnapshotID || task.EvidenceID != review.EvidenceID ||
+			(review.Verdict.Decision == "accepted" && task.State != domain.TaskReady && task.State != domain.TaskAccepted)
+		return review, nil
+	case "thread.generate_title":
+		p, err := params[GenerateTitleParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.generateThreadTitle(ctx, p)
+	case "shutdown":
+		return a.beginShutdown(ctx, true)
+	}
+	if len(req.CommandID) < 8 || len(req.CommandID) > 128 {
+		return nil, fmt.Errorf("%w: a stable command ID is required", domain.ErrInvalid)
+	}
+	// Run remote git clone outside a.mu so concurrent turns/mutations never stall during network I/O.
+	if req.Method == "project.clone" {
+		return a.handleProjectClone(ctx, req)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	fingerprint := domain.Digest(append([]byte(req.Method+"\x00"), req.Params...))
+	saved, err := a.db.Receipt(req.CommandID, fingerprint)
+	if saved != nil || err != nil {
+		return saved, err
+	}
+	return a.mutation(ctx, req, fingerprint)
+}
+
+func (a *App) events(ctx context.Context, after int64, waitMillis int) ([]domain.Event, error) {
+	if after < 0 {
+		return nil, domain.ErrInvalid
+	}
+	if waitMillis == 0 {
+		waitMillis = 4000
+	}
+	timer := time.NewTimer(time.Duration(max(1, min(waitMillis, 4000))) * time.Millisecond)
+	defer timer.Stop()
+	for {
+		changed := a.db.Signal()
+		events, err := a.db.Events(ctx, after)
+		if len(events) > 0 || err != nil {
+			return events, err
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return events, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (a *App) workspace(ctx context.Context, req ipc.Request) (any, error) {
+	p, err := params[FileParams](req)
+	if err != nil {
+		return nil, err
+	}
+	t, err := a.db.Thread(p.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	switch req.Method {
+	case "files":
+		if p.Path == "" {
+			p.Path = "."
+		}
+		return workspace.ListFiles(t.Worktree, p.Path)
+	case "file":
+		return workspace.ReadFile(t.Worktree, p.Path)
+	case "changes":
+		return workspace.Changes(ctx, t)
+	default:
+		changes, err := workspace.Changes(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		for _, change := range changes {
+			if change.Path == p.Path {
+				return workspace.Diff(ctx, t, change)
+			}
+		}
+		return nil, domain.ErrNotFound
+	}
+}

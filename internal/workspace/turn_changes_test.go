@@ -151,3 +151,96 @@ func TestTurnChangesTracksIncrementalMultiTurnAndDirtyRepo(t *testing.T) {
 		t.Fatalf("expected new_card.go in Changes, got %+v", changes)
 	}
 }
+
+func TestTurnChangesExcludesUpstreamMergeResetAndBranchSync(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := initTurnTestRepo(t)
+	mustGit := func(args ...string) {
+		t.Helper()
+		if _, err := git(ctx, dir, args...); err != nil {
+			t.Fatalf("git %v failed: %v", args, err)
+		}
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create an upstream branch ahead with multiple unrelated files (simulating origin/main).
+	mustGit("checkout", "-b", "upstream-main")
+	writeFile("assets/brand/logo.svg", "<svg>v2</svg>\n")
+	writeFile("cmd/vortex/main.go", "package main\n\nfunc main() {}\n")
+	writeFile("internal/extensions/scanner.go", "package extensions\n\nfunc Scan() {}\n")
+	mustGit("add", "-A")
+	mustGit("commit", "-m", "upstream rebrand and extensions")
+
+	// Switch back to the older worktree branch.
+	mustGit("checkout", "main")
+	// Pre-existing dirty file before the turn starts.
+	writeFile("README.md", "line1\npre-existing dirty line\nline3\n")
+
+	// --- Scenario 1: fast-forward merge upstream-main, then edit ONLY internal/ui/chat.go ---
+	base1 := CaptureTurnBaseline(ctx, dir)
+	mustGit("merge", "--ff-only", "upstream-main")
+	writeFile("internal/ui/chat.go", "package ui\n\nfunc Chat() {\n\t// trim bottom gap\n}\n")
+
+	tc1, err := DiffTurn(ctx, base1)
+	if err != nil {
+		t.Fatalf("DiffTurn after ff merge failed: %v", err)
+	}
+	if len(tc1.Files) != 1 || tc1.Files[0].Path != "internal/ui/chat.go" || tc1.Added != 3 || tc1.Removed != 1 {
+		t.Fatalf("expected ONLY internal/ui/chat.go (+3 -1) after upstream ff merge (excluding upstream & pre-dirty README), got %+v", tc1)
+	}
+
+	// --- Scenario 2: create another upstream commit, merge it, edit AND commit 1 file in the same turn ---
+	mustGit("checkout", "upstream-main")
+	writeFile("scripts/package.ps1", "Write-Host build\n")
+	mustGit("add", "scripts/package.ps1")
+	mustGit("commit", "-m", "upstream script")
+	mustGit("checkout", "main")
+
+	base2 := CaptureTurnBaseline(ctx, dir)
+	mustGit("merge", "--ff-only", "upstream-main")
+	writeFile("internal/app/app.go", "package app\n\nfunc A() int { return 42 }\n")
+	mustGit("add", "internal/app/app.go")
+	mustGit("commit", "-m", "feat: update A")
+
+	tc2, err := DiffTurn(ctx, base2)
+	if err != nil {
+		t.Fatalf("DiffTurn after merge + local commit failed: %v", err)
+	}
+	if len(tc2.Files) != 1 || tc2.Files[0].Path != "internal/app/app.go" || tc2.Added != 1 || tc2.Removed != 1 {
+		t.Fatalf("expected ONLY locally committed internal/app/app.go (+1 -1), got %+v", tc2)
+	}
+
+	// --- Scenario 3: git reset --hard to upstream-main (discarding dirty README/chat) + edit 1 clean file ---
+	base3 := CaptureTurnBaseline(ctx, dir)
+	mustGit("reset", "--hard", "upstream-main")
+	writeFile("internal/app/app.go", "package app\n\nfunc A() int { return 99 }\n")
+
+	tc3, err := DiffTurn(ctx, base3)
+	if err != nil {
+		t.Fatalf("DiffTurn after reset --hard failed: %v", err)
+	}
+	if len(tc3.Files) != 1 || tc3.Files[0].Path != "internal/app/app.go" || tc3.Added != 1 || tc3.Removed != 1 {
+		t.Fatalf("expected ONLY internal/app/app.go (+1 -1) after reset --hard (excluding reset-discarded dirty files), got %+v", tc3)
+	}
+
+	// --- Scenario 4: pure branch switch / checkout during a turn reports 0 changed files ---
+	mustGit("reset", "--hard", "HEAD")
+	base4 := CaptureTurnBaseline(ctx, dir)
+	mustGit("checkout", "upstream-main")
+	tc4, err := DiffTurn(ctx, base4)
+	if err != nil {
+		t.Fatalf("DiffTurn after checkout failed: %v", err)
+	}
+	if len(tc4.Files) != 0 {
+		t.Fatalf("expected 0 changed files on pure branch switch, got %+v", tc4)
+	}
+}

@@ -11,12 +11,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"vortex/internal/domain"
 )
 
 const (
-	turnBaselineMaxFiles      = 600
+	turnBaselineMaxFiles      = 2000
 	turnBaselineMaxTotalBytes = 16 << 20 // 16 MiB RAM cap for pre-turn dirty text snapshots
 	turnLineCountMaxFileBytes = 4 << 20  // 4 MiB streaming cap for line counting / hashing
 )
@@ -31,10 +32,12 @@ type gitNumstat struct {
 // DiffTurn can compute the exact files and +added/-removed line counts modified
 // during a single agent turn, even in already-dirty local workspaces or multi-turn worktrees.
 type TurnBaseline struct {
-	Worktree   string
-	HasGit     bool
-	HeadCommit string
-	Dirty      map[string]turnBaselineFile
+	Worktree    string
+	HasGit      bool
+	HeadCommit  string
+	CapturedAt  time.Time
+	ReflogCount int
+	Dirty       map[string]turnBaselineFile
 }
 
 type turnBaselineFile struct {
@@ -62,10 +65,12 @@ func CaptureTurnBaseline(ctx context.Context, dir string) TurnBaseline {
 		return TurnBaseline{Worktree: dir}
 	}
 	base := TurnBaseline{
-		Worktree:   dir,
-		HasGit:     true,
-		HeadCommit: head,
-		Dirty:      make(map[string]turnBaselineFile),
+		Worktree:    dir,
+		HasGit:      true,
+		HeadCommit:  head,
+		CapturedAt:  time.Now(),
+		ReflogCount: gitReflogCount(ctx, dir),
+		Dirty:       make(map[string]turnBaselineFile),
 	}
 
 	var totalBytes int
@@ -111,8 +116,10 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 		return domain.TurnChanges{}, nil
 	}
 
+	diffBase, headShifted := resolveTurnDiffBase(ctx, base)
+
 	trackedStatus := make(map[string]string)
-	if raw, err := git(ctx, base.Worktree, "diff", "--relative", "--name-status", "-z", "--no-renames", "--no-ext-diff", base.HeadCommit, "--"); err == nil {
+	if raw, err := git(ctx, base.Worktree, "diff", "--relative", "--name-status", "-z", "--no-renames", "--no-ext-diff", diffBase, "--"); err == nil {
 		items := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
 		for i := 0; i+1 < len(items); i += 2 {
 			p := filepath.ToSlash(string(items[i+1]))
@@ -125,7 +132,7 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 	}
 
 	var numstats map[string]gitNumstat
-	if nsRaw, err := git(ctx, base.Worktree, "diff", "--relative", "--numstat", "-z", "--no-renames", "--no-ext-diff", base.HeadCommit, "--"); err == nil {
+	if nsRaw, err := git(ctx, base.Worktree, "diff", "--relative", "--numstat", "-z", "--no-renames", "--no-ext-diff", diffBase, "--"); err == nil {
 		numstats = parseGitNumstatZ(nsRaw)
 	}
 
@@ -140,8 +147,10 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 	}
 
 	seen := make(map[string]struct{}, len(base.Dirty)+len(trackedStatus)+len(untracked))
-	for p := range base.Dirty {
-		seen[p] = struct{}{}
+	if !headShifted {
+		for p := range base.Dirty {
+			seen[p] = struct{}{}
+		}
 	}
 	for p := range trackedStatus {
 		seen[p] = struct{}{}
@@ -283,6 +292,108 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 	}
 
 	return out, nil
+}
+
+func gitReflogCount(ctx context.Context, dir string) int {
+	raw, err := git(ctx, dir, "rev-list", "-g", "--count", "HEAD")
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func isAuthoredTurnCommitReflog(subject string) bool {
+	low := strings.ToLower(strings.TrimSpace(subject))
+	return low == "commit" ||
+		strings.HasPrefix(low, "commit:") ||
+		strings.HasPrefix(low, "commit (initial)") ||
+		strings.HasPrefix(low, "commit (amend)")
+}
+
+// resolveTurnDiffBase determines the commit to diff the post-turn working tree against.
+// Normally this is base.HeadCommit (including any local commits authored during the turn).
+// If HEAD moved during the turn via a non-commit history operation (such as git pull,
+// git merge --ff-only, git rebase, git reset, or git checkout), we advance the diff base
+// to the latest synced commit so upstream/branch-wide changes are never miscounted as
+// edits made during this turn.
+func resolveTurnDiffBase(ctx context.Context, base TurnBaseline) (string, bool) {
+	afterRaw, err := git(ctx, base.Worktree, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return base.HeadCommit, false
+	}
+	afterHead := strings.TrimSpace(string(afterRaw))
+	if afterHead == "" || afterHead == base.HeadCommit {
+		return base.HeadCommit, false
+	}
+
+	afterCount := gitReflogCount(ctx, base.Worktree)
+	limit := 64
+	delta := 0
+	if base.ReflogCount > 0 && afterCount > base.ReflogCount {
+		delta = afterCount - base.ReflogCount
+		limit = min(delta+1, 128)
+	}
+	if raw, err := git(ctx, base.Worktree, "log", "-g", "--format=%H%x00%gs", "-n", strconv.Itoa(limit), "HEAD"); err == nil {
+		lines := bytes.Split(bytes.TrimSpace(raw), []byte{'\n'})
+		parsed := 0
+		for i, line := range lines {
+			line = bytes.TrimSuffix(line, []byte{'\r'})
+			if len(line) == 0 {
+				continue
+			}
+			parts := bytes.SplitN(line, []byte{0}, 2)
+			if len(parts) != 2 {
+				continue
+			}
+			parsed++
+			hash := strings.TrimSpace(string(parts[0]))
+			subj := string(parts[1])
+			if delta > 0 && i >= delta {
+				return base.HeadCommit, false
+			}
+			if i > 0 && hash == base.HeadCommit {
+				return base.HeadCommit, false
+			}
+			if !isAuthoredTurnCommitReflog(subj) {
+				if hash != "" && hash != base.HeadCommit {
+					return hash, true
+				}
+				return base.HeadCommit, false
+			}
+		}
+		if parsed > 0 {
+			return base.HeadCommit, false
+		}
+	}
+
+	// Fallback when reflog is unavailable: if base.HeadCommit is no longer an ancestor
+	// of HEAD (branch switch / reset), diff against afterHead; otherwise skip commits
+	// committed strictly before this turn started.
+	if _, err := git(ctx, base.Worktree, "merge-base", "--is-ancestor", base.HeadCommit, afterHead); err != nil {
+		return afterHead, true
+	}
+	if !base.CapturedAt.IsZero() {
+		if raw, err := git(ctx, base.Worktree, "rev-list", "--format=%H%x00%ct", base.HeadCommit+".."+afterHead); err == nil {
+			cutoff := base.CapturedAt.Unix() - 1
+			for _, line := range bytes.Split(raw, []byte{'\n'}) {
+				parts := bytes.SplitN(bytes.TrimSpace(line), []byte{0}, 2)
+				if len(parts) != 2 {
+					continue
+				}
+				ts, err := strconv.ParseInt(strings.TrimSpace(string(parts[1])), 10, 64)
+				if err == nil && ts < cutoff {
+					if h := strings.TrimSpace(string(parts[0])); h != "" {
+						return h, true
+					}
+				}
+			}
+		}
+	}
+	return base.HeadCommit, false
 }
 
 func normalizeChangeStatus(st string) string {

@@ -247,8 +247,32 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 	if err := call("thread.create", "thr-def-001", CreateParams{ProjectID: proj.ID, Title: "Default local session", Runtime: "codex"}, &defaultThr); err != nil {
 		t.Fatalf("thread.create default: %v", err)
 	}
-	if defaultThr.Worktree != proj.Path || defaultThr.Branch != proj.Branch {
-		t.Fatalf("expected default session to bind directly to %q (%q), got %q (%q)", proj.Path, proj.Branch, defaultThr.Worktree, defaultThr.Branch)
+	if defaultThr.Worktree != proj.Path || defaultThr.Branch != proj.Branch || defaultThr.WorkspaceMode != "" {
+		t.Fatalf("expected default session to bind directly to %q (%q), got %q (%q) ws=%q", proj.Path, proj.Branch, defaultThr.Worktree, defaultThr.Branch, defaultThr.WorkspaceMode)
+	}
+
+	// Per-session opt-in: explicitly requesting WorkspaceWorktree on a default-local project creates an isolated worktree.
+	var optInThr domain.Thread
+	if err := call("thread.create", "thr-per-wt-001", CreateParams{
+		ProjectID:     proj.ID,
+		Title:         "Per-session opt-in worktree",
+		Runtime:       "codex",
+		WorkspaceMode: domain.WorkspaceWorktree,
+	}, &optInThr); err != nil {
+		t.Fatalf("thread.create per-session worktree: %v", err)
+	}
+	if optInThr.Worktree == proj.Path || optInThr.Branch != "vortex/"+optInThr.ID || optInThr.WorkspaceMode != domain.WorkspaceWorktree {
+		t.Fatalf("expected per-session worktree opt-in, got worktree=%q branch=%q ws=%q", optInThr.Worktree, optInThr.Branch, optInThr.WorkspaceMode)
+	}
+
+	// Invalid WorkspaceMode is rejected cleanly.
+	if err := call("thread.create", "thr-bad-ws-001", CreateParams{
+		ProjectID:     proj.ID,
+		Title:         "Invalid workspace mode",
+		Runtime:       "codex",
+		WorkspaceMode: domain.WorkspaceMode("invalid"),
+	}, nil); err == nil {
+		t.Fatal("expected error for invalid WorkspaceMode")
 	}
 
 	newName := "Vortex Custom"
@@ -298,11 +322,25 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 	if err := call("thread.create", "thr-wt-001", CreateParams{ProjectID: proj.ID, Title: "Opt-in worktree session", Runtime: "codex"}, &thr); err != nil {
 		t.Fatalf("thread.create: %v", err)
 	}
-	if thr.Worktree == proj.Path || thr.Branch != "vortex/"+thr.ID {
-		t.Fatalf("expected WorkspaceWorktree thread to create isolated worktree, got worktree=%q branch=%q", thr.Worktree, thr.Branch)
+	if thr.Worktree == proj.Path || thr.Branch != "vortex/"+thr.ID || thr.WorkspaceMode != domain.WorkspaceWorktree {
+		t.Fatalf("expected WorkspaceWorktree thread to create isolated worktree, got worktree=%q branch=%q ws=%q", thr.Worktree, thr.Branch, thr.WorkspaceMode)
 	}
 	if thr.Model != "gpt-6.2-sol" || thr.Effort != domain.EffortHigh || thr.ServiceTier != domain.TierFast {
 		t.Fatalf("expected thread to inherit project defaults, got model=%q effort=%q tier=%q", thr.Model, thr.Effort, thr.ServiceTier)
+	}
+
+	// Even when the project opted into worktree, a single session can explicitly opt back into WorkspaceLocal.
+	var localOverrideThr domain.Thread
+	if err := call("thread.create", "thr-loc-ovr-001", CreateParams{
+		ProjectID:     proj.ID,
+		Title:         "Per-session local override",
+		Runtime:       "codex",
+		WorkspaceMode: domain.WorkspaceLocal,
+	}, &localOverrideThr); err != nil {
+		t.Fatalf("thread.create local override: %v", err)
+	}
+	if localOverrideThr.Worktree != proj.Path || localOverrideThr.Branch != proj.Branch || localOverrideThr.WorkspaceMode != "" {
+		t.Fatalf("expected local override to bind directly to %q (%q), got %q (%q) ws=%q", proj.Path, proj.Branch, localOverrideThr.Worktree, localOverrideThr.Branch, localOverrideThr.WorkspaceMode)
 	}
 
 	// Resetting icon and model defaults clears them cleanly.

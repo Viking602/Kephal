@@ -538,7 +538,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 
 func nebulaKbd(c *ui.Context, label string, fg, border ui.Color) {
 	ui.Row(c).Height(18).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).Border(1, border).Children(func() {
-		ui.Text(c, label).Font(defaultAppFont).FontSize(10).TextColor(fg).SingleLine()
+		ui.Text(c, label).Font(defaultCodeFont).FontSize(10).TextColor(fg).SingleLine()
 	})
 }
 

@@ -1,0 +1,640 @@
+package ui
+
+import (
+	"context"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+)
+
+func (s *desktop) availableRuntimes() []string {
+	rts := domain.RegisteredRuntimes()
+	out := make([]string, 0, len(rts))
+	for _, desc := range rts {
+		if s.probes[desc.ID].Available {
+			out = append(out, desc.ID)
+		}
+	}
+	return out
+}
+
+func runtimeName(id string) string {
+	if desc, ok := domain.RuntimeByID(id); ok {
+		return desc.Name
+	}
+	if strings.EqualFold(strings.TrimSpace(id), "opencode") {
+		return "OpenCode"
+	}
+	return id
+}
+
+// orderedRuntimes returns all registered runtime IDs respecting user-configured AgentOrder,
+// with newly registered runtimes appended in registry order.
+func (s *desktop) orderedRuntimes() []string {
+	reg := domain.RegisteredRuntimes()
+	out := make([]string, 0, len(reg))
+	seen := make(map[string]bool, len(reg))
+	for _, id := range s.prefs.AgentOrder {
+		norm := strings.ToLower(strings.TrimSpace(id))
+		if norm != "" && domain.IsKnownRuntime(norm) && !seen[norm] {
+			out = append(out, norm)
+			seen[norm] = true
+		}
+	}
+	for _, desc := range reg {
+		if !seen[desc.ID] {
+			out = append(out, desc.ID)
+			seen[desc.ID] = true
+		}
+	}
+	return out
+}
+
+func (s *desktop) isAgentPinned(id string) bool {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	return slices.Contains(s.prefs.PinnedAgents, norm)
+}
+
+func (s *desktop) togglePinAgent(id string) {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if norm == "" {
+		return
+	}
+	if idx := slices.Index(s.prefs.PinnedAgents, norm); idx >= 0 {
+		s.prefs.PinnedAgents = slices.Delete(slices.Clone(s.prefs.PinnedAgents), idx, idx+1)
+		return
+	}
+	s.prefs.PinnedAgents = append(slices.Clone(s.prefs.PinnedAgents), norm)
+}
+
+func (s *desktop) isAgentHidden(id string) bool {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	return slices.Contains(s.prefs.HiddenAgents, norm)
+}
+
+func (s *desktop) setAgentHidden(id string, hidden bool) {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if norm == "" {
+		return
+	}
+	idx := slices.Index(s.prefs.HiddenAgents, norm)
+	if hidden {
+		if idx < 0 {
+			s.prefs.HiddenAgents = append(slices.Clone(s.prefs.HiddenAgents), norm)
+		}
+		return
+	}
+	if idx >= 0 {
+		s.prefs.HiddenAgents = slices.Delete(slices.Clone(s.prefs.HiddenAgents), idx, idx+1)
+	}
+}
+
+func (s *desktop) moveAgentOrder(id string, delta int) {
+	order := s.orderedRuntimes()
+	idx := slices.Index(order, strings.ToLower(strings.TrimSpace(id)))
+	if idx < 0 {
+		return
+	}
+	next := idx + delta
+	if next < 0 || next >= len(order) {
+		return
+	}
+	order[idx], order[next] = order[next], order[idx]
+	s.prefs.AgentOrder = order
+}
+
+func (s *desktop) ensureSettingsInit() {
+	rts := domain.RegisteredRuntimes()
+	if s.runtimeSettings.Runtimes == nil {
+		s.runtimeSettings = domain.DefaultRuntimeSettings()
+	}
+	if s.settingsDraft.Runtimes == nil {
+		s.settingsDraft = s.runtimeSettings.Clone()
+	}
+	if s.settingsEnvText == nil {
+		s.settingsEnvText = make(map[string]string, len(rts))
+		s.syncDraftEnvText()
+	}
+	if s.settingsRuntime == "" && len(rts) > 0 {
+		s.settingsRuntime = rts[0].ID
+	}
+	if s.settingsDataDir == "" {
+		s.settingsDataDir = s.client.DataDir
+	}
+	if s.installJobs == nil {
+		s.installJobs = make(map[string]app.InstallJob)
+	}
+	if s.installOptions == nil {
+		s.installOptions = make(map[string][]app.InstallOption, len(rts))
+		for _, desc := range rts {
+			s.installOptions[desc.ID] = app.InstallOptionsFor(desc.ID)
+		}
+	}
+}
+
+func (s *desktop) syncDraftEnvText() {
+	rts := domain.RegisteredRuntimes()
+	if s.settingsEnvText == nil {
+		s.settingsEnvText = make(map[string]string, len(rts))
+	}
+	for _, desc := range rts {
+		s.settingsEnvText[desc.ID] = agent.FormatEnvLines(s.settingsDraft.ConfigFor(desc.ID).Env)
+	}
+}
+
+func (s *desktop) openSettings(tab int, rt string) {
+	s.ensureSettingsInit()
+	if tab >= 0 {
+		s.settingsTab = tab
+	}
+	if rt != "" {
+		s.settingsRuntime = rt
+	}
+	s.settings = true
+	s.settingsPageAnim = settingsRevealAnim{}
+	s.settingsSubAnim = settingsRevealAnim{}
+	s.settingsQuotaEntered = time.Time{}
+	s.settingsSaved = false
+	s.settingsErr = ""
+	s.settingsTitleModelPopOpen = false
+	s.settingsUIFontPopOpen = false
+	s.settingsCodeFontPopOpen = false
+	if s.connected {
+		s.loadSettings()
+		s.loadInstallStatus()
+		if s.settingsTab == 4 {
+			s.loadUsageStats()
+		}
+		if s.settingsTab == 1 || s.settingsTab == 4 || len(s.probes) == 0 {
+			s.probe()
+		}
+	}
+}
+
+func (s *desktop) loadUsageStats() {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	go func() {
+		var stats domain.UsageStats
+		ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+		err := s.client.Call(ctx, "usage.stats", "", nil, &stats)
+		cancel()
+		if err != nil {
+			return
+		}
+		s.post(func() {
+			s.usageStats = stats
+			s.usageStatsLoaded = true
+		})
+	}()
+}
+
+func (s *desktop) anyInstallRunning() bool {
+	for _, j := range s.installJobs {
+		if j.State == app.InstallRunning {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *desktop) loadInstallStatus() {
+	if s.ctx == nil {
+		return
+	}
+	go func() {
+		var status app.InstallStatusResponse
+		err := s.client.Call(s.ctx, "runtime.install.status", "", nil, &status)
+		s.post(func() {
+			if err != nil {
+				return
+			}
+			s.ensureSettingsInit()
+			wasRunning := s.anyInstallRunning()
+			s.installJobs = status.Jobs
+			if len(status.Options) > 0 {
+				s.installOptions = status.Options
+			}
+			nowRunning := s.anyInstallRunning()
+			if nowRunning {
+				s.ensureInstallPoll()
+			} else if wasRunning {
+				s.probeForce()
+			}
+		})
+	}()
+}
+
+func (s *desktop) ensureInstallPoll() {
+	if s.installPolling || s.ctx == nil {
+		return
+	}
+	s.installPolling = true
+	go func() {
+		defer s.post(func() { s.installPolling = false })
+		ticker := time.NewTicker(450 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				var status app.InstallStatusResponse
+				err := s.client.Call(s.ctx, "runtime.install.status", "", nil, &status)
+				if err != nil {
+					return
+				}
+				running := false
+				for _, j := range status.Jobs {
+					if j.State == app.InstallRunning {
+						running = true
+						break
+					}
+				}
+				s.post(func() {
+					s.ensureSettingsInit()
+					s.installJobs = status.Jobs
+					if len(status.Options) > 0 {
+						s.installOptions = status.Options
+					}
+					if !running {
+						s.probeForce()
+					}
+				})
+				if !running {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (s *desktop) startInstall(rt, method string) {
+	s.startInstallAction(rt, method, s.probes != nil && s.probes[rt].Available)
+}
+
+func (s *desktop) startInstallAction(rt, method string, update bool) {
+	s.ensureSettingsInit()
+	s.installMethodMenu = false
+	if s.installJobs[rt].State == app.InstallRunning {
+		return
+	}
+	if method == "" {
+		method = "official"
+	}
+	actionName := "install"
+	msg := "Installing…"
+	if update {
+		actionName = "update"
+		msg = "Updating…"
+	}
+	s.installJobs[rt] = app.InstallJob{
+		Runtime:   rt,
+		Method:    method,
+		Action:    actionName,
+		State:     app.InstallRunning,
+		Message:   msg,
+		StartedAt: time.Now().UTC(),
+	}
+	if s.writes == nil {
+		return
+	}
+	var job app.InstallJob
+	s.call("runtime.install", app.InstallParams{Runtime: rt, Method: method, Update: update}, &job, func(err error) {
+		if err != nil {
+			s.installJobs[rt] = app.InstallJob{
+				Runtime: rt,
+				Method:  method,
+				Action:  actionName,
+				State:   app.InstallFailed,
+				Message: err.Error(),
+			}
+			return
+		}
+		s.installJobs[rt] = job
+		s.ensureInstallPoll()
+	})
+}
+
+func (s *desktop) cancelInstall(rt string) {
+	s.ensureSettingsInit()
+	if s.writes == nil {
+		j := s.installJobs[rt]
+		j.State = app.InstallCancelled
+		j.Message = "Installation cancelled."
+		s.installJobs[rt] = j
+		return
+	}
+	s.call("runtime.install.cancel", app.InstallParams{Runtime: rt}, nil, func(error) {
+		s.loadInstallStatus()
+	})
+}
+
+func (s *desktop) dismissInstallJob(rt string) {
+	if s.installJobs != nil && s.installJobs[rt].State != app.InstallRunning {
+		delete(s.installJobs, rt)
+	}
+}
+
+func (s *desktop) loadSettings() {
+	if s.ctx == nil {
+		return
+	}
+	go func() {
+		var state app.SettingsState
+		err := s.client.Call(s.ctx, "settings.get", "", nil, &state)
+		s.post(func() {
+			if err != nil {
+				return
+			}
+			dirty := s.settingsLoaded && s.settingsDirty()
+			s.runtimeSettings = state.Settings.Clone()
+			if state.DataDir != "" {
+				s.settingsDataDir = state.DataDir
+			}
+			s.settingsLoaded = true
+			if !dirty {
+				s.settingsDraft = s.runtimeSettings.Clone()
+				s.syncDraftEnvText()
+			} else {
+				s.settingsDraft.TitleGenerator = s.runtimeSettings.TitleGenerator
+			}
+		})
+	}()
+}
+
+func (s *desktop) draftSettingsForSave() (domain.RuntimeSettings, error) {
+	s.ensureSettingsInit()
+	out := s.settingsDraft.Clone()
+	for _, desc := range domain.RegisteredRuntimes() {
+		rt := desc.ID
+		cfg := out.ConfigFor(rt)
+		vars, err := agent.ParseEnvLines(s.settingsEnvText[rt])
+		if err != nil {
+			return out, err
+		}
+		cfg.Env = vars
+		out.Runtimes[rt] = cfg
+	}
+	return app.ValidateRuntimeSettings(out)
+}
+
+func (s *desktop) settingsDirty() bool {
+	s.ensureSettingsInit()
+	for _, desc := range domain.RegisteredRuntimes() {
+		rt := desc.ID
+		a := s.runtimeSettings.ConfigFor(rt)
+		b := s.settingsDraft.ConfigFor(rt)
+		if strings.TrimSpace(a.Executable) != strings.TrimSpace(b.Executable) ||
+			domain.NormalizePermissionMode(a.Mode) != domain.NormalizePermissionMode(b.Mode) ||
+			domain.NormalizeEffortLevel(a.Effort) != domain.NormalizeEffortLevel(b.Effort) ||
+			strings.TrimSpace(a.Model) != strings.TrimSpace(b.Model) ||
+			!reflect.DeepEqual(a.Orchestrator, b.Orchestrator) ||
+			strings.TrimSpace(a.ExtraArgs) != strings.TrimSpace(b.ExtraArgs) ||
+			strings.TrimSpace(agent.FormatEnvLines(a.Env)) != strings.TrimSpace(s.settingsEnvText[rt]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *desktop) saveRuntimeSettings() {
+	clean, err := s.draftSettingsForSave()
+	if err != nil {
+		s.settingsErr = err.Error()
+		s.settingsSaved = false
+		return
+	}
+	s.settingsErr = ""
+	s.settingsSaved = false
+	if s.writes == nil {
+		// Headless/demo mode: update locally
+		s.runtimeSettings = clean.Clone()
+		s.settingsDraft = clean.Clone()
+		s.syncDraftEnvText()
+		s.settingsSaved = true
+		return
+	}
+	s.settingsSaving = true
+	var state app.SettingsState
+	s.call("settings.save", clean, &state, func(err error) {
+		s.settingsSaving = false
+		if err != nil {
+			s.settingsErr = err.Error()
+			return
+		}
+		s.runtimeSettings = state.Settings.Clone()
+		s.settingsDraft = state.Settings.Clone()
+		s.syncDraftEnvText()
+		s.settingsSaved = true
+		s.settingsErr = ""
+		s.probe()
+	})
+}
+
+func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
+	s.ensureSettingsInit()
+	cleanCfg := domain.NormalizeTitleGeneratorConfig(cfg)
+	s.runtimeSettings.TitleGenerator = cleanCfg
+	s.settingsDraft.TitleGenerator = cleanCfg
+	if s.writes == nil {
+		return
+	}
+	next := s.runtimeSettings.Clone()
+	var state app.SettingsState
+	s.callQuiet("settings.save", next, &state, func(err error) {
+		if err != nil {
+			s.notice = err.Error()
+			return
+		}
+		s.runtimeSettings.TitleGenerator = state.Settings.TitleGenerator
+		s.settingsDraft.TitleGenerator = state.Settings.TitleGenerator
+	})
+}
+
+func (s *desktop) resetRuntimeDraft(rt string) {
+	s.ensureSettingsInit()
+	s.settingsDraft.Runtimes[rt] = domain.RuntimeConfig{Mode: domain.DefaultPermissionMode}
+	s.settingsEnvText[rt] = ""
+	s.settingsErr = ""
+	s.settingsSaved = false
+}
+
+func (s *desktop) pickExecutable(rt string) {
+	title := s.tr("Select CLI executable")
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: s.win, Directory: false, Title: title})
+		s.post(func() {
+			if err != nil {
+				s.settingsErr = err.Error()
+			} else if len(paths) > 0 {
+				s.ensureSettingsInit()
+				cfg := s.settingsDraft.ConfigFor(rt)
+				cfg.Executable = paths[0]
+				s.settingsDraft.Runtimes[rt] = cfg
+				s.settingsSaved = false
+				s.settingsErr = ""
+			}
+		})
+	}()
+}
+
+func (s *desktop) isProbingRuntime(rt string) bool {
+	if s.probingRT != nil && s.probingRT[rt] {
+		return true
+	}
+	return s.probing && len(s.probingRT) == 0
+}
+
+const (
+	quotaAutoRefreshInterval = 2 * time.Minute
+	quotaTurnRefreshCooldown = 15 * time.Second
+)
+
+func (s *desktop) quotaRefreshLoop() {
+	if s.ctx == nil {
+		return
+	}
+	ticker := time.NewTicker(quotaAutoRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if s.closing.Load() {
+				return
+			}
+			s.post(func() {
+				if s.connected && !s.closing.Load() {
+					s.probe()
+				}
+			})
+		}
+	}
+}
+
+func (s *desktop) refreshQuotaAfterRun(threadID string) {
+	if !s.connected || s.closing.Load() || s.ctx == nil {
+		return
+	}
+	rt := ""
+	for _, th := range s.snapshot.Threads {
+		if th.ID == threadID {
+			rt = strings.ToLower(strings.TrimSpace(th.Runtime))
+			break
+		}
+	}
+	if rt == "" {
+		return
+	}
+	if s.lastTurnQuotaProbe == nil {
+		s.lastTurnQuotaProbe = make(map[string]time.Time)
+	}
+	now := time.Now()
+	if prev, ok := s.lastTurnQuotaProbe[rt]; ok && now.Sub(prev) < quotaTurnRefreshCooldown {
+		return
+	}
+	s.lastTurnQuotaProbe[rt] = now
+	s.probeRuntimesWith([]string{rt}, true)
+}
+
+func (s *desktop) probe() {
+	s.probeWith(false)
+}
+
+func (s *desktop) probeForce() {
+	s.probeWith(true)
+}
+
+func (s *desktop) probeWith(force bool) {
+	rts := domain.RegisteredRuntimes()
+	ids := make([]string, 0, len(rts))
+	for _, desc := range rts {
+		ids = append(ids, desc.ID)
+	}
+	s.probeRuntimesWith(ids, force)
+}
+
+func (s *desktop) probeRuntimesWith(runtimeIDs []string, force bool) {
+	if s.ctx == nil || len(runtimeIDs) == 0 {
+		return
+	}
+	rts := domain.RegisteredRuntimes()
+	if s.probes == nil {
+		s.probes = make(map[string]agent.Info, len(rts))
+	}
+	if s.probingRT == nil {
+		s.probingRT = make(map[string]bool, len(rts))
+	}
+	// If local UI cache wasn't populated yet, hydrate immediately from the daemon's cached catalog
+	// (<1ms) while live per-runtime probes refresh silently in the background.
+	if !force && len(s.probes) == 0 {
+		go func() {
+			var cached map[string]agent.Info
+			if err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{CachedOnly: true}, &cached); err == nil && len(cached) > 0 {
+				s.post(func() {
+					if s.probes == nil {
+						s.probes = make(map[string]agent.Info, len(rts))
+					}
+					for k, v := range cached {
+						if cur, exists := s.probes[k]; !exists || len(cur.Models) == 0 {
+							s.probes[k] = v
+						}
+					}
+					s.runtimeCmdProbeGen++
+				})
+			}
+		}()
+	}
+	launched := false
+	for _, rt := range runtimeIDs {
+		rt := rt
+		if rt == "" || s.probingRT[rt] {
+			continue
+		}
+		s.probingRT[rt] = true
+		launched = true
+		go func() {
+			var data map[string]agent.Info
+			err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, Force: force}, &data)
+			s.post(func() {
+				delete(s.probingRT, rt)
+				s.probing = len(s.probingRT) > 0
+				if err == nil {
+					if s.probes == nil {
+						s.probes = make(map[string]agent.Info, len(rts))
+					}
+					for k, v := range data {
+						s.probes[k] = v
+					}
+					s.runtimeCmdProbeGen++
+					// If composer is open and waiting on real models (or holding a stale non-existent LastModel),
+					// hydrate it with the provider's real default model.
+					if info, ok := data[rt]; ok && len(info.Models) > 0 {
+						if s.composingNew && s.newRuntime == rt {
+							staleLast := s.newModel != "" && s.newModel == s.prefs.LastModel && !s.hasLiveModel(rt, s.newModel)
+							if s.newModel == "" || staleLast {
+								if cfgModel := strings.TrimSpace(s.runtimeSettings.ConfigFor(rt).Model); cfgModel != "" {
+									s.newModel = cfgModel
+								} else if def, ok := s.defaultModelFor(rt); ok {
+									s.newModel = def.ID
+								}
+							}
+						}
+					}
+				}
+			})
+		}()
+	}
+	if launched {
+		s.probing = true
+	}
+}

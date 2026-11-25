@@ -371,7 +371,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 		// ── Left: Brand Mark (Vortex v6 Strategy B) + Vortex + | + Project/Branch Chip + Nav ──
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 			vortexBrandMark(c, p, 17)
-			ui.Text(c, "Vortex").Font(defaultAppFont).FontSize(14).FontWeight(700).LetterSpacing(-0.2).
+			ui.Text(c, "Vortex").FontSize(14).FontWeight(650).LetterSpacing(-0.2).
 				TextColor(p.Text).SingleLine().Shrink(0)
 
 			var proj domain.Project
@@ -389,7 +389,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 					Background(p.SidebarControl).Border(1, p.Border).Children(func() {
 					projectBadge(c, proj, p.Dark, 18)
 					if projLabel != "" {
-						ui.Text(c, projLabel).Font(defaultAppFont).FontSize(12).FontWeight(640).
+						ui.Text(c, projLabel).FontSize(12).FontWeight(600).
 							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(168).Shrink(0)
 					}
 					if branchLabel != "" && branchLabel != projLabel {
@@ -398,7 +398,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 						}
 						ui.Row(c).Gap(3.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
 							ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).Shrink(0)
-							ui.Text(c, branchLabel).Font(defaultAppFont).FontSize(11.5).FontWeight(500).
+							ui.Text(c, branchLabel).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
 								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(148)
 						})
 					}
@@ -782,7 +782,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 					ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(22+topPad).Padding(topPad, 8, 2, 8).
 						AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
 						ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(600).TextColor(p.TextSubtle.Alpha(0.88)).SingleLine().Grow(1)
-						ui.Text(c, fmt.Sprintf("%d", len(g.threads))).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.70)).SingleLine()
+						ui.Text(c, fmt.Sprintf("%d", len(g.threads))).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.70)).SingleLine()
 					})
 					for _, th := range g.threads {
 						s.nebulaSessionRow(c, p, th, now, query)

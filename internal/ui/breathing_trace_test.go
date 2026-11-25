@@ -8,6 +8,7 @@ import (
 
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
 func TestV3ShellUnwrapAndToolClassification(t *testing.T) {
@@ -1500,7 +1501,21 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 		tt.Frame()
 	}
 
-	// 2. Click nested ExploreGroup ("探索") inside expanded turn -> verify smooth multi-frame expansion too.
+	// 2. Click nested collapsed tool segment ("调用了 4 个工具") inside expanded turn, then expand
+	//    nested ExploreGroup ("探索") -> verify smooth multi-frame expansion and 0 FPS rest at each level.
+	if err := tt.Click("调用了 4 个工具"); err != nil {
+		t.Fatalf("click nested tool segment: %v", err)
+	}
+	tt.Frame()
+	if len(v.disclosureAnims) == 0 {
+		t.Fatal("expected nested tool segment click to start disclosureAnim")
+	}
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if len(v.disclosureAnims) != 0 || tt.FramePending() {
+		t.Fatalf("nested tool segment expand must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FramePending())
+	}
 	if err := tt.Click("探索"); err != nil {
 		t.Fatalf("click nested ExploreGroup: %v", err)
 	}
@@ -1801,12 +1816,22 @@ func TestAGYEditLineCountsMergedDiffAndThinking(t *testing.T) {
 		t.Fatalf("expected clean merged unified diff for ×2 edits, got ok=%v:\n%s", okDiff, mergedDiff)
 	}
 
-	// Expand the settled turn receipt directly so we inspect thinking + edit rows + expanded diff.
+	// Expand the settled turn receipt first: tool calls stay folded inside "调用了 4 个工具" until clicked.
 	v.expanded["work-hdr/"+runID] = true
 	v.expanded["agy/e2"] = true // latest entry ID of the merged `nebula_sidebar.go ×2` row
 
 	tt := ui.NewTester(s.view, 1280, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("调用了 4 个工具") || tt.HasText("pill_helper.go") {
+		t.Fatalf("expected settled turn to fold tool calls into '调用了 4 个工具' until expanded, texts=%v", tt.Texts())
+	}
+
+	// Expand the nested tool segment to inspect merged edit counts + formatted unified diff.
+	v.expanded["work-seg/"+runID+"/0"] = true
 	tt.Frame()
 	for range 20 {
 		tt.Advance(16 * time.Millisecond)
@@ -1902,8 +1927,11 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 			})
 		}
 
-		// Start with the work header open so the ExploreGroup ("探索") and sibling row ("edit_target.go") are visible.
+		// Start with the work header (and nested settled tool segment) open so the ExploreGroup ("探索") and sibling row ("edit_target.go") are visible.
 		v.expanded["work-hdr/"+runID] = true
+		if !liveRun {
+			v.expanded["work-seg/"+runID+"/0"] = true
+		}
 
 		tt := ui.NewTester(s.view, 1280, 820)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -2174,5 +2202,140 @@ func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
 	tt.Advance(240 * time.Millisecond)
 	if !tt.HasText("nebula_sidebar.go") {
 		t.Fatalf("expanding tool segment should reveal individual tool details, texts=%v", tt.Texts())
+	}
+}
+
+func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	// 1. segmentLeadIcon MUST use Wrench for single/multi regular tool bars (never FileText/GitBranch),
+	//    and GitFork only when a segment contains solely subagents.
+	readRow := timelineRow{kind: timelineRowToolStep, tools: []domain.Entry{
+		{ID: "r1", Kind: "tool", Title: "read_file", Status: "completed", Text: `{"Path":"README.md"}`},
+	}}
+	gitRow := timelineRow{kind: timelineRowToolStep, tools: []domain.Entry{
+		{ID: "g1", Kind: "tool", Title: "Shell · git fetch origin --prune", Status: "completed (0)"},
+	}}
+	subRow := timelineRow{kind: timelineRowSubagentGroup, tools: []domain.Entry{
+		{ID: "sub1", Kind: "tool", Title: "invoke_subagent", Status: "completed", Text: `{"Role":"Audit"}`},
+	}}
+	if got := s.segmentLeadIcon([]timelineRow{readRow}); got != lucide.Wrench() {
+		t.Fatalf("single read_file collapsed tool bar must use lucide.Wrench(), got %v", got)
+	}
+	if got := s.segmentLeadIcon([]timelineRow{gitRow}); got != lucide.Wrench() {
+		t.Fatalf("single git collapsed tool bar must use lucide.Wrench(), got %v", got)
+	}
+	if got := s.segmentLeadIcon([]timelineRow{subRow}); got != lucide.GitFork() {
+		t.Fatalf("pure subagent segment bar should use lucide.GitFork(), got %v", got)
+	}
+
+	// 2. Settled completed turn with interleaved tools & thinking must keep tool spans folded
+	//    into "[Wrench] 调用了 N 个工具 >" bars when expanding "已工作 N 秒", instead of dumping
+	//    raw tool commands directly, and clicking "调用了 1 个工具" must glide open smoothly.
+	thID := s.selected
+	s.snapshot.Threads[0].Runtime = "agy"
+	const runID = "run-settled-tool-segs"
+	exitOK := 0
+	s.snapshot.Runs = []domain.Run{{
+		ID:         runID,
+		ThreadID:   thID,
+		Kind:       "agent",
+		State:      domain.Completed,
+		CreatedAt:  now.Add(-42 * time.Second),
+		StartedAt:  now.Add(-42 * time.Second),
+		FinishedAt: now,
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "st/in", RunID: runID, Kind: "input", Title: "User", Text: "提交代码并推送"},
+		{Seq: 2, ID: "st/t1", RunID: runID, Kind: "tool", Title: "Shell · git fetch origin --prune", Status: "completed (0)", ExitCode: &exitOK,
+			StartedAt: now.Add(-40 * time.Second), EndedAt: now.Add(-36700 * time.Millisecond), Text: ""},
+		{Seq: 3, ID: "st/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-36 * time.Second), EndedAt: now.Add(-33 * time.Second),
+			Text: "The user information reveals a rebranding, possibly affecting the application's configuration."},
+		{Seq: 4, ID: "st/t2", RunID: runID, Kind: "tool", Title: `Shell · Write-Output "=== .vortex worktree ==="`, Status: "completed (0)", ExitCode: &exitOK,
+			StartedAt: now.Add(-32 * time.Second), EndedAt: now.Add(-30300 * time.Millisecond), Text: "=== .vortex worktree ==="},
+		{Seq: 5, ID: "st/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-30 * time.Second), EndedAt: now.Add(-29 * time.Second),
+			Text: "Both active workspaces are clean, with no local changes, and are at the commit 96789de."},
+		{Seq: 6, ID: "st/asst", RunID: runID, Kind: "assistant", Title: "AGY", Status: "completed",
+			Text: "当前工作区没有任何待提交或待推送的修改。"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+
+	// Expand settled turn header ("已工作 42 秒"): thinking blocks & collapsed "调用了 1 个工具" bars appear,
+	// while raw commands ("fetch origin --prune" / "Write-Output") stay hidden inside their tool bars.
+	if err := tt.Click("已工作 42 秒"); err != nil {
+		t.Fatalf("click settled turn header: %v", err)
+	}
+	for range 26 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("expanded settled turn header must settle to 0 FPS")
+	}
+	if !tt.HasText("调用了 1 个工具") || !tt.HasText("思考了 3 秒") || !tt.HasText("思考了 1 秒") {
+		t.Fatalf("expected collapsed '调用了 1 个工具' bars interleaved with thinking blocks, texts=%v", tt.Texts())
+	}
+	if tt.HasText("fetch origin --prune") || tt.HasText("Write-Output") {
+		t.Fatalf("expanded settled turn must NOT dump raw tool commands directly before expanding tool segment, texts=%v", tt.Texts())
+	}
+
+	if dir := os.Getenv("AKIVLI_TOOL_SEG_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "settled-tool-segments-collapsed-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "settled-tool-segments-collapsed-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// Clicking the first "调用了 1 个工具" bar smoothly glides the sibling thinking block downward over >= 3 frames
+	// and reveals "fetch origin --prune" cleanly on a left rail at 0 FPS rest.
+	thinkBefore, okTB := tt.Find("思考了 3 秒")
+	if !okTB {
+		t.Fatal("missing '思考了 3 秒' anchor below first tool bar")
+	}
+	if err := tt.Click("调用了 1 个工具"); err != nil {
+		t.Fatalf("click collapsed tool segment: %v", err)
+	}
+	tt.Frame()
+	if len(v.disclosureAnims) == 0 {
+		t.Fatal("expected settled tool segment click to start disclosureAnim")
+	}
+	prevY := thinkBefore.Y
+	glideSteps := 0
+	for range 26 {
+		tt.Advance(16 * time.Millisecond)
+		if r, ok := tt.Find("思考了 3 秒"); ok {
+			if r.Y > prevY+1 {
+				glideSteps++
+			}
+			prevY = r.Y
+		}
+	}
+	if glideSteps < 3 {
+		t.Fatalf("expected smooth multi-frame glide when expanding settled tool segment, steps=%d", glideSteps)
+	}
+	if len(v.disclosureAnims) != 0 || tt.FramePending() {
+		t.Fatalf("expanded settled tool segment must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FramePending())
+	}
+	if !tt.HasText("fetch origin --prune") {
+		t.Fatalf("expected underlying git command visible after expanding tool segment, texts=%v", tt.Texts())
+	}
+	if dir := os.Getenv("AKIVLI_TOOL_SEG_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "settled-tool-segment-expanded-light", tt)
 	}
 }

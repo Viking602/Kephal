@@ -531,6 +531,40 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 			t.Fatalf("expected switched project proj-2, got %q", s.project)
 		}
 
+		// Verify new-session workspace mode defaults to local checkout (worktree OFF) and offers opt-in worktree for Git projects.
+		for i := range s.snapshot.Projects {
+			if s.snapshot.Projects[i].ID == "proj-2" {
+				s.snapshot.Projects[i].GitRoot = s.snapshot.Projects[i].Path
+				s.snapshot.Projects[i].BaseCommit = "46b9620f4ee3da35e1dfd355d29aebb66afa9678"
+			}
+		}
+		s.openNewFor("proj-2")
+		tt.Frame()
+		if s.newWorkspaceMode != domain.WorkspaceLocal {
+			t.Fatalf("expected default newWorkspaceMode=local, got %q", s.newWorkspaceMode)
+		}
+		if err := tt.Click("工作区: 当前工作副本"); err != nil {
+			t.Fatalf("click workspace mode selector: %v", err)
+		}
+		if !s.newWorkspaceMenuOpen || !tt.HasText("独立工作树") {
+			t.Fatalf("workspace mode popover did not open (open=%v)", s.newWorkspaceMenuOpen)
+		}
+		if err := tt.Click("独立工作树"); err != nil {
+			t.Fatalf("select isolated worktree option: %v", err)
+		}
+		if s.newWorkspaceMode != domain.WorkspaceWorktree || s.newWorkspaceMenuOpen {
+			t.Fatalf("expected newWorkspaceMode=worktree and menu closed, got mode=%q open=%v", s.newWorkspaceMode, s.newWorkspaceMenuOpen)
+		}
+		if err := tt.Click("工作区: 独立工作树"); err != nil {
+			t.Fatalf("re-open workspace mode selector: %v", err)
+		}
+		if err := tt.Click("当前工作副本"); err != nil {
+			t.Fatalf("switch back to local checkout option: %v", err)
+		}
+		if s.newWorkspaceMode != domain.WorkspaceLocal || s.newWorkspaceMenuOpen {
+			t.Fatalf("expected newWorkspaceMode=local and menu closed, got mode=%q open=%v", s.newWorkspaceMode, s.newWorkspaceMenuOpen)
+		}
+
 		// Also verify clicking the fused Codex pill on an active thread opens the v10/v11-light
 		// Model Picker directly, while the standalone Permission toolbar button opens permission mode (R-38).
 		s.composingNew = false
@@ -1701,12 +1735,19 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 		saveSnapshot(t, dir, "work-divider-collapsed", tt)
 	}
 
-	// Clicking "已工作 56 秒" must smoothly expand the folded reasoning & tool step!
+	// Clicking "已工作 56 秒" must smoothly expand the folded reasoning & collapsed tool bar
+	// without dumping raw tool names until the user clicks "调用了 1 个工具".
 	if err := tt.Click("已工作 56 秒"); err != nil {
 		t.Fatalf("click '已工作 56 秒' disclosure: %v", err)
 	}
-	if !tt.HasText("检查回归测试") || !tt.HasText("README.md") {
-		t.Fatal("expanding '已工作 56 秒' did not reveal folded reasoning & tool step")
+	if !tt.HasText("检查回归测试") || !tt.HasText("调用了 1 个工具") || tt.HasText("README.md") {
+		t.Fatalf("expanding '已工作 56 秒' should reveal reasoning + collapsed '调用了 1 个工具' bar (hiding raw tool name), texts=%v", tt.Texts())
+	}
+	if err := tt.Click("调用了 1 个工具"); err != nil {
+		t.Fatalf("click '调用了 1 个工具' disclosure: %v", err)
+	}
+	if !tt.HasText("README.md") {
+		t.Fatal("expanding '调用了 1 个工具' did not reveal underlying tool step")
 	}
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "work-divider-expanded", tt)
@@ -1835,6 +1876,34 @@ func TestComposerMessageLaunch(t *testing.T) {
 			tt.Frame()
 			if v.sentMessage.lift != 0 || !tt.HasText(message) {
 				t.Fatalf("expected the sent message to stay visible in the shorter pane, lift=%v", v.sentMessage.lift)
+			}
+
+			// Once the assistant replies to the sent message, the +96px send lift must release
+			// so finished replies do not sit ~200px above the composer.
+			s.prefs.ShowChecks = false
+			v.history = append(v.history, domain.Entry{
+				Seq: 7, ID: run.ID + "/asst", RunID: run.ID,
+				Kind: "assistant", Title: "AGY", Status: "completed",
+				Text: "已完成提交并核对远端分支状态。",
+			})
+			tt.Frame()
+			tt.Advance(250 * time.Millisecond)
+			tt.Frame()
+			if v.sentMessage.lift != 0 {
+				t.Fatalf("expected sentMessage.lift to release once assistant replies, got lift=%v", v.sentMessage.lift)
+			}
+			replyRect, okReply := tt.Find("已完成提交并核对远端分支状态。")
+			compAfter, okComp := tt.Find(s.tr("Message"))
+			if !okReply || !okComp {
+				t.Fatalf("missing settled reply or composer rect (reply=%v comp=%v)", okReply, okComp)
+			}
+			// compAfter.Y is the TextArea top (~14px inside the composer card); verify resting gap is compact (~75-115px to TextArea, ~60-100px to card border).
+			gapToInput := compAfter.Y - (replyRect.Y + replyRect.H)
+			if gapToInput > 125 || gapToInput < 40 {
+				t.Fatalf("expected compact resting gap above composer after reply, got %.1fpx (replyBottom=%.1f inputY=%.1f)", gapToInput, replyRect.Y+replyRect.H, compAfter.Y)
+			}
+			if !tc.reduce {
+				saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-after-reply-spacing", tt)
 			}
 		})
 	}
@@ -1979,8 +2048,10 @@ func TestTimelineVirtualizesExpandedTools(t *testing.T) {
 	if err := tt.Click("已工作 12 秒"); err != nil {
 		t.Fatal(err)
 	}
-	const group = "120 个文件"
-	if err := tt.Click(group); err != nil {
+	if err := tt.Click("调用了 120 个工具"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("探索"); err != nil {
 		t.Fatal(err)
 	}
 	if !tt.HasText("log-000.txt") || tt.HasText("log-119.txt") {
@@ -3037,6 +3108,7 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 		{Seq: 6, ID: "e2/live-fc", RunID: "run-edit-live", Kind: "tool", Title: "File changes", Status: "inProgress", Text: liveChunk1},
 	}
 	v.expanded["work-hdr/run-edit-done"] = true
+	v.expanded["work-seg/run-edit-done/0"] = true
 	v.expanded["e1/fc/group"] = true
 	v.expanded["e1/fc"] = true
 	v.expanded["work-hdr/run-edit-live"] = true
@@ -3517,6 +3589,11 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 	}
 	if !showsWorktreeContext(isolatedThread, optInProj) {
 		t.Fatal("opt-in isolated worktree session should show worktree context")
+	}
+	perSessionWT := isolatedThread
+	perSessionWT.WorkspaceMode = domain.WorkspaceWorktree
+	if !showsWorktreeContext(perSessionWT, localProj) {
+		t.Fatal("per-session opt-in worktree should show worktree context on default-local project")
 	}
 	sMenu := demoDesktop()
 	sMenu.prefs.Language = "zh-CN"

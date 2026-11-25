@@ -52,6 +52,12 @@ func TestWindowsProcessHidingFlags(t *testing.T) {
 	}
 }
 
+func TestDisableBackgroundThrottling(t *testing.T) {
+	if err := DisableBackgroundThrottling(); err != nil {
+		t.Fatalf("DisableBackgroundThrottling() failed on Windows: %v", err)
+	}
+}
+
 func TestCanonicalPathRestoresWindowsNTFSCasing(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "MixedCaseDir")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

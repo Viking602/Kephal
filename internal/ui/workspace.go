@@ -75,7 +75,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					Background(p.Canvas.Alpha(0.7)).Border(1, p.BorderSubtle).MinWidth(0)
 				pill.Children(func() {
 					ui.Icon(c, wsIcon).FontSize(12).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, label).Font(defaultAppFont).FontSize(11.5).FontWeight(580).TextColor(p.Text).
+					ui.Text(c, label).Font(p.CodeFont).FontSize(11.5).FontWeight(580).TextColor(p.Text).
 						SingleLine().Ellipsis("…").MinWidth(0)
 				})
 				if tip != "" {
@@ -455,7 +455,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			if !f.Directory {
 				if st, ok := changedMap[strings.ReplaceAll(f.Path, `\`, `/`)]; ok {
 					_, stFg := gitStatusPalette(p, st)
-					ui.Text(c, st).Font(defaultAppFont).FontSize(10.5).FontWeight(680).TextColor(stFg).SingleLine().Shrink(0)
+					ui.Text(c, st).Font(p.CodeFont).FontSize(10.5).FontWeight(680).TextColor(stFg).SingleLine().Shrink(0)
 				}
 			}
 			if f.Directory {
@@ -524,7 +524,7 @@ func (s *desktop) openFile(id, name string) {
 			if !result.Binary {
 				buf := editor.NewBuffer(result.Text)
 				buf.SetLanguage(editor.LanguageFor(result.Path))
-				pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: defaultAppFont, Size: 13}, SoftWrap: true}
+				pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true}
 			}
 		})
 	}()
@@ -552,12 +552,12 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 		})
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).MinWidth(0).Children(func() {
 			fileIconView(c, pv.file.Path, 14)
-			ui.Text(c, path.Base(pv.file.Path)).Font(defaultAppFont).FontSize(12).FontWeight(560).
+			ui.Text(c, path.Base(pv.file.Path)).Font(p.CodeFont).FontSize(12).FontWeight(560).
 				TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 			if isImgFile && imgSrc != nil {
 				if iw, ih := ui.ImageSize(imgSrc); iw > 0 && ih > 0 {
 					ui.Text(c, fmt.Sprintf("%d×%d", int(math.Round(float64(iw))), int(math.Round(float64(ih))))).
-						Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+						Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 				}
 			}
 			if dirty {
@@ -625,6 +625,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 		})
 		return
 	}
+	pv.edit.Font.Family = p.CodeFont
 	pv.edit.Theme = p.editorTheme(c.Theme())
 	editor.View(c.Key(pv.file.Path), pv.edit).Grow(1).FillWidth().MinHeight(0)
 }
@@ -713,7 +714,7 @@ func (s *desktop) openDiff(id, name string) {
 			if s.prefs.DiffSplit {
 				layoutMode = editor.DiffSplit
 			}
-			pv.diff = &editor.DiffState{Old: old, New: after, Font: ui.Font{Family: defaultAppFont, Size: 13}, Layout: layoutMode, Wrap: true}
+			pv.diff = &editor.DiffState{Old: old, New: after, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, Layout: layoutMode, Wrap: true}
 		})
 	}()
 }
@@ -738,7 +739,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			toolbarIconBtn(c, p, "changes-back", s.tr("Back to changes"), "", lucide.ChevronLeft(), false, false).
 				OnClick(func() { pv.diff, pv.diffPath, pv.binaryDiff = nil, "", false })
 			fileIconView(c, pv.diffPath, 14)
-			ui.Text(c, pv.diffPath).Font(defaultAppFont).FontSize(11.5).FontWeight(550).TextColor(p.Text).
+			ui.Text(c, pv.diffPath).Font(p.CodeFont).FontSize(11.5).FontWeight(550).TextColor(p.Text).
 				Grow(1).SingleLine().Ellipsis("…").MinWidth(0)
 			if p.Nebula {
 				// Spec 5.7, 22-turn-changes-diff / 23-side-by-side-diff: inline Unified / Split segmented control
@@ -822,20 +823,21 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 					}
 					ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).
 						BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Text(c, baseLbl).Font(defaultAppFont).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+						ui.Text(c, baseLbl).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
 					})
 					rightDiffLbl := s.tr("Current")
 					if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
 						rightDiffLbl = s.tr("Worktree")
 					}
 					ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, rightDiffLbl).Font(defaultAppFont).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
+						ui.Text(c, rightDiffLbl).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
 					})
 				})
 			}
 		} else {
 			pv.diff.Layout = editor.DiffUnified
 		}
+		pv.diff.Font.Family = p.CodeFont
 		pv.diff.Theme = p.editorTheme(c.Theme())
 		editor.DiffView(c.Key(pv.diffPath), pv.diff).Grow(1).FillWidth().MinHeight(0)
 		return
@@ -888,17 +890,17 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 				}
 				ui.Box(c).MinWidth(18).Height(18).Padding(0, 4).Radius(5).Center().Shrink(0).
 					Background(stBg).Border(1, stFg.Alpha(0.24)).Children(func() {
-					ui.Text(c, stTxt).Font(defaultAppFont).FontSize(10).FontWeight(680).TextColor(stFg).SingleLine()
+					ui.Text(c, stTxt).Font(p.CodeFont).FontSize(10).FontWeight(680).TextColor(stFg).SingleLine()
 				})
 				fileIconView(c, change.Path, 15)
 				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 					ui.Text(c, base).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
 					if dir != "." && dir != "" {
-						ui.Text(c, dir).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						ui.Text(c, dir).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 					}
 				})
 				if change.Binary {
-					ui.Text(c, s.tr("Binary")).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+					ui.Text(c, s.tr("Binary")).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 				} else {
 					renderDiffDeltaPair(c, p, change.Added, change.Removed, 11, 560)
 				}
@@ -940,7 +942,7 @@ func (s *desktop) runPanel(c *ui.Context, p palette, t domain.Thread) {
 							runtimeLogo(c, t.Runtime, 14)
 						}
 						ui.Text(c, name).FontSize(12.5).FontWeight(600).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine()
-						ui.Text(c, runItem.CreatedAt.Local().Format("15:04")).Font(defaultAppFont).FontFeatures("tnum").
+						ui.Text(c, runItem.CreatedAt.Local().Format("15:04")).Font(p.CodeFont).FontFeatures("tnum").
 							FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 					})
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -950,7 +952,7 @@ func (s *desktop) runPanel(c *ui.Context, p palette, t domain.Thread) {
 							Round: true,
 						})
 						if runItem.ArtifactID != "" {
-							ui.Text(c, runItem.ArtifactID[:min(12, len(runItem.ArtifactID))]).Font(defaultAppFont).
+							ui.Text(c, runItem.ArtifactID[:min(12, len(runItem.ArtifactID))]).Font(p.CodeFont).
 								FontSize(10.5).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface).Selectable()
 						}
 					})
@@ -992,7 +994,7 @@ func (s *desktop) checkBar(c *ui.Context, p palette, t domain.Thread) {
 						Prefix:      lucide.Terminal(),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Middle,
-					}).Label(s.tr("Verification command")).Font(defaultAppFont)
+					}).Label(s.tr("Verification command")).Font(p.CodeFont)
 				})
 				lobeBtn(c, p, "run-check", s.tr("Run check"), btnOpts{
 					Variant:  action.Primary,
@@ -1030,8 +1032,8 @@ func (s *desktop) checkBar(c *ui.Context, p palette, t domain.Thread) {
 						if cmdText == "" {
 							cmdText = r.Detail
 						}
-						ui.Text(c, cmdText).Font(defaultAppFont).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						ui.Text(c, r.CreatedAt.Local().Format("15:04")).Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+						ui.Text(c, cmdText).Font(p.CodeFont).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						ui.Text(c, r.CreatedAt.Local().Format("15:04")).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 					})
 				}
 				if shown == 0 {

@@ -20,11 +20,15 @@ type SpeedTracker struct {
 	serviceTier string
 
 	// Active generation time (excludes local tool execution pauses).
-	activeGen   time.Duration
-	stepStartAt time.Time
-	lastDeltaAt time.Time
-	inBurst     bool
-	inTool      bool
+	activeGen       time.Duration
+	stepActiveGen   time.Duration
+	stepStartAt     time.Time
+	lastDeltaAt     time.Time
+	gapOriginAt     time.Time
+	gapBurstStartAt time.Time
+	gapPending      time.Duration
+	inBurst         bool
+	inTool          bool
 
 	// Output token accounting:
 	//   liveOutputTokens = confirmedOut + round(pendingEstOut)
@@ -107,7 +111,20 @@ func (t *SpeedTracker) RecordDelta(now time.Time, delta string) {
 		t.inBurst = true
 		t.lastDeltaAt = now
 		// Seed a tiny initial slice so single-chunk bursts don't divide by 0.
-		t.activeGen += 60 * time.Millisecond
+		add := 60 * time.Millisecond
+		// If a single large chunk arrives already buffered (e.g. OS/pipe flush) rather
+		// than incremental token streaming, credit the elapsed step duration (up to 15s)
+		// so one buffered write never explodes tok/s.
+		if tok >= 30 && !t.stepStartAt.IsZero() {
+			if el := now.Sub(t.stepStartAt); el > add && el <= 15*time.Second {
+				add = el
+				t.gapOriginAt = t.stepStartAt
+				t.gapBurstStartAt = now
+				t.gapPending = 0
+			}
+		}
+		t.activeGen += add
+		t.stepActiveGen += add
 	} else {
 		dt := now.Sub(t.lastDeltaAt)
 		if dt < 0 {
@@ -115,9 +132,24 @@ func (t *SpeedTracker) RecordDelta(now time.Time, delta string) {
 		}
 		if dt <= 1800*time.Millisecond {
 			t.activeGen += dt
+			t.stepActiveGen += dt
 		} else {
-			// Gap > 1.8s indicates pause between steps; start a new generation burst.
-			t.activeGen += 60 * time.Millisecond
+			// Gap > 1.8s may be a pause between sub-bursts OR an OS/pipe stall that
+			// buffered tokens while the window was backgrounded. Seed 60ms now and
+			// remember the gap origin so a sudden <250ms buffered flood credits the
+			// real wall-clock stall duration instead of spiking tok/s.
+			const seed = 60 * time.Millisecond
+			t.activeGen += seed
+			t.stepActiveGen += seed
+			if dt <= 15*time.Second {
+				t.gapOriginAt = t.lastDeltaAt
+				t.gapBurstStartAt = now
+				t.gapPending = dt - seed
+			} else {
+				t.gapOriginAt = time.Time{}
+				t.gapBurstStartAt = time.Time{}
+				t.gapPending = 0
+			}
 		}
 		t.lastDeltaAt = now
 	}
@@ -125,6 +157,7 @@ func (t *SpeedTracker) RecordDelta(now time.Time, delta string) {
 	t.pendingEstOut += tok
 	t.window = append(t.window, speedSample{at: now, tok: tok})
 	t.pruneWindow(now)
+	t.reconcileBufferedBurst(now)
 
 	if wTPS := t.windowTPS(now); wTPS > 0 {
 		if t.emaTPS <= 0 {
@@ -132,6 +165,36 @@ func (t *SpeedTracker) RecordDelta(now time.Time, delta string) {
 		} else {
 			t.emaTPS = 0.45*wTPS + 0.55*t.emaTPS
 		}
+	}
+}
+
+// reconcileBufferedBurst detects when an OS/pipe stall (gap > 1.8s) is followed by a
+// tight buffered flood of chunks arriving within <250ms, and credits the real stall
+// duration into activeGen so both averageTPS and windowTPS stay accurate.
+func (t *SpeedTracker) reconcileBufferedBurst(now time.Time) {
+	if t.gapOriginAt.IsZero() || t.gapBurstStartAt.IsZero() || len(t.window) == 0 {
+		return
+	}
+	burstSpan := now.Sub(t.gapBurstStartAt)
+	if burstSpan >= 250*time.Millisecond {
+		// Streaming continued smoothly after the pause without a buffered flood.
+		t.gapOriginAt = time.Time{}
+		t.gapBurstStartAt = time.Time{}
+		t.gapPending = 0
+		return
+	}
+	var sum float64
+	for _, s := range t.window {
+		if !s.at.Before(t.gapBurstStartAt) {
+			sum += s.tok
+		}
+	}
+	// A buffered pipe drain dumps >=25 tokens inside <250ms (>250 tok/s over 150ms floor)
+	// immediately after a multi-second silence.
+	if sum >= 25 && sum/0.15 > 250 && t.gapPending > 0 {
+		t.activeGen += t.gapPending
+		t.stepActiveGen += t.gapPending
+		t.gapPending = 0
 	}
 }
 
@@ -144,6 +207,10 @@ func (t *SpeedTracker) PauseGeneration(now time.Time) {
 	t.inBurst = false
 	t.inTool = true
 	t.stepStartAt = time.Time{}
+	t.stepActiveGen = 0
+	t.gapOriginAt = time.Time{}
+	t.gapBurstStartAt = time.Time{}
+	t.gapPending = 0
 }
 
 // ResumeGeneration marks completion of local tool execution and start of the next
@@ -153,6 +220,10 @@ func (t *SpeedTracker) ResumeGeneration(now time.Time) {
 		now = time.Now()
 	}
 	t.inTool = false
+	t.stepActiveGen = 0
+	t.gapOriginAt = time.Time{}
+	t.gapBurstStartAt = time.Time{}
+	t.gapPending = 0
 	if t.stepStartAt.IsZero() {
 		t.stepStartAt = now
 	}
@@ -256,22 +327,25 @@ func (t *SpeedTracker) RecordExactUsageSample(now time.Time, step, threadTotal d
 
 	if deltaOut > 0 {
 		t.confirmedOut += deltaOut
-		// If the model produced hidden reasoning tokens without emitting text deltas,
-		// credit the step's active generation window so tok/s reflects real speed.
-		if t.pendingEstOut < float64(deltaOut)*0.35 && !t.stepStartAt.IsZero() && !t.inTool {
+		// If the model produced hidden reasoning tokens or buffered output without
+		// emitting proportional live text deltas, credit only the uncounted portion
+		// of this step's wall duration so multi-step turns and background stalls
+		// reflect true generation speed.
+		if t.pendingEstOut < float64(deltaOut)*0.55 && !t.stepStartAt.IsZero() && !t.inTool {
 			stepDur := now.Sub(t.stepStartAt)
-			if stepDur > 0 && stepDur < 45*time.Second {
-				// Credit only the portion not already counted in activeGen during this step.
-				if t.activeGen < stepDur {
-					t.activeGen = stepDur
-				}
+			if stepDur > t.stepActiveGen && stepDur < 10*time.Minute {
+				t.activeGen += stepDur - t.stepActiveGen
 			}
 		}
 	} else if t.pendingEstOut > 0 {
 		t.confirmedOut += int64(math.Round(t.pendingEstOut))
 	}
 	t.pendingEstOut = 0
+	t.stepActiveGen = 0
 	t.inBurst = false
+	t.gapOriginAt = time.Time{}
+	t.gapBurstStartAt = time.Time{}
+	t.gapPending = 0
 	t.stepStartAt = now
 
 	if deltaIn > 0 {
@@ -319,10 +393,13 @@ func (t *SpeedTracker) RecordStreamUsage(now time.Time, u domain.UsageMetrics, f
 	if now.IsZero() {
 		now = time.Now()
 	}
+	var deltaOut int64
 	if final {
+		if u.OutputTokens > t.confirmedOut {
+			deltaOut = u.OutputTokens - t.confirmedOut
+		}
 		if u.OutputTokens > 0 {
 			t.confirmedOut = u.OutputTokens
-			t.pendingEstOut = 0
 		}
 		if u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 || u.TotalTokens > 0 {
 			t.inputTokens = u.InputTokens
@@ -336,8 +413,8 @@ func (t *SpeedTracker) RecordStreamUsage(now time.Time, u domain.UsageMetrics, f
 		}
 	} else {
 		if u.OutputTokens > t.confirmedOut {
+			deltaOut = u.OutputTokens - t.confirmedOut
 			t.confirmedOut = u.OutputTokens
-			t.pendingEstOut = 0
 		}
 		if u.InputTokens > t.inputTokens {
 			t.inputTokens = u.InputTokens
@@ -353,6 +430,20 @@ func (t *SpeedTracker) RecordStreamUsage(now time.Time, u domain.UsageMetrics, f
 		} else if sum := t.inputTokens + t.cacheReadTokens + t.cacheWriteTokens + t.confirmedOut; sum > t.totalTokens {
 			t.totalTokens = sum
 		}
+	}
+	if deltaOut > 0 {
+		if t.pendingEstOut < float64(deltaOut)*0.55 && !t.stepStartAt.IsZero() && !t.inTool {
+			stepDur := now.Sub(t.stepStartAt)
+			if stepDur > t.stepActiveGen && stepDur < 10*time.Minute {
+				t.activeGen += stepDur - t.stepActiveGen
+			}
+		}
+		t.pendingEstOut = 0
+		t.stepActiveGen = 0
+		t.inBurst = false
+		t.gapOriginAt = time.Time{}
+		t.gapPending = 0
+		t.stepStartAt = now
 	}
 	if u.ContextTokens > 0 {
 		t.contextTokens = u.ContextTokens
@@ -489,6 +580,14 @@ func (t *SpeedTracker) windowTPS(now time.Time) float64 {
 	span := last.Sub(t.window[0].at)
 	if span < 150*time.Millisecond {
 		span = 150 * time.Millisecond
+	}
+	// If a multi-second silence just ended with a tight buffered pipe flood (<250ms),
+	// measure throughput over the real stall-to-flush span rather than dividing a giant
+	// buffered dump by the 150ms minimum floor.
+	if !t.gapOriginAt.IsZero() && !t.gapBurstStartAt.IsZero() && last.Sub(t.gapBurstStartAt) < 250*time.Millisecond && sum >= 25 && sum/span.Seconds() > 250 {
+		if stallSpan := last.Sub(t.gapOriginAt); stallSpan > span && stallSpan <= 15*time.Second {
+			span = stallSpan
+		}
 	}
 	return sum / span.Seconds()
 }

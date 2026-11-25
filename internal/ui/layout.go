@@ -47,6 +47,8 @@ func panelRevealProgress(el ui.Element, key string, open, reduceMotion, resetNow
 }
 
 func (s *desktop) view(c *ui.Context) {
+	s.beginViewFrame(c)
+	defer s.endViewFrame()
 	_, p := s.applyTheme(c)
 	// Defense-in-depth: if the active thread changed via any path, ensure all
 	// session-scoped sidebars/drawers close immediately without cross-thread ghosting.
@@ -86,7 +88,7 @@ func (s *desktop) view(c *ui.Context) {
 	if !s.settings && c.Shortcut(ui.Cmd, ui.KeyComma) {
 		s.openSettings(-1, "")
 	}
-	if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
+	if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && !s.newWorkspaceMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
 		s.composingNew = false
 		s.triggerSessionSwitch("", t.ID)
 		if s.writes == nil || s.session(t.ID).timelineLoaded {
@@ -695,7 +697,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 					} else {
 						ui.Row(c).Height(18).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).
 							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-							ui.Text(c, shortcut("K")).Font(defaultAppFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(c, shortcut("K")).Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
 						})
 					}
 				})
@@ -1522,7 +1524,7 @@ func showsWorktreeContext(t domain.Thread, proj domain.Project) bool {
 	if !isIsolatedWorktree(t, proj) {
 		return false
 	}
-	return proj.EffectiveWorkspaceMode() == domain.WorkspaceWorktree || t.TaskID != ""
+	return t.WorkspaceMode == domain.WorkspaceWorktree || proj.EffectiveWorkspaceMode() == domain.WorkspaceWorktree || t.TaskID != ""
 }
 
 // splitAutoWorktreeBranch detects Vortex's auto-generated worktree branches ("vortex/<id>").
@@ -2176,7 +2178,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 						})
 						if s.confirmPath != "" {
 							ui.Row(c).FillWidth().Padding(8, 12).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-								ui.Text(c, s.confirmPath).Font(defaultAppFont).FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
+								ui.Text(c, s.confirmPath).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
 							})
 						}
 						ui.Row(c).FillWidth().Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {

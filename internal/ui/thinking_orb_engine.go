@@ -1083,7 +1083,7 @@ func agentOrb(
 				fs := max(float32(7.5), sp.ss*0.36)
 				el.Children(func() {
 					ui.Box(c).Absolute().Left(sp.x-sp.ss*0.5).Top(sp.y-sp.ss*0.5).Size(sp.ss, sp.ss).Center().IgnoreInput(true).Children(func() {
-						ui.Text(c, fmt.Sprintf("+%d", overflow)).Font(defaultAppFont).FontFeatures("tnum").
+						ui.Text(c, fmt.Sprintf("+%d", overflow)).FontFeatures("tnum").
 							FontSize(fs).FontWeight(650).TextColor(fg).SingleLine()
 					})
 				})
@@ -1229,7 +1229,7 @@ func stackedSubagentLogos(c *ui.Context, p palette, key string, subs []satOrbSpe
 			ov := ui.Box(c).Height(badgeSize).MinWidth(badgeSize).Padding(0, 4).Radius(badgeSize*0.5).Center().Shrink(0).
 				Margin(0, 0, 0, -badgeSize*0.22).Background(p.PanelOpaque).Border(1.2, p.BorderStrong)
 			ov.Children(func() {
-				ui.Text(c, fmt.Sprintf("+%d", overflow)).Font(defaultAppFont).FontFeatures("tnum").
+				ui.Text(c, fmt.Sprintf("+%d", overflow)).Font(p.CodeFont).FontFeatures("tnum").
 					FontSize(max(float32(8.5), badgeSize*0.52)).FontWeight(650).TextColor(p.Text).SingleLine()
 			})
 		}

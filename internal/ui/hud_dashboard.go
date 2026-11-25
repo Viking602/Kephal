@@ -1,0 +1,1847 @@
+package ui
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+)
+
+// ============================================================================
+// 5. Settings → Usage & Stats: Horizontal Quota Deck + Reset Schedule + Telemetry Bento
+// ============================================================================
+
+func animatedFluidFuelBar(c *ui.Context, key string, height, pct float32, enterAt time.Time, delay time.Duration, fillCol, trackCol ui.Color) ui.Element {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	el := ui.Box(c.Key(key)).FillWidth().Height(height)
+	shown := el.AnimateTo("bar", pct, hudBarAnim)
+	reduceMotion := c.Preferences().ReduceMotion
+	const enterDur = 420 * time.Millisecond
+	el.Draw(func(pt *ui.Painter, r ui.Rect) {
+		val := shown
+		glintAlpha := float32(0)
+		if !reduceMotion && !enterAt.IsZero() {
+			elapsed := pt.Now().Sub(enterAt) - delay
+			if elapsed < enterDur {
+				t := float64(0)
+				if elapsed > 0 {
+					t = float64(elapsed) / float64(enterDur)
+				}
+				inv := 1.0 - t
+				eased := 1.0 - inv*inv*inv
+				val = shown * float32(eased)
+				// Soft specular leading sheen that rises quickly and fades cleanly to 0 at rest.
+				glintAlpha = float32(math.Sin(t*math.Pi)) * 0.48
+				pt.AnimationFrameRate(60)
+			}
+		}
+		rad := r.H / 2
+		pt.Fill(r, trackCol, rad)
+		if val > 0.2 {
+			w := min(r.W, max(r.H, r.W*(val/100)))
+			fillR := ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}
+			pt.Fill(fillR, fillCol, rad)
+			if glintAlpha > 0.02 && w > r.H*2 {
+				glintW := min(w*0.35, float32(44))
+				pt.FillGradient(ui.Rect{X: r.X + w - glintW, Y: r.Y, W: glintW, H: r.H}, ui.LinearGradient{
+					Angle: 90,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(255, 255, 255, 0), At: 0},
+						{Color: ui.RGBA(255, 255, 255, glintAlpha), At: 0.72},
+						{Color: ui.RGBA(255, 255, 255, 0), At: 1},
+					},
+				}, rad)
+			}
+		}
+	})
+	return el
+}
+
+func agentBrandHue(p palette, rt string) ui.Color {
+	switch strings.ToLower(strings.TrimSpace(rt)) {
+	case "codex":
+		return ui.Hex("#10B981")
+	case "claude":
+		return ui.Hex("#EA580C")
+	case "agy":
+		return p.Accent
+	default:
+		return p.TextMuted
+	}
+}
+
+func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) {
+	items := s.collectQuotaOverviews(p)
+	now := c.Now()
+	if !s.quotaCockpitOpen {
+		s.quotaCockpitOpen = true
+		s.quotaCockpitEntered = now
+	}
+
+	hasQuotaRT := make(map[string]bool, len(items))
+	for _, it := range items {
+		hasQuotaRT[it.Runtime] = true
+	}
+
+	// Collect available/logged-in providers that don't report first-party quota buckets
+	// (e.g. Claude Code via a custom proxy/API endpoint) so all installed agents remain visible.
+	type connectedNoQuota struct {
+		rt       string
+		endpoint string
+		plan     string
+		note     string
+		models   int
+	}
+	var customProviders []connectedNoQuota
+	for _, rtDesc := range domain.RegisteredRuntimes() {
+		rt := rtDesc.ID
+		if hasQuotaRT[rt] {
+			continue
+		}
+		info, ok := s.probes[rt]
+		if !ok || !info.Available {
+			continue
+		}
+		ep := ""
+		plan := ""
+		if info.Account != nil {
+			ep = strings.TrimSpace(info.Account.Endpoint)
+			plan = strings.TrimSpace(info.Account.Plan)
+			if plan == "" {
+				plan = s.authMethodDisplay(rt, info.Account.AuthMethod)
+			}
+		}
+		note := ""
+		if info.Quota != nil {
+			note = info.Quota.Note
+		}
+		if note == "" && info.Account != nil && info.Account.LoggedIn &&
+			((rt == "codex" && info.Account.AuthMethod == "chatgpt") || rt == "agy") {
+			note = "No live quota reported yet."
+		}
+		customProviders = append(customProviders, connectedNoQuota{
+			rt:       rt,
+			endpoint: ep,
+			plan:     plan,
+			note:     note,
+			models:   len(info.Models),
+		})
+	}
+
+	if len(items) == 0 && len(customProviders) == 0 {
+		ui.Row(c).FillWidth().Padding(16, 18).Gap(12).Radius(14).Clip().AlignItems(ui.Center).
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
+			ui.Icon(c, lucide.Gauge()).FontSize(18).TextColor(p.IconMuted).Shrink(0)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, s.tr("Quota overview")).FontSize(13.5).FontWeight(600).TextColor(p.Text)
+				ui.Text(c, s.tr("No live quota reported yet.")).FontSize(12).TextColor(p.TextMuted)
+			})
+			settingsGlassButton(c, p, "usage-refresh-quota", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.probing, false, func() {
+				s.probeForce()
+				s.loadUsageStats()
+			})
+		})
+		return
+	}
+
+	if p.Nebula {
+		// Spec 5.10, 36-settings-usage-cockpit: side-by-side 270° dual-dial (96px, stroke 7) provider cockpit cards!
+		trackCol := p.Border.Alpha(0.40)
+		if p.Dark {
+			trackCol = p.BorderStrong.Alpha(0.42)
+		}
+		deckRow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch)
+		if narrow {
+			deckRow.Column()
+		}
+		deckRow.Children(func() {
+			for idx, it := range items {
+				item := it
+				stagger := time.Duration(idx) * 45 * time.Millisecond
+				card := ui.Column(c.Key("quota-cockpit-card-"+item.Runtime)).Padding(14, 16).Gap(12).Radius(14).Clip().
+					Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+					Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
+				if !narrow {
+					card.Grow(1).Basis(0).MinWidth(0)
+				} else {
+					card.FillWidth()
+				}
+				if card.Hovered() {
+					s.hoveredQuotaRT = item.Runtime
+					card.BorderColor(p.Accent.Alpha(0.50)).Shadow(0, 4, 16, 0, p.Accent.Alpha(0.10))
+				}
+				card.Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						agentTileBadge(c, item.Runtime, p.Dark, 22, false)
+						ui.Text(c, item.Name).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
+						sub := item.Plan
+						if sub == "" {
+							sub = item.Email
+						}
+						if sub != "" {
+							ui.Text(c, sub).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						} else {
+							ui.Spacer(c)
+						}
+						nebulaStatusPill(c, item.StatusText, item.StatusFg)
+					})
+
+					// Up to 2 primary 270° 96px dials (5h + Weekly / primary model group buckets)
+					shownBuckets := item.PrimaryBuckets
+					if len(shownBuckets) == 0 {
+						shownBuckets = item.Buckets
+					}
+					if len(shownBuckets) > 2 {
+						shownBuckets = shownBuckets[:2]
+					}
+					ui.Row(c).FillWidth().Justify(ui.SpaceEvenly).AlignItems(ui.Center).Gap(10).Padding(4, 0).Children(func() {
+						for bi, b := range shownBuckets {
+							rem := quotaRemainingPct(b)
+							dialCol := hudHealthColor(p, rem)
+							winLbl := s.formatBucketWindowLabel(b)
+							resetStr := s.formatResetCountdown(b.ResetsAt, now)
+							ui.Column(c).AlignItems(ui.Center).Gap(8).Children(func() {
+								cockpitArcGauge(c, fmt.Sprintf("neb-dial-%s-%d", item.Runtime, bi), 96, 7, float32(rem), s.quotaCockpitEntered, stagger+time.Duration(bi)*40*time.Millisecond, dialCol, trackCol, func() {
+									ui.Column(c).AlignItems(ui.Center).Gap(1).Children(func() {
+										ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(19).FontWeight(700).
+											FontFeatures("tnum").TextColor(p.Text).SingleLine()
+										ui.Text(c, winLbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+									})
+								})
+								if resetStr != "" {
+									ui.Text(c, resetStr).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(148)
+								}
+							})
+						}
+					})
+					if item.Credits != "" || item.ResetCredits > 0 {
+						ui.Row(c).FillWidth().Justify(ui.Center).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+							if item.Credits != "" {
+								ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+									Background(settingsGlassTint(p, 0.46, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+									ui.Text(c, fmt.Sprintf("%s %s", item.Credits, s.tr("Credits"))).FontSize(10.5).FontWeight(560).
+										FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+								})
+							}
+							if item.ResetCredits > 0 {
+								rcTxt := fmt.Sprintf("%d resets", item.ResetCredits)
+								if s.isZH() {
+									rcTxt = fmt.Sprintf("可用 %d 次", item.ResetCredits)
+								}
+								ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.22)).Children(func() {
+									ui.Text(c, rcTxt).FontSize(10.5).FontWeight(560).
+										FontFeatures("tnum").TextColor(p.Accent).SingleLine()
+								})
+							}
+						})
+					}
+				})
+			}
+
+			for _, cp := range customProviders {
+				prov := cp
+				card := ui.Column(c.Key("quota-custom-"+prov.rt)).Padding(14, 16).Gap(10).Radius(14).Clip().
+					Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+					Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
+				if !narrow {
+					card.Grow(1).Basis(0).MinWidth(0)
+				} else {
+					card.FillWidth()
+				}
+				if card.Hovered() {
+					card.BorderColor(p.BorderStrong)
+				}
+				card.Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						agentTileBadge(c, prov.rt, p.Dark, 22, false)
+						ui.Text(c, runtimeName(prov.rt)).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
+						ui.Row(c).Height(19).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+							Background(settingsGlassTint(p, 0.46, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+							ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+						})
+					})
+					ui.Column(c).FillWidth().Grow(1).Center().Gap(10).Padding(12, 8).Children(func() {
+						meta := prov.plan
+						if prov.endpoint != "" {
+							meta = s.tr("Custom endpoint") + " · " + prov.endpoint
+						} else if meta == "" && prov.models > 0 {
+							meta = fmt.Sprintf("%d %s", prov.models, s.tr("models available"))
+						} else if meta == "" {
+							meta = s.tr("Connected without quota")
+						}
+						ui.Text(c, meta).FontSize(11.5).LineHeight(1.5).TextColor(p.TextMuted).TextAlign(ui.Center)
+						settingsGlassButton(c, p, "quota-cfg-"+prov.rt, s.tr("Configure"), lucide.SlidersHorizontal(), true, false, false, func() {
+							s.openSettings(1, prov.rt)
+						}).Label(s.tr("Configure") + " " + runtimeName(prov.rt))
+					})
+				})
+			}
+		})
+	} else {
+		ui.Column(c).FillWidth().Gap(10).Children(func() {
+			for idx, item := range items {
+				s.quotaHorizontalDeckCard(c, p, item, idx, now, narrow)
+			}
+
+			// Compact connected-without-quota strip (e.g. Claude Code via custom API endpoint)
+			for _, cp := range customProviders {
+				prov := cp
+				row := ui.Row(c.Key("quota-custom-"+prov.rt)).FillWidth().Padding(10, 14).Gap(10).Radius(14).Clip().
+					AlignItems(ui.Center).Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+					Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
+				if narrow {
+					row.Wrap()
+				}
+				row.Children(func() {
+					runtimeLogo(c, prov.rt, 16)
+					ui.Text(c, runtimeName(prov.rt)).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine()
+					ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(p.SuccessSurface).Children(func() {
+						ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Success)
+						ui.Text(c, s.tr("Ready")).FontSize(10.5).FontWeight(580).TextColor(p.Success).SingleLine()
+					})
+					meta := prov.plan
+					if prov.endpoint != "" {
+						meta = s.tr("Custom endpoint") + " · " + prov.endpoint
+					} else if meta == "" {
+						meta = s.tr("Connected without quota")
+					}
+					if prov.note != "" {
+						meta += " · " + s.tr(prov.note)
+					}
+					ui.Text(c, meta).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+					if prov.models > 0 {
+						ui.Text(c, fmt.Sprintf("%d %s", prov.models, s.tr("models available"))).
+							FontSize(11).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+					}
+					cfgLink := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure")+" "+runtimeName(prov.rt)).
+						Height(24).Padding(0, 8).Gap(3).Radius(7).AlignItems(ui.Center).Shrink(0).
+						Cursor(ui.CursorPointer).Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition)
+					if cfgLink.Hovered() {
+						cfgLink.Background(p.SurfaceHover).BorderColor(p.Border)
+					}
+					cfgLink.Children(func() {
+						ui.Text(c, s.tr("Configure")).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+						ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+					}).OnClick(func() {
+						s.openSettings(1, prov.rt)
+					})
+				})
+			}
+		})
+	}
+
+	hasResets := false
+	for _, it := range items {
+		for _, b := range it.Buckets {
+			if b.ResetsAt > now.Unix() {
+				hasResets = true
+				break
+			}
+		}
+	}
+	if hasResets {
+		s.settingsResetSchedule(c, p, items, now, narrow)
+	}
+}
+
+func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item providerQuotaOverview, idx int, now time.Time, narrow bool) {
+	activeTarget := s.hoveredQuotaRT
+	if activeTarget == "" {
+		activeTarget = s.usagePinnedQuotaRT
+	}
+	highlighted := activeTarget != "" && activeTarget == item.Runtime
+	borderCol := settingsGlassCardBorder(p)
+	if highlighted {
+		borderCol = p.Accent.Alpha(0.62)
+	}
+	cardShadow := settingsGlassCardShadow(p)
+
+	cardAnim := motion.Smooth(260 * time.Millisecond)
+	cardAnim.Delay = time.Duration(idx) * 40 * time.Millisecond
+	cardTr := ui.ElementTransition{
+		Animation: &cardAnim,
+		Colors:    true,
+		Enter:     &ui.Motion{Scale: 0.985, Y: 6},
+	}
+
+	card := ui.Row(c.Key("quota-card-"+item.Runtime)).FillWidth().Padding(14, 16).Gap(16).Radius(14).Clip().
+		AlignItems(ui.Center).Material(settingsGlassCardMaterial(p)).Border(1, borderCol).
+		Shadow(0, 2, 10, 0, cardShadow).Transition(cardTr)
+	if narrow {
+		card.Column().AlignItems(ui.Stretch).Gap(12)
+	}
+	if card.Hovered() {
+		s.hoveredQuotaRT = item.Runtime
+	}
+
+	gaugeCol := hudHealthColor(p, item.MinRem)
+	trackCol := p.BorderSubtle
+	if p.Dark {
+		trackCol = p.BorderStrong.Alpha(0.55)
+	}
+	stagger := time.Duration(idx) * 45 * time.Millisecond
+
+	card.Children(func() {
+		// Left Wing: Compact 270° Cockpit Mini-Arc + Provider Identity + Plan + Credits
+		leftWing := ui.Row(c).AlignItems(ui.Center).Gap(13)
+		if !narrow {
+			leftWing.Width(226).Shrink(0)
+		} else {
+			leftWing.FillWidth()
+		}
+		leftWing.Children(func() {
+			cockpitArcGauge(c, "quota-arc-"+item.Runtime, 62, 5.4, float32(item.MinRem), s.quotaCockpitEntered, stagger, gaugeCol, trackCol, func() {
+				ui.Column(c).AlignItems(ui.Center).Margin(3, 0, 0, 0).Children(func() {
+					ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(item.MinRem))).FontSize(15.5).FontWeight(700).
+						FontFeatures("tnum").TextColor(p.Text).SingleLine()
+				})
+			})
+
+			ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					runtimeLogo(c, item.Runtime, 15.5)
+					ui.Text(c, item.Name).FontSize(14).FontWeight(650).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+				})
+				ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+					ui.Row(c).Height(19).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(item.StatusBg).Children(func() {
+						ui.Text(c, item.StatusText).FontSize(10).FontWeight(580).TextColor(item.StatusFg).SingleLine()
+					})
+					sub := item.Plan
+					if sub == "" {
+						sub = item.Email
+					}
+					if sub != "" {
+						ui.Text(c, sub).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+					}
+				})
+				if item.Credits != "" {
+					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+						ui.Icon(c, lucide.Coins()).FontSize(11).TextColor(p.Warning).Shrink(0)
+						ui.Text(c, fmt.Sprintf("%s %s", item.Credits, s.tr("Credits"))).FontSize(11).FontWeight(560).
+							FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+					})
+				} else {
+					ui.Text(c, fmt.Sprintf("%s %.0f%%", s.tr("Available"), math.Round(item.MinRem))).
+						FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+				}
+			})
+		})
+
+		if !narrow {
+			ui.Box(c).Width(1).Height(56).Background(p.BorderSubtle).Shrink(0)
+		} else {
+			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+		}
+
+		// Right Wing: Zero-whitespace bucket matrix (1 hero wide bar OR crisp 2-column micro-tile grid)
+		ui.Column(c).Grow(1).MinWidth(0).Gap(8).Children(func() {
+			if len(item.Buckets) == 1 {
+				b := item.Buckets[0]
+				rem := quotaRemainingPct(b)
+				barCol := hudHealthColor(p, rem)
+				lbl := s.formatBucketWindowLabel(b)
+				if b.Group != "" {
+					lbl = s.tr(b.Group) + " · " + lbl
+				}
+				resetCountdown := s.formatResetEtaShort(b.ResetsAt, now)
+				resetExact := s.formatResetMilestone(b.ResetsAt, now)
+
+				ui.Column(c).FillWidth().Padding(10, 12).Gap(7).Radius(10).
+					Background(settingsGlassTint(p, 0.38, 0.32)).Border(1, p.BorderSubtle).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+						ui.Text(c, lbl).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+						ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+							ui.Text(c, s.tr("Available")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(13).FontWeight(680).
+								FontFeatures("tnum").TextColor(barCol).SingleLine()
+						})
+					})
+					animatedFluidFuelBar(c, fmt.Sprintf("deck-bar-%s-0", item.Runtime), 5.5, float32(rem), s.quotaCockpitEntered, stagger+30*time.Millisecond, barCol, trackCol)
+					if resetCountdown != "" || resetExact != "" || item.ResetCredits > 0 {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+							ui.Text(c, resetCountdown).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+								if item.ResetCredits > 0 {
+									rcTxt := fmt.Sprintf("%d resets", item.ResetCredits)
+									if s.isZH() {
+										rcTxt = fmt.Sprintf("可用 %d 次", item.ResetCredits)
+									}
+									ui.Row(c).Height(18).Padding(0, 6).Radius(999).AlignItems(ui.Center).
+										Background(p.SuccessSurface).Children(func() {
+										ui.Text(c, rcTxt).FontSize(10).FontWeight(580).FontFeatures("tnum").TextColor(p.Success).SingleLine()
+									})
+								}
+								if resetExact != "" {
+									ui.Text(c, resetExact).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+								}
+							})
+						})
+					}
+				})
+				return
+			}
+
+			// 2-column compact tile grid (2x2 for AGY's 4 buckets, 1x2 for 2 buckets — super compact!)
+			cols := 2
+			if narrow {
+				cols = 1
+			}
+			for start := 0; start < len(item.Buckets); start += cols {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Stretch).Children(func() {
+					for col := 0; col < cols; col++ {
+						bi := start + col
+						if bi >= len(item.Buckets) {
+							ui.Box(c).Grow(1).Basis(0)
+							continue
+						}
+						b := item.Buckets[bi]
+						rem := quotaRemainingPct(b)
+						barCol := hudHealthColor(p, rem)
+						lbl := s.formatBucketWindowLabel(b)
+						if b.Group != "" {
+							lbl = s.tr(b.Group) + " · " + lbl
+						}
+						resetTxt := s.formatResetCountdown(b.ResetsAt, now)
+						ui.Column(c).Grow(1).Basis(0).MinWidth(0).Padding(8, 10).Gap(5).Radius(10).
+							Background(settingsGlassTint(p, 0.38, 0.32)).Border(1, p.BorderSubtle).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+								ui.Text(c, lbl).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+								ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(12).FontWeight(650).
+									FontFeatures("tnum").TextColor(barCol).SingleLine().Shrink(0)
+							})
+							animatedFluidFuelBar(c, fmt.Sprintf("deck-bar-%s-%d", item.Runtime, bi), 4.5, float32(rem), s.quotaCockpitEntered, stagger+time.Duration(bi)*30*time.Millisecond, barCol, trackCol)
+							if resetTxt != "" {
+								ui.Text(c, resetTxt).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							}
+						})
+					}
+				})
+			}
+		})
+	})
+}
+
+func (s *desktop) formatBucketShortTag(b agent.QuotaBucket) string {
+	lbl := strings.ToLower(strings.TrimSpace(b.Label))
+	switch {
+	case b.WindowMinutes == 300 || lbl == "5h":
+		return "5h"
+	case b.WindowMinutes == 10080 || lbl == "7d" || strings.Contains(lbl, "week"):
+		return "7d"
+	case b.WindowMinutes == 1440 || lbl == "24h" || lbl == "1d":
+		return "24h"
+	default:
+		if strings.TrimSpace(b.Label) != "" {
+			return b.Label
+		}
+		return "—"
+	}
+}
+
+func (s *desktop) formatResetEtaShort(unixSec int64, now time.Time) string {
+	if unixSec <= 0 {
+		return ""
+	}
+	d := time.Unix(unixSec, 0).Sub(now)
+	if d <= 0 {
+		if s.isZH() {
+			return "即将刷新"
+		}
+		return "Soon"
+	}
+	hours := int(d.Hours())
+	mins := int(d.Minutes()) % 60
+	if hours >= 24 {
+		days := hours / 24
+		remH := hours % 24
+		if remH > 0 {
+			return fmt.Sprintf("%dd %dh", days, remH)
+		}
+		return fmt.Sprintf("%dd", days)
+	}
+	if hours > 0 {
+		if mins > 0 {
+			return fmt.Sprintf("%dh %dm", hours, mins)
+		}
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dm", max(mins, 1))
+}
+
+func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []providerQuotaOverview, now time.Time, narrow bool) {
+	localNow := now.Local()
+	dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, localNow.Location())
+	cardShadow := settingsGlassCardShadow(p)
+
+	type resetEvent struct {
+		Runtime      string
+		ProviderName string
+		Bucket       agent.QuotaBucket
+		Label        string
+		ShortTag     string
+		Remaining    float64
+		ResetsAt     int64
+		DayIdx       int
+		ClockStr     string
+		MilestoneStr string
+		EtaShort     string
+		Imminent     bool
+		Accent       ui.Color
+	}
+
+	// Ensure pinned filter still points to an existing provider (empty = All).
+	activeFilterRT := s.usagePinnedQuotaRT
+	if activeFilterRT != "" {
+		found := false
+		for _, it := range items {
+			if it.Runtime == activeFilterRT {
+				found = true
+				break
+			}
+		}
+		if !found {
+			activeFilterRT = ""
+			s.usagePinnedQuotaRT = ""
+		}
+	}
+
+	var allEvents []resetEvent
+	for _, it := range items {
+		for _, b := range it.Buckets {
+			if b.ResetsAt <= now.Unix() {
+				continue
+			}
+			rt := time.Unix(b.ResetsAt, 0).Local()
+			rDayStart := time.Date(rt.Year(), rt.Month(), rt.Day(), 0, 0, 0, 0, rt.Location())
+			dayIdx := int(math.Round(rDayStart.Sub(dayStart).Hours() / 24.0))
+			if dayIdx < 0 {
+				dayIdx = 0
+			}
+			winLbl := s.formatBucketWindowLabel(b)
+			lbl := winLbl
+			if g := strings.TrimSpace(b.Group); g != "" && !strings.EqualFold(g, it.Name) && !strings.EqualFold(g, it.ShortName) {
+				lbl = s.tr(g) + " · " + winLbl
+			}
+			rem := quotaRemainingPct(b)
+			allEvents = append(allEvents, resetEvent{
+				Runtime:      it.Runtime,
+				ProviderName: it.ShortName,
+				Bucket:       b,
+				Label:        lbl,
+				ShortTag:     s.formatBucketShortTag(b),
+				Remaining:    rem,
+				ResetsAt:     b.ResetsAt,
+				DayIdx:       dayIdx,
+				ClockStr:     rt.Format("15:04"),
+				MilestoneStr: s.formatResetMilestone(b.ResetsAt, now),
+				EtaShort:     s.formatResetEtaShort(b.ResetsAt, now),
+				Imminent:     time.Unix(b.ResetsAt, 0).Sub(now) <= 2*time.Hour,
+				Accent:       hudHealthColor(p, rem),
+			})
+		}
+	}
+	if len(allEvents) == 0 {
+		return
+	}
+	sort.Slice(allEvents, func(i, j int) bool {
+		if allEvents[i].ResetsAt != allEvents[j].ResetsAt {
+			return allEvents[i].ResetsAt < allEvents[j].ResetsAt
+		}
+		if allEvents[i].Runtime != allEvents[j].Runtime {
+			return allEvents[i].Runtime < allEvents[j].Runtime
+		}
+		return allEvents[i].Label < allEvents[j].Label
+	})
+
+	// Filter by active provider tab ("" = All)
+	filteredEvents := make([]resetEvent, 0, len(allEvents))
+	for _, ev := range allEvents {
+		if activeFilterRT != "" && ev.Runtime != activeFilterRT {
+			continue
+		}
+		filteredEvents = append(filteredEvents, ev)
+	}
+	if len(filteredEvents) == 0 {
+		filteredEvents = allEvents
+	}
+
+	// Group filtered events into 7 calendar days (day 0..6)
+	var byDay [7][]resetEvent
+	for _, ev := range filteredEvents {
+		if ev.DayIdx >= 0 && ev.DayIdx < 7 {
+			byDay[ev.DayIdx] = append(byDay[ev.DayIdx], ev)
+		}
+	}
+
+	// Validate pinned day filter still has events under current provider filter.
+	if s.usageSchedDayFilter >= 1 && s.usageSchedDayFilter <= 7 && len(byDay[s.usageSchedDayFilter-1]) == 0 {
+		s.usageSchedDayFilter = 0
+	}
+
+	nextEv := filteredEvents[0]
+	weekdaysZH := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	formatDayTitle := func(d int) (wk, md string) {
+		day := dayStart.AddDate(0, 0, d)
+		md = day.Format("01/02")
+		if d == 0 {
+			if s.isZH() {
+				return "今天", md
+			}
+			return "Today", md
+		}
+		if s.isZH() {
+			return weekdaysZH[day.Weekday()], md
+		}
+		return day.Format("Mon"), md
+	}
+
+	trackCol := p.Border.Alpha(0.36)
+	if p.Dark {
+		trackCol = p.BorderStrong.Alpha(0.42)
+	}
+
+	ui.Column(c.Key("reset-schedule-section")).FillWidth().Gap(10).Padding(4, 0, 0, 0).Children(func() {
+		// Section Header: Title + Liquid-frosted next-reset badge on left | Frosted capsule provider filter on right
+		hdr := ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10)
+		if narrow {
+			hdr.Wrap()
+		}
+		hdr.Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+				ui.Text(c, s.tr("Reset schedule")).FontSize(14.5).FontWeight(640).TextColor(p.Text).SingleLine()
+				// Soonest upcoming reset luminous glass capsule
+				ui.Row(c).Height(25).Padding(0, 10).Gap(6).Radius(999).Clip().AlignItems(ui.Center).Shrink(0).
+					Material(translucentGlassMaterial(p, settingsSurfaceBase(p), 0.62, 0.46)).
+					Border(1, liquidGlassBorder(p)).Shadow(0, 1, 5, 0, cardShadow).Children(func() {
+					ui.Box(c).Size(5.5, 5.5).Radius(3).Background(nextEv.Accent).Shrink(0)
+					runtimeLogo(c, nextEv.Runtime, 12.5)
+					summary := fmt.Sprintf("%s · %s (%s)", s.tr("Next reset"), nextEv.EtaShort, nextEv.MilestoneStr)
+					ui.Text(c, summary).FontSize(11).FontWeight(540).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+				})
+			})
+
+			if len(items) > 1 {
+				ui.Row(c).AlignItems(ui.Center).Padding(2.5).Gap(2).Radius(999).Shrink(0).
+					Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
+					renderFilterPill := func(rtID, label, display string, withLogo bool) {
+						active := activeFilterRT == rtID
+						pill := ui.ButtonBase(c.Key("sched-filter-"+rtID)).Label(label).
+							Height(24).Padding(0, 10).Gap(4.5).Radius(999).Shrink(0).
+							AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
+							Transition(p.Transition)
+						fg, fw := p.TextMuted, 500
+						if active {
+							pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.36))
+							if !p.Dark {
+								pill.Shadow(0, 1, 5, 0, p.PrimaryFill.Alpha(0.10))
+							}
+							fg, fw = p.Accent, 620
+							if !p.Nebula {
+								fg = p.Text
+							}
+						} else if pill.Hovered() {
+							pill.Background(settingsGlassHoverBg(p)).Border(1, ui.Transparent)
+							fg = p.Text
+						} else {
+							pill.Border(1, ui.Transparent)
+						}
+						pill.Children(func() {
+							if withLogo {
+								if active {
+									runtimeLogoTinted(c, rtID, 13, fg)
+								} else {
+									runtimeLogo(c, rtID, 13)
+								}
+							}
+							ui.Text(c, display).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+						}).OnClick(func() {
+							s.usagePinnedQuotaRT = rtID
+							s.usageSchedDayFilter = 0
+						})
+					}
+					renderFilterPill("", s.tr("All"), s.tr("All"), false)
+					for _, it := range items {
+						renderFilterPill(it.Runtime, it.Name, it.ShortName, true)
+					}
+				})
+			}
+		})
+
+		// Main Card: 7-Day Interactive Calendar Strip + Chronological Recovery Queue
+		ui.Column(c).FillWidth().Padding(14, 15, 13, 15).Gap(12).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+			Shadow(0, 2, 10, 0, cardShadow).Children(func() {
+			// Part A: 7-Day Interactive Calendar Strip
+			hoveredDayThisFrame := 0
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Stretch).Children(func() {
+				for d := 0; d < 7; d++ {
+					dayIdx := d
+					dayEvs := byDay[dayIdx]
+					hasEv := len(dayEvs) > 0
+					isToday := dayIdx == 0
+					isPinned := s.usageSchedDayFilter == dayIdx+1
+					wk, md := formatDayTitle(dayIdx)
+
+					dayCard := ui.ButtonBase(c.Key(fmt.Sprintf("sched-day-%d", dayIdx))).
+						Label(wk+" "+md).
+						Grow(1).Basis(0).MinWidth(0).MinHeight(86).Padding(8, 8, 8, 8).Gap(6).Radius(11).
+						Column().AlignItems(ui.Stretch).Justify(ui.Start).Transition(p.Transition)
+					if hasEv {
+						dayCard.Cursor(ui.CursorPointer)
+					}
+					isHov := dayCard.Hovered()
+					if isHov && hasEv {
+						hoveredDayThisFrame = dayIdx + 1
+					}
+
+					switch {
+					case isPinned:
+						dayCard.Background(p.AccentSurface.Alpha(0.70)).Border(1.5, p.Accent.Alpha(0.58))
+					case isToday:
+						if isHov && hasEv {
+							dayCard.Background(p.AccentSurface.Alpha(0.46)).Border(1, p.Accent.Alpha(0.48))
+						} else {
+							dayCard.Background(p.AccentSurface.Alpha(0.28)).Border(1, p.Accent.Alpha(0.32))
+						}
+					case hasEv:
+						if isHov {
+							dayCard.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
+						} else {
+							dayCard.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
+						}
+					default:
+						dayCard.Background(settingsGlassTint(p, 0.22, 0.18)).Border(1, p.BorderSubtle.Alpha(0.50))
+					}
+
+					dayCard.Children(func() {
+						// Day header: Weekday + MM/DD
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
+							wkCol, wkWeight := p.TextSubtle, 500
+							if isToday || isPinned {
+								wkCol, wkWeight = p.Accent, 640
+							} else if hasEv {
+								wkCol, wkWeight = p.Text, 600
+							}
+							ui.Text(c, wk).FontSize(11).FontWeight(wkWeight).TextColor(wkCol).SingleLine()
+							if !narrow {
+								ui.Text(c, md).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+							}
+						})
+
+						if !hasEv {
+							ui.Column(c).FillWidth().Grow(1).Center().Children(func() {
+								ui.Text(c, "—").FontSize(11).TextColor(p.TextSubtle.Alpha(0.42)).SingleLine()
+							})
+						} else {
+							ui.Column(c).FillWidth().Gap(4).Children(func() {
+								maxChips := 3
+								shown := min(len(dayEvs), maxChips)
+								for i := 0; i < shown; i++ {
+									ev := dayEvs[i]
+									ui.Row(c).FillWidth().Height(21).Padding(0, 6).Gap(4).Radius(6).
+										AlignItems(ui.Center).Justify(ui.SpaceBetween).
+										Background(settingsGlassTint(p, 0.70, 0.48)).Border(1, p.BorderSubtle).Children(func() {
+										ui.Row(c).AlignItems(ui.Center).Gap(4).MinWidth(0).Children(func() {
+											ui.Box(c).Size(5, 5).Radius(2.5).Background(ev.Accent).Shrink(0)
+											ui.Text(c, ev.ClockStr).Font(p.CodeFont).FontFeatures("tnum").
+												FontSize(10).FontWeight(600).TextColor(p.Text).SingleLine()
+										})
+										if !narrow {
+											ui.Text(c, ev.ShortTag).Font(p.CodeFont).FontSize(9.5).
+												TextColor(p.TextSubtle).SingleLine().Shrink(0)
+										}
+									})
+								}
+								if len(dayEvs) > maxChips {
+									ui.Text(c, fmt.Sprintf("+%d", len(dayEvs)-maxChips)).
+										Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).Padding(0, 2).SingleLine()
+								}
+							})
+						}
+					}).OnClick(func() {
+						if !hasEv {
+							return
+						}
+						if s.usageSchedDayFilter == dayIdx+1 {
+							s.usageSchedDayFilter = 0
+						} else {
+							s.usageSchedDayFilter = dayIdx + 1
+						}
+					})
+				}
+			})
+			s.usageSchedHoveredDay = hoveredDayThisFrame
+
+			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+
+			// Part B: Chronological Upcoming Reset Agenda
+			visibleEvents := filteredEvents
+			if s.usageSchedDayFilter >= 1 && s.usageSchedDayFilter <= 7 {
+				visibleEvents = byDay[s.usageSchedDayFilter-1]
+			}
+
+			ui.Column(c).FillWidth().Gap(3).Children(func() {
+				// Subtle agenda bar when a day filter is pinned
+				if s.usageSchedDayFilter >= 1 && s.usageSchedDayFilter <= 7 {
+					wk, md := formatDayTitle(s.usageSchedDayFilter - 1)
+					ui.Row(c).FillWidth().Padding(0, 4, 4, 4).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Text(c, fmt.Sprintf("%s %s · %d", wk, md, len(visibleEvents))).
+							FontSize(11).FontWeight(580).FontFeatures("tnum").TextColor(p.Accent).SingleLine()
+						clr := ui.ButtonBase(c.Key("sched-day-clear")).Label(s.tr("Show all")).
+							Height(20).Padding(0, 7).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						if clr.Hovered() {
+							clr.Background(settingsGlassHoverBg(p))
+						}
+						clr.Children(func() {
+							ui.Text(c, s.tr("Show all")).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+						}).OnClick(func() {
+							s.usageSchedDayFilter = 0
+						})
+					})
+				}
+
+				for i, ev := range visibleEvents {
+					item := ev
+					isDaySpotlight := s.usageSchedHoveredDay > 0 && item.DayIdx == s.usageSchedHoveredDay-1
+					isFirst := i == 0 && s.usageSchedDayFilter == 0
+
+					row := ui.Row(c.Key(fmt.Sprintf("sched-ev-%s-%s-%d", item.Runtime, item.Bucket.ID, i))).
+						FillWidth().Padding(7, 9).Gap(10).Radius(10).AlignItems(ui.Center).
+						Border(1, ui.Transparent).Transition(p.Transition)
+					rowHovered := row.Hovered()
+					if rowHovered {
+						s.hoveredQuotaRT = item.Runtime
+						row.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+						if !glassIsSolid(p.GlassLevel) {
+							row.Shadow(0, 2, 10, 0, cardShadow)
+						}
+					} else if isDaySpotlight {
+						row.Background(p.AccentSurface.Alpha(0.42)).Border(1, p.Accent.Alpha(0.26))
+					} else if isFirst {
+						row.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle.Alpha(0.65))
+					}
+
+					row.Children(func() {
+						// 1. Exact local timestamp badge (harmonizes cleanly with luminous glass row hover)
+						badgeBg := settingsGlassTint(p, 0.44, 0.34)
+						badgeBd := p.BorderSubtle.Alpha(0.60)
+						badgeTxt := p.TextMuted
+						if isFirst || item.Imminent {
+							badgeBg = p.AccentSurface.Alpha(0.68)
+							badgeBd = p.Accent.Alpha(0.24)
+							badgeTxt = p.Accent
+						} else if rowHovered {
+							badgeBg = item.Accent.Alpha(0.11)
+							badgeBd = item.Accent.Alpha(0.24)
+							badgeTxt = p.Text
+						}
+						ui.Row(c).MinWidth(106).Height(24).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
+							Background(badgeBg).Border(1, badgeBd).Children(func() {
+							ui.Box(c).Size(5.5, 5.5).Radius(3).Background(item.Accent).Shrink(0)
+							ui.Text(c, item.MilestoneStr).Font(p.CodeFont).FontFeatures("tnum").
+								FontSize(11).FontWeight(580).TextColor(badgeTxt).SingleLine()
+						})
+
+						// 2. Provider logo + full bucket name (never dropped or colliding)
+						lblCol := p.TextMuted
+						if rowHovered {
+							lblCol = p.Text.Mix(p.TextMuted, 0.30)
+						}
+						ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(7).Children(func() {
+							runtimeLogo(c, item.Runtime, 15)
+							ui.Text(c, item.ProviderName).FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine().Shrink(0)
+							ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+							ui.Text(c, item.Label).FontSize(12).FontWeight(500).TextColor(lblCol).SingleLine().Ellipsis("…").MinWidth(0)
+						})
+
+						// 3. Capacity recovery preview (aligned micro-bar rail + "32% → 100%" or "100% 已满")
+						if !narrow {
+							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+								ui.Box(c).Width(52).Height(4.5).Shrink(0).Children(func() {
+									animatedFluidFuelBar(c, fmt.Sprintf("sched-rec-%s-%d", item.Runtime, i), 4.5, float32(item.Remaining), s.quotaCockpitEntered, time.Duration(i)*25*time.Millisecond, item.Accent, trackCol)
+								})
+								if item.Remaining < 99.5 {
+									ui.Row(c).MinWidth(88).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
+										ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(item.Remaining))).Font(p.CodeFont).FontFeatures("tnum").
+											FontSize(11.5).FontWeight(650).TextColor(item.Accent).SingleLine()
+										ui.Text(c, "→ 100%").Font(p.CodeFont).FontFeatures("tnum").
+											FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+									})
+								} else {
+									ui.Row(c).MinWidth(88).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+										ui.Text(c, "100%").Font(p.CodeFont).FontFeatures("tnum").
+											FontSize(11.5).FontWeight(620).TextColor(p.Success).SingleLine()
+										ui.Text(c, s.tr("Full")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+									})
+								}
+							})
+						}
+
+						// 4. Right-aligned countdown
+						etaCol := p.TextMuted
+						etaWeight := 520
+						if item.Imminent {
+							etaCol = p.Accent
+							etaWeight = 620
+						}
+						ui.Text(c, item.EtaShort).MinWidth(98).TextAlign(ui.End).FontSize(11.5).FontWeight(etaWeight).
+							FontFeatures("tnum").TextColor(etaCol).SingleLine().Shrink(0)
+					})
+				}
+			})
+		})
+	})
+}
+
+// effectiveUsageStats returns daemon-aggregated full-DB stats when available, or seamlessly
+// builds the identical telemetry view from the live in-memory snapshot + open sessions.
+func (s *desktop) effectiveUsageStats(now time.Time) domain.UsageStats {
+	if s.usageStatsLoaded {
+		return s.usageStats
+	}
+	localNow := now.Local()
+	today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, localNow.Location())
+	startDay := today.AddDate(0, 0, -13)
+
+	var out domain.UsageStats
+	out.Projects = len(s.snapshot.Projects)
+	out.Threads = len(s.snapshot.Threads)
+	out.Daily = make([]domain.UsageDayBucket, 14)
+	dayIdx := make(map[string]int, 14)
+	for i := 0; i < 14; i++ {
+		d := startDay.AddDate(0, 0, i).Format("2006-01-02")
+		out.Daily[i] = domain.UsageDayBucket{Date: d}
+		dayIdx[d] = i
+	}
+
+	threadMap := make(map[string]domain.Thread, len(s.snapshot.Threads))
+	regRTs := domain.RegisteredRuntimes()
+	rtMap := make(map[string]*domain.RuntimeUsageStat, len(regRTs))
+	for _, rtDesc := range regRTs {
+		rtMap[rtDesc.ID] = &domain.RuntimeUsageStat{Runtime: rtDesc.ID}
+	}
+	projMap := make(map[string]*domain.ProjectUsageStat, len(s.snapshot.Projects))
+	modelMap := make(map[string]*domain.ModelUsageStat)
+
+	for _, th := range s.snapshot.Threads {
+		threadMap[th.ID] = th
+		rt := strings.ToLower(strings.TrimSpace(th.Runtime))
+		if _, ok := rtMap[rt]; !ok && rt != "" {
+			rtMap[rt] = &domain.RuntimeUsageStat{Runtime: rt}
+		}
+		if r := rtMap[rt]; r != nil {
+			r.Threads++
+		}
+		if th.ProjectID != "" {
+			ps := projMap[th.ProjectID]
+			if ps == nil {
+				ps = &domain.ProjectUsageStat{ProjectID: th.ProjectID}
+				projMap[th.ProjectID] = ps
+			}
+			ps.Threads++
+		}
+	}
+
+	runDay := make(map[string]string, len(s.snapshot.Runs))
+	for _, r := range s.snapshot.Runs {
+		ts := r.CreatedAt
+		if ts.IsZero() {
+			ts = r.StartedAt
+		}
+		dk := ""
+		if !ts.IsZero() {
+			dk = ts.Local().Format("2006-01-02")
+		}
+		runDay[r.ID] = dk
+		switch r.State {
+		case domain.Completed:
+			out.CompletedRuns++
+		case domain.Running, domain.Dispatching, domain.Cancelling:
+			out.ActiveRuns++
+		case domain.Failed, domain.Interrupted:
+			out.FailedRuns++
+		}
+		if !r.StartedAt.IsZero() && !r.FinishedAt.IsZero() && r.FinishedAt.After(r.StartedAt) {
+			out.TotalDuration += r.FinishedAt.Sub(r.StartedAt).Milliseconds()
+		}
+		if r.State != domain.Queued && r.State != domain.Cancelled {
+			if idx, ok := dayIdx[dk]; ok {
+				out.Daily[idx].Turns++
+			}
+			if th, ok := threadMap[r.ThreadID]; ok {
+				rt := strings.ToLower(strings.TrimSpace(th.Runtime))
+				if rs := rtMap[rt]; rs != nil {
+					rs.Turns++
+				}
+				if ps := projMap[th.ProjectID]; ps != nil {
+					ps.Turns++
+				}
+				if mID := strings.TrimSpace(th.Model); mID != "" {
+					mk := rt + "\x00" + strings.ToLower(mID)
+					ms := modelMap[mk]
+					if ms == nil {
+						ms = &domain.ModelUsageStat{Runtime: rt, Model: mID}
+						modelMap[mk] = ms
+					}
+					ms.Turns++
+				}
+			}
+		}
+	}
+
+	var speedSum float64
+	var speedCount int
+	var usageDurMs int64
+	for tid, sv := range s.sessions {
+		if sv == nil {
+			continue
+		}
+		usageByRun := make(map[string]domain.UsageMetrics)
+		var orphan []domain.UsageMetrics
+		for _, e := range sv.history {
+			if e.Kind != "usage" {
+				continue
+			}
+			if m, ok := domain.ParseUsage(e.Text); ok {
+				if e.RunID != "" {
+					usageByRun[e.RunID] = m
+				} else {
+					orphan = append(orphan, m)
+				}
+			}
+		}
+		th := threadMap[tid]
+		rt := strings.ToLower(strings.TrimSpace(th.Runtime))
+		apply := func(runID string, m domain.UsageMetrics) {
+			tot := m.TotalTokens
+			if tot == 0 {
+				tot = m.InputTokens + m.CacheReadTokens + m.CacheWriteTokens + m.OutputTokens
+			}
+			out.TotalTokens += tot
+			out.InputTokens += m.InputTokens
+			out.OutputTokens += m.OutputTokens
+			out.CacheReadTokens += m.CacheReadTokens
+			out.CacheWriteTokens += m.CacheWriteTokens
+			if m.DurationMs > 0 {
+				usageDurMs += m.DurationMs
+			}
+			if m.TokensPerSec > 0 {
+				speedSum += m.TokensPerSec
+				speedCount++
+			}
+			dk := runDay[runID]
+			if dk == "" {
+				dk = today.Format("2006-01-02")
+			}
+			if idx, ok := dayIdx[dk]; ok {
+				out.Daily[idx].TotalTokens += tot
+				out.Daily[idx].InputTokens += m.InputTokens
+				out.Daily[idx].OutputTokens += m.OutputTokens
+				out.Daily[idx].CacheReadTokens += m.CacheReadTokens
+				out.Daily[idx].CacheWriteTokens += m.CacheWriteTokens
+			}
+			if rs := rtMap[rt]; rs != nil {
+				rs.TotalTokens += tot
+				rs.InputTokens += m.InputTokens
+				rs.OutputTokens += m.OutputTokens
+				rs.CacheReadTokens += m.CacheReadTokens
+				rs.CacheWriteTokens += m.CacheWriteTokens
+			}
+			if ps := projMap[th.ProjectID]; ps != nil {
+				ps.TotalTokens += tot
+			}
+			if mID := strings.TrimSpace(th.Model); mID != "" {
+				mk := rt + "\x00" + strings.ToLower(mID)
+				ms := modelMap[mk]
+				if ms == nil {
+					ms = &domain.ModelUsageStat{Runtime: rt, Model: mID}
+					modelMap[mk] = ms
+				}
+				ms.TotalTokens += tot
+				ms.InputTokens += m.InputTokens
+				ms.CacheReadTokens += m.CacheReadTokens
+				ms.CacheWriteTokens += m.CacheWriteTokens
+				if m.TokensPerSec > 0 && ms.AvgTokPerSec == 0 {
+					ms.AvgTokPerSec = m.TokensPerSec
+				}
+			}
+		}
+		for rid, m := range usageByRun {
+			apply(rid, m)
+		}
+		for _, m := range orphan {
+			apply("", m)
+		}
+	}
+	if usageDurMs > out.TotalDuration {
+		out.TotalDuration = usageDurMs
+	}
+	if speedCount > 0 {
+		out.AvgTokPerSec = math.Round((speedSum/float64(speedCount))*10) / 10
+	}
+
+	for _, rtDesc := range domain.RegisteredRuntimes() {
+		if rs := rtMap[rtDesc.ID]; rs != nil {
+			out.ByRuntime = append(out.ByRuntime, *rs)
+		}
+	}
+	for _, ms := range modelMap {
+		if ms.Turns > 0 || ms.TotalTokens > 0 {
+			out.ByModel = append(out.ByModel, *ms)
+		}
+	}
+	sort.Slice(out.ByModel, func(i, j int) bool {
+		if out.ByModel[i].TotalTokens != out.ByModel[j].TotalTokens {
+			return out.ByModel[i].TotalTokens > out.ByModel[j].TotalTokens
+		}
+		return out.ByModel[i].Turns > out.ByModel[j].Turns
+	})
+	for _, ps := range projMap {
+		out.ByProject = append(out.ByProject, *ps)
+	}
+	sort.Slice(out.ByProject, func(i, j int) bool {
+		if out.ByProject[i].TotalTokens != out.ByProject[j].TotalTokens {
+			return out.ByProject[i].TotalTokens > out.ByProject[j].TotalTokens
+		}
+		if out.ByProject[i].Turns != out.ByProject[j].Turns {
+			return out.ByProject[i].Turns > out.ByProject[j].Turns
+		}
+		return out.ByProject[i].Threads > out.ByProject[j].Threads
+	})
+	return out
+}
+
+func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bool) {
+	now := c.Now()
+	stats := s.effectiveUsageStats(now)
+	cardShadow := settingsGlassCardShadow(p)
+
+	// Lookup project names for leaderboards & KPI
+	projByID := make(map[string]domain.Project, len(s.snapshot.Projects))
+	for _, pr := range s.snapshot.Projects {
+		projByID[pr.ID] = pr
+	}
+	topProjName := ""
+	if len(stats.ByProject) > 0 {
+		if pr, ok := projByID[stats.ByProject[0].ProjectID]; ok {
+			topProjName = pr.Name
+		}
+	}
+
+	// 1. 4-Card KPI Bento Row (2x2 on narrow) — unified frosted silk glass cards
+	renderKPI := func(key, label, value, badge, sub string, icon *ui.SVG, icCol, badgeFg, badgeBg ui.Color, extra func()) {
+		ui.Column(c.Key(key)).Grow(1).Basis(0).MinWidth(0).Padding(13, 15).Gap(6).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+			Shadow(0, 2, 10, 0, cardShadow).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+				ui.Text(c, label).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+				ui.Box(c).Size(26, 26).Radius(8).Center().Shrink(0).
+					Background(icCol.Alpha(0.11)).Border(1, icCol.Alpha(0.20)).Children(func() {
+					ui.Icon(c, icon).FontSize(12.5).TextColor(icCol)
+				})
+			})
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, value).FontSize(22).FontWeight(680).FontFeatures("tnum").TextColor(p.Text).SingleLine()
+				if badge != "" {
+					ui.Row(c).Height(19).Padding(0, 6).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(badgeBg).Children(func() {
+						ui.Text(c, badge).FontSize(10).FontWeight(600).FontFeatures("tnum").TextColor(badgeFg).SingleLine()
+					})
+				}
+			})
+			if extra != nil {
+				extra()
+			}
+			if sub != "" {
+				ui.Text(c, sub).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+			}
+		})
+	}
+
+	globalHitPct, hasGlobalCache := domain.CacheHitRate(stats.InputTokens, stats.CacheReadTokens, stats.CacheWriteTokens)
+	tokVal := "—"
+	if stats.TotalTokens > 0 {
+		tokVal = formatTokenCount(stats.TotalTokens)
+	}
+	tokBadge := ""
+	tokBadgeFg, tokBadgeBg := p.TextMuted, p.Surface
+	if hasGlobalCache {
+		if s.isZH() {
+			tokBadge = fmt.Sprintf("命中 %.1f%%", globalHitPct)
+		} else {
+			tokBadge = fmt.Sprintf("%.1f%% hit", globalHitPct)
+		}
+		if globalHitPct >= 50 {
+			tokBadgeFg, tokBadgeBg = p.Success, p.SuccessSurface
+		}
+	}
+	tokSub := s.tr("No runs recorded yet")
+	if hasGlobalCache {
+		tokSub = fmt.Sprintf("%s %s · %s %s · %s %s",
+			s.tr("Read"), formatTokenCount(stats.CacheReadTokens),
+			s.tr("In"), formatTokenCount(stats.InputTokens),
+			s.tr("Out"), formatTokenCount(stats.OutputTokens))
+	} else if stats.InputTokens > 0 || stats.OutputTokens > 0 {
+		tokSub = fmt.Sprintf("%s %s · %s %s", s.tr("In"), formatTokenCount(stats.InputTokens), s.tr("Out"), formatTokenCount(stats.OutputTokens))
+	} else if stats.TotalTokens > 0 {
+		tokSub = s.tr("Tracked tokens")
+	}
+
+	turnsSub := fmt.Sprintf("%d %s", stats.Threads, s.tr("Conversation"))
+	if stats.ActiveRuns > 0 {
+		turnsSub += fmt.Sprintf(" · %d %s", stats.ActiveRuns, s.tr("Active"))
+	}
+
+	speedVal := "—"
+	if stats.AvgTokPerSec > 0 {
+		speedVal = fmt.Sprintf("%.1f tok/s", stats.AvgTokPerSec)
+	}
+	speedSub := s.tr("Waiting for timed runs")
+	if stats.TotalDuration > 0 {
+		speedSub = s.tr("Total runtime") + " " + formatWorkDuration(time.Duration(stats.TotalDuration)*time.Millisecond, s.isZH(), false)
+	}
+
+	projSub := fmt.Sprintf("%d %s", stats.Threads, s.tr("Conversation"))
+	if topProjName != "" {
+		projSub = s.tr("Most active") + " · " + topProjName
+	}
+
+	tokRatioBar := func() {
+		if hasGlobalCache {
+			sum := float32(stats.CacheReadTokens + stats.CacheWriteTokens + stats.InputTokens + stats.OutputTokens)
+			if sum <= 0 {
+				return
+			}
+			ui.Row(c).FillWidth().Height(3.5).Radius(2).Gap(1.5).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
+				if stats.CacheReadTokens > 0 {
+					ui.Box(c).FillHeight().WidthPercent((float32(stats.CacheReadTokens) / sum) * 100).Radius(2).Background(p.Success)
+				}
+				if stats.CacheWriteTokens > 0 {
+					ui.Box(c).FillHeight().WidthPercent((float32(stats.CacheWriteTokens) / sum) * 100).Radius(2).Background(p.Warning)
+				}
+				if stats.InputTokens > 0 {
+					ui.Box(c).FillHeight().WidthPercent((float32(stats.InputTokens) / sum) * 100).Radius(2).Background(p.Accent)
+				}
+				if stats.OutputTokens > 0 {
+					ui.Box(c).FillHeight().Grow(1).Radius(2).Background(p.Info)
+				}
+			})
+			return
+		}
+		if stats.InputTokens <= 0 || stats.OutputTokens <= 0 {
+			return
+		}
+		sum := float32(stats.InputTokens + stats.OutputTokens)
+		inPct := (float32(stats.InputTokens) / sum) * 100
+		ui.Row(c).FillWidth().Height(3.5).Radius(2).Gap(1.5).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
+			ui.Box(c).FillHeight().WidthPercent(inPct).Radius(2).Background(p.Accent)
+			ui.Box(c).FillHeight().Grow(1).Radius(2).Background(ui.Hex("#10B981"))
+		})
+	}
+
+	if narrow {
+		ui.Column(c).FillWidth().Gap(10).Children(func() {
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
+				renderKPI("kpi-tokens", s.tr("Total tokens"), tokVal, tokBadge, tokSub, lucide.Sparkles(), p.Accent, tokBadgeFg, tokBadgeBg, tokRatioBar)
+				renderKPI("kpi-turns", s.tr("Completed turns"), fmt.Sprint(stats.CompletedRuns), "", turnsSub, lucide.Layers(), ui.Hex("#10B981"), p.TextMuted, p.Surface, nil)
+			})
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
+				renderKPI("kpi-speed", s.tr("Avg speed"), speedVal, "", speedSub, lucide.Zap(), p.Warning, p.TextMuted, p.Surface, nil)
+				renderKPI("kpi-proj", s.tr("Active project"), fmt.Sprint(stats.Projects), "", projSub, lucide.FolderKanban(), p.IconMuted, p.TextMuted, p.Surface, nil)
+			})
+		})
+	} else {
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
+			renderKPI("kpi-tokens", s.tr("Total tokens"), tokVal, tokBadge, tokSub, lucide.Sparkles(), p.Accent, tokBadgeFg, tokBadgeBg, tokRatioBar)
+			renderKPI("kpi-turns", s.tr("Completed turns"), fmt.Sprint(stats.CompletedRuns), "", turnsSub, lucide.Layers(), ui.Hex("#10B981"), p.TextMuted, p.Surface, nil)
+			renderKPI("kpi-speed", s.tr("Avg speed"), speedVal, "", speedSub, lucide.Zap(), p.Warning, p.TextMuted, p.Surface, nil)
+			renderKPI("kpi-proj", s.tr("Active project"), fmt.Sprint(stats.Projects), "", projSub, lucide.FolderKanban(), p.IconMuted, p.TextMuted, p.Surface, nil)
+		})
+	}
+
+	// 2. 2-Column Analytics Bento: Left = 14-Day Interactive Activity Chart | Right = Agent Composition
+	analyticsRow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch)
+	if narrow {
+		analyticsRow.Column()
+	}
+	analyticsRow.Children(func() {
+		// Left Card: 14-Day Activity Bar Chart
+		trendCard := ui.Column(c.Key("usage-trend-card")).Padding(15, 16).Gap(12).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
+		if !narrow {
+			trendCard.Grow(14).Basis(0).MinWidth(0)
+		} else {
+			trendCard.FillWidth()
+		}
+		trendCard.Children(func() {
+			// Compute max value across 14 days
+			var maxVal float64
+			for _, d := range stats.Daily {
+				v := float64(d.Turns)
+				if s.usageTrendMetric == 1 {
+					v = float64(d.TotalTokens)
+				}
+				if v > maxVal {
+					maxVal = v
+				}
+			}
+
+			// Header: Title + dynamic hover readout + [Turns | Tokens] segmented toggle
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Text(c, s.tr("14-day activity")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
+					readout := s.tr("Hover bar to inspect")
+					if s.usageHoveredDay >= 0 && s.usageHoveredDay < len(stats.Daily) {
+						db := stats.Daily[s.usageHoveredDay]
+						dateLbl := db.Date
+						if len(dateLbl) >= 10 {
+							dateLbl = dateLbl[5:]
+						}
+						if s.usageHoveredDay == len(stats.Daily)-1 {
+							dateLbl = s.tr("Today") + " " + dateLbl
+						}
+						if db.TotalTokens > 0 {
+							readout = fmt.Sprintf("%s · %d %s · %s tok", dateLbl, db.Turns, s.tr("Turns"), formatTokenCount(db.TotalTokens))
+							if dayHit, ok := domain.CacheHitRate(db.InputTokens, db.CacheReadTokens, db.CacheWriteTokens); ok {
+								readout += fmt.Sprintf(" · %s %.1f%%", s.tr("Hit"), dayHit)
+							}
+						} else {
+							readout = fmt.Sprintf("%s · %d %s", dateLbl, db.Turns, s.tr("Turns"))
+						}
+					}
+					ui.Text(c, readout).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+				})
+
+				settingsGlassSegmented(c, p, "trend-metric", []string{s.tr("Turns"), s.tr("Tokens")}, s.usageTrendMetric, func(mIdx int) {
+					s.usageTrendMetric = mIdx
+				})
+			})
+
+			// Interactive 14-day rounded bar chart with finite staggered entrance (0 FPS at idle)
+			reduceMotion := c.Preferences().ReduceMotion
+			const barEnterDur = 360 * time.Millisecond
+			chartBox := ui.Box(c.Key("usage-trend-chart")).FillWidth().Height(124)
+			if !chartBox.Hovered() && !chartBox.FocusWithin() {
+				// Reset hover readout when pointer leaves chart area
+				anyDayHovered := false
+				_ = anyDayHovered
+			}
+			chartBox.Draw(func(pt *ui.Painter, r ui.Rect) {
+				if r.W <= 20 || r.H <= 20 {
+					return
+				}
+				topY := r.Y + 8
+				botY := r.Y + r.H - 2
+				midY := (topY + botY) / 2
+				pt.Line(r.X, topY, r.X+r.W, topY, 1, p.BorderSubtle.Alpha(0.55))
+				pt.Line(r.X, midY, r.X+r.W, midY, 1, p.BorderSubtle.Alpha(0.45))
+				pt.Line(r.X, botY, r.X+r.W, botY, 1, p.BorderSubtle)
+				if maxVal > 0 {
+					var maxLbl string
+					if s.usageTrendMetric == 1 {
+						maxLbl = formatTokenCount(int64(maxVal))
+					} else {
+						maxLbl = fmt.Sprintf("%.0f", maxVal)
+					}
+					pt.Text(r.X+2, topY+2, maxLbl, 9.5, p.TextSubtle.Alpha(0.85))
+				}
+			})
+
+			hoveredThisFrame := -1
+			chartBox.Children(func() {
+				ui.Row(c).Fill().Padding(10, 4, 2, 4).Gap(5).AlignItems(ui.Stretch).Children(func() {
+					for i, d := range stats.Daily {
+						dayIdx := i
+						dayVal := float64(d.Turns)
+						if s.usageTrendMetric == 1 {
+							dayVal = float64(d.TotalTokens)
+						}
+						frac := float32(0)
+						if maxVal > 0 && dayVal > 0 {
+							frac = float32(dayVal / maxVal)
+						}
+						isToday := dayIdx == len(stats.Daily)-1
+						barSlot := ui.Box(c.Key(fmt.Sprintf("trend-day-%d", dayIdx))).Grow(1).Basis(0).FillHeight().Cursor(ui.CursorPointer)
+						isHov := barSlot.Hovered()
+						if isHov {
+							hoveredThisFrame = dayIdx
+						}
+						shownFrac := barSlot.AnimateTo("h", frac, hudBarAnim)
+						delay := time.Duration(dayIdx) * 16 * time.Millisecond
+						barSlot.Draw(func(pt *ui.Painter, r ui.Rect) {
+							v := shownFrac
+							if !reduceMotion && !s.quotaCockpitEntered.IsZero() {
+								elapsed := pt.Now().Sub(s.quotaCockpitEntered) - delay
+								if elapsed < barEnterDur {
+									t := float64(0)
+									if elapsed > 0 {
+										t = float64(elapsed) / float64(barEnterDur)
+									}
+									inv := 1.0 - t
+									v = shownFrac * float32(1.0-inv*inv*inv)
+									pt.AnimationFrameRate(60)
+								}
+							}
+							if isHov {
+								pt.Fill(ui.Rect{X: r.X - 1, Y: r.Y, W: r.W + 2, H: r.H}, p.Accent.Alpha(0.08), 5)
+							}
+							barW := min(r.W, float32(22))
+							bx := r.X + (r.W-barW)/2
+							if v <= 0.005 {
+								// Quiet empty-day baseline pip
+								pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - 3, W: barW, H: 3}, p.BorderSubtle.Alpha(0.75), 1.5)
+								return
+							}
+							bh := max(float32(5), (r.H-4)*v)
+							col := p.Accent.Alpha(0.58)
+							if isToday {
+								col = p.Accent
+							}
+							if isHov {
+								col = p.Accent
+							}
+							pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - bh, W: barW, H: bh}, col, 4)
+						})
+					}
+				})
+			})
+			s.usageHoveredDay = hoveredThisFrame
+
+			// Clean 3-tick date axis aligned with start, midpoint, and today
+			if len(stats.Daily) >= 14 {
+				d0 := stats.Daily[0].Date
+				dMid := stats.Daily[6].Date
+				if len(d0) >= 10 {
+					d0 = d0[5:]
+				}
+				if len(dMid) >= 10 {
+					dMid = dMid[5:]
+				}
+				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).Padding(0, 4).Children(func() {
+					ui.Text(c, d0).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+					ui.Text(c, dMid).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+					ui.Text(c, s.tr("Today")).FontSize(10).FontWeight(600).TextColor(p.Accent).SingleLine()
+				})
+			}
+		})
+
+		// Right Card: Agent Usage Composition (Multi-segment stacked bar + rich per-agent rows)
+		agentCard := ui.Column(c.Key("usage-agent-card")).Padding(15, 16).Gap(12).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
+		if !narrow {
+			agentCard.Grow(10).Basis(0).MinWidth(0)
+		} else {
+			agentCard.FillWidth()
+		}
+		agentCard.Children(func() {
+			useTokens := s.usageAgentMetric == 0 && stats.TotalTokens > 0
+			activeAgentIdx := 1
+			if useTokens {
+				activeAgentIdx = 0
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Text(c, s.tr("Agent composition")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
+				settingsGlassSegmented(c, p, "agent-metric", []string{s.tr("Tokens"), s.tr("Conversation")}, activeAgentIdx, func(mIdx int) {
+					s.usageAgentMetric = mIdx
+				})
+			})
+
+			var denom float64
+			for _, rs := range stats.ByRuntime {
+				if useTokens {
+					denom += float64(rs.TotalTokens)
+				} else {
+					denom += float64(rs.Threads)
+				}
+			}
+
+			// Single crisp multi-segment stacked proportion bar (replaces awkward full-width underlines)
+			ui.Row(c).FillWidth().Height(9).Radius(5).Gap(2).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
+				if denom <= 0 {
+					return
+				}
+				for _, rs := range stats.ByRuntime {
+					val := float64(rs.Threads)
+					if useTokens {
+						val = float64(rs.TotalTokens)
+					}
+					if val <= 0 {
+						continue
+					}
+					pct := float32((val / denom) * 100)
+					ui.Box(c).FillHeight().WidthPercent(pct).Radius(3).Background(agentBrandHue(p, rs.Runtime))
+				}
+			})
+
+			// Clean per-agent detail rows
+			ui.Column(c).FillWidth().Gap(2).Children(func() {
+				for i, rs := range stats.ByRuntime {
+					val := float64(rs.Threads)
+					if useTokens {
+						val = float64(rs.TotalTokens)
+					}
+					pct := 0
+					if denom > 0 && val > 0 {
+						pct = int(math.Round((val / denom) * 100))
+					}
+					hue := agentBrandHue(p, rs.Runtime)
+					row := ui.Row(c).FillWidth().Padding(8, 2).Gap(8).AlignItems(ui.Center)
+					if i < len(stats.ByRuntime)-1 {
+						row.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+					}
+					row.Children(func() {
+						ui.Box(c).Size(7, 7).Radius(4).Background(hue).Shrink(0)
+						runtimeLogo(c, rs.Runtime, 15)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Text(c, runtimeName(rs.Runtime)).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…")
+							sub := fmt.Sprintf("%d %s · %d %s", rs.Turns, s.tr("Turns"), rs.Threads, s.tr("Conversation"))
+							if rs.AvgTokPerSec > 0 {
+								sub += fmt.Sprintf(" · %.0f tok/s", math.Round(rs.AvgTokPerSec))
+							}
+							if rtHit, ok := domain.CacheHitRate(rs.InputTokens, rs.CacheReadTokens, rs.CacheWriteTokens); ok {
+								sub += fmt.Sprintf(" · %s %.0f%%", s.tr("Hit"), math.Round(rtHit))
+							}
+							ui.Text(c, sub).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						})
+						valTxt := fmt.Sprintf("%d", rs.Threads)
+						if useTokens {
+							if rs.TotalTokens > 0 {
+								valTxt = formatTokenCount(rs.TotalTokens)
+							} else {
+								valTxt = "0"
+							}
+						}
+						ui.Column(c).AlignItems(ui.End).Gap(1).Shrink(0).Children(func() {
+							ui.Text(c, valTxt).Font(p.CodeFont).FontFeatures("tnum").FontSize(12.5).FontWeight(640).TextColor(p.Text).SingleLine()
+							ui.Text(c, fmt.Sprintf("%d%%", pct)).Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						})
+					})
+				}
+			})
+		})
+	})
+
+	// 3. Bottom Leaderboards: Project Activity + Top Models (2-column when models exist)
+	hasProjects := len(s.snapshot.Projects) > 0
+	hasModels := len(stats.ByModel) > 0
+	if !hasProjects && !hasModels {
+		return
+	}
+
+	projStatsByID := make(map[string]domain.ProjectUsageStat, len(stats.ByProject))
+	var maxProjScore float64
+	for _, ps := range stats.ByProject {
+		projStatsByID[ps.ProjectID] = ps
+		score := float64(ps.TotalTokens)
+		if score == 0 {
+			score = float64(ps.Turns*100 + ps.Threads)
+		}
+		if score > maxProjScore {
+			maxProjScore = score
+		}
+	}
+
+	leaderRow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch)
+	if narrow || !hasProjects || !hasModels {
+		leaderRow.Column()
+	}
+	leaderRow.Children(func() {
+		if hasProjects {
+			pCard := ui.Column(c.Key("usage-projects-card")).Padding(15, 16).Gap(10).Radius(14).Clip().
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
+			if !narrow && hasModels {
+				pCard.Grow(12).Basis(0).MinWidth(0)
+			} else {
+				pCard.FillWidth()
+			}
+			pCard.Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					ui.Text(c, s.tr("Project activity")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
+					ui.Text(c, fmt.Sprintf("%d", len(s.snapshot.Projects))).Font(p.CodeFont).FontFeatures("tnum").
+						FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				})
+
+				// Sort projects by activity descending
+				orderedProjs := append([]domain.Project(nil), s.snapshot.Projects...)
+				sort.SliceStable(orderedProjs, func(i, j int) bool {
+					a, b := projStatsByID[orderedProjs[i].ID], projStatsByID[orderedProjs[j].ID]
+					if a.TotalTokens != b.TotalTokens {
+						return a.TotalTokens > b.TotalTokens
+					}
+					if a.Turns != b.Turns {
+						return a.Turns > b.Turns
+					}
+					return a.Threads > b.Threads
+				})
+
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for i, pr := range orderedProjs {
+						proj := pr
+						ps := projStatsByID[proj.ID]
+						score := float64(ps.TotalTokens)
+						if score == 0 {
+							score = float64(ps.Turns*100 + ps.Threads)
+						}
+						pct := float32(0)
+						if maxProjScore > 0 && score > 0 {
+							pct = float32((score / maxProjScore) * 100)
+						}
+						row := ui.Row(c).FillWidth().Padding(9, 2).Gap(10).AlignItems(ui.Center)
+						if i < len(orderedProjs)-1 {
+							row.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+						}
+						row.Children(func() {
+							projectBadge(c, proj, p.Dark, 24)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+									ui.Text(c, proj.Name).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+									branchLbl := proj.Branch
+									if branchLbl == "" {
+										branchLbl = s.tr("Local folder")
+									}
+									ui.Row(c).Height(18).Padding(0, 6).Gap(3).Radius(999).AlignItems(ui.Center).Shrink(0).
+										Background(settingsGlassTint(p, 0.50, 0.38)).Border(1, p.BorderSubtle).Children(func() {
+										if proj.Branch != "" {
+											ui.Icon(c, lucide.GitBranch()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+										} else {
+											ui.Icon(c, lucide.Folder()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+										}
+										ui.Text(c, branchLbl).Font(p.CodeFont).FontSize(10).TextColor(p.TextMuted).SingleLine()
+									})
+								})
+								ui.Row(c).FillWidth().Height(4).Radius(2).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
+									if pct > 0 {
+										bar := ui.Box(c).FillHeight().WidthPercent(max(float32(4), pct)).Radius(2)
+										if p.Nebula {
+											bar.Draw(func(pt *ui.Painter, r ui.Rect) {
+												pt.FillGradient(r, ui.LinearGradient{
+													Angle: 90,
+													Stops: []ui.GradientStop{
+														{Color: p.SendGrad[0], At: 0},
+														{Color: p.SendGrad[1], At: 1},
+													},
+												}, 2)
+											})
+										} else {
+											bar.Background(p.Accent.Alpha(0.75))
+										}
+									}
+								})
+							})
+							ui.Column(c).AlignItems(ui.End).Gap(1).Shrink(0).Children(func() {
+								topVal := fmt.Sprintf("%d %s", ps.Threads, s.tr("Conversation"))
+								if ps.TotalTokens > 0 {
+									topVal = formatTokenCount(ps.TotalTokens) + " tok"
+								}
+								ui.Text(c, topVal).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
+								ui.Text(c, fmt.Sprintf("%d %s · %d %s", ps.Turns, s.tr("Turns"), ps.Threads, s.tr("Conversation"))).
+									FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+							})
+						})
+					}
+				})
+			})
+		}
+
+		if hasModels {
+			mCard := ui.Column(c.Key("usage-models-card")).Padding(15, 16).Gap(10).Radius(14).Clip().
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
+			if !narrow && hasProjects {
+				mCard.Grow(10).Basis(0).MinWidth(0)
+			} else {
+				mCard.FillWidth()
+			}
+			mCard.Children(func() {
+				limit := min(5, len(stats.ByModel))
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					ui.Text(c, s.tr("Top models")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
+					ui.Text(c, fmt.Sprintf("%d", len(stats.ByModel))).Font(p.CodeFont).FontFeatures("tnum").
+						FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				})
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for i := 0; i < limit; i++ {
+						ms := stats.ByModel[i]
+						name := displayModelName(s, ms.Runtime, ms.Model, "")
+						row := ui.Row(c).FillWidth().Padding(9, 2).Gap(8).AlignItems(ui.Center)
+						if i < limit-1 {
+							row.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+						}
+						row.Children(func() {
+							modelLogo(c, ms.Runtime, ms.Model, 15)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+								ui.Text(c, name).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…")
+								sub := runtimeName(ms.Runtime)
+								if ms.AvgTokPerSec > 0 {
+									sub += fmt.Sprintf(" · %.0f tok/s", math.Round(ms.AvgTokPerSec))
+								}
+								if mHit, ok := domain.CacheHitRate(ms.InputTokens, ms.CacheReadTokens, ms.CacheWriteTokens); ok {
+									sub += fmt.Sprintf(" · %s %.0f%%", s.tr("Hit"), math.Round(mHit))
+								}
+								ui.Text(c, sub).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							})
+							ui.Column(c).AlignItems(ui.End).Gap(1).Shrink(0).Children(func() {
+								valTxt := fmt.Sprintf("%d %s", ms.Turns, s.tr("Turns"))
+								if ms.TotalTokens > 0 {
+									valTxt = formatTokenCount(ms.TotalTokens)
+								}
+								ui.Text(c, valTxt).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
+								if ms.TotalTokens > 0 {
+									ui.Text(c, fmt.Sprintf("%d %s", ms.Turns, s.tr("Turns"))).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+								}
+							})
+						})
+					}
+				})
+			})
+		}
+	})
+}
+
+// nebulaTightestWindow returns the short window label ("5h" / "周" / "日") and
+// remaining percent of the provider's most constrained quota bucket within its
+// prioritized bucket set (for AGY: active model group, or Gemini Models by default).
+func nebulaTightestWindow(s *desktop, it providerQuotaOverview) (string, float64) {
+	buckets := it.PrimaryBuckets
+	if len(buckets) == 0 {
+		buckets = it.Buckets
+	}
+	label, best := "", 101.0
+	for _, b := range buckets {
+		rem := quotaRemainingPct(b)
+		if rem >= best {
+			continue
+		}
+		best = rem
+		l := strings.ToLower(strings.TrimSpace(b.Label))
+		switch {
+		case b.WindowMinutes >= 7*24*60 || l == "7d" || l == "weekly" || strings.Contains(l, "week"):
+			label = s.tr("Week short")
+		case b.WindowMinutes >= 24*60 || l == "24h" || l == "daily":
+			label = s.tr("Day short")
+		case b.WindowMinutes > 0 && b.WindowMinutes%60 == 0:
+			label = fmt.Sprintf("%dh", b.WindowMinutes/60)
+		default:
+			label = strings.TrimSpace(b.Label)
+		}
+	}
+	if best > 100 {
+		best = it.MinRem
+	}
+	return label, best
+}

@@ -55,11 +55,20 @@ func startOwned(cmd *exec.Cmd) (func(), error) {
 }
 
 func enrollAndResume(job windows.Handle, pid uint32) error {
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_SET_INFORMATION, false, pid)
+	canDisableThrottle := err == nil
 	if err != nil {
-		return err
+		h, err = windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+		if err != nil {
+			return err
+		}
 	}
 	defer windows.CloseHandle(h)
+	if canDisableThrottle {
+		// Prevent Windows 11 EcoQoS / background timer throttling on child agent CLIs
+		// while the Vortex GUI window is unfocused, occluded, or minimized.
+		_ = disableProcessPowerThrottling(h)
+	}
 	if err := windows.AssignProcessToJobObject(job, h); err != nil {
 		return err
 	}

@@ -1280,7 +1280,7 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 				if info.IsRunning {
 					dCol = p.RunAccent
 				}
-				ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
+				ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
 					FontSize(11).TextColor(dCol).SingleLine()
 			}
 
@@ -1327,7 +1327,7 @@ func (s *desktop) subagentTargetsSection(c *ui.Context, p palette, t domain.Thre
 				ui.Column(c.Key(fmt.Sprintf("sub-tg-%s-%d", entryID, i))).FillWidth().Gap(3).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 						ui.Box(c).Size(6, 6).Radius(999).Background(dotCol).Shrink(0)
-						ui.Text(c, "#"+shortAgentRef(tg.ID)).Font(defaultAppFont).FontSize(11).FontWeight(560).
+						ui.Text(c, "#"+shortAgentRef(tg.ID)).Font(p.CodeFont).FontSize(11).FontWeight(560).
 							TextColor(p.Text).SingleLine().Selectable()
 						ui.Spacer(c)
 						ui.Text(c, stLbl).FontSize(10.5).FontWeight(560).TextColor(badgeFg).SingleLine().Shrink(0)
@@ -1350,6 +1350,8 @@ func countSubagentsInRows(rows []timelineRow) int {
 	for _, r := range rows {
 		if r.kind == timelineRowSubagentGroup {
 			n += len(r.tools)
+		} else if len(r.folded) > 0 {
+			n += countSubagentsInRows(r.folded)
 		}
 	}
 	return n
@@ -1695,16 +1697,31 @@ func (s *desktop) locateSubagentInTimeline(t domain.Thread, v *sessionView, entr
 				return
 			}
 		}
-		// If folded inside a completed or interrupted turn header, expand it first!
+		// If folded inside a completed or interrupted turn header (or nested tool segment), expand it first!
 		if (r.model.kind == timelineRowWorkHeader || r.model.kind == timelineRowInterruptedBar) && len(r.model.folded) > 0 {
-			for _, f := range r.model.folded {
-				for _, tool := range f.tools {
-					if tool.ID == entryID {
-						v.expanded[r.model.key] = true
-						v.list.ScrollTo(offset+i, ui.Start)
-						return
+			var findNested func(list []timelineRow) []string
+			findNested = func(list []timelineRow) []string {
+				for _, f := range list {
+					for _, tool := range f.tools {
+						if tool.ID == entryID {
+							return []string{}
+						}
+					}
+					if len(f.folded) > 0 {
+						if keys := findNested(f.folded); keys != nil {
+							return append([]string{f.key}, keys...)
+						}
 					}
 				}
+				return nil
+			}
+			if nestedKeys := findNested(r.model.folded); nestedKeys != nil {
+				v.expanded[r.model.key] = true
+				for _, k := range nestedKeys {
+					v.expanded[k] = true
+				}
+				v.list.ScrollTo(offset+i, ui.Start)
+				return
 			}
 		}
 	}
@@ -1854,7 +1871,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							s.cycleSubagentPanelTab(t, -1)
 						})
 						ui.Text(c, fmt.Sprintf("%d/%d", activeIdx+1, len(filtered))).
-							Font(defaultAppFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
+							Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
 							Padding(0, 2).SingleLine()
 						iconBtn("sub-panel-next", nextTip, nextTip, lucide.ChevronRight(), func() {
 							s.cycleSubagentPanelTab(t, 1)
@@ -2030,7 +2047,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							}
 							if dur >= time.Second {
 								metaDot()
-								ui.Text(c, fmtTraceDur(dur, zh)).Font(defaultAppFont).FontFeatures("tnum").
+								ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
 									FontSize(11).TextColor(p.TextSubtle).SingleLine()
 							}
 							if stepsCount > 0 {
@@ -2051,7 +2068,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							}
 							if modelTxt != "" {
 								metaDot()
-								ui.Text(c, modelTxt).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+								ui.Text(c, modelTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 							}
 							if item.IsCross {
 								metaDot()

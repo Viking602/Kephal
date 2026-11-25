@@ -1,0 +1,73 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"vortex/internal/app"
+	"vortex/internal/ipc"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
+)
+
+func runDaemon(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lock, err := platform.Lock(filepath.Join(dir, "daemon.lock"))
+	if err != nil {
+		return fmt.Errorf("could not acquire daemon ownership of %s: %w", dir, err)
+	}
+	defer lock.Close()
+
+	ln, err := ipc.Listen(dir)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	a, err := app.New(ctx, dir, db, adapters, cancel)
+	if err != nil {
+		return err
+	}
+	go a.WarmProbes(ctx)
+	if parentPipe != nil {
+		go func() {
+			_, _ = io.Copy(io.Discard, parentPipe)
+			a.RequestShutdown()
+		}()
+	}
+
+	err = ipc.Serve(ctx, ln, a.Handle)
+	cancel()
+	a.Wait()
+	return err
+}
+
+func ping(ctx context.Context, client ipc.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	defer cancel()
+	var info app.ConnectInfo
+	if err := client.Call(ctx, "ping", "", nil, &info); err != nil {
+		return err
+	}
+	if info.Backend != "vortex" {
+		return errors.New("unexpected backend on vortex endpoint")
+	}
+	return nil
+}

@@ -425,7 +425,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, narrow bool) 
 					Placeholder: "/path/to/my-plugin",
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
-				}).Font(defaultAppFont).FontSize(12)
+				}).Font(p.CodeFont).FontSize(12)
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 					destIdx := 0
 					if s.ext.importPluginIntoShared {
@@ -516,7 +516,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 					}
 					ui.Text(c, pl.Name).FontSize(13).FontWeight(600).TextColor(nameCol).SingleLine()
 					if pl.Version != "" {
-						ui.Text(c, "v"+strings.TrimPrefix(pl.Version, "v")).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						ui.Text(c, "v"+strings.TrimPrefix(pl.Version, "v")).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					}
 					s.extensionOriginBadge(c, p, pl.Origin)
 					if len(pl.ClaudeNativeExtra) > 0 {
@@ -530,7 +530,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 				}
 				ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d hook events"),
 					len(pl.SkillNames), len(pl.MCPIDs), len(pl.HookEvents))).
-					Font(defaultAppFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+					Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -567,7 +567,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 
 		if expanded {
 			ui.Column(c).FillWidth().Padding(0, 16, 12, 48).Gap(6).Children(func() {
-				ui.Text(c, pl.Path).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				ui.Text(c, pl.Path).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				if len(pl.SkillNames) > 0 {
 					s.pluginDetailPills(c, p, s.tr("Skills"), pl.SkillNames)
 				}
@@ -598,7 +598,7 @@ func (s *desktop) pluginDetailPills(c *ui.Context, p palette, label string, item
 		ui.Text(c, label+":").FontSize(11).FontWeight(580).TextColor(p.TextMuted).Shrink(0)
 		for _, it := range items {
 			ui.Row(c).Padding(2, 7).Radius(6).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).Children(func() {
-				ui.Text(c, it).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+				ui.Text(c, it).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
 			})
 		}
 	})
@@ -657,7 +657,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 			ui.Column(c).Grow(1).MinWidth(180).Gap(4).Children(func() {
 				ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
 					ui.Row(c).Padding(1.5, 7).Radius(6).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
-						ui.Text(c, string(hk.Event)).Font(defaultAppFont).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
+						ui.Text(c, string(hk.Event)).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
 					})
 					nameCol := p.Text
 					if !hk.Enabled {
@@ -673,12 +673,12 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 					})
 					if hk.Matcher != "" {
 						ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.42, 0.32)).Border(1, p.BorderSubtle).Children(func() {
-							ui.Text(c, "matcher: "+hk.Matcher).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(c, "matcher: "+hk.Matcher).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 						})
 					}
 					s.extensionOriginBadge(c, p, hk.Origin)
 				})
-				ui.Text(c, hk.Command).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				ui.Text(c, hk.Command).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				if hasTest {
 					switch {
 					case testRes.Error != "":
@@ -787,7 +787,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 							col = p.Accent
 						}
 						btn.Children(func() {
-							ui.Text(c, string(ev)).Font(defaultAppFont).FontSize(11).FontWeight(560).TextColor(col).SingleLine()
+							ui.Text(c, string(ev)).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(col).SingleLine()
 						}).OnClick(func() {
 							s.ext.hookEventIdx = idx
 						})
@@ -810,7 +810,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 						Placeholder: "e.g. Bash|run_command or *",
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
-					}).Font(defaultAppFont).FontSize(12)
+					}).Font(p.CodeFont).FontSize(12)
 				})
 				ui.Column(c).Width(96).Shrink(0).Gap(4).Children(func() {
 					ui.Text(c, s.tr("Timeout (s)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
@@ -818,7 +818,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 						Placeholder: "30",
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
-					}).Font(defaultAppFont).FontSize(12)
+					}).Font(p.CodeFont).FontSize(12)
 				})
 			})
 
@@ -828,7 +828,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 					Placeholder: "e.g. ./scripts/check.sh (exit 0=allow, exit 2=block)",
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
-				}).Font(defaultAppFont).FontSize(12)
+				}).Font(p.CodeFont).FontSize(12)
 				ui.Text(c, s.tr("Unified shim injects VORTEX_RUNTIME, VORTEX_HOOK_EVENT, VORTEX_TOOL_NAME, VORTEX_CWD, and translates exit 2 into each agent's native block response.")).
 					FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
 			})
@@ -883,7 +883,7 @@ func (s *desktop) settingsHostPluginsList(c *ui.Context, p palette, q string, ma
 						ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
 							ui.Text(c, item.Name).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine()
 							if item.Version != "" {
-								ui.Text(c, "v"+strings.TrimPrefix(item.Version, "v")).Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+								ui.Text(c, "v"+strings.TrimPrefix(item.Version, "v")).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 							}
 							s.extensionOriginBadge(c, p, item.Origin)
 						})
@@ -891,7 +891,7 @@ func (s *desktop) settingsHostPluginsList(c *ui.Context, p palette, q string, ma
 							ui.Text(c, item.Description).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2)
 						}
 						ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d hooks"), item.SkillCount, item.MCPCount, item.HookCount)).
-							Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+							Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					})
 					if item.Imported {
 						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
@@ -940,14 +940,14 @@ func (s *desktop) settingsHostHooksList(c *ui.Context, p palette, q string, matc
 					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 						ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
 							ui.Row(c).Padding(1.5, 6.5).Radius(6).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-								ui.Text(c, string(item.Config.Event)).Font(defaultAppFont).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
+								ui.Text(c, string(item.Config.Event)).Font(p.CodeFont).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
 							})
 							s.extensionOriginBadge(c, p, item.Config.Origin)
 							if item.Config.Matcher != "" {
-								ui.Text(c, "matcher: "+item.Config.Matcher).Font(defaultAppFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+								ui.Text(c, "matcher: "+item.Config.Matcher).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 							}
 						})
-						ui.Text(c, item.Config.Command).Font(defaultAppFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
+						ui.Text(c, item.Config.Command).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
 					})
 					if item.Imported {
 						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {

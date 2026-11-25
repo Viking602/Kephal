@@ -1,0 +1,993 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
+)
+
+func (s *desktop) triggerContentReveal(dir float32) {
+	s.contentRevealDir = dir
+	s.contentRevealGen++
+}
+
+func (s *desktop) triggerSessionSwitch(fromID, toID string) {
+	var dir float32
+	if fromID != "" && toID != "" && s.sidebarRowRects != nil {
+		fromR, okFrom := s.sidebarRowRects[fromID]
+		toR, okTo := s.sidebarRowRects[toID]
+		if okFrom && okTo {
+			switch {
+			case toR.Y > fromR.Y+1:
+				dir = 1
+			case toR.Y < fromR.Y-1:
+				dir = -1
+			}
+		}
+	}
+	s.sessionSwitchDir = dir
+	s.sessionSwitchGen++
+}
+
+func (s *desktop) selectThread(t domain.Thread) {
+	s.selectThreadWithHistory(t, true)
+}
+
+func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
+	if s.collapsed == nil {
+		s.collapsed = make(map[string]bool)
+	}
+	wasComposing := s.composingNew
+	prevSelected := s.selected
+	s.collapsed[t.ProjectID] = false
+	s.composingNew = false
+	s.settings = false
+	s.contextPopOpen = false
+	s.statsPopOpen = false
+	if record && t.ID != "" {
+		if s.navPos < 0 || s.navPos >= len(s.navHistory) || s.navHistory[s.navPos] != t.ID {
+			if s.navPos >= 0 && s.navPos+1 < len(s.navHistory) {
+				s.navHistory = s.navHistory[:s.navPos+1]
+			}
+			s.navHistory = append(s.navHistory, t.ID)
+			if len(s.navHistory) > 32 {
+				s.navHistory = s.navHistory[len(s.navHistory)-32:]
+			}
+			s.navPos = len(s.navHistory) - 1
+		}
+	}
+	if t.ID == prevSelected {
+		if wasComposing {
+			s.triggerSessionSwitch("", t.ID)
+			if s.writes == nil || s.session(t.ID).timelineLoaded {
+				s.triggerContentReveal(-1)
+			}
+		}
+		return
+	}
+	if wasComposing {
+		s.triggerSessionSwitch("", t.ID)
+	} else {
+		s.triggerSessionSwitch(prevSelected, t.ID)
+	}
+	if s.writes == nil || s.session(t.ID).timelineLoaded {
+		s.triggerContentReveal(s.sessionSwitchDir)
+	} else {
+		// Wait to play content entrance animation until useSnapshot loads this thread's history.
+		s.contentRevealAnim.seenGen = s.contentRevealGen
+		s.contentRevealAnim.active = false
+		s.session(t.ID).loadingSince = time.Time{}
+	}
+	s.flushDraft(prevSelected)
+	s.closeSessionSidePanels()
+	s.selected, s.project, s.prefs.Thread = t.ID, t.ProjectID, t.ID
+	s.snapshot.Approvals = nil
+	s.target.Store(t.ID)
+	s.notice = ""
+	s.wake()
+	s.refreshPanel()
+}
+
+func (s *desktop) canNavBack() bool {
+	return s.navPos > 0 && len(s.navHistory) > 1
+}
+
+func (s *desktop) canNavForward() bool {
+	return s.navPos >= 0 && s.navPos+1 < len(s.navHistory)
+}
+
+func (s *desktop) navBack() {
+	if !s.canNavBack() {
+		return
+	}
+	s.navPos--
+	id := s.navHistory[s.navPos]
+	for _, th := range s.snapshot.Threads {
+		if th.ID == id {
+			s.selectThreadWithHistory(th, false)
+			return
+		}
+	}
+}
+
+func (s *desktop) navForward() {
+	if !s.canNavForward() {
+		return
+	}
+	s.navPos++
+	id := s.navHistory[s.navPos]
+	for _, th := range s.snapshot.Threads {
+		if th.ID == id {
+			s.selectThreadWithHistory(th, false)
+			return
+		}
+	}
+}
+
+func (s *desktop) call(method string, args, result any, after func(error)) {
+	s.callWithNotice(method, args, result, true, after)
+}
+
+func (s *desktop) callQuiet(method string, args, result any, after func(error)) {
+	s.callWithNotice(method, args, result, false, after)
+}
+
+func (s *desktop) callWithNotice(method string, args, result any, reportNotice bool, after func(error)) {
+	id := domain.ID()
+	s.queue(func(ctx context.Context) {
+		err := s.client.Call(ctx, method, id, args, result)
+		var remote *ipc.Error
+		if err != nil && !errors.As(err, &remote) && ctx.Err() == nil {
+			err = s.client.Call(ctx, method, id, args, result)
+		}
+		s.post(func() {
+			if err != nil && reportNotice {
+				s.notice = err.Error()
+			}
+			if after != nil {
+				after(err)
+			}
+			s.wake()
+		})
+	})
+}
+
+func (s *desktop) changeDraft(id string) {
+	v := s.session(id)
+	v.editingDraft = true
+	if s.draftTimer != nil {
+		s.draftTimer.Stop()
+	}
+	s.draftTimer = time.AfterFunc(300*time.Millisecond, func() { s.post(func() { s.flushDraft(id) }) })
+}
+
+func (s *desktop) flushDraft(id string) {
+	v := s.sessions[id]
+	if v == nil || !v.editingDraft || v.sending || v.draft == v.savedDraft {
+		return
+	}
+	text := v.draft
+	s.call("draft.save", app.TextParams{ThreadID: id, Text: text}, nil, func(err error) {
+		if err == nil {
+			v.savedDraft = text
+			v.editingDraft = v.draft != text
+		}
+	})
+}
+
+func (s *desktop) send(id string) {
+	s.sendDraft(id, "run.send", "")
+}
+
+func (s *desktop) steer(id, run string) {
+	s.sendDraft(id, "run.steer", run)
+}
+
+func (s *desktop) sendDraft(id, method, run string) {
+	v := s.session(id)
+	rawDraft := v.draft
+	text := strings.TrimSpace(rawDraft)
+	var atts []domain.Attachment
+	var skills []domain.SkillInvocation
+	if method == "run.send" && len(v.attachments) > 0 {
+		atts = append([]domain.Attachment(nil), v.attachments...)
+	}
+	if method == "run.send" && len(v.skills) > 0 {
+		skills = append([]domain.SkillInvocation(nil), v.skills...)
+	}
+	if (text == "" && len(atts) == 0 && len(skills) == 0) || v.sending {
+		return
+	}
+	s.setSettled(id, false)
+	if s.writes == nil {
+		// Headless/demo mode: simulate queue or mid-turn steer locally.
+		if method == "run.steer" {
+			seq := int64(len(v.history) + 1)
+			v.history = append(v.history, domain.Entry{
+				Seq: seq, ID: run + "/steer-" + domain.ID()[:8], RunID: run,
+				Kind: "steer", Text: text, Status: "acknowledged",
+			})
+		} else {
+			newRun := domain.Run{
+				ID: "run-q-" + domain.ID()[:8], ThreadID: id, Kind: "agent",
+				State: domain.Queued, Input: text, CreatedAt: time.Now().UTC(),
+				Attachments: atts, Skills: skills,
+			}
+			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+			v.markMessageSent(newRun.ID)
+		}
+		v.draft, v.savedDraft, v.editingDraft = "", "", false
+		if method == "run.send" {
+			v.attachments = nil
+			v.skills = nil
+			v.slashMenu.manualOpen = false
+			v.slashMenu.dismissedDraft = ""
+		}
+		v.list.ScrollToEnd()
+		return
+	}
+	s.flushDraft(id)
+	v.sending = true
+	var input any = app.TextParams{ThreadID: id, Text: text, Attachments: atts, Skills: skills}
+	if method == "run.steer" {
+		input = app.SteerParams{RunID: run, Text: text}
+	}
+	var sent domain.Run
+	s.call(method, input, &sent, func(err error) {
+		v.sending = false
+		if err == nil {
+			v.savedDraft = ""
+			if method == "run.send" {
+				v.attachments = nil
+				v.skills = nil
+				v.slashMenu.manualOpen = false
+				v.slashMenu.dismissedDraft = ""
+				v.markMessageSent(sent.ID)
+			}
+			if rawDraft == v.draft || strings.TrimSpace(v.draft) == text {
+				v.draft = ""
+			}
+			v.editingDraft = v.draft != ""
+			v.list.ScrollToEnd()
+		}
+		s.flushDraft(id)
+	})
+}
+
+// queuedAgentRuns returns pending user messages for threadID in FIFO send order
+// (oldest queued first, newest at the bottom — matching the conversation flow).
+func (s *desktop) queuedAgentRuns(threadID string) []domain.Run {
+	var out []domain.Run
+	for i := len(s.snapshot.Runs) - 1; i >= 0; i-- {
+		r := s.snapshot.Runs[i]
+		if r.ThreadID == threadID && r.Kind == "agent" && r.TaskID == "" && r.State == domain.Queued {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (s *desktop) startEditQueued(v *sessionView, r domain.Run) {
+	v.editingQueueID = r.ID
+	v.editingQueueDraft = r.Input
+}
+
+func (s *desktop) cancelEditQueued(v *sessionView) {
+	v.editingQueueID = ""
+	v.editingQueueDraft = ""
+}
+
+func (s *desktop) saveEditQueued(v *sessionView) {
+	runID := v.editingQueueID
+	text := v.editingQueueDraft
+	if runID == "" || strings.TrimSpace(text) == "" || len(text) > app.MaxInput {
+		return
+	}
+	for i := range s.snapshot.Runs {
+		if s.snapshot.Runs[i].ID == runID && s.snapshot.Runs[i].State == domain.Queued {
+			s.snapshot.Runs[i].Input = text
+			break
+		}
+	}
+	v.editingQueueID = ""
+	v.editingQueueDraft = ""
+	if s.writes == nil {
+		return
+	}
+	s.call("run.edit", app.EditRunParams{RunID: runID, Text: text}, nil, nil)
+}
+
+func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
+	v := s.session(t.ID)
+	if v.editingQueueID == r.ID {
+		s.cancelEditQueued(v)
+	}
+	if s.writes == nil {
+		// Headless/demo mode: simulate Codex live steer promotion or queue front promotion.
+		if active, ok := s.active(t.ID); ok && active.State == domain.Running && t.Runtime == "codex" && active.Kind == "agent" && t.TaskID == "" {
+			for i := range s.snapshot.Runs {
+				if s.snapshot.Runs[i].ID == r.ID {
+					s.snapshot.Runs[i].State = domain.Cancelled
+					break
+				}
+			}
+			seq := int64(len(v.history) + 1)
+			v.history = append(v.history, domain.Entry{
+				Seq: seq, ID: active.ID + "/steer-" + r.ID, RunID: active.ID,
+				Kind: "steer", Text: r.Input, Status: "acknowledged",
+			})
+			v.list.ScrollToEnd()
+			return
+		}
+		// Move to end of s.snapshot.Runs (oldest/first in FIFO order)
+		idx := -1
+		for i := range s.snapshot.Runs {
+			if s.snapshot.Runs[i].ID == r.ID {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			item := s.snapshot.Runs[idx]
+			s.snapshot.Runs = append(s.snapshot.Runs[:idx], s.snapshot.Runs[idx+1:]...)
+			s.snapshot.Runs = append(s.snapshot.Runs, item)
+		}
+		return
+	}
+	s.call("run.promote", app.RunParams{RunID: r.ID}, nil, nil)
+}
+
+func (s *desktop) cancelQueued(t domain.Thread, r domain.Run) {
+	v := s.session(t.ID)
+	if v.editingQueueID == r.ID {
+		s.cancelEditQueued(v)
+	}
+	for i := range s.snapshot.Runs {
+		if s.snapshot.Runs[i].ID == r.ID && s.snapshot.Runs[i].State == domain.Queued {
+			s.snapshot.Runs[i].State = domain.Cancelled
+			break
+		}
+	}
+	if s.writes == nil {
+		return
+	}
+	s.call("run.cancel", app.RunParams{RunID: r.ID}, nil, nil)
+}
+
+func (s *desktop) openNewFor(projectID string) {
+	if projectID != "" {
+		s.project = projectID
+	}
+	s.openNew()
+}
+
+func (s *desktop) openNew() {
+	s.ensureSettingsInit()
+	wasComposing := s.composingNew
+	s.closeSessionSidePanels()
+	s.settings = false
+	s.composingNew = true
+	if !wasComposing {
+		s.triggerSessionSwitch(s.selected, "")
+		s.triggerContentReveal(1)
+	}
+	s.newDraftFocus = true
+	s.newModelPopOpen = false
+	s.newEffortPopOpen = false
+	s.quickSpeedMenuOpen = false
+	s.newProjectMenuOpen = false
+	s.narrowPage = 1
+
+	if s.project == "" {
+		if vis := s.sortedVisibleProjects(); len(vis) > 0 {
+			s.project = vis[0].ID
+		} else if len(s.snapshot.Projects) > 0 {
+			s.project = s.snapshot.Projects[0].ID
+		}
+	}
+	activeProj := s.projectFor(s.project)
+
+	// Prefer project-specific default runtime/model/effort/speed when configured;
+	// otherwise remember last-used available runtime + model.
+	chosenRT := ""
+	if activeProj.DefaultRuntime != "" && s.probes[activeProj.DefaultRuntime].Available {
+		chosenRT = activeProj.DefaultRuntime
+	}
+	if chosenRT == "" && s.prefs.LastRuntime != "" && s.probes[s.prefs.LastRuntime].Available {
+		chosenRT = s.prefs.LastRuntime
+	}
+	if chosenRT == "" {
+		for _, name := range s.availableRuntimes() {
+			chosenRT = name
+			break
+		}
+	}
+	if chosenRT == "" {
+		chosenRT = "codex"
+	}
+	s.newRuntime = chosenRT
+	cfg := s.runtimeSettings.ConfigFor(chosenRT)
+	liveModels := s.runtimeModels(chosenRT)
+	projMatchesRT := activeProj.DefaultRuntime == "" || activeProj.DefaultRuntime == chosenRT
+	if projMatchesRT && activeProj.DefaultModel != "" {
+		s.newModel = activeProj.DefaultModel
+	} else if s.prefs.LastRuntime == chosenRT && s.prefs.LastModel != "" &&
+		(len(liveModels) == 0 || s.hasLiveModel(chosenRT, s.prefs.LastModel)) {
+		s.newModel = s.prefs.LastModel
+	} else if cfg.Model != "" {
+		s.newModel = cfg.Model
+	} else if def, ok := s.defaultModelFor(chosenRT); ok {
+		s.newModel = def.ID
+	} else {
+		s.newModel = ""
+	}
+	if len(liveModels) == 0 && !s.isProbingRuntime(chosenRT) {
+		s.probe()
+	}
+	if projMatchesRT && activeProj.DefaultEffort != domain.EffortDefault {
+		s.newEffort = activeProj.DefaultEffort
+	} else {
+		s.newEffort = cfg.Effort
+	}
+	s.newModelEfforts = make(map[string]domain.EffortLevel)
+	effInitModel := s.effectiveModelID(chosenRT, s.newModel, cfg.Model)
+	if k := domain.ModelEffortKey(chosenRT, effInitModel); k != "" {
+		s.newModelEfforts[k] = s.resolvedEffort(chosenRT, effInitModel, s.newEffort)
+	}
+	s.newPermMode = domain.EffectiveMode("", cfg.Mode)
+	s.newPermMenuOpen = false
+	s.newWorkspaceMode = activeProj.EffectiveWorkspaceMode()
+	s.newWorkspaceMenuOpen = false
+	if domain.RuntimeSupportsSpeed(chosenRT) {
+		if projMatchesRT && activeProj.DefaultServiceTier != domain.TierDefault {
+			s.newServiceTier = domain.NormalizeServiceTier(activeProj.DefaultServiceTier)
+		} else {
+			// Preserve TierDefault ("") when Vortex settings leave speed blank so each
+			// Codex model inherits its real probed default (including ~/.codex/config.toml).
+			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
+		}
+	} else {
+		s.newServiceTier = domain.TierDefault
+	}
+	if chosenRT == "agy" {
+		s.newOrchestrator = domain.NormalizeOrchestratorConfig(cfg.Orchestrator)
+	} else {
+		s.newOrchestrator = nil
+	}
+	s.newSlashMenu.manualOpen = false
+	s.newSlashMenu.query = ""
+	s.newSlashMenu.selected = 0
+	s.newSlashMenu.lastFilterKey = ""
+	s.reconcileSkillsForRuntime(&s.newSkills, s.newRuntime, activeProj.Path)
+}
+
+// resolveEffortOnModelSelect computes the target effort when switching to (rt, modelID)
+// per Section 4.2 (R-30 / R-31 / R-32):
+//   - No thinking levels -> EffortDefault (full-width "默认")
+//   - ① Session × model memory (if supported by target model)
+//   - ② Current effort (if concrete and supported by target model)
+//   - ③ Model's DefaultEffort (explicit value if present, else EffortDefault)
+func (s *desktop) resolveEffortOnModelSelect(memory map[string]domain.EffortLevel, rt, modelID string, current domain.EffortLevel) domain.EffortLevel {
+	levels := s.pickerEffortsForModel(rt, modelID)
+	if len(levels) == 0 {
+		return domain.EffortDefault
+	}
+	if k := domain.ModelEffortKey(rt, modelID); k != "" && memory != nil {
+		if mem, ok := memory[k]; ok {
+			norm := domain.NormalizeEffortLevel(mem)
+			if norm != domain.EffortDefault && slices.Contains(levels, norm) {
+				return norm
+			}
+		}
+	}
+	if normCur := domain.NormalizeEffortLevel(current); normCur != domain.EffortDefault && slices.Contains(levels, normCur) {
+		return normCur
+	}
+	if def := s.defaultEffortForModel(rt, modelID); def != domain.EffortDefault && slices.Contains(levels, def) {
+		return def
+	}
+	return domain.EffortDefault
+}
+
+func (s *desktop) selectNewModel(rt, model string) {
+	s.ensureSettingsInit()
+	prevRT := s.newRuntime
+	prevModel := s.effectiveModelID(prevRT, s.newModel, s.runtimeSettings.ConfigFor(prevRT).Model)
+	prevResolvedEff := s.resolvedEffort(prevRT, prevModel, s.newEffort)
+	if s.newModelEfforts == nil {
+		s.newModelEfforts = make(map[string]domain.EffortLevel)
+	}
+	if pk := domain.ModelEffortKey(prevRT, prevModel); pk != "" {
+		s.newModelEfforts[pk] = prevResolvedEff
+	}
+
+	s.newRuntime = rt
+	s.newModel = strings.TrimSpace(model)
+	s.prefs.LastRuntime = rt
+	s.prefs.LastModel = s.newModel
+	if prevRT != rt {
+		cfg := s.runtimeSettings.ConfigFor(rt)
+		s.newPermMode = domain.EffectiveMode("", cfg.Mode)
+		if domain.RuntimeSupportsSpeed(rt) {
+			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
+		} else {
+			s.newServiceTier = domain.TierDefault
+		}
+		if rt == "agy" {
+			s.newOrchestrator = domain.NormalizeOrchestratorConfig(cfg.Orchestrator)
+		} else {
+			s.newOrchestrator = nil
+		}
+		s.newSlashMenu.selected = 0
+		s.newSlashMenu.lastFilterKey = ""
+		s.reconcileSkillsForRuntime(&s.newSkills, rt, s.projectFor(s.project).Path)
+	}
+	effTargetModel := s.effectiveModelID(rt, s.newModel, s.runtimeSettings.ConfigFor(rt).Model)
+	nextEff := s.resolveEffortOnModelSelect(s.newModelEfforts, rt, effTargetModel, prevResolvedEff)
+	s.newEffort = nextEff
+	if nk := domain.ModelEffortKey(rt, effTargetModel); nk != "" {
+		s.newModelEfforts[nk] = nextEff
+	}
+	if m, ok := s.findModel(rt, s.newModel); ok {
+		if s.newServiceTier != domain.TierDefault && !m.SupportsServiceTier(s.newServiceTier) {
+			s.newServiceTier = domain.TierDefault
+		}
+	}
+}
+
+func (s *desktop) openPalette() {
+	s.paletteOpen = true
+	s.paletteQuery = ""
+	s.paletteIndex = 0
+	s.paletteFocus = true
+}
+
+func (s *desktop) toggleTerminal(t domain.Thread) {
+	if s.prefs.ShowChecks && s.prefs.BottomTab == 1 {
+		s.prefs.ShowChecks = false
+		return
+	}
+	s.prefs.ShowChecks = true
+	s.prefs.BottomTab = 1
+	if t.ID != "" {
+		s.tryAttachTerminal(t.ID)
+	}
+}
+
+func (s *desktop) openWorkspaceTab(page int) {
+	if s.prefs.ShowWorkspace && s.page == page {
+		s.prefs.ShowWorkspace = false
+		return
+	}
+	s.prefs.ShowWorkspace = true
+	s.page = page
+	s.refreshPanel()
+}
+
+func deriveSessionTitle(prompt, fallback string) string {
+	for _, raw := range strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		line = strings.TrimLeft(line, "#-*•> ")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		runes := []rune(line)
+		if len(runes) > 36 {
+			return string(runes[:36]) + "…"
+		}
+		return line
+	}
+	return fallback
+}
+
+func (s *desktop) sendNewSession() {
+	text := strings.TrimSpace(s.newDraft)
+	atts := append([]domain.Attachment(nil), s.newAttachments...)
+	skills := append([]domain.SkillInvocation(nil), s.newSkills...)
+	if s.project == "" || (text == "" && len(atts) == 0 && len(skills) == 0) || len(s.newDraft) > app.MaxInput || s.newSending {
+		return
+	}
+	if len(s.availableRuntimes()) == 0 {
+		s.notice = s.tr("Detect an available CLI in Settings.")
+		return
+	}
+	s.ensureSettingsInit()
+	rt := s.newRuntime
+	if rt == "" || !s.probes[rt].Available {
+		avail := s.availableRuntimes()
+		rt = avail[0]
+	}
+	cfg := s.runtimeSettings.ConfigFor(rt)
+	proj := s.projectFor(s.project)
+	titleFallback := proj.Name
+	if text == "" && len(skills) > 0 {
+		titleFallback = "$" + skills[0].Name
+	} else if text == "" && len(atts) > 0 {
+		titleFallback = s.tr("Attachment message")
+	}
+	title := deriveSessionTitle(text, titleFallback)
+	rawText := text
+
+	s.prefs.LastRuntime = rt
+	s.prefs.LastModel = strings.TrimSpace(s.newModel)
+	s.newModelPopOpen = false
+	s.newEffortPopOpen = false
+	s.quickSpeedMenuOpen = false
+	s.newSpeedPopOpen = false
+	s.newProjectMenuOpen = false
+	s.newWorkspaceMenuOpen = false
+	s.newSlashMenu.manualOpen = false
+	s.newSlashMenu.dismissedDraft = ""
+
+	effMode := domain.EffectiveMode(s.newPermMode, cfg.Mode)
+	var tier domain.ServiceTier
+	if rt == "codex" {
+		tier = domain.EffectiveServiceTier(s.newServiceTier, cfg.ServiceTier)
+	}
+
+	var orchCfg *domain.OrchestratorConfig
+	if rt == "agy" {
+		orchCfg = domain.EffectiveOrchestratorConfig(s.newOrchestrator, cfg.Orchestrator)
+	}
+
+	wsMode := domain.WorkspaceLocal
+	if proj.HasGitBaseline() {
+		if s.newWorkspaceMode != "" {
+			wsMode = domain.NormalizeWorkspaceMode(s.newWorkspaceMode)
+		} else {
+			wsMode = proj.EffectiveWorkspaceMode()
+		}
+	}
+
+	if s.writes == nil {
+		// Headless/demo mode: create thread locally so UI tests can exercise the full flow.
+		memCopy := maps.Clone(s.newModelEfforts)
+		effM := s.effectiveModelID(rt, s.newModel, cfg.Model)
+		if k := domain.ModelEffortKey(rt, effM); k != "" {
+			if memCopy == nil {
+				memCopy = make(map[string]domain.EffortLevel)
+			}
+			memCopy[k] = domain.NormalizeEffortLevel(s.newEffort)
+		}
+		createdID := "thr-" + domain.ID()[:8]
+		createdWT := proj.Path
+		createdBranch := proj.Branch
+		var createdWS domain.WorkspaceMode
+		if proj.HasGitBaseline() && wsMode == domain.WorkspaceWorktree {
+			createdWS = domain.WorkspaceWorktree
+			createdBranch = "vortex/" + createdID
+		}
+		created := domain.Thread{
+			ID:             createdID,
+			ProjectID:      s.project,
+			Title:          title,
+			Runtime:        rt,
+			Model:          strings.TrimSpace(s.newModel),
+			Worktree:       createdWT,
+			PermissionMode: effMode,
+			Effort:         domain.NormalizeEffortLevel(s.newEffort),
+			ModelEfforts:   memCopy,
+			ServiceTier:    tier,
+			Orchestrator:   orchCfg,
+			Branch:         createdBranch,
+			WorkspaceMode:  createdWS,
+		}
+		s.snapshot.Threads = append([]domain.Thread{created}, s.snapshot.Threads...)
+		newRun := domain.Run{
+			ID: "run-q-" + domain.ID()[:8], ThreadID: created.ID, Kind: "agent",
+			State: domain.Queued, Input: rawText, CreatedAt: time.Now().UTC(),
+			Attachments: atts, Skills: skills,
+		}
+		s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+		s.newDraft = ""
+		s.newAttachments = nil
+		s.newSkills = nil
+		s.composingNew = false
+		s.selectThread(created)
+		return
+	}
+
+	s.newSending = true
+	var t domain.Thread
+	s.call("thread.create", app.CreateParams{
+		ProjectID:      s.project,
+		Title:          title,
+		Model:          strings.TrimSpace(s.newModel),
+		Runtime:        rt,
+		PermissionMode: effMode,
+		Effort:         domain.NormalizeEffortLevel(s.newEffort),
+		ModelEfforts:   maps.Clone(s.newModelEfforts),
+		ServiceTier:    tier,
+		Orchestrator:   orchCfg,
+		WorkspaceMode:  wsMode,
+	}, &t, func(err error) {
+		if err != nil {
+			s.newSending = false
+			return
+		}
+		s.newDraft = ""
+		s.newAttachments = nil
+		s.newSkills = nil
+		s.composingNew = false
+		s.session(t.ID).timelineLoaded = true
+		s.selectThread(t)
+		if s.runtimeSettings.TitleGenerator.IsEnabled() && strings.TrimSpace(rawText) != "" {
+			s.generateThreadTitle(t.ID, rawText, t.Title, false)
+		}
+		var sent domain.Run
+		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText, Attachments: atts, Skills: skills}, &sent, func(sendErr error) {
+			s.newSending = false
+			if sendErr == nil {
+				view := s.session(t.ID)
+				view.markMessageSent(sent.ID)
+				view.list.ScrollToEnd()
+			}
+		})
+	})
+}
+
+func (s *desktop) setThreadMode(threadID string, mode domain.PermissionMode) {
+	m := domain.NormalizePermissionMode(mode)
+	s.updateThreadConfig(threadID, nil, nil, nil, &m, nil)
+}
+
+func (s *desktop) setThreadOrchestrator(threadID string, orch *domain.OrchestratorConfig) {
+	if threadID == "" {
+		return
+	}
+	clean := domain.NormalizeOrchestratorConfig(orch)
+	for i := range s.snapshot.Threads {
+		if s.snapshot.Threads[i].ID == threadID {
+			s.snapshot.Threads[i].Orchestrator = clean
+			break
+		}
+	}
+	if s.writes == nil {
+		return
+	}
+	payload := clean
+	if payload == nil {
+		payload = &domain.OrchestratorConfig{}
+	}
+	s.call("thread.config", app.ThreadConfigParams{
+		ThreadID:     threadID,
+		Orchestrator: payload,
+	}, nil, nil)
+}
+
+func (s *desktop) updateThreadConfig(threadID string, runtimeID *string, model *string, effort *domain.EffortLevel, mode *domain.PermissionMode, tier *domain.ServiceTier) {
+	if threadID == "" {
+		return
+	}
+	// Update local snapshot optimistically so switching agents, dragging sliders,
+	// and picking models feels instantaneous.
+	for i := range s.snapshot.Threads {
+		if s.snapshot.Threads[i].ID == threadID {
+			previous := s.snapshot.Threads[i]
+			prevEffModel := s.effectiveModelID(previous.Runtime, previous.Model, s.runtimeSettings.ConfigFor(previous.Runtime).Model)
+			if pk := domain.ModelEffortKey(previous.Runtime, prevEffModel); pk != "" && previous.Effort != domain.EffortDefault {
+				if s.snapshot.Threads[i].ModelEfforts == nil {
+					s.snapshot.Threads[i].ModelEfforts = make(map[string]domain.EffortLevel)
+				}
+				if _, exists := s.snapshot.Threads[i].ModelEfforts[pk]; !exists {
+					s.snapshot.Threads[i].ModelEfforts[pk] = domain.NormalizeEffortLevel(previous.Effort)
+				}
+			}
+			if runtimeID != nil {
+				nextRT := strings.ToLower(strings.TrimSpace(*runtimeID))
+				if nextRT != "" && nextRT != s.snapshot.Threads[i].Runtime {
+					prevRT := s.snapshot.Threads[i].Runtime
+					if s.snapshot.Threads[i].RuntimeSessions == nil {
+						s.snapshot.Threads[i].RuntimeSessions = make(map[string]string)
+					}
+					if s.snapshot.Threads[i].ProviderID != "" {
+						s.snapshot.Threads[i].RuntimeSessions[prevRT] = s.snapshot.Threads[i].ProviderID
+					}
+					s.snapshot.Threads[i].Runtime = nextRT
+					s.snapshot.Threads[i].ProviderID = s.snapshot.Threads[i].RuntimeSessions[nextRT]
+					if model == nil {
+						s.snapshot.Threads[i].Model = ""
+					}
+					if !domain.RuntimeSupportsSpeed(nextRT) && tier == nil {
+						s.snapshot.Threads[i].ServiceTier = ""
+					}
+				}
+			}
+			if model != nil {
+				s.snapshot.Threads[i].Model = strings.TrimSpace(*model)
+			}
+			if effort != nil {
+				s.snapshot.Threads[i].Effort = domain.NormalizeEffortLevel(*effort)
+			}
+			if mode != nil {
+				s.snapshot.Threads[i].PermissionMode = domain.NormalizePermissionMode(*mode)
+			}
+			if tier != nil {
+				if domain.RuntimeSupportsSpeed(s.snapshot.Threads[i].Runtime) {
+					s.snapshot.Threads[i].ServiceTier = domain.NormalizeServiceTier(*tier)
+				} else {
+					s.snapshot.Threads[i].ServiceTier = ""
+				}
+			}
+			current := &s.snapshot.Threads[i]
+			if effort != nil || model != nil || runtimeID != nil {
+				effM := s.effectiveModelID(current.Runtime, current.Model, s.runtimeSettings.ConfigFor(current.Runtime).Model)
+				if nk := domain.ModelEffortKey(current.Runtime, effM); nk != "" {
+					if current.ModelEfforts == nil {
+						current.ModelEfforts = make(map[string]domain.EffortLevel)
+					}
+					current.ModelEfforts[nk] = domain.NormalizeEffortLevel(current.Effort)
+				}
+			}
+			if current.Runtime != previous.Runtime || !strings.EqualFold(current.Model, previous.Model) {
+				current.ContextWindow = 0
+				current.ContextWindowSeq = s.threadTimelineSeq(threadID)
+			}
+			if current.Runtime != previous.Runtime {
+				if v := s.sessions[threadID]; v != nil {
+					v.slashMenu.selected = 0
+					v.slashMenu.lastFilterKey = ""
+					s.reconcileSkillsForRuntime(&v.skills, current.Runtime, current.Worktree)
+				}
+			}
+			break
+		}
+	}
+	if s.writes == nil {
+		return
+	}
+	s.call("thread.config", app.ThreadConfigParams{
+		ThreadID:       threadID,
+		Runtime:        runtimeID,
+		Model:          model,
+		Effort:         effort,
+		PermissionMode: mode,
+		ServiceTier:    tier,
+	}, nil, nil)
+}
+
+func (s *desktop) threadTimelineSeq(id string) int64 {
+	seq := s.snapshot.CutoffSeq
+	if view := s.sessions[id]; view != nil {
+		for _, entry := range view.history {
+			seq = max(seq, entry.Seq)
+		}
+	}
+	return seq
+}
+
+func (s *desktop) setThreadContextWindow(t domain.Thread, choice domain.ContextWindowSelection) {
+	apply := func(updated domain.Thread) {
+		for i := range s.snapshot.Threads {
+			current := &s.snapshot.Threads[i]
+			if current.ID == t.ID && current.Runtime == t.Runtime && current.Model == t.Model &&
+				current.ContextWindowSeq <= updated.ContextWindowSeq {
+				current.Model = updated.Model
+				current.ContextWindow = updated.ContextWindow
+				current.ContextWindowSeq = updated.ContextWindowSeq
+				break
+			}
+		}
+	}
+	if s.writes == nil {
+		updated := t
+		updated.ContextWindow = choice.Tokens
+		updated.ContextWindowSeq = s.threadTimelineSeq(t.ID)
+		apply(updated)
+		return
+	}
+	var updated domain.Thread
+	s.call("thread.config", app.ThreadConfigParams{ThreadID: t.ID, ContextWindow: &choice}, &updated, func(err error) {
+		if err == nil {
+			apply(updated)
+		}
+	})
+}
+
+func (s *desktop) effectiveThreadMode(t domain.Thread) domain.PermissionMode {
+	s.ensureSettingsInit()
+	return domain.EffectiveMode(t.PermissionMode, s.runtimeSettings.ConfigFor(t.Runtime).Mode)
+}
+
+func (s *desktop) effectiveThreadModel(t domain.Thread) string {
+	s.ensureSettingsInit()
+	if m := strings.TrimSpace(t.Model); m != "" {
+		return m
+	}
+	return strings.TrimSpace(s.runtimeSettings.ConfigFor(t.Runtime).Model)
+}
+
+func (s *desktop) effectiveThreadEffort(t domain.Thread) domain.EffortLevel {
+	s.ensureSettingsInit()
+	return domain.EffectiveEffort(t.Effort, s.runtimeSettings.ConfigFor(t.Runtime).Effort)
+}
+
+func (s *desktop) effectiveThreadSpeed(t domain.Thread) domain.ServiceTier {
+	s.ensureSettingsInit()
+	if t.Runtime != "codex" {
+		return domain.TierDefault
+	}
+	if strings.TrimSpace(string(t.ServiceTier)) != "" {
+		return domain.NormalizeServiceTier(t.ServiceTier)
+	}
+	return domain.NormalizeServiceTier(s.runtimeSettings.ConfigFor("codex").ServiceTier)
+}
+
+func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, force bool) {
+	if threadID == "" {
+		return
+	}
+	if s.titleGenInFlight == nil {
+		s.titleGenInFlight = make(map[string]bool)
+	}
+	if s.titleGenInFlight[threadID] {
+		return
+	}
+	if s.writes == nil || s.ctx == nil {
+		return
+	}
+	s.titleGenInFlight[threadID] = true
+	params := app.GenerateTitleParams{
+		ThreadID:      threadID,
+		Prompt:        prompt,
+		ExpectedTitle: expectedTitle,
+		Force:         force,
+	}
+	go func() {
+		var updated domain.Thread
+		ctx, cancel := context.WithTimeout(s.ctx, 40*time.Second)
+		err := s.client.Call(ctx, "thread.generate_title", "", params, &updated)
+		cancel()
+		s.post(func() {
+			delete(s.titleGenInFlight, threadID)
+			if err != nil {
+				if force {
+					s.notice = err.Error()
+				}
+				return
+			}
+			if updated.ID != "" && strings.TrimSpace(updated.Title) != "" {
+				for i := range s.snapshot.Threads {
+					if s.snapshot.Threads[i].ID == updated.ID {
+						s.snapshot.Threads[i].Title = updated.Title
+						break
+					}
+				}
+			}
+			s.wake()
+		})
+	}()
+}
+
+func (s *desktop) isSettled(id string) bool {
+	if !s.prefs.Settled[id] {
+		return false
+	}
+	switch s.threadState(id) {
+	case domain.Queued, domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
+		return false
+	}
+	return true
+}
+
+func (s *desktop) setSettled(id string, settled bool) {
+	if id == "" {
+		return
+	}
+	if s.prefs.Settled == nil {
+		s.prefs.Settled = make(map[string]bool)
+	}
+	if settled {
+		s.prefs.Settled[id] = true
+	} else {
+		delete(s.prefs.Settled, id)
+	}
+}

@@ -1,0 +1,1185 @@
+package ui
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
+	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+)
+
+// ============================================================================
+// V1 Breathing Trace Motion & Visual Primitives (SPEC §5.1–§5.13)
+// ============================================================================
+
+func traceRowEnterTransition(p palette, reduceMotion, liveRun bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion || !liveRun {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration: 180 * time.Millisecond,
+		Ease:     motion.SoftEase,
+		Colors:   true,
+		Enter:    &ui.Motion{Opacity: 0},
+	}
+}
+
+func traceIconCrossfadeTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 {
+		return p.Transition
+	}
+	if reduceMotion {
+		return ui.ElementTransition{
+			Duration:     120 * time.Millisecond,
+			ExitDuration: 100 * time.Millisecond,
+			Enter:        &ui.Motion{Opacity: 0},
+			Exit:         &ui.Motion{Opacity: 0},
+		}
+	}
+	return ui.ElementTransition{
+		Duration:     190 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 140 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Scale: 0.72},
+		Exit:         &ui.Motion{Opacity: 0, Scale: 0.72},
+	}
+}
+
+func traceCollapseTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration:     210 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 160 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Colors:       true,
+		Enter:        &ui.Motion{Opacity: 0, Collapse: true},
+		Exit:         &ui.Motion{Opacity: 0, Collapse: true},
+	}
+}
+
+func traceStopBtnTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if p.Transition.Duration < 0 || reduceMotion {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration:     180 * time.Millisecond,
+		Ease:         motion.SoftEase,
+		ExitDuration: 140 * time.Millisecond,
+		ExitEase:     motion.SoftEase,
+		Enter:        &ui.Motion{Opacity: 0, Scale: 0.94},
+		Exit:         &ui.Motion{Opacity: 0, Scale: 0.94},
+	}
+}
+
+func traceTextMorph(reduceMotion bool, _ bool) ui.ContentTransition {
+	if reduceMotion {
+		return ui.ContentTransition{Animation: &ui.Animation{Duration: -1}}
+	}
+	// Pure in-place cross-fade (never unclipped vertical Numeric roll that bleeds stray digits).
+	return ui.ContentTransition{
+		Animation: &ui.Animation{Duration: 160 * time.Millisecond, Ease: ui.EaseOut},
+	}
+}
+
+// v1LiveStepIcon renders a crisp monochrome/accent Lucide vector icon inside a 20×20
+// trace slot with a gentle breathing pulse while active (0 FPS under ReduceMotion).
+func v1LiveStepIcon(c *ui.Context, key string, icon *ui.SVG, size float32, color ui.Color, reduceMotion bool) {
+	if icon == nil {
+		icon = lucide.Terminal()
+	}
+	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
+	op := float32(1.0)
+	if !reduceMotion {
+		// Shared clock (live_shimmer.go): every live glyph breathes in phase with the
+		// shimmering verbs instead of on its own mount-relative loop.
+		op = liveBreath(c)
+	}
+	box.Opacity(op).Children(func() {
+		ui.Icon(c, icon).Size(size, size).FontSize(size).TextColor(color).Shrink(0)
+	})
+}
+
+// v1SpinningLoaderIcon renders a crisp 14px smoothly rotating vector loader inside a
+// 20×20 slot for the bottom live status line (0 FPS under ReduceMotion).
+func v1SpinningLoaderIcon(c *ui.Context, key string, size float32, color ui.Color, reduceMotion bool) {
+	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
+	var deg float32
+	if !reduceMotion {
+		deg = box.Loop("v1-spin", 1100*time.Millisecond, ui.Linear) * 360
+	}
+	box.Children(func() {
+		ui.Icon(c, lucide.Loader()).Size(size, size).FontSize(size).TextColor(color).Shrink(0).Rotate(deg)
+	})
+}
+
+// v1StepGlyph renders the 20×20 icon slot for any V1 StepLine state (SPEC §5.2, §5.10).
+// Both active and settled steps share a persistent 20×20 slot with smooth in-place crossfade.
+func v1StepGlyph(c *ui.Context, p palette, key string, pt parsedTool, reduceMotion bool) {
+	icTr := traceIconCrossfadeTransition(p, reduceMotion)
+	ui.Box(c.Key(key+"/slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+		switch {
+		case pt.IsRunning:
+			ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				v1LiveStepIcon(c, key+"/live-ic", pt.Icon, 13.5, p.RunAccent, reduceMotion)
+			})
+		case pt.IsRealError:
+			ui.Box(c.Key(key+"/fail-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				ui.Icon(c, lucide.X()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.FailAccent).Shrink(0)
+			})
+		case pt.IsInterrupted:
+			ui.Box(c.Key(key+"/cancel-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				ui.Icon(c, lucide.Ban()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.TextSubtle).Shrink(0)
+			})
+		default:
+			col := p.IconMuted
+			if pt.IsBenign {
+				col = p.TextSubtle.Alpha(0.75)
+			}
+			ic := pt.Icon
+			if ic == nil {
+				ic = lucide.Terminal()
+			}
+			ui.Box(c.Key(key+"/ok-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
+				ui.Icon(c, ic).Size(13.5, 13.5).FontSize(13.5).TextColor(col).Shrink(0)
+			})
+		}
+	})
+}
+
+// v1VerbText renders the V1 step verb (13px weight 600; Shiny while running; smooth morph on settle).
+func v1VerbText(c *ui.Context, p palette, key string, pt parsedTool, reduceMotion bool) {
+	verb := pt.VerbDone
+	if pt.IsRunning {
+		verb = pt.VerbRunning
+	}
+	if verb == "" {
+		verb = pt.Label
+	}
+	fg := p.Text
+	if !pt.IsRunning && (pt.IsInterrupted || pt.IsBenign) {
+		fg = p.TextMuted
+	}
+	// One element for running and settled: the shimmer fades out in place and the verb
+	// morphs ("正在测试" → "运行测试") instead of a shiny label being swapped for a plain one.
+	el := liveText(c, key+"/verb", verb, pt.IsRunning, reduceMotion).
+		FontSize(13).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
+	if !reduceMotion {
+		el.ContentTransition(traceTextMorph(false, false))
+	}
+}
+
+// v1ObjectSpan renders the V1 step object (mono 12px --muted; highlight pill for search/web;
+// python script chip; repeat ×n badge).
+func v1ObjectSpan(c *ui.Context, p palette, key string, pt parsedTool, repeatCount int, reduceMotion bool) {
+	obj := strings.TrimSpace(pt.Object)
+	if obj != "" {
+		if pt.Category == toolCatSearch || pt.Category == toolCatWeb {
+			ui.Box(c).Padding(0.5, 5).Radius(4).Background(p.HighlightBg).Shrink(1).MinWidth(0).Children(func() {
+				ui.Text(c, obj).Font(p.CodeFont).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+			})
+		} else {
+			fg := p.TextMuted
+			if pt.Category == toolCatScript || pt.Category == toolCatSubagent {
+				fg = p.Text
+			}
+			if pt.IsInterrupted {
+				fg = p.TextSubtle
+			}
+			txt := ui.Text(c, obj).FontSize(12).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+			if pt.Category != toolCatScript && pt.Category != toolCatSubagent {
+				txt.Font(p.CodeFont)
+			}
+		}
+	}
+	if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
+		ui.Text(c, sub).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+	}
+	if pt.Chip != "" {
+		ui.Text(c, pt.Chip).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+	}
+	if repeatCount > 1 {
+		rep := ui.Text(c.Key(key+"/rep"), fmt.Sprintf("×%d", repeatCount)).Font(p.CodeFont).FontFeatures("tnum").
+			FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		if !reduceMotion {
+			rep.ContentTransition(traceTextMorph(false, true)).Transition(traceStopBtnTransition(p, false))
+		}
+	}
+}
+
+// v1StepRightMeta renders right-aligned result summary, diff stats, verify check,
+// failure badge, and duration (shown ONLY when ≥1s per SPEC §5.2).
+func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parsedTool, dur time.Duration, narrow bool) {
+	zh := s.isZH()
+	switch {
+	case pt.IsRunning:
+		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && (pt.Added > 0 || pt.Removed > 0) {
+			animatedDiffStats(c, p, key+"/diff", pt.Added, pt.Removed, true)
+		} else if pt.Category == toolCatTest && pt.TestInfo.Pass > 0 {
+			lbl := fmt.Sprintf("%d 通过", pt.TestInfo.Pass)
+			if !zh {
+				lbl = fmt.Sprintf("%d passed", pt.TestInfo.Pass)
+			}
+			ui.Text(c, lbl).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+		}
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
+				FontSize(11).TextColor(p.RunAccent).SingleLine().Shrink(0)
+		}
+		return
+
+	case pt.IsInterrupted:
+		ui.Text(c, s.tr("Interrupted")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
+				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		return
+
+	case pt.IsRealError:
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
+				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		return
+
+	case pt.IsBenign:
+		if pt.ResultText != "" {
+			ui.Text(c, pt.ResultText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		if dur >= time.Second && !narrow {
+			ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
+				FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		return
+	}
+
+	if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && (pt.Added > 0 || pt.Removed > 0) {
+		animatedDiffStats(c, p, key+"/diff", pt.Added, pt.Removed, pt.IsRunning)
+	} else if pt.IsVerify && pt.ResultText != "" {
+		ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
+			ui.Icon(c, lucide.Check()).Size(12, 12).FontSize(12).TextColor(p.OkText).Shrink(0)
+			ui.Text(c, pt.ResultText).FontSize(11.5).FontWeight(560).FontFeatures("tnum").TextColor(p.OkText).SingleLine()
+		})
+	} else if pt.ResultText != "" {
+		ui.Text(c, pt.ResultText).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+	}
+	if dur >= time.Second && !narrow {
+		ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
+			FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+	}
+}
+
+// v1LiveSlice renders a borderless 3-line real-time output stream along the left
+// trace rail for commands running ≥3s (no card box; smooth unfold/fold).
+func v1LiveSlice(c *ui.Context, p palette, key string, lines []string, reduceMotion bool) {
+	if len(lines) == 0 {
+		return
+	}
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	rail := ui.Column(c.Key(key)).FillWidth().Margin(1, 0, 4, 13.5).Padding(2, 0, 2, 17).Gap(1).
+		BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Clip().
+		Transition(traceCollapseTransition(p, reduceMotion))
+	rail.Children(func() {
+		for i, line := range lines {
+			fg := p.TextMuted
+			if i == len(lines)-1 {
+				fg = p.Text
+			}
+			el := ui.Text(c.Key(fmt.Sprintf("%s/l%d", key, i)), line).Font(p.CodeFont).FontSize(11.5).LineHeight(1.42).
+				TextColor(fg).SingleLine().Ellipsis("…").FillWidth()
+			if !reduceMotion {
+				el.ContentTransition(traceTextMorph(false, false))
+			}
+		}
+	})
+}
+
+// v1ErrorCard renders a flat borderless red left-rail diagnostic block directly beneath
+// a failed step with extracted key lines and ghost action links (no card box, no redundant error banner).
+func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, totalLines int) {
+	zh := s.isZH()
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	rawOut := strings.Trim(platform.RepairMojibake(e.Text), "\r\n")
+	keyLines := pt.ErrorKeyLines
+	if len(keyLines) == 0 && rawOut != "" {
+		keyLines = fallbackTailLines(nil, nonEmptyTrimmedLines(rawOut), 3)
+	}
+	if len(keyLines) == 0 && totalLines == 0 {
+		return
+	}
+
+	ui.Column(c.Key("v1-err-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 3, 16.5).Gap(4).
+		BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).
+		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
+		// Up to 3 extracted key error lines directly on the canvas
+		if len(keyLines) > 0 {
+			ui.Column(c).FillWidth().Gap(1).Padding(1, 0, 2, 0).Children(func() {
+				for i, line := range keyLines {
+					fg := p.TextMuted
+					low := strings.ToLower(line)
+					if strings.Contains(low, "fail") || strings.Contains(low, "error") || strings.Contains(low, "fatal") || strings.Contains(low, "denied") {
+						fg = p.FailAccent
+					} else if goFileLocRe.MatchString(line) {
+						fg = p.Text
+					}
+					ui.Text(c.Key(fmt.Sprintf("v1-err-l-%s-%d", e.ID, i)), line).
+						Font(p.CodeFont).FontSize(11.5).LineHeight(1.48).TextColor(fg).
+						SingleLine().Ellipsis("…").FillWidth().Selectable()
+				}
+			})
+		}
+
+		// Borderless ghost action links
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			outLbl := s.tr("Full output")
+			if totalLines > 3 {
+				if zh {
+					outLbl = fmt.Sprintf("完整输出 · %d 行", totalLines)
+				} else {
+					outLbl = fmt.Sprintf("Full output · %d lines", totalLines)
+				}
+			}
+			open := v.expanded[e.ID]
+			outBtn := ui.ButtonBase(c.Key("v1-err-out-"+e.ID)).Label(outLbl).
+				Height(22).Padding(0, 6).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
+				Cursor(ui.CursorPointer).Transition(p.Transition)
+			if outBtn.Hovered() || open {
+				outBtn.Background(p.SurfaceHover.Alpha(0.72))
+			}
+			outBtn.Children(func() {
+				ui.Icon(c, lucide.ScrollText()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+				ui.Text(c, outLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+			}).OnClick(func() {
+				v.toggleTimelineDetails(e.ID)
+			})
+
+			copyPayload := strings.Join(keyLines, "\n")
+			if copyPayload == "" {
+				copyPayload = rawOut
+			}
+			if copyPayload != "" {
+				action.CopyButton(c.Key("v1-err-copy-"+e.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
+			}
+		})
+	})
+}
+
+// v1FileChips renders flat borderless inline file links with +added/-removed counts along
+// the left trace rail under multi-file edit or python script steps.
+func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain.Entry, files []fileEditStat, running bool) {
+	if len(files) == 0 {
+		return
+	}
+	const maxChips = 6
+	visible := files
+	extra := 0
+	if len(files) > maxChips {
+		visible = files[:5]
+		extra = len(files) - 5
+	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	ui.Row(c.Key("v1-fchips-"+e.ID)).FillWidth().Wrap().Margin(1, 0, 4, 13.5).Padding(1, 0, 1, 17).Gap(10).
+		AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).
+		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
+		for i, f := range visible {
+			item := f
+			chip := ui.ButtonBase(c.Key(fmt.Sprintf("v1-fc-%s-%d", e.ID, i))).Label(shortBasePath(item.Path)).
+				Height(20).Padding(0, 4).Gap(5).Radius(4).AlignItems(ui.Center).Shrink(0).
+				Cursor(ui.CursorPointer).Transition(p.Transition)
+			if chip.Hovered() {
+				chip.Background(p.SurfaceHover.Alpha(0.70))
+			}
+			chip.Children(func() {
+				fileIconView(c, item.Path, 12)
+				ui.Text(c, shortBasePath(item.Path)).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
+					TextColor(p.TextMuted).SingleLine()
+				if item.Added > 0 || item.Removed > 0 {
+					animatedDiffStats(c, p, fmt.Sprintf("v1-fcd-%s-%d", e.ID, i), item.Added, item.Removed, running)
+				}
+			}).OnClick(func() {
+				v.toggleTimelineDetails(e.ID)
+			})
+		}
+		if extra > 0 {
+			moreLbl := fmt.Sprintf("+%d", extra)
+			if s.isZH() {
+				moreLbl = fmt.Sprintf("还有 %d 个", extra)
+			}
+			ui.Text(c, moreLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+	})
+}
+
+// ============================================================================
+// FlipSlot (SPEC §5.12): In-place 24px odometer flip with dwell & burst folding
+// ============================================================================
+
+const (
+	flipSlotDur   = 220 * time.Millisecond
+	flipSlotDwell = 400 * time.Millisecond
+	flipSlotBurst = 300 * time.Millisecond
+)
+
+type flipSlotState struct {
+	initialized bool
+	curKey      string
+	prevKey     string
+	curLabel    string
+	prevLabel   string
+	curIdx      int
+	prevIdx     int
+	shownAt     time.Time
+	flipStart   time.Time
+	skipped     int
+	pendingIdx  int
+	pendingKey  string
+	pendingAt   time.Time
+	hasPending  bool
+}
+
+// v1FlipSlot renders a fixed-height (24px) slot that flips smoothly in place
+// whenever the active step changes, enforcing a 400ms minimum dwell and folding
+// <300ms rapid bursts into a `+n` accent badge (SPEC §5.12).
+func v1FlipSlot(c *ui.Context, p palette, key string, h float32, latestIdx int, latestKey string, reduceMotion bool, render func(idx int, burstCap int)) {
+	slot := ui.Box(c.Key(key)).FillWidth().Height(h).Clip()
+	st := ui.Local(slot, "flip-st", func() flipSlotState { return flipSlotState{} })
+	now := c.Now()
+
+	if !st.initialized {
+		st.initialized = true
+		st.curIdx = latestIdx
+		st.curKey = latestKey
+		st.shownAt = now
+	} else if latestKey != st.curKey {
+		elapsedDwell := now.Sub(st.shownAt)
+		if elapsedDwell < flipSlotDwell {
+			// Still within minimum dwell window: queue latest and fold <300ms bursts into +n.
+			if st.hasPending && st.pendingKey != latestKey && now.Sub(st.pendingAt) < flipSlotBurst {
+				st.skipped++
+			}
+			st.pendingIdx = latestIdx
+			st.pendingKey = latestKey
+			st.pendingAt = now
+			st.hasPending = true
+			c.After(flipSlotDwell - elapsedDwell)
+		} else {
+			st.prevIdx = st.curIdx
+			st.prevKey = st.curKey
+			st.curIdx = latestIdx
+			st.curKey = latestKey
+			st.shownAt = now
+			st.flipStart = now
+			st.hasPending = false
+		}
+	} else if st.hasPending && now.Sub(st.shownAt) >= flipSlotDwell {
+		st.prevIdx = st.curIdx
+		st.prevKey = st.curKey
+		st.curIdx = st.pendingIdx
+		st.curKey = st.pendingKey
+		st.shownAt = now
+		st.flipStart = now
+		st.hasPending = false
+	}
+
+	dur := flipSlotDur
+	if reduceMotion {
+		dur = 150 * time.Millisecond
+	}
+	flipping := !st.flipStart.IsZero() && st.prevKey != "" && now.Sub(st.flipStart) < dur
+	var progress float32 = 1
+	if flipping {
+		raw := clamp01(float32(now.Sub(st.flipStart)) / float32(dur))
+		if reduceMotion {
+			progress = raw
+		} else {
+			progress = v1EaseOutStrong(raw)
+		}
+		c.AnimationFrame()
+	}
+
+	curIdx := st.curIdx
+	prevIdx := st.prevIdx
+	burstCap := st.skipped
+
+	slot.Children(func() {
+		if !flipping {
+			render(curIdx, burstCap)
+			return
+		}
+		// Outgoing line slides up and foreshortens (rotateX 0 -> 72deg) while fading out.
+		outWrap := ui.Box(c.Key(key + "/out")).Absolute().Top(0).Left(0).Right(0).Height(h).Opacity(1 - progress)
+		if !reduceMotion {
+			outWrap.Translate(0, -progress*h).Scale(1, max(0.35, 1-progress*0.65))
+		}
+		outWrap.Children(func() {
+			render(prevIdx, 0)
+		})
+
+		// Incoming line rises from below and unfolds into place.
+		inWrap := ui.Box(c.Key(key + "/in")).Absolute().Top(0).Left(0).Right(0).Height(h).Opacity(progress)
+		if !reduceMotion {
+			inWrap.Translate(0, (1-progress)*h).Scale(1, max(0.35, 0.35+progress*0.65))
+		}
+		inWrap.Children(func() {
+			render(curIdx, burstCap)
+		})
+	})
+}
+
+// ============================================================================
+// V1 ExploreGroup (SPEC §5.1, §5.4, §5.12)
+// ============================================================================
+
+type exploreGroupStats struct {
+	Files    int
+	Searches int
+	Lists    int
+	Gits     int
+	Benign   int
+	Fails    int
+	RunningN int
+	Duration time.Duration
+}
+
+func computeExploreGroupStats(entries []domain.Entry, parsed []parsedTool, now time.Time) exploreGroupStats {
+	var st exploreGroupStats
+	fileSet := make(map[string]struct{}, len(parsed))
+	var minStart, maxEnd time.Time
+	for i, pt := range parsed {
+		if pt.IsRunning {
+			st.RunningN++
+		}
+		if pt.IsBenign {
+			st.Benign++
+		}
+		if pt.IsRealError {
+			st.Fails++
+		}
+		switch pt.Category {
+		case toolCatRead:
+			if pt.FileKey != "" {
+				fileSet[normalizeEditFileKey(pt.FileKey)] = struct{}{}
+			} else {
+				st.Files++
+			}
+		case toolCatSearch:
+			st.Searches++
+		case toolCatList:
+			st.Lists++
+		case toolCatGit:
+			st.Gits++
+		}
+		if i < len(entries) && !entries[i].StartedAt.IsZero() {
+			sAt := entries[i].StartedAt
+			if minStart.IsZero() || sAt.Before(minStart) {
+				minStart = sAt
+			}
+			eAt := entries[i].EndedAt
+			if pt.IsRunning || eAt.IsZero() {
+				eAt = now
+			}
+			if eAt.After(maxEnd) {
+				maxEnd = eAt
+			}
+		}
+	}
+	st.Files += len(fileSet)
+	if !minStart.IsZero() && maxEnd.After(minStart) {
+		st.Duration = maxEnd.Sub(minStart)
+	}
+	return st
+}
+
+func formatExploreCounts(st exploreGroupStats, zh bool) string {
+	var parts []string
+	if zh {
+		if st.Files > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个文件", st.Files))
+		}
+		if st.Searches > 0 {
+			parts = append(parts, fmt.Sprintf("%d 次搜索", st.Searches))
+		}
+		if st.Lists > 0 {
+			parts = append(parts, fmt.Sprintf("列目录 %d", st.Lists))
+		}
+		if st.Gits > 0 {
+			parts = append(parts, fmt.Sprintf("git %d", st.Gits))
+		}
+		if len(parts) == 0 {
+			return "工作区"
+		}
+		return strings.Join(parts, " · ")
+	}
+	if st.Files > 0 {
+		parts = append(parts, fmt.Sprintf("%d files", st.Files))
+	}
+	if st.Searches > 0 {
+		parts = append(parts, fmt.Sprintf("%d searches", st.Searches))
+	}
+	if st.Lists > 0 {
+		parts = append(parts, fmt.Sprintf("%d lists", st.Lists))
+	}
+	if st.Gits > 0 {
+		parts = append(parts, fmt.Sprintf("%d git", st.Gits))
+	}
+	if len(parts) == 0 {
+		return "workspace"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *timelineRow) {
+	summary := s.toolSummary(row)
+	key := row.key + "/group"
+	open := v.expanded[key]
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	zh := s.isZH()
+	now := c.Now()
+	width, _ := c.Size()
+	narrow := width < 520
+
+	stats := computeExploreGroupStats(row.tools, summary.tools, now)
+	live := stats.RunningN > 0
+	if live {
+		c.After(250 * time.Millisecond)
+	}
+	countDesc := formatExploreCounts(stats, zh)
+
+	isRunActive := false
+	if run, ok := s.run(row.runID); ok && (run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling) {
+		isRunActive = true
+	}
+
+	wrap := ui.Column(c.Key(key + "/wrap")).FillWidth().Gap(0).
+		Transition(traceRowEnterTransition(p, reduceMotion, isRunActive))
+
+	icTr := traceIconCrossfadeTransition(p, reduceMotion)
+	wrap.Children(func() {
+		tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).
+			FillWidth().Height(26).Padding(0, 6, 0, 4).Gap(8).Radius(7).
+			AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition).
+			OnClick(func() { v.toggleTimelineDetails(key) })
+		if tr.Hovered() {
+			tr.Background(p.SurfaceHover.Alpha(0.70))
+		}
+		prog := tr.Animate("fold", boolToF32(open), 220*time.Millisecond)
+
+		tr.Children(func() {
+			ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+				if live {
+					ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+						v1LiveStepIcon(c, key+"/live-ic", lucide.Layers(), 13.5, p.RunAccent, reduceMotion)
+					})
+				} else {
+					ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+						ui.Icon(c, lucide.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+					})
+				}
+			})
+
+			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				verb := s.tr("Explored")
+				if zh {
+					verb = "探索"
+				}
+				if live {
+					verb = s.tr("Exploring")
+					if zh {
+						verb = "正在探索"
+					}
+				}
+				vEl := liveText(c, key+"/verb", verb, live, reduceMotion).
+					FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+				if !reduceMotion {
+					vEl.ContentTransition(traceTextMorph(false, false))
+				}
+				cntEl := ui.Text(c.Key(key+"/cnt"), countDesc).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+				if !reduceMotion {
+					cntEl.ContentTransition(traceTextMorph(false, false))
+				}
+				if stats.RunningN > 1 {
+					parLbl := fmt.Sprintf("并行 %d", stats.RunningN)
+					if !zh {
+						parLbl = fmt.Sprintf("parallel %d", stats.RunningN)
+					}
+					ui.Box(c.Key(key+"/par")).Height(18).Padding(0, 5).Radius(4).Center().Shrink(0).
+						Background(p.RunAccent.Alpha(0.14)).Transition(traceStopBtnTransition(p, reduceMotion)).Children(func() {
+						ui.Text(c, parLbl).FontSize(10.5).FontWeight(600).TextColor(p.RunAccent).SingleLine()
+					})
+				}
+			})
+
+			// Right meta: benign note + duration + chevron
+			ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
+				if stats.Benign > 0 && !narrow {
+					bLbl := fmt.Sprintf("%d 次无匹配", stats.Benign)
+					if !zh {
+						bLbl = fmt.Sprintf("%d empty", stats.Benign)
+					}
+					ui.Text(c, bLbl).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+				}
+				if stats.Duration >= time.Second && !narrow {
+					dCol := p.TextSubtle
+					if live {
+						dCol = p.RunAccent
+					}
+					ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font(p.CodeFont).FontFeatures("tnum").
+						FontSize(11).TextColor(dCol).SingleLine()
+				}
+				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			})
+		})
+	})
+}
+
+// ============================================================================
+// V1 StepLine + LiveSlice + ErrorCard + FileChips + Expanded Inspector
+// ============================================================================
+
+func (s *desktop) v1StepRow(c *ui.Context, p palette, v *sessionView, row *timelineRow) {
+	if len(row.tools) == 0 {
+		return
+	}
+	// Latest entry holds the final state & output; repeatCount > 1 merges identical consecutive steps.
+	e := row.tools[len(row.tools)-1]
+	pt := s.classifyToolEntry(e)
+	repeatCount := len(row.tools)
+
+	// Sum durations across merged consecutive runs if StartedAt/EndedAt exist,
+	// and aggregate +added/-removed line counts across merged consecutive edits (e.g. `编辑 foo.go ×2`).
+	now := c.Now()
+	totalDur := time.Duration(0)
+	if repeatCount > 1 && pt.Category == toolCatEdit {
+		totalAdded, totalRemoved := 0, 0
+		var mergedFiles []fileEditStat
+		fileIdx := make(map[string]int, 2)
+		for _, item := range row.tools {
+			itemPT := s.classifyToolEntry(item)
+			totalDur += entryDuration(item, now, item.ID == e.ID && pt.IsRunning)
+			totalAdded += itemPT.Added
+			totalRemoved += itemPT.Removed
+			if itemPT.IsDiff {
+				pt.IsDiff = true
+			}
+			for _, f := range itemPT.EditFiles {
+				key := strings.ToLower(strings.TrimSpace(f.Path))
+				if idx, ok := fileIdx[key]; ok {
+					mergedFiles[idx].Added += f.Added
+					mergedFiles[idx].Removed += f.Removed
+				} else {
+					fileIdx[key] = len(mergedFiles)
+					mergedFiles = append(mergedFiles, f)
+				}
+			}
+		}
+		pt.Added = totalAdded
+		pt.Removed = totalRemoved
+		if len(mergedFiles) > 0 {
+			pt.EditFiles = mergedFiles
+		}
+	} else {
+		for _, item := range row.tools {
+			d := entryDuration(item, now, item.ID == e.ID && pt.IsRunning)
+			totalDur += d
+		}
+	}
+	if pt.IsRunning {
+		c.After(250 * time.Millisecond)
+	}
+
+	s.v1RenderStepTools(c, p, v, row.tools, e, pt, repeatCount, totalDur, row.parallelTotal, row.parallelIndex, false)
+}
+
+func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, repeatCount int, dur time.Duration, parallelTotal, parallelIndex int, inGroup bool) {
+	s.v1RenderStepTools(c, p, v, []domain.Entry{e}, e, pt, repeatCount, dur, parallelTotal, parallelIndex, inGroup)
+}
+
+func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, tools []domain.Entry, e domain.Entry, pt parsedTool, repeatCount int, dur time.Duration, parallelTotal, parallelIndex int, inGroup bool) {
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	zh := s.isZH()
+	width, _ := c.Size()
+	narrow := width < 480
+
+	hasDetails := strings.TrimSpace(e.Text) != "" || pt.RawCommand != "" || e.OutputLines > 0
+	if !hasDetails {
+		for _, item := range tools {
+			if strings.TrimSpace(item.Text) != "" || item.OutputLines > 0 {
+				hasDetails = true
+				break
+			}
+		}
+	}
+	var imagePath string
+	var imageSrc ui.ImageSource
+	if pt.Category == toolCatRead || pt.Category == toolCatImage {
+		filePath := pt.FileKey
+		if strings.Contains(filePath, "://") {
+			parsed, _ := parseFileLinkDest(filePath)
+			filePath = parsed.Path
+		}
+		if isPreviewableImagePath(filePath) {
+			t, _ := s.current()
+			imagePath, _, _ = resolveFilePathForThread(filePath, t.Worktree)
+			imageSrc, _, _ = loadPreviewImageSource(imagePath)
+		}
+	}
+
+	totalLines := e.OutputLines
+	if totalLines == 0 && strings.TrimSpace(e.Text) != "" {
+		totalLines = countTextLines(e.Text)
+	}
+
+	rowH := float32(26)
+	if inGroup {
+		rowH = 24
+	}
+
+	acc := ui.AccordionBase(c.Key("v1-step-" + e.ID))
+	openPtr := syncDisclosureState(acc.Root, v.expanded, e.ID)
+	expanded := *openPtr
+
+	isRunActive := false
+	if !inGroup {
+		if run, ok := s.run(e.RunID); ok && (run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling) {
+			isRunActive = true
+		}
+	}
+
+	outer := acc.Root.FillWidth().Transition(traceRowEnterTransition(p, reduceMotion, isRunActive))
+
+	outer.Children(func() {
+		sec := acc.Item(openPtr)
+		prog := sec.Progress()
+
+		tr := sec.Trigger.FillWidth().MinHeight(rowH).Padding(0, 6, 0, 4).Radius(7).
+			Gap(8).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
+		if hasDetails {
+			tr.Cursor(ui.CursorPointer)
+			if tr.Hovered() || expanded {
+				tr.Background(p.SurfaceHover.Alpha(0.72))
+			}
+		} else {
+			tr.Disabled(true)
+		}
+		if pt.IsRunning && !tr.Hovered() && p.Nebula {
+			tr.Background(p.RunAccent.Alpha(0.055))
+		}
+
+		tr.Children(func() {
+			v1StepGlyph(c, p, "g-"+e.ID, pt, reduceMotion)
+
+			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				v1VerbText(c, p, "vb-"+e.ID, pt, reduceMotion)
+				v1ObjectSpan(c, p, "ob-"+e.ID, pt, repeatCount, reduceMotion)
+				if parallelTotal > 1 && parallelIndex == 0 && pt.IsRunning {
+					parLbl := fmt.Sprintf("并行 %d", parallelTotal)
+					if !zh {
+						parLbl = fmt.Sprintf("parallel %d", parallelTotal)
+					}
+					ui.Text(c, "· "+parLbl).FontSize(11).FontWeight(560).TextColor(p.RunAccent).SingleLine().Shrink(0)
+				}
+			})
+
+			ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
+				if imagePath != "" && imageSrc == nil {
+					prevChip := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).Label(s.tr("Preview image")).
+						Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn).Transition(p.Transition)
+					if prevChip.Hovered() {
+						prevChip.Background(p.SurfaceHover).BorderColor(p.Border)
+					}
+					prevChip.Children(func() {
+						ui.Icon(c, lucide.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
+						ui.Text(c, s.tr("Preview image")).FontSize(10.5).FontWeight(520).TextColor(p.TextMuted).SingleLine()
+					}).OnClick(func() { s.openImageFile(imagePath, "") })
+				}
+				s.v1StepRightMeta(c, p, "rm-"+e.ID, pt, dur, narrow)
+				if hasDetails && (tr.Hovered() || expanded) {
+					ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				}
+			})
+		})
+
+		if pt.RawCommand != "" && !expanded {
+			tr.Tooltip(truncateInline(pt.RawCommand, 160))
+		}
+
+		// Image thumbnail (SPEC §5.3: 168×104 preview for viewed images).
+		if imageSrc != nil {
+			w, h := ui.ImageSize(imageSrc)
+			const maxW, maxH = 168, 104
+			if w <= 0 || h <= 0 {
+				w, h = maxW, maxH
+			}
+			scale := min(1, maxW/w, maxH/h)
+			preview := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).
+				Label(s.tr("Preview image")).AlignSelf(ui.Start).Margin(3, 0, 5, 28).
+				Size(max(24, w*scale), max(24, h*scale)).MaxWidthPercent(92).
+				Radius(7).Background(p.Surface).Border(1, p.BorderSubtle).Clip().
+				Cursor(ui.CursorZoomIn).Transition(p.Transition)
+			if preview.Hovered() || preview.FocusVisible() {
+				preview.BorderColor(p.Border)
+			}
+			preview.Children(func() {
+				ui.Image(c, imageSrc).Fill().Fit(ui.Contain).Label(shortBasePath(imagePath))
+			}).OnClick(func() { s.openImageFile(imagePath, "") })
+		}
+
+		// Expanded inspector panel (SPEC §5.6)
+		if hasDetails {
+			panel := sec.Panel(func() {
+				s.v1ExpandedInspector(c, p, acc.Root, tools, e, pt, totalLines)
+			})
+			if panel != (ui.Element{}) {
+				panel.Opacity(prog)
+			}
+		}
+	})
+}
+
+type inspectorViewState struct {
+	filterErrOnly bool
+	rawJSON       bool
+	showAllFolded bool
+}
+
+// v1ExpandedInspector renders the upgraded SPEC §5.6 expanded view:
+// - Output viewer with All / Errors-only filter, long-output head+tail folding bar, copy command & copy output
+// - Search results grouped by file with hit counts
+// - MCP structured key-value view with sensitive token/email redaction + Raw JSON toggle
+// - Diff file chips header for multi-file edits
+func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element, tools []domain.Entry, e domain.Entry, pt parsedTool, totalLines int) {
+	zh := s.isZH()
+	st := ui.Local(owner, "insp-st:"+e.ID, func() inspectorViewState {
+		return inspectorViewState{}
+	})
+	rawOutText := strings.Trim(e.Text, "\r\n")
+	hasCmd := strings.TrimSpace(pt.RawCommand) != ""
+	hasOut := strings.TrimSpace(rawOutText) != ""
+	formattedEditDiff := false
+
+	outText := rawOutText
+	if hasOut {
+		cache := ui.Local(owner, "mojibake:"+e.ID, func() repairedTextCache { return repairedTextCache{} })
+		if cache.raw != rawOutText {
+			cache.raw = rawOutText
+			cache.fixed = platform.RepairMojibake(rawOutText)
+		}
+		outText = cache.fixed
+	}
+	if pt.Category == toolCatEdit && !st.filterErrOnly {
+		if diffOut, ok := formatEditEntriesAsDiff(tools); ok && strings.TrimSpace(diffOut) != "" {
+			outText = diffOut
+			hasOut = true
+			pt.IsDiff = true
+			formattedEditDiff = true
+		} else if obj, trailing := splitLeadingJSONObject(outText); obj != nil && strings.TrimSpace(trailing) != "" {
+			outText = strings.TrimSpace(trailing)
+			hasOut = true
+		}
+	}
+
+	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 4, 17).Gap(6).
+		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+		// Multi-file edit flat inline links (no card or bordered chips)
+		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
+			ui.Row(c.Key("tool-edit-files-" + e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+				for i, f := range pt.EditFiles {
+					ui.Row(c.Key(fmt.Sprintf("edit-f-%s-%d", e.ID, i))).Height(20).Gap(5).
+						AlignItems(ui.Center).Children(func() {
+						fileIconView(c, f.Path, 12)
+						ui.Text(c, shortBasePath(f.Path)).Font(p.CodeFont).FontSize(11).FontWeight(520).
+							TextColor(p.TextMuted).SingleLine()
+						if f.Added > 0 || f.Removed > 0 {
+							animatedDiffStats(c, p, fmt.Sprintf("fdiff-%s-%d", e.ID, i), f.Added, f.Removed, pt.IsRunning)
+						}
+					})
+				}
+			})
+		}
+
+		// Command line directly on the trace rail (no card header strip)
+		if hasCmd {
+			cmdText := strings.Trim(pt.RawCommand, "\r\n")
+			cmdDisplay := "$ " + cmdText
+			cmdBar := ui.Row(c.Key("tool-cmd-bar-" + e.ID)).FillWidth().AlignItems(ui.Start).Gap(6)
+			cmdBar.Children(func() {
+				ui.Scroll(c.Key("tool-cmd-" + e.ID)).MaxHeight(120).Grow(1).MinWidth(0).Children(func() {
+					renderSyntaxCode(c, "cmd-hl-"+e.ID, cmdDisplay, "bash", p.CodeFont, 11.5, 1.55, true, 6, 8)
+				})
+				ui.Row(c).Padding(3, 2, 2, 4).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if pt.ExitCode != nil && *pt.ExitCode != 0 {
+						ecCol := p.TextSubtle
+						if pt.IsRealError {
+							ecCol = p.FailAccent
+						}
+						ecLbl := fmt.Sprintf("exit %d", *pt.ExitCode)
+						if zh {
+							ecLbl = fmt.Sprintf("退出码 %d", *pt.ExitCode)
+						}
+						ui.Text(c, ecLbl).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(ecCol).SingleLine()
+					}
+					action.CopyButton(c.Key("copy-cmd-"+e.ID), cmdText, action.CopyButtonProps{Size: ltheme.Small})
+				})
+			})
+			if hasOut {
+				ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.75))
+			}
+		}
+
+		// Flat text filter links (no boxed toolbar or bordered pills)
+		showErrFilter := hasOut && (pt.IsRealError || pt.Category == toolCatTest || pt.Category == toolCatBuild)
+		showMCPToggle := hasOut && pt.Category == toolCatMCP
+		if showErrFilter || showMCPToggle {
+			ui.Row(c.Key("insp-bar-" + e.ID)).FillWidth().Height(22).Gap(10).AlignItems(ui.Center).Children(func() {
+				tabBtn := func(k, label string, active bool, onClick func()) {
+					btn := ui.ButtonBase(c.Key(k)).Label(label).Height(20).Padding(0, 4).Radius(4).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+					fg := p.TextSubtle
+					fw := 500
+					if active {
+						fg = p.Text
+						fw = 620
+					} else if btn.Hovered() {
+						fg = p.TextMuted
+					}
+					btn.Children(func() {
+						ui.Text(c, label).FontSize(11).FontWeight(fw).TextColor(fg).SingleLine()
+					}).OnClick(onClick)
+				}
+				if showErrFilter {
+					allLbl := s.tr("All")
+					if totalLines > 0 {
+						allLbl = fmt.Sprintf("%s %d", allLbl, totalLines)
+					}
+					errLbl := s.tr("Errors only")
+					if zh {
+						errLbl = "只看错误"
+					}
+					tabBtn("f-all-"+e.ID, allLbl, !st.filterErrOnly, func() { st.filterErrOnly = false })
+					tabBtn("f-err-"+e.ID, errLbl, st.filterErrOnly, func() { st.filterErrOnly = true })
+				}
+				if showMCPToggle {
+					structLbl := "结构化"
+					rawLbl := "原始 JSON"
+					if !zh {
+						structLbl = "Structured"
+						rawLbl = "Raw JSON"
+					}
+					tabBtn("mcp-st-"+e.ID, structLbl, !st.rawJSON, func() { st.rawJSON = false })
+					tabBtn("mcp-raw-"+e.ID, rawLbl, st.rawJSON, func() { st.rawJSON = true })
+				}
+				ui.Spacer(c)
+				if e.OutputBytes > 64*1024 {
+					kb := float64(e.OutputBytes) / 1024.0
+					lbl := fmt.Sprintf("超过 64 KB (%.0f KB)", kb)
+					if !zh {
+						lbl = fmt.Sprintf(">64 KB (%.0f KB)", kb)
+					}
+					ui.Text(c, lbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+				}
+			})
+		}
+
+		// Structured MCP view directly on the rail
+		if showMCPToggle && !st.rawJSON {
+			if obj, _ := splitLeadingJSONObject(outText); len(obj) > 0 {
+				keys := make([]string, 0, len(obj))
+				for k := range obj {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				ui.Column(c.Key("mcp-kv-" + e.ID)).FillWidth().Gap(4).Children(func() {
+					limit := min(len(keys), 12)
+					for _, k := range keys[:limit] {
+						valBytes, _ := json.Marshal(obj[k])
+						valStr := redactSensitiveText(truncateInline(strings.Trim(string(valBytes), `"`), 120))
+						ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+							ui.Text(c, k).Font(p.CodeFont).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Width(116).SingleLine().Ellipsis("…").Shrink(0)
+							ui.Text(c, valStr).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).Selectable()
+						})
+					}
+				})
+				return
+			}
+		}
+
+		// Long-output Head + Folded Middle + Tail view (borderless hairline divider)
+		if hasOut && !formattedEditDiff && !st.filterErrOnly && e.OutputHead != "" && e.OutputTail != "" && e.OutputLines > 400 && !st.showAllFolded {
+			omitted := max(1, e.OutputLines-400)
+			foldLbl := fmt.Sprintf("中间 %d 行已折叠 · 只保留头 200 行和尾 200 行 (共 %.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
+			if !zh {
+				foldLbl = fmt.Sprintf("%d middle lines folded · head 200 & tail 200 kept (%.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
+			}
+			ui.Scroll(c.Key("tool-output-ht-" + e.ID)).MaxHeight(260).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					renderSyntaxCode(c, "hl-head-"+e.ID, platform.RepairMojibake(e.OutputHead), "", p.CodeFont, 11.5, 1.52, true, 6, 8)
+					ui.Row(c).FillWidth().Height(22).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Width(16).Height(1).Background(p.BorderSubtle).Shrink(0)
+						ui.Text(c, foldLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+						ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
+					})
+					renderSyntaxCode(c, "hl-tail-"+e.ID, platform.RepairMojibake(e.OutputTail), "", p.CodeFont, 11.5, 1.52, true, 6, 8)
+				})
+			})
+			return
+		}
+
+		// Standard output or Errors-only filtered output directly on the rail
+		if hasOut {
+			displayOut := outText
+			if st.filterErrOnly {
+				var filtered []string
+				for _, raw := range strings.Split(strings.ReplaceAll(outText, "\r\n", "\n"), "\n") {
+					low := strings.ToLower(raw)
+					if strings.Contains(low, "fail") || strings.Contains(low, "error") ||
+						strings.Contains(low, "panic") || strings.Contains(low, "fatal") ||
+						goFileLocRe.MatchString(raw) {
+						filtered = append(filtered, raw)
+					}
+				}
+				if len(filtered) > 0 {
+					displayOut = strings.Join(filtered, "\n")
+				} else if zh {
+					displayOut = "(未匹配到错误行)"
+				} else {
+					displayOut = "(No matching error lines)"
+				}
+			}
+			lang := ""
+			if pt.IsDiff {
+				lang = "diff"
+			}
+			outWrap := ui.Box(c.Key("tool-out-wrap-" + e.ID)).FillWidth()
+			outWrap.Children(func() {
+				ui.Scroll(c.Key("tool-output-" + e.ID)).MaxHeight(240).FillWidth().Children(func() {
+					renderSyntaxCode(c, "hl-"+e.ID, displayOut, lang, p.CodeFont, 11.5, 1.52, true, 6, 8)
+				})
+				showOutCopy := outWrap.Hovered() || outWrap.FocusWithin()
+				outCopyOp := outWrap.Animate("out-copy-op", boolToF32(showOutCopy), 130*time.Millisecond)
+				copyWrap := ui.Box(c).Absolute().Top(2).Right(2).Radius(5).
+					Background(p.Canvas.Alpha(0.88)).Opacity(outCopyOp)
+				if !showOutCopy {
+					copyWrap.PassThrough()
+				}
+				copyWrap.Children(func() {
+					action.CopyButton(c.Key("copy-out-"+e.ID), displayOut, action.CopyButtonProps{Size: ltheme.Small})
+				})
+			})
+		}
+	})
+}

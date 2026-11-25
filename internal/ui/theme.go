@@ -118,12 +118,24 @@ type palette struct {
 	// (0 = crisp opaque solid, 0.60 = default calibrated sweet spot, 1 = crystal clear).
 	GlassLevel float32
 
+	// Active resolved font stacks and chat reading size from client preferences.
+	UIFont       string
+	CodeFont     string
+	ChatFontSize float32
+
 	Transition ui.ElementTransition
 }
 
+type themeFontConfigKey struct {
+	preset string
+	uiFont string
+}
+
 var (
-	themeConfigsOnce sync.Once
-	themeConfigs     map[string]*ltheme.Config
+	themeConfigsOnce     sync.Once
+	themeConfigs         map[string]*ltheme.Config
+	themeFontConfigsMu   sync.RWMutex
+	themeFontConfigs     = map[themeFontConfigKey]*ltheme.Config{}
 )
 
 func initThemeConfigs() {
@@ -147,6 +159,35 @@ func themeConfigFor(preset string) *ltheme.Config {
 		return cfg
 	}
 	return themeConfigs["spring-missive"]
+}
+
+func themeConfigForFont(preset, uiFont string) *ltheme.Config {
+	initThemeConfigs()
+	if !isValidThemePreset(preset) {
+		preset = "spring-missive"
+	}
+	if uiFont == "" || uiFont == defaultUIFont {
+		return themeConfigFor(preset)
+	}
+	key := themeFontConfigKey{preset: preset, uiFont: uiFont}
+	themeFontConfigsMu.RLock()
+	cfg, ok := themeFontConfigs[key]
+	themeFontConfigsMu.RUnlock()
+	if ok {
+		return cfg
+	}
+	themeFontConfigsMu.Lock()
+	defer themeFontConfigsMu.Unlock()
+	if cfg, ok = themeFontConfigs[key]; ok {
+		return cfg
+	}
+	lp := resolvePalette(preset, false, ui.Preferences{})
+	dp := resolvePalette(preset, true, ui.Preferences{})
+	cfg = ltheme.NewConfig(lobeTokensFrom(lp), lobeTokensFrom(dp))
+	cfg.Theme(false).Font = uiFont
+	cfg.Theme(true).Font = uiFont
+	themeFontConfigs[key] = cfg
+	return cfg
 }
 
 func lobeTokensFrom(p palette) ltheme.Tokens {
@@ -277,9 +318,14 @@ func (s *desktop) isDark(c *ui.Context) bool {
 
 func (s *desktop) applyTheme(c *ui.Context) (*ltheme.Tokens, palette) {
 	dark := s.isDark(c)
-	cfg := themeConfigFor(s.prefs.Theme)
+	uiFont := s.uiFontFamily()
+	codeFont := s.codeFontFamily()
+	cfg := themeConfigForFont(s.prefs.Theme, uiFont)
 	c.SetTheme(cfg.Theme(dark))
 	p := resolvePalette(s.prefs.Theme, dark, c.Preferences())
+	p.UIFont = uiFont
+	p.CodeFont = codeFont
+	p.ChatFontSize = s.chatFontSize()
 	p.GlassLevel = float32(s.prefs.glassTransparency()) / 100.0
 	themeKey := s.prefs.Theme + "|" + strconv.FormatBool(dark)
 	if s.lastThemeKey != "" && s.lastThemeKey != themeKey {
@@ -664,6 +710,9 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 		p.Focus = p.Text
 	}
 	p.GlassLevel = float32(defaultGlassTransparency) / 100.0
+	p.UIFont = defaultUIFont
+	p.CodeFont = defaultCodeFont
+	p.ChatFontSize = defaultChatFontSize
 	return p
 }
 
