@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 const claudeUsageCacheTTL = 5 * time.Minute
@@ -309,7 +309,7 @@ func fetchClaudeOAuthUsage(ctx context.Context, accessToken string) *agent.Quota
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	req.Header.Set("User-Agent", "akivli")
+	req.Header.Set("User-Agent", "vortex")
 
 	resp, err := claudeUsageClient.Do(req)
 	if err != nil {

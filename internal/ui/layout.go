@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -87,6 +88,10 @@ func (s *desktop) view(c *ui.Context) {
 	}
 	if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
 		s.composingNew = false
+		s.triggerSessionSwitch("", t.ID)
+		if s.writes == nil || s.session(t.ID).timelineLoaded {
+			s.triggerContentReveal(-1)
+		}
 	} else if found && !s.imageViewer.open && !s.settings && !s.composingNew && !s.paletteOpen && !s.picker.open && s.sessions[t.ID] != nil && s.sessions[t.ID].planCapsuleOpen && c.Shortcut(0, ui.KeyEscape) {
 		s.sessions[t.ID].planCapsuleOpen = false
 	} else if found && !s.imageViewer.open && !s.settings && !s.composingNew && !s.paletteOpen && !s.picker.open && s.subagentPanelOpen && c.Shortcut(0, ui.KeyEscape) {
@@ -558,7 +563,7 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 				s.bottom(c, p, t, true)
 			})
 		} else {
-			s.empty(c, p, s.tr("Choose a session"), s.tr("Files and changes are tied to a session's worktree."), "", nil)
+			s.empty(c, p, s.tr("Choose a session"), s.tr("Files and changes are tied to the active session."), "", nil)
 		}
 	}
 }
@@ -605,7 +610,10 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 	}
 
 	brandMarkBadge := func() {
-		ui.Text(c, "Akivli").FontSize(14).FontWeight(700).TextColor(p.Text).SingleLine().Shrink(0)
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			vortexBrandMark(c, p, 15)
+			ui.Text(c, "Vortex").FontSize(14).FontWeight(700).LetterSpacing(-0.2).TextColor(p.Text).SingleLine().Shrink(0)
+		})
 	}
 
 	if p.Nebula {
@@ -621,7 +629,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 			}
 			hdr.Children(func() {
 				if bar.Left > 0 {
-					// macOS titlebar: [traffic lights] [|] [A] Akivli   ← →
+					// macOS titlebar: [traffic lights] [|] [A] Vortex   ← →
 					sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", lucide.PanelLeft(), false, false).
 						OnClick(func() { s.prefs.SidebarHidden = true })
 					brandMarkBadge()
@@ -994,7 +1002,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 						clr := ui.ButtonBase(c.Key("sidebar-filter-clear-q")).Label(s.tr("Clear search")).
 							Size(18, 18).Radius(9).Center().Shrink(0).Cursor(ui.CursorPointer)
 						if clr.Hovered() {
-							clr.Background(p.SurfaceHover)
+							clr.Background(settingsGlassHoverBg(p))
 						}
 						clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
 							OnClick(func() { s.projectFilterQuery = ""; s.projectFilterFocus = true })
@@ -1036,11 +1044,9 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 								allText = s.tr("Show all projects")
 							}
 							allRow := ui.ButtonBase(c.Key("sidebar-filter-all")).Label(s.tr("All projects")).
-								FillWidth().Height(30).Padding(0, 8).Gap(9).Radius(7).
-								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if allRow.Hovered() {
-								allRow.Background(p.SurfaceHover)
-							}
+								FillWidth().Height(30).Padding(0, 8).Gap(9).Radius(8).
+								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+							styleGlassOptionRow(allRow, p, allSelected, allRow.Hovered())
 							allRow.Children(func() {
 								ui.Icon(c, lucide.Layers()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
 								weight := 480
@@ -1064,13 +1070,9 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 							actionClicked := false
 
 							row := ui.ButtonBase(c.Key("sidebar-filter-proj-"+proj.ID)).Label(s.tr("Filter by project")+": "+proj.Name).
-								FillWidth().Height(30).Padding(0, 6, 0, 8).Gap(8).Radius(7).
-								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if isSelected {
-								row.Background(p.SidebarRowSelected)
-							} else if row.Hovered() {
-								row.Background(p.SurfaceHover)
-							}
+								FillWidth().Height(30).Padding(0, 6, 0, 8).Gap(8).Radius(8).
+								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+							styleGlassOptionRow(row, p, isSelected, row.Hovered())
 							row.Children(func() {
 								nebulaCheckbox(c, p, isSelected)
 								projectBadge(c, proj, p.Dark, 16)
@@ -1087,7 +1089,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 										cfgBtn := ui.ButtonBase(c.Key("sidebar-filter-cfg-"+proj.ID)).Label(s.tr("Project settings")+": "+proj.Name).
 											Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 										if cfgBtn.Hovered() {
-											cfgBtn.Background(p.SidebarRowSelected)
+											cfgBtn.Background(settingsGlassHoverBg(p))
 										}
 										cfgBtn.Children(func() {
 											ui.Icon(c, lucide.Settings()).FontSize(12.5).TextColor(p.IconMuted)
@@ -1105,7 +1107,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 										pinBtn := ui.ButtonBase(c.Key("sidebar-filter-pin-"+proj.ID)).Label(pinTip+": "+proj.Name).
 											Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 										if pinBtn.Hovered() {
-											pinBtn.Background(p.SidebarRowSelected)
+											pinBtn.Background(settingsGlassHoverBg(p))
 										}
 										pinCol := p.IconMuted
 										if proj.Pinned {
@@ -1353,8 +1355,8 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 	where := displayThreadBranch(t, proj)
 
 	actionClicked := false
-	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).Column().FillWidth().Padding(6, 10, 6, 11).
-		Gap(3.5).Radius(9).AlignItems(ui.Stretch).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).FillWidth().Padding(6, 10).
+		Gap(8).Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 	switch {
 	case selected:
 		border := p.Border
@@ -1388,63 +1390,47 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 	}
 
 	row.Children(func() {
-		// Band 1: Full-width compact Project Pill + time / reopen action.
-		if projName != "" {
+		spec := agentColors(t.Runtime, p.Dark)
+		ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(spec.Acc2.Alpha(0.09)).Children(func() {
+			if hasBrandLogo(t.Runtime) {
+				runtimeLogoTinted(c, t.Runtime, 12, spec.LogoMono)
+				return
+			}
+			name := runtimeName(t.Runtime)
+			if name == "" {
+				name = t.Runtime
+			}
+			ui.Text(c, monogramLetters(name)).FontSize(9).FontWeight(750).TextColor(spec.Acc).SingleLine()
+		})
+		titleColor := p.TextMuted
+		weight := 480
+		if selected || row.Hovered() {
+			titleColor = p.Text
+			if selected {
+				weight = 560
+			}
+		}
+		ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
 			ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
-					sidebarProjectPill(c, p, proj, true)
-				})
+				ui.Text(c, t.Title).FontSize(12.5).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 				reopenOrTime()
 			})
-		}
-
-		// Band 2: Brand icon square + full-width title + optional branch.
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			spec := agentColors(t.Runtime, p.Dark)
-			ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(spec.Acc2.Alpha(0.09)).Children(func() {
-				if hasBrandLogo(t.Runtime) {
-					runtimeLogoTinted(c, t.Runtime, 12, spec.LogoMono)
-					return
-				}
-				name := runtimeName(t.Runtime)
-				if name == "" {
-					name = t.Runtime
-				}
-				ui.Text(c, monogramLetters(name)).FontSize(9).FontWeight(750).TextColor(spec.Acc).SingleLine()
-			})
-			titleColor := p.TextMuted
-			weight := 480
-			if selected || row.Hovered() {
-				titleColor = p.Text
-				if selected {
-					weight = 560
-				}
-			}
-			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, t.Title).FontSize(12.5).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-					if projName == "" {
-						reopenOrTime()
-					}
+			if projName != "" || showBranch {
+				ui.Row(c).FillWidth().Gap(4.5).AlignItems(ui.Center).Children(func() {
+					sidebarProjectBranchMeta(c, p, proj, where, 100, selected || row.Hovered(), true)
 				})
-				if showBranch {
-					ui.Row(c).FillWidth().Gap(3).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, lucide.GitBranch()).FontSize(9.5).TextColor(p.TextSubtle.Alpha(0.68)).Shrink(0)
-						ui.Text(c, where).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.80)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-					})
-				}
-			})
+			}
 		})
 	})
 	if row.Clicked() && !actionClicked {
 		s.selectThread(t)
 		s.narrowPage = 1
 	}
-	s.threadContextMenu(c, row, t, branch, true)
+	s.threadContextMenu(c, p, row, t, branch, true)
 }
 
-func (s *desktop) threadContextMenu(c *ui.Context, target ui.Element, t domain.Thread, branch string, settled bool) {
-	if key := overlay.ContextMenu(c, target, overlay.DropdownMenuProps{Items: s.threadMenuItems(t, branch, settled)}); key != "" {
+func (s *desktop) threadContextMenu(c *ui.Context, p palette, target ui.Element, t domain.Thread, branch string, settled bool) {
+	if key := liquidContextMenu(c, target, s.threadMenuItems(t, branch, settled), p, s.themeWave.active); key != "" {
 		s.handleThreadMenu(c, key, t, branch, settled)
 	}
 }
@@ -1455,9 +1441,15 @@ func (s *desktop) threadMenuItems(t domain.Thread, branch string, settled bool) 
 	if settled {
 		toggleLabel, toggleIcon = s.tr("Reopen session"), lucide.RotateCcw()
 	}
+	generating := s.titleGenInFlight[t.ID]
+	regenLabel := s.tr("Regenerate title")
+	if generating {
+		regenLabel = s.tr("Generating title…")
+	}
 	proj := s.projectFor(t.ProjectID)
 	items := []overlay.MenuItem{
 		{Key: "toggle-settle", Label: toggleLabel, Icon: toggleIcon},
+		{Key: "regen-title", Label: regenLabel, Icon: lucide.Sparkles(), Disabled: generating},
 	}
 	if proj.ID != "" {
 		items = append(items, overlay.MenuItem{Divider: true})
@@ -1477,7 +1469,11 @@ func (s *desktop) threadMenuItems(t domain.Thread, branch string, settled bool) 
 		items = append(items, overlay.MenuItem{Key: "copy-branch", Label: s.tr("Copy branch name"), Icon: lucide.GitBranch()})
 	}
 	if t.Worktree != "" {
-		items = append(items, overlay.MenuItem{Key: "copy-wt", Label: s.tr("Copy worktree path"), Icon: lucide.Copy()})
+		copyPathLabel := s.tr("Copy folder path")
+		if showsWorktreeContext(t, proj) {
+			copyPathLabel = s.tr("Copy worktree path")
+		}
+		items = append(items, overlay.MenuItem{Key: "copy-wt", Label: copyPathLabel, Icon: lucide.Copy()})
 	}
 	return items
 }
@@ -1487,6 +1483,8 @@ func (s *desktop) handleThreadMenu(c *ui.Context, key string, t domain.Thread, b
 	switch key {
 	case "toggle-settle":
 		s.setSettled(t.ID, !settled)
+	case "regen-title":
+		s.generateThreadTitle(t.ID, "", "", true)
 	case "filter-project":
 		if s.isProjectFiltered(proj.ID) && len(s.activeFilterProjectIDs()) == 1 {
 			s.clearProjectFilter()
@@ -1502,18 +1500,54 @@ func (s *desktop) handleThreadMenu(c *ui.Context, key string, t domain.Thread, b
 	}
 }
 
-// isAutoWorktreeBranch reports whether branch is an Akivli-generated worktree branch
-// such as "akivli/<thread-id>" (a 12+ hex-character identifier).
-func isAutoWorktreeBranch(branch, threadID string) bool {
-	b := strings.TrimSpace(branch)
-	suffix, ok := strings.CutPrefix(b, "akivli/")
-	if !ok || suffix == "" {
+// isIsolatedWorktree reports whether thread t runs in a separate Git worktree
+// directory distinct from its project's main checkout path.
+func isIsolatedWorktree(t domain.Thread, proj domain.Project) bool {
+	wt := strings.TrimSpace(t.Worktree)
+	if wt == "" {
 		return false
 	}
-	if threadID != "" && suffix == threadID {
-		return true
+	projPath := strings.TrimSpace(proj.Path)
+	if projPath == "" {
+		return isAutoWorktreeBranch(t.Branch, t.ID)
 	}
-	if len(suffix) < 12 {
+	return platform.CanonicalPath(wt) != platform.CanonicalPath(projPath)
+}
+
+// showsWorktreeContext reports whether UI chrome should present worktree-specific
+// labels and indicators for thread t. Worktree UI is shown only when the project
+// explicitly opted into isolated worktrees (or for an isolated handoff task worker)
+// AND the thread actually occupies an isolated worktree directory.
+func showsWorktreeContext(t domain.Thread, proj domain.Project) bool {
+	if !isIsolatedWorktree(t, proj) {
+		return false
+	}
+	return proj.EffectiveWorkspaceMode() == domain.WorkspaceWorktree || t.TaskID != ""
+}
+
+// splitAutoWorktreeBranch detects Vortex's auto-generated worktree branches ("vortex/<id>").
+func splitAutoWorktreeBranch(branch string) (prefix, suffix string, ok bool) {
+	b := strings.TrimSpace(branch)
+	if sfx, matched := strings.CutPrefix(b, "vortex/"); matched && sfx != "" {
+		return "vortex/", sfx, true
+	}
+	return "", "", false
+}
+
+// isAutoWorktreeBranch reports whether branch is an auto-generated internal worktree
+// branch such as "vortex/<12+ hex>" or "<prefix>/<thread-id>".
+func isAutoWorktreeBranch(branch, threadID string) bool {
+	b := strings.TrimSpace(branch)
+	if b == "" {
+		return false
+	}
+	if threadID != "" {
+		if pfx, sfx, ok := strings.Cut(b, "/"); ok && pfx != "" && sfx == threadID {
+			return true
+		}
+	}
+	_, suffix, ok := splitAutoWorktreeBranch(b)
+	if !ok || len(suffix) < 12 {
 		return false
 	}
 	for i := 0; i < len(suffix); i++ {
@@ -1526,8 +1560,8 @@ func isAutoWorktreeBranch(branch, threadID string) bool {
 }
 
 // displayThreadBranch returns a clean Git branch name for UI display.
-// Auto-generated worktree branches ("akivli/<hex-id>") resolve to the project's base
-// branch (e.g. "main") so session cards show the branch name instead of an internal ID.
+// Auto-generated internal worktree branches resolve to the project's base
+// branch (e.g. "main") so session cards and headers never leak internal IDs.
 func displayThreadBranch(t domain.Thread, proj domain.Project) string {
 	b := strings.TrimSpace(t.Branch)
 	if b == "" || isAutoWorktreeBranch(b, t.ID) {
@@ -1673,7 +1707,7 @@ func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now tim
 		s.selectThread(t)
 		s.narrowPage = 1
 	}
-	s.threadContextMenu(c, card, t, rawBranch, false)
+	s.threadContextMenu(c, p, card, t, rawBranch, false)
 }
 
 func (s *desktop) empty(c *ui.Context, p palette, title, body, actionLabel string, run func()) {
@@ -1684,7 +1718,7 @@ func (s *desktop) empty(c *ui.Context, p palette, title, body, actionLabel strin
 	ui.Column(c).Grow(1).MinHeight(0).MinWidth(0).FillWidth().Center().Padding(28).Background(emptyBg).Children(func() {
 		ui.Column(c).MaxWidth(440).Gap(14).AlignItems(ui.Center).Children(func() {
 			if p.Nebula {
-				akiviliBrandMark(c, p, 52)
+				vortexBrandMark(c, p, 44)
 			} else {
 				heroOrbSquircle(c, p, "empty-hero-orb", 56, "")
 			}
@@ -1876,7 +1910,7 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 		// Spec 5.9, 30-command-palette: 600px opaque Nebula modal, 48px search header + Esc,
 		// 10.5/650 group headers, 34px rows, 30px keyboard footer.
 		ui.Overlay(c.Key("command-palette"), func() {
-			ov := ui.Column(c.Key("command-palette-scrim")).Fill().
+			ov := ui.Column(c.Key("command-palette-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
 				Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).
 				AlignItems(ui.Center).Justify(ui.Start).Padding(110, 20, 20, 20)
 			if ov.OverlayShortcut(0, ui.KeyEscape) {
@@ -2117,7 +2151,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 	if p.Nebula {
 		if s.needsConfirm {
 			ui.Overlay(c.Key("confirm-modal"), func() {
-				ov := ui.Column(c.Key("confirm-modal-scrim")).Fill().
+				ov := ui.Column(c.Key("confirm-modal-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
 					Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).Center().Padding(20)
 				if ov.OverlayShortcut(0, ui.KeyEscape) {
 					s.needsConfirm = false

@@ -7,109 +7,13 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
-// nebulaBrandSquircle renders the vivid brand squircle badge:
-// Crystal Mint -> Champagne Gold starlight crest in Spring Missive, Escape Orbit purple
-// in Nebula Glass, and SendGrad harmonized squircle in all other color presets.
-func nebulaBrandSquircle(c *ui.Context, p palette, size, radius float32) {
-	iconSz := size * 0.64
-	box := ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0)
-	if p.Spring {
-		box.Draw(func(pt *ui.Painter, r ui.Rect) {
-			if p.Dark {
-				// Restrained nocturnal jade -> antique dusk-gold crest (zero harsh white border glare).
-				pt.Shadow(r, radius, 0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.36))
-				pt.FillGradient(r, ui.LinearGradient{
-					Angle: 135,
-					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#1A6F67"), At: 0},
-						{Color: ui.Hex("#258D82"), At: 0.58},
-						{Color: ui.Hex("#7D6B49"), At: 1},
-					},
-				}, radius)
-				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.18), radius, 1)
-				return
-			}
-			pt.Shadow(r, radius, 0, 3, 12, 0, ui.Hex("#24B3A2").Alpha(0.28))
-			pt.FillGradient(r, ui.LinearGradient{
-				Angle: 135,
-				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#1FA998"), At: 0},
-					{Color: ui.Hex("#58E4CE"), At: 0.58},
-					{Color: ui.Hex("#E8CA8C"), At: 1},
-				},
-			}, radius)
-			pt.Stroke(r, ui.RGBA(255, 255, 255, 0.85), radius, 1)
-		})
-		box.Children(func() {
-			mark := ui.Image(c, springStarMark).Size(iconSz, iconSz).Fit(ui.Contain).Shrink(0)
-			if p.Dark {
-				mark.Opacity(0.90)
-			}
-		})
-		return
-	}
-	from, to, glow := p.SendGrad[0], p.SendGrad[1], p.SendGrad[0]
-	if p.Nebula {
-		if p.Dark {
-			from, to, glow = ui.Hex("#6C49C9"), ui.Hex("#43259B"), ui.Hex("#5B33D6")
-		} else {
-			from, to, glow = ui.Hex("#9A6BFF"), ui.Hex("#5B33D6"), ui.Hex("#6D28D9")
-		}
-	} else if p.Dark {
-		from = from.Mix(ui.Hex("#10141F"), 0.30)
-		to = to.Mix(ui.Hex("#10141F"), 0.34)
-	}
-	box.Draw(func(pt *ui.Painter, r ui.Rect) {
-		shAlpha := float32(0.30)
-		rimAlpha := float32(0.28)
-		if p.Dark {
-			shAlpha = 0.18
-			rimAlpha = 0.15
-		}
-		pt.Shadow(r, radius, 0, 3, 12, 0, glow.Alpha(shAlpha))
-		pt.FillGradient(r, ui.LinearGradient{
-			Angle: 155,
-			Stops: []ui.GradientStop{
-				{Color: from, At: 0},
-				{Color: to, At: 1},
-			},
-		}, radius)
-		pt.Fill(ui.Rect{X: r.X + 2, Y: r.Y + 0.5, W: max(float32(0), r.W-4), H: 1}, ui.RGBA(255, 255, 255, rimAlpha), 0.5)
-	})
-	box.Children(func() {
-		mark := ui.Image(c, akiviliMarkOnVivid).Size(iconSz, iconSz).Fit(ui.Contain).Shrink(0)
-		if p.Dark {
-			mark.Opacity(0.90)
-		}
-	})
-}
-
-// akiviliBrandMark renders the open full-color brand mark for hero, empty, and compact chrome surfaces.
-func akiviliBrandMark(c *ui.Context, p palette, size float32) {
-	if p.Spring {
-		nebulaBrandSquircle(c, p, size, max(float32(7), size*0.28))
-		return
-	}
-	var mark *ui.SVG
-	switch {
-	case size <= 24 && p.Dark:
-		mark = akiviliSmallMarkDark
-	case size <= 24:
-		mark = akiviliSmallMarkLight
-	case p.Dark:
-		mark = akiviliMarkDark
-	default:
-		mark = akiviliMarkLight
-	}
-	ui.Image(c, mark).Size(size, size).Fit(ui.Contain).Shrink(0)
-}
-
-// akiviliSidebarBrand renders the compact brand mark + wordmark (+ champagne-gold FireFly badge).
-func akiviliSidebarBrand(c *ui.Context, p palette) ui.Element {
+// vortexSidebarBrand renders the open theme-adaptive Vortex v6 brand mark + wordmark
+// (+ subtle champagne-gold FireFly badge when FireFly theme is active).
+func vortexSidebarBrand(c *ui.Context, p palette) ui.Element {
 	if p.Spring {
 		return ui.Row(c).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
-			nebulaBrandSquircle(c, p, 24, 7.5)
-			ui.Text(c, "Akivili").FontSize(14.5).FontWeight(700).LetterSpacing(-0.2).
+			vortexBrandMark(c, p, 17)
+			ui.Text(c, "Vortex").FontSize(14.5).FontWeight(700).LetterSpacing(-0.2).
 				TextColor(p.Text).SingleLine().Shrink(0)
 			ui.Row(c).Height(18).Padding(0, 6).Radius(9).AlignItems(ui.Center).Shrink(0).
 				Background(p.Accent2Fill.Alpha(0.22)).Border(1, p.Accent2Fill.Alpha(0.55)).Children(func() {
@@ -117,9 +21,9 @@ func akiviliSidebarBrand(c *ui.Context, p palette) ui.Element {
 			})
 		})
 	}
-	return ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-		akiviliBrandMark(c, p, 18)
-		ui.Text(c, "Akivili").FontSize(14.5).FontWeight(650).LetterSpacing(-0.25).
+	return ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+		vortexBrandMark(c, p, 16)
+		ui.Text(c, "Vortex").FontSize(14.5).FontWeight(650).LetterSpacing(-0.25).
 			TextColor(p.Text).SingleLine().Shrink(0)
 	})
 }

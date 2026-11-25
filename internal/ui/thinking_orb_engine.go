@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -553,7 +553,7 @@ func paintOrbDashedRing(pt *ui.Painter, cx, cy, rad, strokeW float32, col ui.Col
 	}
 }
 
-// agentOrb renders Akivili's Section 11 parameterized Thinking Orb (with optional orbiting
+// agentOrb renders Vortex's Section 11 parameterized Thinking Orb (with optional orbiting
 // executor-native subagent satellites, 25 loops, 13 phases, 520ms cross-morph, auto-throttle,
 // and strict ReduceMotion / 0-FPS idle compliance).
 func agentOrb(

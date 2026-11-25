@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/ipc"
-	agent "akivli/internal/runtime"
+	"vortex/internal/ipc"
+	agent "vortex/internal/runtime"
 )
 
 func TestDaemonExitsWhenParentPipeCloses(t *testing.T) {

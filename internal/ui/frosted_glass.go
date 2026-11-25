@@ -6,6 +6,7 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/display"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -393,6 +394,155 @@ func liquidDockMaterial(p palette, tint, fallback ui.Color, clarity float32, byp
 	}
 }
 
+// floatingDockRadius returns the unified outer corner radius shared by floating chat docks
+// (composer card & execution plan dock) so both layers align geometrically.
+func floatingDockRadius(p palette) float32 {
+	if p.Nebula {
+		return 16
+	}
+	return 12
+}
+
+// floatingDockGlassTint returns the theme-calibrated Liquid Glass tint shared by floating
+// chat docks (composer card & execution plan dock). When elevated is true (focused composer
+// or expanded plan checklist), translucency gently firms up for crisp text legibility.
+func floatingDockGlassTint(p palette, elevated bool) ui.Color {
+	if p.Spring {
+		if p.Dark {
+			if elevated {
+				return ui.RGBA(28, 35, 58, 0.30)
+			}
+			return ui.RGBA(24, 30, 50, 0.22)
+		}
+		if elevated {
+			return ui.RGBA(255, 255, 255, 0.26)
+		}
+		return ui.RGBA(255, 255, 255, 0.16)
+	}
+	if p.Nebula {
+		if p.Dark {
+			if elevated {
+				return ui.RGBA(24, 18, 56, 0.28)
+			}
+			return ui.RGBA(22, 17, 50, 0.20)
+		}
+		if elevated {
+			return ui.RGBA(246, 245, 252, 0.26)
+		}
+		return ui.RGBA(244, 243, 250, 0.16)
+	}
+	if p.Dark {
+		if elevated {
+			return ui.RGBA(24, 24, 31, 0.32)
+		}
+		return ui.RGBA(22, 22, 28, 0.24)
+	}
+	if elevated {
+		return ui.RGBA(255, 255, 255, 0.28)
+	}
+	return ui.RGBA(255, 255, 255, 0.18)
+}
+
+// floatingDockGlassBorder returns a theme-harmonized crystalline hairline rim for floating
+// Liquid Glass docks (avoiding harsh solid colored borders that break optical glass refraction).
+func floatingDockGlassBorder(p palette) ui.Color {
+	if glassIsSolid(p.GlassLevel) {
+		if p.Dark {
+			return p.BorderStrong.Alpha(0.85)
+		}
+		return p.Border
+	}
+	if p.Spring {
+		if p.Dark {
+			return ui.RGBA(255, 255, 255, 0.14)
+		}
+		return ui.RGBA(182, 141, 71, 0.28)
+	}
+	if p.Nebula {
+		if p.Dark {
+			return ui.RGBA(255, 255, 255, 0.15)
+		}
+		return ui.RGBA(34, 26, 82, 0.11)
+	}
+	if p.Dark {
+		return liquidGlassBorder(p)
+	}
+	return p.Border.Mix(liquidGlassBorder(p), 0.45)
+}
+
+// floatingDockGlassShadow returns the calibrated soft ambient lift for floating Liquid Glass docks.
+func floatingDockGlassShadow(p palette) ui.Color {
+	if p.Spring {
+		return p.Shadow.Alpha(0.45)
+	}
+	if p.Nebula {
+		return p.Shadow.Alpha(0.36)
+	}
+	if p.Dark {
+		return ui.RGBA(0, 0, 0, 0.48)
+	}
+	return ui.RGBA(18, 24, 38, 0.11)
+}
+
+// paintFloatingDockTopCatchlight draws the subtle luminous top-rim hairline signature of
+// Vortex floating docks (Spring mint-to-gold, Nebula iris sheen, or crystalline white edge).
+func paintFloatingDockTopCatchlight(pt *ui.Painter, r ui.Rect, p palette, vis float32) {
+	if glassIsSolid(p.GlassLevel) || vis <= 0.01 || r.W <= 64 {
+		return
+	}
+	inset := min(r.W*0.12, 28)
+	lineRect := ui.Rect{X: r.X + inset, Y: r.Y, W: r.W - inset*2, H: 1.5}
+	if p.Spring {
+		topA1, topA2 := float32(0.42)*vis, float32(0.55)*vis
+		if p.Dark {
+			topA1, topA2 = 0.24*vis, 0.28*vis
+		}
+		pt.FillGradient(lineRect, ui.LinearGradient{
+			Angle: 90,
+			Stops: []ui.GradientStop{
+				{Color: ui.Hex("#248F83").Alpha(0), At: 0},
+				{Color: ui.Hex("#248F83").Alpha(topA1), At: 0.35},
+				{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.65},
+				{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
+			},
+		}, 0.75)
+		return
+	}
+	if p.Nebula {
+		a1, a2 := float32(0.28)*vis, float32(0.24)*vis
+		if p.Dark {
+			a1, a2 = 0.24*vis, 0.20*vis
+		}
+		pt.FillGradient(lineRect, ui.LinearGradient{
+			Angle: 90,
+			Stops: []ui.GradientStop{
+				{Color: p.SendGrad[0].Alpha(0), At: 0},
+				{Color: p.SendGrad[0].Alpha(a1), At: 0.35},
+				{Color: p.SendGrad[1].Alpha(a2), At: 0.65},
+				{Color: p.SendGrad[1].Alpha(0), At: 1},
+			},
+		}, 0.75)
+		return
+	}
+	specA := float32(0.55) * vis
+	if p.Dark {
+		specA = 0.16 * vis
+	}
+	spec := scaleGlassSheen(ui.RGBA(255, 255, 255, specA), p.GlassLevel)
+	if spec.A == 0 {
+		return
+	}
+	pt.FillGradient(ui.Rect{X: r.X + inset, Y: r.Y + 0.5, W: r.W - inset*2, H: 1}, ui.LinearGradient{
+		Angle: 90,
+		Stops: []ui.GradientStop{
+			{Color: spec.Alpha(0), At: 0},
+			{Color: spec, At: 0.22},
+			{Color: spec, At: 0.78},
+			{Color: spec.Alpha(0), At: 1},
+		},
+	}, 0.5)
+}
+
 // liquidDropdownMaterial builds vivid Liquid Glass for dropdown menus & pickers
 // (Clarity 0.52 -> 48px curved optical lens bezel, 0.50 bright directional rim, 5px liquid blur,
 // light 0.18/0.24 tint so refracted shapes & colors visibly bend through the glass!).
@@ -538,6 +688,135 @@ func liquidPopover(
 	})
 }
 
+func styleLiquidMenuPanel(panel ui.Element, p palette, bypass bool) {
+	panel.MinWidth(188).Padding(5).Radius(14).
+		Material(liquidDropdownMaterial(p, bypass)).
+		Border(1, liquidGlassBorder(p)).
+		Shadow(0, 16, 40, 0, liquidGlassShadow(p)).
+		Clip().TextColor(p.Text).Transition(motion.Popup())
+}
+
+// styleGlassOptionRow applies Vortex's unified crystalline Liquid Glass selected & hover
+// capsule styling to option rows inside floating popovers, replacing flat opaque fills.
+func styleGlassOptionRow(row ui.Element, p palette, selected, hovered bool) {
+	row.Border(1, ui.Transparent).Transition(p.Transition)
+	switch {
+	case selected:
+		row.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
+		if !glassIsSolid(p.GlassLevel) && !p.Dark {
+			row.Shadow(0, 1, 5, 0, p.PrimaryFill.Alpha(0.10))
+		}
+	case hovered:
+		row.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+		if !glassIsSolid(p.GlassLevel) {
+			sh := p.Shadow.Alpha(0.18)
+			if p.Dark {
+				sh = ui.RGBA(0, 0, 0, 0.24)
+			}
+			row.Shadow(0, 1, 6, 0, sh)
+		}
+	}
+}
+
+// liquidModalDialog renders a Liquid Glass modal dialog (matching Project Picker and Settings)
+// with a frosted backdrop scrim, curved glass surface, specular rim, header bar, and close button.
+func liquidModalDialog(
+	c *ui.Context,
+	key string,
+	open *bool,
+	title string,
+	width float32,
+	p palette,
+	bypass bool,
+	closeLabel string,
+	body func(),
+) {
+	if open == nil || !*open {
+		return
+	}
+	backdropCol := ui.RGBA(18, 22, 34, 0.34)
+	if p.Dark {
+		backdropCol = ui.RGBA(5, 7, 16, 0.56)
+	}
+	ui.DialogBase(c.Key(key), open, func(backdrop, panel ui.Element) {
+		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).Justify(ui.Center).AlignItems(ui.Center).Padding(24)
+		panel.Width(width).MaxWidth(width).Radius(16).
+			Material(liquidDialogMaterial(p, bypass)).
+			Border(1, liquidGlassBorder(p)).
+			Shadow(0, 28, 72, 0, liquidGlassShadow(p)).
+			Clip().TextColor(p.Text).Transition(motion.Modal()).Children(func() {
+			ui.Column(c).FillWidth().Children(func() {
+				ui.Row(c).FillWidth().Padding(14, 16, 12, 18).Gap(10).AlignItems(ui.Center).
+					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+					ui.Text(c, title).FontSize(14.5).FontWeight(650).TextColor(p.Text).Grow(1).SingleLine()
+					xBtn := ui.ButtonBase(c.Key(key+"-close")).Label(closeLabel).
+						Size(26, 26).Radius(8).Center().Border(1, ui.Transparent).
+						Cursor(ui.CursorPointer).Transition(p.Transition)
+					if xBtn.Hovered() {
+						xBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+					}
+					xBtn.Children(func() {
+						ui.Icon(c, lucide.X()).FontSize(13.5).TextColor(p.IconMuted)
+					}).OnClick(func() { *open = false })
+				})
+				ui.Box(c).FillWidth().Padding(14, 18, 16, 18).Children(body)
+			})
+		})
+	})
+}
+
+func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p palette) {
+	row.Label(it.Label).
+		FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(9).
+		AlignItems(ui.Center).Justify(ui.Start).Disabled(it.Disabled).
+		Border(1, ui.Transparent).Transition(p.Transition)
+	active := !it.Disabled && (row.Hovered() || row.Focused() || row.Highlighted())
+	fg := p.Text
+	icFg := p.IconMuted
+	if it.Danger {
+		fg = p.Danger
+		icFg = p.Danger
+	} else if active {
+		icFg = p.Accent
+	}
+	if it.Disabled {
+		row.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+	} else {
+		row.Cursor(ui.CursorPointer)
+		if active {
+			if it.Danger {
+				row.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.28))
+			} else {
+				row.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+				if !glassIsSolid(p.GlassLevel) {
+					sh := p.Shadow.Alpha(0.18)
+					if p.Dark {
+						sh = ui.RGBA(0, 0, 0, 0.24)
+					}
+					row.Shadow(0, 1, 6, 0, sh)
+				}
+			}
+		}
+	}
+	row.Children(func() {
+		if it.Icon != nil {
+			ui.Icon(c, it.Icon).FontSize(13.5).TextColor(icFg).Shrink(0)
+		}
+		wt := 500
+		if active && !it.Danger {
+			wt = 560
+		}
+		ui.Text(c, it.Label).FontSize(12.5).FontWeight(wt).TextColor(fg).
+			SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+		if it.Extra != "" {
+			ui.Text(c, it.Extra).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		if it.Hotkey != "" {
+			display.Hotkey(c, it.Hotkey, display.HotkeyProps{Compact: true, Size: ltheme.Small})
+		}
+	})
+}
+
 // liquidDropdownMenu is a drop-in Liquid Glass replacement for overlay.DropdownMenu:
 // renders the trigger button and a vivid curved-bezel Liquid Glass dropdown menu,
 // returning the chosen MenuItem.Key on the frame it is clicked.
@@ -564,11 +843,7 @@ func liquidDropdownMenu(
 	var chosen string
 	ui.PopoverBase(c.Key(key+"-menu"), trigger, open, func(panel ui.Element) {
 		panel.AttachTo(trigger, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.MinWidth(188).Padding(5).Radius(14).
-			Material(liquidDropdownMaterial(p, bypass)).
-			Border(1, liquidGlassBorder(p)).
-			Shadow(0, 16, 40, 0, liquidGlassShadow(p)).
-			Clip().TextColor(p.Text).Transition(motion.Popup())
+		styleLiquidMenuPanel(panel, p, bypass)
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
 				for i, item := range items {
@@ -577,43 +852,49 @@ func liquidDropdownMenu(
 						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
 						continue
 					}
-					row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-item-%d-%s", key, i, it.Key))).Label(it.Label).
-						FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(9).
-						AlignItems(ui.Center).Justify(ui.Start).Disabled(it.Disabled).Transition(p.Transition)
-					fg := p.Text
-					icFg := p.IconMuted
-					if it.Danger {
-						fg = p.Danger
-						icFg = p.Danger
-					}
-					if it.Disabled {
-						row.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-					} else {
-						row.Cursor(ui.CursorPointer)
-						if row.Hovered() {
-							if it.Danger {
-								row.Background(p.Danger.Alpha(0.12))
-							} else {
-								row.Background(p.SurfaceHover.Alpha(0.75))
-							}
-						}
-					}
-					row.Children(func() {
-						if it.Icon != nil {
-							ui.Icon(c, it.Icon).FontSize(13.5).TextColor(icFg).Shrink(0)
-						}
-						ui.Text(c, it.Label).FontSize(12.5).FontWeight(500).TextColor(fg).
-							SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						if it.Extra != "" {
-							ui.Text(c, it.Extra).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-						}
-						if it.Hotkey != "" {
-							display.Hotkey(c, it.Hotkey, display.HotkeyProps{Compact: true, Size: ltheme.Small})
-						}
-					}).OnClick(func() {
+					row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-item-%d-%s", key, i, it.Key)))
+					renderLiquidMenuItem(c, row, it, p)
+					row.OnClick(func() {
 						*open = false
 						chosen = it.Key
 					})
+				}
+			})
+		})
+	})
+	return chosen
+}
+
+// liquidContextMenu is a drop-in Liquid Glass replacement for overlay.ContextMenu:
+// opens at the right-click / Ctrl-click location on target with the exact same Liquid Glass
+// bezel, typography, hover highlights, and divider rhythm as liquidDropdownMenu.
+func liquidContextMenu(
+	c *ui.Context,
+	target ui.Element,
+	items []overlay.MenuItem,
+	p palette,
+	bypass bool,
+) string {
+	open := ui.Local(target, "liquidContextMenu", func() bool { return false })
+	m := ui.ContextMenuBase(c, target, open)
+	var chosen string
+	m.Popup(func(panel ui.Element) {
+		panel.AttachedOrigin()
+		styleLiquidMenuPanel(panel, p, bypass)
+		panel.Children(func() {
+			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
+				for i, item := range items {
+					it := item
+					if it.Divider {
+						ui.Box(c.Key(i)).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+						continue
+					}
+					row := m.Item()
+					renderLiquidMenuItem(c, row, it, p)
+					if row.Clicked() && !it.Disabled {
+						*open = false
+						chosen = it.Key
+					}
 				}
 			})
 		})

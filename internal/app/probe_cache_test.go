@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
-	"akivli/internal/store"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
 )
 
 type slowCountingProbeAdapter struct {

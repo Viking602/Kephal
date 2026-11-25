@@ -46,8 +46,8 @@ func (ic *ProjectIcon) IsZero() bool {
 type WorkspaceMode string
 
 const (
-	WorkspaceWorktree WorkspaceMode = "worktree" // Isolated Git worktree per session (default for Git repos)
-	WorkspaceLocal    WorkspaceMode = "local"    // Current local checkout directory directly
+	WorkspaceLocal    WorkspaceMode = "local"    // Current local checkout directory directly (default)
+	WorkspaceWorktree WorkspaceMode = "worktree" // Isolated Git worktree per session (opt-in)
 )
 
 // NormalizeWorkspaceMode canonicalizes a workspace mode string.
@@ -92,14 +92,16 @@ func (p Project) HasGitBaseline() bool {
 }
 
 // EffectiveWorkspaceMode resolves where new sessions in p will run.
+// Sessions run in the current local checkout by default; isolated Git worktrees
+// are only created when explicitly opted in via WorkspaceWorktree.
 func (p Project) EffectiveWorkspaceMode() WorkspaceMode {
 	if !p.HasGitBaseline() {
 		return WorkspaceLocal
 	}
-	if NormalizeWorkspaceMode(p.WorkspaceMode) == WorkspaceLocal {
-		return WorkspaceLocal
+	if NormalizeWorkspaceMode(p.WorkspaceMode) == WorkspaceWorktree {
+		return WorkspaceWorktree
 	}
-	return WorkspaceWorktree
+	return WorkspaceLocal
 }
 
 type Thread struct {

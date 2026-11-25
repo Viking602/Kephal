@@ -9,7 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"akivli/internal/runtime/stdio"
+	"vortex/internal/runtime/stdio"
 )
 
 type rpcError struct {

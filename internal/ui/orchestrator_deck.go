@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )

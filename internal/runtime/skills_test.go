@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestParseFrontmatter(t *testing.T) {

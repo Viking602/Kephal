@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/store"
-	"akivli/internal/workspace"
+	"vortex/internal/domain"
+	"vortex/internal/store"
+	"vortex/internal/workspace"
 )
 
 type DelegateParams struct {
@@ -52,6 +52,7 @@ func (a *App) delegate(ctx context.Context, commandID string, p DelegateParams, 
 		return nil, fmt.Errorf("%w: cross-project delegation requires a Git repository with an initial commit", domain.ErrInvalid)
 	}
 	project.BaseCommit = target.BaseCommit
+	project.WorkspaceMode = domain.WorkspaceWorktree
 	id := domain.Digest([]byte("task/" + commandID))[:24]
 	worker := domain.Thread{ID: domain.Digest([]byte("worker/" + commandID))[:24], ProjectID: target.ProjectID,
 		Title: p.Title, Runtime: target.Runtime, Model: target.Model, TaskID: id, PermissionMode: target.PermissionMode, Effort: target.Effort}

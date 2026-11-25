@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -27,7 +27,7 @@ func TestPixlPinThinkingOrbsAndDotIconSystem(t *testing.T) {
 			{"09-thinking-logos-gallery-light", false},
 			{"10-thinking-logos-gallery-dark", true},
 		} {
-			p := resolvePalette("cobalt", tc.dark, ui.Preferences{})
+			p := resolvePalette("spring-missive", tc.dark, ui.Preferences{})
 			tt := ui.NewTester(func(c *ui.Context) {
 				ui.Column(c).Fill().Padding(24).Gap(18).AlignItems(ui.Center).Justify(ui.Center).
 					Background(p.Canvas).Children(func() {
@@ -135,7 +135,7 @@ func TestPixlPinThinkingOrbsAndDotIconSystem(t *testing.T) {
 		}
 
 		// Verify strict 0 FPS on Idle Hero Brand Logo at rest -> active on hover -> 0 FPS after pointer leaves
-		p := resolvePalette("cobalt", false, ui.Preferences{})
+		p := resolvePalette("spring-missive", false, ui.Preferences{})
 		tt := ui.NewTester(func(c *ui.Context) {
 			ui.Column(c).Fill().Center().Background(p.Canvas).Children(func() {
 				heroOrbSquircle(c, p, "idle-gravity-test", 64, "openai")
@@ -234,7 +234,7 @@ func TestPixlPinThinkingOrbsAndDotIconSystem(t *testing.T) {
 		now := time.Now().UTC()
 		setupDesktop := func(dark bool) (*desktop, *ui.Tester) {
 			s := demoDesktop()
-			s.prefs.Theme = "cobalt"
+			s.prefs.Theme = "spring-missive"
 			s.prefs.Appearance = "light"
 			if dark {
 				s.prefs.Appearance = "dark"

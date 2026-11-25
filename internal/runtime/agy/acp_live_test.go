@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 // TestLiveACPAgainstRealAGY drives the installed `agy` CLI end to end. It is skipped unless

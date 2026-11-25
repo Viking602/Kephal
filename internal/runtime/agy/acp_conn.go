@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"akivli/internal/platform"
-	"akivli/internal/runtime/stdio"
+	"vortex/internal/platform"
+	"vortex/internal/runtime/stdio"
 )
 
 // ACP (Agent Client Protocol) transport for `agy acp`.
@@ -21,7 +21,7 @@ import (
 // AGY's print-mode `--output-format stream-json` reports only a `thinking_tokens` count and
 // never the thought text, so reasoning could not be shown. The ACP server streams
 // `agent_thought_chunk` updates with the full text, plus first-class tool calls, permission
-// requests and per-session configuration (model, thinking level, mode), so Akivili now
+// requests and per-session configuration (model, thinking level, mode), so Vortex now
 // speaks ACP to AGY. This file is the JSON-RPC 2.0 connection; acp.go is the adapter.
 
 const acpProtocolVersion = 1
@@ -136,7 +136,7 @@ func openACPConn(ctx context.Context, threadKey, launchSig string, resolved plat
 			"fs":       map[string]bool{"readTextFile": false, "writeTextFile": false},
 			"terminal": false,
 		},
-		"clientInfo": map[string]string{"name": "akivli", "title": "Akivili"},
+		"clientInfo": map[string]string{"name": "vortex", "title": "Vortex"},
 	}, &init); err != nil {
 		c.close()
 		return nil, fmt.Errorf("AGY ACP initialize failed: %w", err)
@@ -218,7 +218,7 @@ func (c *acpConn) answerIdle(m rpcMsg) {
 		_ = c.respond(m.ID, map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
 		return
 	}
-	_ = c.respondError(m.ID, rpcMethodNotFound, "Method not supported by Akivili: "+m.Method)
+	_ = c.respondError(m.ID, rpcMethodNotFound, "Method not supported by Vortex: "+m.Method)
 }
 
 // observe folds configuration notices into the session state before routing.
@@ -422,7 +422,7 @@ func (c *acpConn) write(v any) error {
 
 // acpTraceEnv names a file that receives every ACP frame (debugging aid; may contain
 // prompts and tool output, so it is never enabled by default).
-const acpTraceEnv = "AKIVLI_AGY_ACP_TRACE"
+const acpTraceEnv = "VORTEX_AGY_ACP_TRACE"
 
 var acpTraceMu sync.Mutex
 

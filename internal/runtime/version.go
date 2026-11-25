@@ -263,7 +263,7 @@ func fetchShortText(ctx context.Context, url string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	req.Header.Set("User-Agent", "akivli")
+	req.Header.Set("User-Agent", "vortex")
 	resp, err := versionClient.Do(req)
 	if err != nil {
 		return "", false

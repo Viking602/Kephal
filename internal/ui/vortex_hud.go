@@ -8,18 +8,16 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
-	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 // ============================================================================
-// GPU-Budgeted Motion Presets & Vector Cockpit Primitives (Akivili HUD)
+// GPU-Budgeted Motion Presets & Vector Cockpit Primitives (Vortex HUD)
 // ============================================================================
 
 const (
@@ -34,7 +32,7 @@ var (
 	hudRibbonAnim = motion.Smooth(320 * time.Millisecond)
 )
 
-// cockpitArcGauge draws Akivili's signature open-bottom 270° instrument arc gauge
+// cockpitArcGauge draws Vortex's signature open-bottom 270° instrument arc gauge
 // (sweeping smoothly from -135° to +135° with a luminous end-cap node).
 // Supports both smooth mount-entrance sweep (bounded to 380ms) and live value transitions
 // via finite AnimateTo, dropping to 0 FPS (0% GPU) immediately upon settling.
@@ -152,7 +150,7 @@ func animatedFuelBar(c *ui.Context, key string, w, h, pct float32, delay time.Du
 	return el
 }
 
-// orbitalStatusNode paints Akivili's compact brand-aware orbital progress indicator (Spec 11.8: 18px orb).
+// orbitalStatusNode paints Vortex's compact brand-aware orbital progress indicator (Spec 11.8: 18px orb).
 // Active mode runs paint-only at low GPU cost; settled mode runs at 0 FPS.
 func orbitalStatusNode(c *ui.Context, key string, size float32, active, done bool, brand string, dark bool, accent, success, muted ui.Color) ui.Element {
 	if active && !done {
@@ -213,20 +211,21 @@ func hudHealthColor(p palette, remPct float64) ui.Color {
 }
 
 type providerQuotaOverview struct {
-	Runtime      string
-	Name         string
-	ShortName    string
-	Plan         string
-	Email        string
-	Buckets      []agent.QuotaBucket
-	MinRem       float64
-	WeeklyRem    float64
-	HasWeekly    bool
-	StatusText   string
-	StatusFg     ui.Color
-	StatusBg     ui.Color
-	Credits      string
-	ResetCredits int
+	Runtime        string
+	Name           string
+	ShortName      string
+	Plan           string
+	Email          string
+	Buckets        []agent.QuotaBucket
+	PrimaryBuckets []agent.QuotaBucket
+	MinRem         float64
+	WeeklyRem      float64
+	HasWeekly      bool
+	StatusText     string
+	StatusFg       ui.Color
+	StatusBg       ui.Color
+	Credits        string
+	ResetCredits   int
 }
 
 func runtimeShortName(rt string) string {
@@ -234,6 +233,104 @@ func runtimeShortName(rt string) string {
 		return d.Short
 	}
 	return runtimeName(rt)
+}
+
+const (
+	agyQuotaFamilyGemini    = "gemini"
+	agyQuotaFamilyClaudeGPT = "claude-gpt"
+)
+
+func agyBucketFamily(b agent.QuotaBucket) string {
+	combined := strings.ToLower(strings.TrimSpace(b.Group) + " " + strings.TrimSpace(b.ID) + " " + strings.TrimSpace(b.Label))
+	switch {
+	case strings.Contains(combined, "gemini"):
+		return agyQuotaFamilyGemini
+	case strings.Contains(combined, "claude") || strings.Contains(combined, "gpt") || strings.Contains(combined, "3p"):
+		return agyQuotaFamilyClaudeGPT
+	default:
+		return ""
+	}
+}
+
+func agyModelQuotaFamily(modelID string) string {
+	m := strings.ToLower(strings.TrimSpace(modelID))
+	if m == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(m, "claude") || strings.Contains(m, "sonnet") || strings.Contains(m, "opus") || strings.Contains(m, "haiku") ||
+		strings.Contains(m, "gpt") || strings.Contains(m, "codex") ||
+		strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4"):
+		return agyQuotaFamilyClaudeGPT
+	case strings.Contains(m, "gemini") || strings.Contains(m, "gemma"):
+		return agyQuotaFamilyGemini
+	default:
+		return ""
+	}
+}
+
+// activeAGYModel returns the model currently in use on AGY:
+// 1) active New Session composer if AGY is selected;
+// 2) currently selected thread if it runs on AGY;
+// 3) any currently running/dispatching AGY thread in the background.
+// Returns "" when AGY is not actively in use.
+func (s *desktop) activeAGYModel() string {
+	resolveModel := func(m string) string {
+		if m = strings.TrimSpace(m); m != "" {
+			return m
+		}
+		return strings.TrimSpace(s.runtimeSettings.ConfigFor("agy").Model)
+	}
+	if s.composingNew {
+		if strings.EqualFold(strings.TrimSpace(s.newRuntime), "agy") {
+			return resolveModel(s.newModel)
+		}
+	} else if t, ok := s.current(); ok && strings.EqualFold(strings.TrimSpace(t.Runtime), "agy") {
+		return resolveModel(t.Model)
+	}
+	threadByID := make(map[string]domain.Thread, len(s.snapshot.Threads))
+	for _, th := range s.snapshot.Threads {
+		threadByID[th.ID] = th
+	}
+	for _, r := range s.snapshot.Runs {
+		if r.State != domain.Running && r.State != domain.Dispatching {
+			continue
+		}
+		if th, ok := threadByID[r.ThreadID]; ok && strings.EqualFold(strings.TrimSpace(th.Runtime), "agy") {
+			return resolveModel(th.Model)
+		}
+	}
+	return ""
+}
+
+func (s *desktop) preferredAGYQuotaFamily() string {
+	if fam := agyModelQuotaFamily(s.activeAGYModel()); fam != "" {
+		return fam
+	}
+	return agyQuotaFamilyGemini
+}
+
+// partitionAGYBuckets places buckets matching preferredFamily ahead of other groups
+// while keeping all buckets intact, and returns the preferred slice for headline metrics.
+func partitionAGYBuckets(buckets []agent.QuotaBucket, preferredFamily string) (ordered, primary []agent.QuotaBucket) {
+	if len(buckets) == 0 || preferredFamily == "" {
+		return buckets, buckets
+	}
+	var head, tail []agent.QuotaBucket
+	for _, b := range buckets {
+		if agyBucketFamily(b) == preferredFamily {
+			head = append(head, b)
+		} else {
+			tail = append(tail, b)
+		}
+	}
+	if len(head) == 0 {
+		return buckets, buckets
+	}
+	ordered = make([]agent.QuotaBucket, 0, len(buckets))
+	ordered = append(ordered, head...)
+	ordered = append(ordered, tail...)
+	return ordered, head
 }
 
 func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
@@ -245,9 +342,14 @@ func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 		if !ok || !info.Available || info.Quota == nil || len(info.Quota.Buckets) == 0 {
 			continue
 		}
+		buckets := info.Quota.Buckets
+		primary := buckets
+		if rt == "agy" {
+			buckets, primary = partitionAGYBuckets(buckets, s.preferredAGYQuotaFamily())
+		}
 		minRem := 100.0
 		weeklyRem := -1.0
-		for _, b := range info.Quota.Buckets {
+		for _, b := range primary {
 			rem := quotaRemainingPct(b)
 			if rem < minRem {
 				minRem = rem
@@ -290,20 +392,21 @@ func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 			statusBg = p.AccentSurface
 		}
 		out = append(out, providerQuotaOverview{
-			Runtime:      rt,
-			Name:         runtimeName(rt),
-			ShortName:    runtimeShortName(rt),
-			Plan:         plan,
-			Email:        email,
-			Buckets:      info.Quota.Buckets,
-			MinRem:       minRem,
-			WeeklyRem:    weeklyRem,
-			HasWeekly:    weeklyRem >= 0,
-			StatusText:   statusText,
-			StatusFg:     statusFg,
-			StatusBg:     statusBg,
-			Credits:      info.Quota.Credits,
-			ResetCredits: info.Quota.ResetCredits,
+			Runtime:        rt,
+			Name:           runtimeName(rt),
+			ShortName:      runtimeShortName(rt),
+			Plan:           plan,
+			Email:          email,
+			Buckets:        buckets,
+			PrimaryBuckets: primary,
+			MinRem:         minRem,
+			WeeklyRem:      weeklyRem,
+			HasWeekly:      weeklyRem >= 0,
+			StatusText:     statusText,
+			StatusFg:       statusFg,
+			StatusBg:       statusBg,
+			Credits:        info.Quota.Credits,
+			ResetCredits:   info.Quota.ResetCredits,
 		})
 	}
 	return out
@@ -344,53 +447,51 @@ func (s *desktop) formatResetCountdown(unixSec int64, now time.Time) string {
 		if s.isZH() {
 			return "即将刷新"
 		}
-		return "Refreshing soon"
+		return "Soon"
 	}
-	hours := int(d.Hours())
-	mins := int(d.Minutes()) % 60
-	if hours >= 24 {
-		days := hours / 24
-		remH := hours % 24
-		if s.isZH() {
-			if remH > 0 {
-				return fmt.Sprintf("%d 天 %d 小时后刷新", days, remH)
-			}
-			return fmt.Sprintf("%d 天后刷新", days)
-		}
-		if remH > 0 {
-			return fmt.Sprintf("in %dd %dh", days, remH)
-		}
-		return fmt.Sprintf("in %dd", days)
+	eta := s.formatResetEtaShort(unixSec, now)
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
 	}
-	if hours > 0 {
-		if s.isZH() {
-			if mins > 0 {
-				return fmt.Sprintf("%d 小时 %d 分后刷新", hours, mins)
-			}
-			return fmt.Sprintf("%d 小时后刷新", hours)
-		}
-		return fmt.Sprintf("in %dh %dm", hours, mins)
+	t := time.Unix(unixSec, 0).In(loc)
+	y1, m1, d1 := now.In(loc).Date()
+	y2, m2, d2 := t.Date()
+	if d < 24*time.Hour && y1 == y2 && m1 == m2 && d1 == d2 {
+		return t.Format("15:04") + " · " + eta
 	}
-	if s.isZH() {
-		return fmt.Sprintf("%d 分钟后刷新", max(mins, 1))
+	ms := s.formatResetMilestone(unixSec, now)
+	if ms == "" {
+		return eta
 	}
-	return fmt.Sprintf("in %dm", max(mins, 1))
+	return ms + " · " + eta
 }
 
 func (s *desktop) formatResetMilestone(unixSec int64, now time.Time) string {
 	if unixSec <= 0 {
 		return ""
 	}
-	t := time.Unix(unixSec, 0).Local()
-	localNow := now.Local()
-	y1, m1, d1 := localNow.Date()
-	y2, m2, d2 := t.Date()
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	t := time.Unix(unixSec, 0).In(loc)
+	localNow := now.In(loc)
+	day0 := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	dayT := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+	dayDiff := int(math.Round(dayT.Sub(day0).Hours() / 24.0))
 	clock := t.Format("15:04")
-	if y1 == y2 && m1 == m2 && d1 == d2 {
+	if dayDiff == 0 {
 		if s.isZH() {
 			return "今天 " + clock
 		}
 		return "Today " + clock
+	}
+	if dayDiff == 1 {
+		if s.isZH() {
+			return "明天 " + clock
+		}
+		return "Tom " + clock
 	}
 	if s.isZH() {
 		weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
@@ -471,11 +572,14 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 	}).OnClick(func() {
 		s.quotaPopOpen = !s.quotaPopOpen
+		if s.quotaPopOpen && s.connected {
+			s.probe()
+		}
 	})
 
 	ui.PopoverBase(c.Key("header-quota-pop"), btn, &s.quotaPopOpen, func(panel ui.Element) {
 		panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(368).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+		panel.Width(392).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
 			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(motion.Popup())
 		now := c.Now()
 		panel.Children(func() {
@@ -486,9 +590,13 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 						ui.Text(c, s.tr("Quota snapshot")).FontSize(13).FontWeight(640).TextColor(p.Text).SingleLine()
 					})
 					refBtn := ui.ButtonBase(c.Key("hdr-quota-refresh")).Label(s.tr("Refresh quota")).
-						Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+						Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
+					if s.probing {
+						refBtn.Opacity(0.58)
+					}
 					if refBtn.Hovered() {
-						refBtn.Background(p.SurfaceHover)
+						refBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 					}
 					refBtn.Children(func() {
 						ui.Icon(c, lucide.RefreshCw()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
@@ -527,7 +635,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 									ui.Text(c, lbl).FontSize(11.5).FontWeight(500).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 									if resetTxt != "" {
-										ui.Text(c, resetTxt).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+										ui.Text(c, resetTxt).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 									}
 									ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
 										FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0)
@@ -570,7 +678,8 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 						agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
 						ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
 						ui.Spacer(c)
-						ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+						ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
+							Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
 							ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
 						})
 					})
@@ -604,14 +713,17 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 // ============================================================================
 
 type latestPlanState struct {
-	EntryID     string
-	RunID       string
-	Plan        parsedPlan
-	DoneCount   int
-	ActiveIdx   int
-	TotalSteps  int
-	ActiveLabel string
-	AllDone     bool
+	EntryID      string
+	RunID        string
+	Plan         parsedPlan
+	DoneCount    int
+	ActiveCount  int
+	FailedCount  int
+	SkippedCount int
+	ActiveIdx    int
+	TotalSteps   int
+	ActiveLabel  string
+	AllDone      bool
 }
 
 func latestThreadPlan(history []domain.Entry) (latestPlanState, bool) {
@@ -624,17 +736,26 @@ func latestThreadPlan(history []domain.Entry) (latestPlanState, bool) {
 		if len(plan.Steps) == 0 {
 			continue
 		}
-		done := 0
+		done, active, failed, skipped := 0, 0, 0, 0
 		activeIdx := -1
+		firstFailed := -1
 		firstPending := -1
 		for idx, st := range plan.Steps {
-			switch strings.ToLower(strings.TrimSpace(st.Status)) {
-			case "completed", "done":
+			switch normalizeUIPlanStepStatus(st.Status) {
+			case "completed":
 				done++
-			case "inprogress", "in_progress", "running":
+			case "inProgress":
+				active++
 				if activeIdx < 0 {
 					activeIdx = idx
 				}
+			case "failed":
+				failed++
+				if firstFailed < 0 {
+					firstFailed = idx
+				}
+			case "skipped":
+				skipped++
 			default:
 				if firstPending < 0 {
 					firstPending = idx
@@ -642,27 +763,248 @@ func latestThreadPlan(history []domain.Entry) (latestPlanState, bool) {
 			}
 		}
 		total := len(plan.Steps)
-		allDone := total > 0 && done == total
+		allDone := total > 0 && failed == 0 && done+skipped == total
 		label := ""
 		if activeIdx >= 0 {
 			label = strings.TrimSpace(plan.Steps[activeIdx].Step)
+		} else if firstFailed >= 0 {
+			label = strings.TrimSpace(plan.Steps[firstFailed].Step)
 		} else if firstPending >= 0 {
 			label = strings.TrimSpace(plan.Steps[firstPending].Step)
 		} else if total > 0 {
 			label = strings.TrimSpace(plan.Steps[total-1].Step)
 		}
 		return latestPlanState{
-			EntryID:     e.ID,
-			RunID:       e.RunID,
-			Plan:        plan,
-			DoneCount:   done,
-			ActiveIdx:   activeIdx,
-			TotalSteps:  total,
-			ActiveLabel: label,
-			AllDone:     allDone,
+			EntryID:      e.ID,
+			RunID:        e.RunID,
+			Plan:         plan,
+			DoneCount:    done,
+			ActiveCount:  active,
+			FailedCount:  failed,
+			SkippedCount: skipped,
+			ActiveIdx:    activeIdx,
+			TotalSteps:   total,
+			ActiveLabel:  label,
+			AllDone:      allDone,
 		}, true
 	}
 	return latestPlanState{}, false
+}
+
+// planProgressBadges renders calm, translucent Liquid Glass pills for execution progress
+// and optional failure/skip counters, shared by the floating dock and inline timeline plan cards.
+func planProgressBadges(c *ui.Context, p palette, prefix string, done, total, failed, skipped int, allDone, isZH bool) {
+	mainCol := p.Accent
+	if allDone {
+		mainCol = p.Success
+	}
+	mainBg := mainCol.Alpha(0.10)
+	mainBd := mainCol.Alpha(0.22)
+	if p.Dark {
+		mainBg = mainCol.Alpha(0.17)
+		mainBd = mainCol.Alpha(0.28)
+	}
+	countLabel := fmt.Sprintf("%d/%d", done, total)
+	if prefix != "" {
+		countLabel = prefix + " " + countLabel
+	}
+	ui.Row(c).Height(22).Padding(0, 8).Radius(999).AlignItems(ui.Center).Shrink(0).
+		Background(mainBg).Border(1, mainBd).Children(func() {
+		ui.Text(c, countLabel).FontSize(11).FontWeight(600).
+			FontFeatures("tnum").TextColor(mainCol).SingleLine()
+	})
+
+	if failed > 0 {
+		failBg := p.Danger.Alpha(0.085)
+		failBd := p.Danger.Alpha(0.22)
+		if p.Dark {
+			failBg = p.Danger.Alpha(0.16)
+			failBd = p.Danger.Alpha(0.28)
+		}
+		failText := fmt.Sprintf("%d failed", failed)
+		if isZH {
+			failText = fmt.Sprintf("%d 失败", failed)
+		}
+		ui.Row(c).Height(22).Padding(0, 7.5).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
+			Background(failBg).Border(1, failBd).Children(func() {
+			ui.Box(c).Size(5.5, 5.5).Radius(999).Background(p.Danger).Shrink(0)
+			ui.Text(c, failText).FontSize(11).FontWeight(580).
+				FontFeatures("tnum").TextColor(p.Danger).SingleLine()
+		})
+	} else if skipped > 0 {
+		skipText := fmt.Sprintf("%d skipped", skipped)
+		if isZH {
+			skipText = fmt.Sprintf("%d 跳过", skipped)
+		}
+		ui.Row(c).Height(22).Padding(0, 7.5).Radius(999).AlignItems(ui.Center).Shrink(0).
+			Background(settingsGlassTint(p, 0.46, 0.32)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+			ui.Text(c, skipText).FontSize(11).FontWeight(540).
+				FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+		})
+	}
+}
+
+// planExpandTogglePill renders an unmistakable translucent glass expand/collapse affordance
+// inside plan card headers (downward chevron rotates smoothly to upward when expanded).
+func planExpandTogglePill(c *ui.Context, p palette, expanded bool, prog float32, parentHovered bool, tr func(string) string) {
+	pillBg := settingsGlassTint(p, 0.56, 0.36)
+	pillBd := settingsGlassCardBorder(p)
+	labelCol := p.TextMuted
+	iconCol := p.IconMuted
+	if parentHovered {
+		pillBg = settingsGlassHoverBg(p)
+		pillBd = settingsGlassHoverBorder(p)
+		labelCol = p.Text
+		iconCol = p.Text
+	}
+	toggleText := tr("Expand")
+	if expanded {
+		toggleText = tr("Collapse")
+	}
+	ui.Row(c).Height(23).Padding(0, 7, 0, 8.5).Gap(3.5).Radius(999).
+		AlignItems(ui.Center).Shrink(0).
+		Background(pillBg).Border(1, pillBd).Transition(p.Transition).Children(func() {
+		ui.Text(c, toggleText).FontSize(11).FontWeight(550).TextColor(labelCol).SingleLine()
+		ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(iconCol).Shrink(0).Rotate(180 * prog)
+	})
+}
+
+// renderPlanStepRail draws the unified Vortex vertical orbital rail checklist with
+// crystalline inset translucent glass capsules for active/failed steps and zero rail breaks.
+func renderPlanStepRail(c *ui.Context, p palette, keyPrefix string, steps []parsedPlanStep, tr func(string) string) {
+	ui.Column(c).FillWidth().Gap(0).Children(func() {
+		for idx, step := range steps {
+			st := normalizeUIPlanStepStatus(step.Status)
+			isDone := st == "completed"
+			isActive := st == "inProgress"
+			isFailed := st == "failed"
+			isSkipped := st == "skipped"
+			isLast := idx == len(steps)-1
+			isFirst := idx == 0
+
+			row := ui.Row(c.Key(fmt.Sprintf("%s-%d", keyPrefix, idx))).
+				FillWidth().Height(36).Padding(0, 10).AlignItems(ui.Center).Gap(10)
+
+			// Inset crystalline glass capsule (2px top/bottom inset leaves a crisp 4px visual
+			// breather between parallel active steps while keeping the vertical rail continuous).
+			if isActive || isFailed {
+				var capBg, capBd ui.Color
+				if isFailed {
+					if p.Dark {
+						capBg = p.Danger.Alpha(0.11)
+						capBd = p.Danger.Alpha(0.24)
+					} else {
+						capBg = p.Danger.Alpha(0.055)
+						capBd = p.Danger.Alpha(0.20)
+					}
+				} else {
+					if p.Dark {
+						capBg = p.Accent.Alpha(0.11)
+						capBd = p.Accent.Alpha(0.24)
+					} else {
+						capBg = ui.Hex("#FFFFFF").Alpha(scaleGlassTint(0.62, p.GlassLevel))
+						capBd = p.Accent.Alpha(0.24)
+					}
+				}
+				row.Draw(func(pt *ui.Painter, r ui.Rect) {
+					capR := ui.Rect{X: r.X, Y: r.Y + 2, W: r.W, H: r.H - 4}
+					pt.Fill(capR, capBg, 10)
+					pt.Stroke(capR, capBd, 10, 1)
+				})
+			}
+
+			row.Children(func() {
+				// Connected vertical orbital rail + status node (100% continuous across rows)
+				nodeBox := ui.Box(c).Size(18, 36).Shrink(0)
+				nodeBox.Draw(func(pt *ui.Painter, r ui.Rect) {
+					cx, cy := r.X+r.W/2, r.Y+r.H/2
+					railCol := p.BorderStrong.Alpha(0.45)
+					if isFailed {
+						railCol = p.Danger.Alpha(0.42)
+					} else if isDone {
+						railCol = p.Success.Alpha(0.42)
+					} else if isActive {
+						railCol = p.Accent.Alpha(0.42)
+					}
+					if !isFirst {
+						pt.Fill(ui.Rect{X: cx - 0.75, Y: r.Y, W: 1.5, H: r.H/2 - 6}, railCol, 0)
+					}
+					if !isLast {
+						nextCol := p.BorderStrong.Alpha(0.38)
+						if isFailed {
+							nextCol = p.Danger.Alpha(0.42)
+						} else if isDone {
+							nextCol = p.Success.Alpha(0.42)
+						} else if isActive {
+							nextCol = p.Accent.Alpha(0.36)
+						}
+						pt.Fill(ui.Rect{X: cx - 0.75, Y: cy + 6, W: 1.5, H: r.H/2 - 6}, nextCol, 0)
+					}
+					var outer, inner ui.Path
+					switch {
+					case isDone:
+						pt.FillPath(outer.Circle(cx, cy, 5.5), p.Success)
+						pt.FillPath(inner.Circle(cx, cy, 2.0), p.SurfaceRaised)
+					case isFailed:
+						pt.FillPath(outer.Circle(cx, cy, 7.2), p.Danger.Alpha(0.18))
+						pt.FillPath(inner.Circle(cx, cy, 4.3), p.Danger)
+					case isActive:
+						pt.FillPath(outer.Circle(cx, cy, 7.4), p.Accent.Alpha(0.18))
+						pt.FillPath(inner.Circle(cx, cy, 4.1), p.Accent)
+					case isSkipped:
+						pt.FillPath(outer.Circle(cx, cy, 4.0), p.TextSubtle.Alpha(0.36))
+					default:
+						pt.StrokePath(outer.Circle(cx, cy, 4.4), 1.4, p.BorderStrong)
+					}
+				})
+
+				textCol := p.TextMuted
+				weight := 450
+				if isFailed {
+					textCol = p.Danger
+					weight = 580
+				} else if isActive {
+					textCol = p.Text
+					weight = 600
+				} else if isDone {
+					textCol = p.Text.Mix(p.TextMuted, 0.22)
+					weight = 480
+				} else if isSkipped {
+					textCol = p.TextSubtle
+					weight = 430
+				}
+				ui.Text(c, strings.TrimSpace(step.Step)).FontSize(12.5).FontWeight(weight).
+					TextColor(textCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+
+				switch {
+				case isDone:
+					ui.Text(c, tr("Completed")).FontSize(11).FontWeight(520).TextColor(p.Success).SingleLine().Shrink(0)
+				case isFailed:
+					chipBg, chipBd := p.Danger.Alpha(0.09), p.Danger.Alpha(0.24)
+					if p.Dark {
+						chipBg, chipBd = p.Danger.Alpha(0.17), p.Danger.Alpha(0.30)
+					}
+					ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(chipBg).Border(1, chipBd).Children(func() {
+						ui.Text(c, tr("Failed")).FontSize(10.5).FontWeight(580).TextColor(p.Danger).SingleLine()
+					})
+				case isActive:
+					chipBg, chipBd := p.Accent.Alpha(0.10), p.Accent.Alpha(0.24)
+					if p.Dark {
+						chipBg, chipBd = p.Accent.Alpha(0.18), p.Accent.Alpha(0.30)
+					}
+					ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(chipBg).Border(1, chipBd).Children(func() {
+						ui.Text(c, tr("In progress")).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
+					})
+				case isSkipped:
+					ui.Text(c, tr("Skipped")).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				default:
+					ui.Text(c, tr("Not started")).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				}
+			})
+		}
+	})
 }
 
 func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread, v *sessionView, activeRun domain.Run, running bool) {
@@ -677,170 +1019,125 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 		return
 	}
 
-	pct := float32(ps.DoneCount) * 100 / float32(ps.TotalSteps)
-	if !ps.AllDone && ps.ActiveIdx >= 0 {
-		pct = (float32(ps.DoneCount) + 0.35) * 100 / float32(ps.TotalSteps)
-	}
-	accentCol := p.Accent
-	if ps.AllDone {
-		accentCol = p.Success
+	settledDone := float32(ps.DoneCount + ps.SkippedCount)
+	pct := settledDone * 100 / float32(ps.TotalSteps)
+	if !ps.AllDone && ps.ActiveCount > 0 {
+		pct = min(float32(100), (settledDone+0.35*float32(ps.ActiveCount))*100/float32(ps.TotalSteps))
 	}
 
-	// Liquid Glass elevated dock floating above the scrolling timeline (falls back to opaque under ReduceTransparency).
-	dockTint := p.PanelOpaque.Alpha(0.18)
-	dockBorder := liquidGlassBorder(p)
-	dockShadow := liquidGlassShadow(p)
-	if p.Dark {
-		dockTint = p.PanelOpaque.Alpha(0.24)
-	}
-	if running && !ps.AllDone {
-		dockBorder = p.Accent.Alpha(0.36)
-	}
+	// Unified Liquid Glass elevated dock matching the floating composer directly underneath
+	// across Spring, Nebula, and Standard themes (0% solid -> 60% frosted -> 100% crystal clear).
+	dockRad := floatingDockRadius(p)
+	dockTint := floatingDockGlassTint(p, v.planCapsuleOpen)
+	dockBorder := floatingDockGlassBorder(p)
+	dockShadow := floatingDockGlassShadow(p)
 
 	summaryText := ps.ActiveLabel
-	if ps.AllDone {
+	if ps.ActiveCount > 1 && summaryText != "" {
+		if s.isZH() {
+			summaryText = fmt.Sprintf("%s (+%d 并行)", summaryText, ps.ActiveCount-1)
+		} else {
+			summaryText = fmt.Sprintf("%s (+%d parallel)", summaryText, ps.ActiveCount-1)
+		}
+	} else if ps.AllDone {
 		summaryText = s.tr("All steps completed")
 	}
-	countText := fmt.Sprintf("%d/%d", ps.DoneCount, ps.TotalSteps)
+	rawCount := fmt.Sprintf("%d/%d", ps.DoneCount, ps.TotalSteps)
 
-	ui.Column(c.Key("plan-track-wrap-"+t.ID)).FillWidth().Padding(0, 22, 6, 22).PassThrough().Children(func() {
+	ui.Column(c.Key("plan-track-wrap-"+t.ID)).FillWidth().Padding(0, 22, 8, 22).PassThrough().Children(func() {
 		chatLanePassThrough(c, func() {
-			// Unified AccordionBase gives genuinely smooth animated expand/collapse height + opacity!
-			acc := ui.AccordionBase(c.Key("plan-track-acc-" + t.ID))
-			dock := acc.Root.FillWidth().Radius(16).
-				Material(liquidDockMaterial(p, dockTint, p.PanelOpaque, 0.46, s.themeWave.active)).
+			dock := ui.Column(c.Key("plan-track-dock-"+t.ID)).FillWidth().Radius(dockRad).
+				Material(liquidDockMaterial(p, dockTint, frostedOpaqueFallback(dockTint), 0.48, s.themeWave.active)).
 				Border(1, dockBorder).Shadow(0, 10, 28, 0, dockShadow).Clip().
 				Transition(motion.Toward(motion.Popup(), motion.Top))
+			dock.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+				paintFloatingDockTopCatchlight(pt, r, p, 1)
+			})
 
 			dock.Children(func() {
-				sec := acc.Item(&v.planCapsuleOpen)
-				prog := sec.Progress()
+				// AccordionBase places Trigger on top and smoothly animates Panel below it;
+				// keeping the bottom hairline ribbon outside the accordion ensures it NEVER
+				// slices across the middle between the header and the checklist.
+				acc := ui.AccordionBase(c.Key("plan-track-acc-" + t.ID))
+				acc.Root.FillWidth().Children(func() {
+					sec := acc.Item(&v.planCapsuleOpen)
+					prog := sec.Progress()
 
-				// Smoothly collapsing/expanding vertical rail checklist (no duplicate header row!)
-				panel := sec.Panel(func() {
-					ui.Scroll(c.Key("plan-track-scroll-" + t.ID)).MaxHeight(228).FillWidth().Children(func() {
-						ui.Column(c).FillWidth().Padding(8, 12, 10, 12).Gap(0).Children(func() {
-							for idx, step := range ps.Plan.Steps {
-								st := strings.ToLower(strings.TrimSpace(step.Status))
-								isDone := st == "completed" || st == "done"
-								isActive := st == "inprogress" || st == "in_progress" || st == "running"
-								isLast := idx == len(ps.Plan.Steps)-1
-								isFirst := idx == 0
-
-								rowBg := ui.Transparent
-								if isActive {
-									rowBg = p.AccentSurface.Alpha(0.55)
-								}
-								ui.Row(c.Key(fmt.Sprintf("track-step-%d", idx))).FillWidth().Height(32).Padding(0, 8).
-									Radius(8).AlignItems(ui.Center).Gap(10).Background(rowBg).Children(func() {
-									// Connected vertical rail + node indicator (Akivili signature rail)
-									nodeBox := ui.Box(c).Size(18, 32).Shrink(0)
-									nodeBox.Draw(func(pt *ui.Painter, r ui.Rect) {
-										cx, cy := r.X+r.W/2, r.Y+r.H/2
-										railCol := p.BorderStrong.Alpha(0.55)
-										if isDone {
-											railCol = p.Success.Alpha(0.45)
-										} else if isActive {
-											railCol = p.Accent.Alpha(0.45)
-										}
-										if !isFirst {
-											pt.Fill(ui.Rect{X: cx - 0.75, Y: r.Y, W: 1.5, H: r.H/2 - 6}, railCol, 0)
-										}
-										if !isLast {
-											nextCol := p.BorderStrong.Alpha(0.45)
-											if isDone {
-												nextCol = p.Success.Alpha(0.45)
-											}
-											pt.Fill(ui.Rect{X: cx - 0.75, Y: cy + 6, W: 1.5, H: r.H/2 - 6}, nextCol, 0)
-										}
-										var outer, inner ui.Path
-										switch {
-										case isDone:
-											pt.FillPath(outer.Circle(cx, cy, 5.5), p.Success)
-											pt.FillPath(inner.Circle(cx, cy, 2.0), p.SurfaceRaised)
-										case isActive:
-											pt.FillPath(outer.Circle(cx, cy, 7.5), p.Accent.Alpha(0.20))
-											pt.FillPath(inner.Circle(cx, cy, 4.2), p.Accent)
-										default:
-											pt.StrokePath(outer.Circle(cx, cy, 4.5), 1.4, p.BorderStrong)
-										}
-									})
-
-									textCol := p.TextMuted
-									weight := 450
-									if isActive {
-										textCol = p.Text
-										weight = 600
-									} else if isDone {
-										textCol = p.Text.Mix(p.TextMuted, 0.25)
-										weight = 480
-									}
-									ui.Text(c, strings.TrimSpace(step.Step)).FontSize(12.5).FontWeight(weight).
-										TextColor(textCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-
-									switch {
-									case isDone:
-										ui.Text(c, s.tr("Completed")).FontSize(11).TextColor(p.Success).SingleLine().Shrink(0)
-									case isActive:
-										ui.Row(c).Height(19).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
-											Background(p.AccentSurface).Children(func() {
-											ui.Text(c, s.tr("In progress")).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
-										})
-									default:
-										ui.Text(c, s.tr("Not started")).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-									}
-								})
-							}
-						})
-					})
-				})
-				panel.Transition(motion.Collapse())
-
-				// Trigger strip + embedded animated hairline progress ribbon along bottom edge
-				tr := sec.Trigger.Label(s.tr("Execution track") + " " + countText).
-					FillWidth().Column().AlignItems(ui.Stretch).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if tr.Hovered() {
-					tr.Background(p.SurfaceHover.Alpha(0.45))
-				}
-				tr.Children(func() {
-					ui.Row(c).FillWidth().Height(36).Padding(0, 12, 0, 12).Gap(9).AlignItems(ui.Center).Children(func() {
+					tr := sec.Trigger.Label(s.tr("Execution track")+" "+rawCount).
+						FillWidth().Height(40).Padding(0, 12).Gap(8.5).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+					if tr.Hovered() {
+						tr.Background(settingsGlassHoverBg(p))
+					}
+					tr.Children(func() {
 						orbitalStatusNode(c, "plan-orbit-"+t.ID, 18, running && !ps.AllDone, ps.AllDone, modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)), p.Dark, p.Accent, p.Success, p.TextSubtle)
-						ui.Row(c).Height(20).Padding(0, 7).Radius(6).AlignItems(ui.Center).Shrink(0).
-							Background(accentCol.Alpha(0.12)).Children(func() {
-							ui.Text(c, s.tr("Plan track")+" "+countText).FontSize(11).FontWeight(600).
-								FontFeatures("tnum").TextColor(accentCol).SingleLine()
-						})
+						planProgressBadges(c, p, s.tr("Plan track"), ps.DoneCount, ps.TotalSteps, ps.FailedCount, ps.SkippedCount, ps.AllDone, s.isZH())
 						ui.Text(c, summaryText).FontSize(12.5).FontWeight(560).TextColor(p.Text).
 							SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 						if v.planCapsuleOpen {
-							ui.Row(c).Height(18).Padding(0, 5).Radius(4).AlignItems(ui.Center).Shrink(0).
-								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-								ui.Text(c, "Esc").Font(defaultAppFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
+							ui.Row(c).Height(20).Padding(0, 6).Radius(6).AlignItems(ui.Center).Shrink(0).
+								Background(settingsGlassTint(p, 0.50, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+								ui.Text(c, "Esc").Font(defaultAppFont).FontSize(9.5).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
 							})
 						}
-						ui.Icon(c, lucide.ChevronUp()).FontSize(13).TextColor(p.IconMuted).Shrink(0).Rotate(180 * prog)
+						planExpandTogglePill(c, p, v.planCapsuleOpen, prog, tr.Hovered(), s.tr)
 					})
-					// Razor-thin animated progress ribbon integrated into bottom edge (SendGrad in Nebula)
-					ribbon := ui.Box(c.Key("plan-ribbon-" + t.ID)).FillWidth().Height(2.5)
-					shownPct := ribbon.AnimateTo("ribbon-pct", pct, hudRibbonAnim)
-					ribbon.Draw(func(pt *ui.Painter, r ui.Rect) {
-						pt.Fill(r, p.BorderSubtle.Alpha(0.75), 0)
-						w := r.W * (shownPct / 100)
-						if w > 0.5 {
-							fillR := ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}
-							if p.Nebula && !ps.AllDone {
-								pt.FillGradient(fillR, ui.LinearGradient{
-									Angle: 90,
-									Stops: []ui.GradientStop{
-										{Color: p.SendGrad[0], At: 0},
-										{Color: p.SendGrad[1], At: 1},
-									},
-								}, 0)
-							} else {
-								pt.Fill(fillR, accentCol, 0)
-							}
+
+					panel := sec.Panel(func() {
+						// Delicate etched glass divider separating header from the step rail.
+						ui.Box(c).FillWidth().Height(1).Margin(0, 12).Background(p.BorderSubtle.Alpha(0.55))
+						ui.Scroll(c.Key("plan-track-scroll-" + t.ID)).MaxHeight(248).FillWidth().Children(func() {
+							ui.Column(c).FillWidth().Padding(6, 12, 10, 12).Gap(4).Children(func() {
+								if ps.Plan.Explanation != "" {
+									ui.Text(c, ps.Plan.Explanation).FontSize(12).LineHeight(1.45).
+										TextColor(p.TextMuted).Padding(2, 10, 4, 10).Selectable()
+								}
+								renderPlanStepRail(c, p, "track-step", ps.Plan.Steps, s.tr)
+							})
+						})
+					})
+					panel.Transition(motion.Collapse())
+				})
+
+				// Soft luminous progress hairline anchored cleanly along the dock's bottom edge.
+				ribbon := ui.Box(c.Key("plan-ribbon-" + t.ID)).FillWidth().Height(2.5)
+				shownPct := ribbon.AnimateTo("ribbon-pct", pct, hudRibbonAnim)
+				ribbon.Draw(func(pt *ui.Painter, r ui.Rect) {
+					pt.Fill(r, p.BorderSubtle.Alpha(0.38), 0)
+					w := r.W * (shownPct / 100)
+					if w > 0.5 {
+						fillR := ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}
+						switch {
+						case ps.AllDone:
+							pt.Fill(fillR, p.Success.Alpha(0.85), 0)
+						case ps.FailedCount > 0:
+							pt.FillGradient(fillR, ui.LinearGradient{
+								Angle: 90,
+								Stops: []ui.GradientStop{
+									{Color: p.Accent.Alpha(0.85), At: 0},
+									{Color: p.Danger.Alpha(0.85), At: 1},
+								},
+							}, 0)
+						case p.Spring:
+							pt.FillGradient(fillR, ui.LinearGradient{
+								Angle: 90,
+								Stops: []ui.GradientStop{
+									{Color: ui.Hex("#248F83").Alpha(0.88), At: 0},
+									{Color: ui.Hex("#CBB27D").Alpha(0.92), At: 1},
+								},
+							}, 0)
+						case p.Nebula:
+							pt.FillGradient(fillR, ui.LinearGradient{
+								Angle: 90,
+								Stops: []ui.GradientStop{
+									{Color: p.SendGrad[0], At: 0},
+									{Color: p.SendGrad[1], At: 1},
+								},
+							}, 0)
+						default:
+							pt.Fill(fillR, p.Accent.Alpha(0.90), 0)
 						}
-					})
+					}
 				})
 			})
 		})
@@ -1233,7 +1530,7 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 					ui.Text(c, s.tr("Context window")).FontSize(13.5).FontWeight(650).TextColor(p.Text).Grow(1)
 					badgeText := "0%"
 					badgeCol := p.TextSubtle
-					badgeBg := p.Surface
+					badgeBg := settingsGlassTint(p, 0.52, 0.36)
 					if st.ContextLegacy {
 						badgeText = "—"
 					} else if st.ContextTokens > 0 {
@@ -1249,8 +1546,12 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 				})
 
 				// Main gauge card
-				ui.Column(c).FillWidth().Padding(11, 12).Gap(8).Radius(10).
-					Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+				gaugeCard := ui.Column(c).FillWidth().Padding(11, 12).Gap(8).Radius(11).
+					Background(settingsGlassTint(p, 0.56, 0.34)).Border(1, settingsGlassCardBorder(p))
+				if !glassIsSolid(p.GlassLevel) && !p.Dark {
+					gaugeCard.Shadow(0, 1, 6, 0, p.Shadow.Alpha(0.14))
+				}
+				gaugeCard.Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Baseline).Gap(6).Children(func() {
 						usedStr := "0"
 						if st.ContextLegacy {
@@ -1383,9 +1684,10 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 		}
 		button := ui.ButtonBase(c.Key("context-window-choices-"+t.ID)).
 			Label(s.tr("Model limit")+" "+value).Expanded(s.contextWindowOptionsOpen).
-			Height(24).Padding(0, 6).Gap(4).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			Height(24).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
+			Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
 		if button.Hovered() || s.contextWindowOptionsOpen {
-			button.Background(p.SurfaceHover)
+			button.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 		}
 		button.Children(func() {
 			ui.Text(c, value).Font(defaultAppFont).FontFeatures("tnum").
@@ -1405,20 +1707,21 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 	if t.ContextWindow > 0 {
 		current = min(t.ContextWindow, model.ContextWindow.Max)
 	}
-	ui.Row(c).FillWidth().Gap(4).Padding(3).Radius(6).Background(p.Surface).
+	ui.Row(c).FillWidth().Gap(4).Padding(3).Radius(8).
+		Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).
 		Children(func() {
 			for _, size := range choices {
 				label := formatCompactContext(size)
 				selected := size == current
 				option := ui.ButtonBase(c.Key("context-window-"+label)).Label(label).Selected(selected).
 					Grow(1).Height(24).Padding(0, 6).Center().
-					Radius(4).Cursor(ui.CursorPointer)
+					Radius(6).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
 				fg := p.TextMuted
 				if selected {
-					option.Background(p.Accent.Alpha(0.13))
+					option.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
 					fg = p.Accent
 				} else if option.Hovered() {
-					option.Background(p.SurfaceHover)
+					option.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 					fg = p.Text
 				}
 				option.Children(func() {
@@ -1599,13 +1902,18 @@ func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread
 					ui.Text(c, meta).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 				})
 
-				// 3-column mini telemetry KPI tiles (Akivili cockpit grid)
+				// 3-column mini telemetry KPI tiles (frosted crystal glass insets)
 				ui.Row(c).FillWidth().Gap(7).Children(func() {
 					tile := func(val, lbl string, col ui.Color) {
-						ui.Column(c).Grow(1).Basis(0).Padding(8, 8).Gap(2).Radius(9).
-							Background(p.Surface).Border(1, p.BorderSubtle).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, val).FontSize(14).FontWeight(650).FontFeatures("tnum").TextColor(col).SingleLine()
-							ui.Text(c, lbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						card := ui.Column(c).Grow(1).Basis(0).Padding(9, 8).Gap(2.5).Radius(11).
+							Background(settingsGlassTint(p, 0.56, 0.34)).Border(1, settingsGlassCardBorder(p)).
+							AlignItems(ui.Center)
+						if !glassIsSolid(p.GlassLevel) && !p.Dark {
+							card.Shadow(0, 1, 6, 0, p.Shadow.Alpha(0.14))
+						}
+						card.Children(func() {
+							ui.Text(c, val).FontSize(14.5).FontWeight(660).FontFeatures("tnum").TextColor(col).SingleLine()
+							ui.Text(c, lbl).FontSize(10.5).FontWeight(500).TextColor(p.TextSubtle).SingleLine()
 						})
 					}
 					tokVal := "—"
@@ -1921,7 +2229,7 @@ func (s *desktop) sidebarRunningCard(c *ui.Context, p palette, t domain.Thread, 
 		s.selectThread(t)
 		s.narrowPage = 1
 	})
-	s.threadContextMenu(c, card, t, rawBranch, false)
+	s.threadContextMenu(c, p, card, t, rawBranch, false)
 }
 
 // ============================================================================
@@ -1938,9 +2246,10 @@ func animatedFluidFuelBar(c *ui.Context, key string, height, pct float32, enterA
 	el := ui.Box(c.Key(key)).FillWidth().Height(height)
 	shown := el.AnimateTo("bar", pct, hudBarAnim)
 	reduceMotion := c.Preferences().ReduceMotion
-	const enterDur = 360 * time.Millisecond
+	const enterDur = 420 * time.Millisecond
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		val := shown
+		glintAlpha := float32(0)
 		if !reduceMotion && !enterAt.IsZero() {
 			elapsed := pt.Now().Sub(enterAt) - delay
 			if elapsed < enterDur {
@@ -1951,14 +2260,28 @@ func animatedFluidFuelBar(c *ui.Context, key string, height, pct float32, enterA
 				inv := 1.0 - t
 				eased := 1.0 - inv*inv*inv
 				val = shown * float32(eased)
+				// Soft specular leading sheen that rises quickly and fades cleanly to 0 at rest.
+				glintAlpha = float32(math.Sin(t*math.Pi)) * 0.48
 				pt.AnimationFrameRate(60)
 			}
 		}
 		rad := r.H / 2
 		pt.Fill(r, trackCol, rad)
 		if val > 0.2 {
-			w := max(r.H, r.W*(val/100))
-			pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: min(r.W, w), H: r.H}, fillCol, rad)
+			w := min(r.W, max(r.H, r.W*(val/100)))
+			fillR := ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}
+			pt.Fill(fillR, fillCol, rad)
+			if glintAlpha > 0.02 && w > r.H*2 {
+				glintW := min(w*0.35, float32(44))
+				pt.FillGradient(ui.Rect{X: r.X + w - glintW, Y: r.Y, W: glintW, H: r.H}, ui.LinearGradient{
+					Angle: 90,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(255, 255, 255, 0), At: 0},
+						{Color: ui.RGBA(255, 255, 255, glintAlpha), At: 0.72},
+						{Color: ui.RGBA(255, 255, 255, 0), At: 1},
+					},
+				}, rad)
+			}
 		}
 	})
 	return el
@@ -2036,18 +2359,15 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 	}
 
 	if len(items) == 0 && len(customProviders) == 0 {
-		ui.Row(c).FillWidth().Padding(16, 18).Gap(12).Radius(14).AlignItems(ui.Center).
-			Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
+		ui.Row(c).FillWidth().Padding(16, 18).Gap(12).Radius(14).Clip().AlignItems(ui.Center).
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 			ui.Icon(c, lucide.Gauge()).FontSize(18).TextColor(p.IconMuted).Shrink(0)
 			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 				ui.Text(c, s.tr("Quota overview")).FontSize(13.5).FontWeight(600).TextColor(p.Text)
 				ui.Text(c, s.tr("No live quota reported yet.")).FontSize(12).TextColor(p.TextMuted)
 			})
-			lobeBtn(c, p, "usage-refresh-quota", s.tr("Refresh quota"), btnOpts{
-				Variant: action.Default,
-				Size:    ltheme.Small,
-				Icon:    lucide.RefreshCw(),
-			}).OnClick(func() {
+			settingsGlassButton(c, p, "usage-refresh-quota", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.probing, false, func() {
 				s.probeForce()
 				s.loadUsageStats()
 			})
@@ -2057,9 +2377,9 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 
 	if p.Nebula {
 		// Spec 5.10, 36-settings-usage-cockpit: side-by-side 270° dual-dial (96px, stroke 7) provider cockpit cards!
-		trackCol := p.SurfaceHover
+		trackCol := p.Border.Alpha(0.40)
 		if p.Dark {
-			trackCol = p.BorderStrong.Alpha(0.45)
+			trackCol = p.BorderStrong.Alpha(0.42)
 		}
 		deckRow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch)
 		if narrow {
@@ -2069,8 +2389,9 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 			for idx, it := range items {
 				item := it
 				stagger := time.Duration(idx) * 45 * time.Millisecond
-				card := ui.Column(c.Key("quota-cockpit-card-"+item.Runtime)).Padding(14, 16).Gap(12).Radius(14).
-					Background(p.Surface).Border(1, p.Border)
+				card := ui.Column(c.Key("quota-cockpit-card-"+item.Runtime)).Padding(14, 16).Gap(12).Radius(14).Clip().
+					Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+					Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
 				if !narrow {
 					card.Grow(1).Basis(0).MinWidth(0)
 				} else {
@@ -2078,7 +2399,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 				}
 				if card.Hovered() {
 					s.hoveredQuotaRT = item.Runtime
-					card.BorderColor(p.Accent.Alpha(0.55))
+					card.BorderColor(p.Accent.Alpha(0.50)).Shadow(0, 4, 16, 0, p.Accent.Alpha(0.10))
 				}
 				card.Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -2096,8 +2417,11 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 						nebulaStatusPill(c, item.StatusText, item.StatusFg)
 					})
 
-					// Up to 2 primary 270° 96px dials (5h + Weekly / primary buckets)
-					shownBuckets := item.Buckets
+					// Up to 2 primary 270° 96px dials (5h + Weekly / primary model group buckets)
+					shownBuckets := item.PrimaryBuckets
+					if len(shownBuckets) == 0 {
+						shownBuckets = item.Buckets
+					}
 					if len(shownBuckets) > 2 {
 						shownBuckets = shownBuckets[:2]
 					}
@@ -2107,11 +2431,6 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 							dialCol := hudHealthColor(p, rem)
 							winLbl := s.formatBucketWindowLabel(b)
 							resetStr := s.formatResetCountdown(b.ResetsAt, now)
-							if bi > 0 {
-								if ms := s.formatResetMilestone(b.ResetsAt, now); ms != "" {
-									resetStr = ms
-								}
-							}
 							ui.Column(c).AlignItems(ui.Center).Gap(8).Children(func() {
 								cockpitArcGauge(c, fmt.Sprintf("neb-dial-%s-%d", item.Runtime, bi), 96, 7, float32(rem), s.quotaCockpitEntered, stagger+time.Duration(bi)*40*time.Millisecond, dialCol, trackCol, func() {
 									ui.Column(c).AlignItems(ui.Center).Gap(1).Children(func() {
@@ -2121,51 +2440,71 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 									})
 								})
 								if resetStr != "" {
-									ui.Text(c, resetStr).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(140)
+									ui.Text(c, resetStr).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(148)
 								}
 							})
 						}
 					})
+					if item.Credits != "" || item.ResetCredits > 0 {
+						ui.Row(c).FillWidth().Justify(ui.Center).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+							if item.Credits != "" {
+								ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+									Background(settingsGlassTint(p, 0.46, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+									ui.Text(c, fmt.Sprintf("%s %s", item.Credits, s.tr("Credits"))).FontSize(10.5).FontWeight(560).
+										FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+								})
+							}
+							if item.ResetCredits > 0 {
+								rcTxt := fmt.Sprintf("%d resets", item.ResetCredits)
+								if s.isZH() {
+									rcTxt = fmt.Sprintf("可用 %d 次", item.ResetCredits)
+								}
+								ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.22)).Children(func() {
+									ui.Text(c, rcTxt).FontSize(10.5).FontWeight(560).
+										FontFeatures("tnum").TextColor(p.Accent).SingleLine()
+								})
+							}
+						})
+					}
 				})
 			}
 
 			for _, cp := range customProviders {
 				prov := cp
-				card := ui.Column(c.Key("quota-custom-"+prov.rt)).Padding(14, 16).Gap(10).Radius(14).
-					Background(p.Surface).Border(1, p.Border)
+				card := ui.Column(c.Key("quota-custom-"+prov.rt)).Padding(14, 16).Gap(10).Radius(14).Clip().
+					Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+					Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
 				if !narrow {
 					card.Grow(1).Basis(0).MinWidth(0)
 				} else {
 					card.FillWidth()
 				}
+				if card.Hovered() {
+					card.BorderColor(p.BorderStrong)
+				}
 				card.Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						agentTileBadge(c, prov.rt, p.Dark, 22, false)
 						ui.Text(c, runtimeName(prov.rt)).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
-						ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).Background(p.SurfaceHover).Border(1, p.BorderSubtle).Children(func() {
+						ui.Row(c).Height(19).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+							Background(settingsGlassTint(p, 0.46, 0.36)).Border(1, p.BorderSubtle).Children(func() {
 							ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
 						})
 					})
-					ui.Column(c).FillWidth().Grow(1).Center().Gap(8).Padding(12, 8).Children(func() {
+					ui.Column(c).FillWidth().Grow(1).Center().Gap(10).Padding(12, 8).Children(func() {
 						meta := prov.plan
 						if prov.endpoint != "" {
 							meta = s.tr("Custom endpoint") + " · " + prov.endpoint
+						} else if meta == "" && prov.models > 0 {
+							meta = fmt.Sprintf("%d %s", prov.models, s.tr("models available"))
 						} else if meta == "" {
 							meta = s.tr("Connected without quota")
 						}
 						ui.Text(c, meta).FontSize(11.5).LineHeight(1.5).TextColor(p.TextMuted).TextAlign(ui.Center)
-						cfgBtn := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure")+" "+runtimeName(prov.rt)).
-							Height(26).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).
-							Background(p.SurfaceRaised).Border(1, p.Border).Transition(p.Transition)
-						if cfgBtn.Hovered() {
-							cfgBtn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-						}
-						cfgBtn.Children(func() {
-							ui.Icon(c, lucide.SlidersHorizontal()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, s.tr("Configure")).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-						}).OnClick(func() {
+						settingsGlassButton(c, p, "quota-cfg-"+prov.rt, s.tr("Configure"), lucide.SlidersHorizontal(), true, false, false, func() {
 							s.openSettings(1, prov.rt)
-						})
+						}).Label(s.tr("Configure") + " " + runtimeName(prov.rt))
 					})
 				})
 			}
@@ -2179,8 +2518,9 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 			// Compact connected-without-quota strip (e.g. Claude Code via custom API endpoint)
 			for _, cp := range customProviders {
 				prov := cp
-				row := ui.Row(c.Key("quota-custom-"+prov.rt)).FillWidth().Padding(10, 14).Gap(10).Radius(12).
-					AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Transition(p.Transition)
+				row := ui.Row(c.Key("quota-custom-"+prov.rt)).FillWidth().Padding(10, 14).Gap(10).Radius(14).Clip().
+					AlignItems(ui.Center).Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+					Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
 				if narrow {
 					row.Wrap()
 				}
@@ -2243,14 +2583,11 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 		activeTarget = s.usagePinnedQuotaRT
 	}
 	highlighted := activeTarget != "" && activeTarget == item.Runtime
-	borderCol := p.Border
+	borderCol := settingsGlassCardBorder(p)
 	if highlighted {
-		borderCol = p.Accent.Alpha(0.75)
+		borderCol = p.Accent.Alpha(0.62)
 	}
-	cardShadow := ui.RGBA(15, 23, 42, 0.04)
-	if p.Dark {
-		cardShadow = ui.RGBA(0, 0, 0, 0.24)
-	}
+	cardShadow := settingsGlassCardShadow(p)
 
 	cardAnim := motion.Smooth(260 * time.Millisecond)
 	cardAnim.Delay = time.Duration(idx) * 40 * time.Millisecond
@@ -2260,8 +2597,8 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 		Enter:     &ui.Motion{Scale: 0.985, Y: 6},
 	}
 
-	card := ui.Row(c.Key("quota-card-"+item.Runtime)).FillWidth().Padding(14, 16).Gap(16).Radius(14).
-		AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, borderCol).
+	card := ui.Row(c.Key("quota-card-"+item.Runtime)).FillWidth().Padding(14, 16).Gap(16).Radius(14).Clip().
+		AlignItems(ui.Center).Material(settingsGlassCardMaterial(p)).Border(1, borderCol).
 		Shadow(0, 2, 10, 0, cardShadow).Transition(cardTr)
 	if narrow {
 		card.Column().AlignItems(ui.Stretch).Gap(12)
@@ -2340,11 +2677,11 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 				if b.Group != "" {
 					lbl = s.tr(b.Group) + " · " + lbl
 				}
-				resetCountdown := s.formatResetCountdown(b.ResetsAt, now)
+				resetCountdown := s.formatResetEtaShort(b.ResetsAt, now)
 				resetExact := s.formatResetMilestone(b.ResetsAt, now)
 
 				ui.Column(c).FillWidth().Padding(10, 12).Gap(7).Radius(10).
-					Background(p.Surface.Alpha(0.65)).Border(1, p.BorderSubtle).Children(func() {
+					Background(settingsGlassTint(p, 0.38, 0.32)).Border(1, p.BorderSubtle).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 						ui.Text(c, lbl).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 						ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
@@ -2400,7 +2737,7 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 						}
 						resetTxt := s.formatResetCountdown(b.ResetsAt, now)
 						ui.Column(c).Grow(1).Basis(0).MinWidth(0).Padding(8, 10).Gap(5).Radius(10).
-							Background(p.Surface.Alpha(0.65)).Border(1, p.BorderSubtle).Children(func() {
+							Background(settingsGlassTint(p, 0.38, 0.32)).Border(1, p.BorderSubtle).Children(func() {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 								ui.Text(c, lbl).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 								ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(12).FontWeight(650).
@@ -2436,20 +2773,39 @@ func (s *desktop) formatBucketShortTag(b agent.QuotaBucket) string {
 }
 
 func (s *desktop) formatResetEtaShort(unixSec int64, now time.Time) string {
-	txt := s.formatResetCountdown(unixSec, now)
-	if s.isZH() {
-		txt = strings.TrimSuffix(txt, "刷新")
+	if unixSec <= 0 {
+		return ""
 	}
-	return txt
+	d := time.Unix(unixSec, 0).Sub(now)
+	if d <= 0 {
+		if s.isZH() {
+			return "即将刷新"
+		}
+		return "Soon"
+	}
+	hours := int(d.Hours())
+	mins := int(d.Minutes()) % 60
+	if hours >= 24 {
+		days := hours / 24
+		remH := hours % 24
+		if remH > 0 {
+			return fmt.Sprintf("%dd %dh", days, remH)
+		}
+		return fmt.Sprintf("%dd", days)
+	}
+	if hours > 0 {
+		if mins > 0 {
+			return fmt.Sprintf("%dh %dm", hours, mins)
+		}
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dm", max(mins, 1))
 }
 
 func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []providerQuotaOverview, now time.Time, narrow bool) {
 	localNow := now.Local()
 	dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, localNow.Location())
-	cardShadow := ui.RGBA(15, 23, 42, 0.035)
-	if p.Dark {
-		cardShadow = ui.RGBA(0, 0, 0, 0.22)
-	}
+	cardShadow := settingsGlassCardShadow(p)
 
 	type resetEvent struct {
 		Runtime      string
@@ -2573,30 +2929,24 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 		return day.Format("Mon"), md
 	}
 
-	activePillBg := ui.Hex("#18181B")
-	activePillFg := ui.Hex("#FFFFFF")
+	trackCol := p.Border.Alpha(0.36)
 	if p.Dark {
-		activePillBg = ui.Hex("#F4F4F5")
-		activePillFg = ui.Hex("#111318")
-	}
-
-	trackCol := p.BorderSubtle
-	if p.Dark {
-		trackCol = p.BorderStrong.Alpha(0.55)
+		trackCol = p.BorderStrong.Alpha(0.42)
 	}
 
 	ui.Column(c.Key("reset-schedule-section")).FillWidth().Gap(10).Padding(4, 0, 0, 0).Children(func() {
-		// Section Header: Title + Next-reset live badge on left | Monochrome capsule provider filter on right
+		// Section Header: Title + Liquid-frosted next-reset badge on left | Frosted capsule provider filter on right
 		hdr := ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10)
 		if narrow {
 			hdr.Wrap()
 		}
 		hdr.Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-				ui.Text(c, s.tr("Reset schedule")).FontSize(15).FontWeight(650).TextColor(p.Text).SingleLine()
-				// Soonest upcoming reset summary chip
-				ui.Row(c).Height(24).Padding(0, 9).Gap(6).Radius(999).AlignItems(ui.Center).Shrink(0).
-					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+				ui.Text(c, s.tr("Reset schedule")).FontSize(14.5).FontWeight(640).TextColor(p.Text).SingleLine()
+				// Soonest upcoming reset luminous glass capsule
+				ui.Row(c).Height(25).Padding(0, 10).Gap(6).Radius(999).Clip().AlignItems(ui.Center).Shrink(0).
+					Material(translucentGlassMaterial(p, settingsSurfaceBase(p), 0.62, 0.46)).
+					Border(1, liquidGlassBorder(p)).Shadow(0, 1, 5, 0, cardShadow).Children(func() {
 					ui.Box(c).Size(5.5, 5.5).Radius(3).Background(nextEv.Accent).Shrink(0)
 					runtimeLogo(c, nextEv.Runtime, 12.5)
 					summary := fmt.Sprintf("%s · %s (%s)", s.tr("Next reset"), nextEv.EtaShort, nextEv.MilestoneStr)
@@ -2605,24 +2955,37 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 			})
 
 			if len(items) > 1 {
-				ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Padding(2.5).Gap(2).Radius(999).Shrink(0).
+					Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
 					renderFilterPill := func(rtID, label, display string, withLogo bool) {
 						active := activeFilterRT == rtID
 						pill := ui.ButtonBase(c.Key("sched-filter-"+rtID)).Label(label).
-							Height(26).Padding(0, 10).Gap(4.5).Radius(999).Shrink(0).
+							Height(24).Padding(0, 10).Gap(4.5).Radius(999).Shrink(0).
 							AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
-							Transition(uiButtonTransition)
+							Transition(p.Transition)
 						fg, fw := p.TextMuted, 500
 						if active {
-							pill.Background(activePillBg)
-							fg, fw = activePillFg, 600
+							pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.36))
+							if !p.Dark {
+								pill.Shadow(0, 1, 5, 0, p.PrimaryFill.Alpha(0.10))
+							}
+							fg, fw = p.Accent, 620
+							if !p.Nebula {
+								fg = p.Text
+							}
 						} else if pill.Hovered() {
-							pill.Background(p.SurfaceHover)
+							pill.Background(settingsGlassHoverBg(p)).Border(1, ui.Transparent)
 							fg = p.Text
+						} else {
+							pill.Border(1, ui.Transparent)
 						}
 						pill.Children(func() {
 							if withLogo {
-								runtimeLogoTinted(c, rtID, 13, fg)
+								if active {
+									runtimeLogoTinted(c, rtID, 13, fg)
+								} else {
+									runtimeLogo(c, rtID, 13)
+								}
 							}
 							ui.Text(c, display).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
 						}).OnClick(func() {
@@ -2639,8 +3002,9 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 		})
 
 		// Main Card: 7-Day Interactive Calendar Strip + Chronological Recovery Queue
-		ui.Column(c).FillWidth().Padding(14, 15, 13, 15).Gap(12).Radius(14).
-			Background(p.SurfaceRaised).Border(1, p.Border).Shadow(0, 1, 8, 0, cardShadow).Children(func() {
+		ui.Column(c).FillWidth().Padding(14, 15, 13, 15).Gap(12).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+			Shadow(0, 2, 10, 0, cardShadow).Children(func() {
 			// Part A: 7-Day Interactive Calendar Strip
 			hoveredDayThisFrame := 0
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Stretch).Children(func() {
@@ -2654,7 +3018,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 
 					dayCard := ui.ButtonBase(c.Key(fmt.Sprintf("sched-day-%d", dayIdx))).
 						Label(wk+" "+md).
-						Grow(1).Basis(0).MinWidth(0).MinHeight(86).Padding(8, 8, 8, 8).Gap(6).Radius(10).
+						Grow(1).Basis(0).MinWidth(0).MinHeight(86).Padding(8, 8, 8, 8).Gap(6).Radius(11).
 						Column().AlignItems(ui.Stretch).Justify(ui.Start).Transition(p.Transition)
 					if hasEv {
 						dayCard.Cursor(ui.CursorPointer)
@@ -2666,21 +3030,21 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 
 					switch {
 					case isPinned:
-						dayCard.Background(p.AccentSurface.Alpha(0.72)).Border(1.5, p.Accent.Alpha(0.62))
+						dayCard.Background(p.AccentSurface.Alpha(0.70)).Border(1.5, p.Accent.Alpha(0.58))
 					case isToday:
 						if isHov && hasEv {
-							dayCard.Background(p.AccentSurface.Alpha(0.46)).Border(1, p.Accent.Alpha(0.50))
+							dayCard.Background(p.AccentSurface.Alpha(0.46)).Border(1, p.Accent.Alpha(0.48))
 						} else {
-							dayCard.Background(p.AccentSurface.Alpha(0.26)).Border(1, p.Accent.Alpha(0.32))
+							dayCard.Background(p.AccentSurface.Alpha(0.28)).Border(1, p.Accent.Alpha(0.32))
 						}
 					case hasEv:
 						if isHov {
-							dayCard.Background(p.SurfaceHover).Border(1, p.BorderStrong)
+							dayCard.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
 						} else {
-							dayCard.Background(p.Surface.Alpha(0.82)).Border(1, p.BorderSubtle)
+							dayCard.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
 						}
 					default:
-						dayCard.Background(p.Surface.Alpha(0.35)).Border(1, p.BorderSubtle.Alpha(0.55))
+						dayCard.Background(settingsGlassTint(p, 0.22, 0.18)).Border(1, p.BorderSubtle.Alpha(0.50))
 					}
 
 					dayCard.Children(func() {
@@ -2710,7 +3074,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 									ev := dayEvs[i]
 									ui.Row(c).FillWidth().Height(21).Padding(0, 6).Gap(4).Radius(6).
 										AlignItems(ui.Center).Justify(ui.SpaceBetween).
-										Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+										Background(settingsGlassTint(p, 0.70, 0.48)).Border(1, p.BorderSubtle).Children(func() {
 										ui.Row(c).AlignItems(ui.Center).Gap(4).MinWidth(0).Children(func() {
 											ui.Box(c).Size(5, 5).Radius(2.5).Background(ev.Accent).Shrink(0)
 											ui.Text(c, ev.ClockStr).Font(defaultAppFont).FontFeatures("tnum").
@@ -2760,7 +3124,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 						clr := ui.ButtonBase(c.Key("sched-day-clear")).Label(s.tr("Show all")).
 							Height(20).Padding(0, 7).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 						if clr.Hovered() {
-							clr.Background(p.SurfaceHover)
+							clr.Background(settingsGlassHoverBg(p))
 						}
 						clr.Children(func() {
 							ui.Text(c, s.tr("Show all")).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
@@ -2776,37 +3140,52 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 					isFirst := i == 0 && s.usageSchedDayFilter == 0
 
 					row := ui.Row(c.Key(fmt.Sprintf("sched-ev-%s-%s-%d", item.Runtime, item.Bucket.ID, i))).
-						FillWidth().Padding(7, 8).Gap(10).Radius(9).AlignItems(ui.Center).Transition(p.Transition)
-					if row.Hovered() {
+						FillWidth().Padding(7, 9).Gap(10).Radius(10).AlignItems(ui.Center).
+						Border(1, ui.Transparent).Transition(p.Transition)
+					rowHovered := row.Hovered()
+					if rowHovered {
 						s.hoveredQuotaRT = item.Runtime
-						row.Background(p.SurfaceHover)
+						row.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+						if !glassIsSolid(p.GlassLevel) {
+							row.Shadow(0, 2, 10, 0, cardShadow)
+						}
 					} else if isDaySpotlight {
-						row.Background(p.AccentSurface.Alpha(0.45))
+						row.Background(p.AccentSurface.Alpha(0.42)).Border(1, p.Accent.Alpha(0.26))
 					} else if isFirst {
-						row.Background(p.Surface.Alpha(0.55))
+						row.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle.Alpha(0.65))
 					}
 
 					row.Children(func() {
-						// 1. Exact local timestamp badge (generous fixed width so "今天 14:47" / "Today 14:47" never clips)
-						badgeBg := p.Surface
+						// 1. Exact local timestamp badge (harmonizes cleanly with luminous glass row hover)
+						badgeBg := settingsGlassTint(p, 0.44, 0.34)
+						badgeBd := p.BorderSubtle.Alpha(0.60)
 						badgeTxt := p.TextMuted
 						if isFirst || item.Imminent {
-							badgeBg = p.AccentSurface.Alpha(0.75)
+							badgeBg = p.AccentSurface.Alpha(0.68)
+							badgeBd = p.Accent.Alpha(0.24)
 							badgeTxt = p.Accent
+						} else if rowHovered {
+							badgeBg = item.Accent.Alpha(0.11)
+							badgeBd = item.Accent.Alpha(0.24)
+							badgeTxt = p.Text
 						}
 						ui.Row(c).MinWidth(106).Height(24).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
-							Background(badgeBg).Children(func() {
+							Background(badgeBg).Border(1, badgeBd).Children(func() {
 							ui.Box(c).Size(5.5, 5.5).Radius(3).Background(item.Accent).Shrink(0)
 							ui.Text(c, item.MilestoneStr).Font(defaultAppFont).FontFeatures("tnum").
 								FontSize(11).FontWeight(580).TextColor(badgeTxt).SingleLine()
 						})
 
 						// 2. Provider logo + full bucket name (never dropped or colliding)
+						lblCol := p.TextMuted
+						if rowHovered {
+							lblCol = p.Text.Mix(p.TextMuted, 0.30)
+						}
 						ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(7).Children(func() {
 							runtimeLogo(c, item.Runtime, 15)
 							ui.Text(c, item.ProviderName).FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine().Shrink(0)
 							ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-							ui.Text(c, item.Label).FontSize(12).FontWeight(500).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+							ui.Text(c, item.Label).FontSize(12).FontWeight(500).TextColor(lblCol).SingleLine().Ellipsis("…").MinWidth(0)
 						})
 
 						// 3. Capacity recovery preview (aligned micro-bar rail + "32% → 100%" or "100% 已满")
@@ -3069,10 +3448,7 @@ func (s *desktop) effectiveUsageStats(now time.Time) domain.UsageStats {
 func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bool) {
 	now := c.Now()
 	stats := s.effectiveUsageStats(now)
-	cardShadow := ui.RGBA(15, 23, 42, 0.035)
-	if p.Dark {
-		cardShadow = ui.RGBA(0, 0, 0, 0.22)
-	}
+	cardShadow := settingsGlassCardShadow(p)
 
 	// Lookup project names for leaderboards & KPI
 	projByID := make(map[string]domain.Project, len(s.snapshot.Projects))
@@ -3086,13 +3462,15 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 		}
 	}
 
-	// 1. 4-Card KPI Bento Row (2x2 on narrow)
+	// 1. 4-Card KPI Bento Row (2x2 on narrow) — unified frosted silk glass cards
 	renderKPI := func(key, label, value, badge, sub string, icon *ui.SVG, icCol, badgeFg, badgeBg ui.Color, extra func()) {
-		ui.Column(c.Key(key)).Grow(1).Basis(0).MinWidth(0).Padding(13, 15).Gap(6).Radius(12).
-			Background(p.SurfaceRaised).Border(1, p.Border).Shadow(0, 1, 6, 0, cardShadow).Children(func() {
+		ui.Column(c.Key(key)).Grow(1).Basis(0).MinWidth(0).Padding(13, 15).Gap(6).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+			Shadow(0, 2, 10, 0, cardShadow).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 				ui.Text(c, label).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-				ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).Background(p.Surface).Children(func() {
+				ui.Box(c).Size(26, 26).Radius(8).Center().Shrink(0).
+					Background(icCol.Alpha(0.11)).Border(1, icCol.Alpha(0.20)).Children(func() {
 					ui.Icon(c, icon).FontSize(12.5).TextColor(icCol)
 				})
 			})
@@ -3168,7 +3546,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 			if sum <= 0 {
 				return
 			}
-			ui.Row(c).FillWidth().Height(3.5).Radius(2).Gap(1.5).Background(p.Surface).Clip().Children(func() {
+			ui.Row(c).FillWidth().Height(3.5).Radius(2).Gap(1.5).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
 				if stats.CacheReadTokens > 0 {
 					ui.Box(c).FillHeight().WidthPercent((float32(stats.CacheReadTokens) / sum) * 100).Radius(2).Background(p.Success)
 				}
@@ -3189,7 +3567,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 		}
 		sum := float32(stats.InputTokens + stats.OutputTokens)
 		inPct := (float32(stats.InputTokens) / sum) * 100
-		ui.Row(c).FillWidth().Height(3.5).Radius(2).Gap(1.5).Background(p.Surface).Clip().Children(func() {
+		ui.Row(c).FillWidth().Height(3.5).Radius(2).Gap(1.5).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
 			ui.Box(c).FillHeight().WidthPercent(inPct).Radius(2).Background(p.Accent)
 			ui.Box(c).FillHeight().Grow(1).Radius(2).Background(ui.Hex("#10B981"))
 		})
@@ -3222,8 +3600,8 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 	}
 	analyticsRow.Children(func() {
 		// Left Card: 14-Day Activity Bar Chart
-		trendCard := ui.Column(c.Key("usage-trend-card")).Padding(15, 16).Gap(12).Radius(14).
-			Background(p.SurfaceRaised).Border(1, p.Border).Shadow(0, 1, 8, 0, cardShadow)
+		trendCard := ui.Column(c.Key("usage-trend-card")).Padding(15, 16).Gap(12).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
 		if !narrow {
 			trendCard.Grow(14).Basis(0).MinWidth(0)
 		} else {
@@ -3268,27 +3646,8 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 					ui.Text(c, readout).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 				})
 
-				ui.Row(c).Padding(2).Gap(2).Radius(8).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-					for idx, lbl := range []string{s.tr("Turns"), s.tr("Tokens")} {
-						mIdx := idx
-						active := s.usageTrendMetric == mIdx
-						btn := ui.ButtonBase(c.Key(fmt.Sprintf("trend-metric-%d", mIdx))).Label(lbl).
-							Height(22).Padding(0, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if active {
-							btn.Background(p.SurfaceRaised).Border(1, p.Border)
-						} else if btn.Hovered() {
-							btn.Background(p.SurfaceHover).Border(1, ui.Transparent)
-						} else {
-							btn.Border(1, ui.Transparent)
-						}
-						btn.Children(func() {
-							col, fw := p.TextMuted, 500
-							if active {
-								col, fw = p.Text, 600
-							}
-							ui.Text(c, lbl).FontSize(11).FontWeight(fw).TextColor(col).SingleLine()
-						}).OnClick(func() { s.usageTrendMetric = mIdx })
-					}
+				settingsGlassSegmented(c, p, "trend-metric", []string{s.tr("Turns"), s.tr("Tokens")}, s.usageTrendMetric, func(mIdx int) {
+					s.usageTrendMetric = mIdx
 				})
 			})
 
@@ -3401,8 +3760,8 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 		})
 
 		// Right Card: Agent Usage Composition (Multi-segment stacked bar + rich per-agent rows)
-		agentCard := ui.Column(c.Key("usage-agent-card")).Padding(15, 16).Gap(12).Radius(14).
-			Background(p.SurfaceRaised).Border(1, p.Border).Shadow(0, 1, 8, 0, cardShadow)
+		agentCard := ui.Column(c.Key("usage-agent-card")).Padding(15, 16).Gap(12).Radius(14).Clip().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
 		if !narrow {
 			agentCard.Grow(10).Basis(0).MinWidth(0)
 		} else {
@@ -3410,29 +3769,14 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 		}
 		agentCard.Children(func() {
 			useTokens := s.usageAgentMetric == 0 && stats.TotalTokens > 0
+			activeAgentIdx := 1
+			if useTokens {
+				activeAgentIdx = 0
+			}
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 				ui.Text(c, s.tr("Agent composition")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
-				ui.Row(c).Padding(2).Gap(2).Radius(8).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-					for idx, lbl := range []string{s.tr("Tokens"), s.tr("Conversation")} {
-						mIdx := idx
-						active := (mIdx == 0 && useTokens) || (mIdx == 1 && !useTokens)
-						btn := ui.ButtonBase(c.Key(fmt.Sprintf("agent-metric-%d", mIdx))).Label(lbl).
-							Height(22).Padding(0, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if active {
-							btn.Background(p.SurfaceRaised).Border(1, p.Border)
-						} else if btn.Hovered() {
-							btn.Background(p.SurfaceHover).Border(1, ui.Transparent)
-						} else {
-							btn.Border(1, ui.Transparent)
-						}
-						btn.Children(func() {
-							col, fw := p.TextMuted, 500
-							if active {
-								col, fw = p.Text, 600
-							}
-							ui.Text(c, lbl).FontSize(11).FontWeight(fw).TextColor(col).SingleLine()
-						}).OnClick(func() { s.usageAgentMetric = mIdx })
-					}
+				settingsGlassSegmented(c, p, "agent-metric", []string{s.tr("Tokens"), s.tr("Conversation")}, activeAgentIdx, func(mIdx int) {
+					s.usageAgentMetric = mIdx
 				})
 			})
 
@@ -3446,7 +3790,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 			}
 
 			// Single crisp multi-segment stacked proportion bar (replaces awkward full-width underlines)
-			ui.Row(c).FillWidth().Height(9).Radius(5).Gap(2).Background(p.Surface).Clip().Children(func() {
+			ui.Row(c).FillWidth().Height(9).Radius(5).Gap(2).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
 				if denom <= 0 {
 					return
 				}
@@ -3537,8 +3881,8 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 	}
 	leaderRow.Children(func() {
 		if hasProjects {
-			pCard := ui.Column(c.Key("usage-projects-card")).Padding(15, 16).Gap(10).Radius(14).
-				Background(p.SurfaceRaised).Border(1, p.Border).Shadow(0, 1, 8, 0, cardShadow)
+			pCard := ui.Column(c.Key("usage-projects-card")).Padding(15, 16).Gap(10).Radius(14).Clip().
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
 			if !narrow && hasModels {
 				pCard.Grow(12).Basis(0).MinWidth(0)
 			} else {
@@ -3589,8 +3933,8 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 									if branchLbl == "" {
 										branchLbl = s.tr("Local folder")
 									}
-									ui.Row(c).Height(18).Padding(0, 6).Gap(3).Radius(5).AlignItems(ui.Center).Shrink(0).
-										Background(p.Surface).Children(func() {
+									ui.Row(c).Height(18).Padding(0, 6).Gap(3).Radius(999).AlignItems(ui.Center).Shrink(0).
+										Background(settingsGlassTint(p, 0.50, 0.38)).Border(1, p.BorderSubtle).Children(func() {
 										if proj.Branch != "" {
 											ui.Icon(c, lucide.GitBranch()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 										} else {
@@ -3599,7 +3943,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 										ui.Text(c, branchLbl).Font(defaultAppFont).FontSize(10).TextColor(p.TextMuted).SingleLine()
 									})
 								})
-								ui.Row(c).FillWidth().Height(4).Radius(2).Background(p.Surface).Clip().Children(func() {
+								ui.Row(c).FillWidth().Height(4).Radius(2).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
 									if pct > 0 {
 										bar := ui.Box(c).FillHeight().WidthPercent(max(float32(4), pct)).Radius(2)
 										if p.Nebula {
@@ -3634,8 +3978,8 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 		}
 
 		if hasModels {
-			mCard := ui.Column(c.Key("usage-models-card")).Padding(15, 16).Gap(10).Radius(14).
-				Background(p.SurfaceRaised).Border(1, p.Border).Shadow(0, 1, 8, 0, cardShadow)
+			mCard := ui.Column(c.Key("usage-models-card")).Padding(15, 16).Gap(10).Radius(14).Clip().
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
 			if !narrow && hasProjects {
 				mCard.Grow(10).Basis(0).MinWidth(0)
 			} else {
@@ -3688,10 +4032,15 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 }
 
 // nebulaTightestWindow returns the short window label ("5h" / "周" / "日") and
-// remaining percent of the provider's most constrained quota bucket.
+// remaining percent of the provider's most constrained quota bucket within its
+// prioritized bucket set (for AGY: active model group, or Gemini Models by default).
 func nebulaTightestWindow(s *desktop, it providerQuotaOverview) (string, float64) {
+	buckets := it.PrimaryBuckets
+	if len(buckets) == 0 {
+		buckets = it.Buckets
+	}
 	label, best := "", 101.0
-	for _, b := range it.Buckets {
+	for _, b := range buckets {
 		rem := quotaRemainingPct(b)
 		if rem >= best {
 			continue

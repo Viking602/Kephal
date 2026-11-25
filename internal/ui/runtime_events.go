@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
+	"vortex/internal/app"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/code"
@@ -22,7 +22,33 @@ import (
 
 type parsedPlanStep struct {
 	Step   string `json:"step"`
+	Title  string `json:"title,omitempty"`
+	Text   string `json:"text,omitempty"`
 	Status string `json:"status"`
+}
+
+func (s parsedPlanStep) label() string {
+	for _, v := range []string{s.Step, s.Title, s.Text} {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func normalizeUIPlanStepStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "completed", "done", "finished", "success":
+		return "completed"
+	case "inprogress", "in_progress", "running", "active":
+		return "inProgress"
+	case "failed", "error":
+		return "failed"
+	case "skipped", "skip", "cancelled", "canceled":
+		return "skipped"
+	default:
+		return "pending"
+	}
 }
 
 type parsedPlan struct {
@@ -36,17 +62,62 @@ func parsePlanEntry(raw string) parsedPlan {
 	if trimmed == "" {
 		return parsedPlan{}
 	}
+	normalizeSteps := func(in []parsedPlanStep) []parsedPlanStep {
+		out := make([]parsedPlanStep, 0, len(in))
+		for _, it := range in {
+			lbl := it.label()
+			if lbl == "" {
+				continue
+			}
+			out = append(out, parsedPlanStep{
+				Step:   lbl,
+				Status: normalizeUIPlanStepStatus(it.Status),
+			})
+		}
+		return out
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var direct []parsedPlanStep
+		if err := json.Unmarshal([]byte(trimmed), &direct); err == nil {
+			if steps := normalizeSteps(direct); len(steps) > 0 {
+				return parsedPlan{Steps: steps}
+			}
+		}
+	}
 	if strings.HasPrefix(trimmed, "{") {
 		var body struct {
 			Explanation string           `json:"explanation"`
 			Steps       []parsedPlanStep `json:"steps"`
 			Plan        []parsedPlanStep `json:"plan"`
+			Entries     []struct {
+				Content string `json:"content"`
+				Title   string `json:"title"`
+				Step    string `json:"step"`
+				Status  string `json:"status"`
+			} `json:"entries"`
+			Todos []struct {
+				Content    string `json:"content"`
+				ActiveForm string `json:"activeForm"`
+				Status     string `json:"status"`
+			} `json:"todos"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &body); err == nil {
-			steps := body.Steps
-			if len(steps) == 0 {
-				steps = body.Plan
+			var rawSteps []parsedPlanStep
+			switch {
+			case len(body.Steps) > 0:
+				rawSteps = body.Steps
+			case len(body.Plan) > 0:
+				rawSteps = body.Plan
+			case len(body.Entries) > 0:
+				for _, e := range body.Entries {
+					rawSteps = append(rawSteps, parsedPlanStep{Step: e.Step, Title: e.Title, Text: e.Content, Status: e.Status})
+				}
+			case len(body.Todos) > 0:
+				for _, td := range body.Todos {
+					rawSteps = append(rawSteps, parsedPlanStep{Step: td.Content, Title: td.ActiveForm, Status: td.Status})
+				}
 			}
+			steps := normalizeSteps(rawSteps)
 			if len(steps) > 0 || strings.TrimSpace(body.Explanation) != "" {
 				return parsedPlan{
 					Explanation: strings.TrimSpace(body.Explanation),
@@ -58,223 +129,135 @@ func parsePlanEntry(raw string) parsedPlan {
 	return parsedPlan{Markdown: trimmed}
 }
 
-// planCard renders a unified live execution plan / checklist card for Codex
-// (`turn/plan/updated`, `item/plan/delta`), Claude Code (`TodoWrite`), and AGY (`plan`).
+// planCard renders a unified frosted-glass collapsible execution plan card in the timeline
+// for Codex (`turn/plan/updated`, `item/plan/delta`), Claude Code (`TodoWrite`), and AGY (`update_steps`, `plan`).
 func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry, isRunActive bool) {
 	plan := parsePlanEntry(e.Text)
 	if len(plan.Steps) == 0 && plan.Explanation == "" && plan.Markdown == "" {
 		return
 	}
 
-	doneCount, activeCount := 0, 0
+	doneCount, activeCount, failedCount, skippedCount := 0, 0, 0, 0
 	for _, st := range plan.Steps {
-		switch strings.ToLower(strings.TrimSpace(st.Status)) {
-		case "completed", "done":
+		switch normalizeUIPlanStepStatus(st.Status) {
+		case "completed":
 			doneCount++
-		case "inprogress", "in_progress", "running":
+		case "inProgress":
 			activeCount++
+		case "failed":
+			failedCount++
+		case "skipped":
+			skippedCount++
 		}
 	}
 	totalSteps := len(plan.Steps)
-	allDone := totalSteps > 0 && doneCount == totalSteps
+	allDone := totalSteps > 0 && failedCount == 0 && doneCount+skippedCount == totalSteps
 	isLive := isRunActive && e.Status != "completed" && e.Status != "failed" && e.Status != "interrupted" && !allDone
 
-	// Structured step plans render as a compact inline timeline track link
-	// ("≡ 执行计划 3/6 · 当前步骤  >") while the interactive vertical-rail checklist
-	// animates open from the floating Execution Track dock above the composer.
-	if totalSteps > 0 && plan.Markdown == "" {
-		activeStep := ""
-		for _, st := range plan.Steps {
-			norm := strings.ToLower(strings.TrimSpace(st.Status))
-			if norm == "inprogress" || norm == "in_progress" || norm == "running" {
-				activeStep = strings.TrimSpace(st.Step)
-				break
-			}
+	activeStep := ""
+	for _, st := range plan.Steps {
+		if normalizeUIPlanStepStatus(st.Status) == "inProgress" {
+			activeStep = strings.TrimSpace(st.Step)
+			break
 		}
-		if activeStep == "" {
-			if allDone {
-				activeStep = s.tr("All steps completed")
-			} else {
-				for _, st := range plan.Steps {
-					norm := strings.ToLower(strings.TrimSpace(st.Status))
-					if norm != "completed" && norm != "done" {
-						activeStep = strings.TrimSpace(st.Step)
-						break
-					}
+	}
+	if activeStep != "" && activeCount > 1 {
+		if s.isZH() {
+			activeStep = fmt.Sprintf("%s (+%d 并行)", activeStep, activeCount-1)
+		} else {
+			activeStep = fmt.Sprintf("%s (+%d parallel)", activeStep, activeCount-1)
+		}
+	}
+	if activeStep == "" {
+		if failedCount > 0 {
+			for _, st := range plan.Steps {
+				if normalizeUIPlanStepStatus(st.Status) == "failed" {
+					activeStep = strings.TrimSpace(st.Step)
+					break
+				}
+			}
+		} else if allDone {
+			activeStep = s.tr("All steps completed")
+		} else {
+			for _, st := range plan.Steps {
+				ns := normalizeUIPlanStepStatus(st.Status)
+				if ns != "completed" && ns != "skipped" {
+					activeStep = strings.TrimSpace(st.Step)
+					break
 				}
 			}
 		}
-		row := ui.ButtonBase(c.Key("plan-inline-"+e.ID)).Label(s.tr("Execution plan")).
-			FillWidth().MaxWidth(760).Height(30).Padding(0, 6, 0, 2).Gap(7).Radius(8).
-			AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-		if row.Hovered() {
-			row.Background(p.SurfaceHover.Alpha(0.5))
-		}
-		row.Children(func() {
-			icCol := p.IconMuted
-			if allDone {
-				icCol = p.Success
-			} else if isLive {
-				icCol = p.TextMuted
-			}
-			ui.Icon(c, lucide.ListChecks()).FontSize(13.5).TextColor(icCol).Shrink(0)
-			ui.Text(c, s.tr("Execution plan")).FontSize(12.5).FontWeight(500).TextColor(p.TextMuted).SingleLine().Shrink(0)
-			ui.Text(c, fmt.Sprintf("%d/%d", doneCount, totalSteps)).Font(defaultAppFont).FontFeatures("tnum").
-				FontSize(12).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
-			if activeStep != "" {
-				ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				ui.Text(c, activeStep).FontSize(12.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			} else {
-				ui.Spacer(c)
-			}
-			ui.Icon(c, lucide.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-		}).OnClick(func() {
-			v.planDismissedID = ""
-			v.planCapsuleOpen = !v.planCapsuleOpen
-		})
-		return
 	}
 
-	cardBg := p.SurfaceRaised
-	borderCol := p.Border
-	if p.Dark {
-		cardBg = p.Surface
-		borderCol = p.BorderSubtle
-	}
-	if isLive {
-		borderCol = p.Accent.Alpha(0.32)
+	tileCol := p.Accent
+	if failedCount > 0 {
+		tileCol = p.Danger
 	} else if allDone {
-		borderCol = p.Success.Alpha(0.28)
+		tileCol = p.Success
+	}
+	tileBg := tileCol.Alpha(0.11)
+	tileBorder := tileCol.Alpha(0.24)
+	if p.Dark {
+		tileBg = tileCol.Alpha(0.18)
+		tileBorder = tileCol.Alpha(0.30)
 	}
 
-	tileBg, tileBorder, tileFg := p.AccentSurface, p.Accent.Alpha(0.24), p.Accent
-	if allDone {
-		tileBg, tileBorder, tileFg = p.SuccessSurface, p.Success.Alpha(0.24), p.Success
-	}
-
-	// Start collapsed by default; remember explicit user toggle in v.expanded.
+	// Start collapsed by default in the timeline; remember explicit user expand/collapse in v.expanded.
 	expKey := "plan:" + e.ID
-
 	acc := ui.AccordionBase(c.Key("plan-acc-" + e.ID))
 	openPtr := syncDisclosureState(acc.Root, v.expanded, expKey)
 
-	card := acc.Root.FillWidth().MaxWidth(760).Radius(10).Background(cardBg).Border(1, borderCol).Clip()
-	if !p.Dark {
-		card.Shadow(0, 1, 3, 0, ui.RGBA(15, 23, 42, 0.04))
-	}
+	card := acc.Root.FillWidth().MaxWidth(760).Radius(12).
+		Material(settingsGlassCardMaterial(p)).
+		Border(1, settingsGlassCardBorder(p)).
+		Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Clip()
 	card.Children(func() {
 		sec := acc.Item(openPtr)
 		prog := sec.Progress()
 
-		tr := sec.Trigger.FillWidth().Padding(8, 12).Gap(9).AlignItems(ui.Center).
-			Cursor(ui.CursorPointer).Transition(p.Transition)
+		title := s.tr("Execution plan")
+		if totalSteps == 0 && plan.Markdown != "" {
+			title = s.tr("Implementation plan")
+		}
+		tr := sec.Trigger.Label(title).FillWidth().Height(38).Padding(0, 11).Gap(8).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 		if tr.Hovered() {
-			tr.Background(p.SurfaceHover.Alpha(0.55))
+			tr.Background(settingsGlassHoverBg(p))
 		}
 		tr.Children(func() {
-			ui.Box(c).Size(24, 24).Radius(6).Center().Shrink(0).
+			ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).
 				Background(tileBg).Border(1, tileBorder).Children(func() {
-				ui.Icon(c, lucide.ListChecks()).FontSize(13).TextColor(tileFg)
+				ui.Icon(c, lucide.ListChecks()).FontSize(12.5).TextColor(tileCol)
 			})
-
-			title := s.tr("Execution plan")
-			if totalSteps == 0 && plan.Markdown != "" {
-				title = s.tr("Implementation plan")
-			}
-			ui.Text(c, title).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine()
+			ui.Text(c, title).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Shrink(0)
 
 			if totalSteps > 0 {
-				badgeBg, badgeFg := p.AccentSurface, p.Accent
-				if allDone {
-					badgeBg, badgeFg = p.SuccessSurface, p.Success
-				}
-				ui.Row(c).Height(19).Padding(0, 6).Radius(999).AlignItems(ui.Center).Shrink(0).
-					Background(badgeBg).Children(func() {
-					ui.Text(c, fmt.Sprintf("%d/%d", doneCount, totalSteps)).Font(defaultAppFont).FontFeatures("tnum").
-						FontSize(10.5).FontWeight(600).TextColor(badgeFg).SingleLine()
-				})
-
-				// Smooth animated progress bar
-				ratio := float32(doneCount) / float32(totalSteps)
-				track := ui.Box(c.Key("plan-bar-" + e.ID)).Width(54).Height(4).Radius(999).
-					Background(p.SurfaceHover).Clip().Shrink(0)
-				fillW := track.AnimateTo("fill", 54*ratio, motion.Smooth(280*time.Millisecond))
-				fillCol := p.Accent
-				if allDone {
-					fillCol = p.Success
-				}
-				track.Children(func() {
-					if fillW > 0.5 {
-						ui.Box(c).Width(fillW).Height(4).Radius(999).Background(fillCol)
-					}
-				})
+				planProgressBadges(c, p, "", doneCount, totalSteps, failedCount, skippedCount, allDone, s.isZH())
 			} else if isLive {
-				ui.Row(c).Height(19).Padding(0, 6).Radius(999).AlignItems(ui.Center).Shrink(0).
-					Background(p.AccentSurface).Children(func() {
-					ui.Text(c, s.tr("Drafting…")).FontSize(10.5).FontWeight(540).TextColor(p.Accent).SingleLine()
+				ui.Row(c).Height(20).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
+					Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.22)).Children(func() {
+					ui.Text(c, s.tr("Drafting…")).FontSize(10.5).FontWeight(550).TextColor(p.Accent).SingleLine()
 				})
 			}
 
-			ui.Spacer(c)
-
-			if activeCount > 0 && isLive {
-				for _, st := range plan.Steps {
-					ls := strings.ToLower(strings.TrimSpace(st.Status))
-					if ls == "inprogress" || ls == "in_progress" || ls == "running" {
-						if !*openPtr {
-							ui.Text(c, truncateInline(st.Step, 42)).FontSize(11.5).TextColor(p.TextMuted).
-								SingleLine().Ellipsis("…").MaxWidth(260)
-						}
-						break
-					}
-				}
+			if !*openPtr && activeStep != "" {
+				ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				ui.Text(c, activeStep).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+			} else {
+				ui.Spacer(c)
 			}
 
-			ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+			planExpandTogglePill(c, p, *openPtr, prog, tr.Hovered(), s.tr)
 		})
 
 		panel := sec.Panel(func() {
-			ui.Column(c).FillWidth().Padding(8, 12, 11, 12).Gap(7).
-				BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+			ui.Box(c).FillWidth().Height(1).Margin(0, 12).Background(p.BorderSubtle.Alpha(0.55))
+			ui.Column(c).FillWidth().Padding(6, 12, 10, 12).Gap(6).Children(func() {
 				if plan.Explanation != "" {
-					ui.Text(c, plan.Explanation).FontSize(12).LineHeight(1.48).TextColor(p.TextMuted).Selectable()
+					ui.Text(c, plan.Explanation).FontSize(12).LineHeight(1.48).TextColor(p.TextMuted).Padding(2, 10, 2, 10).Selectable()
 				}
 				if totalSteps > 0 {
-					ui.Column(c).FillWidth().Gap(5).Children(func() {
-						for i, st := range plan.Steps {
-							stLower := strings.ToLower(strings.TrimSpace(st.Status))
-							ui.Row(c.Key(fmt.Sprintf("plan-step-%s-%d", e.ID, i))).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
-								ui.Box(c).Size(16, 18).Center().Shrink(0).Children(func() {
-									switch stLower {
-									case "completed", "done":
-										ui.Icon(c, lucide.CircleCheck()).FontSize(13).TextColor(p.Success)
-									case "inprogress", "in_progress", "running":
-										if isRunActive {
-											spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13).TextColor(p.Accent)
-											spin.Rotate(spin.Loop("plan-spin", 1100*time.Millisecond, ui.Linear) * 360)
-										} else {
-											ui.Icon(c, lucide.CircleDot()).FontSize(13).TextColor(p.Accent)
-										}
-									default:
-										ui.Icon(c, lucide.Circle()).FontSize(12.5).TextColor(p.TextSubtle)
-									}
-								})
-								switch stLower {
-								case "completed", "done":
-									ui.Text(c, st.Step).FontSize(12.5).LineHeight(1.45).TextColor(p.TextMuted).MinWidth(0).Grow(1)
-								case "inprogress", "in_progress", "running":
-									if isRunActive {
-										liveText(c, fmt.Sprintf("plan-step-txt-%s-%d", e.ID, i), st.Step, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
-											FontSize(12.5).FontWeight(560).LineHeight(1.45).TextColor(p.Text).MinWidth(0).Grow(1)
-									} else {
-										ui.Text(c, st.Step).FontSize(12.5).FontWeight(560).LineHeight(1.45).TextColor(p.Text).MinWidth(0).Grow(1)
-									}
-								default:
-									ui.Text(c, st.Step).FontSize(12.5).LineHeight(1.45).TextColor(p.TextMuted).MinWidth(0).Grow(1)
-								}
-							})
-						}
-					})
+					renderPlanStepRail(c, p, "plan-step-"+e.ID, plan.Steps, s.tr)
 				} else if plan.Markdown != "" {
 					s.chatMarkdown(c, t, e.ID+"/plan-md", plan.Markdown, lmarkdown.MarkdownProps{
 						Variant:     lmarkdown.Chat,
@@ -287,9 +270,7 @@ func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *session
 				}
 			})
 		})
-		if panel != (ui.Element{}) {
-			panel.Opacity(prog)
-		}
+		panel.Transition(motion.Collapse())
 	})
 }
 
@@ -450,7 +431,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 	msgText := runtimeEventMessage(obj, trailing)
 
 	switch titleKey {
-	case "compact", "checkpoint", "review_mode":
+	case "compact", "checkpoint", "review_mode", "mode":
 		var ic *ui.SVG
 		var text string
 		switch titleKey {
@@ -485,6 +466,15 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			}
 			if rev := jsonStringField(obj, "review"); rev != "" {
 				text += " · " + truncateInline(rev, 42)
+			}
+		case "mode":
+			ic = lucide.SlidersHorizontal()
+			mode := strings.TrimSpace(jsonStringField(obj, "mode"))
+			text = s.tr("Mode switched")
+			if mode != "" {
+				text += " · " + mode
+			} else if msgText != "" {
+				text += " · " + truncateInline(msgText, 42)
 			}
 		}
 		s.centeredEventDivider(c, p, "ev-div-"+e.ID, func() {

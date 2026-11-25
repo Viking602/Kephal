@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func (s *Store) Task(id string) (domain.Task, error) {

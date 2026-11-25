@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 type InstallState string

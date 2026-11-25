@@ -1,0 +1,567 @@
+package domain
+
+import (
+	"maps"
+	"slices"
+	"strings"
+)
+
+// ExtensionOrigin identifies where a skill, MCP server, plugin, or hook originates.
+type ExtensionOrigin string
+
+const (
+	OriginSystem        ExtensionOrigin = "system"
+	OriginSharedAgents  ExtensionOrigin = "shared-agents"
+	OriginProjectAgents ExtensionOrigin = "project-agents"
+	OriginVortex        ExtensionOrigin = "vortex"
+	OriginHostClaude    ExtensionOrigin = "host-claude"
+	OriginHostCodex     ExtensionOrigin = "host-codex"
+	OriginHostAGY       ExtensionOrigin = "host-agy"
+)
+
+// HostOriginForRuntime returns the canonical private-host origin tag for runtime rt
+// (e.g. "claude" -> "host-claude"), scaling automatically to newly registered runtimes.
+func HostOriginForRuntime(rt string) ExtensionOrigin {
+	id := strings.ToLower(strings.TrimSpace(rt))
+	if id == "" {
+		return OriginVortex
+	}
+	return ExtensionOrigin("host-" + id)
+}
+
+// RuntimeIDFromHostOrigin extracts the runtime ID from a "host-<rt>" origin tag.
+func RuntimeIDFromHostOrigin(o ExtensionOrigin) string {
+	s := strings.ToLower(strings.TrimSpace(string(o)))
+	if strings.HasPrefix(s, "host-") {
+		return strings.TrimPrefix(s, "host-")
+	}
+	return ""
+}
+
+// ExtensionOverride records user-controlled enable/disable state and optional
+// runtime targeting for auto-discovered shared/project .agents items without
+// modifying source files on disk.
+type ExtensionOverride struct {
+	Disabled bool     `json:"disabled,omitempty"`
+	Runtimes []string `json:"runtimes,omitempty"` // Empty means all registered runtimes.
+}
+
+// NormalizeRuntimeFilter canonicalizes a runtime allowlist.
+// An empty slice means "all registered runtimes".
+func NormalizeRuntimeFilter(runtimes []string) []string {
+	if len(runtimes) == 0 {
+		return nil
+	}
+	known := RegisteredRuntimeIDs()
+	seen := make(map[string]bool, len(runtimes))
+	for _, raw := range runtimes {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if id != "" && IsKnownRuntime(id) {
+			seen[id] = true
+		}
+	}
+	if len(seen) == 0 || len(seen) >= len(known) {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, id := range known {
+		if seen[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// RuntimeFilterAllows reports whether a runtime allowlist (empty = all) includes rt.
+func RuntimeFilterAllows(runtimes []string, rt string) bool {
+	target := strings.ToLower(strings.TrimSpace(rt))
+	if target == "" {
+		return false
+	}
+	if len(runtimes) == 0 {
+		return true
+	}
+	for _, id := range runtimes {
+		if strings.EqualFold(strings.TrimSpace(id), target) {
+			return true
+		}
+	}
+	return false
+}
+
+// ManagedSkill represents a skill explicitly created in or imported into Vortex.
+type ManagedSkill struct {
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Path        string          `json:"path"` // Directory containing SKILL.md.
+	Origin      ExtensionOrigin `json:"origin,omitempty"`
+	Enabled     bool            `json:"enabled"`
+	Runtimes    []string        `json:"runtimes,omitempty"`
+}
+
+// MCPTransport identifies the MCP server transport protocol.
+type MCPTransport string
+
+const (
+	MCPTransportStdio MCPTransport = "stdio"
+	MCPTransportHTTP  MCPTransport = "http"
+)
+
+// NormalizeMCPTransport canonicalizes a transport name.
+func NormalizeMCPTransport(t MCPTransport) MCPTransport {
+	switch strings.ToLower(strings.TrimSpace(string(t))) {
+	case "http", "https", "streamable_http", "streamable-http", "sse":
+		return MCPTransportHTTP
+	default:
+		return MCPTransportStdio
+	}
+}
+
+// MCPServerConfig describes a cross-agent MCP server definition.
+type MCPServerConfig struct {
+	ID                string            `json:"id"`
+	Name              string            `json:"name,omitempty"`
+	Description       string            `json:"description,omitempty"`
+	Transport         MCPTransport      `json:"transport"`
+	Command           string            `json:"command,omitempty"`
+	Args              []string          `json:"args,omitempty"`
+	Cwd               string            `json:"cwd,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	URL               string            `json:"url,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	BearerTokenEnv    string            `json:"bearer_token_env,omitempty"`
+	StartupTimeoutSec int               `json:"startup_timeout_sec,omitempty"`
+	ToolTimeoutSec    int               `json:"tool_timeout_sec,omitempty"`
+	Origin            ExtensionOrigin   `json:"origin,omitempty"`
+	SourcePath        string            `json:"source_path,omitempty"`
+	Enabled           bool              `json:"enabled"`
+	Runtimes          []string          `json:"runtimes,omitempty"`
+}
+
+// Clone returns a deep copy of MCPServerConfig.
+func (c MCPServerConfig) Clone() MCPServerConfig {
+	out := c
+	out.Transport = NormalizeMCPTransport(c.Transport)
+	out.Args = slices.Clone(c.Args)
+	out.Env = maps.Clone(c.Env)
+	out.Headers = maps.Clone(c.Headers)
+	out.Runtimes = NormalizeRuntimeFilter(c.Runtimes)
+	return out
+}
+
+// HookEvent identifies a normalized agent lifecycle hook event.
+type HookEvent string
+
+const (
+	HookSessionStart      HookEvent = "SessionStart"
+	HookUserPromptSubmit  HookEvent = "UserPromptSubmit"
+	HookPreToolUse        HookEvent = "PreToolUse"
+	HookPostToolUse       HookEvent = "PostToolUse"
+	HookStop              HookEvent = "Stop"
+	HookPreCompact        HookEvent = "PreCompact"
+	HookPostCompact       HookEvent = "PostCompact"
+	HookPermissionRequest HookEvent = "PermissionRequest"
+	HookSessionEnd        HookEvent = "SessionEnd"
+)
+
+// SupportedHookEvents returns all canonical hook lifecycle events in UI display order.
+func SupportedHookEvents() []HookEvent {
+	return []HookEvent{
+		HookSessionStart,
+		HookUserPromptSubmit,
+		HookPreToolUse,
+		HookPostToolUse,
+		HookStop,
+		HookPreCompact,
+		HookPostCompact,
+		HookPermissionRequest,
+		HookSessionEnd,
+	}
+}
+
+// NormalizeHookEvent canonicalizes event names across Claude Code, Codex, and AGY.
+func NormalizeHookEvent(raw HookEvent) HookEvent {
+	switch strings.ToLower(strings.TrimSpace(string(raw))) {
+	case "sessionstart", "session_start":
+		return HookSessionStart
+	case "userpromptsubmit", "user_prompt_submit", "preinvocation", "pre_invocation", "preprompt":
+		return HookUserPromptSubmit
+	case "pretooluse", "pre_tool_use":
+		return HookPreToolUse
+	case "posttooluse", "post_tool_use":
+		return HookPostToolUse
+	case "stop", "postresponse", "post_response", "postinvocation", "post_invocation":
+		return HookStop
+	case "precompact", "pre_compact":
+		return HookPreCompact
+	case "postcompact", "post_compact":
+		return HookPostCompact
+	case "permissionrequest", "permission_request":
+		return HookPermissionRequest
+	case "sessionend", "session_end":
+		return HookSessionEnd
+	default:
+		return ""
+	}
+}
+
+// HookEventSupportsRuntime reports whether runtime rt natively (or via Vortex shim) supports event.
+func HookEventSupportsRuntime(ev HookEvent, rt string) bool {
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	if rt == "" || !IsKnownRuntime(rt) {
+		return false
+	}
+	switch NormalizeHookEvent(ev) {
+	case HookSessionStart, HookUserPromptSubmit, HookPreToolUse, HookPostToolUse, HookStop:
+		return true
+	case HookPreCompact, HookPostCompact, HookPermissionRequest, HookSessionEnd:
+		return rt == "claude" || rt == "codex"
+	default:
+		return false
+	}
+}
+
+// HookMode controls whether a hook runs via Vortex's cross-agent shim or raw native command.
+type HookMode string
+
+const (
+	HookModeUnified HookMode = "unified" // Wrapped with `vortex hook-shim` for normalized env/exit-code behavior across all CLIs.
+	HookModeNative  HookMode = "native"  // Direct raw shell command passed straight to the CLI hook runner.
+)
+
+// NormalizeHookMode canonicalizes hook execution mode (defaults to unified).
+func NormalizeHookMode(m HookMode) HookMode {
+	if strings.EqualFold(strings.TrimSpace(string(m)), string(HookModeNative)) {
+		return HookModeNative
+	}
+	return HookModeUnified
+}
+
+// HookConfig describes one managed or imported lifecycle hook rule.
+type HookConfig struct {
+	ID          string          `json:"id"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Event       HookEvent       `json:"event"`
+	Matcher     string          `json:"matcher,omitempty"` // Optional tool/source regex matcher (e.g. Bash|run_command or *)
+	Command     string          `json:"command"`           // Shell command executed when event fires
+	Cwd         string          `json:"cwd,omitempty"`     // Optional working directory (e.g. plugin root)
+	TimeoutSec  int             `json:"timeout_sec,omitempty"`
+	Mode        HookMode        `json:"mode,omitempty"` // "unified" (default) or "native"
+	Origin      ExtensionOrigin `json:"origin,omitempty"`
+	SourcePath  string          `json:"source_path,omitempty"`
+	Enabled     bool            `json:"enabled"`
+	Runtimes    []string        `json:"runtimes,omitempty"`
+}
+
+// Clone returns a normalized deep copy of HookConfig.
+func (h HookConfig) Clone() HookConfig {
+	out := h
+	out.Event = NormalizeHookEvent(h.Event)
+	out.Mode = NormalizeHookMode(h.Mode)
+	out.Runtimes = NormalizeRuntimeFilter(h.Runtimes)
+	return out
+}
+
+// PluginFormat identifies the manifest format of a plugin bundle.
+type PluginFormat string
+
+const (
+	PluginFormatClaude  PluginFormat = "claude"
+	PluginFormatCodex   PluginFormat = "codex"
+	PluginFormatAGY     PluginFormat = "agy"
+	PluginFormatGeneric PluginFormat = "generic"
+)
+
+// ManagedPlugin represents a plugin bundle explicitly imported or registered in Vortex.
+type ManagedPlugin struct {
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Version     string          `json:"version,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Path        string          `json:"path"` // Plugin root directory
+	Format      PluginFormat    `json:"format,omitempty"`
+	Origin      ExtensionOrigin `json:"origin,omitempty"`
+	Enabled     bool            `json:"enabled"`
+	Runtimes    []string        `json:"runtimes,omitempty"`
+}
+
+// ProjectExtensionOverride stores per-project enable/disable overrides keyed by item key.
+// Map entry presence overrides global enabled state (true = force enable, false = force disable);
+// absence inherits the global enabled state.
+type ProjectExtensionOverride struct {
+	Skills  map[string]bool `json:"skills,omitempty"`
+	MCPs    map[string]bool `json:"mcps,omitempty"`
+	Plugins map[string]bool `json:"plugins,omitempty"`
+	Hooks   map[string]bool `json:"hooks,omitempty"`
+}
+
+// IsEmpty reports whether no per-project overrides are defined.
+func (p ProjectExtensionOverride) IsEmpty() bool {
+	return len(p.Skills) == 0 && len(p.MCPs) == 0 && len(p.Plugins) == 0 && len(p.Hooks) == 0
+}
+
+// OverrideCount returns the total number of explicit per-project overrides.
+func (p ProjectExtensionOverride) OverrideCount() int {
+	return len(p.Skills) + len(p.MCPs) + len(p.Plugins) + len(p.Hooks)
+}
+
+// Clone returns a deep copy of ProjectExtensionOverride.
+func (p ProjectExtensionOverride) Clone() ProjectExtensionOverride {
+	return ProjectExtensionOverride{
+		Skills:  maps.Clone(p.Skills),
+		MCPs:    maps.Clone(p.MCPs),
+		Plugins: maps.Clone(p.Plugins),
+		Hooks:   maps.Clone(p.Hooks),
+	}
+}
+
+// ExtensionSettings persists Vortex's clean-startup policy, .agents overrides,
+// managed Skills / MCP / Plugins / Hooks, and per-project overrides in extensions.json.
+type ExtensionSettings struct {
+	Version               int                                 `json:"version,omitempty"`
+	CleanStartup          *bool                               `json:"clean_startup,omitempty"`
+	SharedSkillOverrides  map[string]ExtensionOverride        `json:"shared_skill_overrides,omitempty"`
+	ManagedSkills         []ManagedSkill                      `json:"managed_skills,omitempty"`
+	SharedMCPOverrides    map[string]ExtensionOverride        `json:"shared_mcp_overrides,omitempty"`
+	MCPServers            []MCPServerConfig                   `json:"mcp_servers,omitempty"`
+	SharedPluginOverrides map[string]ExtensionOverride        `json:"shared_plugin_overrides,omitempty"`
+	ManagedPlugins        []ManagedPlugin                     `json:"managed_plugins,omitempty"`
+	SharedHookOverrides   map[string]ExtensionOverride        `json:"shared_hook_overrides,omitempty"`
+	Hooks                 []HookConfig                        `json:"hooks,omitempty"`
+	ProjectOverrides      map[string]ProjectExtensionOverride `json:"project_overrides,omitempty"`
+}
+
+// DefaultExtensionSettings returns clean-startup defaults (strict host isolation ON,
+// universal .agents auto-read ON, built-in agent system items preserved).
+func DefaultExtensionSettings() ExtensionSettings {
+	on := true
+	return ExtensionSettings{
+		Version:               2,
+		CleanStartup:          &on,
+		SharedSkillOverrides:  map[string]ExtensionOverride{},
+		SharedMCPOverrides:    map[string]ExtensionOverride{},
+		SharedPluginOverrides: map[string]ExtensionOverride{},
+		SharedHookOverrides:   map[string]ExtensionOverride{},
+		ProjectOverrides:      map[string]ProjectExtensionOverride{},
+	}
+}
+
+// IsCleanStartupEnabled reports whether clean startup isolation is active (defaults to true).
+func (s ExtensionSettings) IsCleanStartupEnabled() bool {
+	if s.CleanStartup == nil {
+		return true
+	}
+	return *s.CleanStartup
+}
+
+func cloneOverrideMap(in map[string]ExtensionOverride) map[string]ExtensionOverride {
+	out := make(map[string]ExtensionOverride, len(in))
+	for k, v := range in {
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		v.Runtimes = NormalizeRuntimeFilter(v.Runtimes)
+		if v.Disabled || len(v.Runtimes) > 0 {
+			out[key] = v
+		}
+	}
+	return out
+}
+
+// Clone returns a normalized deep copy of ExtensionSettings.
+func (s ExtensionSettings) Clone() ExtensionSettings {
+	cleanOn := s.IsCleanStartupEnabled()
+	out := ExtensionSettings{
+		Version:               max(2, s.Version),
+		CleanStartup:          &cleanOn,
+		SharedSkillOverrides:  cloneOverrideMap(s.SharedSkillOverrides),
+		SharedMCPOverrides:    cloneOverrideMap(s.SharedMCPOverrides),
+		SharedPluginOverrides: cloneOverrideMap(s.SharedPluginOverrides),
+		SharedHookOverrides:   cloneOverrideMap(s.SharedHookOverrides),
+		ProjectOverrides:      make(map[string]ProjectExtensionOverride, len(s.ProjectOverrides)),
+	}
+	if len(s.ManagedSkills) > 0 {
+		out.ManagedSkills = make([]ManagedSkill, 0, len(s.ManagedSkills))
+		for _, sk := range s.ManagedSkills {
+			c := sk
+			c.Runtimes = NormalizeRuntimeFilter(sk.Runtimes)
+			out.ManagedSkills = append(out.ManagedSkills, c)
+		}
+	}
+	if len(s.MCPServers) > 0 {
+		out.MCPServers = make([]MCPServerConfig, 0, len(s.MCPServers))
+		for _, srv := range s.MCPServers {
+			out.MCPServers = append(out.MCPServers, srv.Clone())
+		}
+	}
+	if len(s.ManagedPlugins) > 0 {
+		out.ManagedPlugins = make([]ManagedPlugin, 0, len(s.ManagedPlugins))
+		for _, pl := range s.ManagedPlugins {
+			c := pl
+			c.Runtimes = NormalizeRuntimeFilter(pl.Runtimes)
+			out.ManagedPlugins = append(out.ManagedPlugins, c)
+		}
+	}
+	if len(s.Hooks) > 0 {
+		out.Hooks = make([]HookConfig, 0, len(s.Hooks))
+		for _, hk := range s.Hooks {
+			out.Hooks = append(out.Hooks, hk.Clone())
+		}
+	}
+	for pk, pov := range s.ProjectOverrides {
+		key := strings.TrimSpace(pk)
+		if key == "" || pov.IsEmpty() {
+			continue
+		}
+		out.ProjectOverrides[key] = pov.Clone()
+	}
+	return out
+}
+
+// SkillItem is one visible skill entry surfaced in Vortex's Extensions UI.
+type SkillItem struct {
+	Key         string          `json:"key"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Path        string          `json:"path"` // Directory containing SKILL.md
+	SkillFile   string          `json:"skill_file,omitempty"`
+	Origin      ExtensionOrigin `json:"origin"`
+	PluginID    string          `json:"plugin_id,omitempty"` // Non-empty when unpacked from an enabled plugin
+	Enabled     bool            `json:"enabled"`
+	ReadOnly    bool            `json:"read_only,omitempty"`
+	Runtimes    []string        `json:"runtimes,omitempty"`
+	Editable    bool            `json:"editable,omitempty"`
+}
+
+// MCPItem is one visible MCP server entry surfaced in Vortex's Extensions UI.
+type MCPItem struct {
+	Key      string          `json:"key"`
+	Config   MCPServerConfig `json:"config"`
+	PluginID string          `json:"plugin_id,omitempty"`
+	ReadOnly bool            `json:"read_only,omitempty"`
+}
+
+// PluginItem is one visible plugin bundle surfaced in Vortex's Extensions UI,
+// including unpacked counts of its Skills, MCPs, Hooks, and any Claude-native extras.
+type PluginItem struct {
+	Key               string          `json:"key"`
+	ID                string          `json:"id"`
+	Name              string          `json:"name"`
+	Version           string          `json:"version,omitempty"`
+	Description       string          `json:"description,omitempty"`
+	Path              string          `json:"path"`
+	Format            PluginFormat    `json:"format"`
+	Origin            ExtensionOrigin `json:"origin"`
+	Enabled           bool            `json:"enabled"`
+	Runtimes          []string        `json:"runtimes,omitempty"`
+	SkillNames        []string        `json:"skill_names,omitempty"`
+	MCPIDs            []string        `json:"mcp_ids,omitempty"`
+	HookEvents        []HookEvent     `json:"hook_events,omitempty"`
+	ClaudeNativeExtra []string        `json:"claude_native_extra,omitempty"` // e.g. ["commands", "agents", "lsp"]
+}
+
+// HookItem is one visible lifecycle hook entry surfaced in Vortex's Extensions UI.
+type HookItem struct {
+	Key      string     `json:"key"`
+	Config   HookConfig `json:"config"`
+	PluginID string     `json:"plugin_id,omitempty"`
+	ReadOnly bool       `json:"read_only,omitempty"`
+}
+
+// HostSkillCandidate describes a skill found in a private host CLI folder.
+type HostSkillCandidate struct {
+	Key         string          `json:"key"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Path        string          `json:"path"`
+	Origin      ExtensionOrigin `json:"origin"`
+	Imported    bool            `json:"imported,omitempty"`
+}
+
+// HostMCPCandidate describes an MCP server found in a private host CLI config.
+type HostMCPCandidate struct {
+	Key      string          `json:"key"`
+	Config   MCPServerConfig `json:"config"`
+	Imported bool            `json:"imported,omitempty"`
+}
+
+// HostPluginCandidate describes a plugin bundle found in a private host CLI folder.
+type HostPluginCandidate struct {
+	Key               string          `json:"key"`
+	ID                string          `json:"id"`
+	Name              string          `json:"name"`
+	Version           string          `json:"version,omitempty"`
+	Description       string          `json:"description,omitempty"`
+	Path              string          `json:"path"`
+	Format            PluginFormat    `json:"format"`
+	Origin            ExtensionOrigin `json:"origin"`
+	SkillCount        int             `json:"skill_count"`
+	MCPCount          int             `json:"mcp_count"`
+	HookCount         int             `json:"hook_count"`
+	ClaudeNativeExtra []string        `json:"claude_native_extra,omitempty"`
+	Imported          bool            `json:"imported,omitempty"`
+}
+
+// HostHookCandidate describes a lifecycle hook found in a private host CLI config.
+type HostHookCandidate struct {
+	Key      string     `json:"key"`
+	Config   HookConfig `json:"config"`
+	Imported bool       `json:"imported,omitempty"`
+}
+
+// MCPProbeResult captures live MCP server connectivity and exposed tool metadata.
+type MCPProbeResult struct {
+	OK            bool     `json:"ok"`
+	ServerName    string   `json:"server_name,omitempty"`
+	ServerVersion string   `json:"server_version,omitempty"`
+	ToolCount     int      `json:"tool_count"`
+	Tools         []string `json:"tools,omitempty"`
+	LatencyMs     int64    `json:"latency_ms"`
+	Error         string   `json:"error,omitempty"`
+}
+
+// HookTestResult captures dry-run execution output when testing a hook in Settings.
+type HookTestResult struct {
+	OK        bool   `json:"ok"`
+	Blocked   bool   `json:"blocked,omitempty"`
+	ExitCode  int    `json:"exit_code"`
+	Stdout    string `json:"stdout,omitempty"`
+	Stderr    string `json:"stderr,omitempty"`
+	LatencyMs int64  `json:"latency_ms"`
+	Error     string `json:"error,omitempty"`
+}
+
+// RuntimeIsolationSummary summarizes what a single agent runtime actually receives
+// under the current materialized clean-startup profile.
+type RuntimeIsolationSummary struct {
+	Runtime            string   `json:"runtime"`
+	CleanStartup       bool     `json:"clean_startup"`
+	ProfileHash        string   `json:"profile_hash,omitempty"`
+	EnabledSkillCount  int      `json:"enabled_skill_count"`
+	DisabledSkillCount int      `json:"disabled_skill_count"`
+	EnabledMCPCount    int      `json:"enabled_mcp_count"`
+	EnabledPluginCount int      `json:"enabled_plugin_count"`
+	EnabledHookCount   int      `json:"enabled_hook_count"`
+	SystemItemCount    int      `json:"system_item_count"`
+	IsolatedSources    []string `json:"isolated_sources,omitempty"`
+}
+
+// ExtensionsState is the complete snapshot returned by extensions IPC endpoints.
+type ExtensionsState struct {
+	Settings        ExtensionSettings                  `json:"settings"`
+	Skills          []SkillItem                        `json:"skills"`
+	MCPs            []MCPItem                          `json:"mcps"`
+	Plugins         []PluginItem                       `json:"plugins"`
+	Hooks           []HookItem                         `json:"hooks"`
+	SystemSkills    map[string][]AgentCommand          `json:"system_skills,omitempty"`
+	HostSkills      []HostSkillCandidate               `json:"host_skills,omitempty"`
+	HostMCPs        []HostMCPCandidate                 `json:"host_mcps,omitempty"`
+	HostPlugins     []HostPluginCandidate              `json:"host_plugins,omitempty"`
+	HostHooks       []HostHookCandidate                `json:"host_hooks,omitempty"`
+	Summaries       map[string]RuntimeIsolationSummary `json:"summaries,omitempty"`
+	SharedAgentsDir string                             `json:"shared_agents_dir,omitempty"`
+	DataDir         string                             `json:"data_dir,omitempty"`
+}

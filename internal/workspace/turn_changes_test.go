@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func initTurnTestRepo(t *testing.T) (string, string) {

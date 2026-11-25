@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/workspace"
+	"vortex/internal/workspace"
 	"github.com/egoist/mygo/ui"
 )
 

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -368,10 +368,10 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 		AlignItems(ui.Center).Shrink(0).
 		Material(translucentGlassMaterial(p, chrome.TopbarBg, topLightA, topDarkA)).
 		BorderWidth(0, 0, 1, 0).BorderColor(chrome.TopbarBorder).DragWindow().Children(func() {
-		// ── Left: Brand Crest + Akivili + | + Project/Branch Chip + Nav ──
-		ui.Row(c).Gap(9).AlignItems(ui.Center).Shrink(0).Children(func() {
-			nebulaBrandSquircle(c, p, 24, 7.5)
-			ui.Text(c, "Akivili").Font(defaultAppFont).FontSize(13.5).FontWeight(700).LetterSpacing(-0.15).
+		// ── Left: Brand Mark (Vortex v6 Strategy B) + Vortex + | + Project/Branch Chip + Nav ──
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+			vortexBrandMark(c, p, 17)
+			ui.Text(c, "Vortex").Font(defaultAppFont).FontSize(14).FontWeight(700).LetterSpacing(-0.2).
 				TextColor(p.Text).SingleLine().Shrink(0)
 
 			var proj domain.Project
@@ -742,7 +742,9 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 
 		// ── Scrollable Session List ──
 		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(0, 8, 10, 8).Gap(3).Children(func() {
+			listCol := ui.Column(c.Key("atelier-sb-list")).FillWidth().Padding(0, 8, 10, 8).Gap(3)
+			s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, chrome, activeThreads, reduceMotion)
+			listCol.Children(func() {
 				if len(s.snapshot.Projects) == 0 {
 					ui.Column(c).Margin(6, 4).Padding(18, 12).Gap(10).Radius(12).AlignItems(ui.Center).
 						Background(p.SurfaceRaised.Alpha(0.88)).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
@@ -870,42 +872,63 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 		drawAtelierIslandBg(pt, r, p, 14)
 	})
 
+	var stageDelta float32
+	if reduceMotion || p.Transition.Duration < 0 || s.themeWave.active {
+		island.Jump("session-switch", float32(s.sessionSwitchGen))
+	} else {
+		stageAnim := island.AnimateTo("session-switch", float32(s.sessionSwitchGen), ui.Animation{
+			Duration: 210 * time.Millisecond,
+			Ease:     motion.SoftEase,
+		})
+		stageDelta = clampF32(float32(s.sessionSwitchGen)-stageAnim, -1, 1)
+	}
+	absStageDelta := absF32(stageDelta)
+	stageSlideY := stageDelta * 7
+	if s.sessionSwitchDir != 0 {
+		stageSlideY = stageDelta * 10 * s.sessionSwitchDir
+	}
+
 	island.Children(func() {
 		// ── Main Stage Content (New Session OR Conversation + Collapsible Bottom Terminal) ──
-		if s.composingNew {
-			s.newSessionCanvas(c, p)
-			return
-		}
-
-		chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-		chkOpen := s.prefs.ShowChecks && found
-		chkProg := panelRevealProgress(chkWrap, "atelier-checks-open", chkOpen, reduceMotion, resetPanels)
-		chkWrap.Children(func() {
-			if chkOpen && chkProg >= 0.995 {
-				ui.SplitVerticalPercent(c.Key("atelier-terminal-split"), &s.prefs.TerminalSplit,
-					func() { s.conversation(c, p, t, found) },
-					func() { s.bottom(c, p, t, false) },
-				).Grow(1).MinHeight(0).Fill()
-			} else if chkProg > 0.005 && found {
-				availH := max(winH-110, 320)
-				chkTargetH := clampF32(availH*(1-s.prefs.TerminalSplit/100), 170, max(210, availH*0.58))
-				ui.Column(c.Key("atelier-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
-					s.conversation(c, p, t, found)
-				})
-				ui.Box(c.Key("atelier-term-anim")).FillWidth().Height(chkTargetH * chkProg).Clip().Shrink(0).Children(func() {
-					ui.Box(c).FillWidth().Height(chkTargetH).
-						Opacity(clampF32(chkProg*1.15, 0, 1)).
-						Translate(0, (1-chkProg)*18).Children(func() {
-						s.bottom(c, p, t, false)
-					})
-				})
-			} else {
-				s.conversation(c, p, t, found)
+		// Conversation content and the new-session hero run their own content-level reveal
+		// animation once history is ready, keeping the floating composer dock steady.
+		stageBody := ui.Column(c.Key("atelier-stage-motion")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+		stageBody.Children(func() {
+			if s.composingNew {
+				s.newSessionCanvas(c, p)
+				return
 			}
+
+			chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+			chkOpen := s.prefs.ShowChecks && found
+			chkProg := panelRevealProgress(chkWrap, "atelier-checks-open", chkOpen, reduceMotion, resetPanels)
+			chkWrap.Children(func() {
+				if chkOpen && chkProg >= 0.995 {
+					ui.SplitVerticalPercent(c.Key("atelier-terminal-split"), &s.prefs.TerminalSplit,
+						func() { s.conversation(c, p, t, found) },
+						func() { s.bottom(c, p, t, false) },
+					).Grow(1).MinHeight(0).Fill()
+				} else if chkProg > 0.005 && found {
+					availH := max(winH-110, 320)
+					chkTargetH := clampF32(availH*(1-s.prefs.TerminalSplit/100), 170, max(210, availH*0.58))
+					ui.Column(c.Key("atelier-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
+						s.conversation(c, p, t, found)
+					})
+					ui.Box(c.Key("atelier-term-anim")).FillWidth().Height(chkTargetH * chkProg).Clip().Shrink(0).Children(func() {
+						ui.Box(c).FillWidth().Height(chkTargetH).
+							Opacity(clampF32(chkProg*1.15, 0, 1)).
+							Translate(0, (1-chkProg)*18).Children(func() {
+							s.bottom(c, p, t, false)
+						})
+					})
+				} else {
+					s.conversation(c, p, t, found)
+				}
+			})
 		})
 
 		// ── Slim Floating Frosted Session Sub-Header (40px, conversation scrolls softly underneath) ──
-		if found {
+		if found && !s.composingNew {
 			changeFiles, added, removed := s.atelierChangeStats(t, found)
 			activeRun, running := s.active(t.ID)
 			sessView := s.session(t.ID)
@@ -930,19 +953,25 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 				AlignItems(ui.Center).
 				Material(shellGlassMaterial(p, hdrBase, 0.54, 0.56, 12, s.themeWave.active)).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				dotCol := p.AccentFill
-				if state := s.threadState(t.ID); state == domain.Failed {
-					dotCol = p.Danger
+				titleGrp := ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1)
+				if absStageDelta > 0.005 {
+					titleGrp.Translate(0, stageSlideY*0.4).Opacity(clampF32(1.0-absStageDelta*0.55, 0.45, 1.0))
 				}
-				ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shadow(0, 0, 0, 2, dotCol.Alpha(0.18)).Shrink(0)
-				ui.Text(c, t.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-				if t.TaskID != "" {
-					display.Tag(c, s.tr("Worker"), display.TagProps{
-						Color: display.TagInfo,
-						Size:  ltheme.Small,
-						Round: true,
-					})
-				}
+				titleGrp.Children(func() {
+					dotCol := p.AccentFill
+					if state := s.threadState(t.ID); state == domain.Failed {
+						dotCol = p.Danger
+					}
+					ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shadow(0, 0, 0, 2, dotCol.Alpha(0.18)).Shrink(0)
+					ui.Text(c, t.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+					if t.TaskID != "" {
+						display.Tag(c, s.tr("Worker"), display.TagProps{
+							Color: display.TagInfo,
+							Size:  ltheme.Small,
+							Round: true,
+						})
+					}
+				})
 				ui.Spacer(c)
 				if state := s.threadState(t.ID); state == domain.NeedsReconcile {
 					statusPill(c, s.state(state), p.Warning, p.WarningSurface, false)

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 const usageTrendDays = 14

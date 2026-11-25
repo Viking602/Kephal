@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
 	"github.com/egoist/mygo/ui"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 func seedHUDProbes(now time.Time) map[string]agent.Info {
@@ -76,7 +76,7 @@ func seedHUDProbes(now time.Time) map[string]agent.Info {
 func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	now := time.Now().UTC()
 	s := demoDesktop()
-	s.prefs.Theme = "astral"
+	s.prefs.Theme = "spring-missive"
 	s.prefs.Appearance = "light"
 	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
@@ -128,7 +128,7 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	tt.Advance(420 * time.Millisecond)
 
 	// 1. Verify Topbar brand fuel capsule + Sidebar running rail + Floating Execution Track + Telemetry footer
-	for _, want := range []string{"62%", "72%", "2%", "运行中", "轨道进度 3/6", "运行零空闲 GPU 帧与交互回归测试", "第 2 轮", "tok"} {
+	for _, want := range []string{"48%", "72%", "2%", "运行中", "轨道进度 3/6", "运行零空闲 GPU 帧与交互回归测试", "第 2 轮", "tok"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing expected Akivili HUD element %q, texts=%v", want, tt.Texts())
 		}
@@ -208,7 +208,7 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
 	now := time.Now().UTC()
 	s := demoDesktop()
-	s.prefs.Theme = "astral"
+	s.prefs.Theme = "spring-missive"
 	s.prefs.Appearance = "light"
 	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
@@ -287,7 +287,7 @@ func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
 		t.Fatal("Quota Cockpit still has pending frames after finite animations settled (must drop to 0 FPS)")
 	}
 
-	for _, want := range []string{"用量与统计", "可用余量", "恢复周期日程", "Codex", "Claude Code", "AGY", "5h 窗口", "周额度"} {
+	for _, want := range []string{"用量与统计", "充裕", "恢复周期日程", "Codex", "Claude Code", "AGY", "5h 窗口", "周额度"} {
 		if !tt.HasText(want) {
 			t.Fatalf("quota cockpit missing %q, texts=%v", want, tt.Texts())
 		}
@@ -308,7 +308,7 @@ func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
 func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	now := time.Now().UTC()
 	s := demoDesktop()
-	s.prefs.Theme = "astral"
+	s.prefs.Theme = "spring-missive"
 	s.prefs.Appearance = "light"
 	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
@@ -772,7 +772,7 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 		t.Fatal("missing composer Context Window button")
 	}
 	ttCtx.ClickAt(ctxBtn.Bounds.X+ctxBtn.Bounds.W/2, ctxBtn.Bounds.Y+ctxBtn.Bounds.H/2)
-	for elapsed := time.Duration(0); ttCtx.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+	for elapsed := time.Duration(0); ttCtx.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
 		ttCtx.Advance(16 * time.Millisecond)
 	}
 	if !s.contextPopOpen || ttCtx.FramePending() {
@@ -919,17 +919,17 @@ func TestHeaderQuotaPopoverPercentNeverTruncates(t *testing.T) {
 		if rect100.W < 43 {
 			t.Fatalf("scale=%.2f 100%% text width %.1f is narrower than expected 43.0 (risk of 10... truncation)", scale, rect100.W)
 		}
-		// Verify the 100% label aligns cleanly on the right edge with sibling popover rows (81%, 88%).
-		rect81, ok81 := tt.Find("81%")
+		// Verify the 100% label aligns cleanly on the right edge with sibling popover-only rows (88%, 68%).
 		rect88, ok88 := tt.Find("88%")
-		if !ok81 || !ok88 {
-			t.Fatalf("scale=%.2f could not locate layout nodes for 81%%/88%%", scale)
+		rect68, ok68 := tt.Find("68%")
+		if !ok88 || !ok68 {
+			t.Fatalf("scale=%.2f could not locate layout nodes for 88%%/68%%", scale)
 		}
 		right100 := rect100.X + rect100.W
-		right81 := rect81.X + rect81.W
 		right88 := rect88.X + rect88.W
-		if math.Abs(float64(right100-right81)) > 2 || math.Abs(float64(right100-right88)) > 2 {
-			t.Fatalf("scale=%.2f right edge misaligned: 100%% right=%.1f vs 81%% right=%.1f vs 88%% right=%.1f", scale, right100, right81, right88)
+		right68 := rect68.X + rect68.W
+		if math.Abs(float64(right100-right88)) > 2 || math.Abs(float64(right100-right68)) > 2 {
+			t.Fatalf("scale=%.2f right edge misaligned: 100%% right=%.1f vs 88%% right=%.1f vs 68%% right=%.1f", scale, right100, right88, right68)
 		}
 
 		if dir != "" {
@@ -966,5 +966,403 @@ func TestHeaderQuotaPopoverPercentNeverTruncates(t *testing.T) {
 				saveCroppedQuotaSnap("quota-popover-100pct-scale125-crop", tt.Image())
 			}
 		}
+	}
+}
+
+func TestAGYQuotaPriorityAndResetTimeFormat(t *testing.T) {
+	// 1. Unit tests for AGY model -> quota group mapping.
+	for _, tc := range []struct {
+		model string
+		want  string
+	}{
+		{"gemini-3-pro", agyQuotaFamilyGemini},
+		{"gemini-4-neon", agyQuotaFamilyGemini},
+		{"claude-opus-4-6", agyQuotaFamilyClaudeGPT},
+		{"claude-sonnet-4-5", agyQuotaFamilyClaudeGPT},
+		{"gpt-5-codex", agyQuotaFamilyClaudeGPT},
+		{"o3-mini", agyQuotaFamilyClaudeGPT},
+		{"", ""},
+	} {
+		if got := agyModelQuotaFamily(tc.model); got != tc.want {
+			t.Fatalf("agyModelQuotaFamily(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+
+	// 2. Unit tests for compact reset time & milestone formatting (ZH & EN).
+	loc := time.FixedZone("CST", 8*3600)
+	baseNow := time.Date(2026, 11, 24, 16, 48, 0, 0, loc) // Tuesday 16:48
+	sFmt := demoDesktop()
+	sFmt.prefs.Language = "zh-Hans"
+	if got := sFmt.formatResetCountdown(baseNow.Add(-time.Minute).Unix(), baseNow); got != "即将刷新" {
+		t.Fatalf("expired ZH reset = %q, want 即将刷新", got)
+	}
+	if got := sFmt.formatResetCountdown(baseNow.Add(28*time.Minute).Unix(), baseNow); got != "17:16 · 28m" {
+		t.Fatalf("<1h ZH reset = %q, want 17:16 · 28m", got)
+	}
+	if got := sFmt.formatResetCountdown(baseNow.Add(4*time.Hour+57*time.Minute).Unix(), baseNow); got != "21:45 · 4h 57m" {
+		t.Fatalf("same-day ZH reset = %q, want 21:45 · 4h 57m", got)
+	}
+	if got := sFmt.formatResetCountdown(baseNow.Add(8*time.Hour+12*time.Minute).Unix(), baseNow); got != "明天 01:00 · 8h 12m" {
+		t.Fatalf("cross-midnight ZH reset = %q, want 明天 01:00 · 8h 12m", got)
+	}
+	if got := sFmt.formatResetCountdown(baseNow.Add(2*24*time.Hour+11*time.Hour).Unix(), baseNow); got != "周五 03:48 · 2d 11h" {
+		t.Fatalf("multi-day ZH reset = %q, want 周五 03:48 · 2d 11h", got)
+	}
+	if got := sFmt.formatResetEtaShort(baseNow.Add(2*24*time.Hour+11*time.Hour).Unix(), baseNow); got != "2d 11h" {
+		t.Fatalf("eta short = %q, want 2d 11h", got)
+	}
+	sFmt.prefs.Language = "en"
+	if got := sFmt.formatResetCountdown(baseNow.Add(8*time.Hour+12*time.Minute).Unix(), baseNow); got != "Tom 01:00 · 8h 12m" {
+		t.Fatalf("cross-midnight EN reset = %q, want Tom 01:00 · 8h 12m", got)
+	}
+	if got := sFmt.formatResetCountdown(baseNow.Add(2*24*time.Hour+11*time.Hour).Unix(), baseNow); got != "Fri 03:48 · 2d 11h" {
+		t.Fatalf("multi-day EN reset = %q, want Fri 03:48 · 2d 11h", got)
+	}
+
+	// 3. End-to-end AGY priority: default Gemini vs active AGY Claude/GPT vs background running AGY.
+	makeScene := func(refNow time.Time) *desktop {
+		s := demoDesktop()
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "light"
+		s.prefs.Language = "zh-Hans"
+		s.prefs.ShowWorkspace = false
+		s.prefs.ShowChecks = false
+		s.snapshot.Approvals = nil
+		s.snapshot.Runs = nil
+		s.probes = map[string]agent.Info{
+			"codex": {
+				Name:      "Codex",
+				Version:   "codex-cli 0.171.0",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro"},
+				Quota: &agent.QuotaInfo{
+					Credits:      "47,960",
+					ResetCredits: 3,
+					Buckets: []agent.QuotaBucket{
+						{ID: "codex-7d", Group: "Codex", Label: "7d", UsedPercent: 11, ResetsAt: refNow.Add(2*24*time.Hour + 11*time.Hour).Unix(), WindowMinutes: 10080},
+					},
+				},
+			},
+			"agy": {
+				Name:      "AGY",
+				Version:   "1.5.13",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Plan: "Google AI Ultra"},
+				Quota: &agent.QuotaInfo{
+					Buckets: []agent.QuotaBucket{
+						{ID: "gemini-5h", Group: "Gemini Models", Label: "5h", UsedPercent: 1, ResetsAt: refNow.Add(4*time.Hour + 57*time.Minute).Unix(), WindowMinutes: 300},
+						{ID: "gemini-7d", Group: "Gemini Models", Label: "7d", UsedPercent: 24, ResetsAt: refNow.Add(5*24*time.Hour + 23*time.Hour).Unix(), WindowMinutes: 10080},
+						{ID: "3p-5h", Group: "Claude and GPT models", Label: "5h", UsedPercent: 0, ResetsAt: refNow.Add(4*time.Hour + 58*time.Minute).Unix(), WindowMinutes: 300},
+						{ID: "3p-7d", Group: "Claude and GPT models", Label: "7d", UsedPercent: 83, ResetsAt: refNow.Add(6*time.Hour + 48*time.Minute).Unix(), WindowMinutes: 10080},
+					},
+				},
+			},
+		}
+		return s
+	}
+
+	findAGY := func(s *desktop) providerQuotaOverview {
+		p := resolvePalette("spring-missive", false, ui.Preferences{})
+		for _, it := range s.collectQuotaOverviews(p) {
+			if it.Runtime == "agy" {
+				return it
+			}
+		}
+		t.Fatal("missing agy overview")
+		return providerQuotaOverview{}
+	}
+
+	// Case A: Codex thread selected, no AGY active -> defaults to Gemini Models (76%, Healthy, Gemini buckets first).
+	s := makeScene(baseNow)
+	s.selected = "thr-1" // Codex thread
+	agyDefault := findAGY(s)
+	if len(agyDefault.Buckets) != 4 || agyBucketFamily(agyDefault.Buckets[0]) != agyQuotaFamilyGemini {
+		t.Fatalf("default AGY must keep all 4 buckets with Gemini first, got %+v", agyDefault.Buckets)
+	}
+	if math.Round(agyDefault.MinRem) != 76 || agyDefault.StatusText != "充裕" {
+		t.Fatalf("default AGY headline must reflect Gemini 76%%/充裕, got rem=%.1f status=%q", agyDefault.MinRem, agyDefault.StatusText)
+	}
+	if _, wpct := nebulaTightestWindow(s, agyDefault); math.Round(wpct) != 76 {
+		t.Fatalf("default AGY topbar pill must show Gemini 76%%, got %.1f%%", wpct)
+	}
+
+	// Case B: Selected AGY thread using claude-opus-4-6 -> switches to Claude and GPT models (17%, Running low, 3p buckets first).
+	s.snapshot.Threads = append(s.snapshot.Threads, domain.Thread{
+		ID: "thr-agy-claude", ProjectID: "proj-1", Title: "AGY Claude 会话",
+		Runtime: "agy", Model: "claude-opus-4-6", Branch: "main",
+	})
+	s.selected = "thr-agy-claude"
+	agyClaude := findAGY(s)
+	if len(agyClaude.Buckets) != 4 || agyBucketFamily(agyClaude.Buckets[0]) != agyQuotaFamilyClaudeGPT {
+		t.Fatalf("active AGY Claude must put Claude/GPT buckets first while keeping all 4, got %+v", agyClaude.Buckets)
+	}
+	if math.Round(agyClaude.MinRem) != 17 || agyClaude.StatusText != "偏紧" {
+		t.Fatalf("active AGY Claude headline must reflect 17%%/偏紧, got rem=%.1f status=%q", agyClaude.MinRem, agyClaude.StatusText)
+	}
+	if _, wpct := nebulaTightestWindow(s, agyClaude); math.Round(wpct) != 17 {
+		t.Fatalf("active AGY Claude topbar pill must show 17%%, got %.1f%%", wpct)
+	}
+
+	// Case C: Composing new session with AGY gemini-4-neon -> switches back to Gemini (76%).
+	s.composingNew = true
+	s.newRuntime = "agy"
+	s.newModel = "gemini-4-neon"
+	agyNewGem := findAGY(s)
+	if math.Round(agyNewGem.MinRem) != 76 || agyBucketFamily(agyNewGem.Buckets[0]) != agyQuotaFamilyGemini {
+		t.Fatalf("new session AGY Gemini must reflect Gemini 76%% first, got rem=%.1f first=%q", agyNewGem.MinRem, agyNewGem.Buckets[0].Group)
+	}
+
+	// Case D: Viewing Codex thread while a background AGY Claude run is Running -> prioritizes active AGY Claude (17%).
+	s.composingNew = false
+	s.selected = "thr-1"
+	s.snapshot.Runs = []domain.Run{{
+		ID: "run-agy-bg", ThreadID: "thr-agy-claude", Kind: "agent", State: domain.Running, CreatedAt: baseNow, StartedAt: baseNow,
+	}}
+	agyBg := findAGY(s)
+	if math.Round(agyBg.MinRem) != 17 || agyBucketFamily(agyBg.Buckets[0]) != agyQuotaFamilyClaudeGPT {
+		t.Fatalf("background running AGY Claude must prioritize Claude/GPT 17%%, got rem=%.1f first=%q", agyBg.MinRem, agyBg.Buckets[0].Group)
+	}
+
+	// 4. Visual snapshot verification (Default Gemini priority vs Active AGY Claude priority).
+	dir := os.Getenv("AKIVLI_QUOTA_AGY_SNAPSHOT_DIR")
+	if dir != "" {
+		snap := makeScene(time.Now())
+		snap.snapshot.Threads = append(snap.snapshot.Threads, domain.Thread{
+			ID: "thr-agy-claude", ProjectID: "proj-1", Title: "AGY Claude 会话",
+			Runtime: "agy", Model: "claude-opus-4-6", Branch: "main",
+		})
+		snap.selected = "thr-1"
+		snap.quotaPopOpen = true
+		ttDef := ui.NewTester(snap.view, 1360, 860)
+		ttDef.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+		ttDef.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		ttDef.Frame()
+		ttDef.Advance(240 * time.Millisecond)
+		saveSnapshot(t, dir, "quota-agy-default-gemini-light", ttDef)
+
+		snap.selected = "thr-agy-claude"
+		ttDef.Frame()
+		saveSnapshot(t, dir, "quota-agy-active-claude-light", ttDef)
+
+		snap.prefs.Appearance = "dark"
+		ttDef.Frame()
+		saveSnapshot(t, dir, "quota-agy-active-claude-dark", ttDef)
+	}
+}
+
+func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.selected = "thr-1"
+	s.snapshot.Threads[0].Runtime = "agy"
+	s.snapshot.Threads[0].Model = "gemini-4-neon"
+	s.snapshot.Runs = []domain.Run{
+		{
+			ID:        "r-agy-live",
+			ThreadID:  "thr-1",
+			Kind:      "agent",
+			State:     domain.Running,
+			CreatedAt: now.Add(-12 * time.Second),
+			StartedAt: now.Add(-12 * time.Second),
+		},
+	}
+	v := s.session("thr-1")
+	v.planCapsuleOpen = false
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "in-1", RunID: "r-agy-live", Kind: "input", Title: "User", Text: "核对线上 scheduler 服务并触发资源同步与监控采集定时任务。"},
+		{Seq: 2, ID: "ev-mode", RunID: "r-agy-live", Kind: "event", Title: "mode", Status: "completed", Text: `{"mode":"auto","message":"Mode switched to auto"}`},
+		{Seq: 3, ID: "agy-plan", RunID: "r-agy-live", Kind: "plan", Status: "inProgress", Text: `{"steps":[` +
+			`{"status":"done","title":"核对线上scheduler服务地址与任务注册状态"},` +
+			`{"status":"in_progress","title":"触发云上资源同步定时任务并核验执行结果"},` +
+			`{"status":"in_progress","title":"触发虚拟机监控采集定时任务并核验结果"},` +
+			`{"status":"skipped","title":"跳过已禁用的旧巡检任务"},` +
+			`{"status":"failed","title":"校验灾备集群回调连通性"}]}`},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 780)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Advance(240 * time.Millisecond)
+
+	// 1. Collapsed state: both timeline plan card and floating Liquid Glass plan dock show explicit "展开" affordance.
+	for _, want := range []string{
+		"模式切换 · auto",
+		"执行计划",
+		"轨道进度 1/5",
+		"1 失败",
+		"触发云上资源同步定时任务并核验执行结果 (+1 并行)",
+		"展开",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("missing expected collapsed plan HUD text %q, texts=%v", want, tt.Texts())
+		}
+	}
+	dir := os.Getenv("VORTEX_PLAN_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "plan-liquid-spring-light-collapsed", tt)
+	}
+
+	// 2. Click floating Liquid Glass plan dock -> smoothly expands checklist & switches pill to "收起".
+	if err := tt.Click("执行轨道 1/5"); err != nil {
+		t.Fatalf("click floating plan dock to expand: %v", err)
+	}
+	tt.Advance(260 * time.Millisecond)
+	if !v.planCapsuleOpen {
+		t.Fatalf("expected floating plan dock to expand after click")
+	}
+	for _, want := range []string{
+		"轨道进度 1/5",
+		"1 失败",
+		"收起",
+		"Esc",
+		"核对线上scheduler服务地址与任务注册状态",
+		"触发虚拟机监控采集定时任务并核验结果",
+		"跳过已禁用的旧巡检任务",
+		"校验灾备集群回调连通性",
+		"已完成",
+		"进行中",
+		"已跳过",
+		"失败",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("missing expected expanded AGY update_steps HUD text %q, texts=%v", want, tt.Texts())
+		}
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "plan-liquid-spring-light-expanded", tt)
+
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		tt.Advance(240 * time.Millisecond)
+		saveSnapshot(t, dir, "plan-liquid-spring-dark-expanded", tt)
+
+		s.prefs.Theme = "nebula"
+		s.prefs.Appearance = "light"
+		tt.Frame()
+		tt.Advance(240 * time.Millisecond)
+		saveSnapshot(t, dir, "plan-liquid-nebula-light-expanded", tt)
+
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "light"
+		tt.Frame()
+		tt.Advance(120 * time.Millisecond)
+	}
+
+	// 3. Click floating plan dock header again -> cleanly collapses back.
+	if err := tt.Click("执行轨道 1/5"); err != nil {
+		t.Fatalf("click floating plan dock to collapse: %v", err)
+	}
+	tt.Advance(260 * time.Millisecond)
+	if v.planCapsuleOpen {
+		t.Fatalf("expected floating plan dock to collapse after second click")
+	}
+
+	// 4. Inline timeline plan card also expands & collapses independently on click.
+	if err := tt.Click("执行计划"); err != nil {
+		t.Fatalf("click inline timeline plan card to expand: %v", err)
+	}
+	tt.Advance(260 * time.Millisecond)
+	if !v.expanded["plan:agy-plan"] || !tt.HasText("校验灾备集群回调连通性") || !tt.HasText("收起") {
+		t.Fatalf("expected inline timeline plan card to expand, expanded=%v texts=%v", v.expanded["plan:agy-plan"], tt.Texts())
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "plan-liquid-inline-expanded-light", tt)
+	}
+	if err := tt.Click("执行计划"); err != nil {
+		t.Fatalf("click inline timeline plan card to collapse: %v", err)
+	}
+	tt.Advance(260 * time.Millisecond)
+	if v.expanded["plan:agy-plan"] {
+		t.Fatalf("expected inline timeline plan card to collapse after second click")
+	}
+}
+
+func TestSettingsTabAndQuotaBarAnimationsAndZeroIdleGPU(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.probes = seedHUDProbes(now)
+	s.openSettings(0, "codex")
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+
+	// Settle initial modal + page entrance cleanly to 0 FPS.
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("initial Settings appearance page did not settle to 0 FPS")
+	}
+
+	// 1. Switch left-nav tab: Appearance -> Agent Providers -> must animate smoothly (page reveal + quota progress bar sweep), then settle to 0 FPS.
+	if err := tt.Click("Agent 供应商"); err != nil {
+		t.Fatalf("click Agent Providers nav tab: %v", err)
+	}
+	tt.Advance(48 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("switching to Agent Providers tab should schedule page reveal and quota bar sweep frames")
+	}
+	if !tt.HasText("每周额度") || !tt.HasText("剩余 62%") {
+		t.Fatalf("expected Codex quota bucket tile in Agent Providers, texts=%v", tt.Texts())
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("Agent Providers tab & quota progress bars did not settle back to 0 FPS")
+	}
+
+	// 2. Switch provider card: Codex -> AGY -> must trigger horizontal detail reveal + AGY quota bar sweep, then settle to 0 FPS.
+	if err := tt.Click("AGY"); err != nil {
+		t.Fatalf("click AGY provider card: %v", err)
+	}
+	tt.Advance(48 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("switching agent provider card should animate detail transition and quota progress bars")
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1100*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("AGY provider view & quota progress bars did not settle back to 0 FPS")
+	}
+
+	// 3. Switch to Extensions & back to Appearance -> both animate and settle cleanly to 0 FPS.
+	if err := tt.Click("扩展能力"); err != nil {
+		t.Fatalf("click Extensions nav tab: %v", err)
+	}
+	tt.Advance(48 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("switching to Extensions tab should animate smoothly")
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("Extensions tab did not settle back to 0 FPS")
+	}
+
+	// 4. ReduceMotion: switching tabs must settle immediately with 0 pending animation frames.
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	if err := tt.Click("常规与外观"); err != nil {
+		t.Fatalf("click Appearance nav tab under ReduceMotion: %v", err)
+	}
+	tt.Frame()
+	if s.settingsPageAnim.active {
+		t.Fatal("settingsPageAnim must stay inactive under ReduceMotion")
 	}
 }

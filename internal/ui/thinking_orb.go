@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -948,7 +948,7 @@ type thinkingLogoWidgetState struct {
 	morphStart time.Time
 }
 
-// thinkingLogoOrb renders Akivili's Brand-Native 3D Thinking Logo engine:
+// thinkingLogoOrb renders Vortex's Brand-Native 3D Thinking Logo engine:
 //   - Pre-baked 3D dome point clouds for OpenAI/Codex, Claude, Gemini, and Antigravity/AGY
 //   - All 7 Thinking Logos states (Thinking orb, Searching meridian scan, Working torus knot,
 //     Solving Rubik's cube, Generating faceted crystal, Listening harmonic wave, Waiting accordion rings)
@@ -1233,7 +1233,7 @@ func thinkingOrb(
 	}, dotColor, host, orbCenterXInHost, orbCenterYInHost)
 }
 
-// heroOrbSquircle renders Akivili's Pure-White (Light) or Obsidian (Dark) architectural
+// heroOrbSquircle renders Vortex's Pure-White (Light) or Obsidian (Dark) architectural
 // squircle hosting the active agent/model's 3D Brand Logo point cloud (strictly 0 FPS at
 // rest, awakening with magnetic cursor gravity & gentle 3D parallax on hover).
 func heroOrbSquircle(c *ui.Context, p palette, key string, boxSize float32, brand string) ui.Element {

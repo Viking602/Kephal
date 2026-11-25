@@ -13,11 +13,13 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
 )
 
 const gitOutputLimit = 6 << 20
+
+var errGitOutputLimit = errors.New("git output exceeds the display limit")
 
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	exe, err := platform.FindExecutable("git")
@@ -61,7 +63,7 @@ type boundedWriter struct {
 
 func (b *boundedWriter) Write(p []byte) (int, error) {
 	if len(p) > b.remaining {
-		return 0, errors.New("git output exceeds the display limit")
+		return 0, errGitOutputLimit
 	}
 	b.remaining -= len(p)
 	return b.Writer.Write(p)
@@ -156,7 +158,7 @@ func InitAndImport(ctx context.Context, path string) (domain.Project, error) {
 		}
 	}
 	if _, err := git(ctx, dir, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
-		if _, err := git(ctx, dir, "-c", "user.name=Akivili", "-c", "user.email=akivli@local",
+		if _, err := git(ctx, dir, "-c", "user.name=Vortex", "-c", "user.email=vortex@local",
 			"commit", "--allow-empty", "-m", "Initial commit"); err != nil {
 			return p, err
 		}
@@ -198,7 +200,7 @@ func CreateRepo(ctx context.Context, parentDir, name string) (domain.Project, er
 	if _, err := git(ctx, target, "add", "."); err != nil {
 		return p, err
 	}
-	if _, err := git(ctx, target, "-c", "user.name=Akivili", "-c", "user.email=akivli@local",
+	if _, err := git(ctx, target, "-c", "user.name=Vortex", "-c", "user.email=vortex@local",
 		"commit", "--allow-empty", "-m", "Initial commit"); err != nil {
 		return p, err
 	}
@@ -323,7 +325,7 @@ func Prepare(ctx context.Context, dataDir string, project domain.Project, thread
 		return err
 	}
 	thread.Worktree = filepath.Join(parent, thread.ID)
-	thread.Branch = "akivli/" + thread.ID
+	thread.Branch = "vortex/" + thread.ID
 	thread.BaseCommit = project.BaseCommit
 	if _, err := os.Lstat(thread.Worktree); err == nil {
 		// Recover a worktree created just before the command receipt was committed.

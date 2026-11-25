@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 type collabAgentState struct {
@@ -315,30 +315,20 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 			Append: true,
 		})
 	case "turn/plan/updated":
-		if len(n.Plan) == 0 && (n.Explanation == nil || strings.TrimSpace(*n.Explanation) == "") {
-			return nil, nil
-		}
-		payload := map[string]any{"steps": n.Plan}
-		if n.Explanation != nil && strings.TrimSpace(*n.Explanation) != "" {
-			payload["explanation"] = strings.TrimSpace(*n.Explanation)
-		}
-		status := "inProgress"
-		allDone := len(n.Plan) > 0
+		steps := make([]agent.PlanStep, 0, len(n.Plan))
 		for _, st := range n.Plan {
-			if !strings.EqualFold(st.Status, "completed") {
-				allDone = false
-				break
-			}
+			steps = append(steps, agent.PlanStep{Step: st.Step, Status: st.Status})
 		}
-		if allDone {
-			status = "completed"
+		expl := ""
+		if n.Explanation != nil {
+			expl = *n.Explanation
 		}
-		if raw, err := json.Marshal(payload); err == nil {
+		if raw, status, ok := agent.FormatPlanPayload(steps, expl); ok {
 			return nil, r.sink.Update(agent.Update{
 				ID:     "turn-plan",
 				Kind:   "plan",
 				Title:  "Plan",
-				Text:   string(raw),
+				Text:   raw,
 				Status: status,
 			})
 		}

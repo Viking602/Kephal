@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestReviewKeepsEvidenceAndCapsCorrections(t *testing.T) {

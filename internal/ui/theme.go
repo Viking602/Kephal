@@ -9,7 +9,7 @@ import (
 	"sync"
 	"unicode"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -23,12 +23,6 @@ type themePreset struct {
 var themePresets = []themePreset{
 	{ID: "spring-missive", Name: "FireFly", Swatch: "#24B3A2"},
 	{ID: "nebula", Name: "Nebula Glass", Swatch: "#8b5cf6"},
-	{ID: "cobalt", Name: "Cobalt", Swatch: "#6d8dff"},
-	{ID: "astral", Name: "Astral", Swatch: "#4f46e5"},
-	{ID: "ocean", Name: "Ocean", Swatch: "#38bdf8"},
-	{ID: "grove", Name: "Grove", Swatch: "#34d399"},
-	{ID: "ember", Name: "Ember", Swatch: "#f59e0b"},
-	{ID: "iris", Name: "Iris", Swatch: "#a78bfa"},
 }
 
 func isValidThemePreset(id string) bool {
@@ -152,7 +146,7 @@ func themeConfigFor(preset string) *ltheme.Config {
 	if cfg, ok := themeConfigs[preset]; ok {
 		return cfg
 	}
-	return themeConfigs["nebula"]
+	return themeConfigs["spring-missive"]
 }
 
 func lobeTokensFrom(p palette) ltheme.Tokens {
@@ -300,12 +294,13 @@ func (s *desktop) applyTheme(c *ui.Context) (*ltheme.Tokens, palette) {
 		p.Transition = uiButtonTransition
 	}
 	s.lastThemeKey = themeKey
+	s.syncAppIcon(p, themeKey)
 	return ltheme.TokensOf(c), p
 }
 
 func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
-	if preset == "" {
-		preset = "nebula"
+	if !isValidThemePreset(preset) {
+		preset = "spring-missive"
 	}
 	var p palette
 	p.Dark = dark
@@ -457,70 +452,6 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 			p.TerminalBg = ui.RGBA(6, 5, 16, 0.78)
 			p.TerminalFg = ui.Hex("#C9D3EE")
 			p.Shadow = ui.RGBA(0, 0, 0, 0.65)
-		case "cobalt":
-			p.SendGrad = [2]ui.Color{ui.Hex("#5B7CFA"), ui.Hex("#38BDF8")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#5B7CFA"), ui.Hex("#38BDF8"), ui.Hex("#A78BFA")}
-		case "astral":
-			p.Canvas, p.Toolbar, p.Sidebar = ui.Hex("#0d1018"), ui.Hex("#0d1018"), ui.Hex("#090b11")
-			p.Surface, p.SurfaceRaised = ui.Hex("#141825"), ui.Hex("#191f2f")
-			p.SidebarControl, p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#171c2b"), ui.Hex("#151a28"), ui.Hex("#1e2538")
-			p.SurfaceHover, p.SurfacePressed = ui.Hex("#20273b"), ui.Hex("#28314a")
-			p.Border, p.BorderSubtle, p.BorderStrong = ui.Hex("#262f45"), ui.Hex("#1c2335"), ui.Hex("#374464")
-			p.ToolbarBorder, p.SidebarBorder = ui.Hex("#1d2436"), ui.Hex("#1a2030")
-			p.MessageSurface, p.MessageBorder = ui.Hex("#171c2b"), ui.Hex("#28314a")
-			p.CodeBg, p.CodeBorder, p.TerminalBg = ui.Hex("#0b0e15"), ui.Hex("#20283e"), ui.Hex("#080a0f")
-			p.Accent = ui.Hex("#7082ff")
-			p.Info = ui.Hex("#22d3ee")
-			p.SendGrad = [2]ui.Color{ui.Hex("#6366F1"), ui.Hex("#22D3EE")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#6366F1"), ui.Hex("#22D3EE"), ui.Hex("#818CF8")}
-		case "ocean":
-			p.Canvas, p.Toolbar, p.Sidebar = ui.Hex("#0d121a"), ui.Hex("#0d121a"), ui.Hex("#090d13")
-			p.Surface, p.SurfaceRaised = ui.Hex("#131c29"), ui.Hex("#172232")
-			p.SidebarControl, p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#162030"), ui.Hex("#15202f"), ui.Hex("#1c2a3e")
-			p.SurfaceHover, p.SurfacePressed = ui.Hex("#1c2a3e"), ui.Hex("#24354e")
-			p.Border, p.BorderSubtle, p.BorderStrong = ui.Hex("#223248"), ui.Hex("#182538"), ui.Hex("#314866")
-			p.ToolbarBorder, p.SidebarBorder = ui.Hex("#1a273a"), ui.Hex("#172334")
-			p.MessageSurface, p.MessageBorder = ui.Hex("#162232"), ui.Hex("#253750")
-			p.CodeBg, p.CodeBorder, p.TerminalBg = ui.Hex("#0a1018"), ui.Hex("#1c2a3e"), ui.Hex("#080c12")
-			p.Accent = ui.Hex("#38bdf8")
-			p.SendGrad = [2]ui.Color{ui.Hex("#0EA5E9"), ui.Hex("#38BDF8")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#0EA5E9"), ui.Hex("#38BDF8"), ui.Hex("#22D3EE")}
-		case "grove":
-			p.Canvas, p.Toolbar, p.Sidebar = ui.Hex("#0d1210"), ui.Hex("#0d1210"), ui.Hex("#090d0b")
-			p.Surface, p.SurfaceRaised = ui.Hex("#141c18"), ui.Hex("#18221d")
-			p.SidebarControl, p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#17221d"), ui.Hex("#16201b"), ui.Hex("#1e2d26")
-			p.SurfaceHover, p.SurfacePressed = ui.Hex("#1f2d26"), ui.Hex("#273930")
-			p.Border, p.BorderSubtle, p.BorderStrong = ui.Hex("#24342c"), ui.Hex("#1a2721"), ui.Hex("#334b3f")
-			p.ToolbarBorder, p.SidebarBorder = ui.Hex("#1c2922"), ui.Hex("#18241e")
-			p.MessageSurface, p.MessageBorder = ui.Hex("#17221d"), ui.Hex("#263830")
-			p.CodeBg, p.CodeBorder, p.TerminalBg = ui.Hex("#0b100e"), ui.Hex("#1f2d26"), ui.Hex("#080c0a")
-			p.Accent = ui.Hex("#34d399")
-			p.SendGrad = [2]ui.Color{ui.Hex("#10B981"), ui.Hex("#34D399")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#10B981"), ui.Hex("#34D399"), ui.Hex("#6EE7B7")}
-		case "ember":
-			p.Canvas, p.Toolbar, p.Sidebar = ui.Hex("#12100f"), ui.Hex("#12100f"), ui.Hex("#0d0b0a")
-			p.Surface, p.SurfaceRaised = ui.Hex("#1b1715"), ui.Hex("#211c1a")
-			p.SidebarControl, p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#201b18"), ui.Hex("#1e1917"), ui.Hex("#29221e")
-			p.SurfaceHover, p.SurfacePressed = ui.Hex("#2a2320"), ui.Hex("#352c28")
-			p.Border, p.BorderSubtle, p.BorderStrong = ui.Hex("#332b27"), ui.Hex("#26201d"), ui.Hex("#493e38")
-			p.ToolbarBorder, p.SidebarBorder = ui.Hex("#28221f"), ui.Hex("#221d1a")
-			p.MessageSurface, p.MessageBorder = ui.Hex("#211c19"), ui.Hex("#352c28")
-			p.CodeBg, p.CodeBorder, p.TerminalBg = ui.Hex("#100d0c"), ui.Hex("#2b2420"), ui.Hex("#0b0908")
-			p.Accent = ui.Hex("#f59e0b")
-			p.SendGrad = [2]ui.Color{ui.Hex("#F59E0B"), ui.Hex("#FB923C")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#F59E0B"), ui.Hex("#FB923C"), ui.Hex("#FBBF24")}
-		case "iris":
-			p.Canvas, p.Toolbar, p.Sidebar = ui.Hex("#100f16"), ui.Hex("#100f16"), ui.Hex("#0b0a10")
-			p.Surface, p.SurfaceRaised = ui.Hex("#171522"), ui.Hex("#1d1a2a")
-			p.SidebarControl, p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#1c1929"), ui.Hex("#1a1726"), ui.Hex("#252036")
-			p.SurfaceHover, p.SurfacePressed = ui.Hex("#252136"), ui.Hex("#302a45")
-			p.Border, p.BorderSubtle, p.BorderStrong = ui.Hex("#2e2940"), ui.Hex("#211d30"), ui.Hex("#413a5a")
-			p.ToolbarBorder, p.SidebarBorder = ui.Hex("#231f33"), ui.Hex("#1f1b2d")
-			p.MessageSurface, p.MessageBorder = ui.Hex("#1d192b"), ui.Hex("#302a44")
-			p.CodeBg, p.CodeBorder, p.TerminalBg = ui.Hex("#0d0c13"), ui.Hex("#262236"), ui.Hex("#0a0910")
-			p.Accent = ui.Hex("#a78bfa")
-			p.SendGrad = [2]ui.Color{ui.Hex("#8B5CF6"), ui.Hex("#C084FC")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#8B5CF6"), ui.Hex("#C084FC"), ui.Hex("#A78BFA")}
 		}
 	} else {
 		p = palette{
@@ -670,52 +601,6 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 			p.TerminalBg = ui.RGBA(250, 249, 255, 0.92)
 			p.TerminalFg = ui.Hex("#16203B")
 			p.Shadow = ui.RGBA(60, 44, 130, 0.21)
-		case "cobalt":
-			p.SendGrad = [2]ui.Color{ui.Hex("#4F46E5"), ui.Hex("#0284C7")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#4F46E5"), ui.Hex("#0284C7"), ui.Hex("#7C3AED")}
-		case "astral":
-			p.Canvas, p.Toolbar = ui.Hex("#ffffff"), ui.Hex("#ffffff")
-			p.Sidebar, p.Surface = ui.Hex("#f4f5fa"), ui.Hex("#f2f3f8")
-			p.SurfaceRaised = ui.Hex("#ffffff")
-			p.SidebarControl, p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#e8eaf4"), ui.Hex("#eaedf7"), ui.Hex("#ffffff")
-			p.SurfaceHover, p.SurfacePressed = ui.Hex("#e9ecf5"), ui.Hex("#dde2f0")
-			p.Border, p.BorderSubtle, p.BorderStrong = ui.Hex("#dfe3f0"), ui.Hex("#eceff7"), ui.Hex("#c6cde2")
-			p.ToolbarBorder, p.SidebarBorder = ui.Hex("#eaedf6"), ui.Hex("#e2e6f2")
-			p.MessageSurface, p.MessageBorder = ui.Hex("#f3f4fa"), ui.Hex("#e3e6f2")
-			p.CodeBg, p.CodeBorder, p.TerminalBg = ui.Hex("#f5f6fb"), ui.Hex("#e3e6f2"), ui.Hex("#f5f6fb")
-			p.Accent = ui.Hex("#4f46e5")
-			p.Info = ui.Hex("#0891b2")
-			p.Primary, p.PrimaryHover, p.PrimaryPressed = ui.Hex("#181924"), ui.Hex("#2a2c3d"), ui.Hex("#0e0f17")
-			p.SendGrad = [2]ui.Color{ui.Hex("#4F46E5"), ui.Hex("#0891B2")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#4F46E5"), ui.Hex("#0891B2"), ui.Hex("#6366F1")}
-		case "ocean":
-			p.Sidebar, p.Surface, p.MessageSurface = ui.Hex("#f3f6fa"), ui.Hex("#f1f5f9"), ui.Hex("#eff4f9")
-			p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#e8eff7"), ui.Hex("#ffffff")
-			p.Border, p.SidebarBorder, p.ToolbarBorder = ui.Hex("#dce5ef"), ui.Hex("#dee7f1"), ui.Hex("#e7eef6")
-			p.Accent = ui.Hex("#0284c7")
-			p.SendGrad = [2]ui.Color{ui.Hex("#0284C7"), ui.Hex("#0891B2")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#0284C7"), ui.Hex("#0891B2"), ui.Hex("#38BDF8")}
-		case "grove":
-			p.Sidebar, p.Surface, p.MessageSurface = ui.Hex("#f4f7f5"), ui.Hex("#f2f6f4"), ui.Hex("#eff5f1")
-			p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#e8f0eb"), ui.Hex("#ffffff")
-			p.Border, p.SidebarBorder, p.ToolbarBorder = ui.Hex("#dbe6df"), ui.Hex("#dde8e1"), ui.Hex("#e7efe9")
-			p.Accent = ui.Hex("#059669")
-			p.SendGrad = [2]ui.Color{ui.Hex("#059669"), ui.Hex("#10B981")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#059669"), ui.Hex("#10B981"), ui.Hex("#34D399")}
-		case "ember":
-			p.Sidebar, p.Surface, p.MessageSurface = ui.Hex("#f8f5f2"), ui.Hex("#f6f2ee"), ui.Hex("#f4efe9")
-			p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#efe9e3"), ui.Hex("#ffffff")
-			p.Border, p.SidebarBorder, p.ToolbarBorder = ui.Hex("#e7dfd8"), ui.Hex("#e8e0d9"), ui.Hex("#efe9e3")
-			p.Accent = ui.Hex("#c2410c")
-			p.SendGrad = [2]ui.Color{ui.Hex("#C2410C"), ui.Hex("#EA580C")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#C2410C"), ui.Hex("#EA580C"), ui.Hex("#F59E0B")}
-		case "iris":
-			p.Sidebar, p.Surface, p.MessageSurface = ui.Hex("#f6f4fa"), ui.Hex("#f4f2f9"), ui.Hex("#f2eff8")
-			p.SidebarRowHover, p.SidebarRowSelected = ui.Hex("#ece8f6"), ui.Hex("#ffffff")
-			p.Border, p.SidebarBorder, p.ToolbarBorder = ui.Hex("#e3ddf0"), ui.Hex("#e5dff2"), ui.Hex("#ede9f6")
-			p.Accent = ui.Hex("#7c3aed")
-			p.SendGrad = [2]ui.Color{ui.Hex("#7C3AED"), ui.Hex("#9333EA")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#7C3AED"), ui.Hex("#9333EA"), ui.Hex("#A78BFA")}
 		}
 	}
 

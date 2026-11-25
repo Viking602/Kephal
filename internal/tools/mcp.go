@@ -5,16 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 
-	"akivli/internal/app"
-	"akivli/internal/ipc"
+	"vortex/internal/app"
+	"vortex/internal/ipc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func Serve(ctx context.Context, client ipc.Client, token string) error {
 	if len(token) < 40 || len(token) > 128 {
-		return errors.New("the MCP server requires a live akivli session grant")
+		return errors.New("the MCP server requires a live vortex session grant")
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "akivli", Version: "0.1.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "vortex", Version: "0.1.0"}, nil)
 	add(server, client, token, "thread_list", "List this conversation and the sessions in handoffs you participate in.", true,
 		func(struct{}) app.ToolParams { return app.ToolParams{} })
 	add(server, client, token, "task_status", "Read a handoff you participate in, including its frozen contract and evidence IDs.", true,

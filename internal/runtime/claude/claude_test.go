@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestReviewUsesStructuredOutputAndNoTools(t *testing.T) {
@@ -110,7 +110,7 @@ func TestParseInitModels(t *testing.T) {
 		"type": "control_response",
 		"response": {
 			"subtype": "success",
-			"request_id": "akivli-probe",
+			"request_id": "vortex-probe",
 			"response": {
 				"models": [
 					{

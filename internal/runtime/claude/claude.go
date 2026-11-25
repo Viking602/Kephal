@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/stdio"
-	"akivli/internal/runtime/streamjson"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/stdio"
+	"vortex/internal/runtime/streamjson"
 )
 
 type Codec struct{}
@@ -40,6 +40,24 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 	model := strings.TrimSpace(t.Model)
 	if model == "" {
 		model = strings.TrimSpace(cfg.Model)
+	}
+
+	// Lightweight title generation runs stay strictly read-only with no tools, hooks, or MCP overhead.
+	if t.Role == "title" {
+		args := []string{
+			"-p", "--input-format", "stream-json", "--output-format", "stream-json",
+			"--verbose",
+			"--permission-mode", "plan",
+			"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
+			"--tools", "", "--setting-sources", "", "--settings", `{"disableAllHooks":true}`,
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort := domain.EffectiveEffort(t.Effort, cfg.Effort); effort != "" {
+			args = append(args, "--effort", string(effort))
+		}
+		return args, nil
 	}
 
 	// Independent code reviewers stay strictly read-only with no tools or hooks,
@@ -209,6 +227,7 @@ type claudeModelUsage struct {
 
 type streamDecoder struct {
 	blocks            map[int]*activeToolBlock
+	planToolIDs       map[string]bool
 	thinkingBlocks    map[int]bool
 	streamedThinking  map[int]bool
 	textBlocks        map[int]bool
@@ -223,6 +242,7 @@ type streamDecoder struct {
 func (Codec) NewDecoder() streamjson.Decoder {
 	return &streamDecoder{
 		blocks:           make(map[int]*activeToolBlock, 4),
+		planToolIDs:      make(map[string]bool, 4),
 		thinkingBlocks:   make(map[int]bool, 2),
 		streamedThinking: make(map[int]bool, 2),
 		textBlocks:       make(map[int]bool, 2),
@@ -234,6 +254,7 @@ func (Codec) NewDecoder() streamjson.Decoder {
 func (Codec) Decode(raw json.RawMessage) (streamjson.Event, error) {
 	return (&streamDecoder{
 		blocks:           make(map[int]*activeToolBlock, 4),
+		planToolIDs:      make(map[string]bool, 4),
 		thinkingBlocks:   make(map[int]bool, 2),
 		streamedThinking: make(map[int]bool, 2),
 		textBlocks:       make(map[int]bool, 2),
@@ -300,54 +321,7 @@ func (d *streamDecoder) sumMsgUsages() *domain.UsageMetrics {
 }
 
 func formatClaudeTodoPlan(rawInput json.RawMessage) (string, string, bool) {
-	var body struct {
-		Todos []struct {
-			Content    string `json:"content"`
-			Status     string `json:"status"`
-			ActiveForm string `json:"activeForm"`
-		} `json:"todos"`
-	}
-	if err := json.Unmarshal(rawInput, &body); err != nil || len(body.Todos) == 0 {
-		return "", "", false
-	}
-	type planStep struct {
-		Step   string `json:"step"`
-		Status string `json:"status"`
-	}
-	steps := make([]planStep, 0, len(body.Todos))
-	allDone := true
-	for _, td := range body.Todos {
-		label := strings.TrimSpace(td.Content)
-		if label == "" {
-			label = strings.TrimSpace(td.ActiveForm)
-		}
-		if label == "" {
-			continue
-		}
-		st := "pending"
-		switch strings.ToLower(strings.TrimSpace(td.Status)) {
-		case "completed", "done":
-			st = "completed"
-		case "in_progress", "inprogress", "running":
-			st = "inProgress"
-			allDone = false
-		default:
-			allDone = false
-		}
-		steps = append(steps, planStep{Step: label, Status: st})
-	}
-	if len(steps) == 0 {
-		return "", "", false
-	}
-	raw, err := json.Marshal(map[string]any{"steps": steps})
-	if err != nil {
-		return "", "", false
-	}
-	status := "inProgress"
-	if allDone {
-		status = "completed"
-	}
-	return string(raw), status, true
+	return agent.DecodeStepsPlan(rawInput)
 }
 
 func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
@@ -641,7 +615,9 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 							name: m.Event.ContentBlock.Name,
 						}
 						d.blocks[m.Event.Index] = b
-						if !strings.EqualFold(b.name, "TodoWrite") {
+						if agent.IsPlanToolName(b.name) {
+							d.planToolIDs[b.id] = true
+						} else {
 							out.Updates = append(out.Updates, agent.Update{
 								ID:     b.id,
 								Kind:   "tool",
@@ -673,7 +649,8 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 					out.DeltaText = chunk
 					if b := d.blocks[m.Event.Index]; b != nil {
 						b.buf.WriteString(chunk)
-						if strings.EqualFold(b.name, "TodoWrite") {
+						if agent.IsPlanToolName(b.name) {
+							d.planToolIDs[b.id] = true
 							if planJSON, planStatus, ok := formatClaudeTodoPlan(json.RawMessage(b.buf.String())); ok {
 								out.Updates = append(out.Updates, agent.Update{
 									ID:     "claude-plan",
@@ -721,7 +698,8 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 			}
 			if b := d.blocks[m.Event.Index]; b != nil {
 				if b.buf.Len() > 0 {
-					if strings.EqualFold(b.name, "TodoWrite") {
+					if agent.IsPlanToolName(b.name) {
+						d.planToolIDs[b.id] = true
 						if planJSON, planStatus, ok := formatClaudeTodoPlan(json.RawMessage(b.buf.String())); ok {
 							out.Updates = append(out.Updates, agent.Update{
 								ID:     "claude-plan",
@@ -864,7 +842,8 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 						Kind: "reasoning", Title: "Thinking", Text: item.Thinking, Status: "completed"})
 				}
 			case "tool_use":
-				if strings.EqualFold(item.Name, "TodoWrite") {
+				if agent.IsPlanToolName(item.Name) {
+					d.planToolIDs[item.ID] = true
 					if planJSON, planStatus, ok := formatClaudeTodoPlan(item.Input); ok {
 						out.Updates = append(out.Updates, agent.Update{
 							ID:     "claude-plan",
@@ -878,6 +857,10 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 				}
 				out.Updates = append(out.Updates, agent.Update{ID: item.ID, Kind: "tool", Title: item.Name, Text: string(item.Input), Status: "inProgress"})
 			case "tool_result":
+				if d.planToolIDs[item.ToolUseID] {
+					delete(d.planToolIDs, item.ToolUseID)
+					continue
+				}
 				status := "completed"
 				if item.IsError {
 					status = "failed"
@@ -1074,8 +1057,8 @@ func summarizeChildToolTarget(input json.RawMessage) string {
 
 func claudeEnv(extra []domain.EnvVar) []string {
 	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID", agent.ToolTokenEnv}, extra)
-	// Suppress background CLI self-updater during Akivili-managed invocations;
-	// updates are surfaced explicitly in Akivili Settings.
+	// Suppress background CLI self-updater during Vortex-managed invocations;
+	// updates are surfaced explicitly in Vortex Settings.
 	return agent.WithDefaultEnv(env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
 }
 
@@ -1095,7 +1078,10 @@ func (Codec) ProbeCatalog(ctx context.Context, resolved platform.ResolvedExecuta
 
 	args := append(append([]string(nil), resolved.PrefixArgs...),
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
-		"--verbose", "--settings", `{"disableAllHooks":true}`,
+		"--verbose",
+		"--setting-sources", "",
+		"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
+		"--settings", `{"disableAllHooks":true}`,
 	)
 	env := claudeEnv(cfg.Env)
 	p, err := stdio.Open(probeCtx, resolved.Path, "", args, env)
@@ -1106,7 +1092,7 @@ func (Codec) ProbeCatalog(ctx context.Context, resolved platform.ResolvedExecuta
 
 	if err := p.Write(map[string]any{
 		"type":       "control_request",
-		"request_id": "akivli-probe",
+		"request_id": "vortex-probe",
 		"request":    map[string]any{"subtype": "initialize"},
 	}); err != nil {
 		return nil, agent.DiscoverRuntimeCommands("claude", "", nil)

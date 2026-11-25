@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/platform"
+	"vortex/internal/platform"
 )
 
 type Packet struct {

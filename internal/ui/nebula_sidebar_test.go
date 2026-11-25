@@ -1,13 +1,16 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/app"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -284,12 +287,12 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 			if s.prefs.Sidebar < sidebarMinWidth {
 				t.Fatalf("expected sidebar width to clamp to >= %.0f, got %.1f", sidebarMinWidth, s.prefs.Sidebar)
 			}
-			if !tt.HasText("Akivili") {
-				t.Fatalf("expected full wordmark 'Akivili', texts=%v", tt.Texts())
+			if !tt.HasText("Vortex") {
+				t.Fatalf("expected full wordmark 'Vortex', texts=%v", tt.Texts())
 			}
-			wordBounds, okWord := tt.Find("Akivili")
+			wordBounds, okWord := tt.Find("Vortex")
 			if !okWord {
-				t.Fatal("expected bounds for 'Akivili' wordmark")
+				t.Fatal("expected bounds for 'Vortex' wordmark")
 			}
 			// Keep compact single-row header optically centered on macOS traffic-light axis (barHeight / 2).
 			if wordBounds.X < tc.barLeft+24 {
@@ -336,22 +339,81 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 	}
 }
 
-func TestAkiviliEscapeOrbitBrandAssetsAndHero(t *testing.T) {
-	if len(akiviliMacDockIconPNG) < 1000 || string(akiviliMacDockIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
-		t.Fatalf("expected valid embedded macOS Dock PNG icon, got %d bytes", len(akiviliMacDockIconPNG))
+func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
+	if len(vortexMacDockIconPNG) < 1000 || string(vortexMacDockIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("expected valid embedded macOS Dock PNG icon, got %d bytes", len(vortexMacDockIconPNG))
 	}
-	if len(akiviliWinAppIconPNG) < 1000 || string(akiviliWinAppIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
-		t.Fatalf("expected valid embedded Windows/Linux PNG icon, got %d bytes", len(akiviliWinAppIconPNG))
+	if len(vortexWinAppIconPNG) < 1000 || string(vortexWinAppIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("expected valid embedded Windows/Linux PNG icon, got %d bytes", len(vortexWinAppIconPNG))
 	}
-	if akivliBrandIcon == nil || akiviliSmallMarkDark == nil || akiviliSmallMarkLight == nil || akiviliMarkDark == nil || akiviliMarkLight == nil || akiviliMarkOnVivid == nil {
-		t.Fatal("expected all Escape Orbit SVG brand marks to parse cleanly")
+	if vortexBrandIcon == nil {
+		t.Fatal("expected monochrome Vortex v6 SVG brand icon to parse cleanly")
 	}
 
-	for _, appearance := range []string{"light", "dark"} {
-		t.Run(appearance, func(t *testing.T) {
+	// Verify OKLCH theme-adaptive Vortex v6 derivation achieves >= 3:1 contrast, parses cleanly,
+	// and dynamically renders valid theme-specific macOS Dock & Windows/Linux PNG icons across
+	// every theme preset in both Light and Dark modes.
+	seenDockPNG := make(map[string]string)
+	for _, pr := range themePresets {
+		for _, dark := range []bool{false, true} {
+			p := resolvePalette(pr.ID, dark, ui.Preferences{})
+			acc := frostedOpaqueFallback(paletteBrandAccent(p))
+			bg := paletteBrandSurface(p)
+			tk := deriveVortexMarkTokens(acc, bg, dark)
+			if cr := vxContrast(vxHexToRGB(tk.Mono), vxColorToRGB(bg)); cr < 2.95 {
+				t.Fatalf("theme %s (dark=%v) derived mono %s has low contrast %.2f against %+v", pr.ID, dark, tk.Mono, cr, bg)
+			}
+			if vortexBrandSVGForPalette(p, false) == nil || vortexBrandSVGForPalette(p, true) == nil {
+				t.Fatalf("theme %s (dark=%v) returned nil brand SVG", pr.ID, dark)
+			}
+			macPNG := vortexAppIconPNG(p, true)
+			if len(macPNG) < 2000 || string(macPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+				t.Fatalf("theme %s (dark=%v) returned invalid dynamic macOS Dock PNG (%d bytes)", pr.ID, dark, len(macPNG))
+			}
+			winPNG := vortexAppIconPNG(p, false)
+			if len(winPNG) < 1000 || string(winPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+				t.Fatalf("theme %s (dark=%v) returned invalid dynamic Windows/Linux PNG (%d bytes)", pr.ID, dark, len(winPNG))
+			}
+			mode := "light"
+			if dark {
+				mode = "dark"
+			}
+			key := pr.ID + "-" + mode
+			seenDockPNG[key] = string(macPNG)
+			if dir := os.Getenv("AKIVLI_DOCK_ICON_SNAPSHOT_DIR"); dir != "" {
+				if err := os.WriteFile(filepath.Join(dir, "dock-icon-"+key+".png"), macPNG, 0o644); err != nil {
+					t.Fatalf("write dock icon preview %s: %v", key, err)
+				}
+			}
+		}
+	}
+	if len(themePresets) != 2 {
+		t.Fatalf("expected exactly 2 theme presets (FireFly and Nebula Glass), got %d: %+v", len(themePresets), themePresets)
+	}
+	if seenDockPNG["spring-missive-light"] == seenDockPNG["spring-missive-dark"] {
+		t.Fatal("expected FireFly light and dark Dock icons to differ")
+	}
+	if seenDockPNG["spring-missive-light"] == seenDockPNG["nebula-light"] {
+		t.Fatal("expected FireFly and Nebula Dock icons to differ")
+	}
+	if seenDockPNG["nebula-light"] == seenDockPNG["nebula-dark"] {
+		t.Fatal("expected Nebula light and dark Dock icons to differ")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		theme      string
+		appearance string
+	}{
+		{name: "spring-light", theme: "spring-missive", appearance: "light"},
+		{name: "spring-dark", theme: "spring-missive", appearance: "dark"},
+		{name: "nebula-light", theme: "nebula", appearance: "light"},
+		{name: "nebula-dark", theme: "nebula", appearance: "dark"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			s := demoDesktop()
-			s.prefs.Theme = "nebula"
-			s.prefs.Appearance = appearance
+			s.prefs.Theme = tc.theme
+			s.prefs.Appearance = tc.appearance
 			s.prefs.Language = "zh-CN"
 			s.composingNew = true
 			s.probes = seedHUDProbes(time.Now())
@@ -364,14 +426,14 @@ func TestAkiviliEscapeOrbitBrandAssetsAndHero(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 
-			if !tt.HasText("Akivili") {
-				t.Fatalf("expected Akivili wordmark in %s mode", appearance)
+			if !tt.HasText("Vortex") {
+				t.Fatalf("expected Vortex wordmark in %s", tc.name)
 			}
 			if tt.HasText("已就绪") || tt.HasText("需登录") {
 				t.Fatalf("home page should not display runtime readiness pills, texts=%v", tt.Texts())
 			}
 			if dir := os.Getenv("AKIVLI_BRAND_SNAPSHOT_DIR"); dir != "" {
-				saveSnapshot(t, dir, "brand-hero-"+appearance, tt)
+				saveSnapshot(t, dir, "vortex-v6-brand-"+tc.name, tt)
 			}
 		})
 	}
@@ -1016,7 +1078,7 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 					}
 				}
 			}
-			if snapDir != "" && (preset.ID == "spring-missive" || preset.ID == "nebula" || (preset.ID == "ocean" && appearance == "light") || (preset.ID == "ember" && appearance == "dark")) {
+			if snapDir != "" && (preset.ID == "spring-missive" || preset.ID == "nebula") {
 				saveSnapshot(t, snapDir, fmt.Sprintf("fused-%s-expanded-%s", preset.ID, appearance), tt)
 			}
 
@@ -1185,16 +1247,17 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 				}
 			}
 
-			// Verify project names sit in their own top header band of each card (well above the card
-			// midpoint) and are never squeezed down to tiny widths even on narrow sidebars or
-			// failed/live rows with long branches.
+			// Verify project names sit calmly inside the secondary metadata subline of each compact
+			// 2-line card (below the primary title, never squeezed down to tiny widths even on narrow
+			// sidebars or failed/live rows with long branches).
 			for _, pair := range []struct {
 				proj, title string
 				minW        float32
+				maxCardH    float32
 			}{
-				{proj: "order-svc", title: "排查线上支付回调延迟", minW: 48},
-				{proj: "bc-core-h5", title: "分析一下这个项目", minW: 54},
-				{proj: "lobe-workbench", title: "初始化仓库脚手架", minW: 68},
+				{proj: "order-svc", title: "排查线上支付回调延迟", minW: 44, maxCardH: 66},
+				{proj: "bc-core-h5", title: "分析一下这个项目", minW: 48, maxCardH: 56},
+				{proj: "lobe-workbench", title: "初始化仓库脚手架", minW: 64, maxCardH: 52},
 			} {
 				pb, okP := tt.Find(pair.proj)
 				card, okC := tt.AccessByRole(ui.RoleButton, pair.title)
@@ -1204,9 +1267,12 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 				if pb.W < pair.minW {
 					t.Fatalf("%s project label %q looks squeezed: width=%.1f < %.1f (bounds=%+v)", tc.name, pair.proj, pb.W, pair.minW, pb)
 				}
-				cardMidY := card.Bounds.Y + card.Bounds.H*0.5
-				if pb.Y < card.Bounds.Y || pb.Y+pb.H > cardMidY {
-					t.Fatalf("%s expected project pill %q inside top half of card %q (projY=%.1f..%.1f cardY=%.1f midY=%.1f)", tc.name, pair.proj, pair.title, pb.Y, pb.Y+pb.H, card.Bounds.Y, cardMidY)
+				if card.Bounds.H > pair.maxCardH {
+					t.Fatalf("%s expected compact 2-line card %q height <= %.1f, got %.1f", tc.name, pair.title, pair.maxCardH, card.Bounds.H)
+				}
+				cardMidY := card.Bounds.Y + card.Bounds.H*0.45
+				if pb.Y < cardMidY || pb.Y+pb.H > card.Bounds.Y+card.Bounds.H {
+					t.Fatalf("%s expected quiet project label %q inside lower metadata subline of card %q (projY=%.1f..%.1f cardY=%.1f..%.1f)", tc.name, pair.proj, pair.title, pb.Y, pb.Y+pb.H, card.Bounds.Y, card.Bounds.Y+card.Bounds.H)
 				}
 			}
 
@@ -1233,5 +1299,392 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 				saveSnapshot(t, dir, "sidebar-proj-"+tc.name, tt)
 			}
 		})
+	}
+}
+
+func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.probes = seedHUDProbes(now)
+
+	s.snapshot.Projects = []domain.Project{
+		{ID: "p-shark", Name: "shark-cmdb", Path: "/code/shark-cmdb", Branch: "master"},
+		{ID: "p-akivili", Name: "Akivili", Path: "/code/Akivili", Branch: "main"},
+		{ID: "p-h5", Name: "bc-core-h5", Path: "/code/bc-core-h5", Branch: "spring_bc-core-h5_release"},
+	}
+	s.snapshot.Threads = []domain.Thread{
+		{ID: "sw-1", ProjectID: "p-shark", Title: "查一下线上最近两个月 CPU 趋势", Runtime: "codex", Branch: "master"},
+		{ID: "sw-2", ProjectID: "p-akivili", Title: "分析当前有多少代码没有提交", Runtime: "codex", Branch: "main"},
+		{ID: "sw-3", ProjectID: "p-h5", Title: "分析一下这个项目", Runtime: "agy", Branch: "spring_bc-core-h5_release"},
+	}
+	s.snapshot.Runs = []domain.Run{
+		{ID: "r-sw-1", ThreadID: "sw-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-10 * time.Minute), StartedAt: now.Add(-10 * time.Minute), FinishedAt: now.Add(-9 * time.Minute)},
+		{ID: "r-sw-2", ThreadID: "sw-2", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-20 * time.Minute), StartedAt: now.Add(-20 * time.Minute), FinishedAt: now.Add(-19 * time.Minute)},
+		{ID: "r-sw-3", ThreadID: "sw-3", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-72 * time.Hour), StartedAt: now.Add(-72 * time.Hour), FinishedAt: now.Add(-71 * time.Hour)},
+	}
+	s.selected = "sw-3"
+	s.project = "p-h5"
+	s.session("sw-1").history = []domain.Entry{
+		{Seq: 1, ID: "sw1-in", RunID: "r-sw-1", Kind: "input", Text: "查一下线上最近两个月 CPU 趋势"},
+		{Seq: 2, ID: "sw1-out", RunID: "r-sw-1", Kind: "assistant", Status: "completed", Text: "已完成最近两个月 CPU 趋势分析。"},
+	}
+	s.session("sw-3").history = []domain.Entry{
+		{Seq: 1, ID: "sw3-in", RunID: "r-sw-3", Kind: "input", Text: "分析一下这个项目"},
+		{Seq: 2, ID: "sw3-out", RunID: "r-sw-3", Kind: "assistant", Status: "completed", Text: "这是一个前端核心项目。"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	// Prime initial layout + row mount animations so row bounds are captured and settle cleanly to 0 FPS.
+	tt.Frame()
+	tt.Advance(320 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("initial sidebar selection should settle cleanly at 0 FPS without startup fly-in")
+	}
+	if !s.sidebarGlideActive {
+		t.Fatal("expected sidebar selection glide to be active after row bounds are captured")
+	}
+
+	dir := os.Getenv("AKIVLI_SWITCH_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "session-switch-1-before", tt)
+	}
+
+	// 1. Click sw-1 (moving upward from sw-3 -> sw-1): must animate smoothly mid-flight!
+	row1, okRow1 := tt.AccessByRole(ui.RoleButton, "查一下线上最近两个月 CPU 趋势")
+	if !okRow1 {
+		t.Fatal("missing target sidebar row sw-1")
+	}
+	tt.ClickAt(row1.Bounds.X+row1.Bounds.W*0.5, row1.Bounds.Y+row1.Bounds.H*0.5)
+	tt.Frame()
+	if s.selected != "sw-1" {
+		t.Fatalf("expected selected=sw-1 after click, got %q", s.selected)
+	}
+	if s.sessionSwitchDir >= 0 {
+		t.Fatalf("switching upward (sw-3 -> sw-1) should record upward direction (-1), got %.1f", s.sessionSwitchDir)
+	}
+	tt.Advance(65 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected sidebar highlight glide and stage cross-fade to be actively animating at 65ms")
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "session-switch-2-mid-glide", tt)
+	}
+
+	// 2. After ~480ms, spring glide + 210ms stage transition must settle strictly to 0 FPS!
+	tt.Advance(480 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected session switch animation to settle cleanly to 0 FPS")
+	}
+	if !tt.HasText("已完成最近两个月 CPU 趋势分析。") {
+		t.Fatalf("expected sw-1 conversation content visible after switch, texts=%v", tt.Texts())
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "session-switch-3-settled", tt)
+	}
+
+	// 3. Switch downward (sw-1 -> sw-3): records downward direction (+1) and animates smoothly.
+	row3, okRow3 := tt.AccessByRole(ui.RoleButton, "分析一下这个项目")
+	if !okRow3 {
+		t.Fatal("missing target sidebar row sw-3")
+	}
+	tt.ClickAt(row3.Bounds.X+row3.Bounds.W*0.5, row3.Bounds.Y+row3.Bounds.H*0.5)
+	tt.Frame()
+	if s.sessionSwitchDir <= 0 {
+		t.Fatalf("switching downward (sw-1 -> sw-3) should record downward direction (+1), got %.1f", s.sessionSwitchDir)
+	}
+	tt.Advance(60 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected downward session switch to animate smoothly at 60ms")
+	}
+	tt.Advance(480 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected downward session switch to settle cleanly to 0 FPS")
+	}
+
+	// 4. Open New Session: sidebar selection fades out smoothly and settles to 0 FPS
+	// after the one-shot composer focus activation marquee finishes.
+	s.openNew()
+	tt.Frame()
+	tt.Advance(50 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected transition to New Session to animate smoothly at 50ms")
+	}
+	tt.Advance(composerMarqueeSweepDuration + 320*time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected New Session transition to settle cleanly to 0 FPS")
+	}
+
+	// 5. ReduceMotion=true: switching sessions completes instantaneously at 0 FPS.
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	s.selectThread(s.snapshot.Threads[0])
+	tt.Frame()
+	if tt.FramePending() {
+		t.Fatal("expected instant session switch with 0 pending frames under ReduceMotion")
+	}
+}
+
+func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.writes = make(chan func(context.Context), 4) // simulate live daemon mode
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	projects := []domain.Project{
+		{ID: "p-shark", Name: "shark-cmdb", Path: "/code/shark-cmdb", Branch: "master"},
+		{ID: "p-h5", Name: "bc-core-h5", Path: "/code/bc-core-h5", Branch: "main"},
+	}
+	threads := []domain.Thread{
+		{ID: "async-1", ProjectID: "p-shark", Title: "排查线上定时任务堆积", Runtime: "codex", Branch: "master"},
+		{ID: "async-2", ProjectID: "p-h5", Title: "优化页面首屏渲染性能", Runtime: "agy", Branch: "main"},
+	}
+	runs := []domain.Run{
+		{ID: "r-a1", ThreadID: "async-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-15 * time.Minute), StartedAt: now.Add(-15 * time.Minute), FinishedAt: now.Add(-14 * time.Minute)},
+		{ID: "r-a2", ThreadID: "async-2", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-5 * time.Minute), StartedAt: now.Add(-5 * time.Minute), FinishedAt: now.Add(-4 * time.Minute)},
+	}
+	s.snapshot.Projects = projects
+	s.snapshot.Threads = threads
+	s.snapshot.Runs = runs
+	s.selected = "async-2"
+	s.project = "p-h5"
+	// async-2 is already loaded; async-1 has NOT been loaded from daemon yet.
+	v2 := s.session("async-2")
+	v2.timelineLoaded = true
+	v2.history = []domain.Entry{
+		{Seq: 1, ID: "a2-in", RunID: "r-a2", Kind: "input", Text: "优化页面首屏渲染性能"},
+		{Seq: 2, ID: "a2-out", RunID: "r-a2", Kind: "assistant", Status: "completed", Text: "已完成首屏资源拆包与预加载优化。"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(320 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("initial loaded thread should settle cleanly at 0 FPS")
+	}
+
+	dir := os.Getenv("AKIVLI_SWITCH_SNAPSHOT_DIR")
+
+	// 1. Click uncached thread async-1: must NOT flash empty welcome screen; shows skeleton after 45ms grace.
+	row1, okRow1 := tt.AccessByRole(ui.RoleButton, "排查线上定时任务堆积")
+	if !okRow1 {
+		t.Fatal("missing target sidebar row async-1")
+	}
+	genBeforeLoad := s.contentRevealGen
+	tt.ClickAt(row1.Bounds.X+row1.Bounds.W*0.5, row1.Bounds.Y+row1.Bounds.H*0.5)
+	tt.Frame()
+	if s.selected != "async-1" {
+		t.Fatalf("expected selected=async-1, got %q", s.selected)
+	}
+	if s.contentRevealGen != genBeforeLoad {
+		t.Fatal("contentRevealGen must wait until async snapshot arrives instead of firing on empty loading screen")
+	}
+	if tt.HasText("我们在做什么？") || tt.HasText("What are we working on?") {
+		t.Fatal("uncached session must NOT flash welcomeCanvas while loading snapshot")
+	}
+
+	// Wait 400ms (past both graceDelay AND sidebar glide settle) to prove late async arrival still animates!
+	tt.Advance(400 * time.Millisecond)
+	if tt.HasText("我们在做什么？") {
+		t.Fatal("uncached session must continue showing skeleton rather than welcomeCanvas while loading")
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "async-switch-1-skeleton", tt)
+	}
+
+	// 2. Daemon delivers async snapshot for async-1 -> MUST trigger content reveal animation right now!
+	s.useSnapshot("async-1", domain.Snapshot{
+		Projects: projects,
+		Threads:  threads,
+		Runs:     runs,
+		Timeline: []domain.Entry{
+			{Seq: 1, ID: "a1-in", RunID: "r-a1", Kind: "input", Text: "排查线上定时任务堆积"},
+			{Seq: 2, ID: "a1-out", RunID: "r-a1", Kind: "assistant", Status: "completed", Text: "已定位到消费线程池阻塞导致任务堆积，并提交修复方案。"},
+		},
+	})
+	if !s.session("async-1").timelineLoaded {
+		t.Fatal("expected async-1 timelineLoaded=true after useSnapshot")
+	}
+	if s.contentRevealGen != genBeforeLoad+1 {
+		t.Fatalf("expected useSnapshot to trigger contentRevealGen (%d -> %d)", genBeforeLoad, s.contentRevealGen)
+	}
+
+	tt.Frame()
+	tt.Advance(70 * time.Millisecond)
+	if !s.contentRevealAnim.active || !tt.FramePending() {
+		t.Fatal("expected loaded conversation content to be actively animating at 70ms after async snapshot arrival")
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "async-switch-2-mid-reveal", tt)
+	}
+
+	// 3. After reveal duration (260ms), animation must settle strictly to 0 FPS!
+	tt.Advance(260 * time.Millisecond)
+	if s.contentRevealAnim.active || tt.FramePending() {
+		t.Fatal("expected async content reveal animation to settle cleanly to 0 FPS")
+	}
+	if !tt.HasText("已定位到消费线程池阻塞导致任务堆积，并提交修复方案。") {
+		t.Fatalf("expected loaded async-1 message text visible, texts=%v", tt.Texts())
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "async-switch-3-settled", tt)
+	}
+
+	// 4. Subsequent snapshot refresh for the already-loaded thread must NOT re-trigger reveal animation.
+	genAfterLoad := s.contentRevealGen
+	s.useSnapshot("async-1", domain.Snapshot{
+		Projects: projects,
+		Threads:  threads,
+		Runs:     runs,
+		Timeline: []domain.Entry{
+			{Seq: 1, ID: "a1-in", RunID: "r-a1", Kind: "input", Text: "排查线上定时任务堆积"},
+			{Seq: 2, ID: "a1-out", RunID: "r-a1", Kind: "assistant", Status: "completed", Text: "已定位到消费线程池阻塞导致任务堆积，并提交修复方案。"},
+		},
+	})
+	if s.contentRevealGen != genAfterLoad {
+		t.Fatal("subsequent snapshot updates on an already-loaded thread must not replay content reveal")
+	}
+
+	// 5. Switching back to already-loaded async-2 triggers immediate content reveal without skeleton.
+	row2, okRow2 := tt.AccessByRole(ui.RoleButton, "优化页面首屏渲染性能")
+	if !okRow2 {
+		t.Fatal("missing target sidebar row async-2")
+	}
+	tt.ClickAt(row2.Bounds.X+row2.Bounds.W*0.5, row2.Bounds.Y+row2.Bounds.H*0.5)
+	tt.Frame()
+	if s.contentRevealGen != genAfterLoad+1 {
+		t.Fatalf("expected switching to cached async-2 to bump contentRevealGen (%d -> %d)", genAfterLoad, s.contentRevealGen)
+	}
+	tt.Advance(60 * time.Millisecond)
+	if !s.contentRevealAnim.active || !tt.FramePending() {
+		t.Fatal("expected cached session switch to animate content reveal at 60ms")
+	}
+	tt.Advance(320 * time.Millisecond)
+	if s.contentRevealAnim.active || tt.FramePending() {
+		t.Fatal("expected cached session switch reveal to settle cleanly to 0 FPS")
+	}
+
+	// 6. ReduceMotion skips content reveal motion instantaneously.
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	s.selectThread(threads[0])
+	tt.Frame()
+	if s.contentRevealAnim.active {
+		t.Fatal("expected contentRevealAnim to skip immediately under ReduceMotion")
+	}
+}
+
+func TestLoadEarlierMessagesAnimation(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	thID := s.selected
+	v := s.session(thID)
+	v.older = true
+	v.history = []domain.Entry{
+		{Seq: 10, ID: "cur-in", RunID: "run-cur", Kind: "input", Text: "继续检查后面的性能瓶颈"},
+		{Seq: 11, ID: "cur-out", RunID: "run-cur", Kind: "assistant", Status: "completed", Text: "已经定位到缓存穿透问题。"},
+	}
+	s.snapshot.Runs = []domain.Run{
+		{ID: "run-old", ThreadID: thID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-30 * time.Minute), StartedAt: now.Add(-30 * time.Minute), FinishedAt: now.Add(-29 * time.Minute)},
+		{ID: "run-cur", ThreadID: thID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-10 * time.Minute), StartedAt: now.Add(-10 * time.Minute), FinishedAt: now.Add(-9 * time.Minute)},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(320 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("initial load-earlier button state should settle at 0 FPS")
+	}
+	if !tt.HasText("加载更早消息") {
+		t.Fatalf("expected '加载更早消息' button, texts=%v", tt.Texts())
+	}
+
+	dir := os.Getenv("AKIVLI_LOAD_OLDER_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "load-older-1-idle", tt)
+	}
+
+	// 1. Fetching state shows spinning loader + delayed breathing skeleton preview.
+	v.fetching = true
+	v.fetchingSince = time.Time{}
+	tt.Frame()
+	tt.Advance(140 * time.Millisecond)
+	if !tt.HasText("正在加载更早消息…") {
+		t.Fatalf("expected '正在加载更早消息…' while fetching, texts=%v", tt.Texts())
+	}
+	if !tt.FramePending() {
+		t.Fatal("expected spinning loader and skeleton preview to animate while fetching")
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "load-older-2-fetching", tt)
+	}
+
+	// 2. Deliver earlier messages -> triggers staggered cascading reveal animation!
+	s.applyLoadedHistory(v, app.History{
+		HasOlder: true,
+		Entries: []domain.Entry{
+			{Seq: 1, ID: "old-in", RunID: "run-old", Kind: "input", Text: "帮我分析线上接口慢查询"},
+			{Seq: 2, ID: "old-out", RunID: "run-old", Kind: "assistant", Status: "completed", Text: "慢查询集中在订单明细表缺少联合索引，已生成迁移脚本。"},
+		},
+	})
+	tt.Frame()
+	tt.Advance(90 * time.Millisecond)
+	if !v.olderReveal.active || !tt.FramePending() {
+		t.Fatal("expected newly loaded earlier messages to cascade-animate at 90ms")
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "load-older-3-mid-cascade", tt)
+	}
+
+	// 3. After stagger + reveal completes, settles strictly to 0 FPS!
+	tt.Advance(460 * time.Millisecond)
+	if v.olderReveal.active || tt.FramePending() {
+		t.Fatal("expected earlier messages cascade animation to settle cleanly to 0 FPS")
+	}
+	if !tt.HasText("慢查询集中在订单明细表缺少联合索引，已生成迁移脚本。") {
+		t.Fatalf("expected earlier message text visible after load, texts=%v", tt.Texts())
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "load-older-4-settled", tt)
+	}
+
+	// 4. ReduceMotion skips cascade animation instantaneously at 0 FPS.
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	s.applyLoadedHistory(v, app.History{
+		HasOlder: false,
+		Entries: []domain.Entry{
+			{Seq: 0, ID: "oldest-in", RunID: "run-old", Kind: "input", Text: "最早一条消息"},
+		},
+	})
+	tt.Frame()
+	if v.olderReveal.active || tt.FramePending() {
+		t.Fatal("expected 0 pending frames under ReduceMotion when loading earlier messages")
 	}
 }

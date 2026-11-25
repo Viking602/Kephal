@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -12,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 func TestMain(m *testing.M) {
@@ -1040,5 +1041,27 @@ func TestCodexCompactOnlyLifecycle(t *testing.T) {
 	})
 	if err != nil || out == nil || out.State != domain.Completed {
 		t.Fatalf("expected completed compact turn, got out=%+v err=%v", out, err)
+	}
+}
+
+func TestWrapCodexRPCErr(t *testing.T) {
+	if got := wrapCodexRPCErr("initialize", nil); got != nil {
+		t.Fatalf("expected nil, got %v", got)
+	}
+
+	rpcErr := &rpcError{Code: -32600, Message: "invalid params"}
+	if got := wrapCodexRPCErr("thread/resume", rpcErr); !errors.Is(got, rpcErr) || got.Error() != rpcErr.Error() {
+		t.Fatalf("expected rpcError preserved verbatim, got %v", got)
+	}
+
+	dlErr := wrapCodexRPCErr("initialize", context.DeadlineExceeded)
+	if !errors.Is(dlErr, context.DeadlineExceeded) || !strings.Contains(dlErr.Error(), "Codex initialize timed out") {
+		t.Fatalf("expected wrapped deadline error with method name, got %v", dlErr)
+	}
+
+	plain := errors.New("broken pipe")
+	genErr := wrapCodexRPCErr("thread/start", plain)
+	if !errors.Is(genErr, plain) || !strings.Contains(genErr.Error(), "Codex thread/start failed") {
+		t.Fatalf("expected wrapped generic error with method name, got %v", genErr)
 	}
 }

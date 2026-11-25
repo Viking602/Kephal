@@ -9,16 +9,16 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/streamjson"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/streamjson"
 )
 
-// TransportEnv selects how Akivili talks to AGY. The default is the ACP server
+// TransportEnv selects how Vortex talks to AGY. The default is the ACP server
 // (`agy acp`); "stream-json" restores the legacy print-mode adapter, which cannot show
 // reasoning text.
-const TransportEnv = "AKIVLI_AGY_TRANSPORT"
+const TransportEnv = "VORTEX_AGY_TRANSPORT"
 
 const agyRestriction = "Supports supervised, auto-accept edits, auto, and full-access modes."
 
@@ -84,6 +84,9 @@ func (a *ACPAdapter) commandName(cfg domain.RuntimeConfig) string {
 // flags in ACP mode; they are applied per session with session/set_config_option.
 func acpArgs(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error) {
 	args := []string{"acp"}
+	if t.Role == "title" {
+		return append(args, "--include-default-customizations=false"), nil
+	}
 	if domain.EffectiveMode(t.PermissionMode, cfg.Mode) == domain.ModeFullAccess {
 		args = append(args, "--dangerously-skip-permissions")
 	}
@@ -107,6 +110,11 @@ func desiredACPConfig(t domain.Thread, cfg domain.RuntimeConfig) acpDesired {
 	d.Model = strings.TrimSpace(t.Model)
 	if d.Model == "" {
 		d.Model = strings.TrimSpace(cfg.Model)
+	}
+	if t.Role == "title" {
+		d.Effort = domain.EffortLow
+		d.Mode = "default"
+		return d
 	}
 	d.Orchestrator = domain.IsOrchestratorModel(d.Model)
 	if !d.Orchestrator {
@@ -216,10 +224,23 @@ func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Si
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
 	}
-	env := acpEnv(spec.Config.Env)
+	envOverrides := spec.Config.Env
+	applyProfile := spec.Profile != nil && spec.Profile.CleanStartup && spec.Thread.Role != "title"
+	if applyProfile {
+		if len(spec.Profile.ExtraArgs) > 0 {
+			args = append(args, spec.Profile.ExtraArgs...)
+		}
+		if len(spec.Profile.Env) > 0 {
+			envOverrides = append(append([]domain.EnvVar(nil), spec.Config.Env...), spec.Profile.Env...)
+		}
+	}
+	env := acpEnv(envOverrides)
 	cwd := spec.Thread.Worktree
 	usePool := spec.Thread.ID != "" && spec.Thread.Role != "reviewer"
 	sig := acpLaunchSig(resolved, cwd, args, env)
+	if applyProfile && spec.Profile.Hash != "" {
+		sig = domain.Digest([]byte(sig + "\x00" + spec.Profile.Hash))
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		outcome, retry := a.executeAttempt(ctx, spec, sink, controls, resolved, cwd, args, env, sig, usePool, attempt == 0)

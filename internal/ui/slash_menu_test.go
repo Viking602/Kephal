@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -88,7 +88,7 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	settle := func() {
 		tester.Frame()
-		for elapsed := time.Duration(0); tester.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		for elapsed := time.Duration(0); tester.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
 			tester.Advance(16 * time.Millisecond)
 		}
 		if tester.FramePending() {
@@ -237,16 +237,12 @@ func TestNewSessionSlashMenuAndAgentSwitching(t *testing.T) {
 	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tester.Frame()
 
-	// Click the toolbar "Invoke skill" (`✨`) button on the new-session composer.
-	btn, ok := tester.AccessByRole(ui.RoleButton, s.tr("Invoke skill"))
-	if !ok {
-		t.Fatalf("expected Invoke skill toolbar button on new-session composer, texts=%v", tester.Texts())
-	}
-	tester.ClickAt(btn.Bounds.X+btn.Bounds.W/2, btn.Bounds.Y+btn.Bounds.H/2)
+	// Typing "$" on the new-session composer opens the Codex skill menu.
+	s.newDraft = "$"
 	tester.Frame()
 
 	if !tester.HasText("$frontend-design") {
-		t.Fatal("expected Codex skill menu to open when clicking Invoke skill on new-session canvas")
+		t.Fatalf("expected Codex skill menu to open when typing $ on new-session canvas, texts=%v", tester.Texts())
 	}
 	// Click skill -> attaches chip even with empty prompt, and Send button becomes enabled!
 	row, ok := tester.AccessByRole(ui.RoleButton, "frontend-design")

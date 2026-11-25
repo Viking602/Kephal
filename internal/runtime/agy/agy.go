@@ -13,14 +13,14 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/streamjson"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/streamjson"
 )
 
 // Codec decodes AGY's print-mode stream-json output. It backs the legacy transport
-// (StreamAdapter, AKIVLI_AGY_TRANSPORT=stream-json) and the CLI probes; live turns use the
+// (StreamAdapter, VORTEX_AGY_TRANSPORT=stream-json) and the CLI probes; live turns use the
 // ACP adapter in acp.go.
 type Codec struct{}
 
@@ -385,6 +385,18 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 					}
 				}
 			}
+			if agent.IsPlanToolName(title) {
+				if rawPlan, planStatus, ok := agent.DecodeStepsPlan(rawParams); ok {
+					out.Updates = append(out.Updates, agent.Update{
+						ID:     "agy-plan",
+						Kind:   "plan",
+						Title:  "Plan",
+						Text:   rawPlan,
+						Status: planStatus,
+					})
+				}
+				break
+			}
 			var parts []string
 			if params := cleanRawJSON(rawParams); params != "" {
 				parts = append(parts, params)
@@ -414,8 +426,8 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 			}
 			out.Updates = append(out.Updates, agent.Update{ID: id, Kind: "tool", Title: title, Text: strings.Join(parts, "\n"), Status: status})
 		case "plan", "task_plan", "todo", "checklist":
-			if rawPlan, ok := decodeAGYPlan(m.Step.Plan); ok {
-				out.Updates = []agent.Update{{ID: "agy-plan", Kind: "plan", Title: "Plan", Text: rawPlan, Status: status}}
+			if rawPlan, planStatus, ok := agent.DecodeStepsPlan(m.Step.Plan); ok {
+				out.Updates = []agent.Update{{ID: "agy-plan", Kind: "plan", Title: "Plan", Text: rawPlan, Status: planStatus}}
 			} else if txt := firstNonEmpty(m.Step.Text, m.Step.FullText, stepContent, decodeAGYText(m.Step.Plan)); txt != "" {
 				out.Updates = []agent.Update{{ID: id, Kind: "plan", Title: "Plan", Text: txt, Status: status, Append: m.Step.Text != ""}}
 			}
@@ -604,52 +616,6 @@ func decodeAGYCheckpoint(raw json.RawMessage) string {
 		return firstNonEmpty(cp.Summary, cp.Message)
 	}
 	return ""
-}
-
-func decodeAGYPlan(raw json.RawMessage) (string, bool) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return "", false
-	}
-	type rawPlanStep struct {
-		Step   string `json:"step"`
-		Title  string `json:"title"`
-		Text   string `json:"text"`
-		Status string `json:"status"`
-	}
-	var items []rawPlanStep
-	if json.Unmarshal(raw, &items) != nil {
-		var wrapper struct {
-			Steps []rawPlanStep `json:"steps"`
-		}
-		if json.Unmarshal(raw, &wrapper) != nil {
-			return "", false
-		}
-		items = wrapper.Steps
-	}
-	if len(items) == 0 {
-		return "", false
-	}
-	type planStep struct {
-		Step   string `json:"step"`
-		Status string `json:"status"`
-	}
-	steps := make([]planStep, 0, len(items))
-	for _, ps := range items {
-		lbl := firstNonEmpty(ps.Step, ps.Title, ps.Text)
-		if lbl == "" {
-			continue
-		}
-		steps = append(steps, planStep{Step: lbl, Status: ps.Status})
-	}
-	if len(steps) == 0 {
-		return "", false
-	}
-	b, err := json.Marshal(map[string]any{"steps": steps})
-	if err != nil {
-		return "", false
-	}
-	return string(b), true
 }
 
 func firstNonEmpty(vals ...string) string {

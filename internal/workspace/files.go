@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 const MaxFile = 512 << 10
@@ -188,7 +188,7 @@ func SaveFile(dir, rel, expected, text string) (File, error) {
 	if domain.Digest(current) != expected || isBinary(current) {
 		return File{}, fmt.Errorf("%w: file changed on disk; reload or compare before saving", domain.ErrConflict)
 	}
-	temp := filepath.Join(filepath.Dir(name), ".akivli-"+domain.ID()+".tmp")
+	temp := filepath.Join(filepath.Dir(name), ".vortex-"+domain.ID()+".tmp")
 	w, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
 	if err != nil {
 		return File{}, err

@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
 )
 
 func TestParseAGYUsageJSON(t *testing.T) {

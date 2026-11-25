@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 // SplitArgs splits a command-line argument string into argv tokens without invoking a shell.

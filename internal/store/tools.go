@@ -3,7 +3,7 @@ package store
 import (
 	"fmt"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func (c *Command) SendNote(run domain.Run, t domain.Task, target, body string) (domain.Entry, error) {

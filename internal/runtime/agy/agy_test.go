@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestHeadlessPermissionFailureAndExplicitResume(t *testing.T) {

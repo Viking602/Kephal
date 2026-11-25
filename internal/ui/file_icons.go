@@ -14,7 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	mmd "github.com/egoist/mygo/ui/markdown"
@@ -206,6 +206,25 @@ var (
 		<path d="M6 2.8h8.2L19.2 7.8v13.4a1.2 1.2 0 0 1-1.2 1.2H6a1.2 1.2 0 0 1-1.2-1.2V4A1.2 1.2 0 0 1 6 2.8Z" stroke="#DC2626" stroke-width="2" stroke-linejoin="round"/>
 		<path d="M14 2.8V8h5.2" stroke="#DC2626" stroke-width="2" stroke-linejoin="round"/>
 		<path d="M8.5 14.5h7M8.5 17.5h4.5" stroke="#DC2626" stroke-width="2" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconSheet = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M6 2.8h8.2L19.2 7.8v13.4a1.2 1.2 0 0 1-1.2 1.2H6a1.2 1.2 0 0 1-1.2-1.2V4A1.2 1.2 0 0 1 6 2.8Z" stroke="#16A34A" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M14 2.8V8h5.2" stroke="#16A34A" stroke-width="2" stroke-linejoin="round"/>
+		<rect x="7.8" y="11.2" width="8.4" height="7.4" rx="1" stroke="#16A34A" stroke-width="1.6"/>
+		<path d="M7.8 14.9h8.4M12 11.2v7.4" stroke="#16A34A" stroke-width="1.5"/>
+	</svg>`))
+
+	fileIconDoc = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<path d="M6 2.8h8.2L19.2 7.8v13.4a1.2 1.2 0 0 1-1.2 1.2H6a1.2 1.2 0 0 1-1.2-1.2V4A1.2 1.2 0 0 1 6 2.8Z" stroke="#2563EB" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M14 2.8V8h5.2" stroke="#2563EB" stroke-width="2" stroke-linejoin="round"/>
+		<path d="M8.4 12.2h7.2M8.4 15.2h7.2M8.4 18.2h4.6" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round"/>
+	</svg>`))
+
+	fileIconSlide = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+		<rect x="3" y="4.5" width="18" height="12.5" rx="2.2" stroke="#EA580C" stroke-width="2"/>
+		<path d="M8.2 13.5v-3M12 13.5v-5M15.8 13.5v-2" stroke="#EA580C" stroke-width="2" stroke-linecap="round"/>
+		<path d="M12 17v3.2M8.5 20.2h7" stroke="#EA580C" stroke-width="1.9" stroke-linecap="round"/>
 	</svg>`))
 
 	fileIconLock = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
@@ -408,9 +427,31 @@ func fileIconForPath(filePath string) *ui.SVG {
 		return fileIconImage
 	case ".pdf":
 		return fileIconPDF
+	case ".xlsx", ".xls", ".xlsm", ".xlsb", ".csv", ".tsv", ".ods", ".numbers":
+		return fileIconSheet
+	case ".docx", ".doc", ".rtf", ".odt", ".pages":
+		return fileIconDoc
+	case ".pptx", ".ppt", ".odp", ".key":
+		return fileIconSlide
 	default:
 		return fileIconGeneric
 	}
+}
+
+// isExternalOpenFilePath reports whether a file format is binary/document/media that
+// cannot be edited inside Vortex's text editor and should open directly in the OS default app.
+func isExternalOpenFilePath(filePath string) bool {
+	ext := strings.ToLower(path.Ext(strings.ReplaceAll(strings.TrimSpace(filePath), `\`, `/`)))
+	switch ext {
+	case ".xlsx", ".xls", ".xlsm", ".xlsb", ".ods", ".numbers",
+		".docx", ".doc", ".rtf", ".odt", ".pages",
+		".pptx", ".ppt", ".odp", ".key",
+		".pdf",
+		".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".dmg", ".pkg",
+		".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a":
+		return true
+	}
+	return false
 }
 
 // fileIconView renders a full-color file-type icon element for lists, tool rows, and file headers.
@@ -480,6 +521,12 @@ func (s *desktop) openMarkdownLink(t domain.Thread, dest string) {
 	absPath, relPath, inWT := resolveFilePathForThread(parsed.Path, t.Worktree)
 	if absPath != "" && isPreviewableImagePath(absPath) {
 		s.openImageFile(absPath, "")
+		return
+	}
+	if absPath != "" && isExternalOpenFilePath(absPath) {
+		if err := mygo.Shell.OpenPath(absPath); err != nil {
+			s.openFolderInOS(absPath)
+		}
 		return
 	}
 	if inWT && t.ID != "" {
@@ -771,11 +818,12 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	o := &(*st).opts
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	now := c.Now()
-	displaySrc := src
+	normSrc := normalizeMarkdownDirectives(src)
+	displaySrc := normSrc
 	pacing := false
 	usePacer := p.Smoothing == lmarkdown.Silky || p.Animated || (*st).pacer.liveSeen
 	if usePacer {
-		displaySrc, pacing = (*st).pacer.step(now, src, p.Animated, reduceMotion)
+		displaySrc, pacing = (*st).pacer.step(now, normSrc, p.Animated, reduceMotion)
 		if pacing {
 			c.AnimationFrame()
 		}
@@ -813,7 +861,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				if m.Item(s.tr("Preview image")).Chosen() {
 					s.openImageFile(absPath, "")
 				}
-			} else if inWT && t.ID != "" {
+			} else if inWT && t.ID != "" && !isExternalOpenFilePath(absPath) {
 				if m.Item(s.tr("Open file")).Chosen() {
 					s.prefs.ShowWorkspace = true
 					s.page = 0

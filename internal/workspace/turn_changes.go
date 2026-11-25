@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 const (

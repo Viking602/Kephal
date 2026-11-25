@@ -1,4 +1,4 @@
-module akivli
+module vortex
 
 go 1.27.4
 

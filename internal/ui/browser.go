@@ -5,9 +5,9 @@ import (
 	"image/png"
 	"strings"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
-	"akivli/internal/workspace/webcheck"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/workspace/webcheck"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/choice"

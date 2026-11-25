@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"sync"
 
-	"akivli/internal/domain"
-	"akivli/internal/ipc"
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
 	"github.com/egoist/mygo/plugins/terminal"
 )
 

@@ -259,7 +259,7 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 			}
 			// Not a table after all: scan the buffered header line as normal prose.
 			hasPipeHeader = false
-			scanInlineLine(src, pipeHeaderStart, ls, false, addSpan)
+			scanInlineLine(src, pipeHeaderStart, ls, false, false, addSpan)
 			prevWasProse = true
 		}
 
@@ -432,7 +432,7 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 		}
 
 		// 8. Normal line: scan inline Markdown constructs.
-		if hold := scanInlineLine(src, ls, le, streaming && !hasNL, addSpan); hold >= 0 {
+		if hold := scanInlineLine(src, ls, le, streaming && !hasNL, streaming, addSpan); hold >= 0 {
 			return holdAt(hold)
 		}
 
@@ -443,7 +443,7 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 	// If the document ended on a buffered potential table header line without a delimiter
 	// row (when !streaming), scan its inline syntax normally.
 	if hasPipeHeader {
-		scanInlineLine(src, pipeHeaderStart, len(src), false, addSpan)
+		scanInlineLine(src, pipeHeaderStart, len(src), false, false, addSpan)
 	}
 
 	return plan
@@ -451,9 +451,10 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 
 // scanInlineLine scans a single non-table, non-fence line [ls, le) for inline Markdown
 // constructs (code spans, links/images, emphasis/strikethrough/math delimiters, inline HTML,
-// trailing escapes). If streamingTail is true and the line ends in an incomplete construct,
-// it returns the byte offset to hold back at; otherwise it returns -1.
-func scanInlineLine(src string, ls, le int, streamingTail bool, addSpan func(start, end, visual int)) int {
+// custom agent directives, trailing escapes). If streamingTail (or streamingDoc for multi-line
+// directives) is true and an incomplete construct is encountered, it returns the byte offset
+// to hold back at; otherwise it returns -1.
+func scanInlineLine(src string, ls, le int, streamingTail, streamingDoc bool, addSpan func(start, end, visual int)) int {
 	type openDelim struct {
 		ch  byte
 		n   int
@@ -694,6 +695,21 @@ func scanInlineLine(src string, ls, le int, streamingTail bool, addSpan func(sta
 			continue
 		}
 
+		// Proprietary agent Markdown directives (`:codex-file-citation{...}`, `::codex-...{...}`, `:file-citation{...}`).
+		// Hold back incomplete directives (including multi-line attribute blocks) while streaming so raw syntax never flashes.
+		if c == ':' {
+			if streamingDoc && isPartialDirectivePrefix(src, ls, i, len(src)) {
+				return i
+			}
+			if _, end, ok := matchCompleteMarkdownDirective(src, ls, i); ok {
+				if end <= le {
+					addSpan(i, end, 12)
+					i = end
+					continue
+				}
+			}
+		}
+
 		// Bare trailing `!` at end of streaming line could start `![alt](img)`.
 		if c == '!' && i+1 >= le && streamingTail {
 			// Only hold if preceded by start-of-line or space (don't stall normal exclamation marks "完成!").
@@ -828,8 +844,8 @@ func isCompletePipeTableRow(trim string, expectedCols int) bool {
 	if countTableCells(s) < expectedCols {
 		return false
 	}
-	// Verify every cell has balanced inline syntax (no unclosed links, code, bold, etc.).
-	if hold := scanInlineLine(s, 0, len(s), true, func(int, int, int) {}); hold >= 0 {
+	// Verify every cell has balanced inline syntax (no unclosed links, code, bold, directives, etc.).
+	if hold := scanInlineLine(s, 0, len(s), true, true, func(int, int, int) {}); hold >= 0 {
 		return false
 	}
 	return true

@@ -8,11 +8,11 @@ import (
 	"strings"
 	"sync"
 
-	"akivli/internal/domain"
-	"akivli/internal/ipc"
-	agent "akivli/internal/runtime"
-	"akivli/internal/store"
-	"akivli/internal/workspace"
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
+	"vortex/internal/workspace"
 )
 
 type toolsState struct {
@@ -161,7 +161,7 @@ func (a *App) toolReadArtifact(thread string, p ToolParams) (any, error) {
 		}
 	}
 	if artifact.Size > 112<<10 {
-		return nil, fmt.Errorf("artifact exceeds the MCP response limit; inspect %s in akivli", artifact.ID)
+		return nil, fmt.Errorf("artifact exceeds the MCP response limit; inspect %s in vortex", artifact.ID)
 	}
 	data, err := workspace.LoadArtifact(a.dataDir, artifact)
 	return json.RawMessage(data), err

@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
-	"akivli/internal/workspace"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/workspace"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -1303,7 +1303,7 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 	canClone := raw != "" && !s.picker.submitting
 	placeholder := s.tr("https://github.com/owner/repo.git")
 	if isGitHub {
-		placeholder = s.tr("owner/repo (e.g. org/akivili)")
+		placeholder = s.tr("owner/repo (e.g. org/vortex)")
 	}
 
 	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {

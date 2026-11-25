@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 const (

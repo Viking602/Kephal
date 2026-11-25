@@ -11,11 +11,12 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/ipc"
-	agent "akivli/internal/runtime"
-	"akivli/internal/store"
-	"akivli/internal/workspace"
+	"vortex/internal/domain"
+	"vortex/internal/extensions"
+	"vortex/internal/ipc"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
+	"vortex/internal/workspace"
 )
 
 const (
@@ -28,6 +29,7 @@ type App struct {
 	db            *store.Store
 	adapters      map[string]agent.Adapter
 	settings      domain.RuntimeSettings
+	extensions    domain.ExtensionSettings
 	cancel        context.CancelFunc
 	mu            sync.Mutex
 	active        map[string]chan agent.Control
@@ -73,7 +75,12 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		slog.Warn("load runtime settings, using defaults", "error", err)
 		settings = domain.DefaultRuntimeSettings()
 	}
-	a := &App{dataDir: dataDir, db: db, adapters: adapters, settings: settings, cancel: cancel,
+	extSettings, err := extensions.LoadSettings(dataDir)
+	if err != nil {
+		slog.Warn("load extension settings, using defaults", "error", err)
+		extSettings = domain.DefaultExtensionSettings()
+	}
+	a := &App{dataDir: dataDir, db: db, adapters: adapters, settings: settings, extensions: extSettings, cancel: cancel,
 		active: make(map[string]chan agent.Control), done: make(chan struct{}),
 		terminals:     terminals{sessions: make(map[string]*terminalSession)},
 		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
@@ -131,8 +138,9 @@ type TextParams struct {
 	Skills      []domain.SkillInvocation `json:"Skills,omitempty"`
 }
 type RuntimeCommandsParams struct {
-	Runtime  string `json:"Runtime"`
-	Worktree string `json:"Worktree,omitempty"`
+	Runtime     string `json:"Runtime"`
+	Worktree    string `json:"Worktree,omitempty"`
+	ProjectPath string `json:"ProjectPath,omitempty"`
 }
 type RunParams struct{ RunID string }
 type EditRunParams struct{ RunID, Text string }
@@ -175,7 +183,7 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	}
 	switch req.Method {
 	case "ping":
-		return ConnectInfo{Version: "0.1.0", Backend: "akivli"}, nil
+		return ConnectInfo{Version: "0.1.0", Backend: "vortex"}, nil
 	case "snapshot":
 		p, err := params[ThreadParams](req)
 		if err != nil {
@@ -209,6 +217,30 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		return a.runtimeCommands(p), nil
 	case "settings.get":
 		return a.settingsState(a.runtimeSettings()), nil
+	case "extensions.get":
+		p, err := params[ExtensionsQueryParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.buildExtensionsState(a.extensionSettings(), p.Worktree, p.ProjectPath, p.IncludeHost), nil
+	case "extensions.probe_mcp":
+		p, err := params[domain.MCPServerConfig](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.probeMCPServer(ctx, p), nil
+	case "extensions.test_hook":
+		p, err := params[TestHookParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.testExtensionHook(ctx, p), nil
+	case "extensions.skill.read":
+		p, err := params[SkillContentParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.readSkillContent(p)
 	case "usage.stats":
 		return a.db.UsageStats(ctx, time.Now())
 	case "runtime.install.status":
@@ -254,6 +286,12 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		review.Stale = task.SnapshotID != review.SnapshotID || task.EvidenceID != review.EvidenceID ||
 			(review.Verdict.Decision == "accepted" && task.State != domain.TaskReady && task.State != domain.TaskAccepted)
 		return review, nil
+	case "thread.generate_title":
+		p, err := params[GenerateTitleParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.generateThreadTitle(ctx, p)
 	case "shutdown":
 		return a.beginShutdown(ctx, true)
 	}
@@ -454,6 +492,14 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.create(ctx, req.CommandID, p, save)
+	case "thread.rename":
+		p, err := params[RenameThreadParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return save(func(c *store.Command) (any, error) {
+			return c.SetThreadTitle(p.ThreadID, p.Title, "")
+		})
 	case "thread.mode":
 		p, err := params[ThreadModeParams](req)
 		if err != nil {
@@ -534,6 +580,54 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.saveSettings(p)
+	case "extensions.save":
+		p, err := params[domain.ExtensionSettings](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.saveExtensionSettings(p, "", "", true)
+	case "extensions.skill.create":
+		p, err := params[CreateSkillParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.createExtensionSkill(p)
+	case "extensions.skill.import":
+		p, err := params[ImportSkillParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.importExtensionSkill(p)
+	case "extensions.skill.delete":
+		p, err := params[DeleteSkillParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.deleteExtensionSkill(p)
+	case "extensions.plugin.import":
+		p, err := params[ImportPluginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.importExtensionPlugin(p)
+	case "extensions.plugin.delete":
+		p, err := params[DeletePluginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.deleteExtensionPlugin(p)
+	case "extensions.skill.save_content":
+		p, err := params[SkillContentParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.saveSkillContent(p)
+	case "extensions.mcp.import_json":
+		p, err := params[ImportMCPJSONParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.importMCPJSON(p)
 	case "runtime.install":
 		p, err := params[InstallParams](req)
 		if err != nil {

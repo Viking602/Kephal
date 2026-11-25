@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 // The test binary doubles as a fake `agy acp` server when AKIVLI_FAKE_ACP is set.

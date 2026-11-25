@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -474,7 +474,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 			{"v3-particle-effects-light", false},
 			{"v3-particle-effects-dark", true},
 		} {
-			p := resolvePalette("cobalt", tc.dark, ui.Preferences{})
+			p := resolvePalette("spring-missive", tc.dark, ui.Preferences{})
 			type effectSpec struct {
 				key   string
 				zh    string

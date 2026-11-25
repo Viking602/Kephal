@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
-	"akivli/internal/workspace"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+	"vortex/internal/workspace"
 )
 
 func (a *App) reviewPrompt(r domain.Run, artifact domain.Artifact) (string, error) {

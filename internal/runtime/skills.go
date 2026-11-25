@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 // Frontmatter holds parsed metadata from a SKILL.md or custom command .md header.
@@ -233,7 +233,7 @@ func BuiltinCommandsForRuntime(runtimeID string) []domain.AgentCommand {
 		{Name: "model", Description: "Switch model, thinking level, or agent", Kind: domain.CommandKindSlash, Scope: "host", Source: rt, HostAction: "model"},
 		{Name: "effort", Description: "Set thinking effort level", ArgumentHint: "<low|medium|high|xhigh|max|ultra>", Kind: domain.CommandKindSlash, Scope: "host", Source: rt, HostAction: "effort"},
 		{Name: "diff", Description: "Open workspace file changes and diff review", Kind: domain.CommandKindSlash, Scope: "host", Source: rt, HostAction: "diff"},
-		{Name: "settings", Description: "Open Akivili settings", Kind: domain.CommandKindSlash, Scope: "host", Source: rt, HostAction: "settings"},
+		{Name: "settings", Description: "Open Vortex settings", Kind: domain.CommandKindSlash, Scope: "host", Source: rt, HostAction: "settings"},
 	}
 	switch rt {
 	case "codex":

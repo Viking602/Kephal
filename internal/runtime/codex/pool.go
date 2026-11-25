@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	"akivli/internal/runtime/stdio"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	"vortex/internal/runtime/stdio"
 )
 
 const (

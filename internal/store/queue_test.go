@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestQueueEditCancelAndPromoteToSteer(t *testing.T) {

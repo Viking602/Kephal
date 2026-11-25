@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
+	"vortex/internal/app"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -201,8 +201,16 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		levels = s.pickerEffortsForModel(opts.RuntimeID, orchResolved.PlannerModel)
 		effActive = orchResolved.PlannerEffort
 	}
-	isUltra := len(levels) > 0 && effActive == domain.EffortUltra
+	isUltra := !opts.ModelOnly && len(levels) > 0 && effActive == domain.EffortUltra
 	committedSpec := agentColors(opts.RuntimeID, p.Dark)
+	if opts.ModelOnly && opts.RuntimeID == "" {
+		committedSpec = agentColorSpec{
+			Acc:      p.Accent,
+			Acc2:     p.PrimaryFill,
+			GradFrom: p.PrimaryFill,
+			GradTo:   p.AccentFill,
+		}
+	}
 
 	// Normalize legacy QuickOpen flag straight into the unified FullOpen popover.
 	if opts.QuickOpen != nil && *opts.QuickOpen {
@@ -244,6 +252,13 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		effDisplay = s.effortLabel(effActive)
 	}
 	triggerLabel := shownModel + " " + effDisplay
+	if opts.ModelOnly {
+		if opts.TriggerLabel != "" {
+			triggerLabel = opts.TriggerLabel
+		} else {
+			triggerLabel = shownModel
+		}
+	}
 
 	// ── Collapsed Capsule Trigger (H=26, R=13, Section 3.3, R-22, R-28) ──
 	btn := ui.ButtonBase(c.Key(opts.Key)).Label(triggerLabel).
@@ -304,6 +319,25 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 	animMiniFrac := clampF32(btn.AnimateTo("cap-mini", miniFrac, ui.Smooth), 0.22, 1.0)
 
 	btn.Children(func() {
+		if opts.ModelOnly {
+			if opts.TriggerLabel != "" {
+				ui.Box(c).Size(18, 18).Radius(5).Center().Background(p.AccentSurface).Shrink(0).Children(func() {
+					ui.Icon(c, lucide.Sparkles()).FontSize(11).TextColor(p.Accent)
+				})
+				ui.Text(c, opts.TriggerLabel).FontSize(11.5).FontWeight(600).TextColor(p.Text).
+					SingleLine().Ellipsis("…").MinWidth(0)
+			} else {
+				agentTileBadge(c, opts.RuntimeID, p.Dark, 18, popOpen)
+				ui.Text(c, shownModel).FontSize(11.5).FontWeight(600).TextColor(p.Text).
+					SingleLine().Ellipsis("…").MinWidth(0)
+			}
+			chev := ui.Icon(c, lucide.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+			if chevRot != 0 {
+				chev.Rotate(chevRot)
+			}
+			return
+		}
+
 		// 18×18 distinct agent tile badge (R-14, R-28)
 		agentTileBadge(c, opts.RuntimeID, p.Dark, 18, popOpen)
 
@@ -412,7 +446,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		)
 		middleH := float32(308)
 		deckH := float32(108)
-		if isOrch {
+		if opts.ModelOnly {
+			deckH = 0
+		} else if isOrch {
 			middleH = 278
 			deckH = 186
 		}
@@ -545,6 +581,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 				}
 				models := s.runtimeModels(rt)
 				for _, m := range models {
+					if opts.ExcludeOrchestrator && s.isAGYOrchestrator(rt, m.ID) {
+						continue
+					}
 					mHit := strings.Contains(strings.ToLower(m.Name), query) ||
 						strings.Contains(strings.ToLower(m.ID), query) ||
 						strings.Contains(strings.ToLower(m.ResolvedID), query) ||
@@ -597,7 +636,14 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		}
 
 		modelsForRT := func(rt string) []domain.ModelInfo {
-			models := append([]domain.ModelInfo(nil), s.runtimeModels(rt)...)
+			raw := s.runtimeModels(rt)
+			models := make([]domain.ModelInfo, 0, len(raw))
+			for _, m := range raw {
+				if opts.ExcludeOrchestrator && s.isAGYOrchestrator(rt, m.ID) {
+					continue
+				}
+				models = append(models, m)
+			}
 			if rt == opts.RuntimeID && activeModel != "" && !s.hasLiveModel(rt, activeModel) {
 				models = append([]domain.ModelInfo{{ID: activeModel, Name: activeModel}}, models...)
 			}
@@ -799,6 +845,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 										opts.OnSelectModel(chosen.rt, chosen.modelID)
 									}
 									s.modelSearch = ""
+									if opts.ModelOnly {
+										closeAll()
+									}
 									return true
 								}
 								if len(kbItems) > 0 && (strings.TrimSpace(tk.Text()) == "" || exactMatch) {
@@ -812,6 +861,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 										opts.OnSelectModel(chosen.rt, chosen.modelID)
 									}
 									s.modelSearch = ""
+									if opts.ModelOnly {
+										closeAll()
+									}
 									return true
 								}
 								if raw := strings.TrimSpace(tk.Text()); raw != "" && opts.OnSelectModel != nil {
@@ -821,6 +873,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									}
 									opts.OnSelectModel(targetRT, raw)
 									s.modelSearch = ""
+									if opts.ModelOnly {
+										closeAll()
+									}
 									return true
 								}
 							}
@@ -834,7 +889,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							}
 							clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(10.5).TextColor(p.TextMuted) }).
 								OnClick(func() { s.modelSearch = ""; s.modelSearchFocus = true })
-						} else {
+						} else if !opts.ModelOnly {
 							ui.Row(c).Height(20).Padding(0, 6).Radius(5).Center().
 								Background(kbdBg).Border(1, kbdBd).Shrink(0).Children(func() {
 								ui.Text(c, "Ctrl M").Font(defaultAppFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
@@ -1258,7 +1313,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								})
 
 								ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-									ui.Text(c, effCountText).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+									if !opts.ModelOnly {
+										ui.Text(c, effCountText).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+									}
 									if !opts.ReadOnly && (fav || rowHovered) {
 										stTip := s.tr("Add to favorites")
 										if fav {
@@ -1289,7 +1346,11 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									closeAll()
 								} else if opts.OnSelectModel != nil {
 									// R-29: clicking model commits; keep popover open so user can adjust slider right away (R-15)!
+									// In ModelOnly mode there is no thinking deck, so commit & close in one click.
 									opts.OnSelectModel(rt, m.ID)
+									if opts.ModelOnly {
+										closeAll()
+									}
 								}
 							}
 						}
@@ -1368,6 +1429,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 													opts.OnSelectModel(targetRT, raw)
 												}
 												s.modelSearch = ""
+												if opts.ModelOnly {
+													closeAll()
+												}
 											})
 										})
 									}
@@ -1540,96 +1604,99 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 				})
 
 				// ─── ZONE 3: Fixed Bottom Thinking Deck (Height 108, ALWAYS committed model; R-15..R-24, R-29) ───
-				deck := ui.Column(c.Key(opts.Key+"-thinking-deck")).FillWidth().Height(deckH).
-					Padding(10, 12, 10, 12).Gap(4).Shrink(0).Clip()
+				if !opts.ModelOnly {
+					deck := ui.Column(c.Key(opts.Key+"-thinking-deck")).FillWidth().Height(deckH).
+						Padding(10, 12, 10, 12).Gap(4).Shrink(0).Clip()
 
-				deckBrand := deck.AnimateColor("deck-brand", committedSpec.Acc2, ui.Animation{
-					Duration:  240 * time.Millisecond,
-					Oklab:     true,
-					NonMotion: true,
-				})
-				deckFadeAnim := deck.AnimateTo("deck-fade", float32(s.modelDeckSwitchGen), ui.Animation{
-					Duration: 240 * time.Millisecond,
-				})
-				deckDelta := absF32(float32(s.modelDeckSwitchGen) - deckFadeAnim)
+					deckBrand := deck.AnimateColor("deck-brand", committedSpec.Acc2, ui.Animation{
+						Duration:  240 * time.Millisecond,
+						Oklab:     true,
+						NonMotion: true,
+					})
+					deckFadeAnim := deck.AnimateTo("deck-fade", float32(s.modelDeckSwitchGen), ui.Animation{
+						Duration: 240 * time.Millisecond,
+					})
+					deckDelta := absF32(float32(s.modelDeckSwitchGen) - deckFadeAnim)
 
-				deck.Draw(func(pt *ui.Painter, r ui.Rect) {
-					topA := float32(0.045)
-					if p.Dark {
-						topA = 0.06
-					}
-					pt.FillGradient(r, ui.LinearGradient{
-						Angle: 180,
-						Stops: []ui.GradientStop{
-							{Color: deckBrand.Alpha(topA), At: 0},
-							{Color: p.Surface.Alpha(0.02), At: 1},
-						},
-					}, 0)
-					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}, deckDivider, 0)
-				})
-
-				deck.Children(func() {
-					inner := ui.Column(c).FillWidth().Grow(1).Gap(4)
-					if opts.ReadOnly {
-						inner.Opacity(0.50)
-					} else if !reduceMotion && deckDelta > 0.01 {
-						// Smooth 240ms crossfade when committed model changes (Section 3.7, R-47).
-						inner.Opacity(clampF32(1.0-deckDelta*0.65, 0.35, 1.0))
-					}
-					inner.Children(func() {
-						if isOrch {
-							s.orchestratorStudioDeck(c, p, opts.Key+"-orch", opts.RuntimeID, effModelID, opts.Orchestrator, opts.ReadOnly, opts.Disabled, opts.OnSelectOrchestrator)
-							return
+					deck.Draw(func(pt *ui.Painter, r ui.Rect) {
+						topA := float32(0.045)
+						if p.Dark {
+							topA = 0.06
 						}
-						// Row 1 (H=24): "思考等级" · 18px agent tile · committed model name · Spacer · [🔒 只读] · effort name
-						ui.Row(c).FillWidth().Height(24).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
-							ui.Text(c, s.tr("Thinking level")).FontSize(12).FontWeight(520).TextColor(p.TextMuted).SingleLine().Shrink(0)
-							agentTileBadge(c, opts.RuntimeID, p.Dark, 18, false)
-							ui.Text(c, shownModel).FontSize(13).FontWeight(650).TextColor(p.Text).
-								SingleLine().Ellipsis("…").MinWidth(0)
-							ui.Spacer(c)
-							if opts.ReadOnly {
-								ui.Text(c, s.tr("Read-only badge")).FontSize(11).FontWeight(560).
-									TextColor(p.Warning).SingleLine().Shrink(0)
-							}
-							effLabelCol := committedSpec.Acc
-							if isUltra {
-								effLabelCol = p.Accent2
-							}
-							ui.Text(c, effDisplay).FontSize(12.5).FontWeight(650).TextColor(effLabelCol).SingleLine().Shrink(0)
-						})
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 180,
+							Stops: []ui.GradientStop{
+								{Color: deckBrand.Alpha(topA), At: 0},
+								{Color: p.Surface.Alpha(0.02), At: 1},
+							},
+						}, 0)
+						pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}, deckDivider, 0)
+					})
 
-						// Row 2: Flow Capsule slider (or full-width "默认" pill for no-effort models)
-						s.flowCapsuleSlider(c, p, opts.Key+"-flow", opts.RuntimeID, levels, effActive, defEff, opts.ReadOnly, opts.Disabled, func(next domain.EffortLevel) {
-							if opts.OnSelectEffort != nil {
-								opts.OnSelectEffort(next)
+					deck.Children(func() {
+						inner := ui.Column(c).FillWidth().Grow(1).Gap(4)
+						if opts.ReadOnly {
+							inner.Opacity(0.50)
+						} else if !reduceMotion && deckDelta > 0.01 {
+							// Smooth 240ms crossfade when committed model changes (Section 3.7, R-47).
+							inner.Opacity(clampF32(1.0-deckDelta*0.65, 0.35, 1.0))
+						}
+						inner.Children(func() {
+							if isOrch {
+								s.orchestratorStudioDeck(c, p, opts.Key+"-orch", opts.RuntimeID, effModelID, opts.Orchestrator, opts.ReadOnly, opts.Disabled, opts.OnSelectOrchestrator)
+								return
 							}
+							// Row 1 (H=24): "思考等级" · 18px agent tile · committed model name · Spacer · [🔒 只读] · effort name
+							ui.Row(c).FillWidth().Height(24).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+								ui.Text(c, s.tr("Thinking level")).FontSize(12).FontWeight(520).TextColor(p.TextMuted).SingleLine().Shrink(0)
+								agentTileBadge(c, opts.RuntimeID, p.Dark, 18, false)
+								ui.Text(c, shownModel).FontSize(13).FontWeight(650).TextColor(p.Text).
+									SingleLine().Ellipsis("…").MinWidth(0)
+								ui.Spacer(c)
+								if opts.ReadOnly {
+									ui.Text(c, s.tr("Read-only badge")).FontSize(11).FontWeight(560).
+										TextColor(p.Warning).SingleLine().Shrink(0)
+								}
+								effLabelCol := committedSpec.Acc
+								if isUltra {
+									effLabelCol = p.Accent2
+								}
+								ui.Text(c, effDisplay).FontSize(12.5).FontWeight(650).TextColor(effLabelCol).SingleLine().Shrink(0)
+							})
+
+							// Row 2: Flow Capsule slider (or full-width "默认" pill for no-effort models)
+							s.flowCapsuleSlider(c, p, opts.Key+"-flow", opts.RuntimeID, levels, effActive, defEff, opts.ReadOnly, opts.Disabled, func(next domain.EffortLevel) {
+								if opts.OnSelectEffort != nil {
+									opts.OnSelectEffort(next)
+								}
+							})
 						})
 					})
-				})
+				}
 
-				// ─── Floating Opaque Overlay 1: ⋯ Agent Context Menu (R-05, R-27, R-50) ───
+				// ─── Floating Liquid Glass Overlay 1: ⋯ Agent Context Menu (R-05, R-27, R-50) ───
 				if s.modelAgentMenuRT != "" && !opts.ReadOnly {
 					menuRT := s.modelAgentMenuRT
 					pinned := s.isAgentPinned(menuRT)
 					canHide := menuRT != opts.RuntimeID
 					ui.Column(c.Key(opts.Key+"-agent-menu")).Absolute().Top(searchH+28).Right(8).
-						Width(156).Padding(4).Gap(2).Radius(9).
-						Background(p.PanelOpaque).Border(1, p.BorderStrong).
-						Shadow(0, 12, 30, 0, panelShadow).Children(func() {
+						Width(164).Padding(5).Gap(2).Radius(12).
+						Material(liquidDropdownMaterial(p, s.themeWave.active)).
+						Border(1, liquidGlassBorder(p)).
+						Shadow(0, 14, 34, 0, liquidGlassShadow(p)).Clip().Children(func() {
 						// Pin / Unpin to favorites
 						pinLbl := "★ " + s.tr("Pin to favorites")
 						if pinned {
 							pinLbl = "★ " + s.tr("Unpin from favorites")
 						}
 						pinBtn := ui.ButtonBase(c.Key(opts.Key+"-am-pin")).Label(pinLbl).
-							FillWidth().Height(24).Padding(0, 9).Radius(6).AlignItems(ui.Center).Justify(ui.Start).
-							Cursor(ui.CursorPointer).Background(p.WarningFill.Alpha(0.14)).Transition(p.Transition)
+							FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
+							Cursor(ui.CursorPointer).Background(p.WarningFill.Alpha(0.14)).Border(1, p.WarningFill.Alpha(0.24)).Transition(p.Transition)
 						if pinBtn.Hovered() {
-							pinBtn.Background(p.WarningFill.Alpha(0.22))
+							pinBtn.Background(p.WarningFill.Alpha(0.22)).Border(1, p.WarningFill.Alpha(0.36))
 						}
 						pinBtn.Children(func() {
-							ui.Text(c, pinLbl).FontSize(11).FontWeight(560).TextColor(p.Warning).SingleLine()
+							ui.Text(c, pinLbl).FontSize(11.5).FontWeight(560).TextColor(p.Warning).SingleLine()
 						}).OnClick(func() {
 							s.togglePinAgent(menuRT)
 							s.modelAgentMenuRT = ""
@@ -1637,18 +1704,16 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 						// Hide in rail
 						hideBtn := ui.ButtonBase(c.Key(opts.Key+"-am-hide")).Label(s.tr("Hide in rail")).
-							FillWidth().Height(24).Padding(0, 9).Radius(6).AlignItems(ui.Center).Justify(ui.Start).
-							Disabled(!canHide).Transition(p.Transition)
+							FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
+							Disabled(!canHide)
 						if !canHide {
-							hideBtn.Opacity(0.40).Cursor(ui.CursorNotAllowed)
+							hideBtn.Opacity(0.40).Cursor(ui.CursorNotAllowed).Border(1, ui.Transparent)
 						} else {
 							hideBtn.Cursor(ui.CursorPointer)
-							if hideBtn.Hovered() {
-								hideBtn.Background(p.SurfaceHover)
-							}
+							styleGlassOptionRow(hideBtn, p, false, hideBtn.Hovered())
 						}
 						hideBtn.Children(func() {
-							ui.Text(c, s.tr("Hide in rail")).FontSize(11).TextColor(p.Text).SingleLine()
+							ui.Text(c, s.tr("Hide in rail")).FontSize(11.5).TextColor(p.Text).SingleLine()
 						}).OnClick(func() {
 							s.setAgentHidden(menuRT, true)
 							if s.modelProviderTab == menuRT {
@@ -1659,13 +1724,11 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 						// Open Settings > Agent
 						cfgBtn := ui.ButtonBase(c.Key(opts.Key+"-am-cfg")).Label(s.tr("Open Settings > Agent")).
-							FillWidth().Height(24).Padding(0, 9).Radius(6).AlignItems(ui.Center).Justify(ui.Start).
-							Cursor(ui.CursorPointer).Transition(p.Transition)
-						if cfgBtn.Hovered() {
-							cfgBtn.Background(p.SurfaceHover)
-						}
+							FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
+							Cursor(ui.CursorPointer)
+						styleGlassOptionRow(cfgBtn, p, false, cfgBtn.Hovered())
 						cfgBtn.Children(func() {
-							ui.Text(c, s.tr("Open Settings > Agent")).FontSize(11).TextColor(p.Text).SingleLine()
+							ui.Text(c, s.tr("Open Settings > Agent")).FontSize(11.5).TextColor(p.Text).SingleLine()
 						}).OnClick(func() {
 							closeAll()
 							s.openSettings(1, menuRT)
@@ -1673,14 +1736,15 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 				}
 
-				// ─── Floating Opaque Overlay 2: ＋ Manage Agents Sheet (R-05, R-27, R-50) ───
+				// ─── Floating Liquid Glass Overlay 2: ＋ Manage Agents Sheet (R-05, R-27, R-50) ───
 				if s.modelManageOpen && !opts.ReadOnly {
 					ui.Column(c.Key(opts.Key+"-manage-overlay")).Absolute().Left(14).Bottom(8).
-						Width(302).MaxHeight(360).Radius(11).
-						Background(p.PanelOpaque).Border(1, p.Accent.Alpha(0.45)).
-						Shadow(0, 16, 40, 0, panelShadow).Clip().Children(func() {
+						Width(302).MaxHeight(360).Radius(14).
+						Material(liquidPopoverMaterial(p, s.themeWave.active)).
+						Border(1, liquidGlassBorder(p)).
+						Shadow(0, 16, 40, 0, liquidGlassShadow(p)).Clip().Children(func() {
 						// Header
-						mngHdr := ui.Row(c).FillWidth().Height(28).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0)
+						mngHdr := ui.Row(c).FillWidth().Height(30).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0)
 						mngHdr.Draw(func(pt *ui.Painter, r ui.Rect) {
 							pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, divColor, 0)
 						})
@@ -1689,9 +1753,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							ui.Text(c, fmt.Sprintf("· "+s.tr("%d items"), len(allOrdered))).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 							ui.Spacer(c)
 							xBtn := ui.ButtonBase(c.Key(opts.Key+"-mng-close")).Label(s.tr("Close")).
-								Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
+								Size(20, 20).Radius(6).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
 							if xBtn.Hovered() {
-								xBtn.Background(p.SurfaceHover)
+								xBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 							}
 							xBtn.Children(func() {
 								ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextSubtle)
@@ -1823,9 +1887,10 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						})
 						mngFoot.Children(func() {
 							openCfg := ui.ButtonBase(c.Key(opts.Key+"-mng-settings")).Label(s.tr("Open Settings > Agent")).
-								Height(22).Padding(0, 6).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+								Height(22).Padding(0, 6).Radius(6).AlignItems(ui.Center).
+								Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
 							if openCfg.Hovered() {
-								openCfg.Background(p.SurfaceHover)
+								openCfg.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 							}
 							openCfg.Children(func() {
 								ui.Text(c, s.tr("Open Settings > Agent")).FontSize(10.5).FontWeight(560).TextColor(p.Accent).SingleLine()
@@ -1849,8 +1914,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					}
 					ui.Box(c).Absolute().Fill().Radius(12).Background(scrimBg).
 						Padding(112, 16, 0, 16).AlignItems(ui.Center).Justify(ui.Start).Children(func() {
-						ui.Row(c).Padding(7, 11).Radius(9).Background(p.PanelOpaque).
-							Border(1, p.WarningFill.Alpha(0.50)).Shadow(0, 10, 24, 0, panelShadow).Children(func() {
+						ui.Row(c).Padding(7, 11).Radius(10).Material(liquidPopoverMaterial(p, s.themeWave.active)).
+							Border(1, p.WarningFill.Alpha(0.45)).Shadow(0, 10, 24, 0, liquidGlassShadow(p)).Clip().Children(func() {
 							ui.Text(c, reason).FontSize(11).FontWeight(560).TextColor(p.Warning).SingleLine()
 						})
 					})

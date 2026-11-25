@@ -18,15 +18,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
-	"akivli/internal/ipc"
-	agent "akivli/internal/runtime"
-	"akivli/internal/workspace"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
+	agent "vortex/internal/runtime"
+	"vortex/internal/workspace"
 )
 
 const (
@@ -155,9 +155,13 @@ type sessionView struct {
 	scrollUntil           time.Time
 	timelineCount         int
 	history               []domain.Entry
+	timelineLoaded        bool
+	loadingSince          time.Time
 	older                 bool
 	paged                 bool
 	fetching              bool
+	fetchingSince         time.Time
+	olderReveal           olderHistoryReveal
 	expanded              map[string]bool
 	seenLiveRuns          map[string]bool
 	seenLiveReasoning     map[string]bool
@@ -241,6 +245,7 @@ type desktop struct {
 	editStatsCache               map[string]cachedEditStats
 	timelineCache                timelineCache
 	lastThemeKey                 string
+	lastAppIconKey               string
 	themeSnapFrames              int
 	themeWave                    themeWaveState
 	glassSliderVal               float64
@@ -257,6 +262,9 @@ type desktop struct {
 	confirm                      func()
 	settings                     bool
 	settingsTab                  int
+	settingsPageAnim             settingsRevealAnim
+	settingsSubAnim              settingsRevealAnim
+	settingsQuotaEntered         time.Time
 	settingsRuntime              string
 	settingsRuntimeQuery         string
 	settingsRuntimePopOpen       bool
@@ -271,6 +279,8 @@ type desktop struct {
 	settingsProjectModelPopOpen  bool
 	settingsProjectEffortPopOpen bool
 	settingsProjectWorkspaceMenu bool
+	settingsTitleModelPopOpen    bool
+	titleGenInFlight             map[string]bool
 	runtimeSettings              domain.RuntimeSettings
 	settingsDraft                domain.RuntimeSettings
 	settingsEnvText              map[string]string
@@ -280,6 +290,7 @@ type desktop struct {
 	settingsSaved                bool
 	settingsErr                  string
 	settingsDataDir              string
+	ext                          extUIState
 	paletteOpen                  bool
 	paletteQuery                 string
 	paletteIndex                 int
@@ -343,6 +354,7 @@ type desktop struct {
 	modelPermMenuOpen            bool
 	quickSpeedMenuOpen           bool
 	quotaPopOpen                 bool
+	lastTurnQuotaProbe           map[string]time.Time
 	statsPopOpen                 bool
 	contextPopOpen               bool
 	contextWindowOptionsOpen     bool
@@ -363,6 +375,14 @@ type desktop struct {
 	hostName                     string
 	navHistory                   []string
 	navPos                       int
+	sidebarListRect              ui.Rect
+	sidebarRowRects              map[string]ui.Rect
+	sidebarGlideActive           bool
+	sessionSwitchGen             int
+	sessionSwitchDir             float32
+	contentRevealGen             int
+	contentRevealDir             float32
+	contentRevealAnim            contentRevealAnim
 	handoff                      handoffView
 	review                       domain.Review
 	reviewOpen                   bool
@@ -445,7 +465,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	}
 	if s.prefs.LayoutVersion < 4 {
 		s.prefs.LayoutVersion = 4
-		if !isValidThemePreset(s.prefs.Theme) || s.prefs.Theme == "nebula" || s.prefs.Theme == "cobalt" {
+		if !isValidThemePreset(s.prefs.Theme) || s.prefs.Theme == "nebula" {
 			s.prefs.Theme = "spring-missive"
 			s.prefs.Appearance = "light"
 		}
@@ -478,13 +498,17 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	}
 	mygo.App.OnQuit(shutdownAll)
 	mygo.App.WhenReady(func() {
-		if runtime.GOOS == "darwin" && len(akiviliMacDockIconPNG) > 0 {
-			_ = mygo.App.Dock.SetIcon(akiviliMacDockIconPNG)
+		initDark := s.prefs.Appearance == "dark"
+		initPal := resolvePalette(s.prefs.Theme, initDark, ui.Preferences{})
+		if runtime.GOOS == "darwin" {
+			if pngBytes := vortexAppIconPNG(initPal, true); len(pngBytes) > 0 {
+				_ = mygo.App.Dock.SetIcon(pngBytes)
+			}
 		}
 		workArea := mygo.Screen.PrimaryDisplay().WorkArea
 		initW, initH, initMax := resolveInitialWindowSize(s.prefs, workArea.Width, workArea.Height)
 		s.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:                "Akivili",
+			Title:                "Vortex",
 			Width:                initW,
 			Height:               initH,
 			MinWidth:             windowMinW,
@@ -496,17 +520,39 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 			BackgroundColor:      "light-dark(#F4F1FF, #110E24)",
 			Content:              ui.View(s.view),
 		})
-		if runtime.GOOS != "darwin" && len(akiviliWinAppIconPNG) > 0 {
-			_ = s.win.SetIcon(akiviliWinAppIconPNG)
+		if runtime.GOOS != "darwin" {
+			if pngBytes := vortexAppIconPNG(initPal, false); len(pngBytes) > 0 {
+				_ = s.win.SetIcon(pngBytes)
+			}
+		}
+		if s.prefs.Appearance == "light" || s.prefs.Appearance == "dark" {
+			s.lastAppIconKey = fmt.Sprintf("%s|%t", s.prefs.Theme, initDark)
 		}
 		s.attachWindowSizeTracking(initW, initH, initMax)
 		s.win.OnClosed(func() { mygo.App.Quit() })
 		go s.writeLoop()
 		go s.watch()
+		go s.quotaRefreshLoop()
 	})
 	err := mygo.App.Run()
 	shutdownAll()
 	return err
+}
+
+func (s *desktop) syncAppIcon(p palette, themeKey string) {
+	if s.win == nil || s.lastAppIconKey == themeKey {
+		return
+	}
+	s.lastAppIconKey = themeKey
+	if runtime.GOOS == "darwin" {
+		if pngBytes := vortexAppIconPNG(p, true); len(pngBytes) > 0 {
+			_ = mygo.App.Dock.SetIcon(pngBytes)
+		}
+		return
+	}
+	if pngBytes := vortexAppIconPNG(p, false); len(pngBytes) > 0 {
+		_ = s.win.SetIcon(pngBytes)
+	}
 }
 
 func (s *desktop) close() {
@@ -652,9 +698,23 @@ func (s *desktop) follow(id string, seq int64) bool {
 		}
 		var events []domain.Event
 		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+		var woke atomic.Bool
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-s.changes:
+				woke.Store(true)
+				cancel()
+			case <-done:
+			}
+		}()
 		err := s.client.Call(ctx, "events", "", app.EventsParams{After: seq, WaitMillis: 850}, &events)
+		close(done)
 		cancel()
 		if err != nil {
+			if woke.Load() && s.ctx.Err() == nil {
+				return true
+			}
 			s.post(func() {
 				s.connected = false
 				s.wasDisconnected = true
@@ -669,6 +729,12 @@ func (s *desktop) follow(id string, seq int64) bool {
 					if s.selected == id && s.page == 1 {
 						s.loadChanges(false)
 					}
+				})
+			}
+			if e.Kind == "RunFinished" && e.ThreadID != "" {
+				tid := e.ThreadID
+				s.post(func() {
+					s.refreshQuotaAfterRun(tid)
 				})
 			}
 		}
@@ -749,6 +815,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			s.project = t.ProjectID
 		}
 		view := s.session(t.ID)
+		wasLoaded := view.timelineLoaded
 		if !view.loadedDraft {
 			view.savedDraft, view.loadedDraft = t.Draft, true
 			if !view.editingDraft {
@@ -780,6 +847,11 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			})
 		}
 		view.merge(snap.Timeline, snap.HasOlder)
+		view.timelineLoaded = true
+		view.loadingSince = time.Time{}
+		if !wasLoaded {
+			s.triggerContentReveal(s.sessionSwitchDir)
+		}
 	}
 }
 
@@ -850,6 +922,29 @@ func (s *desktop) closeSessionSidePanels() {
 	s.panelResetAnim = true
 }
 
+func (s *desktop) triggerContentReveal(dir float32) {
+	s.contentRevealDir = dir
+	s.contentRevealGen++
+}
+
+func (s *desktop) triggerSessionSwitch(fromID, toID string) {
+	var dir float32
+	if fromID != "" && toID != "" && s.sidebarRowRects != nil {
+		fromR, okFrom := s.sidebarRowRects[fromID]
+		toR, okTo := s.sidebarRowRects[toID]
+		if okFrom && okTo {
+			switch {
+			case toR.Y > fromR.Y+1:
+				dir = 1
+			case toR.Y < fromR.Y-1:
+				dir = -1
+			}
+		}
+	}
+	s.sessionSwitchDir = dir
+	s.sessionSwitchGen++
+}
+
 func (s *desktop) selectThread(t domain.Thread) {
 	s.selectThreadWithHistory(t, true)
 }
@@ -858,6 +953,8 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	if s.collapsed == nil {
 		s.collapsed = make(map[string]bool)
 	}
+	wasComposing := s.composingNew
+	prevSelected := s.selected
 	s.collapsed[t.ProjectID] = false
 	s.composingNew = false
 	s.settings = false
@@ -875,10 +972,29 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 			s.navPos = len(s.navHistory) - 1
 		}
 	}
-	if t.ID == s.selected {
+	if t.ID == prevSelected {
+		if wasComposing {
+			s.triggerSessionSwitch("", t.ID)
+			if s.writes == nil || s.session(t.ID).timelineLoaded {
+				s.triggerContentReveal(-1)
+			}
+		}
 		return
 	}
-	s.flushDraft(s.selected)
+	if wasComposing {
+		s.triggerSessionSwitch("", t.ID)
+	} else {
+		s.triggerSessionSwitch(prevSelected, t.ID)
+	}
+	if s.writes == nil || s.session(t.ID).timelineLoaded {
+		s.triggerContentReveal(s.sessionSwitchDir)
+	} else {
+		// Wait to play content entrance animation until useSnapshot loads this thread's history.
+		s.contentRevealAnim.seenGen = s.contentRevealGen
+		s.contentRevealAnim.active = false
+		s.session(t.ID).loadingSince = time.Time{}
+	}
+	s.flushDraft(prevSelected)
 	s.closeSessionSidePanels()
 	s.selected, s.project, s.prefs.Thread = t.ID, t.ProjectID, t.ID
 	s.snapshot.Approvals = nil
@@ -1205,11 +1321,11 @@ func (s *desktop) confirmRemoveProject(proj domain.Project) {
 	count := s.projectThreadCount(proj.ID)
 	var msg string
 	if count > 0 {
-		msg = fmt.Sprintf(s.tr("Remove project %q from Akivili? This clears %d in-app session(s) only. Local files will NOT be touched."), proj.Name, count)
+		msg = fmt.Sprintf(s.tr("Remove project %q from Vortex? This clears %d in-app session(s) only. Local files will NOT be touched."), proj.Name, count)
 	} else {
-		msg = fmt.Sprintf(s.tr("Remove project %q from Akivili? Local files will NOT be touched."), proj.Name)
+		msg = fmt.Sprintf(s.tr("Remove project %q from Vortex? Local files will NOT be touched."), proj.Name)
 	}
-	s.askWithPath(s.tr("Remove project"), msg, proj.Path, s.tr("Remove from Akivili"), func() {
+	s.askWithPath(s.tr("Remove project"), msg, proj.Path, s.tr("Remove from Vortex"), func() {
 		s.removeProject(proj)
 	})
 }
@@ -1345,9 +1461,14 @@ func (s *desktop) openNewFor(projectID string) {
 
 func (s *desktop) openNew() {
 	s.ensureSettingsInit()
+	wasComposing := s.composingNew
 	s.closeSessionSidePanels()
 	s.settings = false
 	s.composingNew = true
+	if !wasComposing {
+		s.triggerSessionSwitch(s.selected, "")
+		s.triggerContentReveal(1)
+	}
 	s.newDraftFocus = true
 	s.newModelPopOpen = false
 	s.newEffortPopOpen = false
@@ -1417,7 +1538,7 @@ func (s *desktop) openNew() {
 		if projMatchesRT && activeProj.DefaultServiceTier != domain.TierDefault {
 			s.newServiceTier = domain.NormalizeServiceTier(activeProj.DefaultServiceTier)
 		} else {
-			// Preserve TierDefault ("") when Akivili settings leave speed blank so each
+			// Preserve TierDefault ("") when Vortex settings leave speed blank so each
 			// Codex model inherits its real probed default (including ~/.codex/config.toml).
 			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
 		}
@@ -1760,7 +1881,11 @@ func (s *desktop) sendNewSession() {
 		s.newAttachments = nil
 		s.newSkills = nil
 		s.composingNew = false
+		s.session(t.ID).timelineLoaded = true
 		s.selectThread(t)
+		if s.runtimeSettings.TitleGenerator.IsEnabled() && strings.TrimSpace(rawText) != "" {
+			s.generateThreadTitle(t.ID, rawText, t.Title, false)
+		}
 		var sent domain.Run
 		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText, Attachments: atts, Skills: skills}, &sent, func(sendErr error) {
 			s.newSending = false
@@ -2008,8 +2133,12 @@ func (s *desktop) openSettings(tab int, rt string) {
 		s.settingsRuntime = rt
 	}
 	s.settings = true
+	s.settingsPageAnim = settingsRevealAnim{}
+	s.settingsSubAnim = settingsRevealAnim{}
+	s.settingsQuotaEntered = time.Time{}
 	s.settingsSaved = false
 	s.settingsErr = ""
+	s.settingsTitleModelPopOpen = false
 	if s.connected {
 		s.loadSettings()
 		s.loadInstallStatus()
@@ -2456,6 +2585,8 @@ func (s *desktop) loadSettings() {
 			if !dirty {
 				s.settingsDraft = s.runtimeSettings.Clone()
 				s.syncDraftEnvText()
+			} else {
+				s.settingsDraft.TitleGenerator = s.runtimeSettings.TitleGenerator
 			}
 		})
 	}()
@@ -2530,6 +2661,72 @@ func (s *desktop) saveRuntimeSettings() {
 	})
 }
 
+func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
+	s.ensureSettingsInit()
+	cleanCfg := domain.NormalizeTitleGeneratorConfig(cfg)
+	s.runtimeSettings.TitleGenerator = cleanCfg
+	s.settingsDraft.TitleGenerator = cleanCfg
+	if s.writes == nil {
+		return
+	}
+	next := s.runtimeSettings.Clone()
+	var state app.SettingsState
+	s.callQuiet("settings.save", next, &state, func(err error) {
+		if err != nil {
+			s.notice = err.Error()
+			return
+		}
+		s.runtimeSettings.TitleGenerator = state.Settings.TitleGenerator
+		s.settingsDraft.TitleGenerator = state.Settings.TitleGenerator
+	})
+}
+
+func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, force bool) {
+	if threadID == "" {
+		return
+	}
+	if s.titleGenInFlight == nil {
+		s.titleGenInFlight = make(map[string]bool)
+	}
+	if s.titleGenInFlight[threadID] {
+		return
+	}
+	if s.writes == nil || s.ctx == nil {
+		return
+	}
+	s.titleGenInFlight[threadID] = true
+	params := app.GenerateTitleParams{
+		ThreadID:      threadID,
+		Prompt:        prompt,
+		ExpectedTitle: expectedTitle,
+		Force:         force,
+	}
+	go func() {
+		var updated domain.Thread
+		ctx, cancel := context.WithTimeout(s.ctx, 40*time.Second)
+		err := s.client.Call(ctx, "thread.generate_title", "", params, &updated)
+		cancel()
+		s.post(func() {
+			delete(s.titleGenInFlight, threadID)
+			if err != nil {
+				if force {
+					s.notice = err.Error()
+				}
+				return
+			}
+			if updated.ID != "" && strings.TrimSpace(updated.Title) != "" {
+				for i := range s.snapshot.Threads {
+					if s.snapshot.Threads[i].ID == updated.ID {
+						s.snapshot.Threads[i].Title = updated.Title
+						break
+					}
+				}
+			}
+			s.wake()
+		})
+	}()
+}
+
 func (s *desktop) resetRuntimeDraft(rt string) {
 	s.ensureSettingsInit()
 	s.settingsDraft.Runtimes[rt] = domain.RuntimeConfig{Mode: domain.DefaultPermissionMode}
@@ -2564,6 +2761,59 @@ func (s *desktop) isProbingRuntime(rt string) bool {
 	return s.probing && len(s.probingRT) == 0
 }
 
+const (
+	quotaAutoRefreshInterval = 2 * time.Minute
+	quotaTurnRefreshCooldown = 15 * time.Second
+)
+
+func (s *desktop) quotaRefreshLoop() {
+	if s.ctx == nil {
+		return
+	}
+	ticker := time.NewTicker(quotaAutoRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if s.closing.Load() {
+				return
+			}
+			s.post(func() {
+				if s.connected && !s.closing.Load() {
+					s.probe()
+				}
+			})
+		}
+	}
+}
+
+func (s *desktop) refreshQuotaAfterRun(threadID string) {
+	if !s.connected || s.closing.Load() || s.ctx == nil {
+		return
+	}
+	rt := ""
+	for _, th := range s.snapshot.Threads {
+		if th.ID == threadID {
+			rt = strings.ToLower(strings.TrimSpace(th.Runtime))
+			break
+		}
+	}
+	if rt == "" {
+		return
+	}
+	if s.lastTurnQuotaProbe == nil {
+		s.lastTurnQuotaProbe = make(map[string]time.Time)
+	}
+	now := time.Now()
+	if prev, ok := s.lastTurnQuotaProbe[rt]; ok && now.Sub(prev) < quotaTurnRefreshCooldown {
+		return
+	}
+	s.lastTurnQuotaProbe[rt] = now
+	s.probeRuntimesWith([]string{rt}, true)
+}
+
 func (s *desktop) probe() {
 	s.probeWith(false)
 }
@@ -2573,7 +2823,16 @@ func (s *desktop) probeForce() {
 }
 
 func (s *desktop) probeWith(force bool) {
-	if s.ctx == nil {
+	rts := domain.RegisteredRuntimes()
+	ids := make([]string, 0, len(rts))
+	for _, desc := range rts {
+		ids = append(ids, desc.ID)
+	}
+	s.probeRuntimesWith(ids, force)
+}
+
+func (s *desktop) probeRuntimesWith(runtimeIDs []string, force bool) {
+	if s.ctx == nil || len(runtimeIDs) == 0 {
 		return
 	}
 	rts := domain.RegisteredRuntimes()
@@ -2604,9 +2863,9 @@ func (s *desktop) probeWith(force bool) {
 		}()
 	}
 	launched := false
-	for _, desc := range rts {
-		rt := desc.ID
-		if s.probingRT[rt] {
+	for _, rt := range runtimeIDs {
+		rt := rt
+		if rt == "" || s.probingRT[rt] {
 			continue
 		}
 		s.probingRT[rt] = true

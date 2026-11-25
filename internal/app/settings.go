@@ -13,11 +13,12 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/agy"
-	"akivli/internal/runtime/claude"
-	"akivli/internal/runtime/codex"
+	"vortex/internal/domain"
+	"vortex/internal/extensions"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/agy"
+	"vortex/internal/runtime/claude"
+	"vortex/internal/runtime/codex"
 )
 
 const settingsFileName = "settings.json"
@@ -130,6 +131,16 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 		cfg.Orchestrator = domain.NormalizeOrchestratorConfig(cfg.Orchestrator)
 		clean.Runtimes[id] = cfg
 	}
+	tg := settings.TitleGenerator
+	tg.Runtime = strings.ToLower(strings.TrimSpace(tg.Runtime))
+	tg.Model = strings.TrimSpace(tg.Model)
+	if tg.Runtime != "" && !domain.IsKnownRuntime(tg.Runtime) {
+		return clean, fmt.Errorf("%w: unknown title generator runtime %q", domain.ErrInvalid, tg.Runtime)
+	}
+	if len(tg.Model) > 128 {
+		return clean, fmt.Errorf("%w: title generator model exceeds 128 characters", domain.ErrInvalid)
+	}
+	clean.TitleGenerator = domain.NormalizeTitleGeneratorConfig(tg)
 	return clean, nil
 }
 
@@ -139,11 +150,11 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 func PreviewRuntime(runtimeID string, thread domain.Thread, cfg domain.RuntimeConfig) agent.LaunchPreview {
 	switch strings.ToLower(strings.TrimSpace(runtimeID)) {
 	case "codex":
-		return (codex.Adapter{Executable: os.Getenv("AKIVLI_CODEX")}).Preview(thread, cfg)
+		return (codex.Adapter{Executable: os.Getenv("VORTEX_CODEX")}).Preview(thread, cfg)
 	case "claude":
-		return claude.Adapter(os.Getenv("AKIVLI_CLAUDE")).Preview(thread, cfg)
+		return claude.Adapter(os.Getenv("VORTEX_CLAUDE")).Preview(thread, cfg)
 	case "agy":
-		return agy.Adapter(os.Getenv("AKIVLI_AGY")).Preview(thread, cfg)
+		return agy.Adapter(os.Getenv("VORTEX_AGY")).Preview(thread, cfg)
 	default:
 		return agent.LaunchPreview{
 			Executable: runtimeID,
@@ -186,6 +197,18 @@ func (a *App) settingsState(settings domain.RuntimeSettings) SettingsState {
 	}
 }
 
+func runtimeConfigsChanged(prev, next domain.RuntimeSettings) bool {
+	if len(prev.Runtimes) != len(next.Runtimes) {
+		return true
+	}
+	for id, cfg := range next.Runtimes {
+		if probeConfigHash(id, prev.ConfigFor(id)) != probeConfigHash(id, cfg) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, error) {
 	clean, err := ValidateRuntimeSettings(settings)
 	if err != nil {
@@ -194,8 +217,11 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	if err := SaveRuntimeSettings(a.dataDir, clean); err != nil {
 		return SettingsState{}, err
 	}
+	prev := a.settings
 	a.settings = clean
-	a.invalidateProbeCache("")
+	if runtimeConfigsChanged(prev, clean) {
+		a.invalidateProbeCache("")
+	}
 	return a.settingsState(clean), nil
 }
 
@@ -343,7 +369,7 @@ func (a *App) runtimeCommands(p RuntimeCommandsParams) []domain.AgentCommand {
 	if cached, ok := a.cachedRuntimes(a.runtimeSettings(), rt)[rt]; ok {
 		probed = cached.Commands
 	}
-	return agent.DiscoverRuntimeCommands(rt, p.Worktree, probed)
+	return extensions.DiscoverManagedCommands(a.extensionSettings(), rt, "", p.Worktree, p.ProjectPath, probed)
 }
 
 func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent.Info {

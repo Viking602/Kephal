@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
-	"akivli/internal/store"
-	"akivli/internal/workspace"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
+	"vortex/internal/workspace"
 )
 
 type streamSink struct {
@@ -139,8 +139,10 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			turnBase = workspace.CaptureTurnBaseline(baseCtx, t.Worktree)
 			cancelBase()
 		}
-		spec := agent.Spec{Thread: t, Run: r, Config: a.runtimeConfig(t.Runtime)}
+		rtCfg := a.runtimeConfig(t.Runtime)
+		spec := agent.Spec{Thread: t, Run: r, Config: rtCfg}
 		if r.Kind == "agent" {
+			spec.Profile = a.materializeProfile(t, rtCfg)
 			if bridged, ok := a.prepareSessionInput(t, r); ok {
 				spec.Run.Input = bridged
 			}

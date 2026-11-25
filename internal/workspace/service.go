@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/platform"
+	"vortex/internal/platform"
 )
 
 func LaunchService(ctx context.Context, cwd, readyURL, script string, output io.Writer) (func(), error) {

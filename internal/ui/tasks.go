@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
+	"vortex/internal/app"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/choice"
@@ -333,11 +333,7 @@ func (s *desktop) thread(id string) (domain.Thread, bool) {
 
 func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 	h := &s.handoff
-	feedback.Modal(c.Key("handoff-modal"), &h.open, feedback.ModalProps{
-		Title:    s.tr("Delegate task"),
-		Width:    520,
-		NoFooter: true,
-	}, func() {
+	liquidModalDialog(c, "handoff-modal", &h.open, s.tr("Delegate task"), 520, p, s.themeWave.active, s.tr("Close"), func() {
 		source, _ := s.thread(h.source)
 		choices, ids := s.targets(source)
 		selected, _ := s.thread(ids[h.target])
@@ -479,11 +475,7 @@ func (s *desktop) openReview(id string) {
 }
 
 func (s *desktop) reviewDialog(c *ui.Context, p palette) {
-	feedback.Modal(c.Key("review-modal"), &s.reviewOpen, feedback.ModalProps{
-		Title:    s.tr("Claude review"),
-		Width:    540,
-		NoFooter: true,
-	}, func() {
+	liquidModalDialog(c, "review-modal", &s.reviewOpen, s.tr("Claude review"), 540, p, s.themeWave.active, s.tr("Close"), func() {
 		review := s.review
 		verdictColor := display.TagGray
 		switch review.Verdict.Decision {
@@ -505,7 +497,8 @@ func (s *desktop) reviewDialog(c *ui.Context, p palette) {
 				ui.Spacer(c)
 				if review.SnapshotID != "" {
 					ui.Text(c, s.tr("Snapshot")+" "+review.SnapshotID[:min(12, len(review.SnapshotID))]).
-						Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).Padding(2, 6).Radius(5).Background(p.Surface).Selectable()
+						Font(defaultAppFont).FontSize(11).TextColor(p.TextSubtle).Padding(2, 7).Radius(6).
+						Background(settingsGlassTint(p, 0.50, 0.34)).Border(1, settingsGlassCardBorder(p)).Selectable()
 				}
 			})
 			if review.Stale {
@@ -523,8 +516,8 @@ func (s *desktop) reviewDialog(c *ui.Context, p palette) {
 						})
 					}
 					for i, finding := range review.Verdict.Findings {
-						ui.Column(c.Key(fmt.Sprintf("finding-%d", i))).Padding(10, 12).Gap(4).Radius(8).
-							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+						ui.Column(c.Key(fmt.Sprintf("finding-%d", i))).Padding(10, 12).Gap(4).Radius(10).
+							Background(settingsGlassTint(p, 0.54, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
 							if finding.File != "" {
 								ui.Text(c, fmt.Sprintf("%s:%d", finding.File, finding.Line)).
 									Font(defaultAppFont).FontSize(12).FontWeight(600).TextColor(p.Accent).Selectable()

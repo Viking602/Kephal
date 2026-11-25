@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestSpeedTrackerExcludesToolPausesAndUpdatesAcrossSteps(t *testing.T) {

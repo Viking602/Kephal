@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -35,7 +35,7 @@ const (
 )
 
 // isPreviewableImagePath reports whether p has an image file extension that
-// Akivili's built-in image viewer can render natively.
+// Vortex's built-in image viewer can render natively.
 func isPreviewableImagePath(p string) bool {
 	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg":
@@ -477,7 +477,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 	pillHover := ui.RGBA(255, 255, 255, 0.13)
 
 	ui.Overlay(c, func() {
-		layer := ui.Box(c.Key("akivli-image-lightbox")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+		layer := ui.Box(c.Key("vortex-image-lightbox")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
 			Background(backdropCol).Cursor(ui.CursorDefault)
 		if b := layer.Bounds(); b.W > 0 && b != v.viewport {
 			v.viewport = b

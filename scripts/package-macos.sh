@@ -2,12 +2,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_DIR="${1:-$ROOT/bin/Akivili.app}"
+APP_DIR="${1:-$ROOT/bin/Vortex.app}"
 [[ "$APP_DIR" == /* ]] || APP_DIR="$PWD/$APP_DIR"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
-ICNS_SRC="$ROOT/assets/brand/akivili.icns"
+ICNS_SRC="$ROOT/assets/brand/vortex.icns"
 
 if [[ ! -f "$ICNS_SRC" ]]; then
   echo "missing icon: $ICNS_SRC" >&2
@@ -18,10 +18,10 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 (
   cd "$ROOT"
-  GOTOOLCHAIN=auto go build -o "$MACOS_DIR/akivli" ./cmd/akivli
+  GOTOOLCHAIN=auto go build -o "$MACOS_DIR/vortex" ./cmd/vortex
 )
 
-cp "$ICNS_SRC" "$RES_DIR/akivili.icns"
+cp "$ICNS_SRC" "$RES_DIR/vortex.icns"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,17 +31,17 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Akivili</string>
+	<string>Vortex</string>
 	<key>CFBundleExecutable</key>
-	<string>akivli</string>
+	<string>vortex</string>
 	<key>CFBundleIconFile</key>
-	<string>akivili.icns</string>
+	<string>vortex.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.akivili.desktop</string>
+	<string>dev.vortex.desktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Akivili</string>
+	<string>Vortex</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

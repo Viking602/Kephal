@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/platform"
+	"vortex/internal/platform"
 )
 
 const (
@@ -311,14 +311,14 @@ func readDarwinKeychainAGY(ctx context.Context) (string, bool, error) {
 
 const windowsAGYCredScript = `
 $ErrorActionPreference = 'Stop'
-Add-Type -Namespace AkiviliAgy -Name Cred -MemberDefinition @'
+Add-Type -Namespace VortexAgy -Name Cred -MemberDefinition @'
 [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool CredRead(string target, int type, int flags, out IntPtr cred);
 [DllImport("advapi32.dll", EntryPoint = "CredFree")]
 public static extern void CredFree(IntPtr cred);
 '@
 $p = [IntPtr]::Zero
-if (-not [AkiviliAgy.Cred]::CredRead('gemini:antigravity', 1, 0, [ref]$p)) {
+if (-not [VortexAgy.Cred]::CredRead('gemini:antigravity', 1, 0, [ref]$p)) {
   $e = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
   if ($e -eq 1168) { 'MISSING' } else { "ERROR $e" }
   exit 0
@@ -333,7 +333,7 @@ try {
   $bytes = New-Object byte[] $size
   if ($size -gt 0) { [Runtime.InteropServices.Marshal]::Copy($blob, $bytes, 0, $size) }
   'OK ' + [Convert]::ToBase64String($bytes)
-} finally { [AkiviliAgy.Cred]::CredFree($p) }
+} finally { [VortexAgy.Cred]::CredFree($p) }
 `
 
 func readWindowsCredentialAGY(ctx context.Context) (string, bool, error) {

@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/ipc"
-	agent "akivli/internal/runtime"
-	"akivli/internal/store"
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
 )
 
 type steerCaptureRuntime struct {

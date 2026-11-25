@@ -5,7 +5,7 @@ import (
 	"net"
 	"strings"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
@@ -17,7 +17,7 @@ func pipePath(dir string) (string, string, error) {
 	}
 	sid := user.User.Sid.String()
 	key := domain.Digest([]byte(sid + "/" + strings.ToLower(dir)))
-	return `\\.\pipe\akivli-` + key[:28], sid, nil
+	return `\\.\pipe\vortex-` + key[:28], sid, nil
 }
 
 func Listen(dir string) (net.Listener, error) {

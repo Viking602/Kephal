@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	_ "modernc.org/sqlite"
 )
 
@@ -28,7 +28,7 @@ type Store struct {
 }
 
 func Open(ctx context.Context, dir string) (*Store, error) {
-	db, err := sql.Open("sqlite", filepath.Join(dir, "akivli.sqlite"))
+	db, err := sql.Open("sqlite", filepath.Join(dir, "vortex.sqlite"))
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func (s *Store) init(ctx context.Context) error {
 		"migrations/005_plain_dirs.sql",
 	}
 	if version > len(files) {
-		return fmt.Errorf("database version %d requires a newer akivli", version)
+		return fmt.Errorf("database version %d requires a newer vortex", version)
 	}
 	if version < len(files) {
 		if version > 0 {
@@ -70,7 +70,7 @@ func (s *Store) init(ctx context.Context) error {
 			if err := os.MkdirAll(dir, 0700); err != nil {
 				return err
 			}
-			name := filepath.Join(dir, fmt.Sprintf("akivli-schema-%d-%s.sqlite", version, time.Now().UTC().Format("20060102T150405.000000000Z")))
+			name := filepath.Join(dir, fmt.Sprintf("vortex-schema-%d-%s.sqlite", version, time.Now().UTC().Format("20060102T150405.000000000Z")))
 			if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", name); err != nil {
 				return fmt.Errorf("database backup before migration: %w", err)
 			}
@@ -697,6 +697,31 @@ type ThreadConfigUpdate struct {
 
 func (c *Command) SetThreadMode(id string, mode domain.PermissionMode) (domain.Thread, error) {
 	return c.UpdateThreadConfig(id, ThreadConfigUpdate{PermissionMode: &mode})
+}
+
+// SetThreadTitle updates a session's title and emits a ThreadConfigChanged event.
+// When expectedTitle is non-empty and the stored title has already changed (e.g. due
+// to a manual user rename), the update is skipped cleanly to avoid overwriting newer edits.
+func (c *Command) SetThreadTitle(id, title, expectedTitle string) (domain.Thread, error) {
+	title = strings.TrimSpace(title)
+	if title == "" || len(title) > 240 {
+		return domain.Thread{}, domain.ErrInvalid
+	}
+	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", id)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	if expectedTitle != "" && t.Title != expectedTitle {
+		return t, nil
+	}
+	if t.Title == title {
+		return t, nil
+	}
+	t.Title = title
+	if _, err := event(c.tx, "ThreadConfigChanged", "host", t.ID, "", t.Epoch); err != nil {
+		return domain.Thread{}, err
+	}
+	return t, saveThread(c.tx, t)
 }
 
 func (c *Command) UpdateThreadConfig(id string, update ThreadConfigUpdate) (domain.Thread, error) {

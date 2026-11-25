@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -389,6 +389,7 @@ func cleanSubagentPreview(raw string, maxRunes int) string {
 		}
 		s = strings.TrimLeft(s, "#>-*• ")
 		s = strings.TrimSpace(s)
+		s = normalizeMarkdownDirectives(s)
 		s = stripMarkdownLinks(s)
 		s = strings.ReplaceAll(s, "**", "")
 		s = strings.ReplaceAll(s, "__", "")
@@ -1364,7 +1365,7 @@ func (s *desktop) findTaskForEntry(t domain.Thread, e domain.Entry) (domain.Task
 	return domain.Task{}, false
 }
 
-// taskTimelineCard renders Akivili's delegated task / handoff trace item as a flat
+// taskTimelineCard renders Vortex's delegated task / handoff trace item as a flat
 // borderless left-rail block (no card box).
 func (s *desktop) taskTimelineCard(c *ui.Context, p palette, t domain.Thread, e domain.Entry) {
 	stLower := strings.ToLower(strings.TrimSpace(e.Status))

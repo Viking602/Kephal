@@ -18,9 +18,9 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 const (
@@ -317,17 +317,17 @@ func probeAGYUsageCLI(ctx context.Context, resolved platform.ResolvedExecutable,
 	cliCtx, cancel := context.WithTimeout(ctx, agyCLITimeout)
 	defer cancel()
 
-	tmpDir, err := os.MkdirTemp("", "akivili-agy-usage-*")
+	tmpDir, err := os.MkdirTemp("", "vortex-agy-usage-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 
-	agentDir := filepath.Join(tmpDir, ".agents", "agents", "akivili-usage")
+	agentDir := filepath.Join(tmpDir, ".agents", "agents", "vortex-usage")
 	if err := os.MkdirAll(agentDir, 0o700); err == nil {
 		agentDoc := strings.Join([]string{
 			"---",
-			"name: akivili-usage",
+			"name: vortex-usage",
 			"description: Read CLI usage only",
 			"mainAgent: true",
 			"subagent: false",
@@ -367,7 +367,7 @@ func probeAGYUsageCLI(ctx context.Context, resolved platform.ResolvedExecutable,
 	args := append(append([]string(nil), resolved.PrefixArgs...),
 		"-p", "/usage",
 		"--output-format", "json",
-		"--agent", "akivili-usage",
+		"--agent", "vortex-usage",
 		"--print-timeout", fmt.Sprintf("%ds", timeoutSec),
 	)
 	cmd := exec.CommandContext(cliCtx, resolved.Path, args...)

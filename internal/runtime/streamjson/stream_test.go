@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/agy"
-	"akivli/internal/runtime/claude"
-	"akivli/internal/runtime/streamjson"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/agy"
+	"vortex/internal/runtime/claude"
+	"vortex/internal/runtime/streamjson"
 )
 
 type captureSink struct {

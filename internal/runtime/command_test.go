@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestSplitArgs(t *testing.T) {

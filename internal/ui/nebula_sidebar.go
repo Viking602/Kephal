@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -106,6 +106,144 @@ func sidebarProgressTransition(p palette, reduceMotion bool) ui.ElementTransitio
 	}
 }
 
+func scaleColorAlpha(col ui.Color, mult float32) ui.Color {
+	col.A = uint8(clampF32(float32(col.A)*mult, 0, 255))
+	return col
+}
+
+type sidebarSelGlideState struct {
+	initialized bool
+	tracked     bool
+	lastY       float32
+	lastH       float32
+}
+
+// attachSidebarSelectionGlide animates a single floating selection card backdrop and
+// vertical gradient accent ribbon smoothly between active sidebar session rows.
+// Coordinates are tracked relative to listCol (inside ui.Scroll), so scrolling never
+// triggers spurious motion while switching sessions glides with spring physics and
+// settles strictly to 0 FPS.
+func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chrome atelierChrome, activeThreads []domain.Thread, reduceMotion bool) bool {
+	if s.sidebarRowRects == nil {
+		s.sidebarRowRects = make(map[string]ui.Rect, len(activeThreads)+4)
+	}
+	st := ui.Local(listCol, "sb-sel-glide", func() sidebarSelGlideState { return sidebarSelGlideState{} })
+
+	selectedID := ""
+	targetIsLive := false
+	hasActiveThread := false
+	if !s.composingNew && s.selected != "" {
+		selectedID = s.selected
+		for _, th := range activeThreads {
+			if th.ID == selectedID {
+				hasActiveThread = true
+				targetIsLive = s.threadIsLive(th)
+				break
+			}
+		}
+	}
+
+	activeRect, hasRowRect := s.sidebarRowRects[selectedID]
+	hasListRect := s.sidebarListRect.W > 40 && s.sidebarListRect.H > 10
+	hasTarget := hasActiveThread && hasRowRect && hasListRect && activeRect.H > 10
+	instant := reduceMotion || p.Transition.Duration < 0 || s.themeWave.active
+
+	glideSpring := ui.Animation{
+		Spring: ui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.08, Precision: 0.25},
+	}
+	fadeAnim := ui.Animation{
+		Duration:  150 * time.Millisecond,
+		Ease:      motion.SoftEase,
+		NonMotion: true,
+	}
+
+	var animY, animH, animAlpha, animCardAlpha float32
+	if hasTarget {
+		relY := activeRect.Y - s.sidebarListRect.Y
+		relH := activeRect.H
+		cardTarget := float32(1)
+		if targetIsLive {
+			cardTarget = 0
+		}
+		if instant || !st.tracked {
+			animY = listCol.Jump("sb-sel-y", relY)
+			animH = listCol.Jump("sb-sel-h", relH)
+			animCardAlpha = listCol.Jump("sb-sel-card", cardTarget)
+			if instant || !st.initialized {
+				animAlpha = listCol.Jump("sb-sel-a", 1)
+			} else {
+				animAlpha = listCol.AnimateTo("sb-sel-a", 1, fadeAnim)
+			}
+			st.tracked = true
+			st.initialized = true
+		} else {
+			animY = listCol.AnimateTo("sb-sel-y", relY, glideSpring)
+			animH = listCol.AnimateTo("sb-sel-h", relH, glideSpring)
+			animCardAlpha = listCol.AnimateTo("sb-sel-card", cardTarget, fadeAnim)
+			animAlpha = listCol.AnimateTo("sb-sel-a", 1, fadeAnim)
+		}
+		st.lastY = animY
+		st.lastH = animH
+	} else {
+		if !hasActiveThread {
+			st.initialized = true
+		}
+		if instant || !st.tracked {
+			animAlpha = listCol.Jump("sb-sel-a", 0)
+			animCardAlpha = listCol.Jump("sb-sel-card", 0)
+		} else {
+			animAlpha = listCol.AnimateTo("sb-sel-a", 0, fadeAnim)
+			animCardAlpha = listCol.AnimateTo("sb-sel-card", 0, fadeAnim)
+		}
+		animY = listCol.Jump("sb-sel-y", st.lastY)
+		animH = listCol.Jump("sb-sel-h", st.lastH)
+		if animAlpha <= 0.01 {
+			st.tracked = false
+		}
+	}
+
+	selBdAlpha := float32(0.28)
+	if p.Dark {
+		selBdAlpha = 0.34
+	}
+	selBd := p.AccentFill.Alpha(selBdAlpha)
+
+	listCol.Draw(func(pt *ui.Painter, r ui.Rect) {
+		s.sidebarListRect = r
+		cardOp := clampF32(animAlpha*animCardAlpha, 0, 1)
+		if cardOp <= 0.01 || animH <= 10 {
+			return
+		}
+		pillW := max(float32(0), r.W-16)
+		if pillW <= 20 {
+			return
+		}
+		pillR := ui.Rect{X: r.X + 8, Y: r.Y + animY, W: pillW, H: animH}
+		pt.Shadow(pillR, 10.5, 0, 2, 8, 0, p.Shadow.Alpha(0.26*cardOp))
+		pt.Fill(pillR, scaleColorAlpha(p.SidebarRowSelected, cardOp), 10.5)
+		pt.Stroke(pillR, scaleColorAlpha(selBd, cardOp), 10.5, 1)
+	})
+
+	listCol.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		ribOp := clampF32(animAlpha, 0, 1)
+		if ribOp <= 0.01 || animH <= 18 {
+			return
+		}
+		barH := max(float32(0), animH-18)
+		rib := chrome.RibbonGrad
+		pt.FillGradient(ui.Rect{X: r.X + 8 + 2.5, Y: r.Y + animY + 9, W: 2.5, H: barH}, ui.LinearGradient{
+			Angle: 180,
+			Stops: []ui.GradientStop{
+				{Color: scaleColorAlpha(rib[0], ribOp), At: 0},
+				{Color: scaleColorAlpha(rib[1], ribOp), At: 0.58},
+				{Color: scaleColorAlpha(rib[2], ribOp), At: 1},
+			},
+		}, 1.25)
+	})
+
+	return hasTarget
+}
+
 // nebulaSidebar renders the Nebula Glass sidebar exactly as the approved
 // C-picker-v10 workbench mock (04/05-workbench): a floating glass card with
 // wordmark + nav, a gradient 「新建会话 Ctrl N」 button, a full-width
@@ -176,7 +314,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 		card.Children(func() {
 			// ── Top: Escape Orbit brand mark + native wordmark + nav ──
 			ui.Row(c).Height(headerH).Padding(headerPadTop, rightPad, headerPadBottom, leftPad).Gap(4).AlignItems(ui.Center).Shrink(0).DragWindow().Children(func() {
-				akiviliSidebarBrand(c, p)
+				vortexSidebarBrand(c, p)
 				ui.Spacer(c)
 				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 					navBtn := func(key, title string, icon *ui.SVG, disabled bool, onClick func()) {
@@ -332,7 +470,9 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 			})
 
 			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Padding(0, 8, 10, 8).Gap(2).Children(func() {
+				listCol := ui.Column(c.Key("nebula-sb-list")).FillWidth().Padding(0, 8, 10, 8).Gap(2)
+				s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, resolveAtelierChrome(p), activeThreads, reduceMotion)
+				listCol.Children(func() {
 					if len(s.snapshot.Projects) == 0 {
 						ui.Column(c).Margin(6, 8).Padding(20, 14).Gap(10).Radius(12).AlignItems(ui.Center).
 							Background(p.Surface).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
@@ -508,45 +648,77 @@ func (s *desktop) sidebarRowTime(now, at time.Time) string {
 	return a.Format("Jan 2, 2006")
 }
 
-func sidebarProjectColors(proj domain.Project, dark bool) (bg, fg, border ui.Color) {
+func projectAccentColor(proj domain.Project, dark bool) ui.Color {
 	colorKey := ""
 	if proj.Icon != nil {
 		colorKey = proj.Icon.Color
 	}
-	swBg, swFg, _ := projectSwatchColors(colorKey, proj.Name, dark)
-	if dark {
-		return swFg.Alpha(0.15), swFg, swFg.Alpha(0.28)
-	}
-	return swBg.Alpha(0.86), swFg, swFg.Alpha(0.24)
+	_, fg, _ := projectSwatchColors(colorKey, proj.Name, dark)
+	return fg
 }
 
-// sidebarProjectPill renders a high-recognition, color-coded project badge pill
-// (folder/custom symbol + project name) inside a dedicated full-width header row
-// on sidebar session cards so multi-project sessions are unmistakable at a glance
-// and never squeezed out by branch names, statuses, or live durations.
-func sidebarProjectPill(c *ui.Context, p palette, proj domain.Project, compact bool) {
+// sidebarProjectTag renders a calm, low-noise project identity (5px project-tinted dot +
+// muted project name, no heavy fill or border) so multi-project sessions remain scannable
+// without competing against the primary session title.
+func sidebarProjectTag(c *ui.Context, p palette, proj domain.Project, maxW float32, emphasized, compact bool) {
 	name := strings.TrimSpace(proj.Name)
 	if name == "" {
 		return
 	}
-	pillBg, pillFg, pillBd := sidebarProjectColors(proj, p.Dark)
-	h, rad, iconSz, fontSz := float32(19), float32(5.5), float32(10.5), float32(11.5)
-	padL, padR, gap, weight := float32(5), float32(6.5), float32(4), 640
+	dotCol := projectAccentColor(proj, p.Dark)
+	dotAlpha := float32(0.76)
+	if p.Dark {
+		dotAlpha = 0.86
+	}
+	dotSz := float32(5)
+	fontSz := float32(11)
+	gap := float32(4.5)
 	if compact {
-		h, rad, iconSz, fontSz = 17, 5, 9.5, 10.5
-		padL, padR, gap, weight = 4.5, 5.5, 3.5, 620
+		dotSz = 4.5
+		fontSz = 10.5
+		gap = 4
 	}
-	icon := lucide.Folder()
-	if proj.Icon != nil && proj.Icon.Kind == "lucide" && proj.Icon.Name != "" {
-		icon = projectSymbolSVG(proj.Icon.Name)
+	fg := p.TextMuted
+	if emphasized {
+		fg = p.Text.Alpha(0.78)
 	}
-	ui.Row(c).Height(h).Padding(0, padR, 0, padL).Gap(gap).Radius(rad).
-		AlignItems(ui.Center).MinWidth(0).Shrink(1).
-		Background(pillBg).Border(1, pillBd).Children(func() {
-		ui.Icon(c, icon).FontSize(iconSz).TextColor(pillFg.Alpha(0.92)).Shrink(0)
-		ui.Text(c, name).FontSize(fontSz).FontWeight(weight).TextColor(pillFg).
+	tag := ui.Row(c).Gap(gap).AlignItems(ui.Center).MinWidth(0).Shrink(0)
+	if maxW > 0 {
+		tag.MaxWidth(maxW)
+	} else {
+		tag.Shrink(1)
+	}
+	tag.Children(func() {
+		ui.Box(c).Size(dotSz, dotSz).Radius(dotSz / 2).Shrink(0).Background(dotCol.Alpha(dotAlpha))
+		ui.Text(c, name).FontSize(fontSz).FontWeight(530).TextColor(fg).
 			SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 	})
+}
+
+// sidebarProjectBranchMeta renders the unified inline "● Project · branch" metadata pair
+// shared across active, live, and settled sidebar rows. The project name is protected up
+// to maxProjW while long branch names truncate gracefully with ellipsis.
+func sidebarProjectBranchMeta(c *ui.Context, p palette, proj domain.Project, branch string, maxProjW float32, emphasized, compact bool) {
+	projName := strings.TrimSpace(proj.Name)
+	showBranch := branch != "" && branch != projName
+	fontSz := float32(11)
+	if compact {
+		fontSz = 10.5
+	}
+	if projName != "" {
+		w := maxProjW
+		if !showBranch {
+			w = 0
+		}
+		sidebarProjectTag(c, p, proj, w, emphasized, compact)
+	}
+	if showBranch {
+		if projName != "" {
+			ui.Text(c, "·").FontSize(fontSz).TextColor(p.TextSubtle.Alpha(0.48)).SingleLine().Shrink(0)
+		}
+		ui.Text(c, branch).FontSize(fontSz).FontWeight(420).TextColor(p.TextSubtle.Alpha(0.78)).
+			SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+	}
 }
 
 // nebulaSessionRow renders one session in the Direction D sidebar: live sessions as glass
@@ -604,22 +776,37 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		row.Padding(7, 10, 7, 11).Margin(0, 0, 0, 0)
 		switch {
 		case selected:
-			selBd := p.AccentFill.Alpha(0.28)
-			if p.Dark {
-				selBd = p.AccentFill.Alpha(0.34)
-			}
-			row.Background(p.SidebarRowSelected).Border(1, selBd).
-				Shadow(0, 2, 8, 0, p.Shadow.Alpha(0.26))
+			// Selected card backdrop is painted smoothly by attachSidebarSelectionGlide
+			// (or in row.Draw below on the initial frame before row bounds are captured).
+			row.Background(ui.Transparent).Border(1, ui.Transparent)
 		case hovered:
 			row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
 		default:
 			row.Background(ui.Transparent).Border(1, ui.Transparent)
 		}
+		if selected && !s.sidebarGlideActive {
+			selBdAlpha := float32(0.28)
+			if p.Dark {
+				selBdAlpha = 0.34
+			}
+			selBd := p.AccentFill.Alpha(selBdAlpha)
+			row.Draw(func(pt *ui.Painter, r ui.Rect) {
+				pt.Shadow(r, 10.5, 0, 2, 8, 0, p.Shadow.Alpha(0.26))
+				pt.Fill(r, p.SidebarRowSelected, 10.5)
+				pt.Stroke(r, selBd, 10.5, 1)
+			})
+		}
 	}
-	if selected {
-		// Inset signature vertical gradient ribbon cleanly inside the card corner arc for every theme.
-		rib := chrome.RibbonGrad
-		row.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+	row.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		if r.H > 10 {
+			if s.sidebarRowRects == nil {
+				s.sidebarRowRects = make(map[string]ui.Rect, 16)
+			}
+			s.sidebarRowRects[t.ID] = r
+		}
+		if selected && !s.sidebarGlideActive {
+			// Fallback static ribbon on initial frame before row bounds are captured.
+			rib := chrome.RibbonGrad
 			barH := max(float32(0), r.H-18)
 			if barH <= 0 {
 				return
@@ -632,10 +819,27 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 					{Color: rib[2], At: 1},
 				},
 			}, 1.25)
-		})
-	}
+		}
+	})
 
 	title := func(weight int, fg ui.Color) {
+		if s.titleGenInFlight[t.ID] {
+			ui.Row(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
+				ic := ui.Icon(c, lucide.Sparkles()).FontSize(11).TextColor(p.Accent).Shrink(0)
+				if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
+					pulse := ic.Loop("title-gen-pulse", 1400*time.Millisecond, ui.Linear)
+					ic.Opacity(0.55 + 0.45*float32(math.Sin(float64(pulse)*2*math.Pi)*0.5+0.5))
+				}
+				if query != "" {
+					ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+						renderHighlightedLabel(c, p, t.Title, query, 13, weight, fg)
+					})
+				} else {
+					ui.Text(c, t.Title).FontSize(13).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+				}
+			})
+			return
+		}
 		if query != "" {
 			ui.Box(c).Grow(1).MinWidth(0).Children(func() {
 				renderHighlightedLabel(c, p, t.Title, query, 13, weight, fg)
@@ -706,36 +910,12 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	subFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 1, 3)
 	progTr := sidebarProgressTransition(p, reduceMotion)
 	showBranch := where != "" && where != projName
+	hasExtras := len(subs) > 0 || t.TaskID != ""
+	emphasized := selected || hovered
 
 	row.Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
-			// Band 1: Dedicated full-width Project Pill header + right-aligned timing / hover actions.
-			// Gives the project maximum visibility and guarantees it is never squeezed by branch,
-			// run status, subagent logos, or task badges.
-			if projName != "" {
-				hdrBotGap := float32(4)
-				if live {
-					hdrBotGap = 5
-				}
-				ui.Row(c.Key("sb-proj-hdr-"+t.ID)).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).
-					Margin(0, 0, hdrBotGap, 0).Children(func() {
-					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
-						sidebarProjectPill(c, p, proj, false)
-					})
-					if live {
-						if hovered {
-							trailing("", p.TextSubtle)
-						} else if lt := liveTimeText(); lt != "" {
-							ui.Text(c.Key("sb-dur-"+t.ID), lt).FontSize(11).FontWeight(580).FontFeatures("tnum").
-								TextColor(hue).SingleLine().Shrink(0)
-						}
-					} else {
-						trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.80))
-					}
-				})
-			}
-
-			// Band 2: Persistent Agent tile + full-width Title & secondary branch/status metadata.
+			// Compact 2-line row: persistent Agent tile + full-width Title & calm inline metadata subline.
 			ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
 				// Persistent icon tile smoothly morphs 30×30 live orb tile <-> 26×26 stopped brand square.
 				tile := ui.Box(c.Key("sb-tile-" + t.ID)).Center().Shrink(0).Transition(tileTr)
@@ -795,72 +975,85 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 				})
 
 				// Persistent text column: title stays rock-steady while subtitle crossfades live <-> stopped.
-				textGap := float32(1.5)
+				textGap := float32(2)
 				if live {
 					textGap = 2.5
 				}
 				ui.Column(c.Key("sb-text-" + t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
 					if live {
-						ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
 							title(620, p.Text)
-							if projName == "" {
-								if hovered {
-									trailing("", p.TextSubtle)
-								} else if lt := liveTimeText(); lt != "" {
-									ui.Text(c.Key("sb-dur-"+t.ID), lt).FontSize(11).FontWeight(580).FontFeatures("tnum").
-										TextColor(hue).SingleLine().Shrink(0)
-								}
+							if hovered {
+								trailing("", p.TextSubtle)
+							} else if lt := liveTimeText(); lt != "" {
+								ui.Text(c.Key("sb-dur-"+t.ID), lt).FontSize(11).FontWeight(580).FontFeatures("tnum").
+									TextColor(hue).SingleLine().Shrink(0)
 							}
 						})
-						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(4.5).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-							ui.Text(c, label).FontSize(11).FontWeight(620).TextColor(hue).SingleLine().Shrink(0)
-							if showBranch {
-								ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
-								ui.Row(c).Gap(3).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
-									ui.Icon(c, lucide.GitBranch()).FontSize(10).TextColor(p.TextSubtle.Alpha(0.70)).Shrink(0)
-									ui.Text(c, where).FontSize(11).TextColor(p.TextSubtle.Alpha(0.84)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-								})
+						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+							ui.Row(c).Grow(1).MinWidth(0).Gap(5.5).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, label).FontSize(11).FontWeight(600).TextColor(hue).SingleLine().Shrink(0)
+								liveBranch := where
+								if hasExtras {
+									// Keep task/subagent live rows crisp by prioritizing status + project + badge.
+									liveBranch = ""
+								}
+								if projName != "" {
+									// The project hue dot naturally separates status from project without double dots.
+									ui.Row(c).Grow(1).MinWidth(0).Gap(4.5).AlignItems(ui.Center).Children(func() {
+										sidebarProjectBranchMeta(c, p, proj, liveBranch, 88, emphasized, false)
+									})
+								} else if liveBranch != "" {
+									ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.48)).SingleLine().Shrink(0)
+									ui.Text(c, liveBranch).FontSize(11).FontWeight(420).TextColor(p.TextSubtle.Alpha(0.78)).
+										SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+								}
+							})
+							if hasExtras {
+								extras()
 							}
-							ui.Spacer(c)
-							extras()
 						})
 					} else {
-						ui.Row(c).FillWidth().Height(19).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
 							weight, fg := 520, p.Text.Alpha(0.90)
 							if selected {
 								weight, fg = 620, p.Text
 							}
 							title(weight, fg)
-							if projName == "" {
-								trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.78))
-							}
+							trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.76))
 						})
 						hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
-						if hasStatus || showBranch || len(subs) > 0 || t.TaskID != "" {
-							ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(4.5).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-								if hasStatus {
-									wordCol := p.TextSubtle
-									if state == domain.Failed {
-										wordCol = hue
+						if hasStatus || projName != "" || showBranch || hasExtras {
+							ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
+								ui.Row(c).Grow(1).MinWidth(0).Gap(5.5).AlignItems(ui.Center).Children(func() {
+									if hasStatus {
+										wordCol := p.TextSubtle
+										if state == domain.Failed {
+											wordCol = hue
+										}
+										word := label
+										if state == domain.Failed {
+											word = s.tr("Failed")
+										}
+										if projName == "" {
+											ui.Box(c).Size(5.5, 5.5).Radius(2.75).Shrink(0).Background(wordCol)
+										}
+										ui.Text(c, word).FontSize(11).FontWeight(580).TextColor(wordCol).SingleLine().Shrink(0)
+										if projName == "" && showBranch {
+											ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.48)).SingleLine().Shrink(0)
+										}
 									}
-									ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(wordCol)
-									word := label
-									if state == domain.Failed {
-										word = s.tr("Failed")
+									maxProjW := float32(102)
+									if hasStatus || hasExtras {
+										maxProjW = 84
 									}
-									ui.Text(c, word).FontSize(11).FontWeight(560).TextColor(wordCol).SingleLine().Shrink(0)
-									if showBranch {
-										ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
-									}
-								}
-								if showBranch {
-									ui.Row(c).Gap(3).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
-										ui.Icon(c, lucide.GitBranch()).FontSize(10).TextColor(p.TextSubtle.Alpha(0.70)).Shrink(0)
-										ui.Text(c, where).FontSize(11).TextColor(p.TextSubtle.Alpha(0.84)).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+									ui.Row(c).Grow(1).MinWidth(0).Gap(4.5).AlignItems(ui.Center).Children(func() {
+										sidebarProjectBranchMeta(c, p, proj, where, maxProjW, emphasized, false)
 									})
+								})
+								if hasExtras {
+									extras()
 								}
-								ui.Spacer(c)
-								extras()
 							})
 						}
 					}
@@ -894,5 +1087,5 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		s.selectThread(t)
 		s.narrowPage = 1
 	}
-	s.threadContextMenu(c, row, t, rawBranch, false)
+	s.threadContextMenu(c, p, row, t, rawBranch, false)
 }

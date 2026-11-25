@@ -1,19 +1,19 @@
-# akivli
+# Vortex
 
 用 Go 和 MyGo 构建的本地多 Agent 开发工作台。桌面界面通过本地 IPC 连接 daemon。关闭窗口后，daemon 继续运行会话、验证和终端。
 
 ## 启动
 
-Windows 便携包解压后可运行 `akivli.exe`。从源码构建需要 Go 1.27.4 和 Git。
+Windows 便携包解压后可运行 `vortex.exe`。从源码构建需要 Go 1.27.4 和 Git。
 
 ```powershell
-go build -ldflags="-H windowsgui" -o bin/akivli.exe ./cmd/akivli
-.\bin\akivli.exe
+go build -ldflags="-H windowsgui" -o bin/vortex.exe ./cmd/vortex
+.\bin\vortex.exe
 ```
 
 在 Windows 上运行 `scripts\package-windows.ps1` 可重新生成便携包，其中包含终端库和依赖许可。
 
-在 macOS 或 Linux 上可用 `go run ./cmd/akivli gui`。终端使用 MyGo 的 Ghostty VT 库，源码构建首次使用时由 MyGo 按固定哈希下载。浏览器验证使用已安装的 Chrome 或 Chromium。
+在 macOS 上可通过 `bash scripts/package-macos.sh` 构建 `bin/Vortex.app`，或在 macOS / Linux 上直接运行 `go run ./cmd/vortex gui`。终端使用 MyGo 的 Ghostty VT 库，源码构建首次使用时由 MyGo 按固定哈希下载。浏览器验证使用已安装的 Chrome 或 Chromium。
 
 1. 在设置中确认运行时能被检测到，再导入一个已有提交的 Git 目录。
 2. 创建会话并发送任务。会话会生成独立分支和 worktree。在「工作区」可打开文件、比较变更、查看协作任务和浏览器证据。
@@ -29,15 +29,15 @@ Codex 任务可选 Claude 审查，也可从当前 Codex 会话发起独立审�
 
 ## 运行时与数据目录
 
-- Windows 默认数据目录为 `%APPDATA%\akivli`。macOS 使用 `~/Library/Application Support/akivli`，Linux 使用 `$XDG_CONFIG_HOME/akivli` 或 `~/.config/akivli`。
-- 可通过 `AKIVLI_DATA_DIR` 或 `--data-dir` 切换数据库、worktree 和工件目录。
-- `AKIVLI_CODEX`、`AKIVLI_CLAUDE`、`AKIVLI_AGY`、`AKIVLI_CHROME` 可指定可执行文件路径。Windows 使用实际的 `.exe`。运行时沿用 CLI 自身的认证方式，模型可在新建会话时指定。
-- AGY 通过 ACP 服务（`agy acp`）接入：思考过程、工具调用、权限审批、模型 / 思考强度 / 模式按会话下发。设置 `AKIVLI_AGY_TRANSPORT=stream-json` 可回退到旧的 print 模式（该模式不输出思考内容）。
-- `akivli doctor` 检查 CLI 和本地后台。支持 `gui`、`daemon`、`mcp`、`doctor`、`ctl` 入口。`mcp` 由 Codex 运行时拉起，访问范围绑定到活跃回合和已关联的协作任务。
+- 默认数据目录为 `~/.vortex`（Windows 为 `%USERPROFILE%\.vortex`）。
+- 可通过 `VORTEX_DATA_DIR` 或 `--data-dir` 切换数据库、worktree 和工件目录。
+- `VORTEX_CODEX`、`VORTEX_CLAUDE`、`VORTEX_AGY`、`VORTEX_CHROME` 可指定可执行文件路径。Windows 使用实际的 `.exe`。运行时沿用 CLI 自身的认证方式，模型可在新建会话时指定。
+- AGY 通过 ACP 服务（`agy acp`）接入：思考过程、工具调用、权限审批、模型 / 思考强度 / 模式按会话下发。设置 `VORTEX_AGY_TRANSPORT=stream-json` 可回退到旧的 print 模式（该模式不输出思考内容）。
+- `vortex doctor` 检查 CLI 和本地后台。支持 `gui`、`daemon`、`mcp`、`hook-shim`、`doctor`、`ctl` 入口。`mcp` 由 Codex 运行时拉起，访问范围绑定到活跃回合和已关联的协作任务。
 
 ```powershell
-.\bin\akivli.exe doctor
-.\bin\akivli.exe ctl snapshot
+.\bin\vortex.exe doctor
+.\bin\vortex.exe ctl snapshot
 go test ./...
 go vet ./...
 ```

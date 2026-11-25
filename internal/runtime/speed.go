@@ -5,7 +5,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 type speedSample struct {

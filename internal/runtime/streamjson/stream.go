@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/stdio"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/stdio"
 )
 
 type Decoder interface {
@@ -240,6 +240,36 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	return info
 }
 
+// mergeProfileArgs appends materialized clean-startup flags without duplicating
+// inline --strict-mcp-config / --mcp-config flags already set by a base codec
+// (e.g. Claude's approval-required plan mode).
+func mergeProfileArgs(base, profileArgs []string) []string {
+	if len(profileArgs) == 0 {
+		return base
+	}
+	hasStrict := false
+	hasMCP := false
+	for _, a := range profileArgs {
+		if a == "--strict-mcp-config" {
+			hasStrict = true
+		} else if a == "--mcp-config" {
+			hasMCP = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(profileArgs))
+	for i := 0; i < len(base); i++ {
+		if hasStrict && base[i] == "--strict-mcp-config" {
+			continue
+		}
+		if hasMCP && base[i] == "--mcp-config" {
+			i++ // skip value too
+			continue
+		}
+		out = append(out, base[i])
+	}
+	return append(out, profileArgs...)
+}
+
 func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control) agent.Outcome {
 	resolved, err := a.resolve(spec.Config)
 	if err != nil {
@@ -249,10 +279,18 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
 	}
+	applyProfile := spec.Profile != nil && spec.Profile.CleanStartup && spec.Thread.Role != "title" && spec.Thread.Role != "reviewer"
+	if applyProfile {
+		args = mergeProfileArgs(args, spec.Profile.ExtraArgs)
+	}
 	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
 	fullArgs = append(fullArgs, resolved.PrefixArgs...)
 	fullArgs = append(fullArgs, args...)
-	env := childEnv(spec.Config.Env)
+	envOverrides := spec.Config.Env
+	if applyProfile && len(spec.Profile.Env) > 0 {
+		envOverrides = append(append([]domain.EnvVar(nil), spec.Config.Env...), spec.Profile.Env...)
+	}
+	env := childEnv(envOverrides)
 
 	usePool := a.Pool != nil && spec.Thread.ID != "" && spec.Thread.Role != "reviewer"
 	var launchSig string
@@ -263,7 +301,13 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		if err != nil {
 			return agent.Result(domain.Failed, err.Error())
 		}
+		if applyProfile {
+			argsNoResume = mergeProfileArgs(argsNoResume, spec.Profile.ExtraArgs)
+		}
 		launchSig = streamLaunchSig(resolved, spec.Thread.Worktree, argsNoResume, env)
+		if applyProfile && spec.Profile.Hash != "" {
+			launchSig = domain.Digest([]byte(launchSig + "\x00" + spec.Profile.Hash))
+		}
 	}
 
 	inputText := agent.FormatSkillsForStreamPrompt(a.Command, spec.Run.Input, spec.Run.Skills)

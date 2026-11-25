@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 // acpApprovalTTL bounds how long an AGY permission request waits for a decision.
@@ -32,34 +32,36 @@ type acpTool struct {
 	exitCode                  *int
 }
 
-// acpTurn maps one session/prompt round-trip onto Akivili timeline updates.
+// acpTurn maps one session/prompt round-trip onto Vortex timeline updates.
 type acpTurn struct {
 	conn  *acpConn
 	spec  agent.Spec
 	sink  agent.Sink
 	speed *agent.SpeedTracker
 
-	model      string
-	openKind   string // "assistant" | "reasoning" while a text entry is streaming
-	openID     string
-	seq        int
-	tools      map[string]*acpTool
-	toolOrder  []string
-	pending    map[string]acpPending
-	cancelling bool
-	sawUpdate  bool
-	ctxUsed    int64
-	ctxSize    int64
+	model       string
+	openKind    string // "assistant" | "reasoning" while a text entry is streaming
+	openID      string
+	seq         int
+	tools       map[string]*acpTool
+	toolOrder   []string
+	planToolIDs map[string]bool
+	pending     map[string]acpPending
+	cancelling  bool
+	sawUpdate   bool
+	ctxUsed     int64
+	ctxSize     int64
 }
 
 func newACPTurn(conn *acpConn, spec agent.Spec, sink agent.Sink) *acpTurn {
 	return &acpTurn{
-		conn:    conn,
-		spec:    spec,
-		sink:    sink,
-		speed:   agent.NewSpeedTracker(time.Now(), ""),
-		tools:   make(map[string]*acpTool, 8),
-		pending: make(map[string]acpPending, 2),
+		conn:        conn,
+		spec:        spec,
+		sink:        sink,
+		speed:       agent.NewSpeedTracker(time.Now(), ""),
+		tools:       make(map[string]*acpTool, 8),
+		planToolIDs: make(map[string]bool, 4),
+		pending:     make(map[string]acpPending, 2),
 	}
 }
 
@@ -412,7 +414,7 @@ func (t *acpTurn) handle(m rpcMsg) {
 		}
 	default:
 		if len(m.ID) > 0 {
-			_ = t.conn.respondError(m.ID, rpcMethodNotFound, "Method not supported by Akivili: "+m.Method)
+			_ = t.conn.respondError(m.ID, rpcMethodNotFound, "Method not supported by Vortex: "+m.Method)
 		}
 	}
 }
@@ -443,14 +445,24 @@ func (t *acpTurn) update(raw json.RawMessage) {
 	case "tool_call", "tool_call_update":
 		t.tool(raw)
 	case "plan":
+		if planJSON, planStatus, ok := agent.DecodeStepsPlan(raw); ok {
+			t.emitPlan(planJSON, planStatus)
+		}
+	case "current_mode_update":
 		var u struct {
-			Entries []struct {
-				Content string `json:"content"`
-				Status  string `json:"status"`
-			} `json:"entries"`
+			CurrentModeID string `json:"currentModeId"`
 		}
 		if json.Unmarshal(raw, &u) == nil {
-			t.plan(u.Entries)
+			if modeID := strings.TrimSpace(u.CurrentModeID); modeID != "" {
+				b, _ := json.Marshal(map[string]any{"mode": modeID, "message": "Mode switched to " + modeID})
+				_ = t.sink.Update(agent.Update{
+					ID:     "agy-mode-" + modeID,
+					Kind:   "event",
+					Title:  "mode",
+					Text:   string(b),
+					Status: "completed",
+				})
+			}
 		}
 	case "usage_update":
 		var u struct {
@@ -463,6 +475,18 @@ func (t *acpTurn) update(raw json.RawMessage) {
 			}
 			if u.Size > 0 {
 				t.ctxSize = u.Size
+			}
+			if t.ctxUsed > 0 || t.ctxSize > 0 {
+				now := time.Now()
+				ctxWin := t.ctxSize
+				if ctxWin <= 0 {
+					ctxWin = domain.InferModelContextWindow("agy", t.model)
+				}
+				t.speed.RecordStreamUsage(now, domain.UsageMetrics{
+					ContextTokens: t.ctxUsed,
+					ContextWindow: ctxWin,
+				}, false)
+				t.emitUsage(now)
 			}
 		}
 	}
@@ -515,6 +539,9 @@ func (t *acpTurn) end(status string) {
 		toolStatus = "cancelled"
 	}
 	for _, id := range t.toolOrder {
+		if t.planToolIDs[id] {
+			continue
+		}
 		st := t.tools[id]
 		if st == nil || acpToolStatus(st.status) != "inProgress" {
 			continue
@@ -553,6 +580,17 @@ func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
 		t.finishOpen("completed")
 	}
 	mergeACPTool(st, u)
+	toolName := firstNonEmpty(st.name, st.title, u.Name, u.Title)
+	if t.planToolIDs[u.ID] || agent.IsPlanToolName(toolName) {
+		t.planToolIDs[u.ID] = true
+		for _, candidate := range []json.RawMessage{u.RawInput, u.Args, json.RawMessage(st.input)} {
+			if planJSON, planStatus, ok := agent.DecodeStepsPlan(candidate); ok {
+				t.emitPlan(planJSON, planStatus)
+				break
+			}
+		}
+		return st
+	}
 	status := acpToolStatus(st.status)
 	if status == "completed" && st.exitCode != nil && *st.exitCode != 0 {
 		status = "failed"
@@ -793,36 +831,20 @@ func simpleUnifiedDiff(path, oldText, newText string) string {
 	return strings.TrimSuffix(sb.String(), "\n")
 }
 
-func (t *acpTurn) plan(entries []struct {
-	Content string `json:"content"`
-	Status  string `json:"status"`
-}) {
-	type step struct {
-		Step   string `json:"step"`
-		Status string `json:"status"`
-	}
-	steps := make([]step, 0, len(entries))
-	done := len(entries) > 0
-	for _, e := range entries {
-		if s := strings.TrimSpace(e.Content); s != "" {
-			steps = append(steps, step{Step: s, Status: e.Status})
-			if e.Status != "completed" {
-				done = false
-			}
-		}
-	}
-	if len(steps) == 0 {
+func (t *acpTurn) emitPlan(planJSON, status string) {
+	if strings.TrimSpace(planJSON) == "" {
 		return
 	}
-	b, _ := json.Marshal(map[string]any{"steps": steps})
-	status := "inProgress"
-	if done {
-		status = "completed"
-	}
-	_ = t.sink.Update(agent.Update{ID: "agy-plan", Kind: "plan", Title: "Plan", Text: string(b), Status: status})
+	_ = t.sink.Update(agent.Update{
+		ID:     "agy-plan",
+		Kind:   "plan",
+		Title:  "Plan",
+		Text:   planJSON,
+		Status: status,
+	})
 }
 
-// permission turns session/request_permission into an Akivili approval card.
+// permission turns session/request_permission into an Vortex approval card.
 func (t *acpTurn) permission(m rpcMsg) {
 	var p struct {
 		ToolCall json.RawMessage `json:"toolCall"`

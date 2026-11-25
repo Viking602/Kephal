@@ -15,18 +15,19 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
-	"akivli/internal/ipc"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/agy"
-	"akivli/internal/runtime/claude"
-	"akivli/internal/runtime/codex"
-	"akivli/internal/store"
-	"akivli/internal/tools"
-	"akivli/internal/ui"
-	"akivli/internal/workspace/webcheck"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/extensions"
+	"vortex/internal/ipc"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/agy"
+	"vortex/internal/runtime/claude"
+	"vortex/internal/runtime/codex"
+	"vortex/internal/store"
+	"vortex/internal/tools"
+	"vortex/internal/ui"
+	"vortex/internal/workspace/webcheck"
 )
 
 func main() {
@@ -52,6 +53,9 @@ func run(args []string) error {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		mode, args = args[0], args[1:]
 	}
+	if mode == "hook-shim" {
+		os.Exit(runHookShimCLI(args))
+	}
 	if mode != "gui" && mode != "daemon" && mode != "mcp" {
 		platform.AttachParentConsole()
 	} else {
@@ -64,7 +68,7 @@ func run(args []string) error {
 	}
 	var dataDir string
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
-	flags.StringVar(&dataDir, "data-dir", os.Getenv("AKIVLI_DATA_DIR"), "local database, worktrees and artifacts")
+	flags.StringVar(&dataDir, "data-dir", os.Getenv("VORTEX_DATA_DIR"), "local database, worktrees and artifacts")
 	commandID := flags.String("command-id", "", "stable command ID for retrying a ctl mutation")
 	exitWithParent := flags.Bool("exit-with-parent", false, "shut down the daemon when stdin closes")
 	if err := flags.Parse(args); err != nil {
@@ -74,20 +78,20 @@ func run(args []string) error {
 		return err
 	}
 	if dataDir == "" {
-		base, err := os.UserConfigDir()
+		home, err := os.UserHomeDir()
 		if err != nil {
 			return err
 		}
-		dataDir = filepath.Join(base, "akivli")
+		dataDir = filepath.Join(home, ".vortex")
 	}
 	dir, err := filepath.Abs(dataDir)
 	if err != nil {
 		return err
 	}
 	adapters := map[string]agent.Adapter{
-		"codex":  codex.NewAdapter(os.Getenv("AKIVLI_CODEX")),
-		"claude": claude.Adapter(os.Getenv("AKIVLI_CLAUDE")),
-		"agy":    agy.Adapter(os.Getenv("AKIVLI_AGY")),
+		"codex":  codex.NewAdapter(os.Getenv("VORTEX_CODEX")),
+		"claude": claude.Adapter(os.Getenv("VORTEX_CLAUDE")),
+		"agy":    agy.Adapter(os.Getenv("VORTEX_AGY")),
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), platform.ShutdownSignals()...)
 	defer cancel()
@@ -129,7 +133,7 @@ func run(args []string) error {
 		return printJSON(health)
 	case "ctl":
 		if flags.NArg() < 1 || flags.NArg() > 2 {
-			return errors.New("usage: akivli ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]")
+			return errors.New("usage: vortex ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]")
 		}
 		if *commandID == "" {
 			*commandID = domain.ID()
@@ -154,8 +158,30 @@ func run(args []string) error {
 		}
 		return printJSON(result)
 	default:
-		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, doctor or ctl", mode)
+		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, hook-shim, doctor or ctl", mode)
 	}
+}
+
+func runHookShimCLI(args []string) int {
+	fs := flag.NewFlagSet("hook-shim", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	rt := fs.String("runtime", "", "agent runtime id (claude, codex, agy)")
+	ev := fs.String("event", "", "canonical hook event name")
+	id := fs.String("id", "", "hook id")
+	cwd := fs.String("cwd", "", "optional working directory")
+	timeoutSec := fs.Int("timeout", 30, "hook timeout in seconds")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	shellCmd := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if shellCmd == "" {
+		fmt.Fprintln(os.Stderr, "hook-shim: missing shell command after --")
+		return 1
+	}
+	return extensions.RunHookShim(context.Background(), *rt, *ev, *id, *cwd, *timeoutSec, shellCmd, os.Stdin, os.Stdout, os.Stderr)
 }
 
 func printJSON(v any) error {
@@ -209,8 +235,8 @@ func ping(ctx context.Context, client ipc.Client) error {
 	if err := client.Call(ctx, "ping", "", nil, &info); err != nil {
 		return err
 	}
-	if info.Backend != "akivli" {
-		return errors.New("unexpected backend on akivli endpoint")
+	if info.Backend != "vortex" {
+		return errors.New("unexpected backend on vortex endpoint")
 	}
 	return nil
 }

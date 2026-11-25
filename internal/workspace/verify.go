@@ -12,8 +12,8 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 func checkCommand(cwd, text string) (*exec.Cmd, error) {
@@ -33,7 +33,7 @@ func checkCommand(cwd, text string) (*exec.Cmd, error) {
 		"$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
 		"$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" +
 		"$ProgressPreference = 'SilentlyContinue'\n$global:LASTEXITCODE = 0\n" + text +
-		"\n$akivliSucceeded = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $akivliSucceeded) { exit 1 }\nexit 0"
+		"\n$vortexSucceeded = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $vortexSucceeded) { exit 1 }\nexit 0"
 	units := utf16.Encode([]rune(script))
 	bytes := make([]byte, len(units)*2)
 	for i, u := range units {

@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -132,12 +132,13 @@ func (s *desktop) commandsFor(rt, worktree string) []domain.AgentCommand {
 		}
 		if !s.runtimeCmdFetching[key] {
 			s.runtimeCmdFetching[key] = true
-			reqRT, reqWT, reqKey := rt, wt, key
+			reqRT, reqWT, reqProj, reqKey := rt, wt, s.activeExtensionsProjectPath(), key
 			go func() {
 				var fetched []domain.AgentCommand
 				err := s.client.Call(s.ctx, "runtime.commands", "", app.RuntimeCommandsParams{
-					Runtime:  reqRT,
-					Worktree: reqWT,
+					Runtime:     reqRT,
+					Worktree:    reqWT,
+					ProjectPath: reqProj,
 				}, &fetched)
 				s.post(func() {
 					delete(s.runtimeCmdFetching, reqKey)
@@ -780,21 +781,18 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 					{"skill", s.tr("Skills")},
 					{"command", cmdTabLabel},
 				}
-				ui.Row(c).Gap(2).Padding(2).Radius(8).Background(p.Surface).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
+				ui.Row(c).Gap(2).Padding(2).Radius(8).
+					Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).Shrink(0).Children(func() {
 					for _, tb := range tabs {
 						tab := tb
 						selected := activeTab == tab.id
 						b := ui.ButtonBase(c.Key(tgt.keyPrefix+"-slash-tab-"+tab.id)).Label(tab.label).
-							Height(22).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-						if selected {
-							b.Background(p.SurfaceRaised).Border(1, p.Border)
-						} else if b.Hovered() {
-							b.Background(p.SurfaceHover)
-						}
+							Height(22).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer)
+						styleGlassOptionRow(b, p, selected, b.Hovered())
 						txtCol := p.TextMuted
 						weight := 500
 						if selected {
-							txtCol = p.Text
+							txtCol = p.Accent
 							weight = 600
 						}
 						b.Children(func() {
@@ -817,11 +815,12 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 			if menu.manualOpen {
 				ui.Box(c).FillWidth().Padding(8, 10, 4, 10).Children(func() {
 					searchBox := ui.Row(c.Key(tgt.keyPrefix+"-slash-search-box")).FillWidth().Height(30).
-						Padding(0, 9).Gap(7).Radius(8).AlignItems(ui.Center).Background(p.Surface).Transition(p.Transition)
+						Padding(0, 9).Gap(7).Radius(8).AlignItems(ui.Center).
+						Background(settingsGlassTint(p, 0.56, 0.36)).Transition(p.Transition)
 					if searchBox.FocusWithin() {
 						searchBox.Border(1, p.Accent.Alpha(0.55))
 					} else {
-						searchBox.Border(1, p.BorderSubtle)
+						searchBox.Border(1, settingsGlassCardBorder(p))
 					}
 					searchBox.Children(func() {
 						ui.Icon(c, lucide.Search()).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
@@ -904,15 +903,10 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 
 							row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-slash-row-%s-%s", tgt.keyPrefix, item.Kind, item.Name))).
 								Label(item.Name).FillWidth().MinHeight(slashRowHeight).Padding(6, 9).Gap(9).
-								Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-							switch {
-							case isSelected:
-								row.Background(p.SidebarRowSelected).Border(1, p.Accent.Alpha(0.24))
-							case row.Hovered():
-								row.Background(p.SurfaceHover)
-							}
+								Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+							styleGlassOptionRow(row, p, isSelected, row.Hovered())
 							row.Children(func() {
-								iconBg := p.SurfaceHover
+								iconBg := settingsGlassTint(p, 0.50, 0.34)
 								iconCol := p.IconMuted
 								if isSkill {
 									if p.Nebula {
@@ -974,7 +968,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 			// 4. Footer keyboard hint strip
 			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 			ui.Row(c).FillWidth().Padding(6, 12).Gap(10).AlignItems(ui.Center).
-				Background(p.Surface).Children(func() {
+				Background(settingsGlassTint(p, 0.34, 0.24)).Children(func() {
 				ui.Text(c, s.tr("↑↓ Navigate · Enter Select · Tab Insert · Esc Close")).
 					FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 			})
@@ -996,7 +990,7 @@ func hasAttachedSkill(skills *[]domain.SkillInvocation, name string) bool {
 
 func (s *desktop) slashScopePill(c *ui.Context, p palette, item domain.AgentCommand) {
 	label := ""
-	bg := p.Surface
+	bg := settingsGlassTint(p, 0.50, 0.34)
 	fg := p.TextSubtle
 	switch item.Scope {
 	case "project":

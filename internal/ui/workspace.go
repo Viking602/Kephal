@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
-	"akivli/internal/workspace"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/workspace"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -29,7 +29,7 @@ func shortWorkspaceLabel(branch, projName, fallback string) string {
 		}
 		return fallback
 	}
-	if suffix, ok := strings.CutPrefix(b, "akivli/"); ok && len(suffix) > 12 {
+	if pfx, suffix, ok := splitAutoWorktreeBranch(b); ok && len(suffix) > 12 {
 		isHex := true
 		for i := 0; i < len(suffix); i++ {
 			ch := suffix[i]
@@ -39,7 +39,7 @@ func shortWorkspaceLabel(branch, projName, fallback string) string {
 			}
 		}
 		if isHex {
-			return "akivli/" + suffix[:8]
+			return pfx + suffix[:8]
 		}
 	}
 	return b
@@ -48,6 +48,7 @@ func shortWorkspaceLabel(branch, projName, fallback string) string {
 func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 	pv := s.panel(t.ID)
 	proj := s.projectFor(t.ProjectID)
+	showWT := showsWorktreeContext(t, proj)
 	ui.Column(c.Key(t.ID + "/workspace")).Fill().Grow(1).MinWidth(0).MinHeight(0).
 		Background(p.Sidebar).BorderWidth(0, 0, 0, 1).BorderColor(p.SidebarBorder).Children(func() {
 		// Sleek 2-row Inspector Header
@@ -55,16 +56,20 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 			BorderWidth(0, 0, 1, 0).BorderColor(p.SidebarBorder).Children(func() {
 			// Row 1: Compact workspace identity pill + quiet icon actions
 			ui.Row(c).Height(28).AlignItems(ui.Center).Gap(6).Children(func() {
+				headerBranch := displayThreadBranch(t, proj)
+				if showWT && strings.TrimSpace(t.Branch) != "" {
+					headerBranch = t.Branch
+				}
 				wsIcon := lucide.GitBranch()
-				if t.Branch == "" {
+				if headerBranch == "" {
 					wsIcon = lucide.Folder()
 				}
-				label := shortWorkspaceLabel(t.Branch, proj.Name, s.tr("Workspace"))
+				label := shortWorkspaceLabel(headerBranch, proj.Name, s.tr("Workspace"))
 				tip := t.Worktree
-				if t.Branch != "" && t.Worktree != "" {
-					tip = t.Branch + "\n" + t.Worktree
-				} else if t.Branch != "" {
-					tip = t.Branch
+				if headerBranch != "" && t.Worktree != "" {
+					tip = headerBranch + "\n" + t.Worktree
+				} else if headerBranch != "" {
+					tip = headerBranch
 				}
 				pill := ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
 					Background(p.Canvas.Alpha(0.7)).Border(1, p.BorderSubtle).MinWidth(0)
@@ -77,7 +82,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					overlay.Tooltip(c, pill, tip, overlay.TooltipProps{})
 				}
 
-				if proj.HasChanges {
+				if showWT && proj.HasChanges {
 					warnBadge := ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0).
 						Background(p.WarningSurface.Alpha(0.75)).Border(1, p.Warning.Alpha(0.28))
 					warnBadge.Children(func() {
@@ -99,8 +104,12 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					}).OnClick(func() { s.openFolderInOS(t.Worktree) })
 					overlay.Tooltip(c, openBtn, s.tr("Open in Finder"), overlay.TooltipProps{})
 
+					copyTip := s.tr("Copy folder path")
+					if showWT {
+						copyTip = s.tr("Copy worktree path")
+					}
 					cp := action.CopyButton(c.Key("copy-worktree"), t.Worktree, action.CopyButtonProps{Size: ltheme.Small})
-					overlay.Tooltip(c, cp, s.tr("Copy worktree path"), overlay.TooltipProps{})
+					overlay.Tooltip(c, cp, copyTip, overlay.TooltipProps{})
 				}
 				closeBtn := ui.ButtonBase(c.Key("close-workspace")).Label(s.tr("Hide workspace")).
 					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -815,8 +824,12 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
 						ui.Text(c, baseLbl).Font(defaultAppFont).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
 					})
+					rightDiffLbl := s.tr("Current")
+					if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
+						rightDiffLbl = s.tr("Worktree")
+					}
 					ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, s.tr("Worktree")).Font(defaultAppFont).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
+						ui.Text(c, rightDiffLbl).Font(defaultAppFont).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
 					})
 				})
 			}
@@ -842,14 +855,18 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			return
 		}
 		if len(pv.changes) == 0 && !pv.listingChanges {
+			cleanDesc := s.tr("Modified files in this session will appear here.")
+			if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
+				cleanDesc = s.tr("Modified files in this session's worktree will appear here.")
+			}
 			if p.Nebula {
 				nebulaEmptyState(c, p, lucide.CircleCheck(), s.tr("Working tree clean"),
-					s.tr("Modified files in this session's worktree will appear here."), "", nil)
+					cleanDesc, "", nil)
 			} else {
 				display.Empty(c, display.EmptyProps{
 					Icon:        lucide.CircleCheck(),
 					Title:       s.tr("Working tree clean"),
-					Description: s.tr("Modified files in this session's worktree will appear here."),
+					Description: cleanDesc,
 				})
 			}
 			return
@@ -1018,7 +1035,7 @@ func (s *desktop) checkBar(c *ui.Context, p palette, t domain.Thread) {
 					})
 				}
 				if shown == 0 {
-					ui.Text(c, s.tr("Run a verification command to record exit code, output, and worktree snapshot.")).
+					ui.Text(c, s.tr("Run a verification command to record exit code, output, and code snapshot.")).
 						FontSize(12).TextColor(p.TextSubtle)
 				}
 			})

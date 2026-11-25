@@ -461,9 +461,33 @@ type RuntimeConfig struct {
 	Env          []EnvVar            `json:"env,omitempty"`
 }
 
+// TitleGeneratorConfig configures optional AI-powered concise session title generation.
+type TitleGeneratorConfig struct {
+	Disabled bool   `json:"disabled,omitempty"`
+	Runtime  string `json:"runtime,omitempty"`
+	Model    string `json:"model,omitempty"`
+}
+
+// IsEnabled reports whether automatic AI session title generation is active.
+func (c TitleGeneratorConfig) IsEnabled() bool {
+	return !c.Disabled
+}
+
+// NormalizeTitleGeneratorConfig trims and normalizes title generator settings.
+func NormalizeTitleGeneratorConfig(c TitleGeneratorConfig) TitleGeneratorConfig {
+	c.Runtime = strings.ToLower(strings.TrimSpace(c.Runtime))
+	c.Model = strings.TrimSpace(c.Model)
+	if c.Runtime != "" && !IsKnownRuntime(c.Runtime) {
+		c.Runtime = ""
+		c.Model = ""
+	}
+	return c
+}
+
 // RuntimeSettings persists user-configured launch settings across runtimes.
 type RuntimeSettings struct {
-	Runtimes map[string]RuntimeConfig `json:"runtimes"`
+	Runtimes       map[string]RuntimeConfig `json:"runtimes"`
+	TitleGenerator TitleGeneratorConfig     `json:"title_generator,omitempty"`
 }
 
 // DefaultRuntimeSettings returns a clean default configuration map for all registered runtimes.
@@ -479,7 +503,10 @@ func DefaultRuntimeSettings() RuntimeSettings {
 // Clone returns a deep copy of RuntimeSettings.
 func (s RuntimeSettings) Clone() RuntimeSettings {
 	rts := RegisteredRuntimes()
-	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, max(len(s.Runtimes), len(rts)))}
+	out := RuntimeSettings{
+		Runtimes:       make(map[string]RuntimeConfig, max(len(s.Runtimes), len(rts))),
+		TitleGenerator: NormalizeTitleGeneratorConfig(s.TitleGenerator),
+	}
 	for _, rt := range rts {
 		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}
 	}

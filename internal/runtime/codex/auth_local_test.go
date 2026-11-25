@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	agent "akivli/internal/runtime"
+	agent "vortex/internal/runtime"
 )
 
 func makeTestJWT(t *testing.T, claims any) string {

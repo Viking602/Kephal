@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
+	"vortex/internal/app"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -50,7 +50,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 	s.ensureSettingsInit()
 	if len(s.snapshot.Projects) == 0 {
 		s.empty(c, p, s.tr("Open a local project"),
-			s.tr("Choose a local folder or Git repository. Git projects get an isolated worktree per session."),
+			s.tr("Choose a local folder or Git repository to start working."),
 			s.tr("Open project"), s.pickProject)
 		return
 	}
@@ -67,14 +67,24 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 	if p.Nebula {
 		canvasBg = ui.Transparent
 	}
-	ui.Column(c.Key("new-session-canvas")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(canvasBg).Children(func() {
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	revProg, revDir := s.conversationRevealProgress(c, reduceMotion)
+	ui.Column(c.Key("new-session-canvas")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(canvasBg).Clip().Children(func() {
 		// Centered hero + inline composer + subtle workspace metadata strip
-		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(24, 24, 56, 24).Children(func() {
+		heroWrap := ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(24, 24, 56, 24)
+		if revProg < 0.999 {
+			slideY := float32(14)
+			if revDir != 0 {
+				slideY = 16 * revDir
+			}
+			heroWrap.Translate(0, (1-revProg)*slideY).Opacity(revProg)
+		}
+		heroWrap.Children(func() {
 			ui.Column(c).MaxWidth(660).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
 				// 1. Clean centered Brand Hero + headline + project switcher
 				ui.Column(c).Gap(10).AlignItems(ui.Center).Children(func() {
 					if p.Nebula {
-						akiviliBrandMark(c, p, 52)
+						vortexBrandMark(c, p, 44)
 						ui.Text(c, fmt.Sprintf(s.tr("What shall we build in %s?"), proj.Name)).
 							FontSize(26).FontWeight(700).TextColor(p.Text).TextAlign(ui.Center)
 					} else {
@@ -209,7 +219,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 							ui.Icon(c, lucide.Download()).FontSize(15).TextColor(p.Accent).Shrink(0)
-							ui.Text(c, s.tr("Install an Agent CLI directly inside Akivili")).FontSize(13).FontWeight(620).TextColor(p.Text).Grow(1)
+							ui.Text(c, s.tr("Install an Agent CLI directly inside Vortex")).FontSize(13).FontWeight(620).TextColor(p.Text).Grow(1)
 							lobeBtn(c, p, "new-open-settings", s.tr("Settings"), btnOpts{
 								Variant: action.Text,
 								Size:    ltheme.Small,
@@ -407,11 +417,11 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 
 					// 3. Subtle Metadata Strip directly beneath Composer Card
 					ui.Row(c).FillWidth().Padding(0, 6).Gap(12).AlignItems(ui.Center).Children(func() {
-						modeDesc := s.tr("Isolated worktree")
+						modeDesc := s.tr("Current checkout")
 						if !proj.HasGitBaseline() {
 							modeDesc = s.tr("Local folder")
-						} else if proj.EffectiveWorkspaceMode() == domain.WorkspaceLocal {
-							modeDesc = s.tr("Current checkout")
+						} else if proj.EffectiveWorkspaceMode() == domain.WorkspaceWorktree {
+							modeDesc = s.tr("Isolated worktree")
 						}
 						ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 							ui.Icon(c, lucide.Folder()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
@@ -485,7 +495,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	if !found {
 		if s.project == "" {
 			s.empty(c, p, s.tr("Open a local project"),
-				s.tr("Choose a local folder or Git repository. Git projects get an isolated worktree per session."),
+				s.tr("Choose a local folder or Git repository to start working."),
 				s.tr("Open project"), s.pickProject)
 		} else {
 			s.empty(c, p, s.tr("Start a session"),
@@ -530,7 +540,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	if p.Nebula {
 		convBg = ui.Transparent
 	}
-	conversation := ui.Column(c.Key(t.ID + "/conversation")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(convBg)
+	conversation := ui.Column(c.Key(t.ID + "/conversation")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(convBg).Clip()
 	view.sentMessage.lift = 0
 	if t.TaskID == "" && len(s.snapshot.Approvals) == 0 && view.sentMessageIsLatest(queued) {
 		// Keep the higher landing position after the animation settles. Use
@@ -542,10 +552,26 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	}
 
 	conversation.Children(func() {
-		if len(view.history) == 0 && len(queued) == 0 && !hasActive {
-			s.welcomeCanvas(c, p, t, view, bottomInset)
+		reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+		if s.isTimelineLoading(view, queued, hasActive) {
+			s.conversationLoadingSkeleton(c, p, view, bottomInset, reduceMotion)
 		} else {
-			s.timeline(c, p, t, view, queued, bottomInset)
+			revProg, revDir := s.conversationRevealProgress(c, reduceMotion)
+			contentStage := ui.Column(c.Key(t.ID + "/content-stage")).Grow(1).Fill().MinHeight(0).MinWidth(0)
+			if revProg < 0.999 {
+				slideY := float32(14)
+				if revDir != 0 {
+					slideY = 18 * revDir
+				}
+				contentStage.Translate(0, (1-revProg)*slideY).Opacity(revProg)
+			}
+			contentStage.Children(func() {
+				if len(view.history) == 0 && len(queued) == 0 && !hasActive {
+					s.welcomeCanvas(c, p, t, view, bottomInset)
+				} else {
+					s.timeline(c, p, t, view, queued, bottomInset)
+				}
+			})
 		}
 		scrolling := view.timelineScrolling(c)
 
@@ -606,6 +632,145 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 			}
 
 			s.composer(c, p, t, state, view, scrolling)
+		})
+	})
+}
+
+type contentRevealAnim struct {
+	seenGen   int
+	startedAt time.Time
+	dir       float32
+	active    bool
+}
+
+const contentRevealDuration = 260 * time.Millisecond
+
+func (s *desktop) isTimelineLoading(v *sessionView, queued []domain.Run, hasActive bool) bool {
+	if s.writes == nil || v == nil || v.timelineLoaded {
+		return false
+	}
+	return len(v.history) == 0 && len(queued) == 0 && !hasActive
+}
+
+// conversationRevealProgress drives a deterministic 0->1 cubic ease-out entrance
+// animation whenever a session's content finishes loading or switches from cache.
+// Settles strictly to 0 FPS once complete or under ReduceMotion / theme waves.
+func (s *desktop) conversationRevealProgress(c *ui.Context, reduceMotion bool) (float32, float32) {
+	anim := &s.contentRevealAnim
+	if reduceMotion || s.themeWave.active {
+		anim.seenGen = s.contentRevealGen
+		anim.active = false
+		return 1, 0
+	}
+	now := c.Now()
+	if anim.seenGen != s.contentRevealGen {
+		anim.seenGen = s.contentRevealGen
+		anim.startedAt = now
+		anim.dir = s.contentRevealDir
+		anim.active = true
+		c.AnimationFrame()
+		return 0, anim.dir
+	}
+	if !anim.active {
+		return 1, 0
+	}
+	elapsed := now.Sub(anim.startedAt)
+	if elapsed >= contentRevealDuration {
+		anim.active = false
+		return 1, 0
+	}
+	frac := clamp01(float32(elapsed) / float32(contentRevealDuration))
+	inv := 1 - frac
+	eased := 1 - inv*inv*inv
+	c.AnimationFrame()
+	return eased, anim.dir
+}
+
+// conversationLoadingSkeleton renders a restrained, delayed-fade breathing placeholder
+// while an uncached session's timeline snapshot is in flight, preventing a jarring
+// flash of the empty welcome screen before real messages arrive.
+func (s *desktop) conversationLoadingSkeleton(c *ui.Context, p palette, v *sessionView, bottomInset float32, reduceMotion bool) {
+	now := c.Now()
+	if v.loadingSince.IsZero() {
+		v.loadingSince = now
+	}
+	elapsed := now.Sub(v.loadingSince)
+	const (
+		graceDelay = 45 * time.Millisecond
+		fadeInDur  = 120 * time.Millisecond
+	)
+	var appear float32
+	if reduceMotion {
+		if elapsed >= graceDelay {
+			appear = 1
+		} else {
+			c.After(graceDelay - elapsed)
+		}
+	} else {
+		if elapsed < graceDelay {
+			c.After(graceDelay - elapsed)
+		} else if elapsed < graceDelay+fadeInDur {
+			appear = clamp01(float32(elapsed-graceDelay) / float32(fadeInDur))
+			c.AnimationFrame()
+		} else {
+			appear = 1
+		}
+	}
+
+	root := ui.Column(c.Key("conv-loading-skeleton")).Grow(1).Fill().MinHeight(0).MinWidth(0).
+		Padding(72, 22, bottomInset, 22)
+	if appear <= 0.01 {
+		return
+	}
+
+	var breath float32 = 0.55
+	if !reduceMotion {
+		phase := root.Loop("conv-skel-breath", 1250*time.Millisecond, ui.Linear)
+		tri := phase * 2
+		if tri > 1 {
+			tri = 2 - tri
+		}
+		breath = 0.42 + 0.36*(tri*tri*(3-2*tri))
+	}
+	barBg := p.Border.Alpha(0.55 * breath)
+	barSoft := p.BorderSubtle.Alpha(0.75 * breath)
+	bubbleBg := p.SurfaceRaised.Alpha(0.82 * breath)
+	if p.Dark {
+		barBg = p.BorderStrong.Alpha(0.50 * breath)
+		barSoft = p.Border.Alpha(0.55 * breath)
+		bubbleBg = p.SurfaceRaised.Alpha(0.72 * breath)
+	}
+
+	root.Opacity(appear).Children(func() {
+		chatLane(c, func() {
+			ui.Column(c).FillWidth().Gap(22).Children(func() {
+				// User prompt bubble placeholder (right-aligned)
+				ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+					ui.Box(c).Width(216).Height(38).Radius(14).Background(bubbleBg).Border(1, p.BorderSubtle.Alpha(0.55*appear))
+				})
+				// Assistant response block placeholder
+				ui.Column(c).FillWidth().Gap(10).Children(func() {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Size(18, 18).Radius(9).Background(barBg)
+						ui.Box(c).Width(104).Height(11).Radius(5.5).Background(barBg)
+					})
+					ui.Column(c).FillWidth().Gap(8).Padding(2, 0, 0, 26).Children(func() {
+						ui.Box(c).FillWidth().Height(12).Radius(6).Background(barSoft)
+						ui.Box(c).Width(420).MaxWidth(520).Height(12).Radius(6).Background(barSoft)
+						ui.Box(c).Width(280).MaxWidth(360).Height(12).Radius(6).Background(barSoft)
+					})
+				})
+				// Subtle secondary turn placeholder
+				ui.Column(c).FillWidth().Gap(10).Opacity(0.58).Children(func() {
+					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+						ui.Box(c).Width(164).Height(34).Radius(14).Background(bubbleBg)
+					})
+					ui.Column(c).FillWidth().Gap(8).Padding(0, 0, 0, 26).Children(func() {
+						ui.Box(c).Width(360).MaxWidth(460).Height(12).Radius(6).Background(barSoft)
+						ui.Box(c).Width(220).MaxWidth(300).Height(12).Radius(6).Background(barSoft)
+					})
+				})
+			})
 		})
 	})
 }
@@ -712,6 +877,7 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 		v.list.FollowAnimation = &ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0}}
 	}
 	s.syncLiveEntryArrivals(v, reduceMotion)
+	s.syncOlderHistoryReveal(c, v, reduceMotion)
 	s.syncTurnSettleStates(c, t, v, reduceMotion)
 	s.syncLiveTraceGrace(c, t, v, reduceMotion)
 	if s.syncDisclosureAnims(c, t, v, reduceMotion) {
@@ -742,13 +908,7 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 	ui.List(c.Key("timeline"), &v.list, total, func(i int) {
 		chatLane(c, func() {
 			if hasOlder && i == 0 {
-				ui.Row(c).FillWidth().Justify(ui.Center).Padding(0, 0, 4, 0).Children(func() {
-					lobeBtn(c, p, "load-older", s.tr("Load earlier messages"), btnOpts{
-						Variant: action.Filled,
-						Size:    ltheme.Small,
-						Loading: v.fetching,
-					}).Radius(999).OnClick(func() { s.history(t.ID, v) })
-				})
+				s.loadEarlierMessagesRow(c, p, t, v, reduceMotion)
 				return
 			}
 			idx := i - offset
@@ -766,6 +926,13 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			}
 			if gap > 0 {
 				ui.Box(c).Height(gap)
+			}
+			if prog, anim := v.olderRowRevealProgress(c, row, idx, reduceMotion); anim && prog < 0.999 {
+				ui.Column(c.Key("older-reveal-" + row.key)).FillWidth().
+					Opacity(prog).Translate(0, -(1-prog)*16).Children(func() {
+					s.renderTimelineListRow(c, p, t, v, row)
+				})
+				return
 			}
 			s.renderTimelineListRow(c, p, t, v, row)
 		})
@@ -3652,24 +3819,255 @@ func chatLanePassThrough(c *ui.Context, build func()) {
 	})
 }
 
+type olderHistoryReveal struct {
+	gen       int
+	seenGen   int
+	startedAt time.Time
+	active    bool
+	entryIDs  map[string]bool
+	runIDs    map[string]bool
+	staggerN  int
+}
+
+const (
+	olderRowRevealDur     = 280 * time.Millisecond
+	olderRowStaggerStep   = 35 * time.Millisecond
+	olderRowMaxStaggerIdx = 6
+)
+
+func (v *sessionView) triggerOlderHistoryReveal(entries []domain.Entry) {
+	if len(entries) == 0 {
+		return
+	}
+	eIDs := make(map[string]bool, len(entries))
+	rIDs := make(map[string]bool, 8)
+	for _, e := range entries {
+		if e.ID != "" {
+			eIDs[e.ID] = true
+		}
+		if e.RunID != "" {
+			rIDs[e.RunID] = true
+		}
+	}
+	stagger := min(len(entries), olderRowMaxStaggerIdx)
+	if stagger < 0 {
+		stagger = 0
+	}
+	v.olderReveal.entryIDs = eIDs
+	v.olderReveal.runIDs = rIDs
+	v.olderReveal.staggerN = stagger
+	v.olderReveal.gen++
+}
+
+func (s *desktop) syncOlderHistoryReveal(c *ui.Context, v *sessionView, reduceMotion bool) {
+	if v == nil {
+		return
+	}
+	r := &v.olderReveal
+	if reduceMotion || s.themeWave.active {
+		r.seenGen = r.gen
+		r.active = false
+		r.entryIDs = nil
+		r.runIDs = nil
+		return
+	}
+	now := c.Now()
+	if r.seenGen != r.gen {
+		r.seenGen = r.gen
+		r.startedAt = now
+		r.active = true
+		c.AnimationFrame()
+		return
+	}
+	if !r.active {
+		return
+	}
+	totalDur := olderRowRevealDur + time.Duration(r.staggerN)*olderRowStaggerStep
+	if now.Sub(r.startedAt) >= totalDur {
+		r.active = false
+		r.entryIDs = nil
+		r.runIDs = nil
+		return
+	}
+	c.AnimationFrame()
+}
+
+func (v *sessionView) rowInOlderRevealBatch(row timelineListRow) bool {
+	r := &v.olderReveal
+	if !r.active || row.model == nil {
+		return false
+	}
+	m := row.model
+	if m.entry.ID != "" {
+		return r.entryIDs[m.entry.ID]
+	}
+	if len(m.tools) > 0 && m.tools[0].ID != "" {
+		return r.entryIDs[m.tools[0].ID]
+	}
+	if len(m.folded) > 0 && m.folded[0].entry.ID != "" {
+		return r.entryIDs[m.folded[0].entry.ID]
+	}
+	if m.runID != "" {
+		return r.runIDs[m.runID]
+	}
+	return false
+}
+
+func (v *sessionView) olderRowRevealProgress(c *ui.Context, row timelineListRow, idx int, reduceMotion bool) (float32, bool) {
+	if reduceMotion || v == nil || !v.olderReveal.active || !v.rowInOlderRevealBatch(row) {
+		return 1, false
+	}
+	staggerIdx := min(max(idx, 0), v.olderReveal.staggerN)
+	delay := time.Duration(staggerIdx) * olderRowStaggerStep
+	elapsed := c.Now().Sub(v.olderReveal.startedAt) - delay
+	if elapsed <= 0 {
+		return 0, true
+	}
+	if elapsed >= olderRowRevealDur {
+		return 1, true
+	}
+	frac := clamp01(float32(elapsed) / float32(olderRowRevealDur))
+	inv := 1 - frac
+	return 1 - inv*inv*inv, true
+}
+
+func (s *desktop) loadEarlierMessagesRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, reduceMotion bool) {
+	fetching := v.fetching
+	if fetching {
+		if v.fetchingSince.IsZero() {
+			v.fetchingSince = c.Now()
+		}
+	} else {
+		v.fetchingSince = time.Time{}
+	}
+
+	label := s.tr("Load earlier messages")
+	if fetching {
+		label = s.tr("Loading earlier messages…")
+	}
+
+	ui.Column(c.Key("load-older-wrap")).FillWidth().AlignItems(ui.Center).Gap(10).Padding(0, 0, 6, 0).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle.Alpha(0.75))
+
+			pill := ui.ButtonBase(c.Key("load-older")).Label(label).
+				Height(28).Padding(0, 12).Gap(6).Radius(999).
+				AlignItems(ui.Center).Shrink(0).Disabled(fetching).Transition(p.Transition)
+
+			hovered := pill.Hovered() && !fetching
+			switch {
+			case fetching:
+				pill.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.40)).Cursor(ui.CursorWait)
+			case hovered:
+				pill.Background(p.SurfaceHover).Border(1, p.Accent.Alpha(0.42)).Cursor(ui.CursorPointer)
+			default:
+				pill.Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer)
+			}
+
+			pill.Children(func() {
+				if fetching {
+					spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
+					if !reduceMotion {
+						spin.Rotate(spin.Loop("load-older-spin", 850*time.Millisecond, ui.Linear) * 360)
+					}
+					ui.Text(c, label).FontSize(12).FontWeight(560).TextColor(p.Accent).SingleLine()
+					return
+				}
+				icCol := p.TextMuted
+				txtCol := p.TextMuted
+				if hovered {
+					icCol = p.Accent
+					txtCol = p.Text
+				}
+				ic := ui.Icon(c, lucide.History()).FontSize(12.5).TextColor(icCol).Shrink(0)
+				if hovered && !reduceMotion {
+					ic.Translate(0, -1)
+				}
+				ui.Text(c, label).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine()
+			}).OnClick(func() { s.history(t.ID, v) })
+
+			ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle.Alpha(0.75))
+		})
+
+		// While fetching earlier history (past a 35ms grace delay to avoid flicker on instant local loads),
+		// show a compact breathing preview placeholder right beneath the pill.
+		if fetching {
+			const (
+				grace = 35 * time.Millisecond
+				fade  = 110 * time.Millisecond
+			)
+			elapsed := c.Now().Sub(v.fetchingSince)
+			var appear float32
+			if reduceMotion {
+				if elapsed >= grace {
+					appear = 1
+				} else {
+					c.After(grace - elapsed)
+				}
+			} else if elapsed < grace {
+				c.After(grace - elapsed)
+			} else if elapsed < grace+fade {
+				appear = clamp01(float32(elapsed-grace) / float32(fade))
+				c.AnimationFrame()
+			} else {
+				appear = 1
+			}
+			if appear > 0.01 {
+				skel := ui.Column(c.Key("load-older-skel")).FillWidth().Gap(10).Padding(4, 0, 2, 0).Opacity(appear)
+				var breath float32 = 0.58
+				if !reduceMotion {
+					ph := skel.Loop("load-older-skel-breath", 1200*time.Millisecond, ui.Linear)
+					tri := ph * 2
+					if tri > 1 {
+						tri = 2 - tri
+					}
+					breath = 0.44 + 0.34*(tri*tri*(3-2*tri))
+				}
+				barCol := p.Border.Alpha(0.55 * breath)
+				if p.Dark {
+					barCol = p.BorderStrong.Alpha(0.52 * breath)
+				}
+				skel.Children(func() {
+					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+						ui.Box(c).Width(188).Height(32).Radius(13).Background(p.SurfaceRaised.Alpha(0.85 * breath)).Border(1, p.BorderSubtle.Alpha(0.55*appear))
+					})
+					ui.Column(c).FillWidth().Gap(7).Padding(0, 0, 0, 12).Children(func() {
+						ui.Box(c).Width(360).MaxWidth(480).Height(11).Radius(5.5).Background(barCol)
+						ui.Box(c).Width(240).MaxWidth(320).Height(11).Radius(5.5).Background(barCol)
+					})
+				})
+			}
+		}
+	})
+}
+
+func (s *desktop) applyLoadedHistory(v *sessionView, result app.History) {
+	v.fetching = false
+	v.fetchingSince = time.Time{}
+	v.paged, v.older = true, result.HasOlder
+	v.merge(result.Entries, result.HasOlder)
+	v.triggerOlderHistoryReveal(result.Entries)
+	v.list.ScrollTo(0, ui.Start)
+}
+
 func (s *desktop) history(id string, v *sessionView) {
 	if v.fetching || len(v.history) == 0 {
 		return
 	}
 	v.fetching = true
+	v.fetchingSince = time.Time{}
 	before := v.history[0].Seq
 	go func() {
 		var result app.History
 		err := s.client.Call(s.ctx, "history", "", app.HistoryParams{ThreadID: id, Before: before}, &result)
 		s.post(func() {
-			v.fetching = false
 			if err != nil {
+				v.fetching = false
+				v.fetchingSince = time.Time{}
 				s.notice = err.Error()
 				return
 			}
-			v.paged, v.older = true, result.HasOlder
-			v.merge(result.Entries, result.HasOlder)
-			v.list.ScrollTo(0, ui.Start)
+			s.applyLoadedHistory(v, result)
 		})
 	}()
 }
@@ -3841,7 +4239,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 							copyBox.PassThrough()
 						}
 						copyBox.Children(func() {
-							action.CopyButton(c.Key(e.ID+"/copy-asst-hdr"), e.Text, action.CopyButtonProps{Size: ltheme.Small})
+							action.CopyButton(c.Key(e.ID+"/copy-asst-hdr"), normalizeMarkdownDirectives(e.Text), action.CopyButtonProps{Size: ltheme.Small})
 						})
 					}
 				})
@@ -3946,7 +4344,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 						copyBox.PassThrough()
 					}
 					copyBox.Children(func() {
-						action.CopyButton(c.Key(e.ID+"/copy-asst"), e.Text, action.CopyButtonProps{Size: ltheme.Small})
+						action.CopyButton(c.Key(e.ID+"/copy-asst"), normalizeMarkdownDirectives(e.Text), action.CopyButtonProps{Size: ltheme.Small})
 					})
 				})
 			}
@@ -4343,46 +4741,11 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 
 	ui.Column(c).Padding(4, 22, 18, 22).Shrink(0).PassThrough().Children(func() {
 		chatLanePassThrough(c, func() {
-			cardRad := float32(12)
-			if p.Nebula {
-				cardRad = 16
-			}
+			cardRad := floatingDockRadius(p)
 			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().Radius(cardRad).Transition(p.Transition)
 			dragOver := s.handleComposerDrop(card, &v.attachments)
 			focused := card.FocusWithin()
-			cardTint := ui.RGBA(255, 255, 255, 0.18)
-			if p.Spring {
-				if p.Dark {
-					cardTint = ui.RGBA(24, 30, 50, 0.22)
-					if focused {
-						cardTint = ui.RGBA(28, 35, 58, 0.30)
-					}
-				} else {
-					cardTint = ui.RGBA(255, 255, 255, 0.16)
-					if focused {
-						cardTint = ui.RGBA(255, 255, 255, 0.26)
-					}
-				}
-			} else if p.Nebula {
-				if p.Dark {
-					cardTint = ui.RGBA(22, 17, 50, 0.20)
-					if focused {
-						cardTint = ui.RGBA(24, 18, 56, 0.28)
-					}
-				} else {
-					cardTint = ui.RGBA(244, 243, 250, 0.16)
-					if focused {
-						cardTint = ui.RGBA(246, 245, 252, 0.26)
-					}
-				}
-			} else if p.Dark {
-				cardTint = ui.RGBA(22, 22, 28, 0.24)
-				if focused {
-					cardTint = ui.RGBA(24, 24, 31, 0.32)
-				}
-			} else if focused {
-				cardTint = ui.RGBA(255, 255, 255, 0.28)
-			}
+			cardTint := floatingDockGlassTint(p, focused)
 			_ = scrolling
 			card.Material(liquidDockMaterial(p, cardTint, frostedOpaqueFallback(cardTint), 0.46, s.themeWave.active))
 			paintComposerChrome(card, p, focused, dragOver, cardRad, true)
@@ -4694,6 +5057,22 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 }
 
 func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad float32, hasInnerFill bool) {
+	activeFocus := focused && !dragOver
+	focusT := card.AnimateTo("composer-focus-glow", boolToF32(activeFocus), ui.Animation{
+		Duration:  200 * time.Millisecond,
+		NonMotion: true,
+	})
+	// One-shot marquee sweep on focus activation; resets immediately on blur so the next
+	// focus always replays a crisp single lap, then stays settled at steady glow (0 idle fps).
+	sweepDur := composerMarqueeSweepDuration
+	if !activeFocus {
+		sweepDur = time.Millisecond
+	}
+	sweepT := card.AnimateTo("composer-focus-sweep", boolToF32(activeFocus), ui.Animation{
+		Duration: sweepDur,
+		Ease:     ui.Linear,
+	})
+
 	if !p.Nebula {
 		borderCol := p.Border
 		shadowCol := ui.RGBA(9, 9, 11, 0.04)
@@ -4704,13 +5083,18 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 		if dragOver {
 			borderCol = p.Accent
 			shadowCol = p.Accent.Alpha(0.16)
-		} else if focused {
-			borderCol = p.BorderStrong
+		} else if focusT > 0.5 {
+			borderCol = ui.Transparent
 		}
 		if !hasInnerFill {
 			card.Background(p.SurfaceRaised)
 		}
 		card.Border(1, borderCol).Shadow(0, 2, 10, 0, shadowCol)
+		if focusT > 0.005 {
+			card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+				paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
+			})
+		}
 		return
 	}
 
@@ -4735,40 +5119,21 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 			return
 		}
 		if focused {
-			focusStrokeA := float32(0.46)
 			haloA := float32(0.14)
-			topA1, topA2 := float32(0.75), float32(0.85)
 			if p.Dark {
-				focusStrokeA = 0.34
 				haloA = 0.09
-				topA1, topA2 = 0.46, 0.50
 			}
 			card.Border(1, ui.Transparent).Shadow(0, 8, 26, 0, p.AccentFill.Alpha(haloA))
-			card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-				pt.Stroke(r, p.AccentFill.Alpha(focusStrokeA), rad, 1.2)
-				pt.Stroke(ui.Rect{X: r.X - 1.5, Y: r.Y - 1.5, W: r.W + 3, H: r.H + 3}, p.AccentFill.Alpha(haloA), rad+1.5, 2.0)
-				// Signature mint -> champagne-gold top hairline accent
-				if r.W > 64 {
-					pt.FillGradient(ui.Rect{X: r.X + 24, Y: r.Y, W: r.W - 48, H: 1.6}, ui.LinearGradient{
-						Angle: 90,
-						Stops: []ui.GradientStop{
-							{Color: ui.Hex("#248F83").Alpha(0), At: 0},
-							{Color: ui.Hex("#248F83").Alpha(topA1), At: 0.32},
-							{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.68},
-							{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
-						},
-					}, 1)
-				}
-			})
-			return
+		} else {
+			card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 10, 28, 0, p.Shadow.Alpha(0.45))
 		}
-		card.Border(1, idleBd).Shadow(0, 10, 28, 0, p.Shadow.Alpha(0.45))
 		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-			// Subtle Scheme B top mint-to-gold hairline ornament on idle composer
-			if r.W > 64 {
-				topA1, topA2 := float32(0.42), float32(0.55)
+			// Cross-fade idle mint-to-gold top hairline out as the focused glow fades in.
+			idleVis := 1 - focusT
+			if idleVis > 0.01 && r.W > 64 {
+				topA1, topA2 := float32(0.42)*idleVis, float32(0.55)*idleVis
 				if p.Dark {
-					topA1, topA2 = 0.24, 0.28
+					topA1, topA2 = 0.24*idleVis, 0.28*idleVis
 				}
 				pt.FillGradient(ui.Rect{X: r.X + 28, Y: r.Y, W: r.W - 56, H: 1.5}, ui.LinearGradient{
 					Angle: 90,
@@ -4779,6 +5144,9 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 						{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
 					},
 				}, 0.75)
+			}
+			if focusT > 0.005 {
+				paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
 			}
 		})
 		return
@@ -4806,14 +5174,14 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 	}
 	if focused {
 		card.Border(1, ui.Transparent).Shadow(0, 0, 22, 0, p.PrimaryFill.Alpha(0.22))
-		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-			// Crisp conic Nebula focus gradient rim (#8B5CF6 -> #22D3EE -> #F472B6 -> #8B5CF6)
-			pt.Stroke(r, p.PrimaryFill.Alpha(0.42), rad, 1.3)
-			pt.Stroke(ui.Rect{X: r.X - 1.5, Y: r.Y - 1.5, W: r.W + 3, H: r.H + 3}, p.PrimaryFill.Alpha(0.14), rad+1.5, 2.5)
-		})
-		return
+	} else {
+		card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 12, 32, 0, p.Shadow.Alpha(0.35))
 	}
-	card.Border(1, idleBd).Shadow(0, 12, 32, 0, p.Shadow.Alpha(0.35))
+	if focusT > 0.005 {
+		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
+		})
+	}
 }
 
 func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float32) {

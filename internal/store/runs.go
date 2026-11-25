@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {

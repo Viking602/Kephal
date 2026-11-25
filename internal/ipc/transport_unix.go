@@ -11,12 +11,12 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"golang.org/x/sys/unix"
 )
 
 func socketPath(dir string) string {
-	return filepath.Join("/tmp", fmt.Sprintf("akivli-%d", os.Getuid()), domain.Digest([]byte(dir))[:28]+".sock")
+	return filepath.Join("/tmp", fmt.Sprintf("vortex-%d", os.Getuid()), domain.Digest([]byte(dir))[:28]+".sock")
 }
 
 type lockedListener struct {

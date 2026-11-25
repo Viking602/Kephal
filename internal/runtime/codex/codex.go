@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
-	"akivli/internal/runtime/stdio"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/stdio"
 )
 
 type Adapter struct {
@@ -50,7 +50,13 @@ func (a Adapter) Close() error {
 	return nil
 }
 
-const windowsUTF8DeveloperInstructions = "Running on Windows where Windows PowerShell 5.1 defaults to the system ANSI code page (such as CP936/GBK) instead of UTF-8. Whenever running PowerShell commands that read, write, or print text files (such as Get-Content, Set-Content, Out-File, or stdout containing non-ASCII characters), always prefix with `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8` and pass `-Encoding UTF8` (or prefer `rg` / `git` / `python -X utf8`)."
+const (
+	codexInitTimeout    = 45 * time.Second
+	codexBootRPCTimeout = 30 * time.Second
+
+	windowsUTF8DeveloperInstructions = "Running on Windows where Windows PowerShell 5.1 defaults to the system ANSI code page (such as CP936/GBK) instead of UTF-8. Whenever running PowerShell commands that read, write, or print text files (such as Get-Content, Set-Content, Out-File, or stdout containing non-ASCII characters), always prefix with `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8` and pass `-Encoding UTF8` (or prefer `rg` / `git` / `python -X utf8`)."
+	titleGenDeveloperInstructions    = "You are generating a concise session title. Reply with ONLY the plain title text on a single line. Do not use quotes, markdown, prefixes, or trailing punctuation. Do not run any commands, inspect files, or invoke tools."
+)
 
 func (a Adapter) commandName(cfg domain.RuntimeConfig) string {
 	if exe := strings.TrimSpace(cfg.Executable); exe != "" {
@@ -73,6 +79,35 @@ func hasExplicitReasoningSummary(extraArgs string) bool {
 // BuildArgs returns the structured CLI arguments and JSON-RPC thread params
 // for launching Codex app-server under the given thread and runtime config.
 func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess) ([]string, map[string]any, error) {
+	if t.Role == "title" {
+		args := []string{
+			"app-server", "--listen", "stdio://",
+			"-c", "approval_policy=never",
+			"-c", "sandbox_mode=read-only",
+			"-c", "model_reasoning_effort=low",
+			"-c", "model_reasoning_summary=none",
+			"-c", "features.apps=false",
+			"-c", "features.plugins=false",
+			"-c", "features.hooks=false",
+		}
+		params := map[string]any{
+			"approvalPolicy":        "never",
+			"sandbox":               "read-only",
+			"developerInstructions": titleGenDeveloperInstructions,
+		}
+		if t.Worktree != "" {
+			params["cwd"] = t.Worktree
+		}
+		model := strings.TrimSpace(t.Model)
+		if model == "" {
+			model = strings.TrimSpace(cfg.Model)
+		}
+		if model != "" {
+			params["model"] = model
+		}
+		return args, params, nil
+	}
+
 	mode := domain.EffectiveMode(t.PermissionMode, cfg.Mode)
 	effort := domain.EffectiveEffort(t.Effort, cfg.Effort)
 	tier := domain.EffectiveServiceTier(t.ServiceTier, cfg.ServiceTier)
@@ -99,9 +134,9 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 			quoted = append(quoted, strconv.Quote(value))
 		}
 		args = append(args,
-			"-c", "mcp_servers.akivli.command="+strconv.Quote(tool.Executable),
-			"-c", "mcp_servers.akivli.args=["+strings.Join(quoted, ",")+"]",
-			"-c", "mcp_servers.akivli.env_vars=["+strconv.Quote(agent.ToolTokenEnv)+"]")
+			"-c", "mcp_servers.vortex.command="+strconv.Quote(tool.Executable),
+			"-c", "mcp_servers.vortex.args=["+strings.Join(quoted, ",")+"]",
+			"-c", "mcp_servers.vortex.env_vars=["+strconv.Quote(agent.ToolTokenEnv)+"]")
 	}
 	extra, err := agent.SplitArgs(cfg.ExtraArgs)
 	if err != nil {
@@ -796,7 +831,7 @@ func codexEnv(extra []domain.EnvVar) []string {
 	// overwrite ~/.codex/models_cache.json with plain-CLI stripped models, and
 	// default Python tools to UTF-8 to avoid Windows ANSI code-page mojibake.
 	defaults := []struct{ key, val string }{
-		{"CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Akivli"},
+		{"CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Vortex"},
 		{"PYTHONUTF8", "1"},
 		{"PYTHONIOENCODING", "utf-8"},
 	}
@@ -850,7 +885,7 @@ func listModels(ctx context.Context, r *rpc) []domain.ModelInfo {
 }
 
 // ParseSkillsList decodes a Codex app-server `skills/list` result payload into
-// Akivili AgentCommand skill entries.
+// Vortex AgentCommand skill entries.
 func ParseSkillsList(raw json.RawMessage) []domain.AgentCommand {
 	var resp struct {
 		Data []struct {
@@ -1065,7 +1100,7 @@ func open(ctx context.Context, resolved platform.ResolvedExecutable, cwd string,
 func initialize(ctx context.Context, r *rpc) error {
 	err := r.call(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]string{
-			"name": "akivli", "title": "akivli", "version": "0.1.0",
+			"name": "vortex", "title": "vortex", "version": "0.1.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -1091,9 +1126,22 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if err != nil {
 		return fail(err)
 	}
-	env := buildCodexExecEnv(spec.Config, spec.Tools)
+	cfgForEnv := spec.Config
+	applyProfile := spec.Profile != nil && spec.Profile.CleanStartup && spec.Thread.Role != "title"
+	if applyProfile {
+		if len(spec.Profile.ExtraArgs) > 0 {
+			args = append(args, spec.Profile.ExtraArgs...)
+		}
+		if len(spec.Profile.Env) > 0 {
+			cfgForEnv.Env = append(append([]domain.EnvVar(nil), spec.Config.Env...), spec.Profile.Env...)
+		}
+	}
+	env := buildCodexExecEnv(cfgForEnv, spec.Tools)
 	usePool := a.pool != nil && spec.Thread.ID != ""
 	launchSig := codexLaunchSig(resolved, spec.Thread.Worktree, args, env)
+	if applyProfile && spec.Profile.Hash != "" {
+		launchSig = domain.Digest([]byte(launchSig + "\x00" + spec.Profile.Hash))
+	}
 	threadSig := codexThreadSig(params)
 
 	releaseServer := func(srv *codexServer, keep bool) {
@@ -1144,7 +1192,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 				return fail(err)
 			}
 			r := connect(life, p)
-			initCtx, cancelInit := context.WithTimeout(ctx, 25*time.Second)
+			initCtx, cancelInit := context.WithTimeout(ctx, codexInitTimeout)
 			err = initialize(initCtx, r)
 			cancelInit()
 			if err != nil {
@@ -1153,7 +1201,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 				if ctx.Err() != nil {
 					return stoppedOnShutdown()
 				}
-				return fail(err)
+				return fail(wrapCodexRPCErr("initialize", err))
 			}
 			srv = &codexServer{
 				threadKey: spec.Thread.ID,
@@ -1185,7 +1233,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 				Thread struct{ ID string }
 				Model  string
 			}
-			boot, cancelBoot := context.WithTimeout(ctx, 25*time.Second)
+			boot, cancelBoot := context.WithTimeout(ctx, codexBootRPCTimeout)
 			err := r.call(boot, method, params, &thread)
 			cancelBoot()
 			if err != nil {
@@ -1198,7 +1246,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 				if reused && attempt == 0 && !errors.As(err, &rejected) {
 					continue
 				}
-				return fail(err)
+				return fail(wrapCodexRPCErr(method, err))
 			}
 			if thread.Thread.ID == "" || (spec.Thread.ProviderID != "" && spec.Thread.ProviderID != thread.Thread.ID) {
 				releaseServer(srv, false)
@@ -1259,7 +1307,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 				return agent.Result(domain.Completed, "")
 			}
 			turnStarted = time.Now()
-			boot, cancelBoot := context.WithTimeout(ctx, 25*time.Second)
+			boot, cancelBoot := context.WithTimeout(ctx, codexBootRPCTimeout)
 			err := r.call(boot, "thread/compact/start", map[string]any{"threadId": boundID}, nil)
 			cancelBoot()
 			if err != nil {
@@ -1272,7 +1320,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 				if reused && attempt == 0 && !errors.As(err, &rejected) {
 					continue
 				}
-				return fail(err)
+				return fail(wrapCodexRPCErr("thread/compact/start", err))
 			}
 			if !boundSent {
 				if err := sink.Bound(boundID, boundModel); err != nil {
@@ -1324,7 +1372,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		}
 		turnStarted = time.Now()
 		var started struct{ Turn turn }
-		boot, cancelBoot := context.WithTimeout(ctx, 25*time.Second)
+		boot, cancelBoot := context.WithTimeout(ctx, codexBootRPCTimeout)
 		err := r.call(boot, "turn/start", turnParams, &started)
 		cancelBoot()
 		if err != nil {
@@ -1383,6 +1431,20 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	keep := usePool && cleanCompleted && outcome.State == domain.Completed && !rn.cancelling && ctx.Err() == nil && len(rn.pending) == 0 && srv.rpc.alive()
 	releaseServer(srv, keep)
 	return outcome
+}
+
+func wrapCodexRPCErr(method string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var rejected *rpcError
+	if errors.As(err, &rejected) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("Codex %s timed out: %w", method, err)
+	}
+	return fmt.Errorf("Codex %s failed: %w", method, err)
 }
 
 func fail(err error) agent.Outcome {

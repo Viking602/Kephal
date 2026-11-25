@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/app"
-	"akivli/internal/domain"
+	"vortex/internal/app"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
@@ -393,13 +393,9 @@ func (s *desktop) modelSelectorPill(
 						selected := (activeModel != "" && info.MatchesID(activeModel)) ||
 							(activeModel == "" && fallbackModel != "" && info.MatchesID(fallbackModel))
 						row := ui.ButtonBase(c.Key(key+"-opt-"+info.ID)).Label(info.Name).
-							FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
-							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if selected {
-							row.Background(p.AccentSurface)
-						} else if row.Hovered() {
-							row.Background(p.SurfaceHover)
-						}
+							FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(8).
+							Justify(ui.Start).Cursor(ui.CursorPointer)
+						styleGlassOptionRow(row, p, selected, row.Hovered())
 						row.Children(func() {
 							modelLogo(c, runtimeID, info.ID, 15)
 							weight := 500
@@ -2211,16 +2207,13 @@ func (s *desktop) speedTierPill(
 				selected := eff == opt.tier
 				optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
 				row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt.tier))).Label(opt.label).
-					FillWidth().Padding(8, 10).Gap(9).Radius(8).AlignItems(ui.Center).
-					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if selected {
-					if opt.tier == domain.TierStandard {
-						row.Background(p.AccentSurface)
-					} else {
-						row.Background(optBg)
-					}
-				} else if row.Hovered() {
-					row.Background(p.SurfaceHover)
+					FillWidth().Padding(8, 10).Gap(9).Radius(9).AlignItems(ui.Center).
+					Justify(ui.Start).Cursor(ui.CursorPointer)
+				if selected && opt.tier != domain.TierStandard {
+					_, optBd, _, _ := speedTierColors(p, opt.tier)
+					row.Background(optBg).Border(1, optBd).Transition(p.Transition)
+				} else {
+					styleGlassOptionRow(row, p, selected, row.Hovered())
 				}
 				row.Children(func() {
 					icCol := optFg
@@ -2264,6 +2257,9 @@ type composerPickerOpts struct {
 	ReadOnly             bool
 	Disabled             bool
 	DisabledReason       string
+	ModelOnly            bool   // omit effort bar & Thinking Deck; close immediately on model pick
+	TriggerLabel         string // optional custom trigger label (e.g. Auto mode) when ModelOnly
+	ExcludeOrchestrator  bool   // hide composite multi-model orchestrator entries
 	RuntimeID            string
 	Model                string
 	FallbackModel        string
@@ -2345,14 +2341,9 @@ func (s *desktop) permissionModeList(
 			opt := m
 			selected := effMode == opt
 			row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt))).Label(s.permissionModeFullLabel(opt)).
-				FillWidth().Padding(6, 9).Gap(8).Radius(7).AlignItems(ui.Start).
-				Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-			switch {
-			case selected:
-				row.Background(p.SidebarRowSelected)
-			case row.Hovered():
-				row.Background(p.SurfaceHover)
-			}
+				FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Start).
+				Justify(ui.Start).Cursor(ui.CursorPointer)
+			styleGlassOptionRow(row, p, selected, row.Hovered())
 			row.Children(func() {
 				icCol := p.IconMuted
 				if selected {
@@ -2501,16 +2492,13 @@ func (s *desktop) composerSpeedToolbarBtn(
 				selected := eff == opt.tier
 				optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
 				row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt.tier))).Label(opt.label).
-					FillWidth().Padding(6, 9).Gap(8).Radius(8).AlignItems(ui.Center).
-					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if selected {
-					if opt.tier == domain.TierStandard {
-						row.Background(p.SidebarRowSelected)
-					} else {
-						row.Background(optBg)
-					}
-				} else if row.Hovered() {
-					row.Background(p.SurfaceHover)
+					FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Center).
+					Justify(ui.Start).Cursor(ui.CursorPointer)
+				if selected && opt.tier != domain.TierStandard {
+					_, optBd, _, _ := speedTierColors(p, opt.tier)
+					row.Background(optBg).Border(1, optBd).Transition(p.Transition)
+				} else {
+					styleGlassOptionRow(row, p, selected, row.Hovered())
 				}
 				row.Children(func() {
 					icCol := optFg

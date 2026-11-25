@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 )
 
 func TestUsageStatsAggregatesAcrossAllThreadsAndRuns(t *testing.T) {

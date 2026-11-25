@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	agent "akivli/internal/runtime"
-	"akivli/internal/workspace"
-	"akivli/internal/workspace/webcheck"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+	"vortex/internal/workspace"
+	"vortex/internal/workspace/webcheck"
 )
 
 type BrowserParams struct {

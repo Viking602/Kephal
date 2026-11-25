@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -14,29 +14,19 @@ import (
 	ailogo "github.com/yldm-tech/ai-logo/mygo"
 )
 
-//go:embed brand/akivili-mac-512.png
-var akiviliMacDockIconPNG []byte
+//go:embed brand/vortex-mac-512.png
+var vortexMacDockIconPNG []byte
 
-//go:embed brand/akivili-win-256.png
-var akiviliWinAppIconPNG []byte
+//go:embed brand/vortex-win-256.png
+var vortexWinAppIconPNG []byte
 
-// Escape Orbit (Direction D) brand marks: monochrome currentColor for small/tinted contexts,
-// full-color dark/light marks (with ≤24px optical-weight small variants) for open surfaces,
-// and white+amber mark for vivid squircle tiles.
-var akivliBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="24" height="24"><g transform="translate(-3.646 -5.992) scale(1.1174)"><path d="M37.46 22.13 A16.5 16.5 0 1 0 39.99 42.74 L44.34 35.79" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="26" cy="34" r="6.6" fill="currentColor"/><circle cx="51.65" cy="24.09" r="6.6" fill="currentColor"/></g></svg>`))
-
-var akiviliSmallMarkDark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="akg-sm-dark" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#8B5CF6"/><stop offset="1" stop-color="#22D3EE"/></linearGradient></defs><g transform="translate(-3.646 -5.992) scale(1.1174)"><path d="M37.46 22.13 A16.5 16.5 0 1 0 39.99 42.74 L51.65 24.09" fill="none" stroke="url(#akg-sm-dark)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="26" cy="34" r="6.6" fill="url(#akg-sm-dark)"/><circle cx="51.65" cy="24.09" r="6.6" fill="#FBBF24"/></g></svg>`))
-
-var akiviliSmallMarkLight = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="akg-sm-light" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#0891B2"/></linearGradient></defs><g transform="translate(-3.646 -5.992) scale(1.1174)"><path d="M37.46 22.13 A16.5 16.5 0 1 0 39.99 42.74 L51.65 24.09" fill="none" stroke="url(#akg-sm-light)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="26" cy="34" r="6.6" fill="url(#akg-sm-light)"/><circle cx="51.65" cy="24.09" r="6.6" fill="#F59E0B"/></g></svg>`))
-
-var akiviliMarkDark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="akg-dark" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#8B5CF6"/><stop offset="1" stop-color="#22D3EE"/></linearGradient></defs><g transform="translate(-2.228 -4.311) scale(1.0680)"><path d="M37.46 22.13 A16.5 16.5 0 1 0 39.99 42.74 L52.18 23.24" fill="none" stroke="url(#akg-dark)" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="26" cy="34" r="6" fill="url(#akg-dark)"/><circle cx="52.18" cy="23.24" r="5.6" fill="#FBBF24"/></g></svg>`))
-
-var akiviliMarkLight = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="akg-light" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#0891B2"/></linearGradient></defs><g transform="translate(-2.228 -4.311) scale(1.0680)"><path d="M37.46 22.13 A16.5 16.5 0 1 0 39.99 42.74 L52.18 23.24" fill="none" stroke="url(#akg-light)" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="26" cy="34" r="6" fill="url(#akg-light)"/><circle cx="52.18" cy="23.24" r="5.6" fill="#F59E0B"/></g></svg>`))
-
-var akiviliMarkOnVivid = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><g transform="translate(-2.228 -4.311) scale(1.0680)"><path d="M37.46 22.13 A16.5 16.5 0 1 0 39.99 42.74 L46.14 32.91" fill="none" stroke="#FFFFFF" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="26" cy="34" r="6" fill="#FFFFFF"/><circle cx="52.18" cy="23.24" r="5.6" fill="#FBBF24"/></g></svg>`))
-
-// Spring Missive pure-vector 4-point starlight gem mark (no character photo).
-var springStarMark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2.2L14.6 9.4L21.8 12L14.6 14.6L12 21.8L9.4 14.6L2.2 12L9.4 9.4L12 2.2Z" fill="#FFFFFF"/><circle cx="12" cy="12" r="2.2" fill="#24B3A2"/></svg>`))
+// Vortex v6 ("创世涡心") monochrome currentColor mark (Strategy A) for small / monochrome contexts.
+var vortexBrandIcon = ui.MustParseSVG([]byte(
+	`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="32" height="16">` +
+		`<path d="` + vortexV6SmLoopPath + `" fill="currentColor" fill-rule="evenodd"/>` +
+		`<path d="` + vortexV6SmStarPath + `" fill="currentColor"/>` +
+		`</svg>`,
+))
 
 var githubBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>`))
 

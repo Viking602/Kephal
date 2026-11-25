@@ -11,15 +11,15 @@ import (
 	"strings"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/platform"
-	agent "akivli/internal/runtime"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 const (
 	probeCacheFileName = "probe_cache.json"
 	probeCacheVersion  = 4
-	probeFreshTTL      = 5 * time.Minute
+	probeFreshTTL      = 90 * time.Second
 	probeEmptyTTL      = 3 * time.Second
 	probeDiskMaxAge    = 7 * 24 * time.Hour
 	codexQuotaStaleTTL = 15 * time.Minute
@@ -142,11 +142,11 @@ func probeConfigHash(rt string, cfg domain.RuntimeConfig) string {
 	write("extra", strings.TrimSpace(cfg.ExtraArgs))
 	switch strings.ToLower(strings.TrimSpace(rt)) {
 	case "codex":
-		write("env_override", os.Getenv("AKIVLI_CODEX"))
+		write("env_override", os.Getenv("VORTEX_CODEX"))
 	case "claude":
-		write("env_override", os.Getenv("AKIVLI_CLAUDE"))
+		write("env_override", os.Getenv("VORTEX_CLAUDE"))
 	case "agy":
-		write("env_override", os.Getenv("AKIVLI_AGY"))
+		write("env_override", os.Getenv("VORTEX_AGY"))
 	}
 	if len(cfg.Env) > 0 {
 		envs := make([]domain.EnvVar, len(cfg.Env))

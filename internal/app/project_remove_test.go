@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"akivli/internal/domain"
-	"akivli/internal/ipc"
-	agent "akivli/internal/runtime"
-	"akivli/internal/store"
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
 )
 
 func TestAppRemoveProjectPreservesDiskAndCleansState(t *testing.T) {
@@ -238,15 +238,27 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 	if !proj.HasGitBaseline() {
 		t.Fatalf("expected created repo to have git baseline: %+v", proj)
 	}
+	if proj.EffectiveWorkspaceMode() != domain.WorkspaceLocal {
+		t.Fatalf("expected default workspace mode to be WorkspaceLocal, got %q", proj.EffectiveWorkspaceMode())
+	}
 
-	newName := "Akivili Custom"
+	// By default (without explicitly enabling worktree), thread.create runs directly in proj.Path.
+	var defaultThr domain.Thread
+	if err := call("thread.create", "thr-def-001", CreateParams{ProjectID: proj.ID, Title: "Default local session", Runtime: "codex"}, &defaultThr); err != nil {
+		t.Fatalf("thread.create default: %v", err)
+	}
+	if defaultThr.Worktree != proj.Path || defaultThr.Branch != proj.Branch {
+		t.Fatalf("expected default session to bind directly to %q (%q), got %q (%q)", proj.Path, proj.Branch, defaultThr.Worktree, defaultThr.Branch)
+	}
+
+	newName := "Vortex Custom"
 	pinned := true
 	archived := true
 	defRT := "codex"
 	defModel := "gpt-6.2-sol"
 	defEff := domain.EffortHigh
 	defSpeed := domain.TierFast
-	wsLocal := domain.WorkspaceLocal
+	wsWorktree := domain.WorkspaceWorktree
 	icon := &domain.ProjectIcon{Kind: "lucide", Name: "rocket", Color: "rose"}
 
 	var updated domain.Project
@@ -260,7 +272,7 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 		DefaultModel:       &defModel,
 		DefaultEffort:      &defEff,
 		DefaultServiceTier: &defSpeed,
-		WorkspaceMode:      &wsLocal,
+		WorkspaceMode:      &wsWorktree,
 	}, &updated); err != nil {
 		t.Fatalf("project.update: %v", err)
 	}
@@ -268,7 +280,7 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 		updated.Icon == nil || updated.Icon.Name != "rocket" || updated.Icon.Color != "rose" ||
 		updated.DefaultRuntime != "codex" || updated.DefaultModel != "gpt-6.2-sol" ||
 		updated.DefaultEffort != domain.EffortHigh || updated.DefaultServiceTier != domain.TierFast ||
-		updated.WorkspaceMode != domain.WorkspaceLocal {
+		updated.WorkspaceMode != domain.WorkspaceWorktree {
 		t.Fatalf("unexpected updated project: %+v", updated)
 	}
 
@@ -277,17 +289,17 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 	if err := call("project.import", "prj-reimp-001", ProjectParams{Path: proj.Path}, &reimported); err != nil {
 		t.Fatalf("re-import: %v", err)
 	}
-	if reimported.Name != newName || !reimported.Pinned || !reimported.Archived || reimported.WorkspaceMode != domain.WorkspaceLocal {
+	if reimported.Name != newName || !reimported.Pinned || !reimported.Archived || reimported.WorkspaceMode != domain.WorkspaceWorktree {
 		t.Fatalf("re-import clobbered project settings: %+v", reimported)
 	}
 
-	// Creating a thread with WorkspaceLocal binds directly to proj.Path and inherits project defaults!
+	// Explicitly opting into WorkspaceWorktree creates an isolated worktree and inherits project defaults.
 	var thr domain.Thread
-	if err := call("thread.create", "thr-loc-001", CreateParams{ProjectID: proj.ID, Title: "Local session", Runtime: "codex"}, &thr); err != nil {
+	if err := call("thread.create", "thr-wt-001", CreateParams{ProjectID: proj.ID, Title: "Opt-in worktree session", Runtime: "codex"}, &thr); err != nil {
 		t.Fatalf("thread.create: %v", err)
 	}
-	if thr.Worktree != proj.Path {
-		t.Fatalf("expected WorkspaceLocal thread to bind to %q, got %q", proj.Path, thr.Worktree)
+	if thr.Worktree == proj.Path || thr.Branch != "vortex/"+thr.ID {
+		t.Fatalf("expected WorkspaceWorktree thread to create isolated worktree, got worktree=%q branch=%q", thr.Worktree, thr.Branch)
 	}
 	if thr.Model != "gpt-6.2-sol" || thr.Effort != domain.EffortHigh || thr.ServiceTier != domain.TierFast {
 		t.Fatalf("expected thread to inherit project defaults, got model=%q effort=%q tier=%q", thr.Model, thr.Effort, thr.ServiceTier)
