@@ -348,45 +348,51 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				})
 			})
 
-			// ── New session + search ──
+			// ── New session (or New Agent CLI in CLI mode) + search ──
 			ui.Column(c).Padding(4, 12, 4, 12).Gap(6).Shrink(0).Children(func() {
-				disabled := !s.connected
-				nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).FillWidth().Height(34).
-					Padding(0, 8, 0, 11).Gap(8).Radius(10).AlignItems(ui.Center).Disabled(disabled).Transition(p.Transition)
-				if disabled {
-					nb.Opacity(0.5).Cursor(ui.CursorNotAllowed)
+				if s.workbench.cliMode {
+					ui.Row(c).FillWidth().Children(func() {
+						s.sidebarNewCLIButton(c, p)
+					})
 				} else {
-					nb.Cursor(ui.CursorPointer)
-				}
-				hov := nb.Hovered()
-				nb.Draw(func(pt *ui.Painter, r ui.Rect) {
-					if p.Spring {
-						a := float32(0.95)
-						if hov {
-							a = 1.0
+					disabled := !s.connected
+					nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).FillWidth().Height(34).
+						Padding(0, 8, 0, 11).Gap(8).Radius(10).AlignItems(ui.Center).Disabled(disabled).Transition(p.Transition)
+					if disabled {
+						nb.Opacity(0.5).Cursor(ui.CursorNotAllowed)
+					} else {
+						nb.Cursor(ui.CursorPointer)
+					}
+					hov := nb.Hovered()
+					nb.Draw(func(pt *ui.Painter, r ui.Rect) {
+						if p.Spring {
+							a := float32(0.95)
+							if hov {
+								a = 1.0
+							}
+							pt.Shadow(r, 10, 0, 3, 14, 0, p.SendGrad[0].Alpha(0.28))
+							pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
+								{Color: p.SendGrad[0].Alpha(a), At: 0},
+								{Color: p.SendGrad[1].Alpha(a), At: 1},
+							}}, 10)
+							pt.Fill(ui.Rect{X: r.X + 4, Y: r.Y + 0.5, W: max(float32(0), r.W-8), H: 1}, ui.RGBA(255, 255, 255, 0.36), 0.5)
+							return
 						}
-						pt.Shadow(r, 10, 0, 3, 14, 0, p.SendGrad[0].Alpha(0.28))
+						a := float32(0.80)
+						if hov {
+							a = 0.92
+						}
+						pt.Shadow(r, 10, 0, 0, 20, 0, p.SendGrad[0].Alpha(0.33))
 						pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
-							{Color: p.SendGrad[0].Alpha(a), At: 0},
-							{Color: p.SendGrad[1].Alpha(a), At: 1},
+							{Color: p.SendGrad[0].Alpha(a), At: 0}, {Color: p.SendGrad[1].Alpha(a * 0.75), At: 1},
 						}}, 10)
-						pt.Fill(ui.Rect{X: r.X + 4, Y: r.Y + 0.5, W: max(float32(0), r.W-8), H: 1}, ui.RGBA(255, 255, 255, 0.36), 0.5)
-						return
-					}
-					a := float32(0.80)
-					if hov {
-						a = 0.92
-					}
-					pt.Shadow(r, 10, 0, 0, 20, 0, p.SendGrad[0].Alpha(0.33))
-					pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
-						{Color: p.SendGrad[0].Alpha(a), At: 0}, {Color: p.SendGrad[1].Alpha(a * 0.75), At: 1},
-					}}, 10)
-				})
-				nb.Children(func() {
-					ui.Icon(c, lucide.SquarePen()).FontSize(15).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
-					ui.Text(c, s.tr("New session")).FontSize(13).FontWeight(620).TextColor(ui.Hex("#FFFFFF")).SingleLine().Grow(1)
-					nebulaKbd(c, shortcut("N"), ui.Hex("#FFFFFF"), ui.Hex("#FFFFFF").Alpha(0.34))
-				}).OnClick(openNewSession)
+					})
+					nb.Children(func() {
+						ui.Icon(c, lucide.SquarePen()).FontSize(15).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
+						ui.Text(c, s.tr("New session")).FontSize(13).FontWeight(620).TextColor(ui.Hex("#FFFFFF")).SingleLine().Grow(1)
+						nebulaKbd(c, shortcut("N"), ui.Hex("#FFFFFF"), ui.Hex("#FFFFFF").Alpha(0.34))
+					}).OnClick(openNewSession)
+				}
 
 				searchRow := ui.Row(c).FillWidth().Height(34).Padding(0, 8, 0, 11).Gap(8).Radius(10).
 					AlignItems(ui.Center).Background(p.SidebarControl).Border(1, p.Border).Transition(p.Transition)
@@ -418,6 +424,10 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				})
 			})
 
+			s.sidebarModeNav(c, p)
+			if s.workbench.cliMode {
+				s.sidebarCLIWorkspaceBody(c, p)
+			} else {
 			// ── 项目 chips ──
 			projects := s.sortedVisibleProjects()
 			ui.Row(c).Padding(12, 14, 6, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -515,6 +525,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 			// ── 已收尾 (docked bottom, collapsed by default) ──
 			if len(settledThreads) > 0 {
 				s.settledSection(c, p, settledThreads, query, now)
+			}
 			}
 
 			// ── Footer: appearance + settings ──

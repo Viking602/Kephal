@@ -327,6 +327,7 @@ type desktop struct {
 	ext                          extUIState
 	computer                     computerUIState
 	relay                        relayUIState
+	workbench                    workbenchUIState
 	paletteOpen                  bool
 	paletteQuery                 string
 	paletteIndex                 int
@@ -606,6 +607,7 @@ func (s *desktop) syncAppIcon(p palette, themeKey string) {
 }
 
 func (s *desktop) close() {
+	s.closeWorkbenchWebViews()
 	if s.draftTimer != nil {
 		s.draftTimer.Stop()
 	}

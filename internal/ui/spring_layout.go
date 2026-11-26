@@ -19,6 +19,10 @@ func (s *desktop) atelierOpenNewSession() {
 		s.pickProject()
 		return
 	}
+	if s.workbench.cliMode {
+		s.openNewCLISession()
+		return
+	}
 	targetProj := ""
 	if ids := s.activeFilterProjectIDs(); len(ids) > 0 {
 		targetProj = ids[0]
@@ -71,7 +75,7 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 	}
 	sidebarCollapsed := s.prefs.SidebarHidden || !canDockExpanded
 	expandedTargetW := min(s.prefs.Sidebar, maxSideW)
-	wsOpen := s.prefs.ShowWorkspace && found && !s.composingNew
+	wsOpen := s.prefs.ShowWorkspace && found && !s.composingNew && s.workbench.mode == ""
 	if !canDockExpanded {
 		expandedTargetW = atelierRailWidth
 	} else if wsOpen {
@@ -119,7 +123,7 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 	}
 
 	wsProg := panelRevealProgress(body, "atelier-ws-open", wsOpen, reduceMotion, resetPanels)
-	subOpen := s.subagentPanelOpen && found && !s.composingNew
+	subOpen := s.subagentPanelOpen && found && !s.composingNew && s.workbench.mode == ""
 	subProg := panelRevealProgress(body, "atelier-sub-open", subOpen, reduceMotion, resetPanels)
 
 	stageW := max(winW-curSideW-atelierBodyChromeWidth, 0)
@@ -557,31 +561,105 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 			var branchLabel string
 			if s.composingNew {
 				proj = s.projectFor(s.project)
+			} else if s.workbench.mode != "" {
+				proj = s.projectFor(s.activeBoardProjectID())
 			} else if found {
 				proj = s.projectFor(t.ProjectID)
 				branchLabel = displayThreadBranch(t, proj)
 			}
 			projLabel := strings.TrimSpace(proj.Name)
-			if projLabel != "" || branchLabel != "" {
+			if projLabel != "" || branchLabel != "" || s.workbench.mode != "" {
 				ui.Box(c).Width(1).Height(13).Background(p.BorderStrong.Alpha(0.55)).Shrink(0)
-				ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).
-					Background(p.SidebarControl).Border(1, p.Border).Children(func() {
-					projectBadge(c, proj, p.Dark, 18)
-					if projLabel != "" {
-						ui.Text(c, projLabel).FontSize(12).FontWeight(600).
-							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
+				if s.workbench.mode != "" {
+					chipText := projLabel
+					if chipText == "" {
+						chipText = s.tr("Open project")
 					}
-					if branchLabel != "" && branchLabel != projLabel {
-						if projLabel != "" {
-							ui.Box(c).Width(1).Height(11).Background(p.BorderStrong.Alpha(0.50)).Shrink(0)
+					projChip := ui.ButtonBase(c.Key("topbar-wb-proj-switch")).Label(s.tr("Switch project")).
+						Height(26).Padding(0, 8, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).
+						Background(p.SidebarControl).Border(1, p.Border).Cursor(ui.CursorPointer)
+					if projChip.Hovered() || s.workbench.topProjMenuOpen {
+						projChip.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.5))
+					}
+					projChip.Children(func() {
+						if proj.ID != "" {
+							projectBadge(c, proj, p.Dark, 18)
+						} else {
+							ui.Icon(c, lucide.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
 						}
-						ui.Row(c).Gap(3.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
-							ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).Shrink(0)
-							ui.Text(c, branchLabel).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
-								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(branchMaxW).MinWidth(0)
+						ui.Text(c, chipText).FontSize(12).FontWeight(600).
+							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
+						ui.Icon(c, lucide.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+					})
+					liquidPopover(c, "topbar-wb-proj-pop", projChip, &s.workbench.topProjMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
+						ui.Column(c).Width(296).Gap(3).Children(func() {
+							ui.Row(c).FillWidth().Padding(2, 6, 4, 8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, s.tr("Projects")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Grow(1)
+								addBtn := ui.ButtonBase(c.Key("topbar-wb-proj-add")).Label(s.tr("Add project")).
+									Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+								if addBtn.Hovered() {
+									addBtn.Background(p.SurfaceHover)
+								}
+								addBtn.Children(func() {
+									ui.Icon(c, lucide.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+									ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(550).TextColor(p.Accent).SingleLine()
+								}).OnClick(func() {
+									s.workbench.topProjMenuOpen = false
+									s.pickProject()
+								})
+							})
+							ui.Scroll(c.Key("topbar-wb-proj-scroll")).MaxHeight(240).FillWidth().Children(func() {
+								ui.Column(c).FillWidth().Gap(2).Children(func() {
+									for _, pr := range s.sortedVisibleProjects() {
+										item := pr
+										sel := item.ID == proj.ID
+										row := ui.ButtonBase(c.Key("topbar-wb-proj-opt-" + item.ID)).Label(item.Name).
+											FillWidth().Padding(6, 8).Gap(8).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+										if sel {
+											row.Background(p.SidebarRowSelected)
+										} else if row.Hovered() {
+											row.Background(p.SurfaceHover)
+										}
+										row.Children(func() {
+											projectBadge(c, item, p.Dark, 17)
+											ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+												ui.Text(c, item.Name).FontSize(12).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…")
+												if item.Path != "" {
+													ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+												}
+											})
+											if sel {
+												ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+											}
+										}).OnClick(func() {
+											s.selectWorkbenchProject(item.ID)
+											s.workbench.topProjMenuOpen = false
+										})
+									}
+								})
+							})
 						})
-					}
-				})
+					})
+				} else {
+					ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).
+						Background(p.SidebarControl).Border(1, p.Border).Children(func() {
+						projectBadge(c, proj, p.Dark, 18)
+						if projLabel != "" {
+							ui.Text(c, projLabel).FontSize(12).FontWeight(600).
+								TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
+						}
+						if branchLabel != "" && branchLabel != projLabel {
+							if projLabel != "" {
+								ui.Box(c).Width(1).Height(11).Background(p.BorderStrong.Alpha(0.50)).Shrink(0)
+							}
+							ui.Row(c).Gap(3.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
+								ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).Shrink(0)
+								ui.Text(c, branchLabel).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
+									TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(branchMaxW).MinWidth(0)
+							})
+						}
+					})
+				}
 			}
 
 			// Quiet Back / Forward history controls
@@ -593,12 +671,13 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 
 		ui.Spacer(c)
 
-		// ── Right: Quota Pill + Terminal / Workspace Dock Toggles (unified 28px / Radius 9) ──
+		// ── Right: CLI/GUI Switch + Quota Pill + Terminal / Workspace Dock Toggles ──
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+			s.headerCLIGUISwitch(c, p)
 			if winW >= 960 {
 				s.headerQuotaPill(c, p)
 			}
-			if found && !s.composingNew {
+			if found && !s.composingNew && s.workbench.mode == "" {
 				dockToggle := func(key, tip, hk string, icon *ui.SVG, active bool, onClick func()) {
 					b := ui.ButtonBase(c.Key(key)).Label(tip).
 						Size(24, 22).Radius(6.5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -741,12 +820,25 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 
 		// Middle navigation icons: clicking Sessions smoothly expands back to remembered width
 		// (or toggles the floating sidebar overlay drawer when window width is below atelierExpandedMinWindow).
-		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", lucide.MessageSquare(), !canDockExpanded && s.narrowSidebarDrawerOpen || canDockExpanded, false, false, func() {
+		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", lucide.MessageSquare(), s.workbench.mode == "" && (!canDockExpanded && s.narrowSidebarDrawerOpen || canDockExpanded), false, false, func() {
+			if s.workbench.mode != "" {
+				s.setWorkbenchMode(workbenchSessions)
+				return
+			}
 			if canDockExpanded {
 				s.prefs.SidebarHidden = false
 			} else {
 				s.narrowSidebarDrawerOpen = !s.narrowSidebarDrawerOpen
 			}
+		})
+		railBtn("rail-board", "Task Board", "", lucide.Layers(), s.workbench.mode == workbenchBoard, false, false, func() {
+			s.setWorkbenchMode(workbenchBoard)
+		})
+		railBtn("rail-cli", "Agent CLI", "", lucide.Terminal(), s.workbench.mode == workbenchCLI, false, len(s.workbench.ternStatus.Tabs) > 0, func() {
+			s.setWorkbenchMode(workbenchCLI)
+		})
+		railBtn("rail-dag", "DAG Workflow", "", lucide.GitFork(), s.workbench.mode == workbenchDAG, false, false, func() {
+			s.setWorkbenchMode(workbenchDAG)
 		})
 		railBtn("rail-workspace", s.tr("Workspace"), "mod+\\", lucide.Folder(), s.prefs.ShowWorkspace && found, !found || s.composingNew, changeFiles > 0, func() {
 			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
@@ -800,38 +892,42 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 	ui.Column(c.Key("atelier-session-shelf")).Fill().MinHeight(0).Gap(0).Children(func() {
 		// ── Top Control Stack: [+ 新建会话 ⌘N] + [⇤]  &  [📁 全部项目 N ↕] + [📁+] ──
 		ui.Column(c).FillWidth().Padding(10, 10, 4, 10).Gap(7).Shrink(0).Children(func() {
-			// Primary Row: New Session CTA + Collapse-to-Rail button
+			// Primary Row: New Session CTA (or New Agent CLI dropdown in CLI mode) + Collapse-to-Rail button
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				newDisabled := !s.connected
-				nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).
-					Grow(1).MinWidth(0).Height(32).Padding(0, 8, 0, 10).Gap(7).Radius(9).
-					AlignItems(ui.Center).Disabled(newDisabled).Transition(p.Transition)
-				if newDisabled {
-					nb.Opacity(0.48).Cursor(ui.CursorNotAllowed)
+				if s.workbench.cliMode {
+					s.sidebarNewCLIButton(c, p)
 				} else {
-					nb.Cursor(ui.CursorPointer)
+					newDisabled := !s.connected
+					nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).
+						Grow(1).MinWidth(0).Height(32).Padding(0, 8, 0, 10).Gap(7).Radius(9).
+						AlignItems(ui.Center).Disabled(newDisabled).Transition(p.Transition)
+					if newDisabled {
+						nb.Opacity(0.48).Cursor(ui.CursorNotAllowed)
+					} else {
+						nb.Cursor(ui.CursorPointer)
+					}
+					nbHov := nb.Hovered()
+					nb.Draw(func(pt *ui.Painter, r ui.Rect) {
+						drawAtelierPrimaryCTA(pt, r, p, 9, nbHov)
+					})
+					ctaFg := ui.Hex("#FFFFFF")
+					ctaIconFg := ui.Hex("#FFFFFF")
+					kbdFg := ui.Hex("#FFFFFF")
+					kbdBd := ui.Hex("#FFFFFF").Alpha(0.32)
+					if p.Dark {
+						ctaFg = p.Text
+						ctaIconFg = p.Primary
+						kbdFg = p.TextMuted
+						kbdBd = p.SendGrad[0].Alpha(0.30)
+					}
+					nb.Children(func() {
+						ui.Icon(c, lucide.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
+						ui.Text(c, s.tr("New session")).FontSize(12.5).FontWeight(600).TextColor(ctaFg).
+							SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+						nebulaKbd(c, shortcut("N"), kbdFg, kbdBd)
+					}).OnClick(s.atelierOpenNewSession)
+					overlay.Tooltip(c, nb, s.tr("New session"), overlay.TooltipProps{Hotkey: "mod+n"})
 				}
-				nbHov := nb.Hovered()
-				nb.Draw(func(pt *ui.Painter, r ui.Rect) {
-					drawAtelierPrimaryCTA(pt, r, p, 9, nbHov)
-				})
-				ctaFg := ui.Hex("#FFFFFF")
-				ctaIconFg := ui.Hex("#FFFFFF")
-				kbdFg := ui.Hex("#FFFFFF")
-				kbdBd := ui.Hex("#FFFFFF").Alpha(0.32)
-				if p.Dark {
-					ctaFg = p.Text
-					ctaIconFg = p.Primary
-					kbdFg = p.TextMuted
-					kbdBd = p.SendGrad[0].Alpha(0.30)
-				}
-				nb.Children(func() {
-					ui.Icon(c, lucide.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
-					ui.Text(c, s.tr("New session")).FontSize(12.5).FontWeight(600).TextColor(ctaFg).
-						SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-					nebulaKbd(c, shortcut("N"), kbdFg, kbdBd)
-				}).OnClick(s.atelierOpenNewSession)
-				overlay.Tooltip(c, nb, s.tr("New session"), overlay.TooltipProps{Hotkey: "mod+n"})
 
 				collapseBtn := ui.ButtonBase(c.Key("collapse-sidebar")).Label(s.tr("Hide sidebar")).
 					Size(32, 32).Radius(9).Center().Shrink(0).
@@ -899,7 +995,11 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			}
 		})
 
-		// ── ✦ 进行中 · N  +  quiet ghost [仅看运行中] toggle ──
+		s.sidebarModeNav(c, p)
+		if s.workbench.cliMode {
+			s.sidebarCLIWorkspaceBody(c, p)
+		} else {
+			// ── ✦ 进行中 · N  +  quiet ghost [仅看运行中] toggle ──
 		ui.Row(c).FillWidth().Padding(4, 10, 4, 12).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 			starCol := p.TextSubtle.Alpha(0.75)
 			if len(liveThreads) > 0 {
@@ -982,6 +1082,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 		// ── Docked Settled Drawer ──
 		if len(settledThreads) > 0 {
 			s.settledSection(c, p, settledThreads, query, now)
+		}
 		}
 
 		// ── Compact Bottom Utility Bar (1:1 parity with 48px Minimal Icon Rail) ──
@@ -1086,6 +1187,10 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 				s.newSessionCanvas(c, p)
 				return
 			}
+			if s.workbench.mode != "" {
+				s.renderWorkbenchModeStage(c, p)
+				return
+			}
 
 			chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
 			chkOpen := s.prefs.ShowChecks && found
@@ -1144,7 +1249,7 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 		})
 
 		// ── Slim Floating Frosted Session Sub-Header (40px, conversation scrolls softly underneath) ──
-		if found && !s.composingNew {
+		if found && !s.composingNew && s.workbench.mode == "" {
 			changeFiles, added, removed := s.atelierChangeStats(t, found)
 			activeRun, running := s.active(t.ID)
 			sessView := s.session(t.ID)
