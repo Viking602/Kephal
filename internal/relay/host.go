@@ -410,9 +410,11 @@ func (h *VortexRelayHost) ConnectedPeers() []ConnectedPeerInfo {
 	defer h.mu.RUnlock()
 	out := make([]ConnectedPeerInfo, 0, len(h.sessions))
 	for _, s := range h.sessions {
+		s.mu.Lock()
 		if s.stage == stageReady {
 			out = append(out, s.info)
 		}
+		s.mu.Unlock()
 	}
 	return out
 }
@@ -461,7 +463,10 @@ func (h *VortexRelayHost) BroadcastMessage(channel string, payload any) error {
 	h.mu.RLock()
 	var targets []*activePeerSession
 	for _, s := range h.sessions {
-		if s.stage == stageReady {
+		s.mu.Lock()
+		ready := s.stage == stageReady
+		s.mu.Unlock()
+		if ready {
 			targets = append(targets, s)
 		}
 	}
@@ -497,7 +502,10 @@ func (h *VortexRelayHost) RevokePeer(peerID string) (bool, error) {
 	h.mu.RLock()
 	var victimIDs []string
 	for sid, s := range h.sessions {
-		if s.info.PeerID == peerID {
+		s.mu.Lock()
+		match := s.info.PeerID == peerID
+		s.mu.Unlock()
+		if match {
 			victimIDs = append(victimIDs, sid)
 		}
 	}
@@ -1225,8 +1233,10 @@ func (h *VortexRelayHost) processPeerMessage(sess *activePeerSession, data []byt
 		if err != nil {
 			return err
 		}
+		sess.mu.Lock()
 		sess.handshake = hs
 		sess.stage = stageAwaitingFinish
+		sess.mu.Unlock()
 		ackBytes, _ := json.Marshal(hs.ServerHello)
 		return h.sendPeerWSFrame(sess.socketID, ackBytes, false)
 
@@ -1251,10 +1261,12 @@ func (h *VortexRelayHost) processPeerMessage(sess *activePeerSession, data []byt
 			Label:    sess.handshake.PeerLabel,
 			SAS:      e2eeSess.SAS,
 		}
+		sess.mu.Lock()
 		sess.session = e2eeSess
 		sess.info = info
 		sess.stage = stageReady
 		sess.handshake = nil
+		sess.mu.Unlock()
 
 		go func(pid string) {
 			if p, err := h.peerStore.GetPeer(pid); err == nil && p != nil {
@@ -1756,11 +1768,19 @@ func (h *VortexRelayHost) openInnerWebSocket(sess *activePeerSession, id, reqPat
 func (h *VortexRelayHost) findReadySession(peerIDOrSocketID string) *activePeerSession {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if s := h.sessions[peerIDOrSocketID]; s != nil && s.stage == stageReady {
-		return s
+	if s := h.sessions[peerIDOrSocketID]; s != nil {
+		s.mu.Lock()
+		ready := s.stage == stageReady
+		s.mu.Unlock()
+		if ready {
+			return s
+		}
 	}
 	for _, s := range h.sessions {
-		if s.stage == stageReady && s.info.PeerID == peerIDOrSocketID {
+		s.mu.Lock()
+		match := s.stage == stageReady && s.info.PeerID == peerIDOrSocketID
+		s.mu.Unlock()
+		if match {
 			return s
 		}
 	}
@@ -1804,9 +1824,11 @@ func (h *VortexRelayHost) cleanupSession(socketID string) {
 		st.remoteEnd.Store(true)
 		_ = st.pw.CloseWithError(errors.New("peer disconnected"))
 	}
+	wasReady := sess.stage == stageReady
+	peerInfo := sess.info
 	sess.mu.Unlock()
 
-	if sess.stage == stageReady && cb != nil {
-		go cb(sess.info)
+	if wasReady && cb != nil {
+		go cb(peerInfo)
 	}
 }

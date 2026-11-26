@@ -333,11 +333,69 @@ func TestAppRelayHostClientPairingAndE2EERPC(t *testing.T) {
 		t.Fatal("expected shutdown RPC to be rejected over relay")
 	}
 
-	// 7. Revoke peer on Host and verify peer list clears
+	// 7. Revoke peer on Host and verify peer list AND paired-success banner clear
 	if err := call(hostApp, "relay.peer.revoke", RelayPeerRevokeParams{PeerID: cliSt.Client.PeerID}, &hostSt); err != nil {
 		t.Fatalf("relay.peer.revoke: %v", err)
 	}
 	if len(hostSt.Peers) != 0 {
 		t.Fatalf("expected 0 peers after revoke, got %+v", hostSt.Peers)
+	}
+	if hostSt.Pairing.LastPairedPeer != "" || hostSt.Pairing.LastPairedSAS != "" {
+		t.Fatalf("revoking paired peer must clear LastPairedPeer/SAS banner, got %+v", hostSt.Pairing)
+	}
+
+	// 8. Direct QR invite: creating must NOT mark LastPairedPeer yet; canceling must revoke unused peer and NOT show paired success
+	var invSt domain.RelayState
+	if err := call(hostApp, "relay.invite.create", RelayInviteCreateParams{Label: "Direct QR Device"}, &invSt); err != nil {
+		t.Fatalf("relay.invite.create: %v", err)
+	}
+	if !invSt.Pairing.Active || invSt.Pairing.Kind != "direct" || invSt.Pairing.LastPairedPeer != "" {
+		t.Fatalf("direct invite must stay pending without LastPairedPeer before connection, got %+v", invSt.Pairing)
+	}
+	var cancelSt domain.RelayState
+	if err := call(hostApp, "relay.pair.cancel", nil, &cancelSt); err != nil {
+		t.Fatalf("relay.pair.cancel: %v", err)
+	}
+	if cancelSt.Pairing.Active || cancelSt.Pairing.LastPairedPeer != "" || len(cancelSt.Peers) != 0 {
+		t.Fatalf("canceling unused direct invite must clear banner and revoke unused peer, got pairing=%+v peers=%+v", cancelSt.Pairing, cancelSt.Peers)
+	}
+
+	// 9. Revoking an active direct QR invite directly from Paired Devices must dismiss QR and NOT show paired success
+	if err := call(hostApp, "relay.invite.create", RelayInviteCreateParams{Label: "Direct QR Device"}, &invSt); err != nil {
+		t.Fatalf("relay.invite.create #2: %v", err)
+	}
+	if len(invSt.Peers) != 1 {
+		t.Fatalf("expected 1 pre-provisioned direct peer, got %+v", invSt.Peers)
+	}
+	var revInvSt domain.RelayState
+	if err := call(hostApp, "relay.peer.revoke", RelayPeerRevokeParams{PeerID: invSt.Peers[0].PeerID}, &revInvSt); err != nil {
+		t.Fatalf("relay.peer.revoke direct invite: %v", err)
+	}
+	if revInvSt.Pairing.Active || revInvSt.Pairing.LastPairedPeer != "" || len(revInvSt.Peers) != 0 {
+		t.Fatalf("revoking active direct invite must clear QR and never show paired success, got pairing=%+v peers=%+v", revInvSt.Pairing, revInvSt.Peers)
+	}
+
+	// 10. Direct QR invite ONLY marks LastPairedPeer once a real peer connects over E2EE
+	if err := call(hostApp, "relay.invite.create", RelayInviteCreateParams{Label: "Direct QR Device"}, &invSt); err != nil {
+		t.Fatalf("relay.invite.create #3: %v", err)
+	}
+	parsedQR, err := relay.ParseQRURI(invSt.Pairing.QRURI)
+	if err != nil || parsedQR.Credential == nil {
+		t.Fatalf("ParseQRURI direct invite failed: parsed=%+v err=%v", parsedQR, err)
+	}
+	directCli, err := relay.Connect(ctx, parsedQR.Credential, relay.ClientConnectOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("relay.Connect direct invite failed: %v", err)
+	}
+	defer directCli.Close(1000, "done")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := call(hostApp, "relay.status", nil, &hostSt); err == nil && !hostSt.Pairing.Active && hostSt.Pairing.LastPairedPeer == "Direct QR Device" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if hostSt.Pairing.Active || hostSt.Pairing.LastPairedPeer != "Direct QR Device" || hostSt.Pairing.LastPairedSAS == "" {
+		t.Fatalf("expected direct invite to transition to paired success after real E2EE connect, got %+v", hostSt.Pairing)
 	}
 }

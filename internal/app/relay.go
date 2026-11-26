@@ -105,8 +105,10 @@ type relayManager struct {
 	host           *relay.VortexRelayHost
 	hostStatus     relay.HostStatus
 	lastError      string
-	activePair     *relay.PairingSessionHandle
-	pairingView    domain.RelayPairingView
+	activePair          *relay.PairingSessionHandle
+	pendingDirectPeerID string
+	lastPairedPeerID    string
+	pairingView         domain.RelayPairingView
 	client         *relay.VortexRelayClient
 	clientHostID   string
 	clientRTTMs    int64
@@ -192,6 +194,8 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 	oldPair := m.activePair
 	m.host = nil
 	m.activePair = nil
+	m.pendingDirectPeerID = ""
+	m.lastPairedPeerID = ""
 	m.pairingView = domain.RelayPairingView{}
 	m.lastError = ""
 	m.hostStatus = relay.HostStatusConnecting
@@ -221,6 +225,23 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 				}
 			}
 			m.mu.Unlock()
+		},
+		OnPeerConnected: func(peer relay.ConnectedPeerInfo) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.pendingDirectPeerID != "" && peer.PeerID == m.pendingDirectPeerID {
+				m.pendingDirectPeerID = ""
+				lbl := peer.Label
+				if lbl == "" {
+					lbl = peer.PeerID
+				}
+				m.lastPairedPeerID = peer.PeerID
+				m.pairingView = domain.RelayPairingView{
+					Active:         false,
+					LastPairedPeer: lbl,
+					LastPairedSAS:  peer.SAS,
+				}
+			}
 		},
 		OnError: func(err error) {
 			if err == nil {
@@ -270,6 +291,8 @@ func (m *relayManager) stopHost() {
 	pair := m.activePair
 	m.host = nil
 	m.activePair = nil
+	m.pendingDirectPeerID = ""
+	m.lastPairedPeerID = ""
 	m.pairingView = domain.RelayPairingView{}
 	m.hostStatus = relay.HostStatusDisconnected
 	m.lastError = ""
@@ -657,6 +680,17 @@ func (a *App) relayRPC(ctx context.Context, req ipc.Request) (any, error) {
 				return nil, err
 			}
 		}
+		a.relay.mu.Lock()
+		if a.relay.pendingDirectPeerID == pid {
+			a.relay.pendingDirectPeerID = ""
+			a.relay.pairingView = domain.RelayPairingView{}
+		}
+		if a.relay.lastPairedPeerID == pid {
+			a.relay.lastPairedPeerID = ""
+			a.relay.pairingView.LastPairedPeer = ""
+			a.relay.pairingView.LastPairedSAS = ""
+		}
+		a.relay.mu.Unlock()
 		return a.relay.State(), nil
 
 	case "relay.client.pair":
@@ -741,10 +775,15 @@ func (m *relayManager) startPairing(ctx context.Context, p RelayPairStartParams)
 	}
 	m.mu.Lock()
 	oldPair := m.activePair
+	oldPendingDirect := m.pendingDirectPeerID
 	m.activePair = nil
+	m.pendingDirectPeerID = ""
 	m.mu.Unlock()
 	if oldPair != nil {
 		oldPair.Cancel()
+	}
+	if oldPendingDirect != "" {
+		_, _ = host.RevokePeer(oldPendingDirect)
 	}
 
 	ttl := p.TTLSeconds
@@ -769,6 +808,7 @@ func (m *relayManager) startPairing(ctx context.Context, p RelayPairStartParams)
 	}
 	m.mu.Lock()
 	m.activePair = handle
+	m.lastPairedPeerID = ""
 	m.pairingView = view
 	m.mu.Unlock()
 
@@ -792,6 +832,7 @@ func (m *relayManager) startPairing(ctx context.Context, p RelayPairStartParams)
 			if lbl == "" {
 				lbl = res.Peer.PeerID
 			}
+			m.lastPairedPeerID = res.Peer.PeerID
 			m.pairingView.LastPairedPeer = lbl
 			m.pairingView.LastPairedSAS = res.SAS
 			m.pairingView.Error = ""
@@ -803,15 +844,22 @@ func (m *relayManager) startPairing(ctx context.Context, p RelayPairStartParams)
 func (m *relayManager) cancelPairing() {
 	m.mu.Lock()
 	pair := m.activePair
+	host := m.host
+	pendingDirect := m.pendingDirectPeerID
 	m.activePair = nil
-	m.pairingView.Active = false
-	m.pairingView.PairingCode = ""
-	m.pairingView.QRURI = ""
-	m.pairingView.QRPNGBase64 = ""
-	m.pairingView.ExpiresAt = ""
+	m.pendingDirectPeerID = ""
+	m.lastPairedPeerID = ""
+	m.pairingView = domain.RelayPairingView{}
 	m.mu.Unlock()
 	if pair != nil {
 		pair.Cancel()
+	}
+	if pendingDirect != "" {
+		if host != nil {
+			_, _ = host.RevokePeer(pendingDirect)
+		} else {
+			_, _ = m.peerStore.DeletePeer(pendingDirect)
+		}
 	}
 }
 
@@ -819,6 +867,13 @@ func (m *relayManager) createDirectInvite(ctx context.Context, label string) err
 	host, err := m.ensureHostReady(ctx)
 	if err != nil {
 		return err
+	}
+	m.mu.Lock()
+	oldPendingDirect := m.pendingDirectPeerID
+	m.pendingDirectPeerID = ""
+	m.mu.Unlock()
+	if oldPendingDirect != "" {
+		_, _ = host.RevokePeer(oldPendingDirect)
 	}
 	inv, err := host.CreateDirectInvite(label)
 	if err != nil {
@@ -830,12 +885,13 @@ func (m *relayManager) createDirectInvite(ctx context.Context, label string) err
 		m.activePair.Cancel()
 		m.activePair = nil
 	}
+	m.pendingDirectPeerID = inv.Peer.PeerID
+	m.lastPairedPeerID = ""
 	m.pairingView = domain.RelayPairingView{
 		Active:      true,
 		Kind:        "direct",
 		QRURI:       inv.QRURI,
 		QRPNGBase64: base64.StdEncoding.EncodeToString(pngBytes),
-		LastPairedPeer: inv.Peer.Label,
 	}
 	m.mu.Unlock()
 	return nil
