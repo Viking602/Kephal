@@ -26,6 +26,7 @@ const (
 
 var (
 	statusPIDRe     = regexp.MustCompile(`(?im)\bpid\s*:\s*(\d+)`)
+	statusSocketRe  = regexp.MustCompile(`(?im)^\s*socket\s*:\s*([^\r\n]+)`)
 	semverExtractRe = regexp.MustCompile(`v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)`)
 )
 
@@ -55,7 +56,10 @@ func ResolveDriverBinary(override string) (binaryPath string, appBundle string) 
 	switch runtime.GOOS {
 	case "windows":
 		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
-			candidates = append(candidates, filepath.Join(localAppData, "Programs", "Cua", "cua-driver", "bin", "cua-driver.exe"))
+			candidates = append(candidates,
+				filepath.Join(localAppData, "Programs", "Cua", "cua-driver", "bin", "cua-driver.exe"),
+				filepath.Join(localAppData, "Programs", "trycua", "cua-driver-rs", "bin", "cua-driver.exe"),
+			)
 		}
 		if home != "" {
 			candidates = append(candidates, filepath.Join(home, ".local", "bin", "cua-driver.exe"))
@@ -188,20 +192,28 @@ func ProbeStatus(ctx context.Context, opts StatusOptions) domain.ComputerDriverS
 }
 
 func probeDaemonStatus(ctx context.Context, bin string) (bool, int) {
+	running, pid, _ := probeDaemonDetails(ctx, bin)
+	return running, pid
+}
+
+func probeDaemonDetails(ctx context.Context, bin string) (running bool, pid int, socket string) {
 	out, err := runShortCommand(ctx, 3*time.Second, bin, "status")
 	if err != nil && strings.TrimSpace(out) == "" {
-		return false, 0
+		return false, 0, ""
+	}
+	if m := statusSocketRe.FindStringSubmatch(out); len(m) == 2 {
+		socket = strings.TrimSpace(m[1])
 	}
 	if m := statusPIDRe.FindStringSubmatch(out); len(m) == 2 {
-		if pid, perr := strconv.Atoi(m[1]); perr == nil && pid > 0 {
-			return true, pid
+		if parsed, perr := strconv.Atoi(m[1]); perr == nil && parsed > 0 {
+			return true, parsed, socket
 		}
 	}
 	low := strings.ToLower(out)
 	if strings.Contains(low, "running") && !strings.Contains(low, "not running") && !strings.Contains(low, "stopped") {
-		return true, 0
+		return true, 0, socket
 	}
-	return false, 0
+	return false, 0, ""
 }
 
 func startMacDaemonSilently(ctx context.Context, bin string) (bool, int) {

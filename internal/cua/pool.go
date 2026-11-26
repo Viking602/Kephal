@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,7 @@ type driverSession struct {
 type DriverPool struct {
 	mu           sync.Mutex
 	sessions     map[string]*driverSession
+	goals        map[string]string
 	resolveBinFn func() string
 	gen          uint64
 }
@@ -68,8 +70,23 @@ type DriverPool struct {
 func NewDriverPool(resolveBinFn func() string) *DriverPool {
 	return &DriverPool{
 		sessions:     make(map[string]*driverSession),
+		goals:        make(map[string]string),
 		resolveBinFn: resolveBinFn,
 	}
+}
+
+// SetSessionGoal records the first non-empty session_goal for sessionKey so the
+// driver session ID and agent cursor label inherit the goal on session startup.
+func (p *DriverPool) SetSessionGoal(sessionKey, goal string) {
+	g := strings.TrimSpace(goal)
+	if sessionKey == "" || g == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.goals[sessionKey] == "" {
+		p.goals[sessionKey] = g
+	}
+	p.mu.Unlock()
 }
 
 // HasActiveSessions reports whether any thread currently holds a live cua-driver MCP process.
@@ -154,6 +171,7 @@ func (p *DriverPool) CloseSession(sessionKey string) {
 	p.mu.Lock()
 	sess := p.sessions[sessionKey]
 	delete(p.sessions, sessionKey)
+	delete(p.goals, sessionKey)
 	p.mu.Unlock()
 	if sess != nil {
 		closeDriverSession(sess)
@@ -168,6 +186,7 @@ func (p *DriverPool) CloseAll() {
 		all = append(all, s)
 		delete(p.sessions, k)
 	}
+	clear(p.goals)
 	p.mu.Unlock()
 	for _, s := range all {
 		closeDriverSession(s)
@@ -198,13 +217,19 @@ func (p *DriverPool) getOrStart(ctx context.Context, sessionKey, sessionGoal str
 	delete(p.sessions, sessionKey)
 	p.gen++
 	gen := p.gen
+	effectiveGoal := strings.TrimSpace(sessionGoal)
+	if effectiveGoal == "" {
+		effectiveGoal = p.goals[sessionKey]
+	} else if p.goals[sessionKey] == "" {
+		p.goals[sessionKey] = effectiveGoal
+	}
 	p.mu.Unlock()
 
 	if old != nil {
 		closeDriverSession(old)
 	}
 
-	driverSessID := formatDriverSessionID(sessionGoal, sessionKey, gen)
+	driverSessID := formatDriverSessionID(effectiveGoal, sessionKey, gen)
 	sess, err := startDriverSession(ctx, sessionKey, driverSessID, bin)
 	if err != nil {
 		return nil, err
@@ -226,17 +251,33 @@ func startDriverSession(ctx context.Context, sessionKey, driverSessionID, bin st
 	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	cmd := exec.Command(bin, "mcp")
+	// On Windows, prefer proxying through the live interactive cua-driver serve daemon
+	// (e.g. \\.\pipe\cua-driver) when available. Bare `cua-driver mcp` owns a separate
+	// in-process runtime that can see 0 windows from non-default desktops, duplicates
+	// the cursor overlay, and loses High-IL UIPI access owned by the autostart service.
+	if runtime.GOOS == "windows" {
+		if running, _, sock := probeDaemonDetails(connectCtx, bin); running && sock != "" {
+			if sess, err := connectDriverMCP(connectCtx, sessionKey, driverSessionID, bin, "mcp", "--socket", sock); err == nil {
+				return sess, nil
+			}
+		}
+	}
+
+	return connectDriverMCP(connectCtx, sessionKey, driverSessionID, bin, "mcp")
+}
+
+func connectDriverMCP(ctx context.Context, sessionKey, driverSessionID, bin string, mcpArgs ...string) (*driverSession, error) {
+	cmd := exec.Command(bin, mcpArgs...)
 	hideCmdWindow(cmd)
 	transport := &mcp.CommandTransport{Command: cmd}
 	client := mcp.NewClient(&mcp.Implementation{Name: "vortex-cua-host", Version: "0.1.0"}, nil)
-	conn, err := client.Connect(connectCtx, transport, nil)
+	conn, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to start cua-driver mcp: %w", err)
+		return nil, fmt.Errorf("failed to start cua-driver %s: %w", strings.Join(mcpArgs, " "), err)
 	}
 
 	// Fetch advertised tool schemas once on session startup.
-	listRes, err := conn.ListTools(connectCtx, nil)
+	listRes, err := conn.ListTools(ctx, nil)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("failed to list cua-driver mcp tools: %w", err)
@@ -256,6 +297,44 @@ func startDriverSession(ctx context.Context, sessionKey, driverSessionID, bin st
 	}, nil
 }
 
+// InjectDriverSessionArgs adds driver-managed session / cursor_id arguments according
+// to the driver's advertised schema (matching Cindy's Ll). Calling this before
+// AdaptDriverArgs ensures tools that mark `session` as required (such as
+// get_agent_cursor_state) pass strict schema validation cleanly.
+func InjectDriverSessionArgs(toolName string, args map[string]any, driverSessionID string, schemas map[string]DriverToolSchema) map[string]any {
+	out := cloneShallowMap(args)
+	if driverSessionID == "" {
+		return out
+	}
+	sc, ok := schemas[toolName]
+	if !ok {
+		return out
+	}
+	strict := sc.AdditionalProperties != nil && !*sc.AdditionalProperties
+	setOrDrop := func(key string) {
+		if _, hasProp := sc.Properties[key]; hasProp {
+			if out[key] == nil {
+				out[key] = driverSessionID
+			}
+		} else if strict {
+			delete(out, key)
+		}
+	}
+	switch toolName {
+	case "get_agent_cursor_state":
+		setOrDrop("cursor_id")
+		setOrDrop("session")
+	case "move_cursor":
+		setOrDrop("cursor_id")
+		setOrDrop("session")
+	default:
+		if _, hasProp := sc.Properties["session"]; hasProp && out["session"] == nil {
+			out["session"] = driverSessionID
+		}
+	}
+	return out
+}
+
 func (p *DriverPool) invokeOnSession(ctx context.Context, sess *driverSession, sessionGoal, toolName string, args map[string]any) (map[string]any, error) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -268,22 +347,21 @@ func (p *DriverPool) invokeOnSession(ctx context.Context, sess *driverSession, s
 		p.setupAgentCursorLocked(ctx, sess, sessionGoal)
 	}
 
-	callArgs := cloneShallowMap(args)
-	if sess.driverSessionID != "" {
-		// Inject driver session id where supported by schema
-		if sc, ok := sess.schemas[toolName]; ok {
-			if toolName == "move_cursor" || toolName == "get_agent_cursor_state" {
-				if _, hasProp := sc.Properties["cursor_id"]; hasProp && callArgs["cursor_id"] == nil {
-					callArgs["cursor_id"] = sess.driverSessionID
-				}
-			}
-			if _, hasProp := sc.Properties["session"]; hasProp && callArgs["session"] == nil {
-				callArgs["session"] = sess.driverSessionID
-			}
+	callArgs := InjectDriverSessionArgs(toolName, args, sess.driverSessionID, sess.schemas)
+
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := 45 * time.Second
+		switch toolName {
+		case "get_screen_size", "get_cursor_position", "get_agent_cursor_state", "move_cursor":
+			timeout = 10 * time.Second
 		}
+		callCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 
-	res, err := sess.conn.CallTool(ctx, &mcp.CallToolParams{
+	res, err := sess.conn.CallTool(callCtx, &mcp.CallToolParams{
 		Name:      toolName,
 		Arguments: callArgs,
 	})
@@ -303,6 +381,7 @@ func (p *DriverPool) setupAgentCursorLocked(ctx context.Context, sess *driverSes
 	defer cancel()
 	if sc, ok := sess.schemas["set_agent_cursor_motion"]; ok {
 		args := map[string]any{}
+		hasMeaningfulProp := false
 		if _, has := sc.Properties["cursor_id"]; has {
 			args["cursor_id"] = sess.driverSessionID
 		}
@@ -311,16 +390,19 @@ func (p *DriverPool) setupAgentCursorLocked(ctx context.Context, sess *driverSes
 		}
 		if _, has := sc.Properties["cursor_label"]; has {
 			args["cursor_label"] = label
+			hasMeaningfulProp = true
 		}
 		if _, has := sc.Properties["label"]; has {
 			args["label"] = label
+			hasMeaningfulProp = true
 		}
-		if len(args) > 0 {
+		if hasMeaningfulProp {
 			_, _ = sess.conn.CallTool(cctx, &mcp.CallToolParams{Name: "set_agent_cursor_motion", Arguments: args})
 		}
 	}
 	if sc, ok := sess.schemas["set_agent_cursor_style"]; ok {
 		args := map[string]any{}
+		hasMeaningfulProp := false
 		if _, has := sc.Properties["cursor_id"]; has {
 			args["cursor_id"] = sess.driverSessionID
 		}
@@ -329,11 +411,13 @@ func (p *DriverPool) setupAgentCursorLocked(ctx context.Context, sess *driverSes
 		}
 		if _, has := sc.Properties["label"]; has {
 			args["label"] = label
+			hasMeaningfulProp = true
 		}
 		if _, has := sc.Properties["color"]; has {
 			args["color"] = "#7C5CFF"
+			hasMeaningfulProp = true
 		}
-		if len(args) > 0 {
+		if hasMeaningfulProp {
 			_, _ = sess.conn.CallTool(cctx, &mcp.CallToolParams{Name: "set_agent_cursor_style", Arguments: args})
 		}
 	}
@@ -392,6 +476,14 @@ func decodeDriverCallResult(res *mcp.CallToolResult) map[string]any {
 	if res == nil {
 		return map[string]any{"ok": false, "message": "empty driver response"}
 	}
+	var texts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok && tc != nil && strings.TrimSpace(tc.Text) != "" {
+			texts = append(texts, tc.Text)
+		}
+	}
+	joined := strings.TrimSpace(strings.Join(texts, "\n"))
+
 	if res.StructuredContent != nil {
 		if raw, err := json.Marshal(res.StructuredContent); err == nil {
 			var obj map[string]any
@@ -401,18 +493,16 @@ func decodeDriverCallResult(res *mcp.CallToolResult) map[string]any {
 					if _, hasOK := obj["ok"]; !hasOK {
 						obj["ok"] = false
 					}
+					// Preserve human-readable error details from content[].text when
+					// structuredContent only carries an error code (e.g. tool_invocation_failed).
+					if joined != "" && strings.TrimSpace(stringField(obj, "message")) == "" {
+						obj["message"] = joined
+					}
 				}
 				return obj
 			}
 		}
 	}
-	var texts []string
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok && tc != nil && strings.TrimSpace(tc.Text) != "" {
-			texts = append(texts, tc.Text)
-		}
-	}
-	joined := strings.TrimSpace(strings.Join(texts, "\n"))
 	if joined != "" {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(joined), &obj); err == nil && obj != nil {
@@ -444,6 +534,11 @@ func isTransportDisconnectError(err error) bool {
 		strings.Contains(low, "broken pipe") ||
 		strings.Contains(low, "connection closed") ||
 		strings.Contains(low, "closed pipe") ||
+		strings.Contains(low, "stream closed") ||
+		strings.Contains(low, "econnreset") ||
+		strings.Contains(low, "session ended") ||
+		strings.Contains(low, "has ended") ||
+		strings.Contains(low, "not connected") ||
 		strings.Contains(low, "process already finished")
 }
 

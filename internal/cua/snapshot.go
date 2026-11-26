@@ -63,10 +63,11 @@ type SnapshotValidation struct {
 
 // ElementReference identifies a previously observed element by token.
 type ElementReference struct {
-	SnapshotID string
-	Index      int
-	WindowID   int
-	Role       string
+	SnapshotID  string
+	Index       int
+	WindowID    int
+	Role        string
+	DriverToken string
 }
 
 // WindowSnapshotTracker tracks per-(session, pid, window_id) observation snapshots,
@@ -269,31 +270,103 @@ func (t *WindowSnapshotTracker) RecordElements(hostSnapshotID string, rawElement
 	}
 }
 
-// ElementReference resolves an element_token back to its snapshot, index, window, and role.
+// SameSnapshot reports whether two snapshot IDs (host or driver aliases) refer to the same snapshot.
+func (t *WindowSnapshotTracker) SameSnapshot(sessionKey, snapA, snapB string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ca := t.resolveLocked(sessionKey, snapA)
+	cb := t.resolveLocked(sessionKey, snapB)
+	if ca == "" || ca != cb {
+		return false
+	}
+	meta := t.metaByID[ca]
+	return meta != nil && meta.sessionKey == sessionKey
+}
+
+// ElementReference resolves an element_token (either driver `<driver_snap>:<idx>` or
+// host `<ws-...>:<idx>`) back to its canonical host snapshot, index, window, role, and
+// driver-native element token.
 func (t *WindowSnapshotTracker) ElementReference(sessionKey, elementToken, optionalSnapshotID string) (ElementReference, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if optionalSnapshotID != "" {
-		canon := t.resolveLocked(sessionKey, optionalSnapshotID)
-		if meta := t.metaByID[canon]; meta != nil && meta.sessionKey == sessionKey {
-			if em, ok := meta.byToken[elementToken]; ok {
-				return ElementReference{SnapshotID: canon, Index: em.Index, WindowID: meta.windowID, Role: em.Role}, true
+
+	lookupInMeta := func(id string, meta *snapshotMeta) (ElementReference, bool) {
+		if meta == nil || meta.sessionKey != sessionKey {
+			return ElementReference{}, false
+		}
+		if em, ok := meta.byToken[elementToken]; ok {
+			drvTok := em.Token
+			if drvTok == "" && meta.driverSnapshotID != "" {
+				drvTok = fmt.Sprintf("%s:%d", meta.driverSnapshotID, em.Index)
+			}
+			return ElementReference{
+				SnapshotID:  id,
+				Index:       em.Index,
+				WindowID:    meta.windowID,
+				Role:        em.Role,
+				DriverToken: drvTok,
+			}, true
+		}
+		// Support `<host_or_driver_snapshot_id>:<element_index>` tokens constructed from tree_markdown.
+		if prefix, idx, ok := splitElementToken(elementToken); ok {
+			if t.resolveLocked(sessionKey, prefix) == id {
+				if em, hasIdx := meta.byIndex[idx]; hasIdx {
+					drvTok := em.Token
+					if drvTok == "" && meta.driverSnapshotID != "" {
+						drvTok = fmt.Sprintf("%s:%d", meta.driverSnapshotID, idx)
+					}
+					return ElementReference{
+						SnapshotID:  id,
+						Index:       idx,
+						WindowID:    meta.windowID,
+						Role:        em.Role,
+						DriverToken: drvTok,
+					}, true
+				}
+				if meta.driverSnapshotID != "" {
+					return ElementReference{
+						SnapshotID:  id,
+						Index:       idx,
+						WindowID:    meta.windowID,
+						DriverToken: fmt.Sprintf("%s:%d", meta.driverSnapshotID, idx),
+					}, true
+				}
 			}
 		}
 		return ElementReference{}, false
 	}
-	// Search newest snapshots first
+
+	if optionalSnapshotID != "" {
+		canon := t.resolveLocked(sessionKey, optionalSnapshotID)
+		return lookupInMeta(canon, t.metaByID[canon])
+	}
+	// Fast path when elementToken carries an explicit snapshot prefix.
+	if prefix, _, ok := splitElementToken(elementToken); ok {
+		canon := t.resolveLocked(sessionKey, prefix)
+		if ref, found := lookupInMeta(canon, t.metaByID[canon]); found {
+			return ref, true
+		}
+	}
+	// Search newest snapshots first.
 	for i := len(t.metaOrder) - 1; i >= 0; i-- {
 		id := t.metaOrder[i]
-		meta := t.metaByID[id]
-		if meta == nil || meta.sessionKey != sessionKey {
-			continue
-		}
-		if em, ok := meta.byToken[elementToken]; ok {
-			return ElementReference{SnapshotID: id, Index: em.Index, WindowID: meta.windowID, Role: em.Role}, true
+		if ref, found := lookupInMeta(id, t.metaByID[id]); found {
+			return ref, true
 		}
 	}
 	return ElementReference{}, false
+}
+
+func splitElementToken(token string) (snapshotPrefix string, index int, ok bool) {
+	colon := strings.LastIndexByte(token, ':')
+	if colon <= 0 || colon >= len(token)-1 {
+		return "", 0, false
+	}
+	idx, err := strconv.Atoi(token[colon+1:])
+	if err != nil || idx < 0 {
+		return "", 0, false
+	}
+	return token[:colon], idx, true
 }
 
 // ElementRole returns the recorded AX/UIA role for an element by token or (snapshot/window, index).
@@ -301,6 +374,17 @@ func (t *WindowSnapshotTracker) ElementRole(sessionKey string, pid int, windowID
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if elementToken != "" {
+		if prefix, idx, ok := splitElementToken(elementToken); ok {
+			canon := t.resolveLocked(sessionKey, prefix)
+			if meta := t.metaByID[canon]; meta != nil && meta.sessionKey == sessionKey {
+				if em, has := meta.byToken[elementToken]; has {
+					return em.Role
+				}
+				if em, has := meta.byIndex[idx]; has {
+					return em.Role
+				}
+			}
+		}
 		for i := len(t.metaOrder) - 1; i >= 0; i-- {
 			meta := t.metaByID[t.metaOrder[i]]
 			if meta == nil || meta.sessionKey != sessionKey {

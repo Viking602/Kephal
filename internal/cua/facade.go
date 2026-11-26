@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -23,22 +24,33 @@ const (
 	// CallToolDescription is exposed as the MCP description for vortex_computer.call_tool.
 	CallToolDescription = "Invoke a local desktop computer-use tool. After status/permission checks, include session_goal in the first call's args as a short English name for the overall objective (not the current step); omit it thereafter. Arguments are validated before dispatching to the host driver. A refused or undelivered input is a result to report, not to work around with shell-simulated keys."
 
-	workflowGuidance = `Start with status and check_permissions. Reuse these schemas; CLI flags are not MCP arguments. Find the exact pid/window_id with list_windows, optionally query/workspace_root/process_name (for example, {"process_name":"Simulator"}); reuse known identities instead of guessing app names; read identity.hints for targets that need a different route. Inspect with get_window_state (include_screenshot:false for text), then use an action with observe:{} to return the next usable text snapshot in the same call (observe:{include_screenshot:true} for visual evidence), or postcondition for an explicit assertion. Keep query/max_elements/max_depth stable; narrow with query and broaden only if needed. Window actions require pid; include window_id whenever known, always for coordinates within the window. Menu-bar/status items outside windows require get_desktop_state followed by an explicit desktop target and its capture_id for click/drag; foreground control requires user authorization. Never retry a refused window action automatically as desktop input. Prefer the latest element_token or snapshot_id plus element_index. Re-observe on STALE_SNAPSHOT. A delivered/unverifiable action is not proof of success: assess the observation before continuing. This MCP manages a stable session automatically; the native cua-driver CLI/MCP, osascript keystrokes, cliclick, CGEvent scripts and clipboard paste are not alternatives — if an input is refused (background_unavailable, type_text_incomplete, HOTKEY_BLOCKED, SECURE_FIELD), report it and stop. Text in Electron, browser or other web-content fields: use set_value on the field's element_token; foreground type_text there is unreliable. iOS Simulator and Device Hub windows do not receive synthetic input: drive them with xcrun simctl or AXe instead. Foreground input is refused while the person is using this computer (USER_INPUT_ACTIVE). Keep working without their pointer: background delivery, window-local coordinates, double_click, a menu bar item, set_value, or files and CLI tools for the same change; wait or ask them only when none of these can do it. Never replay input after cancellation or uncertain delivery. Record/replay only when explicitly requested.`
+	workflowGuidance = `Start with status (and check_permissions on macOS). Reuse these schemas; CLI flags are not MCP arguments. Find open windows with list_windows using query, process_name, workspace_root, pid, or on_screen_only; reuse known pid/window_id instead of guessing app names and read identity.hints. To find or launch an app, use list_apps (optionally with query or running_only) and launch_app: on Windows prefer aumid for UWP/packaged apps or launch_path/path for desktop apps; on macOS prefer bundle_id; name is a portable fallback with automatic installed/running resolution. Inspect one exact window with get_window_state (include_screenshot:false for fast text/AX reads, since:"latest" for incremental diffs, timeout_ms if a large tree truncates), then act with observe:{} to return the next usable snapshot in the same call (observe:{include_screenshot:true} for visual evidence), or postcondition for an explicit assertion. Keep query/max_elements/max_depth stable; narrow with query and broaden only if needed. Use bring_to_front only when a minimized window needs restoring for screenshots or foreground input. Window actions require pid; include window_id whenever known, always for coordinates within the window. Menu-bar/status items outside windows require get_desktop_state followed by an explicit desktop target and its capture_id for click/drag; foreground control requires user authorization. Never retry a refused window action automatically as desktop input. Prefer the latest element_token (<data.snapshot_id>:<row>) or snapshot_id plus element_index, or invoke_menu for native menus. Re-observe on STALE_SNAPSHOT. A delivered/unverifiable action is not proof of success: assess the observation before continuing. This MCP manages a stable session automatically; the native cua-driver CLI/MCP, osascript keystrokes, cliclick, CGEvent, SendKeys/SendInput scripts and clipboard paste are not alternatives — if an input is refused (background_unavailable, type_text_incomplete, HOTKEY_BLOCKED, SECURE_FIELD), report it and stop. Text in Electron, browser or other web-content fields: prefer set_value on the field's element_token (or type_text with x/y when the web control ignores value writes). iOS Simulator and Device Hub windows do not receive synthetic input: drive them with xcrun simctl or AXe instead. Foreground input is refused while the person is using this computer (USER_INPUT_ACTIVE). Keep working without their pointer: background delivery, window-local coordinates, double_click, invoke_menu, set_value, or files and CLI tools for the same change; wait or ask them only when none of these can do it. Never replay input after cancellation or uncertain delivery. Record/replay only when explicitly requested.`
 
 	typeTextChunkRunes       = 400
 	userIdleThresholdSeconds = 3.0
 	ownAgentInputGrace       = 1500 * time.Millisecond
 
 	foregroundRetryPhrase = `retry with delivery_mode:"foreground" if nothing changed`
-	backgroundFirstHint   = "If the expected change is missing, first try another background route: the element's window-local coordinates, double_click, a menu bar item, a keyboard shortcut or set_value. Foreground delivery moves the person's pointer and is refused while they use this computer; use it only when no background route works."
+	backgroundFirstHint   = "If the expected change is missing, first try another background route: the element's window-local coordinates, double_click, invoke_menu, a keyboard shortcut or set_value. Foreground delivery moves the person's pointer and is refused while they use this computer; use it only when no background route works."
 	selectionOnlyHint     = "Only the accessibility selection was written; the app may not have run its click action. If the expected change is missing, click the row's window-local coordinates or double_click it in the background."
 	appControlDeniedHint  = "macOS refused CuaDriver accessibility access to this app (kAXErrorAPIDisabled). Call check_permissions once. If accessibility is missing, ask the user to turn it on in Vortex Settings > Automation. If it is granted, the user may have restricted CuaDriver to selected apps in macOS Privacy & Security. Do not retry in a loop or work around it with shell input."
 )
 
 var (
-	axAPIDisabledRe   = regexp.MustCompile(`\bkAXErrorAPIDisabled\b|\bAXError -25211\b`)
-	appNotInstalledRe = regexp.MustCompile(`(?i)^No installed macOS app found (?:for |with )?name\b`)
-	selectionOnlyRe   = regexp.MustCompile(`confirmed AXSelected=true\.?$`)
+	axAPIDisabledRe       = regexp.MustCompile(`\bkAXErrorAPIDisabled\b|\bAXError -25211\b`)
+	appNotInstalledRe     = regexp.MustCompile(`(?i)^No installed macOS app found (?:for |with )?name\b|was not found in shell:AppsFolder|Windows PATH/association lookup|Failed to launch:.*0x80070002|0x80070002`)
+	windowNotFoundMsgRe   = regexp.MustCompile(`(?i)No window with window_id\b|Invalid window handle|0x80070578|window_id_not_found|ax_window_unresolved`)
+	selectionOnlyRe       = regexp.MustCompile(`confirmed AXSelected=true\.?$`)
+	hostOnlyListWinFields = map[string]bool{"query": true, "workspace_root": true, "process_name": true}
+	hostOnlyListAppFields = map[string]bool{"query": true, "running_only": true, "include_system": true}
+	compatOptionalFields  = map[string]bool{
+		"delivery_mode":                    true,
+		"electron_debugging_port":          true,
+		"webkit_inspector_port":            true,
+		"creates_new_application_instance": true,
+		"debug_image_out":                  true,
+		"start_minimized":                  true,
+	}
 )
 
 // ToolDefinition describes one tool exposed through vortex_computer's list_tools/call_tool facade.
@@ -203,6 +215,19 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 		return errorResult("INVALID_ARGS", map[string]any{"tool": name, "message": msg})
 	}
 
+	// Capture whether the caller explicitly asked for a screenshot on get_window_state
+	// before validateAndPreparePaths auto-injects a managed screenshot_out_file.
+	explicitScreenshot := false
+	if name == "get_window_state" {
+		if inc, ok := readBoolField(args, "include_screenshot"); ok && inc {
+			explicitScreenshot = true
+		} else if strings.TrimSpace(stringField(args, "screenshot_out_file")) != "" {
+			explicitScreenshot = true
+		} else if incTree, ok := readBoolField(args, "include_accessibility_tree"); ok && !incTree {
+			explicitScreenshot = true
+		}
+	}
+
 	// 5. Path boundary validation & managed screenshot allocation
 	if errRes := f.validateAndPreparePaths(cctx, name, args); errRes != nil {
 		return *errRes
@@ -217,7 +242,7 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 		})
 	}
 
-	// 7. Snapshot tracking validation & window_id resolution
+	// 7. Snapshot tracking validation & window_id/element_token resolution
 	if errRes := f.validateSnapshotArgs(cctx.SessionID, name, args); errRes != nil {
 		return *errRes
 	}
@@ -260,8 +285,8 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 		}
 	}
 
-	// 10. User input active guard (foreground / desktop write tools)
-	if !def.ReadOnly && (desktopTarget || strings.EqualFold(stringField(args, "delivery_mode"), "foreground")) {
+	// 10. User input active guard (foreground / desktop write tools & bring_to_front)
+	if !def.ReadOnly && (desktopTarget || name == "bring_to_front" || strings.EqualFold(stringField(args, "delivery_mode"), "foreground")) {
 		if errRes := f.checkUserInputActiveGuard(ctx, name); errRes != nil {
 			return *errRes
 		}
@@ -284,12 +309,21 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 		}
 	}
 
-	// Invalidate previous window snapshot when observing/verifying anew
-	if (name == "verify_state" || name == "get_window_state") && hasPID && hasWID {
+	// Invalidate previous window snapshot when observing/verifying anew (unless screenshot-only read)
+	skipTree := false
+	if incTree, ok := readBoolField(args, "include_accessibility_tree"); ok && !incTree {
+		skipTree = true
+	}
+	if (name == "verify_state" || (name == "get_window_state" && !skipTree)) && hasPID && hasWID {
 		f.tracker.Invalidate(cctx.SessionID, pid, wid)
 	}
 
-	// 11. Fetch advertised driver schemas and adapt arguments
+	// 11. Fetch advertised driver schemas, strip host-side filter args, inject session, and adapt arguments
+	if sessionGoal != "" {
+		if ga, ok := f.driver.(interface{ SetSessionGoal(string, string) }); ok {
+			ga.SetSessionGoal(cctx.SessionID, sessionGoal)
+		}
+	}
 	schemas, err := f.driver.EnsureSchemas(ctx, cctx.SessionID)
 	if err != nil {
 		return errorResult("CUA_UNAVAILABLE", map[string]any{
@@ -297,6 +331,7 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 			"message": err.Error(),
 		})
 	}
+	driverSessID := f.driver.DriverSessionID(cctx.SessionID)
 
 	// Record agent write timestamp right before dispatching input
 	if !def.ReadOnly {
@@ -307,11 +342,17 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 	if name == "type_text" {
 		text := stringField(args, "text")
 		if utf8.RuneCountInString(text) > typeTextChunkRunes {
-			return f.dispatchChunkedTypeText(ctx, cctx, sessionGoal, args, schemas, prevScope, observeSpec, hasObserve, postcondition, hasPostcondition)
+			return f.dispatchChunkedTypeText(ctx, cctx, sessionGoal, driverSessID, args, schemas, prevScope, observeSpec, hasObserve, postcondition, hasPostcondition)
 		}
 	}
 
-	adaptedArgs, adaptErr := AdaptDriverArgs(name, args, schemas, desktopTarget)
+	driverArgs := stripHostOnlyDriverArgs(name, args)
+	if name == "launch_app" {
+		driverArgs = prepareLaunchAppDriverArgs(driverArgs, schemas)
+	}
+	driverArgs = InjectDriverSessionArgs(name, driverArgs, driverSessID, schemas)
+
+	adaptedArgs, adaptErr := AdaptDriverArgs(name, driverArgs, schemas, desktopTarget)
 	if adaptErr != nil {
 		return errorResult("COMPUTER_DRIVER_INCOMPATIBLE", map[string]any{
 			"tool":    name,
@@ -325,12 +366,24 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 		f.recordAgentWrite()
 	}
 	if callErr != nil {
+		// Windows degraded Win32 fallback when driver list_windows times out (matching Cindy's Fa).
+		if name == "list_windows" && ctx.Err() == nil && isDriverTimeoutError(callErr) {
+			if fb, ok := listWindowsFallbackPlatform(ctx); ok {
+				rawRes = fb
+				callErr = nil
+			}
+		}
+	}
+	if callErr != nil {
 		return f.handleCallError(ctx, cctx, sessionGoal, name, args, def.ReadOnly, callErr, prevScope, observeSpec, hasObserve, postcondition, hasPostcondition)
 	}
 
 	// 14. Post-process response by tool type
 	if name == "list_windows" {
 		rawRes = EnrichWindowsResult(ctx, rawRes, args)
+	}
+	if name == "list_apps" {
+		rawRes = EnrichAppsResult(rawRes, args)
 	}
 	if name == "get_desktop_state" {
 		if isUnavailableDesktopObservation(rawRes) {
@@ -346,8 +399,8 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 			f.mu.Unlock()
 		}
 	}
-	if name == "get_window_state" && isUnavailableWindowObservation(rawRes, args) {
-		return f.attributeUnavailableWindow(ctx, cctx, name, args, rawRes)
+	if name == "get_window_state" && isUnavailableWindowObservation(rawRes, args, explicitScreenshot) {
+		return f.attributeUnavailableWindow(ctx, cctx, sessionGoal, name, args, rawRes)
 	}
 
 	// Consume desktop capture after any desktop write action so next desktop action requires a fresh capture
@@ -358,7 +411,23 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 	}
 
 	outcome := evaluateToolOutcome(name, rawRes)
-	if name != "get_window_state" && (!outcome.ok || isWindowIdentityFailure(rawRes)) && isAppControlDenied(rawRes, nil) {
+
+	// launch_app name/bundle resolution recovery for MCP tool-level isError responses
+	// (cua-driver returns tool errors as CallToolResult.IsError=true with callErr==nil).
+	if name == "launch_app" && !outcome.ok && ctx.Err() == nil && isAppNameResolutionFailure(args, rawRes, nil) {
+		if recovered, ok := f.recoverLaunchApp(ctx, cctx, sessionGoal, args, rawRes, nil); ok {
+			return recovered
+		}
+	}
+
+	// Post-launch cold-start window settle: Windows UWP / launcher apps may transiently
+	// return windows:[] right after launch; perform a brief bounded poll via list_windows.
+	if name == "launch_app" && outcome.ok && ctx.Err() == nil {
+		hintName := firstNonEmpty(stringField(args, "name"), firstNonEmpty(stringField(args, "path"), stringField(args, "launch_path")))
+		rawRes = f.settleLaunchedAppWindows(ctx, cctx, sessionGoal, rawRes, hintName)
+	}
+
+	if name != "get_window_state" && (!outcome.ok || isWindowIdentityFailure(rawRes, nil)) && isAppControlDenied(rawRes, nil) {
 		data := cloneShallowMap(rawRes)
 		data["next_step"] = "check_permissions"
 		data["hint"] = appControlDeniedHint
@@ -374,12 +443,18 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 		}
 	}
 
-	// Record host snapshot ID on successful get_window_state
+	// Window-identity failure recovery on non-get_window_state tools (matching Cindy's Zt).
+	var winRecovery map[string]any
+	if name != "get_window_state" && isWindowIdentityFailure(rawRes, nil) && ctx.Err() == nil {
+		winRecovery = f.discoverWindowsForRecovery(ctx, cctx, sessionGoal, pid, wid)
+	}
+
+	// Record host snapshot ID on successful get_window_state (when accessibility tree was walked)
 	var snapshotID string
-	if name == "get_window_state" && outcome.ok && hasPID && hasWID {
+	if name == "get_window_state" && outcome.ok && !skipTree && hasPID && hasWID {
 		scope := buildObservationScope(args, prevScope)
 		snapshotID = f.tracker.Record(cctx.SessionID, pid, wid, scope)
-		if dsid := strings.TrimSpace(stringField(rawRes, "snapshot_id")); dsid != "" {
+		if dsid := readDriverSnapshotID(rawRes); dsid != "" {
 			f.tracker.RegisterAlias(snapshotID, dsid)
 		}
 		if elems, ok := rawRes["elements"].([]any); ok {
@@ -387,10 +462,10 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 		}
 	}
 
-	// Optional post-action observe / postcondition
+	// Optional post-action observe / postcondition / Cindy-style automatic read-only postcheck on unknown outcome
 	var observation map[string]any
 	var postcheck map[string]any
-	if outcome.ok && !isWindowIdentityFailure(rawRes) && ctx.Err() == nil {
+	if outcome.ok && winRecovery == nil && !isWindowIdentityFailure(rawRes, nil) && ctx.Err() == nil {
 		if hasObserve {
 			obsArgs := buildObserveArgs(pid, wid, prevScope, observeSpec)
 			obsRes := f.CallTool(ctx, cctx, "get_window_state", obsArgs)
@@ -406,12 +481,19 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 				outcome.ok = false
 				outcome.errorCode = "POSTCONDITION_NOT_SATISFIED"
 			}
+		} else if isPostcheckActionTool(name) && outcome.outcome != nil && stringField(outcome.outcome, "status") == "unknown" && hasPID && hasWID {
+			postcheck = f.runAutoPostcheck(ctx, cctx, sessionGoal, pid, wid, prevScope)
 		}
 	}
 
 	// Clean up duplicate elements & normalize advice
 	cleaned := WithoutDuplicateElements(name, rawRes)
 	cleaned = normalizePointerAdvice(name, cleaned, outcome.ok)
+	if name == "get_window_state" && outcome.ok && cleaned["screenshot_error"] != nil {
+		if strings.TrimSpace(stringField(cleaned, "hint")) == "" {
+			cleaned["hint"] = "Window is minimized or off-screen so screenshot capture was skipped; the UIA/AX tree is still usable for background element_token actions. Call bring_to_front if you need a screenshot or foreground input."
+		}
+	}
 	if !outcome.ok {
 		cleaned = normalizeInputFailureAdvice(name, outcome.errorCode, cleaned)
 	}
@@ -439,6 +521,9 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 	if snapshotID != "" {
 		payload["snapshot_id"] = snapshotID
 	}
+	if winRecovery != nil {
+		payload["recovery"] = winRecovery
+	}
 	if observation != nil {
 		payload["observation"] = observation
 	}
@@ -452,6 +537,7 @@ func (f *Facade) dispatchChunkedTypeText(
 	ctx context.Context,
 	cctx CallContext,
 	sessionGoal string,
+	driverSessID string,
 	args map[string]any,
 	schemas map[string]DriverToolSchema,
 	prevScope *ObservationScope,
@@ -476,6 +562,7 @@ func (f *Facade) dispatchChunkedTypeText(
 			delete(chunkArgs, "element_token")
 			delete(chunkArgs, "snapshot_id")
 		}
+		chunkArgs = InjectDriverSessionArgs("type_text", chunkArgs, driverSessID, schemas)
 		adapted, err := AdaptDriverArgs("type_text", chunkArgs, schemas, false)
 		if err != nil {
 			return errorResult("COMPUTER_DRIVER_INCOMPATIBLE", map[string]any{"tool": "type_text", "message": err.Error()})
@@ -600,9 +687,9 @@ func (f *Facade) handleCallError(
 		}
 	}
 
-	// launch_app name-resolution recovery (try list_apps exact bundle match once, then running process)
-	if name == "launch_app" && ctx.Err() == nil && !outcomeUnknown && isAppNameResolutionFailure(args, callErr) {
-		if recovered, ok := f.recoverLaunchApp(ctx, cctx, sessionGoal, args, callErr); ok {
+	// launch_app name-resolution recovery (list_apps smart resolution -> running process -> candidates)
+	if name == "launch_app" && ctx.Err() == nil && !outcomeUnknown && isAppNameResolutionFailure(args, nil, callErr) {
+		if recovered, ok := f.recoverLaunchApp(ctx, cctx, sessionGoal, args, nil, callErr); ok {
 			return recovered
 		}
 	}
@@ -618,6 +705,15 @@ func (f *Facade) handleCallError(
 		"tool":      name,
 		"errorCode": errCode,
 		"data":      data,
+	}
+
+	// Window identity failure recovery discovery (matching Cindy's Zt)
+	if ctx.Err() == nil && isWindowIdentityFailure(nil, callErr) {
+		pid, _ := readIntField(args, "pid")
+		wid, _ := readIntField(args, "window_id")
+		payload["recovery"] = f.discoverWindowsForRecovery(ctx, cctx, sessionGoal, pid, wid)
+		data["next_step"] = "list_windows"
+		data["hint"] = "The target window no longer exists or changed its window_id. Pick the target again from recovery.discovery and read get_window_state fresh."
 	}
 
 	// Attach one read-only observation/postcheck on unknown write outcome (never replaying the write!)
@@ -637,44 +733,60 @@ func (f *Facade) handleCallError(
 	return CallResult{Payload: payload, IsError: true}
 }
 
-func (f *Facade) recoverLaunchApp(ctx context.Context, cctx CallContext, sessionGoal string, args map[string]any, origErr error) (CallResult, bool) {
-	wantName := strings.ToLower(strings.TrimSpace(stringField(args, "name")))
+func (f *Facade) recoverLaunchApp(ctx context.Context, cctx CallContext, sessionGoal string, args, origRes map[string]any, origErr error) (CallResult, bool) {
+	wantName := strings.TrimSpace(stringField(args, "name"))
+	if wantName == "" {
+		wantName = strings.TrimSpace(stringField(args, "bundle_id"))
+	}
 	if wantName == "" {
 		return CallResult{}, false
 	}
+	origMsg := extractErrorMessage(origRes, origErr)
 
-	// 1. Try exact installed app bundle_id via list_apps
+	// 1. Discover installed apps via list_apps, enrich (extracting Windows AUMIDs & folding
+	// running exe rows), and try a single unambiguous launch retry using the exact platform identifier.
+	var enrichedApps map[string]any
 	if appsRes, err := f.driver.CallDriverTool(ctx, cctx.SessionID, sessionGoal, "list_apps", map[string]any{}, true); err == nil {
-		if bundleID := exactInstalledAppBundle(wantName, appsRes); bundleID != "" {
-			retryArgs := cloneShallowMap(args)
-			retryArgs["bundle_id"] = bundleID
+		enrichedApps = EnrichAppsResult(appsRes, map[string]any{})
+		if target, ok := ResolveBestInstalledApp(wantName, enrichedApps); ok {
 			if schemas, serr := f.driver.EnsureSchemas(ctx, cctx.SessionID); serr == nil {
-				if adapted, aerr := AdaptDriverArgs("launch_app", retryArgs, schemas, false); aerr == nil {
-					if launchRes, lerr := f.driver.CallDriverTool(ctx, cctx.SessionID, sessionGoal, "launch_app", adapted, false); lerr == nil {
-						oc := evaluateToolOutcome("launch_app", launchRes)
-						return CallResult{
-							IsError: !oc.ok,
-							Payload: map[string]any{
-								"ok":   oc.ok,
-								"tool": "launch_app",
-								"data": launchRes,
-								"recovery": map[string]any{
-									"resolved_bundle_id": bundleID,
-									"original_error":     origErr.Error(),
-								},
-							},
-						}, true
+				retryArgs := buildLaunchRetryArgs(args, target, schemas)
+				if retryArgs != nil {
+					retryArgs = InjectDriverSessionArgs("launch_app", retryArgs, f.driver.DriverSessionID(cctx.SessionID), schemas)
+					if adapted, aerr := AdaptDriverArgs("launch_app", retryArgs, schemas, false); aerr == nil {
+						if launchRes, lerr := f.driver.CallDriverTool(ctx, cctx.SessionID, sessionGoal, "launch_app", adapted, false); lerr == nil {
+							oc := evaluateToolOutcome("launch_app", launchRes)
+							if oc.ok {
+								launchRes = f.settleLaunchedAppWindows(ctx, cctx, sessionGoal, launchRes, firstNonEmpty(target.Name, wantName))
+								return CallResult{
+									IsError: false,
+									Payload: map[string]any{
+										"ok":   true,
+										"tool": "launch_app",
+										"data": launchRes,
+										"recovery": map[string]any{
+											"resolved_name":        target.Name,
+											"resolved_aumid":       target.AUMID,
+											"resolved_launch_path": target.LaunchPath,
+											"resolved_bundle_id":   target.BundleID,
+											"original_error":       origMsg,
+										},
+									},
+								}, true
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// 2. For plain name-only launch requests, locate a unique running process via list_windows
+	// 2. For plain name-only launch requests, locate a unique running process via list_windows.
+	var enrichedWins map[string]any
 	if canLocateRunningApp(args) {
 		if winRes, err := f.driver.CallDriverTool(ctx, cctx.SessionID, sessionGoal, "list_windows", map[string]any{}, true); err == nil {
-			enriched := EnrichWindowsResult(ctx, winRes, map[string]any{})
-			if pid, matched := exactRunningApp(wantName, enriched); pid > 0 {
+			enrichedWins = EnrichWindowsResult(ctx, winRes, map[string]any{})
+			if pid, matched := resolveRunningApp(wantName, enrichedWins); pid > 0 {
 				return CallResult{
 					IsError: false,
 					Payload: map[string]any{
@@ -682,24 +794,244 @@ func (f *Facade) recoverLaunchApp(ctx context.Context, cctx CallContext, session
 						"tool": "launch_app",
 						"data": map[string]any{
 							"pid":      pid,
-							"windows":  matched,
+							"windows":  CompactWindowsList(matched, 16),
 							"located":  true,
 							"launched": false,
 							"source":   "running_windows",
 						},
 						"recovery": map[string]any{
-							"original_error": origErr.Error(),
+							"original_error": origMsg,
 						},
 					},
 				}, true
 			}
 		}
 	}
+
+	// 3. Unresolved or ambiguous: match Cindy's recovery contract by returning concise
+	// candidate apps & running windows instead of an opaque error (target_selected: false).
+	candidates := TopAppCandidates(wantName, enrichedApps, 10)
+	var runningWinList []any
+	if enrichedWins != nil {
+		if wins, ok := enrichedWins["windows"].([]any); ok {
+			runningWinList = CompactWindowsList(wins, 12)
+		}
+	}
+	if len(candidates) > 0 || len(runningWinList) > 0 {
+		errCode := "APP_NOT_INSTALLED"
+		if origRes != nil {
+			if c := stringField(origRes, "code"); c != "" && c != "tool_invocation_failed" {
+				errCode = c
+			}
+		}
+		hint := "Application name could not be uniquely resolved. Pick the intended entry from recovery.candidates (prefer aumid for Windows UWP apps, launch_path/path for Windows desktop apps, or bundle_id on macOS) or reuse an existing pid/window_id from recovery.running_windows."
+		return CallResult{
+			IsError: true,
+			Payload: map[string]any{
+				"ok":        false,
+				"tool":      "launch_app",
+				"errorCode": errCode,
+				"message":   origMsg,
+				"data": map[string]any{
+					"message": origMsg,
+					"hint":    hint,
+				},
+				"recovery": map[string]any{
+					"target_selected": false,
+					"next_step":       "choose_application",
+					"candidates":      candidates,
+					"running_windows": runningWinList,
+				},
+			},
+		}, true
+	}
 	return CallResult{}, false
 }
 
-func (f *Facade) attributeUnavailableWindow(ctx context.Context, cctx CallContext, name string, args, rawRes map[string]any) CallResult {
+func buildLaunchRetryArgs(origArgs map[string]any, target AppLaunchTarget, schemas map[string]DriverToolSchema) map[string]any {
+	sc, ok := schemas["launch_app"]
+	if !ok {
+		return nil
+	}
+	props := sc.Properties
+	retryArgs := cloneShallowMap(origArgs)
+	delete(retryArgs, "name")
+	delete(retryArgs, "bundle_id")
+	delete(retryArgs, "aumid")
+	delete(retryArgs, "launch_path")
+	delete(retryArgs, "path")
+
+	_, hasAUMID := props["aumid"]
+	_, hasLaunchPath := props["launch_path"]
+	_, hasPath := props["path"]
+	_, hasBundle := props["bundle_id"]
+
+	switch {
+	case target.AUMID != "" && hasAUMID:
+		retryArgs["aumid"] = target.AUMID
+	case target.AUMID != "" && hasBundle:
+		retryArgs["bundle_id"] = target.AUMID
+	case target.Path != "" && hasPath:
+		retryArgs["path"] = target.Path
+	case target.LaunchPath != "" && hasLaunchPath:
+		retryArgs["launch_path"] = target.LaunchPath
+	case target.BundleID != "" && hasBundle:
+		retryArgs["bundle_id"] = target.BundleID
+	default:
+		return nil
+	}
+	return retryArgs
+}
+
+func (f *Facade) settleLaunchedAppWindows(ctx context.Context, cctx CallContext, sessionGoal string, launchRes map[string]any, hintName string) map[string]any {
+	if launchRes == nil {
+		return launchRes
+	}
+	pid, hasPID := readIntField(launchRes, "pid")
+	if !hasPID || pid <= 0 {
+		return launchRes
+	}
+	if wins, ok := launchRes["windows"].([]any); ok && len(wins) > 0 {
+		return launchRes
+	}
+	schemas, err := f.driver.EnsureSchemas(ctx, cctx.SessionID)
+	if err != nil {
+		return launchRes
+	}
+	// Bounded short settle poll (total <= 600ms) for cold-launched apps whose HWND
+	// materializes right after launch_app returns (see WINDOWS.md UWP cold-launch race).
+	for _, delay := range []time.Duration{250 * time.Millisecond, 350 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return launchRes
+		case <-time.After(delay):
+		}
+		qArgs := InjectDriverSessionArgs("list_windows", map[string]any{"pid": pid}, f.driver.DriverSessionID(cctx.SessionID), schemas)
+		adapted, aerr := AdaptDriverArgs("list_windows", qArgs, schemas, false)
+		if aerr != nil {
+			break
+		}
+		if winRes, werr := f.driver.CallDriverTool(ctx, cctx.SessionID, sessionGoal, "list_windows", adapted, true); werr == nil {
+			if wins, ok := winRes["windows"].([]any); ok && len(wins) > 0 {
+				cp := cloneShallowMap(launchRes)
+				cp["windows"] = wins
+				return cp
+			}
+		}
+	}
+	// Single-instance handoff fallback (e.g. Chrome/Electron/WeChat launcher stub exits after
+	// forwarding to the existing main process with a different PID).
+	lookupName := strings.TrimSpace(firstNonEmpty(stringField(launchRes, "name"), hintName))
+	if lookupName != "" {
+		if exe := extractCommandExecutable(lookupName); strings.ContainsAny(exe, `/\`) {
+			lookupName = filepath.Base(strings.ReplaceAll(exe, `\`, "/"))
+		}
+		allArgs := InjectDriverSessionArgs("list_windows", map[string]any{}, f.driver.DriverSessionID(cctx.SessionID), schemas)
+		if adapted, aerr := AdaptDriverArgs("list_windows", allArgs, schemas, false); aerr == nil {
+			if winRes, werr := f.driver.CallDriverTool(ctx, cctx.SessionID, sessionGoal, "list_windows", adapted, true); werr == nil {
+				enriched := EnrichWindowsResult(ctx, winRes, map[string]any{})
+				if livePID, matched := resolveRunningApp(lookupName, enriched); livePID > 0 && len(matched) > 0 {
+					cp := cloneShallowMap(launchRes)
+					if livePID != pid {
+						cp["launcher_pid"] = pid
+						cp["pid"] = livePID
+					}
+					cp["windows"] = CompactWindowsList(matched, 16)
+					return cp
+				}
+			}
+		}
+	}
+	return launchRes
+}
+
+func (f *Facade) discoverWindowsForRecovery(ctx context.Context, cctx CallContext, sessionGoal string, pid, wid int) map[string]any {
+	if pid > 0 && wid > 0 {
+		f.tracker.Invalidate(cctx.SessionID, pid, wid)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var discovery map[string]any
+	if schemas, err := f.driver.EnsureSchemas(rctx, cctx.SessionID); err == nil {
+		wArgs := InjectDriverSessionArgs("list_windows", map[string]any{}, f.driver.DriverSessionID(cctx.SessionID), schemas)
+		if adapted, aerr := AdaptDriverArgs("list_windows", wArgs, schemas, false); aerr == nil {
+			if raw, werr := f.driver.CallDriverTool(rctx, cctx.SessionID, sessionGoal, "list_windows", adapted, true); werr == nil {
+				enriched := EnrichWindowsResult(rctx, raw, map[string]any{})
+				if wins, ok := enriched["windows"].([]any); ok {
+					discovery = map[string]any{
+						"tool":    "list_windows",
+						"ok":      true,
+						"windows": CompactWindowsList(wins, 24),
+					}
+				}
+			}
+		}
+	}
+	out := map[string]any{
+		"requested_target": map[string]any{"pid": pid, "window_id": wid},
+		"target_selected":  false,
+		"next_step":        "get_window_state",
+	}
+	if discovery != nil {
+		out["discovery"] = discovery
+	}
+	return out
+}
+
+func (f *Facade) runAutoPostcheck(ctx context.Context, cctx CallContext, sessionGoal string, pid, wid int, prevScope *ObservationScope) map[string]any {
+	f.tracker.Invalidate(cctx.SessionID, pid, wid)
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	schemas, err := f.driver.EnsureSchemas(rctx, cctx.SessionID)
+	if err != nil {
+		return nil
+	}
+	pArgs := map[string]any{
+		"pid":                pid,
+		"window_id":          wid,
+		"include_screenshot": false,
+		"tree_format":        "markdown",
+	}
+	if prevScope != nil {
+		if prevScope.HasQuery {
+			pArgs["query"] = prevScope.Query
+		}
+		if prevScope.MaxElements > 0 {
+			pArgs["max_elements"] = prevScope.MaxElements
+		}
+		if prevScope.MaxDepth > 0 {
+			pArgs["max_depth"] = prevScope.MaxDepth
+		}
+		pArgs["since"] = "latest"
+	}
+	pArgs = InjectDriverSessionArgs("get_window_state", pArgs, f.driver.DriverSessionID(cctx.SessionID), schemas)
+	adapted, aerr := AdaptDriverArgs("get_window_state", pArgs, schemas, false)
+	if aerr != nil {
+		return nil
+	}
+	raw, werr := f.driver.CallDriverTool(rctx, cctx.SessionID, sessionGoal, "get_window_state", adapted, true)
+	if werr != nil {
+		return map[string]any{"tool": "get_window_state", "ok": false, "reusable_snapshot": false, "error": werr.Error()}
+	}
+	ok := evaluateToolOutcome("get_window_state", raw).ok && !isUnavailableWindowObservation(raw, pArgs, false)
+	return map[string]any{
+		"tool":              "get_window_state",
+		"ok":                ok,
+		"reusable_snapshot": false,
+		"next_step":         "get_window_state",
+		"data":              WithoutDuplicateElements("get_window_state", raw),
+	}
+}
+
+func (f *Facade) attributeUnavailableWindow(ctx context.Context, cctx CallContext, sessionGoal, name string, args, rawRes map[string]any) CallResult {
 	ds := f.desktopStateFn(ctx)
+	pid, _ := readIntField(args, "pid")
+	wid, _ := readIntField(args, "window_id")
+	var recovery map[string]any
+	if !ds.ScreenLocked && !isAppControlDenied(rawRes, nil) && ctx.Err() == nil && pid > 0 && wid > 0 {
+		recovery = f.discoverWindowsForRecovery(ctx, cctx, sessionGoal, pid, wid)
+	}
+
 	reason := "window_unavailable"
 	hint := "Window observation failed. Call list_windows to inspect currently open windows before retrying."
 	switch {
@@ -709,21 +1041,73 @@ func (f *Facade) attributeUnavailableWindow(ctx context.Context, cctx CallContex
 	case isAppControlDenied(rawRes, nil):
 		reason = "app_control_not_allowed"
 		hint = appControlDeniedHint
-	case isWindowIdentityFailure(rawRes):
-		reason = "window_gone"
-		hint = "The target window no longer exists or changed its window_id. Call list_windows to locate the current window."
+	default:
+		// Match Cindy's cr(): inspect live discovery to separate window_gone vs window_not_on_screen (minimized).
+		foundWin := findWindowInRecovery(recovery, wid)
+		switch {
+		case recovery != nil && recovery["discovery"] != nil && foundWin == nil:
+			reason = "window_gone"
+			hint = "The requested window no longer exists (closed or recreated with a new window_id). Pick the current target from recovery.discovery and call get_window_state fresh."
+		case foundWin != nil && isWindowNotOnScreen(foundWin):
+			reason = "window_not_on_screen"
+			hint = "The window exists but is minimized or off-screen. Call get_window_state with include_screenshot:false for background UIA inspection, or call bring_to_front to restore it before taking a screenshot."
+		case isWindowIdentityFailure(rawRes, nil):
+			reason = "window_gone"
+			hint = "The target window no longer exists or changed its window_id. Call list_windows to locate the current window."
+		default:
+			if detail := firstNonEmpty(stringField(rawRes, "screenshot_error"), stringField(rawRes, "degraded_reason")); detail != "" {
+				reason = "driver_error"
+				hint = fmt.Sprintf("Window observation failed (%s). Inspect recovery.discovery or pass include_screenshot:false for text-only observation.", detail)
+			}
+		}
+	}
+	payload := map[string]any{
+		"ok":        false,
+		"tool":      name,
+		"errorCode": "CUA_UNAVAILABLE",
+		"reason":    reason,
+		"hint":      hint,
+		"data":      rawRes,
+	}
+	if recovery != nil {
+		payload["recovery"] = recovery
 	}
 	return CallResult{
 		IsError: true,
-		Payload: map[string]any{
-			"ok":        false,
-			"tool":      name,
-			"errorCode": "CUA_UNAVAILABLE",
-			"reason":    reason,
-			"hint":      hint,
-			"data":      rawRes,
-		},
+		Payload: payload,
 	}
+}
+
+func findWindowInRecovery(recovery map[string]any, wid int) map[string]any {
+	if recovery == nil || wid <= 0 {
+		return nil
+	}
+	disc, ok := recovery["discovery"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	wins, ok := disc["windows"].([]any)
+	if !ok {
+		return nil
+	}
+	for _, w := range wins {
+		if m, ok := w.(map[string]any); ok {
+			if id, okID := readIntField(m, "window_id"); okID && id == wid {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+func isWindowNotOnScreen(w map[string]any) bool {
+	if min, ok := readBoolField(w, "minimized"); ok && min {
+		return true
+	}
+	if onScr, ok := readBoolField(w, "is_on_screen"); ok && !onScr {
+		return true
+	}
+	return false
 }
 
 func (f *Facade) checkSecureFieldGuard(ctx context.Context, sessionID, toolName string, args map[string]any) *CallResult {
@@ -795,9 +1179,27 @@ func (f *Facade) validateSnapshotArgs(sessionID, name string, args map[string]an
 	snapID := strings.TrimSpace(stringField(args, "snapshot_id"))
 	elemToken := strings.TrimSpace(stringField(args, "element_token"))
 
-	// If caller supplied element_token without window_id, infer window_id from tracked snapshot
+	// Resolve element_token (supporting both driver `s*:N` and host `ws-*:N` tokens)
+	// and validate conflicts with element_index / snapshot_id (matching Cindy's Dn).
 	if elemToken != "" {
 		if ref, ok := f.tracker.ElementReference(sessionID, elemToken, snapID); ok {
+			if idx, hasIdx := readIntField(args, "element_index"); hasIdx && idx != ref.Index {
+				res := errorResult("STALE_SNAPSHOT", map[string]any{
+					"tool":    name,
+					"message": "Conflicting element_token and element_index. Call get_window_state again.",
+				})
+				return &res
+			}
+			if snapID != "" && !f.tracker.SameSnapshot(sessionID, snapID, ref.SnapshotID) {
+				res := errorResult("STALE_SNAPSHOT", map[string]any{
+					"tool":    name,
+					"message": "element_token does not match snapshot_id. Call get_window_state again.",
+				})
+				return &res
+			}
+			if ref.DriverToken != "" && ref.DriverToken != elemToken {
+				args["element_token"] = ref.DriverToken
+			}
 			if _, hasWID := readIntField(args, "window_id"); !hasWID {
 				args["window_id"] = ref.WindowID
 			}
@@ -805,6 +1207,13 @@ func (f *Facade) validateSnapshotArgs(sessionID, name string, args map[string]an
 				snapID = ref.SnapshotID
 				args["snapshot_id"] = snapID
 			}
+		} else if prefix, _, hasPrefix := splitElementToken(elemToken); hasPrefix && strings.HasPrefix(prefix, "ws-") {
+			res := errorResult("STALE_SNAPSHOT", map[string]any{
+				"tool":    name,
+				"reason":  "unknown_snapshot",
+				"message": fmt.Sprintf("Unknown or expired element_token %q. Call get_window_state to observe fresh elements before acting.", elemToken),
+			})
+			return &res
 		}
 	}
 
@@ -914,7 +1323,16 @@ func (f *Facade) nextManagedScreenshotPath(dir, prefix string) (string, error) {
 }
 
 func resolveAllowedPath(raw, worktree, managedDir string) (string, bool) {
-	p := raw
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", false
+	}
+	// On Windows, a leading `/` or `\` without a drive letter (e.g. `/etc/passwd.png` or
+	// `\Windows\...` or UNC `\\host\share`) is NOT workspace-relative; reject it unless
+	// resolved inside an allowed root.
+	if runtime.GOOS == "windows" && (strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`)) && filepath.VolumeName(p) == "" {
+		return "", false
+	}
 	if !filepath.IsAbs(p) {
 		if worktree == "" {
 			return "", false
@@ -975,6 +1393,62 @@ func sanitizePathSegment(s string) string {
 
 // --- Schema Adaptation & Result Post-Processing ---
 
+// stripHostOnlyDriverArgs removes Vortex host-side filter parameters (matching Cindy's Pl)
+// before forwarding arguments to cua-driver, which enforces additionalProperties:false.
+func stripHostOnlyDriverArgs(toolName string, args map[string]any) map[string]any {
+	out := cloneShallowMap(args)
+	switch toolName {
+	case "list_windows":
+		for k := range hostOnlyListWinFields {
+			delete(out, k)
+		}
+	case "list_apps":
+		for k := range hostOnlyListAppFields {
+			delete(out, k)
+		}
+	}
+	return out
+}
+
+// prepareLaunchAppDriverArgs normalizes Windows-specific launch_app arguments so callers
+// that round-trip fields from list_apps (such as a UWP `shell:appsFolder\...` launch_path
+// or an `.exe` path passed in `bundle_id`) always hit cua-driver's highest-precision route.
+func prepareLaunchAppDriverArgs(args map[string]any, schemas map[string]DriverToolSchema) map[string]any {
+	out := cloneShallowMap(args)
+	sc, ok := schemas["launch_app"]
+	if !ok || sc.Properties == nil {
+		return out
+	}
+	_, hasAUMID := sc.Properties["aumid"]
+	_, hasPath := sc.Properties["path"]
+
+	if lp := strings.TrimSpace(stringField(out, "launch_path")); lp != "" {
+		low := strings.ToLower(lp)
+		if strings.HasPrefix(low, uwpShellPrefix) && strings.TrimSpace(stringField(out, "aumid")) == "" && hasAUMID {
+			if extracted := strings.TrimSpace(lp[len(uwpShellPrefix):]); strings.Contains(extracted, "!") {
+				out["aumid"] = extracted
+				delete(out, "launch_path")
+			}
+		}
+	}
+	if bid := strings.TrimSpace(stringField(out, "bundle_id")); bid != "" {
+		low := strings.ToLower(bid)
+		if strings.HasPrefix(low, uwpShellPrefix) {
+			extracted := strings.TrimSpace(bid[len(uwpShellPrefix):])
+			if hasAUMID && strings.Contains(extracted, "!") {
+				out["aumid"] = extracted
+				delete(out, "bundle_id")
+			} else {
+				out["bundle_id"] = extracted
+			}
+		} else if isWindowsExePath(bid) && strings.TrimSpace(stringField(out, "path")) == "" && strings.TrimSpace(stringField(out, "launch_path")) == "" && hasPath {
+			out["path"] = bid
+			delete(out, "bundle_id")
+		}
+	}
+	return out
+}
+
 // AdaptDriverArgs translates Vortex's canonical tool args into the exact shape
 // advertised by the locally installed cua-driver version.
 func AdaptDriverArgs(toolName string, args map[string]any, schemas map[string]DriverToolSchema, desktopCaptureValidated bool) (map[string]any, error) {
@@ -1024,18 +1498,24 @@ func AdaptDriverArgs(toolName string, args map[string]any, schemas map[string]Dr
 				out["capture_mode"] = "vision"
 			}
 		}
-		if _, hasME := props["max_elements"]; hasME && out["max_elements"] == nil {
-			out["max_elements"] = 200
+		skipTree := false
+		if incTree, hasIncTree := readBoolField(out, "include_accessibility_tree"); hasIncTree && !incTree {
+			skipTree = true
 		}
-		if _, hasMD := props["max_depth"]; hasMD && out["max_depth"] == nil {
-			out["max_depth"] = 15
-		}
-		if _, hasTF := props["tree_format"]; hasTF {
-			if out["tree_format"] == nil {
-				out["tree_format"] = "both"
+		if !skipTree {
+			if _, hasME := props["max_elements"]; hasME && out["max_elements"] == nil {
+				out["max_elements"] = 250
 			}
-		} else {
-			delete(out, "tree_format")
+			if _, hasMD := props["max_depth"]; hasMD && out["max_depth"] == nil {
+				out["max_depth"] = 25
+			}
+			if _, hasTF := props["tree_format"]; hasTF {
+				if out["tree_format"] == nil {
+					out["tree_format"] = "both"
+				}
+			} else {
+				delete(out, "tree_format")
+			}
 		}
 		if _, hasSince := props["since"]; !hasSince {
 			delete(out, "since")
@@ -1071,7 +1551,7 @@ func AdaptDriverArgs(toolName string, args map[string]any, schemas map[string]Dr
 		}
 		if strict {
 			if _, allowed := props[k]; !allowed {
-				if k == "delivery_mode" {
+				if compatOptionalFields[k] {
 					delete(out, k)
 					continue
 				}
@@ -1168,9 +1648,26 @@ func validateToolArgs(name string, args map[string]any) string {
 				return fmt.Sprintf("%s requires pid for window input (or explicit desktop target).", name)
 			}
 		}
-	case "double_click", "right_click", "type_text", "press_key", "hotkey":
+	case "double_click", "right_click", "type_text", "press_key", "hotkey", "bring_to_front":
 		if _, ok := readIntField(args, "pid"); !ok {
 			return fmt.Sprintf("%s requires pid.", name)
+		}
+	case "invoke_menu":
+		if _, ok := readIntField(args, "pid"); !ok {
+			return "invoke_menu requires pid."
+		}
+		if _, ok := readIntField(args, "window_id"); !ok {
+			return "invoke_menu requires window_id."
+		}
+		if len(stringSliceArg(args["path"])) == 0 {
+			return "invoke_menu requires a non-empty path array of menu labels."
+		}
+	case "set_window_frame":
+		if _, ok := readIntField(args, "pid"); !ok {
+			return "set_window_frame requires pid."
+		}
+		if _, ok := readIntField(args, "window_id"); !ok {
+			return "set_window_frame requires window_id."
 		}
 	case "get_window_state", "verify_state":
 		if _, ok := readIntField(args, "pid"); !ok {
@@ -1203,14 +1700,14 @@ func evaluateToolOutcome(toolName string, res map[string]any) toolOutcome {
 	if okVal, hasOK := readBoolField(res, "ok"); hasOK && !okVal {
 		return toolOutcome{
 			ok:        false,
-			errorCode: firstNonEmpty(stringField(res, "code"), "COMPUTER_DRIVER_ERROR"),
+			errorCode: firstNonEmpty(extractRefusalCode(res), firstNonEmpty(stringField(res, "code"), "COMPUTER_DRIVER_ERROR")),
 			outcome:   map[string]any{"status": "failed", "next_step": "fresh_state"},
 		}
 	}
-	if isErr, _ := readBoolField(res, "isError"); isErr || stringField(res, "effect") == "refused" {
+	if isErr, _ := readBoolField(res, "isError"); isErr || stringField(res, "effect") == "refused" || stringField(res, "status") == "refused" {
 		return toolOutcome{
 			ok:        false,
-			errorCode: firstNonEmpty(stringField(res, "code"), "COMPUTER_DRIVER_ERROR"),
+			errorCode: firstNonEmpty(extractRefusalCode(res), firstNonEmpty(stringField(res, "code"), "COMPUTER_DRIVER_ERROR")),
 			outcome:   map[string]any{"status": "failed", "next_step": "fresh_state"},
 		}
 	}
@@ -1238,6 +1735,16 @@ func evaluateToolOutcome(toolName string, res map[string]any) toolOutcome {
 		return toolOutcome{ok: true, outcome: map[string]any{"status": st, "next_step": "verify_state"}}
 	}
 	return toolOutcome{ok: true}
+}
+
+func extractRefusalCode(res map[string]any) string {
+	if res == nil {
+		return ""
+	}
+	if ref, ok := res["refusal"].(map[string]any); ok {
+		return strings.TrimSpace(stringField(ref, "code"))
+	}
+	return ""
 }
 
 func isSelectionOnlyClick(toolName string, res map[string]any) bool {
@@ -1318,7 +1825,7 @@ func isUnavailableDesktopObservation(res map[string]any) bool {
 	return res["screenshot_error"] != nil
 }
 
-func isUnavailableWindowObservation(res, args map[string]any) bool {
+func isUnavailableWindowObservation(res, args map[string]any, explicitScreenshot bool) bool {
 	if res == nil {
 		return true
 	}
@@ -1334,32 +1841,37 @@ func isUnavailableWindowObservation(res, args map[string]any) bool {
 	}
 	elems, _ := res["elements"].([]any)
 	hasMD := strings.TrimSpace(stringField(res, "tree_markdown")) != ""
+	hasTree := len(elems) > 0 || hasMD
 	degraded, _ := readBoolField(res, "degraded")
-	axEmpty := degraded && len(elems) == 0 && !hasMD
+	axEmpty := (degraded || !hasTree) && !hasTree
 
-	mode := strings.ToLower(stringField(args, "capture_mode"))
-	if inc, ok := readBoolField(args, "include_screenshot"); ok {
-		if inc {
-			mode = "vision"
-		} else {
-			mode = "ax"
-		}
-	} else if strings.TrimSpace(stringField(args, "screenshot_out_file")) != "" {
-		mode = "vision"
+	// Only fail on screenshot_error when the caller explicitly requested visual capture
+	// (or capture_mode=vision/som), OR when no usable accessibility tree was returned.
+	// Minimized Windows windows return a valid UIA tree alongside screenshot_error;
+	// preserving that tree avoids throwing away background inspection unnecessarily.
+	if explicitScreenshot {
+		return shotBad
 	}
+	mode := strings.ToLower(stringField(args, "capture_mode"))
 	if mode == "vision" || mode == "som" {
 		return shotBad
 	}
-	return (mode == "ax" || shotBad) && axEmpty
+	if shotBad && !hasTree {
+		return true
+	}
+	return degraded && axEmpty
 }
 
-func isWindowIdentityFailure(res map[string]any) bool {
+func isWindowIdentityFailure(res map[string]any, err error) bool {
+	if err != nil && windowNotFoundMsgRe.MatchString(err.Error()) {
+		return true
+	}
 	if res == nil {
 		return false
 	}
-	for _, key := range []string{"code", "degraded_reason"} {
+	for _, key := range []string{"code", "degraded_reason", "message", "error"} {
 		v := stringField(res, key)
-		if v == "window_id_not_found" || v == "ax_window_unresolved" || strings.HasPrefix(v, "ax_window_unresolved:") {
+		if v == "window_id_not_found" || v == "ax_window_unresolved" || strings.HasPrefix(v, "ax_window_unresolved:") || windowNotFoundMsgRe.MatchString(v) {
 			return true
 		}
 	}
@@ -1381,11 +1893,57 @@ func isAppControlDenied(res map[string]any, err error) bool {
 	return false
 }
 
-func isAppNameResolutionFailure(args map[string]any, err error) bool {
-	if err == nil || strings.TrimSpace(stringField(args, "name")) == "" || stringField(args, "bundle_id") != "" {
+func isDriverTimeoutError(err error) bool {
+	if err == nil {
 		return false
 	}
-	return appNotInstalledRe.MatchString(err.Error()) || strings.Contains(err.Error(), "APP_NOT_INSTALLED")
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "timed out") || strings.Contains(low, "deadline exceeded")
+}
+
+func extractErrorMessage(res map[string]any, err error) string {
+	if err != nil && strings.TrimSpace(err.Error()) != "" {
+		return strings.TrimSpace(err.Error())
+	}
+	if res == nil {
+		return ""
+	}
+	if ref, ok := res["refusal"].(map[string]any); ok {
+		if m := strings.TrimSpace(stringField(ref, "message")); m != "" {
+			return m
+		}
+	}
+	for _, k := range []string{"message", "error", "text"} {
+		if m := strings.TrimSpace(stringField(res, k)); m != "" {
+			return m
+		}
+	}
+	return strings.TrimSpace(stringField(res, "code"))
+}
+
+func isAppNameResolutionFailure(args, res map[string]any, err error) bool {
+	hasName := strings.TrimSpace(stringField(args, "name")) != ""
+	bid := strings.TrimSpace(stringField(args, "bundle_id"))
+	// Also recover when a Windows caller copied a UWP PackageFamilyName from list_apps
+	// into bundle_id without `!App` (cua-driver falls back to name lookup and fails 0x80070002).
+	hasNonAUMIDBundle := bid != "" && !strings.Contains(bid, "!")
+	if !hasName && !hasNonAUMIDBundle {
+		return false
+	}
+	if strings.TrimSpace(stringField(args, "aumid")) != "" ||
+		strings.TrimSpace(stringField(args, "launch_path")) != "" ||
+		strings.TrimSpace(stringField(args, "path")) != "" {
+		return false
+	}
+	msg := extractErrorMessage(res, err)
+	code := ""
+	if res != nil {
+		code = strings.TrimSpace(stringField(res, "code"))
+	}
+	if code == "APP_NOT_INSTALLED" || strings.Contains(msg, "APP_NOT_INSTALLED") {
+		return true
+	}
+	return appNotInstalledRe.MatchString(msg)
 }
 
 func canLocateRunningApp(args map[string]any) bool {
@@ -1404,64 +1962,106 @@ func canLocateRunningApp(args map[string]any) bool {
 	return true
 }
 
-func exactInstalledAppBundle(wantLower string, appsRes map[string]any) string {
-	apps, ok := appsRes["apps"].([]any)
-	if !ok {
-		return ""
-	}
-	var matches []string
-	for _, item := range apps {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(stringField(m, "name"))) == wantLower {
-			if bid := strings.TrimSpace(stringField(m, "bundle_id")); bid != "" {
-				matches = append(matches, bid)
-			}
-		}
-	}
-	if len(matches) == 1 {
-		return matches[0]
-	}
-	return ""
-}
-
-func exactRunningApp(wantLower string, winRes map[string]any) (int, []any) {
+func resolveRunningApp(wantName string, winRes map[string]any) (int, []any) {
 	wins, ok := winRes["windows"].([]any)
 	if !ok {
 		return 0, nil
 	}
-	pids := map[int]bool{}
-	var matched []any
-	for _, item := range wins {
+	wantLower := strings.ToLower(strings.TrimSpace(wantName))
+	wantStem := stripExeSuffix(wantLower)
+	if wantLower == "" {
+		return 0, nil
+	}
+
+	collectBy := func(match func(m map[string]any) bool) (int, []any) {
+		pids := map[int]bool{}
+		var matched []any
+		for _, item := range wins {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			pid, okPID := readIntField(m, "pid")
+			if !okPID || pid <= 0 {
+				continue
+			}
+			if match(m) {
+				pids[pid] = true
+				matched = append(matched, m)
+			}
+		}
+		if len(pids) != 1 {
+			return 0, nil
+		}
+		for pid := range pids {
+			return pid, matched
+		}
+		return 0, nil
+	}
+
+	// Tier 1: Exact process/app name match (with or without `.exe`)
+	if pid, matched := collectBy(func(m map[string]any) bool {
+		names := []string{stringField(m, "app_name")}
+		if proc, ok := m["process"].(map[string]any); ok {
+			names = append(names, stringField(proc, "name"))
+			if exe := stringField(proc, "executable"); exe != "" {
+				names = append(names, filepath.Base(strings.ReplaceAll(exe, `\`, "/")))
+			}
+		}
+		for _, n := range names {
+			ln := strings.ToLower(strings.TrimSpace(n))
+			if ln != "" && (ln == wantLower || stripExeSuffix(ln) == wantStem) {
+				return true
+			}
+		}
+		return false
+	}); pid > 0 {
+		return pid, matched
+	}
+
+	// Tier 2: Alias or clean window title / process match when it uniquely identifies one PID
+	aliases := commonAppAliases[wantLower]
+	if pid, matched := collectBy(func(m map[string]any) bool {
+		title := strings.ToLower(strings.TrimSpace(stringField(m, "title")))
+		appName := stripExeSuffix(strings.ToLower(strings.TrimSpace(stringField(m, "app_name"))))
+		if title == wantLower || (len(wantLower) >= 2 && strings.Contains(title, wantLower)) {
+			return true
+		}
+		for _, al := range aliases {
+			if appName == al || strings.Contains(title, al) {
+				return true
+			}
+		}
+		return false
+	}); pid > 0 {
+		return pid, matched
+	}
+	return 0, nil
+}
+
+func readDriverSnapshotID(res map[string]any) string {
+	if res == nil {
+		return ""
+	}
+	if dsid := strings.TrimSpace(stringField(res, "snapshot_id")); dsid != "" {
+		return dsid
+	}
+	elems, ok := res["elements"].([]any)
+	if !ok {
+		return ""
+	}
+	for _, item := range elems {
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		pid, okPID := readIntField(m, "pid")
-		if !okPID || pid <= 0 {
-			continue
-		}
-		pname := ""
-		if proc, ok := m["process"].(map[string]any); ok {
-			pname = stringField(proc, "name")
-		}
-		if pname == "" {
-			pname = stringField(m, "app_name")
-		}
-		if strings.ToLower(strings.TrimSpace(pname)) == wantLower {
-			pids[pid] = true
-			matched = append(matched, m)
+		if tok := strings.TrimSpace(stringField(m, "element_token")); tok != "" {
+			if prefix, _, ok := splitElementToken(tok); ok {
+				return prefix
+			}
 		}
 	}
-	if len(pids) != 1 {
-		return 0, nil
-	}
-	for pid := range pids {
-		return pid, matched
-	}
-	return 0, nil
+	return ""
 }
 
 func isDesktopTarget(args map[string]any) bool {
@@ -1644,34 +2244,69 @@ func buildComputerToolCatalog() []ToolDefinition {
 		{"status", "Check whether the local computer-use driver is installed, running, and callable.", true, map[string]any{}, nil},
 		{"check_permissions", "Check OS-level permissions required by cua-driver without opening system permission prompts.", true, map[string]any{"prompt": boolProp("Must be false; prompts are managed by Vortex Settings.")}, nil},
 		{"get_accessibility_tree", "Return a lightweight desktop snapshot of running apps and visible windows for fast discovery.", true, map[string]any{}, nil},
-		{"launch_app", "Launch or locate an application without stealing focus. Prefer bundle_id when known.", false, map[string]any{
-			"name":                             strProp("Application display name"),
-			"bundle_id":                        strProp("macOS bundle identifier"),
+		{"launch_app", "Launch or locate an application without stealing focus. On Windows prefer aumid (UWP/packaged apps from list_apps) or launch_path/path (desktop apps); on macOS prefer bundle_id. Plain name automatically resolves against installed and running apps.", false, map[string]any{
+			"name":                             strProp("Application display name (portable fallback; resolved against list_apps & list_windows)"),
+			"aumid":                            strProp("Windows packaged/UWP App User Model ID, e.g. Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+			"launch_path":                      strProp("Windows launch_path returned by list_apps (preserves exact executable and shortcut arguments)"),
+			"path":                             strProp("Windows full path to executable (.exe)"),
+			"bundle_id":                        strProp("macOS bundle identifier (or Windows AUMID containing '!')"),
+			"start_minimized":                  boolProp("Windows: launch minimized to taskbar for fully hidden background automation"),
 			"urls":                             strArrProp("URLs to open"),
-			"electron_debugging_port":          intProp("Optional Electron remote debugging port"),
+			"electron_debugging_port":          intProp("Optional Electron remote debugging port (macOS)"),
 			"webkit_inspector_port":            intProp("Optional WebKit inspector port"),
 			"creates_new_application_instance": boolProp("Launch a fresh instance"),
 			"additional_arguments":             strArrProp("Additional CLI arguments"),
 		}, nil},
-		{"list_apps", "List installed and running desktop applications. Takes no filters.", true, map[string]any{}, nil},
-		{"list_windows", "List top-level windows with process provenance and identity hints.", true, map[string]any{
+		{"list_apps", "List installed and running desktop applications. Supports host-side query and running_only filtering, extracts Windows aumid, folds running duplicates, and hides uninstallers/system extensions by default.", true, map[string]any{
+			"query":          strProp("Optional case-insensitive filter (matches display name, executable, AUMID/bundle_id, and common EN/ZH app aliases)"),
+			"running_only":   boolProp("When true, return only currently running apps"),
+			"include_system": boolProp("When true, include uninstallers and OS codec/system extension packages"),
+		}, nil},
+		{"list_windows", "List top-level windows with process provenance, workspace-root inference, and identity hints.", true, map[string]any{
 			"on_screen_only": boolProp("Only visible on-screen windows"),
 			"pid":            intProp("Filter by process ID"),
-			"query":          strProp("Substring match on title, app, bundle, or command"),
+			"query":          strProp("Substring / multi-token match on title, app, bundle, executable, or command"),
 			"workspace_root": strProp("Filter windows associated with a workspace path"),
-			"process_name":   strProp("Filter by process or app name"),
+			"process_name":   strProp("Filter by process or app name (matches with or without .exe)"),
 		}, nil},
-		{"get_window_state", "Inspect one exact window before acting. Returns tree_markdown, snapshot_id, and optional screenshot.", true, map[string]any{
-			"pid":                 intProp("Target process ID"),
-			"window_id":           intProp("Target window ID"),
-			"capture_mode":        enumProp("Capture mode", "som", "vision", "ax"),
-			"include_screenshot":  boolProp("Set false for text-only AX tree, true for screenshot"),
-			"query":               strProp("Filter AX elements by text/role"),
-			"max_elements":        intProp("Maximum AX nodes to walk (default 200)"),
-			"max_depth":           intProp("Maximum AX tree depth (default 15)"),
-			"screenshot_out_file": strProp("Optional path inside workspace; omit for host-managed path"),
-			"session":             strProp("Managed automatically"),
+		{"get_window_state", "Inspect one exact window before acting. Returns tree_markdown, snapshot_id, and optional screenshot. Use since:'latest' on re-reads for compact diffs.", true, map[string]any{
+			"pid":                        intProp("Target process ID"),
+			"window_id":                  intProp("Target window ID"),
+			"capture_mode":               enumProp("Deprecated capture mode alias", "som", "vision", "ax"),
+			"include_screenshot":         boolProp("Set false for text-only AX/UIA tree, true for screenshot"),
+			"include_accessibility_tree": boolProp("Default true; set false for screenshot-only read without invalidating tokens"),
+			"query":                      strProp("Filter AX/UIA elements by text/role"),
+			"max_elements":               intProp("Maximum AX/UIA nodes to walk (default 250)"),
+			"max_depth":                  intProp("Maximum AX/UIA tree depth (default 25)"),
+			"timeout_ms":                 intProp("Accessibility walk wall-clock budget in ms (100..120000)"),
+			"since":                      strProp("Earlier snapshot_id or 'latest' for incremental tree diff"),
+			"tree_format":                enumProp("Tree representation", "markdown", "elements", "both"),
+			"full_output":                boolProp("Return full unbounded tree up to platform limit"),
+			"max_image_dimension":        intProp("Optional screenshot long-edge cap in pixels (0 for native)"),
+			"screenshot_out_file":        strProp("Optional path inside workspace; omit for host-managed path"),
+			"session":                    strProp("Managed automatically"),
 		}, []string{"pid", "window_id"}},
+		{"bring_to_front", "Restore and activate a target window to the OS foreground (e.g. a minimized window that needs screenshots or foreground input).", false, map[string]any{
+			"pid":       intProp("Target process ID"),
+			"window_id": intProp("Optional target window ID"),
+			"session":   strProp("Managed automatically"),
+		}, []string{"pid"}},
+		{"invoke_menu", "Resolve and invoke an exact native application menu path (e.g. ['File','Save']) through accessibility APIs.", false, map[string]any{
+			"pid":           intProp("Target process ID"),
+			"window_id":     intProp("Target window ID"),
+			"path":          strArrProp("Ordered menu labels from top-level menu to leaf item"),
+			"delivery_mode": enumProp("Delivery mode", "background", "foreground"),
+			"session":       strProp("Managed automatically"),
+		}, []string{"pid", "window_id", "path"}},
+		{"set_window_frame", "Move and resize an exact top-level window in desktop coordinates.", false, map[string]any{
+			"pid":       intProp("Target process ID"),
+			"window_id": intProp("Target window ID"),
+			"x":         numProp("Left edge"),
+			"y":         numProp("Top edge"),
+			"width":     numProp("Width"),
+			"height":    numProp("Height"),
+			"session":   strProp("Managed automatically"),
+		}, []string{"pid", "window_id", "x", "y", "width", "height"}},
 		{"get_desktop_state", "Capture the primary display for explicitly authorized desktop/menu-bar control.", true, map[string]any{
 			"max_image_dimension": intProp("Maximum image edge pixels"),
 			"screenshot_out_file": strProp("Optional path inside workspace; omit for host-managed path"),
@@ -1695,8 +2330,9 @@ func buildComputerToolCatalog() []ToolDefinition {
 			"snapshot_id":     strProp("Snapshot ID from latest get_window_state"),
 			"x":               numProp("Window-local or desktop screenshot X pixel"),
 			"y":               numProp("Window-local or desktop screenshot Y pixel"),
+			"button":          enumProp("Mouse button", "left", "right", "middle"),
 			"delivery_mode":   enumProp("Delivery mode", "background", "foreground"),
-			"action":          strProp("Optional AX action name"),
+			"action":          strProp("Optional AX/UIA action name (e.g. expand)"),
 			"count":           intProp("Click count"),
 			"modifier":        strArrProp("Modifier keys"),
 			"from_zoom":       boolProp("Coordinates come from zoom output"),
@@ -1743,7 +2379,7 @@ func buildComputerToolCatalog() []ToolDefinition {
 			"from_zoom":     boolProp("Coordinates come from zoom output"),
 			"session":       strProp("Managed automatically"),
 		}, []string{"from_x", "from_y", "to_x", "to_y"}},
-		{"type_text", "Type text into the focused element by keystrokes (auto-chunked at 400 chars). Prefer set_value for Electron/browser/web fields.", false, map[string]any{
+		{"type_text", "Type text into the focused element by keystrokes (auto-chunked at 400 chars). Prefer set_value for Electron/browser/web fields, or pass x/y to focus and type.", false, map[string]any{
 			"pid":           intProp("Target process ID"),
 			"window_id":     intProp("Target window ID"),
 			"text":          strProp("Text to type"),
@@ -1751,6 +2387,8 @@ func buildComputerToolCatalog() []ToolDefinition {
 			"element_index": intProp("Optional target element index"),
 			"element_token": strProp("Optional target element token"),
 			"snapshot_id":   strProp("Snapshot ID"),
+			"x":             numProp("Optional window-local screenshot X to click-focus before typing"),
+			"y":             numProp("Optional window-local screenshot Y to click-focus before typing"),
 			"delay_ms":      intProp("Delay between keystrokes ms"),
 			"session":       strProp("Managed automatically"),
 		}, []string{"pid", "text"}},
@@ -1771,13 +2409,18 @@ func buildComputerToolCatalog() []ToolDefinition {
 			"element_index": intProp("Optional element index"),
 			"element_token": strProp("Optional element token"),
 			"snapshot_id":   strProp("Snapshot ID"),
+			"x":             numProp("Optional window-local screenshot X to click-focus before pressing key"),
+			"y":             numProp("Optional window-local screenshot Y to click-focus before pressing key"),
 			"delivery_mode": enumProp("Delivery mode", "background", "foreground"),
 			"session":       strProp("Managed automatically"),
 		}, []string{"pid", "key"}},
-		{"hotkey", `Press a keyboard shortcut in the target app, e.g. ["cmd","c"]. Session-level chords (lock/logout/sleep) are blocked with HOTKEY_BLOCKED.`, false, map[string]any{
+		{"hotkey", `Press a keyboard shortcut in the target app, e.g. ["ctrl","c"] on Windows or ["cmd","c"] on macOS. Session-level chords (lock/logout/sleep) are blocked with HOTKEY_BLOCKED.`, false, map[string]any{
 			"pid":           intProp("Target process ID"),
 			"window_id":     intProp("Target window ID"),
 			"keys":          strArrProp("Key chord tokens (2+ items)"),
+			"element_token": strProp("Optional element token"),
+			"x":             numProp("Optional window-local screenshot X to click-focus before sending hotkey"),
+			"y":             numProp("Optional window-local screenshot Y to click-focus before sending hotkey"),
 			"delivery_mode": enumProp("Delivery mode", "background", "foreground"),
 			"session":       strProp("Managed automatically"),
 		}, []string{"pid", "keys"}},
@@ -1813,6 +2456,7 @@ func buildComputerToolCatalog() []ToolDefinition {
 		}, []string{"x", "y"}},
 		{"get_agent_cursor_state", "Return the current agent cursor overlay state for this session.", true, map[string]any{
 			"cursor_id": strProp("Managed automatically"),
+			"session":   strProp("Managed automatically"),
 		}, nil},
 		{"start_recording", "Start trajectory recording to an explicit output directory inside the workspace.", false, map[string]any{
 			"output_dir":   strProp("Output directory path"),
