@@ -2,11 +2,12 @@ package codex
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"

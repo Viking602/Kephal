@@ -2,12 +2,13 @@ package agy
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 )

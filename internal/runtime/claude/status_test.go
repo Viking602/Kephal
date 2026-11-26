@@ -1,9 +1,10 @@
 package claude
 
 import (
-	"encoding/json"
 	"math"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestParseClaudeAuthAndRateLimitEvent(t *testing.T) {

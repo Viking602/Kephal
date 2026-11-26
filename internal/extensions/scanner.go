@@ -1,7 +1,6 @@
 package extensions
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"

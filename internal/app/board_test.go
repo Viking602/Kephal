@@ -2,8 +2,9 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
@@ -117,10 +118,10 @@ func TestBoardCRUDAndAgentGeneration(t *testing.T) {
 
 	// 5. GitHub remote slug parser check.
 	for remote, want := range map[string]string{
-		"git@github.com:bintis/Akivili.git":       "bintis/Akivili",
-		"https://github.com/egoist/mygo.git\n":    "egoist/mygo",
-		"ssh://git@github.com/qybaihe/mu":         "qybaihe/mu",
-		"owner/repo":                              "owner/repo",
+		"git@github.com:bintis/Akivili.git":    "bintis/Akivili",
+		"https://github.com/egoist/mygo.git\n": "egoist/mygo",
+		"ssh://git@github.com/qybaihe/mu":      "qybaihe/mu",
+		"owner/repo":                           "owner/repo",
 	} {
 		if got := parseGitHubSlugFromRemote(remote); got != want {
 			t.Fatalf("parseGitHubSlugFromRemote(%q) = %q, want %q", remote, got, want)

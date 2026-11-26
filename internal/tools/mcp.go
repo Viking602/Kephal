@@ -2,13 +2,14 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"vortex/internal/app"
 	"vortex/internal/ipc"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const vortexMCPInstructions = `Vortex workspace & interactive user-prompt tools:

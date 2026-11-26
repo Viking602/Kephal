@@ -3,15 +3,16 @@ package codex
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -527,11 +528,11 @@ type recordingSink struct {
 	updates []agent.Update
 }
 
-func (s *recordingSink) Bound(string, string) error                  { return nil }
-func (s *recordingSink) Started(string) error                        { return nil }
-func (s *recordingSink) Approval(agent.ApprovalRequest) error        { return nil }
-func (s *recordingSink) ApprovalResolved(string, string) error       { return nil }
-func (s *recordingSink) Update(u agent.Update) error                 { s.updates = append(s.updates, u); return nil }
+func (s *recordingSink) Bound(string, string) error            { return nil }
+func (s *recordingSink) Started(string) error                  { return nil }
+func (s *recordingSink) Approval(agent.ApprovalRequest) error  { return nil }
+func (s *recordingSink) ApprovalResolved(string, string) error { return nil }
+func (s *recordingSink) Update(u agent.Update) error           { s.updates = append(s.updates, u); return nil }
 
 func TestSubAgentActivityLifecycleAndWindowsUTF8Instructions(t *testing.T) {
 	_, params, err := BuildArgs(domain.Thread{Worktree: "/repo"}, domain.RuntimeConfig{}, nil)
@@ -885,11 +886,11 @@ type captureSink struct {
 	updates []agent.Update
 }
 
-func (s *captureSink) Bound(string, string) error              { return nil }
-func (s *captureSink) Started(string) error                    { return nil }
-func (s *captureSink) Update(u agent.Update) error             { s.updates = append(s.updates, u); return nil }
-func (s *captureSink) Approval(agent.ApprovalRequest) error    { return nil }
-func (s *captureSink) ApprovalResolved(string, string) error   { return nil }
+func (s *captureSink) Bound(string, string) error            { return nil }
+func (s *captureSink) Started(string) error                  { return nil }
+func (s *captureSink) Update(u agent.Update) error           { s.updates = append(s.updates, u); return nil }
+func (s *captureSink) Approval(agent.ApprovalRequest) error  { return nil }
+func (s *captureSink) ApprovalResolved(string, string) error { return nil }
 
 func TestCodexReasoningSummaryEnabledAndContentDecoded(t *testing.T) {
 	args, _, err := BuildArgs(domain.Thread{Worktree: "/repo"}, domain.RuntimeConfig{}, nil)

@@ -3,12 +3,13 @@ package streamjson
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"

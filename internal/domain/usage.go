@@ -1,11 +1,12 @@
 package domain
 
 import (
-	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // UsageMetrics stores token usage and generation speed telemetry for a turn.

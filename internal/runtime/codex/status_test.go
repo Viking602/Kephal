@@ -1,8 +1,9 @@
 package codex
 
 import (
-	"encoding/json"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestParseCodexAccountAndRateLimits(t *testing.T) {

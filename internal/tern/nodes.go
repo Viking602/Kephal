@@ -1,13 +1,14 @@
 package tern
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // NodeProperty defines a configurable form field exposed by a Node Plugin in the Template Editor.

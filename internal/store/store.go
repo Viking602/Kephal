@@ -3,14 +3,15 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	_ "modernc.org/sqlite"
+
 	"vortex/internal/domain"
 )
 

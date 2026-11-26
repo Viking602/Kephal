@@ -1,8 +1,9 @@
 package domain
 
 import (
-	"encoding/json"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 )
 
 const maxSerializedChangedFiles = 600

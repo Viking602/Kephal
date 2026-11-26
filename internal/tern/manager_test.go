@@ -3,7 +3,6 @@ package tern
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"os/exec"
@@ -11,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
@@ -147,15 +148,15 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 
 	nodesURL := strings.Split(tab.PortalURL, "/?")[0] + "/api/nodes?token=" + m.portalToken
 	savedNode := NodePlugin{
-		ID:          "ryn-fps-probe",
-		Name:        "Ryn 切页帧率黑盒探针",
-		Category:    "verification",
-		Outputs:     []string{"passed", "fps_drop"},
-		Properties:  []NodeProperty{{Name: "min_fps", Type: "number", Label: "最低帧率", Default: "58"}},
-		Sandbox:     NodeSandbox{Mode: "container", Mounts: []NodeMount{{Path: "src", Access: "deny"}, {Path: "tests", Access: "rw"}}},
-		Runner:      NodeRunner{Kind: "exec", Runtime: "shell", Command: []string{"sh", "entrypoint.sh"}},
-		ScriptName:  "entrypoint.sh",
-		ScriptBody:  "#!/usr/bin/env sh\necho ok\n",
+		ID:         "ryn-fps-probe",
+		Name:       "Ryn 切页帧率黑盒探针",
+		Category:   "verification",
+		Outputs:    []string{"passed", "fps_drop"},
+		Properties: []NodeProperty{{Name: "min_fps", Type: "number", Label: "最低帧率", Default: "58"}},
+		Sandbox:    NodeSandbox{Mode: "container", Mounts: []NodeMount{{Path: "src", Access: "deny"}, {Path: "tests", Access: "rw"}}},
+		Runner:     NodeRunner{Kind: "exec", Runtime: "shell", Command: []string{"sh", "entrypoint.sh"}},
+		ScriptName: "entrypoint.sh",
+		ScriptBody: "#!/usr/bin/env sh\necho ok\n",
 	}
 	nb, _ := json.Marshal(savedNode)
 	nResp, err := http.Post(nodesURL, "application/json", bytes.NewReader(nb))

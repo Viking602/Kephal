@@ -1,11 +1,12 @@
 package agy
 
 import (
-	"encoding/json"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"

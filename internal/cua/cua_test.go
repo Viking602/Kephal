@@ -3,14 +3,15 @@ package cua
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"vortex/internal/domain"
 )
 

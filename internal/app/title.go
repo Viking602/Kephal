@@ -2,12 +2,13 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"

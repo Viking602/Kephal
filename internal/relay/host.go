@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 var pairCredAAD = []byte("vortex-pair-cred-v1")
@@ -96,12 +97,12 @@ type PairingSessionHandle struct {
 	QRURI       string
 	ExpiresAt   time.Time
 
-	ws        *wsConn
-	done      chan struct{}
-	mu        sync.Mutex
-	result    *PairedPeerResult
-	err       error
-	cancelFn  func()
+	ws       *wsConn
+	done     chan struct{}
+	mu       sync.Mutex
+	result   *PairedPeerResult
+	err      error
+	cancelFn func()
 }
 
 func (p *PairingSessionHandle) WaitForPeer(ctx context.Context) (*PairedPeerResult, error) {

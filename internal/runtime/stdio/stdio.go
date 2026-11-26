@@ -3,13 +3,14 @@ package stdio
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/platform"
 )
@@ -29,7 +30,10 @@ type Process struct {
 	waitErr error
 }
 
-const maxLine = 8 << 20
+// readBufSize keeps the per-process bufio.Reader small so warm pooled processes
+// never pin multi-megabyte buffers between turns; oversized lines assemble into
+// a transient slice that is handed straight to Packet.JSON and GC'd after use.
+const readBufSize = 64 << 10
 
 func Open(ctx context.Context, exe, cwd string, args []string, env []string) (*Process, error) {
 	cmd := exec.Command(exe, args...)
@@ -73,27 +77,62 @@ func Open(ctx context.Context, exe, cwd string, args []string, env []string) (*P
 		defer close(done)
 		defer close(queue)
 		defer out.Close()
-		scanner := bufio.NewScanner(out)
-		scanner.Buffer(make([]byte, 32<<10), maxLine)
-		for scanner.Scan() {
-			b := scanner.Bytes()
-			if len(b) == 0 {
-				continue
-			}
-			if !json.Valid(b) {
-				publish(runCtx, queue, Packet{Err: errors.New("provider emitted invalid JSON on stdout")})
-				child.Stop()
+		reader := bufio.NewReaderSize(out, readBufSize)
+		for {
+			b, owned, err := readLine(reader)
+			if err != nil && err != io.EOF {
+				if runCtx.Err() == nil {
+					publish(runCtx, queue, Packet{Err: err})
+					child.Stop()
+				}
 				return
 			}
-			if !publish(runCtx, queue, Packet{JSON: append(json.RawMessage(nil), b...)}) {
+			if len(b) > 0 {
+				if !json.Valid(b) {
+					publish(runCtx, queue, Packet{Err: errors.New("provider emitted invalid JSON on stdout")})
+					child.Stop()
+					return
+				}
+				var raw json.RawMessage
+				if owned {
+					raw = json.RawMessage(b)
+				} else {
+					raw = append(json.RawMessage(nil), b...)
+				}
+				if !publish(runCtx, queue, Packet{JSON: raw}) {
+					return
+				}
+			}
+			if err == io.EOF {
 				return
 			}
-		}
-		if err := scanner.Err(); err != nil && runCtx.Err() == nil {
-			publish(runCtx, queue, Packet{Err: err})
 		}
 	}()
 	return p, nil
+}
+
+func readLine(r *bufio.Reader) (line []byte, owned bool, err error) {
+	frag, err := r.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return trimLineEnding(frag), false, err
+	}
+	buf := make([]byte, 0, len(frag)*2)
+	buf = append(buf, frag...)
+	for err == bufio.ErrBufferFull {
+		frag, err = r.ReadSlice('\n')
+		buf = append(buf, frag...)
+	}
+	return trimLineEnding(buf), true, err
+}
+
+func trimLineEnding(b []byte) []byte {
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
+	}
+	if n := len(b); n > 0 && b[n-1] == '\r' {
+		b = b[:n-1]
+	}
+	return b
 }
 
 func publish(ctx context.Context, queue chan<- Packet, p Packet) bool {
@@ -110,14 +149,16 @@ func (p *Process) Write(v any) error {
 	if err != nil {
 		return err
 	}
-	if len(b)+1 > maxLine {
-		return errors.New("provider input exceeds protocol limit")
-	}
+	b = append(b, '\n')
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	timer := time.AfterFunc(15*time.Second, p.Kill)
+	timeout := 15*time.Second + time.Duration(len(b)/(4<<20))*time.Second
+	if timeout > 2*time.Minute {
+		timeout = 2 * time.Minute
+	}
+	timer := time.AfterFunc(timeout, p.Kill)
 	defer timer.Stop()
-	_, err = p.In.Write(append(b, '\n'))
+	_, err = p.In.Write(b)
 	return err
 }
 

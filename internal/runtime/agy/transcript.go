@@ -2,12 +2,13 @@ package agy
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/MoeForge/moego/json"
 )
 
 const maxAGYTranscriptOutputBytes = 64 * 1024

@@ -3,13 +3,14 @@ package agy
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -140,6 +141,19 @@ func runFakeACPServer() {
 				case "cancel":
 					<-cancels
 					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "cancelled"}})
+					return
+				case "large":
+					// Exceed the former 8 MiB bufio.Scanner cap in a single tool_call_update frame.
+					bigOut := strings.Repeat("L", 5<<20)
+					update(sid, map[string]any{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    "call_1",
+						"status":        "completed",
+						"rawOutput":     map[string]any{"output": bigOut, "exit_code": 0},
+						"content":       []map[string]any{{"type": "content", "content": map[string]string{"type": "text", "text": bigOut}}},
+					})
+					update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Large frame handled."}})
+					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 					return
 				}
 				update(sid, map[string]any{
@@ -495,5 +509,25 @@ func TestACPAskQuestionRoundTrip(t *testing.T) {
 	log := readLog(t, logPath)
 	if !strings.Contains(log, "question-response") || !strings.Contains(log, `"Sync"`) || !strings.Contains(log, `"Ask"`) {
 		t.Fatalf("expected ACP server to receive structured answers, log:\n%s", log)
+	}
+}
+
+func TestACPAdapterHandlesLargeSessionUpdateOver8MiB(t *testing.T) {
+	a := NewACPAdapter("")
+	defer a.Close()
+
+	spec, _ := fakeACPSpec(t, "large", domain.Thread{ID: "thr-large"})
+	sink := newRecordingSink()
+	out := a.Execute(t.Context(), spec, sink, make(chan agent.Control))
+	if out.State != domain.Completed {
+		t.Fatalf("expected completed outcome for >10 MiB frame, got %+v", out)
+	}
+	_, byID := sink.entries()
+	tool := byID["call_1"]
+	if tool.Status != "completed" || len(tool.Text) < 5<<20 {
+		t.Fatalf("large tool update truncated or failed: status=%q len=%d", tool.Status, len(tool.Text))
+	}
+	if msg := byID["msg-3"]; msg.Kind != "assistant" || msg.Text != "Large frame handled." {
+		t.Fatalf("follow-up assistant message = %+v", msg)
 	}
 }

@@ -2,8 +2,9 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/cua"
 	"vortex/internal/domain"

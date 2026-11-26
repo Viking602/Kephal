@@ -3,7 +3,6 @@ package ipc
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,12 +10,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+
 	"vortex/internal/domain"
 )
 
 const (
 	Version  = 1
-	maxFrame = 16 << 20
+	maxFrame = 256 << 20
 )
 
 type Request struct {

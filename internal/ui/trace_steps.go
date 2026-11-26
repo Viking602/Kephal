@@ -1,17 +1,18 @@
 package ui
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+
 	"vortex/internal/domain"
 	"vortex/internal/platform"
 )
@@ -1157,7 +1158,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 			clip.Children(func() {
 				inner = ui.Column(c.Key("v1-step-inner-" + e.ID)).FillWidth().Shrink(0)
 				if prog < 0.999 {
-					inner.Opacity(clamp01(prog * 1.45)).Translate(0, -(1-prog)*5)
+					inner.Opacity(clamp01(prog*1.45)).Translate(0, -(1-prog)*5)
 				}
 				inner.Children(func() {
 					s.v1ExpandedInspector(c, p, outer, tools, e, pt, totalLines)

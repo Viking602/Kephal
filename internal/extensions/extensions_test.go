@@ -3,12 +3,13 @@ package extensions
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 )

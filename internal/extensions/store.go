@@ -1,13 +1,14 @@
 package extensions
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 )

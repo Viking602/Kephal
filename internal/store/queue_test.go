@@ -3,8 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 )

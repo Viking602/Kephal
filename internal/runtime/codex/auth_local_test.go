@@ -2,10 +2,11 @@ package codex
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 
 	agent "vortex/internal/runtime"
 )

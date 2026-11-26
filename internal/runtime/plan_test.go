@@ -1,8 +1,9 @@
 package runtime
 
 import (
-	"encoding/json"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestDecodeStepsPlanCrossAgentFormats(t *testing.T) {

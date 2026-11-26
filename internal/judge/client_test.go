@@ -2,12 +2,13 @@ package judge
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestClientSystemOneContractAndDemoWorkflow(t *testing.T) {

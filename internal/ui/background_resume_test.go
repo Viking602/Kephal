@@ -2,12 +2,13 @@ package ui
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
+
 	"vortex/internal/app"
 	"vortex/internal/domain"
 	"vortex/internal/ipc"

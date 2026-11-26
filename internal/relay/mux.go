@@ -2,9 +2,10 @@ package relay
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"io"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // Inner multiplexer opcodes running inside AES-256-GCM E2EE records.

@@ -1,11 +1,13 @@
 package agy
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -405,7 +407,7 @@ func (t *acpTurn) handle(m rpcMsg) {
 			SessionID string          `json:"sessionId"`
 			Update    json.RawMessage `json:"update"`
 		}
-		if json.Unmarshal(m.Params, &p) != nil {
+		if json.UnmarshalNoCopy(m.Params, &p) != nil {
 			return
 		}
 		if p.SessionID != "" && p.SessionID != t.conn.sessionID {
@@ -432,7 +434,7 @@ func (t *acpTurn) update(raw json.RawMessage) {
 	var head struct {
 		Kind string `json:"sessionUpdate"`
 	}
-	if json.Unmarshal(raw, &head) != nil {
+	if json.UnmarshalNoCopy(raw, &head) != nil {
 		return
 	}
 	switch head.Kind {
@@ -478,7 +480,7 @@ func (t *acpTurn) update(raw json.RawMessage) {
 			Used int64 `json:"used"`
 			Size int64 `json:"size"`
 		}
-		if json.Unmarshal(raw, &u) == nil {
+		if json.UnmarshalNoCopy(raw, &u) == nil {
 			if u.Used > 0 {
 				t.ctxUsed = u.Used
 			}
@@ -578,20 +580,21 @@ type acpToolUpdate struct {
 
 func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
 	var u acpToolUpdate
-	if json.Unmarshal(raw, &u) != nil || strings.TrimSpace(u.ID) == "" {
+	if json.UnmarshalNoCopy(raw, &u) != nil || strings.TrimSpace(u.ID) == "" {
 		return nil
 	}
-	st := t.tools[u.ID]
+	id := strings.Clone(strings.TrimSpace(u.ID))
+	st := t.tools[id]
 	if st == nil {
 		st = &acpTool{}
-		t.tools[u.ID] = st
-		t.toolOrder = append(t.toolOrder, u.ID)
+		t.tools[id] = st
+		t.toolOrder = append(t.toolOrder, id)
 		t.finishOpen("completed")
 	}
 	mergeACPTool(st, u)
 	toolName := firstNonEmpty(st.name, st.title, u.Name, u.Title)
-	if t.planToolIDs[u.ID] || agent.IsPlanToolName(toolName) {
-		t.planToolIDs[u.ID] = true
+	if t.planToolIDs[id] || agent.IsPlanToolName(toolName) {
+		t.planToolIDs[id] = true
 		for _, candidate := range []json.RawMessage{u.RawInput, u.Args, json.RawMessage(st.input)} {
 			if planJSON, planStatus, ok := agent.DecodeStepsPlan(candidate); ok {
 				t.emitPlan(planJSON, planStatus)
@@ -611,7 +614,7 @@ func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
 		t.speed.ResumeGeneration(now)
 	}
 	_ = t.sink.Update(agent.Update{
-		ID:       u.ID,
+		ID:       id,
 		Kind:     "tool",
 		Title:    firstNonEmpty(st.name, st.title, st.kind, "tool"),
 		Text:     st.text(),
@@ -623,16 +626,16 @@ func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
 
 func mergeACPTool(st *acpTool, u acpToolUpdate) {
 	if s := strings.TrimSpace(u.Name); s != "" {
-		st.name = s
+		st.name = strings.Clone(s)
 	}
 	if s := strings.TrimSpace(u.Title); s != "" {
-		st.title = s
+		st.title = strings.Clone(s)
 	}
 	if s := strings.TrimSpace(u.Kind); s != "" {
-		st.kind = s
+		st.kind = strings.Clone(s)
 	}
 	if s := strings.TrimSpace(u.Status); s != "" {
-		st.status = s
+		st.status = strings.Clone(s)
 	}
 	if in := compactJSON(u.RawInput); in != "" {
 		st.input = in
@@ -687,36 +690,35 @@ func acpToolStatus(s string) string {
 }
 
 func compactJSON(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" || s == "{}" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
 		return ""
 	}
-	var buf strings.Builder
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return s
+	var buf bytes.Buffer
+	buf.Grow(len(trimmed))
+	if json.Compact(&buf, trimmed) != nil {
+		return string(trimmed)
 	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return s
+	out := buf.String()
+	if out == "{}" || out == "null" {
+		return ""
 	}
-	buf.Write(b)
-	return buf.String()
+	return out
 }
 
 // decodeACPRawOutput reads AGY's rawOutput: {"output":..., "exit_code":..., "error":...}, a
 // bare string, or any other JSON value.
 func decodeACPRawOutput(raw json.RawMessage) (out, errText string, code *int, ok bool) {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "", "", nil, false
 	}
 	var str string
-	if json.Unmarshal(raw, &str) == nil {
+	if json.Unmarshal(trimmed, &str) == nil {
 		return str, "", nil, true
 	}
 	var obj map[string]json.RawMessage
-	if json.Unmarshal(raw, &obj) == nil {
+	if json.UnmarshalNoCopy(trimmed, &obj) == nil {
 		known := false
 		for _, k := range []string{"output", "stdout", "result", "content", "text"} {
 			if v, has := obj[k]; has {
@@ -751,22 +753,22 @@ func decodeACPRawOutput(raw json.RawMessage) (out, errText string, code *int, ok
 			}
 		}
 		if !known {
-			out = compactJSON(raw)
+			out = compactJSON(trimmed)
 		}
 		return out, errText, code, true
 	}
-	return s, "", nil, true
+	return string(trimmed), "", nil, true
 }
 
 // decodeACPToolContent flattens ACP tool content: text blocks and file diffs.
 func decodeACPToolContent(raw json.RawMessage) (string, bool) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "", false
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(raw, &items) != nil {
-		items = []json.RawMessage{raw}
+	if json.UnmarshalNoCopy(trimmed, &items) != nil {
+		items = []json.RawMessage{trimmed}
 	}
 	var parts []string
 	hasDiff := false
@@ -859,7 +861,7 @@ func (t *acpTurn) permission(m rpcMsg) {
 		ToolCall json.RawMessage `json:"toolCall"`
 		Options  []acpPermOption `json:"options"`
 	}
-	if json.Unmarshal(m.Params, &p) != nil {
+	if json.UnmarshalNoCopy(m.Params, &p) != nil {
 		_ = t.conn.respondError(m.ID, rpcInternalError, "invalid permission request")
 		return
 	}
@@ -869,7 +871,7 @@ func (t *acpTurn) permission(m rpcMsg) {
 		return
 	}
 	var tu acpToolUpdate
-	_ = json.Unmarshal(p.ToolCall, &tu)
+	_ = json.UnmarshalNoCopy(p.ToolCall, &tu)
 	st := t.tool(p.ToolCall)
 	method := "item/commandExecution/requestApproval"
 	kind, title, input := tu.Kind, tu.Title, compactJSON(tu.RawInput)
@@ -886,14 +888,22 @@ func (t *acpTurn) permission(m rpcMsg) {
 	}
 	now := time.Now().UTC()
 	a := agent.ApprovalRequest{
-		ID: domain.ID(), ItemID: tu.ID, Method: method,
+		ID: domain.ID(), ItemID: strings.Clone(tu.ID), Method: method,
 		Summary: agent.SafeText(summary, 3000), Digest: domain.Digest(m.Params), ExpiresAt: now.Add(acpApprovalTTL),
 	}
 	if err := t.sink.Approval(a); err != nil {
 		_ = t.conn.respond(m.ID, cancelled)
 		return
 	}
-	t.pending[a.ID] = acpPending{wireID: m.ID, options: p.Options, expires: a.ExpiresAt}
+	opts := make([]acpPermOption, len(p.Options))
+	for i, o := range p.Options {
+		opts[i] = acpPermOption{
+			OptionID: strings.Clone(o.OptionID),
+			Name:     strings.Clone(o.Name),
+			Kind:     strings.Clone(o.Kind),
+		}
+	}
+	t.pending[a.ID] = acpPending{wireID: bytes.Clone(m.ID), options: opts, expires: a.ExpiresAt}
 }
 
 func pickPermissionOption(options []acpPermOption, decision string) string {
@@ -1027,7 +1037,7 @@ func (t *acpTurn) askQuestion(m rpcMsg) {
 		_ = t.conn.respond(m.ID, cancelled)
 		return
 	}
-	t.pending[a.ID] = acpPending{wireID: m.ID, kind: "question", expires: a.ExpiresAt}
+	t.pending[a.ID] = acpPending{wireID: bytes.Clone(m.ID), kind: "question", expires: a.ExpiresAt}
 }
 
 func (t *acpTurn) decide(id, decision string) {

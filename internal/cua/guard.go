@@ -1,12 +1,13 @@
 package cua
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // ShellDesktopInputDenialCode is the canonical error code returned when an agent

@@ -2,7 +2,6 @@ package agy
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/platform"
 	"vortex/internal/runtime/stdio"
@@ -174,7 +175,7 @@ func (c *acpConn) pump() {
 		}
 		acpTrace("<<", pkt.JSON)
 		var m rpcMsg
-		if err := json.Unmarshal(pkt.JSON, &m); err != nil {
+		if err := json.UnmarshalNoCopy(pkt.JSON, &m); err != nil {
 			continue
 		}
 		if m.Method == "" {
@@ -233,13 +234,13 @@ func (c *acpConn) observe(m rpcMsg) {
 	var env struct {
 		Update json.RawMessage `json:"update"`
 	}
-	if json.Unmarshal(m.Params, &env) != nil || len(env.Update) == 0 {
+	if json.UnmarshalNoCopy(m.Params, &env) != nil || len(env.Update) == 0 {
 		return
 	}
 	var head struct {
 		Kind string `json:"sessionUpdate"`
 	}
-	if json.Unmarshal(env.Update, &head) != nil {
+	if json.UnmarshalNoCopy(env.Update, &head) != nil {
 		return
 	}
 	switch head.Kind {
@@ -247,7 +248,7 @@ func (c *acpConn) observe(m rpcMsg) {
 		var u struct {
 			ConfigOptions json.RawMessage `json:"configOptions"`
 		}
-		if json.Unmarshal(env.Update, &u) == nil {
+		if json.UnmarshalNoCopy(env.Update, &u) == nil {
 			c.applyConfigOptions(u.ConfigOptions)
 		}
 	case "current_mode_update":
@@ -266,7 +267,7 @@ func (c *acpConn) observe(m rpcMsg) {
 			Used int64 `json:"used"`
 			Size int64 `json:"size"`
 		}
-		if json.Unmarshal(env.Update, &u) == nil {
+		if json.UnmarshalNoCopy(env.Update, &u) == nil {
 			c.mu.Lock()
 			if u.Used > 0 {
 				c.state.contextUsed = u.Used
@@ -405,12 +406,15 @@ func (c *acpConn) callRaw(ctx context.Context, method string, params any) (json.
 }
 
 func (c *acpConn) exitError(method string) error {
+	if err, ok := c.lastErr.Load().(error); ok && err != nil {
+		if method != "" {
+			return fmt.Errorf("AGY ACP stream error during %s: %w", method, err)
+		}
+		return fmt.Errorf("AGY ACP stream error: %w", err)
+	}
 	msg := "AGY ACP server exited"
 	if method != "" {
 		msg += " during " + method
-	}
-	if err, ok := c.lastErr.Load().(error); ok && err != nil {
-		msg += ": " + err.Error()
 	}
 	return errors.New(msg)
 }

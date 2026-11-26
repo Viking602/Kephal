@@ -1,9 +1,10 @@
 package claude
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/runtime/streamjson"
 )

@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
+
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
 	"vortex/internal/relay"

@@ -3,12 +3,13 @@ package claude
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"
@@ -342,8 +343,8 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 		PermissionDenials    []struct {
 			ToolName string `json:"tool_name"`
 		} `json:"permission_denials"`
-		Usage      claudeUsage                 `json:"usage"`
-		ModelUsage map[string]claudeModelUsage `json:"modelUsage"`
+		Usage           claudeUsage                 `json:"usage"`
+		ModelUsage      map[string]claudeModelUsage `json:"modelUsage"`
 		CompactMetadata *struct {
 			Trigger    string `json:"trigger"`
 			PreTokens  int64  `json:"pre_tokens"`

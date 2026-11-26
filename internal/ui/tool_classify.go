@@ -1,15 +1,16 @@
 package ui
 
 import (
-	"encoding/json"
 	"fmt"
 	"path"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+
 	"vortex/internal/domain"
 	"vortex/internal/platform"
 )

@@ -1,8 +1,9 @@
 package runtime
 
 import (
-	"encoding/json"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // PlanStep is the canonical cross-agent checklist item exchanged between runtime

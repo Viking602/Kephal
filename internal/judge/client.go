@@ -3,7 +3,6 @@ package judge
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 const DefaultSystemOnePort = 8790
@@ -494,7 +495,7 @@ func (m *Manager) RunDemoWorkflow(ctx context.Context) (WorkflowRunResult, error
 
 	// Stage 3: Clean fix submitted in src/, blackbox + review both pass -> merge_approved
 	st3 := map[string]any{
-		"workflow": "PR Merge 双盲验收流 (Attempt 2/3)",
+		"workflow":      "PR Merge 双盲验收流 (Attempt 2/3)",
 		"patch_summary": "src/renderer/playlist_view.rs: invalidate cached header texture on playlist_id transition (+9/-2 lines, tests/ untouched)",
 		"blackbox_report": map[string]any{
 			"suite":              "player_click_settle_bench",

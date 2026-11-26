@@ -2,10 +2,11 @@ package streamjson
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"

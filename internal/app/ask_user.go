@@ -2,21 +2,22 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+
 	"vortex/internal/domain"
 )
 
 const (
-	askUserApprovalTTL   = 10 * time.Minute
-	askUserMaxWait       = 25 * time.Second
-	askUserMaxQuestions  = 6
-	askUserMaxOptions    = 12
-	askUserMethod        = "item/tool/requestUserInput"
+	askUserApprovalTTL  = 10 * time.Minute
+	askUserMaxWait      = 25 * time.Second
+	askUserMaxQuestions = 6
+	askUserMaxOptions   = 12
+	askUserMethod       = "item/tool/requestUserInput"
 )
 
 // AskUserOption represents a single selectable choice in ask_user.

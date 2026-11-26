@@ -2,12 +2,13 @@ package codex
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/runtime/stdio"
 )

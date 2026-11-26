@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
@@ -100,20 +101,20 @@ type relayManager struct {
 	clientPath    string
 	peerStore     *relay.FilePeerStore
 
-	mu             sync.Mutex
-	cfg            domain.RelayConfig
-	host           *relay.VortexRelayHost
-	hostStatus     relay.HostStatus
-	lastError      string
+	mu                  sync.Mutex
+	cfg                 domain.RelayConfig
+	host                *relay.VortexRelayHost
+	hostStatus          relay.HostStatus
+	lastError           string
 	activePair          *relay.PairingSessionHandle
 	pendingDirectPeerID string
 	lastPairedPeerID    string
 	pairingView         domain.RelayPairingView
-	client         *relay.VortexRelayClient
-	clientHostID   string
-	clientRTTMs    int64
-	clientErr      string
-	pendingClientR map[string]chan relayRPCReply
+	client              *relay.VortexRelayClient
+	clientHostID        string
+	clientRTTMs         int64
+	clientErr           string
+	pendingClientR      map[string]chan relayRPCReply
 }
 
 func newRelayManager(a *App, dataDir string, cfg domain.RelayConfig) *relayManager {

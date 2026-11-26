@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"encoding/json"
 	"image"
 	"math"
 	"os"
@@ -9,8 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/domain"
+	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
+
+	"vortex/internal/domain"
 )
 
 func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {

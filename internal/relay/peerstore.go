@@ -1,11 +1,12 @@
 package relay
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // AuthorizedPeer represents a paired device persisted locally on the Host PC.

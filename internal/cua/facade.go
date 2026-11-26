@@ -2,7 +2,6 @@ package cua
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 )
@@ -162,7 +163,7 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 	if name == "check_permissions" {
 		st := f.statusFn(ctx)
 		return okResult(map[string]any{
-			"ok": true,
+			"ok":   true,
 			"tool": name,
 			"data": map[string]any{
 				"ok":              true,

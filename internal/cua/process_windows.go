@@ -4,7 +4,6 @@ package cua
 
 import (
 	"context"
-	"encoding/json"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/MoeForge/moego/json"
 	"golang.org/x/sys/windows"
 )
 

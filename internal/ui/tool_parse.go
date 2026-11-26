@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
@@ -9,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
+
 	"vortex/internal/domain"
 	"vortex/internal/platform"
 )
