@@ -1,0 +1,170 @@
+package tern
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
+	if _, err := exec.LookPath("tern"); err != nil {
+		t.Skip("tern binary not installed")
+	}
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "tern-cfg")
+	sock := filepath.Join(tmp, "d.sock")
+	m := NewManager(filepath.Join(tmp, "vortex-data"))
+	m.SetIsolatedEnv(cfgDir, sock)
+	t.Cleanup(func() {
+		_, _ = m.runTern(context.Background(), "kill", "session", "Default")
+		_, _ = m.runTern(context.Background(), "kill", "session", "claude-worker")
+		m.Close()
+		_ = exec.Command("pkill", "-f", sock).Run()
+	})
+
+	ctx := context.Background()
+	if err := m.EnsureStarted(ctx); err != nil {
+		t.Fatalf("EnsureStarted: %v", err)
+	}
+
+	// Create an unrelated personal 'Default' session in Tern and ensure Vortex Status ignores it.
+	_, _ = m.runTern(ctx, "new", "session", "Default", "--cwd", tmp, "--keep-open", "--json", "--", "sh", "-c", "cat")
+	stEmpty, err := m.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status before Vortex spawn: %v", err)
+	}
+	if len(stEmpty.Tabs) != 0 {
+		t.Fatalf("expected personal Default session tabs to be excluded, got %+v", stEmpty.Tabs)
+	}
+
+	tab, err := m.SpawnAgentTab(ctx, SpawnParams{
+		Name:        "Claude · Issue #42",
+		SessionName: "claude-worker",
+		AgentKind:   "claude",
+		Cwd:         tmp,
+		Command:     []string{"sh", "-c", "printf 'FIRST_SCREEN_READY\\n'; cat"},
+	})
+	if err != nil {
+		t.Fatalf("SpawnAgentTab: %v", err)
+	}
+	if tab.BlockID == "" || tab.PortalURL == "" {
+		t.Fatalf("expected non-empty block and portal URL, got %+v", tab)
+	}
+
+	// Verify unauthorized portal access is rejected.
+	resp, err := http.Get(strings.Split(tab.PortalURL, "?")[0])
+	if err != nil {
+		t.Fatalf("GET unauthorized portal: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+
+	// Wait for first screen output in Tern block.
+	var frameHTML string
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		html, cerr := m.CaptureHTML(ctx, tab.BlockID, true)
+		if cerr == nil && strings.Contains(html, "FIRST_SCREEN_READY") {
+			frameHTML = html
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !strings.Contains(frameHTML, "FIRST_SCREEN_READY") {
+		t.Fatalf("expected FIRST_SCREEN_READY in captured HTML, got %q", frameHTML)
+	}
+
+	// Verify /api/frame HTTP endpoint + ETag 304 behavior.
+	frameURL := strings.Replace(tab.PortalURL, "/?", "/api/frame?", 1)
+	fResp, err := http.Get(frameURL)
+	if err != nil {
+		t.Fatalf("GET /api/frame: %v", err)
+	}
+	body, _ := io.ReadAll(fResp.Body)
+	_ = fResp.Body.Close()
+	etag := fResp.Header.Get("ETag")
+	if fResp.StatusCode != http.StatusOK || etag == "" || !bytes.Contains(body, []byte("FIRST_SCREEN_READY")) {
+		t.Fatalf("unexpected /api/frame response status=%d etag=%q body=%s", fResp.StatusCode, etag, string(body))
+	}
+
+	req304, _ := http.NewRequest(http.MethodGet, frameURL, nil)
+	req304.Header.Set("If-None-Match", etag)
+	resp304, err := http.DefaultClient.Do(req304)
+	if err != nil {
+		t.Fatalf("GET /api/frame with ETag: %v", err)
+	}
+	_ = resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on unchanged frame, got %d", resp304.StatusCode)
+	}
+
+	// Send human confirmation input through /api/input and verify echo in `cat`.
+	inputURL := strings.Split(tab.PortalURL, "/?")[0] + "/api/input?token=" + m.portalToken
+	payload, _ := json.Marshal(SendParams{BlockID: tab.BlockID, Kind: "text", Value: "HUMAN_CONFIRMED_OK\n"})
+	inResp, err := http.Post(inputURL, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /api/input: %v", err)
+	}
+	_ = inResp.Body.Close()
+	if inResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/input, got %d", inResp.StatusCode)
+	}
+
+	confirmed := false
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		txt, terr := m.CaptureText(ctx, tab.BlockID)
+		if terr == nil && strings.Contains(txt, "HUMAN_CONFIRMED_OK") {
+			confirmed = true
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !confirmed {
+		t.Fatal("expected HUMAN_CONFIRMED_OK to appear in Tern pane after input")
+	}
+
+	// Verify /dag canvas page and /api/nodes plugin studio endpoint serve cleanly.
+	dagResp, err := http.Get(m.DAGURL())
+	if err != nil {
+		t.Fatalf("GET /dag: %v", err)
+	}
+	dagBody, _ := io.ReadAll(dagResp.Body)
+	_ = dagResp.Body.Close()
+	if dagResp.StatusCode != http.StatusOK || !bytes.Contains(dagBody, []byte("模板编辑器")) || !bytes.Contains(dagBody, []byte("节点编辑器")) {
+		t.Fatalf("unexpected /dag response: status=%d len=%d", dagResp.StatusCode, len(dagBody))
+	}
+
+	nodesURL := strings.Split(tab.PortalURL, "/?")[0] + "/api/nodes?token=" + m.portalToken
+	savedNode := NodePlugin{
+		ID:          "ryn-fps-probe",
+		Name:        "Ryn 切页帧率黑盒探针",
+		Category:    "verification",
+		Outputs:     []string{"passed", "fps_drop"},
+		Properties:  []NodeProperty{{Name: "min_fps", Type: "number", Label: "最低帧率", Default: "58"}},
+		Sandbox:     NodeSandbox{Mode: "container", Mounts: []NodeMount{{Path: "src", Access: "deny"}, {Path: "tests", Access: "rw"}}},
+		Runner:      NodeRunner{Kind: "exec", Runtime: "shell", Command: []string{"sh", "entrypoint.sh"}},
+		ScriptName:  "entrypoint.sh",
+		ScriptBody:  "#!/usr/bin/env sh\necho ok\n",
+	}
+	nb, _ := json.Marshal(savedNode)
+	nResp, err := http.Post(nodesURL, "application/json", bytes.NewReader(nb))
+	if err != nil {
+		t.Fatalf("POST /api/nodes: %v", err)
+	}
+	nBody, _ := io.ReadAll(nResp.Body)
+	_ = nResp.Body.Close()
+	if nResp.StatusCode != http.StatusOK || !bytes.Contains(nBody, []byte("ryn-fps-probe")) {
+		t.Fatalf("expected saved node plugin in /api/nodes response, status=%d body=%s", nResp.StatusCode, string(nBody))
+	}
+}

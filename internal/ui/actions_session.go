@@ -44,10 +44,12 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	if s.collapsed == nil {
 		s.collapsed = make(map[string]bool)
 	}
-	wasComposing := s.composingNew
+	wasComposing := s.composingNew || s.workbench.mode != ""
 	prevSelected := s.selected
 	s.collapsed[t.ProjectID] = false
 	s.composingNew = false
+	s.workbench.mode = ""
+	s.workbench.cliMode = false
 	s.settings = false
 	s.narrowSidebarDrawerOpen = false
 	s.contextPopOpen = false
@@ -96,6 +98,12 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 }
 
 func (s *desktop) canNavBack() bool {
+	if s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG {
+		return true
+	}
+	if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 {
+		return true
+	}
 	return s.navPos > 0 && len(s.navHistory) > 1
 }
 
@@ -104,6 +112,14 @@ func (s *desktop) canNavForward() bool {
 }
 
 func (s *desktop) navBack() {
+	if s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG {
+		s.setWorkbenchMode(s.activeBaseMode())
+		return
+	}
+	if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 {
+		s.workbench.composingCLI = false
+		return
+	}
 	if !s.canNavBack() {
 		return
 	}
@@ -405,11 +421,17 @@ func (s *desktop) openNewFor(projectID string) {
 }
 
 func (s *desktop) openNew() {
+	if s.workbench.cliMode {
+		s.openNewCLISession()
+		return
+	}
 	s.ensureSettingsInit()
 	wasComposing := s.composingNew
 	s.closeSessionSidePanels()
 	s.settings = false
 	s.narrowSidebarDrawerOpen = false
+	s.workbench.mode = ""
+	s.workbench.cliMode = false
 	s.composingNew = true
 	if !wasComposing {
 		s.triggerSessionSwitch(s.selected, "")

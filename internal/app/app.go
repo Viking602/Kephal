@@ -10,8 +10,10 @@ import (
 	"vortex/internal/cua"
 	"vortex/internal/domain"
 	"vortex/internal/extensions"
+	"vortex/internal/judge"
 	agent "vortex/internal/runtime"
 	"vortex/internal/store"
+	"vortex/internal/tern"
 )
 
 const (
@@ -38,6 +40,9 @@ type App struct {
 	installer     installerState
 	cua           *cua.Manager
 	relay         *relayManager
+	tern          *tern.Manager
+	judge         *judge.Manager
+	board         *boardStore
 	probeMu       sync.Mutex
 	probeSaveMu   sync.Mutex
 	probeCache    map[string]cachedProbe
@@ -79,6 +84,9 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		asks:          newHostAskState(),
 		installer:     newInstallerState(),
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
+		tern:          tern.NewManager(dataDir),
+		judge:         judge.NewManager(dataDir),
+		board:         newBoardStore(dataDir),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
 		probeInFlight: make(map[string]*probeCall)}
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
@@ -113,6 +121,12 @@ func (a *App) schedule(ctx context.Context) {
 	defer func() {
 		if a.relay != nil {
 			a.relay.Shutdown()
+		}
+		if a.tern != nil {
+			a.tern.Close()
+		}
+		if a.judge != nil {
+			a.judge.Close()
 		}
 		if a.cua != nil {
 			a.cua.Shutdown()

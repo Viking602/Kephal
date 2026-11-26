@@ -88,14 +88,22 @@ func (s *desktop) view(c *ui.Context) {
 			s.refreshPanel()
 		}
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyN) && s.connected && s.project != "" {
-		s.openNew()
+	if c.Shortcut(ui.Cmd, ui.KeyN) && s.connected {
+		if s.workbench.cliMode {
+			s.openNewCLISession()
+		} else if s.project != "" {
+			s.openNew()
+		}
 	}
 	if !s.settings && c.Shortcut(ui.Cmd, ui.KeyComma) {
 		s.openSettings(-1, "")
 	}
 	if s.narrowSidebarDrawerOpen && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
 		s.narrowSidebarDrawerOpen = false
+	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topProjMenuOpen && c.Shortcut(0, ui.KeyEscape) {
+		s.setWorkbenchMode(s.activeBaseMode())
+	} else if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 && !s.workbench.cliProjMenuOpen && c.Shortcut(0, ui.KeyEscape) {
+		s.workbench.composingCLI = false
 	} else if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && !s.newWorkspaceMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
 		s.composingNew = false
 		s.triggerSessionSwitch("", t.ID)
@@ -188,6 +196,10 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 		ui.Column(c).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
 			if s.composingNew {
 				s.newSessionCanvas(c, p)
+				return
+			}
+			if s.workbench.mode != "" {
+				s.renderWorkbenchModeStage(c, p)
 				return
 			}
 
@@ -459,6 +471,9 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 			}
 		}
 
+		if !narrow {
+			s.headerCLIGUISwitch(c, p)
+		}
 		if !narrow && width >= 980 {
 			s.headerQuotaPill(c, p)
 		}
@@ -616,6 +631,10 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 				targetProj = s.snapshot.Projects[0].ID
 			}
 		}
+		if s.workbench.cliMode {
+			s.openNewCLISession()
+			return
+		}
 		s.openNewFor(targetProj)
 	}
 
@@ -725,6 +744,10 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 			})
 		})
 
+		s.sidebarModeNav(c, p)
+		if s.workbench.cliMode {
+			s.sidebarCLIWorkspaceBody(c, p)
+		} else {
 		// Flat inbox thread cards
 		query := strings.ToLower(strings.TrimSpace(s.search))
 		now := c.Now()
@@ -826,6 +849,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 		// Docked Settled section pinned at the bottom of the sidebar, right above Settings
 		if len(settledThreads) > 0 {
 			s.settledSection(c, p, settledThreads, query, now)
+		}
 		}
 
 		// Balanced sidebar utility dock: Settings on left, quick tools + appearance toggle on right
@@ -1886,6 +1910,18 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 					s.prefs.Appearance = "dark"
 				}
 			},
+		},
+		paletteEntry{
+			id: "cmd:wb-board", title: "任务看板 (Task Board)", subtitle: "GitHub Issues · 人工建单 · AI 拆解任务",
+			group: s.tr("Commands"), icon: lucide.Layers(), run: func() { s.setWorkbenchMode(workbenchBoard) },
+		},
+		paletteEntry{
+			id: "cmd:wb-cli", title: "多标签 Agent 终端 (Tern CLI)", subtitle: "Claude · Codex · AGY 持久化多标签确认",
+			group: s.tr("Commands"), icon: lucide.Terminal(), run: func() { s.setWorkbenchMode(workbenchCLI) },
+		},
+		paletteEntry{
+			id: "cmd:wb-dag", title: "DAG 可视化编排工作台", subtitle: "XYFlow · Mu/Jev 判断路由 · 黑盒容器隔离",
+			group: s.tr("Commands"), icon: lucide.GitFork(), run: func() { s.setWorkbenchMode(workbenchDAG) },
 		},
 		paletteEntry{
 			id: "cmd:agents-launch", title: s.tr("Agents & Launch"), subtitle: "Codex · Claude Code · AGY",
