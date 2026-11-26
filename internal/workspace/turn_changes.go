@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,9 +18,16 @@ import (
 )
 
 const (
-	turnBaselineMaxFiles      = 2000
-	turnBaselineMaxTotalBytes = 16 << 20 // 16 MiB RAM cap for pre-turn dirty text snapshots
-	turnLineCountMaxFileBytes = 4 << 20  // 4 MiB streaming cap for line counting / hashing
+	// Full-content inspection caps for pre-turn dirty/untracked files. Files beyond
+	// these caps are NEVER dropped from TurnBaseline.Dirty; they are recorded with
+	// lightweight Lstat metadata (Size + ModTime) so DiffTurn still excludes untouched
+	// pre-existing files without unbounded RAM/IO.
+	turnBaselineMaxFullFiles      = 512
+	turnBaselineMaxTotalBytes     = 16 << 20 // 16 MiB RAM cap for pre-turn dirty text snapshots
+	turnBaselineMaxReadBytes      = 32 << 20 // 32 MiB I/O cap for pre-turn hashing/reading
+	turnBaselineFullInspectBudget = 1500 * time.Millisecond
+	turnBaselineRacyWindow        = 2 * time.Second
+	turnLineCountMaxFileBytes     = 4 << 20 // 4 MiB streaming cap for line counting / hashing
 )
 
 type gitNumstat struct {
@@ -41,13 +49,17 @@ type TurnBaseline struct {
 }
 
 type turnBaselineFile struct {
-	Status  string
-	Digest  string
-	Text    string
-	Lines   int
-	Binary  bool
-	Missing bool
-	Capped  bool
+	Status      string
+	Digest      string
+	Text        string
+	Lines       int
+	Size        int64
+	ModTimeNano int64
+	StatValid   bool
+	StatOnly    bool // true when only Lstat metadata was captured (content/hash/lines not read)
+	Binary      bool
+	Missing     bool
+	Capped      bool
 }
 
 // CaptureTurnBaseline snapshots HEAD and any already-dirty/untracked files before a run starts.
@@ -64,47 +76,90 @@ func CaptureTurnBaseline(ctx context.Context, dir string) TurnBaseline {
 	if head == "" {
 		return TurnBaseline{Worktree: dir}
 	}
+	capturedAt := time.Now()
+	trackedRaw, err := git(ctx, dir, "diff", "--relative", "--name-status", "-z", "--no-renames", "--no-ext-diff", head, "--")
+	if err != nil {
+		return TurnBaseline{Worktree: dir}
+	}
+	untrackedRaw, err := git(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return TurnBaseline{Worktree: dir}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return TurnBaseline{Worktree: dir}
+	}
+	defer root.Close()
+
 	base := TurnBaseline{
 		Worktree:    dir,
 		HasGit:      true,
 		HeadCommit:  head,
-		CapturedAt:  time.Now(),
+		CapturedAt:  capturedAt,
 		ReflogCount: gitReflogCount(ctx, dir),
 		Dirty:       make(map[string]turnBaselineFile),
 	}
 
-	var totalBytes int
+	inspectStart := time.Now()
+	var (
+		fullInspected int
+		totalBytes    int
+		totalRead     int64
+	)
 	record := func(rel, status string) {
-		if !visible(rel) || len(base.Dirty) >= turnBaselineMaxFiles {
+		if !visible(rel) {
+			return
+		}
+		if _, exists := base.Dirty[rel]; exists {
 			return
 		}
 		if status == "D" {
 			base.Dirty[rel] = turnBaselineFile{Status: "D", Missing: true}
 			return
 		}
-		info, ok := inspectWorktreeFile(dir, rel, totalBytes < turnBaselineMaxTotalBytes)
+		name, st, ok := statWorktreeFile(root, rel)
+		if !ok {
+			base.Dirty[rel] = turnBaselineFile{Status: status, Missing: true}
+			return
+		}
+		canFullInspect := fullInspected < turnBaselineMaxFullFiles &&
+			totalRead < turnBaselineMaxReadBytes &&
+			time.Since(inspectStart) < turnBaselineFullInspectBudget &&
+			ctx.Err() == nil
+		if !canFullInspect {
+			base.Dirty[rel] = turnBaselineFile{
+				Status:      status,
+				Size:        st.Size(),
+				ModTimeNano: st.ModTime().UnixNano(),
+				StatValid:   true,
+				StatOnly:    true,
+				Capped:      true,
+			}
+			return
+		}
+		info, readBytes, ok := inspectOpenedWorktreeFile(root, name, st, totalBytes < turnBaselineMaxTotalBytes)
 		if !ok {
 			base.Dirty[rel] = turnBaselineFile{Status: status, Missing: true}
 			return
 		}
 		info.Status = status
+		fullInspected++
+		totalRead += readBytes
 		if !info.Capped {
 			totalBytes += len(info.Text)
 		}
 		base.Dirty[rel] = info
 	}
 
-	if raw, err := git(ctx, dir, "diff", "--relative", "--name-status", "-z", "--no-renames", "--no-ext-diff", head, "--"); err == nil {
-		items := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
-		for i := 0; i+1 < len(items); i += 2 {
-			record(filepath.ToSlash(string(items[i+1])), string(items[i]))
-		}
+	// Prioritize tracked dirty files before untracked files so iterative edits on
+	// tracked files retain full pre-turn text snapshots for exact incremental diffs.
+	items := bytes.Split(bytes.TrimSuffix(trackedRaw, []byte{0}), []byte{0})
+	for i := 0; i+1 < len(items); i += 2 {
+		record(filepath.ToSlash(string(items[i+1])), string(items[i]))
 	}
-	if raw, err := git(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z"); err == nil {
-		for _, name := range bytes.Split(raw, []byte{0}) {
-			if p := filepath.ToSlash(string(name)); p != "" {
-				record(p, "?")
-			}
+	for _, name := range bytes.Split(untrackedRaw, []byte{0}) {
+		if p := filepath.ToSlash(string(name)); p != "" {
+			record(p, "?")
 		}
 	}
 	return base
@@ -144,7 +199,15 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 				untracked[p] = struct{}{}
 			}
 		}
+	} else {
+		return domain.TurnChanges{}, err
 	}
+
+	root, err := os.OpenRoot(base.Worktree)
+	if err != nil {
+		return domain.TurnChanges{}, err
+	}
+	defer root.Close()
 
 	seen := make(map[string]struct{}, len(base.Dirty)+len(trackedStatus)+len(untracked))
 	if !headShifted {
@@ -192,7 +255,7 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 				continue
 			}
 			if inUntracked {
-				added, bin := countUntrackedFileLines(base.Worktree, p)
+				added, bin := countUntrackedFileLinesInRoot(root, p)
 				out.Files = append(out.Files, domain.ChangedFile{
 					Path:   p,
 					Status: "A",
@@ -221,7 +284,30 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 			continue
 		}
 
-		cur, ok := inspectWorktreeFile(base.Worktree, p, !prev.Capped)
+		name, curSt, statOK := statWorktreeFile(root, p)
+		if !statOK {
+			if prev.Missing {
+				continue
+			}
+			out.Files = append(out.Files, domain.ChangedFile{
+				Path:    p,
+				Status:  "D",
+				Removed: prev.Lines,
+				Binary:  prev.Binary,
+			})
+			out.Removed += prev.Lines
+			continue
+		}
+		if !prev.Missing && prev.StatValid &&
+			curSt.Size() == prev.Size &&
+			curSt.ModTime().UnixNano() == prev.ModTimeNano {
+			if prev.StatOnly || isNonRacyModTime(prev.ModTimeNano, base.CapturedAt) {
+				// Unchanged since turn start -> skip without reading bytes.
+				continue
+			}
+		}
+
+		cur, _, ok := inspectOpenedWorktreeFile(root, name, curSt, !prev.Capped)
 		if !ok {
 			if prev.Missing {
 				continue
@@ -235,7 +321,7 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 			out.Removed += prev.Lines
 			continue
 		}
-		if !prev.Missing && cur.Digest != "" && cur.Digest == prev.Digest {
+		if !prev.Missing && !prev.StatOnly && cur.Digest != "" && cur.Digest == prev.Digest {
 			// Exact same file bytes as turn start -> not touched during this turn.
 			continue
 		}
@@ -274,7 +360,7 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 		var added, removed int
 		if !prev.Capped && !cur.Capped {
 			added, removed = diffLineCounts(prev.Text, cur.Text)
-		} else {
+		} else if !prev.StatOnly {
 			if cur.Lines > prev.Lines {
 				added = cur.Lines - prev.Lines
 			} else if prev.Lines > cur.Lines {
@@ -436,8 +522,28 @@ func parseGitNumstatZ(raw []byte) map[string]gitNumstat {
 	return out
 }
 
+func isNonRacyModTime(modTimeNano int64, capturedAt time.Time) bool {
+	if modTimeNano == 0 || capturedAt.IsZero() {
+		return false
+	}
+	return capturedAt.UnixNano()-modTimeNano >= int64(turnBaselineRacyWindow)
+}
+
 func countUntrackedFileLines(dir, rel string) (int, bool) {
-	info, ok := inspectWorktreeFile(dir, rel, false)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, false
+	}
+	defer root.Close()
+	return countUntrackedFileLinesInRoot(root, rel)
+}
+
+func countUntrackedFileLinesInRoot(root *os.Root, rel string) (int, bool) {
+	name, st, ok := statWorktreeFile(root, rel)
+	if !ok {
+		return 0, false
+	}
+	info, _, ok := inspectOpenedWorktreeFile(root, name, st, false)
 	if !ok {
 		return 0, false
 	}
@@ -447,35 +553,37 @@ func countUntrackedFileLines(dir, rel string) (int, bool) {
 	return info.Lines, false
 }
 
-func inspectWorktreeFile(dir, rel string, captureText bool) (turnBaselineFile, bool) {
+func statWorktreeFile(root *os.Root, rel string) (string, fs.FileInfo, bool) {
 	name, err := fileName(rel)
 	if err != nil {
-		return turnBaselineFile{}, false
+		return "", nil, false
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return turnBaselineFile{}, false
-	}
-	defer root.Close()
 	st, err := root.Lstat(name)
 	if err != nil || !st.Mode().IsRegular() {
-		return turnBaselineFile{}, false
+		return "", nil, false
 	}
+	return name, st, true
+}
+
+func inspectOpenedWorktreeFile(root *os.Root, name string, st fs.FileInfo, captureText bool) (turnBaselineFile, int64, bool) {
 	f, err := root.Open(name)
 	if err != nil {
-		return turnBaselineFile{}, false
+		return turnBaselineFile{}, 0, false
 	}
 	defer f.Close()
 
 	if st.Size() <= MaxFile {
 		raw, err := io.ReadAll(io.LimitReader(f, MaxFile+1))
 		if err != nil {
-			return turnBaselineFile{}, false
+			return turnBaselineFile{}, 0, false
 		}
 		bin := isBinary(raw)
 		res := turnBaselineFile{
-			Digest: domain.Digest(raw),
-			Binary: bin,
+			Digest:      domain.Digest(raw),
+			Size:        st.Size(),
+			ModTimeNano: st.ModTime().UnixNano(),
+			StatValid:   true,
+			Binary:      bin,
 		}
 		if !bin {
 			txt := string(raw)
@@ -486,7 +594,7 @@ func inspectWorktreeFile(dir, rel string, captureText bool) (turnBaselineFile, b
 				res.Capped = true
 			}
 		}
-		return res, true
+		return res, int64(len(raw)), true
 	}
 
 	// Larger file: stream hash + binary/line count up to turnLineCountMaxFileBytes without holding full text.
@@ -515,7 +623,7 @@ func inspectWorktreeFile(dir, rel string, captureText bool) (turnBaselineFile, b
 			break
 		}
 		if rerr != nil {
-			return turnBaselineFile{}, false
+			return turnBaselineFile{}, total, false
 		}
 	}
 	lines := newlines
@@ -526,11 +634,14 @@ func inspectWorktreeFile(dir, rel string, captureText bool) (turnBaselineFile, b
 		lines = 0
 	}
 	return turnBaselineFile{
-		Digest: hex.EncodeToString(h.Sum(nil)) + ":" + strconv.FormatInt(st.Size(), 10),
-		Lines:  lines,
-		Binary: bin,
-		Capped: true,
-	}, true
+		Digest:      hex.EncodeToString(h.Sum(nil)) + ":" + strconv.FormatInt(st.Size(), 10),
+		Lines:       lines,
+		Size:        st.Size(),
+		ModTimeNano: st.ModTime().UnixNano(),
+		StatValid:   true,
+		Binary:      bin,
+		Capped:      true,
+	}, total, true
 }
 
 func countTextLines(s string) int {

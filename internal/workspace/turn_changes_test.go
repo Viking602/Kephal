@@ -2,9 +2,11 @@ package workspace
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"vortex/internal/domain"
 )
@@ -242,5 +244,135 @@ func TestTurnChangesExcludesUpstreamMergeResetAndBranchSync(t *testing.T) {
 	}
 	if len(tc4.Files) != 0 {
 		t.Fatalf("expected 0 changed files on pure branch switch, got %+v", tc4)
+	}
+}
+
+func TestTurnChangesExcludesMoreThan2000PreExistingUntrackedFiles(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := initTurnTestRepo(t)
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pre-existing dirty tracked file must be prioritized for full text snapshot
+	// even when thousands of untracked files exist.
+	writeFile("README.md", "line1\npre-existing dirty\nline3\n")
+
+	// Create 2,100 pre-existing untracked files (exceeds both turnBaselineMaxFullFiles=512
+	// and the former 2000-file drop cap).
+	const bulkCount = 2100
+	bulkDir := filepath.Join(dir, "bulk")
+	if err := os.MkdirAll(bulkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-10 * time.Second)
+	for i := 0; i < bulkCount; i++ {
+		p := filepath.Join(bulkDir, fmt.Sprintf("u_%04d.txt", i))
+		if err := os.WriteFile(p, []byte("preexisting line 1\npreexisting line 2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, oldTime, oldTime)
+	}
+
+	// --- Turn 1: read-only turn must report 0 changed files ---
+	base1 := CaptureTurnBaseline(ctx, dir)
+	if !base1.HasGit {
+		t.Fatal("expected HasGit=true")
+	}
+	if len(base1.Dirty) != bulkCount+1 {
+		t.Fatalf("expected all %d dirty/untracked files recorded in baseline, got %d", bulkCount+1, len(base1.Dirty))
+	}
+	if readmePrev := base1.Dirty["README.md"]; readmePrev.StatOnly || readmePrev.Text == "" {
+		t.Fatalf("expected tracked dirty README.md to retain full text snapshot, got %+v", readmePrev)
+	}
+	if overflowPrev := base1.Dirty["bulk/u_2050.txt"]; !overflowPrev.StatOnly || !overflowPrev.StatValid {
+		t.Fatalf("expected overflow untracked file bulk/u_2050.txt to use StatOnly metadata, got %+v", overflowPrev)
+	}
+
+	tc1, err := DiffTurn(ctx, base1)
+	if err != nil {
+		t.Fatalf("DiffTurn 1 failed: %v", err)
+	}
+	if len(tc1.Files) != 0 {
+		t.Fatalf("expected 0 changed files on read-only turn with %d untracked files, got %d files (first=%+v)", bulkCount, len(tc1.Files), tc1.Files[0])
+	}
+
+	// --- Turn 2: edit tracked dirty file, edit clean tracked file, add new untracked file,
+	// modify one overflow StatOnly file, delete one overflow StatOnly file ---
+	base2 := CaptureTurnBaseline(ctx, dir)
+	writeFile("README.md", "line1\npre-existing dirty\nadded in turn 2\nline3\n")
+	writeFile("internal/ui/chat.go", "package ui\n\nfunc Chat() { println(1) }\n")
+	writeFile("zz_new.txt", "brand new 1\nbrand new 2\n")
+	writeFile("bulk/u_2050.txt", "preexisting line 1\npreexisting line 2\nturn 2 edit\n")
+	if err := os.Remove(filepath.Join(dir, "bulk", "u_2051.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	tc2, err := DiffTurn(ctx, base2)
+	if err != nil {
+		t.Fatalf("DiffTurn 2 failed: %v", err)
+	}
+	if len(tc2.Files) != 5 {
+		t.Fatalf("expected exactly 5 changed files, got %d: %+v", len(tc2.Files), tc2.Files)
+	}
+	byPath := make(map[string]domain.ChangedFile, len(tc2.Files))
+	for _, f := range tc2.Files {
+		byPath[f.Path] = f
+	}
+	if f := byPath["README.md"]; f.Status != "M" || f.Added != 1 || f.Removed != 0 {
+		t.Fatalf("unexpected incremental README.md diff: %+v", f)
+	}
+	if f := byPath["internal/ui/chat.go"]; f.Status != "M" || f.Added != 1 || f.Removed != 1 {
+		t.Fatalf("unexpected internal/ui/chat.go diff: %+v", f)
+	}
+	if f := byPath["zz_new.txt"]; f.Status != "A" || f.Added != 2 || f.Removed != 0 {
+		t.Fatalf("unexpected zz_new.txt diff: %+v", f)
+	}
+	if f := byPath["bulk/u_2050.txt"]; f.Path == "" || f.Added != 0 || f.Removed != 0 {
+		t.Fatalf("expected modified StatOnly overflow file bulk/u_2050.txt without inflated +lines, got %+v", f)
+	}
+	if f := byPath["bulk/u_2051.txt"]; f.Status != "D" || f.Removed != 0 {
+		t.Fatalf("expected deleted StatOnly overflow file bulk/u_2051.txt as Status=D, got %+v", f)
+	}
+}
+
+func TestTurnChangesDetectsSameSizeRapidEditAndHandlesCancelledContext(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := initTurnTestRepo(t)
+	full := filepath.Join(dir, "README.md")
+
+	// Rapid same-size overwrite on already-dirty file (same mtime tick risk).
+	if err := os.WriteFile(full, []byte("aaaa\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := CaptureTurnBaseline(ctx, dir)
+	if err := os.WriteFile(full, []byte("bbbb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tc, err := DiffTurn(ctx, base)
+	if err != nil {
+		t.Fatalf("DiffTurn failed: %v", err)
+	}
+	if len(tc.Files) != 1 || tc.Files[0].Path != "README.md" || tc.Files[0].Added != 1 || tc.Files[0].Removed != 1 {
+		t.Fatalf("expected same-size rapid edit to report README.md (+1 -1), got %+v", tc)
+	}
+
+	// Cancelled context in CaptureTurnBaseline must not return an incomplete HasGit=true baseline.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if badBase := CaptureTurnBaseline(cancelled, dir); badBase.HasGit {
+		t.Fatalf("expected HasGit=false when CaptureTurnBaseline context is cancelled, got %+v", badBase)
+	}
+
+	// Cancelled context in DiffTurn must return an error instead of reporting false deletions.
+	if _, err := DiffTurn(cancelled, base); err == nil {
+		t.Fatal("expected error from DiffTurn with cancelled context")
 	}
 }
