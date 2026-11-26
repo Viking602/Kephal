@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -489,10 +490,21 @@ func TestPluginUnpackingHooksAndProjectOverrides(t *testing.T) {
 func TestHookShimCrossAgentProtocol(t *testing.T) {
 	payload := `{"toolCall":{"name":"run_command"},"cwd":"/tmp"}`
 
+	denyCmd := `echo "no rm -rf" >&2; exit 2`
+	allowCmd := `test "$VORTEX_RUNTIME" = "agy" && test "$VORTEX_TOOL_NAME" = "run_command"`
+	codexBlockCmd := `echo "blocked-$VORTEX_RUNTIME-$VORTEX_HOOK_EVENT" >&2; exit 2`
+	dryCmd := "echo ok-$VORTEX_TOOL_NAME"
+	if runtime.GOOS == "windows" {
+		denyCmd = `echo no rm -rf 1>&2 & exit /b 2`
+		allowCmd = `if "%VORTEX_RUNTIME%"=="agy" if "%VORTEX_TOOL_NAME%"=="run_command" exit /b 0`
+		codexBlockCmd = `echo blocked-%VORTEX_RUNTIME%-%VORTEX_HOOK_EVENT% 1>&2 & exit /b 2`
+		dryCmd = `echo ok-%VORTEX_TOOL_NAME%`
+	}
+
 	// 1. AGY block (exit 2 -> exit 0 + JSON {"decision":"deny","reason":"no rm -rf"})
 	var out, errBuf bytes.Buffer
 	code := RunHookShim(context.Background(), "agy", "PreToolUse", "guard-1", "", 5,
-		`echo "no rm -rf" >&2; exit 2`, strings.NewReader(payload), &out, &errBuf)
+		denyCmd, strings.NewReader(payload), &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("AGY shim expected exit 0 with JSON deny, got %d", code)
 	}
@@ -508,7 +520,7 @@ func TestHookShimCrossAgentProtocol(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	code = RunHookShim(context.Background(), "agy", "PreToolUse", "guard-1", "", 5,
-		`test "$VORTEX_RUNTIME" = "agy" && test "$VORTEX_TOOL_NAME" = "run_command"`, strings.NewReader(payload), &out, &errBuf)
+		allowCmd, strings.NewReader(payload), &out, &errBuf)
 	if code != 0 || !strings.Contains(out.String(), `"allow"`) {
 		t.Fatalf("AGY shim allow failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
@@ -517,14 +529,14 @@ func TestHookShimCrossAgentProtocol(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	code = RunHookShim(context.Background(), "codex", "PreToolUse", "guard-1", "", 5,
-		`echo "blocked-$VORTEX_RUNTIME-$VORTEX_HOOK_EVENT" >&2; exit 2`, strings.NewReader(payload), &out, &errBuf)
+		codexBlockCmd, strings.NewReader(payload), &out, &errBuf)
 	if code != 2 || !strings.Contains(errBuf.String(), "blocked-codex-PreToolUse") {
 		t.Fatalf("Codex shim block mismatch: code=%d stderr=%q", code, errBuf.String())
 	}
 
 	// 4. TestHook dry-run helper
 	res := TestHook(context.Background(), domain.HookConfig{
-		ID: "dry", Event: domain.HookPreToolUse, Command: "echo ok-$VORTEX_TOOL_NAME",
+		ID: "dry", Event: domain.HookPreToolUse, Command: dryCmd,
 	}, "")
 	if !res.OK || !strings.Contains(res.Stdout, "ok-Bash") {
 		t.Fatalf("TestHook dry-run unexpected result: %+v", res)
@@ -734,5 +746,126 @@ func TestMaterializeInjectsBuiltInVortexWorkspaceMCPAcrossAllRuntimes(t *testing
 				}
 			}
 		}
+	}
+}
+
+func TestEnsureSymlinkAndSafeRemovalPreservesTargetContents(t *testing.T) {
+	tmp := t.TempDir()
+	targetDir := filepath.Join(tmp, "real-skill")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(targetDir, "SKILL.md")
+	if err := os.WriteFile(sentinel, []byte("# sentinel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stageDir := filepath.Join(tmp, "staged")
+	linkPath := filepath.Join(stageDir, "real-skill")
+	if err := ensureSymlink(targetDir, linkPath); err != nil {
+		t.Fatalf("ensureSymlink(dir): %v", err)
+	}
+	// Idempotent second call must succeed without disturbing target
+	if err := ensureSymlink(targetDir, linkPath); err != nil {
+		t.Fatalf("ensureSymlink(dir) second call: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(linkPath, "SKILL.md"))
+	if err != nil || string(got) != "# sentinel" {
+		t.Fatalf("read through linked dir failed: err=%v body=%q", err, string(got))
+	}
+
+	// Safe removal of parent stage dir must NOT delete files inside targetDir
+	if err := removeStagedEntry(stageDir); err != nil {
+		t.Fatalf("removeStagedEntry(stageDir): %v", err)
+	}
+	if _, err := os.Stat(linkPath); !os.IsNotExist(err) {
+		t.Fatalf("expected linkPath removed, err=%v", err)
+	}
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "# sentinel" {
+		t.Fatalf("target sentinel file must remain intact after removing link, err=%v data=%q", err, string(data))
+	}
+
+	// File linking (symlink or NTFS hardlink) + safe removal
+	targetFile := filepath.Join(tmp, "auth.json")
+	if err := os.WriteFile(targetFile, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileLink := filepath.Join(tmp, "staged-file", "auth.json")
+	if err := ensureSymlink(targetFile, fileLink); err != nil {
+		t.Fatalf("ensureSymlink(file): %v", err)
+	}
+	if err := ensureSymlink(targetFile, fileLink); err != nil {
+		t.Fatalf("ensureSymlink(file) second call: %v", err)
+	}
+	if err := removeStagedEntry(filepath.Dir(fileLink)); err != nil {
+		t.Fatalf("removeStagedEntry(staged-file): %v", err)
+	}
+	if data, err := os.ReadFile(targetFile); err != nil || string(data) != `{"ok":true}` {
+		t.Fatalf("targetFile must remain intact, err=%v data=%q", err, string(data))
+	}
+}
+
+func TestAGYMaterializePreservesConversationsAndWindowsHookQuoting(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	work := filepath.Join(tmp, "work")
+	convDir := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "conv-123.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSkillFixture(t, filepath.Join(home, ".agents", "skills"), "demo-skill", "Demo")
+
+	prof, _, err := Materialize(MaterializeOptions{
+		DataDir:            dataDir,
+		HomeDir:            home,
+		Worktree:           work,
+		Runtime:            "agy",
+		Settings:           domain.DefaultExtensionSettings(),
+		EnableWorkspaceMCP: true,
+		ComputerUseEnabled: true,
+		EnableDesktopGuard: true,
+		VortexExe:          filepath.Join(tmp, "vortex.exe"),
+		SkipTrustRPC:       true,
+	})
+	if err != nil {
+		t.Fatalf("AGY Materialize: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(prof.WorkDir, "antigravity-cli", "conversations", "conv-123.db")); err != nil {
+		t.Fatalf("expected AGY conversations linked for session/resume: %v", err)
+	}
+	hooksBytes, err := os.ReadFile(filepath.Join(prof.WorkDir, "config", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read agy hooks.json: %v", err)
+	}
+	if runtime.GOOS == "windows" && strings.Contains(string(hooksBytes), "'"+filepath.Join(tmp, "vortex.exe")+"'") {
+		t.Fatalf("Windows hooks.json must not single-quote executable for cmd /c:\n%s", string(hooksBytes))
+	}
+	// Verify Unmanaged (CleanStartup=false) still exposes built-in MCP servers for ACP fallback
+	offSettings := domain.DefaultExtensionSettings()
+	f := false
+	offSettings.CleanStartup = &f
+	profOff, _, err := Materialize(MaterializeOptions{
+		DataDir:            dataDir,
+		HomeDir:            home,
+		Worktree:           work,
+		Runtime:            "agy",
+		Settings:           offSettings,
+		EnableWorkspaceMCP: true,
+		ComputerUseEnabled: true,
+		VortexExe:          filepath.Join(tmp, "vortex.exe"),
+		SkipTrustRPC:       true,
+	})
+	if err != nil {
+		t.Fatalf("AGY Materialize unmanaged: %v", err)
+	}
+	if len(profOff.MCPServers) < 2 {
+		t.Fatalf("expected built-in vortex & vortex_computer in RuntimeProfile.MCPServers when CleanStartup=false, got %+v", profOff.MCPServers)
 	}
 }

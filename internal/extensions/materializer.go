@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,10 +100,11 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 
 	if !opts.Settings.IsCleanStartupEnabled() {
 		return &agent.RuntimeProfile{
-			Hash:          "unmanaged",
+			Hash:          "unmanaged-" + plan.ProfileHash,
 			CleanStartup:  false,
 			EnabledSkills: toAgentSkillCommands(rt, plan.EnabledSkills),
 			EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
+			MCPServers:    mcpConfigs(plan.EnabledMCPs),
 		}, summary, nil
 	}
 
@@ -113,6 +115,7 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 			CleanStartup:  true,
 			EnabledSkills: toAgentSkillCommands(rt, plan.EnabledSkills),
 			EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
+			MCPServers:    mcpConfigs(plan.EnabledMCPs),
 		}, summary, nil
 	}
 
@@ -377,7 +380,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 			matcher = "run_command|Bash|shell"
 		}
 		guardCmd := fmt.Sprintf("%s guard-desktop-input --runtime %s --enabled=%t",
-			shellSingleQuote(opts.VortexExe), opts.Runtime, opts.ComputerUseEnabled)
+			shellQuoteForPlatform(opts.VortexExe), opts.Runtime, opts.ComputerUseEnabled)
 		enabledHooks = append(enabledHooks, domain.HookItem{
 			Key: "builtin-hook:vortex-desktop-input-guard",
 			Config: domain.HookConfig{
@@ -504,6 +507,14 @@ func mcpIDs(items []domain.MCPItem) []string {
 	return out
 }
 
+func mcpConfigs(items []domain.MCPItem) []domain.MCPServerConfig {
+	out := make([]domain.MCPServerConfig, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.Config)
+	}
+	return out
+}
+
 func toAgentSkillCommands(rt string, skills []domain.SkillItem) []domain.AgentCommand {
 	out := make([]domain.AgentCommand, 0, len(skills))
 	for _, sk := range skills {
@@ -526,7 +537,11 @@ func toAgentSkillCommands(rt string, skills []domain.SkillItem) []domain.AgentCo
 	return out
 }
 
-func shellSingleQuote(s string) string {
+func shellQuoteForPlatform(s string) string {
+	if goruntime.GOOS == "windows" {
+		// cmd.exe /c does not treat single quotes as delimiters; use double quotes.
+		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
@@ -536,20 +551,26 @@ func buildHookCommand(hk domain.HookConfig, rt, vortexExe string) string {
 		return cmd
 	}
 	parts := []string{
-		shellSingleQuote(vortexExe),
+		shellQuoteForPlatform(vortexExe),
 		"hook-shim",
 		"--runtime", rt,
 		"--event", string(hk.Event),
-		"--id", shellSingleQuote(hk.ID),
+		"--id", shellQuoteForPlatform(hk.ID),
 	}
 	if strings.TrimSpace(hk.Cwd) != "" {
-		parts = append(parts, "--cwd", shellSingleQuote(hk.Cwd))
+		parts = append(parts, "--cwd", shellQuoteForPlatform(hk.Cwd))
 	}
 	if hk.TimeoutSec > 0 {
 		parts = append(parts, "--timeout", strconv.Itoa(hk.TimeoutSec))
 	}
-	parts = append(parts, "--", shellSingleQuote(cmd))
-	return strings.Join(parts, " ")
+	parts = append(parts, "--", shellQuoteForPlatform(cmd))
+	joined := strings.Join(parts, " ")
+	if goruntime.GOOS == "windows" && strings.HasPrefix(joined, `"`) && strings.HasSuffix(joined, `"`) {
+		// cmd.exe /c strips the first and last quote when a command line both starts
+		// and ends with `"`. Wrapping in an outer pair preserves all inner quotes.
+		return `"` + joined + `"`
+	}
+	return joined
 }
 
 func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe string) map[string][]map[string]any {
@@ -712,6 +733,7 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		WorkDir:       stageDir,
 		EnabledSkills: toAgentSkillCommands("claude", plan.EnabledSkills),
 		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
+		MCPServers:    mcpConfigs(plan.EnabledMCPs),
 		DisabledPaths: skillPaths(plan.DisabledSkills),
 	}, summary, nil
 }
@@ -815,6 +837,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 		WorkDir:       stagedHome,
 		EnabledSkills: toAgentSkillCommands("codex", plan.EnabledSkills),
 		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
+		MCPServers:    mcpConfigs(plan.EnabledMCPs),
 		DisabledPaths: skillPaths(plan.DisabledSkills),
 	}, summary, nil
 }
@@ -991,9 +1014,14 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	}
 
 	// Selectively link persistent AGY runtime/session state WITHOUT linking antigravity-cli/skills.
+	// Linking `conversations` preserves session/resume across existing AGY threads on `--gemini-dir`.
 	realAppData := filepath.Join(opts.HomeDir, ".gemini", "antigravity-cli")
 	if canonicalDirKey(realAppData) != canonicalDirKey(appDataDir) {
-		for _, sub := range []string{"brain", "annotations", "bin", "builtin", "cache", "antigravity-oauth-token"} {
+		for _, sub := range []string{
+			"brain", "annotations", "bin", "builtin", "cache",
+			"conversations", "implicit", "persistent_terminals",
+			"antigravity-oauth-token", "installation_id", "jetski_state.pbtxt",
+		} {
 			src := filepath.Join(realAppData, sub)
 			if _, err := os.Lstat(src); err == nil {
 				_ = ensureSymlink(src, filepath.Join(appDataDir, sub))
@@ -1038,6 +1066,7 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 		WorkDir:       stagedGemini,
 		EnabledSkills: toAgentSkillCommands("agy", plan.EnabledSkills),
 		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
+		MCPServers:    mcpConfigs(plan.EnabledMCPs),
 		DisabledPaths: skillPaths(plan.DisabledSkills),
 	}, summary, nil
 }
@@ -1110,7 +1139,7 @@ func syncSkillSymlinks(targetSkillsDir string, skills []domain.SkillItem) error 
 	if entries, err := os.ReadDir(targetSkillsDir); err == nil {
 		for _, e := range entries {
 			if _, keep := wanted[e.Name()]; !keep {
-				_ = os.RemoveAll(filepath.Join(targetSkillsDir, e.Name()))
+				_ = removeStagedEntry(filepath.Join(targetSkillsDir, e.Name()))
 			}
 		}
 	}
@@ -1121,18 +1150,6 @@ func syncSkillSymlinks(targetSkillsDir string, skills []domain.SkillItem) error 
 		}
 	}
 	return nil
-}
-
-func ensureSymlink(target, linkPath string) error {
-	if existing, err := os.Readlink(linkPath); err == nil && existing == target {
-		return nil
-	}
-	if _, err := os.Lstat(linkPath); err == nil {
-		if err := os.RemoveAll(linkPath); err != nil {
-			return err
-		}
-	}
-	return os.Symlink(target, linkPath)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
@@ -1176,6 +1193,6 @@ func pruneStaleDirs(parentDir, keepName string, maxKeep int) {
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].mod > dirs[j].mod })
 	for i := maxKeep - 1; i < len(dirs); i++ {
-		_ = os.RemoveAll(filepath.Join(parentDir, dirs[i].name))
+		_ = removeStagedEntry(filepath.Join(parentDir, dirs[i].name))
 	}
 }

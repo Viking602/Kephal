@@ -87,6 +87,7 @@ type RuntimeProfile struct {
 	WorkDir       string
 	EnabledSkills []domain.AgentCommand
 	EnabledMCPs   []string
+	MCPServers    []domain.MCPServerConfig
 	DisabledPaths []string
 }
 

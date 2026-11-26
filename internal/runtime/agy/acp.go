@@ -245,13 +245,25 @@ func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Si
 	env := acpEnv(envOverrides)
 	cwd := spec.Thread.Worktree
 	usePool := spec.Thread.ID != "" && spec.Thread.Role != "reviewer"
+	// When clean-startup profile isolation is active, `--gemini-dir <staged>` already loads
+	// config/mcp_config.json (including built-in `vortex` and `vortex_computer`). Only pass
+	// ACP session mcpServers when clean-startup is off or profile materialization fell back,
+	// so built-in MCPs are never lost and never spawned twice.
+	var sessionMCPServers []any
+	if !applyProfile && spec.Thread.Role != "title" && spec.Thread.Role != "reviewer" {
+		sessionMCPServers = buildACPFallbackMCPServers(spec)
+	}
 	sig := acpLaunchSig(resolved, cwd, args, env)
 	if applyProfile && spec.Profile.Hash != "" {
 		sig = domain.Digest([]byte(sig + "\x00" + spec.Profile.Hash))
+	} else if len(sessionMCPServers) > 0 {
+		if b, merr := json.Marshal(sessionMCPServers); merr == nil {
+			sig = domain.Digest([]byte(sig + "\x00mcp:" + string(b)))
+		}
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
-		outcome, retry := a.executeAttempt(ctx, spec, sink, controls, resolved, cwd, args, env, sig, usePool, attempt == 0)
+		outcome, retry := a.executeAttempt(ctx, spec, sink, controls, resolved, cwd, args, env, sig, sessionMCPServers, usePool, attempt == 0)
 		if !retry {
 			return outcome
 		}
@@ -261,7 +273,7 @@ func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Si
 
 func (a *ACPAdapter) executeAttempt(
 	ctx context.Context, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control,
-	resolved platform.ResolvedExecutable, cwd string, args, env []string, sig string, usePool, allowReuse bool,
+	resolved platform.ResolvedExecutable, cwd string, args, env []string, sig string, sessionMCPServers []any, usePool, allowReuse bool,
 ) (agent.Outcome, bool) {
 	var (
 		conn   *acpConn
@@ -309,7 +321,7 @@ func (a *ACPAdapter) executeAttempt(
 	}
 
 	if !reused {
-		if err := a.openSession(ctx, conn, spec.Thread.ProviderID, cwd); err != nil {
+		if err := a.openSession(ctx, conn, spec.Thread.ProviderID, cwd, sessionMCPServers); err != nil {
 			if ctx.Err() != nil {
 				return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 			}
@@ -337,10 +349,13 @@ func (a *ACPAdapter) executeAttempt(
 
 // openSession resumes the thread's AGY conversation (falling back to session/load, whose
 // history replay is discarded because no turn is attached yet) or starts a new one.
-func (a *ACPAdapter) openSession(ctx context.Context, conn *acpConn, sessionID, cwd string) error {
+func (a *ACPAdapter) openSession(ctx context.Context, conn *acpConn, sessionID, cwd string, mcpServers []any) error {
 	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+	if mcpServers == nil {
+		mcpServers = []any{}
+	}
+	params := map[string]any{"cwd": cwd, "mcpServers": mcpServers}
 	if sessionID != "" {
 		params["sessionId"] = sessionID
 		raw, err := conn.callRaw(callCtx, "session/resume", params)
@@ -371,4 +386,56 @@ func (a *ACPAdapter) openSession(ctx context.Context, conn *acpConn, sessionID, 
 	conn.applySessionResult(raw)
 	conn.sessionID = strings.TrimSpace(r.SessionID)
 	return nil
+}
+
+// buildACPFallbackMCPServers encodes Vortex-managed built-in MCP servers (`vortex`,
+// `vortex_computer`) in ACP's `mcpServers` schema when clean-startup `--gemini-dir`
+// isolation is disabled or unavailable.
+func buildACPFallbackMCPServers(spec agent.Spec) []any {
+	var cfgs []domain.MCPServerConfig
+	if spec.Profile != nil && len(spec.Profile.MCPServers) > 0 {
+		for _, srv := range spec.Profile.MCPServers {
+			if srv.ID == "vortex" || srv.ID == "vortex_computer" {
+				cfgs = append(cfgs, srv)
+			}
+		}
+	} else if spec.Tools != nil && strings.TrimSpace(spec.Tools.Executable) != "" {
+		mcpArgs := []string{"mcp"}
+		if strings.TrimSpace(spec.Tools.DataDir) != "" {
+			mcpArgs = append(mcpArgs, "--data-dir", spec.Tools.DataDir)
+		}
+		cfgs = append(cfgs, domain.MCPServerConfig{
+			ID:        "vortex",
+			Transport: domain.MCPTransportStdio,
+			Command:   spec.Tools.Executable,
+			Args:      mcpArgs,
+		})
+	}
+	if len(cfgs) == 0 {
+		return nil
+	}
+	out := make([]any, 0, len(cfgs))
+	for _, srv := range cfgs {
+		if srv.Transport != "" && srv.Transport != domain.MCPTransportStdio {
+			continue
+		}
+		if strings.TrimSpace(srv.Command) == "" {
+			continue
+		}
+		args := srv.Args
+		if args == nil {
+			args = []string{}
+		}
+		envList := make([]map[string]string, 0, len(srv.Env))
+		for k, v := range srv.Env {
+			envList = append(envList, map[string]string{"name": k, "value": v})
+		}
+		out = append(out, map[string]any{
+			"name":    srv.ID,
+			"command": srv.Command,
+			"args":    args,
+			"env":     envList,
+		})
+	}
+	return out
 }
