@@ -692,6 +692,7 @@ func (h *VortexRelayHost) CreatePairingSession(ctx context.Context, opts Pairing
 		done:        make(chan struct{}),
 	}
 	var finishOnce sync.Once
+	var pairedDone atomic.Bool
 	settle := func(res *PairedPeerResult, serr error) {
 		finishOnce.Do(func() {
 			handle.mu.Lock()
@@ -702,18 +703,72 @@ func (h *VortexRelayHost) CreatePairingSession(ctx context.Context, opts Pairing
 		})
 	}
 	handle.cancelFn = func() {
+		if pairedDone.Load() {
+			return
+		}
 		settle(nil, errors.New("pairing cancelled"))
 		_ = ws.Close(1000, "Cancelled")
 	}
 
+	// Keep the pairing WebSocket and Cloudflare Durable Object awake for the
+	// full pairing TTL (avoiding idle NAT/edge drops and DO hibernation).
+	pingStop := make(chan struct{})
 	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingStop:
+				return
+			case <-ws.Done():
+				return
+			case <-ticker.C:
+				if pairedDone.Load() {
+					return
+				}
+				_ = ws.SendText(`{"t":"ping"}`)
+			}
+		}
+	}()
+
+	go func() {
+		var timerMu sync.Mutex
+		var doneTimer, closeTimer *time.Timer
+		exiting := false
 		defer func() {
+			close(pingStop)
+			timerMu.Lock()
+			exiting = true
+			if doneTimer != nil {
+				doneTimer.Stop()
+			}
+			if closeTimer != nil {
+				closeTimer.Stop()
+			}
+			timerMu.Unlock()
 			closeCode, closeReason, _ := ws.CloseInfo()
 			settle(nil, fmt.Errorf("pairing socket closed (%d): %s", closeCode, closeReason))
 			_ = ws.Close(1000, "Done")
 		}()
 		readySent := false
 		var activeSpake *Spake2Session
+		var sentPairDone atomic.Bool
+		finalizeSlot := func() {
+			if !sentPairDone.CompareAndSwap(false, true) {
+				return
+			}
+			_ = ws.SendText(`{"t":"pair_done"}`)
+			// Let the relay server close both sides with 1000 Paired instead of
+			// racing a host-initiated Close (which triggers 1001 Host closed pairing
+			// on Cloudflare PairingDO). Fall back after 3s if the server stays open.
+			timerMu.Lock()
+			if !exiting {
+				closeTimer = time.AfterFunc(3*time.Second, func() {
+					_ = ws.Close(1000, "Paired")
+				})
+			}
+			timerMu.Unlock()
+		}
 		for {
 			msg, rerr := ws.ReadMessage()
 			if rerr != nil {
@@ -733,6 +788,13 @@ func (h *VortexRelayHost) CreatePairingSession(ctx context.Context, opts Pairing
 				continue
 			}
 			t := headerString(frame, "t")
+			if pairedDone.Load() {
+				// Client closed after decrypting step 3 -> safe to burn the slot now.
+				if t == "pair_peer_left" {
+					finalizeSlot()
+				}
+				continue
+			}
 			switch t {
 			case "pair_ready":
 				if !readySent {
@@ -838,9 +900,15 @@ func (h *VortexRelayHost) CreatePairingSession(ctx context.Context, opts Pairing
 					},
 				})
 				_ = ws.SendText(string(step3))
-				_ = ws.SendText(`{"t":"pair_done"}`)
+				pairedDone.Store(true)
 				settle(&PairedPeerResult{Peer: peer, Credential: cred, SAS: res.SAS}, nil)
-				return
+				// Wait for the client to receive & decrypt step 3 (sending pair_peer_left
+				// upon closing) before burning the slot with pair_done, with a fallback timer.
+				timerMu.Lock()
+				if !exiting {
+					doneTimer = time.AfterFunc(2*time.Second, finalizeSlot)
+				}
+				timerMu.Unlock()
 			case "pair_error":
 				codeStr := headerString(frame, "code")
 				msgStr := headerString(frame, "message")

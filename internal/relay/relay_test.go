@@ -838,3 +838,196 @@ setTimeout(() => { void host.stop().then(() => process.exit(0)); }, 15000);
 		t.Fatalf("unexpected Go->TS HTTP response: %d %s", tsHTTPResp.StatusCode, string(tsHTTPBody))
 	}
 }
+
+// TestPairingWaitsForClientBeforeClosingHostSocket reproduces Cloudflare Workers
+// PairingDO's behavior where a premature host disconnect sends `1001: Host closed pairing`
+// to the client even if step 3 was just queued, verifying Host keeps the pairing socket
+// open until the client finishes decrypting step 3 and disconnects cleanly.
+func TestPairingWaitsForClientBeforeClosingHostSocket(t *testing.T) {
+	type cfSlot struct {
+		mu          sync.Mutex
+		host        net.Conn
+		hostMu      sync.Mutex
+		client      net.Conn
+		clientMu    sync.Mutex
+		step3Queued bool
+	}
+	var slotsMu sync.Mutex
+	slots := map[string]*cfSlot{}
+
+	writeFrame := func(conn net.Conn, m *sync.Mutex, op ws.OpCode, data []byte) error {
+		m.Lock()
+		defer m.Unlock()
+		return wsutil.WriteServerMessage(conn, op, data)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/agent":
+			conn, _, _, err := ws.UpgradeHTTP(r, w)
+			if err != nil {
+				return
+			}
+			var wmu sync.Mutex
+			go func() {
+				defer conn.Close()
+				for {
+					data, _, err := wsutil.ReadClientData(conn)
+					if err != nil {
+						return
+					}
+					var f map[string]any
+					if json.Unmarshal(data, &f) == nil && headerString(f, "t") == "register" {
+						_ = writeFrame(conn, &wmu, ws.OpText, []byte(`{"t":"registered","proto":3,"window":1048576}`))
+					}
+				}
+			}()
+		case "/pair/ws":
+			slotID := r.URL.Query().Get("slot")
+			role := r.URL.Query().Get("role")
+			conn, _, _, err := ws.UpgradeHTTP(r, w)
+			if err != nil {
+				return
+			}
+			slotsMu.Lock()
+			sl := slots[slotID]
+			if role == "host" {
+				sl = &cfSlot{host: conn}
+				slots[slotID] = sl
+			} else if sl == nil {
+				slotsMu.Unlock()
+				_ = wsutil.WriteServerMessage(conn, ws.OpText, []byte(`{"t":"pair_error","code":"EXPIRED_OR_INVALID","message":"missing"}`))
+				_ = conn.Close()
+				return
+			} else {
+				sl.mu.Lock()
+				sl.client = conn
+				sl.mu.Unlock()
+			}
+			slotsMu.Unlock()
+
+			exp := time.Now().Add(5 * time.Minute).UnixMilli()
+			if role == "host" {
+				_ = writeFrame(conn, &sl.hostMu, ws.OpText, []byte(fmt.Sprintf(`{"t":"pair_ready","role":"host","expiresAt":%d}`, exp)))
+				go func() {
+					defer func() {
+						// Reproduce Cloudflare PairingDO.onDisconnect(host): if client is still attached
+						// when host closes, immediately close client with 1001 Host closed pairing!
+						sl.mu.Lock()
+						cc := sl.client
+						sl.mu.Unlock()
+						if cc != nil {
+							_ = writeFrame(cc, &sl.clientMu, ws.OpClose, ws.NewCloseFrameBody(ws.StatusGoingAway, "Host closed pairing"))
+							_ = cc.Close()
+						}
+						_ = conn.Close()
+					}()
+					for {
+						data, _, err := wsutil.ReadClientData(conn)
+						if err != nil {
+							return
+						}
+						var f map[string]any
+						if json.Unmarshal(data, &f) != nil {
+							continue
+						}
+						switch headerString(f, "t") {
+						case "pair_msg":
+							// Simulate WAN latency before delivering step 3 to client.
+							payload, _ := f["payload"].(map[string]any)
+							if headerInt(payload, "step", 0) == 3 {
+								sl.mu.Lock()
+								sl.step3Queued = true
+								cc := sl.client
+								sl.mu.Unlock()
+								go func(target net.Conn, raw []byte) {
+									time.Sleep(120 * time.Millisecond)
+									sl.mu.Lock()
+									stillOpen := sl.client == target
+									sl.mu.Unlock()
+									if stillOpen && target != nil {
+										_ = writeFrame(target, &sl.clientMu, ws.OpText, raw)
+									}
+								}(cc, append([]byte(nil), data...))
+								continue
+							}
+							sl.mu.Lock()
+							cc := sl.client
+							sl.mu.Unlock()
+							if cc != nil {
+								_ = writeFrame(cc, &sl.clientMu, ws.OpText, data)
+							}
+						case "pair_done":
+							sl.mu.Lock()
+							cc := sl.client
+							sl.client = nil
+							sl.mu.Unlock()
+							if cc != nil {
+								_ = writeFrame(cc, &sl.clientMu, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, "Paired"))
+								_ = cc.Close()
+							}
+							_ = writeFrame(conn, &sl.hostMu, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, "Paired"))
+							return
+						}
+					}
+				}()
+			} else {
+				_ = writeFrame(conn, &sl.clientMu, ws.OpText, []byte(fmt.Sprintf(`{"t":"pair_ready","role":"client","expiresAt":%d}`, exp)))
+				_ = writeFrame(sl.host, &sl.hostMu, ws.OpText, []byte(`{"t":"pair_peer_joined","role":"client"}`))
+				go func() {
+					defer func() {
+						sl.mu.Lock()
+						if sl.client == conn {
+							sl.client = nil
+						}
+						sl.mu.Unlock()
+						_ = writeFrame(sl.host, &sl.hostMu, ws.OpText, []byte(`{"t":"pair_peer_left","role":"client","reason":"Client disconnected"}`))
+						_ = conn.Close()
+					}()
+					for {
+						data, _, err := wsutil.ReadClientData(conn)
+						if err != nil {
+							return
+						}
+						_ = writeFrame(sl.host, &sl.hostMu, ws.OpText, data)
+					}
+				}()
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	host, err := NewHost(HostOptions{
+		RelayURL:  srv.URL,
+		HostName:  "CF-DO Host",
+		PeerStore: NewMemoryPeerStore(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := host.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer host.Stop()
+
+	pair, err := host.CreatePairingSession(ctx, PairingSessionOptions{TTLSeconds: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliRes, err := PairWithQR(ctx, pair.QRURI, PairOptions{DeviceName: "Slow WAN Peer"})
+	if err != nil {
+		t.Fatalf("PairWithQR failed under Cloudflare DO timing: %v", err)
+	}
+	hostRes, err := pair.WaitForPeer(ctx)
+	if err != nil {
+		t.Fatalf("WaitForPeer failed: %v", err)
+	}
+	if cliRes.SAS != hostRes.SAS || cliRes.Credential.PeerID != hostRes.Peer.PeerID {
+		t.Fatalf("SAS/PeerID mismatch: client=%+v host=%+v", cliRes, hostRes)
+	}
+}
