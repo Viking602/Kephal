@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"strconv"
@@ -1331,6 +1332,9 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 	if computerPT, ok := s.classifyComputerMCPTool(title, e, running, interrupted, isErr, exitCode); ok {
 		return computerPT
 	}
+	if collabPT, ok := s.classifyVortexCollabMCPTool(title, e, running, interrupted, isErr, exitCode); ok {
+		return collabPT
+	}
 
 	if mcpObj, isMCP := formatMCPObjectTitle(title); isMCP {
 		verbRun, verbDone := "正在调用", "调用"
@@ -1598,6 +1602,116 @@ func (s *desktop) classifyComputerMCPTool(title string, e domain.Entry, running,
 	}
 	s.enrichToolResult(e, &pt, isErr, exitCode)
 	return pt, true
+}
+
+func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, running, interrupted, isErr bool, exitCode *int) (parsedTool, bool) {
+	low := strings.ToLower(strings.TrimSpace(title))
+	if strings.Contains(low, "vortex_computer") {
+		return parsedTool{}, false
+	}
+	isNativeAsk := low == "ask_question" || low == "askuserquestion" || low == "ask_user" || low == "request_user_input"
+	isVortex := strings.Contains(low, "mcp__vortex__") || strings.HasPrefix(low, "vortex ·") || strings.HasPrefix(low, "vortex/") || strings.HasPrefix(low, "vortex.")
+	if !isVortex && !isNativeAsk {
+		return parsedTool{}, false
+	}
+	zh := s.isZH()
+	icon := lucide.Users()
+	var verbRun, verbDone, obj string
+	switch {
+	case isNativeAsk || strings.Contains(low, "ask_user") || strings.Contains(low, "ask_question"):
+		icon = lucide.CircleHelp()
+		if zh {
+			verbRun, verbDone = "正在等待你的回答", "向你提问"
+		} else {
+			verbRun, verbDone = "Waiting for your answer", "Asked you a question"
+		}
+		obj = truncateInline(extractAskQuestionLabel(e.Text), 36)
+	case strings.Contains(low, "thread_list"):
+		icon = lucide.Users()
+		if zh {
+			verbRun, verbDone = "正在查看同项目会话", "查看同项目会话"
+		} else {
+			verbRun, verbDone = "Listing project sessions", "Listed project sessions"
+		}
+	case strings.Contains(low, "session_claim_files"):
+		icon = lucide.Lock()
+		if zh {
+			verbRun, verbDone = "正在锁定编辑文件", "锁定编辑文件"
+		} else {
+			verbRun, verbDone = "Claiming files", "Claimed files"
+		}
+		obj = truncateInline(extractJSONField(e.Text, "note"), 32)
+	case strings.Contains(low, "session_release_files"):
+		icon = lucide.Unlock()
+		if zh {
+			verbRun, verbDone = "正在释放文件锁", "释放文件锁"
+		} else {
+			verbRun, verbDone = "Releasing file claims", "Released file claims"
+		}
+	case strings.Contains(low, "message_send"):
+		icon = lucide.MessageSquare()
+		if zh {
+			verbRun, verbDone = "正在向协作会话发消息", "向协作会话发消息"
+		} else {
+			verbRun, verbDone = "Messaging peer session", "Messaged peer session"
+		}
+		obj = truncateInline(extractJSONField(e.Text, "text"), 32)
+	case strings.Contains(low, "session_messages"):
+		icon = lucide.Inbox()
+		if zh {
+			verbRun, verbDone = "正在读取协作消息", "读取协作消息"
+		} else {
+			verbRun, verbDone = "Reading peer messages", "Read peer messages"
+		}
+	default:
+		return parsedTool{}, false
+	}
+	lbl := verbDone
+	if running {
+		lbl = verbRun
+	}
+	if obj != "" {
+		lbl = lbl + " · " + obj
+	}
+	pt := parsedTool{
+		Category:      toolCatMCP,
+		Icon:          icon,
+		Label:         lbl,
+		VerbRunning:   verbRun,
+		VerbDone:      verbDone,
+		Object:        obj,
+		IsRunning:     running,
+		IsInterrupted: interrupted,
+		ExitCode:      exitCode,
+		Duration:      entryDuration(e, time.Now(), running),
+	}
+	s.enrichToolResult(e, &pt, isErr, exitCode)
+	return pt, true
+}
+
+func extractAskQuestionLabel(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var body struct {
+			Questions []struct {
+				Header   string `json:"header"`
+				Question string `json:"question"`
+			} `json:"questions"`
+		}
+		if json.Unmarshal([]byte(line), &body) == nil && len(body.Questions) > 0 {
+			q := body.Questions[0]
+			if h := strings.TrimSpace(q.Header); h != "" {
+				return h
+			}
+			if qt := strings.TrimSpace(q.Question); qt != "" {
+				return qt
+			}
+		}
+	}
+	return extractJSONField(raw, "question")
 }
 
 func firstNonEmptyStr(vals ...string) string {

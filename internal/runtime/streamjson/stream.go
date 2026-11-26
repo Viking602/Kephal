@@ -78,10 +78,31 @@ type SubagentStep struct {
 	Status   string `json:"status,omitempty"`
 }
 
+// ControlRequest represents an inbound host interaction request emitted by a
+// stream-json runtime (such as Claude Code's `control_request` / `can_use_tool`
+// for AskUserQuestion or tool permissions).
+type ControlRequest struct {
+	RequestID string
+	Subtype   string
+	ToolName  string
+	ItemID    string
+	Method    string
+	Summary   string
+	Input     json.RawMessage
+}
+
+// ControlResponder is optionally implemented by codecs that handle inbound
+// stream-json control_request frames by formatting the corresponding stdin
+// control_response payload for a user decision.
+type ControlResponder interface {
+	BuildControlResponse(req ControlRequest, decision string) any
+}
+
 type Event struct {
 	SessionID, Model string
 	Updates          []agent.Update
 	ChildSteps       []SubagentStep
+	ControlRequests  []ControlRequest
 	DeltaText        string
 	Usage            *domain.UsageMetrics
 	Result           *agent.Outcome
@@ -441,6 +462,47 @@ func (a Adapter) executeAttempt(
 	seenTools := make(map[string]struct{}, 8)
 	toolInputs := make(map[string]string, 8)
 	subagentSteps := make(map[string][]SubagentStep, 4)
+	type pendingControl struct {
+		req     ControlRequest
+		expires time.Time
+	}
+	pendingControls := make(map[string]pendingControl, 4)
+	buildControlReply := func(req ControlRequest, decision string) any {
+		if cr, ok := a.Codec.(ControlResponder); ok {
+			return cr.BuildControlResponse(req, decision)
+		}
+		behavior := "deny"
+		if decision == "accept" || decision == "acceptForSession" {
+			behavior = "allow"
+		}
+		return map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype":    "success",
+				"request_id": req.RequestID,
+				"response":   map[string]any{"behavior": behavior},
+			},
+		}
+	}
+	expireControls := func(now time.Time) {
+		for id, pc := range pendingControls {
+			if pc.expires.IsZero() || now.Before(pc.expires) {
+				continue
+			}
+			_ = proc.Write(buildControlReply(pc.req, "decline"))
+			_ = sink.ApprovalResolved(id, "expired")
+			delete(pendingControls, id)
+		}
+	}
+	cancelControls := func() {
+		for id, pc := range pendingControls {
+			_ = proc.Write(buildControlReply(pc.req, "decline"))
+			_ = sink.ApprovalResolved(id, "expired")
+			delete(pendingControls, id)
+		}
+	}
+	controlExpiryTick := time.NewTicker(time.Second)
+	defer controlExpiryTick.Stop()
 	activeModel := strings.TrimSpace(spec.Thread.Model)
 	if activeModel == "" {
 		activeModel = strings.TrimSpace(spec.Config.Model)
@@ -467,16 +529,29 @@ func (a Adapter) executeAttempt(
 	for {
 		select {
 		case <-ctx.Done():
+			cancelControls()
 			proc.Kill()
 			_ = proc.Wait()
 			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 		case <-awaitInit:
 			return agent.Result(domain.Failed, "The provider did not initialize its session before the timeout."), false
+		case now := <-controlExpiryTick.C:
+			if len(pendingControls) > 0 {
+				expireControls(now)
+			}
 		case c := <-controls:
-			if c.Kind == "cancel" {
+			switch c.Kind {
+			case "cancel":
+				cancelControls()
 				proc.Kill()
 				_ = proc.Wait()
 				return agent.Result(domain.Interrupted, "The managed provider process exited after interruption."), false
+			case "approval":
+				if pc, ok := pendingControls[c.ID]; ok {
+					delete(pendingControls, c.ID)
+					_ = proc.Write(buildControlReply(pc.req, c.Decision))
+					_ = sink.ApprovalResolved(c.ID, "resolved")
+				}
 			}
 		case packet, ok := <-packets:
 			if !ok {
@@ -534,6 +609,40 @@ func (a Adapter) executeAttempt(
 			if e.DeltaText != "" {
 				speed.RecordDelta(now, e.DeltaText)
 				sawStreamDelta = true
+			}
+			for _, cr := range e.ControlRequests {
+				if strings.TrimSpace(cr.RequestID) == "" {
+					continue
+				}
+				if len(pendingControls) >= 8 {
+					_ = proc.Write(buildControlReply(cr, "decline"))
+					continue
+				}
+				method := strings.TrimSpace(cr.Method)
+				if method == "" {
+					method = "item/commandExecution/requestApproval"
+				}
+				summary := strings.TrimSpace(cr.Summary)
+				if summary == "" {
+					summary = cr.ToolName
+				}
+				ttl := 5 * time.Minute
+				if method == "item/tool/requestUserInput" {
+					ttl = 10 * time.Minute
+				}
+				appr := agent.ApprovalRequest{
+					ID:        domain.ID(),
+					ItemID:    cr.ItemID,
+					Method:    method,
+					Summary:   agent.SafeText(summary, 8000),
+					Digest:    domain.Digest(cr.Input),
+					ExpiresAt: now.UTC().Add(ttl),
+				}
+				if err := sink.Approval(appr); err != nil {
+					_ = proc.Write(buildControlReply(cr, "decline"))
+					continue
+				}
+				pendingControls[appr.ID] = pendingControl{req: cr, expires: appr.ExpiresAt}
 			}
 			for _, st := range e.ChildSteps {
 				if st.ParentID == "" || st.Tool == "" {

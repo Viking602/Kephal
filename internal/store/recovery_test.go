@@ -115,7 +115,7 @@ func TestRecoveryUnblocksLegacyNeedsReconcileRuns(t *testing.T) {
 	run, _, err := db.Claim(ctx)
 	must(t, err)
 	must(t, db.Finish(ctx, run, domain.NeedsReconcile, "host", "legacy unknown", nil, Followup{}))
-	leased, err := db.IsLeased(thread.Worktree)
+	leased, err := db.IsLeased(thread.ID)
 	must(t, err)
 	if !leased {
 		t.Fatal("expected legacy needs_reconcile run to hold lease prior to recovery")
@@ -127,7 +127,7 @@ func TestRecoveryUnblocksLegacyNeedsReconcileRuns(t *testing.T) {
 	if recovered.State != domain.Interrupted {
 		t.Fatalf("legacy needs_reconcile state=%s, want interrupted", recovered.State)
 	}
-	leased, err = db.IsLeased(thread.Worktree)
+	leased, err = db.IsLeased(thread.ID)
 	must(t, err)
 	if leased {
 		t.Fatal("expected recovery to release legacy needs_reconcile lease")

@@ -33,6 +33,7 @@ func (s *Store) init(ctx context.Context) error {
 		"migrations/003_reviews.sql",
 		"migrations/004_tools.sql",
 		"migrations/005_plain_dirs.sql",
+		"migrations/006_thread_leases.sql",
 	}
 	if version > len(files) {
 		return fmt.Errorf("database version %d requires a newer vortex", version)

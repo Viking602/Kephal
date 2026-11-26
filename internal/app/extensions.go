@@ -398,6 +398,7 @@ func (a *App) materializeProfile(t domain.Thread, cfg domain.RuntimeConfig) *age
 		Runtime:            t.Runtime,
 		Settings:           extSettings,
 		ReadOnlyPlan:       readOnlyPlan,
+		EnableWorkspaceMCP: true,
 		ComputerUseEnabled: rtSettings.ComputerUse.Enabled,
 		EnableDesktopGuard: true,
 		CodexExe:           rtSettings.ConfigFor("codex").Executable,

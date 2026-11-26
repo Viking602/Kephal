@@ -980,7 +980,11 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	displaySrc := normSrc
 	pacing := false
 	snapped := false
-	snapNow := s.bgResumeSnap || remounted
+	sessionSnap := false
+	if v := s.sessions[t.ID]; v != nil {
+		sessionSnap = v.snapStreamOnEnter
+	}
+	snapNow := s.bgResumeSnap || remounted || sessionSnap
 	usePacer := p.Smoothing == lmarkdown.Silky || p.Animated || persist.pacer.liveSeen
 	if usePacer {
 		displaySrc, pacing, snapped = persist.pacer.stepWithOpts(now, normSrc, p.Animated, reduceMotion, snapNow)

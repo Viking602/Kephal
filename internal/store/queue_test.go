@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"testing"
 
@@ -138,6 +139,118 @@ func TestQueueEditCancelAndPromoteToSteer(t *testing.T) {
 	must(t, err)
 	if next.ID != r5.ID {
 		t.Fatalf("expected promoted %s ahead of %s, got %s", r5.ID, r4.ID, next.ID)
+	}
+}
+
+func TestClaimAllowsConcurrentSessionsInSameWorktree(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	must(t, err)
+	defer db.Close()
+
+	sharedDir := "/tmp/shared-akivili-main"
+	t1 := domain.Thread{ID: "thr-codex", ProjectID: "proj-1", Worktree: sharedDir, Runtime: "codex"}
+	t2 := domain.Thread{ID: "thr-agy", ProjectID: "proj-1", Worktree: sharedDir, Runtime: "agy"}
+	_, err = db.Command(ctx, "setup-conc", "hash", func(c *Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: "proj-1", Path: sharedDir}, sharedDir); err != nil {
+			return nil, err
+		}
+		if _, err := c.CreateThread(t1); err != nil {
+			return nil, err
+		}
+		return c.CreateThread(t2)
+	})
+	must(t, err)
+
+	enqueue := func(cmdID, threadID, text string) domain.Run {
+		t.Helper()
+		b, err := db.Command(ctx, cmdID, cmdID, func(c *Command) (any, error) {
+			return c.Enqueue(threadID, text, "agent", true)
+		})
+		must(t, err)
+		var r domain.Run
+		must(t, json.Unmarshal(b, &r))
+		return r
+	}
+
+	r1a := enqueue("c-1a", t1.ID, "session 1 first")
+	r1b := enqueue("c-1b", t1.ID, "session 1 second")
+	r2a := enqueue("c-2a", t2.ID, "session 2 first")
+
+	// First claim picks r1a on thread 1.
+	c1, _, err := db.Claim(ctx)
+	must(t, err)
+	if c1.ID != r1a.ID {
+		t.Fatalf("first claim got %s, want %s", c1.ID, r1a.ID)
+	}
+
+	// Second claim MUST immediately pick r2a on thread 2 even though both threads share the exact same Worktree!
+	c2, _, err := db.Claim(ctx)
+	must(t, err)
+	if c2.ID != r2a.ID {
+		t.Fatalf("second claim got %s, want %s (same-directory concurrent session)", c2.ID, r2a.ID)
+	}
+
+	// Third claim must wait because r1b belongs to already-busy thread 1.
+	if _, _, err := db.Claim(ctx); err != domain.ErrNotFound {
+		t.Fatalf("expected ErrNotFound while thread 1 is still active, got %v", err)
+	}
+
+	// Finishing thread 1 unblocks r1b while thread 2 remains independently leased.
+	must(t, db.Finish(ctx, c1, domain.Completed, "codex", "done", nil, Followup{}))
+	if leased2, err := db.IsLeased(t2.ID); err != nil || !leased2 {
+		t.Fatalf("expected thread 2 to remain leased, leased=%v err=%v", leased2, err)
+	}
+	c3, _, err := db.Claim(ctx)
+	must(t, err)
+	if c3.ID != r1b.ID {
+		t.Fatalf("third claim got %s, want %s", c3.ID, r1b.ID)
+	}
+}
+
+func TestMigrationV5ToV6ThreadLeases(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	// Build a schema v5 database with an active worktree-keyed lease, then reopen via Open()
+	// to verify 006_thread_leases.sql upgrades cleanly without data loss or FK violations.
+	db, err := Open(ctx, dir)
+	must(t, err)
+	_, err = db.Command(ctx, "mig-setup", "hash", func(c *Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: "p-mig", Path: "/repo/mig"}, "/repo/mig"); err != nil {
+			return nil, err
+		}
+		if _, err := c.CreateThread(domain.Thread{ID: "t-mig", ProjectID: "p-mig", Worktree: "/repo/mig"}); err != nil {
+			return nil, err
+		}
+		return c.Enqueue("t-mig", "hello", "agent", true)
+	})
+	must(t, err)
+	r, _, err := db.Claim(ctx)
+	must(t, err)
+	// Revert leases table back to v5 layout and user_version=5 to test the real upgrade path.
+	must(t, db.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DROP TABLE leases`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE leases (worktree TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE REFERENCES runs(id))`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO leases(worktree, run_id) VALUES(?, ?)`, "/repo/mig", r.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`PRAGMA user_version=5`)
+		return err
+	}))
+	must(t, db.Close())
+
+	upgraded, err := Open(ctx, dir)
+	must(t, err)
+	defer upgraded.Close()
+
+	leased, err := upgraded.IsLeased("t-mig")
+	must(t, err)
+	if !leased {
+		t.Fatal("expected v5 worktree lease to migrate cleanly to v6 thread_id lease")
 	}
 }
 

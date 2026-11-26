@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,11 +147,22 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			if bridged, ok := a.prepareSessionInput(t, r); ok {
 				spec.Run.Input = bridged
 			}
+			spec.Run.Input = a.appendSharedWorkspaceContext(ctx, t, spec.Run.Input)
 		}
 		if r.Kind == "agent" {
 			var revoke func()
 			spec.Tools, revoke = a.issueTools(r)
 			defer revoke()
+			defer a.cancelHostAsksForRun(r.ID)
+			hasWorkspaceMCP := spec.Tools != nil && !(strings.EqualFold(t.Runtime, "claude") &&
+				domain.EffectiveMode(t.PermissionMode, rtCfg.Mode) == domain.ModeApprovalRequired)
+			spec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, spec.Run.Input)
+			if a.collab != nil {
+				defer func() {
+					a.collab.ReleaseAllForThread(t.ID)
+					a.collab.ClearRunWakeBudget(r.ID)
+				}()
+			}
 		}
 		outcome = adapter.Execute(ctx, spec, sink, controls)
 		if r.Kind == "agent" && turnBase.HasGit {

@@ -89,7 +89,6 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	s.flushDraft(prevSelected)
 	s.closeSessionSidePanels()
 	s.selected, s.project, s.prefs.Thread = t.ID, t.ProjectID, t.ID
-	s.snapshot.Approvals = nil
 	s.target.Store(t.ID)
 	s.notice = ""
 	s.wake()

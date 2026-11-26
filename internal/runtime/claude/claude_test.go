@@ -418,3 +418,59 @@ func TestParseInitCatalogDecodesModelsAndCommands(t *testing.T) {
 		t.Fatalf("unexpected plugin command: %+v", cmds[1])
 	}
 }
+
+func TestDecodeClaudeControlRequestAskUserQuestionAndResponse(t *testing.T) {
+	codec := Codec{}
+	raw := json.RawMessage(`{
+		"type": "control_request",
+		"request_id": "req-ask-1",
+		"request": {
+			"subtype": "can_use_tool",
+			"tool_name": "AskUserQuestion",
+			"tool_use_id": "toolu_ask_1",
+			"input": {
+				"questions": [
+					{
+						"header": "Target",
+						"question": "Which modules should we update?",
+						"multiSelect": true,
+						"options": [
+							{"label": "Sync", "description": "Keep background sessions synced"},
+							{"label": "Ask", "description": "Register ask_user tool"}
+						]
+					}
+				]
+			}
+		}
+	}`)
+	ev, err := codec.Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode control_request failed: %v", err)
+	}
+	if len(ev.ControlRequests) != 1 {
+		t.Fatalf("expected 1 control request, got %+v", ev.ControlRequests)
+	}
+	cr := ev.ControlRequests[0]
+	if cr.RequestID != "req-ask-1" || cr.Method != "item/tool/requestUserInput" {
+		t.Fatalf("unexpected control request: %+v", cr)
+	}
+	if !strings.Contains(cr.Summary, `"multiSelect":true`) || !strings.Contains(cr.Summary, `"Sync"`) {
+		t.Fatalf("unexpected normalized summary: %s", cr.Summary)
+	}
+
+	reply := codec.BuildControlResponse(cr, `answer:{"q1":["Sync","Ask"]}`)
+	b, err := json.Marshal(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.Contains(s, `"behavior":"allow"`) || !strings.Contains(s, `"Which modules should we update?":"Sync, Ask"`) {
+		t.Fatalf("unexpected AskUserQuestion control_response: %s", s)
+	}
+
+	declined := codec.BuildControlResponse(cr, "decline")
+	db, _ := json.Marshal(declined)
+	if !strings.Contains(string(db), `"behavior":"deny"`) {
+		t.Fatalf("expected deny on decline, got %s", string(db))
+	}
+}

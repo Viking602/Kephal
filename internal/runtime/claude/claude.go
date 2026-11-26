@@ -327,6 +327,8 @@ func formatClaudeTodoPlan(rawInput json.RawMessage) (string, string, bool) {
 func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 	var m struct {
 		Type, Subtype, Model string
+		RequestID            string          `json:"request_id"`
+		Request              json.RawMessage `json:"request"`
 		Result               json.RawMessage `json:"result"`
 		SessionID            string          `json:"session_id"`
 		ParentToolUseID      string          `json:"parent_tool_use_id"`
@@ -725,6 +727,11 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 			if um, ok := m.Event.Usage.toMetrics(); ok {
 				out.Usage = d.mergeMsgUsage(d.activeMsgID, um)
 			}
+		}
+
+	case "control_request":
+		if cr, ok := decodeClaudeControlRequest(m.RequestID, m.Request); ok {
+			out.ControlRequests = append(out.ControlRequests, cr)
 		}
 
 	case "tool_progress":

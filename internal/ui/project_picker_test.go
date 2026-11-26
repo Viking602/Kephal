@@ -298,3 +298,46 @@ func TestProjectPickerEnterNavigatesDirectories(t *testing.T) {
 		t.Fatalf("expected ArrowUp from row 0 to clear highlight (-1), got %d", s.picker.dirIndex)
 	}
 }
+
+func TestProjectPickerCreateViewLayout(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.openProjectPicker()
+	s.enterPickerMode(pickerModeCreate)
+	s.picker.nameOrURL = ""
+	s.picker.destParent = "/Users/viking/GolandProjects/"
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	nameIn, okName := tt.AccessByRole(ui.RoleTextField, s.tr("Project name"))
+	if !okName {
+		t.Fatalf("missing Project name text input, texts=%v", tt.Texts())
+	}
+	destIn, okDest := tt.AccessByRole(ui.RoleTextField, s.tr("Create in"))
+	if !okDest {
+		t.Fatalf("missing Create in text input")
+	}
+	t.Logf("nameIn bounds=%+v placeholder=%q | destIn bounds=%+v", nameIn.Bounds, nameIn.Placeholder, destIn.Bounds)
+	if nameIn.Bounds.W < 340 {
+		t.Fatalf("expected Project name input to fill top header width (>=340px), got %.1fpx", nameIn.Bounds.W)
+	}
+	if nameIn.Bounds.H < 26 {
+		t.Fatalf("expected Project name input height >= 26px to prevent CJK/descender clipping, got %.1fpx", nameIn.Bounds.H)
+	}
+	if destIn.Bounds.H < 20 {
+		t.Fatalf("expected Create in input height >= 20px to prevent CJK/descender clipping, got %.1fpx", destIn.Bounds.H)
+	}
+	if nameIn.Placeholder != "输入新项目名称（如 my-app）" {
+		t.Fatalf("expected clean placeholder without misleading ellipsis, got %q", nameIn.Placeholder)
+	}
+	if dir := os.Getenv("AKIVLI_PICKER_SNAPSHOT"); dir != "" {
+		saveSnapshot(t, dir, "picker-create-clean", tt)
+	}
+}

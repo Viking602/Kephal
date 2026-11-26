@@ -214,8 +214,12 @@ func (c *acpConn) answerIdle(m rpcMsg) {
 	if len(m.ID) == 0 {
 		return
 	}
-	if m.Method == "session/request_permission" {
+	switch m.Method {
+	case "session/request_permission":
 		_ = c.respond(m.ID, map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
+		return
+	case "session/request_user_input", "session/ask_question", "ask_question", "item/tool/requestUserInput":
+		_ = c.respond(m.ID, map[string]any{"answers": map[string]any{}, "cancelled": true})
 		return
 	}
 	_ = c.respondError(m.ID, rpcMethodNotFound, "Method not supported by Vortex: "+m.Method)

@@ -19,6 +19,7 @@ func (a *App) changeRun(method, id string, commit commitCommand) (any, error) {
 		return r, err
 	})
 	if err == nil && r.State == domain.Cancelling {
+		a.cancelHostAsksForRun(id)
 		if controls := a.active[id]; controls != nil {
 			offer(controls, agent.Control{Kind: "cancel"})
 		}
@@ -88,6 +89,13 @@ func (a *App) decide(p ApprovalParams, commit commitCommand) (any, error) {
 	approval, err := a.db.Approval(p.ID)
 	if err != nil {
 		return nil, err
+	}
+	if a.isHostAskApproval(p.ID) {
+		result, err := commit(func(c *store.Command) (any, error) { return c.Decide(p.ID, p.Digest, p.Decision) })
+		if err == nil {
+			a.deliverHostAskDecision(p.ID, p.Decision)
+		}
+		return result, err
 	}
 	controls := a.active[approval.RunID]
 	if controls == nil || len(controls) >= cap(controls)-1 {

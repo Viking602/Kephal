@@ -122,6 +122,10 @@ func backfillRunTimings(q reader, runs []domain.Run) {
 }
 
 func (s *Store) Snapshot(ctx context.Context, thread string) (domain.Snapshot, error) {
+	return s.SnapshotWithExtras(ctx, thread, nil)
+}
+
+func (s *Store) SnapshotWithExtras(ctx context.Context, thread string, extraThreads []string) (domain.Snapshot, error) {
 	var out domain.Snapshot
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -157,8 +161,48 @@ func (s *Store) Snapshot(ctx context.Context, thread string) (domain.Snapshot, e
 	if err != nil {
 		return out, err
 	}
+	// Include timelines for every non-selected thread that is actively running or
+	// explicitly reported dirty by recent events, so background sessions keep
+	// streaming smoothly in memory and never bulk-dump when the user switches back.
+	const maxExtraTimelines = 16
+	extraSet := make(map[string]struct{}, len(extraThreads)+4)
+	extraOrder := make([]string, 0, len(extraThreads)+4)
+	addExtra := func(tid string) {
+		if tid == "" || tid == thread || len(extraOrder) >= maxExtraTimelines {
+			return
+		}
+		if _, exists := extraSet[tid]; exists {
+			return
+		}
+		extraSet[tid] = struct{}{}
+		extraOrder = append(extraOrder, tid)
+	}
+	for _, r := range out.Runs {
+		switch r.State {
+		case domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
+			addExtra(r.ThreadID)
+		}
+	}
+	for _, tid := range extraThreads {
+		addExtra(tid)
+	}
+	if len(extraOrder) > 0 {
+		out.ExtraTimelines = make(map[string]domain.ThreadTimeline, len(extraOrder))
+		for _, tid := range extraOrder {
+			entries, hasOlder, terr := timeline(tx, tid, 0)
+			if terr != nil {
+				return out, terr
+			}
+			out.ExtraTimelines[tid] = domain.ThreadTimeline{
+				Entries:  entries,
+				HasOlder: hasOlder,
+			}
+		}
+	}
+	// Return all pending approvals across threads so sidebar indicators stay live
+	// and switching to a session with a pending question/approval renders immediately.
 	out.Approvals, err = many[domain.Approval](tx, `SELECT approvals.data FROM approvals JOIN runs ON runs.id=approvals.run_id
-		WHERE runs.thread_id=? AND approvals.state='pending'`, thread)
+		WHERE approvals.state='pending' ORDER BY approvals.id`)
 	if err != nil {
 		return out, err
 	}

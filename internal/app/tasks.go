@@ -105,7 +105,7 @@ func (a *App) acceptTask(ctx context.Context, id string, commit commitCommand) (
 	if err != nil {
 		return nil, err
 	}
-	if locked, err := a.db.IsLeased(t.Worktree); err != nil || locked {
+	if locked, err := a.db.IsLeased(t.ID); err != nil || locked {
 		if err != nil {
 			return nil, err
 		}

@@ -2,6 +2,7 @@ package agy
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -127,6 +128,15 @@ func runFakeACPServer() {
 					}})
 					res := <-responses
 					logf("permission-response %s", string(res))
+				case "question":
+					send(map[string]any{"jsonrpc": "2.0", "id": "ask-1", "method": "session/ask_question", "params": map[string]any{
+						"sessionId": sid,
+						"questions": []map[string]any{
+							{"question": "Choose modules", "is_multi_select": true, "options": []string{"Sync", "Ask"}},
+						},
+					}})
+					res := <-responses
+					logf("question-response %s", string(res))
 				case "cancel":
 					<-cancels
 					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "cancelled"}})
@@ -442,5 +452,48 @@ func TestACPToolUpdateContentArrayDiffAndExitCode(t *testing.T) {
 	c2 := byID["c2"]
 	if c2.Status != "completed" || !strings.Contains(c2.Text, "@@ -2,1 +2,1 @@") || !strings.Contains(c2.Text, "+Y") {
 		t.Fatalf("c2 = %+v", c2)
+	}
+}
+
+func TestACPAskQuestionRoundTrip(t *testing.T) {
+	a := NewACPAdapter("")
+	defer a.Close()
+
+	spec, logPath := fakeACPSpec(t, "question", domain.Thread{ID: "thr-ask"})
+	sink := newRecordingSink()
+	controls := make(chan agent.Control, 4)
+
+	done := make(chan agent.Outcome, 1)
+	go func() {
+		done <- a.Execute(context.Background(), spec, sink, controls)
+	}()
+
+	var req agent.ApprovalRequest
+	select {
+	case req = <-sink.approvals:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ACP question approval")
+	}
+	if req.Method != "item/tool/requestUserInput" {
+		t.Fatalf("expected item/tool/requestUserInput, got %q", req.Method)
+	}
+	if !strings.Contains(req.Summary, `"multiSelect":true`) || !strings.Contains(req.Summary, `"label":"Sync"`) {
+		t.Fatalf("unexpected question summary: %s", req.Summary)
+	}
+
+	controls <- agent.Control{Kind: "approval", ID: req.ID, Decision: `answer:{"q1":["Sync","Ask"]}`}
+
+	select {
+	case out := <-done:
+		if out.State != domain.Completed {
+			t.Fatalf("expected completed outcome, got %+v", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ACP turn completion")
+	}
+
+	log := readLog(t, logPath)
+	if !strings.Contains(log, "question-response") || !strings.Contains(log, `"Sync"`) || !strings.Contains(log, `"Ask"`) {
+		t.Fatalf("expected ACP server to receive structured answers, log:\n%s", log)
 	}
 }

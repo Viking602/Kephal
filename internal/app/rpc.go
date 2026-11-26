@@ -20,7 +20,10 @@ type ProbeParams struct {
 	CachedOnly bool   `json:"CachedOnly,omitempty"`
 }
 
-type ThreadParams struct{ ThreadID string }
+type ThreadParams struct {
+	ThreadID     string
+	ExtraThreads []string `json:"ExtraThreads,omitempty"`
+}
 type ProjectParams struct {
 	Path    string
 	InitGit bool
@@ -120,7 +123,7 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return a.db.Snapshot(ctx, p.ThreadID)
+		return a.db.SnapshotWithExtras(ctx, p.ThreadID, p.ExtraThreads)
 	case "events":
 		p, err := params[EventsParams](req)
 		if err != nil {

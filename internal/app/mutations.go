@@ -564,12 +564,12 @@ func (a *App) saveFile(p SaveParams, commit commitCommand) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	locked, err := a.db.IsLeased(t.Worktree)
+	locked, err := a.db.IsLeased(t.ID)
 	if err != nil {
 		return nil, err
 	}
 	if locked {
-		return nil, fmt.Errorf("%w: the worktree is in use by a run", domain.ErrConflict)
+		return nil, fmt.Errorf("%w: the session is in use by a run", domain.ErrConflict)
 	}
 	file, err := workspace.SaveFile(t.Worktree, p.Path, p.Digest, p.Text)
 	if err != nil {

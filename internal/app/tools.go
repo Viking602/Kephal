@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
@@ -102,10 +103,25 @@ func (a *App) revokeThreadTokens(threadIDs []string) {
 type ToolParams struct {
 	Token, ID, TaskID, Target, Key, Text, Name string
 	Revision                                   int
+	Paths                                      []string        `json:"Paths,omitempty"`
+	Note                                       string          `json:"Note,omitempty"`
+	Wake                                       bool            `json:"Wake,omitempty"`
+	UnreadOnly                                 *bool           `json:"UnreadOnly,omitempty"`
+	WaitSeconds                                int             `json:"WaitSeconds,omitempty"`
+	Questions                                  json.RawMessage `json:"Questions,omitempty"`
 }
 
 type ToolThread struct {
-	ID, Title, Runtime, ProjectID string
+	ID            string   `json:"id"`
+	Title         string   `json:"title"`
+	Runtime       string   `json:"runtime"`
+	ProjectID     string   `json:"project_id"`
+	Worktree      string   `json:"worktree,omitempty"`
+	IsSelf        bool     `json:"is_self,omitempty"`
+	Active        bool     `json:"active"`
+	State         string   `json:"state"`
+	ClaimedFiles  []string `json:"claimed_files,omitempty"`
+	RecentSummary string   `json:"recent_summary,omitempty"`
 }
 
 func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
@@ -124,19 +140,110 @@ func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := []ToolThread{}
+		var selfThread domain.Thread
+		for _, t := range snap.Threads {
+			if t.ID == thread {
+				selfThread = t
+				break
+			}
+		}
 		allowed := map[string]bool{thread: true}
 		for _, task := range snap.Tasks {
-			for _, participant := range []string{task.SourceThreadID, task.TargetThreadID, task.WorkerThreadID} {
-				allowed[participant] = true
+			if inTask(task, thread) {
+				for _, participant := range []string{task.SourceThreadID, task.TargetThreadID, task.WorkerThreadID} {
+					allowed[participant] = true
+				}
 			}
 		}
 		for _, t := range snap.Threads {
-			if allowed[t.ID] {
-				out = append(out, ToolThread{ID: t.ID, Title: t.Title, Runtime: t.Runtime, ProjectID: t.ProjectID})
+			if selfThread.ProjectID != "" && t.ProjectID == selfThread.ProjectID {
+				allowed[t.ID] = true
 			}
 		}
+		activeRunByThread := make(map[string]domain.Run, len(snap.Runs))
+		latestRunByThread := make(map[string]domain.Run, len(snap.Runs))
+		for _, runItem := range snap.Runs {
+			if runItem.State == domain.Running || runItem.State == domain.Dispatching || runItem.State == domain.Cancelling {
+				activeRunByThread[runItem.ThreadID] = runItem
+			}
+			prev, has := latestRunByThread[runItem.ThreadID]
+			if !has || runItem.CreatedAt.After(prev.CreatedAt) {
+				latestRunByThread[runItem.ThreadID] = runItem
+			}
+		}
+		var claimsByThread map[string][]string
+		if a.collab != nil && selfThread.Worktree != "" {
+			claimsByThread = a.collab.ClaimsByThread(selfThread.Worktree, a.isThreadActive)
+		}
+		out := make([]ToolThread, 0, len(allowed))
+		for _, t := range snap.Threads {
+			if !allowed[t.ID] {
+				continue
+			}
+			ar, active := activeRunByThread[t.ID]
+			state := "idle"
+			summary := ""
+			if active {
+				state = "running"
+				summary = truncateRunes(strings.Join(strings.Fields(ar.Input), " "), 120)
+			} else if lr, ok := latestRunByThread[t.ID]; ok {
+				summary = truncateRunes(strings.Join(strings.Fields(lr.Input), " "), 120)
+			}
+			var claimed []string
+			if claimsByThread != nil {
+				claimed = claimsByThread[t.ID]
+			}
+			out = append(out, ToolThread{
+				ID:            t.ID,
+				Title:         t.Title,
+				Runtime:       t.Runtime,
+				ProjectID:     t.ProjectID,
+				Worktree:      t.Worktree,
+				IsSelf:        t.ID == thread,
+				Active:        active,
+				State:         state,
+				ClaimedFiles:  claimed,
+				RecentSummary: summary,
+			})
+		}
 		return out, nil
+	case "tool.session_claim_files":
+		if a.collab == nil {
+			return nil, domain.ErrInvalid
+		}
+		t, err := a.db.Thread(thread)
+		if err != nil {
+			return nil, err
+		}
+		return a.collab.ClaimFiles(t.Worktree, t.ID, t.Title, t.Runtime, p.Paths, p.Note, a.isThreadActive)
+	case "tool.session_release_files":
+		if a.collab == nil {
+			return nil, domain.ErrInvalid
+		}
+		t, err := a.db.Thread(thread)
+		if err != nil {
+			return nil, err
+		}
+		return a.collab.ReleaseFiles(t.Worktree, t.ID, p.Paths), nil
+	case "tool.session_messages":
+		if a.collab == nil {
+			return PeerMessagesResult{Messages: []PeerMessage{}}, nil
+		}
+		unreadOnly := true
+		if p.UnreadOnly != nil {
+			unreadOnly = *p.UnreadOnly
+		}
+		if unreadOnly && p.WaitSeconds > 0 {
+			wait := time.Duration(p.WaitSeconds) * time.Second
+			return a.collab.WaitPeerMessages(ctx, thread, strings.TrimSpace(p.Target), wait), nil
+		}
+		return a.collab.ReadPeerMessages(thread, strings.TrimSpace(p.Target), unreadOnly), nil
+	case "tool.ask_user":
+		return a.toolAskUser(ctx, p, r)
+	case "tool.ask_user_wait":
+		return a.toolAskUserWait(ctx, p, r)
+	case "tool.ask_user_cancel":
+		return a.toolAskUserCancel(p, r)
 	case "tool.task_status":
 		task, err := a.db.Task(p.ID)
 		if err != nil || !inTask(task, thread) {
@@ -193,6 +300,9 @@ func (a *App) toolReadArtifact(thread string, p ToolParams) (any, error) {
 }
 
 func (a *App) toolWrite(ctx context.Context, method string, p ToolParams, r domain.Run) (any, error) {
+	if method == "tool.message_send" && strings.TrimSpace(p.TaskID) == "" {
+		return a.toolSendPeerMessage(ctx, p, r)
+	}
 	if p.Key == "" || len(p.Key) > 128 || strings.TrimSpace(p.Text) == "" || len(p.Text) > 20<<10 {
 		return nil, domain.ErrInvalid
 	}
@@ -229,4 +339,65 @@ func (a *App) toolWrite(ctx context.Context, method string, p ToolParams, r doma
 		})
 	}
 	return nil, domain.ErrInvalid
+}
+
+func (a *App) toolSendPeerMessage(ctx context.Context, p ToolParams, r domain.Run) (any, error) {
+	text := strings.TrimSpace(p.Text)
+	targetID := strings.TrimSpace(p.Target)
+	if targetID == "" || targetID == r.ThreadID || text == "" || len(text) > 20<<10 {
+		return nil, domain.ErrInvalid
+	}
+	if a.collab == nil {
+		return nil, domain.ErrInvalid
+	}
+	sender, err := a.db.Thread(r.ThreadID)
+	if err != nil {
+		return nil, domain.ErrNotFound
+	}
+	target, err := a.db.Thread(targetID)
+	if err != nil {
+		return nil, domain.ErrNotFound
+	}
+	if sender.ProjectID == "" || sender.ProjectID != target.ProjectID {
+		return nil, domain.ErrNotFound
+	}
+
+	msg := a.collab.SendPeerMessage(PeerMessage{
+		ProjectID:    sender.ProjectID,
+		FromThreadID: sender.ID,
+		FromTitle:    sender.Title,
+		FromRuntime:  sender.Runtime,
+		ToThreadID:   target.ID,
+		Text:         text,
+	})
+
+	if p.Wake && a.collab.AllowPeerWake(r.ID, target.ID) {
+		senderLabel := strings.TrimSpace(sender.Title)
+		if senderLabel == "" {
+			senderLabel = sender.ID
+		}
+		note := fmt.Sprintf("[Peer message from %s (runtime=%s, thread_id=%s)]\n%s\n\nPlease reply directly to thread_id=%q via vortex.message_send (with wake=false) so both sessions stay coordinated.",
+			senderLabel, sender.Runtime, sender.ID, text, sender.ID)
+		if activeRun, err := a.db.ActiveRun(target.ID); err == nil && activeRun.State == domain.Running && target.Runtime == "codex" {
+			a.mu.Lock()
+			controls := a.active[activeRun.ID]
+			a.mu.Unlock()
+			if controls != nil && len(controls) < cap(controls)-1 {
+				select {
+				case controls <- agent.Control{Kind: "steer", ID: "peer-" + msg.ID, Text: note}:
+					msg.WokeTarget = true
+				default:
+				}
+			}
+		} else if !a.isThreadActive(target.ID) {
+			cmdKey := "peer-wake/" + msg.ID
+			fp := domain.Digest([]byte(target.ID + "\x00" + note))
+			if _, err := a.db.Command(ctx, cmdKey, fp, func(c *store.Command) (any, error) {
+				return c.Enqueue(target.ID, note, "agent", false)
+			}); err == nil {
+				msg.WokeTarget = true
+			}
+		}
+	}
+	return msg, nil
 }

@@ -1212,21 +1212,46 @@ type userInputOption struct {
 }
 
 type userInputQuestion struct {
-	ID       string            `json:"id"`
-	Header   string            `json:"header"`
-	Question string            `json:"question"`
-	IsOther  bool              `json:"isOther"`
-	IsSecret bool              `json:"isSecret"`
-	Options  []userInputOption `json:"options"`
+	ID            string            `json:"id"`
+	Header        string            `json:"header"`
+	Question      string            `json:"question"`
+	IsOther       bool              `json:"isOther"`
+	MultiSelect   bool              `json:"multiSelect"`
+	MultiSelectSn bool              `json:"multi_select"`
+	IsMultiSelect bool              `json:"is_multi_select"`
+	IsSecret      bool              `json:"isSecret"`
+	Options       []userInputOption `json:"options"`
+}
+
+func (q userInputQuestion) isMulti() bool {
+	return q.MultiSelect || q.MultiSelectSn || q.IsMultiSelect
 }
 
 type userInputDraftState struct {
 	selected map[string]string
+	multi    map[string]map[string]bool
 	custom   map[string]string
 }
 
+func (d *userInputDraftState) hasAnswer(qid string, multi bool) bool {
+	if strings.TrimSpace(d.custom[qid]) != "" {
+		return true
+	}
+	if multi {
+		for _, on := range d.multi[qid] {
+			if on {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.TrimSpace(d.selected[qid]) != ""
+}
+
 // userInputApprovalCard renders an interactive multi-question form for Codex's
-// `item/tool/requestUserInput` server request.
+// `item/tool/requestUserInput`, Vortex MCP `ask_user`, AGY ACP questions, and
+// Claude Code `AskUserQuestion` requests (supporting single-select, multi-select,
+// and custom free-text answers).
 func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Approval) {
 	var body struct {
 		Questions []userInputQuestion `json:"questions"`
@@ -1249,16 +1274,31 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 	draft := ui.Local(card, "draft", func() userInputDraftState {
 		return userInputDraftState{
 			selected: make(map[string]string, len(body.Questions)),
+			multi:    make(map[string]map[string]bool, len(body.Questions)),
 			custom:   make(map[string]string, len(body.Questions)),
 		}
 	})
+	if draft.multi == nil {
+		draft.multi = make(map[string]map[string]bool, len(body.Questions))
+	}
+
+	answeredCount := 0
+	for qi, q := range body.Questions {
+		qid := q.ID
+		if qid == "" {
+			qid = fmt.Sprintf("q-%d", qi)
+		}
+		if draft.hasAnswer(qid, q.isMulti()) {
+			answeredCount++
+		}
+	}
 
 	card.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, lucide.CircleHelp()).FontSize(16).TextColor(p.Accent).Shrink(0)
 			ui.Text(c, s.tr("Input requested")).FontSize(13.5).FontWeight(640).TextColor(p.Text)
-			if len(body.Questions) > 0 {
-				ui.Text(c, fmt.Sprintf("· %s 1 / %d", s.tr("Question"), len(body.Questions))).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle)
+			if len(body.Questions) > 1 {
+				ui.Text(c, "· "+fmt.Sprintf(s.tr("%d / %d answered"), answeredCount, len(body.Questions))).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle)
 			} else {
 				display.Tag(c, s.tr("Question"), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
 			}
@@ -1277,6 +1317,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 					if qid == "" {
 						qid = fmt.Sprintf("q-%d", qi)
 					}
+					isMulti := q.isMulti()
 					ui.Column(c.Key(fmt.Sprintf("uiq-%s-%d", a.ID, qi))).FillWidth().Gap(6).Children(func() {
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 							if q.Header != "" {
@@ -1285,14 +1326,25 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 									ui.Text(c, q.Header).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
 								})
 							}
-							ui.Text(c, q.Question).FontSize(12.5).FontWeight(560).TextColor(p.Text).MinWidth(0).Grow(1)
+							if isMulti {
+								ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
+									Background(p.SurfaceHover).Border(1, p.BorderSubtle).Children(func() {
+									ui.Text(c, s.tr("Multi-select")).FontSize(10).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+								})
+							}
+							ui.Text(c, q.Question).FontSize(12.5).FontWeight(560).LineHeight(1.4).TextColor(p.Text).MinWidth(0).Grow(1)
 						})
 
 						if len(q.Options) > 0 {
 							ui.Column(c).FillWidth().Gap(4).Children(func() {
 								for oi, opt := range q.Options {
 									optLbl := opt.Label
-									isSel := draft.selected[qid] == optLbl
+									isSel := false
+									if isMulti {
+										isSel = draft.multi[qid][optLbl]
+									} else {
+										isSel = draft.selected[qid] == optLbl
+									}
 									bg := p.Surface
 									bd := p.Border
 									if !p.Nebula {
@@ -1310,7 +1362,16 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 										btn.Background(p.SurfaceHover)
 									}
 									btn.Children(func() {
-										if isSel {
+										if isMulti {
+											if isSel {
+												ui.Box(c).Size(15, 15).Radius(4.5).Center().Shrink(0).
+													Background(p.Accent).Border(1.5, p.Accent).Children(func() {
+													ui.Icon(c, lucide.Check()).FontSize(10).TextColor(p.AccentFg)
+												})
+											} else {
+												ui.Box(c).Size(15, 15).Radius(4.5).Shrink(0).Border(1.5, p.BorderStrong)
+											}
+										} else if isSel {
 											ui.Box(c).Size(15, 15).Radius(7.5).Center().Shrink(0).
 												Background(p.Accent.Alpha(0.22)).Border(1.5, p.Accent).Children(func() {
 												ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(p.Accent)
@@ -1319,14 +1380,25 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 											ui.Box(c).Size(15, 15).Radius(7.5).Shrink(0).Border(1.5, p.BorderStrong)
 										}
 										ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-											ui.Text(c, optLbl).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
+											ui.Text(c, optLbl).FontSize(12.5).FontWeight(540).LineHeight(1.35).TextColor(p.Text).MaxLines(2).Ellipsis("…")
 											if opt.Description != "" {
-												ui.Text(c, opt.Description).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
+												ui.Text(c, opt.Description).FontSize(11.5).LineHeight(1.35).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
 											}
 										})
 									}).OnClick(func() {
-										draft.selected[qid] = optLbl
-										draft.custom[qid] = ""
+										if isMulti {
+											if draft.multi[qid] == nil {
+												draft.multi[qid] = make(map[string]bool, len(q.Options))
+											}
+											if draft.multi[qid][optLbl] {
+												delete(draft.multi[qid], optLbl)
+											} else {
+												draft.multi[qid][optLbl] = true
+											}
+										} else {
+											draft.selected[qid] = optLbl
+											draft.custom[qid] = ""
+										}
 									})
 								}
 							})
@@ -1351,7 +1423,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 							}
 							if val != draft.custom[qid] {
 								draft.custom[qid] = val
-								if strings.TrimSpace(val) != "" {
+								if !isMulti && strings.TrimSpace(val) != "" {
 									draft.selected[qid] = ""
 								}
 							}
@@ -1362,17 +1434,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 		}
 
 		// Enable submit once at least one answer is filled (or no questions).
-		canSubmit := len(body.Questions) == 0
-		for qi, q := range body.Questions {
-			qid := q.ID
-			if qid == "" {
-				qid = fmt.Sprintf("q-%d", qi)
-			}
-			if strings.TrimSpace(draft.selected[qid]) != "" || strings.TrimSpace(draft.custom[qid]) != "" {
-				canSubmit = true
-				break
-			}
-		}
+		canSubmit := len(body.Questions) == 0 || answeredCount > 0
 
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			onDecline := func() {
@@ -1385,7 +1447,21 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 					if qid == "" {
 						qid = fmt.Sprintf("q-%d", qi)
 					}
-					if cval := strings.TrimSpace(draft.custom[qid]); cval != "" {
+					if q.isMulti() {
+						var vals []string
+						chosen := draft.multi[qid]
+						for _, opt := range q.Options {
+							if chosen[opt.Label] {
+								vals = append(vals, opt.Label)
+							}
+						}
+						if cval := strings.TrimSpace(draft.custom[qid]); cval != "" {
+							vals = append(vals, cval)
+						}
+						if len(vals) > 0 {
+							ans[qid] = vals
+						}
+					} else if cval := strings.TrimSpace(draft.custom[qid]); cval != "" {
 						ans[qid] = []string{cval}
 					} else if sval := strings.TrimSpace(draft.selected[qid]); sval != "" {
 						ans[qid] = []string{sval}

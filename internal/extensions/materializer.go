@@ -26,6 +26,7 @@ type MaterializeOptions struct {
 	Runtime            string
 	Settings           domain.ExtensionSettings
 	ReadOnlyPlan       bool   // True for Claude approval-required plan mode (no MCP tools).
+	EnableWorkspaceMCP bool   // Inject built-in `vortex` workspace & sibling-session collaboration MCP across all runtimes.
 	ComputerUseEnabled bool   // Inject host-managed vortex_computer MCP and suppress duplicate raw cua-driver skill/MCP.
 	EnableDesktopGuard bool   // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
 	VortexExe          string // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
@@ -325,6 +326,28 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		}
 	}
 
+	// 4b. Built-in host-managed Vortex Workspace & Session Collaboration MCP (`vortex`)
+	if opts.EnableWorkspaceMCP && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
+		mcpArgs := []string{"mcp"}
+		if strings.TrimSpace(opts.DataDir) != "" {
+			mcpArgs = append(mcpArgs, "--data-dir", opts.DataDir)
+		}
+		enabledMCPs = append(enabledMCPs, domain.MCPItem{
+			Key: "builtin-mcp:vortex",
+			Config: domain.MCPServerConfig{
+				ID:                "vortex",
+				Name:              "Vortex Workspace Collaboration",
+				Transport:         domain.MCPTransportStdio,
+				Command:           opts.VortexExe,
+				Args:              mcpArgs,
+				StartupTimeoutSec: 20,
+				ToolTimeoutSec:    660,
+				Enabled:           true,
+				Origin:            domain.OriginVortex,
+			},
+		})
+	}
+
 	// 5. Built-in host-managed Computer Automation MCP (`vortex_computer`)
 	if opts.ComputerUseEnabled && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
 		cuaArgs := []string{"computer-mcp"}
@@ -380,6 +403,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		RT          string             `json:"rt"`
 		Clean       bool               `json:"clean"`
 		RO          bool               `json:"ro"`
+		WorkspaceMC bool               `json:"wmcp"`
 		CUA         bool               `json:"cua"`
 		Guard       bool               `json:"guard"`
 		Worktree    string             `json:"wt"`
@@ -394,6 +418,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		RT:          opts.Runtime,
 		Clean:       opts.Settings.IsCleanStartupEnabled(),
 		RO:          opts.ReadOnlyPlan,
+		WorkspaceMC: opts.EnableWorkspaceMCP,
 		CUA:         opts.ComputerUseEnabled,
 		Guard:       opts.EnableDesktopGuard,
 		Worktree:    platform.CanonicalPath(opts.Worktree),
@@ -880,7 +905,7 @@ func buildCodexConfigTOML(disabledSkills []domain.SkillItem, enabledMCPs []domai
 			if srv.Cwd != "" {
 				b.WriteString("cwd = " + strconv.Quote(srv.Cwd) + "\n")
 			}
-			if srv.ID == "vortex_computer" {
+			if srv.ID == "vortex" || srv.ID == "vortex_computer" {
 				b.WriteString(`env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]` + "\n")
 			}
 		}

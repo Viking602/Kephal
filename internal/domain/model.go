@@ -223,15 +223,21 @@ type Artifact struct {
 	CreatedAt               time.Time
 }
 
+type ThreadTimeline struct {
+	Entries  []Entry `json:"Entries"`
+	HasOlder bool    `json:"HasOlder"`
+}
+
 type Snapshot struct {
-	CutoffSeq int64
-	Projects  []Project
-	Threads   []Thread
-	Runs      []Run
-	Timeline  []Entry
-	Approvals []Approval
-	HasOlder  bool
-	Tasks     []Task
+	CutoffSeq      int64                     `json:"CutoffSeq"`
+	Projects       []Project                 `json:"Projects"`
+	Threads        []Thread                  `json:"Threads"`
+	Runs           []Run                     `json:"Runs"`
+	Timeline       []Entry                   `json:"Timeline"`
+	ExtraTimelines map[string]ThreadTimeline `json:"ExtraTimelines,omitempty"`
+	Approvals      []Approval                `json:"Approvals"`
+	HasOlder       bool                      `json:"HasOlder"`
+	Tasks          []Task                    `json:"Tasks"`
 }
 
 type Event struct {

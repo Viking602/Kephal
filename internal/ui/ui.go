@@ -166,6 +166,7 @@ type sessionView struct {
 	timelineCount         int
 	history               []domain.Entry
 	timelineLoaded        bool
+	snapStreamOnEnter     bool
 	loadingSince          time.Time
 	older                 bool
 	paged                 bool
@@ -688,6 +689,7 @@ func (s *desktop) retryConnect() {
 
 func (s *desktop) watch() {
 	attached := false
+	var dirty []string
 	for s.ctx.Err() == nil && !s.closing.Load() {
 		if !attached {
 			if s.closing.Load() {
@@ -707,6 +709,7 @@ func (s *desktop) watch() {
 				continue
 			}
 			attached = true
+			dirty = nil
 			s.post(func() {
 				if s.wasDisconnected {
 					s.reconnectedUntil = time.Now().Add(2 * time.Second)
@@ -719,8 +722,10 @@ func (s *desktop) watch() {
 			})
 		}
 		id := s.target.Load().(string)
+		reqParams := app.ThreadParams{ThreadID: id, ExtraThreads: dirty}
+		dirty = nil
 		var snap domain.Snapshot
-		if err := s.client.Call(s.ctx, "snapshot", "", app.ThreadParams{ThreadID: id}, &snap); err != nil {
+		if err := s.client.Call(s.ctx, "snapshot", "", reqParams, &snap); err != nil {
 			attached = false
 			s.post(func() {
 				s.connected = false
@@ -731,17 +736,20 @@ func (s *desktop) watch() {
 			continue
 		}
 		s.post(func() { s.useSnapshot(id, snap) })
-		if !s.follow(id, snap.CutoffSeq) {
+		var ok bool
+		ok, dirty = s.follow(id, snap.CutoffSeq)
+		if !ok {
 			attached = false
+			dirty = nil
 		}
 	}
 }
 
-func (s *desktop) follow(id string, seq int64) bool {
+func (s *desktop) follow(id string, seq int64) (bool, []string) {
 	for s.target.Load().(string) == id && s.ctx.Err() == nil {
 		select {
 		case <-s.changes:
-			return true
+			return true, nil
 		default:
 		}
 		var events []domain.Event
@@ -761,7 +769,7 @@ func (s *desktop) follow(id string, seq int64) bool {
 		cancel()
 		if err != nil {
 			if woke.Load() && s.ctx.Err() == nil {
-				return true
+				return true, nil
 			}
 			s.post(func() {
 				s.connected = false
@@ -769,9 +777,17 @@ func (s *desktop) follow(id string, seq int64) bool {
 				s.disconnectDismissed = false
 				s.reconnectedUntil = time.Time{}
 			})
-			return false
+			return false, nil
 		}
+		var dirty []string
+		dirtySeen := make(map[string]struct{}, 4)
 		for _, e := range events {
+			if e.ThreadID != "" && e.ThreadID != id {
+				if _, exists := dirtySeen[e.ThreadID]; !exists {
+					dirtySeen[e.ThreadID] = struct{}{}
+					dirty = append(dirty, e.ThreadID)
+				}
+			}
 			if e.ThreadID == id && (e.Kind == "RunFinished" || e.Kind == "FileSaved") {
 				s.post(func() {
 					if s.selected == id && s.page == 1 {
@@ -789,7 +805,17 @@ func (s *desktop) follow(id string, seq int64) bool {
 		if len(events) > 0 {
 			live := false
 			toolUpdateOnly := true
+			fgEvent := false
+			bgPriority := false
 			for _, e := range events {
+				if e.ThreadID == "" || e.ThreadID == id {
+					fgEvent = true
+				} else {
+					switch e.Kind {
+					case "RunFinished", "RunStarted", "RunDispatching", "ApprovalRequested", "ApprovalDecided", "ApprovalResolved":
+						bgPriority = true
+					}
+				}
 				switch e.Kind {
 				case "TextDelta", "ToolStarted", "ToolFinished", "TurnChanges", "RunFinished":
 					live = true
@@ -801,6 +827,10 @@ func (s *desktop) follow(id string, seq int64) bool {
 				}
 			}
 			switch {
+			case !fgEvent && !bgPriority:
+				// Pace background-only streaming snapshots at ~16Hz so background sessions stay
+				// continuously up to date without competing with foreground 60Hz frame work.
+				_ = s.wait(60 * time.Millisecond)
 			case toolUpdateOnly && live:
 				// Throttle high-frequency ToolUpdated output streaming to 10Hz (tool-calls-v3 §2 / §7.1 #4).
 				_ = s.wait(100 * time.Millisecond)
@@ -809,10 +839,10 @@ func (s *desktop) follow(id string, seq int64) bool {
 			default:
 				_ = s.wait(18 * time.Millisecond)
 			}
-			return true
+			return true, dirty
 		}
 	}
-	return true
+	return true, nil
 }
 
 func (s *desktop) wait(d time.Duration) bool {
@@ -855,6 +885,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 		}
 	}
 	if id == "" && len(snap.Threads) > 0 && !s.composingNew {
+		s.applyBackgroundTimelines(snap)
 		s.selectThread(snap.Threads[0])
 		return
 	}
@@ -905,6 +936,74 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			s.triggerContentReveal(s.sessionSwitchDir)
 		}
 	}
+	s.applyBackgroundTimelines(snap)
+}
+
+func (s *desktop) threadApprovals(threadID string) []domain.Approval {
+	if threadID == "" || len(s.snapshot.Approvals) == 0 {
+		return nil
+	}
+	var out []domain.Approval
+	for _, a := range s.snapshot.Approvals {
+		if a.ThreadID == threadID && a.Decision == "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *desktop) applyBackgroundTimelines(snap domain.Snapshot) {
+	if len(snap.ExtraTimelines) == 0 {
+		return
+	}
+	for bgID, tl := range snap.ExtraTimelines {
+		if bgID == "" || bgID == s.selected {
+			continue
+		}
+		s.applyBackgroundThreadTimeline(bgID, tl)
+	}
+}
+
+func (s *desktop) applyBackgroundThreadTimeline(threadID string, tl domain.ThreadTimeline) {
+	view := s.session(threadID)
+	if len(view.history) > 0 {
+		present := make(map[string]struct{}, len(tl.Entries))
+		for _, e := range tl.Entries {
+			present[e.ID] = struct{}{}
+		}
+		minSeq := int64(0)
+		if len(tl.Entries) > 0 {
+			minSeq = tl.Entries[0].Seq
+		}
+		view.history = slices.DeleteFunc(view.history, func(e domain.Entry) bool {
+			if e.Kind != "handoff" || e.Status != "pending" {
+				return false
+			}
+			if tl.HasOlder && e.Seq < minSeq {
+				return false
+			}
+			_, ok := present[e.ID]
+			return !ok
+		})
+	}
+	view.merge(tl.Entries, tl.HasOlder)
+	view.timelineLoaded = true
+	view.loadingSince = time.Time{}
+	view.historySeeded = true
+	if len(tl.Entries) > 0 {
+		view.snapStreamOnEnter = true
+	}
+	// Track still-running runs as live-observed so switching back to this session
+	// continues silky live streaming/settle animations for subsequent tokens and steps.
+	for _, r := range s.snapshot.Runs {
+		if r.ThreadID == threadID && (r.State == domain.Running || r.State == domain.Dispatching) {
+			if view.seenLiveRuns == nil {
+				view.seenLiveRuns = make(map[string]bool, 4)
+			}
+			view.seenLiveRuns[r.ID] = true
+		}
+	}
+	s.syncBackgroundSnapshot(threadID, view)
 }
 
 const backgroundFrameStallThreshold = 400 * time.Millisecond
@@ -1004,6 +1103,9 @@ func (s *desktop) beginViewFrame(c *ui.Context) {
 func (s *desktop) endViewFrame() {
 	if !s.windowHidden {
 		s.bgResumeSnap = false
+		if v := s.sessions[s.selected]; v != nil {
+			v.snapStreamOnEnter = false
+		}
 	}
 }
 

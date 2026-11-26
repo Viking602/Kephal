@@ -600,11 +600,12 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 		bottomInset = 186
 		bottomInset += s.composerAttachmentInset(c, "sess-"+t.ID, view.attachments, reduceMotion)
 	}
-	if len(s.snapshot.Approvals) > 0 {
+	approvals := s.threadApprovals(t.ID)
+	if len(approvals) > 0 {
 		extra := float32(240)
-		for _, a := range s.snapshot.Approvals {
+		for _, a := range approvals {
 			if a.Method == "item/tool/requestUserInput" {
-				extra = 300
+				extra = 340
 				break
 			}
 		}
@@ -618,7 +619,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	conversation := ui.Column(c.Key(t.ID + "/conversation")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(convBg).Clip()
 	view.sentMessage.lift = 0
 	isImmediateLaunching := len(queued) == 1 && queued[0].ID == view.sentMessage.runID && view.sentMessage.expectImmediate && !hasActive
-	if t.TaskID == "" && len(s.snapshot.Approvals) == 0 && !view.sentMessage.hasMedia && (len(queued) == 0 || isImmediateLaunching) && view.sentMessageIsLatest(queued) {
+	if t.TaskID == "" && len(approvals) == 0 && !view.sentMessage.hasMedia && (len(queued) == 0 || isImmediateLaunching) && view.sentMessageIsLatest(queued) {
 		// Give a newly sent text turn generous breathing room above the composer for the
 		// incoming response; media/image bubbles already carry substantial visual height and
 		// rest directly at the clean ~54px gap without mid-flight lift jumps.
@@ -689,12 +690,19 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 				})
 			}
 
-			if len(s.snapshot.Approvals) > 0 {
-				ui.Scroll(c.Key("approvals")).MaxHeight(340).FillWidth().Shrink(0).PassThrough().Children(func() {
+			if len(approvals) > 0 {
+				maxApprovalH := float32(340)
+				for _, a := range approvals {
+					if a.Method == "item/tool/requestUserInput" {
+						maxApprovalH = 440
+						break
+					}
+				}
+				ui.Scroll(c.Key("approvals")).MaxHeight(maxApprovalH).FillWidth().Shrink(0).PassThrough().Children(func() {
 					ui.Column(c).FillWidth().Padding(4, 22, 6, 22).Gap(8).PassThrough().Children(func() {
 						chatLanePassThrough(c, func() {
 							ui.Column(c).FillWidth().Gap(8).Children(func() {
-								for _, a := range s.snapshot.Approvals {
+								for _, a := range approvals {
 									s.approval(c, p, a)
 								}
 							})
@@ -946,7 +954,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *sessionView, queued []domain.Run, bottomInset float32) {
 	v.list.FollowEnd = true
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	if reduceMotion || s.bgResumeSnap {
+	if reduceMotion || s.bgResumeSnap || v.snapStreamOnEnter {
 		v.list.FollowAnimation = nil
 	} else {
 		// Single critically-damped scroll-glide controller (no child height-clip springs fighting it).

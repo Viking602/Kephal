@@ -136,7 +136,8 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 		args = append(args,
 			"-c", "mcp_servers.vortex.command="+strconv.Quote(tool.Executable),
 			"-c", "mcp_servers.vortex.args=["+strings.Join(quoted, ",")+"]",
-			"-c", "mcp_servers.vortex.env_vars=["+strconv.Quote(agent.ToolTokenEnv)+"]")
+			"-c", "mcp_servers.vortex.env_vars=["+strconv.Quote(agent.ToolTokenEnv)+","+strconv.Quote(agent.ThreadIDEnv)+"]",
+			"-c", "mcp_servers.vortex.tool_timeout_sec=660")
 	}
 	extra, err := agent.SplitArgs(cfg.ExtraArgs)
 	if err != nil {

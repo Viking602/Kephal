@@ -253,3 +253,134 @@ func TestBackgroundHiddenAndRestoreNoCatchUpExplosion(t *testing.T) {
 		t.Fatalf("expected full unfocused-occluded text immediately on focus return, got %v", tt.Texts())
 	}
 }
+
+func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *testing.T) {
+	now := time.Now().UTC()
+	thA := domain.Thread{
+		ID:        "th-a",
+		ProjectID: "proj-1",
+		Title:     "Session A (AGY)",
+		Runtime:   "agy",
+		Model:     "gemini-2.5-pro",
+	}
+	thB := domain.Thread{
+		ID:        "th-b",
+		ProjectID: "proj-1",
+		Title:     "Session B (Codex)",
+		Runtime:   "codex",
+		Model:     "gpt-5.4",
+	}
+	proj := domain.Project{ID: "proj-1", Name: "Vortex", Path: "/repo"}
+	s := &desktop{
+		connected:       true,
+		selected:        thA.ID,
+		project:         proj.ID,
+		sessions:        make(map[string]*sessionView),
+		panels:          make(map[string]*panelView),
+		collapsed:       make(map[string]bool),
+		runtimeSettings: domain.DefaultRuntimeSettings(),
+		prefs: prefs{
+			Language:   "zh-Hans",
+			Appearance: "light",
+			Theme:      "spring-missive",
+			Sidebar:    sidebarDefaultWidth,
+		},
+	}
+	s.target.Store(thA.ID)
+
+	runA := domain.Run{
+		ID:        "run-a1",
+		ThreadID:  thA.ID,
+		Kind:      "agent",
+		State:     domain.Running,
+		Input:     "Analyze repo and ask clarifying questions",
+		StartedAt: now.Add(-10 * time.Second),
+	}
+
+	// Step 1: Start on Session A while it begins streaming.
+	s.useSnapshot(thA.ID, domain.Snapshot{
+		Projects: []domain.Project{proj},
+		Threads:  []domain.Thread{thA, thB},
+		Runs:     []domain.Run{runA},
+		Timeline: []domain.Entry{
+			{Seq: 1, ID: "a-u1", RunID: runA.ID, Kind: "user", Text: runA.Input},
+			{Seq: 2, ID: "a-m1", RunID: runA.ID, Kind: "assistant", Title: "AGY", Status: "inProgress", Text: "正在分析项目结构…"},
+		},
+	})
+	tt := ui.NewTester(s.view, 1280, 840)
+	tt.Frame()
+	tt.Advance(180 * time.Millisecond)
+
+	// Step 2: Switch to Session B while Session A keeps running in the background.
+	s.selectThread(thB)
+	bgText := "正在分析项目结构…\n\n" + strings.Repeat("后台会话持续流式输出的消息内容，切换回来时应立即呈现在最新位置。", 18) + " BG_STREAM_LIVE_TAIL"
+	askAppr := domain.Approval{
+		ID:        "appr-ask-a1",
+		ThreadID:  thA.ID,
+		RunID:     runA.ID,
+		Method:    "item/tool/requestUserInput",
+		Summary:   `{"questions":[{"id":"q1","header":"范围","question":"需要修改哪些模块？","multiSelect":true,"isOther":true,"options":[{"label":"同步循环","description":"保持后台流式更新"},{"label":"提问工具","description":"注册 ask_user MCP"}]}]}`,
+		Digest:    "dig-ask-a1",
+		State:     "pending",
+		ExpiresAt: now.Add(8 * time.Minute),
+	}
+	s.useSnapshot(thB.ID, domain.Snapshot{
+		Projects: []domain.Project{proj},
+		Threads:  []domain.Thread{thA, thB},
+		Runs:     []domain.Run{runA},
+		Timeline: []domain.Entry{
+			{Seq: 1, ID: "b-u1", RunID: "run-b1", Kind: "user", Text: "Session B hello"},
+			{Seq: 2, ID: "b-m1", RunID: "run-b1", Kind: "assistant", Title: "Codex", Status: "completed", Text: "Session B reply"},
+		},
+		ExtraTimelines: map[string]domain.ThreadTimeline{
+			thA.ID: {
+				Entries: []domain.Entry{
+					{Seq: 1, ID: "a-u1", RunID: runA.ID, Kind: "user", Text: runA.Input},
+					{Seq: 2, ID: "a-t1", RunID: runA.ID, Kind: "tool", Title: "mcp__vortex__ask_user", Status: "inProgress", Text: `{"questions":[{"header":"范围","question":"需要修改哪些模块？"}]}`},
+					{Seq: 3, ID: "a-m1", RunID: runA.ID, Kind: "assistant", Title: "AGY", Status: "inProgress", Text: bgText},
+				},
+			},
+		},
+		Approvals: []domain.Approval{askAppr},
+	})
+	tt.Frame()
+
+	// While viewing Session B:
+	// - Session A's history is ALREADY updated continuously in memory.
+	// - Session A's pending approval is tracked for sidebar/badge indicators.
+	// - Session B's chat view must NOT show Session A's ask card.
+	vA := s.session(thA.ID)
+	if !vA.timelineLoaded || len(vA.history) != 3 {
+		t.Fatalf("expected background Session A timeline continuously synced (len=3), got loaded=%v len=%d", vA.timelineLoaded, len(vA.history))
+	}
+	if !s.threadHasPendingApproval(thA.ID) {
+		t.Fatal("expected sidebar/status to know background Session A has a pending ask approval")
+	}
+	if len(s.threadApprovals(thB.ID)) != 0 || tt.HasText("需要修改哪些模块？") {
+		t.Fatal("Session A's pending question card must not render inside Session B")
+	}
+
+	// Step 3: Switch BACK to Session A (WITHOUT waiting for another snapshot RPC!).
+	// On the VERY FIRST FRAME, the background-streamed tail and interactive multi-select
+	// question card must already be visible immediately (zero bulk-dump wait).
+	s.selectThread(thA)
+	tt.Frame()
+	if !tt.HasText("BG_STREAM_LIVE_TAIL") {
+		t.Fatalf("expected background-streamed text immediately on frame 0 after switching back to Session A, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("需要修改哪些模块？") || !tt.HasText("多选") || !tt.HasText("同步循环") || !tt.HasText("提问工具") {
+		t.Fatalf("expected multi-select interactive ask card immediately on switching back to Session A, texts=%v", tt.Texts())
+	}
+	if vA.snapStreamOnEnter {
+		t.Fatal("expected snapStreamOnEnter to clear after first rendered frame so future tokens glide smoothly")
+	}
+	// Verify clicking BOTH multi-select options works cleanly.
+	if err := tt.Click("同步循环"); err != nil {
+		t.Fatalf("click first multi-select option failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("提问工具"); err != nil {
+		t.Fatalf("click second multi-select option failed: %v", err)
+	}
+	tt.Frame()
+}

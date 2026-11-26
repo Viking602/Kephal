@@ -22,6 +22,7 @@ type acpPermOption struct {
 
 type acpPending struct {
 	wireID  json.RawMessage
+	kind    string // "" / "permission" | "question"
 	options []acpPermOption
 	expires time.Time
 }
@@ -384,7 +385,11 @@ func (t *acpTurn) emitUsage(now time.Time) {
 func (t *acpTurn) cancel() {
 	t.cancelling = true
 	for id, p := range t.pending {
-		_ = t.conn.respond(p.wireID, map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
+		if p.kind == "question" {
+			_ = t.conn.respond(p.wireID, map[string]any{"answers": map[string]any{}, "cancelled": true})
+		} else {
+			_ = t.conn.respond(p.wireID, map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
+		}
 		_ = t.sink.ApprovalResolved(id, "expired")
 		delete(t.pending, id)
 	}
@@ -411,6 +416,10 @@ func (t *acpTurn) handle(m rpcMsg) {
 	case "session/request_permission":
 		if len(m.ID) > 0 {
 			t.permission(m)
+		}
+	case "session/request_user_input", "session/ask_question", "ask_question", "item/tool/requestUserInput":
+		if len(m.ID) > 0 {
+			t.askQuestion(m)
 		}
 	default:
 		if len(m.ID) > 0 {
@@ -907,12 +916,146 @@ func pickPermissionOption(options []acpPermOption, decision string) string {
 	return ""
 }
 
+// askQuestion bridges native ACP interactive question requests onto Vortex's
+// unified `item/tool/requestUserInput` card so AGY's native ask_question flow
+// renders identically to Codex and Vortex MCP ask_user.
+func (t *acpTurn) askQuestion(m rpcMsg) {
+	cancelled := map[string]any{"answers": map[string]any{}, "cancelled": true}
+	if t.cancelling || len(t.pending) >= 8 {
+		_ = t.conn.respond(m.ID, cancelled)
+		return
+	}
+	var p struct {
+		ToolCallID string `json:"toolCallId"`
+		ItemID     string `json:"itemId"`
+		Questions  []struct {
+			ID            string            `json:"id"`
+			Header        string            `json:"header"`
+			Question      string            `json:"question"`
+			Options       []json.RawMessage `json:"options"`
+			MultiSelect   bool              `json:"multiSelect"`
+			MultiSelectSn bool              `json:"multi_select"`
+			IsMultiSelect bool              `json:"is_multi_select"`
+			IsMultiJS     bool              `json:"isMultiSelect"`
+			IsOther       *bool             `json:"isOther"`
+			AllowCustom   *bool             `json:"allow_custom"`
+			IsSecret      bool              `json:"isSecret"`
+		} `json:"questions"`
+	}
+	if err := json.Unmarshal(m.Params, &p); err != nil || len(p.Questions) == 0 {
+		_ = t.conn.respondError(m.ID, rpcInternalError, "invalid question request")
+		return
+	}
+	type uiOpt struct {
+		Label       string `json:"label"`
+		Description string `json:"description,omitempty"`
+	}
+	type uiQ struct {
+		ID          string  `json:"id"`
+		Header      string  `json:"header,omitempty"`
+		Question    string  `json:"question"`
+		IsOther     bool    `json:"isOther"`
+		MultiSelect bool    `json:"multiSelect,omitempty"`
+		IsSecret    bool    `json:"isSecret,omitempty"`
+		Options     []uiOpt `json:"options,omitempty"`
+	}
+	normalized := make([]uiQ, 0, len(p.Questions))
+	for i, q := range p.Questions {
+		qText := strings.TrimSpace(q.Question)
+		if qText == "" {
+			continue
+		}
+		qid := strings.TrimSpace(q.ID)
+		if qid == "" {
+			qid = fmt.Sprintf("q%d", i+1)
+		}
+		var opts []uiOpt
+		for _, rawOpt := range q.Options {
+			var s string
+			if json.Unmarshal(rawOpt, &s) == nil {
+				if lbl := strings.TrimSpace(s); lbl != "" {
+					opts = append(opts, uiOpt{Label: lbl})
+				}
+				continue
+			}
+			var obj struct {
+				Label       string `json:"label"`
+				Title       string `json:"title"`
+				Description string `json:"description"`
+			}
+			if json.Unmarshal(rawOpt, &obj) == nil {
+				lbl := firstNonEmpty(strings.TrimSpace(obj.Label), strings.TrimSpace(obj.Title))
+				if lbl != "" {
+					opts = append(opts, uiOpt{Label: lbl, Description: strings.TrimSpace(obj.Description)})
+				}
+			}
+		}
+		allowOther := true
+		if q.IsOther != nil {
+			allowOther = *q.IsOther
+		} else if q.AllowCustom != nil {
+			allowOther = *q.AllowCustom
+		}
+		if len(opts) == 0 {
+			allowOther = true
+		}
+		normalized = append(normalized, uiQ{
+			ID:          qid,
+			Header:      strings.TrimSpace(q.Header),
+			Question:    qText,
+			IsOther:     allowOther,
+			MultiSelect: q.MultiSelect || q.MultiSelectSn || q.IsMultiSelect || q.IsMultiJS,
+			IsSecret:    q.IsSecret,
+			Options:     opts,
+		})
+	}
+	if len(normalized) == 0 {
+		_ = t.conn.respond(m.ID, cancelled)
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{"questions": normalized})
+	now := time.Now().UTC()
+	a := agent.ApprovalRequest{
+		ID:        domain.ID(),
+		ItemID:    firstNonEmpty(strings.TrimSpace(p.ToolCallID), strings.TrimSpace(p.ItemID)),
+		Method:    "item/tool/requestUserInput",
+		Summary:   agent.SafeText(string(payload), 8000),
+		Digest:    domain.Digest(m.Params),
+		ExpiresAt: now.Add(acpApprovalTTL),
+	}
+	if err := t.sink.Approval(a); err != nil {
+		_ = t.conn.respond(m.ID, cancelled)
+		return
+	}
+	t.pending[a.ID] = acpPending{wireID: m.ID, kind: "question", expires: a.ExpiresAt}
+}
+
 func (t *acpTurn) decide(id, decision string) {
 	p, ok := t.pending[id]
 	if !ok || t.cancelling {
 		return
 	}
 	delete(t.pending, id)
+	if p.kind == "question" {
+		if strings.HasPrefix(decision, "answer:") {
+			raw := strings.TrimPrefix(decision, "answer:")
+			var parsed map[string][]string
+			answers := map[string]any{}
+			if json.Unmarshal([]byte(raw), &parsed) == nil {
+				for qid, vals := range parsed {
+					if vals == nil {
+						vals = []string{}
+					}
+					answers[qid] = map[string]any{"answers": vals}
+				}
+			}
+			_ = t.conn.respond(p.wireID, map[string]any{"answers": answers})
+		} else {
+			_ = t.conn.respond(p.wireID, map[string]any{"answers": map[string]any{}, "cancelled": true})
+		}
+		_ = t.sink.ApprovalResolved(id, "resolved")
+		return
+	}
 	outcome := map[string]any{"outcome": "cancelled"}
 	if opt := pickPermissionOption(p.options, decision); opt != "" {
 		outcome = map[string]any{"outcome": "selected", "optionId": opt}
@@ -924,6 +1067,12 @@ func (t *acpTurn) decide(id, decision string) {
 func (t *acpTurn) expire(now time.Time) {
 	for id, p := range t.pending {
 		if p.expires.IsZero() || now.Before(p.expires) {
+			continue
+		}
+		if p.kind == "question" {
+			_ = t.conn.respond(p.wireID, map[string]any{"answers": map[string]any{}, "cancelled": true})
+			_ = t.sink.ApprovalResolved(id, "expired")
+			delete(t.pending, id)
 			continue
 		}
 		outcome := map[string]any{"outcome": "cancelled"}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -194,16 +195,29 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 			})
 		}
 
-		// 5. Collapsible Technical Details
-		ui.Column(c).FillWidth().Padding(10, 16, 12, 16).Gap(8).Children(func() {
+		// 5. Collapsible Technical Details (smooth height/opacity/chevron disclosure)
+		reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+		detOpen := s.computer.detailsExpanded
+		detRoot := ui.Column(c.Key("cua-details-root")).FillWidth().Padding(10, 16, 12, 16).Gap(0)
+		var detProg float32
+		if reduceMotion {
+			detProg = detRoot.Jump("cua-det-fold", boolToF32(detOpen))
+		} else {
+			dur := 190 * time.Millisecond
+			ease := ui.EaseInOut
+			if detOpen {
+				dur = 240 * time.Millisecond
+				ease = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
+			}
+			detProg = detRoot.AnimateWith("cua-det-fold", boolToF32(detOpen), dur, ease)
+		}
+
+		detRoot.Children(func() {
 			detBtn := ui.ButtonBase(c.Key("cua-details-toggle")).Label(s.tr("Technical details")).
-				FillWidth().Height(24).Gap(6).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				Expanded(detOpen).FillWidth().Height(24).Gap(6).Justify(ui.Start).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer)
 			detBtn.Children(func() {
-				ic := lucide.ChevronRight()
-				if s.computer.detailsExpanded {
-					ic = lucide.ChevronDown()
-				}
-				ui.Icon(c, ic).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, lucide.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * detProg)
 				ui.Text(c, s.tr("Technical details")).FontSize(12).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 				ui.Spacer(c)
 				if drv.AppBundlePath != "" {
@@ -213,34 +227,50 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 				s.computer.detailsExpanded = !s.computer.detailsExpanded
 			})
 
-			if s.computer.detailsExpanded {
-				kv := func(k, v string) {
-					if strings.TrimSpace(v) == "" {
-						v = "—"
+			if detOpen || detProg > 0.001 {
+				clip := ui.Column(c.Key("cua-details-clip")).FillWidth().Shrink(0)
+				var inner ui.Element
+				clip.Children(func() {
+					inner = ui.Column(c.Key("cua-details-inner")).FillWidth().Shrink(0).Padding(8, 0, 0, 0)
+					if detProg < 0.999 {
+						inner.Opacity(clamp01(detProg * 1.45)).Translate(0, -(1-detProg)*8)
 					}
-					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, k).FontSize(11.5).FontWeight(540).TextColor(p.TextSubtle).Width(138).SingleLine().Shrink(0)
-						ui.Text(c, v).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Selectable()
-					})
-				}
-				ui.Column(c).FillWidth().Padding(8, 12).Gap(5).Radius(8).
-					Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
-					kv(s.tr("MCP server"), "vortex_computer")
-					kv(s.tr("Driver binary"), drv.BinaryPath)
-					if runtime.GOOS == "darwin" {
-						kv(s.tr("App bundle"), drv.AppBundlePath)
-						kv(s.tr("TCC attribution"), perm.Attribution)
-					}
-					if drv.DaemonRunning && drv.DaemonPID > 0 {
-						kv(s.tr("Daemon PID"), fmt.Sprintf("%d", drv.DaemonPID))
-					}
-					kv(s.tr("Supported runtimes"), s.automationRuntimeSummary())
-					ui.Row(c).Padding(4, 0, 0, 0).Gap(8).Children(func() {
-						settingsGlassButton(c, p, "cua-open-github", s.tr("View trycua/cua on GitHub"), lucide.ExternalLink(), true, false, false, func() {
-							openExternalURL(cuaGitHubURL)
+					inner.Children(func() {
+						kv := func(k, v string) {
+							if strings.TrimSpace(v) == "" {
+								v = "—"
+							}
+							ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, k).FontSize(11.5).FontWeight(540).TextColor(p.TextSubtle).Width(138).SingleLine().Shrink(0)
+								ui.Text(c, v).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Selectable()
+							})
+						}
+						ui.Column(c).FillWidth().Padding(8, 12).Gap(5).Radius(8).
+							Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
+							kv(s.tr("MCP server"), "vortex_computer")
+							kv(s.tr("Driver binary"), drv.BinaryPath)
+							if runtime.GOOS == "darwin" {
+								kv(s.tr("App bundle"), drv.AppBundlePath)
+								kv(s.tr("TCC attribution"), perm.Attribution)
+							}
+							if drv.DaemonRunning && drv.DaemonPID > 0 {
+								kv(s.tr("Daemon PID"), fmt.Sprintf("%d", drv.DaemonPID))
+							}
+							ui.Row(c).Padding(4, 0, 0, 0).Gap(8).Children(func() {
+								settingsGlassButton(c, p, "cua-open-github", s.tr("View trycua/cua on GitHub"), lucide.ExternalLink(), true, false, false, func() {
+									openExternalURL(cuaGitHubURL)
+								})
+							})
 						})
 					})
 				})
+				measuredH := ui.Local(detRoot, "cua-det-h", func() *float32 { h := float32(0); return &h })
+				if bh := inner.Bounds().H; bh > 0 {
+					**measuredH = bh
+				}
+				if detProg < 0.999 {
+					clip.ClipY().Height(detProg * **measuredH)
+				}
 			}
 		})
 	})
@@ -278,23 +308,6 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 			})
 		}
 	})
-}
-
-func (s *desktop) automationRuntimeSummary() string {
-	reg := domain.RegisteredRuntimes()
-	if len(reg) == 0 {
-		return s.tr("All connected agents")
-	}
-	names := make([]string, 0, len(reg))
-	for _, rt := range reg {
-		if n := strings.TrimSpace(rt.Name); n != "" {
-			names = append(names, n)
-		}
-	}
-	if len(names) == 0 {
-		return s.tr("All connected agents")
-	}
-	return strings.Join(names, " · ") + " · " + s.tr("extensible")
 }
 
 func (s *desktop) computerPermissionCard(

@@ -923,7 +923,7 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 				Placeholder: s.tr("Search…"),
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
-			}).FontSize(14).Label(s.tr("Search…"))
+			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(s.tr("Search…"))
 			if s.picker.needFocus {
 				s.picker.needFocus = false
 				in.Focus()
@@ -1026,9 +1026,9 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 	}
 
 	// Top bar: ← | /path/to/folder | [添加 [Enter / Ctrl Enter]]
-	pathPlaceholder := s.tr("Type a folder path (e.g. ~/Projects)…")
+	pathPlaceholder := s.tr("Type a folder path (e.g. ~/Projects)")
 	if runtime.GOOS == "windows" {
-		pathPlaceholder = s.tr("Type a folder path (e.g. D:/code)…")
+		pathPlaceholder = s.tr("Type a folder path (e.g. D:/code)")
 	}
 	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
@@ -1037,7 +1037,7 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 				Placeholder: pathPlaceholder,
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
-			}).FontSize(14).Label(s.tr("Folder path"))
+			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(s.tr("Folder path"))
 			if s.picker.needFocus {
 				s.picker.needFocus = false
 				in.Focus()
@@ -1250,10 +1250,10 @@ func (s *desktop) projectPickerCreateView(c *ui.Context, p palette) {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 			in := field.Input(c.Key("picker-create-name"), &s.picker.nameOrURL, field.InputProps{
-				Placeholder: s.tr("Project name (e.g. my-app)…"),
+				Placeholder: s.tr("Project name (e.g. my-app)"),
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
-			}).FontSize(14).Label(s.tr("Project name"))
+			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(s.tr("Project name"))
 			if s.picker.needFocus {
 				s.picker.needFocus = false
 				in.Focus()
@@ -1313,7 +1313,7 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 				Placeholder: placeholder,
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
-			}).FontSize(14).Label(placeholder)
+			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(placeholder)
 			if s.picker.needFocus {
 				s.picker.needFocus = false
 				in.Focus()
@@ -1366,7 +1366,7 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 					Placeholder: s.defaultProjectParentDir(),
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
-				}).Font(p.CodeFont).FontSize(12).Label(destLabel)
+				}).Font(p.CodeFont).FontSize(12).LineHeight(1.4).MinHeight(22).Label(destLabel)
 			})
 			lobeBtn(c, p, "picker-browse-parent", s.tr("Browse…"), btnOpts{
 				Variant: action.Default,

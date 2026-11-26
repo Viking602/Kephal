@@ -16,7 +16,7 @@ import (
 
 const (
 	MaxInput    = 32 << 10
-	concurrency = 2
+	concurrency = 8
 )
 
 type App struct {
@@ -33,6 +33,8 @@ type App struct {
 	terminals     terminals
 	stopping      bool
 	tools         toolsState
+	collab        *sessionCollabState
+	asks          *hostAskState
 	installer     installerState
 	cua           *cua.Manager
 	probeMu       sync.Mutex
@@ -72,6 +74,8 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		active: make(map[string]chan agent.Control), done: make(chan struct{}),
 		terminals:     terminals{sessions: make(map[string]*terminalSession)},
 		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
+		collab:        newSessionCollabState(),
+		asks:          newHostAskState(),
 		installer:     newInstallerState(),
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),

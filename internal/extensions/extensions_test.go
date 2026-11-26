@@ -692,3 +692,47 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestMaterializeInjectsBuiltInVortexWorkspaceMCPAcrossAllRuntimes(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	work := t.TempDir()
+	settings := domain.DefaultExtensionSettings()
+
+	for _, rt := range []string{"claude", "codex", "agy"} {
+		prof, _, err := Materialize(MaterializeOptions{
+			DataDir:            dataDir,
+			HomeDir:            home,
+			Worktree:           work,
+			Runtime:            rt,
+			Settings:           settings,
+			EnableWorkspaceMCP: true,
+			VortexExe:          "/usr/local/bin/vortex",
+			SkipTrustRPC:       true,
+		})
+		if err != nil {
+			t.Fatalf("%s Materialize with EnableWorkspaceMCP: %v", rt, err)
+		}
+		found := false
+		for _, id := range prof.EnabledMCPs {
+			if id == "vortex" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s expected built-in 'vortex' MCP in EnabledMCPs, got %v", rt, prof.EnabledMCPs)
+		}
+		if rt == "codex" {
+			tomlBytes, err := os.ReadFile(filepath.Join(prof.WorkDir, "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tomlStr := string(tomlBytes)
+			for _, want := range []string{"[mcp_servers.vortex]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, `"mcp"`} {
+				if !strings.Contains(tomlStr, want) {
+					t.Fatalf("codex config.toml missing %q:\n%s", want, tomlStr)
+				}
+			}
+		}
+	}
+}

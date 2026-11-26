@@ -145,7 +145,11 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 		if hasLiveUsage && (liveUsage.TokensPerSec > 0 || liveUsage.OutputTokens > 0) {
 			livePill := ui.Row(c.Key("live-speed-"+run.ID)).Height(24).Padding(0, 8).Gap(6).Radius(7).
 				AlignItems(ui.Center).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
-			snapLive := s.bgResumeSnap || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+			sessionSnap := false
+			if v := s.sessions[run.ThreadID]; v != nil {
+				sessionSnap = v.snapStreamOnEnter
+			}
+			snapLive := s.bgResumeSnap || sessionSnap || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 			var animTPS float64
 			var animOut int64
 			if snapLive {

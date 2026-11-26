@@ -19,7 +19,7 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 		var err error
 		r, err = one[domain.Run](tx, `SELECT runs.data FROM outbox
 			JOIN runs ON runs.id=outbox.run_id JOIN threads ON threads.id=runs.thread_id
-			WHERE outbox.state='queued' AND NOT EXISTS(SELECT 1 FROM leases WHERE worktree=threads.worktree)
+			WHERE outbox.state='queued' AND NOT EXISTS(SELECT 1 FROM leases WHERE thread_id=threads.id)
 			AND NOT EXISTS(
 				SELECT 1 FROM tasks pending JOIN runs busy ON busy.thread_id=pending.target_thread_id
 				WHERE pending.worker_thread_id=threads.id AND busy.state IN ('dispatching','running','cancelling','needs_reconcile')
@@ -44,7 +44,7 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 		if err := saveRun(tx, r); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("INSERT INTO leases(worktree,run_id) VALUES(?,?)", t.Worktree, r.ID); err != nil {
+		if _, err := tx.Exec("INSERT INTO leases(thread_id,run_id) VALUES(?,?)", t.ID, r.ID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec("UPDATE outbox SET state='dispatching' WHERE run_id=?", r.ID); err != nil {
@@ -69,9 +69,9 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 	return r, t, err
 }
 
-func (s *Store) IsLeased(worktree string) (bool, error) {
+func (s *Store) IsLeased(threadID string) (bool, error) {
 	var locked bool
-	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM leases WHERE worktree=?)", worktree).Scan(&locked)
+	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM leases WHERE thread_id=?)", threadID).Scan(&locked)
 	return locked, err
 }
 
