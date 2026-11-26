@@ -326,6 +326,7 @@ type desktop struct {
 	settingsDataDir              string
 	ext                          extUIState
 	computer                     computerUIState
+	relay                        relayUIState
 	paletteOpen                  bool
 	paletteQuery                 string
 	paletteIndex                 int

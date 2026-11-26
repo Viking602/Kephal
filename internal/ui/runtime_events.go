@@ -1228,9 +1228,17 @@ func (q userInputQuestion) isMulti() bool {
 }
 
 type userInputDraftState struct {
+	step     int
 	selected map[string]string
 	multi    map[string]map[string]bool
 	custom   map[string]string
+}
+
+func userInputQuestionID(q userInputQuestion, idx int) string {
+	if q.ID != "" {
+		return q.ID
+	}
+	return fmt.Sprintf("q-%d", idx)
 }
 
 func (d *userInputDraftState) hasAnswer(qid string, multi bool) bool {
@@ -1248,10 +1256,39 @@ func (d *userInputDraftState) hasAnswer(qid string, multi bool) bool {
 	return strings.TrimSpace(d.selected[qid]) != ""
 }
 
-// userInputApprovalCard renders an interactive multi-question form for Codex's
-// `item/tool/requestUserInput`, Vortex MCP `ask_user`, AGY ACP questions, and
-// Claude Code `AskUserQuestion` requests (supporting single-select, multi-select,
-// and custom free-text answers).
+func buildUserInputAnswers(questions []userInputQuestion, draft *userInputDraftState) map[string][]string {
+	ans := make(map[string][]string, len(questions))
+	for qi, q := range questions {
+		qid := userInputQuestionID(q, qi)
+		if q.isMulti() {
+			var vals []string
+			chosen := draft.multi[qid]
+			for _, opt := range q.Options {
+				if chosen[opt.Label] {
+					vals = append(vals, opt.Label)
+				}
+			}
+			if cval := strings.TrimSpace(draft.custom[qid]); cval != "" {
+				vals = append(vals, cval)
+			}
+			if len(vals) > 0 {
+				ans[qid] = vals
+			}
+		} else if cval := strings.TrimSpace(draft.custom[qid]); cval != "" {
+			ans[qid] = []string{cval}
+		} else if sval := strings.TrimSpace(draft.selected[qid]); sval != "" {
+			ans[qid] = []string{sval}
+		}
+	}
+	return ans
+}
+
+// userInputApprovalCard renders a step-by-step interactive question card for
+// Codex's `item/tool/requestUserInput`, Vortex MCP `ask_user`, AGY ACP
+// questions, and Claude Code `AskUserQuestion` requests (supporting
+// single-select, multi-select, and custom free-text answers). Multi-question
+// prompts show one question at a time with Previous/Next navigation and submit
+// once the final question is completed.
 func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Approval) {
 	var body struct {
 		Questions []userInputQuestion `json:"questions"`
@@ -1278,27 +1315,49 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 			custom:   make(map[string]string, len(body.Questions)),
 		}
 	})
+	if draft.selected == nil {
+		draft.selected = make(map[string]string, len(body.Questions))
+	}
 	if draft.multi == nil {
 		draft.multi = make(map[string]map[string]bool, len(body.Questions))
+	}
+	if draft.custom == nil {
+		draft.custom = make(map[string]string, len(body.Questions))
+	}
+
+	totalQ := len(body.Questions)
+	if totalQ > 0 {
+		if draft.step < 0 {
+			draft.step = 0
+		} else if draft.step >= totalQ {
+			draft.step = totalQ - 1
+		}
+	} else {
+		draft.step = 0
 	}
 
 	answeredCount := 0
 	for qi, q := range body.Questions {
-		qid := q.ID
-		if qid == "" {
-			qid = fmt.Sprintf("q-%d", qi)
-		}
-		if draft.hasAnswer(qid, q.isMulti()) {
+		if draft.hasAnswer(userInputQuestionID(q, qi), q.isMulti()) {
 			answeredCount++
 		}
+	}
+
+	isMultiQ := totalQ > 1
+	isLast := totalQ <= 1 || draft.step >= totalQ-1
+	curAnswered := totalQ == 0
+	if totalQ > 0 {
+		curQ := body.Questions[draft.step]
+		curAnswered = draft.hasAnswer(userInputQuestionID(curQ, draft.step), curQ.isMulti())
 	}
 
 	card.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, lucide.CircleHelp()).FontSize(16).TextColor(p.Accent).Shrink(0)
 			ui.Text(c, s.tr("Input requested")).FontSize(13.5).FontWeight(640).TextColor(p.Text)
-			if len(body.Questions) > 1 {
-				ui.Text(c, "· "+fmt.Sprintf(s.tr("%d / %d answered"), answeredCount, len(body.Questions))).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle)
+			if isMultiQ {
+				display.Tag(c, fmt.Sprintf("%d / %d", draft.step+1, totalQ), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
+				ui.Text(c, "· "+fmt.Sprintf(s.tr("%d / %d answered"), answeredCount, totalQ)).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle)
 			} else {
 				display.Tag(c, s.tr("Question"), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
 			}
@@ -1308,165 +1367,188 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 			}
 		})
 
-		if len(body.Questions) == 0 {
-			ui.Text(c, a.Summary).FontSize(12.5).TextColor(p.TextMuted).Selectable()
-		} else {
-			ui.Column(c).FillWidth().Gap(10).Children(func() {
-				for qi, q := range body.Questions {
-					qid := q.ID
-					if qid == "" {
-						qid = fmt.Sprintf("q-%d", qi)
+		if isMultiQ {
+			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+				for si, sq := range body.Questions {
+					stepIdx := si
+					sqID := userInputQuestionID(sq, si)
+					stepAnswered := draft.hasAnswer(sqID, sq.isMulti())
+					isCur := si == draft.step
+					trackCol := p.Border
+					if !p.Dark {
+						trackCol = p.BorderSubtle
 					}
-					isMulti := q.isMulti()
-					ui.Column(c.Key(fmt.Sprintf("uiq-%s-%d", a.ID, qi))).FillWidth().Gap(6).Children(func() {
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							if q.Header != "" {
-								ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-									Background(p.AccentSurface).Children(func() {
-									ui.Text(c, q.Header).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
-								})
-							}
-							if isMulti {
-								ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-									Background(p.SurfaceHover).Border(1, p.BorderSubtle).Children(func() {
-									ui.Text(c, s.tr("Multi-select")).FontSize(10).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-								})
-							}
-							ui.Text(c, q.Question).FontSize(12.5).FontWeight(560).LineHeight(1.4).TextColor(p.Text).MinWidth(0).Grow(1)
-						})
-
-						if len(q.Options) > 0 {
-							ui.Column(c).FillWidth().Gap(4).Children(func() {
-								for oi, opt := range q.Options {
-									optLbl := opt.Label
-									isSel := false
-									if isMulti {
-										isSel = draft.multi[qid][optLbl]
-									} else {
-										isSel = draft.selected[qid] == optLbl
-									}
-									bg := p.Surface
-									bd := p.Border
-									if !p.Nebula {
-										bg = p.Canvas
-										bd = p.BorderSubtle
-									}
-									if isSel {
-										bg = p.Accent.Alpha(0.09)
-										bd = p.Accent.Alpha(0.55)
-									}
-									btn := ui.ButtonBase(c.Key(fmt.Sprintf("opt-%s-%d-%d", a.ID, qi, oi))).Label(optLbl).
-										FillWidth().Padding(9, 11).Gap(9).Radius(10).AlignItems(ui.Center).Justify(ui.Start).
-										Background(bg).Border(1, bd).Cursor(ui.CursorPointer).Transition(p.Transition)
-									if !isSel && btn.Hovered() {
-										btn.Background(p.SurfaceHover)
-									}
-									btn.Children(func() {
-										if isMulti {
-											if isSel {
-												ui.Box(c).Size(15, 15).Radius(4.5).Center().Shrink(0).
-													Background(p.Accent).Border(1.5, p.Accent).Children(func() {
-													ui.Icon(c, lucide.Check()).FontSize(10).TextColor(p.AccentFg)
-												})
-											} else {
-												ui.Box(c).Size(15, 15).Radius(4.5).Shrink(0).Border(1.5, p.BorderStrong)
-											}
-										} else if isSel {
-											ui.Box(c).Size(15, 15).Radius(7.5).Center().Shrink(0).
-												Background(p.Accent.Alpha(0.22)).Border(1.5, p.Accent).Children(func() {
-												ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(p.Accent)
-											})
-										} else {
-											ui.Box(c).Size(15, 15).Radius(7.5).Shrink(0).Border(1.5, p.BorderStrong)
-										}
-										ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-											ui.Text(c, optLbl).FontSize(12.5).FontWeight(540).LineHeight(1.35).TextColor(p.Text).MaxLines(2).Ellipsis("…")
-											if opt.Description != "" {
-												ui.Text(c, opt.Description).FontSize(11.5).LineHeight(1.35).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
-											}
-										})
-									}).OnClick(func() {
-										if isMulti {
-											if draft.multi[qid] == nil {
-												draft.multi[qid] = make(map[string]bool, len(q.Options))
-											}
-											if draft.multi[qid][optLbl] {
-												delete(draft.multi[qid], optLbl)
-											} else {
-												draft.multi[qid][optLbl] = true
-											}
-										} else {
-											draft.selected[qid] = optLbl
-											draft.custom[qid] = ""
-										}
-									})
-								}
-							})
-						}
-
-						if q.IsOther || len(q.Options) == 0 {
-							val := draft.custom[qid]
-							ph := s.tr("Type your answer…")
-							if len(q.Options) > 0 {
-								ph = s.tr("Or type a custom answer…")
-							}
-							if q.IsSecret {
-								field.InputPassword(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), &val, field.InputProps{
-									Placeholder: ph,
-									Size:        ltheme.Small,
-								}).FillWidth()
-							} else {
-								field.Input(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), &val, field.InputProps{
-									Placeholder: ph,
-									Size:        ltheme.Small,
-								}).FillWidth()
-							}
-							if val != draft.custom[qid] {
-								draft.custom[qid] = val
-								if !isMulti && strings.TrimSpace(val) != "" {
-									draft.selected[qid] = ""
-								}
-							}
-						}
+					if isCur {
+						trackCol = p.Accent
+					} else if stepAnswered {
+						trackCol = p.Accent.Alpha(0.45)
+					}
+					seg := ui.ButtonBase(c.Key(fmt.Sprintf("step-%s-%d", a.ID, si))).
+						Label(fmt.Sprintf(s.tr("Question %d"), si+1)).
+						Grow(1).Height(12).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if !isCur && seg.Hovered() {
+						trackCol = p.Accent.Alpha(0.72)
+					}
+					seg.Children(func() {
+						ui.Box(c).FillWidth().Height(4).Radius(2).Background(trackCol).Transition(p.Transition)
+					}).OnClick(func() {
+						draft.step = stepIdx
 					})
 				}
 			})
 		}
 
-		// Enable submit once at least one answer is filled (or no questions).
-		canSubmit := len(body.Questions) == 0 || answeredCount > 0
+		if totalQ == 0 {
+			ui.Text(c, a.Summary).FontSize(12.5).TextColor(p.TextMuted).Selectable()
+		} else {
+			qi := draft.step
+			q := body.Questions[qi]
+			qid := userInputQuestionID(q, qi)
+			isMulti := q.isMulti()
+			ui.Column(c.Key(fmt.Sprintf("uiq-%s-%d", a.ID, qi))).FillWidth().Gap(6).Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					if q.Header != "" {
+						ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
+							Background(p.AccentSurface).Children(func() {
+							ui.Text(c, q.Header).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
+						})
+					}
+					if isMulti {
+						ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
+							Background(p.SurfaceHover).Border(1, p.BorderSubtle).Children(func() {
+							ui.Text(c, s.tr("Multi-select")).FontSize(10).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+						})
+					}
+					ui.Text(c, q.Question).FontSize(12.5).FontWeight(560).LineHeight(1.4).TextColor(p.Text).MinWidth(0).Grow(1)
+				})
 
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if len(q.Options) > 0 {
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						for oi, opt := range q.Options {
+							optLbl := opt.Label
+							isSel := false
+							if isMulti {
+								isSel = draft.multi[qid][optLbl]
+							} else {
+								isSel = draft.selected[qid] == optLbl
+							}
+							bg := p.Surface
+							bd := p.Border
+							if !p.Nebula {
+								bg = p.Canvas
+								bd = p.BorderSubtle
+							}
+							if isSel {
+								bg = p.Accent.Alpha(0.09)
+								bd = p.Accent.Alpha(0.55)
+							}
+							btn := ui.ButtonBase(c.Key(fmt.Sprintf("opt-%s-%d-%d", a.ID, qi, oi))).Label(optLbl).
+								FillWidth().Padding(9, 11).Gap(9).Radius(10).AlignItems(ui.Center).Justify(ui.Start).
+								Background(bg).Border(1, bd).Cursor(ui.CursorPointer).Transition(p.Transition)
+							if !isSel && btn.Hovered() {
+								btn.Background(p.SurfaceHover)
+							}
+							btn.Children(func() {
+								if isMulti {
+									if isSel {
+										ui.Box(c).Size(15, 15).Radius(4.5).Center().Shrink(0).
+											Background(p.Accent).Border(1.5, p.Accent).Children(func() {
+											ui.Icon(c, lucide.Check()).FontSize(10).TextColor(p.AccentFg)
+										})
+									} else {
+										ui.Box(c).Size(15, 15).Radius(4.5).Shrink(0).Border(1.5, p.BorderStrong)
+									}
+								} else if isSel {
+									ui.Box(c).Size(15, 15).Radius(7.5).Center().Shrink(0).
+										Background(p.Accent.Alpha(0.22)).Border(1.5, p.Accent).Children(func() {
+										ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(p.Accent)
+									})
+								} else {
+									ui.Box(c).Size(15, 15).Radius(7.5).Shrink(0).Border(1.5, p.BorderStrong)
+								}
+								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+									ui.Text(c, optLbl).FontSize(12.5).FontWeight(540).LineHeight(1.35).TextColor(p.Text).MaxLines(2).Ellipsis("…")
+									if opt.Description != "" {
+										ui.Text(c, opt.Description).FontSize(11.5).LineHeight(1.35).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
+									}
+								})
+							}).OnClick(func() {
+								if isMulti {
+									if draft.multi[qid] == nil {
+										draft.multi[qid] = make(map[string]bool, len(q.Options))
+									}
+									if draft.multi[qid][optLbl] {
+										delete(draft.multi[qid], optLbl)
+									} else {
+										draft.multi[qid][optLbl] = true
+									}
+								} else {
+									draft.selected[qid] = optLbl
+									draft.custom[qid] = ""
+								}
+							})
+						}
+					})
+				}
+
+				if q.IsOther || len(q.Options) == 0 {
+					val := draft.custom[qid]
+					ph := s.tr("Type your answer…")
+					if len(q.Options) > 0 {
+						ph = s.tr("Or type a custom answer…")
+					}
+					if q.IsSecret {
+						field.InputPassword(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), &val, field.InputProps{
+							Placeholder: ph,
+							Size:        ltheme.Small,
+						}).FillWidth()
+					} else {
+						field.Input(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), &val, field.InputProps{
+							Placeholder: ph,
+							Size:        ltheme.Small,
+						}).FillWidth()
+					}
+					if val != draft.custom[qid] {
+						draft.custom[qid] = val
+						if !isMulti && strings.TrimSpace(val) != "" {
+							draft.selected[qid] = ""
+						}
+					}
+				}
+			})
+		}
+
+		// Require the active question to be answered before advancing to the next
+		// question or submitting on the final question.
+		canNext := !isLast && curAnswered
+		canSubmit := totalQ == 0 || (curAnswered && answeredCount > 0)
+
+		footer := ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center)
+		if !isMultiQ {
+			footer.Justify(ui.End)
+		}
+		footer.Children(func() {
 			onDecline := func() {
 				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil)
 			}
-			onSubmit := func() {
-				ans := make(map[string][]string, len(body.Questions))
-				for qi, q := range body.Questions {
-					qid := q.ID
-					if qid == "" {
-						qid = fmt.Sprintf("q-%d", qi)
-					}
-					if q.isMulti() {
-						var vals []string
-						chosen := draft.multi[qid]
-						for _, opt := range q.Options {
-							if chosen[opt.Label] {
-								vals = append(vals, opt.Label)
-							}
-						}
-						if cval := strings.TrimSpace(draft.custom[qid]); cval != "" {
-							vals = append(vals, cval)
-						}
-						if len(vals) > 0 {
-							ans[qid] = vals
-						}
-					} else if cval := strings.TrimSpace(draft.custom[qid]); cval != "" {
-						ans[qid] = []string{cval}
-					} else if sval := strings.TrimSpace(draft.selected[qid]); sval != "" {
-						ans[qid] = []string{sval}
-					}
+			onPrev := func() {
+				if draft.step > 0 {
+					draft.step--
 				}
+			}
+			onNext := func() {
+				if !canNext {
+					return
+				}
+				if draft.step < totalQ-1 {
+					draft.step++
+				}
+			}
+			onSubmit := func() {
+				if !canSubmit {
+					return
+				}
+				ans := buildUserInputAnswers(body.Questions, draft)
 				raw, _ := json.Marshal(ans)
 				s.call("approval.decide", app.ApprovalParams{
 					ID:       a.ID,
@@ -1474,21 +1556,51 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 					Decision: "answer:" + string(raw),
 				}, nil, nil)
 			}
+
 			if p.Nebula {
 				nebulaSecondaryButton(c, p, a.ID+"/decline", s.tr("Skip"), nil, 28, false, onDecline)
-				nebulaGradientButton(c, p, a.ID+"/submit", s.tr("Submit answer"), lucide.SendHorizontal(), 28, !canSubmit, onSubmit)
+				if isMultiQ {
+					ui.Spacer(c)
+					if draft.step > 0 {
+						nebulaSecondaryButton(c, p, a.ID+"/prev", s.tr("Previous"), lucide.ChevronLeft(), 28, false, onPrev)
+					}
+				}
+				if !isLast {
+					nebulaGradientButton(c, p, a.ID+"/next", s.tr("Next"), lucide.ChevronRight(), 28, !canNext, onNext)
+				} else {
+					nebulaGradientButton(c, p, a.ID+"/submit", s.tr("Submit answer"), lucide.SendHorizontal(), 28, !canSubmit, onSubmit)
+				}
 			} else {
 				lobeBtn(c, p, a.ID+"/decline", s.tr("Skip"), btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
 					Icon:    lucide.X(),
 				}).OnClick(onDecline)
-				lobeBtn(c, p, a.ID+"/submit", s.tr("Submit answer"), btnOpts{
-					Variant:  action.Primary,
-					Size:     ltheme.Small,
-					Icon:     lucide.Check(),
-					Disabled: !canSubmit,
-				}).OnClick(onSubmit)
+				if isMultiQ {
+					ui.Spacer(c)
+					if draft.step > 0 {
+						lobeBtn(c, p, a.ID+"/prev", s.tr("Previous"), btnOpts{
+							Variant: action.Default,
+							Size:    ltheme.Small,
+							Icon:    lucide.ChevronLeft(),
+						}).OnClick(onPrev)
+					}
+				}
+				if !isLast {
+					lobeBtn(c, p, a.ID+"/next", s.tr("Next"), btnOpts{
+						Variant:  action.Primary,
+						Size:     ltheme.Small,
+						Icon:     lucide.ChevronRight(),
+						Disabled: !canNext,
+					}).OnClick(onNext)
+				} else {
+					lobeBtn(c, p, a.ID+"/submit", s.tr("Submit answer"), btnOpts{
+						Variant:  action.Primary,
+						Size:     ltheme.Small,
+						Icon:     lucide.Check(),
+						Disabled: !canSubmit,
+					}).OnClick(onSubmit)
+				}
 			}
 		})
 	})

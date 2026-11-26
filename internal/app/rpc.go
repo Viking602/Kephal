@@ -115,6 +115,9 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	if strings.HasPrefix(req.Method, "computer.") {
 		return a.computer(ctx, req)
 	}
+	if strings.HasPrefix(req.Method, "relay.") {
+		return a.relayRPC(ctx, req)
+	}
 	switch req.Method {
 	case "ping":
 		return ConnectInfo{Version: "0.1.0", Backend: "vortex"}, nil

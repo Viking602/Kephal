@@ -85,10 +85,12 @@ func settingsTabNavOrder(tab int) int {
 		return 4
 	case 7: // Automation
 		return 5
-	case 4: // Usage & stats
+	case 8: // Remote Access (Relay)
 		return 6
-	default: // Storage (3)
+	case 4: // Usage & stats
 		return 7
+	default: // Storage (3)
+		return 8
 	}
 }
 
@@ -127,6 +129,8 @@ func (s *desktop) settingsTabTitle() string {
 		return s.tr("Extensions")
 	case 7:
 		return s.tr("Automation")
+	case 8:
+		return s.tr("Remote Access")
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -258,6 +262,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 							{1, s.tr("Agents")},
 							{6, s.tr("Extensions")},
 							{7, s.tr("Automation")},
+							{8, s.tr("Remote Access")},
 							{5, s.tr("Projects")},
 							{2, s.tr("Shortcuts")},
 							{4, s.tr("Usage & stats")},
@@ -290,6 +295,8 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 										s.loadExtensions(true)
 									} else if tb.idx == 7 {
 										s.loadComputerStatus(false)
+									} else if tb.idx == 8 {
+										s.loadRelayStatus()
 									}
 								})
 							}
@@ -585,6 +592,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 				{idx: 1, label: s.tr("Agent providers"), icon: lucide.Bot(), meta: fmt.Sprintf("%d/%d", readyCount, len(domain.RegisteredRuntimes()))},
 				{idx: 6, label: s.tr("Extensions"), icon: lucide.Blocks(), meta: s.extensionsEnabledBadge()},
 				{idx: 7, label: s.tr("Automation"), icon: lucide.Monitor(), meta: s.computerNavBadge()},
+				{idx: 8, label: s.tr("Remote Access"), icon: lucide.Wifi(), meta: s.relayNavBadge()},
 				{idx: 4, label: s.tr("Usage & stats"), icon: lucide.BarChart()},
 				{idx: 3, label: s.tr("Data & Storage"), icon: lucide.HardDrive()},
 			},
@@ -666,6 +674,8 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 								s.loadExtensions(true)
 							} else if entry.idx == 7 {
 								s.loadComputerStatus(false)
+							} else if entry.idx == 8 {
+								s.loadRelayStatus()
 							}
 						})
 					}
@@ -747,6 +757,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 						s.settingsExtensionsPage(c, p, narrow)
 					case 7:
 						s.settingsAutomationPage(c, p, narrow)
+					case 8:
+						s.settingsRelayPage(c, p, narrow)
 					default:
 						s.settingsStoragePage(c, p)
 					}

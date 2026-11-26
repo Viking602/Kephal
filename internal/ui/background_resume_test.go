@@ -1,12 +1,16 @@
 package ui
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"vortex/internal/app"
 	"vortex/internal/domain"
+	"vortex/internal/ipc"
 )
 
 func TestStreamPacerBackgroundStallAndResumeSnapsWithoutCatchUp(t *testing.T) {
@@ -383,4 +387,205 @@ func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *t
 		t.Fatalf("click second multi-select option failed: %v", err)
 	}
 	tt.Frame()
+}
+
+func TestUserInputCardStepByStepNextAndFinalSubmit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	ln, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	submittedCh := make(chan app.ApprovalParams, 4)
+	go func() {
+		_ = ipc.Serve(ctx, ln, func(_ context.Context, req ipc.Request) (any, error) {
+			if req.Method == "approval.decide" {
+				var p app.ApprovalParams
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					return nil, err
+				}
+				submittedCh <- p
+			}
+			return map[string]any{"ok": true}, nil
+		})
+	}()
+
+	now := time.Now().UTC()
+	writes := make(chan func(context.Context), 8)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case fn := <-writes:
+				fn(ctx)
+			}
+		}
+	}()
+
+	s := &desktop{
+		ctx:             ctx,
+		client:          ipc.Client{DataDir: dir},
+		writes:          writes,
+		connected:       true,
+		selected:        "th-wizard",
+		project:         "proj-wizard",
+		sessions:        make(map[string]*sessionView),
+		panels:          make(map[string]*panelView),
+		collapsed:       make(map[string]bool),
+		runtimeSettings: domain.DefaultRuntimeSettings(),
+		prefs: prefs{
+			Language:     "zh-Hans",
+			Appearance:   "dark",
+			Theme:        "nebula-dark",
+			Sidebar:      sidebarDefaultWidth,
+			ReduceMotion: true,
+		},
+	}
+
+	proj := domain.Project{ID: "proj-wizard", Name: "Vortex", Path: "/tmp/vortex"}
+	th := domain.Thread{ID: "th-wizard", ProjectID: proj.ID, Title: "多题分步提问", Runtime: "agy"}
+	run := domain.Run{ID: "run-w1", ThreadID: th.ID, Kind: "agent", Input: "帮我确认配置", State: domain.Running, CreatedAt: now, StartedAt: now}
+	summary := `{"questions":[` +
+		`{"id":"q1","header":"范围","question":"第一步：选择集成范围","options":[{"label":"完整集成","description":"SDK + Daemon + UI + CLI"},{"label":"仅 SDK","description":"只集成核心库"}]},` +
+		`{"id":"q2","header":"能力","question":"第二步：需要启用哪些特性","multiSelect":true,"options":[{"label":"端到端加密","description":"P-256 + AES-256-GCM"},{"label":"扫码配对","description":"SPAKE2 短码与二维码"},{"label":"反向代理","description":"本地 HTTP 代理"}]},` +
+		`{"id":"q3","header":"中继","question":"第三步：默认中继地址策略","options":[{"label":"默认留空","description":"由用户在设置中填写"},{"label":"预设自建地址","description":"内置默认地址"}]}` +
+		`]}`
+	appr := domain.Approval{
+		ID:        "appr-wizard-1",
+		ThreadID:  th.ID,
+		RunID:     run.ID,
+		Method:    "item/tool/requestUserInput",
+		Summary:   summary,
+		Digest:    "dig-wizard-1",
+		State:     "pending",
+		ExpiresAt: now.Add(8 * time.Minute),
+	}
+
+	s.useSnapshot(th.ID, domain.Snapshot{
+		Projects: []domain.Project{proj},
+		Threads:  []domain.Thread{th},
+		Runs:     []domain.Run{run},
+		Timeline: []domain.Entry{
+			{Seq: 1, ID: "w-u1", RunID: run.ID, Kind: "user", Text: run.Input},
+		},
+		Approvals: []domain.Approval{appr},
+	})
+
+	tt := ui.NewTester(s.view, 1280, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// Step 1: ONLY Question 1 is visible; Question 2 & 3 must NOT be rendered at once.
+	if !tt.HasText("第一步：选择集成范围") || !tt.HasText("1 / 3") || !tt.HasText("下一题") {
+		t.Fatalf("expected step 1 question with 1 / 3 and 下一题, texts=%v", tt.Texts())
+	}
+	if tt.HasText("第二步：需要启用哪些特性") || tt.HasText("第三步：默认中继地址策略") {
+		t.Fatalf("must only show one question at a time, got texts=%v", tt.Texts())
+	}
+	if tt.HasText("提交回答") || tt.HasText("上一题") {
+		t.Fatalf("step 1 must not show 提交回答 or 上一题, texts=%v", tt.Texts())
+	}
+
+	// Clicking disabled 下一题 before answering Q1 must keep us on Step 1.
+	_ = tt.Click("下一题")
+	tt.Frame()
+	if !tt.HasText("第一步：选择集成范围") || tt.HasText("第二步：需要启用哪些特性") {
+		t.Fatalf("disabled 下一题 should not advance before Q1 is answered, texts=%v", tt.Texts())
+	}
+
+	// Answer Q1 and click 下一题 -> switches cleanly to Step 2.
+	if err := tt.Click("完整集成"); err != nil {
+		t.Fatalf("click Q1 option failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("下一题"); err != nil {
+		t.Fatalf("click 下一题 from Q1 failed: %v", err)
+	}
+	tt.Frame()
+
+	if !tt.HasText("第二步：需要启用哪些特性") || !tt.HasText("2 / 3") || !tt.HasText("上一题") || !tt.HasText("下一题") {
+		t.Fatalf("expected step 2 question with 2 / 3, 上一题, 下一题, texts=%v", tt.Texts())
+	}
+	if tt.HasText("第一步：选择集成范围") || tt.HasText("第三步：默认中继地址策略") || tt.HasText("提交回答") {
+		t.Fatalf("step 2 must hide Q1, Q3, and 提交回答, texts=%v", tt.Texts())
+	}
+
+	// Answer Q2 (multi-select two options).
+	if err := tt.Click("端到端加密"); err != nil {
+		t.Fatalf("click Q2 option 1 failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("扫码配对"); err != nil {
+		t.Fatalf("click Q2 option 2 failed: %v", err)
+	}
+	tt.Frame()
+
+	// Test going back with 上一题 preserves Q1 and returning with 下一题 reaches Q2 & Q3.
+	if err := tt.Click("上一题"); err != nil {
+		t.Fatalf("click 上一题 failed: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("第一步：选择集成范围") || !tt.HasText("1 / 3") {
+		t.Fatalf("expected 上一题 to return to Q1, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("下一题"); err != nil {
+		t.Fatalf("click 下一题 back to Q2 failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("下一题"); err != nil {
+		t.Fatalf("click 下一题 to Q3 failed: %v", err)
+	}
+	tt.Frame()
+
+	// Step 3 (final question): shows 提交回答 and 上一题, hides 下一题 and Q1/Q2.
+	if !tt.HasText("第三步：默认中继地址策略") || !tt.HasText("3 / 3") || !tt.HasText("上一题") || !tt.HasText("提交回答") {
+		t.Fatalf("expected step 3 final question with 3 / 3, 上一题, 提交回答, texts=%v", tt.Texts())
+	}
+	if tt.HasText("第一步：选择集成范围") || tt.HasText("第二步：需要启用哪些特性") || tt.HasText("下一题") {
+		t.Fatalf("final step must hide Q1, Q2, and 下一题, texts=%v", tt.Texts())
+	}
+
+	// Clicking disabled 提交回答 before finishing Q3 must NOT submit!
+	_ = tt.Click("提交回答")
+	tt.Frame()
+	select {
+	case got := <-submittedCh:
+		t.Fatalf("unexpected submission before final question was answered: %+v", got)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Answer final question Q3 and click 提交回答 -> submits ALL 3 questions' answers!
+	if err := tt.Click("默认留空"); err != nil {
+		t.Fatalf("click Q3 option failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("提交回答"); err != nil {
+		t.Fatalf("click 提交回答 failed: %v", err)
+	}
+	tt.Frame()
+
+	select {
+	case got := <-submittedCh:
+		if got.ID != appr.ID || !strings.HasPrefix(got.Decision, "answer:") {
+			t.Fatalf("unexpected approval decision: %+v", got)
+		}
+		var answers map[string][]string
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(got.Decision, "answer:")), &answers); err != nil {
+			t.Fatalf("invalid answer JSON %q: %v", got.Decision, err)
+		}
+		if len(answers["q1"]) != 1 || answers["q1"][0] != "完整集成" {
+			t.Fatalf("unexpected q1 answer: %+v", answers)
+		}
+		if len(answers["q2"]) != 2 || answers["q2"][0] != "端到端加密" || answers["q2"][1] != "扫码配对" {
+			t.Fatalf("unexpected q2 multi-select answers: %+v", answers)
+		}
+		if len(answers["q3"]) != 1 || answers["q3"][0] != "默认留空" {
+			t.Fatalf("unexpected q3 answer: %+v", answers)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for final approval.decide RPC submission")
+	}
 }

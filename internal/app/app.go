@@ -37,6 +37,7 @@ type App struct {
 	asks          *hostAskState
 	installer     installerState
 	cua           *cua.Manager
+	relay         *relayManager
 	probeMu       sync.Mutex
 	probeSaveMu   sync.Mutex
 	probeCache    map[string]cachedProbe
@@ -80,6 +81,8 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
 		probeInFlight: make(map[string]*probeCall)}
+	a.relay = newRelayManager(a, dataDir, settings.Relay)
+	a.relay.MaybeAutoStart(ctx)
 	go a.schedule(ctx)
 	return a, nil
 }
@@ -108,6 +111,9 @@ func (a *App) schedule(ctx context.Context) {
 	defer a.closeTerminals()
 	defer a.cancelInstalls()
 	defer func() {
+		if a.relay != nil {
+			a.relay.Shutdown()
+		}
 		if a.cua != nil {
 			a.cua.Shutdown()
 		}

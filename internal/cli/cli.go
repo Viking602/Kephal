@@ -38,6 +38,15 @@ func Run(args []string) error {
 		os.Exit(runGuardDesktopInput(args))
 	}
 	attachConsoleIfNeeded(mode, args)
+	if mode == "relay" {
+		dir, err := resolveDataDir(os.Getenv("VORTEX_DATA_DIR"))
+		if err != nil {
+			return err
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), platform.ShutdownSignals()...)
+		defer cancel()
+		return runRelay(ctx, dir, ipc.Client{DataDir: dir}, args)
+	}
 
 	var dataDir string
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
@@ -83,7 +92,7 @@ func Run(args []string) error {
 	case "ctl":
 		return runCtl(ctx, client, *commandID, flags.Args())
 	default:
-		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, computer-mcp, hook-shim, guard-desktop-input, doctor or ctl", mode)
+		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, computer-mcp, relay, hook-shim, guard-desktop-input, doctor or ctl", mode)
 	}
 }
 

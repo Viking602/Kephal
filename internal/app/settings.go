@@ -142,6 +142,7 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	}
 	clean.TitleGenerator = domain.NormalizeTitleGeneratorConfig(tg)
 	clean.ComputerUse = domain.NormalizeComputerUseConfig(settings.ComputerUse)
+	clean.Relay = domain.NormalizeRelayConfig(settings.Relay)
 	return clean, nil
 }
 
