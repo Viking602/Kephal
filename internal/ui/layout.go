@@ -61,7 +61,8 @@ func (s *desktop) view(c *ui.Context) {
 
 	t, found := s.current()
 	width, height := c.Size()
-	narrow := width < 840
+	narrow := width < atelierCompactShellThreshold
+	settingsNarrow := width < 840
 
 	if c.Shortcut(ui.Cmd, ui.KeyK) {
 		if s.paletteOpen {
@@ -71,7 +72,12 @@ func (s *desktop) view(c *ui.Context) {
 		}
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyB) && !narrow {
-		s.prefs.SidebarHidden = !s.prefs.SidebarHidden
+		if _, canDock := atelierSidebarBudget(width); canDock {
+			s.prefs.SidebarHidden = !s.prefs.SidebarHidden
+			s.narrowSidebarDrawerOpen = false
+		} else {
+			s.narrowSidebarDrawerOpen = !s.narrowSidebarDrawerOpen
+		}
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyJ) && found {
 		s.toggleTerminal(t)
@@ -88,7 +94,9 @@ func (s *desktop) view(c *ui.Context) {
 	if !s.settings && c.Shortcut(ui.Cmd, ui.KeyComma) {
 		s.openSettings(-1, "")
 	}
-	if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && !s.newWorkspaceMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
+	if s.narrowSidebarDrawerOpen && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
+		s.narrowSidebarDrawerOpen = false
+	} else if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && !s.newWorkspaceMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
 		s.composingNew = false
 		s.triggerSessionSwitch("", t.ID)
 		if s.writes == nil || s.session(t.ID).timelineLoaded {
@@ -153,7 +161,7 @@ func (s *desktop) view(c *ui.Context) {
 			s.atelierShell(c, p, t, found, resetPanels)
 		}
 		if s.settings {
-			s.settingsView(c, p, narrow)
+			s.settingsView(c, p, settingsNarrow)
 		}
 		s.dialogs(c, p)
 		s.commandPalette(c, p)
@@ -390,7 +398,7 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 		rightPad = max(rightPad, bar.Right+10)
 	}
 	width, _ := c.Size()
-	narrow := width < 840
+	narrow := width < atelierCompactShellThreshold
 
 	topPad := float32(0)
 	if p.Spring {
@@ -521,7 +529,7 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 		}
 		width, height := c.Size()
 		subOpen := s.subagentPanelOpen && found
-		if width < 640 {
+		if width < minConversationPaneWidth+minSubagentPaneWidth {
 			stage := ui.Column(c.Key("compact-sub-stage")).Grow(1).FillWidth().MinHeight(0)
 			subProg := panelRevealProgress(stage, "compact-sub-open", subOpen, reduceMotion, resetPanels)
 			stage.Children(func() {

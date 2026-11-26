@@ -83,10 +83,12 @@ func settingsTabNavOrder(tab int) int {
 		return 3
 	case 6: // Extensions
 		return 4
-	case 4: // Usage & stats
+	case 7: // Automation
 		return 5
-	default: // Storage (3)
+	case 4: // Usage & stats
 		return 6
+	default: // Storage (3)
+		return 7
 	}
 }
 
@@ -123,6 +125,8 @@ func (s *desktop) settingsTabTitle() string {
 		return s.tr("Projects")
 	case 6:
 		return s.tr("Extensions")
+	case 7:
+		return s.tr("Automation")
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -253,6 +257,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 							{0, s.tr("Appearance")},
 							{1, s.tr("Agents")},
 							{6, s.tr("Extensions")},
+							{7, s.tr("Automation")},
 							{5, s.tr("Projects")},
 							{2, s.tr("Shortcuts")},
 							{4, s.tr("Usage & stats")},
@@ -283,6 +288,8 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 										s.probe()
 									} else if tb.idx == 6 {
 										s.loadExtensions(true)
+									} else if tb.idx == 7 {
+										s.loadComputerStatus(false)
 									}
 								})
 							}
@@ -577,6 +584,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 			items: []navEntry{
 				{idx: 1, label: s.tr("Agent providers"), icon: lucide.Bot(), meta: fmt.Sprintf("%d/%d", readyCount, len(domain.RegisteredRuntimes()))},
 				{idx: 6, label: s.tr("Extensions"), icon: lucide.Blocks(), meta: s.extensionsEnabledBadge()},
+				{idx: 7, label: s.tr("Automation"), icon: lucide.Monitor(), meta: s.computerNavBadge()},
 				{idx: 4, label: s.tr("Usage & stats"), icon: lucide.BarChart()},
 				{idx: 3, label: s.tr("Data & Storage"), icon: lucide.HardDrive()},
 			},
@@ -656,6 +664,8 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 								s.probe()
 							} else if entry.idx == 6 {
 								s.loadExtensions(true)
+							} else if entry.idx == 7 {
+								s.loadComputerStatus(false)
 							}
 						})
 					}
@@ -735,6 +745,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 						s.settingsProjectsPage(c, p)
 					case 6:
 						s.settingsExtensionsPage(c, p, narrow)
+					case 7:
+						s.settingsAutomationPage(c, p, narrow)
 					default:
 						s.settingsStoragePage(c, p)
 					}

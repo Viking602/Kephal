@@ -7,7 +7,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"vortex/internal/domain"
 )
 
@@ -321,6 +320,17 @@ func (s *desktop) hasVisiblePlanPulldown(v *sessionView, running bool) bool {
 	return running || !ps.AllDone || v.planCapsuleOpen
 }
 
+type planPulldownState struct {
+	measuredH    float32
+	dragActive   bool
+	dragMoved    bool
+	dragStartH   float32
+	dragRawH     float32
+	lastDragEnd  time.Time
+	lastVelocity float32
+	useSpringVel bool
+}
+
 func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread, v *sessionView, activeRun domain.Run, running bool) {
 	ps, ok := latestThreadPlan(v.history)
 	if !ok || ps.TotalSteps == 0 {
@@ -333,16 +343,11 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 		return
 	}
 
-	settledDone := float32(ps.DoneCount + ps.SkippedCount)
-	pct := settledDone * 100 / float32(ps.TotalSteps)
-	if !ps.AllDone && ps.ActiveCount > 0 {
-		pct = min(float32(100), (settledDone+0.35*float32(ps.ActiveCount))*100/float32(ps.TotalSteps))
-	}
-
 	rawCount := fmt.Sprintf("%d/%d", ps.DoneCount, ps.TotalSteps)
 	winW, _ := c.Size()
 	// On desktop (>=840px) the 40px floating frosted session header spans y=0..40; tucking the
-	// top edge at y=39 merges the hanging pull-down tab seamlessly into the header hairline.
+	// top edge at y=39 merges the hanging pull-down shade seamlessly into the header hairline
+	// so the drawer emerges physically from beneath the top bar.
 	// On narrow viewports, the header sits outside conversation so y=0 attaches directly below it.
 	topOffset := float32(39)
 	if winW < 840 {
@@ -356,45 +361,6 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 		tabShadow = ui.RGBA(0, 0, 0, 0.34)
 	}
 
-	paintProgressRibbon := func(pt *ui.Painter, r ui.Rect, shownPct float32) {
-		pt.Fill(r, p.BorderSubtle.Alpha(0.35), 0)
-		w := r.W * (shownPct / 100)
-		if w <= 0.5 {
-			return
-		}
-		fillR := ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}
-		switch {
-		case ps.AllDone:
-			pt.Fill(fillR, p.Success.Alpha(0.88), 0)
-		case ps.FailedCount > 0:
-			pt.FillGradient(fillR, ui.LinearGradient{
-				Angle: 90,
-				Stops: []ui.GradientStop{
-					{Color: p.Accent.Alpha(0.85), At: 0},
-					{Color: p.Danger.Alpha(0.88), At: 1},
-				},
-			}, 0)
-		case p.Spring:
-			pt.FillGradient(fillR, ui.LinearGradient{
-				Angle: 90,
-				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#248F83").Alpha(0.88), At: 0},
-					{Color: ui.Hex("#CBB27D").Alpha(0.92), At: 1},
-				},
-			}, 0)
-		case p.Nebula:
-			pt.FillGradient(fillR, ui.LinearGradient{
-				Angle: 90,
-				Stops: []ui.GradientStop{
-					{Color: p.SendGrad[0], At: 0},
-					{Color: p.SendGrad[1], At: 1},
-				},
-			}, 0)
-		default:
-			pt.Fill(fillR, p.Accent.Alpha(0.90), 0)
-		}
-	}
-
 	countCol := p.Text
 	if ps.AllDone {
 		countCol = p.Success
@@ -402,64 +368,94 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 		countCol = p.Danger
 	}
 
-	ui.Row(c.Key("plan-track-wrap-" + t.ID)).Absolute().Top(topOffset).Left(0).Right(0).
-		Justify(ui.Center).PassThrough().Children(func() {
-		trigger := ui.ButtonBase(c.Key("plan-track-trigger-"+t.ID)).Label(s.tr("Execution track")+" "+rawCount).
-			Height(24).Padding(0, 10, 2, 9).Gap(5.5).AlignItems(ui.Center).
-			Radius(0, 0, 10, 10).BorderWidth(0, 1, 1, 1).BorderColor(tabBorder).Clip().
-			Shadow(0, 4, 14, 0, tabShadow).Cursor(ui.CursorPointer).
-			Transition(motion.Toward(motion.Popup(), motion.Bottom))
+	// Transparent click-outside scrim while open so clicking anywhere on the timeline
+	// smoothly rolls the pull-down shade back up into the top header.
+	if v.planCapsuleOpen {
+		ui.Box(c.Key("plan-track-scrim-" + t.ID)).Absolute().Fill().
+			OnClick(func() { v.planCapsuleOpen = false })
+	}
 
-		activeTint := tabTint
-		if trigger.Hovered() || v.planCapsuleOpen {
-			activeTint = floatingDockGlassTint(p, true)
-			trigger.BorderColor(p.BorderStrong)
+	popW := min(float32(520), max(float32(300), winW-32))
+	explEst := float32(0)
+	if ps.Plan.Explanation != "" {
+		explEst = 28
+	}
+	estSheetH := float32(38) + min(float32(300), float32(len(ps.Plan.Steps)*36)+18+explEst)
+
+	wrap := ui.Column(c.Key("plan-track-wrap-" + t.ID)).Absolute().Top(topOffset).Left(0).Right(0).
+		AlignItems(ui.Center).PassThrough()
+	st := ui.Local(wrap, "plan-pulldown-st", func() planPulldownState { return planPulldownState{} })
+	sheetH := st.measuredH
+	if sheetH <= 0 {
+		sheetH = estSheetH
+	}
+
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	dragging := st.dragActive && st.dragMoved
+	openTarget := boolToF32(v.planCapsuleOpen)
+
+	var prog float32
+	if dragging {
+		ratio := st.dragRawH / max(sheetH, 1)
+		switch {
+		case ratio < 0:
+			ratio = 0
+		case ratio > 1:
+			// Gentle rubber-band overscroll past the fully pulled-down position.
+			ratio = 1 + min(float32(0.06), (ratio-1)*0.22)
 		}
-		trigger.Material(liquidPillMaterial(p, activeTint, frostedOpaqueFallback(activeTint), true, s.themeWave.active))
-
-		reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-		openTarget := boolToF32(v.planCapsuleOpen)
-		var openProg float32
-		if reduceMotion {
-			openProg = trigger.Jump("plan-open", openTarget)
-		} else {
-			openProg = trigger.AnimateTo("plan-open", openTarget, ui.Animation{Duration: 180 * time.Millisecond, Ease: motion.SoftEase})
+		prog = wrap.Jump("plan-pull-prog", ratio)
+	} else if reduceMotion {
+		st.useSpringVel = false
+		prog = wrap.Jump("plan-pull-prog", openTarget)
+	} else {
+		vel := float32(0)
+		if st.useSpringVel {
+			vel = st.lastVelocity
+			st.useSpringVel = false
 		}
-		shownTabPct := trigger.AnimateTo("plan-tab-pct", pct, hudRibbonAnim)
-		trigger.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-			paintProgressRibbon(pt, ui.Rect{X: r.X, Y: r.Y + r.H - 2, W: r.W, H: 2}, shownTabPct)
-		})
+		anim := ui.Animation{Spring: ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.04, Velocity: vel}}
+		if !v.planCapsuleOpen {
+			anim = ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0, Velocity: vel}}
+		}
+		prog = wrap.AnimateTo("plan-pull-prog", openTarget, anim)
+	}
 
-		trigger.Children(func() {
-			orbitalStatusNode(c, "plan-orbit-"+t.ID, 13, running && !ps.AllDone, ps.AllDone, modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)), p.Dark, p.Accent, p.Success, p.TextSubtle)
-			ui.Text(c, rawCount).FontSize(11.5).FontWeight(620).FontFeatures("tnum").
-				TextColor(countCol).SingleLine()
-			chevCol := p.IconMuted
-			if trigger.Hovered() || v.planCapsuleOpen {
-				chevCol = p.Text
+	showSheet := v.planCapsuleOpen || prog > 0.002 || dragging
+	clampedProg := clamp01(prog)
+
+	wrap.Children(func() {
+		// 1. Pull-down curtain sheet: unrolls straight down from underneath the top header,
+		//    carrying the pull-tab handle along its bottom center edge (no bottom progress bar).
+		if showSheet {
+			clipH := max(float32(0), sheetH*prog)
+			clip := ui.Column(c.Key("plan-sheet-clip-"+t.ID)).Width(popW).Shrink(0)
+			isAnimatingOrDragging := dragging || prog < 0.998 || prog > 1.002
+			if isAnimatingOrDragging {
+				clip.ClipY().Height(clipH).Radius(0, 0, 14, 14)
+				if clampedProg > 0.02 {
+					clip.Shadow(0, 12, 30, 0, liquidGlassShadow(p).Alpha(clampedProg))
+				}
 			}
-			ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(chevCol).Shrink(0).Rotate(180 * openProg)
-		}).OnClick(func() {
-			v.planCapsuleOpen = !v.planCapsuleOpen
-			if v.planCapsuleOpen {
-				s.statsPopOpen = false
-				s.contextPopOpen = false
-			}
-		})
 
-		ui.PopoverBase(c.Key("plan-track-pop-"+t.ID), trigger, &v.planCapsuleOpen, func(panel ui.Element) {
-			popW := min(float32(520), max(float32(300), winW-32))
-			panel.AttachTo(trigger, ui.AnchorBottom, ui.AnchorTop).Margin(6, 0, 0, 0).AttachedOrigin()
-			panel.Width(popW).Radius(14).
-				Material(liquidDropdownMaterial(p, s.themeWave.active)).
-				Border(1, liquidGlassBorder(p)).
-				Shadow(0, 14, 36, 0, liquidGlassShadow(p)).
-				Clip().TextColor(p.Text).
-				Transition(motion.Toward(motion.Popup(), motion.Bottom))
+			var sheet ui.Element
+			clip.Children(func() {
+				sheet = ui.Column(c.Key("plan-track-sheet-"+t.ID)).Width(popW).Shrink(0).
+					Radius(0, 0, 14, 14).
+					Material(liquidDropdownMaterial(p, s.themeWave.active)).
+					BorderWidth(0, 1, 1, 1).BorderColor(liquidGlassBorder(p)).
+					Clip().TextColor(p.Text)
+				if !isAnimatingOrDragging {
+					sheet.Shadow(0, 12, 30, 0, liquidGlassShadow(p))
+				} else {
+					// Roll-down shade physics: bottom of sheet emerges from the top slot first
+					// as it slides smoothly downward behind the clip boundary.
+					rollOffset := -(1 - clampedProg) * sheetH
+					sheet.Translate(0, rollOffset).Opacity(clamp01(clampedProg * 3.5))
+				}
 
-			panel.Children(func() {
-				ui.Column(c).FillWidth().Children(func() {
-					// Dropdown header: progress badge + Esc hint + collapse button
+				sheet.Children(func() {
+					// Header strip: progress badge + Esc hint + collapse pill
 					ui.Row(c).FillWidth().Height(38).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.65)).Children(func() {
 						orbitalStatusNode(c, "plan-pop-orbit-"+t.ID, 16, running && !ps.AllDone, ps.AllDone, modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)), p.Dark, p.Accent, p.Success, p.TextSubtle)
@@ -478,9 +474,9 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 						})
 					})
 
-					// Scrollable checklist of all task names
+					// Scrollable checklist of all task names (no bottom progress ribbon)
 					ui.Scroll(c.Key("plan-track-scroll-" + t.ID)).MaxHeight(300).FillWidth().Children(func() {
-						ui.Column(c).FillWidth().Padding(6, 10, 10, 10).Gap(4).Children(func() {
+						ui.Column(c).FillWidth().Padding(6, 10, 12, 10).Gap(4).Children(func() {
 							if ps.Plan.Explanation != "" {
 								ui.Text(c, ps.Plan.Explanation).FontSize(12).LineHeight(1.45).
 									TextColor(p.TextMuted).Padding(2, 10, 4, 10).Selectable()
@@ -488,15 +484,96 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 							renderPlanStepRail(c, p, "track-step", ps.Plan.Steps, s.tr)
 						})
 					})
-
-					// Luminous progress hairline anchored cleanly along the dropdown's bottom edge
-					ribbon := ui.Box(c.Key("plan-ribbon-" + t.ID)).FillWidth().Height(2.5)
-					shownPct := ribbon.AnimateTo("ribbon-pct", pct, hudRibbonAnim)
-					ribbon.Draw(func(pt *ui.Painter, r ui.Rect) {
-						paintProgressRibbon(pt, r, shownPct)
-					})
 				})
 			})
+			if bh := sheet.Bounds().H; bh > 0 {
+				st.measuredH = bh
+			}
+		}
+
+		// 2. Hanging pull-down tab handle: rides directly attached to the bottom center edge
+		//    of the unrolling curtain, supporting both click-to-pull-down and direct mouse drag.
+		trigger := ui.ButtonBase(c.Key("plan-track-trigger-"+t.ID)).Label(s.tr("Execution track")+" "+rawCount).
+			Height(24).Padding(0, 10, 0, 9).Gap(5.5).AlignItems(ui.Center).Shrink(0).
+			Radius(0, 0, 10, 10).BorderWidth(0, 1, 1, 1).BorderColor(tabBorder).Clip().
+			Shadow(0, 4, 14, 0, tabShadow).Cursor(ui.CursorPointer)
+		if showSheet && clampedProg > 0.02 {
+			// Overlap 1px with the sheet's bottom border so handle & drawer fuse seamlessly.
+			trigger.Margin(-1, 0, 0, 0)
+		}
+
+		activeTint := tabTint
+		if trigger.Hovered() || v.planCapsuleOpen || dragging {
+			activeTint = floatingDockGlassTint(p, true)
+			trigger.BorderColor(p.BorderStrong)
+		}
+		trigger.Material(liquidPillMaterial(p, activeTint, frostedOpaqueFallback(activeTint), true, s.themeWave.active))
+
+		// Interactive pull-down / pull-up drag gesture on the handle
+		_, dy, held := trigger.Dragged()
+		_, vy, ended := trigger.DragEnded()
+		canceled := trigger.PressCanceled()
+		now := c.Now()
+		if held {
+			if !st.dragActive {
+				st.dragActive = true
+				st.dragMoved = false
+				st.dragStartH = clampedProg * sheetH
+				st.dragRawH = st.dragStartH
+			}
+			if dy != 0 {
+				st.dragRawH += dy
+				if delta := st.dragRawH - st.dragStartH; delta > 3 || delta < -3 {
+					st.dragMoved = true
+				}
+				if st.dragMoved {
+					c.AnimationFrame()
+				}
+			}
+		} else if st.dragActive || ended || canceled {
+			if st.dragActive && st.dragMoved && !canceled {
+				wasOpen := v.planCapsuleOpen
+				switch {
+				case vy > 220:
+					v.planCapsuleOpen = true
+				case vy < -220:
+					v.planCapsuleOpen = false
+				case !wasOpen:
+					v.planCapsuleOpen = st.dragRawH >= sheetH*0.24
+				default:
+					v.planCapsuleOpen = st.dragRawH > sheetH*0.76
+				}
+				if v.planCapsuleOpen {
+					s.statsPopOpen = false
+					s.contextPopOpen = false
+				}
+				st.lastVelocity = vy / max(sheetH, 1)
+				st.useSpringVel = true
+				st.lastDragEnd = now
+				c.AnimationFrame()
+			}
+			st.dragActive = false
+			st.dragMoved = false
+		}
+
+		trigger.Children(func() {
+			orbitalStatusNode(c, "plan-orbit-"+t.ID, 13, running && !ps.AllDone, ps.AllDone, modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)), p.Dark, p.Accent, p.Success, p.TextSubtle)
+			ui.Text(c, rawCount).FontSize(11.5).FontWeight(560).FontFeatures("tnum").
+				TextColor(countCol).SingleLine()
+			chevCol := p.IconMuted
+			if trigger.Hovered() || v.planCapsuleOpen || dragging {
+				chevCol = p.Text
+			}
+			ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(chevCol).Shrink(0).Rotate(180 * clampedProg)
+		}).OnClick(func() {
+			if !st.lastDragEnd.IsZero() && now.Sub(st.lastDragEnd) < 120*time.Millisecond {
+				return
+			}
+			v.planCapsuleOpen = !v.planCapsuleOpen
+			if v.planCapsuleOpen {
+				s.statsPopOpen = false
+				s.contextPopOpen = false
+			}
 		})
 	})
 }

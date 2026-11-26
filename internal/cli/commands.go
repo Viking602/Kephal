@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"vortex/internal/app"
+	"vortex/internal/cua"
 	"vortex/internal/domain"
 	"vortex/internal/extensions"
 	"vortex/internal/ipc"
@@ -22,9 +23,10 @@ import (
 func runDoctor(ctx context.Context, dir string, client ipc.Client, adapters map[string]agent.Adapter) error {
 	settings, _ := app.LoadRuntimeSettings(dir)
 	health := map[string]any{
-		"DataDir":    dir,
-		"IPCVersion": ipc.Version,
-		"Runtimes":   app.ProbeAllWithConfig(ctx, adapters, settings),
+		"DataDir":        dir,
+		"IPCVersion":     ipc.Version,
+		"Runtimes":       app.ProbeAllWithConfig(ctx, adapters, settings),
+		"ComputerDriver": cua.ProbeStatus(ctx, cua.StatusOptions{DriverPathOverride: settings.ComputerUse.DriverPath}),
 	}
 	if chrome, err := webcheck.FindChrome(); err == nil {
 		health["Chrome"] = chrome
@@ -95,4 +97,18 @@ func runHookShim(args []string) int {
 		return 1
 	}
 	return extensions.RunHookShim(context.Background(), *rt, *ev, *id, *cwd, *timeoutSec, shellCmd, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runGuardDesktopInput(args []string) int {
+	fs := flag.NewFlagSet("guard-desktop-input", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	rt := fs.String("runtime", "", "agent runtime id (claude, codex, agy)")
+	enabled := fs.Bool("enabled", false, "whether vortex_computer is currently enabled")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	return cua.RunShellGuardHook(*rt, *enabled, os.Stdin, os.Stdout, os.Stderr)
 }

@@ -1,0 +1,415 @@
+package ui
+
+import (
+	"context"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"vortex/internal/app"
+	"vortex/internal/domain"
+)
+
+type computerUIState struct {
+	loaded                bool
+	loading               bool
+	toggling              bool
+	checkingUpdate        bool
+	waitingForPermissions bool
+	autoEnableAfterInstall bool
+	permPolling           bool
+	installPolling        bool
+	detailsExpanded       bool
+	state                 domain.ComputerState
+	err                   string
+	info                  string
+}
+
+func (s *desktop) computerNavBadge() string {
+	if s.computer.loaded && s.computer.state.Config.Enabled {
+		if s.isZH() {
+			return "已开启"
+		}
+		return "ON"
+	}
+	if s.runtimeSettings.ComputerUse.Enabled {
+		if s.isZH() {
+			return "已开启"
+		}
+		return "ON"
+	}
+	return ""
+}
+
+func (s *desktop) loadComputerStatus(freshProbe bool) {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.computer.loading = true
+	go func() {
+		var st domain.ComputerState
+		timeout := 12 * time.Second
+		if freshProbe {
+			timeout = 18 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, timeout)
+		err := s.client.Call(ctx, "computer.status", "", app.ComputerStatusParams{
+			FreshPermissionProbe: freshProbe,
+		}, &st)
+		cancel()
+		s.post(func() {
+			s.computer.loading = false
+			if err != nil {
+				s.computer.err = err.Error()
+				return
+			}
+			s.computer.loaded = true
+			s.computer.state = st
+			s.runtimeSettings.ComputerUse = st.Config
+			s.settingsDraft.ComputerUse = st.Config
+			if st.Install.Status == "running" {
+				s.ensureComputerInstallPoll()
+			}
+		})
+	}()
+}
+
+func (s *desktop) toggleComputerUse(want bool) {
+	if !s.connected || s.ctx == nil || s.computer.toggling {
+		return
+	}
+	s.computer.err = ""
+	s.computer.info = ""
+
+	if !want {
+		s.computer.waitingForPermissions = false
+		s.computer.autoEnableAfterInstall = false
+		s.setComputerEnabled(false)
+		return
+	}
+
+	// Turning ON: if cua-driver isn't installed yet, start install and auto-enable on completion.
+	if s.computer.loaded && !s.computer.state.Status.Installed {
+		s.computer.autoEnableAfterInstall = true
+		s.startComputerInstall()
+		return
+	}
+
+	// Probe fresh status + permissions before enabling so macOS TCC is verified accurately.
+	s.computer.toggling = true
+	go func() {
+		var st domain.ComputerState
+		ctx, cancel := context.WithTimeout(s.ctx, 18*time.Second)
+		err := s.client.Call(ctx, "computer.status", "", app.ComputerStatusParams{
+			FreshPermissionProbe: true,
+		}, &st)
+		cancel()
+		s.post(func() {
+			s.computer.toggling = false
+			if err != nil {
+				s.computer.err = err.Error()
+				return
+			}
+			s.computer.loaded = true
+			s.computer.state = st
+			if !st.Status.Installed {
+				s.computer.autoEnableAfterInstall = true
+				s.startComputerInstall()
+				return
+			}
+			if st.Status.PermissionState.Required && st.Status.PermissionState.Status != domain.PermGranted {
+				s.computer.waitingForPermissions = true
+				s.computer.info = s.tr("Grant macOS permissions to CuaDriver below — Computer Automation will enable automatically once ready.")
+				s.startComputerPermissionPoll()
+				return
+			}
+			s.computer.waitingForPermissions = false
+			s.setComputerEnabled(true)
+		})
+	}()
+}
+
+func (s *desktop) setComputerEnabled(enabled bool) {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.computer.toggling = true
+	go func() {
+		var st domain.ComputerState
+		ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
+		err := s.client.Call(ctx, "computer.set_enabled", "", app.ComputerSetEnabledParams{
+			Enabled: enabled,
+		}, &st)
+		cancel()
+		s.post(func() {
+			s.computer.toggling = false
+			if err != nil {
+				s.computer.err = err.Error()
+				return
+			}
+			s.computer.loaded = true
+			s.computer.state = st
+			s.runtimeSettings.ComputerUse = st.Config
+			s.settingsDraft.ComputerUse = st.Config
+			if enabled {
+				s.computer.waitingForPermissions = false
+				s.computer.info = s.tr("Desktop automation enabled for connected agents.")
+			} else {
+				s.computer.info = s.tr("Computer Automation disabled.")
+			}
+		})
+	}()
+}
+
+func (s *desktop) checkComputerUpdate(force bool) {
+	if !s.connected || s.ctx == nil || s.computer.checkingUpdate {
+		return
+	}
+	s.computer.checkingUpdate = true
+	s.computer.err = ""
+	go func() {
+		var upd domain.ComputerUpdateInfo
+		ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+		err := s.client.Call(ctx, "computer.check_update", "", app.ComputerCheckUpdateParams{Force: force}, &upd)
+		cancel()
+		s.post(func() {
+			s.computer.checkingUpdate = false
+			if err != nil {
+				s.computer.err = err.Error()
+				return
+			}
+			s.computer.state.Update = upd
+			if upd.Error != "" {
+				s.computer.err = upd.Error
+			} else if upd.UpdateAvailable {
+				s.computer.info = s.tr("A newer version of cua-driver is available.")
+			} else {
+				s.computer.info = s.tr("cua-driver is up to date.")
+			}
+		})
+	}()
+}
+
+func (s *desktop) startComputerInstall() {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.computer.err = ""
+	s.computer.info = s.tr("Installing cua-driver…")
+	go func() {
+		var job domain.ComputerInstallJob
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		err := s.client.Call(ctx, "computer.install", "", nil, &job)
+		cancel()
+		s.post(func() {
+			if err != nil {
+				s.computer.err = err.Error()
+				s.computer.autoEnableAfterInstall = false
+				return
+			}
+			s.computer.state.Install = job
+			s.ensureComputerInstallPoll()
+		})
+	}()
+}
+
+func (s *desktop) startComputerUpdate(targetVersion string) {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.computer.err = ""
+	s.computer.info = s.tr("Updating cua-driver…")
+	go func() {
+		var job domain.ComputerInstallJob
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		err := s.client.Call(ctx, "computer.update", "", app.ComputerUpdateParams{TargetVersion: targetVersion}, &job)
+		cancel()
+		s.post(func() {
+			if err != nil {
+				s.computer.err = err.Error()
+				return
+			}
+			s.computer.state.Install = job
+			s.ensureComputerInstallPoll()
+		})
+	}()
+}
+
+func (s *desktop) cancelComputerInstall() {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.computer.autoEnableAfterInstall = false
+	go func() {
+		var job domain.ComputerInstallJob
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		_ = s.client.Call(ctx, "computer.install.cancel", "", nil, &job)
+		cancel()
+		s.post(func() {
+			s.computer.state.Install = job
+		})
+	}()
+}
+
+func (s *desktop) ensureComputerInstallPoll() {
+	if s.computer.installPolling || s.ctx == nil {
+		return
+	}
+	s.computer.installPolling = true
+	go func() {
+		ticker := time.NewTicker(700 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				var job domain.ComputerInstallJob
+				ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+				err := s.client.Call(ctx, "computer.install.status", "", nil, &job)
+				cancel()
+				if err != nil {
+					s.post(func() { s.computer.installPolling = false })
+					return
+				}
+				done := job.Status != "running"
+				s.post(func() {
+					s.computer.state.Install = job
+					if done {
+						s.computer.installPolling = false
+						switch job.Status {
+						case "succeeded":
+							s.computer.err = ""
+							s.computer.info = s.tr("cua-driver installed successfully.")
+							if s.computer.autoEnableAfterInstall {
+								s.computer.autoEnableAfterInstall = false
+								s.toggleComputerUse(true)
+							} else {
+								s.loadComputerStatus(true)
+							}
+						case "failed":
+							s.computer.autoEnableAfterInstall = false
+							s.computer.err = job.Error
+						case "cancelled":
+							s.computer.autoEnableAfterInstall = false
+							s.computer.info = s.tr("Installation cancelled.")
+						}
+					}
+				})
+				if done {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (s *desktop) openComputerPermissionsPane(pane string) {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.computer.err = ""
+	go func() {
+		var st domain.ComputerState
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		err := s.client.Call(ctx, "computer.grant_permissions", "", app.ComputerGrantPermissionsParams{
+			Pane: pane,
+		}, &st)
+		cancel()
+		s.post(func() {
+			if err != nil {
+				s.computer.err = err.Error()
+				return
+			}
+			s.computer.state = st
+			if st.Status.PermissionState.Required && st.Status.PermissionState.Status != domain.PermGranted {
+				s.startComputerPermissionPoll()
+			}
+		})
+	}()
+}
+
+func (s *desktop) startComputerPermissionPoll() {
+	if s.computer.permPolling || s.ctx == nil {
+		return
+	}
+	s.computer.permPolling = true
+	go func() {
+		ticker := time.NewTicker(1500 * time.Millisecond)
+		defer ticker.Stop()
+		attempts := 0
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				attempts++
+				var shouldContinue bool
+				waitDone := make(chan struct{})
+				s.post(func() {
+					shouldContinue = s.settings && s.settingsTab == 7 &&
+						(s.computer.waitingForPermissions ||
+							(s.computer.state.Status.PermissionState.Required && s.computer.state.Status.PermissionState.Status != domain.PermGranted)) &&
+						attempts <= 80
+					if !shouldContinue {
+						s.computer.permPolling = false
+					}
+					close(waitDone)
+				})
+				<-waitDone
+				if !shouldContinue {
+					return
+				}
+
+				var st domain.ComputerState
+				ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+				err := s.client.Call(ctx, "computer.status", "", app.ComputerStatusParams{
+					FreshPermissionProbe: true,
+				}, &st)
+				cancel()
+				if err != nil {
+					continue
+				}
+				var grantedNow bool
+				doneCh := make(chan struct{})
+				s.post(func() {
+					s.computer.loaded = true
+					s.computer.state = st
+					if st.Status.PermissionState.Status == domain.PermGranted {
+						grantedNow = true
+						s.computer.permPolling = false
+						if s.computer.waitingForPermissions {
+							s.computer.waitingForPermissions = false
+							s.setComputerEnabled(true)
+						}
+					}
+					close(doneCh)
+				})
+				<-doneCh
+				if grantedNow {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func openExternalURL(url string) {
+	u := strings.TrimSpace(url)
+	if u == "" {
+		return
+	}
+	go func() {
+		var cmd *exec.Cmd
+		switch runtime.GOOS {
+		case "darwin":
+			cmd = exec.Command("open", u)
+		case "windows":
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+		default:
+			cmd = exec.Command("xdg-open", u)
+		}
+		_ = cmd.Start()
+	}()
+}

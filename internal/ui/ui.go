@@ -150,12 +150,18 @@ type sessionView struct {
 	editingDraft          bool
 	sending               bool
 	sentMessage           messageLaunch
+	seenQueuedRuns        map[string]time.Time
+	promotedRunIDs        map[string]bool
+	queuePromotions       map[string]*queuePromoteAnim
+	knownQueuePromoted    map[string]struct{}
 	attachments           []domain.Attachment
 	skills                []domain.SkillInvocation
 	slashMenu             slashMenuState
 	list                  ui.ListState
 	timelineScroll        ui.ScrollState
 	lastTimelineY         float32
+	listPinnedEnd         bool
+	listLastH             float32
 	scrollUntil           time.Time
 	timelineCount         int
 	history               []domain.Entry
@@ -181,6 +187,12 @@ type sessionView struct {
 	liveSegGraceActive    map[string]bool
 	liveReasonGrace       map[string]time.Time
 	liveReasonGraceActive map[string]bool
+	liveToolBarSnap       map[string]liveToolBarSnapshot
+	toolSettleAnims       map[string]*toolBarSettleAnim
+	liveTailSeenAt        map[string]time.Time
+	liveTailAppear        map[string]time.Time
+	liveTailVerb          map[string]string
+	segInheritedTail      map[string]string
 	queueCollapsed        bool
 	editingQueueID        string
 	editingQueueDraft     string
@@ -256,6 +268,8 @@ type desktop struct {
 	sessions                     map[string]*sessionView
 	panels                       map[string]*panelView
 	editStatsCache               map[string]cachedEditStats
+	parsedToolCache              map[string]cachedParsedTool
+	mdStreamStates               map[string]*chatMarkdownStreamState
 	timelineCache                timelineCache
 	lastThemeKey                 string
 	lastAppIconKey               string
@@ -310,6 +324,7 @@ type desktop struct {
 	settingsErr                  string
 	settingsDataDir              string
 	ext                          extUIState
+	computer                     computerUIState
 	paletteOpen                  bool
 	paletteQuery                 string
 	paletteIndex                 int
@@ -320,6 +335,7 @@ type desktop struct {
 	newAttachments               []domain.Attachment
 	newSkills                    []domain.SkillInvocation
 	newSlashMenu                 slashMenuState
+	composerAttAnims             map[string]*attStripAnim
 	runtimeCommands              map[string][]domain.AgentCommand
 	runtimeCmdFetching           map[string]bool
 	runtimeCmdProbeGen           int
@@ -412,6 +428,13 @@ type desktop struct {
 	selectedSubagentID           string
 	page                         int
 	narrowPage                   int
+	narrowSidebarDrawerOpen      bool
+	wsDragActive                 bool
+	wsDragMoved                  bool
+	wsDragRawMainW               float32
+	termSplitLive                float32
+	termSplitLastClamped         float32
+	termSplitActive              bool
 	search                       string
 	searchFocus                  bool
 	filterMenuOpen               bool
@@ -498,7 +521,10 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 		s.prefs.TerminalSplit = 70
 	}
 	s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
-	s.prefs.Main = max(42, min(78, s.prefs.Main))
+	if s.prefs.Main <= 0 {
+		s.prefs.Main = 62
+	}
+	s.prefs.Main = clampF32(s.prefs.Main, 10, 95)
 	s.prefs.TerminalSplit = max(40, min(84, s.prefs.TerminalSplit))
 	if s.prefs.Settled == nil {
 		s.prefs.Settled = make(map[string]bool)
@@ -1038,6 +1064,12 @@ func (s *desktop) syncBackgroundSnapshot(threadID string, v *sessionView) {
 			delete(v.entryRevealing, e.ID)
 		}
 	}
+	clear(v.liveToolBarSnap)
+	clear(v.toolSettleAnims)
+	clear(v.liveTailSeenAt)
+	clear(v.liveTailAppear)
+	clear(v.liveTailVerb)
+	clear(v.segInheritedTail)
 }
 
 func (s *desktop) session(id string) *sessionView {

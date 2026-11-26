@@ -1081,7 +1081,12 @@ func buildCodexTurnInputs(worktree, input string, attachments []domain.Attachmen
 func buildCodexExecEnv(cfg domain.RuntimeConfig, tool *agent.ToolAccess) []string {
 	env := codexEnv(cfg.Env)
 	if tool != nil {
-		env = append(env, agent.ToolTokenEnv+"="+tool.Token)
+		if tool.Token != "" {
+			env = append(env, agent.ToolTokenEnv+"="+tool.Token)
+		}
+		if tool.ThreadID != "" {
+			env = append(env, agent.ThreadIDEnv+"="+tool.ThreadID)
+		}
 	}
 	return env
 }

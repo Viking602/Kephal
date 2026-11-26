@@ -224,14 +224,22 @@ func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Si
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
 	}
-	envOverrides := spec.Config.Env
+	envOverrides := append([]domain.EnvVar(nil), spec.Config.Env...)
 	applyProfile := spec.Profile != nil && spec.Profile.CleanStartup && spec.Thread.Role != "title"
 	if applyProfile {
 		if len(spec.Profile.ExtraArgs) > 0 {
 			args = append(args, spec.Profile.ExtraArgs...)
 		}
 		if len(spec.Profile.Env) > 0 {
-			envOverrides = append(append([]domain.EnvVar(nil), spec.Config.Env...), spec.Profile.Env...)
+			envOverrides = append(envOverrides, spec.Profile.Env...)
+		}
+	}
+	if spec.Tools != nil {
+		if spec.Tools.Token != "" {
+			envOverrides = append(envOverrides, domain.EnvVar{Key: agent.ToolTokenEnv, Value: spec.Tools.Token})
+		}
+		if spec.Tools.ThreadID != "" {
+			envOverrides = append(envOverrides, domain.EnvVar{Key: agent.ThreadIDEnv, Value: spec.Tools.ThreadID})
 		}
 	}
 	env := acpEnv(envOverrides)

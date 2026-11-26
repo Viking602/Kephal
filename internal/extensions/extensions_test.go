@@ -575,3 +575,120 @@ func TestCodexMaterializeSQLiteHomeEdgeCases(t *testing.T) {
 		t.Fatalf("expected CODEX_SQLITE_HOME omitted when equal to stagedHome, got %+v", sameEnv)
 	}
 }
+
+func TestComputerUseMaterializationAndGuards(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	work := filepath.Join(tmp, "repo")
+	dataDir := filepath.Join(tmp, "data")
+	_ = os.MkdirAll(work, 0o755)
+
+	// User has raw cua-driver skill + raw cua-driver MCP + normal docs MCP
+	writeSkillFixture(t, filepath.Join(home, ".agents", "skills"), "cua-driver", "Raw CLI cua-driver skill")
+	writeSkillFixture(t, filepath.Join(home, ".agents", "skills"), "regular-skill", "Regular skill")
+
+	settings := domain.DefaultExtensionSettings()
+	settings.MCPServers = []domain.MCPServerConfig{
+		{ID: "cua-driver", Transport: domain.MCPTransportStdio, Command: "cua-driver", Args: []string{"mcp"}, Enabled: true},
+		{ID: "docs", Transport: domain.MCPTransportHTTP, URL: "https://docs.example.com/mcp", Enabled: true},
+	}
+
+	// Reserved ID vortex_computer must fail validation for user configs
+	bad := domain.DefaultExtensionSettings()
+	bad.MCPServers = []domain.MCPServerConfig{{ID: "vortex_computer", Transport: domain.MCPTransportStdio, Command: "echo", Enabled: true}}
+	if _, err := ValidateSettings(bad); err == nil {
+		t.Fatal("expected reserved MCP ID 'vortex_computer' to fail validation")
+	}
+
+	for _, rt := range []string{"claude", "codex", "agy"} {
+		profOn, sumOn, err := Materialize(MaterializeOptions{
+			DataDir:            dataDir,
+			HomeDir:            home,
+			Worktree:           work,
+			Runtime:            rt,
+			Settings:           settings,
+			ComputerUseEnabled: true,
+			EnableDesktopGuard: true,
+			VortexExe:          "/usr/local/bin/vortex",
+			SkipTrustRPC:       true,
+		})
+		if err != nil {
+			t.Fatalf("%s Materialize with ComputerUseEnabled: %v", rt, err)
+		}
+		// Raw cua-driver skill & MCP must be suppressed; vortex_computer & docs must be present.
+		for _, sk := range profOn.EnabledSkills {
+			if sk.Name == "cua-driver" {
+				t.Fatalf("%s failed to suppress raw cua-driver skill", rt)
+			}
+		}
+		hasVortexCUA, hasDocs := false, false
+		for _, id := range profOn.EnabledMCPs {
+			if id == "cua-driver" {
+				t.Fatalf("%s failed to suppress raw cua-driver MCP", rt)
+			}
+			if id == "vortex_computer" {
+				hasVortexCUA = true
+			}
+			if id == "docs" {
+				hasDocs = true
+			}
+		}
+		if !hasVortexCUA || !hasDocs {
+			t.Fatalf("%s expected vortex_computer + docs MCPs, got %v", rt, profOn.EnabledMCPs)
+		}
+		if sumOn.EnabledHookCount < 1 {
+			t.Fatalf("%s expected built-in desktop input guard hook, got count=%d", rt, sumOn.EnabledHookCount)
+		}
+
+		// ProfileHash must change when ComputerUseEnabled flips off
+		profOff, _, err := Materialize(MaterializeOptions{
+			DataDir:            dataDir,
+			HomeDir:            home,
+			Worktree:           work,
+			Runtime:            rt,
+			Settings:           settings,
+			ComputerUseEnabled: false,
+			EnableDesktopGuard: true,
+			VortexExe:          "/usr/local/bin/vortex",
+			SkipTrustRPC:       true,
+		})
+		if err != nil {
+			t.Fatalf("%s Materialize off: %v", rt, err)
+		}
+		if profOff.Hash == profOn.Hash {
+			t.Fatalf("%s ProfileHash did not change when toggling ComputerUseEnabled", rt)
+		}
+
+		if rt == "codex" {
+			// Re-materialize ON to verify Codex config.toml env_vars and rules file
+			_, _, err := Materialize(MaterializeOptions{
+				DataDir:            dataDir,
+				HomeDir:            home,
+				Worktree:           work,
+				Runtime:            "codex",
+				Settings:           settings,
+				ComputerUseEnabled: true,
+				EnableDesktopGuard: true,
+				VortexExe:          "/usr/local/bin/vortex",
+				SkipTrustRPC:       true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tomlStrBytes, err := os.ReadFile(filepath.Join(profOn.WorkDir, "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tomlStr := string(tomlStrBytes)
+			for _, want := range []string{"[mcp_servers.vortex_computer]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, "computer-mcp"} {
+				if !strings.Contains(tomlStr, want) {
+					t.Fatalf("codex config.toml missing %q:\n%s", want, tomlStr)
+				}
+			}
+			rulesBytes, err := os.ReadFile(filepath.Join(profOn.WorkDir, "rules", "vortex-computer-use.rules"))
+			if err != nil || !strings.Contains(string(rulesBytes), `decision = "forbidden"`) {
+				t.Fatalf("codex rules missing forbidden rule: err=%v body=%s", err, string(rulesBytes))
+			}
+		}
+	}
+}

@@ -370,37 +370,8 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			continue
 		}
 		if e.Kind == "tool" {
-			pt := s.classifyToolEntry(e)
-			// SPEC §5.4: ONLY consecutive read-only exploration steps without real errors join ExploreGroup.
-			if pt.IsExplore && !pt.IsRealError {
-				if e.RunID != "" && len(raw) > 0 {
-					prev := &raw[len(raw)-1]
-					if prev.kind == timelineRowToolGroup && prev.runID == e.RunID {
-						prev.tools = append(prev.tools, e)
-						continue
-					}
-				}
-				raw = append(raw, timelineRow{
-					kind:  timelineRowToolGroup,
-					key:   e.ID,
-					runID: e.RunID,
-					tools: []domain.Entry{e},
-				})
-				continue
-			}
-			// Standalone step (edit / script / build / test / cmd / mcp / web / image / real failure):
-			// merge consecutive identical settled steps into ×n repeat badge (SPEC §5.4).
-			if e.RunID != "" && len(raw) > 0 && !pt.IsRunning && !pt.IsRealError && !pt.IsInterrupted && pt.Object != "" {
-				prev := &raw[len(raw)-1]
-				if prev.kind == timelineRowToolStep && prev.runID == e.RunID && len(prev.tools) > 0 {
-					prevPT := s.classifyToolEntry(prev.tools[len(prev.tools)-1])
-					if !prevPT.IsRunning && !prevPT.IsRealError && !prevPT.IsInterrupted &&
-						prevPT.Category == pt.Category && prevPT.Object == pt.Object && prevPT.ObjectSub == pt.ObjectSub {
-						prev.tools = append(prev.tools, e)
-						continue
-					}
-				}
-			}
+			// Flat chronological tool list (Codex style): list every tool call directly
+			// under the turn/segment header without nested ExploreGroup sub-groups.
 			raw = append(raw, timelineRow{
 				kind:  timelineRowToolStep,
 				key:   e.ID,
@@ -552,14 +523,16 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			}
 
 			hasLiveBar := false
+			lastIdx := len(liveItems) - 1
 			for _, idx := range segIndices {
 				seg := &liveItems[idx]
 				seg.isSegment = true
-				// A tool segment is live ONLY while it actually has a running tool; once its
-				// tools finish, it settles cleanly in place as a completed tool chip instead of
-				// morphing back into "思考中 · N 步". (Rapid consecutive tools stay stationary
-				// via syncLiveToolGrace's 260ms anti-strobe grace window.)
-				if segmentHasRunningTool(seg.folded) {
+				// Keep the active tail tool segment continuously live on ONE stationary bar for
+				// the whole sequence of consecutive tools (Tool 1 -> pause -> Tool 2 -> Tool 3),
+				// flipping only the active tool slot in place instead of repeatedly splitting into
+				// a settled chip + a separate bottom "思考中" row. Earlier segments (followed by
+				// reasoning or assistant text) remain cleanly settled.
+				if idx == lastIdx || segmentHasRunningTool(seg.folded) {
 					seg.isLive = true
 					seg.startedAt = startedAt
 					hasLiveBar = true

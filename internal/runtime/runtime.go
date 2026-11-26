@@ -117,10 +117,13 @@ func AppendAttachmentPaths(text string, attachments []domain.Attachment) string 
 }
 
 type ToolAccess struct {
-	Executable, DataDir, Token string
+	Executable, DataDir, Token, ThreadID string
 }
 
-const ToolTokenEnv = "VORTEX_WORKSPACE_TOKEN"
+const (
+	ToolTokenEnv = "VORTEX_WORKSPACE_TOKEN"
+	ThreadIDEnv  = "VORTEX_THREAD_ID"
+)
 
 type Update struct {
 	ID, Kind, Title, Text, Status string

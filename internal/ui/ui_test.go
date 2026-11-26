@@ -1208,11 +1208,12 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if tt.HasText("1 个文件 · 1 次搜索 · 列目录 1") {
 			t.Fatalf("live intermediate steps should stay collapsed by default, got texts=%v", tt.Texts())
 		}
-		// Expand the 5-tool segment on demand to verify ExploreGroup & standalone python script step.
+		// Expand the 5-tool segment on demand to verify flat Codex-style tool list (no nested ExploreGroup).
 		v.expanded["work-hdr/run-1"] = true
 		tt.Frame()
-		if !tt.HasText("1 个文件 · 1 次搜索 · 列目录 1") || !tt.HasText("运行脚本") {
-			t.Fatalf("expected V1 ExploreGroup summary and standalone python script step when expanded, got texts=%v", tt.Texts())
+		if !tt.HasText("已读取 axios.ts") || !tt.HasText("已对“usePolling|fetchSheet”进行搜索") ||
+			!tt.HasText("已列出 views/iteration 中的文件") || !tt.HasText("Command failed (python3") {
+			t.Fatalf("expected flat Codex-style tool rows when expanded, got texts=%v", tt.Texts())
 		}
 		if tt.HasText("completed (0)") || tt.HasText("| sort") {
 			t.Fatal("tool group leaked raw shell pipes or noisy completed (0) badges")
@@ -1244,17 +1245,11 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 			tt.Advance(24 * time.Millisecond)
 		}
 
-		// Expand the V1 ExploreGroup & first command row to inspect indented steps + unified inspector
-		if err := tt.Click("1 个文件 · 1 次搜索 · 列目录 1"); err != nil {
-			t.Fatalf("expand V1 ExploreGroup: %v", err)
+		// All 5 flat tools are already visible directly inside the expanded segment; click axios.ts to inspect details.
+		if !tt.HasText("已读取 axios.ts") || !tt.HasText("views/iteration") || !tt.HasText("Command failed (python3") {
+			t.Fatal("expanded flat tool segment did not display Codex-style rows")
 		}
-		for range 12 {
-			tt.Advance(24 * time.Millisecond)
-		}
-		if !tt.HasText("axios.ts") || !tt.HasText("views/iteration") || !tt.HasText("运行脚本") {
-			t.Fatal("expanded ExploreGroup did not display humanized rows")
-		}
-		if err := tt.Click("axios.ts"); err != nil {
+		if err := tt.Click("已读取 axios.ts"); err != nil {
 			t.Fatalf("expand axios.ts tool details: %v", err)
 		}
 		for range 12 {
@@ -1837,8 +1832,8 @@ func TestComposerMessageLaunch(t *testing.T) {
 				t.Fatalf("expected the sent message to settle in the queue: %+v", v.sentMessage)
 			}
 			composer, ok := tt.Find(s.tr("Message"))
-			if !ok || composer.Y-settled.Y-settled.H < 140 {
-				t.Fatalf("expected a higher landing above the composer: message y=%v h=%v, composer y=%v", settled.Y, settled.H, composer.Y)
+			if !ok || composer.Y-settled.Y-settled.H < 50 || composer.Y-settled.Y-settled.H > 120 {
+				t.Fatalf("expected a compact lifted landing above the composer: message y=%v h=%v, composer y=%v (gap=%.1f)", settled.Y, settled.H, composer.Y, composer.Y-settled.Y-settled.H)
 			}
 			if tc.reduce {
 				if inFlight.Y != settled.Y {
@@ -1846,7 +1841,7 @@ func TestComposerMessageLaunch(t *testing.T) {
 				}
 				return
 			}
-			if inFlight.Y <= settled.Y+48 {
+			if inFlight.Y <= settled.Y+28 {
 				t.Fatalf("message did not travel upward from y=%v to y=%v", inFlight.Y, settled.Y)
 			}
 			saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-settled", tt)
@@ -1864,8 +1859,8 @@ func TestComposerMessageLaunch(t *testing.T) {
 			if !v.sentMessage.acceptedAt.IsZero() || !ok {
 				t.Fatal("dispatch must leave the message settled in the timeline")
 			}
-			if composer.Y-persisted.Y-persisted.H < 140 {
-				t.Fatalf("dispatch lost the higher landing: y=%v, queued y=%v", persisted.Y, settled.Y)
+			if composer.Y-persisted.Y-persisted.H < 40 {
+				t.Fatalf("dispatch lost compact landing above composer: y=%v, queued y=%v", persisted.Y, settled.Y)
 			}
 			saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-dispatched", tt)
 
@@ -1878,8 +1873,8 @@ func TestComposerMessageLaunch(t *testing.T) {
 				t.Fatalf("expected the sent message to stay visible in the shorter pane, lift=%v", v.sentMessage.lift)
 			}
 
-			// Once the assistant replies to the sent message, the +96px send lift must release
-			// so finished replies do not sit ~200px above the composer.
+			// Once the assistant replies to the sent message, the send lift must release
+			// so finished replies sit cleanly right above the composer without excessive whitespace.
 			s.prefs.ShowChecks = false
 			v.history = append(v.history, domain.Entry{
 				Seq: 7, ID: run.ID + "/asst", RunID: run.ID,
@@ -1897,13 +1892,13 @@ func TestComposerMessageLaunch(t *testing.T) {
 			if !okReply || !okComp {
 				t.Fatalf("missing settled reply or composer rect (reply=%v comp=%v)", okReply, okComp)
 			}
-			// compAfter.Y is the TextArea top (~14px inside the composer card); verify resting gap is compact (~75-115px to TextArea, ~60-100px to card border).
-			gapToInput := compAfter.Y - (replyRect.Y + replyRect.H)
-			if gapToInput > 125 || gapToInput < 40 {
-				t.Fatalf("expected compact resting gap above composer after reply, got %.1fpx (replyBottom=%.1f inputY=%.1f)", gapToInput, replyRect.Y+replyRect.H, compAfter.Y)
-			}
 			if !tc.reduce {
 				saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-after-reply-spacing", tt)
+			}
+			// compAfter.Y is the TextArea top (~14px inside the composer card); verify Codex-style breathing gap (~50-85px to TextArea, ~36-70px to card border).
+			gapToInput := compAfter.Y - (replyRect.Y + replyRect.H)
+			if gapToInput > 90 || gapToInput < 36 {
+				t.Fatalf("expected Codex-style resting gap above composer after reply, got %.1fpx (replyBottom=%.1f inputY=%.1f atEnd=%v scrollY=%.1f)", gapToInput, replyRect.Y+replyRect.H, compAfter.Y, v.list.AtEnd(), v.timelineScroll.Y)
 			}
 		})
 	}
@@ -2051,11 +2046,8 @@ func TestTimelineVirtualizesExpandedTools(t *testing.T) {
 	if err := tt.Click("调用了 120 个工具"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("探索"); err != nil {
-		t.Fatal(err)
-	}
 	if !tt.HasText("log-000.txt") || tt.HasText("log-119.txt") {
-		t.Fatal("the expanded ExploreGroup should build the nearby tools only")
+		t.Fatal("the expanded tool segment should virtualize and build nearby tools only")
 	}
 
 	before := v.timelineScroll.Y
@@ -2237,16 +2229,16 @@ func TestInterruptedToolsStopSpinningAndCompactResultNotices(t *testing.T) {
 		{Seq: 11, ID: "r4/in", RunID: "run-fail-long", Kind: "input", Title: "User", Text: "部署验证"},
 		{Seq: 12, ID: "r4/res", RunID: "run-fail-long", Kind: "result", Status: string(domain.Failed), Text: "Provider API request failed (HTTP 429 Too Many Requests): rate limit exceeded for workspace model quota.\nRetry-After: 30s — please wait briefly or switch to another provider."},
 	}
-	// Expand the interrupted turn's work header AND its tool group to verify no spinner + clean "已终止" badges
+	// Expand the interrupted turn's work header AND its tool segment to verify flat tools, no spinner, and clean "已中断" badges
 	v.expanded["work-hdr/run-int-tools"] = true
-	v.expanded["r3/t1/group"] = true
+	v.expanded["work-seg/run-int-tools/0"] = true
 
 	tt := ui.NewTester(s.view, 1180, 920)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	if !tt.HasText("3 个文件") {
-		t.Fatalf("expected interrupted ExploreGroup to render '3 个文件' (never folded), got texts=%v", tt.Texts())
+	if !tt.HasText("已读取 main.go") || !tt.HasText("已读取 router.go") || !tt.HasText("已读取 handler.go") {
+		t.Fatalf("expected interrupted turn tool segment to render all 3 flat read rows, got texts=%v", tt.Texts())
 	}
 	if !tt.HasText("已中断") || !tt.HasText("继续") {
 		t.Fatal("expected interrupted step and V1 interrupted continuation bar ('已中断' + '继续')")
@@ -2350,16 +2342,16 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 		t.Fatal("live turn must not duplicate the timer in a separate working header")
 	}
 
-	// 3. Clicking the completed tool bar ('调用了 3 个工具') expands the folded tools cleanly above the bottom '思考中' indicator.
+	// 3. Clicking the live tool bar ('调用了 3 个工具') expands the flat folded tools cleanly below the stationary single bar.
 	if err := tt.Click("调用了 3 个工具"); err != nil {
 		t.Fatalf("click tool bar ('调用了 3 个工具') to expand: %v", err)
 	}
 	tt.Frame()
-	liveTools, okTools := tt.Find("2 个文件")
+	liveTools, okTools := tt.Find("已读取 PersonalCenter.vue")
 	liveStop, _ = tt.AccessByRole(ui.RoleButton, "中断")
-	if !okTools || !(liveTools.Y < liveStop.Bounds.Y) {
-		t.Fatalf("expected expanded tools ('2 个文件') directly above bottom live indicator, got tools.Y=%.1f stop.Y=%.1f ok=%v",
-			liveTools.Y, liveStop.Bounds.Y, okTools)
+	if !okTools || !(liveTools.Y > liveStop.Bounds.Y) {
+		t.Fatalf("expected expanded tools ('已读取 PersonalCenter.vue') directly below the unified live tool bar, got tools.Y=%.1f stop.Y=%.1f ok=%v texts=%v",
+			liveTools.Y, liveStop.Bounds.Y, okTools, tt.Texts())
 	}
 
 	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {

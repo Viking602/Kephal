@@ -1,0 +1,768 @@
+package ui
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/code"
+	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+)
+
+type inlineDiffLineKind uint8
+
+const (
+	diffLineContext inlineDiffLineKind = iota
+	diffLineDel
+	diffLineAdd
+	diffLineMeta
+)
+
+type inlineDiffLine struct {
+	Kind      inlineDiffLineKind
+	LineNo    int
+	Text      string
+	HlStart   int // byte offset within Text for intra-line highlight
+	HlEnd     int // exclusive byte offset within Text
+	Spans     []ui.Span
+	SpansDark bool
+	SpansSet  bool
+}
+
+type inlineDiffFile struct {
+	FilePath string
+	FileName string
+	Lang     string
+	Added    int
+	Removed  int
+	Lines    []inlineDiffLine
+	RawDiff  string
+}
+
+type cachedInlineDiff struct {
+	raw   string
+	files []inlineDiffFile
+}
+
+var (
+	inlineDiffCacheMu sync.Mutex
+	inlineDiffCache   = map[string]*cachedInlineDiff{}
+	unifiedHunkRe     = regexp.MustCompile(`^@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@`)
+	jsonHunkStartRe   = regexp.MustCompile(`^@@\s*L(\d+)(?:-\d+)?\s*@@`)
+)
+
+func langForDiffPath(fp string) string {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fp)))
+	switch ext {
+	case ".go":
+		return "go"
+	case ".ts", ".mts", ".cts":
+		return "ts"
+	case ".tsx":
+		return "tsx"
+	case ".js", ".mjs", ".cjs":
+		return "js"
+	case ".jsx":
+		return "jsx"
+	case ".py":
+		return "python"
+	case ".rs":
+		return "rust"
+	case ".sh", ".bash", ".zsh":
+		return "bash"
+	case ".json":
+		return "json"
+	case ".yaml", ".yml":
+		return "yaml"
+	case ".toml":
+		return "toml"
+	case ".md", ".mdx":
+		return "markdown"
+	case ".css", ".scss":
+		return "css"
+	case ".html", ".htm":
+		return "html"
+	case ".sql":
+		return "sql"
+	case ".c", ".h":
+		return "c"
+	case ".cpp", ".cc", ".cxx", ".hpp":
+		return "cpp"
+	case ".java":
+		return "java"
+	case ".swift":
+		return "swift"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".rb":
+		return "ruby"
+	default:
+		return ""
+	}
+}
+
+// getCachedInlineDiff parses edit tool entries into structured Codex-style diff cards
+// with line numbers and intra-line change highlights, cached by entry ID + raw content.
+func getCachedInlineDiff(entries []domain.Entry, fallbackFile string) []inlineDiffFile {
+	if len(entries) == 0 {
+		return nil
+	}
+	var keyBuf strings.Builder
+	var rawBuf strings.Builder
+	for i, e := range entries {
+		if i > 0 {
+			keyBuf.WriteByte('|')
+			rawBuf.WriteString("\n---\n")
+		}
+		keyBuf.WriteString(e.ID)
+		rawBuf.WriteString(e.Text)
+	}
+	cacheKey := keyBuf.String()
+	rawKey := rawBuf.String()
+
+	if cacheKey != "" {
+		inlineDiffCacheMu.Lock()
+		if hit, ok := inlineDiffCache[cacheKey]; ok && hit.raw == rawKey {
+			inlineDiffCacheMu.Unlock()
+			return hit.files
+		}
+		inlineDiffCacheMu.Unlock()
+	}
+
+	files := parseEditEntriesForInlineDiff(entries, fallbackFile)
+	if cacheKey != "" {
+		inlineDiffCacheMu.Lock()
+		if len(inlineDiffCache) > 256 {
+			clear(inlineDiffCache)
+		}
+		inlineDiffCache[cacheKey] = &cachedInlineDiff{raw: rawKey, files: files}
+		inlineDiffCacheMu.Unlock()
+	}
+	return files
+}
+
+func parseEditEntriesForInlineDiff(entries []domain.Entry, fallbackFile string) []inlineDiffFile {
+	var out []inlineDiffFile
+	for _, entry := range entries {
+		fixed := strings.Trim(platform.RepairMojibake(entry.Text), "\r\n")
+		if strings.TrimSpace(fixed) == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(fixed), "{") {
+			if parsed := parseJSONEditIntoDiffFiles(fixed, fallbackFile); len(parsed) > 0 {
+				out = append(out, parsed...)
+				continue
+			}
+		}
+		if parsed := parseUnifiedDiffIntoFiles(fixed, fallbackFile); len(parsed) > 0 {
+			out = append(out, parsed...)
+		}
+	}
+	// Compute intra-line highlight ranges for adjacent del/add pairs on every file.
+	for i := range out {
+		computeIntraLineHighlights(out[i].Lines)
+	}
+	return out
+}
+
+func parseJSONEditIntoDiffFiles(raw, fallbackFile string) []inlineDiffFile {
+	obj, trailing := splitLeadingJSONObject(raw)
+	if obj == nil {
+		return nil
+	}
+	fp := jsonStringField(obj, "file_path", "filePath", "path", "targetFile", "target_file", "Path")
+	if fp == "" {
+		fp = fallbackFile
+	}
+	var lines []inlineDiffLine
+	added, removed := 0, 0
+	const maxLines = 180
+
+	appendPair := func(oldStr, newStr string, startLine int) {
+		if len(lines) >= maxLines {
+			return
+		}
+		hunkLines, a, r := buildStructuredEditLines(oldStr, newStr, startLine)
+		added += a
+		removed += r
+		if len(lines) > 0 && len(hunkLines) > 0 {
+			lines = append(lines, inlineDiffLine{Kind: diffLineMeta, Text: "···"})
+		}
+		lines = append(lines, hunkLines...)
+	}
+
+	if edits, ok := obj["edits"].([]any); ok && len(edits) > 0 {
+		for _, item := range edits {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "target")
+			newStr, _ := jsonRawStringField(m, "new_string", "newString", "replacement")
+			start := jsonIntField(m, "StartLine", "start_line", "startLine")
+			appendPair(oldStr, newStr, start)
+		}
+	} else if chunks, ok := obj["ReplacementChunks"].([]any); ok && len(chunks) > 0 {
+		for _, item := range chunks {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			oldStr, _ := jsonRawStringField(m, "TargetContent", "targetContent", "target")
+			newStr, _ := jsonRawStringField(m, "ReplacementContent", "replacementContent", "replacement")
+			start := jsonIntField(m, "StartLine", "start_line", "startLine")
+			appendPair(oldStr, newStr, start)
+		}
+	} else {
+		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "Target", "TargetContent", "targetContent")
+		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "Replacement", "ReplacementContent", "replacementContent")
+		if hasOld || hasNew {
+			start := jsonIntField(obj, "StartLine", "start_line", "startLine")
+			if start == 0 && trailing != "" {
+				if m := jsonHunkStartRe.FindStringSubmatch(trailing); len(m) == 2 {
+					if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+						start = n
+					}
+				}
+			}
+			appendPair(oldStr, newStr, start)
+		} else if content, hasContent := jsonRawStringField(obj, "content", "Content", "CodeContent", "codeContent"); hasContent {
+			srcLines := splitDiffLines(content)
+			for i, l := range srcLines {
+				if len(lines) >= maxLines {
+					break
+				}
+				lines = append(lines, inlineDiffLine{
+					Kind:   diffLineAdd,
+					LineNo: i + 1,
+					Text:   l,
+				})
+			}
+			added = len(srcLines)
+		}
+	}
+
+	if len(lines) == 0 && strings.TrimSpace(trailing) != "" {
+		return parseUnifiedDiffIntoFiles(trailing, fp)
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	if len(lines) > maxLines {
+		extra := len(lines) - maxLines
+		lines = append(lines[:maxLines], inlineDiffLine{Kind: diffLineMeta, Text: fmt.Sprintf("... (+%d more lines)", extra)})
+	}
+
+	rawDiff, _ := formatJSONEditAsDiff(raw)
+	name := shortBasePath(fp)
+	if name == "" {
+		name = "file"
+	}
+	return []inlineDiffFile{{
+		FilePath: fp,
+		FileName: name,
+		Lang:     langForDiffPath(fp),
+		Added:    added,
+		Removed:  removed,
+		Lines:    lines,
+		RawDiff:  rawDiff,
+	}}
+}
+
+// buildStructuredEditLines computes a clean line-numbered hunk with up to 2 context lines
+// around the changed lines (matching Codex's compact diff card).
+func buildStructuredEditLines(oldStr, newStr string, startLine int) ([]inlineDiffLine, int, int) {
+	a := splitDiffLines(oldStr)
+	b := splitDiffLines(newStr)
+	baseLine := startLine
+	if baseLine <= 0 {
+		baseLine = 1
+	}
+
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(a)-prefix && suffix < len(b)-prefix && a[len(a)-1-suffix] == b[len(b)-1-suffix] {
+		suffix++
+	}
+
+	const ctxKeep = 2
+	ctxStart := max(0, prefix-ctxKeep)
+	ctxEnd := min(suffix, ctxKeep)
+
+	midA := a[prefix : len(a)-suffix]
+	midB := b[prefix : len(b)-suffix]
+
+	var out []inlineDiffLine
+	for i := ctxStart; i < prefix; i++ {
+		out = append(out, inlineDiffLine{
+			Kind:   diffLineContext,
+			LineNo: baseLine + i,
+			Text:   a[i],
+		})
+	}
+	for i, l := range midA {
+		out = append(out, inlineDiffLine{
+			Kind:   diffLineDel,
+			LineNo: baseLine + prefix + i,
+			Text:   l,
+		})
+	}
+	for i, l := range midB {
+		out = append(out, inlineDiffLine{
+			Kind:   diffLineAdd,
+			LineNo: baseLine + prefix + i,
+			Text:   l,
+		})
+	}
+	tailStartA := len(a) - suffix
+	tailStartB := len(b) - suffix
+	for i := 0; i < ctxEnd; i++ {
+		out = append(out, inlineDiffLine{
+			Kind:   diffLineContext,
+			LineNo: baseLine + tailStartB + i,
+			Text:   a[tailStartA+i],
+		})
+	}
+	return out, len(midB), len(midA)
+}
+
+func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
+	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var files []inlineDiffFile
+	var cur *inlineDiffFile
+	var curRaw []string
+	oldNo, newNo := 1, 1
+	prevBlank := true
+	const maxLinesPerFile = 180
+
+	flush := func() {
+		if cur != nil && len(cur.Lines) > 0 {
+			if cur.FileName == "" {
+				cur.FileName = shortBasePath(cur.FilePath)
+			}
+			if cur.FileName == "" {
+				cur.FileName = "file"
+			}
+			cur.Lang = langForDiffPath(cur.FilePath)
+			if len(curRaw) > 0 {
+				cur.RawDiff = strings.Join(curRaw, "\n")
+			} else {
+				cur.RawDiff = raw
+			}
+			files = append(files, *cur)
+		}
+		cur = nil
+		curRaw = nil
+	}
+	ensureFile := func(fp string) {
+		if cur == nil {
+			if fp == "" {
+				fp = fallbackFile
+			}
+			cur = &inlineDiffFile{
+				FilePath: fp,
+				FileName: shortBasePath(fp),
+			}
+		} else if fp != "" && cur.FilePath == "" {
+			cur.FilePath = fp
+			cur.FileName = shortBasePath(fp)
+		}
+	}
+
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			prevBlank = true
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			flush()
+			parts := strings.Fields(line)
+			fp := ""
+			if len(parts) >= 4 {
+				fp = strings.TrimPrefix(parts[3], "b/")
+			}
+			ensureFile(fp)
+			curRaw = append(curRaw, line)
+			oldNo, newNo = 1, 1
+			prevBlank = false
+		case strings.HasPrefix(line, "*** Update File: ") || strings.HasPrefix(line, "*** Add File: ") || strings.HasPrefix(line, "*** Delete File: "):
+			flush()
+			_, fp, _ := strings.Cut(line, ": ")
+			ensureFile(strings.TrimSpace(fp))
+			curRaw = append(curRaw, line)
+			oldNo, newNo = 1, 1
+			prevBlank = false
+		case strings.HasPrefix(line, "+++ "):
+			fp := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			fp = strings.TrimPrefix(fp, "b/")
+			if fp != "/dev/null" && fp != "" {
+				if cur != nil && cur.FilePath != "" && cur.FilePath != fp && len(cur.Lines) > 0 {
+					flush()
+				}
+				ensureFile(fp)
+			}
+			curRaw = append(curRaw, line)
+			prevBlank = false
+		case strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "new file ") || strings.HasPrefix(line, "deleted file ") || strings.HasPrefix(line, "old mode") || strings.HasPrefix(line, "new mode") || strings.HasPrefix(line, "rename ") || strings.HasPrefix(line, "similarity ") || strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, `\ No newline`) || strings.HasPrefix(line, "*** Begin Patch") || strings.HasPrefix(line, "*** End Patch"):
+			if cur != nil {
+				curRaw = append(curRaw, line)
+			}
+			prevBlank = false
+			continue
+		case strings.HasPrefix(line, "@@"):
+			ensureFile(fallbackFile)
+			curRaw = append(curRaw, line)
+			if m := unifiedHunkRe.FindStringSubmatch(line); len(m) == 3 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+					oldNo = n
+				}
+				if n, err := strconv.Atoi(m[2]); err == nil && n > 0 {
+					newNo = n
+				}
+			} else if m := jsonHunkStartRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+					oldNo, newNo = n, n
+				}
+			}
+			if len(cur.Lines) > 0 && len(cur.Lines) < maxLinesPerFile {
+				cur.Lines = append(cur.Lines, inlineDiffLine{Kind: diffLineMeta, Text: "···"})
+			}
+			prevBlank = false
+		case strings.HasPrefix(line, "+"):
+			ensureFile(fallbackFile)
+			curRaw = append(curRaw, line)
+			cur.Added++
+			if len(cur.Lines) < maxLinesPerFile {
+				cur.Lines = append(cur.Lines, inlineDiffLine{
+					Kind:   diffLineAdd,
+					LineNo: newNo,
+					Text:   line[1:],
+				})
+			}
+			newNo++
+			prevBlank = false
+		case strings.HasPrefix(line, "-"):
+			ensureFile(fallbackFile)
+			curRaw = append(curRaw, line)
+			cur.Removed++
+			if len(cur.Lines) < maxLinesPerFile {
+				cur.Lines = append(cur.Lines, inlineDiffLine{
+					Kind:   diffLineDel,
+					LineNo: oldNo,
+					Text:   line[1:],
+				})
+			}
+			oldNo++
+			prevBlank = false
+		case strings.HasPrefix(line, " "):
+			if cur != nil {
+				curRaw = append(curRaw, line)
+				if len(cur.Lines) < maxLinesPerFile {
+					cur.Lines = append(cur.Lines, inlineDiffLine{
+						Kind:   diffLineContext,
+						LineNo: newNo,
+						Text:   line[1:],
+					})
+					oldNo++
+					newNo++
+				}
+			}
+			prevBlank = false
+		default:
+			// Bare file header lines in Codex `File changes` payloads
+			// (e.g. "internal/ui/tool_activity.go\n@@ -1,2 +1,5 @@\n...").
+			if prevBlank || cur == nil {
+				if cur != nil && len(cur.Lines) > 0 {
+					flush()
+				}
+				cur = &inlineDiffFile{
+					FilePath: trimmed,
+					FileName: shortBasePath(trimmed),
+				}
+				curRaw = []string{trimmed}
+				oldNo, newNo = 1, 1
+			}
+			prevBlank = false
+		}
+	}
+	flush()
+	return files
+}
+
+// computeIntraLineHighlights finds the exact changed character span between paired
+// deleted/added lines (common prefix + common suffix) so Codex-style subtle word/char
+// diff highlights render cleanly on lines like `[+-]?[0-9]*\.?[0-9]+`.
+func computeIntraLineHighlights(lines []inlineDiffLine) {
+	for i := 0; i < len(lines); {
+		if lines[i].Kind != diffLineDel {
+			i++
+			continue
+		}
+		delStart := i
+		for i < len(lines) && lines[i].Kind == diffLineDel {
+			i++
+		}
+		delEnd := i
+		addStart := i
+		for i < len(lines) && lines[i].Kind == diffLineAdd {
+			i++
+		}
+		addEnd := i
+		pairs := min(delEnd-delStart, addEnd-addStart)
+		for k := 0; k < pairs; k++ {
+			dl := &lines[delStart+k]
+			al := &lines[addStart+k]
+			dS, dE, aS, aE := intraLineDiffSpan(dl.Text, al.Text)
+			dl.HlStart, dl.HlEnd = dS, dE
+			al.HlStart, al.HlEnd = aS, aE
+		}
+	}
+}
+
+func intraLineDiffSpan(oldText, newText string) (dS, dE, aS, aE int) {
+	if oldText == newText || oldText == "" || newText == "" {
+		return 0, 0, 0, 0
+	}
+	oldR := []rune(oldText)
+	newR := []rune(newText)
+	pref := 0
+	for pref < len(oldR) && pref < len(newR) && oldR[pref] == newR[pref] {
+		pref++
+	}
+	suf := 0
+	for suf < len(oldR)-pref && suf < len(newR)-pref && oldR[len(oldR)-1-suf] == newR[len(newR)-1-suf] {
+		suf++
+	}
+	// If almost the entire line changed, skip intra-line pill to keep full-line wash clean.
+	if pref == 0 && suf == 0 {
+		return 0, 0, 0, 0
+	}
+	dStartR, dEndR := pref, len(oldR)-suf
+	aStartR, aEndR := pref, len(newR)-suf
+	// For pure insertions/deletions where common prefix greedily matched an opening
+	// delimiter (e.g. `[` in `[0-9]` matching `[` in `[+-]?[0-9]`), shift left while
+	// the trailing rune of the changed span matches the rune right before it.
+	if dStartR == dEndR {
+		for aStartR > 0 && aEndR > aStartR && newR[aStartR-1] == newR[aEndR-1] {
+			aStartR--
+			aEndR--
+		}
+	} else if aStartR == aEndR {
+		for dStartR > 0 && dEndR > dStartR && oldR[dStartR-1] == oldR[dEndR-1] {
+			dStartR--
+			dEndR--
+		}
+	}
+	toByteIdx := func(s string, rIdx int) int {
+		if rIdx <= 0 {
+			return 0
+		}
+		n := 0
+		for pos := range s {
+			if n == rIdx {
+				return pos
+			}
+			n++
+		}
+		return len(s)
+	}
+	if dStartR < dEndR {
+		dS = toByteIdx(oldText, dStartR)
+		dE = toByteIdx(oldText, dEndR)
+	}
+	if aStartR < aEndR {
+		aS = toByteIdx(newText, aStartR)
+		aE = toByteIdx(newText, aEndR)
+	}
+	return dS, dE, aS, aE
+}
+
+func buildHighlightedDiffLineSpans(c *ui.Context, lang string, line *inlineDiffLine, dark bool, hlBg ui.Color) []ui.Span {
+	if line.SpansSet && line.SpansDark == dark {
+		return line.Spans
+	}
+	tk := ltheme.TokensOf(c)
+	base := code.Spans(code.Theme(tk), lang, line.Text)
+	if len(base) == 0 {
+		base = []ui.Span{{Text: line.Text}}
+	}
+	if line.HlEnd > line.HlStart && hlBg.A > 0 {
+		base = applySpanBackgroundRange(base, line.HlStart, line.HlEnd, hlBg)
+	}
+	line.Spans = base
+	line.SpansDark = dark
+	line.SpansSet = true
+	return base
+}
+
+func applySpanBackgroundRange(spans []ui.Span, hlStart, hlEnd int, bg ui.Color) []ui.Span {
+	out := make([]ui.Span, 0, len(spans)+2)
+	pos := 0
+	for _, sp := range spans {
+		spStart := pos
+		spEnd := pos + len(sp.Text)
+		pos = spEnd
+		if spEnd <= hlStart || spStart >= hlEnd {
+			out = append(out, sp)
+			continue
+		}
+		// Left unhighlighted slice
+		if spStart < hlStart {
+			left := sp
+			left.Text = sp.Text[:hlStart-spStart]
+			out = append(out, left)
+		}
+		// Highlighted middle slice
+		midStart := max(spStart, hlStart) - spStart
+		midEnd := min(spEnd, hlEnd) - spStart
+		if midEnd > midStart {
+			mid := sp
+			mid.Text = sp.Text[midStart:midEnd]
+			mid.Background = bg
+			mid.Radius = 2.5
+			out = append(out, mid)
+		}
+		// Right unhighlighted slice
+		if spEnd > hlEnd {
+			right := sp
+			right.Text = sp.Text[hlEnd-spStart:]
+			out = append(out, right)
+		}
+	}
+	return out
+}
+
+// renderCodexInlineDiffCards renders Codex-style rounded line-numbered diff cards
+// with subtle header bars, solid 2.5px red/green left accent bars, soft line washes,
+// syntax highlighting, and intra-line character diff highlights.
+func (s *desktop) renderCodexInlineDiffCards(c *ui.Context, p palette, key string, files []inlineDiffFile) {
+	if len(files) == 0 {
+		return
+	}
+
+	cardBg := ui.Hex("#FFFFFF")
+	hdrBg := ui.Hex("#F7F7F8")
+	cardBorder := p.BorderSubtle
+	delRowBg := ui.RGBA(239, 68, 68, 0.095)
+	delAccent := ui.Hex("#DC2626")
+	delNumCol := ui.Hex("#B91C1C")
+	delHlBg := ui.RGBA(239, 68, 68, 0.24)
+	addRowBg := ui.RGBA(34, 197, 94, 0.105)
+	addAccent := ui.Hex("#16A34A")
+	addNumCol := ui.Hex("#15803D")
+	addHlBg := ui.RGBA(34, 197, 94, 0.26)
+
+	if p.Dark {
+		cardBg = p.PanelOpaque.Mix(ui.Hex("#FFFFFF"), 0.025)
+		hdrBg = p.PanelOpaque.Mix(ui.Hex("#FFFFFF"), 0.05)
+		cardBorder = p.Border.Alpha(0.75)
+		delRowBg = ui.RGBA(248, 113, 113, 0.12)
+		delAccent = ui.Hex("#F87171")
+		delNumCol = ui.Hex("#FCA5A5")
+		delHlBg = ui.RGBA(248, 113, 113, 0.28)
+		addRowBg = ui.RGBA(74, 222, 128, 0.12)
+		addAccent = ui.Hex("#4ADE80")
+		addNumCol = ui.Hex("#86EFAC")
+		addHlBg = ui.RGBA(74, 222, 128, 0.26)
+	}
+
+	ui.Column(c.Key(key + "/diff-cards")).FillWidth().Gap(8).Children(func() {
+		for fi := range files {
+			f := &files[fi]
+			cardKey := fmt.Sprintf("%s/df-%d", key, fi)
+			ui.Column(c.Key(cardKey)).FillWidth().Radius(10).Clip().
+				Background(cardBg).Border(1, cardBorder).Children(func() {
+				// Header strip: `custom_ethtool.go  +1 -1                 [Copy]`
+				ui.Row(c).FillWidth().Height(32).Padding(0, 10, 0, 12).Gap(8).
+					AlignItems(ui.Center).Background(hdrBg).
+					BorderWidth(0, 0, 1, 0).BorderColor(cardBorder).Children(func() {
+					ui.Text(c, f.FileName).FontSize(12).FontWeight(460).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+					if f.Added > 0 || f.Removed > 0 {
+						ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+							if f.Added > 0 {
+								ui.Text(c, fmt.Sprintf("+%d", f.Added)).Font(p.CodeFont).FontFeatures("tnum").
+									FontSize(11.5).FontWeight(500).TextColor(p.DiffAdd).SingleLine()
+							}
+							if f.Removed > 0 {
+								ui.Text(c, fmt.Sprintf("-%d", f.Removed)).Font(p.CodeFont).FontFeatures("tnum").
+									FontSize(11.5).FontWeight(500).TextColor(p.DiffDel).SingleLine()
+							}
+						})
+					}
+					ui.Spacer(c)
+					if f.RawDiff != "" {
+						action.CopyButton(c.Key(cardKey+"/copy"), f.RawDiff, action.CopyButtonProps{Size: ltheme.Small})
+					}
+				})
+
+				// Diff body (horizontally + vertically scrollable with bounded height)
+				ui.Scroll(c.Key(cardKey + "/scroll")).MaxHeight(320).FillWidth().Children(func() {
+					ui.Column(c).FillWidth().Padding(4, 0, 5, 0).Children(func() {
+						for li := range f.Lines {
+							ln := &f.Lines[li]
+							if ln.Kind == diffLineMeta {
+								ui.Row(c).FillWidth().Height(20).Padding(0, 12).AlignItems(ui.Center).Children(func() {
+									ui.Text(c, ln.Text).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+								})
+								continue
+							}
+							var rowBg, barCol, numCol, hlBg ui.Color
+							switch ln.Kind {
+							case diffLineDel:
+								rowBg = delRowBg
+								barCol = delAccent
+								numCol = delNumCol
+								hlBg = delHlBg
+							case diffLineAdd:
+								rowBg = addRowBg
+								barCol = addAccent
+								numCol = addNumCol
+								hlBg = addHlBg
+							default:
+								numCol = p.TextSubtle
+							}
+							spans := buildHighlightedDiffLineSpans(c, f.Lang, ln, p.Dark, hlBg)
+							row := ui.Row(c).FillWidth().MinHeight(22).AlignItems(ui.Stretch)
+							if rowBg.A > 0 {
+								row.Background(rowBg)
+							}
+							row.Children(func() {
+								// 2.5px left accent stripe (solid red/green on changed lines, transparent on context)
+								bar := ui.Box(c).Width(2.5).Shrink(0)
+								if barCol.A > 0 {
+									bar.Background(barCol)
+								}
+								// Line number gutter (right-aligned tabular monospace)
+								numStr := ""
+								if ln.LineNo > 0 {
+									numStr = strconv.Itoa(ln.LineNo)
+								}
+								ui.Row(c).Width(42).Padding(2, 10, 2, 6).Justify(ui.End).AlignItems(ui.Center).Shrink(0).Children(func() {
+									ui.Text(c, numStr).Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).
+										TextColor(numCol).SingleLine()
+								})
+								// Syntax-highlighted code line with intra-line diff highlight (left-aligned)
+								ui.Row(c).Grow(1).MinWidth(0).Padding(2, 12, 2, 2).Justify(ui.Start).AlignItems(ui.Center).
+									Font(p.CodeFont).FontSize(12).LineHeight(1.48).TabSize(4).Children(func() {
+									ui.RichText(c, spans...).Shrink(1).MinWidth(0)
+								})
+							})
+						}
+					})
+				})
+			})
+		}
+	})
+}

@@ -14,19 +14,47 @@ import (
 )
 
 type messageLaunch struct {
-	runID      string
-	acceptedAt time.Time
-	startedAt  time.Time
-	lift       float32
+	runID           string
+	acceptedAt      time.Time
+	startedAt       time.Time
+	lift            float32
+	hasMedia        bool
+	expectImmediate bool
 }
 
-const messageFadeDuration = 120 * time.Millisecond
-const messageLaunchDuration = 270 * time.Millisecond
+type queuePromoteAnim struct {
+	startedAt time.Time
+	fromQueue bool
+}
 
-var messageLaunchEase = ui.CubicBezier(0.22, 1.42, 0.36, 1)
+const (
+	messageFadeDuration   = 120 * time.Millisecond
+	messageLaunchDuration = 300 * time.Millisecond
+	mediaFadeDuration     = 160 * time.Millisecond
+	mediaLaunchDuration   = 340 * time.Millisecond
+	queuePromoteDuration  = 360 * time.Millisecond
+)
+
+// Crisp high-velocity launch for text bubbles, and critically-damped zero-overshoot
+// unfurl for heavier media/image bubbles so images never wobble or clip behind the composer.
+var (
+	messageLaunchEase = ui.CubicBezier(0.16, 1.02, 0.28, 1.0)
+	mediaLaunchEase   = ui.CubicBezier(0.20, 0.96, 0.28, 1.0)
+	messageScaleEase  = ui.CubicBezier(0.16, 1.0, 0.30, 1.0)
+	queuePromoteEase  = ui.CubicBezier(0.16, 1.0, 0.30, 1.0)
+)
 
 func (v *sessionView) markMessageSent(runID string) {
-	v.sentMessage = messageLaunch{runID: runID, acceptedAt: time.Now()}
+	v.markMessageSentWithOptions(runID, false, false)
+}
+
+func (v *sessionView) markMessageSentWithOptions(runID string, hasMedia, expectImmediate bool) {
+	v.sentMessage = messageLaunch{
+		runID:           runID,
+		acceptedAt:      time.Now(),
+		hasMedia:        hasMedia,
+		expectImmediate: expectImmediate,
+	}
 	if len(v.history) == 0 {
 		v.historySeeded = true
 	}
@@ -62,46 +90,231 @@ func (v *sessionView) sentMessageIsLatest(queued []domain.Run) bool {
 			}
 			// Once the agent has emitted visible work/reasoning/reply entries after the
 			// sent prompt, the user's bubble is no longer the latest item at the bottom
-			// and must not keep the extra +96px launch lift below the finished reply.
+			// and must not keep the extra launch lift below the finished reply.
 			return false
 		}
 	}
 	return false
 }
 
-func (v *sessionView) animateSentMessage(c *ui.Context, bubble ui.Element, runID string) {
+// animateSentMessage drives a silky native-VSync (120Hz) send launch from the composer
+// into either the queued stack or the conversation timeline, settling strictly to 0 FPS.
+// Returns (active, progress) so callers can optionally apply a subtle landing rim sheen.
+func (v *sessionView) animateSentMessage(c *ui.Context, bubble ui.Element, runID string) (bool, float32) {
 	launch := &v.sentMessage
-	if runID != launch.runID || launch.acceptedAt.IsZero() {
-		return
+	if runID == "" || runID != launch.runID || launch.acceptedAt.IsZero() {
+		return false, 1
 	}
 	if launch.startedAt.IsZero() {
 		// A send can arrive while its session or queue is hidden.
 		if time.Since(launch.acceptedAt) > time.Second {
 			launch.acceptedAt = time.Time{}
-			return
+			return false, 1
 		}
 		launch.startedAt = c.Now()
 	}
 	elapsed := c.Now().Sub(launch.startedAt)
 	duration := messageLaunchDuration
+	fadeDur := messageFadeDuration
+	if launch.hasMedia {
+		duration = mediaLaunchDuration
+		fadeDur = mediaFadeDuration
+	}
 	reduce := c.Preferences().ReduceMotion
 	if reduce {
 		duration = messageFadeDuration
+		fadeDur = messageFadeDuration
 	}
 	if elapsed >= duration {
 		launch.acceptedAt = time.Time{}
 		launch.startedAt = time.Time{}
-		return
+		return false, 1
 	}
 
-	fade := min(1, float32(elapsed)/float32(messageFadeDuration))
-	bubble.Opacity(0.24 + 0.76*ui.EaseOut(fade))
+	raw := clamp01(float32(elapsed) / float32(duration))
+	fade := clamp01(float32(elapsed) / float32(fadeDur))
+	bubble.Opacity(ui.EaseOut(fade))
 	if !reduce {
-		travel := messageLaunchEase(float32(elapsed) / float32(duration))
-		scale := 0.96 + 0.04*travel
-		bubble.Translate(0, (48+launch.lift)*(1-travel)).Scale(scale, scale)
+		scaleT := messageScaleEase(raw)
+		if launch.hasMedia {
+			// Anchor image bubble to bottom-right so its right edge stays locked flush to the lane
+			// while gently unfurling upward out of the composer with zero bounce/overshoot.
+			travel := mediaLaunchEase(raw)
+			scale := 0.94 + 0.06*scaleT
+			dy := 42 * (1 - travel)
+			bubble.TransformOrigin(0.90, 1.0).Translate(0, dy).Scale(scale, scale)
+		} else {
+			travel := messageLaunchEase(raw)
+			scale := 0.92 + 0.08*scaleT
+			dy := (52 + launch.lift) * (1 - travel)
+			dx := 4 * (1 - scaleT)
+			bubble.TransformOrigin(0.92, 0.94).Translate(dx, dy).Scale(scale, scale)
+		}
 	}
-	c.After(min(16*time.Millisecond, duration-elapsed))
+	c.AnimationFrame()
+	return true, raw
+}
+
+// syncQueuePromotions tracks runs observed in domain.Queued and starts a smooth
+// promotion animation the moment a queued message enters the live conversation
+// (either via automatic FIFO dispatch into Dispatching/Running or via "Send now" / steer).
+func (s *desktop) syncQueuePromotions(c *ui.Context, v *sessionView, queued []domain.Run, reduceMotion bool) {
+	if v == nil {
+		return
+	}
+	now := c.Now()
+	if len(queued) > 0 {
+		if v.seenQueuedRuns == nil {
+			v.seenQueuedRuns = make(map[string]time.Time, 8)
+		}
+		for _, r := range queued {
+			if r.ID != "" {
+				v.seenQueuedRuns[r.ID] = now
+			}
+		}
+	}
+	if s.bgResumeSnap || s.windowHidden {
+		return
+	}
+	if !v.historySeeded {
+		return
+	}
+	for _, e := range v.history {
+		if e.ID == "" {
+			continue
+		}
+		if v.knownEntries != nil {
+			if _, seen := v.knownEntries[e.ID]; seen {
+				continue
+			}
+		}
+		if v.knownQueuePromoted != nil {
+			if _, done := v.knownQueuePromoted[e.ID]; done {
+				continue
+			}
+		}
+		switch e.Kind {
+		case "input":
+			if e.RunID == "" {
+				continue
+			}
+			_, wasQueued := v.seenQueuedRuns[e.RunID]
+			promotedExplicit := v.promotedRunIDs != nil && v.promotedRunIDs[e.RunID]
+			if !wasQueued && !promotedExplicit {
+				continue
+			}
+			// If this run is already playing its fresh composer send launch, let that
+			// animation finish seamlessly without double-animating.
+			if !v.sentMessage.acceptedAt.IsZero() && v.sentMessage.runID == e.RunID {
+				delete(v.seenQueuedRuns, e.RunID)
+				delete(v.promotedRunIDs, e.RunID)
+				continue
+			}
+			// Trigger promotion animation when entering an active turn (Dispatching/Running)
+			// or explicitly promoted via "Send now".
+			if !promotedExplicit && !s.isRunActiveState(e.RunID) {
+				delete(v.seenQueuedRuns, e.RunID)
+				continue
+			}
+			delete(v.seenQueuedRuns, e.RunID)
+			delete(v.promotedRunIDs, e.RunID)
+			if v.knownQueuePromoted == nil {
+				v.knownQueuePromoted = make(map[string]struct{}, 8)
+			}
+			v.knownQueuePromoted[e.ID] = struct{}{}
+			if v.queuePromotions == nil {
+				v.queuePromotions = make(map[string]*queuePromoteAnim, 4)
+			}
+			v.queuePromotions[e.RunID] = &queuePromoteAnim{fromQueue: true}
+			if !reduceMotion {
+				c.AnimationFrame()
+			}
+		case "steer":
+			if v.knownQueuePromoted == nil {
+				v.knownQueuePromoted = make(map[string]struct{}, 8)
+			}
+			v.knownQueuePromoted[e.ID] = struct{}{}
+			if v.queuePromotions == nil {
+				v.queuePromotions = make(map[string]*queuePromoteAnim, 4)
+			}
+			v.queuePromotions[e.ID] = &queuePromoteAnim{fromQueue: true}
+			if !reduceMotion {
+				c.AnimationFrame()
+			}
+		}
+	}
+}
+
+// animateQueuePromotion smoothly glides a queued bubble upward into the active conversation
+// as it solidifies from a dashed waiting card into a live user/steer bubble (120Hz VSync, 0 FPS at idle).
+func (v *sessionView) animateQueuePromotion(c *ui.Context, bubble ui.Element, key string) (bool, float32) {
+	if v == nil || key == "" || len(v.queuePromotions) == 0 {
+		return false, 1
+	}
+	anim := v.queuePromotions[key]
+	if anim == nil {
+		return false, 1
+	}
+	if anim.startedAt.IsZero() {
+		anim.startedAt = c.Now()
+	}
+	reduce := c.Preferences().ReduceMotion
+	dur := queuePromoteDuration
+	if reduce {
+		dur = messageFadeDuration
+	}
+	elapsed := c.Now().Sub(anim.startedAt)
+	if elapsed >= dur {
+		delete(v.queuePromotions, key)
+		return false, 1
+	}
+	raw := clamp01(float32(elapsed) / float32(dur))
+	fade := clamp01(float32(elapsed) / float32(150*time.Millisecond))
+	// Start at 72% opacity so the bubble maintains visual continuity from the queued card
+	// rather than blinking out and back in.
+	bubble.Opacity(0.72 + 0.28*ui.EaseOut(fade))
+	if !reduce {
+		t := queuePromoteEase(raw)
+		scale := 0.96 + 0.04*t
+		bubble.Translate(0, 26*(1-t)).Scale(scale, scale)
+	}
+	c.AnimationFrame()
+	return true, raw
+}
+
+// paintBubbleLaunchSheen overlays a whisper-subtle accent ignition rim & solidifying veil
+// on a newly sent or queue-promoted user bubble, dissolving cleanly to zero at progress=1.
+func paintBubbleLaunchSheen(bubble ui.Element, p palette, radius float32, progress float32, fromQueue bool) {
+	if progress <= 0.001 || progress >= 0.999 {
+		return
+	}
+	glowCol := p.Accent
+	if p.Spring {
+		glowCol = ui.Hex("#24B3A2")
+	} else if p.Nebula {
+		glowCol = p.Primary
+	}
+	// Skewed smooth bell peaking gently around progress=0.33 and fading smoothly to 0.
+	bell := progress * (1 - progress) * (1 - progress) * 6.75
+	if bell > 1 {
+		bell = 1
+	}
+	rimAlpha := float32(0.24)
+	haloAlpha := float32(0.10)
+	if fromQueue {
+		rimAlpha = 0.46
+		haloAlpha = 0.16
+	}
+	bubble.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		if fromQueue && progress < 0.55 {
+			veil := (1 - progress/0.55) * 0.28
+			pt.Fill(r, p.Canvas.Alpha(veil), radius)
+		}
+		if bell > 0.01 {
+			pt.Shadow(r, radius, 0, 2, 12, 0, glowCol.Alpha(haloAlpha*bell))
+			pt.Stroke(r, glowCol.Alpha(rimAlpha*bell), radius, 1.4)
+		}
+	})
 }
 
 func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state domain.State, v *sessionView, scrolling bool) {
@@ -262,7 +475,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 						}
 
 						// Toolbar order (R-38 + Q-03): [Attachment] [Speed] [Permission] [Commands] — Spacer — [Context] [Model Capsule] [Send]
-						ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).FillWidth().MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
 							s.composerAttachmentButton(c, p, "composer-attach-"+t.ID, 26, &v.attachments)
 							s.composerSpeedToolbarBtn(c, p, "composer-speed-"+t.ID, t.Runtime, t.Model, s.effectiveThreadSpeed(t), &s.composerSpeedMenuOpen, !s.connected || running || t.TaskID != "" || t.Role == "reviewer", func(next domain.ServiceTier) {
 								tier := next
@@ -408,7 +621,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 										steerDisabled := !s.connected || v.sending || !validSteer
 										steerBtn := ui.ButtonBase(c.Key("steer-run")).Label(s.tr("Steer now")).
 											Disabled(steerDisabled).
-											Height(28).Padding(0, 9).Gap(4).Radius(8).AlignItems(ui.Center).Shrink(0).
+											Height(28).Padding(0, 7.5).Gap(4).Radius(8).AlignItems(ui.Center).Shrink(0).
 											Background(p.SurfaceHover).Border(1, p.Border).
 											Cursor(ui.CursorPointer).Transition(p.Transition)
 										if steerBtn.Hovered() && !steerDisabled {
@@ -483,7 +696,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 					})
 				})
 			})
-			if winW, _ := c.Size(); winW < 840 && sessionStats.HasData {
+			if winW, _ := c.Size(); winW < atelierCompactShellThreshold && sessionStats.HasData {
 				ui.Row(c).FillWidth().Padding(4, 2, 0, 2).Justify(ui.End).AlignItems(ui.Center).Children(func() {
 					s.sessionTelemetryPill(c, p, t, sessionStats, activeRun, running, false)
 				})

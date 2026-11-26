@@ -102,24 +102,24 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, t domain.Thread, v *session
 	}
 	for i := range rows {
 		row := &rows[i]
-		// Active-turn work headers animate via renderLiveTraceSpine's Collapse transition,
-		// while ExploreGroups inside them use disclosureAnims for smooth expand/collapse.
+		// Both active-turn work headers and settled work headers animate smoothly via disclosureAnims
+		// so clicking a running tool segment glides open/closed cleanly before handing off to virtualized rows.
 		if s.isRunActiveState(row.runID) && isLiveTraceBundleRow(row) {
-			registerKeys(rows[i:i+1], false)
+			registerKeys(rows[i:i+1], true)
 			continue
 		}
 		if row.kind == timelineRowWorkHeader && !row.isLive && !row.isSegment && len(row.folded) > 0 {
 			if st := v.turnSettle[row.runID]; st != nil && st.phase == settleWaitingReveal && !v.expanded[row.key] {
-				registerKeys(st.liveItems, false)
+				registerKeys(st.liveItems, true)
 			}
 		}
 		registerKeys(rows[i:i+1], true)
 	}
 
 	const (
-		expandDur   = 280 * time.Millisecond
-		collapseDur = 220 * time.Millisecond
-		minRevDur   = 90 * time.Millisecond
+		expandDur   = 220 * time.Millisecond
+		collapseDur = 180 * time.Millisecond
+		minRevDur   = 80 * time.Millisecond
 	)
 	now := c.Now()
 	anyActive := false
@@ -199,7 +199,7 @@ func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 			continue
 		}
 		v.knownEntries[e.ID] = struct{}{}
-		if reduceMotion || s.bgResumeSnap || s.windowHidden || (e.Kind != "assistant" && e.Kind != "reasoning" && e.Kind != "tool") {
+		if reduceMotion || s.bgResumeSnap || s.windowHidden || (e.Kind != "assistant" && e.Kind != "reasoning" && e.Kind != "tool" && e.Kind != "subagent") {
 			continue
 		}
 		if e.RunID == "" {
@@ -752,7 +752,25 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 			continue
 		}
 		// Collect contiguous trace rows for this span into one persistent Column.
+		// When a live work/tool header is animating or expanded, split directly after it so
+		// the expand/collapse glides via disclosureAnim and then hands off to virtualized ui.List rows!
 		var group []timelineRow
+		groupGap := gap
+		flushGroup := func() {
+			if len(group) == 0 {
+				return
+			}
+			idx := spanCounter[runID]
+			spanCounter[runID] = idx + 1
+			listRows = append(listRows, timelineListRow{
+				kind:  timelineListLiveTrace,
+				key:   fmt.Sprintf("live-trace/%s/%d", runID, idx),
+				items: group,
+				gap:   groupGap,
+			})
+			group = nil
+			groupGap = 4
+		}
 		j := i
 		for j < len(items) && items[j].runID == runID && isLiveTraceBundleRow(&items[j]) {
 			cur := items[j]
@@ -782,18 +800,32 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 				}
 			}
 			group = append(group, cur)
+			if cur.kind == timelineRowWorkHeader && len(cur.folded) > 0 && v != nil {
+				anim := v.disclosureAnims[cur.key]
+				if anim != nil || v.expanded[cur.key] {
+					flushGroup()
+					segModel := cur
+					if anim != nil {
+						listRows = append(listRows, timelineListRow{
+							kind:       timelineListDisclosureAnim,
+							key:        "disc-anim/" + segModel.key,
+							animKey:    segModel.key,
+							model:      &segModel,
+							disclosure: anim,
+							gap:        2 * anim.progress,
+							folded:     true,
+							inSegment:  true,
+						})
+					} else {
+						for k := range segModel.folded {
+							listRows = appendTimelineListRows(listRows, &segModel.folded[k], v.expanded, v.disclosureAnims, 2, true, true)
+						}
+					}
+				}
+			}
 			j++
 		}
-		if len(group) > 0 {
-			idx := spanCounter[runID]
-			spanCounter[runID] = idx + 1
-			listRows = append(listRows, timelineListRow{
-				kind:  timelineListLiveTrace,
-				key:   fmt.Sprintf("live-trace/%s/%d", runID, idx),
-				items: group,
-				gap:   gap,
-			})
-		}
+		flushGroup()
 		i = j
 	}
 	return listRows
@@ -975,8 +1007,8 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		return
 	}
 	if row.inSegment {
-		ui.Column(c).FillWidth().Margin(0, 0, 0, 11.25).Padding(1, 0, 1, 14).
-			BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, false)).Children(func() {
+		ui.Column(c).FillWidth().Margin(0, 0, 0, 10).Padding(0, 0, 0, 14).
+			BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
 			inner := row
 			inner.inSegment = false
 			s.renderTimelineListRow(c, p, t, v, inner)
@@ -1083,8 +1115,15 @@ func (s *desktop) renderLiveTraceSpine(c *ui.Context, p palette, t domain.Thread
 				conn := ui.Box(c.Key(item.key+"/spine-conn")).Height(6).Margin(0, 0, 0, 11.25).
 					BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, false)).
 					Transition(collapseTr)
-				if item.kind == timelineRowWorkHeader && len(item.folded) > 0 {
-					if ak := s.liveSegmentAppearProgress(c, v, item, reduceMotion); ak < 0.999 {
+				switch {
+				case item.kind == timelineRowWorkHeader:
+					if _, ak := s.liveSegmentAppearProgress(c, v, item, reduceMotion); ak < 0.999 {
+						conn.Height(6 * ak).Opacity(ak)
+					}
+				case item.kind == timelineRowEntry && item.entry.Kind == "reasoning":
+					entries := reasoningRowEntries(item)
+					live := isReasoningEntryLive(reasoningRowTail(item), v.history, s.isRunActiveState(item.runID))
+					if _, ak, _ := s.liveReasoningAppearProgress(c, v, entries, live, reduceMotion); ak < 0.999 {
 						conn.Height(6 * ak).Opacity(ak)
 					}
 				}
@@ -1096,34 +1135,6 @@ func (s *desktop) renderLiveTraceSpine(c *ui.Context, p palette, t domain.Thread
 			})
 			if item.kind == timelineRowToolGroup {
 				s.renderLiveExploreChildren(c, p, t, v, &item)
-			}
-			if item.kind == timelineRowWorkHeader && len(item.folded) > 0 && v.expanded[item.key] {
-				ui.Column(c.Key(item.key+"/folded-col")).FillWidth().
-					Margin(2, 0, 2, 11.25).Padding(2, 0, 4, 14).Gap(3).
-					BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, item.isLive)).
-					Clip().Transition(collapseTr).Children(func() {
-					for j := range item.folded {
-						f := item.folded[j]
-						if f.kind == timelineRowToolGroup {
-							ui.Column(c.Key(f.key + "/grp-wrap")).FillWidth().Children(func() {
-								s.renderTimelineListRow(c, p, t, v, timelineListRow{
-									kind:   timelineListContent,
-									key:    f.key,
-									model:  &f,
-									folded: true,
-								})
-								s.renderLiveExploreChildren(c, p, t, v, &f)
-							})
-							continue
-						}
-						s.renderTimelineListRow(c, p, t, v, timelineListRow{
-							kind:   timelineListContent,
-							key:    f.key,
-							model:  &f,
-							folded: true,
-						})
-					}
-				})
 			}
 		}
 	})
@@ -1199,9 +1210,9 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 				}
 			}
 			renderSegmentChildren := func(seg *timelineRow) {
-				ui.Column(c).FillWidth().Margin(0, 0, 0, 11.25).Padding(2, 0, 2, 14).Gap(2).
-					BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, false)).Children(func() {
-					sLimit := min(len(seg.folded), 32)
+				ui.Column(c).FillWidth().Margin(0, 0, 0, 10).Padding(1, 0, 1, 14).Gap(2).
+					BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
+					sLimit := min(len(seg.folded), 20)
 					for k := range sLimit {
 						sf := seg.folded[k]
 						s.renderTimelineListRow(c, p, t, v, timelineListRow{
@@ -1211,7 +1222,7 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 							folded: true,
 						})
 						if sf.kind == timelineRowToolGroup && v.expanded[sf.key+"/group"] {
-							renderToolGroupChildren(&sf, 24)
+							renderToolGroupChildren(&sf, 16)
 						}
 					}
 				})

@@ -40,6 +40,17 @@ type cachedEditStats struct {
 	isDiff  bool
 }
 
+type cachedParsedTool struct {
+	runID    string
+	runState domain.State
+	title    string
+	status   string
+	text     string
+	lang     string
+	exitCode *int
+	parsed   parsedTool
+}
+
 type parsedTool struct {
 	Category      toolCategory
 	Icon          *ui.SVG

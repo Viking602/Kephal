@@ -65,8 +65,24 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 	chrome := resolveAtelierChrome(p)
 
 	s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
-	maxSideW := clampF32(winW*0.38, sidebarMinWidth, sidebarMaxWidth)
+	maxSideW, canDockExpanded := atelierSidebarBudget(winW)
+	if canDockExpanded {
+		s.narrowSidebarDrawerOpen = false
+	}
+	sidebarCollapsed := s.prefs.SidebarHidden || !canDockExpanded
 	expandedTargetW := min(s.prefs.Sidebar, maxSideW)
+	wsOpen := s.prefs.ShowWorkspace && found && !s.composingNew
+	if !canDockExpanded {
+		expandedTargetW = atelierRailWidth
+	} else if wsOpen {
+		// Gently yield the expanded sidebar down toward sidebarMinWidth when Workspace is open
+		// so medium desktop windows (e.g. 1160px laptops) can dock all 3 columns side by side
+		// while preserving Conversation >= minConversationPaneWidth and Workspace >= minWorkspacePaneWidth.
+		dockNeed := minConversationPaneWidth + minWorkspacePaneWidth + atelierStageGapWidth
+		if availWithWS := winW - atelierBodyChromeWidth - dockNeed; availWithWS >= sidebarMinWidth {
+			expandedTargetW = min(expandedTargetW, availWithWS)
+		}
+	}
 
 	s.atelierTopCommandBar(c, p, chrome, t, found)
 	s.noticeBar(c, p)
@@ -75,15 +91,20 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 		Padding(10, 10, 10, 10).Gap(0)
 
 	// Compute current sidebar width: direct pointer tracking while dragging, smooth SoftEase
-	// morphing between expanded width [216..380] and 48px minimal icon rail otherwise.
+	// morphing between expanded width [216..maxSideW] and 48px minimal icon rail otherwise.
+	// Always reserves >= minConversationPaneWidth for the main conversation stage.
 	var curSideW float32
-	if s.sidebarDragActive {
+	if s.sidebarDragActive && canDockExpanded {
 		curSideW = clampF32(s.sidebarDragRawW, atelierRailWidth, maxSideW)
 		body.Jump("atelier-sidebar-w", curSideW)
 	} else {
+		if !canDockExpanded {
+			s.sidebarDragActive = false
+			s.sidebarDragMoved = false
+		}
 		targetW := expandedTargetW
 		dur := sidePanelOpenDur
-		if s.prefs.SidebarHidden {
+		if sidebarCollapsed {
 			targetW = atelierRailWidth
 			dur = sidePanelCloseDur
 		}
@@ -93,44 +114,75 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 			curSideW = clampF32(body.AnimateTo("atelier-sidebar-w", targetW, ui.Animation{
 				Duration: dur,
 				Ease:     motion.SoftEase,
-			}), atelierRailWidth, maxSideW)
+			}), atelierRailWidth, max(atelierRailWidth, maxSideW))
 		}
 	}
 
-	wsOpen := s.prefs.ShowWorkspace && found && !s.composingNew
 	wsProg := panelRevealProgress(body, "atelier-ws-open", wsOpen, reduceMotion, resetPanels)
 	subOpen := s.subagentPanelOpen && found && !s.composingNew
 	subProg := panelRevealProgress(body, "atelier-sub-open", subOpen, reduceMotion, resetPanels)
 
+	stageW := max(winW-curSideW-atelierBodyChromeWidth, 0)
+	wsCanDock, wsMinMainPct, wsMaxMainPct := atelierWorkspaceSplitBounds(stageW)
+	wsDocked := wsOpen && wsCanDock
+	subDockRight, subDockW := atelierSubagentDockWidth(stageW, wsDocked)
+	wsStageW := stageW
+	if subProg > 0.005 && subDockRight && found && !s.composingNew {
+		wsStageW = max(stageW-subDockW*subProg-atelierStageGapWidth, 0)
+		wsCanDock, wsMinMainPct, wsMaxMainPct = atelierWorkspaceSplitBounds(wsStageW)
+		wsDocked = wsOpen && wsCanDock
+	}
+	subBottomProg := float32(0)
+	if subProg > 0.005 && !subDockRight && found && !s.composingNew {
+		subBottomProg = subProg
+	}
+	if !wsDocked || wsProg < 0.995 {
+		s.wsDragActive = false
+		s.wsDragMoved = false
+	}
+
 	body.Children(func() {
 		// ── Zone 2: Single Morphing Sidebar Card (Expanded <-> 48px Minimal Icon Rail) ──
-		s.atelierMorphSidebar(c, p, chrome, t, found, curSideW, expandedTargetW)
+		s.atelierMorphSidebar(c, p, chrome, t, found, curSideW, expandedTargetW, sidebarCollapsed, canDockExpanded)
 
 		// ── Interactive 10px Resize Gutter with Magnetic Snap Feedback ──
-		s.atelierResizeGutter(c, p, chrome, curSideW, maxSideW)
+		if canDockExpanded {
+			s.atelierResizeGutter(c, p, chrome, curSideW, maxSideW)
+		} else {
+			ui.Box(c.Key("atelier-sidebar-gap")).Width(10).FillHeight().MinHeight(0).Shrink(0)
+		}
 
 		// ── Zone 3 & 4: Main Stage Floating Island + Collapsible Right Floating Islands ──
-		ui.Row(c.Key("atelier-stage-wrap")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Gap(10).Children(func() {
+		ui.Row(c.Key("atelier-stage-wrap")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Gap(atelierStageGapWidth).Children(func() {
 			renderMain := func() {
-				s.atelierMainIsland(c, p, chrome, t, found, winH, reduceMotion, resetPanels)
+				s.atelierMainIsland(c, p, chrome, t, found, winH, subBottomProg, reduceMotion, resetPanels)
 			}
 
-			if wsOpen && wsProg >= 0.995 {
-				ui.SplitPercent(c.Key("atelier-workspace-split"), &s.prefs.Main,
-					func() {
-						ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 4, 0, 0).Children(renderMain)
-					},
-					func() {
-						ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 0, 0, 4).Children(func() {
-							s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
-								s.workspace(c, p, t)
-							})
+			if wsDocked && wsProg >= 0.995 {
+				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
+				minMainW := minConversationPaneWidth
+				maxMainW := max(minMainW, usableW-minWorkspacePaneWidth)
+				effMain := clampF32(s.prefs.Main, wsMinMainPct, wsMaxMainPct)
+				curMainW := clampF32(usableW*(effMain/100), minMainW, maxMainW)
+				if s.wsDragActive {
+					curMainW = clampF32(s.wsDragRawMainW, minMainW, maxMainW)
+				}
+				wsW := max(minWorkspacePaneWidth, usableW-curMainW)
+
+				ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0).Children(func() {
+					ui.Box(c.Key("atelier-ws-main-slot")).Grow(1).FillHeight().MinWidth(minMainW).MinHeight(0).Children(renderMain)
+					s.atelierWorkspaceResizeGutter(c, p, curMainW, usableW, minMainW, maxMainW, wsMinMainPct, wsMaxMainPct)
+					ui.Box(c.Key("atelier-ws-right-slot")).Width(wsW).FillHeight().MinHeight(0).Shrink(0).Children(func() {
+						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
+							s.workspace(c, p, t)
 						})
-					},
-				).Grow(1).Fill().MinWidth(0).MinHeight(0)
-			} else if wsProg > 0.005 && found && !s.composingNew {
-				availW := max(winW-curSideW-30, 420)
-				wsTargetW := clampF32(availW*(1-s.prefs.Main/100), 270, max(310, availW*0.58))
+					})
+				})
+			} else if wsCanDock && wsProg > 0.005 && found && !s.composingNew {
+				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
+				effMain := clampF32(s.prefs.Main, wsMinMainPct, wsMaxMainPct)
+				maxWsW := max(minWorkspacePaneWidth, usableW-minConversationPaneWidth)
+				wsTargetW := clampF32(usableW*(1-effMain/100), minWorkspacePaneWidth, maxWsW)
 				ui.Box(c.Key("atelier-main-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
 				ui.Box(c.Key("atelier-ws-anim")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
 					ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
@@ -145,10 +197,9 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 				ui.Box(c.Key("atelier-main-only")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
 			}
 
-			if subProg > 0.005 && found && !s.composingNew {
-				const panelW = float32(412)
-				ui.Box(c.Key("atelier-sub-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-					ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
+			if subProg > 0.005 && subDockRight && found && !s.composingNew {
+				ui.Box(c.Key("atelier-sub-slot")).Width(subDockW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+					ui.Box(c).Width(subDockW).FillHeight().MinHeight(0).
 						Opacity(clampF32(subProg*1.15, 0, 1)).
 						Translate((1-subProg)*22, 0).Children(func() {
 						s.atelierFloatingRightIsland(c, p, chrome, "atelier-sub-island", func() {
@@ -157,13 +208,56 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 					})
 				})
 			}
+
+			// Floating Workspace overlay sheet when the stage is too narrow to dock
+			// Conversation (>=620px) + Workspace (>=280px) side by side.
+			if !wsCanDock && wsProg > 0.005 && found && !s.composingNew {
+				scrimCol := ui.RGBA(12, 16, 28, 0.16*wsProg)
+				if p.Dark {
+					scrimCol = ui.RGBA(0, 0, 0, 0.36*wsProg)
+				}
+				drawerW := clampF32(stageW*0.58, minWorkspacePaneWidth, max(minWorkspacePaneWidth, min(float32(460), stageW-36)))
+				ui.Box(c.Key("atelier-ws-overlay-layer")).Absolute().Top(0).Bottom(0).Left(0).Right(0).Children(func() {
+					ui.Box(c.Key("atelier-ws-overlay-scrim")).Fill().Radius(14).Background(scrimCol).
+						OnClick(func() { s.prefs.ShowWorkspace = false })
+					ui.Box(c.Key("atelier-ws-overlay-panel")).Absolute().Top(0).Bottom(0).Right(0).
+						Width(drawerW).MinHeight(0).Radius(14).Background(p.PanelOpaque).
+						Opacity(clampF32(wsProg*1.15, 0, 1)).
+						Translate((1-wsProg)*28, 0).Children(func() {
+						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-overlay", func() {
+							s.workspace(c, p, t)
+						})
+					})
+				})
+			}
 		})
+
+		// Floating expanded sidebar drawer when the window is narrower than atelierExpandedMinWindow
+		// and the user explicitly toggles the sidebar open from the 48px icon rail.
+		if !canDockExpanded && s.narrowSidebarDrawerOpen {
+			scrimCol := ui.RGBA(12, 16, 28, 0.18)
+			if p.Dark {
+				scrimCol = ui.RGBA(0, 0, 0, 0.42)
+			}
+			drawerW := clampF32(s.prefs.Sidebar, sidebarMinWidth, max(sidebarMinWidth, min(float32(300), winW-120)))
+			ui.Box(c.Key("atelier-sb-overlay-layer")).Absolute().Top(10).Bottom(10).Left(10).Right(10).Children(func() {
+				ui.Box(c.Key("atelier-sb-overlay-scrim")).Fill().Radius(14).Background(scrimCol).
+					OnClick(func() { s.narrowSidebarDrawerOpen = false })
+				ui.Box(c.Key("atelier-sb-overlay-card")).Absolute().Top(0).Bottom(0).Left(0).
+					Width(drawerW).MinHeight(0).Radius(14).Clip().
+					Background(p.PanelOpaque).
+					Border(1, chrome.SidebarBorder).
+					Shadow(0, 14, 34, 0, chrome.SidebarShadow).Children(func() {
+					s.atelierExpandedSidebar(c, p, chrome, t, found, false)
+				})
+			})
+		}
 	})
 }
 
 // atelierMorphSidebar renders the single floating left sidebar card that freely resizes
-// between [216..380] and smoothly morphs into the 48px minimal icon rail when collapsed.
-func (s *desktop) atelierMorphSidebar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, curW, expandedTargetW float32) {
+// between [216..maxSideW] and smoothly morphs into the 48px minimal icon rail when collapsed.
+func (s *desktop) atelierMorphSidebar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, curW, expandedTargetW float32, sidebarCollapsed, canDockExpanded bool) {
 	sbLightA, sbDarkA := float32(0.76), float32(0.76)
 	if p.Nebula && !p.Spring {
 		sbLightA, sbDarkA = 0.68, 0.68
@@ -174,19 +268,19 @@ func (s *desktop) atelierMorphSidebar(c *ui.Context, p palette, chrome atelierCh
 		Border(1, chrome.SidebarBorder).
 		Shadow(0, 4, 18, 0, chrome.SidebarShadow)
 
-	settledCollapsed := !s.sidebarDragActive && s.prefs.SidebarHidden && curW <= atelierRailWidth+1.5
-	settledExpanded := !s.sidebarDragActive && !s.prefs.SidebarHidden && curW >= expandedTargetW-1.5
+	settledCollapsed := (!s.sidebarDragActive || !canDockExpanded) && sidebarCollapsed && curW <= atelierRailWidth+1.5
+	settledExpanded := canDockExpanded && !s.sidebarDragActive && !sidebarCollapsed && curW >= expandedTargetW-1.5
 
 	card.Children(func() {
 		if settledCollapsed {
 			ui.Box(c.Key("atelier-sb-rail-layer")).Fill().MinHeight(0).Children(func() {
-				s.atelierMinimalRail(c, p, chrome, t, found)
+				s.atelierMinimalRail(c, p, chrome, t, found, canDockExpanded)
 			})
 			return
 		}
 		if settledExpanded {
 			ui.Box(c.Key("atelier-sb-expanded-layer")).Fill().MinHeight(0).Children(func() {
-				s.atelierExpandedSidebar(c, p, chrome, t, found)
+				s.atelierExpandedSidebar(c, p, chrome, t, found, canDockExpanded)
 			})
 			return
 		}
@@ -195,7 +289,7 @@ func (s *desktop) atelierMorphSidebar(c *ui.Context, p palette, chrome atelierCh
 		// During programmatic/magnetic snap transitions, lock inner width to expandedTargetW so
 		// session rows clip cleanly without triggering horizontal re-layout jitter; during live
 		// drags, track max(curW, sidebarMinWidth) fluidly.
-		innerW := expandedTargetW
+		innerW := max(expandedTargetW, sidebarMinWidth)
 		if s.sidebarDragActive {
 			innerW = max(curW, sidebarMinWidth)
 		}
@@ -204,13 +298,13 @@ func (s *desktop) atelierMorphSidebar(c *ui.Context, p palette, chrome atelierCh
 		if contentAlpha > 0.01 {
 			ui.Box(c.Key("atelier-sb-expanded-layer")).Absolute().Top(0).Bottom(0).Left(0).
 				Width(innerW).MinHeight(0).Opacity(contentAlpha).Children(func() {
-				s.atelierExpandedSidebar(c, p, chrome, t, found)
+				s.atelierExpandedSidebar(c, p, chrome, t, found, canDockExpanded)
 			})
 		}
 		if railAlpha > 0.01 {
 			ui.Box(c.Key("atelier-sb-rail-layer")).Absolute().Top(0).Bottom(0).Left(0).
 				Width(atelierRailWidth).MinHeight(0).Opacity(railAlpha).Children(func() {
-				s.atelierMinimalRail(c, p, chrome, t, found)
+				s.atelierMinimalRail(c, p, chrome, t, found, canDockExpanded)
 			})
 		}
 	})
@@ -330,6 +424,85 @@ func (s *desktop) atelierResizeGutter(c *ui.Context, p palette, chrome atelierCh
 	})
 }
 
+// atelierWorkspaceResizeGutter renders the 10px interactive channel between the main stage island
+// and the docked right Workspace island using the exact same quiet floating-pill visual language
+// as atelierResizeGutter (clean at rest; centered short pill on hover/drag/focus — no full-height line).
+func (s *desktop) atelierWorkspaceResizeGutter(c *ui.Context, p palette, curMainW, usableW, minMainW, maxMainW, minMainPct, maxMainPct float32) {
+	gutter := ui.Box(c.Key("atelier-workspace-splitter")).Width(atelierStageGapWidth).FillHeight().MinHeight(0).Shrink(0).
+		Focusable().Role(ui.RoleSplitter).Label(s.tr("Resize workspace")).Cursor(ui.CursorResizeEW)
+
+	commitMainW := func(nextMainW float32) {
+		clampedW := clampF32(nextMainW, minMainW, maxMainW)
+		if usableW > 0 {
+			s.prefs.Main = clampF32(clampedW/usableW*100, minMainPct, maxMainPct)
+		}
+	}
+
+	if gutter.DoubleClicked() {
+		s.wsDragActive = false
+		s.wsDragMoved = false
+		s.prefs.Main = clampF32(62, minMainPct, maxMainPct)
+	} else {
+		if gutter.Shortcut(0, ui.KeyLeft) {
+			commitMainW(curMainW - 16)
+		}
+		if gutter.Shortcut(0, ui.KeyRight) {
+			commitMainW(curMainW + 16)
+		}
+
+		dx, _, held := gutter.Dragged()
+		_, _, ended := gutter.DragEnded()
+		canceled := gutter.PressCanceled()
+
+		if held {
+			if !s.wsDragActive {
+				s.wsDragActive = true
+				s.wsDragMoved = false
+				s.wsDragRawMainW = curMainW
+			}
+			if dx != 0 {
+				s.wsDragMoved = true
+				s.wsDragRawMainW += dx
+				commitMainW(s.wsDragRawMainW)
+			}
+		} else if s.wsDragActive || ended || canceled {
+			if s.wsDragActive && s.wsDragMoved && !canceled {
+				commitMainW(s.wsDragRawMainW)
+			}
+			s.wsDragActive = false
+			s.wsDragMoved = false
+		}
+	}
+
+	hov := gutter.Hovered()
+	focused := gutter.FocusVisible()
+	dragging := s.wsDragActive && s.wsDragMoved
+
+	gutter.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if !hov && !dragging && !focused {
+			return
+		}
+		pillW := float32(3)
+		pillH := float32(44)
+		col := p.BorderStrong.Alpha(0.75)
+		if dragging {
+			pillH = 58
+			col = p.AccentFill
+		} else if focused {
+			col = p.AccentFill.Alpha(0.85)
+		}
+		pr := ui.Rect{
+			X: r.X + (r.W-pillW)/2,
+			Y: r.Y + (r.H-pillH)/2,
+			W: pillW,
+			H: min(pillH, max(float32(0), r.H-24)),
+		}
+		if pr.H > 0 {
+			pt.Fill(pr, col, pillW/2)
+		}
+	})
+}
+
 func (s *desktop) atelierFloatingRightIsland(c *ui.Context, p palette, chrome atelierChrome, key string, content func()) {
 	ui.Column(c.Key(key)).Fill().MinWidth(0).MinHeight(0).Radius(14).Clip().
 		Material(translucentGlassMaterial(p, chrome.RightIslandBg, 0.86, 0.84)).
@@ -369,7 +542,13 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 		Material(translucentGlassMaterial(p, chrome.TopbarBg, topLightA, topDarkA)).
 		BorderWidth(0, 0, 1, 0).BorderColor(chrome.TopbarBorder).DragWindow().Children(func() {
 		// ── Left: Brand Mark (Vortex v6 Strategy B) + Vortex + | + Project/Branch Chip + Nav ──
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+		projMaxW := float32(168)
+		branchMaxW := float32(148)
+		if winW < 920 {
+			projMaxW = 112
+			branchMaxW = 92
+		}
+		ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
 			vortexBrandMark(c, p, 17)
 			ui.Text(c, "Vortex").FontSize(14).FontWeight(650).LetterSpacing(-0.2).
 				TextColor(p.Text).SingleLine().Shrink(0)
@@ -385,12 +564,12 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 			projLabel := strings.TrimSpace(proj.Name)
 			if projLabel != "" || branchLabel != "" {
 				ui.Box(c).Width(1).Height(13).Background(p.BorderStrong.Alpha(0.55)).Shrink(0)
-				ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).Shrink(0).
+				ui.Row(c).Height(26).Padding(0, 9, 0, 5).Gap(6).Radius(8.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).
 					Background(p.SidebarControl).Border(1, p.Border).Children(func() {
 					projectBadge(c, proj, p.Dark, 18)
 					if projLabel != "" {
 						ui.Text(c, projLabel).FontSize(12).FontWeight(600).
-							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(168).Shrink(0)
+							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
 					}
 					if branchLabel != "" && branchLabel != projLabel {
 						if projLabel != "" {
@@ -399,7 +578,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 						ui.Row(c).Gap(3.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
 							ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).Shrink(0)
 							ui.Text(c, branchLabel).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
-								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(148)
+								TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(branchMaxW).MinWidth(0)
 						})
 					}
 				})
@@ -493,7 +672,7 @@ func drawAtelierPrimaryCTA(pt *ui.Painter, r ui.Rect, p palette, radius float32,
 
 // atelierMinimalRail renders the collapsed 48px floating minimal icon rail:
 // [+] FAB | divider | [💬] [📁] [✨] | spacer | divider | [🔍] [🌙/☀️] [⚙].
-func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool) {
+func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found, canDockExpanded bool) {
 	changeFiles, _, _ := s.atelierChangeStats(t, found)
 	_, subs := s.threadSubagents(t)
 
@@ -560,9 +739,14 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 			return b
 		}
 
-		// Middle navigation icons: clicking Sessions smoothly expands back to remembered width.
-		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", lucide.MessageSquare(), true, false, false, func() {
-			s.prefs.SidebarHidden = false
+		// Middle navigation icons: clicking Sessions smoothly expands back to remembered width
+		// (or toggles the floating sidebar overlay drawer when window width is below atelierExpandedMinWindow).
+		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", lucide.MessageSquare(), !canDockExpanded && s.narrowSidebarDrawerOpen || canDockExpanded, false, false, func() {
+			if canDockExpanded {
+				s.prefs.SidebarHidden = false
+			} else {
+				s.narrowSidebarDrawerOpen = !s.narrowSidebarDrawerOpen
+			}
 		})
 		railBtn("rail-workspace", s.tr("Workspace"), "mod+\\", lucide.Folder(), s.prefs.ShowWorkspace && found, !found || s.composingNew, changeFiles > 0, func() {
 			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
@@ -600,7 +784,7 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 
 // atelierExpandedSidebar renders the single-column expanded sidebar inside the morphing
 // floating card with 1:1 control parity with the 48px minimal icon rail.
-func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool) {
+func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found, canDockExpanded bool) {
 	projects := s.sortedVisibleProjects()
 	query := strings.ToLower(strings.TrimSpace(s.search))
 	now := c.Now()
@@ -661,7 +845,11 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 				collapseBtn.Children(func() {
 					ui.Icon(c, lucide.PanelLeftClose()).FontSize(14).TextColor(colFg)
 				}).OnClick(func() {
-					s.prefs.SidebarHidden = true
+					if canDockExpanded {
+						s.prefs.SidebarHidden = true
+					} else {
+						s.narrowSidebarDrawerOpen = false
+					}
 				})
 				overlay.Tooltip(c, collapseBtn, s.tr("Hide sidebar"), overlay.TooltipProps{Hotkey: "mod+b"})
 			})
@@ -865,7 +1053,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 
 // atelierMainIsland renders Zone 3: the Elevated Floating Stage Island containing the
 // slim session sub-header, conversation stream, collapsible terminal drawer, and composer.
-func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, winH float32, reduceMotion, resetPanels bool) {
+func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, winH, subBottomProg float32, reduceMotion, resetPanels bool) {
 	island := ui.Column(c.Key("atelier-main-island")).Fill().MinWidth(0).MinHeight(0).
 		Radius(14).Clip().Border(1, chrome.IslandBorder).Shadow(0, 4, 18, 0, chrome.IslandShadow)
 	island.Draw(func(pt *ui.Painter, r ui.Rect) {
@@ -902,15 +1090,29 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 			chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
 			chkOpen := s.prefs.ShowChecks && found
 			chkProg := panelRevealProgress(chkWrap, "atelier-checks-open", chkOpen, reduceMotion, resetPanels)
+			islandH := max(winH-66, 360)
+			minTopPct, maxTopPct := atelierTerminalSplitBounds(islandH)
+			if !chkOpen || chkProg < 0.995 {
+				s.termSplitActive = false
+			}
 			chkWrap.Children(func() {
 				if chkOpen && chkProg >= 0.995 {
-					ui.SplitVerticalPercent(c.Key("atelier-terminal-split"), &s.prefs.TerminalSplit,
+					if s.termSplitActive && s.termSplitLive != s.termSplitLastClamped {
+						s.prefs.TerminalSplit = clampF32(s.termSplitLive, minTopPct, maxTopPct)
+					}
+					effTop := clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
+					s.termSplitLive = effTop
+					s.termSplitLastClamped = effTop
+					s.termSplitActive = true
+
+					ui.SplitVerticalPercent(c.Key("atelier-terminal-split"), &s.termSplitLive,
 						func() { s.conversation(c, p, t, found) },
 						func() { s.bottom(c, p, t, false) },
-					).Grow(1).MinHeight(0).Fill()
+					).SplitReset(clampF32(70, minTopPct, maxTopPct)).Grow(1).MinHeight(0).Fill()
 				} else if chkProg > 0.005 && found {
-					availH := max(winH-110, 320)
-					chkTargetH := clampF32(availH*(1-s.prefs.TerminalSplit/100), 170, max(210, availH*0.58))
+					effTop := clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
+					maxChkH := max(minTerminalPaneHeight, islandH-minConversationPaneHeight)
+					chkTargetH := clampF32(islandH*(1-effTop/100), minTerminalPaneHeight, maxChkH)
 					ui.Column(c.Key("atelier-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
 						s.conversation(c, p, t, found)
 					})
@@ -925,6 +1127,20 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 					s.conversation(c, p, t, found)
 				}
 			})
+
+			// Bottom Subagent Drawer fallback when horizontal stage cannot dock the Subagent panel
+			// side by side without squeezing Conversation below minConversationPaneWidth.
+			if subBottomProg > 0.005 && found {
+				drawerH := clampF32(islandH*0.42, 200, max(200, min(float32(380), islandH-minConversationPaneHeight)))
+				ui.Box(c.Key("atelier-sub-bottom-slot")).FillWidth().Height(drawerH * subBottomProg).Clip().Shrink(0).
+					BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+					ui.Box(c).FillWidth().Height(drawerH).
+						Opacity(clampF32(subBottomProg*1.15, 0, 1)).
+						Translate(0, (1-subBottomProg)*20).Children(func() {
+						s.subagentPanel(c, p, t, s.sessions[t.ID], true)
+					})
+				})
+			}
 		})
 
 		// ── Slim Floating Frosted Session Sub-Header (40px, conversation scrolls softly underneath) ──

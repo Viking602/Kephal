@@ -414,6 +414,53 @@ func isTailTimelineEntry(e domain.Entry, history []domain.Entry) bool {
 	return true
 }
 
+// liveReasoningAppearProgress returns (raw, eased, seenLive) over 280ms for a newly arriving
+// reasoning block during an active turn (covering both streaming blocks and burst-completed
+// thinking summaries via v.liveArrived). Pre-loaded history returns (1, 1, false) at 0 FPS.
+func (s *desktop) liveReasoningAppearProgress(c *ui.Context, v *sessionView, entries []domain.Entry, live, reduceMotion bool) (float32, float32, bool) {
+	if len(entries) == 0 {
+		return 1, 1, false
+	}
+	leadID := entries[0].ID
+	if leadID == "" {
+		return 1, 1, false
+	}
+	arrived := live
+	if !arrived && v != nil {
+		for _, item := range entries {
+			if v.liveArrived[item.ID] {
+				arrived = true
+				break
+			}
+		}
+	}
+	key := leadID + "/think"
+	if s.msgAppear == nil || len(s.msgAppear) > 4096 {
+		s.msgAppear = make(map[string]time.Time, 64)
+	}
+	at, ok := s.msgAppear[key]
+	if !ok {
+		if arrived && !s.bgResumeSnap && !s.windowHidden {
+			at = c.Now()
+		}
+		s.msgAppear[key] = at
+	}
+	if at.IsZero() {
+		return 1, 1, false
+	}
+	if reduceMotion || s.bgResumeSnap || s.windowHidden {
+		return 1, 1, true
+	}
+	const dur = 280 * time.Millisecond
+	el := c.Now().Sub(at)
+	if el >= dur {
+		return 1, 1, true
+	}
+	raw := clamp01(float32(el) / float32(dur))
+	c.AnimationFrame()
+	return raw, ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(raw), true
+}
+
 // reasoningBlock renders one or more consecutive reasoning entries inside ONE persistent
 // header and continuous vertical editorial rail (both while streaming and after settling).
 // Keeping a single stable widget tree across 1 -> 2 -> N segments eliminates the abrupt
@@ -466,13 +513,10 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 	hasBody := len(nonEmpty) > 0
 	icTr := traceIconCrossfadeTransition(p, reduceMotion)
 
-	appearK, seenLive := s.messageAppear(c, lead.ID+"/think", live, reduceMotion)
+	appearRaw, appearK, seenLive := s.liveReasoningAppearProgress(c, v, entries, live, reduceMotion)
 	root := ui.Column(c.Key(key + "/root")).FillWidth()
 	openPtr := syncLiveReasoningDisclosure(root, v.expanded, key, live)
 	open := *openPtr
-	if appearK < 1 {
-		root.Opacity(appearK)
-	}
 	foldDur := 200 * time.Millisecond
 	foldEase := ui.EaseInOut
 	if open {
@@ -483,12 +527,24 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 	if v != nil && prog > 0.001 && prog < 0.999 {
 		v.list.HoldPlace()
 	}
+	bodyAppearK := float32(1)
+	if appearK < 0.999 {
+		bodyRaw := clamp01((appearRaw - 0.10) / 0.90)
+		bodyAppearK = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(bodyRaw)
+	}
+	effProg := prog * bodyAppearK
+
 	root.Children(func() {
-		hdrRow := ui.Row(c.Key(key + "/hdr-row")).FillWidth().AlignItems(ui.Center).Gap(6)
-		if seenLive && !reduceMotion {
-			hdrRow.Transition(traceCollapseTransition(p, false))
+		hdrClip := ui.Box(c.Key(key + "/hdr-clip")).FillWidth()
+		if appearK < 0.999 {
+			hdrClip.ClipY().Height(24 * appearK).Opacity(ui.EaseOut(clamp01(appearRaw * 1.5)))
 		}
-		hdrRow.Children(func() {
+		hdrClip.Children(func() {
+			hdrRow := ui.Row(c.Key(key + "/hdr-row")).FillWidth().AlignItems(ui.Center).Gap(6).Shrink(0)
+			if appearK < 0.999 {
+				hdrRow.Translate(0, -24*(1-appearK))
+			}
+			hdrRow.Children(func() {
 			tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).Grow(1).MinWidth(0).
 				Height(24).Padding(0, 6, 0, 2).Gap(6).Radius(6).
 				AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
@@ -586,23 +642,24 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 			if live && isRunActive && lead.RunID != "" {
 				s.v1InterruptButton(c, p, lead.RunID, zh)
 			}
+			})
 		})
 
 		if hasBody && (open || prog > 0.001) {
 			clip := ui.Column(c.Key(key + "/body-clip")).FillWidth().Shrink(0)
 			var inner ui.Element
 			clip.Children(func() {
-				inner = ui.Column(c.Key(key+"/body-inner")).FillWidth().Shrink(0).Padding(0, 0, 2, 11.25)
-				if prog < 0.999 {
+				inner = ui.Column(c.Key(key+"/body-inner")).FillWidth().Shrink(0).Padding(0, 0, 0, 11.25)
+				if effProg < 0.999 {
 					opScale := float32(1.45)
 					if !open {
 						opScale = 1.35
 					}
-					inner.Opacity(clamp01(prog*opScale)).Translate(0, -(1-prog)*6)
+					inner.Opacity(clamp01(effProg*opScale)).Translate(0, -(1-effProg)*7)
 				}
 				inner.Children(func() {
 					bodyCol := ui.Column(c.Key(key+"/body")).FillWidth().Gap(6).
-						Padding(2, 4, 4, 16).
+						Padding(2, 4, 6, 16).
 						BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, live))
 					if !reduceMotion {
 						bodyCol.Transition(ui.ElementTransition{
@@ -654,8 +711,8 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 			if bh := inner.Bounds().H; bh > 0 {
 				**measuredH = bh
 			}
-			if prog < 0.999 {
-				clip.ClipY().Height(prog * **measuredH)
+			if effProg < 0.999 {
+				clip.ClipY().Height(effProg * **measuredH)
 			}
 		} else if v != nil {
 			for _, item := range entries {

@@ -124,41 +124,37 @@ func v1SpinningLoaderIcon(c *ui.Context, key string, size float32, color ui.Colo
 	})
 }
 
-// v1StepGlyph renders the 20×20 icon slot for any V1 StepLine state (SPEC §5.2, §5.10).
-// Both active and settled steps share a persistent 20×20 slot with smooth in-place crossfade.
+// v1StepGlyph renders the 18×18 icon slot for any step state.
+// Settled rows render a plain static Lucide icon (zero transition/animation overhead per row);
+// only actively running rows breathe gently in phase with the shared live clock.
 func v1StepGlyph(c *ui.Context, p palette, key string, pt parsedTool, reduceMotion bool) {
-	icTr := traceIconCrossfadeTransition(p, reduceMotion)
-	ui.Box(c.Key(key+"/slot")).Size(20, 20).Center().Shrink(0).Children(func() {
-		switch {
-		case pt.IsRunning:
-			ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-				v1LiveStepIcon(c, key+"/live-ic", pt.Icon, 13.5, p.RunAccent, reduceMotion)
-			})
-		case pt.IsRealError:
-			ui.Box(c.Key(key+"/fail-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
-				ui.Icon(c, lucide.X()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.FailAccent).Shrink(0)
-			})
-		case pt.IsInterrupted:
-			ui.Box(c.Key(key+"/cancel-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
-				ui.Icon(c, lucide.Ban()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.TextSubtle).Shrink(0)
-			})
-		default:
-			col := p.IconMuted
-			if pt.IsBenign {
-				col = p.TextSubtle.Alpha(0.75)
-			}
-			ic := pt.Icon
-			if ic == nil {
-				ic = lucide.Terminal()
-			}
-			ui.Box(c.Key(key+"/ok-ic")).Size(20, 20).Center().Transition(icTr).Children(func() {
-				ui.Icon(c, ic).Size(13.5, 13.5).FontSize(13.5).TextColor(col).Shrink(0)
-			})
+	if pt.IsRunning {
+		v1LiveStepIcon(c, key+"/live-ic", pt.Icon, 13.5, p.RunAccent, reduceMotion)
+		return
+	}
+	ic := pt.Icon
+	col := p.IconMuted
+	switch {
+	case pt.IsRealError:
+		if ic == nil {
+			ic = lucide.SquareTerminal()
 		}
+		col = p.TextMuted
+	case pt.IsInterrupted:
+		ic = lucide.Ban()
+		col = p.TextSubtle
+	case pt.IsBenign:
+		col = p.TextSubtle.Alpha(0.75)
+	}
+	if ic == nil {
+		ic = lucide.SquareTerminal()
+	}
+	ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
+		ui.Icon(c, ic).Size(13.5, 13.5).FontSize(13.5).TextColor(col).Shrink(0)
 	})
 }
 
-// v1VerbText renders the V1 step verb (13px weight 600; Shiny while running; smooth morph on settle).
+// v1VerbText renders an unbolded calm step verb (regular weight matching Codex).
 func v1VerbText(c *ui.Context, p palette, key string, pt parsedTool, reduceMotion bool) {
 	verb := pt.VerbDone
 	if pt.IsRunning {
@@ -167,41 +163,265 @@ func v1VerbText(c *ui.Context, p palette, key string, pt parsedTool, reduceMotio
 	if verb == "" {
 		verb = pt.Label
 	}
-	fg := p.Text
-	if !pt.IsRunning && (pt.IsInterrupted || pt.IsBenign) {
-		fg = p.TextMuted
+	fg := p.TextMuted
+	if pt.IsRealError {
+		fg = p.Text
+	} else if !pt.IsRunning && (pt.IsInterrupted || pt.IsBenign) {
+		fg = p.TextSubtle
 	}
-	// One element for running and settled: the shimmer fades out in place and the verb
-	// morphs ("正在测试" → "运行测试") instead of a shiny label being swapped for a plain one.
-	el := liveText(c, key+"/verb", verb, pt.IsRunning, reduceMotion).
-		FontSize(13).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
-	if !reduceMotion {
-		el.ContentTransition(traceTextMorph(false, false))
+	if pt.IsRunning {
+		liveText(c, key+"/verb", verb, true, reduceMotion).
+			FontSize(12.5).FontWeight(450).TextColor(fg).SingleLine().Shrink(0)
+		return
 	}
+	ui.Text(c, verb).FontSize(12.5).FontWeight(420).TextColor(fg).SingleLine().Shrink(0)
 }
 
-// v1ObjectSpan renders the V1 step object (mono 12px --muted; highlight pill for search/web;
-// python script chip; repeat ×n badge).
+// collapseCommandInline collapses multiline shell commands into a clean single-line summary.
+func collapseCommandInline(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// renderCodexStepSummary renders Codex-style unbolded single-line step summaries:
+// - Commands: direct command line (or `Command failed (...)` in primary text on error)
+// - Read: `已读取 <underlined file>`
+// - List: `已列出 <dir> 中的文件`
+// - Search: `已对“<pattern>”进行搜索`
+// - Edit: `已编辑 <underlined file> +N -M` when collapsed, or `已编辑的文件` + chevron when expanded
+func (s *desktop) renderCodexStepSummary(
+	c *ui.Context,
+	p palette,
+	key string,
+	pt parsedTool,
+	repeatCount int,
+	expanded bool,
+	openProg float32,
+	reduceMotion bool,
+) {
+	zh := s.isZH()
+	underlineCol := p.TextSubtle.Alpha(0.55)
+	if p.Dark {
+		underlineCol = p.TextSubtle.Alpha(0.45)
+	}
+
+	renderText := func(txt string, fg ui.Color, weight int) {
+		if pt.IsRunning {
+			liveText(c, key+"/txt", txt, true, reduceMotion).
+				FontSize(12.5).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+			return
+		}
+		ui.Text(c, txt).FontSize(12.5).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+	}
+
+	switch pt.Category {
+	case toolCatEdit:
+		if expanded && !pt.IsRunning {
+			lbl := "Edited file"
+			if zh {
+				lbl = "已编辑的文件"
+			}
+			if len(pt.EditFiles) > 1 {
+				if zh {
+					lbl = fmt.Sprintf("已编辑 %d 个文件", len(pt.EditFiles))
+				} else {
+					lbl = fmt.Sprintf("Edited %d files", len(pt.EditFiles))
+				}
+			}
+			ui.Text(c, lbl).FontSize(12.5).FontWeight(430).TextColor(p.TextMuted).SingleLine().Shrink(0)
+			if len(pt.EditFiles) > 1 && (pt.Added > 0 || pt.Removed > 0) {
+				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if pt.Added > 0 {
+						ui.Text(c, fmt.Sprintf("+%d", pt.Added)).Font(p.CodeFont).FontFeatures("tnum").
+							FontSize(12).FontWeight(450).TextColor(p.DiffAdd).SingleLine()
+					}
+					if pt.Removed > 0 {
+						ui.Text(c, fmt.Sprintf("-%d", pt.Removed)).Font(p.CodeFont).FontFeatures("tnum").
+							FontSize(12).FontWeight(450).TextColor(p.DiffDel).SingleLine()
+					}
+				})
+			}
+			ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * openProg)
+			return
+		}
+		prefix := "Edited "
+		if zh {
+			prefix = "已编辑 "
+			if pt.IsRunning {
+				prefix = "正在编辑 "
+			}
+		} else if pt.IsRunning {
+			prefix = "Editing "
+		}
+		name := strings.TrimSpace(pt.Object)
+		if name == "" {
+			if zh {
+				name = "文件"
+			} else {
+				name = "file"
+			}
+		}
+		if pt.IsRunning {
+			renderText(prefix+name, p.TextMuted, 440)
+		} else {
+			ui.RichText(c,
+				ui.Span{Text: prefix, Color: p.TextMuted, Size: 12.5, Weight: 420},
+				ui.Span{Text: name, Color: p.TextMuted, Size: 12.5, Weight: 420, Underline: true, DecorationColor: underlineCol, UnderlineOffset: 2},
+			).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+		}
+		if pt.Added > 0 || pt.Removed > 0 {
+			if pt.IsRunning {
+				animatedDiffStats(c, p, key+"/diff", pt.Added, pt.Removed, true)
+			} else {
+				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if pt.Added > 0 {
+						ui.Text(c, fmt.Sprintf("+%d", pt.Added)).Font(p.CodeFont).FontFeatures("tnum").
+							FontSize(12).FontWeight(450).TextColor(p.DiffAdd).SingleLine()
+					}
+					if pt.Removed > 0 {
+						ui.Text(c, fmt.Sprintf("-%d", pt.Removed)).Font(p.CodeFont).FontFeatures("tnum").
+							FontSize(12).FontWeight(450).TextColor(p.DiffDel).SingleLine()
+					}
+				})
+			}
+		}
+		if repeatCount > 1 {
+			ui.Text(c, fmt.Sprintf("×%d", repeatCount)).Font(p.CodeFont).FontFeatures("tnum").
+				FontSize(11).FontWeight(440).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		}
+		return
+
+	case toolCatRead:
+		name := strings.TrimSpace(pt.Object)
+		if name == "" {
+			if zh {
+				name = "文件"
+			} else {
+				name = "file"
+			}
+		}
+		prefix := "Read "
+		if zh {
+			prefix = "已读取 "
+			if pt.IsRunning {
+				prefix = "正在读取 "
+			}
+		} else if pt.IsRunning {
+			prefix = "Reading "
+		}
+		if pt.IsRunning {
+			renderText(prefix+name, p.TextMuted, 440)
+		} else {
+			spans := []ui.Span{
+				{Text: prefix, Color: p.TextMuted, Size: 12.5, Weight: 420},
+				{Text: name, Color: p.TextMuted, Size: 12.5, Weight: 420, Underline: true, DecorationColor: underlineCol, UnderlineOffset: 2},
+			}
+			if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
+				spans = append(spans, ui.Span{Text: " " + sub, Color: p.TextSubtle, Size: 11.5, Weight: 400})
+			}
+			ui.RichText(c, spans...).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+		}
+		return
+
+	case toolCatList:
+		target := strings.TrimSpace(pt.Object)
+		if target == "" {
+			target = "."
+		}
+		var txt string
+		if zh {
+			if pt.IsRunning {
+				txt = fmt.Sprintf("正在列出 %s 中的文件", target)
+			} else {
+				txt = fmt.Sprintf("已列出 %s 中的文件", target)
+			}
+		} else if pt.IsRunning {
+			txt = fmt.Sprintf("Listing files in %s", target)
+		} else {
+			txt = fmt.Sprintf("Listed files in %s", target)
+		}
+		renderText(txt, p.TextMuted, 420)
+		return
+
+	case toolCatSearch:
+		pat := strings.TrimSpace(pt.Object)
+		var txt string
+		if zh {
+			if pat != "" {
+				if pt.IsRunning {
+					txt = fmt.Sprintf("正在对“%s”进行搜索", pat)
+				} else {
+					txt = fmt.Sprintf("已对“%s”进行搜索", pat)
+				}
+			} else if pt.IsRunning {
+				txt = "正在搜索代码"
+			} else {
+				txt = "已搜索代码"
+			}
+		} else if pat != "" {
+			if pt.IsRunning {
+				txt = fmt.Sprintf("Searching for %q", pat)
+			} else {
+				txt = fmt.Sprintf("Searched for %q", pat)
+			}
+		} else if pt.IsRunning {
+			txt = "Searching codebase"
+		} else {
+			txt = "Searched codebase"
+		}
+		if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
+			txt += " · " + sub
+		}
+		renderText(txt, p.TextMuted, 420)
+		return
+
+	case toolCatCommand, toolCatGit, toolCatTest, toolCatBuild, toolCatScript:
+		cmdLine := collapseCommandInline(pt.RawCommand)
+		if cmdLine == "" {
+			cmdLine = strings.TrimSpace(pt.Label)
+		}
+		if pt.IsRealError {
+			txt := fmt.Sprintf("Command failed (%s)", cmdLine)
+			renderText(txt, p.Text, 420)
+			return
+		}
+		fg := p.TextMuted
+		if pt.IsInterrupted {
+			fg = p.TextSubtle
+		}
+		renderText(cmdLine, fg, 420)
+		if pt.Category == toolCatScript && (pt.Added > 0 || pt.Removed > 0) {
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if pt.Added > 0 {
+					ui.Text(c, fmt.Sprintf("+%d", pt.Added)).Font(p.CodeFont).FontFeatures("tnum").
+						FontSize(12).FontWeight(450).TextColor(p.DiffAdd).SingleLine()
+				}
+				if pt.Removed > 0 {
+					ui.Text(c, fmt.Sprintf("-%d", pt.Removed)).Font(p.CodeFont).FontFeatures("tnum").
+						FontSize(12).FontWeight(450).TextColor(p.DiffDel).SingleLine()
+				}
+			})
+		}
+		return
+	}
+
+	// Default (MCP, vortex_computer, web, image, subagent, generic tool): calm unbolded verb + object
+	v1VerbText(c, p, key, pt, reduceMotion)
+	v1ObjectSpan(c, p, key, pt, repeatCount, reduceMotion)
+}
+
+// v1ObjectSpan renders the unbolded step object for non-command/non-file tools (MCP, web, image, subagent).
 func v1ObjectSpan(c *ui.Context, p palette, key string, pt parsedTool, repeatCount int, reduceMotion bool) {
 	obj := strings.TrimSpace(pt.Object)
 	if obj != "" {
-		if pt.Category == toolCatSearch || pt.Category == toolCatWeb {
-			ui.Box(c).Padding(0.5, 5).Radius(4).Background(p.HighlightBg).Shrink(1).MinWidth(0).Children(func() {
-				ui.Text(c, obj).Font(p.CodeFont).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-			})
-		} else {
-			fg := p.TextMuted
-			if pt.Category == toolCatScript || pt.Category == toolCatSubagent {
-				fg = p.Text
-			}
-			if pt.IsInterrupted {
-				fg = p.TextSubtle
-			}
-			txt := ui.Text(c, obj).FontSize(12).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
-			if pt.Category != toolCatScript && pt.Category != toolCatSubagent {
-				txt.Font(p.CodeFont)
-			}
+		fg := p.TextMuted
+		if pt.IsInterrupted {
+			fg = p.TextSubtle
 		}
+		ui.Text(c, obj).FontSize(12.5).FontWeight(420).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
 	}
 	if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
 		ui.Text(c, sub).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
@@ -210,11 +430,8 @@ func v1ObjectSpan(c *ui.Context, p palette, key string, pt parsedTool, repeatCou
 		ui.Text(c, pt.Chip).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 	}
 	if repeatCount > 1 {
-		rep := ui.Text(c.Key(key+"/rep"), fmt.Sprintf("×%d", repeatCount)).Font(p.CodeFont).FontFeatures("tnum").
-			FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-		if !reduceMotion {
-			rep.ContentTransition(traceTextMorph(false, true)).Transition(traceStopBtnTransition(p, false))
-		}
+		ui.Text(c, fmt.Sprintf("×%d", repeatCount)).Font(p.CodeFont).FontFeatures("tnum").
+			FontSize(11).FontWeight(440).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 	}
 }
 
@@ -224,9 +441,7 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 	zh := s.isZH()
 	switch {
 	case pt.IsRunning:
-		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && (pt.Added > 0 || pt.Removed > 0) {
-			animatedDiffStats(c, p, key+"/diff", pt.Added, pt.Removed, true)
-		} else if pt.Category == toolCatTest && pt.TestInfo.Pass > 0 {
+		if pt.Category == toolCatTest && pt.TestInfo.Pass > 0 {
 			lbl := fmt.Sprintf("%d 通过", pt.TestInfo.Pass)
 			if !zh {
 				lbl = fmt.Sprintf("%d passed", pt.TestInfo.Pass)
@@ -265,12 +480,13 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 		return
 	}
 
-	if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && (pt.Added > 0 || pt.Removed > 0) {
-		animatedDiffStats(c, p, key+"/diff", pt.Added, pt.Removed, pt.IsRunning)
+	if pt.Category == toolCatEdit || pt.Category == toolCatScript {
+		// Edit diff counts are rendered inline right beside the filename (Codex style),
+		// avoiding redundant right-side animated counters.
 	} else if pt.IsVerify && pt.ResultText != "" {
 		ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
 			ui.Icon(c, lucide.Check()).Size(12, 12).FontSize(12).TextColor(p.OkText).Shrink(0)
-			ui.Text(c, pt.ResultText).FontSize(11.5).FontWeight(560).FontFeatures("tnum").TextColor(p.OkText).SingleLine()
+			ui.Text(c, pt.ResultText).FontSize(11.5).FontWeight(450).FontFeatures("tnum").TextColor(p.OkText).SingleLine()
 		})
 	} else if pt.ResultText != "" {
 		ui.Text(c, pt.ResultText).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
@@ -703,7 +919,7 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 					}
 				}
 				vEl := liveText(c, key+"/verb", verb, live, reduceMotion).
-					FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+					FontSize(12.5).FontWeight(450).TextColor(p.TextMuted).SingleLine().Shrink(0)
 				if !reduceMotion {
 					vEl.ContentTransition(traceTextMorph(false, false))
 				}
@@ -825,7 +1041,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 	}
 	var imagePath string
 	var imageSrc ui.ImageSource
-	if pt.Category == toolCatRead || pt.Category == toolCatImage {
+	if pt.Category == toolCatRead || pt.Category == toolCatImage || pt.Category == toolCatMCP {
 		filePath := pt.FileKey
 		if strings.Contains(filePath, "://") {
 			parsed, _ := parseFileLinkDest(filePath)
@@ -843,54 +1059,49 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 		totalLines = countTextLines(e.Text)
 	}
 
-	rowH := float32(26)
+	rowH := float32(25)
 	if inGroup {
 		rowH = 24
 	}
 
-	acc := ui.AccordionBase(c.Key("v1-step-" + e.ID))
-	openPtr := syncDisclosureState(acc.Root, v.expanded, e.ID)
-	expanded := *openPtr
-
-	isRunActive := false
-	if !inGroup {
-		if run, ok := s.run(e.RunID); ok && (run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling) {
-			isRunActive = true
-		}
+	expanded := v.expanded[e.ID]
+	outer := ui.Column(c.Key("v1-step-" + e.ID)).FillWidth()
+	animDur := 190 * time.Millisecond
+	if reduceMotion {
+		animDur = 0
+	}
+	prog := outer.Animate("step-open", boolToF32(expanded), animDur)
+	if v != nil && prog > 0.001 && prog < 0.999 {
+		v.list.HoldPlace()
 	}
 
-	outer := acc.Root.FillWidth().Transition(traceRowEnterTransition(p, reduceMotion, isRunActive))
-
 	outer.Children(func() {
-		sec := acc.Item(openPtr)
-		prog := sec.Progress()
-
-		tr := sec.Trigger.FillWidth().MinHeight(rowH).Padding(0, 6, 0, 4).Radius(7).
-			Gap(8).AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
+		tr := ui.ButtonBase(c.Key("v1-step-btn-"+e.ID)).Expanded(expanded).
+			FillWidth().MinHeight(rowH).Padding(0, 6, 0, 2).Radius(6).
+			Gap(7).AlignItems(ui.Center).Justify(ui.Start)
 		if hasDetails {
-			tr.Cursor(ui.CursorPointer)
-			if tr.Hovered() || expanded {
-				tr.Background(p.SurfaceHover.Alpha(0.72))
+			tr.Cursor(ui.CursorPointer).OnClick(func() {
+				v.expanded[e.ID] = !v.expanded[e.ID]
+				v.list.HoldPlace()
+			})
+			if tr.Hovered() {
+				tr.Background(p.SurfaceHover.Alpha(0.55))
 			}
 		} else {
 			tr.Disabled(true)
-		}
-		if pt.IsRunning && !tr.Hovered() && p.Nebula {
-			tr.Background(p.RunAccent.Alpha(0.055))
 		}
 
 		tr.Children(func() {
 			v1StepGlyph(c, p, "g-"+e.ID, pt, reduceMotion)
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				v1VerbText(c, p, "vb-"+e.ID, pt, reduceMotion)
-				v1ObjectSpan(c, p, "ob-"+e.ID, pt, repeatCount, reduceMotion)
+				s.renderCodexStepSummary(c, p, "sm-"+e.ID, pt, repeatCount, expanded, prog, reduceMotion)
 				if parallelTotal > 1 && parallelIndex == 0 && pt.IsRunning {
 					parLbl := fmt.Sprintf("并行 %d", parallelTotal)
 					if !zh {
 						parLbl = fmt.Sprintf("parallel %d", parallelTotal)
 					}
-					ui.Text(c, "· "+parLbl).FontSize(11).FontWeight(560).TextColor(p.RunAccent).SingleLine().Shrink(0)
+					ui.Text(c, "· "+parLbl).FontSize(11).FontWeight(460).TextColor(p.RunAccent).SingleLine().Shrink(0)
 				}
 			})
 
@@ -898,17 +1109,17 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 				if imagePath != "" && imageSrc == nil {
 					prevChip := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).Label(s.tr("Preview image")).
 						Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn).Transition(p.Transition)
+						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn)
 					if prevChip.Hovered() {
 						prevChip.Background(p.SurfaceHover).BorderColor(p.Border)
 					}
 					prevChip.Children(func() {
 						ui.Icon(c, lucide.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
-						ui.Text(c, s.tr("Preview image")).FontSize(10.5).FontWeight(520).TextColor(p.TextMuted).SingleLine()
+						ui.Text(c, s.tr("Preview image")).FontSize(10.5).FontWeight(460).TextColor(p.TextMuted).SingleLine()
 					}).OnClick(func() { s.openImageFile(imagePath, "") })
 				}
 				s.v1StepRightMeta(c, p, "rm-"+e.ID, pt, dur, narrow)
-				if hasDetails && (tr.Hovered() || expanded) {
+				if hasDetails && !(pt.Category == toolCatEdit && expanded) && (tr.Hovered() || expanded) {
 					ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			})
@@ -918,7 +1129,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 			tr.Tooltip(truncateInline(pt.RawCommand, 160))
 		}
 
-		// Image thumbnail (SPEC §5.3: 168×104 preview for viewed images).
+		// Image thumbnail (168×104 preview for viewed images & CUA screenshots).
 		if imageSrc != nil {
 			w, h := ui.ImageSize(imageSrc)
 			const maxW, maxH = 168, 104
@@ -927,10 +1138,10 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 			}
 			scale := min(1, maxW/w, maxH/h)
 			preview := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).
-				Label(s.tr("Preview image")).AlignSelf(ui.Start).Margin(3, 0, 5, 28).
+				Label(s.tr("Preview image")).AlignSelf(ui.Start).Margin(3, 0, 5, 25).
 				Size(max(24, w*scale), max(24, h*scale)).MaxWidthPercent(92).
 				Radius(7).Background(p.Surface).Border(1, p.BorderSubtle).Clip().
-				Cursor(ui.CursorZoomIn).Transition(p.Transition)
+				Cursor(ui.CursorZoomIn)
 			if preview.Hovered() || preview.FocusVisible() {
 				preview.BorderColor(p.Border)
 			}
@@ -939,13 +1150,25 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 			}).OnClick(func() { s.openImageFile(imagePath, "") })
 		}
 
-		// Expanded inspector panel (SPEC §5.6)
-		if hasDetails {
-			panel := sec.Panel(func() {
-				s.v1ExpandedInspector(c, p, acc.Root, tools, e, pt, totalLines)
+		// Smooth height-clipped expanded detail panel (0 overhead when collapsed!)
+		if hasDetails && (expanded || prog > 0.001) {
+			clip := ui.Column(c.Key("v1-step-clip-" + e.ID)).FillWidth().Shrink(0)
+			var inner ui.Element
+			clip.Children(func() {
+				inner = ui.Column(c.Key("v1-step-inner-" + e.ID)).FillWidth().Shrink(0)
+				if prog < 0.999 {
+					inner.Opacity(clamp01(prog * 1.45)).Translate(0, -(1-prog)*5)
+				}
+				inner.Children(func() {
+					s.v1ExpandedInspector(c, p, outer, tools, e, pt, totalLines)
+				})
 			})
-			if panel != (ui.Element{}) {
-				panel.Opacity(prog)
+			measuredH := ui.Local(outer, "step-h:"+e.ID, func() *float32 { h := float32(0); return &h })
+			if bh := inner.Bounds().H; bh > 0 {
+				**measuredH = bh
+			}
+			if prog < 0.999 {
+				clip.ClipY().Height(prog * **measuredH)
 			}
 		}
 	})
@@ -972,6 +1195,17 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 	hasOut := strings.TrimSpace(rawOutText) != ""
 	formattedEditDiff := false
 
+	// For Edit tool steps, render the cached Codex-style rounded line-numbered diff card directly
+	// BEFORE doing any uncached mojibake/LCS diff formatting (O(1) cache hit on every frame!).
+	if pt.Category == toolCatEdit && !st.filterErrOnly {
+		if diffFiles := getCachedInlineDiff(tools, pt.FileKey); len(diffFiles) > 0 {
+			ui.Column(c.Key("edit-diff-wrap-"+e.ID)).FillWidth().Padding(4, 0, 6, 0).Children(func() {
+				s.renderCodexInlineDiffCards(c, p, "edit-diff-"+e.ID, diffFiles)
+			})
+			return
+		}
+	}
+
 	outText := rawOutText
 	if hasOut {
 		cache := ui.Local(owner, "mojibake:"+e.ID, func() repairedTextCache { return repairedTextCache{} })
@@ -993,8 +1227,8 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 		}
 	}
 
-	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 4, 17).Gap(6).
-		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 10).Padding(2, 0, 4, 14).Gap(6).
+		BorderWidth(0, 0, 0, 1).BorderColor(p.BorderSubtle).Children(func() {
 		// Multi-file edit flat inline links (no card or bordered chips)
 		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
 			ui.Row(c.Key("tool-edit-files-" + e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {

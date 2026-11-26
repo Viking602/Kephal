@@ -19,16 +19,18 @@ import (
 // MaterializeOptions provides the context needed to compile an isolated runtime
 // profile for a single agent CLI invocation.
 type MaterializeOptions struct {
-	DataDir      string
-	HomeDir      string
-	Worktree     string
-	ProjectPath  string // Canonical repository root for project-level overrides (even when running in a git worktree).
-	Runtime      string
-	Settings     domain.ExtensionSettings
-	ReadOnlyPlan bool   // True for Claude approval-required plan mode (no MCP tools).
-	VortexExe    string // Absolute path to vortex binary for `vortex hook-shim` unified hooks.
-	CodexExe     string // Optional custom codex executable for auto-signing Codex hook trusted_hash.
-	SkipTrustRPC bool   // Set in offline unit tests to skip spawning codex app-server for trusted_hash lookup.
+	DataDir            string
+	HomeDir            string
+	Worktree           string
+	ProjectPath        string // Canonical repository root for project-level overrides (even when running in a git worktree).
+	Runtime            string
+	Settings           domain.ExtensionSettings
+	ReadOnlyPlan       bool   // True for Claude approval-required plan mode (no MCP tools).
+	ComputerUseEnabled bool   // Inject host-managed vortex_computer MCP and suppress duplicate raw cua-driver skill/MCP.
+	EnableDesktopGuard bool   // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
+	VortexExe          string // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
+	CodexExe           string // Optional custom codex executable for auto-signing Codex hook trusted_hash.
+	SkipTrustRPC       bool   // Set in offline unit tests to skip spawning codex app-server for trusted_hash lookup.
 }
 
 // RuntimeMaterializer builds an isolated runtime profile for one agent CLI (DIP/OCP).
@@ -240,6 +242,11 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	seenSkillName := make(map[string]struct{})
 	for _, sk := range visibleSkills {
 		effEnabled := applyBoolOverride(sk.Enabled, projOv.Skills, sk.Key)
+		// Capability routing: when Vortex Computer Automation is enabled, suppress raw cua-driver CLI skills
+		// so agents route exclusively through vortex_computer instead of invoking raw cua-driver commands.
+		if opts.ComputerUseEnabled && isSuppressedRawCUASkill(sk.Name) {
+			effEnabled = false
+		}
 		if effEnabled && domain.RuntimeFilterAllows(sk.Runtimes, opts.Runtime) {
 			enabledSkills = append(enabledSkills, sk)
 			seenSkillName[strings.ToLower(sk.Name)] = struct{}{}
@@ -254,6 +261,9 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	if !opts.ReadOnlyPlan {
 		for _, m := range visibleMCPs {
 			effEnabled := applyBoolOverride(m.Config.Enabled, projOv.MCPs, m.Key)
+			if opts.ComputerUseEnabled && isSuppressedRawCUAMCP(m.Config.ID) {
+				effEnabled = false
+			}
 			if effEnabled && domain.RuntimeFilterAllows(m.Config.Runtimes, opts.Runtime) {
 				enabledMCPs = append(enabledMCPs, m)
 				seenMCPID[strings.ToLower(m.Config.ID)] = struct{}{}
@@ -281,6 +291,10 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		enabledPlugins = append(enabledPlugins, up)
 
 		for _, sk := range up.Skills {
+			if opts.ComputerUseEnabled && isSuppressedRawCUASkill(sk.Name) {
+				disabledSkills = append(disabledSkills, sk)
+				continue
+			}
 			low := strings.ToLower(sk.Name)
 			if _, dup := seenSkillName[low]; dup {
 				continue
@@ -290,6 +304,9 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		}
 		if !opts.ReadOnlyPlan {
 			for _, m := range up.MCPs {
+				if opts.ComputerUseEnabled && isSuppressedRawCUAMCP(m.Config.ID) {
+					continue
+				}
 				low := strings.ToLower(m.Config.ID)
 				if _, dup := seenMCPID[low]; dup {
 					continue
@@ -308,6 +325,52 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		}
 	}
 
+	// 5. Built-in host-managed Computer Automation MCP (`vortex_computer`)
+	if opts.ComputerUseEnabled && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
+		cuaArgs := []string{"computer-mcp"}
+		if strings.TrimSpace(opts.DataDir) != "" {
+			cuaArgs = append(cuaArgs, "--data-dir", opts.DataDir)
+		}
+		enabledMCPs = append(enabledMCPs, domain.MCPItem{
+			Key: "builtin-mcp:vortex_computer",
+			Config: domain.MCPServerConfig{
+				ID:                "vortex_computer",
+				Name:              "Vortex Computer Automation",
+				Transport:         domain.MCPTransportStdio,
+				Command:           opts.VortexExe,
+				Args:              cuaArgs,
+				StartupTimeoutSec: 30,
+				ToolTimeoutSec:    120,
+				Enabled:           true,
+				Origin:            domain.OriginVortex,
+			},
+		})
+	}
+
+	// 6. Built-in cross-runtime Shell Desktop Input Guard hook (anti-bypass)
+	if opts.EnableDesktopGuard && strings.TrimSpace(opts.VortexExe) != "" {
+		matcher := "Bash"
+		if opts.Runtime == "agy" {
+			matcher = "run_command|Bash|shell"
+		}
+		guardCmd := fmt.Sprintf("%s guard-desktop-input --runtime %s --enabled=%t",
+			shellSingleQuote(opts.VortexExe), opts.Runtime, opts.ComputerUseEnabled)
+		enabledHooks = append(enabledHooks, domain.HookItem{
+			Key: "builtin-hook:vortex-desktop-input-guard",
+			Config: domain.HookConfig{
+				ID:         "vortex-desktop-input-guard",
+				Name:       "Vortex Desktop Input Guard",
+				Event:      domain.HookPreToolUse,
+				Matcher:    matcher,
+				Command:    guardCmd,
+				TimeoutSec: 5,
+				Mode:       domain.HookModeNative,
+				Enabled:    true,
+				Origin:     domain.OriginVortex,
+			},
+		})
+	}
+
 	pluginKeys := make([]string, 0, len(enabledPlugins))
 	for _, up := range enabledPlugins {
 		pluginKeys = append(pluginKeys, up.Item.Key+":"+up.Item.Version)
@@ -317,6 +380,8 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		RT          string             `json:"rt"`
 		Clean       bool               `json:"clean"`
 		RO          bool               `json:"ro"`
+		CUA         bool               `json:"cua"`
+		Guard       bool               `json:"guard"`
 		Worktree    string             `json:"wt"`
 		Project     string             `json:"pr"`
 		EnSkills    []domain.SkillItem `json:"es"`
@@ -329,6 +394,8 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		RT:          opts.Runtime,
 		Clean:       opts.Settings.IsCleanStartupEnabled(),
 		RO:          opts.ReadOnlyPlan,
+		CUA:         opts.ComputerUseEnabled,
+		Guard:       opts.EnableDesktopGuard,
 		Worktree:    platform.CanonicalPath(opts.Worktree),
 		Project:     platform.CanonicalPath(opts.ProjectPath),
 		EnSkills:    enabledSkills,
@@ -353,6 +420,47 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		ClaudeNativePlugDirs: claudeNativeDirs,
 		SystemItems:          sysMap[opts.Runtime],
 	}
+}
+
+func isSuppressedRawCUASkill(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "cua-driver", "cua_driver":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSuppressedRawCUAMCP(id string) bool {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "cua-driver", "cua_driver", "cua":
+		return true
+	default:
+		return false
+	}
+}
+
+func codexDesktopGuardRules(computerUseEnabled bool) string {
+	justification := "Direct cua-driver CLI automation is blocked; use the host-managed vortex_computer MCP tools instead."
+	if !computerUseEnabled {
+		justification = "Direct cua-driver CLI automation is blocked; ask the user to enable Computer Automation in Vortex Settings > Automation."
+	}
+	return fmt.Sprintf(`# Managed by Vortex desktop input guard.
+prefix_rule(
+    pattern = [
+        "cua-driver",
+        [
+            "click", "double-click", "double_click", "right-click", "right_click",
+            "drag", "type", "type-text", "type_text", "set-value", "set_value",
+            "press", "press-key", "press_key", "hotkey", "scroll",
+            "launch", "launch-app", "launch_app", "snapshot", "screenshot",
+            "window", "windows", "desktop", "mcp", "record", "replay", "permissions",
+        ],
+    ],
+    decision = "forbidden",
+    justification = %q,
+)
+`, justification)
 }
 
 func skillPaths(items []domain.SkillItem) []string {
@@ -665,6 +773,16 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 		return nil, summary, err
 	}
 
+	// Write or remove Codex execution policy rules blocking direct cua-driver CLI bypasses.
+	rulesPath := filepath.Join(stagedHome, "rules", "vortex-computer-use.rules")
+	if opts.EnableDesktopGuard {
+		if err := writeFileAtomic(rulesPath, []byte(codexDesktopGuardRules(opts.ComputerUseEnabled)), 0o600); err != nil {
+			return nil, summary, err
+		}
+	} else {
+		_ = os.Remove(rulesPath)
+	}
+
 	return &agent.RuntimeProfile{
 		Hash:          plan.ProfileHash,
 		CleanStartup:  true,
@@ -761,6 +879,9 @@ func buildCodexConfigTOML(disabledSkills []domain.SkillItem, enabledMCPs []domai
 			}
 			if srv.Cwd != "" {
 				b.WriteString("cwd = " + strconv.Quote(srv.Cwd) + "\n")
+			}
+			if srv.ID == "vortex_computer" {
+				b.WriteString(`env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]` + "\n")
 			}
 		}
 		if srv.StartupTimeoutSec > 0 {

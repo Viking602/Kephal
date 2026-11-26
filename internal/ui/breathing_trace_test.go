@@ -178,7 +178,8 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 
 	rows := s.buildTimelineRows(thID, history)
 
-	var shortFolded, intrHasBar, intrFolded, intrHasDupWorkHdr, foundLiveHeader, foundExplore2, foundErrStandalone, foundRepeat2, foundPar2 bool
+	var shortFolded, intrHasBar, intrFolded, intrHasDupWorkHdr, foundLiveHeader, foundErrStandalone, foundPar2 bool
+	var flatLiveSteps, nestedExploreGroups, mergedRepeatSteps int
 	for _, r := range rows {
 		if r.runID == "r-short" && r.kind == timelineRowWorkHeader && len(r.folded) > 0 {
 			shortFolded = true
@@ -195,17 +196,20 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 		if r.runID == "r-live" && r.kind == timelineRowWorkHeader && r.isLive {
 			foundLiveHeader = true
 			for _, f := range r.folded {
-				if f.kind == timelineRowToolGroup && len(f.tools) == 2 {
-					foundExplore2 = true
+				if f.kind == timelineRowToolGroup {
+					nestedExploreGroups++
 				}
-				if f.kind == timelineRowToolStep && len(f.tools) == 1 && f.tools[0].ID == "l/err" {
-					foundErrStandalone = true
-				}
-				if f.kind == timelineRowToolStep && len(f.tools) == 2 && f.tools[0].ID == "l/rep1" {
-					foundRepeat2 = true
-				}
-				if f.kind == timelineRowToolStep && f.parallelTotal == 2 {
-					foundPar2 = true
+				if f.kind == timelineRowToolStep {
+					flatLiveSteps++
+					if len(f.tools) > 1 {
+						mergedRepeatSteps++
+					}
+					if len(f.tools) == 1 && f.tools[0].ID == "l/err" {
+						foundErrStandalone = true
+					}
+					if f.parallelTotal == 2 {
+						foundPar2 = true
+					}
 				}
 			}
 		}
@@ -216,9 +220,9 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 	if intrHasDupWorkHdr || !intrFolded || !intrHasBar {
 		t.Fatalf("interrupted turn must emit ONE unified InterruptedBar holding folded steps with no duplicate WorkHeader (dupHdr=%v folded=%v bar=%v)", intrHasDupWorkHdr, intrFolded, intrHasBar)
 	}
-	if !foundLiveHeader || !foundExplore2 || !foundErrStandalone || !foundRepeat2 || !foundPar2 {
-		t.Fatalf("live trace structure mismatch: liveHeader=%v explore2=%v errStandalone=%v repeat2=%v par2=%v",
-			foundLiveHeader, foundExplore2, foundErrStandalone, foundRepeat2, foundPar2)
+	if !foundLiveHeader || flatLiveSteps != 7 || nestedExploreGroups != 0 || mergedRepeatSteps != 0 || !foundErrStandalone || !foundPar2 {
+		t.Fatalf("live trace structure mismatch: liveHeader=%v flatSteps=%d nestedGroups=%d mergedRepeats=%d errStandalone=%v par2=%v",
+			foundLiveHeader, flatLiveSteps, nestedExploreGroups, mergedRepeatSteps, foundErrStandalone, foundPar2)
 	}
 }
 
@@ -308,12 +312,15 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 			tt.Advance(80 * time.Millisecond)
 		}
 
-		// User clicks the live work bar to inspect live steps on demand.
+		// User clicks the live work bar to inspect live steps on demand (flat Codex-style tool list, no ExploreGroup nesting).
 		v.expanded["work-hdr/"+runID] = true
 		tt.Advance(240 * time.Millisecond)
 
-		if !tt.HasText("2 个文件 · 1 次搜索") {
-			t.Fatalf("expected V1 ExploreGroup summary when live bar expanded, texts=%v", tt.Texts())
+		if !tt.HasText("已读取 order_service.go") || !tt.HasText("已对“CancelOrder”进行搜索") || !tt.HasText("已读取 payment_hook.go") {
+			t.Fatalf("expected flat Codex-style tool rows when live bar expanded, texts=%v", tt.Texts())
+		}
+		if !tt.HasText("Command failed (go test ./internal/order -run TestOrderCancel)") {
+			t.Fatalf("expected Codex-style failed command row, texts=%v", tt.Texts())
 		}
 		if !tt.HasText("定位订单取消的并发竞态路径") || !tt.HasText("先核查 order_service.go") {
 			t.Fatalf("expected reasoning text directly visible inline, texts=%v", tt.Texts())
@@ -1073,13 +1080,21 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 			thinkGapCount, v.entryRevealing["st/th1"], v.liveReasonGraceActive["st/th1"], tt.Texts())
 	}
 
-	// 1. Tool[1] starts directly below Thinking[1] inside the same unified live-trace spine.
+	// 1. Tool[1] starts directly below Thinking[1] inside the same unified live-trace spine:
+	//    must smoothly unfold over 280ms (not hard-pop in 1 frame).
 	v.history = append(v.history,
 		domain.Entry{Seq: 3, ID: "st/t1", RunID: runID, Kind: "tool", Title: `Shell · rg -n "v1LiveWorkBar" internal/ui`, Status: "inProgress", StartedAt: tt.Now()},
 	)
 	s.timelineCache.rows = nil
 	tt.Frame()
-	tt.Advance(360 * time.Millisecond)
+	tt.Advance(64 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected Thinking[1] -> Tool[1] unfold transition to be actively animating at 64ms")
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-think-to-tool-mid-light", tt)
+	}
+	tt.Advance(320 * time.Millisecond)
 	if !tt.HasText("正在搜索") || !tt.HasText("调用了 1 个工具") {
 		t.Fatalf("expected Tool[1] live bar below settled Thinking[1], texts=%v", tt.Texts())
 	}
@@ -1127,13 +1142,19 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 		tt.Frame()
 	}
 
-	// 3b. Click live tool bar to verify expanded tools render smoothly along the vertical spine, then collapse back.
+	// 3b. Click live tool bar to verify expanded tools glide open smoothly as a flat list along the vertical spine, then collapse back.
 	if err := tt.Click("正在查 git"); err != nil {
 		t.Fatalf("expand live tool segment: %v", err)
 	}
-	tt.Advance(240 * time.Millisecond)
-	if !tt.HasText("1 次搜索 · git 1") {
-		t.Fatalf("expected expanded live tool segment to reveal explore group, texts=%v", tt.Texts())
+	tt.Frame()
+	if len(v.disclosureAnims) == 0 {
+		t.Fatal("expected clicking running live tool bar to start disclosureAnim")
+	}
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("已对“v1LiveWorkBar”进行搜索") || !tt.HasText("git diff --stat") {
+		t.Fatalf("expected expanded live tool segment to list all tools directly without sub-grouping, texts=%v", tt.Texts())
 	}
 	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "spring-tool-expanded-light", tt)
@@ -1141,42 +1162,103 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	if err := tt.Click("正在工作"); err != nil {
 		t.Fatalf("collapse live tool segment: %v", err)
 	}
-	tt.Advance(240 * time.Millisecond)
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
 
-	// 4. Tool[2] completes and pauses > 320ms -> tool bar settles cleanly in-place as "调用了 2 个工具"
-	//    with clean explore hint ("1 次搜索 · git 1") while calm bottom "思考中" glides open right below it!
+	// 4. Tool[2] completes and pauses > 420ms -> stays on the EXACT SAME stationary bar (ZERO splitting into
+	//    a second bottom "思考中" row!), smoothly flipping only the front active slot to "思考中" while
+	//    preserving exact Y position and tool counts!
 	v.history[3].Status = "completed (0)"
 	v.history[3].EndedAt = tt.Now()
 	s.timelineCache.rows = nil
 	tt.Frame()
-	for range 30 {
+	for range 45 {
 		tt.Advance(16 * time.Millisecond)
 	}
-	if !tt.HasText("调用了 2 个工具") || !tt.HasText("1 次搜索 · git 1") || !tt.HasText("思考中") {
-		t.Fatalf("expected settled tool chip '调用了 2 个工具' + '1 次搜索 · git 1' + calm bottom '思考中' after 320ms grace, texts=%v", tt.Texts())
+	if !tt.HasText("调用了 2 个工具") || !tt.HasText("思考中") {
+		t.Fatalf("expected unified live bar '思考中 · 调用了 2 个工具' after inter-tool pause, texts=%v", tt.Texts())
+	}
+	stopPaused, okStopPaused := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStopPaused {
+		t.Fatal("missing [Esc] 中断 on unified live bar during inter-tool pause")
+	}
+	if dy := stopPaused.Bounds.Y - stopTool2.Bounds.Y; dy < -1.5 || dy > 1.5 {
+		t.Fatalf("expected zero vertical jump when Tool[2] pauses on same bar (no second row split!): tool2.Y=%.1f paused.Y=%.1f", stopTool2.Bounds.Y, stopPaused.Bounds.Y)
 	}
 	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
 		saveSnapshot(t, dir, "spring-tool-settled-waiting-light", tt)
 	}
 	toolChipRect, okChip := tt.Find("调用了 2 个工具")
 	if !okChip {
-		t.Fatal("missing settled '调用了 2 个工具' chip rect")
+		t.Fatal("missing unified '调用了 2 个工具' bar rect")
 	}
 
-	// 5. Thinking[2] starts below -> settled '调用了 2 个工具' stays rock-steady while Thinking[2] glides open!
+	// 4b. Tool[3] arrives -> stays on the EXACT SAME bar (zero vertical jump) and runs a smooth
+	//     vertical roller flip from "思考中" -> "正在编辑"!
 	v.history = append(v.history,
-		domain.Entry{Seq: 5, ID: "st/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+		domain.Entry{Seq: 5, ID: "st/t3", RunID: runID, Kind: "tool", Title: "edit_file", Status: "inProgress", StartedAt: tt.Now(), Text: `{"Path":"internal/ui/trace_bars.go"}`},
+	)
+	s.timelineCache.rows = nil
+	tt.Frame()
+	tt.Advance(64 * time.Millisecond)
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-tool-mid-flip-light", tt)
+	}
+	for range 32 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("正在编辑") || !tt.HasText("调用了 3 个工具") {
+		t.Fatalf("expected Tool[3] to flip cleanly in place to '正在编辑 · 调用了 3 个工具', texts=%v", tt.Texts())
+	}
+	stopTool3, okStop3 := tt.AccessByRole(ui.RoleButton, "中断")
+	if !okStop3 {
+		t.Fatal("missing [Esc] 中断 during Tool[3]")
+	}
+	if dy := stopTool3.Bounds.Y - stopTool2.Bounds.Y; dy < -1.5 || dy > 1.5 {
+		t.Fatalf("expected zero vertical jump across Tool[2] -> pause -> Tool[3]: tool2.Y=%.1f tool3.Y=%.1f", stopTool2.Bounds.Y, stopTool3.Bounds.Y)
+	}
+	v.history[4].Status = "completed (0)"
+	v.history[4].EndedAt = tt.Now()
+
+	// 5. Thinking[2] starts below -> ONLY NOW does the tool segment settle once into "调用了 3 个工具"
+	//    with a smooth 260ms in-place settle morph (gliding "调用了 3 个工具" leftward instead of
+	//    teleporting) while Thinking[2] unfolds smoothly over 280ms below it!
+	liveTool3CountRect, okLiveCount := tt.Find("调用了 3 个工具")
+	if !okLiveCount {
+		t.Fatal("expected live '调用了 3 个工具' before Thinking[2] starts")
+	}
+	v.history = append(v.history,
+		domain.Entry{Seq: 6, ID: "st/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
 			StartedAt: tt.Now(),
 			Text:      "**已确认工具返回结果，准备整理最终回复**\n核心改动收敛在 `syncLiveTraceGrace` 与统一竖脊过渡。"},
 	)
 	s.timelineCache.rows = nil
 	tt.Frame()
+	tt.Advance(80 * time.Millisecond)
+	if len(v.toolSettleAnims) == 0 {
+		t.Fatal("expected active toolBarSettleAnim during Tool[3] -> Thinking[2] transition at 80ms")
+	}
+	midTool3CountRect, okMidCount := tt.Find("调用了 3 个工具")
+	if !okMidCount {
+		t.Fatal("missing '调用了 3 个工具' mid-settle at 80ms")
+	}
+	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+		saveSnapshot(t, dir, "spring-tool-to-think2-mid-light", tt)
+	}
 	for range 32 {
 		tt.Advance(16 * time.Millisecond)
 	}
-	toolChipRectAfter, okChipAfter := tt.Find("调用了 2 个工具")
+	if len(v.toolSettleAnims) != 0 {
+		t.Fatalf("expected toolBarSettleAnim to finish and clean up cleanly, remaining=%d", len(v.toolSettleAnims))
+	}
+	toolChipRectAfter, okChipAfter := tt.Find("调用了 3 个工具")
 	if !okChipAfter {
-		t.Fatal("expected '调用了 2 个工具' to remain visible after Thinking[2] starts")
+		t.Fatal("expected '调用了 3 个工具' to remain settled and visible after Thinking[2] starts")
+	}
+	if !(toolChipRectAfter.X < midTool3CountRect.X && midTool3CountRect.X < liveTool3CountRect.X) {
+		t.Fatalf("expected '调用了 3 个工具' to glide smoothly leftward during Tool->Thinking settle (settled=%.1f < mid=%.1f < live=%.1f)",
+			toolChipRectAfter.X, midTool3CountRect.X, liveTool3CountRect.X)
 	}
 	if dy := toolChipRectAfter.Y - toolChipRect.Y; dy < -1.5 || dy > 1.5 {
 		t.Fatalf("settled tool chip jumped when Thinking[2] started: before=%.1f after=%.1f", toolChipRect.Y, toolChipRectAfter.Y)
@@ -1501,8 +1583,8 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 		tt.Frame()
 	}
 
-	// 2. Click nested collapsed tool segment ("调用了 4 个工具") inside expanded turn, then expand
-	//    nested ExploreGroup ("探索") -> verify smooth multi-frame expansion and 0 FPS rest at each level.
+	// 2. Click nested collapsed tool segment ("调用了 4 个工具") inside expanded turn ->
+	//    verifies smooth multi-frame expansion directly into a flat list of all 4 tools (no nested ExploreGroup) and 0 FPS rest.
 	if err := tt.Click("调用了 4 个工具"); err != nil {
 		t.Fatalf("click nested tool segment: %v", err)
 	}
@@ -1516,25 +1598,21 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	if len(v.disclosureAnims) != 0 || tt.FramePending() {
 		t.Fatalf("nested tool segment expand must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FramePending())
 	}
-	if err := tt.Click("探索"); err != nil {
-		t.Fatalf("click nested ExploreGroup: %v", err)
+	if !tt.HasText("已对“toggleTimelineDetails”进行搜索") || !tt.HasText("已读取 chat.go") || !tt.HasText("git diff --stat internal/ui/chat.go") {
+		t.Fatalf("expected flat tool list directly inside expanded segment, texts=%v", tt.Texts())
 	}
-	tt.Frame()
-	if len(v.disclosureAnims) == 0 {
-		t.Fatal("expected nested ExploreGroup click to start disclosureAnim")
-	}
-	for range 24 {
-		tt.Advance(16 * time.Millisecond)
-	}
-	if len(v.disclosureAnims) != 0 || tt.FramePending() {
-		t.Fatalf("nested ExploreGroup expand must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FramePending())
+	for _, txt := range tt.Texts() {
+		if txt == "探索" {
+			t.Fatalf("must not emit nested ExploreGroup sub-headers inside expanded tool segment, texts=%v", tt.Texts())
+		}
 	}
 
 	// 2b. Click nested Thinking block ("思考了 9 秒") to collapse & re-expand -> verify smooth
 	//     multi-frame height glide of sibling rows below it (never 0ms snap!) and 0 FPS rest.
-	exploreBeforeFold, okExpBefore := tt.Find("探索")
+	const siblingAnchor = "git diff --stat internal/ui/chat.go"
+	exploreBeforeFold, okExpBefore := tt.Find(siblingAnchor)
 	if !okExpBefore {
-		t.Fatal("missing nested ExploreGroup rect before thinking collapse")
+		t.Fatalf("missing sibling tool row %q before thinking collapse, texts=%v", siblingAnchor, tt.Texts())
 	}
 	if err := tt.Click("思考了 9 秒"); err != nil {
 		t.Fatalf("click thinking block to collapse: %v", err)
@@ -1545,7 +1623,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	thinkCollapseSnap := false
 	for range 22 {
 		tt.Advance(16 * time.Millisecond)
-		if r, ok := tt.Find("探索"); ok {
+		if r, ok := tt.Find(siblingAnchor); ok {
 			if r.Y < prevExpY-1 {
 				thinkCollapseSteps++
 				if !thinkCollapseSnap && thinkCollapseSteps >= 3 {
@@ -1564,7 +1642,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	if tt.HasText("timelineListRows") || !tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FramePending() {
 		t.Fatalf("collapsed thinking block must hide body, show headline preview, and rest at 0 FPS (pending=%v)", tt.FramePending())
 	}
-	exploreFolded, _ := tt.Find("探索")
+	exploreFolded, _ := tt.Find(siblingAnchor)
 	if err := tt.Click("思考了 9 秒"); err != nil {
 		t.Fatalf("click thinking block to re-expand: %v", err)
 	}
@@ -1574,7 +1652,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	thinkExpandSnap := false
 	for range 24 {
 		tt.Advance(16 * time.Millisecond)
-		if r, ok := tt.Find("探索"); ok {
+		if r, ok := tt.Find(siblingAnchor); ok {
 			if r.Y > prevExpY+1 {
 				thinkExpandSteps++
 				if !thinkExpandSnap && thinkExpandSteps >= 3 {
@@ -1841,20 +1919,21 @@ func TestAGYEditLineCountsMergedDiffAndThinking(t *testing.T) {
 	if !tt.HasText("检查侧边栏项目胶囊宽度与层级") {
 		t.Fatalf("expected AGY thinking headline visible, texts=%v", tt.Texts())
 	}
-	// 2. Merged `nebula_sidebar.go ×2` shows summed +6 -4 (from +3/-2 + +3/-2),
-	//    `layout.go` shows +4 -2 (from AGY summary fallback), `pill_helper.go` shows +3.
-	if !tt.HasText("×2") || !tt.HasText("+6") || !tt.HasText("-4") {
-		t.Fatalf("expected merged AGY edit row to sum +6/-4 across ×2 edits, texts=%v", tt.Texts())
+	// 2. Flat tool listing (no ×2 merge): `agy/e1` stays collapsed as `已编辑 nebula_sidebar.go +3 -2`,
+	//    `agy/e2` is expanded showing Codex-style `已编辑的文件` header + rounded inline diff card,
+	//    `layout.go` shows +4 -2 (AGY summary fallback), and `pill_helper.go` shows +3.
+	if !tt.HasText("已编辑 nebula_sidebar.go") || !tt.HasText("已编辑的文件") || !tt.HasText("+3") || !tt.HasText("-2") {
+		t.Fatalf("expected flat AGY edit rows with Codex inline diff card header, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("+4") || !tt.HasText("-2") || !tt.HasText("+3") {
+	if !tt.HasText("已编辑 layout.go") || !tt.HasText("+4") || !tt.HasText("已编辑 pill_helper.go") {
 		t.Fatalf("expected AGY edit/write line counts (+4/-2 and +3) rendered, texts=%v", tt.Texts())
 	}
-	// 3. Expanding `nebula_sidebar.go ×2` shows clean unified diff lines, NOT raw JSON keys.
-	if !tt.HasText("pill := projectPill()") || !tt.HasText("radius := 6") {
-		t.Fatalf("expected expanded AGY edit diff content rendered, texts=%v", tt.Texts())
+	// 3. Expanding `agy/e2` shows Codex line-numbered diff lines (`gap := 8`, `radius := 6`), NOT raw JSON keys.
+	if !tt.HasText("gap := 8") || !tt.HasText("radius := 6") {
+		t.Fatalf("expected expanded AGY edit Codex diff card content rendered, texts=%v", tt.Texts())
 	}
 	if tt.HasText(`"Replacement"`) {
-		t.Fatalf("expanded AGY edit must show formatted unified diff, not raw JSON, texts=%v", tt.Texts())
+		t.Fatalf("expanded AGY edit must show formatted Codex diff card, not raw JSON, texts=%v", tt.Texts())
 	}
 
 	if dir := os.Getenv("AKIVLI_AGY_SNAPSHOT_DIR"); dir != "" {
@@ -1927,10 +2006,12 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 			})
 		}
 
-		// Start with the work header (and nested settled tool segment) open so the ExploreGroup ("探索") and sibling row ("edit_target.go") are visible.
-		v.expanded["work-hdr/"+runID] = true
+		// Start with the settled work header open (so "调用了 5 个工具" is visible and collapsed);
+		// for live runs, the live work header itself ("调用了 5 个工具") starts collapsed.
+		segKey := "work-hdr/" + runID
 		if !liveRun {
-			v.expanded["work-seg/"+runID+"/0"] = true
+			v.expanded["work-hdr/"+runID] = true
+			segKey = "work-seg/" + runID + "/0"
 		}
 
 		tt := ui.NewTester(s.view, 1280, 820)
@@ -1940,95 +2021,78 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 			tt.Advance(16 * time.Millisecond)
 		}
 
-		anchorText := "edit_target.go"
-		anchor0, okA0 := tt.Find(anchorText)
-		if !okA0 {
-			t.Fatalf("missing sibling anchor %q before ExploreGroup click, texts=%v", anchorText, tt.Texts())
-		}
-
-		// 1. Click "探索" to expand: Frame 0 must NOT jump straight to full expanded height,
-		//    and subsequent frames must smoothly glide the sibling row downward across >= 3 frames.
-		if err := tt.Click("探索"); err != nil {
-			t.Fatalf("click ExploreGroup to expand: %v", err)
+		// 1. Click "调用了 5 个工具" to expand: MUST start disclosureAnim smoothly (zero snap)
+		//    and glide across multiple frames before handing off to flat virtualized rows.
+		if err := tt.Click("调用了 5 个工具"); err != nil {
+			t.Fatalf("click tool segment to expand (live=%v): %v", liveRun, err)
 		}
 		tt.Frame()
-		if len(v.disclosureAnims) == 0 {
-			t.Fatalf("expected active disclosureAnim on ExploreGroup expand (live=%v)", liveRun)
+		anim := v.disclosureAnims[segKey]
+		if anim == nil || !anim.opening {
+			t.Fatalf("expected active opening disclosureAnim on tool segment expand (live=%v key=%q anims=%v)", liveRun, segKey, v.disclosureAnims)
 		}
-		anchorF0, okAF0 := tt.Find(anchorText)
-		if !okAF0 {
-			t.Fatal("sibling anchor missing on expand frame 0")
-		}
-		if dy := anchorF0.Y - anchor0.Y; dy > 8 {
-			t.Fatalf("ExploreGroup expand frame 0 snapped instead of starting smoothly (live=%v y0=%.1f yF0=%.1f)", liveRun, anchor0.Y, anchorF0.Y)
-		}
-
-		prevY := anchorF0.Y
-		expandSteps := 0
+		expandMidFrames := 0
 		for range 26 {
 			tt.Advance(16 * time.Millisecond)
-			if r, ok := tt.Find(anchorText); ok {
-				if r.Y > prevY+1 {
-					expandSteps++
-				}
-				prevY = r.Y
+			if a := v.disclosureAnims[segKey]; a != nil && a.progress > 0.05 && a.progress < 0.95 {
+				expandMidFrames++
 			}
 		}
-		if expandSteps < 3 {
-			t.Fatalf("expected smooth multi-frame ExploreGroup expand glide (live=%v steps=%d y0=%.1f yEnd=%.1f)", liveRun, expandSteps, anchor0.Y, prevY)
+		if expandMidFrames < 4 {
+			t.Fatalf("expected smooth multi-frame tool segment expand glide (live=%v midFrames=%d)", liveRun, expandMidFrames)
 		}
 		if len(v.disclosureAnims) != 0 {
-			t.Fatalf("ExploreGroup expand anim did not settle cleanly (live=%v remaining=%v)", liveRun, v.disclosureAnims)
+			t.Fatalf("tool segment expand anim did not settle cleanly (live=%v remaining=%v)", liveRun, v.disclosureAnims)
 		}
-		if !tt.HasText("spring_layout.go") || !tt.HasText("sidebarProjectPill") {
-			t.Fatalf("expected expanded ExploreGroup children visible (live=%v), texts=%v", liveRun, tt.Texts())
+		// Flat list: every single tool is listed directly without nested ExploreGroup.
+		if !tt.HasText("已读取 nebula_sidebar.go") || !tt.HasText("已对“sidebarProjectPill”进行搜索") ||
+			!tt.HasText("已读取 spring_layout.go") || !tt.HasText("已编辑 edit_target.go") {
+			t.Fatalf("expected all 5 flat tool rows visible (live=%v), texts=%v", liveRun, tt.Texts())
+		}
+		if tt.HasText("探索") {
+			t.Fatalf("must not render nested ExploreGroup (live=%v), texts=%v", liveRun, tt.Texts())
 		}
 		if !liveRun && tt.FramePending() {
-			t.Fatal("settled ExploreGroup expand must rest at 0 FPS")
+			t.Fatal("settled tool segment expand must rest at 0 FPS")
 		}
 
-		// 2. Click "探索" again to collapse -> sibling row must smoothly glide upward across >= 3 frames.
-		anchorOpen, _ := tt.Find(anchorText)
-		if err := tt.Click("探索"); err != nil {
-			t.Fatalf("click ExploreGroup to collapse: %v", err)
+		// 2. Click "调用了 5 个工具" again to collapse -> smooth multi-frame collapse animation.
+		if err := tt.Click("调用了 5 个工具"); err != nil {
+			t.Fatalf("click tool segment to collapse (live=%v): %v", liveRun, err)
 		}
 		tt.Frame()
-		if len(v.disclosureAnims) == 0 {
-			t.Fatalf("expected active disclosureAnim on ExploreGroup collapse (live=%v)", liveRun)
+		if a := v.disclosureAnims[segKey]; a == nil || a.opening {
+			t.Fatalf("expected active closing disclosureAnim on tool segment collapse (live=%v anims=%v)", liveRun, v.disclosureAnims)
 		}
-		prevY = anchorOpen.Y
-		collapseSteps := 0
+		collapseMidFrames := 0
 		for range 24 {
 			tt.Advance(16 * time.Millisecond)
-			if r, ok := tt.Find(anchorText); ok {
-				if r.Y < prevY-1 {
-					collapseSteps++
-				}
-				prevY = r.Y
+			if a := v.disclosureAnims[segKey]; a != nil && a.progress > 0.05 && a.progress < 0.95 {
+				collapseMidFrames++
 			}
 		}
-		if collapseSteps < 3 {
-			t.Fatalf("expected smooth multi-frame ExploreGroup collapse glide (live=%v steps=%d yOpen=%.1f yEnd=%.1f)", liveRun, collapseSteps, anchorOpen.Y, prevY)
+		if collapseMidFrames < 3 {
+			t.Fatalf("expected smooth multi-frame tool segment collapse glide (live=%v midFrames=%d)", liveRun, collapseMidFrames)
 		}
 		if len(v.disclosureAnims) != 0 || tt.HasText("spring_layout.go") {
-			t.Fatalf("ExploreGroup collapse must settle closed cleanly (live=%v anims=%d hasChild=%v)", liveRun, len(v.disclosureAnims), tt.HasText("spring_layout.go"))
+			t.Fatalf("tool segment collapse must settle closed cleanly (live=%v anims=%d hasChild=%v)", liveRun, len(v.disclosureAnims), tt.HasText("spring_layout.go"))
 		}
 
 		// 3. Interruptible mid-flight reversal: open -> 96ms -> click close -> settles closed cleanly.
-		if err := tt.Click("探索"); err != nil {
-			t.Fatalf("re-open ExploreGroup for reversal: %v", err)
+		if err := tt.Click("调用了 5 个工具"); err != nil {
+			t.Fatalf("re-open tool segment for reversal (live=%v): %v", liveRun, err)
 		}
 		for range 6 {
 			tt.Advance(16 * time.Millisecond)
 		}
-		if err := tt.Click("探索"); err != nil {
-			t.Fatalf("mid-flight reverse close ExploreGroup: %v", err)
+		if err := tt.Click("调用了 5 个工具"); err != nil {
+			t.Fatalf("mid-flight reverse close tool segment (live=%v): %v", liveRun, err)
 		}
 		for range 24 {
 			tt.Advance(16 * time.Millisecond)
 		}
 		if len(v.disclosureAnims) != 0 || tt.HasText("spring_layout.go") {
-			t.Fatalf("ExploreGroup mid-flight reversal must settle closed cleanly (live=%v anims=%d)", liveRun, len(v.disclosureAnims))
+			t.Fatalf("tool segment mid-flight reversal must settle closed cleanly (live=%v anims=%d)", liveRun, len(v.disclosureAnims))
 		}
 	}
 

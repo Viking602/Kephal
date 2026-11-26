@@ -171,6 +171,9 @@ func (s *desktop) openSettings(tab int, rt string) {
 		if s.settingsTab == 4 {
 			s.loadUsageStats()
 		}
+		if s.settingsTab == 7 {
+			s.loadComputerStatus(false)
+		}
 		if s.settingsTab == 1 || s.settingsTab == 4 || len(s.probes) == 0 {
 			s.probe()
 		}

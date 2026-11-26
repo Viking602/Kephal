@@ -147,7 +147,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				spec.Run.Input = bridged
 			}
 		}
-		if t.Runtime == "codex" && r.Kind == "agent" {
+		if r.Kind == "agent" {
 			var revoke func()
 			spec.Tools, revoke = a.issueTools(r)
 			defer revoke()

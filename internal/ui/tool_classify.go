@@ -45,7 +45,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	pt := parsedTool{
 		Category:    toolCatCommand,
-		Icon:        lucide.Terminal(),
+		Icon:        lucide.SquareTerminal(),
 		RawCommand:  unwrapped,
 		IsRunning:   running,
 		ExitCode:    exitCode,
@@ -243,7 +243,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 	switch tool {
 	case "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type":
 		pt.Category = toolCatRead
-		pt.Icon = lucide.FileText()
+		pt.Icon = lucide.BookOpen()
 		pt.IsExplore = allSegmentsReadOnly()
 		if zh {
 			pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
@@ -325,7 +325,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		}
 		if !isInPlace && fileArg != "" {
 			pt.Category = toolCatRead
-			pt.Icon = lucide.FileText()
+			pt.Icon = lucide.BookOpen()
 			pt.IsExplore = allSegmentsReadOnly()
 			pt.FileKey = fileArg
 			target := shortBasePath(fileArg)
@@ -353,7 +353,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		}
 		if isFilesMode && tool == "rg" {
 			pt.Category = toolCatList
-			pt.Icon = lucide.FolderTree()
+			pt.Icon = lucide.Folder()
 			pt.IsExplore = allSegmentsReadOnly()
 			pos := positionals("gtemABCGf")
 			scope := ""
@@ -883,11 +883,47 @@ func (s *desktop) enrichToolResult(e domain.Entry, pt *parsedTool, isErr bool, e
 }
 
 func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
+	runState := s.runStateFor(e.RunID)
+	runLive := runState == domain.Dispatching || runState == domain.Running || runState == domain.Cancelling
+	lang := s.prefs.Language
+	if e.ID != "" && s.parsedToolCache != nil {
+		if hit, ok := s.parsedToolCache[e.ID]; ok &&
+			hit.runID == e.RunID && hit.runState == runState &&
+			hit.title == e.Title && hit.status == e.Status && hit.text == e.Text &&
+			hit.lang == lang && sameIntPtr(hit.exitCode, e.ExitCode) {
+			return hit.parsed
+		}
+	}
+	pt := s.classifyToolEntryUncached(e, runState, runLive)
+	if e.ID != "" {
+		if s.parsedToolCache == nil {
+			s.parsedToolCache = make(map[string]cachedParsedTool, 64)
+		} else if len(s.parsedToolCache) > 1024 {
+			clear(s.parsedToolCache)
+		}
+		var ecCopy *int
+		if e.ExitCode != nil {
+			v := *e.ExitCode
+			ecCopy = &v
+		}
+		s.parsedToolCache[e.ID] = cachedParsedTool{
+			runID:    e.RunID,
+			runState: runState,
+			title:    e.Title,
+			status:   e.Status,
+			text:     e.Text,
+			lang:     lang,
+			exitCode: ecCopy,
+			parsed:   pt,
+		}
+	}
+	return pt
+}
+
+func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.State, runLive bool) parsedTool {
 	title := strings.TrimSpace(e.Title)
 	lowerStatus := strings.ToLower(strings.TrimSpace(e.Status))
 	rawInFlight := lowerStatus == "inprogress" || lowerStatus == "running"
-	runState := s.runStateFor(e.RunID)
-	runLive := runState == domain.Dispatching || runState == domain.Running || runState == domain.Cancelling
 	running := runLive && rawInFlight
 	interrupted := lowerStatus == "interrupted" || (!runLive && rawInFlight && runState != domain.Completed)
 	exitCode := e.ExitCode
@@ -949,7 +985,7 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 		}
 		pt := parsedTool{
 			Category:      toolCatEdit,
-			Icon:          lucide.FilePenLine(),
+			Icon:          lucide.Pencil(),
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
 			EditFiles:     files,
@@ -1040,7 +1076,7 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 		}
 		pt := parsedTool{
 			Category:      toolCatRead,
-			Icon:          lucide.FileText(),
+			Icon:          lucide.BookOpen(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1128,7 +1164,7 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 		}
 		pt := parsedTool{
 			Category:      toolCatList,
-			Icon:          lucide.FolderTree(),
+			Icon:          lucide.Folder(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1292,6 +1328,10 @@ func (s *desktop) classifyToolEntry(e domain.Entry) parsedTool {
 		return pt
 	}
 
+	if computerPT, ok := s.classifyComputerMCPTool(title, e, running, interrupted, isErr, exitCode); ok {
+		return computerPT
+	}
+
 	if mcpObj, isMCP := formatMCPObjectTitle(title); isMCP {
 		verbRun, verbDone := "正在调用", "调用"
 		if !zh {
@@ -1440,4 +1480,131 @@ func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *u
 		return fmt.Sprintf("%s · %d", s.tr("Tool activity"), len(parsed)), icon, totalAdded, totalRemoved, interruptedCount
 	}
 	return strings.Join(parts, sep), icon, totalAdded, totalRemoved, interruptedCount
+}
+
+func (s *desktop) classifyComputerMCPTool(title string, e domain.Entry, running, interrupted, isErr bool, exitCode *int) (parsedTool, bool) {
+	low := strings.ToLower(strings.TrimSpace(title))
+	if !strings.Contains(low, "vortex_computer") {
+		return parsedTool{}, false
+	}
+	zh := s.isZH()
+	isList := strings.Contains(low, "list_tools")
+	innerTool := strings.TrimSpace(extractJSONField(e.Text, "name", "tool"))
+	shotPath := strings.TrimSpace(extractJSONField(e.Text, "screenshot_out_file"))
+
+	icon := lucide.Monitor()
+	var verbRun, verbDone, obj string
+	if isList {
+		if zh {
+			verbRun, verbDone, obj = "正在查询桌面能力", "查询桌面能力", "vortex_computer"
+		} else {
+			verbRun, verbDone, obj = "Listing desktop tools", "Listed desktop tools", "vortex_computer"
+		}
+	} else {
+		target := firstNonEmptyStr(
+			extractJSONField(e.Text, "app_name", "process_name", "bundle_id", "query", "key"),
+			truncateInline(extractJSONField(e.Text, "text", "value"), 28),
+		)
+		if target == "" {
+			if wid := extractJSONField(e.Text, "window_id"); wid != "" {
+				target = "window #" + wid
+			}
+		}
+		switch innerTool {
+		case "status", "check_permissions":
+			icon = lucide.ShieldCheck()
+			if zh {
+				verbRun, verbDone = "正在检查桌面驱动", "检查桌面驱动"
+			} else {
+				verbRun, verbDone = "Checking desktop driver", "Checked desktop driver"
+			}
+		case "list_windows", "list_apps", "get_accessibility_tree":
+			icon = lucide.AppWindow()
+			if zh {
+				verbRun, verbDone = "正在查找窗口", "查找窗口"
+			} else {
+				verbRun, verbDone = "Listing windows", "Listed windows"
+			}
+		case "get_window_state", "get_desktop_state", "zoom":
+			icon = lucide.Camera()
+			if zh {
+				verbRun, verbDone = "正在观察界面", "观察界面"
+			} else {
+				verbRun, verbDone = "Inspecting UI", "Inspected UI"
+			}
+		case "verify_state":
+			icon = lucide.CheckCircle2()
+			if zh {
+				verbRun, verbDone = "正在验证界面状态", "验证界面状态"
+			} else {
+				verbRun, verbDone = "Verifying UI state", "Verified UI state"
+			}
+		case "click", "double_click", "right_click", "drag", "scroll", "move_cursor":
+			icon = lucide.MousePointerClick()
+			if zh {
+				verbRun, verbDone = "正在操作桌面", "操作桌面"
+			} else {
+				verbRun, verbDone = "Controlling UI", "Controlled UI"
+			}
+		case "type_text", "set_value", "press_key", "hotkey":
+			icon = lucide.Keyboard()
+			if zh {
+				verbRun, verbDone = "正在输入内容", "输入内容"
+			} else {
+				verbRun, verbDone = "Typing input", "Typed input"
+			}
+		case "launch_app":
+			icon = lucide.Rocket()
+			if zh {
+				verbRun, verbDone = "正在启动应用", "启动应用"
+			} else {
+				verbRun, verbDone = "Launching app", "Launched app"
+			}
+		default:
+			if zh {
+				verbRun, verbDone = "正在控制桌面", "控制桌面"
+			} else {
+				verbRun, verbDone = "Automating desktop", "Automated desktop"
+			}
+		}
+		if innerTool != "" && target != "" {
+			obj = innerTool + " · " + target
+		} else if innerTool != "" {
+			obj = innerTool
+		} else {
+			obj = "vortex_computer"
+		}
+	}
+
+	lbl := verbDone
+	if running {
+		lbl = verbRun
+	}
+	if obj != "" {
+		lbl = lbl + " · " + obj
+	}
+	pt := parsedTool{
+		Category:      toolCatMCP,
+		Icon:          icon,
+		Label:         lbl,
+		VerbRunning:   verbRun,
+		VerbDone:      verbDone,
+		Object:        obj,
+		FileKey:       shotPath,
+		IsRunning:     running,
+		IsInterrupted: interrupted,
+		ExitCode:      exitCode,
+		Duration:      entryDuration(e, time.Now(), running),
+	}
+	s.enrichToolResult(e, &pt, isErr, exitCode)
+	return pt, true
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

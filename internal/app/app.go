@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"vortex/internal/cua"
 	"vortex/internal/domain"
 	"vortex/internal/extensions"
 	agent "vortex/internal/runtime"
@@ -33,6 +34,7 @@ type App struct {
 	stopping      bool
 	tools         toolsState
 	installer     installerState
+	cua           *cua.Manager
 	probeMu       sync.Mutex
 	probeSaveMu   sync.Mutex
 	probeCache    map[string]cachedProbe
@@ -71,6 +73,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		terminals:     terminals{sessions: make(map[string]*terminalSession)},
 		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
 		installer:     newInstallerState(),
+		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
 		probeInFlight: make(map[string]*probeCall)}
 	go a.schedule(ctx)
@@ -100,6 +103,11 @@ func (a *App) schedule(ctx context.Context) {
 	defer a.closeAdapters()
 	defer a.closeTerminals()
 	defer a.cancelInstalls()
+	defer func() {
+		if a.cua != nil {
+			a.cua.Shutdown()
+		}
+	}()
 	defer a.workers.Wait()
 	wakeup := make(chan struct{}, 1)
 	for ctx.Err() == nil {
@@ -160,6 +168,11 @@ func (a *App) evictThreadSessions(threadIDs []string) {
 			for _, tid := range threadIDs {
 				sm.EvictThread(tid)
 			}
+		}
+	}
+	if a.cua != nil {
+		for _, tid := range threadIDs {
+			a.cua.CloseSession(tid)
 		}
 	}
 }

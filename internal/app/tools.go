@@ -45,13 +45,44 @@ func (a *App) issueTools(r domain.Run) (*agent.ToolAccess, func()) {
 	}
 	a.tools.grants[token] = r
 	a.tools.mu.Unlock()
-	return &agent.ToolAccess{Executable: exe, DataDir: a.dataDir, Token: token}, func() {
+	return &agent.ToolAccess{Executable: exe, DataDir: a.dataDir, Token: token, ThreadID: r.ThreadID}, func() {
 		a.tools.mu.Lock()
 		if cur, ok := a.tools.grants[token]; ok && cur.ID == r.ID && cur.Epoch == r.Epoch {
 			delete(a.tools.grants, token)
 		}
 		a.tools.mu.Unlock()
 	}
+}
+
+func (a *App) validateToolGrant(token string) (domain.Run, error) {
+	if len(token) < 40 || len(token) > 128 {
+		return domain.Run{}, domain.ErrInvalid
+	}
+	a.tools.mu.RLock()
+	bound, ok := a.tools.grants[token]
+	a.tools.mu.RUnlock()
+	if !ok {
+		return domain.Run{}, domain.ErrNotFound
+	}
+	r, err := a.db.Run(bound.ID)
+	if err != nil || r.Epoch != bound.Epoch || r.State != domain.Running || r.InstanceID != bound.InstanceID {
+		return domain.Run{}, domain.ErrConflict
+	}
+	return r, nil
+}
+
+func (a *App) hasKnownThreadToken(token string) bool {
+	if len(token) < 40 || len(token) > 128 {
+		return false
+	}
+	a.tools.mu.RLock()
+	defer a.tools.mu.RUnlock()
+	for _, tok := range a.tools.threadTokens {
+		if tok == token {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) revokeThreadTokens(threadIDs []string) {
@@ -79,18 +110,12 @@ type ToolThread struct {
 
 func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
 	p, err := params[ToolParams](req)
-	if err != nil || len(p.Token) < 40 || len(p.Token) > 128 {
+	if err != nil {
 		return nil, domain.ErrInvalid
 	}
-	a.tools.mu.RLock()
-	bound, ok := a.tools.grants[p.Token]
-	a.tools.mu.RUnlock()
-	if !ok {
-		return nil, domain.ErrNotFound
-	}
-	r, err := a.db.Run(bound.ID)
-	if err != nil || r.Epoch != bound.Epoch || r.State != domain.Running || r.InstanceID != bound.InstanceID {
-		return nil, domain.ErrConflict
+	r, err := a.validateToolGrant(p.Token)
+	if err != nil {
+		return nil, err
 	}
 	thread := r.ThreadID
 	switch req.Method {

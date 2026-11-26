@@ -1365,3 +1365,141 @@ func TestSettingsTabAndQuotaBarAnimationsAndZeroIdleGPU(t *testing.T) {
 		t.Fatal("settingsPageAnim must stay inactive under ReduceMotion")
 	}
 }
+
+func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+	s.selected = "thr-1"
+	s.snapshot.Runs = []domain.Run{{
+		ID:        "r-plan-shade",
+		ThreadID:  "thr-1",
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-10 * time.Second),
+		StartedAt: now.Add(-10 * time.Second),
+	}}
+	v := s.session("thr-1")
+	v.planCapsuleOpen = false
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "ps-in", RunID: "r-plan-shade", Kind: "input", Title: "User", Text: "检查计划抽屉下拉动画与拖拽"},
+		{Seq: 2, ID: "ps-plan", RunID: "r-plan-shade", Kind: "plan", Status: "completed", Text: `{"steps":[` +
+			`{"status":"done","title":"移除标签与抽屉底部进度条"},` +
+			`{"status":"done","title":"将悬浮气泡重构为顶部贴合拉下抽屉"},` +
+			`{"status":"done","title":"把手随抽屉底边同步下拉与回弹"},` +
+			`{"status":"done","title":"支持点击与鼠标直接向下拖拽拉出"},` +
+			`{"status":"done","title":"点击外部遮罩或 Esc 平滑卷回顶部"},` +
+			`{"status":"done","title":"验证 0 FPS 静默与视觉截图"}]}`},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(120 * time.Millisecond)
+
+	handleClosed, okClosed := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6")
+	if !okClosed {
+		t.Fatalf("missing closed pull-down handle '执行轨道 6/6', texts=%v", tt.Texts())
+	}
+	dir := os.Getenv("VORTEX_PLAN_SNAPSHOT_DIR")
+	if dir != "" {
+		saveSnapshot(t, dir, "plan-shade-closed-light", tt)
+	}
+
+	// 1. Click handle -> sheet pulls down smoothly across multiple frames AND handle rides downward with its bottom edge!
+	if err := tt.Click("执行轨道 6/6"); err != nil {
+		t.Fatalf("click handle to pull down: %v", err)
+	}
+	tt.Frame()
+	prevY := handleClosed.Bounds.Y
+	downSteps := 0
+	midSaved := false
+	for range 28 {
+		tt.Advance(16 * time.Millisecond)
+		if h, ok := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6"); ok {
+			if h.Bounds.Y > prevY+1 {
+				downSteps++
+				if !midSaved && h.Bounds.Y > handleClosed.Bounds.Y+45 && h.Bounds.Y < handleClosed.Bounds.Y+180 {
+					midSaved = true
+					if dir != "" {
+						saveSnapshot(t, dir, "plan-shade-midpull-light", tt)
+					}
+				}
+			}
+			prevY = h.Bounds.Y
+		}
+	}
+	if downSteps < 4 {
+		t.Fatalf("expected pull-down handle to ride downward smoothly across >=4 frames (steps=%d yClosed=%.1f yEnd=%.1f)",
+			downSteps, handleClosed.Bounds.Y, prevY)
+	}
+	handleOpen, okOpen := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6")
+	if !okOpen || handleOpen.Bounds.Y < handleClosed.Bounds.Y+140 {
+		t.Fatalf("expected pulled-down handle to rest at bottom of drawer (yClosed=%.1f yOpen=%.1f)",
+			handleClosed.Bounds.Y, handleOpen.Bounds.Y)
+	}
+	if dir != "" {
+		saveSnapshot(t, dir, "plan-shade-open-light", tt)
+		s.prefs.Appearance = "dark"
+		tt.Frame()
+		saveSnapshot(t, dir, "plan-shade-open-dark", tt)
+		s.prefs.Appearance = "light"
+		tt.Frame()
+	}
+
+	// 2. Click bottom handle again -> drawer rolls smoothly back up and handle returns to top edge!
+	if err := tt.Click("执行轨道 6/6"); err != nil {
+		t.Fatalf("click bottom handle to roll up: %v", err)
+	}
+	tt.Frame()
+	prevY = handleOpen.Bounds.Y
+	upSteps := 0
+	for range 26 {
+		tt.Advance(16 * time.Millisecond)
+		if h, ok := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6"); ok {
+			if h.Bounds.Y < prevY-1 {
+				upSteps++
+			}
+			prevY = h.Bounds.Y
+		}
+	}
+	if upSteps < 3 {
+		t.Fatalf("expected pull-up handle to glide smoothly upward across >=3 frames (steps=%d)", upSteps)
+	}
+	handleBack, _ := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6")
+	if dy := handleBack.Bounds.Y - handleClosed.Bounds.Y; dy < -1.5 || dy > 1.5 {
+		t.Fatalf("handle did not return cleanly to closed top position: closed=%.1f back=%.1f",
+			handleClosed.Bounds.Y, handleBack.Bounds.Y)
+	}
+
+	// 3. Direct mouse drag downward on handle -> pulls drawer open without needing a click!
+	cx := handleBack.Bounds.X + handleBack.Bounds.W/2
+	cy := handleBack.Bounds.Y + handleBack.Bounds.H/2
+	tt.Press(cx, cy)
+	for step := 1; step <= 8; step++ {
+		tt.Move(cx, cy+float32(step*18))
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.Release(cx, cy+144)
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !v.planCapsuleOpen {
+		t.Fatal("dragging pull-down handle downward should open the execution plan drawer")
+	}
+
+	// 4. Click outside scrim (left side of conversation area) -> smoothly rolls back up!
+	tt.ClickAt(handleOpen.Bounds.X-320, handleOpen.Bounds.Y)
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if v.planCapsuleOpen {
+		t.Fatal("clicking outside pull-down drawer scrim should close it")
+	}
+}

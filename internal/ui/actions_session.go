@@ -49,6 +49,7 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	s.collapsed[t.ProjectID] = false
 	s.composingNew = false
 	s.settings = false
+	s.narrowSidebarDrawerOpen = false
 	s.contextPopOpen = false
 	s.statsPopOpen = false
 	if record && t.ID != "" {
@@ -206,6 +207,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 		return
 	}
 	s.setSettled(id, false)
+	hasMedia := len(atts) > 0
 	if s.writes == nil {
 		// Headless/demo mode: simulate queue or mid-turn steer locally.
 		if method == "run.steer" {
@@ -221,10 +223,13 @@ func (s *desktop) sendDraft(id, method, run string) {
 				Attachments: atts, Skills: skills,
 			}
 			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
-			v.markMessageSent(newRun.ID)
+			v.markMessageSentWithOptions(newRun.ID, hasMedia, false)
 		}
 		v.draft, v.savedDraft, v.editingDraft = "", "", false
 		if method == "run.send" {
+			if len(v.attachments) > 0 {
+				s.markComposerAttachmentsCleared("sess-"+id, true)
+			}
 			v.attachments = nil
 			v.skills = nil
 			v.slashMenu.manualOpen = false
@@ -233,6 +238,8 @@ func (s *desktop) sendDraft(id, method, run string) {
 		v.list.ScrollToEnd()
 		return
 	}
+	_, wasActive := s.active(id)
+	expectImmediate := method == "run.send" && !wasActive && len(s.queuedAgentRuns(id)) == 0
 	s.flushDraft(id)
 	v.sending = true
 	var input any = app.TextParams{ThreadID: id, Text: text, Attachments: atts, Skills: skills}
@@ -245,11 +252,35 @@ func (s *desktop) sendDraft(id, method, run string) {
 		if err == nil {
 			v.savedDraft = ""
 			if method == "run.send" {
+				if len(v.attachments) > 0 {
+					s.markComposerAttachmentsCleared("sess-"+id, true)
+				}
 				v.attachments = nil
 				v.skills = nil
 				v.slashMenu.manualOpen = false
 				v.slashMenu.dismissedDraft = ""
-				v.markMessageSent(sent.ID)
+				v.markMessageSentWithOptions(sent.ID, hasMedia, expectImmediate)
+				// Seed the server-accepted run into snapshot immediately so the sent bubble
+				// launches on the exact same frame the composer clears (zero 15-30ms blank gap
+				// waiting for the watch stream round-trip).
+				if sent.ID != "" {
+					seen := false
+					for _, existing := range s.snapshot.Runs {
+						if existing.ID == sent.ID {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						if len(sent.Attachments) == 0 && len(atts) > 0 {
+							sent.Attachments = atts
+						}
+						if len(sent.Skills) == 0 && len(skills) > 0 {
+							sent.Skills = skills
+						}
+						s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
+					}
+				}
 			}
 			if rawDraft == v.draft || strings.TrimSpace(v.draft) == text {
 				v.draft = ""
@@ -308,6 +339,12 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
 	v := s.session(t.ID)
 	if v.editingQueueID == r.ID {
 		s.cancelEditQueued(v)
+	}
+	if r.ID != "" {
+		if v.promotedRunIDs == nil {
+			v.promotedRunIDs = make(map[string]bool, 4)
+		}
+		v.promotedRunIDs[r.ID] = true
 	}
 	if s.writes == nil {
 		// Headless/demo mode: simulate Codex live steer promotion or queue front promotion.
@@ -373,6 +410,7 @@ func (s *desktop) openNew() {
 	wasComposing := s.composingNew
 	s.closeSessionSidePanels()
 	s.settings = false
+	s.narrowSidebarDrawerOpen = false
 	s.composingNew = true
 	if !wasComposing {
 		s.triggerSessionSwitch(s.selected, "")
@@ -714,6 +752,9 @@ func (s *desktop) sendNewSession() {
 			return
 		}
 		s.newDraft = ""
+		if len(s.newAttachments) > 0 {
+			s.markComposerAttachmentsCleared("new", true)
+		}
 		s.newAttachments = nil
 		s.newSkills = nil
 		s.composingNew = false
@@ -727,7 +768,7 @@ func (s *desktop) sendNewSession() {
 			s.newSending = false
 			if sendErr == nil {
 				view := s.session(t.ID)
-				view.markMessageSent(sent.ID)
+				view.markMessageSentWithOptions(sent.ID, len(atts) > 0, true)
 				view.list.ScrollToEnd()
 			}
 		})

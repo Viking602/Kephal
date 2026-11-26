@@ -390,14 +390,17 @@ func (a *App) materializeProfile(t domain.Thread, cfg domain.RuntimeConfig) *age
 	}
 	readOnlyPlan := strings.EqualFold(t.Runtime, "claude") &&
 		domain.EffectiveMode(t.PermissionMode, cfg.Mode) == domain.ModeApprovalRequired
+	rtSettings := a.runtimeSettings()
 	profile, _, err := extensions.Materialize(extensions.MaterializeOptions{
-		DataDir:      a.dataDir,
-		Worktree:     t.Worktree,
-		ProjectPath:  projectPath,
-		Runtime:      t.Runtime,
-		Settings:     extSettings,
-		ReadOnlyPlan: readOnlyPlan,
-		CodexExe:     a.runtimeConfig("codex").Executable,
+		DataDir:            a.dataDir,
+		Worktree:           t.Worktree,
+		ProjectPath:        projectPath,
+		Runtime:            t.Runtime,
+		Settings:           extSettings,
+		ReadOnlyPlan:       readOnlyPlan,
+		ComputerUseEnabled: rtSettings.ComputerUse.Enabled,
+		EnableDesktopGuard: true,
+		CodexExe:           rtSettings.ConfigFor("codex").Executable,
 	})
 	if err != nil {
 		slog.Warn("materialize runtime isolation profile failed, falling back", "runtime", t.Runtime, "error", err)

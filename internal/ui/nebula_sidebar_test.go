@@ -219,13 +219,19 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 		t.Fatalf("expected zero vertical jump on live tool bar across command switch: y1=%.1f y2=%.1f", stop1.Bounds.Y, stop2.Bounds.Y)
 	}
 
-	// 4. User clicks the live bar to expand intermediate live steps on demand, then collapses back.
+	// 4. User clicks the live bar to expand intermediate live steps smoothly on demand, then collapses back.
 	if err := tt.Click("正在查 git"); err != nil {
 		t.Fatalf("click live work bar to expand: %v", err)
 	}
-	tt.Advance(240 * time.Millisecond)
-	if !tt.HasText("1 次搜索 · git 2") {
-		t.Fatalf("expected expanded live trace to reveal explore group on demand, texts=%v", tt.Texts())
+	tt.Frame()
+	if len(v.disclosureAnims) == 0 {
+		t.Fatal("expected clicking running live work bar to animate open via disclosureAnims")
+	}
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("已对“traceRow”进行搜索") || !tt.HasText("git status --short") || !tt.HasText("git diff --stat") {
+		t.Fatalf("expected expanded live trace to list all tools flat on demand, texts=%v", tt.Texts())
 	}
 	if dir != "" {
 		saveSnapshot(t, dir, "trace-motion-2-expanded", tt)
@@ -233,7 +239,9 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	if err := tt.Click("正在工作"); err != nil {
 		t.Fatalf("collapse live work bar: %v", err)
 	}
-	tt.Advance(240 * time.Millisecond)
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
 
 	// 5. Complete git diff and wait > 320ms -> calm 思考中 + 中断 remains anchored.
 	v.history[4].Status = "completed (0)"

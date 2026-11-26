@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -235,5 +236,114 @@ func TestStreamPacerBurstTableRevealsRowByRowWithoutRawLinks(t *testing.T) {
 	}
 	if transitions < 3 {
 		t.Fatalf("expected multi-step smooth row-by-row reveal, got only %d step(s)", transitions)
+	}
+}
+
+func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	thID := s.selected
+	const liveRunID = "run-scroll-no-replay"
+	s.snapshot.Runs = nil
+	v := s.session(thID)
+	v.history = nil
+	seq := int64(1)
+	// Seed 22 distinct completed turns so scrolling to the top truly unmounts the bottom live row in ui.List.
+	for i := range 22 {
+		rid := fmt.Sprintf("run-old-%d", i)
+		s.snapshot.Runs = append(s.snapshot.Runs, domain.Run{
+			ID: rid, ThreadID: thID, Kind: "agent", State: domain.Completed,
+			StartedAt: now.Add(-time.Duration(500-i*10) * time.Second), FinishedAt: now.Add(-time.Duration(495-i*10) * time.Second),
+		})
+		v.history = append(v.history,
+			domain.Entry{Seq: seq, ID: fmt.Sprintf("old/in-%d", i), RunID: rid, Kind: "input", Title: "User", Text: fmt.Sprintf("历史提问第 %d 轮", i)},
+			domain.Entry{Seq: seq + 1, ID: fmt.Sprintf("old/a-%d", i), RunID: rid, Kind: "assistant", Title: "Codex", Status: "completed",
+				Text: fmt.Sprintf("历史回复第 %d 轮：这是一段足够长的内容用于把时间线撑开，确保滚动到顶部时底部行会被虚拟列表卸载。", i)},
+		)
+		seq += 2
+	}
+	s.snapshot.Runs = append(s.snapshot.Runs, domain.Run{
+		ID: liveRunID, ThreadID: thID, Kind: "agent", State: domain.Running, StartedAt: now.Add(-30 * time.Second),
+	})
+	v.history = append(v.history,
+		domain.Entry{Seq: seq, ID: "live/in", RunID: liveRunID, Kind: "input", Title: "User", Text: "运行全量测试"},
+		domain.Entry{Seq: seq + 1, ID: "live/tool", RunID: liveRunID, Kind: "tool", Title: "Shell · go test ./internal/ui", Status: "completed (0)",
+			StartedAt: now.Add(-20 * time.Second), EndedAt: now.Add(-5 * time.Second)},
+	)
+	seq += 2
+
+	tt := ui.NewTester(s.view, 1200, 720)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+
+	// 1. Live streaming assistant message arrives and smoothly finishes revealing.
+	const initialText = "正在运行 `internal/ui` 全量回归测试以确认全部动画与布局测试通过，等待结果返回。"
+	v.history = append(v.history, domain.Entry{
+		Seq: seq, ID: "live/asst", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "inProgress",
+		Text: initialText,
+	})
+	s.timelineCache.rows = nil
+	tt.Frame()
+	// Advance until initial reveal + 680ms ink fade settle completely.
+	for range 90 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("等待结果返回。") {
+		t.Fatalf("expected initial live assistant message fully revealed, texts=%v", tt.Texts())
+	}
+	st := s.markdownStreamState(thID, "live/asst/md")
+	if !st.seenBefore || st.pacer.shown != len(initialText) {
+		t.Fatalf("expected persistent stream state recorded full text (seen=%v shown=%d/%d)", st.seenBefore, st.pacer.shown, len(initialText))
+	}
+
+	// 2. Scroll far up so ui.List unmounts the bottom live assistant row!
+	for range 12 {
+		tt.Scroll(640, 360, 0, -900)
+	}
+	tt.Frame()
+	if tt.HasText("等待结果返回。") {
+		t.Fatal("expected scrolling to top to unmount the bottom live assistant row from ui.List viewport")
+	}
+
+	// 3. Scroll all the way back down to remount the live assistant row while the run is STILL Running.
+	for range 14 {
+		tt.Scroll(640, 360, 0, 900)
+	}
+	tt.Frame()
+
+	// On the VERY FIRST remount frame, ALL already-shown text must appear immediately with ZERO replay/fade!
+	if !tt.HasText("正在运行") || !tt.HasText("等待结果返回。") {
+		t.Fatalf("remounted already-shown assistant text must render immediately without re-typing from char 0, texts=%v", tt.Texts())
+	}
+	if !st.fadeUntil.IsZero() {
+		t.Fatalf("remounted already-shown text must NOT restart ink-fade animation (fadeUntil=%v)", st.fadeUntil)
+	}
+	if st.pacer.pacingPrev {
+		t.Fatal("remounted already-shown text must NOT restart streamPacer pacing")
+	}
+
+	// 4. Subsequent genuinely NEW tokens arriving on the same live message must STILL animate smoothly!
+	const appended = " 测试已全部通过！"
+	v.history[len(v.history)-1].Text = initialText + appended
+	s.timelineCache.rows = nil
+	tt.Frame()
+	tt.Advance(16 * time.Millisecond)
+	if st.fadeUntil.IsZero() {
+		t.Fatal("expected genuinely new tokens arriving after remount to still animate smoothly")
+	}
+	for range 70 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("测试已全部通过！") {
+		t.Fatalf("expected newly appended tokens to finish revealing cleanly, texts=%v", tt.Texts())
 	}
 }

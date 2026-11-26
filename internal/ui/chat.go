@@ -591,18 +591,14 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	queued := s.queuedAgentRuns(t.ID)
 	activeRun, hasActive := s.active(t.ID)
 
-	// Reserve clean bottom scroll inset so the newest message rests above the
-	// floating frosted-glass composer while older content scrolls transparently
-	// right behind the composer, floating plan capsule, and jump-to-bottom pill.
+	// Reserve Codex-style comfortable bottom scroll inset above the floating
+	// frosted-glass composer (~132px tall) so replies, interrupted/changes cards,
+	// and queued bubbles all rest with ~54px of breathing room above the card border.
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	bottomInset := float32(76)
 	if t.TaskID == "" {
-		bottomInset = 156
-		if len(view.history) > 0 || hasActive || len(queued) > 0 {
-			bottomInset += 48
-		}
-		if len(view.attachments) > 0 {
-			bottomInset += 68
-		}
+		bottomInset = 186
+		bottomInset += s.composerAttachmentInset(c, "sess-"+t.ID, view.attachments, reduceMotion)
 	}
 	if len(s.snapshot.Approvals) > 0 {
 		extra := float32(240)
@@ -621,17 +617,18 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	}
 	conversation := ui.Column(c.Key(t.ID + "/conversation")).Grow(1).Fill().MinHeight(0).MinWidth(0).Background(convBg).Clip()
 	view.sentMessage.lift = 0
-	if t.TaskID == "" && len(s.snapshot.Approvals) == 0 && view.sentMessageIsLatest(queued) {
-		// Keep the higher landing position after the animation settles. Use
-		// the pane's height so the composer and terminal drawer can share space.
-		const maxLift, minTimelineRoom = 96, 264
+	isImmediateLaunching := len(queued) == 1 && queued[0].ID == view.sentMessage.runID && view.sentMessage.expectImmediate && !hasActive
+	if t.TaskID == "" && len(s.snapshot.Approvals) == 0 && !view.sentMessage.hasMedia && (len(queued) == 0 || isImmediateLaunching) && view.sentMessageIsLatest(queued) {
+		// Give a newly sent text turn generous breathing room above the composer for the
+		// incoming response; media/image bubbles already carry substantial visual height and
+		// rest directly at the clean ~54px gap without mid-flight lift jumps.
+		const maxLift, minTimelineRoom = 48, 300
 		height := conversation.LayoutBounds().H
 		view.sentMessage.lift = min(maxLift, max(0, height-bottomInset-minTimelineRoom))
 		bottomInset += view.sentMessage.lift
 	}
 
 	conversation.Children(func() {
-		reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 		if s.isTimelineLoading(view, queued, hasActive) {
 			s.conversationLoadingSkeleton(c, p, view, bottomInset, reduceMotion)
 		} else {
@@ -955,6 +952,7 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 		// Single critically-damped scroll-glide controller (no child height-clip springs fighting it).
 		v.list.FollowAnimation = &ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0}}
 	}
+	s.syncQueuePromotions(c, v, queued, reduceMotion)
 	s.syncLiveEntryArrivals(v, reduceMotion)
 	s.syncOlderHistoryReveal(c, v, reduceMotion)
 	s.syncTurnSettleStates(c, t, v, reduceMotion)
@@ -992,7 +990,7 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			topPad = 70
 		}
 	}
-	ui.List(c.Key("timeline"), &v.list, total, func(i int) {
+	listEl := ui.List(c.Key("timeline"), &v.list, total, func(i int) {
 		chatLane(c, func() {
 			if hasOlder && i == 0 {
 				s.loadEarlierMessagesRow(c, p, t, v, reduceMotion)
@@ -1025,6 +1023,19 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 		})
 	}).Grow(1).MinHeight(0).Fill().Padding(topPad, 22, bottomInset, 22).
 		TrackScroll(&v.timelineScroll).Label(s.tr("Conversation"))
+
+	// Keep the timeline pinned at the bottom across viewport resizes (e.g. toggling the
+	// bottom terminal drawer) when the user was already resting at the end.
+	if curH := listEl.LayoutBounds().H; curH > 0 {
+		if v.listLastH > 0 && (curH < v.listLastH-1 || curH > v.listLastH+1) {
+			if v.listPinnedEnd {
+				v.list.ScrollToEnd()
+			}
+		} else {
+			v.listPinnedEnd = v.list.AtEnd()
+		}
+		v.listLastH = curH
+	}
 }
 
 func (v *sessionView) timelineScrolling(c *ui.Context) bool {

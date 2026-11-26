@@ -34,6 +34,9 @@ func Run(args []string) error {
 	if mode == "hook-shim" {
 		os.Exit(runHookShim(args))
 	}
+	if mode == "guard-desktop-input" {
+		os.Exit(runGuardDesktopInput(args))
+	}
 	attachConsoleIfNeeded(mode, args)
 
 	var dataDir string
@@ -73,12 +76,14 @@ func Run(args []string) error {
 		return runDaemon(ctx, dir, adapters, parentPipe)
 	case "mcp":
 		return tools.Serve(ctx, client, os.Getenv(agent.ToolTokenEnv))
+	case "computer-mcp":
+		return tools.ServeComputer(ctx, client, os.Getenv(agent.ToolTokenEnv), os.Getenv(agent.ThreadIDEnv))
 	case "doctor":
 		return runDoctor(ctx, dir, client, adapters)
 	case "ctl":
 		return runCtl(ctx, client, *commandID, flags.Args())
 	default:
-		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, hook-shim, doctor or ctl", mode)
+		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, computer-mcp, hook-shim, guard-desktop-input, doctor or ctl", mode)
 	}
 }
 
@@ -96,7 +101,7 @@ func stripLaunchArgs(args []string) []string {
 }
 
 func attachConsoleIfNeeded(mode string, args []string) {
-	if mode != "gui" && mode != "daemon" && mode != "mcp" {
+	if mode != "gui" && mode != "daemon" && mode != "mcp" && mode != "computer-mcp" {
 		platform.AttachParentConsole()
 		return
 	}

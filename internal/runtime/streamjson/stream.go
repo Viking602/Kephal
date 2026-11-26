@@ -286,9 +286,17 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
 	fullArgs = append(fullArgs, resolved.PrefixArgs...)
 	fullArgs = append(fullArgs, args...)
-	envOverrides := spec.Config.Env
+	envOverrides := append([]domain.EnvVar(nil), spec.Config.Env...)
 	if applyProfile && len(spec.Profile.Env) > 0 {
-		envOverrides = append(append([]domain.EnvVar(nil), spec.Config.Env...), spec.Profile.Env...)
+		envOverrides = append(envOverrides, spec.Profile.Env...)
+	}
+	if spec.Tools != nil {
+		if spec.Tools.Token != "" {
+			envOverrides = append(envOverrides, domain.EnvVar{Key: agent.ToolTokenEnv, Value: spec.Tools.Token})
+		}
+		if spec.Tools.ThreadID != "" {
+			envOverrides = append(envOverrides, domain.EnvVar{Key: agent.ThreadIDEnv, Value: spec.Tools.ThreadID})
+		}
 	}
 	env := childEnv(envOverrides)
 

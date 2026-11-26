@@ -722,18 +722,49 @@ func isStreamASCIIWordByte(r rune) bool {
 }
 
 type chatMarkdownViewState struct {
-	opts      mmd.Options
-	pacer     streamPacer
-	lastLen   int
-	fadeUntil time.Time
-	dark      bool
-	spring    bool
-	muted     bool
-	fontSize  float32
-	lineH     float32
-	uiFont    string
-	codeFont  string
-	set       bool
+	opts     mmd.Options
+	dark     bool
+	spring   bool
+	muted    bool
+	fontSize float32
+	lineH    float32
+	uiFont   string
+	codeFont string
+	set      bool
+}
+
+// chatMarkdownStreamState persists across ui.List virtualization unmounts and remounts
+// so scrolling up and back down never replays streamPacer or ink-fade animations on text
+// the user has already seen.
+type chatMarkdownStreamState struct {
+	pacer      streamPacer
+	lastLen    int
+	fadeUntil  time.Time
+	seenBefore bool
+}
+
+func (s *desktop) markdownStreamState(threadID, key string) *chatMarkdownStreamState {
+	if s.mdStreamStates == nil {
+		s.mdStreamStates = make(map[string]*chatMarkdownStreamState, 64)
+	}
+	fullKey := threadID + "\x00" + key
+	if st, ok := s.mdStreamStates[fullKey]; ok {
+		return st
+	}
+	if len(s.mdStreamStates) > 2048 {
+		// Evict entries that are no longer actively fading to keep memory bounded.
+		for k, v := range s.mdStreamStates {
+			if v.fadeUntil.IsZero() && !v.pacer.pacingPrev {
+				delete(s.mdStreamStates, k)
+				if len(s.mdStreamStates) <= 1024 {
+					break
+				}
+			}
+		}
+	}
+	st := &chatMarkdownStreamState{}
+	s.mdStreamStates[fullKey] = st
+	return st
 }
 
 // chatMarkdownRevealed reports whether a chatMarkdown element has finished both
@@ -933,13 +964,26 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	now := c.Now()
 	normSrc := normalizeMarkdownDirectives(src)
+
+	// Detect ui.List unmount -> remount: if this markdown entry was already rendered before
+	// (persist.seenBefore) and its DOM/element node just mounted fresh (firstMount), snap all
+	// already-present text immediately with zero re-typing or ink-fade replay.
+	mounted := ui.Local(root, "chat-md-mounted", func() *bool { b := false; return &b })
+	firstMount := !**mounted
+	**mounted = true
+	persist := s.markdownStreamState(t.ID, key)
+	remounted := firstMount && persist.seenBefore
+	if len(normSrc) > 0 {
+		persist.seenBefore = true
+	}
+
 	displaySrc := normSrc
 	pacing := false
 	snapped := false
-	snapNow := s.bgResumeSnap
-	usePacer := p.Smoothing == lmarkdown.Silky || p.Animated || (*st).pacer.liveSeen
+	snapNow := s.bgResumeSnap || remounted
+	usePacer := p.Smoothing == lmarkdown.Silky || p.Animated || persist.pacer.liveSeen
 	if usePacer {
-		displaySrc, pacing, snapped = (*st).pacer.stepWithOpts(now, normSrc, p.Animated, reduceMotion, snapNow)
+		displaySrc, pacing, snapped = persist.pacer.stepWithOpts(now, normSrc, p.Animated, reduceMotion, snapNow)
 		if pacing {
 			c.AnimationFrame()
 		}
@@ -956,13 +1000,13 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 		reveal.Fade = 680 * time.Millisecond
 	}
 	if reduceMotion || snapped || snapNow {
-		(*st).fadeUntil = time.Time{}
+		persist.fadeUntil = time.Time{}
 		reveal = mmd.Reveal{Unit: mmd.AtOnce, Fade: -1}
-	} else if pacing || (len(displaySrc) > (*st).lastLen && (p.Animated || (*st).pacer.liveSeen)) {
-		(*st).fadeUntil = now.Add(reveal.Fade)
+	} else if pacing || (len(displaySrc) > persist.lastLen && (p.Animated || persist.pacer.liveSeen)) {
+		persist.fadeUntil = now.Add(reveal.Fade)
 	}
-	(*st).lastLen = len(displaySrc)
-	fading := !reduceMotion && !(*st).fadeUntil.IsZero() && now.Before((*st).fadeUntil)
+	persist.lastLen = len(displaySrc)
+	fading := !reduceMotion && !persist.fadeUntil.IsZero() && now.Before(persist.fadeUntil)
 	if fading {
 		c.AnimationFrame()
 	}

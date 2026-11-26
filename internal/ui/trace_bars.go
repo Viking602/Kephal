@@ -28,12 +28,13 @@ const (
 )
 
 type nowLineInfo struct {
-	kind        nowLineKind
-	subText     string
-	phase       orbPhase
-	runningSubs []subagentPanelItem
-	toolIcon    *ui.SVG
-	verbRunning string
+	kind         nowLineKind
+	subText      string
+	phase        orbPhase
+	runningSubs  []subagentPanelItem
+	toolIcon     *ui.SVG
+	verbRunning  string
+	activeToolID string
 }
 
 // isReasoningEntryLive reports whether a reasoning entry is currently streaming
@@ -175,12 +176,13 @@ func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []d
 			}
 		}
 		return nowLineInfo{
-			kind:        nowKindExec,
-			subText:     strings.Join(parts, " · "),
-			phase:       toolCategoryOrbPhase(pt),
-			runningSubs: runningSubs,
-			toolIcon:    pt.Icon,
-			verbRunning: pt.VerbRunning,
+			kind:         nowKindExec,
+			subText:      strings.Join(parts, " · "),
+			phase:        toolCategoryOrbPhase(pt),
+			runningSubs:  runningSubs,
+			toolIcon:     pt.Icon,
+			verbRunning:  pt.VerbRunning,
+			activeToolID: target.ID,
 		}
 	}
 
@@ -371,16 +373,70 @@ func segmentLeadEntryID(row timelineRow) string {
 	return ""
 }
 
-// liveSegmentAppearProgress returns a 0→1 ease-out entrance progress over 240ms for a
-// newly arriving live tool segment, working reliably across ui.List row boundaries where
-// MyGo's ElementTransition.Enter does not trigger on newly mounted parents.
-func (s *desktop) liveSegmentAppearProgress(c *ui.Context, v *sessionView, row timelineRow, reduceMotion bool) float32 {
-	if reduceMotion || s.bgResumeSnap || s.windowHidden || v == nil || len(row.folded) == 0 {
-		return 1
+type liveToolBarSnapshot struct {
+	kind          nowLineKind
+	icon          *ui.SVG
+	verb          string
+	verbAndSepW   float32
+	hadSpringTint bool
+}
+
+type toolBarSettleAnim struct {
+	snap      liveToolBarSnapshot
+	startedAt time.Time
+}
+
+func estimateLiveVerbAndSepWidth(verb string) float32 {
+	var w float32
+	for _, r := range verb {
+		if r > 0x7F {
+			w += 12.5
+		} else {
+			w += 7.0
+		}
 	}
+	return max(w+18, 34)
+}
+
+// liveSegmentAppearProgress returns a (raw, eased) 0→1 entrance progress for a newly arriving
+// live tool segment (280ms) or post-thinking/post-tool live indicator (240ms).
+// If a live-tail/ indicator was already visible at the same slot right before the first tool
+// arrived, the new segment inherits that stationary bar seamlessly (skipping height collapse
+// and triggering an in-place vertical slot flip instead).
+func (s *desktop) liveSegmentAppearProgress(c *ui.Context, v *sessionView, row timelineRow, reduceMotion bool) (float32, float32) {
+	if reduceMotion || s.bgResumeSnap || s.windowHidden || v == nil {
+		return 1, 1
+	}
+	now := c.Now()
+	// Standalone live-tail indicator below a settled thought/tool unfolds smoothly over 240ms.
+	if len(row.folded) == 0 {
+		if !row.afterReasoning && !row.afterToolSeg {
+			return 1, 1
+		}
+		if v.liveTailAppear == nil {
+			v.liveTailAppear = make(map[string]time.Time, 4)
+		}
+		lastSeen := v.liveTailSeenAt[row.runID]
+		at, ok := v.liveTailAppear[row.runID]
+		if !ok || lastSeen.IsZero() || now.Sub(lastSeen) > 150*time.Millisecond {
+			if !ok || now.Sub(at) > 150*time.Millisecond {
+				at = now
+				v.liveTailAppear[row.runID] = at
+			}
+		}
+		const tailDur = 240 * time.Millisecond
+		el := now.Sub(at)
+		if el >= tailDur {
+			return 1, 1
+		}
+		raw := clamp01(float32(el) / float32(tailDur))
+		c.AnimationFrame()
+		return raw, ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(raw)
+	}
+
 	leadID := segmentLeadEntryID(row)
 	if leadID == "" {
-		return 1
+		return 1, 1
 	}
 	arrived := v.liveArrived[leadID]
 	key := "tool-appear/" + leadID
@@ -389,21 +445,32 @@ func (s *desktop) liveSegmentAppearProgress(c *ui.Context, v *sessionView, row t
 	}
 	at, ok := s.msgAppear[key]
 	if !ok {
-		if arrived {
-			at = c.Now()
+		// If live-tail/ was just rendered in this exact slot, seamlessly take over the
+		// stationary bar with an in-place vertical slot flip instead of bouncing height 26->0->26.
+		if lastTail := v.liveTailSeenAt[row.runID]; !lastTail.IsZero() && now.Sub(lastTail) < 150*time.Millisecond {
+			at = time.Time{}
+			if v.segInheritedTail == nil {
+				v.segInheritedTail = make(map[string]string, 4)
+			}
+			v.segInheritedTail[row.key] = v.liveTailVerb[row.runID]
+			delete(v.liveTailSeenAt, row.runID)
+			delete(v.liveTailAppear, row.runID)
+		} else if arrived {
+			at = now
 		}
 		s.msgAppear[key] = at
 	}
 	if at.IsZero() {
-		return 1
+		return 1, 1
 	}
-	const dur = 240 * time.Millisecond
-	el := c.Now().Sub(at)
+	const dur = 280 * time.Millisecond
+	el := now.Sub(at)
 	if el >= dur {
-		return 1
+		return 1, 1
 	}
+	raw := clamp01(float32(el) / float32(dur))
 	c.AnimationFrame()
-	return ui.EaseOut(clamp01(float32(el) / float32(dur)))
+	return raw, ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(raw)
 }
 
 // v1LiveWorkBar renders the unified collapsed-by-default live progress bar for an active turn.
@@ -447,49 +514,55 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 	targetVerb := s.liveBarVerbLabel(info, zh)
 	targetSub := info.subText
 	targetIcon := info.toolIcon
+	targetToolID := info.activeToolID
 
-	appearK := s.liveSegmentAppearProgress(c, v, row, reduceMotion)
+	appearRaw, appearK := s.liveSegmentAppearProgress(c, v, row, reduceMotion)
 	appearBox := ui.Box(c.Key(row.key + "/appear")).FillWidth()
 	if appearK < 0.999 && !open {
-		appearBox.ClipY().Height(26 * appearK).Opacity(appearK)
+		appearBox.ClipY().Height(26 * appearK).Opacity(ui.EaseOut(clamp01(appearRaw * 1.5)))
 	}
 
 	appearBox.Children(func() {
-		wrapTr := traceRowEnterTransition(p, reduceMotion, true)
+		// Exit-only collapse transition on wrap so appearBox owns the single smooth 280ms
+		// entrance glide (avoiding double opacity fading and double height clipping).
+		wrapTr := ui.ElementTransition{Duration: -1}
 		if row.isSegment || row.afterReasoning || row.afterToolSeg {
 			wrapTr = traceCollapseTransition(p, reduceMotion)
+			wrapTr.Enter = nil
 		}
-		wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).
+		wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).Shrink(0).
 			Transition(wrapTr)
 		if appearK < 0.999 && !open {
-			wrap.Translate(0, (1-appearK)*-5)
+			wrap.Translate(0, -26*(1-appearK))
 		}
 
-		// Anti-strobe 320ms dwell so rapid back-to-back commands morph smoothly without flickering,
-		// and brief empty-thinking gaps between tools don't flash "思考中".
+		// Anti-strobe dwell so rapid back-to-back commands stay calm on ONE bar, and brief
+		// inter-tool LLM gaps (<420ms) hold the active verb until the next tool rolls in.
 		type liveBarDwellState struct {
 			initialized bool
 			kind        nowLineKind
 			verb        string
 			subText     string
 			toolIcon    *ui.SVG
+			toolID      string
 			switchedAt  time.Time
 			dipSince    time.Time
 		}
 		st := ui.Local(wrap, "live-bar-dwell:"+run.ID, func() liveBarDwellState {
 			return liveBarDwellState{}
 		})
-		const minDwell = 320 * time.Millisecond
-		const thinkDipDwell = 280 * time.Millisecond
+		const minDwell = 280 * time.Millisecond
+		const thinkDipDwell = 420 * time.Millisecond
 		if !st.initialized || reduceMotion || targetKind == nowKindWait {
 			st.initialized = true
 			st.kind = targetKind
 			st.verb = targetVerb
 			st.subText = targetSub
 			st.toolIcon = targetIcon
+			st.toolID = targetToolID
 			st.switchedAt = now
 			st.dipSince = time.Time{}
-		} else if st.kind != targetKind || st.verb != targetVerb || st.subText != targetSub {
+		} else if st.kind != targetKind || st.verb != targetVerb || st.subText != targetSub || (targetKind == nowKindExec && targetToolID != "" && st.toolID != targetToolID) {
 			since := now.Sub(st.switchedAt)
 			if since < minDwell {
 				c.After(minDwell - since)
@@ -504,6 +577,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 					st.verb = targetVerb
 					st.subText = targetSub
 					st.toolIcon = targetIcon
+					st.toolID = ""
 					st.switchedAt = now
 					st.dipSince = time.Time{}
 				}
@@ -512,6 +586,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				st.verb = targetVerb
 				st.subText = targetSub
 				st.toolIcon = targetIcon
+				st.toolID = targetToolID
 				st.switchedAt = now
 				st.dipSince = time.Time{}
 			}
@@ -523,12 +598,17 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 		shownVerb := st.verb
 		shownSub := st.subText
 		shownIcon := st.toolIcon
+		shownToolID := st.toolID
 
 		// When the user expands the live bar to watch steps below, switch the header to a
 		// neutral turn-level "正在工作" label + spinner so the live step's verb ("思考中" / "正在测试")
 		// is never duplicated across the header and the active child row right below it.
 		barVerb := shownVerb
 		barIconKind := shownKind
+		barFlipSig := string(barIconKind) + "|" + barVerb
+		if barIconKind == nowKindExec && shownToolID != "" {
+			barFlipSig += "|" + shownToolID
+		}
 		if open && shownKind != nowKindWait {
 			if zh {
 				barVerb = "正在工作"
@@ -536,70 +616,147 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 				barVerb = s.tr("Working")
 			}
 			barIconKind = nowKindWrite
+			barFlipSig = "open|" + barVerb
+		}
+
+		// Silky vertical slot-flip state for ONLY the active tool icon + verb so consecutive
+		// tools roll cleanly in place on the same bar with zero layout jumps.
+		type liveToolFlipState struct {
+			seeded    bool
+			curSig    string
+			curKind   nowLineKind
+			curVerb   string
+			curIcon   *ui.SVG
+			prevKind  nowLineKind
+			prevVerb  string
+			prevIcon  *ui.SVG
+			flipStart time.Time
+		}
+		flip := ui.Local(wrap, "live-tool-flip:"+row.key, func() liveToolFlipState {
+			return liveToolFlipState{}
+		})
+		const toolFlipDur = 220 * time.Millisecond
+		if !flip.seeded || reduceMotion {
+			flip.seeded = true
+			flip.curSig = barFlipSig
+			flip.curKind = barIconKind
+			flip.curVerb = barVerb
+			flip.curIcon = shownIcon
+			flip.flipStart = time.Time{}
+			if !reduceMotion && v != nil && row.isSegment {
+				if prevVerb, inherited := v.segInheritedTail[row.key]; inherited {
+					delete(v.segInheritedTail, row.key)
+					if prevVerb != "" && prevVerb != barVerb {
+						flip.prevKind = nowKindThink
+						flip.prevVerb = prevVerb
+						flip.prevIcon = nil
+						flip.flipStart = now
+					}
+				}
+			}
+		} else if flip.curSig != barFlipSig {
+			flip.prevKind = flip.curKind
+			flip.prevVerb = flip.curVerb
+			flip.prevIcon = flip.curIcon
+			flip.curSig = barFlipSig
+			flip.curKind = barIconKind
+			flip.curVerb = barVerb
+			flip.curIcon = shownIcon
+			flip.flipStart = now
+		}
+
+		flipRaw := float32(1)
+		flipActive := false
+		if !reduceMotion && !flip.flipStart.IsZero() {
+			el := now.Sub(flip.flipStart)
+			if el < toolFlipDur {
+				flipRaw = clamp01(float32(el) / float32(toolFlipDur))
+				flipActive = true
+				c.AnimationFrame()
+			} else {
+				flip.flipStart = time.Time{}
+			}
 		}
 
 		if shownKind == nowKindWait {
 			wrap.Padding(0, 0, 0, 8).BorderWidth(0, 0, 0, 2).BorderColor(p.WaitAccent)
 		}
 
-		icTr := traceIconCrossfadeTransition(p, reduceMotion)
+		renderFlipEntry := func(slotKey string, kind nowLineKind, icon *ui.SVG, verb string, liveShimmer bool) {
+			ui.Box(c.Key(slotKey + "/ic")).Size(20, 20).Center().Shrink(0).Children(func() {
+				switch kind {
+				case nowKindWait:
+					ui.Icon(c, lucide.Clock()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.WaitAccent).Shrink(0)
+				case nowKindThink:
+					if (row.afterReasoning || row.afterToolSeg || expandable) && stats.Steps > 0 {
+						v1SpinningLoaderIcon(c, slotKey+"/spin", 12.5, p.RunAccent.Alpha(0.85), reduceMotion)
+					} else if (row.afterReasoning || row.afterToolSeg) && !expandable {
+						v1SpinningLoaderIcon(c, slotKey+"/spin", 12.5, p.RunAccent.Alpha(0.85), reduceMotion)
+					} else {
+						v1LiveStepIcon(c, slotKey+"/think", lucide.Sparkles(), 13, p.RunAccent, reduceMotion)
+					}
+				case nowKindExec:
+					ic := icon
+					if ic == nil {
+						ic = lucide.Terminal()
+					}
+					v1LiveStepIcon(c, slotKey+"/exec", ic, 13, p.RunAccent, reduceMotion)
+				default:
+					v1SpinningLoaderIcon(c, slotKey+"/spin", 13, p.RunAccent, reduceMotion)
+				}
+			})
+			waiting := kind == nowKindWait
+			lblFg := p.TextMuted
+			if waiting {
+				lblFg = p.WaitAccent
+			}
+			liveText(c, slotKey+"/lbl", verb, liveShimmer && !waiting, reduceMotion).
+				FontSize(12.5).FontWeight(450).TextColor(lblFg).SingleLine().Shrink(0)
+		}
+
+		var slotClipW float32
 		wrap.Children(func() {
 			renderContents := func(prog float32) {
-				// 1. Persistent 20x20 icon slot aligned on the same vertical gutter as reasoning & tool steps.
-				// When sitting directly beneath a settled reasoning block with no tools yet, use the calm
-				// loader instead of repeating the Sparkles glyph right under "✨ 思考了 N 秒".
-				ui.Box(c.Key(row.key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
-					switch barIconKind {
-					case nowKindWait:
-						ui.Box(c.Key(row.key+"/ic-wait")).Size(20, 20).Center().Transition(icTr).Children(func() {
-							ui.Icon(c, lucide.Clock()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.WaitAccent).Shrink(0)
-						})
-					case nowKindThink:
-						if (row.afterReasoning || row.afterToolSeg) && !expandable {
-							ui.Box(c.Key(row.key+"/ic-spin")).Size(20, 20).Center().Transition(icTr).Children(func() {
-								v1SpinningLoaderIcon(c, row.key+"/ic-spin-v", 12.5, p.RunAccent.Alpha(0.85), reduceMotion)
-							})
-						} else {
-							ui.Box(c.Key(row.key+"/ic-think")).Size(20, 20).Center().Transition(icTr).Children(func() {
-								v1LiveStepIcon(c, row.key+"/ic-think-v", lucide.Sparkles(), 13, p.RunAccent, reduceMotion)
+				// 1 & 2. Unified active icon + verb slot with smooth clipped vertical roller flip
+				// whenever a new tool starts (zero full-bar layout switch, zero height jitter).
+				slotClip := ui.Box(c.Key(row.key + "/flip-slot")).Height(22).Clip().Shrink(0)
+				slotClipW = slotClip.Bounds().W
+				slotClip.Children(func() {
+					if flipActive && flip.prevVerb != "" {
+						eased := ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(flipRaw)
+						outOp := 1 - ui.EaseOut(clamp01(flipRaw*1.65))
+						inOp := ui.EaseOut(clamp01(flipRaw * 1.45))
+
+						if outOp > 0.01 {
+							ui.Row(c.Key(row.key+"/flip-out")).Absolute().Top(0).Left(0).Height(22).
+								Gap(6).AlignItems(ui.Center).PassThrough().
+								Opacity(outOp).
+								TransformOrigin(0.5, 0.2).
+								Translate(0, -13*eased).
+								Scale(1, 1-0.28*eased).Children(func() {
+								renderFlipEntry(row.key+"/out", flip.prevKind, flip.prevIcon, flip.prevVerb, false)
 							})
 						}
-					case nowKindExec:
-						ic := shownIcon
-						if ic == nil {
-							ic = lucide.Terminal()
-						}
-						ui.Box(c.Key(row.key+"/ic-exec")).Size(20, 20).Center().Transition(icTr).Children(func() {
-							v1LiveStepIcon(c, row.key+"/ic-exec-v", ic, 13, p.RunAccent, reduceMotion)
+						ui.Row(c.Key(row.key+"/flip-in")).Height(22).
+							Gap(6).AlignItems(ui.Center).
+							Opacity(inOp).
+							TransformOrigin(0.5, 0.8).
+							Translate(0, 13*(1-eased)).
+							Scale(1, 0.72+0.28*eased).Children(func() {
+							renderFlipEntry(row.key+"/cur", flip.curKind, flip.curIcon, flip.curVerb, true)
 						})
-					default:
-						ui.Box(c.Key(row.key+"/ic-spin")).Size(20, 20).Center().Transition(icTr).Children(func() {
-							v1SpinningLoaderIcon(c, row.key+"/ic-spin-v", 13, p.RunAccent, reduceMotion)
+					} else {
+						ui.Row(c.Key(row.key+"/flip-cur")).Height(22).
+							Gap(6).AlignItems(ui.Center).Children(func() {
+							renderFlipEntry(row.key+"/cur", flip.curKind, flip.curIcon, flip.curVerb, true)
 						})
 					}
 				})
 
-				// 2. Status verb — calm editorial medium weight matching reasoning & settled receipts,
-				// shimmering subtly while active and solid amber while awaiting approval.
-				waiting := shownKind == nowKindWait
-				lblFg := p.TextMuted
-				if waiting {
-					lblFg = p.WaitAccent
-				}
-				lblEl := liveText(c, row.key+"/live-lbl", barVerb, !waiting, reduceMotion).
-					FontSize(12).FontWeight(540).TextColor(lblFg).SingleLine().Shrink(0)
-				if !reduceMotion {
-					lblEl.ContentTransition(traceTextMorph(false, false))
-				}
-
-				// 2b. Tabular elapsed timer + high-level tool/edit summary counts (never raw commands/paths).
+				// 2b. Stable metadata order matching settled tool chips:
+				//     调用了 N 个工具 · N 秒 · 编辑了 M 次 · × K 次失败 >
 				metaSep := func() {
 					ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.65)).SingleLine().Shrink(0)
-				}
-				if showDur {
-					metaSep()
-					ui.Text(c.Key(row.key+"/live-dur"), formatWorkDuration(shownDur, zh, true)).
-						FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 				}
 				if stats.Steps > 0 {
 					metaSep()
@@ -614,6 +771,11 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 					ui.Text(c.Key(row.key+"/live-steps"), toolTxt).FontSize(11.5).FontWeight(480).
 						FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 				}
+				if showDur {
+					metaSep()
+					ui.Text(c.Key(row.key+"/live-dur"), formatWorkDuration(shownDur, zh, true)).
+						FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				}
 				if stats.EditCalls > 0 {
 					metaSep()
 					editTxt := fmt.Sprintf("编辑了 %d 次", stats.EditCalls)
@@ -626,6 +788,26 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 					}
 					ui.Text(c.Key(row.key+"/live-edits"), editTxt).FontSize(11.5).FontWeight(480).
 						FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				}
+				if stats.RealFailures > 0 {
+					metaSep()
+					ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if stats.FailuresFixed {
+							lbl := fmt.Sprintf("%d 次失败 · 已修复", stats.RealFailures)
+							if !zh {
+								lbl = fmt.Sprintf("%d failed · fixed", stats.RealFailures)
+							}
+							ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+							ui.Text(c, lbl).FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+						} else {
+							lbl := fmt.Sprintf("%d 次失败", stats.RealFailures)
+							if !zh {
+								lbl = fmt.Sprintf("%d failed", stats.RealFailures)
+							}
+							ui.Icon(c, lucide.X()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.FailAccent).Shrink(0)
+							ui.Text(c, lbl).FontSize(11.5).FontWeight(500).FontFeatures("tnum").TextColor(p.FailAccent).SingleLine()
+						}
+					})
 				}
 
 				// 3. Mini subagent avatars when waiting on subagents
@@ -664,15 +846,22 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 					})
 				if bar.Hovered() {
 					bar.Background(p.SurfaceHover.Alpha(0.55))
-				} else if shownKind == nowKindExec && p.Spring {
-					bar.Background(p.RunAccent.Alpha(0.045))
+				} else if p.Spring {
+					// Calm steady tint across the entire active tool segment (never flashes on/off between tools).
+					bar.Background(p.RunAccent.Alpha(0.04))
+				}
+				if appearK < 0.999 && !open {
+					bar.TransformOrigin(0, 0.5).Scale(0.965+0.035*appearK, 0.94+0.06*appearK)
 				}
 				prog := bar.Animate("fold", boolToF32(open), 220*time.Millisecond)
 				bar.Children(func() { renderContents(prog) })
 			} else {
-				ui.Row(c.Key(row.key+"/bar")).Shrink(1).MinWidth(0).Height(26).Padding(0, 6, 0, 2).Gap(6).
-					AlignItems(ui.Center).Justify(ui.Start).
-					Children(func() { renderContents(0) })
+				bar := ui.Row(c.Key(row.key+"/bar")).Shrink(1).MinWidth(0).Height(26).Padding(0, 6, 0, 2).Gap(6).
+					AlignItems(ui.Center).Justify(ui.Start)
+				if appearK < 0.999 && !open {
+					bar.TransformOrigin(0, 0.5).Scale(0.965+0.035*appearK, 0.94+0.06*appearK)
+				}
+				bar.Children(func() { renderContents(0) })
 			}
 
 			ui.Spacer(c)
@@ -683,6 +872,37 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 			s.turnWarnings(c, p, row.key, row.warnings)
 			s.v1InterruptButton(c, p, run.ID, zh)
 		})
+
+		if v != nil {
+			if row.isSegment && len(row.folded) > 0 {
+				if v.liveToolBarSnap == nil {
+					v.liveToolBarSnap = make(map[string]liveToolBarSnapshot, 4)
+				}
+				verbAndSepW := estimateLiveVerbAndSepWidth(flip.curVerb)
+				if slotClipW > 28 {
+					// Exact span between icon right edge and "调用了 N 个工具" left edge minus bar's 6px gap:
+					// live has 6 + verbW + 6 + dotW(~4) + 6 = verbW + 22; settled has 6 -> delta = verbW + 16.
+					verbAndSepW = max(slotClipW-26+16, 30)
+				}
+				v.liveToolBarSnap[row.key] = liveToolBarSnapshot{
+					kind:          flip.curKind,
+					icon:          flip.curIcon,
+					verb:          flip.curVerb,
+					verbAndSepW:   verbAndSepW,
+					hadSpringTint: p.Spring,
+				}
+				delete(v.toolSettleAnims, row.key)
+			} else if len(row.folded) == 0 && strings.HasPrefix(row.key, "live-tail/") {
+				if v.liveTailSeenAt == nil {
+					v.liveTailSeenAt = make(map[string]time.Time, 4)
+				}
+				if v.liveTailVerb == nil {
+					v.liveTailVerb = make(map[string]string, 4)
+				}
+				v.liveTailSeenAt[row.runID] = now
+				v.liveTailVerb[row.runID] = flip.curVerb
+			}
+		}
 	})
 }
 
@@ -1128,7 +1348,12 @@ func (s *desktop) v1LiveTurnHeader(c *ui.Context, p palette, t domain.Thread, ro
 		lbl = "Worked for " + formatWorkDuration(dur, false, false)
 	}
 
-	ui.Column(c.Key(row.key + "/wrap")).FillWidth().Children(func() {
+	appearK, _ := s.messageAppear(c, row.key+"/hdr-appear", live, reduceMotion)
+	hdrWrap := ui.Column(c.Key(row.key + "/wrap")).FillWidth()
+	if appearK < 0.999 {
+		hdrWrap.Opacity(appearK).Translate(0, (1-appearK)*6)
+	}
+	hdrWrap.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Row(c.Key(row.key+"/bar")).Shrink(1).MinWidth(0).Height(26).Padding(0, 6, 0, 2).Gap(6).
 				AlignItems(ui.Center).Justify(ui.Start).Children(func() {
@@ -1219,6 +1444,39 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 	}
 
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	// Seamless live -> settled morph when a tool segment settles (e.g. Tool -> Thinking[2]):
+	// rolls the active tool icon into the settled wrench/fork icon, smoothly collapses the outgoing
+	// live verb + dot so "调用了 N 个工具" glides leftward into place instead of teleporting, and
+	// gently exhales the Spring pill tint over 260ms.
+	var settleAnim *toolBarSettleAnim
+	var settleRaw, settleEase float32
+	if row.isSegment && !showTurnDivider && v != nil {
+		if snap, hadLive := v.liveToolBarSnap[row.key]; hadLive {
+			delete(v.liveToolBarSnap, row.key)
+			if !reduceMotion && !s.bgResumeSnap && !s.windowHidden && stats.Steps > 0 {
+				if v.toolSettleAnims == nil {
+					v.toolSettleAnims = make(map[string]*toolBarSettleAnim, 4)
+				}
+				v.toolSettleAnims[row.key] = &toolBarSettleAnim{
+					snap:      snap,
+					startedAt: c.Now(),
+				}
+			}
+		}
+		if anim := v.toolSettleAnims[row.key]; anim != nil {
+			const settleDur = 260 * time.Millisecond
+			el := c.Now().Sub(anim.startedAt)
+			if reduceMotion || s.bgResumeSnap || s.windowHidden || el >= settleDur {
+				delete(v.toolSettleAnims, row.key)
+			} else {
+				settleAnim = anim
+				settleRaw = clamp01(float32(el) / float32(settleDur))
+				settleEase = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(settleRaw)
+				c.AnimationFrame()
+			}
+		}
+	}
+
 	renderRow := func(headerRow ui.Element) {
 		headerRow.Children(func() {
 			metaSep := func() {
@@ -1237,25 +1495,59 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 			icTr := traceIconCrossfadeTransition(p, reduceMotion)
 
 			renderContents := func(prog float32) {
-				// Shared ic-slot & live-lbl keys with v1LiveWorkBar so a live tool segment morphs
-				// smoothly in place (190ms icon crossfade + 280ms shimmer ease-out + verb crossfade)
-				// instead of remounting and flashing when its command finishes.
-				ui.Box(c.Key(row.key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
-					ui.Box(c.Key(row.key+"/ic-done")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						if row.isSegment {
-							if stats.Steps == 0 && stats.ThoughtCount > 0 {
-								ui.Icon(c, lucide.Sparkles()).Size(12.5, 12.5).FontSize(12.5).TextColor(reasoningNarrationIcon(p)).Shrink(0)
-							} else {
-								ui.Icon(c, s.segmentLeadIcon(row.folded)).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
+				if settleAnim != nil {
+					outOp := 1 - ui.EaseOut(clamp01(settleRaw*1.7))
+					inOp := ui.EaseOut(clamp01(settleRaw * 1.45))
+					// Group icon + collapsing verb inside ONE Gap(0) slot so when collapseW hits 0
+					// there is zero 6px gap pop between the icon and "调用了 N 个工具".
+					ui.Row(c.Key(row.key+"/ic-settle-group")).Gap(0).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Box(c.Key(row.key+"/ic-slot")).Size(20, 22).Clip().Shrink(0).Children(func() {
+							if outOp > 0.01 {
+								ui.Box(c.Key(row.key+"/ic-settle-out")).Absolute().Top(0).Left(0).Size(20, 22).Center().
+									PassThrough().Opacity(outOp).
+									TransformOrigin(0.5, 0.2).Translate(0, -12*settleEase).Scale(1, 1-0.25*settleEase).Children(func() {
+									ic := settleAnim.snap.icon
+									if settleAnim.snap.kind == nowKindThink || ic == nil {
+										ic = lucide.Loader()
+									}
+									ui.Icon(c, ic).Size(12.5, 12.5).FontSize(12.5).TextColor(p.RunAccent.Alpha(0.85)).Shrink(0)
+								})
 							}
-						} else {
-							runtimeLogo(c, t.Runtime, 13.5)
+							ui.Box(c.Key(row.key+"/ic-settle-in")).Size(20, 22).Center().
+								Opacity(inOp).
+								TransformOrigin(0.5, 0.8).Translate(0, 12*(1-settleEase)).Scale(1, 0.75+0.25*settleEase).Children(func() {
+								ui.Icon(c, s.segmentLeadIcon(row.folded)).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
+							})
+						})
+						if collapseW := settleAnim.snap.verbAndSepW * (1 - settleEase); collapseW > 0.25 && settleAnim.snap.verb != "" {
+							verbOutOp := 1 - ui.EaseOut(clamp01(settleRaw*2.5))
+							ui.Box(c.Key(row.key+"/settle-verb-collapse")).Width(collapseW).Height(22).Clip().Shrink(0).Children(func() {
+								ui.Row(c).Height(22).Padding(0, 0, 0, 6).Gap(6).AlignItems(ui.Center).
+									Opacity(verbOutOp).Translate(0, -7*settleEase).Children(func() {
+									ui.Text(c, settleAnim.snap.verb).FontSize(12.5).FontWeight(450).TextColor(p.TextMuted).SingleLine().Shrink(0)
+									ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.65)).SingleLine().Shrink(0)
+								})
+							})
 						}
 					})
-				})
+				} else {
+					ui.Box(c.Key(row.key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+						ui.Box(c.Key(row.key+"/ic-done")).Size(20, 20).Center().Transition(icTr).Children(func() {
+							if row.isSegment {
+								if stats.Steps == 0 && stats.ThoughtCount > 0 {
+									ui.Icon(c, lucide.Sparkles()).Size(12.5, 12.5).FontSize(12.5).TextColor(reasoningNarrationIcon(p)).Shrink(0)
+								} else {
+									ui.Icon(c, s.segmentLeadIcon(row.folded)).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
+								}
+							} else {
+								runtimeLogo(c, t.Runtime, 13.5)
+							}
+						})
+					})
+				}
 
 				lblEl := liveText(c, row.key+"/live-lbl", leadLbl, false, reduceMotion).
-					FontSize(12).FontWeight(540).FontFeatures("tnum").TextColor(titleCol).SingleLine().Shrink(0)
+					FontSize(12.5).FontWeight(450).FontFeatures("tnum").TextColor(titleCol).SingleLine().Shrink(0)
 				if !reduceMotion {
 					lblEl.ContentTransition(traceTextMorph(false, false))
 				}
@@ -1357,6 +1649,8 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 					})
 				if bar.Hovered() {
 					bar.Background(p.SurfaceHover.Alpha(0.55))
+				} else if settleAnim != nil && settleAnim.snap.hadSpringTint {
+					bar.Background(p.RunAccent.Alpha(0.04 * (1 - settleEase)))
 				}
 				prog := bar.Animate("fold", boolToF32(open), 220*time.Millisecond)
 				bar.Children(func() { renderContents(prog) })
@@ -1382,18 +1676,15 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 		return
 	}
 
-	appearK := s.liveSegmentAppearProgress(c, v, row, reduceMotion)
+	appearRaw, appearK := s.liveSegmentAppearProgress(c, v, row, reduceMotion)
 	appearBox := ui.Box(c.Key(row.key + "/appear")).FillWidth()
 	if appearK < 0.999 && !open {
-		appearBox.ClipY().Height(26 * appearK).Opacity(appearK)
+		appearBox.ClipY().Height(26 * appearK).Opacity(ui.EaseOut(clamp01(appearRaw * 1.5)))
 	}
 	appearBox.Children(func() {
-		wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6)
-		if row.isSegment && s.isRunActiveState(row.runID) {
-			wrap.Transition(traceCollapseTransition(p, reduceMotion))
-		}
+		wrap := ui.Row(c.Key(row.key + "/wrap")).FillWidth().AlignItems(ui.Center).Gap(6).Shrink(0)
 		if appearK < 0.999 && !open {
-			wrap.Translate(0, (1-appearK)*-5)
+			wrap.Translate(0, -26*(1-appearK))
 		}
 		renderRow(wrap)
 	})

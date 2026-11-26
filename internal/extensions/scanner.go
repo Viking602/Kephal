@@ -285,9 +285,10 @@ func canonicalDirKey(dir string) string {
 	return platform.CanonicalPath(clean)
 }
 
-// isReservedMCPID reports whether id is reserved for Vortex's built-in workbench MCP server.
+// isReservedMCPID reports whether id is reserved for Vortex's built-in workbench MCP servers.
 func isReservedMCPID(id string) bool {
-	return strings.EqualFold(strings.TrimSpace(id), "vortex")
+	low := strings.ToLower(strings.TrimSpace(id))
+	return low == "vortex" || low == "vortex_computer"
 }
 
 // DiscoverVisibleMCPs builds the unified list of all MCP servers visible and

@@ -393,8 +393,82 @@ func (s *desktop) queuedMessageItem(
 	bubbleBg, dashedBorder ui.Color,
 ) {
 	item := ui.Column(c.Key("queued-item-" + r.ID)).FillWidth().AlignItems(ui.End).Gap(4)
-	v.animateSentMessage(c, item, r.ID)
+	sentActive, sentProg := v.animateSentMessage(c, item, r.ID)
+	_, hasActive := s.active(t.ID)
+	// When a message was just sent on an idle thread, Claim() promotes it from Queued -> Dispatching
+	// within ~15ms. Render it directly in its settled solid user-bubble look during that brief window
+	// so large image bubbles never flash a dashed queue card + action bar before solidifying.
+	seamlessImmediate := r.ID == v.sentMessage.runID && v.sentMessage.expectImmediate && !hasActive &&
+		!v.sentMessage.acceptedAt.IsZero() && time.Since(v.sentMessage.acceptedAt) < 500*time.Millisecond
 	item.Children(func() {
+		if seamlessImmediate {
+			txt := strings.TrimSpace(r.Input)
+			hasAtts := len(r.Attachments) > 0
+			bubble := ui.Column(c).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+			sheenRad := float32(18)
+			if p.Spring && !p.Dark {
+				sheenRad = 14
+				bubble.Draw(func(pt *ui.Painter, rr ui.Rect) {
+					pt.Shadow(rr, 14, 0, 3, 14, 0, ui.Hex("#24B3A2").Alpha(0.10))
+					pt.FillGradient(rr, ui.LinearGradient{
+						Angle: 135,
+						Stops: []ui.GradientStop{
+							{Color: ui.Hex("#E2FAF4"), At: 0},
+							{Color: ui.Hex("#ECEFFE"), At: 0.56},
+							{Color: ui.Hex("#FDECF4"), At: 1},
+						},
+					}, 14)
+					pt.Stroke(rr, ui.Hex("#24B3A2").Alpha(0.32), 14, 1)
+				})
+			} else if p.Nebula {
+				bBorder := p.MessageBorder
+				a0, a1 := float32(0.16), float32(0.10)
+				bdCol := bBorder.Alpha(0.74)
+				if !p.Dark {
+					a0, a1 = 0.24, 0.15
+					bdCol = bBorder
+				}
+				bubble.Draw(func(pt *ui.Painter, rr ui.Rect) {
+					pt.FillGradient(rr, ui.LinearGradient{
+						Angle: 135,
+						Stops: []ui.GradientStop{
+							{Color: p.PrimaryFill.Alpha(a0), At: 0},
+							{Color: p.AccentFill.Alpha(a1), At: 1},
+						},
+					}, 18)
+					pt.Stroke(rr, bdCol, 18, 1)
+				})
+			} else {
+				bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
+			}
+			if hasAtts && txt == "" && len(r.Skills) == 0 {
+				bubble.Padding(6).Radius(14)
+				sheenRad = 14
+			} else if hasAtts {
+				bubble.Padding(7, 7, 10, 7).Radius(16, 16, 6, 16)
+				sheenRad = 14
+			}
+			if sentActive && !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
+				paintBubbleLaunchSheen(bubble, p, sheenRad, sentProg, false)
+			}
+			bubble.Children(func() {
+				if len(r.Skills) > 0 {
+					s.messageSkillBadges(c, p, "q-"+r.ID, r.Skills)
+				}
+				if hasAtts {
+					s.messageAttachmentGrid(c, p, "q-"+r.ID, r.Attachments)
+				}
+				if txt != "" {
+					txtEl := ui.Text(c, txt).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+					if hasAtts {
+						txtEl.Padding(0, 6)
+					}
+				}
+			})
+			// Match user-msg copy-row height (24px - 6px margin) so handoff to input entry has 0px shift.
+			ui.Box(c).Height(18)
+			return
+		}
 		if v.editingQueueID == r.ID {
 			ui.Column(c.Key("queued-edit-card-"+r.ID)).FillWidth().MaxWidth(580).Padding(10, 12, 8, 12).Radius(16).
 				Gap(8).Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.75)).Shadow(0, 4, 14, 0, p.Shadow).Children(func() {
@@ -429,16 +503,33 @@ func (s *desktop) queuedMessageItem(
 		}
 
 		// Dashed rounded queued message bubble
-		ui.Column(c).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
-			Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed).Children(func() {
+		qTxt := strings.TrimSpace(r.Input)
+		qHasAtts := len(r.Attachments) > 0
+		qBubble := ui.Column(c).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
+			Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed)
+		qRad := float32(18)
+		if qHasAtts && qTxt == "" && len(r.Skills) == 0 {
+			qBubble.Padding(6).Radius(14)
+			qRad = 14
+		} else if qHasAtts {
+			qBubble.Padding(7, 7, 10, 7).Radius(16)
+			qRad = 16
+		}
+		if sentActive && !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
+			paintBubbleLaunchSheen(qBubble, p, qRad, sentProg, false)
+		}
+		qBubble.Children(func() {
 			if len(r.Skills) > 0 {
 				s.messageSkillBadges(c, p, "q-"+r.ID, r.Skills)
 			}
-			if len(r.Attachments) > 0 {
+			if qHasAtts {
 				s.messageAttachmentGrid(c, p, "q-"+r.ID, r.Attachments)
 			}
-			if txt := strings.TrimSpace(r.Input); txt != "" {
-				ui.Text(c, txt).FontSize(13.5).LineHeight(1.5).TextColor(p.Text.Alpha(0.88)).Selectable()
+			if qTxt != "" {
+				txtEl := ui.Text(c, qTxt).FontSize(13.5).LineHeight(1.5).TextColor(p.Text.Alpha(0.88)).Selectable()
+				if qHasAtts {
+					txtEl.Padding(0, 6)
+				}
 			}
 		})
 
@@ -620,10 +711,16 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			// Shrink-wrapped bubble + reserved copy footer row so hovering ONLY the bubble
 			// fades in the copy icon smoothly with zero vertical layout shift.
 			bubbleWrap := ui.Column(c.Key("user-wrap-" + e.ID)).AlignItems(ui.End).MaxWidth(580).Gap(0)
-			v.animateSentMessage(c, bubbleWrap, e.RunID)
+			sentActive, sentProg := v.animateSentMessage(c, bubbleWrap, e.RunID)
+			promoteActive, promoteProg := false, float32(1)
+			if !sentActive {
+				promoteActive, promoteProg = v.animateQueuePromotion(c, bubbleWrap, e.RunID)
+			}
 			bubbleWrap.Children(func() {
 				bubble := ui.Column(c).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+				sheenRad := float32(18)
 				if p.Spring && !p.Dark {
+					sheenRad = 14
 					bubble.Draw(func(pt *ui.Painter, r ui.Rect) {
 						pt.Shadow(r, 14, 0, 3, 14, 0, ui.Hex("#24B3A2").Alpha(0.10))
 						pt.FillGradient(r, ui.LinearGradient{
@@ -657,8 +754,20 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				} else {
 					bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
 				}
-				if body == "" && len(e.Attachments) > 0 && len(e.Skills) == 0 && (e.Title == "" || e.Title == "User") {
-					bubble.Padding(7).Radius(14)
+				hasAtts := len(e.Attachments) > 0
+				if body == "" && hasAtts && len(e.Skills) == 0 && (e.Title == "" || e.Title == "User") {
+					bubble.Padding(6).Radius(14)
+					sheenRad = 14
+				} else if hasAtts {
+					bubble.Padding(7, 7, 10, 7).Radius(16, 16, 6, 16)
+					sheenRad = 14
+				}
+				if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
+					if promoteActive {
+						paintBubbleLaunchSheen(bubble, p, sheenRad, promoteProg, true)
+					} else if sentActive {
+						paintBubbleLaunchSheen(bubble, p, sheenRad, sentProg, false)
+					}
 				}
 				bubble.Children(func() {
 					if e.Title != "User" && e.Title != "" {
@@ -667,11 +776,14 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					if len(e.Skills) > 0 {
 						s.messageSkillBadges(c, p, e.ID, e.Skills)
 					}
-					if len(e.Attachments) > 0 {
+					if hasAtts {
 						s.messageAttachmentGrid(c, p, e.ID, e.Attachments)
 					}
 					if body != "" {
-						ui.Text(c, body).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+						txtEl := ui.Text(c, body).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+						if hasAtts {
+							txtEl.Padding(0, 6)
+						}
 					}
 					if r, ok := s.run(e.RunID); ok && r.State == domain.Queued {
 						ui.Row(c).Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -808,8 +920,9 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				copyOp := asstCol.Animate("asst-foot-copy", copyTarget, 140*time.Millisecond)
 
 				footRow := ui.Row(c.Key(e.ID+"/footer")).FillWidth().Height(22).AlignItems(ui.Center).Gap(7).Padding(2, 0, 0, 0)
-				if (seenLive || v.seenLiveRuns[e.RunID]) && !msgReduceMotion && !s.bgResumeSnap {
-					footRow.Transition(traceCollapseTransition(p, false))
+				footAppearK, _ := s.messageAppear(c, e.ID+"/footer", (seenLive || v.seenLiveRuns[e.RunID]), msgReduceMotion)
+				if footAppearK < 0.999 && !msgReduceMotion && !s.bgResumeSnap {
+					footRow.Opacity(footAppearK)
 				}
 				footRow.Children(func() {
 					if !showHeader {
@@ -933,9 +1046,15 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		}
 
 	case "steer":
-		ui.Column(c.Key("steer-" + e.ID)).FillWidth().AlignItems(ui.End).Gap(4).Children(func() {
-			ui.Column(c).MaxWidth(580).Padding(9, 14).Radius(18).
-				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32)).Children(func() {
+		steerWrap := ui.Column(c.Key("steer-" + e.ID)).FillWidth().AlignItems(ui.End).Gap(4)
+		promoteActive, promoteProg := v.animateQueuePromotion(c, steerWrap, e.ID)
+		steerWrap.Children(func() {
+			steerBubble := ui.Column(c).MaxWidth(580).Padding(9, 14).Radius(18).
+				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32))
+			if promoteActive && !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
+				paintBubbleLaunchSheen(steerBubble, p, 18, promoteProg, true)
+			}
+			steerBubble.Children(func() {
 				ui.Text(c, strings.TrimSpace(e.Text)).FontSize(13.5).LineHeight(1.5).TextColor(p.Text).Selectable()
 			})
 			ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4).Children(func() {

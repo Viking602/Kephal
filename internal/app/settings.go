@@ -141,6 +141,7 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 		return clean, fmt.Errorf("%w: title generator model exceeds 128 characters", domain.ErrInvalid)
 	}
 	clean.TitleGenerator = domain.NormalizeTitleGeneratorConfig(tg)
+	clean.ComputerUse = domain.NormalizeComputerUseConfig(settings.ComputerUse)
 	return clean, nil
 }
 
@@ -219,6 +220,9 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	}
 	prev := a.settings
 	a.settings = clean
+	if a.cua != nil {
+		a.cua.SetConfig(clean.ComputerUse)
+	}
 	if runtimeConfigsChanged(prev, clean) {
 		a.invalidateProbeCache("")
 	}

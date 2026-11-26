@@ -1,6 +1,16 @@
 package ui
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+)
 
 func TestAdaptiveDefaultWindowSize(t *testing.T) {
 	// 2560x1392 work area (2K 16:9 @ 100%): should closely match the ~1858x1190 reference
@@ -98,5 +108,423 @@ func TestResolveInitialWindowSizeAndUserCustomization(t *testing.T) {
 	rw, rh, rmax = resolveInitialWindowSize(p, 2560, 1392)
 	if rw != 1520 || rh != 960 || !rmax {
 		t.Fatalf("expected maximized restore with 1520x960 normal bounds, got %dx%d max=%v", rw, rh, rmax)
+	}
+}
+
+func TestAtelierLayoutMinimumBudgets(t *testing.T) {
+	// 1. At windowMinW (740), 48px rail + 30px chrome leaves 662px >= minConversationPaneWidth.
+	if float32(windowMinW)-atelierRailWidth-atelierBodyChromeWidth < minConversationPaneWidth {
+		t.Fatalf("windowMinW=%d leaves %.0fpx < minConversationPaneWidth=%.0fpx",
+			windowMinW, float32(windowMinW)-atelierRailWidth-atelierBodyChromeWidth, minConversationPaneWidth)
+	}
+
+	// 2. Sidebar budget folds to rail below sidebarMinWidth + chrome + minConversationPaneWidth (902px),
+	//    and caps maxSideW so main stage always retains >= minConversationPaneWidth.
+	expandedFloor := sidebarMinWidth + atelierBodyChromeWidth + minConversationPaneWidth
+	if maxW, canDock := atelierSidebarBudget(float32(windowMinW)); canDock || maxW != atelierRailWidth {
+		t.Fatalf("winW=%d expected auto-rail, got canDock=%v maxW=%.1f", windowMinW, canDock, maxW)
+	}
+	if maxW, canDock := atelierSidebarBudget(expandedFloor - 1); canDock || maxW != atelierRailWidth {
+		t.Fatalf("winW=%.0f expected auto-rail, got canDock=%v maxW=%.1f", expandedFloor-1, canDock, maxW)
+	}
+	for _, winW := range []float32{expandedFloor, expandedFloor + 20, 960, 1040, 1280, 1600} {
+		maxW, canDock := atelierSidebarBudget(winW)
+		if !canDock {
+			t.Fatalf("winW=%.0f expected canDock=true", winW)
+		}
+		if rem := winW - maxW - atelierBodyChromeWidth; rem < minConversationPaneWidth-0.5 {
+			t.Fatalf("winW=%.0f maxSideW=%.1f leaves only %.1fpx < %.0fpx", winW, maxW, rem, minConversationPaneWidth)
+		}
+	}
+
+	// 3. Workspace split bounds keep Conversation >= minConversationPaneWidth and Workspace >= minWorkspacePaneWidth,
+	//    and on wide/2K/ultrawide stages allow dragging all the way to those pixel floors (no stale 42%/86% snap-back).
+	if canDock, _, _ := atelierWorkspaceSplitBounds(900); canDock {
+		t.Fatal("stageW=900 should use floating workspace overlay instead of crushing conversation")
+	}
+	for _, stageW := range []float32{950, 1000, 1200, 1500, 2000, 2482, 3360} {
+		canDock, minPct, maxPct := atelierWorkspaceSplitBounds(stageW)
+		if !canDock {
+			t.Fatalf("stageW=%.0f expected docked workspace split", stageW)
+		}
+		usable := stageW - atelierStageGapWidth
+		if leftW := usable * minPct / 100; leftW < minConversationPaneWidth-0.5 {
+			t.Fatalf("stageW=%.0f minPct=%.2f gives leftW=%.1f < %.0f", stageW, minPct, leftW, minConversationPaneWidth)
+		}
+		if rightW := usable * (100 - maxPct) / 100; rightW < minWorkspacePaneWidth-0.5 {
+			t.Fatalf("stageW=%.0f maxPct=%.2f gives rightW=%.1f < %.0f", stageW, maxPct, rightW, minWorkspacePaneWidth)
+		}
+		// Wide stage must allow shrinking Conversation down to minConversationPaneWidth (not blocked at 42%).
+		if stageW >= 2000 {
+			if leftW := usable * minPct / 100; leftW > minConversationPaneWidth+1.5 {
+				t.Fatalf("stageW=%.0f minPct=%.2f artificially blocks Conversation at %.1fpx instead of %.0fpx", stageW, minPct, leftW, minConversationPaneWidth)
+			}
+			if rightW := usable * (100 - maxPct) / 100; rightW > minWorkspacePaneWidth+1.5 {
+				t.Fatalf("stageW=%.0f maxPct=%.2f artificially blocks Workspace at %.1fpx instead of %.0fpx", stageW, maxPct, rightW, minWorkspacePaneWidth)
+			}
+		}
+	}
+
+	// 4. Subagent panel docks right only when stage keeps Conversation >= minConversationPaneWidth.
+	if dock, _ := atelierSubagentDockWidth(940, false); dock {
+		t.Fatal("stageW=940 should fall back to bottom subagent drawer")
+	}
+	if dock, w := atelierSubagentDockWidth(1040, false); !dock || w < minSubagentPaneWidth || 1040-w-atelierStageGapWidth < minConversationPaneWidth-0.5 {
+		t.Fatalf("stageW=1040 unexpected subagent dock=%v w=%.1f", dock, w)
+	}
+	if dock, _ := atelierSubagentDockWidth(1160, true); dock {
+		t.Fatal("stageW=1160 with docked workspace should move subagent to bottom drawer")
+	}
+}
+
+func TestMinimumResizePreservesComposerLayout(t *testing.T) {
+	setup := func(lang, modelID string) *desktop {
+		s := demoDesktop()
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "light"
+		s.prefs.Language = lang
+		s.prefs.Sidebar = sidebarMaxWidth // worst-case wide saved sidebar
+		s.prefs.SidebarHidden = false
+		s.prefs.ShowWorkspace = false
+		s.prefs.ShowChecks = false
+		s.prefs.Main = 42 // worst-case narrow saved split
+		s.snapshot.Approvals = nil
+		s.snapshot.Runs = nil
+		s.probes["agy"] = agent.Info{
+			Name:      "AGY",
+			Available: true,
+			Version:   "1.5.13",
+			Models: []domain.ModelInfo{
+				{ID: "gemini-4-neon", Name: "Gemini 4 Neon", IsDefault: true, DefaultEffort: domain.EffortHigh, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}},
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", DefaultEffort: domain.EffortHigh, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}},
+			},
+		}
+		// Configure thread with the exact long model + high effort + context usage from screenshot.
+		for i := range s.snapshot.Threads {
+			if s.snapshot.Threads[i].ID == s.selected {
+				s.snapshot.Threads[i].Runtime = "agy"
+				s.snapshot.Threads[i].Model = modelID
+				s.snapshot.Threads[i].Effort = domain.EffortXHigh
+				s.snapshot.Threads[i].PermissionMode = domain.ModeFullAccess
+				s.snapshot.Threads[i].ServiceTier = domain.TierStandard
+			}
+		}
+		v := s.session(s.selected)
+		v.history = append(v.history, domain.Entry{
+			Seq:   99,
+			ID:    "e-ctx-min-test",
+			RunID: "r-ctx-min",
+			Kind:  "usage",
+			Text:  `{"input_tokens":120000,"cache_read_tokens":340000,"output_tokens":3200,"total_tokens":34000000,"cache_known":true,"context_tokens":460000,"context_window":1000000,"tok_per_sec":18.4,"duration_ms":37800}`,
+		})
+		return s
+	}
+
+	assertComposerUncrushed := func(t *testing.T, label string, tt *ui.Tester, wantModel, wantPerm, wantEffort string, wideModelW float32) {
+		t.Helper()
+		permBtn, okPerm := tt.AccessByRole(ui.RoleButton, wantPerm)
+		if !okPerm {
+			t.Fatalf("%s: missing permission button %q", label, wantPerm)
+		}
+		ctxBtn, okCtx := tt.AccessByRole(ui.RoleButton, "上下文窗口")
+		if !okCtx {
+			ctxBtn, okCtx = tt.AccessByRole(ui.RoleButton, "Context window")
+		}
+		if !okCtx {
+			t.Fatalf("%s: missing context window pill", label)
+		}
+		modelBtn, okModel := tt.AccessByRole(ui.RoleButton, wantModel+" "+wantEffort)
+		if !okModel {
+			t.Fatalf("%s: missing model capsule %q", label, wantModel+" "+wantEffort)
+		}
+		sendBtn, okSend := tt.AccessByRole(ui.RoleButton, "发送")
+		if !okSend {
+			sendBtn, okSend = tt.AccessByRole(ui.RoleButton, "Send")
+		}
+		if !okSend {
+			t.Fatalf("%s: missing send button", label)
+		}
+		// 1. Model capsule must retain full natural width (within 2px of wide viewport) -> zero "Gemini 4 N..." truncation!
+		if wideModelW > 0 && modelBtn.Bounds.W < wideModelW-2.0 {
+			t.Fatalf("%s: model capsule shrunk from %.1fpx to %.1fpx (truncating %q)", label, wideModelW, modelBtn.Bounds.W, wantModel)
+		}
+		// 2. Left controls and right controls must not collide or crowd; send button must stay strictly inside viewport.
+		leftRightEdge := permBtn.Bounds.X + permBtn.Bounds.W
+		if gap := ctxBtn.Bounds.X - leftRightEdge; gap < 8 {
+			t.Fatalf("%s: toolbar spacer collapsed (gap=%.1fpx between perm right=%.1f and ctx left=%.1f)", label, gap, leftRightEdge, ctxBtn.Bounds.X)
+		}
+		if modelBtn.Bounds.X < ctxBtn.Bounds.X+ctxBtn.Bounds.W+2 {
+			t.Fatalf("%s: context pill overlaps model capsule (ctx right=%.1f, model left=%.1f)", label, ctxBtn.Bounds.X+ctxBtn.Bounds.W, modelBtn.Bounds.X)
+		}
+		if sendBtn.Bounds.X < modelBtn.Bounds.X+modelBtn.Bounds.W+2 {
+			t.Fatalf("%s: model capsule overlaps send button (model right=%.1f, send left=%.1f)", label, modelBtn.Bounds.X+modelBtn.Bounds.W, sendBtn.Bounds.X)
+		}
+		// 3. Full untruncated model text must be rendered (never ellipsized like "Gemini 4 N…").
+		if !tt.HasText(wantModel) {
+			t.Fatalf("%s: expected full model text %q in rendered texts", label, wantModel)
+		}
+		for _, txt := range tt.Texts() {
+			if strings.HasPrefix(txt, wantModel[:min(6, len(wantModel))]) && (strings.Contains(txt, "…") || strings.Contains(txt, "...")) {
+				t.Fatalf("%s: model text ellipsized: %q", label, txt)
+			}
+		}
+	}
+
+	// Measure wide reference model capsule width for Gemini 4 Neon (ZH) and Claude Sonnet 4.6 (EN).
+	sWideZH := setup("zh-Hans", "gemini-4-neon")
+	ttWideZH := ui.NewTester(sWideZH.view, 1440, 900)
+	ttWideZH.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	ttWideZH.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	ttWideZH.Frame()
+	wideModelZH, ok := ttWideZH.AccessByRole(ui.RoleButton, "Gemini 4 Neon 极高")
+	if !ok {
+		t.Fatal("wide ZH reference missing Gemini 4 Neon 极高 capsule")
+	}
+
+	snapDir := os.Getenv("VORTEX_MIN_LAYOUT_SNAPSHOT_DIR")
+
+	cases := []struct {
+		name      string
+		w, h      int
+		showWS    bool
+		showSub   bool
+		showTerm  bool
+		dragWS    bool
+		dragSide  bool
+		openSBDrw bool
+	}{
+		{name: "min-window-740x560", w: windowMinW, h: windowMinH},
+		{name: "min-window-740-sb-drawer", w: windowMinW, h: windowMinH, openSBDrw: true},
+		{name: "min-window-740-ws-overlay", w: windowMinW, h: windowMinH, showWS: true},
+		{name: "boundary-880-auto-rail", w: 880, h: 760},
+		{name: "boundary-898-expanded-sidebar", w: 898, h: 760},
+		{name: "boundary-940-drag-sidebar-max", w: 940, h: 760, dragSide: true},
+		{name: "desktop-1160-dock-3-columns", w: 1160, h: 640, showWS: true},
+		{name: "desktop-1280-drag-ws-left-max", w: 1280, h: 820, showWS: true, dragWS: true},
+		{name: "desktop-1024-subagent-fallback", w: 1024, h: 760, showSub: true},
+		{name: "desktop-1280-terminal-min-top", w: 1280, h: windowMinH, showTerm: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setup("zh-Hans", "gemini-4-neon")
+			s.prefs.ShowWorkspace = tc.showWS
+			s.subagentPanelOpen = tc.showSub
+			s.prefs.ShowChecks = tc.showTerm
+			s.prefs.TerminalSplit = 18 // extreme low saved terminal split
+			tt := ui.NewTester(s.view, tc.w, tc.h)
+			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+
+			if tc.openSBDrw {
+				if err := tt.Click("展开侧边栏"); err != nil {
+					t.Fatalf("click expand sidebar in rail mode: %v", err)
+				}
+				tt.Frame()
+				if !s.narrowSidebarDrawerOpen {
+					t.Fatal("expected narrowSidebarDrawerOpen=true when clicking rail expand at 700px")
+				}
+			}
+			if tc.dragSide {
+				if div, okDiv := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize sidebar")); okDiv {
+					cx := div.Bounds.X + div.Bounds.W/2
+					cy := div.Bounds.Y + div.Bounds.H/2
+					tt.Press(cx, cy)
+					tt.Move(cx+260, cy)
+					tt.Release(cx+260, cy)
+					tt.Frame()
+				} else {
+					t.Fatal("expected sidebar splitter for dragSide test")
+				}
+			}
+			if tc.dragWS {
+				// Use default sidebar width so 1280px docks Workspace side by side,
+				// then hover & drag the Workspace gutter hard leftward to verify:
+				// 1) it renders a short centered pill (never a full-height vertical bar), and
+				// 2) dragging left stops cleanly at minConversationPaneWidth.
+				s.prefs.Sidebar = sidebarDefaultWidth
+				tt.Frame()
+				wsDiv, foundDiv := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+				if !foundDiv {
+					t.Fatal("expected docked workspace resize gutter splitter")
+				}
+				cx := wsDiv.Bounds.X + wsDiv.Bounds.W/2
+				cy := wsDiv.Bounds.Y + wsDiv.Bounds.H/2
+				tt.Move(cx, cy)
+				tt.Frame()
+				// Verify no full-height vertical bar: top of gutter stays pure backdrop, while center shows hover pill.
+				imgHover := tt.Image()
+				topPx := imgHover.RGBAAt(int(cx), int(wsDiv.Bounds.Y+18))
+				midPx := imgHover.RGBAAt(int(cx), int(cy))
+				if topPx == midPx {
+					t.Fatalf("expected centered hover pill in workspace gutter (top=%+v mid=%+v)", topPx, midPx)
+				}
+				botPx := imgHover.RGBAAt(int(cx), int(wsDiv.Bounds.Y+wsDiv.Bounds.H-18))
+				if absInt(int(topPx.R)-int(botPx.R)) > 12 || absInt(int(topPx.G)-int(botPx.G)) > 12 || absInt(int(topPx.B)-int(botPx.B)) > 12 {
+					t.Fatalf("expected clean top/bottom workspace gutter without full-height bar (top=%+v bot=%+v)", topPx, botPx)
+				}
+				tt.Press(cx, cy)
+				tt.Move(cx-380, cy)
+				if snapDir != "" {
+					saveSnapshot(t, snapDir, "min-ws-gutter-dragging", tt)
+				}
+				tt.Release(cx-380, cy)
+				tt.Frame()
+				tt.Advance(50 * time.Millisecond)
+				if s.prefs.SidebarHidden {
+					t.Fatal("dragging workspace splitter must not collapse sidebar")
+				}
+			}
+
+			if !tc.openSBDrw && !(tc.showWS && tc.w < 960) {
+				assertComposerUncrushed(t, tc.name, tt, "Gemini 4 Neon", "完全访问", "极高", wideModelZH.Bounds.W)
+			}
+			// Even at min vertical height with terminal split forced to 18%, send button must stay inside window.
+			if tc.showTerm {
+				sendBtn, okSend := tt.AccessByRole(ui.RoleButton, "发送")
+				if !okSend || sendBtn.Bounds.Y+sendBtn.Bounds.H > float32(tc.h) {
+					t.Fatalf("%s: send button clipped vertically: ok=%v bounds=%+v h=%d", tc.name, okSend, sendBtn.Bounds, tc.h)
+				}
+			}
+			if snapDir != "" {
+				saveSnapshot(t, snapDir, fmt.Sprintf("min-%s", tc.name), tt)
+			}
+		})
+	}
+
+	// Verify English UI with longer labels ("Standard" + "Full access" + "Gemini 4 Neon" + "Effort high") at windowMinW!
+	t.Run("min-window-740-en", func(t *testing.T) {
+		sWideEN := setup("en", "gemini-4-neon")
+		for i := range sWideEN.snapshot.Threads {
+			if sWideEN.snapshot.Threads[i].ID == sWideEN.selected {
+				sWideEN.snapshot.Threads[i].Effort = domain.EffortHigh
+			}
+		}
+		wantEffEN := sWideEN.effortLabel(domain.EffortHigh)
+		ttWide := ui.NewTester(sWideEN.view, 1440, 900)
+		ttWide.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+		ttWide.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		ttWide.Frame()
+		wideModelEN, ok := ttWide.AccessByRole(ui.RoleButton, "Gemini 4 Neon "+wantEffEN)
+		if !ok {
+			t.Fatalf("wide EN reference missing %q capsule", "Gemini 4 Neon "+wantEffEN)
+		}
+
+		sMinEN := setup("en", "gemini-4-neon")
+		for i := range sMinEN.snapshot.Threads {
+			if sMinEN.snapshot.Threads[i].ID == sMinEN.selected {
+				sMinEN.snapshot.Threads[i].Effort = domain.EffortHigh
+			}
+		}
+		ttMin := ui.NewTester(sMinEN.view, windowMinW, windowMinH)
+		ttMin.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+		ttMin.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		ttMin.Frame()
+		assertComposerUncrushed(t, "min-window-740-en", ttMin, "Gemini 4 Neon", "Full access", wantEffEN, wideModelEN.Bounds.W)
+		if snapDir != "" {
+			saveSnapshot(t, snapDir, "min-window-740-en", ttMin)
+		}
+	})
+}
+
+func TestWideScreenCollapsedSidebarWorkspaceSplitDrag(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.SidebarHidden = true // Left sidebar collapsed to 48px rail (exact user scenario)
+	s.prefs.ShowWorkspace = true
+	s.prefs.ShowChecks = false
+	s.prefs.Main = 42
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+
+	// 2560x1380 logical DIPs (matches 5K/2x Retina display where 652px is ~26.4%, well below legacy 42%).
+	tt := ui.NewTester(s.view, 2560, 1380)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	wsDiv, ok := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+	if !ok {
+		t.Fatal("expected docked workspace resize splitter on 2560px display")
+	}
+	startX := wsDiv.Bounds.X
+
+	// 1. Drag workspace splitter far leftward to minConversationPaneWidth (~652px) and release:
+	//    it MUST stay pinned at the drop position instead of snapping back to 42% (~1038px)!
+	cx := wsDiv.Bounds.X + wsDiv.Bounds.W/2
+	cy := wsDiv.Bounds.Y + wsDiv.Bounds.H/2
+	tt.Press(cx, cy)
+	tt.Move(cx-460, cy)
+	tt.Frame()
+	wsMidDrag, _ := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+	tt.Release(cx-460, cy)
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+
+	wsAfterLeft, ok := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+	if !ok {
+		t.Fatal("workspace splitter missing after leftward drag")
+	}
+	// Expected splitter X when Conversation == minConversationPaneWidth (652):
+	// 10 (left pad) + 48 (rail) + 10 (sidebar gutter) + 652 (conversation) = 720.
+	wantMinX := float32(10) + atelierRailWidth + atelierStageGapWidth + minConversationPaneWidth
+	if wsAfterLeft.Bounds.X < wantMinX-2 || wsAfterLeft.Bounds.X > wantMinX+2 {
+		t.Fatalf("expected splitter to stay at %.1fpx after release (midDrag=%.1fpx, start=%.1fpx), got %.1fpx (prefs.Main=%.2f)",
+			wantMinX, wsMidDrag.Bounds.X, startX, wsAfterLeft.Bounds.X, s.prefs.Main)
+	}
+	if s.prefs.Main >= 35 {
+		t.Fatalf("expected prefs.Main to persist wide-screen ratio (~26.4%%), got %.2f%%", s.prefs.Main)
+	}
+
+	// 2. From that minimum position, dragging rightward MUST immediately move the splitter right and stay there.
+	cx = wsAfterLeft.Bounds.X + wsAfterLeft.Bounds.W/2
+	cy = wsAfterLeft.Bounds.Y + wsAfterLeft.Bounds.H/2
+	tt.Press(cx, cy)
+	tt.Move(cx+320, cy)
+	tt.Release(cx+320, cy)
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+
+	wsAfterRight, _ := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+	if delta := wsAfterRight.Bounds.X - wsAfterLeft.Bounds.X; delta < 300 || delta > 340 {
+		t.Fatalf("expected rightward drag from min floor to move ~320px, moved %.1fpx (from %.1f to %.1f)",
+			delta, wsAfterLeft.Bounds.X, wsAfterRight.Bounds.X)
+	}
+
+	// 3. Dragging all the way right stops at minWorkspacePaneWidth (252px) and stays there (no snap back to 86%).
+	cx = wsAfterRight.Bounds.X + wsAfterRight.Bounds.W/2
+	cy = wsAfterRight.Bounds.Y + wsAfterRight.Bounds.H/2
+	tt.Press(cx, cy)
+	tt.Move(cx+1600, cy)
+	tt.Release(cx+1600, cy)
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+
+	wsAfterMaxRight, _ := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+	// 2560 - 10 (right pad) - 252 (minWorkspace) - 10 (gutter) = 2288.
+	wantMaxX := float32(2560) - 10 - minWorkspacePaneWidth - atelierStageGapWidth
+	if wsAfterMaxRight.Bounds.X < wantMaxX-2 || wsAfterMaxRight.Bounds.X > wantMaxX+2 {
+		t.Fatalf("expected rightward drag to stay at %.1fpx (workspace=252px), got %.1fpx (prefs.Main=%.2f)",
+			wantMaxX, wsAfterMaxRight.Bounds.X, s.prefs.Main)
+	}
+
+	// 4. Dragging the collapsed left sidebar splitter rightward while Workspace is open expands smoothly.
+	sbDiv, okSB := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize sidebar"))
+	if !okSB {
+		t.Fatal("expected left sidebar splitter while collapsed on 2560px display")
+	}
+	scx := sbDiv.Bounds.X + sbDiv.Bounds.W/2
+	scy := sbDiv.Bounds.Y + sbDiv.Bounds.H/2
+	tt.Press(scx, scy)
+	tt.Move(scx+160, scy)
+	tt.Release(scx+160, scy)
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+	if s.prefs.SidebarHidden {
+		t.Fatal("expected dragging collapsed left sidebar splitter right to expand sidebar")
 	}
 }
