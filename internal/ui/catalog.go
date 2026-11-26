@@ -86,6 +86,7 @@ var zhHans = map[string]string{
 	"AGY stopped after reaching its model request limit for this turn.":  "AGY 已停止：本回合模型请求次数已达上限",
 	"AGY refused to continue this request.":                              "AGY 拒绝继续该请求",
 	"Stopped when the application closed.":                "主程序已退出，当前回合已终止",
+	"The run timed out.":                                  "当前回合运行超时",
 	"Stopped after waiting for Codex to interrupt.":       "等待中断响应超时，已停止当前回合",
 	"The managed provider process exited after interruption.":                                    "已停止当前执行",
 	"The verification process was stopped.":                                                      "已停止当前验证命令",

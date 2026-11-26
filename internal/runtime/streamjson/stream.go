@@ -557,7 +557,7 @@ func (a Adapter) executeAttempt(
 		case packet, ok := <-packets:
 			if !ok {
 				if ctx.Err() != nil {
-					return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+					return agent.StoppedOutcome(ctx), false
 				}
 				if reused && allowReuse && !sawAnyPacket {
 					return agent.Outcome{}, true
@@ -570,7 +570,7 @@ func (a Adapter) executeAttempt(
 			}
 			if packet.Err != nil {
 				if ctx.Err() != nil {
-					return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+					return agent.StoppedOutcome(ctx), false
 				}
 				if reused && allowReuse && !sawAnyPacket {
 					return agent.Outcome{}, true

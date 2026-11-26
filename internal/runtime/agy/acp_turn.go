@@ -251,7 +251,7 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 		case <-ctx.Done():
 			t.conn.kill()
 			t.end("interrupted")
-			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
+			return agent.StoppedOutcome(ctx), false
 		case c := <-controls:
 			switch c.Kind {
 			case "cancel":

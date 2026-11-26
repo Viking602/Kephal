@@ -139,3 +139,69 @@ func TestShutdownTerminatesActiveRunCleanlyAsInterrupted(t *testing.T) {
 		})
 	}
 }
+
+type deadlineProbeRuntime struct {
+	gotDeadline chan bool
+}
+
+func (deadlineProbeRuntime) Probe(context.Context) agent.Info { return agent.Info{Available: true} }
+
+func (r deadlineProbeRuntime) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+	_, hasDeadline := ctx.Deadline()
+	r.gotDeadline <- hasDeadline
+	_ = sink.Bound("agy-"+spec.Thread.ID, "gemini-4-neon")
+	_ = sink.Started("turn-" + spec.Run.ID)
+	return agent.Result(domain.Completed, "done")
+}
+
+func TestExecuteHasNoWallClockDeadline(t *testing.T) {
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+
+	dir := t.TempDir()
+	db, err := store.Open(appCtx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	rt := deadlineProbeRuntime{gotDeadline: make(chan bool, 1)}
+	a, err := New(appCtx, dir, db, map[string]agent.Adapter{"agy": rt}, cancelApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancelApp()
+		a.Wait()
+	}()
+
+	projDir := t.TempDir()
+	call := func(method, cmdID string, params, out any) {
+		t.Helper()
+		b, _ := json.Marshal(params)
+		res, err := a.Handle(appCtx, ipc.Request{Version: ipc.Version, RequestID: domain.ID(), CommandID: cmdID, Method: method, Params: b})
+		if err != nil {
+			t.Fatalf("%s failed: %v", method, err)
+		}
+		if out != nil {
+			raw, _ := json.Marshal(res)
+			_ = json.Unmarshal(raw, out)
+		}
+	}
+
+	var proj domain.Project
+	call("project.import", "nd-proj-01", ProjectParams{Path: projDir}, &proj)
+	var thr domain.Thread
+	call("thread.create", "nd-thr-01", CreateParams{ProjectID: proj.ID, Runtime: "agy"}, &thr)
+	var run domain.Run
+	call("run.send", "nd-send-01", TextParams{ThreadID: thr.ID, Text: "long running turn"}, &run)
+
+	select {
+	case hasDeadline := <-rt.gotDeadline:
+		if hasDeadline {
+			t.Fatal("expected run execution context to have NO artificial wall-clock deadline")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for execute to invoke runtime")
+	}
+}

@@ -88,18 +88,11 @@ func (s *streamSink) ApprovalResolved(id, state string) error {
 }
 
 func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, controls <-chan agent.Control) {
-	// The operation has a time budget. Terminal journal writes use a separate
-	// context so shutdown can record what is known before closing the store.
-	deadline := time.Now().Add(30 * time.Minute)
-	if r.TaskID != "" {
-		if task, err := a.db.Task(r.TaskID); err == nil {
-			taskDeadline := task.CreatedAt.Add(2 * time.Hour)
-			if taskDeadline.Before(deadline) {
-				deadline = taskDeadline
-			}
-		}
-	}
-	ctx, cancel := context.WithDeadline(parent, deadline)
+	// Runs have no artificial wall-clock timeout; they run until completion,
+	// explicit user cancellation, or application shutdown. Terminal journal
+	// writes use a separate context so shutdown can record what is known before
+	// closing the store.
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	journal, closeJournal := context.WithCancel(context.Background())
 	defer closeJournal()

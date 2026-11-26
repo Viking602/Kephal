@@ -1493,7 +1493,7 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 	for {
 		select {
 		case <-ctx.Done():
-			return stoppedOnShutdown(), false
+			return agent.StoppedOutcome(ctx), false
 		case <-stopAfter:
 			return agent.Result(domain.Interrupted, "Stopped after waiting for Codex to interrupt."), false
 		case control := <-controls:
@@ -1563,7 +1563,7 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 			if !ok {
 				<-r.done
 				if ctx.Err() != nil {
-					return stoppedOnShutdown(), false
+					return agent.StoppedOutcome(ctx), false
 				}
 				if r.cancelling {
 					return agent.Result(domain.Interrupted, "Codex confirmed interruption."), false

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -186,6 +187,15 @@ func SafeText(s string, max int) string {
 		s = strings.ToValidUTF8(s[:max], "") + "…"
 	}
 	return s
+}
+
+// StoppedOutcome distinguishes a context deadline timeout from normal
+// application shutdown when a runtime turn exits due to ctx.Done().
+func StoppedOutcome(ctx context.Context) Outcome {
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return Result(domain.Interrupted, "The run timed out.")
+	}
+	return Result(domain.Interrupted, "Stopped when the application closed.")
 }
 
 func Result(state domain.State, detail string) Outcome {
