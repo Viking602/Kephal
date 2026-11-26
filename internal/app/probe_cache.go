@@ -106,6 +106,117 @@ func retainCodexQuota(info *agent.Info, previous agent.Info, now time.Time) {
 	retainRuntimeQuota("codex", info, previous, now)
 }
 
+func pruneExpiredQuota(q *agent.QuotaInfo, now time.Time) *agent.QuotaInfo {
+	if q == nil {
+		return nil
+	}
+	nowUnix := now.Unix()
+	var active []agent.QuotaBucket
+	for _, b := range q.Buckets {
+		if b.ResetsAt > 0 && b.ResetsAt <= nowUnix {
+			continue
+		}
+		active = append(active, b)
+	}
+	if len(active) == 0 && q.Credits == "" && !q.Unlimited && q.ResetCredits == 0 {
+		return nil
+	}
+	cp := *q
+	cp.Buckets = active
+	return &cp
+}
+
+func quotaBucketKey(b agent.QuotaBucket) string {
+	if id := strings.TrimSpace(b.ID); id != "" {
+		return strings.ToLower(id)
+	}
+	return strings.ToLower(strings.TrimSpace(b.Group) + ":" + strings.TrimSpace(b.Label))
+}
+
+func mergeLiveQuota(existing *agent.QuotaInfo, incoming agent.QuotaInfo, now time.Time) *agent.QuotaInfo {
+	nowUnix := now.Unix()
+	out := &agent.QuotaInfo{UpdatedAt: nowUnix}
+	byKey := make(map[string]agent.QuotaBucket)
+	var order []string
+	upsert := func(b agent.QuotaBucket) {
+		if b.ResetsAt > 0 && b.ResetsAt <= nowUnix {
+			return
+		}
+		k := quotaBucketKey(b)
+		if _, seen := byKey[k]; !seen {
+			order = append(order, k)
+		}
+		byKey[k] = b
+	}
+	if existing != nil {
+		out.Credits = existing.Credits
+		out.Unlimited = existing.Unlimited
+		out.ResetCredits = existing.ResetCredits
+		for _, b := range existing.Buckets {
+			upsert(b)
+		}
+	}
+	if incoming.Credits != "" {
+		out.Credits = incoming.Credits
+	}
+	if incoming.Unlimited {
+		out.Unlimited = true
+	}
+	if incoming.ResetCredits > 0 {
+		out.ResetCredits = incoming.ResetCredits
+	}
+	for _, b := range incoming.Buckets {
+		upsert(b)
+	}
+	buckets := make([]agent.QuotaBucket, 0, len(order))
+	for _, k := range order {
+		buckets = append(buckets, byKey[k])
+	}
+	sort.SliceStable(buckets, func(i, j int) bool {
+		if buckets[i].Group != buckets[j].Group {
+			return false
+		}
+		if buckets[i].WindowMinutes == 0 || buckets[j].WindowMinutes == 0 {
+			return false
+		}
+		return buckets[i].WindowMinutes < buckets[j].WindowMinutes
+	})
+	out.Buckets = buckets
+	if !hasQuotaData(out) {
+		return nil
+	}
+	return out
+}
+
+func samePassiveQuotaAccount(cur, prev *agent.AccountInfo) bool {
+	if cur == nil || !cur.LoggedIn {
+		return false
+	}
+	if prev == nil {
+		return true
+	}
+	if !prev.LoggedIn {
+		return false
+	}
+	if cur.Email != "" && prev.Email != "" && !strings.EqualFold(cur.Email, prev.Email) {
+		return false
+	}
+	return true
+}
+
+func retainPassiveClaudeQuota(info *agent.Info, previous agent.Info, now time.Time) {
+	if !info.Available || (info.Quota != nil && len(info.Quota.Buckets) > 0) {
+		return
+	}
+	if !samePassiveQuotaAccount(info.Account, previous.Account) {
+		return
+	}
+	if kept := pruneExpiredQuota(previous.Quota, now); kept != nil {
+		kept.Note = ""
+		info.Quota = kept
+	}
+}
+
 func retainRuntimeQuota(rt string, info *agent.Info, previous agent.Info, now time.Time) {
 	if rt == "codex" && info.Available && previous.Available && info.Account == nil && previous.Account != nil && previous.Account.LoggedIn {
 		accCopy := *previous.Account
@@ -194,6 +305,8 @@ func loadProbeCacheEntries(dataDir string, settings domain.RuntimeSettings) map[
 		}
 		if rt == "codex" || rt == "agy" {
 			entry.Info = cachedCodexInfo(entry.Info, now)
+		} else if rt == "claude" {
+			entry.Info.Quota = pruneExpiredQuota(entry.Info.Quota, now)
 		}
 		out[rt] = cachedProbe{
 			info:       entry.Info,

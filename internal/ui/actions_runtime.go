@@ -542,6 +542,28 @@ func (s *desktop) refreshQuotaAfterRun(threadID string) {
 		s.lastTurnQuotaProbe = make(map[string]time.Time)
 	}
 	now := time.Now()
+	if rt == "claude" {
+		// Claude's live rate_limit_event quota is captured directly by the daemon during
+		// the turn and merged into probeCache; hydrate immediately without spawning an
+		// extra subprocess (fall back to a normal probe if Claude wasn't probed yet).
+		if cur, ok := s.probes[rt]; ok && cur.Available {
+			s.lastTurnQuotaProbe[rt] = now
+			go func() {
+				var cached map[string]agent.Info
+				if err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, CachedOnly: true}, &cached); err == nil {
+					if info, ok := cached[rt]; ok {
+						s.post(func() {
+							if s.probes == nil {
+								s.probes = make(map[string]agent.Info)
+							}
+							s.probes[rt] = info
+						})
+					}
+				}
+			}()
+			return
+		}
+	}
 	if prev, ok := s.lastTurnQuotaProbe[rt]; ok && now.Sub(prev) < quotaTurnRefreshCooldown {
 		return
 	}

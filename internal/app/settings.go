@@ -315,6 +315,11 @@ func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg dom
 				retainRuntimeQuota(rt, &info, entry.info, updatedAt)
 			}
 			cacheInfo = cachedCodexInfo(info, updatedAt)
+		} else if rt == "claude" {
+			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
+				retainPassiveClaudeQuota(&info, entry.info, updatedAt)
+			}
+			cacheInfo = info
 		}
 		if a.probeCache == nil {
 			a.probeCache = make(map[string]cachedProbe)
@@ -353,16 +358,58 @@ func (a *App) WarmProbes(ctx context.Context) {
 func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[string]agent.Info {
 	a.probeMu.Lock()
 	defer a.probeMu.Unlock()
+	now := time.Now()
 	out := make(map[string]agent.Info, len(a.probeCache))
 	for k, entry := range a.probeCache {
 		if rt != "" && k != rt {
 			continue
 		}
 		if entry.configHash == probeConfigHash(k, settings.ConfigFor(k)) && entry.info.Available {
-			out[k] = entry.info
+			info := entry.info
+			if k == "claude" {
+				info.Quota = pruneExpiredQuota(info.Quota, now)
+			}
+			out[k] = info
 		}
 	}
 	return out
+}
+
+// recordLiveQuota merges protocol-streamed quota buckets (e.g. Claude Code's
+// official `rate_limit_event` stream-json packet) into the cached probe entry
+// and persists it to disk so UI quota cards update immediately with zero direct
+// HTTP API calls.
+func (a *App) recordLiveQuota(rt string, incoming agent.QuotaInfo) {
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	if rt == "" || !hasQuotaData(&incoming) {
+		return
+	}
+	now := time.Now()
+	settings := a.runtimeSettings()
+	cfgHash := probeConfigHash(rt, settings.ConfigFor(rt))
+
+	a.probeMu.Lock()
+	if a.probeCache == nil {
+		a.probeCache = make(map[string]cachedProbe)
+	}
+	entry, ok := a.probeCache[rt]
+	if !ok || entry.configHash != cfgHash {
+		entry = cachedProbe{
+			info:       agent.Info{Name: rt, Available: true},
+			configHash: cfgHash,
+			updatedAt:  now,
+		}
+	}
+	merged := mergeLiveQuota(entry.info.Quota, incoming, now)
+	if merged == nil {
+		a.probeMu.Unlock()
+		return
+	}
+	entry.info.Quota = merged
+	a.probeCache[rt] = entry
+	a.probeMu.Unlock()
+
+	a.persistProbeCache()
 }
 
 func (a *App) runtimeCommands(p RuntimeCommandsParams) []domain.AgentCommand {

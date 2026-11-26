@@ -148,6 +148,13 @@ type Sink interface {
 	ApprovalResolved(id, state string) error
 }
 
+// QuotaReporter is optionally implemented by a Sink to receive live quota
+// updates emitted directly by a runtime's official protocol stream (such as
+// Claude Code's `rate_limit_event`).
+type QuotaReporter interface {
+	ReportQuota(QuotaInfo)
+}
+
 type Outcome struct {
 	State      domain.State
 	Detail     string

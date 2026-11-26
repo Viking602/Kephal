@@ -412,3 +412,59 @@ func TestRetainAGYQuotaAndRetryIncomplete(t *testing.T) {
 		t.Fatalf("expected next non-forced probe after retained stale AGY quota to retry live, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
 	}
 }
+
+func TestClaudeLiveQuotaMergeRetainAcrossProbesAndDisk(t *testing.T) {
+	a := &App{dataDir: t.TempDir()}
+	settings := domain.DefaultRuntimeSettings()
+	cfg := settings.ConfigFor("claude")
+	ad := &slowCountingProbeAdapter{info: agent.Info{
+		Name:      "claude",
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth_token", Email: "claude@example.test", Plan: "Max 5x"},
+		Models:    []domain.ModelInfo{{ID: "claude-sonnet-4-6"}},
+		Quota:     nil, // ProbeStatus no longer calls private OAuth usage API directly.
+	}}
+
+	// 1. Initial probe succeeds with account & models, no quota yet.
+	got := a.probeOne(t.Context(), "claude", ad, cfg, false)
+	if got.Quota != nil {
+		t.Fatalf("expected nil initial Claude quota before any stream event, got %+v", got.Quota)
+	}
+
+	// 2. Official stream-json rate_limit_event updates arrive during turns (7d then 5h).
+	future5h := time.Now().Add(4 * time.Hour).Unix()
+	future7d := time.Now().Add(5 * 24 * time.Hour).Unix()
+	a.recordLiveQuota("claude", agent.QuotaInfo{
+		Buckets: []agent.QuotaBucket{{ID: "seven_day", Group: "Claude", Label: "7d", UsedPercent: 18, WindowMinutes: 10080, ResetsAt: future7d}},
+	})
+	a.recordLiveQuota("claude", agent.QuotaInfo{
+		Buckets: []agent.QuotaBucket{{ID: "five_hour", Group: "Claude", Label: "5h", UsedPercent: 31, WindowMinutes: 300, ResetsAt: future5h}},
+	})
+
+	cached := a.cachedRuntimes(settings, "claude")["claude"]
+	if cached.Quota == nil || len(cached.Quota.Buckets) != 2 {
+		t.Fatalf("expected 2 merged Claude buckets in memory cache, got %+v", cached.Quota)
+	}
+	if cached.Quota.Buckets[0].ID != "five_hour" || cached.Quota.Buckets[1].ID != "seven_day" {
+		t.Fatalf("expected 5h sorted ahead of 7d, got %+v", cached.Quota.Buckets)
+	}
+
+	// 3. Reloading probe_cache.json from disk preserves both live-captured buckets.
+	disk := LoadProbeCache(a.dataDir, settings)["claude"]
+	if disk.Quota == nil || len(disk.Quota.Buckets) != 2 || disk.Quota.Buckets[0].UsedPercent != 31 {
+		t.Fatalf("expected persisted Claude live quota on disk, got %+v", disk.Quota)
+	}
+
+	// 4. Subsequent forced probe (returning Quota: nil) preserves live-captured buckets with no error note.
+	refreshed := a.probeOne(t.Context(), "claude", ad, cfg, true)
+	if refreshed.Quota == nil || len(refreshed.Quota.Buckets) != 2 || refreshed.Quota.Note != "" {
+		t.Fatalf("expected forced Claude probe to retain active live quota cleanly, got %+v", refreshed.Quota)
+	}
+
+	// 5. Signing out clears old account's cached quota.
+	ad.info.Account = &agent.AccountInfo{LoggedIn: false}
+	loggedOut := a.probeOne(t.Context(), "claude", ad, cfg, true)
+	if loggedOut.Quota != nil {
+		t.Fatalf("expected signed-out Claude probe to drop cached quota, got %+v", loggedOut.Quota)
+	}
+}

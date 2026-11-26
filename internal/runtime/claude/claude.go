@@ -371,10 +371,12 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 		IsAuthenticating bool     `json:"isAuthenticating"`
 		AuthOutput       []string `json:"output_lines"`
 		RateLimitInfo    *struct {
-			Status        string  `json:"status"`
-			ResetsAt      int64   `json:"resetsAt"`
-			Utilization   float64 `json:"utilization"`
-			RateLimitType string  `json:"rateLimitType"`
+			Status             string  `json:"status"`
+			ResetsAt           int64   `json:"resetsAt"`
+			ResetsAtSnake      int64   `json:"resets_at"`
+			Utilization        float64 `json:"utilization"`
+			RateLimitType      string  `json:"rateLimitType"`
+			RateLimitTypeSnake string  `json:"rate_limit_type"`
 		} `json:"rate_limit_info"`
 		Message struct {
 			ID      string
@@ -757,8 +759,26 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 
 	case "rate_limit_event":
 		if m.RateLimitInfo != nil {
+			rlType := strings.TrimSpace(m.RateLimitInfo.RateLimitType)
+			if rlType == "" {
+				rlType = strings.TrimSpace(m.RateLimitInfo.RateLimitTypeSnake)
+			}
+			resetsAt := m.RateLimitInfo.ResetsAt
+			if resetsAt == 0 {
+				resetsAt = m.RateLimitInfo.ResetsAtSnake
+			}
+			if bucket, ok := parseClaudeRateLimitBucket(rlType, m.RateLimitInfo.Utilization, resetsAt); ok {
+				out.Quota = &agent.QuotaInfo{
+					Buckets:   []agent.QuotaBucket{bucket},
+					UpdatedAt: time.Now().Unix(),
+				}
+			}
 			st := strings.ToLower(strings.TrimSpace(m.RateLimitInfo.Status))
-			if st == "allowed_warning" || st == "rejected" || m.RateLimitInfo.Utilization >= 0.8 {
+			usedFrac := m.RateLimitInfo.Utilization
+			if usedFrac > 1 {
+				usedFrac /= 100
+			}
+			if st == "allowed_warning" || st == "rejected" || usedFrac >= 0.8 {
 				status := "warning"
 				if st == "rejected" {
 					status = "failed"
@@ -767,11 +787,15 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 				if m.RateLimitInfo.Utilization > 1 {
 					pct = int(m.RateLimitInfo.Utilization)
 				}
+				normResets := resetsAt
+				if normResets > 1_000_000_000_000 {
+					normResets /= 1000
+				}
 				b, _ := json.Marshal(map[string]any{
 					"status":      m.RateLimitInfo.Status,
-					"limitName":   m.RateLimitInfo.RateLimitType,
+					"limitName":   rlType,
 					"usedPercent": pct,
-					"resetsAt":    m.RateLimitInfo.ResetsAt,
+					"resetsAt":    normResets,
 				})
 				out.Updates = append(out.Updates, agent.Update{
 					ID:     "ratelimit",

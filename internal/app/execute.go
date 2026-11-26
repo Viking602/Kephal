@@ -17,13 +17,20 @@ import (
 )
 
 type streamSink struct {
-	ctx    context.Context
-	db     *store.Store
-	r      domain.Run
-	source string
-	mu     sync.Mutex
-	batch  []store.Update
-	err    error
+	ctx     context.Context
+	db      *store.Store
+	r       domain.Run
+	source  string
+	onQuota func(agent.QuotaInfo)
+	mu      sync.Mutex
+	batch   []store.Update
+	err     error
+}
+
+func (s *streamSink) ReportQuota(q agent.QuotaInfo) {
+	if s.onQuota != nil {
+		s.onQuota(q)
+	}
 }
 
 func (s *streamSink) Bound(id, model string) error {
@@ -100,7 +107,17 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 	if r.Kind == "check" || r.Kind == "browser" {
 		source = "host"
 	}
-	sink := &streamSink{ctx: journal, db: a.db, r: r, source: source}
+	sink := &streamSink{
+		ctx:    journal,
+		db:     a.db,
+		r:      r,
+		source: source,
+		onQuota: func(q agent.QuotaInfo) {
+			if source == "claude" || source == "codex" || source == "agy" {
+				a.recordLiveQuota(source, q)
+			}
+		},
+	}
 	drained := make(chan struct{})
 	stop := make(chan struct{})
 	go func() {

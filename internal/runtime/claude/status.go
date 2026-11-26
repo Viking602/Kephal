@@ -3,12 +3,7 @@ package claude
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,21 +16,11 @@ import (
 	agent "vortex/internal/runtime"
 )
 
-const claudeUsageCacheTTL = 5 * time.Minute
-
-type claudeUsageCacheEntry struct {
-	quota     *agent.QuotaInfo
-	fetchedAt time.Time
-}
-
-var (
-	claudeUsageMu     sync.Mutex
-	claudeUsageCache  = map[string]claudeUsageCacheEntry{}
-	claudeUsageClient = &http.Client{Timeout: 3500 * time.Millisecond}
-)
-
-// ProbeStatus queries the local Claude Code CLI and non-secret local metadata for
-// logged-in account details and (when authenticated via first-party OAuth) live quota.
+// ProbeStatus queries the local Claude Code CLI (`claude auth status`) and
+// strictly non-secret local display metadata (`~/.claude.json`,
+// `~/.claude/settings.json`). It intentionally never reads OAuth credentials
+// or calls private HTTP endpoints directly; live Claude rate-limit buckets are
+// captured passively from official `rate_limit_event` stream-json messages.
 func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo) {
 	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -69,22 +54,10 @@ func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutab
 		enrichClaudeAccountFromFiles(acc)
 	}
 
-	var quota *agent.QuotaInfo
-	if acc.LoggedIn && isFirstPartyAnthropicEndpoint(acc.Endpoint) {
-		if token, sub, tier := readClaudeOAuthCreds(); sub != "" || tier != "" || token != "" {
-			if acc.Plan == "" {
-				acc.Plan = formatClaudePlan(sub, tier)
-			}
-			if token != "" {
-				quota = fetchClaudeOAuthUsage(probeCtx, token)
-			}
-		}
-	}
-
 	if !acc.LoggedIn && acc.AuthMethod == "" && acc.Email == "" && acc.Endpoint == "" {
-		return nil, quota
+		return nil, nil
 	}
-	return acc, quota
+	return acc, nil
 }
 
 func runQuickCLI(parent context.Context, resolved platform.ResolvedExecutable, env []string, extraArgs ...string) string {
@@ -196,11 +169,6 @@ func detectClaudeBaseURL(customEnv []domain.EnvVar) string {
 	return ""
 }
 
-func isFirstPartyAnthropicEndpoint(endpoint string) bool {
-	ep := strings.ToLower(strings.TrimSpace(endpoint))
-	return ep == "" || strings.HasPrefix(ep, "https://api.anthropic.com")
-}
-
 func enrichClaudeAccountFromFiles(acc *agent.AccountInfo) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -233,42 +201,6 @@ func enrichClaudeAccountFromFiles(acc *agent.AccountInfo) {
 	}
 }
 
-func readClaudeOAuthCreds() (accessToken, subscriptionType, rateLimitTier string) {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return "", "", ""
-	}
-	b, err := os.ReadFile(filepath.Join(home, ".claude", ".credentials.json"))
-	if err != nil {
-		return "", "", ""
-	}
-	var creds struct {
-		ClaudeAiOAuth *struct {
-			AccessToken      string `json:"accessToken"`
-			ExpiresAt        int64  `json:"expiresAt"`
-			SubscriptionType string `json:"subscriptionType"`
-			RateLimitTier    string `json:"rateLimitTier"`
-		} `json:"claudeAiOauth"`
-	}
-	if json.Unmarshal(b, &creds) != nil || creds.ClaudeAiOAuth == nil {
-		return "", "", ""
-	}
-	c := creds.ClaudeAiOAuth
-	sub := strings.TrimSpace(c.SubscriptionType)
-	tier := strings.TrimSpace(c.RateLimitTier)
-	tok := strings.TrimSpace(c.AccessToken)
-	if c.ExpiresAt > 0 {
-		exp := c.ExpiresAt
-		if exp > 1_000_000_000_000 {
-			exp /= 1000
-		}
-		if time.Now().Unix() >= exp-60 {
-			tok = ""
-		}
-	}
-	return tok, sub, tier
-}
-
 func formatClaudePlan(sub, tier string) string {
 	s := strings.ToLower(strings.TrimSpace(sub))
 	t := strings.ToLower(strings.TrimSpace(tier))
@@ -292,105 +224,56 @@ func formatClaudePlan(sub, tier string) string {
 	}
 }
 
-func fetchClaudeOAuthUsage(ctx context.Context, accessToken string) *agent.QuotaInfo {
-	sum := sha256.Sum256([]byte(accessToken))
-	cacheKey := hex.EncodeToString(sum[:8])
-
-	claudeUsageMu.Lock()
-	if entry, ok := claudeUsageCache[cacheKey]; ok && time.Since(entry.fetchedAt) < claudeUsageCacheTTL {
-		claudeUsageMu.Unlock()
-		return entry.quota
+// parseClaudeRateLimitBucket normalizes an official Claude Code stream-json
+// `rate_limit_event` payload into a canonical QuotaBucket.
+func parseClaudeRateLimitBucket(rateLimitType string, utilization float64, resetsAt int64) (agent.QuotaBucket, bool) {
+	rawType := strings.ToLower(strings.TrimSpace(rateLimitType))
+	if rawType == "" && utilization <= 0 && resetsAt <= 0 {
+		return agent.QuotaBucket{}, false
 	}
-	claudeUsageMu.Unlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.anthropic.com/api/oauth/usage", nil)
-	if err != nil {
-		return nil
+	used := utilization
+	if used > 0 && used <= 1.0 {
+		used *= 100
 	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	req.Header.Set("User-Agent", "vortex")
-
-	resp, err := claudeUsageClient.Do(req)
-	if err != nil {
-		return nil
+	if used < 0 {
+		used = 0
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
+	if used > 100 {
+		used = 100
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return nil
+	if resetsAt > 1_000_000_000_000 {
+		resetsAt /= 1000
 	}
-	quota := parseClaudeOAuthUsage(body)
-	claudeUsageMu.Lock()
-	claudeUsageCache[cacheKey] = claudeUsageCacheEntry{quota: quota, fetchedAt: time.Now()}
-	claudeUsageMu.Unlock()
-	return quota
-}
-
-type claudeUsageWindow struct {
-	Utilization float64 `json:"utilization"`
-	ResetsAt    string  `json:"resets_at"`
-}
-
-func parseClaudeOAuthUsage(raw []byte) *agent.QuotaInfo {
-	if len(raw) == 0 {
-		return nil
-	}
-	var payload struct {
-		FiveHour       *claudeUsageWindow `json:"five_hour"`
-		SevenDay       *claudeUsageWindow `json:"seven_day"`
-		SevenDaySonnet *claudeUsageWindow `json:"seven_day_sonnet"`
-		SevenDayOpus   *claudeUsageWindow `json:"seven_day_opus"`
-		ExtraUsage     *struct {
-			IsEnabled    bool    `json:"is_enabled"`
-			UsedCredits  float64 `json:"used_credits"`
-			MonthlyLimit float64 `json:"monthly_limit"`
-		} `json:"extra_usage"`
-	}
-	if json.Unmarshal(raw, &payload) != nil {
-		return nil
-	}
-	q := &agent.QuotaInfo{UpdatedAt: time.Now().Unix()}
-	add := func(id, group, label string, mins int, w *claudeUsageWindow) {
-		if w == nil {
-			return
+	id, group, label, mins := rawType, "Claude", "Quota", 0
+	switch rawType {
+	case "five_hour", "5h":
+		id, group, label, mins = "five_hour", "Claude", "5h", 300
+	case "seven_day", "7d", "weekly":
+		id, group, label, mins = "seven_day", "Claude", "7d", 10080
+	case "seven_day_sonnet":
+		id, group, label, mins = "seven_day_sonnet", "Sonnet", "7d", 10080
+	case "seven_day_opus":
+		id, group, label, mins = "seven_day_opus", "Opus", "7d", 10080
+	case "seven_day_oauth_apps":
+		id, group, label, mins = "seven_day_oauth_apps", "OAuth", "7d", 10080
+	case "overage", "extra_usage":
+		id, group, label, mins = "overage", "Extra", "Quota", 0
+	default:
+		if id == "" {
+			id = "claude"
 		}
-		used := w.Utilization
-		// Some responses report 0..1 fractions instead of 0..100 percentages.
-		if used > 0 && used <= 1.0 {
-			used *= 100
+		if strings.Contains(rawType, "5") || strings.Contains(rawType, "five_hour") {
+			label, mins = "5h", 300
+		} else if strings.Contains(rawType, "7") || strings.Contains(rawType, "seven_day") || strings.Contains(rawType, "week") {
+			label, mins = "7d", 10080
 		}
-		if used < 0 {
-			used = 0
-		}
-		if used > 100 {
-			used = 100
-		}
-		var resetsAt int64
-		if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(w.ResetsAt)); err == nil {
-			resetsAt = ts.Unix()
-		}
-		q.Buckets = append(q.Buckets, agent.QuotaBucket{
-			ID:            id,
-			Group:         group,
-			Label:         label,
-			UsedPercent:   used,
-			ResetsAt:      resetsAt,
-			WindowMinutes: mins,
-		})
 	}
-	add("five_hour", "Claude", "5h", 300, payload.FiveHour)
-	add("seven_day", "Claude", "7d", 10080, payload.SevenDay)
-	add("seven_day_sonnet", "Sonnet", "7d", 10080, payload.SevenDaySonnet)
-	add("seven_day_opus", "Opus", "7d", 10080, payload.SevenDayOpus)
-	if payload.ExtraUsage != nil && payload.ExtraUsage.IsEnabled && payload.ExtraUsage.MonthlyLimit > 0 {
-		q.Credits = fmt.Sprintf("$%.2f / $%.0f", payload.ExtraUsage.UsedCredits/100.0, payload.ExtraUsage.MonthlyLimit/100.0)
-	}
-	if len(q.Buckets) == 0 && q.Credits == "" {
-		return nil
-	}
-	return q
+	return agent.QuotaBucket{
+		ID:            id,
+		Group:         group,
+		Label:         label,
+		UsedPercent:   used,
+		ResetsAt:      resetsAt,
+		WindowMinutes: mins,
+	}, true
 }

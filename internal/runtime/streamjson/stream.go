@@ -105,6 +105,7 @@ type Event struct {
 	ControlRequests  []ControlRequest
 	DeltaText        string
 	Usage            *domain.UsageMetrics
+	Quota            *agent.QuotaInfo
 	Result           *agent.Outcome
 	Denied           bool
 }
@@ -579,6 +580,11 @@ func (a Adapter) executeAttempt(
 			e, err := dec.Decode(packet.JSON)
 			if err != nil {
 				return agent.Result(domain.Failed, err.Error()), false
+			}
+			if e.Quota != nil {
+				if qr, ok := sink.(agent.QuotaReporter); ok {
+					qr.ReportQuota(*e.Quota)
+				}
 			}
 			sawAnyPacket = true
 			if reused && !received && e.SessionID == "" && sess != nil && sess.sessionID != "" {
