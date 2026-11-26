@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,13 +13,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/json"
+
+	"vortex/internal/domain"
 )
 
-// AgentTab describes one persistent Tern terminal pane/tab mapped to an agent or shell.
+// AgentTab describes one persistent CLI terminal pane/tab mapped to an agent or shell
+// (hosted by built-in Ghostty VT PTY, Tern daemon, or an external terminal program).
 type AgentTab struct {
 	SessionID   int64  `json:"session_id"`
 	SessionName string `json:"session_name"`
@@ -30,6 +35,11 @@ type AgentTab struct {
 	BlockID     string `json:"block_id"`
 	Title       string `json:"title"`
 	AgentKind   string `json:"agent_kind"` // "claude", "codex", "agy", "shell"
+	HostKind    string `json:"host_kind,omitempty"`   // "builtin", "tern", "external"
+	HostID      string `json:"host_id,omitempty"`     // "builtin", "tern", "wt", "wezterm", "custom", ...
+	HostLabel   string `json:"host_label,omitempty"`  // Human-readable terminal host name
+	ShellLabel  string `json:"shell_label,omitempty"` // Human-readable shell label
+	PID         int    `json:"pid,omitempty"`
 	Cwd         string `json:"cwd"`
 	Program     string `json:"program"`
 	Command     string `json:"command"`
@@ -54,22 +64,24 @@ type WorkflowMeta struct {
 	Builtin bool   `json:"builtin"`
 }
 
-// Status reports the live state of the host Tern daemon, web server, portal, and tabs.
+// Status reports the live state of CLI Mode terminals (built-in Ghostty VT, Tern, external),
+// web server, portal, DAG URL, capabilities, and active tabs.
 type Status struct {
-	Available          bool           `json:"available"`
-	Version            string         `json:"version"`
-	BinaryPath         string         `json:"binary_path"`
-	WebServing         bool           `json:"web_serving"`
-	WebGPUURL          string         `json:"webgpu_url"`
-	PortalURL          string         `json:"portal_url"`
-	DAGURL             string         `json:"dag_url"`
-	Diagnostic         string         `json:"diagnostic,omitempty"`
-	LastSpawnedBlockID string         `json:"last_spawned_block_id,omitempty"`
-	Workflows          []WorkflowMeta `json:"workflows,omitempty"`
-	Tabs               []AgentTab     `json:"tabs"`
+	Available          bool                            `json:"available"`
+	Version            string                          `json:"version"`
+	BinaryPath         string                          `json:"binary_path"`
+	WebServing         bool                            `json:"web_serving"`
+	WebGPUURL          string                          `json:"webgpu_url"`
+	PortalURL          string                          `json:"portal_url"`
+	DAGURL             string                          `json:"dag_url"`
+	Diagnostic         string                          `json:"diagnostic,omitempty"`
+	LastSpawnedBlockID string                          `json:"last_spawned_block_id,omitempty"`
+	Workflows          []WorkflowMeta                  `json:"workflows,omitempty"`
+	Tabs               []AgentTab                      `json:"tabs"`
+	Capabilities       *domain.CLITerminalCapabilities `json:"capabilities,omitempty"`
 }
 
-// SpawnParams configures a new persistent agent tab inside Tern.
+// SpawnParams configures a new persistent agent tab inside CLI Mode.
 type SpawnParams struct {
 	Name          string   `json:"name"`
 	AgentKind     string   `json:"agent_kind"`
@@ -78,6 +90,8 @@ type SpawnParams struct {
 	TaskFile      string   `json:"task_file,omitempty"`
 	SessionName   string   `json:"session_name,omitempty"`
 	Command       []string `json:"command,omitempty"`
+	HostOverride  string   `json:"host_override,omitempty"`
+	ShellOverride string   `json:"shell_override,omitempty"`
 }
 
 // SendParams delivers keyboard text, key chords, or bracketed paste to a Tern block.
@@ -102,9 +116,11 @@ type Manager struct {
 	webGPUURL        string
 	webDiag          string
 	versionCache     string
+	daemonReady      bool
 	managedSessions  map[string]bool
 	lastSpawnedBlock string
 	defaultCwd       string
+	cliConfig        domain.CLITerminalConfig
 	closed           bool
 
 	dagMu    sync.RWMutex
@@ -116,10 +132,26 @@ func NewManager(dataDir string) *Manager {
 	return &Manager{
 		dataDir:     dataDir,
 		portalToken: tok,
+		cliConfig:   domain.DefaultCLITerminalConfig(),
 		managedSessions: map[string]bool{
 			DefaultVortexSession: true,
 		},
 	}
+}
+
+// SetConfig updates the active CLI terminal & shell preferences used when resolving Tern & shell commands.
+func (m *Manager) SetConfig(cfg domain.CLITerminalConfig) {
+	m.mu.Lock()
+	m.cliConfig = domain.NormalizeCLITerminalConfig(cfg)
+	m.versionCache = ""
+	m.mu.Unlock()
+}
+
+// Config returns a copy of the active CLI terminal & shell preferences.
+func (m *Manager) Config() domain.CLITerminalConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return domain.NormalizeCLITerminalConfig(m.cliConfig)
 }
 
 func (m *Manager) isManagedSession(name string) bool {
@@ -165,17 +197,27 @@ func randomHex(nBytes int) string {
 }
 
 func (m *Manager) resolveBinary() (string, error) {
-	if override := strings.TrimSpace(os.Getenv("VORTEX_TERN")); override != "" {
-		return override, nil
+	m.mu.Lock()
+	custom := m.cliConfig.TernPath
+	m.mu.Unlock()
+	if p := ResolveTernBinary(custom); p != "" {
+		return p, nil
 	}
 	return exec.LookPath("tern")
 }
 
 func (m *Manager) commandEnv() []string {
+	return m.commandEnvWithConfigDir("")
+}
+
+func (m *Manager) commandEnvWithConfigDir(overrideConfigDir string) []string {
 	m.mu.Lock()
 	cfgDir := m.configDir
 	sock := m.daemonSocket
 	m.mu.Unlock()
+	if cfgDir == "" && strings.TrimSpace(overrideConfigDir) != "" {
+		cfgDir = strings.TrimSpace(overrideConfigDir)
+	}
 
 	base := os.Environ()
 	out := make([]string, 0, len(base)+2)
@@ -202,7 +244,71 @@ func (m *Manager) commandEnv() []string {
 	return out
 }
 
+func userTernSettingsPath() string {
+	if runtime.GOOS == "windows" {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			return filepath.Join(appData, "Tern", "settings.json")
+		}
+		return ""
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "tern", "settings.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "tern", "settings.json")
+	}
+	return ""
+}
+
+// prepareTernShellConfigDir writes a Vortex-managed Tern settings.json overriding only
+// `"shell"` to `sh.Path` (preserving the user's other Tern preferences). Passing it via
+// `TERN_CONFIG_DIR` on `tern new session/tab` instructs Tern to spawn the exact chosen shell
+// natively as the block's program while talking to the user's existing persistent Tern daemon.
+func (m *Manager) prepareTernShellConfigDir(sh ResolvedShell) (string, error) {
+	shellPath := strings.TrimSpace(sh.Path)
+	if shellPath == "" || strings.TrimSpace(m.dataDir) == "" {
+		return "", nil
+	}
+	cfgDir := filepath.Join(m.dataDir, "tern", "shell-cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		return "", err
+	}
+	settings := make(map[string]any)
+	if userPath := userTernSettingsPath(); userPath != "" {
+		if raw, err := os.ReadFile(userPath); err == nil {
+			// Strip optional UTF-8 BOM before decoding user's settings.json.
+			raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+			_ = json.Unmarshal(raw, &settings)
+		}
+	}
+	settings["shell"] = shellPath
+	data, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	data = append(data, '\n')
+	dst := filepath.Join(cfgDir, "settings.json")
+	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, data) {
+		return cfgDir, nil
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		if err2 := os.WriteFile(dst, data, 0o600); err2 != nil {
+			return "", err2
+		}
+	}
+	return cfgDir, nil
+}
+
 func (m *Manager) runTern(ctx context.Context, args ...string) ([]byte, error) {
+	return m.runTernWithConfigDir(ctx, "", args...)
+}
+
+func (m *Manager) runTernWithConfigDir(ctx context.Context, overrideConfigDir string, args ...string) ([]byte, error) {
 	bin, err := m.resolveBinary()
 	if err != nil {
 		return nil, fmt.Errorf("tern CLI not found in PATH: %w", err)
@@ -210,7 +316,7 @@ func (m *Manager) runTern(ctx context.Context, args ...string) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, bin, args...)
-	cmd.Env = m.commandEnv()
+	cmd.Env = m.commandEnvWithConfigDir(overrideConfigDir)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -225,6 +331,17 @@ func (m *Manager) runTern(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, err
 	}
 	return stdout.Bytes(), nil
+}
+
+// EnsurePortal starts only the lightweight local 127.0.0.1 HTTP portal used by DAG view
+// without invoking the external `tern` binary or daemon (for non-Tern CLI terminal hosts).
+func (m *Manager) EnsurePortal() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("tern manager is closed")
+	}
+	return m.ensurePortalLocked()
 }
 
 // EnsureStarted starts the local HTTP portal, ensures `tern daemon --login` is running,
@@ -246,12 +363,22 @@ func (m *Manager) EnsureStarted(ctx context.Context) error {
 		return nil // Portal still runs for DAG view even if tern isn't installed
 	}
 
-	// Ensure persistent background session daemon is running.
-	// IMPORTANT: Keep Stdin/Stdout/Stderr nil (/dev/null) so the backgrounded daemon
-	// never holds open pipes belonging to Go's os/exec or `go test`.
-	daemonCmd := exec.Command(bin, "daemon", "--login")
-	daemonCmd.Env = m.commandEnv()
-	_ = daemonCmd.Run()
+	// Ensure persistent background session daemon is running (cached once verified alive
+	// so rapid CLI status polls / mode switches never spawn redundant `tern daemon --login`).
+	m.mu.Lock()
+	needDaemon := !m.daemonReady
+	m.mu.Unlock()
+	if needDaemon {
+		// IMPORTANT: Keep Stdin/Stdout/Stderr nil (/dev/null) so the backgrounded daemon
+		// never holds open pipes belonging to Go's os/exec or `go test`.
+		daemonCmd := exec.Command(bin, "daemon", "--login")
+		daemonCmd.Env = m.commandEnv()
+		if daemonCmd.Run() == nil {
+			m.mu.Lock()
+			m.daemonReady = true
+			m.mu.Unlock()
+		}
+	}
 
 	m.mu.Lock()
 	if m.versionCache == "" {
@@ -433,6 +560,78 @@ func classifyAgentKind(sessionName, tabName, title, program string, args []strin
 	}
 }
 
+func shellLabelFromBinary(raw string) (string, bool) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimLeft(cleaned, "^&'\"")
+	cleaned = strings.TrimRight(cleaned, "'\"")
+	if cleaned == "" {
+		return "", false
+	}
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(strings.ReplaceAll(cleaned, "\\", "/"))))
+	switch base {
+	case "nu.exe", "nu":
+		return "Nushell", true
+	case "pwsh.exe", "pwsh":
+		return "PowerShell 7", true
+	case "powershell.exe", "powershell":
+		return "Windows PowerShell", true
+	case "bash.exe":
+		return "Git Bash", true
+	case "bash":
+		return "Bash", true
+	case "cmd.exe", "cmd":
+		return "CMD", true
+	case "wsl.exe", "wsl":
+		return "WSL", true
+	case "zsh":
+		return "Zsh", true
+	case "fish":
+		return "Fish", true
+	case "sh":
+		return "sh", true
+	default:
+		return "", false
+	}
+}
+
+func firstShellTokenFromCommand(command string) string {
+	s := strings.TrimSpace(command)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimLeft(s, "^& ")
+	if len(s) == 0 {
+		return ""
+	}
+	if s[0] == '\'' || s[0] == '"' {
+		q := s[0]
+		if end := strings.IndexByte(s[1:], q); end >= 0 {
+			return s[1 : 1+end]
+		}
+	}
+	if idx := strings.IndexAny(s, " \t"); idx >= 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+func detectTernBlockShellLabel(program, command string, fallbackCfg domain.CLITerminalConfig) string {
+	// If the command explicitly invokes a shell (e.g. legacy wrapped block or `& 'powershell.exe' ...`),
+	// prefer that concrete inner shell label over any outer wrapper.
+	if tok := firstShellTokenFromCommand(command); tok != "" {
+		if lbl, ok := shellLabelFromBinary(tok); ok {
+			return lbl
+		}
+	}
+	if lbl, ok := shellLabelFromBinary(program); ok {
+		return lbl
+	}
+	if trimmed := strings.TrimSpace(program); trimmed != "" {
+		return strings.TrimSuffix(filepath.Base(strings.ReplaceAll(trimmed, "\\", "/")), ".exe")
+	}
+	return ResolveShell(fallbackCfg).Label
+}
+
 func (m *Manager) PortalBlockURL(blockID string) string {
 	m.mu.Lock()
 	addr := m.portalAddr
@@ -489,6 +688,9 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 
 	raw, err := m.runTern(ctx, "ls", "--json")
 	if err != nil {
+		m.mu.Lock()
+		m.daemonReady = false
+		m.mu.Unlock()
 		return Status{
 			Available:          true,
 			Version:            ver,
@@ -549,6 +751,10 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 					BlockID:     bid,
 					Title:       displayTitle,
 					AgentKind:   kind,
+					HostKind:    domain.CLITermHostTern,
+					HostID:      domain.CLITermHostTern,
+					HostLabel:   "Tern",
+					ShellLabel:  detectTernBlockShellLabel(blk.Program, cmdStr, m.Config()),
 					Cwd:         blk.Cwd,
 					Program:     blk.Program,
 					Command:     cmdStr,
@@ -606,8 +812,27 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 
 	usedCustomCommand := len(p.Command) > 0
 	launchCmd := p.Command
+	effCfg := m.Config()
+	if strings.TrimSpace(p.ShellOverride) != "" {
+		effCfg.Shell = p.ShellOverride
+		effCfg = domain.NormalizeCLITerminalConfig(effCfg)
+	}
+	resolvedSh := ResolveShell(effCfg)
+	m.mu.Lock()
+	hasIsolatedCfg := m.configDir != ""
+	m.mu.Unlock()
+
+	shellCfgDir := ""
 	if !usedCustomCommand {
-		launchCmd = defaultAgentCommand(kind, p.TaskFile, p.InitialPrompt)
+		if !hasIsolatedCfg && resolvedSh.Path != "" {
+			if dir, cerr := m.prepareTernShellConfigDir(resolvedSh); cerr == nil && dir != "" {
+				shellCfgDir = dir
+				launchCmd = BuildTernLaunchCommand(kind, p.TaskFile, p.InitialPrompt, resolvedSh)
+			}
+		}
+		if shellCfgDir == "" {
+			launchCmd = BuildAgentCommand(kind, p.TaskFile, p.InitialPrompt, effCfg)
+		}
 	}
 
 	sessName := strings.TrimSpace(p.SessionName)
@@ -634,18 +859,26 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 		}
 	}
 
-	var args []string
-	if sessionExists {
-		args = []string{"new", "tab", sessName, "--cwd", cwd, "--keep-open", "--json"}
-	} else {
-		args = []string{"new", "session", sessName, "--cwd", cwd, "--keep-open", "--json"}
-	}
-	if len(launchCmd) > 0 {
-		args = append(args, "--")
-		args = append(args, launchCmd...)
+	buildNewArgs := func(cmd []string) []string {
+		var a []string
+		if sessionExists {
+			a = []string{"new", "tab", sessName, "--cwd", cwd, "--keep-open", "--json"}
+		} else {
+			a = []string{"new", "session", sessName, "--cwd", cwd, "--keep-open", "--json"}
+		}
+		if len(cmd) > 0 {
+			a = append(a, "--")
+			a = append(a, cmd...)
+		}
+		return a
 	}
 
-	out, err := m.runTern(ctx, args...)
+	out, err := m.runTernWithConfigDir(ctx, shellCfgDir, buildNewArgs(launchCmd)...)
+	if err != nil && shellCfgDir != "" && strings.Contains(strings.ToLower(err.Error()), "no tern is running") {
+		// Safety fallback if a platform's Tern daemon socket resolution depends on default TERN_CONFIG_DIR.
+		fallbackCmd := BuildAgentCommand(kind, p.TaskFile, p.InitialPrompt, effCfg)
+		out, err = m.runTern(ctx, buildNewArgs(fallbackCmd)...)
+	}
 	if err != nil {
 		return AgentTab{}, err
 	}
@@ -703,62 +936,7 @@ func shellQuote(s string) string {
 }
 
 func defaultAgentCommand(kind, taskFile, initialPrompt string) []string {
-	effPrompt := strings.TrimSpace(initialPrompt)
-	if effPrompt == "" && strings.TrimSpace(taskFile) != "" {
-		effPrompt = fmt.Sprintf("请先阅读任务契约文件 %s ，确认目标、沙盒边界与验收标准后立即开始执行。", taskFile)
-	}
-
-	var binName, execExpr string
-	switch kind {
-	case "claude":
-		binName = "claude"
-		if effPrompt != "" {
-			execExpr = "exec claude " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec claude"
-		}
-	case "codex":
-		binName = "codex"
-		if effPrompt != "" {
-			execExpr = "exec codex " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec codex"
-		}
-	case "agy":
-		binName = "agy"
-		if effPrompt != "" {
-			execExpr = "exec agy -i " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec agy"
-		}
-	default:
-		if effPrompt == "" && strings.TrimSpace(taskFile) == "" {
-			return nil // Tern launches user's default login shell
-		}
-		shell := strings.TrimSpace(os.Getenv("SHELL"))
-		if shell == "" {
-			shell = "sh"
-		}
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "printf '\\033[1;36m[Vortex · Shell]\\033[0m\\n'; ")
-		if effPrompt != "" {
-			fmt.Fprintf(&sb, "%s; ", effPrompt)
-		}
-		fmt.Fprintf(&sb, "exec %s -l", shellQuote(shell))
-		return []string{shell, "-lc", sb.String()}
-	}
-
-	shell := strings.TrimSpace(os.Getenv("SHELL"))
-	if shell == "" {
-		shell = "sh"
-	}
-	var script strings.Builder
-	fmt.Fprintf(&script, "printf '\\033[1;36m[Vortex · %s CLI]\\033[0m  cwd: %s\\n'; ", strings.ToUpper(kind), cwdHint(taskFile))
-	if taskFile != "" {
-		fmt.Fprintf(&script, "if [ -f %s ]; then printf '\\033[0;33mContract: %s\\033[0m\\n'; fi; ", shellQuote(taskFile), taskFile)
-	}
-	fmt.Fprintf(&script, "if command -v %s >/dev/null 2>&1; then %s; else printf '\\033[1;33m%s 未在 PATH 中找到，已降级进入本地 Shell。\\033[0m\\n'; exec %s -l; fi", binName, execExpr, binName, shellQuote(shell))
-	return []string{shell, "-lc", script.String()}
+	return BuildAgentCommand(kind, taskFile, initialPrompt, domain.DefaultCLITerminalConfig())
 }
 
 func cwdHint(taskFile string) string {

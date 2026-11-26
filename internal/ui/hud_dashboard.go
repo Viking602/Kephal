@@ -127,9 +127,12 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 		if info.Quota != nil {
 			note = info.Quota.Note
 		}
-		if note == "" && info.Account != nil && info.Account.LoggedIn &&
-			((rt == "codex" && info.Account.AuthMethod == "chatgpt") || rt == "agy") {
-			note = "No live quota reported yet."
+		if note == "" {
+			if rt == "agy" {
+				note = "Manual refresh only"
+			} else if info.Account != nil && info.Account.LoggedIn && rt == "codex" && info.Account.AuthMethod == "chatgpt" {
+				note = "No live quota reported yet."
+			}
 		}
 		customProviders = append(customProviders, connectedNoQuota{
 			rt:       rt,
@@ -150,7 +153,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 				ui.Text(c, s.tr("No live quota reported yet.")).FontSize(12).TextColor(p.TextMuted)
 			})
 			settingsGlassButton(c, p, "usage-refresh-quota", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.probing, false, func() {
-				s.probeForce()
+				s.probeForceQuota()
 				s.loadUsageStats()
 			})
 		})
@@ -276,7 +279,9 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 					})
 					ui.Column(c).FillWidth().Grow(1).Center().Gap(10).Padding(12, 8).Children(func() {
 						meta := prov.plan
-						if prov.endpoint != "" {
+						if prov.rt == "agy" {
+							meta = s.tr("AGY quota is only fetched on manual click.")
+						} else if prov.endpoint != "" {
 							meta = s.tr("Custom endpoint") + " · " + prov.endpoint
 						} else if meta == "" && prov.models > 0 {
 							meta = fmt.Sprintf("%d %s", prov.models, s.tr("models available"))
@@ -284,9 +289,16 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 							meta = s.tr("Connected without quota")
 						}
 						ui.Text(c, meta).FontSize(11.5).LineHeight(1.5).TextColor(p.TextMuted).TextAlign(ui.Center)
-						settingsGlassButton(c, p, "quota-cfg-"+prov.rt, s.tr("Configure"), lucide.SlidersHorizontal(), true, false, false, func() {
-							s.openSettings(1, prov.rt)
-						}).Label(s.tr("Configure") + " " + runtimeName(prov.rt))
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Justify(ui.Center).Wrap().Children(func() {
+							if prov.rt == "agy" {
+								settingsGlassButton(c, p, "quota-check-agy", s.tr("Check quota"), lucide.RefreshCw(), true, s.isProbingRuntime("agy"), false, func() {
+									s.probeManualQuota("agy")
+								}).Label(s.tr("Check quota") + " " + runtimeName(prov.rt))
+							}
+							settingsGlassButton(c, p, "quota-cfg-"+prov.rt, s.tr("Configure"), lucide.SlidersHorizontal(), true, false, false, func() {
+								s.openSettings(1, prov.rt)
+							}).Label(s.tr("Configure") + " " + runtimeName(prov.rt))
+						})
 					})
 				})
 			}
@@ -327,6 +339,23 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 					if prov.models > 0 {
 						ui.Text(c, fmt.Sprintf("%d %s", prov.models, s.tr("models available"))).
 							FontSize(11).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+					}
+					if prov.rt == "agy" {
+						chk := ui.ButtonBase(c.Key("quota-check-agy-row")).Label(s.tr("Check quota")+" "+runtimeName(prov.rt)).
+							Height(24).Padding(0, 8).Gap(4).Radius(7).AlignItems(ui.Center).Shrink(0).
+							Cursor(ui.CursorPointer).Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Transition(p.Transition)
+						if s.isProbingRuntime("agy") {
+							chk.Opacity(0.58)
+						}
+						if chk.Hovered() {
+							chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
+						}
+						chk.Children(func() {
+							ui.Icon(c, lucide.RefreshCw()).FontSize(10.5).TextColor(p.Accent).Shrink(0)
+							ui.Text(c, s.tr("Check quota")).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
+						}).OnClick(func() {
+							s.probeManualQuota("agy")
+						})
 					}
 					cfgLink := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure")+" "+runtimeName(prov.rt)).
 						Height(24).Padding(0, 8).Gap(3).Radius(7).AlignItems(ui.Center).Shrink(0).

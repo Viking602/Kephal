@@ -3,7 +3,6 @@ package agy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+
 	"vortex/internal/domain"
 	"vortex/internal/platform"
 	agent "vortex/internal/runtime"
@@ -26,14 +27,19 @@ const (
 	agyTotalProbeTimeout = 20 * time.Second
 )
 
-// ProbeStatus retrieves AGY's live per-model-group quota buckets and account status
-// strictly via the official `agy -p /usage --output-format json` CLI command (zero
-// direct private API calls and zero OAuth token / keychain extraction).
+// ProbeStatus returns AGY account metadata from local non-secret settings and,
+// ONLY when explicitly requested by a manual user action (`agent.AllowManualQuota`),
+// queries live per-model-group quota buckets via `agy -p /usage --output-format json`.
+// Automated background probes never invoke `agy -p` (zero automated CLI calls and
+// zero private API / OAuth token extraction).
 func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo) {
+	env := agyEnv(cfg.Env)
+	if !agent.AllowManualQuota(ctx) {
+		return readAGYSettingsAccount(env), nil
+	}
+
 	probeCtx, cancel := context.WithTimeout(ctx, agyTotalProbeTimeout)
 	defer cancel()
-
-	env := agyEnv(cfg.Env)
 
 	rawOut, rawErr, cliErr := probeAGYUsageCLI(probeCtx, resolved, env)
 	if len(rawOut) > 0 {

@@ -29,9 +29,9 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 		})
 
 	if s.computer.err != "" {
-		s.computerInlineAlert(c, p, true, s.computer.err)
-	} else if s.computer.info != "" {
-		s.computerInlineAlert(c, p, false, s.computer.info)
+		s.settingsErrorAlert(c, p, "cua-err-dismiss", s.computer.err, func() {
+			s.computer.err = ""
+		})
 	}
 
 	st := s.computer.state
@@ -370,33 +370,4 @@ func (s *desktop) computerStatusBadge(p palette, enabled, installing bool, drv d
 	default:
 		return s.tr("Disabled"), p.TextMuted, settingsGlassTint(p, 0.44, 0.34)
 	}
-}
-
-func (s *desktop) computerInlineAlert(c *ui.Context, p palette, isErr bool, msg string) {
-	bg := p.SuccessSurface
-	bd := p.Success.Alpha(0.28)
-	fg := p.Success
-	ic := lucide.CheckCircle2()
-	if isErr {
-		bg = p.DangerSurface
-		bd = p.Danger.Alpha(0.32)
-		fg = p.Danger
-		ic = lucide.TriangleAlert()
-	}
-	ui.Row(c).FillWidth().Padding(9, 13).Gap(8).Radius(10).AlignItems(ui.Center).
-		Background(bg).Border(1, bd).Children(func() {
-		ui.Icon(c, ic).FontSize(14).TextColor(fg).Shrink(0)
-		ui.Text(c, msg).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0)
-		xBtn := ui.ButtonBase(c.Key("cua-alert-dismiss")).Label(s.tr("Dismiss")).
-			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer)
-		if xBtn.Hovered() {
-			xBtn.Background(settingsGlassHoverBg(p))
-		}
-		xBtn.Children(func() {
-			ui.Icon(c, lucide.X()).FontSize(12).TextColor(p.TextMuted)
-		}).OnClick(func() {
-			s.computer.err = ""
-			s.computer.info = ""
-		})
-	})
 }

@@ -204,9 +204,9 @@ func (s *desktop) saveRelayConfig(enabled bool) {
 				return
 			}
 			if enabled {
-				s.relay.info = s.tr("Relay host connected and ready for end-to-end encrypted peers.")
+				s.pushSaveToast(s.tr("Relay host connected and ready for end-to-end encrypted peers."))
 			} else {
-				s.relay.info = s.tr("Relay host disconnected.")
+				s.pushSaveToast(s.tr("Relay host disconnected."))
 			}
 		})
 	}()
@@ -292,7 +292,7 @@ func (s *desktop) revokeRelayPeer(peerID string) {
 				return
 			}
 			s.applyRelayState(st)
-			s.relay.info = s.tr("Device revoked and disconnected.")
+			s.pushSaveToast(s.tr("Device revoked and disconnected."))
 		})
 	}()
 }
@@ -336,7 +336,7 @@ func (s *desktop) pairRemoteRelayHost() {
 			s.relay.clientQRURI = ""
 			s.relay.clientCode = ""
 			s.applyRelayState(st)
-			s.relay.info = s.tr("Paired and connected to remote Vortex host.")
+			s.pushSaveToast(s.tr("Paired and connected to remote Vortex host."))
 		})
 	}()
 }
@@ -360,7 +360,7 @@ func (s *desktop) connectRemoteRelayHost(hostID string) {
 				return
 			}
 			s.applyRelayState(st)
-			s.relay.info = s.tr("Connected to remote host over E2EE tunnel.")
+			s.pushSaveToast(s.tr("Connected to remote host over E2EE tunnel."))
 		})
 	}()
 }
@@ -377,7 +377,7 @@ func (s *desktop) disconnectRemoteRelayHost() {
 		s.post(func() {
 			if err == nil {
 				s.applyRelayState(st)
-				s.relay.info = s.tr("Disconnected from remote host.")
+				s.pushInfoToast(s.tr("Disconnected from remote host."))
 			}
 		})
 	}()

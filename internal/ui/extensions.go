@@ -205,8 +205,17 @@ func (s *desktop) loadExtensions(includeHost bool) {
 func (s *desktop) saveExtensionSettings(next domain.ExtensionSettings, feedbackMsg string) {
 	s.ext.err = ""
 	s.ext.info = ""
+	toastMsg := strings.TrimSpace(feedbackMsg)
+	if toastMsg == "" {
+		if s.isZH() {
+			toastMsg = "已保存扩展配置"
+		} else {
+			toastMsg = "Extension settings saved"
+		}
+	}
 	if s.writes == nil {
 		s.ext.state.Settings = next.Clone()
+		s.pushSaveToast(toastMsg)
 		return
 	}
 	s.ext.saving = true
@@ -220,9 +229,7 @@ func (s *desktop) saveExtensionSettings(next domain.ExtensionSettings, feedbackM
 		s.ext.state = st
 		s.ext.loaded = true
 		s.ext.err = ""
-		if feedbackMsg != "" {
-			s.ext.info = feedbackMsg
-		}
+		s.pushSaveToast(toastMsg)
 		s.invalidateComposerCommands()
 	})
 }
@@ -415,7 +422,7 @@ func (s *desktop) createNewSkill() {
 		s.ext.newSkillName = ""
 		s.ext.newSkillDesc = ""
 		s.ext.newSkillBody = ""
-		s.ext.info = s.tr("Skill created and enabled")
+		s.pushSaveToast(s.tr("Skill created and enabled"))
 		s.invalidateComposerCommands()
 	})
 }
@@ -468,7 +475,7 @@ func (s *desktop) saveSkillEditor() {
 			s.ext.err = err.Error()
 			return
 		}
-		s.ext.info = s.tr("Saved SKILL.md")
+		s.pushSaveToast(s.tr("Saved SKILL.md"))
 		s.loadExtensions(true)
 		s.invalidateComposerCommands()
 	})
@@ -493,7 +500,7 @@ func (s *desktop) deleteManagedSkill(item domain.SkillItem) {
 		if s.ext.editSkillKey == item.Key {
 			s.ext.editSkillKey = ""
 		}
-		s.ext.info = s.tr("Skill removed")
+		s.pushSaveToast(s.tr("Skill removed"))
 		s.invalidateComposerCommands()
 	})
 }
@@ -674,7 +681,7 @@ func (s *desktop) importMCPFromJSON() {
 		s.ext.state = st
 		s.ext.mcpFormOpen = false
 		s.ext.mcpJSONText = ""
-		s.ext.info = s.tr("Imported MCP servers from JSON")
+		s.pushSaveToast(s.tr("Imported MCP servers from JSON"))
 	})
 }
 
@@ -732,7 +739,7 @@ func (s *desktop) importHostSkillCandidate(cand domain.HostSkillCandidate) {
 			return
 		}
 		s.ext.state = st
-		s.ext.info = fmt.Sprintf(s.tr("Imported skill %s"), cand.Name)
+		s.pushSaveToast(fmt.Sprintf(s.tr("Imported skill %s"), cand.Name))
 		s.invalidateComposerCommands()
 	})
 }
@@ -844,9 +851,9 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 		})
 
 	if s.ext.err != "" {
-		s.settingsInlineAlert(c, p, true, s.ext.err)
-	} else if s.ext.info != "" {
-		s.settingsInlineAlert(c, p, false, s.ext.info)
+		s.settingsErrorAlert(c, p, "ext-err-dismiss", s.ext.err, func() {
+			s.ext.err = ""
+		})
 	}
 
 	// Clean Startup Isolation Card + Scalable Agent Lens Filter Bar
@@ -938,35 +945,6 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 		case 4:
 			s.settingsHostImportSection(c, p, narrow)
 		}
-	})
-}
-
-func (s *desktop) settingsInlineAlert(c *ui.Context, p palette, isErr bool, msg string) {
-	bg := p.SuccessSurface
-	bd := p.Success.Alpha(0.28)
-	fg := p.Success
-	ic := lucide.CheckCircle2()
-	if isErr {
-		bg = p.DangerSurface
-		bd = p.Danger.Alpha(0.32)
-		fg = p.Danger
-		ic = lucide.TriangleAlert()
-	}
-	ui.Row(c).FillWidth().Padding(9, 13).Gap(8).Radius(10).AlignItems(ui.Center).
-		Background(bg).Border(1, bd).Children(func() {
-		ui.Icon(c, ic).FontSize(14).TextColor(fg).Shrink(0)
-		ui.Text(c, msg).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0)
-		xBtn := ui.ButtonBase(c.Key("ext-alert-dismiss")).Label(s.tr("Dismiss")).
-			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer)
-		if xBtn.Hovered() {
-			xBtn.Background(settingsGlassHoverBg(p))
-		}
-		xBtn.Children(func() {
-			ui.Icon(c, lucide.X()).FontSize(12).TextColor(p.TextMuted)
-		}).OnClick(func() {
-			s.ext.err = ""
-			s.ext.info = ""
-		})
 	})
 }
 

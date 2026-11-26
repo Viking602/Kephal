@@ -149,7 +149,7 @@ func (s *desktop) settingsUsagePage(c *ui.Context, p palette, narrow bool) {
 	s.settingsPageHeader(c, p, s.tr("Usage & stats"),
 		s.tr("Overview of sessions, agent turns, token usage, and project activity on this machine."), func() {
 			settingsGlassButton(c, p, "usage-header-refresh", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.probing, false, func() {
-				s.probeForce()
+				s.probeForceQuota()
 				s.loadUsageStats()
 			})
 		})

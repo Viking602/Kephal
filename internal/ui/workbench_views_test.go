@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"vortex/internal/app"
+	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -168,5 +169,468 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 	tt.Frame()
 	if s.workbench.cliMode || s.workbench.mode != workbenchSessions {
 		t.Fatalf("expected cliMode=false and workbenchSessions mode, got cliMode=%v mode=%q", s.workbench.cliMode, s.workbench.mode)
+	}
+}
+
+func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.workbench.ternLoaded = true
+	s.workbench.ternStatus = app.TernStatus{Available: true}
+
+	// Enable full animations (ReduceMotion: false) to verify both motion activation AND strict 0-FPS settle.
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+
+	// 1. GUI -> CLI triggers smooth sliding thumb, sidebar crossfade, stage glide, and launchpad stagger.
+	if err := tt.Click("CLI"); err != nil {
+		t.Fatalf("click CLI: %v", err)
+	}
+	tt.Frame()
+	if !tt.FramePending() {
+		t.Fatal("expected active switch animations right after flipping GUI -> CLI")
+	}
+	if !tt.HasText("托管终端：") || !tt.HasText("启动 Shell：") || !tt.HasText("自定义设置") {
+		t.Fatalf("expected inline Host & Shell quick-switcher pills in CLI Launchpad, texts=%v", tt.Texts())
+	}
+	// Advance past all springs/staggers and confirm strict 0-FPS settle.
+	for i := 0; i < 6; i++ {
+		tt.Advance(120 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("expected GUI -> CLI launchpad animations to settle cleanly to 0 FPS")
+	}
+
+	// 2. Switching Agent cards triggers hero pop & card lift, then settles to 0 FPS.
+	if err := tt.Click("OpenAI Codex"); err != nil {
+		t.Fatalf("click OpenAI Codex card: %v", err)
+	}
+	tt.Frame()
+	if !tt.FramePending() {
+		t.Fatal("expected hero & card animations when switching selected CLI agent")
+	}
+	// Clicking an agent card intentionally focuses the composer TextArea (blinking caret).
+	// Advance past our finite animations and verify our motion controllers settled cleanly.
+	for i := 0; i < 6; i++ {
+		tt.Advance(110 * time.Millisecond)
+	}
+	if s.workbench.cliAgentAnim.active || s.workbench.cliComposeAnim.active || s.workbench.stageAnim.active {
+		t.Fatalf("expected agent switch micro-animations to settle, active=%v/%v/%v",
+			s.workbench.cliAgentAnim.active, s.workbench.cliComposeAnim.active, s.workbench.stageAnim.active)
+	}
+
+	// 3. Launch 2 tabs and click between them in the CLI sidebar to exercise spring selection glide & tab reveal.
+	if err := tt.Click("直接打开 OpenAI Codex 终端 ↵"); err != nil {
+		t.Fatalf("launch first CLI tab: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("新建 Agent 终端"); err != nil {
+		t.Fatalf("open launchpad for second tab: %v", err)
+	}
+	tt.Frame()
+	s.workbench.cliAgent = "claude"
+	tt.Frame()
+	if err := tt.Click("直接打开 Claude Code 终端 ↵"); err != nil {
+		t.Fatalf("launch second CLI tab: %v", err)
+	}
+	tt.Frame()
+	for i := 0; i < 6; i++ {
+		tt.Advance(120 * time.Millisecond)
+	}
+	if len(s.workbench.ternStatus.Tabs) != 2 {
+		t.Fatalf("expected 2 CLI tabs, got %d", len(s.workbench.ternStatus.Tabs))
+	}
+	// Switch back to first tab in sidebar -> triggers spring glide + subview animation -> settles cleanly to 0 FPS.
+	if err := tt.Click(s.workbench.ternStatus.Tabs[0].Title); err != nil {
+		t.Fatalf("click first CLI tab in sidebar: %v", err)
+	}
+	tt.Frame()
+	if !tt.FramePending() {
+		t.Fatal("expected spring glide & viewport animation when switching CLI tabs")
+	}
+	for i := 0; i < 6; i++ {
+		tt.Advance(120 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("expected CLI tab switch animations to settle cleanly to 0 FPS")
+	}
+
+	// 4. Open CLI Terminal Settings (Tab 9) via Launchpad button, verify custom host & custom shell disclosures.
+	s.openSettings(9, "")
+	tt.Frame()
+	if !tt.HasText("CLI 终端与 Shell") || !tt.HasText("托管启动终端程序") || !tt.HasText("终端启动 Shell") || !tt.HasText("启动命令预览") {
+		t.Fatalf("expected CLI Terminal settings page rendered, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("自定义托管终端程序"); err != nil {
+		t.Fatalf("select custom terminal host: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("自定义 Shell"); err != nil {
+		t.Fatalf("select custom shell: %v", err)
+	}
+	tt.Frame()
+	for i := 0; i < 6; i++ {
+		tt.Advance(100 * time.Millisecond)
+	}
+	if !tt.HasText("自定义托管终端可执行文件路径") || !tt.HasText("自定义 Shell 可执行文件路径") {
+		t.Fatalf("expected custom host & shell disclosure inputs rendered, texts=%v", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatal("expected CLI Terminal settings disclosures to settle cleanly to 0 FPS")
+	}
+
+	// 5. Uniform card dimensions check: every host card shares identical width & height,
+	// every shell card shares identical width & height, and rapid switching completes without lag.
+	tt.Frame()
+	var hostW, hostH float32
+	for _, h := range s.cliTerm.caps.Hosts {
+		lbl := h.Name
+		if h.NameZH != "" {
+			lbl = h.NameZH
+		}
+		acc, ok := tt.AccessByRole(ui.RoleButton, lbl)
+		if !ok {
+			t.Fatalf("expected host card button %q in accessibility tree", lbl)
+		}
+		if hostW == 0 {
+			hostW, hostH = acc.Bounds.W, acc.Bounds.H
+		} else if absF32(acc.Bounds.W-hostW) > 1.0 || absF32(acc.Bounds.H-hostH) > 1.0 {
+			t.Fatalf("host card %q size mismatch: got %.1fx%.1f, want %.1fx%.1f", lbl, acc.Bounds.W, acc.Bounds.H, hostW, hostH)
+		}
+	}
+	var shellW, shellH float32
+	for _, sh := range s.cliTerm.caps.Shells {
+		lbl := sh.Name
+		if sh.NameZH != "" {
+			lbl = sh.NameZH
+		}
+		acc, ok := tt.AccessByRole(ui.RoleButton, lbl)
+		if !ok {
+			t.Fatalf("expected shell card button %q in accessibility tree", lbl)
+		}
+		if shellW == 0 {
+			shellW, shellH = acc.Bounds.W, acc.Bounds.H
+		} else if absF32(acc.Bounds.W-shellW) > 1.0 || absF32(acc.Bounds.H-shellH) > 1.0 {
+			t.Fatalf("shell card %q size mismatch: got %.1fx%.1f, want %.1fx%.1f", lbl, acc.Bounds.W, acc.Bounds.H, shellW, shellH)
+		}
+	}
+
+	// 6. Render & rapid-switch performance guard: 20 steady frames + rapid host switches must stay silky fast
+	// (no per-frame exec.LookPath / os.Stat syscalls on the UI thread).
+	start := time.Now()
+	for i := 0; i < 20; i++ {
+		tt.Frame()
+	}
+	elapsed := time.Since(start)
+	t.Logf("settingsCLITerminalPage steady render: 20 frames in %v (%.2fms/frame CPU software raster), hostCard=%.0fx%.0f shellCard=%.0fx%.0f",
+		elapsed, float64(elapsed.Microseconds())/20000.0, hostW, hostH, shellW, shellH)
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("settingsCLITerminalPage frame budget regression: 20 frames took %v (expected < 600ms)", elapsed)
+	}
+}
+
+func TestTopDropDownSaveToastLifecycle(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Runs = nil // quiet idle workbench behind Settings so 0-FPS assertions measure only Settings + top toast
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.workbench.ternLoaded = true
+	s.workbench.ternStatus = app.TernStatus{Available: true}
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+
+	// 1. Open CLI Terminal Settings and click a shell option -> triggers top drop-down toast above Settings.
+	s.openSettings(9, "")
+	tt.Frame()
+	for i := 0; i < 5; i++ {
+		tt.Advance(80 * time.Millisecond)
+	}
+	if s.topToast.phase != topToastIdle {
+		t.Fatalf("expected toast idle initially, got phase=%d", s.topToast.phase)
+	}
+
+	// Trigger save via saveCLITerminalConfig (same path as clicking any host/shell option).
+	s.saveCLITerminalConfig(s.cliTerm.draft)
+	tt.Frame()
+	if s.topToast.phase != topToastEntering {
+		t.Fatalf("expected toast to enter drop-down animation on save, got phase=%d", s.topToast.phase)
+	}
+	if !tt.HasText("已保存托管终端与 Shell 设置") {
+		t.Fatalf("expected top drop-down save toast visible, texts=%v", tt.Texts())
+	}
+	if !tt.FramePending() {
+		t.Fatal("expected active drop-down animation frames while entering")
+	}
+
+	// 2. Finish enter animation (280ms) -> transitions to topToastHolding (resting cleanly at top).
+	tt.Advance(140 * time.Millisecond)
+	if s.topToast.phase != topToastEntering {
+		t.Fatalf("expected toast still sliding down mid-enter, got phase=%d", s.topToast.phase)
+	}
+	tt.Advance(180 * time.Millisecond)
+	if s.topToast.phase != topToastHolding {
+		t.Fatalf("expected toast resting in holding phase after enter, got phase=%d", s.topToast.phase)
+	}
+	if !tt.HasText("已保存托管终端与 Shell 设置") {
+		t.Fatal("expected toast text still visible during hold")
+	}
+
+	// 3. Pushing a second save toast while holding updates the text and resets the timer smoothly.
+	s.saveRuntimeSettings()
+	tt.Frame()
+	wantSaved := s.tr("Saved and applied to daemon")
+	if !tt.HasText(wantSaved) {
+		t.Fatalf("expected updated save toast message %q from runtime settings, texts=%v", wantSaved, tt.Texts())
+	}
+	tt.Advance(200 * time.Millisecond)
+	if s.topToast.phase != topToastHolding {
+		t.Fatalf("expected refreshed toast to settle back into holding phase, got phase=%d", s.topToast.phase)
+	}
+
+	// 4. Advance past hold duration (2300ms) -> enters smooth slide-up retraction (topToastLeaving).
+	tt.Advance(2350 * time.Millisecond)
+	if s.topToast.phase != topToastLeaving {
+		t.Fatalf("expected toast to begin retracting upward after hold, got phase=%d", s.topToast.phase)
+	}
+	if !tt.FramePending() {
+		t.Fatal("expected active animation frames while retracting upward")
+	}
+
+	// 5. Finish leave animation (220ms) -> strictly returns to topToastIdle and 0 FPS.
+	tt.Advance(260 * time.Millisecond)
+	if s.topToast.phase != topToastIdle {
+		t.Fatalf("expected toast completely retracted to idle, got phase=%d", s.topToast.phase)
+	}
+	if tt.HasText(wantSaved) {
+		t.Fatal("expected retracted toast to no longer be rendered")
+	}
+	if tt.FramePending() {
+		t.Fatal("expected retracted toast to settle cleanly to 0 FPS")
+	}
+
+	// 6. Manual dismiss button click retracts cleanly AND must NOT close the Settings modal underneath.
+	s.pushSaveToast("已保存扩展配置")
+	tt.Frame()
+	tt.Advance(320 * time.Millisecond)
+	if !tt.HasText("已保存扩展配置") {
+		t.Fatal("expected manual-dismiss test toast visible")
+	}
+	if err := tt.Click(s.tr("Dismiss")); err != nil {
+		t.Fatalf("click top toast dismiss button: %v", err)
+	}
+	tt.Frame()
+	if !s.settings {
+		t.Fatal("clicking top toast dismiss button must NOT accidentally close Settings modal")
+	}
+	if s.topToast.phase != topToastLeaving {
+		t.Fatalf("expected dismiss click to trigger smooth slide-up retraction, got phase=%d", s.topToast.phase)
+	}
+	tt.Advance(260 * time.Millisecond)
+	if s.topToast.phase != topToastIdle || tt.HasText("已保存扩展配置") || tt.FramePending() {
+		t.Fatalf("expected manually dismissed toast to finish retracting to idle/0-FPS, phase=%d pending=%v",
+			s.topToast.phase, tt.FramePending())
+	}
+}
+
+func TestCLIModeSyncsWithTerminalSettingsChange(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Runs = nil
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.workbench.ternLoaded = true
+	// Simulate an existing stale Tern block loaded before the user changed terminal host in Settings.
+	s.runtimeSettings.CLITerminal = domain.CLITerminalConfig{Host: domain.CLITermHostTern, Shell: domain.CLIShellAuto}
+	s.settingsDraft.CLITerminal = s.runtimeSettings.CLITerminal
+	s.cliTerm.draft = s.runtimeSettings.CLITerminal
+	s.workbench.ternStatus = app.TernStatus{
+		Available: true,
+		Tabs: []app.TernTab{
+			{
+				BlockID:    "171798691843",
+				Title:      "CLAUDE #1",
+				AgentKind:  "claude",
+				HostKind:   domain.CLITermHostTern,
+				HostID:     domain.CLITermHostTern,
+				HostLabel:  "Tern",
+				ShellLabel: "Nushell",
+				Live:       true,
+			},
+		},
+	}
+	s.workbench.activeBlockID = "171798691843"
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// Switch Managed Terminal Host from Tern -> Built-in Ghostty VT + PowerShell in Settings.
+	s.saveCLITerminalConfig(domain.CLITerminalConfig{
+		Host:  domain.CLITermHostBuiltin,
+		Shell: domain.CLIShellPowerShell,
+	})
+	// Saving Agent Providers settings afterwards must preserve CLITerminal (settingsDraft stayed synced).
+	s.saveRuntimeSettings()
+	if s.runtimeSettings.CLITerminal.Host != domain.CLITermHostBuiltin || s.runtimeSettings.CLITerminal.Shell != domain.CLIShellPowerShell {
+		t.Fatalf("saveRuntimeSettings clobbered CLITerminal: %+v", s.runtimeSettings.CLITerminal)
+	}
+
+	// Stale Tern tab must have been pruned immediately and CLI Mode must land on synced Launchpad.
+	if len(s.workbench.ternStatus.Tabs) != 0 {
+		t.Fatalf("expected stale Tern tab pruned when switching away from Tern, got %+v", s.workbench.ternStatus.Tabs)
+	}
+	if !s.workbench.composingCLI {
+		t.Fatal("expected switching host away from active tab to land on synced CLI Launchpad")
+	}
+
+	// Flip to CLI Mode and verify synced Host & Shell are shown cleanly in both sidebar and Launchpad.
+	s.setCLIMode(true)
+	tt.Frame()
+	if tt.HasText("CLAUDE #1") {
+		t.Fatal("stale Tern tab must not reappear after switching terminal host in Settings")
+	}
+	if !tt.HasText("内置 Ghostty VT 终端") {
+		t.Fatalf("expected CLI Mode synced to Built-in Ghostty VT, texts=%v", tt.Texts())
+	}
+}
+
+func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Runs = nil
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.workbench.ternLoaded = true
+	s.workbench.ternStatus = app.TernStatus{
+		Available: true,
+		Tabs: []app.TernTab{
+			{
+				BlockID:    "vpty-1",
+				Title:      "CLAUDE CLI",
+				AgentKind:  "claude",
+				HostKind:   domain.CLITermHostBuiltin,
+				HostID:     domain.CLITermHostBuiltin,
+				HostLabel:  "Ghostty VT",
+				ShellLabel: "Windows PowerShell",
+				Cwd:        s.snapshot.Projects[0].Path,
+				Live:       true,
+			},
+		},
+	}
+	s.workbench.activeBlockID = "vpty-1"
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for i := 0; i < 6; i++ {
+		tt.Advance(80 * time.Millisecond)
+	}
+
+	// 1. Capture exact topbar positions in GUI mode: [GUI | CLI], Bottom Terminal toggle, Right Workspace toggle.
+	guiBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, "GUI")
+	if !ok {
+		t.Fatal("expected GUI toggle button in GUI mode")
+	}
+	cliBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, "CLI")
+	if !ok {
+		t.Fatal("expected CLI toggle button in GUI mode")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); !ok {
+		t.Fatal("expected bottom terminal drawer toggle in GUI mode")
+	}
+	rightBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle workspace panel"))
+	if !ok {
+		t.Fatal("expected right workspace panel toggle in GUI mode")
+	}
+
+	// 2. Switch GUI -> CLI and measure full animated transition frame cost + settle.
+	start := time.Now()
+	if err := tt.Click("CLI"); err != nil {
+		t.Fatalf("click CLI: %v", err)
+	}
+	tt.Frame()
+	frames := 1
+	for i := 0; i < 20; i++ {
+		tt.Advance(16 * time.Millisecond)
+		frames++
+	}
+	switchElapsed := time.Since(start)
+	t.Logf("GUI -> CLI transition (%d frames): %v (%.2fms/frame CPU software raster)",
+		frames, switchElapsed, float64(switchElapsed.Microseconds())/float64(frames*1000))
+	if switchElapsed > 800*time.Millisecond {
+		t.Fatalf("GUI -> CLI transition too slow: %d frames took %v", frames, switchElapsed)
+	}
+	if tt.FramePending() {
+		t.Fatal("expected GUI -> CLI transition to settle strictly to 0 FPS")
+	}
+
+	// 3. Verify [GUI | CLI] did NOT move horizontally, Bottom Drawer button is GONE,
+	//    and Right Workspace button IS PRESENT at the exact same X position!
+	guiBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, "GUI")
+	if !ok {
+		t.Fatal("expected GUI toggle button in CLI mode")
+	}
+	cliBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, "CLI")
+	if !ok {
+		t.Fatal("expected CLI toggle button in CLI mode")
+	}
+	if absF32(guiBtnInCLI.Bounds.X-guiBtnInGUI.Bounds.X) > 0.5 || absF32(cliBtnInCLI.Bounds.X-cliBtnInGUI.Bounds.X) > 0.5 {
+		t.Fatalf("[GUI | CLI] moved horizontally on switch! GUI: %.1f->%.1f, CLI: %.1f->%.1f",
+			guiBtnInGUI.Bounds.X, guiBtnInCLI.Bounds.X, cliBtnInGUI.Bounds.X, cliBtnInCLI.Bounds.X)
+	}
+	if _, hasBottom := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); hasBottom {
+		t.Fatal("bottom terminal drawer button must NOT be shown in CLI mode")
+	}
+	rightBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle workspace panel"))
+	if !ok {
+		t.Fatal("expected right workspace panel toggle button in CLI mode")
+	}
+	if absF32(rightBtnInCLI.Bounds.X-rightBtnInGUI.Bounds.X) > 0.5 {
+		t.Fatalf("right workspace toggle shifted horizontally in CLI mode: %.1f -> %.1f",
+			rightBtnInGUI.Bounds.X, rightBtnInCLI.Bounds.X)
+	}
+
+	// 4. Open Right Workspace Panel in CLI mode and verify it renders cleanly alongside CLI stage
+	//    even when no GUI thread is selected (project-backed CLI workspace).
+	s.selected = ""
+	if err := tt.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click right workspace panel toggle in CLI mode: %v", err)
+	}
+	tt.Frame()
+	for i := 0; i < 18; i++ {
+		tt.Advance(20 * time.Millisecond)
+	}
+	if !s.prefs.ShowWorkspace {
+		t.Fatal("expected ShowWorkspace=true after clicking right workspace toggle in CLI mode")
+	}
+	if !tt.HasText(s.tr("Files")) || !tt.HasText(s.tr("Changes")) {
+		t.Fatalf("expected right Workspace Panel tabs rendered in CLI mode, texts=%v", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatal("expected CLI + Right Workspace Panel to settle strictly to 0 FPS")
+	}
+
+	// 5. Switch CLI -> GUI and verify [GUI | CLI] stays locked at the exact same X coordinate.
+	s.selected = s.snapshot.Threads[0].ID
+	if err := tt.Click("GUI"); err != nil {
+		t.Fatalf("click GUI: %v", err)
+	}
+	tt.Frame()
+	for i := 0; i < 20; i++ {
+		tt.Advance(16 * time.Millisecond)
+	}
+	guiBtnBack, ok := tt.AccessByRole(ui.RoleButton, "GUI")
+	if !ok || absF32(guiBtnBack.Bounds.X-guiBtnInGUI.Bounds.X) > 0.5 {
+		t.Fatalf("[GUI | CLI] shifted after returning to GUI: want %.1f got %.1f", guiBtnInGUI.Bounds.X, guiBtnBack.Bounds.X)
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); !ok {
+		t.Fatal("expected bottom terminal drawer toggle restored in GUI mode")
 	}
 }

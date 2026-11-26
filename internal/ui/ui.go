@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -16,10 +15,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+
 	"vortex/internal/app"
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
@@ -282,6 +283,8 @@ type desktop struct {
 	lastPrefs                    prefs
 	draftTimer                   *time.Timer
 	notice                       string
+	topToast                     topToastState
+	settingsOutsidePressed       bool
 	needsConfirm                 bool
 	confirmTitle                 string
 	confirmLabel                 string
@@ -327,6 +330,7 @@ type desktop struct {
 	ext                          extUIState
 	computer                     computerUIState
 	relay                        relayUIState
+	cliTerm                      cliSettingsUIState
 	workbench                    workbenchUIState
 	paletteOpen                  bool
 	paletteQuery                 string

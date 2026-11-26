@@ -97,7 +97,7 @@ func (s *desktop) importLocalPluginPath() {
 		s.ext.state = st
 		s.ext.importPluginOpen = false
 		s.ext.importPluginPath = ""
-		s.ext.info = s.tr("Plugin imported and enabled")
+		s.pushSaveToast(s.tr("Plugin imported and enabled"))
 		s.invalidateComposerCommands()
 	})
 }
@@ -121,7 +121,7 @@ func (s *desktop) importHostPluginCandidate(cand domain.HostPluginCandidate) {
 			return
 		}
 		s.ext.state = st
-		s.ext.info = fmt.Sprintf(s.tr("Imported plugin %s"), cand.Name)
+		s.pushSaveToast(fmt.Sprintf(s.tr("Imported plugin %s"), cand.Name))
 		s.invalidateComposerCommands()
 	})
 }
@@ -143,7 +143,7 @@ func (s *desktop) deleteManagedPlugin(item domain.PluginItem) {
 			return
 		}
 		s.ext.state = st
-		s.ext.info = s.tr("Plugin removed")
+		s.pushSaveToast(s.tr("Plugin removed"))
 		s.invalidateComposerCommands()
 	})
 }

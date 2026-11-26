@@ -490,12 +490,16 @@ type RuntimeSettings struct {
 	TitleGenerator TitleGeneratorConfig     `json:"title_generator,omitempty"`
 	ComputerUse    ComputerUseConfig        `json:"computer_use,omitempty"`
 	Relay          RelayConfig              `json:"relay,omitempty"`
+	CLITerminal    CLITerminalConfig        `json:"cli_terminal,omitempty"`
 }
 
 // DefaultRuntimeSettings returns a clean default configuration map for all registered runtimes.
 func DefaultRuntimeSettings() RuntimeSettings {
 	rts := RegisteredRuntimes()
-	out := RuntimeSettings{Runtimes: make(map[string]RuntimeConfig, len(rts))}
+	out := RuntimeSettings{
+		Runtimes:    make(map[string]RuntimeConfig, len(rts)),
+		CLITerminal: DefaultCLITerminalConfig(),
+	}
 	for _, rt := range rts {
 		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}
 	}
@@ -510,6 +514,7 @@ func (s RuntimeSettings) Clone() RuntimeSettings {
 		TitleGenerator: NormalizeTitleGeneratorConfig(s.TitleGenerator),
 		ComputerUse:    NormalizeComputerUseConfig(s.ComputerUse),
 		Relay:          NormalizeRelayConfig(s.Relay),
+		CLITerminal:    NormalizeCLITerminalConfig(s.CLITerminal),
 	}
 	for _, rt := range rts {
 		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}

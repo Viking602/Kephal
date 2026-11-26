@@ -120,7 +120,7 @@ func (s *desktop) toggleComputerUse(want bool) {
 			}
 			if st.Status.PermissionState.Required && st.Status.PermissionState.Status != domain.PermGranted {
 				s.computer.waitingForPermissions = true
-				s.computer.info = s.tr("Grant macOS permissions to CuaDriver below — Computer Automation will enable automatically once ready.")
+				s.pushInfoToast(s.tr("Grant macOS permissions to CuaDriver below — Computer Automation will enable automatically once ready."))
 				s.startComputerPermissionPoll()
 				return
 			}
@@ -154,9 +154,9 @@ func (s *desktop) setComputerEnabled(enabled bool) {
 			s.settingsDraft.ComputerUse = st.Config
 			if enabled {
 				s.computer.waitingForPermissions = false
-				s.computer.info = s.tr("Desktop automation enabled for connected agents.")
+				s.pushSaveToast(s.tr("Desktop automation enabled for connected agents."))
 			} else {
-				s.computer.info = s.tr("Computer Automation disabled.")
+				s.pushSaveToast(s.tr("Computer Automation disabled."))
 			}
 		})
 	}()
@@ -183,9 +183,9 @@ func (s *desktop) checkComputerUpdate(force bool) {
 			if upd.Error != "" {
 				s.computer.err = upd.Error
 			} else if upd.UpdateAvailable {
-				s.computer.info = s.tr("A newer version of cua-driver is available.")
+				s.pushInfoToast(s.tr("A newer version of cua-driver is available."))
 			} else {
-				s.computer.info = s.tr("cua-driver is up to date.")
+				s.pushSaveToast(s.tr("cua-driver is up to date."))
 			}
 		})
 	}()
@@ -196,7 +196,7 @@ func (s *desktop) startComputerInstall() {
 		return
 	}
 	s.computer.err = ""
-	s.computer.info = s.tr("Installing cua-driver…")
+	s.pushInfoToast(s.tr("Installing cua-driver…"))
 	go func() {
 		var job domain.ComputerInstallJob
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
@@ -219,7 +219,7 @@ func (s *desktop) startComputerUpdate(targetVersion string) {
 		return
 	}
 	s.computer.err = ""
-	s.computer.info = s.tr("Updating cua-driver…")
+	s.pushInfoToast(s.tr("Updating cua-driver…"))
 	go func() {
 		var job domain.ComputerInstallJob
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
@@ -281,7 +281,7 @@ func (s *desktop) ensureComputerInstallPoll() {
 						switch job.Status {
 						case "succeeded":
 							s.computer.err = ""
-							s.computer.info = s.tr("cua-driver installed successfully.")
+							s.pushSaveToast(s.tr("cua-driver installed successfully."))
 							if s.computer.autoEnableAfterInstall {
 								s.computer.autoEnableAfterInstall = false
 								s.toggleComputerUse(true)
@@ -293,7 +293,7 @@ func (s *desktop) ensureComputerInstallPoll() {
 							s.computer.err = job.Error
 						case "cancelled":
 							s.computer.autoEnableAfterInstall = false
-							s.computer.info = s.tr("Installation cancelled.")
+							s.pushInfoToast(s.tr("Installation cancelled."))
 						}
 					}
 				})

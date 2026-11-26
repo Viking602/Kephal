@@ -2,10 +2,11 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
@@ -13,11 +14,13 @@ import (
 )
 
 // ProbeParams optionally scopes a probe RPC call to a single runtime,
-// forces bypassing the cache, or returns immediately with cached entries only.
+// forces bypassing the cache, opts in to explicit user-initiated CLI quota
+// checks (`ManualQuota`), or returns immediately with cached entries only.
 type ProbeParams struct {
-	Runtime    string `json:"Runtime,omitempty"`
-	Force      bool   `json:"Force,omitempty"`
-	CachedOnly bool   `json:"CachedOnly,omitempty"`
+	Runtime     string `json:"Runtime,omitempty"`
+	Force       bool   `json:"Force,omitempty"`
+	ManualQuota bool   `json:"ManualQuota,omitempty"`
+	CachedOnly  bool   `json:"CachedOnly,omitempty"`
 }
 
 type ThreadParams struct {
@@ -85,8 +88,8 @@ type History struct {
 	Entries  []domain.Entry
 	HasOlder bool
 }
-type FileParams struct{ ThreadID, Path string }
-type SaveParams struct{ ThreadID, Path, Digest, Text string }
+type FileParams struct{ ThreadID, ProjectID, Path string }
+type SaveParams struct{ ThreadID, ProjectID, Path, Digest, Text string }
 type ArtifactParams struct{ ID string }
 type ConnectInfo struct{ Version, Backend string }
 type EventsParams struct {
@@ -286,12 +289,41 @@ func (a *App) events(ctx context.Context, after int64, waitMillis int) ([]domain
 	}
 }
 
+func (a *App) resolveWorkspaceTarget(threadID, projectID string) (domain.Thread, bool, error) {
+	tid := strings.TrimSpace(threadID)
+	pid := strings.TrimSpace(projectID)
+	if tid != "" {
+		t, err := a.db.Thread(tid)
+		if err == nil {
+			return t, true, nil
+		}
+		if pid == "" {
+			return domain.Thread{}, false, err
+		}
+	}
+	if pid != "" {
+		proj, err := a.db.Project(pid)
+		if err != nil {
+			return domain.Thread{}, false, err
+		}
+		return domain.Thread{
+			ID:         "cli-proj:" + proj.ID,
+			ProjectID:  proj.ID,
+			Title:      proj.Name,
+			Worktree:   proj.Path,
+			Branch:     proj.Branch,
+			BaseCommit: proj.BaseCommit,
+		}, false, nil
+	}
+	return domain.Thread{}, false, domain.ErrNotFound
+}
+
 func (a *App) workspace(ctx context.Context, req ipc.Request) (any, error) {
 	p, err := params[FileParams](req)
 	if err != nil {
 		return nil, err
 	}
-	t, err := a.db.Thread(p.ThreadID)
+	t, _, err := a.resolveWorkspaceTarget(p.ThreadID, p.ProjectID)
 	if err != nil {
 		return nil, err
 	}

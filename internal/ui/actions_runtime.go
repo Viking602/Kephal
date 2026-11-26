@@ -174,6 +174,9 @@ func (s *desktop) openSettings(tab int, rt string) {
 		if s.settingsTab == 7 {
 			s.loadComputerStatus(false)
 		}
+		if s.settingsTab == 9 {
+			s.loadCLITerminalConfig(false)
+		}
 		if s.settingsTab == 1 || s.settingsTab == 4 || len(s.probes) == 0 {
 			s.probe()
 		}
@@ -368,6 +371,13 @@ func (s *desktop) loadSettings() {
 				s.syncDraftEnvText()
 			} else {
 				s.settingsDraft.TitleGenerator = s.runtimeSettings.TitleGenerator
+				s.settingsDraft.CLITerminal = s.runtimeSettings.CLITerminal
+			}
+			if !s.cliTerm.saving {
+				cfg := domain.NormalizeCLITerminalConfig(s.runtimeSettings.CLITerminal)
+				s.cliTerm.draft = cfg
+				s.cliTerm.caps.Config = cfg
+				s.invalidateCLIPreviewCache()
 			}
 		})
 	}()
@@ -423,6 +433,7 @@ func (s *desktop) saveRuntimeSettings() {
 		s.settingsDraft = clean.Clone()
 		s.syncDraftEnvText()
 		s.settingsSaved = true
+		s.pushSaveToast(s.tr("Saved and applied to daemon"))
 		return
 	}
 	s.settingsSaving = true
@@ -438,6 +449,7 @@ func (s *desktop) saveRuntimeSettings() {
 		s.syncDraftEnvText()
 		s.settingsSaved = true
 		s.settingsErr = ""
+		s.pushSaveToast(s.tr("Saved and applied to daemon"))
 		s.probe()
 	})
 }
@@ -447,7 +459,12 @@ func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
 	cleanCfg := domain.NormalizeTitleGeneratorConfig(cfg)
 	s.runtimeSettings.TitleGenerator = cleanCfg
 	s.settingsDraft.TitleGenerator = cleanCfg
+	toastMsg := "Title generator settings saved"
+	if s.isZH() {
+		toastMsg = "已保存标题生成设置"
+	}
 	if s.writes == nil {
+		s.pushSaveToast(toastMsg)
 		return
 	}
 	next := s.runtimeSettings.Clone()
@@ -459,6 +476,7 @@ func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
 		}
 		s.runtimeSettings.TitleGenerator = state.Settings.TitleGenerator
 		s.settingsDraft.TitleGenerator = state.Settings.TitleGenerator
+		s.pushSaveToast(toastMsg)
 	})
 }
 
@@ -517,7 +535,9 @@ func (s *desktop) quotaRefreshLoop() {
 			}
 			s.post(func() {
 				if s.connected && !s.closing.Load() {
-					s.probe()
+					// Only periodically refresh runtimes with an official local RPC quota API (Codex).
+					// Claude updates quota passively via stream-json; AGY quota is strictly manual on-demand.
+					s.probeRuntimesWith([]string{"codex"}, false)
 				}
 			})
 		}
@@ -542,10 +562,10 @@ func (s *desktop) refreshQuotaAfterRun(threadID string) {
 		s.lastTurnQuotaProbe = make(map[string]time.Time)
 	}
 	now := time.Now()
-	if rt == "claude" {
+	if rt == "claude" || rt == "agy" {
 		// Claude's live rate_limit_event quota is captured directly by the daemon during
-		// the turn and merged into probeCache; hydrate immediately without spawning an
-		// extra subprocess (fall back to a normal probe if Claude wasn't probed yet).
+		// the turn and merged into probeCache; AGY never runs automated post-turn CLI
+		// quota checks. Hydrate cached state without spawning an extra subprocess.
 		if cur, ok := s.probes[rt]; ok && cur.Available {
 			s.lastTurnQuotaProbe[rt] = now
 			go func() {
@@ -561,6 +581,9 @@ func (s *desktop) refreshQuotaAfterRun(threadID string) {
 					}
 				}
 			}()
+			return
+		}
+		if rt == "agy" {
 			return
 		}
 	}
@@ -579,16 +602,36 @@ func (s *desktop) probeForce() {
 	s.probeWith(true)
 }
 
+// probeForceQuota runs a manual user-initiated refresh across all runtimes,
+// opting in to on-demand CLI quota checks (such as AGY's manual `/usage`).
+func (s *desktop) probeForceQuota() {
+	rts := domain.RegisteredRuntimes()
+	ids := make([]string, 0, len(rts))
+	for _, desc := range rts {
+		ids = append(ids, desc.ID)
+	}
+	s.probeRuntimesOpts(ids, true, true)
+}
+
+// probeManualQuota runs a manual user-initiated quota refresh for specific runtimes.
+func (s *desktop) probeManualQuota(runtimeIDs ...string) {
+	s.probeRuntimesOpts(runtimeIDs, true, true)
+}
+
 func (s *desktop) probeWith(force bool) {
 	rts := domain.RegisteredRuntimes()
 	ids := make([]string, 0, len(rts))
 	for _, desc := range rts {
 		ids = append(ids, desc.ID)
 	}
-	s.probeRuntimesWith(ids, force)
+	s.probeRuntimesOpts(ids, force, false)
 }
 
 func (s *desktop) probeRuntimesWith(runtimeIDs []string, force bool) {
+	s.probeRuntimesOpts(runtimeIDs, force, false)
+}
+
+func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota bool) {
 	if s.ctx == nil || len(runtimeIDs) == 0 {
 		return
 	}
@@ -601,7 +644,7 @@ func (s *desktop) probeRuntimesWith(runtimeIDs []string, force bool) {
 	}
 	// If local UI cache wasn't populated yet, hydrate immediately from the daemon's cached catalog
 	// (<1ms) while live per-runtime probes refresh silently in the background.
-	if !force && len(s.probes) == 0 {
+	if !force && !manualQuota && len(s.probes) == 0 {
 		go func() {
 			var cached map[string]agent.Info
 			if err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{CachedOnly: true}, &cached); err == nil && len(cached) > 0 {
@@ -629,7 +672,7 @@ func (s *desktop) probeRuntimesWith(runtimeIDs []string, force bool) {
 		launched = true
 		go func() {
 			var data map[string]agent.Info
-			err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, Force: force}, &data)
+			err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, Force: force, ManualQuota: manualQuota}, &data)
 			s.post(func() {
 				delete(s.probingRT, rt)
 				s.probing = len(s.probingRT) > 0

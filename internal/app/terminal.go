@@ -7,6 +7,7 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
+	"vortex/internal/tern"
 	"github.com/egoist/mygo/plugins/terminal"
 )
 
@@ -60,8 +61,9 @@ func (a *App) terminal(_ context.Context, req ipc.Request) (any, error) {
 			if err != nil {
 				return nil, err
 			}
+			shellCmd := tern.BuildPlainShellCommand(a.runtimeSettings().CLITerminal)
 			term, err := terminal.New(terminal.Options{
-				Dir: t.Worktree, Scrollback: 1 << 20, NoClipboardWrite: true, ImageLimit: 1,
+				Command: shellCmd, Dir: t.Worktree, Scrollback: 1 << 20, NoClipboardWrite: true, ImageLimit: 1,
 			})
 			if err != nil {
 				return nil, err

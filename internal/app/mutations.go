@@ -2,11 +2,12 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
@@ -560,20 +561,25 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 }
 
 func (a *App) saveFile(p SaveParams, commit commitCommand) (any, error) {
-	t, err := a.db.Thread(p.ThreadID)
+	t, isThread, err := a.resolveWorkspaceTarget(p.ThreadID, p.ProjectID)
 	if err != nil {
 		return nil, err
 	}
-	locked, err := a.db.IsLeased(t.ID)
-	if err != nil {
-		return nil, err
-	}
-	if locked {
-		return nil, fmt.Errorf("%w: the session is in use by a run", domain.ErrConflict)
+	if isThread {
+		locked, err := a.db.IsLeased(t.ID)
+		if err != nil {
+			return nil, err
+		}
+		if locked {
+			return nil, fmt.Errorf("%w: the session is in use by a run", domain.ErrConflict)
+		}
 	}
 	file, err := workspace.SaveFile(t.Worktree, p.Path, p.Digest, p.Text)
 	if err != nil {
 		return nil, err
+	}
+	if !isThread {
+		return file, nil
 	}
 	return commit(func(c *store.Command) (any, error) {
 		_, err := c.FileSaved(t.ID)

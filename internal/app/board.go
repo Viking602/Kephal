@@ -3,7 +3,6 @@ package app
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
@@ -111,9 +112,9 @@ type BoardLaunchResult struct {
 }
 
 type boardPersisted struct {
-	Items       []BoardItem              `json:"items"`
-	IssueCache  map[string][]GitHubIssue `json:"issue_cache,omitempty"`
-	RepoSlugs   map[string]string        `json:"repo_slugs,omitempty"`
+	Items      []BoardItem              `json:"items"`
+	IssueCache map[string][]GitHubIssue `json:"issue_cache,omitempty"`
+	RepoSlugs  map[string]string        `json:"repo_slugs,omitempty"`
 }
 
 type boardStore struct {
@@ -725,7 +726,7 @@ func (a *App) launchBoardItemInTern(ctx context.Context, p BoardLaunchParams) (B
 		tabName = fmt.Sprintf("%s · #%d %s", strings.ToUpper(rt), item.IssueNumber, shortTitle)
 	}
 
-	tab, err := a.tern.SpawnAgentTab(ctx, tern.SpawnParams{
+	tab, err := a.spawnCLITab(ctx, tern.SpawnParams{
 		Name:      tabName,
 		AgentKind: rt,
 		Cwd:       cwd,
@@ -855,7 +856,7 @@ func (a *App) launchDAGWorkflowInTern(ctx context.Context, p BoardLaunchDAGParam
 	tabName := fmt.Sprintf("DAG主管 · %s · %s", strings.ToUpper(rt), shortGoal)
 	kickoffPrompt := fmt.Sprintf("你是本次「%s」的主管 Agent。任务目标：%s。请先阅读编排契约文件 %s ，按其中的 DAG 阶段依次推进并向我汇报关键门禁结果。", tplLabel, goal, taskFile)
 
-	tab, err := a.tern.SpawnAgentTab(ctx, tern.SpawnParams{
+	tab, err := a.spawnCLITab(ctx, tern.SpawnParams{
 		Name:          tabName,
 		AgentKind:     rt,
 		Cwd:           cwd,

@@ -565,7 +565,7 @@ func (s *desktop) executeHostAction(tgt slashMenuTarget, action, arg string) {
 			} else if tgt.threadID != "" {
 				s.updateThreadConfig(tgt.threadID, nil, nil, &lvl, nil, nil)
 			}
-			s.notice = fmt.Sprintf(s.tr("Thinking effort set to %s"), string(lvl))
+			s.pushSaveToast(fmt.Sprintf(s.tr("Thinking effort set to %s"), string(lvl)))
 			return
 		}
 		if tgt.isNew {
@@ -590,7 +590,7 @@ func (s *desktop) executeHostAction(tgt slashMenuTarget, action, arg string) {
 		case domain.TierUltrafast:
 			label = "Ultrafast"
 		}
-		s.notice = fmt.Sprintf(s.tr("Codex speed set to %s"), label)
+		s.pushSaveToast(fmt.Sprintf(s.tr("Codex speed set to %s"), label))
 	}
 }
 

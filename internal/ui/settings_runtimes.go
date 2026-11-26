@@ -30,7 +30,13 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 		s.tr("Configure local Agent CLIs, installation, default permissions, models, and thinking levels."),
 		func() {
 			if !narrow {
-				settingsGlassButton(c, p, "settings-probe-top", s.tr("Refresh status"), lucide.RefreshCw(), true, s.probing, false, s.probeForce)
+				settingsGlassButton(c, p, "settings-probe-top", s.tr("Refresh status"), lucide.RefreshCw(), true, s.probing, false, func() {
+					if rt == "agy" {
+						s.probeManualQuota("agy")
+					} else {
+						s.probeForce()
+					}
+				})
 			}
 		})
 
@@ -381,8 +387,8 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 			}
 		})
 
-		// 2. Account & Quota Card (shown when CLI is ready and account or quota data is present)
-		if info.Available && (info.Account != nil || info.Quota != nil) {
+		// 2. Account & Quota Card (shown when CLI is ready and account, quota, or manual AGY check is available)
+		if info.Available && (info.Account != nil || info.Quota != nil || rt == "agy") {
 			s.settingsProviderAccountQuotaCard(c, p, rt, info, narrow)
 		}
 
@@ -754,7 +760,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 		// Top row: Logged-in account identity + credits/resets chips
 		if acc != nil {
 			accRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center)
-			if hasBuckets || hasQuotaNote || showTokenNote {
+			if hasBuckets || hasQuotaNote || showTokenNote || rt == "agy" {
 				accRow.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 			}
 			if narrow {
@@ -813,15 +819,15 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 					})
 				})
 
-				if quota != nil && (quota.Unlimited || quota.Credits != "" || quota.ResetCredits > 0) {
+				if (quota != nil && (quota.Unlimited || quota.Credits != "" || quota.ResetCredits > 0)) || (rt == "agy" && hasBuckets) {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if quota.Unlimited {
+						if quota != nil && quota.Unlimited {
 							ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 								Background(p.SuccessSurface).Children(func() {
 								ui.Icon(c, lucide.Sparkles()).FontSize(12).TextColor(p.Success).Shrink(0)
 								ui.Text(c, s.tr("Unlimited")).FontSize(11.5).FontWeight(580).TextColor(p.Success).SingleLine()
 							})
-						} else if quota.Credits != "" {
+						} else if quota != nil && quota.Credits != "" {
 							ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 								ui.Icon(c, lucide.Coins()).FontSize(12).TextColor(p.Accent).Shrink(0)
@@ -829,12 +835,17 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 								ui.Text(c, quota.Credits).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
 							})
 						}
-						if quota.ResetCredits > 0 {
+						if quota != nil && quota.ResetCredits > 0 {
 							ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 								ui.Icon(c, lucide.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 								ui.Text(c, fmt.Sprintf("%s ×%d", s.tr("Quota resets"), quota.ResetCredits)).
 									Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+							})
+						}
+						if rt == "agy" && hasBuckets {
+							settingsGlassButton(c, p, "settings-agy-refresh-quota", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.isProbingRuntime("agy"), false, func() {
+								s.probeManualQuota("agy")
 							})
 						}
 					})
@@ -904,6 +915,21 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 				ui.Icon(c, lucide.Info()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 				ui.Text(c, s.tr("No fixed quota window reported for custom endpoint / token auth.")).
 					FontSize(12).TextColor(p.TextSubtle).Grow(1).MinWidth(0)
+			})
+		} else if rt == "agy" {
+			row := ui.Row(c).FillWidth().Padding(12, 18).Gap(10).AlignItems(ui.Center)
+			if narrow {
+				row.Column().AlignItems(ui.Stretch)
+			}
+			row.Children(func() {
+				ui.Row(c).Grow(1).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, lucide.Gauge()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
+					ui.Text(c, s.tr("AGY quota is only fetched on manual click (no background polling).")).
+						FontSize(12).TextColor(p.TextMuted).Grow(1).MinWidth(0)
+				})
+				settingsGlassButton(c, p, "settings-agy-check-quota", s.tr("Check quota"), lucide.RefreshCw(), true, s.isProbingRuntime("agy"), false, func() {
+					s.probeManualQuota("agy")
+				})
 			})
 		}
 	})
@@ -1137,9 +1163,6 @@ func (s *desktop) settingsRuntimesFooter(c *ui.Context, p palette, padX, maxW fl
 			case dirty:
 				ui.Box(c).Size(7, 7).Radius(4).Background(p.Warning).Shrink(0)
 				ui.Text(c, s.tr("Unsaved changes")).FontSize(12).FontWeight(540).TextColor(p.Warning).Grow(1)
-			case s.settingsSaved:
-				ui.Icon(c, lucide.CircleCheck()).FontSize(14).TextColor(p.Success).Shrink(0)
-				ui.Text(c, s.tr("Saved and applied to daemon")).FontSize(12).TextColor(p.Success).Grow(1)
 			default:
 				ui.Text(c, s.tr("Changes apply immediately to new turns after saving.")).FontSize(12).TextColor(p.TextSubtle).Grow(1)
 			}

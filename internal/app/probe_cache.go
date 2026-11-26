@@ -3,13 +3,14 @@ package app
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"
@@ -20,6 +21,7 @@ const (
 	probeCacheFileName = "probe_cache.json"
 	probeCacheVersion  = 4
 	probeFreshTTL      = 90 * time.Second
+	agyProbeFreshTTL   = 30 * time.Minute
 	probeEmptyTTL      = 3 * time.Second
 	probeDiskMaxAge    = 7 * 24 * time.Hour
 	codexQuotaStaleTTL = 15 * time.Minute
@@ -51,14 +53,6 @@ func runtimeQuotaIncomplete(rt string, info agent.Info) bool {
 	switch rt {
 	case "codex":
 		return codexQuotaIncomplete(info)
-	case "agy":
-		if !info.Available {
-			return false
-		}
-		if info.Quota != nil && info.Quota.Note != "" {
-			return true
-		}
-		return info.Account != nil && !hasQuotaData(info.Quota)
 	default:
 		return false
 	}
@@ -217,6 +211,56 @@ func retainPassiveClaudeQuota(info *agent.Info, previous agent.Info, now time.Ti
 	}
 }
 
+func sameManualAGYAccount(cur, prev *agent.AccountInfo) bool {
+	if prev == nil || !prev.LoggedIn {
+		return false
+	}
+	if cur == nil {
+		return true
+	}
+	if !cur.LoggedIn {
+		return false
+	}
+	if cur.Email != "" && prev.Email != "" && !strings.EqualFold(cur.Email, prev.Email) {
+		return false
+	}
+	return true
+}
+
+// retainManualAGYQuota keeps unexpired manually fetched AGY quota buckets across
+// non-manual probes (which never run `agy -p /usage`) and transient manual-refresh
+// errors, while dropping cached quota on explicit sign-out or account change.
+func retainManualAGYQuota(info *agent.Info, previous agent.Info, now time.Time, manualQuota bool) {
+	if !info.Available {
+		return
+	}
+	if info.Account == nil && previous.Account != nil && previous.Account.LoggedIn {
+		accCopy := *previous.Account
+		info.Account = &accCopy
+	}
+	if info.Quota != nil && len(info.Quota.Buckets) > 0 {
+		return
+	}
+	if !sameManualAGYAccount(info.Account, previous.Account) {
+		return
+	}
+	kept := pruneExpiredQuota(previous.Quota, now)
+	if kept == nil {
+		return
+	}
+	if !manualQuota {
+		kept.Note = ""
+		info.Quota = kept
+		return
+	}
+	if info.Quota != nil && info.Quota.Note != "" {
+		kept.Note = info.Quota.Note
+	} else {
+		kept.Note = ""
+	}
+	info.Quota = kept
+}
+
 func retainRuntimeQuota(rt string, info *agent.Info, previous agent.Info, now time.Time) {
 	if rt == "codex" && info.Available && previous.Available && info.Account == nil && previous.Account != nil && previous.Account.LoggedIn {
 		accCopy := *previous.Account
@@ -303,10 +347,15 @@ func loadProbeCacheEntries(dataDir string, settings domain.RuntimeSettings) map[
 		if entry.Info.Path != "" {
 			entry.Info.Path = platform.CanonicalPath(entry.Info.Path)
 		}
-		if rt == "codex" || rt == "agy" {
+		if rt == "codex" {
 			entry.Info = cachedCodexInfo(entry.Info, now)
-		} else if rt == "claude" {
-			entry.Info.Quota = pruneExpiredQuota(entry.Info.Quota, now)
+		} else if rt == "claude" || rt == "agy" {
+			if kept := pruneExpiredQuota(entry.Info.Quota, now); kept != nil {
+				kept.Note = ""
+				entry.Info.Quota = kept
+			} else {
+				entry.Info.Quota = nil
+			}
 		}
 		out[rt] = cachedProbe{
 			info:       entry.Info,

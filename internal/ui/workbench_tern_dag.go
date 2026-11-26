@@ -7,11 +7,15 @@ import (
 	"unicode/utf8"
 
 	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/tern"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -46,7 +50,43 @@ func cliAgentDisplayName(agentKind string, zh bool) string {
 // while a menu/drawer is open ensures dropdowns and drawers are never occluded or unclickable.
 func (s *desktop) anyOverlayOverWebView() bool {
 	return s.settings || s.paletteOpen || s.picker.open || s.narrowSidebarDrawerOpen ||
-		s.workbench.topProjMenuOpen || s.workbench.dagTplMenuOpen || s.workbench.dagAgentMenuOpen
+		s.workbench.wsOverlayOpen ||
+		s.workbench.topProjMenuOpen || s.workbench.dagTplMenuOpen || s.workbench.dagAgentMenuOpen ||
+		s.workbench.cliHostMenuOpen || s.workbench.cliShellMenuOpen || s.workbench.cliProjMenuOpen
+}
+
+// activeStageUsesNativeWebView reports whether the currently displayed workbench stage
+// embeds a native OS child WebView (Tern portal or DAG canvas). Avoiding per-frame container
+// transforms on native WebView hosts prevents Windows DWM / WebView2 HWND stutter.
+func (s *desktop) activeStageUsesNativeWebView() bool {
+	if s.win == nil || s.anyOverlayOverWebView() {
+		return false
+	}
+	if s.workbench.mode == workbenchDAG {
+		return true
+	}
+	if s.workbench.mode != workbenchCLI || s.workbench.composingCLI {
+		return false
+	}
+	tabs := s.workbench.ternStatus.Tabs
+	if len(tabs) == 0 {
+		return false
+	}
+	var active *app.TernTab
+	for i := range tabs {
+		if tabs[i].BlockID == s.workbench.activeBlockID {
+			active = &tabs[i]
+			break
+		}
+	}
+	if active == nil {
+		active = &tabs[0]
+	}
+	if active.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(active.BlockID, "vpty-") ||
+		active.HostKind == "external" || strings.HasPrefix(active.BlockID, "ext-") {
+		return false
+	}
+	return active.PortalURL != ""
 }
 
 // workbenchBackButton renders an unmistakable `← 返回对话 / 返回终端` exit button on Board & DAG views.
@@ -61,7 +101,7 @@ func (s *desktop) workbenchBackButton(c *ui.Context, p palette, key string) {
 	}
 	btn := ui.ButtonBase(c.Key(key)).Label(lbl).
 		Height(28).Padding(0, 9).Gap(4).Radius(7.5).AlignItems(ui.Center).Shrink(0).
-		Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
+		Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if btn.Hovered() {
 		btn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
 	}
@@ -85,7 +125,16 @@ func (s *desktop) renderWorkbenchModeStage(c *ui.Context, p palette) {
 }
 
 func (s *desktop) refreshTernStatus() {
+	s.refreshTernStatusForce(true)
+}
+
+func (s *desktop) refreshTernStatusForce(force bool) {
 	if s.writes == nil || !s.connected || s.workbench.ternLoading {
+		return
+	}
+	// Avoid spawning redundant `tern ls --json` subprocesses on rapid GUI <-> CLI switches
+	// when the tab snapshot was just fetched within the freshness window.
+	if !force && s.workbench.ternLoaded && !s.workbench.ternFetchedAt.IsZero() && time.Since(s.workbench.ternFetchedAt) < 4*time.Second {
 		return
 	}
 	s.workbench.ternLoading = true
@@ -93,16 +142,30 @@ func (s *desktop) refreshTernStatus() {
 	s.callQuiet("tern.status", struct{}{}, &out, func(err error) {
 		s.workbench.ternLoading = false
 		s.workbench.ternLoaded = true
+		s.workbench.ternFetchedAt = time.Now()
 		if err != nil {
 			s.workbench.ternStatus.Diagnostic = err.Error()
 			return
 		}
 		s.workbench.ternStatus = out
+		if out.Capabilities != nil {
+			s.cliTerm.caps = *out.Capabilities
+			if !s.settings && !s.cliTerm.saving {
+				cfg := domain.NormalizeCLITerminalConfig(out.Capabilities.Config)
+				s.cliTerm.draft = cfg
+				s.runtimeSettings.CLITerminal = cfg
+				s.settingsDraft.CLITerminal = cfg
+			}
+			s.cliTerm.loaded = true
+			s.invalidateCLIPreviewCache()
+		}
 		if out.LastSpawnedBlockID != "" && out.LastSpawnedBlockID != s.workbench.lastSeenSpawnBlk {
 			s.workbench.lastSeenSpawnBlk = out.LastSpawnedBlockID
 			s.workbench.activeBlockID = out.LastSpawnedBlockID
 		}
-		if len(out.Tabs) > 0 {
+		if len(out.Tabs) == 0 {
+			s.workbench.activeBlockID = ""
+		} else {
 			hasActive := false
 			for _, tb := range out.Tabs {
 				if tb.BlockID == s.workbench.activeBlockID {
@@ -119,13 +182,20 @@ func (s *desktop) refreshTernStatus() {
 					}
 				}
 			}
-			s.refreshActiveTernPreview()
+			if strings.HasPrefix(s.workbench.activeBlockID, "vpty-") {
+				s.ensureCLIBuiltinPTYAttached(s.workbench.activeBlockID)
+			} else if !strings.HasPrefix(s.workbench.activeBlockID, "ext-") {
+				if s.win == nil || out.PortalURL == "" {
+					s.refreshActiveTernPreview()
+				}
+			}
 		}
 	})
 }
 
 func (s *desktop) refreshActiveTernPreview() {
-	if s.writes == nil || !s.connected || s.workbench.activeBlockID == "" {
+	if s.writes == nil || !s.connected || s.workbench.activeBlockID == "" ||
+		strings.HasPrefix(s.workbench.activeBlockID, "vpty-") || strings.HasPrefix(s.workbench.activeBlockID, "ext-") {
 		return
 	}
 	var capRes app.TernCaptureResult
@@ -142,9 +212,18 @@ func (s *desktop) refreshActiveTernPreview() {
 func (s *desktop) selectTernTab(tb app.TernTab) {
 	s.workbench.composingCLI = false
 	s.workbench.activeBlockID = tb.BlockID
+	if strings.HasPrefix(tb.BlockID, "vpty-") {
+		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
+	}
+	if s.prefs.ShowWorkspace {
+		s.refreshPanel()
+	}
 	if s.writes != nil && s.connected {
 		s.callQuiet("tern.focus", app.TernBlockParams{BlockID: tb.BlockID}, nil, func(error) {
-			s.refreshActiveTernPreview()
+			if !strings.HasPrefix(tb.BlockID, "vpty-") && !strings.HasPrefix(tb.BlockID, "ext-") &&
+				(s.win == nil || tb.PortalURL == "") {
+				s.refreshActiveTernPreview()
+			}
 		})
 	}
 }
@@ -164,13 +243,23 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		}
 	}
 	s.workbench.composingCLI = false
+	s.ensureCLICapsDefaults()
+	cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
 	if s.writes == nil {
 		id := fmt.Sprintf("mock-%d", len(s.workbench.ternStatus.Tabs)+1)
+		hostKind := cfg.Host
+		if hostKind != domain.CLITermHostBuiltin && hostKind != domain.CLITermHostTern {
+			hostKind = "external"
+		}
 		tb := app.TernTab{
-			BlockID:   id,
-			Title:     name,
-			AgentKind: agentKind,
-			Live:      true,
+			BlockID:    id,
+			Title:      name,
+			AgentKind:  agentKind,
+			HostKind:   hostKind,
+			HostID:     cfg.Host,
+			HostLabel:  tern.HostDisplayLabel(cfg.Host, s.isZH()),
+			ShellLabel: s.activeCLIShellLabel(),
+			Live:       true,
 		}
 		s.workbench.ternStatus.Tabs = append(s.workbench.ternStatus.Tabs, tb)
 		s.workbench.activeBlockID = id
@@ -185,11 +274,31 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		Name:          name,
 		AgentKind:     agentKind,
 		InitialPrompt: prompt,
+		HostOverride:  cfg.Host,
+		ShellOverride: cfg.Shell,
 	}, &created, func(err error) {
 		if err == nil && created.BlockID != "" {
 			s.workbench.composingCLI = false
 			s.workbench.lastSeenSpawnBlk = created.BlockID
 			s.workbench.activeBlockID = created.BlockID
+			if strings.HasPrefix(created.BlockID, "vpty-") {
+				s.ensureCLIBuiltinPTYAttached(created.BlockID)
+			}
+			s.refreshTernStatus()
+		}
+	})
+}
+
+func (s *desktop) relaunchCLITab(blockID, hostOverride string) {
+	if blockID == "" || s.writes == nil || !s.connected {
+		return
+	}
+	var updated app.TernTab
+	s.call("tern.relaunch", app.TernBlockParams{
+		BlockID:      blockID,
+		HostOverride: hostOverride,
+	}, &updated, func(err error) {
+		if err == nil {
 			s.refreshTernStatus()
 		}
 	})
@@ -260,6 +369,7 @@ func (s *desktop) ternTabContextMenu(c *ui.Context, p palette, target ui.Element
 }
 
 func (s *desktop) closeTernTab(blockID string) {
+	s.releaseCLIBuiltinPTY(blockID)
 	if s.writes == nil {
 		var kept []app.TernTab
 		for _, tb := range s.workbench.ternStatus.Tabs {
@@ -313,90 +423,336 @@ func (s *desktop) syncTernWebView(targetURL string) *mygo.WebView {
 }
 
 // ternCLIStage replaces the main UI conversation island with the Multi-Tab Agent CLI Workbench.
-// Each persistent Tern Agent has its own tab for live inspection and human confirmation.
+// Supports Built-in Ghostty VT PTY tabs, Tern daemon tabs, and External Managed Terminal tabs
+// with smooth directional transitions between Launchpad and active tabs.
 func (s *desktop) ternCLIStage(c *ui.Context, p palette) {
+	s.ensureCLICapsDefaults()
 	if !s.workbench.ternLoaded && !s.workbench.ternLoading {
-		s.refreshTernStatus()
+		s.refreshTernStatusForce(false)
 	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	zh := s.isZH()
 	st := s.workbench.ternStatus
 	var activeTab *app.TernTab
+	activeIdx := 0
 	for i := range st.Tabs {
 		if st.Tabs[i].BlockID == s.workbench.activeBlockID {
 			activeTab = &st.Tabs[i]
+			activeIdx = i
 			break
 		}
 	}
 	if activeTab == nil && len(st.Tabs) > 0 {
 		activeTab = &st.Tabs[0]
+		activeIdx = 0
 		s.workbench.activeBlockID = activeTab.BlockID
 	}
 
-	ui.Column(c.Key("wb-tern-cli-stage")).Fill().MinWidth(0).MinHeight(0).Children(func() {
+	subKey := "cli:compose"
+	subOrder := 0
+	if activeTab != nil && !s.workbench.composingCLI {
+		subKey = "cli:tab:" + activeTab.BlockID
+		subOrder = activeIdx + 1
+	}
+	// Bypass inner subview reveal while the outer GUI <-> CLI stage glide is running so we
+	// never stack two simultaneous container animations on the same frame.
+	subProg, subDir, _ := s.workbench.cliSubViewAnim.eval(c, subKey, subOrder, cliSubViewRevealDur, reduceMotion, s.themeWave.active || s.workbench.stageAnim.active)
+
+	ui.Column(c.Key("wb-tern-cli-stage")).Fill().MinWidth(0).MinHeight(0).Clip().Children(func() {
 		if activeTab == nil || s.workbench.composingCLI {
-			s.cliComposeStage(c, p, activeTab)
+			wrap := ui.Column(c.Key("cli-sub-compose-wrap")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+			applyDirectionalReveal(wrap, subProg, subDir, false, 12, 0)
+			wrap.Children(func() {
+				s.cliComposeStage(c, p, activeTab)
+			})
 			return
 		}
 
-		// ── Slim Active-Agent Sub-Header (mirrors GUI conversation island header; zero duplicate tab/spawn controls) ──
-		hdrRow := ui.Row(c.Key("tern-active-hdr")).FillWidth().Height(38).Padding(0, 16).Gap(8).
+		// ── Slim Active-Agent Sub-Header with animated tab-switch glide & host/shell badges ──
+		hdrRow := ui.Row(c.Key("tern-active-hdr")).FillWidth().Height(40).Padding(0, 14).Gap(8).
 			AlignItems(ui.Center).Shrink(0).
 			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 		hdrRow.Children(func() {
-			dot := p.TextSubtle
-			if activeTab.Live {
-				dot = p.Success
+			titleGrp := ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1)
+			if subProg < 0.999 {
+				titleGrp.Translate(0, (1-subProg)*6*subDir)
 			}
-			ui.Box(c).Size(7, 7).Radius(3.5).Background(dot).Shrink(0)
-			if activeTab.AgentKind != "shell" {
-				runtimeLogo(c, cliLogoID(activeTab.AgentKind), 13)
-			} else {
-				ui.Icon(c, lucide.Terminal()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
-			}
-			ui.Text(c, activeTab.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+			titleGrp.Children(func() {
+				dot := p.TextSubtle
+				if activeTab.Live {
+					dot = p.Success
+				}
+				ui.Box(c).Size(7, 7).Radius(3.5).Background(dot).Shrink(0)
+				if activeTab.AgentKind != "shell" {
+					runtimeLogo(c, cliLogoID(activeTab.AgentKind), 13.5)
+				} else {
+					ui.Icon(c, lucide.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
+				}
+				ui.Text(c, activeTab.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+
+				hostLbl := activeTab.HostLabel
+				if hostLbl == "" {
+					hostLbl = tern.HostDisplayLabel(activeTab.HostID, zh)
+				}
+				if hostLbl != "" {
+					ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+						Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+						ui.Text(c, hostLbl).FontSize(10.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+					})
+				}
+				if activeTab.ShellLabel != "" {
+					ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+						Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
+						ui.Text(c, activeTab.ShellLabel).Font(p.CodeFont).FontSize(10.5).FontWeight(560).TextColor(p.Accent).SingleLine()
+					})
+				}
+			})
+
 			ui.Spacer(c)
-			hintTxt := "Click terminal to type directly · Right-click tab for actions"
-			if s.isZH() {
-				hintTxt = "点击下方终端直接输入对话 · 右键标签可放行/中断/关闭"
-			}
-			ui.Text(c, hintTxt).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+
 			if activeTab.Cwd != "" {
+				ui.Text(c, activeTab.Cwd).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(210)
 				ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
-				ui.Text(c, activeTab.Cwd).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(240)
 			}
+
+			hdrIconBtn := func(key, tip string, icon *ui.SVG, danger bool, onClick func()) {
+				b := ui.ButtonBase(c.Key(key)).Label(tip).Size(26, 26).Radius(7).Center().Shrink(0).
+					Cursor(ui.CursorPointer).Transition(p.Transition)
+				fg := p.IconMuted
+				if b.Hovered() {
+					if danger {
+						b.Background(p.DangerSurface)
+						fg = p.Danger
+					} else {
+						b.Background(p.SurfaceHover)
+						fg = p.Text
+					}
+				}
+				b.Children(func() {
+					ui.Icon(c, icon).FontSize(13).TextColor(fg)
+				}).OnClick(onClick)
+				overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
+			}
+
+			extTip := "Open in external terminal"
+			cfgTip := "CLI terminal & shell settings"
+			clsTip := "Close tab"
+			if zh {
+				extTip = "在外部托管终端中打开"
+				cfgTip = "CLI 终端与 Shell 设置"
+				clsTip = "关闭当前终端标签"
+			}
+			if strings.HasPrefix(activeTab.BlockID, "vpty-") || strings.HasPrefix(activeTab.BlockID, "ext-") {
+				hdrIconBtn("cli-hdr-ext-open", extTip, lucide.ExternalLink(), false, func() {
+					s.relaunchCLITab(activeTab.BlockID, "")
+				})
+			}
+			hdrIconBtn("cli-hdr-settings", cfgTip, lucide.SlidersHorizontal(), false, func() {
+				s.openSettings(9, "")
+			})
+			hdrIconBtn("cli-hdr-close", clsTip, lucide.X(), true, func() {
+				s.closeTernTab(activeTab.BlockID)
+			})
 		})
 		s.ternTabContextMenu(c, p, hdrRow, *activeTab)
 
-		themeMode := "light"
-		if p.Dark {
-			themeMode = "dark"
+		// ── Main Viewport (pure GPU slide for native panels; zero HWND move on WebView) ──
+		bodyWrap := ui.Column(c.Key("cli-sub-viewport-wrap")).Grow(1).FillWidth().MinHeight(0)
+		isNativeWebView := s.win != nil && !s.anyOverlayOverWebView() &&
+			activeTab.HostKind != domain.CLITermHostBuiltin && !strings.HasPrefix(activeTab.BlockID, "vpty-") &&
+			activeTab.HostKind != "external" && !strings.HasPrefix(activeTab.BlockID, "ext-") &&
+			activeTab.PortalURL != ""
+		if !isNativeWebView {
+			applyDirectionalReveal(bodyWrap, subProg, subDir, false, 10, 0)
 		}
-		targetURL := activeTab.PortalURL
-		if targetURL != "" {
-			targetURL += "&theme=" + themeMode
-		}
-
-		if !s.anyOverlayOverWebView() {
-			if wv := s.syncTernWebView(targetURL); wv != nil {
-				ui.WebView(c.Key("tern-agent-webview"), wv).Grow(1).FillWidth().MinHeight(0)
-				return
+		bodyWrap.Children(func() {
+			switch {
+			case activeTab.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(activeTab.BlockID, "vpty-"):
+				s.cliBuiltinTerminalViewport(c, p, *activeTab)
+			case activeTab.HostKind == "external" || strings.HasPrefix(activeTab.BlockID, "ext-"):
+				s.cliExternalTerminalViewport(c, p, *activeTab)
+			default:
+				s.cliTernPortalViewport(c, p, *activeTab)
 			}
-		}
-		// Native preview fallback (used in headless unit tests, before portal URL resolves, or while native menu is open)
-		ui.Scroll(c.Key("tern-headless-preview")).Grow(1).FillWidth().MinHeight(0).
-			Background(ui.Hex("#0F111A")).Padding(14, 16).Children(func() {
-			preview := s.workbench.activeCaptText
-			if strings.TrimSpace(preview) == "" {
-				preview = fmt.Sprintf("[%s] %s (%s)\nWaiting for live Tern frame…", strings.ToUpper(activeTab.AgentKind), activeTab.Title, activeTab.BlockID)
-			}
-			ui.Text(c, preview).Font(p.CodeFont).FontSize(12.5).LineHeight(1.48).TextColor(ui.Hex("#E4E7F2")).Selectable()
 		})
 	})
 }
 
-// cliComposeStage mirrors GUI mode's `newSessionCanvas`: a centered, unmistakable Agent CLI
-// Launchpad where users pick Claude Code / Codex / AGY and type their first prompt (or click
-// once to jump straight into the interactive CLI terminal).
+func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.TernTab) {
+	zh := s.isZH()
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	pv := s.cliPTYView(tb.BlockID)
+	if pv.term == nil && !pv.busy && s.connected && s.ctx != nil && strings.HasPrefix(tb.BlockID, "vpty-") {
+		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
+	}
+	if pv.term != nil {
+		if pv.themeKey != s.prefs.Theme {
+			lt, dt := terminalThemes(s.prefs.Theme, c.Preferences())
+			pv.term.SetTheme(lt, dt)
+			pv.themeKey = s.prefs.Theme
+		}
+		if pv.fontKey != p.CodeFont {
+			pv.term.SetFont(terminal.Font{Family: p.CodeFont})
+			pv.fontKey = p.CodeFont
+		}
+		terminal.View(c.Key("cli-builtin-pty-"+tb.BlockID), pv.term).Grow(1).FillWidth().MinHeight(0)
+		return
+	}
+
+	// Connecting / Demo headless preview fallback
+	ui.Column(c.Key("cli-builtin-fallback-"+tb.BlockID)).Grow(1).FillWidth().MinHeight(0).
+		Background(p.TerminalBg).Padding(16, 18).Gap(10).Children(func() {
+		if pv.busy {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				sp := ui.Icon(c, lucide.LoaderCircle()).FontSize(14).TextColor(p.Accent)
+				if !reduceMotion {
+					sp.Rotate(sp.Loop("cli-pty-spin-"+tb.BlockID, 850*time.Millisecond, ui.Linear) * 360)
+				}
+				msg := "Starting built-in Ghostty VT terminal…"
+				if zh {
+					msg = "正在启动内置 Ghostty VT 终端…"
+				}
+				ui.Text(c, msg).FontSize(12.5).TextColor(p.TextMuted)
+			})
+			return
+		}
+		if pv.issue != "" {
+			ui.Text(c, pv.issue).Font(p.CodeFont).FontSize(12).TextColor(p.Warning).Selectable()
+		}
+		preview := s.workbench.activeCaptText
+		if strings.TrimSpace(preview) == "" {
+			preview = fmt.Sprintf("[%s · %s · %s] %s", strings.ToUpper(tb.AgentKind), tb.HostLabel, tb.ShellLabel, tb.Title)
+		}
+		ui.Text(c, preview).Font(p.CodeFont).FontSize(12.5).LineHeight(1.5).TextColor(p.Text).Selectable()
+	})
+}
+
+func (s *desktop) cliExternalTerminalViewport(c *ui.Context, p palette, tb app.TernTab) {
+	zh := s.isZH()
+	ui.Scroll(c.Key("cli-ext-scroll-"+tb.BlockID)).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		ui.Column(c).FillWidth().MinHeight(420).Center().Padding(28, 24).Children(func() {
+			ui.Column(c).MaxWidth(560).FillWidth().Padding(22, 24).Gap(14).Radius(14).
+				Background(p.Surface).Border(1, p.Border).Shadow(0, 6, 22, 0, p.Shadow.Alpha(0.24)).Children(func() {
+				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
+					ui.Box(c).Size(42, 42).Radius(11).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).Children(func() {
+						ui.Icon(c, lucide.AppWindow()).FontSize(20).TextColor(p.Accent)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+						hdr := fmt.Sprintf("Launched in %s", tb.HostLabel)
+						sub := "This Agent CLI session is running inside your chosen external terminal program."
+						if zh {
+							hdr = fmt.Sprintf("已在 %s 托管启动", tb.HostLabel)
+							sub = "当前 Agent CLI 会话已由你选择的外部终端程序托管运行，可随时重新拉起或切换终端配置。"
+						}
+						ui.Text(c, hdr).FontSize(15.5).FontWeight(650).TextColor(p.Text)
+						ui.Text(c, sub).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+					})
+				})
+
+				metaRow := func(k, v string) {
+					if strings.TrimSpace(v) == "" {
+						return
+					}
+					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, k).FontSize(11.5).FontWeight(560).TextColor(p.TextSubtle).Width(86).SingleLine().Shrink(0)
+						ui.Text(c, v).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Selectable()
+					})
+				}
+				ui.Column(c).FillWidth().Padding(11, 13).Gap(6).Radius(10).
+					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+					if zh {
+						metaRow("托管终端", tb.HostLabel)
+						metaRow("启动 Shell", tb.ShellLabel)
+						metaRow("工作目录", tb.Cwd)
+						metaRow("启动命令", tb.Command)
+						if tb.PID > 0 {
+							metaRow("进程 PID", fmt.Sprint(tb.PID))
+						}
+					} else {
+						metaRow("Host", tb.HostLabel)
+						metaRow("Shell", tb.ShellLabel)
+						metaRow("CWD", tb.Cwd)
+						metaRow("Command", tb.Command)
+						if tb.PID > 0 {
+							metaRow("PID", fmt.Sprint(tb.PID))
+						}
+					}
+				})
+
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					reopenLbl, settingsLbl := "Re-open Terminal Window", "Terminal & Shell Settings"
+					if zh {
+						reopenLbl = "重新打开外部终端"
+						settingsLbl = "更改托管终端 / Shell"
+					}
+					lobeBtn(c, p, "cli-ext-reopen-"+tb.BlockID, reopenLbl, btnOpts{
+						Variant:  action.Primary,
+						Size:     ltheme.Small,
+						Icon:     lucide.ExternalLink(),
+						Disabled: !s.connected,
+					}).OnClick(func() {
+						s.relaunchCLITab(tb.BlockID, "")
+					})
+					lobeBtn(c, p, "cli-ext-settings-"+tb.BlockID, settingsLbl, btnOpts{
+						Variant: action.Default,
+						Size:    ltheme.Small,
+						Icon:    lucide.SlidersHorizontal(),
+					}).OnClick(func() {
+						s.openSettings(9, "")
+					})
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) cliTernPortalViewport(c *ui.Context, p palette, tb app.TernTab) {
+	themeMode := "light"
+	if p.Dark {
+		themeMode = "dark"
+	}
+	targetURL := tb.PortalURL
+	if targetURL != "" {
+		targetURL += "&theme=" + themeMode
+	}
+	if !s.anyOverlayOverWebView() {
+		if wv := s.syncTernWebView(targetURL); wv != nil {
+			ui.WebView(c.Key("tern-agent-webview"), wv).Grow(1).FillWidth().MinHeight(0)
+			return
+		}
+	}
+	// Native preview fallback (used in headless unit tests, before portal URL resolves, or while native menu is open)
+	ui.Scroll(c.Key("tern-headless-preview")).Grow(1).FillWidth().MinHeight(0).
+		Background(ui.Hex("#0F111A")).Padding(14, 16).Children(func() {
+		preview := s.workbench.activeCaptText
+		if strings.TrimSpace(preview) == "" {
+			preview = fmt.Sprintf("[%s] %s (%s)\nWaiting for live Tern frame…", strings.ToUpper(tb.AgentKind), tb.Title, tb.BlockID)
+		}
+		ui.Text(c, preview).Font(p.CodeFont).FontSize(12.5).LineHeight(1.48).TextColor(ui.Hex("#E4E7F2")).Selectable()
+	})
+}
+
+func cliAgentOrder(agentKind string) int {
+	switch agentKind {
+	case "claude":
+		return 0
+	case "codex":
+		return 1
+	case "agy":
+		return 2
+	default:
+		return 3
+	}
+}
+
+// cliComposeStage mirrors GUI mode's `newSessionCanvas`: a centered, animated Agent CLI
+// Launchpad with staggered entrance choreography, agent switch micro-motion, and inline
+// Managed Terminal Host + Shell quick switchers.
 func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.TernTab) {
+	s.ensureCLICapsDefaults()
+	if !s.cliTerm.loaded && !s.cliTerm.loading && s.connected {
+		s.loadCLITerminalConfig(false)
+	}
 	if len(s.snapshot.Projects) == 0 {
 		s.empty(c, p, s.tr("Open a local project"),
 			s.tr("Choose a local folder or Git repository to start working."),
@@ -406,14 +762,26 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 	if s.workbench.cliAgent == "" {
 		s.workbench.cliAgent = "claude"
 	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	projID := s.activeBoardProjectID()
 	proj := s.projectFor(projID)
 	zh := s.isZH()
 	chosenAgentName := cliAgentDisplayName(s.workbench.cliAgent, zh)
 
+	// One-shot staggered slide entrance across the 4 Launchpad bands (pure Translate, zero offscreen saveLayers).
+	stagKey := fmt.Sprintf("compose:%d", s.workbench.cliComposeGen)
+	rawStag := s.workbench.cliComposeAnim.evalRaw(c, stagKey, cliComposeStagDur, reduceMotion, s.themeWave.active)
+	bHero := staggerBandProgress(rawStag, 0.00, 0.56)
+	bCards := staggerBandProgress(rawStag, 0.14, 0.74)
+	bEnv := staggerBandProgress(rawStag, 0.26, 0.86)
+	bComp := staggerBandProgress(rawStag, 0.38, 1.00)
+
+	// Hero micro-animation when switching selected Agent card.
+	agProg, agDir, _ := s.workbench.cliAgentAnim.eval(c, "ag:"+s.workbench.cliAgent, cliAgentOrder(s.workbench.cliAgent), cliAgentPopDur, reduceMotion, s.themeWave.active)
+
 	ui.Scroll(c.Key("cli-compose-scroll")).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		ui.Column(c).FillWidth().MinHeight(520).Center().Padding(28, 24, 48, 24).Children(func() {
-			ui.Column(c).MaxWidth(680).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).FillWidth().MinHeight(520).Center().Padding(24, 24, 48, 24).Children(func() {
+			ui.Column(c).MaxWidth(696).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
 				if existingTab != nil {
 					ui.Row(c).FillWidth().Children(func() {
 						backLbl := fmt.Sprintf("← Back to %s", existingTab.Title)
@@ -422,7 +790,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 						}
 						backBtn := ui.ButtonBase(c.Key("cli-compose-back")).Label(backLbl).
 							Height(26).Padding(0, 10).Radius(7).AlignItems(ui.Center).
-							Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+							Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(p.Transition)
 						if backBtn.Hovered() {
 							backBtn.Background(p.SurfaceHover).BorderColor(p.Border)
 						}
@@ -434,9 +802,17 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 					})
 				}
 
-				// 1. Hero Headline + Project Switcher (1:1 mental model with UI Mode)
-				ui.Column(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+				// 1. Hero Headline + Project Switcher (stagger band 1 + agent switch glide)
+				heroCol := ui.Column(c).Gap(8).AlignItems(ui.Center)
+				if bHero < 0.999 {
+					heroCol.Translate(0, (1-bHero)*10)
+				}
+				heroCol.Children(func() {
+					badgeRow := ui.Row(c).AlignItems(ui.Center).Gap(10)
+					if agProg < 0.999 {
+						badgeRow.Translate(0, -(1-agProg)*4)
+					}
+					badgeRow.Children(func() {
 						if proj.Name != "" {
 							projectBadge(c, proj, p.Dark, 34)
 						} else {
@@ -452,20 +828,24 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 					})
 
 					headline := fmt.Sprintf("Start a CLI Agent in %s", proj.Name)
-					subline := "Pick an Agent below, type your first task and press Enter — or click Start to enter the interactive CLI directly."
+					subline := "Pick an Agent, terminal host and shell below — press Enter to launch & send, or open an interactive CLI directly."
 					if zh {
 						if proj.Name != "" {
 							headline = fmt.Sprintf("在 %s 启动哪个 CLI Agent？", proj.Name)
 						} else {
 							headline = "选择 CLI Agent 开始终端对话"
 						}
-						subline = "和 UI 模式一样：选好 Agent 后直接输入第一句话回车开聊，或留空一键进入原生交互式终端。"
+						subline = "选好 Agent、托管终端和 Shell 后直接输入第一句话回车开聊，或留空一键进入原生交互式终端。"
 					}
-					ui.Text(c, headline).FontSize(23).FontWeight(650).TextColor(p.Text).TextAlign(ui.Center)
-					ui.Text(c, subline).FontSize(12.5).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
+					titleWrap := ui.Column(c).Gap(4).AlignItems(ui.Center)
+					if agProg < 0.999 {
+						titleWrap.Translate((1-agProg)*8*agDir, 0)
+					}
+					titleWrap.Children(func() {
+						ui.Text(c, headline).FontSize(23).FontWeight(650).TextColor(p.Text).TextAlign(ui.Center)
+						ui.Text(c, subline).FontSize(12.5).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
+					})
 
-					// Always render the project switcher + Add Project button (even when only 1 project exists),
-					// matching GUI mode's `newSessionCanvas` 1:1.
 					swBtn := ui.ButtonBase(c.Key("cli-proj-switch")).Label(s.tr("Switch project")).
 						Height(26).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).
 						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -500,7 +880,8 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 										item := pr
 										sel := item.ID == projID
 										row := ui.ButtonBase(c.Key("cli-proj-opt-" + item.ID)).Label(item.Name).
-											FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+											FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
+											Cursor(ui.CursorPointer).Transition(p.Transition)
 										if sel {
 											row.Background(p.SidebarRowSelected)
 										} else if row.Hovered() {
@@ -532,7 +913,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 					})
 				})
 
-				// 2. Visual Agent Cards (1-click choose Claude Code / Codex / AGY / Shell)
+				// 2. Visual Agent Cards with spring lift & selection check pop (stagger band 2)
 				type cliAgentSpec struct {
 					key  string
 					name string
@@ -552,17 +933,50 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 						{"shell", "Local Shell", "Interactive login shell"},
 					}
 				}
-				ui.Row(c.Key("cli-agent-cards-row")).FillWidth().Gap(8).Children(func() {
+				cardsRow := ui.Row(c.Key("cli-agent-cards-row")).FillWidth().Gap(8)
+				if bCards < 0.999 {
+					cardsRow.Translate(0, (1-bCards)*12)
+				}
+				cardsRow.Children(func() {
 					for _, sp := range specs {
 						spec := sp
 						selected := s.workbench.cliAgent == spec.key
 						card := ui.ButtonBase(c.Key("cli-pick-agent-" + spec.key)).Label(spec.name).
 							Grow(1).Basis(0).Padding(11, 10).Gap(6).Radius(11).Column().AlignItems(ui.Start).
-							Cursor(ui.CursorPointer).Transition(p.Transition)
+							Cursor(ui.CursorPointer)
+						if !reduceMotion {
+							card.Transition(p.Transition)
+						}
+						hov := card.Hovered()
+						liftTarget := float32(0)
+						if selected {
+							liftTarget = 1
+						} else if hov {
+							liftTarget = 0.65
+						}
+						var lift, selPop float32
+						if reduceMotion || p.Transition.Duration < 0 {
+							lift = card.Jump("cli-card-lift-"+spec.key, liftTarget)
+							selPop = card.Jump("cli-card-sel-"+spec.key, boolToF32(selected))
+						} else {
+							lift = card.AnimateTo("cli-card-lift-"+spec.key, liftTarget, ui.Animation{
+								Duration: 180 * time.Millisecond,
+								Ease:     motion.SoftEase,
+							})
+							selPop = card.AnimateTo("cli-card-sel-"+spec.key, boolToF32(selected), ui.Animation{
+								Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.18, Precision: 0.01},
+							})
+						}
+						if lift > 0.01 {
+							card.Translate(0, -1.8*lift)
+						}
 						switch {
 						case selected:
 							card.Background(p.SurfaceRaised).Border(1.5, p.Accent)
-						case card.Hovered():
+							if !p.Dark {
+								card.Shadow(0, 3, 12, 0, p.PrimaryFill.Alpha(0.11))
+							}
+						case hov:
 							card.Background(p.SurfaceHover).Border(1, p.BorderStrong)
 						default:
 							card.Background(p.Surface).Border(1, p.BorderSubtle)
@@ -577,8 +991,12 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 									})
 								}
 								ui.Spacer(c)
-								if selected {
-									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent)
+								if selPop > 0.05 {
+									chk := ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent)
+									if selPop < 0.99 {
+										sc := 0.55 + 0.45*selPop
+										chk.Scale(sc, sc).Opacity(clamp01(selPop))
+									}
 								}
 							})
 							ui.Text(c, spec.name).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…")
@@ -590,9 +1008,21 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 					}
 				})
 
-				// 3. Direct Prompt Composer Card (works BOTH with a first prompt OR empty 1-click TUI launch)
+				// 3. Inline Managed Terminal Program & Shell Quick-Switcher Strip (stagger band 3)
+				envStrip := ui.Row(c.Key("cli-host-shell-strip")).FillWidth().Gap(8).AlignItems(ui.Center).Justify(ui.Center).Wrap()
+				if bEnv < 0.999 {
+					envStrip.Translate(0, (1-bEnv)*10)
+				}
+				envStrip.Children(func() {
+					s.cliLaunchpadHostShellPills(c, p, zh, reduceMotion)
+				})
+
+				// 4. Direct Prompt Composer Card (stagger band 4)
 				cardRad := float32(13)
 				compCard := ui.Column(c.Key("cli-compose-card")).FillWidth().Gap(10).Padding(13, 15, 11, 15).Radius(cardRad)
+				if bComp < 0.999 {
+					compCard.Translate(0, (1-bComp)*12)
+				}
 				paintComposerChrome(compCard, p, compCard.FocusWithin(), false, cardRad, false)
 				compCard.Children(func() {
 					ph := fmt.Sprintf("Ask %s anything (Enter to launch & send, or leave empty to open interactive CLI)…", chosenAgentName)
@@ -659,6 +1089,207 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 				})
 			})
 		})
+	})
+}
+
+func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduceMotion bool) {
+	cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
+
+	// Pill 1: Managed Terminal Host Picker
+	hostPrefix := "Terminal:"
+	if zh {
+		hostPrefix = "托管终端："
+	}
+	hostLbl := s.activeCLIHostLabel()
+	hostBtn := ui.ButtonBase(c.Key("cli-host-picker-btn")).Label(hostPrefix + " " + hostLbl).
+		Height(28).Padding(0, 10).Gap(6).Radius(8).AlignItems(ui.Center).
+		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+	if !reduceMotion {
+		hostBtn.Transition(p.Transition)
+	}
+	if hostBtn.Hovered() || s.workbench.cliHostMenuOpen {
+		hostBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
+	}
+	hostBtn.Children(func() {
+		ui.Icon(c, lucide.AppWindow()).FontSize(12).TextColor(p.Accent).Shrink(0)
+		ui.Text(c, hostPrefix).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+		ui.Text(c.Key("cli-host-pill-val"), hostLbl).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
+		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+	})
+	liquidPopover(c, "cli-host-picker-pop", hostBtn, &s.workbench.cliHostMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
+		ui.Column(c).Width(292).Gap(3).Children(func() {
+			hdr := "Select managed terminal program"
+			if zh {
+				hdr = "选择托管启动终端程序"
+			}
+			ui.Text(c, hdr).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
+			ui.Scroll(c.Key("cli-host-pop-scroll")).MaxHeight(250).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for _, hOpt := range s.cliTerm.caps.Hosts {
+						h := hOpt
+						sel := cfg.Host == h.ID
+						name := h.Name
+						if zh && h.NameZH != "" {
+							name = h.NameZH
+						}
+						dimmed := !h.Available && h.ID != domain.CLITermHostCustom && !sel
+						row := ui.ButtonBase(c.Key("cli-pop-host-"+h.ID)).Label(name).
+							FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
+							Cursor(ui.CursorPointer)
+						if sel {
+							row.Background(p.SidebarRowSelected)
+						} else if row.Hovered() {
+							row.Background(p.SurfaceHover)
+						}
+						row.Children(func() {
+							dotCol := p.Success
+							txtCol := p.Text
+							if h.ID == domain.CLITermHostBuiltin {
+								dotCol = p.Accent
+							} else if dimmed {
+								dotCol = p.TextSubtle
+								txtCol = p.TextSubtle
+							}
+							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+								fw := 520
+								if sel {
+									fw = 620
+								}
+								ui.Text(c, name).FontSize(12).FontWeight(fw).TextColor(txtCol).SingleLine().Ellipsis("…")
+								if h.Path != "" && h.Path != "embedded" {
+									ui.Text(c, h.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+								}
+							})
+							if sel {
+								ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+							}
+						}).OnClick(func() {
+							s.workbench.cliHostMenuOpen = false
+							if h.ID == domain.CLITermHostCustom {
+								next := s.cliTerm.draft
+								next.Host = domain.CLITermHostCustom
+								s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
+								s.openSettings(9, "")
+								return
+							}
+							next := s.cliTerm.draft
+							next.Host = h.ID
+							s.saveCLITerminalConfig(next)
+						})
+					}
+				})
+			})
+		})
+	})
+
+	// Pill 2: Shell Picker
+	shellPrefix := "Shell:"
+	if zh {
+		shellPrefix = "启动 Shell："
+	}
+	shellLbl := s.activeCLIShellLabel()
+	shellBtn := ui.ButtonBase(c.Key("cli-shell-picker-btn")).Label(shellPrefix + " " + shellLbl).
+		Height(28).Padding(0, 10).Gap(6).Radius(8).AlignItems(ui.Center).
+		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+	if !reduceMotion {
+		shellBtn.Transition(p.Transition)
+	}
+	if shellBtn.Hovered() || s.workbench.cliShellMenuOpen {
+		shellBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
+	}
+	shellBtn.Children(func() {
+		ui.Icon(c, lucide.Terminal()).FontSize(12).TextColor(p.Accent).Shrink(0)
+		ui.Text(c, shellPrefix).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+		ui.Text(c.Key("cli-shell-pill-val"), shellLbl).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
+		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+	})
+	liquidPopover(c, "cli-shell-picker-pop", shellBtn, &s.workbench.cliShellMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
+		ui.Column(c).Width(272).Gap(3).Children(func() {
+			hdr := "Select launch shell"
+			if zh {
+				hdr = "选择终端启动 Shell"
+			}
+			ui.Text(c, hdr).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
+			ui.Scroll(c.Key("cli-shell-pop-scroll")).MaxHeight(250).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for _, shOpt := range s.cliTerm.caps.Shells {
+						sh := shOpt
+						sel := cfg.Shell == sh.ID
+						name := sh.Name
+						if zh && sh.NameZH != "" {
+							name = sh.NameZH
+						}
+						dimmed := !sh.Available && sh.ID != domain.CLIShellCustom && !sel
+						row := ui.ButtonBase(c.Key("cli-pop-shell-"+sh.ID)).Label(name).
+							FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
+							Cursor(ui.CursorPointer)
+						if sel {
+							row.Background(p.SidebarRowSelected)
+						} else if row.Hovered() {
+							row.Background(p.SurfaceHover)
+						}
+						row.Children(func() {
+							dotCol := p.Success
+							txtCol := p.Text
+							if dimmed {
+								dotCol = p.TextSubtle
+								txtCol = p.TextSubtle
+							} else if sel {
+								dotCol = p.Accent
+							}
+							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+								fw := 520
+								if sel {
+									fw = 620
+								}
+								ui.Text(c, name).FontSize(12).FontWeight(fw).TextColor(txtCol).SingleLine().Ellipsis("…")
+								if sh.Path != "" {
+									ui.Text(c, sh.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+								}
+							})
+							if sel {
+								ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+							}
+						}).OnClick(func() {
+							s.workbench.cliShellMenuOpen = false
+							if sh.ID == domain.CLIShellCustom {
+								next := s.cliTerm.draft
+								next.Shell = domain.CLIShellCustom
+								s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
+								s.openSettings(9, "")
+								return
+							}
+							next := s.cliTerm.draft
+							next.Shell = sh.ID
+							s.saveCLITerminalConfig(next)
+						})
+					}
+				})
+			})
+		})
+	})
+
+	// Pill 3: Quick jump to full CLI Terminal Settings (Tab 9)
+	cfgLbl := "Customize"
+	if zh {
+		cfgLbl = "自定义设置"
+	}
+	cfgBtn := ui.ButtonBase(c.Key("cli-open-term-settings")).Label(cfgLbl).
+		Height(28).Padding(0, 9).Gap(5).Radius(8).AlignItems(ui.Center).
+		Background(ui.Transparent).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+	if !reduceMotion {
+		cfgBtn.Transition(p.Transition)
+	}
+	if cfgBtn.Hovered() {
+		cfgBtn.Background(p.SurfaceHover).BorderColor(p.Border)
+	}
+	cfgBtn.Children(func() {
+		ui.Icon(c, lucide.SlidersHorizontal()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+		ui.Text(c, cfgLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+	}).OnClick(func() {
+		s.openSettings(9, "")
 	})
 }
 

@@ -2,12 +2,13 @@ package runtime
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 )
@@ -58,10 +59,10 @@ type QuotaInfo struct {
 type Info struct {
 	Name, Path, Version, Diagnostic string
 	Available                       bool
-	LatestVersion                   string                `json:"LatestVersion,omitempty"`
-	UpdateAvailable                 bool                  `json:"UpdateAvailable,omitempty"`
-	Account                         *AccountInfo          `json:"Account,omitempty"`
-	Quota                           *QuotaInfo            `json:"Quota,omitempty"`
+	LatestVersion                   string       `json:"LatestVersion,omitempty"`
+	UpdateAvailable                 bool         `json:"UpdateAvailable,omitempty"`
+	Account                         *AccountInfo `json:"Account,omitempty"`
+	Quota                           *QuotaInfo   `json:"Quota,omitempty"`
 	Capabilities                    map[string]Capability
 	Models                          []domain.ModelInfo    `json:"Models,omitempty"`
 	Commands                        []domain.AgentCommand `json:"Commands,omitempty"`
@@ -155,6 +156,28 @@ type Sink interface {
 // Claude Code's `rate_limit_event`).
 type QuotaReporter interface {
 	ReportQuota(QuotaInfo)
+}
+
+type manualQuotaContextKey struct{}
+
+// WithManualQuota marks a probe context as explicitly initiated by the user
+// (e.g. clicking a manual "Refresh quota" button). Background timers, daemon
+// warm probes, post-turn hooks, and implicit UI refreshes must never set this.
+func WithManualQuota(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, manualQuotaContextKey{}, true)
+}
+
+// AllowManualQuota reports whether ctx carries explicit user intent to run
+// on-demand CLI quota checks (such as `agy -p /usage --output-format json`).
+func AllowManualQuota(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(manualQuotaContextKey{}).(bool)
+	return v
 }
 
 type Outcome struct {

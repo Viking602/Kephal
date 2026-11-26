@@ -11,7 +11,6 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/domain"
 )
 
 const (
@@ -81,16 +80,18 @@ func settingsTabNavOrder(tab int) int {
 		return 2
 	case 1: // Agents
 		return 3
-	case 6: // Extensions
+	case 9: // CLI Terminal
 		return 4
-	case 7: // Automation
+	case 6: // Extensions
 		return 5
-	case 8: // Remote Access (Relay)
+	case 7: // Automation
 		return 6
-	case 4: // Usage & stats
+	case 8: // Remote Access (Relay)
 		return 7
-	default: // Storage (3)
+	case 4: // Usage & stats
 		return 8
+	default: // Storage (3)
+		return 9
 	}
 }
 
@@ -131,6 +132,11 @@ func (s *desktop) settingsTabTitle() string {
 		return s.tr("Automation")
 	case 8:
 		return s.tr("Remote Access")
+	case 9:
+		if s.isZH() {
+			return "CLI 终端与 Shell"
+		}
+		return "CLI Terminal"
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -232,7 +238,11 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 				Shadow(0, 28, 84, 0, liquidGlassShadow(p)).
 				Transition(settingsModalTransition(p, reduceMotion))
 			if !s.hasSettingsChildOverlay() && sheet.PressedOutside() {
-				s.settings = false
+				if s.topToast.phase != topToastIdle || s.topToast.pendingPush {
+					s.settingsOutsidePressed = true
+				} else {
+					s.settings = false
+				}
 			}
 
 			sheet.Children(func() {
@@ -249,7 +259,13 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 									Size:    ltheme.Small,
 									Icon:    lucide.RefreshCw(),
 									Loading: s.probing,
-								}).OnClick(s.probeForce)
+								}).OnClick(func() {
+									if s.settingsRuntime == "agy" {
+										s.probeManualQuota("agy")
+									} else {
+										s.probeForce()
+									}
+								})
 							}
 							s.settingsCloseButton(c, p)
 						})
@@ -260,6 +276,12 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 						}{
 							{0, s.tr("Appearance")},
 							{1, s.tr("Agents")},
+							{9, func() string {
+								if s.isZH() {
+									return "CLI 终端"
+								}
+								return "CLI Terminal"
+							}()},
 							{6, s.tr("Extensions")},
 							{7, s.tr("Automation")},
 							{8, s.tr("Remote Access")},
@@ -297,6 +319,8 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 										s.loadComputerStatus(false)
 									} else if tb.idx == 8 {
 										s.loadRelayStatus()
+									} else if tb.idx == 9 {
+										s.loadCLITerminalConfig(false)
 									}
 								})
 							}
@@ -560,8 +584,6 @@ func settingsGlassSegmented(c *ui.Context, p palette, keyPrefix string, labels [
 }
 
 func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduceMotion bool) {
-	readyCount := len(s.availableRuntimes())
-
 	type navEntry struct {
 		idx   int
 		label string
@@ -577,20 +599,21 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 			title: s.tr("App"),
 			items: []navEntry{
 				{idx: 0, label: s.tr("General & Appearance"), icon: lucide.Palette()},
-				{idx: 5, label: s.tr("Projects"), icon: lucide.PanelsTopLeft(), meta: func() string {
-					if n := len(s.sortedVisibleProjects()); n > 0 {
-						return fmt.Sprint(n)
-					}
-					return ""
-				}()},
+				{idx: 5, label: s.tr("Projects"), icon: lucide.PanelsTopLeft()},
 				{idx: 2, label: s.tr("Shortcuts"), icon: lucide.Keyboard()},
 			},
 		},
 		{
 			title: s.tr("Agents"),
 			items: []navEntry{
-				{idx: 1, label: s.tr("Agent providers"), icon: lucide.Bot(), meta: fmt.Sprintf("%d/%d", readyCount, len(domain.RegisteredRuntimes()))},
-				{idx: 6, label: s.tr("Extensions"), icon: lucide.Blocks(), meta: s.extensionsEnabledBadge()},
+				{idx: 1, label: s.tr("Agent providers"), icon: lucide.Bot()},
+				{idx: 9, label: func() string {
+					if s.isZH() {
+						return "CLI 终端"
+					}
+					return "CLI Terminal"
+				}(), icon: lucide.Terminal()},
+				{idx: 6, label: s.tr("Extensions"), icon: lucide.Blocks()},
 				{idx: 7, label: s.tr("Automation"), icon: lucide.Monitor(), meta: s.computerNavBadge()},
 				{idx: 8, label: s.tr("Remote Access"), icon: lucide.Wifi(), meta: s.relayNavBadge()},
 				{idx: 4, label: s.tr("Usage & stats"), icon: lucide.BarChart()},
@@ -676,6 +699,8 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 								s.loadComputerStatus(false)
 							} else if entry.idx == 8 {
 								s.loadRelayStatus()
+							} else if entry.idx == 9 {
+								s.loadCLITerminalConfig(false)
 							}
 						})
 					}
@@ -759,6 +784,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 						s.settingsAutomationPage(c, p, narrow)
 					case 8:
 						s.settingsRelayPage(c, p, narrow)
+					case 9:
+						s.settingsCLITerminalPage(c, p, narrow)
 					default:
 						s.settingsStoragePage(c, p)
 					}

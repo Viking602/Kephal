@@ -79,13 +79,15 @@ func (s *desktop) view(c *ui.Context) {
 			s.narrowSidebarDrawerOpen = !s.narrowSidebarDrawerOpen
 		}
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyJ) && found {
+	if c.Shortcut(ui.Cmd, ui.KeyJ) && found && !s.workbench.cliMode && s.workbench.mode == workbenchSessions {
 		s.toggleTerminal(t)
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyBackslash) && found && !narrow {
-		s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-		if s.prefs.ShowWorkspace {
-			s.refreshPanel()
+	if c.Shortcut(ui.Cmd, ui.KeyBackslash) && !narrow {
+		if _, wsFound := s.workspaceTarget(t, found); wsFound {
+			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
+			if s.prefs.ShowWorkspace {
+				s.refreshPanel()
+			}
 		}
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyN) && s.connected {
@@ -102,7 +104,7 @@ func (s *desktop) view(c *ui.Context) {
 		s.narrowSidebarDrawerOpen = false
 	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topProjMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		s.setWorkbenchMode(s.activeBaseMode())
-	} else if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 && !s.workbench.cliProjMenuOpen && c.Shortcut(0, ui.KeyEscape) {
+	} else if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 && !s.workbench.cliProjMenuOpen && !s.workbench.cliHostMenuOpen && !s.workbench.cliShellMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		s.workbench.composingCLI = false
 	} else if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && !s.newWorkspaceMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
 		s.composingNew = false
@@ -161,6 +163,7 @@ func (s *desktop) view(c *ui.Context) {
 		drawThemeBackdropRounded(pt, r, p, 0)
 	})
 	root.Children(func() {
+		s.settingsOutsidePressed = false
 		if narrow {
 			s.header(c, p, t, found, true)
 			s.noticeBar(c, p)
@@ -176,6 +179,11 @@ func (s *desktop) view(c *ui.Context) {
 		s.handoffDialog(c, p)
 		s.reviewDialog(c, p)
 		s.imageViewerOverlay(c, p)
+		s.renderTopToast(c, p, width)
+		if s.settingsOutsidePressed {
+			s.settingsOutsidePressed = false
+			s.settings = false
+		}
 		s.renderThemeRevealWave(c, p, width, height)
 	})
 	s.persistLayout()
@@ -477,42 +485,56 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 		if !narrow && width >= 980 {
 			s.headerQuotaPill(c, p)
 		}
-		if !narrow && found && !s.composingNew {
-			ctrlBg := p.Surface
-			ctrlBorder := p.Border
-			if !p.Dark {
-				ctrlBorder = p.BorderSubtle
-			}
-			headerToggle := func(key, title, hk string, icon *ui.SVG, active bool, onClick func()) {
-				btn := ui.ButtonBase(c.Key(key)).Label(title).Size(26, 22).Radius(6).Center().Shrink(0).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
-				icCol := p.IconMuted
-				if active {
-					btn.Background(p.SurfaceRaised).Border(1, p.Border)
-					icCol = p.Text
-				} else if btn.Hovered() {
-					btn.Background(p.SurfaceHover).Border(1, ui.Transparent)
-					icCol = p.Text
-				} else {
-					btn.Border(1, ui.Transparent)
+		if !narrow {
+			_, wsFound := s.workspaceTarget(t, found)
+			showBottomToggle := found && !s.composingNew && s.workbench.mode == workbenchSessions
+			showRightToggle := wsFound
+			const dockSlotW float32 = 62
+			dockSlot := ui.Row(c.Key("hdr-dock-toggles-wrap")).
+				Width(dockSlotW).Height(28).AlignItems(ui.Center).Justify(ui.End).Shrink(0)
+			if showBottomToggle || showRightToggle {
+				ctrlBg := p.Surface
+				ctrlBorder := p.Border
+				if !p.Dark {
+					ctrlBorder = p.BorderSubtle
 				}
-				btn.Children(func() {
-					ui.Icon(c, icon).FontSize(14).TextColor(icCol)
-				}).OnClick(onClick)
-				overlay.Tooltip(c, btn, title, overlay.TooltipProps{Hotkey: hk})
-			}
-			ui.Row(c).Height(28).Padding(0, 3).Gap(2).Radius(8).AlignItems(ui.Center).Shrink(0).
-				Background(ctrlBg).Border(1, ctrlBorder).Children(func() {
-				headerToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", lucide.PanelBottom(), s.prefs.ShowChecks, func() {
-					s.toggleTerminal(t)
-				})
-				headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", lucide.PanelRight(), s.prefs.ShowWorkspace, func() {
-					s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-					if s.prefs.ShowWorkspace {
-						s.refreshPanel()
+				headerToggle := func(key, title, hk string, icon *ui.SVG, active bool, onClick func()) {
+					btn := ui.ButtonBase(c.Key(key)).Label(title).Size(26, 22).Radius(6).Center().Shrink(0).
+						Cursor(ui.CursorPointer).Transition(p.Transition)
+					icCol := p.IconMuted
+					if active {
+						btn.Background(p.SurfaceRaised).Border(1, p.Border)
+						icCol = p.Text
+					} else if btn.Hovered() {
+						btn.Background(p.SurfaceHover).Border(1, ui.Transparent)
+						icCol = p.Text
+					} else {
+						btn.Border(1, ui.Transparent)
 					}
+					btn.Children(func() {
+						ui.Icon(c, icon).FontSize(14).TextColor(icCol)
+					}).OnClick(onClick)
+					overlay.Tooltip(c, btn, title, overlay.TooltipProps{Hotkey: hk})
+				}
+				dockSlot.Children(func() {
+					ui.Row(c).Height(28).Padding(0, 3).Gap(2).Radius(8).AlignItems(ui.Center).Shrink(0).
+						Background(ctrlBg).Border(1, ctrlBorder).Children(func() {
+						if showBottomToggle {
+							headerToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", lucide.PanelBottom(), s.prefs.ShowChecks, func() {
+								s.toggleTerminal(t)
+							})
+						}
+						if showRightToggle {
+							headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", lucide.PanelRight(), s.prefs.ShowWorkspace, func() {
+								s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
+								if s.prefs.ShowWorkspace {
+									s.refreshPanel()
+								}
+							})
+						}
+					})
 				})
-			})
+			}
 		}
 		if narrow && s.narrowPage != 0 {
 			sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+,", lucide.Settings(), false, false).

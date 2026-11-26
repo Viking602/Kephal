@@ -41,6 +41,7 @@ type App struct {
 	cua           *cua.Manager
 	relay         *relayManager
 	tern          *tern.Manager
+	cliTerms      *cliTerminals
 	judge         *judge.Manager
 	board         *boardStore
 	probeMu       sync.Mutex
@@ -56,10 +57,11 @@ type cachedProbe struct {
 }
 
 type probeCall struct {
-	done       chan struct{}
-	configHash string
-	force      bool
-	info       agent.Info
+	done        chan struct{}
+	configHash  string
+	force       bool
+	manualQuota bool
+	info        agent.Info
 }
 
 func New(ctx context.Context, dataDir string, db *store.Store, adapters map[string]agent.Adapter, cancel context.CancelFunc) (*App, error) {
@@ -85,10 +87,12 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		installer:     newInstallerState(),
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		tern:          tern.NewManager(dataDir),
+		cliTerms:      newCLITerminals(),
 		judge:         judge.NewManager(dataDir),
 		board:         newBoardStore(dataDir),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
 		probeInFlight: make(map[string]*probeCall)}
+	a.tern.SetConfig(settings.CLITerminal)
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
 	a.relay.MaybeAutoStart(ctx)
 	go a.schedule(ctx)
@@ -124,6 +128,9 @@ func (a *App) schedule(ctx context.Context) {
 		}
 		if a.tern != nil {
 			a.tern.Close()
+		}
+		if a.cliTerms != nil {
+			a.cliTerms.closeAll()
 		}
 		if a.judge != nil {
 			a.judge.Close()

@@ -19,11 +19,14 @@ type TernSpawnParams struct {
 	AgentKind     string `json:"agent_kind"`
 	Cwd           string `json:"cwd,omitempty"`
 	InitialPrompt string `json:"initial_prompt,omitempty"`
+	HostOverride  string `json:"host_override,omitempty"`
+	ShellOverride string `json:"shell_override,omitempty"`
 }
 
 type TernBlockParams struct {
-	BlockID    string `json:"block_id"`
-	Scrollback bool   `json:"scrollback,omitempty"`
+	BlockID      string `json:"block_id"`
+	Scrollback   bool   `json:"scrollback,omitempty"`
+	HostOverride string `json:"host_override,omitempty"`
 }
 
 type TernCaptureResult struct {
@@ -32,13 +35,43 @@ type TernCaptureResult struct {
 	HTML    string `json:"html"`
 }
 
+type TernConfigGetParams struct {
+	Force bool `json:"force,omitempty"`
+}
+
 func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
-	if a.tern == nil {
-		return TernStatus{Diagnostic: "tern manager unavailable"}, nil
-	}
 	switch req.Method {
+	case "tern.config.get":
+		force := false
+		if len(req.Params) > 0 {
+			if p, err := params[TernConfigGetParams](req); err == nil {
+				force = p.Force
+			}
+		}
+		return a.cliCapabilities(force), nil
+
+	case "tern.config.save":
+		p, err := params[domain.CLITerminalConfig](req)
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		next := a.settings.Clone()
+		next.CLITerminal = domain.NormalizeCLITerminalConfig(p)
+		if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		a.settings = next
+		a.mu.Unlock()
+		if a.tern != nil {
+			a.tern.SetConfig(next.CLITerminal)
+		}
+		return a.cliCapabilities(false), nil
+
 	case "tern.status":
-		return a.tern.Status(ctx)
+		return a.cliStatus(ctx)
+
 	case "tern.spawn":
 		p, err := params[TernSpawnParams](req)
 		if err != nil {
@@ -50,34 +83,113 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 				cwd = proj.Path
 			}
 		}
-		return a.tern.SpawnAgentTab(ctx, tern.SpawnParams{
+		return a.spawnCLITab(ctx, tern.SpawnParams{
 			Name:          p.Name,
 			AgentKind:     p.AgentKind,
 			Cwd:           cwd,
 			InitialPrompt: p.InitialPrompt,
+			HostOverride:  p.HostOverride,
+			ShellOverride: p.ShellOverride,
 		})
+
+	case "tern.relaunch":
+		p, err := params[TernBlockParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.relaunchCLITabInExternal(p.BlockID, p.HostOverride)
+
+	case "tern.pty.attach":
+		if a.cliTerms == nil {
+			return nil, domain.ErrInvalid
+		}
+		p, err := params[CLITerminalPTYParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.cliTerms.attachPTY(p)
+
+	case "tern.pty.frame":
+		if a.cliTerms == nil {
+			return nil, domain.ErrInvalid
+		}
+		p, err := params[CLITerminalPTYParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.cliTerms.framePTY(p)
+
+	case "tern.pty.input":
+		if a.cliTerms == nil {
+			return nil, domain.ErrInvalid
+		}
+		p, err := params[CLITerminalPTYParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.cliTerms.inputPTY(p)
+
+	case "tern.pty.resize":
+		if a.cliTerms == nil {
+			return nil, domain.ErrInvalid
+		}
+		p, err := params[CLITerminalPTYParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.cliTerms.resizePTY(p)
+
 	case "tern.focus":
 		p, err := params[TernBlockParams](req)
 		if err != nil {
 			return nil, err
 		}
+		if a.cliTerms != nil && a.cliTerms.focus(p.BlockID) {
+			return true, nil
+		}
+		if a.tern == nil {
+			return true, nil
+		}
 		return true, a.tern.FocusTab(ctx, p.BlockID)
+
 	case "tern.send":
 		p, err := params[TernSendParams](req)
 		if err != nil {
 			return nil, err
 		}
+		if a.cliTerms != nil {
+			if handled, serr := a.cliTerms.sendInput(p); handled {
+				return true, serr
+			}
+		}
+		if a.tern == nil {
+			return nil, domain.ErrInvalid
+		}
 		return true, a.tern.SendInput(ctx, p)
+
 	case "tern.close":
 		p, err := params[TernBlockParams](req)
 		if err != nil {
 			return nil, err
 		}
+		if a.cliTerms != nil && a.cliTerms.closeTab(p.BlockID) {
+			return true, nil
+		}
+		if a.tern == nil {
+			return true, nil
+		}
 		return true, a.tern.CloseTab(ctx, p.BlockID)
+
 	case "tern.capture":
 		p, err := params[TernBlockParams](req)
 		if err != nil {
 			return nil, err
+		}
+		if isBuiltinCLIBlock(p.BlockID) || isExternalCLIBlock(p.BlockID) {
+			return TernCaptureResult{BlockID: p.BlockID}, nil
+		}
+		if a.tern == nil {
+			return TernCaptureResult{BlockID: p.BlockID}, nil
 		}
 		txt, _ := a.tern.CaptureText(ctx, p.BlockID)
 		html, err := a.tern.CaptureHTML(ctx, p.BlockID, p.Scrollback)
@@ -85,6 +197,7 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return TernCaptureResult{BlockID: p.BlockID, Text: txt, HTML: html}, nil
+
 	default:
 		return nil, domain.ErrInvalid
 	}

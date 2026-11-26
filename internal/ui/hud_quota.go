@@ -598,7 +598,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 					refBtn.Children(func() {
 						ui.Icon(c, lucide.RefreshCw()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
 						ui.Text(c, s.tr("Refresh quota")).FontSize(11).TextColor(p.TextMuted).SingleLine()
-					}).OnClick(func() { s.probeForce() })
+					}).OnClick(func() { s.probeForceQuota() })
 				})
 
 				seenRT := make(map[string]bool, len(items))
@@ -675,10 +675,27 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 						agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
 						ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
 						ui.Spacer(c)
-						ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
-							Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-							ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
-						})
+						if rtDesc.ID == "agy" {
+							chk := ui.ButtonBase(c.Key("hdr-quota-check-agy")).Label(s.tr("Check quota")).
+								Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
+								Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
+								Cursor(ui.CursorPointer).Transition(p.Transition)
+							if s.isProbingRuntime("agy") {
+								chk.Opacity(0.58)
+							}
+							if chk.Hovered() {
+								chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
+							}
+							chk.Children(func() {
+								ui.Icon(c, lucide.RefreshCw()).FontSize(10).TextColor(p.Accent).Shrink(0)
+								ui.Text(c, s.tr("Check quota")).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
+							}).OnClick(func() { s.probeManualQuota("agy") })
+						} else {
+							ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
+								Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+								ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+							})
+						}
 					})
 				}
 

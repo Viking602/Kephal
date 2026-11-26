@@ -323,14 +323,25 @@ func (s *desktop) updateProject(params app.ProjectUpdateParams) {
 	if strings.TrimSpace(params.ProjectID) == "" {
 		return
 	}
+	inSettings := s.settings
 	s.applyProjectUpdatedLocally(params)
+	toastMsg := "Project settings saved"
+	if s.isZH() {
+		toastMsg = "已保存项目设置"
+	}
 	if s.writes == nil {
+		if inSettings {
+			s.pushSaveToast(toastMsg)
+		}
 		return
 	}
 	var updated domain.Project
 	s.call("project.update", params, &updated, func(err error) {
 		if err == nil && updated.ID != "" {
 			s.upsertProjectLocally(updated)
+			if inSettings {
+				s.pushSaveToast(toastMsg)
+			}
 		}
 	})
 }

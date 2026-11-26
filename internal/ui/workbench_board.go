@@ -26,15 +26,20 @@ type workbenchUIState struct {
 	mode    string // "", "board", "cli", "dag"
 	cliMode bool   // false = GUI 模式 (原生对话栏), true = CLI 模式 (多标签 Tern 终端代替 GUI 栏)
 
-	// Tern Multi-Tab CLI state
+	// Tern / Multi-Host CLI state
 	ternStatus       app.TernStatus
 	ternLoading      bool
 	ternLoaded       bool
+	ternFetchedAt    time.Time
 	composingCLI     bool   // true = 右侧主舞台显示「CLI Agent 对话启动台」（对标 GUI 新建会话页）
+	cliComposeGen    int    // bumped when intentionally entering CLI Launchpad
+	wsOverlayOpen    bool   // true when narrow floating Workspace sheet overlays the stage
 	cliAgent         string // "claude", "codex", "agy", "shell"
 	cliPromptDraft   string
 	cliPromptFocus   bool
 	cliProjMenuOpen  bool
+	cliHostMenuOpen  bool
+	cliShellMenuOpen bool
 	topProjMenuOpen  bool
 	lastSeenSpawnBlk string
 	activeBlockID    string
@@ -42,6 +47,18 @@ type workbenchUIState struct {
 	ternInputDraft   string
 	ternWebView      *mygo.WebView
 	ternWebViewURL   string
+	cliPTYs          map[string]*cliPTYClientView
+
+	// CLI Mode & Workbench transitions (deterministic, strictly 0-FPS settling)
+	stageAnim       settingsRevealAnim
+	sidebarModeAnim settingsRevealAnim
+	cliSubViewAnim  settingsRevealAnim
+	cliAgentAnim    settingsRevealAnim
+	cliComposeAnim  cliComposeStaggerState
+	lastStageOrder  int
+	cliTabRects     map[string]ui.Rect
+	cliListRect     ui.Rect
+	cliGlideActive  bool
 
 	// Task Board state
 	boardState      app.BoardState
@@ -76,6 +93,7 @@ type workbenchUIState struct {
 }
 
 func (s *desktop) closeWorkbenchWebViews() {
+	s.closeAllCLIBuiltinPTYs()
 	if s.workbench.ternWebView != nil {
 		s.workbench.ternWebView.Destroy()
 		s.workbench.ternWebView = nil
@@ -111,6 +129,8 @@ func (s *desktop) selectWorkbenchProject(projectID string) {
 	s.project = projectID
 	if s.workbench.mode == workbenchBoard {
 		s.ensureBoardLoaded(true)
+	} else if s.workbench.mode == workbenchCLI && s.prefs.ShowWorkspace {
+		s.refreshPanel()
 	}
 }
 
@@ -142,8 +162,8 @@ func (s *desktop) openNewCLISession() {
 			s.project = s.snapshot.Projects[0].ID
 		}
 	}
-	s.sessionSwitchGen++
-	s.refreshTernStatus()
+	s.workbench.cliComposeGen++
+	s.refreshTernStatusForce(false)
 }
 
 func (s *desktop) activeBaseMode() string {
@@ -163,17 +183,28 @@ func (s *desktop) setWorkbenchMode(mode string) {
 		s.workbench.cliMode = false
 		s.workbench.composingCLI = false
 	}
-	if s.workbench.mode != mode {
+	changed := s.workbench.mode != mode
+	if changed {
 		s.workbench.mode = mode
-		s.sessionSwitchGen++
 	}
 	switch mode {
 	case workbenchBoard:
 		s.ensureBoardLoaded(false)
 	case workbenchCLI:
-		s.refreshTernStatus()
+		if changed && (s.workbench.composingCLI || len(s.workbench.ternStatus.Tabs) == 0) {
+			s.workbench.cliComposeGen++
+		}
+		s.loadCLITerminalConfig(false)
+		s.refreshTernStatusForce(false)
+		if s.prefs.ShowWorkspace {
+			s.refreshPanel()
+		}
 	case workbenchDAG:
 		s.ensureDAGLoaded()
+	case workbenchSessions:
+		if changed && s.prefs.ShowWorkspace {
+			s.refreshPanel()
+		}
 	}
 }
 
@@ -325,50 +356,10 @@ func (s *desktop) launchBoardTaskInCLI(itemID, runtimeOverride string) {
 	})
 }
 
-// headerCLIGUISwitch renders the compact [GUI | CLI] mode toggle switch in the top command bar.
-func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
-	ui.Row(c.Key("hdr-cli-gui-switch")).Height(28).Padding(2, 2.5).Gap(2).Radius(9).
-		AlignItems(ui.Center).Shrink(0).Background(p.SidebarControl).Border(1, p.Border).Children(func() {
-		for _, opt := range []struct {
-			cli   bool
-			key   string
-			label string
-			icon  *ui.SVG
-		}{
-			{false, "hdr-sw-gui", "GUI", lucide.MessageSquare()},
-			{true, "hdr-sw-cli", "CLI", lucide.Terminal()},
-		} {
-			o := opt
-			active := s.workbench.cliMode == o.cli && (s.workbench.mode == workbenchSessions || s.workbench.mode == workbenchCLI)
-			btn := ui.ButtonBase(c.Key(o.key)).Label(o.label).
-				Height(22).Padding(0, 9).Gap(4.5).Radius(6.5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-			fg := p.TextMuted
-			icCol := p.IconMuted
-			switch {
-			case active:
-				btn.Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.45))
-				fg = p.Text
-				icCol = p.Accent
-			case btn.Hovered():
-				btn.Background(p.SurfaceHover).Border(1, ui.Transparent)
-				fg = p.Text
-				icCol = p.Text
-			default:
-				btn.Border(1, ui.Transparent)
-			}
-			btn.Children(func() {
-				ui.Icon(c, o.icon).FontSize(12).TextColor(icCol).Shrink(0)
-				ui.Text(c, o.label).FontSize(11.5).FontWeight(620).TextColor(fg).SingleLine()
-			}).OnClick(func() {
-				s.setCLIMode(o.cli)
-			})
-		}
-	})
-}
-
 // sidebarModeNav renders the spacious full-width independent rows for [任务看板] and [DAG 编排]
 // in the Left Sidebar (the [GUI | CLI] mode switch lives solely in the top command bar).
 func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	openBoardCount := 0
 	for _, it := range s.workbench.boardState.Items {
 		if it.Column != "done" {
@@ -400,6 +391,9 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 			btn := ui.ButtonBase(c.Key(it.key)).Label(lbl).
 				FillWidth().Height(30).Padding(0, 10).Gap(9).Radius(8).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			if !reduceMotion {
+				btn.Transition(p.Transition)
+			}
 			fg := p.TextMuted
 			icCol := p.IconMuted
 			switch {
@@ -430,7 +424,7 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 					}
 					ui.Row(c).Height(18).Padding(0, 6).Radius(9).AlignItems(ui.Center).Shrink(0).
 						Background(badgeBg).Border(1, p.BorderSubtle).Children(func() {
-						ui.Text(c, fmt.Sprint(it.count)).FontFeatures("tnum").FontSize(10.5).FontWeight(600).TextColor(badgeFg).SingleLine()
+						ui.Text(c.Key(it.key+"-cnt"), fmt.Sprint(it.count)).FontFeatures("tnum").FontSize(10.5).FontWeight(600).TextColor(badgeFg).SingleLine()
 					})
 				}
 			}).OnClick(func() {
@@ -484,40 +478,92 @@ func (s *desktop) sidebarNewCLIButton(c *ui.Context, p palette) {
 }
 
 // sidebarCLIWorkspaceBody replaces the Left Sidebar's GUI session list when CLI mode is active,
-// listing every Agent's persistent Tern tab for 1-click switching (right-click for actions).
+// listing every Agent's managed CLI tab with spring selection glide & smooth enter/exit transitions.
 func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 	if !s.workbench.ternLoaded && !s.workbench.ternLoading {
-		s.refreshTernStatus()
+		s.refreshTernStatusForce(false)
 	}
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	chrome := resolveAtelierChrome(p)
 	tabs := s.workbench.ternStatus.Tabs
+	zh := s.isZH()
 
-	ui.Row(c.Key("sb-cli-hdr")).FillWidth().Padding(8, 10, 4, 12).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Row(c.Key("sb-cli-hdr")).FillWidth().Padding(8, 10, 4, 12).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 		lbl := "Agent CLI Tabs"
-		if s.isZH() {
+		if zh {
 			lbl = "Agent 终端标签"
 		}
-		ui.Text(c, fmt.Sprintf("%s · %d", lbl, len(tabs))).
+		ui.Text(c.Key("sb-cli-count"), fmt.Sprintf("%s · %d", lbl, len(tabs))).
 			FontSize(11).FontWeight(620).FontFeatures("tnum").TextColor(p.TextSubtle).Grow(1).SingleLine()
 
-		refBtn := ui.ButtonBase(c.Key("sb-cli-refresh")).Label("Refresh").
-			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer)
+		cfgTip := "CLI Terminal & Shell settings"
+		if zh {
+			cfgTip = "设置托管终端程序与 Shell"
+		}
+		cfgBtn := ui.ButtonBase(c.Key("sb-cli-settings")).Label(cfgTip).
+			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
+		if cfgBtn.Hovered() {
+			cfgBtn.Background(p.SurfaceHover)
+		}
+		cfgBtn.Children(func() {
+			ui.Icon(c, lucide.SlidersHorizontal()).FontSize(11.5).TextColor(p.TextSubtle)
+		}).OnClick(func() {
+			s.openSettings(9, "")
+		})
+		overlay.Tooltip(c, cfgBtn, cfgTip, overlay.TooltipProps{})
+
+		refTip := "Refresh"
+		if zh {
+			refTip = "刷新终端列表"
+		}
+		refBtn := ui.ButtonBase(c.Key("sb-cli-refresh")).Label(refTip).
+			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 		if refBtn.Hovered() {
 			refBtn.Background(p.SurfaceHover)
 		}
 		refBtn.Children(func() {
-			ui.Icon(c, lucide.RefreshCw()).FontSize(11.5).TextColor(p.TextSubtle)
+			ic := ui.Icon(c, lucide.RefreshCw()).FontSize(11.5).TextColor(p.TextSubtle)
+			if s.workbench.ternLoading && !reduceMotion {
+				ic.Rotate(ic.Loop("sb-cli-ref-spin", 850*time.Millisecond, ui.Linear) * 360)
+			}
 		}).OnClick(s.refreshTernStatus)
+		overlay.Tooltip(c, refBtn, refTip, overlay.TooltipProps{})
+	})
+
+	// Compact synced Host · Shell strip so CLI Mode always reflects the saved CLI terminal settings at a glance.
+	s.ensureCLICapsDefaults()
+	hostDisp := s.activeCLIHostLabel()
+	shellDisp := s.activeCLIShellLabel()
+	ui.Row(c).FillWidth().Padding(0, 8, 4, 8).Shrink(0).Children(func() {
+		envBtn := ui.ButtonBase(c.Key("sb-cli-env-summary")).Label(hostDisp + " · " + shellDisp).
+			FillWidth().Height(26).Padding(0, 9).Gap(6).Radius(7).
+			AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
+			Background(p.Surface.Alpha(0.55)).Border(1, p.BorderSubtle)
+		if envBtn.Hovered() {
+			envBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
+		}
+		envBtn.Children(func() {
+			ui.Icon(c, lucide.Terminal()).FontSize(11).TextColor(p.Accent).Shrink(0)
+			ui.Text(c, hostDisp+" · "+shellDisp).FontSize(11).FontWeight(540).TextColor(p.TextMuted).
+				SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+			ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+		}).OnClick(func() {
+			s.openSettings(9, "")
+		})
 	})
 
 	ui.Scroll(c.Key("sb-cli-tabs-scroll")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().Padding(2, 8, 10, 8).Gap(4).Children(func() {
+		listCol := ui.Column(c.Key("sb-cli-tabs-list")).FillWidth().Padding(2, 8, 10, 8).Gap(4)
+		s.workbench.cliGlideActive = s.attachCLISidebarSelectionGlide(listCol, p, chrome, tabs, reduceMotion)
+		rowTr := sidebarRowTransition(p, reduceMotion)
+		listCol.Children(func() {
 			if len(tabs) == 0 {
 				emptyTxt := "No active Agent tabs yet. Use the launchpad on the right to start."
-				if s.isZH() {
+				if zh {
 					emptyTxt = "右侧选择 Agent 即可开始对话，启动后的终端标签会固定在这里"
 				}
-				ui.Column(c).Padding(16, 12).Radius(10).AlignItems(ui.Center).
-					Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+				ui.Column(c.Key("sb-cli-empty")).Padding(16, 12).Radius(10).AlignItems(ui.Center).
+					Background(p.Surface).Border(1, p.BorderSubtle).Transition(rowTr).Children(func() {
 					ui.Text(c, emptyTxt).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
 				})
 				return
@@ -526,15 +572,24 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 				tb := tab
 				selected := tb.BlockID == s.workbench.activeBlockID && s.workbench.mode == workbenchCLI && !s.workbench.composingCLI
 				mainBtn := ui.ButtonBase(c.Key("sb-tern-sel-" + tb.BlockID)).Label(tb.Title).
-					FillWidth().Padding(7, 10).Gap(8).Radius(9).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					FillWidth().Padding(7, 10, 7, 12).Gap(8).Radius(10).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Transition(rowTr)
 				switch {
+				case selected && s.workbench.cliGlideActive:
+					mainBtn.Background(ui.Transparent).Border(1, ui.Transparent)
 				case selected:
-					mainBtn.Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.42))
+					mainBtn.Background(p.SidebarRowSelected).Border(1, p.Accent.Alpha(0.42))
 				case mainBtn.Hovered():
 					mainBtn.Background(p.SidebarRowHover).Border(1, p.Border)
 				default:
-					mainBtn.Background(p.Surface.Alpha(0.45)).Border(1, p.BorderSubtle.Alpha(0.6))
+					mainBtn.Background(p.Surface.Alpha(0.36)).Border(1, p.BorderSubtle.Alpha(0.55))
 				}
+				mainBtn.Draw(func(_ *ui.Painter, r ui.Rect) {
+					if s.workbench.cliTabRects == nil {
+						s.workbench.cliTabRects = make(map[string]ui.Rect)
+					}
+					s.workbench.cliTabRects[tb.BlockID] = r
+				})
 				mainBtn.Children(func() {
 					dotCol := p.TextSubtle
 					if tb.Live {
@@ -542,14 +597,27 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 					}
 					ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(dotCol).Shrink(0)
 					if tb.AgentKind != "shell" {
-						runtimeLogo(c, cliLogoID(tb.AgentKind), 13)
+						runtimeLogo(c, cliLogoID(tb.AgentKind), 13.5)
 					} else {
-						ui.Icon(c, lucide.Terminal()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
+						ui.Icon(c, lucide.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
 					}
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-						ui.Text(c, tb.Title).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…")
-						if tb.Cwd != "" {
-							ui.Text(c, tb.Cwd).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						fw := 560
+						if selected {
+							fw = 640
+						}
+						ui.Text(c, tb.Title).FontSize(12).FontWeight(fw).TextColor(p.Text).SingleLine().Ellipsis("…")
+						sub := tb.Cwd
+						if tb.HostLabel != "" || tb.ShellLabel != "" {
+							meta := strings.Trim(strings.Join([]string{tb.HostLabel, tb.ShellLabel}, " · "), " ·")
+							if sub != "" {
+								sub = meta + " · " + sub
+							} else {
+								sub = meta
+							}
+						}
+						if sub != "" {
+							ui.Text(c, sub).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 						}
 					})
 				}).OnClick(func() {

@@ -2,13 +2,14 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -319,97 +320,140 @@ func TestSupersededProbeKeepsNewerCodexQuota(t *testing.T) {
 	}
 }
 
-func TestRetainAGYQuotaAndRetryIncomplete(t *testing.T) {
+type contextRecordingProbeAdapter struct {
+	calls       atomic.Int32
+	manualCalls atomic.Int32
+	mu          sync.Mutex
+	fn          func(ctx context.Context) agent.Info
+}
+
+func (a *contextRecordingProbeAdapter) Probe(ctx context.Context) agent.Info {
+	a.calls.Add(1)
+	if agent.AllowManualQuota(ctx) {
+		a.manualCalls.Add(1)
+	}
+	a.mu.Lock()
+	fn := a.fn
+	a.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return agent.Info{}
+}
+
+func (a *contextRecordingProbeAdapter) Execute(context.Context, agent.Spec, agent.Sink, <-chan agent.Control) agent.Outcome {
+	return agent.Result(domain.Completed, "")
+}
+
+func TestManualAGYQuotaRetentionAndZeroAutoPolling(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	account := agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Plan: "Google AI Pro", Email: "agy@example.test"}
+	future5h := now.Add(2 * time.Hour).Unix()
+	expired5h := now.Add(-time.Minute).Unix()
 	quota := agent.QuotaInfo{
-		UpdatedAt: now.Add(-probeFreshTTL - time.Second).Unix(),
-		Buckets:   []agent.QuotaBucket{{ID: "gemini-5h", Group: "Gemini", Label: "5h", UsedPercent: 25, WindowMinutes: 300, ResetsAt: now.Add(2 * time.Hour).Unix()}},
+		UpdatedAt: now.Add(-time.Hour).Unix(),
+		Buckets: []agent.QuotaBucket{
+			{ID: "gemini-5h", Group: "Gemini", Label: "5h", UsedPercent: 25, WindowMinutes: 300, ResetsAt: future5h},
+			{ID: "expired-5h", Group: "Gemini", Label: "5h", UsedPercent: 90, WindowMinutes: 300, ResetsAt: expired5h},
+		},
 	}
 	previous := agent.Info{Available: true, Account: &account, Quota: &quota}
+
+	// 1. Non-manual probe returning nil account & nil quota (typical when settings.json lacks email/tier)
+	// retains logged-in account and unexpired buckets cleanly with no error note.
+	normal := agent.Info{Available: true}
+	retainManualAGYQuota(&normal, previous, now, false)
+	if normal.Account == nil || !normal.Account.LoggedIn || normal.Account.Email != account.Email {
+		t.Fatalf("expected non-manual probe to retain logged-in AGY account, got %+v", normal.Account)
+	}
+	if normal.Quota == nil || len(normal.Quota.Buckets) != 1 || normal.Quota.Buckets[0].ID != "gemini-5h" || normal.Quota.Note != "" {
+		t.Fatalf("expected non-manual probe to retain only unexpired AGY bucket cleanly, got %+v", normal.Quota)
+	}
+	if runtimeQuotaIncomplete("agy", agent.Info{Available: true, Account: &account}) {
+		t.Fatal("AGY without quota must not be marked incomplete for automated retries")
+	}
+
+	// 2. Transient manual-refresh failure preserves unexpired buckets alongside the error note.
 	failed := &agent.QuotaInfo{Note: "Quota request timed out"}
-	info := agent.Info{Available: true, Account: &account, Quota: failed}
-
-	retainRuntimeQuota("agy", &info, previous, now)
-	if len(info.Quota.Buckets) != 1 || info.Quota.Note != failed.Note || info.Quota.UpdatedAt != quota.UpdatedAt {
-		t.Fatalf("expected retained AGY quota with failure note, got %+v", info.Quota)
+	manualFail := agent.Info{Available: true, Account: &account, Quota: failed}
+	retainManualAGYQuota(&manualFail, previous, now, true)
+	if manualFail.Quota == nil || len(manualFail.Quota.Buckets) != 1 || manualFail.Quota.Note != failed.Note {
+		t.Fatalf("expected failed manual refresh to retain unexpired bucket with note, got %+v", manualFail.Quota)
 	}
-	if !runtimeQuotaIncomplete("agy", info) {
-		t.Fatal("retained AGY quota with failure note should trigger early refresh")
+	if runtimeQuotaIncomplete("agy", manualFail) {
+		t.Fatal("failed manual AGY quota must not trigger automatic retries")
 	}
 
-	// Reject retention when signed out, different email, expired snapshot, or past reset time.
+	// 3. Explicit sign-out or different account clears cached AGY quota.
 	signedOut := account
 	signedOut.LoggedIn = false
-	info.Account = &signedOut
-	info.Quota = failed
-	retainRuntimeQuota("agy", &info, previous, now)
-	if info.Quota != failed {
-		t.Fatal("retained AGY quota for signed-out account")
+	outInfo := agent.Info{Available: true, Account: &signedOut, Quota: failed}
+	retainManualAGYQuota(&outInfo, previous, now, true)
+	if outInfo.Quota != failed {
+		t.Fatalf("expected signed-out AGY probe to drop cached quota, got %+v", outInfo.Quota)
 	}
 
 	other := account
 	other.Email = "other@example.test"
-	info.Account = &other
-	info.Quota = failed
-	retainRuntimeQuota("agy", &info, previous, now)
-	if info.Quota != failed {
-		t.Fatal("retained AGY quota from different account")
+	otherInfo := agent.Info{Available: true, Account: &other, Quota: failed}
+	retainManualAGYQuota(&otherInfo, previous, now, true)
+	if otherInfo.Quota != failed {
+		t.Fatalf("expected different AGY email to drop cached quota, got %+v", otherInfo.Quota)
 	}
 
-	other.Email = ""
-	retainRuntimeQuota("agy", &info, previous, now)
-	if info.Quota != failed {
-		t.Fatal("retained AGY quota without a confirmed account")
-	}
-	info.Account = nil
-	retainRuntimeQuota("agy", &info, previous, now)
-	if info.Account != nil || info.Quota != failed {
-		t.Fatal("reused cached AGY identity without a confirmed account")
-	}
-
-	info.Account = &account
-	info.Quota = failed
-	retainRuntimeQuota("agy", &info, previous, now.Add(codexQuotaStaleTTL))
-	if info.Quota != failed {
-		t.Fatal("retained expired AGY quota snapshot")
-	}
-
-	// Verify probeOne retries incomplete AGY quota instead of pinning it for probeFreshTTL,
-	// and preserves the last valid AGY quota across a transient failure.
+	// 4. End-to-end App probe flow: normal and Force-only probes never set AllowManualQuota;
+	// only ManualQuota: true sets AllowManualQuota, persists to disk, and survives subsequent normal/Force probes.
 	a := &App{dataDir: t.TempDir()}
 	settings := domain.DefaultRuntimeSettings()
-	ad := &slowCountingProbeAdapter{info: agent.Info{
-		Available: true,
-		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "agy@example.test"},
-		Models:    []domain.ModelInfo{{ID: "gemini-4-neon"}},
-		Quota:     &agent.QuotaInfo{Note: "Quota request timed out"},
-	}}
-	probe := func(force bool) agent.Info {
-		return a.probeOne(t.Context(), "agy", ad, settings.ConfigFor("agy"), force)
+	ad := &contextRecordingProbeAdapter{
+		fn: func(ctx context.Context) agent.Info {
+			if !agent.AllowManualQuota(ctx) {
+				return agent.Info{
+					Available: true,
+					Models:    []domain.ModelInfo{{ID: "gemini-4-neon"}},
+				}
+			}
+			return agent.Info{
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google"},
+				Models:    []domain.ModelInfo{{ID: "gemini-4-neon"}},
+				Quota: &agent.QuotaInfo{
+					UpdatedAt: time.Now().Unix(),
+					Buckets: []agent.QuotaBucket{{
+						ID: "gemini-5h", Group: "Gemini Models", Label: "5h",
+						UsedPercent: 12, WindowMinutes: 300, ResetsAt: time.Now().Add(2 * time.Hour).Unix(),
+					}},
+				},
+			}
+		},
 	}
+	a.adapters = map[string]agent.Adapter{"agy": ad}
 
-	if got := probe(false); got.Quota == nil || got.Quota.Note != "Quota request timed out" {
-		t.Fatalf("expected initial error note, got %+v", got.Quota)
+	if got := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "agy"})["agy"]; got.Quota != nil || ad.manualCalls.Load() != 0 {
+		t.Fatalf("normal probe must not trigger manual quota, manualCalls=%d quota=%+v", ad.manualCalls.Load(), got.Quota)
 	}
-	ad.info.Quota = &agent.QuotaInfo{
-		UpdatedAt: time.Now().Unix(),
-		Buckets:   []agent.QuotaBucket{{ID: "gemini-5h", Group: "Gemini", Label: "5h", UsedPercent: 12, WindowMinutes: 300, ResetsAt: time.Now().Add(time.Hour).Unix()}},
+	// Cache hit: repeated normal probe must not re-run even when quota is nil.
+	if got := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "agy"})["agy"]; got.Quota != nil || ad.calls.Load() != 1 {
+		t.Fatalf("normal probe with nil AGY quota must stay cached, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
 	}
-	if got := probe(false); ad.calls.Load() != 2 || !hasQuotaData(got.Quota) || got.Quota.Note != "" {
-		t.Fatalf("expected immediate retry on incomplete AGY quota, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
+	// Force-only probe (e.g. model re-detect / post-install) must NOT trigger manual quota.
+	if got := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "agy", Force: true})["agy"]; got.Quota != nil || ad.manualCalls.Load() != 0 {
+		t.Fatalf("Force-only probe must not trigger manual AGY quota, manualCalls=%d quota=%+v", ad.manualCalls.Load(), got.Quota)
 	}
-	if got := probe(false); ad.calls.Load() != 2 || !hasQuotaData(got.Quota) {
-		t.Fatalf("expected fresh cache hit once valid AGY quota is cached, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
+	// Explicit ManualQuota: true fetches live AGY quota and persists to disk.
+	got := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "agy", Force: true, ManualQuota: true})["agy"]
+	if ad.manualCalls.Load() != 1 || got.Quota == nil || len(got.Quota.Buckets) != 1 || got.Quota.Buckets[0].UsedPercent != 12 {
+		t.Fatalf("ManualQuota probe should fetch live AGY quota, manualCalls=%d quota=%+v", ad.manualCalls.Load(), got.Quota)
 	}
-	lastGood := ad.info.Quota
-	ad.info.Quota = &agent.QuotaInfo{Note: "Quota request timed out"}
-	if got := probe(true); ad.calls.Load() != 3 || !hasQuotaData(got.Quota) || got.Quota.Note != "Quota request timed out" || got.Quota.UpdatedAt != lastGood.UpdatedAt {
-		t.Fatalf("expected failed force refresh to retain last valid AGY quota, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
+	// Subsequent Force-only probe retains previously fetched AGY quota without invoking manual quota again.
+	retained := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "agy", Force: true})["agy"]
+	if ad.manualCalls.Load() != 1 || retained.Quota == nil || len(retained.Quota.Buckets) != 1 || retained.Quota.Note != "" {
+		t.Fatalf("Force-only probe after manual fetch must retain unexpired AGY quota, manualCalls=%d quota=%+v", ad.manualCalls.Load(), retained.Quota)
 	}
-	ad.info.Quota = lastGood
-	if got := probe(false); ad.calls.Load() != 4 || !hasQuotaData(got.Quota) || got.Quota.Note != "" {
-		t.Fatalf("expected next non-forced probe after retained stale AGY quota to retry live, calls=%d quota=%+v", ad.calls.Load(), got.Quota)
+	// Disk reload preserves unexpired AGY quota cleanly.
+	disk := LoadProbeCache(a.dataDir, settings)["agy"]
+	if disk.Quota == nil || len(disk.Quota.Buckets) != 1 || disk.Quota.Buckets[0].UsedPercent != 12 {
+		t.Fatalf("expected persisted manual AGY quota on disk, got %+v", disk.Quota)
 	}
 }
 

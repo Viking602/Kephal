@@ -31,9 +31,10 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 		errMsg = strings.TrimSpace(st.LastError)
 	}
 	if errMsg != "" {
-		s.computerInlineAlert(c, p, true, errMsg)
-	} else if s.relay.info != "" {
-		s.computerInlineAlert(c, p, false, s.relay.info)
+		s.settingsErrorAlert(c, p, "relay-err-dismiss", errMsg, func() {
+			s.relay.err = ""
+			s.relay.state.LastError = ""
+		})
 	}
 
 	// --- Section 1: Host PC (VortexRelayHost) ---
@@ -368,7 +369,7 @@ func (s *desktop) relayActivePairingPanel(c *ui.Context, p palette, narrow bool)
 					ui.Spacer(c)
 					settingsGlassButton(c, p, "relay-copy-code-btn", s.tr("Copy code"), lucide.Copy(), false, false, false, func() {
 						c.WriteClipboard(pr.PairingCode)
-						s.relay.info = s.tr("Pairing code copied")
+						s.pushSaveToast(s.tr("Pairing code copied"))
 					})
 				})
 			}
@@ -378,7 +379,7 @@ func (s *desktop) relayActivePairingPanel(c *ui.Context, p palette, narrow bool)
 						SingleLine().Ellipsis("…").Grow(1).MinWidth(0).Selectable()
 					settingsGlassButton(c, p, "relay-copy-uri-btn", s.tr("Copy QR URI"), lucide.Copy(), false, false, false, func() {
 						c.WriteClipboard(pr.QRURI)
-						s.relay.info = s.tr("QR URI copied")
+						s.pushSaveToast(s.tr("QR URI copied"))
 					})
 				})
 			}

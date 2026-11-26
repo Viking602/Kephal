@@ -13,6 +13,7 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 func TestParseAGYUsageJSON(t *testing.T) {
@@ -102,6 +103,29 @@ func TestParseAGYUsageCamelCaseNestedDisabledAndGlog(t *testing.T) {
 	}
 }
 
+func TestProbeStatusSkipsCLIWithoutManualQuotaContext(t *testing.T) {
+	geminiHome := t.TempDir()
+	settingsDir := filepath.Join(geminiHome, "antigravity-cli")
+	if err := os.MkdirAll(settingsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"),
+		[]byte(`{"authType":"google","email":"dev@example.test","tier":"Google AI Pro"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GEMINI_HOME", geminiHome)
+
+	// Point at a bogus/sentinel path: automated probes must NEVER execute `agy -p /usage`.
+	cli := filepath.Join(t.TempDir(), "must-not-run-agy")
+	acc, quota := (Codec{}).ProbeStatus(t.Context(), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
+	if acc == nil || !acc.LoggedIn || acc.Email != "dev@example.test" || acc.Plan != "Google AI Pro" {
+		t.Fatalf("expected non-secret settings account without running CLI, got account=%+v", acc)
+	}
+	if quota != nil {
+		t.Fatalf("expected nil quota when manual quota context is absent, got quota=%+v", quota)
+	}
+}
+
 func TestProbeStatusUsesOfficialCLIIsolatedAndEnrichesSettings(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture requires a POSIX shell")
@@ -128,7 +152,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
 		t.Fatal(err)
 	}
 
-	acc, quota := (Codec{}).ProbeStatus(t.Context(), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
+	acc, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(t.Context()), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
 	if acc == nil || !acc.LoggedIn || acc.Email != "dev@example.test" || acc.Plan != "Google AI Pro" {
 		t.Fatalf("expected CLI probe enriched from settings.json, got account=%+v", acc)
 	}
@@ -151,7 +175,7 @@ exit 1
 		t.Fatal(err)
 	}
 
-	acc, quota := (Codec{}).ProbeStatus(t.Context(), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
+	acc, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(t.Context()), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
 	if acc == nil || acc.LoggedIn || quota == nil || !strings.Contains(quota.Note, "not signed in") {
 		t.Fatalf("expected logged-out account with sign-in hint, got account=%+v quota=%+v", acc, quota)
 	}
@@ -171,7 +195,7 @@ exit 1
 		t.Fatal(err)
 	}
 
-	_, quota := (Codec{}).ProbeStatus(t.Context(), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
+	_, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(t.Context()), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
 	if quota == nil || quota.Note == "" {
 		t.Fatalf("expected diagnostic note on CLI error, got quota=%+v", quota)
 	}
@@ -187,7 +211,7 @@ func TestProbeStatusLiveOptIn(t *testing.T) {
 		t.Fatalf("lookpath agy err: %v", err)
 	}
 	resolved := platform.ResolvedExecutable{Path: agyPath}
-	acc, quota := (Codec{}).ProbeStatus(context.Background(), resolved, domain.RuntimeConfig{})
+	acc, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(context.Background()), resolved, domain.RuntimeConfig{})
 	elapsed := time.Since(start)
 	if acc != nil {
 		t.Logf("elapsed=%s loggedIn=%v authMethod=%q plan=%q hasEmail=%v",

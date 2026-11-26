@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func (m *Manager) checkToken(r *http.Request) bool {
@@ -191,6 +192,11 @@ const portalPageHTML = `<!doctype html>
     line-height: 1.46;
     white-space: pre-wrap;
     word-break: break-word;
+    transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #term-scroll pre.entering {
+    opacity: 0;
+    transform: translateY(5px);
   }
   #hud {
     position: fixed; right: 12px; bottom: 10px;
@@ -201,15 +207,18 @@ const portalPageHTML = `<!doctype html>
     font-family: system-ui, -apple-system, sans-serif;
     font-size: 11px; color: var(--muted);
     user-select: none; z-index: 10;
+    transition: border-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease;
   }
   #hud .dot {
     width: 6px; height: 6px; border-radius: 50%; background: #22c55e;
+    transition: box-shadow 180ms ease, background 180ms ease;
   }
   #hud.focused .dot { box-shadow: 0 0 0 3px rgba(34,197,94,0.25); }
   #hud button {
     background: rgba(99,102,241,0.18); color: #c7d2fe;
     border: 1px solid rgba(99,102,241,0.38); border-radius: 6px;
     padding: 2px 7px; font-size: 11px; cursor: pointer;
+    transition: background 150ms ease, transform 150ms ease;
   }
   #hud button:hover { background: rgba(99,102,241,0.32); }
   #ime-input {
@@ -251,6 +260,7 @@ const portalPageHTML = `<!doctype html>
   const iframe = document.getElementById("webgpu-frame");
 
   let etag = "";
+  let firstFrameRendered = false;
   let stickBottom = true;
   let usingWebGPU = false;
   let composing = false;
@@ -306,6 +316,11 @@ const portalPageHTML = `<!doctype html>
           screenEl.innerHTML = pre.innerHTML;
         } else {
           screenEl.textContent = data.html;
+        }
+        if (!firstFrameRendered) {
+          firstFrameRendered = true;
+          screenEl.classList.add("entering");
+          requestAnimationFrame(() => screenEl.classList.remove("entering"));
         }
         if (stickBottom) scroller.scrollTop = scroller.scrollHeight;
         const focused = document.activeElement === imeInput || document.activeElement === scroller;

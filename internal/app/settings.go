@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 	"vortex/internal/extensions"
@@ -143,6 +144,7 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	clean.TitleGenerator = domain.NormalizeTitleGeneratorConfig(tg)
 	clean.ComputerUse = domain.NormalizeComputerUseConfig(settings.ComputerUse)
 	clean.Relay = domain.NormalizeRelayConfig(settings.Relay)
+	clean.CLITerminal = domain.NormalizeCLITerminalConfig(settings.CLITerminal)
 	return clean, nil
 }
 
@@ -224,6 +226,9 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	if a.cua != nil {
 		a.cua.SetConfig(clean.ComputerUse)
 	}
+	if a.tern != nil {
+		a.tern.SetConfig(clean.CLITerminal)
+	}
 	if runtimeConfigsChanged(prev, clean) {
 		a.invalidateProbeCache("")
 	}
@@ -257,14 +262,21 @@ func (a *App) persistProbeCache() {
 }
 
 func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, force bool) agent.Info {
-	if force {
+	return a.probeOneWithOptions(ctx, rt, ad, cfg, force, false)
+}
+
+func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, force, manualQuota bool) agent.Info {
+	if force || manualQuota {
 		agent.InvalidateVersionCache(rt)
 	}
 	cfgHash := probeConfigHash(rt, cfg)
 	a.probeMu.Lock()
-	if !force {
+	if !force && !manualQuota {
 		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash && !runtimeQuotaIncomplete(rt, entry.info) {
 			ttl := probeFreshTTL
+			if rt == "agy" && entry.info.Available && len(entry.info.Models) > 0 {
+				ttl = agyProbeFreshTTL
+			}
 			if !entry.info.Available || len(entry.info.Models) == 0 {
 				ttl = probeEmptyTTL
 			}
@@ -279,7 +291,8 @@ func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg dom
 	}
 	// Singleflight: join an already-running live probe for the same runtime+config
 	// instead of spawning duplicate CLI subprocesses on startup.
-	if existing, ok := a.probeInFlight[rt]; ok && existing.configHash == cfgHash && (!force || existing.force) {
+	if existing, ok := a.probeInFlight[rt]; ok && existing.configHash == cfgHash &&
+		(!force || existing.force) && (!manualQuota || existing.manualQuota) {
 		a.probeMu.Unlock()
 		select {
 		case <-existing.done:
@@ -294,15 +307,19 @@ func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg dom
 			return agent.Info{}
 		}
 	}
-	call := &probeCall{done: make(chan struct{}), configHash: cfgHash, force: force}
+	call := &probeCall{done: make(chan struct{}), configHash: cfgHash, force: force || manualQuota, manualQuota: manualQuota}
 	a.probeInFlight[rt] = call
 	a.probeMu.Unlock()
 
+	probeCtx := ctx
+	if manualQuota {
+		probeCtx = agent.WithManualQuota(ctx)
+	}
 	var info agent.Info
 	if c, ok := ad.(agent.Configurable); ok {
-		info = c.ProbeWith(ctx, cfg)
+		info = c.ProbeWith(probeCtx, cfg)
 	} else {
-		info = ad.Probe(ctx)
+		info = ad.Probe(probeCtx)
 	}
 
 	a.probeMu.Lock()
@@ -310,11 +327,16 @@ func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg dom
 	if publish {
 		updatedAt := time.Now()
 		cacheInfo := info
-		if rt == "codex" || rt == "agy" {
+		if rt == "codex" {
 			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
 				retainRuntimeQuota(rt, &info, entry.info, updatedAt)
 			}
 			cacheInfo = cachedCodexInfo(info, updatedAt)
+		} else if rt == "agy" {
+			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
+				retainManualAGYQuota(&info, entry.info, updatedAt, manualQuota)
+			}
+			cacheInfo = info
 		} else if rt == "claude" {
 			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
 				retainPassiveClaudeQuota(&info, entry.info, updatedAt)
@@ -366,7 +388,7 @@ func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[str
 		}
 		if entry.configHash == probeConfigHash(k, settings.ConfigFor(k)) && entry.info.Available {
 			info := entry.info
-			if k == "claude" {
+			if k == "claude" || k == "agy" {
 				info.Quota = pruneExpiredQuota(info.Quota, now)
 			}
 			out[k] = info
@@ -435,7 +457,7 @@ func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent
 		if !ok {
 			return map[string]agent.Info{}
 		}
-		info := a.probeOne(ctx, rt, ad, settings.ConfigFor(rt), p.Force)
+		info := a.probeOneWithOptions(ctx, rt, ad, settings.ConfigFor(rt), p.Force, p.ManualQuota)
 		return map[string]agent.Info{rt: info}
 	}
 	out := make(map[string]agent.Info, len(a.adapters))
@@ -445,7 +467,7 @@ func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent
 		k, ad := key, adapter
 		cfg := settings.ConfigFor(k)
 		workers.Go(func() {
-			info := a.probeOne(ctx, k, ad, cfg, p.Force)
+			info := a.probeOneWithOptions(ctx, k, ad, cfg, p.Force, p.ManualQuota)
 			mu.Lock()
 			out[k] = info
 			mu.Unlock()

@@ -214,16 +214,84 @@ func countBadge(n int) string {
 	return fmt.Sprint(n)
 }
 
+func (s *desktop) cliActiveWorkspaceProject() domain.Project {
+	var activeCwd string
+	for _, tb := range s.workbench.ternStatus.Tabs {
+		if tb.BlockID == s.workbench.activeBlockID && strings.TrimSpace(tb.Cwd) != "" {
+			activeCwd = filepath.Clean(strings.TrimSpace(tb.Cwd))
+			break
+		}
+	}
+	if activeCwd != "" {
+		for _, pr := range s.snapshot.Projects {
+			if pr.Path != "" && strings.EqualFold(filepath.Clean(pr.Path), activeCwd) {
+				return pr
+			}
+		}
+	}
+	return s.projectFor(s.activeBoardProjectID())
+}
+
+// workspaceTarget resolves the thread or project inspected by the right Workspace Panel
+// across both GUI conversation mode and CLI mode.
+func (s *desktop) workspaceTarget(t domain.Thread, found bool) (domain.Thread, bool) {
+	if s.composingNew {
+		return domain.Thread{}, false
+	}
+	switch s.workbench.mode {
+	case workbenchSessions:
+		return t, found
+	case workbenchCLI:
+		proj := s.cliActiveWorkspaceProject()
+		if found && (proj.ID == "" || t.ProjectID == proj.ID) {
+			return t, true
+		}
+		if proj.ID != "" && strings.TrimSpace(proj.Path) != "" {
+			return domain.Thread{
+				ID:         "cli-proj:" + proj.ID,
+				ProjectID:  proj.ID,
+				Title:      proj.Name,
+				Worktree:   proj.Path,
+				Branch:     proj.Branch,
+				BaseCommit: proj.BaseCommit,
+			}, true
+		}
+		return t, found
+	default:
+		return domain.Thread{}, false
+	}
+}
+
+func workspaceFileParams(id, p string) app.FileParams {
+	if strings.HasPrefix(id, "cli-proj:") {
+		return app.FileParams{ProjectID: strings.TrimPrefix(id, "cli-proj:"), Path: p}
+	}
+	return app.FileParams{ThreadID: id, Path: p}
+}
+
+func workspaceSaveParams(id, p, digest, text string) app.SaveParams {
+	if strings.HasPrefix(id, "cli-proj:") {
+		return app.SaveParams{ProjectID: strings.TrimPrefix(id, "cli-proj:"), Path: p, Digest: digest, Text: text}
+	}
+	return app.SaveParams{ThreadID: id, Path: p, Digest: digest, Text: text}
+}
+
 func (s *desktop) refreshPanel() {
-	if s.selected == "" {
+	t, found := s.current()
+	wsT, wsFound := s.workspaceTarget(t, found)
+	targetID := wsT.ID
+	if !wsFound {
+		targetID = s.selected
+	}
+	if targetID == "" {
 		return
 	}
-	pv := s.panel(s.selected)
+	pv := s.panel(targetID)
 	switch s.page {
 	case 0:
-		s.loadFiles(s.selected, pv.dir)
+		s.loadFiles(targetID, pv.dir)
 	case 1:
-		s.loadChanges(true)
+		s.loadChangesFor(targetID, true)
 	}
 }
 
@@ -236,7 +304,7 @@ func (s *desktop) loadFiles(id, dir string) {
 	}
 	go func() {
 		var nodes []workspace.FileNode
-		err := s.client.Call(s.ctx, "files", "", app.FileParams{ThreadID: id, Path: dir}, &nodes)
+		err := s.client.Call(s.ctx, "files", "", workspaceFileParams(id, dir), &nodes)
 		s.post(func() {
 			if pv.dir != dir {
 				return
@@ -495,6 +563,14 @@ func (s *desktop) openFile(id, name string) {
 	pv := s.panel(id)
 	pv.issue, pv.busy, pv.requestFile = "", true, name
 	if isPreviewableImagePath(name) {
+		if strings.HasPrefix(id, "cli-proj:") {
+			if pr := s.projectFor(strings.TrimPrefix(id, "cli-proj:")); pr.Path != "" {
+				pv.file = workspace.File{Path: name, Binary: true}
+				pv.edit = nil
+				pv.busy = false
+				return
+			}
+		}
 		for _, th := range s.snapshot.Threads {
 			if th.ID == id && th.Worktree != "" {
 				pv.file = workspace.File{Path: name, Binary: true}
@@ -510,7 +586,7 @@ func (s *desktop) openFile(id, name string) {
 	}
 	go func() {
 		var result workspace.File
-		err := s.client.Call(s.ctx, "file", "", app.FileParams{ThreadID: id, Path: name}, &result)
+		err := s.client.Call(s.ctx, "file", "", workspaceFileParams(id, name), &result)
 		s.post(func() {
 			if pv.requestFile != name {
 				return
@@ -638,7 +714,7 @@ func (s *desktop) saveFile(id string, pv *panelView) {
 	text := state.Buffer.String()
 	var f workspace.File
 	pv.saving, pv.issue = true, ""
-	s.call("file.save", app.SaveParams{ThreadID: id, Path: pv.file.Path, Digest: pv.file.Digest, Text: text}, &f, func(err error) {
+	s.call("file.save", workspaceSaveParams(id, pv.file.Path, pv.file.Digest, text), &f, func(err error) {
 		pv.saving = false
 		if pv.edit != state {
 			return
@@ -655,7 +731,19 @@ func (s *desktop) saveFile(id string, pv *panelView) {
 }
 
 func (s *desktop) loadChanges(force bool) {
-	id := s.selected
+	t, found := s.current()
+	wsT, wsFound := s.workspaceTarget(t, found)
+	id := wsT.ID
+	if !wsFound {
+		id = s.selected
+	}
+	if id == "" {
+		return
+	}
+	s.loadChangesFor(id, force)
+}
+
+func (s *desktop) loadChangesFor(id string, force bool) {
 	pv := s.panel(id)
 	if pv.listingChanges && !force {
 		return
@@ -667,7 +755,7 @@ func (s *desktop) loadChanges(force bool) {
 	}
 	go func() {
 		var changes []workspace.Change
-		err := s.client.Call(s.ctx, "changes", "", app.FileParams{ThreadID: id}, &changes)
+		err := s.client.Call(s.ctx, "changes", "", workspaceFileParams(id, ""), &changes)
 		s.post(func() {
 			pv.listingChanges = false
 			if err != nil {
@@ -696,7 +784,7 @@ func (s *desktop) openDiff(id, name string) {
 	}
 	go func() {
 		var f workspace.FileDiff
-		err := s.client.Call(s.ctx, "diff", "", app.FileParams{ThreadID: id, Path: name}, &f)
+		err := s.client.Call(s.ctx, "diff", "", workspaceFileParams(id, name), &f)
 		s.post(func() {
 			if pv.diffPath != name {
 				return
