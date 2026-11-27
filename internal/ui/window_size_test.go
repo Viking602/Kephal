@@ -1,15 +1,14 @@
 package ui
 
 import (
-	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestAdaptiveDefaultWindowSize(t *testing.T) {
@@ -281,8 +280,6 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 		t.Fatal("wide ZH reference missing Gemini 4 Neon 极高 capsule")
 	}
 
-	snapDir := os.Getenv("VORTEX_MIN_LAYOUT_SNAPSHOT_DIR")
-
 	cases := []struct {
 		name      string
 		w, h      int
@@ -366,9 +363,6 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 				}
 				tt.Press(cx, cy)
 				tt.Move(cx-380, cy)
-				if snapDir != "" {
-					saveSnapshot(t, snapDir, "min-ws-gutter-dragging", tt)
-				}
 				tt.Release(cx-380, cy)
 				tt.Frame()
 				tt.Advance(50 * time.Millisecond)
@@ -386,9 +380,6 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 				if !okSend || sendBtn.Bounds.Y+sendBtn.Bounds.H > float32(tc.h) {
 					t.Fatalf("%s: send button clipped vertically: ok=%v bounds=%+v h=%d", tc.name, okSend, sendBtn.Bounds, tc.h)
 				}
-			}
-			if snapDir != "" {
-				saveSnapshot(t, snapDir, fmt.Sprintf("min-%s", tc.name), tt)
 			}
 		})
 	}
@@ -422,9 +413,6 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 		ttMin.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		ttMin.Frame()
 		assertComposerUncrushed(t, "min-window-740-en", ttMin, "Gemini 4 Neon", "Full access", wantEffEN, wideModelEN.Bounds.W)
-		if snapDir != "" {
-			saveSnapshot(t, snapDir, "min-window-740-en", ttMin)
-		}
 	})
 }
 

@@ -143,6 +143,67 @@ func TestQueueEditCancelAndPromoteToSteer(t *testing.T) {
 	}
 }
 
+func TestStorePromoteToSteerSupportsAGYAndRejectsClaude(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = db.Close() }()
+
+	agyThread := domain.Thread{ID: "thr-agy-steer", ProjectID: "proj-steer", Runtime: "agy", Worktree: "wt-agy"}
+	claudeThread := domain.Thread{ID: "thr-claude-steer", ProjectID: "proj-steer", Runtime: "claude", Worktree: "wt-claude"}
+	_, err = db.Command(ctx, "setup-steer", "setup-steer", func(c *Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: "proj-steer", Path: "path-steer"}, "path-steer"); err != nil {
+			return nil, err
+		}
+		if _, err := c.CreateThread(agyThread); err != nil {
+			return nil, err
+		}
+		return c.CreateThread(claudeThread)
+	})
+	must(t, err)
+
+	enqueue := func(cmdID, threadID, text string) domain.Run {
+		t.Helper()
+		b, err := db.Command(ctx, cmdID, cmdID, func(c *Command) (any, error) {
+			return c.Enqueue(threadID, text, "agent", true)
+		})
+		must(t, err)
+		var r domain.Run
+		must(t, json.Unmarshal(b, &r))
+		return r
+	}
+
+	_ = enqueue("agy-q1", agyThread.ID, "first agy task")
+	agyQueued := enqueue("agy-q2", agyThread.ID, "steer agy mid-turn")
+	activeAGY, _, err := db.Claim(ctx)
+	must(t, err)
+	must(t, db.Bind(ctx, activeAGY, "agy-sess-1", "gemini-4-neon"))
+	must(t, db.Started(ctx, activeAGY, "agy-sess-1", "agy"))
+
+	b, err := db.Command(ctx, "agy-prom", "agy-prom", func(c *Command) (any, error) {
+		return c.PromoteToSteer(agyQueued.ID, activeAGY.ID, "agy-steer-1")
+	})
+	must(t, err)
+	var promo PromoteResult
+	must(t, json.Unmarshal(b, &promo))
+	if promo.Mode != "steer" || promo.Text != "steer agy mid-turn" {
+		t.Fatalf("expected AGY promote-to-steer to succeed, got %+v", promo)
+	}
+
+	_ = enqueue("cl-q1", claudeThread.ID, "first claude task")
+	claudeQueued := enqueue("cl-q2", claudeThread.ID, "try steer claude")
+	activeClaude, _, err := db.Claim(ctx)
+	must(t, err)
+	must(t, db.Bind(ctx, activeClaude, "claude-sess-1", "claude-sonnet"))
+	must(t, db.Started(ctx, activeClaude, "claude-turn-1", "claude"))
+
+	if _, err := db.Command(ctx, "cl-prom", "cl-prom", func(c *Command) (any, error) {
+		return c.PromoteToSteer(claudeQueued.ID, activeClaude.ID, "cl-steer-1")
+	}); err == nil {
+		t.Fatal("expected Claude PromoteToSteer to be rejected")
+	}
+}
+
 func TestClaimAllowsConcurrentSessionsInSameWorktree(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, t.TempDir())

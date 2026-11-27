@@ -217,3 +217,107 @@ func TestToolEntryTimingExitCodeAndOutputRingBuffer(t *testing.T) {
 		t.Fatalf("expected head/tail ring buffer to retain first and last lines")
 	}
 }
+
+func TestTimelineOptionsMaxTurnsDeltaAndCompact(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = db.Close() }()
+
+	thread := domain.Thread{ID: "thr-opt", ProjectID: "proj-opt", Runtime: "codex", Worktree: "wt-opt"}
+	_, err = db.Command(ctx, "setup-opt", "setup", func(c *Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: thread.ProjectID, Path: "path-opt"}, "path-opt"); err != nil {
+			return nil, err
+		}
+		return c.CreateThread(thread)
+	})
+	must(t, err)
+
+	bigContent := strings.Repeat("func line() {}\n", 400) // ~6KB tool payload
+	for turn := 1; turn <= 6; turn++ {
+		_, err = db.Command(ctx, fmt.Sprintf("run-opt-%d", turn), fmt.Sprintf("run-opt-%d", turn), func(c *Command) (any, error) {
+			return c.Enqueue(thread.ID, fmt.Sprintf("Turn %d question", turn), "agent", true)
+		})
+		must(t, err)
+		active, _, err := db.Claim(ctx)
+		must(t, err)
+		must(t, db.Updates(ctx, active, "codex", []Update{
+			{ID: "tool-big", Kind: "tool", Title: "write_file", Status: "completed", Text: fmt.Sprintf(`{"Path":"/repo/file_%d.go","Content":%q}`, turn, bigContent)},
+			{ID: "asst-1", Kind: "assistant", Title: "Codex", Status: "completed", Text: fmt.Sprintf("Turn %d answer", turn)},
+		}))
+		must(t, db.Finish(ctx, active, domain.Completed, "codex", "", nil, Followup{}))
+	}
+
+	// 1. MaxTurns=2 + Compact=true returns only the last 2 turns with HasOlder=true and trimmed tool payload
+	snap, err := db.SnapshotWithOptions(ctx, thread.ID, nil, TimelineOptions{MaxTurns: 2, Compact: true, SkipExtras: true})
+	must(t, err)
+	if !snap.HasOlder {
+		t.Fatalf("expected HasOlder=true when capping 6 turns to MaxTurns=2")
+	}
+	var inputs []string
+	var compactedToolText string
+	var toolEntryID string
+	for _, e := range snap.Timeline {
+		if e.Kind == "input" {
+			inputs = append(inputs, e.Text)
+		}
+		if e.Kind == "tool" {
+			compactedToolText = e.Text
+			toolEntryID = e.ID
+		}
+	}
+	if len(inputs) != 2 || inputs[0] != "Turn 5 question" || inputs[1] != "Turn 6 question" {
+		t.Fatalf("expected only Turn 5 & Turn 6 inputs, got %v", inputs)
+	}
+	if len(compactedToolText) >= len(bigContent)/2 || !strings.Contains(compactedToolText, "/repo/file_6.go") {
+		t.Fatalf("expected compact tool JSON to preserve Path while shrinking huge Content (len=%d)", len(compactedToolText))
+	}
+
+	// 2. TimelineEntry fetches the full untruncated entry on demand
+	fullEntry, err := db.TimelineEntry(thread.ID, toolEntryID)
+	must(t, err)
+	if len(fullEntry.Text) < len(bigContent) {
+		t.Fatalf("expected full TimelineEntry text, got len=%d", len(fullEntry.Text))
+	}
+
+	// 3. HistoryWithOptions(before, MaxTurns=2) loads Turn 3 & Turn 4 with HasOlder=true
+	older, hasOlder, err := db.HistoryWithOptions(thread.ID, snap.Timeline[0].Seq, TimelineOptions{MaxTurns: 2, Compact: true})
+	must(t, err)
+	if !hasOlder {
+		t.Fatalf("expected HasOlder=true for turns 1-2 remaining")
+	}
+	var olderInputs []string
+	for _, e := range older {
+		if e.Kind == "input" {
+			olderInputs = append(olderInputs, e.Text)
+		}
+	}
+	if len(olderInputs) != 2 || olderInputs[0] != "Turn 3 question" || olderInputs[1] != "Turn 4 question" {
+		t.Fatalf("expected Turn 3 & Turn 4 inputs, got %v", olderInputs)
+	}
+
+	// 4. AfterSeq delta sync returns 0 entries when caught up, and only the new turn after a new run
+	lastSeq := snap.Timeline[len(snap.Timeline)-1].Seq
+	deltaEmpty, err := db.SnapshotWithOptions(ctx, thread.ID, nil, TimelineOptions{AfterSeq: lastSeq, Compact: true, SkipExtras: true})
+	must(t, err)
+	if len(deltaEmpty.Timeline) != 0 {
+		t.Fatalf("expected 0 delta entries when already at tail, got %d", len(deltaEmpty.Timeline))
+	}
+
+	_, err = db.Command(ctx, "run-opt-7", "run-opt-7", func(c *Command) (any, error) {
+		return c.Enqueue(thread.ID, "Turn 7 question", "agent", true)
+	})
+	must(t, err)
+	active7, _, err := db.Claim(ctx)
+	must(t, err)
+	must(t, db.Updates(ctx, active7, "codex", []Update{
+		{ID: "asst-7", Kind: "assistant", Title: "Codex", Status: "completed", Text: "Turn 7 answer"},
+	}))
+	must(t, db.Finish(ctx, active7, domain.Completed, "codex", "", nil, Followup{}))
+
+	delta7, err := db.SnapshotWithOptions(ctx, thread.ID, nil, TimelineOptions{AfterSeq: lastSeq, Compact: true, SkipExtras: true})
+	must(t, err)
+	if len(delta7.Timeline) < 2 || delta7.Timeline[0].Text != "Turn 7 question" {
+		t.Fatalf("expected only Turn 7 in delta sync, got %+v", delta7.Timeline)
+	}
+}

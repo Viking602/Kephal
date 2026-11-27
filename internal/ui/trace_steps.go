@@ -234,18 +234,22 @@ func (s *desktop) renderCodexStepSummary(
 			}
 			ui.Text(c, lbl).FontSize(12.5).FontWeight(430).TextColor(p.TextMuted).SingleLine().Shrink(0)
 			if repeatCount > 1 && len(pt.EditFiles) <= 1 {
-				ui.Text(c, fmt.Sprintf("×%d", repeatCount)).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(11).FontWeight(440).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				cntLbl := fmt.Sprintf("· %d edits", repeatCount)
+				if zh {
+					cntLbl = fmt.Sprintf("· %d 次修改", repeatCount)
+				}
+				ui.Text(c, cntLbl).FontSize(11.5).FontFeatures("tnum").
+					FontWeight(420).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 			}
 			if len(pt.EditFiles) > 1 && (pt.Added > 0 || pt.Removed > 0) {
 				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if pt.Added > 0 {
 						ui.Text(c, fmt.Sprintf("+%d", pt.Added)).Font(p.CodeFont).FontFeatures("tnum").
-							FontSize(12).FontWeight(450).TextColor(p.DiffAdd).SingleLine()
+							FontSize(12).FontWeight(460).TextColor(p.DiffAdd).SingleLine()
 					}
 					if pt.Removed > 0 {
 						ui.Text(c, fmt.Sprintf("-%d", pt.Removed)).Font(p.CodeFont).FontFeatures("tnum").
-							FontSize(12).FontWeight(450).TextColor(p.DiffDel).SingleLine()
+							FontSize(12).FontWeight(460).TextColor(p.DiffDel).SingleLine()
 					}
 				})
 			}
@@ -270,12 +274,26 @@ func (s *desktop) renderCodexStepSummary(
 			}
 		}
 		if pt.IsRunning {
-			renderText(prefix+name, p.TextMuted, 440)
+			ui.Row(c).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
+				liveText(c, key+"/verb", prefix, true, reduceMotion).
+					FontSize(12.5).FontWeight(420).TextColor(p.TextMuted).SingleLine().Shrink(0)
+				ui.RichText(c,
+					ui.Span{Text: name, Color: p.TextMuted, Size: 12.5, Weight: 420, Underline: true, DecorationColor: underlineCol, UnderlineOffset: 2},
+				).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+			})
 		} else {
 			ui.RichText(c,
 				ui.Span{Text: prefix, Color: p.TextMuted, Size: 12.5, Weight: 420},
 				ui.Span{Text: name, Color: p.TextMuted, Size: 12.5, Weight: 420, Underline: true, DecorationColor: underlineCol, UnderlineOffset: 2},
 			).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+		}
+		if repeatCount > 1 {
+			cntLbl := fmt.Sprintf("· %d edits", repeatCount)
+			if zh {
+				cntLbl = fmt.Sprintf("· %d 次", repeatCount)
+			}
+			ui.Text(c, cntLbl).FontSize(11.5).FontFeatures("tnum").
+				FontWeight(420).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 		if pt.Added > 0 || pt.Removed > 0 {
 			if pt.IsRunning {
@@ -284,18 +302,14 @@ func (s *desktop) renderCodexStepSummary(
 				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if pt.Added > 0 {
 						ui.Text(c, fmt.Sprintf("+%d", pt.Added)).Font(p.CodeFont).FontFeatures("tnum").
-							FontSize(12).FontWeight(450).TextColor(p.DiffAdd).SingleLine()
+							FontSize(12).FontWeight(460).TextColor(p.DiffAdd).SingleLine()
 					}
 					if pt.Removed > 0 {
 						ui.Text(c, fmt.Sprintf("-%d", pt.Removed)).Font(p.CodeFont).FontFeatures("tnum").
-							FontSize(12).FontWeight(450).TextColor(p.DiffDel).SingleLine()
+							FontSize(12).FontWeight(460).TextColor(p.DiffDel).SingleLine()
 					}
 				})
 			}
-		}
-		if repeatCount > 1 {
-			ui.Text(c, fmt.Sprintf("×%d", repeatCount)).Font(p.CodeFont).FontFeatures("tnum").
-				FontSize(11).FontWeight(440).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 		return
 
@@ -980,17 +994,38 @@ func (s *desktop) v1StepRow(c *ui.Context, p palette, v *sessionView, row *timel
 	pt := s.classifyToolEntry(e)
 	repeatCount := len(row.tools)
 
-	// Sum durations across merged consecutive runs if StartedAt/EndedAt exist,
-	// and aggregate +added/-removed line counts across merged consecutive edits (e.g. `编辑 foo.go ×2`).
+	// Compute merged wall-clock elapsed duration (so parallel edits don't multiply duration),
+	// preserve running state if ANY merged edit is still in flight, and aggregate +added/-removed
+	// line counts across merged consecutive edits (e.g. `已编辑 foo.go · 2 次 +6 -4`).
 	now := c.Now()
 	totalDur := time.Duration(0)
 	if repeatCount > 1 && pt.Category == toolCatEdit {
 		totalAdded, totalRemoved := 0, 0
+		var minStart, maxEnd time.Time
+		anyRunning := false
 		var mergedFiles []fileEditStat
 		fileIdx := make(map[string]int, 2)
 		for _, item := range row.tools {
 			itemPT := s.classifyToolEntry(item)
-			totalDur += entryDuration(item, now, item.ID == e.ID && pt.IsRunning)
+			if itemPT.IsRunning {
+				anyRunning = true
+			}
+			if !item.StartedAt.IsZero() {
+				if minStart.IsZero() || item.StartedAt.Before(minStart) {
+					minStart = item.StartedAt
+				}
+				end := item.EndedAt
+				if itemPT.IsRunning || end.IsZero() {
+					if itemPT.IsRunning {
+						end = now
+					} else {
+						end = item.StartedAt
+					}
+				}
+				if maxEnd.IsZero() || end.After(maxEnd) {
+					maxEnd = end
+				}
+			}
 			totalAdded += itemPT.Added
 			totalRemoved += itemPT.Removed
 			if itemPT.IsDiff {
@@ -1006,6 +1041,12 @@ func (s *desktop) v1StepRow(c *ui.Context, p palette, v *sessionView, row *timel
 					mergedFiles = append(mergedFiles, f)
 				}
 			}
+		}
+		if anyRunning {
+			pt.IsRunning = true
+		}
+		if !minStart.IsZero() && maxEnd.After(minStart) {
+			totalDur = maxEnd.Sub(minStart)
 		}
 		pt.Added = totalAdded
 		pt.Removed = totalRemoved

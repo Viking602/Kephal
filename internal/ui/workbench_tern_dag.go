@@ -138,16 +138,43 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 		return
 	}
 	s.workbench.ternLoading = true
+	gen := s.workbench.ternStatusGen
 	var out app.TernStatus
 	s.callQuiet("tern.status", struct{}{}, &out, func(err error) {
 		s.workbench.ternLoading = false
+		if s.workbench.ternStatusGen != gen {
+			// Local CLI tab mutations (close/spawn) happened while this snapshot
+			// was in flight; discard the stale payload and fetch a fresh snapshot.
+			s.refreshTernStatusForce(true)
+			return
+		}
 		s.workbench.ternLoaded = true
 		s.workbench.ternFetchedAt = time.Now()
 		if err != nil {
 			s.workbench.ternStatus.Diagnostic = err.Error()
 			return
 		}
+		if len(s.workbench.closingBlocks) > 0 && len(out.Tabs) > 0 {
+			filtered := make([]app.TernTab, 0, len(out.Tabs))
+			for _, tb := range out.Tabs {
+				if _, closing := s.workbench.closingBlocks[tb.BlockID]; !closing {
+					filtered = append(filtered, tb)
+				}
+			}
+			out.Tabs = filtered
+		}
 		s.workbench.ternStatus = out
+		if len(s.workbench.cliPTYs) > 0 {
+			liveSet := make(map[string]struct{}, len(out.Tabs))
+			for _, tb := range out.Tabs {
+				liveSet[tb.BlockID] = struct{}{}
+			}
+			for id := range s.workbench.cliPTYs {
+				if _, ok := liveSet[id]; !ok {
+					s.releaseCLIBuiltinPTY(id)
+				}
+			}
+		}
 		if out.Capabilities != nil {
 			s.cliTerm.caps = *out.Capabilities
 			if !s.settings && !s.cliTerm.saving {
@@ -159,7 +186,7 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 			s.cliTerm.loaded = true
 			s.invalidateCLIPreviewCache()
 		}
-		if out.LastSpawnedBlockID != "" && out.LastSpawnedBlockID != s.workbench.lastSeenSpawnBlk {
+		if out.LastSpawnedBlockID != "" && out.LastSpawnedBlockID != s.workbench.lastSeenSpawnBlk && !s.isBlockClosing(out.LastSpawnedBlockID) {
 			s.workbench.lastSeenSpawnBlk = out.LastSpawnedBlockID
 			s.workbench.activeBlockID = out.LastSpawnedBlockID
 		}
@@ -278,6 +305,7 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		ShellOverride: cfg.Shell,
 	}, &created, func(err error) {
 		if err == nil && created.BlockID != "" {
+			s.workbench.ternStatusGen++
 			s.workbench.composingCLI = false
 			s.workbench.lastSeenSpawnBlk = created.BlockID
 			s.workbench.activeBlockID = created.BlockID
@@ -368,31 +396,58 @@ func (s *desktop) ternTabContextMenu(c *ui.Context, p palette, target ui.Element
 	}
 }
 
+func (s *desktop) isBlockClosing(blockID string) bool {
+	if blockID == "" || len(s.workbench.closingBlocks) == 0 {
+		return false
+	}
+	_, ok := s.workbench.closingBlocks[blockID]
+	return ok
+}
+
 func (s *desktop) closeTernTab(blockID string) {
-	s.releaseCLIBuiltinPTY(blockID)
-	if s.writes == nil {
-		var kept []app.TernTab
-		for _, tb := range s.workbench.ternStatus.Tabs {
-			if tb.BlockID != blockID {
-				kept = append(kept, tb)
-			}
-		}
-		s.workbench.ternStatus.Tabs = kept
-		if s.workbench.activeBlockID == blockID {
-			s.workbench.activeBlockID = ""
-			if len(kept) > 0 {
-				s.workbench.activeBlockID = kept[0].BlockID
-			}
-		}
+	if blockID == "" || s.isBlockClosing(blockID) {
 		return
 	}
-	s.call("tern.close", app.TernBlockParams{BlockID: blockID}, nil, func(err error) {
-		if err == nil {
-			if s.workbench.activeBlockID == blockID {
-				s.workbench.activeBlockID = ""
-			}
-			s.refreshTernStatus()
+	if s.workbench.closingBlocks == nil {
+		s.workbench.closingBlocks = make(map[string]struct{})
+	}
+	s.workbench.closingBlocks[blockID] = struct{}{}
+	s.workbench.ternStatusGen++
+	s.releaseCLIBuiltinPTY(blockID)
+
+	// Optimistically remove the tab from local UI state immediately so the next
+	// frame does not render the closing tab and re-trigger tern.pty.attach against
+	// a backend block that is being deleted (which caused a spurious "record not found" toast).
+	kept := make([]app.TernTab, 0, len(s.workbench.ternStatus.Tabs))
+	closedIdx := -1
+	for i, tb := range s.workbench.ternStatus.Tabs {
+		if tb.BlockID == blockID {
+			closedIdx = i
+			continue
 		}
+		kept = append(kept, tb)
+	}
+	s.workbench.ternStatus.Tabs = kept
+	if s.workbench.activeBlockID == blockID {
+		s.workbench.activeBlockID = ""
+		if len(kept) > 0 {
+			nextIdx := closedIdx
+			if nextIdx < 0 || nextIdx >= len(kept) {
+				nextIdx = len(kept) - 1
+			}
+			s.workbench.activeBlockID = kept[nextIdx].BlockID
+		}
+	}
+	if s.writes == nil {
+		delete(s.workbench.closingBlocks, blockID)
+		return
+	}
+	s.callQuiet("tern.close", app.TernBlockParams{BlockID: blockID}, nil, func(err error) {
+		delete(s.workbench.closingBlocks, blockID)
+		if err != nil && !isIPCNotFound(err) {
+			s.pushErrorToast(err.Error())
+		}
+		s.refreshTernStatus()
 	})
 }
 
@@ -582,7 +637,7 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 	zh := s.isZH()
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	pv := s.cliPTYView(tb.BlockID)
-	if pv.term == nil && !pv.busy && s.connected && s.ctx != nil && strings.HasPrefix(tb.BlockID, "vpty-") {
+	if pv.term == nil && !pv.busy && !s.isBlockClosing(tb.BlockID) && s.connected && s.ctx != nil && strings.HasPrefix(tb.BlockID, "vpty-") {
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
 	}
 	if pv.term != nil {

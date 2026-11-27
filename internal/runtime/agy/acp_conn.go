@@ -83,12 +83,21 @@ func isSessionNotFound(err error) bool {
 // acpSessionState mirrors the session's live configuration (from session/new, resume,
 // set_config_option responses and config_option_update / current_mode_update notices).
 type acpSessionState struct {
+	hasConfigOptions     bool
 	model, thought, mode string
 	modelOptions         map[string]bool
 	thoughtOptions       map[string]bool // nil when the model has no thinking-level option
 	modeOptions          map[string]bool
 	contextUsed          int64
 	contextSize          int64
+}
+
+// modelCatalogUnavailable reports whether the ACP server returned configOptions (e.g. only
+// "mode") without any available models. AGY enters this degraded state when its startup
+// loadCodeAssist / model-catalog fetch fails over the network; sending session/prompt on
+// such a process stalls and then fails with "failed to construct executor: unknown model key".
+func (s acpSessionState) modelCatalogUnavailable() bool {
+	return s.hasConfigOptions && strings.TrimSpace(s.model) == "" && len(s.modelOptions) == 0
 }
 
 // acpConn is one `agy acp` process speaking JSON-RPC over stdio. A single reader goroutine
@@ -318,6 +327,7 @@ func (c *acpConn) applyConfigOptions(raw json.RawMessage) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.state.hasConfigOptions = true
 	sawThought := false
 	for _, item := range rawOpts {
 		var o acpConfigOption
@@ -335,14 +345,18 @@ func (c *acpConn) applyConfigOptions(raw json.RawMessage) {
 				}
 			}
 		}
+		if len(values) == 0 {
+			values = nil
+		}
+		cur := strings.TrimSpace(o.CurrentValue)
 		switch firstNonEmpty(o.Category, o.ID) {
 		case "model":
-			c.state.model, c.state.modelOptions = o.CurrentValue, values
+			c.state.model, c.state.modelOptions = cur, values
 		case "thought_level":
 			sawThought = true
-			c.state.thought, c.state.thoughtOptions = o.CurrentValue, values
+			c.state.thought, c.state.thoughtOptions = cur, values
 		case "mode":
-			c.state.mode, c.state.modeOptions = o.CurrentValue, values
+			c.state.mode, c.state.modeOptions = cur, values
 		}
 	}
 	if !sawThought {

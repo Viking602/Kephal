@@ -130,20 +130,59 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 	sbDrawerProg := panelRevealProgress(body, "atelier-sb-drawer-open", sbDrawerOpen, reduceMotion, resetPanels)
 
 	stageW := max(winW-curSideW-atelierBodyChromeWidth, 0)
-	wsCanDock, wsMinMainPct, wsMaxMainPct := atelierWorkspaceSplitBounds(stageW)
+	dockSideW := curSideW
+	if !s.sidebarDragActive && !sidebarCollapsed && canDockExpanded {
+		// While an expanded sidebar yields for an opening workspace or re-expands for a
+		// closing workspace on a medium window (e.g. 1160px), keep evaluating dock
+		// eligibility against the yielded sidebar width only while the live stage fits
+		// Conversation plus the currently revealed workspace fraction. When collapsing
+		// the sidebar to the 48px rail (sidebarCollapsed), stay on live curSideW so an
+		// already-open overlay workspace keeps its scrim and never overflows before the
+		// rail animation frees enough room to dock.
+		targetSideW := expandedTargetW
+		if !wsOpen && wsProg > 0.005 {
+			dockNeed := minConversationPaneWidth + minWorkspacePaneWidth + atelierStageGapWidth
+			if availWithWS := winW - atelierBodyChromeWidth - dockNeed; availWithWS >= sidebarMinWidth {
+				targetSideW = min(targetSideW, availWithWS)
+			}
+		}
+		if candSideW := min(curSideW, targetSideW); candSideW < curSideW {
+			needNow := minConversationPaneWidth + (minWorkspacePaneWidth+atelierStageGapWidth)*wsProg
+			if stageW >= needNow-1 {
+				dockSideW = candSideW
+			}
+		}
+	}
+	dockStageW := max(winW-dockSideW-atelierBodyChromeWidth, 0)
+	wsCanDock, wsMinMainPct, wsMaxMainPct := atelierWorkspaceSplitBounds(dockStageW)
+	liveCanDock, liveMin, liveMax := atelierWorkspaceSplitBounds(stageW)
+	if liveCanDock {
+		wsMinMainPct, wsMaxMainPct = liveMin, liveMax
+	}
 	wsDocked := wsOpen && wsCanDock
 	subDockRight, subDockW := atelierSubagentDockWidth(stageW, wsDocked)
 	wsStageW := stageW
 	if subProg > 0.005 && subDockRight && found && !s.composingNew {
 		wsStageW = max(stageW-subDockW*subProg-atelierStageGapWidth, 0)
-		wsCanDock, wsMinMainPct, wsMaxMainPct = atelierWorkspaceSplitBounds(wsStageW)
+		wsDockStageW := max(dockStageW-subDockW*subProg-atelierStageGapWidth, 0)
+		wsCanDock, wsMinMainPct, wsMaxMainPct = atelierWorkspaceSplitBounds(wsDockStageW)
+		liveCanDock, liveMin, liveMax = atelierWorkspaceSplitBounds(wsStageW)
+		if liveCanDock {
+			wsMinMainPct, wsMaxMainPct = liveMin, liveMax
+		}
+		if wsCanDock && !liveCanDock {
+			needNow := minConversationPaneWidth + (minWorkspacePaneWidth+atelierStageGapWidth)*wsProg
+			if wsStageW < needNow-1 {
+				wsCanDock = false
+			}
+		}
 		wsDocked = wsOpen && wsCanDock
 	}
 	subBottomProg := float32(0)
 	if subProg > 0.005 && !subDockRight && found && !s.composingNew {
 		subBottomProg = subProg
 	}
-	if !wsDocked || wsProg < 0.995 {
+	if !wsDocked || !liveCanDock || wsProg < 0.995 {
 		s.wsDragActive = false
 		s.wsDragMoved = false
 	}
@@ -166,7 +205,15 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 				s.atelierMainIsland(c, p, chrome, t, found, winH, subBottomProg, reduceMotion, resetPanels)
 			}
 
-			if wsDocked && wsProg >= 0.995 {
+			// Keep a single structurally persistent split tree across closed, animating, and
+			// docked workspace states so toggling the right panel NEVER unmounts/remounts
+			// atelier-main-island (preventing chat flash, scroll reset, and session-switch replay)
+			// and never remounts atelier-ws-island when the slide animation settles.
+			ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0).Children(func() {
+				wsExpandedFull := wsOpen && s.wsExpanded && wsFound
+				wsDockedVisible := !wsExpandedFull && wsCanDock && wsProg > 0.005 && wsFound
+				wsSettledDocked := wsDocked && liveCanDock && !s.wsExpanded && wsProg >= 0.995
+
 				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
 				minMainW := minConversationPaneWidth
 				maxMainW := max(minMainW, usableW-minWorkspacePaneWidth)
@@ -177,32 +224,51 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 				}
 				wsW := max(minWorkspacePaneWidth, usableW-curMainW)
 
-				ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0).Children(func() {
-					ui.Box(c.Key("atelier-ws-main-slot")).Grow(1).FillHeight().MinWidth(minMainW).MinHeight(0).Children(renderMain)
-					s.atelierWorkspaceResizeGutter(c, p, curMainW, usableW, minMainW, maxMainW, wsMinMainPct, wsMaxMainPct)
-					ui.Box(c.Key("atelier-ws-right-slot")).Width(wsW).FillHeight().MinHeight(0).Shrink(0).Children(func() {
-						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
-							s.workspace(c, p, wsT)
+				if !wsExpandedFull {
+					mainSlot := ui.Box(c.Key("atelier-ws-main-slot")).Grow(1).FillHeight().MinHeight(0)
+					if wsSettledDocked {
+						mainSlot.MinWidth(minMainW)
+					} else {
+						mainSlot.MinWidth(0)
+					}
+					mainSlot.Children(renderMain)
+				}
+
+				if wsExpandedFull {
+					ui.Box(c.Key("atelier-ws-right-slot")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
+						ui.Box(c.Key("atelier-ws-right-inner")).Fill().MinWidth(0).MinHeight(0).Children(func() {
+							s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
+								s.workspace(c, p, wsT)
+							})
 						})
 					})
-				})
-			} else if wsCanDock && wsProg > 0.005 && wsFound {
-				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
-				effMain := clampF32(s.prefs.Main, wsMinMainPct, wsMaxMainPct)
-				maxWsW := max(minWorkspacePaneWidth, usableW-minConversationPaneWidth)
-				wsTargetW := clampF32(usableW*(1-effMain/100), minWorkspacePaneWidth, maxWsW)
-				ui.Box(c.Key("atelier-main-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
-				ui.Box(c.Key("atelier-ws-anim")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-					ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
-						Translate((1-wsProg)*22, 0).Children(func() {
-						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-anim", func() {
-							s.workspace(c, p, wsT)
+				} else if wsDockedVisible {
+					if wsSettledDocked {
+						s.atelierWorkspaceResizeGutter(c, p, curMainW, usableW, minMainW, maxMainW, wsMinMainPct, wsMaxMainPct)
+					} else {
+						ui.Box(c.Key("atelier-workspace-splitter")).Width(atelierStageGapWidth * wsProg).FillHeight().MinHeight(0).Shrink(0)
+					}
+					rightSlot := ui.Box(c.Key("atelier-ws-right-slot")).FillHeight().MinHeight(0).Shrink(0)
+					if wsSettledDocked {
+						rightSlot.Width(wsW)
+					} else {
+						rightSlot.Width(wsW * wsProg).Clip()
+					}
+					rightSlot.Children(func() {
+						inner := ui.Box(c.Key("atelier-ws-right-inner")).FillHeight().MinHeight(0)
+						if wsSettledDocked {
+							inner.FillWidth()
+						} else {
+							inner.Width(wsW).Translate((1-wsProg)*22, 0)
+						}
+						inner.Children(func() {
+							s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
+								s.workspace(c, p, wsT)
+							})
 						})
 					})
-				})
-			} else {
-				ui.Box(c.Key("atelier-main-only")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
-			}
+				}
+			})
 
 			if subProg > 0.005 && subDockRight && found && !s.composingNew {
 				ui.Box(c.Key("atelier-sub-slot")).Width(subDockW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
@@ -218,7 +284,7 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 
 			// Floating Workspace overlay sheet when the stage is too narrow to dock
 			// Conversation/CLI (>=620px) + Workspace (>=280px) side by side.
-			if !wsCanDock && wsProg > 0.005 && wsFound {
+			if !wsCanDock && !s.wsExpanded && wsProg > 0.005 && wsFound {
 				scrimCol := ui.RGBA(12, 16, 28, 0.16*wsProg)
 				if p.Dark {
 					scrimCol = ui.RGBA(0, 0, 0, 0.36*wsProg)
@@ -513,11 +579,71 @@ func (s *desktop) atelierWorkspaceResizeGutter(c *ui.Context, p palette, curMain
 	})
 }
 
+// drawRightIslandAmbientAura paints a calm, theme-harmonized luminous backdrop wash
+// beneath the right floating island's GPU Frosted Glass so frosted bokeh depth and
+// specular glass rims remain unmistakably visible on both light and dark themes.
+func drawRightIslandAmbientAura(pt *ui.Painter, r ui.Rect, p palette) {
+	if r.W <= 0 || r.H <= 0 || glassIsSolid(p.GlassLevel) {
+		return
+	}
+	scale := clampF32(p.GlassLevel/defaultGlassLevel, 0.35, 1.35)
+	c1, c2, c3 := p.SendGrad[0], p.SendGrad[1], p.Accent
+	a1, a2, a3 := float32(0.11)*scale, float32(0.09)*scale, float32(0.07)*scale
+	if p.Spring {
+		if p.Dark {
+			c1, c2, c3 = ui.Hex("#248F83"), ui.Hex("#CBB27D"), ui.Hex("#5B7FE6")
+			a1, a2, a3 = 0.14*scale, 0.10*scale, 0.09*scale
+		} else {
+			c1, c2, c3 = ui.Hex("#47C1B2"), ui.Hex("#E7C784"), ui.Hex("#8BB4F6")
+			a1, a2, a3 = 0.15*scale, 0.14*scale, 0.11*scale
+		}
+	} else if p.Nebula {
+		if p.Dark {
+			c1, c2, c3 = ui.Hex("#7C3AED"), ui.Hex("#2563EB"), ui.Hex("#06B6D4")
+			a1, a2, a3 = 0.18*scale, 0.14*scale, 0.11*scale
+		} else {
+			c1, c2, c3 = ui.Hex("#A78BFA"), ui.Hex("#60A5FA"), ui.Hex("#F472B6")
+			a1, a2, a3 = 0.16*scale, 0.13*scale, 0.10*scale
+		}
+	}
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.16, Y: 0.14},
+		Radius: max(r.W*0.72, 260),
+		Stops: []ui.GradientStop{
+			{Color: c1.Alpha(a1), At: 0},
+			{Color: c1.Alpha(0), At: 0.78},
+		},
+	}, 14)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.86, Y: 0.42},
+		Radius: max(r.W*0.68, 240),
+		Stops: []ui.GradientStop{
+			{Color: c2.Alpha(a2), At: 0},
+			{Color: c2.Alpha(0), At: 0.78},
+		},
+	}, 14)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.34, Y: 0.88},
+		Radius: max(r.W*0.75, 280),
+		Stops: []ui.GradientStop{
+			{Color: c3.Alpha(a3), At: 0},
+			{Color: c3.Alpha(0), At: 0.78},
+		},
+	}, 14)
+}
+
 func (s *desktop) atelierFloatingRightIsland(c *ui.Context, p palette, chrome atelierChrome, key string, content func()) {
-	ui.Column(c.Key(key)).Fill().MinWidth(0).MinHeight(0).Radius(14).Clip().
-		Material(translucentGlassMaterial(p, chrome.RightIslandBg, 0.86, 0.84)).
-		Border(1, chrome.RightIslandBd).
-		Shadow(0, 6, 20, 0, chrome.RightIslandSh).Children(content)
+	bypass := s.themeWave.active || s.workbench.stageAnim.active
+	ui.Box(c.Key(key)).Fill().MinWidth(0).MinHeight(0).Radius(14).Clip().
+		Border(1, liquidGlassBorder(p)).
+		Shadow(0, 8, 28, 0, chrome.RightIslandSh).
+		Draw(func(pt *ui.Painter, r ui.Rect) {
+			drawRightIslandAmbientAura(pt, r, p)
+		}).Children(func() {
+		ui.Column(c.Key(key + "-glass")).Fill().MinWidth(0).MinHeight(0).
+			Material(shellGlassMaterial(p, chrome.RightIslandBg, 0.50, 0.46, 22, bypass)).
+			Children(content)
+	})
 }
 
 // atelierTopCommandBar renders Zone 1: the full-width unified frameless top command bar.
@@ -723,10 +849,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 						}
 						if showRightToggle {
 							dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func() {
-								s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-								if s.prefs.ShowWorkspace {
-									s.refreshPanel()
-								}
+								s.toggleWorkspacePanel()
 							})
 						}
 					})
@@ -864,10 +987,7 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 		})
 		_, wsFound := s.workspaceTarget(t, found)
 		railBtn("rail-workspace", s.tr("Workspace"), "mod+\\", kubai.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
-			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-			if s.prefs.ShowWorkspace {
-				s.refreshPanel()
-			}
+			s.toggleWorkspacePanel()
 		})
 		railBtn("rail-subagents", s.tr("Subagents"), "", kubai.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
 			s.subagentPanelOpen = !s.subagentPanelOpen
@@ -1158,10 +1278,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			})
 			_, wsFound := s.workspaceTarget(t, found)
 			utilBtn("rail-workspace", s.tr("Workspace"), "mod+\\", kubai.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
-				s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-				if s.prefs.ShowWorkspace {
-					s.refreshPanel()
-				}
+				s.toggleWorkspacePanel()
 			})
 			utilBtn("rail-subagents", s.tr("Subagents"), "", kubai.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
 				s.subagentPanelOpen = !s.subagentPanelOpen

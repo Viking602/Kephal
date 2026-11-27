@@ -156,6 +156,9 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if a.cliTerms != nil && a.cliTerms.focus(p.BlockID) {
 			return true, nil
 		}
+		if isBuiltinCLIBlock(p.BlockID) || isExternalCLIBlock(p.BlockID) {
+			return true, nil
+		}
 		if a.tern == nil {
 			return true, nil
 		}
@@ -171,6 +174,9 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 				return true, serr
 			}
 		}
+		if isBuiltinCLIBlock(p.BlockID) || isExternalCLIBlock(p.BlockID) {
+			return false, domain.ErrNotFound
+		}
 		if a.tern == nil {
 			return nil, domain.ErrInvalid
 		}
@@ -182,6 +188,11 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		if a.cliTerms != nil && a.cliTerms.closeTab(p.BlockID) {
+			return true, nil
+		}
+		if isBuiltinCLIBlock(p.BlockID) || isExternalCLIBlock(p.BlockID) {
+			// Closing an already-closed built-in or external CLI tab is idempotent;
+			// never fall through to the external Tern daemon with a non-Tern block ID.
 			return true, nil
 		}
 		if a.tern == nil {

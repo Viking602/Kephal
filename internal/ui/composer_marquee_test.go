@@ -1,9 +1,7 @@
 package ui
 
 import (
-	"fmt"
 	"math"
-	"os"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -92,55 +90,5 @@ func TestComposerActivationMarqueeRunsOnceThenSettlesSteady(t *testing.T) {
 	_, mBlur, sBlur := composerActivationMarqueeState(false, 0.5, 0.4)
 	if mBlur != 0 || sBlur != 0.5 {
 		t.Fatalf("expected blur fade marquee=0 steady=0.5, got marquee=%v steady=%v", mBlur, sBlur)
-	}
-}
-
-func TestComposerMarqueeVisualSnapshots(t *testing.T) {
-	snapDir := os.Getenv("AKIVLI_MARQUEE_SNAP_DIR")
-
-	cases := []struct {
-		name   string
-		theme  string
-		dark   bool
-		sweepT float32
-	}{
-		{"spring-light-sweep", "spring-missive", false, 0.35},
-		{"spring-light-steady", "spring-missive", false, 1.0},
-		{"spring-dark-sweep", "spring-missive", true, 0.35},
-		{"nebula-dark-sweep", "nebula", true, 0.35},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p := resolvePalette(tc.theme, tc.dark, ui.Preferences{})
-			bg := ui.Hex("#F9F7F1")
-			cardBg := ui.Hex("#FFFFFF")
-			if tc.dark {
-				bg = ui.Hex("#111524")
-				cardBg = ui.RGBA(28, 35, 58, 0.96)
-			}
-			view := func(c *ui.Context) {
-				ui.Column(c).Fill().Center().Padding(28).Background(bg).Children(func() {
-					card := ui.Column(c.Key("marquee-demo")).Width(720).Height(108).Padding(16, 18).
-						Radius(16).Background(cardBg).Shadow(0, 8, 24, 0, p.AccentFill.Alpha(0.10))
-					card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-						paintComposerFocusGlow(pt, r, 16, p, true, 1.0, tc.sweepT)
-					})
-					card.Children(func() {
-						ui.Text(c, fmt.Sprintf("想问什么都可以…  (sweep %.2f)", tc.sweepT)).
-							FontSize(14).TextColor(p.TextSubtle)
-					})
-				})
-			}
-			tt := ui.NewTester(view, 800, 180)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			tt.Frame()
-			if !tt.HasText("想问什么都可以…") {
-				t.Fatalf("missing composer placeholder text")
-			}
-			if snapDir != "" {
-				saveSnapshot(t, snapDir, "marquee-"+tc.name, tt)
-			}
-		})
 	}
 }

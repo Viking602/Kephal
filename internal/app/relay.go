@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -390,7 +391,7 @@ func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.Conn
 		if herr != nil {
 			return jsonHTTPResp(http.StatusBadRequest, map[string]any{"error": herr.Error()}), nil
 		}
-		return jsonHTTPResp(http.StatusOK, map[string]any{"result": res}), nil
+		return jsonHTTPRespForReq(req, http.StatusOK, map[string]any{"result": res}), nil
 
 	case req.Method == http.MethodGet && u.Path == "/events":
 		after, _ := strconv.ParseInt(u.Query().Get("after"), 10, 64)
@@ -436,6 +437,30 @@ func jsonHTTPResp(status int, v any) *relay.HostHTTPResponse {
 	return &relay.HostHTTPResponse{
 		Status:  status,
 		Headers: http.Header{"Content-Type": {"application/json; charset=utf-8"}},
+		Body:    io.NopCloser(bytes.NewReader(b)),
+	}
+}
+
+func jsonHTTPRespForReq(req *relay.HostHTTPRequest, status int, v any) *relay.HostHTTPResponse {
+	b, _ := json.Marshal(v)
+	hdr := http.Header{"Content-Type": {"application/json; charset=utf-8"}}
+	if req != nil && len(b) >= 1024 && strings.Contains(strings.ToLower(req.Headers.Get("Accept-Encoding")), "gzip") {
+		var gzBuf bytes.Buffer
+		if gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed); err == nil {
+			if _, werr := gw.Write(b); werr == nil && gw.Close() == nil && gzBuf.Len() < len(b) {
+				hdr.Set("Content-Encoding", "gzip")
+				hdr.Set("Vary", "Accept-Encoding")
+				return &relay.HostHTTPResponse{
+					Status:  status,
+					Headers: hdr,
+					Body:    io.NopCloser(bytes.NewReader(gzBuf.Bytes())),
+				}
+			}
+		}
+	}
+	return &relay.HostHTTPResponse{
+		Status:  status,
+		Headers: hdr,
 		Body:    io.NopCloser(bytes.NewReader(b)),
 	}
 }

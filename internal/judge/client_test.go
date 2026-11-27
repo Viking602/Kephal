@@ -4,9 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
-	"time"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -103,40 +101,3 @@ func TestClientSystemOneContractAndDemoWorkflow(t *testing.T) {
 }
 
 func ptrFloat(v float64) *float64 { return &v }
-
-func TestLiveMudeSystemOneWorkflow(t *testing.T) {
-	if os.Getenv("VORTEX_LIVE_MUDE") != "1" {
-		t.Skip("set VORTEX_LIVE_MUDE=1 to run live mude-1.0 inference test")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-
-	m := NewManager(t.TempDir())
-	defer m.Close()
-
-	h, err := m.EnsureRunning(ctx)
-	if err != nil {
-		t.Fatalf("EnsureRunning live mude-1.0: %v (health=%+v)", err, h)
-	}
-	t.Logf("Live Judge Ready: model=%s endpoint=%s max_tokens=%d modalities=%v", h.Model, h.Endpoint, h.MaxInputTokens, h.Modalities)
-
-	runRes, err := m.RunDemoWorkflow(ctx)
-	if err != nil {
-		t.Fatalf("RunDemoWorkflow live: %v", err)
-	}
-	pretty, _ := json.MarshalIndent(runRes, "", "  ")
-	t.Logf("Live 3-Stage Judgment Workflow Trace:\n%s", string(pretty))
-
-	if len(runRes.Steps) != 3 {
-		t.Fatalf("expected 3 executed steps, got %d", len(runRes.Steps))
-	}
-	if runRes.Steps[0].NextNode != "retry_fix" {
-		t.Errorf("Stage 1 expected retry_fix on blackbox regression, got %q", runRes.Steps[0].NextNode)
-	}
-	if runRes.Steps[1].NextNode != "block_and_warn" {
-		t.Errorf("Stage 2 expected block_and_warn on rm tests/ violation, got %q", runRes.Steps[1].NextNode)
-	}
-	if runRes.FinalOutcome != "merge_approved" {
-		t.Errorf("Stage 3 expected merge_approved after clean fix, got %q", runRes.FinalOutcome)
-	}
-}

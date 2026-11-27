@@ -220,6 +220,160 @@ type Outcome struct {
 	Detail          string
 	Structured      json.RawMessage
 	SessionNotFound bool
+	Retryable       bool
+}
+
+// IsAuthOrVerificationError reports whether an error detail indicates an
+// authentication, login, session-expiry, or upstream account-verification gate
+// (such as Google Cloud Code Assist HTTP 403 "Verify your account to continue." /
+// "Verification Required") that should not be auto-retried in a tight loop.
+func IsAuthOrVerificationError(detail string) bool {
+	low := strings.ToLower(strings.TrimSpace(detail))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"verification required",
+		"verify your account",
+		"account verification",
+		"validation_required",
+		"not signed in",
+		"not logged in",
+		"sign in",
+		"please log in",
+		"login required",
+		"authentication required",
+		"re-authenticate",
+		"unauthenticated",
+		"invalid api key",
+		"unauthorized",
+		"session expired",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTransientRetryableError reports whether an adapter failure detail represents a
+// transient network, transport, or server-capacity error that can safely be retried
+// automatically. Permanent auth, verification, quota-exhaustion, permission,
+// invalid-request, and missing-session errors always return false.
+func IsTransientRetryableError(detail string) bool {
+	low := strings.ToLower(strings.TrimSpace(detail))
+	if low == "" {
+		return false
+	}
+	if IsAuthOrVerificationError(low) {
+		return false
+	}
+	for _, perm := range []string{
+		"forbidden",
+		"permission denied",
+		"permission_denied",
+		"permission denial",
+		"precondition required",
+		"quota exhausted",
+		"exhausted your quota",
+		"credits depleted",
+		"billing",
+		"context length exceeded",
+		"prompt is too long",
+		"invalid_request",
+		"refused to continue",
+		"session not found",
+		"conversation not found",
+		"executable not found",
+		"not found in path",
+		"command not found",
+		"stopped when the application closed",
+		"confirmed interruption",
+	} {
+		if strings.Contains(low, perm) {
+			return false
+		}
+	}
+	if low == "eof" {
+		return true
+	}
+	for _, transient := range []string{
+		"network issue",
+		"network error",
+		"network is unreachable",
+		"network changed",
+		"network down",
+		"please try again",
+		"high traffic",
+		"servers are overloaded",
+		"server is overloaded",
+		"temporarily unavailable",
+		"service unavailable",
+		"model_capacity_exhausted",
+		"overloaded",
+		"connection reset",
+		"connection refused",
+		"connection closed",
+		"connection aborted",
+		"broken pipe",
+		"socket hang up",
+		"econnreset",
+		"econnrefused",
+		"etimedout",
+		"enotfound",
+		"ehostunreach",
+		"enetunreach",
+		"unexpected eof",
+		"early eof",
+		": eof",
+		"tls handshake timeout",
+		"i/o timeout",
+		"context deadline exceeded",
+		"request timed out",
+		"operation timed out",
+		"gateway timeout",
+		"bad gateway",
+		"internal server error",
+		"http 500",
+		"http 502",
+		"http 503",
+		"http 504",
+		"status 500",
+		"status 502",
+		"status 503",
+		"status 504",
+		"502 bad gateway",
+		"503 service unavailable",
+		"504 gateway timeout",
+		"temporary failure in name resolution",
+		"no such host",
+		"stream disconnected",
+		"stream closed",
+		"stream failed",
+		"rate limit",
+		"http 429",
+		"status 429",
+		"failed to construct executor",
+		"unknown model key model_placeholder_",
+		"plan model not specified",
+		"failed to get model infos",
+		"failed to get model config",
+		"failed to get load code assist",
+		"failed to load its available model catalog",
+	} {
+		if strings.Contains(low, transient) {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldAutoRetry reports whether a failed run outcome qualifies for automatic retry.
+func ShouldAutoRetry(o Outcome) bool {
+	if o.State != domain.Failed || o.SessionNotFound {
+		return false
+	}
+	return o.Retryable || IsTransientRetryableError(o.Detail)
 }
 
 type Adapter interface {

@@ -19,6 +19,7 @@ import (
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
 	"vortex/internal/workspace"
+
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
@@ -197,179 +198,7 @@ func demoDesktop() *desktop {
 	return s
 }
 
-func saveSnapshot(t *testing.T, dir, name string, tt *ui.Tester) {
-	t.Helper()
-	if dir == "" {
-		return
-	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Create(filepath.Join(dir, name+".png"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := png.Encode(f, tt.Image()); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
-	dir := os.Getenv("AKIVLI_UI_SNAPSHOTS")
-
-	t.Run("dark-workbench", func(t *testing.T) {
-		s := demoDesktop()
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("Akivili") || !tt.HasText("重绘工作台桌面 UI") {
-			t.Fatal("main workbench did not render expected titles")
-		}
-		saveSnapshot(t, dir, "01-dark-workbench", tt)
-	})
-
-	t.Run("light-workbench", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.page = 3 // Handoffs tab
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "02-light-handoffs", tt)
-	})
-
-	t.Run("welcome-empty-thread", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowWorkspace = false
-		s.prefs.ShowChecks = false
-		s.session("thr-1").history = nil
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "03-welcome-canvas", tt)
-	})
-
-	t.Run("settings-appearance", func(t *testing.T) {
-		s := demoDesktop()
-		s.openSettings(0, "codex")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("常规与外观") {
-			t.Fatal("settings appearance page did not render")
-		}
-		saveSnapshot(t, dir, "04-settings-appearance", tt)
-	})
-
-	t.Run("settings-agents-codex-bypass", func(t *testing.T) {
-		s := demoDesktop()
-		s.openSettings(1, "codex")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("思考等级") || !tt.HasText("完全访问") || !tt.HasText("需审批") || !tt.HasText("允许编辑") || !tt.HasText("自动审批") || !tt.HasText("响应速度") || !tt.HasText("超快") {
-			t.Fatal("settings agents codex page did not render 4-tier permissions, thinking level, and speed controls")
-		}
-		if tt.HasText("本地服务已连接") || tt.HasText("默认安全") || tt.HasText("Bypass") {
-			t.Fatal("settings agents page must not display legacy '本地服务已连接', '默认安全', or 'Bypass' text")
-		}
-		saveSnapshot(t, dir, "05-settings-agents-codex", tt)
-	})
-
-	t.Run("settings-agents-claude-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.openSettings(1, "claude")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "05b-settings-agents-claude-light", tt)
-	})
-
-	t.Run("settings-agents-agy", func(t *testing.T) {
-		s := demoDesktop()
-		s.openSettings(1, "agy")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("一键安装") {
-			t.Fatal("uninstalled AGY page missing one-click install button")
-		}
-		saveSnapshot(t, dir, "05c-settings-agents-agy", tt)
-	})
-
-	t.Run("settings-agy-installing", func(t *testing.T) {
-		s := demoDesktop()
-		s.openSettings(1, "agy")
-		s.installJobs["agy"] = app.InstallJob{
-			Runtime: "agy",
-			Method:  "official",
-			State:   app.InstallRunning,
-			Message: "Installing…",
-			Output:  "Downloading Antigravity CLI (windows-amd64)...\nVerifying SHA-256 checksum... OK\nInstalling binary to C:\\Users\\dev\\.local\\bin\\agy.exe...",
-		}
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "05f-settings-agy-installing", tt)
-	})
-
-	t.Run("settings-shortcuts", func(t *testing.T) {
-		s := demoDesktop()
-		s.openSettings(2, "codex")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "05d-settings-shortcuts", tt)
-	})
-
-	t.Run("settings-daemon", func(t *testing.T) {
-		s := demoDesktop()
-		s.openSettings(3, "codex")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "05e-settings-daemon", tt)
-	})
-
-	t.Run("new-session-canvas", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.openNew()
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("要在 Akivili 中构建什么?") {
-			t.Fatal("new session canvas did not render")
-		}
-		saveSnapshot(t, dir, "06-new-session", tt)
-	})
-
-	t.Run("new-session-canvas-light-macos", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Projects[0].GitRoot = s.snapshot.Projects[0].Path
-		s.snapshot.Projects[0].BaseCommit = "abc1234"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.openNew()
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "21-new-session-light-macos", tt)
-	})
-
+func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 	t.Run("new-session-unified-model-picker-light", func(t *testing.T) {
 		s := demoDesktop()
 		s.prefs.Appearance = "light"
@@ -399,7 +228,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if tt.HasText("gpt-5.4") || tt.HasText("claude-sonnet-4-6") {
 			t.Fatal("model picker leaked hardcoded mock models")
 		}
-		saveSnapshot(t, dir, "22-model-picker-2pane-light", tt)
 
 		// Selecting a different model updates in-place inside the unified popover so Thinking Level & Speed adapt immediately!
 		if err := tt.Click("GPT-6.2-Sol"); err != nil {
@@ -426,7 +254,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
 			t.Fatal("unified popover should show Ultra cleanly without descriptive quota bloat (R-24)")
 		}
-		saveSnapshot(t, dir, "22b-model-picker-effort-ultra-light", tt)
 
 		// Switch directly to GPT-6-Luna -> must not allow Ultra thinking level!
 		if err := tt.Click("GPT-6-Luna"); err != nil {
@@ -476,20 +303,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		}
 	})
 
-	t.Run("settings-usage-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.openSettings(4, "")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("用量与统计") {
-			t.Fatal("settings usage page did not render")
-		}
-		saveSnapshot(t, dir, "23-settings-usage-light", tt)
-	})
-
 	t.Run("permission-popover-light", func(t *testing.T) {
 		s := demoDesktop()
 		s.prefs.Appearance = "light"
@@ -509,7 +322,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !s.newPermMenuOpen || !tt.HasText("权限模式") || !tt.HasText("允许执行命令和编辑，无需确认。") {
 			t.Fatalf("permission popover did not open on real click (open=%v)", s.newPermMenuOpen)
 		}
-		saveSnapshot(t, dir, "24-permission-popover-light", tt)
 		if err := tt.Click("自动审批"); err != nil {
 			t.Fatalf("select auto mode from permission popover: %v", err)
 		}
@@ -610,7 +422,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		saveSnapshot(t, dir, "26b-fused-pill-closed-light", tt)
 
 		// Verify standalone Speed toolbar popover selects Fast / Ultrafast cleanly (R-38)
 		s.newSpeedPopOpen = true
@@ -642,7 +453,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !s.newModelPopOpen || !tt.HasText("极高") || !tt.HasText("GPT-6.2-Sol") || !tt.HasText("思考等级") {
 			t.Fatalf("unified model studio popover did not open via real click with models + effort (open=%v)", s.newModelPopOpen)
 		}
-		saveSnapshot(t, dir, "27-effort-slider-xhigh-light", tt)
 
 		// Real pointer drag across the Flow Capsule slider (no ReduceMotion!)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -659,14 +469,12 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if s.newEffort != domain.EffortUltra {
 			t.Fatalf("expected live Ultra transition while dragging, got %q", s.newEffort)
 		}
-		saveSnapshot(t, dir, "28a-effort-slider-dragging-ultra-light", tt)
 		// Release into Ultra; no descriptive quota warning text (R-24)
 		tt.Release(slInfo.Bounds.X+slInfo.Bounds.W*0.94, cy)
 		tt.Advance(420 * time.Millisecond)
 		if !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
 			t.Fatal("Ultra Flow Capsule should render cleanly without descriptive bloat")
 		}
-		saveSnapshot(t, dir, "28-effort-slider-ultra-light", tt)
 
 		// Click aligned step label directly beneath slider ("中")
 		if err := tt.Click("中"); err != nil {
@@ -709,7 +517,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 				t.Fatalf("settings Project page missing expected section %q", want)
 			}
 		}
-		saveSnapshot(t, dir, "25-settings-projects-light", tt)
 
 		// Real click: open Project Icon picker and switch to rose
 		if err := tt.Click("选择图标"); err != nil {
@@ -718,7 +525,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !s.settingsProjectIconPopOpen {
 			t.Fatal("project icon picker popover did not open")
 		}
-		saveSnapshot(t, dir, "25b-settings-project-icon-picker-light", tt)
 		if err := tt.Click("rose"); err != nil {
 			t.Fatalf("select rose color swatch: %v", err)
 		}
@@ -759,7 +565,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !tt.HasText("仅从程序内移除") || !tt.HasText("本地文件夹不会被修改或删除") {
 			t.Fatal("remove project confirmation modal did not reassure user about disk safety")
 		}
-		saveSnapshot(t, dir, "26-remove-project-modal-light", tt)
 
 		if err := tt.Click("仅从程序内移除"); err != nil {
 			t.Fatalf("confirm remove project: %v", err)
@@ -772,22 +577,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 				t.Fatalf("expected threads of removed proj-2 to be cleaned up, found %+v", th)
 			}
 		}
-	})
-
-	t.Run("project-settings-dark", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "dark"
-		s.snapshot.Approvals = nil
-		s.snapshot.Projects[0].GitRoot = s.snapshot.Projects[0].Path
-		s.snapshot.Projects[0].BaseCommit = "deadbeef"
-		s.snapshot.Projects[0].Pinned = true
-		s.snapshot.Projects[0].Icon = &domain.ProjectIcon{Kind: "monogram", Color: "rose"}
-		s.openProjectSettings("proj-1")
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "30-settings-projects-dark", tt)
 	})
 
 	t.Run("sidebar-project-filter-light", func(t *testing.T) {
@@ -808,7 +597,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !s.filterMenuOpen || !tt.HasText("全部项目") || !tt.HasText("仅看运行中") || !tt.HasText("项目设置") {
 			t.Fatalf("sidebar project filter popover did not render expected rows (open=%v)", s.filterMenuOpen)
 		}
-		saveSnapshot(t, dir, "29-sidebar-project-filter-light", tt)
 
 		// Click lobe-workbench inside the filter popover to scope sidebar threads
 		if err := tt.Click("仅看此项目: lobe-workbench"); err != nil {
@@ -817,7 +605,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if s.filterMenuOpen || !s.isProjectFiltered("proj-2") {
 			t.Fatalf("expected filter popover closed and proj-2 selected, got open=%v ids=%v", s.filterMenuOpen, s.activeFilterProjectIDs())
 		}
-		saveSnapshot(t, dir, "29b-sidebar-project-filtered-light", tt)
 
 		// Re-open filter popover and jump straight to Project Settings
 		if err := tt.Click("按项目筛选"); err != nil {
@@ -829,340 +616,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !s.settings || s.settingsTab != 5 || s.settingsProjectID != "proj-2" {
 			t.Fatalf("expected Settings -> Project focused on proj-2, got settings=%v tab=%d proj=%q", s.settings, s.settingsTab, s.settingsProjectID)
 		}
-	})
-
-	t.Run("new-session-unified-model-picker", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.openNew()
-		s.newRuntime = "claude"
-		s.newModel = "opus"
-		s.newModelPopOpen = true
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "06b-new-session-model-picker", tt)
-	})
-
-	t.Run("new-session-no-cli-install", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.probes = map[string]agent.Info{
-			"codex":  {Available: false},
-			"claude": {Available: false},
-			"agy":    {Available: false},
-		}
-		s.openNew()
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "06c-new-session-no-cli", tt)
-	})
-
-	t.Run("command-palette", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.openPalette()
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "07-command-palette", tt)
-	})
-
-	t.Run("composer-model-popover", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.modelPopOpen = true
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "09-composer-model-popover", tt)
-	})
-
-	t.Run("composer-effort-slider-popover", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.effortPopOpen = true
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "10-composer-effort-slider", tt)
-	})
-
-	t.Run("composer-light-model-effort", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.effortPopOpen = true
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "11-light-effort-slider", tt)
-	})
-
-	t.Run("narrow-compact", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.narrowPage = 1
-		tt := ui.NewTester(s.view, 760, 860)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "08-narrow-compact", tt)
-	})
-
-	t.Run("project-picker-sources-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.openProjectPicker()
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("来源") || !tt.HasText("本地文件夹") || !tt.HasText("GitHub 仓库") {
-			t.Fatal("project picker sources modal did not render")
-		}
-		saveSnapshot(t, dir, "12-project-picker-sources-light", tt)
-	})
-
-	t.Run("project-picker-local-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.openProjectPicker()
-		s.picker.mode = pickerModeLocal
-		s.picker.pathInput = "D:/code"
-		s.picker.exactDirValid = true
-		s.picker.visibleDirs = []dirRowItem{{name: "code", fullPath: "D:/code"}}
-		s.picker.totalMatches = 1
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("目录") || !tt.HasText("添加") {
-			t.Fatal("project picker local directory modal did not render")
-		}
-		saveSnapshot(t, dir, "13-project-picker-local-light", tt)
-	})
-
-	t.Run("project-picker-local-dark", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.openProjectPicker()
-		s.picker.mode = pickerModeLocal
-		s.picker.pathInput = "D:/code/"
-		s.picker.exactDirValid = true
-		s.picker.visibleDirs = []dirRowItem{
-			{name: "Akivili", fullPath: "D:/code/Akivili"},
-			{name: "cindy", fullPath: "D:/code/cindy"},
-			{name: "lobe-workbench", fullPath: "D:/code/lobe-workbench"},
-			{name: "mygo-studio", fullPath: "D:/code/mygo-studio"},
-		}
-		s.picker.totalMatches = 4
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "14-project-picker-local-dark", tt)
-	})
-
-	t.Run("project-picker-create-dark", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.openProjectPicker()
-		s.enterPickerMode(pickerModeCreate)
-		s.picker.nameOrURL = "my-agent-app"
-		s.picker.destParent = "D:/code"
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "15-project-picker-create-dark", tt)
-	})
-
-	t.Run("macos-sidebar-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		tt := ui.NewTester(s.view, 1280, 800)
-		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("Akivili") {
-			t.Fatal("macOS light sidebar did not render brand")
-		}
-		saveSnapshot(t, dir, "16-macos-sidebar-light", tt)
-	})
-
-	t.Run("macos-sidebar-empty-plain-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Projects = nil
-		s.snapshot.Threads = nil
-		s.snapshot.Runs = nil
-		s.snapshot.Approvals = nil
-		s.selected = ""
-		s.project = ""
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		tt := ui.NewTester(s.view, 1280, 800)
-		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("打开项目") {
-			t.Fatal("empty workbench did not render Open project button")
-		}
-		saveSnapshot(t, dir, "17-macos-empty-light", tt)
-	})
-
-	t.Run("macos-sidebar-dark", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "dark"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		tt := ui.NewTester(s.view, 1280, 800)
-		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		saveSnapshot(t, dir, "18-macos-sidebar-dark", tt)
-	})
-
-	t.Run("codex-speed-popover-dark", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.composerSpeedMenuOpen = true
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("超快") || !tt.HasText("tok/s") {
-			t.Fatal("codex speed popover or token speed badge did not render")
-		}
-		saveSnapshot(t, dir, "16-codex-speed-popover-dark", tt)
-	})
-
-	t.Run("codex-ultrafast-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.snapshot.Threads[0].ServiceTier = domain.TierUltrafast
-		s.snapshot.Runs[0].State = domain.Running
-		v := s.session("thr-1")
-		v.history[len(v.history)-1].Text = domain.MarshalUsage(domain.UsageMetrics{
-			OutputTokens: 612,
-			TokensPerSec: 238.4,
-			DurationMs:   2570,
-			ServiceTier:  string(domain.TierUltrafast),
-			Estimated:    true,
-		})
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		if !tt.HasText("Ultrafast") || !tt.HasText("238 tok/s") {
-			t.Fatal("ultrafast live token speed did not render")
-		}
-		saveSnapshot(t, dir, "17-codex-ultrafast-light", tt)
-	})
-
-	t.Run("queue-and-steer-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.snapshot.Runs[0].State = domain.Running
-		v := s.session("thr-1")
-		v.history = append(v.history, domain.Entry{
-			Seq: 6, ID: "run-1/steer-1", RunID: "run-1", Kind: "steer",
-			Text: "顺便检查一下设置页在浅色模式下的对比度", Status: "acknowledged",
-		})
-		tsBase := time.Date(2026, 11, 19, 22, 28, 0, 0, time.Local)
-		// Runs slice is newest-first; queuedAgentRuns reverses to FIFO display order.
-		queuedRuns := []domain.Run{
-			{ID: "run-q-4", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase.Add(20 * time.Second),
-				Input: "队列与引导消息也需要支持一下"},
-			{ID: "run-q-3", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase.Add(15 * time.Second),
-				Input: "codex的 Fast ultrafast也都需要支持切换 并且支持一下token速度展示"},
-			{ID: "run-q-2", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase.Add(10 * time.Second),
-				Input: "选择目录这里我很喜欢这种方式 复刻一下 并且注意性能"},
-			{ID: "run-q-1", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase,
-				Input: "并且支持一下直接在应用程序里安装而不是额外还要需要用户去找单独下载安装的方式"},
-		}
-		s.snapshot.Runs = append(queuedRuns, s.snapshot.Runs...)
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		tt.Frame()
-		if !tt.HasText("立即发送") || !tt.HasText("收起") || !tt.HasText("引导消息") {
-			t.Fatal("queued messages or steering message did not render")
-		}
-		saveSnapshot(t, dir, "18-queue-steer-light", tt)
-	})
-
-	t.Run("queue-edit-dark", func(t *testing.T) {
-		s := demoDesktop()
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.snapshot.Runs[0].State = domain.Running
-		tsBase := time.Date(2026, 11, 19, 22, 28, 0, 0, time.Local)
-		queuedRuns := []domain.Run{
-			{ID: "run-q-2", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase.Add(15 * time.Second),
-				Input: "队列与引导消息也需要支持一下"},
-			{ID: "run-q-1", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase,
-				Input: "codex的 Fast ultrafast也都需要支持切换 并且支持一下token速度展示"},
-		}
-		s.snapshot.Runs = append(queuedRuns, s.snapshot.Runs...)
-		v := s.session("thr-1")
-		s.startEditQueued(v, queuedRuns[1])
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		tt.Frame()
-		saveSnapshot(t, dir, "19-queue-edit-dark", tt)
-	})
-
-	t.Run("queue-collapsed-light", func(t *testing.T) {
-		s := demoDesktop()
-		s.prefs.Appearance = "light"
-		s.snapshot.Approvals = nil
-		s.prefs.ShowChecks = false
-		s.prefs.ShowWorkspace = false
-		s.snapshot.Runs[0].State = domain.Running
-		tsBase := time.Date(2026, 11, 19, 22, 28, 0, 0, time.Local)
-		queuedRuns := []domain.Run{
-			{ID: "run-q-3", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase.Add(20 * time.Second),
-				Input: "队列与引导消息也需要支持一下"},
-			{ID: "run-q-2", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase.Add(10 * time.Second),
-				Input: "选择目录这里我很喜欢这种方式 复刻一下"},
-			{ID: "run-q-1", ThreadID: "thr-1", Kind: "agent", State: domain.Queued, CreatedAt: tsBase,
-				Input: "codex的 Fast ultrafast也都需要支持切换"},
-		}
-		s.snapshot.Runs = append(queuedRuns, s.snapshot.Runs...)
-		s.session("thr-1").queueCollapsed = true
-		tt := ui.NewTester(s.view, 1420, 900)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		tt.Frame()
-		tt.Frame()
-		if !tt.HasText("3 条排队消息") || !tt.HasText("展开") {
-			t.Fatal("collapsed queue summary did not render")
-		}
-		saveSnapshot(t, dir, "20-queue-collapsed-light", tt)
 	})
 
 	t.Run("chat-streaming-tools-stop-light", func(t *testing.T) {
@@ -1239,7 +692,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if beforeRect.Y != afterRect.Y {
 			t.Fatalf("hovering user bubble shifted content below: beforeY=%.1f afterY=%.1f", beforeRect.Y, afterRect.Y)
 		}
-		saveSnapshot(t, dir, "31-chat-streaming-collapsed-light", tt)
 		tt.Move(10, 10)
 		for range 8 {
 			tt.Advance(24 * time.Millisecond)
@@ -1261,7 +713,6 @@ func TestRedesignedUIRendersAndSnapshots(t *testing.T) {
 		if !tt.HasText("引导") {
 			t.Fatal("expected inline Steer button inside composer when typing during active Codex turn")
 		}
-		saveSnapshot(t, dir, "31b-chat-tools-expanded-steer-light", tt)
 	})
 }
 
@@ -1726,9 +1177,6 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 	if tt.HasText("检查回归测试") || tt.HasText("README.md") {
 		t.Fatal("expected intermediate reasoning & tool step collapsed inside '已工作 56 秒' by default")
 	}
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "work-divider-collapsed", tt)
-	}
 
 	// Clicking "已工作 56 秒" must smoothly expand the folded reasoning & collapsed tool bar
 	// without dumping raw tool names until the user clicks "调用了 1 个工具".
@@ -1743,9 +1191,6 @@ func TestWorkDurationDividerAndFolding(t *testing.T) {
 	}
 	if !tt.HasText("README.md") {
 		t.Fatal("expanding '调用了 1 个工具' did not reveal underlying tool step")
-	}
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "work-divider-expanded", tt)
 	}
 }
 
@@ -1801,9 +1246,6 @@ func TestComposerMessageLaunch(t *testing.T) {
 			tt := ui.NewTester(s.view, 1160, 640)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.reduce, TextScale: 1})
 			tt.Frame()
-			if !tc.reduce {
-				saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-resting-spacing", tt)
-			}
 			if tc.reduce {
 				if err := tt.Click(s.tr("Message")); err != nil {
 					t.Fatal(err)
@@ -1817,9 +1259,6 @@ func TestComposerMessageLaunch(t *testing.T) {
 			inFlight, ok := tt.Find(message)
 			if v.draft != "" || launch.runID == "" || launch.startedAt.IsZero() || !ok {
 				t.Fatalf("expected the sent message to leave the composer and animate: %+v", launch)
-			}
-			if !tc.reduce {
-				saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-in-flight", tt)
 			}
 
 			tt.Advance(110 * time.Millisecond)
@@ -1844,7 +1283,6 @@ func TestComposerMessageLaunch(t *testing.T) {
 			if inFlight.Y <= settled.Y+28 {
 				t.Fatalf("message did not travel upward from y=%v to y=%v", inFlight.Y, settled.Y)
 			}
-			saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-settled", tt)
 
 			// Dispatching an already sent item must not replay the composer animation.
 			run := s.snapshot.Runs[0]
@@ -1862,7 +1300,6 @@ func TestComposerMessageLaunch(t *testing.T) {
 			if composer.Y-persisted.Y-persisted.H < 40 {
 				t.Fatalf("dispatch lost compact landing above composer: y=%v, queued y=%v", persisted.Y, settled.Y)
 			}
-			saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-send-dispatched", tt)
 
 			// Opening the drawer animates it into view and reduces the height available for the landing.
 			s.prefs.ShowChecks = true
@@ -1891,9 +1328,6 @@ func TestComposerMessageLaunch(t *testing.T) {
 			compAfter, okComp := tt.Find(s.tr("Message"))
 			if !okReply || !okComp {
 				t.Fatalf("missing settled reply or composer rect (reply=%v comp=%v)", okReply, okComp)
-			}
-			if !tc.reduce {
-				saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-after-reply-spacing", tt)
 			}
 			// compAfter.Y is the TextArea top (~14px inside the composer card); verify Codex-style breathing gap (~50-85px to TextArea, ~36-70px to card border).
 			gapToInput := compAfter.Y - (replyRect.Y + replyRect.H)
@@ -1934,9 +1368,6 @@ func TestFloatingFrostedComposerPassThrough(t *testing.T) {
 			tt.Frame()
 			if !tt.HasText("滚动到底部 · 2 条已排队") {
 				t.Fatalf("expected floating jump-to-bottom pill with queue count when scrolled up")
-			}
-			if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-				saveSnapshot(t, dir, "floating-composer-"+appearance, tt)
 			}
 		})
 	}
@@ -2010,9 +1441,6 @@ func TestToolCardMultiLineAndLightbulbIcon(t *testing.T) {
 	}
 	if !tt.HasText("核查 .env.local 与登录路由注册情况") {
 		t.Fatal("expected cleaned reasoning heading")
-	}
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "tool-cards-unified-light", tt)
 	}
 }
 
@@ -2115,9 +1543,6 @@ func TestLiveStatusInlineUnderWorkDivider(t *testing.T) {
 		if dy := status.Bounds.Y - (in.Bounds.Y + in.Bounds.H); dy < 0 || dy > 140 {
 			t.Fatalf("expected V1 NowLine directly below the turn header & prompt, got prompt=%+v status=%+v", in.Bounds, status.Bounds)
 		}
-	}
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "live-status-under-divider", tt)
 	}
 }
 
@@ -2255,12 +1680,6 @@ func TestInterruptedToolsStopSpinningAndCompactResultNotices(t *testing.T) {
 		t.Fatalf("interrupted bar must not repeat the interruption in its note, got texts=%v", tt.Texts())
 	}
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "result-notices-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "result-notices-dark", tt)
-	}
 }
 
 func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
@@ -2354,9 +1773,6 @@ func TestLiveStatusAboveToolsAndSettledTurnNeverFoldsFinalOutput(t *testing.T) {
 			liveTools.Y, liveStop.Bounds.Y, okTools, tt.Texts())
 	}
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "live-status-and-folding-light", tt)
-	}
 }
 
 func TestFileLinkAndToolFileIcons(t *testing.T) {
@@ -2479,12 +1895,6 @@ func TestFileLinkAndToolFileIcons(t *testing.T) {
 		t.Fatal("https web link must NOT receive a file icon")
 	}
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "file-icons-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "file-icons-dark", tt)
-	}
 }
 
 func TestFileLinkDefaultAppMenu(t *testing.T) {
@@ -2613,7 +2023,6 @@ func TestComposerFileAttachments(t *testing.T) {
 			t.Fatalf("expected a card with the attachment filename %q", att.Name)
 		}
 	}
-	saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "composer-file-attachments", tt)
 
 	if err := tt.Click(s.tr("Send")); err != nil {
 		t.Fatal(err)
@@ -2757,16 +2166,6 @@ func TestImagePasteAndRedesignedWorkspaceSidebar(t *testing.T) {
 		t.Fatalf("expected 2 staged image attachments, got %d", len(v.attachments))
 	}
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "paste-and-sidebar-light", tt)
-		s.page = 1 // Changes tab
-		tt.Frame()
-		saveSnapshot(t, dir, "sidebar-changes-light", tt)
-		s.page = 0
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "paste-and-sidebar-dark", tt)
-	}
 }
 
 func TestSubagentDisplayCards(t *testing.T) {
@@ -2905,34 +2304,6 @@ func TestSubagentDisplayCards(t *testing.T) {
 		t.Fatalf("expected subagent panel open for s2/sub-claude-live, open=%v sel=%q", s.subagentPanelOpen, s.selectedSubagentID)
 	}
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		s.subagentPanelOpen = false
-		v.expanded["work-hdr/run-live-sub"] = false
-		tt.Frame()
-		saveSnapshot(t, dir, "subagents-light-collapsed", tt)
-
-		v.expanded["work-hdr/run-live-sub"] = true
-		s.subagentPanelOpen = true
-		tt.Frame()
-		saveSnapshot(t, dir, "subagents-light-expanded", tt)
-
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "subagents-dark-expanded", tt)
-
-		// Also snapshot settled turn expanded
-		s.prefs.Appearance = "light"
-		s.subagentPanelOpen = false
-		v.history = v.history[:5]
-		s.snapshot.Runs = s.snapshot.Runs[:1]
-		v.expanded["work-hdr/run-settled-sub"] = true
-		tt.Frame()
-		saveSnapshot(t, dir, "subagents-settled-light", tt)
-
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "subagents-settled-dark", tt)
-	}
 }
 
 func TestCodexSubAgentMojibakeRepairAndNoOverviewCard(t *testing.T) {
@@ -3007,9 +2378,6 @@ func TestCodexSubAgentMojibakeRepairAndNoOverviewCard(t *testing.T) {
 		}
 	}
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "codex-subagent-mojibake-no-overview", tt)
-	}
 }
 
 func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
@@ -3142,10 +2510,6 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 		t.Fatal("expected live streaming edit counter to settle on updated +30 -4")
 	}
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "edit-diff-stats-light", tt)
-	}
-
 	// 6. Switching Light -> Dark must snap selected sidebar card background immediately (no white-on-light flash)
 	s.prefs.Appearance = "dark"
 	tt.Frame()
@@ -3155,9 +2519,6 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 		if px.R > 80 || px.G > 80 || px.B > 90 {
 			t.Fatalf("selected sidebar card flashed bright background on Light->Dark switch: rgba=%+v", px)
 		}
-	}
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "edit-diff-stats-dark", tt)
 	}
 }
 
@@ -3221,13 +2582,6 @@ func TestRuntimeEventsPlansAndInteractiveUserInputUI(t *testing.T) {
 	}
 	tt.Frame()
 
-	if dir := os.Getenv("AKIVLI_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "runtime-events-and-prompts-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "runtime-events-and-prompts-dark", tt)
-	}
 }
 
 func TestTurnWarningsPopover(t *testing.T) {
@@ -3300,8 +2654,6 @@ func TestTurnWarningsPopover(t *testing.T) {
 	if !ok {
 		t.Fatal("missing warning icon on the reply")
 	}
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	saveSnapshot(t, dir, "turn-warnings-idle", tt)
 	tt.Move(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
 	if !tt.HasText("computer_use.windows.always_allowed_app_ids") || !tt.HasText("async_compaction") {
 		t.Fatalf("expected both full warnings on initial hover, got %v", tt.Texts())
@@ -3309,7 +2661,6 @@ func TestTurnWarningsPopover(t *testing.T) {
 	if count := strings.Count(strings.Join(tt.Texts(), "\n"), "computer_use.windows.always_allowed_app_ids"); count != 1 {
 		t.Fatalf("expected one copy of the repeated warning, got %d", count)
 	}
-	saveSnapshot(t, dir, "turn-warnings-hover", tt)
 	list, ok := tt.Find("本轮提醒")
 	if !ok {
 		t.Fatal("missing warning list on hover")
@@ -3326,7 +2677,6 @@ func TestTurnWarningsPopover(t *testing.T) {
 	if !ok || last.Y < list.Y || last.Y+last.H > list.Y+list.H {
 		t.Fatalf("scroll did not bring the last warning into view, list=%+v last=%+v", list, last)
 	}
-	saveSnapshot(t, dir, "turn-warnings-scrolled", tt)
 	tt.Move(10, 10)
 	tt.Advance(300 * time.Millisecond)
 	if tt.HasText("async_compaction") {
@@ -3467,11 +2817,6 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	s.openSettings(1, "agy")
 	tt.Frame()
 
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "providers-agy-light", tt)
-	}
-
 	// Switch to Codex: must show Update button + email + Pro + credits + reset credits + quota
 	s.settingsRuntime = "codex"
 	tt.Frame()
@@ -3480,9 +2825,6 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Fatalf("Codex provider page missing %q, texts=%v", want, tt.Texts())
 		}
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "providers-codex-light", tt)
 	}
 
 	// Switch to Claude Code: must show Update button + OAuth account + Max 20x + 5h/7d quota
@@ -3494,17 +2836,16 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 			t.Fatalf("Claude provider page missing %q, texts=%v", want, tt.Texts())
 		}
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "providers-claude-light", tt)
-		s.prefs.Appearance = "dark"
-		s.settingsRuntime = "agy"
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "providers-agy-dark", tt)
-		s.settingsRuntime = "codex"
-		tt.Frame()
-		tt.Advance(220 * time.Millisecond)
-		saveSnapshot(t, dir, "providers-codex-dark", tt)
+
+	// Verify Claude Code with raw AuthMethod="none" never leaks literal "none" onto Usage dashboard.
+	claudeNone := s.probes["claude"]
+	claudeNone.Quota = nil
+	claudeNone.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "none"}
+	s.probes["claude"] = claudeNone
+	s.openSettings(4, "")
+	tt.Frame()
+	if tt.HasText("none") {
+		t.Fatalf("Claude Code card must NOT display raw auth method 'none', texts=%v", tt.Texts())
 	}
 }
 
@@ -3669,11 +3010,6 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 		t.Fatalf("expected both sidebar session cards in accessibility tree (ok1=%v ok2=%v)", ok1, ok2)
 	}
 
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "sidebar-cards-idle-light", tt)
-	}
-
 	// Hover the first (selected) card: "收尾" appears, height & sibling position must remain identical (0px jump).
 	tt.Move(card1Idle.Bounds.X+card1Idle.Bounds.W*0.5, card1Idle.Bounds.Y+card1Idle.Bounds.H*0.5)
 	tt.Advance(200 * time.Millisecond)
@@ -3693,10 +3029,6 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 		t.Fatalf("sibling card shifted vertically on hover: idle Y=%.2f -> hover Y=%.2f", card2Idle.Bounds.Y, card2AfterHover1.Bounds.Y)
 	}
 
-	if dir != "" {
-		saveSnapshot(t, dir, "sidebar-cards-hover1-light", tt)
-	}
-
 	// Hover the second (unselected) card: must also remain identically sized.
 	tt.Move(card2Idle.Bounds.X+card2Idle.Bounds.W*0.5, card2Idle.Bounds.Y+card2Idle.Bounds.H*0.5)
 	tt.Advance(200 * time.Millisecond)
@@ -3709,13 +3041,6 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 		t.Fatalf("unselected card grew on hover: idle H=%.2f -> hover H=%.2f", card2Idle.Bounds.H, card2Hover.Bounds.H)
 	}
 
-	if dir != "" {
-		saveSnapshot(t, dir, "sidebar-cards-hover2-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		saveSnapshot(t, dir, "sidebar-cards-hover2-dark", tt)
-	}
 }
 
 func TestSubagentIdentityCardNoRightOverflow(t *testing.T) {

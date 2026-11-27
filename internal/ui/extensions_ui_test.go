@@ -1,11 +1,11 @@
 package ui
 
 import (
-	"os"
 	"testing"
 
 	"vortex/internal/domain"
 	"vortex/internal/extensions"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -177,7 +177,6 @@ func seedExtensionsDemoState(cleanOn bool) domain.ExtensionsState {
 }
 
 func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
-	snapDir := os.Getenv("AKIVLI_EXT_SNAP_DIR")
 
 	for _, theme := range []struct {
 		name string
@@ -237,9 +236,6 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 				}
 			}
 
-			if snapDir != "" {
-				saveSnapshot(t, snapDir, "ext3-"+theme.name+"-"+sub.slug, tt)
-			}
 		}
 	}
 
@@ -268,9 +264,6 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 		if !s.hasSettingsChildOverlay() {
 			t.Fatalf("expected hasSettingsChildOverlay() == true while agent scope popover is open")
 		}
-		if snapDir != "" {
-			saveSnapshot(t, snapDir, "ext3-light-popover", tt)
-		}
 	}
 
 	// Verify scalable Agent Lens filter (filtering down to Codex shows breakdown & hides Claude-only skill)
@@ -295,9 +288,6 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 		if tt.HasText("claude-only-review") {
 			t.Fatalf("expected Claude-only skill to be filtered out when Codex lens is active")
 		}
-		if snapDir != "" {
-			saveSnapshot(t, snapDir, "ext3-light-lens", tt)
-		}
 	}
 
 	// Verify Project Extension Overrides inside Settings Tab 5 (Projects)
@@ -318,9 +308,6 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("项目扩展覆盖") {
 		t.Fatalf("expected '项目扩展覆盖' card inside Projects settings tab, texts=%v", tt.Texts())
-	}
-	if snapDir != "" {
-		saveSnapshot(t, snapDir, "ext3-light-project-overrides", tt)
 	}
 }
 

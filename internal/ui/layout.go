@@ -84,10 +84,7 @@ func (s *desktop) view(c *ui.Context) {
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyBackslash) && !narrow {
 		if _, wsFound := s.workspaceTarget(t, found); wsFound {
-			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-			if s.prefs.ShowWorkspace {
-				s.refreshPanel()
-			}
+			s.toggleWorkspacePanel()
 		}
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyN) && s.connected {
@@ -102,6 +99,8 @@ func (s *desktop) view(c *ui.Context) {
 	}
 	if s.narrowSidebarDrawerOpen && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
 		s.narrowSidebarDrawerOpen = false
+	} else if s.wsExpanded && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && c.Shortcut(0, ui.KeyEscape) {
+		s.wsExpanded = false
 	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topProjMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		s.setWorkbenchMode(s.activeBaseMode())
 	} else if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 && !s.workbench.cliProjMenuOpen && !s.workbench.cliHostMenuOpen && !s.workbench.cliShellMenuOpen && c.Shortcut(0, ui.KeyEscape) {
@@ -439,10 +438,7 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 						}
 						if showRightToggle {
 							headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func() {
-								s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-								if s.prefs.ShowWorkspace {
-									s.refreshPanel()
-								}
+								s.toggleWorkspacePanel()
 							})
 						}
 					})
@@ -1828,10 +1824,7 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 			paletteEntry{
 				id: "cmd:workspace", title: s.tr("Toggle workspace panel"), group: s.tr("Commands"),
 				hotkey: "mod+\\", icon: kubai.PanelRight(), run: func() {
-					s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-					if s.prefs.ShowWorkspace {
-						s.refreshPanel()
-					}
+					s.toggleWorkspacePanel()
 				},
 			},
 			paletteEntry{

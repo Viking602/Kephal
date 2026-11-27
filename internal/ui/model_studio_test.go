@@ -2,12 +2,12 @@ package ui
 
 import (
 	"math"
-	"os"
 	"testing"
 	"time"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -413,9 +413,6 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	tt := ui.NewTester(s.view, 1280, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
-	if snapDir := os.Getenv("NEBULA_SNAP_DIR"); snapDir != "" {
-		saveSnapshot(t, snapDir, "orchestrator-popover-light", tt)
-	}
 
 	for _, want := range []string{"Orchestrator", "Neon / Hydrogen", "计划", "执行", "Gemini 4 Neon", "Gemini 4 Hydrogen", "1/4", "1/2"} {
 		if !tt.HasText(want) {
@@ -491,9 +488,6 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	s.settingsDraft.Runtimes["agy"] = cfg
 	s.openSettings(1, "agy")
 	tt.Frame()
-	if snapDir := os.Getenv("NEBULA_SNAP_DIR"); snapDir != "" {
-		saveSnapshot(t, snapDir, "orchestrator-settings-light", tt)
-	}
 	for _, want := range []string{"计划模型", "执行模型"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected AGY settings orchestrator row %q, texts=%v", want, tt.Texts())

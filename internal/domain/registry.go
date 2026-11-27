@@ -8,7 +8,8 @@ import (
 
 // RuntimeCapabilities declares optional features supported by an agent runtime.
 type RuntimeCapabilities struct {
-	SpeedTiers bool `json:"speed_tiers,omitempty"`
+	SpeedTiers   bool `json:"speed_tiers,omitempty"`
+	MidTurnSteer bool `json:"mid_turn_steer,omitempty"`
 }
 
 // RuntimeDescriptor describes a registered coding agent runtime in display order.
@@ -37,7 +38,8 @@ var (
 			BrandHue: huePtr(160),
 			LogoSlug: "openai",
 			Capabilities: RuntimeCapabilities{
-				SpeedTiers: true,
+				SpeedTiers:   true,
+				MidTurnSteer: true,
 			},
 		},
 		{
@@ -53,6 +55,9 @@ var (
 			Short:    "AGY",
 			BrandHue: huePtr(228),
 			LogoSlug: "antigravity",
+			Capabilities: RuntimeCapabilities{
+				MidTurnSteer: true,
+			},
 		},
 	}
 )
@@ -113,6 +118,15 @@ func IsKnownRuntime(id string) bool {
 func RuntimeSupportsSpeed(id string) bool {
 	if desc, ok := RuntimeByID(id); ok {
 		return desc.Capabilities.SpeedTiers
+	}
+	return false
+}
+
+// RuntimeSupportsSteer reports whether the given runtime supports non-interrupting
+// mid-turn steering (injecting user guidance into an active turn without cancelling it).
+func RuntimeSupportsSteer(id string) bool {
+	if desc, ok := RuntimeByID(id); ok {
+		return desc.Capabilities.MidTurnSteer
 	}
 	return false
 }

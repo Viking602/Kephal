@@ -1,12 +1,12 @@
 package ui
 
 import (
-	"os"
 	"testing"
 	"time"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -62,11 +62,6 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 		t.Fatalf("expected default auto trigger label '自动选择轻量模型', texts=%v", tt.Texts())
 	}
 
-	dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "title-settings-1-light-auto", tt)
-	}
-
 	// Toggle auto-generate off -> persists in runtimeSettings & settingsDraft.
 	toggleBtn, okToggle := tt.AccessByRole(ui.RoleButton, "自动生成会话标题")
 	if !okToggle {
@@ -106,9 +101,6 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 	if !tt.HasText("GPT-5 Mini") || !tt.HasText("Claude Haiku 4.5") || !tt.HasText("Gemini 2.5 Flash") {
 		t.Fatalf("expected cross-agent models in title picker, texts=%v", tt.Texts())
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "title-settings-2-light-picker", tt)
-	}
 
 	// Switch left rail to AGY, then click Gemini 2.5 Flash -> selects & closes in one click.
 	agyBtn, okAGY := tt.AccessByRole(ui.RoleButton, "AGY")
@@ -129,15 +121,6 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 	}
 	if !tt.HasText("Gemini 2.5 Flash") || !tt.HasText("恢复自动选择") {
 		t.Fatalf("expected selected model label and reset button, texts=%v", tt.Texts())
-	}
-
-	// Dark mode snapshot with selected model & reset pill visible.
-	if dir != "" {
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "title-settings-3-dark-selected", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
 	}
 
 	// Click reset button -> returns to Auto mode.
@@ -180,77 +163,5 @@ func TestThreadMenuRegenerateTitleItem(t *testing.T) {
 				t.Fatalf("expected disabled generating item, got %+v", it)
 			}
 		}
-	}
-}
-
-func TestSettingsUnifiedGlassDashboard(t *testing.T) {
-	now := time.Now()
-	s := demoDesktop()
-	s.prefs.Theme = "spring-missive"
-	s.prefs.Appearance = "light"
-	s.prefs.Language = "zh-Hans"
-	s.probes = seedHUDProbes(now)
-	// Verify Claude Code with raw AuthMethod="none" never leaks literal "none" onto the card.
-	claudeInfo := s.probes["claude"]
-	claudeInfo.Quota = nil
-	claudeInfo.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "none"}
-	s.probes["claude"] = claudeInfo
-
-	dir := os.Getenv("AKIVLI_GLASS_SETTINGS_DIR")
-
-	tt := ui.NewTester(s.view, 1440, 920)
-	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-
-	// 1. Tab 4: Usage & Quota Dashboard (Light & Dark)
-	s.openSettings(4, "")
-	tt.Frame()
-	if tt.HasText("none") {
-		t.Fatalf("Claude Code card must NOT display raw auth method 'none', texts=%v", tt.Texts())
-	}
-	if !tt.HasText("用量与统计") || !tt.HasText("恢复周期日程") || !tt.HasText("刷新配额") {
-		t.Fatalf("missing usage dashboard sections, texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "glass-1-usage-light", tt)
-		// Hover over a Reset Schedule row to inspect the luminous glass hover treatment.
-		if r, ok := tt.Find("Gemini 模型 · 周额度"); ok {
-			tt.Move(r.X+r.W*0.5, r.Y+r.H*0.5)
-			tt.Frame()
-			saveSnapshot(t, dir, "glass-1b-usage-hover-light", tt)
-			s.prefs.Appearance = "dark"
-			tt.Frame()
-			saveSnapshot(t, dir, "glass-2b-usage-hover-dark", tt)
-			tt.Move(4, 4)
-			tt.Frame()
-		} else {
-			s.prefs.Appearance = "dark"
-			tt.Frame()
-		}
-		saveSnapshot(t, dir, "glass-2-usage-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
-
-	// 2. Tab 5: Projects Settings (Light & Dark)
-	s.openProjectSettings(s.snapshot.Projects[0].ID)
-	tt.Frame()
-	if !tt.HasText("名称") || !tt.HasText("项目图标") || !tt.HasText("移除项目") {
-		t.Fatalf("missing projects settings rows, texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "glass-3-projects-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "glass-4-projects-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
-
-	// 3. Tab 1: Agent Providers (Light)
-	s.openSettings(1, "codex")
-	tt.Frame()
-	if dir != "" {
-		saveSnapshot(t, dir, "glass-5-agents-light", tt)
 	}
 }

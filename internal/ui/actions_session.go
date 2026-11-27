@@ -393,8 +393,8 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
 		v.promotedRunIDs[r.ID] = true
 	}
 	if s.writes == nil {
-		// Headless/demo mode: simulate Codex live steer promotion or queue front promotion.
-		if active, ok := s.active(t.ID); ok && active.State == domain.Running && t.Runtime == "codex" && active.Kind == "agent" && t.TaskID == "" {
+		// Headless/demo mode: simulate live steer promotion (Codex/AGY) or queue front promotion.
+		if active, ok := s.active(t.ID); ok && active.State == domain.Running && domain.RuntimeSupportsSteer(t.Runtime) && active.Kind == "agent" && t.TaskID == "" {
 			for i := range s.snapshot.Runs {
 				if s.snapshot.Runs[i].ID == r.ID {
 					s.snapshot.Runs[i].State = domain.Cancelled
@@ -657,8 +657,131 @@ func (s *desktop) openWorkspaceTab(page int) {
 		return
 	}
 	s.prefs.ShowWorkspace = true
-	s.page = page
-	s.refreshPanel()
+	s.openWorkspacePage(page)
+}
+
+// dispatchPromptToSession sends a structured prompt (e.g. PR CI fix, review feedback repair,
+// merge conflict resolution, or GitHub Issue task) directly into the active Agent thread.
+func (s *desktop) resolveWorkspaceSessionTarget(targetThreadID string) string {
+	tid := targetThreadID
+	if strings.HasPrefix(tid, "cli-proj:") {
+		projID := strings.TrimPrefix(tid, "cli-proj:")
+		tid = ""
+		if cur, ok := s.current(); ok && (projID == "" || cur.ProjectID == projID) {
+			tid = cur.ID
+		} else {
+			for _, th := range s.snapshot.Threads {
+				if th.ProjectID == projID && !s.isSettled(th.ID) {
+					tid = th.ID
+					break
+				}
+			}
+		}
+	}
+	if tid == "" {
+		if cur, ok := s.current(); ok {
+			tid = cur.ID
+		}
+	}
+	return tid
+}
+
+func (s *desktop) hasActiveRunForWorkspaceTarget(targetThreadID string) bool {
+	tid := s.resolveWorkspaceSessionTarget(targetThreadID)
+	if tid == "" {
+		return false
+	}
+	for _, r := range s.snapshot.Runs {
+		if r.ThreadID != tid {
+			continue
+		}
+		switch r.State {
+		case domain.Queued, domain.Dispatching, domain.Running:
+			return true
+		}
+	}
+	return false
+}
+
+func (s *desktop) dispatchPromptToSession(targetThreadID, text, toastMsg string) bool {
+	return s.dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg, nil)
+}
+
+func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg string, onDone func(ok bool)) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		if onDone != nil {
+			onDone(false)
+		}
+		return false
+	}
+	tid := s.resolveWorkspaceSessionTarget(targetThreadID)
+	if tid == "" {
+		s.newDraft = text
+		s.composingNew = true
+		s.wsExpanded = false
+		if toastMsg != "" {
+			s.pushInfoToast(toastMsg)
+		}
+		if onDone != nil {
+			onDone(true)
+		}
+		return true
+	}
+
+	s.setSettled(tid, false)
+	s.wsExpanded = false
+	v := s.session(tid)
+	if s.writes == nil {
+		newRun := domain.Run{
+			ID:        "run-gh-" + domain.ID()[:8],
+			ThreadID:  tid,
+			Kind:      "agent",
+			State:     domain.Queued,
+			Input:     text,
+			CreatedAt: time.Now().UTC(),
+		}
+		s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+		v.list.ScrollToEnd()
+		if toastMsg != "" {
+			s.pushSaveToast(toastMsg)
+		}
+		if onDone != nil {
+			onDone(true)
+		}
+		return true
+	}
+
+	var sent domain.Run
+	s.call("run.send", app.TextParams{ThreadID: tid, Text: text}, &sent, func(err error) {
+		if err != nil {
+			s.pushErrorToast(err.Error())
+			if onDone != nil {
+				onDone(false)
+			}
+			return
+		}
+		if sent.ID != "" {
+			seen := false
+			for _, existing := range s.snapshot.Runs {
+				if existing.ID == sent.ID {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
+			}
+		}
+		v.list.ScrollToEnd()
+		if toastMsg != "" {
+			s.pushSaveToast(toastMsg)
+		}
+		if onDone != nil {
+			onDone(true)
+		}
+	})
+	return true
 }
 
 func deriveSessionTitle(prompt, fallback string) string {

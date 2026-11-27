@@ -224,12 +224,15 @@ type panelView struct {
 	loaded, saving, listingChanges, binaryDiff bool
 	fileList, changeList                       ui.ListState
 	requestFile                                string
+	mdPreview                                  bool
+	mdPreviewPath                              string
 	terminal                                   *terminal.Terminal
 	terminalThemeKey                           string
 	terminalFontKey                            string
 	attachment, terminalIssue                  string
 	terminalBusy                               bool
 	browser                                    browserView
+	gh                                         ghPanelState
 }
 
 type desktop struct {
@@ -436,6 +439,10 @@ type desktop struct {
 	subagentFilterAgent          string
 	selectedSubagentID           string
 	page                         int
+	wsOpenTabs                   []int
+	wsTabScroll                  ui.ScrollState
+	wsPrevPage                   int
+	wsExpanded                   bool
 	narrowPage                   int
 	narrowSidebarDrawerOpen      bool
 	wsDragActive                 bool
@@ -1255,6 +1262,7 @@ func (s *desktop) closeSessionSidePanels() {
 	s.selectedSubagentID = ""
 	s.subagentFilterAgent = ""
 	s.prefs.ShowWorkspace = false
+	s.wsExpanded = false
 	s.prefs.ShowChecks = false
 	s.imageViewer.open = false
 	s.panelResetAnim = true

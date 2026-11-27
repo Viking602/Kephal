@@ -17,16 +17,97 @@ import (
 	"vortex/internal/workspace"
 )
 
+var defaultAutoRetryBackoffs = []time.Duration{
+	2 * time.Second,
+	5 * time.Second,
+	10 * time.Second,
+}
+
+const autoRetryContinuePrompt = "The previous response was interrupted by a transient network or server error before finishing. Continue directly from where you left off without repeating already-completed work."
+
+func buildMidTurnRetryPrompt(r domain.Run, entries []domain.Entry) (string, bool) {
+	var steps []string
+	for _, e := range entries {
+		if e.RunID != r.ID {
+			continue
+		}
+		if e.Kind != "tool" && e.Kind != "assistant" {
+			continue
+		}
+		summary := strings.TrimSpace(e.Text)
+		if e.Kind == "assistant" && summary == "" {
+			continue
+		}
+		if idx := strings.IndexByte(summary, '\n'); idx >= 0 {
+			summary = strings.TrimSpace(summary[:idx])
+		}
+		if runes := []rune(summary); len(runes) > 160 {
+			summary = string(runes[:160]) + "…"
+		}
+		title := strings.TrimSpace(e.Title)
+		if title == "" {
+			title = e.Kind
+		}
+		line := fmt.Sprintf("- [%s/%s] %s", e.Kind, strings.TrimSpace(e.Status), title)
+		if summary != "" {
+			line += ": " + summary
+		}
+		steps = append(steps, line)
+	}
+	if len(steps) == 0 {
+		return "", false
+	}
+	if len(steps) > 16 {
+		steps = steps[len(steps)-16:]
+	}
+	var b strings.Builder
+	b.WriteString("A transient network or server error interrupted the previous attempt before a session ID was bound.\n")
+	if orig := strings.TrimSpace(r.Input); orig != "" {
+		b.WriteString("\nOriginal request:\n")
+		b.WriteString(orig)
+		b.WriteString("\n")
+	}
+	b.WriteString("\nSteps already executed in the previous attempt:\n")
+	for _, st := range steps {
+		b.WriteString(st)
+		b.WriteByte('\n')
+	}
+	b.WriteString("\n")
+	b.WriteString(autoRetryContinuePrompt)
+	b.WriteString(" Inspect the current workspace state first and do NOT repeat already-completed edits or commands.")
+	return b.String(), true
+}
+
+func (a *App) autoRetryBackoffs() []time.Duration {
+	if a != nil && a.retryBackoffs != nil {
+		return a.retryBackoffs
+	}
+	return defaultAutoRetryBackoffs
+}
+
+func isSingletonEntryID(id string) bool {
+	switch id {
+	case "usage", "turn-changes", "plan", "agy-plan", "codex-plan", "claude-plan":
+		return true
+	default:
+		return false
+	}
+}
+
 type streamSink struct {
-	ctx        context.Context
-	db         *store.Store
-	r          domain.Run
-	source     string
-	onQuota    func(agent.QuotaInfo)
-	onProgress func(agent.Update)
-	mu         sync.Mutex
-	batch      []store.Update
-	err        error
+	ctx            context.Context
+	db             *store.Store
+	r              domain.Run
+	source         string
+	onQuota        func(agent.QuotaInfo)
+	onProgress     func(agent.Update)
+	mu               sync.Mutex
+	batch            []store.Update
+	err              error
+	boundSessionID   string
+	madeProgress     bool
+	hadActionOrReply bool
+	attemptPrefix    string
 }
 
 func (s *streamSink) ReportQuota(q agent.QuotaInfo) {
@@ -36,6 +117,11 @@ func (s *streamSink) ReportQuota(q agent.QuotaInfo) {
 }
 
 func (s *streamSink) Bound(id, model string) error {
+	if strings.TrimSpace(id) != "" {
+		s.mu.Lock()
+		s.boundSessionID = strings.TrimSpace(id)
+		s.mu.Unlock()
+	}
 	return s.db.Bind(s.ctx, s.r, id, model)
 }
 
@@ -43,7 +129,42 @@ func (s *streamSink) Started(id string) error {
 	return s.db.Started(s.ctx, s.r, id, s.source)
 }
 
+func (s *streamSink) setAttemptPrefix(prefix string) {
+	s.mu.Lock()
+	s.attemptPrefix = prefix
+	s.mu.Unlock()
+}
+
+func (s *streamSink) progressSnapshot() (sessionID string, madeProgress bool, hadActionOrReply bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.boundSessionID, s.madeProgress, s.hadActionOrReply
+}
+
 func (s *streamSink) Update(u agent.Update) error {
+	s.mu.Lock()
+	prefix := s.attemptPrefix
+	if prefix != "" && u.ID != "" && u.Kind != "steer" && !isSingletonEntryID(u.ID) {
+		u.ID = prefix + u.ID
+	}
+	if (u.Kind == "tool" && (strings.TrimSpace(u.Text) != "" || strings.TrimSpace(u.Title) != "")) ||
+		(u.Kind == "assistant" && strings.TrimSpace(u.Text) != "") {
+		s.madeProgress = true
+		s.hadActionOrReply = true
+	} else if (u.Kind == "reasoning" || u.Kind == "plan") && strings.TrimSpace(u.Text) != "" {
+		s.madeProgress = true
+	}
+	s.mu.Unlock()
+	return s.pushUpdate(u)
+}
+
+// UpdateRaw records host-emitted timeline events (such as retry diagnostics or turn changes)
+// without applying per-retry adapter ID prefixes or altering adapter progress tracking.
+func (s *streamSink) UpdateRaw(u agent.Update) error {
+	return s.pushUpdate(u)
+}
+
+func (s *streamSink) pushUpdate(u agent.Update) error {
 	if s.onProgress != nil {
 		s.onProgress(u)
 	}
@@ -196,43 +317,158 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				}()
 			}
 		}
-		outcome = adapter.Execute(ctx, spec, sink, controls)
-		if r.Kind == "agent" && outcome.State == domain.Failed && outcome.SessionNotFound &&
-			t.ProviderID != "" && ctx.Err() == nil && !a.isStopping() {
-			if sm, ok := adapter.(agent.SessionManager); ok {
-				sm.EvictThread(t.ID)
-			}
-			missingID := t.ProviderID
-			if recovered, rerr := a.db.ResetProviderSession(journal, r, missingID); rerr == nil {
-				slog.Warn("provider session not found; recovering on a fresh session",
-					"runtime", t.Runtime, "thread", t.ID, "missing_session", missingID)
-				notice, _ := json.Marshal(map[string]any{
-					"message": fmt.Sprintf("Previous %s session %s was not found locally; continuing in a fresh session with prior conversation history.",
-						runtimeDisplayName(t.Runtime), missingID),
-				})
-				_ = sink.Update(agent.Update{
-					ID:     "session-recover-" + r.ID,
-					Kind:   "event",
-					Title:  "status",
-					Status: "completed",
-					Text:   string(notice),
-				})
-				t = recovered
-				spec.Thread = recovered
-				spec.Run = r
-				if bridged, ok := a.prepareSessionInput(recovered, r); ok {
-					spec.Run.Input = bridged
+		runAttempt := func(attemptSpec agent.Spec) agent.Outcome {
+			out := adapter.Execute(ctx, attemptSpec, sink, controls)
+			if r.Kind == "agent" && out.State == domain.Failed && out.SessionNotFound &&
+				attemptSpec.Thread.ProviderID != "" && ctx.Err() == nil && !a.isStopping() {
+				if sm, ok := adapter.(agent.SessionManager); ok {
+					sm.EvictThread(attemptSpec.Thread.ID)
 				}
-				spec.Run.Input = a.appendSharedWorkspaceContext(ctx, recovered, spec.Run.Input)
-				spec.Run.Input = a.appendInteractiveAskContext(recovered, hasWorkspaceMCP, spec.Run.Input)
-				outcome = adapter.Execute(ctx, spec, sink, controls)
+				missingID := attemptSpec.Thread.ProviderID
+				if recovered, rerr := a.db.ResetProviderSession(journal, r, missingID); rerr == nil {
+					slog.Warn("provider session not found; recovering on a fresh session",
+						"runtime", attemptSpec.Thread.Runtime, "thread", attemptSpec.Thread.ID, "missing_session", missingID)
+					notice, _ := json.Marshal(map[string]any{
+						"message": fmt.Sprintf("Previous %s session %s was not found locally; continuing in a fresh session with prior conversation history.",
+							runtimeDisplayName(attemptSpec.Thread.Runtime), missingID),
+					})
+					_ = sink.UpdateRaw(agent.Update{
+						ID:     "session-recover-" + r.ID,
+						Kind:   "event",
+						Title:  "status",
+						Status: "completed",
+						Text:   string(notice),
+					})
+					t = recovered
+					recSpec := attemptSpec
+					recSpec.Thread = recovered
+					recSpec.Run = r
+					if bridged, ok := a.prepareSessionInput(recovered, r); ok {
+						recSpec.Run.Input = bridged
+					}
+					recSpec.Run.Input = a.appendSharedWorkspaceContext(ctx, recovered, recSpec.Run.Input)
+					recSpec.Run.Input = a.appendInteractiveAskContext(recovered, hasWorkspaceMCP, recSpec.Run.Input)
+					out = adapter.Execute(ctx, recSpec, sink, controls)
+				}
 			}
+			return out
 		}
+
+		outcome = runAttempt(spec)
+
+		if r.Kind == "agent" {
+			backoffs := a.autoRetryBackoffs()
+			for retryAttempt := 1; retryAttempt <= len(backoffs); retryAttempt++ {
+				if !agent.ShouldAutoRetry(outcome) || ctx.Err() != nil || a.isStopping() {
+					break
+				}
+				delay := backoffs[retryAttempt-1]
+				retryID := fmt.Sprintf("auto-retry-%d", retryAttempt)
+				reason := compactRetryReason(outcome.Detail)
+				emitRetryDiag := func(status, msg string, willRetry bool) {
+					payload, _ := json.Marshal(map[string]any{
+						"message":     msg,
+						"attempt":     retryAttempt,
+						"maxAttempts": len(backoffs),
+						"willRetry":   willRetry,
+						"error":       outcome.Detail,
+					})
+					_ = sink.UpdateRaw(agent.Update{
+						ID:     retryID,
+						Kind:   "diagnostic",
+						Title:  "retry",
+						Status: status,
+						Text:   string(payload),
+					})
+					_ = sink.flush()
+				}
+
+				slog.Warn("transient agent error; scheduling automatic retry",
+					"runtime", t.Runtime, "thread", t.ID, "run", r.ID,
+					"attempt", retryAttempt, "max_attempts", len(backoffs), "delay", delay, "detail", outcome.Detail)
+				emitRetryDiag("warning",
+					fmt.Sprintf("%s · retrying in %s (%d/%d)", reason, formatRetryDelay(delay), retryAttempt, len(backoffs)),
+					true)
+
+				if waitAutoRetryDelay(ctx, delay, controls, a.isStopping) {
+					emitRetryDiag("cancelled", "Stopped during automatic retry.", false)
+					outcome = agent.Result(domain.Interrupted, "Stopped during automatic retry.")
+					break
+				}
+				if ctx.Err() != nil || a.isStopping() {
+					break
+				}
+
+				emitRetryDiag("warning", fmt.Sprintf("Retrying automatically (%d/%d)…", retryAttempt, len(backoffs)), true)
+
+				if retryAttempt >= 2 {
+					if sm, ok := adapter.(agent.SessionManager); ok {
+						sm.EvictThread(t.ID)
+					}
+				}
+				if latest, lerr := a.db.Thread(t.ID); lerr == nil {
+					t = latest
+				}
+				_ = sink.flush()
+				boundSess, madeProgress, hadActionOrReply := sink.progressSnapshot()
+				if t.ProviderID == "" && boundSess != "" {
+					t.ProviderID = boundSess
+				}
+
+				retrySpec := spec
+				retrySpec.Thread = t
+				if madeProgress && t.ProviderID != "" {
+					retrySpec.Run = r
+					retrySpec.Run.Input = autoRetryContinuePrompt
+					retrySpec.Run.Attachments = nil
+					retrySpec.Run.Skills = nil
+				} else if hadActionOrReply {
+					// Tools/output already ran during the failed attempt without a bound
+					// provider session; NEVER resend the raw original prompt (which would
+					// repeat side effects). Bridge recorded mid-turn progress instead.
+					// (Reasoning/plan-only progress without a bound session has no side
+					// effects, so falling through to resend the original spec is safe.)
+					entries, terr := a.db.ThreadTimeline(t.ID)
+					recoveryPrompt, ok := buildMidTurnRetryPrompt(r, entries)
+					if terr != nil || !ok {
+						emitRetryDiag("failed", "Cannot safely auto-retry after partial progress without a bound session.", false)
+						break
+					}
+					retrySpec.Run = r
+					retrySpec.Run.Input = recoveryPrompt
+					retrySpec.Run.Attachments = nil
+					retrySpec.Run.Skills = nil
+					retrySpec.Run.Input = a.appendSharedWorkspaceContext(ctx, t, retrySpec.Run.Input)
+					retrySpec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, retrySpec.Run.Input)
+				}
+
+				sink.setAttemptPrefix(fmt.Sprintf("r%d/", retryAttempt))
+				outcome = runAttempt(retrySpec)
+
+				switch outcome.State {
+				case domain.Completed:
+					emitRetryDiag("completed", fmt.Sprintf("Recovered on automatic retry (%d/%d)", retryAttempt, len(backoffs)), false)
+				case domain.Failed:
+					if !agent.ShouldAutoRetry(outcome) || retryAttempt == len(backoffs) {
+						emitRetryDiag("failed", fmt.Sprintf("Automatic retry failed (%d/%d): %s", retryAttempt, len(backoffs), compactRetryReason(outcome.Detail)), false)
+					} else {
+						emitRetryDiag("warning", fmt.Sprintf("Retry %d/%d failed: %s", retryAttempt, len(backoffs), compactRetryReason(outcome.Detail)), true)
+					}
+				default:
+					emitRetryDiag("completed", fmt.Sprintf("Retry %d/%d stopped", retryAttempt, len(backoffs)), false)
+				}
+				if outcome.State != domain.Failed {
+					break
+				}
+			}
+			sink.setAttemptPrefix("")
+		}
+
 		if r.Kind == "agent" && turnBase.HasGit {
 			diffCtx, cancelDiff := context.WithTimeout(journal, 5*time.Second)
 			if tc, err := workspace.DiffTurn(diffCtx, turnBase); err == nil && len(tc.Files) > 0 {
 				if payload := domain.FormatTurnChanges(tc); payload != "" {
-					_ = sink.Update(agent.Update{
+					_ = sink.UpdateRaw(agent.Update{
 						ID:     "turn-changes",
 						Kind:   "changes",
 						Title:  "Changed files",
@@ -286,7 +522,68 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		slog.Error("persist terminal state", "run", r.ID, "error", err)
 	}
 	if trackQuotaProgress {
-		a.onTaskFinished(source, outcome.State)
+		if outcome.State == domain.Failed && agent.IsAuthOrVerificationError(outcome.Detail) {
+			a.onTaskAuthFailure(source)
+		} else {
+			a.onTaskFinished(source, outcome.State)
+		}
+	}
+}
+
+func compactRetryReason(detail string) string {
+	s := strings.TrimSpace(detail)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if s == "" {
+		return "transient network error"
+	}
+	if len(s) > 120 {
+		return strings.TrimSpace(s[:117]) + "…"
+	}
+	return s
+}
+
+func formatRetryDelay(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", max(1, d.Milliseconds()))
+	}
+	return fmt.Sprintf("%ds", int(d.Round(time.Second)/time.Second))
+}
+
+func waitAutoRetryDelay(ctx context.Context, delay time.Duration, controls <-chan agent.Control, isStopping func() bool) bool {
+	if controls != nil {
+		for {
+			select {
+			case c := <-controls:
+				if c.Kind == "cancel" {
+					return true
+				}
+			default:
+				goto waitTimer
+			}
+		}
+	}
+waitTimer:
+	if delay <= 0 {
+		return false
+	}
+	if ctx.Err() != nil || (isStopping != nil && isStopping()) {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return false
+		case <-ctx.Done():
+			return false
+		case c := <-controls:
+			if c.Kind == "cancel" {
+				return true
+			}
+		}
 	}
 }
 

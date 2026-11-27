@@ -4,7 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
 )
@@ -35,38 +39,210 @@ func (s *Store) Events(ctx context.Context, after int64) ([]domain.Event, error)
 const (
 	historyPage       = 240
 	historyRunSnapCap = 600
+	deltaPageCap      = 1000
+	compactToolLimit  = 2048
+	compactFieldLimit = 384
+	compactOutputCap  = 1024
 )
 
+// TimelineOptions configures bounded, incremental, or compact timeline queries
+// for bandwidth-constrained remote/mobile clients while preserving full PC defaults
+// when zero-valued.
+type TimelineOptions struct {
+	Limit      int   // max entries per page (0 = default historyPage)
+	MaxTurns   int   // if > 0, keep at most the newest MaxTurns distinct RunIDs
+	AfterSeq   int64 // if > 0, delta sync returning only entries with seq > AfterSeq
+	Compact    bool  // if true, trim oversized tool payloads while keeping metadata JSON valid
+	SkipExtras bool  // if true, do not auto-bundle ExtraTimelines of unrelated active threads
+}
+
+func truncateUTF8Head(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func truncateUTF8Tail(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func compactToolEntry(e domain.Entry) domain.Entry {
+	if e.Kind != "tool" {
+		return e
+	}
+	if len(e.Text) > compactToolLimit {
+		trimmed := strings.TrimSpace(e.Text)
+		compacted := false
+		if strings.HasPrefix(trimmed, "{") {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj) > 0 {
+				changed := false
+				for k, v := range obj {
+					if str, ok := v.(string); ok && len(str) > compactFieldLimit {
+						obj[k] = truncateUTF8Head(str, compactFieldLimit) + "\n… [已折叠]"
+						changed = true
+					}
+				}
+				if changed {
+					if b, merr := json.Marshal(obj); merr == nil {
+						e.Text = string(b)
+						compacted = true
+					}
+				}
+			}
+		}
+		if !compacted {
+			e.Text = truncateUTF8Head(e.Text, compactOutputCap) + "\n… [已折叠完整输出]"
+		}
+	}
+	if len(e.OutputHead) > compactOutputCap {
+		e.OutputHead = truncateUTF8Head(e.OutputHead, compactOutputCap)
+	}
+	if len(e.OutputTail) > compactOutputCap {
+		e.OutputTail = truncateUTF8Tail(e.OutputTail, compactOutputCap)
+	}
+	return e
+}
+
+func compactEntries(rows []domain.Entry) []domain.Entry {
+	for i := range rows {
+		if rows[i].Kind == "tool" {
+			rows[i] = compactToolEntry(rows[i])
+		}
+	}
+	return rows
+}
+
+func trimToRecentTurns(rows []domain.Entry, maxTurns int) []domain.Entry {
+	if maxTurns <= 0 || len(rows) == 0 {
+		return rows
+	}
+	seenRuns := make(map[string]struct{}, maxTurns)
+	cutIdx := 0
+	for i := len(rows) - 1; i >= 0; i-- {
+		rid := rows[i].RunID
+		if rid == "" {
+			continue
+		}
+		if _, ok := seenRuns[rid]; !ok {
+			if len(seenRuns) >= maxTurns {
+				cutIdx = i + 1
+				break
+			}
+			seenRuns[rid] = struct{}{}
+		}
+	}
+	if cutIdx > 0 && cutIdx < len(rows) {
+		return rows[cutIdx:]
+	}
+	return rows
+}
+
 func timeline(q reader, thread string, before int64) ([]domain.Entry, bool, error) {
-	if before == 0 {
-		before = 1<<63 - 1
+	return timelineWithOptions(q, thread, before, TimelineOptions{})
+}
+
+func timelineWithOptions(q reader, thread string, before int64, opts TimelineOptions) ([]domain.Entry, bool, error) {
+	if thread == "" {
+		return []domain.Entry{}, false, nil
 	}
-	rows, err := many[domain.Entry](q, `SELECT data FROM (
-		SELECT seq,data FROM timeline WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?
-	) ORDER BY seq`, thread, before, historyPage+1)
-	if err != nil {
-		return nil, false, err
-	}
-	if len(rows) <= historyPage {
-		return rows, false, nil
-	}
-	// Keep the newest historyPage entries, then extend backwards through the
-	// oldest included RunID so a single turn with many tool calls is never
-	// split in half (hiding the user's prompt or earlier tool steps behind
-	// "Load earlier messages").
-	rows = rows[1:]
-	if oldestRun := rows[0].RunID; oldestRun != "" {
-		extra, err := many[domain.Entry](q, `SELECT data FROM (
-			SELECT seq,data FROM timeline
-			WHERE thread_id=? AND seq<? AND json_extract(data,'$.RunID')=?
-			ORDER BY seq DESC LIMIT ?
-		) ORDER BY seq`, thread, rows[0].Seq, oldestRun, historyRunSnapCap)
+	// Delta sync: return only entries with seq > AfterSeq.
+	if opts.AfterSeq > 0 {
+		rows, err := many[domain.Entry](q, `SELECT data FROM timeline
+			WHERE thread_id=? AND seq>? ORDER BY seq LIMIT ?`, thread, opts.AfterSeq, deltaPageCap)
 		if err != nil {
 			return nil, false, err
 		}
-		if len(extra) > 0 {
-			rows = append(extra, rows...)
+		if opts.Compact {
+			rows = compactEntries(rows)
 		}
+		return rows, false, nil
+	}
+
+	if before == 0 {
+		before = 1<<63 - 1
+	}
+	pageLimit := historyPage
+	if opts.Limit > 0 && opts.Limit < historyPage {
+		pageLimit = opts.Limit
+	}
+	// When capping by turns, fetch enough raw rows locally so a multi-tool turn stays intact
+	// before trimming cleanly to the newest `MaxTurns` turns.
+	queryLimit := pageLimit
+	if opts.MaxTurns > 0 && queryLimit < 160 {
+		queryLimit = 160
+	}
+
+	rows, err := many[domain.Entry](q, `SELECT data FROM (
+		SELECT seq,data FROM timeline WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?
+	) ORDER BY seq`, thread, before, queryLimit+1)
+	if err != nil {
+		return nil, false, err
+	}
+
+	hadMoreRaw := len(rows) > queryLimit
+	if hadMoreRaw {
+		rows = rows[1:]
+		// Keep the oldest included RunID complete so a single turn with many tool calls
+		// is never split in half (hiding the user's prompt behind "Load earlier messages").
+		if oldestRun := rows[0].RunID; oldestRun != "" {
+			// Skip snapping if MaxTurns will immediately drop this oldest run anyway.
+			needSnap := true
+			if opts.MaxTurns > 0 {
+				distinctRuns := make(map[string]struct{}, opts.MaxTurns+1)
+				for _, r := range rows {
+					if r.RunID != "" {
+						distinctRuns[r.RunID] = struct{}{}
+					}
+				}
+				if len(distinctRuns) > opts.MaxTurns {
+					needSnap = false
+				}
+			}
+			if needSnap {
+				extra, err := many[domain.Entry](q, `SELECT data FROM (
+					SELECT seq,data FROM timeline
+					WHERE thread_id=? AND seq<? AND json_extract(data,'$.RunID')=?
+					ORDER BY seq DESC LIMIT ?
+				) ORDER BY seq`, thread, rows[0].Seq, oldestRun, historyRunSnapCap)
+				if err != nil {
+					return nil, false, err
+				}
+				if len(extra) > 0 {
+					rows = append(extra, rows...)
+				}
+			}
+		}
+	}
+
+	trimmedByTurns := false
+	if opts.MaxTurns > 0 {
+		prevLen := len(rows)
+		rows = trimToRecentTurns(rows, opts.MaxTurns)
+		trimmedByTurns = len(rows) < prevLen
+	}
+
+	if opts.Compact {
+		rows = compactEntries(rows)
+	}
+
+	if len(rows) == 0 {
+		return rows, false, nil
+	}
+	if !hadMoreRaw && !trimmedByTurns {
+		return rows, false, nil
 	}
 	var older int
 	if err := q.QueryRow(`SELECT 1 FROM timeline WHERE thread_id=? AND seq<? LIMIT 1`, thread, rows[0].Seq).Scan(&older); err != nil {
@@ -80,6 +256,17 @@ func timeline(q reader, thread string, before int64) ([]domain.Entry, bool, erro
 
 func (s *Store) History(thread string, before int64) ([]domain.Entry, bool, error) {
 	return timeline(s.db, thread, before)
+}
+
+func (s *Store) HistoryWithOptions(thread string, before int64, opts TimelineOptions) ([]domain.Entry, bool, error) {
+	return timelineWithOptions(s.db, thread, before, opts)
+}
+
+func (s *Store) TimelineEntry(thread, entryID string) (domain.Entry, error) {
+	if thread != "" {
+		return one[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? AND id=?", thread, entryID)
+	}
+	return one[domain.Entry](s.db, "SELECT data FROM timeline WHERE id=?", entryID)
 }
 
 func (s *Store) ThreadTimeline(thread string) ([]domain.Entry, error) {
@@ -122,10 +309,14 @@ func backfillRunTimings(q reader, runs []domain.Run) {
 }
 
 func (s *Store) Snapshot(ctx context.Context, thread string) (domain.Snapshot, error) {
-	return s.SnapshotWithExtras(ctx, thread, nil)
+	return s.SnapshotWithOptions(ctx, thread, nil, TimelineOptions{})
 }
 
 func (s *Store) SnapshotWithExtras(ctx context.Context, thread string, extraThreads []string) (domain.Snapshot, error) {
+	return s.SnapshotWithOptions(ctx, thread, extraThreads, TimelineOptions{})
+}
+
+func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThreads []string, opts TimelineOptions) (domain.Snapshot, error) {
 	var out domain.Snapshot
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -157,13 +348,12 @@ func (s *Store) SnapshotWithExtras(ctx context.Context, thread string, extraThre
 		return out, err
 	}
 	backfillRunTimings(tx, out.Runs)
-	out.Timeline, out.HasOlder, err = timeline(tx, thread, 0)
+	out.Timeline, out.HasOlder, err = timelineWithOptions(tx, thread, 0, opts)
 	if err != nil {
 		return out, err
 	}
 	// Include timelines for every non-selected thread that is actively running or
-	// explicitly reported dirty by recent events, so background sessions keep
-	// streaming smoothly in memory and never bulk-dump when the user switches back.
+	// explicitly reported dirty by recent events, unless the caller opted out via SkipExtras.
 	const maxExtraTimelines = 16
 	extraSet := make(map[string]struct{}, len(extraThreads)+4)
 	extraOrder := make([]string, 0, len(extraThreads)+4)
@@ -177,19 +367,23 @@ func (s *Store) SnapshotWithExtras(ctx context.Context, thread string, extraThre
 		extraSet[tid] = struct{}{}
 		extraOrder = append(extraOrder, tid)
 	}
-	for _, r := range out.Runs {
-		switch r.State {
-		case domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
-			addExtra(r.ThreadID)
+	if !opts.SkipExtras {
+		for _, r := range out.Runs {
+			switch r.State {
+			case domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
+				addExtra(r.ThreadID)
+			}
 		}
 	}
 	for _, tid := range extraThreads {
 		addExtra(tid)
 	}
 	if len(extraOrder) > 0 {
+		extraOpts := opts
+		extraOpts.AfterSeq = 0
 		out.ExtraTimelines = make(map[string]domain.ThreadTimeline, len(extraOrder))
 		for _, tid := range extraOrder {
-			entries, hasOlder, terr := timeline(tx, tid, 0)
+			entries, hasOlder, terr := timelineWithOptions(tx, tid, 0, extraOpts)
 			if terr != nil {
 				return out, terr
 			}

@@ -393,7 +393,7 @@ func (c *Command) Steer(runID, entryID, text string) (domain.Run, error) {
 	if err != nil {
 		return r, err
 	}
-	if r.State != domain.Running || r.ProviderID == "" || t.Runtime != "codex" || r.Kind != "agent" || t.TaskID != "" {
+	if r.State != domain.Running || r.ProviderID == "" || !domain.RuntimeSupportsSteer(t.Runtime) || r.Kind != "agent" || t.TaskID != "" {
 		return r, domain.ErrConflict
 	}
 	err = updateEntry(c.tx, r, "host", Update{ID: entryID, Kind: "steer", Text: text, Status: "dispatching"})

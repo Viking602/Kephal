@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"time"
@@ -13,13 +14,40 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func isIPCNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, domain.ErrNotFound) {
+		return true
+	}
+	var rpcErr *ipc.Error
+	if errors.As(err, &rpcErr) && rpcErr.Code == "not_found" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(err.Error()), domain.ErrNotFound.Error())
+}
+
+func isIPCConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, domain.ErrConflict) {
+		return true
+	}
+	var rpcErr *ipc.Error
+	return errors.As(err, &rpcErr) && rpcErr.Code == "conflict"
+}
+
 type cliPTYClientView struct {
-	term       *terminal.Terminal
-	attachment string
-	busy       bool
-	issue      string
-	themeKey   string
-	fontKey    string
+	term         *terminal.Terminal
+	attachment   string
+	busy         bool
+	closed       bool
+	attachCancel context.CancelFunc
+	issue        string
+	themeKey     string
+	fontKey      string
 }
 
 type cliPTYConn struct {
@@ -49,7 +77,7 @@ func (c *cliPTYConn) Read(b []byte) (int, error) {
 		p.After = c.after
 		var f app.TerminalFrame
 		if err := c.client.Call(c.ctx, "tern.pty.frame", "", p, &f); err != nil {
-			if c.ctx.Err() == nil {
+			if c.ctx.Err() == nil && !isIPCNotFound(err) {
 				c.report(err)
 			}
 			return 0, io.EOF
@@ -107,20 +135,23 @@ func (s *desktop) cliPTYView(blockID string) *cliPTYClientView {
 }
 
 func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
-	if !strings.HasPrefix(blockID, "vpty-") || s.ctx == nil {
+	if !strings.HasPrefix(blockID, "vpty-") || s.ctx == nil || s.isBlockClosing(blockID) {
 		return
 	}
 	pv := s.cliPTYView(blockID)
-	if pv.busy || pv.term != nil {
+	if pv.busy || pv.term != nil || pv.closed {
 		return
 	}
+	attachCtx, attachCancel := context.WithCancel(s.ctx)
 	pv.busy = true
+	pv.attachCancel = attachCancel
 	pv.issue = ""
 	preset := s.prefs.Theme
 	codeFont := s.codeFontFamily()
 	go func() {
+		defer attachCancel()
 		params := app.CLITerminalPTYParams{BlockID: blockID, Attachment: domain.ID()}
-		err := s.client.Call(s.ctx, "tern.pty.attach", "", params, nil)
+		err := s.client.Call(attachCtx, "tern.pty.attach", "", params, nil)
 		var term *terminal.Terminal
 		if err == nil {
 			ctx, cancel := context.WithCancel(s.ctx)
@@ -152,7 +183,25 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 		}
 		s.post(func() {
 			pv.busy = false
+			pv.attachCancel = nil
+			// If the tab was closed while attach was in flight, clean up silently
+			// without leaking the terminal or flashing a stale "record not found" toast.
+			if pv.closed || s.isBlockClosing(blockID) || s.workbench.cliPTYs[blockID] != pv {
+				if term != nil {
+					_ = term.Close()
+				}
+				return
+			}
 			if err != nil {
+				if attachCtx.Err() != nil {
+					return
+				}
+				if isIPCNotFound(err) {
+					// Tab exited or was closed on the daemon concurrently; resync tabs quietly.
+					s.releaseCLIBuiltinPTY(blockID)
+					s.refreshTernStatus()
+					return
+				}
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -169,8 +218,14 @@ func (s *desktop) releaseCLIBuiltinPTY(blockID string) {
 		return
 	}
 	if pv, ok := s.workbench.cliPTYs[blockID]; ok {
+		pv.closed = true
+		if pv.attachCancel != nil {
+			pv.attachCancel()
+			pv.attachCancel = nil
+		}
 		if pv.term != nil {
 			_ = pv.term.Close()
+			pv.term = nil
 		}
 		delete(s.workbench.cliPTYs, blockID)
 	}
@@ -178,8 +233,16 @@ func (s *desktop) releaseCLIBuiltinPTY(blockID string) {
 
 func (s *desktop) closeAllCLIBuiltinPTYs() {
 	for id, pv := range s.workbench.cliPTYs {
-		if pv != nil && pv.term != nil {
-			_ = pv.term.Close()
+		if pv != nil {
+			pv.closed = true
+			if pv.attachCancel != nil {
+				pv.attachCancel()
+				pv.attachCancel = nil
+			}
+			if pv.term != nil {
+				_ = pv.term.Close()
+				pv.term = nil
+			}
 		}
 		delete(s.workbench.cliPTYs, id)
 	}

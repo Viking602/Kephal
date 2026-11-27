@@ -31,9 +31,17 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd.WaitDelay = 2 * time.Second
 	platform.Hide(cmd)
 	var output, stderr bytes.Buffer
-	cmd.Stdout = &boundedWriter{Writer: &output, remaining: gitOutputLimit}
-	cmd.Stderr = &boundedWriter{Writer: &stderr, remaining: 8 << 10}
+	stdout := &boundedWriter{Writer: &output, remaining: gitOutputLimit}
+	cmd.Stdout = stdout
+	cmd.Stderr = &boundedWriter{Writer: &stderr, remaining: 8 << 10, discardOverflow: true}
 	if err := cmd.Run(); err != nil {
+		if stdout.exceeded {
+			// When boundedWriter returns errGitOutputLimit, os/exec closes the stdout pipe
+			// and git may exit with SIGPIPE ("signal: broken pipe") before Wait() inspects
+			// the stdout copy error. Surface errGitOutputLimit deterministically so callers
+			// can fall back (e.g. drop --binary or switch to --stat).
+			return nil, fmt.Errorf("git %s: %w", args[0], errGitOutputLimit)
+		}
 		if stderr.Len() != 0 {
 			return nil, fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(stderr.String()))
 		}
@@ -58,15 +66,25 @@ func removeGitOverrides(env []string) []string {
 
 type boundedWriter struct {
 	io.Writer
-	remaining int
+	remaining       int
+	exceeded        bool
+	discardOverflow bool
 }
 
 func (b *boundedWriter) Write(p []byte) (int, error) {
-	if len(p) > b.remaining {
-		return 0, errGitOutputLimit
+	if len(p) <= b.remaining {
+		b.remaining -= len(p)
+		return b.Writer.Write(p)
 	}
-	b.remaining -= len(p)
-	return b.Writer.Write(p)
+	b.exceeded = true
+	if b.discardOverflow {
+		if b.remaining > 0 {
+			_, _ = b.Writer.Write(p[:b.remaining])
+			b.remaining = 0
+		}
+		return len(p), nil
+	}
+	return 0, errGitOutputLimit
 }
 
 func PathKey(path string) string {

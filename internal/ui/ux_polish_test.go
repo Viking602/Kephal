@@ -272,13 +272,13 @@ func TestCoalesceConsecutiveSameFileEdits(t *testing.T) {
 	}, 760, 480)
 	tt.Frame()
 	joined := strings.Join(tt.Texts(), " | ")
-	if !strings.Contains(joined, "×6") {
-		t.Fatalf("expected expanded merged edit row to show ×6, texts=%q", joined)
+	if !strings.Contains(joined, "· 6 次修改") {
+		t.Fatalf("expected expanded merged edit row to show '· 6 次修改', texts=%q", joined)
 	}
 	stepRows[0].tools = append(stepRows[0].tools, mkEdit(12, "ed-c7", "/repo/internal/agent/codex.go", "oldG", "newG1", "completed"))
 	tt.Frame()
 	joined2 := strings.Join(tt.Texts(), " | ")
-	if !strings.Contains(joined2, "×7") {
-		t.Fatalf("expected growing merged edit row to stay expanded and update to ×7, texts=%q", joined2)
+	if !strings.Contains(joined2, "· 7 次修改") {
+		t.Fatalf("expected growing merged edit row to stay expanded and update to '· 7 次修改', texts=%q", joined2)
 	}
 }

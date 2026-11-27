@@ -83,15 +83,17 @@ type Status struct {
 
 // SpawnParams configures a new persistent agent tab inside CLI Mode.
 type SpawnParams struct {
-	Name          string   `json:"name"`
-	AgentKind     string   `json:"agent_kind"`
-	Cwd           string   `json:"cwd"`
-	InitialPrompt string   `json:"initial_prompt,omitempty"`
-	TaskFile      string   `json:"task_file,omitempty"`
-	SessionName   string   `json:"session_name,omitempty"`
-	Command       []string `json:"command,omitempty"`
-	HostOverride  string   `json:"host_override,omitempty"`
-	ShellOverride string   `json:"shell_override,omitempty"`
+	Name          string           `json:"name"`
+	AgentKind     string           `json:"agent_kind"`
+	Cwd           string           `json:"cwd"`
+	InitialPrompt string           `json:"initial_prompt,omitempty"`
+	TaskFile      string           `json:"task_file,omitempty"`
+	SessionName   string           `json:"session_name,omitempty"`
+	Command       []string         `json:"command,omitempty"`
+	HostOverride  string           `json:"host_override,omitempty"`
+	ShellOverride string           `json:"shell_override,omitempty"`
+	Launch        *AgentLaunchSpec `json:"-"` // internal isolation/runtime overrides
+	ExtraEnv      []string         `json:"-"` // internal process-level runtime env overrides (KEY=VAL)
 }
 
 // SendParams delivers keyboard text, key chords, or bracketed paste to a Tern block.
@@ -121,6 +123,7 @@ type Manager struct {
 	lastSpawnedBlock string
 	defaultCwd       string
 	cliConfig        domain.CLITerminalConfig
+	spawnHook        func(context.Context, SpawnParams) (AgentTab, error)
 	closed           bool
 
 	dagMu    sync.RWMutex
@@ -152,6 +155,15 @@ func (m *Manager) Config() domain.CLITerminalConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return domain.NormalizeCLITerminalConfig(m.cliConfig)
+}
+
+// SetTabSpawner registers a host-level spawner (e.g. App.spawnCLITab) used when
+// portal/DAG endpoints launch an agent tab, ensuring configured terminal hosts and
+// zero-intrusive Agent CLI isolation apply uniformly.
+func (m *Manager) SetTabSpawner(fn func(context.Context, SpawnParams) (AgentTab, error)) {
+	m.mu.Lock()
+	m.spawnHook = fn
+	m.mu.Unlock()
 }
 
 func (m *Manager) isManagedSession(name string) bool {
@@ -304,11 +316,49 @@ func (m *Manager) prepareTernShellConfigDir(sh ResolvedShell) (string, error) {
 	return cfgDir, nil
 }
 
+func mergeProcessEnvOverrides(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := append([]string(nil), base...)
+	for _, raw := range extra {
+		k, _, ok := strings.Cut(raw, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			continue
+		}
+		replaced := false
+		for i, existing := range out {
+			ek, _, hasEq := strings.Cut(existing, "=")
+			if !hasEq {
+				continue
+			}
+			same := ek == k
+			if runtime.GOOS == "windows" {
+				same = strings.EqualFold(ek, k)
+			}
+			if same {
+				out[i] = raw
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
 func (m *Manager) runTern(ctx context.Context, args ...string) ([]byte, error) {
-	return m.runTernWithConfigDir(ctx, "", args...)
+	return m.runTernWithConfigDirAndEnv(ctx, "", nil, args...)
 }
 
 func (m *Manager) runTernWithConfigDir(ctx context.Context, overrideConfigDir string, args ...string) ([]byte, error) {
+	return m.runTernWithConfigDirAndEnv(ctx, overrideConfigDir, nil, args...)
+}
+
+func (m *Manager) runTernWithConfigDirAndEnv(ctx context.Context, overrideConfigDir string, extraEnv []string, args ...string) ([]byte, error) {
 	bin, err := m.resolveBinary()
 	if err != nil {
 		return nil, fmt.Errorf("tern CLI not found in PATH: %w", err)
@@ -316,7 +366,7 @@ func (m *Manager) runTernWithConfigDir(ctx context.Context, overrideConfigDir st
 	cmdCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, bin, args...)
-	cmd.Env = m.commandEnvWithConfigDir(overrideConfigDir)
+	cmd.Env = mergeProcessEnvOverrides(m.commandEnvWithConfigDir(overrideConfigDir), extraEnv)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -786,6 +836,139 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 	}, nil
 }
 
+// writeEphemeralTernEnvFile writes user-configured runtime env vars (such as API keys
+// or proxies) to a 0600 owner-only one-shot file formatted for the target shell dialect.
+// The Tern pane shell sources and immediately deletes this file before exec'ing the agent,
+// so secrets reach daemon-hosted Tern tabs without appearing in command-line arguments.
+func writeEphemeralTernEnvFile(dataDir string, sh ResolvedShell, extraEnv []string) (string, []string, error) {
+	if sh.Dialect == "wsl" && runtime.GOOS == "windows" {
+		return "", nil, nil
+	}
+	type envPair struct{ key, val string }
+	var pairs []envPair
+	seen := make(map[string]int, len(extraEnv))
+	for _, raw := range extraEnv {
+		k, v, ok := strings.Cut(raw, "=")
+		k = strings.TrimSpace(k)
+		if !ok || !isValidEnvKey(k) {
+			continue
+		}
+		norm := k
+		if sh.Dialect == "pwsh" || sh.Dialect == "cmd" {
+			norm = strings.ToUpper(k)
+		}
+		if idx, exists := seen[norm]; exists {
+			pairs[idx] = envPair{key: k, val: v}
+		} else {
+			seen[norm] = len(pairs)
+			pairs = append(pairs, envPair{key: k, val: v})
+		}
+	}
+	if len(pairs) == 0 {
+		return "", nil, nil
+	}
+
+	envDir := os.TempDir()
+	if strings.TrimSpace(dataDir) != "" {
+		cand := filepath.Join(dataDir, "tern", "env")
+		if err := os.MkdirAll(cand, 0o700); err == nil {
+			envDir = cand
+			sweepStaleTernEnvFiles(envDir, 5*time.Minute)
+		}
+	}
+
+	isFish := sh.Dialect != "pwsh" && sh.Dialect != "cmd" && sh.Dialect != "nu" && sh.Dialect != "wsl" &&
+		strings.Contains(strings.ToLower(filepath.Base(sh.Path)), "fish")
+
+	var ext string
+	var content []byte
+	keys := make([]string, 0, len(pairs))
+	for _, kv := range pairs {
+		keys = append(keys, kv.key)
+	}
+
+	switch {
+	case sh.Dialect == "pwsh":
+		ext = ".ps1"
+		var b strings.Builder
+		for _, kv := range pairs {
+			fmt.Fprintf(&b, "$env:%s = %s\n", kv.key, psSingleQuote(kv.val))
+		}
+		content = []byte(b.String())
+	case sh.Dialect == "cmd":
+		ext = ".cmd"
+		var b strings.Builder
+		b.WriteString("@echo off\r\n")
+		for _, kv := range pairs {
+			clean := strings.NewReplacer("\r", "", "\n", "", `"`, "", "%", "%%").Replace(kv.val)
+			fmt.Fprintf(&b, "set \"%s=%s\"\r\n", kv.key, clean)
+		}
+		content = []byte(b.String())
+	case sh.Dialect == "nu":
+		ext = ".json"
+		m := make(map[string]string, len(pairs))
+		for _, kv := range pairs {
+			m[kv.key] = kv.val
+		}
+		var err error
+		content, err = json.Marshal(m)
+		if err != nil {
+			return "", nil, err
+		}
+	case isFish:
+		ext = ".fish"
+		var b strings.Builder
+		for _, kv := range pairs {
+			fmt.Fprintf(&b, "set -gx %s %s\n", kv.key, fishQuote(kv.val))
+		}
+		content = []byte(b.String())
+	default:
+		ext = ".sh"
+		var b strings.Builder
+		for _, kv := range pairs {
+			fmt.Fprintf(&b, "export %s=%s\n", kv.key, shellQuote(kv.val))
+		}
+		content = []byte(b.String())
+	}
+
+	f, err := os.CreateTemp(envDir, "vortex-env-*"+ext)
+	if err != nil {
+		return "", nil, err
+	}
+	path := f.Name()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	return path, keys, nil
+}
+
+func sweepStaleTernEnvFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasPrefix(ent.Name(), "vortex-env-") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, ent.Name()))
+		}
+	}
+}
+
 // SpawnAgentTab creates a new persistent tab (or session if none exists yet) inside Tern.
 func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, error) {
 	if err := m.EnsureStarted(ctx); err != nil {
@@ -822,16 +1005,37 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 	hasIsolatedCfg := m.configDir != ""
 	m.mu.Unlock()
 
+	launchSpec := p.Launch
+	var ephemeralEnvFile string
+	spawnOK := false
+	defer func() {
+		if !spawnOK && ephemeralEnvFile != "" {
+			_ = os.Remove(ephemeralEnvFile)
+		}
+	}()
+	if !usedCustomCommand && len(p.ExtraEnv) > 0 {
+		if envPath, envKeys, eerr := writeEphemeralTernEnvFile(m.dataDir, resolvedSh, p.ExtraEnv); eerr == nil && envPath != "" {
+			ephemeralEnvFile = envPath
+			cloned := AgentLaunchSpec{}
+			if launchSpec != nil {
+				cloned = *launchSpec
+			}
+			cloned.EnvFile = envPath
+			cloned.EnvFileKeys = envKeys
+			launchSpec = &cloned
+		}
+	}
+
 	shellCfgDir := ""
 	if !usedCustomCommand {
 		if !hasIsolatedCfg && resolvedSh.Path != "" {
 			if dir, cerr := m.prepareTernShellConfigDir(resolvedSh); cerr == nil && dir != "" {
 				shellCfgDir = dir
-				launchCmd = BuildTernLaunchCommand(kind, p.TaskFile, p.InitialPrompt, resolvedSh)
+				launchCmd = BuildTernLaunchCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, resolvedSh, launchSpec)
 			}
 		}
 		if shellCfgDir == "" {
-			launchCmd = BuildAgentCommand(kind, p.TaskFile, p.InitialPrompt, effCfg)
+			launchCmd = BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, launchSpec)
 		}
 	}
 
@@ -873,14 +1077,20 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 		return a
 	}
 
-	out, err := m.runTernWithConfigDir(ctx, shellCfgDir, buildNewArgs(launchCmd)...)
+	out, err := m.runTernWithConfigDirAndEnv(ctx, shellCfgDir, p.ExtraEnv, buildNewArgs(launchCmd)...)
 	if err != nil && shellCfgDir != "" && strings.Contains(strings.ToLower(err.Error()), "no tern is running") {
 		// Safety fallback if a platform's Tern daemon socket resolution depends on default TERN_CONFIG_DIR.
-		fallbackCmd := BuildAgentCommand(kind, p.TaskFile, p.InitialPrompt, effCfg)
-		out, err = m.runTern(ctx, buildNewArgs(fallbackCmd)...)
+		fallbackCmd := BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, launchSpec)
+		out, err = m.runTernWithConfigDirAndEnv(ctx, "", p.ExtraEnv, buildNewArgs(fallbackCmd)...)
 	}
 	if err != nil {
 		return AgentTab{}, err
+	}
+	spawnOK = true
+	if ephemeralEnvFile != "" {
+		// Belt-and-suspenders sweep in case the Tern pane terminates before running the launcher script.
+		envToSweep := ephemeralEnvFile
+		time.AfterFunc(2*time.Minute, func() { _ = os.Remove(envToSweep) })
 	}
 	var created struct {
 		Session int64 `json:"session"`

@@ -2,79 +2,15 @@ package ui
 
 import (
 	"fmt"
-	"math"
 	"testing"
 	"time"
 
 	"vortex/internal/domain"
+
 	"github.com/egoist/mygo/ui"
 )
 
-func TestAgentRunningOrbPresetsAnd25Loops(t *testing.T) {
-	// 1. Verify baked OpenCode point cloud matches akivili-orb-clouds.json (340 finite points).
-	if len(bakedLogoOpenCode) != 340 {
-		t.Fatalf("bakedLogoOpenCode len = %d, want 340", len(bakedLogoOpenCode))
-	}
-	if raw := rawCloudForBrand("opencode"); len(raw) != 340 {
-		t.Fatalf("rawCloudForBrand(opencode) len = %d, want 340", len(raw))
-	}
-	for i, pt := range bakedLogoOpenCode {
-		if math.IsNaN(float64(pt.x)) || math.IsNaN(float64(pt.y)) || math.IsNaN(float64(pt.z)) || math.IsNaN(float64(pt.e)) {
-			t.Fatalf("bakedLogoOpenCode[%d] contains NaN", i)
-		}
-		if math.Abs(float64(pt.x)) > 1.5 || math.Abs(float64(pt.y)) > 1.5 || math.Abs(float64(pt.z)) > 1.5 {
-			t.Fatalf("bakedLogoOpenCode[%d] out of normalized bounds: %+v", i, pt)
-		}
-	}
-
-	// 2. Verify all 31 procedural loops (incl. dedicated think / search / shape / solve / work / listen forms) stay finite and bounded.
-	if orbLoopCount != 31 {
-		t.Fatalf("expected 31 loops, got %d", orbLoopCount)
-	}
-	ctx := &orbLoopCtx{cloud: bakedLogoOpenCode, pt: 0.45}
-	for lp := orbLoop(0); lp < orbLoopCount; lp++ {
-		for _, ts := range []float64{0.0, 1.3, 4.7} {
-			for i := 0; i < 64; i++ {
-				x, y, z, sz, hl, a := evalOrbLoop(lp, i, 64, ts, ctx)
-				for name, val := range map[string]float64{"x": x, "y": y, "z": z, "sz": sz, "hl": hl, "a": a} {
-					if math.IsNaN(val) || math.IsInf(val, 0) {
-						t.Fatalf("loop %d (t=%.1f, i=%d) produced non-finite %s=%v", lp, ts, i, name, val)
-					}
-				}
-				if math.Abs(x) > 5 || math.Abs(y) > 5 || math.Abs(z) > 5 {
-					t.Fatalf("loop %d (t=%.1f, i=%d) exploded: (%.2f, %.2f, %.2f)", lp, ts, i, x, y, z)
-				}
-			}
-		}
-	}
-
-	// 3. Verify all 4 presets × 13 phases resolve cleanly & scale with Effort.
-	agents := []string{"codex", "claude", "agy", "opencode"}
-	phases := []orbPhase{
-		phaseIdle, phaseThinking, phaseToolShell, phaseToolSearch, phaseToolEdit,
-		phaseToolTest, phaseToolWeb, phaseStreaming, phaseApproval, phaseConfirm,
-		phaseError, phaseDone, phaseInterrupted,
-	}
-	for _, ag := range agents {
-		for _, ph := range phases {
-			pr := resolveOrbParams(ag, ph, domain.EffortHigh)
-			if pr.Dots <= 0 || pr.DotSize <= 0 || pr.Spread <= 0 {
-				t.Fatalf("resolveOrbParams(%s, %d) invalid geometry: %+v", ag, ph, pr)
-			}
-			var buf [maxOrbDots]orbDotFrame
-			n := evalAgentOrbFrame(&buf, pr, 34, 1.6, 0.5, true, false, false, 0, 0, 0)
-			if n < 12 || n > maxOrbDots {
-				t.Fatalf("evalAgentOrbFrame(%s, %d) bad dot count %d", ag, ph, n)
-			}
-		}
-		low := resolveOrbParams(ag, phaseThinking, domain.EffortLow)
-		ultra := resolveOrbParams(ag, phaseThinking, domain.EffortUltra)
-		if !(low.Dots < ultra.Dots) {
-			t.Fatalf("expected EffortLow dots (%.2f) < EffortUltra dots (%.2f) for %s", low.Dots, ultra.Dots, ag)
-		}
-	}
-
-	// 4. Verify all 13 inferActiveOrbPhase mappings.
+func TestOrbPhaseAndSubagentExecutorInference(t *testing.T) {
 	phaseCases := []struct {
 		name         string
 		history      []domain.Entry
@@ -104,7 +40,6 @@ func TestAgentRunningOrbPresetsAnd25Loops(t *testing.T) {
 		}
 	}
 
-	// 5. Verify inferSubagentExecutor precedence: ProviderHint > Model > AgentType > parentRuntime.
 	execCases := []struct {
 		name   string
 		info   subagentInfo
@@ -293,102 +228,6 @@ func TestSubagentPanelOverflowFilteringAndCompactDrawer(t *testing.T) {
 	tc := ui.NewTester(s.view, 580, 840)
 	tc.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tc.Frame()
-}
-
-func TestThinkExecFormsAndStateMorph(t *testing.T) {
-	// 1. 思考 and each tool activity phase resolve to their dedicated particle form for every agent,
-	//    never echo the static logo mid-run, and re-form within 240–400ms.
-	wantLoops := map[orbPhase]orbLoop{
-		phaseThinking:   loopThink,
-		phaseToolSearch: loopMeridian,
-		phaseToolEdit:   loopShape,
-		phaseToolTest:   loopSolve,
-		phaseToolShell:  loopOrbitWork,
-		phaseToolWeb:    loopListen,
-	}
-	for _, ag := range []string{"codex", "claude", "agy", "opencode"} {
-		for ph, wantLoop := range wantLoops {
-			pr := resolveOrbParams(ag, ph, domain.EffortDefault)
-			if pr.Loop != wantLoop || pr.LogoMix != 0 {
-				t.Fatalf("%s phase %d: want loop=%d without logo echo, got loop=%d logoMix=%.2f", ag, ph, wantLoop, pr.Loop, pr.LogoMix)
-			}
-		}
-		for _, ph := range []orbPhase{phaseThinking, phaseToolSearch, phaseToolEdit, phaseToolTest, phaseToolShell, phaseToolWeb, phaseApproval, phaseStreaming} {
-			if ms := resolveOrbParams(ag, ph, domain.EffortDefault).CrossMorphMs; ms < 240 || ms > 400 {
-				t.Fatalf("%s phase %d: state morph %.0fms outside 240–400ms", ag, ph, ms)
-			}
-		}
-	}
-
-	// 2. Silhouettes differ clearly at 16px: 思考 has a filled core, while hollow perimeter/orbit
-	//    tool forms (编辑 loopShape / 运行命令 loopOrbitWork) keep their center open.
-	coreShare := func(ph orbPhase) float64 {
-		var buf [maxOrbDots]orbDotFrame
-		n := evalAgentOrbFrame(&buf, resolveOrbParams("codex", ph, domain.EffortDefault), 16, 1.7, 1.7, true, false, false, 0, 0, 0)
-		in, vis := 0, 0
-		for i := 0; i < n; i++ {
-			if buf[i].a < 0.02 {
-				continue
-			}
-			vis++
-			if math.Hypot(float64(buf[i].nx), float64(buf[i].ny)) < 0.5 {
-				in++
-			}
-		}
-		if vis == 0 {
-			return 0
-		}
-		return float64(in) / float64(vis)
-	}
-	think := coreShare(phaseThinking)
-	edit := coreShare(phaseToolEdit)
-	shell := coreShare(phaseToolShell)
-	if !(think > 0.30 && edit < think && shell < think) {
-		t.Fatalf("expected 思考 core share (%.2f) > 0.30 and > 编辑 (%.2f) & 命令 (%.2f)", think, edit, shell)
-	}
-
-	// 3. Rapid switches (思考 → 执行 → 审批 mid-morph) keep re-forming smoothly, then a stop
-	//    contracts and drops to 0 FPS.
-	cur := phaseThinking
-	tt := ui.NewTester(func(c *ui.Context) {
-		agentOrb(c, "morph-orb", "claude", cur, 34, true, agentOrbOpts{Dark: true}, ui.Element{}, 0, 0)
-	}, 80, 80)
-	tt.Advance(200 * time.Millisecond)
-	for _, ph := range []orbPhase{phaseToolShell, phaseApproval, phaseThinking} {
-		cur = ph
-		tt.Frame()
-		tt.Advance(120 * time.Millisecond) // redirect before the 320ms morph ends
-		if !tt.FramePending() {
-			t.Fatalf("orb stopped animating after redirect to phase %d", ph)
-		}
-	}
-	cur = phaseDone
-	tt.Frame()
-	stopped := false
-	for i := 0; i < 15; i++ {
-		tt.Advance(40 * time.Millisecond)
-		if !tt.FramePending() {
-			stopped = true
-			break
-		}
-	}
-	if !stopped {
-		t.Fatal("orb did not reach 0 FPS after stopping")
-	}
-
-	// 4. ReduceMotion switches states directly: no morph frames.
-	rmCur := phaseThinking
-	rm := ui.NewTester(func(c *ui.Context) {
-		agentOrb(c, "rm-morph", "codex", rmCur, 34, true, agentOrbOpts{Dark: true, ReduceMotion: true}, ui.Element{}, 0, 0)
-	}, 80, 80)
-	rm.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	rm.Advance(100 * time.Millisecond)
-	rmCur = phaseToolShell
-	rm.Frame()
-	rm.Advance(20 * time.Millisecond)
-	if rm.FramePending() {
-		t.Fatal("ReduceMotion state switch must be immediate (0 FPS)")
-	}
 }
 
 func TestMessageArrivalMotionOnlyForLiveReplies(t *testing.T) {

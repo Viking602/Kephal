@@ -3,13 +3,20 @@ package app
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"vortex/internal/domain"
+	"vortex/internal/extensions"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/agy"
 	"vortex/internal/tern"
 	"github.com/egoist/mygo/plugins/terminal"
 )
@@ -27,12 +34,14 @@ type cliPTYTab struct {
 	last      TerminalFrame
 	meta      tern.AgentTab
 	launchCmd []string
+	extraEnv  []string
 	createdAt time.Time
 }
 
 type cliExternalTab struct {
 	meta      tern.AgentTab
 	launchCmd []string
+	extraEnv  []string
 	cfg       domain.CLITerminalConfig
 	createdAt time.Time
 }
@@ -181,6 +190,82 @@ func formatCLICachedPreview(cfg domain.CLITerminalConfig, hosts []domain.CLITerm
 	}
 }
 
+// buildCLIAgentLaunchSpec materializes a strictly zero-intrusive interactive CLI profile
+// for Vortex-managed Agent CLI tabs (`claude`, `codex`, `agy`). All mutable runtime state,
+// configs, hooks, skills, and MCP files stay inside `<dataDir>/runtime-profiles/`, reusing
+// ONLY existing host login credentials. Plain `"shell"` tabs return (nil, nil).
+func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchSpec, []string) {
+	kind := strings.ToLower(strings.TrimSpace(agentKind))
+	switch kind {
+	case "claude", "codex", "agy":
+	default:
+		return nil, nil
+	}
+
+	rtSettings := a.runtimeSettings()
+	rtCfg := rtSettings.ConfigFor(kind)
+	extSettings := a.extensionSettings()
+
+	spec := &tern.AgentLaunchSpec{
+		UnsetEnv: []string{"CLAUDECODE", "CODEX_THREAD_ID", agent.ToolTokenEnv, agent.ThreadIDEnv},
+	}
+
+	exe := strings.TrimSpace(rtCfg.Executable)
+	if exe == "" && goruntime.GOOS != "windows" {
+		if resolved, err := platform.ResolveExecutable(kind); err == nil && len(resolved.PrefixArgs) == 0 && strings.TrimSpace(resolved.Path) != "" {
+			exe = resolved.Path
+		}
+	}
+	spec.Executable = exe
+
+	if strings.TrimSpace(a.dataDir) != "" {
+		profile, _, err := extensions.Materialize(extensions.MaterializeOptions{
+			DataDir:            a.dataDir,
+			Worktree:           cwd,
+			ProjectPath:        cwd,
+			Runtime:            kind,
+			Settings:           extSettings,
+			InteractiveCLI:     true,
+			EnableWorkspaceMCP: false,
+			ComputerUseEnabled: false,
+			EnableDesktopGuard: false,
+			CodexExe:           rtSettings.ConfigFor("codex").Executable,
+			ConfigEnv:          rtCfg.Env,
+		})
+		if err != nil {
+			slog.Warn("materialize interactive CLI isolation profile failed", "runtime", kind, "error", err)
+		} else if profile != nil {
+			spec.ExtraArgs = append(spec.ExtraArgs, profile.ExtraArgs...)
+			spec.Env = append(spec.Env, profile.Env...)
+		}
+		if kind == "agy" {
+			agy.RegisterIsolatedBrainRoot(filepath.Join(a.dataDir, "runtime-profiles", "agy", "state", "brain"))
+		}
+	}
+
+	switch kind {
+	case "agy":
+		spec.Env = append(spec.Env,
+			domain.EnvVar{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
+			domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"},
+		)
+	case "claude":
+		spec.Env = append(spec.Env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
+	}
+
+	// Keep user-configured per-runtime env vars (which may contain API keys or proxies)
+	// in process-level Env rather than shell command arguments.
+	var processEnv []string
+	for _, kv := range rtCfg.Env {
+		k := strings.TrimSpace(kv.Key)
+		if k == "" {
+			continue
+		}
+		processEnv = append(processEnv, k+"="+kv.Value)
+	}
+	return spec, processEnv
+}
+
 func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTab, error) {
 	cfg := domain.NormalizeCLITerminalConfig(a.runtimeSettings().CLITerminal)
 	if strings.TrimSpace(p.HostOverride) != "" {
@@ -200,11 +285,17 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 		p.AgentKind = "shell"
 	}
 
+	var extraProcessEnv []string
+	if len(p.Command) == 0 && p.Launch == nil {
+		p.Launch, extraProcessEnv = a.buildCLIAgentLaunchSpec(p.AgentKind, p.Cwd)
+	}
+
 	switch cfg.Host {
 	case domain.CLITermHostTern:
 		if a.tern == nil {
 			return tern.AgentTab{}, fmt.Errorf("%w: tern manager unavailable", domain.ErrInvalid)
 		}
+		p.ExtraEnv = extraProcessEnv
 		tab, err := a.tern.SpawnAgentTab(ctx, p)
 		if err == nil && a.cliTerms != nil {
 			a.cliTerms.mu.Lock()
@@ -214,13 +305,13 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 		}
 		return tab, err
 	case domain.CLITermHostBuiltin:
-		return a.spawnBuiltinCLITab(p, cfg)
+		return a.spawnBuiltinCLITab(p, cfg, extraProcessEnv)
 	default:
-		return a.spawnExternalCLITab(p, cfg)
+		return a.spawnExternalCLITab(p, cfg, extraProcessEnv)
 	}
 }
 
-func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfig) (tern.AgentTab, error) {
+func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfig, extraEnv []string) (tern.AgentTab, error) {
 	ct := a.cliTerms
 	if ct == nil {
 		return tern.AgentTab{}, fmt.Errorf("%w: CLI terminal manager unavailable", domain.ErrInvalid)
@@ -236,12 +327,15 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 
 	cmd := p.Command
 	if len(cmd) == 0 {
-		cmd = tern.BuildAgentCommand(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg)
+		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	sh := tern.ResolveShell(cfg)
+	// terminal.New merges Options.Env onto os.Environ() internally (see mygo/plugins/terminal),
+	// so passing only extraEnv overrides preserves PATH, HOME, and parent credentials.
 	term, err := terminal.New(terminal.Options{
 		Command:          cmd,
 		Dir:              p.Cwd,
+		Env:              extraEnv,
 		Scrollback:       1 << 20,
 		NoClipboardWrite: true,
 		ImageLimit:       1,
@@ -279,6 +373,7 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 		term:      term,
 		meta:      meta,
 		launchCmd: cmd,
+		extraEnv:  extraEnv,
 		createdAt: time.Now(),
 	}
 	ct.lastSpawnID = blockID
@@ -287,14 +382,14 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 	return meta, nil
 }
 
-func (a *App) spawnExternalCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfig) (tern.AgentTab, error) {
+func (a *App) spawnExternalCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfig, extraEnv []string) (tern.AgentTab, error) {
 	ct := a.cliTerms
 	if ct == nil {
 		return tern.AgentTab{}, fmt.Errorf("%w: CLI terminal manager unavailable", domain.ErrInvalid)
 	}
 	cmd := p.Command
 	if len(cmd) == 0 {
-		cmd = tern.BuildAgentCommand(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg)
+		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	ct.mu.Lock()
 	ct.nextSeq++
@@ -305,7 +400,7 @@ func (a *App) spawnExternalCLITab(p tern.SpawnParams, cfg domain.CLITerminalConf
 	if title == "" {
 		title = fmt.Sprintf("%s #%d", strings.ToUpper(p.AgentKind), seq)
 	}
-	res, err := tern.LaunchExternalTerminal(cfg, title, p.Cwd, cmd)
+	res, err := tern.LaunchExternalTerminalWithEnv(cfg, title, p.Cwd, cmd, extraEnv)
 	if err != nil {
 		return tern.AgentTab{}, err
 	}
@@ -334,6 +429,7 @@ func (a *App) spawnExternalCLITab(p tern.SpawnParams, cfg domain.CLITerminalConf
 	ct.external[blockID] = &cliExternalTab{
 		meta:      meta,
 		launchCmd: cmd,
+		extraEnv:  extraEnv,
 		cfg:       cfg,
 		createdAt: time.Now(),
 	}
@@ -363,8 +459,9 @@ func (a *App) relaunchCLITabInExternal(blockID, hostOverride string) (tern.Agent
 		}
 		meta := ext.meta
 		cmd := append([]string(nil), ext.launchCmd...)
+		extraEnv := append([]string(nil), ext.extraEnv...)
 		ct.mu.Unlock()
-		res, err := tern.LaunchExternalTerminal(useCfg, meta.Title, meta.Cwd, cmd)
+		res, err := tern.LaunchExternalTerminalWithEnv(useCfg, meta.Title, meta.Cwd, cmd, extraEnv)
 		if err != nil {
 			return tern.AgentTab{}, err
 		}
@@ -383,6 +480,7 @@ func (a *App) relaunchCLITabInExternal(blockID, hostOverride string) (tern.Agent
 	if pty, ok := ct.builtin[blockID]; ok {
 		meta := pty.meta
 		cmd := append([]string(nil), pty.launchCmd...)
+		extraEnv := append([]string(nil), pty.extraEnv...)
 		ct.mu.Unlock()
 		if cfg.Host == domain.CLITermHostBuiltin || cfg.Host == domain.CLITermHostTern {
 			// Pick first available external host on this OS when user triggers "Open in External Terminal" from built-in tab.
@@ -393,7 +491,7 @@ func (a *App) relaunchCLITabInExternal(blockID, hostOverride string) (tern.Agent
 				}
 			}
 		}
-		res, err := tern.LaunchExternalTerminal(cfg, meta.Title, meta.Cwd, cmd)
+		res, err := tern.LaunchExternalTerminalWithEnv(cfg, meta.Title, meta.Cwd, cmd, extraEnv)
 		if err != nil {
 			return tern.AgentTab{}, err
 		}
@@ -546,6 +644,9 @@ func (ct *cliTerminals) closeTab(blockID string) bool {
 		if ct.activeID == blockID {
 			ct.activeID = ""
 		}
+		if ct.lastSpawnID == blockID {
+			ct.lastSpawnID = ""
+		}
 		ct.mu.Unlock()
 		if s.mirror != nil {
 			s.mirror.Close()
@@ -557,6 +658,9 @@ func (ct *cliTerminals) closeTab(blockID string) bool {
 		delete(ct.external, blockID)
 		if ct.activeID == blockID {
 			ct.activeID = ""
+		}
+		if ct.lastSpawnID == blockID {
+			ct.lastSpawnID = ""
 		}
 		ct.mu.Unlock()
 		return true

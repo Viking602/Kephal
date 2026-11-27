@@ -55,6 +55,16 @@ func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutab
 		}
 	}
 
+	if looksLikeAGYVerificationRequired(rawOut, rawErr) {
+		acc := readAGYSettingsAccount(env)
+		if acc == nil {
+			acc = &agent.AccountInfo{LoggedIn: true, AuthMethod: "google"}
+		}
+		return acc, &agent.QuotaInfo{
+			Note: "AGY requires account verification (HTTP 403). Run `agy` in a terminal to complete verification in your browser.",
+		}
+	}
+
 	if looksLikeAGYUnauthenticated(rawOut, rawErr) {
 		acc := &agent.AccountInfo{LoggedIn: false, AuthMethod: "google"}
 		enrichAGYAccountFromSettings(acc, env)
@@ -134,28 +144,45 @@ func agySettingsFilePaths(env []string) []string {
 
 // prepareAGYProbeHome isolates `agy models` and `agy -p /usage` under a Vortex-owned
 // HOME directory (<dataDir>/runtime-profiles/agy/probe-home or a temporary directory)
-// with ONLY login credentials (antigravity-oauth-token, installation_id) and read-only
-// runtime assets (bin, builtin) symlinked from ~/.gemini/antigravity-cli so probes
-// write zero logs, conversations, or SQLite updates into the user's real ~/.gemini.
+// with ONLY login credentials (macOS Keychains, Linux keyrings, gcloud ADC file,
+// antigravity-oauth-token, installation_id) and read-only runtime assets (bin, builtin)
+// symlinked from the real home so probes write zero logs, conversations, or SQLite
+// updates into the user's real ~/.gemini.
 func prepareAGYProbeHome(ctx context.Context, baseEnv []string) ([]string, func()) {
 	realHome := agyHomeDir(baseEnv)
 	if realHome == "" {
 		return baseEnv, func() {}
 	}
-	var probeHome string
-	cleanup := func() {}
+	var (
+		probeHome  string
+		isTempHome bool
+	)
 	if dataDir := agent.DataDirFromContext(ctx); dataDir != "" {
 		probeHome = filepath.Join(dataDir, "runtime-profiles", "agy", "probe-home")
 		if err := os.MkdirAll(probeHome, 0o700); err != nil {
-			return baseEnv, cleanup
+			return baseEnv, func() {}
 		}
 	} else {
 		tmp, err := os.MkdirTemp("", "vortex-agy-probe-*")
 		if err != nil {
-			return baseEnv, cleanup
+			return baseEnv, func() {}
 		}
 		probeHome = tmp
-		cleanup = func() { _ = os.RemoveAll(tmp) }
+		isTempHome = true
+	}
+	var linkedPaths []string
+	cleanup := func() {
+		if !isTempHome {
+			return
+		}
+		// Explicitly unlink every symlink before removing the temp tree.
+		for _, p := range linkedPaths {
+			_ = os.Remove(p)
+		}
+		_ = os.RemoveAll(probeHome)
+	}
+	if filepath.Clean(realHome) == filepath.Clean(probeHome) {
+		return baseEnv, cleanup
 	}
 	cfgDir := filepath.Join(probeHome, ".gemini", "config")
 	appDataDir := filepath.Join(probeHome, ".gemini", "antigravity-cli")
@@ -163,29 +190,79 @@ func prepareAGYProbeHome(ctx context.Context, baseEnv []string) ([]string, func(
 		cleanup()
 		return baseEnv, func() {}
 	}
-	realAppData := filepath.Join(realHome, ".gemini", "antigravity-cli")
-	for _, name := range []string{"antigravity-oauth-token", "installation_id", "bin", "builtin"} {
-		src := filepath.Join(realAppData, name)
-		dst := filepath.Join(appDataDir, name)
+	linkEntry := func(src, dst string, allowCopyFile bool) {
 		info, err := os.Lstat(src)
 		if err != nil {
-			continue
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return
 		}
 		if cur, rerr := os.Readlink(dst); rerr == nil && cur == src {
-			continue
+			linkedPaths = append(linkedPaths, dst)
+			return
 		}
 		_ = os.Remove(dst)
-		if serr := os.Symlink(src, dst); serr != nil && !info.IsDir() {
+		if serr := os.Symlink(src, dst); serr == nil {
+			linkedPaths = append(linkedPaths, dst)
+		} else if allowCopyFile && !info.IsDir() {
 			if raw, rerr := os.ReadFile(src); rerr == nil {
 				_ = os.WriteFile(dst, raw, 0o600)
 			}
 		}
+	}
+	realAppData := filepath.Join(realHome, ".gemini", "antigravity-cli")
+	for _, name := range []string{"antigravity-oauth-token", "installation_id", "bin", "builtin"} {
+		linkEntry(filepath.Join(realAppData, name), filepath.Join(appDataDir, name), true)
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		// macOS Security.framework resolves the login keychain under $HOME/Library/Keychains.
+		// AGY CLI's keyringAuth reads OAuth tokens from macOS Keychain, so overriding HOME
+		// without linking Library/Keychains causes silent auth to fail as "not logged in".
+		linkEntry(
+			filepath.Join(realHome, "Library", "Keychains"),
+			filepath.Join(probeHome, "Library", "Keychains"),
+			false,
+		)
+	case "linux":
+		if xdgData, ok := envLookup(baseEnv, "XDG_DATA_HOME"); !ok || strings.TrimSpace(xdgData) == "" {
+			linkEntry(
+				filepath.Join(realHome, ".local", "share", "keyrings"),
+				filepath.Join(probeHome, ".local", "share", "keyrings"),
+				false,
+			)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		// Preserve Google Application Default Credentials for Enterprise/Vertex AI users
+		// without linking the rest of ~/.config.
+		linkEntry(
+			filepath.Join(realHome, ".config", "gcloud", "application_default_credentials.json"),
+			filepath.Join(probeHome, ".config", "gcloud", "application_default_credentials.json"),
+			true,
+		)
 	}
 	overrides := []domain.EnvVar{{Key: "HOME", Value: probeHome}}
 	if runtime.GOOS == "windows" {
 		overrides = append(overrides, domain.EnvVar{Key: "USERPROFILE", Value: probeHome})
 	}
 	return agent.BuildEnv(baseEnv, nil, overrides), cleanup
+}
+
+func looksLikeAGYVerificationRequired(stdout, stderr []byte) bool {
+	combined := strings.ToLower(string(stdout) + "\n" + string(stderr))
+	for _, needle := range []string{
+		"verification required",
+		"verify your account",
+		"account verification",
+		"validation_required",
+	} {
+		if strings.Contains(combined, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func looksLikeAGYUnauthenticated(stdout, stderr []byte) bool {

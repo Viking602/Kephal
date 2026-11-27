@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -90,5 +93,168 @@ func TestCLITerminalConfigRPCAndPersistence(t *testing.T) {
 		if tb.HostKind == domain.CLITermHostTern {
 			t.Fatalf("non-Tern host %q must not leak stale Tern daemon tab %+v", st.Capabilities.Config.Host, tb)
 		}
+	}
+}
+
+func TestBuildCLIAgentLaunchSpecZeroIntrusion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	for _, sub := range []string{".codex", ".claude", filepath.Join(".gemini", "antigravity-cli")} {
+		if err := os.MkdirAll(filepath.Join(fakeHome, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(fakeHome, ".codex", "auth.json"), []byte(`{"token":"cx"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(fakeHome, ".claude", ".credentials.json"), []byte(`{"token":"cc"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(fakeHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte("agy"), 0o600)
+
+	dir := t.TempDir()
+	work := t.TempDir()
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	a, err := New(ctx, dir, db, nil, cancel)
+	if err != nil {
+		t.Fatalf("New app: %v", err)
+	}
+	defer func() {
+		cancel()
+		a.Wait()
+	}()
+
+	// Add a secret custom env var on codex and verify it stays in processEnv (never in command-line spec.Env).
+	a.mu.Lock()
+	if a.settings.Runtimes == nil {
+		a.settings.Runtimes = make(map[string]domain.RuntimeConfig)
+	}
+	cxCfg := a.settings.Runtimes["codex"]
+	cxCfg.Env = []domain.EnvVar{{Key: "OPENAI_API_KEY", Value: "sk-secret-test"}}
+	a.settings.Runtimes["codex"] = cxCfg
+	a.mu.Unlock()
+
+	// 1. Plain shell must never be altered.
+	if spec, penv := a.buildCLIAgentLaunchSpec("shell", work); spec != nil || len(penv) != 0 {
+		t.Fatalf("expected nil spec/env for plain shell, got spec=%+v env=%v", spec, penv)
+	}
+
+	// 2. Codex CLI uses isolated CODEX_HOME under <dataDir>/runtime-profiles/codex/cli.
+	cxSpec, cxProcEnv := a.buildCLIAgentLaunchSpec("codex", work)
+	if cxSpec == nil {
+		t.Fatal("expected non-nil codex CLI launch spec")
+	}
+	wantCodexHome := filepath.Join(dir, "runtime-profiles", "codex", "cli")
+	foundCodexHome := false
+	for _, kv := range cxSpec.Env {
+		if kv.Key == "OPENAI_API_KEY" {
+			t.Fatalf("user secret env must not be embedded in CLI command spec.Env: %+v", cxSpec.Env)
+		}
+		if kv.Key == "CODEX_HOME" && kv.Value == wantCodexHome {
+			foundCodexHome = true
+		}
+	}
+	if !foundCodexHome {
+		t.Fatalf("expected CODEX_HOME=%q in codex CLI spec.Env, got %+v", wantCodexHome, cxSpec.Env)
+	}
+	if !strings.Contains(strings.Join(cxProcEnv, "\n"), "OPENAI_API_KEY=sk-secret-test") {
+		t.Fatalf("expected custom runtime env in processEnv, got %v", cxProcEnv)
+	}
+
+	// 3. AGY CLI uses `--gemini_dir <dataDir>/runtime-profiles/agy/cli-*`.
+	agySpec, _ := a.buildCLIAgentLaunchSpec("agy", work)
+	if agySpec == nil || len(agySpec.ExtraArgs) != 2 || agySpec.ExtraArgs[0] != "--gemini_dir" ||
+		!strings.HasPrefix(agySpec.ExtraArgs[1], filepath.Join(dir, "runtime-profiles", "agy", "cli-")) {
+		t.Fatalf("unexpected AGY CLI launch spec: %+v", agySpec)
+	}
+
+	// 4. Claude CLI uses isolated CLAUDE_CONFIG_DIR + strict flags.
+	ccSpec, _ := a.buildCLIAgentLaunchSpec("claude", work)
+	if ccSpec == nil {
+		t.Fatal("expected non-nil claude CLI launch spec")
+	}
+	joinedCCArgs := strings.Join(ccSpec.ExtraArgs, " ")
+	for _, want := range []string{"--setting-sources=", "--strict-mcp-config", "--mcp-config", "--settings"} {
+		if !strings.Contains(joinedCCArgs, want) {
+			t.Fatalf("expected Claude CLI args to contain %q, got %v", want, ccSpec.ExtraArgs)
+		}
+	}
+	wantClaudeDir := filepath.Join(dir, "runtime-profiles", "claude", "cli")
+	foundClaudeDir := false
+	for _, kv := range ccSpec.Env {
+		if kv.Key == "CLAUDE_CONFIG_DIR" && kv.Value == wantClaudeDir {
+			foundClaudeDir = true
+		}
+	}
+	if !foundClaudeDir {
+		t.Fatalf("expected CLAUDE_CONFIG_DIR=%q in claude CLI spec.Env, got %+v", wantClaudeDir, ccSpec.Env)
+	}
+}
+
+func TestCLITerminalCloseIdempotentAndNoExternalTernFallthrough(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	a, err := New(ctx, dir, db, nil, cancel)
+	if err != nil {
+		t.Fatalf("New app: %v", err)
+	}
+	defer func() {
+		cancel()
+		a.Wait()
+	}()
+
+	const extID = "ext-test-close-1"
+	a.cliTerms.mu.Lock()
+	a.cliTerms.external[extID] = &cliExternalTab{}
+	a.cliTerms.activeID = extID
+	a.cliTerms.lastSpawnID = extID
+	a.cliTerms.mu.Unlock()
+
+	call := func(method string, params any) (any, error) {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", method, err)
+		}
+		return a.Handle(ctx, ipc.Request{Method: method, Params: raw})
+	}
+
+	if _, err := call("tern.close", TernBlockParams{BlockID: extID}); err != nil {
+		t.Fatalf("first tern.close failed: %v", err)
+	}
+	a.cliTerms.mu.Lock()
+	lastSpawn := a.cliTerms.lastSpawnID
+	active := a.cliTerms.activeID
+	a.cliTerms.mu.Unlock()
+	if lastSpawn != "" || active != "" {
+		t.Fatalf("expected activeID and lastSpawnID cleared after close, got active=%q lastSpawn=%q", active, lastSpawn)
+	}
+
+	if _, err := call("tern.close", TernBlockParams{BlockID: extID}); err != nil {
+		t.Fatalf("duplicate tern.close for ext block should succeed idempotently, got %v", err)
+	}
+	if _, err := call("tern.close", TernBlockParams{BlockID: "vpty-already-closed"}); err != nil {
+		t.Fatalf("tern.close for missing vpty block should succeed idempotently, got %v", err)
+	}
+	if _, err := call("tern.focus", TernBlockParams{BlockID: "vpty-already-closed"}); err != nil {
+		t.Fatalf("tern.focus for closed vpty block should not fall through to external tern, got %v", err)
+	}
+	if _, err := call("terminal.stop", TerminalParams{ThreadID: "nonexistent-thread", Attachment: "att-1"}); err != nil {
+		t.Fatalf("terminal.stop on missing session should be idempotent, got %v", err)
 	}
 }

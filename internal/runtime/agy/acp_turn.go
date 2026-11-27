@@ -16,6 +16,22 @@ import (
 // acpApprovalTTL bounds how long an AGY permission request waits for a decision.
 const acpApprovalTTL = 5 * time.Minute
 
+const (
+	agyModelCatalogUnavailableMsg = "AGY failed to load its available model catalog from the server (likely a temporary network issue). Please retry."
+	agyVerificationRequiredMsg    = "AGY account verification required (HTTP 403 from Google Cloud Code Assist). Try Continue/Retry; if it persists, run `agy` in a terminal to complete verification in your browser."
+)
+
+// modelCatalogUnavailableError signals that the AGY ACP process failed to load its server-side
+// model catalog (typically due to a transient loadCodeAssist network failure). Failing fast
+// here avoids sending session/prompt into a degraded process that would stall and emit
+// "failed to construct executor: unknown model key MODEL_PLACEHOLDER_...".
+type modelCatalogUnavailableError struct {
+	cause error
+}
+
+func (e modelCatalogUnavailableError) Error() string { return agyModelCatalogUnavailableMsg }
+func (e modelCatalogUnavailableError) Unwrap() error { return e.cause }
+
 type acpPermOption struct {
 	OptionID string `json:"optionId"`
 	Name     string `json:"name"`
@@ -49,11 +65,14 @@ type acpTurn struct {
 	tools       map[string]*acpTool
 	toolOrder   []string
 	planToolIDs map[string]bool
-	pending     map[string]acpPending
-	cancelling  bool
-	sawUpdate   bool
-	ctxUsed     int64
-	ctxSize     int64
+	pending              map[string]acpPending
+	cancelling           bool
+	sawUpdate            bool
+	ctxUsed              int64
+	ctxSize              int64
+	heldWarningRaw       string // buffered "\n⚠ ...\n" assistant chunk until confirmed terminal or followed by real text
+	heldWarningMsg       string // cleaned error text extracted from heldWarningRaw
+	heldWarningRetryable bool
 }
 
 func newACPTurn(conn *acpConn, spec agent.Spec, sink agent.Sink) *acpTurn {
@@ -74,11 +93,13 @@ func (t *acpTurn) diag(key, msg string) {
 }
 
 // configure applies model, thinking level and mode with session/set_config_option. Unknown
-// values are reported as warnings instead of failing the turn.
+// values are reported as warnings instead of failing the turn, except when the ACP process
+// failed to load its model catalog at all (in which case we fail fast so Vortex can evict
+// the degraded process and retry cleanly).
 func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 	st := t.conn.snapshot()
 	if model := d.Model; model != "" {
-		if st.modelOptions != nil && !st.modelOptions[model] {
+		if len(st.modelOptions) > 0 && !st.modelOptions[model] {
 			if base, eff, ok := splitAGYVariantID(model); ok && st.modelOptions[base] {
 				model = base
 				if d.Effort == "" && !d.Orchestrator {
@@ -88,7 +109,7 @@ func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 		}
 		switch {
 		case st.model == model:
-		case st.modelOptions != nil && !st.modelOptions[model]:
+		case len(st.modelOptions) > 0 && !st.modelOptions[model]:
 			t.diag("model", fmt.Sprintf("AGY does not offer model %q; continuing with %q.", model, st.model))
 		default:
 			if err := t.setOption(ctx, "model", model, d); err != nil {
@@ -97,7 +118,10 @@ func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 		}
 	}
 	st = t.conn.snapshot()
-	if d.Effort != "" && st.thoughtOptions != nil {
+	if st.modelCatalogUnavailable() {
+		return modelCatalogUnavailableError{}
+	}
+	if d.Effort != "" && len(st.thoughtOptions) > 0 {
 		if lvl := pickThoughtLevel(d.Effort, st.thoughtOptions); lvl != "" && lvl != st.thought {
 			if err := t.setOption(ctx, "thought_level", lvl, d); err != nil {
 				return err
@@ -105,7 +129,7 @@ func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 		}
 	}
 	st = t.conn.snapshot()
-	if d.Mode != "" && st.mode != d.Mode && (st.modeOptions == nil || st.modeOptions[d.Mode]) {
+	if d.Mode != "" && st.mode != d.Mode && (len(st.modeOptions) == 0 || st.modeOptions[d.Mode]) {
 		if err := t.setOption(ctx, "mode", d.Mode, d); err != nil {
 			return err
 		}
@@ -117,8 +141,9 @@ func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 	return nil
 }
 
-// setOption returns an error only when the connection is gone; rejected values become
-// warnings so a stale model or mode never blocks the user's message.
+// setOption returns an error when the connection is gone or when the AGY server's model
+// catalog could not be loaded; otherwise rejected values become warnings so a stale model
+// or mode never blocks the user's message.
 func (t *acpTurn) setOption(ctx context.Context, id, value string, d acpDesired) error {
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -172,6 +197,9 @@ func (t *acpTurn) setOption(ctx context.Context, id, value string, d acpDesired)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if id == "model" && t.conn.snapshot().modelCatalogUnavailable() {
+		return modelCatalogUnavailableError{cause: err}
+	}
 	t.diag(id, fmt.Sprintf("AGY rejected %s %q: %v", id, value, err))
 	return nil
 }
@@ -206,8 +234,10 @@ func splitAGYVariantID(id string) (string, domain.EffortLevel, bool) {
 }
 
 type promptResult struct {
-	raw json.RawMessage
-	err error
+	gen     int
+	steerID string
+	raw     json.RawMessage
+	err     error
 }
 
 func (t *acpTurn) promptBlocks() []map[string]any {
@@ -222,14 +252,16 @@ func (t *acpTurn) promptBlocks() []map[string]any {
 	return []map[string]any{{"type": "text", "text": text}}
 }
 
-// run sends session/prompt and streams updates until the prompt response arrives. clean
-// reports whether the ACP server is still in a reusable state.
+// run sends session/prompt and streams updates until the prompt response arrives. Mid-turn
+// steer controls send an additional session/prompt on the same sessionId, which AGY ACP
+// handles by handing the active turn lease to the newer prompt without interrupting running
+// tool calls. clean reports whether the ACP server is still in a reusable state.
 func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent.Outcome, bool) {
 	sid := t.conn.sessionID
 	if err := t.sink.Bound(sid, t.model); err != nil {
 		return agent.Result(domain.Failed, err.Error()), false
 	}
-	if err := t.sink.Started(""); err != nil {
+	if err := t.sink.Started(sid); err != nil {
 		return agent.Result(domain.Failed, err.Error()), false
 	}
 	events, detach := t.conn.attach()
@@ -239,11 +271,73 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 	}
 	promptCtx, cancelPrompt := context.WithCancel(context.Background())
 	defer cancelPrompt()
-	results := make(chan promptResult, 1)
-	go func() {
-		raw, err := t.conn.callRaw(promptCtx, "session/prompt", map[string]any{"sessionId": sid, "prompt": t.promptBlocks()})
-		results <- promptResult{raw, err}
-	}()
+	turnDone := make(chan struct{})
+	defer close(turnDone)
+
+	results := make(chan promptResult, 8)
+	inFlight := make(map[int]string, 4)
+	pendingSteers := make(map[int]string, 4)
+	latestGen := 0
+
+	startPrompt := func(steerID string, blocks []map[string]any) {
+		latestGen++
+		gen := latestGen
+		inFlight[gen] = steerID
+		if steerID != "" {
+			pendingSteers[gen] = steerID
+		}
+		go func() {
+			raw, err := t.conn.callRaw(promptCtx, "session/prompt", map[string]any{"sessionId": sid, "prompt": blocks})
+			select {
+			case results <- promptResult{gen: gen, steerID: steerID, raw: raw, err: err}:
+			case <-turnDone:
+			}
+		}()
+	}
+
+	ackSteer := func(gen int, status string) {
+		steerID, ok := pendingSteers[gen]
+		if !ok {
+			return
+		}
+		delete(pendingSteers, gen)
+		_ = t.sink.Update(agent.Update{ID: steerID, Kind: "steer", Status: status})
+	}
+
+	ackNextInFlight := func() {
+		nextGen := 0
+		for g := range inFlight {
+			if nextGen == 0 || g < nextGen {
+				nextGen = g
+			}
+		}
+		if nextGen != 0 {
+			ackSteer(nextGen, "acknowledged")
+		}
+	}
+
+	declinePendingSteers := func() {
+		for g := range pendingSteers {
+			ackSteer(g, "declined")
+		}
+	}
+
+	drainEvents := func() {
+		for drained := false; !drained; {
+			select {
+			case m, ok := <-events:
+				if !ok {
+					drained = true
+					break
+				}
+				t.handle(m)
+			default:
+				drained = true
+			}
+		}
+	}
+
+	startPrompt("", t.promptBlocks())
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -263,6 +357,19 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 				}
 			case "approval":
 				t.decide(c.ID, c.Decision)
+			case "steer":
+				text := strings.TrimSpace(c.Text)
+				if t.cancelling || text == "" || !t.conn.alive() {
+					if c.ID != "" {
+						_ = t.sink.Update(agent.Update{ID: c.ID, Kind: "steer", Status: "declined"})
+					}
+					continue
+				}
+				// Close any open reasoning/assistant entry so post-steer output renders
+				// below the user's steering bubble in strict chronological order.
+				t.flushHeldWarning()
+				t.finishOpen("completed")
+				startPrompt(c.ID, []map[string]any{{"type": "text", "text": text}})
 			}
 		case <-stopAfter:
 			t.conn.kill()
@@ -272,6 +379,7 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 			t.expire(now)
 		case m, ok := <-events:
 			if !ok {
+				declinePendingSteers()
 				t.end("failed")
 				if t.cancelling {
 					return agent.Result(domain.Interrupted, "AGY confirmed interruption."), false
@@ -281,20 +389,80 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 			t.handle(m)
 		case res := <-results:
 			// Every notification the server sent before its response is already queued.
-			for drained := false; !drained; {
-				select {
-				case m, ok := <-events:
-					if !ok {
-						drained = true
-						break
+			drainEvents()
+			delete(inFlight, res.gen)
+
+			if len(inFlight) > 0 {
+				if res.err == nil {
+					// AGY ACP hands the turn lease to the newer concurrent session/prompt by
+					// immediately completing the superseded prompt RPC with stopReason="end_turn".
+					if res.steerID != "" {
+						ackSteer(res.gen, "acknowledged")
 					}
-					t.handle(m)
-				default:
-					drained = true
+					ackNextInFlight()
+					t.recordPromptUsage(res.raw)
+					continue
 				}
+				if !t.conn.alive() {
+					declinePendingSteers()
+					return t.finish(res)
+				}
+				if res.steerID != "" {
+					// If an older ACP server rejects concurrent session/prompt with an RPC error,
+					// decline only the steer and let the active turn finish cleanly.
+					ackSteer(res.gen, "declined")
+				}
+				continue
+			}
+
+			if res.err == nil {
+				for g := range pendingSteers {
+					ackSteer(g, "acknowledged")
+				}
+			} else {
+				declinePendingSteers()
 			}
 			return t.finish(res)
 		}
+	}
+}
+
+func (t *acpTurn) recordPromptUsage(raw json.RawMessage) {
+	var r struct {
+		Usage *struct {
+			Input      int64 `json:"inputTokens"`
+			Output     int64 `json:"outputTokens"`
+			CacheRead  int64 `json:"cachedReadTokens"`
+			CacheWrite int64 `json:"cachedWriteTokens"`
+			Thought    int64 `json:"thoughtTokens"`
+			Total      int64 `json:"totalTokens"`
+		} `json:"usage"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &r) != nil || r.Usage == nil {
+		return
+	}
+	now := time.Now()
+	out := max(r.Usage.Output, r.Usage.Thought)
+	u := domain.UsageMetrics{
+		InputTokens:      r.Usage.Input,
+		CacheReadTokens:  r.Usage.CacheRead,
+		CacheWriteTokens: r.Usage.CacheWrite,
+		CacheKnown:       true,
+		OutputTokens:     out,
+		TotalTokens:      max(r.Usage.Total, r.Usage.Input+r.Usage.CacheRead+r.Usage.CacheWrite+out),
+	}
+	st := t.conn.snapshot()
+	u.ContextTokens = max(t.ctxUsed, st.contextUsed)
+	if u.ContextTokens == 0 {
+		u.ContextTokens = u.TotalTokens
+	}
+	u.ContextWindow = max(t.ctxSize, st.contextSize)
+	if u.ContextWindow <= 0 {
+		u.ContextWindow = domain.InferModelContextWindow("agy", t.model)
+	}
+	if u.OutputTokens > 0 || u.TotalTokens > 0 || u.ContextTokens > 0 {
+		t.speed.RecordStreamUsage(now, u, true)
+		t.emitUsage(now)
 	}
 }
 
@@ -309,8 +477,11 @@ func (t *acpTurn) finish(res promptResult) (agent.Outcome, bool) {
 			t.end("interrupted")
 			return agent.Result(domain.Interrupted, "AGY confirmed interruption."), t.conn.alive()
 		}
+		t.flushHeldWarning()
 		t.end("failed")
-		return agent.Result(domain.Failed, res.err.Error()), false
+		out := agent.Result(domain.Failed, res.err.Error())
+		out.Retryable = agent.IsTransientRetryableError(out.Detail)
+		return out, false
 	}
 	var r struct {
 		StopReason string `json:"stopReason"`
@@ -353,21 +524,45 @@ func (t *acpTurn) finish(res promptResult) (agent.Outcome, bool) {
 
 	switch r.StopReason {
 	case "", "end_turn":
+		// AGY ACP server emits terminal errors (e.g. "\n⚠ There was a network issue
+		// connecting to the server, please try again.\n" or "\n⚠ Verification Required\n")
+		// as a final agent_message_chunk followed by stopReason="end_turn". Convert those
+		// into a Failed outcome so Vortex can auto-retry transient errors or surface clear
+		// diagnostics + Continue/Retry actions instead of stopping silently as "completed".
+		if t.heldWarningMsg != "" {
+			msg := t.heldWarningMsg
+			detail := formatAGYACPWarningDetail(msg)
+			retryable := (t.heldWarningRetryable || agent.IsTransientRetryableError(msg)) && !agent.IsAuthOrVerificationError(msg)
+			t.heldWarningRaw, t.heldWarningMsg, t.heldWarningRetryable = "", "", false
+			t.end("failed")
+			out := agent.Result(domain.Failed, detail)
+			out.Retryable = retryable
+			clean := t.conn.alive() &&
+				!t.conn.snapshot().modelCatalogUnavailable() &&
+				!isAGYModelCatalogError(msg) &&
+				!agent.IsAuthOrVerificationError(msg)
+			return out, clean
+		}
 		t.end("completed")
 		return agent.Result(domain.Completed, ""), true
 	case "max_tokens":
+		t.flushHeldWarning()
 		t.end("completed")
 		return agent.Result(domain.Completed, "AGY stopped because the response reached its token limit."), true
 	case "max_turn_requests":
+		t.flushHeldWarning()
 		t.end("completed")
 		return agent.Result(domain.Completed, "AGY stopped after reaching its model request limit for this turn."), true
 	case "refusal":
+		t.flushHeldWarning()
 		t.end("failed")
 		return agent.Result(domain.Failed, "AGY refused to continue this request."), true
 	case "cancelled":
+		t.flushHeldWarning()
 		t.end("interrupted")
 		return agent.Result(domain.Interrupted, "AGY confirmed interruption."), true
 	default:
+		t.flushHeldWarning()
 		t.end("completed")
 		return agent.Result(domain.Completed, "AGY stopped: "+r.StopReason), true
 	}
@@ -503,9 +698,193 @@ func (t *acpTurn) update(raw json.RawMessage) {
 	}
 }
 
+// isAGYModelCatalogError reports whether an AGY error string indicates that AGY's server-side
+// model catalog failed to load or became unavailable inside the ACP process.
+func isAGYModelCatalogError(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"failed to construct executor",
+		"unknown model key",
+		"plan model not specified",
+		"failed to get model infos",
+		"failed to get model config",
+		"failed to get load code assist",
+		"failed to load its available model catalog",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAGYVerificationError(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"verification required",
+		"verify your account",
+		"account verification",
+		"validation_required",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatAGYACPWarningDetail(msg string) string {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	if isAGYVerificationError(trimmed) && !strings.Contains(low, "http://") && !strings.Contains(low, "https://") {
+		return agyVerificationRequiredMsg
+	}
+	return trimmed
+}
+
+func stripAGYWarningPrefix(s string) string {
+	rest := strings.TrimPrefix(strings.TrimSpace(s), "⚠")
+	rest = strings.TrimPrefix(rest, "\ufe0f")
+	return strings.TrimSpace(rest)
+}
+
+func matchAGYACPWarningLine(firstLine string) (retryable, matched bool) {
+	firstLine = strings.TrimSpace(firstLine)
+	if firstLine == "" {
+		return false, false
+	}
+	retryable = agent.IsTransientRetryableError(firstLine)
+	if retryable || isAGYModelCatalogError(firstLine) || agent.IsAuthOrVerificationError(firstLine) {
+		return retryable, true
+	}
+	low := strings.ToLower(firstLine)
+	for _, kw := range []string{
+		"error connecting",
+		"failed to connect",
+		"something went wrong",
+		"request failed",
+		"stream error",
+		"model error",
+		"server error",
+		"precondition required",
+		"forbidden",
+		"permission denied",
+		"permission_denied",
+		"quota exceeded",
+		"quota exhausted",
+		"exhausted your quota",
+		"credits depleted",
+		"usage limit",
+		"rate limit",
+		"too many requests",
+		"capacity exhausted",
+		"context length exceeded",
+		"prompt is too long",
+	} {
+		if strings.Contains(low, kw) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// splitAGYACPWarningBanner detects AGY ACP server's terminal error chunks formatted as
+// "\n⚠ <error message>\n" (single-line or compact multi-line with detail/URL) right before
+// stopReason="end_turn". Only recognized runtime/network/auth/verification error banners are
+// intercepted so legitimate assistant markdown containing "⚠" is never altered.
+func splitAGYACPWarningBanner(chunk string) (prefix, warningRaw, msg string, retryable, ok bool) {
+	trimmed := strings.TrimSpace(chunk)
+	if trimmed == "" || !strings.Contains(trimmed, "⚠") {
+		return chunk, "", "", false, false
+	}
+	var candidate, rawPart, before string
+	if strings.HasPrefix(trimmed, "⚠") {
+		if strings.Contains(trimmed, "\n") && (len(trimmed) > 1024 || strings.Count(trimmed, "\n") > 7) {
+			return chunk, "", "", false, false
+		}
+		candidate = trimmed
+		rawPart = chunk
+	} else {
+		// Also handle a trailing "\n⚠ ..." line (or compact multi-line banner) appended
+		// at the end of a partial assistant chunk.
+		trimmedRight := strings.TrimRight(chunk, " \t\r\n")
+		idx := strings.LastIndex(trimmedRight, "\n⚠")
+		if idx < 0 {
+			return chunk, "", "", false, false
+		}
+		tail := strings.TrimSpace(trimmedRight[idx+1:])
+		if !strings.HasPrefix(tail, "⚠") {
+			return chunk, "", "", false, false
+		}
+		if strings.Contains(tail, "\n") && (len(tail) > 1024 || strings.Count(tail, "\n") > 7) {
+			return chunk, "", "", false, false
+		}
+		candidate = tail
+		before = chunk[:idx]
+		rawPart = chunk[idx:]
+	}
+	msg = stripAGYWarningPrefix(candidate)
+	if msg == "" {
+		return chunk, "", "", false, false
+	}
+	firstLine := msg
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = strings.TrimSpace(firstLine[:nl])
+	}
+	retryable, matched := matchAGYACPWarningLine(firstLine)
+	if !matched {
+		return chunk, "", "", false, false
+	}
+	if agent.IsAuthOrVerificationError(msg) {
+		retryable = false
+	}
+	return before, rawPart, msg, retryable, true
+}
+
+func (t *acpTurn) flushHeldWarning() {
+	if t.heldWarningRaw == "" {
+		return
+	}
+	raw := t.heldWarningRaw
+	t.heldWarningRaw, t.heldWarningMsg, t.heldWarningRetryable = "", "", false
+	t.emitText("assistant", raw)
+}
+
 // text streams assistant / reasoning chunks. Each run of one kind becomes its own entry so
 // the timeline keeps strict chronological order around tool calls.
 func (t *acpTurn) text(kind, chunk string) {
+	if chunk == "" {
+		return
+	}
+	if t.heldWarningRaw != "" && kind == "assistant" && strings.TrimSpace(chunk) == "" {
+		t.heldWarningRaw += chunk
+		return
+	}
+	t.flushHeldWarning()
+	if kind == "assistant" {
+		if before, warnRaw, msg, retryable, ok := splitAGYACPWarningBanner(chunk); ok {
+			if before != "" {
+				t.emitText("assistant", before)
+			}
+			t.heldWarningRaw = warnRaw
+			t.heldWarningMsg = msg
+			t.heldWarningRetryable = retryable
+			return
+		}
+	}
+	t.emitText(kind, chunk)
+}
+
+func (t *acpTurn) emitText(kind, chunk string) {
 	if chunk == "" {
 		return
 	}
@@ -579,6 +958,7 @@ type acpToolUpdate struct {
 }
 
 func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
+	t.flushHeldWarning()
 	var u acpToolUpdate
 	if json.UnmarshalNoCopy(raw, &u) != nil || strings.TrimSpace(u.ID) == "" {
 		return nil

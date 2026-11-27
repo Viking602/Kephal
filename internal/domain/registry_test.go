@@ -20,6 +20,9 @@ func TestRuntimeRegistryAndCompatibility(t *testing.T) {
 	if !RuntimeSupportsSpeed("codex") || RuntimeSupportsSpeed("claude") || RuntimeSupportsSpeed("agy") {
 		t.Fatalf("unexpected speed tier capabilities")
 	}
+	if !RuntimeSupportsSteer("codex") || RuntimeSupportsSteer("claude") || !RuntimeSupportsSteer("agy") {
+		t.Fatalf("unexpected mid-turn steer capabilities")
+	}
 
 	codex, ok := RuntimeByID("CODEX")
 	if !ok || codex.Name != "Codex" || codex.LogoSlug != "openai" || codex.BrandHue == nil || *codex.BrandHue != 160 {

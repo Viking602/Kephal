@@ -1,0 +1,752 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/workspace"
+)
+
+func settleFrames(t *testing.T, tester *ui.Tester, maxDur time.Duration) {
+	t.Helper()
+	tester.Frame()
+	for elapsed := time.Duration(0); tester.FramePending() && elapsed < maxDur; elapsed += 16 * time.Millisecond {
+		tester.Advance(16 * time.Millisecond)
+	}
+	if tester.FramePending() {
+		t.Fatalf("UI did not settle to 0 FPS within %v", maxDur)
+	}
+}
+
+func mustClick(t *testing.T, tester *ui.Tester, label string) {
+	t.Helper()
+	if err := tester.Click(label); err != nil {
+		t.Fatalf("Click(%q) failed: %v (visible texts: %v)", label, err, tester.Texts())
+	}
+}
+
+func TestRightPanelFirstOpenCindyT3LauncherTabsAndExpand(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+
+	tester := ui.NewTester(s.view, 1360, 860)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tester, 900*time.Millisecond)
+
+	// First open via toggleWorkspacePanel must open directly into the serene Cindy/T3
+	// frosted-glass "添加面板" launcher with zero pre-crowded tabs.
+	s.toggleWorkspacePanel()
+	settleFrames(t, tester, 900*time.Millisecond)
+	if !s.prefs.ShowWorkspace || s.page != wsPageLauncher {
+		t.Fatalf("expected first-open launcher (show=%v page=%d)", s.prefs.ShowWorkspace, s.page)
+	}
+	if len(s.wsOpenTabs) != 0 {
+		t.Fatalf("expected empty tab bar on first open, got %v", s.wsOpenTabs)
+	}
+	if !tester.HasText("添加面板") || !tester.HasText("Pull Requests") || !tester.HasText("Issues") {
+		t.Fatalf("expected Cindy/T3 launcher texts to be visible")
+	}
+
+	// Open Browser panel from launcher -> adds ONLY Browser tab.
+	mustClick(t, tester, "浏览器")
+	settleFrames(t, tester, 600*time.Millisecond)
+	if s.page != wsPageBrowser || len(s.wsOpenTabs) != 1 || s.wsOpenTabs[0] != wsPageBrowser {
+		t.Fatalf("expected only Browser tab open, got page=%d tabs=%v", s.page, s.wsOpenTabs)
+	}
+
+	// Toggle expand/restore width button.
+	mustClick(t, tester, "展开面板")
+	settleFrames(t, tester, 600*time.Millisecond)
+	if !s.wsExpanded {
+		t.Fatal("expected s.wsExpanded=true after clicking expand")
+	}
+	mustClick(t, tester, "恢复分栏")
+	settleFrames(t, tester, 600*time.Millisecond)
+	if s.wsExpanded {
+		t.Fatal("expected s.wsExpanded=false after restoring split")
+	}
+
+	// Closing the last open tab cleanly returns to the Cindy/T3 launcher canvas.
+	mustClick(t, tester, "关闭标签页")
+	settleFrames(t, tester, 600*time.Millisecond)
+	if s.page != wsPageLauncher || len(s.wsOpenTabs) != 0 {
+		t.Fatalf("expected closing last tab to return to launcher, got page=%d tabs=%v", s.page, s.wsOpenTabs)
+	}
+
+	// Verify ReduceMotion also settles cleanly to 0 FPS.
+	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	mustClick(t, tester, "文件浏览器")
+	settleFrames(t, tester, 350*time.Millisecond)
+	if s.page != wsPageFiles {
+		t.Fatalf("expected wsPageFiles after clicking 文件浏览器, got %d", s.page)
+	}
+}
+
+func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {
+	if !isMarkdownPath("README.md") || !isMarkdownPath("docs/guide.MARKDOWN") || !isMarkdownPath("notes.mdx") {
+		t.Fatal("expected .md/.markdown/.mdx to be recognized as Markdown")
+	}
+	if isMarkdownPath("main.go") {
+		t.Fatal("main.go must not be treated as Markdown")
+	}
+
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = true
+	s.page = wsPageFiles
+
+	pv := s.panel(s.selected)
+	mdContent := "# Vortex Architecture\n\nSupports **PR review**, `CI watch`, and live Markdown preview.\n\n- Item A\n- Item B\n"
+	pv.file = workspace.File{Path: "README.md", Text: mdContent}
+	buf := editor.NewBuffer(mdContent)
+	pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true}
+
+	tester := ui.NewTester(s.view, 1360, 860)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tester, 400*time.Millisecond)
+
+	if !pv.mdPreview {
+		t.Fatal("expected pv.mdPreview=true by default for README.md")
+	}
+	if !tester.HasText("预览") || !tester.HasText("源码") {
+		t.Fatal("expected Preview / Source segmented toggle in Markdown file header")
+	}
+	if !tester.HasText("Vortex Architecture") {
+		t.Fatal("expected rendered Markdown heading text in preview mode")
+	}
+
+	mustClick(t, tester, "源码")
+	settleFrames(t, tester, 400*time.Millisecond)
+	if pv.mdPreview {
+		t.Fatal("expected pv.mdPreview=false after clicking Source")
+	}
+
+	mustClick(t, tester, "预览")
+	settleFrames(t, tester, 400*time.Millisecond)
+	if !pv.mdPreview {
+		t.Fatal("expected pv.mdPreview=true after clicking Preview")
+	}
+}
+
+func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = true
+	s.page = wsPagePR
+
+	pv := s.panel(s.selected)
+	pv.gh.ensureDefaults()
+	pv.gh.repoSlug = "acme/vortex"
+	pv.gh.branch = "feat/pr-dock"
+	pv.gh.ghAvailable = true
+	pv.gh.ghAuthed = true
+	pv.gh.prLoaded = true
+
+	summary := app.GitHubPRSummary{
+		Number:            42,
+		Title:             "Right dock PR, Issue & Markdown preview",
+		State:             "OPEN",
+		Author:            "bob",
+		HeadRef:           "feat/pr-dock",
+		BaseRef:           "main",
+		URL:               "https://github.com/acme/vortex/pull/42",
+		CreatedAt:         now.Add(-2 * time.Hour),
+		UpdatedAt:         now.Add(-10 * time.Minute),
+		Additions:         320,
+		Deletions:         45,
+		ChangedFiles:      2,
+		CommentsCount:     2,
+		ReviewDecision:    "CHANGES_REQUESTED",
+		Mergeable:         "MERGEABLE",
+		MergeStateStatus:  "UNSTABLE",
+		Labels:            []string{"ui", "github"},
+		CheckSummary:      "fail",
+		CheckPassCount:    1,
+		CheckFailCount:    1,
+		CheckPendingCount: 0,
+		IsCurrentBranch:   true,
+	}
+	pv.gh.prList = []app.GitHubPRSummary{summary}
+	pv.gh.prDetail = &app.GitHubPRDetail{
+		GitHubPRSummary: summary,
+		RepoSlug:        "acme/vortex",
+		CurrentBranch:   "feat/pr-dock",
+		Body:            "## What changed\n- Added **Cindy/T3** right panel\n- Added PR merge & CI monitor",
+		Reviewers:       []string{"carol"},
+		Files: []app.GitHubPRFile{
+			{Path: "internal/ui/workspace.go", Additions: 200, Deletions: 40, Status: "modified"},
+			{Path: "README.md", Additions: 120, Deletions: 5, Status: "modified"},
+		},
+		Comments: []app.GitHubComment{
+			{ID: "IC_1", Author: "alice", Body: "Nice layout!", CreatedAt: now.Add(-45 * time.Minute), AuthorAssociation: "MEMBER"},
+		},
+		Reviews: []app.GitHubReview{
+			{ID: "RV_1", Author: "carol", State: "CHANGES_REQUESTED", Body: "Please handle empty slug.", SubmittedAt: now.Add(-30 * time.Minute)},
+		},
+		ReviewThreads: []app.GitHubReviewThread{
+			{
+				ID:         "PRRT_1",
+				Path:       "internal/ui/workspace.go",
+				Line:       88,
+				DiffHunk:   "@@ -85,3 +85,5 @@\n+func prPanel() {}",
+				IsResolved: false,
+				Comments: []app.GitHubComment{
+					{ID: "RC_1", Author: "carol", Body: "Guard empty slug here.", CreatedAt: now.Add(-30 * time.Minute)},
+				},
+			},
+		},
+		Checks: []app.GitHubCheck{
+			{Name: "go-test", Workflow: "CI", Status: "COMPLETED", Conclusion: "FAILURE", RunID: "99902", Summary: "TestWorkspace failed"},
+			{Name: "go-vet", Workflow: "CI", Status: "COMPLETED", Conclusion: "SUCCESS", RunID: "99901"},
+		},
+	}
+	pv.gh.prCheckLogs["go-test"] = "--- FAIL: TestWorkspace\n    expected true, got false"
+
+	tester := ui.NewTester(s.view, 1440, 920)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tester, 400*time.Millisecond)
+
+	if !tester.HasText("Right dock PR, Issue & Markdown preview") {
+		t.Fatal("expected PR title in PR list")
+	}
+
+	mustClick(t, tester, "Right dock PR, Issue & Markdown preview")
+	settleFrames(t, tester, 400*time.Millisecond)
+	if pv.gh.prSelected != 42 {
+		t.Fatalf("expected prSelected=42, got %d", pv.gh.prSelected)
+	}
+	if !tester.HasText("internal/ui/workspace.go:88") {
+		t.Fatal("expected inline review thread file & line to be rendered")
+	}
+	if tester.HasText("功能说明") {
+		t.Fatal("PR body should render directly on canvas without a redundant '功能说明' header card")
+	}
+
+	// Dispatch review feedback repair prompt to Agent.
+	beforeRuns := len(s.snapshot.Runs)
+	mustClick(t, tester, "修复评审意见 (1)")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if len(s.snapshot.Runs) != beforeRuns+1 {
+		t.Fatalf("expected review fix dispatch to create a run, before=%d after=%d", beforeRuns, len(s.snapshot.Runs))
+	}
+	if !strings.Contains(s.snapshot.Runs[0].Input, "Guard empty slug here.") {
+		t.Fatalf("dispatched review prompt missing review comment: %q", s.snapshot.Runs[0].Input)
+	}
+
+	// Switch to Checks & Fix sub-tab, toggle Watch + Auto-fix, open log, and dispatch CI repair.
+	mustClick(t, tester, "检查与修复")
+	settleFrames(t, tester, 300*time.Millisecond)
+	mustClick(t, tester, "持续监测")
+	mustClick(t, tester, "CI 失败时自动派发修复")
+	mustClick(t, tester, "查看失败日志")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if !pv.gh.prWatchEnabled || !pv.gh.prWatchAutoFix || !pv.gh.prCheckLogOpen["go-test"] {
+		t.Fatalf("expected watch=%v autofix=%v logOpen=%v", pv.gh.prWatchEnabled, pv.gh.prWatchAutoFix, pv.gh.prCheckLogOpen["go-test"])
+	}
+
+	beforeRuns = len(s.snapshot.Runs)
+	mustClick(t, tester, "监测修复 CI")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if len(s.snapshot.Runs) != beforeRuns+1 {
+		t.Fatalf("expected CI fix dispatch to create a run, before=%d after=%d", beforeRuns, len(s.snapshot.Runs))
+	}
+	if !strings.Contains(s.snapshot.Runs[0].Input, "TestWorkspace") {
+		t.Fatalf("dispatched CI fix prompt missing failure log: %q", s.snapshot.Runs[0].Input)
+	}
+
+	// Switch to Changed files sub-tab.
+	mustClick(t, tester, "变更文件")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if !tester.HasText("README.md") {
+		t.Fatal("expected changed file README.md in Files sub-tab")
+	}
+
+	// Open Liquid Glass merge strategy popover and switch to Rebase + Delete branch.
+	mustClick(t, tester, "合并方式")
+	settleFrames(t, tester, 300*time.Millisecond)
+	mustClick(t, tester, "Rebase 合并")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if pv.gh.prMergeMethod != "rebase" {
+		t.Fatalf("expected prMergeMethod='rebase', got %q", pv.gh.prMergeMethod)
+	}
+
+	// Trigger Merge PR -> must ask for confirmation first, then mark merged on confirm.
+	mustClick(t, tester, "合并 PR")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if !s.needsConfirm || s.confirm == nil {
+		t.Fatal("expected merge button to open confirmation dialog")
+	}
+	s.confirm()
+	s.needsConfirm = false
+	settleFrames(t, tester, 300*time.Millisecond)
+	if pv.gh.prDetail.State != "MERGED" {
+		t.Fatalf("expected PR state MERGED after confirm, got %q", pv.gh.prDetail.State)
+	}
+
+	pv.gh.stopWatch()
+}
+
+func TestWorkspaceIssuePanelAndAgentDispatch(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = true
+	s.page = wsPageIssues
+
+	pv := s.panel(s.selected)
+	pv.gh.ensureDefaults()
+	pv.gh.repoSlug = "acme/vortex"
+	pv.gh.ghAvailable = true
+	pv.gh.ghAuthed = true
+	pv.gh.issueLoaded = true
+	iss := app.GitHubIssueSummary{
+		Number:        7,
+		Title:         "Support Markdown preview in workspace",
+		State:         "open",
+		Author:        "alice",
+		URL:           "https://github.com/acme/vortex/issues/7",
+		CreatedAt:     now.Add(-3 * time.Hour),
+		UpdatedAt:     now.Add(-15 * time.Minute),
+		Labels:        []string{"enhancement"},
+		CommentsCount: 1,
+	}
+	pv.gh.issueList = []app.GitHubIssueSummary{iss}
+	pv.gh.issueDetail = &app.GitHubIssueDetail{
+		GitHubIssueSummary: iss,
+		RepoSlug:           "acme/vortex",
+		Body:               "Please render `.md` files with headings and syntax-highlighted code blocks.",
+		Milestone:          "v1.2",
+		Comments: []app.GitHubComment{
+			{ID: "IC_7", Author: "bob", Body: "Great idea, adding Preview/Source toggle.", CreatedAt: now.Add(-15 * time.Minute)},
+		},
+	}
+
+	tester := ui.NewTester(s.view, 1440, 920)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tester, 400*time.Millisecond)
+
+	if !tester.HasText("Support Markdown preview in workspace") {
+		t.Fatal("expected issue title in Issue list")
+	}
+	mustClick(t, tester, "Support Markdown preview in workspace")
+	settleFrames(t, tester, 400*time.Millisecond)
+	if pv.gh.issueSelected != 7 {
+		t.Fatalf("expected issueSelected=7, got %d", pv.gh.issueSelected)
+	}
+
+	pv.gh.issueCommentDraft = "Implemented with Preview/Source toggle!"
+	s.submitIssueComment(s.selected, pv, 7)
+	if len(pv.gh.issueDetail.Comments) != 2 {
+		t.Fatalf("expected 2 issue comments after submit, got %d", len(pv.gh.issueDetail.Comments))
+	}
+
+	beforeRuns := len(s.snapshot.Runs)
+	mustClick(t, tester, "交给 Agent 处理")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if len(s.snapshot.Runs) != beforeRuns+1 {
+		t.Fatalf("expected Work on Issue to dispatch run, before=%d after=%d", beforeRuns, len(s.snapshot.Runs))
+	}
+	if !strings.Contains(s.snapshot.Runs[0].Input, "Issue #7") {
+		t.Fatalf("dispatched issue prompt missing Issue #7: %q", s.snapshot.Runs[0].Input)
+	}
+}
+
+func TestWorkspacePRAndIssueLoadingAndEmptyStates(t *testing.T) {
+	s := demoDesktop()
+	// Make background fixture runs idle so FramePending() strictly verifies workspace loading motion vs 0 FPS at rest.
+	for i := range s.snapshot.Runs {
+		s.snapshot.Runs[i].State = domain.Completed
+	}
+	s.snapshot.Approvals = nil
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = true
+	s.page = wsPagePR
+
+	pv := s.panel(s.selected)
+	pv.gh.ensureDefaults()
+	pv.gh.repoSlug = "acme/vortex"
+	pv.gh.ghAvailable = true
+	pv.gh.ghAuthed = true
+	pv.gh.prLoaded = false
+	pv.gh.prLoading = true
+	pv.gh.prList = nil
+
+	tester := ui.NewTester(s.view, 1440, 920)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tester.Frame()
+
+	// 1. PR list loading: must show animated loading skeleton, never blank.
+	if !tester.HasText("正在加载 Pull Requests…") {
+		t.Fatal("expected animated loading label when PR list is fetching")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected PR list loading view to actively schedule animation frames")
+	}
+
+	// ReduceMotion must keep loading text visible while staying at 0 FPS.
+	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tester, 250*time.Millisecond)
+	if !tester.HasText("正在加载 Pull Requests…") {
+		t.Fatal("expected loading label under ReduceMotion")
+	}
+	if tester.FramePending() {
+		t.Fatal("expected 0 FPS under ReduceMotion while loading")
+	}
+
+	// 2. Empty PR list once finished -> clear empty state + 0 FPS at rest.
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	pv.gh.prLoading = false
+	pv.gh.prLoaded = true
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("当前筛选下暂无 Pull Request") {
+		t.Fatal("expected clear empty state when PR list has zero items")
+	}
+	if tester.FramePending() {
+		t.Fatal("expected PR empty state to settle strictly to 0 FPS at rest")
+	}
+
+	// 3. Entering PR detail while loading -> animated detail skeleton + active frames.
+	pv.gh.prSelected = 99
+	pv.gh.prDetail = nil
+	pv.gh.prDetailLoading = true
+	tester.Frame()
+	if !tester.HasText("正在加载 PR 详情…") {
+		t.Fatal("expected PR detail loading indicator when opening a PR")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected PR detail loader to actively animate instead of staying static")
+	}
+
+	// 4. PR detail finishes loading -> transitions smoothly and settles to 0 FPS at rest.
+	pv.gh.prDetailLoading = false
+	pv.gh.prDetail = &app.GitHubPRDetail{
+		GitHubPRSummary: app.GitHubPRSummary{
+			Number:  99,
+			Title:   "Animated PR detail entrance",
+			State:   "OPEN",
+			Author:  "viking",
+			HeadRef: "feat/motion",
+			BaseRef: "main",
+		},
+		Body: "Hello animated PR detail.",
+	}
+	settleFrames(t, tester, 500*time.Millisecond)
+	if !tester.HasText("Animated PR detail entrance") {
+		t.Fatal("expected PR detail title after load completes")
+	}
+	if tester.FramePending() {
+		t.Fatal("expected loaded PR detail view to settle strictly to 0 FPS at rest")
+	}
+
+	// 5. Failed/empty PR detail fallback -> clear retry state, never blank.
+	pv.gh.prDetail = nil
+	pv.gh.prDetailLoading = false
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("暂未加载到该 PR 详情") {
+		t.Fatal("expected empty/retry fallback when PR detail could not load")
+	}
+
+	// 6. Issue list loading -> animated skeleton; then empty state; then Issue detail loading.
+	s.page = wsPageIssues
+	pv.gh.issueLoaded = false
+	pv.gh.issueLoading = true
+	pv.gh.issueList = nil
+	tester.Frame()
+	if !tester.HasText("正在加载 Issues…") {
+		t.Fatal("expected animated loading label for Issues list")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected Issues list loading view to animate")
+	}
+	pv.gh.issueLoading = false
+	pv.gh.issueLoaded = true
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("当前筛选下暂无 Issue") {
+		t.Fatal("expected empty state when Issues list is empty")
+	}
+	pv.gh.issueSelected = 12
+	pv.gh.issueDetail = nil
+	pv.gh.issueDetailLoading = true
+	tester.Frame()
+	if !tester.HasText("正在加载 Issue 详情…") {
+		t.Fatal("expected animated loading view when opening an Issue")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected Issue detail loading view to animate")
+	}
+
+	// 7. Files loading & empty states.
+	s.page = wsPageFiles
+	pv.files = nil
+	pv.busy = true
+	pv.requestFile = ""
+	tester.Frame()
+	if !tester.HasText("正在加载文件列表…") {
+		t.Fatal("expected animated loading view for file list")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected file list loading view to animate")
+	}
+	pv.busy = false
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("此目录为空。") {
+		t.Fatal("expected empty state when directory is empty")
+	}
+
+	// 8. Stale requestFile must be cleared after openFile so a later directory refresh shows file-list loader.
+	s.openFile(s.selected, "README.md")
+	if pv.requestFile != "" {
+		t.Fatalf("expected openFile to clear requestFile after finishing, got %q", pv.requestFile)
+	}
+	pv.files = nil
+	pv.busy = true
+	tester.Frame()
+	if !tester.HasText("正在加载文件列表…") || tester.HasText("正在加载文件…") {
+		t.Fatalf("expected directory loader instead of stale file-open loader, texts=%v", tester.Texts())
+	}
+
+	// 9. Watch CI auto-fix guard: active queued/running session run prevents duplicate dispatch.
+	pv.gh.prFixingCI = false
+	pv.gh.prWatchEnabled = true
+	pv.gh.prWatchAutoFix = true
+	pv.gh.prWatchPR = 99
+	pv.gh.prCheckLogs["go-test"] = "FAIL"
+	beforeRuns := len(s.snapshot.Runs)
+	s.triggerPRCheckFix(domain.Thread{ID: s.selected}, pv, app.GitHubPRDetail{
+		GitHubPRSummary: app.GitHubPRSummary{Number: 99, Title: "Watch Guard"},
+		Checks:          []app.GitHubCheck{{Name: "go-test", Status: "COMPLETED", Conclusion: "FAILURE"}},
+	}, "")
+	if len(s.snapshot.Runs) != beforeRuns+1 {
+		t.Fatalf("expected initial CI fix dispatch to enqueue 1 run, got delta=%d", len(s.snapshot.Runs)-beforeRuns)
+	}
+	if !s.hasActiveRunForWorkspaceTarget(s.selected) {
+		t.Fatal("expected hasActiveRunForWorkspaceTarget to report active queued CI fix run")
+	}
+	pv.gh.stopWatch()
+}
+
+func TestWorkspaceTogglePreservesMainIslandWithoutFlashOrRemount(t *testing.T) {
+	setup := func(sidebarW float32) *desktop {
+		s := demoDesktop()
+		for i := range s.snapshot.Runs {
+			s.snapshot.Runs[i].State = domain.Completed
+		}
+		s.snapshot.Approvals = nil
+		s.prefs.ShowWorkspace = false
+		s.prefs.Sidebar = sidebarW
+		s.sessionSwitchGen = 5 // non-zero generation that would replay/flash if atelier-main-island remounted
+		return s
+	}
+
+	// 1. Wide desktop (1440x920): clicking the topbar right-panel toggle smoothly opens and closes
+	//    the docked workspace without remounting atelier-main-island, without changing header tint
+	//    or scroll-to-end stability, and settles strictly to 0 FPS.
+	s := setup(sidebarDefaultWidth)
+	tester := ui.NewTester(s.view, 1440, 920)
+	tester.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tester, 600*time.Millisecond)
+
+	sess := s.session(s.selected)
+	wasAtEnd := sess.list.AtEnd()
+	hdrSampleX, hdrSampleY := int(sidebarDefaultWidth+56), 64
+	basePx := tester.Image().RGBAAt(hdrSampleX, hdrSampleY)
+
+	if err := tester.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle to open: %v", err)
+	}
+	tester.Frame()
+	if !s.prefs.ShowWorkspace {
+		t.Fatal("expected workspace panel to open after clicking topbar toggle")
+	}
+	for frame := range 25 {
+		tester.Advance(16 * time.Millisecond)
+		if s.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (wide open): unexpected overlay scrim during docked animation", frame)
+		}
+		if sess.list.AtEnd() != wasAtEnd {
+			t.Fatalf("frame %d (wide open): timeline AtEnd flickered from %v to %v", frame, wasAtEnd, sess.list.AtEnd())
+		}
+		px := tester.Image().RGBAAt(hdrSampleX, hdrSampleY)
+		if absInt(int(px.R)-int(basePx.R)) > 10 || absInt(int(px.G)-int(basePx.G)) > 10 || absInt(int(px.B)-int(basePx.B)) > 10 {
+			t.Fatalf("frame %d (wide open): main island header flashed from %+v to %+v", frame, basePx, px)
+		}
+	}
+	settleFrames(t, tester, 600*time.Millisecond)
+	if tester.FramePending() {
+		t.Fatal("expected 0 FPS after workspace open settles")
+	}
+
+	if err := tester.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle to close: %v", err)
+	}
+	tester.Frame()
+	if s.prefs.ShowWorkspace {
+		t.Fatal("expected workspace panel to close after second topbar toggle click")
+	}
+	for frame := range 25 {
+		tester.Advance(16 * time.Millisecond)
+		if s.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (wide close): unexpected overlay scrim during docked close", frame)
+		}
+		if sess.list.AtEnd() != wasAtEnd {
+			t.Fatalf("frame %d (wide close): timeline AtEnd flickered from %v to %v", frame, wasAtEnd, sess.list.AtEnd())
+		}
+	}
+	settleFrames(t, tester, 600*time.Millisecond)
+	if tester.FramePending() {
+		t.Fatal("expected 0 FPS after workspace close settles")
+	}
+
+	// 2. Medium desktop (1160x760 with 260px sidebar): opening and closing workspace yields the
+	//    sidebar cleanly to 216px while staying docked from Frame 1 to Frame N (never flashing an
+	//    overlay scrim mid-transition).
+	sm := setup(260)
+	tm := ui.NewTester(sm.view, 1160, 760)
+	tm.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tm.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tm, 600*time.Millisecond)
+
+	if err := tm.Click(sm.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle on 1160px window: %v", err)
+	}
+	tm.Frame()
+	for frame := range 25 {
+		tm.Advance(16 * time.Millisecond)
+		if sm.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (1160px open): unexpected overlay scrim flash while sidebar yields", frame)
+		}
+	}
+	settleFrames(t, tm, 600*time.Millisecond)
+	if tm.FramePending() {
+		t.Fatal("expected 0 FPS after 1160px workspace open settles")
+	}
+
+	if err := tm.Click(sm.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle to close on 1160px window: %v", err)
+	}
+	tm.Frame()
+	for frame := range 25 {
+		tm.Advance(16 * time.Millisecond)
+		if sm.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (1160px close): unexpected overlay scrim flash while sidebar re-expands", frame)
+		}
+	}
+	settleFrames(t, tm, 600*time.Millisecond)
+	if tm.FramePending() {
+		t.Fatal("expected 0 FPS after 1160px workspace close settles")
+	}
+}
+
+func TestWorkspaceOverlayDoesNotOverflowWhenCollapsingSidebar(t *testing.T) {
+	// Medium window (1050x760) with expanded 240px sidebar:
+	// - Expanded sidebar leaves stageW = 1050 - 240 - 30 = 780px (< 914px dock floor), so an open
+	//   workspace MUST stay in overlay mode with its scrim.
+	// - Collapsed 48px rail leaves stageW = 1050 - 48 - 30 = 972px (>= 914px), so once the rail
+	//   animation frees enough live stage width the workspace transitions cleanly into a docked split.
+	const (
+		winW     = 1050
+		winH     = 760
+		dockNeed = minConversationPaneWidth + minWorkspacePaneWidth + atelierStageGapWidth
+	)
+	s := demoDesktop()
+	for i := range s.snapshot.Runs {
+		s.snapshot.Runs[i].State = domain.Completed
+	}
+	s.snapshot.Approvals = nil
+	s.prefs.Sidebar = 240
+	s.prefs.SidebarHidden = false
+	s.prefs.ShowWorkspace = true
+
+	tt := ui.NewTester(s.view, winW, winH)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tt, 600*time.Millisecond)
+
+	if !s.workbench.wsOverlayOpen {
+		t.Fatal("expected workspace to settle in overlay mode on 1050px window with expanded sidebar")
+	}
+	if _, hasSplit := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace")); hasSplit {
+		t.Fatal("unexpected settled workspace splitter while sidebar is expanded on 1050px window")
+	}
+
+	assertFrameGeometry := func(phase string, frame int) (liveStageW float32, hasSplit bool) {
+		sbDiv, okSB := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize sidebar"))
+		if !okSB {
+			t.Fatalf("%s frame %d: missing sidebar splitter", phase, frame)
+		}
+		stageLeft := sbDiv.Bounds.X + sbDiv.Bounds.W
+		stageRight := float32(winW) - 10
+		liveStageW = stageRight - stageLeft
+		wsDiv, okWS := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+		if liveStageW < dockNeed-0.5 {
+			if !s.workbench.wsOverlayOpen {
+				t.Fatalf("%s frame %d: overlay scrim vanished prematurely at liveStageW=%.1f (< %.0f)", phase, frame, liveStageW, dockNeed)
+			}
+			if okWS {
+				t.Fatalf("%s frame %d: settled docked splitter appeared prematurely at liveStageW=%.1f (< %.0f): bounds=%+v", phase, frame, liveStageW, dockNeed, wsDiv.Bounds)
+			}
+		}
+		if okWS {
+			convW := wsDiv.Bounds.X - stageLeft
+			wsW := stageRight - (wsDiv.Bounds.X + wsDiv.Bounds.W)
+			if convW < minConversationPaneWidth-1 || wsW < minWorkspacePaneWidth-1 {
+				t.Fatalf("%s frame %d: docked split overflowed liveStageW=%.1f (convW=%.1f, wsW=%.1f, splitter=%+v)",
+					phase, frame, liveStageW, convW, wsW, wsDiv.Bounds)
+			}
+		}
+		return liveStageW, okWS
+	}
+
+	// 1. Collapse the sidebar while workspace is already fully open: overlay must persist until the
+	//    live stage actually reaches dockNeed, never overflowing panes mid-animation.
+	s.prefs.SidebarHidden = true
+	tt.Frame()
+	sawOverlayDuringCollapse := false
+	for frame := range 25 {
+		tt.Advance(16 * time.Millisecond)
+		liveW, _ := assertFrameGeometry("collapse", frame)
+		if liveW < dockNeed-0.5 && s.workbench.wsOverlayOpen {
+			sawOverlayDuringCollapse = true
+		}
+	}
+	if !sawOverlayDuringCollapse {
+		t.Fatal("expected collapse animation to keep overlay scrim while sidebar is still wide")
+	}
+	settleFrames(t, tt, 600*time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected 0 FPS after sidebar collapse settles")
+	}
+	if s.workbench.wsOverlayOpen {
+		t.Fatal("expected workspace to dock cleanly once sidebar settled at 48px rail")
+	}
+	if _, okWS := assertFrameGeometry("collapse-settled", 0); !okWS {
+		t.Fatal("expected settled docked workspace splitter once sidebar collapsed to 48px rail")
+	}
+
+	// 2. Re-expand the sidebar: docked split must hand back to overlay before overflowing.
+	s.prefs.SidebarHidden = false
+	tt.Frame()
+	for frame := range 25 {
+		tt.Advance(16 * time.Millisecond)
+		assertFrameGeometry("expand", frame)
+	}
+	settleFrames(t, tt, 600*time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected 0 FPS after sidebar re-expansion settles")
+	}
+	if !s.workbench.wsOverlayOpen {
+		t.Fatal("expected workspace to return to overlay mode once expanded sidebar settles")
+	}
+}

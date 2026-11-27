@@ -652,11 +652,27 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 	label := s.tr("Warning")
 	spinIcon := false
 	isErrTone := false
+	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	switch titleKey {
 	case "retry":
-		ic = kubai.RefreshCw()
-		label = s.tr("Retrying request")
-		spinIcon = isRunActive
+		switch strings.ToLower(strings.TrimSpace(e.Status)) {
+		case "completed":
+			ic = kubai.Check()
+			toneCol = p.Success
+			label = s.tr("Recovered on retry")
+		case "failed":
+			ic = kubai.CircleAlert()
+			isErrTone = true
+			label = s.tr("Auto-retry failed")
+		case "cancelled", "interrupted":
+			ic = kubai.CirclePause()
+			toneCol = p.TextMuted
+			label = s.tr("Auto-retry stopped")
+		default:
+			ic = kubai.RefreshCw()
+			label = s.tr("Retrying request")
+			spinIcon = isRunActive && !reduceMotion
+		}
 	case "auth":
 		ic = kubai.KeyRound()
 		label = s.tr("Authentication")

@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func seedHUDProbes(now time.Time) map[string]agent.Info {
@@ -134,11 +135,6 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 		}
 	}
 
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "akivili-hud-hero-light", tt)
-	}
-
 	// 2. Click top-center x/x pull-down tab -> smoothly drops down full task names; Esc collapses
 	if err := tt.Click("任务进度 3/6"); err != nil {
 		t.Fatalf("click execution track dock: %v", err)
@@ -146,9 +142,6 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	tt.Advance(260 * time.Millisecond)
 	if !v.planCapsuleOpen || !tt.HasText("梳理主题与星轨配色体系") || !tt.HasText("运行零空闲 GPU 帧与交互回归测试") || !tt.HasText("Esc") {
 		t.Fatalf("expected expanded execution track rail, open=%v texts=%v", v.planCapsuleOpen, tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "akivili-hud-track-expanded-light", tt)
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(260 * time.Millisecond)
@@ -166,15 +159,6 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 			t.Fatalf("turn telemetry popover missing %q, texts=%v", want, tt.Texts())
 		}
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "akivili-hud-telemetry-pop-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		tt.Advance(220 * time.Millisecond)
-		saveSnapshot(t, dir, "akivili-hud-telemetry-pop-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
 	s.statsPopOpen = false
 	tt.Advance(140 * time.Millisecond)
 
@@ -186,23 +170,9 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	if !s.quotaPopOpen || !tt.HasText("进入配额与用量看板") {
 		t.Fatalf("header quota popover did not open, open=%v texts=%v", s.quotaPopOpen, tt.Texts())
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "akivili-hud-quota-pop-light", tt)
-	}
 	s.quotaPopOpen = false
 
 	// 5. Render Dark mode hero + expanded track
-	if dir != "" {
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		tt.Advance(320 * time.Millisecond)
-		saveSnapshot(t, dir, "akivili-hud-hero-dark", tt)
-
-		v.planCapsuleOpen = true
-		tt.Frame()
-		tt.Advance(260 * time.Millisecond)
-		saveSnapshot(t, dir, "akivili-hud-track-expanded-dark", tt)
-	}
 }
 
 func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
@@ -260,17 +230,6 @@ func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
 			t.Fatalf("completed turn telemetry popover missing %q, texts=%v", want, tt.Texts())
 		}
 	}
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "telemetry-cache-pop-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		for elapsed := time.Duration(0); tt.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
-			tt.Advance(16 * time.Millisecond)
-		}
-		saveSnapshot(t, dir, "telemetry-cache-pop-dark", tt)
-		s.prefs.Appearance = "light"
-	}
 	s.statsPopOpen = false
 	tt.Frame()
 
@@ -293,16 +252,6 @@ func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
 		}
 	}
 
-	if dir != "" {
-		saveSnapshot(t, dir, "akivili-hud-cockpit-light", tt)
-		s.prefs.Appearance = "dark"
-		s.hoveredQuotaRT = "agy"
-		tt.Frame()
-		for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
-			tt.Advance(16 * time.Millisecond)
-		}
-		saveSnapshot(t, dir, "akivili-hud-cockpit-dark", tt)
-	}
 }
 
 func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
@@ -394,11 +343,6 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 		t.Fatalf("all left-rail buttons must align vertically in one 48px column (allX=%.1f, freqX=%.1f, agX=%.1f)", allBtn.Bounds.X, freqBtn.Bounds.X, agBtn.Bounds.X)
 	}
 
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "model-picker-pill-frequent-light", tt)
-	}
-
 	if err := tt.Click("Claude Code"); err != nil {
 		t.Fatalf("click Claude rail icon: %v", err)
 	}
@@ -428,34 +372,6 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 		t.Fatal("ReduceMotion must halt Ultra Flow Capsule loop animation immediately (R-48)")
 	}
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
-	if dir != "" {
-		saveSnapshot(t, dir, "model-picker-pill-claude-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		for range 24 {
-			tt.Advance(16 * time.Millisecond)
-		}
-		saveSnapshot(t, dir, "model-picker-pill-claude-dark", tt)
-
-		if codexPill, ok := tt.AccessByRole(ui.RoleButton, "Codex"); !ok {
-			t.Fatal("missing Codex rail button in dark mode")
-		} else {
-			tt.ClickAt(codexPill.Bounds.X+codexPill.Bounds.W/2, codexPill.Bounds.Y+codexPill.Bounds.H/2)
-		}
-		for range 32 {
-			tt.Advance(16 * time.Millisecond)
-		}
-		if s.modelProviderTab != "codex" || !s.modelPopOpen {
-			t.Fatalf("clicking Codex rail button failed: tab=%q open=%v", s.modelProviderTab, s.modelPopOpen)
-		}
-		saveSnapshot(t, dir, "model-picker-pill-codex-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-		for range 24 {
-			tt.Advance(16 * time.Millisecond)
-		}
-		saveSnapshot(t, dir, "model-picker-pill-codex-light", tt)
-	}
 	// Closing the popover must immediately settle the main window back to strict 0 FPS idle.
 	s.modelPopOpen = false
 	tt.Frame()
@@ -525,16 +441,6 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 		if !ttUsage.HasText(want) {
 			t.Fatalf("usage telemetry deck missing %q, texts=%v", want, ttUsage.Texts())
 		}
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "usage-deck-light", ttUsage)
-		s.prefs.Appearance = "dark"
-		ttUsage.Frame()
-		for elapsed := time.Duration(0); ttUsage.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
-			ttUsage.Advance(16 * time.Millisecond)
-		}
-		saveSnapshot(t, dir, "usage-deck-dark", ttUsage)
-		s.prefs.Appearance = "light"
 	}
 
 	// Verify Reset Schedule interactive provider & day filtering settles cleanly to 0 FPS.
@@ -638,11 +544,6 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 		t.Fatal("Redesigned main workbench still has pending frames at idle (must reach 0 FPS)")
 	}
 
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-redesign-light", tt)
-	}
-
 	// 2. Click sidebar footer Appearance toggle to switch Light -> Dark and verify 0 FPS settle.
 	themeBtn, ok := tt.AccessByRole(ui.RoleButton, "切换到深色外观")
 	if !ok {
@@ -658,49 +559,8 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 	if tt.FramePending() {
 		t.Fatal("Dark mode main workbench still has pending frames at idle (must reach 0 FPS)")
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-redesign-dark", tt)
-	}
 
-	// 3. Render New Session canvas (Dark & Light) and Welcome canvas (Light).
-	s.openNewFor(s.snapshot.Projects[0].ID)
-	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-new-session-dark", tt)
-	}
-	s.prefs.Appearance = "light"
-	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-new-session-light", tt)
-	}
-
-	// 4. Render Welcome canvas (empty thread) in Light & Dark modes.
-	s.composingNew = false
-	v.history = nil
-	s.snapshot.Runs = nil
-	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-welcome-light", tt)
-	}
-	s.prefs.Appearance = "dark"
-	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-welcome-dark", tt)
-	}
-
-	// 5. Render Active Live Turn (matching real running Codex turn with preamble + warning + live speed + tools)
+	// 3. Render Active Live Turn (matching real running Codex turn with preamble + warning + live speed + tools)
 	// Verify: single unified agent header (no duplicate Codex row), single unified live speed capsule (no duplicate Ultrafast/tok/s),
 	// and pixel-aligned avatar + status + spinner!
 	s.prefs.Appearance = "light"
@@ -737,13 +597,6 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 	}
 	if tpsCount != 1 {
 		t.Fatalf("expected exactly one live 1261 tok/s indicator (no duplicate mid-turn footer), got %d in %v", tpsCount, liveTexts)
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-live-turn-light", ttLive)
-		s.prefs.Appearance = "dark"
-		ttLive.Frame()
-		saveSnapshot(t, dir, "workbench-live-turn-dark", ttLive)
-		s.prefs.Appearance = "light"
 	}
 
 	// 6. Click composer Context Window ring pill and verify detailed popover + 0 FPS settle (Light & Dark).
@@ -791,15 +644,6 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 	if _, ok := ttCtx.AccessByRole(ui.RoleButton, "模型窗口 475k"); ok {
 		t.Fatal("a model with no advertised limit must show a read-only value")
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "workbench-context-pop-light", ttCtx)
-		s.prefs.Appearance = "dark"
-		ttCtx.Frame()
-		for elapsed := time.Duration(0); ttCtx.FramePending() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
-			ttCtx.Advance(16 * time.Millisecond)
-		}
-		saveSnapshot(t, dir, "workbench-context-pop-dark", ttCtx)
-	}
 	s.prefs.Appearance = "light"
 	codex := s.probes["codex"]
 	codex.Models = []domain.ModelInfo{{
@@ -830,17 +674,6 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 	}
 	if _, ok := ttCtx.AccessByRole(ui.RoleButton, "1M"); ok {
 		t.Fatal("872k model must not offer a 1M window")
-	}
-	if dir != "" {
-		for _, appearance := range []string{"light", "dark"} {
-			s.prefs.Appearance = appearance
-			preview := ui.NewTester(s.view, 1380, 880)
-			preview.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			preview.Frame()
-			saveSnapshot(t, dir, "workbench-context-options-"+appearance, preview)
-		}
-		s.prefs.Appearance = "light"
-		ttCtx.Frame()
 	}
 	click("272k")
 	if s.snapshot.Threads[0].ContextWindow != 272_000 || !ttCtx.HasText("/ 258.4k tokens") {
@@ -898,7 +731,6 @@ func TestHeaderQuotaPopoverPercentNeverTruncates(t *testing.T) {
 		},
 	}
 
-	dir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
 	for _, scale := range []float32{1.0, 1.25} {
 		s.quotaPopOpen = true
 		s.prefs.Appearance = "light"
@@ -930,41 +762,6 @@ func TestHeaderQuotaPopoverPercentNeverTruncates(t *testing.T) {
 		right68 := rect68.X + rect68.W
 		if math.Abs(float64(right100-right88)) > 2 || math.Abs(float64(right100-right68)) > 2 {
 			t.Fatalf("scale=%.2f right edge misaligned: 100%% right=%.1f vs 88%% right=%.1f vs 68%% right=%.1f", scale, right100, right88, right68)
-		}
-
-		if dir != "" {
-			saveCroppedQuotaSnap := func(name string, src *image.RGBA) {
-				b := src.Bounds()
-				x0 := b.Max.X - 490
-				if x0 < b.Min.X {
-					x0 = b.Min.X
-				}
-				y1 := b.Min.Y + 460
-				if y1 > b.Max.Y {
-					y1 = b.Max.Y
-				}
-				sub := src.SubImage(image.Rect(x0, b.Min.Y, b.Max.X, y1))
-				f, err := os.Create(filepath.Join(dir, name+".png"))
-				if err != nil {
-					t.Fatalf("create crop %s: %v", name, err)
-				}
-				defer f.Close()
-				if err := png.Encode(f, sub); err != nil {
-					t.Fatalf("encode crop %s: %v", name, err)
-				}
-			}
-			if scale == 1.0 {
-				saveSnapshot(t, dir, "quota-popover-100pct-light", tt)
-				saveCroppedQuotaSnap("quota-popover-100pct-light-crop", tt.Image())
-				s.prefs.Appearance = "dark"
-				ttDark := ui.NewTester(s.view, 1360, 860)
-				ttDark.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1.0})
-				ttDark.Frame()
-				saveSnapshot(t, dir, "quota-popover-100pct-dark", ttDark)
-				saveCroppedQuotaSnap("quota-popover-100pct-dark-crop", ttDark.Image())
-			} else {
-				saveCroppedQuotaSnap("quota-popover-100pct-scale125-crop", tt.Image())
-			}
 		}
 	}
 }
@@ -1124,30 +921,6 @@ func TestAGYQuotaPriorityAndResetTimeFormat(t *testing.T) {
 	}
 
 	// 4. Visual snapshot verification (Default Gemini priority vs Active AGY Claude priority).
-	dir := os.Getenv("AKIVLI_QUOTA_AGY_SNAPSHOT_DIR")
-	if dir != "" {
-		snap := makeScene(time.Now())
-		snap.snapshot.Threads = append(snap.snapshot.Threads, domain.Thread{
-			ID: "thr-agy-claude", ProjectID: "proj-1", Title: "AGY Claude 会话",
-			Runtime: "agy", Model: "claude-opus-4-6", Branch: "main",
-		})
-		snap.selected = "thr-1"
-		snap.quotaPopOpen = true
-		ttDef := ui.NewTester(snap.view, 1360, 860)
-		ttDef.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-		ttDef.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-		ttDef.Frame()
-		ttDef.Advance(240 * time.Millisecond)
-		saveSnapshot(t, dir, "quota-agy-default-gemini-light", ttDef)
-
-		snap.selected = "thr-agy-claude"
-		ttDef.Frame()
-		saveSnapshot(t, dir, "quota-agy-active-claude-light", ttDef)
-
-		snap.prefs.Appearance = "dark"
-		ttDef.Frame()
-		saveSnapshot(t, dir, "quota-agy-active-claude-dark", ttDef)
-	}
 }
 
 func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
@@ -1202,10 +975,6 @@ func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
 			t.Fatalf("missing expected collapsed plan HUD text %q, texts=%v", want, tt.Texts())
 		}
 	}
-	dir := os.Getenv("VORTEX_PLAN_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "plan-liquid-spring-light-collapsed", tt)
-	}
 
 	// 2. Click floating Liquid Glass plan dock -> smoothly expands checklist & switches pill to "收起".
 	if err := tt.Click("任务进度 1/5"); err != nil {
@@ -1233,25 +1002,6 @@ func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
 			t.Fatalf("missing expected expanded AGY update_steps HUD text %q, texts=%v", want, tt.Texts())
 		}
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "plan-liquid-spring-light-expanded", tt)
-
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		tt.Advance(240 * time.Millisecond)
-		saveSnapshot(t, dir, "plan-liquid-spring-dark-expanded", tt)
-
-		s.prefs.Theme = "nebula"
-		s.prefs.Appearance = "light"
-		tt.Frame()
-		tt.Advance(240 * time.Millisecond)
-		saveSnapshot(t, dir, "plan-liquid-nebula-light-expanded", tt)
-
-		s.prefs.Theme = "spring-missive"
-		s.prefs.Appearance = "light"
-		tt.Frame()
-		tt.Advance(120 * time.Millisecond)
-	}
 
 	// 3. Click floating plan dock header again -> cleanly collapses back.
 	if err := tt.Click("任务进度 1/5"); err != nil {
@@ -1269,9 +1019,6 @@ func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
 	tt.Advance(260 * time.Millisecond)
 	if !v.expanded["plan:agy-plan"] || !tt.HasText("校验灾备集群回调连通性") || !tt.HasText("收起") {
 		t.Fatalf("expected inline timeline plan card to expand, expanded=%v texts=%v", v.expanded["plan:agy-plan"], tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "plan-liquid-inline-expanded-light", tt)
 	}
 	if err := tt.Click("执行计划"); err != nil {
 		t.Fatalf("click inline timeline plan card to collapse: %v", err)
@@ -1407,10 +1154,6 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	if !okClosed {
 		t.Fatalf("missing closed pull-down handle '任务进度 6/6', texts=%v", tt.Texts())
 	}
-	dir := os.Getenv("VORTEX_PLAN_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "plan-shade-closed-light", tt)
-	}
 
 	// 1. Click handle -> sheet pulls down smoothly across multiple frames AND handle rides downward with its bottom edge!
 	if err := tt.Click("任务进度 6/6"); err != nil {
@@ -1427,9 +1170,6 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 				downSteps++
 				if !midSaved && h.Bounds.Y > handleClosed.Bounds.Y+45 && h.Bounds.Y < handleClosed.Bounds.Y+180 {
 					midSaved = true
-					if dir != "" {
-						saveSnapshot(t, dir, "plan-shade-midpull-light", tt)
-					}
 				}
 			}
 			prevY = h.Bounds.Y
@@ -1443,14 +1183,6 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	if !okOpen || handleOpen.Bounds.Y < handleClosed.Bounds.Y+140 {
 		t.Fatalf("expected pulled-down handle to rest at bottom of drawer (yClosed=%.1f yOpen=%.1f)",
 			handleClosed.Bounds.Y, handleOpen.Bounds.Y)
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "plan-shade-open-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "plan-shade-open-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
 	}
 
 	// 2. Click bottom handle again -> drawer rolls smoothly back up and handle returns to top edge!

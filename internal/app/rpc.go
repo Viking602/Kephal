@@ -10,6 +10,7 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
+	"vortex/internal/store"
 	"vortex/internal/workspace"
 )
 
@@ -28,6 +29,11 @@ type ProbeParams struct {
 type ThreadParams struct {
 	ThreadID     string
 	ExtraThreads []string `json:"ExtraThreads,omitempty"`
+	Limit        int      `json:"Limit,omitempty"`
+	MaxTurns     int      `json:"MaxTurns,omitempty"`
+	AfterSeq     int64    `json:"AfterSeq,omitempty"`
+	Compact      bool     `json:"Compact,omitempty"`
+	SkipExtras   bool     `json:"SkipExtras,omitempty"`
 }
 type ProjectParams struct {
 	Path    string
@@ -85,6 +91,13 @@ type ApprovalParams struct{ ID, Digest, Decision string }
 type HistoryParams struct {
 	ThreadID string
 	Before   int64
+	Limit    int  `json:"Limit,omitempty"`
+	MaxTurns int  `json:"MaxTurns,omitempty"`
+	Compact  bool `json:"Compact,omitempty"`
+}
+type EntryParams struct {
+	ThreadID string `json:"ThreadID,omitempty"`
+	EntryID  string `json:"EntryID"`
 }
 type History struct {
 	Entries  []domain.Entry
@@ -132,6 +145,9 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	if strings.HasPrefix(req.Method, "board.") {
 		return a.boardRPC(ctx, req)
 	}
+	if strings.HasPrefix(req.Method, "github.") {
+		return a.githubRPC(ctx, req)
+	}
 	switch req.Method {
 	case "ping":
 		return ConnectInfo{Version: "0.1.0", Backend: "vortex"}, nil
@@ -140,7 +156,13 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return a.db.SnapshotWithExtras(ctx, p.ThreadID, p.ExtraThreads)
+		return a.db.SnapshotWithOptions(ctx, p.ThreadID, p.ExtraThreads, store.TimelineOptions{
+			Limit:      p.Limit,
+			MaxTurns:   p.MaxTurns,
+			AfterSeq:   p.AfterSeq,
+			Compact:    p.Compact,
+			SkipExtras: p.SkipExtras,
+		})
 	case "events":
 		p, err := params[EventsParams](req)
 		if err != nil {
@@ -152,8 +174,21 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		entries, older, err := a.db.History(p.ThreadID, p.Before)
+		entries, older, err := a.db.HistoryWithOptions(p.ThreadID, p.Before, store.TimelineOptions{
+			Limit:    p.Limit,
+			MaxTurns: p.MaxTurns,
+			Compact:  p.Compact,
+		})
 		return History{Entries: entries, HasOlder: older}, err
+	case "timeline.entry":
+		p, err := params[EntryParams](req)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.EntryID) == "" {
+			return nil, fmt.Errorf("%w: entry ID is required", domain.ErrInvalid)
+		}
+		return a.db.TimelineEntry(p.ThreadID, p.EntryID)
 	case "probe":
 		p, err := params[ProbeParams](req)
 		if err != nil {

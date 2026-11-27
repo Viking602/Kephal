@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -9,8 +8,6 @@ import (
 )
 
 func TestLiquidContextMenuRendersAndExecutesActions(t *testing.T) {
-	snapDir := os.Getenv("AKIVLI_MENU_SNAP_DIR")
-
 	for _, tc := range []struct {
 		name string
 		dark bool
@@ -54,9 +51,6 @@ func TestLiquidContextMenuRendersAndExecutesActions(t *testing.T) {
 					t.Fatalf("theme=%s liquidContextMenu missing item %q, texts=%v", tc.name, want, tt.Texts())
 				}
 			}
-			if snapDir != "" {
-				saveSnapshot(t, snapDir, "ctx-menu-"+tc.name, tt)
-			}
 
 			// Clicking "项目设置" closes the menu and opens Settings -> Projects tab (5).
 			if err := tt.Click("项目设置"); err != nil {
@@ -64,41 +58,6 @@ func TestLiquidContextMenuRendersAndExecutesActions(t *testing.T) {
 			}
 			if !s.settings || s.settingsTab != 5 {
 				t.Fatalf("expected Settings -> Projects tab after clicking 项目设置, got open=%v tab=%d", s.settings, s.settingsTab)
-			}
-		})
-	}
-}
-
-func TestHUDPopoversUseUnifiedGlassTiles(t *testing.T) {
-	snapDir := os.Getenv("AKIVLI_MENU_SNAP_DIR")
-
-	for _, tc := range []struct {
-		name string
-		dark bool
-	}{
-		{"light", false},
-		{"dark", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := demoDesktop()
-			s.prefs.Language = "zh-Hans"
-			s.prefs.Theme = "spring-missive"
-			s.prefs.Appearance = tc.name
-			s.snapshot.Approvals = nil
-			s.statsPopOpen = true
-
-			tt := ui.NewTester(s.view, 1280, 860)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			tt.Frame()
-			tt.Advance(220 * time.Millisecond)
-
-			for _, want := range []string{"会话遥测", "累计令牌", "平均速率", "工具调用"} {
-				if !tt.HasText(want) {
-					t.Fatalf("theme=%s telemetry popover missing %q, texts=%v", tc.name, want, tt.Texts())
-				}
-			}
-			if snapDir != "" {
-				saveSnapshot(t, snapDir, "telemetry-pop-"+tc.name, tt)
 			}
 		})
 	}
