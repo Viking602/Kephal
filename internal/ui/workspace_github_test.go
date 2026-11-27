@@ -648,3 +648,105 @@ func TestWorkspaceTogglePreservesMainIslandWithoutFlashOrRemount(t *testing.T) {
 		t.Fatal("expected 0 FPS after 1160px workspace close settles")
 	}
 }
+
+func TestWorkspaceOverlayDoesNotOverflowWhenCollapsingSidebar(t *testing.T) {
+	// Medium window (1050x760) with expanded 240px sidebar:
+	// - Expanded sidebar leaves stageW = 1050 - 240 - 30 = 780px (< 914px dock floor), so an open
+	//   workspace MUST stay in overlay mode with its scrim.
+	// - Collapsed 48px rail leaves stageW = 1050 - 48 - 30 = 972px (>= 914px), so once the rail
+	//   animation frees enough live stage width the workspace transitions cleanly into a docked split.
+	const (
+		winW     = 1050
+		winH     = 760
+		dockNeed = minConversationPaneWidth + minWorkspacePaneWidth + atelierStageGapWidth
+	)
+	s := demoDesktop()
+	for i := range s.snapshot.Runs {
+		s.snapshot.Runs[i].State = domain.Completed
+	}
+	s.snapshot.Approvals = nil
+	s.prefs.Sidebar = 240
+	s.prefs.SidebarHidden = false
+	s.prefs.ShowWorkspace = true
+
+	tt := ui.NewTester(s.view, winW, winH)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tt, 600*time.Millisecond)
+
+	if !s.workbench.wsOverlayOpen {
+		t.Fatal("expected workspace to settle in overlay mode on 1050px window with expanded sidebar")
+	}
+	if _, hasSplit := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace")); hasSplit {
+		t.Fatal("unexpected settled workspace splitter while sidebar is expanded on 1050px window")
+	}
+
+	assertFrameGeometry := func(phase string, frame int) (liveStageW float32, hasSplit bool) {
+		sbDiv, okSB := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize sidebar"))
+		if !okSB {
+			t.Fatalf("%s frame %d: missing sidebar splitter", phase, frame)
+		}
+		stageLeft := sbDiv.Bounds.X + sbDiv.Bounds.W
+		stageRight := float32(winW) - 10
+		liveStageW = stageRight - stageLeft
+		wsDiv, okWS := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
+		if liveStageW < dockNeed-0.5 {
+			if !s.workbench.wsOverlayOpen {
+				t.Fatalf("%s frame %d: overlay scrim vanished prematurely at liveStageW=%.1f (< %.0f)", phase, frame, liveStageW, dockNeed)
+			}
+			if okWS {
+				t.Fatalf("%s frame %d: settled docked splitter appeared prematurely at liveStageW=%.1f (< %.0f): bounds=%+v", phase, frame, liveStageW, dockNeed, wsDiv.Bounds)
+			}
+		}
+		if okWS {
+			convW := wsDiv.Bounds.X - stageLeft
+			wsW := stageRight - (wsDiv.Bounds.X + wsDiv.Bounds.W)
+			if convW < minConversationPaneWidth-1 || wsW < minWorkspacePaneWidth-1 {
+				t.Fatalf("%s frame %d: docked split overflowed liveStageW=%.1f (convW=%.1f, wsW=%.1f, splitter=%+v)",
+					phase, frame, liveStageW, convW, wsW, wsDiv.Bounds)
+			}
+		}
+		return liveStageW, okWS
+	}
+
+	// 1. Collapse the sidebar while workspace is already fully open: overlay must persist until the
+	//    live stage actually reaches dockNeed, never overflowing panes mid-animation.
+	s.prefs.SidebarHidden = true
+	tt.Frame()
+	sawOverlayDuringCollapse := false
+	for frame := range 25 {
+		tt.Advance(16 * time.Millisecond)
+		liveW, _ := assertFrameGeometry("collapse", frame)
+		if liveW < dockNeed-0.5 && s.workbench.wsOverlayOpen {
+			sawOverlayDuringCollapse = true
+		}
+	}
+	if !sawOverlayDuringCollapse {
+		t.Fatal("expected collapse animation to keep overlay scrim while sidebar is still wide")
+	}
+	settleFrames(t, tt, 600*time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected 0 FPS after sidebar collapse settles")
+	}
+	if s.workbench.wsOverlayOpen {
+		t.Fatal("expected workspace to dock cleanly once sidebar settled at 48px rail")
+	}
+	if _, okWS := assertFrameGeometry("collapse-settled", 0); !okWS {
+		t.Fatal("expected settled docked workspace splitter once sidebar collapsed to 48px rail")
+	}
+
+	// 2. Re-expand the sidebar: docked split must hand back to overlay before overflowing.
+	s.prefs.SidebarHidden = false
+	tt.Frame()
+	for frame := range 25 {
+		tt.Advance(16 * time.Millisecond)
+		assertFrameGeometry("expand", frame)
+	}
+	settleFrames(t, tt, 600*time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected 0 FPS after sidebar re-expansion settles")
+	}
+	if !s.workbench.wsOverlayOpen {
+		t.Fatal("expected workspace to return to overlay mode once expanded sidebar settles")
+	}
+}

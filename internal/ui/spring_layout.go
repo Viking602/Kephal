@@ -131,24 +131,32 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 
 	stageW := max(winW-curSideW-atelierBodyChromeWidth, 0)
 	dockSideW := curSideW
-	if !s.sidebarDragActive {
+	if !s.sidebarDragActive && !sidebarCollapsed && canDockExpanded {
+		// While an expanded sidebar yields for an opening workspace or re-expands for a
+		// closing workspace on a medium window (e.g. 1160px), keep evaluating dock
+		// eligibility against the yielded sidebar width only while the live stage fits
+		// Conversation plus the currently revealed workspace fraction. When collapsing
+		// the sidebar to the 48px rail (sidebarCollapsed), stay on live curSideW so an
+		// already-open overlay workspace keeps its scrim and never overflows before the
+		// rail animation frees enough room to dock.
 		targetSideW := expandedTargetW
-		if sidebarCollapsed {
-			targetSideW = atelierRailWidth
-		} else if !wsOpen && wsProg > 0.005 && canDockExpanded {
-			// While closing a docked workspace on a medium window, keep evaluating dock
-			// eligibility against the yielded sidebar width so the closing docked panel
-			// never flashes an overlay scrim mid-close as the sidebar re-expands.
+		if !wsOpen && wsProg > 0.005 {
 			dockNeed := minConversationPaneWidth + minWorkspacePaneWidth + atelierStageGapWidth
 			if availWithWS := winW - atelierBodyChromeWidth - dockNeed; availWithWS >= sidebarMinWidth {
 				targetSideW = min(targetSideW, availWithWS)
 			}
 		}
-		dockSideW = min(curSideW, targetSideW)
+		if candSideW := min(curSideW, targetSideW); candSideW < curSideW {
+			needNow := minConversationPaneWidth + (minWorkspacePaneWidth+atelierStageGapWidth)*wsProg
+			if stageW >= needNow-1 {
+				dockSideW = candSideW
+			}
+		}
 	}
 	dockStageW := max(winW-dockSideW-atelierBodyChromeWidth, 0)
 	wsCanDock, wsMinMainPct, wsMaxMainPct := atelierWorkspaceSplitBounds(dockStageW)
-	if liveCanDock, liveMin, liveMax := atelierWorkspaceSplitBounds(stageW); liveCanDock {
+	liveCanDock, liveMin, liveMax := atelierWorkspaceSplitBounds(stageW)
+	if liveCanDock {
 		wsMinMainPct, wsMaxMainPct = liveMin, liveMax
 	}
 	wsDocked := wsOpen && wsCanDock
@@ -158,8 +166,15 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 		wsStageW = max(stageW-subDockW*subProg-atelierStageGapWidth, 0)
 		wsDockStageW := max(dockStageW-subDockW*subProg-atelierStageGapWidth, 0)
 		wsCanDock, wsMinMainPct, wsMaxMainPct = atelierWorkspaceSplitBounds(wsDockStageW)
-		if liveCanDock, liveMin, liveMax := atelierWorkspaceSplitBounds(wsStageW); liveCanDock {
+		liveCanDock, liveMin, liveMax = atelierWorkspaceSplitBounds(wsStageW)
+		if liveCanDock {
 			wsMinMainPct, wsMaxMainPct = liveMin, liveMax
+		}
+		if wsCanDock && !liveCanDock {
+			needNow := minConversationPaneWidth + (minWorkspacePaneWidth+atelierStageGapWidth)*wsProg
+			if wsStageW < needNow-1 {
+				wsCanDock = false
+			}
 		}
 		wsDocked = wsOpen && wsCanDock
 	}
@@ -167,7 +182,7 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 	if subProg > 0.005 && !subDockRight && found && !s.composingNew {
 		subBottomProg = subProg
 	}
-	if !wsDocked || wsProg < 0.995 {
+	if !wsDocked || !liveCanDock || wsProg < 0.995 {
 		s.wsDragActive = false
 		s.wsDragMoved = false
 	}
@@ -197,7 +212,7 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 			ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0).Children(func() {
 				wsExpandedFull := wsOpen && s.wsExpanded && wsFound
 				wsDockedVisible := !wsExpandedFull && wsCanDock && wsProg > 0.005 && wsFound
-				wsSettledDocked := wsDocked && !s.wsExpanded && wsProg >= 0.995
+				wsSettledDocked := wsDocked && liveCanDock && !s.wsExpanded && wsProg >= 0.995
 
 				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
 				minMainW := minConversationPaneWidth
