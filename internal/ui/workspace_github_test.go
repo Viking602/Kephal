@@ -535,3 +535,116 @@ func TestWorkspacePRAndIssueLoadingAndEmptyStates(t *testing.T) {
 	}
 	pv.gh.stopWatch()
 }
+
+func TestWorkspaceTogglePreservesMainIslandWithoutFlashOrRemount(t *testing.T) {
+	setup := func(sidebarW float32) *desktop {
+		s := demoDesktop()
+		for i := range s.snapshot.Runs {
+			s.snapshot.Runs[i].State = domain.Completed
+		}
+		s.snapshot.Approvals = nil
+		s.prefs.ShowWorkspace = false
+		s.prefs.Sidebar = sidebarW
+		s.sessionSwitchGen = 5 // non-zero generation that would replay/flash if atelier-main-island remounted
+		return s
+	}
+
+	// 1. Wide desktop (1440x920): clicking the topbar right-panel toggle smoothly opens and closes
+	//    the docked workspace without remounting atelier-main-island, without changing header tint
+	//    or scroll-to-end stability, and settles strictly to 0 FPS.
+	s := setup(sidebarDefaultWidth)
+	tester := ui.NewTester(s.view, 1440, 920)
+	tester.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tester, 600*time.Millisecond)
+
+	sess := s.session(s.selected)
+	wasAtEnd := sess.list.AtEnd()
+	hdrSampleX, hdrSampleY := int(sidebarDefaultWidth+56), 64
+	basePx := tester.Image().RGBAAt(hdrSampleX, hdrSampleY)
+
+	if err := tester.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle to open: %v", err)
+	}
+	tester.Frame()
+	if !s.prefs.ShowWorkspace {
+		t.Fatal("expected workspace panel to open after clicking topbar toggle")
+	}
+	for frame := range 25 {
+		tester.Advance(16 * time.Millisecond)
+		if s.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (wide open): unexpected overlay scrim during docked animation", frame)
+		}
+		if sess.list.AtEnd() != wasAtEnd {
+			t.Fatalf("frame %d (wide open): timeline AtEnd flickered from %v to %v", frame, wasAtEnd, sess.list.AtEnd())
+		}
+		px := tester.Image().RGBAAt(hdrSampleX, hdrSampleY)
+		if absInt(int(px.R)-int(basePx.R)) > 10 || absInt(int(px.G)-int(basePx.G)) > 10 || absInt(int(px.B)-int(basePx.B)) > 10 {
+			t.Fatalf("frame %d (wide open): main island header flashed from %+v to %+v", frame, basePx, px)
+		}
+	}
+	settleFrames(t, tester, 600*time.Millisecond)
+	if tester.FramePending() {
+		t.Fatal("expected 0 FPS after workspace open settles")
+	}
+
+	if err := tester.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle to close: %v", err)
+	}
+	tester.Frame()
+	if s.prefs.ShowWorkspace {
+		t.Fatal("expected workspace panel to close after second topbar toggle click")
+	}
+	for frame := range 25 {
+		tester.Advance(16 * time.Millisecond)
+		if s.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (wide close): unexpected overlay scrim during docked close", frame)
+		}
+		if sess.list.AtEnd() != wasAtEnd {
+			t.Fatalf("frame %d (wide close): timeline AtEnd flickered from %v to %v", frame, wasAtEnd, sess.list.AtEnd())
+		}
+	}
+	settleFrames(t, tester, 600*time.Millisecond)
+	if tester.FramePending() {
+		t.Fatal("expected 0 FPS after workspace close settles")
+	}
+
+	// 2. Medium desktop (1160x760 with 260px sidebar): opening and closing workspace yields the
+	//    sidebar cleanly to 216px while staying docked from Frame 1 to Frame N (never flashing an
+	//    overlay scrim mid-transition).
+	sm := setup(260)
+	tm := ui.NewTester(sm.view, 1160, 760)
+	tm.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tm.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tm, 600*time.Millisecond)
+
+	if err := tm.Click(sm.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle on 1160px window: %v", err)
+	}
+	tm.Frame()
+	for frame := range 25 {
+		tm.Advance(16 * time.Millisecond)
+		if sm.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (1160px open): unexpected overlay scrim flash while sidebar yields", frame)
+		}
+	}
+	settleFrames(t, tm, 600*time.Millisecond)
+	if tm.FramePending() {
+		t.Fatal("expected 0 FPS after 1160px workspace open settles")
+	}
+
+	if err := tm.Click(sm.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("click topbar workspace toggle to close on 1160px window: %v", err)
+	}
+	tm.Frame()
+	for frame := range 25 {
+		tm.Advance(16 * time.Millisecond)
+		if sm.workbench.wsOverlayOpen {
+			t.Fatalf("frame %d (1160px close): unexpected overlay scrim flash while sidebar re-expands", frame)
+		}
+	}
+	settleFrames(t, tm, 600*time.Millisecond)
+	if tm.FramePending() {
+		t.Fatal("expected 0 FPS after 1160px workspace close settles")
+	}
+}

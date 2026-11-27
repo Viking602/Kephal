@@ -130,13 +130,37 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 	sbDrawerProg := panelRevealProgress(body, "atelier-sb-drawer-open", sbDrawerOpen, reduceMotion, resetPanels)
 
 	stageW := max(winW-curSideW-atelierBodyChromeWidth, 0)
-	wsCanDock, wsMinMainPct, wsMaxMainPct := atelierWorkspaceSplitBounds(stageW)
+	dockSideW := curSideW
+	if !s.sidebarDragActive {
+		targetSideW := expandedTargetW
+		if sidebarCollapsed {
+			targetSideW = atelierRailWidth
+		} else if !wsOpen && wsProg > 0.005 && canDockExpanded {
+			// While closing a docked workspace on a medium window, keep evaluating dock
+			// eligibility against the yielded sidebar width so the closing docked panel
+			// never flashes an overlay scrim mid-close as the sidebar re-expands.
+			dockNeed := minConversationPaneWidth + minWorkspacePaneWidth + atelierStageGapWidth
+			if availWithWS := winW - atelierBodyChromeWidth - dockNeed; availWithWS >= sidebarMinWidth {
+				targetSideW = min(targetSideW, availWithWS)
+			}
+		}
+		dockSideW = min(curSideW, targetSideW)
+	}
+	dockStageW := max(winW-dockSideW-atelierBodyChromeWidth, 0)
+	wsCanDock, wsMinMainPct, wsMaxMainPct := atelierWorkspaceSplitBounds(dockStageW)
+	if liveCanDock, liveMin, liveMax := atelierWorkspaceSplitBounds(stageW); liveCanDock {
+		wsMinMainPct, wsMaxMainPct = liveMin, liveMax
+	}
 	wsDocked := wsOpen && wsCanDock
 	subDockRight, subDockW := atelierSubagentDockWidth(stageW, wsDocked)
 	wsStageW := stageW
 	if subProg > 0.005 && subDockRight && found && !s.composingNew {
 		wsStageW = max(stageW-subDockW*subProg-atelierStageGapWidth, 0)
-		wsCanDock, wsMinMainPct, wsMaxMainPct = atelierWorkspaceSplitBounds(wsStageW)
+		wsDockStageW := max(dockStageW-subDockW*subProg-atelierStageGapWidth, 0)
+		wsCanDock, wsMinMainPct, wsMaxMainPct = atelierWorkspaceSplitBounds(wsDockStageW)
+		if liveCanDock, liveMin, liveMax := atelierWorkspaceSplitBounds(wsStageW); liveCanDock {
+			wsMinMainPct, wsMaxMainPct = liveMin, liveMax
+		}
 		wsDocked = wsOpen && wsCanDock
 	}
 	subBottomProg := float32(0)
@@ -166,13 +190,15 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 				s.atelierMainIsland(c, p, chrome, t, found, winH, subBottomProg, reduceMotion, resetPanels)
 			}
 
-			if wsOpen && s.wsExpanded && wsFound {
-				ui.Box(c.Key("atelier-ws-expanded-slot")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
-					s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-expanded", func() {
-						s.workspace(c, p, wsT)
-					})
-				})
-			} else if wsDocked && wsProg >= 0.995 {
+			// Keep a single structurally persistent split tree across closed, animating, and
+			// docked workspace states so toggling the right panel NEVER unmounts/remounts
+			// atelier-main-island (preventing chat flash, scroll reset, and session-switch replay)
+			// and never remounts atelier-ws-island when the slide animation settles.
+			ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0).Children(func() {
+				wsExpandedFull := wsOpen && s.wsExpanded && wsFound
+				wsDockedVisible := !wsExpandedFull && wsCanDock && wsProg > 0.005 && wsFound
+				wsSettledDocked := wsDocked && !s.wsExpanded && wsProg >= 0.995
+
 				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
 				minMainW := minConversationPaneWidth
 				maxMainW := max(minMainW, usableW-minWorkspacePaneWidth)
@@ -183,32 +209,51 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 				}
 				wsW := max(minWorkspacePaneWidth, usableW-curMainW)
 
-				ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0).Children(func() {
-					ui.Box(c.Key("atelier-ws-main-slot")).Grow(1).FillHeight().MinWidth(minMainW).MinHeight(0).Children(renderMain)
-					s.atelierWorkspaceResizeGutter(c, p, curMainW, usableW, minMainW, maxMainW, wsMinMainPct, wsMaxMainPct)
-					ui.Box(c.Key("atelier-ws-right-slot")).Width(wsW).FillHeight().MinHeight(0).Shrink(0).Children(func() {
-						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
-							s.workspace(c, p, wsT)
+				if !wsExpandedFull {
+					mainSlot := ui.Box(c.Key("atelier-ws-main-slot")).Grow(1).FillHeight().MinHeight(0)
+					if wsSettledDocked {
+						mainSlot.MinWidth(minMainW)
+					} else {
+						mainSlot.MinWidth(0)
+					}
+					mainSlot.Children(renderMain)
+				}
+
+				if wsExpandedFull {
+					ui.Box(c.Key("atelier-ws-right-slot")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
+						ui.Box(c.Key("atelier-ws-right-inner")).Fill().MinWidth(0).MinHeight(0).Children(func() {
+							s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
+								s.workspace(c, p, wsT)
+							})
 						})
 					})
-				})
-			} else if wsCanDock && wsProg > 0.005 && wsFound {
-				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
-				effMain := clampF32(s.prefs.Main, wsMinMainPct, wsMaxMainPct)
-				maxWsW := max(minWorkspacePaneWidth, usableW-minConversationPaneWidth)
-				wsTargetW := clampF32(usableW*(1-effMain/100), minWorkspacePaneWidth, maxWsW)
-				ui.Box(c.Key("atelier-main-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
-				ui.Box(c.Key("atelier-ws-anim")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-					ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
-						Translate((1-wsProg)*22, 0).Children(func() {
-						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-anim", func() {
-							s.workspace(c, p, wsT)
+				} else if wsDockedVisible {
+					if wsSettledDocked {
+						s.atelierWorkspaceResizeGutter(c, p, curMainW, usableW, minMainW, maxMainW, wsMinMainPct, wsMaxMainPct)
+					} else {
+						ui.Box(c.Key("atelier-workspace-splitter")).Width(atelierStageGapWidth * wsProg).FillHeight().MinHeight(0).Shrink(0)
+					}
+					rightSlot := ui.Box(c.Key("atelier-ws-right-slot")).FillHeight().MinHeight(0).Shrink(0)
+					if wsSettledDocked {
+						rightSlot.Width(wsW)
+					} else {
+						rightSlot.Width(wsW * wsProg).Clip()
+					}
+					rightSlot.Children(func() {
+						inner := ui.Box(c.Key("atelier-ws-right-inner")).FillHeight().MinHeight(0)
+						if wsSettledDocked {
+							inner.FillWidth()
+						} else {
+							inner.Width(wsW).Translate((1-wsProg)*22, 0)
+						}
+						inner.Children(func() {
+							s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", func() {
+								s.workspace(c, p, wsT)
+							})
 						})
 					})
-				})
-			} else {
-				ui.Box(c.Key("atelier-main-only")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderMain)
-			}
+				}
+			})
 
 			if subProg > 0.005 && subDockRight && found && !s.composingNew {
 				ui.Box(c.Key("atelier-sub-slot")).Width(subDockW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
