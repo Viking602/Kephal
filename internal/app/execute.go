@@ -35,6 +35,9 @@ func buildMidTurnRetryPrompt(r domain.Run, entries []domain.Entry) (string, bool
 			continue
 		}
 		summary := strings.TrimSpace(e.Text)
+		if e.Kind == "assistant" && summary == "" {
+			continue
+		}
 		if idx := strings.IndexByte(summary, '\n'); idx >= 0 {
 			summary = strings.TrimSpace(summary[:idx])
 		}
@@ -144,7 +147,8 @@ func (s *streamSink) Update(u agent.Update) error {
 	if prefix != "" && u.ID != "" && u.Kind != "steer" && !isSingletonEntryID(u.ID) {
 		u.ID = prefix + u.ID
 	}
-	if (u.Kind == "tool" || u.Kind == "assistant") && (strings.TrimSpace(u.Text) != "" || strings.TrimSpace(u.Title) != "") {
+	if (u.Kind == "tool" && (strings.TrimSpace(u.Text) != "" || strings.TrimSpace(u.Title) != "")) ||
+		(u.Kind == "assistant" && strings.TrimSpace(u.Text) != "") {
 		s.madeProgress = true
 		s.hadActionOrReply = true
 	} else if (u.Kind == "reasoning" || u.Kind == "plan") && strings.TrimSpace(u.Text) != "" {

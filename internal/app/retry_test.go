@@ -347,8 +347,9 @@ func TestAutoRetryResendsOriginalPromptOnReasoningOnlyWithoutSession(t *testing.
 		handler: func(attempt int, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
 			seenSpecs = append(seenSpecs, spec)
 			if attempt == 0 {
-				// Only reasoning/plan arrived before network drop, with NO bound session and NO tool/reply side effects.
+				// Empty-text assistant status event + reasoning arrived before network drop, with NO bound session and NO side effects.
 				_ = sink.Started("turn-" + spec.Run.ID)
+				_ = sink.Update(agent.Update{ID: "asst-status-0", Kind: "assistant", Title: "AGY", Text: "", Status: "inProgress"})
 				_ = sink.Update(agent.Update{ID: "think-0", Kind: "reasoning", Title: "Thinking", Text: "Planning approach...", Status: "completed"})
 				out := agent.Result(domain.Failed, "There was a network issue connecting to the server, please try again.")
 				out.Retryable = true
@@ -366,13 +367,14 @@ func TestAutoRetryResendsOriginalPromptOnReasoningOnlyWithoutSession(t *testing.
 	call("run.send", "send-reason-only", TextParams{
 		ThreadID: thr.ID,
 		Text:     "summarize architecture",
+		Skills:   []domain.SkillInvocation{{Name: "arch"}},
 	}, &r1)
 	waitRun(r1.ID, domain.Completed)
 
 	if len(seenSpecs) != 2 {
 		t.Fatalf("expected 2 attempts (initial + resend after reasoning-only blip), got %d", len(seenSpecs))
 	}
-	if !strings.Contains(seenSpecs[1].Run.Input, "summarize architecture") {
-		t.Fatalf("expected reasoning-only retry without session to resend original prompt, got:\n%s", seenSpecs[1].Run.Input)
+	if !strings.Contains(seenSpecs[1].Run.Input, "summarize architecture") || len(seenSpecs[1].Run.Skills) != 1 {
+		t.Fatalf("expected reasoning/status-only retry without session to resend original prompt & skills, got input=%q skills=%v", seenSpecs[1].Run.Input, seenSpecs[1].Run.Skills)
 	}
 }

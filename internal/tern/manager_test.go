@@ -250,6 +250,21 @@ func TestWriteEphemeralTernEnvFileExecutesAndSelfDeletes(t *testing.T) {
 		if _, statErr := os.Stat(envPath); !os.IsNotExist(statErr) {
 			t.Fatalf("expected ephemeral env file %q to be deleted after sourcing", envPath)
 		}
+
+		// Also verify missing-binary fallback branch deletes the ephemeral secret env file immediately.
+		missingPath, missingKeys, merr := writeEphemeralTernEnvFile(tmp, posixSh, []string{"OPENAI_API_KEY=sk-missing-bin"})
+		if merr != nil || missingPath == "" {
+			t.Fatalf("writeEphemeralTernEnvFile (missing bin): %v", merr)
+		}
+		missingCmd := BuildTernLaunchCommandWithSpec("codex", "", "", ResolvedShell{ID: domain.CLIShellSh, Label: "sh", Path: "/usr/bin/true", Dialect: "posix"}, &AgentLaunchSpec{
+			Executable:  "/nonexistent/vortex-missing-cli-bin",
+			EnvFile:     missingPath,
+			EnvFileKeys: missingKeys,
+		})
+		_ = exec.Command("/bin/sh", "-c", missingCmd[0]).Run()
+		if _, statErr := os.Stat(missingPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected ephemeral env file %q to be deleted even when CLI binary is missing", missingPath)
+		}
 	}
 
 	// Verify PowerShell, Fish, CMD, and Nushell dialects also emit valid env-file loading commands without leaking values.

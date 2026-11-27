@@ -716,7 +716,11 @@ func buildPowerShellScriptWithSpec(sh ResolvedShell, kind, taskFile, effPrompt s
 	if taskFile != "" {
 		fmt.Fprintf(&sb, "if (Test-Path %s) { Write-Host ('Contract: ' + %s) -ForegroundColor Yellow }; ", psSingleQuote(taskFile), psSingleQuote(taskFile))
 	}
-	fmt.Fprintf(&sb, "if (Get-Command %s -ErrorAction SilentlyContinue) { %s } else { Write-Host '%s 未在 PATH 中找到，已降级进入本地 Shell。' -ForegroundColor Yellow }", psToken(bin), invokeExpr, displayName)
+	elseCleanup := ""
+	if spec != nil && spec.EnvFile != "" {
+		elseCleanup = fmt.Sprintf("Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue; ", psSingleQuote(spec.EnvFile))
+	}
+	fmt.Fprintf(&sb, "if (Get-Command %s -ErrorAction SilentlyContinue) { %s } else { %sWrite-Host '%s 未在 PATH 中找到，已降级进入本地 Shell。' -ForegroundColor Yellow }", psToken(bin), invokeExpr, elseCleanup, displayName)
 	return sb.String()
 }
 
@@ -784,10 +788,14 @@ func buildCMDScriptWithSpec(kind, effPrompt string, spec *AgentLaunchSpec) strin
 		parts = append(parts, invokeExpr, "endlocal")
 		invokeExpr = "(" + strings.Join(parts, " & ") + ")"
 	}
-	if strings.ContainsAny(bin, `/\`) {
-		return fmt.Sprintf("echo [Vortex - %s CLI] && (if exist %s (%s) else (echo %s not found in PATH))", strings.ToUpper(kind), cmdDoubleQuote(bin), invokeExpr, displayName)
+	elseCleanup := ""
+	if spec != nil && spec.EnvFile != "" {
+		elseCleanup = fmt.Sprintf("del /f /q %s >nul 2>nul & ", cmdDoubleQuote(spec.EnvFile))
 	}
-	return fmt.Sprintf("echo [Vortex - %s CLI] && (where %s >nul 2>nul && %s || echo %s not found in PATH)", strings.ToUpper(kind), binToken, invokeExpr, displayName)
+	if strings.ContainsAny(bin, `/\`) {
+		return fmt.Sprintf("echo [Vortex - %s CLI] && (if exist %s (%s) else (%secho %s not found in PATH))", strings.ToUpper(kind), cmdDoubleQuote(bin), invokeExpr, elseCleanup, displayName)
+	}
+	return fmt.Sprintf("echo [Vortex - %s CLI] && (where %s >nul 2>nul && %s || (%secho %s not found in PATH))", strings.ToUpper(kind), binToken, invokeExpr, elseCleanup, displayName)
 }
 
 func buildCMDAgentCommand(sh ResolvedShell, kind, taskFile, effPrompt string) []string {
@@ -874,8 +882,13 @@ func buildNushellScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spe
 	if strings.ContainsAny(bin, `/\`) {
 		checkExpr = fmt.Sprintf("%s | path exists", nuQuote(bin))
 	}
-	fmt.Fprintf(&sb, "if (%s) { %s } else { print %s }; ^%s -l",
-		checkExpr, invokeExpr, nuQuote(displayName+" 未在 PATH 中找到，已降级进入本地 Shell。"), nuQuote(shellPath))
+	elseCleanup := ""
+	if spec != nil && spec.EnvFile != "" {
+		qf := nuQuote(spec.EnvFile)
+		elseCleanup = fmt.Sprintf("if (%s | path exists) { rm -f %s }; ", qf, qf)
+	}
+	fmt.Fprintf(&sb, "if (%s) { %s } else { %sprint %s }; ^%s -l",
+		checkExpr, invokeExpr, elseCleanup, nuQuote(displayName+" 未在 PATH 中找到，已降级进入本地 Shell。"), nuQuote(shellPath))
 	return sb.String()
 }
 
@@ -954,8 +967,12 @@ func buildFishScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec *
 	if strings.ContainsAny(bin, `/\`) {
 		checkExpr = "test -x " + fishQuote(bin)
 	}
-	return fmt.Sprintf("if %s; %s; else; echo %s; exec %s -l; end",
-		checkExpr, strings.Join(execParts, "; "), fishQuote(displayName+" 未在 PATH 中找到，已降级进入本地 Shell。"), fishQuote(shellPath))
+	elseCleanup := ""
+	if spec != nil && spec.EnvFile != "" {
+		elseCleanup = fmt.Sprintf("rm -f %s; ", fishQuote(spec.EnvFile))
+	}
+	return fmt.Sprintf("if %s; %s; else; %secho %s; exec %s -l; end",
+		checkExpr, strings.Join(execParts, "; "), elseCleanup, fishQuote(displayName+" 未在 PATH 中找到，已降级进入本地 Shell。"), fishQuote(shellPath))
 }
 
 func posixToken(s string) string {
@@ -1044,7 +1061,11 @@ func buildPosixScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec 
 	if taskFile != "" {
 		fmt.Fprintf(&script, "if [ -f %s ]; then printf '\\033[0;33mContract: %s\\033[0m\\n'; fi; ", shellQuote(taskFile), taskFile)
 	}
-	fmt.Fprintf(&script, "if %s; then %s; else printf '\\033[1;33m%s 未在 PATH 中找到，已降级进入本地 Shell。\\033[0m\\n'; exec %s -l; fi", checkExpr, execExpr, displayName, shellQuote(shellPath))
+	elseCleanup := ""
+	if spec != nil && spec.EnvFile != "" {
+		elseCleanup = fmt.Sprintf("rm -f %s; ", shellQuote(spec.EnvFile))
+	}
+	fmt.Fprintf(&script, "if %s; then %s; else %sprintf '\\033[1;33m%s 未在 PATH 中找到，已降级进入本地 Shell。\\033[0m\\n'; exec %s -l; fi", checkExpr, execExpr, elseCleanup, displayName, shellQuote(shellPath))
 	return script.String()
 }
 

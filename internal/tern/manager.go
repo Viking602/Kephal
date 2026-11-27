@@ -873,6 +873,7 @@ func writeEphemeralTernEnvFile(dataDir string, sh ResolvedShell, extraEnv []stri
 		cand := filepath.Join(dataDir, "tern", "env")
 		if err := os.MkdirAll(cand, 0o700); err == nil {
 			envDir = cand
+			sweepStaleTernEnvFiles(envDir, 5*time.Minute)
 		}
 	}
 
@@ -946,6 +947,26 @@ func writeEphemeralTernEnvFile(dataDir string, sh ResolvedShell, extraEnv []stri
 		return "", nil, err
 	}
 	return path, keys, nil
+}
+
+func sweepStaleTernEnvFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasPrefix(ent.Name(), "vortex-env-") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, ent.Name()))
+		}
+	}
 }
 
 // SpawnAgentTab creates a new persistent tab (or session if none exists yet) inside Tern.
@@ -1066,6 +1087,11 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 		return AgentTab{}, err
 	}
 	spawnOK = true
+	if ephemeralEnvFile != "" {
+		// Belt-and-suspenders sweep in case the Tern pane terminates before running the launcher script.
+		envToSweep := ephemeralEnvFile
+		time.AfterFunc(2*time.Minute, func() { _ = os.Remove(envToSweep) })
+	}
 	var created struct {
 		Session int64 `json:"session"`
 		Tab     int64 `json:"tab"`
