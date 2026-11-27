@@ -376,10 +376,12 @@ func BuildPlainShellCommand(cfg domain.CLITerminalConfig) []string {
 // Agent CLI tab so CLI mode stays strictly zero-intrusive across Built-in, Tern,
 // and External terminals.
 type AgentLaunchSpec struct {
-	Executable string          // Optional binary path or command name (defaults to claude/codex/agy)
-	ExtraArgs  []string        // Pre-prompt isolation flags (e.g. --gemini_dir, --setting-sources=, --mcp-config)
-	Env        []domain.EnvVar // Non-secret scoped env overrides (e.g. CODEX_HOME, CLAUDE_CONFIG_DIR)
-	UnsetEnv   []string        // Parent env vars to clear before starting the agent
+	Executable  string          // Optional binary path or command name (defaults to claude/codex/agy)
+	ExtraArgs   []string        // Pre-prompt isolation flags (e.g. --gemini_dir, --setting-sources=, --mcp-config)
+	Env         []domain.EnvVar // Non-secret scoped env overrides (e.g. CODEX_HOME, CLAUDE_CONFIG_DIR)
+	UnsetEnv    []string        // Parent env vars to clear before starting the agent
+	EnvFile     string          // Optional 0600 one-shot env file sourced & removed before starting the agent (keeps secrets out of argv)
+	EnvFileKeys []string        // Non-secret key names contained in EnvFile (used by PowerShell finally restore)
 }
 
 // BuildAgentCommand constructs a cross-platform shell command to launch an Agent CLI
@@ -584,7 +586,21 @@ func sanitizeSpecForDialect(spec *AgentLaunchSpec, dialect string) *AgentLaunchS
 		out.UnsetEnv = append(out.UnsetEnv, k)
 	}
 
-	if out.Executable == "" && len(out.ExtraArgs) == 0 && len(out.Env) == 0 && len(out.UnsetEnv) == 0 {
+	envFile := strings.TrimSpace(spec.EnvFile)
+	if dialect == "wsl" && looksLikeWindowsHostPath(envFile) {
+		envFile = ""
+	}
+	out.EnvFile = envFile
+	if envFile != "" && len(spec.EnvFileKeys) > 0 {
+		for _, raw := range spec.EnvFileKeys {
+			k := strings.TrimSpace(raw)
+			if isValidEnvKey(k) {
+				out.EnvFileKeys = append(out.EnvFileKeys, k)
+			}
+		}
+	}
+
+	if out.Executable == "" && len(out.ExtraArgs) == 0 && len(out.Env) == 0 && len(out.UnsetEnv) == 0 && out.EnvFile == "" {
 		return nil
 	}
 	return out
@@ -664,9 +680,12 @@ func buildPowerShellScriptWithSpec(sh ResolvedShell, kind, taskFile, effPrompt s
 	}
 	invokeExpr := inv.String()
 
-	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
+	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0 || spec.EnvFile != "") {
 		var keys []string
 		for _, k := range spec.UnsetEnv {
+			keys = append(keys, psSingleQuote(k))
+		}
+		for _, k := range spec.EnvFileKeys {
 			keys = append(keys, psSingleQuote(k))
 		}
 		for _, kv := range spec.Env {
@@ -679,6 +698,10 @@ func buildPowerShellScriptWithSpec(sh ResolvedShell, kind, taskFile, effPrompt s
 				rm = append(rm, "Env:"+k)
 			}
 			fmt.Fprintf(&body, "Remove-Item %s -ErrorAction SilentlyContinue; ", strings.Join(rm, ","))
+		}
+		if spec.EnvFile != "" {
+			qFile := psSingleQuote(spec.EnvFile)
+			fmt.Fprintf(&body, "if (Test-Path -LiteralPath %s) { try { . %s } finally { Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue } }; ", qFile, qFile, qFile)
 		}
 		for _, kv := range spec.Env {
 			fmt.Fprintf(&body, "$env:%s = %s; ", kv.Key, psSingleQuote(kv.Value))
@@ -744,11 +767,15 @@ func buildCMDScriptWithSpec(kind, effPrompt string, spec *AgentLaunchSpec) strin
 		inv.WriteString(cmdArg(a))
 	}
 	invokeExpr := inv.String()
-	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
+	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0 || spec.EnvFile != "") {
 		var parts []string
 		parts = append(parts, "setlocal")
 		for _, k := range spec.UnsetEnv {
 			parts = append(parts, fmt.Sprintf(`set "%s="`, k))
+		}
+		if spec.EnvFile != "" {
+			qf := cmdDoubleQuote(spec.EnvFile)
+			parts = append(parts, fmt.Sprintf(`(if exist %s (call %s & del /f /q %s >nul 2>nul))`, qf, qf, qf))
 		}
 		for _, kv := range spec.Env {
 			cleanVal := strings.ReplaceAll(kv.Value, `"`, "")
@@ -819,7 +846,7 @@ func buildNushellScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spe
 		fmt.Fprintf(&inv, " %s", nuArg(a))
 	}
 	invokeExpr := inv.String()
-	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
+	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0 || spec.EnvFile != "") {
 		inner := invokeExpr
 		if len(spec.Env) > 0 {
 			pairs := make([]string, 0, len(spec.Env))
@@ -827,6 +854,10 @@ func buildNushellScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spe
 				pairs = append(pairs, fmt.Sprintf("%s: %s", kv.Key, nuQuote(kv.Value)))
 			}
 			inner = fmt.Sprintf("with-env { %s } { %s }", strings.Join(pairs, ", "), inner)
+		}
+		if spec.EnvFile != "" {
+			qf := nuQuote(spec.EnvFile)
+			inner = fmt.Sprintf("if (%s | path exists) { let __vx_env = (open %s | from json); rm -f %s; with-env $__vx_env { %s } } else { %s }", qf, qf, qf, inner, inner)
 		}
 		if len(spec.UnsetEnv) > 0 {
 			inner = fmt.Sprintf("do { hide-env -i %s; %s }", strings.Join(spec.UnsetEnv, " "), inner)
@@ -900,6 +931,10 @@ func buildFishScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec *
 	var execParts []string
 	if spec != nil && len(spec.UnsetEnv) > 0 {
 		execParts = append(execParts, "set -e "+strings.Join(spec.UnsetEnv, " "))
+	}
+	if spec != nil && spec.EnvFile != "" {
+		qf := fishQuote(spec.EnvFile)
+		execParts = append(execParts, fmt.Sprintf("if test -f %s; source %s; rm -f %s; end", qf, qf, qf))
 	}
 	var cmd strings.Builder
 	cmd.WriteString("exec ")
@@ -975,12 +1010,16 @@ func buildPosixScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec 
 		return "exec " + shellQuote(shellPath) + " -l"
 	}
 
-	var execPrefix string
+	var execPrefix strings.Builder
 	if spec != nil && len(spec.UnsetEnv) > 0 {
-		execPrefix = "unset " + strings.Join(spec.UnsetEnv, " ") + "; "
+		execPrefix.WriteString("unset " + strings.Join(spec.UnsetEnv, " ") + "; ")
+	}
+	if spec != nil && spec.EnvFile != "" {
+		qf := shellQuote(spec.EnvFile)
+		fmt.Fprintf(&execPrefix, "if [ -f %s ]; then . %s; rm -f %s; fi; ", qf, qf, qf)
 	}
 	var cmd strings.Builder
-	cmd.WriteString(execPrefix)
+	cmd.WriteString(execPrefix.String())
 	cmd.WriteString("exec ")
 	if spec != nil && len(spec.Env) > 0 {
 		cmd.WriteString("env ")

@@ -836,6 +836,118 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 	}, nil
 }
 
+// writeEphemeralTernEnvFile writes user-configured runtime env vars (such as API keys
+// or proxies) to a 0600 owner-only one-shot file formatted for the target shell dialect.
+// The Tern pane shell sources and immediately deletes this file before exec'ing the agent,
+// so secrets reach daemon-hosted Tern tabs without appearing in command-line arguments.
+func writeEphemeralTernEnvFile(dataDir string, sh ResolvedShell, extraEnv []string) (string, []string, error) {
+	if sh.Dialect == "wsl" && runtime.GOOS == "windows" {
+		return "", nil, nil
+	}
+	type envPair struct{ key, val string }
+	var pairs []envPair
+	seen := make(map[string]int, len(extraEnv))
+	for _, raw := range extraEnv {
+		k, v, ok := strings.Cut(raw, "=")
+		k = strings.TrimSpace(k)
+		if !ok || !isValidEnvKey(k) {
+			continue
+		}
+		norm := k
+		if sh.Dialect == "pwsh" || sh.Dialect == "cmd" {
+			norm = strings.ToUpper(k)
+		}
+		if idx, exists := seen[norm]; exists {
+			pairs[idx] = envPair{key: k, val: v}
+		} else {
+			seen[norm] = len(pairs)
+			pairs = append(pairs, envPair{key: k, val: v})
+		}
+	}
+	if len(pairs) == 0 {
+		return "", nil, nil
+	}
+
+	envDir := os.TempDir()
+	if strings.TrimSpace(dataDir) != "" {
+		cand := filepath.Join(dataDir, "tern", "env")
+		if err := os.MkdirAll(cand, 0o700); err == nil {
+			envDir = cand
+		}
+	}
+
+	isFish := sh.Dialect != "pwsh" && sh.Dialect != "cmd" && sh.Dialect != "nu" && sh.Dialect != "wsl" &&
+		strings.Contains(strings.ToLower(filepath.Base(sh.Path)), "fish")
+
+	var ext string
+	var content []byte
+	keys := make([]string, 0, len(pairs))
+	for _, kv := range pairs {
+		keys = append(keys, kv.key)
+	}
+
+	switch {
+	case sh.Dialect == "pwsh":
+		ext = ".ps1"
+		var b strings.Builder
+		for _, kv := range pairs {
+			fmt.Fprintf(&b, "$env:%s = %s\n", kv.key, psSingleQuote(kv.val))
+		}
+		content = []byte(b.String())
+	case sh.Dialect == "cmd":
+		ext = ".cmd"
+		var b strings.Builder
+		b.WriteString("@echo off\r\n")
+		for _, kv := range pairs {
+			clean := strings.NewReplacer("\r", "", "\n", "", `"`, "", "%", "%%").Replace(kv.val)
+			fmt.Fprintf(&b, "set \"%s=%s\"\r\n", kv.key, clean)
+		}
+		content = []byte(b.String())
+	case sh.Dialect == "nu":
+		ext = ".json"
+		m := make(map[string]string, len(pairs))
+		for _, kv := range pairs {
+			m[kv.key] = kv.val
+		}
+		var err error
+		content, err = json.Marshal(m)
+		if err != nil {
+			return "", nil, err
+		}
+	case isFish:
+		ext = ".fish"
+		var b strings.Builder
+		for _, kv := range pairs {
+			fmt.Fprintf(&b, "set -gx %s %s\n", kv.key, fishQuote(kv.val))
+		}
+		content = []byte(b.String())
+	default:
+		ext = ".sh"
+		var b strings.Builder
+		for _, kv := range pairs {
+			fmt.Fprintf(&b, "export %s=%s\n", kv.key, shellQuote(kv.val))
+		}
+		content = []byte(b.String())
+	}
+
+	f, err := os.CreateTemp(envDir, "vortex-env-*"+ext)
+	if err != nil {
+		return "", nil, err
+	}
+	path := f.Name()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	return path, keys, nil
+}
+
 // SpawnAgentTab creates a new persistent tab (or session if none exists yet) inside Tern.
 func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, error) {
 	if err := m.EnsureStarted(ctx); err != nil {
@@ -872,16 +984,37 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 	hasIsolatedCfg := m.configDir != ""
 	m.mu.Unlock()
 
+	launchSpec := p.Launch
+	var ephemeralEnvFile string
+	spawnOK := false
+	defer func() {
+		if !spawnOK && ephemeralEnvFile != "" {
+			_ = os.Remove(ephemeralEnvFile)
+		}
+	}()
+	if !usedCustomCommand && len(p.ExtraEnv) > 0 {
+		if envPath, envKeys, eerr := writeEphemeralTernEnvFile(m.dataDir, resolvedSh, p.ExtraEnv); eerr == nil && envPath != "" {
+			ephemeralEnvFile = envPath
+			cloned := AgentLaunchSpec{}
+			if launchSpec != nil {
+				cloned = *launchSpec
+			}
+			cloned.EnvFile = envPath
+			cloned.EnvFileKeys = envKeys
+			launchSpec = &cloned
+		}
+	}
+
 	shellCfgDir := ""
 	if !usedCustomCommand {
 		if !hasIsolatedCfg && resolvedSh.Path != "" {
 			if dir, cerr := m.prepareTernShellConfigDir(resolvedSh); cerr == nil && dir != "" {
 				shellCfgDir = dir
-				launchCmd = BuildTernLaunchCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, resolvedSh, p.Launch)
+				launchCmd = BuildTernLaunchCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, resolvedSh, launchSpec)
 			}
 		}
 		if shellCfgDir == "" {
-			launchCmd = BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, p.Launch)
+			launchCmd = BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, launchSpec)
 		}
 	}
 
@@ -926,12 +1059,13 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 	out, err := m.runTernWithConfigDirAndEnv(ctx, shellCfgDir, p.ExtraEnv, buildNewArgs(launchCmd)...)
 	if err != nil && shellCfgDir != "" && strings.Contains(strings.ToLower(err.Error()), "no tern is running") {
 		// Safety fallback if a platform's Tern daemon socket resolution depends on default TERN_CONFIG_DIR.
-		fallbackCmd := BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, p.Launch)
+		fallbackCmd := BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, launchSpec)
 		out, err = m.runTernWithConfigDirAndEnv(ctx, "", p.ExtraEnv, buildNewArgs(fallbackCmd)...)
 	}
 	if err != nil {
 		return AgentTab{}, err
 	}
+	spawnOK = true
 	var created struct {
 		Session int64 `json:"session"`
 		Tab     int64 `json:"tab"`

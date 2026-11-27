@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+
+	"vortex/internal/domain"
 )
 
 func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
@@ -202,5 +204,83 @@ func TestMergeProcessEnvOverrides(t *testing.T) {
 	}
 	if vals["OPENAI_API_KEY"] != "sk-test" {
 		t.Fatalf("expected custom runtime env OPENAI_API_KEY, got %+v", vals)
+	}
+}
+
+func TestWriteEphemeralTernEnvFileExecutesAndSelfDeletes(t *testing.T) {
+	tmp := t.TempDir()
+	posixSh := ResolvedShell{ID: domain.CLIShellZsh, Label: "Zsh", Path: "/bin/zsh", Dialect: "posix"}
+	secret := "sk-secret'quote $HOME value"
+	envPath, keys, err := writeEphemeralTernEnvFile(tmp, posixSh, []string{
+		"OPENAI_API_KEY=" + secret,
+		"HTTPS_PROXY=http://127.0.0.1:7890",
+	})
+	if err != nil || envPath == "" {
+		t.Fatalf("writeEphemeralTernEnvFile failed: path=%q err=%v", envPath, err)
+	}
+	if len(keys) != 2 || keys[0] != "OPENAI_API_KEY" || keys[1] != "HTTPS_PROXY" {
+		t.Fatalf("unexpected keys: %v", keys)
+	}
+	if runtime.GOOS != "windows" {
+		st, serr := os.Stat(envPath)
+		if serr != nil {
+			t.Fatalf("stat env file: %v", serr)
+		}
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 permissions on secret env file, got %o", perm)
+		}
+		// Verify POSIX Tern launch command sources the env file, delivers secret to agent, and deletes the file.
+		cmd := BuildTernLaunchCommandWithSpec("codex", "", "", posixSh, &AgentLaunchSpec{
+			Executable:  "/bin/sh",
+			ExtraArgs:   []string{"-c", `printf '%s|%s' "$OPENAI_API_KEY" "$HTTPS_PROXY"`},
+			EnvFile:     envPath,
+			EnvFileKeys: keys,
+		})
+		if len(cmd) != 1 || strings.Contains(cmd[0], "sk-secret") {
+			t.Fatalf("Tern launch command must not leak secret value in argv, got %v", cmd)
+		}
+		out, rerr := exec.Command("/bin/sh", "-c", cmd[0]).Output()
+		if rerr != nil {
+			t.Fatalf("execute generated Tern POSIX launch script: %v (script=%s)", rerr, cmd[0])
+		}
+		want := secret + "|http://127.0.0.1:7890"
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("expected agent process to receive %q, got %q", want, string(out))
+		}
+		if _, statErr := os.Stat(envPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected ephemeral env file %q to be deleted after sourcing", envPath)
+		}
+	}
+
+	// Verify PowerShell, Fish, CMD, and Nushell dialects also emit valid env-file loading commands without leaking values.
+	for _, tc := range []struct {
+		sh   ResolvedShell
+		want string
+	}{
+		{ResolvedShell{ID: domain.CLIShellPowerShell, Path: `C:\pwsh.exe`, Dialect: "pwsh"}, "Remove-Item -LiteralPath"},
+		{ResolvedShell{ID: domain.CLIShellCMD, Path: `C:\cmd.exe`, Dialect: "cmd"}, "del /f /q"},
+		{ResolvedShell{ID: domain.CLIShellNushell, Path: `/usr/local/bin/nu`, Dialect: "nu"}, "from json"},
+		{ResolvedShell{ID: domain.CLIShellFish, Path: `/opt/homebrew/bin/fish`, Dialect: "posix"}, "source "},
+	} {
+		ep, ek, eerr := writeEphemeralTernEnvFile(tmp, tc.sh, []string{"OPENAI_API_KEY=sk-top-secret"})
+		if eerr != nil || ep == "" {
+			t.Fatalf("%s writeEphemeralTernEnvFile failed: %v", tc.sh.ID, eerr)
+		}
+		toks := BuildTernLaunchCommandWithSpec("claude", "", "", tc.sh, &AgentLaunchSpec{EnvFile: ep, EnvFileKeys: ek})
+		joined := strings.Join(toks, " ")
+		if strings.Contains(joined, "sk-top-secret") {
+			t.Fatalf("%s launch command leaked secret in argv: %s", tc.sh.ID, joined)
+		}
+		checkStr := joined
+		if tc.sh.Dialect == "pwsh" {
+			idx := strings.Index(joined, "-EncodedCommand ")
+			if idx >= 0 {
+				checkStr = decodeUTF16LEBase64(t, strings.TrimSpace(joined[idx+len("-EncodedCommand "):]))
+			}
+		}
+		if !strings.Contains(checkStr, tc.want) {
+			t.Fatalf("%s launch command missing %q: %s", tc.sh.ID, tc.want, checkStr)
+		}
+		_ = os.Remove(ep)
 	}
 }

@@ -98,12 +98,13 @@ type streamSink struct {
 	source         string
 	onQuota        func(agent.QuotaInfo)
 	onProgress     func(agent.Update)
-	mu             sync.Mutex
-	batch          []store.Update
-	err            error
-	boundSessionID string
-	madeProgress   bool
-	attemptPrefix  string
+	mu               sync.Mutex
+	batch            []store.Update
+	err              error
+	boundSessionID   string
+	madeProgress     bool
+	hadActionOrReply bool
+	attemptPrefix    string
 }
 
 func (s *streamSink) ReportQuota(q agent.QuotaInfo) {
@@ -131,10 +132,10 @@ func (s *streamSink) setAttemptPrefix(prefix string) {
 	s.mu.Unlock()
 }
 
-func (s *streamSink) progressSnapshot() (sessionID string, madeProgress bool) {
+func (s *streamSink) progressSnapshot() (sessionID string, madeProgress bool, hadActionOrReply bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.boundSessionID, s.madeProgress
+	return s.boundSessionID, s.madeProgress, s.hadActionOrReply
 }
 
 func (s *streamSink) Update(u agent.Update) error {
@@ -143,7 +144,10 @@ func (s *streamSink) Update(u agent.Update) error {
 	if prefix != "" && u.ID != "" && u.Kind != "steer" && !isSingletonEntryID(u.ID) {
 		u.ID = prefix + u.ID
 	}
-	if (u.Kind == "tool" || u.Kind == "assistant" || u.Kind == "reasoning" || u.Kind == "plan") && strings.TrimSpace(u.Text) != "" {
+	if (u.Kind == "tool" || u.Kind == "assistant") && (strings.TrimSpace(u.Text) != "" || strings.TrimSpace(u.Title) != "") {
+		s.madeProgress = true
+		s.hadActionOrReply = true
+	} else if (u.Kind == "reasoning" || u.Kind == "plan") && strings.TrimSpace(u.Text) != "" {
 		s.madeProgress = true
 	}
 	s.mu.Unlock()
@@ -402,36 +406,36 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					t = latest
 				}
 				_ = sink.flush()
-				boundSess, madeProgress := sink.progressSnapshot()
+				boundSess, madeProgress, hadActionOrReply := sink.progressSnapshot()
 				if t.ProviderID == "" && boundSess != "" {
 					t.ProviderID = boundSess
 				}
 
 				retrySpec := spec
 				retrySpec.Thread = t
-				if madeProgress {
-					if t.ProviderID != "" {
-						retrySpec.Run = r
-						retrySpec.Run.Input = autoRetryContinuePrompt
-						retrySpec.Run.Attachments = nil
-						retrySpec.Run.Skills = nil
-					} else {
-						// Tools/output already ran during the failed attempt without a bound
-						// provider session; NEVER resend the raw original prompt (which would
-						// repeat side effects). Bridge recorded mid-turn progress instead.
-						entries, terr := a.db.ThreadTimeline(t.ID)
-						recoveryPrompt, ok := buildMidTurnRetryPrompt(r, entries)
-						if terr != nil || !ok {
-							emitRetryDiag("failed", "Cannot safely auto-retry after partial progress without a bound session.", false)
-							break
-						}
-						retrySpec.Run = r
-						retrySpec.Run.Input = recoveryPrompt
-						retrySpec.Run.Attachments = nil
-						retrySpec.Run.Skills = nil
-						retrySpec.Run.Input = a.appendSharedWorkspaceContext(ctx, t, retrySpec.Run.Input)
-						retrySpec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, retrySpec.Run.Input)
+				if madeProgress && t.ProviderID != "" {
+					retrySpec.Run = r
+					retrySpec.Run.Input = autoRetryContinuePrompt
+					retrySpec.Run.Attachments = nil
+					retrySpec.Run.Skills = nil
+				} else if hadActionOrReply {
+					// Tools/output already ran during the failed attempt without a bound
+					// provider session; NEVER resend the raw original prompt (which would
+					// repeat side effects). Bridge recorded mid-turn progress instead.
+					// (Reasoning/plan-only progress without a bound session has no side
+					// effects, so falling through to resend the original spec is safe.)
+					entries, terr := a.db.ThreadTimeline(t.ID)
+					recoveryPrompt, ok := buildMidTurnRetryPrompt(r, entries)
+					if terr != nil || !ok {
+						emitRetryDiag("failed", "Cannot safely auto-retry after partial progress without a bound session.", false)
+						break
 					}
+					retrySpec.Run = r
+					retrySpec.Run.Input = recoveryPrompt
+					retrySpec.Run.Attachments = nil
+					retrySpec.Run.Skills = nil
+					retrySpec.Run.Input = a.appendSharedWorkspaceContext(ctx, t, retrySpec.Run.Input)
+					retrySpec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, retrySpec.Run.Input)
 				}
 
 				sink.setAttemptPrefix(fmt.Sprintf("r%d/", retryAttempt))
