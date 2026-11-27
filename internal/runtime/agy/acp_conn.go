@@ -53,13 +53,31 @@ func (e *acpError) Error() string {
 }
 
 const (
-	rpcMethodNotFound = -32601
-	rpcInternalError  = -32603
+	rpcResourceNotFound = -32002
+	rpcMethodNotFound   = -32601
+	rpcInternalError    = -32603
 )
 
 func isMethodNotFound(err error) bool {
 	var ae *acpError
 	return errors.As(err, &ae) && ae.Code == rpcMethodNotFound
+}
+
+// isSessionNotFound reports whether an ACP RPC error definitively means the requested
+// conversation/session does not exist locally (as opposed to transient auth/IO failures).
+func isSessionNotFound(err error) bool {
+	var ae *acpError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	if ae.Code == rpcResourceNotFound {
+		return true
+	}
+	msg := strings.ToLower(ae.Message + " " + string(ae.Data))
+	return strings.Contains(msg, "session not found") ||
+		strings.Contains(msg, "unknown session") ||
+		strings.Contains(msg, "conversation not found") ||
+		(strings.Contains(msg, "trajectory") && strings.Contains(msg, "not found"))
 }
 
 // acpSessionState mirrors the session's live configuration (from session/new, resume,

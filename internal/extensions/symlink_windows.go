@@ -5,7 +5,6 @@ package extensions
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,6 +102,14 @@ func isWindowsReparsePoint(path string) bool {
 		return false
 	}
 	return attrs&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+func isReparseOrSymlink(path string) (bool, os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, nil, err
+	}
+	return info.Mode()&os.ModeSymlink != 0 || isWindowsReparsePoint(path), info, nil
 }
 
 // removeStagedEntry safely removes a staged symlink, directory junction, file, or directory
@@ -216,20 +223,4 @@ func createWindowsJunction(absTarget, linkPath string) error {
 		return closeErr
 	}
 	return nil
-}
-
-func copyFileAtomic(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	data, err := io.ReadAll(in)
-	if err != nil {
-		return err
-	}
-	if mode == 0 {
-		mode = 0o600
-	}
-	return writeFileAtomic(dst, data, mode)
 }

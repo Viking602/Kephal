@@ -506,6 +506,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 	if len(items) == 0 {
 		return
 	}
+	reduceMotion := s.reduceMotion(c)
 
 	pillBg := p.Surface
 	if p.Spring {
@@ -523,7 +524,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).
 		Material(liquidPillMaterial(p, pillTint, pillBg, true, s.themeWave.active)).
 		Border(1, liquidGlassBorder(p)).
-		Transition(p.Transition)
+		Transition(s.withEnterMotion(p.Transition, reduceMotion, ui.Motion{Opacity: 0, Scale: 0.96, Y: -3}))
 	if btn.Hovered() || s.quotaPopOpen {
 		btn.BorderColor(p.BorderStrong)
 	}
@@ -533,7 +534,24 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 		trackCol = p.BorderStrong.Alpha(0.55)
 	}
 
+	chevProg := s.animatedDisclosureProgress(btn, "hdr-quota-chev", s.quotaPopOpen, reduceMotion)
+	popSt := ui.Local(btn, "hdr-quota-pop-open-st", func() *struct {
+		wasOpen bool
+		entered time.Time
+	} {
+		return &struct {
+			wasOpen bool
+			entered time.Time
+		}{}
+	})
+	if s.quotaPopOpen && !(*popSt).wasOpen {
+		(*popSt).entered = c.Now()
+	}
+	(*popSt).wasOpen = s.quotaPopOpen
+	popEntered := (*popSt).entered
+
 	btn.Children(func() {
+		itemTrans := s.quotaCardEnterTransition(reduceMotion)
 		for idx, it := range items {
 			if idx > 0 {
 				ui.Box(c).Width(1).Height(12).Background(p.BorderSubtle).Shrink(0)
@@ -550,7 +568,8 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 			if p.Nebula {
 				// v10 design title-bar chip: 「Codex 5h 62% | Claude 周 18%」 — tightest window per provider.
 				win, wpct := nebulaTightestWindow(s, it)
-				ui.Row(c).AlignItems(ui.Center).Gap(5).Shrink(0).Children(func() {
+				ui.Row(c.Key("hdr-quota-item-"+it.Runtime)).AlignItems(ui.Center).Gap(5).Shrink(0).
+					Transition(itemTrans).Children(func() {
 					runtimeLogo(c, it.Runtime, 13)
 					ui.Text(c, it.ShortName).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
 					ui.Text(c, win).FontSize(11).TextColor(p.TextSubtle).SingleLine()
@@ -559,14 +578,15 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 				})
 				continue
 			}
-			ui.Row(c).AlignItems(ui.Center).Gap(5).Shrink(0).Children(func() {
+			ui.Row(c.Key("hdr-quota-item-"+it.Runtime)).AlignItems(ui.Center).Gap(5).Shrink(0).
+				Transition(itemTrans).Children(func() {
 				runtimeLogo(c, it.Runtime, 13)
 				animatedFuelBar(c, "hdr-fuel-"+it.Runtime, 22, 4, float32(pct), 0, barCol, trackCol)
 				ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(pct))).FontSize(11).FontWeight(560).
 					FontFeatures("tnum").TextColor(pctCol).SingleLine()
 			})
 		}
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0).Rotate(180 * chevProg)
 	}).OnClick(func() {
 		s.quotaPopOpen = !s.quotaPopOpen
 		if s.quotaPopOpen && s.connected {
@@ -581,24 +601,32 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 		now := c.Now()
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Padding(14, 14, 10, 14).Gap(10).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Grow(1).MinWidth(0).Children(func() {
-						ui.Icon(c, lucide.Gauge()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, s.tr("Quota snapshot")).FontSize(13).FontWeight(640).TextColor(p.Text).SingleLine()
+				hdrWrap := ui.Column(c.Key("hdr-quota-pop-hdr")).FillWidth()
+				hdrWrap.Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(6).Grow(1).MinWidth(0).Children(func() {
+							ui.Icon(c, lucide.Gauge()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+							ui.Text(c, s.tr("Quota snapshot")).FontSize(13).FontWeight(640).TextColor(p.Text).SingleLine()
+						})
+						refBtn := ui.ButtonBase(c.Key("hdr-quota-refresh")).Label(s.tr("Refresh quota")).
+							Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+							Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
+						if s.probing {
+							refBtn.Opacity(0.78)
+						}
+						if refBtn.Hovered() {
+							refBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+						}
+						refBtn.Children(func() {
+							s.quotaSpinnerIcon(c, refBtn, "hdr-quota-ref-spin", 11, p.IconMuted, s.probing, lucide.RefreshCw(), reduceMotion)
+							refLbl := s.tr("Refresh quota")
+							if s.probing {
+								refLbl = s.queryingShortLabel()
+							}
+							ui.Text(c, refLbl).FontSize(11).TextColor(p.TextMuted).SingleLine()
+						}).OnClick(func() { s.probeForceQuota() })
 					})
-					refBtn := ui.ButtonBase(c.Key("hdr-quota-refresh")).Label(s.tr("Refresh quota")).
-						Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-						Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-					if s.probing {
-						refBtn.Opacity(0.58)
-					}
-					if refBtn.Hovered() {
-						refBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-					}
-					refBtn.Children(func() {
-						ui.Icon(c, lucide.RefreshCw()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
-						ui.Text(c, s.tr("Refresh quota")).FontSize(11).TextColor(p.TextMuted).SingleLine()
-					}).OnClick(func() { s.probeForceQuota() })
+					s.quotaQueryShimmerBarOn(c, hdrWrap, p, "hdr-quota-shimmer", s.probing, reduceMotion, 7, 0)
 				})
 
 				seenRT := make(map[string]bool, len(items))
@@ -608,7 +636,13 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 					if i > 0 {
 						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 					}
-					ui.Column(c).FillWidth().Gap(7).Padding(2, 0).Children(func() {
+					enterAt, revProg := s.trackQuotaReveal(c, panel, "hdr-pop-rev-"+item.Runtime, len(item.Buckets) > 0, s.isProbingRuntime(item.Runtime), reduceMotion, popEntered)
+					provCol := ui.Column(c.Key("hdr-quota-prov-"+item.Runtime)).FillWidth().Gap(7).Padding(2, 0).
+						Transition(s.quotaCardEnterTransition(reduceMotion))
+					if revProg < 0.999 {
+						provCol.Opacity(0.18 + 0.82*revProg).Translate(0, (1-revProg)*6)
+					}
+					provCol.Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 							agentTileBadge(c, item.Runtime, p.Dark, 20, false)
 							ui.Text(c, item.Name).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
@@ -637,7 +671,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 									ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
 										FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0)
 								})
-								animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), time.Time{}, 0, barCol, trackCol)
+								animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), enterAt, time.Duration(bi)*45*time.Millisecond, barCol, trackCol)
 							})
 						}
 						if item.Credits != "" || item.ResetCredits > 0 {
@@ -671,30 +705,41 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 						continue
 					}
 					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 0).Children(func() {
-						agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
-						ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
-						ui.Spacer(c)
+					unloadedWrap := ui.Column(c.Key("hdr-quota-unloaded-" + rtDesc.ID)).FillWidth()
+					unloadedWrap.Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 0).Children(func() {
+							agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
+							ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
+							ui.Spacer(c)
+							if rtDesc.ID == "agy" {
+								agyProbing := s.isProbingRuntime("agy")
+								chk := ui.ButtonBase(c.Key("hdr-quota-check-agy")).Label(s.tr("Check quota")).
+									Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
+									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
+									Cursor(ui.CursorPointer).Transition(p.Transition)
+								if agyProbing {
+									chk.Opacity(0.84)
+								}
+								if chk.Hovered() {
+									chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
+								}
+								chk.Children(func() {
+									s.quotaSpinnerIcon(c, chk, "hdr-agy-spin", 10, p.Accent, agyProbing, lucide.RefreshCw(), reduceMotion)
+									chkLbl := s.tr("Check quota")
+									if agyProbing {
+										chkLbl = s.queryingShortLabel()
+									}
+									ui.Text(c, chkLbl).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
+								}).OnClick(func() { s.probeManualQuota("agy") })
+							} else {
+								ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
+									Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+									ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+								})
+							}
+						})
 						if rtDesc.ID == "agy" {
-							chk := ui.ButtonBase(c.Key("hdr-quota-check-agy")).Label(s.tr("Check quota")).
-								Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
-								Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
-								Cursor(ui.CursorPointer).Transition(p.Transition)
-							if s.isProbingRuntime("agy") {
-								chk.Opacity(0.58)
-							}
-							if chk.Hovered() {
-								chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
-							}
-							chk.Children(func() {
-								ui.Icon(c, lucide.RefreshCw()).FontSize(10).TextColor(p.Accent).Shrink(0)
-								ui.Text(c, s.tr("Check quota")).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
-							}).OnClick(func() { s.probeManualQuota("agy") })
-						} else {
-							ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
-								Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-								ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
-							})
+							s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-agy-shimmer", s.isProbingRuntime("agy"), reduceMotion, 6, 2)
 						}
 					})
 				}

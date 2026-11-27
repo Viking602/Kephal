@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 
@@ -868,5 +869,167 @@ func TestAGYMaterializePreservesConversationsAndWindowsHookQuoting(t *testing.T)
 	}
 	if len(profOff.MCPServers) < 2 {
 		t.Fatalf("expected built-in vortex & vortex_computer in RuntimeProfile.MCPServers when CleanStartup=false, got %+v", profOff.MCPServers)
+	}
+}
+
+func TestAGYMaterializeMigratesLegacyStagedConversationsBeforeLinking(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	work := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	realAppData := filepath.Join(home, ".gemini", "antigravity-cli")
+	realConvs := filepath.Join(realAppData, "conversations")
+	realImplicit := filepath.Join(realAppData, "implicit")
+	if err := os.MkdirAll(realConvs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(realImplicit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate host conversations with one older copy (+ stale WAL) and one newer copy.
+	olderTime := time.Now().Add(-2 * time.Hour)
+	newerTime := time.Now().Add(-10 * time.Minute)
+	mustWriteWithTime := func(path, body string, mod time.Time) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWriteWithTime(filepath.Join(realConvs, "newer-staged.db"), "host-old-db", olderTime)
+	mustWriteWithTime(filepath.Join(realConvs, "newer-staged.db-wal"), "host-stale-wal", olderTime)
+	mustWriteWithTime(filepath.Join(realConvs, "older-staged.db"), "host-newer-db", newerTime)
+
+	// Simulate pre-migration staged real directories under runtime-profiles/agy/wt-<hash>/antigravity-cli/.
+	// Materialize once on an empty profile first? No — pre-create the exact scopeKey path directly.
+	profProbe, _, err := Materialize(MaterializeOptions{
+		DataDir:      t.TempDir(),
+		HomeDir:      home,
+		Worktree:     work,
+		Runtime:      "agy",
+		Settings:     domain.DefaultExtensionSettings(),
+		SkipTrustRPC: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeKey := filepath.Base(profProbe.WorkDir)
+	stagedAppData := filepath.Join(dataDir, "runtime-profiles", "agy", scopeKey, "antigravity-cli")
+	stagedConvs := filepath.Join(stagedAppData, "conversations")
+	stagedImplicit := filepath.Join(stagedAppData, "implicit")
+
+	mustWriteWithTime(filepath.Join(stagedConvs, "legacy-only.db"), "legacy-db-bytes", newerTime)
+	mustWriteWithTime(filepath.Join(stagedConvs, "legacy-only.db-wal"), "legacy-wal-bytes", newerTime)
+	mustWriteWithTime(filepath.Join(stagedConvs, "newer-staged.db"), "staged-newer-db", newerTime)
+	mustWriteWithTime(filepath.Join(stagedConvs, "older-staged.db"), "staged-older-db", olderTime)
+	mustWriteWithTime(filepath.Join(stagedImplicit, "ctx-1.pb"), "implicit-bytes", newerTime)
+
+	prof, _, err := Materialize(MaterializeOptions{
+		DataDir:      dataDir,
+		HomeDir:      home,
+		Worktree:     work,
+		Runtime:      "agy",
+		Settings:     domain.DefaultExtensionSettings(),
+		SkipTrustRPC: true,
+	})
+	if err != nil {
+		t.Fatalf("AGY Materialize with legacy staged dirs: %v", err)
+	}
+
+	// Verify conversations and implicit are now linked to realAppData AND every file was preserved.
+	if isLink, _, err := isReparseOrSymlink(filepath.Join(prof.WorkDir, "antigravity-cli", "conversations")); err != nil || !isLink {
+		t.Fatalf("expected conversations to be linked after migration, isLink=%v err=%v", isLink, err)
+	}
+	checkBody := func(path, want string) {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if string(b) != want {
+			t.Fatalf("%s = %q, want %q", path, string(b), want)
+		}
+	}
+	checkBody(filepath.Join(realConvs, "legacy-only.db"), "legacy-db-bytes")
+	checkBody(filepath.Join(realConvs, "legacy-only.db-wal"), "legacy-wal-bytes")
+	checkBody(filepath.Join(realConvs, "newer-staged.db"), "staged-newer-db")
+	if _, err := os.Stat(filepath.Join(realConvs, "newer-staged.db-wal")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale host WAL removed when replaced by newer checkpointed DB, err=%v", err)
+	}
+	checkBody(filepath.Join(realConvs, "older-staged.db"), "host-newer-db")
+	checkBody(filepath.Join(realImplicit, "ctx-1.pb"), "implicit-bytes")
+}
+
+func TestMaterializeCreatesMissingPersistentDirsAndMigratesCodexSessions(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	work := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh AGY install: ~/.gemini/antigravity-cli exists, but conversations/ does NOT yet exist.
+	realAGY := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(realAGY, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyProf, _, err := Materialize(MaterializeOptions{
+		DataDir:      dataDir,
+		HomeDir:      home,
+		Worktree:     work,
+		Runtime:      "agy",
+		Settings:     domain.DefaultExtensionSettings(),
+		SkipTrustRPC: true,
+	})
+	if err != nil {
+		t.Fatalf("Materialize fresh AGY: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(realAGY, "conversations")); err != nil {
+		t.Fatalf("expected host AGY conversations dir created on fresh install: %v", err)
+	}
+	if isLink, _, err := isReparseOrSymlink(filepath.Join(agyProf.WorkDir, "antigravity-cli", "conversations")); err != nil || !isLink {
+		t.Fatalf("expected staged AGY conversations linked on first run, isLink=%v err=%v", isLink, err)
+	}
+
+	// 2. Codex: staged sessions/ has nested rollout file before host ~/.codex/sessions/ was linked.
+	realCodex := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(realCodex, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stagedRollout := filepath.Join(dataDir, "runtime-profiles", "codex", "home", "sessions", "2026", "11", "rollout-1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(stagedRollout), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stagedRollout, []byte(`{"id":"r1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cxProf, _, err := Materialize(MaterializeOptions{
+		DataDir:      dataDir,
+		HomeDir:      home,
+		Worktree:     work,
+		Runtime:      "codex",
+		Settings:     domain.DefaultExtensionSettings(),
+		SkipTrustRPC: true,
+	})
+	if err != nil {
+		t.Fatalf("Materialize codex migration: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(realCodex, "sessions", "2026", "11", "rollout-1.jsonl"))
+	if err != nil || string(got) != `{"id":"r1"}` {
+		t.Fatalf("expected staged Codex rollout migrated to ~/.codex/sessions, err=%v body=%q", err, string(got))
+	}
+	if isLink, _, err := isReparseOrSymlink(filepath.Join(cxProf.WorkDir, "sessions")); err != nil || !isLink {
+		t.Fatalf("expected staged Codex sessions linked after migration, isLink=%v err=%v", isLink, err)
 	}
 }

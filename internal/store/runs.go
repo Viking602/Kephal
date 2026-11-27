@@ -110,6 +110,40 @@ func (s *Store) Bind(ctx context.Context, expected domain.Run, providerID, model
 	})
 }
 
+// ResetProviderSession clears a missing native session ID for the thread's active runtime
+// so the owning run can start a fresh session and replay Vortex's timeline context.
+func (s *Store) ResetProviderSession(ctx context.Context, expected domain.Run, missingProviderID string) (domain.Thread, error) {
+	var updated domain.Thread
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		r, err := ownedRun(tx, expected)
+		if err != nil {
+			return err
+		}
+		t, err := one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", r.ThreadID)
+		if err != nil {
+			return err
+		}
+		if missingProviderID != "" && t.ProviderID != "" && t.ProviderID != missingProviderID {
+			return fmt.Errorf("%w: thread session already changed", domain.ErrConflict)
+		}
+		t.ProviderID = ""
+		if t.RuntimeSessions != nil {
+			if missingProviderID == "" || t.RuntimeSessions[t.Runtime] == missingProviderID {
+				delete(t.RuntimeSessions, t.Runtime)
+			}
+		}
+		if t.RuntimeSessionSeqs != nil {
+			delete(t.RuntimeSessionSeqs, t.Runtime)
+		}
+		if err := saveThread(tx, t); err != nil {
+			return err
+		}
+		updated = t
+		return nil
+	})
+	return updated, err
+}
+
 func ownedRun(tx *sql.Tx, expected domain.Run) (domain.Run, error) {
 	r, err := one[domain.Run](tx, "SELECT data FROM runs WHERE id=?", expected.ID)
 	if err != nil {

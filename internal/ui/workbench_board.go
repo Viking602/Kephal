@@ -648,7 +648,9 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 	proj := s.projectFor(s.activeBoardProjectID())
 	st := s.workbench.boardState
 
-	ui.Column(c.Key("wb-task-board-stage")).Fill().MinWidth(0).MinHeight(0).Children(func() {
+	reduceMotion := s.reduceMotion(c)
+	boardRoot := ui.Column(c.Key("wb-task-board-stage")).Fill().MinWidth(0).MinHeight(0)
+	boardRoot.Children(func() {
 		// ── Header Bar (includes explicit ← Back button so user can always exit in 1 click) ──
 		ui.Row(c).FillWidth().Height(48).Padding(0, 16).Gap(10).AlignItems(ui.Center).Shrink(0).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
@@ -742,21 +744,28 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 		}
 
 		// ── Expandable Human Task Composer ──
-		if s.workbench.newTaskOpen {
+		s.animatedDisclosureOn(c, boardRoot, "board-new-task-fold", s.workbench.newTaskOpen, reduceMotion, func() {
 			s.renderManualTaskComposer(c, p)
-		}
+		})
 
 		// ── Expandable AI Task Decomposition Drawer ──
-		if s.workbench.aiGenOpen {
+		s.animatedDisclosureOn(c, boardRoot, "board-ai-gen-fold", s.workbench.aiGenOpen, reduceMotion, func() {
 			s.renderAITaskGenerator(c, p)
-		}
+		})
 
-		// ── Body: GitHub Issues List OR 4-Column Kanban ──
-		if s.workbench.boardSubTab == 1 {
-			s.renderGitHubIssuesPane(c, p, st.Issues)
-			return
+		// ── Body: GitHub Issues List OR 4-Column Kanban (smooth directional reveal) ──
+		subProg, subDir := s.localRevealAnim(c, boardRoot, "board-subtab-anim", fmt.Sprintf("sub:%d", s.workbench.boardSubTab), s.workbench.boardSubTab, 200*time.Millisecond, reduceMotion)
+		subHost := ui.Column(c.Key(fmt.Sprintf("board-subtab-stage-%d", s.workbench.boardSubTab))).Grow(1).FillWidth().MinWidth(0).MinHeight(0)
+		if subProg < 0.999 {
+			subHost.Translate((1-subProg)*14*subDir, 0).Opacity(0.20 + 0.80*subProg)
 		}
-		s.renderKanbanColumns(c, p, st.Items)
+		subHost.Children(func() {
+			if s.workbench.boardSubTab == 1 {
+				s.renderGitHubIssuesPane(c, p, st.Issues)
+				return
+			}
+			s.renderKanbanColumns(c, p, st.Items)
+		})
 	})
 }
 

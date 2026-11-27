@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"vortex/internal/app"
 	"vortex/internal/domain"
@@ -192,18 +193,29 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 			})
 		}
 
-		switch s.page {
-		case 0:
-			s.filePanel(c, p, t, pv)
-		case 1:
-			s.diffPanel(c, p, t, pv)
-		case 2:
-			s.runPanel(c, p, t)
-		case 3:
-			s.tasks(c, p, t)
-		case 4:
-			s.browser(c, p, t, &pv.browser)
-		}
+		reduceMotion := s.reduceMotion(c)
+		paneHost := ui.Column(c.Key("workspace-pane-host")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip()
+		paneProg, paneDir := s.localRevealAnim(c, paneHost, "ws-page-anim", fmt.Sprintf("ws:%d", s.page), s.page, 190*time.Millisecond, reduceMotion)
+		paneHost.Children(func() {
+			stage := ui.Column(c.Key(fmt.Sprintf("workspace-pane-%d", s.page))).Grow(1).FillWidth().MinWidth(0).MinHeight(0)
+			if paneProg < 0.999 {
+				stage.Translate((1-paneProg)*14*paneDir, 0).Opacity(0.22 + 0.78*paneProg)
+			}
+			stage.Children(func() {
+				switch s.page {
+				case 0:
+					s.filePanel(c, p, t, pv)
+				case 1:
+					s.diffPanel(c, p, t, pv)
+				case 2:
+					s.runPanel(c, p, t)
+				case 3:
+					s.tasks(c, p, t)
+				case 4:
+					s.browser(c, p, t, &pv.browser)
+				}
+			})
+		})
 	})
 }
 

@@ -87,7 +87,12 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 						lblCol, weight = p.Text, 600
 					}
 					ui.Text(c, m.label).FontSize(12).FontWeight(weight).TextColor(lblCol).SingleLine()
-				}).OnClick(func() { s.prefs.Appearance = m.id })
+				}).OnClick(func() {
+					if s.prefs.Appearance != m.id {
+						s.prefs.Appearance = m.id
+						s.pushPrefSavedToast(s.tr("Appearance"), m.label)
+					}
+				})
 			}
 		})
 	})
@@ -124,7 +129,12 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 						weight = 600
 					}
 					ui.Text(c, pr.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine()
-				}).OnClick(func() { s.prefs.Theme = pr.ID })
+				}).OnClick(func() {
+					if s.prefs.Theme != pr.ID {
+						s.prefs.Theme = pr.ID
+						s.pushPrefSavedToast(s.tr("Theme"), pr.Name)
+					}
+				})
 			}
 		})
 	})
@@ -140,6 +150,11 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			seg := action.Segmented(c.Key("language-seg"), &langIdx, []string{"简体中文", "English"}, action.SegmentedProps{Size: ltheme.Small})
 			if seg.Changed() {
 				s.prefs.Language = langs[langIdx]
+				lbl := "简体中文"
+				if langs[langIdx] == "en" {
+					lbl = "English"
+				}
+				s.pushPrefSavedToast(s.tr("Language"), lbl)
 			}
 		})
 
@@ -148,6 +163,11 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 		s.settingsFlatRow(c, p, s.tr("Reduce motion"), s.tr("Disable shimmer, particle orb, and spring animations (follows system Reduce Motion)."), false, func() {
 			nebulaToggleSwitch(c, p, "reduce-motion-switch", s.tr("Reduce motion"), s.prefs.ReduceMotion, false, func(next bool) {
 				s.prefs.ReduceMotion = next
+				stateLbl := s.tr("Off")
+				if next {
+					stateLbl = s.tr("On")
+				}
+				s.pushPrefSavedToast(s.tr("Reduce motion"), stateLbl)
 			})
 		})
 	})
@@ -229,6 +249,11 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			}, action.SegmentedProps{Size: ltheme.Small})
 			if seg.Changed() {
 				s.prefs.DiffSplit = diffIdx == 1
+				lbl := s.tr("Unified diff")
+				if s.prefs.DiffSplit {
+					lbl = s.tr("Split diff")
+				}
+				s.pushPrefSavedToast(s.tr("Diff view layout"), lbl)
 			}
 		})
 
@@ -242,6 +267,11 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			}, action.SegmentedProps{Size: ltheme.Small})
 			if seg.Changed() {
 				s.prefs.SettledCollapsed = colIdx == 1
+				lbl := s.tr("Expanded")
+				if s.prefs.SettledCollapsed {
+					lbl = s.tr("Collapsed")
+				}
+				s.pushPrefSavedToast(s.tr("Settled sessions section"), lbl)
 			}
 		})
 	})
@@ -316,7 +346,8 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 			if dragging {
 				sl.Cursor(ui.CursorGrabbing)
 			}
-			if dragging || sl.Changed() || s.glassSliderDragging {
+			wasDragging := s.glassSliderDragging
+			if dragging || sl.Changed() || wasDragging {
 				snapped := clampGlassTransparency(int(math.Round(s.glassSliderVal/5.0)) * 5)
 				if !dragging {
 					s.glassSliderVal = float64(snapped)
@@ -325,6 +356,9 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 					s.prefs.setGlassTransparency(snapped)
 					curPct = snapped
 				}
+			}
+			if wasDragging && !dragging {
+				s.pushPrefSavedToast(s.tr("Glass transparency"), fmt.Sprintf("%d%%", curPct))
 			}
 			s.glassSliderDragging = dragging
 
@@ -417,6 +451,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 			}).OnClick(func() {
 				s.prefs.setGlassTransparency(defaultGlassTransparency)
 				s.glassSliderVal = float64(defaultGlassTransparency)
+				s.pushPrefSavedToast(s.tr("Glass transparency"), fmt.Sprintf("%d%%", defaultGlassTransparency))
 			})
 		})
 	}
@@ -503,6 +538,7 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 					} else {
 						s.prefs.ChatFontSize = picked
 					}
+					s.pushPrefSavedToast(s.tr("Message font size"), labels[szIdx])
 				}
 			})
 
@@ -526,6 +562,7 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 						s.prefs.UIFont = ""
 						s.prefs.CodeFont = ""
 						s.prefs.ChatFontSize = 0
+						s.pushPrefSavedToast(s.tr("Typography"), s.tr("System default"))
 					})
 				}
 			})
@@ -605,6 +642,11 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 			}).OnClick(func() {
 				*pref = ""
 				*open = false
+				lbl := s.tr("Interface font")
+				if codeOnly {
+					lbl = s.tr("Code font")
+				}
+				s.pushPrefSavedToast(lbl, sysLabel)
 			})
 		}
 
@@ -737,6 +779,11 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 								}).OnClick(func() {
 									*pref = ""
 									*open = false
+									lbl := s.tr("Interface font")
+									if codeOnly {
+										lbl = s.tr("Code font")
+									}
+									s.pushPrefSavedToast(lbl, sysLabel)
 								})
 							})
 
@@ -777,6 +824,11 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 								}).OnClick(func() {
 									*pref = opt.Name
 									*open = false
+									lbl := s.tr("Interface font")
+									if codeOnly {
+										lbl = s.tr("Code font")
+									}
+									s.pushPrefSavedToast(lbl, opt.Name)
 								})
 							})
 						}
@@ -785,6 +837,22 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 			})
 		})
 	})
+}
+
+func (s *desktop) pushPrefSavedToast(settingName, value string) {
+	if s.isZH() {
+		if value != "" {
+			s.pushSaveToast(fmt.Sprintf("已更新%s：%s", settingName, value))
+		} else {
+			s.pushSaveToast(fmt.Sprintf("已更新%s", settingName))
+		}
+		return
+	}
+	if value != "" {
+		s.pushSaveToast(fmt.Sprintf("%s updated: %s", settingName, value))
+	} else {
+		s.pushSaveToast(fmt.Sprintf("%s updated", settingName))
+	}
 }
 
 func renderMiniWindow(c *ui.Context, pp palette) {

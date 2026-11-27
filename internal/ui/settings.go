@@ -172,6 +172,11 @@ func settingsScrimTransition(p palette, reduceMotion bool) ui.ElementTransition 
 
 func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	s.ensureSettingsInit()
+	if s.notice != "" {
+		// Unify all Settings alerts into the top drop-down toast.
+		s.pushWarningToast(s.notice)
+		s.notice = ""
+	}
 	bar := c.TitleBar()
 	winW, winH := c.Size()
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
@@ -260,16 +265,12 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 									Icon:    lucide.RefreshCw(),
 									Loading: s.probing,
 								}).OnClick(func() {
-									if s.settingsRuntime == "agy" {
-										s.probeManualQuota("agy")
-									} else {
-										s.probeForce()
-									}
+									s.refreshRuntimeStatusFromSettings(s.settingsRuntime)
 								})
 							}
 							s.settingsCloseButton(c, p)
 						})
-						s.noticeBar(c, p)
+						s.connectionBanner(c, p)
 						narrowTabs := []struct {
 							idx   int
 							label string
@@ -347,7 +348,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 							s.settingsCloseButton(c, p)
 						})
 
-						s.noticeBar(c, p)
+						s.connectionBanner(c, p)
 						s.settingsContent(c, p, false, modalW-navW)
 					})
 				})
@@ -721,8 +722,10 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 				OnClick(func() {
 					if p.Dark {
 						s.prefs.Appearance = "light"
+						s.pushPrefSavedToast(s.tr("Appearance"), s.tr("Light"))
 					} else {
 						s.prefs.Appearance = "dark"
+						s.pushPrefSavedToast(s.tr("Appearance"), s.tr("Dark"))
 					}
 				})
 		})

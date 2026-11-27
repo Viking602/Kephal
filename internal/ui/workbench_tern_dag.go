@@ -1128,17 +1128,23 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 					for _, hOpt := range s.cliTerm.caps.Hosts {
 						h := hOpt
 						sel := cfg.Host == h.ID
+						unavailable := !cliHostSelectable(h)
+						dimmed := unavailable && !sel
 						name := h.Name
 						if zh && h.NameZH != "" {
 							name = h.NameZH
 						}
-						dimmed := !h.Available && h.ID != domain.CLITermHostCustom && !sel
 						row := ui.ButtonBase(c.Key("cli-pop-host-"+h.ID)).Label(name).
 							FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-							Cursor(ui.CursorPointer)
+							Disabled(dimmed)
+						if dimmed {
+							row.Cursor(ui.CursorNotAllowed).Opacity(0.56)
+						} else {
+							row.Cursor(ui.CursorPointer)
+						}
 						if sel {
 							row.Background(p.SidebarRowSelected)
-						} else if row.Hovered() {
+						} else if !dimmed && row.Hovered() {
 							row.Background(p.SurfaceHover)
 						}
 						row.Children(func() {
@@ -1163,8 +1169,17 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 							})
 							if sel {
 								ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+							} else if unavailable {
+								lbl := "Not found"
+								if zh {
+									lbl = "未安装"
+								}
+								ui.Text(c, lbl).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 							}
 						}).OnClick(func() {
+							if unavailable {
+								return
+							}
 							s.workbench.cliHostMenuOpen = false
 							if h.ID == domain.CLITermHostCustom {
 								next := s.cliTerm.draft
@@ -1216,17 +1231,23 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 					for _, shOpt := range s.cliTerm.caps.Shells {
 						sh := shOpt
 						sel := cfg.Shell == sh.ID
+						unavailable := !cliShellSelectable(sh)
+						dimmed := unavailable && !sel
 						name := sh.Name
 						if zh && sh.NameZH != "" {
 							name = sh.NameZH
 						}
-						dimmed := !sh.Available && sh.ID != domain.CLIShellCustom && !sel
 						row := ui.ButtonBase(c.Key("cli-pop-shell-"+sh.ID)).Label(name).
 							FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-							Cursor(ui.CursorPointer)
+							Disabled(dimmed)
+						if dimmed {
+							row.Cursor(ui.CursorNotAllowed).Opacity(0.56)
+						} else {
+							row.Cursor(ui.CursorPointer)
+						}
 						if sel {
 							row.Background(p.SidebarRowSelected)
-						} else if row.Hovered() {
+						} else if !dimmed && row.Hovered() {
 							row.Background(p.SurfaceHover)
 						}
 						row.Children(func() {
@@ -1251,8 +1272,17 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 							})
 							if sel {
 								ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+							} else if unavailable {
+								lbl := "Not found"
+								if zh {
+									lbl = "未安装"
+								}
+								ui.Text(c, lbl).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 							}
 						}).OnClick(func() {
+							if unavailable {
+								return
+							}
 							s.workbench.cliShellMenuOpen = false
 							if sh.ID == domain.CLIShellCustom {
 								next := s.cliTerm.draft

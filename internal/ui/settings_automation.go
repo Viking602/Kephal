@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -29,10 +28,10 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 		})
 
 	if s.computer.err != "" {
-		s.settingsErrorAlert(c, p, "cua-err-dismiss", s.computer.err, func() {
-			s.computer.err = ""
-		})
+		s.pushErrorToast(s.computer.err)
+		s.computer.err = ""
 	}
+	reduceMotion := s.reduceMotion(c)
 
 	st := s.computer.state
 	drv := st.Status
@@ -121,7 +120,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 		})
 
 		// 3. Install log output (while running or after failure)
-		if showInstallLog {
+		s.animatedDisclosure(c, "cua-install-log", showInstallLog, reduceMotion, func() {
 			ui.Column(c).FillWidth().Padding(10, 16, 12, 16).Gap(6).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 				start := 0
@@ -134,7 +133,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 					ui.Text(c, logText).Font(p.CodeFont).FontSize(11).LineHeight(1.5).TextColor(p.TextMuted).Selectable()
 				})
 			})
-		}
+		})
 
 		// 4. macOS Permissions section (Accessibility & Screen Recording)
 		if showPerms {
@@ -171,14 +170,15 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(permRow)
 				}
 
-				if perm.StaleScreenRecordingGrant {
+				s.animatedDisclosure(c, "cua-stale-sr-warn", perm.StaleScreenRecordingGrant, reduceMotion, func() {
 					ui.Row(c).FillWidth().Padding(9, 12).Gap(8).Radius(8).AlignItems(ui.Center).
 						Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.32)).Children(func() {
 						ui.Icon(c, lucide.TriangleAlert()).FontSize(13.5).TextColor(p.Warning).Shrink(0)
 						ui.Text(c, s.tr("Screen Recording appears toggled on but capture failed (stale grant). Toggle CuaDriver off and back on in macOS Screen Recording settings, then click Recheck.")).
 							FontSize(11.5).LineHeight(1.45).TextColor(p.Text).Grow(1).MinWidth(0)
 					})
-				} else if perm.Guidance != "" && perm.Status != domain.PermGranted && drv.Installed {
+				})
+				if !perm.StaleScreenRecordingGrant && perm.Guidance != "" && perm.Status != domain.PermGranted && drv.Installed {
 					ui.Text(c, perm.Guidance).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted)
 				}
 
@@ -196,21 +196,9 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 		}
 
 		// 5. Collapsible Technical Details (smooth height/opacity/chevron disclosure)
-		reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 		detOpen := s.computer.detailsExpanded
 		detRoot := ui.Column(c.Key("cua-details-root")).FillWidth().Padding(10, 16, 12, 16).Gap(0)
-		var detProg float32
-		if reduceMotion {
-			detProg = detRoot.Jump("cua-det-fold", boolToF32(detOpen))
-		} else {
-			dur := 190 * time.Millisecond
-			ease := ui.EaseInOut
-			if detOpen {
-				dur = 240 * time.Millisecond
-				ease = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
-			}
-			detProg = detRoot.AnimateWith("cua-det-fold", boolToF32(detOpen), dur, ease)
-		}
+		detProg := s.animatedDisclosureProgress(detRoot, "cua-det-fold", detOpen, reduceMotion)
 
 		detRoot.Children(func() {
 			detBtn := ui.ButtonBase(c.Key("cua-details-toggle")).Label(s.tr("Technical details")).
@@ -227,51 +215,36 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 				s.computer.detailsExpanded = !s.computer.detailsExpanded
 			})
 
-			if detOpen || detProg > 0.001 {
-				clip := ui.Column(c.Key("cua-details-clip")).FillWidth().Shrink(0)
-				var inner ui.Element
-				clip.Children(func() {
-					inner = ui.Column(c.Key("cua-details-inner")).FillWidth().Shrink(0).Padding(8, 0, 0, 0)
-					if detProg < 0.999 {
-						inner.Opacity(clamp01(detProg * 1.45)).Translate(0, -(1-detProg)*8)
-					}
-					inner.Children(func() {
-						kv := func(k, v string) {
-							if strings.TrimSpace(v) == "" {
-								v = "—"
-							}
-							ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, k).FontSize(11.5).FontWeight(540).TextColor(p.TextSubtle).Width(138).SingleLine().Shrink(0)
-								ui.Text(c, v).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Selectable()
-							})
+			s.animatedDisclosureBody(c, detRoot, "cua-details", detOpen, detProg, func() {
+				ui.Box(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
+					kv := func(k, v string) {
+						if strings.TrimSpace(v) == "" {
+							v = "—"
 						}
-						ui.Column(c).FillWidth().Padding(8, 12).Gap(5).Radius(8).
-							Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
-							kv(s.tr("MCP server"), "vortex_computer")
-							kv(s.tr("Driver binary"), drv.BinaryPath)
-							if runtime.GOOS == "darwin" {
-								kv(s.tr("App bundle"), drv.AppBundlePath)
-								kv(s.tr("TCC attribution"), perm.Attribution)
-							}
-							if drv.DaemonRunning && drv.DaemonPID > 0 {
-								kv(s.tr("Daemon PID"), fmt.Sprintf("%d", drv.DaemonPID))
-							}
-							ui.Row(c).Padding(4, 0, 0, 0).Gap(8).Children(func() {
-								settingsGlassButton(c, p, "cua-open-github", s.tr("View trycua/cua on GitHub"), lucide.ExternalLink(), true, false, false, func() {
-									openExternalURL(cuaGitHubURL)
-								})
+						ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, k).FontSize(11.5).FontWeight(540).TextColor(p.TextSubtle).Width(138).SingleLine().Shrink(0)
+							ui.Text(c, v).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Selectable()
+						})
+					}
+					ui.Column(c).FillWidth().Padding(8, 12).Gap(5).Radius(8).
+						Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
+						kv(s.tr("MCP server"), "vortex_computer")
+						kv(s.tr("Driver binary"), drv.BinaryPath)
+						if runtime.GOOS == "darwin" {
+							kv(s.tr("App bundle"), drv.AppBundlePath)
+							kv(s.tr("TCC attribution"), perm.Attribution)
+						}
+						if drv.DaemonRunning && drv.DaemonPID > 0 {
+							kv(s.tr("Daemon PID"), fmt.Sprintf("%d", drv.DaemonPID))
+						}
+						ui.Row(c).Padding(4, 0, 0, 0).Gap(8).Children(func() {
+							settingsGlassButton(c, p, "cua-open-github", s.tr("View trycua/cua on GitHub"), lucide.ExternalLink(), true, false, false, func() {
+								openExternalURL(cuaGitHubURL)
 							})
 						})
 					})
 				})
-				measuredH := ui.Local(detRoot, "cua-det-h", func() *float32 { h := float32(0); return &h })
-				if bh := inner.Bounds().H; bh > 0 {
-					**measuredH = bh
-				}
-				if detProg < 0.999 {
-					clip.ClipY().Height(detProg * **measuredH)
-				}
-			}
+			})
 		})
 	})
 

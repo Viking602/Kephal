@@ -57,7 +57,12 @@ func (s *desktop) confirmRemoveProject(proj domain.Project) {
 		return
 	}
 	if s.projectHasActiveRun(proj.ID) {
-		s.notice = fmt.Sprintf(s.tr("Project %q still has an active running session. Stop it before removing."), proj.Name)
+		msg := fmt.Sprintf(s.tr("Project %q still has an active running session. Stop it before removing."), proj.Name)
+		if s.settings {
+			s.pushWarningToast(msg)
+		} else {
+			s.notice = msg
+		}
 		return
 	}
 	count := s.projectThreadCount(proj.ID)
@@ -78,11 +83,21 @@ func (s *desktop) removeProject(proj domain.Project) {
 	}
 	if s.writes == nil {
 		s.applyProjectRemovedLocally(proj.ID)
+		if s.isZH() {
+			s.pushSaveToast(fmt.Sprintf("已移除项目「%s」", proj.Name))
+		} else {
+			s.pushSaveToast(fmt.Sprintf("Removed project %q", proj.Name))
+		}
 		return
 	}
 	s.call("project.remove", app.ProjectRemoveParams{ProjectID: proj.ID}, nil, func(err error) {
 		if err == nil {
 			s.applyProjectRemovedLocally(proj.ID)
+			if s.isZH() {
+				s.pushSaveToast(fmt.Sprintf("已移除项目「%s」", proj.Name))
+			} else {
+				s.pushSaveToast(fmt.Sprintf("Removed project %q", proj.Name))
+			}
 		}
 	})
 }

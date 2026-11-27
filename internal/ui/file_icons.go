@@ -1262,10 +1262,15 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 			Background(tk.FillQuaternary).Border(1, tk.BorderSecondary)
 		copiedAt := ui.Local(card, "cb-copied", func() time.Time { return time.Time{} })
 		open := ui.Local(card, "cb-open", func() bool { return true })
+		codeOpen := !full || *open
+		codeProg := s.animatedDisclosureProgress(card, "cb-fold", codeOpen, reduceMotion)
 		card.Children(func() {
 			if full {
-				ui.Row(c).AlignSelf(ui.Stretch).Height(32).Padding(0, 8, 0, 12).Gap(6).AlignItems(ui.Center).
-					BorderWidth(0, 0, 1, 0).BorderColor(tk.BorderSecondary).Children(func() {
+				hdrRow := ui.Row(c).AlignSelf(ui.Stretch).Height(32).Padding(0, 8, 0, 12).Gap(6).AlignItems(ui.Center)
+				if codeProg > 0.05 {
+					hdrRow.BorderWidth(0, 0, 1, 0).BorderColor(tk.BorderSecondary.Alpha(clamp01(codeProg)))
+				}
+				hdrRow.Children(func() {
 					ui.Text(c, langLabel).Font(codeFont).FontSize(11.5).FontWeight(540).TextColor(tk.TextSecondary).SingleLine()
 					ui.Spacer(c)
 					copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
@@ -1286,24 +1291,20 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						c.WriteClipboard(body)
 						*copiedAt = c.Now()
 					})
-					toggleIcon := lucide.ChevronDown()
-					if !*open {
-						toggleIcon = lucide.ChevronRight()
-					}
 					toggleBtn := ui.ButtonBase(c).Label(s.tr("Toggle code block")).Size(22, 22).Radius(5).Center().Cursor(ui.CursorPointer)
 					if toggleBtn.Hovered() {
 						toggleBtn.Background(tk.FillSecondary)
 					}
 					toggleBtn.Children(func() {
-						ui.Icon(c, toggleIcon).FontSize(12).TextColor(tk.TextSecondary)
+						ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(tk.TextSecondary).Rotate(90 * codeProg)
 					}).OnClick(func() {
 						*open = !*open
 					})
 				})
 			}
-			if !full || *open {
+			s.animatedDisclosureBody(c, card, "cb-body-fold", codeOpen, codeProg, func() {
 				renderSyntaxCode(c, "cb-body", body, b.Language, codeFont, codeSize, 1.58, false, 12, 14)
-			}
+			})
 		})
 	}
 

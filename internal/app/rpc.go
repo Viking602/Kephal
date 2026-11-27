@@ -15,11 +15,13 @@ import (
 
 // ProbeParams optionally scopes a probe RPC call to a single runtime,
 // forces bypassing the cache, opts in to explicit user-initiated CLI quota
-// checks (`ManualQuota`), or returns immediately with cached entries only.
+// checks (`ManualQuota`), triggers a deduplicated cold-start quota sync
+// (`ColdStart`), or returns immediately with cached entries only.
 type ProbeParams struct {
 	Runtime     string `json:"Runtime,omitempty"`
 	Force       bool   `json:"Force,omitempty"`
 	ManualQuota bool   `json:"ManualQuota,omitempty"`
+	ColdStart   bool   `json:"ColdStart,omitempty"`
 	CachedOnly  bool   `json:"CachedOnly,omitempty"`
 }
 

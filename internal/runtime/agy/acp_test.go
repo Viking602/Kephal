@@ -92,13 +92,25 @@ func runFakeACPServer() {
 				SessionID string `json:"sessionId"`
 			}
 			_ = json.Unmarshal(m.Params, &p)
+			if p.SessionID == "transient-error" {
+				send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "temporary backend timeout"}})
+				continue
+			}
 			if p.SessionID != "sess-1" {
-				send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32000, "message": "unknown session"}})
+				send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "Failed to read session " + p.SessionID + "; retry, or load it with session/load"}})
 				continue
 			}
 			reply(map[string]any{"sessionId": "sess-1", "configOptions": configOptions()})
 		case "session/load":
-			send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32000, "message": "unknown session"}})
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(m.Params, &p)
+			if p.SessionID == "transient-error" {
+				send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "temporary backend timeout"}})
+				continue
+			}
+			send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32002, "message": "Session not found: " + p.SessionID}})
 		case "session/set_config_option":
 			var p struct {
 				ConfigID string `json:"configId"`
@@ -359,8 +371,14 @@ func TestACPAdapterResumesSessionInNewProcess(t *testing.T) {
 
 	spec.Thread.ID, spec.Thread.ProviderID = "thread-3", "missing-session"
 	out = a.Execute(t.Context(), spec, newRecordingSink(), make(chan agent.Control))
-	if out.State != domain.Failed || !strings.Contains(out.Detail, "missing-session") {
+	if out.State != domain.Failed || !out.SessionNotFound || !strings.Contains(out.Detail, "missing-session") {
 		t.Fatalf("unknown session outcome = %+v", out)
+	}
+
+	spec.Thread.ID, spec.Thread.ProviderID = "thread-3b", "transient-error"
+	out = a.Execute(t.Context(), spec, newRecordingSink(), make(chan agent.Control))
+	if out.State != domain.Failed || out.SessionNotFound {
+		t.Fatalf("transient error must not set SessionNotFound, got %+v", out)
 	}
 }
 

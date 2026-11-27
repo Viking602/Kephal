@@ -18,14 +18,15 @@ import (
 )
 
 type streamSink struct {
-	ctx     context.Context
-	db      *store.Store
-	r       domain.Run
-	source  string
-	onQuota func(agent.QuotaInfo)
-	mu      sync.Mutex
-	batch   []store.Update
-	err     error
+	ctx        context.Context
+	db         *store.Store
+	r          domain.Run
+	source     string
+	onQuota    func(agent.QuotaInfo)
+	onProgress func(agent.Update)
+	mu         sync.Mutex
+	batch      []store.Update
+	err        error
 }
 
 func (s *streamSink) ReportQuota(q agent.QuotaInfo) {
@@ -43,6 +44,9 @@ func (s *streamSink) Started(id string) error {
 }
 
 func (s *streamSink) Update(u agent.Update) error {
+	if s.onProgress != nil {
+		s.onProgress(u)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u.Text = agent.SafeText(u.Text, store.MaxEntryText)
@@ -101,6 +105,12 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 	if r.Kind == "check" || r.Kind == "browser" {
 		source = "host"
 	}
+	trackQuotaProgress := (r.Kind == "agent" || r.Kind == "review") &&
+		(source == "claude" || source == "codex" || source == "agy")
+	var progressTracker *runProgressTracker
+	if trackQuotaProgress {
+		progressTracker = newRunProgressTracker()
+	}
 	sink := &streamSink{
 		ctx:    journal,
 		db:     a.db,
@@ -109,6 +119,14 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		onQuota: func(q agent.QuotaInfo) {
 			if source == "claude" || source == "codex" || source == "agy" {
 				a.recordLiveQuota(source, q)
+			}
+		},
+		onProgress: func(u agent.Update) {
+			if progressTracker == nil {
+				return
+			}
+			if delta := progressTracker.observe(u); delta > 0 {
+				a.onTaskProgress(source, delta)
 			}
 		},
 	}
@@ -153,6 +171,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		}
 		rtCfg := a.runtimeConfig(t.Runtime)
 		spec := agent.Spec{Thread: t, Run: r, Config: rtCfg}
+		hasWorkspaceMCP := false
 		if r.Kind == "agent" {
 			spec.Profile = a.materializeProfile(t, rtCfg)
 			if bridged, ok := a.prepareSessionInput(t, r); ok {
@@ -165,7 +184,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			spec.Tools, revoke = a.issueTools(r)
 			defer revoke()
 			defer a.cancelHostAsksForRun(r.ID)
-			hasWorkspaceMCP := spec.Tools != nil && !(strings.EqualFold(t.Runtime, "claude") &&
+			hasWorkspaceMCP = spec.Tools != nil && !(strings.EqualFold(t.Runtime, "claude") &&
 				domain.EffectiveMode(t.PermissionMode, rtCfg.Mode) == domain.ModeApprovalRequired)
 			spec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, spec.Run.Input)
 			if a.collab != nil {
@@ -176,6 +195,37 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			}
 		}
 		outcome = adapter.Execute(ctx, spec, sink, controls)
+		if r.Kind == "agent" && outcome.State == domain.Failed && outcome.SessionNotFound &&
+			t.ProviderID != "" && ctx.Err() == nil && !a.isStopping() {
+			if sm, ok := adapter.(agent.SessionManager); ok {
+				sm.EvictThread(t.ID)
+			}
+			missingID := t.ProviderID
+			if recovered, rerr := a.db.ResetProviderSession(journal, r, missingID); rerr == nil {
+				slog.Warn("provider session not found; recovering on a fresh session",
+					"runtime", t.Runtime, "thread", t.ID, "missing_session", missingID)
+				notice, _ := json.Marshal(map[string]any{
+					"message": fmt.Sprintf("Previous %s session %s was not found locally; continuing in a fresh session with prior conversation history.",
+						runtimeDisplayName(t.Runtime), missingID),
+				})
+				_ = sink.Update(agent.Update{
+					ID:     "session-recover-" + r.ID,
+					Kind:   "event",
+					Title:  "status",
+					Status: "completed",
+					Text:   string(notice),
+				})
+				t = recovered
+				spec.Thread = recovered
+				spec.Run = r
+				if bridged, ok := a.prepareSessionInput(recovered, r); ok {
+					spec.Run.Input = bridged
+				}
+				spec.Run.Input = a.appendSharedWorkspaceContext(ctx, recovered, spec.Run.Input)
+				spec.Run.Input = a.appendInteractiveAskContext(recovered, hasWorkspaceMCP, spec.Run.Input)
+				outcome = adapter.Execute(ctx, spec, sink, controls)
+			}
+		}
 		if r.Kind == "agent" && turnBase.HasGit {
 			diffCtx, cancelDiff := context.WithTimeout(journal, 5*time.Second)
 			if tc, err := workspace.DiffTurn(diffCtx, turnBase); err == nil && len(tc.Files) > 0 {
@@ -232,6 +282,9 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 	}
 	if err := a.db.Finish(journal, r, outcome.State, source, outcome.Detail, artifact, follow); err != nil {
 		slog.Error("persist terminal state", "run", r.ID, "error", err)
+	}
+	if trackQuotaProgress {
+		a.onTaskFinished(source, outcome.State)
 	}
 }
 

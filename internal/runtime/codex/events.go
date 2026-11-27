@@ -525,6 +525,11 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 			Text:   string(raw),
 		})
 	case "account/rateLimits/updated":
+		if quota, _ := parseCodexRateLimits(msg.Params); quota != nil {
+			if qr, ok := r.sink.(agent.QuotaReporter); ok {
+				qr.ReportQuota(*quota)
+			}
+		}
 		if n.RateLimits == nil {
 			return nil, nil
 		}

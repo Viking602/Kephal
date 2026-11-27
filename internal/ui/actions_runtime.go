@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -266,9 +267,30 @@ func (s *desktop) ensureInstallPoll() {
 				}
 				s.post(func() {
 					s.ensureSettingsInit()
+					prevJobs := s.installJobs
 					s.installJobs = status.Jobs
 					if len(status.Options) > 0 {
 						s.installOptions = status.Options
+					}
+					for rtID, job := range status.Jobs {
+						if prev, ok := prevJobs[rtID]; ok && prev.State == app.InstallRunning && job.State != app.InstallRunning {
+							switch job.State {
+							case app.InstallSucceeded:
+								if job.Action == "update" {
+									s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("updated successfully")))
+								} else {
+									s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("installed successfully")))
+								}
+							case app.InstallFailed:
+								msg := fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("installation failed"))
+								if job.Message != "" {
+									msg += ": " + job.Message
+								}
+								s.pushErrorToast(msg)
+							case app.InstallCancelled:
+								s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("installation cancelled")))
+							}
+						}
 					}
 					if !running {
 						s.probeForce()
@@ -313,7 +335,7 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 		return
 	}
 	var job app.InstallJob
-	s.call("runtime.install", app.InstallParams{Runtime: rt, Method: method, Update: update}, &job, func(err error) {
+	s.callQuiet("runtime.install", app.InstallParams{Runtime: rt, Method: method, Update: update}, &job, func(err error) {
 		if err != nil {
 			s.installJobs[rt] = app.InstallJob{
 				Runtime: rt,
@@ -322,6 +344,7 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 				State:   app.InstallFailed,
 				Message: err.Error(),
 			}
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.installJobs[rt] = job
@@ -336,9 +359,13 @@ func (s *desktop) cancelInstall(rt string) {
 		j.State = app.InstallCancelled
 		j.Message = "Installation cancelled."
 		s.installJobs[rt] = j
+		s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rt), s.tr("installation cancelled")))
 		return
 	}
-	s.call("runtime.install.cancel", app.InstallParams{Runtime: rt}, nil, func(error) {
+	s.callQuiet("runtime.install.cancel", app.InstallParams{Runtime: rt}, nil, func(err error) {
+		if err != nil {
+			s.pushErrorToast(err.Error())
+		}
 		s.loadInstallStatus()
 	})
 }
@@ -421,8 +448,9 @@ func (s *desktop) settingsDirty() bool {
 func (s *desktop) saveRuntimeSettings() {
 	clean, err := s.draftSettingsForSave()
 	if err != nil {
-		s.settingsErr = err.Error()
+		s.settingsErr = ""
 		s.settingsSaved = false
+		s.pushWarningToast(err.Error())
 		return
 	}
 	s.settingsErr = ""
@@ -438,10 +466,11 @@ func (s *desktop) saveRuntimeSettings() {
 	}
 	s.settingsSaving = true
 	var state app.SettingsState
-	s.call("settings.save", clean, &state, func(err error) {
+	s.callQuiet("settings.save", clean, &state, func(err error) {
 		s.settingsSaving = false
 		if err != nil {
-			s.settingsErr = err.Error()
+			s.settingsErr = ""
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.runtimeSettings = state.Settings.Clone()
@@ -471,7 +500,7 @@ func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
 	var state app.SettingsState
 	s.callQuiet("settings.save", next, &state, func(err error) {
 		if err != nil {
-			s.notice = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.runtimeSettings.TitleGenerator = state.Settings.TitleGenerator
@@ -486,6 +515,11 @@ func (s *desktop) resetRuntimeDraft(rt string) {
 	s.settingsEnvText[rt] = ""
 	s.settingsErr = ""
 	s.settingsSaved = false
+	if s.isZH() {
+		s.pushInfoToast(fmt.Sprintf("已重置 %s 草稿，点击「保存并应用」生效", runtimeName(rt)))
+	} else {
+		s.pushInfoToast(fmt.Sprintf("Reset %s draft — click Save & apply to confirm", runtimeName(rt)))
+	}
 }
 
 func (s *desktop) pickExecutable(rt string) {
@@ -494,7 +528,7 @@ func (s *desktop) pickExecutable(rt string) {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: s.win, Directory: false, Title: title})
 		s.post(func() {
 			if err != nil {
-				s.settingsErr = err.Error()
+				s.pushErrorToast(err.Error())
 			} else if len(paths) > 0 {
 				s.ensureSettingsInit()
 				cfg := s.settingsDraft.ConfigFor(rt)
@@ -514,37 +548,27 @@ func (s *desktop) isProbingRuntime(rt string) bool {
 	return s.probing && len(s.probingRT) == 0
 }
 
-const (
-	quotaAutoRefreshInterval = 2 * time.Minute
-	quotaTurnRefreshCooldown = 15 * time.Second
-)
-
-func (s *desktop) quotaRefreshLoop() {
-	if s.ctx == nil {
+func (s *desktop) hydrateCachedQuota(rt string) {
+	if !s.connected || s.closing.Load() || s.ctx == nil {
 		return
 	}
-	ticker := time.NewTicker(quotaAutoRefreshInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
-			if s.closing.Load() {
-				return
-			}
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	go func() {
+		var cached map[string]agent.Info
+		if err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, CachedOnly: true}, &cached); err == nil && len(cached) > 0 {
 			s.post(func() {
-				if s.connected && !s.closing.Load() {
-					// Only periodically refresh runtimes with an official local RPC quota API (Codex).
-					// Claude updates quota passively via stream-json; AGY quota is strictly manual on-demand.
-					s.probeRuntimesWith([]string{"codex"}, false)
+				if s.probes == nil {
+					s.probes = make(map[string]agent.Info, len(cached))
+				}
+				for k, v := range cached {
+					s.probes[k] = v
 				}
 			})
 		}
-	}
+	}()
 }
 
-func (s *desktop) refreshQuotaAfterRun(threadID string) {
+func (s *desktop) hydrateCachedQuotaForThread(threadID string) {
 	if !s.connected || s.closing.Load() || s.ctx == nil {
 		return
 	}
@@ -558,40 +582,7 @@ func (s *desktop) refreshQuotaAfterRun(threadID string) {
 	if rt == "" {
 		return
 	}
-	if s.lastTurnQuotaProbe == nil {
-		s.lastTurnQuotaProbe = make(map[string]time.Time)
-	}
-	now := time.Now()
-	if rt == "claude" || rt == "agy" {
-		// Claude's live rate_limit_event quota is captured directly by the daemon during
-		// the turn and merged into probeCache; AGY never runs automated post-turn CLI
-		// quota checks. Hydrate cached state without spawning an extra subprocess.
-		if cur, ok := s.probes[rt]; ok && cur.Available {
-			s.lastTurnQuotaProbe[rt] = now
-			go func() {
-				var cached map[string]agent.Info
-				if err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, CachedOnly: true}, &cached); err == nil {
-					if info, ok := cached[rt]; ok {
-						s.post(func() {
-							if s.probes == nil {
-								s.probes = make(map[string]agent.Info)
-							}
-							s.probes[rt] = info
-						})
-					}
-				}
-			}()
-			return
-		}
-		if rt == "agy" {
-			return
-		}
-	}
-	if prev, ok := s.lastTurnQuotaProbe[rt]; ok && now.Sub(prev) < quotaTurnRefreshCooldown {
-		return
-	}
-	s.lastTurnQuotaProbe[rt] = now
-	s.probeRuntimesWith([]string{rt}, true)
+	s.hydrateCachedQuota(rt)
 }
 
 func (s *desktop) probe() {
@@ -602,20 +593,51 @@ func (s *desktop) probeForce() {
 	s.probeWith(true)
 }
 
+// probeColdStart triggers a deduplicated cold-start probe + live quota sync
+// once per app launch. If the daemon's WarmProbes is already running or just
+// finished, the daemon shares or returns that result without duplicate CLI calls.
+func (s *desktop) probeColdStart() {
+	rts := domain.RegisteredRuntimes()
+	ids := make([]string, 0, len(rts))
+	for _, desc := range rts {
+		ids = append(ids, desc.ID)
+	}
+	s.probeRuntimesOpts(ids, false, false, true)
+}
+
 // probeForceQuota runs a manual user-initiated refresh across all runtimes,
-// opting in to on-demand CLI quota checks (such as AGY's manual `/usage`).
+// opting in to on-demand CLI quota checks (such as AGY's `/usage`).
 func (s *desktop) probeForceQuota() {
 	rts := domain.RegisteredRuntimes()
 	ids := make([]string, 0, len(rts))
 	for _, desc := range rts {
 		ids = append(ids, desc.ID)
 	}
-	s.probeRuntimesOpts(ids, true, true)
+	s.probeRuntimesOpts(ids, true, true, false)
 }
 
 // probeManualQuota runs a manual user-initiated quota refresh for specific runtimes.
 func (s *desktop) probeManualQuota(runtimeIDs ...string) {
-	s.probeRuntimesOpts(runtimeIDs, true, true)
+	s.probeRuntimesOpts(runtimeIDs, true, true, false)
+}
+
+func (s *desktop) refreshRuntimeStatusFromSettings(activeRT string) {
+	if activeRT == "agy" {
+		s.probeManualQuota("agy")
+		return
+	}
+	rts := domain.RegisteredRuntimes()
+	ids := make([]string, 0, len(rts))
+	for _, desc := range rts {
+		if desc.ID == "agy" {
+			continue
+		}
+		ids = append(ids, desc.ID)
+	}
+	if len(ids) == 0 && activeRT != "" {
+		ids = []string{activeRT}
+	}
+	s.probeManualQuota(ids...)
 }
 
 func (s *desktop) probeWith(force bool) {
@@ -624,14 +646,14 @@ func (s *desktop) probeWith(force bool) {
 	for _, desc := range rts {
 		ids = append(ids, desc.ID)
 	}
-	s.probeRuntimesOpts(ids, force, false)
+	s.probeRuntimesOpts(ids, force, false, false)
 }
 
 func (s *desktop) probeRuntimesWith(runtimeIDs []string, force bool) {
-	s.probeRuntimesOpts(runtimeIDs, force, false)
+	s.probeRuntimesOpts(runtimeIDs, force, false, false)
 }
 
-func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota bool) {
+func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, coldStart bool) {
 	if s.ctx == nil || len(runtimeIDs) == 0 {
 		return
 	}
@@ -662,6 +684,20 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota bool
 			}
 		}()
 	}
+	type manualBatchState struct {
+		remaining  int
+		singleRT   string
+		gotBuckets int
+		firstErr   string
+		firstNote  string
+	}
+	var batch *manualBatchState
+	if manualQuota {
+		batch = &manualBatchState{}
+		if len(runtimeIDs) == 1 {
+			batch.singleRT = runtimeIDs[0]
+		}
+	}
 	launched := false
 	for _, rt := range runtimeIDs {
 		rt := rt
@@ -670,9 +706,12 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota bool
 		}
 		s.probingRT[rt] = true
 		launched = true
+		if batch != nil {
+			batch.remaining++
+		}
 		go func() {
 			var data map[string]agent.Info
-			err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, Force: force, ManualQuota: manualQuota}, &data)
+			err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, Force: force, ManualQuota: manualQuota, ColdStart: coldStart}, &data)
 			s.post(func() {
 				delete(s.probingRT, rt)
 				s.probing = len(s.probingRT) > 0
@@ -695,6 +734,46 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota bool
 								} else if def, ok := s.defaultModelFor(rt); ok {
 									s.newModel = def.ID
 								}
+							}
+						}
+					}
+				}
+				if batch != nil {
+					if err != nil {
+						if batch.firstErr == "" {
+							batch.firstErr = err.Error()
+						}
+					} else if info, ok := data[rt]; ok {
+						if info.Quota != nil && len(info.Quota.Buckets) > 0 {
+							batch.gotBuckets++
+						} else if info.Quota != nil && strings.TrimSpace(info.Quota.Note) != "" && batch.firstNote == "" {
+							batch.firstNote = s.tr(info.Quota.Note)
+						}
+					}
+					batch.remaining--
+					if batch.remaining <= 0 {
+						switch {
+						case batch.gotBuckets > 0:
+							if batch.singleRT != "" {
+								if s.isZH() {
+									s.pushSaveToast(fmt.Sprintf("%s 配额已更新", runtimeName(batch.singleRT)))
+								} else {
+									s.pushSaveToast(fmt.Sprintf("%s quota updated", runtimeName(batch.singleRT)))
+								}
+							} else if s.isZH() {
+								s.pushSaveToast("配额信息已刷新")
+							} else {
+								s.pushSaveToast("Quota refreshed")
+							}
+						case batch.firstErr != "":
+							s.pushErrorToast(batch.firstErr)
+						case batch.firstNote != "":
+							s.pushWarningToast(batch.firstNote)
+						default:
+							if s.isZH() {
+								s.pushInfoToast("已完成状态检测，暂未返回实时配额")
+							} else {
+								s.pushInfoToast("Status refreshed — no live quota buckets reported")
 							}
 						}
 					}

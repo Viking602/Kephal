@@ -1,9 +1,12 @@
 package codex
 
 import (
+	"context"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
+
+	agent "vortex/internal/runtime"
 )
 
 func TestParseCodexAccountAndRateLimits(t *testing.T) {
@@ -44,5 +47,40 @@ func TestParseCodexAccountAndRateLimits(t *testing.T) {
 	}
 	if quota.Credits != "47,960" || quota.ResetCredits != 3 {
 		t.Fatalf("unexpected credits/resets: %+v", quota)
+	}
+}
+
+type quotaCapturingSink struct {
+	updates []agent.Update
+	quotas  []agent.QuotaInfo
+}
+
+func (s *quotaCapturingSink) Bound(string, string) error               { return nil }
+func (s *quotaCapturingSink) Started(string) error                     { return nil }
+func (s *quotaCapturingSink) Update(u agent.Update) error              { s.updates = append(s.updates, u); return nil }
+func (s *quotaCapturingSink) Approval(agent.ApprovalRequest) error     { return nil }
+func (s *quotaCapturingSink) ApprovalResolved(string, string) error    { return nil }
+func (s *quotaCapturingSink) ReportQuota(q agent.QuotaInfo)            { s.quotas = append(s.quotas, q) }
+
+func TestCodexRateLimitsUpdatedReportsLiveQuota(t *testing.T) {
+	sink := &quotaCapturingSink{}
+	r := &run{sink: sink}
+
+	// Low utilization (<80%) must still report live quota via QuotaReporter without
+	// emitting a noisy ratelimit warning card on the chat timeline.
+	payload := json.RawMessage(`{"rateLimits":{"limitName":"Codex","primary":{"usedPercent":24,"windowDurationMins":10080,"resetsAt":1795780840},"secondary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1795182000}}}`)
+	if _, err := r.handle(context.Background(), envelope{Method: "account/rateLimits/updated", Params: payload}); err != nil {
+		t.Fatalf("handle rateLimits/updated failed: %v", err)
+	}
+	if len(sink.updates) != 0 {
+		t.Fatalf("expected no warning timeline card at 24%% usage, got %+v", sink.updates)
+	}
+	if len(sink.quotas) != 1 || len(sink.quotas[0].Buckets) != 2 {
+		t.Fatalf("expected 1 live quota report with 2 buckets, got %+v", sink.quotas)
+	}
+	// Empty limitId in live notifications must normalize to "codex:*" so bucket IDs
+	// align with account/rateLimits/read and never duplicate during mergeLiveQuota.
+	if sink.quotas[0].Buckets[0].ID != "codex:primary" || sink.quotas[0].Buckets[1].ID != "codex:secondary" {
+		t.Fatalf("expected canonical codex:primary/secondary IDs, got %+v", sink.quotas[0].Buckets)
 	}
 }

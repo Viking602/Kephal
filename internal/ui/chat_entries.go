@@ -325,67 +325,72 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 		bubbleBg = p.Canvas
 	}
 
-	ui.Column(c.Key("queue-stack-col-" + t.ID)).FillWidth().AlignItems(ui.End).Gap(10).Children(func() {
-		if v.queueCollapsed && len(queued) > 1 {
-			summary := ui.ButtonBase(c.Key("queue-collapsed-summary")).Label(s.tr("Expand")).
-				MaxWidth(580).Padding(9, 14).Radius(16).Gap(8).AlignItems(ui.Center).
-				Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			v.animateSentMessage(c, summary, queued[len(queued)-1].ID)
-			if summary.Hovered() {
-				summary.Background(p.SurfaceHover.Alpha(0.75))
-			}
-			summary.Children(func() {
-				ui.Icon(c, lucide.Clock()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
-				ui.Text(c, fmt.Sprintf("%d %s", len(queued), s.tr("queued messages"))).
-					FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine().Shrink(0)
-				if preview := strings.TrimSpace(strings.ReplaceAll(queued[0].Input, "\n", " ")); preview != "" {
-					ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, preview).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(300)
-				}
-			}).OnClick(func() { v.queueCollapsed = false })
+	reduceMotion := s.reduceMotion(c)
+	stackCol := ui.Column(c.Key("queue-stack-col-" + t.ID)).FillWidth().AlignItems(ui.End).Gap(10)
+	expanded := !(v.queueCollapsed && len(queued) > 1)
+	expProg := s.animatedDisclosureProgress(stackCol, "queue-stack-exp", expanded, reduceMotion)
 
-			ui.Row(c).FillWidth().Justify(ui.End).Padding(0, 4).Children(func() {
-				exp := ui.ButtonBase(c.Key("queue-expand-btn")).Label(s.tr("Expand")).
-					Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
-				if exp.Hovered() {
-					exp.Background(p.SurfaceHover)
-				}
-				exp.Children(func() {
-					ui.Text(c, s.tr("Expand")).FontSize(12).TextColor(p.TextMuted).SingleLine()
-					ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
-				}).OnClick(func() { v.queueCollapsed = false })
+	stackCol.Children(func() {
+		if len(queued) > 1 {
+			s.animatedDisclosureBody(c, stackCol, "queue-summary-"+t.ID, !expanded, 1-expProg, func() {
+				ui.Column(c).FillWidth().AlignItems(ui.End).Children(func() {
+					summary := ui.ButtonBase(c.Key("queue-collapsed-summary")).Label(s.tr("Expand")).
+						MaxWidth(580).Padding(9, 14).Radius(16).Gap(8).AlignItems(ui.Center).
+						Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed).
+						Cursor(ui.CursorPointer).Transition(p.Transition)
+					v.animateSentMessage(c, summary, queued[len(queued)-1].ID)
+					if summary.Hovered() {
+						summary.Background(p.SurfaceHover.Alpha(0.75))
+					}
+					summary.Children(func() {
+						ui.Icon(c, lucide.Clock()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
+						ui.Text(c, fmt.Sprintf("%d %s", len(queued), s.tr("queued messages"))).
+							FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine().Shrink(0)
+						if preview := strings.TrimSpace(strings.ReplaceAll(queued[0].Input, "\n", " ")); preview != "" {
+							ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+							ui.Text(c, preview).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(300)
+						}
+					}).OnClick(func() { v.queueCollapsed = false })
+				})
 			})
-			return
 		}
 
-		prevMinute := ""
-		for i, item := range queued {
-			r := item
-			ts := ""
-			if !r.CreatedAt.IsZero() {
-				hhmm := r.CreatedAt.Local().Format("15:04")
-				if i == 0 || hhmm != prevMinute {
-					ts = hhmm
+		s.animatedDisclosureBody(c, stackCol, "queue-items-"+t.ID, expanded, expProg, func() {
+			ui.Column(c).FillWidth().AlignItems(ui.End).Gap(10).Children(func() {
+				prevMinute := ""
+				for i, item := range queued {
+					r := item
+					ts := ""
+					if !r.CreatedAt.IsZero() {
+						hhmm := r.CreatedAt.Local().Format("15:04")
+						if i == 0 || hhmm != prevMinute {
+							ts = hhmm
+						}
+						prevMinute = hhmm
+					}
+					s.queuedMessageItem(c, p, t, v, r, ts, sendNowTip, bubbleBg, dashedBorder)
 				}
-				prevMinute = hhmm
-			}
-			s.queuedMessageItem(c, p, t, v, r, ts, sendNowTip, bubbleBg, dashedBorder)
-		}
+			})
+		})
 
 		if len(queued) > 1 {
 			ui.Row(c).FillWidth().Justify(ui.End).Padding(0, 4).Children(func() {
-				col := ui.ButtonBase(c.Key("queue-collapse-btn")).Label(s.tr("Collapse")).
+				toggleKey := "queue-collapse-btn"
+				toggleLbl := s.tr("Collapse")
+				if !expanded {
+					toggleKey = "queue-expand-btn"
+					toggleLbl = s.tr("Expand")
+				}
+				btn := ui.ButtonBase(c.Key(toggleKey)).Label(toggleLbl).
 					Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Transition(p.Transition)
-				if col.Hovered() {
-					col.Background(p.SurfaceHover)
+				if btn.Hovered() {
+					btn.Background(p.SurfaceHover)
 				}
-				col.Children(func() {
-					ui.Text(c, s.tr("Collapse")).FontSize(12).TextColor(p.TextMuted).SingleLine()
-					ui.Icon(c, lucide.ChevronUp()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
-				}).OnClick(func() { v.queueCollapsed = true })
+				btn.Children(func() {
+					ui.Text(c, toggleLbl).FontSize(12).TextColor(p.TextMuted).SingleLine()
+					ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0).Rotate(180 * expProg)
+				}).OnClick(func() { v.queueCollapsed = !v.queueCollapsed })
 			})
 		}
 	})

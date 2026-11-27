@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"vortex/internal/app"
 	"vortex/internal/domain"
@@ -73,7 +74,7 @@ func (s *desktop) resetPluginRuntimes(item domain.PluginItem) {
 func (s *desktop) importLocalPluginPath() {
 	src := strings.TrimSpace(s.ext.importPluginPath)
 	if src == "" {
-		s.ext.err = s.tr("Plugin folder path is required")
+		s.pushWarningToast(s.tr("Plugin folder path is required"))
 		return
 	}
 	if s.writes == nil {
@@ -91,7 +92,7 @@ func (s *desktop) importLocalPluginPath() {
 	}, &st, func(err error) {
 		s.ext.saving = false
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -117,7 +118,7 @@ func (s *desktop) importHostPluginCandidate(cand domain.HostPluginCandidate) {
 	}, &st, func(err error) {
 		delete(s.ext.hostImporting, cand.Key)
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -139,7 +140,7 @@ func (s *desktop) deleteManagedPlugin(item domain.PluginItem) {
 	}, &st, func(err error) {
 		s.ext.saving = false
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -249,7 +250,7 @@ func (s *desktop) saveHookForm() {
 	s.ext.err = ""
 	cmd := strings.TrimSpace(s.ext.hookCommand)
 	if cmd == "" {
-		s.ext.err = s.tr("Hook shell command is required")
+		s.pushWarningToast(s.tr("Hook shell command is required"))
 		return
 	}
 	events := domain.SupportedHookEvents()
@@ -340,6 +341,21 @@ func (s *desktop) testHookItem(cfg domain.HookConfig) {
 				res = domain.HookTestResult{Error: err.Error()}
 			}
 			s.ext.hookTests[key] = res
+			if res.OK {
+				if s.isZH() {
+					s.pushSaveToast(fmt.Sprintf("Hook「%s」测试通过 · %dms", cfg.Name, res.LatencyMs))
+				} else {
+					s.pushSaveToast(fmt.Sprintf("Hook %q passed · %dms", cfg.Name, res.LatencyMs))
+				}
+			} else if res.Error != "" {
+				s.pushErrorToast(fmt.Sprintf("Hook %s: %s", cfg.Name, res.Error))
+			} else {
+				if s.isZH() {
+					s.pushWarningToast(fmt.Sprintf("Hook「%s」退出码 %d", cfg.Name, res.ExitCode))
+				} else {
+					s.pushWarningToast(fmt.Sprintf("Hook %q exited with code %d", cfg.Name, res.ExitCode))
+				}
+			}
 		})
 	}()
 }
@@ -415,8 +431,9 @@ func (s *desktop) resetProjectExtensionOverrides(projectPath string) {
 
 // --- Plugins Sub-Tab UI ---
 
-func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, narrow bool) {
-	if s.ext.importPluginOpen {
+func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
+	reduceMotion := s.reduceMotion(c)
+	s.animatedDisclosureOn(c, host, "ext-imp-plugin-fold", s.ext.importPluginOpen, reduceMotion, func() {
 		s.settingsFlatGroup(c, p, s.tr("Import local plugin folder"), func() {
 			ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
 				ui.Text(c, s.tr("Supports standard CLI plugin manifests (plugin.json / .claude-plugin) and shared plugin folders. Bundled skills, MCP servers, and hooks are automatically unpacked across all connected agents.")).
@@ -449,7 +466,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, narrow bool) 
 				})
 			})
 		})
-	}
+	})
 
 	var filtered []domain.PluginItem
 	for _, pl := range s.ext.state.Plugins {
@@ -484,7 +501,10 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, narrow bool) 
 
 func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginItem, dividerBelow, narrow bool) {
 	expanded := s.ext.pluginExpanded[pl.Key]
-	ui.Column(c.Key("ext-plugin-row-" + pl.Key)).FillWidth().Children(func() {
+	reduceMotion := s.reduceMotion(c)
+	rowHost := ui.Column(c.Key("ext-plugin-row-" + pl.Key)).FillWidth()
+	expProg := s.animatedDisclosureProgress(rowHost, "ext-plugin-fold-"+pl.Key, expanded, reduceMotion)
+	rowHost.Children(func() {
 		row := ui.Row(c).FillWidth().Padding(12, 16).Gap(12).AlignItems(ui.Center)
 		if narrow {
 			row.Wrap()
@@ -496,11 +516,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 				expBtn.Background(settingsGlassHoverBg(p))
 			}
 			expBtn.Children(func() {
-				chev := lucide.ChevronRight()
-				if expanded {
-					chev = lucide.ChevronDown()
-				}
-				ui.Icon(c, chev).FontSize(13).TextColor(p.IconMuted)
+				ui.Icon(c, lucide.ChevronRight()).FontSize(13).TextColor(p.IconMuted).Rotate(90 * expProg)
 			}).OnClick(func() {
 				if s.ext.pluginExpanded == nil {
 					s.ext.pluginExpanded = map[string]bool{}
@@ -565,7 +581,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 			})
 		})
 
-		if expanded {
+		s.animatedDisclosureBody(c, rowHost, "ext-plugin-det-"+pl.Key, expanded, expProg, func() {
 			ui.Column(c).FillWidth().Padding(0, 16, 12, 48).Gap(6).Children(func() {
 				ui.Text(c, pl.Path).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 				if len(pl.SkillNames) > 0 {
@@ -585,7 +601,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 					s.pluginDetailPills(c, p, s.tr("Claude native passthrough"), pl.ClaudeNativeExtra)
 				}
 			})
-		}
+		})
 
 		if dividerBelow {
 			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
@@ -606,10 +622,11 @@ func (s *desktop) pluginDetailPills(c *ui.Context, p palette, label string, item
 
 // --- Hooks Sub-Tab UI ---
 
-func (s *desktop) settingsHooksSection(c *ui.Context, p palette, narrow bool) {
-	if s.ext.hookFormOpen {
+func (s *desktop) settingsHooksSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
+	reduceMotion := s.reduceMotion(c)
+	s.animatedDisclosureOn(c, host, "ext-hook-form-fold", s.ext.hookFormOpen, reduceMotion, func() {
 		s.settingsHookFormCard(c, p)
-	}
+	})
 
 	var filtered []domain.HookItem
 	for _, item := range s.ext.state.Hooks {
@@ -1012,89 +1029,96 @@ func (s *desktop) settingsProjectExtensionsSection(c *ui.Context, p palette, pro
 			})
 		})
 
-		if !s.ext.projExtExpanded {
-			return
-		}
+		reduceMotion := s.reduceMotion(c)
+		s.animatedDisclosure(c, "proj-ext-body-"+proj.ID, s.ext.projExtExpanded, reduceMotion, func() {
+			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+			bodyCol := ui.Column(c.Key("proj-ext-kind-host-"+proj.ID)).FillWidth().Padding(12, 18).Gap(10)
+			kindProg, kindDir := s.localRevealAnim(c, bodyCol, "proj-ext-kind-anim", fmt.Sprintf("k:%d", s.ext.projExtKind), s.ext.projExtKind, 190*time.Millisecond, reduceMotion)
+			bodyCol.Children(func() {
+				settingsGlassSegmented(c, p, "proj-ext-kind-"+proj.ID, []string{
+					fmt.Sprintf("%s (%d)", s.tr("Skills"), len(s.ext.state.Skills)),
+					fmt.Sprintf("MCP (%d)", len(s.ext.state.MCPs)),
+					fmt.Sprintf("%s (%d)", s.tr("Plugins"), len(s.ext.state.Plugins)),
+					fmt.Sprintf("%s (%d)", s.tr("Hooks"), len(s.ext.state.Hooks)),
+				}, s.ext.projExtKind, func(idx int) {
+					s.ext.projExtKind = idx
+				})
 
-		ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-		ui.Column(c).FillWidth().Padding(12, 18).Gap(10).Children(func() {
-			settingsGlassSegmented(c, p, "proj-ext-kind-"+proj.ID, []string{
-				fmt.Sprintf("%s (%d)", s.tr("Skills"), len(s.ext.state.Skills)),
-				fmt.Sprintf("MCP (%d)", len(s.ext.state.MCPs)),
-				fmt.Sprintf("%s (%d)", s.tr("Plugins"), len(s.ext.state.Plugins)),
-				fmt.Sprintf("%s (%d)", s.tr("Hooks"), len(s.ext.state.Hooks)),
-			}, s.ext.projExtKind, func(idx int) {
-				s.ext.projExtKind = idx
-			})
-
-			type ovEntry struct {
-				key     string
-				label   string
-				kind    string
-				global  bool
-				ovMap   map[string]bool
-				origin  domain.ExtensionOrigin
-			}
-			var rows []ovEntry
-			switch s.ext.projExtKind {
-			case 0:
-				for _, sk := range s.ext.state.Skills {
-					rows = append(rows, ovEntry{sk.Key, sk.Name, "skill", sk.Enabled, projOv.Skills, sk.Origin})
+				type ovEntry struct {
+					key    string
+					label  string
+					kind   string
+					global bool
+					ovMap  map[string]bool
+					origin domain.ExtensionOrigin
 				}
-			case 1:
-				for _, m := range s.ext.state.MCPs {
-					rows = append(rows, ovEntry{m.Key, m.Config.ID, "mcp", m.Config.Enabled, projOv.MCPs, m.Config.Origin})
-				}
-			case 2:
-				for _, pl := range s.ext.state.Plugins {
-					rows = append(rows, ovEntry{pl.Key, pl.Name, "plugin", pl.Enabled, projOv.Plugins, pl.Origin})
-				}
-			case 3:
-				for _, hk := range s.ext.state.Hooks {
-					rows = append(rows, ovEntry{hk.Key, fmt.Sprintf("%s · %s", hk.Config.Event, hk.Config.Name), "hook", hk.Config.Enabled, projOv.Hooks, hk.Config.Origin})
-				}
-			}
-
-			if len(rows) == 0 {
-				ui.Text(c, s.tr("No items in this category yet.")).FontSize(12).TextColor(p.TextSubtle).Padding(6, 0)
-				return
-			}
-
-			limit := min(len(rows), 25)
-			for idx := 0; idx < limit; idx++ {
-				r := rows[idx]
-				mode := 0 // 0=Follow global, 1=Force enable, 2=Force disable
-				if forced, ok := r.ovMap[r.key]; ok {
-					if forced {
-						mode = 1
-					} else {
-						mode = 2
+				var rows []ovEntry
+				switch s.ext.projExtKind {
+				case 0:
+					for _, sk := range s.ext.state.Skills {
+						rows = append(rows, ovEntry{sk.Key, sk.Name, "skill", sk.Enabled, projOv.Skills, sk.Origin})
+					}
+				case 1:
+					for _, m := range s.ext.state.MCPs {
+						rows = append(rows, ovEntry{m.Key, m.Config.ID, "mcp", m.Config.Enabled, projOv.MCPs, m.Config.Origin})
+					}
+				case 2:
+					for _, pl := range s.ext.state.Plugins {
+						rows = append(rows, ovEntry{pl.Key, pl.Name, "plugin", pl.Enabled, projOv.Plugins, pl.Origin})
+					}
+				case 3:
+					for _, hk := range s.ext.state.Hooks {
+						rows = append(rows, ovEntry{hk.Key, fmt.Sprintf("%s · %s", hk.Config.Event, hk.Config.Name), "hook", hk.Config.Enabled, projOv.Hooks, hk.Config.Origin})
 					}
 				}
-				globalTag := s.tr("Off")
-				if r.global {
-					globalTag = s.tr("On")
+
+				listStage := ui.Column(c.Key(fmt.Sprintf("proj-ext-list-%s-%d", proj.ID, s.ext.projExtKind))).FillWidth()
+				if kindProg < 0.999 {
+					listStage.Translate((1-kindProg)*12*kindDir, 0).Opacity(0.20 + 0.80*kindProg)
 				}
-				ui.Row(c.Key("proj-ov-row-"+proj.ID+"-"+r.key)).FillWidth().Padding(6, 0).Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, r.label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine()
-						s.extensionOriginBadge(c, p, r.origin)
-						ui.Text(c, fmt.Sprintf("(%s: %s)", s.tr("Global"), globalTag)).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-					})
-					settingsGlassSegmented(c, p, "proj-ov-seg-"+proj.ID+"-"+r.key, []string{
-						s.tr("Global"), s.tr("Enable"), s.tr("Disable"),
-					}, mode, func(nextMode int) {
-						s.setProjectExtensionOverride(proj.Path, r.kind, r.key, nextMode)
-					})
+				listStage.Children(func() {
+					if len(rows) == 0 {
+						ui.Text(c, s.tr("No items in this category yet.")).FontSize(12).TextColor(p.TextSubtle).Padding(6, 0)
+						return
+					}
+
+					limit := min(len(rows), 25)
+					for idx := 0; idx < limit; idx++ {
+						r := rows[idx]
+						mode := 0 // 0=Follow global, 1=Force enable, 2=Force disable
+						if forced, ok := r.ovMap[r.key]; ok {
+							if forced {
+								mode = 1
+							} else {
+								mode = 2
+							}
+						}
+						globalTag := s.tr("Off")
+						if r.global {
+							globalTag = s.tr("On")
+						}
+						ui.Row(c.Key("proj-ov-row-"+proj.ID+"-"+r.key)).FillWidth().Padding(6, 0).Gap(10).AlignItems(ui.Center).Children(func() {
+							ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, r.label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine()
+								s.extensionOriginBadge(c, p, r.origin)
+								ui.Text(c, fmt.Sprintf("(%s: %s)", s.tr("Global"), globalTag)).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+							})
+							settingsGlassSegmented(c, p, "proj-ov-seg-"+proj.ID+"-"+r.key, []string{
+								s.tr("Global"), s.tr("Enable"), s.tr("Disable"),
+							}, mode, func(nextMode int) {
+								s.setProjectExtensionOverride(proj.Path, r.kind, r.key, nextMode)
+							})
+						})
+						if idx < limit-1 {
+							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+						}
+					}
+					if len(rows) > limit {
+						ui.Text(c, fmt.Sprintf(s.tr("%d more items — manage globally in Extensions"), len(rows)-limit)).
+							FontSize(11).TextColor(p.TextSubtle)
+					}
 				})
-				if idx < limit-1 {
-					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-				}
-			}
-			if len(rows) > limit {
-				ui.Text(c, fmt.Sprintf(s.tr("%d more items — manage globally in Extensions"), len(rows)-limit)).
-					FontSize(11).TextColor(p.TextSubtle)
-			}
+			})
 		})
 	})
 }

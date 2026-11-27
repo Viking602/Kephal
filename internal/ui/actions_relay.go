@@ -20,9 +20,11 @@ type relayUIState struct {
 	clientBusy bool
 	polling bool
 
-	state domain.RelayState
-	err   string
-	info  string
+	state          domain.RelayState
+	err            string
+	info           string
+	lastToastErr   string
+	lastPairedKey  string
 
 	// Host draft inputs
 	draftLoaded bool
@@ -80,6 +82,23 @@ func (s *desktop) applyRelayState(st domain.RelayState) {
 		s.relay.hostName = st.Config.HostName
 		s.relay.regKey = st.Config.RegistrationKey
 	}
+	if errMsg := strings.TrimSpace(st.LastError); errMsg != "" && errMsg != s.relay.lastToastErr {
+		s.relay.lastToastErr = errMsg
+		s.pushErrorToast(errMsg)
+	} else if strings.TrimSpace(st.LastError) == "" {
+		s.relay.lastToastErr = ""
+	}
+	if peer := strings.TrimSpace(st.Pairing.LastPairedPeer); peer != "" {
+		pairedKey := peer + "|" + st.Pairing.LastPairedSAS
+		if pairedKey != s.relay.lastPairedKey {
+			s.relay.lastPairedKey = pairedKey
+			msg := fmt.Sprintf("%s: %s", s.tr("Paired successfully"), peer)
+			if st.Pairing.LastPairedSAS != "" {
+				msg += " · SAS " + st.Pairing.LastPairedSAS
+			}
+			s.pushSaveToast(msg)
+		}
+	}
 	if st.Pairing.Active || st.Status == "connecting" {
 		s.ensureRelayPoll()
 	}
@@ -107,6 +126,10 @@ func (s *desktop) relayQRImage() ui.ImageSource {
 }
 
 func (s *desktop) loadRelayStatus() {
+	s.loadRelayStatusWithToast(false)
+}
+
+func (s *desktop) loadRelayStatusWithToast(notify bool) {
 	if !s.connected || s.ctx == nil {
 		return
 	}
@@ -119,10 +142,17 @@ func (s *desktop) loadRelayStatus() {
 		s.post(func() {
 			s.relay.loading = false
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.applyRelayState(st)
+			if notify {
+				if s.isZH() {
+					s.pushSaveToast("已刷新远程连接状态")
+				} else {
+					s.pushSaveToast("Remote access status refreshed")
+				}
+			}
 		})
 	}()
 }
@@ -175,8 +205,7 @@ func (s *desktop) saveRelayConfig(enabled bool) {
 	}
 	relayURL := strings.TrimSpace(s.relay.relayURL)
 	if enabled && relayURL == "" {
-		s.relay.err = s.tr("Please enter a Relay server URL first.")
-		s.relay.info = ""
+		s.pushWarningToast(s.tr("Please enter a Relay server URL first."))
 		return
 	}
 	s.relay.saving = true
@@ -200,7 +229,7 @@ func (s *desktop) saveRelayConfig(enabled bool) {
 				s.applyRelayState(st)
 			}
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			if enabled {
@@ -227,7 +256,7 @@ func (s *desktop) startRelayPairing() {
 		s.post(func() {
 			s.relay.pairing = false
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.applyRelayState(st)
@@ -245,8 +274,15 @@ func (s *desktop) cancelRelayPairing() {
 		err := s.client.Call(ctx, "relay.pair.cancel", "", nil, &st)
 		cancel()
 		s.post(func() {
-			if err == nil {
-				s.applyRelayState(st)
+			if err != nil {
+				s.pushErrorToast(err.Error())
+				return
+			}
+			s.applyRelayState(st)
+			if s.isZH() {
+				s.pushInfoToast("已取消设备配对")
+			} else {
+				s.pushInfoToast("Pairing cancelled.")
 			}
 		})
 	}()
@@ -267,7 +303,7 @@ func (s *desktop) createRelayDirectInvite() {
 		s.post(func() {
 			s.relay.pairing = false
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.applyRelayState(st)
@@ -288,7 +324,7 @@ func (s *desktop) revokeRelayPeer(peerID string) {
 		cancel()
 		s.post(func() {
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.applyRelayState(st)
@@ -308,14 +344,14 @@ func (s *desktop) pairRemoteRelayHost() {
 	if s.relay.clientMode == 0 {
 		p.QRURI = strings.TrimSpace(s.relay.clientQRURI)
 		if p.QRURI == "" {
-			s.relay.err = s.tr("Paste a vortex-relay:// QR URI first.")
+			s.pushWarningToast(s.tr("Paste a vortex-relay:// QR URI first."))
 			return
 		}
 	} else {
 		p.RelayURL = strings.TrimSpace(s.relay.clientURL)
 		p.PairingCode = strings.TrimSpace(s.relay.clientCode)
 		if p.RelayURL == "" || p.PairingCode == "" {
-			s.relay.err = s.tr("Enter both the Relay URL and 8-character pairing code.")
+			s.pushWarningToast(s.tr("Enter both the Relay URL and 8-character pairing code."))
 			return
 		}
 	}
@@ -330,7 +366,7 @@ func (s *desktop) pairRemoteRelayHost() {
 		s.post(func() {
 			s.relay.clientBusy = false
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.relay.clientQRURI = ""
@@ -356,7 +392,7 @@ func (s *desktop) connectRemoteRelayHost(hostID string) {
 		s.post(func() {
 			s.relay.clientBusy = false
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.applyRelayState(st)
@@ -375,10 +411,12 @@ func (s *desktop) disconnectRemoteRelayHost() {
 		err := s.client.Call(ctx, "relay.client.disconnect", "", nil, &st)
 		cancel()
 		s.post(func() {
-			if err == nil {
-				s.applyRelayState(st)
-				s.pushInfoToast(s.tr("Disconnected from remote host."))
+			if err != nil {
+				s.pushErrorToast(err.Error())
+				return
 			}
+			s.applyRelayState(st)
+			s.pushInfoToast(s.tr("Disconnected from remote host."))
 		})
 	}()
 }
@@ -393,8 +431,15 @@ func (s *desktop) removeRemoteRelayHost(hostID string) {
 		err := s.client.Call(ctx, "relay.client.remove", "", app.RelayClientConnectParams{HostID: hostID}, &st)
 		cancel()
 		s.post(func() {
-			if err == nil {
-				s.applyRelayState(st)
+			if err != nil {
+				s.pushErrorToast(err.Error())
+				return
+			}
+			s.applyRelayState(st)
+			if s.isZH() {
+				s.pushSaveToast("已移除保存的远程主机")
+			} else {
+				s.pushSaveToast("Removed saved remote host.")
 			}
 		})
 	}()
@@ -414,10 +459,17 @@ func (s *desktop) pingRemoteRelayHost() {
 		s.post(func() {
 			s.relay.clientBusy = false
 			if err != nil {
-				s.relay.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.applyRelayState(st)
+			if st.Client.RTTMs > 0 {
+				if s.isZH() {
+					s.pushSaveToast(fmt.Sprintf("远程主机连通正常 · 延迟 %dms", st.Client.RTTMs))
+				} else {
+					s.pushSaveToast(fmt.Sprintf("Remote host reachable · %dms", st.Client.RTTMs))
+				}
+			}
 		})
 	}()
 }

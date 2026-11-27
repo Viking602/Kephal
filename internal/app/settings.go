@@ -240,9 +240,11 @@ func (a *App) invalidateProbeCache(rt string) {
 	if rt == "" {
 		clear(a.probeCache)
 		clear(a.probeInFlight)
+		clear(a.quotaInFlight)
 	} else {
 		delete(a.probeCache, rt)
 		delete(a.probeInFlight, rt)
+		delete(a.quotaInFlight, rt)
 	}
 	a.probeMu.Unlock()
 	a.persistProbeCache()
@@ -262,16 +264,17 @@ func (a *App) persistProbeCache() {
 }
 
 func (a *App) probeOne(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, force bool) agent.Info {
-	return a.probeOneWithOptions(ctx, rt, ad, cfg, force, false)
+	return a.probeOneWithOptions(ctx, rt, ad, cfg, force, false, false)
 }
 
-func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, force, manualQuota bool) agent.Info {
+func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, force, fetchQuota, manualQuota bool) agent.Info {
+	needQuota := fetchQuota || manualQuota
 	if force || manualQuota {
 		agent.InvalidateVersionCache(rt)
 	}
 	cfgHash := probeConfigHash(rt, cfg)
 	a.probeMu.Lock()
-	if !force && !manualQuota {
+	if !force && !needQuota {
 		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash && !runtimeQuotaIncomplete(rt, entry.info) {
 			ttl := probeFreshTTL
 			if rt == "agy" && entry.info.Available && len(entry.info.Models) > 0 {
@@ -292,28 +295,23 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 	// Singleflight: join an already-running live probe for the same runtime+config
 	// instead of spawning duplicate CLI subprocesses on startup.
 	if existing, ok := a.probeInFlight[rt]; ok && existing.configHash == cfgHash &&
-		(!force || existing.force) && (!manualQuota || existing.manualQuota) {
+		(!force || existing.force) && (!needQuota || existing.fetchQuota) && (!manualQuota || existing.manualQuota) {
 		a.probeMu.Unlock()
-		select {
-		case <-existing.done:
-			return existing.info
-		case <-ctx.Done():
-			a.probeMu.Lock()
-			entry, hasCached := a.probeCache[rt]
-			a.probeMu.Unlock()
-			if hasCached && entry.configHash == cfgHash {
-				return entry.info
-			}
-			return agent.Info{}
-		}
+		return a.waitForProbeCall(ctx, rt, cfgHash, existing)
 	}
-	call := &probeCall{done: make(chan struct{}), configHash: cfgHash, force: force || manualQuota, manualQuota: manualQuota}
+	call := &probeCall{
+		done:        make(chan struct{}),
+		configHash:  cfgHash,
+		force:       force || needQuota,
+		fetchQuota:  needQuota,
+		manualQuota: manualQuota,
+	}
 	a.probeInFlight[rt] = call
 	a.probeMu.Unlock()
 
 	probeCtx := ctx
-	if manualQuota {
-		probeCtx = agent.WithManualQuota(ctx)
+	if needQuota {
+		probeCtx = agent.WithQuotaProbe(ctx)
 	}
 	var info agent.Info
 	if c, ok := ad.(agent.Configurable); ok {
@@ -322,10 +320,16 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 		info = ad.Probe(probeCtx)
 	}
 
+	var (
+		prevQuota *agent.QuotaInfo
+		updatedAt = time.Now()
+	)
 	a.probeMu.Lock()
 	publish := a.probeInFlight[rt] == call
 	if publish {
-		updatedAt := time.Now()
+		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
+			prevQuota = entry.info.Quota
+		}
 		cacheInfo := info
 		if rt == "codex" {
 			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
@@ -355,12 +359,193 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 
 	if publish {
 		a.persistProbeCache()
+		if hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "") {
+			a.ensureQuotaSync().recordSync(rt, updatedAt)
+		}
+		if quotaMeaningfullyChanged(prevQuota, info.Quota) || (needQuota && hasQuotaData(info.Quota)) {
+			a.notifyQuotaUpdated(rt)
+		}
 	}
 	return info
 }
 
-// WarmProbes refreshes stale or missing runtime probes in parallel in the background
-// right after daemon startup so fresh model lists are ready without blocking the UI.
+func (a *App) waitForProbeCall(ctx context.Context, rt, cfgHash string, existing *probeCall) agent.Info {
+	select {
+	case <-existing.done:
+		return existing.info
+	case <-ctx.Done():
+		a.probeMu.Lock()
+		entry, hasCached := a.probeCache[rt]
+		a.probeMu.Unlock()
+		if hasCached && entry.configHash == cfgHash {
+			return entry.info
+		}
+		return agent.Info{}
+	}
+}
+
+func (a *App) probeQuotaOnly(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, manualQuota bool) agent.Info {
+	info, _, _ := a.probeQuotaOnlyStatus(ctx, rt, ad, cfg, manualQuota)
+	return info
+}
+
+// probeQuotaOnlyStatus refreshes only account/quota metadata when the adapter
+// implements agent.QuotaProber and a valid model catalog is already cached.
+// Falls back to a full probe (with quota authorized) when no catalog is cached
+// or the adapter does not implement QuotaProber.
+func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig, manualQuota bool) (agent.Info, bool, bool) {
+	qp, supportsQuotaOnly := ad.(agent.QuotaProber)
+	cfgHash := probeConfigHash(rt, cfg)
+
+	a.probeMu.Lock()
+	entry, hasCache := a.probeCache[rt]
+	hasCatalog := hasCache && entry.configHash == cfgHash && entry.info.Available && len(entry.info.Models) > 0
+	if !supportsQuotaOnly || !hasCatalog {
+		a.probeMu.Unlock()
+		info := a.probeOneWithOptions(ctx, rt, ad, cfg, true, true, manualQuota)
+		signedOut := info.Account != nil && !info.Account.LoggedIn
+		refreshed := !signedOut && hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "")
+		return info, refreshed, signedOut
+	}
+	if existing, ok := a.probeInFlight[rt]; ok && existing.configHash == cfgHash && existing.fetchQuota && (!manualQuota || existing.manualQuota) {
+		a.probeMu.Unlock()
+		info := a.waitForProbeCall(ctx, rt, cfgHash, existing)
+		signedOut := info.Account != nil && !info.Account.LoggedIn
+		refreshed := !signedOut && hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "")
+		return info, refreshed, signedOut
+	}
+	if a.quotaInFlight == nil {
+		a.quotaInFlight = make(map[string]*probeCall)
+	}
+	if existing, ok := a.quotaInFlight[rt]; ok && existing.configHash == cfgHash && (!manualQuota || existing.manualQuota) {
+		a.probeMu.Unlock()
+		info := a.waitForProbeCall(ctx, rt, cfgHash, existing)
+		signedOut := info.Account != nil && !info.Account.LoggedIn
+		refreshed := !signedOut && hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "")
+		return info, refreshed, signedOut
+	}
+	call := &probeCall{
+		done:        make(chan struct{}),
+		configHash:  cfgHash,
+		force:       true,
+		fetchQuota:  true,
+		manualQuota: manualQuota,
+	}
+	a.quotaInFlight[rt] = call
+	a.probeMu.Unlock()
+
+	acc, quota := qp.ProbeQuota(agent.WithQuotaProbe(ctx), cfg)
+	updatedAt := time.Now()
+	signedOut := acc != nil && !acc.LoggedIn
+	liveOK := !signedOut && hasQuotaData(quota) && (quota == nil || quota.Note == "")
+
+	var (
+		info      agent.Info
+		prevQuota *agent.QuotaInfo
+		publish   bool
+		shouldSave bool
+	)
+	a.probeMu.Lock()
+	publish = a.quotaInFlight[rt] == call
+	latest, stillCached := a.probeCache[rt]
+	if stillCached && latest.configHash == cfgHash {
+		prev := latest.info
+		prevQuota = prev.Quota
+		info = prev
+		if !manualQuota && !liveOK && !signedOut && hasQuotaData(prev.Quota) {
+			// Background auto-sync encountered a transient error while valid cached quota exists:
+			// preserve cached account & unexpired quota cleanly without flashing warning notes.
+			if rt == "agy" || rt == "claude" {
+				info.Quota = pruneExpiredQuota(prev.Quota, updatedAt)
+			}
+			if acc != nil && acc.LoggedIn {
+				info.Account = acc
+			}
+		} else {
+			if acc != nil {
+				info.Account = acc
+			}
+			info.Quota = quota
+			cacheInfo := info
+			if rt == "codex" {
+				retainRuntimeQuota(rt, &info, prev, updatedAt)
+				cacheInfo = cachedCodexInfo(info, updatedAt)
+			} else if rt == "agy" {
+				retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
+				cacheInfo = info
+			} else if rt == "claude" {
+				retainPassiveClaudeQuota(&info, prev, updatedAt)
+				cacheInfo = info
+			}
+			if publish {
+				a.probeCache[rt] = cachedProbe{info: cacheInfo, configHash: cfgHash, updatedAt: updatedAt}
+				shouldSave = true
+			}
+		}
+	}
+	if publish {
+		delete(a.quotaInFlight, rt)
+	}
+	call.info = info
+	close(call.done)
+	a.probeMu.Unlock()
+
+	if publish && shouldSave {
+		a.persistProbeCache()
+	}
+	if liveOK {
+		a.ensureQuotaSync().recordSync(rt, updatedAt)
+	}
+	if publish && (quotaMeaningfullyChanged(prevQuota, info.Quota) || liveOK) {
+		a.notifyQuotaUpdated(rt)
+	}
+	return info, liveOK, signedOut
+}
+
+func (a *App) coldStartProbeOne(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig) agent.Info {
+	qs := a.ensureQuotaSync()
+	now := qs.clock()
+	cfgHash := probeConfigHash(rt, cfg)
+
+	a.probeMu.Lock()
+	if existing, ok := a.probeInFlight[rt]; ok && existing.configHash == cfgHash && existing.fetchQuota {
+		a.probeMu.Unlock()
+		return a.waitForProbeCall(ctx, rt, cfgHash, existing)
+	}
+	if existing, ok := a.quotaInFlight[rt]; ok && existing.configHash == cfgHash {
+		a.probeMu.Unlock()
+		return a.waitForProbeCall(ctx, rt, cfgHash, existing)
+	}
+	entry, hasCache := a.probeCache[rt]
+	cacheValid := hasCache && entry.configHash == cfgHash && entry.info.Available
+	modelTTL := probeFreshTTL
+	if rt == "agy" {
+		modelTTL = agyProbeFreshTTL
+	}
+	hasFreshModels := cacheValid && len(entry.info.Models) > 0 && time.Since(entry.updatedAt) < modelTTL
+	a.probeMu.Unlock()
+
+	// Deduplicate daemon WarmProbes and the UI's initial ColdStart RPC within a single boot.
+	if hasCache && entry.configHash == cfgHash && qs.coldStartRecentlyAttempted(rt, now) {
+		return entry.info
+	}
+	qs.markColdStartAttempt(rt, now)
+
+	if hasFreshModels {
+		if runtimeSupportsActiveQuotaSync(rt) {
+			if _, ok := ad.(agent.QuotaProber); ok {
+				info, _, _ := a.probeQuotaOnlyStatus(ctx, rt, ad, cfg, false)
+				return info
+			}
+		} else {
+			return entry.info
+		}
+	}
+	return a.probeOneWithOptions(ctx, rt, ad, cfg, true, true, false)
+}
+
+// WarmProbes refreshes runtime catalogs and fetches live quota once on daemon
+// cold start in parallel in the background without blocking the UI.
 func (a *App) WarmProbes(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -371,7 +556,7 @@ func (a *App) WarmProbes(ctx context.Context) {
 		k, ad := key, adapter
 		cfg := settings.ConfigFor(k)
 		workers.Go(func() {
-			_ = a.probeOne(ctx, k, ad, cfg, false)
+			_ = a.coldStartProbeOne(ctx, k, ad, cfg)
 		})
 	}
 	workers.Wait()
@@ -398,9 +583,8 @@ func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[str
 }
 
 // recordLiveQuota merges protocol-streamed quota buckets (e.g. Claude Code's
-// official `rate_limit_event` stream-json packet) into the cached probe entry
-// and persists it to disk so UI quota cards update immediately with zero direct
-// HTTP API calls.
+// official `rate_limit_event` or Codex's `account/rateLimits/updated`) into the
+// cached probe entry, persists changes to disk, and notifies connected UIs.
 func (a *App) recordLiveQuota(rt string, incoming agent.QuotaInfo) {
 	rt = strings.ToLower(strings.TrimSpace(rt))
 	if rt == "" || !hasQuotaData(&incoming) {
@@ -422,16 +606,22 @@ func (a *App) recordLiveQuota(rt string, incoming agent.QuotaInfo) {
 			updatedAt:  now,
 		}
 	}
-	merged := mergeLiveQuota(entry.info.Quota, incoming, now)
+	prevQuota := entry.info.Quota
+	merged := mergeLiveQuota(prevQuota, incoming, now)
 	if merged == nil {
 		a.probeMu.Unlock()
 		return
 	}
+	changed := quotaMeaningfullyChanged(prevQuota, merged)
 	entry.info.Quota = merged
 	a.probeCache[rt] = entry
 	a.probeMu.Unlock()
 
-	a.persistProbeCache()
+	a.ensureQuotaSync().recordSync(rt, now)
+	if changed {
+		a.persistProbeCache()
+		a.notifyQuotaUpdated(rt)
+	}
 }
 
 func (a *App) runtimeCommands(p RuntimeCommandsParams) []domain.AgentCommand {
@@ -452,22 +642,27 @@ func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent
 	if p.CachedOnly {
 		return a.cachedRuntimes(settings, rt)
 	}
+	runOne := func(k string, ad agent.Adapter) agent.Info {
+		cfg := settings.ConfigFor(k)
+		if p.ColdStart {
+			return a.coldStartProbeOne(ctx, k, ad, cfg)
+		}
+		return a.probeOneWithOptions(ctx, k, ad, cfg, p.Force, p.ManualQuota, p.ManualQuota)
+	}
 	if rt != "" {
 		ad, ok := a.adapters[rt]
 		if !ok {
 			return map[string]agent.Info{}
 		}
-		info := a.probeOneWithOptions(ctx, rt, ad, settings.ConfigFor(rt), p.Force, p.ManualQuota)
-		return map[string]agent.Info{rt: info}
+		return map[string]agent.Info{rt: runOne(rt, ad)}
 	}
 	out := make(map[string]agent.Info, len(a.adapters))
 	var workers sync.WaitGroup
 	var mu sync.Mutex
 	for key, adapter := range a.adapters {
 		k, ad := key, adapter
-		cfg := settings.ConfigFor(k)
 		workers.Go(func() {
-			info := a.probeOneWithOptions(ctx, k, ad, cfg, p.Force, p.ManualQuota)
+			info := runOne(k, ad)
 			mu.Lock()
 			out[k] = info
 			mu.Unlock()

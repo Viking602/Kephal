@@ -156,16 +156,20 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 		return run.Input, false
 	}
 
+	targetName := runtimeDisplayName(t.Runtime)
+	if targetName == "" {
+		targetName = t.Runtime
+	}
 	sourceName := runtimeDisplayName(t.PendingHandoffFrom)
 	if sourceName == "" {
 		sourceName = lastAgent
 	}
 	if sourceName == "" {
-		sourceName = "the previous agent"
-	}
-	targetName := runtimeDisplayName(t.Runtime)
-	if targetName == "" {
-		targetName = t.Runtime
+		if t.PendingHandoffFrom == "" && targetName != "" {
+			sourceName = targetName
+		} else {
+			sourceName = "the previous agent"
+		}
 	}
 
 	var sections []string
@@ -175,6 +179,12 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 				"Your earlier turns before that switch are already in your native memory. "+
 				"Below are the intervening turns from %s — absorb them and directly answer the latest user message.",
 			sourceName, sourceName,
+		))
+	} else if strings.EqualFold(sourceName, targetName) {
+		sections = append(sections, fmt.Sprintf(
+			"You are seamlessly continuing an existing %s coding session in the same workspace whose previous native session could not be resumed. "+
+				"Treat the prior conversation history below as your own session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.",
+			targetName,
 		))
 	} else {
 		sections = append(sections, fmt.Sprintf(

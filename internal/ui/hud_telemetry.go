@@ -544,72 +544,76 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 		choices = model.ContextWindow.Choices()
 	}
 	canChange := len(choices) > 0 && !st.Running && t.Role != "reviewer" && (s.connected || s.writes == nil)
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-		ui.Text(c, s.tr("Model limit")).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
-		ui.Spacer(c)
-		value := formatCompactContext(st.ContextWindow)
-		if !canChange {
-			ui.Text(c, value).Font(p.CodeFont).FontFeatures("tnum").
-				FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
-			return
-		}
-		button := ui.ButtonBase(c.Key("context-window-choices-"+t.ID)).
-			Label(s.tr("Model limit")+" "+value).Expanded(s.contextWindowOptionsOpen).
-			Height(24).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-			Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-		if button.Hovered() || s.contextWindowOptionsOpen {
-			button.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-		}
-		button.Children(func() {
-			ui.Text(c, value).Font(p.CodeFont).FontFeatures("tnum").
-				FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
-			icon := lucide.ChevronDown()
-			if s.contextWindowOptionsOpen {
-				icon = lucide.ChevronUp()
-			}
-			ui.Icon(c, icon).FontSize(11.5).TextColor(p.IconMuted)
-		}).OnClick(func() { s.contextWindowOptionsOpen = !s.contextWindowOptionsOpen })
-	})
-	if !canChange || !s.contextWindowOptionsOpen {
-		return
-	}
+	reduceMotion := s.reduceMotion(c)
+	openChoices := canChange && s.contextWindowOptionsOpen
+	host := ui.Column(c.Key("context-window-host-" + t.ID)).FillWidth()
+	prog := s.animatedDisclosureProgress(host, "ctx-win-fold", openChoices, reduceMotion)
 
-	current := model.ContextWindow.Default
-	if t.ContextWindow > 0 {
-		current = min(t.ContextWindow, model.ContextWindow.Max)
-	}
-	ui.Row(c).FillWidth().Gap(4).Padding(3).Radius(8).
-		Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).
-		Children(func() {
-			for _, size := range choices {
-				label := formatCompactContext(size)
-				selected := size == current
-				option := ui.ButtonBase(c.Key("context-window-"+label)).Label(label).Selected(selected).
-					Grow(1).Height(24).Padding(0, 6).Center().
-					Radius(6).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-				fg := p.TextMuted
-				if selected {
-					option.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
-					fg = p.Accent
-				} else if option.Hovered() {
-					option.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-					fg = p.Text
-				}
-				option.Children(func() {
-					ui.Text(c, label).Font(p.CodeFont).FontFeatures("tnum").
-						FontSize(11.5).FontWeight(550).TextColor(fg).SingleLine()
-				}).OnClick(func() {
-					tokens := size
-					if size == model.ContextWindow.Default {
-						tokens = 0
-					}
-					s.contextWindowOptionsOpen = false
-					if tokens != t.ContextWindow {
-						s.setThreadContextWindow(t, domain.ContextWindowSelection{Model: model.ID, Tokens: tokens})
-					}
-				})
+	host.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Text(c, s.tr("Model limit")).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+			ui.Spacer(c)
+			value := formatCompactContext(st.ContextWindow)
+			if !canChange {
+				ui.Text(c, value).Font(p.CodeFont).FontFeatures("tnum").
+					FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
+				return
 			}
+			button := ui.ButtonBase(c.Key("context-window-choices-"+t.ID)).
+				Label(s.tr("Model limit")+" "+value).Expanded(s.contextWindowOptionsOpen).
+				Height(24).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
+				Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
+			if button.Hovered() || s.contextWindowOptionsOpen {
+				button.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+			}
+			button.Children(func() {
+				ui.Text(c, value).Font(p.CodeFont).FontFeatures("tnum").
+					FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
+				ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Rotate(180 * prog)
+			}).OnClick(func() { s.contextWindowOptionsOpen = !s.contextWindowOptionsOpen })
 		})
+
+		s.animatedDisclosureBody(c, host, "ctx-win-body-"+t.ID, openChoices, prog, func() {
+			current := model.ContextWindow.Default
+			if t.ContextWindow > 0 {
+				current = min(t.ContextWindow, model.ContextWindow.Max)
+			}
+			ui.Box(c).FillWidth().Padding(6, 0, 0, 0).Children(func() {
+				ui.Row(c).FillWidth().Gap(4).Padding(3).Radius(8).
+					Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).
+					Children(func() {
+						for _, size := range choices {
+							label := formatCompactContext(size)
+							selected := size == current
+							option := ui.ButtonBase(c.Key("context-window-"+label)).Label(label).Selected(selected).
+								Grow(1).Height(24).Padding(0, 6).Center().
+								Radius(6).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
+							fg := p.TextMuted
+							if selected {
+								option.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
+								fg = p.Accent
+							} else if option.Hovered() {
+								option.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+								fg = p.Text
+							}
+							option.Children(func() {
+								ui.Text(c, label).Font(p.CodeFont).FontFeatures("tnum").
+									FontSize(11.5).FontWeight(550).TextColor(fg).SingleLine()
+							}).OnClick(func() {
+								tokens := size
+								if size == model.ContextWindow.Default {
+									tokens = 0
+								}
+								s.contextWindowOptionsOpen = false
+								if tokens != t.ContextWindow {
+									s.setThreadContextWindow(t, domain.ContextWindowSelection{Model: model.ID, Tokens: tokens})
+								}
+							})
+						}
+					})
+			})
+		})
+	})
 }
 
 // sessionTelemetryPill renders a compact, whisper-quiet session telemetry trigger pill

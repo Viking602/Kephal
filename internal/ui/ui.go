@@ -398,7 +398,7 @@ type desktop struct {
 	modelPermMenuOpen            bool
 	quickSpeedMenuOpen           bool
 	quotaPopOpen                 bool
-	lastTurnQuotaProbe           map[string]time.Time
+	coldStartProbed              bool
 	statsPopOpen                 bool
 	contextPopOpen               bool
 	contextWindowOptionsOpen     bool
@@ -587,7 +587,6 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 		s.win.OnClosed(func() { mygo.App.Quit() })
 		go s.writeLoop()
 		go s.watch()
-		go s.quotaRefreshLoop()
 	})
 	err := mygo.App.Run()
 	shutdownAll()
@@ -725,7 +724,12 @@ func (s *desktop) watch() {
 				s.notice = ""
 				s.loadSettings()
 				s.loadInstallStatus()
-				s.probe()
+				if !s.coldStartProbed {
+					s.coldStartProbed = true
+					s.probeColdStart()
+				} else {
+					s.probe()
+				}
 			})
 		}
 		id := s.target.Load().(string)
@@ -802,10 +806,16 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 					}
 				})
 			}
+			if e.Kind == "QuotaUpdated" {
+				rt := strings.ToLower(strings.TrimSpace(e.Source))
+				s.post(func() {
+					s.hydrateCachedQuota(rt)
+				})
+			}
 			if e.Kind == "RunFinished" && e.ThreadID != "" {
 				tid := e.ThreadID
 				s.post(func() {
-					s.refreshQuotaAfterRun(tid)
+					s.hydrateCachedQuotaForThread(tid)
 				})
 			}
 		}

@@ -31,11 +31,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 		func() {
 			if !narrow {
 				settingsGlassButton(c, p, "settings-probe-top", s.tr("Refresh status"), lucide.RefreshCw(), true, s.probing, false, func() {
-					if rt == "agy" {
-						s.probeManualQuota("agy")
-					} else {
-						s.probeForce()
-					}
+					s.refreshRuntimeStatusFromSettings(rt)
 				})
 			}
 		})
@@ -296,12 +292,19 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 	envText := s.settingsEnvText[rt]
 	parsedEnv, envErr := agent.ParseEnvLines(envText)
 	_, extraErr := agent.SplitArgs(cfg.ExtraArgs)
+	reduceMotion := s.reduceMotion(c)
 
-	ui.Column(c).FillWidth().Padding(16, 0, 24, 0).Gap(18).Children(func() {
+	detailCol := ui.Column(c.Key("rt-detail-col-" + rt)).FillWidth().Padding(16, 0, 24, 0).Gap(18)
+	detailCol.Children(func() {
 		// 1. Hero Provider Card
-		hero := ui.Column(c).FillWidth().Padding(16, 18).Gap(12).Radius(14).Clip().
+		hero := ui.Column(c.Key("rt-hero-" + rt)).FillWidth().Padding(16, 18).Gap(12).Radius(14).Clip().
 			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
+		lastJob := ui.Local(hero, "rt-last-job-"+rt, func() *app.InstallJob { return &app.InstallJob{} })
+		jobVisible := job.State != "" && job.State != app.InstallIdle
+		if jobVisible {
+			**lastJob = job
+		}
 		hero.Children(func() {
 			topRow := ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14)
 			if narrow {
@@ -382,15 +385,22 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				}
 			})
 
-			if job.State != "" && job.State != app.InstallIdle {
-				s.installJobPanel(c, p, rt, job)
-			}
+			s.animatedDisclosureOn(c, hero, "rt-install-job-"+rt, jobVisible, reduceMotion, func() {
+				showJob := job
+				if !jobVisible {
+					showJob = **lastJob
+				}
+				if showJob.State != "" && showJob.State != app.InstallIdle {
+					s.installJobPanel(c, p, rt, showJob)
+				}
+			})
 		})
 
-		// 2. Account & Quota Card (shown when CLI is ready and account, quota, or manual AGY check is available)
-		if info.Available && (info.Account != nil || info.Quota != nil || rt == "agy") {
+		// 2. Account & Quota Card (smooth disclosure when CLI becomes ready or account/quota arrives)
+		showAccQuota := info.Available && (info.Account != nil || info.Quota != nil || rt == "agy")
+		s.animatedDisclosureOn(c, detailCol, "rt-acc-quota-card-"+rt, showAccQuota, reduceMotion, func() {
 			s.settingsProviderAccountQuotaCard(c, p, rt, info, narrow)
-		}
+		})
 
 		// 3. Default Behavior Card
 		modeOptions := s.runtimeModeSpecs(rt)
@@ -553,67 +563,84 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				})
 			}
 
-			// Row C: Default Thinking Level (or AGY Orchestrator Planner & Executor rows)
-			if s.isAGYOrchestrator(rt, cfg.Model) {
-				s.settingsOrchestratorRows(c, p, rt, cfg, narrow)
-			} else {
-				effortLevels := s.effortsForModel(rt, cfg.Model)
-				activeEffort := effortLevels[effortIndex(effortLevels, cfg.Effort)]
-				effortDesc := s.effortDescription(activeEffort)
-				if activeEffort == domain.EffortDefault {
-					if def := s.defaultEffortForModel(rt, cfg.Model); def != domain.EffortDefault {
-						effortDesc += " (" + s.effortLabel(def) + ")"
-					}
-				}
-				ui.Column(c).FillWidth().Padding(14, 18).Gap(8).Children(func() {
-					effTop := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
-					if narrow {
-						effTop.Column().AlignItems(ui.Stretch)
-					}
-					effTop.Children(func() {
-						ui.Text(c, s.tr("Thinking level")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
-
-						ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).AlignItems(ui.Center).
-							Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-							for _, lvl := range effortLevels {
-								stepLvl := lvl
-								active := activeEffort == stepLvl
-								lbl := s.effortLabel(stepLvl)
-								pill := ui.ButtonBase(c.Key("settings-effort-"+rt+"-"+string(stepLvl))).Label(lbl).
-									Height(28).Padding(0, 9).Radius(7).AlignItems(ui.Center).Shrink(0).
-									Cursor(ui.CursorPointer).Transition(p.Transition)
-								switch {
-								case active && stepLvl == domain.EffortUltra:
-									uc := ultraAccentColor(p.Dark)
-									pill.Background(uc.Alpha(0.14)).Border(1, uc.Alpha(0.38))
-								case active:
-									pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
-								case pill.Hovered():
-									pill.Background(p.SurfaceHover).Border(1, ui.Transparent)
-								default:
-									pill.Background(ui.Transparent).Border(1, ui.Transparent)
-								}
-								pill.Children(func() {
-									txtCol, weight := p.TextMuted, 500
-									if active {
-										txtCol, weight = p.Text, 600
-										if stepLvl == domain.EffortUltra {
-											txtCol = ultraAccentColor(p.Dark)
-										}
-									}
-									ui.Text(c, lbl).FontSize(12).FontWeight(weight).TextColor(txtCol).SingleLine()
-								}).OnClick(func() {
-									updated := s.settingsDraft.ConfigFor(rt)
-									updated.Effort = stepLvl
-									s.settingsDraft.Runtimes[rt] = updated
-									s.settingsSaved = false
-								})
-							}
-						})
-					})
-					ui.Text(c, effortDesc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-				})
+			// Row C: Default Thinking Level (or AGY Orchestrator Planner & Executor rows) with smooth mode reveal
+			isOrch := s.isAGYOrchestrator(rt, cfg.Model)
+			orchHost := ui.Column(c.Key("rt-effort-orch-host-" + rt)).FillWidth()
+			orchKey := "effort"
+			orchOrder := 0
+			if isOrch {
+				orchKey = "orch"
+				orchOrder = 1
 			}
+			orchProg, orchDir := s.localRevealAnim(c, orchHost, "rt-effort-orch-anim", orchKey, orchOrder, 200*time.Millisecond, reduceMotion)
+			orchHost.Children(func() {
+				stage := ui.Column(c.Key("rt-effort-orch-stage-" + rt + "-" + orchKey)).FillWidth()
+				if orchProg < 0.999 {
+					stage.Translate(0, (1-orchProg)*8*orchDir).Opacity(0.20 + 0.80*orchProg)
+				}
+				stage.Children(func() {
+					if isOrch {
+						s.settingsOrchestratorRows(c, p, rt, cfg, narrow)
+					} else {
+						effortLevels := s.effortsForModel(rt, cfg.Model)
+						activeEffort := effortLevels[effortIndex(effortLevels, cfg.Effort)]
+						effortDesc := s.effortDescription(activeEffort)
+						if activeEffort == domain.EffortDefault {
+							if def := s.defaultEffortForModel(rt, cfg.Model); def != domain.EffortDefault {
+								effortDesc += " (" + s.effortLabel(def) + ")"
+							}
+						}
+						ui.Column(c).FillWidth().Padding(14, 18).Gap(8).Children(func() {
+							effTop := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
+							if narrow {
+								effTop.Column().AlignItems(ui.Stretch)
+							}
+							effTop.Children(func() {
+								ui.Text(c, s.tr("Thinking level")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
+
+								ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).AlignItems(ui.Center).
+									Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
+									for _, lvl := range effortLevels {
+										stepLvl := lvl
+										active := activeEffort == stepLvl
+										lbl := s.effortLabel(stepLvl)
+										pill := ui.ButtonBase(c.Key("settings-effort-"+rt+"-"+string(stepLvl))).Label(lbl).
+											Height(28).Padding(0, 9).Radius(7).AlignItems(ui.Center).Shrink(0).
+											Cursor(ui.CursorPointer).Transition(p.Transition)
+										switch {
+										case active && stepLvl == domain.EffortUltra:
+											uc := ultraAccentColor(p.Dark)
+											pill.Background(uc.Alpha(0.14)).Border(1, uc.Alpha(0.38))
+										case active:
+											pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
+										case pill.Hovered():
+											pill.Background(p.SurfaceHover).Border(1, ui.Transparent)
+										default:
+											pill.Background(ui.Transparent).Border(1, ui.Transparent)
+										}
+										pill.Children(func() {
+											txtCol, weight := p.TextMuted, 500
+											if active {
+												txtCol, weight = p.Text, 600
+												if stepLvl == domain.EffortUltra {
+													txtCol = ultraAccentColor(p.Dark)
+												}
+											}
+											ui.Text(c, lbl).FontSize(12).FontWeight(weight).TextColor(txtCol).SingleLine()
+										}).OnClick(func() {
+											updated := s.settingsDraft.ConfigFor(rt)
+											updated.Effort = stepLvl
+											s.settingsDraft.Runtimes[rt] = updated
+											s.settingsSaved = false
+										})
+									}
+								})
+							})
+							ui.Text(c, effortDesc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+						})
+					}
+				})
+			})
 		})
 
 		// 4. Runtime & CLI Card
@@ -698,17 +725,16 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				})
 			})
 
-			// Custom Environment Variables
+			// Custom Environment Variables (smooth rotating chevron + height/opacity/Y-glide disclosure)
 			envOpen := s.settingsEnvOpen || strings.TrimSpace(envText) != "" || envErr != nil
-			ui.Column(c).FillWidth().Padding(10, 18, 12, 18).Gap(10).Children(func() {
+			envRoot := ui.Column(c.Key("rt-env-root-" + rt)).FillWidth().Padding(10, 18, 12, 18).Gap(0)
+			envProg := s.animatedDisclosureProgress(envRoot, "rt-env-fold-"+rt, envOpen, reduceMotion)
+			envRoot.Children(func() {
 				hdr := ui.ButtonBase(c.Key("toggle-env-" + rt)).Label(s.tr("Custom environment variables")).
-					FillWidth().Height(30).Gap(7).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					Expanded(envOpen).FillWidth().Height(30).Gap(7).Justify(ui.Start).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer)
 				hdr.Children(func() {
-					chev := lucide.ChevronRight()
-					if envOpen {
-						chev = lucide.ChevronDown()
-					}
-					ui.Icon(c, chev).FontSize(14).TextColor(p.IconMuted).Shrink(0)
+					ui.Icon(c, lucide.ChevronRight()).FontSize(14).TextColor(p.IconMuted).Shrink(0).Rotate(90 * envProg)
 					ui.Text(c, s.tr("Custom environment variables")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1)
 					if len(parsedEnv) > 0 {
 						ui.Text(c, fmt.Sprintf("%d", len(parsedEnv))).Font(p.CodeFont).FontFeatures("tnum").
@@ -718,8 +744,8 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 					}
 				}).OnClick(func() { s.settingsEnvOpen = !envOpen })
 
-				if envOpen {
-					ui.Column(c).FillWidth().Padding(0, 0, 0, 21).Gap(6).Children(func() {
+				s.animatedDisclosureBody(c, envRoot, "rt-env-body-"+rt, envOpen, envProg, func() {
+					ui.Column(c).FillWidth().Padding(10, 0, 0, 21).Gap(6).Children(func() {
 						envBuf := s.settingsEnvText[rt]
 						ta := field.TextArea(c.Key("env-"+rt), &envBuf, field.TextAreaProps{
 							Placeholder: runtimeEnvPlaceholder(rt),
@@ -738,7 +764,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							ui.Text(c, s.tr("One KEY=VALUE per line (lines starting with # are ignored).")).FontSize(12).TextColor(p.TextSubtle)
 						}
 					})
-				}
+				})
 			})
 		})
 	})
@@ -749,6 +775,8 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 	quota := info.Quota
 	hasBuckets := quota != nil && len(quota.Buckets) > 0
 	hasQuotaNote := quota != nil && quota.Note != ""
+	probingRT := s.isProbingRuntime(rt)
+	reduceMotion := s.reduceMotion(c)
 	if acc == nil && hasBuckets {
 		// Defensive fallback: if live quota buckets are available while account/read timed out,
 		// still render an account header row instead of showing orphan quota bars.
@@ -757,185 +785,231 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key")
 
 	s.settingsBoxGroup(c, p, s.tr("Account & quota"), func() {
-		// Top row: Logged-in account identity + credits/resets chips
-		if acc != nil {
-			accRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center)
-			if hasBuckets || hasQuotaNote || showTokenNote || rt == "agy" {
-				accRow.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-			}
-			if narrow {
-				accRow.Column().AlignItems(ui.Stretch)
-			}
-			accRow.Children(func() {
-				ui.Row(c).Grow(1).MinWidth(0).Gap(11).AlignItems(ui.Center).Children(func() {
-					tileBg, tileBd, tileFg, ic := p.SuccessSurface, p.Success.Alpha(0.24), p.Success, lucide.UserCheck()
-					if !acc.LoggedIn {
-						tileBg, tileBd, tileFg, ic = p.WarningSurface, p.Warning.Alpha(0.24), p.Warning, lucide.UserX()
-					}
-					ui.Box(c).Size(32, 32).Radius(8).Center().Shrink(0).
-						Background(tileBg).Border(1, tileBd).Children(func() {
-						ui.Icon(c, ic).FontSize(15).TextColor(tileFg)
-					})
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-							primary := s.tr("Not signed in")
-							if acc.Email != "" {
-								primary = acc.Email
-							} else if acc.LoggedIn {
-								primary = s.tr("Signed in")
-								if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" && m != primary {
-									primary += " · " + m
+		cardHost := ui.Column(c.Key("rt-acc-quota-host-" + rt)).FillWidth()
+		enterAt, revProg := s.trackQuotaReveal(c, cardHost, "rt-quota-rev-"+rt, hasBuckets, probingRT, reduceMotion, s.settingsQuotaEntered)
+		cardHost.Children(func() {
+			// Top row: Logged-in account identity + credits/resets chips
+			if acc != nil {
+				accRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center)
+				if hasBuckets || hasQuotaNote || showTokenNote || rt == "agy" || probingRT {
+					accRow.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+				}
+				if narrow {
+					accRow.Column().AlignItems(ui.Stretch)
+				}
+				accRow.Children(func() {
+					ui.Row(c).Grow(1).MinWidth(0).Gap(11).AlignItems(ui.Center).Children(func() {
+						tileBg, tileBd, tileFg, ic := p.SuccessSurface, p.Success.Alpha(0.24), p.Success, lucide.UserCheck()
+						if !acc.LoggedIn {
+							tileBg, tileBd, tileFg, ic = p.WarningSurface, p.Warning.Alpha(0.24), p.Warning, lucide.UserX()
+						}
+						ui.Box(c).Size(32, 32).Radius(8).Center().Shrink(0).
+							Background(tileBg).Border(1, tileBd).Children(func() {
+							ui.Icon(c, ic).FontSize(15).TextColor(tileFg)
+						})
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+								primary := s.tr("Not signed in")
+								if acc.Email != "" {
+									primary = acc.Email
+								} else if acc.LoggedIn {
+									primary = s.tr("Signed in")
+									if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" && m != primary {
+										primary += " · " + m
+									}
+								}
+								ui.Text(c, primary).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
+								if acc.Plan != "" {
+									ui.Row(c).Height(19).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
+										Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
+										ui.Text(c, acc.Plan).FontSize(11).FontWeight(620).TextColor(p.Accent).SingleLine()
+									})
+								}
+								if acc.Workspace != "" {
+									ui.Row(c).Height(19).Padding(0, 7).Radius(6).AlignItems(ui.Center).Shrink(0).
+										Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+										ui.Text(c, acc.Workspace).FontSize(11).TextColor(p.TextMuted).SingleLine()
+									})
+								}
+							})
+							var subParts []string
+							if !acc.LoggedIn {
+								subParts = append(subParts, s.tr("Sign in with the official CLI to view account details and live quota."))
+							} else {
+								if acc.Email != "" {
+									subParts = append(subParts, s.authMethodDisplay(rt, acc.AuthMethod))
+								}
+								if acc.Endpoint != "" {
+									subParts = append(subParts, acc.Endpoint)
+								}
+								if len(subParts) == 0 {
+									subParts = append(subParts, s.tr("Signed in via local CLI credentials."))
 								}
 							}
-							ui.Text(c, primary).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
-							if acc.Plan != "" {
-								ui.Row(c).Height(19).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
-									Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-									ui.Text(c, acc.Plan).FontSize(11).FontWeight(620).TextColor(p.Accent).SingleLine()
+							ui.Text(c, strings.Join(subParts, " · ")).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+						})
+					})
+
+					if (quota != nil && (quota.Unlimited || quota.Credits != "" || quota.ResetCredits > 0)) || (rt == "agy" && hasBuckets) {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							if quota != nil && quota.Unlimited {
+								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
+									Background(p.SuccessSurface).Children(func() {
+									ui.Icon(c, lucide.Sparkles()).FontSize(12).TextColor(p.Success).Shrink(0)
+									ui.Text(c, s.tr("Unlimited")).FontSize(11.5).FontWeight(580).TextColor(p.Success).SingleLine()
+								})
+							} else if quota != nil && quota.Credits != "" {
+								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
+									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+									ui.Icon(c, lucide.Coins()).FontSize(12).TextColor(p.Accent).Shrink(0)
+									ui.Text(c, s.tr("Credits")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+									ui.Text(c, quota.Credits).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
 								})
 							}
-							if acc.Workspace != "" {
-								ui.Row(c).Height(19).Padding(0, 7).Radius(6).AlignItems(ui.Center).Shrink(0).
+							if quota != nil && quota.ResetCredits > 0 {
+								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Text(c, acc.Workspace).FontSize(11).TextColor(p.TextMuted).SingleLine()
+									ui.Icon(c, lucide.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+									ui.Text(c, fmt.Sprintf("%s ×%d", s.tr("Quota resets"), quota.ResetCredits)).
+										Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+								})
+							}
+							if rt == "agy" && hasBuckets {
+								refLbl := s.tr("Refresh quota")
+								if probingRT {
+									refLbl = s.queryingShortLabel()
+								}
+								settingsGlassButton(c, p, "settings-agy-refresh-quota", refLbl, lucide.RefreshCw(), true, probingRT, false, func() {
+									s.probeManualQuota("agy")
 								})
 							}
 						})
-						var subParts []string
-						if !acc.LoggedIn {
-							subParts = append(subParts, s.tr("Sign in with the official CLI to view account details and live quota."))
-						} else {
-							if acc.Email != "" {
-								subParts = append(subParts, s.authMethodDisplay(rt, acc.AuthMethod))
-							}
-							if acc.Endpoint != "" {
-								subParts = append(subParts, acc.Endpoint)
-							}
-							if len(subParts) == 0 {
-								subParts = append(subParts, s.tr("Signed in via local CLI credentials."))
-							}
-						}
-						ui.Text(c, strings.Join(subParts, " · ")).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-					})
+					}
 				})
+			}
 
-				if (quota != nil && (quota.Unlimited || quota.Credits != "" || quota.ResetCredits > 0)) || (rt == "agy" && hasBuckets) {
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if quota != nil && quota.Unlimited {
-							ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-								Background(p.SuccessSurface).Children(func() {
-								ui.Icon(c, lucide.Sparkles()).FontSize(12).TextColor(p.Success).Shrink(0)
-								ui.Text(c, s.tr("Unlimited")).FontSize(11.5).FontWeight(580).TextColor(p.Success).SingleLine()
-							})
-						} else if quota != nil && quota.Credits != "" {
-							ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-								ui.Icon(c, lucide.Coins()).FontSize(12).TextColor(p.Accent).Shrink(0)
-								ui.Text(c, s.tr("Credits")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-								ui.Text(c, quota.Credits).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
-							})
-						}
-						if quota != nil && quota.ResetCredits > 0 {
-							ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-								Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-								ui.Icon(c, lucide.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-								ui.Text(c, fmt.Sprintf("%s ×%d", s.tr("Quota resets"), quota.ResetCredits)).
-									Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-							})
-						}
-						if rt == "agy" && hasBuckets {
-							settingsGlassButton(c, p, "settings-agy-refresh-quota", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.isProbingRuntime("agy"), false, func() {
-								s.probeManualQuota("agy")
-							})
-						}
-					})
+			// Smooth querying shimmer strip while probing this runtime's quota
+			s.quotaQueryShimmerBarOn(c, cardHost, p, "rt-quota-shimmer-"+rt, probingRT, reduceMotion, 0, 0)
+
+			s.animatedDisclosureOn(c, cardHost, "rt-quota-note-"+rt, hasQuotaNote, reduceMotion, func() {
+				if quota == nil {
+					return
 				}
-			})
-		}
-
-		if hasQuotaNote {
-			note := s.tr(quota.Note)
-			if hasBuckets {
-				note += " · " + s.tr("Last fetched quota")
-			}
-			ui.Row(c).FillWidth().Padding(10, 18).Children(func() {
-				ui.Text(c, note).FontSize(12).TextColor(p.Warning)
-			})
-		}
-
-		// Quota Buckets grouped cleanly by model family / bucket group
-		if hasBuckets {
-			type bucketGroup struct {
-				name    string
-				buckets []agent.QuotaBucket
-			}
-			var groups []bucketGroup
-			groupIdx := map[string]int{}
-			for _, b := range quota.Buckets {
-				gName := strings.TrimSpace(b.Group)
-				idx, ok := groupIdx[gName]
-				if !ok {
-					idx = len(groups)
-					groupIdx[gName] = idx
-					groups = append(groups, bucketGroup{name: gName})
+				note := s.tr(quota.Note)
+				if hasBuckets {
+					note += " · " + s.tr("Last fetched quota")
 				}
-				groups[idx].buckets = append(groups[idx].buckets, b)
-			}
-			showGroupHeaders := len(groups) > 1
-
-			ui.Column(c).FillWidth().Padding(14, 18, 16, 18).Gap(14).Children(func() {
-				tileSeq := 0
-				for gi, grp := range groups {
-					ui.Column(c.Key(fmt.Sprintf("quota-grp-%s-%d", rt, gi))).FillWidth().Gap(8).Children(func() {
-						if showGroupHeaders && grp.name != "" {
-							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Icon(c, lucide.Layers()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-								ui.Text(c, s.tr(grp.name)).FontSize(12).FontWeight(600).TextColor(p.TextMuted).SingleLine()
-							})
-						}
-						// Render buckets in rows of 2 on desktop, stacked on narrow viewports
-						perRow := 2
-						if narrow || len(grp.buckets) == 1 {
-							perRow = 1
-						}
-						for start := 0; start < len(grp.buckets); start += perRow {
-							end := min(start+perRow, len(grp.buckets))
-							ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-								for bi := start; bi < end; bi++ {
-									s.quotaBucketTile(c, p, fmt.Sprintf("qb-%s-%d-%d", rt, gi, bi), grp.buckets[bi], tileSeq)
-									tileSeq++
-								}
-							})
-						}
-					})
-				}
-			})
-		} else if showTokenNote {
-			ui.Row(c).FillWidth().Padding(11, 18).Gap(7).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, lucide.Info()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-				ui.Text(c, s.tr("No fixed quota window reported for custom endpoint / token auth.")).
-					FontSize(12).TextColor(p.TextSubtle).Grow(1).MinWidth(0)
-			})
-		} else if rt == "agy" {
-			row := ui.Row(c).FillWidth().Padding(12, 18).Gap(10).AlignItems(ui.Center)
-			if narrow {
-				row.Column().AlignItems(ui.Stretch)
-			}
-			row.Children(func() {
-				ui.Row(c).Grow(1).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, lucide.Gauge()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, s.tr("AGY quota is only fetched on manual click (no background polling).")).
-						FontSize(12).TextColor(p.TextMuted).Grow(1).MinWidth(0)
-				})
-				settingsGlassButton(c, p, "settings-agy-check-quota", s.tr("Check quota"), lucide.RefreshCw(), true, s.isProbingRuntime("agy"), false, func() {
-					s.probeManualQuota("agy")
+				ui.Row(c).FillWidth().Padding(10, 18).Children(func() {
+					ui.Text(c, note).FontSize(12).TextColor(p.Warning)
 				})
 			})
-		}
+
+			// Quota Buckets grouped cleanly by model family / bucket group (smooth reveal on arrival)
+			s.animatedDisclosureOn(c, cardHost, "rt-quota-buckets-"+rt, hasBuckets, reduceMotion, func() {
+				if quota == nil || len(quota.Buckets) == 0 {
+					return
+				}
+				type bucketGroup struct {
+					name    string
+					buckets []agent.QuotaBucket
+				}
+				var groups []bucketGroup
+				groupIdx := map[string]int{}
+				for _, b := range quota.Buckets {
+					gName := strings.TrimSpace(b.Group)
+					idx, ok := groupIdx[gName]
+					if !ok {
+						idx = len(groups)
+						groupIdx[gName] = idx
+						groups = append(groups, bucketGroup{name: gName})
+					}
+					groups[idx].buckets = append(groups[idx].buckets, b)
+				}
+				showGroupHeaders := len(groups) > 1
+
+				bucketsCol := ui.Column(c.Key("rt-quota-buckets-inner-" + rt)).FillWidth().Padding(14, 18, 16, 18).Gap(14)
+				if revProg < 0.999 {
+					bucketsCol.Opacity(0.18 + 0.82*revProg).Translate(0, (1-revProg)*8)
+				}
+				bucketsCol.Children(func() {
+					tileSeq := 0
+					for gi, grp := range groups {
+						ui.Column(c.Key(fmt.Sprintf("quota-grp-%s-%d", rt, gi))).FillWidth().Gap(8).Children(func() {
+							if showGroupHeaders && grp.name != "" {
+								ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+									ui.Icon(c, lucide.Layers()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+									ui.Text(c, s.tr(grp.name)).FontSize(12).FontWeight(600).TextColor(p.TextMuted).SingleLine()
+								})
+							}
+							// Render buckets in rows of 2 on desktop, stacked on narrow viewports
+							perRow := 2
+							if narrow || len(grp.buckets) == 1 {
+								perRow = 1
+							}
+							for start := 0; start < len(grp.buckets); start += perRow {
+								end := min(start+perRow, len(grp.buckets))
+								ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
+									for bi := start; bi < end; bi++ {
+										s.quotaBucketTile(c, p, fmt.Sprintf("qb-%s-%d-%d", rt, gi, bi), grp.buckets[bi], tileSeq, enterAt)
+										tileSeq++
+									}
+								})
+							}
+						})
+					}
+				})
+			})
+
+			if showTokenNote {
+				ui.Row(c).FillWidth().Padding(11, 18).Gap(7).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, lucide.Info()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+					ui.Text(c, s.tr("No fixed quota window reported for custom endpoint / token auth.")).
+						FontSize(12).TextColor(p.TextSubtle).Grow(1).MinWidth(0)
+				})
+			} else if rt == "agy" {
+				s.animatedDisclosureOn(c, cardHost, "rt-agy-empty-"+rt, !hasBuckets, reduceMotion, func() {
+					row := ui.Row(c).FillWidth().Padding(12, 18).Gap(10).AlignItems(ui.Center)
+					if narrow {
+						row.Column().AlignItems(ui.Stretch)
+					}
+					row.Children(func() {
+						ui.Row(c).Grow(1).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
+							icCol := p.TextSubtle
+							if probingRT {
+								icCol = p.Accent
+							}
+							s.quotaSpinnerIcon(c, cardHost, "rt-agy-prompt-spin", 13, icCol, probingRT, lucide.Gauge(), reduceMotion)
+							promptTxt := s.tr("Quota syncs on startup and randomly as tasks progress.")
+							txtCol := p.TextMuted
+							if probingRT {
+								promptTxt = s.queryingQuotaLabel()
+								txtCol = p.Accent
+							}
+							ui.Text(c, promptTxt).FontSize(12).TextColor(txtCol).Grow(1).MinWidth(0)
+						})
+						chkLbl := s.tr("Check quota")
+						if probingRT {
+							chkLbl = s.queryingShortLabel()
+						}
+						settingsGlassButton(c, p, "settings-agy-check-quota", chkLbl, lucide.RefreshCw(), true, probingRT, false, func() {
+							s.probeManualQuota("agy")
+						})
+					})
+				})
+			} else {
+				// Smooth querying status row while fetching initial quota for non-AGY providers
+				s.animatedDisclosureOn(c, cardHost, "rt-other-probing-"+rt, !hasBuckets && probingRT, reduceMotion, func() {
+					ui.Row(c).FillWidth().Padding(12, 18).Gap(8).AlignItems(ui.Center).Children(func() {
+						s.quotaSpinnerIcon(c, cardHost, "rt-other-probe-spin-"+rt, 13, p.Accent, true, lucide.Gauge(), reduceMotion)
+						ui.Text(c, s.queryingQuotaLabel()).FontSize(12).TextColor(p.Accent).Grow(1).MinWidth(0)
+					})
+				})
+			}
+		})
 	})
 }
 
-func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.QuotaBucket, seq int) {
+func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.QuotaBucket, seq int, enterAt time.Time) {
 	used := b.UsedPercent
 	if used < 0 {
 		used = 0
@@ -953,7 +1027,6 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 	} else if rem < 30 {
 		barCol = p.Warning
 	}
-	enterAt := s.settingsQuotaEntered
 	if c.Preferences().ReduceMotion || s.prefs.ReduceMotion || s.themeWave.active {
 		enterAt = time.Time{}
 	}
@@ -1152,14 +1225,15 @@ func (s *desktop) settingsRuntimesFooter(c *ui.Context, p palette, padX, maxW fl
 	dirty := s.settingsDirty()
 	hasErr := envErr != nil || extraErr != nil
 
+	if s.settingsErr != "" {
+		s.pushErrorToast(s.settingsErr)
+		s.settingsErr = ""
+	}
 	ui.Row(c.Key("settings-rt-footer")).FillWidth().Shrink(0).Justify(ui.Center).
 		Padding(12, padX).Material(translucentGlassMaterial(p, settingsRailBase(p), 0.56, 0.50)).
 		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
 		ui.Row(c).FillWidth().MaxWidth(maxW).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
 			switch {
-			case s.settingsErr != "":
-				ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, s.settingsErr).FontSize(12).TextColor(p.Danger).Grow(1).MinWidth(0)
 			case dirty:
 				ui.Box(c).Size(7, 7).Radius(4).Background(p.Warning).Shrink(0)
 				ui.Text(c, s.tr("Unsaved changes")).FontSize(12).FontWeight(540).TextColor(p.Warning).Grow(1)

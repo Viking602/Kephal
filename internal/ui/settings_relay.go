@@ -21,20 +21,19 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 	s.settingsPageHeader(c, p, s.tr("Remote Access"),
 		s.tr("Zero-account end-to-end encrypted relay for mobile and peer PC access."), func() {
 			settingsGlassButton(c, p, "relay-refresh-btn", s.tr("Refresh"), lucide.RefreshCw(), false, s.relay.loading, false, func() {
-				s.loadRelayStatus()
+				s.loadRelayStatusWithToast(true)
 			})
 		})
 
 	st := s.relay.state
-	errMsg := strings.TrimSpace(s.relay.err)
-	if errMsg == "" {
-		errMsg = strings.TrimSpace(st.LastError)
+	reduceMotion := s.reduceMotion(c)
+	if msg := strings.TrimSpace(s.relay.err); msg != "" {
+		s.pushErrorToast(msg)
+		s.relay.err = ""
 	}
-	if errMsg != "" {
-		s.settingsErrorAlert(c, p, "relay-err-dismiss", errMsg, func() {
-			s.relay.err = ""
-			s.relay.state.LastError = ""
-		})
+	if errMsg := strings.TrimSpace(st.LastError); errMsg != "" {
+		s.pushErrorToast(errMsg)
+		s.relay.state.LastError = ""
 	}
 
 	// --- Section 1: Host PC (VortexRelayHost) ---
@@ -121,7 +120,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 		s.settingsFlatRow(c, p,
 			s.tr("Pair a new device"),
 			s.tr("Generate a 5-minute SPAKE2 short code & QR code to issue a unique 256-bit key per device."),
-			st.Pairing.Active || st.Pairing.LastPairedPeer != "",
+			st.Pairing.Active,
 			func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if st.Pairing.Active {
@@ -145,20 +144,10 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 				})
 			})
 
-		// Active pairing QR + Short Code panel
-		if st.Pairing.Active {
+		// Active pairing QR + Short Code panel (smooth disclosure)
+		s.animatedDisclosure(c, "relay-pairing-panel", st.Pairing.Active, reduceMotion, func() {
 			s.relayActivePairingPanel(c, p, narrow)
-		} else if st.Pairing.LastPairedPeer != "" {
-			ui.Row(c).FillWidth().Padding(10, 16).Gap(8).AlignItems(ui.Center).
-				Background(p.OkText.Alpha(0.08)).Children(func() {
-				ui.Icon(c, lucide.CheckCircle2()).FontSize(14).TextColor(p.OkText).Shrink(0)
-				msg := fmt.Sprintf("%s: %s", s.tr("Paired successfully"), st.Pairing.LastPairedPeer)
-				if st.Pairing.LastPairedSAS != "" {
-					msg += " · SAS " + st.Pairing.LastPairedSAS
-				}
-				ui.Text(c, msg).FontSize(12).FontWeight(550).TextColor(p.OkText)
-			})
-		}
+		})
 	})
 
 	// --- Section 2: Paired Devices ---
@@ -216,7 +205,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 	// --- Section 3: Peer PC Client Mode (VortexRelayClient) ---
 	s.settingsFlatGroup(c, p, s.tr("Connect to a Remote Host (Peer Client)"), func() {
 		cl := st.Client
-		if cl.Connected {
+		s.animatedDisclosure(c, "relay-client-connected", cl.Connected, reduceMotion, func() {
 			sub := fmt.Sprintf("%s · SAS %s", cl.RelayURL, cl.SAS)
 			if cl.RTTMs > 0 {
 				sub += fmt.Sprintf(" · %dms", cl.RTTMs)
@@ -237,16 +226,18 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 					}).OnClick(s.disconnectRemoteRelayHost)
 				})
 			})
-		}
+		})
 
 		// Pair new remote host form
-		ui.Column(c).FillWidth().Padding(13, 16).Gap(10).
+		pairForm := ui.Column(c.Key("relay-client-pair-form")).FillWidth().Padding(13, 16).Gap(10).
 			BorderWidth(0, 0, func() float32 {
 				if len(cl.SavedHosts) > 0 {
 					return 1
 				}
 				return 0
-			}(), 0).BorderColor(p.BorderSubtle).Children(func() {
+			}(), 0).BorderColor(p.BorderSubtle)
+		modeProg, modeDir := s.localRevealAnim(c, pairForm, "relay-client-mode-anim", fmt.Sprintf("mode:%d", s.relay.clientMode), s.relay.clientMode, 190*time.Millisecond, reduceMotion)
+		pairForm.Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 				settingsGlassSegmented(c, p, "relay-client-mode",
 					[]string{s.tr("Pair with QR URI"), s.tr("Pair with Short Code")},
@@ -260,27 +251,33 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 				}).OnClick(s.pairRemoteRelayHost)
 			})
 
-			if s.relay.clientMode == 0 {
-				field.Input(c.Key("relay-client-qr-in"), &s.relay.clientQRURI, field.InputProps{
-					Placeholder: "vortex-relay://pair?v=1&r=...&c=7K4M-9P2X",
-					Size:        ltheme.Middle,
-				}).FillWidth()
-			} else {
-				ui.Row(c).FillWidth().Gap(10).Children(func() {
-					ui.Box(c).Grow(2).MinWidth(0).Children(func() {
-						field.Input(c.Key("relay-client-url-in"), &s.relay.clientURL, field.InputProps{
-							Placeholder: "https://vortex-relay.<your-subdomain>.workers.dev",
-							Size:        ltheme.Middle,
-						}).FillWidth()
-					})
-					ui.Box(c).Grow(1).MinWidth(140).Children(func() {
-						field.Input(c.Key("relay-client-code-in"), &s.relay.clientCode, field.InputProps{
-							Placeholder: "7K4M-9P2X",
-							Size:        ltheme.Middle,
-						}).FillWidth()
-					})
-				})
+			modeStage := ui.Column(c.Key(fmt.Sprintf("relay-client-mode-stage-%d", s.relay.clientMode))).FillWidth()
+			if modeProg < 0.999 {
+				modeStage.Translate((1-modeProg)*12*modeDir, 0).Opacity(0.20 + 0.80*modeProg)
 			}
+			modeStage.Children(func() {
+				if s.relay.clientMode == 0 {
+					field.Input(c.Key("relay-client-qr-in"), &s.relay.clientQRURI, field.InputProps{
+						Placeholder: "vortex-relay://pair?v=1&r=...&c=7K4M-9P2X",
+						Size:        ltheme.Middle,
+					}).FillWidth()
+				} else {
+					ui.Row(c).FillWidth().Gap(10).Children(func() {
+						ui.Box(c).Grow(2).MinWidth(0).Children(func() {
+							field.Input(c.Key("relay-client-url-in"), &s.relay.clientURL, field.InputProps{
+								Placeholder: "https://vortex-relay.<your-subdomain>.workers.dev",
+								Size:        ltheme.Middle,
+							}).FillWidth()
+						})
+						ui.Box(c).Grow(1).MinWidth(140).Children(func() {
+							field.Input(c.Key("relay-client-code-in"), &s.relay.clientCode, field.InputProps{
+								Placeholder: "7K4M-9P2X",
+								Size:        ltheme.Middle,
+							}).FillWidth()
+						})
+					})
+				}
+			})
 		})
 
 		// Saved Remote Hosts list

@@ -3,6 +3,7 @@ package extensions
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 
@@ -774,10 +776,21 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 	realCodexHome := filepath.Join(opts.HomeDir, ".codex")
 	sqliteHome := ""
 	if canonicalDirKey(realCodexHome) != canonicalDirKey(stagedHome) {
+		realCodexExists := false
 		if info, err := os.Stat(realCodexHome); err == nil && info.IsDir() {
+			realCodexExists = true
 			sqliteHome = realCodexHome
 		}
-		for _, name := range []string{"auth.json", "sessions", "archived_sessions", "session_index.jsonl", "models_cache.json"} {
+		for _, dirName := range []string{"sessions", "archived_sessions"} {
+			src := filepath.Join(realCodexHome, dirName)
+			dst := filepath.Join(stagedHome, dirName)
+			if realCodexExists {
+				_ = ensureLinkedPersistentDir(src, dst)
+			} else if _, err := os.Lstat(src); err == nil {
+				_ = ensureLinkedPersistentDir(src, dst)
+			}
+		}
+		for _, name := range []string{"auth.json", "session_index.jsonl", "models_cache.json"} {
 			src := filepath.Join(realCodexHome, name)
 			if _, err := os.Lstat(src); err == nil {
 				_ = ensureSymlink(src, filepath.Join(stagedHome, name))
@@ -1015,12 +1028,26 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	}
 
 	// Selectively link persistent AGY runtime/session state WITHOUT linking antigravity-cli/skills.
-	// Linking `conversations` preserves session/resume across existing AGY threads on `--gemini-dir`.
+	// Linking `conversations` preserves session/resume across existing AGY threads on `--gemini-dir`,
+	// and ensureLinkedPersistentDir losslessly migrates any legacy per-worktree staged files first
+	// instead of deleting them before creating the link.
 	realAppData := filepath.Join(opts.HomeDir, ".gemini", "antigravity-cli")
 	if canonicalDirKey(realAppData) != canonicalDirKey(appDataDir) {
+		realAppDataExists := false
+		if info, err := os.Stat(realAppData); err == nil && info.IsDir() {
+			realAppDataExists = true
+		}
+		for _, sub := range []string{"brain", "annotations", "conversations", "implicit", "persistent_terminals"} {
+			src := filepath.Join(realAppData, sub)
+			dst := filepath.Join(appDataDir, sub)
+			if realAppDataExists {
+				_ = ensureLinkedPersistentDir(src, dst)
+			} else if _, err := os.Lstat(src); err == nil {
+				_ = ensureLinkedPersistentDir(src, dst)
+			}
+		}
 		for _, sub := range []string{
-			"brain", "annotations", "bin", "builtin", "cache",
-			"conversations", "implicit", "persistent_terminals",
+			"bin", "builtin", "cache",
 			"antigravity-oauth-token", "installation_id", "jetski_state.pbtxt",
 		} {
 			src := filepath.Join(realAppData, sub)
@@ -1170,6 +1197,235 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+func copyFileAtomic(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return err
+	}
+	if mode == 0 {
+		mode = 0o600
+	}
+	return writeFileAtomic(dst, data, mode)
+}
+
+// ensureLinkedPersistentDir links linkPath -> targetDir, first ensuring targetDir exists
+// and losslessly migrating any real (non-link) directory contents at linkPath into targetDir.
+// If any migration step fails, linkPath is left untouched so user session data is never lost.
+func ensureLinkedPersistentDir(targetDir, linkPath string) error {
+	absTarget, err := filepath.Abs(targetDir)
+	if err != nil {
+		absTarget = filepath.Clean(targetDir)
+	}
+	if isSameLinkedTarget(absTarget, linkPath) {
+		return nil
+	}
+	if err := os.MkdirAll(absTarget, 0o700); err != nil {
+		return err
+	}
+	isLink, info, lerr := isReparseOrSymlink(linkPath)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
+			return ensureSymlink(absTarget, linkPath)
+		}
+		return lerr
+	}
+	if !isLink && info.IsDir() {
+		if canonicalDirKey(absTarget) == canonicalDirKey(linkPath) {
+			return nil
+		}
+		if err := mergeDirInto(linkPath, absTarget); err != nil {
+			return fmt.Errorf("migrate staged dir %s into %s: %w", linkPath, absTarget, err)
+		}
+	}
+	return ensureSymlink(absTarget, linkPath)
+}
+
+// mergeDirInto moves missing or strictly newer entries from srcDir into dstDir without
+// deleting srcDir if any entry fails. SQLite databases (.db/.sqlite/.sqlite3) are migrated
+// atomically with their -wal/-shm sidecars so database files are never mismatched.
+func mergeDirInto(srcDir, dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	names := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		names[e.Name()] = struct{}{}
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if base, ok := sqliteSidecarBase(name); ok {
+			if _, hasBase := names[base]; hasBase {
+				continue
+			}
+		}
+		srcPath := filepath.Join(srcDir, name)
+		dstPath := filepath.Join(dstDir, name)
+
+		isLink, info, err := isReparseOrSymlink(srcPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if isLink {
+			if _, dstErr := os.Lstat(dstPath); os.IsNotExist(dstErr) {
+				if err := os.Rename(srcPath, dstPath); err != nil {
+					if target, rerr := os.Readlink(srcPath); rerr == nil {
+						_ = ensureSymlink(target, dstPath)
+					}
+				}
+			}
+			continue
+		}
+		if info.IsDir() {
+			dstLink, dstInfo, dstErr := isReparseOrSymlink(dstPath)
+			if os.IsNotExist(dstErr) {
+				if err := os.Rename(srcPath, dstPath); err == nil {
+					continue
+				}
+				if err := mergeDirInto(srcPath, dstPath); err != nil {
+					return err
+				}
+				continue
+			}
+			if dstErr != nil {
+				return dstErr
+			}
+			if !dstLink && dstInfo.IsDir() {
+				if err := mergeDirInto(srcPath, dstPath); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if isSQLiteMainFile(name) {
+			if err := migrateSQLiteGroup(srcDir, dstDir, name); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := migrateRegularFile(srcPath, dstPath, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isSQLiteMainFile(name string) bool {
+	low := strings.ToLower(name)
+	return strings.HasSuffix(low, ".db") || strings.HasSuffix(low, ".sqlite") || strings.HasSuffix(low, ".sqlite3")
+}
+
+func sqliteSidecarBase(name string) (string, bool) {
+	low := strings.ToLower(name)
+	for _, sfx := range []string{"-wal", "-shm"} {
+		if strings.HasSuffix(low, sfx) {
+			base := name[:len(name)-len(sfx)]
+			if isSQLiteMainFile(base) {
+				return base, true
+			}
+		}
+	}
+	return "", false
+}
+
+func sqliteGroupModTime(dir, base string) (time.Time, bool) {
+	var latest time.Time
+	exists := false
+	for _, sfx := range []string{"", "-wal", "-shm"} {
+		info, err := os.Stat(filepath.Join(dir, base+sfx))
+		if err != nil {
+			continue
+		}
+		if sfx == "" {
+			exists = true
+		}
+		if info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+	}
+	return latest, exists
+}
+
+func migrateSQLiteGroup(srcDir, dstDir, base string) error {
+	srcMain := filepath.Join(srcDir, base)
+	srcInfo, err := os.Stat(srcMain)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dstMain := filepath.Join(dstDir, base)
+	if dstInfo, derr := os.Stat(dstMain); derr == nil && os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
+	srcMod, _ := sqliteGroupModTime(srcDir, base)
+	dstMod, dstExists := sqliteGroupModTime(dstDir, base)
+	if dstExists && !srcMod.After(dstMod) {
+		return nil
+	}
+	// Move the main DB file first so destination WAL/SHM is never stripped if the main move fails.
+	if err := moveFile(srcMain, dstMain, srcInfo); err != nil {
+		return err
+	}
+	for _, sfx := range []string{"-wal", "-shm"} {
+		srcSide := filepath.Join(srcDir, base+sfx)
+		dstSide := filepath.Join(dstDir, base+sfx)
+		info, err := os.Stat(srcSide)
+		if err == nil {
+			if err := moveFile(srcSide, dstSide, info); err != nil {
+				return err
+			}
+		} else if os.IsNotExist(err) && dstExists {
+			// Drop stale destination WAL/SHM when replacing with a newer checkpointed DB.
+			if rerr := os.Remove(dstSide); rerr != nil && !os.IsNotExist(rerr) {
+				return rerr
+			}
+		}
+	}
+	return nil
+}
+
+func migrateRegularFile(srcPath, dstPath string, srcInfo os.FileInfo) error {
+	dstInfo, err := os.Stat(dstPath)
+	if err == nil {
+		if os.SameFile(srcInfo, dstInfo) || !srcInfo.ModTime().After(dstInfo.ModTime()) {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return moveFile(srcPath, dstPath, srcInfo)
+}
+
+func moveFile(srcPath, dstPath string, srcInfo os.FileInfo) error {
+	if err := os.Rename(srcPath, dstPath); err == nil {
+		return nil
+	}
+	mode := os.FileMode(0o600)
+	if srcInfo != nil {
+		mode = srcInfo.Mode().Perm()
+	}
+	if err := copyFileAtomic(srcPath, dstPath, mode); err != nil {
+		return err
+	}
+	if srcInfo != nil {
+		_ = os.Chtimes(dstPath, srcInfo.ModTime(), srcInfo.ModTime())
+	}
+	return os.Remove(srcPath)
 }
 
 func pruneStaleDirs(parentDir, keepName string, maxKeep int) {

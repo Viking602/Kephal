@@ -323,3 +323,214 @@ func TestMidSessionAgentSwitchConvertsAndBridgesSession(t *testing.T) {
 		t.Fatalf("Turn 6 retry after failed handoff did not preserve full session context:\n%s", t6.Input)
 	}
 }
+
+type missingSessionRuntime struct {
+	mu            sync.Mutex
+	missingID     string
+	nextSessID    string
+	transientFail bool
+	turns         []capturedTurn
+}
+
+func (*missingSessionRuntime) Probe(context.Context) agent.Info { return agent.Info{Available: true} }
+
+func (r *missingSessionRuntime) Execute(_ context.Context, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+	r.mu.Lock()
+	r.turns = append(r.turns, capturedTurn{
+		Runtime:    spec.Thread.Runtime,
+		ProviderID: spec.Thread.ProviderID,
+		Model:      spec.Thread.Model,
+		Input:      spec.Run.Input,
+	})
+	missingID := r.missingID
+	nextSessID := r.nextSessID
+	transient := r.transientFail
+	r.mu.Unlock()
+
+	if transient {
+		return agent.Result(domain.Failed, "temporary network error")
+	}
+	if spec.Thread.ProviderID != "" && spec.Thread.ProviderID == missingID {
+		out := agent.Result(domain.Failed, "AGY could not resume conversation "+missingID+": Session not found")
+		out.SessionNotFound = true
+		return out
+	}
+	sid := spec.Thread.ProviderID
+	if sid == "" {
+		sid = nextSessID
+	}
+	if err := sink.Bound(sid, spec.Thread.Model); err != nil {
+		return agent.Result(domain.Failed, err.Error())
+	}
+	if err := sink.Started("turn-" + spec.Run.ID); err != nil {
+		return agent.Result(domain.Failed, err.Error())
+	}
+	_ = sink.Update(agent.Update{
+		ID:     "tool-1",
+		Kind:   "tool",
+		Title:  "Read internal/extensions/materializer.go",
+		Text:   "inspected symlinks",
+		Status: "completed",
+	})
+	_ = sink.Update(agent.Update{
+		ID:     "reply",
+		Kind:   "assistant",
+		Title:  "AGY",
+		Text:   "AGY reply for " + spec.Run.ID,
+		Status: "completed",
+	})
+	return agent.Result(domain.Completed, "")
+}
+
+func TestMissingProviderSessionRecoversWithTimelineHandoff(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	root := t.TempDir()
+	db, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	agyRT := &missingSessionRuntime{nextSessID: "agy-sess-old"}
+	a, err := New(ctx, root, db, map[string]agent.Adapter{"agy": agyRT}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		a.Wait()
+	}()
+
+	call := func(method, cmdID string, in, out any) {
+		t.Helper()
+		b, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.Handle(ctx, ipc.Request{Method: method, CommandID: cmdID, Params: b})
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if out != nil {
+			raw, err := json.Marshal(res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	waitRun := func(runID string, want domain.State) domain.Run {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			r, err := db.Run(runID)
+			if err == nil && r.State == want {
+				return r
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		r, _ := db.Run(runID)
+		t.Fatalf("run %s did not reach %s (got %s: %q)", runID, want, r.State, r.Detail)
+		return domain.Run{}
+	}
+
+	repo := createGitProject(t, root, "agy-recover")
+	var proj domain.Project
+	call("project.import", "imp-rec-1", ProjectParams{Path: repo}, &proj)
+	var thr domain.Thread
+	call("thread.create", "thr-rec-1", CreateParams{
+		ProjectID: proj.ID,
+		Title:     "CUA Integration Analysis",
+		Runtime:   "agy",
+		Model:     "gemini-4-neon",
+	}, &thr)
+
+	// Turn 1 establishes agy-sess-old.
+	var r1 domain.Run
+	call("run.send", "send-rec-1", TextParams{ThreadID: thr.ID, Text: "analyze CUA integration"}, &r1)
+	waitRun(r1.ID, domain.Completed)
+
+	// Simulate agy-sess-old disappearing locally before Turn 2.
+	agyRT.mu.Lock()
+	agyRT.missingID = "agy-sess-old"
+	agyRT.nextSessID = "agy-sess-fresh"
+	agyRT.mu.Unlock()
+
+	var r2 domain.Run
+	call("run.send", "send-rec-2", TextParams{ThreadID: thr.ID, Text: "continue implementing the plan"}, &r2)
+	waitRun(r2.ID, domain.Completed)
+
+	agyRT.mu.Lock()
+	turns := append([]capturedTurn(nil), agyRT.turns...)
+	agyRT.mu.Unlock()
+	if len(turns) != 3 {
+		t.Fatalf("expected 3 adapter calls (Turn 1, failed resume, recovered fresh session), got %d: %+v", len(turns), turns)
+	}
+	if turns[1].ProviderID != "agy-sess-old" {
+		t.Fatalf("expected Turn 2 first attempt to try agy-sess-old, got %+v", turns[1])
+	}
+	if turns[2].ProviderID != "" {
+		t.Fatalf("expected Turn 2 recovery attempt to start fresh session, got %+v", turns[2])
+	}
+	if !strings.Contains(turns[2].Input, `<session_handoff source_agent="AGY" target_agent="AGY">`) ||
+		!strings.Contains(turns[2].Input, "previous native session could not be resumed") ||
+		!strings.Contains(turns[2].Input, "analyze CUA integration") ||
+		!strings.Contains(turns[2].Input, "Read internal/extensions/materializer.go") ||
+		!strings.Contains(turns[2].Input, "<latest_user_message>\ncontinue implementing the plan\n</latest_user_message>") {
+		t.Fatalf("recovery prompt missing expected conversation history:\n%s", turns[2].Input)
+	}
+
+	gotThr, err := db.Thread(thr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotThr.ProviderID != "agy-sess-fresh" || gotThr.RuntimeSessions["agy"] != "agy-sess-fresh" {
+		t.Fatalf("expected thread rebound to agy-sess-fresh, got %+v", gotThr)
+	}
+
+	snap, err := db.Snapshot(ctx, thr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundNotice := false
+	for _, e := range snap.Timeline {
+		if e.RunID == r2.ID && e.Kind == "event" && e.Title == "status" && strings.Contains(e.Text, "agy-sess-old") {
+			foundNotice = true
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected session recovery notice in timeline, got %+v", snap.Timeline)
+	}
+
+	// Turn 3 natively resumes agy-sess-fresh without handoff XML.
+	var r3 domain.Run
+	call("run.send", "send-rec-3", TextParams{ThreadID: thr.ID, Text: "run final verification"}, &r3)
+	waitRun(r3.ID, domain.Completed)
+
+	agyRT.mu.Lock()
+	t3 := agyRT.turns[3]
+	agyRT.transientFail = true
+	agyRT.mu.Unlock()
+	if t3.ProviderID != "agy-sess-fresh" || strings.Contains(t3.Input, "<session_handoff") {
+		t.Fatalf("expected Turn 3 native resume without handoff wrapper, got %+v", t3)
+	}
+
+	// Turn 4 transient failure (SessionNotFound=false) must NOT clear agy-sess-fresh.
+	var r4 domain.Run
+	call("run.send", "send-rec-4", TextParams{ThreadID: thr.ID, Text: "ping"}, &r4)
+	waitRun(r4.ID, domain.Failed)
+	gotThr, err = db.Thread(thr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotThr.ProviderID != "agy-sess-fresh" {
+		t.Fatalf("transient failure must preserve ProviderID, got %+v", gotThr)
+	}
+}

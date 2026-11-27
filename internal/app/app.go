@@ -22,6 +22,7 @@ const (
 )
 
 type App struct {
+	appCtx        context.Context
 	dataDir       string
 	db            *store.Store
 	adapters      map[string]agent.Adapter
@@ -48,6 +49,8 @@ type App struct {
 	probeSaveMu   sync.Mutex
 	probeCache    map[string]cachedProbe
 	probeInFlight map[string]*probeCall
+	quotaInFlight map[string]*probeCall
+	quotaSync     *quotaSyncState
 }
 
 type cachedProbe struct {
@@ -60,6 +63,7 @@ type probeCall struct {
 	done        chan struct{}
 	configHash  string
 	force       bool
+	fetchQuota  bool
 	manualQuota bool
 	info        agent.Info
 }
@@ -78,7 +82,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		slog.Warn("load extension settings, using defaults", "error", err)
 		extSettings = domain.DefaultExtensionSettings()
 	}
-	a := &App{dataDir: dataDir, db: db, adapters: adapters, settings: settings, extensions: extSettings, cancel: cancel,
+	a := &App{appCtx: ctx, dataDir: dataDir, db: db, adapters: adapters, settings: settings, extensions: extSettings, cancel: cancel,
 		active: make(map[string]chan agent.Control), done: make(chan struct{}),
 		terminals:     terminals{sessions: make(map[string]*terminalSession)},
 		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
@@ -91,7 +95,9 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		judge:         judge.NewManager(dataDir),
 		board:         newBoardStore(dataDir),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
-		probeInFlight: make(map[string]*probeCall)}
+		probeInFlight: make(map[string]*probeCall),
+		quotaInFlight: make(map[string]*probeCall),
+		quotaSync:     newQuotaSyncState()}
 	a.tern.SetConfig(settings.CLITerminal)
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
 	a.relay.MaybeAutoStart(ctx)

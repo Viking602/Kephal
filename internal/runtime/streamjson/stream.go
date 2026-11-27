@@ -183,6 +183,22 @@ func (a Adapter) Probe(parent context.Context) agent.Info {
 	return a.ProbeWith(parent, domain.RuntimeConfig{})
 }
 
+// ProbeQuota runs only the codec's StatusProber (without re-running --version,
+// latest-version lookup, or model/command discovery) for fast quota refreshes.
+func (a Adapter) ProbeQuota(parent context.Context, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo) {
+	sp, ok := a.Codec.(StatusProber)
+	if !ok {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
+	defer cancel()
+	resolved, err := a.resolve(cfg)
+	if err != nil {
+		return nil, nil
+	}
+	return sp.ProbeStatus(ctx, resolved, cfg)
+}
+
 func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) agent.Info {
 	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()

@@ -312,7 +312,7 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 	})
 }
 
-func (s *desktop) noticeBar(c *ui.Context, p palette) {
+func (s *desktop) connectionBanner(c *ui.Context, p palette) {
 	now := c.Now()
 	if !s.connected && !s.starting {
 		s.wasDisconnected = true
@@ -384,8 +384,18 @@ func (s *desktop) noticeBar(c *ui.Context, p palette) {
 			}
 		})
 	}
+}
+
+func (s *desktop) noticeBar(c *ui.Context, p palette) {
+	s.connectionBanner(c, p)
 
 	if s.notice == "" {
+		return
+	}
+	if s.settings {
+		// Unify all Settings alerts into the top drop-down toast so Settings layout never jumps.
+		s.pushWarningToast(s.notice)
+		s.notice = ""
 		return
 	}
 	noticeBg := p.Canvas
@@ -1370,16 +1380,18 @@ func (s *desktop) splitInboxThreads(query string) (active, settled []domain.Thre
 
 func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread, query string, now time.Time) {
 	open := query != "" || !s.prefs.SettledCollapsed
-	ui.Column(c.Key("settled-section")).Shrink(0).FillWidth().
+	reduceMotion := s.reduceMotion(c)
+	sec := ui.Column(c.Key("settled-section")).Shrink(0).FillWidth().
 		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
-		Padding(6, 6, 4, 6).Gap(4).Children(func() {
+		Padding(6, 6, 4, 6)
+	prog := s.animatedDisclosureProgress(sec, "settled-fold", open, reduceMotion)
+	sec.Children(func() {
 		hdrLabel := fmt.Sprintf("%s · %d", s.tr("Settled"), len(items))
 		hdr := ui.ButtonBase(c.Key("settled-toggle")).Label(s.tr("Settled")).FillWidth().Height(28).
 			Padding(0, 8).Gap(6).Radius(8).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 		if hdr.Hovered() {
 			hdr.Background(p.SidebarRowHover)
 		}
-		prog := hdr.Animate("settled-fold", boolToF32(open), 200*time.Millisecond)
 		hdr.Children(func() {
 			ui.Text(c, hdrLabel).FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 			ui.Spacer(c)
@@ -1387,15 +1399,17 @@ func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread
 				Shrink(0).Rotate(90 * prog)
 		}).OnClick(func() { s.prefs.SettledCollapsed = !s.prefs.SettledCollapsed })
 
-		if open {
-			ui.Scroll(c.Key("settled-scroll")).MaxHeight(220).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Gap(1).Opacity(0.86).Children(func() {
-					for _, thread := range items {
-						s.settledRow(c, p, thread, now)
-					}
+		s.animatedDisclosureBody(c, sec, "settled-list", open, prog, func() {
+			ui.Box(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
+				ui.Scroll(c.Key("settled-scroll")).MaxHeight(220).FillWidth().Children(func() {
+					ui.Column(c).FillWidth().Gap(1).Opacity(0.86).Children(func() {
+						for _, thread := range items {
+							s.settledRow(c, p, thread, now)
+						}
+					})
 				})
 			})
-		}
+		})
 	})
 }
 
@@ -1977,17 +1991,20 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 	if p.Nebula {
 		// Spec 5.9, 30-command-palette: 600px opaque Nebula modal, 48px search header + Esc,
 		// 10.5/650 group headers, 34px rows, 30px keyboard footer.
+		reduceMotion := s.reduceMotion(c)
 		ui.Overlay(c.Key("command-palette"), func() {
 			ov := ui.Column(c.Key("command-palette-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
 				Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).
-				AlignItems(ui.Center).Justify(ui.Start).Padding(110, 20, 20, 20)
+				AlignItems(ui.Center).Justify(ui.Start).Padding(110, 20, 20, 20).
+				Transition(settingsScrimTransition(p, reduceMotion))
 			if ov.OverlayShortcut(0, ui.KeyEscape) {
 				s.paletteOpen = false
 			}
 			ov.Children(func() {
 				card := ui.Column(c.Key("command-palette-card")).Width(600).MaxWidth(600).Radius(16).
 					Material(liquidDialogMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
-					Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip()
+					Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().
+					Transition(settingsModalTransition(p, reduceMotion))
 				if card.PressedOutside() {
 					s.paletteOpen = false
 				}
@@ -2218,16 +2235,19 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 	}
 	if p.Nebula {
 		if s.needsConfirm {
+			reduceMotion := s.reduceMotion(c)
 			ui.Overlay(c.Key("confirm-modal"), func() {
 				ov := ui.Column(c.Key("confirm-modal-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
-					Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).Center().Padding(20)
+					Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).Center().Padding(20).
+					Transition(settingsScrimTransition(p, reduceMotion))
 				if ov.OverlayShortcut(0, ui.KeyEscape) {
 					s.needsConfirm = false
 				}
 				ov.Children(func() {
 					card := ui.Column(c.Key("confirm-modal-card")).Width(440).MaxWidth(440).Padding(20).Gap(14).Radius(18).
 						Material(liquidDialogMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
-						Shadow(0, 30, 80, 0, liquidGlassShadow(p))
+						Shadow(0, 30, 80, 0, liquidGlassShadow(p)).
+						Transition(settingsModalTransition(p, reduceMotion))
 					if card.PressedOutside() {
 						s.needsConfirm = false
 					}

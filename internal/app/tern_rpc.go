@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"vortex/internal/domain"
@@ -55,9 +56,17 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		norm := domain.NormalizeCLITerminalConfig(p)
+		if norm.Host != domain.CLITermHostBuiltin && norm.Host != domain.CLITermHostCustom {
+			for _, opt := range tern.DetectTerminalHostOptions(norm) {
+				if opt.ID == norm.Host && !opt.Available {
+					return nil, fmt.Errorf("terminal %q is not installed", opt.Name)
+				}
+			}
+		}
 		a.mu.Lock()
 		next := a.settings.Clone()
-		next.CLITerminal = domain.NormalizeCLITerminalConfig(p)
+		next.CLITerminal = norm
 		if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
 			a.mu.Unlock()
 			return nil, err

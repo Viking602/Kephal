@@ -38,6 +38,15 @@ func Open(ctx context.Context, dir string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// EmitEvent records a global daemon event (such as QuotaUpdated) and wakes
+// connected UI event followers.
+func (s *Store) EmitEvent(ctx context.Context, kind, source string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		_, err := event(tx, kind, source, "", "", 0)
+		return err
+	})
+}
+
 func (s *Store) Signal() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()

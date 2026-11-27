@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"vortex/internal/app"
 	"vortex/internal/domain"
@@ -35,6 +34,14 @@ type cliSettingsUIState struct {
 	cachedShellLabel string
 	cachedShellPath  string
 	cachedLaunchPrev string
+}
+
+func cliHostSelectable(h domain.CLITerminalHostOption) bool {
+	return h.Available || h.ID == domain.CLITermHostBuiltin || h.ID == domain.CLITermHostCustom
+}
+
+func cliShellSelectable(sh domain.CLIShellOption) bool {
+	return sh.Available || sh.ID == domain.CLIShellAuto || sh.ID == domain.CLIShellCustom
 }
 
 func (s *desktop) ensureCLICapsDefaults() {
@@ -225,7 +232,7 @@ func (s *desktop) loadCLITerminalConfig(force bool) {
 		s.cliTerm.loading = false
 		s.cliTerm.loaded = true
 		if err != nil {
-			s.cliTerm.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		out.Config = domain.NormalizeCLITerminalConfig(out.Config)
@@ -234,6 +241,13 @@ func (s *desktop) loadCLITerminalConfig(force bool) {
 		s.runtimeSettings.CLITerminal = out.Config
 		s.settingsDraft.CLITerminal = out.Config
 		s.invalidateCLIPreviewCache()
+		if force {
+			msg := "Rescanned terminal & shell environments"
+			if s.isZH() {
+				msg = "已重新检测本地终端与 Shell 环境"
+			}
+			s.pushSaveToast(msg)
+		}
 	})
 }
 
@@ -321,7 +335,7 @@ func (s *desktop) saveCLITerminalConfig(next domain.CLITerminalConfig) {
 		}
 		s.cliTerm.saving = false
 		if err != nil {
-			s.cliTerm.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		out.Config = domain.NormalizeCLITerminalConfig(out.Config)
@@ -398,9 +412,8 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 	})
 
 	if s.cliTerm.err != "" {
-		s.settingsErrorAlert(c, p, "cli-term-err-dismiss", s.cliTerm.err, func() {
-			s.cliTerm.err = ""
-		})
+		s.pushErrorToast(s.cliTerm.err)
+		s.cliTerm.err = ""
 	}
 
 	// ── Group 1: Managed Terminal Host Program (uniform fixed-size grid, zero checkmark, instant 1-frame switch) ──
@@ -423,7 +436,8 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 					for _, hOpt := range rowHosts {
 						h := hOpt
 						selected := draft.Host == h.ID
-						dimmed := !h.Available && h.ID != domain.CLITermHostCustom && !selected
+						unavailable := !cliHostSelectable(h)
+						dimmed := unavailable && !selected
 						name := h.Name
 						desc := h.Desc
 						if zh {
@@ -438,11 +452,17 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 						card := ui.ButtonBase(c.Key("cli-host-opt-"+h.ID)).Label(name).
 							Grow(1).Basis(0).MinWidth(0).Height(hostCardH).Clip().
 							Padding(11, 13).Gap(5).Radius(11).
-							Column().AlignItems(ui.Start).Justify(ui.Start).Cursor(ui.CursorPointer)
+							Column().AlignItems(ui.Start).Justify(ui.Start).
+							Disabled(dimmed)
+						if dimmed {
+							card.Cursor(ui.CursorNotAllowed).Opacity(0.56)
+						} else {
+							card.Cursor(ui.CursorPointer)
+						}
 						switch {
 						case selected:
 							card.Background(settingsGlassActivePillBg(p)).Border(1.5, p.Accent)
-						case card.Hovered():
+						case !dimmed && card.Hovered():
 							card.Background(settingsGlassHoverBg(p)).Border(1.5, p.BorderStrong)
 						default:
 							card.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1.5, p.BorderSubtle)
@@ -512,7 +532,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 								ui.Text(c, h.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").FillWidth().Shrink(0)
 							}
 						}).OnClick(func() {
-							if s.cliTerm.draft.Host == h.ID {
+							if unavailable || s.cliTerm.draft.Host == h.ID {
 								return
 							}
 							next := s.cliTerm.draft
@@ -613,7 +633,8 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 						for _, shOpt := range rowShells {
 							sh := shOpt
 							selected := draft.Shell == sh.ID
-							dimmed := !sh.Available && sh.ID != domain.CLIShellCustom && !selected
+							unavailable := !cliShellSelectable(sh)
+							dimmed := unavailable && !selected
 							name := sh.Name
 							if zh && sh.NameZH != "" {
 								name = sh.NameZH
@@ -621,11 +642,16 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 							pill := ui.ButtonBase(c.Key("cli-shell-opt-"+sh.ID)).Label(name).
 								Grow(1).Basis(0).MinWidth(0).Height(shellCardH).Clip().
 								Padding(0, 11).Gap(7).Radius(9).AlignItems(ui.Center).Justify(ui.Start).
-								Cursor(ui.CursorPointer)
+								Disabled(dimmed)
+							if dimmed {
+								pill.Cursor(ui.CursorNotAllowed).Opacity(0.56)
+							} else {
+								pill.Cursor(ui.CursorPointer)
+							}
 							switch {
 							case selected:
 								pill.Background(settingsGlassActivePillBg(p)).Border(1.5, p.Accent)
-							case pill.Hovered():
+							case !dimmed && pill.Hovered():
 								pill.Background(settingsGlassHoverBg(p)).Border(1.5, p.BorderStrong)
 							default:
 								pill.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1.5, p.BorderSubtle)
@@ -645,8 +671,15 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 									fw = 640
 								}
 								ui.Text(c, name).FontSize(12.5).FontWeight(fw).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								if unavailable {
+									lbl := "Not found"
+									if zh {
+										lbl = "未安装"
+									}
+									ui.Text(c, lbl).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+								}
 							}).OnClick(func() {
-								if s.cliTerm.draft.Shell == sh.ID {
+								if unavailable || s.cliTerm.draft.Shell == sh.ID {
 									return
 								}
 								next := s.cliTerm.draft
@@ -775,38 +808,7 @@ func (s *desktop) cliStyledTextField(c *ui.Context, p palette, key string, val *
 }
 
 func (s *desktop) cliAnimatedDisclosure(c *ui.Context, p palette, key string, open, reduceMotion bool, content func()) {
-	root := ui.Column(c.Key(key + "-root")).FillWidth().Gap(0)
-	var prog float32
-	if reduceMotion || p.Transition.Duration < 0 {
-		prog = root.Jump(key, boolToF32(open))
-	} else {
-		dur := 150 * time.Millisecond
-		ease := ui.EaseOut
-		if open {
-			dur = 175 * time.Millisecond
-		}
-		prog = root.AnimateWith(key, boolToF32(open), dur, ease)
-	}
-	root.Children(func() {
-		if !open && prog <= 0.001 {
-			return
-		}
-		clip := ui.Column(c.Key(key + "-clip")).FillWidth().Shrink(0)
-		var inner ui.Element
-		clip.Children(func() {
-			inner = ui.Column(c.Key(key + "-inner")).FillWidth().Shrink(0).Padding(4, 0, 0, 0)
-			if prog < 0.999 {
-				inner.Translate(0, -(1-prog)*6)
-			}
-			inner.Children(content)
-		})
-		if prog < 0.999 {
-			clip.Clip()
-			if h := inner.Bounds().H; h > 0 {
-				clip.Height(h * prog)
-			} else if !open {
-				clip.Height(0)
-			}
-		}
+	s.animatedDisclosure(c, key, open, reduceMotion || p.Transition.Duration < 0, func() {
+		ui.Column(c).FillWidth().Padding(4, 0, 0, 0).Children(content)
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -137,8 +138,26 @@ func mergeLiveQuota(existing *agent.QuotaInfo, incoming agent.QuotaInfo, now tim
 			return
 		}
 		k := quotaBucketKey(b)
-		if _, seen := byKey[k]; !seen {
+		if prev, seen := byKey[k]; !seen {
 			order = append(order, k)
+		} else {
+			// Preserve richer metadata from earlier probes when a live stream
+			// notification only reports partial bucket fields (e.g. omitting window duration).
+			if b.WindowMinutes == 0 && prev.WindowMinutes > 0 {
+				b.WindowMinutes = prev.WindowMinutes
+				if b.Label == "" || b.Label == "Quota" {
+					b.Label = prev.Label
+				}
+			}
+			if b.Group == "" && prev.Group != "" {
+				b.Group = prev.Group
+			}
+			if b.ResetsAt == 0 && prev.ResetsAt > nowUnix {
+				b.ResetsAt = prev.ResetsAt
+			}
+			if b.Description == "" && prev.Description != "" {
+				b.Description = prev.Description
+			}
 		}
 		byKey[k] = b
 	}
@@ -227,9 +246,35 @@ func sameManualAGYAccount(cur, prev *agent.AccountInfo) bool {
 	return true
 }
 
-// retainManualAGYQuota keeps unexpired manually fetched AGY quota buckets across
-// non-manual probes (which never run `agy -p /usage`) and transient manual-refresh
-// errors, while dropping cached quota on explicit sign-out or account change.
+// quotaMeaningfullyChanged reports whether two QuotaInfo snapshots differ in
+// user-visible fields (buckets, credits, reset credits, unlimited flag, or note).
+func quotaMeaningfullyChanged(prev, next *agent.QuotaInfo) bool {
+	if prev == nil && next == nil {
+		return false
+	}
+	if prev == nil || next == nil {
+		return true
+	}
+	if prev.Credits != next.Credits || prev.Unlimited != next.Unlimited ||
+		prev.ResetCredits != next.ResetCredits || prev.Note != next.Note ||
+		len(prev.Buckets) != len(next.Buckets) {
+		return true
+	}
+	for i := range prev.Buckets {
+		a, b := prev.Buckets[i], next.Buckets[i]
+		if a.ID != b.ID || a.Group != b.Group || a.Label != b.Label ||
+			a.ResetsAt != b.ResetsAt || a.WindowMinutes != b.WindowMinutes ||
+			math.Round(a.UsedPercent*10) != math.Round(b.UsedPercent*10) {
+			return true
+		}
+	}
+	return false
+}
+
+// retainManualAGYQuota keeps unexpired AGY quota buckets across non-quota probes
+// and transient refresh errors, while dropping cached quota on explicit sign-out
+// or account change. Only explicit manual refreshes attach transient error notes
+// alongside retained buckets.
 func retainManualAGYQuota(info *agent.Info, previous agent.Info, now time.Time, manualQuota bool) {
 	if !info.Available {
 		return

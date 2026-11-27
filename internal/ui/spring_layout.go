@@ -126,6 +126,8 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 	wsProg := panelRevealProgress(body, "atelier-ws-open", wsOpen, reduceMotion, resetPanels)
 	subOpen := s.subagentPanelOpen && found && !s.composingNew && s.workbench.mode == ""
 	subProg := panelRevealProgress(body, "atelier-sub-open", subOpen, reduceMotion, resetPanels)
+	sbDrawerOpen := !canDockExpanded && s.narrowSidebarDrawerOpen
+	sbDrawerProg := panelRevealProgress(body, "atelier-sb-drawer-open", sbDrawerOpen, reduceMotion, resetPanels)
 
 	stageW := max(winW-curSideW-atelierBodyChromeWidth, 0)
 	wsCanDock, wsMinMainPct, wsMaxMainPct := atelierWorkspaceSplitBounds(stageW)
@@ -238,20 +240,24 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 
 		// Floating expanded sidebar drawer when the window is narrower than atelierExpandedMinWindow
 		// and the user explicitly toggles the sidebar open from the 48px icon rail.
-		if !canDockExpanded && s.narrowSidebarDrawerOpen {
-			scrimCol := ui.RGBA(12, 16, 28, 0.18)
+		if !canDockExpanded && sbDrawerProg > 0.005 {
+			scrimCol := ui.RGBA(12, 16, 28, 0.18*sbDrawerProg)
 			if p.Dark {
-				scrimCol = ui.RGBA(0, 0, 0, 0.42)
+				scrimCol = ui.RGBA(0, 0, 0, 0.42*sbDrawerProg)
 			}
 			drawerW := clampF32(s.prefs.Sidebar, sidebarMinWidth, max(sidebarMinWidth, min(float32(300), winW-120)))
 			ui.Box(c.Key("atelier-sb-overlay-layer")).Absolute().Top(10).Bottom(10).Left(10).Right(10).Children(func() {
 				ui.Box(c.Key("atelier-sb-overlay-scrim")).Fill().Radius(14).Background(scrimCol).
 					OnClick(func() { s.narrowSidebarDrawerOpen = false })
-				ui.Box(c.Key("atelier-sb-overlay-card")).Absolute().Top(0).Bottom(0).Left(0).
+				card := ui.Box(c.Key("atelier-sb-overlay-card")).Absolute().Top(0).Bottom(0).Left(0).
 					Width(drawerW).MinHeight(0).Radius(14).Clip().
 					Background(p.PanelOpaque).
 					Border(1, chrome.SidebarBorder).
-					Shadow(0, 14, 34, 0, chrome.SidebarShadow).Children(func() {
+					Shadow(0, 14, 34, 0, chrome.SidebarShadow)
+				if sbDrawerProg < 0.999 {
+					card.Translate(-(1-sbDrawerProg)*28, 0).Opacity(clampF32(sbDrawerProg*1.25, 0, 1))
+				}
+				card.Children(func() {
 					s.atelierExpandedSidebar(c, p, chrome, t, found, false)
 				})
 			})

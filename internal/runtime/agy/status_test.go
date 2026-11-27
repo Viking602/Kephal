@@ -152,13 +152,15 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
 		t.Fatal(err)
 	}
 
-	acc, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(t.Context()), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
+	acc, quota := (Codec{}).ProbeStatus(agent.WithQuotaProbe(t.Context()), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
 	if acc == nil || !acc.LoggedIn || acc.Email != "dev@example.test" || acc.Plan != "Google AI Pro" {
 		t.Fatalf("expected CLI probe enriched from settings.json, got account=%+v", acc)
 	}
 	if quota == nil || len(quota.Buckets) != 1 || math.Abs(quota.Buckets[0].UsedPercent-40.0) > 0.01 {
 		t.Fatalf("expected CLI quota buckets, got quota=%+v", quota)
 	}
+	// Verify ACPAdapter implements agent.QuotaProber for lightweight quota-only refreshes.
+	var _ agent.QuotaProber = NewACPAdapter(cli)
 }
 
 func TestProbeStatusCLINotSignedIn(t *testing.T) {

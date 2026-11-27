@@ -1026,11 +1026,13 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 
 	zh := s.isZH()
 	moreKey := "sub-more-" + items[0].ID
-	overflowCollapsed := len(items) > 5 && !v.expanded[moreKey]
-	visibleCount := len(items)
-	if overflowCollapsed {
-		visibleCount = 4
+	hasOverflow := len(items) > 5
+	overflowExpanded := hasOverflow && v.expanded[moreKey]
+	baseCount := len(items)
+	if hasOverflow {
+		baseCount = 4
 	}
+	reduceMotion := s.reduceMotion(c)
 
 	groupBg := p.Surface.Alpha(0.50)
 	groupBorder := p.BorderSubtle
@@ -1059,9 +1061,14 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 		}
 	}
 
-	ui.Column(c.Key("sub-group-"+items[0].ID)).FillWidth().MaxWidth(760).
+	groupEl := ui.Column(c.Key("sub-group-"+items[0].ID)).FillWidth().MaxWidth(760).
 		Padding(5, 6, 5, 6).Gap(2).Radius(10).
-		Background(groupBg).Border(1, groupBorder).Children(func() {
+		Background(groupBg).Border(1, groupBorder)
+	overProg := float32(0)
+	if hasOverflow {
+		overProg = s.animatedDisclosureProgress(groupEl, moreKey+"-fold", overflowExpanded, reduceMotion)
+	}
+	groupEl.Children(func() {
 		// Compact single-line group header
 		ui.Row(c).FillWidth().Height(26).Padding(0, 4, 1, 5).Gap(6).AlignItems(ui.Center).Children(func() {
 			icCol := p.IconMuted
@@ -1118,18 +1125,23 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 		})
 
 		// Compact 1-line subagent rows
-		for i := 0; i < visibleCount; i++ {
+		for i := 0; i < baseCount; i++ {
 			s.subagentCompactRow(c, p, t, items[i], infos[i], now, true)
 		}
 
-		// Overflow toggle when >5 subagents
-		if len(items) > 5 {
-			rem := len(items) - 4
+		// Overflow toggle when >5 subagents (smooth height/opacity disclosure + rotating chevron)
+		if hasOverflow {
+			s.animatedDisclosureBody(c, groupEl, moreKey+"-body", overflowExpanded, overProg, func() {
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for i := baseCount; i < len(items); i++ {
+						s.subagentCompactRow(c, p, t, items[i], infos[i], now, true)
+					}
+				})
+			})
+			rem := len(items) - baseCount
 			toggleLbl := fmt.Sprintf(s.tr("Show %d more subagents"), rem)
-			toggleIc := lucide.ChevronDown()
-			if !overflowCollapsed {
+			if overflowExpanded {
 				toggleLbl = s.tr("Collapse subagents")
-				toggleIc = lucide.ChevronUp()
 			}
 			moreBtn := ui.ButtonBase(c.Key(moreKey)).Label(toggleLbl).
 				Height(26).Padding(0, 7).Gap(5).Radius(6).AlignSelf(ui.Start).
@@ -1139,7 +1151,7 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 				moreBtn.Background(p.SurfaceHover)
 			}
 			moreBtn.Children(func() {
-				ui.Icon(c, toggleIc).Size(12, 12).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+				ui.Icon(c, lucide.ChevronDown()).Size(12, 12).FontSize(12).TextColor(p.TextMuted).Shrink(0).Rotate(180 * overProg)
 				ui.Text(c, toggleLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 			}).OnClick(func() {
 				v.toggleTimelineDetails(moreKey)

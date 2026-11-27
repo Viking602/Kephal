@@ -2,6 +2,7 @@ package agy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -326,7 +327,12 @@ func (a *ACPAdapter) executeAttempt(
 			if ctx.Err() != nil {
 				return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 			}
-			return agent.Result(domain.Failed, err.Error()), false
+			out := agent.Result(domain.Failed, err.Error())
+			var notFound sessionNotFoundError
+			if errors.As(err, &notFound) {
+				out.SessionNotFound = true
+			}
+			return out, false
 		}
 	}
 
@@ -348,6 +354,13 @@ func (a *ACPAdapter) executeAttempt(
 	return outcome, false
 }
 
+// sessionNotFoundError marks an openSession failure caused by a missing local session so
+// the app layer can transparently recover on a fresh session with conversation handoff.
+type sessionNotFoundError struct{ err error }
+
+func (e sessionNotFoundError) Error() string { return e.err.Error() }
+func (e sessionNotFoundError) Unwrap() error { return e.err }
+
 // openSession resumes the thread's AGY conversation (falling back to session/load, whose
 // history replay is discarded because no turn is attached yet) or starts a new one.
 func (a *ACPAdapter) openSession(ctx context.Context, conn *acpConn, sessionID, cwd string, mcpServers []any) error {
@@ -367,7 +380,11 @@ func (a *ACPAdapter) openSession(ctx context.Context, conn *acpConn, sessionID, 
 			var loadErr error
 			raw, loadErr = conn.callRaw(callCtx, "session/load", params)
 			if loadErr != nil {
-				return fmt.Errorf("AGY could not resume conversation %s: %v (load: %v)", sessionID, err, loadErr)
+				baseErr := fmt.Errorf("AGY could not resume conversation %s: %v (load: %v)", sessionID, err, loadErr)
+				if isSessionNotFound(err) || isSessionNotFound(loadErr) {
+					return sessionNotFoundError{err: baseErr}
+				}
+				return baseErr
 			}
 		}
 		conn.applySessionResult(raw)

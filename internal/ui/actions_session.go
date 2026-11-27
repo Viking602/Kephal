@@ -165,7 +165,11 @@ func (s *desktop) callWithNotice(method string, args, result any, reportNotice b
 		}
 		s.post(func() {
 			if err != nil && reportNotice {
-				s.notice = err.Error()
+				if s.settings {
+					s.pushErrorToast(err.Error())
+				} else {
+					s.notice = err.Error()
+				}
 			}
 			if after != nil {
 				after(err)

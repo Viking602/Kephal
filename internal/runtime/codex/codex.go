@@ -312,6 +312,45 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	info.Models = models
 	info.Commands = agent.DiscoverRuntimeCommands("codex", "", skills)
 
+	info.Account, info.Quota, info.Diagnostic = probeCodexAccountAndQuota(ctx, rpc, env)
+
+	verWg.Wait()
+	if verErr != nil {
+		info.Diagnostic = "Could not read the Codex CLI version."
+		return info
+	}
+	info.Version = ver
+	info.LatestVersion = latestVer
+	info.UpdateAvailable = agent.IsNewerVersion(ver, latestVer)
+	info.Available = true
+	return info
+}
+
+// ProbeQuota refreshes Codex account and rate-limit quota directly over the
+// official app-server RPC without re-running --version, model/list, or skills/list.
+func (a Adapter) ProbeQuota(parent context.Context, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo) {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	defer cancel()
+	resolved, err := a.resolve(cfg)
+	if err != nil {
+		return nil, nil
+	}
+	probeArgs := append(append([]string(nil), resolved.PrefixArgs...), "app-server", "--listen", "stdio://")
+	env := codexEnv(cfg.Env)
+	p, err := stdio.Open(ctx, resolved.Path, "", probeArgs, env)
+	if err != nil {
+		return nil, nil
+	}
+	defer p.Close()
+	rpc := connect(ctx, p)
+	if err := initialize(ctx, rpc); err != nil {
+		return nil, nil
+	}
+	acc, quota, _ := probeCodexAccountAndQuota(ctx, rpc, env)
+	return acc, quota
+}
+
+func probeCodexAccountAndQuota(ctx context.Context, client *rpc, env []string) (*agent.AccountInfo, *agent.QuotaInfo, string) {
 	statusCtx, cancelStatus := context.WithTimeout(ctx, 10*time.Second)
 	var (
 		accRaw   json.RawMessage
@@ -321,10 +360,10 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 		statusWg sync.WaitGroup
 	)
 	statusWg.Go(func() {
-		accErr = rpc.call(statusCtx, "account/read", map[string]bool{"refreshToken": false}, &accRaw)
+		accErr = client.call(statusCtx, "account/read", map[string]bool{"refreshToken": false}, &accRaw)
 	})
 	statusWg.Go(func() {
-		rlErr = rpc.call(statusCtx, "account/rateLimits/read", map[string]any{}, &rlRaw)
+		rlErr = client.call(statusCtx, "account/rateLimits/read", map[string]any{}, &rlRaw)
 	})
 	statusWg.Wait()
 	cancelStatus()
@@ -337,52 +376,44 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 		rpcAcc, requiresAuth = parseCodexAccount(accRaw)
 	}
 	var (
+		quota        *agent.QuotaInfo
 		planType     string
 		hasLiveQuota bool
 	)
 	if rlErr == nil && len(rlRaw) > 0 {
-		quota, pt := parseCodexRateLimits(rlRaw)
-		info.Quota = quota
+		q, pt := parseCodexRateLimits(rlRaw)
+		quota = q
 		planType = pt
-		hasLiveQuota = quota != nil && (len(quota.Buckets) > 0 || quota.Credits != "" || quota.Unlimited)
+		hasLiveQuota = q != nil && (len(q.Buckets) > 0 || q.Credits != "" || q.Unlimited)
 	}
 
 	var localAcc *agent.AccountInfo
 	if rpcAcc == nil || (rpcAcc.LoggedIn && (rpcAcc.Email == "" || rpcAcc.Plan == "")) {
 		localAcc = codexReadLocalAccountFn(env)
 	}
-	info.Account = mergeCodexAccount(rpcAcc, localAcc, planType, hasLiveQuota)
+	acc := mergeCodexAccount(rpcAcc, localAcc, planType, hasLiveQuota)
 
+	var diag string
 	switch {
-	case info.Account != nil && info.Account.LoggedIn:
-		info.Diagnostic = "The app-server handshake passed."
+	case acc != nil && acc.LoggedIn:
+		diag = "The app-server handshake passed."
 	case accErr != nil:
-		info.Diagnostic = "The app-server handshake passed. Authentication could not be determined."
-	case requiresAuth && (info.Account == nil || !info.Account.LoggedIn):
-		info.Diagnostic = "The app-server handshake passed. Sign in with the official Codex CLI if required."
+		diag = "The app-server handshake passed. Authentication could not be determined."
+	case requiresAuth && (acc == nil || !acc.LoggedIn):
+		diag = "The app-server handshake passed. Sign in with the official Codex CLI if required."
 	default:
-		info.Diagnostic = "The app-server handshake passed."
+		diag = "The app-server handshake passed."
 	}
 
-	if rlErr != nil && (info.Account == nil || (info.Account.LoggedIn && info.Account.AuthMethod == "chatgpt")) {
+	if rlErr != nil && (acc == nil || (acc.LoggedIn && acc.AuthMethod == "chatgpt")) {
 		note := "Quota refresh failed"
 		if errors.Is(rlErr, context.DeadlineExceeded) {
 			note = "Quota request timed out"
 		}
-		info.Quota = &agent.QuotaInfo{Note: note}
-		info.Diagnostic += " " + note + "."
+		quota = &agent.QuotaInfo{Note: note}
+		diag += " " + note + "."
 	}
-
-	verWg.Wait()
-	if verErr != nil {
-		info.Diagnostic = "Could not read the Codex CLI version."
-		return info
-	}
-	info.Version = ver
-	info.LatestVersion = latestVer
-	info.UpdateAvailable = agent.IsNewerVersion(ver, latestVer)
-	info.Available = true
-	return info
+	return acc, quota, diag
 }
 
 func formatCodexPlan(raw string) string {
@@ -539,6 +570,9 @@ func parseCodexRateLimits(raw json.RawMessage) (*agent.QuotaInfo, string) {
 	}
 
 	if resp.RateLimits != nil {
+		if strings.TrimSpace(resp.RateLimits.LimitID) == "" {
+			resp.RateLimits.LimitID = "codex"
+		}
 		appendSnap(resp.RateLimits, "Codex")
 	}
 	for id, snap := range resp.RateLimitsByLimitID {

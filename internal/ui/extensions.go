@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -150,7 +151,7 @@ func (s *desktop) loadExtensionsForProject(projectPath string) {
 		s.post(func() {
 			s.ext.loading = false
 			if err != nil {
-				s.ext.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.ext.state = st
@@ -176,6 +177,10 @@ func (s *desktop) invalidateComposerCommands() {
 }
 
 func (s *desktop) loadExtensions(includeHost bool) {
+	s.loadExtensionsWithToast(includeHost, false)
+}
+
+func (s *desktop) loadExtensionsWithToast(includeHost, notify bool) {
 	if s.ctx == nil {
 		return
 	}
@@ -192,12 +197,19 @@ func (s *desktop) loadExtensions(includeHost bool) {
 		s.post(func() {
 			s.ext.loading = false
 			if err != nil {
-				s.ext.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.ext.state = st
 			s.ext.loaded = true
 			s.ext.err = ""
+			if notify {
+				if s.isZH() {
+					s.pushSaveToast("已刷新扩展与宿主能力列表")
+				} else {
+					s.pushSaveToast("Extensions refreshed")
+				}
+			}
 		})
 	}()
 }
@@ -223,7 +235,7 @@ func (s *desktop) saveExtensionSettings(next domain.ExtensionSettings, feedbackM
 	s.callQuiet("extensions.save", next, &st, func(err error) {
 		s.ext.saving = false
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -399,7 +411,7 @@ func toggleRuntimeInMaskFor(current []string, rt string, supportedFn func(string
 func (s *desktop) createNewSkill() {
 	name := strings.TrimSpace(s.ext.newSkillName)
 	if name == "" {
-		s.ext.err = s.tr("Skill name is required")
+		s.pushWarningToast(s.tr("Skill name is required"))
 		return
 	}
 	s.ext.err = ""
@@ -414,7 +426,7 @@ func (s *desktop) createNewSkill() {
 	}, &st, func(err error) {
 		s.ext.saving = false
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -451,7 +463,7 @@ func (s *desktop) openSkillEditor(item domain.SkillItem) {
 			}
 			s.ext.editSkillLoading = false
 			if err != nil {
-				s.ext.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.ext.editSkillBody = body
@@ -472,7 +484,7 @@ func (s *desktop) saveSkillEditor() {
 	}, &ok, func(err error) {
 		s.ext.editSkillSaving = false
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.pushSaveToast(s.tr("Saved SKILL.md"))
@@ -493,7 +505,7 @@ func (s *desktop) deleteManagedSkill(item domain.SkillItem) {
 	}, &st, func(err error) {
 		s.ext.saving = false
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -597,7 +609,7 @@ func (s *desktop) saveMCPForm() {
 	}
 	id := strings.TrimSpace(s.ext.mcpID)
 	if id == "" {
-		s.ext.err = s.tr("MCP server ID is required")
+		s.pushWarningToast(s.tr("MCP server ID is required"))
 		return
 	}
 	cfg := domain.MCPServerConfig{
@@ -615,7 +627,7 @@ func (s *desktop) saveMCPForm() {
 		cfg.BearerTokenEnv = strings.TrimSpace(s.ext.mcpBearerEnv)
 		hdrs, err := parseKVMapLines(s.ext.mcpHeadersText)
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushWarningToast(err.Error())
 			return
 		}
 		cfg.Headers = hdrs
@@ -624,14 +636,14 @@ func (s *desktop) saveMCPForm() {
 		cfg.Command = strings.TrimSpace(s.ext.mcpCommand)
 		args, err := agent.SplitArgs(s.ext.mcpArgs)
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushWarningToast(err.Error())
 			return
 		}
 		cfg.Args = args
 		cfg.Cwd = strings.TrimSpace(s.ext.mcpCwd)
 		envMap, err := parseKVMapLines(s.ext.mcpEnvText)
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushWarningToast(err.Error())
 			return
 		}
 		cfg.Env = envMap
@@ -661,7 +673,7 @@ func (s *desktop) saveMCPForm() {
 func (s *desktop) importMCPFromJSON() {
 	raw := strings.TrimSpace(s.ext.mcpJSONText)
 	if raw == "" {
-		s.ext.err = s.tr("Paste a valid MCP JSON snippet first")
+		s.pushWarningToast(s.tr("Paste a valid MCP JSON snippet first"))
 		return
 	}
 	if s.writes == nil {
@@ -675,7 +687,7 @@ func (s *desktop) importMCPFromJSON() {
 	}, &st, func(err error) {
 		s.ext.saving = false
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -717,6 +729,15 @@ func (s *desktop) probeMCPItem(cfg domain.MCPServerConfig) {
 				res = domain.MCPProbeResult{OK: false, Error: err.Error()}
 			}
 			s.ext.mcpProbes[key] = res
+			if res.OK {
+				if s.isZH() {
+					s.pushSaveToast(fmt.Sprintf("MCP「%s」测试通过 · %d 个工具 · %dms", cfg.ID, res.ToolCount, res.LatencyMs))
+				} else {
+					s.pushSaveToast(fmt.Sprintf("MCP %q healthy · %d tools · %dms", cfg.ID, res.ToolCount, res.LatencyMs))
+				}
+			} else if res.Error != "" {
+				s.pushErrorToast(fmt.Sprintf("MCP %s: %s", cfg.ID, res.Error))
+			}
 		})
 	}()
 }
@@ -735,7 +756,7 @@ func (s *desktop) importHostSkillCandidate(cand domain.HostSkillCandidate) {
 	}, &st, func(err error) {
 		delete(s.ext.hostImporting, cand.Key)
 		if err != nil {
-			s.ext.err = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.ext.state = st
@@ -846,14 +867,13 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 	s.settingsPageHeader(c, p, s.tr("Extensions"),
 		s.tr("Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation."), func() {
 			settingsGlassButton(c, p, "ext-refresh-btn", s.tr("Refresh"), lucide.RefreshCw(), false, s.ext.loading, false, func() {
-				s.loadExtensions(true)
+				s.loadExtensionsWithToast(true, true)
 			})
 		})
 
 	if s.ext.err != "" {
-		s.settingsErrorAlert(c, p, "ext-err-dismiss", s.ext.err, func() {
-			s.ext.err = ""
-		})
+		s.pushErrorToast(s.ext.err)
+		s.ext.err = ""
 	}
 
 	// Clean Startup Isolation Card + Scalable Agent Lens Filter Bar
@@ -935,13 +955,13 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 	subStage.Children(func() {
 		switch s.ext.subTab {
 		case 0:
-			s.settingsSkillsSection(c, p, narrow)
+			s.settingsSkillsSection(c, p, subStage, narrow)
 		case 1:
-			s.settingsMCPSection(c, p, narrow)
+			s.settingsMCPSection(c, p, subStage, narrow)
 		case 2:
-			s.settingsPluginsSection(c, p, narrow)
+			s.settingsPluginsSection(c, p, subStage, narrow)
 		case 3:
-			s.settingsHooksSection(c, p, narrow)
+			s.settingsHooksSection(c, p, subStage, narrow)
 		case 4:
 			s.settingsHostImportSection(c, p, narrow)
 		}
@@ -963,7 +983,13 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 			})
 
 		// Scalable Agent Lens Bar: compact pills for N registered agents (click to inspect per-agent effective load)
-		ui.Column(c).FillWidth().Padding(10, 16, 12, 16).Gap(8).Children(func() {
+		reduceMotion := s.reduceMotion(c)
+		lensWrap := ui.Column(c.Key("ext-lens-wrap")).FillWidth().Padding(10, 16, 12, 16).Gap(8)
+		lastLensRT := ui.Local(lensWrap, "ext-lens-last-rt", func() *string { v := ""; return &v })
+		if s.ext.agentFilterRT != "" {
+			**lastLensRT = s.ext.agentFilterRT
+		}
+		lensWrap.Children(func() {
 			ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 				// "All agents" lens reset pill
 				allActive := s.ext.agentFilterRT == ""
@@ -1029,15 +1055,21 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 				}
 			})
 
-			// Per-agent live breakdown strip when inspecting a specific agent
-			if s.ext.agentFilterRT != "" {
+			// Per-agent live breakdown strip when inspecting a specific agent (smooth disclosure)
+			s.animatedDisclosureOn(c, lensWrap, "ext-lens-detail-fold", s.ext.agentFilterRT != "", reduceMotion, func() {
 				rt := s.ext.agentFilterRT
+				if rt == "" {
+					rt = **lastLensRT
+				}
+				if rt == "" {
+					return
+				}
 				sum := s.ext.state.Summaries[rt]
 				ui.Row(c.Key("ext-lens-detail-"+rt)).FillWidth().Padding(7, 11).Gap(8).Radius(8).
 					AlignItems(ui.Center).Wrap().
 					Background(p.AccentSurface.Alpha(0.55)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
 					runtimeLogo(c, rt, 14)
-					ui.Text(c, fmt.Sprintf(s.tr("Active for %s"), s.agentFilterDisplayName())).
+					ui.Text(c, fmt.Sprintf(s.tr("Active for %s"), runtimeName(rt))).
 						FontSize(11.5).FontWeight(600).TextColor(p.Accent).SingleLine()
 					ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d plugins · %d hooks"),
 						sum.EnabledSkillCount, sum.EnabledMCPCount, sum.EnabledPluginCount, sum.EnabledHookCount)).
@@ -1054,21 +1086,22 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 						s.ext.agentFilterRT = ""
 					})
 				})
-			}
+			})
 		})
 	})
 }
 
-func (s *desktop) settingsSkillsSection(c *ui.Context, p palette, narrow bool) {
-	// Optional Create Skill inline frosted card
-	if s.ext.createSkillOpen {
+func (s *desktop) settingsSkillsSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
+	reduceMotion := s.reduceMotion(c)
+	// Optional Create Skill inline frosted card (smooth disclosure)
+	s.animatedDisclosureOn(c, host, "ext-create-skill-fold", s.ext.createSkillOpen, reduceMotion, func() {
 		s.settingsCreateSkillCard(c, p)
-	}
+	})
 
-	// Optional SKILL.md inline viewer/editor
-	if s.ext.editSkillKey != "" {
+	// Optional SKILL.md inline viewer/editor (smooth disclosure)
+	s.animatedDisclosureOn(c, host, "ext-edit-skill-fold", s.ext.editSkillKey != "", reduceMotion, func() {
 		s.settingsSkillEditorCard(c, p)
-	}
+	})
 
 	// Search + Origin Filter Bar
 	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
@@ -1313,10 +1346,11 @@ func (s *desktop) settingsSkillEditorCard(c *ui.Context, p palette) {
 	})
 }
 
-func (s *desktop) settingsMCPSection(c *ui.Context, p palette, narrow bool) {
-	if s.ext.mcpFormOpen {
+func (s *desktop) settingsMCPSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
+	reduceMotion := s.reduceMotion(c)
+	s.animatedDisclosureOn(c, host, "ext-mcp-form-fold", s.ext.mcpFormOpen, reduceMotion, func() {
 		s.settingsMCPFormCard(c, p)
-	}
+	})
 
 	var filtered []domain.MCPItem
 	for _, item := range s.ext.state.MCPs {
@@ -1706,124 +1740,135 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 		return string(o) == s.ext.hostSourceFilter
 	}
 
-	if s.ext.hostTab == 0 {
-		var list []domain.HostSkillCandidate
-		for _, cand := range s.ext.state.HostSkills {
-			if !matchesSource(cand.Origin) {
-				continue
-			}
-			if q != "" && !strings.Contains(strings.ToLower(cand.Name), q) &&
-				!strings.Contains(strings.ToLower(cand.Description), q) {
-				continue
-			}
-			list = append(list, cand)
+	reduceMotion := s.reduceMotion(c)
+	hostPane := ui.Column(c.Key("ext-host-pane")).FillWidth()
+	hostProg, hostDir := s.localRevealAnim(c, hostPane, "ext-host-tab-anim", fmt.Sprintf("host:%d", s.ext.hostTab), s.ext.hostTab, 190*time.Millisecond, reduceMotion)
+	hostPane.Children(func() {
+		stage := ui.Column(c.Key(fmt.Sprintf("ext-host-stage-%d", s.ext.hostTab))).FillWidth()
+		if hostProg < 0.999 {
+			stage.Translate((1-hostProg)*14*hostDir, 0).Opacity(0.20 + 0.80*hostProg)
 		}
-		s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI skills (%d)"), len(list)), func() {
-			if len(list) == 0 {
-				ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
-					ui.Text(c, s.tr("No host CLI skills found")).FontSize(12.5).TextColor(p.TextSubtle)
+		stage.Children(func() {
+			if s.ext.hostTab == 0 {
+				var list []domain.HostSkillCandidate
+				for _, cand := range s.ext.state.HostSkills {
+					if !matchesSource(cand.Origin) {
+						continue
+					}
+					if q != "" && !strings.Contains(strings.ToLower(cand.Name), q) &&
+						!strings.Contains(strings.ToLower(cand.Description), q) {
+						continue
+					}
+					list = append(list, cand)
+				}
+				s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI skills (%d)"), len(list)), func() {
+					if len(list) == 0 {
+						ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
+							ui.Text(c, s.tr("No host CLI skills found")).FontSize(12.5).TextColor(p.TextSubtle)
+						})
+						return
+					}
+					limit := min(len(list), 60)
+					for idx := 0; idx < limit; idx++ {
+						cand := list[idx]
+						ui.Column(c.Key("ext-host-sk-" + cand.Key)).FillWidth().Children(func() {
+							ui.Row(c).FillWidth().Padding(10, 16).Gap(12).AlignItems(ui.Center).Children(func() {
+								ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+									ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+										ui.Text(c, cand.Name).FontSize(13).FontWeight(560).TextColor(p.Text).SingleLine()
+										s.extensionOriginBadge(c, p, cand.Origin)
+									})
+									if cand.Description != "" {
+										ui.Text(c, cand.Description).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2)
+									}
+								})
+								if cand.Imported {
+									ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
+										ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
+										ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
+									})
+								} else {
+									settingsGlassButton(c, p, "ext-imp-sk-"+cand.Key, s.tr("Import"), lucide.Download(), true, s.ext.hostImporting[cand.Key], false, func() {
+										s.importHostSkillCandidate(cand)
+									})
+								}
+							})
+							if idx < limit-1 || len(list) > limit {
+								ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+							}
+						})
+					}
+					if len(list) > limit {
+						ui.Row(c).FillWidth().Padding(10, 16).Justify(ui.Center).Children(func() {
+							ui.Text(c, fmt.Sprintf(s.tr("%d more items — type to filter"), len(list)-limit)).FontSize(11.5).TextColor(p.TextSubtle)
+						})
+					}
 				})
 				return
 			}
-			limit := min(len(list), 60)
-			for idx := 0; idx < limit; idx++ {
-				cand := list[idx]
-				ui.Column(c.Key("ext-host-sk-" + cand.Key)).FillWidth().Children(func() {
-					ui.Row(c).FillWidth().Padding(10, 16).Gap(12).AlignItems(ui.Center).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-								ui.Text(c, cand.Name).FontSize(13).FontWeight(560).TextColor(p.Text).SingleLine()
-								s.extensionOriginBadge(c, p, cand.Origin)
+			if s.ext.hostTab == 2 {
+				s.settingsHostPluginsList(c, p, q, matchesSource)
+				return
+			}
+			if s.ext.hostTab == 3 {
+				s.settingsHostHooksList(c, p, q, matchesSource)
+				return
+			}
+
+			var mcps []domain.HostMCPCandidate
+			for _, cand := range s.ext.state.HostMCPs {
+				if !matchesSource(cand.Config.Origin) {
+					continue
+				}
+				if q != "" && !strings.Contains(strings.ToLower(cand.Config.ID), q) &&
+					!strings.Contains(strings.ToLower(cand.Config.Command), q) &&
+					!strings.Contains(strings.ToLower(cand.Config.URL), q) {
+					continue
+				}
+				mcps = append(mcps, cand)
+			}
+			s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI MCP servers (%d)"), len(mcps)), func() {
+				if len(mcps) == 0 {
+					ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
+						ui.Text(c, s.tr("No host CLI MCP servers found")).FontSize(12.5).TextColor(p.TextSubtle)
+					})
+					return
+				}
+				for idx, cand := range mcps {
+					item := cand
+					ui.Column(c.Key("ext-host-mcp-" + item.Key)).FillWidth().Children(func() {
+						ui.Row(c).FillWidth().Padding(10, 16).Gap(12).AlignItems(ui.Center).Children(func() {
+							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+									ui.Text(c, item.Config.ID).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine()
+									s.extensionOriginBadge(c, p, item.Config.Origin)
+								})
+								ep := item.Config.URL
+								if item.Config.Transport == domain.MCPTransportStdio {
+									ep = strings.TrimSpace(item.Config.Command + " " + strings.Join(item.Config.Args, " "))
+								}
+								if ep != "" {
+									ui.Text(c, ep).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+								}
 							})
-							if cand.Description != "" {
-								ui.Text(c, cand.Description).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2)
+							if item.Imported {
+								ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
+									ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
+									ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
+								})
+							} else {
+								settingsGlassButton(c, p, "ext-imp-mcp-"+item.Key, s.tr("Import"), lucide.Download(), true, s.ext.saving, false, func() {
+									s.importHostMCPCandidate(item)
+								})
 							}
 						})
-						if cand.Imported {
-							ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-								ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
-								ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-							})
-						} else {
-							settingsGlassButton(c, p, "ext-imp-sk-"+cand.Key, s.tr("Import"), lucide.Download(), true, s.ext.hostImporting[cand.Key], false, func() {
-								s.importHostSkillCandidate(cand)
-							})
+						if idx < len(mcps)-1 {
+							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 						}
 					})
-					if idx < limit-1 || len(list) > limit {
-						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-					}
-				})
-			}
-			if len(list) > limit {
-				ui.Row(c).FillWidth().Padding(10, 16).Justify(ui.Center).Children(func() {
-					ui.Text(c, fmt.Sprintf(s.tr("%d more items — type to filter"), len(list)-limit)).FontSize(11.5).TextColor(p.TextSubtle)
-				})
-			}
-		})
-		return
-	}
-	if s.ext.hostTab == 2 {
-		s.settingsHostPluginsList(c, p, q, matchesSource)
-		return
-	}
-	if s.ext.hostTab == 3 {
-		s.settingsHostHooksList(c, p, q, matchesSource)
-		return
-	}
-
-	var mcps []domain.HostMCPCandidate
-	for _, cand := range s.ext.state.HostMCPs {
-		if !matchesSource(cand.Config.Origin) {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(cand.Config.ID), q) &&
-			!strings.Contains(strings.ToLower(cand.Config.Command), q) &&
-			!strings.Contains(strings.ToLower(cand.Config.URL), q) {
-			continue
-		}
-		mcps = append(mcps, cand)
-	}
-	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI MCP servers (%d)"), len(mcps)), func() {
-		if len(mcps) == 0 {
-			ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
-				ui.Text(c, s.tr("No host CLI MCP servers found")).FontSize(12.5).TextColor(p.TextSubtle)
-			})
-			return
-		}
-		for idx, cand := range mcps {
-			item := cand
-			ui.Column(c.Key("ext-host-mcp-" + item.Key)).FillWidth().Children(func() {
-				ui.Row(c).FillWidth().Padding(10, 16).Gap(12).AlignItems(ui.Center).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-							ui.Text(c, item.Config.ID).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine()
-							s.extensionOriginBadge(c, p, item.Config.Origin)
-						})
-						ep := item.Config.URL
-						if item.Config.Transport == domain.MCPTransportStdio {
-							ep = strings.TrimSpace(item.Config.Command + " " + strings.Join(item.Config.Args, " "))
-						}
-						if ep != "" {
-							ui.Text(c, ep).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-						}
-					})
-					if item.Imported {
-						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-							ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
-							ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-						})
-					} else {
-						settingsGlassButton(c, p, "ext-imp-mcp-"+item.Key, s.tr("Import"), lucide.Download(), true, s.ext.saving, false, func() {
-							s.importHostMCPCandidate(item)
-						})
-					}
-				})
-				if idx < len(mcps)-1 {
-					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 				}
 			})
-		}
+		})
 	})
 }
 

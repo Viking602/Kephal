@@ -27,14 +27,20 @@ const (
 	agyTotalProbeTimeout = 20 * time.Second
 )
 
+// ProbeQuota refreshes AGY account and quota status directly without
+// re-probing CLI version or model catalogs.
+func (a *ACPAdapter) ProbeQuota(ctx context.Context, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo) {
+	return a.probe.ProbeQuota(ctx, cfg)
+}
+
 // ProbeStatus returns AGY account metadata from local non-secret settings and,
-// ONLY when explicitly requested by a manual user action (`agent.AllowManualQuota`),
-// queries live per-model-group quota buckets via `agy -p /usage --output-format json`.
-// Automated background probes never invoke `agy -p` (zero automated CLI calls and
-// zero private API / OAuth token extraction).
+// when authorized by `agent.AllowQuotaProbe` (cold-start sync, randomized
+// task-progress sync, or explicit manual refresh), queries live per-model-group
+// quota buckets via `agy -p /usage --output-format json`. Non-quota metadata
+// probes and idle background checks never invoke `agy -p`.
 func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo) {
 	env := agyEnv(cfg.Env)
-	if !agent.AllowManualQuota(ctx) {
+	if !agent.AllowQuotaProbe(ctx) {
 		return readAGYSettingsAccount(env), nil
 	}
 

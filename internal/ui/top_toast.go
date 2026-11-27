@@ -27,11 +27,12 @@ const (
 )
 
 const (
-	topToastEnterDur   = 280 * time.Millisecond
-	topToastRefreshDur = 170 * time.Millisecond
-	topToastHoldDur    = 2300 * time.Millisecond
-	topToastLeaveDur   = 220 * time.Millisecond
-	topToastResumeHold = 850 * time.Millisecond
+	topToastEnterDur     = 280 * time.Millisecond
+	topToastRefreshDur   = 170 * time.Millisecond
+	topToastHoldDur      = 2300 * time.Millisecond
+	topToastAlertHoldDur = 3800 * time.Millisecond
+	topToastLeaveDur     = 220 * time.Millisecond
+	topToastResumeHold   = 850 * time.Millisecond
 )
 
 type topToastState struct {
@@ -69,6 +70,14 @@ func (s *desktop) pushSaveToast(msg string) {
 
 func (s *desktop) pushInfoToast(msg string) {
 	s.pushTopToast(topToastInfo, msg)
+}
+
+func (s *desktop) pushWarningToast(msg string) {
+	s.pushTopToast(topToastWarning, msg)
+}
+
+func (s *desktop) pushErrorToast(msg string) {
+	s.pushTopToast(topToastError, msg)
 }
 
 func (s *desktop) dismissTopToast() {
@@ -129,7 +138,11 @@ func (s *desktop) renderTopToast(c *ui.Context, p palette, winW float32) {
 		t.kind = t.pendingKind
 		t.msg = t.pendingMsg
 		t.pausedByHover = false
-		t.holdDur = topToastHoldDur
+		hold := topToastHoldDur
+		if t.kind == topToastWarning || t.kind == topToastError {
+			hold = topToastAlertHoldDur
+		}
+		t.holdDur = hold
 		if reduceMotion {
 			t.phase = topToastHolding
 			t.phaseStart = now
@@ -249,7 +262,7 @@ func (s *desktop) renderTopToast(c *ui.Context, p palette, winW float32) {
 	pillBorder := accent.Alpha(borderAlpha)
 
 	topMargin := float32(12)
-	maxPillW := clampF32(winW-40, 220, 560)
+	maxPillW := clampF32(winW-40, 220, 620)
 	slideY := -(float32(60)) * (1 - pos)
 
 	ui.Overlay(c.Key("vortex-top-toast-overlay"), func() {
@@ -266,7 +279,7 @@ func (s *desktop) renderTopToast(c *ui.Context, p palette, winW float32) {
 			pill := ui.Row(c.Key("vortex-top-toast-pill")).
 				Role(ui.RoleAlert).Label(t.msg).
 				MinHeight(38).MaxWidth(maxPillW).
-				Padding(7, 10, 7, 12).Gap(9).Radius(999).
+				Padding(7, 10, 7, 12).Gap(9).Radius(19).
 				AlignItems(ui.Center).
 				Background(pillBg).
 				Border(1, pillBorder).
@@ -306,8 +319,8 @@ func (s *desktop) renderTopToast(c *ui.Context, p palette, winW float32) {
 				})
 
 				ui.Text(c, t.msg).
-					FontSize(12.5).FontWeight(580).TextColor(p.Text).
-					SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+					FontSize(12.5).FontWeight(580).LineHeight(1.38).TextColor(p.Text).
+					Shrink(1).MinWidth(0)
 
 				xBtn := ui.ButtonBase(c.Key("vortex-top-toast-dismiss")).Label(s.tr("Dismiss")).
 					Size(22, 22).Radius(11).Center().Shrink(0).Cursor(ui.CursorPointer)
@@ -339,29 +352,4 @@ func (t *topToastState) currentPos(now time.Time) float32 {
 	default:
 		return 0
 	}
-}
-
-// settingsErrorAlert renders a dismissible inline error alert scoped to its own clear callback.
-// Success / save notifications always use the top drop-down overlay toast (pushSaveToast).
-func (s *desktop) settingsErrorAlert(c *ui.Context, p palette, key, msg string, onDismiss func()) {
-	if strings.TrimSpace(msg) == "" {
-		return
-	}
-	ui.Row(c).FillWidth().Padding(9, 13).Gap(8).Radius(10).AlignItems(ui.Center).
-		Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.32)).Children(func() {
-		ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(p.Danger).Shrink(0)
-		ui.Text(c, msg).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0)
-		xBtn := ui.ButtonBase(c.Key(key)).Label(s.tr("Dismiss")).
-			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer)
-		if xBtn.Hovered() {
-			xBtn.Background(settingsGlassHoverBg(p))
-		}
-		xBtn.Children(func() {
-			ui.Icon(c, lucide.X()).FontSize(12).TextColor(p.TextMuted)
-		}).OnClick(func() {
-			if onDismiss != nil {
-				onDismiss()
-			}
-		})
-	})
 }

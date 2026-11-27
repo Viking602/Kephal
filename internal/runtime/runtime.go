@@ -158,32 +158,45 @@ type QuotaReporter interface {
 	ReportQuota(QuotaInfo)
 }
 
-type manualQuotaContextKey struct{}
+type quotaProbeContextKey struct{}
 
-// WithManualQuota marks a probe context as explicitly initiated by the user
-// (e.g. clicking a manual "Refresh quota" button). Background timers, daemon
-// warm probes, post-turn hooks, and implicit UI refreshes must never set this.
-func WithManualQuota(ctx context.Context) context.Context {
+// WithQuotaProbe authorizes on-demand CLI quota checks (such as `agy -p /usage`)
+// for controlled sync triggers: cold-start sync, randomized task-progress sync,
+// and explicit manual user clicks. Idle background timers must never set this.
+func WithQuotaProbe(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, manualQuotaContextKey{}, true)
+	return context.WithValue(ctx, quotaProbeContextKey{}, true)
 }
 
-// AllowManualQuota reports whether ctx carries explicit user intent to run
-// on-demand CLI quota checks (such as `agy -p /usage --output-format json`).
-func AllowManualQuota(ctx context.Context) bool {
+// AllowQuotaProbe reports whether ctx authorizes running on-demand CLI quota
+// checks (such as `agy -p /usage --output-format json`).
+func AllowQuotaProbe(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
-	v, _ := ctx.Value(manualQuotaContextKey{}).(bool)
+	v, _ := ctx.Value(quotaProbeContextKey{}).(bool)
 	return v
 }
 
+// WithManualQuota marks a probe context as explicitly initiated by the user
+// (e.g. clicking a manual "Refresh quota" button).
+func WithManualQuota(ctx context.Context) context.Context {
+	return WithQuotaProbe(ctx)
+}
+
+// AllowManualQuota reports whether ctx carries authorization to run on-demand
+// CLI quota checks.
+func AllowManualQuota(ctx context.Context) bool {
+	return AllowQuotaProbe(ctx)
+}
+
 type Outcome struct {
-	State      domain.State
-	Detail     string
-	Structured json.RawMessage
+	State           domain.State
+	Detail          string
+	Structured      json.RawMessage
+	SessionNotFound bool
 }
 
 type Adapter interface {
@@ -196,6 +209,12 @@ type Adapter interface {
 type Configurable interface {
 	ProbeWith(context.Context, domain.RuntimeConfig) Info
 	Preview(domain.Thread, domain.RuntimeConfig) LaunchPreview
+}
+
+// QuotaProber is optionally implemented by adapters that can refresh live
+// account and quota status directly without re-probing CLI version or model catalogs.
+type QuotaProber interface {
+	ProbeQuota(context.Context, domain.RuntimeConfig) (*AccountInfo, *QuotaInfo)
 }
 
 // SessionManager is optionally implemented by adapters that pool warm CLI

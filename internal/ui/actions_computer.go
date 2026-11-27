@@ -61,7 +61,7 @@ func (s *desktop) loadComputerStatus(freshProbe bool) {
 		s.post(func() {
 			s.computer.loading = false
 			if err != nil {
-				s.computer.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.computer.loaded = true
@@ -70,6 +70,21 @@ func (s *desktop) loadComputerStatus(freshProbe bool) {
 			s.settingsDraft.ComputerUse = st.Config
 			if st.Install.Status == "running" {
 				s.ensureComputerInstallPoll()
+			}
+			if freshProbe {
+				if st.Status.PermissionState.Required && st.Status.PermissionState.Status != domain.PermGranted {
+					if s.isZH() {
+						s.pushWarningToast("已重新检测权限，仍有 macOS 权限未授予")
+					} else {
+						s.pushWarningToast("Permissions rechecked — macOS permissions still pending.")
+					}
+				} else {
+					if s.isZH() {
+						s.pushSaveToast("已刷新桌面自动化状态与权限")
+					} else {
+						s.pushSaveToast("Desktop automation status & permissions refreshed.")
+					}
+				}
 			}
 		})
 	}()
@@ -108,7 +123,7 @@ func (s *desktop) toggleComputerUse(want bool) {
 		s.post(func() {
 			s.computer.toggling = false
 			if err != nil {
-				s.computer.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.computer.loaded = true
@@ -145,7 +160,7 @@ func (s *desktop) setComputerEnabled(enabled bool) {
 		s.post(func() {
 			s.computer.toggling = false
 			if err != nil {
-				s.computer.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.computer.loaded = true
@@ -176,12 +191,12 @@ func (s *desktop) checkComputerUpdate(force bool) {
 		s.post(func() {
 			s.computer.checkingUpdate = false
 			if err != nil {
-				s.computer.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.computer.state.Update = upd
 			if upd.Error != "" {
-				s.computer.err = upd.Error
+				s.pushErrorToast(upd.Error)
 			} else if upd.UpdateAvailable {
 				s.pushInfoToast(s.tr("A newer version of cua-driver is available."))
 			} else {
@@ -204,7 +219,7 @@ func (s *desktop) startComputerInstall() {
 		cancel()
 		s.post(func() {
 			if err != nil {
-				s.computer.err = err.Error()
+				s.pushErrorToast(err.Error())
 				s.computer.autoEnableAfterInstall = false
 				return
 			}
@@ -227,7 +242,7 @@ func (s *desktop) startComputerUpdate(targetVersion string) {
 		cancel()
 		s.post(func() {
 			if err != nil {
-				s.computer.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.computer.state.Install = job
@@ -290,7 +305,7 @@ func (s *desktop) ensureComputerInstallPoll() {
 							}
 						case "failed":
 							s.computer.autoEnableAfterInstall = false
-							s.computer.err = job.Error
+							s.pushErrorToast(job.Error)
 						case "cancelled":
 							s.computer.autoEnableAfterInstall = false
 							s.pushInfoToast(s.tr("Installation cancelled."))
@@ -319,7 +334,7 @@ func (s *desktop) openComputerPermissionsPane(pane string) {
 		cancel()
 		s.post(func() {
 			if err != nil {
-				s.computer.err = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.computer.state = st
