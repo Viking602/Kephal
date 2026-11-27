@@ -25,15 +25,19 @@ func mustRPCReq(t *testing.T, method string, payload any) ipc.Request {
 
 func withFakeGH(t *testing.T, slug, branch string, run func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error)) {
 	t.Helper()
-	origBin, origRun, origGit := ghResolveBinFn, ghRunCmdFn, gitDetectFn
+	origBin, origRun, origRunStdin, origGit := ghResolveBinFn, ghRunCmdFn, ghRunCmdWithStdinFn, gitDetectFn
 	t.Cleanup(func() {
 		ghResolveBinFn = origBin
 		ghRunCmdFn = origRun
+		ghRunCmdWithStdinFn = origRunStdin
 		gitDetectFn = origGit
 	})
 	ghResolveBinFn = func() string { return "/opt/homebrew/bin/gh" }
 	gitDetectFn = func(dir string) (string, string) { return slug, branch }
 	ghRunCmdFn = run
+	ghRunCmdWithStdinFn = func(ctx context.Context, ghBin, cwd string, _ []byte, args ...string) ([]byte, string, error) {
+		return run(ctx, ghBin, cwd, args...)
+	}
 }
 
 func TestGitHubPRListAndCurrentBranchPinning(t *testing.T) {
@@ -391,5 +395,50 @@ func TestGitHubIssueListReturnsRealGHErrorOnPrivateRepoFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "Could not resolve to a Repository") {
 		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestGitHubPRReviewReplyUsesStdinJSONForAtMention(t *testing.T) {
+	a := &App{}
+	origBin, origRunStdin, origGit := ghResolveBinFn, ghRunCmdWithStdinFn, gitDetectFn
+	t.Cleanup(func() {
+		ghResolveBinFn = origBin
+		ghRunCmdWithStdinFn = origRunStdin
+		gitDetectFn = origGit
+	})
+	ghResolveBinFn = func() string { return "/opt/homebrew/bin/gh" }
+	gitDetectFn = func(dir string) (string, string) { return "acme/vortex", "main" }
+
+	var gotArgs []string
+	var gotStdin []byte
+	ghRunCmdWithStdinFn = func(ctx context.Context, ghBin, cwd string, stdin []byte, args ...string) ([]byte, string, error) {
+		gotArgs = append([]string(nil), args...)
+		gotStdin = append([]byte(nil), stdin...)
+		return []byte(`{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"C1"}}}}`), "", nil
+	}
+
+	replyBody := "@/etc/passwd and @alice please review"
+	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.comment", GitHubCommentParams{
+		Repo:          "acme/vortex",
+		Number:        2,
+		Body:          replyBody,
+		ReplyThreadID: "PRRT_99",
+	})); err != nil {
+		t.Fatalf("pr thread reply failed: %v", err)
+	}
+
+	joinedArgs := strings.Join(gotArgs, " ")
+	if joinedArgs != "api graphql --input -" {
+		t.Fatalf("expected 'api graphql --input -', got %q", joinedArgs)
+	}
+	var payload struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}
+	if err := json.Unmarshal(gotStdin, &payload); err != nil {
+		t.Fatalf("unmarshal graphql stdin payload: %v (raw=%q)", err, string(gotStdin))
+	}
+	if payload.Variables["threadId"] != "PRRT_99" || payload.Variables["body"] != replyBody {
+		t.Fatalf("unexpected graphql variables: %+v", payload.Variables)
 	}
 }

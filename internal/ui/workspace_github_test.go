@@ -503,4 +503,35 @@ func TestWorkspacePRAndIssueLoadingAndEmptyStates(t *testing.T) {
 	if !tester.HasText("此目录为空。") {
 		t.Fatal("expected empty state when directory is empty")
 	}
+
+	// 8. Stale requestFile must be cleared after openFile so a later directory refresh shows file-list loader.
+	s.openFile(s.selected, "README.md")
+	if pv.requestFile != "" {
+		t.Fatalf("expected openFile to clear requestFile after finishing, got %q", pv.requestFile)
+	}
+	pv.files = nil
+	pv.busy = true
+	tester.Frame()
+	if !tester.HasText("正在加载文件列表…") || tester.HasText("正在加载文件…") {
+		t.Fatalf("expected directory loader instead of stale file-open loader, texts=%v", tester.Texts())
+	}
+
+	// 9. Watch CI auto-fix guard: active queued/running session run prevents duplicate dispatch.
+	pv.gh.prFixingCI = false
+	pv.gh.prWatchEnabled = true
+	pv.gh.prWatchAutoFix = true
+	pv.gh.prWatchPR = 99
+	pv.gh.prCheckLogs["go-test"] = "FAIL"
+	beforeRuns := len(s.snapshot.Runs)
+	s.triggerPRCheckFix(domain.Thread{ID: s.selected}, pv, app.GitHubPRDetail{
+		GitHubPRSummary: app.GitHubPRSummary{Number: 99, Title: "Watch Guard"},
+		Checks:          []app.GitHubCheck{{Name: "go-test", Status: "COMPLETED", Conclusion: "FAILURE"}},
+	}, "")
+	if len(s.snapshot.Runs) != beforeRuns+1 {
+		t.Fatalf("expected initial CI fix dispatch to enqueue 1 run, got delta=%d", len(s.snapshot.Runs)-beforeRuns)
+	}
+	if !s.hasActiveRunForWorkspaceTarget(s.selected) {
+		t.Fatal("expected hasActiveRunForWorkspaceTarget to report active queued CI fix run")
+	}
+	pv.gh.stopWatch()
 }

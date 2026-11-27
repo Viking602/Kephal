@@ -947,7 +947,7 @@ func (s *desktop) refreshPanel() {
 
 func (s *desktop) loadFiles(id, dir string) {
 	pv := s.panel(id)
-	pv.dir, pv.busy, pv.issue = dir, true, ""
+	pv.dir, pv.busy, pv.issue, pv.requestFile = dir, true, "", ""
 	if s.ctx == nil {
 		pv.busy = false
 		return
@@ -1275,6 +1275,7 @@ func (s *desktop) openFile(id, name string) {
 				pv.file = workspace.File{Path: name, Binary: true}
 				pv.edit = nil
 				pv.busy = false
+				pv.requestFile = ""
 				return
 			}
 		}
@@ -1283,12 +1284,14 @@ func (s *desktop) openFile(id, name string) {
 				pv.file = workspace.File{Path: name, Binary: true}
 				pv.edit = nil
 				pv.busy = false
+				pv.requestFile = ""
 				return
 			}
 		}
 	}
 	if s.ctx == nil {
 		pv.busy = false
+		pv.requestFile = ""
 		return
 	}
 	go func() {
@@ -1299,6 +1302,7 @@ func (s *desktop) openFile(id, name string) {
 				return
 			}
 			pv.busy = false
+			pv.requestFile = ""
 			if err != nil {
 				s.pushErrorToast(err.Error())
 				return

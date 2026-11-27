@@ -10,7 +10,10 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -62,64 +65,229 @@ const (
 )
 
 type remoteImageEntry struct {
-	state remoteImageState
-	src   ui.ImageSource
-	size  int64
+	state    remoteImageState
+	src      ui.ImageSource
+	size     int64
+	lastUsed uint64
 }
 
 var (
 	remoteImageMu    sync.RWMutex
+	remoteImageSeq   uint64
 	remoteImageCache = map[string]*remoteImageEntry{}
-	remoteHTTPClient = &http.Client{Timeout: 10 * time.Second}
+	remoteImageSem   = make(chan struct{}, 6)
+	remoteHTTPClient = newSafeRemoteImageHTTPClient()
 )
 
-const maxRemoteMarkdownImageBytes = 8 << 20 // 8 MiB
+const (
+	maxRemoteMarkdownImageBytes = 8 << 20 // 8 MiB
+	maxRemoteImageCacheSettled  = 96
+	maxRemoteImageRedirects     = 5
+)
+
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetPrefix   = netip.MustParsePrefix("0.0.0.0/8")
+	ietfProtoPrefix = netip.MustParsePrefix("192.0.0.0/24")
+	reserved4Prefix = netip.MustParsePrefix("240.0.0.0/4")
+	discard6Prefix  = netip.MustParsePrefix("100::/64")
+)
+
+// isPublicRemoteIP rejects loopback, RFC1918 private, link-local (including cloud
+// metadata 169.254.169.254), CGNAT, ULA, multicast, and unspecified/reserved ranges.
+func isPublicRemoteIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return false
+	}
+	if addr.Is4() {
+		if cgnatPrefix.Contains(addr) ||
+			thisNetPrefix.Contains(addr) ||
+			ietfProtoPrefix.Contains(addr) ||
+			reserved4Prefix.Contains(addr) {
+			return false
+		}
+	} else if discard6Prefix.Contains(addr) {
+		return false
+	}
+	return true
+}
+
+// validateRemoteImageURL enforces HTTPS-only public targets with no credentials,
+// non-standard ports, localhost names, or private/loopback/metadata literal IPs.
+func validateRemoteImageURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("invalid image URL: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("only https remote images are allowed")
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("userinfo not allowed in remote image URL")
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" {
+		return nil, fmt.Errorf("missing host in remote image URL")
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, fmt.Errorf("non-default port %q blocked for remote image", port)
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return nil, fmt.Errorf("local host %q blocked for remote image", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && !isPublicRemoteIP(ip) {
+		return nil, fmt.Errorf("non-public IP %q blocked for remote image", host)
+	}
+	return u, nil
+}
+
+func newSafeRemoteImageHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy: nil, // Do not bypass SSRF IP checks through arbitrary proxies
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if port != "443" {
+				return nil, fmt.Errorf("blocked remote image port %q", port)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var publicIP net.IP
+			for _, ipAddr := range ips {
+				if !isPublicRemoteIP(ipAddr.IP) {
+					return nil, fmt.Errorf("blocked non-public remote image IP %s", ipAddr.IP.String())
+				}
+				if publicIP == nil {
+					publicIP = ipAddr.IP
+				}
+			}
+			if publicIP == nil {
+				return nil, fmt.Errorf("no public IP resolved for %q", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(publicIP.String(), port))
+		},
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 8 * time.Second,
+		MaxIdleConnsPerHost:   4,
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRemoteImageRedirects {
+				return fmt.Errorf("too many redirects")
+			}
+			if _, err := validateRemoteImageURL(req.URL.String()); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+}
 
 func isRemoteImageURL(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
+	_, err := validateRemoteImageURL(raw)
+	return err == nil
+}
+
+// evictSettledRemoteImagesLocked evicts only the oldest settled entries while strictly
+// preserving all in-flight remoteImgLoading entries so concurrent fetches are never dropped.
+func evictSettledRemoteImagesLocked() {
+	settled := 0
+	for _, ent := range remoteImageCache {
+		if ent.state != remoteImgLoading {
+			settled++
+		}
+	}
+	for settled > maxRemoteImageCacheSettled {
+		var oldestKey string
+		var oldestSeq uint64
+		found := false
+		for k, ent := range remoteImageCache {
+			if ent.state == remoteImgLoading {
+				continue
+			}
+			if !found || ent.lastUsed < oldestSeq {
+				oldestKey = k
+				oldestSeq = ent.lastUsed
+				found = true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(remoteImageCache, oldestKey)
+		settled--
+	}
 }
 
 // loadRemoteMarkdownImage returns a cached remote image if already fetched, or starts
-// a deduplicated background fetch when s.ctx != nil and triggers a single redraw upon decode.
-// Strictly 0 FPS at rest (never polls or schedules animation frames).
+// a deduplicated, concurrency-bounded, SSRF-hardened background fetch when s.ctx != nil
+// and triggers a single redraw upon decode. Strictly 0 FPS at rest.
 func (s *desktop) loadRemoteMarkdownImage(rawURL string) (ui.ImageSource, int64, remoteImageState) {
 	u := strings.TrimSpace(rawURL)
 	if !isRemoteImageURL(u) {
 		return nil, 0, remoteImgFailed
 	}
-	remoteImageMu.RLock()
-	entry, ok := remoteImageCache[u]
-	if ok {
-		st, src, sz := entry.state, entry.src, entry.size
-		remoteImageMu.RUnlock()
-		return src, sz, st
-	}
-	remoteImageMu.RUnlock()
-
-	// Do not hit real network in headless unit tests (s.ctx == nil).
-	if s == nil || s.ctx == nil {
-		return nil, 0, remoteImgLoading
-	}
-
 	remoteImageMu.Lock()
-	if existing, exists := remoteImageCache[u]; exists {
-		st, src, sz := existing.state, existing.src, existing.size
+	if entry, ok := remoteImageCache[u]; ok {
+		remoteImageSeq++
+		entry.lastUsed = remoteImageSeq
+		st, src, sz := entry.state, entry.src, entry.size
 		remoteImageMu.Unlock()
 		return src, sz, st
 	}
-	if len(remoteImageCache) >= 96 {
-		clear(remoteImageCache)
+	// Do not hit real network in headless unit tests (s.ctx == nil).
+	if s == nil || s.ctx == nil {
+		remoteImageMu.Unlock()
+		return nil, 0, remoteImgLoading
 	}
-	entry = &remoteImageEntry{state: remoteImgLoading}
+
+	evictSettledRemoteImagesLocked()
+	remoteImageSeq++
+	entry := &remoteImageEntry{state: remoteImgLoading, lastUsed: remoteImageSeq}
 	remoteImageCache[u] = entry
 	remoteImageMu.Unlock()
 
 	parentCtx := s.ctx
 	go func() {
+		select {
+		case remoteImageSem <- struct{}{}:
+			defer func() { <-remoteImageSem }()
+		case <-parentCtx.Done():
+			remoteImageMu.Lock()
+			if cur, ok := remoteImageCache[u]; ok && cur == entry {
+				delete(remoteImageCache, u)
+			}
+			remoteImageMu.Unlock()
+			return
+		}
+
 		src, sz, err := fetchAndDecodeRemoteImage(parentCtx, u)
 		remoteImageMu.Lock()
-		if cur, ok := remoteImageCache[u]; ok {
+		if cur, ok := remoteImageCache[u]; ok && cur == entry {
+			remoteImageSeq++
+			cur.lastUsed = remoteImageSeq
 			if err == nil && src != nil {
 				cur.state = remoteImgReady
 				cur.src = src
@@ -127,6 +295,7 @@ func (s *desktop) loadRemoteMarkdownImage(rawURL string) (ui.ImageSource, int64,
 			} else {
 				cur.state = remoteImgFailed
 			}
+			evictSettledRemoteImagesLocked()
 		}
 		remoteImageMu.Unlock()
 		if err == nil && src != nil {
@@ -137,6 +306,9 @@ func (s *desktop) loadRemoteMarkdownImage(rawURL string) (ui.ImageSource, int64,
 }
 
 func fetchAndDecodeRemoteImage(parent context.Context, rawURL string) (ui.ImageSource, int64, error) {
+	if _, err := validateRemoteImageURL(rawURL); err != nil {
+		return nil, 0, err
+	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)

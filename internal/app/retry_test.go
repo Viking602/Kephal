@@ -299,3 +299,44 @@ func TestAutoRetryRecoversFromAGYExecutorModelNotFoundError(t *testing.T) {
 		t.Fatalf("expected retry to resend original prompt, got %q", calls[1].Input)
 	}
 }
+
+func TestAutoRetryMidTurnWithoutSessionDoesNotRepeatRawPrompt(t *testing.T) {
+	var seenSpecs []agent.Spec
+	rt := &scriptedRetryRuntime{
+		handler: func(attempt int, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+			seenSpecs = append(seenSpecs, spec)
+			if attempt == 0 {
+				// Simulate partial tool execution WITHOUT calling sink.Bound(...) before transient error.
+				_ = sink.Started("turn-" + spec.Run.ID)
+				_ = sink.Update(agent.Update{ID: "call-edit-1", Kind: "tool", Title: "edit_file", Text: "updated internal/app/foo.go", Status: "completed"})
+				out := agent.Result(domain.Failed, "There was a network issue connecting to the server, please try again.")
+				out.Retryable = true
+				return out
+			}
+			_ = sink.Bound("agy-sess-recovered", spec.Thread.Model)
+			_ = sink.Update(agent.Update{ID: "msg-1", Kind: "assistant", Title: "AGY", Text: "Continued cleanly without repeating edits.", Status: "completed"})
+			return agent.Result(domain.Completed, "")
+		},
+	}
+
+	_, _, thr, call, waitRun := setupRetryTestApp(t, rt, []time.Duration{15 * time.Millisecond})
+
+	var r1 domain.Run
+	call("run.send", "send-mid-nosess", TextParams{
+		ThreadID: thr.ID,
+		Text:     "deploy database migration",
+		Skills:   []domain.SkillInvocation{{Name: "migrate"}},
+	}, &r1)
+	waitRun(r1.ID, domain.Completed)
+
+	if len(seenSpecs) != 2 {
+		t.Fatalf("expected 2 attempts, got %d", len(seenSpecs))
+	}
+	retrySpec := seenSpecs[1]
+	if len(retrySpec.Run.Skills) != 0 || len(retrySpec.Run.Attachments) != 0 {
+		t.Fatalf("mid-turn retry without session must clear Skills/Attachments, got skills=%v att=%v", retrySpec.Run.Skills, retrySpec.Run.Attachments)
+	}
+	if !strings.Contains(retrySpec.Run.Input, "do NOT repeat already-completed edits or commands") || !strings.Contains(retrySpec.Run.Input, "edit_file") {
+		t.Fatalf("expected mid-turn retry prompt to carry completed step summary and no-repeat instruction, got:\n%s", retrySpec.Run.Input)
+	}
+}

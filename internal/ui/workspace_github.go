@@ -55,10 +55,11 @@ type ghPanelState struct {
 	prWatchLastSig    string
 	prWatchCancel     context.CancelFunc
 	prCheckLogs       map[string]string
-	prCheckLogOpen    map[string]bool
-	prCheckLogLoading map[string]bool
-	prFixingCI        bool
-	prMoreMenuOpen    bool
+	prCheckLogOpen         map[string]bool
+	prCheckLogLoading      map[string]bool
+	prFixingCI             bool
+	prAutoFixDispatchedSig string
+	prMoreMenuOpen         bool
 	prMergeMenuOpen   bool
 
 	// Issue list & detail
@@ -115,6 +116,7 @@ func (g *ghPanelState) stopWatch() {
 	}
 	g.prWatchEnabled = false
 	g.prWatchPR = 0
+	g.prAutoFixDispatchedSig = ""
 }
 
 func prChecksSignature(checks []app.GitHubCheck) string {
@@ -417,11 +419,13 @@ func (s *desktop) loadGitHubPRDetail(id string, number int, silent bool) {
 				if prevSig != "" && prevSig != newSig {
 					if res.CheckFailCount > 0 {
 						s.pushWarningToast(fmt.Sprintf("PR #%d 检测到 %d 项 CI 检查失败", res.Number, res.CheckFailCount))
-						if pv.gh.prWatchAutoFix && !pv.gh.prFixingCI {
+						if pv.gh.prWatchAutoFix && !pv.gh.prFixingCI && pv.gh.prAutoFixDispatchedSig != newSig && !s.hasActiveRunForWorkspaceTarget(id) {
+							pv.gh.prAutoFixDispatchedSig = newSig
 							t := domain.Thread{ID: id}
 							s.triggerPRCheckFix(t, pv, res, "")
 						}
 					} else if res.CheckPendingCount == 0 && res.CheckPassCount > 0 {
+						pv.gh.prAutoFixDispatchedSig = ""
 						s.pushSaveToast(fmt.Sprintf("PR #%d 全部 %d 项 CI 检查已通过，可准备合并", res.Number, res.CheckPassCount))
 					}
 				}
@@ -528,13 +532,19 @@ func (s *desktop) triggerPRCheckFix(t domain.Thread, pv *panelView, detail app.G
 		}
 	}
 
+	pv.gh.prFixingCI = true
 	dispatch := func() {
 		prompt := buildPRCheckFixPrompt(detail, targetCheck, pv.gh.prCheckLogs)
 		toast := fmt.Sprintf("已将 PR #%d CI 修复任务派发给当前会话 Agent", detail.Number)
 		if targetCheck != "" {
 			toast = fmt.Sprintf("已将检查 %q 修复任务派发给 Agent", targetCheck)
 		}
-		s.dispatchPromptToSession(t.ID, prompt, toast)
+		s.dispatchPromptToSessionWithDone(t.ID, prompt, toast, func(ok bool) {
+			pv.gh.prFixingCI = false
+			if !ok {
+				pv.gh.prAutoFixDispatchedSig = ""
+			}
+		})
 	}
 
 	if len(toFetch) == 0 || s.ctx == nil {
@@ -542,7 +552,6 @@ func (s *desktop) triggerPRCheckFix(t domain.Thread, pv *panelView, detail app.G
 		return
 	}
 
-	pv.gh.prFixingCI = true
 	tid, pid := workspaceGitHubTarget(t.ID)
 	repoSlug := pv.gh.repoSlug
 	go func() {
@@ -571,7 +580,6 @@ func (s *desktop) triggerPRCheckFix(t domain.Thread, pv *panelView, detail app.G
 		}
 		wg.Wait()
 		s.post(func() {
-			pv.gh.prFixingCI = false
 			for k, v := range fetched {
 				pv.gh.prCheckLogs[k] = v
 			}

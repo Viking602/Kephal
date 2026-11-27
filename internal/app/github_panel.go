@@ -254,9 +254,10 @@ type GitHubActionResult struct {
 
 // Package-level test seams for deterministic gh / git mocking.
 var (
-	ghResolveBinFn = defaultResolveGHBinary
-	ghRunCmdFn     = defaultRunGHCommand
-	gitDetectFn    = defaultGitDetectRepoAndBranch
+	ghResolveBinFn      = defaultResolveGHBinary
+	ghRunCmdFn          = defaultRunGHCommand
+	ghRunCmdWithStdinFn = defaultRunGHCommandWithStdin
+	gitDetectFn         = defaultGitDetectRepoAndBranch
 )
 
 func defaultResolveGHBinary() string {
@@ -294,9 +295,16 @@ func defaultResolveGHBinary() string {
 }
 
 func defaultRunGHCommand(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+	return defaultRunGHCommandWithStdin(ctx, ghBin, cwd, nil, args...)
+}
+
+func defaultRunGHCommandWithStdin(ctx context.Context, ghBin, cwd string, stdin []byte, args ...string) ([]byte, string, error) {
 	cmd := exec.CommandContext(ctx, ghBin, args...)
 	if cwd != "" {
 		cmd.Dir = cwd
+	}
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	// Enrich PATH so macOS GUI .app bundles can locate git and credential helpers.
 	env := os.Environ()
@@ -1269,12 +1277,17 @@ func (a *App) githubPRComment(ctx context.Context, p GitHubCommentParams) (GitHu
 
 	if strings.TrimSpace(p.ReplyThreadID) != "" {
 		mutation := `mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }`
-		_, stderr, err := ghRunCmdFn(ghCtx, ghBin, rc.Dir,
-			"api", "graphql",
-			"-f", "query="+mutation,
-			"-f", "threadId="+strings.TrimSpace(p.ReplyThreadID),
-			"-f", "body="+body,
-		)
+		payload, merr := json.Marshal(map[string]any{
+			"query": mutation,
+			"variables": map[string]any{
+				"threadId": strings.TrimSpace(p.ReplyThreadID),
+				"body":     body,
+			},
+		})
+		if merr != nil {
+			return GitHubActionResult{}, fmt.Errorf("构造评审回复请求失败: %w", merr)
+		}
+		_, stderr, err := ghRunCmdWithStdinFn(ghCtx, ghBin, rc.Dir, payload, "api", "graphql", "--input", "-")
 		if err != nil {
 			if stderr == "" {
 				stderr = err.Error()
@@ -1315,7 +1328,16 @@ func (a *App) githubPRResolveThread(ctx context.Context, p GitHubResolveThreadPa
 	if !p.Resolve {
 		mutation = `mutation($threadId: ID!) { unresolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } } }`
 	}
-	_, stderr, err := ghRunCmdFn(ghCtx, ghBin, rc.Dir, "api", "graphql", "-f", "query="+mutation, "-f", "threadId="+tid)
+	payload, merr := json.Marshal(map[string]any{
+		"query": mutation,
+		"variables": map[string]any{
+			"threadId": tid,
+		},
+	})
+	if merr != nil {
+		return GitHubActionResult{}, fmt.Errorf("构造评审状态请求失败: %w", merr)
+	}
+	_, stderr, err := ghRunCmdWithStdinFn(ghCtx, ghBin, rc.Dir, payload, "api", "graphql", "--input", "-")
 	if err != nil {
 		if stderr == "" {
 			stderr = err.Error()

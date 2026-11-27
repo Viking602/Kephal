@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -323,4 +324,64 @@ func TestNormalizeGitHubMarkdownHTMLCursorBugbotAndDetails(t *testing.T) {
 	if tt.HasText("internal/app/cli_terminal.go#L257-L266") {
 		t.Fatal("expected <details> body to collapse again after second click")
 	}
+}
+
+func TestRemoteImageSSRFBlockingAndInFlightCachePreservation(t *testing.T) {
+	blocked := []string{
+		"http://cursor.com/assets/images/fix-in-cursor-light.png",
+		"https://localhost/badge.png",
+		"https://sub.localhost/badge.png",
+		"https://127.0.0.1/badge.png",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://10.0.0.5/internal.png",
+		"https://192.168.1.10/router.png",
+		"https://172.16.0.1/priv.png",
+		"https://[::1]/loopback.png",
+		"https://[::ffff:127.0.0.1]/mapped.png",
+		"https://cursor.com:8443/custom-port.png",
+		"https://user:pass@cursor.com/creds.png",
+		"https://service.internal/secret.png",
+	}
+	for _, u := range blocked {
+		if _, err := validateRemoteImageURL(u); err == nil {
+			t.Fatalf("expected SSRF/untrusted URL %q to be blocked", u)
+		}
+		if isRemoteImageURL(u) {
+			t.Fatalf("expected isRemoteImageURL(%q) == false", u)
+		}
+	}
+	if _, err := validateRemoteImageURL("https://cursor.com/assets/images/fix-in-cursor-light.png"); err != nil {
+		t.Fatalf("expected valid public HTTPS badge URL to pass: %v", err)
+	}
+
+	// Verify cache eviction strictly preserves in-flight remoteImgLoading entries.
+	remoteImageMu.Lock()
+	origCache := remoteImageCache
+	origSeq := remoteImageSeq
+	remoteImageCache = map[string]*remoteImageEntry{}
+	remoteImageSeq = 0
+	t.Cleanup(func() {
+		remoteImageMu.Lock()
+		remoteImageCache = origCache
+		remoteImageSeq = origSeq
+		remoteImageMu.Unlock()
+	})
+
+	inFlightURL := "https://cursor.com/assets/inflight.png"
+	remoteImageCache[inFlightURL] = &remoteImageEntry{state: remoteImgLoading, lastUsed: 1}
+	for i := 0; i < maxRemoteImageCacheSettled+10; i++ {
+		remoteImageSeq = uint64(i + 2)
+		remoteImageCache[fmt.Sprintf("https://cursor.com/assets/s-%d.png", i)] = &remoteImageEntry{
+			state:    remoteImgReady,
+			lastUsed: remoteImageSeq,
+		}
+	}
+	evictSettledRemoteImagesLocked()
+	if cur, ok := remoteImageCache[inFlightURL]; !ok || cur.state != remoteImgLoading {
+		t.Fatalf("in-flight remote image entry was evicted: ok=%v cur=%+v", ok, cur)
+	}
+	if len(remoteImageCache) != maxRemoteImageCacheSettled+1 {
+		t.Fatalf("expected %d settled + 1 in-flight entries, got %d", maxRemoteImageCacheSettled, len(remoteImageCache))
+	}
+	remoteImageMu.Unlock()
 }

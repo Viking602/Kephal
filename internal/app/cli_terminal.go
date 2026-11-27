@@ -295,6 +295,7 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 		if a.tern == nil {
 			return tern.AgentTab{}, fmt.Errorf("%w: tern manager unavailable", domain.ErrInvalid)
 		}
+		p.ExtraEnv = extraProcessEnv
 		tab, err := a.tern.SpawnAgentTab(ctx, p)
 		if err == nil && a.cliTerms != nil {
 			a.cliTerms.mu.Lock()
@@ -329,6 +330,8 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	sh := tern.ResolveShell(cfg)
+	// terminal.New merges Options.Env onto os.Environ() internally (see mygo/plugins/terminal),
+	// so passing only extraEnv overrides preserves PATH, HOME, and parent credentials.
 	term, err := terminal.New(terminal.Options{
 		Command:          cmd,
 		Dir:              p.Cwd,

@@ -93,6 +93,7 @@ type SpawnParams struct {
 	HostOverride  string           `json:"host_override,omitempty"`
 	ShellOverride string           `json:"shell_override,omitempty"`
 	Launch        *AgentLaunchSpec `json:"-"` // internal isolation/runtime overrides
+	ExtraEnv      []string         `json:"-"` // internal process-level runtime env overrides (KEY=VAL)
 }
 
 // SendParams delivers keyboard text, key chords, or bracketed paste to a Tern block.
@@ -315,11 +316,49 @@ func (m *Manager) prepareTernShellConfigDir(sh ResolvedShell) (string, error) {
 	return cfgDir, nil
 }
 
+func mergeProcessEnvOverrides(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := append([]string(nil), base...)
+	for _, raw := range extra {
+		k, _, ok := strings.Cut(raw, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			continue
+		}
+		replaced := false
+		for i, existing := range out {
+			ek, _, hasEq := strings.Cut(existing, "=")
+			if !hasEq {
+				continue
+			}
+			same := ek == k
+			if runtime.GOOS == "windows" {
+				same = strings.EqualFold(ek, k)
+			}
+			if same {
+				out[i] = raw
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
 func (m *Manager) runTern(ctx context.Context, args ...string) ([]byte, error) {
-	return m.runTernWithConfigDir(ctx, "", args...)
+	return m.runTernWithConfigDirAndEnv(ctx, "", nil, args...)
 }
 
 func (m *Manager) runTernWithConfigDir(ctx context.Context, overrideConfigDir string, args ...string) ([]byte, error) {
+	return m.runTernWithConfigDirAndEnv(ctx, overrideConfigDir, nil, args...)
+}
+
+func (m *Manager) runTernWithConfigDirAndEnv(ctx context.Context, overrideConfigDir string, extraEnv []string, args ...string) ([]byte, error) {
 	bin, err := m.resolveBinary()
 	if err != nil {
 		return nil, fmt.Errorf("tern CLI not found in PATH: %w", err)
@@ -327,7 +366,7 @@ func (m *Manager) runTernWithConfigDir(ctx context.Context, overrideConfigDir st
 	cmdCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, bin, args...)
-	cmd.Env = m.commandEnvWithConfigDir(overrideConfigDir)
+	cmd.Env = mergeProcessEnvOverrides(m.commandEnvWithConfigDir(overrideConfigDir), extraEnv)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -884,11 +923,11 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 		return a
 	}
 
-	out, err := m.runTernWithConfigDir(ctx, shellCfgDir, buildNewArgs(launchCmd)...)
+	out, err := m.runTernWithConfigDirAndEnv(ctx, shellCfgDir, p.ExtraEnv, buildNewArgs(launchCmd)...)
 	if err != nil && shellCfgDir != "" && strings.Contains(strings.ToLower(err.Error()), "no tern is running") {
 		// Safety fallback if a platform's Tern daemon socket resolution depends on default TERN_CONFIG_DIR.
 		fallbackCmd := BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, p.Launch)
-		out, err = m.runTern(ctx, buildNewArgs(fallbackCmd)...)
+		out, err = m.runTernWithConfigDirAndEnv(ctx, "", p.ExtraEnv, buildNewArgs(fallbackCmd)...)
 	}
 	if err != nil {
 		return AgentTab{}, err

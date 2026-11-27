@@ -178,3 +178,29 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 		t.Fatalf("expected saved node plugin in /api/nodes response, status=%d body=%s", nResp.StatusCode, string(nBody))
 	}
 }
+
+func TestMergeProcessEnvOverrides(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "HOME=/Users/dev", "HTTPS_PROXY=http://old:8080"}
+	extra := []string{"HTTPS_PROXY=http://new:7890", "OPENAI_API_KEY=sk-test"}
+	merged := mergeProcessEnvOverrides(base, extra)
+
+	got := map[string]int{}
+	vals := map[string]string{}
+	for _, kv := range merged {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", kv)
+		}
+		got[k]++
+		vals[k] = v
+	}
+	if vals["PATH"] != "/usr/bin" || vals["HOME"] != "/Users/dev" {
+		t.Fatalf("parent env lost: %+v", vals)
+	}
+	if vals["HTTPS_PROXY"] != "http://new:7890" || got["HTTPS_PROXY"] != 1 {
+		t.Fatalf("expected HTTPS_PROXY overridden without duplicate, got val=%q count=%d", vals["HTTPS_PROXY"], got["HTTPS_PROXY"])
+	}
+	if vals["OPENAI_API_KEY"] != "sk-test" {
+		t.Fatalf("expected custom runtime env OPENAI_API_KEY, got %+v", vals)
+	}
+}

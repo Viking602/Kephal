@@ -662,11 +662,7 @@ func (s *desktop) openWorkspaceTab(page int) {
 
 // dispatchPromptToSession sends a structured prompt (e.g. PR CI fix, review feedback repair,
 // merge conflict resolution, or GitHub Issue task) directly into the active Agent thread.
-func (s *desktop) dispatchPromptToSession(targetThreadID, text, toastMsg string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return false
-	}
+func (s *desktop) resolveWorkspaceSessionTarget(targetThreadID string) string {
 	tid := targetThreadID
 	if strings.HasPrefix(tid, "cli-proj:") {
 		projID := strings.TrimPrefix(tid, "cli-proj:")
@@ -687,12 +683,48 @@ func (s *desktop) dispatchPromptToSession(targetThreadID, text, toastMsg string)
 			tid = cur.ID
 		}
 	}
+	return tid
+}
+
+func (s *desktop) hasActiveRunForWorkspaceTarget(targetThreadID string) bool {
+	tid := s.resolveWorkspaceSessionTarget(targetThreadID)
+	if tid == "" {
+		return false
+	}
+	for _, r := range s.snapshot.Runs {
+		if r.ThreadID != tid {
+			continue
+		}
+		switch r.State {
+		case domain.Queued, domain.Dispatching, domain.Running:
+			return true
+		}
+	}
+	return false
+}
+
+func (s *desktop) dispatchPromptToSession(targetThreadID, text, toastMsg string) bool {
+	return s.dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg, nil)
+}
+
+func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg string, onDone func(ok bool)) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		if onDone != nil {
+			onDone(false)
+		}
+		return false
+	}
+	tid := s.resolveWorkspaceSessionTarget(targetThreadID)
 	if tid == "" {
 		s.newDraft = text
 		s.composingNew = true
 		s.wsExpanded = false
 		if toastMsg != "" {
 			s.pushInfoToast(toastMsg)
+		}
+		if onDone != nil {
+			onDone(true)
 		}
 		return true
 	}
@@ -714,6 +746,9 @@ func (s *desktop) dispatchPromptToSession(targetThreadID, text, toastMsg string)
 		if toastMsg != "" {
 			s.pushSaveToast(toastMsg)
 		}
+		if onDone != nil {
+			onDone(true)
+		}
 		return true
 	}
 
@@ -721,6 +756,9 @@ func (s *desktop) dispatchPromptToSession(targetThreadID, text, toastMsg string)
 	s.call("run.send", app.TextParams{ThreadID: tid, Text: text}, &sent, func(err error) {
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			if onDone != nil {
+				onDone(false)
+			}
 			return
 		}
 		if sent.ID != "" {
@@ -738,6 +776,9 @@ func (s *desktop) dispatchPromptToSession(targetThreadID, text, toastMsg string)
 		v.list.ScrollToEnd()
 		if toastMsg != "" {
 			s.pushSaveToast(toastMsg)
+		}
+		if onDone != nil {
+			onDone(true)
 		}
 	})
 	return true

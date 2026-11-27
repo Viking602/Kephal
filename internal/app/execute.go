@@ -25,6 +25,56 @@ var defaultAutoRetryBackoffs = []time.Duration{
 
 const autoRetryContinuePrompt = "The previous response was interrupted by a transient network or server error before finishing. Continue directly from where you left off without repeating already-completed work."
 
+func buildMidTurnRetryPrompt(r domain.Run, entries []domain.Entry) (string, bool) {
+	var steps []string
+	for _, e := range entries {
+		if e.RunID != r.ID {
+			continue
+		}
+		if e.Kind != "tool" && e.Kind != "assistant" {
+			continue
+		}
+		summary := strings.TrimSpace(e.Text)
+		if idx := strings.IndexByte(summary, '\n'); idx >= 0 {
+			summary = strings.TrimSpace(summary[:idx])
+		}
+		if runes := []rune(summary); len(runes) > 160 {
+			summary = string(runes[:160]) + "…"
+		}
+		title := strings.TrimSpace(e.Title)
+		if title == "" {
+			title = e.Kind
+		}
+		line := fmt.Sprintf("- [%s/%s] %s", e.Kind, strings.TrimSpace(e.Status), title)
+		if summary != "" {
+			line += ": " + summary
+		}
+		steps = append(steps, line)
+	}
+	if len(steps) == 0 {
+		return "", false
+	}
+	if len(steps) > 16 {
+		steps = steps[len(steps)-16:]
+	}
+	var b strings.Builder
+	b.WriteString("A transient network or server error interrupted the previous attempt before a session ID was bound.\n")
+	if orig := strings.TrimSpace(r.Input); orig != "" {
+		b.WriteString("\nOriginal request:\n")
+		b.WriteString(orig)
+		b.WriteString("\n")
+	}
+	b.WriteString("\nSteps already executed in the previous attempt:\n")
+	for _, st := range steps {
+		b.WriteString(st)
+		b.WriteByte('\n')
+	}
+	b.WriteString("\n")
+	b.WriteString(autoRetryContinuePrompt)
+	b.WriteString(" Inspect the current workspace state first and do NOT repeat already-completed edits or commands.")
+	return b.String(), true
+}
+
 func (a *App) autoRetryBackoffs() []time.Duration {
 	if a != nil && a.retryBackoffs != nil {
 		return a.retryBackoffs
@@ -351,6 +401,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				if latest, lerr := a.db.Thread(t.ID); lerr == nil {
 					t = latest
 				}
+				_ = sink.flush()
 				boundSess, madeProgress := sink.progressSnapshot()
 				if t.ProviderID == "" && boundSess != "" {
 					t.ProviderID = boundSess
@@ -358,11 +409,29 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 
 				retrySpec := spec
 				retrySpec.Thread = t
-				if madeProgress && t.ProviderID != "" {
-					retrySpec.Run = r
-					retrySpec.Run.Input = autoRetryContinuePrompt
-					retrySpec.Run.Attachments = nil
-					retrySpec.Run.Skills = nil
+				if madeProgress {
+					if t.ProviderID != "" {
+						retrySpec.Run = r
+						retrySpec.Run.Input = autoRetryContinuePrompt
+						retrySpec.Run.Attachments = nil
+						retrySpec.Run.Skills = nil
+					} else {
+						// Tools/output already ran during the failed attempt without a bound
+						// provider session; NEVER resend the raw original prompt (which would
+						// repeat side effects). Bridge recorded mid-turn progress instead.
+						entries, terr := a.db.ThreadTimeline(t.ID)
+						recoveryPrompt, ok := buildMidTurnRetryPrompt(r, entries)
+						if terr != nil || !ok {
+							emitRetryDiag("failed", "Cannot safely auto-retry after partial progress without a bound session.", false)
+							break
+						}
+						retrySpec.Run = r
+						retrySpec.Run.Input = recoveryPrompt
+						retrySpec.Run.Attachments = nil
+						retrySpec.Run.Skills = nil
+						retrySpec.Run.Input = a.appendSharedWorkspaceContext(ctx, t, retrySpec.Run.Input)
+						retrySpec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, retrySpec.Run.Input)
+					}
 				}
 
 				sink.setAttemptPrefix(fmt.Sprintf("r%d/", retryAttempt))
