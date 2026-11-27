@@ -378,3 +378,18 @@ func TestGitHubPRListMissingGHGraceful(t *testing.T) {
 		t.Fatalf("expected GHAvailable=false with helpful message, got %+v", res)
 	}
 }
+
+func TestGitHubIssueListReturnsRealGHErrorOnPrivateRepoFailure(t *testing.T) {
+	a := &App{}
+	withFakeGH(t, "acme/private-repo", "main", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+		return nil, "GraphQL: Could not resolve to a Repository", errors.New("exit status 1")
+	})
+
+	_, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.list", GitHubListParams{Repo: "acme/private-repo"}))
+	if err == nil {
+		t.Fatal("expected real gh CLI error to surface instead of falling through to public REST 404")
+	}
+	if !strings.Contains(err.Error(), "Could not resolve to a Repository") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}

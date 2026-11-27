@@ -519,11 +519,71 @@ func (s *desktop) atelierWorkspaceResizeGutter(c *ui.Context, p palette, curMain
 	})
 }
 
+// drawRightIslandAmbientAura paints a calm, theme-harmonized luminous backdrop wash
+// beneath the right floating island's GPU Frosted Glass so frosted bokeh depth and
+// specular glass rims remain unmistakably visible on both light and dark themes.
+func drawRightIslandAmbientAura(pt *ui.Painter, r ui.Rect, p palette) {
+	if r.W <= 0 || r.H <= 0 || glassIsSolid(p.GlassLevel) {
+		return
+	}
+	scale := clampF32(p.GlassLevel/defaultGlassLevel, 0.35, 1.35)
+	c1, c2, c3 := p.SendGrad[0], p.SendGrad[1], p.Accent
+	a1, a2, a3 := float32(0.11)*scale, float32(0.09)*scale, float32(0.07)*scale
+	if p.Spring {
+		if p.Dark {
+			c1, c2, c3 = ui.Hex("#248F83"), ui.Hex("#CBB27D"), ui.Hex("#5B7FE6")
+			a1, a2, a3 = 0.14*scale, 0.10*scale, 0.09*scale
+		} else {
+			c1, c2, c3 = ui.Hex("#47C1B2"), ui.Hex("#E7C784"), ui.Hex("#8BB4F6")
+			a1, a2, a3 = 0.15*scale, 0.14*scale, 0.11*scale
+		}
+	} else if p.Nebula {
+		if p.Dark {
+			c1, c2, c3 = ui.Hex("#7C3AED"), ui.Hex("#2563EB"), ui.Hex("#06B6D4")
+			a1, a2, a3 = 0.18*scale, 0.14*scale, 0.11*scale
+		} else {
+			c1, c2, c3 = ui.Hex("#A78BFA"), ui.Hex("#60A5FA"), ui.Hex("#F472B6")
+			a1, a2, a3 = 0.16*scale, 0.13*scale, 0.10*scale
+		}
+	}
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.16, Y: 0.14},
+		Radius: max(r.W*0.72, 260),
+		Stops: []ui.GradientStop{
+			{Color: c1.Alpha(a1), At: 0},
+			{Color: c1.Alpha(0), At: 0.78},
+		},
+	}, 14)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.86, Y: 0.42},
+		Radius: max(r.W*0.68, 240),
+		Stops: []ui.GradientStop{
+			{Color: c2.Alpha(a2), At: 0},
+			{Color: c2.Alpha(0), At: 0.78},
+		},
+	}, 14)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.34, Y: 0.88},
+		Radius: max(r.W*0.75, 280),
+		Stops: []ui.GradientStop{
+			{Color: c3.Alpha(a3), At: 0},
+			{Color: c3.Alpha(0), At: 0.78},
+		},
+	}, 14)
+}
+
 func (s *desktop) atelierFloatingRightIsland(c *ui.Context, p palette, chrome atelierChrome, key string, content func()) {
-	ui.Column(c.Key(key)).Fill().MinWidth(0).MinHeight(0).Radius(14).Clip().
-		Material(translucentGlassMaterial(p, chrome.RightIslandBg, 0.86, 0.84)).
-		Border(1, chrome.RightIslandBd).
-		Shadow(0, 6, 20, 0, chrome.RightIslandSh).Children(content)
+	bypass := s.themeWave.active || s.workbench.stageAnim.active
+	ui.Box(c.Key(key)).Fill().MinWidth(0).MinHeight(0).Radius(14).Clip().
+		Border(1, liquidGlassBorder(p)).
+		Shadow(0, 8, 28, 0, chrome.RightIslandSh).
+		Draw(func(pt *ui.Painter, r ui.Rect) {
+			drawRightIslandAmbientAura(pt, r, p)
+		}).Children(func() {
+		ui.Column(c.Key(key + "-glass")).Fill().MinWidth(0).MinHeight(0).
+			Material(shellGlassMaterial(p, chrome.RightIslandBg, 0.50, 0.46, 22, bypass)).
+			Children(content)
+	})
 }
 
 // atelierTopCommandBar renders Zone 1: the full-width unified frameless top command bar.
@@ -729,10 +789,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 						}
 						if showRightToggle {
 							dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func() {
-								s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-								if s.prefs.ShowWorkspace {
-									s.refreshPanel()
-								}
+								s.toggleWorkspacePanel()
 							})
 						}
 					})
@@ -870,10 +927,7 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 		})
 		_, wsFound := s.workspaceTarget(t, found)
 		railBtn("rail-workspace", s.tr("Workspace"), "mod+\\", kubai.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
-			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-			if s.prefs.ShowWorkspace {
-				s.refreshPanel()
-			}
+			s.toggleWorkspacePanel()
 		})
 		railBtn("rail-subagents", s.tr("Subagents"), "", kubai.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
 			s.subagentPanelOpen = !s.subagentPanelOpen
@@ -1164,10 +1218,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			})
 			_, wsFound := s.workspaceTarget(t, found)
 			utilBtn("rail-workspace", s.tr("Workspace"), "mod+\\", kubai.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
-				s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-				if s.prefs.ShowWorkspace {
-					s.refreshPanel()
-				}
+				s.toggleWorkspacePanel()
 			})
 			utilBtn("rail-subagents", s.tr("Subagents"), "", kubai.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
 				s.subagentPanelOpen = !s.subagentPanelOpen

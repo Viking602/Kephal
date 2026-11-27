@@ -1684,9 +1684,9 @@ func TestAGYEditLineCountsMergedDiffAndThinking(t *testing.T) {
 		t.Fatalf("expected AGY thinking headline visible, texts=%v", tt.Texts())
 	}
 	// 2. Consecutive edits to `nebula_sidebar.go` (`agy/e1` + `agy/e2`) coalesce into ONE growing
-	//    edit row (`×2`, summed +6 -4) with unified Codex inline diff card showing BOTH hunks,
+	//    edit row (`· 2 次修改`, summed +6 -4) with unified Codex inline diff card showing BOTH hunks,
 	//    while `layout.go` shows +4 -2 and `pill_helper.go` shows +3.
-	if !tt.HasText("已编辑的文件") || !tt.HasText("×2") || !tt.HasText("+6") || !tt.HasText("-4") {
+	if !tt.HasText("已编辑的文件") || !tt.HasText("· 2 次修改") || !tt.HasText("+6") || !tt.HasText("-4") {
 		t.Fatalf("expected coalesced AGY edit row with Codex inline diff card header, texts=%v", tt.Texts())
 	}
 	if !tt.HasText("已编辑 layout.go") || !tt.HasText("+4") || !tt.HasText("已编辑 pill_helper.go") {

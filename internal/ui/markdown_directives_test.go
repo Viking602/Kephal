@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"vortex/internal/app"
 	"vortex/internal/domain"
 
 	"github.com/egoist/mygo/ui"
@@ -211,4 +212,115 @@ func TestCodexFileCitationStreamingNeverLeaksRawDirectiveAndRendersLink(t *testi
 		t.Fatalf("cleanSubagentPreview = %q, want %q", preview, "已导出 2026年11月CPU日报缺报主机.xlsx")
 	}
 
+}
+
+func TestNormalizeGitHubMarkdownHTMLCursorBugbotAndDetails(t *testing.T) {
+	raw := strings.Join([]string{
+		"`githubIssueList` still falls through to the unauthenticated public REST API.",
+		"",
+		"<!-- DESCRIPTION END -->",
+		"<!-- BUGBOT_BUG_ID: 9a541ef1-bd13-4156-9374-c2d227a462f8 -->",
+		"<!-- LOCATIONS START",
+		"internal/app/github_panel.go#L1584-L1667",
+		"LOCATIONS END -->",
+		`<div><a href="https://cursor.com/open?link=abc" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cursor.com/assets/images/fix-in-cursor-dark.png"><source media="(prefers-color-scheme: light)" srcset="https://cursor.com/assets/images/fix-in-cursor-light.png"><img alt="Fix in Cursor" width="115" height="28" src="https://cursor.com/assets/images/fix-in-cursor-dark.png"></picture></a>&nbsp;<a href="https://cursor.com/agents?link=xyz" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cursor.com/assets/images/fix-in-web-dark.png"><source media="(prefers-color-scheme: light)" srcset="https://cursor.com/assets/images/fix-in-web-light.png"><img alt="Fix in Web" width="99" height="28" src="https://cursor.com/assets/images/fix-in-web-dark.png"></picture></a></div>`,
+		"",
+		"<details><summary>More context</summary>Use <kbd>Cmd+K</kbd> and <strong>review</strong>.</details>",
+		"",
+		"<details>",
+		"<summary>Additional Locations (1)</summary>",
+		"",
+		"- [`internal/app/cli_terminal.go#L257-L266`](https://github.com/Viking602/Akivili/blob/main/internal/app/cli_terminal.go#L257-L266)",
+		"",
+		"</details>",
+		"",
+		"<table><tr><th>File</th><th>Status</th></tr><tr><td>`workspace.go`</td><td>Ready</td></tr></table>",
+		"",
+		"```html",
+		"<!-- preserved inside fence -->",
+		"<div>keep raw</div>",
+		"```",
+		"Inline code `<!-- keep -->` stays intact.",
+	}, "\n")
+
+	lightOut := normalizeGitHubMarkdownHTML(raw, false)
+	outsideFence := strings.Split(lightOut, "```html")[0]
+	for _, forbidden := range []string{"DESCRIPTION END", "BUGBOT_BUG_ID", "LOCATIONS START", "<picture", "<source", "<div", "&nbsp;", "<details", "<summary"} {
+		if strings.Contains(outsideFence, forbidden) {
+			t.Fatalf("light normalization leaked raw HTML %q in:\n%s", forbidden, outsideFence)
+		}
+	}
+	wantLight := []string{
+		"[![Fix in Cursor](https://cursor.com/assets/images/fix-in-cursor-light.png)](https://cursor.com/open?link=abc)",
+		"[![Fix in Web](https://cursor.com/assets/images/fix-in-web-light.png)](https://cursor.com/agents?link=xyz)",
+		"**▸ More context**",
+		"**▸ Additional Locations (1)**",
+		"- [`internal/app/cli_terminal.go#L257-L266`](https://github.com/Viking602/Akivili/blob/main/internal/app/cli_terminal.go#L257-L266)",
+		"| File | Status |",
+		"| `workspace.go` | Ready |",
+		"`Cmd+K`",
+		"**review**",
+		"<!-- preserved inside fence -->",
+		"<div>keep raw</div>",
+		"`<!-- keep -->`",
+	}
+	for _, want := range wantLight {
+		if !strings.Contains(lightOut, want) {
+			t.Fatalf("light normalization missing %q in:\n%s", want, lightOut)
+		}
+	}
+	if w, h, ok := lookupMarkdownImageSizeHint("https://cursor.com/assets/images/fix-in-cursor-light.png"); !ok || w != 115 || h != 28 {
+		t.Fatalf("expected size hint 115x28 for Fix in Cursor light badge, got (%v, %v, %v)", w, h, ok)
+	}
+
+	darkOut := normalizeGitHubMarkdownHTML(raw, true)
+	if !strings.Contains(darkOut, "[![Fix in Cursor](https://cursor.com/assets/images/fix-in-cursor-dark.png)](https://cursor.com/open?link=abc)") {
+		t.Fatalf("dark normalization must select dark <source> srcset, got:\n%s", darkOut)
+	}
+
+	// Render inside PR panel and verify zero raw HTML leaks & clickable badge pills render!
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = true
+	s.page = wsPagePR
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+	pv := s.panel(s.selected)
+	pv.gh.ensureDefaults()
+	pv.gh.repoSlug = "Viking602/Akivili"
+	pv.gh.prLoaded = true
+	pv.gh.prSelected = 2
+	pv.gh.prDetail = &app.GitHubPRDetail{
+		GitHubPRSummary: app.GitHubPRSummary{Number: 2, Title: "Test PR", State: "OPEN", Author: "Viking602"},
+		RepoSlug:        "Viking602/Akivili",
+		Body:            raw,
+	}
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tt, 900*time.Millisecond)
+
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "BUGBOT_BUG_ID") || strings.Contains(txt, "<picture") || strings.Contains(txt, "srcset=") || strings.Contains(txt, "DESCRIPTION END") || strings.Contains(txt, "<details") || strings.Contains(txt, "</details>") || strings.Contains(txt, "<summary>") {
+			t.Fatalf("raw GitHub HTML leaked into rendered UI text: %q", txt)
+		}
+	}
+	if !tt.HasText("Fix in Cursor") || !tt.HasText("Fix in Web") || !tt.HasText("Additional Locations (1)") {
+		t.Fatalf("expected rendered clickable badge pills and details summary, got texts: %v", tt.Texts())
+	}
+
+	// Verify <details> starts COLLAPSED by default, expands on click, and collapses on second click!
+	if tt.HasText("internal/app/cli_terminal.go#L257-L266") {
+		t.Fatal("expected <details> body to start collapsed by default")
+	}
+	mustClick(t, tt, "Additional Locations (1)")
+	settleFrames(t, tt, 600*time.Millisecond)
+	if !tt.HasText("internal/app/cli_terminal.go#L257-L266") {
+		t.Fatalf("expected <details> body to expand after clicking summary, visible texts: %v", tt.Texts())
+	}
+	mustClick(t, tt, "Additional Locations (1)")
+	settleFrames(t, tt, 600*time.Millisecond)
+	if tt.HasText("internal/app/cli_terminal.go#L257-L266") {
+		t.Fatal("expected <details> body to collapse again after second click")
+	}
 }

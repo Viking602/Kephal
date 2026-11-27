@@ -221,6 +221,11 @@ func lobeBtn(c *ui.Context, p palette, key, label string, o btnOpts) ui.Element 
 	}
 	if disabled {
 		b.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+	} else if !c.Preferences().ReduceMotion {
+		b.Transition(p.Transition)
+		if b.Pressed() {
+			b.Scale(0.965, 0.965)
+		}
 	}
 	iconSize := float32(14)
 	if o.Size == ltheme.Small {

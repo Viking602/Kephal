@@ -1645,6 +1645,10 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 			res.AuthError = stderr
 			return res, nil
 		}
+		if stderr == "" {
+			stderr = err.Error()
+		}
+		return res, fmt.Errorf("拉取 Issues 失败: %s", stderr)
 	}
 
 	// Public REST API fallback when gh is unavailable.

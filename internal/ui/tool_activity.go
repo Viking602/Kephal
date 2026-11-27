@@ -95,7 +95,6 @@ func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int,
 	delF := row.AnimateTo("del-val", float32(removed), motion.Smooth(340*time.Millisecond))
 	addHop := row.AnimateTo("add-hop", 0, motion.Bouncy(380*time.Millisecond))
 	delHop := row.AnimateTo("del-hop", 0, motion.Bouncy(380*time.Millisecond))
-	liveF := row.AnimateTo("live-glow", boolToF32(running), ui.Animation{Duration: 220 * time.Millisecond, NonMotion: true})
 
 	pulse := float32(1)
 	if running {
@@ -109,40 +108,40 @@ func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int,
 	row.Children(func() {
 		if added > 0 || dispAdded > 0 {
 			glow := clamp01(addHop)
-			bgAlpha := clamp01(0.52*liveF*pulse + 0.42*glow)
-			chip := ui.Box(c.Key(key+"/add")).Padding(0, 3.5).Radius(4).Shrink(0)
+			bgAlpha := clamp01(0.18 * glow)
+			fg := p.DiffAdd
+			if running {
+				fg = fg.Alpha(0.78 + 0.22*pulse)
+			}
+			chip := ui.Box(c.Key(key+"/add")).Padding(0, 1).Radius(3.5).Shrink(0)
 			if bgAlpha > 0.01 {
 				chip.Background(p.SuccessSurface.Alpha(bgAlpha))
 			}
 			if addHop != 0 {
-				chip.Translate(0, -3.0*addHop)
-			}
-			if glow > 0.005 {
-				sc := 1 + 0.07*glow
-				chip.Scale(sc, sc)
+				chip.Translate(0, -1.5*addHop)
 			}
 			chip.Children(func() {
 				ui.Text(c, fmt.Sprintf("+%d", dispAdded)).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(11.5).FontWeight(620).TextColor(p.DiffAdd).SingleLine()
+					FontSize(12).FontWeight(460).TextColor(fg).SingleLine()
 			})
 		}
 		if removed > 0 || dispRemoved > 0 {
 			glow := clamp01(delHop)
-			bgAlpha := clamp01(0.52*liveF*pulse + 0.42*glow)
-			chip := ui.Box(c.Key(key+"/del")).Padding(0, 3.5).Radius(4).Shrink(0)
+			bgAlpha := clamp01(0.18 * glow)
+			fg := p.DiffDel
+			if running {
+				fg = fg.Alpha(0.78 + 0.22*pulse)
+			}
+			chip := ui.Box(c.Key(key+"/del")).Padding(0, 1).Radius(3.5).Shrink(0)
 			if bgAlpha > 0.01 {
 				chip.Background(p.DangerSurface.Alpha(bgAlpha))
 			}
 			if delHop != 0 {
-				chip.Translate(0, -3.0*delHop)
-			}
-			if glow > 0.005 {
-				sc := 1 + 0.07*glow
-				chip.Scale(sc, sc)
+				chip.Translate(0, -1.5*delHop)
 			}
 			chip.Children(func() {
 				ui.Text(c, fmt.Sprintf("-%d", dispRemoved)).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(11.5).FontWeight(620).TextColor(p.DiffDel).SingleLine()
+					FontSize(12).FontWeight(460).TextColor(fg).SingleLine()
 			})
 		}
 	})

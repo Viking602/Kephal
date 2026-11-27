@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"vortex/internal/app"
+	"vortex/internal/domain"
 	"vortex/internal/workspace"
 )
 
@@ -30,39 +31,37 @@ func mustClick(t *testing.T, tester *ui.Tester, label string) {
 	}
 }
 
-func TestRightPanelCindyT3LauncherTabsAndExpand(t *testing.T) {
+func TestRightPanelFirstOpenCindyT3LauncherTabsAndExpand(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "zh-Hans"
-	s.prefs.ShowWorkspace = true
+	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
 	s.snapshot.Runs = nil
 	s.snapshot.Approvals = nil
-	s.page = wsPageFiles
 
 	tester := ui.NewTester(s.view, 1360, 860)
 	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	settleFrames(t, tester, 900*time.Millisecond)
 
-	// Default open tabs must include Files, Changes, PR, Issues.
-	if len(s.wsOpenTabs) < 4 {
-		t.Fatalf("expected at least 4 default open tabs, got %v", s.wsOpenTabs)
+	// First open via toggleWorkspacePanel must open directly into the serene Cindy/T3
+	// frosted-glass "添加面板" launcher with zero pre-crowded tabs.
+	s.toggleWorkspacePanel()
+	settleFrames(t, tester, 900*time.Millisecond)
+	if !s.prefs.ShowWorkspace || s.page != wsPageLauncher {
+		t.Fatalf("expected first-open launcher (show=%v page=%d)", s.prefs.ShowWorkspace, s.page)
 	}
-
-	// Open Cindy/T3 panel launcher via '+' button.
-	mustClick(t, tester, "打开面板")
-	settleFrames(t, tester, 600*time.Millisecond)
-	if s.page != wsPageLauncher {
-		t.Fatalf("expected wsPageLauncher (%d), got %d", wsPageLauncher, s.page)
+	if len(s.wsOpenTabs) != 0 {
+		t.Fatalf("expected empty tab bar on first open, got %v", s.wsOpenTabs)
 	}
-	if !tester.HasText("打开面板") || !tester.HasText("Pull Requests") || !tester.HasText("Issues") {
+	if !tester.HasText("添加面板") || !tester.HasText("Pull Requests") || !tester.HasText("Issues") {
 		t.Fatalf("expected Cindy/T3 launcher texts to be visible")
 	}
 
-	// Open Browser panel from launcher.
+	// Open Browser panel from launcher -> adds ONLY Browser tab.
 	mustClick(t, tester, "浏览器")
 	settleFrames(t, tester, 600*time.Millisecond)
-	if s.page != wsPageBrowser {
-		t.Fatalf("expected wsPageBrowser (%d) after launcher click, got %d", wsPageBrowser, s.page)
+	if s.page != wsPageBrowser || len(s.wsOpenTabs) != 1 || s.wsOpenTabs[0] != wsPageBrowser {
+		t.Fatalf("expected only Browser tab open, got page=%d tabs=%v", s.page, s.wsOpenTabs)
 	}
 
 	// Toggle expand/restore width button.
@@ -77,17 +76,20 @@ func TestRightPanelCindyT3LauncherTabsAndExpand(t *testing.T) {
 		t.Fatal("expected s.wsExpanded=false after restoring split")
 	}
 
-	// Close active Browser tab -> should switch away cleanly.
+	// Closing the last open tab cleanly returns to the Cindy/T3 launcher canvas.
 	mustClick(t, tester, "关闭标签页")
 	settleFrames(t, tester, 600*time.Millisecond)
-	if s.page == wsPageBrowser {
-		t.Fatal("expected Browser tab to close and switch away")
+	if s.page != wsPageLauncher || len(s.wsOpenTabs) != 0 {
+		t.Fatalf("expected closing last tab to return to launcher, got page=%d tabs=%v", s.page, s.wsOpenTabs)
 	}
 
 	// Verify ReduceMotion also settles cleanly to 0 FPS.
 	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	mustClick(t, tester, "打开面板")
+	mustClick(t, tester, "文件浏览器")
 	settleFrames(t, tester, 350*time.Millisecond)
+	if s.page != wsPageFiles {
+		t.Fatalf("expected wsPageFiles after clicking 文件浏览器, got %d", s.page)
+	}
 }
 
 func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {
@@ -113,7 +115,6 @@ func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {
 	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	settleFrames(t, tester, 400*time.Millisecond)
 
-	// Opening a Markdown file must default to Preview mode.
 	if !pv.mdPreview {
 		t.Fatal("expected pv.mdPreview=true by default for README.md")
 	}
@@ -124,14 +125,12 @@ func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {
 		t.Fatal("expected rendered Markdown heading text in preview mode")
 	}
 
-	// Switch to Source mode.
 	mustClick(t, tester, "源码")
 	settleFrames(t, tester, 400*time.Millisecond)
 	if pv.mdPreview {
 		t.Fatal("expected pv.mdPreview=false after clicking Source")
 	}
 
-	// Switch back to Preview mode.
 	mustClick(t, tester, "预览")
 	settleFrames(t, tester, 400*time.Millisecond)
 	if !pv.mdPreview {
@@ -218,12 +217,10 @@ func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
 	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	settleFrames(t, tester, 400*time.Millisecond)
 
-	// PR List view renders current-branch PR.
 	if !tester.HasText("Right dock PR, Issue & Markdown preview") {
 		t.Fatal("expected PR title in PR list")
 	}
 
-	// Open PR #42 detail.
 	mustClick(t, tester, "Right dock PR, Issue & Markdown preview")
 	settleFrames(t, tester, 400*time.Millisecond)
 	if pv.gh.prSelected != 42 {
@@ -231,6 +228,9 @@ func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
 	}
 	if !tester.HasText("internal/ui/workspace.go:88") {
 		t.Fatal("expected inline review thread file & line to be rendered")
+	}
+	if tester.HasText("功能说明") {
+		t.Fatal("PR body should render directly on canvas without a redundant '功能说明' header card")
 	}
 
 	// Dispatch review feedback repair prompt to Agent.
@@ -272,6 +272,15 @@ func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
 		t.Fatal("expected changed file README.md in Files sub-tab")
 	}
 
+	// Open Liquid Glass merge strategy popover and switch to Rebase + Delete branch.
+	mustClick(t, tester, "合并方式")
+	settleFrames(t, tester, 300*time.Millisecond)
+	mustClick(t, tester, "Rebase 合并")
+	settleFrames(t, tester, 300*time.Millisecond)
+	if pv.gh.prMergeMethod != "rebase" {
+		t.Fatalf("expected prMergeMethod='rebase', got %q", pv.gh.prMergeMethod)
+	}
+
 	// Trigger Merge PR -> must ask for confirmation first, then mark merged on confirm.
 	mustClick(t, tester, "合并 PR")
 	settleFrames(t, tester, 300*time.Millisecond)
@@ -285,7 +294,6 @@ func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
 		t.Fatalf("expected PR state MERGED after confirm, got %q", pv.gh.prDetail.State)
 	}
 
-	// Clean up watch state.
 	pv.gh.stopWatch()
 }
 
@@ -337,14 +345,12 @@ func TestWorkspaceIssuePanelAndAgentDispatch(t *testing.T) {
 		t.Fatalf("expected issueSelected=7, got %d", pv.gh.issueSelected)
 	}
 
-	// Test inline comment submission in demo mode.
 	pv.gh.issueCommentDraft = "Implemented with Preview/Source toggle!"
 	s.submitIssueComment(s.selected, pv, 7)
 	if len(pv.gh.issueDetail.Comments) != 2 {
 		t.Fatalf("expected 2 issue comments after submit, got %d", len(pv.gh.issueDetail.Comments))
 	}
 
-	// Dispatch Issue to Agent.
 	beforeRuns := len(s.snapshot.Runs)
 	mustClick(t, tester, "交给 Agent 处理")
 	settleFrames(t, tester, 300*time.Millisecond)
@@ -353,5 +359,148 @@ func TestWorkspaceIssuePanelAndAgentDispatch(t *testing.T) {
 	}
 	if !strings.Contains(s.snapshot.Runs[0].Input, "Issue #7") {
 		t.Fatalf("dispatched issue prompt missing Issue #7: %q", s.snapshot.Runs[0].Input)
+	}
+}
+
+func TestWorkspacePRAndIssueLoadingAndEmptyStates(t *testing.T) {
+	s := demoDesktop()
+	// Make background fixture runs idle so FramePending() strictly verifies workspace loading motion vs 0 FPS at rest.
+	for i := range s.snapshot.Runs {
+		s.snapshot.Runs[i].State = domain.Completed
+	}
+	s.snapshot.Approvals = nil
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = true
+	s.page = wsPagePR
+
+	pv := s.panel(s.selected)
+	pv.gh.ensureDefaults()
+	pv.gh.repoSlug = "acme/vortex"
+	pv.gh.ghAvailable = true
+	pv.gh.ghAuthed = true
+	pv.gh.prLoaded = false
+	pv.gh.prLoading = true
+	pv.gh.prList = nil
+
+	tester := ui.NewTester(s.view, 1440, 920)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tester.Frame()
+
+	// 1. PR list loading: must show animated loading skeleton, never blank.
+	if !tester.HasText("正在加载 Pull Requests…") {
+		t.Fatal("expected animated loading label when PR list is fetching")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected PR list loading view to actively schedule animation frames")
+	}
+
+	// ReduceMotion must keep loading text visible while staying at 0 FPS.
+	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tester, 250*time.Millisecond)
+	if !tester.HasText("正在加载 Pull Requests…") {
+		t.Fatal("expected loading label under ReduceMotion")
+	}
+	if tester.FramePending() {
+		t.Fatal("expected 0 FPS under ReduceMotion while loading")
+	}
+
+	// 2. Empty PR list once finished -> clear empty state + 0 FPS at rest.
+	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	pv.gh.prLoading = false
+	pv.gh.prLoaded = true
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("当前筛选下暂无 Pull Request") {
+		t.Fatal("expected clear empty state when PR list has zero items")
+	}
+	if tester.FramePending() {
+		t.Fatal("expected PR empty state to settle strictly to 0 FPS at rest")
+	}
+
+	// 3. Entering PR detail while loading -> animated detail skeleton + active frames.
+	pv.gh.prSelected = 99
+	pv.gh.prDetail = nil
+	pv.gh.prDetailLoading = true
+	tester.Frame()
+	if !tester.HasText("正在加载 PR 详情…") {
+		t.Fatal("expected PR detail loading indicator when opening a PR")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected PR detail loader to actively animate instead of staying static")
+	}
+
+	// 4. PR detail finishes loading -> transitions smoothly and settles to 0 FPS at rest.
+	pv.gh.prDetailLoading = false
+	pv.gh.prDetail = &app.GitHubPRDetail{
+		GitHubPRSummary: app.GitHubPRSummary{
+			Number:  99,
+			Title:   "Animated PR detail entrance",
+			State:   "OPEN",
+			Author:  "viking",
+			HeadRef: "feat/motion",
+			BaseRef: "main",
+		},
+		Body: "Hello animated PR detail.",
+	}
+	settleFrames(t, tester, 500*time.Millisecond)
+	if !tester.HasText("Animated PR detail entrance") {
+		t.Fatal("expected PR detail title after load completes")
+	}
+	if tester.FramePending() {
+		t.Fatal("expected loaded PR detail view to settle strictly to 0 FPS at rest")
+	}
+
+	// 5. Failed/empty PR detail fallback -> clear retry state, never blank.
+	pv.gh.prDetail = nil
+	pv.gh.prDetailLoading = false
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("暂未加载到该 PR 详情") {
+		t.Fatal("expected empty/retry fallback when PR detail could not load")
+	}
+
+	// 6. Issue list loading -> animated skeleton; then empty state; then Issue detail loading.
+	s.page = wsPageIssues
+	pv.gh.issueLoaded = false
+	pv.gh.issueLoading = true
+	pv.gh.issueList = nil
+	tester.Frame()
+	if !tester.HasText("正在加载 Issues…") {
+		t.Fatal("expected animated loading label for Issues list")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected Issues list loading view to animate")
+	}
+	pv.gh.issueLoading = false
+	pv.gh.issueLoaded = true
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("当前筛选下暂无 Issue") {
+		t.Fatal("expected empty state when Issues list is empty")
+	}
+	pv.gh.issueSelected = 12
+	pv.gh.issueDetail = nil
+	pv.gh.issueDetailLoading = true
+	tester.Frame()
+	if !tester.HasText("正在加载 Issue 详情…") {
+		t.Fatal("expected animated loading view when opening an Issue")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected Issue detail loading view to animate")
+	}
+
+	// 7. Files loading & empty states.
+	s.page = wsPageFiles
+	pv.files = nil
+	pv.busy = true
+	pv.requestFile = ""
+	tester.Frame()
+	if !tester.HasText("正在加载文件列表…") {
+		t.Fatal("expected animated loading view for file list")
+	}
+	if !tester.FramePending() {
+		t.Fatal("expected file list loading view to animate")
+	}
+	pv.busy = false
+	settleFrames(t, tester, 450*time.Millisecond)
+	if !tester.HasText("此目录为空。") {
+		t.Fatal("expected empty state when directory is empty")
 	}
 }
