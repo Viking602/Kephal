@@ -2,15 +2,13 @@ package ui
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"vortex/internal/app"
 	"vortex/internal/domain"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -55,10 +53,6 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	if !tt.HasText("进行中 · 1") {
 		t.Fatalf("expected live Nebula sidebar count '进行中 · 1', texts=%v", tt.Texts())
 	}
-	dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "nebula-sb-1-running", tt)
-	}
 
 	// Transition Running -> Completed: must animate smoothly across frames (not snap in 1 frame).
 	s.snapshot.Runs[0].State = domain.Completed
@@ -73,9 +67,6 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	if !tt.FramePending() {
 		t.Fatal("expected Nebula sidebar Running -> Idle transition to keep animating at 90ms")
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "nebula-sb-2-mid", tt)
-	}
 
 	// Settle after smooth ink reveal + fold transition completes -> strictly 0 FPS.
 	tt.Advance(1600 * time.Millisecond)
@@ -84,9 +75,6 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	}
 	if !tt.HasText("进行中 · 0") {
 		t.Fatalf("expected settled Nebula sidebar count '进行中 · 0', texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "nebula-sb-3-settled", tt)
 	}
 
 	// Toggling 「仅看运行中」 must also animate smoothly and settle to 0 FPS.
@@ -187,10 +175,6 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	if !okStop1 || stop1.Bounds.Y <= stop0.Bounds.Y {
 		t.Fatalf("expected live tool bar [Esc] 中断 below visible reasoning row (y0=%.1f y1=%.1f)", stop0.Bounds.Y, stop1.Bounds.Y)
 	}
-	dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "trace-motion-1-collapsed", tt)
-	}
 
 	// 2. Complete git status -> during 100ms inter-command gap, live bar holds calmly without strobing to 思考中.
 	v.history[3].Status = "completed (0)"
@@ -232,9 +216,6 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	}
 	if !tt.HasText("已对“traceRow”进行搜索") || !tt.HasText("git status --short") || !tt.HasText("git diff --stat") {
 		t.Fatalf("expected expanded live trace to list all tools flat on demand, texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "trace-motion-2-expanded", tt)
 	}
 	if err := tt.Click("正在工作"); err != nil {
 		t.Fatalf("collapse live work bar: %v", err)
@@ -340,9 +321,6 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 					}
 				}
 			}
-			if dir := os.Getenv("AKIVLI_MACOS_SIDEBAR_SNAPSHOT_DIR"); dir != "" {
-				saveSnapshot(t, dir, "nebula-macos-v3-"+tc.name, tt)
-			}
 		})
 	}
 }
@@ -388,11 +366,6 @@ func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
 			}
 			key := pr.ID + "-" + mode
 			seenDockPNG[key] = string(macPNG)
-			if dir := os.Getenv("AKIVLI_DOCK_ICON_SNAPSHOT_DIR"); dir != "" {
-				if err := os.WriteFile(filepath.Join(dir, "dock-icon-"+key+".png"), macPNG, 0o644); err != nil {
-					t.Fatalf("write dock icon preview %s: %v", key, err)
-				}
-			}
 		}
 	}
 	if len(themePresets) != 2 {
@@ -439,9 +412,6 @@ func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
 			}
 			if tt.HasText("已就绪") || tt.HasText("需登录") {
 				t.Fatalf("home page should not display runtime readiness pills, texts=%v", tt.Texts())
-			}
-			if dir := os.Getenv("AKIVLI_BRAND_SNAPSHOT_DIR"); dir != "" {
-				saveSnapshot(t, dir, "vortex-v6-brand-"+tc.name, tt)
 			}
 		})
 	}
@@ -543,11 +513,6 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 		t.Fatalf("expected compact turn hook inspector badge '钩子 (16)', texts=%v", tt.Texts())
 	}
 
-	dir := os.Getenv("AKIVLI_HOOK_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "hooks-1-collapsed-light", tt)
-	}
-
 	// Clicking the compact hook badge opens the grouped Hook Inspector popover (4 stages, not 16 lines).
 	tt.ClickAt(hookBtn.Bounds.X+hookBtn.Bounds.W/2, hookBtn.Bounds.Y+hookBtn.Bounds.H/2)
 	tt.Frame()
@@ -555,13 +520,6 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Fatalf("hook inspector popover missing %q, texts=%v", want, tt.Texts())
 		}
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "hooks-2-popover-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "hooks-3-popover-dark", tt)
-		s.prefs.Appearance = "light"
 	}
 
 	v.history = append(v.history, domain.Entry{
@@ -687,11 +645,6 @@ func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
 		t.Fatal("subagent rows must stay folded by default so main prose comes first")
 	}
 
-	dir := os.Getenv("AKIVLI_SUBAGENT_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "sub-1-collapsed-content-first-light", tt)
-	}
-
 	// 3. Expanded state: unified trace with ZERO divider row, deduplicated names, zero /root/ noise, zero raw markdown URLs.
 	v.expanded["work-hdr/"+runID] = true
 	tt.Frame()
@@ -711,14 +664,6 @@ func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
 			t.Fatalf("expanded subagent row must not leak noisy text %q, texts=%v", forbidden, tt.Texts())
 		}
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "sub-2-expanded-unified-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "sub-3-expanded-unified-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
 
 	// 4. Clicking a compact subagent row opens the dedicated right-side subagentPanel with full model & markdown details.
 	if err := tt.Click("Feynman"); err != nil {
@@ -735,12 +680,6 @@ func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
 		if tt.HasText(panelNoise) {
 			t.Fatalf("redesigned subagent side panel must not render low-signal noise %q, texts=%v", panelNoise, tt.Texts())
 		}
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "sub-4-panel-open-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "sub-5-panel-open-dark", tt)
 	}
 }
 
@@ -821,15 +760,6 @@ func TestRepeatedInterruptContinueStopNoDuplicateDividers(t *testing.T) {
 		t.Fatalf("expected exactly 1 Continue button (on latest stopped turn only), got %d", contBtns)
 	}
 
-	if dir := os.Getenv("AKIVLI_INTR_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "intr-1-collapsed-light", tt)
-		v.expanded["work-hdr/run-stop-1"] = true
-		tt.Frame()
-		saveSnapshot(t, dir, "intr-2-expanded-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "intr-3-expanded-dark", tt)
-	}
 }
 
 func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
@@ -1062,7 +992,6 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 
 	// 5. Verify ALL 8 theme presets render cleanly in both Light & Dark modes (expanded & 48px rail).
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	snapDir := os.Getenv("AKIVLI_FUSED_SNAPSHOT_DIR")
 	for _, preset := range themePresets {
 		for _, appearance := range []string{"light", "dark"} {
 			s.prefs.Theme = preset.ID
@@ -1086,17 +1015,11 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 					}
 				}
 			}
-			if snapDir != "" && (preset.ID == "spring-missive" || preset.ID == "nebula") {
-				saveSnapshot(t, snapDir, fmt.Sprintf("fused-%s-expanded-%s", preset.ID, appearance), tt)
-			}
 
 			s.prefs.SidebarHidden = true
 			tt.Frame()
 			if _, okBtn := tt.AccessByRole(ui.RoleButton, "展开侧边栏"); !okBtn {
 				t.Fatalf("preset %s (%s) collapsed 48px rail missing expand button", preset.ID, appearance)
-			}
-			if snapDir != "" && (preset.ID == "spring-missive" || preset.ID == "nebula") {
-				saveSnapshot(t, snapDir, fmt.Sprintf("fused-%s-rail-%s", preset.ID, appearance), tt)
 			}
 		}
 	}
@@ -1158,9 +1081,6 @@ func TestAppearanceCircularExpandWave(t *testing.T) {
 	if outsidePx.R < 180 || outsidePx.G < 180 || outsidePx.B < 180 {
 		t.Fatalf("expected old light theme still visible outside expanding circle at far corner, got rgba=%+v", outsidePx)
 	}
-	if snapDir := os.Getenv("AKIVLI_WAVE_SNAPSHOT_DIR"); snapDir != "" {
-		saveSnapshot(t, snapDir, "theme-wave-mid-light-to-dark", tt)
-	}
 
 	// After 380ms duration finishes: wave clears cleanly and settles strictly to 0 FPS.
 	tt.Advance(320 * time.Millisecond)
@@ -1188,7 +1108,6 @@ func TestAppearanceCircularExpandWave(t *testing.T) {
 
 func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 	now := time.Now()
-	dir := os.Getenv("AKIVLI_SIDEBAR_PROJ_SNAPSHOT_DIR")
 
 	cases := []struct {
 		name       string
@@ -1303,9 +1222,6 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 				}
 			}
 
-			if dir != "" {
-				saveSnapshot(t, dir, "sidebar-proj-"+tc.name, tt)
-			}
 		})
 	}
 }
@@ -1362,11 +1278,6 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 		t.Fatal("expected sidebar selection glide to be active after row bounds are captured")
 	}
 
-	dir := os.Getenv("AKIVLI_SWITCH_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "session-switch-1-before", tt)
-	}
-
 	// 1. Click sw-1 (moving upward from sw-3 -> sw-1): must animate smoothly mid-flight!
 	row1, okRow1 := tt.AccessByRole(ui.RoleButton, "查一下线上最近两个月 CPU 趋势")
 	if !okRow1 {
@@ -1384,9 +1295,6 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 	if !tt.FramePending() {
 		t.Fatal("expected sidebar highlight glide and stage cross-fade to be actively animating at 65ms")
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "session-switch-2-mid-glide", tt)
-	}
 
 	// 2. After ~480ms, spring glide + 210ms stage transition must settle strictly to 0 FPS!
 	tt.Advance(480 * time.Millisecond)
@@ -1395,9 +1303,6 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 	}
 	if !tt.HasText("已完成最近两个月 CPU 趋势分析。") {
 		t.Fatalf("expected sw-1 conversation content visible after switch, texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "session-switch-3-settled", tt)
 	}
 
 	// 3. Switch downward (sw-1 -> sw-3): records downward direction (+1) and animates smoothly.
@@ -1488,8 +1393,6 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 		t.Fatal("initial loaded thread should settle cleanly at 0 FPS")
 	}
 
-	dir := os.Getenv("AKIVLI_SWITCH_SNAPSHOT_DIR")
-
 	// 1. Click uncached thread async-1: must NOT flash empty welcome screen; shows skeleton after 45ms grace.
 	row1, okRow1 := tt.AccessByRole(ui.RoleButton, "排查线上定时任务堆积")
 	if !okRow1 {
@@ -1512,9 +1415,6 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 	tt.Advance(400 * time.Millisecond)
 	if tt.HasText("我们在做什么？") {
 		t.Fatal("uncached session must continue showing skeleton rather than welcomeCanvas while loading")
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "async-switch-1-skeleton", tt)
 	}
 
 	// 2. Daemon delivers async snapshot for async-1 -> MUST trigger content reveal animation right now!
@@ -1539,9 +1439,6 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 	if !s.contentRevealAnim.active || !tt.FramePending() {
 		t.Fatal("expected loaded conversation content to be actively animating at 70ms after async snapshot arrival")
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "async-switch-2-mid-reveal", tt)
-	}
 
 	// 3. After reveal duration (260ms), animation must settle strictly to 0 FPS!
 	tt.Advance(260 * time.Millisecond)
@@ -1550,9 +1447,6 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 	}
 	if !tt.HasText("已定位到消费线程池阻塞导致任务堆积，并提交修复方案。") {
 		t.Fatalf("expected loaded async-1 message text visible, texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "async-switch-3-settled", tt)
 	}
 
 	// 4. Subsequent snapshot refresh for the already-loaded thread must NOT re-trigger reveal animation.
@@ -1634,11 +1528,6 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 		t.Fatalf("expected '加载更早消息' button, texts=%v", tt.Texts())
 	}
 
-	dir := os.Getenv("AKIVLI_LOAD_OLDER_SNAPSHOT_DIR")
-	if dir != "" {
-		saveSnapshot(t, dir, "load-older-1-idle", tt)
-	}
-
 	// 1. Fetching state shows spinning loader + delayed breathing skeleton preview.
 	v.fetching = true
 	v.fetchingSince = time.Time{}
@@ -1649,9 +1538,6 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 	}
 	if !tt.FramePending() {
 		t.Fatal("expected spinning loader and skeleton preview to animate while fetching")
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "load-older-2-fetching", tt)
 	}
 
 	// 2. Deliver earlier messages -> triggers staggered cascading reveal animation!
@@ -1667,9 +1553,6 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 	if !v.olderReveal.active || !tt.FramePending() {
 		t.Fatal("expected newly loaded earlier messages to cascade-animate at 90ms")
 	}
-	if dir != "" {
-		saveSnapshot(t, dir, "load-older-3-mid-cascade", tt)
-	}
 
 	// 3. After stagger + reveal completes, settles strictly to 0 FPS!
 	tt.Advance(460 * time.Millisecond)
@@ -1678,9 +1561,6 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 	}
 	if !tt.HasText("慢查询集中在订单明细表缺少联合索引，已生成迁移脚本。") {
 		t.Fatalf("expected earlier message text visible after load, texts=%v", tt.Texts())
-	}
-	if dir != "" {
-		saveSnapshot(t, dir, "load-older-4-settled", tt)
 	}
 
 	// 4. ReduceMotion skips cascade animation instantaneously at 0 FPS.

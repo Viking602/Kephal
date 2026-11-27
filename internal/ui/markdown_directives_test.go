@@ -1,13 +1,13 @@
 package ui
 
 import (
-	"os"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"vortex/internal/domain"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -211,7 +211,4 @@ func TestCodexFileCitationStreamingNeverLeaksRawDirectiveAndRendersLink(t *testi
 		t.Fatalf("cleanSubagentPreview = %q, want %q", preview, "已导出 2026年11月CPU日报缺报主机.xlsx")
 	}
 
-	if dir := os.Getenv("AKIVLI_CITATION_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "codex-citation-light", tt)
-	}
 }

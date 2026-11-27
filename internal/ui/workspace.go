@@ -17,10 +17,154 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
+	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
+
+const (
+	wsPageFiles    = 0
+	wsPageChanges  = 1
+	wsPageRuns     = 2
+	wsPageHandoffs = 3
+	wsPageBrowser  = 4
+	wsPagePR       = 5
+	wsPageIssues   = 6
+	wsPageLauncher = 7
+)
+
+type wsTabMeta struct {
+	page     int
+	labelKey string
+	shortKey string
+	descKey  string
+	hotkey   string
+	icon     func() *ui.SVG
+}
+
+var workspacePanelCatalog = []wsTabMeta{
+	{page: wsPageFiles, labelKey: "Files", shortKey: "Files", descKey: "Browse files, edit code, and preview Markdown", hotkey: "F", icon: kubai.Folder},
+	{page: wsPageChanges, labelKey: "Changes", shortKey: "Changes", descKey: "Inspect working tree diffs and review changes", hotkey: "D", icon: kubai.FileDiff},
+	{page: wsPagePR, labelKey: "Pull Requests", shortKey: "PR", descKey: "Review PRs, replies, CI monitor & repair, and merge", hotkey: "P", icon: kubai.GitPullRequest},
+	{page: wsPageIssues, labelKey: "Issues", shortKey: "Issues", descKey: "Browse, reply to, and dispatch GitHub Issues to Agent", hotkey: "I", icon: kubai.CircleAlert},
+	{page: wsPageBrowser, labelKey: "Browser", shortKey: "Browser", descKey: "Preview local dev servers and web pages", hotkey: "B", icon: kubai.Globe},
+	{page: wsPageRuns, labelKey: "Runs short", shortKey: "Runs short", descKey: "Inspect agent turns and verification checks", hotkey: "R", icon: kubai.Activity},
+	{page: wsPageHandoffs, labelKey: "Handoffs", shortKey: "Handoffs", descKey: "Inspect delegated tasks and handoffs", hotkey: "H", icon: kubai.GitFork},
+}
+
+func workspaceTabMetaFor(page int) (wsTabMeta, bool) {
+	for _, m := range workspacePanelCatalog {
+		if m.page == page {
+			return m, true
+		}
+	}
+	return wsTabMeta{}, false
+}
+
+func isMarkdownPath(p string) bool {
+	switch strings.ToLower(path.Ext(strings.TrimSpace(p))) {
+	case ".md", ".markdown", ".mdx":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *desktop) ensureWorkspaceTabsInit() {
+	if s.wsOpenTabs == nil {
+		s.wsOpenTabs = []int{wsPageFiles, wsPageChanges, wsPagePR, wsPageIssues}
+	}
+	if s.page != wsPageLauncher {
+		if _, ok := workspaceTabMetaFor(s.page); ok {
+			found := false
+			for _, p := range s.wsOpenTabs {
+				if p == s.page {
+					found = true
+					break
+				}
+			}
+			if !found {
+				s.wsOpenTabs = append(s.wsOpenTabs, s.page)
+			}
+		}
+	}
+}
+
+func (s *desktop) openWorkspacePage(page int) {
+	s.ensureWorkspaceTabsInit()
+	if page == wsPageLauncher {
+		if s.page != wsPageLauncher {
+			s.wsPrevPage = s.page
+		}
+		s.page = wsPageLauncher
+		return
+	}
+	found := false
+	for _, p := range s.wsOpenTabs {
+		if p == page {
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.wsOpenTabs = append(s.wsOpenTabs, page)
+		s.wsTabScroll.X = math.MaxFloat32
+	}
+	s.page = page
+	s.refreshPanel()
+}
+
+func (s *desktop) toggleWorkspaceLauncher() {
+	s.ensureWorkspaceTabsInit()
+	if s.page == wsPageLauncher {
+		if len(s.wsOpenTabs) > 0 {
+			target := s.wsPrevPage
+			valid := false
+			for _, p := range s.wsOpenTabs {
+				if p == target {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				target = s.wsOpenTabs[0]
+			}
+			s.page = target
+			s.refreshPanel()
+		}
+		return
+	}
+	s.wsPrevPage = s.page
+	s.page = wsPageLauncher
+}
+
+func (s *desktop) closeWorkspaceTab(page int) {
+	s.ensureWorkspaceTabsInit()
+	idx := -1
+	for i, p := range s.wsOpenTabs {
+		if p == page {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	s.wsOpenTabs = append(s.wsOpenTabs[:idx], s.wsOpenTabs[idx+1:]...)
+	if s.page == page {
+		if len(s.wsOpenTabs) == 0 {
+			s.page = wsPageLauncher
+		} else {
+			nextIdx := idx
+			if nextIdx >= len(s.wsOpenTabs) {
+				nextIdx = len(s.wsOpenTabs) - 1
+			}
+			s.page = s.wsOpenTabs[nextIdx]
+			s.refreshPanel()
+		}
+	}
+}
 
 func shortWorkspaceLabel(branch, projName, fallback string) string {
 	b := strings.TrimSpace(branch)
@@ -47,16 +191,199 @@ func shortWorkspaceLabel(branch, projName, fallback string) string {
 }
 
 func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
+	s.ensureWorkspaceTabsInit()
 	pv := s.panel(t.ID)
 	proj := s.projectFor(t.ProjectID)
 	showWT := showsWorktreeContext(t, proj)
+
 	ui.Column(c.Key(t.ID + "/workspace")).Fill().Grow(1).MinWidth(0).MinHeight(0).
 		Background(p.Sidebar).BorderWidth(0, 0, 0, 1).BorderColor(p.SidebarBorder).Children(func() {
-		// Sleek 2-row Inspector Header
-		ui.Column(c).Padding(9, 12, 0, 12).Gap(6).Shrink(0).
+		// Cindy + T3 inspired 2-row Right Dock Chrome:
+		// Row 1: [+] Launcher | Dynamic Closeable Panel Tabs | [↗↙ Expand] [× Hide]
+		// Row 2: Slim Workspace Context Strip (branch/worktree pill, GitHub repo chip, quick OS actions)
+		ui.Column(c).Padding(7, 10, 5, 10).Gap(5).Shrink(0).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.SidebarBorder).Children(func() {
-			// Row 1: Compact workspace identity pill + quiet icon actions
-			ui.Row(c).Height(28).AlignItems(ui.Center).Gap(6).Children(func() {
+			// Row 1: Dock tab strip with '+' panel launcher and expand/close actions
+			ui.Row(c.Key("workspace-dock-bar")).FillWidth().Height(28).AlignItems(ui.Center).Gap(4).Children(func() {
+				launcherActive := s.page == wsPageLauncher
+				addBtn := ui.ButtonBase(c.Key("ws-open-launcher")).Label(s.tr("Open panel")).
+					Size(24, 24).Radius(6.5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+				addIconCol := p.IconMuted
+				if launcherActive {
+					addBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
+					addIconCol = p.Accent
+				} else if addBtn.Hovered() {
+					addBtn.Background(p.SidebarRowHover).Border(1, p.BorderSubtle)
+					addIconCol = p.Text
+				} else {
+					addBtn.Background(p.Canvas.Alpha(0.55)).Border(1, p.BorderSubtle)
+				}
+				addBtn.Children(func() {
+					ui.Icon(c, kubai.Plus()).FontSize(13.5).TextColor(addIconCol)
+				}).OnClick(func() { s.toggleWorkspaceLauncher() })
+				overlay.Tooltip(c, addBtn, s.tr("Open panel"), overlay.TooltipProps{})
+
+				// Dynamic open panel tabs (horizontally scrollable when many tabs are open)
+				ui.ScrollHorizontal(c.Key("workspace-tabs-scroll")).TrackScroll(&s.wsTabScroll).Scrollbars(false).Grow(1).MinWidth(0).Height(28).Children(func() {
+					ui.Row(c.Key("workspace-tabs")).Height(28).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+						for _, tabPage := range s.wsOpenTabs {
+							meta, ok := workspaceTabMetaFor(tabPage)
+							if !ok {
+								continue
+							}
+							idx := tabPage
+							active := s.page == idx
+							label := s.tr(meta.shortKey)
+							var badge string
+							var dotColor ui.Color
+							hasDot := false
+							switch idx {
+							case wsPageChanges:
+								badge = countBadge(len(pv.changes))
+							case wsPageHandoffs:
+								badge = countBadge(len(s.snapshot.Tasks))
+							case wsPagePR:
+								if pv.gh.prLoaded {
+									badge = countBadge(len(pv.gh.prList))
+								}
+								if pv.gh.prDetail != nil {
+									switch pv.gh.prDetail.CheckSummary {
+									case "fail":
+										dotColor, hasDot = p.Danger, true
+									case "pending":
+										dotColor, hasDot = p.Warning, true
+									case "pass":
+										dotColor, hasDot = p.Success, true
+									}
+								} else {
+									for _, pr := range pv.gh.prList {
+										if pr.IsCurrentBranch {
+											switch pr.CheckSummary {
+											case "fail":
+												dotColor, hasDot = p.Danger, true
+											case "pending":
+												dotColor, hasDot = p.Warning, true
+											case "pass":
+												dotColor, hasDot = p.Success, true
+											}
+											break
+										}
+									}
+								}
+								if pv.gh.prWatchEnabled && !hasDot {
+									dotColor, hasDot = p.Accent, true
+								}
+							case wsPageIssues:
+								if pv.gh.issueLoaded {
+									badge = countBadge(len(pv.gh.issueList))
+								}
+							}
+
+							pill := ui.Row(c.Key(fmt.Sprintf("ws-tab-%d", idx))).Height(24).Padding(0, 5, 0, 7).Gap(4).
+								Radius(7).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+							fg := p.TextMuted
+							icCol := p.IconMuted
+							if active {
+								pill.Background(p.SurfaceRaised).Border(1, p.BorderStrong.Alpha(0.75))
+								fg = p.Text
+								icCol = p.Accent
+							} else if pill.Hovered() {
+								pill.Background(p.SidebarRowHover).Border(1, p.BorderSubtle)
+								fg = p.Text
+								icCol = p.TextMuted
+							} else {
+								pill.Border(1, ui.Transparent)
+							}
+							var closeClicked bool
+							pill.Children(func() {
+								ui.Icon(c, meta.icon()).FontSize(12).TextColor(icCol).Shrink(0)
+								fw := 490
+								if active {
+									fw = 610
+								}
+								ui.Text(c, label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+								if hasDot {
+									ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
+								}
+								if badge != "" {
+									badgeBg := p.SurfaceHover
+									badgeFg := p.TextMuted
+									if active {
+										badgeBg = p.AccentSurface
+										badgeFg = p.Accent
+									}
+									ui.Text(c, badge).FontSize(9.5).FontWeight(640).FontFeatures("tnum").
+										TextColor(badgeFg).Padding(0, 4).Radius(999).Background(badgeBg).SingleLine()
+								}
+								showClose := active || pill.Hovered()
+								if showClose {
+									cl := ui.ButtonBase(c.Key(fmt.Sprintf("ws-tab-close-%d", idx))).Label(s.tr("Close tab")).
+										Size(15, 15).Radius(4).Center().Shrink(0).Cursor(ui.CursorPointer)
+									clCol := p.TextSubtle
+									if cl.Hovered() {
+										cl.Background(p.SurfaceHover)
+										clCol = p.Text
+									}
+									cl.Children(func() {
+										ui.Icon(c, kubai.X()).FontSize(9.5).TextColor(clCol)
+									})
+									if cl.Clicked() {
+										closeClicked = true
+										s.closeWorkspaceTab(idx)
+									}
+								}
+							})
+							if pill.Clicked() && !closeClicked {
+								s.page = idx
+								s.refreshPanel()
+							}
+						}
+					})
+				})
+
+				// Right window controls: Expand/Restore split + Hide workspace
+				expIcon := kubai.Maximize2()
+				expTip := s.tr("Expand panel")
+				if s.wsExpanded {
+					expIcon = kubai.Minimize2()
+					expTip = s.tr("Restore split")
+				}
+				expBtn := ui.ButtonBase(c.Key("ws-toggle-expand")).Label(expTip).
+					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+				expCol := p.IconMuted
+				if s.wsExpanded {
+					expBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35))
+					expCol = p.Accent
+				} else if expBtn.Hovered() {
+					expBtn.Background(p.SidebarRowHover)
+					expCol = p.Text
+				}
+				expBtn.Children(func() {
+					ui.Icon(c, expIcon).FontSize(12.5).TextColor(expCol)
+				}).OnClick(func() {
+					s.wsExpanded = !s.wsExpanded
+					if !s.wsExpanded && len(s.wsOpenTabs) > 1 && s.page == s.wsOpenTabs[len(s.wsOpenTabs)-1] {
+						s.wsTabScroll.X = math.MaxFloat32
+					}
+				})
+				overlay.Tooltip(c, expBtn, expTip, overlay.TooltipProps{})
+
+				closeBtn := ui.ButtonBase(c.Key("close-workspace")).Label(s.tr("Hide workspace")).
+					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+				if closeBtn.Hovered() {
+					closeBtn.Background(p.SidebarRowHover)
+				}
+				closeBtn.Children(func() {
+					ui.Icon(c, kubai.X()).FontSize(13.5).TextColor(p.IconMuted)
+				}).OnClick(func() {
+					s.prefs.ShowWorkspace = false
+					s.wsExpanded = false
+				})
+				overlay.Tooltip(c, closeBtn, s.tr("Hide workspace"), overlay.TooltipProps{Hotkey: "mod+\\"})
+			})
+
+			// Row 2: Slim workspace identity & quick OS actions
+			ui.Row(c).Height(22).AlignItems(ui.Center).Gap(6).Children(func() {
 				headerBranch := displayThreadBranch(t, proj)
 				if showWT && strings.TrimSpace(t.Branch) != "" {
 					headerBranch = t.Branch
@@ -72,22 +399,35 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 				} else if headerBranch != "" {
 					tip = headerBranch
 				}
-				pill := ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
-					Background(p.Canvas.Alpha(0.7)).Border(1, p.BorderSubtle).MinWidth(0)
+				pill := ui.Row(c).Height(20).Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).
+					Background(p.Canvas.Alpha(0.65)).Border(1, p.BorderSubtle).MinWidth(0)
 				pill.Children(func() {
-					ui.Icon(c, wsIcon).FontSize(12).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, label).Font(p.CodeFont).FontSize(11.5).FontWeight(580).TextColor(p.Text).
+					ui.Icon(c, wsIcon).FontSize(11).TextColor(p.Accent).Shrink(0)
+					ui.Text(c, label).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(p.Text).
 						SingleLine().Ellipsis("…").MinWidth(0)
 				})
 				if tip != "" {
 					overlay.Tooltip(c, pill, tip, overlay.TooltipProps{})
 				}
 
+				if pv.gh.repoSlug != "" {
+					repoChip := ui.ButtonBase(c.Key("ws-repo-chip")).Label(pv.gh.repoSlug).
+						Height(20).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).MinWidth(0).Shrink(1).
+						Background(p.Surface.Alpha(0.75)).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+					if repoChip.Hovered() {
+						repoChip.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.4))
+					}
+					repoChip.Children(func() {
+						ui.Icon(c, kubai.GitPullRequest()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+						ui.Text(c, pv.gh.repoSlug).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
+					}).OnClick(func() { s.openWorkspacePage(wsPagePR) })
+				}
+
 				if showWT && proj.HasChanges {
-					warnBadge := ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0).
+					warnBadge := ui.Box(c).Size(20, 20).Radius(5).Center().Shrink(0).
 						Background(p.WarningSurface.Alpha(0.75)).Border(1, p.Warning.Alpha(0.28))
 					warnBadge.Children(func() {
-						ui.Icon(c, kubai.TriangleAlert()).FontSize(12).TextColor(p.Warning)
+						ui.Icon(c, kubai.TriangleAlert()).FontSize(11).TextColor(p.Warning)
 					})
 					overlay.Tooltip(c, warnBadge, s.tr("Original checkout has changes")+" — "+s.tr("The imported repository has local changes. This worktree starts from its committed baseline."), overlay.TooltipProps{})
 				}
@@ -96,12 +436,12 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 
 				if t.Worktree != "" {
 					openBtn := ui.ButtonBase(c.Key("ws-open-finder")).Label(s.tr("Open in Finder")).
-						Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Size(22, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if openBtn.Hovered() {
 						openBtn.Background(p.SidebarRowHover)
 					}
 					openBtn.Children(func() {
-						ui.Icon(c, kubai.FolderOpen()).FontSize(13).TextColor(p.IconMuted)
+						ui.Icon(c, kubai.FolderOpen()).FontSize(12).TextColor(p.IconMuted)
 					}).OnClick(func() { s.openFolderInOS(t.Worktree) })
 					overlay.Tooltip(c, openBtn, s.tr("Open in Finder"), overlay.TooltipProps{})
 
@@ -111,74 +451,6 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					}
 					cp := action.CopyButton(c.Key("copy-worktree"), t.Worktree, action.CopyButtonProps{Size: ltheme.Small})
 					overlay.Tooltip(c, cp, copyTip, overlay.TooltipProps{})
-				}
-				closeBtn := ui.ButtonBase(c.Key("close-workspace")).Label(s.tr("Hide workspace")).
-					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if closeBtn.Hovered() {
-					closeBtn.Background(p.SidebarRowHover)
-				}
-				closeBtn.Children(func() {
-					ui.Icon(c, kubai.X()).FontSize(13.5).TextColor(p.IconMuted)
-				}).OnClick(func() { s.prefs.ShowWorkspace = false })
-				overlay.Tooltip(c, closeBtn, s.tr("Hide workspace"), overlay.TooltipProps{Hotkey: "mod+\\"})
-			})
-
-			// Row 2: Clean underline tab bar (no clunky nested border boxes)
-			tabs := []struct {
-				label string
-				icon  *ui.SVG
-				badge string
-			}{
-				{s.tr("Files"), kubai.Folder(), ""},
-				{s.tr("Changes"), kubai.FileDiff(), countBadge(len(pv.changes))},
-				{s.tr("Runs short"), kubai.Activity(), ""},
-				{s.tr("Handoffs"), kubai.GitPullRequest(), countBadge(len(s.snapshot.Tasks))},
-				{s.tr("Browser"), kubai.Globe(), ""},
-			}
-			ui.Row(c.Key("workspace-tabs")).FillWidth().Gap(2).AlignItems(ui.End).Children(func() {
-				for i, tab := range tabs {
-					idx := i
-					active := s.page == idx
-					btn := ui.ButtonBase(c.Key(fmt.Sprintf("ws-tab-%d", idx))).Label(tab.label).
-						Height(32).Padding(0, 7).Column().Justify(ui.SpaceBetween).AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).Transition(p.Transition)
-					fg := p.TextMuted
-					icCol := p.IconMuted
-					if active {
-						fg = p.Text
-						icCol = p.Accent
-					} else if btn.Hovered() {
-						fg = p.Text
-						icCol = p.TextMuted
-					}
-					btn.Children(func() {
-						ui.Row(c).Grow(1).AlignItems(ui.Center).Gap(5).Children(func() {
-							ui.Icon(c, tab.icon).FontSize(12.5).TextColor(icCol).Shrink(0)
-							fw := 480
-							if active {
-								fw = 600
-							}
-							ui.Text(c, tab.label).FontSize(12).FontWeight(fw).TextColor(fg).SingleLine()
-							if tab.badge != "" {
-								badgeBg := p.SurfaceHover
-								badgeFg := p.TextMuted
-								if active {
-									badgeBg = p.AccentSurface
-									badgeFg = p.Accent
-								}
-								ui.Text(c, tab.badge).FontSize(10).FontWeight(620).FontFeatures("tnum").
-									TextColor(badgeFg).Padding(0, 4.5).Radius(999).Background(badgeBg).SingleLine()
-							}
-						})
-						if active {
-							ui.Box(c).FillWidth().Height(2).Radius(2, 2, 0, 0).Background(p.Accent)
-						} else {
-							ui.Box(c).FillWidth().Height(2)
-						}
-					}).OnClick(func() {
-						s.page = idx
-						s.refreshPanel()
-					})
 				}
 			})
 		})
@@ -198,16 +470,156 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 			}
 			stage.Children(func() {
 				switch s.page {
-				case 0:
+				case wsPageFiles:
 					s.filePanel(c, p, t, pv)
-				case 1:
+				case wsPageChanges:
 					s.diffPanel(c, p, t, pv)
-				case 2:
+				case wsPageRuns:
 					s.runPanel(c, p, t)
-				case 3:
+				case wsPageHandoffs:
 					s.tasks(c, p, t)
-				case 4:
+				case wsPageBrowser:
 					s.browser(c, p, t, &pv.browser)
+				case wsPagePR:
+					s.prPanel(c, p, t, pv)
+				case wsPageIssues:
+					s.issuePanel(c, p, t, pv)
+				case wsPageLauncher:
+					s.workspaceLauncher(c, p, t, pv)
+				default:
+					s.filePanel(c, p, t, pv)
+				}
+			})
+		})
+	})
+}
+
+// workspaceLauncher renders the Cindy & T3 inspired "Open Panel" quick-picker inside the right dock.
+func (s *desktop) workspaceLauncher(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
+	isOpen := func(pg int) bool {
+		for _, openP := range s.wsOpenTabs {
+			if openP == pg {
+				return true
+			}
+		}
+		return false
+	}
+
+	launcher := ui.Scroll(c.Key("ws-launcher-scroll")).Focusable().Grow(1).FillWidth().MinHeight(0)
+	if !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm {
+		switch {
+		case launcher.Shortcut(0, ui.KeyF):
+			s.openWorkspacePage(wsPageFiles)
+		case launcher.Shortcut(0, ui.KeyD):
+			s.openWorkspacePage(wsPageChanges)
+		case launcher.Shortcut(0, ui.KeyP):
+			s.openWorkspacePage(wsPagePR)
+		case launcher.Shortcut(0, ui.KeyI):
+			s.openWorkspacePage(wsPageIssues)
+		case launcher.Shortcut(0, ui.KeyB):
+			s.openWorkspacePage(wsPageBrowser)
+		case launcher.Shortcut(0, ui.KeyR):
+			s.openWorkspacePage(wsPageRuns)
+		case launcher.Shortcut(0, ui.KeyH):
+			s.openWorkspacePage(wsPageHandoffs)
+		case launcher.Shortcut(0, ui.KeyT):
+			if !s.workbench.cliMode && s.workbench.mode == workbenchSessions {
+				s.toggleTerminal(t)
+				s.toggleWorkspaceLauncher()
+			}
+		}
+	}
+	launcher.Children(func() {
+		ui.Column(c).FillWidth().Padding(24, 18, 28, 18).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).FillWidth().MaxWidth(360).Gap(10).Children(func() {
+				ui.Column(c).Gap(3).Padding(0, 4, 6, 4).Children(func() {
+					ui.Text(c, s.tr("Open panel")).FontSize(14).FontWeight(650).TextColor(p.Text)
+					ui.Text(c, s.tr("Choose a panel to open, or press its shortcut key")).FontSize(11.5).TextColor(p.TextSubtle)
+				})
+
+				renderRow := func(key, title, desc, hotkey string, icon *ui.SVG, open bool, badge string, onClick func()) {
+					row := ui.ButtonBase(c.Key("ws-launch-"+key)).Label(title).
+						FillWidth().MinHeight(46).Padding(8, 11).Gap(10).Radius(10).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Transition(p.Transition)
+					if row.Hovered() {
+						row.Background(p.SurfaceRaised).Border(1, p.BorderStrong.Alpha(0.7))
+					} else {
+						row.Background(p.Canvas.Alpha(0.45)).Border(1, p.BorderSubtle)
+					}
+					row.Children(func() {
+						tileBg := p.Surface
+						icCol := p.IconMuted
+						if open || row.Hovered() {
+							tileBg = p.AccentSurface
+							icCol = p.Accent
+						}
+						ui.Box(c).Size(28, 28).Radius(8).Center().Shrink(0).Background(tileBg).Children(func() {
+							ui.Icon(c, icon).FontSize(14).TextColor(icCol)
+						})
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, title).FontSize(12.5).FontWeight(590).TextColor(p.Text).SingleLine()
+								if open {
+									ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Accent).Shrink(0)
+								}
+								if badge != "" {
+									ui.Text(c, badge).FontSize(10).FontWeight(620).FontFeatures("tnum").
+										TextColor(p.Accent).Padding(0, 5).Radius(999).Background(p.AccentSurface).SingleLine()
+								}
+							})
+							ui.Text(c, desc).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						})
+						ui.Box(c).MinWidth(22).Height(22).Padding(0, 6).Radius(6).Center().Shrink(0).
+							Background(p.Surface).Border(1, p.Border).Children(func() {
+							ui.Text(c, hotkey).Font(p.CodeFont).FontSize(10.5).FontWeight(640).TextColor(p.TextMuted).SingleLine()
+						})
+					}).OnClick(onClick)
+				}
+
+				for _, item := range workspacePanelCatalog {
+					it := item
+					var badge string
+					switch it.page {
+					case wsPageChanges:
+						badge = countBadge(len(pv.changes))
+					case wsPagePR:
+						if pv.gh.prLoaded {
+							badge = countBadge(len(pv.gh.prList))
+						}
+					case wsPageIssues:
+						if pv.gh.issueLoaded {
+							badge = countBadge(len(pv.gh.issueList))
+						}
+					case wsPageHandoffs:
+						badge = countBadge(len(s.snapshot.Tasks))
+					}
+					renderRow(
+						fmt.Sprintf("page-%d", it.page),
+						s.tr(it.labelKey),
+						s.tr(it.descKey),
+						it.hotkey,
+						it.icon(),
+						isOpen(it.page),
+						badge,
+						func() { s.openWorkspacePage(it.page) },
+					)
+				}
+
+				// Terminal quick entry (T3-style shortcut T)
+				if !s.workbench.cliMode && s.workbench.mode == workbenchSessions {
+					renderRow(
+						"terminal",
+						s.tr("Terminal"),
+						s.tr("Toggle integrated session terminal"),
+						"T",
+						kubai.SquareTerminal(),
+						s.prefs.ShowChecks && s.prefs.BottomTab == 1,
+						"",
+						func() {
+							s.toggleTerminal(t)
+							s.toggleWorkspaceLauncher()
+						},
+					)
 				}
 			})
 		})
@@ -295,10 +707,14 @@ func (s *desktop) refreshPanel() {
 	}
 	pv := s.panel(targetID)
 	switch s.page {
-	case 0:
+	case wsPageFiles:
 		s.loadFiles(targetID, pv.dir)
-	case 1:
+	case wsPageChanges:
 		s.loadChangesFor(targetID, true)
+	case wsPagePR:
+		s.loadGitHubPRs(targetID, false)
+	case wsPageIssues:
+		s.loadGitHubIssues(targetID, false)
 	}
 }
 
@@ -604,6 +1020,13 @@ func (s *desktop) openFile(id, name string) {
 				return
 			}
 			pv.file, pv.edit = result, nil
+			if isMarkdownPath(result.Path) && !result.Binary {
+				pv.mdPreview = true
+				pv.mdPreviewPath = result.Path
+			} else {
+				pv.mdPreview = false
+				pv.mdPreviewPath = ""
+			}
 			if !result.Binary {
 				buf := editor.NewBuffer(result.Text)
 				buf.SetLanguage(editor.LanguageFor(result.Path))
@@ -616,6 +1039,11 @@ func (s *desktop) openFile(id, name string) {
 func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
 	dirty := pv.edit != nil && pv.edit.Buffer.Modified()
 	isImgFile := pv.file.Binary && isPreviewableImagePath(pv.file.Path) && t.Worktree != ""
+	isMDFile := !pv.file.Binary && isMarkdownPath(pv.file.Path)
+	if isMDFile && pv.mdPreviewPath != pv.file.Path {
+		pv.mdPreview = true
+		pv.mdPreviewPath = pv.file.Path
+	}
 	var imgAbsPath string
 	var imgSrc ui.ImageSource
 	var imgSize int64
@@ -626,7 +1054,10 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 	ui.Row(c).Padding(6, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		toolbarIconBtn(c, p, "file-close", s.tr("Back to files"), "", kubai.ChevronLeft(), false, false).OnClick(func() {
-			closeFile := func() { pv.file, pv.edit, pv.issue, pv.requestFile = workspace.File{}, nil, "", "" }
+			closeFile := func() {
+				pv.file, pv.edit, pv.issue, pv.requestFile = workspace.File{}, nil, "", ""
+				pv.mdPreview, pv.mdPreviewPath = false, ""
+			}
 			if dirty {
 				s.ask(s.tr("Discard unsaved edits?"), closeFile)
 			} else {
@@ -647,6 +1078,41 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 				ui.Box(c).Size(7, 7).Radius(3.5).Background(p.Warning).Shrink(0)
 			}
 		})
+		if isMDFile {
+			ui.Row(c.Key("ws-md-mode-seg")).Padding(2).Gap(2).Radius(8).Background(p.Surface).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
+				prevBtn := ui.ButtonBase(c.Key("ws-md-mode-preview")).Label(s.tr("Preview")).
+					Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+				pFg := p.TextMuted
+				pW := 500
+				if pv.mdPreview {
+					prevBtn.Background(p.SurfaceRaised).Border(1, p.BorderStrong)
+					pFg = p.Accent
+					pW = 620
+				} else if prevBtn.Hovered() {
+					prevBtn.Background(p.SurfaceHover)
+				}
+				prevBtn.Children(func() {
+					ui.Icon(c, kubai.Eye()).FontSize(11.5).TextColor(pFg).Shrink(0)
+					ui.Text(c, s.tr("Preview")).FontSize(11).FontWeight(pW).TextColor(pFg).SingleLine()
+				}).OnClick(func() { pv.mdPreview = true })
+
+				srcBtn := ui.ButtonBase(c.Key("ws-md-mode-source")).Label(s.tr("Source")).
+					Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+				sFg := p.TextMuted
+				sW := 500
+				if !pv.mdPreview {
+					srcBtn.Background(p.SurfaceRaised).Border(1, p.BorderStrong)
+					sFg = p.Text
+					sW = 620
+				} else if srcBtn.Hovered() {
+					srcBtn.Background(p.SurfaceHover)
+				}
+				srcBtn.Children(func() {
+					ui.Icon(c, kubai.Code()).FontSize(11.5).TextColor(sFg).Shrink(0)
+					ui.Text(c, s.tr("Source")).FontSize(11).FontWeight(sW).TextColor(sFg).SingleLine()
+				}).OnClick(func() { pv.mdPreview = false })
+			})
+		}
 		if isImgFile {
 			lobeBtn(c, p, "open-img-viewer", s.tr("Open in viewer"), btnOpts{
 				Variant: action.Default,
@@ -707,6 +1173,31 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 			Title: s.tr("This file is binary."),
 		})
 		return
+	}
+	if isMDFile && pv.mdPreview {
+		mdText := pv.file.Text
+		if pv.edit != nil {
+			mdText = pv.edit.Buffer.String()
+		}
+		ui.Scroll(c.Key("ws-md-preview-scroll-"+pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Background(p.Canvas).Children(func() {
+			ui.Column(c).FillWidth().Padding(16, 18, 28, 18).Gap(8).Children(func() {
+				if strings.TrimSpace(mdText) == "" {
+					ui.Text(c, s.tr("Empty Markdown document")).FontSize(12.5).TextColor(p.TextSubtle)
+					return
+				}
+				s.chatMarkdown(c, t, "ws-md-doc/"+pv.file.Path, mdText, lmarkdown.MarkdownProps{
+					Variant:    lmarkdown.Default,
+					FontSize:   13.5,
+					LineHeight: 1.66,
+				})
+			})
+		})
+		return
+	}
+	if pv.edit == nil {
+		buf := editor.NewBuffer(pv.file.Text)
+		buf.SetLanguage(editor.LanguageFor(pv.file.Path))
+		pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true}
 	}
 	pv.edit.Font.Family = p.CodeFont
 	pv.edit.Theme = p.editorTheme(c.Theme())

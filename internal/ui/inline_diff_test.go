@@ -3,13 +3,13 @@ package ui
 import (
 	"fmt"
 	"image/color"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"vortex/internal/domain"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestCodexInlineDiffParsingAndIntraLineHighlights(t *testing.T) {
@@ -19,7 +19,7 @@ func TestCodexInlineDiffParsingAndIntraLineHighlights(t *testing.T) {
 		Kind:   "tool",
 		Title:  "edit_file",
 		Status: "completed",
-		Text: `{"Path":"packages/parser/expr.ts","StartLine":8,"Target":"const numRe = /[0-9]*\\.?[0-9]+/;\nreturn numRe;","Replacement":"const numRe = /[+-]?[0-9]*\\.?[0-9]+/;\nreturn numRe;"}`,
+		Text:   `{"Path":"packages/parser/expr.ts","StartLine":8,"Target":"const numRe = /[0-9]*\\.?[0-9]+/;\nreturn numRe;","Replacement":"const numRe = /[+-]?[0-9]*\\.?[0-9]+/;\nreturn numRe;"}`,
 	}
 	files := getCachedInlineDiff([]domain.Entry{jsonEntry}, "")
 	if len(files) != 1 {
@@ -354,11 +354,6 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 
-	snapDir := os.Getenv("VORTEX_MEDIA_SEND_SNAPSHOT_DIR")
-	if snapDir != "" {
-		saveSnapshot(t, snapDir, "01-staged-before-send", tt)
-	}
-
 	// Capture composer attachment strip height while image is staged.
 	stStrip := s.attStripState("sess-" + s.selected)
 	if stStrip.curH < attStripOpenHeight-1 {
@@ -382,9 +377,6 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 	if midStripH <= 4 || midStripH >= attStripOpenHeight-1 {
 		t.Fatalf("expected composer attachment strip to glide smoothly mid-collapse at 24ms, got %.1f (open=%.0f)", midStripH, attStripOpenHeight)
 	}
-	if snapDir != "" {
-		saveSnapshot(t, snapDir, "02-in-flight-24ms", tt)
-	}
 
 	// Track sent text vertical trajectory: must glide smoothly upward with ZERO downward sink-back or overshoot!
 	r0, okR0 := tt.Find("看看这张图的发送过渡是否自然")
@@ -392,11 +384,8 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 		t.Fatal("sent media message missing mid-flight")
 	}
 	minY := r0.Y
-	for i := range 28 {
+	for range 28 {
 		tt.Advance(16 * time.Millisecond)
-		if snapDir != "" && i == 4 { // ~104ms
-			saveSnapshot(t, snapDir, "03-in-flight-104ms", tt)
-		}
 		if r, ok := tt.Find("看看这张图的发送过渡是否自然"); ok {
 			if r.Y < minY {
 				minY = r.Y
@@ -416,9 +405,6 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 	}
 	if stStrip.curH != 0 || !v.sentMessage.acceptedAt.IsZero() {
 		t.Fatalf("expected strip collapse & media send animation to finish cleanly, stripH=%.1f launch=%+v", stStrip.curH, v.sentMessage)
-	}
-	if snapDir != "" {
-		saveSnapshot(t, snapDir, "04-settled-single-img", tt)
 	}
 
 	// 2. Verify multi-image uniform grid renders cleanly with equal tile heights and 0 FPS at idle.
@@ -442,8 +428,5 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 	}
 	if b1.Bounds.H != b2.Bounds.H || b1.Bounds.W != b2.Bounds.W {
 		t.Fatalf("expected uniform square tiles in multi-image grid, got %.0fx%.0f vs %.0fx%.0f", b1.Bounds.W, b1.Bounds.H, b2.Bounds.W, b2.Bounds.H)
-	}
-	if snapDir != "" {
-		saveSnapshot(t, snapDir, "05-multi-img-bubble", tt)
 	}
 }

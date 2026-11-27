@@ -16,7 +16,6 @@ import (
 
 func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {
 	now := time.Now().UTC()
-	dir := os.Getenv("AKIVLI_GLASS_SNAPSHOT_DIR")
 
 	buildScene := func(themeID, appearance string) *desktop {
 		s := demoDesktop()
@@ -68,10 +67,6 @@ func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {
 				t.Fatalf("%s/%s idle frosted workbench must settle strictly to 0 FPS", tc.theme, tc.appearance)
 			}
 			glassImg := tt.Image()
-
-			if dir != "" {
-				saveSnapshot(t, dir, "glass-"+tc.theme+"-"+tc.appearance+"-main", tt)
-			}
 
 			// Verify ReduceTransparency cleanly switches frosted panes to crisp opaque fallbacks.
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: true, TextScale: 1})
@@ -129,32 +124,6 @@ func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {
 			// Let the 150ms scroll tracking timer settle cleanly to 0 FPS.
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
 			tt.Advance(220 * time.Millisecond)
-
-			// Restore glass and snapshot Quota Popover, Permission Dropdown, and Command Palette in Spring Light & Dark.
-			if dir != "" && tc.theme == "spring-missive" {
-				tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
-				tt.Frame()
-				if err := tt.Click("配额速览"); err != nil {
-					t.Fatalf("click quota pill: %v", err)
-				}
-				tt.Advance(240 * time.Millisecond)
-				saveSnapshot(t, dir, "glass-"+tc.theme+"-"+tc.appearance+"-quota", tt)
-				s.quotaPopOpen = false
-				s.composerPermMenuOpen = true
-				tt.Frame()
-				tt.Advance(240 * time.Millisecond)
-				saveSnapshot(t, dir, "glass-"+tc.theme+"-"+tc.appearance+"-dropdown", tt)
-				s.composerPermMenuOpen = false
-				tt.Advance(260 * time.Millisecond)
-				s.paletteOpen = true
-				tt.Frame()
-				saveSnapshot(t, dir, "glass-"+tc.theme+"-"+tc.appearance+"-palette", tt)
-				s.paletteOpen = false
-				s.picker.open = true
-				tt.Frame()
-				saveSnapshot(t, dir, "glass-"+tc.theme+"-"+tc.appearance+"-dialog", tt)
-				s.picker.open = false
-			}
 		})
 	}
 }
@@ -232,7 +201,6 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 
 	// 3. End-to-end rendered visual differences across 0% / 60% / 100% + Settings slider & reset.
 	now := time.Now().UTC()
-	dir := os.Getenv("AKIVLI_GLASS_SLIDER_SNAPSHOT_DIR")
 
 	buildScene := func(appearance string) *desktop {
 		s := demoDesktop()
@@ -271,14 +239,6 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 
 			// Capture 60% (default)
 			img60 := tt.Image()
-			if dir != "" {
-				s.composerPermMenuOpen = true
-				tt.Frame()
-				tt.Advance(240 * time.Millisecond)
-				saveSnapshot(t, dir, "slider-"+appearance+"-60pct", tt)
-				s.composerPermMenuOpen = false
-				tt.Advance(240 * time.Millisecond)
-			}
 
 			// Capture 0% (solid opaque)
 			s.prefs.setGlassTransparency(0)
@@ -288,14 +248,6 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 				t.Fatalf("%s 0%% glass must settle strictly to 0 FPS", appearance)
 			}
 			img0 := tt.Image()
-			if dir != "" {
-				s.composerPermMenuOpen = true
-				tt.Frame()
-				tt.Advance(240 * time.Millisecond)
-				saveSnapshot(t, dir, "slider-"+appearance+"-0pct", tt)
-				s.composerPermMenuOpen = false
-				tt.Advance(240 * time.Millisecond)
-			}
 
 			// Capture 100% (crystal clear)
 			s.prefs.setGlassTransparency(100)
@@ -305,14 +257,6 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 				t.Fatalf("%s 100%% glass must settle strictly to 0 FPS", appearance)
 			}
 			img100 := tt.Image()
-			if dir != "" {
-				s.composerPermMenuOpen = true
-				tt.Frame()
-				tt.Advance(240 * time.Millisecond)
-				saveSnapshot(t, dir, "slider-"+appearance+"-100pct", tt)
-				s.composerPermMenuOpen = false
-				tt.Advance(240 * time.Millisecond)
-			}
 
 			// Verify 0% vs 60% AND 60% vs 100% both produce visible pixel changes in composer & header.
 			diff0vs60, diff60vs100 := 0, 0
@@ -350,9 +294,6 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 				t.Fatalf("%s expected Settings slider readout to show full 100%%", appearance)
 			}
 			settingsImg100 := tt.Image()
-			if dir != "" {
-				saveSnapshot(t, dir, "settings-"+appearance+"-100pct", tt)
-			}
 
 			// Click Reset button -> restores default 60%.
 			if err := tt.Click("恢复默认毛玻璃透明度"); err != nil {
@@ -370,9 +311,6 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 				t.Fatalf("%s settings page after reset must settle strictly to 0 FPS", appearance)
 			}
 			settingsImg60 := tt.Image()
-			if dir != "" {
-				saveSnapshot(t, dir, "settings-"+appearance+"-60pct", tt)
-			}
 
 			// Switch Settings sheet to 0% solid and verify Settings modal sheet + nav rail visibly change.
 			s.prefs.setGlassTransparency(0)
@@ -382,9 +320,6 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 				t.Fatalf("%s settings page at 0%% must settle strictly to 0 FPS", appearance)
 			}
 			settingsImg0 := tt.Image()
-			if dir != "" {
-				saveSnapshot(t, dir, "settings-"+appearance+"-0pct", tt)
-			}
 
 			sheetDiff0vs60, sheetDiff60vs100 := 0, 0
 			for y := 120; y < 760; y += 8 {

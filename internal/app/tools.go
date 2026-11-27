@@ -379,7 +379,7 @@ func (a *App) toolSendPeerMessage(ctx context.Context, p ToolParams, r domain.Ru
 		}
 		note := fmt.Sprintf("[Peer message from %s (runtime=%s, thread_id=%s)]\n%s\n\nPlease reply directly to thread_id=%q via vortex.message_send (with wake=false) so both sessions stay coordinated.",
 			senderLabel, sender.Runtime, sender.ID, text, sender.ID)
-		if activeRun, err := a.db.ActiveRun(target.ID); err == nil && activeRun.State == domain.Running && target.Runtime == "codex" {
+		if activeRun, err := a.db.ActiveRun(target.ID); err == nil && activeRun.State == domain.Running && domain.RuntimeSupportsSteer(target.Runtime) {
 			a.mu.Lock()
 			controls := a.active[activeRun.ID]
 			a.mu.Unlock()

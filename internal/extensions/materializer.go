@@ -29,6 +29,7 @@ type MaterializeOptions struct {
 	ProjectPath        string // Canonical repository root for project-level overrides (even when running in a git worktree).
 	Runtime            string
 	Settings           domain.ExtensionSettings
+	InteractiveCLI     bool   // True when launching an interactive CLI mode terminal tab (isolated from GUI profile files & ACP-only flags).
 	ReadOnlyPlan       bool   // True for Claude approval-required plan mode (no MCP tools).
 	EnableWorkspaceMCP bool   // Inject built-in `vortex` workspace & sibling-session collaboration MCP across all runtimes.
 	ComputerUseEnabled bool   // Inject host-managed vortex_computer MCP and suppress duplicate raw cua-driver skill/MCP.
@@ -233,7 +234,11 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 	}
 	switch opts.Runtime {
 	case "codex":
-		stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", "unmanaged")
+		homeDirName := "unmanaged"
+		if opts.InteractiveCLI {
+			homeDirName = "cli-unmanaged"
+		}
+		stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", homeDirName)
 		if err := prepareIsolatedCodexHome(stagedHome, opts.HomeDir); err == nil {
 			// Copy host config.toml read-only when present so unmanaged mode honors user prefs
 			// without ever letting Vortex write back into ~/.codex/.
@@ -245,7 +250,14 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 			prof.WorkDir = stagedHome
 		}
 	case "agy":
-		stagedGemini := filepath.Join(opts.DataDir, "runtime-profiles", "agy", "unmanaged")
+		agyDirName := "unmanaged"
+		agyGemFlag := "--gemini-dir"
+		if opts.InteractiveCLI {
+			agyDirName = "cli-unmanaged"
+			// Top-level interactive `agy` accepts `--gemini_dir` (underscore), whereas `agy acp` accepts `--gemini-dir`.
+			agyGemFlag = "--gemini_dir"
+		}
+		stagedGemini := filepath.Join(opts.DataDir, "runtime-profiles", "agy", agyDirName)
 		configDir := filepath.Join(stagedGemini, "config")
 		appDataDir := filepath.Join(stagedGemini, "antigravity-cli")
 		stateRoot := filepath.Join(opts.DataDir, "runtime-profiles", "agy", "state")
@@ -259,13 +271,17 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 					_ = writeFileAtomic(filepath.Join(configDir, f), raw, 0o600)
 				}
 			}
-			prof.ExtraArgs = []string{"--gemini-dir", stagedGemini}
+			prof.ExtraArgs = []string{agyGemFlag, stagedGemini}
 			prof.Env = []domain.EnvVar{{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")}}
 			prof.WorkDir = stagedGemini
 		}
 	case "claude":
 		hostAuthEnv := readClaudeHostAuthEnv(opts.HomeDir)
-		claudeHome := filepath.Join(opts.DataDir, "runtime-profiles", "claude", "home")
+		homeDirName := "home"
+		if opts.InteractiveCLI {
+			homeDirName = "cli"
+		}
+		claudeHome := filepath.Join(opts.DataDir, "runtime-profiles", "claude", homeDirName)
 		if env := prepareClaudeIsolatedConfigDir(claudeHome, opts.HomeDir, opts.ConfigEnv, hostAuthEnv); len(env) > 0 {
 			prof.Env = env
 			prof.WorkDir = claudeHome
@@ -555,6 +571,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	hashPayload, _ := json.Marshal(struct {
 		RT          string             `json:"rt"`
 		Clean       bool               `json:"clean"`
+		CLI         bool               `json:"cli,omitempty"`
 		RO          bool               `json:"ro"`
 		WorkspaceMC bool               `json:"wmcp"`
 		CUA         bool               `json:"cua"`
@@ -570,6 +587,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	}{
 		RT:          opts.Runtime,
 		Clean:       opts.Settings.IsCleanStartupEnabled(),
+		CLI:         opts.InteractiveCLI,
 		RO:          opts.ReadOnlyPlan,
 		WorkspaceMC: opts.EnableWorkspaceMCP,
 		CUA:         opts.ComputerUseEnabled,
@@ -858,14 +876,29 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		return nil, summary, err
 	}
 
-	claudeHome := filepath.Join(baseRoot, "home")
+	claudeHomeName := "home"
+	if opts.InteractiveCLI {
+		claudeHomeName = "cli"
+	}
+	claudeHome := filepath.Join(baseRoot, claudeHomeName)
 	claudeEnv := prepareClaudeIsolatedConfigDir(claudeHome, opts.HomeDir, opts.ConfigEnv, hostAuthEnv)
 
-	extraArgs := []string{
-		"--setting-sources", "",
-		"--strict-mcp-config",
-		"--mcp-config", mcpPath,
-		"--settings", settingsPath,
+	var extraArgs []string
+	if opts.InteractiveCLI {
+		// Single-token `--setting-sources=` avoids Windows PowerShell 5.1 stripping empty '' arguments.
+		extraArgs = []string{
+			"--setting-sources=",
+			"--strict-mcp-config",
+			"--mcp-config", mcpPath,
+			"--settings", settingsPath,
+		}
+	} else {
+		extraArgs = []string{
+			"--setting-sources", "",
+			"--strict-mcp-config",
+			"--mcp-config", mcpPath,
+			"--settings", settingsPath,
+		}
 	}
 
 	// 3. Stage enabled skills into a clean plugin bundle mounted via --plugin-dir.
@@ -889,7 +922,7 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		extraArgs = append(extraArgs, "--plugin-dir", nativeDir)
 	}
 
-	pruneStaleDirs(baseRoot, plan.ProfileHash, 8, "home", "ephemeral", "probe")
+	pruneStaleDirs(baseRoot, plan.ProfileHash, 8, "home", "cli", "ephemeral", "probe")
 
 	return &agent.RuntimeProfile{
 		Hash:          plan.ProfileHash,
@@ -1021,7 +1054,13 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 		return nil, summary, fmt.Errorf("%w: data directory is required for Codex isolation", domain.ErrInvalid)
 	}
 
-	stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", "home")
+	codexHomeName := "home"
+	if opts.InteractiveCLI {
+		// Isolate CLI mode's CODEX_HOME from GUI app-server's home so concurrent GUI + CLI
+		// Codex sessions never contend on config.toml or SQLite WAL state.
+		codexHomeName = "cli"
+	}
+	stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", codexHomeName)
 	if err := prepareIsolatedCodexHome(stagedHome, opts.HomeDir); err != nil {
 		return nil, summary, err
 	}
@@ -1270,6 +1309,9 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 		}
 		scopeKey = "wt-" + h
 	}
+	if opts.InteractiveCLI {
+		scopeKey = "cli-" + scopeKey
+	}
 	stagedGemini := filepath.Join(opts.DataDir, "runtime-profiles", "agy", scopeKey)
 	configDir := filepath.Join(stagedGemini, "config")
 	appDataDir := filepath.Join(stagedGemini, "antigravity-cli")
@@ -1315,13 +1357,20 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 		return nil, summary, err
 	}
 
+	extraArgs := []string{
+		"--gemini-dir", stagedGemini,
+		"--include-default-customizations=false",
+	}
+	if opts.InteractiveCLI {
+		// Top-level interactive `agy` accepts `--gemini_dir` (underscore) and rejects
+		// ACP-only `--gemini-dir` / `--include-default-customizations`.
+		extraArgs = []string{"--gemini_dir", stagedGemini}
+	}
+
 	return &agent.RuntimeProfile{
-		Hash:         plan.ProfileHash,
-		CleanStartup: true,
-		ExtraArgs: []string{
-			"--gemini-dir", stagedGemini,
-			"--include-default-customizations=false",
-		},
+		Hash:          plan.ProfileHash,
+		CleanStartup:  true,
+		ExtraArgs:     extraArgs,
 		Env: []domain.EnvVar{
 			{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")},
 		},

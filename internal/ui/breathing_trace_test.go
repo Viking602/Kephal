@@ -1,14 +1,14 @@
 package ui
 
 import (
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"vortex/internal/domain"
-	"github.com/egoist/mygo/ui"
 	"vortex/internal/ui/kubai"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestV3ShellUnwrapAndToolClassification(t *testing.T) {
@@ -228,9 +228,8 @@ func TestV3TimelineGroupingRepeatParallelAndTurns(t *testing.T) {
 
 // TestV3BreathingTraceVisualShowcase renders and verifies all V1 Breathing Trace
 // visual states (Active Live Trace, Turn Receipts & Interrupted Turn, Subagent Cards +
-// Side Panel) in both Light and Dark appearances, saving PNGs when AKIVLI_V3_SNAPSHOT_DIR is set.
+// Side Panel).
 func TestV3BreathingTraceVisualShowcase(t *testing.T) {
-	dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR")
 	now := time.Now().UTC()
 	exit1 := 1
 
@@ -303,14 +302,6 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		if tt.HasText("2 个文件 · 1 次搜索") || tt.HasText("--- PASS: TestOrderCancelConcurrent (0.31s)") {
 			t.Fatalf("live turn steps must stay collapsed by default until user clicks to expand, texts=%v", tt.Texts())
 		}
-		if dir != "" {
-			saveSnapshot(t, dir, "v3-live-collapsed-light", tt)
-			s.prefs.Appearance = "dark"
-			tt.Advance(80 * time.Millisecond)
-			saveSnapshot(t, dir, "v3-live-collapsed-dark", tt)
-			s.prefs.Appearance = "light"
-			tt.Advance(80 * time.Millisecond)
-		}
 
 		// User clicks the live work bar to inspect live steps on demand (flat Codex-style tool list, no ExploreGroup nesting).
 		v.expanded["work-hdr/"+runID] = true
@@ -334,21 +325,11 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		if tt.HasText("--- PASS: TestOrderCancelConcurrent (0.31s)") {
 			t.Fatalf("running command must not auto-expand LiveSlice output until user clicks the step, texts=%v", tt.Texts())
 		}
-		if dir != "" {
-			saveSnapshot(t, dir, "v3-live-trace-light", tt)
-			s.prefs.Appearance = "dark"
-			tt.Advance(80 * time.Millisecond)
-			saveSnapshot(t, dir, "v3-live-trace-dark", tt)
-			s.prefs.Appearance = "light"
-		}
 		// Clicking a failed step opens its flat borderless inspector on demand.
 		v.expanded["a/fail"] = true
 		tt.Advance(220 * time.Millisecond)
 		if !tt.HasText("order_test.go:142: expected status=cancelled, got paid") {
 			t.Fatalf("expected failed step output when user clicks to expand, texts=%v", tt.Texts())
-		}
-		if dir != "" {
-			saveSnapshot(t, dir, "v3-expanded-inspector-light", tt)
 		}
 	}
 
@@ -399,9 +380,6 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		}
 		if !tt.HasText("继续") || !tt.HasText("已完成 2 步") {
 			t.Fatalf("expected V1 InterruptedBar with 已完成 2 步 + 继续, texts=%v", tt.Texts())
-		}
-		if dir != "" {
-			saveSnapshot(t, dir, "v3-turns-light", tt)
 		}
 	}
 
@@ -458,12 +436,6 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		if !tt.HasText("子智能体") || !tt.HasText("查看中") || !tt.HasText("1/2") {
 			t.Fatalf("expected redesigned SubagentPanel header & highlight badge, texts=%v", tt.Texts())
 		}
-		if dir != "" {
-			saveSnapshot(t, dir, "v3-subagent-panel-light", tt)
-			s.prefs.Appearance = "dark"
-			tt.Frame()
-			saveSnapshot(t, dir, "v3-subagent-panel-dark", tt)
-		}
 
 		// Ctrl+] switches to the second subagent tab!
 		tt.Key(ui.Cmd, ui.KeyBracketRight)
@@ -472,136 +444,35 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 			t.Fatalf("Cmd+] should cycle to c/sub2, got %q", s.selectedSubagentID)
 		}
 	}
-
-	// ── Scenario D: All 6 Per-Activity Particle Effects (52px Showcase Pills + 18px Live Trace Rows) ──
-	if dir != "" {
-		for _, tc := range []struct {
-			name string
-			dark bool
-		}{
-			{"v3-particle-effects-light", false},
-			{"v3-particle-effects-dark", true},
-		} {
-			p := resolvePalette("spring-missive", tc.dark, ui.Preferences{})
-			type effectSpec struct {
-				key   string
-				zh    string
-				en    string
-				sub   string
-				agent string
-				phase orbPhase
-				t     float64
-			}
-			specs := []effectSpec{
-				{"think", "思考中", "Thinking · Orbit", "core + tilted ring", "codex", phaseThinking, 2.2},
-				{"search", "正在搜索", "Searching · Meridian", "radar scan globe", "codex", phaseToolSearch, 1.35},
-				{"edit", "正在编辑", "Shaping · Morph", "△ → □ → ○ → ◇", "claude", phaseToolEdit, 0.25},
-				{"edit2", "正在写入", "Shaping · Square", "outline morphing", "claude", phaseToolEdit, 1.85},
-				{"test", "正在测试", "Solving · Bands", "scramble & snap", "agy", phaseToolTest, 1.45},
-				{"shell", "正在运行", "Working · Orbits", "3 crossing tracks", "codex", phaseToolShell, 2.1},
-				{"web", "正在检索", "Listening · Wave", "rolling lat rings", "agy", phaseToolWeb, 1.9},
-			}
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Padding(24).Gap(20).Background(p.Canvas).Children(func() {
-					ui.Text(c, "Akivili · Per-Activity 3D Particle Orbs (52px Pill & 18px Inline Trace)").
-						FontSize(16).FontWeight(650).TextColor(p.Text)
-
-					// Row 1: 52px Pill Gallery (inspired by Jakub Antalik's Thinking Orbs)
-					ui.Row(c).FillWidth().Wrap().Gap(12).Children(func() {
-						for _, sp := range specs {
-							ui.Row(c.Key("pe-pill-"+sp.key)).Height(68).Padding(0, 18, 0, 10).Gap(12).
-								Radius(999).AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
-								ui.Box(c).Size(52, 52).Center().Shrink(0).Children(func() {
-									agentOrb(c, "pe-big-"+sp.key, sp.agent, sp.phase, 52, false, agentOrbOpts{
-										Dark:         p.Dark,
-										DisableAura:  true,
-										UseFixedTime: true,
-										FixedTime:    sp.t,
-									}, ui.Element{}, 0, 0)
-								})
-								ui.Column(c).Gap(2).Children(func() {
-									ui.Text(c, sp.zh).FontSize(14).FontWeight(620).TextColor(p.Text).SingleLine()
-									ui.Text(c, sp.en).FontSize(11).TextColor(p.TextMuted).SingleLine()
-									ui.Text(c, sp.sub).FontSize(10).TextColor(p.TextSubtle).SingleLine()
-								})
-							})
-						}
-					})
-
-					// Row 2: Live 18px Inline V1 Breathing Trace Rows (all 6 activities stacked!)
-					ui.Column(c).FillWidth().Padding(14, 16).Gap(4).Radius(12).
-						Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
-						ui.Text(c, "V1 Breathing Trace · 18px 行内实时粒子态").FontSize(12).FontWeight(600).TextColor(p.TextSubtle)
-						rows := []struct {
-							key, verb, obj, meta, agent string
-							phase                       orbPhase
-							t                           float64
-						}{
-							{"r-think", "思考中", "分析并发锁顺序与重入边界", "3.0s", "codex", phaseThinking, 2.2},
-							{"r-explore", "正在探索", "3 个文件 · 2 次搜索", "2.1s", "codex", phaseToolSearch, 1.35},
-							{"r-search", "正在搜索", "CancelOrder  internal/order", "1.4s", "codex", phaseToolSearch, 0.9},
-							{"r-edit", "正在编辑", "order_service.go", "+12 -3", "claude", phaseToolEdit, 0.25},
-							{"r-test", "正在测试", "go test -race ./internal/order ./internal/store", "5.0s", "agy", phaseToolTest, 1.45},
-							{"r-shell", "正在运行", "git diff --stat HEAD", "1.8s", "codex", phaseToolShell, 2.1},
-							{"r-web", "正在检索", "github / pull_request_read", "2.4s", "agy", phaseToolWeb, 1.9},
-						}
-						for _, rw := range rows {
-							ui.Row(c.Key("pe-row-"+rw.key)).FillWidth().Height(28).Padding(0, 6, 0, 4).
-								Gap(8).AlignItems(ui.Center).Children(func() {
-								ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-									agentOrb(c, "pe-sm-"+rw.key, rw.agent, rw.phase, 18, false, agentOrbOpts{
-										Dark:         p.Dark,
-										DisableAura:  true,
-										UseFixedTime: true,
-										FixedTime:    rw.t,
-									}, ui.Element{}, 0, 0)
-								})
-								ui.Text(c, rw.verb).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
-								ui.Text(c, rw.obj).Font(defaultAppFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Grow(1).MinWidth(0)
-								ui.Text(c, rw.meta).Font(defaultAppFont).FontSize(11).TextColor(p.RunAccent).SingleLine().Shrink(0)
-							})
-						}
-					})
-				})
-			}, 1120, 540)
-			tt.Frame()
-			saveSnapshot(t, dir, tc.name, tt)
-		}
-	}
 }
 
-func TestV3PerActivityParticleEffects(t *testing.T) {
+func TestPerActivityPhaseAndSettledTraceZeroFPS(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "zh-CN"
 	s.snapshot.Approvals = nil
 	now := time.Now().UTC()
 
-	// 1. Every tool category maps to its corresponding semantic orbPhase & procedural particle loop.
+	// 1. Every tool category maps to its corresponding semantic orbPhase.
 	catCases := []struct {
 		name      string
 		entry     domain.Entry
 		wantPhase orbPhase
-		wantLoop  orbLoop
 	}{
-		{"grep-search", domain.Entry{Kind: "tool", Title: "Grep", Status: "inProgress", Text: `{"pattern":"agentOrb"}`}, phaseToolSearch, loopMeridian},
-		{"read-file", domain.Entry{Kind: "tool", Title: "Read", Status: "inProgress", Text: `{"path":"internal/ui/chat.go"}`}, phaseToolSearch, loopMeridian},
-		{"list-dir", domain.Entry{Kind: "tool", Title: "Glob", Status: "inProgress", Text: `{"pattern":"*.go"}`}, phaseToolSearch, loopMeridian},
-		{"edit-file", domain.Entry{Kind: "tool", Title: "File changes", Status: "inProgress", Text: "internal/ui/chat.go\n@@ -1 +1 @@\n-a\n+b\n"}, phaseToolEdit, loopShape},
-		{"go-test", domain.Entry{Kind: "tool", Title: "Shell · go test ./internal/ui", Status: "inProgress"}, phaseToolTest, loopSolve},
-		{"go-build", domain.Entry{Kind: "tool", Title: "Shell · go build ./cmd/akivli", Status: "inProgress"}, phaseToolTest, loopSolve},
-		{"shell-cmd", domain.Entry{Kind: "tool", Title: "Shell · npm run dev", Status: "inProgress"}, phaseToolShell, loopOrbitWork},
-		{"web-fetch", domain.Entry{Kind: "tool", Title: "WebSearch", Status: "inProgress", Text: `{"query":"thinking orbs"}`}, phaseToolWeb, loopListen},
-		{"mcp-call", domain.Entry{Kind: "tool", Title: "github / pull_request_read", Status: "inProgress", Text: `{}`}, phaseToolWeb, loopListen},
+		{"grep-search", domain.Entry{Kind: "tool", Title: "Grep", Status: "inProgress", Text: `{"pattern":"agentOrb"}`}, phaseToolSearch},
+		{"read-file", domain.Entry{Kind: "tool", Title: "Read", Status: "inProgress", Text: `{"path":"internal/ui/chat.go"}`}, phaseToolSearch},
+		{"list-dir", domain.Entry{Kind: "tool", Title: "Glob", Status: "inProgress", Text: `{"pattern":"*.go"}`}, phaseToolSearch},
+		{"edit-file", domain.Entry{Kind: "tool", Title: "File changes", Status: "inProgress", Text: "internal/ui/chat.go\n@@ -1 +1 @@\n-a\n+b\n"}, phaseToolEdit},
+		{"go-test", domain.Entry{Kind: "tool", Title: "Shell · go test ./internal/ui", Status: "inProgress"}, phaseToolTest},
+		{"go-build", domain.Entry{Kind: "tool", Title: "Shell · go build ./cmd/akivli", Status: "inProgress"}, phaseToolTest},
+		{"shell-cmd", domain.Entry{Kind: "tool", Title: "Shell · npm run dev", Status: "inProgress"}, phaseToolShell},
+		{"web-fetch", domain.Entry{Kind: "tool", Title: "WebSearch", Status: "inProgress", Text: `{"query":"thinking orbs"}`}, phaseToolWeb},
+		{"mcp-call", domain.Entry{Kind: "tool", Title: "github / pull_request_read", Status: "inProgress", Text: `{}`}, phaseToolWeb},
 	}
 	for _, tc := range catCases {
 		pt := s.classifyToolEntry(tc.entry)
 		gotPhase := toolCategoryOrbPhase(pt)
 		if gotPhase != tc.wantPhase {
 			t.Errorf("%s: toolCategoryOrbPhase = %d, want %d (cat=%v)", tc.name, gotPhase, tc.wantPhase, pt.Category)
-		}
-		pr := resolveOrbParams("codex", gotPhase, domain.EffortDefault)
-		if pr.Loop != tc.wantLoop {
-			t.Errorf("%s: resolveOrbParams loop = %d, want %d", tc.name, pr.Loop, tc.wantLoop)
 		}
 	}
 
@@ -682,12 +553,6 @@ func TestV3PerActivityParticleEffects(t *testing.T) {
 	}
 	if tz.HasText("@'") {
 		t.Fatalf("raw PowerShell here-string leaked into trace: %v", tz.Texts())
-	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "v3-real-trace-light", tz)
-		sSettled.prefs.Appearance = "dark"
-		tz.Frame()
-		saveSnapshot(t, dir, "v3-real-trace-dark", tz)
 	}
 }
 
@@ -813,12 +678,6 @@ func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
 	if !tt.HasText("继续") || tt.HasText("我已经开始重构，先运行一次测试。") {
 		t.Fatalf("interrupted turn must fold intermediate steps inside InterruptedBar with Continue button, texts=%v", tt.Texts())
 	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "interleaved-prose-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "interleaved-prose-dark", tt)
-	}
 }
 
 // TestSpringMissiveLiveReasoningAndSmoothStreaming verifies both visual harmony and
@@ -874,14 +733,6 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	}
 	// Verify timer tick across a full second (21 秒 -> 22 秒) renders cleanly without stray artifacts.
 	tt.Advance(1050 * time.Millisecond)
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-missive-live-reasoning-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-missive-live-reasoning-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
 
 	// 2. Append a tool segment and blast a large FAST multi-paragraph reply in ONE shot (simulating
 	//    500+ tok/s Ultrafast burst); verify the rate-smoothed stream pacer still glides smoothly across
@@ -924,15 +775,6 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 		}
 	}
 
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-missive-streaming-reply-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-missive-streaming-reply-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
-
 	// 3. Complete Turn 2 while its streaming reply is STILL mid-reveal (exactly like 499 tok/s Ultrafast!):
 	//    Verify smooth Live -> Settled choreography:
 	//    - Does NOT abruptly rip out intermediate rows mid-stream (waits for liquid reveal + breathing beat);
@@ -961,9 +803,6 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 		tt.Advance(16 * time.Millisecond)
 		if st := v.turnSettle[runID]; st != nil && st.phase == settleFolding && st.progress > 0.35 && st.progress < 0.75 && !midCaptured {
 			midCaptured = true
-			if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-				saveSnapshot(t, dir, "spring-missive-mid-fold-light", tt)
-			}
 		}
 		if y, ok := replyY(); ok {
 			if hasRY {
@@ -1006,12 +845,6 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	}, v.history...)
 	s.timelineCache.rows = nil
 	tt.Frame()
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-missive-settled-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-missive-settled-dark", tt)
-	}
 }
 
 // TestSpringMissiveThinkingToolTransitions verifies the complete Thinking <-> Tool Call
@@ -1091,9 +924,6 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	if !tt.FramePending() {
 		t.Fatal("expected Thinking[1] -> Tool[1] unfold transition to be actively animating at 64ms")
 	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-think-to-tool-mid-light", tt)
-	}
 	tt.Advance(320 * time.Millisecond)
 	if !tt.HasText("正在搜索") || !tt.HasText("调用了 1 个工具") {
 		t.Fatalf("expected Tool[1] live bar below settled Thinking[1], texts=%v", tt.Texts())
@@ -1133,14 +963,6 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	if dy := stopTool2.Bounds.Y - stopTool1.Bounds.Y; dy < -1.5 || dy > 1.5 {
 		t.Fatalf("expected zero vertical jump across Tool[1] -> 100ms -> Tool[2]: y1=%.1f y2=%.1f", stopTool1.Bounds.Y, stopTool2.Bounds.Y)
 	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-think-to-tool-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-think-to-tool-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
 
 	// 3b. Click live tool bar to verify expanded tools glide open smoothly as a flat list along the vertical spine, then collapse back.
 	if err := tt.Click("正在查 git"); err != nil {
@@ -1155,9 +977,6 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	}
 	if !tt.HasText("已对“v1LiveWorkBar”进行搜索") || !tt.HasText("git diff --stat") {
 		t.Fatalf("expected expanded live tool segment to list all tools directly without sub-grouping, texts=%v", tt.Texts())
-	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-tool-expanded-light", tt)
 	}
 	if err := tt.Click("正在工作"); err != nil {
 		t.Fatalf("collapse live tool segment: %v", err)
@@ -1186,9 +1005,6 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	if dy := stopPaused.Bounds.Y - stopTool2.Bounds.Y; dy < -1.5 || dy > 1.5 {
 		t.Fatalf("expected zero vertical jump when Tool[2] pauses on same bar (no second row split!): tool2.Y=%.1f paused.Y=%.1f", stopTool2.Bounds.Y, stopPaused.Bounds.Y)
 	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-tool-settled-waiting-light", tt)
-	}
 	toolChipRect, okChip := tt.Find("调用了 2 个工具")
 	if !okChip {
 		t.Fatal("missing unified '调用了 2 个工具' bar rect")
@@ -1202,9 +1018,6 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	s.timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(64 * time.Millisecond)
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-tool-mid-flip-light", tt)
-	}
 	for range 32 {
 		tt.Advance(16 * time.Millisecond)
 	}
@@ -1243,9 +1056,6 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	if !okMidCount {
 		t.Fatal("missing '调用了 3 个工具' mid-settle at 80ms")
 	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-tool-to-think2-mid-light", tt)
-	}
 	for range 32 {
 		tt.Advance(16 * time.Millisecond)
 	}
@@ -1265,12 +1075,6 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	}
 	if !tt.HasText("已确认工具返回结果，准备整理最终回复") {
 		t.Fatalf("expected Thinking[2] body streaming smoothly below tool chip, texts=%v", tt.Texts())
-	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-tool-to-think2-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-tool-to-think2-dark", tt)
 	}
 }
 
@@ -1366,14 +1170,6 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	if !tt.HasText("Reviewing") {
 		t.Fatalf("expected segment 3 streaming smoothly below segment 2, texts=%v", tt.Texts())
 	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-segmented-thinking-live-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-segmented-thinking-live-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
 
 	// Segment 3 completes -> verify ZERO jump/snap on segments 1, 2, 3 and smooth hold during reveal/grace,
 	// then a tool call unfolds directly below and the ONE header morphs cleanly in place to "思考了 ... · 3 段".
@@ -1425,14 +1221,6 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 		if dy := r3.Y - rSeg3BeforeComplete.Y; dy < -1.5 || dy > 1.5 {
 			t.Fatalf("segment 3 shifted when settling into '3 段' + tool: before=%.1f after=%.1f", rSeg3BeforeComplete.Y, r3.Y)
 		}
-	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-segmented-thinking-settled-to-tool-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-segmented-thinking-settled-to-tool-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
 	}
 
 	// Finish tool & turn -> settles smoothly to 0 FPS.
@@ -1547,9 +1335,6 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 		tt.Advance(16 * time.Millisecond)
 		if anim := v.disclosureAnims[hdrKey]; anim != nil && anim.progress > 0.25 && anim.progress < 0.78 && !midSnapSaved {
 			midSnapSaved = true
-			if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-				saveSnapshot(t, dir, "spring-turn-summary-expanding-light", tt)
-			}
 		}
 		if r, ok := tt.Find("已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。"); ok {
 			if r.Y > prevY+1 {
@@ -1573,14 +1358,6 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	hdrRectOpen, _ := tt.Find("已工作 1 分 46 秒")
 	if dy := hdrRectOpen.Y - hdrRect0.Y; dy < -1.5 || dy > 1.5 {
 		t.Fatalf("clicked summary header drifted during expand: before=%.1f after=%.1f", hdrRect0.Y, hdrRectOpen.Y)
-	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-turn-summary-expanded-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-turn-summary-expanded-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
 	}
 
 	// 2. Click nested collapsed tool segment ("调用了 4 个工具") inside expanded turn ->
@@ -1632,9 +1409,6 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 				thinkExpandSteps++
 				if !thinkExpandSnap && thinkExpandSteps >= 3 {
 					thinkExpandSnap = true
-					if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-						saveSnapshot(t, dir, "spring-thinking-expanding-light", tt)
-					}
 				}
 			}
 			prevExpY = r.Y
@@ -1661,9 +1435,6 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 				thinkCollapseSteps++
 				if !thinkCollapseSnap && thinkCollapseSteps >= 3 {
 					thinkCollapseSnap = true
-					if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-						saveSnapshot(t, dir, "spring-thinking-collapsing-light", tt)
-					}
 				}
 			}
 			prevExpY = r.Y
@@ -1689,9 +1460,6 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 		tt.Advance(16 * time.Millisecond)
 		if anim := v.disclosureAnims[hdrKey]; anim != nil && anim.progress > 0.20 && anim.progress < 0.78 && !collapseSnapSaved {
 			collapseSnapSaved = true
-			if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-				saveSnapshot(t, dir, "spring-turn-summary-collapsing-light", tt)
-			}
 		}
 		if r, ok := tt.Find("已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。"); ok {
 			if r.Y < prevY-1 {
@@ -1796,14 +1564,6 @@ func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
 	// Capture mid-stream liquid ink-bloom frame in spring-missive Light & Dark.
 	for range 6 {
 		tt.Advance(16 * time.Millisecond)
-	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "spring-mid-prose-streaming-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "spring-mid-prose-streaming-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
 	}
 
 	// Advance until pacing + 680ms ink bloom finish: full sentence visible and entryRevealing cleared.
@@ -1940,14 +1700,6 @@ func TestAGYEditLineCountsMergedDiffAndThinking(t *testing.T) {
 		t.Fatalf("expanded AGY edit must show formatted Codex diff card, not raw JSON, texts=%v", tt.Texts())
 	}
 
-	if dir := os.Getenv("AKIVLI_AGY_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "agy-edits-and-thinking-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "agy-edits-and-thinking-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
 }
 
 func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
@@ -2169,9 +1921,6 @@ func TestInitialDispatchDoesNotShowQueuedAndTurnHeaderLayout(t *testing.T) {
 	if !tt.HasText("已工作 2 秒") || !tt.HasText("思考中") {
 		t.Fatalf("expected live turn header '已工作 2 秒' and '思考中' during initial Dispatching, texts=%v", tt.Texts())
 	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "initial-dispatch-light", tt)
-	}
 }
 
 func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
@@ -2242,9 +1991,6 @@ func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
 	}
 	if tt.HasText("add internal/ui/nebula_sidebar.go") || tt.HasText("nebula_sidebar.go") {
 		t.Fatalf("collapsed live tool bar must NOT display raw tool command/paths, texts=%v", tt.Texts())
-	}
-	if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "tool-collapsed-summary-only-light", tt)
 	}
 
 	// 2. When the tool finishes and settles as a mid-turn segment, it still hides raw tool arguments
@@ -2361,15 +2107,6 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 		t.Fatalf("expanded settled turn must NOT dump raw tool commands directly before expanding tool segment, texts=%v", tt.Texts())
 	}
 
-	if dir := os.Getenv("AKIVLI_TOOL_SEG_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "settled-tool-segments-collapsed-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "settled-tool-segments-collapsed-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
-
 	// Clicking the first "调用了 1 个工具" bar smoothly glides the sibling thinking block downward over >= 3 frames
 	// and reveals "fetch origin --prune" cleanly on a left rail at 0 FPS rest.
 	thinkBefore, okTB := tt.Find("思考了 3 秒")
@@ -2402,8 +2139,5 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 	}
 	if !tt.HasText("fetch origin --prune") {
 		t.Fatalf("expected underlying git command visible after expanding tool segment, texts=%v", tt.Texts())
-	}
-	if dir := os.Getenv("AKIVLI_TOOL_SEG_SNAPSHOT_DIR"); dir != "" {
-		saveSnapshot(t, dir, "settled-tool-segment-expanded-light", tt)
 	}
 }

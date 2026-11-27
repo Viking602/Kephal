@@ -371,34 +371,56 @@ func BuildPlainShellCommand(cfg domain.CLITerminalConfig) []string {
 	return args
 }
 
+// AgentLaunchSpec carries Vortex-managed runtime executable, isolation flags,
+// and scoped non-secret environment overrides applied when launching an interactive
+// Agent CLI tab so CLI mode stays strictly zero-intrusive across Built-in, Tern,
+// and External terminals.
+type AgentLaunchSpec struct {
+	Executable string          // Optional binary path or command name (defaults to claude/codex/agy)
+	ExtraArgs  []string        // Pre-prompt isolation flags (e.g. --gemini_dir, --setting-sources=, --mcp-config)
+	Env        []domain.EnvVar // Non-secret scoped env overrides (e.g. CODEX_HOME, CLAUDE_CONFIG_DIR)
+	UnsetEnv   []string        // Parent env vars to clear before starting the agent
+}
+
 // BuildAgentCommand constructs a cross-platform shell command to launch an Agent CLI
 // (`claude`, `codex`, `agy`) or interactive shell (`shell`) using the user's selected shell.
 func BuildAgentCommand(kind, taskFile, initialPrompt string, cfg domain.CLITerminalConfig) []string {
-	return buildAgentCommandWithShell(kind, taskFile, initialPrompt, ResolveShell(cfg))
+	return BuildAgentCommandWithSpec(kind, taskFile, initialPrompt, cfg, nil)
+}
+
+// BuildAgentCommandWithSpec constructs a cross-platform shell command to launch an Agent CLI
+// with optional zero-intrusive isolation flags and scoped environment variables.
+func BuildAgentCommandWithSpec(kind, taskFile, initialPrompt string, cfg domain.CLITerminalConfig, spec *AgentLaunchSpec) []string {
+	return buildAgentCommandWithShellSpec(kind, taskFile, initialPrompt, ResolveShell(cfg), spec)
 }
 
 func buildAgentCommandWithShell(kind, taskFile, initialPrompt string, sh ResolvedShell) []string {
+	return buildAgentCommandWithShellSpec(kind, taskFile, initialPrompt, sh, nil)
+}
+
+func buildAgentCommandWithShellSpec(kind, taskFile, initialPrompt string, sh ResolvedShell, spec *AgentLaunchSpec) []string {
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	effPrompt := strings.TrimSpace(initialPrompt)
 	if effPrompt == "" && strings.TrimSpace(taskFile) != "" {
 		effPrompt = fmt.Sprintf("请先阅读任务契约文件 %s ，确认目标、沙盒边界与验收标准后立即开始执行。", taskFile)
 	}
+	cleanSpec := sanitizeSpecForDialect(spec, sh.Dialect)
 
 	switch sh.Dialect {
 	case "pwsh":
-		return buildPowerShellAgentCommand(sh, kind, taskFile, effPrompt)
+		return buildPowerShellAgentCommandWithSpec(sh, kind, taskFile, effPrompt, cleanSpec)
 	case "cmd":
-		return buildCMDAgentCommand(sh, kind, taskFile, effPrompt)
+		return buildCMDAgentCommandWithSpec(sh, kind, taskFile, effPrompt, cleanSpec)
 	case "wsl":
-		inner := buildPosixScript(kind, taskFile, effPrompt, "sh")
+		inner := buildPosixScriptWithSpec(kind, taskFile, effPrompt, "sh", cleanSpec)
 		if kind == "shell" && effPrompt == "" && strings.TrimSpace(taskFile) == "" {
 			return []string{sh.Path}
 		}
 		return []string{sh.Path, "--", "sh", "-lc", inner}
 	case "nu":
-		return buildNushellAgentCommand(sh, kind, taskFile, effPrompt)
+		return buildNushellAgentCommandWithSpec(sh, kind, taskFile, effPrompt, cleanSpec)
 	default:
-		return buildPosixAgentCommand(sh, kind, taskFile, effPrompt)
+		return buildPosixAgentCommandWithSpec(sh, kind, taskFile, effPrompt, cleanSpec)
 	}
 }
 
@@ -406,6 +428,12 @@ func buildAgentCommandWithShell(kind, taskFile, initialPrompt string, sh Resolve
 // when Tern's block shell is already configured to `sh.Path` via `TERN_CONFIG_DIR/settings.json`.
 // Returning nil omits `--` so Tern spawns a pure native interactive `sh.Path` directly.
 func BuildTernLaunchCommand(kind, taskFile, initialPrompt string, sh ResolvedShell) []string {
+	return BuildTernLaunchCommandWithSpec(kind, taskFile, initialPrompt, sh, nil)
+}
+
+// BuildTernLaunchCommandWithSpec constructs `-- COMMAND...` tokens for Tern with optional
+// zero-intrusive Agent CLI isolation flags and scoped environment variables.
+func BuildTernLaunchCommandWithSpec(kind, taskFile, initialPrompt string, sh ResolvedShell, spec *AgentLaunchSpec) []string {
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	effPrompt := strings.TrimSpace(initialPrompt)
 	if effPrompt == "" && strings.TrimSpace(taskFile) != "" {
@@ -414,10 +442,11 @@ func BuildTernLaunchCommand(kind, taskFile, initialPrompt string, sh ResolvedShe
 	if (kind == "" || kind == "shell") && effPrompt == "" && strings.TrimSpace(taskFile) == "" && len(sh.Extra) == 0 {
 		return nil
 	}
+	cleanSpec := sanitizeSpecForDialect(spec, sh.Dialect)
 
 	switch sh.Dialect {
 	case "pwsh":
-		script := buildPowerShellScript(sh, kind, taskFile, effPrompt)
+		script := buildPowerShellScriptWithSpec(sh, kind, taskFile, effPrompt, cleanSpec)
 		var b strings.Builder
 		fmt.Fprintf(&b, "& %s -NoLogo -NoExit", psSingleQuote(sh.Path))
 		for _, ex := range sh.Extra {
@@ -430,25 +459,159 @@ func BuildTernLaunchCommand(kind, taskFile, initialPrompt string, sh ResolvedShe
 		}
 		return []string{b.String()}
 	case "cmd":
-		expr := buildCMDScript(kind, effPrompt)
+		expr := buildCMDScriptWithSpec(kind, effPrompt, cleanSpec)
 		if expr == "" {
 			return nil
 		}
 		return []string{`cmd /K "` + expr + `"`}
 	case "nu":
-		return []string{buildNushellScript(kind, taskFile, effPrompt, sh.Path)}
+		return []string{buildNushellScriptWithSpec(kind, taskFile, effPrompt, sh.Path, cleanSpec)}
 	case "wsl":
-		inner := buildPosixScript(kind, taskFile, effPrompt, "sh")
+		inner := buildPosixScriptWithSpec(kind, taskFile, effPrompt, "sh", cleanSpec)
 		b64 := base64.StdEncoding.EncodeToString([]byte(inner))
 		// Tern splits WSL command tokens on spaces before `--shell-type login --`; keep the
 		// script argument completely space-free using ${IFS} so sh -lc decodes it losslessly.
 		return []string{"sh", "-lc", fmt.Sprintf(`eval${IFS}"$(printf${IFS}%%s${IFS}%s|base64${IFS}-d)"`, b64)}
 	default:
 		if strings.Contains(strings.ToLower(filepath.Base(sh.Path)), "fish") {
-			return []string{buildFishScript(kind, taskFile, effPrompt, sh.Path)}
+			return []string{buildFishScriptWithSpec(kind, taskFile, effPrompt, sh.Path, cleanSpec)}
 		}
-		return []string{buildPosixScript(kind, taskFile, effPrompt, sh.Path)}
+		return []string{buildPosixScriptWithSpec(kind, taskFile, effPrompt, sh.Path, cleanSpec)}
 	}
+}
+
+func isValidEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleCommandToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func looksLikeWindowsHostPath(s string) bool {
+	if strings.Contains(s, `\`) {
+		return true
+	}
+	return len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':'
+}
+
+func sanitizeSpecForDialect(spec *AgentLaunchSpec, dialect string) *AgentLaunchSpec {
+	if spec == nil {
+		return nil
+	}
+	out := &AgentLaunchSpec{}
+	exe := strings.TrimSpace(spec.Executable)
+	if dialect == "wsl" && looksLikeWindowsHostPath(exe) {
+		exe = ""
+	}
+	out.Executable = exe
+
+	skipArgs := dialect == "wsl" && runtime.GOOS == "windows"
+	if !skipArgs {
+		for _, a := range spec.ExtraArgs {
+			if dialect == "wsl" && looksLikeWindowsHostPath(a) {
+				skipArgs = true
+				break
+			}
+		}
+	}
+	if !skipArgs && len(spec.ExtraArgs) > 0 {
+		out.ExtraArgs = append([]string(nil), spec.ExtraArgs...)
+	}
+
+	seenEnv := make(map[string]int, len(spec.Env))
+	for _, kv := range spec.Env {
+		k := strings.TrimSpace(kv.Key)
+		if !isValidEnvKey(k) {
+			continue
+		}
+		if dialect == "wsl" && looksLikeWindowsHostPath(kv.Value) {
+			continue
+		}
+		normKey := k
+		if dialect == "pwsh" || dialect == "cmd" {
+			normKey = strings.ToUpper(k)
+		}
+		if idx, exists := seenEnv[normKey]; exists {
+			out.Env[idx] = domain.EnvVar{Key: k, Value: kv.Value}
+		} else {
+			seenEnv[normKey] = len(out.Env)
+			out.Env = append(out.Env, domain.EnvVar{Key: k, Value: kv.Value})
+		}
+	}
+
+	seenUnset := make(map[string]struct{}, len(spec.UnsetEnv))
+	for _, raw := range spec.UnsetEnv {
+		k := strings.TrimSpace(raw)
+		if !isValidEnvKey(k) {
+			continue
+		}
+		normKey := k
+		if dialect == "pwsh" || dialect == "cmd" {
+			normKey = strings.ToUpper(k)
+		}
+		if _, setExplicitly := seenEnv[normKey]; setExplicitly {
+			continue
+		}
+		if _, dup := seenUnset[normKey]; dup {
+			continue
+		}
+		seenUnset[normKey] = struct{}{}
+		out.UnsetEnv = append(out.UnsetEnv, k)
+	}
+
+	if out.Executable == "" && len(out.ExtraArgs) == 0 && len(out.Env) == 0 && len(out.UnsetEnv) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resolveAgentInvocation(kind, effPrompt string, spec *AgentLaunchSpec) (bin, displayName string, args []string, ok bool) {
+	switch kind {
+	case "claude", "codex", "agy":
+		displayName = kind
+	default:
+		return "", "", nil, false
+	}
+	bin = displayName
+	if spec != nil && strings.TrimSpace(spec.Executable) != "" {
+		bin = strings.TrimSpace(spec.Executable)
+	}
+	if spec != nil && len(spec.ExtraArgs) > 0 {
+		args = append(args, spec.ExtraArgs...)
+	}
+	if effPrompt != "" {
+		if kind == "agy" {
+			args = append(args, "-i", effPrompt)
+		} else {
+			args = append(args, effPrompt)
+		}
+	}
+	return bin, displayName, args, true
 }
 
 func encodePowerShellUTF16LE(script string) string {
@@ -464,7 +627,25 @@ func psSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
+func psToken(s string) string {
+	if isSimpleCommandToken(s) {
+		return s
+	}
+	return psSingleQuote(s)
+}
+
+func psArg(s string) string {
+	if s == "-i" || (strings.HasPrefix(s, "--") && isSimpleCommandToken(s)) {
+		return s
+	}
+	return psSingleQuote(s)
+}
+
 func buildPowerShellScript(sh ResolvedShell, kind, taskFile, effPrompt string) string {
+	return buildPowerShellScriptWithSpec(sh, kind, taskFile, effPrompt, nil)
+}
+
+func buildPowerShellScriptWithSpec(sh ResolvedShell, kind, taskFile, effPrompt string, spec *AgentLaunchSpec) string {
 	if kind == "" || kind == "shell" {
 		if effPrompt == "" && strings.TrimSpace(taskFile) == "" {
 			return ""
@@ -472,31 +653,39 @@ func buildPowerShellScript(sh ResolvedShell, kind, taskFile, effPrompt string) s
 		return fmt.Sprintf("Write-Host '[Vortex · Shell]' -ForegroundColor Cyan; %s", effPrompt)
 	}
 
-	var binName, invokeExpr string
-	switch kind {
-	case "claude":
-		binName = "claude"
-		if effPrompt != "" {
-			invokeExpr = "& claude " + psSingleQuote(effPrompt)
-		} else {
-			invokeExpr = "& claude"
-		}
-	case "codex":
-		binName = "codex"
-		if effPrompt != "" {
-			invokeExpr = "& codex " + psSingleQuote(effPrompt)
-		} else {
-			invokeExpr = "& codex"
-		}
-	case "agy":
-		binName = "agy"
-		if effPrompt != "" {
-			invokeExpr = "& agy -i " + psSingleQuote(effPrompt)
-		} else {
-			invokeExpr = "& agy"
-		}
-	default:
+	bin, displayName, args, ok := resolveAgentInvocation(kind, effPrompt, spec)
+	if !ok {
 		return ""
+	}
+	var inv strings.Builder
+	fmt.Fprintf(&inv, "& %s", psToken(bin))
+	for _, a := range args {
+		fmt.Fprintf(&inv, " %s", psArg(a))
+	}
+	invokeExpr := inv.String()
+
+	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
+		var keys []string
+		for _, k := range spec.UnsetEnv {
+			keys = append(keys, psSingleQuote(k))
+		}
+		for _, kv := range spec.Env {
+			keys = append(keys, psSingleQuote(kv.Key))
+		}
+		var body strings.Builder
+		if len(spec.UnsetEnv) > 0 {
+			var rm []string
+			for _, k := range spec.UnsetEnv {
+				rm = append(rm, "Env:"+k)
+			}
+			fmt.Fprintf(&body, "Remove-Item %s -ErrorAction SilentlyContinue; ", strings.Join(rm, ","))
+		}
+		for _, kv := range spec.Env {
+			fmt.Fprintf(&body, "$env:%s = %s; ", kv.Key, psSingleQuote(kv.Value))
+		}
+		body.WriteString(invokeExpr)
+		invokeExpr = fmt.Sprintf("$__vx=@{}; foreach($__k in @(%s)){$__vx[$__k]=[Environment]::GetEnvironmentVariable($__k,'Process')}; try { %s } finally { foreach($__k in $__vx.Keys){[Environment]::SetEnvironmentVariable($__k,$__vx[$__k],'Process')} }",
+			strings.Join(keys, ","), body.String())
 	}
 
 	var sb strings.Builder
@@ -504,12 +693,16 @@ func buildPowerShellScript(sh ResolvedShell, kind, taskFile, effPrompt string) s
 	if taskFile != "" {
 		fmt.Fprintf(&sb, "if (Test-Path %s) { Write-Host ('Contract: ' + %s) -ForegroundColor Yellow }; ", psSingleQuote(taskFile), psSingleQuote(taskFile))
 	}
-	fmt.Fprintf(&sb, "if (Get-Command %s -ErrorAction SilentlyContinue) { %s } else { Write-Host '%s 未在 PATH 中找到，已降级进入本地 Shell。' -ForegroundColor Yellow }", binName, invokeExpr, binName)
+	fmt.Fprintf(&sb, "if (Get-Command %s -ErrorAction SilentlyContinue) { %s } else { Write-Host '%s 未在 PATH 中找到，已降级进入本地 Shell。' -ForegroundColor Yellow }", psToken(bin), invokeExpr, displayName)
 	return sb.String()
 }
 
 func buildPowerShellAgentCommand(sh ResolvedShell, kind, taskFile, effPrompt string) []string {
-	script := buildPowerShellScript(sh, kind, taskFile, effPrompt)
+	return buildPowerShellAgentCommandWithSpec(sh, kind, taskFile, effPrompt, nil)
+}
+
+func buildPowerShellAgentCommandWithSpec(sh ResolvedShell, kind, taskFile, effPrompt string, spec *AgentLaunchSpec) []string {
+	script := buildPowerShellScriptWithSpec(sh, kind, taskFile, effPrompt, spec)
 	if script == "" {
 		return append([]string{sh.Path, "-NoLogo"}, sh.Extra...)
 	}
@@ -521,41 +714,61 @@ func cmdDoubleQuote(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
+func cmdArg(s string) string {
+	if s == "-i" || (strings.HasPrefix(s, "--") && isSimpleCommandToken(s)) {
+		return s
+	}
+	return cmdDoubleQuote(s)
+}
+
 func buildCMDScript(kind, effPrompt string) string {
+	return buildCMDScriptWithSpec(kind, effPrompt, nil)
+}
+
+func buildCMDScriptWithSpec(kind, effPrompt string, spec *AgentLaunchSpec) string {
 	if kind == "" || kind == "shell" {
 		return effPrompt
 	}
-	var binName, invokeExpr string
-	switch kind {
-	case "claude":
-		binName = "claude"
-		if effPrompt != "" {
-			invokeExpr = "claude " + cmdDoubleQuote(effPrompt)
-		} else {
-			invokeExpr = "claude"
-		}
-	case "codex":
-		binName = "codex"
-		if effPrompt != "" {
-			invokeExpr = "codex " + cmdDoubleQuote(effPrompt)
-		} else {
-			invokeExpr = "codex"
-		}
-	case "agy":
-		binName = "agy"
-		if effPrompt != "" {
-			invokeExpr = "agy -i " + cmdDoubleQuote(effPrompt)
-		} else {
-			invokeExpr = "agy"
-		}
-	default:
+	bin, displayName, args, ok := resolveAgentInvocation(kind, effPrompt, spec)
+	if !ok {
 		return ""
 	}
-	return fmt.Sprintf("echo [Vortex - %s CLI] && (where %s >nul 2>nul && %s || echo %s not found in PATH)", strings.ToUpper(kind), binName, invokeExpr, binName)
+	binToken := bin
+	if !isSimpleCommandToken(bin) {
+		binToken = cmdDoubleQuote(bin)
+	}
+	var inv strings.Builder
+	inv.WriteString(binToken)
+	for _, a := range args {
+		inv.WriteByte(' ')
+		inv.WriteString(cmdArg(a))
+	}
+	invokeExpr := inv.String()
+	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
+		var parts []string
+		parts = append(parts, "setlocal")
+		for _, k := range spec.UnsetEnv {
+			parts = append(parts, fmt.Sprintf(`set "%s="`, k))
+		}
+		for _, kv := range spec.Env {
+			cleanVal := strings.ReplaceAll(kv.Value, `"`, "")
+			parts = append(parts, fmt.Sprintf(`set "%s=%s"`, kv.Key, cleanVal))
+		}
+		parts = append(parts, invokeExpr, "endlocal")
+		invokeExpr = "(" + strings.Join(parts, " & ") + ")"
+	}
+	if strings.ContainsAny(bin, `/\`) {
+		return fmt.Sprintf("echo [Vortex - %s CLI] && (if exist %s (%s) else (echo %s not found in PATH))", strings.ToUpper(kind), cmdDoubleQuote(bin), invokeExpr, displayName)
+	}
+	return fmt.Sprintf("echo [Vortex - %s CLI] && (where %s >nul 2>nul && %s || echo %s not found in PATH)", strings.ToUpper(kind), binToken, invokeExpr, displayName)
 }
 
 func buildCMDAgentCommand(sh ResolvedShell, kind, taskFile, effPrompt string) []string {
-	expr := buildCMDScript(kind, effPrompt)
+	return buildCMDAgentCommandWithSpec(sh, kind, taskFile, effPrompt, nil)
+}
+
+func buildCMDAgentCommandWithSpec(sh ResolvedShell, kind, taskFile, effPrompt string, spec *AgentLaunchSpec) []string {
+	expr := buildCMDScriptWithSpec(kind, effPrompt, spec)
 	if expr == "" {
 		return append([]string{sh.Path}, sh.Extra...)
 	}
@@ -570,7 +783,18 @@ func nuQuote(s string) string {
 	return `"` + r.Replace(s) + `"`
 }
 
+func nuArg(s string) string {
+	if s == "-i" || (strings.HasPrefix(s, "--") && isSimpleCommandToken(s)) {
+		return s
+	}
+	return nuQuote(s)
+}
+
 func buildNushellScript(kind, taskFile, effPrompt, shellPath string) string {
+	return buildNushellScriptWithSpec(kind, taskFile, effPrompt, shellPath, nil)
+}
+
+func buildNushellScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec *AgentLaunchSpec) string {
 	if kind == "" || kind == "shell" {
 		var sb strings.Builder
 		sb.WriteString("print '[Vortex · Shell]'; ")
@@ -581,31 +805,33 @@ func buildNushellScript(kind, taskFile, effPrompt, shellPath string) string {
 		return sb.String()
 	}
 
-	var binName, invokeExpr string
-	switch kind {
-	case "claude":
-		binName = "claude"
-		if effPrompt != "" {
-			invokeExpr = "^claude " + nuQuote(effPrompt)
-		} else {
-			invokeExpr = "^claude"
-		}
-	case "codex":
-		binName = "codex"
-		if effPrompt != "" {
-			invokeExpr = "^codex " + nuQuote(effPrompt)
-		} else {
-			invokeExpr = "^codex"
-		}
-	case "agy":
-		binName = "agy"
-		if effPrompt != "" {
-			invokeExpr = "^agy -i " + nuQuote(effPrompt)
-		} else {
-			invokeExpr = "^agy"
-		}
-	default:
+	bin, displayName, args, ok := resolveAgentInvocation(kind, effPrompt, spec)
+	if !ok {
 		return fmt.Sprintf("^%s -l", nuQuote(shellPath))
+	}
+	nuBin := bin
+	if !isSimpleCommandToken(bin) {
+		nuBin = nuQuote(bin)
+	}
+	var inv strings.Builder
+	fmt.Fprintf(&inv, "^%s", nuBin)
+	for _, a := range args {
+		fmt.Fprintf(&inv, " %s", nuArg(a))
+	}
+	invokeExpr := inv.String()
+	if spec != nil && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
+		inner := invokeExpr
+		if len(spec.Env) > 0 {
+			pairs := make([]string, 0, len(spec.Env))
+			for _, kv := range spec.Env {
+				pairs = append(pairs, fmt.Sprintf("%s: %s", kv.Key, nuQuote(kv.Value)))
+			}
+			inner = fmt.Sprintf("with-env { %s } { %s }", strings.Join(pairs, ", "), inner)
+		}
+		if len(spec.UnsetEnv) > 0 {
+			inner = fmt.Sprintf("do { hide-env -i %s; %s }", strings.Join(spec.UnsetEnv, " "), inner)
+		}
+		invokeExpr = inner
 	}
 
 	var sb strings.Builder
@@ -613,12 +839,20 @@ func buildNushellScript(kind, taskFile, effPrompt, shellPath string) string {
 	if taskFile != "" {
 		fmt.Fprintf(&sb, "if (%s | path exists) { print %s }; ", nuQuote(taskFile), nuQuote("Contract: "+taskFile))
 	}
-	fmt.Fprintf(&sb, "if (which %s | is-not-empty) { %s } else { print %s }; ^%s -l",
-		binName, invokeExpr, nuQuote(binName+" 未在 PATH 中找到，已降级进入本地 Shell。"), nuQuote(shellPath))
+	checkExpr := fmt.Sprintf("which %s | is-not-empty", bin)
+	if strings.ContainsAny(bin, `/\`) {
+		checkExpr = fmt.Sprintf("%s | path exists", nuQuote(bin))
+	}
+	fmt.Fprintf(&sb, "if (%s) { %s } else { print %s }; ^%s -l",
+		checkExpr, invokeExpr, nuQuote(displayName+" 未在 PATH 中找到，已降级进入本地 Shell。"), nuQuote(shellPath))
 	return sb.String()
 }
 
 func buildNushellAgentCommand(sh ResolvedShell, kind, taskFile, effPrompt string) []string {
+	return buildNushellAgentCommandWithSpec(sh, kind, taskFile, effPrompt, nil)
+}
+
+func buildNushellAgentCommandWithSpec(sh ResolvedShell, kind, taskFile, effPrompt string, spec *AgentLaunchSpec) []string {
 	if (kind == "" || kind == "shell") && effPrompt == "" && strings.TrimSpace(taskFile) == "" {
 		if len(sh.Extra) > 0 {
 			return append([]string{sh.Path}, sh.Extra...)
@@ -626,62 +860,106 @@ func buildNushellAgentCommand(sh ResolvedShell, kind, taskFile, effPrompt string
 		return []string{sh.Path, "-l"}
 	}
 	args := append([]string{sh.Path}, sh.Extra...)
-	return append(args, "-l", "-c", buildNushellScript(kind, taskFile, effPrompt, sh.Path))
+	return append(args, "-l", "-c", buildNushellScriptWithSpec(kind, taskFile, effPrompt, sh.Path, spec))
+}
+
+func fishQuote(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	return "'" + r.Replace(s) + "'"
+}
+
+func fishToken(s string) string {
+	if isSimpleCommandToken(s) {
+		return s
+	}
+	return fishQuote(s)
+}
+
+func fishArg(s string) string {
+	if s == "-i" || (strings.HasPrefix(s, "--") && isSimpleCommandToken(s)) {
+		return s
+	}
+	return fishQuote(s)
 }
 
 func buildFishScript(kind, taskFile, effPrompt, shellPath string) string {
+	return buildFishScriptWithSpec(kind, taskFile, effPrompt, shellPath, nil)
+}
+
+func buildFishScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec *AgentLaunchSpec) string {
 	if kind == "" || kind == "shell" {
 		if effPrompt != "" {
-			return fmt.Sprintf("%s; exec %s -l", effPrompt, shellQuote(shellPath))
+			return fmt.Sprintf("%s; exec %s -l", effPrompt, fishQuote(shellPath))
 		}
-		return "exec " + shellQuote(shellPath) + " -l"
+		return "exec " + fishQuote(shellPath) + " -l"
 	}
-	var binName, execExpr string
-	switch kind {
-	case "claude":
-		binName = "claude"
-		if effPrompt != "" {
-			execExpr = "exec claude " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec claude"
-		}
-	case "codex":
-		binName = "codex"
-		if effPrompt != "" {
-			execExpr = "exec codex " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec codex"
-		}
-	case "agy":
-		binName = "agy"
-		if effPrompt != "" {
-			execExpr = "exec agy -i " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec agy"
-		}
-	default:
-		return "exec " + shellQuote(shellPath) + " -l"
+	bin, displayName, args, ok := resolveAgentInvocation(kind, effPrompt, spec)
+	if !ok {
+		return "exec " + fishQuote(shellPath) + " -l"
 	}
-	return fmt.Sprintf("if type -q %s; %s; else; echo %s; exec %s -l; end",
-		binName, execExpr, shellQuote(binName+" 未在 PATH 中找到，已降级进入本地 Shell。"), shellQuote(shellPath))
+	var execParts []string
+	if spec != nil && len(spec.UnsetEnv) > 0 {
+		execParts = append(execParts, "set -e "+strings.Join(spec.UnsetEnv, " "))
+	}
+	var cmd strings.Builder
+	cmd.WriteString("exec ")
+	if spec != nil && len(spec.Env) > 0 {
+		cmd.WriteString("env ")
+		for _, kv := range spec.Env {
+			fmt.Fprintf(&cmd, "%s=%s ", kv.Key, fishQuote(kv.Value))
+		}
+	}
+	cmd.WriteString(fishToken(bin))
+	for _, a := range args {
+		cmd.WriteByte(' ')
+		cmd.WriteString(fishArg(a))
+	}
+	execParts = append(execParts, cmd.String())
+	checkExpr := "type -q " + fishToken(bin)
+	if strings.ContainsAny(bin, `/\`) {
+		checkExpr = "test -x " + fishQuote(bin)
+	}
+	return fmt.Sprintf("if %s; %s; else; echo %s; exec %s -l; end",
+		checkExpr, strings.Join(execParts, "; "), fishQuote(displayName+" 未在 PATH 中找到，已降级进入本地 Shell。"), fishQuote(shellPath))
+}
+
+func posixToken(s string) string {
+	if isSimpleCommandToken(s) {
+		return s
+	}
+	return shellQuote(s)
+}
+
+func posixArg(s string) string {
+	if s == "-i" || (strings.HasPrefix(s, "--") && isSimpleCommandToken(s)) {
+		return s
+	}
+	return shellQuote(s)
 }
 
 func buildPosixAgentCommand(sh ResolvedShell, kind, taskFile, effPrompt string) []string {
+	return buildPosixAgentCommandWithSpec(sh, kind, taskFile, effPrompt, nil)
+}
+
+func buildPosixAgentCommandWithSpec(sh ResolvedShell, kind, taskFile, effPrompt string, spec *AgentLaunchSpec) []string {
 	if (kind == "" || kind == "shell") && effPrompt == "" && strings.TrimSpace(taskFile) == "" {
 		if len(sh.Extra) > 0 {
 			return append([]string{sh.Path}, sh.Extra...)
 		}
 		return []string{sh.Path, "-l"}
 	}
-	script := buildPosixScript(kind, taskFile, effPrompt, sh.Path)
 	args := append([]string{sh.Path}, sh.Extra...)
 	if strings.Contains(strings.ToLower(filepath.Base(sh.Path)), "fish") {
-		return append(args, "-l", "-c", script)
+		return append(args, "-l", "-c", buildFishScriptWithSpec(kind, taskFile, effPrompt, sh.Path, spec))
 	}
-	return append(args, "-lc", script)
+	return append(args, "-lc", buildPosixScriptWithSpec(kind, taskFile, effPrompt, sh.Path, spec))
 }
 
 func buildPosixScript(kind, taskFile, effPrompt, shellPath string) string {
+	return buildPosixScriptWithSpec(kind, taskFile, effPrompt, shellPath, nil)
+}
+
+func buildPosixScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec *AgentLaunchSpec) string {
 	if kind == "" || kind == "shell" {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "printf '\\033[1;36m[Vortex · Shell]\\033[0m\\n'; ")
@@ -692,31 +970,34 @@ func buildPosixScript(kind, taskFile, effPrompt, shellPath string) string {
 		return sb.String()
 	}
 
-	var binName, execExpr string
-	switch kind {
-	case "claude":
-		binName = "claude"
-		if effPrompt != "" {
-			execExpr = "exec claude " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec claude"
-		}
-	case "codex":
-		binName = "codex"
-		if effPrompt != "" {
-			execExpr = "exec codex " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec codex"
-		}
-	case "agy":
-		binName = "agy"
-		if effPrompt != "" {
-			execExpr = "exec agy -i " + shellQuote(effPrompt)
-		} else {
-			execExpr = "exec agy"
-		}
-	default:
+	bin, displayName, args, ok := resolveAgentInvocation(kind, effPrompt, spec)
+	if !ok {
 		return "exec " + shellQuote(shellPath) + " -l"
+	}
+
+	var execPrefix string
+	if spec != nil && len(spec.UnsetEnv) > 0 {
+		execPrefix = "unset " + strings.Join(spec.UnsetEnv, " ") + "; "
+	}
+	var cmd strings.Builder
+	cmd.WriteString(execPrefix)
+	cmd.WriteString("exec ")
+	if spec != nil && len(spec.Env) > 0 {
+		cmd.WriteString("env ")
+		for _, kv := range spec.Env {
+			fmt.Fprintf(&cmd, "%s=%s ", kv.Key, shellQuote(kv.Value))
+		}
+	}
+	cmd.WriteString(posixToken(bin))
+	for _, a := range args {
+		cmd.WriteByte(' ')
+		cmd.WriteString(posixArg(a))
+	}
+	execExpr := cmd.String()
+
+	checkExpr := fmt.Sprintf("command -v %s >/dev/null 2>&1", posixToken(bin))
+	if strings.ContainsAny(bin, `/\`) {
+		checkExpr = fmt.Sprintf("[ -x %s ]", shellQuote(bin))
 	}
 
 	var script strings.Builder
@@ -724,7 +1005,7 @@ func buildPosixScript(kind, taskFile, effPrompt, shellPath string) string {
 	if taskFile != "" {
 		fmt.Fprintf(&script, "if [ -f %s ]; then printf '\\033[0;33mContract: %s\\033[0m\\n'; fi; ", shellQuote(taskFile), taskFile)
 	}
-	fmt.Fprintf(&script, "if command -v %s >/dev/null 2>&1; then %s; else printf '\\033[1;33m%s 未在 PATH 中找到，已降级进入本地 Shell。\\033[0m\\n'; exec %s -l; fi", binName, execExpr, binName, shellQuote(shellPath))
+	fmt.Fprintf(&script, "if %s; then %s; else printf '\\033[1;33m%s 未在 PATH 中找到，已降级进入本地 Shell。\\033[0m\\n'; exec %s -l; fi", checkExpr, execExpr, displayName, shellQuote(shellPath))
 	return script.String()
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/workspace"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -83,7 +84,6 @@ func TestToolImageThumbnail(t *testing.T) {
 	if thumb.Bounds.W <= 24 || thumb.Bounds.W > 168 || thumb.Bounds.H <= 24 || thumb.Bounds.H > 104 {
 		t.Fatalf("expected a compact V1 168x104 thumbnail, got %+v", thumb.Bounds)
 	}
-	saveSnapshot(t, os.Getenv("AKIVLI_SNAPSHOT_DIR"), "tool-image-thumbnail", tt)
 
 	tt.ClickAt(thumb.Bounds.X+thumb.Bounds.W/2, thumb.Bounds.Y+thumb.Bounds.H/2)
 	if view := &s.imageViewer; !view.open || len(view.items) != 1 || view.items[0].Path != file {
@@ -131,10 +131,6 @@ func TestBuiltInImageViewerGalleryZoomRotateAndWorkspacePreview(t *testing.T) {
 	if !tt.HasText("全屏查看") || !tt.HasText("960 × 600") {
 		t.Fatalf("expected inline workspace image preview controls & dimensions, texts=%v", tt.Texts())
 	}
-	snapDir := os.Getenv("AKIVLI_SNAPSHOT_DIR")
-	if snapDir != "" {
-		saveSnapshot(t, snapDir, "workspace-image-preview-light", tt)
-	}
 
 	// 2. Clicking "全屏查看" opens the built-in image lightbox gallery at 1 / 2
 	if err := tt.Click("全屏查看"); err != nil {
@@ -149,15 +145,6 @@ func TestBuiltInImageViewerGalleryZoomRotateAndWorkspacePreview(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Fatalf("lightbox missing %q, texts=%v", want, tt.Texts())
 		}
-	}
-	if snapDir != "" {
-		saveSnapshot(t, snapDir, "image-lightbox-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		tt.Advance(220 * time.Millisecond)
-		saveSnapshot(t, snapDir, "image-lightbox-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
 	}
 
 	// 3. Keyboard gallery navigation (Right arrow -> 2 / 2), zoom (+), rotate (R), Esc close

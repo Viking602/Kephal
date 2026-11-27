@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
 	"vortex/internal/store"
@@ -483,5 +485,98 @@ func TestExecuteTriggersTaskProgressQuotaSyncAndPreservesCacheOnTransientError(t
 	afterFail := a.cachedRuntimes(domain.DefaultRuntimeSettings(), "agy")["agy"]
 	if afterFail.Quota == nil || len(afterFail.Quota.Buckets) != 1 || afterFail.Quota.Buckets[0].UsedPercent != 45 || afterFail.Quota.Note != "" {
 		t.Fatalf("transient auto-sync failure must preserve cached quota cleanly without note, got %+v", afterFail.Quota)
+	}
+}
+
+func TestExecuteAuthOrVerificationFailureSkipsPostRunQuotaSyncAndSetsBackoff(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	ad := &quotaProberTestAdapter{
+		fullFn: func(context.Context) agent.Info {
+			return agent.Info{
+				Name:      "AGY",
+				Version:   "1.5.18",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google"},
+				Models:    []domain.ModelInfo{{ID: "gemini-4-neon", Name: "Gemini 4 Neon", IsDefault: true}},
+			}
+		},
+		executeFn: func(_ context.Context, spec agent.Spec, sink agent.Sink) agent.Outcome {
+			_ = sink.Bound("sess-verif", "gemini-4-neon")
+			_ = sink.Started(spec.Run.ID)
+			return agent.Result(domain.Failed, "AGY account verification required (HTTP 403 from Google Cloud Code Assist). Try Continue/Retry; if it persists, run `agy` in a terminal to complete verification in your browser.")
+		},
+	}
+
+	a, err := New(ctx, dir, db, map[string]agent.Adapter{"agy": ad}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		a.Wait()
+	}()
+
+	a.WarmProbes(ctx)
+	fakeNow := time.Now().Add(10 * time.Minute)
+	a.quotaSync.mu.Lock()
+	a.quotaSync.now = func() time.Time { return fakeNow }
+	a.quotaSync.randIntn = func(int) int { return 0 }
+	a.quotaSync.mu.Unlock()
+
+	proj := domain.Project{ID: "proj-verif", Name: "verif-proj", Path: dir, Branch: "main", BaseCommit: "HEAD"}
+	if _, err := db.Command(ctx, "cmd-proj-v", "fp-pv", func(c *store.Command) (any, error) {
+		return c.Import(proj, dir)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Command(ctx, "cmd-thr-v", "fp-tv", func(c *store.Command) (any, error) {
+		return c.CreateThread(domain.Thread{ID: "thr-verif", ProjectID: proj.ID, Title: "Verif run", Runtime: "agy", Worktree: dir})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := db.Command(ctx, "cmd-run-v", "fp-rv", func(c *store.Command) (any, error) {
+		return c.Enqueue("thr-verif", "check", "agent", false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run domain.Run
+	if err := json.Unmarshal(res, &run); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		got, gerr := db.Run(run.ID)
+		if gerr == nil && got.State == domain.Failed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	got, err := db.Run(run.ID)
+	if err != nil || got.State != domain.Failed {
+		t.Fatalf("expected failed run, got %+v err=%v", got, err)
+	}
+
+	// Verify failure backoff was set and no post-run quota sync was scheduled.
+	a.quotaSync.mu.Lock()
+	st := a.quotaSync.byRT["agy"]
+	backoffSet := st != nil && st.backoffUntil.After(fakeNow)
+	pending := st != nil && st.pending
+	a.quotaSync.mu.Unlock()
+	if !backoffSet {
+		t.Fatalf("expected auth/verification failure to record quota backoff after %v, got %+v", fakeNow, st)
+	}
+	if pending || ad.quotaOnlyCalls.Load() != 0 {
+		t.Fatalf("auth/verification failure must not schedule immediate post-run quota probe (pending=%v calls=%d)", pending, ad.quotaOnlyCalls.Load())
 	}
 }

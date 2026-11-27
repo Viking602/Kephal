@@ -40,11 +40,12 @@ func (a *App) promoteRun(commandID, queuedRunID string, commit commitCommand) (a
 		return nil, err
 	}
 
-	// If Codex has a live running turn on this thread, atomically promote the queued
-	// message straight into an in-flight mid-turn steer without interrupting the turn.
+	// If the runtime supports mid-turn steering (Codex, AGY) and has a live running turn
+	// on this thread, atomically promote the queued message straight into an in-flight
+	// steer without interrupting the turn.
 	if active, err := a.db.ActiveRun(q.ThreadID); err == nil &&
 		active.State == domain.Running && active.ProviderID != "" &&
-		active.Kind == "agent" && t.Runtime == "codex" && t.TaskID == "" {
+		active.Kind == "agent" && domain.RuntimeSupportsSteer(t.Runtime) && t.TaskID == "" {
 		if control := a.active[active.ID]; control != nil && len(control) < cap(control)-1 {
 			steerID := domain.Digest([]byte("promote-steer/" + commandID))[:24]
 			var res store.PromoteResult

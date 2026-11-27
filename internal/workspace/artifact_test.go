@@ -3,6 +3,8 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -129,5 +131,84 @@ func TestIsBinaryPrefixHandlesSplitUTF8Boundary(t *testing.T) {
 	}
 	if !isBinaryPrefix([]byte("abc\x00def"), true) {
 		t.Fatal("NUL byte should always be classified as binary")
+	}
+}
+
+func TestCaptureFallsBackGracefullyWhenTrackedDiffExceedsGitOutputLimit(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := initTurnTestRepo(t)
+
+	// Commit a tracked binary asset and a tracked text file so subsequent edits produce tracked diffs.
+	binPath := filepath.Join(dir, "bundle.bin")
+	txtPath := filepath.Join(dir, "generated.txt")
+	if err := os.WriteFile(binPath, []byte{0x00, 0x01, 0x02, 0x03}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txtPath, []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := git(ctx, dir, "add", "bundle.bin", "generated.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := git(ctx, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add assets"); err != nil {
+		t.Fatal(err)
+	}
+	headRaw, err := git(ctx, dir, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	thread := domain.Thread{
+		Worktree:   dir,
+		Branch:     "main",
+		BaseCommit: strings.TrimSpace(string(headRaw)),
+	}
+
+	// 1. Overwrite tracked binary with 6.5 MiB incompressible random bytes so `git diff --binary`
+	// exceeds gitOutputLimit (6 MiB) and triggers SIGPIPE when boundedWriter closes stdout.
+	randBin := make([]byte, (6<<20)+(512<<10))
+	if _, err := rand.Read(randBin); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binPath, randBin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct git diff --binary must surface errGitOutputLimit (never raw "signal: broken pipe").
+	_, err = git(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", thread.BaseCommit, "--", ":(literal)bundle.bin")
+	if !errors.Is(err, errGitOutputLimit) {
+		t.Fatalf("expected errGitOutputLimit for oversized binary diff, got %v", err)
+	}
+
+	// Capture must fall back cleanly to non-binary diff without failing.
+	snap1, err := Capture(ctx, thread)
+	if err != nil {
+		t.Fatalf("Capture must fall back cleanly on oversized binary diff, got: %v", err)
+	}
+	if !strings.Contains(snap1.Patch, "bundle.bin") {
+		t.Fatalf("expected fallback patch to reference bundle.bin, got len=%d", len(snap1.Patch))
+	}
+
+	// 2. Also overwrite tracked text file with >6.5 MiB of text so even non-binary `git diff`
+	// exceeds gitOutputLimit, forcing fallback all the way to `git diff --stat`.
+	bigText := bytes.Repeat([]byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\n"), (6<<20)/64+16384)
+	if err := os.WriteFile(txtPath, bigText, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := Capture(ctx, thread)
+	if err != nil {
+		t.Fatalf("Capture must fall back cleanly to --stat on oversized text diff, got: %v", err)
+	}
+	if !strings.Contains(snap2.Patch, "generated.txt") || !strings.Contains(snap2.Patch, "bundle.bin") {
+		t.Fatalf("expected --stat fallback patch to list both changed files, got:\n%s", snap2.Patch)
+	}
+
+	// Verify SaveArtifact + LoadArtifact round-trip succeeds cleanly.
+	dataDir := t.TempDir()
+	art, err := SaveArtifact(dataDir, "run-big-diff", "snapshot", snap2)
+	if err != nil {
+		t.Fatalf("SaveArtifact failed: %v", err)
+	}
+	if _, err := LoadArtifact(dataDir, art); err != nil {
+		t.Fatalf("LoadArtifact failed: %v", err)
 	}
 }

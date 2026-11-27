@@ -240,7 +240,7 @@ func (a *ACPAdapter) ProbeWith(ctx context.Context, cfg domain.RuntimeConfig) ag
 		"stream":    {State: "supported"},
 		"reasoning": {State: "supported"},
 		"interrupt": {State: "supported", Reason: "Sends ACP session/cancel and waits for the turn to stop."},
-		"steer":     {State: "unsupported"},
+		"steer":     {State: "supported", Reason: "Injects mid-turn guidance via concurrent ACP session/prompt without cancelling the active turn."},
 		"queue":     {State: "host_managed"},
 	}
 	return info
@@ -327,7 +327,9 @@ func (a *ACPAdapter) executeAttempt(
 			if ctx.Err() != nil {
 				return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 			}
-			return agent.Result(domain.Failed, err.Error()), false
+			out := agent.Result(domain.Failed, err.Error())
+			out.Retryable = agent.IsTransientRetryableError(out.Detail)
+			return out, false
 		}
 		conn = c
 		if usePool {
@@ -361,6 +363,8 @@ func (a *ACPAdapter) executeAttempt(
 			var notFound sessionNotFoundError
 			if errors.As(err, &notFound) {
 				out.SessionNotFound = true
+			} else if agent.IsTransientRetryableError(out.Detail) {
+				out.Retryable = true
 			}
 			return out, false
 		}
@@ -368,13 +372,17 @@ func (a *ACPAdapter) executeAttempt(
 
 	t := newACPTurn(conn, spec, sink)
 	if err := t.configure(ctx, desiredACPConfig(spec.Thread, spec.Config)); err != nil {
-		if !conn.alive() && reused && allowReuse {
+		var catalogErr modelCatalogUnavailableError
+		isCatalogErr := errors.As(err, &catalogErr)
+		if (!conn.alive() || isCatalogErr) && reused && allowReuse {
 			return agent.Outcome{}, true
 		}
 		if ctx.Err() != nil {
 			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 		}
-		return agent.Result(domain.Failed, err.Error()), false
+		out := agent.Result(domain.Failed, err.Error())
+		out.Retryable = isCatalogErr || agent.IsTransientRetryableError(out.Detail)
+		return out, false
 	}
 	outcome, clean := t.run(ctx, controls)
 	if outcome.State == "" && reused && allowReuse && !t.sawUpdate {

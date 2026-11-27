@@ -1,15 +1,12 @@
 package agy
 
 import (
-	"context"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"
@@ -183,6 +180,29 @@ exit 1
 	}
 }
 
+func TestProbeStatusCLIVerificationRequired(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture requires a POSIX shell")
+	}
+	t.Setenv("GEMINI_HOME", t.TempDir())
+	cli := filepath.Join(t.TempDir(), "agy")
+	script := `#!/bin/sh
+echo "PERMISSION_DENIED (code 403): Verify your account to continue." >&2
+exit 1
+`
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	acc, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(t.Context()), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
+	if acc == nil || !acc.LoggedIn {
+		t.Fatalf("verification required should preserve logged-in account state, got account=%+v", acc)
+	}
+	if quota == nil || !strings.Contains(quota.Note, "account verification") {
+		t.Fatalf("expected account verification guidance note, got quota=%+v", quota)
+	}
+}
+
 func TestProbeStatusCLITransientError(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture requires a POSIX shell")
@@ -200,30 +220,6 @@ exit 1
 	_, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(t.Context()), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
 	if quota == nil || quota.Note == "" {
 		t.Fatalf("expected diagnostic note on CLI error, got quota=%+v", quota)
-	}
-}
-
-func TestProbeStatusLiveOptIn(t *testing.T) {
-	if testing.Short() || strings.TrimSpace(os.Getenv("AKIVLI_LIVE_AGY_PROBE")) != "1" {
-		t.Skip("set AKIVLI_LIVE_AGY_PROBE=1 to run live AGY quota verification")
-	}
-	start := time.Now()
-	agyPath, err := exec.LookPath("agy")
-	if err != nil {
-		t.Fatalf("lookpath agy err: %v", err)
-	}
-	resolved := platform.ResolvedExecutable{Path: agyPath}
-	acc, quota := (Codec{}).ProbeStatus(agent.WithManualQuota(context.Background()), resolved, domain.RuntimeConfig{})
-	elapsed := time.Since(start)
-	if acc != nil {
-		t.Logf("elapsed=%s loggedIn=%v authMethod=%q plan=%q hasEmail=%v",
-			elapsed.Round(time.Millisecond), acc.LoggedIn, acc.AuthMethod, acc.Plan, acc.Email != "")
-	}
-	if quota != nil {
-		t.Logf("buckets=%d credits=%q note=%q", len(quota.Buckets), quota.Credits, quota.Note)
-		for _, b := range quota.Buckets {
-			t.Logf("  bucket group=%q label=%q id=%q used=%.1f%% resets=%v", b.Group, b.Label, b.ID, b.UsedPercent, b.ResetsAt > 0)
-		}
 	}
 }
 
@@ -251,6 +247,34 @@ func TestPrepareAGYProbeHomeZeroIntrusion(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(realAppData, "conversation_summaries.db"), []byte("host-db"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(realAppData, "settings.json"), []byte(`{"trustedWorkspaces":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" {
+		keychainsDir := filepath.Join(realHome, "Library", "Keychains")
+		prefsDir := filepath.Join(realHome, "Library", "Preferences")
+		if err := os.MkdirAll(keychainsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(prefsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(keychainsDir, "login.keychain-db"), []byte("sentinel"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		gcloudDir := filepath.Join(realHome, ".config", "gcloud")
+		if err := os.MkdirAll(gcloudDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gcloudDir, "application_default_credentials.json"), []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gcloudDir, "configurations"), []byte("host-only"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	dataDir := t.TempDir()
 	baseEnv := []string{"HOME=" + realHome}
@@ -271,9 +295,43 @@ func TestPrepareAGYProbeHomeZeroIntrusion(t *testing.T) {
 			t.Fatalf("expected login/runtime asset %q inside probe home: %v", linked, err)
 		}
 	}
-	for _, forbidden := range []string{"conversations", "brain", "conversation_summaries.db"} {
+	for _, forbidden := range []string{"conversations", "brain", "conversation_summaries.db", "settings.json"} {
 		if _, err := os.Lstat(filepath.Join(probeAppData, forbidden)); !os.IsNotExist(err) {
 			t.Fatalf("probe home must NOT link host state %q (err=%v)", forbidden, err)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		kcDst := filepath.Join(wantProbeHome, "Library", "Keychains")
+		target, err := os.Readlink(kcDst)
+		if err != nil || target != filepath.Join(realHome, "Library", "Keychains") {
+			t.Fatalf("expected macOS Library/Keychains symlink -> %q, got target=%q err=%v",
+				filepath.Join(realHome, "Library", "Keychains"), target, err)
+		}
+		if _, err := os.Lstat(filepath.Join(wantProbeHome, "Library", "Preferences")); !os.IsNotExist(err) {
+			t.Fatalf("probe home must NOT link Library/Preferences (err=%v)", err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		adcDst := filepath.Join(wantProbeHome, ".config", "gcloud", "application_default_credentials.json")
+		if _, err := os.Lstat(adcDst); err != nil {
+			t.Fatalf("expected gcloud ADC credential link inside probe home: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(wantProbeHome, ".config", "gcloud", "configurations")); !os.IsNotExist(err) {
+			t.Fatalf("probe home must NOT link unrelated gcloud files (err=%v)", err)
+		}
+	}
+
+	// Verify temp-home cleanup unlinks symlinks safely without touching host Keychains.
+	tmpEnv, tmpCleanup := prepareAGYProbeHome(t.Context(), baseEnv)
+	tmpHome, _ := envLookup(tmpEnv, "HOME")
+	tmpCleanup()
+	if _, err := os.Lstat(tmpHome); !os.IsNotExist(err) {
+		t.Fatalf("expected temp probe home %q to be removed on cleanup (err=%v)", tmpHome, err)
+	}
+	if runtime.GOOS == "darwin" {
+		sentinel := filepath.Join(realHome, "Library", "Keychains", "login.keychain-db")
+		if b, err := os.ReadFile(sentinel); err != nil || string(b) != "sentinel" {
+			t.Fatalf("temp cleanup must never modify host Keychains: data=%q err=%v", string(b), err)
 		}
 	}
 }

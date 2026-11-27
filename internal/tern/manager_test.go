@@ -5,8 +5,10 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +24,13 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "tern-cfg")
 	sock := filepath.Join(tmp, "d.sock")
+	if runtime.GOOS == "darwin" && len(sock) >= 96 {
+		// macOS sockaddr_un.sun_path is limited to 104 bytes; use a short /tmp dir for the socket.
+		if shortDir, serr := os.MkdirTemp("/tmp", "vtern-*"); serr == nil {
+			sock = filepath.Join(shortDir, "d.sock")
+			t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+		}
+	}
 	m := NewManager(filepath.Join(tmp, "vortex-data"))
 	m.SetIsolatedEnv(cfgDir, sock)
 	t.Cleanup(func() {

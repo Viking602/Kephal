@@ -442,6 +442,14 @@ func (a *App) onTaskFinished(rt string, state domain.State) {
 	}
 }
 
+func (a *App) onTaskAuthFailure(rt string) {
+	if a.isStopping() || a.shouldSkipActiveQuotaSync(rt) {
+		return
+	}
+	qs := a.ensureQuotaSync()
+	qs.recordFailure(rt, false, qs.clock())
+}
+
 func (a *App) scheduleAutoQuotaSync(rt string, jitter time.Duration) {
 	qs := a.ensureQuotaSync()
 	ctx := a.lifecycleCtx()

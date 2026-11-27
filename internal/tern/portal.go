@@ -627,11 +627,23 @@ func (m *Manager) handleDAGLaunchNode(w http.ResponseWriter, r *http.Request) {
 	} else {
 		prompt = fmt.Sprintf("[DAG 节点: %s]\n沙盒隔离要求: %s\n执行指令:\n%s", title, strings.TrimSpace(req.Sandbox), bodyPrompt)
 	}
-	tab, err := m.SpawnAgentTab(r.Context(), SpawnParams{
+	spawnParams := SpawnParams{
 		Name:          fmt.Sprintf("DAG · %s", title),
 		AgentKind:     agentKind,
 		InitialPrompt: prompt,
-	})
+	}
+	m.mu.Lock()
+	hook := m.spawnHook
+	m.mu.Unlock()
+	var (
+		tab AgentTab
+		err error
+	)
+	if hook != nil {
+		tab, err = hook(r.Context(), spawnParams)
+	} else {
+		tab, err = m.SpawnAgentTab(r.Context(), spawnParams)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err != nil {
 		resp, _ := json.Marshal(map[string]any{"ok": false, "message": err.Error()})

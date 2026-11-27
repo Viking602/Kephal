@@ -223,6 +223,9 @@ func captureGitPatch(ctx context.Context, dir, baseCommit string, trackedPaths [
 			return "", err
 		}
 	}
+	if errors.Is(lastErr, errGitOutputLimit) {
+		return fmt.Sprintf("[diff omitted: output exceeded %d MiB snapshot limit across %d tracked files]", gitOutputLimit>>20, len(trackedPaths)), nil
+	}
 	return "", lastErr
 }
 
@@ -264,7 +267,7 @@ func SaveArtifact(dir, runID, kind string, value any) (domain.Artifact, error) {
 }
 
 func LoadArtifact(dir string, a domain.Artifact) ([]byte, error) {
-	if decoded, err := hex.DecodeString(a.Digest); err != nil || len(decoded) != 32 || a.Size > 12<<20 {
+	if decoded, err := hex.DecodeString(a.Digest); err != nil || len(decoded) != 32 || a.Size > 16<<20 {
 		return nil, fmt.Errorf("invalid artifact metadata or size")
 	}
 	path := filepath.Join(dir, "artifacts", a.Digest+".json")

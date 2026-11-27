@@ -166,7 +166,13 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 				s.atelierMainIsland(c, p, chrome, t, found, winH, subBottomProg, reduceMotion, resetPanels)
 			}
 
-			if wsDocked && wsProg >= 0.995 {
+			if wsOpen && s.wsExpanded && wsFound {
+				ui.Box(c.Key("atelier-ws-expanded-slot")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
+					s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-expanded", func() {
+						s.workspace(c, p, wsT)
+					})
+				})
+			} else if wsDocked && wsProg >= 0.995 {
 				usableW := max(wsStageW-atelierStageGapWidth, minConversationPaneWidth+minWorkspacePaneWidth)
 				minMainW := minConversationPaneWidth
 				maxMainW := max(minMainW, usableW-minWorkspacePaneWidth)
@@ -218,7 +224,7 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 
 			// Floating Workspace overlay sheet when the stage is too narrow to dock
 			// Conversation/CLI (>=620px) + Workspace (>=280px) side by side.
-			if !wsCanDock && wsProg > 0.005 && wsFound {
+			if !wsCanDock && !s.wsExpanded && wsProg > 0.005 && wsFound {
 				scrimCol := ui.RGBA(12, 16, 28, 0.16*wsProg)
 				if p.Dark {
 					scrimCol = ui.RGBA(0, 0, 0, 0.36*wsProg)

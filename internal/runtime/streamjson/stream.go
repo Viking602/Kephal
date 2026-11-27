@@ -282,6 +282,31 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 // mergeProfileArgs appends materialized isolation flags without duplicating
 // inline flags already set by a base codec (e.g. Claude's plan/title/reviewer
 // modes or AGY's --include-default-customizations=false).
+// normalizeStreamProfileArgs adapts ACP-style profile args for top-level stream-json CLI
+// invocations (e.g. top-level `agy` expects `--gemini_dir` and rejects ACP-only
+// `--gemini-dir` / `--include-default-customizations`).
+func normalizeStreamProfileArgs(command string, profileArgs []string) []string {
+	if !strings.EqualFold(strings.TrimSpace(command), "agy") || len(profileArgs) == 0 {
+		return profileArgs
+	}
+	out := make([]string, 0, len(profileArgs))
+	for _, a := range profileArgs {
+		if strings.HasPrefix(a, "--include-default-customizations") {
+			continue
+		}
+		if a == "--gemini-dir" {
+			out = append(out, "--gemini_dir")
+			continue
+		}
+		if strings.HasPrefix(a, "--gemini-dir=") {
+			out = append(out, "--gemini_dir="+strings.TrimPrefix(a, "--gemini-dir="))
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 func mergeProfileArgs(base, profileArgs []string) []string {
 	if len(profileArgs) == 0 {
 		return base
@@ -347,8 +372,10 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		return agent.Result(domain.Failed, err.Error())
 	}
 	applyProfile := spec.Profile != nil && (len(spec.Profile.ExtraArgs) > 0 || len(spec.Profile.Env) > 0)
+	var normProfileArgs []string
 	if applyProfile {
-		args = mergeProfileArgs(args, spec.Profile.ExtraArgs)
+		normProfileArgs = normalizeStreamProfileArgs(a.Command, spec.Profile.ExtraArgs)
+		args = mergeProfileArgs(args, normProfileArgs)
 	}
 	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
 	fullArgs = append(fullArgs, resolved.PrefixArgs...)
@@ -377,7 +404,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 			return agent.Result(domain.Failed, err.Error())
 		}
 		if applyProfile {
-			argsNoResume = mergeProfileArgs(argsNoResume, spec.Profile.ExtraArgs)
+			argsNoResume = mergeProfileArgs(argsNoResume, normProfileArgs)
 		}
 		launchSig = streamLaunchSig(resolved, spec.Thread.Worktree, argsNoResume, env)
 		if applyProfile && spec.Profile.Hash != "" {

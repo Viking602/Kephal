@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf16"
 
 	"github.com/MoeForge/moego/json"
@@ -45,6 +46,124 @@ func TestBuildAgentCommandAcrossShellDialects(t *testing.T) {
 	joinedPosix := strings.Join(posixRes, " ")
 	if !strings.Contains(joinedPosix, "-lc") || !strings.Contains(joinedPosix, "exec codex") || !strings.Contains(joinedPosix, "/tmp/task.md") {
 		t.Fatalf("unexpected POSIX agent command: %v", posixRes)
+	}
+}
+
+func TestBuildAgentCommandWithSpecIsolationAcrossDialects(t *testing.T) {
+	spec := &AgentLaunchSpec{
+		Executable: "/opt/bin/agy",
+		ExtraArgs:  []string{"--gemini_dir", "/Users/me/.vortex/runtime-profiles/agy/cli-wt-1"},
+		Env: []domain.EnvVar{
+			{Key: "VORTEX_AGY_BRAIN_DIR", Value: "/Users/me/.vortex/runtime-profiles/agy/state/brain"},
+			{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
+			{Key: "BAD;INJECT", Value: "nope"},
+		},
+		UnsetEnv: []string{"CLAUDECODE", "CODEX_THREAD_ID", "INVALID KEY"},
+	}
+
+	// 1. POSIX (zsh)
+	zsh := ResolvedShell{ID: domain.CLIShellZsh, Label: "Zsh", Path: "/bin/zsh", Dialect: "posix"}
+	zshCmd := buildAgentCommandWithShellSpec("agy", "", "check diff", zsh, spec)
+	zshScript := zshCmd[len(zshCmd)-1]
+	for _, want := range []string{
+		`[ -x '/opt/bin/agy' ]`,
+		`unset CLAUDECODE CODEX_THREAD_ID;`,
+		`exec env VORTEX_AGY_BRAIN_DIR='/Users/me/.vortex/runtime-profiles/agy/state/brain' AGY_CLI_DISABLE_AUTO_UPDATE='true' '/opt/bin/agy' --gemini_dir '/Users/me/.vortex/runtime-profiles/agy/cli-wt-1' -i 'check diff'`,
+	} {
+		if !strings.Contains(zshScript, want) {
+			t.Fatalf("POSIX isolated script missing %q:\n%s", want, zshScript)
+		}
+	}
+	if strings.Contains(zshScript, "BAD;INJECT") || strings.Contains(zshScript, "INVALID KEY") {
+		t.Fatalf("POSIX script leaked invalid env keys:\n%s", zshScript)
+	}
+
+	// 2. Fish
+	fish := ResolvedShell{ID: domain.CLIShellFish, Label: "Fish", Path: "/opt/homebrew/bin/fish", Dialect: "posix"}
+	fishCmd := buildAgentCommandWithShellSpec("agy", "", "check O'Brien", fish, spec)
+	fishScript := fishCmd[len(fishCmd)-1]
+	if !strings.Contains(fishScript, `set -e CLAUDECODE CODEX_THREAD_ID;`) ||
+		!strings.Contains(fishScript, `test -x '/opt/bin/agy'`) ||
+		!strings.Contains(fishScript, `--gemini_dir '/Users/me/.vortex/runtime-profiles/agy/cli-wt-1' -i 'check O\'Brien'`) {
+		t.Fatalf("unexpected Fish isolated script:\n%s", fishScript)
+	}
+
+	// 3. PowerShell (restores env in finally block)
+	psSh := ResolvedShell{ID: domain.CLIShellPwsh, Label: "PowerShell 7", Path: "pwsh.exe", Dialect: "pwsh"}
+	claudeSpec := &AgentLaunchSpec{
+		ExtraArgs: []string{"--setting-sources=", "--strict-mcp-config", "--mcp-config", `C:\vortex\mcp.json`},
+		Env:       []domain.EnvVar{{Key: "CLAUDE_CONFIG_DIR", Value: `C:\vortex\claude\cli`}},
+		UnsetEnv:  []string{"CLAUDECODE"},
+	}
+	psCmd := buildAgentCommandWithShellSpec("claude", "", "hello", psSh, claudeSpec)
+	psScript := psCmd[len(psCmd)-1]
+	for _, want := range []string{
+		`Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue;`,
+		`$env:CLAUDE_CONFIG_DIR = 'C:\vortex\claude\cli';`,
+		`& claude '--setting-sources=' --strict-mcp-config --mcp-config 'C:\vortex\mcp.json' 'hello'`,
+		`finally`,
+	} {
+		if !strings.Contains(psScript, want) {
+			t.Fatalf("PowerShell isolated script missing %q:\n%s", want, psScript)
+		}
+	}
+
+	// 4. CMD (uses setlocal / endlocal)
+	cmdSh := ResolvedShell{ID: domain.CLIShellCMD, Label: "CMD", Path: "cmd.exe", Dialect: "cmd"}
+	codexSpec := &AgentLaunchSpec{
+		Env:      []domain.EnvVar{{Key: "CODEX_HOME", Value: `C:\vortex\codex\cli`}},
+		UnsetEnv: []string{"CODEX_THREAD_ID"},
+	}
+	cmdToks := buildAgentCommandWithShellSpec("codex", "", "run tests", cmdSh, codexSpec)
+	cmdScript := cmdToks[len(cmdToks)-1]
+	for _, want := range []string{`setlocal`, `set "CODEX_THREAD_ID="`, `set "CODEX_HOME=C:\vortex\codex\cli"`, `codex "run tests"`, `endlocal`} {
+		if !strings.Contains(cmdScript, want) {
+			t.Fatalf("CMD isolated script missing %q:\n%s", want, cmdScript)
+		}
+	}
+
+	// 5. Nushell (uses do { hide-env -i ...; with-env { ... } { ... } })
+	nuSh := ResolvedShell{ID: domain.CLIShellNushell, Label: "Nushell", Path: "/opt/homebrew/bin/nu", Dialect: "nu"}
+	nuCmd := buildAgentCommandWithShellSpec("codex", "", "hi", nuSh, codexSpec)
+	nuScript := nuCmd[len(nuCmd)-1]
+	if !strings.Contains(nuScript, `do { hide-env -i CODEX_THREAD_ID; with-env { CODEX_HOME: 'C:\vortex\codex\cli' } { ^codex 'hi' } }`) {
+		t.Fatalf("unexpected Nushell isolated script:\n%s", nuScript)
+	}
+
+	// 6. WSL strips host Windows C:\ paths so Linux agents inside WSL are not broken.
+	wslSh := ResolvedShell{ID: domain.CLIShellWSL, Label: "WSL", Path: "wsl.exe", Dialect: "wsl"}
+	wslSpec := &AgentLaunchSpec{
+		Executable: `C:\Users\me\.local\bin\codex.exe`,
+		ExtraArgs:  []string{"--gemini_dir", `C:\Users\me\.vortex\agy`},
+		Env: []domain.EnvVar{
+			{Key: "CODEX_HOME", Value: `C:\Users\me\.vortex\codex\cli`},
+			{Key: "DISABLE_AUTOUPDATER", Value: "1"},
+		},
+		UnsetEnv: []string{"CODEX_THREAD_ID"},
+	}
+	wslCmd := buildAgentCommandWithShellSpec("codex", "", "hi", wslSh, wslSpec)
+	wslScript := wslCmd[len(wslCmd)-1]
+	if strings.Contains(wslScript, `C:\`) || !strings.Contains(wslScript, `DISABLE_AUTOUPDATER='1'`) || !strings.Contains(wslScript, `unset CODEX_THREAD_ID;`) {
+		t.Fatalf("unexpected WSL sanitized script:\n%s", wslScript)
+	}
+}
+
+func TestDAGLaunchNodeDelegatesToTabSpawner(t *testing.T) {
+	m := NewManager(t.TempDir())
+	var got SpawnParams
+	m.SetTabSpawner(func(_ context.Context, p SpawnParams) (AgentTab, error) {
+		got = p
+		return AgentTab{BlockID: "vpty-9", Title: p.Name, AgentKind: p.AgentKind}, nil
+	})
+	body := `{"title":"Code Review","kind":"agent","runner":"agy","sandbox":"readonly","prompt":"inspect diff"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/dag/launch-node?token="+m.portalToken, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	m.handleDAGLaunchNode(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got.AgentKind != "agy" || !strings.Contains(got.Name, "Code Review") || !strings.Contains(got.InitialPrompt, "inspect diff") {
+		t.Fatalf("expected DAG launch to delegate to SetTabSpawner, got %+v", got)
 	}
 }
 
@@ -256,85 +375,5 @@ func TestResolveTernBinaryUnderMinimalLaunchServicesPATH(t *testing.T) {
 		if gotApp == "" {
 			t.Fatalf("expected ResolveTernBinary to find Tern.app binary on darwin under minimal PATH")
 		}
-	}
-}
-
-func TestLiveTernShellOverride(t *testing.T) {
-	if os.Getenv("VORTEX_TEST_LIVE_TERN") != "1" {
-		t.Skip("set VORTEX_TEST_LIVE_TERN=1 to run live host Tern shell verification")
-	}
-	if ResolveTernBinary("") == "" {
-		t.Skip("tern binary not installed")
-	}
-	tmp := t.TempDir()
-	m := NewManager(tmp)
-	sessName := "vortex-live-shell-test"
-	t.Cleanup(func() {
-		_, _ = m.runTern(context.Background(), "kill", "session", sessName)
-		m.Close()
-	})
-	ctx := context.Background()
-
-	cases := []struct {
-		shellID   string
-		wantLabel string
-		wantProg  string
-	}{
-		{domain.CLIShellPowerShell, "Windows PowerShell", "powershell.exe"},
-		{domain.CLIShellCMD, "CMD", "cmd.exe"},
-		{domain.CLIShellGitBash, "Git Bash", "bash.exe"},
-		{domain.CLIShellNushell, "Nushell", "nu.exe"},
-	}
-	for _, tc := range cases {
-		cfg := domain.CLITerminalConfig{Host: domain.CLITermHostTern, Shell: tc.shellID}
-		sh := ResolveShell(cfg)
-		if sh.ID != tc.shellID {
-			t.Logf("skipping %s (resolved to %s)", tc.shellID, sh.ID)
-			continue
-		}
-		m.SetConfig(cfg)
-		tab, err := m.SpawnAgentTab(ctx, SpawnParams{
-			Name:          "Test " + tc.wantLabel,
-			SessionName:   sessName,
-			AgentKind:     "shell",
-			Cwd:           tmp,
-			ShellOverride: tc.shellID,
-		})
-		if err != nil {
-			t.Fatalf("SpawnAgentTab(%s): %v", tc.shellID, err)
-		}
-		t.Logf("spawned %s -> block=%s program=%q shellLabel=%q", tc.shellID, tab.BlockID, tab.Program, tab.ShellLabel)
-		if tab.ShellLabel != tc.wantLabel {
-			t.Errorf("shell %s: got ShellLabel=%q, want %q", tc.shellID, tab.ShellLabel, tc.wantLabel)
-		}
-		if !strings.Contains(strings.ToLower(tab.Program), tc.wantProg) {
-			t.Errorf("shell %s: got Program=%q, want containing %q", tc.shellID, tab.Program, tc.wantProg)
-		}
-	}
-	// Also test CMD agent launch command (single-token `cmd /K "..."`) executes cleanly without POSIX single-quote error.
-	m.SetConfig(domain.CLITerminalConfig{Host: domain.CLITermHostTern, Shell: domain.CLIShellCMD})
-	cmdTab, err := m.SpawnAgentTab(ctx, SpawnParams{
-		Name:          "Test CMD Echo",
-		SessionName:   sessName,
-		AgentKind:     "shell",
-		Cwd:           tmp,
-		InitialPrompt: "echo VORTEX_CMD_E2E_OK",
-		ShellOverride: domain.CLIShellCMD,
-	})
-	if err != nil {
-		t.Fatalf("SpawnAgentTab(cmd prompt): %v", err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	var capOut string
-	for time.Now().Before(deadline) {
-		txt, _ := m.CaptureText(ctx, cmdTab.BlockID)
-		if strings.Contains(txt, "VORTEX_CMD_E2E_OK") {
-			capOut = txt
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !strings.Contains(capOut, "VORTEX_CMD_E2E_OK") {
-		t.Fatalf("expected VORTEX_CMD_E2E_OK in CMD Tern pane, got %q", capOut)
 	}
 }

@@ -144,3 +144,101 @@ func TestAppQueueEditAndPromoteToSteer(t *testing.T) {
 		t.Fatal("timed out waiting for Codex runtime to receive promoted steer control")
 	}
 }
+
+func TestAppAGYQueuePromoteToSteerWithoutInterrupt(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	root := t.TempDir()
+	db, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	rt := steerCaptureRuntime{
+		started: make(chan string, 4),
+		steered: make(chan string, 4),
+		release: make(chan struct{}),
+	}
+	a, err := New(ctx, root, db, map[string]agent.Adapter{"agy": rt}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		close(rt.release)
+		cancel()
+		a.Wait()
+	}()
+
+	call := func(method, cmdID string, in, out any) {
+		t.Helper()
+		b, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.Handle(ctx, ipc.Request{Method: method, CommandID: cmdID, Params: b})
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if out != nil {
+			raw, err := json.Marshal(res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	repo := createGitProject(t, root, "agy-queue-demo")
+	var proj domain.Project
+	call("project.import", "imp-agy-q-001", ProjectParams{Path: repo}, &proj)
+	var thr domain.Thread
+	call("thread.create", "thr-agy-q-001", CreateParams{ProjectID: proj.ID, Runtime: "agy"}, &thr)
+
+	var first domain.Run
+	call("run.send", "send-agy-q-001", TextParams{ThreadID: thr.ID, Text: "initial agy turn"}, &first)
+	select {
+	case id := <-rt.started:
+		if id != first.ID {
+			t.Fatalf("unexpected started run %s", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial AGY run to start")
+	}
+
+	var queued domain.Run
+	call("run.send", "send-agy-q-002", TextParams{ThreadID: thr.ID, Text: "background disconnect fix"}, &queued)
+
+	var promo store.PromoteResult
+	call("run.promote", "prom-agy-q-002", RunParams{RunID: queued.ID}, &promo)
+	if promo.Mode != "steer" || promo.InterruptedRunID != "" || promo.Text != "background disconnect fix" {
+		t.Fatalf("expected AGY live steer promotion without interrupt, got %+v", promo)
+	}
+
+	select {
+	case got := <-rt.steered:
+		if got != "background disconnect fix" {
+			t.Fatalf("AGY runtime received wrong steer text: %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AGY runtime to receive promoted steer control")
+	}
+
+	// Direct run.steer must also work on AGY without interrupting the active turn.
+	var steered domain.Run
+	call("run.steer", "direct-agy-steer-001", SteerParams{RunID: first.ID, Text: "direct agy guidance"}, &steered)
+	select {
+	case got := <-rt.steered:
+		if got != "direct agy guidance" {
+			t.Fatalf("AGY runtime received wrong direct steer text: %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AGY runtime to receive direct steer control")
+	}
+}

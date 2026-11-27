@@ -1,13 +1,13 @@
 package ui
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -112,15 +112,6 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 		t.Fatal("expected sent user bubble to display frontend-design skill badge")
 	}
 
-	if dir := os.Getenv("AKIVLI_SLASH_PREVIEW_DIR"); dir != "" {
-		saveSnapshot(t, dir, "slash-menu-codex-light", tester)
-		s.prefs.Appearance = "dark"
-		settle()
-		saveSnapshot(t, dir, "slash-menu-codex-dark", tester)
-		s.prefs.Appearance = "light"
-		settle()
-	}
-
 	// 2. Switch active thread agent to Claude Code -> menu immediately loads ONLY Claude commands & skills,
 	//    and reconciles/removes Codex-only attached skill chips!
 	claudeRT := "claude"
@@ -137,10 +128,6 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	}
 	if tester.HasText("/fast") || tester.HasText("/grill-me") || tester.HasText("$frontend-design") {
 		t.Fatal("Claude slash menu leaked Codex/AGY commands")
-	}
-
-	if dir := os.Getenv("AKIVLI_SLASH_PREVIEW_DIR"); dir != "" {
-		saveSnapshot(t, dir, "slash-menu-claude-light", tester)
 	}
 
 	// 3. Switch active thread agent to AGY -> menu immediately loads ONLY AGY commands & skills!

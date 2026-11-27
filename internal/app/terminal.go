@@ -83,6 +83,10 @@ func (a *App) terminal(_ context.Context, req ipc.Request) (any, error) {
 		}
 		s.mirror, s.owner, s.last = mirror, p.Attachment, TerminalFrame{}
 		return true, nil
+	case "terminal.stop":
+		if s == nil {
+			return true, nil
+		}
 	}
 	if s == nil || p.Attachment == "" || s.owner != p.Attachment {
 		return nil, domain.ErrConflict

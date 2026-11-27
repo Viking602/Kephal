@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -166,9 +165,6 @@ func TestClientFontConfigurationSettingsAndLiveApply(t *testing.T) {
 		tt := ui.NewTester(d.view, 1360, 860)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
-			saveSnapshot(t, dir, "fonts-chat-"+appearance, tt)
-		}
 
 		// Open Settings -> General & Appearance and scroll down so the full Typography card (including live preview) is visible.
 		d.settings = true
@@ -191,9 +187,6 @@ func TestClientFontConfigurationSettingsAndLiveApply(t *testing.T) {
 		if !tt.HasText(bundledMonoFont) {
 			t.Fatalf("%s: expected %q option in code font picker popover", appearance, bundledMonoFont)
 		}
-		if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
-			saveSnapshot(t, dir, "fonts-picker-open-"+appearance, tt)
-		}
 
 		// Select bundled OpenSI Mono + 15px size, close popover, verify live preview + reset button.
 		d.prefs.CodeFont = bundledMonoFont
@@ -204,9 +197,6 @@ func TestClientFontConfigurationSettingsAndLiveApply(t *testing.T) {
 		tt.Frame()
 		if !tt.HasText("恢复系统默认") {
 			t.Fatalf("%s: expected Reset to system defaults button when custom font is active", appearance)
-		}
-		if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
-			saveSnapshot(t, dir, "fonts-settings-"+appearance, tt)
 		}
 
 		// Clicking reset restores system defaults cleanly.

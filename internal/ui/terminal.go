@@ -43,7 +43,7 @@ func (c *terminalConn) Read(b []byte) (int, error) {
 		p.After = c.after
 		var f app.TerminalFrame
 		if err := c.client.Call(c.ctx, "terminal.frame", "", p, &f); err != nil {
-			if c.ctx.Err() == nil {
+			if c.ctx.Err() == nil && !isIPCNotFound(err) && !isIPCConflict(err) {
 				c.report(err)
 			}
 			return 0, io.EOF
@@ -131,10 +131,13 @@ func (s *desktop) openTerminal(id string) {
 
 func (s *desktop) stopTerminal(id string, pv *panelView) {
 	attachment := pv.attachment
-	s.call("terminal.stop", app.TerminalParams{ThreadID: id, Attachment: attachment}, nil, func(err error) {
-		if err == nil && pv.attachment == attachment && pv.terminal != nil {
-			_ = pv.terminal.Close()
-			pv.terminal, pv.attachment, pv.terminalIssue, pv.terminalThemeKey, pv.terminalFontKey = nil, "", "", "", ""
+	if pv.terminal != nil {
+		_ = pv.terminal.Close()
+		pv.terminal, pv.attachment, pv.terminalIssue, pv.terminalThemeKey, pv.terminalFontKey = nil, "", "", "", ""
+	}
+	s.callQuiet("terminal.stop", app.TerminalParams{ThreadID: id, Attachment: attachment}, nil, func(err error) {
+		if err != nil && !isIPCNotFound(err) && !isIPCConflict(err) {
+			s.pushErrorToast(err.Error())
 		}
 	})
 }

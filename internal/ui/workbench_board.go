@@ -31,6 +31,7 @@ type workbenchUIState struct {
 	ternLoading      bool
 	ternLoaded       bool
 	ternFetchedAt    time.Time
+	ternStatusGen    uint64
 	composingCLI     bool   // true = 右侧主舞台显示「CLI Agent 对话启动台」（对标 GUI 新建会话页）
 	cliComposeGen    int    // bumped when intentionally entering CLI Launchpad
 	wsOverlayOpen    bool   // true when narrow floating Workspace sheet overlays the stage
@@ -48,6 +49,7 @@ type workbenchUIState struct {
 	ternWebView      *mygo.WebView
 	ternWebViewURL   string
 	cliPTYs          map[string]*cliPTYClientView
+	closingBlocks    map[string]struct{}
 
 	// CLI Mode & Workbench transitions (deterministic, strictly 0-FPS settling)
 	stageAnim       settingsRevealAnim

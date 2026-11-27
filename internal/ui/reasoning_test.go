@@ -1,11 +1,11 @@
 package ui
 
 import (
-	"os"
 	"testing"
 	"time"
 
 	"vortex/internal/domain"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -59,14 +59,6 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 	if !tt.HasText("检查 Codex reasoning summary 配置") || !tt.HasText("default_reasoning_summary") {
 		t.Fatalf("expected live reasoning body immediately visible by default, got texts=%v", tt.Texts())
 	}
-	if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
-		saveSnapshot(t, dir, "reasoning-live-light", tt)
-		s.prefs.Appearance = "dark"
-		tt.Frame()
-		saveSnapshot(t, dir, "reasoning-live-dark", tt)
-		s.prefs.Appearance = "light"
-		tt.Frame()
-	}
 
 	// 1b. Clicking the live thinking header lets the user optionally collapse it (showing first-line preview),
 	//     and clicking again restores the full live body (which leaves v.expanded["th-rs/reasoning"]=true).
@@ -109,9 +101,6 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("思考了 7 秒") || !tt.HasText("检查 Codex reasoning summary 配置") || tt.HasText("default_reasoning_summary") {
 		t.Fatalf("expected expanding settled work summary to show collapsed '思考了 7 秒' + preview while hiding body, got texts=%v", tt.Texts())
-	}
-	if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
-		saveSnapshot(t, dir, "reasoning-settled-expanded-light", tt)
 	}
 
 	// 3. Clicking the collapsed settled thought header expands its body on demand, and clicking again folds it back.

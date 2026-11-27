@@ -719,8 +719,6 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 			s.composer(c, p, t, state, view, scrolling)
 		})
 
-		s.sentMessageTrajectoryOverlay(c, p, view, conversation)
-
 		if t.TaskID == "" {
 			s.floatingPlanCapsule(c, p, t, view, activeRun, hasActive)
 		}

@@ -1,12 +1,12 @@
 package ui
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"vortex/internal/domain"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -141,11 +141,6 @@ func TestTurnChangesCardRenderAndInteractions(t *testing.T) {
 		t.Fatal("expected nested file 'chat.go' to be hidden while 'internal' is collapsed")
 	}
 
-	// Optional visual capture when AKIVLI_CAPTURE_DIR is set.
-	if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
-		saveSnapshot(t, dir, "turn-changes-collapsed-light", tester)
-	}
-
 	// Click "展开全部" to expand the entire folder tree.
 	clickButton("展开全部")
 	if !tester.HasText("chat.go") || !tester.HasText("handoff.go") {
@@ -153,14 +148,6 @@ func TestTurnChangesCardRenderAndInteractions(t *testing.T) {
 	}
 	if tester.FramePending() {
 		t.Fatal("expanded turn changes card did not settle to 0 FPS")
-	}
-	if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
-		saveSnapshot(t, dir, "turn-changes-expanded-light", tester)
-		s.prefs.Appearance = "dark"
-		tester.Frame()
-		saveSnapshot(t, dir, "turn-changes-expanded-dark", tester)
-		s.prefs.Appearance = "light"
-		tester.Frame()
 	}
 
 	// Click a specific visible file row -> opens right-side Workspace Changes diff for that file.

@@ -1048,3 +1048,147 @@ func TestMaterializeZeroIntrusionCreatesNothingInHostAgentDirsAndEphemeral(t *te
 		t.Fatalf("host ~/.claude was mutated: before=%v after=%v", beforeClaude, snapshotDir(realClaude))
 	}
 }
+
+func TestMaterializeInteractiveCLIZeroIntrusionAcrossRuntimes(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	work := filepath.Join(tmp, "work")
+	realAGY := filepath.Join(home, ".gemini", "antigravity-cli")
+	realCodex := filepath.Join(home, ".codex")
+	realClaude := filepath.Join(home, ".claude")
+	for _, d := range []string{work, realAGY, realCodex, realClaude} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(realCodex, "auth.json"), []byte(`{"token":"cx"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(realAGY, "antigravity-oauth-token"), []byte("agy-tok"), 0o600)
+	_ = os.WriteFile(filepath.Join(realClaude, ".credentials.json"), []byte(`{"token":"cc"}`), 0o600)
+
+	snapshotDir := func(dir string) string {
+		entries, _ := os.ReadDir(dir)
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return strings.Join(names, ",")
+	}
+	beforeAGY := snapshotDir(realAGY)
+	beforeCodex := snapshotDir(realCodex)
+	beforeClaude := snapshotDir(realClaude)
+
+	// 1. CleanStartup=true (default)
+	cxProf, _, err := Materialize(MaterializeOptions{
+		DataDir:        dataDir,
+		HomeDir:        home,
+		Worktree:       work,
+		ProjectPath:    work,
+		Runtime:        "codex",
+		Settings:       domain.DefaultExtensionSettings(),
+		InteractiveCLI: true,
+		SkipTrustRPC:   true,
+	})
+	if err != nil {
+		t.Fatalf("Materialize codex CLI: %v", err)
+	}
+	wantCodexCLI := filepath.Join(dataDir, "runtime-profiles", "codex", "cli")
+	if cxProf.WorkDir != wantCodexCLI || len(cxProf.Env) == 0 || cxProf.Env[0].Key != "CODEX_HOME" || cxProf.Env[0].Value != wantCodexCLI {
+		t.Fatalf("expected CODEX_HOME=%q for CLI mode, got prof=%+v", wantCodexCLI, cxProf)
+	}
+	if _, err := os.Lstat(filepath.Join(wantCodexCLI, "auth.json")); err != nil {
+		t.Fatalf("expected Codex CLI profile to link auth.json: %v", err)
+	}
+	if cfgBytes, err := os.ReadFile(filepath.Join(wantCodexCLI, "config.toml")); err != nil || strings.Contains(string(cfgBytes), "[mcp_servers.vortex]") {
+		t.Fatalf("expected Codex CLI config.toml without GUI-only vortex MCP, err=%v body=%s", err, string(cfgBytes))
+	}
+
+	agyProf, _, err := Materialize(MaterializeOptions{
+		DataDir:        dataDir,
+		HomeDir:        home,
+		Worktree:       work,
+		ProjectPath:    work,
+		Runtime:        "agy",
+		Settings:       domain.DefaultExtensionSettings(),
+		InteractiveCLI: true,
+		SkipTrustRPC:   true,
+	})
+	if err != nil {
+		t.Fatalf("Materialize agy CLI: %v", err)
+	}
+	if len(agyProf.ExtraArgs) != 2 || agyProf.ExtraArgs[0] != "--gemini_dir" || !strings.HasPrefix(agyProf.ExtraArgs[1], filepath.Join(dataDir, "runtime-profiles", "agy", "cli-")) {
+		t.Fatalf("expected AGY CLI profile to pass --gemini_dir <dataDir>/runtime-profiles/agy/cli-*, got %v", agyProf.ExtraArgs)
+	}
+	for _, a := range agyProf.ExtraArgs {
+		if a == "--gemini-dir" || strings.HasPrefix(a, "--include-default-customizations") {
+			t.Fatalf("AGY interactive CLI must NOT receive ACP-only flag %q: %v", a, agyProf.ExtraArgs)
+		}
+	}
+
+	ccProf, _, err := Materialize(MaterializeOptions{
+		DataDir:        dataDir,
+		HomeDir:        home,
+		Worktree:       work,
+		ProjectPath:    work,
+		Runtime:        "claude",
+		Settings:       domain.DefaultExtensionSettings(),
+		InteractiveCLI: true,
+		SkipTrustRPC:   true,
+	})
+	if err != nil {
+		t.Fatalf("Materialize claude CLI: %v", err)
+	}
+	wantClaudeCLI := filepath.Join(dataDir, "runtime-profiles", "claude", "cli")
+	if len(ccProf.Env) == 0 || ccProf.Env[0].Key != "CLAUDE_CONFIG_DIR" || ccProf.Env[0].Value != wantClaudeCLI {
+		t.Fatalf("expected CLAUDE_CONFIG_DIR=%q for CLI mode with .credentials.json, got env=%+v", wantClaudeCLI, ccProf.Env)
+	}
+	joinedCC := strings.Join(ccProf.ExtraArgs, " ")
+	for _, want := range []string{"--setting-sources=", "--strict-mcp-config", "--mcp-config", "--settings"} {
+		if !strings.Contains(joinedCC, want) {
+			t.Fatalf("expected Claude CLI ExtraArgs to include %q, got %v", want, ccProf.ExtraArgs)
+		}
+	}
+
+	// 2. CleanStartup=false (unmanaged) still isolates CLI mode strictly inside dataDir
+	off := false
+	unmanaged := domain.DefaultExtensionSettings()
+	unmanaged.CleanStartup = &off
+	agyUnm, _, err := Materialize(MaterializeOptions{
+		DataDir:        dataDir,
+		HomeDir:        home,
+		Worktree:       work,
+		Runtime:        "agy",
+		Settings:       unmanaged,
+		InteractiveCLI: true,
+		SkipTrustRPC:   true,
+	})
+	if err != nil {
+		t.Fatalf("Materialize agy CLI unmanaged: %v", err)
+	}
+	if len(agyUnm.ExtraArgs) != 2 || agyUnm.ExtraArgs[0] != "--gemini_dir" || agyUnm.ExtraArgs[1] != filepath.Join(dataDir, "runtime-profiles", "agy", "cli-unmanaged") {
+		t.Fatalf("expected unmanaged AGY CLI to pass --gemini_dir cli-unmanaged, got %v", agyUnm.ExtraArgs)
+	}
+	cxUnm, _, err := Materialize(MaterializeOptions{
+		DataDir:        dataDir,
+		HomeDir:        home,
+		Worktree:       work,
+		Runtime:        "codex",
+		Settings:       unmanaged,
+		InteractiveCLI: true,
+		SkipTrustRPC:   true,
+	})
+	if err != nil || len(cxUnm.Env) == 0 || cxUnm.Env[0].Value != filepath.Join(dataDir, "runtime-profiles", "codex", "cli-unmanaged") {
+		t.Fatalf("expected unmanaged Codex CLI to isolate CODEX_HOME under cli-unmanaged, got prof=%+v err=%v", cxUnm, err)
+	}
+
+	// Verify host directories remain 100% untouched
+	if snapshotDir(realAGY) != beforeAGY {
+		t.Fatalf("host ~/.gemini/antigravity-cli was mutated: before=%s after=%s", beforeAGY, snapshotDir(realAGY))
+	}
+	if snapshotDir(realCodex) != beforeCodex {
+		t.Fatalf("host ~/.codex was mutated: before=%s after=%s", beforeCodex, snapshotDir(realCodex))
+	}
+	if snapshotDir(realClaude) != beforeClaude {
+		t.Fatalf("host ~/.claude was mutated: before=%s after=%s", beforeClaude, snapshotDir(realClaude))
+	}
+}

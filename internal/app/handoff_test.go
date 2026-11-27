@@ -522,7 +522,9 @@ func TestMissingProviderSessionRecoversWithTimelineHandoff(t *testing.T) {
 		t.Fatalf("expected Turn 3 native resume without handoff wrapper, got %+v", t3)
 	}
 
-	// Turn 4 transient failure (SessionNotFound=false) must NOT clear agy-sess-fresh.
+	// Turn 4 transient failure (SessionNotFound=false) must NOT clear agy-sess-fresh,
+	// even after automatic retries exhaust.
+	a.retryBackoffs = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
 	var r4 domain.Run
 	call("run.send", "send-rec-4", TextParams{ThreadID: thr.ID, Text: "ping"}, &r4)
 	waitRun(r4.ID, domain.Failed)

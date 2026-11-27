@@ -1,0 +1,301 @@
+package app
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+
+	"vortex/internal/domain"
+	"vortex/internal/ipc"
+	agent "vortex/internal/runtime"
+	"vortex/internal/store"
+)
+
+type scriptedRetryCall struct {
+	ProviderID string
+	Input      string
+}
+
+type scriptedRetryRuntime struct {
+	mu      sync.Mutex
+	calls   []scriptedRetryCall
+	handler func(attempt int, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control) agent.Outcome
+}
+
+func (*scriptedRetryRuntime) Probe(context.Context) agent.Info { return agent.Info{Available: true} }
+
+func (r *scriptedRetryRuntime) Execute(_ context.Context, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control) agent.Outcome {
+	r.mu.Lock()
+	idx := len(r.calls)
+	r.calls = append(r.calls, scriptedRetryCall{
+		ProviderID: spec.Thread.ProviderID,
+		Input:      spec.Run.Input,
+	})
+	h := r.handler
+	r.mu.Unlock()
+	return h(idx, spec, sink, controls)
+}
+
+func setupRetryTestApp(t *testing.T, rt *scriptedRetryRuntime, backoffs []time.Duration) (*App, *store.Store, domain.Thread, func(string, string, any, any), func(string, domain.State) domain.Run) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+
+	root := t.TempDir()
+	db, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	a, err := New(ctx, root, db, map[string]agent.Adapter{"agy": rt}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.retryBackoffs = backoffs
+	t.Cleanup(func() {
+		cancel()
+		a.Wait()
+	})
+
+	call := func(method, cmdID string, in, out any) {
+		t.Helper()
+		b, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.Handle(ctx, ipc.Request{Method: method, CommandID: cmdID, Params: b})
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if out != nil {
+			raw, err := json.Marshal(res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	waitRun := func(runID string, want domain.State) domain.Run {
+		t.Helper()
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			r, err := db.Run(runID)
+			if err == nil && r.State == want {
+				return r
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		r, _ := db.Run(runID)
+		t.Fatalf("run %s did not reach %s (got %s: %q)", runID, want, r.State, r.Detail)
+		return domain.Run{}
+	}
+
+	repo := createGitProject(t, root, "retry-repo")
+	var proj domain.Project
+	call("project.import", "imp-retry", ProjectParams{Path: repo}, &proj)
+	var thr domain.Thread
+	call("thread.create", "thr-retry", CreateParams{
+		ProjectID: proj.ID,
+		Title:     "Retry Test",
+		Runtime:   "agy",
+		Model:     "gemini-4-neon",
+	}, &thr)
+	return a, db, thr, call, waitRun
+}
+
+func TestAutoRetryContinuesMidTurnProgressWithoutRepeatingWork(t *testing.T) {
+	rt := &scriptedRetryRuntime{
+		handler: func(attempt int, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+			if err := sink.Bound("agy-sess-1", spec.Thread.Model); err != nil {
+				return agent.Result(domain.Failed, err.Error())
+			}
+			if err := sink.Started("turn-" + spec.Run.ID); err != nil {
+				return agent.Result(domain.Failed, err.Error())
+			}
+			if attempt == 0 {
+				_ = sink.Update(agent.Update{ID: "think-1", Kind: "reasoning", Title: "Thinking", Text: "First step reasoning", Status: "completed"})
+				_ = sink.Update(agent.Update{ID: "call-1", Kind: "tool", Title: "edit_file", Text: "edited app.go", Status: "completed"})
+				out := agent.Result(domain.Failed, "There was a network issue connecting to the server, please try again.")
+				out.Retryable = true
+				return out
+			}
+			// Reuse colliding ID "think-1" to verify streamSink prefixes retry attempt IDs.
+			_ = sink.Update(agent.Update{ID: "think-1", Kind: "reasoning", Title: "Thinking", Text: "Resumed reasoning", Status: "completed"})
+			_ = sink.Update(agent.Update{ID: "msg-1", Kind: "assistant", Title: "AGY", Text: "All done after retry.", Status: "completed"})
+			return agent.Result(domain.Completed, "")
+		},
+	}
+
+	_, db, thr, call, waitRun := setupRetryTestApp(t, rt, []time.Duration{15 * time.Millisecond, 15 * time.Millisecond})
+
+	var r1 domain.Run
+	call("run.send", "send-retry-1", TextParams{ThreadID: thr.ID, Text: "refactor CLI isolation"}, &r1)
+	waitRun(r1.ID, domain.Completed)
+
+	rt.mu.Lock()
+	calls := append([]scriptedRetryCall(nil), rt.calls...)
+	rt.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 attempts (initial + 1 auto-retry), got %d: %+v", len(calls), calls)
+	}
+	if calls[1].ProviderID != "agy-sess-1" {
+		t.Fatalf("expected retry attempt to resume bound session agy-sess-1, got %q", calls[1].ProviderID)
+	}
+	if calls[1].Input != autoRetryContinuePrompt {
+		t.Fatalf("expected mid-turn retry to send continuation prompt, got %q", calls[1].Input)
+	}
+
+	snap, err := db.Snapshot(context.Background(), thr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawFirstThink, sawResumedThink, sawRetryRecovered, sawReply bool
+	for _, e := range snap.Timeline {
+		if e.RunID != r1.ID {
+			continue
+		}
+		if e.Kind == "reasoning" && strings.Contains(e.Text, "First step reasoning") {
+			sawFirstThink = true
+		}
+		if e.Kind == "reasoning" && strings.Contains(e.Text, "Resumed reasoning") {
+			sawResumedThink = true
+		}
+		if e.Kind == "diagnostic" && e.Title == "retry" && e.Status == "completed" {
+			sawRetryRecovered = true
+		}
+		if e.Kind == "assistant" && strings.Contains(e.Text, "All done after retry.") {
+			sawReply = true
+		}
+	}
+	if !sawFirstThink || !sawResumedThink || !sawRetryRecovered || !sawReply {
+		t.Fatalf("missing expected timeline records after retry recovery: firstThink=%v resumedThink=%v retryRecovered=%v reply=%v",
+			sawFirstThink, sawResumedThink, sawRetryRecovered, sawReply)
+	}
+}
+
+func TestAutoRetryResendsOriginalPromptWhenFailedBeforeProgress(t *testing.T) {
+	rt := &scriptedRetryRuntime{
+		handler: func(attempt int, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+			if attempt == 0 {
+				return agent.Result(domain.Failed, `Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF`)
+			}
+			_ = sink.Bound("agy-sess-2", spec.Thread.Model)
+			_ = sink.Started("turn-" + spec.Run.ID)
+			_ = sink.Update(agent.Update{ID: "msg-1", Kind: "assistant", Title: "AGY", Text: "Recovered on fresh attempt.", Status: "completed"})
+			return agent.Result(domain.Completed, "")
+		},
+	}
+
+	_, _, thr, call, waitRun := setupRetryTestApp(t, rt, []time.Duration{15 * time.Millisecond})
+
+	var r1 domain.Run
+	call("run.send", "send-retry-2", TextParams{ThreadID: thr.ID, Text: "build release notes"}, &r1)
+	waitRun(r1.ID, domain.Completed)
+
+	rt.mu.Lock()
+	calls := append([]scriptedRetryCall(nil), rt.calls...)
+	rt.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 attempts, got %d", len(calls))
+	}
+	if !strings.Contains(calls[1].Input, "build release notes") {
+		t.Fatalf("expected pre-progress retry to resend original prompt, got %q", calls[1].Input)
+	}
+}
+
+func TestAutoRetryStopsImmediatelyOnCancelAndSkipsPermanentErrors(t *testing.T) {
+	// 1. User cancel interrupts retry countdown immediately without waiting full backoff.
+	entered := make(chan struct{}, 1)
+	rtCancel := &scriptedRetryRuntime{
+		handler: func(attempt int, _ agent.Spec, _ agent.Sink, _ <-chan agent.Control) agent.Outcome {
+			if attempt == 0 {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+			}
+			out := agent.Result(domain.Failed, "There was a network issue connecting to the server, please try again.")
+			out.Retryable = true
+			return out
+		},
+	}
+	_, _, thr, call, waitRun := setupRetryTestApp(t, rtCancel, []time.Duration{5 * time.Second})
+
+	start := time.Now()
+	var r1 domain.Run
+	call("run.send", "send-cancel-1", TextParams{ThreadID: thr.ID, Text: "long task"}, &r1)
+	<-entered
+	time.Sleep(40 * time.Millisecond)
+	call("run.cancel", "cancel-retry-1", RunParams{RunID: r1.ID}, nil)
+	got := waitRun(r1.ID, domain.Interrupted)
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("cancel during retry backoff took too long: %s", time.Since(start))
+	}
+	if !strings.Contains(got.Detail, "automatic retry") {
+		t.Fatalf("expected cancel-during-retry detail, got %q", got.Detail)
+	}
+
+	// 2. Permanent auth / verification errors must NEVER auto-retry.
+	for _, permErr := range []string{
+		"Authentication required: not signed in",
+		"Verification Required",
+		"Verify your account to continue. Please try again.",
+	} {
+		rtPerm := &scriptedRetryRuntime{
+			handler: func(_ int, _ agent.Spec, _ agent.Sink, _ <-chan agent.Control) agent.Outcome {
+				return agent.Result(domain.Failed, permErr)
+			},
+		}
+		_, _, thr2, call2, waitRun2 := setupRetryTestApp(t, rtPerm, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond})
+		var r2 domain.Run
+		call2("run.send", "send-perm-"+domain.ID()[:6], TextParams{ThreadID: thr2.ID, Text: "hello"}, &r2)
+		waitRun2(r2.ID, domain.Failed)
+		rtPerm.mu.Lock()
+		nCalls := len(rtPerm.calls)
+		rtPerm.mu.Unlock()
+		if nCalls != 1 {
+			t.Fatalf("permanent auth/verification failure %q must not auto-retry, got %d attempts", permErr, nCalls)
+		}
+	}
+}
+
+func TestAutoRetryRecoversFromAGYExecutorModelNotFoundError(t *testing.T) {
+	rt := &scriptedRetryRuntime{
+		handler: func(attempt int, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+			if attempt == 0 {
+				return agent.Result(domain.Failed, "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found")
+			}
+			_ = sink.Bound("agy-sess-3", spec.Thread.Model)
+			_ = sink.Started("turn-" + spec.Run.ID)
+			_ = sink.Update(agent.Update{ID: "msg-1", Kind: "assistant", Title: "AGY", Text: "Recovered after model catalog reload.", Status: "completed"})
+			return agent.Result(domain.Completed, "")
+		},
+	}
+
+	_, _, thr, call, waitRun := setupRetryTestApp(t, rt, []time.Duration{15 * time.Millisecond})
+
+	var r1 domain.Run
+	call("run.send", "send-retry-exec", TextParams{ThreadID: thr.ID, Text: "fix issue"}, &r1)
+	waitRun(r1.ID, domain.Completed)
+
+	rt.mu.Lock()
+	calls := append([]scriptedRetryCall(nil), rt.calls...)
+	rt.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 attempts for AGY executor model error, got %d", len(calls))
+	}
+	if !strings.Contains(calls[1].Input, "fix issue") {
+		t.Fatalf("expected retry to resend original prompt, got %q", calls[1].Input)
+	}
+}

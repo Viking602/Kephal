@@ -51,6 +51,7 @@ type App struct {
 	probeInFlight map[string]*probeCall
 	quotaInFlight map[string]*probeCall
 	quotaSync     *quotaSyncState
+	retryBackoffs []time.Duration // optional override for tests; nil uses defaultAutoRetryBackoffs
 }
 
 type cachedProbe struct {
@@ -99,6 +100,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		quotaInFlight: make(map[string]*probeCall),
 		quotaSync:     newQuotaSyncState()}
 	a.tern.SetConfig(settings.CLITerminal)
+	a.tern.SetTabSpawner(a.spawnCLITab)
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
 	a.relay.MaybeAutoStart(ctx)
 	go a.schedule(ctx)

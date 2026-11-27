@@ -3,6 +3,7 @@ package tern
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -66,6 +67,13 @@ func HostDisplayLabel(hostID string, zh bool) string {
 // terminal emulator selected by cfg.Host (wt, wezterm, alacritty, kitty, ghostty,
 // iterm2, terminal, powershell, or custom).
 func LaunchExternalTerminal(cfg domain.CLITerminalConfig, title, cwd string, agentCmd []string) (ExternalLaunchResult, error) {
+	return LaunchExternalTerminalWithEnv(cfg, title, cwd, agentCmd, nil)
+}
+
+// LaunchExternalTerminalWithEnv opens a managed Agent CLI or Shell session inside an
+// external terminal emulator, appending optional process-level environment overrides
+// (without exposing secret values in command arguments).
+func LaunchExternalTerminalWithEnv(cfg domain.CLITerminalConfig, title, cwd string, agentCmd, extraEnv []string) (ExternalLaunchResult, error) {
 	cfg = domain.NormalizeCLITerminalConfig(cfg)
 	sh := ResolveShell(cfg)
 	if len(agentCmd) == 0 {
@@ -83,6 +91,9 @@ func LaunchExternalTerminal(cfg domain.CLITerminalConfig, title, cwd string, age
 	cmd := exec.Command(exe, args...)
 	if strings.TrimSpace(cwd) != "" {
 		cmd.Dir = cwd
+	}
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
 	}
 	if err := cmd.Start(); err != nil {
 		return ExternalLaunchResult{}, fmt.Errorf("launch %s: %w", HostDisplayLabel(cfg.Host, false), err)

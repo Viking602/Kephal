@@ -83,15 +83,16 @@ type Status struct {
 
 // SpawnParams configures a new persistent agent tab inside CLI Mode.
 type SpawnParams struct {
-	Name          string   `json:"name"`
-	AgentKind     string   `json:"agent_kind"`
-	Cwd           string   `json:"cwd"`
-	InitialPrompt string   `json:"initial_prompt,omitempty"`
-	TaskFile      string   `json:"task_file,omitempty"`
-	SessionName   string   `json:"session_name,omitempty"`
-	Command       []string `json:"command,omitempty"`
-	HostOverride  string   `json:"host_override,omitempty"`
-	ShellOverride string   `json:"shell_override,omitempty"`
+	Name          string           `json:"name"`
+	AgentKind     string           `json:"agent_kind"`
+	Cwd           string           `json:"cwd"`
+	InitialPrompt string           `json:"initial_prompt,omitempty"`
+	TaskFile      string           `json:"task_file,omitempty"`
+	SessionName   string           `json:"session_name,omitempty"`
+	Command       []string         `json:"command,omitempty"`
+	HostOverride  string           `json:"host_override,omitempty"`
+	ShellOverride string           `json:"shell_override,omitempty"`
+	Launch        *AgentLaunchSpec `json:"-"` // internal isolation/runtime overrides
 }
 
 // SendParams delivers keyboard text, key chords, or bracketed paste to a Tern block.
@@ -121,6 +122,7 @@ type Manager struct {
 	lastSpawnedBlock string
 	defaultCwd       string
 	cliConfig        domain.CLITerminalConfig
+	spawnHook        func(context.Context, SpawnParams) (AgentTab, error)
 	closed           bool
 
 	dagMu    sync.RWMutex
@@ -152,6 +154,15 @@ func (m *Manager) Config() domain.CLITerminalConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return domain.NormalizeCLITerminalConfig(m.cliConfig)
+}
+
+// SetTabSpawner registers a host-level spawner (e.g. App.spawnCLITab) used when
+// portal/DAG endpoints launch an agent tab, ensuring configured terminal hosts and
+// zero-intrusive Agent CLI isolation apply uniformly.
+func (m *Manager) SetTabSpawner(fn func(context.Context, SpawnParams) (AgentTab, error)) {
+	m.mu.Lock()
+	m.spawnHook = fn
+	m.mu.Unlock()
 }
 
 func (m *Manager) isManagedSession(name string) bool {
@@ -827,11 +838,11 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 		if !hasIsolatedCfg && resolvedSh.Path != "" {
 			if dir, cerr := m.prepareTernShellConfigDir(resolvedSh); cerr == nil && dir != "" {
 				shellCfgDir = dir
-				launchCmd = BuildTernLaunchCommand(kind, p.TaskFile, p.InitialPrompt, resolvedSh)
+				launchCmd = BuildTernLaunchCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, resolvedSh, p.Launch)
 			}
 		}
 		if shellCfgDir == "" {
-			launchCmd = BuildAgentCommand(kind, p.TaskFile, p.InitialPrompt, effCfg)
+			launchCmd = BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, p.Launch)
 		}
 	}
 
@@ -876,7 +887,7 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 	out, err := m.runTernWithConfigDir(ctx, shellCfgDir, buildNewArgs(launchCmd)...)
 	if err != nil && shellCfgDir != "" && strings.Contains(strings.ToLower(err.Error()), "no tern is running") {
 		// Safety fallback if a platform's Tern daemon socket resolution depends on default TERN_CONFIG_DIR.
-		fallbackCmd := BuildAgentCommand(kind, p.TaskFile, p.InitialPrompt, effCfg)
+		fallbackCmd := BuildAgentCommandWithSpec(kind, p.TaskFile, p.InitialPrompt, effCfg, p.Launch)
 		out, err = m.runTern(ctx, buildNewArgs(fallbackCmd)...)
 	}
 	if err != nil {

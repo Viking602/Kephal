@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"vortex/internal/workspace"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -16,11 +17,11 @@ func TestParseDirQuery(t *testing.T) {
 	home := "C:/Users/dev"
 
 	cases := []struct {
-		raw        string
-		isRoot     bool
-		parentSl   string
-		prefix     string
-		exactPath  string
+		raw       string
+		isRoot    bool
+		parentSl  string
+		prefix    string
+		exactPath string
 	}{
 		{"", true, "", "", ""},
 		{"D:/code", false, "D:/", "code", "D:/code"},
@@ -254,9 +255,6 @@ func TestProjectPickerEnterNavigatesDirectories(t *testing.T) {
 	}
 
 	// Save visual snapshot if requested
-	if dir := os.Getenv("AKIVLI_UI_SNAPSHOTS"); dir != "" {
-		saveSnapshot(t, dir, "25-project-picker-highlighted-enter", tt)
-	}
 
 	// ArrowDown highlights "Akivili" (row 1); pressing Enter ENTERS the folder instead of submitting!
 	tt.Key(0, ui.KeyDown)
@@ -336,8 +334,5 @@ func TestProjectPickerCreateViewLayout(t *testing.T) {
 	}
 	if nameIn.Placeholder != "输入新项目名称（如 my-app）" {
 		t.Fatalf("expected clean placeholder without misleading ellipsis, got %q", nameIn.Placeholder)
-	}
-	if dir := os.Getenv("AKIVLI_PICKER_SNAPSHOT"); dir != "" {
-		saveSnapshot(t, dir, "picker-create-clean", tt)
 	}
 }
