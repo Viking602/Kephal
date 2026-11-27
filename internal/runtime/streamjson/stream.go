@@ -279,30 +279,58 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	return info
 }
 
-// mergeProfileArgs appends materialized clean-startup flags without duplicating
-// inline --strict-mcp-config / --mcp-config flags already set by a base codec
-// (e.g. Claude's approval-required plan mode).
+// mergeProfileArgs appends materialized isolation flags without duplicating
+// inline flags already set by a base codec (e.g. Claude's plan/title/reviewer
+// modes or AGY's --include-default-customizations=false).
 func mergeProfileArgs(base, profileArgs []string) []string {
 	if len(profileArgs) == 0 {
 		return base
 	}
 	hasStrict := false
 	hasMCP := false
+	hasSettingSources := false
+	hasSettings := false
+	hasNoPersist := false
 	for _, a := range profileArgs {
-		if a == "--strict-mcp-config" {
+		switch a {
+		case "--strict-mcp-config":
 			hasStrict = true
-		} else if a == "--mcp-config" {
+		case "--mcp-config":
 			hasMCP = true
+		case "--setting-sources":
+			hasSettingSources = true
+		case "--settings":
+			hasSettings = true
+		case "--no-session-persistence":
+			hasNoPersist = true
 		}
 	}
 	out := make([]string, 0, len(base)+len(profileArgs))
 	for i := 0; i < len(base); i++ {
-		if hasStrict && base[i] == "--strict-mcp-config" {
-			continue
-		}
-		if hasMCP && base[i] == "--mcp-config" {
-			i++ // skip value too
-			continue
+		switch base[i] {
+		case "--strict-mcp-config":
+			if hasStrict {
+				continue
+			}
+		case "--mcp-config":
+			if hasMCP {
+				i++
+				continue
+			}
+		case "--setting-sources":
+			if hasSettingSources {
+				i++
+				continue
+			}
+		case "--settings":
+			if hasSettings {
+				i++
+				continue
+			}
+		case "--no-session-persistence":
+			if hasNoPersist {
+				continue
+			}
 		}
 		out = append(out, base[i])
 	}
@@ -318,7 +346,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
 	}
-	applyProfile := spec.Profile != nil && spec.Profile.CleanStartup && spec.Thread.Role != "title" && spec.Thread.Role != "reviewer"
+	applyProfile := spec.Profile != nil && (len(spec.Profile.ExtraArgs) > 0 || len(spec.Profile.Env) > 0)
 	if applyProfile {
 		args = mergeProfileArgs(args, spec.Profile.ExtraArgs)
 	}

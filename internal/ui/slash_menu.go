@@ -8,7 +8,7 @@ import (
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 
@@ -265,7 +265,7 @@ func (s *desktop) addComposerSkill(dst *[]domain.SkillInvocation, cmd domain.Age
 		}
 	}
 	if len(*dst) >= maxComposerSkills {
-		s.notice = s.tr("Too many skills (max 10)")
+		s.pushWarningToast(s.tr("Too many skills (max 10)"))
 		return
 	}
 	*dst = append(*dst, domain.SkillInvocation{
@@ -549,7 +549,7 @@ func (s *desktop) executeHostAction(tgt slashMenuTarget, action, arg string) {
 		}
 	case "diff":
 		if tgt.isNew {
-			s.notice = s.tr("Open an active session to inspect file diffs.")
+			s.pushWarningToast(s.tr("Open an active session to inspect file diffs."))
 		} else {
 			s.prefs.ShowWorkspace = true
 			s.page = 1
@@ -620,7 +620,7 @@ func (s *desktop) composerCommandToolbarButtons(c *ui.Context, p palette, tgt sl
 		slashIconCol = p.Accent
 	}
 	slashBtn.Children(func() {
-		ui.Icon(c, lucide.Slash()).FontSize(13.5).TextColor(slashIconCol)
+		ui.Icon(c, kubai.Slash()).FontSize(13.5).TextColor(slashIconCol)
 	}).OnClick(func() {
 		if menu.manualOpen && menu.manualTab != "skill" {
 			menu.manualOpen = false
@@ -653,7 +653,7 @@ func (s *desktop) composerCommandToolbarButtons(c *ui.Context, p palette, tgt sl
 		skillIconCol = p.Accent
 	}
 	skillBtn.Children(func() {
-		ui.Icon(c, lucide.Sparkles()).FontSize(13.5).TextColor(skillIconCol).Shrink(0)
+		ui.Icon(c, kubai.Sparkles()).FontSize(13.5).TextColor(skillIconCol).Shrink(0)
 		if skillCount > 0 {
 			ui.Text(c, fmt.Sprintf("%d", skillCount)).FontSize(11).FontWeight(620).TextColor(p.Accent).SingleLine()
 		}
@@ -688,7 +688,7 @@ func (s *desktop) composerSkillsStrip(c *ui.Context, p palette, keyPrefix string
 				AlignItems(ui.Center).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).
 				Shrink(0)
 			chip.Children(func() {
-				ui.Icon(c, lucide.Sparkles()).FontSize(11.5).TextColor(p.Accent).Shrink(0)
+				ui.Icon(c, kubai.Sparkles()).FontSize(11.5).TextColor(p.Accent).Shrink(0)
 				ui.Text(c, sk.Name).FontSize(12).FontWeight(560).TextColor(p.Accent).SingleLine().Ellipsis("…").MaxWidth(180)
 				rm := ui.ButtonBase(c.Key(chipKey+"-rm")).Label(s.tr("Remove skill")).
 					Size(16, 16).Radius(8).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -696,7 +696,7 @@ func (s *desktop) composerSkillsStrip(c *ui.Context, p palette, keyPrefix string
 					rm.Background(p.Accent.Alpha(0.18))
 				}
 				rm.Children(func() {
-					ui.Icon(c, lucide.X()).FontSize(10).TextColor(p.Accent)
+					ui.Icon(c, kubai.X()).FontSize(10).TextColor(p.Accent)
 				}).OnClick(func() {
 					if i >= 0 && i < len(*dst) {
 						*dst = append((*dst)[:i], (*dst)[i+1:]...)
@@ -723,7 +723,7 @@ func (s *desktop) messageSkillBadges(c *ui.Context, p palette, keyPrefix string,
 				Height(22).Padding(0, 8).Gap(4).Radius(999).AlignItems(ui.Center).
 				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Shrink(0)
 			pill.Children(func() {
-				ui.Icon(c, lucide.Sparkles()).FontSize(11).TextColor(p.Accent).Shrink(0)
+				ui.Icon(c, kubai.Sparkles()).FontSize(11).TextColor(p.Accent).Shrink(0)
 				ui.Text(c, sk.Name).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
 			})
 			if sk.Path != "" {
@@ -823,7 +823,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 						searchBox.Border(1, settingsGlassCardBorder(p))
 					}
 					searchBox.Children(func() {
-						ui.Icon(c, lucide.Search()).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, kubai.Search()).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
 						ph := s.tr("Filter commands or skills…")
 						if activeTab == "skill" {
 							ph = s.tr("Filter skills…")
@@ -922,9 +922,9 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 								}
 								ui.Box(c).Size(26, 26).Radius(7).Center().Background(iconBg).Shrink(0).Children(func() {
 									if isSkill {
-										ui.Icon(c, lucide.Sparkles()).FontSize(13).TextColor(iconCol)
+										ui.Icon(c, kubai.Sparkles()).FontSize(13).TextColor(iconCol)
 									} else {
-										ui.Icon(c, lucide.Terminal()).FontSize(13).TextColor(iconCol)
+										ui.Icon(c, kubai.Terminal()).FontSize(13).TextColor(iconCol)
 									}
 								})
 
@@ -948,7 +948,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 								})
 
 								if attached {
-									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+									ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
 								}
 								s.slashScopePill(c, p, item)
 							}).OnClick(func() {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"strings"
@@ -1064,5 +1065,53 @@ func TestWrapCodexRPCErr(t *testing.T) {
 	genErr := wrapCodexRPCErr("thread/start", plain)
 	if !errors.Is(genErr, plain) || !strings.Contains(genErr.Error(), "Codex thread/start failed") {
 		t.Fatalf("expected wrapped generic error with method name, got %v", genErr)
+	}
+}
+
+func TestPrepareCodexProbeHomeZeroIntrusion(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("CODEX_SQLITE_HOME", filepath.Join(fakeHome, ".codex"))
+
+	hostCodex := filepath.Join(fakeHome, ".codex")
+	if err := os.MkdirAll(filepath.Join(hostCodex, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostCodex, "auth.json"), []byte(`{"tokens":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostCodex, "config.toml"), []byte("model = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	overrides, cleanup := prepareCodexProbeHome(agent.WithDataDir(context.Background(), dataDir), nil)
+	defer cleanup()
+
+	wantProbeHome := filepath.Join(dataDir, "runtime-profiles", "codex", "probe")
+	if len(overrides) != 1 || overrides[0].Key != "CODEX_HOME" || overrides[0].Value != wantProbeHome {
+		t.Fatalf("expected CODEX_HOME=%q, got %+v", wantProbeHome, overrides)
+	}
+	if _, err := os.Lstat(filepath.Join(wantProbeHome, "auth.json")); err != nil {
+		t.Fatalf("expected auth.json linked in probe home: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(wantProbeHome, "sessions")); !os.IsNotExist(err) {
+		t.Fatalf("probe home must NOT link host sessions dir (err=%v)", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(wantProbeHome, "config.toml")); err != nil || !strings.Contains(string(raw), "hooks = false") {
+		t.Fatalf("expected minimal probe config.toml, got err=%v raw=%q", err, string(raw))
+	}
+
+	env := codexEnv(overrides)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CODEX_SQLITE_HOME=") {
+			t.Fatalf("codexEnv must strip inherited CODEX_SQLITE_HOME: %v", kv)
+		}
+	}
+
+	def, ok := readHostCodexConfigDefaults()
+	if !ok || def.Model != "gpt-5.4" || def.Effort != domain.EffortHigh || def.ServiceTier != domain.TierFast {
+		t.Fatalf("expected host codex config defaults read-only, got ok=%v def=%+v", ok, def)
 	}
 }

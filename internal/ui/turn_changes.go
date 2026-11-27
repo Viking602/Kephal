@@ -10,7 +10,7 @@ import (
 
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 
@@ -342,10 +342,10 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 
 				if hasDirs {
 					toggleTip := s.tr("Expand all")
-					toggleIcon := lucide.ChevronsUpDown()
+					toggleIcon := kubai.ChevronsUpDown()
 					if allExpanded {
 						toggleTip = s.tr("Collapse all")
-						toggleIcon = lucide.ChevronsDownUp()
+						toggleIcon = kubai.ChevronsDownUp()
 					}
 					toggleBtn := ui.ButtonBase(c.Key(row.key+"/toggle-all")).Label(toggleTip).
 						Size(26, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
@@ -379,7 +379,7 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 					diffFg = p.Text
 				}
 				diffBtn.Children(func() {
-					ui.Icon(c, lucide.FileDiff()).Size(13, 13).FontSize(13).TextColor(diffFg).Shrink(0)
+					ui.Icon(c, kubai.FileDiff()).Size(13, 13).FontSize(13).TextColor(diffFg).Shrink(0)
 					ui.Text(c, s.tr("Open diff")).FontSize(12).FontWeight(520).TextColor(diffFg).SingleLine()
 				}).OnClick(func() {
 					s.openTurnChangesDiff(t, tc, "")
@@ -404,11 +404,11 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 							}
 							prog := dirBtn.Animate("open", boolToF32(open), 140*time.Millisecond)
 							dirBtn.Children(func() {
-								ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).
+								ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).
 									TextColor(p.IconMuted).Shrink(0).Rotate(90 * prog)
-								folderIcon := lucide.Folder()
+								folderIcon := kubai.Folder()
 								if open {
-									folderIcon = lucide.FolderOpen()
+									folderIcon = kubai.FolderOpen()
 								}
 								ui.Icon(c, folderIcon).Size(14, 14).FontSize(14).TextColor(p.IconMuted).Shrink(0)
 								ui.Text(c, n.Name).Font(p.CodeFont).FontSize(12.5).FontWeight(460).

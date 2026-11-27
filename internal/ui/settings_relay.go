@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -20,7 +20,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 
 	s.settingsPageHeader(c, p, s.tr("Remote Access"),
 		s.tr("Zero-account end-to-end encrypted relay for mobile and peer PC access."), func() {
-			settingsGlassButton(c, p, "relay-refresh-btn", s.tr("Refresh"), lucide.RefreshCw(), false, s.relay.loading, false, func() {
+			settingsGlassButton(c, p, "relay-refresh-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.relay.loading, false, func() {
 				s.loadRelayStatusWithToast(true)
 			})
 		})
@@ -82,7 +82,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 			// Actions & fingerprint strip
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).MinWidth(0).Children(func() {
-					ui.Icon(c, lucide.ShieldCheck()).FontSize(13).TextColor(p.OkText).Shrink(0)
+					ui.Icon(c, kubai.ShieldCheck()).FontSize(13).TextColor(p.OkText).Shrink(0)
 					meta := s.tr("End-to-End Encrypted · P-256 ECDH + AES-256-GCM")
 					if st.HostFingerprint != "" {
 						meta += " · ID " + st.HostFingerprint[:min(8, len(st.HostFingerprint))]
@@ -93,7 +93,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 					lobeBtn(c, p, "relay-disconnect-btn", s.tr("Disconnect"), btnOpts{
 						Variant:  action.Default,
 						Size:     ltheme.Small,
-						Icon:     lucide.WifiOff(),
+						Icon:     kubai.WifiOff(),
 						Disabled: s.relay.saving,
 					}).OnClick(func() {
 						s.saveRelayConfig(false)
@@ -106,7 +106,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 				lobeBtn(c, p, "relay-save-connect-btn", saveLbl, btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
-					Icon:    lucide.Wifi(),
+					Icon:    kubai.Wifi(),
 					Loading: s.relay.saving,
 				}).OnClick(func() {
 					wantOn := strings.TrimSpace(s.relay.relayURL) != ""
@@ -127,16 +127,16 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 						lobeBtn(c, p, "relay-pair-cancel-btn", s.tr("Cancel pairing"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
-							Icon:    lucide.X(),
+							Icon:    kubai.X(),
 						}).OnClick(s.cancelRelayPairing)
 					} else {
-						settingsGlassButton(c, p, "relay-direct-invite-btn", s.tr("Direct QR invite"), lucide.Link2(), false, s.relay.pairing, !canPair, func() {
+						settingsGlassButton(c, p, "relay-direct-invite-btn", s.tr("Direct QR invite"), kubai.Link2(), false, s.relay.pairing, !canPair, func() {
 							s.createRelayDirectInvite()
 						})
 						lobeBtn(c, p, "relay-pair-start-btn", s.tr("Generate pairing code"), btnOpts{
 							Variant:  action.Primary,
 							Size:     ltheme.Small,
-							Icon:     lucide.KeyRound(),
+							Icon:     kubai.KeyRound(),
 							Loading:  s.relay.pairing,
 							Disabled: !canPair,
 						}).OnClick(s.startRelayPairing)
@@ -192,7 +192,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 						lobeBtn(c, p, "relay-revoke-"+pr.PeerID, s.tr("Revoke"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
-							Icon:    lucide.Trash2(),
+							Icon:    kubai.Trash2(),
 						}).OnClick(func() {
 							s.revokeRelayPeer(pr.PeerID)
 						})
@@ -216,13 +216,13 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 						Background(p.OkText.Alpha(0.12)).Border(1, p.OkText.Alpha(0.28)).Children(func() {
 						ui.Text(c, s.tr("Connected")).FontSize(11).FontWeight(580).TextColor(p.OkText).SingleLine()
 					})
-					settingsGlassButton(c, p, "relay-client-ping-btn", s.tr("Ping"), lucide.RefreshCw(), false, s.relay.clientBusy, false, func() {
+					settingsGlassButton(c, p, "relay-client-ping-btn", s.tr("Ping"), kubai.RefreshCw(), false, s.relay.clientBusy, false, func() {
 						s.pingRemoteRelayHost()
 					})
 					lobeBtn(c, p, "relay-client-disc-btn", s.tr("Disconnect"), btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
-						Icon:    lucide.WifiOff(),
+						Icon:    kubai.WifiOff(),
 					}).OnClick(s.disconnectRemoteRelayHost)
 				})
 			})
@@ -246,7 +246,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 				lobeBtn(c, p, "relay-client-pair-btn", s.tr("Pair & Connect"), btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
-					Icon:    lucide.Plug(),
+					Icon:    kubai.Plug(),
 					Loading: s.relay.clientBusy,
 				}).OnClick(s.pairRemoteRelayHost)
 			})
@@ -295,7 +295,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 						lobeBtn(c, p, "relay-connect-"+hostItem.ID, s.tr("Connect"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
-							Icon:    lucide.Wifi(),
+							Icon:    kubai.Wifi(),
 							Loading: s.relay.clientBusy,
 						}).OnClick(func() {
 							s.connectRemoteRelayHost(hostItem.ID)
@@ -304,7 +304,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 					lobeBtn(c, p, "relay-remove-"+hostItem.ID, s.tr("Remove"), btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
-						Icon:    lucide.Trash2(),
+						Icon:    kubai.Trash2(),
 					}).OnClick(func() {
 						s.removeRemoteRelayHost(hostItem.ID)
 					})
@@ -364,7 +364,7 @@ func (s *desktop) relayActivePairingPanel(c *ui.Context, p palette, narrow bool)
 					ui.Text(c, pr.PairingCode).Font(p.CodeFont).FontFeatures("tnum").
 						FontSize(22).FontWeight(700).TextColor(p.Accent).Selectable()
 					ui.Spacer(c)
-					settingsGlassButton(c, p, "relay-copy-code-btn", s.tr("Copy code"), lucide.Copy(), false, false, false, func() {
+					settingsGlassButton(c, p, "relay-copy-code-btn", s.tr("Copy code"), kubai.Copy(), false, false, false, func() {
 						c.WriteClipboard(pr.PairingCode)
 						s.pushSaveToast(s.tr("Pairing code copied"))
 					})
@@ -374,7 +374,7 @@ func (s *desktop) relayActivePairingPanel(c *ui.Context, p palette, narrow bool)
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, pr.QRURI).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).
 						SingleLine().Ellipsis("…").Grow(1).MinWidth(0).Selectable()
-					settingsGlassButton(c, p, "relay-copy-uri-btn", s.tr("Copy QR URI"), lucide.Copy(), false, false, false, func() {
+					settingsGlassButton(c, p, "relay-copy-uri-btn", s.tr("Copy QR URI"), kubai.Copy(), false, false, false, func() {
 						c.WriteClipboard(pr.QRURI)
 						s.pushSaveToast(s.tr("QR URI copied"))
 					})

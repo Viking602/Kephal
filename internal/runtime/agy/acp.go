@@ -133,6 +133,36 @@ func desiredACPConfig(t domain.Thread, cfg domain.RuntimeConfig) acpDesired {
 	return d
 }
 
+func mergeAGYProfileArgs(base, profileArgs []string) []string {
+	if len(profileArgs) == 0 {
+		return base
+	}
+	hasInc := false
+	hasGemDir := false
+	for _, a := range profileArgs {
+		if strings.HasPrefix(a, "--include-default-customizations") {
+			hasInc = true
+		} else if a == "--gemini-dir" || strings.HasPrefix(a, "--gemini-dir=") {
+			hasGemDir = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(profileArgs))
+	for i := 0; i < len(base); i++ {
+		if hasInc && strings.HasPrefix(base[i], "--include-default-customizations") {
+			continue
+		}
+		if hasGemDir && base[i] == "--gemini-dir" {
+			i++
+			continue
+		}
+		if hasGemDir && strings.HasPrefix(base[i], "--gemini-dir=") {
+			continue
+		}
+		out = append(out, base[i])
+	}
+	return append(out, profileArgs...)
+}
+
 func acpEnv(extra []domain.EnvVar) []string {
 	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID"}, extra)
 	return agent.WithDefaultEnv(env,
@@ -227,10 +257,10 @@ func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Si
 		return agent.Result(domain.Failed, err.Error())
 	}
 	envOverrides := append([]domain.EnvVar(nil), spec.Config.Env...)
-	applyProfile := spec.Profile != nil && spec.Profile.CleanStartup && spec.Thread.Role != "title"
+	applyProfile := spec.Profile != nil && (len(spec.Profile.ExtraArgs) > 0 || len(spec.Profile.Env) > 0)
 	if applyProfile {
 		if len(spec.Profile.ExtraArgs) > 0 {
-			args = append(args, spec.Profile.ExtraArgs...)
+			args = mergeAGYProfileArgs(args, spec.Profile.ExtraArgs)
 		}
 		if len(spec.Profile.Env) > 0 {
 			envOverrides = append(envOverrides, spec.Profile.Env...)
@@ -252,7 +282,7 @@ func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Si
 	// ACP session mcpServers when clean-startup is off or profile materialization fell back,
 	// so built-in MCPs are never lost and never spawned twice.
 	var sessionMCPServers []any
-	if !applyProfile && spec.Thread.Role != "title" && spec.Thread.Role != "reviewer" {
+	if (spec.Profile == nil || !spec.Profile.CleanStartup) && spec.Thread.Role != "title" && spec.Thread.Role != "reviewer" {
 		sessionMCPServers = buildACPFallbackMCPServers(spec)
 	}
 	sig := acpLaunchSig(resolved, cwd, args, env)

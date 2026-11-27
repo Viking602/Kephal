@@ -159,6 +159,29 @@ type QuotaReporter interface {
 }
 
 type quotaProbeContextKey struct{}
+type dataDirContextKey struct{}
+
+// WithDataDir attaches Vortex's own data directory (e.g. ~/.vortex) to ctx so
+// runtime probes and ephemeral helper invocations stage strictly isolated
+// configs/state inside Vortex's directory without touching host agent configs.
+func WithDataDir(ctx context.Context, dataDir string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(dataDir) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, dataDirContextKey{}, strings.TrimSpace(dataDir))
+}
+
+// DataDirFromContext returns Vortex's data directory attached via WithDataDir.
+func DataDirFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(dataDirContextKey{}).(string)
+	return strings.TrimSpace(v)
+}
 
 // WithQuotaProbe authorizes on-demand CLI quota checks (such as `agy -p /usage`)
 // for controlled sync triggers: cold-start sync, randomized task-progress sync,

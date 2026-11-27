@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/app"
@@ -119,7 +119,9 @@ func (s *desktop) ensureExtensionsInit() {
 		s.ext.hostImporting = make(map[string]bool)
 	}
 	if !s.ext.loaded && !s.ext.loading {
-		s.ext.newSkillIntoShared = true
+		s.ext.newSkillIntoShared = false
+		s.ext.hostImportIntoShared = false
+		s.ext.importPluginIntoShared = false
 		s.loadExtensions(true)
 	}
 }
@@ -421,7 +423,7 @@ func (s *desktop) createNewSkill() {
 		Name:        name,
 		Description: strings.TrimSpace(s.ext.newSkillDesc),
 		Body:        s.ext.newSkillBody,
-		IntoShared:  s.ext.newSkillIntoShared,
+		IntoShared:  false,
 		Worktree:    s.activeExtensionsWorktree(),
 	}, &st, func(err error) {
 		s.ext.saving = false
@@ -751,7 +753,7 @@ func (s *desktop) importHostSkillCandidate(cand domain.HostSkillCandidate) {
 	s.callQuiet("extensions.skill.import", app.ImportSkillParams{
 		SourceDir:  cand.Path,
 		Origin:     cand.Origin,
-		IntoShared: s.ext.hostImportIntoShared,
+		IntoShared: false,
 		Worktree:   s.activeExtensionsWorktree(),
 	}, &st, func(err error) {
 		delete(s.ext.hostImporting, cand.Key)
@@ -866,7 +868,7 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 
 	s.settingsPageHeader(c, p, s.tr("Extensions"),
 		s.tr("Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation."), func() {
-			settingsGlassButton(c, p, "ext-refresh-btn", s.tr("Refresh"), lucide.RefreshCw(), false, s.ext.loading, false, func() {
+			settingsGlassButton(c, p, "ext-refresh-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.ext.loading, false, func() {
 				s.loadExtensionsWithToast(true, true)
 			})
 		})
@@ -920,11 +922,11 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 		ui.Spacer(c)
 		switch s.ext.subTab {
 		case 0:
-			settingsGlassButton(c, p, "ext-new-skill-btn", s.tr("New skill"), lucide.Plus(), true, false, false, func() {
+			settingsGlassButton(c, p, "ext-new-skill-btn", s.tr("New skill"), kubai.Plus(), true, false, false, func() {
 				s.ext.createSkillOpen = !s.ext.createSkillOpen
 			})
 		case 1:
-			settingsGlassButton(c, p, "ext-new-mcp-btn", s.tr("Add MCP server"), lucide.Plus(), true, false, false, func() {
+			settingsGlassButton(c, p, "ext-new-mcp-btn", s.tr("Add MCP server"), kubai.Plus(), true, false, false, func() {
 				if s.ext.mcpFormOpen {
 					s.ext.mcpFormOpen = false
 				} else {
@@ -932,11 +934,11 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 				}
 			})
 		case 2:
-			settingsGlassButton(c, p, "ext-imp-plugin-btn", s.tr("Import plugin"), lucide.Download(), true, false, false, func() {
+			settingsGlassButton(c, p, "ext-imp-plugin-btn", s.tr("Import plugin"), kubai.Download(), true, false, false, func() {
 				s.ext.importPluginOpen = !s.ext.importPluginOpen
 			})
 		case 3:
-			settingsGlassButton(c, p, "ext-new-hook-btn", s.tr("Add hook"), lucide.Plus(), true, false, false, func() {
+			settingsGlassButton(c, p, "ext-new-hook-btn", s.tr("Add hook"), kubai.Plus(), true, false, false, func() {
 				if s.ext.hookFormOpen {
 					s.ext.hookFormOpen = false
 				} else {
@@ -1010,7 +1012,7 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 					allWt = 600
 				}
 				allBtn.Children(func() {
-					ui.Icon(c, lucide.Globe()).FontSize(12.5).TextColor(allCol).Shrink(0)
+					ui.Icon(c, kubai.Globe()).FontSize(12.5).TextColor(allCol).Shrink(0)
 					ui.Text(c, s.tr("All agents")).FontSize(12).FontWeight(allWt).TextColor(allCol).SingleLine()
 				}).OnClick(func() {
 					s.ext.agentFilterRT = ""
@@ -1107,14 +1109,14 @@ func (s *desktop) settingsSkillsSection(c *ui.Context, p palette, host ui.Elemen
 	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 		ui.Row(c).Grow(1).MinWidth(200).Height(32).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
 			Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-			ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 			ui.TextInputBase(c.Key("ext-skill-search"), &s.ext.skillQuery).
 				Placeholder(s.tr("Filter skills…")).PlaceholderColor(p.TextSubtle).
 				Label(s.tr("Filter skills…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 			if s.ext.skillQuery != "" {
 				clr := ui.ButtonBase(c.Key("ext-skill-search-clr")).Label(s.tr("Clear search")).
 					Size(18, 18).Radius(9).Center().Cursor(ui.CursorPointer)
-				clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
+				clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
 					OnClick(func() { s.ext.skillQuery = "" })
 			}
 		})
@@ -1156,7 +1158,7 @@ func (s *desktop) settingsSkillsSection(c *ui.Context, p palette, host ui.Elemen
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Skills (%d)"), len(filtered)), func() {
 		if len(filtered) == 0 {
 			ui.Column(c).FillWidth().Padding(24, 18).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, lucide.Sparkles()).FontSize(20).TextColor(p.TextSubtle)
+				ui.Icon(c, kubai.Sparkles()).FontSize(20).TextColor(p.TextSubtle)
 				if s.ext.agentFilterRT != "" && q == "" {
 					ui.Text(c, fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
 					settingsGlassButton(c, p, "ext-skill-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
@@ -1228,7 +1230,7 @@ func (s *desktop) settingsSkillRow(c *ui.Context, p palette, sk domain.SkillItem
 					if s.ext.editSkillKey == sk.Key {
 						icCol = p.Accent
 					}
-					ui.Icon(c, lucide.FileText()).FontSize(13).TextColor(icCol)
+					ui.Icon(c, kubai.FileText()).FontSize(13).TextColor(icCol)
 				}).OnClick(func() {
 					s.openSkillEditor(sk)
 				})
@@ -1246,7 +1248,7 @@ func (s *desktop) settingsSkillRow(c *ui.Context, p palette, sk domain.SkillItem
 						if delBtn.Hovered() {
 							col = p.Danger
 						}
-						ui.Icon(c, lucide.Trash2()).FontSize(13).TextColor(col)
+						ui.Icon(c, kubai.Trash2()).FontSize(13).TextColor(col)
 					}).OnClick(func() {
 						s.deleteManagedSkill(sk)
 					})
@@ -1294,15 +1296,11 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 				}).Font(p.CodeFont).FontSize(12)
 			})
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-				locIdx := 0
-				if !s.ext.newSkillIntoShared {
-					locIdx = 1
+				isolatedHint := "Saved strictly inside Vortex's isolated directory (0-intrusion on local standalone CLIs)."
+				if s.isZH() {
+					isolatedHint = "仅保存在 Vortex 独立目录内，0 侵入不影响本地独立 CLI。"
 				}
-				settingsGlassSegmented(c, p, "ext-new-skill-loc", []string{
-					s.tr("Save to shared folder (Recommended)"), s.tr("Managed only"),
-				}, locIdx, func(idx int) {
-					s.ext.newSkillIntoShared = (idx == 0)
-				})
+				ui.Text(c, isolatedHint).FontSize(11.5).TextColor(p.TextSubtle)
 				ui.Spacer(c)
 				settingsGlassButton(c, p, "ext-new-skill-cancel", s.tr("Cancel"), nil, false, false, false, func() {
 					s.ext.createSkillOpen = false
@@ -1310,7 +1308,7 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 				lobeBtn(c, p, "ext-new-skill-save", s.tr("Create"), btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
-					Icon:    lucide.Check(),
+					Icon:    kubai.Check(),
 					Loading: s.ext.saving,
 				}).OnClick(s.createNewSkill)
 			})
@@ -1318,20 +1316,42 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 	})
 }
 
+func (s *desktop) isManagedSkillEditable(path string) bool {
+	dataDir := strings.TrimSpace(s.ext.state.DataDir)
+	p := strings.TrimSpace(path)
+	if dataDir == "" || p == "" {
+		return false
+	}
+	normData := strings.TrimRight(strings.ReplaceAll(dataDir, "\\", "/"), "/") + "/extensions/"
+	normPath := strings.ReplaceAll(p, "\\", "/")
+	return strings.HasPrefix(strings.ToLower(normPath), strings.ToLower(normData))
+}
+
 func (s *desktop) settingsSkillEditorCard(c *ui.Context, p palette) {
+	editable := s.isManagedSkillEditable(s.ext.editSkillPath)
 	s.settingsFlatGroup(c, p, fmt.Sprintf("%s · %s", s.tr("SKILL.md"), s.ext.editSkillName), func() {
 		ui.Column(c).FillWidth().Padding(12, 16).Gap(8).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Text(c, s.ext.editSkillPath).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
-				settingsGlassButton(c, p, "ext-edit-skill-close", s.tr("Close"), lucide.X(), false, false, false, func() {
+				if !editable {
+					roLbl := "Read-only (external)"
+					if s.isZH() {
+						roLbl = "只读（外部目录）"
+					}
+					ui.Text(c, roLbl).FontSize(11).FontWeight(550).TextColor(p.TextMuted).
+						Padding(2, 7).Radius(999).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).SingleLine()
+				}
+				settingsGlassButton(c, p, "ext-edit-skill-close", s.tr("Close"), kubai.X(), false, false, false, func() {
 					s.ext.editSkillKey = ""
 				})
-				lobeBtn(c, p, "ext-edit-skill-save", s.tr("Save"), btnOpts{
-					Variant: action.Primary,
-					Size:    ltheme.Small,
-					Icon:    lucide.Check(),
-					Loading: s.ext.editSkillSaving,
-				}).OnClick(s.saveSkillEditor)
+				if editable {
+					lobeBtn(c, p, "ext-edit-skill-save", s.tr("Save"), btnOpts{
+						Variant: action.Primary,
+						Size:    ltheme.Small,
+						Icon:    kubai.Check(),
+						Loading: s.ext.editSkillSaving,
+					}).OnClick(s.saveSkillEditor)
+				}
 			})
 			if s.ext.editSkillLoading {
 				ui.Text(c, s.tr("Loading…")).FontSize(12).TextColor(p.TextMuted).Padding(8, 0)
@@ -1363,7 +1383,7 @@ func (s *desktop) settingsMCPSection(c *ui.Context, p palette, host ui.Element, 
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Configured MCP servers (%d)"), len(filtered)), func() {
 		if len(filtered) == 0 {
 			ui.Column(c).FillWidth().Padding(26, 18).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, lucide.Plug()).FontSize(20).TextColor(p.TextSubtle)
+				ui.Icon(c, kubai.Plug()).FontSize(20).TextColor(p.TextSubtle)
 				if s.ext.agentFilterRT != "" && len(s.ext.state.MCPs) > 0 {
 					ui.Text(c, fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
 					settingsGlassButton(c, p, "ext-mcp-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
@@ -1396,10 +1416,10 @@ func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, 
 		row.Children(func() {
 			ui.Column(c).Grow(1).MinWidth(180).Gap(4).Children(func() {
 				ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-					ic := lucide.Terminal()
+					ic := kubai.Terminal()
 					trLabel := "Stdio"
 					if srv.Transport == domain.MCPTransportHTTP {
-						ic = lucide.Globe()
+						ic = kubai.Globe()
 						trLabel = "HTTP"
 					}
 					ui.Icon(c, ic).FontSize(13.5).TextColor(p.Accent).Shrink(0)
@@ -1439,7 +1459,7 @@ func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, 
 					})
 				}
 
-				settingsGlassButton(c, p, "ext-mcp-test-"+item.Key, s.tr("Test"), lucide.Zap(), false, probing, false, func() {
+				settingsGlassButton(c, p, "ext-mcp-test-"+item.Key, s.tr("Test"), kubai.Zap(), false, probing, false, func() {
 					s.probeMCPItem(srv)
 				})
 
@@ -1452,7 +1472,7 @@ func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, 
 						editBtn.Border(1, ui.Transparent)
 					}
 					editBtn.Children(func() {
-						ui.Icon(c, lucide.Sliders()).FontSize(13).TextColor(p.IconMuted)
+						ui.Icon(c, kubai.Sliders()).FontSize(13).TextColor(p.IconMuted)
 					}).OnClick(func() {
 						s.openMCPFormForEdit(srv)
 					})
@@ -1469,7 +1489,7 @@ func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, 
 						if delBtn.Hovered() {
 							col = p.Danger
 						}
-						ui.Icon(c, lucide.Trash2()).FontSize(13).TextColor(col)
+						ui.Icon(c, kubai.Trash2()).FontSize(13).TextColor(col)
 					}).OnClick(func() {
 						s.deleteManagedMCP(srv.ID)
 					})
@@ -1597,7 +1617,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 				lobeBtn(c, p, "ext-mcp-save", s.tr("Save"), btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
-					Icon:    lucide.Check(),
+					Icon:    kubai.Check(),
 					Loading: s.ext.saving,
 				}).OnClick(s.saveMCPForm)
 			})
@@ -1609,7 +1629,7 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 	// Info banner explaining why host items are shown here instead of auto-loaded
 	ui.Row(c).FillWidth().Padding(10, 14).Gap(9).Radius(11).AlignItems(ui.Center).
 		Background(settingsGlassTint(p, 0.48, 0.40)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-		ui.Icon(c, lucide.ShieldCheck()).FontSize(15).TextColor(p.Accent).Shrink(0)
+		ui.Icon(c, kubai.ShieldCheck()).FontSize(15).TextColor(p.Accent).Shrink(0)
 		ui.Text(c, s.tr("Private CLI directories are isolated during clean startup. Import only the items you want visible across all connected agents.")).
 			FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).Grow(1).MinWidth(0)
 	})
@@ -1670,18 +1690,6 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 		}, s.ext.hostTab, func(idx int) {
 			s.ext.hostTab = idx
 		})
-		if s.ext.hostTab == 0 || s.ext.hostTab == 2 {
-			ui.Spacer(c)
-			destIdx := 0
-			if s.ext.hostImportIntoShared {
-				destIdx = 1
-			}
-			settingsGlassSegmented(c, p, "ext-host-dest", []string{
-				s.tr("Import as managed"), s.tr("Import to shared folder"),
-			}, destIdx, func(idx int) {
-				s.ext.hostImportIntoShared = (idx == 1)
-			})
-		}
 	})
 
 	// Wrap-safe dynamic CLI source filter bar (scales smoothly to any number of agents)
@@ -1720,14 +1728,14 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 
 	ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
 		Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-		ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 		ui.TextInputBase(c.Key("ext-host-search"), &s.ext.hostQuery).
 			Placeholder(s.tr("Search host CLI items…")).PlaceholderColor(p.TextSubtle).
 			Label(s.tr("Search host CLI items…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 		if s.ext.hostQuery != "" {
 			clr := ui.ButtonBase(c.Key("ext-host-search-clr")).Label(s.tr("Clear search")).
 				Size(18, 18).Radius(9).Center().Cursor(ui.CursorPointer)
-			clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
+			clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
 				OnClick(func() { s.ext.hostQuery = "" })
 		}
 	})
@@ -1784,11 +1792,11 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 								})
 								if cand.Imported {
 									ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-										ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
+										ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
 										ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
 									})
 								} else {
-									settingsGlassButton(c, p, "ext-imp-sk-"+cand.Key, s.tr("Import"), lucide.Download(), true, s.ext.hostImporting[cand.Key], false, func() {
+									settingsGlassButton(c, p, "ext-imp-sk-"+cand.Key, s.tr("Import"), kubai.Download(), true, s.ext.hostImporting[cand.Key], false, func() {
 										s.importHostSkillCandidate(cand)
 									})
 								}
@@ -1853,11 +1861,11 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 							})
 							if item.Imported {
 								ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-									ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
+									ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
 									ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
 								})
 							} else {
-								settingsGlassButton(c, p, "ext-imp-mcp-"+item.Key, s.tr("Import"), lucide.Download(), true, s.ext.saving, false, func() {
+								settingsGlassButton(c, p, "ext-imp-mcp-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.saving, false, func() {
 									s.importHostMCPCandidate(item)
 								})
 							}
@@ -1964,7 +1972,7 @@ func (s *desktop) agentScopeSelector(
 
 	btn.Children(func() {
 		if allRegisteredSelected {
-			ui.Icon(c, lucide.Globe()).FontSize(11.5).TextColor(fg).Shrink(0)
+			ui.Icon(c, kubai.Globe()).FontSize(11.5).TextColor(fg).Shrink(0)
 		} else {
 			maxIcons := min(len(selected), 2)
 			for i := 0; i < maxIcons; i++ {
@@ -1972,7 +1980,7 @@ func (s *desktop) agentScopeSelector(
 			}
 		}
 		ui.Text(c, triggerLabel).FontSize(11.5).FontWeight(wt).TextColor(fg).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
 	})
 
 	if btn.Clicked() {
@@ -2022,7 +2030,7 @@ func (s *desktop) agentScopeSelector(
 				if len(allRuntimes) > 6 {
 					ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
 						Background(settingsGlassTint(p, 0.56, 0.44)).Border(1, p.BorderSubtle).Children(func() {
-						ui.Icon(c, lucide.Search()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, kubai.Search()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 						ui.TextInputBase(c.Key("ext-scope-q-"+key), &s.ext.agentScopeSearch).
 							Placeholder(s.tr("Filter agents…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Filter agents…")).Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
@@ -2073,7 +2081,7 @@ func (s *desktop) agentScopeSelector(
 										box.Opacity(0.72)
 									}
 									box.Children(func() {
-										ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.AccentFg)
+										ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.AccentFg)
 									})
 								} else {
 									box.Border(1.2, p.BorderStrong)

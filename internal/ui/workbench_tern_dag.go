@@ -14,7 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -106,7 +106,7 @@ func (s *desktop) workbenchBackButton(c *ui.Context, p palette, key string) {
 		btn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
 	}
 	btn.Children(func() {
-		ui.Icon(c, lucide.ArrowLeft()).FontSize(12.5).TextColor(p.Text).Shrink(0)
+		ui.Icon(c, kubai.ArrowLeft()).FontSize(12.5).TextColor(p.Text).Shrink(0)
 		ui.Text(c, lbl).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
 	}).OnClick(func() {
 		s.setWorkbenchMode(s.activeBaseMode())
@@ -349,12 +349,12 @@ func (s *desktop) ternTabContextMenu(c *ui.Context, p palette, target ui.Element
 		extURL = tb.PortalURL
 	}
 	items := []overlay.MenuItem{
-		{Key: "open-browser", Label: openLbl, Icon: lucide.ExternalLink(), Disabled: extURL == ""},
+		{Key: "open-browser", Label: openLbl, Icon: kubai.ExternalLink(), Disabled: extURL == ""},
 		{Divider: true},
-		{Key: "approve-y", Label: approveLbl, Icon: lucide.Check()},
-		{Key: "ctrl-c", Label: ctrlcLbl, Icon: lucide.Square()},
+		{Key: "approve-y", Label: approveLbl, Icon: kubai.Check()},
+		{Key: "ctrl-c", Label: ctrlcLbl, Icon: kubai.Square()},
 		{Divider: true},
-		{Key: "close-tab", Label: closeLbl, Icon: lucide.Trash2()},
+		{Key: "close-tab", Label: closeLbl, Icon: kubai.Trash2()},
 	}
 	switch liquidContextMenu(c, target, items, p, s.themeWave.active) {
 	case "open-browser":
@@ -486,7 +486,7 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette) {
 				if activeTab.AgentKind != "shell" {
 					runtimeLogo(c, cliLogoID(activeTab.AgentKind), 13.5)
 				} else {
-					ui.Icon(c, lucide.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
+					ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
 				}
 				ui.Text(c, activeTab.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 
@@ -543,14 +543,14 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette) {
 				clsTip = "关闭当前终端标签"
 			}
 			if strings.HasPrefix(activeTab.BlockID, "vpty-") || strings.HasPrefix(activeTab.BlockID, "ext-") {
-				hdrIconBtn("cli-hdr-ext-open", extTip, lucide.ExternalLink(), false, func() {
+				hdrIconBtn("cli-hdr-ext-open", extTip, kubai.ExternalLink(), false, func() {
 					s.relaunchCLITab(activeTab.BlockID, "")
 				})
 			}
-			hdrIconBtn("cli-hdr-settings", cfgTip, lucide.SlidersHorizontal(), false, func() {
+			hdrIconBtn("cli-hdr-settings", cfgTip, kubai.SlidersHorizontal(), false, func() {
 				s.openSettings(9, "")
 			})
-			hdrIconBtn("cli-hdr-close", clsTip, lucide.X(), true, func() {
+			hdrIconBtn("cli-hdr-close", clsTip, kubai.X(), true, func() {
 				s.closeTernTab(activeTab.BlockID)
 			})
 		})
@@ -604,7 +604,7 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 		Background(p.TerminalBg).Padding(16, 18).Gap(10).Children(func() {
 		if pv.busy {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				sp := ui.Icon(c, lucide.LoaderCircle()).FontSize(14).TextColor(p.Accent)
+				sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(14).TextColor(p.Accent)
 				if !reduceMotion {
 					sp.Rotate(sp.Loop("cli-pty-spin-"+tb.BlockID, 850*time.Millisecond, ui.Linear) * 360)
 				}
@@ -617,7 +617,8 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 			return
 		}
 		if pv.issue != "" {
-			ui.Text(c, pv.issue).Font(p.CodeFont).FontSize(12).TextColor(p.Warning).Selectable()
+			s.pushErrorToast(pv.issue)
+			pv.issue = ""
 		}
 		preview := s.workbench.activeCaptText
 		if strings.TrimSpace(preview) == "" {
@@ -635,7 +636,7 @@ func (s *desktop) cliExternalTerminalViewport(c *ui.Context, p palette, tb app.T
 				Background(p.Surface).Border(1, p.Border).Shadow(0, 6, 22, 0, p.Shadow.Alpha(0.24)).Children(func() {
 				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
 					ui.Box(c).Size(42, 42).Radius(11).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).Children(func() {
-						ui.Icon(c, lucide.AppWindow()).FontSize(20).TextColor(p.Accent)
+						ui.Icon(c, kubai.AppWindow()).FontSize(20).TextColor(p.Accent)
 					})
 					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 						hdr := fmt.Sprintf("Launched in %s", tb.HostLabel)
@@ -688,7 +689,7 @@ func (s *desktop) cliExternalTerminalViewport(c *ui.Context, p palette, tb app.T
 					lobeBtn(c, p, "cli-ext-reopen-"+tb.BlockID, reopenLbl, btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Small,
-						Icon:     lucide.ExternalLink(),
+						Icon:     kubai.ExternalLink(),
 						Disabled: !s.connected,
 					}).OnClick(func() {
 						s.relaunchCLITab(tb.BlockID, "")
@@ -696,7 +697,7 @@ func (s *desktop) cliExternalTerminalViewport(c *ui.Context, p palette, tb app.T
 					lobeBtn(c, p, "cli-ext-settings-"+tb.BlockID, settingsLbl, btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
-						Icon:    lucide.SlidersHorizontal(),
+						Icon:    kubai.SlidersHorizontal(),
 					}).OnClick(func() {
 						s.openSettings(9, "")
 					})
@@ -822,7 +823,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 							agentTileBadge(c, cliLogoID(s.workbench.cliAgent), p.Dark, 38, true)
 						} else {
 							ui.Box(c).Size(38, 38).Radius(11).Center().Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
-								ui.Icon(c, lucide.Terminal()).FontSize(18).TextColor(p.Accent)
+								ui.Icon(c, kubai.Terminal()).FontSize(18).TextColor(p.Accent)
 							})
 						}
 					})
@@ -854,7 +855,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 					}
 					swBtn.Children(func() {
 						ui.Text(c, s.tr("Switch project")).FontSize(12).FontWeight(500).TextColor(p.TextMuted).SingleLine()
-						ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+						ui.Icon(c, kubai.ChevronDown()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 					})
 					liquidPopover(c, "cli-proj-switch-pop", swBtn, &s.workbench.cliProjMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 						ui.Column(c).Width(312).Gap(3).Children(func() {
@@ -867,7 +868,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 									addRow.Background(p.SurfaceHover)
 								}
 								addRow.Children(func() {
-									ui.Icon(c, lucide.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+									ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
 									ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(550).TextColor(p.Accent).SingleLine()
 								}).OnClick(func() {
 									s.workbench.cliProjMenuOpen = false
@@ -900,7 +901,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 												}
 											})
 											if sel {
-												ui.Icon(c, lucide.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+												ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 											}
 										}).OnClick(func() {
 											s.selectWorkbenchProject(item.ID)
@@ -987,12 +988,12 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 									agentTileBadge(c, cliLogoID(spec.key), p.Dark, 26, selected)
 								} else {
 									ui.Box(c).Size(26, 26).Radius(8).Center().Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
-										ui.Icon(c, lucide.Terminal()).FontSize(13).TextColor(p.TextMuted)
+										ui.Icon(c, kubai.Terminal()).FontSize(13).TextColor(p.TextMuted)
 									})
 								}
 								ui.Spacer(c)
 								if selPop > 0.05 {
-									chk := ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent)
+									chk := ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent)
 									if selPop < 0.99 {
 										sc := 0.55 + 0.45*selPop
 										chk.Scale(sc, sc).Opacity(clamp01(selPop))
@@ -1056,13 +1057,13 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 						lobeBtn(c, p, "cli-jump-dag", dagQuick, btnOpts{
 							Variant: action.Text,
 							Size:    ltheme.Small,
-							Icon:    lucide.GitFork(),
+							Icon:    kubai.GitFork(),
 						}).OnClick(func() { s.setWorkbenchMode(workbenchDAG) })
 
 						lobeBtn(c, p, "cli-jump-board", boardQuick, btnOpts{
 							Variant: action.Text,
 							Size:    ltheme.Small,
-							Icon:    lucide.Layers(),
+							Icon:    kubai.Layers(),
 						}).OnClick(func() { s.setWorkbenchMode(workbenchBoard) })
 
 						ui.Spacer(c)
@@ -1082,7 +1083,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 						lobeBtn(c, p, "cli-compose-launch", startLbl, btnOpts{
 							Variant:  action.Primary,
 							Size:     ltheme.Small,
-							Icon:     lucide.Play(),
+							Icon:     kubai.Play(),
 							Disabled: !s.connected,
 						}).OnClick(s.submitCLICompose)
 					})
@@ -1111,10 +1112,10 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 		hostBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
 	}
 	hostBtn.Children(func() {
-		ui.Icon(c, lucide.AppWindow()).FontSize(12).TextColor(p.Accent).Shrink(0)
+		ui.Icon(c, kubai.AppWindow()).FontSize(12).TextColor(p.Accent).Shrink(0)
 		ui.Text(c, hostPrefix).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 		ui.Text(c.Key("cli-host-pill-val"), hostLbl).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
 	})
 	liquidPopover(c, "cli-host-picker-pop", hostBtn, &s.workbench.cliHostMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 		ui.Column(c).Width(292).Gap(3).Children(func() {
@@ -1168,7 +1169,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 								}
 							})
 							if sel {
-								ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
 							} else if unavailable {
 								lbl := "Not found"
 								if zh {
@@ -1214,10 +1215,10 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 		shellBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
 	}
 	shellBtn.Children(func() {
-		ui.Icon(c, lucide.Terminal()).FontSize(12).TextColor(p.Accent).Shrink(0)
+		ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.Accent).Shrink(0)
 		ui.Text(c, shellPrefix).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 		ui.Text(c.Key("cli-shell-pill-val"), shellLbl).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
 	})
 	liquidPopover(c, "cli-shell-picker-pop", shellBtn, &s.workbench.cliShellMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 		ui.Column(c).Width(272).Gap(3).Children(func() {
@@ -1271,7 +1272,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 								}
 							})
 							if sel {
-								ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
 							} else if unavailable {
 								lbl := "Not found"
 								if zh {
@@ -1316,7 +1317,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 		cfgBtn.Background(p.SurfaceHover).BorderColor(p.Border)
 	}
 	cfgBtn.Children(func() {
-		ui.Icon(c, lucide.SlidersHorizontal()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+		ui.Icon(c, kubai.SlidersHorizontal()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
 		ui.Text(c, cfgLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 	}).OnClick(func() {
 		s.openSettings(9, "")
@@ -1470,7 +1471,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 		ui.Row(c.Key("dag-single-topbar")).FillWidth().Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
 			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 			s.workbenchBackButton(c, p, "dag-exit-back")
-			ui.Icon(c, lucide.GitFork()).FontSize(15).TextColor(p.Accent).Shrink(0)
+			ui.Icon(c, kubai.GitFork()).FontSize(15).TextColor(p.Accent).Shrink(0)
 
 			// Studio Mode Segmented Switch: [模板编辑器 | 节点编辑器]
 			segLabels := []string{"Template Editor", "Node Editor"}
@@ -1492,7 +1493,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 				lobeBtn(c, p, "dag-node-to-tpl", backTpl, btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
-					Icon:    lucide.GitFork(),
+					Icon:    kubai.GitFork(),
 				}).OnClick(func() { s.workbench.dagSubTab = 0 })
 				return
 			}
@@ -1512,9 +1513,9 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 				tplBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
 			}
 			tplBtn.Children(func() {
-				ui.Icon(c, lucide.Layers()).FontSize(12).TextColor(p.Accent).Shrink(0)
+				ui.Icon(c, kubai.Layers()).FontSize(12).TextColor(p.Accent).Shrink(0)
 				ui.Text(c, curTplLbl).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
-				ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
 			}).OnClick(func() {
 				s.workbench.dagTplMenuOpen = !s.workbench.dagTplMenuOpen
 				if s.workbench.dagTplMenuOpen {
@@ -1531,9 +1532,9 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 							for _, key := range []string{"pr_merge", "bug_fix", "feature"} {
 								k := key
 								lbl := dagTemplateDisplayLabel(k, zh)
-								it := overlay.MenuItem{Key: k, Label: lbl, Icon: lucide.GitFork()}
+								it := overlay.MenuItem{Key: k, Label: lbl, Icon: kubai.GitFork()}
 								if s.workbench.dagTemplate == k {
-									it.Icon = lucide.Check()
+									it.Icon = kubai.Check()
 								}
 								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + k))
 								renderLiquidMenuItem(c, row, it, p)
@@ -1545,9 +1546,9 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 						} else {
 							for _, wf := range wfList {
 								w := wf
-								it := overlay.MenuItem{Key: w.ID, Label: w.Name, Icon: lucide.GitFork()}
+								it := overlay.MenuItem{Key: w.ID, Label: w.Name, Icon: kubai.GitFork()}
 								if s.workbench.dagTemplate == w.ID {
-									it.Icon = lucide.Check()
+									it.Icon = kubai.Check()
 								}
 								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + w.ID))
 								renderLiquidMenuItem(c, row, it, p)
@@ -1563,7 +1564,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 							newCustomLbl = "+ 新建空白自定义工作流"
 						}
 						newRow := ui.ButtonBase(c.Key("dag-tpl-new-custom"))
-						renderLiquidMenuItem(c, newRow, overlay.MenuItem{Key: "new", Label: newCustomLbl, Icon: lucide.Plus()}, p)
+						renderLiquidMenuItem(c, newRow, overlay.MenuItem{Key: "new", Label: newCustomLbl, Icon: kubai.Plus()}, p)
 						newRow.OnClick(func() {
 							s.workbench.dagTemplate = fmt.Sprintf("custom_%d", time.Now().Unix()%100000)
 							s.workbench.dagTplMenuOpen = false
@@ -1583,7 +1584,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 			agBtn.Children(func() {
 				runtimeLogo(c, cliLogoID(s.workbench.dagLeadAgent), 12.5)
 				ui.Text(c, leadName).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
-				ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
 			}).OnClick(func() {
 				s.workbench.dagAgentMenuOpen = !s.workbench.dagAgentMenuOpen
 			})
@@ -1598,9 +1599,9 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 							{"agy", "Antigravity (AGY)"},
 						} {
 							o := opt
-							ic := lucide.Bot()
+							ic := kubai.Bot()
 							if s.workbench.dagLeadAgent == o.key {
-								ic = lucide.Check()
+								ic = kubai.Check()
 							}
 							row := ui.ButtonBase(c.Key("dag-agent-opt-" + o.key))
 							renderLiquidMenuItem(c, row, overlay.MenuItem{Key: o.key, Label: o.name, Icon: ic}, p)
@@ -1628,7 +1629,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 				inBox.BorderColor(p.Accent)
 			}
 			inBox.Children(func() {
-				ui.Icon(c, lucide.Terminal()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 				ui.TextInputBase(c.Key("dag-goal-input"), &s.workbench.dagGoalDraft).
 					Placeholder(goalPH).PlaceholderColor(p.TextSubtle).
 					Label("DAG Workflow Goal").Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false).
@@ -1639,7 +1640,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 			lobeBtn(c, p, "dag-launch-lead-btn", startLbl, btnOpts{
 				Variant:  action.Primary,
 				Size:     ltheme.Small,
-				Icon:     lucide.Play(),
+				Icon:     kubai.Play(),
 				Loading:  s.workbench.dagLaunching,
 				Disabled: !s.connected || s.workbench.dagLaunching,
 			}).OnClick(s.launchDAGWithLeadAgent)
@@ -1647,7 +1648,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 			lobeBtn(c, p, "dag-run-judge", runJudgeLbl, btnOpts{
 				Variant:  action.Default,
 				Size:     ltheme.Small,
-				Icon:     lucide.Sparkles(),
+				Icon:     kubai.Sparkles(),
 				Loading:  s.workbench.judgeRunning,
 				Disabled: !s.connected || s.workbench.judgeRunning,
 			}).OnClick(func() {
@@ -1660,7 +1661,6 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 				s.call("judge.run_demo", struct{}{}, &out, func(err error) {
 					s.workbench.judgeRunning = false
 					if err != nil {
-						s.workbench.judgeErr = err.Error()
 						return
 					}
 					s.workbench.judgeResult = &out
@@ -1669,9 +1669,8 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 		})
 
 		if s.workbench.judgeErr != "" {
-			ui.Row(c).FillWidth().Padding(8, 16).Background(p.WarningSurface).BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.3)).Shrink(0).Children(func() {
-				ui.Text(c, s.workbench.judgeErr).FontSize(12).TextColor(p.Warning).Selectable()
-			})
+			s.pushErrorToast(s.workbench.judgeErr)
+			s.workbench.judgeErr = ""
 		}
 		if res := s.workbench.judgeResult; res != nil {
 			ui.Column(c.Key("dag-judge-trace-banner")).FillWidth().Padding(10, 16).Gap(6).Shrink(0).
@@ -1681,7 +1680,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 					ui.Text(c, fmt.Sprintf("最终路由结论: %s", res.FinalOutcome)).FontSize(12).FontWeight(620).TextColor(p.Text)
 					ui.Spacer(c)
 					cls := ui.ButtonBase(c.Key("dag-judge-close")).Label("Dismiss").Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
-					cls.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextSubtle) }).
+					cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextSubtle) }).
 						OnClick(func() { s.workbench.judgeResult = nil })
 				})
 				for _, st := range res.Steps {

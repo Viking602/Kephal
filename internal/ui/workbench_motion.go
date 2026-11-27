@@ -5,7 +5,7 @@ import (
 
 	"vortex/internal/app"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 )
 
@@ -174,8 +174,8 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 			label string
 			icon  *ui.SVG
 		}{
-			{false, "hdr-sw-gui", "GUI", lucide.MessageSquare()},
-			{true, "hdr-sw-cli", "CLI", lucide.Terminal()},
+			{false, "hdr-sw-gui", "GUI", kubai.MessageSquare()},
+			{true, "hdr-sw-cli", "CLI", kubai.Terminal()},
 		} {
 			o := opt
 			active := s.workbench.cliMode == o.cli && inBaseMode

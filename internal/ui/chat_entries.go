@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -29,7 +29,7 @@ func (s *desktop) thoughtCountChip(c *ui.Context, p palette, runtimeID, key stri
 	}
 	ui.Row(c.Key(key)).Height(20).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 		ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle.Alpha(0.60)).SingleLine().Shrink(0)
-		ui.Icon(c, lucide.Sparkles()).Size(11, 11).FontSize(11).TextColor(p.IconMuted).Shrink(0)
+		ui.Icon(c, kubai.Brain()).Size(12, 12).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 		ui.Text(c, lbl).FontSize(12).FontWeight(500).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
 	})
 }
@@ -47,7 +47,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 		ui.Column(c.Key(row.key)).FillWidth().Padding(14, 16).Radius(14).Gap(10).
 			Background(p.Surface).Border(1, p.Accent2.Alpha(0.45)).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, lucide.CircleHelp()).FontSize(16).TextColor(p.Accent2).Shrink(0)
+				ui.Icon(c, kubai.CircleHelp()).FontSize(16).TextColor(p.Accent2).Shrink(0)
 				ui.Text(c, s.tr("Needs reconciliation")+" · "+s.tr("Stopped when the application closed.")).
 					FontSize(13).FontWeight(640).TextColor(p.Text).Grow(1).MinWidth(0)
 				nebulaStatusPill(c, s.tr("Outcome unknown"), p.Accent2)
@@ -56,10 +56,10 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 				ui.Text(c, detail).FontSize(12.5).LineHeight(1.5).TextColor(p.TextMuted).Selectable()
 			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				nebulaGradientButton(c, p, "ack-reconcile", s.tr("I checked the worktree, resume queue."), lucide.Check(), 30, false, func() {
+				nebulaGradientButton(c, p, "ack-reconcile", s.tr("I checked the worktree, resume queue."), kubai.Check(), 30, false, func() {
 					s.changeRun("run.reconcile", run.ID)
 				})
-				nebulaSecondaryButton(c, p, "reconcile-term-"+run.ID, s.tr("Open terminal"), lucide.Terminal(), 30, false, func() {
+				nebulaSecondaryButton(c, p, "reconcile-term-"+run.ID, s.tr("Open terminal"), kubai.Terminal(), 30, false, func() {
 					s.prefs.ShowChecks = true
 					s.prefs.BottomTab = 1
 					s.openTerminal(t.ID)
@@ -71,7 +71,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 					skipBtn.Background(p.SurfaceHover)
 				}
 				skipBtn.Children(func() {
-					ui.Icon(c, lucide.SkipForward()).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
+					ui.Icon(c, kubai.SkipForward()).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
 					ui.Text(c, s.tr("Skip unconfirmed turn")).FontSize(12).TextColor(p.TextMuted).SingleLine()
 				}).OnClick(func() {
 					s.changeRun("run.reconcile", run.ID)
@@ -126,7 +126,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			avatar.Children(func() {
 				runtimeLogoTinted(c, t.Runtime, 13.5, p.Text)
 			})
-			ui.Icon(c, lucide.TriangleAlert()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.Warning).Shrink(0)
+			ui.Icon(c, kubai.TriangleAlert()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.Warning).Shrink(0)
 			ui.Text(c, agentTitle+" · "+s.state(run.State)).FontSize(12.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 		}
 		s.turnHooks(c, p, row.key, row.hooks, active)
@@ -205,7 +205,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			lobeBtn(c, p, "ack-reconcile", s.tr("Acknowledge unknown result"), btnOpts{
 				Variant: action.Default,
 				Size:    ltheme.Small,
-				Icon:    lucide.TriangleAlert(),
+				Icon:    kubai.TriangleAlert(),
 			}).OnClick(func() {
 				s.ask(s.tr("I inspected the worktree and want to unblock queued work."), func() {
 					s.changeRun("run.reconcile", run.ID)
@@ -247,7 +247,7 @@ func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []
 		if hovered || state.open {
 			icFg = p.Warning
 		}
-		ui.Icon(c, lucide.TriangleAlert()).FontSize(12.5).TextColor(icFg)
+		ui.Icon(c, kubai.TriangleAlert()).FontSize(12.5).TextColor(icFg)
 	})
 
 	panel := ui.PopoverBase(c.Key(key+"/warning-popover"), icon, &state.open, func(panel ui.Element) {
@@ -343,7 +343,7 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 						summary.Background(p.SurfaceHover.Alpha(0.75))
 					}
 					summary.Children(func() {
-						ui.Icon(c, lucide.Clock()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
+						ui.Icon(c, kubai.Clock()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
 						ui.Text(c, fmt.Sprintf("%d %s", len(queued), s.tr("queued messages"))).
 							FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine().Shrink(0)
 						if preview := strings.TrimSpace(strings.ReplaceAll(queued[0].Input, "\n", " ")); preview != "" {
@@ -389,7 +389,7 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 				}
 				btn.Children(func() {
 					ui.Text(c, toggleLbl).FontSize(12).TextColor(p.TextMuted).SingleLine()
-					ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0).Rotate(180 * expProg)
+					ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0).Rotate(180 * expProg)
 				}).OnClick(func() { v.queueCollapsed = !v.queueCollapsed })
 			})
 		}
@@ -402,7 +402,6 @@ func (s *desktop) queuedMessageItem(
 	bubbleBg, dashedBorder ui.Color,
 ) {
 	item := ui.Column(c.Key("queued-item-" + r.ID)).FillWidth().AlignItems(ui.End).Gap(4)
-	sentActive, sentProg := v.animateSentMessage(c, item, r.ID)
 	_, hasActive := s.active(t.ID)
 	// When a message was just sent on an idle thread, Claim() promotes it from Queued -> Dispatching
 	// within ~15ms. Render it directly in its settled solid user-bubble look during that brief window
@@ -413,7 +412,8 @@ func (s *desktop) queuedMessageItem(
 		if seamlessImmediate {
 			txt := strings.TrimSpace(r.Input)
 			hasAtts := len(r.Attachments) > 0
-			bubble := ui.Column(c).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+			bubble := ui.Column(c.Key("queued-imm-" + r.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+			sentActive, sentProg := v.animateSentMessage(c, bubble, r.ID)
 			sheenRad := float32(18)
 			if p.Spring && !p.Dark {
 				sheenRad = 14
@@ -514,8 +514,9 @@ func (s *desktop) queuedMessageItem(
 		// Dashed rounded queued message bubble
 		qTxt := strings.TrimSpace(r.Input)
 		qHasAtts := len(r.Attachments) > 0
-		qBubble := ui.Column(c).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
+		qBubble := ui.Column(c.Key("queued-bub-"+r.ID)).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
 			Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed)
+		sentActive, sentProg := v.animateSentMessage(c, qBubble, r.ID)
 		qRad := float32(18)
 		if qHasAtts && qTxt == "" && len(r.Skills) == 0 {
 			qBubble.Padding(6).Radius(14)
@@ -543,7 +544,11 @@ func (s *desktop) queuedMessageItem(
 		})
 
 		// Subtle right-aligned inline action bar: [HH:MM] [↑ Send now] [✎] [×]
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4).Children(func() {
+		qActions := ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4)
+		if sentActive && sentProg < 0.78 {
+			qActions.Opacity(0)
+		}
+		qActions.Children(func() {
 			if timestamp != "" {
 				ui.Text(c, timestamp).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Margin(0, 4, 0, 0)
 			}
@@ -557,7 +562,7 @@ func (s *desktop) queuedMessageItem(
 				fg = p.Text
 			}
 			sendNow.Children(func() {
-				ui.Icon(c, lucide.ArrowUp()).FontSize(12).TextColor(fg).Shrink(0)
+				ui.Icon(c, kubai.ArrowUp()).FontSize(12).TextColor(fg).Shrink(0)
 				ui.Text(c, s.tr("Send now")).FontSize(12).FontWeight(500).TextColor(fg).SingleLine()
 			}).OnClick(func() { s.promoteQueued(t, r) })
 			overlay.Tooltip(c, sendNow, sendNowTip, overlay.TooltipProps{})
@@ -570,7 +575,7 @@ func (s *desktop) queuedMessageItem(
 				editFg = p.Text
 			}
 			editBtn.Children(func() {
-				ui.Icon(c, lucide.Pencil()).FontSize(12.5).TextColor(editFg)
+				ui.Icon(c, kubai.Pencil()).FontSize(12.5).TextColor(editFg)
 			}).OnClick(func() { s.startEditQueued(v, r) })
 			overlay.Tooltip(c, editBtn, s.tr("Edit"), overlay.TooltipProps{})
 
@@ -582,7 +587,7 @@ func (s *desktop) queuedMessageItem(
 				delFg = p.Danger
 			}
 			delBtn.Children(func() {
-				ui.Icon(c, lucide.X()).FontSize(13).TextColor(delFg)
+				ui.Icon(c, kubai.X()).FontSize(13).TextColor(delFg)
 			}).OnClick(func() { s.cancelQueued(t, r) })
 			overlay.Tooltip(c, delBtn, s.tr("Remove from queue"), overlay.TooltipProps{})
 		})
@@ -720,13 +725,13 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			// Shrink-wrapped bubble + reserved copy footer row so hovering ONLY the bubble
 			// fades in the copy icon smoothly with zero vertical layout shift.
 			bubbleWrap := ui.Column(c.Key("user-wrap-" + e.ID)).AlignItems(ui.End).MaxWidth(580).Gap(0)
-			sentActive, sentProg := v.animateSentMessage(c, bubbleWrap, e.RunID)
-			promoteActive, promoteProg := false, float32(1)
-			if !sentActive {
-				promoteActive, promoteProg = v.animateQueuePromotion(c, bubbleWrap, e.RunID)
-			}
 			bubbleWrap.Children(func() {
-				bubble := ui.Column(c).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+				bubble := ui.Column(c.Key("user-bub-" + e.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+				sentActive, sentProg := v.animateSentMessage(c, bubble, e.RunID)
+				promoteActive, promoteProg := false, float32(1)
+				if !sentActive {
+					promoteActive, promoteProg = v.animateQueuePromotion(c, bubble, e.RunID)
+				}
 				sheenRad := float32(18)
 				if p.Spring && !p.Dark {
 					sheenRad = 14
@@ -825,7 +830,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		})
 
 	case "reasoning":
-		s.reasoningBlock(c, p, t, v, reasoningRowEntries(row), isRunActive)
+		s.reasoningBlock(c, p, t, v, reasoningRowEntries(row), isRunActive, true)
 
 	case "assistant":
 		if strings.TrimSpace(e.Text) == "" {
@@ -941,7 +946,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					if showUsage {
 						if m.TokensPerSec > 0 {
 							ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-								ui.Icon(c, lucide.Activity()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+								ui.Icon(c, kubai.Activity()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 								ui.Text(c, formatSpeedTPS(m.TokensPerSec)).FontFeatures("tnum").
 									FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 							})
@@ -1012,7 +1017,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(0, 2).Children(func() {
 				if m.TokensPerSec > 0 {
 					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-						ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.Success).Shrink(0)
+						ui.Icon(c, kubai.Activity()).FontSize(11.5).TextColor(p.Success).Shrink(0)
 						ui.Text(c, formatSpeedTPS(m.TokensPerSec)).FontFeatures("tnum").
 							FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 					})
@@ -1056,18 +1061,30 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 
 	case "steer":
 		steerWrap := ui.Column(c.Key("steer-" + e.ID)).FillWidth().AlignItems(ui.End).Gap(4)
-		promoteActive, promoteProg := v.animateQueuePromotion(c, steerWrap, e.ID)
 		steerWrap.Children(func() {
-			steerBubble := ui.Column(c).MaxWidth(580).Padding(9, 14).Radius(18).
+			steerBubble := ui.Column(c.Key("steer-bub-"+e.ID)).MaxWidth(580).Padding(9, 14).Radius(18).
 				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32))
-			if promoteActive && !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
-				paintBubbleLaunchSheen(steerBubble, p, 18, promoteProg, true)
+			sentActive, sentProg := v.animateSentSteer(c, steerBubble, e.RunID, e.Text)
+			promoteActive, promoteProg := false, float32(1)
+			if !sentActive {
+				promoteActive, promoteProg = v.animateQueuePromotion(c, steerBubble, e.ID)
+			}
+			if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
+				if promoteActive {
+					paintBubbleLaunchSheen(steerBubble, p, 18, promoteProg, true)
+				} else if sentActive {
+					paintBubbleLaunchSheen(steerBubble, p, 18, sentProg, false)
+				}
 			}
 			steerBubble.Children(func() {
 				ui.Text(c, strings.TrimSpace(e.Text)).FontSize(13.5).LineHeight(1.5).TextColor(p.Text).Selectable()
 			})
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4).Children(func() {
-				ui.Icon(c, lucide.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
+			steerMeta := ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4)
+			if sentActive && sentProg < 0.78 {
+				steerMeta.Opacity(0)
+			}
+			steerMeta.Children(func() {
+				ui.Icon(c, kubai.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
 				ui.Text(c, s.tr("Steering message")).FontSize(11.5).FontWeight(540).TextColor(p.Accent).SingleLine()
 				if e.Status != "" {
 					stCol := p.TextSubtle
@@ -1098,7 +1115,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			if fromRT != "" {
 				runtimeLogo(c, fromRT, 12)
 				ui.Text(c, runtimeName(fromRT)).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
-				ui.Icon(c, lucide.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, kubai.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 			}
 			if toRT != "" {
 				runtimeLogo(c, toRT, 12)
@@ -1140,20 +1157,20 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 	detail := strings.TrimSpace(s.tr(strings.TrimSpace(e.Text)))
 	detail = strings.TrimRight(detail, "。.")
 
-	iconSVG := lucide.Info()
+	iconSVG := kubai.Info()
 	accent := p.TextMuted
 	switch state {
 	case domain.Failed:
-		iconSVG = lucide.CircleAlert()
+		iconSVG = kubai.CircleAlert()
 		accent = p.Danger
 	case domain.Interrupted, domain.NeedsReconcile:
-		iconSVG = lucide.CircleStop()
+		iconSVG = kubai.CircleStop()
 		accent = p.Warning
 	case domain.Cancelled:
-		iconSVG = lucide.CircleSlash()
+		iconSVG = kubai.CircleSlash()
 		accent = p.TextMuted
 	case domain.Completed:
-		iconSVG = lucide.CircleCheck()
+		iconSVG = kubai.CircleCheck()
 		accent = p.Success
 	}
 
@@ -1168,7 +1185,7 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 			BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.80)).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-					ui.Icon(c, lucide.CircleAlert()).Size(14, 14).FontSize(14).TextColor(p.FailAccent).Shrink(0)
+					ui.Icon(c, kubai.CircleAlert()).Size(14, 14).FontSize(14).TextColor(p.FailAccent).Shrink(0)
 				})
 				ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseError, s.isZH())).
@@ -1184,7 +1201,7 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 						retryBtn.Background(p.SurfaceHover)
 					}
 					retryBtn.Children(func() {
-						ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
+						ui.Icon(c, kubai.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
 						ui.Text(c, s.tr("Retry")).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
 					}).OnClick(func() {
 						v.draft = retryInput
@@ -1208,7 +1225,7 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 		// Flat borderless interrupted trace row (no pill card).
 		ui.Row(c.Key("interrupted-card-"+e.ID)).FillWidth().Height(30).Padding(0, 4).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-				ui.Icon(c, lucide.CirclePause()).Size(14, 14).FontSize(14).TextColor(p.TextMuted).Shrink(0)
+				ui.Icon(c, kubai.CirclePause()).Size(14, 14).FontSize(14).TextColor(p.TextMuted).Shrink(0)
 			})
 			ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseInterrupted, s.isZH())).
 				FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()

@@ -9,7 +9,7 @@ import (
 	"vortex/internal/domain"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
@@ -343,8 +343,8 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 						}
 						sidebarIconBtn(c, p, key, title, "", icon, false, disabled).OnClick(onClick)
 					}
-					navBtn("nav-back", s.tr("Back"), lucide.ChevronLeft(), !s.canNavBack(), s.navBack)
-					navBtn("nav-forward", s.tr("Forward"), lucide.ChevronRight(), !s.canNavForward(), s.navForward)
+					navBtn("nav-back", s.tr("Back"), kubai.ChevronLeft(), !s.canNavBack(), s.navBack)
+					navBtn("nav-forward", s.tr("Forward"), kubai.ChevronRight(), !s.canNavForward(), s.navForward)
 				})
 			})
 
@@ -388,7 +388,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 						}}, 10)
 					})
 					nb.Children(func() {
-						ui.Icon(c, lucide.SquarePen()).FontSize(15).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
+						ui.Icon(c, kubai.SquarePen()).FontSize(15).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
 						ui.Text(c, s.tr("New session")).FontSize(13).FontWeight(620).TextColor(ui.Hex("#FFFFFF")).SingleLine().Grow(1)
 						nebulaKbd(c, shortcut("N"), ui.Hex("#FFFFFF"), ui.Hex("#FFFFFF").Alpha(0.34))
 					}).OnClick(openNewSession)
@@ -402,7 +402,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 					searchRow.BorderColor(p.BorderStrong)
 				}
 				searchRow.Children(func() {
-					ui.Icon(c, lucide.Search()).FontSize(14).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.Search()).FontSize(14).TextColor(p.TextSubtle).Shrink(0)
 					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
 						Placeholder(s.tr("Search sessions or commands…")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
@@ -416,7 +416,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 						if clr.Hovered() {
 							clr.Background(p.SurfaceHover)
 						}
-						clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11.5).TextColor(p.TextMuted) }).
+						clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextMuted) }).
 							OnClick(func() { s.search = ""; s.searchFocus = true })
 					} else {
 						nebulaKbd(c, shortcut("K"), p.TextMuted, p.Border)
@@ -437,7 +437,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				if addBtn.Hovered() {
 					addBtn.Background(p.SurfaceHover)
 				}
-				addBtn.Children(func() { ui.Icon(c, lucide.FolderPlus()).FontSize(13).TextColor(p.TextSubtle) }).OnClick(s.pickProject)
+				addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(13).TextColor(p.TextSubtle) }).OnClick(s.pickProject)
 				overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
 			})
 			if len(projects) > 0 {
@@ -489,7 +489,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 							ui.Text(c, s.tr("No projects yet.")).FontSize(13).FontWeight(580).TextColor(p.Text)
 							ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
 								FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
-							nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), lucide.FolderPlus(), 28, !s.connected, s.pickProject)
+							nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), kubai.FolderPlus(), 28, !s.connected, s.pickProject)
 						})
 						return
 					}
@@ -499,7 +499,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 							msg = s.tr("No matching sessions.")
 						}
 						ui.Box(c.Key("sb-empty-state")).FillWidth().Transition(sidebarGroupHeaderTransition(p, reduceMotion)).Children(func() {
-							nebulaEmptyState(c, p, lucide.Search(), msg, "", "", nil)
+							nebulaEmptyState(c, p, kubai.Search(), msg, "", "", nil)
 						})
 						return
 					}
@@ -536,11 +536,11 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 					themeTip = s.tr("Switch to light mode")
 				}
 				var narrowThemeBtn ui.Element
-				narrowThemeBtn = sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", lucide.Contrast(), false, false)
+				narrowThemeBtn = sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", kubai.Contrast(), false, false)
 				narrowThemeBtn.OnClick(func() {
 					s.toggleAppearanceFrom(c, p, narrowThemeBtn.Bounds())
 				})
-				sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+comma", lucide.SlidersHorizontal(), false, false).
+				sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+comma", kubai.SlidersHorizontal(), false, false).
 					OnClick(func() { s.openSettings(-1, "") })
 			})
 		})
@@ -836,7 +836,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	title := func(weight int, fg ui.Color) {
 		if s.titleGenInFlight[t.ID] {
 			ui.Row(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
-				ic := ui.Icon(c, lucide.Sparkles()).FontSize(11).TextColor(p.Accent).Shrink(0)
+				ic := ui.Icon(c, kubai.Sparkles()).FontSize(11).TextColor(p.Accent).Shrink(0)
 				if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
 					pulse := ic.Loop("title-gen-pulse", 1400*time.Millisecond, ui.Linear)
 					ic.Opacity(0.55 + 0.45*float32(math.Sin(float64(pulse)*2*math.Pi)*0.5+0.5))
@@ -869,7 +869,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 					if settleBtn.Hovered() {
 						settleBtn.Background(p.SurfaceHover)
 					}
-					settleBtn.Children(func() { ui.Icon(c, lucide.Archive()).FontSize(12.5).TextColor(p.TextMuted) })
+					settleBtn.Children(func() { ui.Icon(c, kubai.Archive()).FontSize(12.5).TextColor(p.TextMuted) })
 					overlay.Tooltip(c, settleBtn, s.tr("Settle session"), overlay.TooltipProps{})
 					if settleBtn.Clicked() {
 						actionClicked = true
@@ -884,7 +884,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 					if tr.Clicked() {
 						actionClicked = true
 					}
-					tr.Children(func() { ui.Icon(c, lucide.Ellipsis()).FontSize(12.5).TextColor(p.TextMuted) })
+					tr.Children(func() { ui.Icon(c, kubai.Ellipsis()).FontSize(12.5).TextColor(p.TextMuted) })
 				})
 				if key != "" {
 					actionClicked = true
@@ -917,8 +917,12 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	}
 
 	tileTr := sidebarTileTransition(p, reduceMotion)
-	iconFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 0.82, 0)
+	iconFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 0.72, 0)
 	subFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 1, 3)
+	if !reduceMotion && p.Transition.Duration >= 0 {
+		subFadeTr.Enter.Collapse = true
+		subFadeTr.Exit.Collapse = true
+	}
 	progTr := sidebarProgressTransition(p, reduceMotion)
 	showBranch := where != "" && where != projName
 	hasExtras := len(subs) > 0 || t.TaskID != ""
@@ -928,24 +932,46 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
 			// Compact 2-line row: persistent Agent tile + full-width Title & calm inline metadata subline.
 			ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
-				// Persistent icon tile smoothly morphs 30×30 live orb tile <-> 26×26 stopped brand square.
+				// Persistent icon tile smoothly morphs 30×30 circular live theme ring <-> 26×26 stopped brand square.
 				tile := ui.Box(c.Key("sb-tile-" + t.ID)).Center().Shrink(0).Transition(tileTr)
+				targetRad := float32(8)
 				if live {
-					tile.Size(30, 30).Radius(10).Margin(0, 0).
-						Background(spec.Acc.Alpha(0.13)).Border(1, spec.Acc.Alpha(0.27))
-					if working {
-						tile.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-							var rot float64
-							if !reduceMotion {
-								pt.AnimationFrameRate(24)
-								rot = float64(pt.Now().UnixMilli()%1600) / 1600.0 * 2 * math.Pi
-							}
-							cx, cy := r.X+r.W/2, r.Y+r.H/2
-							rad := r.W/2 + 1.5
-							paintOrbArc(pt, cx, cy, rad, rad, float32(rot), float32(math.Pi*1.15), 2.0, p.RunAccent)
-							paintOrbArc(pt, cx, cy, rad, rad, float32(rot+math.Pi*1.15), float32(math.Pi*0.85), 2.0, p.Primary.Alpha(0.75))
-						})
+					targetRad = 15
+				}
+				ringTarget := float32(0)
+				if live && working {
+					ringTarget = 1
+				}
+				var tileRad, ringOp float32
+				if reduceMotion || p.Transition.Duration < 0 {
+					tileRad = tile.Jump("sb-tile-rad", targetRad)
+					ringOp = clampF32(tile.Jump("sb-ring-op", ringTarget), 0, 1)
+				} else {
+					tileRad = tile.AnimateTo("sb-tile-rad", targetRad, ui.Animation{Duration: 240 * time.Millisecond, Ease: motion.SoftEase})
+					ringOp = clampF32(tile.AnimateTo("sb-ring-op", ringTarget, ui.Animation{Duration: 260 * time.Millisecond, Ease: motion.SoftEase}), 0, 1)
+				}
+
+				type sbRingState struct {
+					angle    float64
+					lastTick time.Time
+				}
+				ringSt := ui.Local(tile, "sb-ring-st", func() sbRingState { return sbRingState{} })
+
+				if live {
+					liveTint := p.Primary
+					if phase == phaseApproval || phase == phaseConfirm {
+						liveTint = p.WaitAccent
+					} else if phase == phaseError {
+						liveTint = p.FailAccent
 					}
+					tileBgAlpha := float32(0.09)
+					tileBdAlpha := float32(0.22)
+					if p.Dark {
+						tileBgAlpha = 0.14
+						tileBdAlpha = 0.28
+					}
+					tile.Size(30, 30).Radius(tileRad).Margin(0, 0).
+						Background(liveTint.Alpha(tileBgAlpha)).Border(1, liveTint.Alpha(tileBdAlpha))
 				} else {
 					tileBg := spec.Acc2.Alpha(0.09)
 					tileBd := ui.Transparent
@@ -956,22 +982,64 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 						tileBg = ui.RGBA(255, 255, 255, 0.06).Mix(spec.Acc2, 0.10)
 						tileBd = ui.RGBA(255, 255, 255, 0.07)
 					}
-					tile.Size(26, 26).Radius(8).Margin(0, 2).
+					tile.Size(26, 26).Radius(tileRad).Margin(0, 2).
 						Background(tileBg).Border(1, tileBd)
 				}
+				tile.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+					if ringOp <= 0.01 {
+						ringSt.lastTick = time.Time{}
+						return
+					}
+					now := pt.Now()
+					if !reduceMotion {
+						if !ringSt.lastTick.IsZero() {
+							dt := now.Sub(ringSt.lastTick).Seconds()
+							if dt > 0 && dt < 0.25 {
+								// Smooth 2.0s orbit with gentle elastic cadence (zero modulo jump)
+								ringSt.angle = math.Mod(ringSt.angle+dt*math.Pi, 2*math.Pi)
+							}
+						}
+						ringSt.lastTick = now
+						pt.AnimationFrameRate(60)
+					} else {
+						ringSt.lastTick = time.Time{}
+					}
+					cx, cy := r.X+r.W/2, r.Y+r.H/2
+					rad := r.W/2 + 0.5
+					arcPrim := p.RunAccent
+					arcSec := p.Primary
+					if p.Spring {
+						arcSec = p.Accent2
+					} else if p.Nebula {
+						arcPrim = p.Primary
+						arcSec = p.Accent
+					}
+					// Twin-orbit rounded arcs with crisp breathing gaps on both ends (zero overlap dot)
+					// that smoothly sweep in/out with ringOp on idle <-> running <-> waiting transitions.
+					breath := 0.0
+					if !reduceMotion {
+						breath = 0.07 * math.Sin(ringSt.angle*2.0)
+					}
+					sweepK := ui.EaseOut(ringOp)
+					primSweep := float32((0.96*math.Pi + breath*math.Pi) * float64(sweepK))
+					secSweep := float32((0.56*math.Pi - breath*0.6*math.Pi) * float64(sweepK))
+					paintOrbArc(pt, cx, cy, rad, rad, float32(ringSt.angle), primSweep, 1.85, arcPrim.Alpha(ringOp))
+					paintOrbArc(pt, cx, cy, rad, rad, float32(ringSt.angle+1.20*math.Pi), secSweep, 1.85, arcSec.Alpha(0.68*ringOp))
+				})
 				tile.Children(func() {
 					if live {
-						ui.Box(c.Key("sb-orb-wrap-" + t.ID)).Center().Transition(iconFadeTr).Children(func() {
-							agentOrb(c, "card-orb-"+t.ID, t.Runtime, phase, 26, running, agentOrbOpts{
+						ui.Box(c.Key("sb-orb-wrap-" + t.ID)).Absolute().Fill().Center().Transition(iconFadeTr).Children(func() {
+							agentOrb(c, "card-orb-"+t.ID, t.Runtime, phase, 17, running, agentOrbOpts{
 								Effort:       s.effectiveThreadEffort(t),
 								Dark:         p.Dark,
+								Theme:        p,
 								ReduceMotion: reduceMotion,
 								DisableAura:  true,
 								StartMark:    true,
 							}, ui.Element{}, 0, 0)
 						})
 					} else {
-						ui.Box(c.Key("sb-logo-wrap-" + t.ID)).Center().Transition(iconFadeTr).Children(func() {
+						ui.Box(c.Key("sb-logo-wrap-" + t.ID)).Absolute().Fill().Center().Transition(iconFadeTr).Children(func() {
 							if hasBrandLogo(t.Runtime) {
 								runtimeLogoTinted(c, t.Runtime, 13, spec.LogoMono)
 								return
@@ -1003,7 +1071,10 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 						})
 						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
 							ui.Row(c).Grow(1).MinWidth(0).Gap(5.5).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, label).FontSize(11).FontWeight(600).TextColor(hue).SingleLine().Shrink(0)
+								stLbl := ui.Text(c.Key("sb-status-lbl-"+t.ID), label).FontSize(11).FontWeight(600).TextColor(hue).SingleLine().Shrink(0)
+								if !reduceMotion && p.Transition.Duration >= 0 {
+									stLbl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 240 * time.Millisecond, Ease: ui.EaseOut}})
+								}
 								liveBranch := where
 								if hasExtras {
 									// Keep task/subagent live rows crisp by prioritizing status + project + badge.

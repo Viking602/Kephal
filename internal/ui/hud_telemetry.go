@@ -8,7 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 
@@ -569,7 +569,7 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 			button.Children(func() {
 				ui.Text(c, value).Font(p.CodeFont).FontFeatures("tnum").
 					FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
-				ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Rotate(180 * prog)
+				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Rotate(180 * prog)
 			}).OnClick(func() { s.contextWindowOptionsOpen = !s.contextWindowOptionsOpen })
 		})
 
@@ -648,9 +648,10 @@ func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread
 	pill.Children(func() {
 		if running || phase == phaseApproval || phase == phaseConfirm || state == domain.Failed || state == domain.Interrupted {
 			settledStatic := !running && (state == domain.Failed || state == domain.Interrupted)
-			agentOrb(c, "comp-orb-"+t.ID, t.Runtime, phase, 11.5, running, agentOrbOpts{
+			agentOrb(c, "comp-orb-"+t.ID, t.Runtime, phase, 13.5, running, agentOrbOpts{
 				Effort:       s.effectiveThreadEffort(t),
 				Dark:         p.Dark,
+				Theme:        p,
 				ReduceMotion: reduceMotion,
 				DisableAura:  true,
 				UseFixedTime: settledStatic,
@@ -688,7 +689,7 @@ func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread
 				ui.Text(c, statusLabel).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
 			}
 		} else {
-			ui.Icon(c, lucide.Activity()).FontSize(11.5).TextColor(p.IconMuted.Alpha(0.85)).Shrink(0)
+			ui.Icon(c, kubai.Activity()).FontSize(11.5).TextColor(p.IconMuted.Alpha(0.85)).Shrink(0)
 			// Compact scannable idle metrics: [9.4M · 18 tok/s · ● 命中 99.0%] or [6 轮 · 81 步]
 			shownPrimary := false
 			if st.TotalTokens > 0 {
@@ -731,9 +732,9 @@ func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread
 			}
 		}
 
-		chev := lucide.ChevronDown()
+		chev := kubai.ChevronDown()
 		if !popDown {
-			chev = lucide.ChevronUp()
+			chev = kubai.ChevronUp()
 		}
 		ui.Icon(c, chev).FontSize(10.5).TextColor(p.IconMuted.Alpha(0.75)).Shrink(0)
 	}).OnClick(func() {
@@ -768,7 +769,7 @@ func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread
 			ui.Column(c).FillWidth().Padding(14, 15, 13, 15).Gap(10).Children(func() {
 				// Header
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Icon(c, lucide.Activity()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+					ui.Icon(c, kubai.Activity()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 					ui.Text(c, s.tr("Turn telemetry")).FontSize(13.5).FontWeight(650).TextColor(p.Text).Grow(1)
 					meta := fmt.Sprintf("%d turns · %d steps", max(st.Turns, 1), st.Steps)
 					if zh {
@@ -1058,9 +1059,10 @@ func (s *desktop) sidebarRunningCard(c *ui.Context, p palette, t domain.Thread, 
 		// Row 1 (fixed 22px): Live Brand 3D Thinking Orb + Title + elapsed/relative time
 		sbPhase := s.threadOrbPhase(t, domain.Running)
 		ui.Row(c).FillWidth().Height(22).AlignItems(ui.Center).Gap(7).Children(func() {
-			agentOrb(c, "sb-run-orb-"+t.ID, t.Runtime, sbPhase, 20, true, agentOrbOpts{
+			agentOrb(c, "sb-run-orb-"+t.ID, t.Runtime, sbPhase, 18, true, agentOrbOpts{
 				Effort:       sbEffort,
 				Dark:         p.Dark,
+				Theme:        p,
 				ReduceMotion: reduceMotion || s.prefs.ReduceMotion,
 				DisableAura:  true,
 				StartMark:    true,

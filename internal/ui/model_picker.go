@@ -11,7 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -225,7 +225,7 @@ func (s *desktop) serviceTiersForModel(rt, modelID string) []speedTierSpec {
 				return sp
 			}
 		}
-		return speedTierSpec{tier: tier, label: liveName, desc: liveDesc, icon: lucide.Gauge()}
+		return speedTierSpec{tier: tier, label: liveName, desc: liveDesc, icon: kubai.Gauge()}
 	}
 	if found {
 		if len(target.ServiceTiers) == 0 {
@@ -350,7 +350,7 @@ func (s *desktop) modelSelectorPill(
 		if fullWidth {
 			lbl.Grow(1)
 		}
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 	})
 
 	if disabled {
@@ -413,7 +413,7 @@ func (s *desktop) modelSelectorPill(
 					if len(models) == 0 {
 						if s.isProbingRuntime(runtimeID) {
 							ui.Row(c).FillWidth().Padding(10, 8).Gap(8).AlignItems(ui.Center).Children(func() {
-								spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(13).TextColor(p.Accent).Shrink(0)
 								spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 								ui.Text(c, s.tr("Loading models…")).FontSize(12).TextColor(p.TextMuted)
 							})
@@ -478,48 +478,10 @@ func (s *desktop) modelSelectorPill(
 	})
 }
 
-type sparkleNode struct {
-	fx, fy   float32 // normalized position inside track
-	rad      float32 // base particle radius
-	alpha    float32 // peak opacity
-	speedMul float64 // parallax drift multiplier
-	freq     float64 // breathing / twinkle frequency
-	phase    float64 // initial phase offset
-	hero     bool    // hero 4-point star / bright firefly / lead data glint
-	lane     int     // discrete vertical lane for Codex precision data stream
-}
-
-// sparkleField defines 18 harmoniously spaced, non-clumping celestial/firefly/data-stream points.
-// Earlier indices wake up first so higher thinking levels smoothly illuminate richer constellations.
-var sparkleField = []sparkleNode{
-	// Core sparse points (visible gently even at Low / Medium)
-	{fx: 0.14, fy: 0.48, rad: 1.35, alpha: 0.92, speedMul: 0.92, freq: 2.0, phase: 0.4, hero: true, lane: 1},
-	{fx: 0.26, fy: 0.34, rad: 1.20, alpha: 0.84, speedMul: 0.74, freq: 2.5, phase: 2.1, hero: false, lane: 0},
-	{fx: 0.42, fy: 0.64, rad: 1.40, alpha: 0.94, speedMul: 1.10, freq: 1.8, phase: 3.9, hero: true, lane: 2},
-	// Medium tier awakening
-	{fx: 0.08, fy: 0.62, rad: 1.05, alpha: 0.78, speedMul: 0.68, freq: 2.8, phase: 1.2, hero: false, lane: 2},
-	{fx: 0.56, fy: 0.38, rad: 1.25, alpha: 0.86, speedMul: 0.86, freq: 2.2, phase: 4.6, hero: false, lane: 0},
-	{fx: 0.72, fy: 0.56, rad: 1.15, alpha: 0.82, speedMul: 1.02, freq: 2.6, phase: 0.8, hero: false, lane: 1},
-	{fx: 0.84, fy: 0.34, rad: 1.35, alpha: 0.92, speedMul: 0.90, freq: 2.1, phase: 5.2, hero: true, lane: 0},
-	// High tier awakening
-	{fx: 0.27, fy: 0.44, rad: 1.45, alpha: 0.94, speedMul: 1.16, freq: 1.9, phase: 2.8, hero: true, lane: 1},
-	{fx: 0.62, fy: 0.70, rad: 1.25, alpha: 0.86, speedMul: 0.94, freq: 2.3, phase: 1.5, hero: false, lane: 2},
-	{fx: 0.91, fy: 0.36, rad: 1.05, alpha: 0.76, speedMul: 0.80, freq: 2.9, phase: 4.1, hero: false, lane: 0},
-	{fx: 0.14, fy: 0.68, rad: 0.90, alpha: 0.66, speedMul: 0.56, freq: 3.2, phase: 3.3, hero: false, lane: 2},
-	{fx: 0.49, fy: 0.56, rad: 1.35, alpha: 0.92, speedMul: 1.08, freq: 2.1, phase: 0.2, hero: true, lane: 1},
-	// XHigh / Max / Ultra full brilliance awakening
-	{fx: 0.76, fy: 0.28, rad: 1.10, alpha: 0.82, speedMul: 0.88, freq: 2.7, phase: 5.7, hero: false, lane: 0},
-	{fx: 0.05, fy: 0.56, rad: 0.85, alpha: 0.62, speedMul: 0.52, freq: 2.4, phase: 1.9, hero: false, lane: 1},
-	{fx: 0.39, fy: 0.40, rad: 0.95, alpha: 0.72, speedMul: 0.76, freq: 3.0, phase: 4.8, hero: false, lane: 0},
-	{fx: 0.67, fy: 0.56, rad: 1.45, alpha: 0.96, speedMul: 1.22, freq: 1.7, phase: 2.4, hero: true, lane: 1},
-	{fx: 0.86, fy: 0.48, rad: 1.00, alpha: 0.78, speedMul: 0.96, freq: 2.6, phase: 0.9, hero: false, lane: 1},
-	{fx: 0.23, fy: 0.26, rad: 0.88, alpha: 0.64, speedMul: 0.64, freq: 3.3, phase: 3.6, hero: false, lane: 0},
-}
-
-// effortSliderState retains continuous pointer-drag progress and smoothly
-// integrated particle travel distance per slider instance so dragging feels
-// fluid, switching Codex/Claude/AGY & thinking levels animates smoothly, and
-// idle periods settle cleanly to 0 FPS once kinetic bursts finish.
+// effortSliderState retains continuous pointer-drag progress and smooth
+// luminous sheen phase per slider instance so dragging feels fluid, switching
+// Codex/Claude/AGY & thinking levels animates smoothly, and idle/ReduceMotion
+// periods render cleanly with zero particles.
 type effortSliderState struct {
 	rawVal         float64
 	wasDragging    bool
@@ -528,7 +490,7 @@ type effortSliderState struct {
 	lastSpeed      domain.ServiceTier
 	lastRuntime    string
 	lastCount      int
-	particleDist   float64
+	wavePhase      float64
 	lastAnimAt     time.Time
 	kineticUntil   time.Time
 	speedRate      float64
@@ -569,7 +531,7 @@ func (s *desktop) effortSliderStateFor(key string, idx int, level domain.EffortL
 			lastLevel:    level,
 			lastSpeed:    speed,
 			lastCount:    count,
-			particleDist: 0.14,
+			wavePhase:    0.14,
 		}
 		s.effortSliders[key] = st
 	}
@@ -1325,54 +1287,45 @@ func (s *desktop) tactileEffortSliderStyled(
 		return
 	}
 
-	// Deep, pure-flat per-agent night-sky palette that visibly deepens & enriches from 低 -> 极高 -> Ultra!
+	// Theme-adaptive pure-flat capsule spectrum that follows the active Vortex theme
+	// (FireFly emerald-teal + champagne-gold, Nebula violet + cyan, Light & Dark)
+	// and deepens cleanly from Low -> High -> Ultra with zero hardcoded off-theme colors.
 	intelFrac := clampF32(animFrac, 0, 1)
+	themeCols := resolveKubaiThemeColors(p, p.Dark, phaseThinking)
+	themeRun := resolveKubaiThemeColors(p, p.Dark, phaseToolShell)
 	activeDeepColors := func() (startCol, midCol, endCol, coreCol ui.Color) {
-		// Curated deep pure-flat 3-stop spectrum per agent:
-		// Codex:  Deep Obsidian Forest-Emerald
-		// Claude: Deep Velvet Espresso-Amber
-		// AGY:    Deep Midnight Sapphire-Violet Cosmos
-		codexS, codexM, codexE := ui.Hex("#021F1A"), ui.Hex("#065F46"), ui.Hex("#0F766E")
-		claudeS, claudeM, claudeE := ui.Hex("#260E07"), ui.Hex("#7C2D12"), ui.Hex("#B45309")
-		agyS, agyM, agyE := ui.Hex("#080E2B"), ui.Hex("#1E1B5E"), ui.Hex("#4338CA")
+		anchor := ui.Hex("#18202D")
 		if p.Dark {
-			codexS, codexM, codexE = ui.Hex("#04241E"), ui.Hex("#065F46"), ui.Hex("#10B981")
-			claudeS, claudeM, claudeE = ui.Hex("#2B1109"), ui.Hex("#8A3416"), ui.Hex("#D97706")
-			agyS, agyM, agyE = ui.Hex("#0B1130"), ui.Hex("#262270"), ui.Hex("#4F46E5")
+			anchor = ui.Hex("#0E131D")
 		}
+		baseS := anchor.Mix(themeCols.Primary, 0.34)
+		baseM := themeCols.Primary.Mix(anchor, 0.26)
+		baseE := themeCols.Primary.Mix(themeCols.Secondary, 0.48)
 
-		// Smoothly blend the 3 agent palettes via spring weights
-		wSum := max(float32(0.001), codexW+claudeW+agyW)
-		mix3 := func(c1, c2, c3 ui.Color) ui.Color {
-			c12 := c1.Mix(c2, claudeW/max(float32(0.001), codexW+claudeW))
-			return c12.Mix(c3, agyW/wSum)
-		}
-		rtStart := mix3(codexS, claudeS, agyS)
-		rtMid := mix3(codexM, claudeM, agyM)
-		rtEnd := mix3(codexE, claudeE, agyE)
-
-		// Low starts calm deep slate-tinted; rising intelligence deepens & charges the full sky!
-		lowBase := ui.Hex("#2D3548").Mix(rtMid, 0.35)
+		lowSlate := p.TextSubtle.Mix(baseM, 0.46)
 		if p.Dark {
-			lowBase = ui.Hex("#32394D").Mix(rtMid, 0.35)
+			lowSlate = ui.Hex("#252C3D").Mix(baseM, 0.48)
 		}
-		charge := clampF32(0.22+intelFrac*0.78, 0, 1)
-		startCol = lowBase.Mix(rtStart, charge)
-		midCol = lowBase.Mix(rtMid, charge)
-		endCol = lowBase.Mix(rtEnd, clampF32(0.40+intelFrac*0.60, 0, 1))
+		charge := clampF32(0.28+intelFrac*0.72, 0, 1)
+		startCol = lowSlate.Mix(baseS, charge)
+		midCol = lowSlate.Mix(baseM, charge)
+		endCol = lowSlate.Mix(baseE, clampF32(0.45+intelFrac*0.55, 0, 1))
 
-		// Fast / Ultrafast cyber-emerald-cyan boost (primarily Codex)
+		// Fast / Ultrafast brightens toward the theme's active execution accent
 		if fastBlend > 0.005 {
-			fS, fM, fE := ui.Hex("#04262E"), ui.Hex("#0E5A7A"), ui.Hex("#06B6D4")
-			hS, hM, hE := ui.Hex("#021E26"), ui.Hex("#0D6E6E"), ui.Hex("#2DD4BF")
-			startCol = startCol.Mix(fS.Mix(hS, hyperBlend), fastBlend*0.85)
-			midCol = midCol.Mix(fM.Mix(hM, hyperBlend), fastBlend*0.85)
-			endCol = endCol.Mix(fE.Mix(hE, hyperBlend), fastBlend*0.85)
+			fS := anchor.Mix(themeRun.Primary, 0.42)
+			fM := themeRun.Primary.Mix(themeRun.Secondary, 0.25+0.25*hyperBlend)
+			fE := themeRun.Secondary.Mix(ui.RGB(255, 255, 255), 0.14*hyperBlend)
+			startCol = startCol.Mix(fS, fastBlend*0.78)
+			midCol = midCol.Mix(fM, fastBlend*0.78)
+			endCol = endCol.Mix(fE, fastBlend*0.78)
 		}
 
-		// Ultra grand deep-space obsidian-violet cosmos
+		// Ultra deepens into rich full-span dual-tone theme saturation
 		if ultraBlend > 0.005 {
-			uS, uM, uE := ui.Hex("#070B1E"), ui.Hex("#2E1065"), ui.Hex("#5B21B6")
+			uS := anchor.Mix(themeCols.Primary, 0.48)
+			uM := themeCols.Primary.Mix(themeCols.Secondary, 0.42)
+			uE := themeCols.Secondary.Mix(themeCols.Primary, 0.18)
 			startCol = startCol.Mix(uS, ultraBlend)
 			midCol = midCol.Mix(uM, ultraBlend)
 			endCol = endCol.Mix(uE, ultraBlend)
@@ -1381,17 +1334,16 @@ func (s *desktop) tactileEffortSliderStyled(
 		return
 	}
 
-	// LAYER 1 (Pure-flat deep night-sky capsule, zero 3D shadow, zero glossy reflection, crisp unfilled stops).
+	// LAYER 1 (Theme-adaptive pure-flat capsule, zero 3D shadow, crisp unfilled stops).
 	sl.Draw(func(pt *ui.Painter, r ui.Rect) {
 		cy, trackRad, minX, _, span, cx, trackR, fillR, ok := geometry(r)
 		if !ok {
 			return
 		}
 
-		// Clean flat neutral unfilled track (ZERO drop shadow, ZERO 3D bevel)
-		trackBg := ui.Hex("#D5DCE8")
+		trackBg := p.SurfaceHover.Mix(p.Border, 0.35)
 		if p.Dark {
-			trackBg = ui.Hex("#1B1F2E")
+			trackBg = p.Surface.Mix(p.Border, 0.28)
 		}
 		pt.Fill(trackR, trackBg, trackRad)
 
@@ -1416,9 +1368,9 @@ func (s *desktop) tactileEffortSliderStyled(
 					Angle: 90,
 					Oklab: true,
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#070B1E").Alpha(ultraBlend), At: 0.00},
-						{Color: ui.Hex("#2E1065").Alpha(ultraBlend), At: 0.50},
-						{Color: ui.Hex("#5B21B6").Alpha(ultraBlend), At: 1.00},
+						{Color: startCol.Alpha(ultraBlend), At: 0.00},
+						{Color: midCol.Alpha(ultraBlend), At: 0.50},
+						{Color: endCol.Alpha(ultraBlend), At: 1.00},
 					},
 				}, trackRad)
 			} else {
@@ -1426,10 +1378,7 @@ func (s *desktop) tactileEffortSliderStyled(
 			}
 
 			// Minimal crisp unfilled stop dots ahead of the thumb
-			unfilledDot := ui.Hex("#8A94A8")
-			if p.Dark {
-				unfilledDot = ui.Hex("#4E566E")
-			}
+			unfilledDot := p.TextSubtle.Alpha(0.55)
 			for i := range levels {
 				tx := minX + span*(float32(i)/float32(len(levels)-1))
 				if tx <= cx+trackRad+2 || ultraBlend > 0.5 {
@@ -1441,13 +1390,10 @@ func (s *desktop) tactileEffortSliderStyled(
 		})
 	})
 
-	// LAYER 2 (Vendor-Fused Pure-Flat Deep Sparkle / Firefly / Code-Stream Track):
-	// Fuses each Coding Agent vendor's unmistakable brand DNA cleanly into the 18px flat deep capsule:
-	//   - Codex (OpenAI):      Left `>_` terminal prompt + 3-lane emerald-mint code data streams & block cursor tips
-	//   - Claude (Anthropic):  Left warm Claude sunburst watermark + drifting warm golden fireflies & miniature ✳ bursts
-	//   - AGY (Antigravity):   Left levitating Antigravity `A` arch + deep sapphire-violet starfield & real Gemini ✦ sparkles
-	//                          with whisper-soft Google 4-tone celestial halos
-	// Animates continuously at 60 FPS whenever visible (respecting ReduceMotion); closes cleanly to 0 FPS once popover dismisses.
+	// LAYER 2 (Theme-adaptive luminous wave sheen & geometric cadence ticks — ZERO particles):
+	// Pairs the clean left vendor anchor mark with graduated architectural cadence lines and
+	// a subtle gliding harmonic sheen tinted by the active theme palette. Settles strictly
+	// to 0 FPS once idle bursts finish or under ReduceMotion.
 	iqDensity := clampF32(sl.Spring("iq-density", max(intelFrac, ultraBlend), ui.SpringOptions{
 		Duration:  340 * time.Millisecond,
 		Bounce:    0.06,
@@ -1462,22 +1408,21 @@ func (s *desktop) tactileEffortSliderStyled(
 				return
 			}
 			nowDraw := pt.Now()
-			kineticActive := !disabled && !pt.Preferences().ReduceMotion
+			kineticBurst := !st.kineticUntil.IsZero() && nowDraw.Before(st.kineticUntil)
+			kineticActive := !disabled && !pt.Preferences().ReduceMotion && (hovered || dragging || kineticBurst || fastBlend > 0.15 || ultraBlend > 0.25)
 
-			// Flow velocity scales gently by agent character + intelligence level + Codex speed tier
-			baseRate := 0.026*float64(agyW) + 0.020*float64(claudeW) + 0.052*float64(codexW)
-			targetRate := baseRate + 0.032*float64(iqDensity) + 0.028*float64(ultraBlend)
+			targetRate := 0.24 + 0.18*float64(iqDensity) + 0.14*float64(ultraBlend)
 			switch normSpeed {
 			case domain.TierFast:
-				targetRate = 0.24
+				targetRate = 0.65
 			case domain.TierUltrafast:
-				targetRate = 0.78
+				targetRate = 1.25
 			}
 
 			var phase float64
 			if !kineticActive {
-				// Respect ReduceMotion / disabled with a crisp static composition (0 FPS)
-				phase = 1.35 + float64(iqDensity)*1.8
+				// Crisp static theme-tinted composition at strictly 0 FPS when resting or ReduceMotion.
+				phase = 0.42
 				st.speedRate = targetRate
 				st.lastAnimAt = time.Time{}
 			} else {
@@ -1495,12 +1440,11 @@ func (s *desktop) tactileEffortSliderStyled(
 					}
 					ease := min(1.0, dt*7.5)
 					st.speedRate += (targetRate - st.speedRate) * ease
-					st.particleDist = math.Mod(st.particleDist+dt*st.speedRate, 1000.0)
+					st.wavePhase = math.Mod(st.wavePhase+dt*st.speedRate, 1000.0)
 				}
-				phase = float64(now.UnixMilli()%3600000) / 1000.0
-				pt.AnimationFrameRate(60)
+				phase = st.wavePhase
+				pt.AnimationFrameRate(30)
 			}
-			dist := st.particleDist
 
 			clipR := fillR
 			rightEdge := cx - thumbD/2 - 2
@@ -1512,169 +1456,100 @@ func (s *desktop) tactileEffortSliderStyled(
 				return
 			}
 
-			// Active visibility budget: Low wakes ~18% (soft/restrained), High ~75%, XHigh/Max/Ultra 100%!
-			activeBudget := clampF32(0.16+iqDensity*0.86+ultraBlend*0.25+fastBlend*0.20, 0, 1.05)
-
-			// Left origin space reserved cleanly for the vendor anchor emblem when bar is wide enough
 			anchorFade := clampF32((rightEdge-(trackR.X+22))/16.0, 0, 1)
-			streamStartX := trackR.X + 4 + anchorFade*14
+			barStartX := trackR.X + 6 + anchorFade*15
+			sheenHighlight := themeCols.Secondary.Mix(ui.RGB(255, 255, 255), 0.72)
 
 			pt.Clip(clipR, trackRad, func() {
-				// ─── LEFT VENDOR ORIGIN ANCHOR (Clean subtle brand DNA at track entry) ───
+				// ─── LEFT VENDOR ORIGIN ANCHOR ───
 				if anchorFade > 0.05 {
 					ax := trackR.X + 10.5
-					// Codex: Crisp minimalist `>_` terminal CLI prompt!
 					if codexW > 0.02 {
-						ca := anchorFade * codexW * (0.68 + 0.28*iqDensity)
-						promptCol := ui.Hex("#D1FAE5").Alpha(ca)
-						if fastBlend > 0.3 {
-							promptCol = ui.Hex("#A5F3FC").Alpha(ca)
-						}
-						// Crisp '>' chevron
+						ca := anchorFade * codexW * (0.72 + 0.24*iqDensity)
+						promptCol := sheenHighlight.Alpha(ca)
 						pt.Line(ax-3.5, cy-2.8, ax-0.5, cy, 1.4, promptCol)
 						pt.Line(ax-0.5, cy, ax-3.5, cy+2.8, 1.4, promptCol)
-						// '_' cursor bar gently pulsing
-						curPulse := float32(0.65) + 0.35*float32(math.Sin(phase*5.0))
+						curPulse := float32(0.85)
+						if kineticActive {
+							curPulse = 0.65 + 0.35*float32(math.Sin(phase*6.0))
+						}
 						pt.Fill(ui.Rect{X: ax + 0.8, Y: cy + 2.0, W: 3.6, H: 1.25}, ui.RGBA(255, 255, 255, ca*curPulse), 0.5)
 					}
-					// Claude: Subtle warm Anthropic sunburst watermark gently breathing
 					if claudeW > 0.02 && claudeSVG != nil {
-						la := anchorFade * claudeW * (0.42 + 0.30*iqDensity)
+						la := anchorFade * claudeW * (0.48 + 0.30*iqDensity)
 						sz := float32(8.5)
-						rot := float32(phase * 14.0)
+						rot := float32(0)
+						if kineticActive {
+							rot = float32(phase * 32.0)
+						}
 						pt.Transform(ui.Rotation(rot), ax, cy, func() {
-							pt.Icon(claudeSVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2, W: sz, H: sz}, ui.Hex("#FEF3C7").Alpha(la))
+							pt.Icon(claudeSVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2, W: sz, H: sz}, sheenHighlight.Alpha(la))
 						})
 					}
-					// AGY: Subtle Antigravity `A` arch gently levitating in zero gravity
 					if agyW > 0.02 && agySVG != nil {
-						ga := anchorFade * agyW * (0.48 + 0.32*iqDensity)
+						ga := anchorFade * agyW * (0.52 + 0.30*iqDensity)
 						sz := float32(8.5)
-						hoverY := float32(math.Sin(phase*1.8)) * 0.75
-						pt.Icon(agySVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2 + hoverY, W: sz, H: sz}, ui.Hex("#E0F2FE").Alpha(ga))
+						hoverY := float32(0)
+						if kineticActive {
+							hoverY = float32(math.Sin(phase*4.0)) * 0.65
+						}
+						pt.Icon(agySVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2 + hoverY, W: sz, H: sz}, sheenHighlight.Alpha(ga))
 					}
 				}
 
-				// ─── VENDOR-DNA SPARKLE / FIREFLY / CODE-STREAM PARTICLES ───
-				googleHalos := [4]ui.Color{
-					ui.Hex("#60A5FA"), // Google Sapphire Blue
-					ui.Hex("#C4B5FD"), // DeepMind Celestial Violet
-					ui.Hex("#34D399"), // Google Mint
-					ui.Hex("#FBBF24"), // Google Warm Gold
-				}
+				// ─── LUMINOUS THEME WAVE SHEEN (ZERO PARTICLES) ───
+				spanW := rightEdge - barStartX
+				if spanW > 12 {
+					sweep := float32(math.Mod(phase*0.55, 1.0))
+					bandW := max(float32(28), spanW*0.42)
+					bandX := barStartX - bandW*0.35 + sweep*(spanW+bandW*0.70)
+					sheenAlpha := float32(0.14) + 0.14*iqDensity + 0.10*ultraBlend + 0.08*fastBlend
+					if !kineticActive {
+						sheenAlpha *= 0.55
+					}
+					pt.FillGradient(ui.Rect{X: bandX, Y: trackR.Y, W: bandW, H: trackR.H}, ui.LinearGradient{
+						Angle: 90,
+						Stops: []ui.GradientStop{
+							{Color: sheenHighlight.Alpha(0), At: 0.0},
+							{Color: sheenHighlight.Alpha(sheenAlpha), At: 0.5},
+							{Color: sheenHighlight.Alpha(0), At: 1.0},
+						},
+					}, 0)
 
-				for i, sp := range sparkleField {
-					thresh := float32(i) / float32(len(sparkleField))
-					vis := clampF32((activeBudget-thresh)/0.18, 0, 1)
-					if vis <= 0.02 {
-						continue
+					// Graduated precision cadence ticks illuminated along the wave crest
+					const tickSpacing = float32(7.5)
+					tickCount := int(spanW / tickSpacing)
+					if tickCount > 24 {
+						tickCount = 24
+					}
+					for i := 0; i < tickCount; i++ {
+						tx := barStartX + 4 + float32(i)*tickSpacing
+						if tx > rightEdge-5 {
+							break
+						}
+						u := float32(i) / max(float32(1), float32(tickCount-1))
+						crestDist := float32(math.Abs(float64(u - sweep)))
+						crestBoost := clampF32(1.0-crestDist*3.2, 0, 1)
+						edgeFade := min(clampF32((tx-barStartX)/10.0, 0, 1), clampF32((rightEdge-tx)/10.0, 0, 1))
+						tickH := float32(3.2) + iqDensity*2.6 + crestBoost*(1.8+ultraBlend*1.4)
+						tickA := (0.14 + 0.24*iqDensity + 0.34*crestBoost) * edgeFade
+						pt.Fill(ui.Rect{X: tx - 0.75, Y: cy - tickH*0.5, W: 1.5, H: tickH}, sheenHighlight.Alpha(tickA), 0.75)
 					}
 
-					// Horizontal travel: Codex streams right (+dist out of `>_`), Claude/AGY drift serenely
-					var px float64
-					if codexW > 0.5 && ultraBlend < 0.5 {
-						px = math.Mod(float64(sp.fx)+dist*sp.speedMul, 1.0)
-					} else {
-						px = math.Mod(float64(sp.fx)-dist*sp.speedMul, 1.0)
-						if px < 0 {
-							px += 1.0
+					// Subtle vector chevrons on Fast / Ultrafast tiers
+					if fastBlend > 0.08 && spanW > 24 {
+						chevN := 2
+						if hyperBlend > 0.4 {
+							chevN = 3
 						}
-					}
-					sx := trackR.X + trackR.W*float32(px)
-					if sx < streamStartX || sx > rightEdge+4 {
-						continue
-					}
-					edgeFade := min(clampF32((sx-streamStartX)/10.0, 0, 1), clampF32((rightEdge-sx)/10.0, 0, 1))
-					if edgeFade <= 0.02 {
-						continue
-					}
-
-					levelBright := float32(0.45) + 0.55*iqDensity + 0.15*ultraBlend
-					twinkle := float32(0.62) + float32(0.38)*float32(math.Sin(phase*sp.freq+sp.phase))
-					baseAlpha := clampF32(sp.alpha*twinkle*edgeFade*vis*levelBright, 0, 0.96)
-
-					// ─── 1. CODEX: Precision Terminal Emerald Code/Token Streams ───
-					if codexW > 0.02 && ultraBlend < 0.95 {
-						cw := codexW * (1.0 - ultraBlend*0.85)
-						a := baseAlpha * cw
-						laneY := trackR.Y + 4.5 + float32(sp.lane)*4.5
-						dashLen := (float32(2.8) + sp.rad*1.7 + iqDensity*1.8) * (1.0 + fastBlend*0.9 + hyperBlend*2.1)
-						dashH := float32(1.5)
-						if sp.hero {
-							dashH = 2.0
-						}
-						tailCol := ui.Hex("#6EE7B7")
-						if fastBlend > 0.3 {
-							tailCol = ui.Hex("#67E8F9")
-						}
-						// Crisp terminal code stream bar + crisp square CLI block cursor tip!
-						pt.Fill(ui.Rect{X: sx - dashLen, Y: laneY - dashH/2, W: dashLen, H: dashH}, tailCol.Alpha(a*0.56), 0.75)
-						blk := dashH + 0.3
-						pt.Fill(ui.Rect{X: sx - blk/2, Y: laneY - blk/2, W: blk, H: blk}, ui.RGBA(255, 255, 255, a*0.96), 0.5)
-						if sp.hero && (iqDensity > 0.65 || fastBlend > 0.3) {
-							hr := float32(2.8)
-							pt.Fill(ui.Rect{X: sx - hr, Y: laneY - hr, W: hr * 2, H: hr * 2}, tailCol.Alpha(a*0.22), hr)
-						}
-					}
-
-					// ─── 2. CLAUDE: Warm Golden Fireflies + Miniature Claude Sunburst Asterisks (✳) ───
-					if claudeW > 0.02 && ultraBlend < 0.95 {
-						lw := claudeW * (1.0 - ultraBlend*0.85)
-						a := baseAlpha * lw
-						bob := float32(math.Sin(phase*(sp.freq*0.65)+sp.phase)) * 0.13
-						fy := clampF32(sp.fy+bob, 0.22, 0.78)
-						sy := trackR.Y + trackR.H*fy
-						rOrb := sp.rad * (0.85 + 0.25*twinkle)
-						warmHalo := ui.Hex("#F59E0B")
-						warmCore := ui.Hex("#FEF3C7")
-						if sp.hero && claudeSVG != nil && iqDensity > 0.38 {
-							// Miniature authentic Claude Sunburst asterisk floating inside warm amber aura!
-							h2 := rOrb * 2.6
-							pt.Fill(ui.Rect{X: sx - h2, Y: sy - h2, W: h2 * 2, H: h2 * 2}, warmHalo.Alpha(a*0.20), h2)
-							sz := float32(5.6) + rOrb*1.1
-							rot := float32(phase*20.0 + sp.phase*57.0)
-							pt.Transform(ui.Rotation(rot), sx, sy, func() {
-								pt.Icon(claudeSVG, ui.Rect{X: sx - sz/2, Y: sy - sz/2, W: sz, H: sz}, ui.Hex("#FFFBEB").Alpha(a*0.95))
-							})
-						} else {
-							h1 := rOrb * 2.0
-							pt.Fill(ui.Rect{X: sx - h1, Y: sy - h1, W: h1 * 2, H: h1 * 2}, warmHalo.Alpha(a*0.24), h1)
-							pt.Fill(ui.Rect{X: sx - rOrb, Y: sy - rOrb, W: rOrb * 2, H: rOrb * 2}, warmCore.Alpha(a*0.92), rOrb)
-						}
-					}
-
-					// ─── 3. AGY & ULTRA: Deep Sapphire-Violet Starlight + Real Gemini Sparkles (✦) ───
-					starWeight := max(agyW, ultraBlend)
-					if starWeight > 0.02 {
-						a := baseAlpha * starWeight
-						bob := float32(math.Sin(phase*0.8+sp.phase)) * 0.04 * (1.0 - 0.7*hyperBlend)
-						fy := clampF32(sp.fy+bob, 0.20, 0.80)
-						sy := trackR.Y + trackR.H*fy
-						rStar := sp.rad * (0.82 + 0.22*twinkle)
-
-						tintHalo := googleHalos[i%2] // icy sapphire & celestial violet by default
-						if agyW > 0.5 && ultraBlend < 0.4 && iqDensity > 0.65 {
-							// Whisper-subtle Google 4-tone celestial halo accent on high intelligence
-							tintHalo = googleHalos[i%len(googleHalos)]
-						}
-
-						// Warp streak when combined with Ultrafast
-						if hyperBlend > 0.05 {
-							trailW := (3.0 + rStar*4.2) * hyperBlend
-							th := max(float32(1.0), rStar*1.1)
-							pt.Fill(ui.Rect{X: sx - rStar, Y: sy - th/2, W: trailW, H: th}, tintHalo.Alpha(a*0.42), th/2)
-						}
-
-						if sp.hero && geminiSVG != nil && (iqDensity > 0.36 || ultraBlend > 0.2) {
-							// Authentic Gemini 4-point sparkle SVG floating over soft flat celestial halo!
-							sz := (float32(5.4) + rStar*1.6) * (0.88 + 0.20*twinkle)
-							hr := sz * 0.62
-							pt.Fill(ui.Rect{X: sx - hr, Y: sy - hr, W: hr * 2, H: hr * 2}, tintHalo.Alpha(a*0.22), hr)
-							pt.Icon(geminiSVG, ui.Rect{X: sx - sz/2, Y: sy - sz/2, W: sz, H: sz}, ui.RGBA(255, 255, 255, a*0.96))
-						} else {
-							hr := rStar * 2.0
-							pt.Fill(ui.Rect{X: sx - hr, Y: sy - hr, W: hr * 2, H: hr * 2}, tintHalo.Alpha(a*0.22), hr)
-							pt.Fill(ui.Rect{X: sx - rStar, Y: sy - rStar, W: rStar * 2, H: rStar * 2}, ui.RGBA(255, 255, 255, a*0.94), rStar)
+						for i := 0; i < chevN; i++ {
+							cu := float32(math.Mod(phase*0.85+float64(i)/float64(chevN), 1.0))
+							cxv := barStartX + 8 + cu*(spanW-16)
+							ef := min(clampF32((cxv-barStartX)/12.0, 0, 1), clampF32((rightEdge-cxv)/12.0, 0, 1))
+							ca := fastBlend * ef * (0.45 + 0.30*hyperBlend)
+							col := ui.RGBA(255, 255, 255, ca)
+							pt.Line(cxv-2.4, cy-2.6, cxv+0.8, cy, 1.35, col)
+							pt.Line(cxv+0.8, cy, cxv-2.4, cy+2.6, 1.35, col)
 						}
 					}
 				}
@@ -1784,7 +1659,7 @@ func (s *desktop) effortSliderControl(
 			} else if activeLevel != domain.EffortDefault {
 				iconColor = p.Accent
 			}
-			ui.Icon(c, lucide.Lightbulb()).FontSize(14).TextColor(iconColor).Shrink(0)
+			ui.Icon(c, kubai.Brain()).FontSize(14).TextColor(iconColor).Shrink(0)
 			ui.Text(c, s.tr("Thinking level")).FontSize(12.5).FontWeight(600).TextColor(p.Text).Grow(1)
 
 			badgeBg, badgeBorder, badgeFg := p.Surface, p.BorderSubtle, p.TextMuted
@@ -1880,7 +1755,7 @@ func (s *desktop) unifiedModelSelectorPill(
 	btn.Children(func() {
 		modelLogo(c, currentRT, shown, 14)
 		ui.Text(c, shown).FontSize(12).FontWeight(550).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 	})
 
 	if disabled {
@@ -1899,7 +1774,7 @@ func (s *desktop) unifiedModelSelectorPill(
 					cfgLink.Background(p.SurfaceHover)
 				}
 				cfgLink.Children(func() {
-					ui.Icon(c, lucide.Settings()).FontSize(11).TextColor(p.TextSubtle)
+					ui.Icon(c, kubai.Settings()).FontSize(11).TextColor(p.TextSubtle)
 					ui.Text(c, s.tr("Settings")).FontSize(10.5).TextColor(p.TextSubtle)
 				}).OnClick(func() {
 					*open = false
@@ -1938,7 +1813,7 @@ func (s *desktop) unifiedModelSelectorPill(
 										inst.Background(p.Accent.Alpha(0.22)).BorderColor(p.Accent)
 									}
 									inst.Children(func() {
-										ui.Icon(c, lucide.Download()).FontSize(11).TextColor(p.Accent).Shrink(0)
+										ui.Icon(c, kubai.Download()).FontSize(11).TextColor(p.Accent).Shrink(0)
 										ui.Text(c, s.tr("Install")).FontSize(11).FontWeight(600).TextColor(p.Accent).SingleLine()
 									}).OnClick(func() {
 										*open = false
@@ -2051,9 +1926,9 @@ func (s *desktop) effortPopoverPill(
 		}
 	}
 	btn.Children(func() {
-		ui.Icon(c, lucide.Lightbulb()).FontSize(12).TextColor(fg).Shrink(0)
+		ui.Icon(c, kubai.Brain()).FontSize(12.5).TextColor(fg).Shrink(0)
 		ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(fg).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
 	})
 
 	if disabled {
@@ -2090,19 +1965,19 @@ func (s *desktop) codexSpeedSpecs() []speedTierSpec {
 			tier:  domain.TierStandard,
 			label: s.tr("Standard"),
 			desc:  s.tr("Default speed"),
-			icon:  lucide.Gauge(),
+			icon:  kubai.Gauge(),
 		},
 		{
 			tier:  domain.TierFast,
 			label: s.tr("Fast"),
 			desc:  s.tr("1.5x speed, higher usage"),
-			icon:  lucide.Zap(),
+			icon:  kubai.Zap(),
 		},
 		{
 			tier:  domain.TierUltrafast,
 			label: s.tr("Ultrafast"),
 			desc:  s.tr("Fastest responses for latency-sensitive work"),
-			icon:  lucide.Rocket(),
+			icon:  kubai.Rocket(),
 		},
 	}
 }
@@ -2132,14 +2007,14 @@ func (s *desktop) speedTierLabel(tier domain.ServiceTier) string {
 func speedTierColors(p palette, tier domain.ServiceTier) (bg, border, fg ui.Color, icon *ui.SVG) {
 	switch domain.EffectiveServiceTier(tier, domain.TierStandard) {
 	case domain.TierFast:
-		return p.AccentSurface, p.Accent.Alpha(0.42), p.Accent, lucide.Zap()
+		return p.AccentSurface, p.Accent.Alpha(0.42), p.Accent, kubai.Zap()
 	case domain.TierUltrafast:
 		if p.Dark {
-			return ui.Hex("#8b5cf6").Alpha(0.11), ui.Hex("#a78bfa").Alpha(0.32), ui.Hex("#b5a7e8"), lucide.Rocket()
+			return ui.Hex("#8b5cf6").Alpha(0.11), ui.Hex("#a78bfa").Alpha(0.32), ui.Hex("#b5a7e8"), kubai.Rocket()
 		}
-		return ui.Hex("#7c3aed").Alpha(0.11), ui.Hex("#7c3aed").Alpha(0.35), ui.Hex("#6d28d9"), lucide.Rocket()
+		return ui.Hex("#7c3aed").Alpha(0.11), ui.Hex("#7c3aed").Alpha(0.35), ui.Hex("#6d28d9"), kubai.Rocket()
 	default:
-		return p.Surface, p.BorderSubtle, p.TextMuted, lucide.Gauge()
+		return p.Surface, p.BorderSubtle, p.TextMuted, kubai.Gauge()
 	}
 }
 
@@ -2191,7 +2066,7 @@ func (s *desktop) speedTierPill(
 	btn.Children(func() {
 		ui.Icon(c, ic).FontSize(12).TextColor(fg).Shrink(0)
 		ui.Text(c, label).FontSize(11.5).FontWeight(600).TextColor(fg).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
 	})
 
 	if disabled {
@@ -2238,7 +2113,7 @@ func (s *desktop) speedTierPill(
 						if opt.tier != domain.TierStandard {
 							chkCol = optFg
 						}
-						ui.Icon(c, lucide.Check()).FontSize(13).TextColor(chkCol).Shrink(0)
+						ui.Icon(c, kubai.Check()).FontSize(13).TextColor(chkCol).Shrink(0)
 					}
 				}).OnClick(func() {
 					*open = false
@@ -2291,13 +2166,13 @@ func shortModelDisplay(name string) string {
 func permissionModeIcon(mode domain.PermissionMode) *ui.SVG {
 	switch domain.NormalizePermissionMode(mode) {
 	case domain.ModeFullAccess:
-		return lucide.ShieldOff()
+		return kubai.ShieldOff()
 	case domain.ModeAuto:
-		return lucide.ShieldCheck()
+		return kubai.ShieldCheck()
 	case domain.ModeAutoAcceptEdits:
-		return lucide.PenLine()
+		return kubai.PenLine()
 	default:
-		return lucide.Lock()
+		return kubai.Lock()
 	}
 }
 
@@ -2362,7 +2237,7 @@ func (s *desktop) permissionModeList(
 				})
 				if selected {
 					ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
-						ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent)
+						ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent)
 					})
 				}
 			}).OnClick(func() {
@@ -2400,9 +2275,9 @@ func (s *desktop) permissionModePopover(
 	btn.Children(func() {
 		ui.Icon(c, permissionModeIcon(effMode)).FontSize(13).TextColor(fg).Shrink(0)
 		ui.Text(c, s.permissionModeFullLabel(effMode)).FontSize(12).FontWeight(530).TextColor(fg).SingleLine()
-		chev := lucide.ChevronDown()
+		chev := kubai.ChevronDown()
 		if chevronUp {
-			chev = lucide.ChevronUp()
+			chev = kubai.ChevronUp()
 		}
 		ui.Icon(c, chev).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 	})
@@ -2449,9 +2324,9 @@ func (s *desktop) composerSpeedToolbarBtn(
 			fg = p.TextMuted
 		}
 	}
-	ic := lucide.Zap()
+	ic := kubai.Zap()
 	if supported && eff == domain.TierUltrafast {
-		ic = lucide.Rocket()
+		ic = kubai.Rocket()
 	}
 
 	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Speed tier")+" · "+label).
@@ -2471,7 +2346,7 @@ func (s *desktop) composerSpeedToolbarBtn(
 	btn.Children(func() {
 		ui.Icon(c, ic).FontSize(12).TextColor(fg).Shrink(0)
 		ui.Text(c, label).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 	})
 
 	if !supported {
@@ -2521,7 +2396,7 @@ func (s *desktop) composerSpeedToolbarBtn(
 						}
 					})
 					if selected {
-						ui.Icon(c, lucide.Check()).FontSize(12.5).TextColor(icCol).Shrink(0)
+						ui.Icon(c, kubai.Check()).FontSize(12.5).TextColor(icCol).Shrink(0)
 					}
 				}).OnClick(func() {
 					*open = false
@@ -2566,7 +2441,7 @@ func (s *desktop) composerPermToolbarBtn(
 	btn.Children(func() {
 		ui.Icon(c, permissionModeIcon(effMode)).FontSize(12).TextColor(fg).Shrink(0)
 		ui.Text(c, s.permissionModeFullLabel(effMode)).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 	})
 
 	if disabled {

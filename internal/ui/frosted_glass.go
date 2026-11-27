@@ -6,7 +6,7 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -756,7 +756,7 @@ func liquidModalDialog(
 						xBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 					}
 					xBtn.Children(func() {
-						ui.Icon(c, lucide.X()).FontSize(13.5).TextColor(p.IconMuted)
+						ui.Icon(c, kubai.X()).FontSize(13.5).TextColor(p.IconMuted)
 					}).OnClick(func() { *open = false })
 				})
 				ui.Box(c).FillWidth().Padding(14, 18, 16, 18).Children(body)

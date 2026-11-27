@@ -140,7 +140,7 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	}
 
 	// 2. Click top-center x/x pull-down tab -> smoothly drops down full task names; Esc collapses
-	if err := tt.Click("执行轨道 3/6"); err != nil {
+	if err := tt.Click("任务进度 3/6"); err != nil {
 		t.Fatalf("click execution track dock: %v", err)
 	}
 	tt.Advance(260 * time.Millisecond)
@@ -1208,7 +1208,7 @@ func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
 	}
 
 	// 2. Click floating Liquid Glass plan dock -> smoothly expands checklist & switches pill to "收起".
-	if err := tt.Click("执行轨道 1/5"); err != nil {
+	if err := tt.Click("任务进度 1/5"); err != nil {
 		t.Fatalf("click floating plan dock to expand: %v", err)
 	}
 	tt.Advance(260 * time.Millisecond)
@@ -1216,7 +1216,7 @@ func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
 		t.Fatalf("expected floating plan dock to expand after click")
 	}
 	for _, want := range []string{
-		"轨道进度 1/5",
+		"任务进度 1/5",
 		"1 失败",
 		"收起",
 		"Esc",
@@ -1254,7 +1254,7 @@ func TestAGYUpdateStepsParallelAndFiveStatesHUD(t *testing.T) {
 	}
 
 	// 3. Click floating plan dock header again -> cleanly collapses back.
-	if err := tt.Click("执行轨道 1/5"); err != nil {
+	if err := tt.Click("任务进度 1/5"); err != nil {
 		t.Fatalf("click floating plan dock to collapse: %v", err)
 	}
 	tt.Advance(260 * time.Millisecond)
@@ -1403,9 +1403,9 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	tt.Frame()
 	tt.Advance(120 * time.Millisecond)
 
-	handleClosed, okClosed := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6")
+	handleClosed, okClosed := tt.AccessByRole(ui.RoleButton, "任务进度 6/6")
 	if !okClosed {
-		t.Fatalf("missing closed pull-down handle '执行轨道 6/6', texts=%v", tt.Texts())
+		t.Fatalf("missing closed pull-down handle '任务进度 6/6', texts=%v", tt.Texts())
 	}
 	dir := os.Getenv("VORTEX_PLAN_SNAPSHOT_DIR")
 	if dir != "" {
@@ -1413,7 +1413,7 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	}
 
 	// 1. Click handle -> sheet pulls down smoothly across multiple frames AND handle rides downward with its bottom edge!
-	if err := tt.Click("执行轨道 6/6"); err != nil {
+	if err := tt.Click("任务进度 6/6"); err != nil {
 		t.Fatalf("click handle to pull down: %v", err)
 	}
 	tt.Frame()
@@ -1422,7 +1422,7 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	midSaved := false
 	for range 28 {
 		tt.Advance(16 * time.Millisecond)
-		if h, ok := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6"); ok {
+		if h, ok := tt.AccessByRole(ui.RoleButton, "任务进度 6/6"); ok {
 			if h.Bounds.Y > prevY+1 {
 				downSteps++
 				if !midSaved && h.Bounds.Y > handleClosed.Bounds.Y+45 && h.Bounds.Y < handleClosed.Bounds.Y+180 {
@@ -1439,7 +1439,7 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 		t.Fatalf("expected pull-down handle to ride downward smoothly across >=4 frames (steps=%d yClosed=%.1f yEnd=%.1f)",
 			downSteps, handleClosed.Bounds.Y, prevY)
 	}
-	handleOpen, okOpen := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6")
+	handleOpen, okOpen := tt.AccessByRole(ui.RoleButton, "任务进度 6/6")
 	if !okOpen || handleOpen.Bounds.Y < handleClosed.Bounds.Y+140 {
 		t.Fatalf("expected pulled-down handle to rest at bottom of drawer (yClosed=%.1f yOpen=%.1f)",
 			handleClosed.Bounds.Y, handleOpen.Bounds.Y)
@@ -1454,7 +1454,7 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	}
 
 	// 2. Click bottom handle again -> drawer rolls smoothly back up and handle returns to top edge!
-	if err := tt.Click("执行轨道 6/6"); err != nil {
+	if err := tt.Click("任务进度 6/6"); err != nil {
 		t.Fatalf("click bottom handle to roll up: %v", err)
 	}
 	tt.Frame()
@@ -1462,7 +1462,7 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	upSteps := 0
 	for range 26 {
 		tt.Advance(16 * time.Millisecond)
-		if h, ok := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6"); ok {
+		if h, ok := tt.AccessByRole(ui.RoleButton, "任务进度 6/6"); ok {
 			if h.Bounds.Y < prevY-1 {
 				upSteps++
 			}
@@ -1472,7 +1472,7 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	if upSteps < 3 {
 		t.Fatalf("expected pull-up handle to glide smoothly upward across >=3 frames (steps=%d)", upSteps)
 	}
-	handleBack, _ := tt.AccessByRole(ui.RoleButton, "执行轨道 6/6")
+	handleBack, _ := tt.AccessByRole(ui.RoleButton, "任务进度 6/6")
 	if dy := handleBack.Bounds.Y - handleClosed.Bounds.Y; dy < -1.5 || dy > 1.5 {
 		t.Fatalf("handle did not return cleanly to closed top position: closed=%.1f back=%.1f",
 			handleClosed.Bounds.Y, handleBack.Bounds.Y)

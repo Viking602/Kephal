@@ -132,6 +132,62 @@ func agySettingsFilePaths(env []string) []string {
 	return paths
 }
 
+// prepareAGYProbeHome isolates `agy models` and `agy -p /usage` under a Vortex-owned
+// HOME directory (<dataDir>/runtime-profiles/agy/probe-home or a temporary directory)
+// with ONLY login credentials (antigravity-oauth-token, installation_id) and read-only
+// runtime assets (bin, builtin) symlinked from ~/.gemini/antigravity-cli so probes
+// write zero logs, conversations, or SQLite updates into the user's real ~/.gemini.
+func prepareAGYProbeHome(ctx context.Context, baseEnv []string) ([]string, func()) {
+	realHome := agyHomeDir(baseEnv)
+	if realHome == "" {
+		return baseEnv, func() {}
+	}
+	var probeHome string
+	cleanup := func() {}
+	if dataDir := agent.DataDirFromContext(ctx); dataDir != "" {
+		probeHome = filepath.Join(dataDir, "runtime-profiles", "agy", "probe-home")
+		if err := os.MkdirAll(probeHome, 0o700); err != nil {
+			return baseEnv, cleanup
+		}
+	} else {
+		tmp, err := os.MkdirTemp("", "vortex-agy-probe-*")
+		if err != nil {
+			return baseEnv, cleanup
+		}
+		probeHome = tmp
+		cleanup = func() { _ = os.RemoveAll(tmp) }
+	}
+	cfgDir := filepath.Join(probeHome, ".gemini", "config")
+	appDataDir := filepath.Join(probeHome, ".gemini", "antigravity-cli")
+	if os.MkdirAll(cfgDir, 0o700) != nil || os.MkdirAll(appDataDir, 0o700) != nil {
+		cleanup()
+		return baseEnv, func() {}
+	}
+	realAppData := filepath.Join(realHome, ".gemini", "antigravity-cli")
+	for _, name := range []string{"antigravity-oauth-token", "installation_id", "bin", "builtin"} {
+		src := filepath.Join(realAppData, name)
+		dst := filepath.Join(appDataDir, name)
+		info, err := os.Lstat(src)
+		if err != nil {
+			continue
+		}
+		if cur, rerr := os.Readlink(dst); rerr == nil && cur == src {
+			continue
+		}
+		_ = os.Remove(dst)
+		if serr := os.Symlink(src, dst); serr != nil && !info.IsDir() {
+			if raw, rerr := os.ReadFile(src); rerr == nil {
+				_ = os.WriteFile(dst, raw, 0o600)
+			}
+		}
+	}
+	overrides := []domain.EnvVar{{Key: "HOME", Value: probeHome}}
+	if runtime.GOOS == "windows" {
+		overrides = append(overrides, domain.EnvVar{Key: "USERPROFILE", Value: probeHome})
+	}
+	return agent.BuildEnv(baseEnv, nil, overrides), cleanup
+}
+
 func looksLikeAGYUnauthenticated(stdout, stderr []byte) bool {
 	combined := strings.ToLower(string(stdout) + "\n" + string(stderr))
 	for _, needle := range []string{
@@ -196,8 +252,10 @@ func probeAGYUsageCLI(ctx context.Context, resolved platform.ResolvedExecutable,
 		}
 	}
 
-	pathVal, _ := envLookup(baseEnv, "PATH")
-	childEnv := agent.BuildEnv(baseEnv, []string{"CLOUD_CODE_URL"}, []domain.EnvVar{
+	isolatedEnv, cleanupProbeHome := prepareAGYProbeHome(ctx, baseEnv)
+	defer cleanupProbeHome()
+	pathVal, _ := envLookup(isolatedEnv, "PATH")
+	childEnv := agent.BuildEnv(isolatedEnv, []string{"CLOUD_CODE_URL"}, []domain.EnvVar{
 		{Key: "PATH", Value: tmpDir + string(os.PathListSeparator) + pathVal},
 		{Key: "BROWSER", Value: browserShim},
 	})

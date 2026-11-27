@@ -9,7 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"
@@ -47,7 +47,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	pt := parsedTool{
 		Category:    toolCatCommand,
-		Icon:        lucide.SquareTerminal(),
+		Icon:        kubai.SquareTerminal(),
 		RawCommand:  unwrapped,
 		IsRunning:   running,
 		ExitCode:    exitCode,
@@ -81,7 +81,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 			chip = "go"
 		}
 		pt.Category = toolCatScript
-		pt.Icon = lucide.Terminal()
+		pt.Icon = kubai.Terminal()
 		pt.Chip = chip
 		touched := extractScriptTouchedFiles(unwrapped)
 		pt.EditFiles = touched
@@ -245,7 +245,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 	switch tool {
 	case "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type":
 		pt.Category = toolCatRead
-		pt.Icon = lucide.BookOpen()
+		pt.Icon = kubai.BookOpen()
 		pt.IsExplore = allSegmentsReadOnly()
 		if zh {
 			pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
@@ -327,7 +327,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		}
 		if !isInPlace && fileArg != "" {
 			pt.Category = toolCatRead
-			pt.Icon = lucide.BookOpen()
+			pt.Icon = kubai.BookOpen()
 			pt.IsExplore = allSegmentsReadOnly()
 			pt.FileKey = fileArg
 			target := shortBasePath(fileArg)
@@ -355,7 +355,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		}
 		if isFilesMode && tool == "rg" {
 			pt.Category = toolCatList
-			pt.Icon = lucide.Folder()
+			pt.Icon = kubai.Folder()
 			pt.IsExplore = allSegmentsReadOnly()
 			pos := positionals("gtemABCGf")
 			scope := ""
@@ -384,7 +384,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 			return pt
 		}
 		pt.Category = toolCatSearch
-		pt.Icon = lucide.Search()
+		pt.Icon = kubai.Search()
 		pt.IsExplore = allSegmentsReadOnly()
 		if zh {
 			pt.VerbRunning, pt.VerbDone = "正在搜索", "搜索"
@@ -442,7 +442,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	case "ls", "tree", "dir", "find", "fd", "get-childitem", "gci":
 		pt.Category = toolCatList
-		pt.Icon = lucide.FolderTree()
+		pt.Icon = kubai.FolderTree()
 		pt.IsExplore = allSegmentsReadOnly()
 		if zh {
 			pt.VerbRunning, pt.VerbDone = "正在列目录", "列目录"
@@ -486,7 +486,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	case "git":
 		pt.Category = toolCatGit
-		pt.Icon = lucide.GitBranch()
+		pt.Icon = kubai.GitBranch()
 		subIdx := 0
 		for subIdx+1 < len(args) && (args[subIdx] == "-C" || args[subIdx] == "-c") {
 			subIdx += 2
@@ -557,7 +557,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		switch sub {
 		case "test":
 			pt.Category = toolCatTest
-			pt.Icon = lucide.FlaskConical()
+			pt.Icon = kubai.FlaskConical()
 			pt.IsVerify = true
 			if zh {
 				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
@@ -572,7 +572,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 			return pt
 		case "build", "vet", "install":
 			pt.Category = toolCatBuild
-			pt.Icon = lucide.Hammer()
+			pt.Icon = kubai.Hammer()
 			pt.IsVerify = true
 			if sub == "vet" {
 				if zh {
@@ -595,7 +595,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	case "gofmt", "tsc", "eslint", "clippy", "golangci-lint", "cmake", "make":
 		pt.Category = toolCatBuild
-		pt.Icon = lucide.Hammer()
+		pt.Icon = kubai.Hammer()
 		pt.IsVerify = true
 		if zh {
 			pt.VerbRunning, pt.VerbDone = "正在检查", "检查"
@@ -618,7 +618,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	case "pytest", "vitest", "jest":
 		pt.Category = toolCatTest
-		pt.Icon = lucide.FlaskConical()
+		pt.Icon = kubai.FlaskConical()
 		pt.IsVerify = true
 		if zh {
 			pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
@@ -636,7 +636,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		joined := strings.ToLower(strings.Join(args, " "))
 		if strings.HasPrefix(joined, "test") || strings.Contains(joined, " run test") {
 			pt.Category = toolCatTest
-			pt.Icon = lucide.FlaskConical()
+			pt.Icon = kubai.FlaskConical()
 			pt.IsVerify = true
 			if zh {
 				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
@@ -652,7 +652,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		}
 		if strings.HasPrefix(joined, "build") || strings.HasPrefix(joined, "check") || strings.HasPrefix(joined, "clippy") || strings.Contains(joined, " run build") || strings.HasPrefix(joined, "compile") {
 			pt.Category = toolCatBuild
-			pt.Icon = lucide.Hammer()
+			pt.Icon = kubai.Hammer()
 			pt.IsVerify = true
 			if zh {
 				pt.VerbRunning, pt.VerbDone = "正在编译", "编译"
@@ -671,7 +671,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		// Check `python -m pytest`
 		if strings.Contains(strings.ToLower(seg), "-m pytest") || strings.Contains(strings.ToLower(seg), "-m unittest") {
 			pt.Category = toolCatTest
-			pt.Icon = lucide.FlaskConical()
+			pt.Icon = kubai.FlaskConical()
 			pt.IsVerify = true
 			if zh {
 				pt.VerbRunning, pt.VerbDone = "正在测试", "运行测试"
@@ -694,7 +694,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 		}
 		if inline || strings.Contains(unwrapped, "\n") {
 			pt.Category = toolCatScript
-			pt.Icon = lucide.WandSparkles()
+			pt.Icon = kubai.WandSparkles()
 			chipName := tool
 			if chipName == "python3" || chipName == "py" {
 				chipName = "python"
@@ -938,14 +938,14 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 	// 0. Subagent / multi-agent delegation calls (Codex collab, Claude Agent/Task, AGY invoke_subagent/swarm, MCP delegate_task)
 	if isSubagentToolEntry(e) {
 		info := s.parseSubagentEntry(e)
-		ic := lucide.Bot()
+		ic := kubai.Bot()
 		switch info.Action {
 		case subActionWait:
-			ic = lucide.Clock()
+			ic = kubai.Clock()
 		case subActionMessage:
-			ic = lucide.MessageSquare()
+			ic = kubai.MessageSquare()
 		case subActionManage:
-			ic = lucide.GitFork()
+			ic = kubai.GitFork()
 		}
 		verbRun, verbDone := "正在委派", "委派"
 		if !zh {
@@ -987,7 +987,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatEdit,
-			Icon:          lucide.Pencil(),
+			Icon:          kubai.Pencil(),
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
 			EditFiles:     files,
@@ -1078,7 +1078,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatRead,
-			Icon:          lucide.BookOpen(),
+			Icon:          kubai.BookOpen(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1133,7 +1133,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatSearch,
-			Icon:          lucide.Search(),
+			Icon:          kubai.Search(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1166,7 +1166,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatList,
-			Icon:          lucide.Folder(),
+			Icon:          kubai.Folder(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1210,7 +1210,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatImage,
-			Icon:          lucide.Image(),
+			Icon:          kubai.Image(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1235,7 +1235,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatImage,
-			Icon:          lucide.Image(),
+			Icon:          kubai.Image(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1262,7 +1262,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		return parsedTool{
 			Category:      toolCatTool,
-			Icon:          lucide.Clock(),
+			Icon:          kubai.Clock(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1285,7 +1285,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatWeb,
-			Icon:          lucide.Globe(),
+			Icon:          kubai.Globe(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1316,7 +1316,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatWeb,
-			Icon:          lucide.Globe(),
+			Icon:          kubai.Globe(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1344,7 +1344,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		}
 		pt := parsedTool{
 			Category:      toolCatMCP,
-			Icon:          lucide.Plug(),
+			Icon:          kubai.Plug(),
 			Label:         mcpObj,
 			VerbRunning:   verbRun,
 			VerbDone:      verbDone,
@@ -1367,7 +1367,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 	}
 	pt := parsedTool{
 		Category:      toolCatTool,
-		Icon:          lucide.Plug(),
+		Icon:          kubai.Plug(),
 		Label:         s.tr(title),
 		VerbRunning:   verbRun,
 		VerbDone:      verbDone,
@@ -1383,7 +1383,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 
 func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *ui.SVG, totalAdded int, totalRemoved int, interruptedCount int) {
 	if len(parsed) == 0 {
-		return s.tr("Tool activity"), lucide.Plug(), 0, 0, 0
+		return s.tr("Tool activity"), kubai.Plug(), 0, 0, 0
 	}
 	icon = parsed[0].Icon
 	counts := map[toolCategory]int{}
@@ -1497,7 +1497,7 @@ func (s *desktop) classifyComputerMCPTool(title string, e domain.Entry, running,
 	innerTool := strings.TrimSpace(extractJSONField(e.Text, "name", "tool"))
 	shotPath := strings.TrimSpace(extractJSONField(e.Text, "screenshot_out_file"))
 
-	icon := lucide.Monitor()
+	icon := kubai.Monitor()
 	var verbRun, verbDone, obj string
 	if isList {
 		if zh {
@@ -1517,49 +1517,49 @@ func (s *desktop) classifyComputerMCPTool(title string, e domain.Entry, running,
 		}
 		switch innerTool {
 		case "status", "check_permissions":
-			icon = lucide.ShieldCheck()
+			icon = kubai.ShieldCheck()
 			if zh {
 				verbRun, verbDone = "正在检查桌面驱动", "检查桌面驱动"
 			} else {
 				verbRun, verbDone = "Checking desktop driver", "Checked desktop driver"
 			}
 		case "list_windows", "list_apps", "get_accessibility_tree":
-			icon = lucide.AppWindow()
+			icon = kubai.AppWindow()
 			if zh {
 				verbRun, verbDone = "正在查找窗口", "查找窗口"
 			} else {
 				verbRun, verbDone = "Listing windows", "Listed windows"
 			}
 		case "get_window_state", "get_desktop_state", "zoom":
-			icon = lucide.Camera()
+			icon = kubai.Camera()
 			if zh {
 				verbRun, verbDone = "正在观察界面", "观察界面"
 			} else {
 				verbRun, verbDone = "Inspecting UI", "Inspected UI"
 			}
 		case "verify_state":
-			icon = lucide.CheckCircle2()
+			icon = kubai.CheckCircle2()
 			if zh {
 				verbRun, verbDone = "正在验证界面状态", "验证界面状态"
 			} else {
 				verbRun, verbDone = "Verifying UI state", "Verified UI state"
 			}
 		case "click", "double_click", "right_click", "drag", "scroll", "move_cursor":
-			icon = lucide.MousePointerClick()
+			icon = kubai.MousePointerClick()
 			if zh {
 				verbRun, verbDone = "正在操作桌面", "操作桌面"
 			} else {
 				verbRun, verbDone = "Controlling UI", "Controlled UI"
 			}
 		case "type_text", "set_value", "press_key", "hotkey":
-			icon = lucide.Keyboard()
+			icon = kubai.Keyboard()
 			if zh {
 				verbRun, verbDone = "正在输入内容", "输入内容"
 			} else {
 				verbRun, verbDone = "Typing input", "Typed input"
 			}
 		case "launch_app":
-			icon = lucide.Rocket()
+			icon = kubai.Rocket()
 			if zh {
 				verbRun, verbDone = "正在启动应用", "启动应用"
 			} else {
@@ -1616,11 +1616,11 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 		return parsedTool{}, false
 	}
 	zh := s.isZH()
-	icon := lucide.Users()
+	icon := kubai.Users()
 	var verbRun, verbDone, obj string
 	switch {
 	case isNativeAsk || strings.Contains(low, "ask_user") || strings.Contains(low, "ask_question"):
-		icon = lucide.CircleHelp()
+		icon = kubai.CircleHelp()
 		if zh {
 			verbRun, verbDone = "正在等待你的回答", "向你提问"
 		} else {
@@ -1628,14 +1628,14 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 		}
 		obj = truncateInline(extractAskQuestionLabel(e.Text), 36)
 	case strings.Contains(low, "thread_list"):
-		icon = lucide.Users()
+		icon = kubai.Users()
 		if zh {
 			verbRun, verbDone = "正在查看同项目会话", "查看同项目会话"
 		} else {
 			verbRun, verbDone = "Listing project sessions", "Listed project sessions"
 		}
 	case strings.Contains(low, "session_claim_files"):
-		icon = lucide.Lock()
+		icon = kubai.Lock()
 		if zh {
 			verbRun, verbDone = "正在锁定编辑文件", "锁定编辑文件"
 		} else {
@@ -1643,14 +1643,14 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 		}
 		obj = truncateInline(extractJSONField(e.Text, "note"), 32)
 	case strings.Contains(low, "session_release_files"):
-		icon = lucide.Unlock()
+		icon = kubai.Unlock()
 		if zh {
 			verbRun, verbDone = "正在释放文件锁", "释放文件锁"
 		} else {
 			verbRun, verbDone = "Releasing file claims", "Released file claims"
 		}
 	case strings.Contains(low, "message_send"):
-		icon = lucide.MessageSquare()
+		icon = kubai.MessageSquare()
 		if zh {
 			verbRun, verbDone = "正在向协作会话发消息", "向协作会话发消息"
 		} else {
@@ -1658,7 +1658,7 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 		}
 		obj = truncateInline(extractJSONField(e.Text, "text"), 32)
 	case strings.Contains(low, "session_messages"):
-		icon = lucide.Inbox()
+		icon = kubai.Inbox()
 		if zh {
 			verbRun, verbDone = "正在读取协作消息", "读取协作消息"
 		} else {

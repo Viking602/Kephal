@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"vortex/internal/domain"
@@ -313,20 +313,19 @@ func reasoningBodyWithoutHeadline(body, headline string) string {
 	return ""
 }
 
-func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key string, live bool) *bool {
+func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key string, defaultOpen bool) *bool {
 	type reasoningDisclosureState struct {
-		open    bool
-		last    bool
-		userSet bool
+		open        bool
+		last        bool
+		lastDefault bool
+		userSet     bool
 	}
 	st := ui.Local(el, "open:"+key, func() reasoningDisclosureState {
-		// Reasoning stays open and visible by default (matching FlowDown / Lakr233 style);
-		// users can click the header to fold or unfold any thought block on demand.
-		cur := true
+		cur := defaultOpen
 		if explicit, ok := expanded[key]; ok {
 			cur = explicit
 		}
-		return reasoningDisclosureState{open: cur, last: cur}
+		return reasoningDisclosureState{open: cur, last: cur, lastDefault: defaultOpen}
 	})
 	if st.open != st.last {
 		st.userSet = true
@@ -334,11 +333,13 @@ func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key st
 	}
 	if explicit, ok := expanded[key]; ok {
 		st.open = explicit
-	} else if st.userSet {
+		st.userSet = true
+	} else if st.userSet || defaultOpen != st.lastDefault {
 		st.userSet = false
-		st.open = true
+		st.open = defaultOpen
 	}
 	st.last = st.open
+	st.lastDefault = defaultOpen
 	return &st.open
 }
 
@@ -465,11 +466,11 @@ func (s *desktop) liveReasoningAppearProgress(c *ui.Context, v *sessionView, ent
 // header and continuous vertical editorial rail (both while streaming and after settling).
 // Keeping a single stable widget tree across 1 -> 2 -> N segments eliminates the abrupt
 // unmount/remount snap when multi-segment thinking completes:
-//   - live: breathing Sparkles + shimmering "思考中" + right-side [Esc 中断] + segments unfolding
+//   - live: breathing Brain + shimmering "思考中" + right-side [Esc 中断] + segments unfolding
 //     smoothly beneath each other inside the same continuous rail with silky 680ms ink reveal.
-//   - settled: calm Sparkles + "思考了 N 秒" (or "思考了 N 秒 · M 段") morphing cleanly in place
+//   - settled: calm Brain + "思考了 N 秒" (or "思考了 N 秒 · M 段") morphing cleanly in place
 //     with zero layout shift (click header to fold/unfold on demand).
-func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive bool) {
+func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive, defaultOpen bool) {
 	if len(entries) == 0 {
 		return
 	}
@@ -515,7 +516,7 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 
 	appearRaw, appearK, seenLive := s.liveReasoningAppearProgress(c, v, entries, live, reduceMotion)
 	root := ui.Column(c.Key(key + "/root")).FillWidth()
-	openPtr := syncLiveReasoningDisclosure(root, v.expanded, key, live)
+	openPtr := syncLiveReasoningDisclosure(root, v.expanded, key, defaultOpen)
 	open := *openPtr
 	foldDur := 200 * time.Millisecond
 	foldEase := ui.EaseInOut
@@ -566,11 +567,11 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 				ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
 					if live {
 						ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-							v1LiveStepIcon(c, key+"/live-ic", lucide.Sparkles(), 12.5, p.RunAccent, reduceMotion)
+							v1LiveStepIcon(c, key+"/live-ic", kubai.Brain(), 13.5, p.RunAccent, reduceMotion)
 						})
 					} else {
 						ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-							ui.Icon(c, lucide.Sparkles()).Size(12, 12).FontSize(12).TextColor(reasoningNarrationIcon(p)).Shrink(0)
+							ui.Icon(c, kubai.Brain()).Size(13, 13).FontSize(13).TextColor(reasoningNarrationIcon(p)).Shrink(0)
 						})
 					}
 				})
@@ -635,7 +636,7 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 				})
 
 				if hasBody && (tr.Hovered() || !open || prog < 0.999) {
-					ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+					ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			})
 

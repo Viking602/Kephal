@@ -69,7 +69,7 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 	}
 
 	// 1b. Clicking the live thinking header lets the user optionally collapse it (showing first-line preview),
-	//     and clicking again restores the full live body.
+	//     and clicking again restores the full live body (which leaves v.expanded["th-rs/reasoning"]=true).
 	if err := tt.Click("思考中"); err != nil {
 		t.Fatalf("click live thinking header to collapse: %v", err)
 	}
@@ -84,12 +84,11 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 	if !tt.HasText("default_reasoning_summary") {
 		t.Fatalf("expected re-expanding live thought to restore full body, got texts=%v", tt.Texts())
 	}
-	delete(v.expanded, "th-rs/reasoning")
-	tt.Frame()
 
 	// 2. Once run settles with a final reply, the turn collapses its intermediate reasoning
 	//    into ONE TurnSummary receipt ("已工作 11 秒") and keeps ONLY the final output visible.
-	//    Clicking the receipt expands the reasoning block cleanly on demand.
+	//    Clicking the receipt expands the completed work with thinking blocks COLLAPSED by default
+	//    (even if the thought was toggled while running), showing "思考了 7 秒" + first-line preview.
 	s.snapshot.Runs[0].State = domain.Completed
 	s.snapshot.Runs[0].FinishedAt = now
 	v.history[1].Status = "completed"
@@ -108,14 +107,21 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 		t.Fatalf("expand settled work summary: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("思考了 7 秒") || !tt.HasText("default_reasoning_summary") {
-		t.Fatalf("expected expanding settled work summary to reveal '思考了 7 秒' + body, got texts=%v", tt.Texts())
+	if !tt.HasText("思考了 7 秒") || !tt.HasText("检查 Codex reasoning summary 配置") || tt.HasText("default_reasoning_summary") {
+		t.Fatalf("expected expanding settled work summary to show collapsed '思考了 7 秒' + preview while hiding body, got texts=%v", tt.Texts())
 	}
 	if dir := os.Getenv("AKIVLI_CAPTURE_DIR"); dir != "" {
 		saveSnapshot(t, dir, "reasoning-settled-expanded-light", tt)
 	}
 
-	// 3. Clicking the expanded settled thought header folds its body and shows first-line preview inline.
+	// 3. Clicking the collapsed settled thought header expands its body on demand, and clicking again folds it back.
+	if err := tt.Click("思考了 7 秒"); err != nil {
+		t.Fatalf("expand settled thought: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("思考了 7 秒") || !tt.HasText("default_reasoning_summary") {
+		t.Fatalf("expected clicking collapsed settled thought to reveal full body, got texts=%v", tt.Texts())
+	}
 	if err := tt.Click("思考了 7 秒"); err != nil {
 		t.Fatalf("collapse settled thought: %v", err)
 	}

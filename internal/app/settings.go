@@ -309,9 +309,9 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 	a.probeInFlight[rt] = call
 	a.probeMu.Unlock()
 
-	probeCtx := ctx
+	probeCtx := agent.WithDataDir(ctx, a.dataDir)
 	if needQuota {
-		probeCtx = agent.WithQuotaProbe(ctx)
+		probeCtx = agent.WithQuotaProbe(probeCtx)
 	}
 	var info agent.Info
 	if c, ok := ad.(agent.Configurable); ok {
@@ -434,7 +434,7 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 	a.quotaInFlight[rt] = call
 	a.probeMu.Unlock()
 
-	acc, quota := qp.ProbeQuota(agent.WithQuotaProbe(ctx), cfg)
+	acc, quota := qp.ProbeQuota(agent.WithQuotaProbe(agent.WithDataDir(ctx, a.dataDir)), cfg)
 	updatedAt := time.Now()
 	signedOut := acc != nil && !acc.LoggedIn
 	liveOK := !signedOut && hasQuotaData(quota) && (quota == nil || quota.Note == "")

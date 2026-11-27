@@ -12,7 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -86,7 +86,7 @@ func (s *desktop) importLocalPluginPath() {
 	s.callQuiet("extensions.plugin.import", app.ImportPluginParams{
 		SourceDir:   src,
 		Origin:      domain.OriginVortex,
-		IntoShared:  s.ext.importPluginIntoShared,
+		IntoShared:  false,
 		Worktree:    s.activeExtensionsWorktree(),
 		ProjectPath: s.activeExtensionsProjectPath(),
 	}, &st, func(err error) {
@@ -112,7 +112,7 @@ func (s *desktop) importHostPluginCandidate(cand domain.HostPluginCandidate) {
 	s.callQuiet("extensions.plugin.import", app.ImportPluginParams{
 		SourceDir:   cand.Path,
 		Origin:      cand.Origin,
-		IntoShared:  s.ext.hostImportIntoShared,
+		IntoShared:  false,
 		Worktree:    s.activeExtensionsWorktree(),
 		ProjectPath: s.activeExtensionsProjectPath(),
 	}, &st, func(err error) {
@@ -444,15 +444,11 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 					Size:        ltheme.Small,
 				}).Font(p.CodeFont).FontSize(12)
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-					destIdx := 0
-					if s.ext.importPluginIntoShared {
-						destIdx = 1
+					isolatedHint := "Imported strictly into Vortex's isolated directory (0-intrusion on local standalone CLIs)."
+					if s.isZH() {
+						isolatedHint = "仅导入至 Vortex 独立目录内，0 侵入不影响本地独立 CLI。"
 					}
-					settingsGlassSegmented(c, p, "ext-imp-plugin-dest", []string{
-						s.tr("Import as managed"), s.tr("Import to shared folder"),
-					}, destIdx, func(idx int) {
-						s.ext.importPluginIntoShared = (idx == 1)
-					})
+					ui.Text(c, isolatedHint).FontSize(11.5).TextColor(p.TextSubtle)
 					ui.Spacer(c)
 					settingsGlassButton(c, p, "ext-imp-plugin-cancel", s.tr("Cancel"), nil, false, false, false, func() {
 						s.ext.importPluginOpen = false
@@ -460,7 +456,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 					lobeBtn(c, p, "ext-imp-plugin-save", s.tr("Import"), btnOpts{
 						Variant: action.Primary,
 						Size:    ltheme.Small,
-						Icon:    lucide.Download(),
+						Icon:    kubai.Download(),
 						Loading: s.ext.saving,
 					}).OnClick(s.importLocalPluginPath)
 				})
@@ -479,7 +475,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Plugins (%d)"), len(filtered)), func() {
 		if len(filtered) == 0 {
 			ui.Column(c).FillWidth().Padding(26, 18).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, lucide.Puzzle()).FontSize(20).TextColor(p.TextSubtle)
+				ui.Icon(c, kubai.Puzzle()).FontSize(20).TextColor(p.TextSubtle)
 				if s.ext.agentFilterRT != "" && len(s.ext.state.Plugins) > 0 {
 					ui.Text(c, fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
 					settingsGlassButton(c, p, "ext-plugin-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
@@ -516,7 +512,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 				expBtn.Background(settingsGlassHoverBg(p))
 			}
 			expBtn.Children(func() {
-				ui.Icon(c, lucide.ChevronRight()).FontSize(13).TextColor(p.IconMuted).Rotate(90 * expProg)
+				ui.Icon(c, kubai.ChevronRight()).FontSize(13).TextColor(p.IconMuted).Rotate(90 * expProg)
 			}).OnClick(func() {
 				if s.ext.pluginExpanded == nil {
 					s.ext.pluginExpanded = map[string]bool{}
@@ -570,7 +566,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 						if delBtn.Hovered() {
 							col = p.Danger
 						}
-						ui.Icon(c, lucide.Trash2()).FontSize(13).TextColor(col)
+						ui.Icon(c, kubai.Trash2()).FontSize(13).TextColor(col)
 					}).OnClick(func() {
 						s.deleteManagedPlugin(pl)
 					})
@@ -639,7 +635,7 @@ func (s *desktop) settingsHooksSection(c *ui.Context, p palette, host ui.Element
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Lifecycle hooks (%d)"), len(filtered)), func() {
 		if len(filtered) == 0 {
 			ui.Column(c).FillWidth().Padding(26, 18).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, lucide.Webhook()).FontSize(20).TextColor(p.TextSubtle)
+				ui.Icon(c, kubai.Webhook()).FontSize(20).TextColor(p.TextSubtle)
 				if s.ext.agentFilterRT != "" && len(s.ext.state.Hooks) > 0 {
 					ui.Text(c, fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
 					settingsGlassButton(c, p, "ext-hook-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
@@ -729,7 +725,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 					})
 				}
 
-				settingsGlassButton(c, p, "ext-hk-test-"+item.Key, s.tr("Test"), lucide.Zap(), false, testingNow, false, func() {
+				settingsGlassButton(c, p, "ext-hk-test-"+item.Key, s.tr("Test"), kubai.Zap(), false, testingNow, false, func() {
 					s.testHookItem(hk)
 				})
 
@@ -742,7 +738,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 						editBtn.Border(1, ui.Transparent)
 					}
 					editBtn.Children(func() {
-						ui.Icon(c, lucide.Sliders()).FontSize(13).TextColor(p.IconMuted)
+						ui.Icon(c, kubai.Sliders()).FontSize(13).TextColor(p.IconMuted)
 					}).OnClick(func() {
 						s.openHookFormForEdit(hk)
 					})
@@ -759,7 +755,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 						if delBtn.Hovered() {
 							col = p.Danger
 						}
-						ui.Icon(c, lucide.Trash2()).FontSize(13).TextColor(col)
+						ui.Icon(c, kubai.Trash2()).FontSize(13).TextColor(col)
 					}).OnClick(func() {
 						s.deleteManagedHook(hk.ID)
 					})
@@ -863,7 +859,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 				lobeBtn(c, p, "ext-hk-save", s.tr("Save"), btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
-					Icon:    lucide.Check(),
+					Icon:    kubai.Check(),
 					Loading: s.ext.saving,
 				}).OnClick(s.saveHookForm)
 			})
@@ -912,11 +908,11 @@ func (s *desktop) settingsHostPluginsList(c *ui.Context, p palette, q string, ma
 					})
 					if item.Imported {
 						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-							ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
+							ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
 							ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
 						})
 					} else {
-						settingsGlassButton(c, p, "ext-imp-pl-"+item.Key, s.tr("Import"), lucide.Download(), true, s.ext.hostImporting[item.Key], false, func() {
+						settingsGlassButton(c, p, "ext-imp-pl-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.hostImporting[item.Key], false, func() {
 							s.importHostPluginCandidate(item)
 						})
 					}
@@ -968,11 +964,11 @@ func (s *desktop) settingsHostHooksList(c *ui.Context, p palette, q string, matc
 					})
 					if item.Imported {
 						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-							ui.Icon(c, lucide.Check()).FontSize(11).TextColor(p.Success)
+							ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
 							ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
 						})
 					} else {
-						settingsGlassButton(c, p, "ext-imp-hk-"+item.Key, s.tr("Import"), lucide.Download(), true, s.ext.saving, false, func() {
+						settingsGlassButton(c, p, "ext-imp-hk-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.saving, false, func() {
 							s.importHostHookCandidate(item)
 						})
 					}
@@ -1012,7 +1008,7 @@ func (s *desktop) settingsProjectExtensionsSection(c *ui.Context, p palette, pro
 			})
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if ovCount > 0 {
-					settingsGlassButton(c, p, "proj-ext-reset-"+proj.ID, s.tr("Reset overrides"), lucide.RotateCcw(), false, s.ext.saving, false, func() {
+					settingsGlassButton(c, p, "proj-ext-reset-"+proj.ID, s.tr("Reset overrides"), kubai.RotateCcw(), false, s.ext.saving, false, func() {
 						s.resetProjectExtensionOverrides(proj.Path)
 					})
 				}
@@ -1020,7 +1016,7 @@ func (s *desktop) settingsProjectExtensionsSection(c *ui.Context, p palette, pro
 				if s.ext.projExtExpanded {
 					expLbl = s.tr("Hide")
 				}
-				settingsGlassButton(c, p, "proj-ext-toggle-"+proj.ID, expLbl, lucide.Blocks(), false, false, false, func() {
+				settingsGlassButton(c, p, "proj-ext-toggle-"+proj.ID, expLbl, kubai.Blocks(), false, false, false, func() {
 					s.ext.projExtExpanded = !s.ext.projExtExpanded
 					if s.ext.projExtExpanded {
 						s.loadExtensionsForProject(proj.Path)

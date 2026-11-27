@@ -226,3 +226,54 @@ func TestProbeStatusLiveOptIn(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareAGYProbeHomeZeroIntrusion(t *testing.T) {
+	realHome := t.TempDir()
+	realAppData := filepath.Join(realHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(filepath.Join(realAppData, "conversations"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realAppData, "brain"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realAppData, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realAppData, "builtin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realAppData, "antigravity-oauth-token"), []byte("tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realAppData, "installation_id"), []byte("inst-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realAppData, "conversation_summaries.db"), []byte("host-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	baseEnv := []string{"HOME=" + realHome}
+	if runtime.GOOS == "windows" {
+		baseEnv = append(baseEnv, "USERPROFILE="+realHome)
+	}
+	probeEnv, cleanup := prepareAGYProbeHome(agent.WithDataDir(t.Context(), dataDir), baseEnv)
+	defer cleanup()
+
+	wantProbeHome := filepath.Join(dataDir, "runtime-profiles", "agy", "probe-home")
+	gotHome, ok := envLookup(probeEnv, "HOME")
+	if !ok || gotHome != wantProbeHome {
+		t.Fatalf("expected HOME=%q, got %q (ok=%v)", wantProbeHome, gotHome, ok)
+	}
+	probeAppData := filepath.Join(wantProbeHome, ".gemini", "antigravity-cli")
+	for _, linked := range []string{"antigravity-oauth-token", "installation_id", "bin", "builtin"} {
+		if _, err := os.Lstat(filepath.Join(probeAppData, linked)); err != nil {
+			t.Fatalf("expected login/runtime asset %q inside probe home: %v", linked, err)
+		}
+	}
+	for _, forbidden := range []string{"conversations", "brain", "conversation_summaries.db"} {
+		if _, err := os.Lstat(filepath.Join(probeAppData, forbidden)); !os.IsNotExist(err) {
+			t.Fatalf("probe home must NOT link host state %q (err=%v)", forbidden, err)
+		}
+	}
+}

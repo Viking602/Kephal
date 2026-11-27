@@ -16,7 +16,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -312,108 +312,11 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 	})
 }
 
-func (s *desktop) connectionBanner(c *ui.Context, p palette) {
-	now := c.Now()
-	if !s.connected && !s.starting {
-		s.wasDisconnected = true
-	} else if s.connected && s.wasDisconnected {
-		s.wasDisconnected = false
-		s.disconnectDismissed = false
-		s.reconnectedUntil = now.Add(2400 * time.Millisecond)
-	}
-	showDisconnected := !s.connected && !s.starting && !s.disconnectDismissed
-	showReconnected := s.connected && !s.reconnectedUntil.IsZero() && now.Before(s.reconnectedUntil)
-	if showReconnected {
-		if rem := s.reconnectedUntil.Sub(now); rem > 0 {
-			c.After(rem)
-		}
-	} else if !s.reconnectedUntil.IsZero() && !now.Before(s.reconnectedUntil) {
-		s.reconnectedUntil = time.Time{}
-	}
-
-	// Transient connection banner (Spec 5.11, 41/42-disconnected/reconnected-banner):
-	// Normal connected state renders NOTHING; disconnect shows centered floating amber pill (H=34, R=17)
-	// with Retry & ✕; reconnect shows green pill for 2.4s then auto-dismisses.
-	if showDisconnected || showReconnected {
-		wrap := ui.Row(c.Key("conn-banner-wrap")).FillWidth().Justify(ui.Center).Padding(8, 16, 2, 16).Shrink(0)
-		anim := float32(1)
-		if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
-			anim = clampF32(wrap.AnimateTo("conn-slide", 1, ui.Animation{Duration: 200 * time.Millisecond}), 0, 1)
-			if anim < 0.995 {
-				wrap.Translate(0, -(1-anim)*10).Opacity(anim)
-			}
-		}
-		wrap.Children(func() {
-			if showDisconnected {
-				pillBg := p.PanelOpaque.Mix(p.WarningFill, 0.16)
-				ui.Row(c.Key("conn-banner-disconnected")).Height(34).Padding(0, 10, 0, 14).Gap(9).Radius(17).
-					AlignItems(ui.Center).Background(pillBg).Border(1, p.WarningFill.Alpha(0.50)).
-					Shadow(0, 8, 24, 0, p.Shadow).Children(func() {
-					ui.Icon(c, lucide.WifiOff()).FontSize(13.5).TextColor(p.Warning).Shrink(0)
-					ui.Text(c, s.tr("Backend disconnected · Reconnecting…")).FontSize(12).FontWeight(580).
-						TextColor(p.Warning).SingleLine()
-
-					retryBtn := ui.ButtonBase(c.Key("conn-banner-retry")).Label(s.tr("Retry")).
-						Height(22).Padding(0, 9).Gap(4).Radius(11).Center().Shrink(0).Cursor(ui.CursorPointer).
-						Background(p.WarningFill.Alpha(0.20)).Border(1, p.WarningFill.Alpha(0.45)).Transition(p.Transition)
-					if retryBtn.Hovered() {
-						retryBtn.Background(p.WarningFill.Alpha(0.30))
-					}
-					retryBtn.Children(func() {
-						ui.Icon(c, lucide.RefreshCw()).FontSize(11).TextColor(p.Warning).Shrink(0)
-						ui.Text(c, s.tr("Retry")).FontSize(11).FontWeight(600).TextColor(p.Warning).SingleLine()
-					}).OnClick(s.retryConnect)
-
-					closeBtn := ui.ButtonBase(c.Key("conn-banner-close")).Label(s.tr("Close")).
-						Size(22, 22).Radius(11).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-					if closeBtn.Hovered() {
-						closeBtn.Background(p.WarningFill.Alpha(0.20))
-					}
-					closeBtn.Children(func() {
-						ui.Icon(c, lucide.X()).FontSize(11.5).TextColor(p.Warning)
-					}).OnClick(func() { s.disconnectDismissed = true })
-				})
-			} else {
-				pillBg := p.PanelOpaque.Mix(p.Success, 0.16)
-				ui.Row(c.Key("conn-banner-reconnected")).Height(34).Padding(0, 14).Gap(8).Radius(17).
-					AlignItems(ui.Center).Background(pillBg).Border(1, p.Success.Alpha(0.50)).
-					Shadow(0, 8, 24, 0, p.Shadow).Children(func() {
-					ui.Icon(c, lucide.Wifi()).FontSize(13.5).TextColor(p.Success).Shrink(0)
-					ui.Text(c, s.tr("Reconnected")).FontSize(12).FontWeight(600).TextColor(p.Success).SingleLine()
-				})
-			}
-		})
-	}
-}
-
-func (s *desktop) noticeBar(c *ui.Context, p palette) {
-	s.connectionBanner(c, p)
-
-	if s.notice == "" {
-		return
-	}
-	if s.settings {
-		// Unify all Settings alerts into the top drop-down toast so Settings layout never jumps.
-		s.pushWarningToast(s.notice)
-		s.notice = ""
-		return
-	}
-	noticeBg := p.Canvas
-	if p.Nebula {
-		noticeBg = ui.Transparent
-	}
-	ui.Row(c).FillWidth().MinWidth(0).Padding(8, 16).Background(noticeBg).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-		closed := false
-		feedback.Alert(c, s.notice, feedback.AlertProps{
-			Type:       feedback.Warning,
-			Variant:    feedback.Soft,
-			Selectable: true,
-			Closed:     &closed,
-		}).Grow(1).MinWidth(0)
-		if closed {
-			s.notice = ""
-		}
-	})
+// noticeBar is kept as a zero-height legacy drain hook: all notices and
+// connection alerts now render exclusively via the unified top drop-down
+// toast overlay in renderTopToast so layout never shifts.
+func (s *desktop) noticeBar(_ *ui.Context, _ palette) {
+	s.drainLegacyNotice()
 }
 
 func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullWidth bool) {
@@ -438,7 +341,7 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 	ui.Row(c).Height(headerH).Padding(topPad, rightPad, 0, leftPad).Gap(8).AlignItems(ui.Center).Shrink(0).
 		Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).DragWindow().Children(func() {
 		if fullWidth && s.prefs.SidebarHidden {
-			sidebarIconBtn(c, p, "expand-sidebar", s.tr("Show sidebar"), "mod+b", lucide.PanelLeft(), false, false).
+			sidebarIconBtn(c, p, "expand-sidebar", s.tr("Show sidebar"), "mod+b", kubai.PanelLeft(), false, false).
 				OnClick(func() { s.prefs.SidebarHidden = false })
 		}
 		if s.composingNew {
@@ -446,22 +349,22 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 			if proj.Name != "" {
 				projectBadge(c, proj, p.Dark, 21)
 				ui.Text(c, proj.Name).FontSize(13).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
-				ui.Icon(c, lucide.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, kubai.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 			}
 			ui.Text(c, s.tr("New session")).FontSize(13.5).FontWeight(620).TextColor(p.Text).SingleLine()
 		} else if found {
 			proj := s.projectFor(t.ProjectID)
 			projectBadge(c, proj, p.Dark, 21)
 			ui.Text(c, proj.Name).FontSize(13).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(150)
-			ui.Icon(c, lucide.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+			ui.Icon(c, kubai.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 			ui.Text(c, t.Title).FontSize(13.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 
 			if width >= 1040 {
 				ctxLabel := displayThreadBranch(t, proj)
-				ctxIcon := lucide.GitBranch()
+				ctxIcon := kubai.GitBranch()
 				if ctxLabel == "" {
 					ctxLabel = s.tr("Local folder")
-					ctxIcon = lucide.Folder()
+					ctxIcon = kubai.Folder()
 				}
 				ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
 					Background(p.Surface).Border(1, p.BorderSubtle).Margin(0, 0, 0, 2).Children(func() {
@@ -530,12 +433,12 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 					ui.Row(c).Height(28).Padding(0, 3).Gap(2).Radius(8).AlignItems(ui.Center).Shrink(0).
 						Background(ctrlBg).Border(1, ctrlBorder).Children(func() {
 						if showBottomToggle {
-							headerToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", lucide.PanelBottom(), s.prefs.ShowChecks, func() {
+							headerToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func() {
 								s.toggleTerminal(t)
 							})
 						}
 						if showRightToggle {
-							headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", lucide.PanelRight(), s.prefs.ShowWorkspace, func() {
+							headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func() {
 								s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
 								if s.prefs.ShowWorkspace {
 									s.refreshPanel()
@@ -547,7 +450,7 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 			}
 		}
 		if narrow && s.narrowPage != 0 {
-			sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+,", lucide.Settings(), false, false).
+			sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), false, false).
 				OnClick(func() { s.openSettings(-1, "") })
 		}
 	})
@@ -560,9 +463,9 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 			Variant: nav.TabsRounded,
 			Size:    ltheme.Small,
 			Items: []nav.TabItem{
-				{Label: s.tr("Projects"), Icon: lucide.Folder()},
-				{Label: s.tr("Conversation"), Icon: lucide.Sparkles()},
-				{Label: s.tr("Workspace"), Icon: lucide.PanelRight()},
+				{Label: s.tr("Projects"), Icon: kubai.Folder()},
+				{Label: s.tr("Conversation"), Icon: kubai.Sparkles()},
+				{Label: s.tr("Workspace"), Icon: kubai.PanelRight()},
 			},
 		}, nil)
 	})
@@ -691,25 +594,25 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 			hdr.Children(func() {
 				if bar.Left > 0 {
 					// macOS titlebar: [traffic lights] [|] [A] Vortex   ← →
-					sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", lucide.PanelLeft(), false, false).
+					sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", kubai.PanelLeft(), false, false).
 						OnClick(func() { s.prefs.SidebarHidden = true })
 					brandMarkBadge()
 					ui.Spacer(c)
 					ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
-						sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", lucide.ArrowLeft(), false, !s.canNavBack()).
+						sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", kubai.ArrowLeft(), false, !s.canNavBack()).
 							OnClick(s.navBack)
-						sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", lucide.ArrowRight(), false, !s.canNavForward()).
+						sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", kubai.ArrowRight(), false, !s.canNavForward()).
 							OnClick(s.navForward)
 					})
 				} else {
 					brandMarkBadge()
 					ui.Spacer(c)
 					ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-						sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", lucide.ArrowLeft(), false, !s.canNavBack()).
+						sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", kubai.ArrowLeft(), false, !s.canNavBack()).
 							OnClick(s.navBack)
-						sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", lucide.ArrowRight(), false, !s.canNavForward()).
+						sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", kubai.ArrowRight(), false, !s.canNavForward()).
 							OnClick(s.navForward)
-						sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", lucide.PanelLeft(), false, false).
+						sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", kubai.PanelLeft(), false, false).
 							OnClick(func() { s.prefs.SidebarHidden = true })
 					})
 				}
@@ -737,7 +640,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 					searchRow.BorderColor(p.BorderStrong)
 				}
 				searchRow.Children(func() {
-					ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
 						Placeholder(s.tr("Search")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
@@ -751,7 +654,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 						if clr.Hovered() {
 							clr.Background(p.SurfaceHover)
 						}
-						clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11.5).TextColor(p.TextMuted) }).
+						clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextMuted) }).
 							OnClick(func() { s.search = ""; s.searchFocus = true })
 					} else {
 						ui.Row(c).Height(18).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).
@@ -764,13 +667,13 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if len(s.snapshot.Projects) > 0 {
 						s.sidebarProjectFilterPopover(c, p)
-						sidebarIconBtn(c, p, "add-project", s.tr("Add project"), "", lucide.FolderPlus(), false, !s.connected).
+						sidebarIconBtn(c, p, "add-project", s.tr("Add project"), "", kubai.FolderPlus(), false, !s.connected).
 							OnClick(s.pickProject)
 					} else {
-						sidebarIconBtn(c, p, "add-project", s.tr("Open project"), "", lucide.FolderPlus(), false, !s.connected).
+						sidebarIconBtn(c, p, "add-project", s.tr("Open project"), "", kubai.FolderPlus(), false, !s.connected).
 							OnClick(s.pickProject)
 					}
-					sidebarIconBtn(c, p, "new-session", s.tr("New session"), "mod+n", lucide.SquarePen(), s.composingNew, !s.connected || len(s.snapshot.Projects) == 0).
+					sidebarIconBtn(c, p, "new-session", s.tr("New session"), "mod+n", kubai.SquarePen(), s.composingNew, !s.connected || len(s.snapshot.Projects) == 0).
 						OnClick(openNewSession)
 				})
 			})
@@ -794,7 +697,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 					ui.Column(c).Padding(20, 14).Gap(10).Radius(12).AlignItems(ui.Center).
 						Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
 						ui.Box(c).Size(36, 36).Radius(10).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-							ui.Icon(c, lucide.FolderPlus()).FontSize(18).TextColor(p.Accent)
+							ui.Icon(c, kubai.FolderPlus()).FontSize(18).TextColor(p.Accent)
 						})
 						ui.Text(c, s.tr("No projects yet.")).FontSize(13).FontWeight(580).TextColor(p.Text)
 						ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
@@ -802,7 +705,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 						lobeBtn(c, p, "empty-add-project", s.tr("Open project"), btnOpts{
 							Variant:  action.Primary,
 							Size:     ltheme.Small,
-							Icon:     lucide.FolderPlus(),
+							Icon:     kubai.FolderPlus(),
 							Disabled: !s.connected,
 						}).OnClick(s.pickProject)
 					})
@@ -812,7 +715,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 				if len(activeThreads) == 0 && len(settledThreads) == 0 {
 					if query != "" || len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly {
 						display.Empty(c, display.EmptyProps{
-							Icon:  lucide.Search(),
+							Icon:  kubai.Search(),
 							Title: s.tr("No matching sessions."),
 							Action: func() {
 								if len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly || s.search != "" {
@@ -828,14 +731,14 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 						})
 					} else {
 						display.Empty(c, display.EmptyProps{
-							Icon:        lucide.SquarePen(),
+							Icon:        kubai.SquarePen(),
 							Title:       s.tr("No sessions yet"),
 							Description: s.tr("Create a session in the selected project to start working."),
 							Action: func() {
 								lobeBtn(c, p, "empty-new-session", s.tr("New session"), btnOpts{
 									Variant:  action.Primary,
 									Size:     ltheme.Small,
-									Icon:     lucide.SquarePen(),
+									Icon:     kubai.SquarePen(),
 									Disabled: !s.connected,
 								}).OnClick(func() { s.openNewFor(s.snapshot.Projects[0].ID) })
 							},
@@ -896,7 +799,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 				setFg = p.Text
 			}
 			settingsBtn.Children(func() {
-				ui.Icon(c, lucide.Settings()).FontSize(14).TextColor(setFg).Shrink(0)
+				ui.Icon(c, kubai.Settings()).FontSize(14).TextColor(setFg).Shrink(0)
 				ui.Text(c, s.tr("Settings")).FontSize(12).FontWeight(520).TextColor(setFg).SingleLine()
 			}).OnClick(func() { s.openSettings(-1, "") })
 			overlay.Tooltip(c, settingsBtn, s.tr("Settings"), overlay.TooltipProps{Hotkey: "mod+comma"})
@@ -904,14 +807,14 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 			ui.Spacer(c)
 
 			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				sidebarIconBtn(c, p, "open-usage-stats", s.tr("Usage & stats"), "", lucide.BarChart(), false, false).
+				sidebarIconBtn(c, p, "open-usage-stats", s.tr("Usage & stats"), "", kubai.BarChart(), false, false).
 					OnClick(func() { s.openSettings(4, "") })
-				sidebarIconBtn(c, p, "open-palette", s.tr("Command palette"), "mod+k", lucide.Command(), false, false).
+				sidebarIconBtn(c, p, "open-palette", s.tr("Command palette"), "mod+k", kubai.Command(), false, false).
 					OnClick(s.openPalette)
-				themeIcon := lucide.Moon()
+				themeIcon := kubai.Moon()
 				themeTip := s.tr("Switch to dark mode")
 				if p.Dark {
-					themeIcon = lucide.Sun()
+					themeIcon = kubai.Sun()
 					themeTip = s.tr("Switch to light mode")
 				}
 				sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", themeIcon, false, false).
@@ -929,7 +832,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 
 func filterCheckIcon(checked bool) *ui.SVG {
 	if checked {
-		return lucide.Check()
+		return kubai.Check()
 	}
 	return nil
 }
@@ -991,11 +894,11 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 			case len(selectedProjects) == 1:
 				projectBadge(c, selectedProjects[0], p.Dark, 14)
 			default:
-				ui.Icon(c, lucide.Folder()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+				ui.Icon(c, kubai.Folder()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
 			}
 			ui.Text(c, label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle.Alpha(0.82)).SingleLine().Shrink(0)
-			ui.Icon(c, lucide.ChevronsUpDown()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+			ui.Icon(c, kubai.ChevronsUpDown()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 		})
 	} else {
 		trigger.Size(26, 26).Radius(6).Center().Shrink(0)
@@ -1028,7 +931,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 				if s.filterActiveOnly {
 					icCol = p.Accent
 				}
-				ui.Icon(c, lucide.ListFilter()).FontSize(14.5).TextColor(icCol)
+				ui.Icon(c, kubai.ListFilter()).FontSize(14.5).TextColor(icCol)
 			}
 			if s.filterActiveOnly {
 				ui.Box(c).Absolute().Top(2).Right(2).Size(5.5, 5.5).Radius(3).Background(p.Accent).Border(1, p.Sidebar)
@@ -1056,7 +959,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 				// Top search input (ComboboxSearchInput)
 				ui.Row(c).FillWidth().Height(38).Padding(0, 10).Gap(7).AlignItems(ui.Center).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-					ui.Icon(c, lucide.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+					ui.Icon(c, kubai.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
 					in := ui.TextInputBase(c.Key("sidebar-filter-search"), &s.projectFilterQuery).
 						Placeholder(s.tr("Search projects…")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search projects…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
@@ -1070,7 +973,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 						if clr.Hovered() {
 							clr.Background(settingsGlassHoverBg(p))
 						}
-						clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
+						clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
 							OnClick(func() { s.projectFilterQuery = ""; s.projectFilterFocus = true })
 					} else {
 						nebulaKbd(c, "Esc", p.TextMuted, p.BorderStrong)
@@ -1114,7 +1017,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
 							styleGlassOptionRow(allRow, p, allSelected, allRow.Hovered())
 							allRow.Children(func() {
-								ui.Icon(c, lucide.Layers()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
+								ui.Icon(c, kubai.Layers()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
 								weight := 480
 								if allSelected {
 									weight = 600
@@ -1158,7 +1061,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 											cfgBtn.Background(settingsGlassHoverBg(p))
 										}
 										cfgBtn.Children(func() {
-											ui.Icon(c, lucide.Settings()).FontSize(12.5).TextColor(p.IconMuted)
+											ui.Icon(c, kubai.Settings()).FontSize(12.5).TextColor(p.IconMuted)
 										})
 										overlay.Tooltip(c, cfgBtn, s.tr("Project settings"), overlay.TooltipProps{})
 										if cfgBtn.Clicked() {
@@ -1180,7 +1083,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 											pinCol = p.Accent
 										}
 										pinBtn.Children(func() {
-											ui.Icon(c, lucide.Pin()).FontSize(12.5).TextColor(pinCol)
+											ui.Icon(c, kubai.Pin()).FontSize(12.5).TextColor(pinCol)
 										})
 										overlay.Tooltip(c, pinBtn, pinTip, overlay.TooltipProps{})
 										if pinBtn.Clicked() {
@@ -1195,7 +1098,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 								} else {
 									ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 										if proj.Pinned {
-											ui.Icon(c, lucide.Pin()).FontSize(11).TextColor(p.Accent).Shrink(0)
+											ui.Icon(c, kubai.Pin()).FontSize(11).TextColor(p.Accent).Shrink(0)
 										}
 										ui.Text(c, fmt.Sprintf("%d", projCounts[proj.ID])).FontSize(11).FontFeatures("tnum").
 											TextColor(p.TextSubtle).SingleLine()
@@ -1239,7 +1142,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 							settingsBtn.Background(p.SurfaceHover)
 						}
 						settingsBtn.Children(func() {
-							ui.Icon(c, lucide.Settings()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+							ui.Icon(c, kubai.Settings()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 							ui.Text(c, s.tr("Project settings")).FontSize(11.5).FontWeight(500).TextColor(p.TextMuted).SingleLine()
 						}).OnClick(func() {
 							targetProj := ""
@@ -1262,7 +1165,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 							addProjBtn.Background(p.SurfaceHover)
 						}
 						addProjBtn.Children(func() {
-							ui.Icon(c, lucide.FolderPlus()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+							ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 							ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(520).TextColor(p.TextMuted).SingleLine()
 						}).OnClick(func() {
 							s.filterMenuOpen = false
@@ -1395,7 +1298,7 @@ func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread
 		hdr.Children(func() {
 			ui.Text(c, hdrLabel).FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 			ui.Spacer(c)
-			ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.85)).
+			ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.85)).
 				Shrink(0).Rotate(90 * prog)
 		}).OnClick(func() { s.prefs.SettledCollapsed = !s.prefs.SettledCollapsed })
 
@@ -1448,7 +1351,7 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 			if reopen.Hovered() {
 				reopen.Background(p.SurfaceHover)
 			}
-			reopen.Children(func() { ui.Icon(c, lucide.RotateCcw()).FontSize(12).TextColor(p.TextMuted) })
+			reopen.Children(func() { ui.Icon(c, kubai.RotateCcw()).FontSize(12).TextColor(p.TextMuted) })
 			overlay.Tooltip(c, reopen, s.tr("Reopen session"), overlay.TooltipProps{})
 			if reopen.Clicked() {
 				actionClicked = true
@@ -1507,9 +1410,9 @@ func (s *desktop) threadContextMenu(c *ui.Context, p palette, target ui.Element,
 
 // threadMenuItems is shared by the row context menu and the sidebar 更多 button.
 func (s *desktop) threadMenuItems(t domain.Thread, branch string, settled bool) []overlay.MenuItem {
-	toggleLabel, toggleIcon := s.tr("Settle session"), lucide.CircleCheck()
+	toggleLabel, toggleIcon := s.tr("Settle session"), kubai.CircleCheck()
 	if settled {
-		toggleLabel, toggleIcon = s.tr("Reopen session"), lucide.RotateCcw()
+		toggleLabel, toggleIcon = s.tr("Reopen session"), kubai.RotateCcw()
 	}
 	generating := s.titleGenInFlight[t.ID]
 	regenLabel := s.tr("Regenerate title")
@@ -1519,7 +1422,7 @@ func (s *desktop) threadMenuItems(t domain.Thread, branch string, settled bool) 
 	proj := s.projectFor(t.ProjectID)
 	items := []overlay.MenuItem{
 		{Key: "toggle-settle", Label: toggleLabel, Icon: toggleIcon},
-		{Key: "regen-title", Label: regenLabel, Icon: lucide.Sparkles(), Disabled: generating},
+		{Key: "regen-title", Label: regenLabel, Icon: kubai.Sparkles(), Disabled: generating},
 	}
 	if proj.ID != "" {
 		items = append(items, overlay.MenuItem{Divider: true})
@@ -1528,22 +1431,22 @@ func (s *desktop) threadMenuItems(t domain.Thread, branch string, settled bool) 
 			if s.isProjectFiltered(proj.ID) && len(s.activeFilterProjectIDs()) == 1 {
 				filterLbl = s.tr("Show all projects")
 			}
-			items = append(items, overlay.MenuItem{Key: "filter-project", Label: filterLbl, Icon: lucide.ListFilter()})
+			items = append(items, overlay.MenuItem{Key: "filter-project", Label: filterLbl, Icon: kubai.ListFilter()})
 		}
-		items = append(items, overlay.MenuItem{Key: "project-settings", Label: s.tr("Project settings"), Icon: lucide.Settings()})
+		items = append(items, overlay.MenuItem{Key: "project-settings", Label: s.tr("Project settings"), Icon: kubai.Settings()})
 	}
 	if branch != "" || t.Worktree != "" {
 		items = append(items, overlay.MenuItem{Divider: true})
 	}
 	if branch != "" {
-		items = append(items, overlay.MenuItem{Key: "copy-branch", Label: s.tr("Copy branch name"), Icon: lucide.GitBranch()})
+		items = append(items, overlay.MenuItem{Key: "copy-branch", Label: s.tr("Copy branch name"), Icon: kubai.GitBranch()})
 	}
 	if t.Worktree != "" {
 		copyPathLabel := s.tr("Copy folder path")
 		if showsWorktreeContext(t, proj) {
 			copyPathLabel = s.tr("Copy worktree path")
 		}
-		items = append(items, overlay.MenuItem{Key: "copy-wt", Label: copyPathLabel, Icon: lucide.Copy()})
+		items = append(items, overlay.MenuItem{Key: "copy-wt", Label: copyPathLabel, Icon: kubai.Copy()})
 	}
 	return items
 }
@@ -1702,6 +1605,7 @@ func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now tim
 						Brand:     modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)),
 						Effort:    s.effectiveThreadEffort(t),
 						Dark:      p.Dark,
+						Theme:     p,
 						StartMark: true,
 					}, p.Text, ui.Element{}, 0, 0)
 					lbl := s.tr("Active")
@@ -1717,7 +1621,7 @@ func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now tim
 					settleBtn.Background(p.SurfaceHover)
 				}
 				settleBtn.Children(func() {
-					ui.Icon(c, lucide.Check()).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+					ui.Icon(c, kubai.Check()).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
 					ui.Text(c, s.tr("Settle")).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
 				})
 				overlay.Tooltip(c, settleBtn, s.tr("Settle session"), overlay.TooltipProps{})
@@ -1752,12 +1656,12 @@ func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now tim
 		ui.Row(c).FillWidth().Height(18).AlignItems(ui.Center).Gap(6).Children(func() {
 			if displayBranch != "" {
 				ui.Row(c).AlignItems(ui.Center).Gap(4).MinWidth(0).Children(func() {
-					ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 					ui.Text(c, displayBranch).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
 				})
 			} else {
 				ui.Row(c).AlignItems(ui.Center).Gap(4).MinWidth(0).Children(func() {
-					ui.Icon(c, lucide.Folder()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.Folder()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 					ui.Text(c, s.tr("Local folder")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
 				})
 			}
@@ -1797,12 +1701,12 @@ func (s *desktop) empty(c *ui.Context, p palette, title, body, actionLabel strin
 
 			if run != nil {
 				if p.Nebula {
-					nebulaGradientButton(c, p, "empty-primary-action", actionLabel, lucide.Plus(), 34, !s.connected, run).Margin(8, 0, 0, 0)
+					nebulaGradientButton(c, p, "empty-primary-action", actionLabel, kubai.Plus(), 34, !s.connected, run).Margin(8, 0, 0, 0)
 				} else {
 					lobeBtn(c, p, "empty-primary-action", actionLabel, btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Middle,
-						Icon:     lucide.Plus(),
+						Icon:     kubai.Plus(),
 						Disabled: !s.connected,
 					}).Margin(8, 0, 0, 0).OnClick(run)
 				}
@@ -1892,25 +1796,25 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 	if s.connected && s.project != "" {
 		all = append(all, paletteEntry{
 			id: "cmd:new-session", title: s.tr("New session"), subtitle: s.projectFor(s.project).Name,
-			group: s.tr("Commands"), hotkey: "mod+n", icon: lucide.Plus(), run: s.openNew,
+			group: s.tr("Commands"), hotkey: "mod+n", icon: kubai.Plus(), run: s.openNew,
 		})
 	}
 	if s.connected {
 		all = append(all, paletteEntry{
 			id: "cmd:open-project", title: s.tr("Open project"), group: s.tr("Commands"),
-			icon: lucide.FolderPlus(), run: s.pickProject,
+			icon: kubai.FolderPlus(), run: s.pickProject,
 		})
 	}
 	all = append(all,
 		paletteEntry{
 			id: "cmd:toggle-sidebar", title: s.tr("Toggle sidebar"), group: s.tr("Commands"),
-			hotkey: "mod+b", icon: lucide.PanelLeft(), run: func() { s.prefs.SidebarHidden = !s.prefs.SidebarHidden },
+			hotkey: "mod+b", icon: kubai.PanelLeft(), run: func() { s.prefs.SidebarHidden = !s.prefs.SidebarHidden },
 		},
 	)
 	if found {
-		settleTitle, settleIcon := s.tr("Settle session"), lucide.CircleCheck()
+		settleTitle, settleIcon := s.tr("Settle session"), kubai.CircleCheck()
 		if s.isSettled(t.ID) {
-			settleTitle, settleIcon = s.tr("Reopen session"), lucide.RotateCcw()
+			settleTitle, settleIcon = s.tr("Reopen session"), kubai.RotateCcw()
 		}
 		all = append(all,
 			paletteEntry{
@@ -1919,11 +1823,11 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 			},
 			paletteEntry{
 				id: "cmd:changes", title: s.tr("Inspect git changes"), group: s.tr("Commands"),
-				icon: lucide.FileDiff(), run: func() { s.openWorkspaceTab(1) },
+				icon: kubai.FileDiff(), run: func() { s.openWorkspaceTab(1) },
 			},
 			paletteEntry{
 				id: "cmd:workspace", title: s.tr("Toggle workspace panel"), group: s.tr("Commands"),
-				hotkey: "mod+\\", icon: lucide.PanelRight(), run: func() {
+				hotkey: "mod+\\", icon: kubai.PanelRight(), run: func() {
 					s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
 					if s.prefs.ShowWorkspace {
 						s.refreshPanel()
@@ -1932,14 +1836,14 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 			},
 			paletteEntry{
 				id: "cmd:terminal", title: s.tr("Toggle terminal drawer"), group: s.tr("Commands"),
-				hotkey: "mod+j", icon: lucide.Terminal(), run: func() { s.toggleTerminal(t) },
+				hotkey: "mod+j", icon: kubai.Terminal(), run: func() { s.toggleTerminal(t) },
 			},
 		)
 	}
 	all = append(all,
 		paletteEntry{
 			id: "cmd:appearance", title: s.tr("Switch dark / light appearance"), group: s.tr("Commands"),
-			icon: lucide.Moon(), run: func() {
+			icon: kubai.Moon(), run: func() {
 				if s.prefs.Appearance == "dark" {
 					s.prefs.Appearance = "light"
 				} else {
@@ -1949,27 +1853,27 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 		},
 		paletteEntry{
 			id: "cmd:wb-board", title: "任务看板 (Task Board)", subtitle: "GitHub Issues · 人工建单 · AI 拆解任务",
-			group: s.tr("Commands"), icon: lucide.Layers(), run: func() { s.setWorkbenchMode(workbenchBoard) },
+			group: s.tr("Commands"), icon: kubai.Layers(), run: func() { s.setWorkbenchMode(workbenchBoard) },
 		},
 		paletteEntry{
 			id: "cmd:wb-cli", title: "多标签 Agent 终端 (Tern CLI)", subtitle: "Claude · Codex · AGY 持久化多标签确认",
-			group: s.tr("Commands"), icon: lucide.Terminal(), run: func() { s.setWorkbenchMode(workbenchCLI) },
+			group: s.tr("Commands"), icon: kubai.Terminal(), run: func() { s.setWorkbenchMode(workbenchCLI) },
 		},
 		paletteEntry{
 			id: "cmd:wb-dag", title: "DAG 可视化编排工作台", subtitle: "XYFlow · Mu/Jev 判断路由 · 黑盒容器隔离",
-			group: s.tr("Commands"), icon: lucide.GitFork(), run: func() { s.setWorkbenchMode(workbenchDAG) },
+			group: s.tr("Commands"), icon: kubai.GitFork(), run: func() { s.setWorkbenchMode(workbenchDAG) },
 		},
 		paletteEntry{
 			id: "cmd:agents-launch", title: s.tr("Agents & Launch"), subtitle: "Codex · Claude Code · AGY",
-			group: s.tr("Commands"), icon: lucide.Terminal(), run: func() { s.openSettings(1, "") },
+			group: s.tr("Commands"), icon: kubai.Terminal(), run: func() { s.openSettings(1, "") },
 		},
 		paletteEntry{
 			id: "cmd:project-settings", title: s.tr("Project settings"),
-			group: s.tr("Commands"), icon: lucide.PanelsTopLeft(), run: func() { s.openProjectSettings(s.project) },
+			group: s.tr("Commands"), icon: kubai.PanelsTopLeft(), run: func() { s.openProjectSettings(s.project) },
 		},
 		paletteEntry{
 			id: "cmd:settings", title: s.tr("Settings"), group: s.tr("Commands"),
-			hotkey: "mod+comma", icon: lucide.Settings(), run: func() { s.openSettings(-1, "") },
+			hotkey: "mod+comma", icon: kubai.Settings(), run: func() { s.openSettings(-1, "") },
 		},
 	)
 
@@ -2011,7 +1915,7 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 				card.Children(func() {
 					ui.Row(c).FillWidth().Height(48).Padding(0, 14).Gap(10).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Icon(c, lucide.Search()).FontSize(15).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, kubai.Search()).FontSize(15).TextColor(p.IconMuted).Shrink(0)
 						in := ui.TextInputBase(c.Key("palette-query"), &s.paletteQuery).
 							Placeholder(s.tr("Jump to session or run a command…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Command palette")).Grow(1).MinWidth(0).FontSize(14).TextColor(p.Text).FocusRing(false)
@@ -2057,7 +1961,7 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 					ui.Scroll(c.Key("palette-list")).MaxHeight(360).FillWidth().Children(func() {
 						ui.Column(c).Gap(2).Padding(6).FillWidth().Children(func() {
 							if len(matches) == 0 {
-								nebulaEmptyState(c, p, lucide.Search(), s.tr("No matching sessions."), "", "", nil)
+								nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching sessions."), "", "", nil)
 								return
 							}
 							lastGroup := ""
@@ -2165,7 +2069,7 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 				ui.Column(c).Gap(2).FillWidth().Children(func() {
 					if len(matches) == 0 {
 						display.Empty(c, display.EmptyProps{
-							Icon:  lucide.Search(),
+							Icon:  kubai.Search(),
 							Title: s.tr("No matching sessions."),
 						})
 						return
@@ -2255,7 +2159,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 						ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
 							ui.Box(c).Size(36, 36).Radius(10).Center().Shrink(0).
 								Background(p.Danger.Alpha(0.14)).Border(1, p.Danger.Alpha(0.32)).Children(func() {
-								ui.Icon(c, lucide.Trash2()).FontSize(17).TextColor(p.Danger)
+								ui.Icon(c, kubai.Trash2()).FontSize(17).TextColor(p.Danger)
 							})
 							ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 								ui.Text(c, confirmTitle).FontSize(15).FontWeight(700).TextColor(p.Text)
@@ -2271,7 +2175,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 							nebulaSecondaryButton(c, p, "dismiss-confirmation", s.tr("Cancel"), nil, 30, false, func() {
 								s.needsConfirm = false
 							})
-							nebulaDangerButton(c, p, "apply-confirmation", confirmAction, lucide.Trash2(), 30, true, false, func() {
+							nebulaDangerButton(c, p, "apply-confirmation", confirmAction, kubai.Trash2(), 30, true, false, func() {
 								s.needsConfirm = false
 								if s.confirm != nil {
 									s.confirm()

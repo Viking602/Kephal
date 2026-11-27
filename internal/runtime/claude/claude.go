@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -43,11 +45,11 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 		model = strings.TrimSpace(cfg.Model)
 	}
 
-	// Lightweight title generation runs stay strictly read-only with no tools, hooks, or MCP overhead.
+	// Lightweight title generation runs stay strictly read-only with no tools, hooks, MCP, or session writes.
 	if t.Role == "title" {
 		args := []string{
 			"-p", "--input-format", "stream-json", "--output-format", "stream-json",
-			"--verbose",
+			"--verbose", "--no-session-persistence",
 			"--permission-mode", "plan",
 			"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 			"--tools", "", "--setting-sources", "", "--settings", `{"disableAllHooks":true}`,
@@ -1094,6 +1096,59 @@ func claudeEnv(extra []domain.EnvVar) []string {
 	return agent.WithDefaultEnv(env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
 }
 
+// prepareClaudeProbeConfigDir isolates CLAUDE_CONFIG_DIR inside Vortex's dataDir
+// whenever Claude auth does not depend exclusively on macOS Keychain lookup keyed
+// by the default config dir. Only login credentials (.credentials.json) are linked.
+func prepareClaudeProbeConfigDir(ctx context.Context, cfgEnv []domain.EnvVar) ([]domain.EnvVar, func()) {
+	for _, kv := range cfgEnv {
+		if strings.EqualFold(strings.TrimSpace(kv.Key), "CLAUDE_CONFIG_DIR") && strings.TrimSpace(kv.Value) != "" {
+			return nil, func() {}
+		}
+	}
+	if strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")) != "" {
+		return nil, func() {}
+	}
+	home, _ := os.UserHomeDir()
+	credSrc := ""
+	if home != "" {
+		cand := filepath.Join(home, ".claude", ".credentials.json")
+		if _, err := os.Lstat(cand); err == nil {
+			credSrc = cand
+		}
+	}
+	hasTokenAuth := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" ||
+		strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")) != ""
+	for _, kv := range cfgEnv {
+		if (strings.EqualFold(kv.Key, "ANTHROPIC_API_KEY") || strings.EqualFold(kv.Key, "ANTHROPIC_AUTH_TOKEN")) && strings.TrimSpace(kv.Value) != "" {
+			hasTokenAuth = true
+		}
+	}
+	if goruntime.GOOS == "darwin" && credSrc == "" && !hasTokenAuth {
+		return nil, func() {}
+	}
+	var probeDir string
+	cleanup := func() {}
+	if dataDir := agent.DataDirFromContext(ctx); dataDir != "" {
+		probeDir = filepath.Join(dataDir, "runtime-profiles", "claude", "probe")
+		if err := os.MkdirAll(probeDir, 0o700); err != nil {
+			return nil, cleanup
+		}
+	} else {
+		tmp, err := os.MkdirTemp("", "vortex-claude-probe-*")
+		if err != nil {
+			return nil, cleanup
+		}
+		probeDir = tmp
+		cleanup = func() { _ = os.RemoveAll(tmp) }
+	}
+	if credSrc != "" {
+		dst := filepath.Join(probeDir, ".credentials.json")
+		_ = os.Remove(dst)
+		_ = os.Symlink(credSrc, dst)
+	}
+	return []domain.EnvVar{{Key: "CLAUDE_CONFIG_DIR", Value: probeDir}}, cleanup
+}
+
 // ProbeModels queries the local Claude Code CLI via stream-json control_request
 // initialize (zero LLM turns / zero tokens) and returns the real available models.
 func (c Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) []domain.ModelInfo {
@@ -1110,12 +1165,14 @@ func (Codec) ProbeCatalog(ctx context.Context, resolved platform.ResolvedExecuta
 
 	args := append(append([]string(nil), resolved.PrefixArgs...),
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
-		"--verbose",
+		"--verbose", "--no-session-persistence",
 		"--setting-sources", "",
 		"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--settings", `{"disableAllHooks":true}`,
 	)
-	env := claudeEnv(cfg.Env)
+	probeEnvOverrides, cleanupProbe := prepareClaudeProbeConfigDir(probeCtx, cfg.Env)
+	defer cleanupProbe()
+	env := claudeEnv(append(append([]domain.EnvVar(nil), cfg.Env...), probeEnvOverrides...))
 	p, err := stdio.Open(probeCtx, resolved.Path, "", args, env)
 	if err != nil {
 		return nil, agent.DiscoverRuntimeCommands("claude", "", nil)

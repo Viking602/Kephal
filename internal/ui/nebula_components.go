@@ -4,7 +4,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 )
 
 // vortexSidebarBrand renders the open theme-adaptive Vortex v6 brand mark + wordmark
@@ -204,7 +204,7 @@ func nebulaCheckbox(c *ui.Context, p palette, checked bool) {
 			}, 4)
 		})
 		box.Children(func() {
-			ui.Icon(c, lucide.Check()).FontSize(10).TextColor(ui.Hex("#FFFFFF"))
+			ui.Icon(c, kubai.Check()).FontSize(10).TextColor(ui.Hex("#FFFFFF"))
 		})
 	} else {
 		box.Border(1.5, p.BorderStrong)

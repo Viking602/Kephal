@@ -24,10 +24,10 @@ type codexHookTrustCache struct {
 // map for hooks defined strictly inside `<stagedHome>/hooks.json`, caching results by the
 // SHA-256 digest of hooks.json so subsequent launches incur zero extra latency.
 func ResolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) map[string]string {
-	return resolveCodexHookTrustHashes(stagedHome, "", codexExe, hooksJSON)
+	return resolveCodexHookTrustHashes(stagedHome, codexExe, hooksJSON)
 }
 
-func resolveCodexHookTrustHashes(stagedHome, sqliteHome, codexExe string, hooksJSON []byte) map[string]string {
+func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) map[string]string {
 	if strings.TrimSpace(stagedHome) == "" || len(hooksJSON) == 0 {
 		return nil
 	}
@@ -64,7 +64,7 @@ func resolveCodexHookTrustHashes(stagedHome, sqliteHome, codexExe string, hooksJ
 		"--disable", "plugins",
 		"--enable", "hooks",
 	)
-	env := agent.BuildEnv(os.Environ(), []string{"CODEX_THREAD_ID"}, codexIsolatedEnv(stagedHome, sqliteHome))
+	env := agent.BuildEnv(os.Environ(), []string{"CODEX_THREAD_ID", "CODEX_SQLITE_HOME"}, codexIsolatedEnv(stagedHome))
 	p, err := stdio.Open(ctx, resolved.Path, "", args, env)
 	if err != nil {
 		return nil

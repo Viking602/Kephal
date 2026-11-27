@@ -7,7 +7,7 @@ import (
 
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 )
 
 var (
@@ -208,7 +208,7 @@ func (s *desktop) orchestratorStudioDeck(
 						prevBtn.Opacity(0.32)
 					}
 					prevBtn.Children(func() {
-						ui.Icon(c, lucide.ChevronLeft()).FontSize(12).TextColor(p.TextMuted)
+						ui.Icon(c, kubai.ChevronLeft()).FontSize(12).TextColor(p.TextMuted)
 					}).OnClick(func() {
 						nextM := cycleRoleModel(candidates, curModel, -1)
 						nextE := s.resolvedEffort(rt, nextM, curEff)
@@ -249,7 +249,7 @@ func (s *desktop) orchestratorStudioDeck(
 						nextBtn.Opacity(0.32)
 					}
 					nextBtn.Children(func() {
-						ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(p.TextMuted)
+						ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(p.TextMuted)
 					}).OnClick(func() {
 						nextM := cycleRoleModel(candidates, curModel, 1)
 						nextE := s.resolvedEffort(rt, nextM, curEff)

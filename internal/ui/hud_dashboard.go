@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -152,7 +152,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p))
 			emptyCard.Children(func() {
 				ui.Row(c).FillWidth().Padding(16, 18).Gap(12).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, lucide.Gauge()).FontSize(18).TextColor(p.IconMuted).Shrink(0)
+					ui.Icon(c, kubai.Gauge()).FontSize(18).TextColor(p.IconMuted).Shrink(0)
 					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 						ui.Text(c, s.tr("Quota overview")).FontSize(13.5).FontWeight(600).TextColor(p.Text)
 						sub := s.tr("No live quota reported yet.")
@@ -161,7 +161,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 						}
 						ui.Text(c, sub).FontSize(12).TextColor(p.TextMuted)
 					})
-					settingsGlassButton(c, p, "usage-refresh-quota", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.probing, false, func() {
+					settingsGlassButton(c, p, "usage-refresh-quota", s.tr("Refresh quota"), kubai.RefreshCw(), true, s.probing, false, func() {
 						s.probeForceQuota()
 						s.loadUsageStats()
 					})
@@ -323,7 +323,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 								ui.Row(c).Height(19).Padding(0, 8).Gap(4).Radius(999).AlignItems(ui.Center).
 									Background(badgeBg).Border(1, badgeBd).Children(func() {
 									if probingRT {
-										s.quotaSpinnerIcon(c, hdrCol, "neb-custom-badge-spin-"+prov.rt, 10, p.Accent, true, lucide.RefreshCw(), reduceMotion)
+										s.quotaSpinnerIcon(c, hdrCol, "neb-custom-badge-spin-"+prov.rt, 10, p.Accent, true, kubai.RefreshCw(), reduceMotion)
 									}
 									ui.Text(c, badgeLbl).FontSize(10).TextColor(badgeFg).SingleLine()
 								})
@@ -350,11 +350,11 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 									if probingRT {
 										chkLbl = s.queryingShortLabel()
 									}
-									settingsGlassButton(c, p, "quota-check-agy", chkLbl, lucide.RefreshCw(), true, probingRT, false, func() {
+									settingsGlassButton(c, p, "quota-check-agy", chkLbl, kubai.RefreshCw(), true, probingRT, false, func() {
 										s.probeManualQuota("agy")
 									}).Label(s.tr("Check quota") + " " + runtimeName(prov.rt))
 								}
-								settingsGlassButton(c, p, "quota-cfg-"+prov.rt, s.tr("Configure"), lucide.SlidersHorizontal(), true, false, false, func() {
+								settingsGlassButton(c, p, "quota-cfg-"+prov.rt, s.tr("Configure"), kubai.SlidersHorizontal(), true, false, false, func() {
 									s.openSettings(1, prov.rt)
 								}).Label(s.tr("Configure") + " " + runtimeName(prov.rt))
 							})
@@ -418,7 +418,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 									chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
 								}
 								chk.Children(func() {
-									s.quotaSpinnerIcon(c, chk, "cls-agy-spin", 10.5, p.Accent, probingRT, lucide.RefreshCw(), reduceMotion)
+									s.quotaSpinnerIcon(c, chk, "cls-agy-spin", 10.5, p.Accent, probingRT, kubai.RefreshCw(), reduceMotion)
 									lbl := s.tr("Check quota")
 									if probingRT {
 										lbl = s.queryingShortLabel()
@@ -436,7 +436,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 							}
 							cfgLink.Children(func() {
 								ui.Text(c, s.tr("Configure")).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-								ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+								ui.Icon(c, kubai.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 							}).OnClick(func() {
 								s.openSettings(1, prov.rt)
 							})
@@ -544,7 +544,7 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 					})
 					if item.Credits != "" {
 						ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-							ui.Icon(c, lucide.Coins()).FontSize(11).TextColor(p.Warning).Shrink(0)
+							ui.Icon(c, kubai.Coins()).FontSize(11).TextColor(p.Warning).Shrink(0)
 							ui.Text(c, fmt.Sprintf("%s %s", item.Credits, s.tr("Credits"))).FontSize(11).FontWeight(560).
 								FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 						})
@@ -1486,20 +1486,20 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 	if narrow {
 		ui.Column(c).FillWidth().Gap(10).Children(func() {
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-				renderKPI("kpi-tokens", s.tr("Total tokens"), tokVal, tokBadge, tokSub, lucide.Sparkles(), p.Accent, tokBadgeFg, tokBadgeBg, tokRatioBar)
-				renderKPI("kpi-turns", s.tr("Completed turns"), fmt.Sprint(stats.CompletedRuns), "", turnsSub, lucide.Layers(), ui.Hex("#10B981"), p.TextMuted, p.Surface, nil)
+				renderKPI("kpi-tokens", s.tr("Total tokens"), tokVal, tokBadge, tokSub, kubai.Sparkles(), p.Accent, tokBadgeFg, tokBadgeBg, tokRatioBar)
+				renderKPI("kpi-turns", s.tr("Completed turns"), fmt.Sprint(stats.CompletedRuns), "", turnsSub, kubai.Layers(), ui.Hex("#10B981"), p.TextMuted, p.Surface, nil)
 			})
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-				renderKPI("kpi-speed", s.tr("Avg speed"), speedVal, "", speedSub, lucide.Zap(), p.Warning, p.TextMuted, p.Surface, nil)
-				renderKPI("kpi-proj", s.tr("Active project"), fmt.Sprint(stats.Projects), "", projSub, lucide.FolderKanban(), p.IconMuted, p.TextMuted, p.Surface, nil)
+				renderKPI("kpi-speed", s.tr("Avg speed"), speedVal, "", speedSub, kubai.Zap(), p.Warning, p.TextMuted, p.Surface, nil)
+				renderKPI("kpi-proj", s.tr("Active project"), fmt.Sprint(stats.Projects), "", projSub, kubai.FolderKanban(), p.IconMuted, p.TextMuted, p.Surface, nil)
 			})
 		})
 	} else {
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-			renderKPI("kpi-tokens", s.tr("Total tokens"), tokVal, tokBadge, tokSub, lucide.Sparkles(), p.Accent, tokBadgeFg, tokBadgeBg, tokRatioBar)
-			renderKPI("kpi-turns", s.tr("Completed turns"), fmt.Sprint(stats.CompletedRuns), "", turnsSub, lucide.Layers(), ui.Hex("#10B981"), p.TextMuted, p.Surface, nil)
-			renderKPI("kpi-speed", s.tr("Avg speed"), speedVal, "", speedSub, lucide.Zap(), p.Warning, p.TextMuted, p.Surface, nil)
-			renderKPI("kpi-proj", s.tr("Active project"), fmt.Sprint(stats.Projects), "", projSub, lucide.FolderKanban(), p.IconMuted, p.TextMuted, p.Surface, nil)
+			renderKPI("kpi-tokens", s.tr("Total tokens"), tokVal, tokBadge, tokSub, kubai.Sparkles(), p.Accent, tokBadgeFg, tokBadgeBg, tokRatioBar)
+			renderKPI("kpi-turns", s.tr("Completed turns"), fmt.Sprint(stats.CompletedRuns), "", turnsSub, kubai.Layers(), ui.Hex("#10B981"), p.TextMuted, p.Surface, nil)
+			renderKPI("kpi-speed", s.tr("Avg speed"), speedVal, "", speedSub, kubai.Zap(), p.Warning, p.TextMuted, p.Surface, nil)
+			renderKPI("kpi-proj", s.tr("Active project"), fmt.Sprint(stats.Projects), "", projSub, kubai.FolderKanban(), p.IconMuted, p.TextMuted, p.Surface, nil)
 		})
 	}
 
@@ -1846,9 +1846,9 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 									ui.Row(c).Height(18).Padding(0, 6).Gap(3).Radius(999).AlignItems(ui.Center).Shrink(0).
 										Background(settingsGlassTint(p, 0.50, 0.38)).Border(1, p.BorderSubtle).Children(func() {
 										if proj.Branch != "" {
-											ui.Icon(c, lucide.GitBranch()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+											ui.Icon(c, kubai.GitBranch()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 										} else {
-											ui.Icon(c, lucide.Folder()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+											ui.Icon(c, kubai.Folder()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 										}
 										ui.Text(c, branchLbl).Font(p.CodeFont).FontSize(10).TextColor(p.TextMuted).SingleLine()
 									})

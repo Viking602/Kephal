@@ -165,11 +165,7 @@ func (s *desktop) callWithNotice(method string, args, result any, reportNotice b
 		}
 		s.post(func() {
 			if err != nil && reportNotice {
-				if s.settings {
-					s.pushErrorToast(err.Error())
-				} else {
-					s.notice = err.Error()
-				}
+				s.pushErrorToast(err.Error())
 			}
 			if after != nil {
 				after(err)
@@ -227,6 +223,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 	}
 	s.setSettled(id, false)
 	hasMedia := len(atts) > 0
+	originRect := v.composerInputRect
 	if s.writes == nil {
 		// Headless/demo mode: simulate queue or mid-turn steer locally.
 		if method == "run.steer" {
@@ -235,6 +232,13 @@ func (s *desktop) sendDraft(id, method, run string) {
 				Seq: seq, ID: run + "/steer-" + domain.ID()[:8], RunID: run,
 				Kind: "steer", Text: text, Status: "acknowledged",
 			})
+			v.markMessageSentWithTrajectory(messageLaunchOpts{
+				runID:       run,
+				isSteer:     true,
+				steerText:   text,
+				previewText: text,
+				originRect:  originRect,
+			})
 		} else {
 			newRun := domain.Run{
 				ID: "run-q-" + domain.ID()[:8], ThreadID: id, Kind: "agent",
@@ -242,7 +246,14 @@ func (s *desktop) sendDraft(id, method, run string) {
 				Attachments: atts, Skills: skills,
 			}
 			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
-			v.markMessageSentWithOptions(newRun.ID, hasMedia, false)
+			v.markMessageSentWithTrajectory(messageLaunchOpts{
+				runID:       newRun.ID,
+				hasMedia:    hasMedia,
+				previewText: text,
+				attCount:    len(atts),
+				skillCount:  len(skills),
+				originRect:  originRect,
+			})
 		}
 		v.draft, v.savedDraft, v.editingDraft = "", "", false
 		if method == "run.send" {
@@ -278,7 +289,15 @@ func (s *desktop) sendDraft(id, method, run string) {
 				v.skills = nil
 				v.slashMenu.manualOpen = false
 				v.slashMenu.dismissedDraft = ""
-				v.markMessageSentWithOptions(sent.ID, hasMedia, expectImmediate)
+				v.markMessageSentWithTrajectory(messageLaunchOpts{
+					runID:           sent.ID,
+					hasMedia:        hasMedia,
+					expectImmediate: expectImmediate,
+					previewText:     text,
+					attCount:        len(atts),
+					skillCount:      len(skills),
+					originRect:      originRect,
+				})
 				// Seed the server-accepted run into snapshot immediately so the sent bubble
 				// launches on the exact same frame the composer clears (zero 15-30ms blank gap
 				// waiting for the watch stream round-trip).
@@ -300,6 +319,14 @@ func (s *desktop) sendDraft(id, method, run string) {
 						s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
 					}
 				}
+			} else if method == "run.steer" {
+				v.markMessageSentWithTrajectory(messageLaunchOpts{
+					runID:       run,
+					isSteer:     true,
+					steerText:   text,
+					previewText: text,
+					originRect:  originRect,
+				})
 			}
 			if rawDraft == v.draft || strings.TrimSpace(v.draft) == text {
 				v.draft = ""
@@ -659,7 +686,7 @@ func (s *desktop) sendNewSession() {
 		return
 	}
 	if len(s.availableRuntimes()) == 0 {
-		s.notice = s.tr("Detect an available CLI in Settings.")
+		s.pushWarningToast(s.tr("Detect an available CLI in Settings."))
 		return
 	}
 	s.ensureSettingsInit()
@@ -678,6 +705,7 @@ func (s *desktop) sendNewSession() {
 	}
 	title := deriveSessionTitle(text, titleFallback)
 	rawText := text
+	originRect := s.newComposerInputRect
 
 	s.prefs.LastRuntime = rt
 	s.prefs.LastModel = strings.TrimSpace(s.newModel)
@@ -750,6 +778,15 @@ func (s *desktop) sendNewSession() {
 			Attachments: atts, Skills: skills,
 		}
 		s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+		s.session(created.ID).markMessageSentWithTrajectory(messageLaunchOpts{
+			runID:           newRun.ID,
+			hasMedia:        len(atts) > 0,
+			expectImmediate: true,
+			previewText:     rawText,
+			attCount:        len(atts),
+			skillCount:      len(skills),
+			originRect:      originRect,
+		})
 		s.newDraft = ""
 		s.newAttachments = nil
 		s.newSkills = nil
@@ -793,7 +830,15 @@ func (s *desktop) sendNewSession() {
 			s.newSending = false
 			if sendErr == nil {
 				view := s.session(t.ID)
-				view.markMessageSentWithOptions(sent.ID, len(atts) > 0, true)
+				view.markMessageSentWithTrajectory(messageLaunchOpts{
+					runID:           sent.ID,
+					hasMedia:        len(atts) > 0,
+					expectImmediate: true,
+					previewText:     rawText,
+					attCount:        len(atts),
+					skillCount:      len(skills),
+					originRect:      originRect,
+				})
 				view.list.ScrollToEnd()
 			}
 		})
@@ -1016,7 +1061,7 @@ func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, fo
 			delete(s.titleGenInFlight, threadID)
 			if err != nil {
 				if force {
-					s.notice = err.Error()
+					s.pushErrorToast(err.Error())
 				}
 				return
 			}

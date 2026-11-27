@@ -21,7 +21,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	_ "golang.org/x/image/webp"
@@ -402,12 +402,12 @@ func (s *desktop) stageAttachmentPaths(paths []string, slots int) ([]domain.Atta
 
 func (s *desktop) stageImageAttachment(dst *[]domain.Attachment, raw []byte, name string) {
 	if len(*dst) >= maxComposerAttachments {
-		s.notice = s.tr(attachmentLimitMessage)
+		s.pushWarningToast(s.tr(attachmentLimitMessage))
 		return
 	}
 	att, err := s.saveAttachmentBytes(raw, name)
 	if err != nil {
-		s.notice = s.tr(err.Error())
+		s.pushErrorToast(s.tr(err.Error()))
 		return
 	}
 	*dst = append(*dst, att)
@@ -472,7 +472,7 @@ func (s *desktop) handleComposerPaste(c *ui.Context, dst *[]domain.Attachment, p
 			attachments, err := s.stageAttachmentPaths(paths, maxComposerAttachments-len(*dst))
 			*dst = append(*dst, attachments...)
 			if err != nil {
-				s.notice = s.tr(err.Error())
+				s.pushWarningToast(s.tr(err.Error()))
 			}
 			return true
 		}
@@ -522,7 +522,7 @@ func (s *desktop) handleComposerDrop(card ui.Element, dst *[]domain.Attachment) 
 		attachments, err := s.stageAttachmentPaths(paths, maxComposerAttachments-len(*dst))
 		*dst = append(*dst, attachments...)
 		if err != nil {
-			s.notice = s.tr(err.Error())
+			s.pushWarningToast(s.tr(err.Error()))
 		}
 	}
 	return over || fileOver
@@ -535,7 +535,7 @@ func (s *desktop) composerAttachmentButton(c *ui.Context, p palette, key string,
 		btn.Background(p.SurfaceHover)
 	}
 	btn.Children(func() {
-		ui.Icon(c, lucide.Paperclip()).FontSize(14.5).TextColor(p.IconMuted)
+		ui.Icon(c, kubai.Paperclip()).FontSize(14.5).TextColor(p.IconMuted)
 	}).OnClick(func() { s.openAttachmentPicker(dst) })
 	overlay.Tooltip(c, btn, s.tr("Attach files (or paste or drop them)"), overlay.TooltipProps{})
 }
@@ -546,14 +546,14 @@ func (s *desktop) openAttachmentPicker(dst *[]domain.Attachment) {
 	}
 	slots := maxComposerAttachments - len(*dst)
 	if slots <= 0 {
-		s.notice = s.tr(attachmentLimitMessage)
+		s.pushWarningToast(s.tr(attachmentLimitMessage))
 		return
 	}
 	opts := mygo.OpenDialogOptions{Parent: s.win, Title: s.tr("Attach files"), Multiple: true}
 	go func() {
 		paths, err := mygo.Dialog.Open(opts)
 		if err != nil {
-			s.post(func() { s.notice = err.Error() })
+			s.post(func() { s.pushErrorToast(err.Error()) })
 			return
 		}
 		if len(paths) == 0 {
@@ -564,9 +564,9 @@ func (s *desktop) openAttachmentPicker(dst *[]domain.Attachment) {
 			count := min(len(staged), maxComposerAttachments-len(*dst))
 			*dst = append(*dst, staged[:count]...)
 			if count < len(staged) {
-				s.notice = s.tr(attachmentLimitMessage)
+				s.pushWarningToast(s.tr(attachmentLimitMessage))
 			} else if err != nil {
-				s.notice = s.tr(err.Error())
+				s.pushWarningToast(s.tr(err.Error()))
 			}
 		})
 	}()
@@ -655,7 +655,7 @@ func (s *desktop) composerAttachmentsStrip(c *ui.Context, p palette, keyPrefix s
 							rm.Background(p.Danger)
 						}
 						rm.Children(func() {
-							ui.Icon(c, lucide.X()).FontSize(10.5).TextColor(ui.RGB(255, 255, 255))
+							ui.Icon(c, kubai.X()).FontSize(10.5).TextColor(ui.RGB(255, 255, 255))
 						}).OnClick(func() {
 							if i >= 0 && i < len(*dst) {
 								*dst = append((*dst)[:i], (*dst)[i+1:]...)

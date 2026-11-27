@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"vortex/internal/domain"
 )
 
@@ -167,7 +167,7 @@ func planExpandTogglePill(c *ui.Context, p palette, expanded bool, prog float32,
 		AlignItems(ui.Center).Shrink(0).
 		Background(pillBg).Border(1, pillBd).Transition(p.Transition).Children(func() {
 		ui.Text(c, toggleText).FontSize(11).FontWeight(550).TextColor(labelCol).SingleLine()
-		ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(iconCol).Shrink(0).Rotate(180 * prog)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(12).TextColor(iconCol).Shrink(0).Rotate(180 * prog)
 	})
 }
 
@@ -455,11 +455,15 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 				}
 
 				sheet.Children(func() {
-					// Header strip: progress badge + Esc hint + collapse pill
+					// Header strip: clickable progress badge (collapses on click) + Esc hint + collapse pill
 					ui.Row(c).FillWidth().Height(38).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.65)).Children(func() {
-						orbitalStatusNode(c, "plan-pop-orbit-"+t.ID, 16, running && !ps.AllDone, ps.AllDone, modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)), p.Dark, p.Accent, p.Success, p.TextSubtle)
-						planProgressBadges(c, p, s.tr("Plan track"), ps.DoneCount, ps.TotalSteps, ps.FailedCount, ps.SkippedCount, ps.AllDone, s.isZH())
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer).OnClick(func() {
+							v.planCapsuleOpen = false
+						}).Children(func() {
+							orbitalStatusNode(c, "plan-pop-orbit-"+t.ID, 16, running && !ps.AllDone, ps.AllDone, p)
+							planProgressBadges(c, p, s.tr("Task progress"), ps.DoneCount, ps.TotalSteps, ps.FailedCount, ps.SkippedCount, ps.AllDone, s.isZH())
+						})
 						ui.Spacer(c)
 						ui.Row(c).Height(20).Padding(0, 6).Radius(6).AlignItems(ui.Center).Shrink(0).
 							Background(settingsGlassTint(p, 0.50, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
@@ -493,7 +497,7 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 
 		// 2. Hanging pull-down tab handle: rides directly attached to the bottom center edge
 		//    of the unrolling curtain, supporting both click-to-pull-down and direct mouse drag.
-		trigger := ui.ButtonBase(c.Key("plan-track-trigger-"+t.ID)).Label(s.tr("Execution track")+" "+rawCount).
+		trigger := ui.ButtonBase(c.Key("plan-track-trigger-"+t.ID)).Label(s.tr("Task progress")+" "+rawCount).
 			Height(24).Padding(0, 10, 0, 9).Gap(5.5).AlignItems(ui.Center).Shrink(0).
 			Radius(0, 0, 10, 10).BorderWidth(0, 1, 1, 1).BorderColor(tabBorder).Clip().
 			Shadow(0, 4, 14, 0, tabShadow).Cursor(ui.CursorPointer)
@@ -557,14 +561,14 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 		}
 
 		trigger.Children(func() {
-			orbitalStatusNode(c, "plan-orbit-"+t.ID, 13, running && !ps.AllDone, ps.AllDone, modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)), p.Dark, p.Accent, p.Success, p.TextSubtle)
+			orbitalStatusNode(c, "plan-orbit-"+t.ID, 13, running && !ps.AllDone, ps.AllDone, p)
 			ui.Text(c, rawCount).FontSize(11.5).FontWeight(560).FontFeatures("tnum").
 				TextColor(countCol).SingleLine()
 			chevCol := p.IconMuted
 			if trigger.Hovered() || v.planCapsuleOpen || dragging {
 				chevCol = p.Text
 			}
-			ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(chevCol).Shrink(0).Rotate(180 * clampedProg)
+			ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(chevCol).Shrink(0).Rotate(180 * clampedProg)
 		}).OnClick(func() {
 			if !st.lastDragEnd.IsZero() && now.Sub(st.lastDragEnd) < 120*time.Millisecond {
 				return

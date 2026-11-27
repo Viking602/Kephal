@@ -19,7 +19,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -728,11 +728,13 @@ func (s *desktop) submitLocalProject(osPath string, initGit bool) {
 		s.picker.submitting = false
 		if err != nil {
 			msg := err.Error()
-			s.picker.submitErr = msg
 			lower := strings.ToLower(msg)
 			if !initGit && (strings.Contains(lower, "git project") || strings.Contains(lower, "not a git repository") || strings.Contains(lower, "existing commit")) {
 				s.picker.canInitGit = true
 				s.picker.initGitPath = osPath
+				s.pushWarningToast(s.tr("This folder is not a Git repository with an initial commit yet."))
+			} else {
+				s.pushErrorToast(msg)
 			}
 			return
 		}
@@ -758,7 +760,7 @@ func (s *desktop) submitCreateProject() {
 	}, &proj, func(err error) {
 		s.picker.submitting = false
 		if err != nil {
-			s.picker.submitErr = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.closeProjectPicker()
@@ -783,7 +785,7 @@ func (s *desktop) submitCloneProject() {
 	}, &proj, func(err error) {
 		s.picker.submitting = false
 		if err != nil {
-			s.picker.submitErr = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		s.closeProjectPicker()
@@ -802,7 +804,7 @@ func (s *desktop) openNativeFolderDialog(forDestParent bool) {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: s.win, Directory: true, Title: title})
 		s.post(func() {
 			if err != nil {
-				s.picker.submitErr = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			if len(paths) == 0 {
@@ -875,19 +877,19 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 			id: "src-new", mode: pickerModeCreate,
 			title: s.tr("New project"), desc: s.tr("Create a new Git repository by name"),
 			keywords: "new create init git 新建项目 仓库",
-			icon:     lucide.FolderGit2(),
+			icon:     kubai.FolderGit2(),
 		},
 		{
 			id: "src-local", mode: pickerModeLocal,
 			title: s.tr("Local folder"), desc: s.tr("Browse folders on disk"),
 			keywords: "local folder dir path browse 本地文件夹 目录 磁盘",
-			icon:     lucide.FolderPlus(),
+			icon:     kubai.FolderPlus(),
 		},
 		{
 			id: "src-giturl", mode: pickerModeGitURL,
 			title: s.tr("Git URL"), desc: s.tr("Clone from a remote URL"),
 			keywords: "git url remote clone ssh https 远程 克隆",
-			icon:     lucide.Link2(),
+			icon:     kubai.Link2(),
 		},
 		{
 			id: "src-github", mode: pickerModeGitHub,
@@ -1143,24 +1145,23 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 		})
 	})
 
-	// Inline error / optional "Initialize Git & Add" helper
-	if s.picker.submitErr != "" {
+	// Drain any legacy submitErr into the unified top drop-down toast; only keep the
+	// actionable "Initialize Git & Add" helper bar when an uninitialized folder is picked.
+	if s.picker.submitErr != "" && !(s.picker.canInitGit && s.picker.initGitPath != "") {
+		s.pushErrorToast(s.picker.submitErr)
+		s.picker.submitErr = ""
+	}
+	if s.picker.canInitGit && s.picker.initGitPath != "" {
 		ui.Row(c).FillWidth().Padding(8, 14).Gap(10).AlignItems(ui.Center).
-			Background(p.DangerSurface.Alpha(0.75)).BorderWidth(1, 0, 1, 0).BorderColor(p.Danger.Alpha(0.28)).Children(func() {
-			ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(p.Danger).Shrink(0)
-			msg := s.picker.submitErr
-			if s.picker.canInitGit {
-				msg = s.tr("This folder is not a Git repository with an initial commit yet.")
-			}
-			ui.Text(c, msg).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0)
-			if s.picker.canInitGit && s.picker.initGitPath != "" {
-				lobeBtn(c, p, "picker-init-git-add", s.tr("Initialize Git & Add"), btnOpts{
-					Variant: action.Primary,
-					Size:    ltheme.Small,
-					Icon:    lucide.FolderGit2(),
-					Loading: s.picker.submitting,
-				}).OnClick(func() { s.submitLocalProject(s.picker.initGitPath, true) })
-			}
+			Background(p.SurfaceRaised).BorderWidth(1, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+			ui.Icon(c, kubai.FolderGit2()).FontSize(14).TextColor(p.Accent).Shrink(0)
+			ui.Text(c, s.tr("This folder is not a Git repository with an initial commit yet.")).FontSize(12).TextColor(p.TextMuted).Grow(1).MinWidth(0)
+			lobeBtn(c, p, "picker-init-git-add", s.tr("Initialize Git & Add"), btnOpts{
+				Variant: action.Primary,
+				Size:    ltheme.Small,
+				Icon:    kubai.FolderGit2(),
+				Loading: s.picker.submitting,
+			}).OnClick(func() { s.submitLocalProject(s.picker.initGitPath, true) })
 		})
 	}
 
@@ -1197,9 +1198,9 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 							row.Background(p.Surface)
 						}
 						row.Children(func() {
-							ic := lucide.Folder()
+							ic := kubai.Folder()
 							if entry.isUp {
-								ic = lucide.CornerLeftUp()
+								ic = kubai.CornerLeftUp()
 							}
 							ui.Icon(c, ic).FontSize(15).TextColor(p.IconMuted).Shrink(0)
 							ui.Text(c, entry.name).FontSize(13.5).FontWeight(480).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
@@ -1371,23 +1372,20 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 			lobeBtn(c, p, "picker-browse-parent", s.tr("Browse…"), btnOpts{
 				Variant: action.Default,
 				Size:    ltheme.Small,
-				Icon:    lucide.FolderOpen(),
+				Icon:    kubai.FolderOpen(),
 			}).OnClick(func() { s.openNativeFolderDialog(true) })
 		})
 
 		if previewPath != "" {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, lucide.FolderGit2()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+				ui.Icon(c, kubai.FolderGit2()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 				ui.Text(c, previewPath).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 			})
 		}
 
 		if s.picker.submitErr != "" {
-			ui.Row(c).FillWidth().Padding(8, 10).Gap(8).Radius(8).AlignItems(ui.Center).
-				Background(p.DangerSurface.Alpha(0.75)).Border(1, p.Danger.Alpha(0.3)).Children(func() {
-				ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, s.picker.submitErr).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0)
-			})
+			s.pushErrorToast(s.picker.submitErr)
+			s.picker.submitErr = ""
 		}
 	})
 }
@@ -1399,7 +1397,7 @@ func (s *desktop) pickerHeaderBackBtn(c *ui.Context, p palette, onBack func()) {
 		btn.Background(p.SurfaceHover)
 	}
 	btn.Children(func() {
-		ui.Icon(c, lucide.ArrowLeft()).FontSize(15).TextColor(p.TextMuted)
+		ui.Icon(c, kubai.ArrowLeft()).FontSize(15).TextColor(p.TextMuted)
 	}).OnClick(onBack)
 }
 

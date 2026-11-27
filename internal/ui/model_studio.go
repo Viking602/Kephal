@@ -9,7 +9,7 @@ import (
 	"vortex/internal/app"
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 
@@ -322,7 +322,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		if opts.ModelOnly {
 			if opts.TriggerLabel != "" {
 				ui.Box(c).Size(18, 18).Radius(5).Center().Background(p.AccentSurface).Shrink(0).Children(func() {
-					ui.Icon(c, lucide.Sparkles()).FontSize(11).TextColor(p.Accent)
+					ui.Icon(c, kubai.Sparkles()).FontSize(11).TextColor(p.Accent)
 				})
 				ui.Text(c, opts.TriggerLabel).FontSize(11.5).FontWeight(600).TextColor(p.Text).
 					SingleLine().Ellipsis("…").MinWidth(0)
@@ -331,7 +331,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 				ui.Text(c, shownModel).FontSize(11.5).FontWeight(600).TextColor(p.Text).
 					SingleLine().Ellipsis("…").MinWidth(0)
 			}
-			chev := ui.Icon(c, lucide.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+			chev := ui.Icon(c, kubai.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
 			if chevRot != 0 {
 				chev.Rotate(chevRot)
 			}
@@ -395,7 +395,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			effTxt.Shrink(0)
 		}
 
-		chev := ui.Icon(c, lucide.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+		chev := ui.Icon(c, kubai.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
 		if chevRot != 0 {
 			chev.Rotate(chevRot)
 		}
@@ -760,7 +760,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						searchPill.Opacity(0.60)
 					}
 					searchPill.Children(func() {
-						ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
+						ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 						in := ui.TextInputBase(c.Key(opts.Key+"-search"), &s.modelSearch).
 							Placeholder(s.tr("Search agent or model")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Search agent or model")).Grow(1).MinWidth(0).
@@ -887,7 +887,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							if clr.Hovered() {
 								clr.Background(p.SurfaceHover)
 							}
-							clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(10.5).TextColor(p.TextMuted) }).
+							clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(10.5).TextColor(p.TextMuted) }).
 								OnClick(func() { s.modelSearch = ""; s.modelSearchFocus = true })
 						} else if !opts.ModelOnly {
 							ui.Row(c).Height(20).Padding(0, 6).Radius(5).Center().
@@ -1331,7 +1331,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 											stCol = p.Warning
 										}
 										stBtn.Children(func() {
-											ui.Icon(c, lucide.Star()).FontSize(10.5).TextColor(stCol)
+											ui.Icon(c, kubai.Star()).FontSize(10.5).TextColor(stCol)
 										})
 										overlay.Tooltip(c, stBtn, stTip, overlay.TooltipProps{})
 										if stBtn.Clicked() {
@@ -1421,7 +1421,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 												AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
 												Background(p.PrimaryFill.Alpha(0.12)).Border(1, p.Accent.Alpha(0.32))
 											customRow.Children(func() {
-												ui.Icon(c, lucide.Plus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+												ui.Icon(c, kubai.Plus()).FontSize(12).TextColor(p.Accent).Shrink(0)
 												ui.Text(c, s.tr("Use custom model")+": "+raw).FontSize(11).FontWeight(560).TextColor(p.Accent).
 													SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 											}).OnClick(func() {
@@ -1537,7 +1537,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									if len(models) == 0 {
 										if probing {
 											ui.Row(c).FillWidth().Padding(16, 12).Gap(6).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-												spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(12).TextColor(p.Accent).Shrink(0)
+												spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(12).TextColor(p.Accent).Shrink(0)
 												spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 												ui.Text(c, s.tr("Loading models…")).FontSize(11).TextColor(p.TextSubtle)
 											})
@@ -1548,7 +1548,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 													Height(24).Padding(0, 10).Gap(4).Radius(6).Center().Cursor(ui.CursorPointer).
 													Background(p.Surface).Border(1, p.Border)
 												ref.Children(func() {
-													ui.Icon(c, lucide.RefreshCw()).FontSize(10.5).TextColor(p.TextMuted)
+													ui.Icon(c, kubai.RefreshCw()).FontSize(10.5).TextColor(p.TextMuted)
 													ui.Text(c, s.tr("Re-detect")).FontSize(11).TextColor(p.Text).SingleLine()
 												}).OnClick(s.probeForce)
 											})
@@ -1758,7 +1758,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								xBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 							}
 							xBtn.Children(func() {
-								ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextSubtle)
+								ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextSubtle)
 							}).OnClick(func() { s.modelManageOpen = false })
 						})
 

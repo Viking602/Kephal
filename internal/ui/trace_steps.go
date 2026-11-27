@@ -9,7 +9,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
@@ -98,7 +98,7 @@ func traceTextMorph(reduceMotion bool, _ bool) ui.ContentTransition {
 // trace slot with a gentle breathing pulse while active (0 FPS under ReduceMotion).
 func v1LiveStepIcon(c *ui.Context, key string, icon *ui.SVG, size float32, color ui.Color, reduceMotion bool) {
 	if icon == nil {
-		icon = lucide.Terminal()
+		icon = kubai.Terminal()
 	}
 	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
 	op := float32(1.0)
@@ -121,7 +121,7 @@ func v1SpinningLoaderIcon(c *ui.Context, key string, size float32, color ui.Colo
 		deg = box.Loop("v1-spin", 1100*time.Millisecond, ui.Linear) * 360
 	}
 	box.Children(func() {
-		ui.Icon(c, lucide.Loader()).Size(size, size).FontSize(size).TextColor(color).Shrink(0).Rotate(deg)
+		ui.Icon(c, kubai.Loader()).Size(size, size).FontSize(size).TextColor(color).Shrink(0).Rotate(deg)
 	})
 }
 
@@ -138,17 +138,17 @@ func v1StepGlyph(c *ui.Context, p palette, key string, pt parsedTool, reduceMoti
 	switch {
 	case pt.IsRealError:
 		if ic == nil {
-			ic = lucide.SquareTerminal()
+			ic = kubai.SquareTerminal()
 		}
 		col = p.TextMuted
 	case pt.IsInterrupted:
-		ic = lucide.Ban()
+		ic = kubai.Ban()
 		col = p.TextSubtle
 	case pt.IsBenign:
 		col = p.TextSubtle.Alpha(0.75)
 	}
 	if ic == nil {
-		ic = lucide.SquareTerminal()
+		ic = kubai.SquareTerminal()
 	}
 	ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
 		ui.Icon(c, ic).Size(13.5, 13.5).FontSize(13.5).TextColor(col).Shrink(0)
@@ -233,6 +233,10 @@ func (s *desktop) renderCodexStepSummary(
 				}
 			}
 			ui.Text(c, lbl).FontSize(12.5).FontWeight(430).TextColor(p.TextMuted).SingleLine().Shrink(0)
+			if repeatCount > 1 && len(pt.EditFiles) <= 1 {
+				ui.Text(c, fmt.Sprintf("×%d", repeatCount)).Font(p.CodeFont).FontFeatures("tnum").
+					FontSize(11).FontWeight(440).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+			}
 			if len(pt.EditFiles) > 1 && (pt.Added > 0 || pt.Removed > 0) {
 				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if pt.Added > 0 {
@@ -245,7 +249,7 @@ func (s *desktop) renderCodexStepSummary(
 					}
 				})
 			}
-			ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * openProg)
+			ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * openProg)
 			return
 		}
 		prefix := "Edited "
@@ -486,7 +490,7 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 		// avoiding redundant right-side animated counters.
 	} else if pt.IsVerify && pt.ResultText != "" {
 		ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
-			ui.Icon(c, lucide.Check()).Size(12, 12).FontSize(12).TextColor(p.OkText).Shrink(0)
+			ui.Icon(c, kubai.Check()).Size(12, 12).FontSize(12).TextColor(p.OkText).Shrink(0)
 			ui.Text(c, pt.ResultText).FontSize(11.5).FontWeight(450).FontFeatures("tnum").TextColor(p.OkText).SingleLine()
 		})
 	} else if pt.ResultText != "" {
@@ -578,7 +582,7 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 				outBtn.Background(p.SurfaceHover.Alpha(0.72))
 			}
 			outBtn.Children(func() {
-				ui.Icon(c, lucide.ScrollText()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+				ui.Icon(c, kubai.ScrollText()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
 				ui.Text(c, outLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 			}).OnClick(func() {
 				v.toggleTimelineDetails(e.ID)
@@ -899,11 +903,11 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 			ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
 				if live {
 					ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						v1LiveStepIcon(c, key+"/live-ic", lucide.Layers(), 13.5, p.RunAccent, reduceMotion)
+						v1LiveStepIcon(c, key+"/live-ic", kubai.Layers(), 13.5, p.RunAccent, reduceMotion)
 					})
 				} else {
 					ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-						ui.Icon(c, lucide.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, kubai.Layers()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
 					})
 				}
 			})
@@ -957,7 +961,7 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 					ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font(p.CodeFont).FontFeatures("tnum").
 						FontSize(11).TextColor(dCol).SingleLine()
 				}
-				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 			})
 		})
 	})
@@ -1065,8 +1069,12 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 		rowH = 24
 	}
 
-	expanded := v.expanded[e.ID]
-	outer := ui.Column(c.Key("v1-step-" + e.ID)).FillWidth()
+	stepKey := e.ID
+	if len(tools) > 0 && tools[0].ID != "" {
+		stepKey = tools[0].ID
+	}
+	expanded := v.expanded[stepKey] || (e.ID != stepKey && v.expanded[e.ID])
+	outer := ui.Column(c.Key("v1-step-" + stepKey)).FillWidth()
 	animDur := 190 * time.Millisecond
 	if reduceMotion {
 		animDur = 0
@@ -1077,12 +1085,16 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 	}
 
 	outer.Children(func() {
-		tr := ui.ButtonBase(c.Key("v1-step-btn-"+e.ID)).Expanded(expanded).
+		tr := ui.ButtonBase(c.Key("v1-step-btn-"+stepKey)).Expanded(expanded).
 			FillWidth().MinHeight(rowH).Padding(0, 6, 0, 2).Radius(6).
 			Gap(7).AlignItems(ui.Center).Justify(ui.Start)
 		if hasDetails {
 			tr.Cursor(ui.CursorPointer).OnClick(func() {
-				v.expanded[e.ID] = !v.expanded[e.ID]
+				next := !expanded
+				v.expanded[stepKey] = next
+				if e.ID != stepKey {
+					delete(v.expanded, e.ID)
+				}
 				v.list.HoldPlace()
 			})
 			if tr.Hovered() {
@@ -1093,10 +1105,10 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 		}
 
 		tr.Children(func() {
-			v1StepGlyph(c, p, "g-"+e.ID, pt, reduceMotion)
+			v1StepGlyph(c, p, "g-"+stepKey, pt, reduceMotion)
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				s.renderCodexStepSummary(c, p, "sm-"+e.ID, pt, repeatCount, expanded, prog, reduceMotion)
+				s.renderCodexStepSummary(c, p, "sm-"+stepKey, pt, repeatCount, expanded, prog, reduceMotion)
 				if parallelTotal > 1 && parallelIndex == 0 && pt.IsRunning {
 					parLbl := fmt.Sprintf("并行 %d", parallelTotal)
 					if !zh {
@@ -1108,20 +1120,20 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 
 			ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
 				if imagePath != "" && imageSrc == nil {
-					prevChip := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).Label(s.tr("Preview image")).
+					prevChip := ui.ButtonBase(c.Key("tool-img-preview-"+stepKey)).Label(s.tr("Preview image")).
 						Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
 						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn)
 					if prevChip.Hovered() {
 						prevChip.Background(p.SurfaceHover).BorderColor(p.Border)
 					}
 					prevChip.Children(func() {
-						ui.Icon(c, lucide.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, kubai.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
 						ui.Text(c, s.tr("Preview image")).FontSize(10.5).FontWeight(460).TextColor(p.TextMuted).SingleLine()
 					}).OnClick(func() { s.openImageFile(imagePath, "") })
 				}
-				s.v1StepRightMeta(c, p, "rm-"+e.ID, pt, dur, narrow)
+				s.v1StepRightMeta(c, p, "rm-"+stepKey, pt, dur, narrow)
 				if hasDetails && !(pt.Category == toolCatEdit && expanded) && (tr.Hovered() || expanded) {
-					ui.Icon(c, lucide.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+					ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			})
 		})
@@ -1138,7 +1150,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 				w, h = maxW, maxH
 			}
 			scale := min(1, maxW/w, maxH/h)
-			preview := ui.ButtonBase(c.Key("tool-img-preview-"+e.ID)).
+			preview := ui.ButtonBase(c.Key("tool-img-preview-"+stepKey)).
 				Label(s.tr("Preview image")).AlignSelf(ui.Start).Margin(3, 0, 5, 25).
 				Size(max(24, w*scale), max(24, h*scale)).MaxWidthPercent(92).
 				Radius(7).Background(p.Surface).Border(1, p.BorderSubtle).Clip().
@@ -1153,10 +1165,10 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 
 		// Smooth height-clipped expanded detail panel (0 overhead when collapsed!)
 		if hasDetails && (expanded || prog > 0.001) {
-			clip := ui.Column(c.Key("v1-step-clip-" + e.ID)).FillWidth().Shrink(0)
+			clip := ui.Column(c.Key("v1-step-clip-" + stepKey)).FillWidth().Shrink(0)
 			var inner ui.Element
 			clip.Children(func() {
-				inner = ui.Column(c.Key("v1-step-inner-" + e.ID)).FillWidth().Shrink(0)
+				inner = ui.Column(c.Key("v1-step-inner-" + stepKey)).FillWidth().Shrink(0)
 				if prog < 0.999 {
 					inner.Opacity(clamp01(prog*1.45)).Translate(0, -(1-prog)*5)
 				}
@@ -1164,7 +1176,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 					s.v1ExpandedInspector(c, p, outer, tools, e, pt, totalLines)
 				})
 			})
-			measuredH := ui.Local(outer, "step-h:"+e.ID, func() *float32 { h := float32(0); return &h })
+			measuredH := ui.Local(outer, "step-h:"+stepKey, func() *float32 { h := float32(0); return &h })
 			if bh := inner.Bounds().H; bh > 0 {
 				**measuredH = bh
 			}

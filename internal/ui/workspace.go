@@ -17,7 +17,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -61,9 +61,9 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 				if showWT && strings.TrimSpace(t.Branch) != "" {
 					headerBranch = t.Branch
 				}
-				wsIcon := lucide.GitBranch()
+				wsIcon := kubai.GitBranch()
 				if headerBranch == "" {
-					wsIcon = lucide.Folder()
+					wsIcon = kubai.Folder()
 				}
 				label := shortWorkspaceLabel(headerBranch, proj.Name, s.tr("Workspace"))
 				tip := t.Worktree
@@ -87,7 +87,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					warnBadge := ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0).
 						Background(p.WarningSurface.Alpha(0.75)).Border(1, p.Warning.Alpha(0.28))
 					warnBadge.Children(func() {
-						ui.Icon(c, lucide.TriangleAlert()).FontSize(12).TextColor(p.Warning)
+						ui.Icon(c, kubai.TriangleAlert()).FontSize(12).TextColor(p.Warning)
 					})
 					overlay.Tooltip(c, warnBadge, s.tr("Original checkout has changes")+" — "+s.tr("The imported repository has local changes. This worktree starts from its committed baseline."), overlay.TooltipProps{})
 				}
@@ -101,7 +101,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 						openBtn.Background(p.SidebarRowHover)
 					}
 					openBtn.Children(func() {
-						ui.Icon(c, lucide.FolderOpen()).FontSize(13).TextColor(p.IconMuted)
+						ui.Icon(c, kubai.FolderOpen()).FontSize(13).TextColor(p.IconMuted)
 					}).OnClick(func() { s.openFolderInOS(t.Worktree) })
 					overlay.Tooltip(c, openBtn, s.tr("Open in Finder"), overlay.TooltipProps{})
 
@@ -118,7 +118,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					closeBtn.Background(p.SidebarRowHover)
 				}
 				closeBtn.Children(func() {
-					ui.Icon(c, lucide.X()).FontSize(13.5).TextColor(p.IconMuted)
+					ui.Icon(c, kubai.X()).FontSize(13.5).TextColor(p.IconMuted)
 				}).OnClick(func() { s.prefs.ShowWorkspace = false })
 				overlay.Tooltip(c, closeBtn, s.tr("Hide workspace"), overlay.TooltipProps{Hotkey: "mod+\\"})
 			})
@@ -129,11 +129,11 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 				icon  *ui.SVG
 				badge string
 			}{
-				{s.tr("Files"), lucide.Folder(), ""},
-				{s.tr("Changes"), lucide.FileDiff(), countBadge(len(pv.changes))},
-				{s.tr("Runs short"), lucide.Activity(), ""},
-				{s.tr("Handoffs"), lucide.GitPullRequest(), countBadge(len(s.snapshot.Tasks))},
-				{s.tr("Browser"), lucide.Globe(), ""},
+				{s.tr("Files"), kubai.Folder(), ""},
+				{s.tr("Changes"), kubai.FileDiff(), countBadge(len(pv.changes))},
+				{s.tr("Runs short"), kubai.Activity(), ""},
+				{s.tr("Handoffs"), kubai.GitPullRequest(), countBadge(len(s.snapshot.Tasks))},
+				{s.tr("Browser"), kubai.Globe(), ""},
 			}
 			ui.Row(c.Key("workspace-tabs")).FillWidth().Gap(2).AlignItems(ui.End).Children(func() {
 				for i, tab := range tabs {
@@ -184,13 +184,8 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 		})
 
 		if pv.issue != "" {
-			ui.Column(c).Padding(8, 12, 0, 12).Shrink(0).Children(func() {
-				feedback.Alert(c, pv.issue, feedback.AlertProps{
-					Type:       feedback.Warning,
-					Variant:    feedback.Soft,
-					Selectable: true,
-				})
-			})
+			s.pushErrorToast(pv.issue)
+			pv.issue = ""
 		}
 
 		reduceMotion := s.reduceMotion(c)
@@ -323,7 +318,7 @@ func (s *desktop) loadFiles(id, dir string) {
 			}
 			pv.busy = false
 			if err != nil {
-				pv.issue = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			pv.files, pv.loaded = nodes, true
@@ -385,7 +380,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 				}
 			}
 			upBtn.Children(func() {
-				ui.Icon(c, lucide.ArrowLeft()).FontSize(13).TextColor(upFg)
+				ui.Icon(c, kubai.ArrowLeft()).FontSize(13).TextColor(upFg)
 			}).OnClick(func() {
 				pv.fileFilter = ""
 				s.loadFiles(t.ID, path.Dir(pv.dir))
@@ -399,13 +394,13 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			ui.Row(c).Grow(1).MinWidth(0).Gap(2).AlignItems(ui.Center).Children(func() {
 				if startCrumb > 0 {
 					ui.Text(c, "…").FontSize(11.5).TextColor(p.TextSubtle).Padding(0, 2).SingleLine()
-					ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).Shrink(0)
+					ui.Icon(c, kubai.ChevronRight()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).Shrink(0)
 				}
 				for idx := startCrumb; idx < len(crumbs); idx++ {
 					cr := crumbs[idx]
 					isLast := idx == len(crumbs)-1
 					if idx > startCrumb {
-						ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).Shrink(0)
+						ui.Icon(c, kubai.ChevronRight()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).Shrink(0)
 					}
 					cb := ui.ButtonBase(c.Key("crumb-"+cr.path)).Label(cr.label).Disabled(isLast).
 						Height(22).Padding(0, 5).Radius(5).AlignItems(ui.Center).Transition(p.Transition)
@@ -441,7 +436,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 				refBtn.Background(p.SidebarRowHover)
 			}
 			refBtn.Children(func() {
-				ui.Icon(c, lucide.RefreshCw()).FontSize(12.5).TextColor(p.IconMuted)
+				ui.Icon(c, kubai.RefreshCw()).FontSize(12.5).TextColor(p.IconMuted)
 			}).OnClick(func() { s.loadFiles(t.ID, pv.dir) })
 			overlay.Tooltip(c, refBtn, s.tr("Refresh"), overlay.TooltipProps{})
 		})
@@ -453,7 +448,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			searchBox.BorderColor(p.Accent.Alpha(0.55))
 		}
 		searchBox.Children(func() {
-			ui.Icon(c, lucide.Search()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+			ui.Icon(c, kubai.Search()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 			ui.TextInputBase(c.Key("ws-file-filter"), &pv.fileFilter).
 				Placeholder(s.tr("Filter files…")).PlaceholderColor(p.TextSubtle).
 				Label(s.tr("Filter files…")).Grow(1).MinWidth(0).
@@ -465,7 +460,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 					clr.Background(p.SurfaceHover)
 				}
 				clr.Children(func() {
-					ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted)
+					ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted)
 				}).OnClick(func() { pv.fileFilter = "" })
 			}
 		})
@@ -473,10 +468,10 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 
 	if len(pv.files) == 0 && !pv.busy && pv.loaded {
 		if p.Nebula {
-			nebulaEmptyState(c, p, lucide.Folder(), s.tr("This folder is empty."), "", "", nil)
+			nebulaEmptyState(c, p, kubai.Folder(), s.tr("This folder is empty."), "", "", nil)
 		} else {
 			display.Empty(c, display.EmptyProps{
-				Icon:  lucide.Folder(),
+				Icon:  kubai.Folder(),
 				Title: s.tr("This folder is empty."),
 			})
 		}
@@ -484,10 +479,10 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 	}
 	if len(filtered) == 0 && q != "" {
 		if p.Nebula {
-			nebulaEmptyState(c, p, lucide.Search(), s.tr("No matching files"), "", "", nil)
+			nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching files"), "", "", nil)
 		} else {
 			display.Empty(c, display.EmptyProps{
-				Icon:  lucide.Search(),
+				Icon:  kubai.Search(),
 				Title: s.tr("No matching files"),
 			})
 		}
@@ -520,7 +515,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		row.Children(func() {
 			if f.Directory {
 				if p.Nebula {
-					ui.Icon(c, lucide.Folder()).FontSize(14).TextColor(p.Accent).Shrink(0)
+					ui.Icon(c, kubai.Folder()).FontSize(14).TextColor(p.Accent).Shrink(0)
 				} else {
 					folderIconView(c, 15.5)
 				}
@@ -543,7 +538,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 				if hovered {
 					chevCol = p.TextMuted
 				}
-				ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(chevCol).Shrink(0)
+				ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(chevCol).Shrink(0)
 			} else if hovered {
 				cpBtn := ui.ButtonBase(c.Key("fcopy-"+f.Path)).Label(s.tr("Copy relative path")).
 					Size(22, 22).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
@@ -551,7 +546,7 @@ func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 					cpBtn.Background(p.SidebarRowSelected)
 				}
 				cpBtn.Children(func() {
-					ui.Icon(c, lucide.Copy()).FontSize(11.5).TextColor(p.IconMuted)
+					ui.Icon(c, kubai.Copy()).FontSize(11.5).TextColor(p.IconMuted)
 				})
 				overlay.Tooltip(c, cpBtn, s.tr("Copy relative path"), overlay.TooltipProps{})
 				if cpBtn.Clicked() {
@@ -605,7 +600,7 @@ func (s *desktop) openFile(id, name string) {
 			}
 			pv.busy = false
 			if err != nil {
-				pv.issue = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			pv.file, pv.edit = result, nil
@@ -630,7 +625,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 	}
 	ui.Row(c).Padding(6, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-		toolbarIconBtn(c, p, "file-close", s.tr("Back to files"), "", lucide.ChevronLeft(), false, false).OnClick(func() {
+		toolbarIconBtn(c, p, "file-close", s.tr("Back to files"), "", kubai.ChevronLeft(), false, false).OnClick(func() {
 			closeFile := func() { pv.file, pv.edit, pv.issue, pv.requestFile = workspace.File{}, nil, "", "" }
 			if dirty {
 				s.ask(s.tr("Discard unsaved edits?"), closeFile)
@@ -656,12 +651,12 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 			lobeBtn(c, p, "open-img-viewer", s.tr("Open in viewer"), btnOpts{
 				Variant: action.Default,
 				Size:    ltheme.Small,
-				Icon:    lucide.Maximize2(),
+				Icon:    kubai.Maximize2(),
 			}).OnClick(func() {
 				s.openWorkspaceImageGallery(t, pv, pv.file.Path)
 			})
 		} else {
-			toolbarIconBtn(c, p, "reload-file", s.tr("Reload"), "", lucide.RefreshCw(), false, pv.busy).OnClick(func() {
+			toolbarIconBtn(c, p, "reload-file", s.tr("Reload"), "", kubai.RefreshCw(), false, pv.busy).OnClick(func() {
 				reload := func() { s.openFile(t.ID, pv.file.Path) }
 				if dirty {
 					s.ask(s.tr("Discard unsaved edits?"), reload)
@@ -681,7 +676,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 		ui.Column(c).Grow(1).FillWidth().MinHeight(0).Padding(16).Gap(10).Center().Background(p.CodeBg).Children(func() {
 			if imgSrc == nil {
 				display.Empty(c, display.EmptyProps{
-					Icon:  lucide.ImageOff(),
+					Icon:  kubai.ImageOff(),
 					Title: s.tr("Unable to load image"),
 				})
 				return
@@ -708,7 +703,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 	}
 	if pv.file.Binary {
 		display.Empty(c, display.EmptyProps{
-			Icon:  lucide.File(),
+			Icon:  kubai.File(),
 			Title: s.tr("This file is binary."),
 		})
 		return
@@ -732,7 +727,7 @@ func (s *desktop) saveFile(id string, pv *panelView) {
 			return
 		}
 		if err != nil {
-			pv.issue = err.Error()
+			s.pushErrorToast(err.Error())
 			return
 		}
 		pv.file = f
@@ -771,7 +766,7 @@ func (s *desktop) loadChangesFor(id string, force bool) {
 		s.post(func() {
 			pv.listingChanges = false
 			if err != nil {
-				pv.issue = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			pv.changes = changes
@@ -802,7 +797,8 @@ func (s *desktop) openDiff(id, name string) {
 				return
 			}
 			if err != nil {
-				pv.diff, pv.issue = nil, err.Error()
+				pv.diff = nil
+				s.pushErrorToast(err.Error())
 				return
 			}
 			pv.binaryDiff = f.Binary
@@ -836,7 +832,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 	ui.Row(c).Padding(7, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		if pv.diffPath != "" {
-			toolbarIconBtn(c, p, "changes-back", s.tr("Back to changes"), "", lucide.ChevronLeft(), false, false).
+			toolbarIconBtn(c, p, "changes-back", s.tr("Back to changes"), "", kubai.ChevronLeft(), false, false).
 				OnClick(func() { pv.diff, pv.diffPath, pv.binaryDiff = nil, "", false })
 			fileIconView(c, pv.diffPath, 14)
 			ui.Text(c, pv.diffPath).Font(p.CodeFont).FontSize(11.5).FontWeight(550).TextColor(p.Text).
@@ -879,10 +875,10 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 					}).OnClick(func() { s.prefs.DiffSplit = true })
 				})
 			} else {
-				diffIcon := lucide.Columns2()
+				diffIcon := kubai.Columns2()
 				diffTip := s.tr("Split diff")
 				if s.prefs.DiffSplit {
-					diffIcon = lucide.AlignLeft()
+					diffIcon = kubai.AlignLeft()
 					diffTip = s.tr("Unified diff")
 				}
 				toolbarIconBtn(c, p, "toggle-diff-layout", diffTip, "", diffIcon, s.prefs.DiffSplit, false).OnClick(func() {
@@ -900,13 +896,13 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 				renderDiffDeltaPair(c, p, totalAdded, totalRemoved, 11.5, 560)
 			})
 		}
-		toolbarIconBtn(c, p, "refresh-changes", s.tr("Refresh"), "", lucide.RefreshCw(), false, pv.listingChanges).
+		toolbarIconBtn(c, p, "refresh-changes", s.tr("Refresh"), "", kubai.RefreshCw(), false, pv.listingChanges).
 			OnClick(func() { s.loadChanges(false) })
 	})
 
 	if pv.binaryDiff {
 		display.Empty(c, display.EmptyProps{
-			Icon:  lucide.FileDiff(),
+			Icon:  kubai.FileDiff(),
 			Title: s.tr("Binary file changed."),
 		})
 		return
@@ -945,11 +941,11 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 	if pv.diffPath == "" {
 		if !t.HasGitBaseline() {
 			if p.Nebula {
-				nebulaEmptyState(c, p, lucide.Folder(), s.tr("Plain folder mode"),
+				nebulaEmptyState(c, p, kubai.Folder(), s.tr("Plain folder mode"),
 					s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."), "", nil)
 			} else {
 				display.Empty(c, display.EmptyProps{
-					Icon:        lucide.Folder(),
+					Icon:        kubai.Folder(),
 					Title:       s.tr("Plain folder mode"),
 					Description: s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."),
 				})
@@ -962,11 +958,11 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 				cleanDesc = s.tr("Modified files in this session's worktree will appear here.")
 			}
 			if p.Nebula {
-				nebulaEmptyState(c, p, lucide.CircleCheck(), s.tr("Working tree clean"),
+				nebulaEmptyState(c, p, kubai.CircleCheck(), s.tr("Working tree clean"),
 					cleanDesc, "", nil)
 			} else {
 				display.Empty(c, display.EmptyProps{
-					Icon:        lucide.CircleCheck(),
+					Icon:        kubai.CircleCheck(),
 					Title:       s.tr("Working tree clean"),
 					Description: cleanDesc,
 				})
@@ -1033,7 +1029,7 @@ func (s *desktop) runPanel(c *ui.Context, p palette, t domain.Thread) {
 					ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 						switch runItem.Kind {
 						case "check":
-							ui.Icon(c, lucide.Terminal()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
+							ui.Icon(c, kubai.Terminal()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
 						case "browser":
 							runtimeLogo(c, "chrome", 14)
 						case "review":
@@ -1070,7 +1066,7 @@ func (s *desktop) runPanel(c *ui.Context, p palette, t domain.Thread) {
 			}
 			if count == 0 {
 				display.Empty(c, display.EmptyProps{
-					Icon:  lucide.Activity(),
+					Icon:  kubai.Activity(),
 					Title: s.tr("No runs yet."),
 				})
 			}
@@ -1091,7 +1087,7 @@ func (s *desktop) checkBar(c *ui.Context, p palette, t domain.Thread) {
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 					field.Input(c.Key("check-input"), &pv.check, field.InputProps{
 						Placeholder: "go test ./...",
-						Prefix:      lucide.Terminal(),
+						Prefix:      kubai.Terminal(),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Middle,
 					}).Label(s.tr("Verification command")).Font(p.CodeFont)
@@ -1099,7 +1095,7 @@ func (s *desktop) checkBar(c *ui.Context, p palette, t domain.Thread) {
 				lobeBtn(c, p, "run-check", s.tr("Run check"), btnOpts{
 					Variant:  action.Primary,
 					Size:     ltheme.Middle,
-					Icon:     lucide.Play(),
+					Icon:     kubai.Play(),
 					Disabled: len(pv.check) > app.MaxInput || strings.TrimSpace(pv.check) == "" || !s.connected,
 				}).OnClick(func() {
 					command := pv.check

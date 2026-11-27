@@ -172,8 +172,10 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		rtCfg := a.runtimeConfig(t.Runtime)
 		spec := agent.Spec{Thread: t, Run: r, Config: rtCfg}
 		hasWorkspaceMCP := false
-		if r.Kind == "agent" {
+		if r.Kind == "agent" || r.Kind == "review" {
 			spec.Profile = a.materializeProfile(t, rtCfg)
+		}
+		if r.Kind == "agent" {
 			if bridged, ok := a.prepareSessionInput(t, r); ok {
 				spec.Run.Input = bridged
 			}

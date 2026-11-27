@@ -130,7 +130,7 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 				cancel: cancel,
 				params: params,
 				ready:  make(chan struct{}),
-				report: func(err error) { s.post(func() { pv.issue = err.Error() }) },
+				report: func(err error) { s.post(func() { s.pushErrorToast(err.Error()) }) },
 			}
 			lt, dt := terminalThemes(preset, ui.Preferences{})
 			term, err = terminal.New(terminal.Options{
@@ -153,7 +153,7 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 		s.post(func() {
 			pv.busy = false
 			if err != nil {
-				pv.issue = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			pv.term = term

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -262,7 +263,9 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	})
 
 	probeArgs := append(append([]string(nil), resolved.PrefixArgs...), "app-server", "--listen", "stdio://")
-	env := codexEnv(cfg.Env)
+	probeEnvOverrides, cleanupProbe := prepareCodexProbeHome(ctx, cfg.Env)
+	defer cleanupProbe()
+	env := codexEnv(append(append([]domain.EnvVar(nil), cfg.Env...), probeEnvOverrides...))
 	p, err := stdio.Open(ctx, resolved.Path, "", probeArgs, env)
 	if err != nil {
 		verWg.Wait()
@@ -306,6 +309,20 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 			models[i].ContextWindow = &window
 		}
 	}
+	if !hasDefaults || cfgDefaults.Model == "" {
+		if hostDef, ok := readHostCodexConfigDefaults(); ok {
+			if cfgDefaults.Model == "" {
+				cfgDefaults.Model = hostDef.Model
+			}
+			if cfgDefaults.Effort == domain.EffortDefault {
+				cfgDefaults.Effort = hostDef.Effort
+			}
+			if cfgDefaults.ServiceTier == domain.TierDefault {
+				cfgDefaults.ServiceTier = hostDef.ServiceTier
+			}
+			hasDefaults = true
+		}
+	}
 	if hasDefaults {
 		models = ApplyConfigDefaults(models, cfgDefaults)
 	}
@@ -336,7 +353,9 @@ func (a Adapter) ProbeQuota(parent context.Context, cfg domain.RuntimeConfig) (*
 		return nil, nil
 	}
 	probeArgs := append(append([]string(nil), resolved.PrefixArgs...), "app-server", "--listen", "stdio://")
-	env := codexEnv(cfg.Env)
+	probeEnvOverrides, cleanupProbe := prepareCodexProbeHome(ctx, cfg.Env)
+	defer cleanupProbe()
+	env := codexEnv(append(append([]domain.EnvVar(nil), cfg.Env...), probeEnvOverrides...))
 	p, err := stdio.Open(ctx, resolved.Path, "", probeArgs, env)
 	if err != nil {
 		return nil, nil
@@ -862,10 +881,9 @@ func readConfigDefaults(ctx context.Context, r *rpc) (ConfigDefaults, bool) {
 }
 
 func codexEnv(extra []domain.EnvVar) []string {
-	env := agent.BuildEnv(os.Environ(), []string{"CODEX_THREAD_ID", agent.ToolTokenEnv}, extra)
-	// Preserve a desktop originator so Codex app-server's startup refresh does not
-	// overwrite ~/.codex/models_cache.json with plain-CLI stripped models, and
-	// default Python tools to UTF-8 to avoid Windows ANSI code-page mojibake.
+	env := agent.BuildEnv(os.Environ(), []string{"CODEX_THREAD_ID", "CODEX_SQLITE_HOME", agent.ToolTokenEnv}, extra)
+	// Preserve a desktop originator so Codex app-server's startup refresh keeps full
+	// desktop models in Vortex's isolated CODEX_HOME, and default Python tools to UTF-8.
 	defaults := []struct{ key, val string }{
 		{"CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Vortex"},
 		{"PYTHONUTF8", "1"},
@@ -885,6 +903,98 @@ func codexEnv(extra []domain.EnvVar) []string {
 		}
 	}
 	return env
+}
+
+// prepareCodexProbeHome builds a strictly 0-intrusion CODEX_HOME inside Vortex's
+// data directory (or a cleaned-up temp dir when DataDir is unset) reusing ONLY
+// the user's login file (~/.codex/auth.json) so probes never write SQLite DBs,
+// global state, or models_cache.json into ~/.codex.
+func prepareCodexProbeHome(ctx context.Context, cfgEnv []domain.EnvVar) ([]domain.EnvVar, func()) {
+	for _, kv := range cfgEnv {
+		if strings.EqualFold(strings.TrimSpace(kv.Key), "CODEX_HOME") && strings.TrimSpace(kv.Value) != "" {
+			return nil, func() {}
+		}
+	}
+	var probeHome string
+	cleanup := func() {}
+	if dataDir := agent.DataDirFromContext(ctx); dataDir != "" {
+		probeHome = filepath.Join(dataDir, "runtime-profiles", "codex", "probe")
+		if err := os.MkdirAll(probeHome, 0o700); err != nil {
+			return nil, cleanup
+		}
+	} else {
+		tmp, err := os.MkdirTemp("", "vortex-codex-probe-*")
+		if err != nil {
+			return nil, cleanup
+		}
+		probeHome = tmp
+		cleanup = func() { _ = os.RemoveAll(tmp) }
+	}
+	cfgPath := filepath.Join(probeHome, "config.toml")
+	minimalTOML := []byte("# Managed by Vortex probe isolation.\n\n[features]\napps = false\nplugins = false\nhooks = false\n")
+	if cur, err := os.ReadFile(cfgPath); err != nil || string(cur) != string(minimalTOML) {
+		_ = os.WriteFile(cfgPath, minimalTOML, 0o600)
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		authSrc := filepath.Join(home, ".codex", "auth.json")
+		authDst := filepath.Join(probeHome, "auth.json")
+		if _, err := os.Lstat(authSrc); err == nil {
+			_ = os.Remove(authDst)
+			if serr := os.Symlink(authSrc, authDst); serr != nil {
+				if raw, rerr := os.ReadFile(authSrc); rerr == nil {
+					_ = os.WriteFile(authDst, raw, 0o600)
+				}
+			}
+		}
+	}
+	return []domain.EnvVar{{Key: "CODEX_HOME", Value: probeHome}}, cleanup
+}
+
+// readHostCodexConfigDefaults inspects top-level model/effort/tier keys from
+// ~/.codex/config.toml strictly read-only so isolated probes preserve the user's
+// default model selection without writing a single byte to ~/.codex.
+func readHostCodexConfigDefaults() (ConfigDefaults, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ConfigDefaults{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if err != nil {
+		return ConfigDefaults{}, false
+	}
+	var def ConfigDefaults
+	inTable := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		if strings.HasPrefix(s, "[") {
+			inTable = true
+			continue
+		}
+		if inTable {
+			continue
+		}
+		k, v, ok := strings.Cut(s, "=")
+		if !ok {
+			continue
+		}
+		if idx := strings.Index(v, "#"); idx >= 0 {
+			v = v[:idx]
+		}
+		key := strings.TrimSpace(k)
+		val := strings.Trim(strings.TrimSpace(v), `"'`)
+		switch key {
+		case "model":
+			def.Model = val
+		case "model_reasoning_effort":
+			def.Effort = domain.NormalizeEffortLevel(domain.EffortLevel(val))
+		case "service_tier":
+			def.ServiceTier = domain.NormalizeServiceTier(domain.ServiceTier(val))
+		}
+	}
+	return def, def.Model != "" || def.Effort != domain.EffortDefault || def.ServiceTier != domain.TierDefault
 }
 
 func listModels(ctx context.Context, r *rpc) []domain.ModelInfo {
@@ -1168,7 +1278,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		return fail(err)
 	}
 	cfgForEnv := spec.Config
-	applyProfile := spec.Profile != nil && spec.Profile.CleanStartup && spec.Thread.Role != "title"
+	applyProfile := spec.Profile != nil && (len(spec.Profile.ExtraArgs) > 0 || len(spec.Profile.Env) > 0)
 	if applyProfile {
 		if len(spec.Profile.ExtraArgs) > 0 {
 			args = append(args, spec.Profile.ExtraArgs...)

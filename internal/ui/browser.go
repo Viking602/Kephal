@@ -15,7 +15,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -49,7 +49,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 						fieldLabel(c, p, s.tr("Local URL"))
 						field.Input(c.Key("browser-url"), &v.spec.URL, field.InputProps{
 							Placeholder: "http://127.0.0.1:3000",
-							Prefix:      lucide.Globe(),
+							Prefix:      kubai.Globe(),
 							Size:        ltheme.Small,
 						}).Label(s.tr("Local URL")).Font(p.CodeFont)
 					})
@@ -93,7 +93,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 						})
 					}
 					if p.Nebula {
-						nebulaGradientButton(c, p, "browser-run", s.tr("Run browser check"), lucide.Play(), 28, !s.connected || v.spec.Validate() != nil, func() {
+						nebulaGradientButton(c, p, "browser-run", s.tr("Run browser check"), kubai.Play(), 28, !s.connected || v.spec.Validate() != nil, func() {
 							spec := v.spec
 							spec.URL = strings.TrimSpace(spec.URL)
 							s.call("run.browser", app.BrowserParams{ThreadID: t.ID, Spec: spec}, nil, nil)
@@ -102,7 +102,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 						lobeBtn(c, p, "browser-run", s.tr("Run browser check"), btnOpts{
 							Variant:  action.Primary,
 							Size:     ltheme.Small,
-							Icon:     lucide.Play(),
+							Icon:     kubai.Play(),
 							Disabled: !s.connected || v.spec.Validate() != nil,
 						}).AlignSelf(ui.Start).OnClick(func() {
 							spec := v.spec
@@ -153,11 +153,8 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 			}
 
 			if v.issue != "" {
-				feedback.Alert(c, v.issue, feedback.AlertProps{
-					Type:       feedback.Warning,
-					Variant:    feedback.Soft,
-					Selectable: true,
-				})
+				s.pushErrorToast(v.issue)
+				v.issue = ""
 			}
 
 			if v.evidence != nil {
@@ -174,7 +171,7 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 							if shotBtn.Hovered() {
 								ui.Row(c).Absolute().Top(10).Right(10).Size(26, 26).Radius(7).Center().
 									Background(ui.RGBA(15, 23, 42, 0.74)).Children(func() {
-									ui.Icon(c, lucide.Maximize2()).FontSize(13).TextColor(ui.RGB(255, 255, 255))
+									ui.Icon(c, kubai.Maximize2()).FontSize(13).TextColor(ui.RGB(255, 255, 255))
 								})
 							}
 						}).OnClick(func() {
@@ -229,7 +226,7 @@ func (s *desktop) openBrowserEvidence(v *browserView, id string) {
 		s.post(func() {
 			v.loading = false
 			if err != nil {
-				v.issue = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			v.image, v.artifact, v.evidence = bitmap, id, &a

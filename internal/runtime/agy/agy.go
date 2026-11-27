@@ -644,11 +644,15 @@ func (Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutab
 	defer cancel()
 
 	args := append(append([]string(nil), resolved.PrefixArgs...), "models")
+	isolatedEnv, cleanupProbeHome := prepareAGYProbeHome(probeCtx, agyEnv(cfg.Env))
+	defer cleanupProbeHome()
 	cmd := exec.CommandContext(probeCtx, resolved.Path, args...)
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if probeHome := agyHomeDir(isolatedEnv); probeHome != "" {
+		cmd.Dir = probeHome
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
 		cmd.Dir = home
 	}
-	cmd.Env = agyEnv(cfg.Env)
+	cmd.Env = isolatedEnv
 	cmd.Stderr = io.Discard
 	platform.Hide(cmd)
 

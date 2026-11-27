@@ -2,6 +2,7 @@ package claude
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
 )
 
 func TestReviewUsesStructuredOutputAndNoTools(t *testing.T) {
@@ -473,5 +475,39 @@ func TestDecodeClaudeControlRequestAskUserQuestionAndResponse(t *testing.T) {
 	db, _ := json.Marshal(declined)
 	if !strings.Contains(string(db), `"behavior":"deny"`) {
 		t.Fatalf("expected deny on decline, got %s", string(db))
+	}
+}
+
+func TestTitleArgsIncludeNoSessionPersistenceAndProbeConfigDir(t *testing.T) {
+	args := (Codec{}).Args(domain.Thread{Role: "title"})
+	if !slices.Contains(args, "--no-session-persistence") {
+		t.Fatalf("title args must include --no-session-persistence: %v", args)
+	}
+	if !slices.Contains(args, "--strict-mcp-config") || !slices.Contains(args, "--setting-sources") {
+		t.Fatalf("title args must isolate MCP and settings: %v", args)
+	}
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeHome, ".claude", ".credentials.json"), []byte(`{"claudeAiOauth":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	overrides, cleanup := prepareClaudeProbeConfigDir(agent.WithDataDir(context.Background(), dataDir), nil)
+	defer cleanup()
+	wantDir := filepath.Join(dataDir, "runtime-profiles", "claude", "probe")
+	if len(overrides) != 1 || overrides[0].Key != "CLAUDE_CONFIG_DIR" || overrides[0].Value != wantDir {
+		t.Fatalf("expected isolated CLAUDE_CONFIG_DIR=%q, got %+v", wantDir, overrides)
+	}
+	if _, err := os.Lstat(filepath.Join(wantDir, ".credentials.json")); err != nil {
+		t.Fatalf("expected .credentials.json linked into probe dir: %v", err)
 	}
 }

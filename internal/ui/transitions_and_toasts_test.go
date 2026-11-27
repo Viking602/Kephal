@@ -651,3 +651,128 @@ func TestUninstalledCLITerminalAndShellCannotBeSwitched(t *testing.T) {
 		t.Fatalf("expected Custom terminal host to remain selectable, got host=%q", s.cliTerm.draft.Host)
 	}
 }
+
+func TestAllWorkbenchNotificationsUseUnifiedTopToast(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+	s.settings = false
+
+	tt := ui.NewTester(s.view, 1280, 860)
+	tt.Frame()
+
+	assertTopToast := func(t *testing.T, name, want string) {
+		t.Helper()
+		tt.Frame()
+		tt.Frame()
+		r, ok := tt.Find(want)
+		if !ok {
+			t.Fatalf("%s: expected unified top toast %q, texts=%v", name, want, tt.Texts())
+		}
+		if s.topToast.phase == topToastIdle {
+			t.Fatalf("%s: expected active top toast phase, got idle", name)
+		}
+		tt.Advance(350 * time.Millisecond)
+		rHold, okHold := tt.Find(want)
+		if !okHold {
+			t.Fatalf("%s: expected held top toast %q", name, want)
+		}
+		if r.Y > 90 || rHold.Y > 90 {
+			t.Fatalf("%s: expected toast near top edge (y<=90), got initial=%.1f held=%.1f", name, r.Y, rHold.Y)
+		}
+		// Let alert toast auto-retract back to idle / 0 FPS.
+		tt.Advance(4000 * time.Millisecond)
+		tt.Advance(350 * time.Millisecond)
+		if s.topToast.phase != topToastIdle || tt.HasText(want) {
+			t.Fatalf("%s: expected toast to retract cleanly to idle, phase=%d", name, s.topToast.phase)
+		}
+	}
+
+	// 1. CLI launchpad / generic notice outside Settings (the exact failure shown in CLI mode).
+	s.workbench.cliMode = true
+	s.workbench.mode = "cli"
+	s.workbench.composingCLI = true
+	s.notice = "start built-in CLI terminal (zsh): sample error"
+	assertTopToast(t, "cli_mode_legacy_notice", "start built-in CLI terminal (zsh): sample error")
+	if s.notice != "" {
+		t.Fatalf("expected s.notice to be drained, got %q", s.notice)
+	}
+
+	// 2. Task Board GitHub SyncError must route to top toast (not inline banner) and deduplicate.
+	s.workbench.mode = "board"
+	s.workbench.boardState.SyncError = "GitHub 同步失败：速率受限"
+	assertTopToast(t, "board_sync_error", "GitHub 同步失败：速率受限")
+	// Subsequent frame with the same SyncError must NOT re-spam the toast.
+	tt.Frame()
+	if s.topToast.phase != topToastIdle || s.topToast.pendingPush {
+		t.Fatalf("expected repeated SyncError to be deduplicated, phase=%d", s.topToast.phase)
+	}
+	s.workbench.boardState.SyncError = ""
+	tt.Frame()
+
+	// 3. DAG judge error drains into unified top toast.
+	s.workbench.mode = "dag"
+	s.workbench.judgeErr = "Mu 路由判断失败"
+	assertTopToast(t, "dag_judge_error", "Mu 路由判断失败")
+	if s.workbench.judgeErr != "" {
+		t.Fatalf("expected judgeErr to be drained, got %q", s.workbench.judgeErr)
+	}
+
+	// 4. Workspace & Session Terminal & Browser issues route to top toast outside Settings.
+	s.workbench.cliMode = false
+	s.workbench.mode = ""
+	s.composingNew = false
+	s.prefs.ShowWorkspace = true
+	s.prefs.ShowChecks = true
+	s.prefs.BottomTab = 1
+	thrID := s.snapshot.Threads[0].ID
+	s.selected = thrID
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond) // let Workspace & Terminal drawers finish sliding open
+	pv := s.panel(thrID)
+
+	pv.issue = "工作区文件读取失败"
+	assertTopToast(t, "workspace_issue", "工作区文件读取失败")
+	if pv.issue != "" {
+		t.Fatalf("expected pv.issue drained, got %q", pv.issue)
+	}
+
+	pv.terminalIssue = "会话终端附着失败"
+	assertTopToast(t, "session_terminal_issue", "会话终端附着失败")
+	if pv.terminalIssue != "" {
+		t.Fatalf("expected pv.terminalIssue drained, got %q", pv.terminalIssue)
+	}
+
+	s.page = 4
+	pv.browser.issue = "浏览器截图证据读取失败"
+	assertTopToast(t, "browser_issue", "浏览器截图证据读取失败")
+	if pv.browser.issue != "" {
+		t.Fatalf("expected browser.issue drained, got %q", pv.browser.issue)
+	}
+
+	// 5. Disconnected & reconnected notices render in the exact same top overlay strip (y<=90).
+	s.connected = false
+	tt.Frame()
+	tt.Advance(320 * time.Millisecond)
+	rDisc, okDisc := tt.Find("后台连接已断开 · 正在重连…")
+	if !okDisc || !tt.HasText("重试") {
+		t.Fatalf("expected disconnected top pill with Retry, texts=%v", tt.Texts())
+	}
+	if rDisc.Y > 90 {
+		t.Fatalf("expected disconnected pill near top edge (y<=90), got y=%.1f", rDisc.Y)
+	}
+	s.connected = true
+	tt.Frame()
+	tt.Advance(320 * time.Millisecond)
+	rReconn, okReconn := tt.Find("已重新连接")
+	if !okReconn || rReconn.Y > 90 {
+		t.Fatalf("expected reconnected pill near top edge, ok=%v y=%.1f", okReconn, rReconn.Y)
+	}
+	tt.Advance(2500 * time.Millisecond)
+	if tt.HasText("已重新连接") || s.topToast.phase != topToastIdle {
+		t.Fatalf("expected reconnected top toast to auto-dismiss cleanly, phase=%d", s.topToast.phase)
+	}
+}

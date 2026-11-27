@@ -12,7 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -104,7 +104,7 @@ func (s *desktop) openTerminal(id string) {
 		if err == nil {
 			ctx, cancel := context.WithCancel(s.ctx)
 			conn := &terminalConn{client: s.client, ctx: ctx, cancel: cancel, params: params, ready: make(chan struct{}),
-				report: func(err error) { s.post(func() { pv.terminalIssue = err.Error() }) }}
+				report: func(err error) { s.post(func() { s.pushErrorToast(err.Error()) }) }}
 			lt, dt := terminalThemes(preset, ui.Preferences{})
 			term, err = terminal.New(terminal.Options{
 				Conn: conn, ResizeByConn: true, Scrollback: 1 << 20, NoClipboardWrite: true, ImageLimit: 1,
@@ -121,7 +121,7 @@ func (s *desktop) openTerminal(id string) {
 		s.post(func() {
 			pv.terminalBusy = false
 			if err != nil {
-				pv.terminalIssue = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			pv.terminal, pv.attachment, pv.terminalThemeKey, pv.terminalFontKey = term, params.Attachment, preset, codeFont
@@ -188,7 +188,7 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 					pill.Background(p.Surface).Border(1, p.BorderSubtle)
 				}
 				pill.Children(func() {
-					ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.Accent)
+					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Accent)
 					ui.Text(c, branch).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
 				})
 			}
@@ -200,20 +200,20 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 
 			if s.prefs.BottomTab == 1 && pv.terminal != nil {
 				if p.Nebula {
-					nebulaDangerButton(c, p, "terminal-stop", s.tr("Stop terminal"), lucide.Square(), 24, false, false, func() {
+					nebulaDangerButton(c, p, "terminal-stop", s.tr("Stop terminal"), kubai.Square(), 24, false, false, func() {
 						s.stopTerminal(t.ID, pv)
 					})
 				} else {
 					lobeBtn(c, p, "terminal-stop", s.tr("Stop terminal"), btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
-						Icon:    lucide.Square(),
+						Icon:    kubai.Square(),
 						Danger:  true,
 					}).OnClick(func() { s.stopTerminal(t.ID, pv) })
 				}
 			}
 			if !compact {
-				toolbarIconBtn(c, p, "toggle-checks", s.tr("Hide"), "mod+j", lucide.X(), false, false).
+				toolbarIconBtn(c, p, "toggle-checks", s.tr("Hide"), "mod+j", kubai.X(), false, false).
 					OnClick(func() { s.prefs.ShowChecks = false })
 			}
 		})
@@ -224,13 +224,8 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 		}
 
 		if pv.terminalIssue != "" {
-			ui.Column(c).Padding(8, 12, 0, 12).Shrink(0).Children(func() {
-				feedback.Alert(c, pv.terminalIssue, feedback.AlertProps{
-					Type:       feedback.Warning,
-					Variant:    feedback.Soft,
-					Selectable: true,
-				})
-			})
+			s.pushErrorToast(pv.terminalIssue)
+			pv.terminalIssue = ""
 		}
 
 		if pv.terminal == nil {
@@ -241,21 +236,21 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 			ui.Column(c).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
 				if p.Nebula {
 					ui.Box(c).Size(40, 40).Radius(12).Center().Background(p.Surface).Border(1, p.Border).Children(func() {
-						ui.Icon(c, lucide.Terminal()).FontSize(19).TextColor(p.Accent)
+						ui.Icon(c, kubai.Terminal()).FontSize(19).TextColor(p.Accent)
 					})
 					ui.Text(c, termEmptyHint).
 						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
-					nebulaGradientButton(c, p, "terminal-open", s.tr("Open terminal"), lucide.Terminal(), 28, !s.connected || pv.terminalBusy, func() {
+					nebulaGradientButton(c, p, "terminal-open", s.tr("Open terminal"), kubai.Terminal(), 28, !s.connected || pv.terminalBusy, func() {
 						s.openTerminal(t.ID)
 					})
 				} else {
-					ui.Icon(c, lucide.Terminal()).FontSize(22).TextColor(p.TextSubtle)
+					ui.Icon(c, kubai.Terminal()).FontSize(22).TextColor(p.TextSubtle)
 					ui.Text(c, termEmptyHint).
 						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
 					lobeBtn(c, p, "terminal-open", s.tr("Open terminal"), btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Small,
-						Icon:     lucide.Terminal(),
+						Icon:     kubai.Terminal(),
 						Loading:  pv.terminalBusy,
 						Disabled: !s.connected,
 					}).OnClick(func() { s.openTerminal(t.ID) })

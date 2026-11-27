@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"vortex/internal/app"
 	"vortex/internal/domain"
 )
@@ -1062,7 +1062,8 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		if row.folded {
 			switch model.entry.Kind {
 			case "reasoning":
-				s.reasoningBlock(c, p, t, v, reasoningRowEntries(*model), s.isRunActiveState(model.runID))
+				active := s.isRunActiveState(model.runID)
+				s.reasoningBlock(c, p, t, v, reasoningRowEntries(*model), active, active)
 				return
 			case "assistant":
 				s.foldedPreambleEntry(c, t, model.entry)
@@ -1306,6 +1307,27 @@ func (s *desktop) messageAppear(c *ui.Context, id string, streaming, reduceMotio
 	return ui.EaseOut(clamp01(float32(el) / float32(dur))), true
 }
 
+func (v *sessionView) collapseFoldedReasonings(folded []timelineRow) {
+	if v == nil || len(v.expanded) == 0 {
+		return
+	}
+	var walk func(rows []timelineRow)
+	walk = func(rows []timelineRow) {
+		for _, r := range rows {
+			if r.kind == timelineRowEntry && r.entry.Kind == "reasoning" {
+				entries := reasoningRowEntries(r)
+				if len(entries) > 0 && entries[0].ID != "" {
+					delete(v.expanded, entries[0].ID+"/reasoning")
+				}
+			}
+			if len(r.folded) > 0 {
+				walk(r.folded)
+			}
+		}
+	}
+	walk(folded)
+}
+
 func (v *sessionView) toggleTimelineDetails(key string) {
 	opening := !v.expanded[key]
 	v.expanded[key] = opening
@@ -1478,7 +1500,7 @@ func (s *desktop) loadEarlierMessagesRow(c *ui.Context, p palette, t domain.Thre
 
 			pill.Children(func() {
 				if fetching {
-					spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
+					spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
 					if !reduceMotion {
 						spin.Rotate(spin.Loop("load-older-spin", 850*time.Millisecond, ui.Linear) * 360)
 					}
@@ -1491,7 +1513,7 @@ func (s *desktop) loadEarlierMessagesRow(c *ui.Context, p palette, t domain.Thre
 					icCol = p.Accent
 					txtCol = p.Text
 				}
-				ic := ui.Icon(c, lucide.History()).FontSize(12.5).TextColor(icCol).Shrink(0)
+				ic := ui.Icon(c, kubai.History()).FontSize(12.5).TextColor(icCol).Shrink(0)
 				if hovered && !reduceMotion {
 					ic.Translate(0, -1)
 				}
@@ -1576,7 +1598,7 @@ func (s *desktop) history(id string, v *sessionView) {
 			if err != nil {
 				v.fetching = false
 				v.fetchingSince = time.Time{}
-				s.notice = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.applyLoadedHistory(v, result)

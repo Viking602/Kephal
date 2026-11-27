@@ -151,6 +151,7 @@ type sessionView struct {
 	editingDraft          bool
 	sending               bool
 	sentMessage           messageLaunch
+	composerInputRect     ui.Rect
 	seenQueuedRuns        map[string]time.Time
 	promotedRunIDs        map[string]bool
 	queuePromotions       map[string]*queuePromoteAnim
@@ -347,6 +348,7 @@ type desktop struct {
 	runtimeCmdFetching           map[string]bool
 	runtimeCmdProbeGen           int
 	newDraftFocus                bool
+	newComposerInputRect         ui.Rect
 	newSending                   bool
 	newModel                     string
 	newRuntime                   string
@@ -662,7 +664,7 @@ func (s *desktop) queue(call func(context.Context)) {
 	select {
 	case s.writes <- call:
 	default:
-		s.notice = s.tr("Too many pending actions. Try again shortly.")
+		s.pushWarningToast(s.tr("Too many pending actions. Try again shortly."))
 	}
 }
 

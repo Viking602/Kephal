@@ -8,7 +8,7 @@ import (
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -591,11 +591,11 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 						if proj.ID != "" {
 							projectBadge(c, proj, p.Dark, 18)
 						} else {
-							ui.Icon(c, lucide.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+							ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
 						}
 						ui.Text(c, chipText).FontSize(12).FontWeight(600).
 							TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
-						ui.Icon(c, lucide.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+						ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 					})
 					liquidPopover(c, "topbar-wb-proj-pop", projChip, &s.workbench.topProjMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 						ui.Column(c).Width(296).Gap(3).Children(func() {
@@ -607,7 +607,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 									addBtn.Background(p.SurfaceHover)
 								}
 								addBtn.Children(func() {
-									ui.Icon(c, lucide.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+									ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
 									ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(550).TextColor(p.Accent).SingleLine()
 								}).OnClick(func() {
 									s.workbench.topProjMenuOpen = false
@@ -635,7 +635,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 												}
 											})
 											if sel {
-												ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+												ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
 											}
 										}).OnClick(func() {
 											s.selectWorkbenchProject(item.ID)
@@ -659,7 +659,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 								ui.Box(c).Width(1).Height(11).Background(p.BorderStrong.Alpha(0.50)).Shrink(0)
 							}
 							ui.Row(c).Gap(3.5).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
-								ui.Icon(c, lucide.GitBranch()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).Shrink(0)
+								ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).Shrink(0)
 								ui.Text(c, branchLabel).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
 									TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(branchMaxW).MinWidth(0)
 							})
@@ -670,8 +670,8 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 
 			// Quiet Back / Forward history controls
 			ui.Row(c).Gap(2).Margin(0, 0, 0, 2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", lucide.ChevronLeft(), false, !s.canNavBack()).OnClick(s.navBack)
-				sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", lucide.ChevronRight(), false, !s.canNavForward()).OnClick(s.navForward)
+				sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", kubai.ChevronLeft(), false, !s.canNavBack()).OnClick(s.navBack)
+				sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", kubai.ChevronRight(), false, !s.canNavForward()).OnClick(s.navForward)
 			})
 		})
 
@@ -717,12 +717,12 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 					ui.Row(c.Key("atelier-dock-toggles")).Height(28).Padding(0, 3).Gap(2).Radius(9).
 						AlignItems(ui.Center).Shrink(0).Background(p.SidebarControl).Border(1, p.Border).Children(func() {
 						if showBottomToggle {
-							dockToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", lucide.PanelBottom(), s.prefs.ShowChecks, func() {
+							dockToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func() {
 								s.toggleTerminal(t)
 							})
 						}
 						if showRightToggle {
-							dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", lucide.PanelRight(), s.prefs.ShowWorkspace, func() {
+							dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func() {
 								s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
 								if s.prefs.ShowWorkspace {
 									s.refreshPanel()
@@ -797,7 +797,7 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 			fabFg = p.Text
 		}
 		fab.Children(func() {
-			ui.Icon(c, lucide.Plus()).FontSize(16).TextColor(fabFg)
+			ui.Icon(c, kubai.Plus()).FontSize(16).TextColor(fabFg)
 		}).OnClick(s.atelierOpenNewSession)
 		overlay.Tooltip(c, fab, s.tr("New session"), overlay.TooltipProps{Hotkey: "mod+n"})
 
@@ -842,7 +842,7 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 
 		// Middle navigation icons: clicking Sessions smoothly expands back to remembered width
 		// (or toggles the floating sidebar overlay drawer when window width is below atelierExpandedMinWindow).
-		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", lucide.MessageSquare(), s.workbench.mode == "" && (!canDockExpanded && s.narrowSidebarDrawerOpen || canDockExpanded), false, false, func() {
+		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", kubai.MessageSquare(), s.workbench.mode == "" && (!canDockExpanded && s.narrowSidebarDrawerOpen || canDockExpanded), false, false, func() {
 			if s.workbench.mode != "" {
 				s.setWorkbenchMode(workbenchSessions)
 				return
@@ -853,23 +853,23 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 				s.narrowSidebarDrawerOpen = !s.narrowSidebarDrawerOpen
 			}
 		})
-		railBtn("rail-board", "Task Board", "", lucide.Layers(), s.workbench.mode == workbenchBoard, false, false, func() {
+		railBtn("rail-board", "Task Board", "", kubai.Layers(), s.workbench.mode == workbenchBoard, false, false, func() {
 			s.setWorkbenchMode(workbenchBoard)
 		})
-		railBtn("rail-cli", "Agent CLI", "", lucide.Terminal(), s.workbench.mode == workbenchCLI, false, len(s.workbench.ternStatus.Tabs) > 0, func() {
+		railBtn("rail-cli", "Agent CLI", "", kubai.Terminal(), s.workbench.mode == workbenchCLI, false, len(s.workbench.ternStatus.Tabs) > 0, func() {
 			s.setWorkbenchMode(workbenchCLI)
 		})
-		railBtn("rail-dag", "DAG Workflow", "", lucide.GitFork(), s.workbench.mode == workbenchDAG, false, false, func() {
+		railBtn("rail-dag", "DAG Workflow", "", kubai.GitFork(), s.workbench.mode == workbenchDAG, false, false, func() {
 			s.setWorkbenchMode(workbenchDAG)
 		})
 		_, wsFound := s.workspaceTarget(t, found)
-		railBtn("rail-workspace", s.tr("Workspace"), "mod+\\", lucide.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
+		railBtn("rail-workspace", s.tr("Workspace"), "mod+\\", kubai.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
 			s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
 			if s.prefs.ShowWorkspace {
 				s.refreshPanel()
 			}
 		})
-		railBtn("rail-subagents", s.tr("Subagents"), "", lucide.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
+		railBtn("rail-subagents", s.tr("Subagents"), "", kubai.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
 			s.subagentPanelOpen = !s.subagentPanelOpen
 		})
 
@@ -878,20 +878,20 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 		ui.Box(c).Width(20).Height(1).Margin(1, 0).Background(p.Border.Alpha(0.75)).Shrink(0)
 
 		// Bottom utility icons: Search (Cmd+K), Appearance toggle, Settings (Cmd+,)
-		railBtn("rail-search", s.tr("Command palette"), "mod+k", lucide.Search(), s.paletteOpen, false, false, func() {
+		railBtn("rail-search", s.tr("Command palette"), "mod+k", kubai.Search(), s.paletteOpen, false, false, func() {
 			s.openPalette()
 		})
 		themeTip := s.tr("Switch to dark mode")
-		themeIcon := lucide.Moon()
+		themeIcon := kubai.Moon()
 		if p.Dark {
 			themeTip = s.tr("Switch to light mode")
-			themeIcon = lucide.Sun()
+			themeIcon = kubai.Sun()
 		}
 		var railThemeBtn ui.Element
 		railThemeBtn = railBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
 			s.toggleAppearanceFrom(c, p, railThemeBtn.Bounds())
 		})
-		railBtn("settings-button", s.tr("Settings"), "mod+,", lucide.Settings(), s.settings, false, false, func() {
+		railBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
 			s.openSettings(-1, "")
 		})
 	})
@@ -944,7 +944,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 						kbdBd = p.SendGrad[0].Alpha(0.30)
 					}
 					nb.Children(func() {
-						ui.Icon(c, lucide.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
+						ui.Icon(c, kubai.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
 						ui.Text(c, s.tr("New session")).FontSize(12.5).FontWeight(600).TextColor(ctaFg).
 							SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 						nebulaKbd(c, shortcut("N"), kbdFg, kbdBd)
@@ -962,7 +962,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 					colFg = p.Text
 				}
 				collapseBtn.Children(func() {
-					ui.Icon(c, lucide.PanelLeftClose()).FontSize(14).TextColor(colFg)
+					ui.Icon(c, kubai.PanelLeftClose()).FontSize(14).TextColor(colFg)
 				}).OnClick(func() {
 					if canDockExpanded {
 						s.prefs.SidebarHidden = true
@@ -989,7 +989,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 						addBtn.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
 						addFg = p.Text
 					}
-					addBtn.Children(func() { ui.Icon(c, lucide.FolderPlus()).FontSize(14).TextColor(addFg) }).OnClick(s.pickProject)
+					addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(14).TextColor(addFg) }).OnClick(s.pickProject)
 					overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
 				})
 			}
@@ -999,7 +999,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 				searchRow := ui.Row(c).FillWidth().Height(32).Padding(0, 8, 0, 10).Gap(6).Radius(9).
 					AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.AccentFill.Alpha(0.38)).Shrink(0)
 				searchRow.Children(func() {
-					ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
 						Placeholder(s.tr("Search sessions…")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false)
@@ -1012,7 +1012,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 					if clr.Hovered() {
 						clr.Background(p.SurfaceHover)
 					}
-					clr.Children(func() { ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextMuted) }).
+					clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
 						OnClick(func() { s.search = "" })
 				})
 			}
@@ -1069,7 +1069,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 								ui.Text(c, s.tr("No projects yet.")).FontSize(12.5).FontWeight(600).TextColor(p.Text)
 								ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
 									FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
-								nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), lucide.FolderPlus(), 28, !s.connected, s.pickProject)
+								nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), kubai.FolderPlus(), 28, !s.connected, s.pickProject)
 							})
 							return
 						}
@@ -1079,7 +1079,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 								msg = s.tr("No matching sessions.")
 							}
 							ui.Box(c.Key("sb-empty-state")).FillWidth().Transition(sidebarGroupHeaderTransition(p, reduceMotion)).Children(func() {
-								nebulaEmptyState(c, p, lucide.Search(), msg, "", "", nil)
+								nebulaEmptyState(c, p, kubai.Search(), msg, "", "", nil)
 							})
 							return
 						}
@@ -1153,31 +1153,31 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 		ui.Row(c.Key("atelier-sb-footer")).Shrink(0).FillWidth().Height(42).
 			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
 			Padding(0, 8).Gap(3).AlignItems(ui.Center).Children(func() {
-			utilBtn("rail-search", s.tr("Command palette"), "mod+k", lucide.Search(), s.paletteOpen, false, false, func() {
+			utilBtn("rail-search", s.tr("Command palette"), "mod+k", kubai.Search(), s.paletteOpen, false, false, func() {
 				s.openPalette()
 			})
 			_, wsFound := s.workspaceTarget(t, found)
-			utilBtn("rail-workspace", s.tr("Workspace"), "mod+\\", lucide.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
+			utilBtn("rail-workspace", s.tr("Workspace"), "mod+\\", kubai.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
 				s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
 				if s.prefs.ShowWorkspace {
 					s.refreshPanel()
 				}
 			})
-			utilBtn("rail-subagents", s.tr("Subagents"), "", lucide.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
+			utilBtn("rail-subagents", s.tr("Subagents"), "", kubai.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
 				s.subagentPanelOpen = !s.subagentPanelOpen
 			})
 			ui.Spacer(c)
 			themeTip := s.tr("Switch to dark mode")
-			themeIcon := lucide.Moon()
+			themeIcon := kubai.Moon()
 			if p.Dark {
 				themeTip = s.tr("Switch to light mode")
-				themeIcon = lucide.Sun()
+				themeIcon = kubai.Sun()
 			}
 			var footerThemeBtn ui.Element
 			footerThemeBtn = utilBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
 				s.toggleAppearanceFrom(c, p, footerThemeBtn.Bounds())
 			})
-			utilBtn("settings-button", s.tr("Settings"), "mod+,", lucide.Settings(), s.settings, false, false, func() {
+			utilBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
 				s.openSettings(-1, "")
 			})
 		})

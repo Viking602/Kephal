@@ -10,7 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -104,7 +104,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 					}
 					switchBtn.Children(func() {
 						ui.Text(c, s.tr("Switch project")).FontSize(12).FontWeight(500).TextColor(p.TextMuted).SingleLine()
-						ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+						ui.Icon(c, kubai.ChevronDown()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 					})
 
 					liquidPopover(c, "new-project-menu-pop", switchBtn, &s.newProjectMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
@@ -118,7 +118,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 									addRow.Background(p.SurfaceHover)
 								}
 								addRow.Children(func() {
-									ui.Icon(c, lucide.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+									ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
 									ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(550).TextColor(p.Accent).SingleLine()
 								}).OnClick(func() {
 									s.newProjectMenuOpen = false
@@ -161,7 +161,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 														cfgBtn.Background(p.SidebarRowSelected)
 													}
 													cfgBtn.Children(func() {
-														ui.Icon(c, lucide.Settings()).FontSize(12.5).TextColor(p.IconMuted)
+														ui.Icon(c, kubai.Settings()).FontSize(12.5).TextColor(p.IconMuted)
 													})
 													overlay.Tooltip(c, cfgBtn, s.tr("Project settings"), overlay.TooltipProps{})
 													if cfgBtn.Clicked() {
@@ -183,7 +183,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 														pinCol = p.Accent
 													}
 													pinBtn.Children(func() {
-														ui.Icon(c, lucide.Pin()).FontSize(12.5).TextColor(pinCol)
+														ui.Icon(c, kubai.Pin()).FontSize(12.5).TextColor(pinCol)
 													})
 													overlay.Tooltip(c, pinBtn, pinTip, overlay.TooltipProps{})
 													if pinBtn.Clicked() {
@@ -196,9 +196,9 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 													}
 												})
 											} else if item.Pinned {
-												ui.Icon(c, lucide.Pin()).FontSize(12).TextColor(p.Accent).Shrink(0)
+												ui.Icon(c, kubai.Pin()).FontSize(12).TextColor(p.Accent).Shrink(0)
 											} else if selected {
-												ui.Icon(c, lucide.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+												ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 											}
 										})
 										if row.Clicked() && !actionClicked {
@@ -216,12 +216,12 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 					ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Radius(12).
 						Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-							ui.Icon(c, lucide.Download()).FontSize(15).TextColor(p.Accent).Shrink(0)
+							ui.Icon(c, kubai.Download()).FontSize(15).TextColor(p.Accent).Shrink(0)
 							ui.Text(c, s.tr("Install an Agent CLI directly inside Vortex")).FontSize(13).FontWeight(620).TextColor(p.Text).Grow(1)
 							lobeBtn(c, p, "new-open-settings", s.tr("Settings"), btnOpts{
 								Variant: action.Text,
 								Size:    ltheme.Small,
-								Icon:    lucide.Settings(),
+								Icon:    kubai.Settings(),
 							}).OnClick(func() { s.openSettings(1, "") })
 						})
 						ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -242,7 +242,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 										ui.Text(c, s.tr("Installing…")).FontSize(11).TextColor(p.Accent).SingleLine()
 									} else {
 										ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-											ui.Icon(c, lucide.Download()).FontSize(11).TextColor(p.Accent).Shrink(0)
+											ui.Icon(c, kubai.Download()).FontSize(11).TextColor(p.Accent).Shrink(0)
 											ui.Text(c, s.tr("Install now")).FontSize(11).FontWeight(580).TextColor(p.Accent).SingleLine()
 										})
 									}
@@ -285,7 +285,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						if newDragOver && p.Nebula {
 							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
 								Background(p.Accent.Alpha(0.11)).Border(1, p.Accent.Alpha(0.45)).Children(func() {
-								ui.Icon(c, lucide.Upload()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								ui.Icon(c, kubai.Upload()).FontSize(13).TextColor(p.Accent).Shrink(0)
 								ui.Text(c, s.tr("Drop to attach files (paste or drag supported)")).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
 							})
 						}
@@ -320,6 +320,11 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							s.newDraftFocus = false
 							s.newSlashMenu.refocusInput = false
 							in.Focus()
+						}
+						if r := in.LayoutBounds(); r.W > 4 && r.H > 4 {
+							s.newComposerInputRect = r
+						} else if r := card.LayoutBounds(); r.W > 4 && r.H > 4 {
+							s.newComposerInputRect = r
 						}
 
 						// Toolbar order (R-38 + Q-03): [Attachment] [Speed] [Permission] [Commands] — Spacer — [Model Capsule] [Send]
@@ -394,10 +399,10 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							styleComposerSendButton(sendBtn, p, disabled, sendRad)
 							sendBtn.Children(func() {
 								if s.newSending {
-									spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(15)
+									spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(15)
 									spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 								} else {
-									ui.Icon(c, lucide.ArrowUp()).FontSize(15)
+									ui.Icon(c, kubai.ArrowUp()).FontSize(15)
 								}
 							}).OnClick(func() {
 								if !s.tryExecuteHostSlashCommand(newSlashTarget) {
@@ -417,7 +422,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 					ui.Row(c).FillWidth().Padding(0, 6).Gap(12).AlignItems(ui.Center).Children(func() {
 						if !proj.HasGitBaseline() {
 							ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-								ui.Icon(c, lucide.Folder()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+								ui.Icon(c, kubai.Folder()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 								ui.Text(c, s.tr("Local folder")).FontSize(12).TextColor(p.TextMuted).SingleLine()
 							})
 						} else {
@@ -427,12 +432,12 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							}
 							isWT := domain.NormalizeWorkspaceMode(curWS) == domain.WorkspaceWorktree
 							modeDesc := s.tr("Current checkout")
-							modeIcon := lucide.Folder()
+							modeIcon := kubai.Folder()
 							modeIconCol := p.TextSubtle
 							modeTextCol := p.TextMuted
 							if isWT {
 								modeDesc = s.tr("Isolated worktree")
-								modeIcon = lucide.GitFork()
+								modeIcon = kubai.GitFork()
 								modeIconCol = p.Accent
 								modeTextCol = p.Text
 							}
@@ -447,7 +452,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							wsBtn.Children(func() {
 								ui.Icon(c, modeIcon).FontSize(12.5).TextColor(modeIconCol).Shrink(0)
 								ui.Text(c, modeDesc).FontSize(12).FontWeight(500).TextColor(modeTextCol).SingleLine()
-								ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+								ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
 							})
 							overlay.Tooltip(c, wsBtn, s.tr("Choose whether this session runs in the current checkout (default) or an isolated Git worktree."), overlay.TooltipProps{})
 
@@ -462,13 +467,13 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 										mode:  domain.WorkspaceLocal,
 										label: s.tr("Current checkout"),
 										desc:  s.tr("Work directly in this project checkout (default)."),
-										icon:  lucide.Folder(),
+										icon:  kubai.Folder(),
 									},
 									{
 										mode:  domain.WorkspaceWorktree,
 										label: s.tr("Isolated worktree"),
 										desc:  s.tr("Create an isolated Git worktree for this session."),
-										icon:  lucide.GitFork(),
+										icon:  kubai.GitFork(),
 									},
 								}
 								ui.Column(c).Width(276).Gap(2).Children(func() {
@@ -499,7 +504,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 												ui.Text(c, item.desc).FontSize(11).LineHeight(1.35).TextColor(p.TextMuted)
 											})
 											if active {
-												ui.Icon(c, lucide.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+												ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 											}
 										}).OnClick(func() {
 											s.newWorkspaceMode = item.mode
@@ -514,7 +519,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 
 						if proj.Branch != "" {
 							ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-								ui.Icon(c, lucide.GitBranch()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+								ui.Icon(c, kubai.GitBranch()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 								ui.Text(c, proj.Branch).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(150)
 							})
 						}
@@ -531,21 +536,21 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								title:  s.tr("Map the repository"),
 								desc:   s.tr("Explore key packages, build setup, and main entry points."),
 								prompt: s.tr("Explore this repository and summarize its structure, build steps, and entry points."),
-								icon:   lucide.FolderTree(),
+								icon:   kubai.FolderTree(),
 							},
 							{
 								key:    "new-start-changes",
 								title:  s.tr("Inspect recent changes"),
 								desc:   s.tr("Check git status and recent commits for risks or follow-ups."),
 								prompt: s.tr("Check git status and recent commits, and highlight anything that needs attention."),
-								icon:   lucide.GitCompare(),
+								icon:   kubai.GitCompare(),
 							},
 							{
 								key:    "new-start-tests",
 								title:  s.tr("Run tests and diagnose"),
 								desc:   s.tr("Run the test suite, locate failures, and propose minimal fixes."),
 								prompt: s.tr("Run the project test suite, explain any failures, and suggest minimal fixes."),
-								icon:   lucide.FlaskConical(),
+								icon:   kubai.FlaskConical(),
 							},
 						}
 						ui.Row(c).FillWidth().Gap(10).Margin(8, 0, 0, 0).AlignItems(ui.Stretch).Children(func() {
@@ -683,7 +688,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 					jb.Material(liquidPillMaterial(p, tint, pillFallback, true, s.themeWave.active))
 					jb.Children(func() {
 						ui.Row(c).Height(30).Padding(0, 13).Gap(5).Radius(999).AlignItems(ui.Center).Children(func() {
-							ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
+							ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
 							ui.Text(c, jumpLabel).FontSize(12).FontWeight(520).TextColor(p.Text).SingleLine()
 						})
 					}).OnClick(view.list.ScrollToEnd)
@@ -713,6 +718,8 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 
 			s.composer(c, p, t, state, view, scrolling)
 		})
+
+		s.sentMessageTrajectoryOverlay(c, p, view, conversation)
 
 		if t.TaskID == "" {
 			s.floatingPlanCapsule(c, p, t, view, activeRun, hasActive)
@@ -879,9 +886,9 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 
 			ui.Row(c).Wrap().Justify(ui.Center).Gap(7).AlignItems(ui.Center).Children(func() {
 				if branch := displayThreadBranch(t, proj); branch != "" {
-					display.Tag(c, branch, display.TagProps{Icon: lucide.GitBranch(), Variant: display.TagOutlined, Size: ltheme.Middle})
+					display.Tag(c, branch, display.TagProps{Icon: kubai.GitBranch(), Variant: display.TagOutlined, Size: ltheme.Middle})
 				} else {
-					display.Tag(c, s.tr("Local folder"), display.TagProps{Icon: lucide.Folder(), Variant: display.TagOutlined, Size: ltheme.Middle})
+					display.Tag(c, s.tr("Local folder"), display.TagProps{Icon: kubai.Folder(), Variant: display.TagOutlined, Size: ltheme.Middle})
 				}
 				ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
 					Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
@@ -896,7 +903,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 					}
 					ui.Row(c).Height(24).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).
 						Background(effBg).Border(1, effBorder).Children(func() {
-						ui.Icon(c, lucide.Lightbulb()).FontSize(12).TextColor(effFg).Shrink(0)
+						ui.Icon(c, kubai.Brain()).FontSize(12.5).TextColor(effFg).Shrink(0)
 						ui.Text(c, s.effortLabel(effEffort)).FontSize(11).FontWeight(580).TextColor(effFg).SingleLine()
 					})
 				}
@@ -917,9 +924,9 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 					key, title, prompt string
 					icon               *ui.SVG
 				}{
-					{"starter-arch", s.tr("Map the repository"), s.tr("Inspect this repository structure, build setup, and key entry points, then summarize how it works."), lucide.Layers()},
-					{"starter-diff", s.tr("Review local changes"), s.tr("Inspect the current git status and recent commits, and highlight anything that needs attention."), lucide.FileDiff()},
-					{"starter-test", s.tr("Run tests & fix issues"), s.tr("Run the test suite, report any failures with root causes, and propose minimal fixes."), lucide.Terminal()},
+					{"starter-arch", s.tr("Map the repository"), s.tr("Inspect this repository structure, build setup, and key entry points, then summarize how it works."), kubai.Layers()},
+					{"starter-diff", s.tr("Review local changes"), s.tr("Inspect the current git status and recent commits, and highlight anything that needs attention."), kubai.FileDiff()},
+					{"starter-test", s.tr("Run tests & fix issues"), s.tr("Run the test suite, report any failures with root causes, and propose minimal fixes."), kubai.Terminal()},
 				}
 				ui.Row(c).Wrap().Justify(ui.Center).Gap(10).FillWidth().Margin(6, 0, 0, 0).Children(func() {
 					for _, st := range starters {

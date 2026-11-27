@@ -20,7 +20,7 @@ import (
 	mmd "github.com/egoist/mygo/ui/markdown"
 	mdparser "github.com/egoist/mygo/ui/markdown/parser"
 	"github.com/lobehub/lobe-mygo/pkg/code"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -1035,7 +1035,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 			}
 			if filepath.IsAbs(absPath) && m.Item(s.tr("Open with default app")).Chosen() {
 				if err := mygo.Shell.OpenPath(absPath); err != nil {
-					s.notice = fmt.Sprintf("%s: %v", s.tr("Could not open file"), err)
+					s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
 				}
 			}
 			if m.Item(s.tr("Copy path")).Chosen() {
@@ -1140,7 +1140,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				if ref.src == nil {
 					ui.Row(bc).Padding(6, 10).Gap(6).Radius(8).AlignItems(ui.Center).
 						Background(tk.FillSecondary).Border(1, tk.BorderSecondary).Children(func() {
-						ui.Icon(bc, lucide.Image()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
+						ui.Icon(bc, kubai.Image()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
 						ui.Text(bc, ref.alt).FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 					})
 					continue
@@ -1166,7 +1166,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 					if btn.Hovered() {
 						ui.Row(bc).Absolute().Top(8).Right(8).Size(26, 26).Radius(7).Center().
 							Background(ui.RGBA(15, 23, 42, 0.72)).Children(func() {
-							ui.Icon(bc, lucide.Maximize2()).FontSize(13).TextColor(ui.RGB(255, 255, 255))
+							ui.Icon(bc, kubai.Maximize2()).FontSize(13).TextColor(ui.RGB(255, 255, 255))
 						})
 					}
 				}).OnClick(func() {
@@ -1194,10 +1194,10 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				renderSyntaxCode(c, "snip-code", trimmed, b.Language, codeFont, codeSize, 1.4, false, 0, 0).Grow(1).MinWidth(0)
 				copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
 				copyCol := tk.TextSecondary
-				copyIcon := lucide.Copy()
+				copyIcon := kubai.Copy()
 				if copied {
 					copyCol = tk.Success
-					copyIcon = lucide.Check()
+					copyIcon = kubai.Check()
 				}
 				copyBtn := ui.ButtonBase(c).Label(s.tr("Copy")).Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
 				if copyBtn.Hovered() {
@@ -1240,10 +1240,10 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						copyBtn.Background(ui.Hex("#EEEBE0"))
 					}
 					copyCol := ui.Hex("#60697A")
-					copyIcon := lucide.Copy()
+					copyIcon := kubai.Copy()
 					if copied {
 						copyCol = ui.Hex("#117A6D")
-						copyIcon = lucide.Check()
+						copyIcon = kubai.Check()
 					}
 					copyBtn.Children(func() {
 						ui.Icon(c, copyIcon).FontSize(11).TextColor(copyCol).Shrink(0)
@@ -1275,10 +1275,10 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 					ui.Spacer(c)
 					copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
 					copyCol := tk.TextSecondary
-					copyIcon := lucide.Copy()
+					copyIcon := kubai.Copy()
 					if copied {
 						copyCol = tk.Success
-						copyIcon = lucide.Check()
+						copyIcon = kubai.Check()
 					}
 					copyBtn := ui.ButtonBase(c).Label(s.tr("Copy")).Height(22).Padding(0, 7).Gap(4).Radius(5).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer)
@@ -1296,7 +1296,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						toggleBtn.Background(tk.FillSecondary)
 					}
 					toggleBtn.Children(func() {
-						ui.Icon(c, lucide.ChevronRight()).FontSize(12).TextColor(tk.TextSecondary).Rotate(90 * codeProg)
+						ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(tk.TextSecondary).Rotate(90 * codeProg)
 					}).OnClick(func() {
 						*open = !*open
 					})

@@ -8,7 +8,7 @@ import (
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	ailogo "github.com/yldm-tech/ai-logo/mygo"
@@ -154,7 +154,7 @@ func aiBrandSVG(id string, color bool) *ui.SVG {
 	if svg, err := ailogo.Parse(slug, ailogo.Mono); err == nil {
 		return svg
 	}
-	return lucide.Sparkles()
+	return kubai.Sparkles()
 }
 
 func brandMark(c *ui.Context, slug string, size float32) ui.Element {
@@ -230,7 +230,7 @@ func lobeBtn(c *ui.Context, p palette, key, label string, o btnOpts) ui.Element 
 	}
 	b.Children(func() {
 		if o.Loading {
-			spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(iconSize)
+			spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(iconSize)
 			spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 		} else if o.Icon != nil {
 			ui.Icon(c, o.Icon).FontSize(iconSize).Shrink(0)
@@ -322,18 +322,18 @@ type projectSymbolSpec struct {
 }
 
 var projectSymbols = []projectSymbolSpec{
-	{Key: "folder", Icon: lucide.Folder},
-	{Key: "code", Icon: lucide.Code},
-	{Key: "terminal", Icon: lucide.Terminal},
-	{Key: "rocket", Icon: lucide.Rocket},
-	{Key: "globe", Icon: lucide.Globe},
-	{Key: "layers", Icon: lucide.Layers},
-	{Key: "cpu", Icon: lucide.Cpu},
-	{Key: "sparkles", Icon: lucide.Sparkles},
-	{Key: "database", Icon: lucide.Database},
-	{Key: "box", Icon: lucide.Box},
-	{Key: "wrench", Icon: lucide.Wrench},
-	{Key: "flame", Icon: lucide.Flame},
+	{Key: "folder", Icon: kubai.Folder},
+	{Key: "code", Icon: kubai.Code},
+	{Key: "terminal", Icon: kubai.Terminal},
+	{Key: "rocket", Icon: kubai.Rocket},
+	{Key: "globe", Icon: kubai.Globe},
+	{Key: "layers", Icon: kubai.Layers},
+	{Key: "cpu", Icon: kubai.Cpu},
+	{Key: "sparkles", Icon: kubai.Sparkles},
+	{Key: "database", Icon: kubai.Database},
+	{Key: "box", Icon: kubai.Box},
+	{Key: "wrench", Icon: kubai.Wrench},
+	{Key: "flame", Icon: kubai.Flame},
 }
 
 func projectSymbolSVG(key string) *ui.SVG {
@@ -343,7 +343,7 @@ func projectSymbolSVG(key string) *ui.SVG {
 			return spec.Icon()
 		}
 	}
-	return lucide.Folder()
+	return kubai.Folder()
 }
 
 func projectBadge(c *ui.Context, proj domain.Project, dark bool, size float32) ui.Element {
@@ -428,7 +428,7 @@ func statusPill(c *ui.Context, text string, fg, bg ui.Color, spinning bool) ui.E
 	return ui.Row(c).AlignItems(ui.Center).Gap(5).Padding(2, 8).Radius(999).Shrink(0).
 		Background(bg).Border(1, fg.Alpha(0.22)).Children(func() {
 		if spinning {
-			spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(11).TextColor(fg).Shrink(0)
+			spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(11).TextColor(fg).Shrink(0)
 			spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 		} else {
 			ui.Box(c).Size(6, 6).Radius(3).Background(fg).Shrink(0)

@@ -277,7 +277,7 @@ func TestMaterializeAllThreeRuntimesIsolation(t *testing.T) {
 		t.Fatalf("claude mcp.json leaked disabled MCP: %s", string(mcpBytes))
 	}
 
-	// 2. Codex materialization
+	// 2. Codex materialization (strict 0-intrusion: ONLY auth.json login reused; ZERO host state/SQLite links)
 	cxProf, cxSum, err := Materialize(MaterializeOptions{
 		DataDir: dataDir, HomeDir: home, Worktree: work, Runtime: "codex", Settings: settings,
 	})
@@ -287,15 +287,20 @@ func TestMaterializeAllThreeRuntimesIsolation(t *testing.T) {
 	if cxSum.EnabledSkillCount != 2 || cxSum.DisabledSkillCount != 1 || cxSum.EnabledMCPCount != 1 {
 		t.Fatalf("unexpected codex summary: %+v", cxSum)
 	}
-	if len(cxProf.Env) < 2 || cxProf.Env[0].Key != "CODEX_HOME" || cxProf.Env[1].Key != "CODEX_SQLITE_HOME" || cxProf.Env[1].Value != filepath.Join(home, ".codex") {
-		t.Fatalf("expected CODEX_HOME and CODEX_SQLITE_HOME env overrides, got %+v", cxProf.Env)
+	if len(cxProf.Env) != 1 || cxProf.Env[0].Key != "CODEX_HOME" || !strings.HasPrefix(cxProf.Env[0].Value, dataDir) {
+		t.Fatalf("expected ONLY CODEX_HOME inside dataDir (never CODEX_SQLITE_HOME), got %+v", cxProf.Env)
 	}
-	// Auth & sessions symlinked, SQLite NOT symlinked (WAL safe via CODEX_SQLITE_HOME)
+	// ONLY auth.json symlinked; sessions is a local Vortex dir, SQLite/models_cache NOT linked to host.
 	if _, err := os.Lstat(filepath.Join(cxProf.WorkDir, "auth.json")); err != nil {
 		t.Fatalf("codex staged home missing auth.json symlink: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(cxProf.WorkDir, "state_5.sqlite")); err == nil {
-		t.Fatal("codex staged home must NOT symlink host state_5.sqlite")
+	if isLink, info, err := isReparseOrSymlink(filepath.Join(cxProf.WorkDir, "sessions")); err != nil || isLink || !info.IsDir() {
+		t.Fatalf("codex sessions must be a Vortex-local directory (not a symlink to ~/.codex), isLink=%v err=%v", isLink, err)
+	}
+	for _, forbidden := range []string{"state_5.sqlite", "models_cache.json", "session_index.jsonl"} {
+		if _, err := os.Lstat(filepath.Join(cxProf.WorkDir, forbidden)); err == nil {
+			t.Fatalf("codex staged home must NOT symlink host %s", forbidden)
+		}
 	}
 	tomlBytes, err := os.ReadFile(filepath.Join(cxProf.WorkDir, "config.toml"))
 	if err != nil {
@@ -311,7 +316,8 @@ func TestMaterializeAllThreeRuntimesIsolation(t *testing.T) {
 		t.Fatalf("codex config.toml leaked disabled-mcp:\n%s", tomlStr)
 	}
 
-	// 3. AGY materialization
+	// 3. AGY materialization (strict 0-intrusion: state lives under dataDir/runtime-profiles/agy/state, NEVER ~/.gemini)
+	_ = os.WriteFile(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte("tok"), 0o600)
 	agyProf, agySum, err := Materialize(MaterializeOptions{
 		DataDir: dataDir, HomeDir: home, Worktree: work, Runtime: "agy", Settings: settings,
 	})
@@ -325,8 +331,19 @@ func TestMaterializeAllThreeRuntimesIsolation(t *testing.T) {
 	if !strings.Contains(agyJoined, "--gemini-dir") || !strings.Contains(agyJoined, "--include-default-customizations=false") {
 		t.Fatalf("unexpected agy ExtraArgs: %v", agyProf.ExtraArgs)
 	}
-	if _, err := os.Lstat(filepath.Join(agyProf.WorkDir, "antigravity-cli", "brain")); err != nil {
-		t.Fatalf("agy staged dir missing brain symlink: %v", err)
+	if _, err := os.Lstat(filepath.Join(agyProf.WorkDir, "antigravity-cli", "antigravity-oauth-token")); err != nil {
+		t.Fatalf("agy staged dir missing login token symlink: %v", err)
+	}
+	brainResolved, err := filepath.EvalSymlinks(filepath.Join(agyProf.WorkDir, "antigravity-cli", "brain"))
+	if err != nil {
+		t.Fatalf("agy staged dir missing Vortex-owned brain link: %v", err)
+	}
+	wantStatePrefix, _ := filepath.EvalSymlinks(filepath.Join(dataDir, "runtime-profiles", "agy", "state"))
+	if wantStatePrefix == "" {
+		wantStatePrefix = filepath.Join(dataDir, "runtime-profiles", "agy", "state")
+	}
+	if !strings.HasPrefix(brainResolved, wantStatePrefix) {
+		t.Fatalf("agy brain must resolve inside Vortex dataDir (%s), got %s", wantStatePrefix, brainResolved)
 	}
 	if _, err := os.Lstat(filepath.Join(agyProf.WorkDir, "antigravity-cli", "skills")); err == nil {
 		t.Fatal("agy staged dir must NOT symlink unmanaged antigravity-cli/skills")
@@ -545,48 +562,58 @@ func TestHookShimCrossAgentProtocol(t *testing.T) {
 	}
 }
 
-func TestCodexMaterializeSQLiteHomeEdgeCases(t *testing.T) {
+func TestCodexMaterializeZeroIntrusionDetachesLegacyLinks(t *testing.T) {
 	tmp := t.TempDir()
-	home := filepath.Join(tmp, "empty-home")
+	home := filepath.Join(tmp, "home")
 	work := filepath.Join(tmp, "repo")
 	dataDir := filepath.Join(tmp, "data")
-	if err := os.MkdirAll(home, 0o755); err != nil {
+	realCodex := filepath.Join(home, ".codex")
+	realSessions := filepath.Join(realCodex, "sessions")
+	if err := os.MkdirAll(realSessions, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	sentinel := filepath.Join(realSessions, "standalone-session.jsonl")
+	_ = os.WriteFile(sentinel, []byte(`{"standalone":true}`), 0o600)
+	_ = os.WriteFile(filepath.Join(realCodex, "auth.json"), []byte(`{"token":"user-login"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(realCodex, "models_cache.json"), []byte(`{"host":true}`), 0o600)
 
-	// When ~/.codex does not exist, CODEX_SQLITE_HOME must not point to a nonexistent path.
+	// Simulate an older Vortex install that had outgoing symlinks into ~/.codex.
+	stagedHome := filepath.Join(dataDir, "runtime-profiles", "codex", "home")
+	_ = os.MkdirAll(stagedHome, 0o700)
+	_ = ensureSymlink(realSessions, filepath.Join(stagedHome, "sessions"))
+	_ = ensureSymlink(filepath.Join(realCodex, "models_cache.json"), filepath.Join(stagedHome, "models_cache.json"))
+
 	prof, _, err := Materialize(MaterializeOptions{
-		DataDir: dataDir, HomeDir: home, Worktree: work, Runtime: "codex", Settings: domain.DefaultExtensionSettings(),
+		DataDir:      dataDir,
+		HomeDir:      home,
+		Worktree:     work,
+		Runtime:      "codex",
+		Settings:     domain.DefaultExtensionSettings(),
+		SkipTrustRPC: true,
 	})
 	if err != nil {
-		t.Fatalf("Materialize codex without host ~/.codex: %v", err)
+		t.Fatalf("Materialize codex: %v", err)
 	}
-	if len(prof.Env) != 1 || prof.Env[0].Key != "CODEX_HOME" {
-		t.Fatalf("expected only CODEX_HOME when ~/.codex is absent, got %+v", prof.Env)
+	if len(prof.Env) != 1 || prof.Env[0].Key != "CODEX_HOME" || prof.Env[0].Value != stagedHome {
+		t.Fatalf("expected ONLY CODEX_HOME=%q (never CODEX_SQLITE_HOME), got %+v", stagedHome, prof.Env)
 	}
-
-	// Once ~/.codex exists, CODEX_SQLITE_HOME points directly to it (WAL-safe, no sqlite symlink).
-	realCodex := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(realCodex, 0o755); err != nil {
-		t.Fatal(err)
+	// Legacy outgoing links must be detached and replaced with Vortex-local sessions dir.
+	if isLink, info, err := isReparseOrSymlink(filepath.Join(stagedHome, "sessions")); err != nil || isLink || !info.IsDir() {
+		t.Fatalf("expected legacy sessions symlink detached and replaced with local dir, isLink=%v err=%v", isLink, err)
 	}
-	prof2, _, err := Materialize(MaterializeOptions{
-		DataDir: dataDir, HomeDir: home, Worktree: work, Runtime: "codex", Settings: domain.DefaultExtensionSettings(),
-	})
-	if err != nil {
-		t.Fatalf("Materialize codex with host ~/.codex: %v", err)
+	if _, err := os.Lstat(filepath.Join(stagedHome, "models_cache.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy models_cache.json symlink detached, err=%v", err)
 	}
-	if len(prof2.Env) != 2 || prof2.Env[1].Key != "CODEX_SQLITE_HOME" || prof2.Env[1].Value != realCodex {
-		t.Fatalf("expected CODEX_SQLITE_HOME=%q, got %+v", realCodex, prof2.Env)
+	// Login auth.json MUST still be reused.
+	if isLink, _, err := isReparseOrSymlink(filepath.Join(stagedHome, "auth.json")); err != nil || !isLink {
+		t.Fatalf("expected auth.json symlinked for login reuse, isLink=%v err=%v", isLink, err)
 	}
-
-	// Same-dir guard in codexIsolatedEnv prevents redundant CODEX_SQLITE_HOME.
-	sameEnv := codexIsolatedEnv(realCodex, realCodex)
-	if len(sameEnv) != 1 || sameEnv[0].Key != "CODEX_HOME" {
-		t.Fatalf("expected CODEX_SQLITE_HOME omitted when equal to stagedHome, got %+v", sameEnv)
+	// Host standalone session must remain 100% untouched.
+	if raw, err := os.ReadFile(sentinel); err != nil || string(raw) != `{"standalone":true}` {
+		t.Fatalf("host ~/.codex/sessions was modified: err=%v body=%q", err, string(raw))
 	}
 }
 
@@ -807,19 +834,23 @@ func TestEnsureSymlinkAndSafeRemovalPreservesTargetContents(t *testing.T) {
 	}
 }
 
-func TestAGYMaterializePreservesConversationsAndWindowsHookQuoting(t *testing.T) {
+func TestAGYMaterializeZeroIntrusionAndWindowsHookQuoting(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	dataDir := filepath.Join(tmp, "data")
 	work := filepath.Join(tmp, "work")
-	convDir := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
+	realAGY := filepath.Join(home, ".gemini", "antigravity-cli")
+	convDir := filepath.Join(realAGY, "conversations")
 	if err := os.MkdirAll(convDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(convDir, "conv-123.db"), []byte("sqlite"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(convDir, "standalone-conv.db"), []byte("standalone"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realAGY, "antigravity-oauth-token"), []byte("oauth-tok"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	writeSkillFixture(t, filepath.Join(home, ".agents", "skills"), "demo-skill", "Demo")
@@ -839,8 +870,13 @@ func TestAGYMaterializePreservesConversationsAndWindowsHookQuoting(t *testing.T)
 	if err != nil {
 		t.Fatalf("AGY Materialize: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(prof.WorkDir, "antigravity-cli", "conversations", "conv-123.db")); err != nil {
-		t.Fatalf("expected AGY conversations linked for session/resume: %v", err)
+	// Host standalone conversation MUST NOT appear in Vortex's isolated AGY conversations dir.
+	if _, err := os.Stat(filepath.Join(prof.WorkDir, "antigravity-cli", "conversations", "standalone-conv.db")); !os.IsNotExist(err) {
+		t.Fatalf("expected AGY conversations isolated inside Vortex dataDir (not linked to host ~/.gemini), err=%v", err)
+	}
+	// Login token MUST be reused.
+	if _, err := os.Lstat(filepath.Join(prof.WorkDir, "antigravity-cli", "antigravity-oauth-token")); err != nil {
+		t.Fatalf("expected AGY login token linked: %v", err)
 	}
 	hooksBytes, err := os.ReadFile(filepath.Join(prof.WorkDir, "config", "hooks.json"))
 	if err != nil {
@@ -849,7 +885,7 @@ func TestAGYMaterializePreservesConversationsAndWindowsHookQuoting(t *testing.T)
 	if runtime.GOOS == "windows" && strings.Contains(string(hooksBytes), "'"+filepath.Join(tmp, "vortex.exe")+"'") {
 		t.Fatalf("Windows hooks.json must not single-quote executable for cmd /c:\n%s", string(hooksBytes))
 	}
-	// Verify Unmanaged (CleanStartup=false) still exposes built-in MCP servers for ACP fallback
+	// Verify Unmanaged (CleanStartup=false) STILL stays isolated inside dataDir while exposing built-in MCP servers for ACP fallback
 	offSettings := domain.DefaultExtensionSettings()
 	f := false
 	offSettings.CleanStartup = &f
@@ -870,9 +906,12 @@ func TestAGYMaterializePreservesConversationsAndWindowsHookQuoting(t *testing.T)
 	if len(profOff.MCPServers) < 2 {
 		t.Fatalf("expected built-in vortex & vortex_computer in RuntimeProfile.MCPServers when CleanStartup=false, got %+v", profOff.MCPServers)
 	}
+	if !strings.Contains(strings.Join(profOff.ExtraArgs, " "), "--gemini-dir") || !strings.HasPrefix(profOff.WorkDir, dataDir) {
+		t.Fatalf("expected unmanaged AGY to still isolate --gemini-dir inside dataDir, args=%v workdir=%q", profOff.ExtraArgs, profOff.WorkDir)
+	}
 }
 
-func TestAGYMaterializeMigratesLegacyStagedConversationsBeforeLinking(t *testing.T) {
+func TestAGYMaterializeMigratesLegacyStagedConversationsIntoVortexStateWithoutTouchingHost(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	dataDir := filepath.Join(tmp, "data")
@@ -883,35 +922,15 @@ func TestAGYMaterializeMigratesLegacyStagedConversationsBeforeLinking(t *testing
 
 	realAppData := filepath.Join(home, ".gemini", "antigravity-cli")
 	realConvs := filepath.Join(realAppData, "conversations")
-	realImplicit := filepath.Join(realAppData, "implicit")
 	if err := os.MkdirAll(realConvs, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(realImplicit, 0o755); err != nil {
+	hostSentinel := filepath.Join(realConvs, "host-only.db")
+	if err := os.WriteFile(hostSentinel, []byte("host-untouched"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.WriteFile(filepath.Join(realAppData, "jetski_state.pbtxt"), []byte("host-jetski"), 0o600)
 
-	// Pre-populate host conversations with one older copy (+ stale WAL) and one newer copy.
-	olderTime := time.Now().Add(-2 * time.Hour)
-	newerTime := time.Now().Add(-10 * time.Minute)
-	mustWriteWithTime := func(path, body string, mod time.Time) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, mod, mod); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mustWriteWithTime(filepath.Join(realConvs, "newer-staged.db"), "host-old-db", olderTime)
-	mustWriteWithTime(filepath.Join(realConvs, "newer-staged.db-wal"), "host-stale-wal", olderTime)
-	mustWriteWithTime(filepath.Join(realConvs, "older-staged.db"), "host-newer-db", newerTime)
-
-	// Simulate pre-migration staged real directories under runtime-profiles/agy/wt-<hash>/antigravity-cli/.
-	// Materialize once on an empty profile first? No — pre-create the exact scopeKey path directly.
 	profProbe, _, err := Materialize(MaterializeOptions{
 		DataDir:      t.TempDir(),
 		HomeDir:      home,
@@ -926,13 +945,16 @@ func TestAGYMaterializeMigratesLegacyStagedConversationsBeforeLinking(t *testing
 	scopeKey := filepath.Base(profProbe.WorkDir)
 	stagedAppData := filepath.Join(dataDir, "runtime-profiles", "agy", scopeKey, "antigravity-cli")
 	stagedConvs := filepath.Join(stagedAppData, "conversations")
-	stagedImplicit := filepath.Join(stagedAppData, "implicit")
-
-	mustWriteWithTime(filepath.Join(stagedConvs, "legacy-only.db"), "legacy-db-bytes", newerTime)
-	mustWriteWithTime(filepath.Join(stagedConvs, "legacy-only.db-wal"), "legacy-wal-bytes", newerTime)
-	mustWriteWithTime(filepath.Join(stagedConvs, "newer-staged.db"), "staged-newer-db", newerTime)
-	mustWriteWithTime(filepath.Join(stagedConvs, "older-staged.db"), "staged-older-db", olderTime)
-	mustWriteWithTime(filepath.Join(stagedImplicit, "ctx-1.pb"), "implicit-bytes", newerTime)
+	if err := os.MkdirAll(stagedConvs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newerTime := time.Now().Add(-10 * time.Minute)
+	if err := os.WriteFile(filepath.Join(stagedConvs, "vortex-legacy.db"), []byte("vortex-db-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(filepath.Join(stagedConvs, "vortex-legacy.db"), newerTime, newerTime)
+	// Also plant a legacy outgoing symlink to host brain & jetski_state.pbtxt to verify safe detachment.
+	_ = ensureSymlink(filepath.Join(realAppData, "jetski_state.pbtxt"), filepath.Join(stagedAppData, "jetski_state.pbtxt"))
 
 	prof, _, err := Materialize(MaterializeOptions{
 		DataDir:      dataDir,
@@ -946,90 +968,83 @@ func TestAGYMaterializeMigratesLegacyStagedConversationsBeforeLinking(t *testing
 		t.Fatalf("AGY Materialize with legacy staged dirs: %v", err)
 	}
 
-	// Verify conversations and implicit are now linked to realAppData AND every file was preserved.
-	if isLink, _, err := isReparseOrSymlink(filepath.Join(prof.WorkDir, "antigravity-cli", "conversations")); err != nil || !isLink {
-		t.Fatalf("expected conversations to be linked after migration, isLink=%v err=%v", isLink, err)
+	// Verify Vortex-local conversations migrated into dataDir/runtime-profiles/agy/state/conversations.
+	stateConvs := filepath.Join(dataDir, "runtime-profiles", "agy", "state", "conversations")
+	if raw, err := os.ReadFile(filepath.Join(stateConvs, "vortex-legacy.db")); err != nil || string(raw) != "vortex-db-bytes" {
+		t.Fatalf("expected legacy Vortex conversation migrated into Vortex state dir, err=%v body=%q", err, string(raw))
 	}
-	checkBody := func(path, want string) {
-		t.Helper()
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		if string(b) != want {
-			t.Fatalf("%s = %q, want %q", path, string(b), want)
-		}
+	// Verify legacy jetski_state.pbtxt symlink was detached.
+	if _, err := os.Lstat(filepath.Join(prof.WorkDir, "antigravity-cli", "jetski_state.pbtxt")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy host jetski_state.pbtxt symlink detached, err=%v", err)
 	}
-	checkBody(filepath.Join(realConvs, "legacy-only.db"), "legacy-db-bytes")
-	checkBody(filepath.Join(realConvs, "legacy-only.db-wal"), "legacy-wal-bytes")
-	checkBody(filepath.Join(realConvs, "newer-staged.db"), "staged-newer-db")
-	if _, err := os.Stat(filepath.Join(realConvs, "newer-staged.db-wal")); !os.IsNotExist(err) {
-		t.Fatalf("expected stale host WAL removed when replaced by newer checkpointed DB, err=%v", err)
+	// Verify host ~/.gemini/antigravity-cli/conversations was NEVER written to!
+	if _, err := os.Stat(filepath.Join(realConvs, "vortex-legacy.db")); !os.IsNotExist(err) {
+		t.Fatalf("Vortex must NEVER migrate or write files into host ~/.gemini/antigravity-cli/conversations")
 	}
-	checkBody(filepath.Join(realConvs, "older-staged.db"), "host-newer-db")
-	checkBody(filepath.Join(realImplicit, "ctx-1.pb"), "implicit-bytes")
+	if raw, err := os.ReadFile(hostSentinel); err != nil || string(raw) != "host-untouched" {
+		t.Fatalf("host sentinel modified: err=%v body=%q", err, string(raw))
+	}
 }
 
-func TestMaterializeCreatesMissingPersistentDirsAndMigratesCodexSessions(t *testing.T) {
+func TestMaterializeZeroIntrusionCreatesNothingInHostAgentDirsAndEphemeral(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	dataDir := filepath.Join(tmp, "data")
 	work := filepath.Join(tmp, "work")
-	if err := os.MkdirAll(work, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Fresh AGY install: ~/.gemini/antigravity-cli exists, but conversations/ does NOT yet exist.
 	realAGY := filepath.Join(home, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(realAGY, 0o755); err != nil {
-		t.Fatal(err)
+	realCodex := filepath.Join(home, ".codex")
+	realClaude := filepath.Join(home, ".claude")
+	for _, d := range []string{work, realAGY, realCodex, realClaude} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	agyProf, _, err := Materialize(MaterializeOptions{
-		DataDir:      dataDir,
-		HomeDir:      home,
-		Worktree:     work,
-		Runtime:      "agy",
-		Settings:     domain.DefaultExtensionSettings(),
-		SkipTrustRPC: true,
-	})
-	if err != nil {
-		t.Fatalf("Materialize fresh AGY: %v", err)
+	_ = os.WriteFile(filepath.Join(realCodex, "auth.json"), []byte(`{"token":"cx"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(realAGY, "antigravity-oauth-token"), []byte("agy-tok"), 0o600)
+	_ = os.WriteFile(filepath.Join(realClaude, ".credentials.json"), []byte(`{"token":"cc"}`), 0o600)
+
+	snapshotDir := func(dir string) []string {
+		entries, _ := os.ReadDir(dir)
+		var out []string
+		for _, e := range entries {
+			out = append(out, e.Name())
+		}
+		return out
 	}
-	if _, err := os.Stat(filepath.Join(realAGY, "conversations")); err != nil {
-		t.Fatalf("expected host AGY conversations dir created on fresh install: %v", err)
-	}
-	if isLink, _, err := isReparseOrSymlink(filepath.Join(agyProf.WorkDir, "antigravity-cli", "conversations")); err != nil || !isLink {
-		t.Fatalf("expected staged AGY conversations linked on first run, isLink=%v err=%v", isLink, err)
+	beforeAGY := snapshotDir(realAGY)
+	beforeCodex := snapshotDir(realCodex)
+	beforeClaude := snapshotDir(realClaude)
+
+	for _, rt := range []string{"claude", "codex", "agy"} {
+		if _, _, err := Materialize(MaterializeOptions{
+			DataDir:            dataDir,
+			HomeDir:            home,
+			Worktree:           work,
+			Runtime:            rt,
+			Settings:           domain.DefaultExtensionSettings(),
+			EnableWorkspaceMCP: true,
+			EnableDesktopGuard: true,
+			VortexExe:          "/usr/local/bin/vortex",
+			SkipTrustRPC:       true,
+		}); err != nil {
+			t.Fatalf("Materialize %s: %v", rt, err)
+		}
+		epProf, err := MaterializeEphemeral(dataDir, home, rt, nil, true)
+		if err != nil || epProf == nil || !strings.HasPrefix(epProf.WorkDir, dataDir) {
+			t.Fatalf("MaterializeEphemeral %s: prof=%+v err=%v", rt, epProf, err)
+		}
+		if rt == "claude" && !strings.Contains(strings.Join(epProf.ExtraArgs, " "), "--no-session-persistence") {
+			t.Fatalf("expected Claude ephemeral profile to include --no-session-persistence: %v", epProf.ExtraArgs)
+		}
 	}
 
-	// 2. Codex: staged sessions/ has nested rollout file before host ~/.codex/sessions/ was linked.
-	realCodex := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(realCodex, 0o755); err != nil {
-		t.Fatal(err)
+	if strings.Join(snapshotDir(realAGY), ",") != strings.Join(beforeAGY, ",") {
+		t.Fatalf("host ~/.gemini/antigravity-cli was mutated: before=%v after=%v", beforeAGY, snapshotDir(realAGY))
 	}
-	stagedRollout := filepath.Join(dataDir, "runtime-profiles", "codex", "home", "sessions", "2026", "11", "rollout-1.jsonl")
-	if err := os.MkdirAll(filepath.Dir(stagedRollout), 0o755); err != nil {
-		t.Fatal(err)
+	if strings.Join(snapshotDir(realCodex), ",") != strings.Join(beforeCodex, ",") {
+		t.Fatalf("host ~/.codex was mutated: before=%v after=%v", beforeCodex, snapshotDir(realCodex))
 	}
-	if err := os.WriteFile(stagedRollout, []byte(`{"id":"r1"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cxProf, _, err := Materialize(MaterializeOptions{
-		DataDir:      dataDir,
-		HomeDir:      home,
-		Worktree:     work,
-		Runtime:      "codex",
-		Settings:     domain.DefaultExtensionSettings(),
-		SkipTrustRPC: true,
-	})
-	if err != nil {
-		t.Fatalf("Materialize codex migration: %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(realCodex, "sessions", "2026", "11", "rollout-1.jsonl"))
-	if err != nil || string(got) != `{"id":"r1"}` {
-		t.Fatalf("expected staged Codex rollout migrated to ~/.codex/sessions, err=%v body=%q", err, string(got))
-	}
-	if isLink, _, err := isReparseOrSymlink(filepath.Join(cxProf.WorkDir, "sessions")); err != nil || !isLink {
-		t.Fatalf("expected staged Codex sessions linked after migration, isLink=%v err=%v", isLink, err)
+	if strings.Join(snapshotDir(realClaude), ",") != strings.Join(beforeClaude, ",") {
+		t.Fatalf("host ~/.claude was mutated: before=%v after=%v", beforeClaude, snapshotDir(realClaude))
 	}
 }

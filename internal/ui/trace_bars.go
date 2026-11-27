@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"vortex/internal/domain"
 )
@@ -686,19 +686,19 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 			ui.Box(c.Key(slotKey + "/ic")).Size(20, 20).Center().Shrink(0).Children(func() {
 				switch kind {
 				case nowKindWait:
-					ui.Icon(c, lucide.Clock()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.WaitAccent).Shrink(0)
+					ui.Icon(c, kubai.Clock()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.WaitAccent).Shrink(0)
 				case nowKindThink:
 					if (row.afterReasoning || row.afterToolSeg || expandable) && stats.Steps > 0 {
 						v1SpinningLoaderIcon(c, slotKey+"/spin", 12.5, p.RunAccent.Alpha(0.85), reduceMotion)
 					} else if (row.afterReasoning || row.afterToolSeg) && !expandable {
 						v1SpinningLoaderIcon(c, slotKey+"/spin", 12.5, p.RunAccent.Alpha(0.85), reduceMotion)
 					} else {
-						v1LiveStepIcon(c, slotKey+"/think", lucide.Sparkles(), 13, p.RunAccent, reduceMotion)
+						v1LiveStepIcon(c, slotKey+"/think", kubai.Brain(), 13.5, p.RunAccent, reduceMotion)
 					}
 				case nowKindExec:
 					ic := icon
 					if ic == nil {
-						ic = lucide.Terminal()
+						ic = kubai.Terminal()
 					}
 					v1LiveStepIcon(c, slotKey+"/exec", ic, 13, p.RunAccent, reduceMotion)
 				default:
@@ -797,14 +797,14 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 							if !zh {
 								lbl = fmt.Sprintf("%d failed · fixed", stats.RealFailures)
 							}
-							ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+							ui.Icon(c, kubai.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
 							ui.Text(c, lbl).FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 						} else {
 							lbl := fmt.Sprintf("%d 次失败", stats.RealFailures)
 							if !zh {
 								lbl = fmt.Sprintf("%d failed", stats.RealFailures)
 							}
-							ui.Icon(c, lucide.X()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.FailAccent).Shrink(0)
+							ui.Icon(c, kubai.X()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.FailAccent).Shrink(0)
 							ui.Text(c, lbl).FontSize(11.5).FontWeight(500).FontFeatures("tnum").TextColor(p.FailAccent).SingleLine()
 						}
 					})
@@ -832,7 +832,7 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 
 				// 5. Expand chevron sits right beside the summary counts.
 				if expandable {
-					ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+					ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			}
 
@@ -1060,11 +1060,11 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 			switch kind {
 			case nowKindWait:
 				ui.Box(c.Key("v1-now-ic-wait-"+run.ID)).Size(20, 20).Center().Transition(icTr).Children(func() {
-					ui.Icon(c, lucide.Clock()).Size(14, 14).FontSize(14).TextColor(p.WaitAccent).Shrink(0)
+					ui.Icon(c, kubai.Clock()).Size(14, 14).FontSize(14).TextColor(p.WaitAccent).Shrink(0)
 				})
 			case nowKindThink:
 				ui.Box(c.Key("v1-now-ic-think-"+run.ID)).Size(20, 20).Center().Transition(icTr).Children(func() {
-					v1LiveStepIcon(c, "v1-now-ic-"+run.ID, lucide.Sparkles(), 14, p.RunAccent, reduceMotion)
+					v1LiveStepIcon(c, "v1-now-ic-"+run.ID, kubai.Brain(), 14, p.RunAccent, reduceMotion)
 				})
 			default:
 				ui.Box(c.Key("v1-now-ic-spin-"+run.ID)).Size(20, 20).Center().Transition(icTr).Children(func() {
@@ -1298,9 +1298,9 @@ func (s *desktop) segmentLeadIcon(folded []timelineRow) *ui.SVG {
 		}
 	}
 	if !hasRegularTool && hasSubagent {
-		return lucide.GitFork()
+		return kubai.GitFork()
 	}
-	return lucide.Wrench()
+	return kubai.Wrench()
 }
 
 func turnHeaderDividerColor(p palette) ui.Color {
@@ -1508,7 +1508,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 									TransformOrigin(0.5, 0.2).Translate(0, -12*settleEase).Scale(1, 1-0.25*settleEase).Children(func() {
 									ic := settleAnim.snap.icon
 									if settleAnim.snap.kind == nowKindThink || ic == nil {
-										ic = lucide.Loader()
+										ic = kubai.Loader()
 									}
 									ui.Icon(c, ic).Size(12.5, 12.5).FontSize(12.5).TextColor(p.RunAccent.Alpha(0.85)).Shrink(0)
 								})
@@ -1535,7 +1535,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 						ui.Box(c.Key(row.key+"/ic-done")).Size(20, 20).Center().Transition(icTr).Children(func() {
 							if row.isSegment {
 								if stats.Steps == 0 && stats.ThoughtCount > 0 {
-									ui.Icon(c, lucide.Sparkles()).Size(12.5, 12.5).FontSize(12.5).TextColor(reasoningNarrationIcon(p)).Shrink(0)
+									ui.Icon(c, kubai.Brain()).Size(13, 13).FontSize(13).TextColor(reasoningNarrationIcon(p)).Shrink(0)
 								} else {
 									ui.Icon(c, s.segmentLeadIcon(row.folded)).Size(12.5, 12.5).FontSize(12.5).TextColor(p.IconMuted).Shrink(0)
 								}
@@ -1599,13 +1599,13 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 						if !zh {
 							lbl = fmt.Sprintf("%d failed · fixed", stats.RealFailures)
 						}
-						metaItem(lucide.RotateCw(), lbl, p.TextSubtle)
+						metaItem(kubai.RotateCw(), lbl, p.TextSubtle)
 					} else {
 						lbl := fmt.Sprintf("%d 次失败", stats.RealFailures)
 						if !zh {
 							lbl = fmt.Sprintf("%d failed", stats.RealFailures)
 						}
-						metaItem(lucide.X(), lbl, p.FailAccent)
+						metaItem(kubai.X(), lbl, p.FailAccent)
 					}
 				}
 				if stats.Subagents > 0 && len(subItems) == 0 {
@@ -1635,7 +1635,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 				}
 
 				if expandable {
-					ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+					ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			}
 
@@ -1645,6 +1645,9 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 					AlignItems(ui.Center).Justify(ui.Start).
 					Cursor(ui.CursorPointer).Transition(p.Transition).
 					OnClick(func() {
+						if !row.isSegment && !v.expanded[row.key] {
+							v.collapseFoldedReasonings(row.folded)
+						}
 						v.toggleTimelineDetails(row.key)
 					})
 				if bar.Hovered() {
@@ -1745,7 +1748,7 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 					ui.Text(c, note).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 				}
 				if expandable {
-					ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+					ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			}
 
@@ -1755,6 +1758,9 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 					AlignItems(ui.Center).Justify(ui.Start).
 					Cursor(ui.CursorPointer).Transition(p.Transition).
 					OnClick(func() {
+						if !row.isSegment && !v.expanded[row.key] {
+							v.collapseFoldedReasonings(row.folded)
+						}
 						v.toggleTimelineDetails(row.key)
 					})
 				if bar.Hovered() {
@@ -1787,7 +1793,7 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 					contBtn.Background(p.SurfaceHover)
 				}
 				contBtn.Children(func() {
-					ui.Icon(c, lucide.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
+					ui.Icon(c, kubai.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
 					ui.Text(c, contLbl).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
 				}).OnClick(func() {
 					v.draft = contLbl
@@ -1845,13 +1851,13 @@ func v1SubagentAvatar(c *ui.Context, p palette, key, executor string, info subag
 		switch {
 		case info.IsError:
 			bgCol = p.FailAccent
-			ic = lucide.X()
+			ic = kubai.X()
 		case info.IsInterrupted:
 			bgCol = p.TextSubtle
-			ic = lucide.Ban()
+			ic = kubai.Ban()
 		default:
 			bgCol = p.OkText
-			ic = lucide.Check()
+			ic = kubai.Check()
 		}
 		ui.Box(c).Absolute().Bottom(-1).Right(-1).Size(badgeSz, badgeSz).Radius(badgeSz*0.5).Center().
 			Background(bgCol).Border(1, p.PanelOpaque).Children(func() {

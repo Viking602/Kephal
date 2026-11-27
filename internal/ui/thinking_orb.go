@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"vortex/internal/domain"
+	"vortex/internal/ui/kubai"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -36,10 +38,11 @@ const (
 // thinkingLogoSpec configures the brand silhouette, effort density/cadence, and theme shading.
 type thinkingLogoSpec struct {
 	Brand      string             // "openai" | "claude" | "gemini" | "antigravity" | ""
-	Effort     domain.EffortLevel // tunes particle density and cycle cadence (Low..Ultra)
-	Dark       bool               // Light (#FFFFFF) vs Dark (#0E0E11) ink projection
-	Monochrome bool               // true uses neutral ink rather than brand tint
-	StartMark  bool               // start near recognizable brand logo mark before blooming into state
+	Effort     domain.EffortLevel // tunes animation cadence (Low..Ultra)
+	Dark       bool               // Light vs Dark fallback when Theme is zero
+	Theme      palette            // active theme palette for theme-adaptive Kubai Line colors
+	Monochrome bool               // true uses neutral ink rather than theme accent
+	StartMark  bool               // retained for callsite compatibility
 }
 
 type rgbTint struct {
@@ -937,26 +940,16 @@ func shadeThinkingDot(tint rgbTint, white, k float32, dark bool) ui.Color {
 type thinkingLogoWidgetState struct {
 	initialized bool
 	mode        orbMode
-	brand       string
-	count       int
+	prevMode    orbMode
 	simTime     float64
 	lastTick    time.Time
-
-	// Cross-state smooth 3D particle morph snapshot (520ms cubic ease)
-	fromDots   [maxLogoDots]logoDotFrame
-	curDots    [maxLogoDots]logoDotFrame
-	morphStart time.Time
+	morphStart  time.Time
 }
 
-// thinkingLogoOrb renders Vortex's Brand-Native 3D Thinking Logo engine:
-//   - Pre-baked 3D dome point clouds for OpenAI/Codex, Claude, Gemini, and Antigravity/AGY
-//   - All 7 Thinking Logos states (Thinking orb, Searching meridian scan, Working torus knot,
-//     Solving Rubik's cube, Generating faceted crystal, Listening harmonic wave, Waiting accordion rings)
-//     cyclically morphing back and forth with the agent's real 3D brand mark
-//   - Effort-responsive particle density & cadence (Low -> Ultra)
-//   - 520ms seamless cross-state 3D interpolation whenever the agent switches tools/phases
-//   - Magnetic cursor gravity attraction on hover
-//   - Strict 0 FPS idle contract when animate==false and untouched.
+// thinkingLogoOrb renders Vortex's Theme-Adaptive Animated Kubai Line status icon
+// (zero particles): each semantic orbMode maps to a crisp multi-layer Kubai Line vector
+// glyph tinted dynamically from the active theme palette with smooth cross-mode transitions
+// and strict 0 FPS at rest / ReduceMotion.
 func thinkingLogoOrb(
 	c *ui.Context,
 	key string,
@@ -970,243 +963,131 @@ func thinkingLogoOrb(
 ) ui.Element {
 	el := ui.Box(c.Key(key)).Size(size, size).Shrink(0)
 	reduceMotion := c.Preferences().ReduceMotion
-
-	count, speed, markDwell, stateDwell, morph := logoParticleBudget(size, spec.Effort)
-	binding := getLogoBinding(spec.Brand, count)
-	if binding == nil {
-		return el
-	}
-	actualN := len(binding.pts)
-	tint := brandThinkingTint(spec.Brand, spec.Dark, spec.Monochrome, fallbackColor)
+	_, speed, _, _, _ := logoParticleBudget(size, spec.Effort)
 
 	st := ui.Local(el, "tl-state", func() thinkingLogoWidgetState {
-		startT := 0.0 // Stage 1: recognizable 3D Brand Logo hold (m = 1.0)
-		if !spec.StartMark {
-			// Directly enter Stage 3 (active 3D state shape) for state-comparison galleries
-			startT = markDwell + morph + stateDwell*0.30
-		}
 		return thinkingLogoWidgetState{
 			initialized: true,
 			mode:        mode,
-			brand:       spec.Brand,
-			count:       actualN,
-			simTime:     startT,
+			prevMode:    mode,
 		}
 	})
 
-	// Smooth magnetic cursor gravity spring
-	var (
-		targetGX, targetGY, targetStr float32
-		over                          bool
-	)
+	// Subtle pointer hover lift / micro-tilt (strictly 0 FPS when untouched)
+	var targetGX, targetGY, targetStr float32
 	if !reduceMotion {
 		if host != (ui.Element{}) {
 			px, py, isOver := host.PointerPosition()
 			if isOver {
-				over = true
 				rad := max(size*0.5, 10)
-				targetGX = clampF32((px-centerXInHost)/(rad*2.2), -1.35, 1.35)
-				targetGY = clampF32((py-centerYInHost)/(rad*1.6), -1.35, 1.35)
-				targetStr = 1.0
+				targetGX = clampF32((px-centerXInHost)/(rad*2.2), -1, 1)
+				targetGY = clampF32((py-centerYInHost)/(rad*1.6), -1, 1)
+				targetStr = 1
 			}
 		} else {
 			px, py, isOver := el.PointerPosition()
 			if isOver {
-				over = true
 				rad := max(size*0.5, 8)
-				targetGX = clampF32((px-rad)/rad, -1.25, 1.25)
-				targetGY = clampF32((py-rad)/rad, -1.25, 1.25)
-				targetStr = 1.0
+				targetGX = clampF32((px-rad)/rad, -1, 1)
+				targetGY = clampF32((py-rad)/rad, -1, 1)
+				targetStr = 1
 			}
 		}
 	}
-
-	springOpts := ui.SpringOptions{
-		Duration:  240 * time.Millisecond,
-		Bounce:    0.10,
-		Precision: 0.008,
-	}
+	springOpts := ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.08, Precision: 0.01}
 	gx := el.Spring("tl-gx", targetGX, springOpts)
 	gy := el.Spring("tl-gy", targetGY, springOpts)
-	gs := el.Spring("tl-gs", targetStr, springOpts)
-	if gs < 0 {
-		gs = 0
-	}
-	if gs > 1 {
-		gs = 1
-	}
+	gs := clampF32(el.Spring("tl-gs", targetStr, springOpts), 0, 1)
 
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
-		cx := r.X + r.W*0.5
-		cy := r.Y + r.H*0.5
-		scale := min(r.W, r.H) * 0.44
-		if scale < 4 {
-			return
-		}
-
+		const modeFadeDur = 340 * time.Millisecond
 		now := pt.Now()
-
-		// Handle brand/count resize or live mode switch with smooth 520ms cross-state 3D morph!
-		if mode != st.mode || spec.Brand != st.brand || actualN != st.count {
-			prevMode := st.mode
-			if st.count == actualN && !reduceMotion {
-				st.fromDots = st.curDots
-				st.morphStart = now
+		if mode != st.mode {
+			if !reduceMotion {
+				if !st.morphStart.IsZero() && st.prevMode != st.mode {
+					if now.Sub(st.morphStart) >= modeFadeDur*40/100 {
+						st.prevMode = st.mode
+						st.morphStart = now
+					}
+				} else {
+					st.prevMode = st.mode
+					st.morphStart = now
+				}
 			} else {
+				st.prevMode = mode
 				st.morphStart = time.Time{}
 			}
-			if mode != prevMode && mode != orbIdle {
-				if prevMode == orbWaiting || prevMode == orbIdle {
-					// Initial turn launch (Dispatching/Waiting -> Thinking/Working): show the Brand Logo
-					// clearly first, then bloom smoothly into the active 3D state!
-					st.simTime = 0.0
-				} else if st.simTime < markDwell*0.85 {
-					// Still inside the initial Brand Logo reveal (e.g. Running -> Reasoning within <1s):
-					// preserve the uninterrupted Brand Logo hold rather than cutting straight to a sphere.
-				} else {
-					// Genuine mid-turn phase switch (e.g. Thinking -> Searching -> Solving -> Generating):
-					// glide straight into the new 3D state animation, then cycle back to the Brand Logo.
-					st.simTime = markDwell + morph
-				}
-			}
 			st.mode = mode
-			st.brand = spec.Brand
-			st.count = actualN
 		}
 
 		morphActive := false
-		crossU := float32(1.0)
-		if !reduceMotion && !st.morphStart.IsZero() {
+		rawMorphU := float32(1.0)
+		if !reduceMotion && !st.morphStart.IsZero() && st.prevMode != st.mode {
 			elapsed := now.Sub(st.morphStart)
-			if elapsed < logoCrossMorphDur {
-				raw := clampF32(float32(elapsed)/float32(logoCrossMorphDur), 0, 1)
-				crossU = raw * raw * (3.0 - 2.0*raw)
+			if elapsed < modeFadeDur {
+				rawMorphU = clamp01(float32(elapsed) / float32(modeFadeDur))
 				morphActive = true
 			} else {
+				st.prevMode = st.mode
 				st.morphStart = time.Time{}
 			}
 		}
 
-		// Advance simulation clock continuously with C¹ rate integration (zero time jumps!)
-		if !reduceMotion {
+		isLive := animate && mode != orbIdle && !reduceMotion
+		if isLive || morphActive {
 			if !st.lastTick.IsZero() {
 				dt := now.Sub(st.lastTick).Seconds()
-				if dt > 0 && dt < 0.25 {
-					if animate {
-						st.simTime += dt * speed
-					} else if over {
-						st.simTime += dt * 0.75
-					}
+				if dt > 0 && dt < 0.25 && isLive {
+					st.simTime += dt * speed
 				}
 			}
-			if animate || over || morphActive {
-				st.lastTick = now
-				fps := float32(36)
-				if size <= 22 && !over && !morphActive {
-					fps = 28
-				} else if over || gs > 0.04 || morphActive {
-					fps = 60
-				}
-				pt.AnimationFrameRate(fps)
-			} else {
-				st.lastTick = time.Time{}
-			}
-		}
-
-		// Subtle 3D parallax tilt from cursor gravity
-		hoverYaw := float64(gx) * 0.42 * float64(gs)
-		hoverTilt := -float64(gy) * 0.34 * float64(gs)
-		if mode == orbIdle && over && !reduceMotion {
-			// Gentle living float while hovering the idle Hero Brand Logo
-			hoverYaw += math.Sin(st.simTime*1.4) * 0.16 * float64(gs)
-			hoverTilt += math.Cos(st.simTime*1.1) * 0.10 * float64(gs)
-		}
-
-		evalT := st.simTime
-		if reduceMotion && mode != orbIdle {
-			evalT = 0.0 // clean static 3D Brand Logo in reduced-motion mode
-		}
-
-		var targetDots [maxLogoDots]logoDotFrame
-		n := evalThinkingLogoFrame(&targetDots, binding, mode, evalT, markDwell, stateDwell, morph, size, hoverYaw, hoverTilt)
-
-		// Cross-state morph blend + gentle swirl
-		var order [maxLogoDots]int
-		swirl := float32(0)
-		if morphActive {
-			swirl = float32(math.Sin(float64(crossU)*math.Pi) * 0.22)
-		}
-		cosSw := float32(math.Cos(float64(swirl)))
-		sinSw := float32(math.Sin(float64(swirl)))
-
-		for i := 0; i < n; i++ {
-			order[i] = i
-			d := targetDots[i]
+			st.lastTick = now
+			fps := float32(48)
 			if morphActive {
-				a := st.fromDots[i]
-				nx := a.nx + (d.nx-a.nx)*crossU
-				ny := a.ny + (d.ny-a.ny)*crossU
-				nz := a.z + (d.z-a.z)*crossU
-				// Subtle Y-axis swirl during cross-state transition
-				rx := nx*cosSw + nz*sinSw
-				rz := -nx*sinSw + nz*cosSw
-				d = logoDotFrame{
-					nx:    rx,
-					ny:    ny,
-					z:     rz,
-					r:     a.r + (d.r-a.r)*crossU,
-					white: a.white + (d.white-a.white)*crossU,
-					alpha: a.alpha + (d.alpha-a.alpha)*crossU,
-					k:     a.k + (d.k-a.k)*crossU,
-				}
+				fps = 60
+			} else if size <= 20 {
+				fps = 36
 			}
-			st.curDots[i] = d
+			pt.AnimationFrameRate(fps)
+		} else {
+			st.lastTick = time.Time{}
 		}
 
-		// Insertion sort back-to-front by camera depth z (fast O(n) for nearly-sorted frame coherence)
-		for i := 1; i < n; i++ {
-			idx := order[i]
-			zv := st.curDots[idx].z
-			j := i - 1
-			for j >= 0 && st.curDots[order[j]].z > zv {
-				order[j+1] = order[j]
-				j--
+		cols := resolveKubaiThemeColors(spec.Theme, spec.Dark, orbPhaseForOrbMode(mode))
+		if spec.Monochrome && fallbackColor.A > 0 {
+			cols = kubaiMotionColors{
+				Primary:   fallbackColor,
+				Secondary: fallbackColor.Alpha(0.75),
+				Tint:      fallbackColor.Alpha(0.10),
 			}
-			order[j+1] = idx
 		}
 
-		gravFocusX := clampF32(gx, -1.25, 1.25)
-		gravFocusY := clampF32(gy, -1.25, 1.25)
+		cx, cy := r.X+r.W*0.5, r.Y+r.H*0.5
+		side := min(r.W, r.H)
+		hoverScale := 1.0 + 0.05*gs
+		hoverRot := gx * 6.0 * gs
+		hoverDY := gy * 1.2 * gs
 
-		for k := 0; k < n; k++ {
-			d := st.curDots[order[k]]
-			if d.alpha < 0.02 {
-				continue
+		drawKindStyled := func(m orbMode, alpha, scaleMul, dyPx, rotDeg float32) {
+			if alpha <= 0.01 {
+				return
 			}
-			nx, ny := d.nx, d.ny
-			rDot := d.r
-			white := d.white
-			alpha := d.alpha
+			sc := hoverScale * scaleMul
+			pt.Transform(ui.Translation(0, hoverDY+dyPx).Then(ui.Rotation(hoverRot+rotDeg)).Then(ui.Scaling(sc, sc)), cx, cy, func() {
+				paintKubaiMotionIcon(pt, kubaiKindForOrbMode(m), r, st.simTime, cols, alpha, isLive)
+			})
+		}
 
-			// Magnetic Cursor Gravity Plume: particles near the pointer stretch fluidly toward cursor
-			if gs > 0.004 {
-				dx := gravFocusX - nx
-				dy := gravFocusY - ny
-				distSq := dx*dx + dy*dy
-				pull := gs * 0.32 / (0.36 + distSq*1.25)
-				nx += dx * pull
-				ny += dy * pull
-				boost := clampF32(pull*0.95, 0, 0.45)
-				rDot *= 1.0 + 0.16*boost
-				white -= 0.18 * boost
+		if morphActive {
+			outOp, outSc, outDY, outRot, inOp, inSc, inDY, inRot, pulse := kubaiMorphStageCurves(rawMorphU)
+			if pulse > 0.02 {
+				var halo ui.Path
+				pt.FillPath(halo.Circle(cx, cy, side*(0.42+0.12*pulse)), cols.Primary.Alpha(0.11*pulse))
 			}
-
-			col := shadeThinkingDot(tint, white, d.k, spec.Dark)
-			if alpha < 0.995 {
-				col = col.Alpha(clampF32(alpha, 0, 1))
-			}
-			var dot ui.Path
-			pt.FillPath(dot.Circle(cx+nx*scale, cy+ny*scale, rDot), col)
+			drawKindStyled(st.prevMode, outOp, outSc, outDY*side, outRot)
+			drawKindStyled(st.mode, inOp, inSc, inDY*side, inRot)
+		} else {
+			drawKindStyled(st.mode, 1, 1, 0, 0)
 		}
 	})
 
@@ -1233,44 +1114,52 @@ func thinkingOrb(
 	}, dotColor, host, orbCenterXInHost, orbCenterYInHost)
 }
 
-// heroOrbSquircle renders Vortex's Pure-White (Light) or Obsidian (Dark) architectural
-// squircle hosting the active agent/model's 3D Brand Logo point cloud (strictly 0 FPS at
-// rest, awakening with magnetic cursor gravity & gentle 3D parallax on hover).
+// heroOrbSquircle renders Vortex's theme-harmonious architectural squircle hosting the
+// crisp vector brand mark (or Vortex v6 mark when brand is empty) with subtle theme tint
+// and smooth hover micro-lift (zero particles, strictly 0 FPS at rest).
 func heroOrbSquircle(c *ui.Context, p palette, key string, boxSize float32, brand string) ui.Element {
 	bg := p.SurfaceRaised
 	border := p.Border
 	if p.Dark {
-		bg = ui.Hex("#15151B")
-		border = ui.Hex("#282832")
+		bg = p.PanelOpaque
+		border = p.BorderStrong.Alpha(0.70)
 	}
-	monochrome := false
-	resolvedBrand := brand
-	if resolvedBrand == "" {
-		resolvedBrand = "antigravity"
-		monochrome = true
-	}
-	rad := boxSize * 0.25
+	cols := resolveKubaiThemeColors(p, p.Dark, phaseIdle)
+	rad := boxSize * 0.27
 	box := ui.Box(c.Key(key)).Size(boxSize, boxSize).Radius(rad).Center().Shrink(0).
-		Background(bg).Border(1, border).Cursor(ui.CursorPointer)
-	if box.Hovered() {
-		box.BorderColor(p.BorderStrong)
+		Background(bg).Border(1, border).Cursor(ui.CursorPointer).Transition(p.Transition)
+	hov := box.Hovered()
+	if hov {
+		box.BorderColor(cols.Primary.Alpha(0.55)).Shadow(0, 8, 22, 0, cols.Primary.Alpha(0.16))
+	} else {
+		box.Shadow(0, 4, 14, 0, p.Shadow.Alpha(0.55))
 	}
-	orbSz := boxSize * 0.78
+	box.Draw(func(pt *ui.Painter, r ui.Rect) {
+		pt.FillGradient(r, ui.LinearGradient{
+			Angle: 135,
+			Stops: []ui.GradientStop{
+				{Color: cols.Primary.Alpha(0.10), At: 0},
+				{Color: cols.Secondary.Alpha(0.06), At: 1},
+			},
+		}, rad)
+	})
+	markSz := boxSize * 0.50
 	box.Children(func() {
-		switch strings.ToLower(strings.TrimSpace(brand)) {
-		case "codex", "openai", "claude", "anthropic", "agy", "antigravity", "opencode":
-			agentOrb(c, key+"/orb", brand, phaseIdle, orbSz, false, agentOrbOpts{
-				Dark:         p.Dark,
-				ReduceMotion: c.Preferences().ReduceMotion,
-				DisableAura:  true,
-			}, box, boxSize*0.5, boxSize*0.5)
-		default:
-			thinkingLogoOrb(c, key+"/orb", orbIdle, orbSz, false, thinkingLogoSpec{
-				Brand:      resolvedBrand,
-				Dark:       p.Dark,
-				Monochrome: monochrome,
-			}, p.Text, box, boxSize*0.5, boxSize*0.5)
+		wrap := ui.Box(c).Center().Transition(p.Transition)
+		if hov && !c.Preferences().ReduceMotion {
+			wrap.Scale(1.06, 1.06)
 		}
+		wrap.Children(func() {
+			if strings.TrimSpace(brand) == "" {
+				vortexBrandMark(c, p, markSz*0.86)
+				return
+			}
+			if hasBrandLogo(brand) {
+				runtimeLogoTinted(c, brand, markSz, cols.Primary)
+				return
+			}
+			ui.Icon(c, kubai.Sparkles()).Size(markSz, markSz).FontSize(markSz).TextColor(cols.Primary)
+		})
 	})
 	return box
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -949,39 +949,39 @@ func (s *desktop) formatChildStepLabel(step subagentChildStep) (string, *ui.SVG)
 			name = truncateInline(target, 36)
 		}
 		if zh {
-			return strings.TrimSpace("读取 " + name), lucide.FileText()
+			return strings.TrimSpace("读取 " + name), kubai.FileText()
 		}
-		return strings.TrimSpace("Read " + name), lucide.FileText()
+		return strings.TrimSpace("Read " + name), kubai.FileText()
 	case "edit", "write", "multiedit", "edit_file", "write_file":
 		name := shortBasePath(target)
 		if name == "" {
 			name = truncateInline(target, 36)
 		}
 		if zh {
-			return strings.TrimSpace("编辑 " + name), lucide.Pencil()
+			return strings.TrimSpace("编辑 " + name), kubai.Pencil()
 		}
-		return strings.TrimSpace("Edit " + name), lucide.Pencil()
+		return strings.TrimSpace("Edit " + name), kubai.Pencil()
 	case "grep", "grep_search", "glob", "find_by_name":
 		if zh {
-			return strings.TrimSpace("搜索 " + truncateInline(target, 36)), lucide.Search()
+			return strings.TrimSpace("搜索 " + truncateInline(target, 36)), kubai.Search()
 		}
-		return strings.TrimSpace("Search " + truncateInline(target, 36)), lucide.Search()
+		return strings.TrimSpace("Search " + truncateInline(target, 36)), kubai.Search()
 	case "bash", "run_command", "shell":
 		if zh {
-			return strings.TrimSpace("运行 " + truncateInline(target, 40)), lucide.Terminal()
+			return strings.TrimSpace("运行 " + truncateInline(target, 40)), kubai.Terminal()
 		}
-		return strings.TrimSpace("Run " + truncateInline(target, 40)), lucide.Terminal()
+		return strings.TrimSpace("Run " + truncateInline(target, 40)), kubai.Terminal()
 	case "websearch", "webfetch", "web_fetch", "search_web":
 		if zh {
-			return strings.TrimSpace("检索 " + truncateInline(target, 38)), lucide.Globe()
+			return strings.TrimSpace("检索 " + truncateInline(target, 38)), kubai.Globe()
 		}
-		return strings.TrimSpace("Web " + truncateInline(target, 38)), lucide.Globe()
+		return strings.TrimSpace("Web " + truncateInline(target, 38)), kubai.Globe()
 	default:
 		lbl := strings.TrimSpace(step.Tool)
 		if target != "" {
 			lbl += " · " + truncateInline(target, 34)
 		}
-		return lbl, lucide.Wrench()
+		return lbl, kubai.Wrench()
 	}
 }
 
@@ -1077,7 +1077,7 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 			} else if errCount > 0 {
 				icCol = p.FailAccent
 			}
-			ui.Icon(c, lucide.Bot()).Size(12.5, 12.5).FontSize(12.5).TextColor(icCol).Shrink(0)
+			ui.Icon(c, kubai.Bot()).Size(12.5, 12.5).FontSize(12.5).TextColor(icCol).Shrink(0)
 			hdrTitle := fmt.Sprintf("%d %s", len(items), s.tr("subagents"))
 			if zh {
 				hdrTitle = fmt.Sprintf("%d 个子智能体", len(items))
@@ -1113,7 +1113,7 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 					btnFg = subagentPanelAccent(p)
 				}
 				ui.Text(c, panelLbl).FontSize(11).FontWeight(540).TextColor(btnFg).SingleLine()
-				ui.Icon(c, lucide.PanelRightOpen()).Size(11, 11).FontSize(11).TextColor(btnFg).Shrink(0)
+				ui.Icon(c, kubai.PanelRightOpen()).Size(11, 11).FontSize(11).TextColor(btnFg).Shrink(0)
 			}).OnClick(func() {
 				if s.subagentPanelOpen {
 					s.subagentPanelOpen = false
@@ -1151,7 +1151,7 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 				moreBtn.Background(p.SurfaceHover)
 			}
 			moreBtn.Children(func() {
-				ui.Icon(c, lucide.ChevronDown()).Size(12, 12).FontSize(12).TextColor(p.TextMuted).Shrink(0).Rotate(180 * overProg)
+				ui.Icon(c, kubai.ChevronDown()).Size(12, 12).FontSize(12).TextColor(p.TextMuted).Shrink(0).Rotate(180 * overProg)
 				ui.Text(c, toggleLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 			}).OnClick(func() {
 				v.toggleTimelineDetails(moreKey)
@@ -1307,7 +1307,7 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 					ui.Text(c, viewingLbl).FontSize(10.5).FontWeight(580).TextColor(panelAcc).SingleLine()
 				})
 			} else {
-				ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 			}
 		})
 	}).OnClick(func() {
@@ -1419,7 +1419,7 @@ func (s *desktop) taskTimelineCard(c *ui.Context, p palette, t domain.Thread, e 
 	ui.Column(c.Key("task-card-"+e.ID)).FillWidth().MaxWidth(760).Margin(2, 0, 4, 4).Padding(3, 0, 3, 12).Gap(5).
 		BorderWidth(0, 0, 0, 1.5).BorderColor(railCol).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Icon(c, lucide.GitPullRequest()).Size(13.5, 13.5).FontSize(13.5).TextColor(tileFg).Shrink(0)
+			ui.Icon(c, kubai.GitPullRequest()).Size(13.5, 13.5).FontSize(13.5).TextColor(tileFg).Shrink(0)
 			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(6).Children(func() {
 				ui.Text(c, e.Title).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 				if hasWorker && workerThread.Runtime != "" {
@@ -1441,7 +1441,7 @@ func (s *desktop) taskTimelineCard(c *ui.Context, p palette, t domain.Thread, e 
 				}
 				openBtn.Children(func() {
 					ui.Text(c, s.tr("Open worker")).FontSize(11).FontWeight(520).TextColor(p.TextMuted).SingleLine()
-					ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 				}).OnClick(func() { s.selectThread(workerThread) })
 			}
 		})
@@ -1833,7 +1833,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 				} else if errSubs > 0 {
 					icCol = p.FailAccent
 				}
-				ui.Icon(c, lucide.Bot()).Size(14, 14).FontSize(14).TextColor(icCol).Shrink(0)
+				ui.Icon(c, kubai.Bot()).Size(14, 14).FontSize(14).TextColor(icCol).Shrink(0)
 				ui.Text(c, s.tr("Subagents")).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine()
 
 				if len(items) > 0 {
@@ -1880,13 +1880,13 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							prevTip = "Previous (⌘[)"
 							nextTip = "Next (⌘])"
 						}
-						iconBtn("sub-panel-prev", prevTip, prevTip, lucide.ChevronLeft(), func() {
+						iconBtn("sub-panel-prev", prevTip, prevTip, kubai.ChevronLeft(), func() {
 							s.cycleSubagentPanelTab(t, -1)
 						})
 						ui.Text(c, fmt.Sprintf("%d/%d", activeIdx+1, len(filtered))).
 							Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
 							Padding(0, 2).SingleLine()
-						iconBtn("sub-panel-next", nextTip, nextTip, lucide.ChevronRight(), func() {
+						iconBtn("sub-panel-next", nextTip, nextTip, kubai.ChevronRight(), func() {
 							s.cycleSubagentPanelTab(t, 1)
 						})
 					})
@@ -1898,20 +1898,20 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 						locLbl = "在主会话中定位"
 					}
 					activeID := filtered[activeIdx].Entry.ID
-					iconBtn("sub-panel-locate", locLbl, locLbl, lucide.LocateFixed(), func() {
+					iconBtn("sub-panel-locate", locLbl, locLbl, kubai.LocateFixed(), func() {
 						s.locateSubagentInTimeline(t, v, activeID)
 					})
 				}
 
 				closeTip := s.tr("Close") + " (Esc)"
-				iconBtn("close-subagent-panel", s.tr("Close"), closeTip, lucide.X(), func() {
+				iconBtn("close-subagent-panel", s.tr("Close"), closeTip, kubai.X(), func() {
 					s.subagentPanelOpen = false
 				})
 			})
 
 			if len(items) == 0 {
 				ui.Column(c).Grow(1).FillWidth().Center().Padding(24).Gap(8).Children(func() {
-					ui.Icon(c, lucide.Bot()).Size(22, 22).FontSize(22).TextColor(p.TextSubtle)
+					ui.Icon(c, kubai.Bot()).Size(22, 22).FontSize(22).TextColor(p.TextSubtle)
 					ui.Text(c, s.tr("No active subagents")).FontSize(13).TextColor(p.TextMuted)
 				})
 				return
@@ -2120,7 +2120,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							ui.Column(c.Key("sp-err-"+item.Entry.ID)).FillWidth().Padding(10, 12).Radius(10).Gap(6).
 								Background(p.FailAccent.Alpha(0.08)).Border(1, p.FailAccent.Alpha(0.28)).Children(func() {
 								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-									ui.Icon(c, lucide.TriangleAlert()).Size(13, 13).FontSize(13).TextColor(p.FailAccent).Shrink(0)
+									ui.Icon(c, kubai.TriangleAlert()).Size(13, 13).FontSize(13).TextColor(p.FailAccent).Shrink(0)
 									ui.Text(c, s.tr("Error details")).FontSize(11.5).FontWeight(600).TextColor(p.FailAccent).SingleLine()
 								})
 								s.chatMarkdown(c, t, "md-panel-out-"+item.Entry.ID, info.Output, lmarkdown.MarkdownProps{
@@ -2187,7 +2187,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							}
 							prog := toggleBtn.Animate("fold", boolToF32(stepsOpen), 150*time.Millisecond)
 							toggleBtn.Children(func() {
-								ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+								ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 								ui.Text(c, stepsHdr).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 								ui.Box(c).Grow(1).Height(1).Margin(0, 2, 0, 4).Background(p.BorderSubtle.Alpha(0.7))
 							}).OnClick(func() {
@@ -2245,7 +2245,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							}
 							prog := pBtn.Animate("fold", boolToF32(promptOpen), 150*time.Millisecond)
 							pBtn.Children(func() {
-								ui.Icon(c, lucide.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+								ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 								ui.Text(c, taskHdr).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 								ui.Box(c).Grow(1).Height(1).Margin(0, 2, 0, 4).Background(p.BorderSubtle.Alpha(0.7))
 							}).OnClick(func() {

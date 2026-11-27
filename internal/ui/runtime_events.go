@@ -10,7 +10,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -227,7 +227,7 @@ func (s *desktop) planCard(c *ui.Context, p palette, t domain.Thread, v *session
 		tr.Children(func() {
 			ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).
 				Background(tileBg).Border(1, tileBorder).Children(func() {
-				ui.Icon(c, lucide.ListChecks()).FontSize(12.5).TextColor(tileCol)
+				ui.Icon(c, kubai.ListChecks()).FontSize(12.5).TextColor(tileCol)
 			})
 			ui.Text(c, title).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Shrink(0)
 
@@ -386,7 +386,7 @@ func (s *desktop) expandableCenteredEventDivider(
 				ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
 				dividerDot(c, p)
 				ui.Text(c, preview).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-				ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				ui.Icon(c, kubai.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 			})
 			ui.Box(c).Grow(1).MinWidth(16).Height(1).Background(p.BorderSubtle)
 		})
@@ -436,7 +436,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 		var text string
 		switch titleKey {
 		case "compact":
-			ic = lucide.Minimize2()
+			ic = kubai.Minimize2()
 			trigger := jsonStringField(obj, "trigger")
 			preTok := jsonInt64Field(obj, "preTokens", "pre_tokens")
 			postTok := jsonInt64Field(obj, "postTokens", "post_tokens")
@@ -451,13 +451,13 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 				text += fmt.Sprintf(" · %s tok", formatTokenCount(preTok))
 			}
 		case "checkpoint":
-			ic = lucide.Sparkles()
+			ic = kubai.Sparkles()
 			text = s.tr("Checkpoint saved")
 			if msgText != "" && msgText != "auto" {
 				text += " · " + truncateInline(msgText, 48)
 			}
 		case "review_mode":
-			ic = lucide.Eye()
+			ic = kubai.Eye()
 			mode := strings.ToLower(jsonStringField(obj, "mode"))
 			if mode == "exited" {
 				text = s.tr("Exited review mode")
@@ -468,7 +468,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 				text += " · " + truncateInline(rev, 42)
 			}
 		case "mode":
-			ic = lucide.SlidersHorizontal()
+			ic = kubai.SlidersHorizontal()
 			mode := strings.TrimSpace(jsonStringField(obj, "mode"))
 			text = s.tr("Mode switched")
 			if mode != "" {
@@ -494,7 +494,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 				}
 				ui.Text(c, shortModelDisplay(fromM)).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
 				if toM != "" {
-					ui.Icon(c, lucide.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 				}
 			}
 			if toM != "" {
@@ -506,7 +506,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			if fromM != "" || toM != "" {
 				dividerDot(c, p)
 			} else {
-				ui.Icon(c, lucide.Shuffle()).FontSize(12).TextColor(p.Info).Shrink(0)
+				ui.Icon(c, kubai.Shuffle()).FontSize(12).TextColor(p.Info).Shrink(0)
 			}
 			ui.Text(c, s.tr("Model rerouted")).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
 			if reason != "" {
@@ -532,7 +532,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			label = s.tr("Rate limit reached")
 		}
 		s.centeredEventDivider(c, p, "ev-rl-"+e.ID, func() {
-			ui.Icon(c, lucide.Gauge()).FontSize(12).TextColor(toneCol).Shrink(0)
+			ui.Icon(c, kubai.Gauge()).FontSize(12).TextColor(toneCol).Shrink(0)
 			ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
 			if limitName != "" {
 				dividerDot(c, p)
@@ -586,13 +586,13 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			}
 			if !strings.Contains(detail, "\n") && resultDisplayWidth(detail) <= 72 {
 				s.centeredEventDivider(c, p, "ev-hook-err-"+e.ID, func() {
-					ui.Icon(c, lucide.Zap()).FontSize(12).TextColor(p.Danger).Shrink(0)
+					ui.Icon(c, kubai.Zap()).FontSize(12).TextColor(p.Danger).Shrink(0)
 					ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(p.Danger).SingleLine().Shrink(0)
 					dividerDot(c, p)
 					ui.Text(c, detail).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 				})
 			} else {
-				s.expandableCenteredEventDivider(c, p, v, "ev-hook-err:"+e.ID, lucide.Zap(), p.Danger, false, label, p.Danger, detail)
+				s.expandableCenteredEventDivider(c, p, v, "ev-hook-err:"+e.ID, kubai.Zap(), p.Danger, false, label, p.Danger, detail)
 			}
 			return
 		}
@@ -602,7 +602,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 	case "guardian":
 		running := isRunActive && (strings.EqualFold(e.Status, "inProgress") || strings.EqualFold(e.Status, "running"))
 		failed := strings.EqualFold(e.Status, "failed")
-		ic := lucide.ShieldCheck()
+		ic := kubai.ShieldCheck()
 		icCol := p.Success
 		risk := jsonStringField(obj, "riskLevel")
 		label := s.tr("Auto safety review")
@@ -610,7 +610,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			label += " · " + s.tr("Reviewing…")
 			icCol = p.Accent
 		} else if failed {
-			ic = lucide.ShieldAlert()
+			ic = kubai.ShieldAlert()
 			icCol = p.Danger
 			label += " · " + s.tr("Blocked")
 		} else {
@@ -634,12 +634,12 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 		}
 		s.centeredEventDivider(c, p, "ev-st-"+e.ID, func() {
 			if running {
-				sp := ui.Icon(c, lucide.LoaderCircle()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+				sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
 				sp.Rotate(sp.Loop("st-spin", 1100*time.Millisecond, ui.Linear) * 360)
 				liveText(c, "ev-st-lbl-"+e.ID, label, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
 					FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 			} else {
-				ui.Icon(c, lucide.Sparkles()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+				ui.Icon(c, kubai.Sparkles()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 				ui.Text(c, label).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 			}
 		})
@@ -647,24 +647,24 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 	}
 
 	// Diagnostics: retry, warning, auth, error, interrupt — centered backdrop pill matching handoff dividers
-	ic := lucide.TriangleAlert()
+	ic := kubai.TriangleAlert()
 	toneCol := p.Warning
 	label := s.tr("Warning")
 	spinIcon := false
 	isErrTone := false
 	switch titleKey {
 	case "retry":
-		ic = lucide.RefreshCw()
+		ic = kubai.RefreshCw()
 		label = s.tr("Retrying request")
 		spinIcon = isRunActive
 	case "auth":
-		ic = lucide.KeyRound()
+		ic = kubai.KeyRound()
 		label = s.tr("Authentication")
 		if strings.EqualFold(e.Status, "failed") {
 			isErrTone = true
 		}
 	case "error", "interrupt":
-		ic = lucide.CircleAlert()
+		ic = kubai.CircleAlert()
 		isErrTone = true
 		if titleKey == "interrupt" {
 			label = s.tr("Interrupt")
@@ -676,7 +676,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			label = s.tr(e.Title)
 		}
 		if strings.EqualFold(e.Status, "failed") {
-			ic = lucide.CircleAlert()
+			ic = kubai.CircleAlert()
 			isErrTone = true
 		}
 	}
@@ -725,7 +725,7 @@ func (s *desktop) expandableQuietEventRow(c *ui.Context, p palette, v *sessionVi
 		}
 		tr.Children(func() {
 			if running {
-				sp := ui.Icon(c, lucide.LoaderCircle()).FontSize(12.5).TextColor(icCol).Shrink(0)
+				sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(12.5).TextColor(icCol).Shrink(0)
 				sp.Rotate(sp.Loop("qev-spin", 1100*time.Millisecond, ui.Linear) * 360)
 				liveText(c, key+"/live-lbl", label, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
 					FontSize(12).FontWeight(480).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
@@ -734,7 +734,7 @@ func (s *desktop) expandableQuietEventRow(c *ui.Context, p palette, v *sessionVi
 				ui.Text(c, label).FontSize(12).FontWeight(480).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 			}
 			if hasDetail {
-				ui.Icon(c, lucide.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				ui.Icon(c, kubai.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 			}
 		})
 		if hasDetail {
@@ -994,10 +994,10 @@ func (s *desktop) turnHooks(c *ui.Context, p palette, key string, entries []doma
 
 	btn.Children(func() {
 		if active && !reduceMotion {
-			sp := ui.Icon(c, lucide.LoaderCircle()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
+			sp := ui.Icon(c, kubai.LoaderCircle()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
 			sp.Rotate(sp.Loop("hk-spin", 1100*time.Millisecond, ui.Linear) * 360)
 		} else {
-			ui.Icon(c, lucide.Zap()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
+			ui.Icon(c, kubai.Zap()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
 		}
 		txt := fmt.Sprintf("%d", total)
 		if failed > 0 {
@@ -1073,9 +1073,9 @@ func (s *desktop) hookGroupDivider(c *ui.Context, p palette, row timelineRow) {
 			trigger.Background(p.SurfaceHover.Alpha(0.75))
 		}
 		trigger.Children(func() {
-			ui.Icon(c, lucide.Zap()).Size(11.5, 11.5).FontSize(11.5).TextColor(icCol).Shrink(0)
+			ui.Icon(c, kubai.Zap()).Size(11.5, 11.5).FontSize(11.5).TextColor(icCol).Shrink(0)
 			ui.Text(c, summary).FontSize(11.5).FontWeight(500).FontFeatures("tnum").TextColor(fg).SingleLine()
-			ui.Icon(c, lucide.ChevronDown()).Size(11, 11).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+			ui.Icon(c, kubai.ChevronDown()).Size(11, 11).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 		})
 		trigger.Expanded(state.open)
 		s.renderHookInspectorPopover(c, p, row.key+"/div-hooks-pop", trigger, &state.open, stages, total, failed, running, totalMs, row.isLive, zh)
@@ -1119,7 +1119,7 @@ func (s *desktop) renderHookInspectorPopover(
 				if failed > 0 {
 					headerIcCol = p.FailAccent
 				}
-				ui.Icon(c, lucide.Zap()).Size(13, 13).FontSize(13).TextColor(headerIcCol).Shrink(0)
+				ui.Icon(c, kubai.Zap()).Size(13, 13).FontSize(13).TextColor(headerIcCol).Shrink(0)
 				hdrTitle := "Hooks"
 				if zh {
 					hdrTitle = "钩子执行记录"
@@ -1354,7 +1354,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 
 	card.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, lucide.CircleHelp()).FontSize(16).TextColor(p.Accent).Shrink(0)
+			ui.Icon(c, kubai.CircleHelp()).FontSize(16).TextColor(p.Accent).Shrink(0)
 			ui.Text(c, s.tr("Input requested")).FontSize(13.5).FontWeight(640).TextColor(p.Text)
 			if isMultiQ {
 				display.Tag(c, fmt.Sprintf("%d / %d", draft.step+1, totalQ), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
@@ -1454,7 +1454,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 									if isSel {
 										ui.Box(c).Size(15, 15).Radius(4.5).Center().Shrink(0).
 											Background(p.Accent).Border(1.5, p.Accent).Children(func() {
-											ui.Icon(c, lucide.Check()).FontSize(10).TextColor(p.AccentFg)
+											ui.Icon(c, kubai.Check()).FontSize(10).TextColor(p.AccentFg)
 										})
 									} else {
 										ui.Box(c).Size(15, 15).Radius(4.5).Shrink(0).Border(1.5, p.BorderStrong)
@@ -1563,19 +1563,19 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 				if isMultiQ {
 					ui.Spacer(c)
 					if draft.step > 0 {
-						nebulaSecondaryButton(c, p, a.ID+"/prev", s.tr("Previous"), lucide.ChevronLeft(), 28, false, onPrev)
+						nebulaSecondaryButton(c, p, a.ID+"/prev", s.tr("Previous"), kubai.ChevronLeft(), 28, false, onPrev)
 					}
 				}
 				if !isLast {
-					nebulaGradientButton(c, p, a.ID+"/next", s.tr("Next"), lucide.ChevronRight(), 28, !canNext, onNext)
+					nebulaGradientButton(c, p, a.ID+"/next", s.tr("Next"), kubai.ChevronRight(), 28, !canNext, onNext)
 				} else {
-					nebulaGradientButton(c, p, a.ID+"/submit", s.tr("Submit answer"), lucide.SendHorizontal(), 28, !canSubmit, onSubmit)
+					nebulaGradientButton(c, p, a.ID+"/submit", s.tr("Submit answer"), kubai.SendHorizontal(), 28, !canSubmit, onSubmit)
 				}
 			} else {
 				lobeBtn(c, p, a.ID+"/decline", s.tr("Skip"), btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
-					Icon:    lucide.X(),
+					Icon:    kubai.X(),
 				}).OnClick(onDecline)
 				if isMultiQ {
 					ui.Spacer(c)
@@ -1583,7 +1583,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 						lobeBtn(c, p, a.ID+"/prev", s.tr("Previous"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
-							Icon:    lucide.ChevronLeft(),
+							Icon:    kubai.ChevronLeft(),
 						}).OnClick(onPrev)
 					}
 				}
@@ -1591,14 +1591,14 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 					lobeBtn(c, p, a.ID+"/next", s.tr("Next"), btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Small,
-						Icon:     lucide.ChevronRight(),
+						Icon:     kubai.ChevronRight(),
 						Disabled: !canNext,
 					}).OnClick(onNext)
 				} else {
 					lobeBtn(c, p, a.ID+"/submit", s.tr("Submit answer"), btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Small,
-						Icon:     lucide.Check(),
+						Icon:     kubai.Check(),
 						Disabled: !canSubmit,
 					}).OnClick(onSubmit)
 				}
@@ -1647,7 +1647,7 @@ func (s *desktop) permissionsApprovalCard(c *ui.Context, p palette, a domain.App
 	ui.Column(c.Key("perm-"+a.ID)).FillWidth().Padding(13, 15).Radius(permRad).Gap(10).
 		Background(permBg).Border(1, permBd).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, lucide.KeyRound()).FontSize(15).TextColor(p.Warning).Shrink(0)
+			ui.Icon(c, kubai.KeyRound()).FontSize(15).TextColor(p.Warning).Shrink(0)
 			ui.Text(c, s.tr("Permission requested")).FontSize(13).FontWeight(640).TextColor(p.Text)
 			ui.Spacer(c)
 			if p.Nebula {
@@ -1676,15 +1676,15 @@ func (s *desktop) permissionsApprovalCard(c *ui.Context, p palette, a domain.App
 				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "accept"}, nil, nil)
 			}
 			if p.Nebula {
-				nebulaSecondaryButton(c, p, a.ID+"/accept", s.tr("Allow for turn"), lucide.Check(), 28, false, onTurn)
-				nebulaSecondaryButton(c, p, a.ID+"/session", s.tr("Allow for session"), lucide.ShieldCheck(), 28, false, onSession)
+				nebulaSecondaryButton(c, p, a.ID+"/accept", s.tr("Allow for turn"), kubai.Check(), 28, false, onTurn)
+				nebulaSecondaryButton(c, p, a.ID+"/session", s.tr("Allow for session"), kubai.ShieldCheck(), 28, false, onSession)
 				ui.Spacer(c)
-				nebulaDangerButton(c, p, a.ID+"/decline", s.tr("Decline"), lucide.X(), 28, false, false, onDecline)
+				nebulaDangerButton(c, p, a.ID+"/decline", s.tr("Decline"), kubai.X(), 28, false, false, onDecline)
 			} else {
 				ui.Spacer(c)
-				lobeBtn(c, p, a.ID+"/decline", s.tr("Decline"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: lucide.X()}).OnClick(onDecline)
-				lobeBtn(c, p, a.ID+"/session", s.tr("Allow for session"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: lucide.ShieldCheck()}).OnClick(onSession)
-				lobeBtn(c, p, a.ID+"/accept", s.tr("Allow for turn"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: lucide.Check()}).OnClick(onTurn)
+				lobeBtn(c, p, a.ID+"/decline", s.tr("Decline"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: kubai.X()}).OnClick(onDecline)
+				lobeBtn(c, p, a.ID+"/session", s.tr("Allow for session"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: kubai.ShieldCheck()}).OnClick(onSession)
+				lobeBtn(c, p, a.ID+"/accept", s.tr("Allow for turn"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Check()}).OnClick(onTurn)
 			}
 		})
 	})
@@ -1719,7 +1719,7 @@ func (s *desktop) approvalCard(c *ui.Context, p palette, a domain.Approval) {
 	}
 	card.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, lucide.ShieldAlert()).FontSize(16).TextColor(p.Warning).Shrink(0)
+			ui.Icon(c, kubai.ShieldAlert()).FontSize(16).TextColor(p.Warning).Shrink(0)
 			ui.Text(c, s.tr("Approval required")+" · "+methodLabel).FontSize(13.5).FontWeight(640).TextColor(p.Text)
 			ui.Spacer(c)
 			if !a.ExpiresAt.IsZero() {
@@ -1761,15 +1761,15 @@ func (s *desktop) approvalCard(c *ui.Context, p palette, a domain.Approval) {
 				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "accept"}, nil, nil)
 			}
 			if p.Nebula {
-				nebulaGradientButton(c, p, a.ID+"/accept", s.tr("Allow once"), lucide.Check(), 30, false, onOnce)
-				nebulaSecondaryButton(c, p, a.ID+"/session", s.tr("Allow for session"), lucide.ShieldCheck(), 30, false, onSession)
+				nebulaGradientButton(c, p, a.ID+"/accept", s.tr("Allow once"), kubai.Check(), 30, false, onOnce)
+				nebulaSecondaryButton(c, p, a.ID+"/session", s.tr("Allow for session"), kubai.ShieldCheck(), 30, false, onSession)
 				ui.Spacer(c)
-				nebulaDangerButton(c, p, a.ID+"/decline", s.tr("Decline"), lucide.X(), 30, false, false, onDecline)
+				nebulaDangerButton(c, p, a.ID+"/decline", s.tr("Decline"), kubai.X(), 30, false, false, onDecline)
 			} else {
 				ui.Spacer(c)
-				lobeBtn(c, p, a.ID+"/decline", s.tr("Decline"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: lucide.X()}).OnClick(onDecline)
-				lobeBtn(c, p, a.ID+"/session", s.tr("Allow for session"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: lucide.ShieldCheck()}).OnClick(onSession)
-				lobeBtn(c, p, a.ID+"/accept", s.tr("Allow once"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: lucide.Check()}).OnClick(onOnce)
+				lobeBtn(c, p, a.ID+"/decline", s.tr("Decline"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: kubai.X()}).OnClick(onDecline)
+				lobeBtn(c, p, a.ID+"/session", s.tr("Allow for session"), btnOpts{Variant: action.Default, Size: ltheme.Small, Icon: kubai.ShieldCheck()}).OnClick(onSession)
+				lobeBtn(c, p, a.ID+"/accept", s.tr("Allow once"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Check()}).OnClick(onOnce)
 			}
 		})
 	})

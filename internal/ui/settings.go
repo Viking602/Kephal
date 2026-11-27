@@ -7,7 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -172,11 +172,7 @@ func settingsScrimTransition(p palette, reduceMotion bool) ui.ElementTransition 
 
 func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	s.ensureSettingsInit()
-	if s.notice != "" {
-		// Unify all Settings alerts into the top drop-down toast.
-		s.pushWarningToast(s.notice)
-		s.notice = ""
-	}
+	s.drainLegacyNotice()
 	bar := c.TitleBar()
 	winW, winH := c.Size()
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
@@ -243,7 +239,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 				Shadow(0, 28, 84, 0, liquidGlassShadow(p)).
 				Transition(settingsModalTransition(p, reduceMotion))
 			if !s.hasSettingsChildOverlay() && sheet.PressedOutside() {
-				if s.topToast.phase != topToastIdle || s.topToast.pendingPush {
+				if s.hasVisibleTopNotification() {
 					s.settingsOutsidePressed = true
 				} else {
 					s.settings = false
@@ -262,7 +258,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 								lobeBtn(c, p, "settings-probe-top", s.tr("Refresh status"), btnOpts{
 									Variant: action.Default,
 									Size:    ltheme.Small,
-									Icon:    lucide.RefreshCw(),
+									Icon:    kubai.RefreshCw(),
 									Loading: s.probing,
 								}).OnClick(func() {
 									s.refreshRuntimeStatusFromSettings(s.settingsRuntime)
@@ -270,7 +266,6 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 							}
 							s.settingsCloseButton(c, p)
 						})
-						s.connectionBanner(c, p)
 						narrowTabs := []struct {
 							idx   int
 							label string
@@ -341,14 +336,13 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 						ui.Row(c).Height(40).Padding(0, 12, 0, 26).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 								ui.Text(c, s.tr("Settings")).FontSize(12).FontWeight(520).TextColor(p.TextSubtle).SingleLine()
-								ui.Icon(c, lucide.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.7)).Shrink(0)
+								ui.Icon(c, kubai.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.7)).Shrink(0)
 								ui.Text(c, s.settingsTabTitle()).FontSize(12).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 							})
 							ui.Spacer(c)
 							s.settingsCloseButton(c, p)
 						})
 
-						s.connectionBanner(c, p)
 						s.settingsContent(c, p, false, modalW-navW)
 					})
 				})
@@ -369,7 +363,7 @@ func (s *desktop) settingsBackButton(c *ui.Context, p palette, withLabel bool) {
 		back.Background(p.SidebarRowHover)
 	}
 	back.Children(func() {
-		ui.Icon(c, lucide.ArrowLeft()).FontSize(15).TextColor(p.TextMuted).Shrink(0)
+		ui.Icon(c, kubai.ArrowLeft()).FontSize(15).TextColor(p.TextMuted).Shrink(0)
 		if withLabel {
 			ui.Text(c, s.tr("Back")).FontSize(13).FontWeight(550).TextColor(p.TextMuted).SingleLine()
 		}
@@ -385,7 +379,7 @@ func (s *desktop) settingsCloseButton(c *ui.Context, p palette) {
 	}
 	closeBtn.Children(func() {
 		display.Hotkey(c, "esc", display.HotkeyProps{Compact: true, Size: ltheme.Small, Variant: display.HotkeyBorderless})
-		ui.Icon(c, lucide.X()).FontSize(14).TextColor(p.TextMuted).Shrink(0)
+		ui.Icon(c, kubai.X()).FontSize(14).TextColor(p.TextMuted).Shrink(0)
 	}).OnClick(func() { s.settings = false })
 }
 
@@ -523,7 +517,7 @@ func settingsGlassButton(
 	}
 	btn.Children(func() {
 		if loading {
-			sp := ui.Icon(c, lucide.LoaderCircle()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
+			sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
 			if !reduceMotion {
 				sp.Rotate(sp.Loop(key+"-spin", 850*time.Millisecond, ui.Linear) * 360)
 			}
@@ -599,26 +593,26 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 		{
 			title: s.tr("App"),
 			items: []navEntry{
-				{idx: 0, label: s.tr("General & Appearance"), icon: lucide.Palette()},
-				{idx: 5, label: s.tr("Projects"), icon: lucide.PanelsTopLeft()},
-				{idx: 2, label: s.tr("Shortcuts"), icon: lucide.Keyboard()},
+				{idx: 0, label: s.tr("General & Appearance"), icon: kubai.Palette()},
+				{idx: 5, label: s.tr("Projects"), icon: kubai.PanelsTopLeft()},
+				{idx: 2, label: s.tr("Shortcuts"), icon: kubai.Keyboard()},
 			},
 		},
 		{
 			title: s.tr("Agents"),
 			items: []navEntry{
-				{idx: 1, label: s.tr("Agent providers"), icon: lucide.Bot()},
+				{idx: 1, label: s.tr("Agent providers"), icon: kubai.Bot()},
 				{idx: 9, label: func() string {
 					if s.isZH() {
 						return "CLI 终端"
 					}
 					return "CLI Terminal"
-				}(), icon: lucide.Terminal()},
-				{idx: 6, label: s.tr("Extensions"), icon: lucide.Blocks()},
-				{idx: 7, label: s.tr("Automation"), icon: lucide.Monitor(), meta: s.computerNavBadge()},
-				{idx: 8, label: s.tr("Remote Access"), icon: lucide.Wifi(), meta: s.relayNavBadge()},
-				{idx: 4, label: s.tr("Usage & stats"), icon: lucide.BarChart()},
-				{idx: 3, label: s.tr("Data & Storage"), icon: lucide.HardDrive()},
+				}(), icon: kubai.Terminal()},
+				{idx: 6, label: s.tr("Extensions"), icon: kubai.Blocks()},
+				{idx: 7, label: s.tr("Automation"), icon: kubai.Monitor(), meta: s.computerNavBadge()},
+				{idx: 8, label: s.tr("Remote Access"), icon: kubai.Wifi(), meta: s.relayNavBadge()},
+				{idx: 4, label: s.tr("Usage & stats"), icon: kubai.BarChart()},
+				{idx: 3, label: s.tr("Data & Storage"), icon: kubai.HardDrive()},
 			},
 		},
 	}
@@ -718,7 +712,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 			if p.Dark {
 				themeTip = s.tr("Switch to light mode")
 			}
-			sidebarIconBtn(c, p, "settings-toggle-appearance", themeTip, "", lucide.Contrast(), false, false).
+			sidebarIconBtn(c, p, "settings-toggle-appearance", themeTip, "", kubai.Contrast(), false, false).
 				OnClick(func() {
 					if p.Dark {
 						s.prefs.Appearance = "light"
@@ -884,7 +878,7 @@ func (s *desktop) settingsResetIconButton(c *ui.Context, p palette, key, label s
 		btn.Background(settingsGlassHoverBg(p))
 	}
 	btn.Children(func() {
-		ui.Icon(c, lucide.Undo2()).FontSize(13.5).TextColor(p.IconMuted)
+		ui.Icon(c, kubai.Undo2()).FontSize(13.5).TextColor(p.IconMuted)
 	}).OnClick(onClick)
 	overlay.Tooltip(c, btn, label, overlay.TooltipProps{})
 }

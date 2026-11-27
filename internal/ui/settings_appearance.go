@@ -8,7 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/domain"
@@ -160,7 +160,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 
 		s.settingsGlassTransparencyRow(c, p, narrow)
 
-		s.settingsFlatRow(c, p, s.tr("Reduce motion"), s.tr("Disable shimmer, particle orb, and spring animations (follows system Reduce Motion)."), false, func() {
+		s.settingsFlatRow(c, p, s.tr("Reduce motion"), s.tr("Disable shimmer, animated status icons, and spring animations (follows system Reduce Motion)."), false, func() {
 			nebulaToggleSwitch(c, p, "reduce-motion-switch", s.tr("Reduce motion"), s.prefs.ReduceMotion, false, func(next bool) {
 				s.prefs.ReduceMotion = next
 				stateLbl := s.tr("Off")
@@ -202,7 +202,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 							resetBtn.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
 						}
 						resetBtn.Children(func() {
-							ui.Icon(c, lucide.RotateCcw()).FontSize(11).TextColor(p.TextMuted).Shrink(0)
+							ui.Icon(c, kubai.RotateCcw()).FontSize(11).TextColor(p.TextMuted).Shrink(0)
 							ui.Text(c, s.tr("Reset to auto selection")).FontSize(11).FontWeight(520).TextColor(p.TextMuted).SingleLine()
 						}).OnClick(func() {
 							updated := tg
@@ -447,7 +447,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 				}
 			}
 			resetBtn.Children(func() {
-				ui.Icon(c, lucide.RotateCcw()).FontSize(12).TextColor(p.IconMuted)
+				ui.Icon(c, kubai.RotateCcw()).FontSize(12).TextColor(p.IconMuted)
 			}).OnClick(func() {
 				s.prefs.setGlassTransparency(defaultGlassTransparency)
 				s.glassSliderVal = float64(defaultGlassTransparency)
@@ -556,7 +556,7 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 						resetAll.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
 					}
 					resetAll.Children(func() {
-						ui.Icon(c, lucide.RotateCcw()).FontSize(11).TextColor(p.TextMuted).Shrink(0)
+						ui.Icon(c, kubai.RotateCcw()).FontSize(11).TextColor(p.TextMuted).Shrink(0)
 						ui.Text(c, s.tr("Reset to system defaults")).FontSize(11).FontWeight(520).TextColor(p.TextMuted).SingleLine()
 					}).OnClick(func() {
 						s.prefs.UIFont = ""
@@ -638,7 +638,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 				resetBtn.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
 			}
 			resetBtn.Children(func() {
-				ui.Icon(c, lucide.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted)
+				ui.Icon(c, kubai.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted)
 			}).OnClick(func() {
 				*pref = ""
 				*open = false
@@ -664,7 +664,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 		trigger.Children(func() {
 			ui.Text(c, triggerLabel).Font(triggerFont).FontSize(12.5).FontWeight(540).
 				TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(176)
-			ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+			ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 		})
 		if trigger.Clicked() {
 			next := !*open
@@ -686,7 +686,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 					// Search input bar
 					ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(7).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 						ui.TextInputBase(c.Key(keyPrefix+"-search"), query).
 							Placeholder(searchPh).PlaceholderColor(p.TextSubtle).
 							Label(searchPh).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
@@ -697,7 +697,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 								clr.Background(p.SurfaceHover)
 							}
 							clr.Children(func() {
-								ui.Icon(c, lucide.X()).FontSize(11).TextColor(p.TextSubtle)
+								ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextSubtle)
 							}).OnClick(func() { *query = "" })
 						}
 					})
@@ -774,7 +774,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 										ui.Text(c, sysSub).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 									})
 									if sel {
-										ui.Icon(c, lucide.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+										ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 									}
 								}).OnClick(func() {
 									*pref = ""
@@ -819,7 +819,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 									}
 									ui.Text(c, sample).Font(rowFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 									if sel {
-										ui.Icon(c, lucide.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+										ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 									}
 								}).OnClick(func() {
 									*pref = opt.Name

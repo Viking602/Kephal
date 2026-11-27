@@ -8,7 +8,7 @@ import (
 
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 )
 
 func TestV3ShellUnwrapAndToolClassification(t *testing.T) {
@@ -1607,18 +1607,51 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 		}
 	}
 
-	// 2b. Click nested Thinking block ("思考了 9 秒") to collapse & re-expand -> verify smooth
-	//     multi-frame height glide of sibling rows below it (never 0ms snap!) and 0 FPS rest.
+	// 2b. Inside expanded completed work, nested Thinking block ("思考了 9 秒") starts COLLAPSED
+	//     by default (showing headline preview while hiding body). Click to expand & re-collapse ->
+	//     verify smooth multi-frame height glide of sibling rows below it (never 0ms snap!) and 0 FPS rest.
 	const siblingAnchor = "git diff --stat internal/ui/chat.go"
-	exploreBeforeFold, okExpBefore := tt.Find(siblingAnchor)
-	if !okExpBefore {
-		t.Fatalf("missing sibling tool row %q before thinking collapse, texts=%v", siblingAnchor, tt.Texts())
+	if tt.HasText("timelineListRows") || !tt.HasText("先定位列表展开与折叠的渲染链路") {
+		t.Fatalf("expected completed work thinking block to start collapsed with headline preview, texts=%v", tt.Texts())
 	}
+	exploreFolded, okExpFolded := tt.Find(siblingAnchor)
+	if !okExpFolded {
+		t.Fatalf("missing sibling tool row %q before thinking expand, texts=%v", siblingAnchor, tt.Texts())
+	}
+	if err := tt.Click("思考了 9 秒"); err != nil {
+		t.Fatalf("click thinking block to expand: %v", err)
+	}
+	tt.Frame()
+	prevExpY := exploreFolded.Y
+	thinkExpandSteps := 0
+	thinkExpandSnap := false
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+		if r, ok := tt.Find(siblingAnchor); ok {
+			if r.Y > prevExpY+1 {
+				thinkExpandSteps++
+				if !thinkExpandSnap && thinkExpandSteps >= 3 {
+					thinkExpandSnap = true
+					if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
+						saveSnapshot(t, dir, "spring-thinking-expanding-light", tt)
+					}
+				}
+			}
+			prevExpY = r.Y
+		}
+	}
+	if thinkExpandSteps < 3 {
+		t.Fatalf("expected thinking block expand to smoothly glide sibling rows over multiple frames (steps=%d)", thinkExpandSteps)
+	}
+	if !tt.HasText("timelineListRows") || tt.FramePending() {
+		t.Fatalf("expanded thinking block must reveal body and rest at 0 FPS (pending=%v)", tt.FramePending())
+	}
+	exploreExpanded, _ := tt.Find(siblingAnchor)
 	if err := tt.Click("思考了 9 秒"); err != nil {
 		t.Fatalf("click thinking block to collapse: %v", err)
 	}
 	tt.Frame()
-	prevExpY := exploreBeforeFold.Y
+	prevExpY = exploreExpanded.Y
 	thinkCollapseSteps := 0
 	thinkCollapseSnap := false
 	for range 22 {
@@ -1641,35 +1674,6 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	}
 	if tt.HasText("timelineListRows") || !tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FramePending() {
 		t.Fatalf("collapsed thinking block must hide body, show headline preview, and rest at 0 FPS (pending=%v)", tt.FramePending())
-	}
-	exploreFolded, _ := tt.Find(siblingAnchor)
-	if err := tt.Click("思考了 9 秒"); err != nil {
-		t.Fatalf("click thinking block to re-expand: %v", err)
-	}
-	tt.Frame()
-	prevExpY = exploreFolded.Y
-	thinkExpandSteps := 0
-	thinkExpandSnap := false
-	for range 24 {
-		tt.Advance(16 * time.Millisecond)
-		if r, ok := tt.Find(siblingAnchor); ok {
-			if r.Y > prevExpY+1 {
-				thinkExpandSteps++
-				if !thinkExpandSnap && thinkExpandSteps >= 3 {
-					thinkExpandSnap = true
-					if dir := os.Getenv("AKIVLI_V3_SNAPSHOT_DIR"); dir != "" {
-						saveSnapshot(t, dir, "spring-thinking-expanding-light", tt)
-					}
-				}
-			}
-			prevExpY = r.Y
-		}
-	}
-	if thinkExpandSteps < 3 {
-		t.Fatalf("expected thinking block expand to smoothly glide sibling rows over multiple frames (steps=%d)", thinkExpandSteps)
-	}
-	if !tt.HasText("timelineListRows") || tt.FramePending() {
-		t.Fatalf("re-expanded thinking block must show body and settle to 0 FPS (pending=%v)", tt.FramePending())
 	}
 
 	// 3. Click "已工作 1 分 46 秒" again to collapse -> verify smooth multi-frame collapse & 0 FPS rest.
@@ -1919,17 +1923,17 @@ func TestAGYEditLineCountsMergedDiffAndThinking(t *testing.T) {
 	if !tt.HasText("检查侧边栏项目胶囊宽度与层级") {
 		t.Fatalf("expected AGY thinking headline visible, texts=%v", tt.Texts())
 	}
-	// 2. Flat tool listing (no ×2 merge): `agy/e1` stays collapsed as `已编辑 nebula_sidebar.go +3 -2`,
-	//    `agy/e2` is expanded showing Codex-style `已编辑的文件` header + rounded inline diff card,
-	//    `layout.go` shows +4 -2 (AGY summary fallback), and `pill_helper.go` shows +3.
-	if !tt.HasText("已编辑 nebula_sidebar.go") || !tt.HasText("已编辑的文件") || !tt.HasText("+3") || !tt.HasText("-2") {
-		t.Fatalf("expected flat AGY edit rows with Codex inline diff card header, texts=%v", tt.Texts())
+	// 2. Consecutive edits to `nebula_sidebar.go` (`agy/e1` + `agy/e2`) coalesce into ONE growing
+	//    edit row (`×2`, summed +6 -4) with unified Codex inline diff card showing BOTH hunks,
+	//    while `layout.go` shows +4 -2 and `pill_helper.go` shows +3.
+	if !tt.HasText("已编辑的文件") || !tt.HasText("×2") || !tt.HasText("+6") || !tt.HasText("-4") {
+		t.Fatalf("expected coalesced AGY edit row with Codex inline diff card header, texts=%v", tt.Texts())
 	}
 	if !tt.HasText("已编辑 layout.go") || !tt.HasText("+4") || !tt.HasText("已编辑 pill_helper.go") {
 		t.Fatalf("expected AGY edit/write line counts (+4/-2 and +3) rendered, texts=%v", tt.Texts())
 	}
-	// 3. Expanding `agy/e2` shows Codex line-numbered diff lines (`gap := 8`, `radius := 6`), NOT raw JSON keys.
-	if !tt.HasText("gap := 8") || !tt.HasText("radius := 6") {
+	// 3. Expanding coalesced `nebula_sidebar.go` shows BOTH hunks (`pill := projectPill()` and `gap := 8`, `radius := 6`), NOT raw JSON keys.
+	if !tt.HasText("pill := projectPill()") || !tt.HasText("gap := 8") || !tt.HasText("radius := 6") {
 		t.Fatalf("expected expanded AGY edit Codex diff card content rendered, texts=%v", tt.Texts())
 	}
 	if tt.HasText(`"Replacement"`) {
@@ -2291,14 +2295,14 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 	subRow := timelineRow{kind: timelineRowSubagentGroup, tools: []domain.Entry{
 		{ID: "sub1", Kind: "tool", Title: "invoke_subagent", Status: "completed", Text: `{"Role":"Audit"}`},
 	}}
-	if got := s.segmentLeadIcon([]timelineRow{readRow}); got != lucide.Wrench() {
-		t.Fatalf("single read_file collapsed tool bar must use lucide.Wrench(), got %v", got)
+	if got := s.segmentLeadIcon([]timelineRow{readRow}); got != kubai.Wrench() {
+		t.Fatalf("single read_file collapsed tool bar must use kubai.Wrench(), got %v", got)
 	}
-	if got := s.segmentLeadIcon([]timelineRow{gitRow}); got != lucide.Wrench() {
-		t.Fatalf("single git collapsed tool bar must use lucide.Wrench(), got %v", got)
+	if got := s.segmentLeadIcon([]timelineRow{gitRow}); got != kubai.Wrench() {
+		t.Fatalf("single git collapsed tool bar must use kubai.Wrench(), got %v", got)
 	}
-	if got := s.segmentLeadIcon([]timelineRow{subRow}); got != lucide.GitFork() {
-		t.Fatalf("pure subagent segment bar should use lucide.GitFork(), got %v", got)
+	if got := s.segmentLeadIcon([]timelineRow{subRow}); got != kubai.GitFork() {
+		t.Fatalf("pure subagent segment bar should use kubai.GitFork(), got %v", got)
 	}
 
 	// 2. Settled completed turn with interleaved tools & thinking must keep tool spans folded

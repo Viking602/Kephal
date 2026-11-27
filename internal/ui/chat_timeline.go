@@ -177,6 +177,47 @@ func coalesceAdjacentTimelineGroups(rows []timelineRow) []timelineRow {
 	return out
 }
 
+func singleEditRowFileKey(pt parsedTool) string {
+	if pt.Category != toolCatEdit || pt.IsRealError || len(pt.EditFiles) > 1 {
+		return ""
+	}
+	if len(pt.EditFiles) == 1 && strings.TrimSpace(pt.EditFiles[0].Path) != "" {
+		return strings.ToLower(normalizeEditFileKey(pt.EditFiles[0].Path))
+	}
+	if strings.TrimSpace(pt.FileKey) != "" {
+		return strings.ToLower(normalizeEditFileKey(pt.FileKey))
+	}
+	if strings.TrimSpace(pt.Object) != "" {
+		return strings.ToLower(normalizeEditFileKey(pt.Object))
+	}
+	return ""
+}
+
+// coalesceConsecutiveFileEdits merges adjacent single-file edit tool steps targeting the
+// same file within the same run into one growing edit record (preserving chronological
+// order across different files and keeping failed edits separate for visibility).
+func (s *desktop) coalesceConsecutiveFileEdits(rows []timelineRow) []timelineRow {
+	if len(rows) < 2 {
+		return rows
+	}
+	out := make([]timelineRow, 0, len(rows))
+	for _, r := range rows {
+		if len(out) > 0 && r.kind == timelineRowToolStep && len(r.tools) > 0 {
+			prev := &out[len(out)-1]
+			if prev.kind == timelineRowToolStep && prev.runID == r.runID && len(prev.tools) > 0 {
+				prevKey := singleEditRowFileKey(s.classifyToolEntry(prev.tools[len(prev.tools)-1]))
+				curKey := singleEditRowFileKey(s.classifyToolEntry(r.tools[0]))
+				if prevKey != "" && prevKey == curKey {
+					prev.tools = append(prev.tools, r.tools...)
+					continue
+				}
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // isFoldableWorkRow reports whether a timeline row belongs to foldable tool/command/subagent
 // execution trace. Reasoning (thinking), assistant prose, user steering, failed hooks, plans,
 // and diagnostics NEVER fold into work-hdr — they remain directly visible in chronological order.
@@ -469,6 +510,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			return true
 		})
 		body = coalesceAdjacentTimelineGroups(body)
+		body = s.coalesceConsecutiveFileEdits(body)
 		markParallelSteps(body)
 		startedAt, duration, isLive := s.runWorkTiming(runID, history)
 		runState := s.runStateFor(runID)

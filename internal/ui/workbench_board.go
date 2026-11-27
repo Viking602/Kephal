@@ -10,7 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -61,10 +61,11 @@ type workbenchUIState struct {
 	cliGlideActive  bool
 
 	// Task Board state
-	boardState      app.BoardState
-	boardLoading    bool
-	boardSyncingGH  bool
-	boardLoadedProj string
+	boardState       app.BoardState
+	boardLoading     bool
+	boardSyncingGH   bool
+	boardLoadedProj  string
+	lastSyncErrToast string
 	boardSubTab     int // 0 = 看板 (Kanban), 1 = GitHub Issues
 	repoSlugDraft   string
 	newTaskOpen     bool
@@ -378,8 +379,8 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 			count int
 		}
 		pages := []pageItem{
-			{workbenchBoard, "wb-nav-board", "任务看板", "Task Board", lucide.Layers(), openBoardCount},
-			{workbenchDAG, "wb-nav-dag", "DAG 编排", "DAG Studio", lucide.GitFork(), 0},
+			{workbenchBoard, "wb-nav-board", "任务看板", "Task Board", kubai.Layers(), openBoardCount},
+			{workbenchDAG, "wb-nav-dag", "DAG 编排", "DAG Studio", kubai.GitFork(), 0},
 		}
 		for _, item := range pages {
 			it := item
@@ -469,7 +470,7 @@ func (s *desktop) sidebarNewCLIButton(c *ui.Context, p palette) {
 		drawAtelierPrimaryCTA(pt, r, p, 9, hov)
 	})
 	trigger.Children(func() {
-		ui.Icon(c, lucide.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
+		ui.Icon(c, kubai.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
 		ui.Text(c, lbl).FontSize(12.5).FontWeight(600).TextColor(ctaFg).
 			SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 		nebulaKbd(c, shortcut("N"), kbdFg, kbdBd)
@@ -506,7 +507,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 			cfgBtn.Background(p.SurfaceHover)
 		}
 		cfgBtn.Children(func() {
-			ui.Icon(c, lucide.SlidersHorizontal()).FontSize(11.5).TextColor(p.TextSubtle)
+			ui.Icon(c, kubai.SlidersHorizontal()).FontSize(11.5).TextColor(p.TextSubtle)
 		}).OnClick(func() {
 			s.openSettings(9, "")
 		})
@@ -522,7 +523,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 			refBtn.Background(p.SurfaceHover)
 		}
 		refBtn.Children(func() {
-			ic := ui.Icon(c, lucide.RefreshCw()).FontSize(11.5).TextColor(p.TextSubtle)
+			ic := ui.Icon(c, kubai.RefreshCw()).FontSize(11.5).TextColor(p.TextSubtle)
 			if s.workbench.ternLoading && !reduceMotion {
 				ic.Rotate(ic.Loop("sb-cli-ref-spin", 850*time.Millisecond, ui.Linear) * 360)
 			}
@@ -543,10 +544,10 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 			envBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
 		}
 		envBtn.Children(func() {
-			ui.Icon(c, lucide.Terminal()).FontSize(11).TextColor(p.Accent).Shrink(0)
+			ui.Icon(c, kubai.Terminal()).FontSize(11).TextColor(p.Accent).Shrink(0)
 			ui.Text(c, hostDisp+" · "+shellDisp).FontSize(11).FontWeight(540).TextColor(p.TextMuted).
 				SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			ui.Icon(c, lucide.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+			ui.Icon(c, kubai.ChevronRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 		}).OnClick(func() {
 			s.openSettings(9, "")
 		})
@@ -599,7 +600,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 					if tb.AgentKind != "shell" {
 						runtimeLogo(c, cliLogoID(tb.AgentKind), 13.5)
 					} else {
-						ui.Icon(c, lucide.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
+						ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
 					}
 					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 						fw := 560
@@ -655,7 +656,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 		ui.Row(c).FillWidth().Height(48).Padding(0, 16).Gap(10).AlignItems(ui.Center).Shrink(0).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 			s.workbenchBackButton(c, p, "board-exit-back")
-			ui.Icon(c, lucide.Layers()).FontSize(16).TextColor(p.Accent).Shrink(0)
+			ui.Icon(c, kubai.Layers()).FontSize(16).TextColor(p.Accent).Shrink(0)
 			hdrTitle := "Task Board"
 			if s.isZH() {
 				hdrTitle = "任务看板 (Task Board)"
@@ -663,7 +664,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 			ui.Text(c, hdrTitle).FontSize(14).FontWeight(650).TextColor(p.Text).SingleLine()
 			if proj.Name != "" {
 				display.Tag(c, proj.Name, display.TagProps{
-					Icon:    lucide.GitBranch(),
+					Icon:    kubai.GitBranch(),
 					Variant: display.TagOutlined,
 					Size:    ltheme.Small,
 				})
@@ -686,7 +687,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 			repoBox := ui.Row(c).Width(176).Height(28).Padding(0, 8).Gap(5).Radius(7).
 				AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
 			repoBox.Children(func() {
-				ui.Icon(c, lucide.Globe()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
+				ui.Icon(c, kubai.Globe()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 				ui.TextInputBase(c.Key("board-repo-slug"), &s.workbench.repoSlugDraft).
 					Placeholder("owner/repo").PlaceholderColor(p.TextSubtle).
 					Label("GitHub owner/repo").Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
@@ -699,7 +700,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 			lobeBtn(c, p, "board-sync-gh", syncLbl, btnOpts{
 				Variant:  action.Default,
 				Size:     ltheme.Small,
-				Icon:     lucide.RefreshCw(),
+				Icon:     kubai.RefreshCw(),
 				Loading:  s.workbench.boardSyncingGH,
 				Disabled: !s.connected,
 			}).OnClick(s.syncBoardGitHubIssues)
@@ -711,7 +712,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 			lobeBtn(c, p, "board-toggle-ai-gen", aiLbl, btnOpts{
 				Variant: action.Default,
 				Size:    ltheme.Small,
-				Icon:    lucide.Sparkles(),
+				Icon:    kubai.Sparkles(),
 			}).OnClick(func() {
 				s.workbench.aiGenOpen = !s.workbench.aiGenOpen
 				if s.workbench.aiGenOpen {
@@ -726,7 +727,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 			lobeBtn(c, p, "board-toggle-add-task", addLbl, btnOpts{
 				Variant: action.Primary,
 				Size:    ltheme.Small,
-				Icon:    lucide.Plus(),
+				Icon:    kubai.Plus(),
 			}).OnClick(func() {
 				s.workbench.newTaskOpen = !s.workbench.newTaskOpen
 				if s.workbench.newTaskOpen {
@@ -735,12 +736,14 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 			})
 		})
 
-		// ── Optional Sync Error Banner ──
+		// Route GitHub sync errors through the unified top drop-down toast (deduplicated per message).
 		if st.SyncError != "" {
-			ui.Row(c).FillWidth().Padding(8, 16).Gap(8).AlignItems(ui.Center).Shrink(0).
-				Background(p.WarningSurface).BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.28)).Children(func() {
-				ui.Text(c, st.SyncError).FontSize(12).TextColor(p.Warning).Grow(1).Selectable()
-			})
+			if st.SyncError != s.workbench.lastSyncErrToast {
+				s.workbench.lastSyncErrToast = st.SyncError
+				s.pushWarningToast(st.SyncError)
+			}
+		} else {
+			s.workbench.lastSyncErrToast = ""
 		}
 
 		// ── Expandable Human Task Composer ──
@@ -822,7 +825,7 @@ func (s *desktop) renderManualTaskComposer(c *ui.Context, p palette) {
 			lobeBtn(c, p, "board-submit-manual", saveLbl, btnOpts{
 				Variant:  action.Primary,
 				Size:     ltheme.Small,
-				Icon:     lucide.Check(),
+				Icon:     kubai.Check(),
 				Disabled: strings.TrimSpace(s.workbench.newTaskTitle) == "",
 			}).OnClick(s.submitManualBoardTask)
 		})
@@ -833,7 +836,7 @@ func (s *desktop) renderAITaskGenerator(c *ui.Context, p palette) {
 	ui.Column(c.Key("board-ai-generator")).FillWidth().Padding(12, 16).Gap(8).Shrink(0).
 		Background(p.SurfaceRaised).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, lucide.Sparkles()).FontSize(14).TextColor(p.Accent).Shrink(0)
+			ui.Icon(c, kubai.Sparkles()).FontSize(14).TextColor(p.Accent).Shrink(0)
 			hdr := "Invoke an Agent to decompose a high-level goal into board tasks:"
 			if s.isZH() {
 				hdr = "调用 Agent 自动拆解生成看板任务（自动分配角色与验收条件）："
@@ -877,7 +880,7 @@ func (s *desktop) renderAITaskGenerator(c *ui.Context, p palette) {
 			lobeBtn(c, p, "board-submit-ai-gen", runLbl, btnOpts{
 				Variant:  action.Primary,
 				Size:     ltheme.Small,
-				Icon:     lucide.Sparkles(),
+				Icon:     kubai.Sparkles(),
 				Loading:  s.workbench.aiGenBusy,
 				Disabled: strings.TrimSpace(s.workbench.aiGenPrompt) == "" || !s.connected,
 			}).OnClick(s.submitAIGenerateTasks)
@@ -896,7 +899,7 @@ func (s *desktop) renderGitHubIssuesPane(c *ui.Context, p palette, issues []app.
 					emptyDesc = "自动识别项目 Git 远端或手动输入 owner/repo 后，点击右上角「同步 GitHub」拉取线上 Issue。"
 				}
 				display.Empty(c, display.EmptyProps{
-					Icon:        lucide.GitPullRequest(),
+					Icon:        kubai.GitPullRequest(),
 					Title:       emptyTitle,
 					Description: emptyDesc,
 				})
@@ -932,7 +935,7 @@ func (s *desktop) renderGitHubIssuesPane(c *ui.Context, p palette, issues []app.
 						lobeBtn(c, p, fmt.Sprintf("gh-import-%d", iss.Number), impLbl, btnOpts{
 							Variant: action.Primary,
 							Size:    ltheme.Small,
-							Icon:    lucide.Plus(),
+							Icon:    kubai.Plus(),
 						}).OnClick(func() {
 							var out app.BoardState
 							s.call("board.create", app.BoardCreateParams{
@@ -961,7 +964,7 @@ func (s *desktop) renderGitHubIssuesPane(c *ui.Context, p palette, issues []app.
 							lobeBtn(c, p, fmt.Sprintf("gh-open-%d", iss.Number), openLbl, btnOpts{
 								Variant: action.Default,
 								Size:    ltheme.Small,
-								Icon:    lucide.ExternalLink(),
+								Icon:    kubai.ExternalLink(),
 							}).OnClick(func() { openExternalURL(iss.URL) })
 						}
 					})
@@ -1071,7 +1074,7 @@ func (s *desktop) renderBoardCard(c *ui.Context, p palette, it app.BoardItem, ne
 				lobeBtn(c, p, "card-jump-cli-"+it.ID, openCLI, btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
-					Icon:    lucide.Terminal(),
+					Icon:    kubai.Terminal(),
 				}).OnClick(func() {
 					s.workbench.activeBlockID = it.TernBlockID
 					s.setWorkbenchMode(workbenchCLI)
@@ -1084,7 +1087,7 @@ func (s *desktop) renderBoardCard(c *ui.Context, p palette, it app.BoardItem, ne
 				lobeBtn(c, p, "card-launch-cli-"+it.ID, startCLI, btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
-					Icon:    lucide.Play(),
+					Icon:    kubai.Play(),
 				}).OnClick(func() {
 					s.launchBoardTaskInCLI(it.ID, it.AssignedAgent)
 				})
@@ -1098,7 +1101,7 @@ func (s *desktop) renderBoardCard(c *ui.Context, p palette, it app.BoardItem, ne
 				lobeBtn(c, p, "card-next-"+it.ID, mvLbl, btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
-					Icon:    lucide.ArrowRight(),
+					Icon:    kubai.ArrowRight(),
 				}).OnClick(func() {
 					if s.writes == nil {
 						for i := range s.workbench.boardState.Items {
@@ -1123,7 +1126,7 @@ func (s *desktop) renderBoardCard(c *ui.Context, p palette, it app.BoardItem, ne
 				delBtn.Background(p.SurfaceHover)
 			}
 			delBtn.Children(func() {
-				ui.Icon(c, lucide.Trash2()).FontSize(12).TextColor(p.TextSubtle)
+				ui.Icon(c, kubai.Trash2()).FontSize(12).TextColor(p.TextSubtle)
 			}).OnClick(func() {
 				if s.writes == nil {
 					return

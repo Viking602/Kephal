@@ -17,7 +17,7 @@ import (
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -625,7 +625,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 				ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().Gap(10).IgnoreInput(true).Children(func() {
 					ui.Column(c).Padding(20, 26).Gap(8).Radius(12).AlignItems(ui.Center).
 						Background(pillBg).Border(1, pillBorder).Children(func() {
-						ui.Icon(c, lucide.ImageOff()).FontSize(26).TextColor(pillMuted)
+						ui.Icon(c, kubai.ImageOff()).FontSize(26).TextColor(pillMuted)
 						ui.Text(c, s.tr("Unable to load image")).FontSize(14).FontWeight(600).TextColor(pillFg)
 						if v.errMsg != "" {
 							ui.Text(c, truncateInline(v.errMsg, 120)).FontSize(12).TextColor(pillMuted)
@@ -678,18 +678,18 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 				ui.Row(c).Height(38).Padding(3, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
 					Background(pillBg).Border(1, pillBorder).Children(func() {
 					if item.Path != "" {
-						if chromeBtn("copy", lucide.Copy(), s.tr("Copy path"), false) {
+						if chromeBtn("copy", kubai.Copy(), s.tr("Copy path"), false) {
 							c.WriteClipboard(item.Path)
 						}
-						if chromeBtn("reveal", lucide.FolderOpen(), s.tr("Reveal in folder"), false) {
+						if chromeBtn("reveal", kubai.FolderOpen(), s.tr("Reveal in folder"), false) {
 							s.revealFileInOS(item.Path)
 						}
-						if chromeBtn("ext", lucide.ExternalLink(), s.tr("Open with system app"), false) {
+						if chromeBtn("ext", kubai.ExternalLink(), s.tr("Open with system app"), false) {
 							s.openFolderInOS(item.Path)
 						}
 						ui.Box(c).Width(1).Height(18).Margin(0, 3).Background(pillBorder)
 					}
-					if chromeBtn("close", lucide.X(), s.tr("Close")+" (Esc)", false) {
+					if chromeBtn("close", kubai.X(), s.tr("Close")+" (Esc)", false) {
 						s.closeImageViewer()
 					}
 				})
@@ -700,7 +700,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 				if v.index > 0 {
 					ui.Column(c).Absolute().Left(20).Top(0).Bottom(0).Justify(ui.Center).Children(func() {
 						ui.Row(c).Padding(4).Radius(999).Background(pillBg).Border(1, pillBorder).Children(func() {
-							if chromeBtn("prev", lucide.ChevronLeft(), s.tr("Previous image")+" (←)", false) {
+							if chromeBtn("prev", kubai.ChevronLeft(), s.tr("Previous image")+" (←)", false) {
 								s.showViewerIndex(v.index - 1)
 							}
 						})
@@ -709,7 +709,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 				if v.index < len(v.items)-1 {
 					ui.Column(c).Absolute().Right(20).Top(0).Bottom(0).Justify(ui.Center).Children(func() {
 						ui.Row(c).Padding(4).Radius(999).Background(pillBg).Border(1, pillBorder).Children(func() {
-							if chromeBtn("next", lucide.ChevronRight(), s.tr("Next image")+" (→)", false) {
+							if chromeBtn("next", kubai.ChevronRight(), s.tr("Next image")+" (→)", false) {
 								s.showViewerIndex(v.index + 1)
 							}
 						})
@@ -722,18 +722,18 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 				ui.Row(c).Absolute().Bottom(20).Left(0).Right(0).Justify(ui.Center).Children(func() {
 					ui.Row(c).Height(42).Padding(4, 8).Gap(2).Radius(999).AlignItems(ui.Center).
 						Background(pillBg).Border(1, pillBorder).Children(func() {
-						if chromeBtn("rot-l", lucide.RotateCcw(), s.tr("Rotate left"), false) {
+						if chromeBtn("rot-l", kubai.RotateCcw(), s.tr("Rotate left"), false) {
 							v.quarter--
 							v.resetTransform()
 							v.snap = false
 						}
-						if chromeBtn("rot-r", lucide.RotateCw(), s.tr("Rotate right")+" (R)", false) {
+						if chromeBtn("rot-r", kubai.RotateCw(), s.tr("Rotate right")+" (R)", false) {
 							v.quarter++
 							v.resetTransform()
 							v.snap = false
 						}
 						ui.Box(c).Width(1).Height(18).Margin(0, 4).Background(pillBorder)
-						if chromeBtn("zoom-out", lucide.ZoomOut(), s.tr("Zoom out")+" (-)", v.scale <= viewerMinScale+0.01) {
+						if chromeBtn("zoom-out", kubai.ZoomOut(), s.tr("Zoom out")+" (-)", v.scale <= viewerMinScale+0.01) {
 							v.zoomTo(fit, v.scale/viewerZoomStep, cx, cy)
 							v.snap = false
 						}
@@ -753,24 +753,24 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 							v.resetTransform()
 							v.snap = false
 						}
-						if chromeBtn("zoom-in", lucide.ZoomIn(), s.tr("Zoom in")+" (+)", v.scale >= viewerMaxScale-0.01) {
+						if chromeBtn("zoom-in", kubai.ZoomIn(), s.tr("Zoom in")+" (+)", v.scale >= viewerMaxScale-0.01) {
 							v.zoomTo(fit, v.scale*viewerZoomStep, cx, cy)
 							v.snap = false
 						}
 						ui.Box(c).Width(1).Height(18).Margin(0, 4).Background(pillBorder)
 						atNatural := math.Abs(float64(v.scale-naturalScale)) <= 0.02
 						if atNatural && naturalScale > 1.02 {
-							if chromeBtn("fit", lucide.Minimize2(), s.tr("Fit to screen")+" (0)", false) {
+							if chromeBtn("fit", kubai.Minimize2(), s.tr("Fit to screen")+" (0)", false) {
 								v.resetTransform()
 								v.snap = false
 							}
 						} else if naturalScale > 1.02 {
-							if chromeBtn("actual", lucide.Maximize2(), s.tr("Actual size")+" (1)", false) {
+							if chromeBtn("actual", kubai.Maximize2(), s.tr("Actual size")+" (1)", false) {
 								v.zoomTo(fit, naturalScale, cx, cy)
 								v.snap = false
 							}
 						} else {
-							if chromeBtn("reset", lucide.Minimize2(), s.tr("Fit to screen")+" (0)", math.Abs(float64(v.scale-1)) <= 0.01 && v.quarter%4 == 0) {
+							if chromeBtn("reset", kubai.Minimize2(), s.tr("Fit to screen")+" (0)", math.Abs(float64(v.scale-1)) <= 0.01 && v.quarter%4 == 0) {
 								v.quarter = 0
 								v.resetTransform()
 								v.snap = false

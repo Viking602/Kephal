@@ -33,9 +33,10 @@ type MaterializeOptions struct {
 	EnableWorkspaceMCP bool   // Inject built-in `vortex` workspace & sibling-session collaboration MCP across all runtimes.
 	ComputerUseEnabled bool   // Inject host-managed vortex_computer MCP and suppress duplicate raw cua-driver skill/MCP.
 	EnableDesktopGuard bool   // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
-	VortexExe          string // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
-	CodexExe           string // Optional custom codex executable for auto-signing Codex hook trusted_hash.
-	SkipTrustRPC       bool   // Set in offline unit tests to skip spawning codex app-server for trusted_hash lookup.
+	VortexExe          string          // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
+	CodexExe           string          // Optional custom codex executable for auto-signing Codex hook trusted_hash.
+	ConfigEnv          []domain.EnvVar // Optional Vortex per-runtime custom env vars (used to detect explicit API-key/token auth).
+	SkipTrustRPC       bool            // Set in offline unit tests to skip spawning codex app-server for trusted_hash lookup.
 }
 
 // RuntimeMaterializer builds an isolated runtime profile for one agent CLI (DIP/OCP).
@@ -102,13 +103,9 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 	}
 
 	if !opts.Settings.IsCleanStartupEnabled() {
-		return &agent.RuntimeProfile{
-			Hash:          "unmanaged-" + plan.ProfileHash,
-			CleanStartup:  false,
-			EnabledSkills: toAgentSkillCommands(rt, plan.EnabledSkills),
-			EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
-			MCPServers:    mcpConfigs(plan.EnabledMCPs),
-		}, summary, nil
+		materializerMu.Lock()
+		defer materializerMu.Unlock()
+		return materializeUnmanagedIsolated(opts, plan, summary)
 	}
 
 	m, ok := materializers[rt]
@@ -125,6 +122,156 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 	materializerMu.Lock()
 	defer materializerMu.Unlock()
 	return m.Materialize(opts, plan)
+}
+
+// MaterializeEphemeral builds a strictly 0-intrusion isolated profile under
+// <dataDir>/runtime-profiles/<rt>/ephemeral for auxiliary runs (title generation,
+// read-only reviews) so they reuse ONLY original agent login and NEVER write
+// sessions, caches, or config files into the user's standalone agent directories.
+func MaterializeEphemeral(dataDir, homeDir, rt string, cfgEnv []domain.EnvVar, noSessionPersistence bool) (*agent.RuntimeProfile, error) {
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		return nil, nil
+	}
+	home := strings.TrimSpace(homeDir)
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+
+	materializerMu.Lock()
+	defer materializerMu.Unlock()
+
+	switch rt {
+	case "codex":
+		stagedHome := filepath.Join(dataDir, "runtime-profiles", "codex", "ephemeral")
+		if err := prepareIsolatedCodexHome(stagedHome, home); err != nil {
+			return nil, err
+		}
+		tomlBytes := buildCodexConfigTOML(nil, nil, false, nil)
+		if err := writeFileAtomic(filepath.Join(stagedHome, "config.toml"), tomlBytes, 0o600); err != nil {
+			return nil, err
+		}
+		return &agent.RuntimeProfile{
+			Hash:         "ephemeral-codex",
+			CleanStartup: true,
+			Env:          codexIsolatedEnv(stagedHome),
+			WorkDir:      stagedHome,
+		}, nil
+
+	case "agy":
+		stagedGemini := filepath.Join(dataDir, "runtime-profiles", "agy", "ephemeral")
+		configDir := filepath.Join(stagedGemini, "config")
+		appDataDir := filepath.Join(stagedGemini, "antigravity-cli")
+		if err := os.MkdirAll(configDir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(appDataDir, 0o700); err != nil {
+			return nil, err
+		}
+		linkAGYLoginAndRuntimeAssets(home, appDataDir)
+		// Ensure no legacy symlink inside ephemeral points outside dataDir.
+		for _, sub := range []string{"brain", "annotations", "conversations", "implicit", "persistent_terminals", "cache", "jetski_state.pbtxt"} {
+			unlinkIfPointsOutside(filepath.Join(appDataDir, sub), dataDir)
+		}
+		if err := writeFileAtomic(filepath.Join(configDir, "mcp_config.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
+			return nil, err
+		}
+		if err := writeFileAtomic(filepath.Join(configDir, "hooks.json"), []byte("{}\n"), 0o600); err != nil {
+			return nil, err
+		}
+		return &agent.RuntimeProfile{
+			Hash:         "ephemeral-agy",
+			CleanStartup: true,
+			ExtraArgs: []string{
+				"--gemini-dir", stagedGemini,
+				"--include-default-customizations=false",
+			},
+			Env: []domain.EnvVar{
+				{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(appDataDir, "brain")},
+			},
+			WorkDir: stagedGemini,
+		}, nil
+
+	case "claude":
+		hostAuthEnv := readClaudeHostAuthEnv(home)
+		env := prepareClaudeIsolatedConfigDir(filepath.Join(dataDir, "runtime-profiles", "claude", "ephemeral"), home, cfgEnv, hostAuthEnv)
+		for k, v := range hostAuthEnv {
+			if !hasEnvVarKey(cfgEnv, k) && strings.TrimSpace(os.Getenv(k)) == "" {
+				env = append(env, domain.EnvVar{Key: k, Value: v})
+			}
+		}
+		var extraArgs []string
+		if noSessionPersistence {
+			extraArgs = append(extraArgs, "--no-session-persistence")
+		}
+		return &agent.RuntimeProfile{
+			Hash:         "ephemeral-claude",
+			CleanStartup: true,
+			ExtraArgs:    extraArgs,
+			Env:          env,
+			WorkDir:      filepath.Join(dataDir, "runtime-profiles", "claude", "ephemeral"),
+		}, nil
+	default:
+		return nil, nil
+	}
+}
+
+// materializeUnmanagedIsolated keeps Vortex's own runtime state and configs strictly
+// inside opts.DataDir even when CleanStartup is toggled off, so Vortex NEVER mutates
+// host ~/.codex, ~/.gemini/antigravity-cli, or ~/.claude directories.
+func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, summary domain.RuntimeIsolationSummary) (*agent.RuntimeProfile, domain.RuntimeIsolationSummary, error) {
+	prof := &agent.RuntimeProfile{
+		Hash:          "unmanaged-" + plan.ProfileHash,
+		CleanStartup:  false,
+		EnabledSkills: toAgentSkillCommands(opts.Runtime, plan.EnabledSkills),
+		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
+		MCPServers:    mcpConfigs(plan.EnabledMCPs),
+	}
+	if strings.TrimSpace(opts.DataDir) == "" {
+		return prof, summary, nil
+	}
+	switch opts.Runtime {
+	case "codex":
+		stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", "unmanaged")
+		if err := prepareIsolatedCodexHome(stagedHome, opts.HomeDir); err == nil {
+			// Copy host config.toml read-only when present so unmanaged mode honors user prefs
+			// without ever letting Vortex write back into ~/.codex/.
+			realCfg := filepath.Join(opts.HomeDir, ".codex", "config.toml")
+			if raw, rerr := os.ReadFile(realCfg); rerr == nil {
+				_ = writeFileAtomic(filepath.Join(stagedHome, "config.toml"), raw, 0o600)
+			}
+			prof.Env = codexIsolatedEnv(stagedHome)
+			prof.WorkDir = stagedHome
+		}
+	case "agy":
+		stagedGemini := filepath.Join(opts.DataDir, "runtime-profiles", "agy", "unmanaged")
+		configDir := filepath.Join(stagedGemini, "config")
+		appDataDir := filepath.Join(stagedGemini, "antigravity-cli")
+		stateRoot := filepath.Join(opts.DataDir, "runtime-profiles", "agy", "state")
+		if os.MkdirAll(configDir, 0o700) == nil && os.MkdirAll(appDataDir, 0o700) == nil {
+			linkAGYVortexState(opts.DataDir, stateRoot, appDataDir)
+			linkAGYLoginAndRuntimeAssets(opts.HomeDir, appDataDir)
+			// Copy read-only host config files (never symlink!) so Vortex never mutates ~/.gemini/config.
+			realCfgDir := filepath.Join(opts.HomeDir, ".gemini", "config")
+			for _, f := range []string{"mcp_config.json", "hooks.json"} {
+				if raw, rerr := os.ReadFile(filepath.Join(realCfgDir, f)); rerr == nil {
+					_ = writeFileAtomic(filepath.Join(configDir, f), raw, 0o600)
+				}
+			}
+			prof.ExtraArgs = []string{"--gemini-dir", stagedGemini}
+			prof.Env = []domain.EnvVar{{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")}}
+			prof.WorkDir = stagedGemini
+		}
+	case "claude":
+		hostAuthEnv := readClaudeHostAuthEnv(opts.HomeDir)
+		claudeHome := filepath.Join(opts.DataDir, "runtime-profiles", "claude", "home")
+		if env := prepareClaudeIsolatedConfigDir(claudeHome, opts.HomeDir, opts.ConfigEnv, hostAuthEnv); len(env) > 0 {
+			prof.Env = env
+			prof.WorkDir = claudeHome
+		}
+	}
+	return prof, summary, nil
 }
 
 // SummarizeAll computes non-destructive isolation summaries for all registered
@@ -682,14 +829,26 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		return nil, summary, err
 	}
 
-	// 2. Write clean settings.json with managed/plugin hooks or disableAllHooks=true.
+	// 2. Write clean settings.json with managed/plugin hooks or disableAllHooks=true,
+	// forwarding ONLY standalone login/auth env keys from ~/.claude/settings.json when
+	// not explicitly overridden in Vortex Runtime Settings.
 	settingsPath := filepath.Join(stageDir, "settings.json")
 	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "claude", opts.VortexExe)
-	var settingsDoc map[string]any
+	settingsDoc := map[string]any{}
 	if len(hooksMap) == 0 {
-		settingsDoc = map[string]any{"disableAllHooks": true}
+		settingsDoc["disableAllHooks"] = true
 	} else {
-		settingsDoc = map[string]any{"hooks": hooksMap}
+		settingsDoc["hooks"] = hooksMap
+	}
+	hostAuthEnv := readClaudeHostAuthEnv(opts.HomeDir)
+	forwardedAuthEnv := make(map[string]string)
+	for k, v := range hostAuthEnv {
+		if !hasEnvVarKey(opts.ConfigEnv, k) && strings.TrimSpace(os.Getenv(k)) == "" {
+			forwardedAuthEnv[k] = v
+		}
+	}
+	if len(forwardedAuthEnv) > 0 {
+		settingsDoc["env"] = forwardedAuthEnv
 	}
 	settingsBytes, err := json.MarshalIndent(settingsDoc, "", "  ")
 	if err != nil {
@@ -698,6 +857,9 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 	if err := writeFileAtomic(settingsPath, settingsBytes, 0o600); err != nil {
 		return nil, summary, err
 	}
+
+	claudeHome := filepath.Join(baseRoot, "home")
+	claudeEnv := prepareClaudeIsolatedConfigDir(claudeHome, opts.HomeDir, opts.ConfigEnv, hostAuthEnv)
 
 	extraArgs := []string{
 		"--setting-sources", "",
@@ -727,18 +889,113 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		extraArgs = append(extraArgs, "--plugin-dir", nativeDir)
 	}
 
-	pruneStaleDirs(baseRoot, plan.ProfileHash, 8)
+	pruneStaleDirs(baseRoot, plan.ProfileHash, 8, "home", "ephemeral", "probe")
 
 	return &agent.RuntimeProfile{
 		Hash:          plan.ProfileHash,
 		CleanStartup:  true,
 		ExtraArgs:     extraArgs,
+		Env:           claudeEnv,
 		WorkDir:       stageDir,
 		EnabledSkills: toAgentSkillCommands("claude", plan.EnabledSkills),
 		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
 		MCPServers:    mcpConfigs(plan.EnabledMCPs),
 		DisabledPaths: skillPaths(plan.DisabledSkills),
 	}, summary, nil
+}
+
+var claudeAuthEnvKeys = []string{
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"ANTHROPIC_BASE_URL",
+	"ANTHROPIC_CUSTOM_HEADERS",
+}
+
+func hasEnvVarKey(vars []domain.EnvVar, key string) bool {
+	for _, kv := range vars {
+		if strings.EqualFold(strings.TrimSpace(kv.Key), key) && strings.TrimSpace(kv.Value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// readClaudeHostAuthEnv extracts ONLY standalone auth/endpoint env vars from
+// ~/.claude/settings.json (strictly read-only) so Vortex's `--setting-sources ""`
+// isolation reuses the user's original login without loading host hooks/MCP/skills.
+func readClaudeHostAuthEnv(homeDir string) map[string]string {
+	if strings.TrimSpace(homeDir) == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(homeDir, ".claude", "settings.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Env map[string]string `json:"env"`
+	}
+	if json.Unmarshal(b, &cfg) != nil || len(cfg.Env) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, key := range claudeAuthEnvKeys {
+		if val := strings.TrimSpace(cfg.Env[key]); val != "" {
+			out[key] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// prepareClaudeIsolatedConfigDir configures CLAUDE_CONFIG_DIR inside Vortex's
+// own directory whenever Claude auth does not rely exclusively on a macOS
+// Keychain item keyed by default CLAUDE_CONFIG_DIR. Only login credentials
+// (.credentials.json symlink and non-symlinked oauthAccount seed) are reused.
+func prepareClaudeIsolatedConfigDir(stagedHome, homeDir string, cfgEnv []domain.EnvVar, hostAuthEnv map[string]string) []domain.EnvVar {
+	if strings.TrimSpace(stagedHome) == "" || hasEnvVarKey(cfgEnv, "CLAUDE_CONFIG_DIR") || strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")) != "" {
+		return nil
+	}
+	realClaudeDir := filepath.Join(homeDir, ".claude")
+	credSrc := filepath.Join(realClaudeDir, ".credentials.json")
+	_, credErr := os.Lstat(credSrc)
+	hasCredFile := homeDir != "" && credErr == nil
+	hasTokenAuth := hasEnvVarKey(cfgEnv, "ANTHROPIC_API_KEY") ||
+		hasEnvVarKey(cfgEnv, "ANTHROPIC_AUTH_TOKEN") ||
+		strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" ||
+		strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")) != "" ||
+		hostAuthEnv["ANTHROPIC_API_KEY"] != "" ||
+		hostAuthEnv["ANTHROPIC_AUTH_TOKEN"] != ""
+
+	// On macOS, Claude Code derives its Keychain service name from CLAUDE_CONFIG_DIR;
+	// overriding CLAUDE_CONFIG_DIR when only Keychain OAuth exists would sign the user out.
+	if goruntime.GOOS == "darwin" && !hasCredFile && !hasTokenAuth {
+		return nil
+	}
+	if err := os.MkdirAll(stagedHome, 0o700); err != nil {
+		return nil
+	}
+	if hasCredFile && canonicalDirKey(realClaudeDir) != canonicalDirKey(stagedHome) {
+		_ = ensureSymlink(credSrc, filepath.Join(stagedHome, ".credentials.json"))
+	}
+	// Seed non-symlinked .claude.json with oauthAccount metadata ONLY (never symlink ~/.claude.json).
+	stagedMeta := filepath.Join(stagedHome, ".claude.json")
+	if _, err := os.Stat(stagedMeta); os.IsNotExist(err) && homeDir != "" {
+		seed := map[string]any{"hasCompletedOnboarding": true}
+		if raw, rerr := os.ReadFile(filepath.Join(homeDir, ".claude.json")); rerr == nil {
+			var hostRoot map[string]any
+			if json.Unmarshal(raw, &hostRoot) == nil {
+				if acc, ok := hostRoot["oauthAccount"]; ok && acc != nil {
+					seed["oauthAccount"] = acc
+				}
+			}
+		}
+		if b, merr := json.MarshalIndent(seed, "", "  "); merr == nil {
+			_ = writeFileAtomic(stagedMeta, b, 0o600)
+		}
+	}
+	return []domain.EnvVar{{Key: "CLAUDE_CONFIG_DIR", Value: stagedHome}}
 }
 
 // --- Codex Materializer ---
@@ -765,37 +1022,8 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 	}
 
 	stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", "home")
-	if err := os.MkdirAll(stagedHome, 0o700); err != nil {
+	if err := prepareIsolatedCodexHome(stagedHome, opts.HomeDir); err != nil {
 		return nil, summary, err
-	}
-
-	// Preserve auth & session rollout persistence without touching host config/hooks/plugins/skills.
-	// Point CODEX_SQLITE_HOME directly at realCodexHome (without symlinking .sqlite files) so Codex
-	// opens state_5.sqlite / thread_history_1.sqlite WAL-safely instead of backfilling thousands of
-	// symlinked rollout files into a brand-new database inside stagedHome on startup.
-	realCodexHome := filepath.Join(opts.HomeDir, ".codex")
-	sqliteHome := ""
-	if canonicalDirKey(realCodexHome) != canonicalDirKey(stagedHome) {
-		realCodexExists := false
-		if info, err := os.Stat(realCodexHome); err == nil && info.IsDir() {
-			realCodexExists = true
-			sqliteHome = realCodexHome
-		}
-		for _, dirName := range []string{"sessions", "archived_sessions"} {
-			src := filepath.Join(realCodexHome, dirName)
-			dst := filepath.Join(stagedHome, dirName)
-			if realCodexExists {
-				_ = ensureLinkedPersistentDir(src, dst)
-			} else if _, err := os.Lstat(src); err == nil {
-				_ = ensureLinkedPersistentDir(src, dst)
-			}
-		}
-		for _, name := range []string{"auth.json", "session_index.jsonl", "models_cache.json"} {
-			src := filepath.Join(realCodexHome, name)
-			if _, err := os.Lstat(src); err == nil {
-				_ = ensureSymlink(src, filepath.Join(stagedHome, name))
-			}
-		}
 	}
 
 	// Symlink Vortex-managed, plugin-unpacked, & .agent (singular) skills into stagedHome/skills/.
@@ -823,7 +1051,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 			return nil, summary, err
 		}
 		if !opts.SkipTrustRPC {
-			hookTrust = resolveCodexHookTrustHashes(stagedHome, sqliteHome, opts.CodexExe, hooksBytes)
+			hookTrust = resolveCodexHookTrustHashes(stagedHome, opts.CodexExe, hooksBytes)
 		}
 	} else {
 		_ = os.Remove(hooksPath)
@@ -847,7 +1075,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 	return &agent.RuntimeProfile{
 		Hash:          plan.ProfileHash,
 		CleanStartup:  true,
-		Env:           codexIsolatedEnv(stagedHome, sqliteHome),
+		Env:           codexIsolatedEnv(stagedHome),
 		WorkDir:       stagedHome,
 		EnabledSkills: toAgentSkillCommands("codex", plan.EnabledSkills),
 		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
@@ -856,17 +1084,42 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 	}, summary, nil
 }
 
-// codexIsolatedEnv returns the clean-startup environment overrides for Codex:
-// CODEX_HOME isolates config.toml, hooks, skills, and plugins, while
-// CODEX_SQLITE_HOME reuses the host SQLite directory directly when available.
-func codexIsolatedEnv(stagedHome, sqliteHome string) []domain.EnvVar {
-	env := []domain.EnvVar{
+// prepareIsolatedCodexHome creates a strictly 0-intrusion CODEX_HOME inside Vortex's
+// own directory: ONLY login credentials (auth.json) are symlinked from ~/.codex.
+// Sessions, SQLite databases, session_index.jsonl, models_cache.json, config.toml,
+// hooks.json, rules, and skills all live strictly inside stagedHome. Any legacy
+// symlinks pointing out to ~/.codex are safely unlinked without touching ~/.codex.
+func prepareIsolatedCodexHome(stagedHome, homeDir string) error {
+	if err := os.MkdirAll(stagedHome, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{"sessions", "archived_sessions", "session_index.jsonl", "models_cache.json"} {
+		unlinkIfPointsOutside(filepath.Join(stagedHome, name), stagedHome)
+	}
+	for _, dirName := range []string{"sessions", "archived_sessions"} {
+		if err := os.MkdirAll(filepath.Join(stagedHome, dirName), 0o700); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(homeDir) != "" {
+		realCodexHome := filepath.Join(homeDir, ".codex")
+		if canonicalDirKey(realCodexHome) != canonicalDirKey(stagedHome) {
+			authSrc := filepath.Join(realCodexHome, "auth.json")
+			if _, err := os.Lstat(authSrc); err == nil {
+				_ = ensureSymlink(authSrc, filepath.Join(stagedHome, "auth.json"))
+			}
+		}
+	}
+	return nil
+}
+
+// codexIsolatedEnv returns the 0-intrusion environment override for Codex:
+// CODEX_HOME isolates config.toml, hooks, skills, plugins, sessions, and SQLite
+// strictly inside Vortex's directory; CODEX_SQLITE_HOME is never pointed at ~/.codex.
+func codexIsolatedEnv(stagedHome string) []domain.EnvVar {
+	return []domain.EnvVar{
 		{Key: "CODEX_HOME", Value: stagedHome},
 	}
-	if strings.TrimSpace(sqliteHome) != "" && canonicalDirKey(sqliteHome) != canonicalDirKey(stagedHome) {
-		env = append(env, domain.EnvVar{Key: "CODEX_SQLITE_HOME", Value: sqliteHome})
-	}
-	return env
 }
 
 func isNativeCodexAgentsDir(skillDir string) bool {
@@ -1020,6 +1273,7 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	stagedGemini := filepath.Join(opts.DataDir, "runtime-profiles", "agy", scopeKey)
 	configDir := filepath.Join(stagedGemini, "config")
 	appDataDir := filepath.Join(stagedGemini, "antigravity-cli")
+	stateRoot := filepath.Join(opts.DataDir, "runtime-profiles", "agy", "state")
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return nil, summary, err
 	}
@@ -1027,35 +1281,12 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 		return nil, summary, err
 	}
 
-	// Selectively link persistent AGY runtime/session state WITHOUT linking antigravity-cli/skills.
-	// Linking `conversations` preserves session/resume across existing AGY threads on `--gemini-dir`,
-	// and ensureLinkedPersistentDir losslessly migrates any legacy per-worktree staged files first
-	// instead of deleting them before creating the link.
-	realAppData := filepath.Join(opts.HomeDir, ".gemini", "antigravity-cli")
-	if canonicalDirKey(realAppData) != canonicalDirKey(appDataDir) {
-		realAppDataExists := false
-		if info, err := os.Stat(realAppData); err == nil && info.IsDir() {
-			realAppDataExists = true
-		}
-		for _, sub := range []string{"brain", "annotations", "conversations", "implicit", "persistent_terminals"} {
-			src := filepath.Join(realAppData, sub)
-			dst := filepath.Join(appDataDir, sub)
-			if realAppDataExists {
-				_ = ensureLinkedPersistentDir(src, dst)
-			} else if _, err := os.Lstat(src); err == nil {
-				_ = ensureLinkedPersistentDir(src, dst)
-			}
-		}
-		for _, sub := range []string{
-			"bin", "builtin", "cache",
-			"antigravity-oauth-token", "installation_id", "jetski_state.pbtxt",
-		} {
-			src := filepath.Join(realAppData, sub)
-			if _, err := os.Lstat(src); err == nil {
-				_ = ensureSymlink(src, filepath.Join(appDataDir, sub))
-			}
-		}
-	}
+	// Keep ALL AGY session/runtime state (brain, conversations, annotations, implicit,
+	// persistent_terminals, cache, jetski_state.pbtxt) strictly inside Vortex's own
+	// directory (<dataDir>/runtime-profiles/agy/state) so standalone `agy` in ~/.gemini
+	// is 100% untouched. Reuse ONLY login credentials and read-only CLI runtime assets.
+	linkAGYVortexState(opts.DataDir, stateRoot, appDataDir)
+	linkAGYLoginAndRuntimeAssets(opts.HomeDir, appDataDir)
 
 	// Write pure config/mcp_config.json and AGY-native config/hooks.json.
 	mcpBody, err := marshalJSONMCPConfig(plan.EnabledMCPs, "agy")
@@ -1091,12 +1322,49 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 			"--gemini-dir", stagedGemini,
 			"--include-default-customizations=false",
 		},
+		Env: []domain.EnvVar{
+			{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")},
+		},
 		WorkDir:       stagedGemini,
 		EnabledSkills: toAgentSkillCommands("agy", plan.EnabledSkills),
 		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
 		MCPServers:    mcpConfigs(plan.EnabledMCPs),
 		DisabledPaths: skillPaths(plan.DisabledSkills),
 	}, summary, nil
+}
+
+// linkAGYVortexState binds AGY's mutable runtime subdirectories strictly into Vortex's
+// shared stateRoot inside dataDir. Any legacy symlinks pointing outside dataDir (such as
+// into ~/.gemini/antigravity-cli) are safely unlinked without touching the host directory,
+// while any legacy Vortex-local real directories are losslessly migrated into stateRoot.
+func linkAGYVortexState(dataDir, stateRoot, appDataDir string) {
+	_ = os.MkdirAll(stateRoot, 0o700)
+	for _, sub := range []string{"brain", "annotations", "conversations", "implicit", "persistent_terminals", "cache"} {
+		dst := filepath.Join(appDataDir, sub)
+		target := filepath.Join(stateRoot, sub)
+		unlinkIfPointsOutside(dst, dataDir)
+		_ = ensureLinkedPersistentDir(target, dst)
+	}
+	unlinkIfPointsOutside(filepath.Join(appDataDir, "jetski_state.pbtxt"), dataDir)
+}
+
+// linkAGYLoginAndRuntimeAssets symlinks ONLY the user's standalone login credentials
+// (antigravity-oauth-token, installation_id) and read-only CLI runtime assets (bin, builtin)
+// from ~/.gemini/antigravity-cli into Vortex's isolated appDataDir.
+func linkAGYLoginAndRuntimeAssets(homeDir, appDataDir string) {
+	if strings.TrimSpace(homeDir) == "" {
+		return
+	}
+	realAppData := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	if canonicalDirKey(realAppData) == canonicalDirKey(appDataDir) {
+		return
+	}
+	for _, sub := range []string{"antigravity-oauth-token", "installation_id", "bin", "builtin"} {
+		src := filepath.Join(realAppData, sub)
+		if _, err := os.Lstat(src); err == nil {
+			_ = ensureSymlink(src, filepath.Join(appDataDir, sub))
+		}
+	}
 }
 
 // --- Shared File & Symlink Utilities ---
@@ -1428,10 +1696,43 @@ func moveFile(srcPath, dstPath string, srcInfo os.FileInfo) error {
 	return os.Remove(srcPath)
 }
 
-func pruneStaleDirs(parentDir, keepName string, maxKeep int) {
+// unlinkIfPointsOutside removes linkPath ONLY when it is a symlink/junction whose
+// resolved target lies outside allowedRoot. It never deletes real directories or
+// touches anything at the symlink target.
+func unlinkIfPointsOutside(linkPath, allowedRoot string) {
+	isLink, _, err := isReparseOrSymlink(linkPath)
+	if err != nil || !isLink {
+		return
+	}
+	target, rerr := os.Readlink(linkPath)
+	if rerr != nil {
+		_ = removeStagedEntry(linkPath)
+		return
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(linkPath), target)
+	}
+	rootKey := canonicalDirKey(allowedRoot)
+	targetKey := canonicalDirKey(target)
+	if rootKey == "" || targetKey == "" {
+		_ = removeStagedEntry(linkPath)
+		return
+	}
+	rel, err := filepath.Rel(rootKey, targetKey)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		_ = removeStagedEntry(linkPath)
+	}
+}
+
+func pruneStaleDirs(parentDir, keepName string, maxKeep int, protected ...string) {
 	entries, err := os.ReadDir(parentDir)
 	if err != nil || len(entries) <= maxKeep {
 		return
+	}
+	keepSet := make(map[string]struct{}, 1+len(protected))
+	keepSet[keepName] = struct{}{}
+	for _, p := range protected {
+		keepSet[p] = struct{}{}
 	}
 	type dirAge struct {
 		name string
@@ -1439,7 +1740,10 @@ func pruneStaleDirs(parentDir, keepName string, maxKeep int) {
 	}
 	var dirs []dirAge
 	for _, e := range entries {
-		if !e.IsDir() || e.Name() == keepName {
+		if !e.IsDir() {
+			continue
+		}
+		if _, ok := keepSet[e.Name()]; ok {
 			continue
 		}
 		info, err := e.Info()

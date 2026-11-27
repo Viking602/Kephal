@@ -11,6 +11,7 @@ import (
 	"vortex/internal/domain"
 	"vortex/internal/extensions"
 	agent "vortex/internal/runtime"
+	"vortex/internal/runtime/agy"
 )
 
 // ExtensionsQueryParams parameterizes extensions.get RPC calls.
@@ -138,50 +139,45 @@ func (a *App) saveExtensionSettings(next domain.ExtensionSettings, worktree, pro
 
 func (a *App) createExtensionSkill(p CreateSkillParams) (domain.ExtensionsState, error) {
 	home, _ := os.UserHomeDir()
-	sk, err := extensions.CreateSkill(a.dataDir, home, p.Name, p.Description, p.Body, p.IntoShared)
+	// Strict 0-intrusion: Vortex-created skills ALWAYS stay inside <dataDir>/extensions/skills
+	// and never write into ~/.agents or host CLI directories.
+	sk, err := extensions.CreateSkill(a.dataDir, home, p.Name, p.Description, p.Body, false)
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
 	next := a.extensions.Clone()
-	if !p.IntoShared {
-		replaced := false
-		for i := range next.ManagedSkills {
-			if strings.EqualFold(next.ManagedSkills[i].ID, sk.ID) {
-				next.ManagedSkills[i] = sk
-				replaced = true
-				break
-			}
+	replaced := false
+	for i := range next.ManagedSkills {
+		if strings.EqualFold(next.ManagedSkills[i].ID, sk.ID) {
+			next.ManagedSkills[i] = sk
+			replaced = true
+			break
 		}
-		if !replaced {
-			next.ManagedSkills = append(next.ManagedSkills, sk)
-		}
-	} else {
-		delete(next.SharedSkillOverrides, extensions.SharedSkillKey(domain.OriginSharedAgents, sk.ID))
+	}
+	if !replaced {
+		next.ManagedSkills = append(next.ManagedSkills, sk)
 	}
 	return a.saveExtensionSettings(next, p.Worktree, p.ProjectPath, true)
 }
 
 func (a *App) importExtensionSkill(p ImportSkillParams) (domain.ExtensionsState, error) {
 	home, _ := os.UserHomeDir()
-	sk, _, err := extensions.ImportSkill(a.dataDir, home, p.SourceDir, p.Origin, p.IntoShared)
+	// Strict 0-intrusion: imported skills are copied strictly into <dataDir>/extensions/skills.
+	sk, _, err := extensions.ImportSkill(a.dataDir, home, p.SourceDir, p.Origin, false)
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
 	next := a.extensions.Clone()
-	if !p.IntoShared {
-		replaced := false
-		for i := range next.ManagedSkills {
-			if strings.EqualFold(next.ManagedSkills[i].ID, sk.ID) {
-				next.ManagedSkills[i] = sk
-				replaced = true
-				break
-			}
+	replaced := false
+	for i := range next.ManagedSkills {
+		if strings.EqualFold(next.ManagedSkills[i].ID, sk.ID) {
+			next.ManagedSkills[i] = sk
+			replaced = true
+			break
 		}
-		if !replaced {
-			next.ManagedSkills = append(next.ManagedSkills, sk)
-		}
-	} else {
-		delete(next.SharedSkillOverrides, extensions.SharedSkillKey(domain.OriginSharedAgents, sk.ID))
+	}
+	if !replaced {
+		next.ManagedSkills = append(next.ManagedSkills, sk)
 	}
 	return a.saveExtensionSettings(next, p.Worktree, p.ProjectPath, true)
 }
@@ -210,25 +206,22 @@ func (a *App) deleteExtensionSkill(p DeleteSkillParams) (domain.ExtensionsState,
 
 func (a *App) importExtensionPlugin(p ImportPluginParams) (domain.ExtensionsState, error) {
 	home, _ := os.UserHomeDir()
-	pl, err := extensions.ImportPlugin(a.dataDir, home, p.SourceDir, p.Origin, p.IntoShared)
+	// Strict 0-intrusion: imported plugins are copied strictly into <dataDir>/extensions/plugins.
+	pl, err := extensions.ImportPlugin(a.dataDir, home, p.SourceDir, p.Origin, false)
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
 	next := a.extensions.Clone()
-	if !p.IntoShared {
-		replaced := false
-		for i := range next.ManagedPlugins {
-			if strings.EqualFold(next.ManagedPlugins[i].ID, pl.ID) {
-				next.ManagedPlugins[i] = pl
-				replaced = true
-				break
-			}
+	replaced := false
+	for i := range next.ManagedPlugins {
+		if strings.EqualFold(next.ManagedPlugins[i].ID, pl.ID) {
+			next.ManagedPlugins[i] = pl
+			replaced = true
+			break
 		}
-		if !replaced {
-			next.ManagedPlugins = append(next.ManagedPlugins, pl)
-		}
-	} else {
-		delete(next.SharedPluginOverrides, extensions.SharedPluginKey(domain.OriginSharedAgents, pl.ID))
+	}
+	if !replaced {
+		next.ManagedPlugins = append(next.ManagedPlugins, pl)
 	}
 	return a.saveExtensionSettings(next, p.Worktree, p.ProjectPath, true)
 }
@@ -289,7 +282,7 @@ func (a *App) readSkillContent(p SkillContentParams) (string, error) {
 	if target == "" {
 		return "", fmt.Errorf("%w: skill path is required", domain.ErrInvalid)
 	}
-	if !a.isAllowedSkillPath(target) {
+	if !a.isReadableSkillPath(target) {
 		return "", fmt.Errorf("%w: path is outside managed or .agents skill roots", domain.ErrInvalid)
 	}
 	raw, err := os.ReadFile(target)
@@ -304,8 +297,8 @@ func (a *App) saveSkillContent(p SkillContentParams) (bool, error) {
 	if target == "" {
 		return false, fmt.Errorf("%w: skill path is required", domain.ErrInvalid)
 	}
-	if !a.isAllowedSkillPath(target) {
-		return false, fmt.Errorf("%w: path is outside managed or .agents skill roots", domain.ErrInvalid)
+	if !a.isWritableSkillPath(target) {
+		return false, fmt.Errorf("%w: only Vortex-managed skills inside Vortex data directory can be edited (host and ~/.agents skills are read-only)", domain.ErrInvalid)
 	}
 	if len(p.Content) > 512<<10 {
 		return false, fmt.Errorf("%w: SKILL.md exceeds 512 KiB limit", domain.ErrInvalid)
@@ -327,15 +320,35 @@ func resolveSkillMDPath(raw string) string {
 	return filepath.Join(filepath.Clean(p), "SKILL.md")
 }
 
-func (a *App) isAllowedSkillPath(skillMD string) bool {
-	if !strings.EqualFold(filepath.Base(skillMD), "SKILL.md") {
+// isWritableSkillPath enforces strict 0-intrusion: Vortex may ONLY edit SKILL.md
+// files residing strictly inside <a.dataDir>/extensions/ (never host or ~/.agents).
+func (a *App) isWritableSkillPath(skillMD string) bool {
+	if !strings.EqualFold(filepath.Base(skillMD), "SKILL.md") || strings.TrimSpace(a.dataDir) == "" {
 		return false
 	}
-	home, _ := os.UserHomeDir()
-	allowedRoots := []string{
+	cleanTarget := filepath.Clean(skillMD)
+	writableRoots := []string{
 		filepath.Join(a.dataDir, "extensions", "skills"),
 		filepath.Join(a.dataDir, "extensions", "plugins"),
 	}
+	for _, root := range writableRoots {
+		rel, err := filepath.Rel(filepath.Clean(root), cleanTarget)
+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) isReadableSkillPath(skillMD string) bool {
+	if !strings.EqualFold(filepath.Base(skillMD), "SKILL.md") {
+		return false
+	}
+	if a.isWritableSkillPath(skillMD) {
+		return true
+	}
+	home, _ := os.UserHomeDir()
+	var allowedRoots []string
 	for _, r := range extensions.SharedAgentsRoots(home) {
 		allowedRoots = append(allowedRoots, filepath.Join(r, "skills"), filepath.Join(r, "plugins"))
 	}
@@ -379,7 +392,13 @@ func (a *App) testExtensionHook(ctx context.Context, p TestHookParams) domain.Ho
 
 func (a *App) materializeProfile(t domain.Thread, cfg domain.RuntimeConfig) *agent.RuntimeProfile {
 	if t.Role == "title" || t.Role == "reviewer" {
-		return nil
+		noPersist := t.Role == "title" || strings.TrimSpace(t.ProviderID) == ""
+		profile, err := extensions.MaterializeEphemeral(a.dataDir, "", t.Runtime, cfg.Env, noPersist)
+		if err != nil {
+			slog.Warn("materialize ephemeral runtime isolation profile failed", "runtime", t.Runtime, "role", t.Role, "error", err)
+			return nil
+		}
+		return profile
 	}
 	extSettings := a.extensionSettings()
 	projectPath := t.Worktree
@@ -402,10 +421,14 @@ func (a *App) materializeProfile(t domain.Thread, cfg domain.RuntimeConfig) *age
 		ComputerUseEnabled: rtSettings.ComputerUse.Enabled,
 		EnableDesktopGuard: true,
 		CodexExe:           rtSettings.ConfigFor("codex").Executable,
+		ConfigEnv:          cfg.Env,
 	})
 	if err != nil {
 		slog.Warn("materialize runtime isolation profile failed, falling back", "runtime", t.Runtime, "error", err)
 		return nil
+	}
+	if strings.EqualFold(t.Runtime, "agy") && strings.TrimSpace(a.dataDir) != "" {
+		agy.RegisterIsolatedBrainRoot(filepath.Join(a.dataDir, "runtime-profiles", "agy", "state", "brain"))
 	}
 	return profile
 }

@@ -7,19 +7,41 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"vortex/internal/app"
 	"vortex/internal/domain"
+	"vortex/internal/ui/kubai"
 )
 
 type messageLaunch struct {
 	runID           string
+	steerText       string
 	acceptedAt      time.Time
 	startedAt       time.Time
 	lift            float32
 	hasMedia        bool
 	expectImmediate bool
+	isSteer         bool
+	previewText     string
+	attCount        int
+	skillCount      int
+	originRect      ui.Rect
+	targetRect      ui.Rect
+	hasOrigin       bool
+	hasTarget       bool
+	liveProg        float32
+}
+
+type messageLaunchOpts struct {
+	runID           string
+	steerText       string
+	hasMedia        bool
+	expectImmediate bool
+	isSteer         bool
+	previewText     string
+	attCount        int
+	skillCount      int
+	originRect      ui.Rect
 }
 
 type queuePromoteAnim struct {
@@ -28,17 +50,17 @@ type queuePromoteAnim struct {
 }
 
 const (
-	messageFadeDuration   = 120 * time.Millisecond
-	messageLaunchDuration = 300 * time.Millisecond
-	mediaFadeDuration     = 160 * time.Millisecond
-	mediaLaunchDuration   = 340 * time.Millisecond
+	messageFadeDuration   = 110 * time.Millisecond
+	messageLaunchDuration = 360 * time.Millisecond
+	mediaFadeDuration     = 140 * time.Millisecond
+	mediaLaunchDuration   = 360 * time.Millisecond
 	queuePromoteDuration  = 360 * time.Millisecond
 )
 
-// Crisp high-velocity launch for text bubbles, and critically-damped zero-overshoot
-// unfurl for heavier media/image bubbles so images never wobble or clip behind the composer.
+// Smooth monotonic ease curves: fast launch out of the composer input box and
+// critically-damped zero-overshoot deceleration straight into the message's slot.
 var (
-	messageLaunchEase = ui.CubicBezier(0.16, 1.02, 0.28, 1.0)
+	messageLaunchEase = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
 	mediaLaunchEase   = ui.CubicBezier(0.20, 0.96, 0.28, 1.0)
 	messageScaleEase  = ui.CubicBezier(0.16, 1.0, 0.30, 1.0)
 	queuePromoteEase  = ui.CubicBezier(0.16, 1.0, 0.30, 1.0)
@@ -49,11 +71,34 @@ func (v *sessionView) markMessageSent(runID string) {
 }
 
 func (v *sessionView) markMessageSentWithOptions(runID string, hasMedia, expectImmediate bool) {
-	v.sentMessage = messageLaunch{
+	v.markMessageSentWithTrajectory(messageLaunchOpts{
 		runID:           runID,
-		acceptedAt:      time.Now(),
 		hasMedia:        hasMedia,
 		expectImmediate: expectImmediate,
+		originRect:      v.composerInputRect,
+	})
+}
+
+func (v *sessionView) markMessageSentWithTrajectory(opts messageLaunchOpts) {
+	preview := strings.TrimSpace(opts.previewText)
+	if preview != "" {
+		preview = strings.Join(strings.Fields(preview), " ")
+		if runes := []rune(preview); len(runes) > 96 {
+			preview = string(runes[:95]) + "…"
+		}
+	}
+	v.sentMessage = messageLaunch{
+		runID:           opts.runID,
+		steerText:       strings.TrimSpace(opts.steerText),
+		acceptedAt:      time.Now(),
+		hasMedia:        opts.hasMedia,
+		expectImmediate: opts.expectImmediate,
+		isSteer:         opts.isSteer,
+		previewText:     preview,
+		attCount:        opts.attCount,
+		skillCount:      opts.skillCount,
+		originRect:      opts.originRect,
+		hasOrigin:       opts.originRect.W > 4 && opts.originRect.H > 4,
 	}
 	if len(v.history) == 0 {
 		v.historySeeded = true
@@ -97,18 +142,33 @@ func (v *sessionView) sentMessageIsLatest(queued []domain.Run) bool {
 	return false
 }
 
-// animateSentMessage drives a silky native-VSync (120Hz) send launch from the composer
-// into either the queued stack or the conversation timeline, settling strictly to 0 FPS.
-// Returns (active, progress) so callers can optionally apply a subtle landing rim sheen.
+// animateSentMessage drives a silky native-VSync (120Hz) curved trajectory launch from the
+// composer input box directly to the destination message bubble, settling strictly to 0 FPS.
+// Returns (active, progress) so callers can coordinate handoff opacity & landing rim sheen.
 func (v *sessionView) animateSentMessage(c *ui.Context, bubble ui.Element, runID string) (bool, float32) {
 	launch := &v.sentMessage
-	if runID == "" || runID != launch.runID || launch.acceptedAt.IsZero() {
+	match := !launch.isSteer && runID != "" && runID == launch.runID && !launch.acceptedAt.IsZero()
+	return v.animateSentBubble(c, bubble, match)
+}
+
+// animateSentSteer drives the composer-to-message trajectory launch for a mid-turn steer bubble.
+func (v *sessionView) animateSentSteer(c *ui.Context, bubble ui.Element, runID, text string) (bool, float32) {
+	launch := &v.sentMessage
+	match := launch.isSteer && runID != "" && runID == launch.runID && !launch.acceptedAt.IsZero() &&
+		(launch.steerText == "" || strings.TrimSpace(text) == launch.steerText)
+	return v.animateSentBubble(c, bubble, match)
+}
+
+func (v *sessionView) animateSentBubble(c *ui.Context, bubble ui.Element, match bool) (bool, float32) {
+	launch := &v.sentMessage
+	if !match {
 		return false, 1
 	}
 	if launch.startedAt.IsZero() {
 		// A send can arrive while its session or queue is hidden.
-		if time.Since(launch.acceptedAt) > time.Second {
+		if time.Since(launch.acceptedAt) > 1500*time.Millisecond {
 			launch.acceptedAt = time.Time{}
+			launch.hasTarget = false
 			return false, 1
 		}
 		launch.startedAt = c.Now()
@@ -128,31 +188,241 @@ func (v *sessionView) animateSentMessage(c *ui.Context, bubble ui.Element, runID
 	if elapsed >= duration {
 		launch.acceptedAt = time.Time{}
 		launch.startedAt = time.Time{}
+		launch.hasTarget = false
+		launch.liveProg = 1
 		return false, 1
 	}
 
 	raw := clamp01(float32(elapsed) / float32(duration))
+	launch.liveProg = raw
+	if lb := bubble.LayoutBounds(); lb.W > 2 && lb.H > 2 {
+		launch.targetRect = lb
+		launch.hasTarget = true
+	}
+
+	if reduce {
+		fade := clamp01(float32(elapsed) / float32(fadeDur))
+		bubble.Opacity(ui.EaseOut(fade))
+		c.AnimationFrame()
+		return true, raw
+	}
+
 	fade := clamp01(float32(elapsed) / float32(fadeDur))
-	bubble.Opacity(ui.EaseOut(fade))
-	if !reduce {
-		scaleT := messageScaleEase(raw)
+	bubble.Opacity(0.18 + 0.82*ui.EaseOut(fade))
+	scaleT := messageScaleEase(raw)
+
+	if launch.hasOrigin && launch.hasTarget {
+		// Physically fly the real message bubble straight upward along the vertical launch track
+		// from composer top-right -> destination bubble resting slot (zero sideways drift, zero tilt).
+		p0, p1, p2 := evalSendTrajectory(launch.originRect, launch.targetRect, 0)
+		var travel float32
 		if launch.hasMedia {
-			// Anchor image bubble to bottom-right so its right edge stays locked flush to the lane
-			// while gently unfurling upward out of the composer with zero bounce/overshoot.
-			travel := mediaLaunchEase(raw)
-			scale := 0.94 + 0.06*scaleT
-			dy := 42 * (1 - travel)
-			bubble.TransformOrigin(0.90, 1.0).Translate(0, dy).Scale(scale, scale)
+			travel = mediaLaunchEase(raw)
 		} else {
-			travel := messageLaunchEase(raw)
-			scale := 0.92 + 0.08*scaleT
-			dy := (52 + launch.lift) * (1 - travel)
-			dx := 4 * (1 - scaleT)
-			bubble.TransformOrigin(0.92, 0.94).Translate(dx, dy).Scale(scale, scale)
+			travel = messageLaunchEase(raw)
 		}
+		curX, curY := quadBezierPoint(p0, p1, p2, travel)
+		dx := curX - p2[0]
+		dy := curY - p2[1]
+		scale := 0.94 + 0.06*scaleT
+		bubble.TransformOrigin(0.92, 1.0).Translate(dx, dy).Scale(scale, scale)
+		c.AnimationFrame()
+		return true, raw
+	}
+
+	// Frame-0 / fallback path before targetRect or composerInputRect finishes its first layout.
+	if launch.hasMedia {
+		travel := mediaLaunchEase(raw)
+		scale := 0.94 + 0.06*scaleT
+		dy := 48 * (1 - travel)
+		bubble.TransformOrigin(0.92, 1.0).Translate(0, dy).Scale(scale, scale)
+	} else {
+		travel := messageLaunchEase(raw)
+		scale := 0.94 + 0.06*scaleT
+		dy := (56 + launch.lift) * (1 - travel)
+		bubble.TransformOrigin(0.92, 1.0).Translate(0, dy).Scale(scale, scale)
 	}
 	c.AnimationFrame()
 	return true, raw
+}
+
+// evalSendTrajectory computes a strictly straight vertical upward launch trajectory from the
+// right side of the composer input box (P0, above the send button) directly up to the
+// bottom-right edge of the destination message bubble (P2), with zero horizontal drift or overshoot.
+func evalSendTrajectory(origin, target ui.Rect, convW float32) (p0, p1, p2 [2]float32) {
+	rightInset := min(float32(22), target.W*0.35)
+	trackX := target.X + target.W - rightInset
+	if origin.W > 32 {
+		trackX = clampF32(trackX, origin.X+16, origin.X+origin.W-16)
+	}
+	if convW > 64 {
+		trackX = clampF32(trackX, 20, convW-20)
+	}
+
+	oy := origin.Y + min(origin.H*0.28, 16)
+	ty := target.Y + target.H
+
+	// Guarantee a clear vertical upward launch stroke when target sits just above the composer.
+	if oy-ty < 54 {
+		oy = ty + 54
+	}
+
+	p0 = [2]float32{trackX, oy}
+	p2 = [2]float32{trackX, ty}
+	p1 = [2]float32{trackX, (oy + ty) * 0.5}
+	return p0, p1, p2
+}
+
+func quadBezierPoint(p0, p1, p2 [2]float32, u float32) (float32, float32) {
+	inv := 1 - u
+	x := inv*inv*p0[0] + 2*inv*u*p1[0] + u*u*p2[0]
+	y := inv*inv*p0[1] + 2*inv*u*p1[1] + u*u*p2[1]
+	return x, y
+}
+
+// sentMessageTrajectoryOverlay paints the theme-adaptive luminous curved trajectory ribbon,
+// composer takeoff ring, and bubble landing halo connecting the composer input box to the
+// flying message bubble's live position. Zero particles; strictly 0 FPS once landed.
+func (s *desktop) sentMessageTrajectoryOverlay(c *ui.Context, p palette, v *sessionView, conv ui.Element) {
+	if v == nil || c.Preferences().ReduceMotion || s.prefs.ReduceMotion {
+		return
+	}
+	launch := &v.sentMessage
+	if launch.acceptedAt.IsZero() || !launch.hasOrigin {
+		return
+	}
+	convRect := conv.LayoutBounds()
+	if convRect.W <= 4 || convRect.H <= 4 {
+		return
+	}
+	dur := messageLaunchDuration
+	if launch.hasMedia {
+		dur = mediaLaunchDuration
+	}
+	var raw float32
+	if !launch.startedAt.IsZero() {
+		elapsed := c.Now().Sub(launch.startedAt)
+		if elapsed >= dur {
+			return
+		}
+		raw = clamp01(float32(elapsed) / float32(dur))
+	} else {
+		if time.Since(launch.acceptedAt) > 1500*time.Millisecond {
+			return
+		}
+		raw = 0
+		c.AnimationFrame()
+	}
+
+	localOrigin := ui.Rect{
+		X: launch.originRect.X - convRect.X,
+		Y: launch.originRect.Y - convRect.Y,
+		W: launch.originRect.W,
+		H: launch.originRect.H,
+	}
+	cols := resolveKubaiThemeColors(p, p.Dark, phaseThinking)
+	if launch.isSteer {
+		cols = resolveKubaiThemeColors(p, p.Dark, phaseToolShell)
+	}
+
+	overlayLayer := ui.Box(c.Key("send-trajectory-layer")).Absolute().Fill().PassThrough()
+	if !launch.hasTarget {
+		overlayLayer.Draw(func(pt *ui.Painter, r ui.Rect) {
+			ox := r.X + localOrigin.X + max(localOrigin.W-22, localOrigin.W*0.5)
+			oy := r.Y + localOrigin.Y + min(localOrigin.H*0.28, 16)
+			rad := float32(7)
+			pt.Stroke(ui.Rect{X: ox - rad, Y: oy - rad, W: rad * 2, H: rad * 2}, cols.Primary.Alpha(0.45), rad, 1.5)
+		})
+		return
+	}
+
+	localTarget := ui.Rect{
+		X: launch.targetRect.X - convRect.X,
+		Y: launch.targetRect.Y - convRect.Y,
+		W: launch.targetRect.W,
+		H: launch.targetRect.H,
+	}
+
+	var travel float32
+	if launch.hasMedia {
+		travel = mediaLaunchEase(raw)
+	} else {
+		travel = messageLaunchEase(raw)
+	}
+	p0, p1, p2 := evalSendTrajectory(localOrigin, localTarget, convRect.W)
+
+	// Theme-adaptive luminous straight vertical trajectory beam + takeoff & landing accents (ZERO particles).
+	overlayLayer.Draw(func(pt *ui.Painter, r ui.Rect) {
+		offX, offY := r.X, r.Y
+		ap0 := [2]float32{offX + p0[0], offY + p0[1]}
+		ap1 := [2]float32{offX + p1[0], offY + p1[1]}
+		ap2 := [2]float32{offX + p2[0], offY + p2[1]}
+
+		// 1. Composer right-side takeoff anchor ring (expands & fades out cleanly over first 42% of flight)
+		if raw < 0.42 {
+			k := clamp01(raw / 0.42)
+			ek := ui.EaseOut(k)
+			ringR := 4.5 + ek*12.5
+			ringA := (1 - ek) * 0.52
+			pt.Stroke(ui.Rect{X: ap0[0] - ringR, Y: ap0[1] - ringR, W: ringR * 2, H: ringR * 2}, cols.Primary.Alpha(ringA), ringR, 1.5)
+		}
+
+		// 2. Smooth tapered straight vertical trajectory ribbon rising directly into the bubble's bottom-right edge
+		uHead := travel
+		uTail := clamp01(travel*1.22 - 0.56)
+		if raw > 0.68 {
+			catchUp := clamp01((raw - 0.68) / 0.32)
+			uTail = uTail + (uHead-uTail)*ui.EaseInOut(catchUp)
+		}
+		trailFade := float32(1)
+		if raw > 0.72 {
+			trailFade = 1 - clamp01((raw-0.72)/0.28)
+		}
+		if uHead-uTail > 0.015 && trailFade > 0.01 {
+			const steps = 20
+			pts := make([][2]float32, steps+1)
+			for i := 0; i <= steps; i++ {
+				u := uTail + (uHead-uTail)*float32(i)/float32(steps)
+				px, py := quadBezierPoint(ap0, ap1, ap2, u)
+				pts[i] = [2]float32{px, py}
+			}
+			// Soft vertical ambient glow
+			pt.StrokePolyline(pts, 6.2, cols.Primary.Alpha(0.18*trailFade))
+			// Tapered luminous gradient shaft (Primary -> Secondary toward rising bubble)
+			for i := 0; i < steps; i++ {
+				frac := float32(i+1) / float32(steps)
+				segCol := cols.Primary.Mix(cols.Secondary, frac)
+				segW := 1.0 + 2.2*frac
+				segA := frac * frac * 0.86 * trailFade
+				pt.Line(pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1], segW, segCol.Alpha(segA))
+				if frac > 0.40 {
+					coreA := ((frac - 0.40) / 0.60) * 0.62 * trailFade
+					pt.Line(pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1], 1.0, ui.RGBA(255, 255, 255, coreA))
+				}
+			}
+			// Crisp upward tip glow right under the rising bubble's bottom-right edge
+			head := pts[steps]
+			var tipGlow ui.Path
+			pt.FillPath(tipGlow.Circle(head[0], head[1], 4.2), cols.Secondary.Alpha(0.28*trailFade))
+			var tipCore ui.Path
+			pt.FillPath(tipCore.Circle(head[0], head[1], 1.9), cols.Primary.Mix(ui.Hex("#FFFFFF"), 0.55).Alpha(0.82*trailFade))
+		}
+
+		// 3. Subtle landing rim halo locking onto the destination message bubble (0.72 -> 1.0)
+		if raw > 0.72 {
+			lk := clamp01((raw - 0.72) / 0.28)
+			ek := ui.EaseOut(lk)
+			pad := ek * 5.0
+			la := (1 - ek) * 0.52
+			haloR := ui.Rect{
+				X: offX + localTarget.X - pad,
+				Y: offY + localTarget.Y - pad,
+				W: localTarget.W + pad*2,
+				H: localTarget.H + pad*2,
+			}
+			pt.Stroke(haloR, cols.Primary.Mix(cols.Secondary, 0.45).Alpha(la), 18+pad*0.4, 1.5)
+		}
+	})
 }
 
 // syncQueuePromotions tracks runs observed in domain.Queued and starts a smooth
@@ -234,6 +504,9 @@ func (s *desktop) syncQueuePromotions(c *ui.Context, v *sessionView, queued []do
 				v.knownQueuePromoted = make(map[string]struct{}, 8)
 			}
 			v.knownQueuePromoted[e.ID] = struct{}{}
+			if v.sentMessage.isSteer && !v.sentMessage.acceptedAt.IsZero() && v.sentMessage.runID == e.RunID {
+				continue
+			}
 			if v.queuePromotions == nil {
 				v.queuePromotions = make(map[string]*queuePromoteAnim, 4)
 			}
@@ -425,7 +698,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 						if dragOver && p.Nebula {
 							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
 								Background(p.Accent.Alpha(0.11)).Border(1, p.Accent.Alpha(0.45)).Children(func() {
-								ui.Icon(c, lucide.Upload()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								ui.Icon(c, kubai.Upload()).FontSize(13).TextColor(p.Accent).Shrink(0)
 								ui.Text(c, s.tr("Drop to attach files (paste or drag supported)")).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
 							})
 						}
@@ -472,6 +745,11 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 						if v.slashMenu.refocusInput {
 							v.slashMenu.refocusInput = false
 							in.Focus()
+						}
+						if r := in.LayoutBounds(); r.W > 4 && r.H > 4 {
+							v.composerInputRect = r
+						} else if r := card.LayoutBounds(); r.W > 4 && r.H > 4 {
+							v.composerInputRect = r
 						}
 
 						// Toolbar order (R-38 + Q-03): [Attachment] [Speed] [Permission] [Commands] — Spacer — [Context] [Model Capsule] [Send]
@@ -608,7 +886,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 										sqCol = p.Danger
 									}
 									if stopping {
-										spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(14).TextColor(sqCol)
+										spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(14).TextColor(sqCol)
 										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 									} else {
 										ui.Box(c).Size(9, 9).Radius(2).Background(sqCol)
@@ -628,7 +906,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 											steerBtn.Background(p.AccentSurface).BorderColor(p.Accent.Alpha(0.42))
 										}
 										steerBtn.Children(func() {
-											ui.Icon(c, lucide.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
+											ui.Icon(c, kubai.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
 											ui.Text(c, s.tr("Steer short")).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
 										}).OnClick(func() { s.steer(t.ID, activeRun.ID) })
 										overlay.Tooltip(c, steerBtn, s.tr("Inject as steering message into active turn"), overlay.TooltipProps{Hotkey: "alt+enter"})
@@ -652,7 +930,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 									}
 									stopBtn.Children(func() {
 										if stopping {
-											spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(13.5).TextColor(p.Danger)
+											spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(13.5).TextColor(p.Danger)
 											spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 										} else {
 											ui.Box(c).Size(9, 9).Radius(2).Background(p.Danger)
@@ -676,10 +954,10 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 								styleComposerSendButton(sendBtn, p, disabled, sendRad)
 								sendBtn.Children(func() {
 									if v.sending {
-										spin := ui.Icon(c, lucide.LoaderCircle()).FontSize(15)
+										spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(15)
 										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 									} else {
-										ui.Icon(c, lucide.ArrowUp()).FontSize(15)
+										ui.Icon(c, kubai.ArrowUp()).FontSize(15)
 									}
 								}).OnClick(func() {
 									if !s.tryExecuteHostSlashCommand(sessSlashTarget) {

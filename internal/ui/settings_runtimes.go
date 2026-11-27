@@ -10,7 +10,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/app"
@@ -30,7 +30,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 		s.tr("Configure local Agent CLIs, installation, default permissions, models, and thinking levels."),
 		func() {
 			if !narrow {
-				settingsGlassButton(c, p, "settings-probe-top", s.tr("Refresh status"), lucide.RefreshCw(), true, s.probing, false, func() {
+				settingsGlassButton(c, p, "settings-probe-top", s.tr("Refresh status"), kubai.RefreshCw(), true, s.probing, false, func() {
 					s.refreshRuntimeStatusFromSettings(rt)
 				})
 			}
@@ -40,7 +40,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 	if len(regRTs) > 5 {
 		ui.Row(c).FillWidth().Height(34).Padding(0, 10, 0, 12).Gap(7).Radius(9).AlignItems(ui.Center).
 			Background(p.Surface).Border(1, p.Border).Children(func() {
-			ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
+			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 			ui.TextInputBase(c.Key("settings-agent-search"), &s.settingsRuntimeQuery).
 				Placeholder(s.tr("Search agents…")).PlaceholderColor(p.TextSubtle).
 				Label(s.tr("Search agents…")).FontSize(12.5).TextColor(p.Text).FocusRing(false).
@@ -52,7 +52,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 					clr.Background(p.SurfaceHover)
 				}
 				clr.Children(func() {
-					ui.Icon(c, lucide.X()).FontSize(11.5).TextColor(p.TextSubtle)
+					ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextSubtle)
 				}).OnClick(func() { s.settingsRuntimeQuery = "" })
 			}
 		})
@@ -118,7 +118,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 						case info.Available && info.UpdateAvailable && info.LatestVersion != "":
 							ui.Row(c).Height(16).Padding(0, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
 								Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-								ui.Icon(c, lucide.ArrowUp()).FontSize(9.5).TextColor(p.Accent)
+								ui.Icon(c, kubai.ArrowUp()).FontSize(9.5).TextColor(p.Accent)
 							})
 						case info.Available:
 							ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
@@ -346,7 +346,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							if info.Available && info.LatestVersion != "" && !info.UpdateAvailable && job.State != app.InstallRunning {
 								ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
 									Background(p.Surface).Children(func() {
-									ui.Icon(c, lucide.Check()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+									ui.Icon(c, kubai.Check()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
 									ui.Text(c, s.tr("Up to date")).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 								})
 							}
@@ -375,7 +375,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 					lobeBtn(c, p, "cancel-install-"+rt, cancelLbl, btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
-						Icon:    lucide.X(),
+						Icon:    kubai.X(),
 						Danger:  true,
 					}).OnClick(func() { s.cancelInstall(rt) })
 				case !info.Available:
@@ -670,13 +670,13 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 					lobeBtn(c, p, "browse-exe-"+rt, s.tr("Browse…"), btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
-						Icon:    lucide.FolderOpen(),
+						Icon:    kubai.FolderOpen(),
 					}).OnClick(func() { s.pickExecutable(rt) })
 					if strings.TrimSpace(exeVal) != "" {
 						lobeBtn(c, p, "clear-exe-"+rt, "", btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
-							Icon:    lucide.RotateCcw(),
+							Icon:    kubai.RotateCcw(),
 						}).OnClick(func() {
 							updated := s.settingsDraft.ConfigFor(rt)
 							updated.Executable = ""
@@ -734,7 +734,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 					Expanded(envOpen).FillWidth().Height(30).Gap(7).Justify(ui.Start).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer)
 				hdr.Children(func() {
-					ui.Icon(c, lucide.ChevronRight()).FontSize(14).TextColor(p.IconMuted).Shrink(0).Rotate(90 * envProg)
+					ui.Icon(c, kubai.ChevronRight()).FontSize(14).TextColor(p.IconMuted).Shrink(0).Rotate(90 * envProg)
 					ui.Text(c, s.tr("Custom environment variables")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1)
 					if len(parsedEnv) > 0 {
 						ui.Text(c, fmt.Sprintf("%d", len(parsedEnv))).Font(p.CodeFont).FontFeatures("tnum").
@@ -799,9 +799,9 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 				}
 				accRow.Children(func() {
 					ui.Row(c).Grow(1).MinWidth(0).Gap(11).AlignItems(ui.Center).Children(func() {
-						tileBg, tileBd, tileFg, ic := p.SuccessSurface, p.Success.Alpha(0.24), p.Success, lucide.UserCheck()
+						tileBg, tileBd, tileFg, ic := p.SuccessSurface, p.Success.Alpha(0.24), p.Success, kubai.UserCheck()
 						if !acc.LoggedIn {
-							tileBg, tileBd, tileFg, ic = p.WarningSurface, p.Warning.Alpha(0.24), p.Warning, lucide.UserX()
+							tileBg, tileBd, tileFg, ic = p.WarningSurface, p.Warning.Alpha(0.24), p.Warning, kubai.UserX()
 						}
 						ui.Box(c).Size(32, 32).Radius(8).Center().Shrink(0).
 							Background(tileBg).Border(1, tileBd).Children(func() {
@@ -855,13 +855,13 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 							if quota != nil && quota.Unlimited {
 								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 									Background(p.SuccessSurface).Children(func() {
-									ui.Icon(c, lucide.Sparkles()).FontSize(12).TextColor(p.Success).Shrink(0)
+									ui.Icon(c, kubai.Sparkles()).FontSize(12).TextColor(p.Success).Shrink(0)
 									ui.Text(c, s.tr("Unlimited")).FontSize(11.5).FontWeight(580).TextColor(p.Success).SingleLine()
 								})
 							} else if quota != nil && quota.Credits != "" {
 								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Icon(c, lucide.Coins()).FontSize(12).TextColor(p.Accent).Shrink(0)
+									ui.Icon(c, kubai.Coins()).FontSize(12).TextColor(p.Accent).Shrink(0)
 									ui.Text(c, s.tr("Credits")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 									ui.Text(c, quota.Credits).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
 								})
@@ -869,7 +869,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 							if quota != nil && quota.ResetCredits > 0 {
 								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Icon(c, lucide.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+									ui.Icon(c, kubai.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
 									ui.Text(c, fmt.Sprintf("%s ×%d", s.tr("Quota resets"), quota.ResetCredits)).
 										Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 								})
@@ -879,7 +879,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 								if probingRT {
 									refLbl = s.queryingShortLabel()
 								}
-								settingsGlassButton(c, p, "settings-agy-refresh-quota", refLbl, lucide.RefreshCw(), true, probingRT, false, func() {
+								settingsGlassButton(c, p, "settings-agy-refresh-quota", refLbl, kubai.RefreshCw(), true, probingRT, false, func() {
 									s.probeManualQuota("agy")
 								})
 							}
@@ -937,7 +937,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						ui.Column(c.Key(fmt.Sprintf("quota-grp-%s-%d", rt, gi))).FillWidth().Gap(8).Children(func() {
 							if showGroupHeaders && grp.name != "" {
 								ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, lucide.Layers()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+									ui.Icon(c, kubai.Layers()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 									ui.Text(c, s.tr(grp.name)).FontSize(12).FontWeight(600).TextColor(p.TextMuted).SingleLine()
 								})
 							}
@@ -962,7 +962,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 
 			if showTokenNote {
 				ui.Row(c).FillWidth().Padding(11, 18).Gap(7).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, lucide.Info()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.Info()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 					ui.Text(c, s.tr("No fixed quota window reported for custom endpoint / token auth.")).
 						FontSize(12).TextColor(p.TextSubtle).Grow(1).MinWidth(0)
 				})
@@ -978,7 +978,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 							if probingRT {
 								icCol = p.Accent
 							}
-							s.quotaSpinnerIcon(c, cardHost, "rt-agy-prompt-spin", 13, icCol, probingRT, lucide.Gauge(), reduceMotion)
+							s.quotaSpinnerIcon(c, cardHost, "rt-agy-prompt-spin", 13, icCol, probingRT, kubai.Gauge(), reduceMotion)
 							promptTxt := s.tr("Quota syncs on startup and randomly as tasks progress.")
 							txtCol := p.TextMuted
 							if probingRT {
@@ -991,7 +991,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						if probingRT {
 							chkLbl = s.queryingShortLabel()
 						}
-						settingsGlassButton(c, p, "settings-agy-check-quota", chkLbl, lucide.RefreshCw(), true, probingRT, false, func() {
+						settingsGlassButton(c, p, "settings-agy-check-quota", chkLbl, kubai.RefreshCw(), true, probingRT, false, func() {
 							s.probeManualQuota("agy")
 						})
 					})
@@ -1000,7 +1000,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 				// Smooth querying status row while fetching initial quota for non-AGY providers
 				s.animatedDisclosureOn(c, cardHost, "rt-other-probing-"+rt, !hasBuckets && probingRT, reduceMotion, func() {
 					ui.Row(c).FillWidth().Padding(12, 18).Gap(8).AlignItems(ui.Center).Children(func() {
-						s.quotaSpinnerIcon(c, cardHost, "rt-other-probe-spin-"+rt, 13, p.Accent, true, lucide.Gauge(), reduceMotion)
+						s.quotaSpinnerIcon(c, cardHost, "rt-other-probe-spin-"+rt, 13, p.Accent, true, kubai.Gauge(), reduceMotion)
 						ui.Text(c, s.queryingQuotaLabel()).FontSize(12).TextColor(p.Accent).Grow(1).MinWidth(0)
 					})
 				})
@@ -1057,7 +1057,7 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 			ui.Spacer(c)
 			if resetStr := s.formatQuotaReset(b.ResetsAt); resetStr != "" {
 				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Icon(c, lucide.Clock()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+					ui.Icon(c, kubai.Clock()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
 					ui.Text(c, resetStr).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted).SingleLine()
 				})
 			}
@@ -1082,14 +1082,14 @@ func (s *desktop) installMethodLabel(method string) string {
 
 func (s *desktop) installActionButtons(c *ui.Context, p palette, rt string, opts []app.InstallOption, installed bool, latestVer string) {
 	label := s.tr("Install now")
-	icon := lucide.Download()
+	icon := kubai.Download()
 	variant := action.Primary
 	if installed {
 		label = s.tr("Update")
 		if latestVer != "" {
 			label = s.tr("Update to") + " v" + latestVer
 		}
-		icon = lucide.ArrowUpCircle()
+		icon = kubai.ArrowUpCircle()
 		variant = action.Primary
 	}
 	ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -1113,7 +1113,7 @@ func (s *desktop) installActionButtons(c *ui.Context, p palette, rt string, opts
 				menuItems = append(menuItems, overlay.MenuItem{
 					Key:      o.ID,
 					Label:    lbl,
-					Icon:     lucide.Download(),
+					Icon:     kubai.Download(),
 					Disabled: !o.Available,
 				})
 			}
@@ -1124,7 +1124,7 @@ func (s *desktop) installActionButtons(c *ui.Context, p palette, rt string, opts
 					trigger.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
 				}
 				trigger.Children(func() {
-					ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.TextMuted)
+					ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.TextMuted)
 				})
 			})
 			if chosen != "" {
@@ -1170,11 +1170,11 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 			case app.InstallRunning:
 				feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
 			case app.InstallSucceeded:
-				ui.Icon(c, lucide.CircleCheck()).FontSize(15).TextColor(iconColor).Shrink(0)
+				ui.Icon(c, kubai.CircleCheck()).FontSize(15).TextColor(iconColor).Shrink(0)
 			case app.InstallFailed:
-				ui.Icon(c, lucide.TriangleAlert()).FontSize(15).TextColor(iconColor).Shrink(0)
+				ui.Icon(c, kubai.TriangleAlert()).FontSize(15).TextColor(iconColor).Shrink(0)
 			default:
-				ui.Icon(c, lucide.Info()).FontSize(15).TextColor(iconColor).Shrink(0)
+				ui.Icon(c, kubai.Info()).FontSize(15).TextColor(iconColor).Shrink(0)
 			}
 			ui.Text(c, headline).FontSize(12.5).FontWeight(560).TextColor(p.Text).Grow(1).MinWidth(0)
 
@@ -1182,7 +1182,7 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 				lobeBtn(c, p, "retry-install-"+rt, s.tr("Retry"), btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
-					Icon:    lucide.RefreshCw(),
+					Icon:    kubai.RefreshCw(),
 				}).OnClick(func() { s.startInstallAction(rt, job.Method, isUpdate) })
 			}
 			if job.State != app.InstallRunning {
@@ -1191,7 +1191,7 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 				if dismiss.Hovered() {
 					dismiss.Background(p.SurfaceHover)
 				}
-				dismiss.Children(func() { ui.Icon(c, lucide.X()).FontSize(12).TextColor(p.TextMuted) }).
+				dismiss.Children(func() { ui.Icon(c, kubai.X()).FontSize(12).TextColor(p.TextMuted) }).
 					OnClick(func() { s.dismissInstallJob(rt) })
 			}
 		})
@@ -1242,22 +1242,22 @@ func (s *desktop) settingsRuntimesFooter(c *ui.Context, p palette, padX, maxW fl
 			}
 
 			if p.Nebula {
-				nebulaSecondaryButton(c, p, "reset-rt-"+rt, s.tr("Reset"), lucide.RotateCcw(), 28, false, func() {
+				nebulaSecondaryButton(c, p, "reset-rt-"+rt, s.tr("Reset"), kubai.RotateCcw(), 28, false, func() {
 					s.resetRuntimeDraft(rt)
 				})
-				nebulaGradientButton(c, p, "save-runtime-settings", s.tr("Save & apply"), lucide.Save(), 28,
+				nebulaGradientButton(c, p, "save-runtime-settings", s.tr("Save & apply"), kubai.Save(), 28,
 					hasErr || s.settingsSaving || (!dirty && !s.settingsSaved && s.settingsLoaded), s.saveRuntimeSettings)
 			} else {
 				lobeBtn(c, p, "reset-rt-"+rt, s.tr("Reset"), btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
-					Icon:    lucide.RotateCcw(),
+					Icon:    kubai.RotateCcw(),
 				}).OnClick(func() { s.resetRuntimeDraft(rt) })
 
 				lobeBtn(c, p, "save-runtime-settings", s.tr("Save & apply"), btnOpts{
 					Variant:  action.Primary,
 					Size:     ltheme.Small,
-					Icon:     lucide.Save(),
+					Icon:     kubai.Save(),
 					Loading:  s.settingsSaving,
 					Disabled: hasErr || (!dirty && !s.settingsSaved && s.settingsLoaded),
 				}).OnClick(s.saveRuntimeSettings)
@@ -1281,25 +1281,25 @@ func (s *desktop) runtimeModeSpecs(rt string) []modeOptionSpec {
 				mode:  domain.ModeApprovalRequired,
 				title: s.tr("Supervised"),
 				desc:  s.tr("Read-only sandbox: Codex asks before editing files or running commands."),
-				icon:  lucide.Lock(),
+				icon:  kubai.Lock(),
 			},
 			{
 				mode:  domain.ModeAutoAcceptEdits,
 				title: s.tr("Auto-accept edits"),
 				desc:  s.tr("Workspace-write sandbox: auto-approves edits inside project; asks before commands or outside access."),
-				icon:  lucide.PenLine(),
+				icon:  kubai.PenLine(),
 			},
 			{
 				mode:  domain.ModeAuto,
 				title: s.tr("Auto"),
 				desc:  s.tr("Workspace-write sandbox: Codex auto-review approves routine actions and asks when unsure."),
-				icon:  lucide.ShieldCheck(),
+				icon:  kubai.ShieldCheck(),
 			},
 			{
 				mode:  domain.ModeFullAccess,
 				title: s.tr("Full access"),
 				desc:  s.tr("No sandbox: Codex runs commands and file edits without asking."),
-				icon:  lucide.ShieldOff(),
+				icon:  kubai.ShieldOff(),
 			},
 		}
 	case "claude":
@@ -1308,25 +1308,25 @@ func (s *desktop) runtimeModeSpecs(rt string) []modeOptionSpec {
 				mode:  domain.ModeApprovalRequired,
 				title: s.tr("Supervised"),
 				desc:  s.tr("Read-only plan mode: inspects code with Read, Glob, and Grep without editing files."),
-				icon:  lucide.Lock(),
+				icon:  kubai.Lock(),
 			},
 			{
 				mode:  domain.ModeAutoAcceptEdits,
 				title: s.tr("Auto-accept edits"),
 				desc:  s.tr("Auto-approves workspace file edits (acceptEdits); other actions remain restricted."),
-				icon:  lucide.PenLine(),
+				icon:  kubai.PenLine(),
 			},
 			{
 				mode:  domain.ModeAuto,
 				title: s.tr("Auto"),
 				desc:  s.tr("Claude auto mode: a classifier approves routine actions automatically."),
-				icon:  lucide.ShieldCheck(),
+				icon:  kubai.ShieldCheck(),
 			},
 			{
 				mode:  domain.ModeFullAccess,
 				title: s.tr("Full access"),
 				desc:  s.tr("Runs commands and edits without prompts. Independent Claude code reviewers always stay read-only."),
-				icon:  lucide.ShieldOff(),
+				icon:  kubai.ShieldOff(),
 			},
 		}
 	default: // agy
@@ -1335,25 +1335,25 @@ func (s *desktop) runtimeModeSpecs(rt string) []modeOptionSpec {
 				mode:  domain.ModeApprovalRequired,
 				title: s.tr("Supervised"),
 				desc:  s.tr("Follows CLI default policy without auto-approval."),
-				icon:  lucide.Lock(),
+				icon:  kubai.Lock(),
 			},
 			{
 				mode:  domain.ModeAutoAcceptEdits,
 				title: s.tr("Auto-accept edits"),
 				desc:  s.tr("Auto-approves file edits (accept-edits); other actions follow policy."),
-				icon:  lucide.PenLine(),
+				icon:  kubai.PenLine(),
 			},
 			{
 				mode:  domain.ModeAuto,
 				title: s.tr("Auto"),
 				desc:  s.tr("AGY auto mode: approves routine workspace edits and safe commands."),
-				icon:  lucide.ShieldCheck(),
+				icon:  kubai.ShieldCheck(),
 			},
 			{
 				mode:  domain.ModeFullAccess,
 				title: s.tr("Full access"),
 				desc:  s.tr("Allows commands and edits without confirmation prompts."),
-				icon:  lucide.ShieldOff(),
+				icon:  kubai.ShieldOff(),
 			},
 		}
 	}

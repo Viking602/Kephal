@@ -10,7 +10,7 @@ import (
 	"vortex/internal/tern"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -406,7 +406,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 		refreshLbl = "重新检测"
 	}
 	s.settingsPageHeader(c, p, title, subtitle, func() {
-		settingsGlassButton(c, p, "cli-term-refresh-btn", refreshLbl, lucide.RefreshCw(), false, s.cliTerm.loading, false, func() {
+		settingsGlassButton(c, p, "cli-term-refresh-btn", refreshLbl, kubai.RefreshCw(), false, s.cliTerm.loading, false, func() {
 			s.loadCLITerminalConfig(true)
 		})
 	})
@@ -477,14 +477,14 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 
 						card.Children(func() {
 							ui.Row(c).FillWidth().Height(20).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-								hostIcon := lucide.Terminal()
+								hostIcon := kubai.Terminal()
 								switch h.Kind {
 								case "builtin":
-									hostIcon = lucide.Sparkles()
+									hostIcon = kubai.Sparkles()
 								case "tern":
-									hostIcon = lucide.Layers()
+									hostIcon = kubai.Layers()
 								default:
-									hostIcon = lucide.AppWindow()
+									hostIcon = kubai.AppWindow()
 								}
 								icCol := p.IconMuted
 								if selected {
@@ -595,7 +595,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 						lobeBtn(c, p, "cli-host-extra-save", saveLbl, btnOpts{
 							Variant: action.Primary,
 							Size:    ltheme.Small,
-							Icon:    lucide.Check(),
+							Icon:    kubai.Check(),
 							Loading: s.cliTerm.saving,
 						}).OnClick(func() {
 							s.saveCLITerminalConfig(s.cliTerm.draft)
@@ -744,7 +744,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 						lobeBtn(c, p, "cli-shell-extra-save", saveLbl, btnOpts{
 							Variant: action.Primary,
 							Size:    ltheme.Small,
-							Icon:    lucide.Check(),
+							Icon:    kubai.Check(),
 							Loading: s.cliTerm.saving,
 						}).OnClick(func() {
 							s.saveCLITerminalConfig(s.cliTerm.draft)
@@ -772,7 +772,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 				if zh {
 					resetLbl = "恢复默认（内置 Ghostty VT + 系统默认 Shell）"
 				}
-				settingsGlassButton(c, p, "cli-term-reset-btn", resetLbl, lucide.RotateCcw(), false, false, false, func() {
+				settingsGlassButton(c, p, "cli-term-reset-btn", resetLbl, kubai.RotateCcw(), false, false, false, func() {
 					s.saveCLITerminalConfig(domain.DefaultCLITerminalConfig())
 				})
 				ui.Spacer(c)
@@ -786,7 +786,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 					lobeBtn(c, p, "cli-term-save-all", saveLbl, btnOpts{
 						Variant: action.Primary,
 						Size:    ltheme.Small,
-						Icon:    lucide.Check(),
+						Icon:    kubai.Check(),
 						Loading: s.cliTerm.saving,
 					}).OnClick(func() {
 						s.saveCLITerminalConfig(s.cliTerm.draft)

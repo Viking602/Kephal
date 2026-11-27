@@ -58,11 +58,7 @@ func (s *desktop) confirmRemoveProject(proj domain.Project) {
 	}
 	if s.projectHasActiveRun(proj.ID) {
 		msg := fmt.Sprintf(s.tr("Project %q still has an active running session. Stop it before removing."), proj.Name)
-		if s.settings {
-			s.pushWarningToast(msg)
-		} else {
-			s.notice = msg
-		}
+		s.pushWarningToast(msg)
 		return
 	}
 	count := s.projectThreadCount(proj.ID)

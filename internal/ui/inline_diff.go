@@ -149,7 +149,7 @@ func getCachedInlineDiff(entries []domain.Entry, fallbackFile string) []inlineDi
 }
 
 func parseEditEntriesForInlineDiff(entries []domain.Entry, fallbackFile string) []inlineDiffFile {
-	var out []inlineDiffFile
+	var rawFiles []inlineDiffFile
 	for _, entry := range entries {
 		fixed := strings.Trim(platform.RepairMojibake(entry.Text), "\r\n")
 		if strings.TrimSpace(fixed) == "" {
@@ -157,13 +157,60 @@ func parseEditEntriesForInlineDiff(entries []domain.Entry, fallbackFile string) 
 		}
 		if strings.HasPrefix(strings.TrimSpace(fixed), "{") {
 			if parsed := parseJSONEditIntoDiffFiles(fixed, fallbackFile); len(parsed) > 0 {
-				out = append(out, parsed...)
+				rawFiles = append(rawFiles, parsed...)
 				continue
 			}
 		}
 		if parsed := parseUnifiedDiffIntoFiles(fixed, fallbackFile); len(parsed) > 0 {
-			out = append(out, parsed...)
+			rawFiles = append(rawFiles, parsed...)
 		}
+	}
+	// Merge consecutive/multiple edit entries targeting the same file into one unified diff card
+	// so repeated edits to a file accumulate cleanly under a single header & summed +/- counter.
+	const maxMergedLines = 420
+	out := make([]inlineDiffFile, 0, len(rawFiles))
+	idxByKey := make(map[string]int, len(rawFiles))
+	for _, f := range rawFiles {
+		key := strings.ToLower(normalizeEditFileKey(f.FilePath))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(f.FileName))
+		}
+		if idx, ok := idxByKey[key]; ok && key != "" {
+			dst := &out[idx]
+			if len(f.FilePath) > len(dst.FilePath) {
+				dst.FilePath = f.FilePath
+			}
+			if dst.FileName == "" && f.FileName != "" {
+				dst.FileName = f.FileName
+			}
+			if dst.Lang == "" && f.Lang != "" {
+				dst.Lang = f.Lang
+			}
+			dst.Added += f.Added
+			dst.Removed += f.Removed
+			if len(f.Lines) > 0 && len(dst.Lines) < maxMergedLines {
+				if len(dst.Lines) > 0 && dst.Lines[len(dst.Lines)-1].Kind != diffLineMeta {
+					dst.Lines = append(dst.Lines, inlineDiffLine{Kind: diffLineMeta, Text: "···"})
+				}
+				rem := maxMergedLines - len(dst.Lines)
+				if len(f.Lines) > rem {
+					dst.Lines = append(dst.Lines, f.Lines[:rem]...)
+				} else {
+					dst.Lines = append(dst.Lines, f.Lines...)
+				}
+			}
+			if strings.TrimSpace(f.RawDiff) != "" {
+				if dst.RawDiff != "" {
+					dst.RawDiff += "\n"
+				}
+				dst.RawDiff += f.RawDiff
+			}
+			continue
+		}
+		if key != "" {
+			idxByKey[key] = len(out)
+		}
+		out = append(out, f)
 	}
 	// Compute intra-line highlight ranges for adjacent del/add pairs on every file.
 	for i := range out {

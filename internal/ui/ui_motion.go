@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 )
 
 const (
@@ -107,7 +107,7 @@ func (s *desktop) quotaSpinnerIcon(c *ui.Context, host ui.Element, key string, s
 		ui.Icon(c, idleIcon).FontSize(size).TextColor(col).Shrink(0)
 		return
 	}
-	ic := ui.Icon(c, lucide.LoaderCircle()).FontSize(size).TextColor(col).Shrink(0)
+	ic := ui.Icon(c, kubai.LoaderCircle()).FontSize(size).TextColor(col).Shrink(0)
 	if reduceMotion || s.themeWave.active {
 		return
 	}

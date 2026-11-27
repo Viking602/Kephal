@@ -52,13 +52,14 @@ type orbDotFrame struct {
 	hl         float32
 }
 
-// agentOrbOpts configures the Section 11 parameterized Thinking Orb widget.
+// agentOrbOpts configures Vortex's theme-adaptive Kubai Line animated status widget.
 type agentOrbOpts struct {
 	Effort        domain.EffortLevel
 	Dark          bool
+	Theme         palette
 	ReduceMotion  bool
 	DisableAura   bool
-	StartMark     bool // true: start from Logo mark before blooming
+	StartMark     bool
 	CoreScale     float32
 	OrbitRadius   float32
 	SatScale      float32
@@ -71,7 +72,6 @@ type agentOrbOpts struct {
 	FixedTime     float64 // >=0 forces deterministic time (for galleries/tests)
 	UseFixedTime  bool
 	// MorphFrom / MorphU render a frozen mid-transition frame (galleries/spec snapshots):
-	// with UseFixedTime and 0 < MorphU < 1, the orb shows MorphFrom re-forming into phase.
 	MorphFrom orbPhase
 	MorphU    float32
 }
@@ -80,21 +80,11 @@ type agentOrbWidgetState struct {
 	initialized bool
 	agentID     string
 	phase       orbPhase
-	count       int
+	prevPhase   orbPhase
 	simTime     float64
 	phaseStart  time.Time
 	lastTick    time.Time
-
-	fromDots   [maxOrbDots]orbDotFrame
-	curDots    [maxOrbDots]orbDotFrame
-	morphStart time.Time
-
-	slowFrames int
-	lowLoad    bool
-
-	// liveN is how many dots the last live (non-settled) frame painted; the settle
-	// contraction animates exactly those dots into the brand mark.
-	liveN int
+	morphStart  time.Time
 }
 
 func orbParticleBudgetBySize(size float32) int {
@@ -527,10 +517,10 @@ func computeSatellitePositions(
 }
 
 func paintOrbArc(pt *ui.Painter, cx, cy, rx, ry float32, startAng, sweepAng, strokeW float32, col ui.Color) {
-	if rx <= 1 || ry <= 1 {
+	if rx <= 1 || ry <= 1 || math.Abs(float64(sweepAng)) < 1e-4 {
 		return
 	}
-	steps := max(10, int(math.Abs(float64(sweepAng))*12))
+	steps := max(16, int(math.Abs(float64(sweepAng))*18))
 	var path ui.Path
 	for i := 0; i <= steps; i++ {
 		a := float64(startAng) + float64(sweepAng)*float64(i)/float64(steps)
@@ -542,7 +532,32 @@ func paintOrbArc(pt *ui.Painter, cx, cy, rx, ry float32, startAng, sweepAng, str
 			path.LineTo(x, y)
 		}
 	}
-	pt.StrokePath(&path, strokeW, col)
+	pt.StrokePath(path.Cap(ui.RoundCap), strokeW, col)
+}
+
+// kubaiMorphStageCurves computes silky two-stage icon morph choreography over u ∈ [0,1]:
+// outgoing glyph softly lifts, counter-rotates and compresses away (u ∈ [0, 0.50]), while
+// incoming glyph blooms smoothly into place with a delicate spring overshoot (u ∈ [0.30, 1.0]).
+func kubaiMorphStageCurves(u float32) (outOp, outScale, outDYFrac, outRot, inOp, inScale, inDYFrac, inRot, pulse float32) {
+	u = clamp01(u)
+	outT := clamp01(u / 0.50)
+	outEase := outT * outT * (3 - 2*outT)
+	outOp = 1 - outEase
+	outScale = 1.0 - 0.34*outEase
+	outDYFrac = -0.13 * outEase
+	outRot = -11.0 * outEase
+
+	inT := clamp01((u - 0.30) / 0.70)
+	inv := 1 - inT
+	inEase := 1 - inv*inv*inv
+	bloom := float32(0.065 * math.Sin(float64(inT)*math.Pi))
+	inOp = ui.EaseOut(clamp01(inT * 1.38))
+	inScale = 0.62 + 0.38*inEase + bloom
+	inDYFrac = 0.13 * (1 - inEase)
+	inRot = 11.0 * (1 - inEase)
+
+	pulse = float32(math.Sin(float64(u) * math.Pi))
+	return
 }
 
 func paintOrbDashedRing(pt *ui.Painter, cx, cy, rad, strokeW float32, col ui.Color) {
@@ -613,56 +628,41 @@ func agentOrb(
 	if hasSat {
 		coreSize = size * coreScale
 	}
-	targetCount := int(math.Round(float64(orbParticleBudgetBySize(coreSize)) * p.Dots))
-	if targetCount < 12 {
-		targetCount = 12
-	}
-	if targetCount > maxOrbDots {
-		targetCount = maxOrbDots
-	}
 
 	st := ui.Local(el, "ak-orb-st", func() agentOrbWidgetState {
-		startT := 0.0
-		if !opt.StartMark {
-			startT = p.MarkDwell + p.Morph + p.StateDwell*0.30
-		}
 		return agentOrbWidgetState{
 			initialized: true,
 			agentID:     p.Agent,
 			phase:       phase,
-			count:       targetCount,
-			simTime:     startT,
+			prevPhase:   phase,
 		}
 	})
 
-	// Smooth magnetic cursor gravity spring (matches existing Thinking Logos interaction)
+	// Subtle hover micro-lift / tilt (zero particles, strictly 0 FPS when untouched)
 	var targetGX, targetGY, targetStr float32
-	over := false
 	if !reduceMotion && !opt.UseFixedTime {
 		if host != (ui.Element{}) {
 			px, py, isOver := host.PointerPosition()
 			if isOver {
-				over = true
 				rad := max(size*0.5, 10)
-				targetGX = clampF32((px-centerXInHost)/(rad*2.2), -1.35, 1.35)
-				targetGY = clampF32((py-centerYInHost)/(rad*1.6), -1.35, 1.35)
+				targetGX = clampF32((px-centerXInHost)/(rad*2.2), -1.0, 1.0)
+				targetGY = clampF32((py-centerYInHost)/(rad*1.6), -1.0, 1.0)
 				targetStr = 1.0
 			}
 		} else {
 			px, py, isOver := el.PointerPosition()
 			if isOver {
-				over = true
 				rad := max(size*0.5, 8)
-				targetGX = clampF32((px-rad)/rad, -1.25, 1.25)
-				targetGY = clampF32((py-rad)/rad, -1.25, 1.25)
+				targetGX = clampF32((px-rad)/rad, -1.0, 1.0)
+				targetGY = clampF32((py-rad)/rad, -1.0, 1.0)
 				targetStr = 1.0
 			}
 		}
 	}
 	if isSettledOrbPhase(phase) {
-		targetStr = 0 // settled marks are static; no hover gravity
+		targetStr = 0
 	}
-	springOpts := ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.10, Precision: 0.008}
+	springOpts := ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.08, Precision: 0.01}
 	gx := el.Spring("ao-gx", targetGX, springOpts)
 	gy := el.Spring("ao-gy", targetGY, springOpts)
 	gs := clampF32(el.Spring("ao-gs", targetStr, springOpts), 0, 1)
@@ -678,131 +678,87 @@ func agentOrb(
 	} else {
 		settleK = clampF32(el.Spring("ao-settle", settleTarget, ui.SpringOptions{Duration: orbSettleContractDur, Bounce: 0, Precision: 0.004}), 0, 1)
 	}
-	if settledPhase {
-		over = false
-	}
 
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
-		frameBegin := time.Now()
 		cx := r.X + r.W*0.5
 		cy := r.Y + r.H*0.5
-		scale := min(r.W, r.H) * coreScale * 0.44
-		if scale < 3 {
+		coreSide := min(r.W, r.H) * coreScale
+		if coreSide < 4 {
 			return
 		}
+		coreRect := ui.Rect{X: cx - coreSide*0.5, Y: cy - coreSide*0.5, W: coreSide, H: coreSide}
 
 		now := pt.Now()
 		if st.phaseStart.IsZero() {
 			st.phaseStart = now
 		}
 
-		// Detect phase or agent switch -> trigger 520ms cross-morph (or 120ms opacity fade in ReduceMotion)
-		if phase != st.phase || p.Agent != st.agentID || targetCount != st.count {
-			prevPhase := st.phase
-			if st.count > 0 {
-				// Re-form from whatever is on screen right now (mid-morph included), so rapid
-				// state changes redirect smoothly instead of jumping. New dots grow from the centre.
-				st.fromDots = st.curDots
-				for i := st.count; i < targetCount && i < maxOrbDots; i++ {
-					st.fromDots[i] = orbDotFrame{r: 0.4, cr: st.curDots[0].cr, cg: st.curDots[0].cg, cb: st.curDots[0].cb}
+		const phaseFadeDur = 340 * time.Millisecond
+
+		// Smooth 340ms two-stage vector morph when switching active phases (with graceful mid-flight retargeting).
+		if phase != st.phase || p.Agent != st.agentID {
+			if !reduceMotion && !settledPhase {
+				if !st.morphStart.IsZero() && st.prevPhase != st.phase {
+					// If we were already mid-morph when another rapid phase arrived:
+					// keep the earlier outgoing icon if the previous incoming hadn't emerged yet
+					// (avoiding a 1-frame snap to 100%), otherwise smoothly promote the visible incoming icon.
+					prevElapsed := now.Sub(st.morphStart)
+					if prevElapsed >= phaseFadeDur*40/100 {
+						st.prevPhase = st.phase
+						st.morphStart = now
+					}
+				} else {
+					st.prevPhase = st.phase
+					st.morphStart = now
 				}
-				st.morphStart = now
 			} else {
+				st.prevPhase = phase
 				st.morphStart = time.Time{}
 			}
 			st.phaseStart = now
-			if settledPhase {
-				// Settled phases do not cross-morph; the contraction below replaces it,
-				// starting from the last live frame.
-				st.morphStart = time.Time{}
-				if !isSettledOrbPhase(prevPhase) {
-					st.fromDots = st.curDots
-				}
-			}
-			if phase != prevPhase && phase != phaseIdle {
-				if prevPhase == phaseIdle {
-					st.simTime = 0
-				} else if st.simTime >= p.MarkDwell*0.85 {
-					st.simTime = p.MarkDwell + p.Morph
-				}
-			}
 			st.phase = phase
 			st.agentID = p.Agent
-			st.count = targetCount
 		}
 
-		crossDur := time.Duration(p.CrossMorphMs) * time.Millisecond
-		if crossDur <= 0 {
-			crossDur = logoCrossMorphDur
-		}
-		if reduceMotion {
-			crossDur = 0 // ReduceMotion: switch states directly
-		}
 		morphActive := false
-		crossU := float32(1.0)
+		rawMorphU := float32(1.0)
 		if opt.UseFixedTime && opt.MorphU > 0 && opt.MorphU < 1 && !settledPhase {
-			fp := resolveOrbParams(agentID, opt.MorphFrom, opt.Effort)
-			var fromBuf [maxOrbDots]orbDotFrame
-			fn := evalAgentOrbFrame(&fromBuf, fp, coreSize, opt.FixedTime, opt.FixedTime, opt.Dark, false, false, 0, 0, 0)
-			st.fromDots = fromBuf
-			for i := fn; i < maxOrbDots; i++ {
-				st.fromDots[i] = orbDotFrame{r: 0.4}
-			}
-			raw := opt.MorphU
-			crossU = raw * raw * (3.0 - 2.0*raw)
+			st.prevPhase = opt.MorphFrom
+			rawMorphU = clamp01(opt.MorphU)
 			morphActive = true
-		} else if !st.morphStart.IsZero() && !opt.UseFixedTime {
+		} else if !reduceMotion && !st.morphStart.IsZero() && !opt.UseFixedTime && st.prevPhase != st.phase {
 			elapsed := now.Sub(st.morphStart)
-			if elapsed < crossDur {
-				raw := clampF32(float32(elapsed)/float32(crossDur), 0, 1)
-				crossU = raw * raw * (3.0 - 2.0*raw)
+			if elapsed < phaseFadeDur {
+				rawMorphU = clamp01(float32(elapsed) / float32(phaseFadeDur))
 				morphActive = true
 			} else {
+				st.prevPhase = st.phase
 				st.morphStart = time.Time{}
 			}
 		}
 
-		phaseElapsed := now.Sub(st.phaseStart).Seconds()
-		if opt.UseFixedTime {
-			phaseElapsed = max(0.0, opt.FixedTime)
-		}
-
-		// Settled phases drop cleanly to 0 FPS once complete (Spec 11.5)
-		settled := settledPhase
-		if phase == phaseIdle {
-			settled = true
-		} else if phase == phaseDone && phaseElapsed >= orbDoneSettleSec {
-			settled = true
-		} else if phase == phaseInterrupted && phaseElapsed >= orbInterruptFallSec {
-			settled = true
-		}
-
+		// Settled / Idle phases drop cleanly to 0 FPS once complete.
+		settled := settledPhase || phase == phaseIdle
 		shouldRun := animate && !settled && !opt.UseFixedTime
 		if !reduceMotion && !opt.UseFixedTime {
 			if !st.lastTick.IsZero() {
 				dt := now.Sub(st.lastTick).Seconds()
-				if dt > 0 && dt < 0.25 {
-					if shouldRun {
-						st.simTime += dt
-					} else if over {
-						st.simTime += dt * 0.75
-					}
+				if dt > 0 && dt < 0.25 && shouldRun {
+					st.simTime += dt * max(0.75, p.Speed)
 				}
 			}
-			if shouldRun || over || morphActive {
+			if shouldRun || morphActive {
 				st.lastTick = now
-				fps := float32(36)
-				if size <= 22 && !over && !morphActive {
-					fps = 28
-				} else if over || gs > 0.04 || morphActive {
+				fps := float32(48)
+				if morphActive {
 					fps = 60
+				} else if size <= 20 {
+					fps = 36
 				}
 				pt.AnimationFrameRate(fps)
 			} else {
 				st.lastTick = time.Time{}
 			}
-		} else if morphActive && !opt.UseFixedTime {
-			pt.AnimationFrameRate(36)
 		}
 
 		evalT := st.simTime
@@ -810,110 +766,71 @@ func agentOrb(
 			evalT = opt.FixedTime
 		}
 
-		hoverYaw := float64(gx) * 0.42 * float64(gs)
-		hoverTilt := -float64(gy) * 0.34 * float64(gs)
+		cols := resolveKubaiThemeColors(opt.Theme, opt.Dark, phase)
+		hoverScale := 1.0 + 0.05*gs
+		hoverRot := gx * 6.0 * gs
+		hoverDY := gy * 1.2 * gs
 
-		var targetDots [maxOrbDots]orbDotFrame
-		n := 0
-		if settledPhase {
-			// Contract the last live frame toward the centre (ease-out spring, ≤360ms) while the
-			// brand mark fades in on top; nothing is painted once the spring has landed.
-			if settleK < 0.995 && st.liveN > 0 {
-				k := 1 - settleK
-				for i := 0; i < st.liveN; i++ {
-					d := st.fromDots[i]
-					d.nx *= k
-					d.ny *= k
-					d.r *= 0.6 + 0.4*k
-					d.a *= k
-					targetDots[i] = d
-				}
-				n = st.liveN
-			}
-		} else {
-			n = evalAgentOrbFrame(&targetDots, p, coreSize, evalT, phaseElapsed, opt.Dark, reduceMotion, st.lowLoad, hoverYaw, hoverTilt, 0)
-			st.liveN = n
-		}
-
-		swirl := float32(0)
-		if morphActive && !reduceMotion {
-			swirl = float32(math.Sin(float64(crossU)*math.Pi) * 0.22)
-		}
-		cosSw := float32(math.Cos(float64(swirl)))
-		sinSw := float32(math.Sin(float64(swirl)))
-
-		for i := 0; i < n; i++ {
-			d := targetDots[i]
-			if morphActive && !settledPhase {
-				a := st.fromDots[i]
-				if reduceMotion {
-					d.a *= crossU
-				} else {
-					nx := a.nx + (d.nx-a.nx)*crossU
-					ny := a.ny + (d.ny-a.ny)*crossU
-					nz := a.z + (d.z-a.z)*crossU
-					d = orbDotFrame{
-						nx: nx*cosSw + nz*sinSw,
-						ny: ny,
-						z:  -nx*sinSw + nz*cosSw,
-						r:  a.r + (d.r-a.r)*crossU,
-						a:  a.a + (d.a-a.a)*crossU,
-						cr: a.cr + (d.cr-a.cr)*crossU,
-						cg: a.cg + (d.cg-a.cg)*crossU,
-						cb: a.cb + (d.cb-a.cb)*crossU,
-						hl: a.hl + (d.hl-a.hl)*crossU,
-					}
+		drawCore := func() {
+			// When settled, fade the live icon smoothly out as the settled brand/status mark fades in.
+			coreOpacity := float32(1.0)
+			if settledPhase {
+				coreOpacity = 1.0 - settleK
+				if coreOpacity <= 0.01 {
+					return
 				}
 			}
-			// Magnetic cursor gravity plume
-			if gs > 0.004 && !reduceMotion {
-				dx := clampF32(gx, -1.25, 1.25) - d.nx
-				dy := clampF32(gy, -1.25, 1.25) - d.ny
-				pull := gs * 0.28 / (0.36 + (dx*dx+dy*dy)*1.25)
-				d.nx += dx * pull
-				d.ny += dy * pull
+			// Soft ambient theme glow behind larger hero glyphs (zero dots)
+			if !opt.DisableAura && coreSide >= 28 && !settledPhase {
+				paintOrbAura(pt, cx, cy, coreSide*0.44, cols.Primary, 0.35)
 			}
-			st.curDots[i] = d
-		}
-
-		// Brand radial aura behind core orb (coreSize >= 24, disabled in lowLoad)
-		aura := p.Aura
-		if settledPhase {
-			aura *= float64(1 - settleK) // settled marks carry no glow
-		}
-		if !st.lowLoad && !opt.DisableAura && aura > 0.001 && coreSize >= 24 {
-			auraCol := p.Primary
-			if !opt.Dark {
-				auraCol = p.PrimaryLight
+			paintPhaseStyled := func(ph orbPhase, alpha, scaleMul, dyPx, rotDeg float32) {
+				a := alpha * coreOpacity
+				if a <= 0.01 {
+					return
+				}
+				phCols := resolveKubaiThemeColors(opt.Theme, opt.Dark, ph)
+				sc := hoverScale * scaleMul
+				pt.Transform(ui.Translation(0, hoverDY+dyPx).Then(ui.Rotation(hoverRot+rotDeg)).Then(ui.Scaling(sc, sc)), cx, cy, func() {
+					paintKubaiMotionIcon(pt, kubaiKindForOrbPhase(ph), coreRect, evalT, phCols, a, shouldRun || opt.UseFixedTime)
+				})
 			}
-			paintOrbAura(pt, cx, cy, scale, auraCol, aura)
+			if morphActive {
+				outOp, outSc, outDY, outRot, inOp, inSc, inDY, inRot, pulse := kubaiMorphStageCurves(rawMorphU)
+				if pulse > 0.02 {
+					// Delicate theme-tinted breathing halo bridges the outgoing -> incoming handoff.
+					var halo ui.Path
+					pt.FillPath(halo.Circle(cx, cy, coreSide*(0.42+0.12*pulse)), cols.Primary.Alpha(0.11*pulse*coreOpacity))
+				}
+				paintPhaseStyled(st.prevPhase, outOp, outSc, outDY*coreSide, outRot)
+				paintPhaseStyled(phase, inOp, inSc, inDY*coreSide, inRot)
+			} else {
+				paintPhaseStyled(phase, 1, 1, 0, 0)
+			}
 		}
 
 		if !hasSat {
-			paintOrbDotBuffer(pt, st.curDots[:n], cx, cy, scale, p.Glow, st.lowLoad)
+			drawCore()
 		} else {
+			scale := min(r.W, r.H) * coreScale * 0.44
 			sats, overflow := computeSatellitePositions(
 				opt.Satellites, cx, cy, scale, min(r.W, r.H),
 				orbitRadius, satScale, orbitTilt, orbitSpeed, evalT, maxVis, reduceMotion,
 			)
+			// Subtle theme-colored elliptical orbit path
+			rx := scale * orbitRadius
+			ry := rx * float32(math.Cos(orbitTilt*math.Pi/180.0)*0.9)
+			paintOrbArc(pt, cx, cy, rx, ry, 0, float32(thinkingLogosTwoPi), 1.0, cols.Primary.Alpha(0.14))
+
 			drawOneSat := func(sp satComputedPos) {
-				// Subtle elliptical orbital trail behind each satellite (disabled in ReduceMotion)
-				if trail > 0 && !reduceMotion && !st.lowLoad {
-					trailCol := ui.RGBA(255, 255, 255, 0.12*trail)
-					if !opt.Dark {
-						trailCol = ui.RGBA(28, 24, 56, 0.12*trail)
-					}
-					rx := scale * orbitRadius
-					ry := rx * float32(math.Cos(orbitTilt*math.Pi/180.0)*0.9)
-					paintOrbArc(pt, cx, cy, rx, ry, float32(sp.ang-0.5*float64(trail)), float32(0.5*float64(trail)), max(float32(1), sp.ss*0.08), trailCol)
+				if trail > 0 && !reduceMotion {
+					paintOrbArc(pt, cx, cy, rx, ry, float32(sp.ang-0.5*float64(trail)), float32(0.5*float64(trail)), max(float32(1), sp.ss*0.07), cols.Secondary.Alpha(0.22*trail))
 				}
 				if sp.item == nil {
-					// "+N" overflow bead with crisp frosted backdrop so count stays legible over core particles
 					beadBg := ui.RGBA(22, 19, 44, 0.88)
-					beadBorder := ui.RGBA(255, 255, 255, 0.34)
+					beadBorder := cols.Primary.Alpha(0.42)
 					if !opt.Dark {
-						beadBg = ui.RGBA(255, 255, 255, 0.92)
-						beadBorder = ui.RGBA(28, 24, 56, 0.28)
+						beadBg = ui.RGBA(255, 255, 255, 0.94)
 					}
 					var bg ui.Path
 					pt.FillPath(bg.Circle(sp.x, sp.y, sp.ss*0.48), beadBg)
@@ -922,38 +839,27 @@ func agentOrb(
 					return
 				}
 				it := *sp.item
-				satPhase, satT := it.Phase, evalT+float64(sp.idx)*1.7
-				if isSettledOrbPhase(satPhase) {
-					// Stopped subagents: a round, static brand dome; the status ring carries the state.
-					satPhase, satT = phaseIdle, 0
-				}
-				spParams := resolveOrbParams(it.Executor, satPhase, domain.EffortDefault)
-				spParams.Aura = 0
-				spParams.Glow = 0.15
-				execPrim := spParams.Primary
+				satPhase := it.Phase
+				satCols := resolveKubaiThemeColors(opt.Theme, opt.Dark, satPhase)
+				satR := ui.Rect{X: sp.x - sp.ss*0.42, Y: sp.y - sp.ss*0.42, W: sp.ss * 0.84, H: sp.ss * 0.84}
+				satBg := ui.RGBA(20, 22, 34, 0.86)
 				if !opt.Dark {
-					execPrim = spParams.PrimaryLight
+					satBg = ui.RGBA(255, 255, 255, 0.94)
 				}
-				if st.lowLoad {
-					// Auto-throttle fallback: 6px solid executor dot (Spec 11.10)
-					var dot ui.Path
-					pt.FillPath(dot.Circle(sp.x, sp.y, 3), execPrim)
-				} else {
-					var sBuf [maxOrbDots]orbDotFrame
-					sn := evalAgentOrbFrame(&sBuf, spParams, sp.ss, satT, 2.0, opt.Dark, reduceMotion, false, 0, 0, satMaxOrbDots)
-					paintOrbDotBuffer(pt, sBuf[:sn], sp.x, sp.y, sp.ss*0.44, spParams.Glow, false)
-				}
+				var disc ui.Path
+				pt.FillPath(disc.Circle(sp.x, sp.y, sp.ss*0.52), satBg)
+				paintKubaiMotionIcon(pt, kubaiKindForOrbPhase(satPhase), satR, evalT+float64(sp.idx)*0.8, satCols, 1.0, !isSettledOrbPhase(satPhase) && !reduceMotion)
 				if opt.StatusRing {
-					ringCol := satStatusColor(opt.Dark, it.Status, execPrim)
-					ringW := clampF32(sp.ss*0.05, 1.0, 2.5)
-					rad := sp.ss * 0.56
+					ringCol := satStatusColor(opt.Dark, it.Status, satCols.Primary)
+					ringW := clampF32(sp.ss*0.055, 1.1, 2.2)
+					rad := sp.ss * 0.54
 					switch it.Status {
 					case satRun:
 						ang := float32(sp.idx)
 						if !reduceMotion {
-							ang += float32(evalT * 3.0)
+							ang += float32(evalT * 2.6)
 						}
-						paintOrbArc(pt, sp.x, sp.y, rad, rad, ang, float32(math.Pi*1.3), ringW, ringCol)
+						paintOrbArc(pt, sp.x, sp.y, rad, rad, ang, float32(math.Pi*1.25), ringW, ringCol)
 					case satQueued:
 						paintOrbDashedRing(pt, sp.x, sp.y, rad, ringW, ringCol)
 					default:
@@ -962,29 +868,16 @@ func agentOrb(
 				}
 			}
 
-			// Back-to-front depth occlusion: rear satellites -> core orb -> front satellites
 			for _, sp := range sats {
 				if sp.z < 0 {
 					drawOneSat(sp)
 				}
 			}
-			paintOrbDotBuffer(pt, st.curDots[:n], cx, cy, scale, p.Glow, st.lowLoad)
+			drawCore()
 			for _, sp := range sats {
 				if sp.z >= 0 {
 					drawOneSat(sp)
 				}
-			}
-		}
-
-		// Auto-throttle guard (Spec 11.10): 30 consecutive frames > 4ms -> lowLoad mode
-		if !opt.UseFixedTime {
-			if float64(time.Since(frameBegin).Microseconds())/1000.0 > orbAutoThrottleMs {
-				st.slowFrames++
-				if st.slowFrames >= orbThrottleFrames {
-					st.lowLoad = true
-				}
-			} else if st.slowFrames > 0 {
-				st.slowFrames--
 			}
 		}
 	})
@@ -1130,6 +1023,8 @@ func heroSatOrbStage(
 		opt.Trail = 0.35
 	}
 	opt.StatusRing = true
+	opt.Dark = p.Dark
+	opt.Theme = p
 
 	reduceMotion := opt.ReduceMotion || c.Preferences().ReduceMotion
 	stage := ui.Box(c.Key(key)).FillWidth().Height(stageH).Center().Radius(12).Clip().

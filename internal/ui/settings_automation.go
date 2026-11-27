@@ -7,7 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/domain"
 )
@@ -22,7 +22,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 
 	s.settingsPageHeader(c, p, s.tr("Automation"),
 		s.tr("Let connected agents inspect and interact with desktop apps safely."), func() {
-			settingsGlassButton(c, p, "cua-refresh-btn", s.tr("Refresh"), lucide.RefreshCw(), false, s.computer.loading, false, func() {
+			settingsGlassButton(c, p, "cua-refresh-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.computer.loading, false, func() {
 				s.loadComputerStatus(true)
 			})
 		})
@@ -92,7 +92,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 					lobeBtn(c, p, "cua-install-cancel", s.tr("Cancel"), btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
-						Icon:    lucide.X(),
+						Icon:    kubai.X(),
 					}).OnClick(s.cancelComputerInstall)
 					return
 				}
@@ -100,7 +100,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 					lobeBtn(c, p, "cua-install-btn", s.tr("Install driver"), btnOpts{
 						Variant: action.Primary,
 						Size:    ltheme.Small,
-						Icon:    lucide.Download(),
+						Icon:    kubai.Download(),
 					}).OnClick(s.startComputerInstall)
 					return
 				}
@@ -108,12 +108,12 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 					lobeBtn(c, p, "cua-update-btn", fmt.Sprintf("%s v%s", s.tr("Update to"), upd.LatestVersion), btnOpts{
 						Variant: action.Primary,
 						Size:    ltheme.Small,
-						Icon:    lucide.ArrowUpCircle(),
+						Icon:    kubai.ArrowUpCircle(),
 					}).OnClick(func() {
 						s.startComputerUpdate(upd.LatestVersion)
 					})
 				}
-				settingsGlassButton(c, p, "cua-check-update-btn", s.tr("Check for updates"), lucide.RefreshCw(), false, s.computer.checkingUpdate, false, func() {
+				settingsGlassButton(c, p, "cua-check-update-btn", s.tr("Check for updates"), kubai.RefreshCw(), false, s.computer.checkingUpdate, false, func() {
 					s.checkComputerUpdate(true)
 				})
 			})
@@ -140,7 +140,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 			ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(10).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Icon(c, lucide.ShieldCheck()).FontSize(14).TextColor(p.Accent).Shrink(0)
+					ui.Icon(c, kubai.ShieldCheck()).FontSize(14).TextColor(p.Accent).Shrink(0)
 					ui.Text(c, s.tr("macOS permissions")).FontSize(13).FontWeight(600).TextColor(p.Text).Grow(1).MinWidth(0)
 					if s.computer.waitingForPermissions || s.computer.permPolling {
 						ui.Text(c, s.tr("Checking automatically…")).FontSize(11.5).TextColor(p.Accent).SingleLine().Shrink(0)
@@ -173,7 +173,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 				s.animatedDisclosure(c, "cua-stale-sr-warn", perm.StaleScreenRecordingGrant, reduceMotion, func() {
 					ui.Row(c).FillWidth().Padding(9, 12).Gap(8).Radius(8).AlignItems(ui.Center).
 						Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.32)).Children(func() {
-						ui.Icon(c, lucide.TriangleAlert()).FontSize(13.5).TextColor(p.Warning).Shrink(0)
+						ui.Icon(c, kubai.TriangleAlert()).FontSize(13.5).TextColor(p.Warning).Shrink(0)
 						ui.Text(c, s.tr("Screen Recording appears toggled on but capture failed (stale grant). Toggle CuaDriver off and back on in macOS Screen Recording settings, then click Recheck.")).
 							FontSize(11.5).LineHeight(1.45).TextColor(p.Text).Grow(1).MinWidth(0)
 					})
@@ -183,11 +183,11 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 				}
 
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					settingsGlassButton(c, p, "cua-recheck-perms", s.tr("Recheck permissions"), lucide.RefreshCw(), false, s.computer.loading, !drv.Installed, func() {
+					settingsGlassButton(c, p, "cua-recheck-perms", s.tr("Recheck permissions"), kubai.RefreshCw(), false, s.computer.loading, !drv.Installed, func() {
 						s.loadComputerStatus(true)
 					})
 					if drv.Installed && perm.Status != domain.PermGranted {
-						settingsGlassButton(c, p, "cua-grant-prompt", s.tr("Open CuaDriver permission guide"), lucide.ExternalLink(), false, false, false, func() {
+						settingsGlassButton(c, p, "cua-grant-prompt", s.tr("Open CuaDriver permission guide"), kubai.ExternalLink(), false, false, false, func() {
 							s.openComputerPermissionsPane("")
 						})
 					}
@@ -205,7 +205,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 				Expanded(detOpen).FillWidth().Height(24).Gap(6).Justify(ui.Start).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer)
 			detBtn.Children(func() {
-				ui.Icon(c, lucide.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * detProg)
+				ui.Icon(c, kubai.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * detProg)
 				ui.Text(c, s.tr("Technical details")).FontSize(12).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 				ui.Spacer(c)
 				if drv.AppBundlePath != "" {
@@ -238,7 +238,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 							kv(s.tr("Daemon PID"), fmt.Sprintf("%d", drv.DaemonPID))
 						}
 						ui.Row(c).Padding(4, 0, 0, 0).Gap(8).Children(func() {
-							settingsGlassButton(c, p, "cua-open-github", s.tr("View trycua/cua on GitHub"), lucide.ExternalLink(), true, false, false, func() {
+							settingsGlassButton(c, p, "cua-open-github", s.tr("View trycua/cua on GitHub"), kubai.ExternalLink(), true, false, false, func() {
 								openExternalURL(cuaGitHubURL)
 							})
 						})
@@ -324,7 +324,7 @@ func (s *desktop) computerPermissionCard(
 		ui.Text(c, desc).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted)
 		if state != domain.PermGranted || stale {
 			ui.Row(c).Padding(2, 0, 0, 0).Children(func() {
-				settingsGlassButton(c, p, key+"-open", s.tr("Open System Settings"), lucide.ExternalLink(), false, false, false, onOpen)
+				settingsGlassButton(c, p, key+"-open", s.tr("Open System Settings"), kubai.ExternalLink(), false, false, false, onOpen)
 			})
 		}
 	})

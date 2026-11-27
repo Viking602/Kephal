@@ -13,7 +13,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -70,14 +70,14 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 		ui.Text(c, fmt.Sprintf("%s · %d", s.tr("Handoffs"), len(s.snapshot.Tasks))).
 			FontSize(12).FontWeight(560).TextColor(p.TextMuted).Grow(1)
 		if p.Nebula {
-			nebulaGradientButton(c, p, "open-handoff", s.tr("Delegate task"), lucide.GitPullRequest(), 26, len(targets) == 0 || thread.TaskID != "" || !s.connected, func() {
+			nebulaGradientButton(c, p, "open-handoff", s.tr("Delegate task"), kubai.GitPullRequest(), 26, len(targets) == 0 || thread.TaskID != "" || !s.connected, func() {
 				s.handoff = handoffView{open: true, source: thread.ID, target: targets[0]}
 			})
 		} else {
 			lobeBtn(c, p, "open-handoff", s.tr("Delegate task"), btnOpts{
 				Variant:  action.Primary,
 				Size:     ltheme.Small,
-				Icon:     lucide.GitPullRequest(),
+				Icon:     kubai.GitPullRequest(),
 				Disabled: len(targets) == 0 || thread.TaskID != "" || !s.connected,
 			}).OnClick(func() {
 				s.handoff = handoffView{open: true, source: thread.ID, target: targets[0]}
@@ -93,10 +93,10 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 					desc = s.tr("Create a session in another project to hand off work.")
 				}
 				if p.Nebula {
-					nebulaEmptyState(c, p, lucide.GitPullRequest(), s.tr("Handoffs"), desc, "", nil)
+					nebulaEmptyState(c, p, kubai.GitPullRequest(), s.tr("Handoffs"), desc, "", nil)
 				} else {
 					display.Empty(c, display.EmptyProps{
-						Icon:        lucide.GitPullRequest(),
+						Icon:        kubai.GitPullRequest(),
 						Title:       s.tr("Handoffs"),
 						Description: desc,
 					})
@@ -134,7 +134,7 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).
 							Background(tileBg).Border(1, tileBorder).Children(func() {
-							ui.Icon(c, lucide.Bot()).FontSize(12.5).TextColor(tileFg)
+							ui.Icon(c, kubai.Bot()).FontSize(12.5).TextColor(tileFg)
 						})
 						ui.Text(c, task.Title).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 						if p.Nebula {
@@ -158,7 +158,7 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 									projectBadge(c, srcProj, p.Dark, 16)
 									ui.Text(c, srcProj.Name).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 								}
-								ui.Icon(c, lucide.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+								ui.Icon(c, kubai.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 								if dstProj.Name != "" {
 									projectBadge(c, dstProj, p.Dark, 16)
 									ui.Text(c, dstProj.Name).FontSize(11).FontWeight(540).TextColor(p.Text).SingleLine()
@@ -212,14 +212,14 @@ func (s *desktop) tasks(c *ui.Context, p palette, thread domain.Thread) {
 					ui.Row(c).Wrap().Gap(6).Children(func() {
 						if task.State == domain.TaskReady {
 							if p.Nebula {
-								nebulaGradientButton(c, p, "accept-"+task.ID, s.tr("Accept handoff"), lucide.Check(), 26, false, func() {
+								nebulaGradientButton(c, p, "accept-"+task.ID, s.tr("Accept handoff"), kubai.Check(), 26, false, func() {
 									s.call("task.accept", app.TaskParams{ID: task.ID}, nil, nil)
 								})
 							} else {
 								lobeBtn(c, p, "accept-"+task.ID, s.tr("Accept handoff"), btnOpts{
 									Variant: action.Primary,
 									Size:    ltheme.Small,
-									Icon:    lucide.Check(),
+									Icon:    kubai.Check(),
 								}).OnClick(func() {
 									s.call("task.accept", app.TaskParams{ID: task.ID}, nil, nil)
 								})
@@ -342,7 +342,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 
 		opts := make([]field.SelectOption, 0, len(choices))
 		for _, ch := range choices {
-			icon := lucide.GitBranch()
+			icon := kubai.GitBranch()
 			if th, ok := s.thread(ids[ch]); ok {
 				icon = aiBrandSVG(th.Runtime, false)
 			}
@@ -383,7 +383,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 				fieldLabel(c, p, s.tr("Verification command"))
 				field.Input(c.Key("handoff-check"), &h.check, field.InputProps{
 					Placeholder: "go test ./...",
-					Prefix:      lucide.Terminal(),
+					Prefix:      kubai.Terminal(),
 				}).Label(s.tr("Verification command")).Font(p.CodeFont)
 			})
 
@@ -409,7 +409,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 			ui.Row(c).Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
 				if p.Nebula {
 					nebulaSecondaryButton(c, p, "handoff-cancel", s.tr("Cancel"), nil, 30, false, func() { h.open = false })
-					nebulaGradientButton(c, p, "handoff-send", s.tr("Delegate task"), lucide.GitPullRequest(), 30,
+					nebulaGradientButton(c, p, "handoff-send", s.tr("Delegate task"), kubai.GitPullRequest(), 30,
 						ids[h.target] == "" || strings.TrimSpace(h.title) == "" || strings.TrimSpace(h.request) == "" || strings.TrimSpace(h.check) == "",
 						func() {
 							req := app.DelegateParams{
@@ -429,7 +429,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 						OnClick(func() { h.open = false })
 					lobeBtn(c, p, "handoff-send", s.tr("Delegate task"), btnOpts{
 						Variant:  action.Primary,
-						Icon:     lucide.GitPullRequest(),
+						Icon:     kubai.GitPullRequest(),
 						Disabled: ids[h.target] == "" || strings.TrimSpace(h.title) == "" || strings.TrimSpace(h.request) == "" || strings.TrimSpace(h.check) == "",
 					}).OnClick(func() {
 						req := app.DelegateParams{
@@ -466,7 +466,7 @@ func (s *desktop) openReview(id string) {
 		err := s.client.Call(s.ctx, "review.get", "", app.TaskParams{ID: id}, &review)
 		s.post(func() {
 			if err != nil {
-				s.notice = err.Error()
+				s.pushErrorToast(err.Error())
 				return
 			}
 			s.review, s.reviewOpen = review, true
@@ -511,7 +511,7 @@ func (s *desktop) reviewDialog(c *ui.Context, p palette) {
 				ui.Column(c).Gap(8).FillWidth().Children(func() {
 					if len(review.Verdict.Findings) == 0 {
 						display.Empty(c, display.EmptyProps{
-							Icon:  lucide.CircleCheck(),
+							Icon:  kubai.CircleCheck(),
 							Title: s.tr("No findings reported."),
 						})
 					}

@@ -315,6 +315,7 @@ func (a *App) generateThreadTitle(parent context.Context, p GenerateTitleParams)
 		PermissionMode: domain.ModeApprovalRequired,
 		Effort:         domain.EffortLow,
 	}
+	titleCfg := settings.ConfigFor(rt)
 	spec := agent.Spec{
 		Thread: ephemeral,
 		Run: domain.Run{
@@ -323,7 +324,8 @@ func (a *App) generateThreadTitle(parent context.Context, p GenerateTitleParams)
 			Input:     buildTitlePrompt(promptSource),
 			CreatedAt: time.Now().UTC(),
 		},
-		Config: settings.ConfigFor(rt),
+		Config:  titleCfg,
+		Profile: a.materializeProfile(ephemeral, titleCfg),
 	}
 	outcome := adapter.Execute(ctx, spec, sink, controls)
 	generated := sanitizeGeneratedTitle(sink.Text())

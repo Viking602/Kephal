@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
@@ -16,9 +17,34 @@ const maxAGYTranscriptOutputBytes = 64 * 1024
 // agyTranscriptRootFn resolves the root directory where AGY CLI writes per-conversation
 // transcripts (`<root>/<conversation_id>/.system_generated/logs/transcript_full.jsonl`).
 // Overridden in tests.
-var agyTranscriptRootFn = defaultAGYTranscriptRoot
+var (
+	agyTranscriptRootFn = defaultAGYTranscriptRoot
+	agyIsolatedRootsMu  sync.RWMutex
+	agyIsolatedRoots    []string
+)
+
+// RegisterIsolatedBrainRoot registers a Vortex-owned AGY brain root (e.g.
+// <dataDir>/runtime-profiles/agy/state/brain) so legacy stream-json transcript
+// syncing resolves conversations inside Vortex's isolated directory first.
+func RegisterIsolatedBrainRoot(root string) {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return
+	}
+	agyIsolatedRootsMu.Lock()
+	defer agyIsolatedRootsMu.Unlock()
+	for _, existing := range agyIsolatedRoots {
+		if existing == root {
+			return
+		}
+	}
+	agyIsolatedRoots = append(agyIsolatedRoots, root)
+}
 
 func defaultAGYTranscriptRoot() string {
+	if v := strings.TrimSpace(os.Getenv("VORTEX_AGY_BRAIN_DIR")); v != "" {
+		return v
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return ""
@@ -76,18 +102,32 @@ func resolveAGYTranscriptPath(convID string) string {
 	if cid == "" || strings.ContainsAny(cid, `/\`) || cid == "." || cid == ".." {
 		return ""
 	}
-	root := strings.TrimSpace(agyTranscriptRootFn())
-	if root == "" {
+	checkRoot := func(root string) string {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			return ""
+		}
+		logsDir := filepath.Join(root, cid, ".system_generated", "logs")
+		full := filepath.Join(logsDir, "transcript_full.jsonl")
+		if info, err := os.Stat(full); err == nil && !info.IsDir() {
+			return full
+		}
+		compact := filepath.Join(logsDir, "transcript.jsonl")
+		if info, err := os.Stat(compact); err == nil && !info.IsDir() {
+			return compact
+		}
 		return ""
 	}
-	logsDir := filepath.Join(root, cid, ".system_generated", "logs")
-	full := filepath.Join(logsDir, "transcript_full.jsonl")
-	if info, err := os.Stat(full); err == nil && !info.IsDir() {
-		return full
+	if p := checkRoot(agyTranscriptRootFn()); p != "" {
+		return p
 	}
-	compact := filepath.Join(logsDir, "transcript.jsonl")
-	if info, err := os.Stat(compact); err == nil && !info.IsDir() {
-		return compact
+	agyIsolatedRootsMu.RLock()
+	roots := append([]string(nil), agyIsolatedRoots...)
+	agyIsolatedRootsMu.RUnlock()
+	for _, root := range roots {
+		if p := checkRoot(root); p != "" {
+			return p
+		}
 	}
 	return ""
 }

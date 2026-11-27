@@ -9,7 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -84,7 +84,7 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 				}
 				manageBtn.Children(func() {
 					ui.Text(c, s.tr("Manage")).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
-					ui.Icon(c, lucide.ChevronRight()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
+					ui.Icon(c, kubai.ChevronRight()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
 				}).OnClick(func() { s.openSettings(1, s.settingsRuntime) })
 			})
 		})
@@ -130,12 +130,12 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 					})
 				}
 				if p.Nebula {
-					nebulaDangerButton(c, p, "shutdown-daemon", s.tr("Stop daemon and quit"), lucide.Power(), 28, false, !s.connected, doShutdown)
+					nebulaDangerButton(c, p, "shutdown-daemon", s.tr("Stop daemon and quit"), kubai.Power(), 28, false, !s.connected, doShutdown)
 				} else {
 					lobeBtn(c, p, "shutdown-daemon", s.tr("Stop daemon and quit"), btnOpts{
 						Variant:  action.Default,
 						Size:     ltheme.Small,
-						Icon:     lucide.Power(),
+						Icon:     kubai.Power(),
 						Danger:   true,
 						Disabled: !s.connected,
 					}).OnClick(doShutdown)
@@ -148,7 +148,7 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 func (s *desktop) settingsUsagePage(c *ui.Context, p palette, narrow bool) {
 	s.settingsPageHeader(c, p, s.tr("Usage & stats"),
 		s.tr("Overview of sessions, agent turns, token usage, and project activity on this machine."), func() {
-			settingsGlassButton(c, p, "usage-header-refresh", s.tr("Refresh quota"), lucide.RefreshCw(), true, s.probing, false, func() {
+			settingsGlassButton(c, p, "usage-header-refresh", s.tr("Refresh quota"), kubai.RefreshCw(), true, s.probing, false, func() {
 				s.probeForceQuota()
 				s.loadUsageStats()
 			})
@@ -169,14 +169,14 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 			ui.Box(c).Size(40, 40).Radius(10).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-				ui.Icon(c, lucide.FolderPlus()).FontSize(20).TextColor(p.Accent)
+				ui.Icon(c, kubai.FolderPlus()).FontSize(20).TextColor(p.Accent)
 			})
 			ui.Text(c, s.tr("No projects added yet.")).FontSize(14).FontWeight(600).TextColor(p.Text)
 			ui.Text(c, s.tr("Add a project from the sidebar to configure it here.")).FontSize(12.5).TextColor(p.TextMuted)
 			lobeBtn(c, p, "settings-proj-empty-add", s.tr("Add project"), btnOpts{
 				Variant:  action.Primary,
 				Size:     ltheme.Middle,
-				Icon:     lucide.FolderPlus(),
+				Icon:     kubai.FolderPlus(),
 				Disabled: !s.connected,
 			}).OnClick(s.pickProject)
 		})
@@ -211,7 +211,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 		ui.Text(c, s.tr("Applying settings for")).FontSize(13.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
 		s.settingsProjectScopeSelector(c, p, proj, allProjects)
 		ui.Spacer(c)
-		settingsGlassButton(c, p, "settings-projects-add", s.tr("Add project"), lucide.FolderPlus(), true, false, !s.connected, s.pickProject)
+		settingsGlassButton(c, p, "settings-projects-add", s.tr("Add project"), kubai.FolderPlus(), true, false, !s.connected, s.pickProject)
 	})
 
 	// 2. Project detail sections with smooth reveal when switching selected project
@@ -233,7 +233,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 		ui.Row(c).FillWidth().Padding(11, 14).Gap(9).Radius(12).Clip().AlignItems(ui.Center).
 			Material(translucentGlassMaterial(p, settingsSurfaceBase(p), 0.42, 0.36)).
 			Border(1, p.Accent.Alpha(0.24)).Children(func() {
-			ui.Icon(c, lucide.Info()).FontSize(14.5).TextColor(p.Accent).Shrink(0)
+			ui.Icon(c, kubai.Info()).FontSize(14.5).TextColor(p.Accent).Shrink(0)
 			ui.Text(c, s.tr("Manage this project's name, icon, pin/archive status, default model, and workspace mode here.")).
 				FontSize(12.5).LineHeight(1.4).TextColor(p.TextMuted).Grow(1).MinWidth(0)
 		})
@@ -463,7 +463,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 					if !proj.HasGitBaseline() {
 						ui.Row(c).Height(30).Padding(0, 10).Gap(6).Radius(8).AlignItems(ui.Center).
 							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-							ui.Icon(c, lucide.Folder()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+							ui.Icon(c, kubai.Folder()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 							ui.Text(c, s.tr("Plain folder mode")).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
 						})
 						return
@@ -480,7 +480,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 							Label: s.tr("Current checkout"),
 							Icon: func() *ui.SVG {
 								if effWS == domain.WorkspaceLocal {
-									return lucide.Check()
+									return kubai.Check()
 								}
 								return nil
 							}(),
@@ -490,7 +490,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 							Label: s.tr("Isolated worktree"),
 							Icon: func() *ui.SVG {
 								if effWS == domain.WorkspaceWorktree {
-									return lucide.Check()
+									return kubai.Check()
 								}
 								return nil
 							}(),
@@ -506,7 +506,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 						}
 						trigger.Children(func() {
 							ui.Text(c, wsLabel).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine()
-							ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+							ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 						})
 					})
 					if chosenWS != "" {
@@ -537,7 +537,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 						if proj.HasGitBaseline() && proj.Branch != "" {
 							ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).
 								Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
-								ui.Icon(c, lucide.GitBranch()).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
+								ui.Icon(c, kubai.GitBranch()).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
 								ui.Text(c, proj.Branch).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
 							})
 						} else {
@@ -557,7 +557,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 						if runtime.GOOS == "darwin" {
 							openLabel = s.tr("Open in Finder")
 						}
-						settingsGlassButton(c, p, "proj-open-folder-"+proj.ID, openLabel, lucide.FolderOpen(), false, false, false, func() {
+						settingsGlassButton(c, p, "proj-open-folder-"+proj.ID, openLabel, kubai.FolderOpen(), false, false, false, func() {
 							s.openFolderInOS(proj.Path)
 						})
 					}
@@ -571,14 +571,14 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 				s.tr("Deletes the project entry and its sessions. Files on disk are not touched."),
 				false, nil, func() {
 					if p.Nebula {
-						nebulaDangerButton(c, p, "settings-remove-proj-"+proj.ID, s.tr("Remove project"), lucide.Trash2(), 28, false, !s.connected, func() {
+						nebulaDangerButton(c, p, "settings-remove-proj-"+proj.ID, s.tr("Remove project"), kubai.Trash2(), 28, false, !s.connected, func() {
 							s.confirmRemoveProject(proj)
 						}).Label(s.tr("Remove project") + ": " + proj.Name)
 					} else {
 						lobeBtn(c, p, "settings-remove-proj-"+proj.ID, s.tr("Remove project"), btnOpts{
 							Variant:  action.Default,
 							Size:     ltheme.Small,
-							Icon:     lucide.Trash2(),
+							Icon:     kubai.Trash2(),
 							Danger:   true,
 							Disabled: !s.connected,
 						}).Label(s.tr("Remove project") + ": " + proj.Name).OnClick(func() {
@@ -624,7 +624,7 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 			ui.Text(c, s.tr("Archived")).FontSize(10.5).TextColor(p.TextSubtle).
 				Padding(1, 5).Radius(4).Background(p.Surface).SingleLine().Shrink(0)
 		}
-		ui.Icon(c, lucide.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 	})
 	if trigger.Clicked() {
 		s.settingsProjectPopOpen = !s.settingsProjectPopOpen
@@ -645,7 +645,7 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 				if len(allProjects) > 3 {
 					ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(7).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Icon(c, lucide.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+						ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 						ui.TextInputBase(c.Key("settings-proj-scope-search"), &s.settingsProjectQuery).
 							Placeholder(s.tr("Search projects…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Search projects…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
@@ -694,10 +694,10 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 									}
 								})
 								if item.Pinned && !item.Archived {
-									ui.Icon(c, lucide.Pin()).FontSize(11.5).TextColor(p.Accent).Shrink(0)
+									ui.Icon(c, kubai.Pin()).FontSize(11.5).TextColor(p.Accent).Shrink(0)
 								}
 								if sel {
-									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+									ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
 								}
 							}).OnClick(func() {
 								s.settingsProjectID = item.ID
@@ -890,7 +890,7 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 						lobeBtn(c, p, "icon-reset-auto-"+proj.ID, s.tr("Reset icon"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
-							Icon:    lucide.Undo2(),
+							Icon:    kubai.Undo2(),
 						}).OnClick(func() {
 							s.settingsProjectIconText = ""
 							s.updateProject(app.ProjectUpdateParams{ProjectID: proj.ID, ResetIcon: true})

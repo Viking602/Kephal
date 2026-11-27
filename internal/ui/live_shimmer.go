@@ -109,7 +109,7 @@ func liveBreath(c *ui.Context) float32 {
 	return float32(0.62 + 0.38*(0.5+0.5*math.Cos(2*math.Pi*ph)))
 }
 
-// reasoningNarrationIcon is the colour of a settled reasoning row's Sparkles glyph: a step
+// reasoningNarrationIcon is the colour of a settled reasoning row's Brain glyph: a step
 // quieter than tool icons, so thoughts sit between the action rows as narration.
 func reasoningNarrationIcon(p palette) ui.Color {
 	return p.TextSubtle.Alpha(0.85)

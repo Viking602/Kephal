@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -147,38 +147,43 @@ func animatedFuelBar(c *ui.Context, key string, w, h, pct float32, delay time.Du
 	return el
 }
 
-// orbitalStatusNode paints Vortex's compact brand-aware orbital progress indicator (Spec 11.8: 18px orb).
-// Active mode runs paint-only at low GPU cost; settled mode runs at 0 FPS.
-func orbitalStatusNode(c *ui.Context, key string, size float32, active, done bool, brand string, dark bool, accent, success, muted ui.Color) ui.Element {
-	if active && !done {
-		return agentOrb(c, key, brand, phaseToolTest, size, true, agentOrbOpts{
-			Dark:         dark,
-			ReduceMotion: c.Preferences().ReduceMotion,
-			DisableAura:  true,
-			StartMark:    true,
-		}, ui.Element{}, 0, 0)
-	}
+// orbitalStatusNode paints Vortex's theme-adaptive Kubai Line task progress status glyph.
+// Active mode runs smooth vector animation (list-checks in headers, 8-spoke loader in compact tabs);
+// settled/idle modes render crisp static Kubai Line icons at strictly 0 FPS.
+func orbitalStatusNode(c *ui.Context, key string, size float32, active, done bool, p palette) ui.Element {
 	el := ui.Box(c.Key(key)).Size(size, size).Center().Shrink(0)
-	if done {
-		el.Draw(func(pt *ui.Painter, r ui.Rect) {
-			cx, cy := r.X+r.W/2, r.Y+r.H/2
-			var disc ui.Path
-			pt.FillPath(disc.Circle(cx, cy, min(r.W, r.H)/2-0.5), success.Alpha(0.16))
-			var ring ui.Path
-			pt.StrokePath(ring.Circle(cx, cy, min(r.W, r.H)/2-1), 1.4, success)
-		})
-		el.Children(func() {
-			ui.Icon(c, lucide.Check()).FontSize(size * 0.56).TextColor(success)
-		})
-		return el
-	}
+	reduceMotion := c.Preferences().ReduceMotion
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
-		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		rad := min(r.W, r.H)/2 - 1.5
-		var baseRing ui.Path
-		pt.StrokePath(baseRing.Circle(cx, cy, rad), 1.4, muted.Alpha(0.35))
-		var core ui.Path
-		pt.FillPath(core.Circle(cx, cy, 2.4), muted.Alpha(0.65))
+		var kind kubaiMotionKind
+		var cols kubaiMotionColors
+		anim := false
+		switch {
+		case done:
+			kind = kubaiMotionCircleCheck
+			cols = resolveKubaiThemeColors(p, p.Dark, phaseDone)
+		case active:
+			if size >= 15 {
+				kind = kubaiMotionListChecks
+			} else {
+				kind = kubaiMotionLoader
+			}
+			cols = resolveKubaiThemeColors(p, p.Dark, phaseThinking)
+			anim = !reduceMotion
+		default:
+			kind = kubaiMotionListTodo
+			base := resolveKubaiThemeColors(p, p.Dark, phaseIdle)
+			cols = kubaiMotionColors{
+				Primary:   p.TextSubtle.Alpha(0.78),
+				Secondary: base.Primary.Alpha(0.80),
+				Tint:      p.TextSubtle.Alpha(0.08),
+			}
+		}
+		var t float64
+		if anim {
+			pt.AnimationFrameRate(30)
+			t = float64(pt.Now().UnixMilli()%600000) / 1000.0
+		}
+		paintKubaiMotionIcon(pt, kind, r, t, cols, 1.0, anim)
 	})
 	return el
 }
@@ -586,7 +591,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 					FontFeatures("tnum").TextColor(pctCol).SingleLine()
 			})
 		}
-		ui.Icon(c, lucide.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0).Rotate(180 * chevProg)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0).Rotate(180 * chevProg)
 	}).OnClick(func() {
 		s.quotaPopOpen = !s.quotaPopOpen
 		if s.quotaPopOpen && s.connected {
@@ -605,7 +610,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 				hdrWrap.Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(6).Grow(1).MinWidth(0).Children(func() {
-							ui.Icon(c, lucide.Gauge()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+							ui.Icon(c, kubai.Gauge()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 							ui.Text(c, s.tr("Quota snapshot")).FontSize(13).FontWeight(640).TextColor(p.Text).SingleLine()
 						})
 						refBtn := ui.ButtonBase(c.Key("hdr-quota-refresh")).Label(s.tr("Refresh quota")).
@@ -618,7 +623,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 							refBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 						}
 						refBtn.Children(func() {
-							s.quotaSpinnerIcon(c, refBtn, "hdr-quota-ref-spin", 11, p.IconMuted, s.probing, lucide.RefreshCw(), reduceMotion)
+							s.quotaSpinnerIcon(c, refBtn, "hdr-quota-ref-spin", 11, p.IconMuted, s.probing, kubai.RefreshCw(), reduceMotion)
 							refLbl := s.tr("Refresh quota")
 							if s.probing {
 								refLbl = s.queryingShortLabel()
@@ -687,7 +692,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 								}
 							}
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Padding(2, 0, 0, 0).Children(func() {
-								ui.Icon(c, lucide.Coins()).FontSize(10.5).TextColor(p.Warning).Shrink(0)
+								ui.Icon(c, kubai.Coins()).FontSize(10.5).TextColor(p.Warning).Shrink(0)
 								ui.Text(c, strings.Join(creditParts, " · ")).FontSize(10.5).FontFeatures("tnum").
 									TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 							})
@@ -724,7 +729,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 									chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
 								}
 								chk.Children(func() {
-									s.quotaSpinnerIcon(c, chk, "hdr-agy-spin", 10, p.Accent, agyProbing, lucide.RefreshCw(), reduceMotion)
+									s.quotaSpinnerIcon(c, chk, "hdr-agy-spin", 10, p.Accent, agyProbing, kubai.RefreshCw(), reduceMotion)
 									chkLbl := s.tr("Check quota")
 									if agyProbing {
 										chkLbl = s.queryingShortLabel()
@@ -754,10 +759,10 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 				}
 				openDash.Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Icon(c, lucide.Gauge()).FontSize(13).TextColor(p.Accent).Shrink(0)
+						ui.Icon(c, kubai.Gauge()).FontSize(13).TextColor(p.Accent).Shrink(0)
 						ui.Text(c, s.tr("Open quota & usage cockpit")).FontSize(12).FontWeight(580).TextColor(p.Accent).SingleLine()
 					})
-					ui.Icon(c, lucide.ArrowRight()).FontSize(13).TextColor(p.Accent).Shrink(0)
+					ui.Icon(c, kubai.ArrowRight()).FontSize(13).TextColor(p.Accent).Shrink(0)
 				}).OnClick(func() {
 					s.quotaPopOpen = false
 					s.openSettings(4, "")
