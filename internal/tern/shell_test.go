@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -210,6 +211,50 @@ func TestPrepareTernShellConfigDirAndShellLabelDetection(t *testing.T) {
 	for _, tc := range cases {
 		if got := detectTernBlockShellLabel(tc.program, tc.command, fallback); got != tc.want {
 			t.Errorf("detectTernBlockShellLabel(%q, %q) = %q, want %q", tc.program, tc.command, got, tc.want)
+		}
+	}
+}
+
+func TestResolveTernBinaryUnderMinimalLaunchServicesPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix/macOS LaunchServices PATH test")
+	}
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ternBin := filepath.Join(localBin, "tern")
+	if err := os.WriteFile(ternBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("VORTEX_TERN", "")
+	// Simulate macOS Finder / LaunchServices minimal PATH without ~/.local/bin or /opt/homebrew/bin.
+	t.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+
+	got := ResolveTernBinary("")
+	if got != ternBin {
+		t.Fatalf("expected ResolveTernBinary to find %q under minimal PATH, got %q", ternBin, got)
+	}
+
+	// Remove ~/.local/bin/tern and verify ~/Applications/Tern.app/Contents/MacOS/tern fallback on darwin.
+	if runtime.GOOS == "darwin" {
+		if err := os.Remove(ternBin); err != nil {
+			t.Fatal(err)
+		}
+		appBin := filepath.Join(fakeHome, "Applications", "Tern.app", "Contents", "MacOS", "tern")
+		if err := os.MkdirAll(filepath.Dir(appBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(appBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gotApp := ResolveTernBinary("")
+		// On hosts that also have /Applications/Tern.app installed, either /Applications or ~/Applications is valid.
+		if gotApp == "" {
+			t.Fatalf("expected ResolveTernBinary to find Tern.app binary on darwin under minimal PATH")
 		}
 	}
 }

@@ -121,8 +121,11 @@ func buildExternalTerminalExec(cfg domain.CLITerminalConfig, sh ResolvedShell, t
 
 	case domain.CLITermHostWezTerm:
 		exe := findExecutable("wezterm.exe", "wezterm")
+		if exe == "" && runtime.GOOS == "darwin" {
+			exe = findMacBundleBinary("WezTerm", "wezterm")
+		}
 		if exe == "" {
-			return "", nil, errors.New("未检测到 WezTerm，请确认 wezterm 在 PATH 中")
+			return "", nil, errors.New("未检测到 WezTerm，请确认已安装 WezTerm")
 		}
 		args := []string{"start"}
 		if cwd != "" {
@@ -136,8 +139,11 @@ func buildExternalTerminalExec(cfg domain.CLITerminalConfig, sh ResolvedShell, t
 
 	case domain.CLITermHostAlacritty:
 		exe := findExecutable("alacritty.exe", "alacritty")
+		if exe == "" && runtime.GOOS == "darwin" {
+			exe = findMacBundleBinary("Alacritty", "alacritty")
+		}
 		if exe == "" {
-			return "", nil, errors.New("未检测到 Alacritty，请确认 alacritty 在 PATH 中")
+			return "", nil, errors.New("未检测到 Alacritty，请确认已安装 Alacritty")
 		}
 		args := []string{"--title", title}
 		if cwd != "" {
@@ -151,8 +157,11 @@ func buildExternalTerminalExec(cfg domain.CLITerminalConfig, sh ResolvedShell, t
 
 	case domain.CLITermHostKitty:
 		exe := findExecutable("kitty")
+		if exe == "" && runtime.GOOS == "darwin" {
+			exe = findMacBundleBinary("kitty", "kitty")
+		}
 		if exe == "" {
-			return "", nil, errors.New("未检测到 Kitty，请确认 kitty 在 PATH 中")
+			return "", nil, errors.New("未检测到 Kitty，请确认已安装 Kitty")
 		}
 		args := []string{"--title", title}
 		if cwd != "" {
@@ -162,13 +171,7 @@ func buildExternalTerminalExec(cfg domain.CLITerminalConfig, sh ResolvedShell, t
 		return exe, args, nil
 
 	case domain.CLITermHostGhostty:
-		exe := findExecutable("ghostty")
-		if exe == "" && runtime.GOOS == "darwin" {
-			cand := "/Applications/Ghostty.app/Contents/MacOS/ghostty"
-			if pathExistsFile(cand) {
-				exe = cand
-			}
-		}
+		exe := findMacBundleBinary("Ghostty", "ghostty")
 		if exe == "" {
 			return "", nil, errors.New("未检测到 Ghostty 终端程序")
 		}

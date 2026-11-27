@@ -12,6 +12,7 @@ import (
 	"unicode/utf16"
 
 	"vortex/internal/domain"
+	"vortex/internal/platform"
 )
 
 // ResolvedShell describes a concrete shell binary and its command syntax dialect.
@@ -756,6 +757,14 @@ func ResolveTernBinary(customPath string) string {
 	if p := findExecutable("tern"); p != "" {
 		return p
 	}
+	if runtime.GOOS == "darwin" {
+		for _, root := range macAppRoots() {
+			cand := filepath.Join(root, "Tern.app", "Contents", "MacOS", "tern")
+			if pathExistsExecutable(cand) {
+				return cand
+			}
+		}
+	}
 	return ""
 }
 
@@ -846,26 +855,30 @@ func resolveCandidate(raw string) string {
 	if pathExistsFile(s) {
 		return s
 	}
-	if p, err := exec.LookPath(s); err == nil {
-		return p
-	}
-	return ""
+	return findExecutable(s)
 }
 
 func findExecutable(names ...string) string {
+	freshDirs := platform.FreshPathDirs()
 	for _, n := range names {
 		n = strings.TrimSpace(n)
 		if n == "" {
 			continue
 		}
 		if filepath.IsAbs(n) {
-			if pathExistsFile(n) {
+			if pathExistsExecutable(n) {
 				return n
 			}
 			continue
 		}
 		if p, err := exec.LookPath(n); err == nil {
 			return p
+		}
+		for _, dir := range freshDirs {
+			cand := filepath.Join(dir, n)
+			if pathExistsExecutable(cand) {
+				return cand
+			}
 		}
 	}
 	return ""
@@ -874,6 +887,27 @@ func findExecutable(names ...string) string {
 func pathExistsFile(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && !st.IsDir()
+}
+
+func pathExistsExecutable(p string) bool {
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return st.Mode()&0o111 != 0
+}
+
+func macAppRoots() []string {
+	roots := []string{"/Applications"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		roots = append(roots, filepath.Join(home, "Applications"))
+	} else if home := os.Getenv("HOME"); home != "" {
+		roots = append(roots, filepath.Join(home, "Applications"))
+	}
+	return roots
 }
 
 func findWindowsPowerShell() string {
@@ -940,10 +974,26 @@ func findMacAppOrBin(appName, binName string) string {
 	if p := findExecutable(binName); p != "" {
 		return p
 	}
-	for _, root := range []string{"/Applications", filepath.Join(os.Getenv("HOME"), "Applications")} {
+	for _, root := range macAppRoots() {
 		bundle := filepath.Join(root, appName+".app")
 		if st, err := os.Stat(bundle); err == nil && st.IsDir() {
 			return bundle
+		}
+	}
+	return ""
+}
+
+func findMacBundleBinary(appName, binName string) string {
+	if p := findExecutable(binName); p != "" {
+		return p
+	}
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	for _, root := range macAppRoots() {
+		cand := filepath.Join(root, appName+".app", "Contents", "MacOS", binName)
+		if pathExistsExecutable(cand) {
+			return cand
 		}
 	}
 	return ""
