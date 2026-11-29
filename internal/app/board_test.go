@@ -128,3 +128,27 @@ func TestBoardCRUDAndAgentGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestBoardFetchGitHubIssuesUsesSilentGHRunner(t *testing.T) {
+	called := false
+	withFakeGH(t, "acme/vortex", "main", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+		called = true
+		if len(args) < 2 || args[0] != "issue" || args[1] != "list" {
+			t.Fatalf("unexpected gh args: %v", args)
+		}
+		return []byte(`[
+			{"number": 12, "title": "Silent gh call", "body": "no window", "state": "OPEN", "url": "https://github.com/acme/vortex/issues/12", "labels": [{"name": "bug"}]}
+		]`), "", nil
+	})
+
+	issues, err := fetchGitHubIssues(context.Background(), "acme/vortex", t.TempDir())
+	if err != nil {
+		t.Fatalf("fetchGitHubIssues failed: %v", err)
+	}
+	if !called {
+		t.Fatal("expected fetchGitHubIssues to route through ghRunCmdFn")
+	}
+	if len(issues) != 1 || issues[0].Number != 12 || issues[0].State != "open" {
+		t.Fatalf("unexpected issues: %+v", issues)
+	}
+}

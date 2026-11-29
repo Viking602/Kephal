@@ -512,3 +512,65 @@ func TestClaudeLiveQuotaMergeRetainAcrossProbesAndDisk(t *testing.T) {
 		t.Fatalf("expected signed-out Claude probe to drop cached quota, got %+v", loggedOut.Quota)
 	}
 }
+
+func TestDimQuotaRetentionAndSignOutClear(t *testing.T) {
+	if !runtimeSupportsActiveQuotaSync("dim") {
+		t.Fatal("expected dim to support active quota sync via capability registry")
+	}
+	a := &App{dataDir: t.TempDir()}
+	settings := domain.DefaultRuntimeSettings()
+	future5h := time.Now().Add(3 * time.Hour).Unix()
+	var signedIn bool = true
+	ad := &contextRecordingProbeAdapter{
+		fn: func(ctx context.Context) agent.Info {
+			if !signedIn {
+				return agent.Info{
+					Name:      "DimAgent",
+					Available: true,
+					Account:   &agent.AccountInfo{LoggedIn: false},
+				}
+			}
+			info := agent.Info{
+				Name:      "DimAgent",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Email: "dim@example.test"},
+				Models:    []domain.ModelInfo{{ID: "dim/auto"}},
+			}
+			if agent.AllowManualQuota(ctx) || agent.AllowQuotaProbe(ctx) {
+				info.Account.Plan = "Pro"
+				info.Quota = &agent.QuotaInfo{
+					UpdatedAt: time.Now().Unix(),
+					Buckets: []agent.QuotaBucket{{
+						ID: "dim:window:5h", Group: "Dim Cloud", Label: "5h",
+						UsedPercent: 15, WindowMinutes: 300, ResetsAt: future5h,
+					}},
+				}
+			}
+			return info
+		},
+	}
+	a.adapters = map[string]agent.Adapter{"dim": ad}
+
+	// 1. Manual quota probe fetches Pro plan and 5h bucket.
+	got := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "dim", Force: true, ManualQuota: true})["dim"]
+	if got.Account == nil || got.Account.Plan != "Pro" || got.Quota == nil || len(got.Quota.Buckets) != 1 {
+		t.Fatalf("expected manual Dim probe to fetch Pro + 1 bucket, got acc=%+v quota=%+v", got.Account, got.Quota)
+	}
+
+	// 2. Subsequent Force-only (non-quota) probe preserves Plan="Pro" and unexpired bucket cleanly.
+	retained := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "dim", Force: true})["dim"]
+	if retained.Account == nil || retained.Account.Plan != "Pro" || retained.Quota == nil || len(retained.Quota.Buckets) != 1 {
+		t.Fatalf("expected non-quota Dim probe to retain Pro + unexpired bucket, got acc=%+v quota=%+v", retained.Account, retained.Quota)
+	}
+	disk := LoadProbeCache(a.dataDir, settings)["dim"]
+	if disk.Quota == nil || len(disk.Quota.Buckets) != 1 || disk.Account == nil || disk.Account.Plan != "Pro" {
+		t.Fatalf("expected persisted Dim quota + Pro plan on disk, got acc=%+v quota=%+v", disk.Account, disk.Quota)
+	}
+
+	// 3. Explicit sign-out clears cached Dim quota cleanly.
+	signedIn = false
+	loggedOut := a.probeRuntimes(t.Context(), ProbeParams{Runtime: "dim", Force: true})["dim"]
+	if loggedOut.Account == nil || loggedOut.Account.LoggedIn || loggedOut.Quota != nil {
+		t.Fatalf("expected signed-out Dim probe to clear cached quota, got acc=%+v quota=%+v", loggedOut.Account, loggedOut.Quota)
+	}
+}

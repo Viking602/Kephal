@@ -10,12 +10,12 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/app"
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+	"vortex/internal/ui/kubai"
 )
 
 // Tab 1: Agent Providers — Sleek inline provider card strip inside the modal sheet
@@ -59,112 +59,135 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 	}
 
 	query := strings.ToLower(strings.TrimSpace(s.settingsRuntimeQuery))
-	ui.Row(c.Key("settings-provider-strip")).FillWidth().Wrap().Gap(8).Children(func() {
-		matched := 0
-		for _, rtDesc := range regRTs {
-			itemRT := rtDesc.ID
-			name := runtimeName(itemRT)
-			info := s.probes[itemRT]
-			if query != "" &&
-				!strings.Contains(strings.ToLower(name), query) &&
-				!strings.Contains(strings.ToLower(itemRT), query) &&
-				!strings.Contains(strings.ToLower(info.Path), query) {
-				continue
-			}
-			matched++
-			selected := rt == itemRT
-			cfg := s.settingsDraft.ConfigFor(itemRT)
-			job := s.installJobs[itemRT]
+	var visibleRTs []domain.RuntimeDescriptor
+	for _, rtDesc := range regRTs {
+		itemRT := rtDesc.ID
+		name := runtimeName(itemRT)
+		info := s.probes[itemRT]
+		if query != "" &&
+			!strings.Contains(strings.ToLower(name), query) &&
+			!strings.Contains(strings.ToLower(itemRT), query) &&
+			!strings.Contains(strings.ToLower(info.Path), query) {
+			continue
+		}
+		visibleRTs = append(visibleRTs, rtDesc)
+	}
+	if len(visibleRTs) == 0 {
+		ui.Text(c, s.tr("No matching agents")).FontSize(12).TextColor(p.TextSubtle).Padding(12, 6)
+	} else {
+		cols := len(visibleRTs)
+		if narrow {
+			cols = min(len(visibleRTs), 2)
+		} else if cols > 5 {
+			cols = 4
+		}
+		ui.Column(c.Key("settings-provider-strip")).FillWidth().Gap(8).Children(func() {
+			for rowStart := 0; rowStart < len(visibleRTs); rowStart += cols {
+				rowEnd := min(rowStart+cols, len(visibleRTs))
+				rowIdx := rowStart / cols
+				ui.Row(c.Key(fmt.Sprintf("settings-provider-row-%d", rowIdx))).FillWidth().Gap(8).Children(func() {
+					for _, rtDesc := range visibleRTs[rowStart:rowEnd] {
+						itemRT := rtDesc.ID
+						name := runtimeName(itemRT)
+						info := s.probes[itemRT]
+						selected := rt == itemRT
+						cfg := s.settingsDraft.ConfigFor(itemRT)
+						job := s.installJobs[itemRT]
 
-			card := ui.ButtonBase(c.Key("settings-rt-row-"+itemRT)).Label(name).
-				Padding(9, 12).Gap(10).Radius(11).AlignItems(ui.Center).
-				Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-			if !narrow && len(regRTs) <= 4 {
-				card.Grow(1).Basis(0).MinWidth(160)
-			} else {
-				card.Shrink(0)
-			}
-			switch {
-			case selected && p.Nebula:
-				card.Background(p.AccentSurface).Border(1.5, p.Accent)
-				card.Shadow(0, 4, 14, 0, p.Accent.Alpha(0.14))
-			case selected:
-				card.Background(p.SidebarRowSelected).Border(1.5, p.Accent)
-			case card.Hovered():
-				card.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
-			default:
-				card.Background(settingsGlassTint(p, 0.58, 0.52)).Border(1, p.Border)
-			}
-			card.Children(func() {
-				if p.Nebula {
-					agentTileBadge(c, itemRT, p.Dark, 26, selected)
-				} else {
-					runtimeLogo(c, itemRT, 18)
-				}
-				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						weight := 540
-						txtCol := p.TextMuted
-						if selected {
-							weight = 640
-							txtCol = p.Text
-						} else if card.Hovered() {
-							txtCol = p.Text
-						}
-						ui.Text(c, name).FontSize(13).FontWeight(weight).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						card := ui.ButtonBase(c.Key("settings-rt-row-"+itemRT)).Label(name).
+							Grow(1).Basis(0).MinWidth(0).Height(56).
+							Padding(0, 11).Gap(9).Radius(11).AlignItems(ui.Center).
+							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 						switch {
-						case job.State == app.InstallRunning:
-							ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
-						case info.Available && info.UpdateAvailable && info.LatestVersion != "":
-							ui.Row(c).Height(16).Padding(0, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
-								Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-								ui.Icon(c, kubai.ArrowUp()).FontSize(9.5).TextColor(p.Accent)
-							})
-						case info.Available:
-							ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
+						case selected && p.Nebula:
+							card.Background(p.AccentSurface).Border(1.5, p.Accent)
+							card.Shadow(0, 4, 14, 0, p.Accent.Alpha(0.14))
+						case selected:
+							card.Background(p.SidebarRowSelected).Border(1.5, p.Accent)
+						case card.Hovered():
+							card.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
 						default:
-							ui.Box(c).Size(6, 6).Radius(3).Background(p.TextSubtle.Alpha(0.42)).Shrink(0)
+							card.Background(settingsGlassTint(p, 0.58, 0.52)).Border(1, p.Border)
 						}
-					})
-					var sub string
-					switch {
-					case job.State == app.InstallRunning:
-						if job.Action == "update" {
-							sub = s.tr("Updating…")
-						} else {
-							sub = s.tr("Installing…")
-						}
-					case info.Available:
-						ver := shortVersionLabel(info.Version)
-						meta := s.permissionModeLabel(cfg.Mode)
-						if info.Account != nil && info.Account.Plan != "" {
-							meta = info.Account.Plan
-						}
-						if ver != "" {
-							sub = ver + " · " + meta
-						} else {
-							sub = meta
-						}
-					default:
-						sub = s.tr("Not installed")
+						card.Children(func() {
+							if p.Nebula {
+								agentTileBadge(c, itemRT, p.Dark, 26, selected)
+							} else {
+								runtimeLogo(c, itemRT, 18)
+							}
+							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+									weight := 540
+									txtCol := p.TextMuted
+									if selected {
+										weight = 640
+										txtCol = p.Text
+									} else if card.Hovered() {
+										txtCol = p.Text
+									}
+									ui.Text(c, name).FontSize(13).FontWeight(weight).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+									switch {
+									case job.State == app.InstallRunning:
+										ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
+									case info.Available && info.UpdateAvailable && info.LatestVersion != "":
+										ui.Row(c).Height(16).Padding(0, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
+											Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
+											ui.Icon(c, kubai.ArrowUp()).FontSize(9.5).TextColor(p.Accent)
+										})
+									case info.Available:
+										ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
+									default:
+										ui.Box(c).Size(6, 6).Radius(3).Background(p.TextSubtle.Alpha(0.42)).Shrink(0)
+									}
+								})
+								var sub string
+								switch {
+								case job.State == app.InstallRunning:
+									if job.Action == "update" {
+										sub = s.tr("Updating…")
+									} else {
+										sub = s.tr("Installing…")
+									}
+								case info.Available:
+									ver := shortVersionLabel(info.Version)
+									meta := s.permissionModeLabel(cfg.Mode)
+									if domain.RuntimeSupportsSubscriptionQuota(itemRT) {
+										if info.Account != nil && info.Account.Plan != "" {
+											meta = info.Account.Plan
+										}
+									} else if info.Account != nil && info.Account.LoggedIn {
+										if lbl := s.authMethodDisplay(itemRT, info.Account.AuthMethod); lbl != "" {
+											meta = lbl
+										}
+									}
+									if ver != "" {
+										sub = ver + " · " + meta
+									} else {
+										sub = meta
+									}
+								default:
+									sub = s.tr("Not installed")
+								}
+								subCol := p.TextSubtle
+								if job.State == app.InstallRunning {
+									subCol = p.Accent
+								}
+								ui.Text(c, sub).FontSize(11).TextColor(subCol).SingleLine().Ellipsis("…")
+							})
+						}).OnClick(func() {
+							s.settingsRuntime = itemRT
+							s.settingsModelPopOpen = false
+							s.installMethodMenu = false
+							s.settingsErr = ""
+						})
 					}
-					subCol := p.TextSubtle
-					if job.State == app.InstallRunning {
-						subCol = p.Accent
+					for pad := rowEnd - rowStart; pad < cols; pad++ {
+						ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(56)
 					}
-					ui.Text(c, sub).FontSize(11).TextColor(subCol).SingleLine().Ellipsis("…")
 				})
-			}).OnClick(func() {
-				s.settingsRuntime = itemRT
-				s.settingsModelPopOpen = false
-				s.installMethodMenu = false
-				s.settingsErr = ""
-			})
-		}
-		if matched == 0 {
-			ui.Text(c, s.tr("No matching agents")).FontSize(12).TextColor(p.TextSubtle).Padding(12, 6)
-		}
-	})
+			}
+		})
+	}
 
 	// Provider detail form with directional horizontal slide/fade on provider switch
 	rtOrder := 0
@@ -201,12 +224,31 @@ func shortVersionLabel(v string) string {
 
 func (s *desktop) authMethodDisplay(rt, method string) string {
 	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "codex_bridge":
+		return s.tr("OpenAI account · Bridged via Codex")
+	case "openai", "openai-codex":
+		return s.tr("OpenAI account")
+	case "openai_api_key":
+		return s.tr("OpenAI API Key")
 	case "chatgpt":
+		if rt == "pi" {
+			return s.tr("OpenAI account")
+		}
 		return s.tr("ChatGPT account")
 	case "google", "oauth-personal", "oauth-business":
 		return s.tr("Google account")
 	case "oauth", "oauth_token", "claudeai":
-		return s.tr("Anthropic OAuth")
+		if rt == "claude" {
+			return s.tr("Anthropic OAuth")
+		}
+		if rt == "pi" {
+			return s.tr("OpenAI account")
+		}
+		return s.tr("OAuth account")
+	case "oauth+api_key":
+		return s.tr("OAuth & API Key")
+	case "custom_providers":
+		return s.tr("Custom model providers")
 	case "auth_token":
 		return s.tr("Auth Token")
 	case "api_key", "apikey", "gemini-api-key":
@@ -219,6 +261,10 @@ func (s *desktop) authMethodDisplay(rt, method string) string {
 			return s.tr("ChatGPT account")
 		case "agy":
 			return s.tr("Google account")
+		case "pi":
+			return s.tr("Provider credentials")
+		case "dim":
+			return s.tr("DimAgent account / API")
 		default:
 			return s.tr("Signed in")
 		}
@@ -294,10 +340,10 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 	_, extraErr := agent.SplitArgs(cfg.ExtraArgs)
 	reduceMotion := s.reduceMotion(c)
 
-	detailCol := ui.Column(c.Key("rt-detail-col-" + rt)).FillWidth().Padding(16, 0, 24, 0).Gap(18)
+	detailCol := ui.Column(c.Key("rt-detail-col-"+rt)).FillWidth().Padding(16, 0, 24, 0).Gap(18)
 	detailCol.Children(func() {
 		// 1. Hero Provider Card
-		hero := ui.Column(c.Key("rt-hero-" + rt)).FillWidth().Padding(16, 18).Gap(12).Radius(14).Clip().
+		hero := ui.Column(c.Key("rt-hero-"+rt)).FillWidth().Padding(16, 18).Gap(12).Radius(14).Clip().
 			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
 		lastJob := ui.Local(hero, "rt-last-job-"+rt, func() *app.InstallJob { return &app.InstallJob{} })
@@ -395,6 +441,72 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				}
 			})
 		})
+
+		// For Pi runtime, surface dedicated sub-tabs right below the hero card:
+		// 0=Overview & config, 1=Plugin Management, 2=Plugin Marketplace.
+		if rt == "pi" {
+			s.ensureExtensionsInit()
+			piInstalledCount := 0
+			for _, pl := range s.ext.state.Plugins {
+				if pl.Format == domain.PluginFormatPi || len(pl.PiNativeExtra) > 0 {
+					piInstalledCount++
+				}
+			}
+			ui.Row(c.Key("pi-rt-subtab-bar")).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+				settingsGlassSegmented(c, p, "pi-rt-subtab", []string{
+					s.trPair("Overview & config", "概览与配置"),
+					fmt.Sprintf("%s (%d)", s.trPair("Plugins", "插件管理"), piInstalledCount),
+					s.trPair("Plugin Market", "插件市场"),
+				}, s.ext.piRuntimeSubTab, func(idx int) {
+					s.ext.piRuntimeSubTab = idx
+					s.ext.agentScopePopOpen = false
+					if idx == 1 && !s.ext.loaded {
+						s.loadExtensions(true)
+					}
+					if idx == 2 {
+						s.ensurePiMarketplaceLoaded()
+					}
+				})
+				ui.Spacer(c)
+				switch s.ext.piRuntimeSubTab {
+				case 1:
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+						settingsGlassButton(c, p, "pi-rt-install-plugin-btn", s.trPair("Install Pi plugin", "手动源安装"), kubai.Plus(), true, false, false, func() {
+							s.ext.installPiPluginOpen = !s.ext.installPiPluginOpen
+						})
+						settingsGlassButton(c, p, "pi-rt-refresh-plugins-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.ext.loading, false, func() {
+							s.loadExtensionsWithToast(true, true)
+						})
+					})
+				case 2:
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+						settingsGlassButton(c, p, "pi-rt-market-custom-btn", s.trPair("Custom source", "手动源安装"), kubai.Puzzle(), false, false, false, func() {
+							s.ext.piRuntimeSubTab = 1
+							s.ext.installPiPluginOpen = true
+						})
+						settingsGlassButton(c, p, "pi-rt-market-refresh-btn", s.trPair("Refresh market", "刷新市场"), kubai.RefreshCw(), false, s.ext.piMarketLoading, false, func() {
+							s.loadPiMarketplace(true, false)
+						})
+					})
+				}
+			})
+
+			if s.ext.piRuntimeSubTab == 1 || s.ext.piRuntimeSubTab == 2 {
+				subProg, subDir := s.localRevealAnim(c, detailCol, "pi-rt-sub-anim", fmt.Sprintf("pi-sub:%d", s.ext.piRuntimeSubTab), s.ext.piRuntimeSubTab, 190*time.Millisecond, reduceMotion)
+				piSubStage := ui.Column(c.Key(fmt.Sprintf("pi-rt-substage-%d", s.ext.piRuntimeSubTab))).FillWidth().Gap(14)
+				if subProg < 0.999 {
+					piSubStage.Translate((1-subProg)*14*subDir, 0).Opacity(0.20 + 0.80*subProg)
+				}
+				piSubStage.Children(func() {
+					if s.ext.piRuntimeSubTab == 1 {
+						s.settingsPiPluginsManageSection(c, p, piSubStage, narrow)
+					} else {
+						s.settingsPiMarketplaceSection(c, p, piSubStage, narrow)
+					}
+				})
+				return
+			}
+		}
 
 		// 2. Account & Quota Card (smooth disclosure when CLI becomes ready or account/quota arrives)
 		showAccQuota := info.Available && (info.Account != nil || info.Quota != nil || rt == "agy")
@@ -727,7 +839,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 
 			// Custom Environment Variables (smooth rotating chevron + height/opacity/Y-glide disclosure)
 			envOpen := s.settingsEnvOpen || strings.TrimSpace(envText) != "" || envErr != nil
-			envRoot := ui.Column(c.Key("rt-env-root-" + rt)).FillWidth().Padding(10, 18, 12, 18).Gap(0)
+			envRoot := ui.Column(c.Key("rt-env-root-"+rt)).FillWidth().Padding(10, 18, 12, 18).Gap(0)
 			envProg := s.animatedDisclosureProgress(envRoot, "rt-env-fold-"+rt, envOpen, reduceMotion)
 			envRoot.Children(func() {
 				hdr := ui.ButtonBase(c.Key("toggle-env-" + rt)).Label(s.tr("Custom environment variables")).
@@ -782,7 +894,27 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 		// still render an account header row instead of showing orphan quota bars.
 		acc = &agent.AccountInfo{LoggedIn: true}
 	}
-	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key")
+	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key" || acc.AuthMethod == "openai_api_key")
+	manualQuotaCap := domain.RuntimeSupportsManualQuotaRefresh(rt)
+	showManualQuota := manualQuotaCap && acc != nil && acc.LoggedIn && !isNonSubscriptionAuthMethod(acc.AuthMethod)
+	rtCap, hasRTCap := domain.RuntimeCustomProviderCap(rt)
+	codexSyncActive := hasRTCap && rtCap.SupportsCodexSync && acc != nil && acc.LoggedIn &&
+		s.runtimeSettings.IsCodexPiBridgeEnabled() &&
+		(acc.AuthMethod == "codex_bridge" || acc.AuthMethod == "openai" || acc.AuthMethod == "openai_api_key")
+	hasCustomSources := false
+	if hasRTCap && acc != nil && acc.LoggedIn {
+		if codexSyncActive {
+			hasCustomSources = true
+		} else {
+			for _, prov := range s.runtimeSettings.ModelProviders {
+				if !domain.IsUnsupportedProviderAPI(prov.API) && len(prov.Clone().EnabledModelsForRuntime(rt)) > 0 {
+					hasCustomSources = true
+					break
+				}
+			}
+		}
+	}
+	showActiveSources := hasCustomSources
 
 	s.settingsBoxGroup(c, p, s.tr("Account & quota"), func() {
 		cardHost := ui.Column(c.Key("rt-acc-quota-host-" + rt)).FillWidth()
@@ -791,7 +923,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 			// Top row: Logged-in account identity + credits/resets chips
 			if acc != nil {
 				accRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center)
-				if hasBuckets || hasQuotaNote || showTokenNote || rt == "agy" || probingRT {
+				if hasBuckets || hasQuotaNote || showTokenNote || showActiveSources || showManualQuota || probingRT {
 					accRow.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 				}
 				if narrow {
@@ -805,24 +937,39 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						}
 						ui.Box(c).Size(32, 32).Radius(8).Center().Shrink(0).
 							Background(tileBg).Border(1, tileBd).Children(func() {
-							ui.Icon(c, ic).FontSize(15).TextColor(tileFg)
+							if rt == "pi" && acc.LoggedIn && (acc.AuthMethod == "codex_bridge" || acc.AuthMethod == "openai" || acc.AuthMethod == "openai_api_key") {
+								runtimeLogoTinted(c, "openai", 16, tileFg)
+							} else {
+								ui.Icon(c, ic).FontSize(15).TextColor(tileFg)
+							}
 						})
 						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+							ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
 								primary := s.tr("Not signed in")
 								if acc.Email != "" {
 									primary = acc.Email
 								} else if acc.LoggedIn {
 									primary = s.tr("Signed in")
 									if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" && m != primary {
-										primary += " · " + m
+										primary = m
 									}
 								}
 								ui.Text(c, primary).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
-								if acc.Plan != "" {
+								planBadge := ""
+								if domain.RuntimeSupportsSubscriptionQuota(rt) {
+									planBadge = strings.TrimSpace(acc.Plan)
+								}
+								if planBadge != "" {
 									ui.Row(c).Height(19).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
 										Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-										ui.Text(c, acc.Plan).FontSize(11).FontWeight(620).TextColor(p.Accent).SingleLine()
+										ui.Text(c, planBadge).FontSize(11).FontWeight(620).TextColor(p.Accent).SingleLine()
+									})
+								}
+								if rt == "pi" && acc.LoggedIn && acc.AuthMethod == "codex_bridge" {
+									ui.Row(c).Height(19).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
+										Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.28)).Children(func() {
+										ui.Icon(c, kubai.Link2()).FontSize(10).TextColor(p.Success).Shrink(0)
+										ui.Text(c, s.tr("Codex Bridge")).FontSize(10.5).FontWeight(600).TextColor(p.Success).SingleLine()
 									})
 								}
 								if acc.Workspace != "" {
@@ -837,7 +984,9 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 								subParts = append(subParts, s.tr("Sign in with the official CLI to view account details and live quota."))
 							} else {
 								if acc.Email != "" {
-									subParts = append(subParts, s.authMethodDisplay(rt, acc.AuthMethod))
+									if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" {
+										subParts = append(subParts, m)
+									}
 								}
 								if acc.Endpoint != "" {
 									subParts = append(subParts, acc.Endpoint)
@@ -850,7 +999,13 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						})
 					})
 
-					if (quota != nil && (quota.Unlimited || quota.Credits != "" || quota.ResetCredits > 0)) || (rt == "agy" && hasBuckets) {
+					if domain.IsCustomProviderEligibleRuntime(rt) {
+						settingsGlassButton(c, p, "rt-open-mp-"+rt, s.tr("Model Providers"), kubai.Layers(), true, false, false, func() {
+							s.openSettings(10, "")
+						})
+					}
+
+					if (quota != nil && (quota.Unlimited || quota.Credits != "" || quota.ResetCredits > 0)) || (showManualQuota && hasBuckets) {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 							if quota != nil && quota.Unlimited {
 								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
@@ -874,13 +1029,13 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 										Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 								})
 							}
-							if rt == "agy" && hasBuckets {
+							if showManualQuota && hasBuckets {
 								refLbl := s.tr("Refresh quota")
 								if probingRT {
 									refLbl = s.queryingShortLabel()
 								}
-								settingsGlassButton(c, p, "settings-agy-refresh-quota", refLbl, kubai.RefreshCw(), true, probingRT, false, func() {
-									s.probeManualQuota("agy")
+								settingsGlassButton(c, p, "settings-refresh-quota-"+rt, refLbl, kubai.RefreshCw(), true, probingRT, false, func() {
+									s.probeManualQuota(rt)
 								})
 							}
 						})
@@ -890,6 +1045,45 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 
 			// Smooth querying shimmer strip while probing this runtime's quota
 			s.quotaQueryShimmerBarOn(c, cardHost, p, "rt-quota-shimmer-"+rt, probingRT, reduceMotion, 0, 0)
+
+			// Active credential & custom model source summary strip for eligible runtimes
+			if showActiveSources {
+				ui.Row(c).FillWidth().Padding(10, 18).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, s.tr("Active sources")).FontSize(11.5).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+					if codexSyncActive {
+						codexCount := 0
+						for _, m := range info.Models {
+							if strings.HasPrefix(strings.ToLower(m.ID), "openai-codex/") || strings.HasPrefix(strings.ToLower(m.ID), "openai/") {
+								codexCount++
+							}
+						}
+						lbl := "OpenAI (Codex)"
+						if codexCount > 0 {
+							lbl = fmt.Sprintf("OpenAI (Codex) · "+s.tr("%d models"), codexCount)
+						}
+						ui.Row(c).Height(22).Padding(0, 8).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
+							Background(settingsGlassTint(p, 0.52, 0.44)).Border(1, p.Border).Children(func() {
+							runtimeLogoTinted(c, "openai", 11, p.Text)
+							ui.Text(c, lbl).FontSize(11).FontWeight(540).TextColor(p.Text).SingleLine()
+						})
+					}
+					for _, prov := range s.runtimeSettings.ModelProviders {
+						if domain.IsUnsupportedProviderAPI(prov.API) {
+							continue
+						}
+						enabled := prov.Clone().EnabledModelsForRuntime(rt)
+						if len(enabled) == 0 {
+							continue
+						}
+						ui.Row(c).Height(22).Padding(0, 8).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
+							Background(settingsGlassTint(p, 0.52, 0.44)).Border(1, p.Border).Children(func() {
+							brandMark(c, aiBrandSlug(prov.ID), 11)
+							ui.Text(c, fmt.Sprintf("%s · "+s.tr("%d models"), prov.Name, len(enabled))).
+								FontSize(11).FontWeight(540).TextColor(p.Text).SingleLine()
+						})
+					}
+				})
+			}
 
 			s.animatedDisclosureOn(c, cardHost, "rt-quota-note-"+rt, hasQuotaNote, reduceMotion, func() {
 				if quota == nil {
@@ -927,9 +1121,9 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 				}
 				showGroupHeaders := len(groups) > 1
 
-				bucketsCol := ui.Column(c.Key("rt-quota-buckets-inner-" + rt)).FillWidth().Padding(14, 18, 16, 18).Gap(14)
+				bucketsCol := ui.Column(c.Key("rt-quota-buckets-inner-"+rt)).FillWidth().Padding(14, 18, 16, 18).Gap(14)
 				if revProg < 0.999 {
-					bucketsCol.Opacity(0.18 + 0.82*revProg).Translate(0, (1-revProg)*8)
+					bucketsCol.Opacity(0.18+0.82*revProg).Translate(0, (1-revProg)*8)
 				}
 				bucketsCol.Children(func() {
 					tileSeq := 0
@@ -966,8 +1160,8 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 					ui.Text(c, s.tr("No fixed quota window reported for custom endpoint / token auth.")).
 						FontSize(12).TextColor(p.TextSubtle).Grow(1).MinWidth(0)
 				})
-			} else if rt == "agy" {
-				s.animatedDisclosureOn(c, cardHost, "rt-agy-empty-"+rt, !hasBuckets, reduceMotion, func() {
+			} else if showManualQuota {
+				s.animatedDisclosureOn(c, cardHost, "rt-manual-empty-"+rt, !hasBuckets, reduceMotion, func() {
 					row := ui.Row(c).FillWidth().Padding(12, 18).Gap(10).AlignItems(ui.Center)
 					if narrow {
 						row.Column().AlignItems(ui.Stretch)
@@ -978,7 +1172,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 							if probingRT {
 								icCol = p.Accent
 							}
-							s.quotaSpinnerIcon(c, cardHost, "rt-agy-prompt-spin", 13, icCol, probingRT, kubai.Gauge(), reduceMotion)
+							s.quotaSpinnerIcon(c, cardHost, "rt-manual-prompt-spin-"+rt, 13, icCol, probingRT, kubai.Gauge(), reduceMotion)
 							promptTxt := s.tr("Quota syncs on startup and randomly as tasks progress.")
 							txtCol := p.TextMuted
 							if probingRT {
@@ -991,8 +1185,8 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						if probingRT {
 							chkLbl = s.queryingShortLabel()
 						}
-						settingsGlassButton(c, p, "settings-agy-check-quota", chkLbl, kubai.RefreshCw(), true, probingRT, false, func() {
-							s.probeManualQuota("agy")
+						settingsGlassButton(c, p, "settings-check-quota-"+rt, chkLbl, kubai.RefreshCw(), true, probingRT, false, func() {
+							s.probeManualQuota(rt)
 						})
 					})
 				})
@@ -1117,7 +1311,7 @@ func (s *desktop) installActionButtons(c *ui.Context, p palette, rt string, opts
 					Disabled: !o.Available,
 				})
 			}
-			chosen := liquidDropdownMenu(c, "install-method-menu-"+rt, &s.installMethodMenu, menuItems, p, s.themeWave.active, func(trigger ui.Element) {
+			chosen := liquidDropdownMenu(c, "install-method-menu-"+rt, &s.installMethodMenu, func() []overlay.MenuItem { return menuItems }, p, s.themeWave.active, func(trigger ui.Element) {
 				trigger.Size(28, 28).Radius(7).Center().Shrink(0).Disabled(!s.connected).
 					Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 				if trigger.Hovered() || s.installMethodMenu {
@@ -1329,6 +1523,33 @@ func (s *desktop) runtimeModeSpecs(rt string) []modeOptionSpec {
 				icon:  kubai.ShieldOff(),
 			},
 		}
+	case "pi":
+		return []modeOptionSpec{
+			{
+				mode:  domain.ModeApprovalRequired,
+				title: s.tr("Supervised"),
+				desc:  s.tr("Asks before file edits, shell commands, and external tool executions via Vortex approvals."),
+				icon:  kubai.Lock(),
+			},
+			{
+				mode:  domain.ModeAutoAcceptEdits,
+				title: s.tr("Auto-accept edits"),
+				desc:  s.tr("Auto-approves workspace file edits; asks before running bash/powershell commands."),
+				icon:  kubai.PenLine(),
+			},
+			{
+				mode:  domain.ModeAuto,
+				title: s.tr("Auto"),
+				desc:  s.tr("Auto-approves routine workspace edits and safe commands; confirms destructive shell commands."),
+				icon:  kubai.ShieldCheck(),
+			},
+			{
+				mode:  domain.ModeFullAccess,
+				title: s.tr("Full access"),
+				desc:  s.tr("Runs Pi's full toolset (read, edit, write, bash/powershell) without confirmation prompts."),
+				icon:  kubai.ShieldOff(),
+			},
+		}
 	default: // agy
 		return []modeOptionSpec{
 			{
@@ -1389,6 +1610,10 @@ func runtimeExtraArgsPlaceholder(rt string) string {
 		return `--enable web_search_request`
 	case "claude":
 		return `--max-budget-usd 5`
+	case "pi":
+		return `--tools +codemode`
+	case "dim":
+		return `--model anthropic/claude-sonnet-4-6`
 	default:
 		return `--verbose`
 	}
@@ -1400,6 +1625,10 @@ func runtimeEnvPlaceholder(rt string) string {
 		return "OPENAI_BASE_URL=https://...\nHTTPS_PROXY=http://127.0.0.1:7890"
 	case "claude":
 		return "ANTHROPIC_BASE_URL=https://...\nHTTPS_PROXY=http://127.0.0.1:7890"
+	case "pi":
+		return "OPENAI_API_KEY=sk-...\nGEMINI_API_KEY=AIza...\nHTTPS_PROXY=http://127.0.0.1:7890"
+	case "dim":
+		return "ANTHROPIC_API_KEY=sk-ant-...\nOPENAI_API_KEY=sk-...\nHTTPS_PROXY=http://127.0.0.1:7890"
 	default:
 		return "HTTPS_PROXY=http://127.0.0.1:7890"
 	}

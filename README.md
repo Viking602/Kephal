@@ -31,8 +31,9 @@ Codex 任务可选 Claude 审查，也可从当前 Codex 会话发起独立审�
 
 - 默认数据目录为 `~/.vortex`（Windows 为 `%USERPROFILE%\.vortex`）。
 - 可通过 `VORTEX_DATA_DIR` 或 `--data-dir` 切换数据库、worktree 和工件目录。
-- `VORTEX_CODEX`、`VORTEX_CLAUDE`、`VORTEX_AGY`、`VORTEX_CHROME` 可指定可执行文件路径。Windows 使用实际的 `.exe`。运行时沿用 CLI 自身的认证方式，模型可在新建会话时指定。
+- `VORTEX_CODEX`、`VORTEX_CLAUDE`、`VORTEX_AGY`、`VORTEX_PI`、`VORTEX_CHROME` 可指定可执行文件路径。Windows 使用实际的 `.exe`。运行时沿用 CLI 自身的认证方式，模型可在新建会话时指定。
 - AGY 通过 ACP 服务（`agy acp`）接入：思考过程、工具调用、权限审批、模型 / 思考强度 / 模式按会话下发。设置 `VORTEX_AGY_TRANSPORT=stream-json` 可回退到旧的 print 模式（该模式不输出思考内容）。
+- Pi 通过原生无头 JSONL RPC（`pi --mode rpc`）接入：支持多供应商模型、思考强度切换、实时工具流、回合中引导（steer）、扩展 UI 审批卡片以及 `--agent-dir` 零侵入隔离。
 - `vortex doctor` 检查 CLI 和本地后台。支持 `gui`、`daemon`、`mcp`、`hook-shim`、`doctor`、`ctl` 入口。`mcp` 由 Codex 运行时拉起，访问范围绑定到活跃回合和已关联的协作任务。
 
 ```powershell

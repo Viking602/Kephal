@@ -7,18 +7,30 @@ require (
 	github.com/chromedp/cdproto v0.0.0-20250724212937-08a3db8b4327
 	github.com/chromedp/chromedp v0.14.2
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v0.8.4-0.20261108082913-9233663736ca
+	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo/vorteximage v0.0.0
 	github.com/gobwas/ws v1.4.0
 	github.com/lobehub/lobe-mygo v0.0.0-20261116124832-d88b4ad7f238
 	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/sergeymakinen/go-ico v1.0.0
 	github.com/yldm-tech/ai-logo/mygo v1.22.0
+	golang.org/x/image v0.46.0
 	golang.org/x/sys v0.48.0
 	modernc.org/sqlite v1.44.3
 	rsc.io/qr v0.2.0
+	vortex-browser-engine v0.0.0
+	vortex.dev/machframe v0.0.0
 )
+
+replace github.com/egoist/mygo/vorteximage => ./internal/mygoimage
+
+replace vortex-browser-engine => ./sidecar/browser-engine
+
+replace vortex.dev/machframe => ./sidecar/browser-engine/machframe
 
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
+	github.com/MoeForge/moejs v0.1.1 // indirect
 	github.com/chromedp/sysutil v1.1.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/go-json-experiment/json v0.0.0-20250725192818-e39067aee2d2 // indirect
@@ -32,9 +44,9 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/segmentio/asm v1.1.3 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
+	github.com/sergeymakinen/go-bmp v1.0.0 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	golang.org/x/exp v0.0.0-20251023183803-a4bb9ffd2546 // indirect
-	golang.org/x/image v0.46.0 // indirect
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/oauth2 v0.35.0 // indirect
 	golang.org/x/sync v0.24.0 // indirect

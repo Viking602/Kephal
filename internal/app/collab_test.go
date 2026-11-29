@@ -22,6 +22,7 @@ type collabProbeRuntime struct {
 	inputs  map[string]string
 	tokens  map[string]string
 	started chan string
+	steered chan agent.Control
 	release map[string]chan struct{}
 }
 
@@ -30,6 +31,7 @@ func newCollabProbeRuntime() *collabProbeRuntime {
 		inputs:  make(map[string]string),
 		tokens:  make(map[string]string),
 		started: make(chan string, 8),
+		steered: make(chan agent.Control, 8),
 		release: make(map[string]chan struct{}),
 	}
 }
@@ -76,17 +78,25 @@ func (r *collabProbeRuntime) Execute(ctx context.Context, spec agent.Spec, sink 
 
 	r.started <- spec.Run.ID
 
-	select {
-	case <-ctx.Done():
-		return agent.Result(domain.Interrupted, "cancelled")
-	case <-ch:
-		_ = sink.Update(agent.Update{ID: "reply", Kind: "assistant", Text: "ok"})
-		return agent.Result(domain.Completed, "")
-	case c := <-controls:
-		if c.Kind == "cancel" {
+	for {
+		select {
+		case <-ctx.Done():
 			return agent.Result(domain.Interrupted, "cancelled")
+		case <-ch:
+			_ = sink.Update(agent.Update{ID: "reply", Kind: "assistant", Text: "ok"})
+			return agent.Result(domain.Completed, "")
+		case c := <-controls:
+			switch c.Kind {
+			case "cancel":
+				return agent.Result(domain.Interrupted, "cancelled")
+			case "steer":
+				r.steered <- c
+				// Mimic real runtimes (AGY / Codex / Pi): emit status-only steer acknowledgment.
+				_ = sink.Update(agent.Update{ID: c.ID, Kind: "steer", Status: "acknowledged"})
+			default:
+				return agent.Result(domain.Completed, "")
+			}
 		}
-		return agent.Result(domain.Completed, "")
 	}
 }
 
@@ -277,6 +287,67 @@ func TestAppSharedWorkspaceFileClaimsAndBilateralMessaging(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for bilateral reply in session_messages long-poll")
+	}
+
+	// 6b. Sending message with wake=true to an ACTIVE running steer-capable session
+	//     must persist a non-empty peer steer entry BEFORE dispatching to controls so
+	//     status-only runtime acknowledgments never leave an empty steer bubble.
+	var steerWakeMsg PeerMessage
+	if err := call("tool.message_send", "", ToolParams{
+		Token:  tok1,
+		Target: t2.ID,
+		Text:   "Heads up: execute.go is clear for your edits.",
+		Wake:   true,
+	}, &steerWakeMsg); err != nil {
+		t.Fatalf("mid-turn wake message_send 1->2: %v", err)
+	}
+	if !steerWakeMsg.WokeTarget {
+		t.Fatalf("expected active-turn wake=true to steer sibling session, got %+v", steerWakeMsg)
+	}
+	select {
+	case ctrl := <-rt.steered:
+		if ctrl.Kind != "steer" || ctrl.ID != "peer-"+steerWakeMsg.ID {
+			t.Fatalf("unexpected steer control: %+v", ctrl)
+		}
+		env, ok := domain.ParsePeerMessage(ctrl.Text)
+		if !ok || env.SenderTitle != "UI Polish" || env.SenderRuntime != "codex" || env.SenderThreadID != t1.ID || env.Body != "Heads up: execute.go is clear for your edits." {
+			t.Fatalf("unexpected steer control payload: ok=%v env=%+v raw=%q", ok, env, ctrl.Text)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for active-turn peer steer control")
+	}
+
+	wantEntryID := r2.ID + "/peer-" + steerWakeMsg.ID
+	var peerEntry domain.Entry
+	steerDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(steerDeadline) {
+		snap, err := db.Snapshot(ctx, t2.ID)
+		if err != nil {
+			t.Fatalf("snapshot t2: %v", err)
+		}
+		for _, e := range snap.Timeline {
+			if e.ID == wantEntryID {
+				peerEntry = e
+				break
+			}
+		}
+		if peerEntry.ID == wantEntryID && peerEntry.Status == "acknowledged" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if peerEntry.ID != wantEntryID {
+		t.Fatalf("missing persisted peer steer entry %s in t2 timeline", wantEntryID)
+	}
+	if peerEntry.Kind != "steer" || peerEntry.Status != "acknowledged" {
+		t.Fatalf("unexpected peer steer entry status/kind: %+v", peerEntry)
+	}
+	if peerEntry.Title != "UI Polish" {
+		t.Fatalf("expected peer steer title to record sender session, got %q", peerEntry.Title)
+	}
+	parsedPeer, ok := domain.ParsePeerMessage(peerEntry.Text)
+	if !ok || parsedPeer.SenderTitle != "UI Polish" || parsedPeer.SenderRuntime != "codex" || parsedPeer.SenderThreadID != t1.ID || parsedPeer.Body != "Heads up: execute.go is clear for your edits." {
+		t.Fatalf("persisted peer steer text missing or malformed: ok=%v parsed=%+v raw=%q", ok, parsedPeer, peerEntry.Text)
 	}
 
 	// 7. Releasing Session 1's run automatically frees its file claims so Session 2 can claim internal/ui/chat.go!

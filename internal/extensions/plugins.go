@@ -13,11 +13,12 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"vortex/internal/domain"
+	"vortex/internal/pluginjs"
 )
 
 const (
-	maxCopyPluginBytes = 48 << 20
-	maxCopyPluginFiles = 1200
+	maxCopyPluginBytes = 64 << 20
+	maxCopyPluginFiles = 4000
 )
 
 // SharedPluginKey returns the canonical override key for an auto-discovered plugin
@@ -54,9 +55,43 @@ type pluginManifestRaw struct {
 	OutputStyles json.RawMessage `json:"outputStyles"`
 }
 
+// InspectPluginPath inspects either a plugin directory (Claude, Codex, AGY, Pi, moejs, or generic)
+// OR a standalone single-file Pi extension (`.ts`, `.js`, `.mjs`).
+func InspectPluginPath(path string, origin domain.ExtensionOrigin) (UnpackedPlugin, bool) {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if clean == "" {
+		return UnpackedPlugin{}, false
+	}
+	st, err := os.Stat(clean)
+	if err != nil {
+		return UnpackedPlugin{}, false
+	}
+	if !st.IsDir() {
+		if !isPiExtensionFile(clean) {
+			return UnpackedPlugin{}, false
+		}
+		base := filepath.Base(clean)
+		name := strings.TrimSuffix(base, filepath.Ext(base))
+		id := Slugify(name)
+		return UnpackedPlugin{
+			Item: domain.PluginItem{
+				ID:            id,
+				Name:          name,
+				Path:          clean,
+				Format:        domain.PluginFormatPi,
+				Origin:        origin,
+				Enabled:       true,
+				PiNativeExtra: []string{"extensions"},
+				PiCompat:      AnalyzeLocalPiPluginCompat(clean),
+			},
+		}, true
+	}
+	return InspectPluginDir(clean, origin)
+}
+
 // InspectPluginDir parses a plugin directory in Claude (.claude-plugin/plugin.json),
-// Codex (.codex-plugin/plugin.json), AGY (plugin.json), or generic .agents bundle format
-// and unpacks its Skills, MCP servers, and Hooks.
+// Codex (.codex-plugin/plugin.json), AGY (plugin.json), Pi (package.json / extensions/),
+// or generic .agents bundle format and unpacks its Skills, MCP servers, and Hooks.
 func InspectPluginDir(dir string, origin domain.ExtensionOrigin) (UnpackedPlugin, bool) {
 	root := filepath.Clean(strings.TrimSpace(dir))
 	if root == "" {
@@ -90,8 +125,29 @@ func InspectPluginDir(dir string, origin domain.ExtensionOrigin) (UnpackedPlugin
 		}
 	}
 
-	// Unpack Skills under <root>/skills/*
+	// Unpack embedded moejs JS/TS script plugin configuration (if declared).
+	scriptMan, hasScript, scriptErr := pluginjs.ParseManifest(root)
+
+	// Inspect Pi package / extension conventions (`package.json` `pi`, `extensions/`, `prompts/`, `themes/`, `index.ts`).
+	piMeta := inspectPiPluginMeta(root, foundMan, hasScript)
+
+	// Unpack Skills under <root>/skills/* and any explicit Pi package `pi.skills` roots.
 	rawSkills := scanSkillRoot(filepath.Join(root, "skills"), origin)
+	if len(piMeta.SkillRoots) > 0 {
+		seenSkillDir := make(map[string]bool, len(rawSkills))
+		for _, sk := range rawSkills {
+			seenSkillDir[canonicalDirKey(sk.Dir)] = true
+		}
+		for _, sr := range piMeta.SkillRoots {
+			for _, sk := range scanSkillRoot(sr, origin) {
+				ck := canonicalDirKey(sk.Dir)
+				if !seenSkillDir[ck] {
+					seenSkillDir[ck] = true
+					rawSkills = append(rawSkills, sk)
+				}
+			}
+		}
+	}
 
 	// Unpack MCP configs under <root>/.mcp.json, mcp.json, mcp_config.json
 	var rawMCPs []domain.MCPServerConfig
@@ -137,16 +193,36 @@ func InspectPluginDir(dir string, origin domain.ExtensionOrigin) (UnpackedPlugin
 		}
 	}
 
-	if !foundMan && len(rawSkills) == 0 && len(rawMCPs) == 0 && len(rawHooks) == 0 {
+	if !foundMan && !hasScript && !piMeta.IsPi && len(rawSkills) == 0 && len(rawMCPs) == 0 && len(rawHooks) == 0 {
 		return UnpackedPlugin{}, false
 	}
-	if format == "" {
-		format = domain.PluginFormatGeneric
+	if format == "" || (hasScript && format == domain.PluginFormatAGY && len(rawSkills) == 0 && len(rawMCPs) == 0 && len(rawHooks) == 0) {
+		if hasScript {
+			format = domain.PluginFormatScript
+		} else if piMeta.IsPi {
+			format = domain.PluginFormatPi
+		} else {
+			format = domain.PluginFormatGeneric
+		}
 	}
 
 	name := strings.TrimSpace(manifest.Name)
+	if name == "" && scriptMan != nil {
+		name = scriptMan.Name
+	}
+	if name == "" && piMeta.Name != "" {
+		name = piMeta.Name
+	}
 	if name == "" {
 		name = filepath.Base(root)
+	}
+	version := strings.TrimSpace(manifest.Version)
+	if version == "" {
+		version = piMeta.Version
+	}
+	desc := strings.TrimSpace(manifest.Description)
+	if desc == "" {
+		desc = piMeta.Description
 	}
 	id := Slugify(name)
 
@@ -198,12 +274,73 @@ func InspectPluginDir(dir string, origin domain.ExtensionOrigin) (UnpackedPlugin
 		}
 	}
 
+	var (
+		scriptCfg      *domain.PluginScriptConfig
+		scriptCommands []domain.PluginCommandSpec
+		scriptTools    []domain.PluginToolSpec
+		scriptHooks    []domain.PluginHookSpec
+		badgeHandler   string
+		scriptErrStr   string
+	)
+	if scriptErr != nil {
+		scriptErrStr = scriptErr.Error()
+	}
+	if scriptMan != nil {
+		cfgCopy := scriptMan.Config
+		scriptCfg = &cfgCopy
+		badgeHandler = scriptMan.BadgeHandler
+		for _, c := range scriptMan.Commands {
+			c.PluginID = id
+			c.PluginName = name
+			scriptCommands = append(scriptCommands, c)
+		}
+		for _, t := range scriptMan.Tools {
+			t.PluginID = id
+			t.PluginName = name
+			t.PluginDir = root
+			scriptTools = append(scriptTools, t)
+		}
+		for idx, sh := range scriptMan.Hooks {
+			scriptHooks = append(scriptHooks, sh)
+			hk := domain.HookConfig{
+				ID:             fmt.Sprintf("%s-script-%s-%d", id, Slugify(string(sh.Event)), idx),
+				Name:           fmt.Sprintf("%s · %s", name, sh.Handler),
+				Event:          sh.Event,
+				Matcher:        sh.Matcher,
+				Command:        fmt.Sprintf("moejs://%s/%s", id, sh.Handler),
+				ScriptPluginID: id,
+				ScriptDir:      root,
+				ScriptHandler:  sh.Handler,
+				Cwd:            root,
+				TimeoutSec:     sh.TimeoutSec,
+				Mode:           domain.HookModeUnified,
+				Origin:         origin,
+				SourcePath:     filepath.Join(root, "plugin.json"),
+				Enabled:        true,
+			}
+			hookItems = append(hookItems, domain.HookItem{
+				Key:      fmt.Sprintf("plugin:%s:script-hook:%d", id, idx),
+				Config:   hk,
+				PluginID: id,
+			})
+			if !seenEv[sh.Event] {
+				seenEv[sh.Event] = true
+				hookEvents = append(hookEvents, sh.Event)
+			}
+		}
+	}
+
+	var piCompat *domain.PiCompatReport
+	if format == domain.PluginFormatPi || len(piMeta.NativeExtras) > 0 {
+		piCompat = AnalyzeLocalPiPluginCompat(root)
+	}
+
 	return UnpackedPlugin{
 		Item: domain.PluginItem{
 			ID:                id,
 			Name:              name,
-			Version:           strings.TrimSpace(manifest.Version),
-			Description:       strings.TrimSpace(manifest.Description),
+			Version:           version,
+			Description:       desc,
 			Path:              root,
 			Format:            format,
 			Origin:            origin,
@@ -212,11 +349,42 @@ func InspectPluginDir(dir string, origin domain.ExtensionOrigin) (UnpackedPlugin
 			MCPIDs:            mcpIDsList,
 			HookEvents:        hookEvents,
 			ClaudeNativeExtra: nativeExtras,
+			PiNativeExtra:     piMeta.NativeExtras,
+			PiCompat:          piCompat,
+			Script:            scriptCfg,
+			ScriptCommands:    scriptCommands,
+			ScriptTools:       scriptTools,
+			ScriptHooks:       scriptHooks,
+			BadgeHandler:      badgeHandler,
+			ScriptError:       scriptErrStr,
 		},
 		Skills: skillItems,
 		MCPs:   mcpItems,
 		Hooks:  hookItems,
 	}, true
+}
+
+// CreateScriptPlugin scaffolds a new embedded moejs TypeScript plugin strictly inside
+// <dataDir>/extensions/plugins/<slug> (0-intrusion on host CLI directories).
+func CreateScriptPlugin(dataDir, name, description string) (domain.ManagedPlugin, error) {
+	dir, id, err := pluginjs.ScaffoldStarterPlugin(dataDir, name, description)
+	if err != nil {
+		return domain.ManagedPlugin{}, err
+	}
+	desc := strings.TrimSpace(description)
+	if desc == "" {
+		desc = "Embedded moejs TypeScript plugin with slash command, MCP tool, hook, and status badge."
+	}
+	return domain.ManagedPlugin{
+		ID:          id,
+		Name:        strings.TrimSpace(name),
+		Version:     "0.1.0",
+		Description: desc,
+		Path:        dir,
+		Format:      domain.PluginFormatScript,
+		Origin:      domain.OriginVortex,
+		Enabled:     true,
+	}, nil
 }
 
 func expandPluginVars(s, pluginRoot string) string {
@@ -325,7 +493,7 @@ func DiscoverVisiblePlugins(settings domain.ExtensionSettings, home, worktree st
 		if origin == "" {
 			origin = domain.OriginVortex
 		}
-		up, ok := InspectPluginDir(pl.Path, origin)
+		up, ok := InspectPluginPath(pl.Path, origin)
 		if !ok {
 			// Keep visible even if path temporarily unavailable so user can remove it.
 			up = UnpackedPlugin{
@@ -335,6 +503,7 @@ func DiscoverVisiblePlugins(settings domain.ExtensionSettings, home, worktree st
 					Version:     pl.Version,
 					Description: pl.Description,
 					Path:        pl.Path,
+					Source:      pl.Source,
 					Format:      pl.Format,
 					Origin:      origin,
 				},
@@ -354,6 +523,10 @@ func DiscoverVisiblePlugins(settings domain.ExtensionSettings, home, worktree st
 		seenKey[key] = struct{}{}
 		up.Item.Key = key
 		up.Item.ID = pl.ID
+		up.Item.Source = pl.Source
+		if pl.Format != "" && up.Item.Format == "" {
+			up.Item.Format = pl.Format
+		}
 		up.Item.Origin = origin
 		up.Item.Enabled = pl.Enabled
 		up.Item.Runtimes = domain.NormalizeRuntimeFilter(pl.Runtimes)
@@ -383,17 +556,21 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 
 	knownIDs := make(map[string]bool, len(visible))
 	knownPaths := make(map[string]bool, len(visible))
+	knownSources := make(map[string]bool, len(visible))
 	for _, up := range visible {
 		knownIDs[strings.ToLower(up.Item.ID)] = true
 		if c := canonicalDirKey(up.Item.Path); c != "" {
 			knownPaths[c] = true
 		}
+		if sk := normalizePiSourceKey(up.Item.Source); sk != "" {
+			knownSources[sk] = true
+		}
 	}
 
 	var out []domain.HostPluginCandidate
 	seen := make(map[string]struct{})
-	addCandidate := func(dir string, origin domain.ExtensionOrigin) {
-		up, ok := InspectPluginDir(dir, origin)
+	addCandidateWithSource := func(path string, origin domain.ExtensionOrigin, source string) {
+		up, ok := InspectPluginPath(path, origin)
 		if !ok {
 			return
 		}
@@ -403,7 +580,10 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 			return
 		}
 		seen[key] = struct{}{}
-		imported := knownIDs[strings.ToLower(up.Item.ID)] || (canon != "" && knownPaths[canon])
+		srcKey := normalizePiSourceKey(source)
+		imported := knownIDs[strings.ToLower(up.Item.ID)] ||
+			(canon != "" && knownPaths[canon]) ||
+			(srcKey != "" && knownSources[srcKey])
 		out = append(out, domain.HostPluginCandidate{
 			Key:               key,
 			ID:                up.Item.ID,
@@ -411,14 +591,19 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 			Version:           up.Item.Version,
 			Description:       up.Item.Description,
 			Path:              up.Item.Path,
+			Source:            strings.TrimSpace(source),
 			Format:            up.Item.Format,
 			Origin:            origin,
 			SkillCount:        len(up.Skills),
 			MCPCount:          len(up.MCPs),
 			HookCount:         len(up.Hooks),
 			ClaudeNativeExtra: up.Item.ClaudeNativeExtra,
+			PiNativeExtra:     up.Item.PiNativeExtra,
 			Imported:          imported,
 		})
+	}
+	addCandidate := func(dir string, origin domain.ExtensionOrigin) {
+		addCandidateWithSource(dir, origin, "")
 	}
 
 	// 1. Claude Code installed_plugins.json
@@ -475,6 +660,9 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 		}
 	}
 
+	// 4. Pi ~/.pi/agent/extensions/* and ~/.pi/agent/settings.json packages/extensions (strictly read-only)
+	scanHostPiPlugins(h, addCandidateWithSource)
+
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Origin != out[j].Origin {
 			return out[i].Origin < out[j].Origin
@@ -484,15 +672,25 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 	return out
 }
 
-// ImportPlugin imports a local plugin directory (Claude, Codex, AGY, or generic bundle)
-// into Vortex-managed storage or universal ~/.agents/plugins/. Large plugins (e.g.
-// containing node_modules > 48 MiB) are referenced in-place safely when importing to Vortex.
+// ImportPlugin imports a local plugin directory (Claude, Codex, AGY, Pi, or generic bundle)
+// or standalone Pi extension file (`.ts`, `.js`, `.mjs`) into Vortex-managed storage or
+// universal ~/.agents/plugins/. Oversized plugins (> 64 MiB or > 4000 files) fall back to
+// safe read-only in-place referencing when importing to Vortex.
 func ImportPlugin(dataDir, home, srcDir string, origin domain.ExtensionOrigin, intoShared bool) (domain.ManagedPlugin, error) {
-	up, ok := InspectPluginDir(srcDir, origin)
+	return ImportPluginWithSource(dataDir, home, srcDir, "", origin, intoShared)
+}
+
+// ImportPluginWithSource extends ImportPlugin with an optional original package source spec.
+func ImportPluginWithSource(dataDir, home, srcPath, source string, origin domain.ExtensionOrigin, intoShared bool) (domain.ManagedPlugin, error) {
+	up, ok := InspectPluginPath(srcPath, origin)
 	if !ok {
-		return domain.ManagedPlugin{}, fmt.Errorf("%w: no valid plugin manifest, skills, MCP, or hooks found in %s", domain.ErrInvalid, srcDir)
+		return domain.ManagedPlugin{}, fmt.Errorf("%w: no valid plugin manifest, Pi extension, skills, MCP, or hooks found in %s", domain.ErrInvalid, srcPath)
 	}
 	slug := Slugify(up.Item.ID)
+	srcInfo, err := os.Stat(up.Item.Path)
+	if err != nil {
+		return domain.ManagedPlugin{}, err
+	}
 
 	var destDir string
 	if intoShared {
@@ -501,7 +699,11 @@ func ImportPlugin(dataDir, home, srcDir string, origin domain.ExtensionOrigin, i
 			return domain.ManagedPlugin{}, fmt.Errorf("%w: could not resolve ~/.agents directory", domain.ErrInvalid)
 		}
 		destDir = filepath.Join(root, "plugins", slug)
-		if canonicalDirKey(up.Item.Path) != canonicalDirKey(destDir) {
+		if !srcInfo.IsDir() {
+			if err := copySinglePluginFile(up.Item.Path, destDir); err != nil {
+				return domain.ManagedPlugin{}, err
+			}
+		} else if canonicalDirKey(up.Item.Path) != canonicalDirKey(destDir) {
 			if err := copyPluginDir(up.Item.Path, destDir); err != nil {
 				return domain.ManagedPlugin{}, err
 			}
@@ -512,9 +714,13 @@ func ImportPlugin(dataDir, home, srcDir string, origin domain.ExtensionOrigin, i
 			return domain.ManagedPlugin{}, fmt.Errorf("%w: data directory is required", domain.ErrInvalid)
 		}
 		destDir = filepath.Join(dataDir, "extensions", "plugins", slug)
-		if canonicalDirKey(up.Item.Path) != canonicalDirKey(destDir) {
+		if !srcInfo.IsDir() {
+			if err := copySinglePluginFile(up.Item.Path, destDir); err != nil {
+				return domain.ManagedPlugin{}, err
+			}
+		} else if canonicalDirKey(up.Item.Path) != canonicalDirKey(destDir) {
 			if err := copyPluginDir(up.Item.Path, destDir); err != nil {
-				// Large bundled plugin (e.g. with node_modules): reference its source path cleanly.
+				// Very large bundled plugin (>64 MiB): fall back to clean read-only in-place reference.
 				_ = os.RemoveAll(destDir)
 				destDir = up.Item.Path
 			}
@@ -524,16 +730,45 @@ func ImportPlugin(dataDir, home, srcDir string, origin domain.ExtensionOrigin, i
 		}
 	}
 
+	var runtimes []string
+	if up.Item.Format == domain.PluginFormatPi && len(up.Skills) == 0 && len(up.MCPs) == 0 && len(up.Hooks) == 0 {
+		runtimes = []string{"pi"}
+	}
+
 	return domain.ManagedPlugin{
 		ID:          slug,
 		Name:        up.Item.Name,
 		Version:     up.Item.Version,
 		Description: up.Item.Description,
 		Path:        destDir,
+		Source:      strings.TrimSpace(source),
 		Format:      up.Item.Format,
 		Origin:      origin,
 		Enabled:     true,
+		Runtimes:    runtimes,
 	}, nil
+}
+
+func copySinglePluginFile(srcFile, dstDir string) error {
+	if err := os.RemoveAll(dstDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return err
+	}
+	in, err := os.Open(srcFile)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	outPath := filepath.Join(dstDir, filepath.Base(srcFile))
+	out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, io.LimitReader(in, maxCopyPluginBytes))
+	closeErr := out.Close()
+	return errors.Join(copyErr, closeErr)
 }
 
 // DeleteManagedPluginDir removes a copied plugin directory only if it resides
@@ -564,10 +799,7 @@ func copyPluginDir(srcDir, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
-			if d.Name() == "node_modules" {
-				return errors.New("plugin contains node_modules; reference in-place")
-			}
+		if d.IsDir() && d.Name() == ".git" {
 			return filepath.SkipDir
 		}
 		rel, err := filepath.Rel(srcDir, path)

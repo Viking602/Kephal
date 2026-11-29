@@ -152,8 +152,67 @@ func normalizeChangedDisplayPath(rawPath, worktree string) string {
 func isEditToolTitle(title string) bool {
 	lowerTitle := strings.ToLower(strings.TrimSpace(title))
 	return title == "File changes" || lowerTitle == "edit" || lowerTitle == "write" || lowerTitle == "multiedit" ||
+		lowerTitle == "multi_edit" || lowerTitle == "notebookedit" || lowerTitle == "notebook_edit" ||
 		lowerTitle == "edit_file" || lowerTitle == "write_file" || lowerTitle == "write_to_file" ||
-		lowerTitle == "replace_file_content" || lowerTitle == "multi_replace_file_content"
+		lowerTitle == "create_file" || lowerTitle == "delete_file" || lowerTitle == "remove_file" ||
+		lowerTitle == "move_file" || lowerTitle == "rename_file" || lowerTitle == "apply_patch" ||
+		lowerTitle == "replace_file_content" || lowerTitle == "multi_replace_file_content" ||
+		lowerTitle == "str_replace_editor" || lowerTitle == "str_replace_based_edit_tool"
+}
+
+func isFailedEditToolStatus(status string) bool {
+	low := strings.ToLower(strings.TrimSpace(status))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "failed") ||
+		strings.HasPrefix(low, "error") ||
+		strings.HasPrefix(low, "cancelled") ||
+		strings.HasPrefix(low, "canceled") ||
+		strings.HasPrefix(low, "declined") ||
+		strings.HasPrefix(low, "denied") ||
+		strings.HasPrefix(low, "rejected") ||
+		strings.HasPrefix(low, "interrupted")
+}
+
+func isAbsoluteChangedPath(rawPath string) bool {
+	p := strings.TrimSpace(strings.ReplaceAll(rawPath, `\`, `/`))
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && p[2] == '/'
+}
+
+func normalizeWorktreeChangedPath(rawPath, worktree string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	if wt := strings.TrimSpace(worktree); wt != "" && isAbsoluteChangedPath(p) {
+		pSlash := strings.ReplaceAll(p, `\`, `/`)
+		wtSlash := strings.TrimRight(strings.ReplaceAll(filepath.Clean(wt), `\`, `/`), "/")
+		if wtSlash == "" {
+			return ""
+		}
+		prefix := wtSlash + "/"
+		caseInsensitive := runtime.GOOS == "windows" || (len(wtSlash) >= 2 && wtSlash[1] == ':')
+		if caseInsensitive {
+			if len(pSlash) <= len(prefix) || !strings.EqualFold(pSlash[:len(prefix)], prefix) {
+				return ""
+			}
+			p = pSlash[len(prefix):]
+		} else {
+			if !strings.HasPrefix(pSlash, prefix) {
+				return ""
+			}
+			p = pSlash[len(prefix):]
+		}
+	}
+	norm := normalizeChangedDisplayPath(p, "")
+	if norm == "" || norm == ".." || strings.HasPrefix(norm, "../") {
+		return ""
+	}
+	return norm
 }
 
 // extractTurnChangesFromTools synthesizes a TurnChanges summary from parsed edit
@@ -164,7 +223,7 @@ func (s *desktop) extractTurnChangesFromTools(rows []timelineRow, worktree strin
 	indexByKey := make(map[string]int)
 
 	addFile := func(rawPath, status string, added, removed int) {
-		norm := normalizeChangedDisplayPath(rawPath, worktree)
+		norm := normalizeWorktreeChangedPath(rawPath, worktree)
 		if norm == "" {
 			return
 		}
@@ -199,15 +258,18 @@ func (s *desktop) extractTurnChangesFromTools(rows []timelineRow, worktree strin
 				continue
 			}
 			for _, tool := range r.tools {
-				if !isEditToolTitle(tool.Title) {
+				if !isEditToolTitle(tool.Title) || isFailedEditToolStatus(tool.Status) {
 					continue
 				}
 				stats := s.cachedEditStatsFor(tool, tool.Title == "File changes")
 				lowerTitle := strings.ToLower(strings.TrimSpace(tool.Title))
-				isWrite := lowerTitle == "write" || lowerTitle == "write_file" || lowerTitle == "write_to_file"
+				isWrite := lowerTitle == "write" || lowerTitle == "write_file" || lowerTitle == "write_to_file" || lowerTitle == "create_file"
+				isDelete := lowerTitle == "delete_file" || lowerTitle == "remove_file"
 				for _, f := range stats.files {
 					st := "M"
-					if isWrite && f.Removed == 0 {
+					if isDelete {
+						st = "D"
+					} else if isWrite && f.Removed == 0 {
 						st = "A"
 					}
 					addFile(f.Path, st, f.Added, f.Removed)

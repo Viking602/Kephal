@@ -240,9 +240,45 @@ func fetchLatestVersion(parent context.Context, runtimeID string) string {
 			}
 		}
 		return ""
+	case "pi":
+		if v := fetchJSONTagVersion(ctx, "https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest"); v != "" {
+			return v
+		}
+		return fetchJSONTagVersion(ctx, "https://api.github.com/repos/earendil-works/pi/releases/latest")
+	case "dim":
+		if v := fetchJSONTagVersion(ctx, "https://registry.npmjs.org/dimcode/alpha"); v != "" {
+			return v
+		}
+		if v := fetchJSONTagVersion(ctx, "https://registry.npmjs.org/dimcode-alpha/alpha"); v != "" {
+			return v
+		}
+		return fetchGitHubReleaseArrayVersion(ctx, "https://api.github.com/repos/arcships/dim/releases?per_page=5")
 	default:
 		return ""
 	}
+}
+
+func fetchGitHubReleaseArrayVersion(ctx context.Context, url string) string {
+	body, ok := fetchShortText(ctx, url)
+	if !ok {
+		return ""
+	}
+	var releases []struct {
+		TagName string `json:"tag_name"`
+		Draft   bool   `json:"draft"`
+	}
+	if json.Unmarshal([]byte(body), &releases) != nil {
+		return ""
+	}
+	for _, rel := range releases {
+		if rel.Draft {
+			continue
+		}
+		if v := ExtractSemver(rel.TagName); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func agyManifestPlatform(goos, goarch string) string {

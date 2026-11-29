@@ -528,7 +528,7 @@ func (a *App) appendInteractiveAskContext(t domain.Thread, hasWorkspaceMCP bool,
 		return input
 	}
 	rt := strings.ToLower(strings.TrimSpace(t.Runtime))
-	if rt != "agy" && rt != "claude" {
+	if rt != "agy" && rt != "claude" && rt != "pi" {
 		return input
 	}
 	if a.asks.markHintSent(t.ID + ":" + rt) {
@@ -536,9 +536,12 @@ func (a *App) appendInteractiveAskContext(t domain.Thread, hasWorkspaceMCP bool,
 	}
 	var b strings.Builder
 	b.WriteString("<vortex_interactive_ask>\n")
-	if rt == "agy" {
+	switch rt {
+	case "agy":
 		b.WriteString("When you need to ask the user clarifying questions or present multiple-choice options in Vortex, call the `vortex` MCP tool `ask_user` (server `vortex`, tool `ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text `[1]/[2]/[3]` option lists (native `ask_question` may be unavailable in headless ACP mode).\n")
-	} else {
+	case "pi":
+		b.WriteString("When you need to ask the user clarifying questions or present multiple-choice options in Vortex, call the `vortex` MCP tool `ask_user` (`mcp__vortex__ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text numbered option lists.\n")
+	default:
 		b.WriteString("When you need to ask the user clarifying questions or present multiple-choice options in Vortex, prefer the `vortex` MCP tool `ask_user` (`mcp__vortex__ask_user`) if native `AskUserQuestion` is unavailable in headless mode, rather than printing plain-text numbered option lists.\n")
 	}
 	b.WriteString("</vortex_interactive_ask>\n\n")

@@ -70,11 +70,12 @@ type Info struct {
 }
 
 type Spec struct {
-	Thread  domain.Thread
-	Run     domain.Run
-	Tools   *ToolAccess
-	Config  domain.RuntimeConfig
-	Profile *RuntimeProfile
+	Thread         domain.Thread
+	Run            domain.Run
+	Tools          *ToolAccess
+	Config         domain.RuntimeConfig
+	Profile        *RuntimeProfile
+	ModelProviders []domain.CustomModelProvider
 }
 
 // RuntimeProfile holds materialized clean-startup isolation overrides (CLI args,
@@ -160,6 +161,34 @@ type QuotaReporter interface {
 
 type quotaProbeContextKey struct{}
 type dataDirContextKey struct{}
+type piBridgeContextKey struct{}
+
+// PiBridgeConfig carries Codex-to-Pi bridging and custom provider definitions into
+// isolated Pi probes without altering the Adapter/Configurable interfaces.
+type PiBridgeConfig struct {
+	BridgeCodexToPi bool
+	CodexModels     []domain.ModelInfo
+	ModelProviders  []domain.CustomModelProvider
+	ProxyBaseURL    string
+	ProxyToken      string
+}
+
+// WithPiBridgeConfig attaches PiBridgeConfig to ctx for isolated Pi probing.
+func WithPiBridgeConfig(ctx context.Context, cfg PiBridgeConfig) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, piBridgeContextKey{}, cfg)
+}
+
+// PiBridgeConfigFromContext retrieves PiBridgeConfig from ctx when set.
+func PiBridgeConfigFromContext(ctx context.Context) (PiBridgeConfig, bool) {
+	if ctx == nil {
+		return PiBridgeConfig{}, false
+	}
+	v, ok := ctx.Value(piBridgeContextKey{}).(PiBridgeConfig)
+	return v, ok
+}
 
 // WithDataDir attaches Vortex's own data directory (e.g. ~/.vortex) to ctx so
 // runtime probes and ephemeral helper invocations stage strictly isolated

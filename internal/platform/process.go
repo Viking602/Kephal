@@ -227,3 +227,10 @@ func VersionWithEnv(ctx context.Context, path string, prefixArgs, env []string) 
 }
 
 func Hide(cmd *exec.Cmd) { hide(cmd) }
+
+// Silent configures cmd for completely non-interactive background execution
+// across all platforms: on Windows it hides the console window and enforces
+// CREATE_NO_WINDOW (preventing console/Windows Terminal popups for both the
+// child and any console grandchildren); on Unix (macOS/Linux) it starts a new
+// session detached from any controlling terminal (/dev/tty).
+func Silent(cmd *exec.Cmd) { silent(cmd) }

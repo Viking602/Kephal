@@ -300,7 +300,12 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 	}
 
 	ui.Box(c).Fill().MinHeight(0).Padding(outerTop, outerRight, outerBottom, outerLeft).Children(func() {
-		card := ui.Column(c).Fill().MinHeight(0).Clip().Background(p.Sidebar)
+		card := ui.Column(c).Fill().MinHeight(0).Clip()
+		if p.hasWallpaper() && !glassIsSolid(p.GlassLevel) {
+			card.Material(wallpaperShellGlassMaterial(p, p.Sidebar, 0.72, 0.72, s.themeWave.active))
+		} else {
+			card.Background(p.Sidebar)
+		}
 		if p.Spring {
 			card.BorderWidth(0, 1, 0, 0).BorderColor(p.SidebarBorder)
 		} else {
@@ -836,11 +841,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	title := func(weight int, fg ui.Color) {
 		if s.titleGenInFlight[t.ID] {
 			ui.Row(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
-				ic := ui.Icon(c, kubai.Sparkles()).FontSize(11).TextColor(p.Accent).Shrink(0)
-				if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
-					pulse := ic.Loop("title-gen-pulse", 1400*time.Millisecond, ui.Linear)
-					ic.Opacity(0.55 + 0.45*float32(math.Sin(float64(pulse)*2*math.Pi)*0.5+0.5))
-				}
+				paintBreathingIcon(c, "title-gen-pulse-"+t.ID, kubai.Sparkles(), 12, 11, p.Accent, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 				if query != "" {
 					ui.Box(c).Grow(1).MinWidth(0).Children(func() {
 						renderHighlightedLabel(c, p, t.Title, query, 13, weight, fg)
@@ -876,7 +877,8 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 						s.setSettled(t.ID, true)
 					}
 				}
-				key := liquidDropdownMenu(c, "more-menu-"+t.ID, moreOpen, s.threadMenuItems(t, rawBranch, false), p, s.themeWave.active, func(tr ui.Element) {
+				items := func() []overlay.MenuItem { return s.threadMenuItems(t, rawBranch, false) }
+				key := liquidDropdownMenu(c, "more-menu-"+t.ID, moreOpen, items, p, s.themeWave.active, func(tr ui.Element) {
 					tr.Label(s.tr("More actions")).Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
 					if tr.Hovered() || *moreOpen {
 						tr.Background(p.SurfaceHover)
@@ -1000,7 +1002,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 							}
 						}
 						ringSt.lastTick = now
-						pt.AnimationFrameRate(60)
+						pt.AnimationFrameRate(36)
 					} else {
 						ringSt.lastTick = time.Time{}
 					}

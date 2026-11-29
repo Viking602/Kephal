@@ -381,6 +381,11 @@ type liveToolBarSnapshot struct {
 	hadSpringTint bool
 }
 
+type liveTailAppearance struct {
+	after string
+	at    time.Time
+}
+
 type toolBarSettleAnim struct {
 	snap      liveToolBarSnapshot
 	startedAt time.Time
@@ -414,18 +419,16 @@ func (s *desktop) liveSegmentAppearProgress(c *ui.Context, v *sessionView, row t
 			return 1, 1
 		}
 		if v.liveTailAppear == nil {
-			v.liveTailAppear = make(map[string]time.Time, 4)
+			v.liveTailAppear = make(map[string]liveTailAppearance, 4)
 		}
-		lastSeen := v.liveTailSeenAt[row.runID]
-		at, ok := v.liveTailAppear[row.runID]
-		if !ok || lastSeen.IsZero() || now.Sub(lastSeen) > 150*time.Millisecond {
-			if !ok || now.Sub(at) > 150*time.Millisecond {
-				at = now
-				v.liveTailAppear[row.runID] = at
-			}
+		appear, ok := v.liveTailAppear[row.runID]
+		// Virtual row remounts should not replay the pause between the same two steps.
+		if !ok || appear.after != row.tailAfter {
+			appear = liveTailAppearance{after: row.tailAfter, at: now}
+			v.liveTailAppear[row.runID] = appear
 		}
 		const tailDur = 240 * time.Millisecond
-		el := now.Sub(at)
+		el := now.Sub(appear.at)
 		if el >= tailDur {
 			return 1, 1
 		}
@@ -1811,11 +1814,14 @@ func v1SubagentAvatar(c *ui.Context, p palette, key, executor string, info subag
 	live := info.IsRunning
 	wrap := ui.Box(c.Key(key)).Size(size, size).Center().Shrink(0)
 	if live {
-		var angle float64
-		if !reduceMotion {
-			angle = float64(wrap.Loop("sav-ring", 900*time.Millisecond, ui.Linear)) * 2 * math.Pi
-		}
+		const ringPeriod = int64(900 * time.Millisecond)
 		wrap.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			var angle float64
+			if !reduceMotion {
+				ns := ((pt.Now().UnixNano() % ringPeriod) + ringPeriod) % ringPeriod
+				angle = float64(ns) / float64(ringPeriod) * 2 * math.Pi
+				pt.AnimationFrameRate(30)
+			}
 			cx := r.X + r.W*0.5
 			cy := r.Y + r.H*0.5
 			rad := min(r.W, r.H)*0.5 - 1.1

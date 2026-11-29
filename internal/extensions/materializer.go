@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
+	"vortex/internal/browser"
 	"vortex/internal/domain"
 	"vortex/internal/platform"
 	agent "vortex/internal/runtime"
@@ -30,14 +31,33 @@ type MaterializeOptions struct {
 	Runtime            string
 	Settings           domain.ExtensionSettings
 	InteractiveCLI     bool   // True when launching an interactive CLI mode terminal tab (isolated from GUI profile files & ACP-only flags).
+	SubagentRole       string // Non-empty for delegated subagent invocations ("subagent" or "subagent-readonly").
 	ReadOnlyPlan       bool   // True for Claude approval-required plan mode (no MCP tools).
 	EnableWorkspaceMCP bool   // Inject built-in `vortex` workspace & sibling-session collaboration MCP across all runtimes.
 	ComputerUseEnabled bool   // Inject host-managed vortex_computer MCP and suppress duplicate raw cua-driver skill/MCP.
+	BrowserMCPEnabled  bool   // Inject host-managed vortex_browser MCP backed by Vortex's CEF OSR browser manager.
 	EnableDesktopGuard bool   // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
-	VortexExe          string          // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
-	CodexExe           string          // Optional custom codex executable for auto-signing Codex hook trusted_hash.
-	ConfigEnv          []domain.EnvVar // Optional Vortex per-runtime custom env vars (used to detect explicit API-key/token auth).
-	SkipTrustRPC       bool            // Set in offline unit tests to skip spawning codex app-server for trusted_hash lookup.
+	VortexExe          string                       // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
+	CodexExe           string                       // Optional custom codex executable for auto-signing Codex hook trusted_hash.
+	ConfigEnv          []domain.EnvVar              // Optional Vortex per-runtime custom env vars (used to detect explicit API-key/token auth).
+	SkipTrustRPC       bool                         // Set in offline unit tests to skip spawning codex app-server for trusted_hash lookup.
+	ModelProviders     []domain.CustomModelProvider // User-configured model providers (currently eligible for "pi" and "codex").
+	BridgeCodexToPi    *bool                        // When nil or true, bridge ~/.codex/auth.json & native Codex models into isolated Pi.
+	CodexModels        []domain.ModelInfo           // Cached/probed native Codex models to bridge into Pi's models.json.
+	ProxyBaseURL       string                       // Optional local loopback proxy base URL (Codex Responses<->Chat bridge & dynamic Pi Codex auth).
+	ProxyToken         string                       // Per-daemon bearer token authenticating requests to ProxyBaseURL.
+}
+
+func (o MaterializeOptions) isCodexPiBridgeEnabled() bool {
+	return o.BridgeCodexToPi == nil || *o.BridgeCodexToPi
+}
+
+func (o MaterializeOptions) isSubagent() bool {
+	return o.SubagentRole == "subagent" || o.SubagentRole == "subagent-readonly"
+}
+
+func (o MaterializeOptions) isReadOnlySubagent() bool {
+	return o.SubagentRole == "subagent-readonly"
 }
 
 // RuntimeMaterializer builds an isolated runtime profile for one agent CLI (DIP/OCP).
@@ -63,6 +83,8 @@ var (
 		"claude": claudeMaterializer{},
 		"codex":  codexMaterializer{},
 		"agy":    agyMaterializer{},
+		"pi":     piMaterializer{},
+		"dim":    dimMaterializer{},
 	}
 )
 
@@ -130,6 +152,12 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 // read-only reviews) so they reuse ONLY original agent login and NEVER write
 // sessions, caches, or config files into the user's standalone agent directories.
 func MaterializeEphemeral(dataDir, homeDir, rt string, cfgEnv []domain.EnvVar, noSessionPersistence bool) (*agent.RuntimeProfile, error) {
+	return MaterializeEphemeralWithProviders(dataDir, homeDir, rt, cfgEnv, noSessionPersistence, nil, nil, nil, "", "")
+}
+
+// MaterializeEphemeralWithProviders extends MaterializeEphemeral with user-configured
+// model providers (for Pi & Codex), Codex-to-Pi bridging, and optional loopback proxy routing.
+func MaterializeEphemeralWithProviders(dataDir, homeDir, rt string, cfgEnv []domain.EnvVar, noSessionPersistence bool, providers []domain.CustomModelProvider, bridgeCodex *bool, codexModels []domain.ModelInfo, proxyBaseURL, proxyToken string) (*agent.RuntimeProfile, error) {
 	rt = strings.ToLower(strings.TrimSpace(rt))
 	dataDir = strings.TrimSpace(dataDir)
 	if dataDir == "" {
@@ -149,14 +177,15 @@ func MaterializeEphemeral(dataDir, homeDir, rt string, cfgEnv []domain.EnvVar, n
 		if err := prepareIsolatedCodexHome(stagedHome, home); err != nil {
 			return nil, err
 		}
-		tomlBytes := buildCodexConfigTOML(nil, nil, false, nil)
+		tomlBytes := buildCodexConfigTOMLWithProvidersProxy(nil, nil, false, nil, providers, proxyBaseURL)
 		if err := writeFileAtomic(filepath.Join(stagedHome, "config.toml"), tomlBytes, 0o600); err != nil {
 			return nil, err
 		}
+		env := append(codexIsolatedEnv(stagedHome), codexCustomProviderEnvVarsWithProxy(providers, cfgEnv, proxyBaseURL, proxyToken)...)
 		return &agent.RuntimeProfile{
 			Hash:         "ephemeral-codex",
 			CleanStartup: true,
-			Env:          codexIsolatedEnv(stagedHome),
+			Env:          env,
 			WorkDir:      stagedHome,
 		}, nil
 
@@ -213,6 +242,51 @@ func MaterializeEphemeral(dataDir, homeDir, rt string, cfgEnv []domain.EnvVar, n
 			Env:          env,
 			WorkDir:      filepath.Join(dataDir, "runtime-profiles", "claude", "ephemeral"),
 		}, nil
+
+	case "pi":
+		stagedAgent := filepath.Join(dataDir, "runtime-profiles", "pi", "ephemeral")
+		if err := os.MkdirAll(stagedAgent, 0o700); err != nil {
+			return nil, err
+		}
+		unlinkIfPointsOutside(filepath.Join(stagedAgent, "sessions"), dataDir)
+		bridgeEnabled := bridgeCodex == nil || *bridgeCodex
+		stagePiCredentialsAndModels(home, stagedAgent, cfgEnv, bridgeEnabled, codexModels, providers, proxyBaseURL, proxyToken)
+		if err := writeFileAtomic(filepath.Join(stagedAgent, "mcp.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
+			return nil, err
+		}
+		extraArgs := []string{
+			"--agent-dir", stagedAgent,
+			"--no-mcp",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-context-files",
+		}
+		if noSessionPersistence {
+			extraArgs = append(extraArgs, "--no-session")
+		}
+		return &agent.RuntimeProfile{
+			Hash:         "ephemeral-pi",
+			CleanStartup: true,
+			ExtraArgs:    extraArgs,
+			Env: []domain.EnvVar{
+				{Key: "PI_CODING_AGENT_DIR", Value: stagedAgent},
+			},
+			WorkDir: stagedAgent,
+		}, nil
+	case "dim":
+		dimHome, err := ensureDimHome(dataDir, homeDir)
+		if err != nil {
+			return nil, err
+		}
+		return &agent.RuntimeProfile{
+			CleanStartup: true,
+			Env: []domain.EnvVar{
+				{Key: "DIMCODE_HOME", Value: dimHome},
+			},
+			WorkDir: dimHome,
+		}, nil
 	default:
 		return nil, nil
 	}
@@ -237,16 +311,32 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 		homeDirName := "unmanaged"
 		if opts.InteractiveCLI {
 			homeDirName = "cli-unmanaged"
+		} else if opts.isSubagent() {
+			if opts.isReadOnlySubagent() || opts.ReadOnlyPlan {
+				homeDirName = "unmanaged-sub-ro"
+			} else {
+				homeDirName = "unmanaged-sub"
+			}
 		}
 		stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", homeDirName)
 		if err := prepareIsolatedCodexHome(stagedHome, opts.HomeDir); err == nil {
 			// Copy host config.toml read-only when present so unmanaged mode honors user prefs
-			// without ever letting Vortex write back into ~/.codex/.
+			// without ever letting Vortex write back into ~/.codex/, then append Vortex custom providers.
 			realCfg := filepath.Join(opts.HomeDir, ".codex", "config.toml")
+			var cfgBytes []byte
 			if raw, rerr := os.ReadFile(realCfg); rerr == nil {
-				_ = writeFileAtomic(filepath.Join(stagedHome, "config.toml"), raw, 0o600)
+				cfgBytes = raw
 			}
-			prof.Env = codexIsolatedEnv(stagedHome)
+			if extraProviders := buildCodexCustomProvidersTOMLWithProxy(opts.ModelProviders, opts.ProxyBaseURL); extraProviders != "" {
+				if len(cfgBytes) > 0 && cfgBytes[len(cfgBytes)-1] != '\n' {
+					cfgBytes = append(cfgBytes, '\n')
+				}
+				cfgBytes = append(cfgBytes, []byte(extraProviders)...)
+			}
+			if len(cfgBytes) > 0 {
+				_ = writeFileAtomic(filepath.Join(stagedHome, "config.toml"), cfgBytes, 0o600)
+			}
+			prof.Env = append(codexIsolatedEnv(stagedHome), codexCustomProviderEnvVarsWithProxy(opts.ModelProviders, opts.ConfigEnv, opts.ProxyBaseURL, opts.ProxyToken)...)
 			prof.WorkDir = stagedHome
 		}
 	case "agy":
@@ -256,6 +346,12 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 			agyDirName = "cli-unmanaged"
 			// Top-level interactive `agy` accepts `--gemini_dir` (underscore), whereas `agy acp` accepts `--gemini-dir`.
 			agyGemFlag = "--gemini_dir"
+		} else if opts.isSubagent() {
+			if opts.isReadOnlySubagent() || opts.ReadOnlyPlan {
+				agyDirName = "unmanaged-sub-ro"
+			} else {
+				agyDirName = "unmanaged-sub"
+			}
 		}
 		stagedGemini := filepath.Join(opts.DataDir, "runtime-profiles", "agy", agyDirName)
 		configDir := filepath.Join(stagedGemini, "config")
@@ -280,11 +376,54 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 		homeDirName := "home"
 		if opts.InteractiveCLI {
 			homeDirName = "cli"
+		} else if opts.isSubagent() {
+			if opts.isReadOnlySubagent() || opts.ReadOnlyPlan {
+				homeDirName = "unmanaged-sub-ro"
+			} else {
+				homeDirName = "unmanaged-sub"
+			}
 		}
 		claudeHome := filepath.Join(opts.DataDir, "runtime-profiles", "claude", homeDirName)
 		if env := prepareClaudeIsolatedConfigDir(claudeHome, opts.HomeDir, opts.ConfigEnv, hostAuthEnv); len(env) > 0 {
 			prof.Env = env
 			prof.WorkDir = claudeHome
+		}
+	case "pi":
+		dirName := "unmanaged"
+		if opts.InteractiveCLI {
+			dirName = "cli-unmanaged"
+		} else if opts.isSubagent() {
+			if opts.isReadOnlySubagent() || opts.ReadOnlyPlan {
+				dirName = "unmanaged-sub-ro"
+			} else {
+				dirName = "unmanaged-sub"
+			}
+		}
+		baseRoot := filepath.Join(opts.DataDir, "runtime-profiles", "pi")
+		stagedAgent := filepath.Join(baseRoot, dirName)
+		sessionsDir := filepath.Join(baseRoot, "state", "sessions")
+		if os.MkdirAll(stagedAgent, 0o700) == nil && os.MkdirAll(sessionsDir, 0o700) == nil {
+			unlinkIfPointsOutside(filepath.Join(stagedAgent, "sessions"), opts.DataDir)
+			_ = ensureLinkedPersistentDir(sessionsDir, filepath.Join(stagedAgent, "sessions"))
+			stagePiCredentialsAndModels(opts.HomeDir, stagedAgent, opts.ConfigEnv, opts.isCodexPiBridgeEnabled(), opts.CodexModels, opts.ModelProviders, opts.ProxyBaseURL, opts.ProxyToken)
+			// Copy read-only host settings/mcp files (never symlink!) so Vortex never mutates ~/.pi/agent.
+			realAgent := filepath.Join(opts.HomeDir, ".pi", "agent")
+			for _, f := range []string{"settings.json", "mcp.json"} {
+				if raw, rerr := os.ReadFile(filepath.Join(realAgent, f)); rerr == nil {
+					_ = writeFileAtomic(filepath.Join(stagedAgent, f), raw, 0o600)
+				}
+			}
+			prof.ExtraArgs = []string{"--agent-dir", stagedAgent, "--session-dir", sessionsDir}
+			prof.Env = []domain.EnvVar{
+				{Key: "PI_CODING_AGENT_DIR", Value: stagedAgent},
+				{Key: "PI_CODING_AGENT_SESSION_DIR", Value: sessionsDir},
+			}
+			prof.WorkDir = stagedAgent
+		}
+	case "dim":
+		if dimHome, err := ensureDimHome(opts.DataDir, opts.HomeDir); err == nil {
+			prof.Env = []domain.EnvVar{{Key: "DIMCODE_HOME", Value: dimHome}}
+			prof.WorkDir = dimHome
 		}
 	}
 	return prof, summary, nil
@@ -324,12 +463,10 @@ func SummarizeAll(settings domain.ExtensionSettings, home, worktree, projectPath
 }
 
 // DiscoverManagedCommands returns the exact slash-command and skill catalog that
-// should appear in Vortex's composer (`/` and `$` menus) when clean startup is ON.
+// should appear in Vortex's composer (`/` and `$` menus) when clean startup is ON,
+// including embedded moejs script plugin slash commands.
 func DiscoverManagedCommands(settings domain.ExtensionSettings, rt, home, worktree, projectPath string, probed []domain.AgentCommand) []domain.AgentCommand {
 	rt = strings.ToLower(strings.TrimSpace(rt))
-	if !settings.IsCleanStartupEnabled() {
-		return agent.DiscoverRuntimeCommands(rt, worktree, probed)
-	}
 	plan := buildResolvedPlan(MaterializeOptions{
 		HomeDir:     home,
 		Worktree:    worktree,
@@ -337,8 +474,15 @@ func DiscoverManagedCommands(settings domain.ExtensionSettings, rt, home, worktr
 		Runtime:     rt,
 		Settings:    settings,
 	})
+	pluginCmds := toPluginSlashCommands(rt, plan.EnabledPlugins)
+	if !settings.IsCleanStartupEnabled() {
+		return domain.MergeAgentCommands(pluginCmds, agent.DiscoverRuntimeCommands(rt, worktree, probed))
+	}
 
 	var lists [][]domain.AgentCommand
+	if len(pluginCmds) > 0 {
+		lists = append(lists, pluginCmds)
+	}
 	if skills := toAgentSkillCommands(rt, plan.EnabledSkills); len(skills) > 0 {
 		lists = append(lists, skills)
 	}
@@ -360,6 +504,24 @@ func DiscoverManagedCommands(settings domain.ExtensionSettings, rt, home, worktr
 	return domain.MergeAgentCommands(lists...)
 }
 
+func toPluginSlashCommands(rt string, plugins []UnpackedPlugin) []domain.AgentCommand {
+	var out []domain.AgentCommand
+	for _, up := range plugins {
+		for _, cmd := range up.Item.ScriptCommands {
+			out = append(out, domain.AgentCommand{
+				Name:        cmd.Name,
+				DisplayName: cmd.Title,
+				Description: cmd.Description,
+				Kind:        domain.CommandKindSlash,
+				Scope:       "plugin",
+				Source:      rt,
+				HostAction:  fmt.Sprintf("plugin:%s:%s", up.Item.ID, cmd.Name),
+			})
+		}
+	}
+	return out
+}
+
 func isolatedSourcesForRuntime(rt string) []string {
 	switch rt {
 	case "claude":
@@ -368,6 +530,10 @@ func isolatedSourcesForRuntime(rt string) []string {
 		return []string{"~/.codex/config.toml", "~/.codex/skills", "~/.codex/plugins", "~/.codex/hooks.json", "codex_apps"}
 	case "agy":
 		return []string{"~/.gemini/config", "~/.gemini/antigravity-cli/skills"}
+	case "pi":
+		return []string{"~/.pi/agent/skills", "~/.pi/agent/extensions", "~/.pi/agent/mcp.json", "~/.pi/agent/settings.json", ".pi/"}
+	case "dim":
+		return []string{"~/.dimcode/skills", "~/.dimcode/hooks.json", "~/.dimcode/mcp.json", "~/.agents/skills", ".dimcode/"}
 	default:
 		return nil
 	}
@@ -539,14 +705,52 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		})
 	}
 
+	// 5b. Built-in host-managed Chromium Browser MCP (`vortex_browser`)
+	browserReady := opts.BrowserMCPEnabled
+	if !browserReady && opts.EnableWorkspaceMCP && strings.TrimSpace(opts.DataDir) != "" {
+		if _, err := browser.ResolveInstalledEngine(opts.DataDir); err == nil {
+			browserReady = true
+		}
+	}
+	if browserReady && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
+		brArgs := []string{"browser-mcp"}
+		if strings.TrimSpace(opts.DataDir) != "" {
+			brArgs = append(brArgs, "--data-dir", opts.DataDir)
+		}
+		enabledMCPs = append(enabledMCPs, domain.MCPItem{
+			Key: "builtin-mcp:vortex_browser",
+			Config: domain.MCPServerConfig{
+				ID:                "vortex_browser",
+				Name:              "Vortex Built-in Browser",
+				Transport:         domain.MCPTransportStdio,
+				Command:           opts.VortexExe,
+				Args:              brArgs,
+				StartupTimeoutSec: 30,
+				ToolTimeoutSec:    120,
+				Enabled:           true,
+				Origin:            domain.OriginVortex,
+			},
+		})
+	}
+
 	// 6. Built-in cross-runtime Shell Desktop Input Guard hook (anti-bypass)
 	if opts.EnableDesktopGuard && strings.TrimSpace(opts.VortexExe) != "" {
 		matcher := "Bash"
 		if opts.Runtime == "agy" {
 			matcher = "run_command|Bash|shell"
+		} else if opts.Runtime == "pi" {
+			matcher = "bash|powershell"
+		} else if opts.Runtime == "dim" {
+			matcher = "exec|execute"
 		}
-		guardCmd := fmt.Sprintf("%s guard-desktop-input --runtime %s --enabled=%t",
-			shellQuoteForPlatform(opts.VortexExe), opts.Runtime, opts.ComputerUseEnabled)
+		guardArgs := fmt.Sprintf("guard-desktop-input --runtime %s --enabled=%t", opts.Runtime, opts.ComputerUseEnabled)
+		guardCmd := shellQuoteForPlatform(opts.VortexExe) + " " + guardArgs
+		if goruntime.GOOS == "windows" && opts.Runtime == "codex" {
+			// Codex runs Windows hooks in PowerShell. The pipeline waits for the GUI
+			// executable, and the explicit exit preserves its blocking exit code.
+			exe := strings.NewReplacer("'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019").Replace(opts.VortexExe)
+			guardCmd = fmt.Sprintf("$ErrorActionPreference = 'Stop'; & '%s' %s | Write-Output; exit $LASTEXITCODE", exe, guardArgs)
+		}
 		enabledHooks = append(enabledHooks, domain.HookItem{
 			Key: "builtin-hook:vortex-desktop-input-guard",
 			Config: domain.HookConfig{
@@ -568,26 +772,48 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		pluginKeys = append(pluginKeys, up.Item.Key+":"+up.Item.Version)
 	}
 
+	var rtProviders []domain.CustomModelProvider
+	if domain.IsCustomProviderEligibleRuntime(opts.Runtime) {
+		for _, p := range opts.ModelProviders {
+			if p.SupportsRuntime(opts.Runtime) && len(p.EnabledModelsForRuntime(opts.Runtime)) > 0 {
+				rtProviders = append(rtProviders, p.Clone())
+			}
+		}
+	}
+	var bridgedCodexIDs []string
+	bridgeCodex := opts.Runtime == "pi" && opts.isCodexPiBridgeEnabled()
+	if bridgeCodex {
+		for _, m := range agent.FilterNativeCodexModels(opts.CodexModels) {
+			bridgedCodexIDs = append(bridgedCodexIDs, m.ID)
+		}
+	}
+
 	hashPayload, _ := json.Marshal(struct {
-		RT          string             `json:"rt"`
-		Clean       bool               `json:"clean"`
-		CLI         bool               `json:"cli,omitempty"`
-		RO          bool               `json:"ro"`
-		WorkspaceMC bool               `json:"wmcp"`
-		CUA         bool               `json:"cua"`
-		Guard       bool               `json:"guard"`
-		Worktree    string             `json:"wt"`
-		Project     string             `json:"pr"`
-		EnSkills    []domain.SkillItem `json:"es"`
-		DisPaths    []string           `json:"ds"`
-		EnMCPs      []domain.MCPItem   `json:"em"`
-		EnPlugins   []string           `json:"ep"`
-		EnHooks     []domain.HookItem  `json:"eh"`
-		NativePlugs []string           `json:"np"`
+		RT          string                       `json:"rt"`
+		Clean       bool                         `json:"clean"`
+		CLI         bool                         `json:"cli,omitempty"`
+		SubRole     string                       `json:"sr,omitempty"`
+		RO          bool                         `json:"ro"`
+		WorkspaceMC bool                         `json:"wmcp"`
+		CUA         bool                         `json:"cua"`
+		Guard       bool                         `json:"guard"`
+		Worktree    string                       `json:"wt"`
+		Project     string                       `json:"pr"`
+		EnSkills    []domain.SkillItem           `json:"es"`
+		DisPaths    []string                     `json:"ds"`
+		EnMCPs      []domain.MCPItem             `json:"em"`
+		EnPlugins   []string                     `json:"ep"`
+		EnHooks     []domain.HookItem            `json:"eh"`
+		NativePlugs []string                     `json:"np"`
+		Providers   []domain.CustomModelProvider `json:"mp,omitempty"`
+		BridgeCodex bool                         `json:"bc,omitempty"`
+		CodexIDs    []string                     `json:"ci,omitempty"`
+		ProxyBase   string                       `json:"px,omitempty"`
 	}{
 		RT:          opts.Runtime,
 		Clean:       opts.Settings.IsCleanStartupEnabled(),
 		CLI:         opts.InteractiveCLI,
+		SubRole:     opts.SubagentRole,
 		RO:          opts.ReadOnlyPlan,
 		WorkspaceMC: opts.EnableWorkspaceMCP,
 		CUA:         opts.ComputerUseEnabled,
@@ -600,6 +826,10 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		EnPlugins:   pluginKeys,
 		EnHooks:     enabledHooks,
 		NativePlugs: claudeNativeDirs,
+		Providers:   rtProviders,
+		BridgeCodex: bridgeCodex,
+		CodexIDs:    bridgedCodexIDs,
+		ProxyBase:   strings.TrimSpace(opts.ProxyBaseURL),
 	})
 	hash := domain.Digest(hashPayload)
 	if len(hash) > 16 {
@@ -713,7 +943,32 @@ func shellQuoteForPlatform(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func buildHookCommand(hk domain.HookConfig, rt, vortexExe string) string {
+func buildHookCommand(hk domain.HookConfig, rt, vortexExe, dataDir string) string {
+	if hk.IsScriptHook() && strings.TrimSpace(vortexExe) != "" {
+		parts := []string{
+			shellQuoteForPlatform(vortexExe),
+			"hook-shim",
+			"--runtime", rt,
+			"--event", string(hk.Event),
+			"--id", shellQuoteForPlatform(hk.ID),
+			"--plugin-dir", shellQuoteForPlatform(hk.ScriptDir),
+			"--handler", shellQuoteForPlatform(hk.ScriptHandler),
+		}
+		if strings.TrimSpace(dataDir) != "" {
+			parts = append(parts, "--data-dir", shellQuoteForPlatform(dataDir))
+		}
+		if strings.TrimSpace(hk.Cwd) != "" {
+			parts = append(parts, "--cwd", shellQuoteForPlatform(hk.Cwd))
+		}
+		if hk.TimeoutSec > 0 {
+			parts = append(parts, "--timeout", strconv.Itoa(hk.TimeoutSec))
+		}
+		joined := strings.Join(parts, " ")
+		if goruntime.GOOS == "windows" && strings.HasPrefix(joined, `"`) && strings.HasSuffix(joined, `"`) {
+			return `"` + joined + `"`
+		}
+		return joined
+	}
 	cmd := strings.TrimSpace(hk.Command)
 	if hk.Mode == domain.HookModeNative || strings.TrimSpace(vortexExe) == "" {
 		return cmd
@@ -741,7 +996,7 @@ func buildHookCommand(hk domain.HookConfig, rt, vortexExe string) string {
 	return joined
 }
 
-func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe string) map[string][]map[string]any {
+func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe, dataDir string) map[string][]map[string]any {
 	byEvent := make(map[string][]map[string]any)
 	for _, it := range items {
 		hk := it.Config
@@ -750,7 +1005,7 @@ func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe string) map
 		}
 		handler := map[string]any{
 			"type":    "command",
-			"command": buildHookCommand(hk, rt, vortexExe),
+			"command": buildHookCommand(hk, rt, vortexExe, dataDir),
 		}
 		if hk.TimeoutSec > 0 {
 			handler["timeout"] = hk.TimeoutSec
@@ -767,7 +1022,7 @@ func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe string) map
 	return byEvent
 }
 
-func buildAGYHooksJSON(items []domain.HookItem, vortexExe string) ([]byte, error) {
+func buildAGYHooksJSON(items []domain.HookItem, vortexExe, dataDir string) ([]byte, error) {
 	root := make(map[string]any, len(items))
 	for i, it := range items {
 		hk := it.Config
@@ -780,7 +1035,7 @@ func buildAGYHooksJSON(items []domain.HookItem, vortexExe string) ([]byte, error
 		}
 		handler := map[string]any{
 			"type":    "command",
-			"command": buildHookCommand(hk, "agy", vortexExe),
+			"command": buildHookCommand(hk, "agy", vortexExe, dataDir),
 		}
 		if hk.TimeoutSec > 0 {
 			handler["timeout"] = hk.TimeoutSec
@@ -851,7 +1106,7 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 	// forwarding ONLY standalone login/auth env keys from ~/.claude/settings.json when
 	// not explicitly overridden in Vortex Runtime Settings.
 	settingsPath := filepath.Join(stageDir, "settings.json")
-	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "claude", opts.VortexExe)
+	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "claude", opts.VortexExe, opts.DataDir)
 	settingsDoc := map[string]any{}
 	if len(hooksMap) == 0 {
 		settingsDoc["disableAllHooks"] = true
@@ -1059,6 +1314,12 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 		// Isolate CLI mode's CODEX_HOME from GUI app-server's home so concurrent GUI + CLI
 		// Codex sessions never contend on config.toml or SQLite WAL state.
 		codexHomeName = "cli"
+	} else if opts.isSubagent() {
+		if opts.isReadOnlySubagent() || opts.ReadOnlyPlan {
+			codexHomeName = "subagent-ro"
+		} else {
+			codexHomeName = "subagent"
+		}
 	}
 	stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", codexHomeName)
 	if err := prepareIsolatedCodexHome(stagedHome, opts.HomeDir); err != nil {
@@ -1078,7 +1339,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 
 	// Materialize hooks.json and resolve Codex trusted_hash entries so user-enabled hooks run cleanly!
 	hooksPath := filepath.Join(stagedHome, "hooks.json")
-	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "codex", opts.VortexExe)
+	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "codex", opts.VortexExe, opts.DataDir)
 	hooksEnabled := len(hooksMap) > 0
 	var hookTrust map[string]string
 	if hooksEnabled {
@@ -1096,7 +1357,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 		_ = os.Remove(hooksPath)
 	}
 
-	tomlBytes := buildCodexConfigTOML(plan.DisabledSkills, plan.EnabledMCPs, hooksEnabled, hookTrust)
+	tomlBytes := buildCodexConfigTOMLWithProvidersProxy(plan.DisabledSkills, plan.EnabledMCPs, hooksEnabled, hookTrust, opts.ModelProviders, opts.ProxyBaseURL)
 	if err := writeFileAtomic(filepath.Join(stagedHome, "config.toml"), tomlBytes, 0o600); err != nil {
 		return nil, summary, err
 	}
@@ -1111,10 +1372,11 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 		_ = os.Remove(rulesPath)
 	}
 
+	codexEnv := append(codexIsolatedEnv(stagedHome), codexCustomProviderEnvVarsWithProxy(opts.ModelProviders, opts.ConfigEnv, opts.ProxyBaseURL, opts.ProxyToken)...)
 	return &agent.RuntimeProfile{
 		Hash:          plan.ProfileHash,
 		CleanStartup:  true,
-		Env:           codexIsolatedEnv(stagedHome),
+		Env:           codexEnv,
 		WorkDir:       stagedHome,
 		EnabledSkills: toAgentSkillCommands("codex", plan.EnabledSkills),
 		EnabledMCPs:   mcpIDs(plan.EnabledMCPs),
@@ -1167,6 +1429,14 @@ func isNativeCodexAgentsDir(skillDir string) bool {
 }
 
 func buildCodexConfigTOML(disabledSkills []domain.SkillItem, enabledMCPs []domain.MCPItem, hooksEnabled bool, hookTrust map[string]string) []byte {
+	return buildCodexConfigTOMLWithProvidersProxy(disabledSkills, enabledMCPs, hooksEnabled, hookTrust, nil, "")
+}
+
+func buildCodexConfigTOMLWithProviders(disabledSkills []domain.SkillItem, enabledMCPs []domain.MCPItem, hooksEnabled bool, hookTrust map[string]string, providers []domain.CustomModelProvider) []byte {
+	return buildCodexConfigTOMLWithProvidersProxy(disabledSkills, enabledMCPs, hooksEnabled, hookTrust, providers, "")
+}
+
+func buildCodexConfigTOMLWithProvidersProxy(disabledSkills []domain.SkillItem, enabledMCPs []domain.MCPItem, hooksEnabled bool, hookTrust map[string]string, providers []domain.CustomModelProvider, proxyBaseURL string) []byte {
 	var b strings.Builder
 	b.WriteString("# Managed by Vortex clean-startup runtime isolation.\n\n")
 	b.WriteString("[features]\n")
@@ -1234,7 +1504,7 @@ func buildCodexConfigTOML(disabledSkills []domain.SkillItem, enabledMCPs []domai
 			if srv.Cwd != "" {
 				b.WriteString("cwd = " + strconv.Quote(srv.Cwd) + "\n")
 			}
-			if srv.ID == "vortex" || srv.ID == "vortex_computer" {
+			if srv.ID == "vortex" || srv.ID == "vortex_computer" || srv.ID == "vortex_browser" {
 				b.WriteString(`env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]` + "\n")
 			}
 		}
@@ -1259,7 +1529,134 @@ func buildCodexConfigTOML(disabledSkills []domain.SkillItem, enabledMCPs []domai
 			}
 		}
 	}
+	if provTOML := buildCodexCustomProvidersTOMLWithProxy(providers, proxyBaseURL); provTOML != "" {
+		b.WriteString(provTOML)
+	}
 	return []byte(b.String())
+}
+
+// buildCodexCustomProvidersTOML renders `[model_providers.vortex_<slug>]` blocks for
+// every enabled OpenAI-compatible user-configured model provider targeting Codex.
+func buildCodexCustomProvidersTOML(providers []domain.CustomModelProvider) string {
+	return buildCodexCustomProvidersTOMLWithProxy(providers, "")
+}
+
+// buildCodexCustomProvidersTOMLWithProxy renders `[model_providers.vortex_<slug>]` blocks.
+// When proxyBaseURL is provided and a provider uses OpenAI Chat Completions, Codex is routed
+// through Vortex's local loopback Responses<->Chat bridge (`wire_api = "responses"`) so all
+// Codex CLI versions reliably drive Chat Completions endpoints without deprecated `wire_api = "chat"`.
+func buildCodexCustomProvidersTOMLWithProxy(providers []domain.CustomModelProvider, proxyBaseURL string) string {
+	proxyBase := strings.TrimRight(strings.TrimSpace(proxyBaseURL), "/")
+	var b strings.Builder
+	seen := make(map[string]bool)
+	for _, raw := range providers {
+		if domain.IsUnsupportedProviderAPI(raw.API) {
+			continue
+		}
+		p := raw.Clone()
+		if !p.SupportsRuntime("codex") || p.ID == "" {
+			continue
+		}
+		if len(p.EnabledModelsForRuntime("codex")) == 0 {
+			continue
+		}
+		effAPI, targetURL, ok := domain.ResolveProviderEndpointForRuntime(p, "codex")
+		if !ok || targetURL == "" {
+			continue
+		}
+		cfgKey, envVar := domain.CodexProviderConfigKey(p.ID)
+		if seen[cfgKey] {
+			continue
+		}
+		seen[cfgKey] = true
+		useChatBridge := proxyBase != "" && effAPI == domain.ProviderAPIOpenAICompletions
+		wireAPI := "chat"
+		if effAPI == domain.ProviderAPIOpenAIResponses {
+			wireAPI = "responses"
+		}
+		if useChatBridge {
+			targetURL = proxyBase + "/_vortex/codex-chat/" + p.ID
+			envVar = "VORTEX_PROXY_TOKEN"
+			wireAPI = "responses"
+		}
+		b.WriteString("\n[model_providers." + formatTOMLKey(cfgKey) + "]\n")
+		b.WriteString("name = " + strconv.Quote(firstNonEmpty(p.Name, p.ID)) + "\n")
+		b.WriteString("base_url = " + strconv.Quote(targetURL) + "\n")
+		b.WriteString("env_key = " + strconv.Quote(envVar) + "\n")
+		b.WriteString("wire_api = " + strconv.Quote(wireAPI) + "\n")
+		if !useChatBridge && len(p.Headers) > 0 {
+			b.WriteString("\n[model_providers." + formatTOMLKey(cfgKey) + ".http_headers]\n")
+			for _, hk := range sortedMapKeys(p.Headers) {
+				b.WriteString(formatTOMLKey(hk) + " = " + strconv.Quote(p.Headers[hk]) + "\n")
+			}
+		}
+	}
+	return b.String()
+}
+
+// codexCustomProviderEnvVars returns `VORTEX_PROVIDER_<SLUG>_API_KEY` environment
+// variables matching the `[model_providers.vortex_<slug>]` blocks emitted into config.toml.
+func codexCustomProviderEnvVars(providers []domain.CustomModelProvider, cfgEnv []domain.EnvVar) []domain.EnvVar {
+	return codexCustomProviderEnvVarsWithProxy(providers, cfgEnv, "", "")
+}
+
+func codexCustomProviderEnvVarsWithProxy(providers []domain.CustomModelProvider, cfgEnv []domain.EnvVar, proxyBaseURL, proxyToken string) []domain.EnvVar {
+	proxyBase := strings.TrimRight(strings.TrimSpace(proxyBaseURL), "/")
+	envStrings := envVarsToStrings(cfgEnv)
+	var out []domain.EnvVar
+	seen := make(map[string]bool)
+	needProxyToken := false
+	for _, raw := range providers {
+		if domain.IsUnsupportedProviderAPI(raw.API) {
+			continue
+		}
+		p := raw.Clone()
+		if !p.SupportsRuntime("codex") || p.ID == "" {
+			continue
+		}
+		if len(p.EnabledModelsForRuntime("codex")) == 0 {
+			continue
+		}
+		effAPI, effURL, ok := domain.ResolveProviderEndpointForRuntime(p, "codex")
+		if !ok || effURL == "" {
+			continue
+		}
+		if proxyBase != "" && effAPI == domain.ProviderAPIOpenAICompletions {
+			needProxyToken = true
+			continue
+		}
+		_, envVar := domain.CodexProviderConfigKey(p.ID)
+		if seen[envVar] {
+			continue
+		}
+		seen[envVar] = true
+		key := agent.ResolveAPIKeyRef(p.APIKey, envStrings)
+		if domain.NormalizeProviderAPI(p.API) == domain.ProviderAPIMagpie {
+			key = domain.ResolveMagpieAuthToken(key, "codex")
+		} else if key == "" {
+			// Local OpenAI-compatible servers (e.g. Ollama) require a non-empty dummy token for Codex env_key.
+			key = "local"
+		}
+		out = append(out, domain.EnvVar{Key: envVar, Value: key})
+	}
+	if needProxyToken && strings.TrimSpace(proxyToken) != "" {
+		out = append(out, domain.EnvVar{Key: "VORTEX_PROXY_TOKEN", Value: strings.TrimSpace(proxyToken)})
+	}
+	return out
+}
+
+func envVarsToStrings(vars []domain.EnvVar) []string {
+	if len(vars) == 0 {
+		return os.Environ()
+	}
+	out := append([]string(nil), os.Environ()...)
+	for _, kv := range vars {
+		k := strings.TrimSpace(kv.Key)
+		if k != "" {
+			out = append(out, k+"="+kv.Value)
+		}
+	}
+	return out
 }
 
 func formatTOMLKey(k string) string {
@@ -1311,6 +1708,12 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	}
 	if opts.InteractiveCLI {
 		scopeKey = "cli-" + scopeKey
+	} else if opts.isSubagent() {
+		if opts.isReadOnlySubagent() || opts.ReadOnlyPlan {
+			scopeKey += "-sub-ro"
+		} else {
+			scopeKey += "-sub"
+		}
 	}
 	stagedGemini := filepath.Join(opts.DataDir, "runtime-profiles", "agy", scopeKey)
 	configDir := filepath.Join(stagedGemini, "config")
@@ -1338,7 +1741,7 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	if err := writeFileAtomic(filepath.Join(configDir, "mcp_config.json"), mcpBody, 0o600); err != nil {
 		return nil, summary, err
 	}
-	agyHooksBody, err := buildAGYHooksJSON(plan.EnabledHooks, opts.VortexExe)
+	agyHooksBody, err := buildAGYHooksJSON(plan.EnabledHooks, opts.VortexExe, opts.DataDir)
 	if err != nil {
 		return nil, summary, err
 	}
@@ -1443,6 +1846,12 @@ func marshalJSONMCPConfig(items []domain.MCPItem, rt string) ([]byte, error) {
 			if len(headers) > 0 {
 				entry["headers"] = headers
 			}
+			if rt == "pi" {
+				entry["exposure"] = "direct"
+				if srv.ToolTimeoutSec > 0 {
+					entry["timeout"] = srv.ToolTimeoutSec
+				}
+			}
 			servers[srv.ID] = entry
 		default:
 			entry := map[string]any{
@@ -1456,6 +1865,12 @@ func marshalJSONMCPConfig(items []domain.MCPItem, rt string) ([]byte, error) {
 			}
 			if len(srv.Env) > 0 {
 				entry["env"] = srv.Env
+			}
+			if rt == "pi" {
+				entry["exposure"] = "direct"
+				if srv.ToolTimeoutSec > 0 {
+					entry["timeout"] = srv.ToolTimeoutSec
+				}
 			}
 			servers[srv.ID] = entry
 		}

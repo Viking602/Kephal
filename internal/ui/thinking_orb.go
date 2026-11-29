@@ -79,6 +79,18 @@ func brandThinkingTint(brand string, dark, monochrome bool, fallback ui.Color) r
 		} else {
 			c = ui.Hex("#2157E2") // Crisp architectural deep cobalt on #FFFFFF
 		}
+	case "pi":
+		if dark {
+			c = ui.Hex("#C084FC") // Luminous Pi orchid-violet
+		} else {
+			c = ui.Hex("#7E22CE") // Crisp architectural violet on #FFFFFF
+		}
+	case "dim":
+		if dark {
+			c = ui.Hex("#4ADE80") // Luminous Dim jade-mint
+		} else {
+			c = ui.Hex("#15803D") // Crisp architectural jade on #FFFFFF
+		}
 	default:
 		c = fallback
 	}

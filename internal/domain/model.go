@@ -107,6 +107,7 @@ func (p Project) EffectiveWorkspaceMode() WorkspaceMode {
 type Thread struct {
 	ID, ProjectID, Title, Runtime, Model, ProviderID string
 	Worktree, Branch, BaseCommit, Draft, InstanceID  string
+	DraftDelegations                                 []AgentMention `json:"DraftDelegations,omitempty"`
 	Epoch                                            int64
 	TaskID                                           string
 	Role                                             string
@@ -194,6 +195,7 @@ type Run struct {
 	TaskID                                                                string
 	Attachments                                                           []Attachment      `json:"Attachments,omitempty"`
 	Skills                                                                []SkillInvocation `json:"Skills,omitempty"`
+	Delegations                                                           []AgentMention    `json:"Delegations,omitempty"`
 }
 
 type Entry struct {
@@ -201,6 +203,7 @@ type Entry struct {
 	ID, RunID, Kind, Title, Text, Status string
 	Attachments                          []Attachment      `json:"Attachments,omitempty"`
 	Skills                               []SkillInvocation `json:"Skills,omitempty"`
+	Delegations                          []AgentMention    `json:"Delegations,omitempty"`
 	StartedAt                            time.Time         `json:"StartedAt,omitempty"`
 	EndedAt                              time.Time         `json:"EndedAt,omitempty"`
 	ExitCode                             *int              `json:"ExitCode,omitempty"`
@@ -229,15 +232,16 @@ type ThreadTimeline struct {
 }
 
 type Snapshot struct {
-	CutoffSeq      int64                     `json:"CutoffSeq"`
-	Projects       []Project                 `json:"Projects"`
-	Threads        []Thread                  `json:"Threads"`
-	Runs           []Run                     `json:"Runs"`
-	Timeline       []Entry                   `json:"Timeline"`
-	ExtraTimelines map[string]ThreadTimeline `json:"ExtraTimelines,omitempty"`
-	Approvals      []Approval                `json:"Approvals"`
-	HasOlder       bool                      `json:"HasOlder"`
-	Tasks          []Task                    `json:"Tasks"`
+	CutoffSeq       int64                     `json:"CutoffSeq"`
+	BrowserRevision uint64                    `json:"BrowserRevision,omitempty"`
+	Projects        []Project                 `json:"Projects"`
+	Threads         []Thread                  `json:"Threads"`
+	Runs            []Run                     `json:"Runs"`
+	Timeline        []Entry                   `json:"Timeline"`
+	ExtraTimelines  map[string]ThreadTimeline `json:"ExtraTimelines,omitempty"`
+	Approvals       []Approval                `json:"Approvals"`
+	HasOlder        bool                      `json:"HasOlder"`
+	Tasks           []Task                    `json:"Tasks"`
 }
 
 type Event struct {

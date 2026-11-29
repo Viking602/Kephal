@@ -603,7 +603,7 @@ func (m *Manager) handleDAGLaunchNode(w http.ResponseWriter, r *http.Request) {
 	}
 	agentKind := runner
 	switch agentKind {
-	case "claude", "codex", "agy", "shell":
+	case "claude", "codex", "agy", "pi", "dim", "shell":
 	case "container-exec":
 		agentKind = "codex"
 	default:

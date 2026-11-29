@@ -181,6 +181,7 @@ func ValidateSettings(settings domain.ExtensionSettings) (domain.ExtensionSettin
 		pl.ID = strings.TrimSpace(pl.ID)
 		pl.Name = strings.TrimSpace(pl.Name)
 		pl.Path = strings.TrimSpace(pl.Path)
+		pl.Source = strings.TrimSpace(pl.Source)
 		if pl.Path == "" {
 			return clean, fmt.Errorf("%w: managed plugin path is required", domain.ErrInvalid)
 		}

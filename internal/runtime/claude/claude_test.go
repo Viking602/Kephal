@@ -511,3 +511,156 @@ func TestTitleArgsIncludeNoSessionPersistenceAndProbeConfigDir(t *testing.T) {
 		t.Fatalf("expected .credentials.json linked into probe dir: %v", err)
 	}
 }
+
+func TestSubagentReadOnlyArgsRestrictEditToolsAndKeepEffort(t *testing.T) {
+	args, err := (Codec{}).ArgsFor(domain.Thread{
+		Role:           "subagent-readonly",
+		Model:          "claude-opus-4-6",
+		Effort:         domain.EffortMax,
+		PermissionMode: domain.ModeFullAccess,
+		ProviderID:     "sub-sess-1",
+	}, domain.RuntimeConfig{ExtraArgs: "--dangerously-skip-permissions --tools Bash,Edit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Last occurrences after ExtraArgs must enforce read-only plan mode without Bash/Edit/Write.
+	lastVal := func(flag string) (int, string) {
+		for i := len(args) - 2; i >= 0; i-- {
+			if args[i] == flag {
+				return i, args[i+1]
+			}
+		}
+		return -1, ""
+	}
+	if pmIdx, pmVal := lastVal("--permission-mode"); pmIdx < 0 || pmVal != "plan" {
+		t.Fatalf("expected trailing --permission-mode plan, got %v", args)
+	}
+	if ppIdx, ppVal := lastVal("--permission-prompts"); ppIdx < 0 || ppVal != "none" {
+		t.Fatalf("expected trailing --permission-prompts none, got %v", args)
+	}
+	ti, tv := lastVal("--tools")
+	extraToolsIdx := slices.Index(args, "--tools")
+	if ti < 0 || tv != "Read,Glob,Grep" || ti <= extraToolsIdx {
+		t.Fatalf("expected enforced --tools Read,Glob,Grep after ExtraArgs, got %v", args)
+	}
+	di, dv := lastVal("--disallowedTools")
+	if di < 0 || !strings.Contains(dv, "Bash") || !strings.Contains(dv, "Edit") || !strings.Contains(dv, "Write") {
+		t.Fatalf("expected --disallowedTools blocking Bash/Edit/Write, got %v", args)
+	}
+	ei := slices.Index(args, "--effort")
+	if ei < 0 || args[ei+1] != "max" {
+		t.Fatalf("expected --effort max, got %v", args)
+	}
+	ri := slices.Index(args, "--resume")
+	if ri < 0 || args[ri+1] != "sub-sess-1" {
+		t.Fatalf("expected --resume sub-sess-1, got %v", args)
+	}
+}
+
+func TestClaudeCustomModelExecutionEnv(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-global-host-key")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+
+	providers := []domain.CustomModelProvider{
+		(domain.CustomModelProvider{
+			ID:      "anthropic-proxy",
+			Name:    "Anthropic Proxy",
+			API:     domain.ProviderAPIAnthropic,
+			BaseURL: "https://claude-proxy.example.com/v1/",
+			APIKey:  "$CUSTOM_ANTHROPIC_TOKEN",
+			Headers: map[string]string{
+				"X-Trace-Id": "trace-42",
+				"X-Team":     "core",
+			},
+			Enabled: true,
+			Agents:  []string{"claude", "dim"},
+			Models: []domain.CustomModelEntry{
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true},
+			},
+		}).Clone(),
+	}
+
+	codec := Codec{}
+	cfg := domain.RuntimeConfig{
+		Env: []domain.EnvVar{{Key: "CUSTOM_ANTHROPIC_TOKEN", Value: "tok-custom-secret"}},
+	}
+	th := domain.Thread{
+		Runtime: "claude",
+		Model:   "anthropic-proxy/claude-sonnet-4-6",
+	}
+
+	eff, extraEnv, stripEnv, bound := codec.ResolveCustomModelExecution(th, cfg, providers)
+	if eff.Model != "claude-sonnet-4-6" {
+		t.Fatalf("expected bare CLI model claude-sonnet-4-6, got %q", eff.Model)
+	}
+	if bound != "anthropic-proxy/claude-sonnet-4-6" {
+		t.Fatalf("expected qualified bound ID anthropic-proxy/claude-sonnet-4-6, got %q", bound)
+	}
+	args, err := codec.ArgsFor(eff, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mi := slices.Index(args, "--model"); mi < 0 || args[mi+1] != "claude-sonnet-4-6" {
+		t.Fatalf("expected bare --model arg, got %v", args)
+	}
+	if !slices.Contains(stripEnv, "ANTHROPIC_API_KEY") {
+		t.Fatalf("expected global ANTHROPIC_API_KEY in stripEnv, got %v", stripEnv)
+	}
+	envMap := map[string]string{}
+	for _, ev := range extraEnv {
+		envMap[ev.Key] = ev.Value
+	}
+	if envMap["ANTHROPIC_BASE_URL"] != "https://claude-proxy.example.com/v1" {
+		t.Fatalf("unexpected ANTHROPIC_BASE_URL: %q", envMap["ANTHROPIC_BASE_URL"])
+	}
+	if envMap["ANTHROPIC_AUTH_TOKEN"] != "tok-custom-secret" {
+		t.Fatalf("unexpected ANTHROPIC_AUTH_TOKEN: %q", envMap["ANTHROPIC_AUTH_TOKEN"])
+	}
+	if envMap["ANTHROPIC_CUSTOM_HEADERS"] != "X-Team: core\nX-Trace-Id: trace-42" {
+		t.Fatalf("unexpected ANTHROPIC_CUSTOM_HEADERS: %q", envMap["ANTHROPIC_CUSTOM_HEADERS"])
+	}
+
+	// Built-in Claude model leaves custom env untouched.
+	effNative, extraNative, stripNative, boundNative := codec.ResolveCustomModelExecution(
+		domain.Thread{Runtime: "claude", Model: "claude-opus-4-6"},
+		cfg,
+		providers,
+	)
+	if effNative.Model != "claude-opus-4-6" || len(extraNative) != 0 || len(stripNative) != 0 || boundNative != "" {
+		t.Fatalf("expected native claude model untouched, got eff=%+v env=%v strip=%v bound=%q", effNative, extraNative, stripNative, boundNative)
+	}
+
+	// Magpie provider routes Claude Code via Anthropic root URL (without /v1) and magpie-claude attribution token.
+	magpieProviders := []domain.CustomModelProvider{
+		(domain.CustomModelProvider{
+			ID:      "magpie",
+			Name:    "Magpie (Local Gateway)",
+			API:     domain.ProviderAPIMagpie,
+			BaseURL: "http://127.0.0.1:3425/v1",
+			Enabled: true,
+			Models: []domain.CustomModelEntry{
+				{ID: "deepseek/deepseek-v4-pro", Name: "DeepSeek V4 Pro", Enabled: true, Reasoning: true},
+				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true},
+			},
+		}).Clone(),
+	}
+	effMagpie, extraMagpie, stripMagpie, boundMagpie := codec.ResolveCustomModelExecution(
+		domain.Thread{Runtime: "claude", Model: "magpie/deepseek/deepseek-v4-pro"},
+		cfg,
+		magpieProviders,
+	)
+	if effMagpie.Model != "deepseek/deepseek-v4-pro" || boundMagpie != "magpie/deepseek/deepseek-v4-pro" {
+		t.Fatalf("unexpected Claude Magpie resolution: eff=%q bound=%q", effMagpie.Model, boundMagpie)
+	}
+	if !slices.Contains(stripMagpie, "ANTHROPIC_API_KEY") {
+		t.Fatalf("expected ANTHROPIC_API_KEY stripped for Claude Magpie execution, got %v", stripMagpie)
+	}
+	magEnv := map[string]string{}
+	for _, ev := range extraMagpie {
+		magEnv[ev.Key] = ev.Value
+	}
+	if magEnv["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:3425" || magEnv["ANTHROPIC_AUTH_TOKEN"] != "magpie-claude" {
+		t.Fatalf("unexpected Claude Magpie env: %+v", magEnv)
+	}
+}

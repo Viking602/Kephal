@@ -75,18 +75,20 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 		}
 		return
 	}
+	view := s.session(t.ID)
+	view.list.ScrollToEnd()
 	if wasComposing {
 		s.triggerSessionSwitch("", t.ID)
 	} else {
 		s.triggerSessionSwitch(prevSelected, t.ID)
 	}
-	if s.writes == nil || s.session(t.ID).timelineLoaded {
+	if s.writes == nil || view.timelineLoaded {
 		s.triggerContentReveal(s.sessionSwitchDir)
 	} else {
 		// Wait to play content entrance animation until useSnapshot loads this thread's history.
 		s.contentRevealAnim.seenGen = s.contentRevealGen
 		s.contentRevealAnim.active = false
-		s.session(t.ID).loadingSince = time.Time{}
+		view.loadingSince = time.Time{}
 	}
 	s.flushDraft(prevSelected)
 	s.closeSessionSidePanels()
@@ -170,7 +172,9 @@ func (s *desktop) callWithNotice(method string, args, result any, reportNotice b
 			if after != nil {
 				after(err)
 			}
-			s.wake()
+			if method != "draft.save" {
+				s.wake()
+			}
 		})
 	})
 }
@@ -184,16 +188,49 @@ func (s *desktop) changeDraft(id string) {
 	s.draftTimer = time.AfterFunc(300*time.Millisecond, func() { s.post(func() { s.flushDraft(id) }) })
 }
 
+func cloneAgentMentionsUI(src []domain.AgentMention) []domain.AgentMention {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]domain.AgentMention, len(src))
+	for i, m := range src {
+		if m.ReadOnly != nil {
+			ro := *m.ReadOnly
+			m.ReadOnly = &ro
+		}
+		out[i] = m
+	}
+	return out
+}
+
+func agentMentionsEqualUI(a, b []domain.AgentMention) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Agent != b[i].Agent ||
+			!strings.EqualFold(strings.TrimSpace(a[i].Model), strings.TrimSpace(b[i].Model)) ||
+			a[i].Effort != b[i].Effort ||
+			!boolPtrEqual(a[i].ReadOnly, b[i].ReadOnly) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *desktop) flushDraft(id string) {
 	v := s.sessions[id]
-	if v == nil || !v.editingDraft || v.sending || v.draft == v.savedDraft {
+	if v == nil || !v.editingDraft || v.sending || (v.draft == v.savedDraft && agentMentionsEqualUI(v.delegations, v.savedDelegations)) {
 		return
 	}
 	text := v.draft
-	s.call("draft.save", app.TextParams{ThreadID: id, Text: text}, nil, func(err error) {
+	dels := cloneAgentMentionsUI(v.delegations)
+	s.call("draft.save", app.TextParams{ThreadID: id, Text: text, Delegations: dels}, nil, func(err error) {
 		if err == nil {
 			v.savedDraft = text
-			v.editingDraft = v.draft != text
+			v.savedDelegations = cloneAgentMentionsUI(dels)
+			v.editingDraft = v.draft != text || !agentMentionsEqualUI(v.delegations, dels)
 		}
 	})
 }
@@ -212,14 +249,28 @@ func (s *desktop) sendDraft(id, method, run string) {
 	text := strings.TrimSpace(rawDraft)
 	var atts []domain.Attachment
 	var skills []domain.SkillInvocation
+	var delegations []domain.AgentMention
+	var annotations []chatQuoteAnnotation
 	if method == "run.send" && len(v.attachments) > 0 {
 		atts = append([]domain.Attachment(nil), v.attachments...)
 	}
 	if method == "run.send" && len(v.skills) > 0 {
 		skills = append([]domain.SkillInvocation(nil), v.skills...)
 	}
-	if (text == "" && len(atts) == 0 && len(skills) == 0) || v.sending {
+	sentGen := v.delegationsGen
+	if method == "run.send" && len(v.delegations) > 0 {
+		delegations = cloneAgentMentionsUI(v.delegations)
+	}
+	sentAnnGen := v.annotationsGen
+	if method == "run.send" && len(v.annotations) > 0 {
+		annotations = append([]chatQuoteAnnotation(nil), v.annotations...)
+	}
+	if (text == "" && len(atts) == 0 && len(skills) == 0 && len(delegations) == 0 && len(annotations) == 0) || v.sending {
 		return
+	}
+	sendText := text
+	if method == "run.send" && len(annotations) > 0 {
+		sendText = formatAnnotationsForPrompt(annotations, text)
 	}
 	s.setSettled(id, false)
 	hasMedia := len(atts) > 0
@@ -228,6 +279,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 		// Headless/demo mode: simulate queue or mid-turn steer locally.
 		if method == "run.steer" {
 			seq := int64(len(v.history) + 1)
+			v.historyRevision++
 			v.history = append(v.history, domain.Entry{
 				Seq: seq, ID: run + "/steer-" + domain.ID()[:8], RunID: run,
 				Kind: "steer", Text: text, Status: "acknowledged",
@@ -242,14 +294,15 @@ func (s *desktop) sendDraft(id, method, run string) {
 		} else {
 			newRun := domain.Run{
 				ID: "run-q-" + domain.ID()[:8], ThreadID: id, Kind: "agent",
-				State: domain.Queued, Input: text, CreatedAt: time.Now().UTC(),
-				Attachments: atts, Skills: skills,
+				State: domain.Queued, Input: sendText, CreatedAt: time.Now().UTC(),
+				Attachments: atts, Skills: skills, Delegations: delegations,
 			}
 			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+			s.runsChanged()
 			v.markMessageSentWithTrajectory(messageLaunchOpts{
 				runID:       newRun.ID,
 				hasMedia:    hasMedia,
-				previewText: text,
+				previewText: sendText,
 				attCount:    len(atts),
 				skillCount:  len(skills),
 				originRect:  originRect,
@@ -262,8 +315,17 @@ func (s *desktop) sendDraft(id, method, run string) {
 			}
 			v.attachments = nil
 			v.skills = nil
+			v.delegations = nil
+			v.savedDelegations = nil
+			v.delegationsGen++
+			v.annotations = nil
+			v.annotationsPopOpen = false
+			v.activeAnnotationPinID = ""
+			v.annotationsGen++
 			v.slashMenu.manualOpen = false
 			v.slashMenu.dismissedDraft = ""
+			v.agentMentionMenu.dismissedDraft = ""
+			v.agentMentionMenu.closeChipPopovers("")
 		}
 		v.list.ScrollToEnd()
 		return
@@ -272,7 +334,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 	expectImmediate := method == "run.send" && !wasActive && len(s.queuedAgentRuns(id)) == 0
 	s.flushDraft(id)
 	v.sending = true
-	var input any = app.TextParams{ThreadID: id, Text: text, Attachments: atts, Skills: skills}
+	var input any = app.TextParams{ThreadID: id, Text: sendText, Attachments: atts, Skills: skills, Delegations: delegations}
 	if method == "run.steer" {
 		input = app.SteerParams{RunID: run, Text: text}
 	}
@@ -287,13 +349,24 @@ func (s *desktop) sendDraft(id, method, run string) {
 				}
 				v.attachments = nil
 				v.skills = nil
+				if v.delegationsGen == sentGen {
+					v.delegations = nil
+					v.savedDelegations = nil
+				}
+				if v.annotationsGen == sentAnnGen {
+					v.annotations = nil
+					v.annotationsPopOpen = false
+					v.activeAnnotationPinID = ""
+				}
 				v.slashMenu.manualOpen = false
 				v.slashMenu.dismissedDraft = ""
+				v.agentMentionMenu.dismissedDraft = ""
+				v.agentMentionMenu.closeChipPopovers("")
 				v.markMessageSentWithTrajectory(messageLaunchOpts{
 					runID:           sent.ID,
 					hasMedia:        hasMedia,
 					expectImmediate: expectImmediate,
-					previewText:     text,
+					previewText:     sendText,
 					attCount:        len(atts),
 					skillCount:      len(skills),
 					originRect:      originRect,
@@ -316,7 +389,11 @@ func (s *desktop) sendDraft(id, method, run string) {
 						if len(sent.Skills) == 0 && len(skills) > 0 {
 							sent.Skills = skills
 						}
+						if len(sent.Delegations) == 0 && len(delegations) > 0 {
+							sent.Delegations = delegations
+						}
 						s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
+						s.runsChanged()
 					}
 				}
 			} else if method == "run.steer" {
@@ -331,7 +408,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 			if rawDraft == v.draft || strings.TrimSpace(v.draft) == text {
 				v.draft = ""
 			}
-			v.editingDraft = v.draft != ""
+			v.editingDraft = v.draft != "" || len(v.delegations) > 0
 			v.list.ScrollToEnd()
 		}
 		s.flushDraft(id)
@@ -342,6 +419,13 @@ func (s *desktop) sendDraft(id, method, run string) {
 // (oldest queued first, newest at the bottom — matching the conversation flow).
 func (s *desktop) queuedAgentRuns(threadID string) []domain.Run {
 	var out []domain.Run
+	if s.indexRuns() {
+		positions := s.threadRunPositions[threadID].queued
+		for i := len(positions) - 1; i >= 0; i-- {
+			out = append(out, s.snapshot.Runs[positions[i]])
+		}
+		return out
+	}
 	for i := len(s.snapshot.Runs) - 1; i >= 0; i-- {
 		r := s.snapshot.Runs[i]
 		if r.ThreadID == threadID && r.Kind == "agent" && r.TaskID == "" && r.State == domain.Queued {
@@ -364,7 +448,15 @@ func (s *desktop) cancelEditQueued(v *sessionView) {
 func (s *desktop) saveEditQueued(v *sessionView) {
 	runID := v.editingQueueID
 	text := v.editingQueueDraft
-	if runID == "" || strings.TrimSpace(text) == "" || len(text) > app.MaxInput {
+	var hasPayload bool
+	for i := range s.snapshot.Runs {
+		if s.snapshot.Runs[i].ID == runID && s.snapshot.Runs[i].State == domain.Queued {
+			r := s.snapshot.Runs[i]
+			hasPayload = len(r.Delegations) > 0 || len(r.Attachments) > 0 || len(r.Skills) > 0
+			break
+		}
+	}
+	if runID == "" || (!hasPayload && strings.TrimSpace(text) == "") || len(text) > app.MaxInput {
 		return
 	}
 	for i := range s.snapshot.Runs {
@@ -394,14 +486,19 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
 	}
 	if s.writes == nil {
 		// Headless/demo mode: simulate live steer promotion (Codex/AGY) or queue front promotion.
-		if active, ok := s.active(t.ID); ok && active.State == domain.Running && domain.RuntimeSupportsSteer(t.Runtime) && active.Kind == "agent" && t.TaskID == "" {
+		if active, ok := s.active(t.ID); ok && active.State == domain.Running && domain.RuntimeSupportsSteer(t.Runtime) &&
+			active.Kind == "agent" && t.TaskID == "" &&
+			strings.TrimSpace(r.Input) != "" &&
+			len(r.Attachments) == 0 && len(r.Skills) == 0 && len(r.Delegations) == 0 {
 			for i := range s.snapshot.Runs {
 				if s.snapshot.Runs[i].ID == r.ID {
 					s.snapshot.Runs[i].State = domain.Cancelled
+					s.runsChanged()
 					break
 				}
 			}
 			seq := int64(len(v.history) + 1)
+			v.historyRevision++
 			v.history = append(v.history, domain.Entry{
 				Seq: seq, ID: active.ID + "/steer-" + r.ID, RunID: active.ID,
 				Kind: "steer", Text: r.Input, Status: "acknowledged",
@@ -421,6 +518,7 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
 			item := s.snapshot.Runs[idx]
 			s.snapshot.Runs = append(s.snapshot.Runs[:idx], s.snapshot.Runs[idx+1:]...)
 			s.snapshot.Runs = append(s.snapshot.Runs, item)
+			s.runsChanged()
 		}
 		return
 	}
@@ -435,6 +533,7 @@ func (s *desktop) cancelQueued(t domain.Thread, r domain.Run) {
 	for i := range s.snapshot.Runs {
 		if s.snapshot.Runs[i].ID == r.ID && s.snapshot.Runs[i].State == domain.Queued {
 			s.snapshot.Runs[i].State = domain.Cancelled
+			s.runsChanged()
 			break
 		}
 	}
@@ -742,6 +841,7 @@ func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg
 			CreatedAt: time.Now().UTC(),
 		}
 		s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+		s.runsChanged()
 		v.list.ScrollToEnd()
 		if toastMsg != "" {
 			s.pushSaveToast(toastMsg)
@@ -771,6 +871,7 @@ func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg
 			}
 			if !seen {
 				s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
+				s.runsChanged()
 			}
 		}
 		v.list.ScrollToEnd()
@@ -805,7 +906,18 @@ func (s *desktop) sendNewSession() {
 	text := strings.TrimSpace(s.newDraft)
 	atts := append([]domain.Attachment(nil), s.newAttachments...)
 	skills := append([]domain.SkillInvocation(nil), s.newSkills...)
-	if s.project == "" || (text == "" && len(atts) == 0 && len(skills) == 0) || len(s.newDraft) > app.MaxInput || s.newSending {
+	var delegations []domain.AgentMention
+	if len(s.newDelegations) > 0 {
+		delegations = make([]domain.AgentMention, len(s.newDelegations))
+		for i, d := range s.newDelegations {
+			if d.ReadOnly != nil {
+				ro := *d.ReadOnly
+				d.ReadOnly = &ro
+			}
+			delegations[i] = d
+		}
+	}
+	if s.project == "" || (text == "" && len(atts) == 0 && len(skills) == 0 && len(delegations) == 0) || len(s.newDraft) > app.MaxInput || s.newSending {
 		return
 	}
 	if len(s.availableRuntimes()) == 0 {
@@ -821,7 +933,9 @@ func (s *desktop) sendNewSession() {
 	cfg := s.runtimeSettings.ConfigFor(rt)
 	proj := s.projectFor(s.project)
 	titleFallback := proj.Name
-	if text == "" && len(skills) > 0 {
+	if text == "" && len(delegations) > 0 && len(skills) == 0 && len(atts) == 0 {
+		titleFallback = "@" + delegations[0].Agent
+	} else if text == "" && len(skills) > 0 {
 		titleFallback = "$" + skills[0].Name
 	} else if text == "" && len(atts) > 0 {
 		titleFallback = s.tr("Attachment message")
@@ -840,6 +954,7 @@ func (s *desktop) sendNewSession() {
 	s.newWorkspaceMenuOpen = false
 	s.newSlashMenu.manualOpen = false
 	s.newSlashMenu.dismissedDraft = ""
+	s.newAgentMentionMenu.dismissedDraft = ""
 
 	effMode := domain.EffectiveMode(s.newPermMode, cfg.Mode)
 	var tier domain.ServiceTier
@@ -898,9 +1013,10 @@ func (s *desktop) sendNewSession() {
 		newRun := domain.Run{
 			ID: "run-q-" + domain.ID()[:8], ThreadID: created.ID, Kind: "agent",
 			State: domain.Queued, Input: rawText, CreatedAt: time.Now().UTC(),
-			Attachments: atts, Skills: skills,
+			Attachments: atts, Skills: skills, Delegations: delegations,
 		}
 		s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+		s.runsChanged()
 		s.session(created.ID).markMessageSentWithTrajectory(messageLaunchOpts{
 			runID:           newRun.ID,
 			hasMedia:        len(atts) > 0,
@@ -913,6 +1029,8 @@ func (s *desktop) sendNewSession() {
 		s.newDraft = ""
 		s.newAttachments = nil
 		s.newSkills = nil
+		s.newDelegations = nil
+		s.newAgentMentionMenu.closeChipPopovers("")
 		s.composingNew = false
 		s.selectThread(created)
 		return
@@ -942,6 +1060,8 @@ func (s *desktop) sendNewSession() {
 		}
 		s.newAttachments = nil
 		s.newSkills = nil
+		s.newDelegations = nil
+		s.newAgentMentionMenu.closeChipPopovers("")
 		s.composingNew = false
 		s.session(t.ID).timelineLoaded = true
 		s.selectThread(t)
@@ -949,21 +1069,31 @@ func (s *desktop) sendNewSession() {
 			s.generateThreadTitle(t.ID, rawText, t.Title, false)
 		}
 		var sent domain.Run
-		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText, Attachments: atts, Skills: skills}, &sent, func(sendErr error) {
+		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText, Attachments: atts, Skills: skills, Delegations: delegations}, &sent, func(sendErr error) {
 			s.newSending = false
-			if sendErr == nil {
+			if sendErr != nil {
 				view := s.session(t.ID)
-				view.markMessageSentWithTrajectory(messageLaunchOpts{
-					runID:           sent.ID,
-					hasMedia:        len(atts) > 0,
-					expectImmediate: true,
-					previewText:     rawText,
-					attCount:        len(atts),
-					skillCount:      len(skills),
-					originRect:      originRect,
-				})
-				view.list.ScrollToEnd()
+				if view.draft == "" {
+					view.draft = rawText
+				}
+				if len(view.delegations) == 0 && len(delegations) > 0 {
+					view.delegations = cloneAgentMentionsUI(delegations)
+					view.delegationsGen++
+				}
+				view.editingDraft = view.draft != "" || len(view.delegations) > 0
+				return
 			}
+			view := s.session(t.ID)
+			view.markMessageSentWithTrajectory(messageLaunchOpts{
+				runID:           sent.ID,
+				hasMedia:        len(atts) > 0,
+				expectImmediate: true,
+				previewText:     rawText,
+				attCount:        len(atts),
+				skillCount:      len(skills),
+				originRect:      originRect,
+			})
+			view.list.ScrollToEnd()
 		})
 	})
 }

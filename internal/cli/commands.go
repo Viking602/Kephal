@@ -81,16 +81,26 @@ func runCtl(ctx context.Context, client ipc.Client, commandID string, posArgs []
 func runHookShim(args []string) int {
 	fs := flag.NewFlagSet("hook-shim", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	rt := fs.String("runtime", "", "agent runtime id (claude, codex, agy)")
+	rt := fs.String("runtime", "", "agent runtime id (claude, codex, agy, pi, dim)")
 	ev := fs.String("event", "", "canonical hook event name")
 	id := fs.String("id", "", "hook id")
 	cwd := fs.String("cwd", "", "optional working directory")
 	timeoutSec := fs.Int("timeout", 30, "hook timeout in seconds")
+	pluginDir := fs.String("plugin-dir", "", "optional moejs script plugin root directory")
+	handler := fs.String("handler", "", "optional exported JS/TS handler name")
+	dataDir := fs.String("data-dir", os.Getenv("VORTEX_DATA_DIR"), "optional vortex data directory for plugin KV/data")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 1
+	}
+	if strings.TrimSpace(*pluginDir) != "" && strings.TrimSpace(*handler) != "" {
+		dir := strings.TrimSpace(*dataDir)
+		if dir == "" {
+			dir, _ = resolveDataDir("")
+		}
+		return extensions.RunScriptHookShim(context.Background(), dir, *rt, *ev, *id, *pluginDir, *handler, *cwd, *timeoutSec, os.Stdin, os.Stdout, os.Stderr)
 	}
 	shellCmd := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if shellCmd == "" {
@@ -103,7 +113,7 @@ func runHookShim(args []string) int {
 func runGuardDesktopInput(args []string) int {
 	fs := flag.NewFlagSet("guard-desktop-input", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	rt := fs.String("runtime", "", "agent runtime id (claude, codex, agy)")
+	rt := fs.String("runtime", "", "agent runtime id (claude, codex, agy, pi, dim)")
 	enabled := fs.Bool("enabled", false, "whether vortex_computer is currently enabled")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

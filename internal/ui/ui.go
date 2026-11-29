@@ -17,13 +17,16 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo"
+	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
 	"vortex/internal/app"
+	"vortex/internal/buildinfo"
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
+	"vortex/internal/platform"
 	agent "vortex/internal/runtime"
 	"vortex/internal/workspace"
 )
@@ -76,6 +79,11 @@ type prefs struct {
 	ProjectsCollapsed            bool
 	ReduceMotion                 bool
 	GlassTransparency            *int
+	Wallpaper                    string
+	WallpaperBlur                *int
+	WallpaperTextClarity         *int
+	WallpaperFit                 string
+	CustomWallpapers             []string
 	FavoriteModels               map[string]bool
 	PinnedAgents                 []string
 	HiddenAgents                 []string
@@ -98,11 +106,52 @@ func (p *prefs) setGlassTransparency(v int) {
 	p.GlassTransparency = &clamped
 }
 
+func (p prefs) wallpaperBlur() int {
+	if p.WallpaperBlur == nil {
+		return defaultWallpaperBlur
+	}
+	return clampWallpaperBlur(*p.WallpaperBlur)
+}
+
+func (p *prefs) setWallpaperBlur(v int) {
+	clamped := clampWallpaperBlur(v)
+	p.WallpaperBlur = &clamped
+}
+
+func (p prefs) wallpaperTextClarity() int {
+	if p.WallpaperTextClarity == nil {
+		return defaultWallpaperTextClarity
+	}
+	return clampWallpaperTextClarity(*p.WallpaperTextClarity)
+}
+
+func (p *prefs) setWallpaperTextClarity(v int) {
+	clamped := clampWallpaperTextClarity(v)
+	p.WallpaperTextClarity = &clamped
+}
+
+func (p prefs) wallpaperFit() string {
+	return normalizeWallpaperFit(p.WallpaperFit)
+}
+
+func (p prefs) hasWallpaper() bool {
+	return strings.TrimSpace(p.Wallpaper) != ""
+}
+
 func clonePrefs(p prefs) prefs {
 	if p.GlassTransparency != nil {
 		v := clampGlassTransparency(*p.GlassTransparency)
 		p.GlassTransparency = &v
 	}
+	if p.WallpaperBlur != nil {
+		v := clampWallpaperBlur(*p.WallpaperBlur)
+		p.WallpaperBlur = &v
+	}
+	if p.WallpaperTextClarity != nil {
+		v := clampWallpaperTextClarity(*p.WallpaperTextClarity)
+		p.WallpaperTextClarity = &v
+	}
+	p.CustomWallpapers = slices.Clone(p.CustomWallpapers)
 	p.Settled = maps.Clone(p.Settled)
 	p.FavoriteModels = maps.Clone(p.FavoriteModels)
 	p.PinnedAgents = slices.Clone(p.PinnedAgents)
@@ -132,12 +181,17 @@ func prefsEqual(a, b prefs) bool {
 		a.ProjectsCollapsed == b.ProjectsCollapsed &&
 		a.ReduceMotion == b.ReduceMotion &&
 		a.glassTransparency() == b.glassTransparency() &&
+		a.Wallpaper == b.Wallpaper &&
+		a.wallpaperBlur() == b.wallpaperBlur() &&
+		a.wallpaperTextClarity() == b.wallpaperTextClarity() &&
+		a.wallpaperFit() == b.wallpaperFit() &&
 		a.LastRuntime == b.LastRuntime &&
 		a.LastModel == b.LastModel &&
 		a.WindowWidth == b.WindowWidth &&
 		a.WindowHeight == b.WindowHeight &&
 		a.WindowMaximized == b.WindowMaximized &&
 		a.WindowCustomSize == b.WindowCustomSize &&
+		slices.Equal(a.CustomWallpapers, b.CustomWallpapers) &&
 		maps.Equal(a.Settled, b.Settled) &&
 		maps.Equal(a.FavoriteModels, b.FavoriteModels) &&
 		slices.Equal(a.PinnedAgents, b.PinnedAgents) &&
@@ -145,62 +199,89 @@ func prefsEqual(a, b prefs) bool {
 		slices.Equal(a.AgentOrder, b.AgentOrder)
 }
 
+type chatQuoteAnnotation struct {
+	ID        string
+	SourceKey string
+	Quote     string
+	Note      string
+	AnchorX   float32
+	AnchorY   float32
+}
+
 type sessionView struct {
-	draft, savedDraft     string
-	loadedDraft           bool
-	editingDraft          bool
-	sending               bool
-	sentMessage           messageLaunch
-	composerInputRect     ui.Rect
-	seenQueuedRuns        map[string]time.Time
-	promotedRunIDs        map[string]bool
-	queuePromotions       map[string]*queuePromoteAnim
-	knownQueuePromoted    map[string]struct{}
-	attachments           []domain.Attachment
-	skills                []domain.SkillInvocation
-	slashMenu             slashMenuState
-	list                  ui.ListState
-	timelineScroll        ui.ScrollState
-	lastTimelineY         float32
-	listPinnedEnd         bool
-	listLastH             float32
-	scrollUntil           time.Time
-	timelineCount         int
-	history               []domain.Entry
-	timelineLoaded        bool
-	snapStreamOnEnter     bool
-	loadingSince          time.Time
-	older                 bool
-	paged                 bool
-	fetching              bool
-	fetchingSince         time.Time
-	olderReveal           olderHistoryReveal
-	expanded              map[string]bool
-	seenLiveRuns          map[string]bool
-	seenLiveReasoning     map[string]bool
-	streamedRuns          map[string]bool
-	historySeeded         bool
-	knownEntries          map[string]struct{}
-	liveArrived           map[string]bool
-	entryRevealing        map[string]bool
-	turnSettle            map[string]*runSettleState
-	turnChangesReveal     map[string]*turnChangesRevealAnim
-	disclosureAnims       map[string]*disclosureAnim
-	liveSegGrace          map[string]time.Time
-	liveSegGraceActive    map[string]bool
-	liveReasonGrace       map[string]time.Time
-	liveReasonGraceActive map[string]bool
-	liveToolBarSnap       map[string]liveToolBarSnapshot
-	toolSettleAnims       map[string]*toolBarSettleAnim
-	liveTailSeenAt        map[string]time.Time
-	liveTailAppear        map[string]time.Time
-	liveTailVerb          map[string]string
-	segInheritedTail      map[string]string
-	queueCollapsed        bool
-	editingQueueID        string
-	editingQueueDraft     string
-	planCapsuleOpen       bool
-	planDismissedID       string
+	draft, savedDraft        string
+	loadedDraft              bool
+	editingDraft             bool
+	sending                  bool
+	sentMessage              messageLaunch
+	composerInputRect        ui.Rect
+	seenQueuedRuns           map[string]time.Time
+	promotedRunIDs           map[string]bool
+	queuePromotions          map[string]*queuePromoteAnim
+	knownQueuePromoted       map[string]struct{}
+	attachments              []domain.Attachment
+	skills                   []domain.SkillInvocation
+	delegations              []domain.AgentMention
+	savedDelegations         []domain.AgentMention
+	delegationsGen           uint64
+	slashMenu                slashMenuState
+	agentMentionMenu         agentMentionMenuState
+	annotations              []chatQuoteAnnotation
+	annotationsGen           uint64
+	annotationsPopOpen       bool
+	annotationsFocusComposer bool
+	activeAnnotationPinID    string
+	list                     ui.ListState
+	timelineScroll           ui.ScrollState
+	lastTimelineY            float32
+	listPinnedEnd            bool
+	listLastH                float32
+	scrollUntil              time.Time
+	timelineCount            int
+	history                  []domain.Entry
+	historyRevision          uint64
+	historyIndex             map[string]int
+	historyIndexRevision     uint64
+	streamTextBase           uint64
+	streamTextRevision       uint64
+	streamTextPosition       int
+	timelineLoaded           bool
+	snapStreamOnEnter        bool
+	loadingSince             time.Time
+	older                    bool
+	paged                    bool
+	fetching                 bool
+	fetchingSince            time.Time
+	olderReveal              olderHistoryReveal
+	expanded                 map[string]bool
+	seenLiveRuns             map[string]bool
+	seenLiveReasoning        map[string]bool
+	streamedRuns             map[string]bool
+	historySeeded            bool
+	arrivalsRevision         uint64
+	knownEntries             map[string]struct{}
+	liveArrived              map[string]bool
+	entryRevealing           map[string]bool
+	turnSettle               map[string]*runSettleState
+	turnChangesReveal        map[string]*turnChangesRevealAnim
+	disclosureAnims          map[string]*disclosureAnim
+	liveSegGrace             map[string]time.Time
+	liveSegGraceActive       map[string]bool
+	liveReasonGrace          map[string]time.Time
+	liveReasonGraceActive    map[string]bool
+	liveToolBarSnap          map[string]liveToolBarSnapshot
+	toolSettleAnims          map[string]*toolBarSettleAnim
+	liveTailSeenAt           map[string]time.Time
+	liveTailAppear           map[string]liveTailAppearance
+	liveTailVerb             map[string]string
+	segInheritedTail         map[string]string
+	queueCollapsed           bool
+	editingQueueID           string
+	editingQueueDraft        string
+	planCapsuleOpen          bool
+	planDismissedID          string
+	telemetry                sessionTelemetryCache
+	timelineCache            timelineCache
 }
 
 func shortcut(key string) string {
@@ -255,6 +336,7 @@ type desktop struct {
 	reconnectedUntil             time.Time
 	shuttingDown                 bool
 	closing                      atomic.Bool
+	scrollingUntilNano           atomic.Int64
 	windowStateInit              bool
 	windowHidden                 bool
 	windowFocused                bool
@@ -267,7 +349,6 @@ type desktop struct {
 	lastRenderedThreadID         string
 	panelResetAnim               bool
 	sidebarDragActive            bool
-	sidebarDragMoved             bool
 	sidebarDragRawW              float32
 	sidebarDragStartCollapsed    bool
 	project                      string
@@ -276,13 +357,22 @@ type desktop struct {
 	editStatsCache               map[string]cachedEditStats
 	parsedToolCache              map[string]cachedParsedTool
 	mdStreamStates               map[string]*chatMarkdownStreamState
-	timelineCache                timelineCache
+	recentTimelineViews          []*sessionView
+	runPositions                 map[string]int
+	threadRunPositions           map[string]threadRunIndex
+	runsRevision                 uint64
 	lastThemeKey                 string
 	lastAppIconKey               string
+	framePalette                 palette
+	primaryPointerDown           bool
 	themeSnapFrames              int
 	themeWave                    themeWaveState
 	glassSliderVal               float64
 	glassSliderDragging          bool
+	wallpaperBlurVal             float64
+	wallpaperBlurDragging        bool
+	wallpaperTextClarityVal      float64
+	wallpaperTextClarityDragging bool
 	prefs                        prefs
 	lastPrefs                    prefs
 	draftTimer                   *time.Timer
@@ -335,6 +425,7 @@ type desktop struct {
 	computer                     computerUIState
 	relay                        relayUIState
 	cliTerm                      cliSettingsUIState
+	mp                           modelProvidersUIState
 	workbench                    workbenchUIState
 	paletteOpen                  bool
 	paletteQuery                 string
@@ -345,7 +436,9 @@ type desktop struct {
 	newDraft                     string
 	newAttachments               []domain.Attachment
 	newSkills                    []domain.SkillInvocation
+	newDelegations               []domain.AgentMention
 	newSlashMenu                 slashMenuState
+	newAgentMentionMenu          agentMentionMenuState
 	composerAttAnims             map[string]*attStripAnim
 	runtimeCommands              map[string][]domain.AgentCommand
 	runtimeCmdFetching           map[string]bool
@@ -408,6 +501,7 @@ type desktop struct {
 	contextPopOpen               bool
 	contextWindowOptionsOpen     bool
 	hoveredQuotaRT               string
+	quotaCardGroupIdx            map[string]int
 	usagePinnedQuotaRT           string
 	usageSchedDayFilter          int // 0 = all days, 1..7 = pinned day index + 1
 	usageSchedHoveredDay         int // 0 = none, 1..7 = hovered day index + 1
@@ -446,7 +540,6 @@ type desktop struct {
 	narrowPage                   int
 	narrowSidebarDrawerOpen      bool
 	wsDragActive                 bool
-	wsDragMoved                  bool
 	wsDragRawMainW               float32
 	termSplitLive                float32
 	termSplitLastClamped         float32
@@ -468,9 +561,14 @@ type desktop struct {
 	installPolling               bool
 	installMethodMenu            bool
 	imageViewer                  imageLightboxState
+	browserSurface               *browserSurfaceHub
+	browserLastVisibleTab        uint64
+	browserVisibleTab            uint64
+	browserFastInputTab          uint64
+	browserVisibilityPending     bool
 }
 
-func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) error {
+func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), singleInstance *platform.SingleInstance) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &desktop{
@@ -492,6 +590,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 		hostName:        localHostDisplayName(),
 		navPos:          -1,
 		usageHoveredDay: -1,
+		browserSurface:  newBrowserSurfaceHub(),
 	}
 	s.prefs = prefs{
 		Language:         "zh-Hans",
@@ -505,6 +604,9 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	}
 	if b, err := os.ReadFile(filepath.Join(client.DataDir, "layout.json")); err == nil {
 		_ = json.Unmarshal(b, &s.prefs)
+	}
+	if s.isZH() {
+		s.prefs.Language = "zh-Hans"
 	}
 	if loadedSettings, err := app.LoadRuntimeSettings(client.DataDir); err == nil {
 		s.runtimeSettings = loadedSettings
@@ -551,6 +653,9 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 	var closeOnce sync.Once
 	shutdownAll := func() {
 		closeOnce.Do(func() {
+			if singleInstance != nil {
+				singleInstance.SetWindow(0, nil)
+			}
 			s.closing.Store(true)
 			s.close()
 			cancel()
@@ -559,8 +664,10 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 			}
 		})
 	}
+	mygo.App.SetLanguages("en", "zh-Hans")
 	mygo.App.OnQuit(shutdownAll)
 	mygo.App.WhenReady(func() {
+		mygo.App.SetLocale(s.prefs.Language)
 		initDark := s.prefs.Appearance == "dark"
 		initPal := resolvePalette(s.prefs.Theme, initDark, ui.Preferences{})
 		if runtime.GOOS == "darwin" {
@@ -571,7 +678,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 		workArea := mygo.Screen.PrimaryDisplay().WorkArea
 		initW, initH, initMax := resolveInitialWindowSize(s.prefs, workArea.Width, workArea.Height)
 		s.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:                "Vortex",
+			Title:                buildinfo.AppTitle(),
 			Width:                initW,
 			Height:               initH,
 			MinWidth:             windowMinW,
@@ -581,8 +688,22 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func()) e
 			TitleBarHeight:       44,
 			TrafficLightPosition: &mygo.Point{X: 16, Y: 15},
 			BackgroundColor:      "light-dark(#F4F1FF, #110E24)",
-			Content:              ui.View(s.view),
+			Content:              s.browserSurface.windowContent(ui.View(s.view)),
 		})
+		if singleInstance != nil {
+			singleInstance.SetWindow(s.win.NativeHandle(), func() {
+				s.postSafe(func() {
+					if s.win == nil || s.closing.Load() {
+						return
+					}
+					s.win.Restore()
+					s.win.Show()
+					s.win.Focus()
+					platform.BringWindowToFront(s.win.NativeHandle())
+				})
+			})
+		}
+		s.browserSurface.trackDisplay(s.win)
 		if runtime.GOOS != "darwin" {
 			if pngBytes := vortexAppIconPNG(initPal, false); len(pngBytes) > 0 {
 				_ = s.win.SetIcon(pngBytes)
@@ -620,6 +741,9 @@ func (s *desktop) syncAppIcon(p palette, themeKey string) {
 
 func (s *desktop) close() {
 	s.closeWorkbenchWebViews()
+	if s.browserSurface != nil {
+		s.browserSurface.close()
+	}
 	if s.draftTimer != nil {
 		s.draftTimer.Stop()
 	}
@@ -628,10 +752,17 @@ func (s *desktop) close() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	drafts := make(map[string]string)
+	type draftPayload struct {
+		text        string
+		delegations []domain.AgentMention
+	}
+	drafts := make(map[string]draftPayload)
 	for id, session := range s.sessions {
 		if session.editingDraft && !session.sending {
-			drafts[id] = session.draft
+			drafts[id] = draftPayload{
+				text:        session.draft,
+				delegations: cloneAgentMentionsUI(session.delegations),
+			}
 		}
 	}
 	p := clonePrefs(s.prefs)
@@ -640,8 +771,8 @@ func (s *desktop) close() {
 	case s.writes <- func(context.Context) {
 		defer close(done)
 		_ = writePrefs(s.client.DataDir, p)
-		for id, text := range drafts {
-			_ = s.client.Call(ctx, "draft.save", domain.ID(), app.TextParams{ThreadID: id, Text: text}, nil)
+		for id, d := range drafts {
+			_ = s.client.Call(ctx, "draft.save", domain.ID(), app.TextParams{ThreadID: id, Text: d.text, Delegations: d.delegations}, nil)
 		}
 	}:
 	case <-ctx.Done():
@@ -704,6 +835,7 @@ func (s *desktop) retryConnect() {
 
 func (s *desktop) watch() {
 	attached := false
+	var cutoff int64
 	var dirty []string
 	for s.ctx.Err() == nil && !s.closing.Load() {
 		if !attached {
@@ -724,6 +856,7 @@ func (s *desktop) watch() {
 				continue
 			}
 			attached = true
+			cutoff = 0
 			dirty = nil
 			s.post(func() {
 				if s.wasDisconnected {
@@ -742,8 +875,7 @@ func (s *desktop) watch() {
 			})
 		}
 		id := s.target.Load().(string)
-		reqParams := app.ThreadParams{ThreadID: id, ExtraThreads: dirty}
-		dirty = nil
+		reqParams := app.ThreadParams{ThreadID: id, ExtraThreads: dirty, TimelineEventsAfter: cutoff}
 		var snap domain.Snapshot
 		if err := s.client.Call(s.ctx, "snapshot", "", reqParams, &snap); err != nil {
 			attached = false
@@ -755,13 +887,19 @@ func (s *desktop) watch() {
 			})
 			continue
 		}
-		s.post(func() { s.useSnapshot(id, snap) })
-		var ok bool
-		ok, dirty = s.follow(id, snap.CutoffSeq)
-		if !ok {
-			attached = false
-			dirty = nil
+		// Keep at most one snapshot awaiting the UI thread while it is busy.
+		applied := make(chan struct{})
+		s.post(func() {
+			s.useSnapshot(id, snap)
+			close(applied)
+		})
+		select {
+		case <-applied:
+		case <-s.ctx.Done():
+			return
 		}
+		cutoff = snap.CutoffSeq
+		attached, dirty = s.follow(id, cutoff)
 	}
 }
 
@@ -799,14 +937,15 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 			})
 			return false, nil
 		}
+		if len(events) > 0 {
+			seq = events[len(events)-1].Seq
+			// The composer keeps its local draft and receives its own save acknowledgment.
+			events = slices.DeleteFunc(events, func(e domain.Event) bool { return e.Kind == "DraftSaved" })
+		}
 		var dirty []string
-		dirtySeen := make(map[string]struct{}, 4)
 		for _, e := range events {
-			if e.ThreadID != "" && e.ThreadID != id {
-				if _, exists := dirtySeen[e.ThreadID]; !exists {
-					dirtySeen[e.ThreadID] = struct{}{}
-					dirty = append(dirty, e.ThreadID)
-				}
+			if e.ThreadID != "" && e.ThreadID != id && !slices.Contains(dirty, e.ThreadID) {
+				dirty = append(dirty, e.ThreadID)
 			}
 			if e.ThreadID == id && (e.Kind == "RunFinished" || e.Kind == "FileSaved") {
 				s.post(func() {
@@ -821,6 +960,13 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 					s.hydrateCachedQuota(rt)
 				})
 			}
+			if e.Kind == "browser.updated" {
+				s.post(func() {
+					if s.snapshot.BrowserRevision == 0 {
+						s.refreshActiveBrowser()
+					}
+				})
+			}
 			if e.Kind == "RunFinished" && e.ThreadID != "" {
 				tid := e.ThreadID
 				s.post(func() {
@@ -829,13 +975,21 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 			}
 		}
 		if len(events) > 0 {
+			if woke.Load() || s.target.Load().(string) != id {
+				return true, dirty
+			}
 			live := false
 			toolUpdateOnly := true
 			fgEvent := false
 			bgPriority := false
+			urgent := false
 			for _, e := range events {
 				if e.ThreadID == "" || e.ThreadID == id {
 					fgEvent = true
+					switch e.Kind {
+					case "RunFinished", "TurnChanges", "ApprovalRequested", "ApprovalDecided", "ApprovalResolved":
+						urgent = true
+					}
 				} else {
 					switch e.Kind {
 					case "RunFinished", "RunStarted", "RunDispatching", "ApprovalRequested", "ApprovalDecided", "ApprovalResolved":
@@ -852,23 +1006,70 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 					toolUpdateOnly = false
 				}
 			}
-			switch {
-			case !fgEvent && !bgPriority:
-				// Pace background-only streaming snapshots at ~16Hz so background sessions stay
-				// continuously up to date without competing with foreground 60Hz frame work.
-				_ = s.wait(60 * time.Millisecond)
-			case toolUpdateOnly && live:
-				// Throttle high-frequency ToolUpdated output streaming to 10Hz (tool-calls-v3 §2 / §7.1 #4).
-				_ = s.wait(100 * time.Millisecond)
-			case live:
-				_ = s.wait(8 * time.Millisecond)
-			default:
-				_ = s.wait(18 * time.Millisecond)
+			delay := followSnapshotDelay(fgEvent, bgPriority, live, toolUpdateOnly, urgent, s.isTimelineScrolling())
+			timer := time.NewTimer(delay)
+			select {
+			case <-s.changes:
+			case <-s.ctx.Done():
+			case <-timer.C:
 			}
+			timer.Stop()
 			return true, dirty
 		}
 	}
 	return true, nil
+}
+
+func (s *desktop) markTimelineScrolling(scrolling bool) {
+	if s == nil {
+		return
+	}
+	if scrolling {
+		s.scrollingUntilNano.Store(time.Now().Add(180 * time.Millisecond).UnixNano())
+	} else if s.scrollingUntilNano.Load() != 0 {
+		s.scrollingUntilNano.Store(0)
+	}
+}
+
+func (s *desktop) isTimelineScrolling() bool {
+	if s == nil {
+		return false
+	}
+	until := s.scrollingUntilNano.Load()
+	return until != 0 && time.Now().UnixNano() < until
+}
+
+func followSnapshotDelay(fgEvent, bgPriority, live, toolUpdateOnly, urgent, scrolling bool) time.Duration {
+	switch {
+	case urgent:
+		// Keep turn completion, diff receipts, and approvals immediate.
+		return 12 * time.Millisecond
+	case !fgEvent && !bgPriority:
+		// Pace background-only streaming snapshots so multiple concurrent background
+		// tasks never flood the UI thread with full view rebuilds while scrolling.
+		if scrolling {
+			return 320 * time.Millisecond
+		}
+		return 180 * time.Millisecond
+	case toolUpdateOnly && live:
+		// Throttle high-frequency ToolUpdated output streaming.
+		if scrolling {
+			return 200 * time.Millisecond
+		}
+		return 120 * time.Millisecond
+	case live:
+		// Coalesce foreground TextDelta/tool transitions smoothly (~42Hz idle,
+		// ~22Hz during active timeline scrolling; streamPacer interpolates between snapshots).
+		if scrolling {
+			return 45 * time.Millisecond
+		}
+		return 24 * time.Millisecond
+	default:
+		if scrolling {
+			return 40 * time.Millisecond
+		}
+		return 20 * time.Millisecond
+	}
 }
 
 func (s *desktop) wait(d time.Duration) bool {
@@ -886,8 +1087,16 @@ func (s *desktop) wait(d time.Duration) bool {
 
 func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 	if id != s.selected {
+		if _, ok := s.thread(id); ok {
+			s.applyBackgroundThreadTimeline(id, domain.ThreadTimeline{Entries: snap.Timeline, HasOlder: snap.HasOlder})
+		}
+		s.applyBackgroundTimelines(snap)
 		return
 	}
+	if !slices.EqualFunc(s.snapshot.Runs, snap.Runs, sameTimelineRun) {
+		s.runsChanged()
+	}
+	browserChanged := snap.BrowserRevision != 0 && snap.BrowserRevision != s.snapshot.BrowserRevision
 	s.snapshot = snap
 	if s.filterProject != "" && s.projectFor(s.filterProject).ID == "" {
 		s.filterProject = ""
@@ -916,6 +1125,9 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 		return
 	}
 	if t, ok := s.current(); ok {
+		if browserChanged && s.prefs.ShowWorkspace && s.page == wsPageBrowser {
+			s.refreshBrowserState(t.ID, &s.panel(t.ID).browser)
+		}
 		if s.project == "" {
 			s.project = t.ProjectID
 		}
@@ -923,34 +1135,17 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 		wasLoaded := view.timelineLoaded
 		if !view.loadedDraft {
 			view.savedDraft, view.loadedDraft = t.Draft, true
+			view.savedDelegations = cloneAgentMentionsUI(t.DraftDelegations)
 			if !view.editingDraft {
 				view.draft = t.Draft
+				view.delegations = cloneAgentMentionsUI(t.DraftDelegations)
 			}
 			s.refreshPanel()
 			if s.prefs.BottomTab == 1 {
 				s.tryAttachTerminal(t.ID)
 			}
 		}
-		if len(view.history) > 0 {
-			present := make(map[string]struct{}, len(snap.Timeline))
-			for _, e := range snap.Timeline {
-				present[e.ID] = struct{}{}
-			}
-			minSeq := int64(0)
-			if len(snap.Timeline) > 0 {
-				minSeq = snap.Timeline[0].Seq
-			}
-			view.history = slices.DeleteFunc(view.history, func(e domain.Entry) bool {
-				if e.Kind != "handoff" || e.Status != "pending" {
-					return false
-				}
-				if snap.HasOlder && e.Seq < minSeq {
-					return false
-				}
-				_, ok := present[e.ID]
-				return !ok
-			})
-		}
+		view.discardMissingHandoffs(snap.Timeline, snap.HasOlder)
 		view.merge(snap.Timeline, snap.HasOlder)
 		view.timelineLoaded = true
 		view.loadingSince = time.Time{}
@@ -992,26 +1187,7 @@ func (s *desktop) applyBackgroundTimelines(snap domain.Snapshot) {
 
 func (s *desktop) applyBackgroundThreadTimeline(threadID string, tl domain.ThreadTimeline) {
 	view := s.session(threadID)
-	if len(view.history) > 0 {
-		present := make(map[string]struct{}, len(tl.Entries))
-		for _, e := range tl.Entries {
-			present[e.ID] = struct{}{}
-		}
-		minSeq := int64(0)
-		if len(tl.Entries) > 0 {
-			minSeq = tl.Entries[0].Seq
-		}
-		view.history = slices.DeleteFunc(view.history, func(e domain.Entry) bool {
-			if e.Kind != "handoff" || e.Status != "pending" {
-				return false
-			}
-			if tl.HasOlder && e.Seq < minSeq {
-				return false
-			}
-			_, ok := present[e.ID]
-			return !ok
-		})
-	}
+	view.discardMissingHandoffs(tl.Entries, tl.HasOlder)
 	view.merge(tl.Entries, tl.HasOlder)
 	view.timelineLoaded = true
 	view.loadingSince = time.Time{}
@@ -1142,7 +1318,8 @@ func (s *desktop) syncBackgroundSnapshot(threadID string, v *sessionView) {
 	if v == nil || !v.historySeeded {
 		return
 	}
-	if v.knownEntries == nil {
+	seedEntries := v.knownEntries == nil
+	if seedEntries {
 		v.knownEntries = make(map[string]struct{}, max(len(v.history), 16))
 	}
 	if s.msgAppear == nil {
@@ -1158,40 +1335,43 @@ func (s *desktop) syncBackgroundSnapshot(threadID string, v *sessionView) {
 			if v.turnSettle == nil {
 				v.turnSettle = make(map[string]*runSettleState, 8)
 			}
-			v.turnSettle[r.ID] = &runSettleState{
-				runID:    r.ID,
-				phase:    settleDone,
-				progress: 1,
+			if st := v.turnSettle[r.ID]; st == nil || st.phase != settleDone {
+				v.turnSettle[r.ID] = &runSettleState{phase: settleDone, progress: 1}
 			}
 			if v.turnChangesReveal == nil {
 				v.turnChangesReveal = make(map[string]*turnChangesRevealAnim, 8)
 			}
-			v.turnChangesReveal["turn-changes/"+r.ID] = &turnChangesRevealAnim{
-				phase:    changesDone,
-				progress: 1,
+			key := "turn-changes/" + r.ID
+			if rev := v.turnChangesReveal[key]; rev == nil || rev.phase != changesDone {
+				v.turnChangesReveal[key] = &turnChangesRevealAnim{phase: changesDone, progress: 1}
 			}
 		}
 	}
-	for _, e := range v.history {
-		if _, seen := v.knownEntries[e.ID]; !seen {
-			v.knownEntries[e.ID] = struct{}{}
-			delete(v.liveArrived, e.ID)
-			delete(v.entryRevealing, e.ID)
-			if _, ok := s.msgAppear[e.ID]; !ok {
-				s.msgAppear[e.ID] = time.Time{}
+	newEntries := seedEntries || (v.arrivalsRevision != v.historyRevision && !v.onlyStreamTextChangedSince(v.arrivalsRevision))
+	clearFinished := len(completedRuns) > 0 && (len(v.liveArrived) > 0 || len(v.entryRevealing) > 0)
+	if newEntries || clearFinished {
+		for _, e := range v.history {
+			if _, seen := v.knownEntries[e.ID]; !seen {
+				v.knownEntries[e.ID] = struct{}{}
+				delete(v.liveArrived, e.ID)
+				delete(v.entryRevealing, e.ID)
+				if _, ok := s.msgAppear[e.ID]; !ok {
+					s.msgAppear[e.ID] = time.Time{}
+				}
+				if _, ok := s.msgAppear[e.ID+"/think"]; !ok {
+					s.msgAppear[e.ID+"/think"] = time.Time{}
+				}
+				if _, ok := s.msgAppear["tool-appear/"+e.ID]; !ok {
+					s.msgAppear["tool-appear/"+e.ID] = time.Time{}
+				}
 			}
-			if _, ok := s.msgAppear[e.ID+"/think"]; !ok {
-				s.msgAppear[e.ID+"/think"] = time.Time{}
+			if _, done := completedRuns[e.RunID]; done {
+				delete(v.liveArrived, e.ID)
+				delete(v.entryRevealing, e.ID)
 			}
-			if _, ok := s.msgAppear["tool-appear/"+e.ID]; !ok {
-				s.msgAppear["tool-appear/"+e.ID] = time.Time{}
-			}
-		}
-		if _, done := completedRuns[e.RunID]; done {
-			delete(v.liveArrived, e.ID)
-			delete(v.entryRevealing, e.ID)
 		}
 	}
+	v.arrivalsRevision = v.historyRevision
 	clear(v.liveToolBarSnap)
 	clear(v.toolSettleAnims)
 	clear(v.liveTailSeenAt)

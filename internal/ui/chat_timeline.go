@@ -40,6 +40,7 @@ type timelineRow struct {
 	isStreaming    bool
 	afterReasoning bool
 	afterToolSeg   bool
+	tailAfter      string
 	showContinue   bool
 	forceHeader    bool
 	startedAt      time.Time
@@ -50,29 +51,129 @@ type timelineRow struct {
 	parallelTotal  int
 	parallelIndex  int
 	traceStats     turnTraceStats
+	usage          *domain.UsageMetrics
 }
 
 type timelineCache struct {
-	threadID string
-	history  []domain.Entry
-	runs     []domain.Run
-	rows     []timelineRow
-	expanded map[string]bool
-	listRows []timelineListRow
+	threadID, worktree            string
+	historyRevision, runsRevision uint64
+	history                       []domain.Entry
+	runs                          []domain.Run
+	rows                          []timelineRow
+	firstLiveRow                  int
+	expanded                      map[string]bool
+	listRows                      []timelineListRow
 }
 
-func (s *desktop) cachedTimelineRows(threadID string, history []domain.Entry) []timelineRow {
-	cache := &s.timelineCache
-	runs := s.snapshot.Runs
-	if cache.rows != nil && cache.threadID == threadID &&
-		slices.EqualFunc(cache.history, history, sameTimelineEntry) &&
-		slices.EqualFunc(cache.runs, runs, sameTimelineRun) {
-		return cache.rows
+func (s *desktop) retainTimelineCache(v *sessionView) {
+	views := s.recentTimelineViews
+	if len(views) > 0 && views[len(views)-1] == v {
+		return
+	}
+	if i := slices.Index(views, v); i >= 0 {
+		views = slices.Delete(views, i, i+1)
+	}
+	const keep = 4
+	if len(views) == keep {
+		views[0].timelineCache = timelineCache{}
+		views = slices.Delete(views, 0, 1)
+	}
+	s.recentTimelineViews = append(views, v)
+}
+
+// Other threads contribute only their most recent and active runs to snapshots.
+// Preserve a cached timeline's settled history when that window becomes smaller.
+func (cache *timelineCache) matchesRuns(threadID string, runs []domain.Run) bool {
+	old := cache.runs
+	for _, run := range runs {
+		if run.ThreadID != threadID {
+			continue
+		}
+		for len(old) > 0 && old[0].ID != run.ID {
+			if isActiveRunState(old[0].State) || old[0].State == domain.Queued {
+				return false
+			}
+			old = old[1:]
+		}
+		if len(old) == 0 || !sameTimelineRun(old[0], run) {
+			return false
+		}
+		old = old[1:]
+	}
+	for _, run := range old {
+		if isActiveRunState(run.State) || run.State == domain.Queued {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *desktop) cachedTimelineRows(threadID string, v *sessionView) []timelineRow {
+	s.retainTimelineCache(v)
+	cache := &v.timelineCache
+	thread, _ := s.thread(threadID)
+	sameSession := cache.threadID == threadID && cache.worktree == thread.Worktree
+	if s.win != nil {
+		if sameSession && (cache.runsRevision == s.runsRevision || cache.matchesRuns(threadID, s.snapshot.Runs)) {
+			cache.runsRevision = s.runsRevision
+			if cache.historyRevision == v.historyRevision {
+				return cache.rows
+			}
+			// Appending text to a streaming entry leaves the timeline structure intact.
+			if v.onlyStreamTextChangedSince(cache.historyRevision) {
+				e := v.history[v.streamTextPosition]
+				for i := len(cache.rows) - 1; i >= 0; i-- {
+					row := &cache.rows[i]
+					if row.kind == timelineRowEntry && row.isStreaming && row.entry.ID == e.ID {
+						row.entry = e
+						cache.historyRevision = v.historyRevision
+						return cache.rows
+					}
+					if e.Kind == "reasoning" && row.kind == timelineRowEntry && row.entry.Kind == e.Kind &&
+						reasoningRowTail(*row).ID == e.ID && isReasoningEntryLive(e, v.history, s.isRunActiveState(row.runID)) {
+						if len(row.tools) != 0 {
+							row.tools[len(row.tools)-1] = e
+						} else {
+							row.entry = e
+							// Live trace bundles hold a copy of the row's entry.
+							cache.listRows = nil
+						}
+						cache.historyRevision = v.historyRevision
+						return cache.rows
+					}
+				}
+			}
+		}
+		clear(cache.runs)
+		cache.runs = cache.runs[:0]
+		for _, run := range s.snapshot.Runs {
+			if run.ThreadID == threadID {
+				cache.runs = append(cache.runs, run)
+			}
+		}
+	} else {
+		// Detached views may supply history and runs directly without merging a snapshot.
+		if sameSession && slices.EqualFunc(cache.history, v.history, sameTimelineEntry) &&
+			slices.EqualFunc(cache.runs, s.snapshot.Runs, sameTimelineRun) {
+			return cache.rows
+		}
+		cache.history = slices.Clone(v.history)
+		cache.runs = slices.Clone(s.snapshot.Runs)
 	}
 	cache.threadID = threadID
-	cache.history = slices.Clone(history)
-	cache.runs = slices.Clone(runs)
-	cache.rows = s.buildTimelineRows(threadID, history)
+	cache.worktree = thread.Worktree
+	cache.historyRevision = v.historyRevision
+	cache.runsRevision = s.runsRevision
+	cache.rows = s.buildTimelineRows(threadID, v.history)
+	cache.firstLiveRow = len(cache.rows)
+	_, hasActive := s.active(threadID)
+	for i := range cache.rows {
+		r := &cache.rows[i]
+		if r.isLive || (hasActive && s.isRunActiveState(r.runID)) {
+			cache.firstLiveRow = i
+			break
+		}
+	}
 	cache.listRows = nil
 	return cache.rows
 }
@@ -92,8 +193,14 @@ func sameTimelineEntry(a, b domain.Entry) bool {
 		a.Title == b.Title && a.Text == b.Text && a.Status == b.Status &&
 		a.StartedAt.Equal(b.StartedAt) && a.EndedAt.Equal(b.EndedAt) &&
 		sameIntPtr(a.ExitCode, b.ExitCode) &&
+		a.OutputHead == b.OutputHead && a.OutputTail == b.OutputTail &&
 		a.OutputLines == b.OutputLines && a.OutputBytes == b.OutputBytes &&
-		slices.Equal(a.Attachments, b.Attachments) && slices.Equal(a.Skills, b.Skills)
+		slices.Equal(a.Attachments, b.Attachments) && slices.Equal(a.Skills, b.Skills) &&
+		slices.EqualFunc(a.Delegations, b.Delegations, func(a, b domain.AgentMention) bool {
+			readOnlyEqual := boolPtrEqual(a.ReadOnly, b.ReadOnly)
+			a.ReadOnly, b.ReadOnly = nil, nil
+			return readOnlyEqual && a == b
+		})
 }
 
 func sameTimelineRun(a, b domain.Run) bool {
@@ -167,7 +274,8 @@ func coalesceAdjacentTimelineGroups(rows []timelineRow) []timelineRow {
 				continue
 			}
 			if prev.kind == timelineRowEntry && prev.entry.Kind == "reasoning" &&
-				r.kind == timelineRowEntry && r.entry.Kind == "reasoning" && prev.runID == r.runID {
+				r.kind == timelineRowEntry && r.entry.Kind == "reasoning" && prev.runID == r.runID &&
+				max(1, len(prev.tools))+max(1, len(r.tools)) <= reasoningEntriesPerBlock {
 				mergeReasoningIntoRow(prev, reasoningRowEntries(r)...)
 				continue
 			}
@@ -354,7 +462,30 @@ func (s *desktop) partitionSettledWorkSegments(runID string, steps []timelineRow
 func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []timelineRow {
 	var raw []timelineRow
 	turnHooks := make(map[string][]domain.Entry)
+	type turnUsage struct {
+		lastAssistant string
+		metrics       *domain.UsageMetrics
+	}
+	usage := make(map[string]turnUsage)
+	hostSubagentRuns := hostVortexSubagentsByRun(history)
 	for _, e := range history {
+		if e.RunID != "" {
+			switch e.Kind {
+			case "assistant":
+				u := usage[e.RunID]
+				u.lastAssistant = e.ID
+				usage[e.RunID] = u
+			case "usage":
+				if m, ok := domain.ParseUsage(e.Text); ok {
+					u := usage[e.RunID]
+					u.metrics = &m
+					usage[e.RunID] = u
+				}
+			}
+		}
+		if isHiddenVortexSubagentWrapper(e, hostSubagentRuns) {
+			continue
+		}
 		if e.Kind == "usage" || (e.Kind == "result" && e.Status == string(domain.Completed) && e.Text == "") {
 			continue
 		}
@@ -426,7 +557,8 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		// of splitting into a second header that abruptly flashes/teleports upon completion.
 		if e.Kind == "reasoning" && e.RunID != "" && len(raw) > 0 {
 			prev := &raw[len(raw)-1]
-			if prev.kind == timelineRowEntry && prev.entry.Kind == "reasoning" && prev.runID == e.RunID {
+			if prev.kind == timelineRowEntry && prev.entry.Kind == "reasoning" && prev.runID == e.RunID &&
+				len(prev.tools) < reasoningEntriesPerBlock {
 				mergeReasoningIntoRow(prev, e)
 				continue
 			}
@@ -439,6 +571,14 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		})
 	}
 	demoteSingletonExploreGroups(raw)
+	for i := range raw {
+		r := &raw[i]
+		if r.entry.Kind == "assistant" {
+			if u := usage[r.runID]; u.lastAssistant == r.entry.ID {
+				r.usage = u.metrics
+			}
+		}
+	}
 
 	out := make([]timelineRow, 0, len(raw)+6)
 	warnings := make(map[string][]string)
@@ -450,6 +590,12 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		}
 	}
 	activeRun, hasActive := s.active(threadID)
+	usageDuration := func(runID string) time.Duration {
+		if m := usage[runID].metrics; m != nil {
+			return max(time.Duration(m.DurationMs)*time.Millisecond, 0)
+		}
+		return 0
+	}
 	emittedActive := false
 	for i := 0; i < len(raw); {
 		item := raw[i]
@@ -486,9 +632,11 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			startIdx = 1
 		}
 		var turnChanges *domain.TurnChanges
+		hasChangesEntry := false
 		body := slices.DeleteFunc(span[startIdx:], func(row timelineRow) bool {
 			e := row.entry
 			if row.kind == timelineRowEntry && e.Kind == "changes" {
+				hasChangesEntry = true
 				if parsed, ok := domain.ParseTurnChanges(e.Text); ok && len(parsed.Files) > 0 {
 					tc := parsed
 					turnChanges = &tc
@@ -512,7 +660,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		body = coalesceAdjacentTimelineGroups(body)
 		body = s.coalesceConsecutiveFileEdits(body)
 		markParallelSteps(body)
-		startedAt, duration, isLive := s.runWorkTiming(runID, history)
+		startedAt, duration, isLive := s.runWorkTiming(runID, usageDuration)
 		runState := s.runStateFor(runID)
 
 		if isLive {
@@ -596,6 +744,10 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 					}
 				}
 				if !tailStreaming {
+					tailAfter := last.key
+					if last.kind == timelineRowEntry && last.entry.Kind == "reasoning" {
+						tailAfter = reasoningRowTail(last).ID
+					}
 					liveItems = append(liveItems, timelineRow{
 						kind:           timelineRowWorkHeader,
 						key:            "live-tail/" + runID,
@@ -603,6 +755,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 						isLive:         true,
 						afterReasoning: last.kind == timelineRowEntry && last.entry.Kind == "reasoning",
 						afterToolSeg:   last.kind == timelineRowWorkHeader && len(last.folded) > 0,
+						tailAfter:      tailAfter,
 						startedAt:      startedAt,
 					})
 				}
@@ -611,7 +764,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 			continue
 		}
 
-		if turnChanges == nil {
+		if turnChanges == nil && !hasChangesEntry {
 			turnChanges = s.extractTurnChangesFromTools(body, worktree)
 		}
 
@@ -962,7 +1115,7 @@ func placeTurnWarnings(rows []timelineRow, warnings map[string][]string) {
 	}
 }
 
-func (s *desktop) runWorkTiming(runID string, history []domain.Entry) (time.Time, time.Duration, bool) {
+func (s *desktop) runWorkTiming(runID string, usageDuration func(string) time.Duration) (time.Time, time.Duration, bool) {
 	if r, ok := s.run(runID); ok {
 		start := r.StartedAt
 		if start.IsZero() {
@@ -976,10 +1129,7 @@ func (s *desktop) runWorkTiming(runID string, history []domain.Entry) (time.Time
 			return start, r.FinishedAt.Sub(start), false
 		}
 	}
-	if m, ok := usageForRun(history, runID); ok && m.DurationMs > 0 {
-		return time.Time{}, time.Duration(m.DurationMs) * time.Millisecond, false
-	}
-	return time.Time{}, 0, false
+	return time.Time{}, usageDuration(runID), false
 }
 
 func formatWorkDuration(d time.Duration, zh bool, live bool) string {

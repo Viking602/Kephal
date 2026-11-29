@@ -293,6 +293,23 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 				{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortHigh}},
 			},
 		},
+		"pi": {
+			Name:      "Pi",
+			Version:   "0.67.2",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "codex_bridge", Email: "dev@example.com"},
+		},
+		"dim": {
+			Name:      "DimAgent",
+			Version:   "0.9.0",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Pro", Email: "dim@example.com"},
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "dim:5h", Group: "Dim Cloud", Label: "5h", UsedPercent: 20, ResetsAt: now.Add(3 * time.Hour).Unix(), WindowMinutes: 300},
+				},
+			},
+		},
 		"agy": {
 			Name:      "AGY",
 			Version:   "1.5.13",
@@ -437,9 +454,14 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 		t.Fatal("Usage Telemetry Deck still has pending frames after finite entrance animations settled (must reach 0 FPS)")
 	}
 
-	for _, want := range []string{"用量与统计", "47,960", "可用 3 次", "命中 92.1%", "自定义接口", "恢复周期日程", "下次刷新", "近 14 天使用趋势", "Agent 用量构成", "项目活跃度", "常用模型", "66.4 tok/s"} {
+	for _, want := range []string{"用量与统计", "47,960", "可用 3 次", "命中 92.1%", "DimAgent", "恢复周期日程", "下次刷新", "近 14 天使用趋势", "Agent 用量构成", "项目活跃度", "常用模型", "66.4 tok/s"} {
 		if !ttUsage.HasText(want) {
 			t.Fatalf("usage telemetry deck missing %q, texts=%v", want, ttUsage.Texts())
+		}
+	}
+	for _, hidden := range []string{"自定义接口", "已连接 · 无配额桶"} {
+		if ttUsage.HasText(hidden) {
+			t.Fatalf("usage quota cockpit must hide non-subscription Claude/Pi entries (%q), texts=%v", hidden, ttUsage.Texts())
 		}
 	}
 
@@ -1233,5 +1255,307 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	}
 	if v.planCapsuleOpen {
 		t.Fatal("clicking outside pull-down drawer scrim should close it")
+	}
+}
+
+func TestQuotaCockpitAndPopoverSubscriptionVisibility(t *testing.T) {
+	now := time.Now().UTC()
+	newScene := func(probes map[string]agent.Info) *desktop {
+		s := demoDesktop()
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "light"
+		s.prefs.Language = "zh-Hans"
+		s.prefs.ShowWorkspace = false
+		s.prefs.ShowChecks = false
+		s.snapshot.Approvals = nil
+		s.snapshot.Runs = nil
+		s.probes = probes
+		return s
+	}
+
+	// Case 1: Pi (with stale Plan="Pro"), signed-out Dim, custom_providers Dim, signed-out Claude,
+	// api_key Claude, auth_token Claude, OAuth Claude with empty Plan, and signed-out AGY MUST all stay hidden.
+	sHidden := newScene(map[string]agent.Info{
+		"pi": {
+			Name:      "Pi",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "codex_bridge", Email: "pi@example.com", Plan: "Pro"},
+		},
+		"dim": {
+			Name:      "DimAgent",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: false},
+		},
+		"claude": {
+			Name:      "Claude Code",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "auth_token", Endpoint: "http://127.0.0.1:3425"},
+		},
+		"agy": {
+			Name:      "AGY",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: false, AuthMethod: "google"},
+		},
+	})
+	sHidden.openSettings(4, "")
+	sHidden.quotaPopOpen = true
+	ttHidden := ui.NewTester(sHidden.view, 1360, 860)
+	ttHidden.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	ttHidden.Frame()
+	if !ttHidden.HasText("暂未获取到实时配额数据。") {
+		t.Fatalf("expected empty quota cockpit when no signed-in subscription exists, texts=%v", ttHidden.Texts())
+	}
+	for _, forbidden := range []string{"Pro", "已连接 · 无配额桶", "查询配额"} {
+		if ttHidden.HasText(forbidden) {
+			t.Fatalf("unexpected %q rendered for non-subscription / signed-out runtimes: texts=%v", forbidden, ttHidden.Texts())
+		}
+	}
+
+	// Also verify Claude variations: nil Account, LoggedIn=false, api_key, custom_providers, and OAuth without Plan.
+	for _, acc := range []*agent.AccountInfo{
+		nil,
+		{LoggedIn: false},
+		{LoggedIn: true, AuthMethod: "api_key", Plan: "Pro"},
+		{LoggedIn: true, AuthMethod: "custom_providers"},
+		{LoggedIn: true, AuthMethod: "oauth_token", Email: "user@example.com", Plan: ""},
+	} {
+		sVar := newScene(map[string]agent.Info{
+			"claude": {Name: "Claude Code", Available: true, Account: acc},
+			"pi":     {Name: "Pi", Available: true, Account: &agent.AccountInfo{LoggedIn: true, AuthMethod: "codex_bridge", Plan: "Pro"}},
+			"dim":    {Name: "DimAgent", Available: true, Account: &agent.AccountInfo{LoggedIn: true, AuthMethod: "custom_providers"}},
+		})
+		sVar.openSettings(4, "")
+		ttVar := ui.NewTester(sVar.view, 1280, 800)
+		ttVar.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		ttVar.Frame()
+		if !ttVar.HasText("暂未获取到实时配额数据。") {
+			t.Fatalf("expected Claude/Pi/Dim custom_providers acc=%+v hidden from Quota Cockpit, texts=%v", acc, ttVar.Texts())
+		}
+	}
+
+	// Case 2: Signed-in Dim (before buckets) shows Check quota card, signed-in Dim (with buckets) + signed-in Claude Max 5x
+	// both render cleanly while Pi remains completely excluded.
+	sActive := newScene(map[string]agent.Info{
+		"codex": {
+			Name:      "Codex",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro"},
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "codex-5h", Label: "5h", UsedPercent: 10, ResetsAt: now.Add(2 * time.Hour).Unix(), WindowMinutes: 300},
+				},
+			},
+		},
+		"claude": {
+			Name:      "Claude Code",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth_token", Email: "claude@example.com", Plan: "Max 5x"},
+		},
+		"dim": {
+			Name:      "DimAgent",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Email: "dim@example.com", Plan: "Pro"},
+		},
+		"pi": {
+			Name:      "Pi",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "codex_bridge", Plan: "Pro"},
+		},
+	})
+	sActive.openSettings(4, "")
+	sActive.quotaPopOpen = true
+	ttActive := ui.NewTester(sActive.view, 1360, 860)
+	ttActive.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	ttActive.Frame()
+	for _, want := range []string{"Codex", "Claude Code", "Max 5x", "DimAgent", "查询配额"} {
+		if !ttActive.HasText(want) {
+			t.Fatalf("expected active subscription card text %q, texts=%v", want, ttActive.Texts())
+		}
+	}
+	if ttActive.HasText("暂未获取到实时配额数据。") {
+		t.Fatalf("did not expect empty quota state when active subscriptions exist")
+	}
+
+	// Verify signed-in Dim with fetched buckets renders its quota gauge in Cockpit and Popover.
+	dimWithQuota := sActive.probes["dim"]
+	dimWithQuota.Quota = &agent.QuotaInfo{
+		Credits: "750",
+		Buckets: []agent.QuotaBucket{
+			{ID: "dim:window:5h", Group: "Dim Cloud", Label: "5h", UsedPercent: 25, ResetsAt: now.Add(2 * time.Hour).Unix(), WindowMinutes: 300},
+		},
+	}
+	sActive.probes["dim"] = dimWithQuota
+	ttActive.Frame()
+	if !ttActive.HasText("75%") || !ttActive.HasText("750 积分余额") {
+		t.Fatalf("expected signed-in Dim quota gauge (75%%) and credits (750 积分余额), texts=%v", ttActive.Texts())
+	}
+}
+
+func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
+	now := time.Now().UTC()
+
+	// 1. groupQuotaBuckets splits buckets generically by trimmed Group without hardcoding runtimes.
+	grouped := groupQuotaBuckets([]agent.QuotaBucket{
+		{ID: "b1", Group: " Alpha ", Label: "5h", UsedPercent: 10},
+		{ID: "b2", Group: "Beta", Label: "5h", UsedPercent: 60},
+		{ID: "b3", Group: "Alpha", Label: "7d", UsedPercent: 40},
+		{ID: "b4", Group: "Beta", Label: "7d", UsedPercent: 80},
+	})
+	if len(grouped) != 2 || grouped[0].Name != "Alpha" || len(grouped[0].Buckets) != 2 ||
+		grouped[1].Name != "Beta" || len(grouped[1].Buckets) != 2 {
+		t.Fatalf("unexpected groupQuotaBuckets output: %+v", grouped)
+	}
+
+	s := nebulaDemoDesktop("light")
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.probes = map[string]agent.Info{
+		"codex": {
+			Name:      "Codex",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro"},
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "codex-5h", Label: "5h", UsedPercent: 38, ResetsAt: now.Add(3 * time.Hour).Unix(), WindowMinutes: 300},
+				},
+			},
+		},
+		"agy": {
+			Name:      "AGY",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Plan: "Google 账号"},
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "gemini-5h", Group: "Gemini Models", Label: "5h", UsedPercent: 9, ResetsAt: now.Add(4 * time.Hour).Unix(), WindowMinutes: 300},
+					{ID: "gemini-7d", Group: "Gemini Models", Label: "7d", UsedPercent: 59, ResetsAt: now.Add(4 * 24 * time.Hour).Unix(), WindowMinutes: 10080},
+					{ID: "3p-5h", Group: "Claude and GPT models", Label: "5h", UsedPercent: 0, ResetsAt: now.Add(4 * time.Hour).Unix(), WindowMinutes: 300},
+					{ID: "3p-7d", Group: "Claude and GPT models", Label: "7d", UsedPercent: 83, ResetsAt: now.Add(5 * 24 * time.Hour).Unix(), WindowMinutes: 10080},
+				},
+			},
+		},
+		"dim": {
+			Name:      "DimAgent",
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Pro"},
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "dim-alpha-5h", Group: "Group Alpha", Label: "5h", UsedPercent: 20, ResetsAt: now.Add(2 * time.Hour).Unix(), WindowMinutes: 300},
+					{ID: "dim-beta-5h", Group: "Group Beta", Label: "5h", UsedPercent: 5, ResetsAt: now.Add(4 * time.Hour).Unix(), WindowMinutes: 300},
+				},
+			},
+		},
+	}
+
+	s.openSettings(4, "")
+	tt := ui.NewTester(s.view, 1360, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("Nebula Quota Cockpit did not settle to 0 FPS after initial open")
+	}
+
+	// Single-group card (Codex) must NOT expose a group switch button; multi-group cards (AGY, Dim) must.
+	if _, ok := tt.AccessByRole(ui.RoleButton, "切换配额分组 Codex"); ok {
+		t.Fatal("single-group Codex card should not be wrapped in a group-switch button")
+	}
+	agyBtn, okAGY := tt.AccessByRole(ui.RoleButton, "切换配额分组 AGY")
+	if !okAGY {
+		t.Fatalf("expected interactive switch button for multi-group AGY card, access=%v", tt.AccessAll())
+	}
+	if _, okDim := tt.AccessByRole(ui.RoleButton, "切换配额分组 DimAgent"); !okDim {
+		t.Fatalf("expected interactive switch button for multi-group Dim card, access=%v", tt.AccessAll())
+	}
+
+	hasExactText := func(target string) bool {
+		for _, txt := range tt.Texts() {
+			if txt == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Initial AGY state shows default Gemini Models group (91%, 41%, 平稳, 1/2).
+	for _, want := range []string{"Gemini 模型", "91%", "41%", "平稳", "1/2"} {
+		if !hasExactText(want) {
+			t.Fatalf("expected initial AGY group exact text %q, texts=%v", want, tt.Texts())
+		}
+	}
+	if hasExactText("Claude 与 GPT 模型") {
+		t.Fatalf("did not expect second group label before switching, texts=%v", tt.Texts())
+	}
+
+	// Hovering AGY card reveals click hint without altering card height.
+	rectBefore := agyBtn.Bounds
+	tt.Move(rectBefore.X+rectBefore.W/2, rectBefore.Y+rectBefore.H/2)
+	tt.Frame()
+	if !hasExactText("点击切换") {
+		t.Fatalf("expected hover hint '点击切换' on hovered multi-group card, texts=%v", tt.Texts())
+	}
+	agyHovered, okHover := tt.AccessByRole(ui.RoleButton, "切换配额分组 AGY")
+	if !okHover {
+		t.Fatal("lost AGY switch button after hover")
+	}
+	if diffH := math.Abs(float64(agyHovered.Bounds.H - rectBefore.H)); diffH > 0.5 {
+		t.Fatalf("hovering multi-group card shifted height (before=%.1f, hover=%.1f)", rectBefore.H, agyHovered.Bounds.H)
+	}
+
+	// Clicking AGY card switches to Claude and GPT models (100%, 17%, 偏紧, 2/2) with smooth arc sweep settling to 0 FPS.
+	if err := tt.Click("切换配额分组 AGY"); err != nil {
+		t.Fatalf("click AGY multi-group card: %v", err)
+	}
+	if !tt.FramePending() {
+		t.Fatal("expected smooth arc animation frame when switching quota groups")
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("Quota Cockpit did not settle back to 0 FPS after switching AGY group")
+	}
+	for _, want := range []string{"Claude 与 GPT 模型", "100%", "17%", "偏紧", "2/2"} {
+		if !hasExactText(want) {
+			t.Fatalf("expected switched AGY group exact text %q, texts=%v", want, tt.Texts())
+		}
+	}
+	if hasExactText("Gemini 模型") {
+		t.Fatalf("did not expect previous AGY group label after switch, texts=%v", tt.Texts())
+	}
+
+	// Second click wraps cleanly back to Gemini Models.
+	if err := tt.Click("切换配额分组 AGY"); err != nil {
+		t.Fatalf("click AGY card second time: %v", err)
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("Quota Cockpit did not settle back to 0 FPS after wrapping AGY group")
+	}
+	if !hasExactText("Gemini 模型") || !hasExactText("91%") || !hasExactText("41%") {
+		t.Fatalf("expected second click to wrap back to Gemini 模型, texts=%v", tt.Texts())
+	}
+
+	// Generic behavior check: Dim card also switches cleanly between its 2 groups (Group Alpha 80% -> Group Beta 95%).
+	if !hasExactText("Group Alpha") || !hasExactText("80%") {
+		t.Fatalf("expected initial Dim Group Alpha (80%%), texts=%v", tt.Texts())
+	}
+	if err := tt.Click("切换配额分组 DimAgent"); err != nil {
+		t.Fatalf("click Dim multi-group card: %v", err)
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("Quota Cockpit did not settle back to 0 FPS after switching Dim group")
+	}
+	if !hasExactText("Group Beta") || !hasExactText("95%") || hasExactText("Group Alpha") {
+		t.Fatalf("expected Dim card to switch to Group Beta (95%%), texts=%v", tt.Texts())
 	}
 }

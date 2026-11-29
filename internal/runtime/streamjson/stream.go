@@ -48,6 +48,13 @@ type ConfigurableCodec interface {
 	ArgsFor(domain.Thread, domain.RuntimeConfig) ([]string, error)
 }
 
+// CustomModelCodec is optionally implemented by stream-json codecs that resolve
+// user-configured custom model providers into bare CLI model flags, per-run
+// environment overrides, stripped auth vars, and qualified Vortex bound IDs.
+type CustomModelCodec interface {
+	ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider) (effectiveThread domain.Thread, extraEnv []domain.EnvVar, stripEnv []string, boundModel string)
+}
+
 // ModelProber is optionally implemented by stream-json codecs that can query
 // the local CLI for its real live model catalog.
 type ModelProber interface {
@@ -367,7 +374,14 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
 	}
-	args, err := a.buildArgs(spec.Thread, spec.Config)
+	effectiveThread := spec.Thread
+	var customEnv []domain.EnvVar
+	var customStrip []string
+	var customBoundModel string
+	if cmc, ok := a.Codec.(CustomModelCodec); ok {
+		effectiveThread, customEnv, customStrip, customBoundModel = cmc.ResolveCustomModelExecution(spec.Thread, spec.Config, spec.ModelProviders)
+	}
+	args, err := a.buildArgs(effectiveThread, spec.Config)
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
 	}
@@ -384,6 +398,9 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if applyProfile && len(spec.Profile.Env) > 0 {
 		envOverrides = append(envOverrides, spec.Profile.Env...)
 	}
+	if len(customEnv) > 0 {
+		envOverrides = append(envOverrides, customEnv...)
+	}
 	if spec.Tools != nil {
 		if spec.Tools.Token != "" {
 			envOverrides = append(envOverrides, domain.EnvVar{Key: agent.ToolTokenEnv, Value: spec.Tools.Token})
@@ -392,12 +409,12 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 			envOverrides = append(envOverrides, domain.EnvVar{Key: agent.ThreadIDEnv, Value: spec.Tools.ThreadID})
 		}
 	}
-	env := childEnv(envOverrides)
+	env := childEnvWithStrip(customStrip, envOverrides)
 
 	usePool := a.Pool != nil && spec.Thread.ID != "" && spec.Thread.Role != "reviewer"
 	var launchSig string
 	if usePool {
-		tNoResume := spec.Thread
+		tNoResume := effectiveThread
 		tNoResume.ProviderID = ""
 		argsNoResume, err := a.buildArgs(tNoResume, spec.Config)
 		if err != nil {
@@ -421,7 +438,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
-		outcome, retry := a.executeAttempt(ctx, spec, sink, controls, resolved, fullArgs, env, inputPayload, usePool, launchSig, attempt == 0)
+		outcome, retry := a.executeAttempt(ctx, spec, sink, controls, resolved, fullArgs, env, inputPayload, usePool, launchSig, attempt == 0, customBoundModel)
 		if !retry {
 			return outcome
 		}
@@ -441,6 +458,7 @@ func (a Adapter) executeAttempt(
 	usePool bool,
 	launchSig string,
 	allowReuse bool,
+	customBoundModel string,
 ) (agent.Outcome, bool) {
 	var (
 		sess    *warmSession
@@ -671,14 +689,14 @@ func (a Adapter) executeAttempt(
 			}
 			if !received && e.SessionID != "" {
 				bound, received, awaitInit = e.SessionID, true, nil
-				if err := sink.Bound(bound, e.Model); err != nil {
+				if err := sink.Bound(bound, boundModelForSink(e.Model, customBoundModel)); err != nil {
 					return agent.Result(domain.Failed, err.Error()), false
 				}
 				if err := sink.Started(""); err != nil {
 					return agent.Result(domain.Failed, err.Error()), false
 				}
 			} else if received && e.Model != "" {
-				if err := sink.Bound(bound, e.Model); err != nil {
+				if err := sink.Bound(bound, boundModelForSink(e.Model, customBoundModel)); err != nil {
 					return agent.Result(domain.Failed, err.Error()), false
 				}
 			}
@@ -894,12 +912,24 @@ func injectSubagentSteps(rawInput string, steps []SubagentStep) string {
 	return string(b)
 }
 
+func boundModelForSink(eventModel, customBoundModel string) string {
+	if strings.TrimSpace(customBoundModel) != "" {
+		return customBoundModel
+	}
+	return eventModel
+}
+
 func childEnv(extra []domain.EnvVar) []string {
-	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID"}, extra)
-	// Suppress background CLI auto-updaters (notably AGY's detached `--bg-updater`
-	// which spawns `agy.exe --version` without CREATE_NO_WINDOW / SW_HIDE on Windows
-	// and briefly flashes a console window every 15 minutes), and default Python tools
-	// to UTF-8 to avoid Windows ANSI code-page mojibake.
+	return childEnvWithStrip(nil, extra)
+}
+
+func childEnvWithStrip(extraStrip []string, extra []domain.EnvVar) []string {
+	strip := make([]string, 0, 2+len(extraStrip))
+	strip = append(strip, "CLAUDECODE", "CODEX_THREAD_ID")
+	strip = append(strip, extraStrip...)
+	env := agent.BuildEnv(os.Environ(), strip, extra)
+	// Suppress background CLI self-updater during Vortex-managed invocations;
+	// updates are surfaced explicitly in Vortex Settings.
 	return agent.WithDefaultEnv(env,
 		domain.EnvVar{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
 		domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"},

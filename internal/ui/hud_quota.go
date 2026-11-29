@@ -226,8 +226,70 @@ type providerQuotaOverview struct {
 	StatusText     string
 	StatusFg       ui.Color
 	StatusBg       ui.Color
+	QuotaNote      string
 	Credits        string
 	ResetCredits   int
+}
+
+type quotaBucketGroup struct {
+	Name    string
+	Buckets []agent.QuotaBucket
+}
+
+// groupQuotaBuckets partitions quota buckets by trimmed Group name while preserving
+// first-seen encounter order (so group 0 matches any preferred ordering such as
+// partitionAGYBuckets). Works for any runtime with multiple bucket groups without
+// hardcoding agent IDs.
+func groupQuotaBuckets(buckets []agent.QuotaBucket) []quotaBucketGroup {
+	if len(buckets) == 0 {
+		return nil
+	}
+	groups := make([]quotaBucketGroup, 0, 2)
+	idxByName := make(map[string]int, 2)
+	for _, b := range buckets {
+		key := strings.TrimSpace(b.Group)
+		if i, ok := idxByName[key]; ok {
+			groups[i].Buckets = append(groups[i].Buckets, b)
+		} else {
+			idxByName[key] = len(groups)
+			groups = append(groups, quotaBucketGroup{
+				Name:    key,
+				Buckets: []agent.QuotaBucket{b},
+			})
+		}
+	}
+	return groups
+}
+
+func (s *desktop) quotaStatusForBuckets(p palette, buckets []agent.QuotaBucket, note string) (statusText string, statusFg, statusBg ui.Color) {
+	minRem := 100.0
+	for _, b := range buckets {
+		if rem := quotaRemainingPct(b); rem < minRem {
+			minRem = rem
+		}
+	}
+	statusText = s.tr("Healthy")
+	statusFg = p.Success
+	statusBg = p.SuccessSurface
+	switch {
+	case note != "":
+		statusText = s.tr("Last fetched quota")
+		statusFg = p.Warning
+		statusBg = p.WarningSurface
+	case minRem <= 1:
+		statusText = s.tr("Depleted")
+		statusFg = p.Danger
+		statusBg = p.DangerSurface
+	case minRem <= 30:
+		statusText = s.tr("Running low")
+		statusFg = p.Warning
+		statusBg = p.WarningSurface
+	case minRem <= 60:
+		statusText = s.tr("Steady")
+		statusFg = p.Accent
+		statusBg = p.AccentSurface
+	}
+	return statusText, statusFg, statusBg
 }
 
 func runtimeShortName(rt string) string {
@@ -335,13 +397,52 @@ func partitionAGYBuckets(buckets []agent.QuotaBucket, preferredFamily string) (o
 	return ordered, head
 }
 
+func isNonSubscriptionAuthMethod(method string) bool {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "custom_providers", "api_key", "openai_api_key", "anthropic_api_key", "codex_bridge", "none":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasLiveQuotaPayload(q *agent.QuotaInfo) bool {
+	return q != nil && (len(q.Buckets) > 0 || q.Credits != "" || q.Unlimited || q.ResetCredits > 0)
+}
+
+func runtimeHasActiveSubscriptionQuota(rt string, info agent.Info) bool {
+	cap, ok := domain.RuntimeSubscriptionQuotaCap(rt)
+	if !ok || !info.Available {
+		return false
+	}
+	if info.Account != nil {
+		if !info.Account.LoggedIn || isNonSubscriptionAuthMethod(info.Account.AuthMethod) {
+			return false
+		}
+	}
+	if hasLiveQuotaPayload(info.Quota) {
+		return true
+	}
+	if info.Account == nil || !info.Account.LoggedIn {
+		return false
+	}
+	plan := strings.TrimSpace(info.Account.Plan)
+	if strings.EqualFold(strings.TrimSpace(info.Account.AuthMethod), "auth_token") && plan == "" {
+		return false
+	}
+	if cap.RequirePlanMeta && plan == "" {
+		return false
+	}
+	return true
+}
+
 func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 	rts := domain.RegisteredRuntimes()
 	out := make([]providerQuotaOverview, 0, len(rts))
 	for _, rtDesc := range rts {
 		rt := rtDesc.ID
 		info, ok := s.probes[rt]
-		if !ok || !info.Available || info.Quota == nil || len(info.Quota.Buckets) == 0 {
+		if !ok || !runtimeHasActiveSubscriptionQuota(rt, info) || info.Quota == nil || len(info.Quota.Buckets) == 0 {
 			continue
 		}
 		buckets := info.Quota.Buckets
@@ -372,27 +473,7 @@ func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 				plan = s.authMethodDisplay(rt, info.Account.AuthMethod)
 			}
 		}
-		statusText := s.tr("Healthy")
-		statusFg := p.Success
-		statusBg := p.SuccessSurface
-		switch {
-		case info.Quota.Note != "":
-			statusText = s.tr("Last fetched quota")
-			statusFg = p.Warning
-			statusBg = p.WarningSurface
-		case minRem <= 1:
-			statusText = s.tr("Depleted")
-			statusFg = p.Danger
-			statusBg = p.DangerSurface
-		case minRem <= 30:
-			statusText = s.tr("Running low")
-			statusFg = p.Warning
-			statusBg = p.WarningSurface
-		case minRem <= 60:
-			statusText = s.tr("Steady")
-			statusFg = p.Accent
-			statusBg = p.AccentSurface
-		}
+		statusText, statusFg, statusBg := s.quotaStatusForBuckets(p, primary, info.Quota.Note)
 		out = append(out, providerQuotaOverview{
 			Runtime:        rt,
 			Name:           runtimeName(rt),
@@ -407,6 +488,7 @@ func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 			StatusText:     statusText,
 			StatusFg:       statusFg,
 			StatusBg:       statusBg,
+			QuotaNote:      info.Quota.Note,
 			Credits:        info.Quota.Credits,
 			ResetCredits:   info.Quota.ResetCredits,
 		})
@@ -513,26 +595,25 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 	}
 	reduceMotion := s.reduceMotion(c)
 
-	pillBg := p.Surface
-	if p.Spring {
-		pillBg = p.SidebarControl
-	} else if !p.Dark {
-		pillBg = p.SurfaceRaised
+	pillBg := p.PanelOpaque
+	if pillBg.A == 0 {
+		pillBg = p.Surface
 	}
 
-	pillTint := pillBg.Alpha(0.12)
-	if p.Dark {
-		pillTint = pillBg.Alpha(0.18)
-	}
 	btn := ui.ButtonBase(c.Key("header-quota-pill")).Label(s.tr("Provider quota")).
 		Height(28).Padding(0, 10, 0, 10).Gap(9).Radius(9).
 		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).
-		Material(liquidPillMaterial(p, pillTint, pillBg, true, s.themeWave.active)).
 		Border(1, liquidGlassBorder(p)).
 		Transition(s.withEnterMotion(p.Transition, reduceMotion, ui.Motion{Opacity: 0, Scale: 0.96, Y: -3}))
+	// header-quota-pill sits inside the static top command bar (nothing scrolls behind it),
+	// so zero-split translucent silk glass preserves its frosted luminous capsule without
+	// adding a per-frame backdrop read pass during main-window scrolling.
+	lightA, darkA := float32(0.56), float32(0.46)
 	if btn.Hovered() || s.quotaPopOpen {
+		lightA, darkA = 0.76, 0.64
 		btn.BorderColor(p.BorderStrong)
 	}
+	btn.Material(translucentGlassMaterial(p, pillBg, lightA, darkA))
 
 	trackCol := p.SurfaceHover
 	if p.Dark {
@@ -700,42 +781,44 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 					})
 				}
 
-				// Show connected providers without quota buckets (e.g. AGY / custom endpoint, Spec 5.2)
+				// Show connected subscription providers currently without quota buckets (e.g. AGY / Dim before manual refresh)
 				for _, rtDesc := range domain.RegisteredRuntimes() {
 					if seenRT[rtDesc.ID] {
 						continue
 					}
 					info, ok := s.probes[rtDesc.ID]
-					if !ok || !info.Available {
+					if !ok || !runtimeHasActiveSubscriptionQuota(rtDesc.ID, info) {
 						continue
 					}
 					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 					unloadedWrap := ui.Column(c.Key("hdr-quota-unloaded-" + rtDesc.ID)).FillWidth()
+					manualRefresh := domain.RuntimeSupportsManualQuotaRefresh(rtDesc.ID)
 					unloadedWrap.Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 0).Children(func() {
 							agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
 							ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
 							ui.Spacer(c)
-							if rtDesc.ID == "agy" {
-								agyProbing := s.isProbingRuntime("agy")
-								chk := ui.ButtonBase(c.Key("hdr-quota-check-agy")).Label(s.tr("Check quota")).
+							if manualRefresh {
+								rtID := rtDesc.ID
+								rtProbing := s.isProbingRuntime(rtID)
+								chk := ui.ButtonBase(c.Key("hdr-quota-check-"+rtID)).Label(s.tr("Check quota")).
 									Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
 									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
 									Cursor(ui.CursorPointer).Transition(p.Transition)
-								if agyProbing {
+								if rtProbing {
 									chk.Opacity(0.84)
 								}
 								if chk.Hovered() {
 									chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
 								}
 								chk.Children(func() {
-									s.quotaSpinnerIcon(c, chk, "hdr-agy-spin", 10, p.Accent, agyProbing, kubai.RefreshCw(), reduceMotion)
+									s.quotaSpinnerIcon(c, chk, "hdr-spin-"+rtID, 10, p.Accent, rtProbing, kubai.RefreshCw(), reduceMotion)
 									chkLbl := s.tr("Check quota")
-									if agyProbing {
+									if rtProbing {
 										chkLbl = s.queryingShortLabel()
 									}
 									ui.Text(c, chkLbl).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
-								}).OnClick(func() { s.probeManualQuota("agy") })
+								}).OnClick(func() { s.probeManualQuota(rtID) })
 							} else {
 								ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
 									Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
@@ -743,8 +826,8 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 								})
 							}
 						})
-						if rtDesc.ID == "agy" {
-							s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-agy-shimmer", s.isProbingRuntime("agy"), reduceMotion, 6, 2)
+						if manualRefresh {
+							s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-shimmer-"+rtDesc.ID, s.isProbingRuntime(rtDesc.ID), reduceMotion, 6, 2)
 						}
 					})
 				}

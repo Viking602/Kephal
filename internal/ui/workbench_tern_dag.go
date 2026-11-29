@@ -113,14 +113,14 @@ func (s *desktop) workbenchBackButton(c *ui.Context, p palette, key string) {
 	})
 }
 
-func (s *desktop) renderWorkbenchModeStage(c *ui.Context, p palette) {
+func (s *desktop) renderWorkbenchModeStage(c *ui.Context, p palette, nativeReveal float32) {
 	switch s.workbench.mode {
 	case workbenchBoard:
 		s.taskBoardStage(c, p)
 	case workbenchCLI:
-		s.ternCLIStage(c, p)
+		s.ternCLIStage(c, p, nativeReveal)
 	case workbenchDAG:
-		s.dagWorkflowStage(c, p)
+		s.dagWorkflowStage(c, p, nativeReveal)
 	}
 }
 
@@ -384,7 +384,7 @@ func (s *desktop) ternTabContextMenu(c *ui.Context, p palette, target ui.Element
 		{Divider: true},
 		{Key: "close-tab", Label: closeLbl, Icon: kubai.Trash2()},
 	}
-	switch liquidContextMenu(c, target, items, p, s.themeWave.active) {
+	switch liquidContextMenu(c, target, func() []overlay.MenuItem { return items }, p, s.themeWave.active) {
 	case "open-browser":
 		openExternalURL(extURL)
 	case "approve-y":
@@ -480,7 +480,7 @@ func (s *desktop) syncTernWebView(targetURL string) *mygo.WebView {
 // ternCLIStage replaces the main UI conversation island with the Multi-Tab Agent CLI Workbench.
 // Supports Built-in Ghostty VT PTY tabs, Tern daemon tabs, and External Managed Terminal tabs
 // with smooth directional transitions between Launchpad and active tabs.
-func (s *desktop) ternCLIStage(c *ui.Context, p palette) {
+func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 	s.ensureCLICapsDefaults()
 	if !s.workbench.ternLoaded && !s.workbench.ternLoading {
 		s.refreshTernStatusForce(false)
@@ -527,6 +527,7 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette) {
 		hdrRow := ui.Row(c.Key("tern-active-hdr")).FillWidth().Height(40).Padding(0, 14).Gap(8).
 			AlignItems(ui.Center).Shrink(0).
 			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+		applyDirectionalReveal(hdrRow, nativeReveal, -1, true, 12, 0)
 		hdrRow.Children(func() {
 			titleGrp := ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1)
 			if subProg < 0.999 {
@@ -979,6 +980,8 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 					{"claude", "Claude Code", "主力架构与深度编码"},
 					{"codex", "OpenAI Codex", "沙盒验证与测试实现"},
 					{"agy", "Antigravity (AGY)", "多模态与全局任务规划"},
+					{"pi", "Pi", "多模型可扩展极简编码代理"},
+					{"dim", "DimAgent", "Rust 常驻多路复用代理"},
 					{"shell", "本地终端 (Shell)", "原生交互式命令行"},
 				}
 				if !zh {
@@ -986,6 +989,8 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 						{"claude", "Claude Code", "Architecture & deep coding"},
 						{"codex", "OpenAI Codex", "Sandboxed execution & tests"},
 						{"agy", "Antigravity (AGY)", "Multimodal & planning"},
+						{"pi", "Pi", "Minimal extensible multi-provider agent"},
+						{"dim", "DimAgent", "Resident multiplexed Rust agent"},
 						{"shell", "Local Shell", "Interactive login shell"},
 					}
 				}
@@ -1489,6 +1494,10 @@ func dagLeadShortName(key string) string {
 		return "Codex"
 	case "agy":
 		return "AGY"
+	case "pi":
+		return "Pi"
+	case "dim":
+		return "Dim"
 	default:
 		return "Claude"
 	}
@@ -1496,7 +1505,7 @@ func dagLeadShortName(key string) string {
 
 // dagWorkflowStage renders the independent full-stage DAG Workflow Orchestrator view
 // with a single consolidated Top Bar (dropdowns for Template & Lead Agent + inline Goal input).
-func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
+func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float32) {
 	s.ensureDAGLoaded()
 	if s.workbench.dagTemplate == "" {
 		s.workbench.dagTemplate = "pr_merge"
@@ -1523,8 +1532,10 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 	zh := s.isZH()
 
 	ui.Column(c.Key("wb-dag-workflow-stage")).Fill().MinWidth(0).MinHeight(0).Children(func() {
-		ui.Row(c.Key("dag-single-topbar")).FillWidth().Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
-			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+		toolbar := ui.Row(c.Key("dag-single-topbar")).FillWidth().Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
+			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+		applyDirectionalReveal(toolbar, nativeReveal, -1, true, 12, 0)
+		toolbar.Children(func() {
 			s.workbenchBackButton(c, p, "dag-exit-back")
 			ui.Icon(c, kubai.GitFork()).FontSize(15).TextColor(p.Accent).Shrink(0)
 
@@ -1652,6 +1663,8 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette) {
 							{"claude", "Claude Code"},
 							{"codex", "OpenAI Codex"},
 							{"agy", "Antigravity (AGY)"},
+							{"pi", "Pi"},
+							{"dim", "DimAgent"},
 						} {
 							o := opt
 							ic := kubai.Bot()

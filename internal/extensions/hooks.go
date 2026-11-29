@@ -18,6 +18,7 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"
+	"vortex/internal/pluginjs"
 	agent "vortex/internal/runtime"
 )
 
@@ -344,7 +345,44 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 
 	outStr := strings.TrimSpace(outBuf.String())
 	errStr := strings.TrimSpace(errBuf.String())
+	return writeHookShimResponse(rt, ev, hookID, exitCode, outStr, errStr, stdout, stderr)
+}
 
+// RunScriptHookShim executes an embedded moejs JS/TS plugin hook in-process (zero shell spawn)
+// and emits the exact allow/deny protocol expected by Claude Code, Codex, or AGY.
+func RunScriptHookShim(ctx context.Context, dataDir, rt, eventName, hookID, pluginDir, handler, cwd string, timeoutSec int, stdin io.Reader, stdout, stderr io.Writer) int {
+	return RunScriptHookWithManager(ctx, pluginjs.NewManager(dataDir), rt, eventName, hookID, pluginDir, handler, cwd, timeoutSec, stdin, stdout, stderr)
+}
+
+// RunScriptHookWithManager runs an embedded moejs script hook using a shared pluginjs.Manager.
+func RunScriptHookWithManager(ctx context.Context, mgr *pluginjs.Manager, rt, eventName, hookID, pluginDir, handler, cwd string, timeoutSec int, stdin io.Reader, stdout, stderr io.Writer) int {
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	ev := domain.NormalizeHookEvent(domain.HookEvent(eventName))
+	if timeoutSec <= 0 || timeoutSec > 60 {
+		timeoutSec = 10
+	}
+	rawInput, _ := io.ReadAll(io.LimitReader(stdin, 2<<20))
+	_, payloadCwd := extractHookPayloadMeta(rawInput)
+	effectiveCwd := strings.TrimSpace(cwd)
+	if effectiveCwd == "" {
+		effectiveCwd = payloadCwd
+	}
+
+	outcome, err := mgr.InvokeHook(ctx, pluginDir, string(ev), handler, rawInput, pluginjs.InvokeOptions{
+		Worktree: effectiveCwd,
+		Runtime:  rt,
+		Timeout:  time.Duration(timeoutSec) * time.Second,
+	})
+	if err != nil && outcome.ExitCode == 0 {
+		outcome.ExitCode = 1
+		if outcome.Stderr == "" {
+			outcome.Stderr = err.Error()
+		}
+	}
+	return writeHookShimResponse(rt, ev, hookID, outcome.ExitCode, strings.TrimSpace(outcome.Stdout), strings.TrimSpace(outcome.Stderr), stdout, stderr)
+}
+
+func writeHookShimResponse(rt string, ev domain.HookEvent, hookID string, exitCode int, outStr, errStr string, stdout, stderr io.Writer) int {
 	// Translate unified exit-code protocol into each CLI's native expectation:
 	// - Exit 2 = intentional block (with reason from stderr or stdout)
 	// - Exit 0 = allow (if command already emitted valid JSON, pass through cleanly!)
@@ -421,8 +459,13 @@ func extractHookPayloadMeta(raw []byte) (toolName, cwd string) {
 // TestHook performs a safe dry-run execution of a HookConfig against synthetic
 // payload data so users can verify hook behavior directly from Settings.
 func TestHook(ctx context.Context, raw domain.HookConfig, worktree string) domain.HookTestResult {
+	return TestHookWithManager(ctx, nil, raw, worktree)
+}
+
+// TestHookWithManager executes a dry-run test of either a shell hook or an embedded moejs script hook.
+func TestHookWithManager(ctx context.Context, mgr *pluginjs.Manager, raw domain.HookConfig, worktree string) domain.HookTestResult {
 	hk := raw.Clone()
-	if strings.TrimSpace(hk.Command) == "" {
+	if !hk.IsScriptHook() && strings.TrimSpace(hk.Command) == "" {
 		return domain.HookTestResult{Error: "Hook command is required"}
 	}
 	timeout := hk.TimeoutSec
@@ -440,7 +483,15 @@ func TestHook(ctx context.Context, raw domain.HookConfig, worktree string) domai
 
 	start := time.Now()
 	var outBuf, errBuf bytes.Buffer
-	code := RunHookShim(ctx, "codex", string(hk.Event), hk.ID, firstNonEmpty(hk.Cwd, worktree), timeout, hk.Command, bytes.NewReader(payload), &outBuf, &errBuf)
+	var code int
+	if hk.IsScriptHook() {
+		if mgr == nil {
+			mgr = pluginjs.NewManager("")
+		}
+		code = RunScriptHookWithManager(ctx, mgr, "codex", string(hk.Event), hk.ID, hk.ScriptDir, hk.ScriptHandler, firstNonEmpty(worktree, hk.Cwd), timeout, bytes.NewReader(payload), &outBuf, &errBuf)
+	} else {
+		code = RunHookShim(ctx, "codex", string(hk.Event), hk.ID, firstNonEmpty(hk.Cwd, worktree), timeout, hk.Command, bytes.NewReader(payload), &outBuf, &errBuf)
+	}
 	return domain.HookTestResult{
 		OK:        code == 0,
 		Blocked:   code == 2,

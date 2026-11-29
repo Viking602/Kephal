@@ -442,3 +442,84 @@ func TestGitHubPRReviewReplyUsesStdinJSONForAtMention(t *testing.T) {
 		t.Fatalf("unexpected graphql variables: %+v", payload.Variables)
 	}
 }
+
+func TestBuildSilentGHAndGitCommandsConfigureNonInteractiveEnv(t *testing.T) {
+	t.Setenv("GH_PROMPT_DISABLED", "0")
+	t.Setenv("GH_PAGER", "less -R")
+	t.Setenv("PAGER", "more")
+	t.Setenv("GCM_INTERACTIVE", "always")
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+	t.Setenv("GIT_ASKPASS", "/usr/bin/askpass")
+	t.Setenv("SSH_ASKPASS", "/usr/bin/ssh-askpass")
+	t.Setenv("SSH_ASKPASS_REQUIRE", "force")
+	t.Setenv("GIT_DIR", "/tmp/bogus-git-dir")
+
+	cmd := buildSilentGHCommand(context.Background(), "/opt/homebrew/bin/gh", "", nil, "pr", "list")
+	if cmd.Stdin != nil {
+		t.Fatalf("expected nil Stdin (os.DevNull) when no stdin payload is provided, got %T", cmd.Stdin)
+	}
+	if cmd.WaitDelay <= 0 {
+		t.Fatalf("expected positive WaitDelay on gh command, got %v", cmd.WaitDelay)
+	}
+	envMap := make(map[string]string, len(cmd.Env))
+	for _, kv := range cmd.Env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			envMap[strings.ToUpper(k)] = v
+		}
+	}
+	wantGH := map[string]string{
+		"GH_PROMPT_DISABLED":    "1",
+		"GH_NO_UPDATE_NOTIFIER": "1",
+		"GH_SPINNER_DISABLED":   "1",
+		"GH_PAGER":              "",
+		"PAGER":                 "",
+		"NO_COLOR":              "1",
+		"CLICOLOR":              "0",
+		"TERM":                  "dumb",
+		"GIT_TERMINAL_PROMPT":   "0",
+		"GIT_OPTIONAL_LOCKS":    "0",
+		"GCM_INTERACTIVE":       "never",
+		"GIT_ASKPASS":           "",
+		"SSH_ASKPASS":           "",
+		"SSH_ASKPASS_REQUIRE":   "never",
+	}
+	for k, want := range wantGH {
+		got, ok := envMap[k]
+		if !ok || got != want {
+			t.Fatalf("gh env %s = %q (present=%v), want %q", k, got, ok, want)
+		}
+	}
+
+	cmdWithStdin := buildSilentGHCommand(context.Background(), "/opt/homebrew/bin/gh", "", []byte(`{"query":"{}"}`), "api", "graphql", "--input", "-")
+	if cmdWithStdin.Stdin == nil {
+		t.Fatal("expected non-nil Stdin when payload is provided")
+	}
+
+	gitCmd := buildSilentGitCommand(context.Background(), t.TempDir(), "remote", "get-url", "origin")
+	if gitCmd.WaitDelay <= 0 {
+		t.Fatalf("expected positive WaitDelay on git command, got %v", gitCmd.WaitDelay)
+	}
+	gitEnv := make(map[string]string, len(gitCmd.Env))
+	for _, kv := range gitCmd.Env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			gitEnv[strings.ToUpper(k)] = v
+		}
+	}
+	if _, leaked := gitEnv["GIT_DIR"]; leaked {
+		t.Fatalf("expected GIT_DIR to be stripped from silent git env, got %q", gitEnv["GIT_DIR"])
+	}
+	for k, want := range map[string]string{
+		"GIT_OPTIONAL_LOCKS":  "0",
+		"GIT_TERMINAL_PROMPT": "0",
+		"GCM_INTERACTIVE":     "never",
+		"GIT_ASKPASS":         "",
+		"SSH_ASKPASS":         "",
+		"SSH_ASKPASS_REQUIRE": "never",
+	} {
+		if got, ok := gitEnv[k]; !ok || got != want {
+			t.Fatalf("git env %s = %q (present=%v), want %q", k, got, ok, want)
+		}
+	}
+}

@@ -605,6 +605,10 @@ func classifyAgentKind(sessionName, tabName, title, program string, args []strin
 		return "codex"
 	case strings.Contains(joined, "agy") || strings.Contains(joined, "antigravity"):
 		return "agy"
+	case joined == "pi" || strings.HasPrefix(joined, "pi ") || strings.Contains(joined, "/pi ") || strings.Contains(joined, `\pi `) || strings.HasSuffix(joined, "/pi") || strings.HasSuffix(joined, `\pi`):
+		return "pi"
+	case strings.Contains(joined, "dimcode") || strings.Contains(joined, "dima") || joined == "dim" || strings.HasPrefix(joined, "dim ") || strings.Contains(joined, "/dim ") || strings.Contains(joined, `\dim `) || strings.HasSuffix(joined, "/dim") || strings.HasSuffix(joined, `\dim`):
+		return "dim"
 	default:
 		return "shell"
 	}

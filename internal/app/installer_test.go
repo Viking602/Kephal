@@ -74,7 +74,7 @@ func TestInAppInstallerLifecycle(t *testing.T) {
 	if err := call("runtime.install.status", "", nil, &status); err != nil {
 		t.Fatalf("runtime.install.status: %v", err)
 	}
-	if len(status.Options["codex"]) == 0 || len(status.Options["claude"]) == 0 || len(status.Options["agy"]) == 0 {
+	if len(status.Options["codex"]) == 0 || len(status.Options["claude"]) == 0 || len(status.Options["agy"]) == 0 || len(status.Options["pi"]) == 0 || len(status.Options["dim"]) == 0 {
 		t.Fatalf("missing install options: %+v", status.Options)
 	}
 

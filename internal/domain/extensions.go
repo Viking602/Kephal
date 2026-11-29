@@ -17,6 +17,7 @@ const (
 	OriginHostClaude    ExtensionOrigin = "host-claude"
 	OriginHostCodex     ExtensionOrigin = "host-codex"
 	OriginHostAGY       ExtensionOrigin = "host-agy"
+	OriginHostPi        ExtensionOrigin = "host-pi"
 )
 
 // HostOriginForRuntime returns the canonical private-host origin tag for runtime rt
@@ -215,8 +216,10 @@ func HookEventSupportsRuntime(ev HookEvent, rt string) bool {
 	switch NormalizeHookEvent(ev) {
 	case HookSessionStart, HookUserPromptSubmit, HookPreToolUse, HookPostToolUse, HookStop:
 		return true
-	case HookPreCompact, HookPostCompact, HookPermissionRequest, HookSessionEnd:
-		return rt == "claude" || rt == "codex"
+	case HookPreCompact, HookPostCompact, HookSessionEnd:
+		return rt == "claude" || rt == "codex" || rt == "pi"
+	case HookPermissionRequest:
+		return rt == "claude" || rt == "codex" || rt == "dim"
 	default:
 		return false
 	}
@@ -240,19 +243,27 @@ func NormalizeHookMode(m HookMode) HookMode {
 
 // HookConfig describes one managed or imported lifecycle hook rule.
 type HookConfig struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Event       HookEvent       `json:"event"`
-	Matcher     string          `json:"matcher,omitempty"` // Optional tool/source regex matcher (e.g. Bash|run_command or *)
-	Command     string          `json:"command"`           // Shell command executed when event fires
-	Cwd         string          `json:"cwd,omitempty"`     // Optional working directory (e.g. plugin root)
-	TimeoutSec  int             `json:"timeout_sec,omitempty"`
-	Mode        HookMode        `json:"mode,omitempty"` // "unified" (default) or "native"
-	Origin      ExtensionOrigin `json:"origin,omitempty"`
-	SourcePath  string          `json:"source_path,omitempty"`
-	Enabled     bool            `json:"enabled"`
-	Runtimes    []string        `json:"runtimes,omitempty"`
+	ID             string          `json:"id"`
+	Name           string          `json:"name,omitempty"`
+	Description    string          `json:"description,omitempty"`
+	Event          HookEvent       `json:"event"`
+	Matcher        string          `json:"matcher,omitempty"` // Optional tool/source regex matcher (e.g. Bash|run_command or *)
+	Command        string          `json:"command"`           // Shell command executed when event fires (or display label for script hooks)
+	ScriptPluginID string          `json:"script_plugin_id,omitempty"`
+	ScriptDir      string          `json:"script_dir,omitempty"`
+	ScriptHandler  string          `json:"script_handler,omitempty"`
+	Cwd            string          `json:"cwd,omitempty"` // Optional working directory (e.g. plugin root)
+	TimeoutSec     int             `json:"timeout_sec,omitempty"`
+	Mode           HookMode        `json:"mode,omitempty"` // "unified" (default) or "native"
+	Origin         ExtensionOrigin `json:"origin,omitempty"`
+	SourcePath     string          `json:"source_path,omitempty"`
+	Enabled        bool            `json:"enabled"`
+	Runtimes       []string        `json:"runtimes,omitempty"`
+}
+
+// IsScriptHook reports whether this hook executes an embedded moejs script plugin handler.
+func (h HookConfig) IsScriptHook() bool {
+	return strings.TrimSpace(h.ScriptDir) != "" && strings.TrimSpace(h.ScriptHandler) != ""
 }
 
 // Clone returns a normalized deep copy of HookConfig.
@@ -271,8 +282,84 @@ const (
 	PluginFormatClaude  PluginFormat = "claude"
 	PluginFormatCodex   PluginFormat = "codex"
 	PluginFormatAGY     PluginFormat = "agy"
+	PluginFormatPi      PluginFormat = "pi"
+	PluginFormatScript  PluginFormat = "script"
 	PluginFormatGeneric PluginFormat = "generic"
 )
+
+// PluginScriptConfig describes an embedded moejs JavaScript/TypeScript plugin entrypoint
+// and its sandbox resource & capability grants.
+type PluginScriptConfig struct {
+	Entry         string   `json:"entry"`
+	TimeoutMs     int      `json:"timeout_ms,omitempty"`
+	MemoryLimitMB int      `json:"memory_limit_mb,omitempty"`
+	Permissions   []string `json:"permissions,omitempty"`
+}
+
+// PluginCommandSpec describes a slash command contributed by a moejs script plugin.
+type PluginCommandSpec struct {
+	PluginID    string `json:"plugin_id,omitempty"`
+	PluginName  string `json:"plugin_name,omitempty"`
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	Handler     string `json:"handler,omitempty"`
+}
+
+// PluginToolSpec describes an MCP tool contributed by a moejs script plugin.
+type PluginToolSpec struct {
+	PluginID    string `json:"plugin_id,omitempty"`
+	PluginName  string `json:"plugin_name,omitempty"`
+	PluginDir   string `json:"plugin_dir,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Handler     string `json:"handler,omitempty"`
+	ReadOnly    bool   `json:"read_only,omitempty"`
+	InputSchema string `json:"input_schema,omitempty"` // Optional JSON schema object string
+}
+
+// PluginHookSpec describes a lifecycle hook contributed by a moejs script plugin.
+type PluginHookSpec struct {
+	Event      HookEvent `json:"event"`
+	Matcher    string    `json:"matcher,omitempty"`
+	Handler    string    `json:"handler,omitempty"`
+	TimeoutSec int       `json:"timeout_sec,omitempty"`
+}
+
+// PluginBadge is a lightweight declarative status pill rendered natively by the Vortex UI.
+type PluginBadge struct {
+	PluginID string `json:"plugin_id,omitempty"`
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Value    string `json:"value,omitempty"`
+	Tone     string `json:"tone,omitempty"` // neutral, accent, success, warning, danger
+	Tooltip  string `json:"tooltip,omitempty"`
+	Command  string `json:"command,omitempty"` // Optional plugin command name invoked on click
+}
+
+// PluginLogEntry captures one console.log/info/warn/error line emitted by a script plugin.
+type PluginLogEntry struct {
+	Timestamp string `json:"timestamp"`
+	Level     string `json:"level"`
+	Message   string `json:"message"`
+}
+
+// PluginInvokeResult is the structured result returned by executing a moejs plugin handler.
+type PluginInvokeResult struct {
+	OK         bool             `json:"ok"`
+	PluginID   string           `json:"plugin_id,omitempty"`
+	Handler    string           `json:"handler,omitempty"`
+	ValueJSON  string           `json:"value_json,omitempty"`
+	Text       string           `json:"text,omitempty"`
+	InsertText string           `json:"insert_text,omitempty"`
+	Prompt     string           `json:"prompt,omitempty"`
+	Toast      string           `json:"toast,omitempty"`
+	ToastLevel string           `json:"toast_level,omitempty"`
+	Badges     []PluginBadge    `json:"badges,omitempty"`
+	Logs       []PluginLogEntry `json:"logs,omitempty"`
+	LatencyMs  int64            `json:"latency_ms"`
+	Error      string           `json:"error,omitempty"`
+}
 
 // ManagedPlugin represents a plugin bundle explicitly imported or registered in Vortex.
 type ManagedPlugin struct {
@@ -280,7 +367,8 @@ type ManagedPlugin struct {
 	Name        string          `json:"name"`
 	Version     string          `json:"version,omitempty"`
 	Description string          `json:"description,omitempty"`
-	Path        string          `json:"path"` // Plugin root directory
+	Path        string          `json:"path"`             // Plugin root directory
+	Source      string          `json:"source,omitempty"` // Original install spec (e.g. npm:@scope/pkg, git:github.com/u/r)
 	Format      PluginFormat    `json:"format,omitempty"`
 	Origin      ExtensionOrigin `json:"origin,omitempty"`
 	Enabled     bool            `json:"enabled"`
@@ -445,22 +533,32 @@ type MCPItem struct {
 }
 
 // PluginItem is one visible plugin bundle surfaced in Vortex's Extensions UI,
-// including unpacked counts of its Skills, MCPs, Hooks, and any Claude-native extras.
+// including unpacked counts of its Skills, MCPs, Hooks, embedded moejs script
+// capabilities, and any Claude-native extras.
 type PluginItem struct {
-	Key               string          `json:"key"`
-	ID                string          `json:"id"`
-	Name              string          `json:"name"`
-	Version           string          `json:"version,omitempty"`
-	Description       string          `json:"description,omitempty"`
-	Path              string          `json:"path"`
-	Format            PluginFormat    `json:"format"`
-	Origin            ExtensionOrigin `json:"origin"`
-	Enabled           bool            `json:"enabled"`
-	Runtimes          []string        `json:"runtimes,omitempty"`
-	SkillNames        []string        `json:"skill_names,omitempty"`
-	MCPIDs            []string        `json:"mcp_ids,omitempty"`
-	HookEvents        []HookEvent     `json:"hook_events,omitempty"`
-	ClaudeNativeExtra []string        `json:"claude_native_extra,omitempty"` // e.g. ["commands", "agents", "lsp"]
+	Key               string              `json:"key"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	Version           string              `json:"version,omitempty"`
+	Description       string              `json:"description,omitempty"`
+	Path              string              `json:"path"`
+	Source            string              `json:"source,omitempty"`
+	Format            PluginFormat        `json:"format"`
+	Origin            ExtensionOrigin     `json:"origin"`
+	Enabled           bool                `json:"enabled"`
+	Runtimes          []string            `json:"runtimes,omitempty"`
+	SkillNames        []string            `json:"skill_names,omitempty"`
+	MCPIDs            []string            `json:"mcp_ids,omitempty"`
+	HookEvents        []HookEvent         `json:"hook_events,omitempty"`
+	ClaudeNativeExtra []string            `json:"claude_native_extra,omitempty"` // e.g. ["commands", "agents", "lsp"]
+	PiNativeExtra     []string            `json:"pi_native_extra,omitempty"`     // e.g. ["extensions", "prompts", "themes"]
+	PiCompat          *PiCompatReport     `json:"pi_compat,omitempty"`           // Static Vortex RPC compatibility report for Pi plugins
+	Script            *PluginScriptConfig `json:"script,omitempty"`
+	ScriptCommands    []PluginCommandSpec `json:"script_commands,omitempty"`
+	ScriptTools       []PluginToolSpec    `json:"script_tools,omitempty"`
+	ScriptHooks       []PluginHookSpec    `json:"script_hooks,omitempty"`
+	BadgeHandler      string              `json:"badge_handler,omitempty"`
+	ScriptError       string              `json:"script_error,omitempty"`
 }
 
 // HookItem is one visible lifecycle hook entry surfaced in Vortex's Extensions UI.
@@ -496,12 +594,14 @@ type HostPluginCandidate struct {
 	Version           string          `json:"version,omitempty"`
 	Description       string          `json:"description,omitempty"`
 	Path              string          `json:"path"`
+	Source            string          `json:"source,omitempty"`
 	Format            PluginFormat    `json:"format"`
 	Origin            ExtensionOrigin `json:"origin"`
 	SkillCount        int             `json:"skill_count"`
 	MCPCount          int             `json:"mcp_count"`
 	HookCount         int             `json:"hook_count"`
 	ClaudeNativeExtra []string        `json:"claude_native_extra,omitempty"`
+	PiNativeExtra     []string        `json:"pi_native_extra,omitempty"`
 	Imported          bool            `json:"imported,omitempty"`
 }
 
@@ -564,4 +664,95 @@ type ExtensionsState struct {
 	Summaries       map[string]RuntimeIsolationSummary `json:"summaries,omitempty"`
 	SharedAgentsDir string                             `json:"shared_agents_dir,omitempty"`
 	DataDir         string                             `json:"data_dir,omitempty"`
+}
+
+// PiCompatLevel classifies how well a Pi plugin/package works inside Vortex's
+// isolated headless RPC runtime (`pi --mode rpc`, 0-intrusion private store).
+type PiCompatLevel string
+
+const (
+	PiCompatCompatible   PiCompatLevel = "compatible"
+	PiCompatPartial      PiCompatLevel = "partial"
+	PiCompatIncompatible PiCompatLevel = "incompatible"
+	PiCompatUnknown      PiCompatLevel = "unknown"
+)
+
+// PiCompatIssue describes one concrete compatibility finding or advisory for a Pi plugin.
+type PiCompatIssue struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"` // "error" | "warning" | "info"
+	Title    string `json:"title"`
+	TitleZH  string `json:"title_zh,omitempty"`
+	Detail   string `json:"detail"`
+	DetailZH string `json:"detail_zh,omitempty"`
+}
+
+// PiCompatReport summarizes compatibility of a Pi package/plugin with the current
+// Vortex runtime (OS, arch, headless RPC mode, builtin:mcp, no-Anthropic policy).
+type PiCompatReport struct {
+	Level          PiCompatLevel   `json:"level"`
+	HardBlocked    bool            `json:"hard_blocked,omitempty"`
+	Summary        string          `json:"summary"`
+	SummaryZH      string          `json:"summary_zh,omitempty"`
+	Inspected      bool            `json:"inspected,omitempty"`
+	Capabilities   []string        `json:"capabilities,omitempty"`
+	RequiredOS     []string        `json:"required_os,omitempty"`
+	RequiredNode   string          `json:"required_node,omitempty"`
+	HasPostinstall bool            `json:"has_postinstall,omitempty"`
+	Issues         []PiCompatIssue `json:"issues,omitempty"`
+}
+
+// PiMarketplacePackage represents one browsable package in the Pi Plugin Marketplace
+// backed by npm registry `keywords:pi-package` discovery + compatibility assessment.
+type PiMarketplacePackage struct {
+	Name             string         `json:"name"`
+	Version          string         `json:"version"`
+	Description      string         `json:"description,omitempty"`
+	Source           string         `json:"source"`
+	Author           string         `json:"author,omitempty"`
+	License          string         `json:"license,omitempty"`
+	Keywords         []string       `json:"keywords,omitempty"`
+	Category         string         `json:"category,omitempty"`
+	MonthlyDownloads int64          `json:"monthly_downloads,omitempty"`
+	WeeklyDownloads  int64          `json:"weekly_downloads,omitempty"`
+	UpdatedAt        string         `json:"updated_at,omitempty"`
+	NPMURL           string         `json:"npm_url,omitempty"`
+	RepositoryURL    string         `json:"repository_url,omitempty"`
+	HomepageURL      string         `json:"homepage_url,omitempty"`
+	Installed        bool           `json:"installed,omitempty"`
+	InstalledKey     string         `json:"installed_key,omitempty"`
+	InstalledVersion string         `json:"installed_version,omitempty"`
+	Compat           PiCompatReport `json:"compat"`
+}
+
+// PiMarketplaceSearchResult is returned by `extensions.pi_market.search`.
+type PiMarketplaceSearchResult struct {
+	Query       string                 `json:"query,omitempty"`
+	Category    string                 `json:"category,omitempty"`
+	Sort        string                 `json:"sort,omitempty"`
+	Total       int                    `json:"total"`
+	Offset      int                    `json:"offset,omitempty"`
+	HasMore     bool                   `json:"has_more,omitempty"`
+	Packages    []PiMarketplacePackage `json:"packages"`
+	FromCache   bool                   `json:"from_cache,omitempty"`
+	RefreshedAt string                 `json:"refreshed_at,omitempty"`
+}
+
+// PiCompatCheckResult is returned by `extensions.pi_market.check_compat` for any
+// marketplace package, npm specifier, git URL, or local file/directory BEFORE installing.
+type PiCompatCheckResult struct {
+	Source           string         `json:"source"`
+	Name             string         `json:"name,omitempty"`
+	Version          string         `json:"version,omitempty"`
+	Description      string         `json:"description,omitempty"`
+	Author           string         `json:"author,omitempty"`
+	License          string         `json:"license,omitempty"`
+	RepositoryURL    string         `json:"repository_url,omitempty"`
+	HomepageURL      string         `json:"homepage_url,omitempty"`
+	NPMURL           string         `json:"npm_url,omitempty"`
+	UnpackedBytes    int64          `json:"unpacked_bytes,omitempty"`
+	AlreadyInstalled bool           `json:"already_installed,omitempty"`
+	InstalledKey     string         `json:"installed_key,omitempty"`
+	InstalledVersion string         `json:"installed_version,omitempty"`
+	Compat           PiCompatReport `json:"compat"`
 }

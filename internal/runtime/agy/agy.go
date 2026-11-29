@@ -35,13 +35,15 @@ func (c Codec) Args(t domain.Thread) []string {
 func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error) {
 	mode := domain.EffectiveMode(t.PermissionMode, cfg.Mode)
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json"}
-	switch mode {
-	case domain.ModeFullAccess:
-		args = append(args, "--dangerously-skip-permissions")
-	case domain.ModeAuto:
-		args = append(args, "--mode", "auto")
-	case domain.ModeAutoAcceptEdits:
-		args = append(args, "--mode", "accept-edits")
+	if t.Role != "subagent-readonly" {
+		switch mode {
+		case domain.ModeFullAccess:
+			args = append(args, "--dangerously-skip-permissions")
+		case domain.ModeAuto:
+			args = append(args, "--mode", "auto")
+		case domain.ModeAutoAcceptEdits:
+			args = append(args, "--mode", "accept-edits")
+		}
 	}
 	if t.ProviderID != "" {
 		args = append(args, "--conversation", t.ProviderID)
@@ -67,6 +69,9 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 		return nil, err
 	}
 	args = append(args, extra...)
+	if t.Role == "subagent-readonly" {
+		args = append(args, "--mode", "plan")
+	}
 	return args, nil
 }
 

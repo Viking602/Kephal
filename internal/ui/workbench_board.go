@@ -790,7 +790,7 @@ func (s *desktop) renderManualTaskComposer(c *ui.Context, p palette) {
 					Label(ph).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 			})
 
-			for _, rt := range []string{"claude", "codex", "agy"} {
+			for _, rt := range []string{"claude", "codex", "agy", "pi", "dim"} {
 				r := rt
 				active := s.workbench.newTaskAgent == r
 				pill := ui.ButtonBase(c.Key("board-new-rt-" + r)).Label(strings.ToUpper(r)).
@@ -845,7 +845,7 @@ func (s *desktop) renderAITaskGenerator(c *ui.Context, p palette) {
 			}
 			ui.Text(c, hdr).FontSize(12).FontWeight(580).TextColor(p.Text).Grow(1)
 
-			for _, rt := range []string{"claude", "codex", "agy"} {
+			for _, rt := range []string{"claude", "codex", "agy", "pi", "dim"} {
 				r := rt
 				active := s.workbench.aiGenRuntime == r
 				pill := ui.ButtonBase(c.Key("board-ai-rt-" + r)).Label(strings.ToUpper(r)).

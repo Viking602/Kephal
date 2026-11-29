@@ -608,12 +608,15 @@ func sanitizeSpecForDialect(spec *AgentLaunchSpec, dialect string) *AgentLaunchS
 
 func resolveAgentInvocation(kind, effPrompt string, spec *AgentLaunchSpec) (bin, displayName string, args []string, ok bool) {
 	switch kind {
-	case "claude", "codex", "agy":
+	case "claude", "codex", "agy", "pi", "dim":
 		displayName = kind
 	default:
 		return "", "", nil, false
 	}
 	bin = displayName
+	if kind == "dim" {
+		bin = "dimcode"
+	}
 	if spec != nil && strings.TrimSpace(spec.Executable) != "" {
 		bin = strings.TrimSpace(spec.Executable)
 	}

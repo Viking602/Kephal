@@ -701,7 +701,8 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 		}
 
 		if rt == "codex" {
-			// Re-materialize ON to verify Codex config.toml env_vars and rules file
+			// Re-materialize ON to verify the Codex hook, MCP config and rules.
+			vortexExe := filepath.Join(tmp, "Vortex's Install", "vortex.exe")
 			_, _, err := Materialize(MaterializeOptions{
 				DataDir:            dataDir,
 				HomeDir:            home,
@@ -710,11 +711,25 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 				Settings:           settings,
 				ComputerUseEnabled: true,
 				EnableDesktopGuard: true,
-				VortexExe:          "/usr/local/bin/vortex",
+				VortexExe:          vortexExe,
 				SkipTrustRPC:       true,
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+			hooksBytes, err := os.ReadFile(filepath.Join(profOn.WorkDir, "hooks.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hooks := ParseHooksJSON(hooksBytes, domain.OriginVortex, "", "")
+			if len(hooks) != 1 || hooks[0].Event != domain.HookPreToolUse || hooks[0].Matcher != "Bash" {
+				t.Fatalf("expected one Codex pre-tool shell guard, got %+v", hooks)
+			}
+			if runtime.GOOS == "windows" {
+				wantPath := "& '" + filepath.Join(tmp, "Vortex''s Install", "vortex.exe") + "' guard-desktop-input"
+				if !strings.Contains(hooks[0].Command, wantPath) || !strings.HasSuffix(hooks[0].Command, "| Write-Output; exit $LASTEXITCODE") {
+					t.Fatalf("expected a PowerShell invocation preserving the guard's exit code, got %q", hooks[0].Command)
+				}
 			}
 			tomlStrBytes, err := os.ReadFile(filepath.Join(profOn.WorkDir, "config.toml"))
 			if err != nil {

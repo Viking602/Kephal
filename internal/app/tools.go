@@ -110,6 +110,18 @@ type ToolParams struct {
 	UnreadOnly                                 *bool           `json:"UnreadOnly,omitempty"`
 	WaitSeconds                                int             `json:"WaitSeconds,omitempty"`
 	Questions                                  json.RawMessage `json:"Questions,omitempty"`
+	ToolArgs                                   json.RawMessage `json:"ToolArgs,omitempty"`
+	Agent                                      string          `json:"Agent,omitempty"`
+	Model                                      string          `json:"Model,omitempty"`
+	Effort                                     string          `json:"Effort,omitempty"`
+	ServiceTier                                string          `json:"ServiceTier,omitempty"`
+	Mode                                       string          `json:"Mode,omitempty"`
+	ReadOnly                                   *bool           `json:"ReadOnly,omitempty"`
+	Workdir                                    string          `json:"Workdir,omitempty"`
+	Background                                 bool            `json:"Background,omitempty"`
+	WaitAll                                    *bool           `json:"WaitAll,omitempty"`
+	IDs                                        []string        `json:"IDs,omitempty"`
+	Refresh                                    bool            `json:"Refresh,omitempty"`
 }
 
 type ToolThread struct {
@@ -245,6 +257,18 @@ func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
 		return a.toolAskUserWait(ctx, p, r)
 	case "tool.ask_user_cancel":
 		return a.toolAskUserCancel(p, r)
+	case "tool.list_agents":
+		return a.toolListAgents(ctx, p, r)
+	case "tool.subagent_start":
+		return a.toolSubagentStart(ctx, p, r)
+	case "tool.subagent_wait":
+		return a.toolSubagentWait(ctx, p, r)
+	case "tool.subagent_status":
+		return a.toolSubagentStatus(p, r)
+	case "tool.subagent_followup":
+		return a.toolSubagentFollowup(ctx, p, r)
+	case "tool.subagent_cancel":
+		return a.toolSubagentCancel(p, r)
 	case "tool.task_status":
 		task, err := a.db.Task(p.ID)
 		if err != nil || !inTask(task, thread) {
@@ -255,6 +279,49 @@ func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
 		return a.toolReadArtifact(thread, p)
 	case "tool.message_send", "tool.artifact_publish":
 		return a.toolWrite(ctx, req.Method, p, r)
+	case "tool.plugin_tools":
+		th, err := a.db.Thread(thread)
+		if err != nil {
+			return []domain.PluginToolSpec{}, nil
+		}
+		projPath := th.Worktree
+		if th.ProjectID != "" {
+			if pr, perr := a.db.Project(th.ProjectID); perr == nil && strings.TrimSpace(pr.Path) != "" {
+				projPath = pr.Path
+			}
+		}
+		return a.visiblePluginTools(th.Worktree, projPath, th.Runtime), nil
+	case "tool.plugin_call":
+		th, err := a.db.Thread(thread)
+		if err != nil {
+			return nil, domain.ErrNotFound
+		}
+		projPath := th.Worktree
+		if th.ProjectID != "" {
+			if pr, perr := a.db.Project(th.ProjectID); perr == nil && strings.TrimSpace(pr.Path) != "" {
+				projPath = pr.Path
+			}
+		}
+		res, ierr := a.invokePlugin(ctx, InvokePluginParams{
+			PluginID:    p.Target,
+			Tool:        p.Name,
+			Args:        p.ToolArgs,
+			Worktree:    th.Worktree,
+			ProjectPath: projPath,
+			ThreadID:    th.ID,
+			ThreadTitle: th.Title,
+			Runtime:     th.Runtime,
+		})
+		if ierr != nil {
+			return nil, ierr
+		}
+		if !res.OK && res.Error != "" {
+			return nil, fmt.Errorf("plugin tool %s.%s: %s", p.Target, p.Name, res.Error)
+		}
+		if res.ValueJSON != "" {
+			return json.RawMessage(res.ValueJSON), nil
+		}
+		return map[string]any{"ok": true, "text": res.Text}, nil
 	default:
 		return nil, domain.ErrInvalid
 	}
@@ -377,20 +444,32 @@ func (a *App) toolSendPeerMessage(ctx context.Context, p ToolParams, r domain.Ru
 		if senderLabel == "" {
 			senderLabel = sender.ID
 		}
-		note := fmt.Sprintf("[Peer message from %s (runtime=%s, thread_id=%s)]\n%s\n\nPlease reply directly to thread_id=%q via vortex.message_send (with wake=false) so both sessions stay coordinated.",
-			senderLabel, sender.Runtime, sender.ID, text, sender.ID)
-		if activeRun, err := a.db.ActiveRun(target.ID); err == nil && activeRun.State == domain.Running && domain.RuntimeSupportsSteer(target.Runtime) {
+		note := domain.FormatPeerMessage(senderLabel, sender.Runtime, sender.ID, text)
+		if activeRun, err := a.db.ActiveRun(target.ID); err == nil && activeRun.State == domain.Running && activeRun.ProviderID != "" && activeRun.Kind == "agent" && target.TaskID == "" && domain.RuntimeSupportsSteer(target.Runtime) {
 			a.mu.Lock()
 			controls := a.active[activeRun.ID]
 			a.mu.Unlock()
 			if controls != nil && len(controls) < cap(controls)-1 {
-				select {
-				case controls <- agent.Control{Kind: "steer", ID: "peer-" + msg.ID, Text: note}:
-					msg.WokeTarget = true
-				default:
+				entryID := "peer-" + msg.ID
+				cmdKey := "peer-steer/" + msg.ID
+				fp := domain.Digest([]byte(activeRun.ID + "\x00" + entryID + "\x00" + note))
+				if _, err := a.db.Command(ctx, cmdKey, fp, func(c *store.Command) (any, error) {
+					return c.SteerPeer(activeRun.ID, entryID, senderLabel, note)
+				}); err == nil {
+					select {
+					case controls <- agent.Control{Kind: "steer", ID: entryID, Text: note}:
+						msg.WokeTarget = true
+					default:
+						_ = a.db.Updates(ctx, activeRun, "peer", []store.Update{{
+							ID:     entryID,
+							Kind:   "steer",
+							Status: "not_delivered",
+						}})
+					}
 				}
 			}
-		} else if !a.isThreadActive(target.ID) {
+		}
+		if !msg.WokeTarget && !a.isThreadActive(target.ID) {
 			cmdKey := "peer-wake/" + msg.ID
 			fp := domain.Digest([]byte(target.ID + "\x00" + note))
 			if _, err := a.db.Command(ctx, cmdKey, fp, func(c *store.Command) (any, error) {

@@ -5,10 +5,12 @@ import (
 	"math"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"vortex/internal/app"
+	"vortex/internal/browser"
 	"vortex/internal/domain"
 	"vortex/internal/workspace"
 	"github.com/egoist/mygo/ui"
@@ -32,6 +34,7 @@ const (
 	wsPagePR       = 5
 	wsPageIssues   = 6
 	wsPageLauncher = 7
+	wsPageTerminal = 8
 )
 
 type wsTabMeta struct {
@@ -51,6 +54,7 @@ var workspacePanelCatalog = []wsTabMeta{
 	{page: wsPageBrowser, labelKey: "Browser", shortKey: "Browser", descKey: "Preview local dev servers and web pages", hotkey: "B", icon: kubai.Globe},
 	{page: wsPageRuns, labelKey: "Background runs", shortKey: "Runs short", descKey: "Inspect agent turns and verification checks", hotkey: "R", icon: kubai.Activity},
 	{page: wsPageHandoffs, labelKey: "Handoffs", shortKey: "Handoffs", descKey: "Inspect delegated tasks and handoffs", hotkey: "H", icon: kubai.GitFork},
+	{page: wsPageTerminal, labelKey: "Terminal", shortKey: "Terminal", descKey: "Open integrated session terminal in right panel", hotkey: "T", icon: kubai.SquareTerminal},
 }
 
 func workspaceTabMetaFor(page int) (wsTabMeta, bool) {
@@ -60,6 +64,80 @@ func workspaceTabMetaFor(page int) (wsTabMeta, bool) {
 		}
 	}
 	return wsTabMeta{}, false
+}
+
+type workspaceTabKey struct {
+	page      int
+	browserID uint64
+}
+
+func (t workspaceTabKey) visualSuffix(placeholderTabID uint64) string {
+	if t.browserID != 0 && t.browserID != placeholderTabID {
+		return fmt.Sprintf("browser-%d", t.browserID)
+	}
+	return fmt.Sprint(t.page)
+}
+
+// Browser pages share the strip with the other workspace panels. Keep the
+// order per session so a new browser page can follow an already open terminal.
+func (s *desktop) workspaceTabKeys(v *browserView) []workspaceTabKey {
+	var open []workspaceTabKey
+	hasBrowser := false
+	for _, page := range s.wsOpenTabs {
+		if page == wsPageBrowser {
+			hasBrowser = true
+			if len(v.tabs) > 0 {
+				for _, tab := range v.tabs {
+					open = append(open, workspaceTabKey{page: page, browserID: tab.Snapshot.TabID})
+				}
+				continue
+			}
+		}
+		open = append(open, workspaceTabKey{page: page})
+	}
+	if !hasBrowser {
+		for _, tab := range v.tabs {
+			open = append(open, workspaceTabKey{page: wsPageBrowser, browserID: tab.Snapshot.TabID})
+		}
+	}
+
+	placeholder := workspaceTabKey{page: wsPageBrowser}
+	if len(v.tabs) > 0 {
+		if i := slices.Index(v.workspaceOrder, placeholder); i >= 0 {
+			// The first real tab inherits the visible placeholder's UI identity
+			// so its arrival does not restart the pane's entrance animation.
+			v.placeholderTabID = v.tabs[0].Snapshot.TabID
+			v.workspaceOrder[i].browserID = v.placeholderTabID
+		}
+	}
+	v.workspaceOrder = slices.DeleteFunc(v.workspaceOrder, func(tab workspaceTabKey) bool {
+		return !slices.Contains(open, tab)
+	})
+	for _, tab := range open {
+		if !slices.Contains(v.workspaceOrder, tab) {
+			v.workspaceOrder = append(v.workspaceOrder, tab)
+		}
+	}
+	return v.workspaceOrder
+}
+
+func (s *desktop) selectWorkspaceTab(t domain.Thread, v *browserView, tab workspaceTabKey) {
+	if tab.page == wsPageBrowser && !slices.Contains(s.wsOpenTabs, wsPageBrowser) {
+		s.wsOpenTabs = append(s.wsOpenTabs, wsPageBrowser)
+	}
+	s.page = tab.page
+	if tab.browserID != 0 {
+		s.selectBrowserTab(t.ID, v, tab.browserID)
+	}
+	s.refreshPanel()
+}
+
+func (s *desktop) openWorkspaceBrowser(t domain.Thread, v *browserView) {
+	alreadyOpen := len(v.tabs)+v.openingTabs > 0
+	s.openWorkspacePage(wsPageBrowser)
+	if alreadyOpen {
+		s.openBrowserNewTab(t.ID, v, false)
+	}
 }
 
 func isMarkdownPath(p string) bool {
@@ -125,6 +203,14 @@ func (s *desktop) openWorkspacePage(page int) {
 		s.wsTabScroll.X = math.MaxFloat32
 	}
 	s.page = page
+	if page == wsPageTerminal {
+		if s.prefs.ShowChecks && s.prefs.BottomTab == 1 {
+			s.prefs.ShowChecks = false
+		}
+		if t, ok := s.current(); ok && t.ID != "" && s.connected && s.ctx != nil {
+			s.openTerminal(t.ID)
+		}
+	}
 	s.refreshPanel()
 }
 
@@ -241,14 +327,8 @@ func wsSpinAngle(c *ui.Context, reduceMotion bool) float32 {
 }
 
 // wsSpinnerRing renders a crisp GPU-painted Liquid Glass rotating arc spinner.
-// Strictly schedules frames only while mounted and ReduceMotion is false (0 FPS at rest).
+// Only repaints while visible and motion is allowed, without rebuilding the view.
 func wsSpinnerRing(c *ui.Context, p palette, key string, size float32, col ui.Color, reduceMotion bool) ui.Element {
-	var angle float64
-	if !reduceMotion {
-		c.AnimationFrame()
-		ms := c.Now().UnixMilli() % 850
-		angle = float64(ms) / 850.0 * 2 * math.Pi
-	}
 	strokeW := max(float32(1.6), size*0.13)
 	return ui.Box(c.Key(key)).Size(size, size).Shrink(0).Draw(func(pt *ui.Painter, r ui.Rect) {
 		cx := r.X + r.W*0.5
@@ -257,9 +337,14 @@ func wsSpinnerRing(c *ui.Context, p palette, key string, size float32, col ui.Co
 		if rad <= 1 {
 			return
 		}
+		var angle float64
+		if !reduceMotion {
+			pt.AnimationFrameRate(60)
+			angle = float64(pt.Now().UnixMilli()%850) / 850.0 * 2 * math.Pi
+		}
 		pt.Stroke(ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2}, col.Alpha(0.20), rad, strokeW)
 		const segs = 18
-		pts := make([][2]float32, segs+1)
+		var pts [segs + 1][2]float32
 		arcSpan := math.Pi * 0.78
 		if reduceMotion {
 			arcSpan = math.Pi * 1.1
@@ -269,7 +354,7 @@ func wsSpinnerRing(c *ui.Context, p palette, key string, size float32, col ui.Co
 			a := startA + arcSpan*float64(i)/float64(segs)
 			pts[i] = [2]float32{cx + float32(math.Cos(a))*rad, cy + float32(math.Sin(a))*rad}
 		}
-		pt.StrokePolyline(pts, strokeW, col)
+		pt.StrokePolyline(pts[:], strokeW, col)
 	})
 }
 
@@ -320,7 +405,7 @@ func wsShimmerBar(c *ui.Context, p palette, key string, reduceMotion bool) ui.El
 func (s *desktop) wsLoadingPill(c *ui.Context, p palette, key, label string, reduceMotion, bypass bool) {
 	ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {
 		pillTint := floatingDockGlassTint(p, false)
-		ui.Row(c.Key(key + "-pill")).Height(26).Padding(0, 11, 0, 9).Gap(6.5).Radius(999).AlignItems(ui.Center).
+		ui.Row(c.Key(key+"-pill")).Height(26).Padding(0, 11, 0, 9).Gap(6.5).Radius(999).AlignItems(ui.Center).
 			Material(liquidPillMaterial(p, pillTint, p.SurfaceRaised, false, bypass)).
 			Border(1, floatingDockGlassBorder(p).Alpha(0.85)).Children(func() {
 			wsSpinnerRing(c, p, key+"-ring", 12.5, p.Accent, reduceMotion)
@@ -410,7 +495,7 @@ func (s *desktop) wsDetailLoadingView(c *ui.Context, p palette, key, label strin
 		ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.42))
 
 		// Borderless editorial paragraph placeholders
-		ui.Column(c.Key(key+"-body-sk")).FillWidth().Gap(10).Children(func() {
+		ui.Column(c.Key(key + "-body-sk")).FillWidth().Gap(10).Children(func() {
 			ui.Box(c).Height(10).FillWidth().Radius(5).Background(barColor.Alpha(0.14 * b1))
 			ui.Box(c).Height(10).FillWidth().MaxWidth(320).Radius(5).Background(barColor.Alpha(0.13 * b1))
 			ui.Box(c).Height(10).FillWidth().MaxWidth(275).Radius(5).Background(barColor.Alpha(0.11 * b2))
@@ -419,15 +504,17 @@ func (s *desktop) wsDetailLoadingView(c *ui.Context, p palette, key, label strin
 	})
 }
 
-// wsEmptyState renders a centered, calm Liquid Glass empty state card so empty tabs,
+// wsEmptyState renders a centered, calm translucent glass empty state card so empty tabs,
 // folders, filters, or details always give clear feedback instead of blank whitespace.
 func (s *desktop) wsEmptyState(c *ui.Context, p palette, key string, icon *ui.SVG, title, desc, actionLabel string, onAction func()) {
-	bypass := s.themeWave.active || s.workbench.stageAnim.active
 	reduceMotion := s.reduceMotion(c)
 	ui.Column(c.Key(key)).Grow(1).FillWidth().MinHeight(0).Padding(32, 24).Gap(10).Center().Children(func() {
-		medTint := floatingDockGlassTint(p, true)
+		medBase := p.SurfaceRaised
+		if p.Dark {
+			medBase = ui.RGB(32, 39, 64)
+		}
 		ui.Box(c).Size(46, 46).Radius(14).Center().
-			Material(liquidPillMaterial(p, medTint, p.SurfaceRaised, false, bypass)).
+			Material(translucentGlassMaterial(p, medBase, 0.56, 0.46)).
 			Border(1, floatingDockGlassBorder(p)).
 			Shadow(0, 4, 16, 0, floatingDockGlassShadow(p)).Children(func() {
 			ui.Icon(c, icon).FontSize(20).TextColor(p.IconMuted)
@@ -437,10 +524,14 @@ func (s *desktop) wsEmptyState(c *ui.Context, p palette, key string, icon *ui.SV
 			ui.Text(c, desc).FontSize(11.5).LineHeight(1.5).TextColor(p.TextSubtle).TextAlign(ui.Center).MaxWidth(280)
 		}
 		if actionLabel != "" && onAction != nil {
-			btn := ui.ButtonBase(c.Key(key + "-act")).Label(actionLabel).
+			btn := ui.ButtonBase(c.Key(key+"-act")).Label(actionLabel).
 				Height(28).Padding(0, 12).Gap(5).Radius(8.5).Margin(4, 0, 0, 0).AlignItems(ui.Center).
-				Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypass)).
 				Border(1, floatingDockGlassBorder(p)).Cursor(ui.CursorPointer)
+			lightA, darkA := float32(0.56), float32(0.46)
+			if btn.Hovered() || btn.Pressed() {
+				lightA, darkA = 0.76, 0.64
+			}
+			btn.Material(translucentGlassMaterial(p, medBase, lightA, darkA))
 			applyGlassButtonMotion(btn, p, reduceMotion, false)
 			btn.Children(func() {
 				ui.Text(c, actionLabel).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
@@ -449,11 +540,21 @@ func (s *desktop) wsEmptyState(c *ui.Context, p palette, key string, icon *ui.SV
 	})
 }
 
-func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
+func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bool) {
 	s.ensureWorkspaceTabsInit()
 	pv := s.panel(t.ID)
 	chrome := resolveAtelierChrome(p)
-	bypassGlass := s.themeWave.active || s.workbench.stageAnim.active
+	bypassGlass := s.themeWave.active || s.workbench.stageAnim.active || s.page == wsPageBrowser
+	// Only wsPageLauncher scrolls underneath the 42px workspace dock bar; all other
+	// pages begin below y=42 via stage.Padding(42, 0, 0, 0). Skipping live backdrop blur
+	// on non-scrolling chrome avoids a 56px blur halo crossing the 10px split gutter
+	// into atelier-main-island and breaking GPU partial redraw during chat scrolling.
+	var dockMaterial frostedMaterial
+	if s.page == wsPageLauncher && !moving {
+		dockMaterial = shellGlassMaterial(p, chrome.TopbarBg, 0.44, 0.44, 18, bypassGlass)
+	} else {
+		dockMaterial = translucentGlassMaterial(p, chrome.TopbarBg, 0.44, 0.44)
+	}
 
 	// Stack layout: content fills the full island and glides smoothly underneath the
 	// 42px Floating Frosted Glass top bar so live GPU blur & Liquid Glass refraction shine.
@@ -465,14 +566,17 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 		}
 
 		reduceMotion := s.reduceMotion(c)
+		tabs := s.workspaceTabKeys(&pv.browser)
 		paneHost := ui.Column(c.Key("workspace-pane-host")).Fill().MinWidth(0).MinHeight(0).Clip()
-		paneProg, paneDir := s.localRevealAnim(c, paneHost, "ws-page-anim", fmt.Sprintf("ws:%d", s.page), s.page, 210*time.Millisecond, reduceMotion)
+		pageKey := workspaceTabKey{page: s.page}
+		if s.page == wsPageBrowser {
+			pageKey.browserID = pv.browser.activeTabID
+		}
+		revealKey := "ws:" + pageKey.visualSuffix(pv.browser.placeholderTabID)
+		paneProg, paneDir := s.localRevealAnim(c, paneHost, "ws-page-anim", revealKey, s.page, 210*time.Millisecond, reduceMotion)
 		paneHost.Children(func() {
 			stage := ui.Column(c.Key(fmt.Sprintf("workspace-pane-%d", s.page))).Fill().MinWidth(0).MinHeight(0)
-			if paneProg < 0.999 {
-				sc := 0.988 + 0.012*paneProg
-				stage.Translate((1-paneProg)*16*paneDir, 0).Scale(sc, sc).Opacity(0.18 + 0.82*paneProg)
-			}
+			applyDirectionalReveal(stage, paneProg, paneDir, true, 16, 0)
 			// Non-full-bleed panes start cleanly below the 42px frosted top dock bar;
 			// Launcher and Markdown Preview scroll directly behind the 42px frosted glass bar.
 			if s.page != wsPageLauncher {
@@ -494,6 +598,8 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 					s.prPanel(c, p, t, pv)
 				case wsPageIssues:
 					s.issuePanel(c, p, t, pv)
+				case wsPageTerminal:
+					s.terminalPanel(c, p, t, pv)
 				case wsPageLauncher:
 					s.workspaceLauncher(c, p, t, pv)
 				default:
@@ -502,44 +608,32 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 			})
 		})
 
-		// Floating 42px Frosted Glass Dock Bar (Cindy & T3 minimal top chrome):
-		// [+] Quiet launcher | Minimal open tabs (active tab in Liquid Glass) | [↗↙] [×]
 		ui.Row(c.Key("workspace-dock-bar")).Absolute().Top(0).Left(0).Right(0).Height(42).Padding(0, 10).Gap(6).
 			AlignItems(ui.Center).
-			Material(shellGlassMaterial(p, chrome.TopbarBg, 0.44, 0.44, 18, bypassGlass)).
+			Material(dockMaterial).
 			BorderWidth(0, 0, 1, 0).BorderColor(liquidGlassBorder(p).Alpha(0.6)).Children(func() {
-			launcherActive := s.page == wsPageLauncher
-			addBtn := ui.ButtonBase(c.Key("ws-open-launcher")).Label(s.tr("Open panel")).
-				Size(26, 26).Radius(7.5).Center().Shrink(0).Cursor(ui.CursorPointer)
-			applyGlassButtonMotion(addBtn, p, reduceMotion, true)
-			addIconCol := p.IconMuted
-			if launcherActive {
-				addBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
-					Border(1, floatingDockGlassBorder(p))
-				addIconCol = p.Accent
-			} else if addBtn.Hovered() {
-				addBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.SurfaceHover, true, bypassGlass)).
-					Border(1, floatingDockGlassBorder(p).Alpha(0.65))
-				addIconCol = p.Text
-			} else {
-				addBtn.Border(1, ui.Transparent)
+			animateTabStrip := !reduceMotion && !moving && p.Transition.Duration >= 0
+			tabStripAnim := ui.Animation{Duration: 220 * time.Millisecond, Ease: ui.CubicBezier(0.22, 1.0, 0.36, 1.0)}
+			// One strip for browser pages and workspace panels.
+			tabsScroll := ui.ScrollHorizontal(c.Key("workspace-tabs-scroll")).TrackScroll(&s.wsTabScroll).Scrollbars(false).Shrink(1).MinWidth(0).Height(32)
+			if animateTabStrip {
+				tabsScroll.Transition(ui.ElementTransition{Animation: &tabStripAnim, Width: true})
 			}
-			addBtn.Children(func() {
-				ui.Icon(c, kubai.Plus()).FontSize(14).TextColor(addIconCol)
-			}).OnClick(func() { s.toggleWorkspaceLauncher() })
-			overlay.Tooltip(c, addBtn, s.tr("Open panel"), overlay.TooltipProps{})
-
-			// Minimalist open panel tabs (empty serene bar on first open, matching Cindy & T3)
-			ui.ScrollHorizontal(c.Key("workspace-tabs-scroll")).TrackScroll(&s.wsTabScroll).Scrollbars(false).Grow(1).MinWidth(0).Height(32).Children(func() {
-				ui.Row(c.Key("workspace-tabs")).Height(32).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-					for _, tabPage := range s.wsOpenTabs {
-						meta, ok := workspaceTabMetaFor(tabPage)
+			tabsScroll.Children(func() {
+				ui.Row(c.Key("workspace-tabs")).Role(ui.RoleTabList).Height(32).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+					for _, tabKey := range tabs {
+						meta, ok := workspaceTabMetaFor(tabKey.page)
 						if !ok {
 							continue
 						}
-						idx := tabPage
-						active := s.page == idx
+						idx := tabKey.page
+						active := s.page == idx && (idx != wsPageBrowser || tabKey.browserID == pv.browser.activeTabID)
 						label := s.tr(meta.shortKey)
+						var browserTab browser.TabRecord
+						if idx == wsPageBrowser {
+							browserTab, _ = pv.browser.tab(tabKey.browserID)
+							label = s.browserTabTitle(browserTab)
+						}
 						var countTxt string
 						var dotColor ui.Color
 						hasDot := false
@@ -580,65 +674,120 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread) {
 							if pv.gh.issueLoaded {
 								countTxt = countBadge(len(pv.gh.issueList))
 							}
+						case wsPageTerminal:
+							if pv.terminal != nil {
+								dotColor, hasDot = p.Success, true
+							}
 						}
 
-						pill := ui.Row(c.Key(fmt.Sprintf("ws-tab-%d", idx))).Height(26).Padding(0, 6, 0, 8).Gap(5).
-							Radius(8).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-						applyGlassButtonMotion(pill, p, reduceMotion, false)
-						fg := p.TextMuted
-						icCol := p.IconMuted
+						key := tabKey.visualSuffix(pv.browser.placeholderTabID)
+						pill := ui.Row(c.Key("ws-tab-item-"+key)).Height(28).Padding(0, 4, 0, 7).Gap(3).
+							Radius(7).AlignItems(ui.Center).Shrink(0).Clip()
+						if tabKey.browserID != 0 && tabKey.browserID == pv.browser.revealTabID {
+							pill.ScrollIntoView()
+							pv.browser.revealTabID = 0
+						}
+						fg, iconColor := p.TextMuted, p.IconMuted
 						if active {
-							pill.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
-								Border(1, floatingDockGlassBorder(p)).
-								Shadow(0, 1, 6, 0, floatingDockGlassShadow(p))
-							fg = p.Text
-							icCol = p.Accent
+							pill.Background(p.SidebarRowSelected).BorderWidth(0, 0, 1, 0).BorderColor(p.Accent.Alpha(0.65))
+							fg, iconColor = p.Text, p.Accent
 						} else if pill.Hovered() {
-							pill.Background(p.SurfaceHover.Alpha(0.55)).Border(1, ui.Transparent)
+							pill.Background(p.SurfaceHover)
 							fg = p.Text
-							icCol = p.TextMuted
-						} else {
-							pill.Border(1, ui.Transparent)
 						}
-						var closeClicked bool
+						if animateTabStrip {
+							pill.Transition(ui.ElementTransition{
+								Animation:    &tabStripAnim,
+								ExitDuration: 150 * time.Millisecond,
+								ExitEase:     ui.EaseOut,
+								Position:     true,
+								Width:        true,
+								Colors:       true,
+								Enter:        &ui.Motion{Opacity: 0, Collapse: true},
+								Exit:         &ui.Motion{Opacity: 0, Collapse: true},
+							})
+						} else if !reduceMotion {
+							pill.Transition(ui.ElementTransition{Duration: 130 * time.Millisecond, Ease: ui.EaseOut, Colors: true})
+						}
 						pill.Children(func() {
-							ui.Icon(c, meta.icon()).FontSize(12.5).TextColor(icCol).Shrink(0)
-							fw := 480
-							if active {
-								fw = 590
-							}
-							ui.Text(c, label).FontSize(12).FontWeight(fw).TextColor(fg).SingleLine()
-							if hasDot {
-								ui.Box(c).Size(5.5, 5.5).Radius(3).Background(dotColor).Shrink(0)
-							} else if countTxt != "" {
-								ui.Text(c, countTxt).FontSize(10.5).FontWeight(560).FontFeatures("tnum").
-									TextColor(p.TextSubtle).SingleLine()
-							}
-							if active || pill.Hovered() {
-								cl := ui.ButtonBase(c.Key(fmt.Sprintf("ws-tab-close-%d", idx))).Label(s.tr("Close tab")).
-									Size(16, 16).Radius(4.5).Center().Shrink(0).Cursor(ui.CursorPointer)
-								applyGlassButtonMotion(cl, p, reduceMotion, true)
-								clCol := p.TextSubtle
-								if cl.Hovered() {
-									cl.Background(p.SurfaceHover.Alpha(0.85))
-									clCol = p.Text
+							selectTab := ui.ButtonBase(c.Key("ws-tab-" + key)).Role(ui.RoleTab).Label(label).AccessSelected(active).
+								Grow(1).MinWidth(0).Height(26).Gap(6).AlignItems(ui.Center).Justify(ui.Start).Clip().Cursor(ui.CursorPointer)
+							selectTab.Children(func() {
+								if idx == wsPageBrowser {
+									renderBrowserTabIcon(c, p, browserTab, iconColor, reduceMotion)
+								} else {
+									ui.Icon(c, meta.icon()).FontSize(12.5).TextColor(iconColor).Shrink(0)
 								}
-								cl.Children(func() {
-									ui.Icon(c, kubai.X()).FontSize(9.5).TextColor(clCol)
-								})
-								if cl.Clicked() {
-									closeClicked = true
-									s.closeWorkspaceTab(idx)
+								title := ui.Text(c.Key("ws-tab-title-"+key), label).FontSize(12).FontWeight(500).TextColor(fg).
+									SingleLine().MinWidth(0).Shrink(1).Ellipsis("…")
+								if idx == wsPageBrowser {
+									title.MaxWidth(128)
 								}
+								if animateTabStrip {
+									title.ContentTransition(ui.ContentTransition{
+										Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
+									})
+								}
+								if hasDot {
+									ui.Box(c).Size(5, 5).Radius(2.5).Background(dotColor).Shrink(0)
+								} else if countTxt != "" {
+									ui.Text(c, countTxt).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+								}
+							}).OnClick(func() { s.selectWorkspaceTab(t, &pv.browser, tabKey) })
+							if idx == wsPageBrowser && len([]rune(label)) > 20 {
+								overlay.Tooltip(c, selectTab, label, overlay.TooltipProps{})
 							}
+							closeTab := ui.ButtonBase(c.Key("ws-tab-close-"+key)).Label(s.tr("Close tab")).
+								Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
+							if closeTab.Hovered() {
+								closeTab.Background(p.SurfaceHover)
+							}
+							if !reduceMotion {
+								closeTab.Transition(ui.ElementTransition{Duration: 120 * time.Millisecond, Ease: ui.EaseOut, Colors: true})
+							}
+							closeTab.Children(func() {
+								if active || pill.Hovered() || pill.FocusWithin() {
+									ui.Icon(c, kubai.X()).FontSize(10).TextColor(p.TextMuted)
+								}
+							}).OnClick(func() {
+								if tabKey.browserID != 0 {
+									s.closeBrowserTab(t.ID, &pv.browser, tabKey.browserID)
+									return
+								}
+								s.closeWorkspaceTab(idx)
+							})
 						})
-						if pill.Clicked() && !closeClicked {
-							s.page = idx
-							s.refreshPanel()
-						}
 					}
 				})
 			})
+			addBtn := ui.ButtonBase(c.Key("ws-open-launcher")).Label(s.tr("Open panel")).
+				Size(26, 26).Radius(7.5).Center().Shrink(0).Cursor(ui.CursorPointer)
+			applyGlassButtonMotion(addBtn, p, reduceMotion, true)
+			if animateTabStrip {
+				addBtn.Transition(ui.ElementTransition{
+					Animation: &tabStripAnim,
+					Position:  true,
+					Colors:    true,
+				})
+			}
+			addIconCol := p.IconMuted
+			switch {
+			case s.page == wsPageLauncher:
+				addBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
+					Border(1, floatingDockGlassBorder(p))
+				addIconCol = p.Accent
+			case addBtn.Hovered():
+				addBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.SurfaceHover, true, bypassGlass)).
+					Border(1, floatingDockGlassBorder(p).Alpha(0.65))
+				addIconCol = p.Text
+			default:
+				addBtn.Border(1, ui.Transparent)
+			}
+			addBtn.Children(func() {
+				ui.Icon(c, kubai.Plus()).FontSize(14).TextColor(addIconCol)
+			}).OnClick(func() { s.toggleWorkspaceLauncher() })
+			overlay.Tooltip(c, addBtn, s.tr("Open panel"), overlay.TooltipProps{})
+			ui.Box(c).Grow(1).Shrink(0)
 
 			// Right quiet borderless window controls: Expand/Restore + Hide
 			expIcon := kubai.Maximize2()
@@ -719,15 +868,14 @@ func (s *desktop) workspaceLauncher(c *ui.Context, p palette, t domain.Thread, p
 		case launcher.Shortcut(0, ui.KeyI):
 			s.openWorkspacePage(wsPageIssues)
 		case launcher.Shortcut(0, ui.KeyB):
-			s.openWorkspacePage(wsPageBrowser)
+			s.openWorkspaceBrowser(t, &pv.browser)
 		case launcher.Shortcut(0, ui.KeyR):
 			s.openWorkspacePage(wsPageRuns)
 		case launcher.Shortcut(0, ui.KeyH):
 			s.openWorkspacePage(wsPageHandoffs)
 		case launcher.Shortcut(0, ui.KeyT):
 			if !s.workbench.cliMode && s.workbench.mode == workbenchSessions {
-				s.toggleTerminal(t)
-				s.toggleWorkspaceLauncher()
+				s.openWorkspacePage(wsPageTerminal)
 			}
 		}
 	}
@@ -798,7 +946,14 @@ func (s *desktop) workspaceLauncher(c *ui.Context, p palette, t domain.Thread, p
 				}
 
 				showTerm := !s.workbench.cliMode && s.workbench.mode == workbenchSessions
-				for i, item := range workspacePanelCatalog {
+				visibleCatalog := make([]wsTabMeta, 0, len(workspacePanelCatalog))
+				for _, item := range workspacePanelCatalog {
+					if item.page == wsPageTerminal && !showTerm {
+						continue
+					}
+					visibleCatalog = append(visibleCatalog, item)
+				}
+				for i, item := range visibleCatalog {
 					it := item
 					var badge string
 					switch it.page {
@@ -815,7 +970,7 @@ func (s *desktop) workspaceLauncher(c *ui.Context, p palette, t domain.Thread, p
 					case wsPageHandoffs:
 						badge = countBadge(len(s.snapshot.Tasks))
 					}
-					isLast := !showTerm && i == len(workspacePanelCatalog)-1
+					isLast := i == len(visibleCatalog)-1
 					renderRow(
 						fmt.Sprintf("page-%d", it.page),
 						s.tr(it.labelKey),
@@ -825,23 +980,12 @@ func (s *desktop) workspaceLauncher(c *ui.Context, p palette, t domain.Thread, p
 						isOpen(it.page),
 						badge,
 						isLast,
-						func() { s.openWorkspacePage(it.page) },
-					)
-				}
-
-				if showTerm {
-					renderRow(
-						"terminal",
-						s.tr("Terminal"),
-						s.tr("Toggle integrated session terminal"),
-						"T",
-						kubai.SquareTerminal(),
-						s.prefs.ShowChecks && s.prefs.BottomTab == 1,
-						"",
-						true,
 						func() {
-							s.toggleTerminal(t)
-							s.toggleWorkspaceLauncher()
+							if it.page == wsPageBrowser {
+								s.openWorkspaceBrowser(t, &pv.browser)
+							} else {
+								s.openWorkspacePage(it.page)
+							}
 						},
 					)
 				}
@@ -942,6 +1086,10 @@ func (s *desktop) refreshPanel() {
 		s.loadGitHubPRs(targetID, false)
 	case wsPageIssues:
 		s.loadGitHubIssues(targetID, false)
+	case wsPageTerminal:
+		if !strings.HasPrefix(targetID, "cli-proj:") {
+			s.tryAttachTerminal(targetID)
+		}
 	}
 }
 
@@ -1477,10 +1625,10 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 			modeRank = 1
 			modeKey = "source"
 		}
-		mdHost := ui.Column(c.Key("ws-md-stage-"+pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Clip()
+		mdHost := ui.Column(c.Key("ws-md-stage-" + pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Clip()
 		mdProg, mdDir := s.localRevealAnim(c, mdHost, "ws-md-mode-anim", pv.file.Path+":"+modeKey, modeRank, 190*time.Millisecond, reduceMotion)
 		mdHost.Children(func() {
-			body := ui.Column(c.Key("ws-md-pane-"+modeKey)).Grow(1).FillWidth().MinHeight(0)
+			body := ui.Column(c.Key("ws-md-pane-" + modeKey)).Grow(1).FillWidth().MinHeight(0)
 			if mdProg < 0.999 {
 				body.Translate((1-mdProg)*14*mdDir, 0).Opacity(0.2 + 0.8*mdProg)
 			}
@@ -1490,7 +1638,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 					if pv.edit != nil {
 						mdText = pv.edit.Buffer.String()
 					}
-					ui.Scroll(c.Key("ws-md-preview-scroll-"+pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Background(p.Canvas.Alpha(0.35)).Children(func() {
+					ui.Scroll(c.Key("ws-md-preview-scroll-" + pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Background(p.Canvas.Alpha(0.35)).Children(func() {
 						ui.Column(c).FillWidth().Padding(20, 24, 36, 24).Gap(8).Children(func() {
 							if strings.TrimSpace(mdText) == "" {
 								ui.Text(c, s.tr("Empty Markdown document")).FontSize(12.5).TextColor(p.TextSubtle)

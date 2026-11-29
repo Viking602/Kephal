@@ -251,7 +251,7 @@ func TestQueuePromotionToConversationAnimation(t *testing.T) {
 	v.history = append(v.history, domain.Entry{
 		Seq: 3, ID: "qp/in1", RunID: "run-q-promo-1", Kind: "input", Title: "User", Text: "第一条排队消息（自动进入会话）",
 	})
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 
 	if v.queuePromotions["run-q-promo-1"] == nil {
@@ -285,7 +285,7 @@ func TestQueuePromotionToConversationAnimation(t *testing.T) {
 	// 2. While run-q-promo-1 is running, clicking "立即发送" on run-q-promo-2 (Codex live steer)
 	//    must also trigger a smooth queuePromotions entrance animation on the steer bubble!
 	s.snapshot.Runs[1].State = domain.Running
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	if err := tt.Click("立即发送"); err != nil {
 		t.Fatalf("click Send now on second queued item: %v", err)
@@ -413,7 +413,7 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 		Text:        "两张不同比例的截图",
 		Attachments: []domain.Attachment{att1, att2},
 	})
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
 		tt.Advance(16 * time.Millisecond)

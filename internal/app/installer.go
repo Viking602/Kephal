@@ -157,6 +157,16 @@ func InstallOptionsFor(runtimeID string) []InstallOption {
 		return []InstallOption{
 			{ID: "official", Label: "Official installer", Available: hasOfficial, Recommended: true},
 		}
+
+	case "pi":
+		return []InstallOption{
+			{ID: "official", Label: "Official installer", Available: hasOfficial, Recommended: true},
+			{ID: "npm", Label: "npm", Available: hasCmd("npm")},
+		}
+	case "dim":
+		return []InstallOption{
+			{ID: "npm", Label: "npm (dimcode@alpha)", Available: hasCmd("npm"), Recommended: true},
+		}
 	default:
 		return nil
 	}
@@ -206,10 +216,14 @@ func resolveInstallCommand(ctx context.Context, runtimeID, method string, isUpda
 	if method == "official" {
 		exeName := strings.TrimSpace(cfg.Executable)
 		if exeName == "" {
-			exeName = runtimeID
+			if runtimeID == "dim" {
+				exeName = "dimcode"
+			} else {
+				exeName = runtimeID
+			}
 		}
 		if resolved, err := platform.ResolveExecutable(exeName); err == nil && resolved.Path != "" {
-			if isUpdate || runtimeID == "agy" {
+			if isUpdate || runtimeID == "agy" || runtimeID == "pi" || runtimeID == "dim" {
 				args := make([]string, 0, len(resolved.PrefixArgs)+1)
 				args = append(args, resolved.PrefixArgs...)
 				args = append(args, "update")
@@ -283,6 +297,23 @@ func resolveInstallCommand(ctx context.Context, runtimeID, method string, isUpda
 					"$ProgressPreference='SilentlyContinue'; irm https://antigravity.google/cli/install.ps1 | iex"), method, nil
 			}
 			return exec.CommandContext(ctx, "bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"), method, nil
+		}
+
+	case "pi":
+		switch method {
+		case "official":
+			if isWin {
+				return exec.CommandContext(ctx, psExe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+					"$ProgressPreference='SilentlyContinue'; irm https://pi.dev/install.ps1 | iex"), method, nil
+			}
+			return exec.CommandContext(ctx, "sh", "-c", "curl -fsSL https://pi.dev/install.sh | sh"), method, nil
+		case "npm":
+			return exec.CommandContext(ctx, "npm", "install", "-g", "--ignore-scripts", "@earendil-works/pi-coding-agent@latest"), method, nil
+		}
+	case "dim":
+		switch method {
+		case "npm":
+			return exec.CommandContext(ctx, "npm", "install", "-g", "--ignore-scripts", "dimcode@alpha"), method, nil
 		}
 	}
 
@@ -401,7 +432,7 @@ func (a *App) runInstall(ctx context.Context, cancel context.CancelFunc, rt, met
 
 	// Inherit system env + any runtime custom env (such as HTTP_PROXY / HTTPS_PROXY),
 	// stripping auto-updater disable flags so explicit user-triggered updates always execute.
-	cmd.Env = agent.BuildEnv(os.Environ(), []string{"AGY_CLI_DISABLE_AUTO_UPDATE", "DISABLE_AUTOUPDATER"}, cfg.Env)
+	cmd.Env = agent.BuildEnv(os.Environ(), []string{"AGY_CLI_DISABLE_AUTO_UPDATE", "DISABLE_AUTOUPDATER", "PI_OFFLINE", "PI_SKIP_VERSION_CHECK"}, cfg.Env)
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		a.finishInstall(rt, InstallFailed, err.Error(), "", "")

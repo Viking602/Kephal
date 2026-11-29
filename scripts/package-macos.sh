@@ -2,7 +2,24 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_DIR="${1:-$ROOT/bin/Vortex.app}"
+DEV_MODE=0
+if [[ "${1:-}" == "--dev" ]]; then
+  DEV_MODE=1
+  shift
+fi
+if [[ "$DEV_MODE" -eq 1 ]]; then
+  APP_DIR="${1:-$ROOT/bin/Vortex Dev.app}"
+  BIN_NAME="vortex-dev"
+  DISPLAY_NAME="Vortex Dev"
+  BUNDLE_ID="dev.vortex.desktop.dev"
+  BUILD_ARGS=(-tags dev)
+else
+  APP_DIR="${1:-$ROOT/bin/Vortex.app}"
+  BIN_NAME="vortex"
+  DISPLAY_NAME="Vortex"
+  BUNDLE_ID="dev.vortex.desktop"
+  BUILD_ARGS=(-tags mygo_noinspector)
+fi
 [[ "$APP_DIR" == /* ]] || APP_DIR="$PWD/$APP_DIR"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -21,7 +38,7 @@ TARGET_KEY="darwin-${TARGET_ARCH}"
 
 (
   cd "$ROOT"
-  GOTOOLCHAIN=auto go build -o "$MACOS_DIR/vortex" ./cmd/vortex
+  GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -o "$MACOS_DIR/$BIN_NAME" ./cmd/vortex
 )
 
 # Bundle native libraries declared by MyGo plugins (e.g. libghostty-vt.dylib)
@@ -112,7 +129,7 @@ done <<< "$NATIVE_SPECS"
 
 cp "$ICNS_SRC" "$RES_DIR/vortex.icns"
 
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -120,17 +137,17 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Vortex</string>
+	<string>${DISPLAY_NAME}</string>
 	<key>CFBundleExecutable</key>
-	<string>vortex</string>
+	<string>${BIN_NAME}</string>
 	<key>CFBundleIconFile</key>
 	<string>vortex.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.vortex.desktop</string>
+	<string>${BUNDLE_ID}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Vortex</string>
+	<string>${DISPLAY_NAME}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

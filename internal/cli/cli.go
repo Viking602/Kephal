@@ -13,12 +13,16 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
+	cefentry "vortex-browser-engine/entry"
+	"vortex/internal/buildinfo"
 	"vortex/internal/ipc"
 	"vortex/internal/platform"
 	agent "vortex/internal/runtime"
 	"vortex/internal/runtime/agy"
 	"vortex/internal/runtime/claude"
 	"vortex/internal/runtime/codex"
+	"vortex/internal/runtime/dim"
+	"vortex/internal/runtime/pi"
 	"vortex/internal/tools"
 	"vortex/internal/ui"
 )
@@ -37,6 +41,9 @@ func Run(args []string) error {
 	}
 	if mode == "guard-desktop-input" {
 		os.Exit(runGuardDesktopInput(args))
+	}
+	if mode == "browser-engine" {
+		return cefentry.RunCLI(args)
 	}
 	attachConsoleIfNeeded(mode, args)
 	if mode == "relay" {
@@ -73,10 +80,24 @@ func Run(args []string) error {
 
 	switch mode {
 	case "gui":
+		// Enforce strictly one GUI main process per edition (Release ~/.vortex
+		// vs DEV ~/.vortex-dev). A duplicate launch restores & focuses the
+		// running window and exits cleanly.
+		guard, acquired, err := platform.AcquireSingleInstance(dir)
+		if err != nil {
+			return err
+		}
+		if !acquired {
+			_ = platform.ActivateExistingInstance(dir)
+			return nil
+		}
+		defer guard.Close()
+
 		_ = platform.DisableBackgroundThrottling()
-		ds := &daemonSession{client: client}
+		defer platform.EnableHighResTimer()()
+		ds := &daemonSession{client: client, adapters: adapters}
 		defer ds.Stop()
-		return ui.Run(client, ds.Ensure, ds.Stop)
+		return ui.Run(client, ds.Ensure, ds.Stop, guard)
 	case "daemon":
 		_ = platform.DisableBackgroundThrottling()
 		var parentPipe io.Reader
@@ -88,12 +109,14 @@ func Run(args []string) error {
 		return tools.Serve(ctx, client, os.Getenv(agent.ToolTokenEnv))
 	case "computer-mcp":
 		return tools.ServeComputer(ctx, client, os.Getenv(agent.ToolTokenEnv), os.Getenv(agent.ThreadIDEnv))
+	case "browser-mcp":
+		return tools.ServeBrowser(ctx, client, os.Getenv(agent.ToolTokenEnv), os.Getenv(agent.ThreadIDEnv))
 	case "doctor":
 		return runDoctor(ctx, dir, client, adapters)
 	case "ctl":
 		return runCtl(ctx, client, *commandID, flags.Args())
 	default:
-		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, computer-mcp, relay, hook-shim, guard-desktop-input, doctor or ctl", mode)
+		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, computer-mcp, browser-mcp, relay, hook-shim, guard-desktop-input, doctor or ctl", mode)
 	}
 }
 
@@ -111,7 +134,7 @@ func stripLaunchArgs(args []string) []string {
 }
 
 func attachConsoleIfNeeded(mode string, args []string) {
-	if mode != "gui" && mode != "daemon" && mode != "mcp" && mode != "computer-mcp" {
+	if mode != "gui" && mode != "daemon" && mode != "mcp" && mode != "computer-mcp" && mode != "browser-mcp" && mode != "browser-engine" {
 		platform.AttachParentConsole()
 		return
 	}
@@ -125,11 +148,11 @@ func attachConsoleIfNeeded(mode string, args []string) {
 
 func resolveDataDir(dataDir string) (string, error) {
 	if dataDir == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		dataDir, err = buildinfo.DefaultDataDir()
 		if err != nil {
 			return "", err
 		}
-		dataDir = filepath.Join(home, ".vortex")
 	}
 	return filepath.Abs(dataDir)
 }
@@ -139,6 +162,8 @@ func newAdapters() map[string]agent.Adapter {
 		"codex":  codex.NewAdapter(os.Getenv("VORTEX_CODEX")),
 		"claude": claude.Adapter(os.Getenv("VORTEX_CLAUDE")),
 		"agy":    agy.Adapter(os.Getenv("VORTEX_AGY")),
+		"pi":     pi.NewAdapter(os.Getenv("VORTEX_PI")),
+		"dim":    dim.NewAdapter(os.Getenv("VORTEX_DIM")),
 	}
 }
 

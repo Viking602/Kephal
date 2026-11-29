@@ -9,6 +9,54 @@ import (
 	"vortex/internal/domain"
 )
 
+func TestSnapshotIncludesChangedBackgroundTimelinesSinceCutoff(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	must(t, err)
+	defer db.Close()
+
+	project := domain.Project{ID: "proj-refresh", Path: "refresh"}
+	_, err = db.Command(ctx, "project", "project", func(c *Command) (any, error) {
+		return c.Import(project, project.Path)
+	})
+	must(t, err)
+	start := func(id string) domain.Run {
+		_, err := db.Command(ctx, id, id, func(c *Command) (any, error) {
+			if _, err := c.CreateThread(domain.Thread{ID: id, ProjectID: project.ID, Runtime: "codex", Worktree: id}); err != nil {
+				return nil, err
+			}
+			return c.Enqueue(id, "Run concurrently", "agent", true)
+		})
+		must(t, err)
+		run, _, err := db.Claim(ctx)
+		must(t, err)
+		must(t, db.Bind(ctx, run, id, "gpt-6.2-sol"))
+		must(t, db.Started(ctx, run, id, "codex"))
+		must(t, db.Updates(ctx, run, "codex", []Update{{ID: "answer", Kind: "assistant", Text: "Initial"}}))
+		return run
+	}
+	foreground := start("fg")
+	background := start("bg")
+	first, err := db.Snapshot(ctx, foreground.ThreadID)
+	must(t, err)
+	if _, ok := first.ExtraTimelines[background.ThreadID]; !ok {
+		t.Fatal("the first snapshot must warm the other running session")
+	}
+	must(t, db.Updates(ctx, foreground, "codex", []Update{{ID: "answer", Kind: "assistant", Text: " more", Append: true}}))
+	second, err := db.SnapshotWithOptions(ctx, foreground.ThreadID, nil, TimelineOptions{TimelineEventsAfter: first.CutoffSeq})
+	must(t, err)
+	if len(second.ExtraTimelines) != 0 {
+		t.Fatal("foreground updates should not repeat the unchanged background timeline")
+	}
+	must(t, db.Updates(ctx, background, "codex", []Update{{ID: "answer", Kind: "assistant", Text: " updated", Append: true}}))
+	third, err := db.SnapshotWithOptions(ctx, foreground.ThreadID, nil, TimelineOptions{TimelineEventsAfter: second.CutoffSeq})
+	must(t, err)
+	entries := third.ExtraTimelines[background.ThreadID].Entries
+	if len(entries) == 0 || entries[len(entries)-1].Text != "Initial updated" {
+		t.Fatal("an update to an existing entry must be included using the event cutoff")
+	}
+}
+
 func TestTimelineKeepsFullTurnAndNeverHidesSmallThreads(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, t.TempDir())

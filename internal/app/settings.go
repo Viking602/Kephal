@@ -20,15 +20,18 @@ import (
 	"vortex/internal/runtime/agy"
 	"vortex/internal/runtime/claude"
 	"vortex/internal/runtime/codex"
+	"vortex/internal/runtime/dim"
+	"vortex/internal/runtime/pi"
 )
 
 const settingsFileName = "settings.json"
 
 // SettingsState is returned by settings.get and settings.save IPC methods.
 type SettingsState struct {
-	Settings domain.RuntimeSettings         `json:"settings"`
-	Previews map[string]agent.LaunchPreview `json:"previews"`
-	DataDir  string                         `json:"data_dir"`
+	Settings  domain.RuntimeSettings         `json:"settings"`
+	Previews  map[string]agent.LaunchPreview `json:"previews"`
+	DataDir   string                         `json:"data_dir"`
+	CodexAuth *agent.AccountInfo             `json:"codex_auth,omitempty"`
 }
 
 // ThreadModeParams updates an existing session's permission mode.
@@ -145,6 +148,44 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	clean.ComputerUse = domain.NormalizeComputerUseConfig(settings.ComputerUse)
 	clean.Relay = domain.NormalizeRelayConfig(settings.Relay)
 	clean.CLITerminal = domain.NormalizeCLITerminalConfig(settings.CLITerminal)
+
+	bridge := true
+	if settings.BridgeCodexToPi != nil {
+		bridge = *settings.BridgeCodexToPi
+	}
+	clean.BridgeCodexToPi = &bridge
+
+	if len(settings.ModelProviders) > 0 {
+		seenProv := make(map[string]bool, len(settings.ModelProviders))
+		clean.ModelProviders = make([]domain.CustomModelProvider, 0, len(settings.ModelProviders))
+		for _, rawProv := range settings.ModelProviders {
+			if domain.IsUnsupportedProviderAPI(rawProv.API) {
+				return clean, fmt.Errorf("%w: protocol %q is not supported by any registered runtime", domain.ErrInvalid, rawProv.API)
+			}
+			p := rawProv.Clone()
+			if p.ID == "" {
+				return clean, fmt.Errorf("%w: model provider id is required", domain.ErrInvalid)
+			}
+			if len(p.Name) > 80 {
+				return clean, fmt.Errorf("%w: model provider name %q exceeds 80 characters", domain.ErrInvalid, p.Name)
+			}
+			lowID := strings.ToLower(p.ID)
+			if seenProv[lowID] {
+				return clean, fmt.Errorf("%w: duplicate model provider id %q", domain.ErrInvalid, p.ID)
+			}
+			seenProv[lowID] = true
+			if p.BaseURL != "" && !strings.HasPrefix(p.BaseURL, "http://") && !strings.HasPrefix(p.BaseURL, "https://") {
+				return clean, fmt.Errorf("%w: model provider %q base_url must start with http:// or https://", domain.ErrInvalid, p.Name)
+			}
+			if p.Enabled && p.BaseURL == "" {
+				return clean, fmt.Errorf("%w: model provider %q requires a base_url", domain.ErrInvalid, p.Name)
+			}
+			if len(p.Models) > 500 {
+				return clean, fmt.Errorf("%w: model provider %q exceeds 500 models", domain.ErrInvalid, p.Name)
+			}
+			clean.ModelProviders = append(clean.ModelProviders, p)
+		}
+	}
 	return clean, nil
 }
 
@@ -159,6 +200,10 @@ func PreviewRuntime(runtimeID string, thread domain.Thread, cfg domain.RuntimeCo
 		return claude.Adapter(os.Getenv("VORTEX_CLAUDE")).Preview(thread, cfg)
 	case "agy":
 		return agy.Adapter(os.Getenv("VORTEX_AGY")).Preview(thread, cfg)
+	case "pi":
+		return pi.NewAdapter(os.Getenv("VORTEX_PI")).Preview(thread, cfg)
+	case "dim":
+		return dim.NewAdapter(os.Getenv("VORTEX_DIM")).Preview(thread, cfg)
 	default:
 		return agent.LaunchPreview{
 			Executable: runtimeID,
@@ -194,10 +239,13 @@ func (a *App) settingsState(settings domain.RuntimeSettings) SettingsState {
 		}
 		previews[id] = PreviewRuntime(id, t, cfg)
 	}
+	home, _ := os.UserHomeDir()
+	codexAuth := agent.ReadCodexHostAuth(home, envVarsAsStrings(settings.ConfigFor("codex").Env)).ToAccountInfo()
 	return SettingsState{
-		Settings: settings.Clone(),
-		Previews: previews,
-		DataDir:  a.dataDir,
+		Settings:  settings.Clone(),
+		Previews:  previews,
+		DataDir:   a.dataDir,
+		CodexAuth: codexAuth,
 	}
 }
 
@@ -231,6 +279,10 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	}
 	if runtimeConfigsChanged(prev, clean) {
 		a.invalidateProbeCache("")
+	} else if modelProvidersChanged(prev, clean) {
+		for _, rt := range domain.CustomProviderRuntimeIDs() {
+			a.invalidateProbeCache(rt)
+		}
 	}
 	return a.settingsState(clean), nil
 }
@@ -313,6 +365,17 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 	if needQuota {
 		probeCtx = agent.WithQuotaProbe(probeCtx)
 	}
+	if rt == "pi" {
+		st := a.runtimeSettings()
+		proxyBase, proxyToken := a.proxyForRuntime("pi", st)
+		probeCtx = agent.WithPiBridgeConfig(probeCtx, agent.PiBridgeConfig{
+			BridgeCodexToPi: st.IsCodexPiBridgeEnabled(),
+			CodexModels:     a.cachedNativeCodexModels(),
+			ModelProviders:  st.ModelProviders,
+			ProxyBaseURL:    proxyBase,
+			ProxyToken:      proxyToken,
+		})
+	}
 	var info agent.Info
 	if c, ok := ad.(agent.Configurable); ok {
 		info = c.ProbeWith(probeCtx, cfg)
@@ -336,12 +399,12 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 				retainRuntimeQuota(rt, &info, entry.info, updatedAt)
 			}
 			cacheInfo = cachedCodexInfo(info, updatedAt)
-		} else if rt == "agy" {
+		} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
 			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
 				retainManualAGYQuota(&info, entry.info, updatedAt, manualQuota)
 			}
 			cacheInfo = info
-		} else if rt == "claude" {
+		} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && cap.SyncMode == domain.QuotaSyncPassive {
 			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
 				retainPassiveClaudeQuota(&info, entry.info, updatedAt)
 			}
@@ -455,7 +518,7 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 		if !manualQuota && !liveOK && !signedOut && hasQuotaData(prev.Quota) {
 			// Background auto-sync encountered a transient error while valid cached quota exists:
 			// preserve cached account & unexpired quota cleanly without flashing warning notes.
-			if rt == "agy" || rt == "claude" {
+			if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && (cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
 				info.Quota = pruneExpiredQuota(prev.Quota, updatedAt)
 			}
 			if acc != nil && acc.LoggedIn {
@@ -470,10 +533,10 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 			if rt == "codex" {
 				retainRuntimeQuota(rt, &info, prev, updatedAt)
 				cacheInfo = cachedCodexInfo(info, updatedAt)
-			} else if rt == "agy" {
+			} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
 				retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
 				cacheInfo = info
-			} else if rt == "claude" {
+			} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && cap.SyncMode == domain.QuotaSyncPassive {
 				retainPassiveClaudeQuota(&info, prev, updatedAt)
 				cacheInfo = info
 			}
@@ -564,8 +627,11 @@ func (a *App) WarmProbes(ctx context.Context) {
 
 func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[string]agent.Info {
 	a.probeMu.Lock()
-	defer a.probeMu.Unlock()
 	now := time.Now()
+	var codexModels []domain.ModelInfo
+	if cEntry, ok := a.probeCache["codex"]; ok {
+		codexModels = agent.FilterNativeCodexModels(cEntry.info.Models)
+	}
 	out := make(map[string]agent.Info, len(a.probeCache))
 	for k, entry := range a.probeCache {
 		if rt != "" && k != rt {
@@ -573,11 +639,16 @@ func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[str
 		}
 		if entry.configHash == probeConfigHash(k, settings.ConfigFor(k)) && entry.info.Available {
 			info := entry.info
-			if k == "claude" || k == "agy" {
+			if cap, ok := domain.RuntimeSubscriptionQuotaCap(k); ok && (cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
 				info.Quota = pruneExpiredQuota(info.Quota, now)
 			}
 			out[k] = info
 		}
+	}
+	a.probeMu.Unlock()
+	home, _ := os.UserHomeDir()
+	for k, info := range out {
+		out[k] = enrichRuntimeCatalog(k, info, settings, codexModels, home, a.dataDir)
 	}
 	return out
 }
@@ -654,7 +725,10 @@ func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent
 		if !ok {
 			return map[string]agent.Info{}
 		}
-		return map[string]agent.Info{rt: runOne(rt, ad)}
+		info := runOne(rt, ad)
+		home, _ := os.UserHomeDir()
+		info = enrichRuntimeCatalog(rt, info, settings, a.cachedNativeCodexModels(), home, a.dataDir)
+		return map[string]agent.Info{rt: info}
 	}
 	out := make(map[string]agent.Info, len(a.adapters))
 	var workers sync.WaitGroup
@@ -669,7 +743,8 @@ func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent
 		})
 	}
 	workers.Wait()
-	return out
+	home, _ := os.UserHomeDir()
+	return enrichRuntimeMap(out, settings, home, a.dataDir)
 }
 
 // ProbeAllWithConfig probes every registered runtime using persisted launch settings.
@@ -677,15 +752,26 @@ func ProbeAllWithConfig(ctx context.Context, adapters map[string]agent.Adapter, 
 	out := make(map[string]agent.Info, len(adapters))
 	var workers sync.WaitGroup
 	var mu sync.Mutex
+	home, _ := os.UserHomeDir()
+	dataDir := agent.DataDirFromContext(ctx)
+	cachedCodex := agent.ReadCodexCachedModels(home, dataDir)
 	for key, adapter := range adapters {
 		k, ad := key, adapter
 		cfg := settings.ConfigFor(k)
 		workers.Go(func() {
+			pCtx := ctx
+			if k == "pi" {
+				pCtx = agent.WithPiBridgeConfig(pCtx, agent.PiBridgeConfig{
+					BridgeCodexToPi: settings.IsCodexPiBridgeEnabled(),
+					CodexModels:     cachedCodex,
+					ModelProviders:  settings.ModelProviders,
+				})
+			}
 			var info agent.Info
 			if c, ok := ad.(agent.Configurable); ok {
-				info = c.ProbeWith(ctx, cfg)
+				info = c.ProbeWith(pCtx, cfg)
 			} else {
-				info = ad.Probe(ctx)
+				info = ad.Probe(pCtx)
 			}
 			mu.Lock()
 			out[k] = info
@@ -693,5 +779,5 @@ func ProbeAllWithConfig(ctx context.Context, adapters map[string]agent.Adapter, 
 		})
 	}
 	workers.Wait()
-	return out
+	return enrichRuntimeMap(out, settings, home, dataDir)
 }

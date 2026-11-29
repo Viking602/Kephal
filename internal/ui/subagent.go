@@ -47,7 +47,9 @@ type subagentInfo struct {
 	AgentPath     string
 	AgentType     string
 	Model         string
+	ModelName     string
 	Effort        string
+	ReadOnly      bool
 	Workspace     string
 	Background    bool
 	Prompt        string
@@ -65,10 +67,7 @@ type subagentInfo struct {
 }
 
 func subagentPanelAccent(p palette) ui.Color {
-	if p.Dark {
-		return ui.Hex("#A78BFA")
-	}
-	return ui.Hex("#7C3AED")
+	return p.Accent
 }
 
 func subagentDisplayName(info subagentInfo) string {
@@ -120,13 +119,171 @@ func normalizedToolBaseName(title string) string {
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "mcp_") {
 		// Match common MCP delegation suffixes such as mcp_<server>_delegate_task.
-		for _, suffix := range []string{"_delegate_task", "_task_status", "_task_cancel", "_invoke_subagent", "_send_message", "_manage_subagents"} {
+		for _, suffix := range []string{
+			"_delegate_task", "_subagent_followup", "_subagent_wait", "_subagent_status", "_subagent_cancel",
+			"_task_status", "_task_cancel", "_invoke_subagent", "_send_message", "_manage_subagents",
+		} {
 			if strings.HasSuffix(lower, suffix) {
 				return strings.TrimPrefix(suffix, "_")
 			}
 		}
 	}
 	return lower
+}
+
+func vortexMCPToolName(title string) (string, bool) {
+	low := strings.ToLower(strings.TrimSpace(title))
+	switch {
+	case strings.HasPrefix(low, "mcp__vortex__"):
+		tl := strings.TrimSpace(strings.TrimPrefix(low, "mcp__vortex__"))
+		return tl, tl != ""
+	case strings.HasPrefix(low, "vortex / "):
+		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex / "))
+		return tl, tl != ""
+	case strings.HasPrefix(low, "vortex/"):
+		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex/"))
+		return tl, tl != ""
+	case strings.HasPrefix(low, "vortex."):
+		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex."))
+		return tl, tl != ""
+	case strings.HasPrefix(low, "vortex · "):
+		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex · "))
+		return tl, tl != ""
+	}
+	return "", false
+}
+
+func unwrapAGYVortexMCPCall(e domain.Entry) (toolName string, args map[string]any, trailing string, ok bool) {
+	if normalizedToolBaseName(e.Title) != "call_mcp_tool" {
+		return "", nil, "", false
+	}
+	obj, rest := splitLeadingJSONObject(e.Text)
+	if obj == nil {
+		return "", nil, rest, false
+	}
+	server := strings.ToLower(jsonStringField(obj, "ServerName", "serverName", "server_name", "server"))
+	if server != "vortex" {
+		return "", nil, rest, false
+	}
+	toolName = strings.ToLower(jsonStringField(obj, "ToolName", "toolName", "tool_name", "tool"))
+	if toolName == "" {
+		return "", nil, rest, false
+	}
+	for _, k := range []string{"Arguments", "arguments", "Args", "args"} {
+		if m, exists := obj[k].(map[string]any); exists {
+			args = m
+			break
+		}
+	}
+	return toolName, args, rest, true
+}
+
+type hostVortexRunSubagents struct {
+	any bool
+	ids map[string]bool
+}
+
+func hostVortexSubagentsByRun(entries []domain.Entry) map[string]hostVortexRunSubagents {
+	var out map[string]hostVortexRunSubagents
+	for _, e := range entries {
+		if e.Kind == "tool" && strings.EqualFold(strings.TrimSpace(e.Title), "vortex:subagent") {
+			if out == nil {
+				out = make(map[string]hostVortexRunSubagents, 2)
+			}
+			cur := out[e.RunID]
+			cur.any = true
+			if obj, _ := splitLeadingJSONObject(e.Text); obj != nil {
+				if subID := jsonStringField(obj, "subagentId", "subagent_id"); subID != "" {
+					if cur.ids == nil {
+						cur.ids = make(map[string]bool, 4)
+					}
+					cur.ids[subID] = true
+				}
+			}
+			out[e.RunID] = cur
+		}
+	}
+	return out
+}
+
+func extractWrapperSubagentIDs(args map[string]any, trailing string) []string {
+	var ids []string
+	seen := make(map[string]bool, 4)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	collectFromObj := func(obj map[string]any) {
+		if len(obj) == 0 {
+			return
+		}
+		if id := jsonStringField(obj, "subagent_id", "subagentId"); id != "" {
+			add(id)
+		}
+		for _, id := range jsonStringSliceField(obj, "subagent_ids", "subagentIds") {
+			add(id)
+		}
+	}
+	collectFromObj(args)
+	if obj, _ := splitLeadingJSONObject(trailing); obj != nil {
+		collectFromObj(obj)
+	}
+	return ids
+}
+
+func isHiddenVortexSubagentWrapper(e domain.Entry, hostRuns map[string]hostVortexRunSubagents) bool {
+	if len(hostRuns) == 0 || e.Kind != "tool" {
+		return false
+	}
+	info, hasRun := hostRuns[e.RunID]
+	if !hasRun || !info.any {
+		return false
+	}
+	lowStatus := strings.ToLower(strings.TrimSpace(e.Status))
+	if strings.HasPrefix(lowStatus, "failed") || strings.HasPrefix(lowStatus, "declined") || strings.HasPrefix(lowStatus, "error") {
+		return false
+	}
+	tl, args, trailing, ok := unwrapAGYVortexMCPCall(e)
+	if !ok {
+		tl, ok = vortexMCPToolName(e.Title)
+		if ok {
+			args, trailing = splitLeadingJSONObject(e.Text)
+		}
+	}
+	if !ok {
+		return false
+	}
+	ids := extractWrapperSubagentIDs(args, trailing)
+	allInRun := func() bool {
+		if len(ids) == 0 || len(info.ids) == 0 {
+			return false
+		}
+		for _, id := range ids {
+			if !info.ids[id] {
+				return false
+			}
+		}
+		return true
+	}
+	switch tl {
+	case "delegate_task":
+		if len(ids) > 0 && len(info.ids) > 0 {
+			return allInRun()
+		}
+		return true
+	case "subagent_wait", "subagent_followup", "subagent_cancel":
+		if len(ids) > 0 && len(info.ids) > 0 {
+			return allInRun()
+		}
+		return len(ids) == 0
+	case "subagent_status":
+		return allInRun()
+	default:
+		return false
+	}
 }
 
 func isSubagentToolEntry(e domain.Entry) bool {
@@ -138,6 +295,15 @@ func isSubagentToolEntry(e domain.Entry) bool {
 		return false
 	}
 	lower := strings.ToLower(title)
+	if lower == "vortex:subagent" {
+		return true
+	}
+	if tl, _, _, ok := unwrapAGYVortexMCPCall(e); ok {
+		return tl == "delegate_task" || tl == "subagent_followup" || tl == "subagent_wait" || tl == "subagent_cancel"
+	}
+	if tl, ok := vortexMCPToolName(title); ok {
+		return tl == "delegate_task" || tl == "subagent_followup" || tl == "subagent_wait" || tl == "subagent_cancel"
+	}
 	if strings.HasPrefix(lower, "collab:") {
 		return true
 	}
@@ -149,7 +315,7 @@ func isSubagentToolEntry(e domain.Entry) bool {
 		"spawn_agent", "spawnagent", "send_input", "sendinput",
 		"wait_agent", "close_agent", "closeagent", "resume_agent", "resumeagent",
 		"interrupt_agent", "interruptagent", "list_agents", "listagents", "followup_task", "followuptask",
-		"delegate_task", "task_status", "task_cancel":
+		"delegate_task", "subagent_followup", "subagent_wait", "subagent_cancel", "task_status", "task_cancel":
 		return true
 	case "task":
 		// Claude Code's Task tool carries JSON with description/prompt/subagent_type.
@@ -451,6 +617,13 @@ func formatSubagentModelChip(model string) string {
 	}
 }
 
+func formatSubagentModelDisplay(info subagentInfo) string {
+	if s := strings.TrimSpace(info.ModelName); s != "" {
+		return s
+	}
+	return formatSubagentModelChip(info.Model)
+}
+
 func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 	title := strings.TrimSpace(e.Title)
 	lowerTitle := strings.ToLower(title)
@@ -469,6 +642,16 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 	base := normalizedToolBaseName(title)
 	if sub, ok := strings.CutPrefix(lowerTitle, "collab:"); ok {
 		base = "collab:" + strings.TrimSpace(sub)
+	} else if lowerTitle == "vortex:subagent" {
+		base = "vortex:subagent"
+	} else if tl, args, rest, ok := unwrapAGYVortexMCPCall(e); ok {
+		base = tl
+		if args != nil {
+			obj = args
+		}
+		output, outAgentID = cleanTrailingOutput(rest)
+	} else if tl, ok := vortexMCPToolName(title); ok {
+		base = tl
 	}
 
 	info := subagentInfo{
@@ -484,16 +667,18 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 	}
 
 	if obj != nil {
-		info.ProviderHint = jsonStringField(obj, "executorAgent", "executor_agent", "executor", "provider")
+		info.ProviderHint = jsonStringField(obj, "executorAgent", "executor_agent", "executor", "provider", "agent")
 		info.Nickname = jsonStringField(obj, "nickname", "agentNickname", "agent_nickname", "name")
 		info.AgentPath = jsonStringField(obj, "agentPath", "agent_path")
 		if info.AgentID == "" {
-			info.AgentID = jsonStringField(obj, "agentThreadId", "agent_thread_id", "conversationId", "conversation_id", "taskId", "task_id", "recipient", "Recipient", "to", "agentId", "agent_id")
+			info.AgentID = jsonStringField(obj, "subagentId", "subagent_id", "agentThreadId", "agent_thread_id", "conversationId", "conversation_id", "taskId", "task_id", "recipient", "Recipient", "to", "agentId", "agent_id")
 		}
 		if info.Output == "" {
 			info.Output = jsonStringField(obj, "output", "response", "result")
 		}
 		info.Model = jsonStringField(obj, "model", "Model")
+		info.ModelName = jsonStringField(obj, "modelName", "model_name")
+		info.ReadOnly = jsonBoolField(obj, "readOnly", "read_only")
 		if tgt, ok := obj["target"].(map[string]any); ok {
 			if info.ProviderHint == "" {
 				info.ProviderHint = jsonStringField(tgt, "executorAgent", "provider", "driverKind")
@@ -583,6 +768,21 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 
 	// Map action, role, agent type, and prompt cleanly per tool family.
 	switch base {
+	case "vortex:subagent":
+		info.Action = subActionSpawn
+		info.Prompt = jsonStringField(obj, "prompt", "task")
+		info.Role = jsonStringField(obj, "title", "role", "name")
+		if info.Role == "" && info.Prompt != "" {
+			info.Role = cleanSubagentPreview(info.Prompt, 54)
+		}
+		if info.Role == "" {
+			if zh {
+				info.Role = "子智能体任务"
+			} else {
+				info.Role = "Subagent task"
+			}
+		}
+
 	case "collab:subagent":
 		info.Action = subActionSpawn
 		if info.ProviderHint == "" && inferModelProvider(info.Model, "") == "" {
@@ -635,13 +835,13 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 			}
 		}
 
-	case "collab:wait", "wait_agent", "wait", "task_status", "taskoutput":
+	case "collab:wait", "wait_agent", "wait", "subagent_wait", "task_status", "taskoutput":
 		info.Action = subActionWait
 		if strings.HasPrefix(base, "collab:") {
 			info.ProviderHint = "codex"
 		}
 		n := len(info.Targets)
-		if base == "task_status" || base == "taskoutput" {
+		if base == "task_status" || base == "taskoutput" || base == "subagent_wait" {
 			if zh {
 				info.Role = "获取子智能体结果"
 			} else {
@@ -673,7 +873,7 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 			}
 		}
 
-	case "collab:sendinput", "collab:sendmessage", "collab:followuptask", "send_input", "sendinput", "send_message", "sendmessage":
+	case "collab:sendinput", "collab:sendmessage", "collab:followuptask", "send_input", "sendinput", "send_message", "sendmessage", "subagent_followup":
 		info.Action = subActionMessage
 		if strings.HasPrefix(base, "collab:") {
 			info.ProviderHint = "codex"
@@ -725,7 +925,7 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 			info.Role += " #" + shortAgentRef(info.AgentID)
 		}
 
-	case "collab:interruptagent", "interrupt_agent", "interruptagent", "task_cancel", "taskstop":
+	case "collab:interruptagent", "interrupt_agent", "interruptagent", "subagent_cancel", "task_cancel", "taskstop":
 		info.Action = subActionManage
 		info.Prompt = jsonStringField(obj, "reason")
 		if zh {
@@ -1034,13 +1234,10 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 	}
 	reduceMotion := s.reduceMotion(c)
 
-	groupBg := p.Surface.Alpha(0.50)
-	groupBorder := p.BorderSubtle
-	if !p.Dark {
-		groupBg = p.PanelOpaque.Alpha(0.58)
-	}
+	groupBg := settingsGlassTint(p, 0.44, 0.30)
+	groupBorder := liquidGlassBorder(p).Alpha(0.60)
 	if runningCount > 0 {
-		groupBorder = p.RunAccent.Alpha(0.26)
+		groupBorder = p.RunAccent.Alpha(0.32)
 	}
 
 	// Pick default focus target for the group header's "侧栏查看" button:
@@ -1062,7 +1259,7 @@ func (s *desktop) subagentGroup(c *ui.Context, p palette, t domain.Thread, v *se
 	}
 
 	groupEl := ui.Column(c.Key("sub-group-"+items[0].ID)).FillWidth().MaxWidth(760).
-		Padding(5, 6, 5, 6).Gap(2).Radius(10).
+		Padding(5, 6, 5, 6).Gap(2).Radius(11).
 		Background(groupBg).Border(1, groupBorder)
 	overProg := float32(0)
 	if hasOverflow {
@@ -1189,13 +1386,20 @@ func (s *desktop) subagentRowTooltip(t domain.Thread, execAgent string, info sub
 	parts := []string{
 		fmt.Sprintf(s.tr("Delegated by %s → executed by %s"), orbAgentDisplayName(parentAgent), orbAgentDisplayName(execAgent)),
 	}
-	if mp := formatSubagentModelChip(info.Model); mp != "" {
+	if mp := formatSubagentModelDisplay(info); mp != "" {
 		if info.Effort != "" {
 			mp += " · " + info.Effort
 		}
 		parts = append(parts, mp)
 	} else if info.Effort != "" {
 		parts = append(parts, info.Effort)
+	}
+	if info.ReadOnly {
+		if s.isZH() {
+			parts = append(parts, "只读")
+		} else {
+			parts = append(parts, "Read-only")
+		}
 	}
 	if info.Workspace != "" {
 		parts = append(parts, info.Workspace)
@@ -1239,6 +1443,16 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 
 		if shortRole != "" {
 			ui.Text(c, truncateInline(shortRole, 22)).FontSize(11).TextColor(p.TextSubtle).
+				SingleLine().Ellipsis("…").Shrink(0)
+		} else if modelMeta := formatSubagentModelDisplay(info); modelMeta != "" || info.Effort != "" {
+			if info.Effort != "" {
+				if modelMeta != "" {
+					modelMeta += " · " + info.Effort
+				} else {
+					modelMeta = info.Effort
+				}
+			}
+			ui.Text(c, truncateInline(modelMeta, 26)).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).
 				SingleLine().Ellipsis("…").Shrink(0)
 		}
 
@@ -1320,30 +1534,37 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 
 func (s *desktop) subagentTargetsSection(c *ui.Context, p palette, t domain.Thread, entryID string, targets []subagentTargetState) {
 	hdr := s.tr("Subagent states")
-	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		ui.Text(c, fmt.Sprintf("%s · %d", hdr, len(targets))).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
-		ui.Column(c).FillWidth().Gap(5).Padding(2, 0, 2, 10).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+	cardBg := settingsGlassTint(p, 0.36, 0.24)
+	cardBd := p.BorderSubtle.Alpha(0.65)
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		ui.Text(c, fmt.Sprintf("%s · %d", hdr, len(targets))).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).SingleLine()
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
 			for i, tg := range targets {
 				stLbl, stTone := s.subagentTargetStatusLabel(tg.Status)
 				dotCol := p.TextSubtle
 				badgeFg := p.TextMuted
+				badgeBg := p.SurfaceHover
 				switch stTone {
 				case "running":
-					dotCol, badgeFg = p.Accent, p.Accent
+					dotCol, badgeFg, badgeBg = p.RunAccent, p.RunAccent, p.RunAccent.Alpha(0.12)
 				case "completed":
-					dotCol, badgeFg = p.Success, p.Success
+					dotCol, badgeFg, badgeBg = p.OkText, p.OkText, p.OkText.Alpha(0.12)
 				case "failed":
-					dotCol, badgeFg = p.Danger, p.Danger
+					dotCol, badgeFg, badgeBg = p.FailAccent, p.FailAccent, p.FailAccent.Alpha(0.12)
 				case "interrupted":
-					dotCol, badgeFg = p.Warning, p.Warning
+					dotCol, badgeFg, badgeBg = p.Warning, p.Warning, p.Warning.Alpha(0.12)
 				}
-				ui.Column(c.Key(fmt.Sprintf("sub-tg-%s-%d", entryID, i))).FillWidth().Gap(3).Children(func() {
+				ui.Column(c.Key(fmt.Sprintf("sub-tg-%s-%d", entryID, i))).FillWidth().
+					Padding(8, 10).Gap(5).Radius(9).
+					Background(cardBg).Border(1, cardBd).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 						ui.Box(c).Size(6, 6).Radius(999).Background(dotCol).Shrink(0)
-						ui.Text(c, "#"+shortAgentRef(tg.ID)).Font(p.CodeFont).FontSize(11).FontWeight(560).
+						ui.Text(c, "#"+shortAgentRef(tg.ID)).Font(p.CodeFont).FontSize(11).FontWeight(580).
 							TextColor(p.Text).SingleLine().Selectable()
 						ui.Spacer(c)
-						ui.Text(c, stLbl).FontSize(10.5).FontWeight(560).TextColor(badgeFg).SingleLine().Shrink(0)
+						ui.Box(c).Height(18).Padding(0, 6).Radius(999).Center().Background(badgeBg).Shrink(0).Children(func() {
+							ui.Text(c, stLbl).FontSize(10.5).FontWeight(580).TextColor(badgeFg).SingleLine()
+						})
 					})
 					if tg.Message != "" {
 						s.chatMarkdown(c, t, fmt.Sprintf("sub-tg-md-%s-%d", entryID, i), tg.Message, lmarkdown.MarkdownProps{
@@ -1552,11 +1773,12 @@ func (s *desktop) collectSubagentsForRun(history []domain.Entry, runID, parentRu
 	if len(history) == 0 {
 		return nil, nil
 	}
+	hostRuns := hostVortexSubagentsByRun(history)
 	targetRun := runID
 	if targetRun != "" {
 		foundInRun := false
 		for _, e := range history {
-			if e.RunID == targetRun && isSubagentToolEntry(e) {
+			if e.RunID == targetRun && !isHiddenVortexSubagentWrapper(e, hostRuns) && isSubagentToolEntry(e) {
 				foundInRun = true
 				break
 			}
@@ -1567,7 +1789,7 @@ func (s *desktop) collectSubagentsForRun(history []domain.Entry, runID, parentRu
 	} else {
 		// Pick the most recent run that had subagents.
 		for i := len(history) - 1; i >= 0; i-- {
-			if isSubagentToolEntry(history[i]) {
+			if !isHiddenVortexSubagentWrapper(history[i], hostRuns) && isSubagentToolEntry(history[i]) {
 				targetRun = history[i].RunID
 				break
 			}
@@ -1581,7 +1803,7 @@ func (s *desktop) collectSubagentsForRun(history []domain.Entry, runID, parentRu
 		if targetRun != "" && e.RunID != targetRun {
 			continue
 		}
-		if !isSubagentToolEntry(e) {
+		if isHiddenVortexSubagentWrapper(e, hostRuns) || !isSubagentToolEntry(e) {
 			continue
 		}
 		info := s.parseSubagentEntry(e)
@@ -1598,7 +1820,7 @@ func (s *desktop) collectSubagentsForRun(history []domain.Entry, runID, parentRu
 				Phase:    subagentOrbPhase(info),
 				Status:   subagentSatStatus(info),
 				Task:     info.Role,
-				Model:    formatSubagentModelChip(info.Model),
+				Model:    formatSubagentModelDisplay(info),
 			},
 		})
 	}
@@ -1740,17 +1962,19 @@ func (s *desktop) locateSubagentInTimeline(t domain.Thread, v *sessionView, entr
 	}
 }
 
-// subagentPanel renders the dedicated Subagent Side Panel as a floating Nebula glass card
-// (symmetrical with the floating left sidebar on desktop ≥1100px, or a rounded bottom drawer
-// on narrow viewports). Follows the content-first hierarchy:
-//  1. Minimal unified header (title + count + prev/next + locate + close)
-//  2. Single-row horizontally scrollable subagent switcher (never wraps orphan chips)
-//  3. Quiet identity bar (avatar, deduplicated name/role, dot-separated meta, single copy button)
-//  4. Full-height, un-nested reading surface with final output prose FIRST, and execution trace
-//     / delegated prompt collapsed cleanly below on demand.
+// subagentPanel renders the dedicated Subagent Side Panel inside Atelier's floating
+// Liquid Glass island (or docked bottom/side glass drawer on narrow viewports).
+// Follows a 1:1 visual grammar with workspace():
+//  1. Flush transparent root filling the outer glass island (zero nested opaque boxes)
+//  2. Floating 42px frosted glass dock header with Sparkles emblem, status pill, and glass controls
+//  3. Liquid Glass executor filters & tab switcher (no opaque fade smears)
+//  4. Frosted Glass Hero Identity Card with structured spec badges & live shimmer hairline
+//  5. Full-height content-first reading body with final prose first and frosted glass accordions below.
 func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *sessionView, compactDrawer bool) {
 	items, _ := s.threadSubagents(t)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	chrome := resolveAtelierChrome(p)
+	bypassGlass := s.themeWave.active || s.workbench.stageAnim.active
 	zh := s.isZH()
 	now := c.Now()
 
@@ -1793,146 +2017,42 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 		s.selectedSubagentID = filtered[0].Entry.ID
 	}
 
-	panelBg := p.Surface
-	cardBorder := p.Border
-	if p.Nebula {
-		panelBg = p.Sidebar
-		if p.Dark {
-			cardBorder = ui.Hex("#FFFFFF").Alpha(0.11)
-		} else {
-			cardBorder = ui.Hex("#4C3896").Alpha(0.095)
-		}
-	}
-
-	// Outer framing: symmetrical floating glass card on desktop, rounded bottom sheet on narrow screens.
-	// Parent animated reveal slot controls exact width/height so internal layout never reflows mid-animation.
-	var host ui.Element
-	if compactDrawer {
-		host = ui.Box(c.Key("subagent-panel-wrap-"+t.ID)).Fill().Padding(0, 8, 8, 8).Shrink(0)
-	} else {
-		host = ui.Box(c.Key("subagent-panel-wrap-"+t.ID)).Fill().Padding(4, 8, 8, 2).Shrink(0)
-	}
-
-	host.Children(func() {
-		card := ui.Column(c.Key("subagent-panel-"+t.ID)).Fill().MinHeight(0).
-			Radius(14).Clip().Background(panelBg).Border(1, cardBorder)
-		if p.Nebula {
-			if p.Dark {
-				card.Shadow(0, 18, 48, 0, ui.Hex("#000000").Alpha(0.40))
-			} else {
-				card.Shadow(0, 12, 32, 0, ui.Hex("#6D28D9").Alpha(0.085))
-			}
-		}
-
-		card.Children(func() {
-			// ── 1. Minimal Unified Top Bar (no redundant "← 主会话" or orb toggle) ──
-			ui.Row(c).FillWidth().Height(42).Padding(2, 10, 0, 14).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				icCol := p.IconMuted
-				if runningSubs > 0 {
-					icCol = p.RunAccent
-				} else if errSubs > 0 {
-					icCol = p.FailAccent
-				}
-				ui.Icon(c, kubai.Bot()).Size(14, 14).FontSize(14).TextColor(icCol).Shrink(0)
-				ui.Text(c, s.tr("Subagents")).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine()
-
-				if len(items) > 0 {
-					ui.Box(c).Height(18).Padding(0, 6).Radius(999).Center().
-						Background(p.SurfaceHover).Shrink(0).Children(func() {
-						ui.Text(c, fmt.Sprintf("%d", len(items))).FontSize(10.5).FontWeight(600).
-							FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-					})
-				}
-				if runningSubs > 0 {
-					ui.Text(c, fmt.Sprintf("· %d %s", runningSubs, s.tr("running"))).
-						FontSize(11).FontWeight(560).TextColor(p.RunAccent).SingleLine()
-				} else if errSubs > 0 {
-					ui.Text(c, fmt.Sprintf("· %d %s", errSubs, s.tr("failed"))).
-						FontSize(11).FontWeight(560).TextColor(p.FailAccent).SingleLine()
-				}
-
-				ui.Spacer(c)
-
-				iconBtn := func(key, label, tip string, ic *ui.SVG, onClick func()) {
-					b := ui.ButtonBase(c.Key(key)).Label(label).
-						Size(24, 24).Radius(6).Center().Shrink(0).
-						Cursor(ui.CursorPointer).Transition(p.Transition)
-					if b.Hovered() {
-						b.Background(p.SurfaceHover)
-					}
-					b.Children(func() {
-						fg := p.TextMuted
-						if b.Hovered() {
-							fg = p.Text
-						}
-						ui.Icon(c, ic).Size(13, 13).FontSize(13).TextColor(fg)
-					}).OnClick(onClick)
-					if tip != "" {
-						overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
-					}
-				}
-
-				if len(filtered) > 1 {
-					ui.Row(c).AlignItems(ui.Center).Gap(1).Shrink(0).Children(func() {
-						prevTip := "上一个 (⌘[)"
-						nextTip := "下一个 (⌘])"
-						if !zh {
-							prevTip = "Previous (⌘[)"
-							nextTip = "Next (⌘])"
-						}
-						iconBtn("sub-panel-prev", prevTip, prevTip, kubai.ChevronLeft(), func() {
-							s.cycleSubagentPanelTab(t, -1)
-						})
-						ui.Text(c, fmt.Sprintf("%d/%d", activeIdx+1, len(filtered))).
-							Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
-							Padding(0, 2).SingleLine()
-						iconBtn("sub-panel-next", nextTip, nextTip, kubai.ChevronRight(), func() {
-							s.cycleSubagentPanelTab(t, 1)
-						})
-					})
-				}
-
-				if activeIdx >= 0 && v != nil {
-					locLbl := s.tr("Locate in main session")
-					if zh {
-						locLbl = "在主会话中定位"
-					}
-					activeID := filtered[activeIdx].Entry.ID
-					iconBtn("sub-panel-locate", locLbl, locLbl, kubai.LocateFixed(), func() {
-						s.locateSubagentInTimeline(t, v, activeID)
-					})
-				}
-
-				closeTip := s.tr("Close") + " (Esc)"
-				iconBtn("close-subagent-panel", s.tr("Close"), closeTip, kubai.X(), func() {
-					s.subagentPanelOpen = false
-				})
-			})
-
+	// Stack layout matching workspace(): content scrolls cleanly underneath the 42px floating frosted header.
+	ui.Box(c.Key("subagent-panel-"+t.ID)).Fill().Grow(1).MinWidth(0).MinHeight(0).
+		Background(ui.Transparent).Children(func() {
+		bodyCol := ui.Column(c.Key("sub-panel-body-"+t.ID)).Fill().MinWidth(0).MinHeight(0).
+			Padding(42, 0, 0, 0)
+		bodyCol.Children(func() {
 			if len(items) == 0 {
-				ui.Column(c).Grow(1).FillWidth().Center().Padding(24).Gap(8).Children(func() {
-					ui.Icon(c, kubai.Bot()).Size(22, 22).FontSize(22).TextColor(p.TextSubtle)
-					ui.Text(c, s.tr("No active subagents")).FontSize(13).TextColor(p.TextMuted)
-				})
+				emptyDesc := "当主代理启动或委派子智能体后，结果与执行轨迹会在此呈现。"
+				if !zh {
+					emptyDesc = "Delegated subagent results and execution traces will appear here."
+				}
+				s.wsEmptyState(c, p, "sub-panel-empty-"+t.ID, kubai.Sparkles(), s.tr("No active subagents"), emptyDesc, "", nil)
 				return
 			}
 
-			// ── 2. Executor Filter Strip (single-row horizontal, only when ≥6 subagents) ──
+			// ── 2. Executor Filter Strip (single-row Liquid Glass chips, when >=6 subagents) ──
 			if len(items) >= 6 {
 				ui.ScrollHorizontal(c.Key("sub-filter-scroll-" + t.ID)).Scrollbars(false).FillWidth().Shrink(0).Children(func() {
-					ui.Row(c).Padding(2, 12, 6, 12).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Row(c).Padding(8, 14, 2, 14).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 						filterChip := func(id, label string, count int, tint ui.Color, showLogo bool) {
 							active := s.subagentFilterAgent == id
 							btn := ui.ButtonBase(c.Key("sub-filter-"+id)).Label(label).
-								Height(22).Padding(0, 8, 0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-								Cursor(ui.CursorPointer).Transition(p.Transition)
+								Height(24).Padding(0, 8.5, 0, 7.5).Gap(4.5).Radius(999).AlignItems(ui.Center).Shrink(0).
+								Cursor(ui.CursorPointer)
+							applyGlassButtonMotion(btn, p, reduceMotion, false)
 							fg := p.TextMuted
 							if active {
-								btn.Background(tint.Alpha(0.16)).Border(1, tint.Alpha(0.42))
-								fg = tint
-							} else if btn.Hovered() {
-								btn.Background(p.SurfaceHover)
+								btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
+									Border(1, tint.Alpha(0.45)).
+									Shadow(0, 1, 5, 0, floatingDockGlassShadow(p))
 								fg = p.Text
+							} else if btn.Hovered() {
+								btn.Background(p.SurfaceHover.Alpha(0.65)).Border(1, ui.Transparent)
+								fg = p.Text
+							} else {
+								btn.Background(settingsGlassTint(p, 0.36, 0.22)).Border(1, ui.Transparent)
 							}
 							btn.Children(func() {
 								if showLogo {
@@ -1945,8 +2065,8 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 								s.subagentFilterAgent = id
 							})
 						}
-						filterChip("", s.tr("All"), len(items), p.Primary, false)
-						for _, agID := range []string{"codex", "claude", "agy", "opencode"} {
+						filterChip("", s.tr("All"), len(items), p.Accent, false)
+						for _, agID := range []string{"codex", "claude", "agy", "pi", "dim", "opencode"} {
 							if cnt := execCounts[agID]; cnt > 0 {
 								sp := agentColors(agID, p.Dark)
 								filterChip(agID, orbAgentShortName(agID), cnt, sp.Acc, true)
@@ -1956,38 +2076,36 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 				})
 			}
 
-			// ── 3. Single-Row Horizontal Subagent Switcher (no orphan wrap lines + soft right-edge fade) ──
+			// ── 3. Single-Row Liquid Glass Tab Switcher ──
 			if len(filtered) > 1 {
-				panelAcc := subagentPanelAccent(p)
-				tabWrap := ui.Box(c).FillWidth().Shrink(0)
-				if len(filtered) >= 4 {
-					fadeBg := panelBg
-					tabWrap.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-						fw := min(float32(30), r.W*0.12)
-						fadeRect := ui.Rect{X: r.X + r.W - fw, Y: r.Y, W: fw, H: r.H}
-						pt.FillGradient(fadeRect, ui.LinearGradient{
-							From:  fadeBg.Alpha(0),
-							To:    fadeBg,
-							Angle: 90,
-						}, 0)
-					})
+				topPad := float32(8)
+				if len(items) >= 6 {
+					topPad = 4
 				}
-				tabWrap.Children(func() {
+				ui.Box(c).FillWidth().Shrink(0).
+					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
 					ui.ScrollHorizontal(c.Key("sub-tabs-scroll-" + t.ID)).Scrollbars(false).FillWidth().Children(func() {
-						ui.Row(c).Padding(2, 24, 8, 12).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Row(c).Padding(topPad, 14, 8, 14).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 							for _, it := range filtered {
 								tabItem := it
 								isSel := activeIdx >= 0 && filtered[activeIdx].Entry.ID == tabItem.Entry.ID
 								tab := ui.ButtonBase(c.Key("sub-tab-"+tabItem.Entry.ID)).Label(subagentDisplayName(tabItem.Info)).
-									Height(26).Padding(0, 8, 0, 6).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
-									Cursor(ui.CursorPointer).Transition(p.Transition)
+									Height(28).Padding(0, 9, 0, 7).Gap(5.5).Radius(8.5).AlignItems(ui.Center).Shrink(0).
+									Cursor(ui.CursorPointer)
+								applyGlassButtonMotion(tab, p, reduceMotion, false)
 								fg := p.TextMuted
+								fw := 520
 								if isSel {
-									tab.Background(panelAcc.Alpha(0.12)).Border(1, panelAcc.Alpha(0.40))
-									fg = panelAcc
-								} else if tab.Hovered() {
-									tab.Background(p.SurfaceHover)
+									tab.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
+										Border(1, floatingDockGlassBorder(p)).
+										Shadow(0, 1, 6, 0, floatingDockGlassShadow(p))
 									fg = p.Text
+									fw = 600
+								} else if tab.Hovered() {
+									tab.Background(p.SurfaceHover.Alpha(0.55)).Border(1, ui.Transparent)
+									fg = p.Text
+								} else {
+									tab.Border(1, ui.Transparent)
 								}
 								dotCol := p.OkText
 								switch {
@@ -1999,8 +2117,13 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 									dotCol = p.TextSubtle
 								}
 								tab.Children(func() {
-									ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-									ui.Text(c, truncateInline(subagentDisplayName(tabItem.Info), 16)).FontSize(11.5).FontWeight(560).
+									runtimeLogo(c, tabItem.Spec.Executor, 12.5)
+									if tabItem.Info.IsRunning {
+										wsSpinnerRing(c, p, "sub-tab-sp-"+tabItem.Entry.ID, 9, p.RunAccent, reduceMotion)
+									} else {
+										ui.Box(c).Size(5.5, 5.5).Radius(3).Background(dotCol).Shrink(0)
+									}
+									ui.Text(c, truncateInline(subagentDisplayName(tabItem.Info), 18)).FontSize(11.5).FontWeight(fw).
 										TextColor(fg).SingleLine()
 								}).OnClick(func() {
 									s.selectedSubagentID = tabItem.Entry.ID
@@ -2020,105 +2143,157 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 			dur := entryDuration(item.Entry, now, info.IsRunning)
 			stepsCount := max(info.ChildCount, len(info.ChildSteps))
 
-			// ── 4. Quiet Identity Card (deduplicated meta + single copy button) ──
-			idCardBg := p.Surface.Alpha(0.52)
-			if !p.Dark {
-				idCardBg = p.PanelOpaque.Alpha(0.72)
+			// ── 4. Frosted Glass Hero Identity Card ──
+			idCardBorder := settingsGlassCardBorder(p)
+			if info.IsRunning {
+				idCardBorder = p.RunAccent.Alpha(0.32)
+			} else if info.IsError {
+				idCardBorder = p.FailAccent.Alpha(0.30)
 			}
-			ui.Box(c).FillWidth().Padding(0, 12, 2, 12).Shrink(0).Children(func() {
-				ui.Row(c.Key("sub-panel-id-"+item.Entry.ID)).FillWidth().
-					Padding(10, 12).Gap(10).Radius(10).AlignItems(ui.Center).
-					Background(idCardBg).Border(1, p.BorderSubtle).Children(func() {
-					v1SubagentAvatar(c, p, "sub-panel-av-"+item.Entry.ID, item.Spec.Executor, info, 30, reduceMotion)
+			heroTopPad := float32(10)
+			if compactDrawer || len(filtered) > 1 || len(items) >= 6 {
+				heroTopPad = 8
+			}
+			copyPayload := info.Output
+			if copyPayload == "" {
+				copyPayload = info.Prompt
+			}
+			modelTxt := formatSubagentModelDisplay(info)
+			if info.Effort != "" {
+				if modelTxt != "" {
+					modelTxt += " · " + info.Effort
+				} else {
+					modelTxt = info.Effort
+				}
+			}
+			hasSpecBadges := modelTxt != "" || info.ReadOnly || item.IsCross || info.Workspace != ""
 
-					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-						// Line 1: Name + deduplicated role/path
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-							ui.Text(c, subagentDisplayName(info)).FontSize(14).FontWeight(640).TextColor(p.Text).
-								SingleLine().Ellipsis("…").MinWidth(0)
-							if sp := subagentShortPath(info); sp != "" {
-								ui.Text(c, truncateInline(sp, 24)).FontSize(11.5).TextColor(p.TextSubtle).
-									SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-							}
+			ui.Box(c).FillWidth().Padding(heroTopPad, 14, 4, 14).Shrink(0).Children(func() {
+				ui.Column(c.Key("sub-panel-id-"+item.Entry.ID)).FillWidth().
+					Padding(12, 12).Gap(9).Radius(12).Clip().
+					Material(settingsGlassCardMaterial(p)).
+					Border(1, idCardBorder).Children(func() {
+					// Row 1: Avatar + Title/Path + Status & Telemetry + Copy Button
+					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+						v1SubagentAvatar(c, p, "sub-panel-av-"+item.Entry.ID, item.Spec.Executor, info, 34, reduceMotion)
+
+						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, subagentDisplayName(info)).FontSize(14.5).FontWeight(650).
+									LetterSpacing(-0.15).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+								if sp := subagentShortPath(info); sp != "" {
+									ui.Text(c, truncateInline(sp, 24)).FontSize(11.5).TextColor(p.TextSubtle).
+										SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+								}
+							})
+
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+								var stLbl string
+								var stFg, stBg ui.Color
+								switch {
+								case info.IsRunning:
+									stLbl, stFg, stBg = s.tr("Running"), p.RunAccent, p.RunAccent.Alpha(0.14)
+								case info.IsError:
+									stLbl, stFg, stBg = s.tr("Failed"), p.FailAccent, p.FailAccent.Alpha(0.14)
+								case info.IsInterrupted:
+									stLbl, stFg, stBg = s.tr("Stopped"), p.TextSubtle, p.SurfaceHover
+								default:
+									stLbl, stFg, stBg = s.tr("Done"), p.OkText, p.OkText.Alpha(0.13)
+								}
+								ui.Row(c).Height(19).Padding(0, 7).Gap(4.5).Radius(999).AlignItems(ui.Center).
+									Background(stBg).Shrink(0).Children(func() {
+									if info.IsRunning {
+										ui.Box(c).Size(5.5, 5.5).Radius(3).Background(stFg).Shrink(0)
+									}
+									ui.Text(c, stLbl).FontSize(10.5).FontWeight(600).TextColor(stFg).SingleLine()
+								})
+
+								if dur >= time.Second {
+									ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
+										ui.Icon(c, kubai.Clock()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+										ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
+											FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+									})
+								}
+								if stepsCount > 0 {
+									stNumLbl := fmt.Sprintf("%d 步", stepsCount)
+									if !zh {
+										stNumLbl = fmt.Sprintf("%d steps", stepsCount)
+									}
+									ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
+										ui.Icon(c, kubai.Layers()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+										ui.Text(c, stNumLbl).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+									})
+								}
+							})
 						})
 
-						// Line 2: Calm dot-separated metadata (status · duration · steps · model · cross-agent only)
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Wrap().Children(func() {
-							switch {
-							case info.IsRunning:
-								ui.Text(c, s.tr("Running")).FontSize(11).FontWeight(600).TextColor(p.RunAccent).SingleLine()
-							case info.IsError:
-								ui.Text(c, s.tr("Failed")).FontSize(11).FontWeight(600).TextColor(p.FailAccent).SingleLine()
-							case info.IsInterrupted:
-								ui.Text(c, s.tr("Stopped")).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-							default:
-								ui.Text(c, s.tr("Done")).FontSize(11).FontWeight(560).TextColor(p.OkText).SingleLine()
-							}
+						if copyPayload != "" {
+							ui.Box(c).Shrink(0).Children(func() {
+								action.CopyButton(c.Key("sub-panel-copy-"+item.Entry.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
+							})
+						}
+					})
 
-							metaDot := func() {
-								ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.70)).SingleLine()
-							}
-							if dur >= time.Second {
-								metaDot()
-								ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
-									FontSize(11).TextColor(p.TextSubtle).SingleLine()
-							}
-							if stepsCount > 0 {
-								metaDot()
-								stLbl := fmt.Sprintf("%d 步", stepsCount)
-								if !zh {
-									stLbl = fmt.Sprintf("%d steps", stepsCount)
-								}
-								ui.Text(c, stLbl).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-							}
-							modelTxt := formatSubagentModelChip(info.Model)
-							if info.Effort != "" {
-								if modelTxt != "" {
-									modelTxt += " · " + info.Effort
-								} else {
-									modelTxt = info.Effort
-								}
-							}
+					// Row 2: Structured Spec Badges Strip (model/effort, read-only, cross-agent delegation, workspace)
+					if hasSpecBadges {
+						ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
 							if modelTxt != "" {
-								metaDot()
-								ui.Text(c, modelTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+								ui.Row(c).Height(21).Padding(0, 7).Gap(4.5).Radius(6.5).AlignItems(ui.Center).
+									Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.55)).Shrink(0).Children(func() {
+									runtimeLogoTinted(c, item.Spec.Executor, 10.5, execSpec.LogoMono)
+									ui.Text(c, modelTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+								})
+							}
+							if info.ReadOnly {
+								roLbl := "Read-only"
+								if zh {
+									roLbl = "只读"
+								}
+								ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
+									Background(p.InfoSurface).Border(1, p.Info.Alpha(0.24)).Shrink(0).Children(func() {
+									ui.Icon(c, kubai.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.Info).Shrink(0)
+									ui.Text(c, roLbl).FontSize(10.5).FontWeight(560).TextColor(p.Info).SingleLine()
+								})
 							}
 							if item.IsCross {
-								metaDot()
-								ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+								crossLbl := fmt.Sprintf("由 %s 委派", orbAgentShortName(item.ParentID))
+								if !zh {
+									crossLbl = fmt.Sprintf("from %s", orbAgentShortName(item.ParentID))
+								}
+								ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
+									Background(execSpec.Acc.Alpha(0.12)).Border(1, execSpec.Acc.Alpha(0.26)).Shrink(0).Children(func() {
 									runtimeLogoTinted(c, item.Spec.Executor, 10.5, execSpec.LogoMono)
-									crossLbl := fmt.Sprintf("由 %s 委派", orbAgentShortName(item.ParentID))
-									if !zh {
-										crossLbl = fmt.Sprintf("from %s", orbAgentShortName(item.ParentID))
-									}
 									ui.Text(c, crossLbl).FontSize(10.5).FontWeight(560).TextColor(execSpec.Acc).SingleLine()
 								})
 							}
+							if info.Workspace != "" {
+								ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
+									Background(p.Surface.Alpha(0.45)).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
+									ui.Icon(c, kubai.GitBranch()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+									ui.Text(c, info.Workspace).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+								})
+							}
 						})
-					})
-
-					copyPayload := info.Output
-					if copyPayload == "" {
-						copyPayload = info.Prompt
 					}
-					if copyPayload != "" {
-						ui.Box(c).Shrink(0).Children(func() {
-							action.CopyButton(c.Key("sub-panel-copy-"+item.Entry.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
-						})
+
+					// Live shimmer hairline along card bottom while executing (0 FPS when idle).
+					if info.IsRunning {
+						wsShimmerBar(c, p, "sub-panel-shimmer-"+item.Entry.ID, reduceMotion)
 					}
 				})
 			})
 
-			// ── 5. Content-First Full-Height Reading Body (NO nested scrolls, prose FIRST) ──
+			// ── 5. Content-First Full-Height Reading Body ──
 			ui.Scroll(c.Key("sub-panel-scroll-" + t.ID + "-" + item.Entry.ID)).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Padding(12, 16, 20, 16).Gap(14).Children(func() {
+				ui.Column(c).FillWidth().Padding(12, 16, 22, 16).Gap(14).Children(func() {
 					hasProse := strings.TrimSpace(info.Output) != ""
 
 					// Priority 1: Final Output Prose or Error Notice — unobstructed full-height reading
 					if hasProse {
 						if info.IsError {
-							ui.Column(c.Key("sp-err-"+item.Entry.ID)).FillWidth().Padding(10, 12).Radius(10).Gap(6).
-								Background(p.FailAccent.Alpha(0.08)).Border(1, p.FailAccent.Alpha(0.28)).Children(func() {
+							ui.Column(c.Key("sp-err-"+item.Entry.ID)).FillWidth().Padding(12, 14).Radius(11).Gap(6).
+								Background(p.FailAccent.Alpha(0.08)).Border(1, p.FailAccent.Alpha(0.26)).Children(func() {
 								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 									ui.Icon(c, kubai.TriangleAlert()).Size(13, 13).FontSize(13).TextColor(p.FailAccent).Shrink(0)
 									ui.Text(c, s.tr("Error details")).FontSize(11.5).FontWeight(600).TextColor(p.FailAccent).SingleLine()
@@ -2126,14 +2301,14 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 								s.chatMarkdown(c, t, "md-panel-out-"+item.Entry.ID, info.Output, lmarkdown.MarkdownProps{
 									Variant:    lmarkdown.Chat,
 									FontSize:   13,
-									LineHeight: 1.6,
+									LineHeight: 1.62,
 								})
 							})
 						} else {
 							s.chatMarkdown(c, t, "md-panel-out-"+item.Entry.ID, info.Output, lmarkdown.MarkdownProps{
 								Variant:    lmarkdown.Chat,
 								FontSize:   13,
-								LineHeight: 1.62,
+								LineHeight: 1.65,
 							})
 						}
 					} else if info.IsRunning {
@@ -2146,10 +2321,21 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 								liveMsg = lbl
 							}
 						}
-						ui.Row(c).FillWidth().Padding(9, 11).Radius(9).Gap(8).AlignItems(ui.Center).
-							Background(p.RunAccent.Alpha(0.08)).Border(1, p.RunAccent.Alpha(0.22)).Children(func() {
-							v1SpinningLoaderIcon(c, "sp-live-spin-"+item.Entry.ID, 13, p.RunAccent, reduceMotion)
-							ui.Text(c, liveMsg).FontSize(12.5).FontWeight(520).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						ui.Row(c).FillWidth().Padding(12, 14).Radius(11).Gap(9).AlignItems(ui.Center).
+							Background(p.RunAccent.Alpha(0.08)).Border(1, p.RunAccent.Alpha(0.24)).Children(func() {
+							wsSpinnerRing(c, p, "sp-live-ring-"+item.Entry.ID, 14, p.RunAccent, reduceMotion)
+							liveText(c, "sp-live-msg-"+item.Entry.ID, liveMsg, true, reduceMotion).
+								FontSize(12.5).FontWeight(530).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							if stepsCount > 0 {
+								stBadge := fmt.Sprintf("%d 步", stepsCount)
+								if !zh {
+									stBadge = fmt.Sprintf("%d", stepsCount)
+								}
+								ui.Box(c).Height(18).Padding(0, 6).Radius(999).Center().
+									Background(p.RunAccent.Alpha(0.14)).Shrink(0).Children(func() {
+									ui.Text(c, stBadge).FontSize(10.5).FontWeight(580).FontFeatures("tnum").TextColor(p.RunAccent).SingleLine()
+								})
+							}
 						})
 					} else if len(info.Targets) == 0 && len(info.ChildSteps) == 0 && info.Prompt == "" {
 						emptyNote := "暂无文本返回"
@@ -2164,7 +2350,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 						s.subagentTargetsSection(c, p, t, "panel-"+item.Entry.ID, info.Targets)
 					}
 
-					// Priority 3: Execution steps (default collapsed once output prose exists, expanded while running)
+					// Priority 3: Execution steps (frosted glass accordion, default collapsed once output prose exists)
 					if len(info.ChildSteps) > 0 {
 						stepsKey := "sub-panel-steps:" + item.Entry.ID
 						stepsOpen := !hasProse
@@ -2173,23 +2359,35 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 								stepsOpen = toggled
 							}
 						}
-						stepsHdr := fmt.Sprintf("%s · %d", s.tr("Execution trace"), stepsCount)
+						stepsTitle := s.tr("Execution trace")
+						stepsBadge := fmt.Sprintf("%d", stepsCount)
+						stepsHdr := fmt.Sprintf("%s · %d", stepsTitle, stepsCount)
 						if zh {
+							stepsTitle = "执行步骤"
+							stepsBadge = fmt.Sprintf("%d 步", stepsCount)
 							stepsHdr = fmt.Sprintf("执行步骤 · %d 步", stepsCount)
 						}
-						ui.Column(c).FillWidth().Gap(6).Children(func() {
+						ui.Column(c).FillWidth().Radius(11).Clip().
+							Background(settingsGlassTint(p, 0.36, 0.24)).
+							Border(1, liquidGlassBorder(p).Alpha(0.55)).Children(func() {
 							toggleBtn := ui.ButtonBase(c.Key("sp-steps-toggle-"+item.Entry.ID)).Label(stepsHdr).
-								FillWidth().Height(26).Padding(0, 6).Gap(6).Radius(7).
+								FillWidth().Height(32).Padding(0, 10).Gap(6).
 								AlignItems(ui.Center).Justify(ui.Start).
 								Cursor(ui.CursorPointer).Transition(p.Transition)
 							if toggleBtn.Hovered() {
-								toggleBtn.Background(p.SurfaceHover.Alpha(0.75))
+								toggleBtn.Background(p.SurfaceHover.Alpha(0.55))
 							}
 							prog := toggleBtn.Animate("fold", boolToF32(stepsOpen), 150*time.Millisecond)
 							toggleBtn.Children(func() {
 								ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
-								ui.Text(c, stepsHdr).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
-								ui.Box(c).Grow(1).Height(1).Margin(0, 2, 0, 4).Background(p.BorderSubtle.Alpha(0.7))
+								ui.Icon(c, kubai.ListChecks()).Size(12, 12).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+								ui.Text(c, stepsTitle).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
+								ui.Spacer(c)
+								ui.Box(c).Height(18).Padding(0, 6).Radius(999).Center().
+									Background(p.Surface.Alpha(0.55)).Shrink(0).Children(func() {
+									ui.Text(c, stepsBadge).FontSize(10.5).FontWeight(560).FontFeatures("tnum").
+										TextColor(p.TextSubtle).SingleLine()
+								})
 							}).OnClick(func() {
 								if v != nil {
 									v.expanded[stepsKey] = !stepsOpen
@@ -2197,32 +2395,42 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							})
 
 							if stepsOpen {
-								ui.Column(c).FillWidth().Gap(2).Padding(2, 0, 2, 8).Children(func() {
-									for idx, st := range info.ChildSteps {
-										isLastRunning := info.IsRunning && idx == len(info.ChildSteps)-1
-										lbl, ic := s.formatChildStepLabel(st)
-										ui.Row(c.Key(fmt.Sprintf("sp-st-%s-%d", item.Entry.ID, idx))).FillWidth().MinHeight(24).
-											Gap(7).AlignItems(ui.Center).Children(func() {
-											if isLastRunning {
-												v1LiveStepIcon(c, fmt.Sprintf("sp-ic-%s-%d", item.Entry.ID, idx), ic, 12.5, p.RunAccent, reduceMotion)
-											} else {
-												ui.Box(c.Key(fmt.Sprintf("sp-ic-box-%s-%d", item.Entry.ID, idx))).Size(18, 18).Center().Shrink(0).Children(func() {
-													ui.Icon(c, ic).Size(12, 12).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-												})
-											}
-											txtCol := p.TextMuted
-											if isLastRunning {
-												txtCol = p.Text
-											}
-											ui.Text(c, lbl).FontSize(12).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-										})
-									}
+								ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.50))
+								ui.Box(c).FillWidth().Padding(8, 10, 10, 12).Children(func() {
+									ui.Column(c).FillWidth().Gap(3).Padding(1, 0, 1, 9).
+										BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle.Alpha(0.65)).Children(func() {
+										for idx, st := range info.ChildSteps {
+											isLastRunning := info.IsRunning && idx == len(info.ChildSteps)-1
+											lbl, ic := s.formatChildStepLabel(st)
+											stLow := strings.ToLower(strings.TrimSpace(st.Status))
+											ui.Row(c.Key(fmt.Sprintf("sp-st-%s-%d", item.Entry.ID, idx))).FillWidth().MinHeight(24).
+												Gap(7).AlignItems(ui.Center).Children(func() {
+												if isLastRunning {
+													v1LiveStepIcon(c, fmt.Sprintf("sp-ic-%s-%d", item.Entry.ID, idx), ic, 12.5, p.RunAccent, reduceMotion)
+												} else {
+													ui.Box(c.Key(fmt.Sprintf("sp-ic-box-%s-%d", item.Entry.ID, idx))).Size(18, 18).Center().Shrink(0).Children(func() {
+														ui.Icon(c, ic).Size(12, 12).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+													})
+												}
+												txtCol := p.TextMuted
+												if isLastRunning {
+													txtCol = p.Text
+												}
+												ui.Text(c, lbl).FontSize(12).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+												if stLow == "failed" || stLow == "error" {
+													ui.Icon(c, kubai.X()).Size(11, 11).FontSize(11).TextColor(p.FailAccent).Shrink(0)
+												} else if !isLastRunning && (stLow == "completed" || stLow == "done" || stLow == "success" || (!info.IsRunning && !info.IsError)) {
+													ui.Icon(c, kubai.Check()).Size(11, 11).FontSize(11).TextColor(p.OkText.Alpha(0.85)).Shrink(0)
+												}
+											})
+										}
+									})
 								})
 							}
 						})
 					}
 
-					// Priority 4: Delegated task prompt — shown ONLY when non-empty (no empty placeholder!)
+					// Priority 4: Delegated task prompt (frosted glass accordion, shown only when non-empty)
 					if info.Prompt != "" {
 						promptKey := "sub-panel-prompt:" + item.Entry.ID
 						promptOpen := !hasProse
@@ -2235,19 +2443,21 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 						if zh {
 							taskHdr = "委派任务"
 						}
-						ui.Column(c).FillWidth().Gap(6).Children(func() {
+						ui.Column(c).FillWidth().Radius(11).Clip().
+							Background(settingsGlassTint(p, 0.36, 0.24)).
+							Border(1, liquidGlassBorder(p).Alpha(0.55)).Children(func() {
 							pBtn := ui.ButtonBase(c.Key("sp-prompt-toggle-"+item.Entry.ID)).Label(taskHdr).
-								FillWidth().Height(26).Padding(0, 6).Gap(6).Radius(7).
+								FillWidth().Height(32).Padding(0, 10).Gap(6).
 								AlignItems(ui.Center).Justify(ui.Start).
 								Cursor(ui.CursorPointer).Transition(p.Transition)
 							if pBtn.Hovered() {
-								pBtn.Background(p.SurfaceHover.Alpha(0.75))
+								pBtn.Background(p.SurfaceHover.Alpha(0.55))
 							}
 							prog := pBtn.Animate("fold", boolToF32(promptOpen), 150*time.Millisecond)
 							pBtn.Children(func() {
 								ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
-								ui.Text(c, taskHdr).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
-								ui.Box(c).Grow(1).Height(1).Margin(0, 2, 0, 4).Background(p.BorderSubtle.Alpha(0.7))
+								ui.Icon(c, kubai.MessageSquare()).Size(12, 12).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+								ui.Text(c, taskHdr).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
 							}).OnClick(func() {
 								if v != nil {
 									v.expanded[promptKey] = !promptOpen
@@ -2255,14 +2465,129 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							})
 
 							if promptOpen {
-								ui.Box(c).FillWidth().Padding(8, 10).Radius(8).
-									Background(p.SurfaceHover.Alpha(0.45)).Border(1, p.BorderSubtle).Children(func() {
+								ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.50))
+								ui.Box(c).FillWidth().Padding(10, 12).Children(func() {
 									ui.Text(c, info.Prompt).FontSize(12).LineHeight(1.55).TextColor(p.TextMuted).Selectable()
 								})
 							}
 						})
 					}
 				})
+			})
+		})
+
+		// ── 1. Floating 42px Frosted Glass Top Dock Bar (1:1 parity with workspace-dock-bar) ──
+		ui.Row(c.Key("subagent-dock-bar-"+t.ID)).Absolute().Top(0).Left(0).Right(0).Height(42).Padding(0, 10, 0, 12).Gap(6).
+			AlignItems(ui.Center).
+			Material(shellGlassMaterial(p, chrome.TopbarBg, 0.44, 0.44, 18, bypassGlass)).
+			BorderWidth(0, 0, 1, 0).BorderColor(liquidGlassBorder(p).Alpha(0.60)).Children(func() {
+			emblemTint := p.Accent
+			if runningSubs > 0 {
+				emblemTint = p.RunAccent
+			} else if errSubs > 0 {
+				emblemTint = p.FailAccent
+			}
+			ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).
+				Background(emblemTint.Alpha(0.12)).Border(1, emblemTint.Alpha(0.28)).Children(func() {
+				ui.Icon(c, kubai.Sparkles()).Size(12.5, 12.5).FontSize(12.5).TextColor(emblemTint).Shrink(0)
+			})
+			ui.Text(c, s.tr("Subagents")).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
+
+			if len(items) > 0 {
+				ui.Box(c).Height(18).Padding(0, 6).Radius(999).Center().
+					Background(settingsGlassTint(p, 0.55, 0.38)).
+					Border(1, liquidGlassBorder(p).Alpha(0.55)).Shrink(0).Children(func() {
+					ui.Text(c, fmt.Sprintf("%d", len(items))).FontSize(10.5).FontWeight(600).
+						FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+				})
+			}
+			if runningSubs > 0 {
+				ui.Row(c).Height(19).Padding(0, 7, 0, 5).Gap(4).Radius(999).AlignItems(ui.Center).
+					Background(p.RunAccent.Alpha(0.12)).Border(1, p.RunAccent.Alpha(0.26)).Shrink(0).Children(func() {
+					wsSpinnerRing(c, p, "sub-hdr-spin-"+t.ID, 10, p.RunAccent, reduceMotion)
+					ui.Text(c, fmt.Sprintf("%d %s", runningSubs, s.tr("running"))).
+						FontSize(10.5).FontWeight(580).TextColor(p.RunAccent).SingleLine()
+				})
+			} else if errSubs > 0 {
+				ui.Box(c).Height(19).Padding(0, 7).Radius(999).Center().
+					Background(p.FailAccent.Alpha(0.12)).Border(1, p.FailAccent.Alpha(0.26)).Shrink(0).Children(func() {
+					ui.Text(c, fmt.Sprintf("%d %s", errSubs, s.tr("failed"))).
+						FontSize(10.5).FontWeight(580).TextColor(p.FailAccent).SingleLine()
+				})
+			}
+
+			ui.Spacer(c)
+
+			glassIconBtn := func(key, label, tip string, ic *ui.SVG, onClick func()) {
+				b := ui.ButtonBase(c.Key(key)).Label(label).
+					Size(26, 26).Radius(7.5).Center().Shrink(0).Cursor(ui.CursorPointer)
+				applyGlassButtonMotion(b, p, reduceMotion, true)
+				fg := p.IconMuted
+				if b.Hovered() {
+					b.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.SurfaceHover, true, bypassGlass)).
+						Border(1, floatingDockGlassBorder(p).Alpha(0.6))
+					fg = p.Text
+				} else {
+					b.Border(1, ui.Transparent)
+				}
+				b.Children(func() {
+					ui.Icon(c, ic).Size(13, 13).FontSize(13).TextColor(fg)
+				}).OnClick(onClick)
+				if tip != "" {
+					overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
+				}
+			}
+
+			if len(filtered) > 1 {
+				prevTip := "上一个 (⌘[)"
+				nextTip := "下一个 (⌘])"
+				if !zh {
+					prevTip = "Previous (⌘[)"
+					nextTip = "Next (⌘])"
+				}
+				pagerBtn := func(key, tip string, ic *ui.SVG, onClick func()) {
+					b := ui.ButtonBase(c.Key(key)).Label(tip).
+						Size(20, 20).Radius(5.5).Center().Shrink(0).Cursor(ui.CursorPointer)
+					applyGlassButtonMotion(b, p, reduceMotion, true)
+					fg := p.IconMuted
+					if b.Hovered() {
+						b.Background(p.SurfaceHover.Alpha(0.75))
+						fg = p.Text
+					}
+					b.Children(func() {
+						ui.Icon(c, ic).Size(12, 12).FontSize(12).TextColor(fg)
+					}).OnClick(onClick)
+					overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
+				}
+				ui.Row(c).Height(24).Padding(0, 2).Gap(1).Radius(7.5).AlignItems(ui.Center).
+					Background(settingsGlassTint(p, 0.44, 0.30)).
+					Border(1, liquidGlassBorder(p).Alpha(0.55)).Shrink(0).Children(func() {
+					pagerBtn("sub-panel-prev", prevTip, kubai.ChevronLeft(), func() {
+						s.cycleSubagentPanelTab(t, -1)
+					})
+					ui.Text(c, fmt.Sprintf("%d/%d", activeIdx+1, len(filtered))).
+						Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
+						Padding(0, 3).SingleLine()
+					pagerBtn("sub-panel-next", nextTip, kubai.ChevronRight(), func() {
+						s.cycleSubagentPanelTab(t, 1)
+					})
+				})
+			}
+
+			if activeIdx >= 0 && v != nil {
+				locLbl := s.tr("Locate in main session")
+				if zh {
+					locLbl = "在主会话中定位"
+				}
+				activeID := filtered[activeIdx].Entry.ID
+				glassIconBtn("sub-panel-locate", locLbl, locLbl, kubai.LocateFixed(), func() {
+					s.locateSubagentInTimeline(t, v, activeID)
+				})
+			}
+
+			closeTip := s.tr("Close") + " (Esc)"
+			glassIconBtn("close-subagent-panel", s.tr("Close"), closeTip, kubai.X(), func() {
+				s.subagentPanelOpen = false
 			})
 		})
 	})

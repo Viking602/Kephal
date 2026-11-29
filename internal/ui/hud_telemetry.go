@@ -51,7 +51,41 @@ type liveSessionStats struct {
 	HasData          bool
 }
 
+type sessionTelemetryCache struct {
+	valid               bool
+	historyRev, runsRev uint64
+	contextSeq          int64
+	modelWindow         int64
+	activeRunID         string
+	measuredAt          time.Time
+	stats               liveSessionStats
+}
+
 func (s *desktop) computeSessionStats(t domain.Thread, v *sessionView, activeRun domain.Run, running bool, now time.Time) liveSessionStats {
+	var modelWindow int64
+	if model := s.contextWindowModel(t); model.ContextWindow != nil {
+		modelWindow = model.ContextWindow.Usable(t.ContextWindow)
+	} else {
+		modelWindow = domain.InferModelContextWindow(t.Runtime, s.effectiveThreadModel(t))
+	}
+	cache := &v.telemetry
+	historyFresh := cache.historyRev == v.historyRevision || (running && v.onlyStreamTextChangedSince(cache.historyRev))
+	if s.win != nil && cache.valid && historyFresh && cache.runsRev == s.runsRevision &&
+		cache.modelWindow == modelWindow && cache.contextSeq == t.ContextWindowSeq &&
+		cache.activeRunID == activeRun.ID && cache.stats.Running == running &&
+		(!running || (!now.Before(cache.measuredAt) && now.Sub(cache.measuredAt) < 250*time.Millisecond)) {
+		return cache.stats
+	}
+	stats := s.buildSessionStats(t, v, activeRun, running, now, modelWindow)
+	*cache = sessionTelemetryCache{
+		valid: true, historyRev: v.historyRevision, runsRev: s.runsRevision,
+		contextSeq: t.ContextWindowSeq, modelWindow: modelWindow,
+		activeRunID: activeRun.ID, measuredAt: now, stats: stats,
+	}
+	return stats
+}
+
+func (s *desktop) buildSessionStats(t domain.Thread, v *sessionView, activeRun domain.Run, running bool, now time.Time, modelWindow int64) liveSessionStats {
 	var st liveSessionStats
 	st.Running = running
 	st.Records = len(v.history)
@@ -196,11 +230,7 @@ func (s *desktop) computeSessionStats(t domain.Thread, v *sessionView, activeRun
 	}
 
 	if st.ContextWindow <= 0 {
-		if model := s.contextWindowModel(t); model.ContextWindow != nil {
-			st.ContextWindow = model.ContextWindow.Usable(t.ContextWindow)
-		} else {
-			st.ContextWindow = domain.InferModelContextWindow(t.Runtime, s.effectiveThreadModel(t))
-		}
+		st.ContextWindow = modelWindow
 	}
 	// Graceful legacy fallback: for single-step turns recorded before ContextTokens existed,
 	// prompt+output fits within one context window; for multi-step cumulative totals exceeding

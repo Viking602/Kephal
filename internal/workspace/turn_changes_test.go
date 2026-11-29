@@ -376,3 +376,28 @@ func TestTurnChangesDetectsSameSizeRapidEditAndHandlesCancelledContext(t *testin
 		t.Fatal("expected error from DiffTurn with cancelled context")
 	}
 }
+
+func TestFilterTurnChangesRecomputesTotals(t *testing.T) {
+	raw := domain.TurnChanges{
+		Added:   2600,
+		Removed: 15,
+		Files: []domain.ChangedFile{
+			{Path: "internal/ui/settings.go", Status: "M", Added: 20, Removed: 15},
+			{Path: "sidecar/browser-engine/a.ts", Status: "A", Added: 1500, Removed: 0},
+			{Path: "sidecar/browser-engine/b.ts", Status: "A", Added: 1080, Removed: 0},
+		},
+	}
+	filtered := FilterTurnChanges(raw, func(p string) bool {
+		return p == "internal/ui/settings.go"
+	})
+	if len(filtered.Files) != 1 || filtered.Files[0].Path != "internal/ui/settings.go" {
+		t.Fatalf("unexpected filtered files: %+v", filtered.Files)
+	}
+	if filtered.Added != 20 || filtered.Removed != 15 {
+		t.Fatalf("expected recomputed totals +20 -15, got +%d -%d", filtered.Added, filtered.Removed)
+	}
+	empty := FilterTurnChanges(raw, func(string) bool { return false })
+	if len(empty.Files) != 0 || empty.Added != 0 || empty.Removed != 0 {
+		t.Fatalf("expected empty filtered TurnChanges, got %+v", empty)
+	}
+}

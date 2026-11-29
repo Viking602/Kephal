@@ -65,6 +65,19 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 		}
 		switch e.Kind {
 		case "input":
+			if pm, ok := domain.ParsePeerMessage(e.Text); ok {
+				body := normalizeHandoffText(pm.Body)
+				if body == "" {
+					continue
+				}
+				sender := strings.TrimSpace(pm.SenderTitle)
+				if sender == "" {
+					sender = pm.SenderThreadID
+				}
+				items = append(items, handoffItem{role: "Peer session (" + sender + ")", text: body})
+				pendingTools = pendingTools[:0]
+				continue
+			}
 			txt := agent.AppendAttachmentPaths(normalizeHandoffText(e.Text), e.Attachments)
 			if txt == "" {
 				continue
@@ -78,6 +91,18 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 
 		case "steer":
 			if e.Status == "declined" || e.Status == "not_delivered" {
+				continue
+			}
+			if pm, ok := domain.ParsePeerMessage(e.Text); ok {
+				body := normalizeHandoffText(pm.Body)
+				if body == "" {
+					continue
+				}
+				sender := strings.TrimSpace(pm.SenderTitle)
+				if sender == "" {
+					sender = pm.SenderThreadID
+				}
+				items = append(items, handoffItem{role: "Peer session (" + sender + ", steering)", text: body})
 				continue
 			}
 			txt := normalizeHandoffText(e.Text)
@@ -360,7 +385,14 @@ func runtimeDisplayName(rt string) string {
 		return "Claude Code"
 	case "agy":
 		return "AGY"
+	case "pi":
+		return "Pi"
+	case "dim":
+		return "DimAgent"
 	default:
+		if desc, ok := domain.RuntimeByID(rt); ok && desc.Name != "" {
+			return desc.Name
+		}
 		return strings.TrimSpace(rt)
 	}
 }

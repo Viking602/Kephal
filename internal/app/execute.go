@@ -87,7 +87,7 @@ func (a *App) autoRetryBackoffs() []time.Duration {
 
 func isSingletonEntryID(id string) bool {
 	switch id {
-	case "usage", "turn-changes", "plan", "agy-plan", "codex-plan", "claude-plan":
+	case "usage", "turn-changes", "plan", "agy-plan", "codex-plan", "claude-plan", "pi-plan", "dim-plan":
 		return true
 	default:
 		return false
@@ -227,7 +227,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		source = "host"
 	}
 	trackQuotaProgress := (r.Kind == "agent" || r.Kind == "review") &&
-		(source == "claude" || source == "codex" || source == "agy")
+		(source == "claude" || source == "codex" || source == "agy" || source == "dim")
 	var progressTracker *runProgressTracker
 	if trackQuotaProgress {
 		progressTracker = newRunProgressTracker()
@@ -238,11 +238,14 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		r:      r,
 		source: source,
 		onQuota: func(q agent.QuotaInfo) {
-			if source == "claude" || source == "codex" || source == "agy" {
+			if source == "claude" || source == "codex" || source == "agy" || source == "dim" {
 				a.recordLiveQuota(source, q)
 			}
 		},
 		onProgress: func(u agent.Update) {
+			if r.Kind == "agent" && a.collab != nil {
+				a.collab.ObserveTurnUpdate(r.ID, u)
+			}
 			if progressTracker == nil {
 				return
 			}
@@ -286,12 +289,22 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 	} else if adapter := a.adapters[t.Runtime]; adapter != nil {
 		var turnBase workspace.TurnBaseline
 		if r.Kind == "agent" && t.Worktree != "" {
+			if a.collab != nil {
+				a.collab.BeginTurnRun(t.Worktree, t.ID, r.ID)
+				defer a.collab.AbortTurnRun(r.ID)
+			}
 			baseCtx, cancelBase := context.WithTimeout(ctx, 5*time.Second)
 			turnBase = workspace.CaptureTurnBaseline(baseCtx, t.Worktree)
 			cancelBase()
 		}
-		rtCfg := a.runtimeConfig(t.Runtime)
-		spec := agent.Spec{Thread: t, Run: r, Config: rtCfg}
+		rtSettings := a.runtimeSettings()
+		rtCfg := rtSettings.ConfigFor(t.Runtime)
+		spec := agent.Spec{
+			Thread:         t,
+			Run:            r,
+			Config:         rtCfg,
+			ModelProviders: rtSettings.ModelProviders,
+		}
 		hasWorkspaceMCP := false
 		if r.Kind == "agent" || r.Kind == "review" {
 			spec.Profile = a.materializeProfile(t, rtCfg)
@@ -307,9 +320,14 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			spec.Tools, revoke = a.issueTools(r)
 			defer revoke()
 			defer a.cancelHostAsksForRun(r.ID)
+			if a.subagents != nil {
+				a.subagents.registerRun(r.ID, ctx, sink)
+				defer a.subagents.cleanupRun(r.ID)
+			}
 			hasWorkspaceMCP = spec.Tools != nil && !(strings.EqualFold(t.Runtime, "claude") &&
 				domain.EffectiveMode(t.PermissionMode, rtCfg.Mode) == domain.ModeApprovalRequired)
 			spec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, spec.Run.Input)
+			spec.Run.Input = a.appendSubagentDelegationContext(t, hasWorkspaceMCP, r.Delegations, r.Input, spec.Run.Input)
 			if a.collab != nil {
 				defer func() {
 					a.collab.ReleaseAllForThread(t.ID)
@@ -348,6 +366,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					}
 					recSpec.Run.Input = a.appendSharedWorkspaceContext(ctx, recovered, recSpec.Run.Input)
 					recSpec.Run.Input = a.appendInteractiveAskContext(recovered, hasWorkspaceMCP, recSpec.Run.Input)
+					recSpec.Run.Input = a.appendSubagentRecoveryOrDelegationContext(recovered, hasWorkspaceMCP, r, recSpec.Run.Input)
 					out = adapter.Execute(ctx, recSpec, sink, controls)
 				}
 			}
@@ -422,6 +441,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					retrySpec.Run.Input = autoRetryContinuePrompt
 					retrySpec.Run.Attachments = nil
 					retrySpec.Run.Skills = nil
+					retrySpec.Run.Delegations = nil
 				} else if hadActionOrReply {
 					// Tools/output already ran during the failed attempt without a bound
 					// provider session; NEVER resend the raw original prompt (which would
@@ -438,8 +458,10 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					retrySpec.Run.Input = recoveryPrompt
 					retrySpec.Run.Attachments = nil
 					retrySpec.Run.Skills = nil
+					retrySpec.Run.Delegations = nil
 					retrySpec.Run.Input = a.appendSharedWorkspaceContext(ctx, t, retrySpec.Run.Input)
 					retrySpec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, retrySpec.Run.Input)
+					retrySpec.Run.Input = a.appendSubagentRecoveryOrDelegationContext(t, hasWorkspaceMCP, r, retrySpec.Run.Input)
 				}
 
 				sink.setAttemptPrefix(fmt.Sprintf("r%d/", retryAttempt))
@@ -464,9 +486,22 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			sink.setAttemptPrefix("")
 		}
 
+		if r.Kind == "agent" && a.subagents != nil {
+			// Stop new subagent admissions and wait briefly for in-flight children to finish
+			// emitting terminal updates before computing DiffTurn and Snapshot.
+			a.subagents.closeRun(r.ID)
+			a.subagents.cancelRun(r.ID, 3*time.Second)
+		}
+
 		if r.Kind == "agent" && turnBase.HasGit {
 			diffCtx, cancelDiff := context.WithTimeout(journal, 5*time.Second)
-			if tc, err := workspace.DiffTurn(diffCtx, turnBase); err == nil && len(tc.Files) > 0 {
+			tc, diffErr := workspace.DiffTurn(diffCtx, turnBase)
+			cancelDiff()
+			hadDirectEdit := false
+			if diffErr == nil && a.collab != nil {
+				tc, hadDirectEdit = a.collab.FinalizeTurnChanges(r.ID, tc)
+			}
+			if diffErr == nil && len(tc.Files) > 0 {
 				if payload := domain.FormatTurnChanges(tc); payload != "" {
 					_ = sink.UpdateRaw(agent.Update{
 						ID:     "turn-changes",
@@ -476,8 +511,17 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 						Status: string(outcome.State),
 					})
 				}
+			} else if diffErr == nil && hadDirectEdit {
+				_ = sink.UpdateRaw(agent.Update{
+					ID:     "turn-changes",
+					Kind:   "changes",
+					Title:  "Changed files",
+					Text:   `{"files":[]}`,
+					Status: string(outcome.State),
+				})
 			}
-			cancelDiff()
+		} else if r.Kind == "agent" && a.collab != nil {
+			a.collab.AbortTurnRun(r.ID)
 		}
 		if outcome.State == domain.Completed && r.Kind == "review" {
 			review, err := a.finalizeReview(ctx, r, outcome.Structured)
@@ -503,6 +547,11 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		}
 	} else {
 		outcome = agent.Result(domain.Failed, "Runtime adapter is unavailable.")
+	}
+	if r.Kind == "agent" && a.subagents != nil {
+		a.subagents.closeRun(r.ID)
+		a.subagents.cancelRun(r.ID, 2*time.Second)
+		a.subagents.unregisterRun(r.ID)
 	}
 	close(stop)
 	<-drained

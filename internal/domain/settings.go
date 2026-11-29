@@ -486,19 +486,31 @@ func NormalizeTitleGeneratorConfig(c TitleGeneratorConfig) TitleGeneratorConfig 
 
 // RuntimeSettings persists user-configured launch settings across runtimes.
 type RuntimeSettings struct {
-	Runtimes       map[string]RuntimeConfig `json:"runtimes"`
-	TitleGenerator TitleGeneratorConfig     `json:"title_generator,omitempty"`
-	ComputerUse    ComputerUseConfig        `json:"computer_use,omitempty"`
-	Relay          RelayConfig              `json:"relay,omitempty"`
-	CLITerminal    CLITerminalConfig        `json:"cli_terminal,omitempty"`
+	Runtimes        map[string]RuntimeConfig `json:"runtimes"`
+	ModelProviders  []CustomModelProvider    `json:"model_providers,omitempty"`
+	BridgeCodexToPi *bool                    `json:"bridge_codex_to_pi,omitempty"` // Defaults to true: sync Codex auth + models to Pi
+	TitleGenerator  TitleGeneratorConfig     `json:"title_generator,omitempty"`
+	ComputerUse     ComputerUseConfig        `json:"computer_use,omitempty"`
+	Relay           RelayConfig              `json:"relay,omitempty"`
+	CLITerminal     CLITerminalConfig        `json:"cli_terminal,omitempty"`
+}
+
+// IsCodexPiBridgeEnabled reports whether Codex credentials and models should be bridged into Pi.
+func (s RuntimeSettings) IsCodexPiBridgeEnabled() bool {
+	if s.BridgeCodexToPi == nil {
+		return true
+	}
+	return *s.BridgeCodexToPi
 }
 
 // DefaultRuntimeSettings returns a clean default configuration map for all registered runtimes.
 func DefaultRuntimeSettings() RuntimeSettings {
 	rts := RegisteredRuntimes()
+	bridgeOn := true
 	out := RuntimeSettings{
-		Runtimes:    make(map[string]RuntimeConfig, len(rts)),
-		CLITerminal: DefaultCLITerminalConfig(),
+		Runtimes:        make(map[string]RuntimeConfig, len(rts)),
+		BridgeCodexToPi: &bridgeOn,
+		CLITerminal:     DefaultCLITerminalConfig(),
 	}
 	for _, rt := range rts {
 		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}
@@ -509,12 +521,30 @@ func DefaultRuntimeSettings() RuntimeSettings {
 // Clone returns a deep copy of RuntimeSettings.
 func (s RuntimeSettings) Clone() RuntimeSettings {
 	rts := RegisteredRuntimes()
+	bridgeOn := s.IsCodexPiBridgeEnabled()
 	out := RuntimeSettings{
-		Runtimes:       make(map[string]RuntimeConfig, max(len(s.Runtimes), len(rts))),
-		TitleGenerator: NormalizeTitleGeneratorConfig(s.TitleGenerator),
-		ComputerUse:    NormalizeComputerUseConfig(s.ComputerUse),
-		Relay:          NormalizeRelayConfig(s.Relay),
-		CLITerminal:    NormalizeCLITerminalConfig(s.CLITerminal),
+		Runtimes:        make(map[string]RuntimeConfig, max(len(s.Runtimes), len(rts))),
+		BridgeCodexToPi: &bridgeOn,
+		TitleGenerator:  NormalizeTitleGeneratorConfig(s.TitleGenerator),
+		ComputerUse:     NormalizeComputerUseConfig(s.ComputerUse),
+		Relay:           NormalizeRelayConfig(s.Relay),
+		CLITerminal:     NormalizeCLITerminalConfig(s.CLITerminal),
+	}
+	if len(s.ModelProviders) > 0 {
+		out.ModelProviders = make([]CustomModelProvider, 0, len(s.ModelProviders))
+		seenProv := make(map[string]bool, len(s.ModelProviders))
+		for _, prov := range s.ModelProviders {
+			cp := prov.Clone()
+			if cp.ID == "" {
+				continue
+			}
+			key := strings.ToLower(cp.ID)
+			if seenProv[key] {
+				continue
+			}
+			seenProv[key] = true
+			out.ModelProviders = append(out.ModelProviders, cp)
+		}
 	}
 	for _, rt := range rts {
 		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}

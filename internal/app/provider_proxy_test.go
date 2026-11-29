@@ -1,0 +1,375 @@
+package app
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+)
+
+func TestProviderProxyDynamicCodexBridgeForPi(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authPath := filepath.Join(codexDir, "auth.json")
+	writeAuth := func(token, accountID string) {
+		t.Helper()
+		raw := fmt.Sprintf(`{"auth_mode":"chatgpt","tokens":{"access_token":%q,"refresh_token":"rt_host","account_id":%q}}`, token, accountID)
+		if err := os.WriteFile(authPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAuth("real_tok_v1", "acct_v1")
+
+	var mu sync.Mutex
+	var gotAuths, gotAccounts, gotPaths []string
+	var leakedProxyHdr bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuths = append(gotAuths, r.Header.Get("Authorization"))
+		gotAccounts = append(gotAccounts, r.Header.Get("chatgpt-account-id"))
+		gotPaths = append(gotPaths, r.URL.Path)
+		if r.Header.Get(proxyTokenHeader) != "" {
+			leakedProxyHdr = true
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"ok\":true}\n\n")
+	}))
+	defer upstream.Close()
+
+	settings := domain.DefaultRuntimeSettings()
+	var setMu sync.Mutex
+	px, err := newProviderProxy(func() domain.RuntimeSettings {
+		setMu.Lock()
+		defer setMu.Unlock()
+		return settings.Clone()
+	}, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+	px.codexOAuthUpstream = upstream.URL
+
+	// 1. Unauthorized request must be rejected with 401.
+	resp, err := http.Post(px.BaseURL()+"/_vortex/pi-codex/codex/responses", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request, got %d", resp.StatusCode)
+	}
+
+	// 2. Request authenticated via unsigned placeholder JWT uses freshest ~/.codex/auth.json v1.
+	placeholderJWT := agent.PiCodexPlaceholderJWT(px.Token(), "acct_v1")
+	doReq := func() *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/pi-codex/codex/responses", strings.NewReader(`{"model":"gpt-5.4"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+placeholderJWT)
+		req.Header.Set(proxyTokenHeader, px.Token())
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	r1 := doReq()
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || !strings.Contains(string(b1), `"ok":true`) {
+		t.Fatalf("unexpected v1 response: status=%d body=%s", r1.StatusCode, b1)
+	}
+
+	// 3. Simulate `codex login` rotating ~/.codex/auth.json on disk without restarting Pi.
+	writeAuth("real_tok_v2", "acct_v2")
+	r2 := doReq()
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected v2 response status=%d", r2.StatusCode)
+	}
+
+	mu.Lock()
+	if leakedProxyHdr {
+		t.Fatalf("internal proxy token header leaked upstream")
+	}
+	if len(gotAuths) != 2 || gotAuths[0] != "Bearer real_tok_v1" || gotAuths[1] != "Bearer real_tok_v2" {
+		t.Fatalf("expected dynamic token refresh v1->v2, got %v", gotAuths)
+	}
+	if len(gotAccounts) != 2 || gotAccounts[0] != "acct_v1" || gotAccounts[1] != "acct_v2" {
+		t.Fatalf("expected dynamic account refresh acct_v1->acct_v2, got %v", gotAccounts)
+	}
+	if gotPaths[0] != "/codex/responses" {
+		t.Fatalf("unexpected forwarded path: %v", gotPaths)
+	}
+	mu.Unlock()
+
+	// 4. Disabling Codex->Pi bridge immediately blocks proxy traffic with 403.
+	setMu.Lock()
+	off := false
+	settings.BridgeCodexToPi = &off
+	setMu.Unlock()
+	r3 := doReq()
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when BridgeCodexToPi=false, got %d", r3.StatusCode)
+	}
+}
+
+func TestProviderProxyCodexResponsesOverChatCompletionsSSE(t *testing.T) {
+	var capturedAuth, capturedCustomHdr, capturedPath string
+	var capturedReq map[string]any
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAuth = r.Header.Get("Authorization")
+		capturedCustomHdr = r.Header.Get("X-Custom-Hdr")
+		capturedPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &capturedReq)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		chunks := []string{
+			`{"id":"chatcmpl_1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"Let me check "}}]}`,
+			`{"id":"chatcmpl_1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"the file."}}]}`,
+			`{"id":"chatcmpl_1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Here is "}}]}`,
+			`{"id":"chatcmpl_1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"the result."}}]}`,
+			`{"id":"chatcmpl_1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_read_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}`,
+			`{"id":"chatcmpl_1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"main.go\"}"}}]}}]}`,
+			`{"id":"chatcmpl_1","model":"deepseek-reasoner","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165}}`,
+		}
+		for _, c := range chunks {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", c)
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	settings := domain.DefaultRuntimeSettings()
+	settings.ModelProviders = []domain.CustomModelProvider{
+		{
+			ID:      "deepseek",
+			Name:    "DeepSeek",
+			API:     domain.ProviderAPIOpenAICompletions,
+			BaseURL: upstream.URL + "/v1",
+			APIKey:  "sk-ds-secret",
+			Headers: map[string]string{"X-Custom-Hdr": "ok"},
+			Enabled: true,
+			Agents:  []string{"pi", "codex"},
+			Models: []domain.CustomModelEntry{
+				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true},
+			},
+		},
+	}
+
+	px, err := newProviderProxy(func() domain.RuntimeSettings { return settings.Clone() }, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+
+	responsesPayload := map[string]any{
+		"model":             "deepseek-reasoner",
+		"stream":            true,
+		"instructions":      "You are a concise coding assistant.",
+		"max_output_tokens": 2048,
+		"input": []any{
+			map[string]any{
+				"type": "message",
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "input_text", "text": "Inspect main.go"},
+				},
+			},
+			map[string]any{
+				"type":      "function_call",
+				"call_id":   "call_prev_1",
+				"name":      "list_files",
+				"arguments": `{"dir":"."}`,
+			},
+			map[string]any{
+				"type":    "function_call_output",
+				"call_id": "call_prev_1",
+				"output":  "main.go\ngo.mod",
+			},
+		},
+		"tools": []any{
+			map[string]any{
+				"type":        "function",
+				"name":        "read_file",
+				"description": "Reads a file",
+				"parameters":  map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}},
+			},
+		},
+	}
+	reqBytes, _ := json.Marshal(responsesPayload)
+	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-chat/deepseek/responses", bytes.NewReader(reqBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+px.Token())
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, raw)
+	}
+
+	// Verify outbound translation to Chat Completions.
+	if capturedPath != "/v1/chat/completions" || capturedAuth != "Bearer sk-ds-secret" || capturedCustomHdr != "ok" {
+		t.Fatalf("unexpected upstream request headers/path: path=%q auth=%q custom=%q", capturedPath, capturedAuth, capturedCustomHdr)
+	}
+	msgs, _ := capturedReq["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 translated messages (system, user, assistant tool_calls, tool), got %d: %#v", len(msgs), msgs)
+	}
+	if msgs[0].(map[string]any)["role"] != "system" || msgs[1].(map[string]any)["role"] != "user" ||
+		msgs[2].(map[string]any)["role"] != "assistant" || msgs[3].(map[string]any)["role"] != "tool" {
+		t.Fatalf("unexpected translated message roles: %#v", msgs)
+	}
+	if tools, ok := capturedReq["tools"].([]any); !ok || len(tools) != 1 {
+		t.Fatalf("expected 1 translated function tool, got %#v", capturedReq["tools"])
+	}
+
+	// Parse translated OpenAI Responses SSE events.
+	var (
+		eventTypes     []string
+		reasonBuf      strings.Builder
+		textBuf        strings.Builder
+		toolArgsBuf    strings.Builder
+		completedEvent map[string]any
+	)
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &ev); err != nil {
+			t.Fatalf("invalid SSE JSON %q: %v", line, err)
+		}
+		typ, _ := ev["type"].(string)
+		eventTypes = append(eventTypes, typ)
+		switch typ {
+		case "response.reasoning_summary_text.delta":
+			reasonBuf.WriteString(ev["delta"].(string))
+		case "response.output_text.delta":
+			textBuf.WriteString(ev["delta"].(string))
+		case "response.function_call_arguments.delta":
+			toolArgsBuf.WriteString(ev["delta"].(string))
+		case "response.completed":
+			completedEvent = ev
+		}
+	}
+
+	if reasonBuf.String() != "Let me check the file." {
+		t.Fatalf("unexpected reassembled reasoning: %q", reasonBuf.String())
+	}
+	if textBuf.String() != "Here is the result." {
+		t.Fatalf("unexpected reassembled text: %q", textBuf.String())
+	}
+	if toolArgsBuf.String() != `{"path":"main.go"}` {
+		t.Fatalf("unexpected reassembled function_call args: %q", toolArgsBuf.String())
+	}
+	if completedEvent == nil {
+		t.Fatalf("missing response.completed event; got events=%v", eventTypes)
+	}
+	respDoc := completedEvent["response"].(map[string]any)
+	outItems := respDoc["output"].([]any)
+	if len(outItems) != 3 {
+		t.Fatalf("expected 3 completed output items (reasoning, message, function_call), got %d: %#v", len(outItems), outItems)
+	}
+	fcItem := outItems[2].(map[string]any)
+	if fcItem["type"] != "function_call" || fcItem["call_id"] != "call_read_1" || fcItem["name"] != "read_file" || fcItem["arguments"] != `{"path":"main.go"}` {
+		t.Fatalf("unexpected completed function_call item: %#v", fcItem)
+	}
+	usage := respDoc["usage"].(map[string]any)
+	if int(usage["input_tokens"].(float64)) != 120 || int(usage["output_tokens"].(float64)) != 45 || int(usage["total_tokens"].(float64)) != 165 {
+		t.Fatalf("unexpected bridged usage: %#v", usage)
+	}
+}
+
+func TestProviderProxyCodexResponsesOverChatCompletionsNonStreaming(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"id":"chatcmpl_2",
+			"model":"deepseek-chat",
+			"choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"Quick plan","content":"All done.","tool_calls":[{"id":"call_9","type":"function","function":{"name":"run_cmd","arguments":"{\"cmd\":\"ls\"}"}}]}}],
+			"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}
+		}`)
+	}))
+	defer upstream.Close()
+
+	settings := domain.DefaultRuntimeSettings()
+	settings.ModelProviders = []domain.CustomModelProvider{
+		{
+			ID:      "deepseek",
+			Name:    "DeepSeek",
+			API:     domain.ProviderAPIOpenAICompletions,
+			BaseURL: upstream.URL + "/v1",
+			APIKey:  "sk-ds",
+			Enabled: true,
+			Agents:  []string{"codex"},
+			Models:  []domain.CustomModelEntry{{ID: "deepseek-chat", Enabled: true}},
+		},
+	}
+
+	px, err := newProviderProxy(func() domain.RuntimeSettings { return settings.Clone() }, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+
+	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-chat/deepseek/responses",
+		strings.NewReader(`{"model":"deepseek-chat","stream":false,"input":"hello"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+px.Token())
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var doc map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["object"] != "response" || doc["status"] != "completed" || doc["model"] != "deepseek-chat" {
+		t.Fatalf("unexpected non-streaming response envelope: %#v", doc)
+	}
+	out := doc["output"].([]any)
+	if len(out) != 3 {
+		t.Fatalf("expected 3 output items, got %#v", out)
+	}
+}

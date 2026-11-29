@@ -2,14 +2,289 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	"vortex/internal/domain"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"vortex/internal/domain"
 )
+
+func TestStreamingTimelineReusesRowsUntilStructureChanges(t *testing.T) {
+	s := demoDesktop()
+	s.win = new(mygo.Window) // Exercise the native view's revision-based caching.
+	threadID := s.selected
+	view := s.session(threadID)
+	view.history = nil
+	now := time.Now()
+	run := domain.Run{ID: "stream-cache", ThreadID: threadID, Kind: "agent", State: domain.Running, StartedAt: now}
+	snap := s.snapshot
+	snap.Runs = append([]domain.Run{run}, snap.Runs...)
+	for i := range 8 {
+		snap.Runs = append(snap.Runs, domain.Run{ID: fmt.Sprintf("cache-history-%d", i), ThreadID: threadID, State: domain.Completed})
+	}
+	entry := domain.Entry{Seq: 2, ID: "stream-cache/asst", RunID: run.ID, Kind: "assistant", Status: "running", Text: "Initial text."}
+	snap.Timeline = []domain.Entry{{Seq: 1, ID: "stream-cache/input", RunID: run.ID, Kind: "input", Text: "Prompt"}, entry}
+	s.useSnapshot(threadID, snap)
+	first := s.cachedTimelineRows(threadID, view)
+	rows := s.buildTimelineListRows(view, first)
+	i := slices.IndexFunc(rows, func(row timelineListRow) bool {
+		return row.model != nil && row.model.entry.ID == entry.ID
+	})
+	if i < 0 || !rows[i].model.isStreaming {
+		t.Fatal("expected a streaming assistant row")
+	}
+	if active, ok := s.active(threadID); !ok || active.ID != run.ID || s.threadState(threadID) != domain.Running {
+		t.Fatal("missing active run in the index")
+	}
+
+	entry.Text += " More text."
+	snap.Timeline = slices.Clone(snap.Timeline)
+	snap.Timeline[1] = entry
+	s.useSnapshot(threadID, snap)
+	second := s.cachedTimelineRows(threadID, view)
+	list := s.buildTimelineListRows(view, second)
+	if &first[0] != &second[0] || &rows[0] != &list[0] || list[i].model.entry.Text != entry.Text {
+		t.Fatal("appending an assistant delta must reuse the cached rows and display the new text")
+	}
+
+	snap.Runs = slices.Clone(snap.Runs)
+	snap.Runs[0].State = domain.Completed
+	snap.Runs[0].FinishedAt = now.Add(time.Second)
+	snap.Timeline = slices.Clone(snap.Timeline)
+	snap.Timeline[1].Status = "completed"
+	s.useSnapshot(threadID, snap)
+	final := s.cachedTimelineRows(threadID, view)
+	if &second[0] == &final[0] || s.threadState(threadID) != domain.Completed {
+		t.Fatal("finishing the run must rebuild the timeline and invalidate the active-run index")
+	}
+	for _, row := range final {
+		if row.isStreaming {
+			t.Fatal("a completed run should have no streaming rows")
+		}
+	}
+}
+
+func TestStreamingTimelineCacheSurvivesSwitchBetweenRunningSessions(t *testing.T) {
+	s := demoDesktop()
+	s.win = new(mygo.Window)
+	a, b := domain.Thread{ID: "active-a"}, domain.Thread{ID: "active-b"}
+	runA := domain.Run{ID: "run-a", ThreadID: a.ID, State: domain.Running}
+	runB := domain.Run{ID: "run-b", ThreadID: b.ID, State: domain.Running}
+	olderA := domain.Run{ID: "older-a", ThreadID: a.ID, State: domain.Completed}
+	snap := domain.Snapshot{Threads: []domain.Thread{a, b}, Runs: []domain.Run{runA, runB, olderA}}
+	entryA := domain.Entry{Seq: 3, ID: "answer-a", RunID: runA.ID, Kind: "assistant", Status: "inProgress", Text: "Answer A"}
+	entryB := domain.Entry{Seq: 4, ID: "answer-b", RunID: runB.ID, Kind: "assistant", Status: "inProgress", Text: "Answer B"}
+	s.selected = a.ID
+	snap.Timeline = []domain.Entry{entryA}
+	s.useSnapshot(a.ID, snap)
+	viewA, viewB := s.session(a.ID), s.session(b.ID)
+	firstA := s.cachedTimelineRows(a.ID, viewA)
+	firstList := s.buildTimelineListRows(viewA, firstA)
+
+	s.selected = b.ID
+	// The database supplies only the active and most recent run for the background session.
+	snap.Runs = []domain.Run{runA, runB}
+	snap.Timeline = []domain.Entry{entryB}
+	snap.ExtraTimelines = make(map[string]domain.ThreadTimeline)
+	for range 3 {
+		entryA.Text += " more"
+		snap.ExtraTimelines[a.ID] = domain.ThreadTimeline{Entries: []domain.Entry{entryA}}
+		s.useSnapshot(b.ID, snap)
+		s.cachedTimelineRows(b.ID, viewB)
+	}
+
+	s.selected = a.ID
+	back := s.cachedTimelineRows(a.ID, viewA)
+	backList := s.buildTimelineListRows(viewA, back)
+	if &firstA[0] != &back[0] || &firstList[0] != &backList[0] {
+		t.Fatal("switching back after text-only deltas must reuse the session's timeline and list models")
+	}
+	if !slices.ContainsFunc(back, func(row timelineRow) bool { return row.entry.ID == entryA.ID && row.entry.Text == entryA.Text }) {
+		t.Fatal("the first frame after switching back must use the latest background text")
+	}
+}
+
+func TestStreamingReasoningReusesTimelineWithMergedNotes(t *testing.T) {
+	s := demoDesktop()
+	s.win = new(mygo.Window)
+	threadID := s.selected
+	view := s.session(threadID)
+	view.history = nil
+	now := time.Now()
+	run := domain.Run{ID: "reason-cache", ThreadID: threadID, State: domain.Running, StartedAt: now}
+	snap := s.snapshot
+	snap.Runs = []domain.Run{run}
+	note := domain.Entry{Seq: 2, ID: "note-2", RunID: run.ID, Kind: "reasoning", Status: "running", Text: "Check the list."}
+	snap.Timeline = []domain.Entry{
+		{Seq: 1, ID: "note-1", RunID: run.ID, Kind: "reasoning", Status: "completed", Text: "Read the log."},
+		note,
+	}
+	s.useSnapshot(threadID, snap)
+	model := s.cachedTimelineRows(threadID, view)
+	list := s.buildTimelineListRows(view, model)
+	note.Text += " Compare the result."
+	snap.Timeline = slices.Clone(snap.Timeline)
+	snap.Timeline[1] = note
+	s.useSnapshot(threadID, snap)
+	updated := s.cachedTimelineRows(threadID, view)
+	updatedList := s.buildTimelineListRows(view, updated)
+	if &updated[0] != &model[0] || &updatedList[0] != &list[0] {
+		t.Fatal("a reasoning text delta should reuse the model and grouped list rows")
+	}
+	for _, row := range updatedList {
+		for _, item := range row.items {
+			if item.entry.ID == "note-1" && reasoningRowTail(item).Text == note.Text {
+				return
+			}
+		}
+	}
+	t.Fatal("the updated note was missing from the visible group")
+}
+
+func TestUnmeasuredTimelineAnimationsStopRequestingFrames(t *testing.T) {
+	thread := domain.Thread{ID: "thread"}
+	run := domain.Run{ID: "run", ThreadID: thread.ID, State: domain.Completed}
+	s := &desktop{snapshot: domain.Snapshot{Runs: []domain.Run{run}}}
+	v := &sessionView{seenLiveRuns: map[string]bool{run.ID: true}}
+	rows := []timelineRow{
+		{kind: timelineRowWorkHeader, key: "work", runID: run.ID, folded: []timelineRow{{kind: timelineRowToolStep}}},
+		{kind: timelineRowChanges, key: "changes", runID: run.ID},
+	}
+	tester := ui.NewTester(func(c *ui.Context) {
+		s.syncTurnSettleStates(c, thread, v, rows, false)
+		s.syncTurnChangesReveal(c, v, rows, false)
+		ui.Box(c).Fill()
+	}, 100, 100)
+	for range 40 {
+		tester.Advance(20 * time.Millisecond)
+	}
+	if v.turnSettle[run.ID].phase != settleDone || v.turnChangesReveal["changes"].phase != changesDone || tester.FramePending() {
+		t.Fatal("offscreen folding and change-card animations must settle without measuring a row")
+	}
+}
+
+func TestLongLiveTraceBuildsOnlyViewportRows(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Approvals = nil
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	v := s.session(s.selected)
+	now := time.Now()
+	run := domain.Run{ID: "long-trace", ThreadID: s.selected, State: domain.Running, StartedAt: now}
+	s.snapshot.Runs = []domain.Run{run}
+	v.history = []domain.Entry{{ID: "long-input", RunID: run.ID, Kind: "input", Text: "Inspect a long turn."}}
+	const steps = 112
+	for i := range steps {
+		v.history = append(v.history,
+			domain.Entry{
+				ID: fmt.Sprintf("long-thought-%d", i), RunID: run.ID, Kind: "reasoning",
+				Text:   fmt.Sprintf("Trace note %03d.\n\nCompare the tool result and report the outcome.", i),
+				Status: "completed", StartedAt: now, EndedAt: now.Add(time.Second),
+			},
+			domain.Entry{
+				ID: fmt.Sprintf("long-tool-%d", i), RunID: run.ID, Kind: "tool", Title: "Shell · dir",
+				Status: "completed", StartedAt: now, EndedAt: now.Add(time.Second),
+			},
+		)
+	}
+
+	tt := ui.NewTester(s.view, 1440, 900)
+	tt.Frame()
+	assertViewport := func(want, absent string) {
+		t.Helper()
+		if !tt.HasText(want) || tt.HasText(absent) {
+			t.Fatalf("expected %q in the viewport and %q out of the built rows", want, absent)
+		}
+		built := 0
+		for _, label := range tt.Texts() {
+			if strings.HasPrefix(label, "Trace note ") {
+				built++
+			}
+		}
+		if built >= steps/3 {
+			t.Fatalf("too many reasoning blocks built for one viewport: %d/%d", built, steps)
+		}
+	}
+	v.list.ScrollTo(0, ui.Start)
+	tt.Frame()
+	assertViewport("Trace note 000.", "Trace note 111.")
+	v.list.ScrollToEnd()
+	tt.Frame()
+	assertViewport("Trace note 111.", "Trace note 000.")
+
+	// Finishing the turn should still use the virtual list.
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = now.Add(time.Second)
+	v.history = append(v.history, domain.Entry{
+		ID: "long-answer", RunID: run.ID, Kind: "assistant", Status: "completed", Text: "Long turn finished.",
+	})
+	tt.Frame()
+	for range 110 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if answer, pending, atEnd := tt.HasText("Long turn finished."), tt.FramePending(), v.list.AtEnd(); !answer || pending || !atEnd {
+		t.Fatalf("completed turn did not settle at the bottom: answer=%v pending=%v atEnd=%v settle=%+v", answer, pending, atEnd, v.turnSettle[run.ID])
+	}
+
+	model := s.cachedTimelineRows(s.selected, v)
+	header := slices.IndexFunc(model, func(row timelineRow) bool {
+		return row.runID == run.ID && row.kind == timelineRowWorkHeader && len(row.folded) > 0
+	})
+	if header < 0 {
+		t.Fatal("completed turn lost its trace summary")
+	}
+	for i := range steps {
+		v.expanded[fmt.Sprintf("long-thought-%d/reasoning", i)] = true
+	}
+	v.list.ScrollTo(header, ui.Start)
+	tt.Frame()
+	v.toggleTimelineDetails(model[header].key)
+	tt.Frame()
+	tt.Advance(64 * time.Millisecond)
+	assertViewport("Trace note 000.", "Trace note 111.")
+	for range 25 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	v.list.ScrollToEnd()
+	tt.Frame()
+	assertViewport("Trace note 111.", "Trace note 000.")
+}
+
+func TestTimelineLaneClipsAnimatedRowPaint(t *testing.T) {
+	const width, height = 1280, 100
+	moving := false
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(240, 244, 247)).Children(func() {
+			chatLane(c, func() {
+				row := ui.Box(c.Key("moving-trace-row")).Size(360, 32).Background(ui.RGB(24, 103, 153))
+				shift := row.AnimateWith("shift", 180*boolToF32(moving), 240*time.Millisecond, ui.EaseOut)
+				row.Translate(-shift, 0)
+			})
+		})
+	}, width, height)
+	tt.Frame()
+	background := tt.Image().RGBAAt(80, 16)
+	ink := tt.Image().RGBAAt(300, 16)
+	if background == ink {
+		t.Fatal("the trace row and its gutter should have different colors")
+	}
+	moving = true
+	tt.Frame()
+	for range 16 {
+		tt.Advance(16 * time.Millisecond)
+		img := tt.Image()
+		if got := img.RGBAAt(180, 16); got != background {
+			t.Fatalf("animated trace painted in the left gutter: got %v, want %v", got, background)
+		}
+		if got := img.RGBAAt(300, 16); got != ink {
+			t.Fatalf("animated trace should stay visible inside the lane: got %v, want %v", got, ink)
+		}
+	}
+}
 
 func TestSafeMarkdownStreamEndTableLinksAndHeader(t *testing.T) {
 	full := strings.Join([]string{
@@ -153,7 +428,7 @@ func TestStreamPacerNeverExposesRawLinkOrBrokenTableRowAt144Hz(t *testing.T) {
 			end++
 		}
 		v.history[1].Text = fullTable[:end]
-		s.timelineCache.rows = nil
+		s.session(s.selected).timelineCache.rows = nil
 		tt.Advance(7 * time.Millisecond)
 		assertNoRawSyntax("streaming")
 	}
@@ -161,7 +436,7 @@ func TestStreamPacerNeverExposesRawLinkOrBrokenTableRowAt144Hz(t *testing.T) {
 	// Finish the stream and advance through remaining pacing + 680ms bloom.
 	v.history[1].Status = "completed"
 	s.snapshot.Runs[0].State = domain.Completed
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	for frame := 0; frame < 180; frame++ {
 		tt.Advance(7 * time.Millisecond)
 		assertNoRawSyntax("settling")
@@ -291,7 +566,7 @@ func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
 		Seq: seq, ID: "live/asst", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "inProgress",
 		Text: initialText,
 	})
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	// Advance until initial reveal + 680ms ink fade settle completely.
 	for range 90 {
@@ -334,7 +609,7 @@ func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
 	// 4. Subsequent genuinely NEW tokens arriving on the same live message must STILL animate smoothly!
 	const appended = " 测试已全部通过！"
 	v.history[len(v.history)-1].Text = initialText + appended
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(16 * time.Millisecond)
 	if st.fadeUntil.IsZero() {

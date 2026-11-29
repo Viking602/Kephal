@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -80,6 +81,34 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 		if t.ProviderID != "" {
 			args = append(args, "--resume", t.ProviderID)
 		}
+		return args, nil
+	}
+
+	if t.Role == "subagent-readonly" {
+		args := []string{
+			"-p", "--input-format", "stream-json", "--output-format", "stream-json",
+			"--verbose", "--include-partial-messages",
+		}
+		if t.ProviderID != "" {
+			args = append(args, "--resume", t.ProviderID)
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort := domain.EffectiveEffort(t.Effort, cfg.Effort); effort != "" {
+			args = append(args, "--effort", string(effort))
+		}
+		extra, err := agent.SplitArgs(cfg.ExtraArgs)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, extra...)
+		args = append(args,
+			"--permission-mode", "plan",
+			"--permission-prompts", "none",
+			"--tools", "Read,Glob,Grep",
+			"--disallowedTools", "Bash,PowerShell,Edit,Write,MultiEdit,NotebookEdit",
+		)
 		return args, nil
 	}
 
@@ -1094,6 +1123,56 @@ func claudeEnv(extra []domain.EnvVar) []string {
 	// Suppress background CLI self-updater during Vortex-managed invocations;
 	// updates are surfaced explicitly in Vortex Settings.
 	return agent.WithDefaultEnv(env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
+}
+
+// ResolveCustomModelExecution resolves qualified custom Anthropic-compatible model
+// IDs (`<providerID>/<modelID>`) into a bare CLI `--model` value and session-scoped
+// `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_CUSTOM_HEADERS` env overrides
+// without mutating global host `~/.claude` settings.
+func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider) (domain.Thread, []domain.EnvVar, []string, string) {
+	selected := strings.TrimSpace(t.Model)
+	if selected == "" {
+		selected = strings.TrimSpace(cfg.Model)
+	}
+	prov, entry, ok := domain.ResolveCustomModel(providers, "claude", selected)
+	if !ok {
+		return t, nil, nil, ""
+	}
+	_, effURL, ok := domain.ResolveProviderEndpointForRuntime(prov, "claude")
+	if !ok {
+		return t, nil, nil, ""
+	}
+	eff := t
+	eff.Model = entry.ID
+	var extra []domain.EnvVar
+	if effURL != "" {
+		extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_BASE_URL", Value: effURL})
+	}
+	var strip []string
+	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, claudeEnv(cfg.Env))
+	if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
+		apiKey = domain.ResolveMagpieAuthToken(apiKey, "claude")
+	}
+	if apiKey != "" {
+		extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_AUTH_TOKEN", Value: apiKey})
+		strip = append(strip, "ANTHROPIC_API_KEY")
+	}
+	if len(prov.Headers) > 0 {
+		lines := make([]string, 0, len(prov.Headers))
+		for k, v := range prov.Headers {
+			kk := strings.TrimSpace(k)
+			vv := strings.TrimSpace(v)
+			if kk != "" && vv != "" {
+				lines = append(lines, kk+": "+vv)
+			}
+		}
+		if len(lines) > 0 {
+			// Deterministic ordering keeps launch signatures stable across turns.
+			sort.Strings(lines)
+			extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_CUSTOM_HEADERS", Value: strings.Join(lines, "\n")})
+		}
+	}
+	return eff, extra, strip, domain.CustomModelQualifiedID(prov.ID, entry.ID)
 }
 
 // prepareClaudeProbeConfigDir isolates CLAUDE_CONFIG_DIR inside Vortex's dataDir

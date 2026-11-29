@@ -32,6 +32,8 @@ func TestExtractSemverAndCompare(t *testing.T) {
 		{"1.0.0-alpha.1", "1.0.0", true},
 		{"1.0.0", "1.0.0-alpha.1", false},
 		{"1.0.0-alpha.2", "1.0.0-alpha.10", true},
+		{"0.1.0-alpha.28", "0.1.0-alpha.29", true},
+		{"dimcode 0.1.0-alpha.29", "0.1.0-alpha.29", false},
 		{"1.5.13", "", false},
 	}
 	for _, tc := range cmpCases {

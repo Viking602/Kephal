@@ -271,7 +271,7 @@ func quotaMeaningfullyChanged(prev, next *agent.QuotaInfo) bool {
 	return false
 }
 
-// retainManualAGYQuota keeps unexpired AGY quota buckets across non-quota probes
+// retainManualAGYQuota keeps unexpired manual/on-demand quota buckets across non-quota probes
 // and transient refresh errors, while dropping cached quota on explicit sign-out
 // or account change. Only explicit manual refreshes attach transient error notes
 // alongside retained buckets.
@@ -281,6 +281,12 @@ func retainManualAGYQuota(info *agent.Info, previous agent.Info, now time.Time, 
 	}
 	if info.Account == nil && previous.Account != nil && previous.Account.LoggedIn {
 		accCopy := *previous.Account
+		info.Account = &accCopy
+	}
+	if info.Account != nil && info.Account.LoggedIn && strings.TrimSpace(info.Account.Plan) == "" &&
+		sameManualAGYAccount(info.Account, previous.Account) && previous.Account != nil && strings.TrimSpace(previous.Account.Plan) != "" {
+		accCopy := *info.Account
+		accCopy.Plan = previous.Account.Plan
 		info.Account = &accCopy
 	}
 	if info.Quota != nil && len(info.Quota.Buckets) > 0 {
@@ -347,6 +353,10 @@ func probeConfigHash(rt string, cfg domain.RuntimeConfig) string {
 		write("env_override", os.Getenv("VORTEX_CLAUDE"))
 	case "agy":
 		write("env_override", os.Getenv("VORTEX_AGY"))
+	case "pi":
+		write("env_override", os.Getenv("VORTEX_PI"))
+	case "dim":
+		write("env_override", os.Getenv("VORTEX_DIM"))
 	}
 	if len(cfg.Env) > 0 {
 		envs := make([]domain.EnvVar, len(cfg.Env))
@@ -422,7 +432,8 @@ func LoadProbeCache(dataDir string, settings domain.RuntimeSettings) map[string]
 	for rt, entry := range entries {
 		out[rt] = entry.info
 	}
-	return out
+	home, _ := os.UserHomeDir()
+	return enrichRuntimeMap(out, settings, home, dataDir)
 }
 
 func saveProbeCacheEntries(dataDir string, entries map[string]cachedProbe) error {

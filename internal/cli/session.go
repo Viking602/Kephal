@@ -3,25 +3,28 @@ package cli
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"vortex/internal/ipc"
-	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
-// daemonSession manages the lifecycle of a GUI-launched background daemon process.
+// daemonSession hosts the Vortex daemon in-process inside the single GUI main
+// process so launching Vortex spawns only ONE host process (zero duplicate
+// daemon executable), while still serving the standard IPC endpoint for MCP
+// tools and `vortex ctl`. If a standalone `vortex daemon` is already running
+// for this dataDir, Ensure transparently reuses it.
 type daemonSession struct {
-	client  ipc.Client
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	done    chan struct{}
-	pipeW   *os.File
-	stopped bool
+	client   ipc.Client
+	adapters map[string]agent.Adapter
+
+	mu       sync.Mutex
+	cancel   context.CancelFunc
+	done     chan struct{}
+	err      error
+	external bool
+	stopped  bool
 }
 
 func (d *daemonSession) Ensure(ctx context.Context) error {
@@ -30,79 +33,78 @@ func (d *daemonSession) Ensure(ctx context.Context) error {
 		d.mu.Unlock()
 		return context.Canceled
 	}
+	if d.done != nil {
+		select {
+		case <-d.done:
+			// Previous in-process daemon exited; fall through to re-check or restart.
+			d.done = nil
+			d.cancel = nil
+		default:
+			d.mu.Unlock()
+			return nil
+		}
+	}
 	d.mu.Unlock()
+
+	// If a standalone `vortex daemon` is already serving this dataDir, attach to it.
 	if err := ping(ctx, d.client); err == nil {
+		d.mu.Lock()
+		d.external = true
+		d.mu.Unlock()
 		return nil
 	}
-	if err := os.MkdirAll(d.client.DataDir, 0700); err != nil {
-		return err
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	logPath := filepath.Join(d.client.DataDir, "daemon.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	pipeR, pipeW, err := os.Pipe()
-	if err != nil {
-		_ = logFile.Close()
-		return err
-	}
+
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
-		_ = logFile.Close()
-		_ = pipeR.Close()
-		_ = pipeW.Close()
 		return context.Canceled
 	}
-	cmd := exec.Command(exe, "daemon", "--data-dir", d.client.DataDir, "--exit-with-parent")
-	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = d.client.DataDir, pipeR, logFile, logFile
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if !strings.EqualFold(key, "MYGO_AUTOMATION") {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	platform.Detach(cmd)
-	err = cmd.Start()
-	_ = logFile.Close()
-	_ = pipeR.Close()
-	if err != nil {
+	if d.done != nil {
 		d.mu.Unlock()
-		_ = pipeW.Close()
-		return err
+		return nil
 	}
-	if d.pipeW != nil {
-		_ = d.pipeW.Close()
-	}
+	daemonCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	d.cmd, d.done, d.pipeW = cmd, done, pipeW
+	ready := make(chan struct{})
+	d.cancel = cancel
+	d.done = done
+	d.external = false
+	d.err = nil
+	adapters := d.adapters
+	dir := d.client.DataDir
 	d.mu.Unlock()
+
+	var readyOnce sync.Once
+	markReady := func() { readyOnce.Do(func() { close(ready) }) }
 	go func() {
-		_ = cmd.Wait()
+		err := runDaemonWithReady(daemonCtx, dir, adapters, nil, true, markReady)
+		d.mu.Lock()
+		d.err = err
+		d.mu.Unlock()
 		close(done)
 	}()
 
-	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	for {
-		if ping(wait, d.client) == nil {
+	waitCtx, waitCancel := context.WithTimeout(ctx, 8*time.Second)
+	defer waitCancel()
+	select {
+	case <-ready:
+		return nil
+	case <-done:
+		if ping(waitCtx, d.client) == nil {
+			d.mu.Lock()
+			d.external = true
+			d.mu.Unlock()
 			return nil
 		}
-		select {
-		case <-done:
-			if ping(wait, d.client) == nil {
-				return nil
-			}
-			return fmt.Errorf("daemon exited before ready. See %s", logPath)
-		case <-wait.Done():
-			return fmt.Errorf("could not connect to the daemon. See %s: %w", logPath, wait.Err())
-		case <-time.After(120 * time.Millisecond):
+		d.mu.Lock()
+		err := d.err
+		d.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("in-process daemon failed to start: %w", err)
 		}
+		return fmt.Errorf("in-process daemon exited before ready")
+	case <-waitCtx.Done():
+		return fmt.Errorf("timed out waiting for in-process daemon: %w", waitCtx.Err())
 	}
 }
 
@@ -113,39 +115,23 @@ func (d *daemonSession) Stop() {
 		return
 	}
 	d.stopped = true
-	cmd, done, pipeW := d.cmd, d.done, d.pipeW
-	d.cmd, d.done, d.pipeW = nil, nil, nil
+	cancel, done, external := d.cancel, d.done, d.external
+	d.cancel, d.done = nil, nil
 	d.mu.Unlock()
 
-	callCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	shutErr := d.client.Call(callCtx, "shutdown", "", nil, nil)
-	cancel()
-
-	if pipeW != nil {
-		_ = pipeW.Close()
-	}
-
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			if cmd != nil && cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			select {
-			case <-done:
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
+	if external || done == nil {
 		return
 	}
-	if shutErr == nil {
-		deadline := time.Now().Add(2500 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			if ping(context.Background(), d.client) != nil {
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+
+	callCtx, callCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = d.client.Call(callCtx, "shutdown", "", nil, nil)
+	callCancel()
+
+	if cancel != nil {
+		cancel()
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
 	}
 }

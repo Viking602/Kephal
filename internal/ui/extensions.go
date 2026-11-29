@@ -8,12 +8,12 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/app"
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+	"vortex/internal/ui/kubai"
 )
 
 type extUIState struct {
@@ -74,6 +74,19 @@ type extUIState struct {
 	importPluginOpen       bool
 	importPluginPath       string
 	importPluginIntoShared bool
+	installPiPluginOpen    bool
+	installPiPluginSource  string
+	piPluginUpdating       map[string]bool
+	createScriptPluginOpen bool
+	newScriptPluginName    string
+	newScriptPluginDesc    string
+	pluginInvoking         map[string]bool
+	pluginResults          map[string]domain.PluginInvokeResult
+	pluginLogs             map[string][]domain.PluginLogEntry
+	pluginLogsOpen         map[string]bool
+	pluginBadges           []domain.PluginBadge
+	pluginBadgesLoaded     bool
+	pluginBadgesLoading    bool
 
 	// Hooks UI state
 	hookFormOpen  bool
@@ -97,6 +110,31 @@ type extUIState struct {
 	hostQuery            string
 	hostImportIntoShared bool
 	hostImporting        map[string]bool
+
+	// Pi Plugin Marketplace & pre-install compatibility inspection state (hosted under Agent Providers -> Pi)
+	piRuntimeSubTab     int // 0=Overview & config, 1=Plugins management, 2=Plugin marketplace
+	piMarketLoaded      bool
+	piMarketLoading     bool
+	piMarketLoadingMore bool
+	piMarketErr         string
+	piMarketQuery       string
+	piMarketCategory    string // "" | "all" | "tools" | "skills" | "workflow" | "ui"
+	piMarketSort        string // "popular" | "updated" | "relevance"
+	piMarketCompatOnly  bool
+	piMarketTotal       int
+	piMarketHasMore     bool
+	piMarketPackages    []domain.PiMarketplacePackage
+	piMarketExpandedPkg string
+	piMarketChecking    map[string]bool
+	piMarketCompatCache map[string]domain.PiCompatCheckResult
+	piMarketCompatErr   map[string]string
+	piMarketInstalling  map[string]bool
+
+	// Manual "Install Pi plugin" drawer pre-install compatibility check state
+	installPiCheckLoading bool
+	installPiCheckSource  string
+	installPiCheckResult  *domain.PiCompatCheckResult
+	installPiCheckErr     string
 }
 
 func (s *desktop) ensureExtensionsInit() {
@@ -109,6 +147,21 @@ func (s *desktop) ensureExtensionsInit() {
 	if s.ext.pluginExpanded == nil {
 		s.ext.pluginExpanded = make(map[string]bool)
 	}
+	if s.ext.piPluginUpdating == nil {
+		s.ext.piPluginUpdating = make(map[string]bool)
+	}
+	if s.ext.pluginInvoking == nil {
+		s.ext.pluginInvoking = make(map[string]bool)
+	}
+	if s.ext.pluginResults == nil {
+		s.ext.pluginResults = make(map[string]domain.PluginInvokeResult)
+	}
+	if s.ext.pluginLogs == nil {
+		s.ext.pluginLogs = make(map[string][]domain.PluginLogEntry)
+	}
+	if s.ext.pluginLogsOpen == nil {
+		s.ext.pluginLogsOpen = make(map[string]bool)
+	}
 	if s.ext.hookTesting == nil {
 		s.ext.hookTesting = make(map[string]bool)
 	}
@@ -117,6 +170,24 @@ func (s *desktop) ensureExtensionsInit() {
 	}
 	if s.ext.hostImporting == nil {
 		s.ext.hostImporting = make(map[string]bool)
+	}
+	if s.ext.piMarketChecking == nil {
+		s.ext.piMarketChecking = make(map[string]bool)
+	}
+	if s.ext.piMarketCompatCache == nil {
+		s.ext.piMarketCompatCache = make(map[string]domain.PiCompatCheckResult)
+	}
+	if s.ext.piMarketCompatErr == nil {
+		s.ext.piMarketCompatErr = make(map[string]string)
+	}
+	if s.ext.piMarketInstalling == nil {
+		s.ext.piMarketInstalling = make(map[string]bool)
+	}
+	if s.ext.piMarketCategory == "" {
+		s.ext.piMarketCategory = "all"
+	}
+	if s.ext.piMarketSort == "" {
+		s.ext.piMarketSort = "popular"
 	}
 	if !s.ext.loaded && !s.ext.loading {
 		s.ext.newSkillIntoShared = false
@@ -205,6 +276,7 @@ func (s *desktop) loadExtensionsWithToast(includeHost, notify bool) {
 			s.ext.state = st
 			s.ext.loaded = true
 			s.ext.err = ""
+			s.loadPluginBadges()
 			if notify {
 				if s.isZH() {
 					s.pushSaveToast("已刷新扩展与宿主能力列表")
@@ -245,6 +317,7 @@ func (s *desktop) saveExtensionSettings(next domain.ExtensionSettings, feedbackM
 		s.ext.err = ""
 		s.pushSaveToast(toastMsg)
 		s.invalidateComposerCommands()
+		s.loadPluginBadges()
 	})
 }
 
@@ -911,6 +984,9 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 		fmt.Sprintf("%s (%d)", s.tr("Hooks"), hookTabCount),
 		fmt.Sprintf("%s (%d)", s.tr("Host import"), hostCount),
 	}
+	if s.ext.subTab < 0 || s.ext.subTab >= len(tabLabels) {
+		s.ext.subTab = 0
+	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Wrap().Children(func() {
 		settingsGlassSegmented(c, p, "ext-subtab", tabLabels, s.ext.subTab, func(idx int) {
 			s.ext.subTab = idx
@@ -934,8 +1010,35 @@ func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) 
 				}
 			})
 		case 2:
-			settingsGlassButton(c, p, "ext-imp-plugin-btn", s.tr("Import plugin"), kubai.Download(), true, false, false, func() {
-				s.ext.importPluginOpen = !s.ext.importPluginOpen
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+				settingsGlassButton(c, p, "ext-open-pi-market-btn", s.trPair("Pi Market", "Pi 插件市场"), kubai.Sparkles(), true, false, false, func() {
+					s.openPiPluginsPage(2)
+				})
+				piLbl := "Install Pi plugin"
+				if s.isZH() {
+					piLbl = "安装 Pi 插件"
+				}
+				settingsGlassButton(c, p, "ext-install-pi-plugin-btn", piLbl, kubai.Puzzle(), false, false, false, func() {
+					s.ext.installPiPluginOpen = !s.ext.installPiPluginOpen
+					if s.ext.installPiPluginOpen {
+						s.ext.createScriptPluginOpen = false
+						s.ext.importPluginOpen = false
+					}
+				})
+				settingsGlassButton(c, p, "ext-new-script-plugin-btn", s.tr("New JS/TS plugin"), kubai.Plus(), false, false, false, func() {
+					s.ext.createScriptPluginOpen = !s.ext.createScriptPluginOpen
+					if s.ext.createScriptPluginOpen {
+						s.ext.importPluginOpen = false
+						s.ext.installPiPluginOpen = false
+					}
+				})
+				settingsGlassButton(c, p, "ext-imp-plugin-btn", s.tr("Import plugin"), kubai.Download(), false, false, false, func() {
+					s.ext.importPluginOpen = !s.ext.importPluginOpen
+					if s.ext.importPluginOpen {
+						s.ext.createScriptPluginOpen = false
+						s.ext.installPiPluginOpen = false
+					}
+				})
 			})
 		case 3:
 			settingsGlassButton(c, p, "ext-new-hook-btn", s.tr("Add hook"), kubai.Plus(), true, false, false, func() {

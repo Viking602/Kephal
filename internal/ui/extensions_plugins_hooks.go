@@ -6,14 +6,14 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"vortex/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	"vortex/internal/extensions"
+	"vortex/internal/ui/kubai"
 )
 
 // --- Plugin UI Actions ---
@@ -103,6 +103,76 @@ func (s *desktop) importLocalPluginPath() {
 	})
 }
 
+func (s *desktop) trPair(en, zh string) string {
+	if s.isZH() {
+		return zh
+	}
+	return en
+}
+
+func (s *desktop) installPiPlugin() {
+	src := strings.TrimSpace(s.ext.installPiPluginSource)
+	if src == "" {
+		s.pushWarningToast(s.trPair("Pi package source or local path is required", "请输入 Pi 插件源（npm:/git:/URL）或本地路径"))
+		return
+	}
+	if s.writes == nil {
+		return
+	}
+	s.ext.err = ""
+	s.ext.saving = true
+	var st domain.ExtensionsState
+	s.callQuiet("extensions.plugin.install_pi", app.InstallPiPluginParams{
+		Source:      src,
+		Worktree:    s.activeExtensionsWorktree(),
+		ProjectPath: s.activeExtensionsProjectPath(),
+	}, &st, func(err error) {
+		s.ext.saving = false
+		if err != nil {
+			s.pushErrorToast(err.Error())
+			return
+		}
+		s.ext.state = st
+		s.ext.installPiPluginOpen = false
+		s.ext.installPiPluginSource = ""
+		s.ext.installPiCheckSource = ""
+		s.ext.installPiCheckResult = nil
+		s.ext.installPiCheckErr = ""
+		s.syncPiMarketplaceInstalledFlags()
+		s.pushPiInstallSuccessToast(st, "", src)
+		s.invalidateComposerCommands()
+	})
+}
+
+func (s *desktop) updatePiPlugin(item domain.PluginItem) {
+	if s.writes == nil || item.Source == "" {
+		return
+	}
+	if s.ext.piPluginUpdating == nil {
+		s.ext.piPluginUpdating = map[string]bool{}
+	}
+	if s.ext.piPluginUpdating[item.Key] {
+		return
+	}
+	s.ext.piPluginUpdating[item.Key] = true
+	var st domain.ExtensionsState
+	s.callQuiet("extensions.plugin.update_pi", app.UpdatePiPluginParams{
+		Key:         item.Key,
+		Worktree:    s.activeExtensionsWorktree(),
+		ProjectPath: s.activeExtensionsProjectPath(),
+	}, &st, func(err error) {
+		delete(s.ext.piPluginUpdating, item.Key)
+		if err != nil {
+			s.pushErrorToast(err.Error())
+			return
+		}
+		s.ext.state = st
+		s.syncPiMarketplaceInstalledFlags()
+		s.pushSaveToast(fmt.Sprintf(s.trPair("Updated Pi plugin %s", "已更新 Pi 插件 %s"), item.Name))
+		s.invalidateComposerCommands()
+	})
+}
+
 func (s *desktop) importHostPluginCandidate(cand domain.HostPluginCandidate) {
 	if s.writes == nil || s.ext.hostImporting[cand.Key] {
 		return
@@ -111,6 +181,7 @@ func (s *desktop) importHostPluginCandidate(cand domain.HostPluginCandidate) {
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.plugin.import", app.ImportPluginParams{
 		SourceDir:   cand.Path,
+		Source:      cand.Source,
 		Origin:      cand.Origin,
 		IntoShared:  false,
 		Worktree:    s.activeExtensionsWorktree(),
@@ -144,9 +215,201 @@ func (s *desktop) deleteManagedPlugin(item domain.PluginItem) {
 			return
 		}
 		s.ext.state = st
+		s.syncPiMarketplaceInstalledFlags()
 		s.pushSaveToast(s.tr("Plugin removed"))
 		s.invalidateComposerCommands()
+		s.loadPluginBadges()
 	})
+}
+
+func (s *desktop) createScriptPlugin() {
+	name := strings.TrimSpace(s.ext.newScriptPluginName)
+	if name == "" {
+		s.pushWarningToast(s.tr("Plugin name is required"))
+		return
+	}
+	if s.writes == nil {
+		return
+	}
+	s.ext.err = ""
+	s.ext.saving = true
+	var st domain.ExtensionsState
+	s.callQuiet("extensions.plugin.create_script", app.CreateScriptPluginParams{
+		Name:        name,
+		Description: strings.TrimSpace(s.ext.newScriptPluginDesc),
+		Worktree:    s.activeExtensionsWorktree(),
+		ProjectPath: s.activeExtensionsProjectPath(),
+	}, &st, func(err error) {
+		s.ext.saving = false
+		if err != nil {
+			s.pushErrorToast(err.Error())
+			return
+		}
+		s.ext.state = st
+		s.ext.createScriptPluginOpen = false
+		s.ext.newScriptPluginName = ""
+		s.ext.newScriptPluginDesc = ""
+		s.pushSaveToast(s.tr("JS/TS plugin created and enabled"))
+		s.invalidateComposerCommands()
+		s.loadPluginBadges()
+	})
+}
+
+func (s *desktop) loadPluginBadges() {
+	if s.ctx == nil || s.writes == nil {
+		return
+	}
+	if s.ext.pluginBadgesLoading {
+		return
+	}
+	s.ext.pluginBadgesLoading = true
+	wt := s.activeExtensionsWorktree()
+	proj := s.activeExtensionsProjectPath()
+	go func() {
+		var badges []domain.PluginBadge
+		err := s.client.Call(s.ctx, "extensions.plugin.badges", "", app.PluginBadgesParams{
+			Worktree:    wt,
+			ProjectPath: proj,
+		}, &badges)
+		s.post(func() {
+			s.ext.pluginBadgesLoading = false
+			s.ext.pluginBadgesLoaded = true
+			if err == nil {
+				s.ext.pluginBadges = badges
+			}
+		})
+	}()
+}
+
+func (s *desktop) maybeLoadPluginBadges() {
+	if !s.connected || s.writes == nil || s.ext.pluginBadgesLoaded || s.ext.pluginBadgesLoading {
+		return
+	}
+	s.loadPluginBadges()
+}
+
+func (s *desktop) reloadScriptPlugin(pl domain.PluginItem) {
+	if s.ctx == nil || s.writes == nil {
+		return
+	}
+	key := "reload:" + strings.ToLower(pl.ID)
+	if s.ext.pluginInvoking[key] {
+		return
+	}
+	if s.ext.pluginInvoking == nil {
+		s.ext.pluginInvoking = map[string]bool{}
+	}
+	s.ext.pluginInvoking[key] = true
+	wt := s.activeExtensionsWorktree()
+	proj := s.activeExtensionsProjectPath()
+	go func() {
+		var st domain.ExtensionsState
+		err := s.client.Call(s.ctx, "extensions.plugin.reload", "", app.PluginReloadParams{
+			PluginID:    pl.ID,
+			Worktree:    wt,
+			ProjectPath: proj,
+		}, &st)
+		s.post(func() {
+			delete(s.ext.pluginInvoking, key)
+			if err != nil {
+				s.pushErrorToast(err.Error())
+				return
+			}
+			s.ext.state = st
+			s.invalidateComposerCommands()
+			s.loadPluginBadges()
+			s.pushSaveToast(fmt.Sprintf(s.tr("Reloaded plugin %s"), pl.Name))
+		})
+	}()
+}
+
+func (s *desktop) loadPluginLogs(pluginID string, clearLogs bool) {
+	if s.ctx == nil || s.writes == nil {
+		return
+	}
+	id := strings.ToLower(strings.TrimSpace(pluginID))
+	go func() {
+		var logs []domain.PluginLogEntry
+		err := s.client.Call(s.ctx, "extensions.plugin.logs", "", app.PluginLogsParams{
+			PluginID: id,
+			Clear:    clearLogs,
+		}, &logs)
+		s.post(func() {
+			if err != nil {
+				return
+			}
+			if s.ext.pluginLogs == nil {
+				s.ext.pluginLogs = map[string][]domain.PluginLogEntry{}
+			}
+			s.ext.pluginLogs[id] = logs
+		})
+	}()
+}
+
+func (s *desktop) invokeScriptPlugin(params app.InvokePluginParams, onDone func(domain.PluginInvokeResult, error)) {
+	if s.ctx == nil || s.writes == nil {
+		return
+	}
+	idKey := strings.ToLower(strings.TrimSpace(params.PluginID))
+	if s.ext.pluginInvoking == nil {
+		s.ext.pluginInvoking = map[string]bool{}
+	}
+	if s.ext.pluginInvoking[idKey] {
+		return
+	}
+	s.ext.pluginInvoking[idKey] = true
+	go func() {
+		var res domain.PluginInvokeResult
+		err := s.client.Call(s.ctx, "extensions.plugin.invoke", "", params, &res)
+		s.post(func() {
+			delete(s.ext.pluginInvoking, idKey)
+			if err != nil {
+				res = domain.PluginInvokeResult{OK: false, PluginID: params.PluginID, Error: err.Error()}
+			}
+			if s.ext.pluginResults == nil {
+				s.ext.pluginResults = map[string]domain.PluginInvokeResult{}
+			}
+			s.ext.pluginResults[idKey] = res
+			if len(res.Logs) > 0 {
+				if s.ext.pluginLogs == nil {
+					s.ext.pluginLogs = map[string][]domain.PluginLogEntry{}
+				}
+				s.ext.pluginLogs[idKey] = append(s.ext.pluginLogs[idKey], res.Logs...)
+			}
+			if len(res.Badges) > 0 {
+				s.mergePluginBadges(res.PluginID, res.Badges)
+			}
+			if res.Toast != "" {
+				switch res.ToastLevel {
+				case "error":
+					s.pushErrorToast(res.Toast)
+				case "warn", "warning":
+					s.pushWarningToast(res.Toast)
+				default:
+					s.pushSaveToast(res.Toast)
+				}
+			} else if !res.OK && res.Error != "" {
+				s.pushErrorToast(res.Error)
+			}
+			if onDone != nil {
+				onDone(res, err)
+			}
+		})
+	}()
+}
+
+func (s *desktop) mergePluginBadges(pluginID string, next []domain.PluginBadge) {
+	kept := make([]domain.PluginBadge, 0, len(s.ext.pluginBadges)+len(next))
+	for _, b := range s.ext.pluginBadges {
+		if !strings.EqualFold(b.PluginID, pluginID) {
+			kept = append(kept, b)
+		}
+	}
+	kept = append(kept, next...)
+	if len(kept) > 8 {
+		kept = kept[:8]
+	}
+	s.ext.pluginBadges = kept
 }
 
 // --- Hook UI Actions ---
@@ -431,15 +694,120 @@ func (s *desktop) resetProjectExtensionOverrides(projectPath string) {
 
 // --- Plugins Sub-Tab UI ---
 
+func (s *desktop) settingsPiInstallDrawer(c *ui.Context, p palette, host ui.Element, reduceMotion bool) {
+	s.animatedDisclosureOn(c, host, "ext-install-pi-plugin-fold", s.ext.installPiPluginOpen, reduceMotion, func() {
+		// Clear stale compatibility preview if user modified the source input.
+		if curSrc := strings.TrimSpace(s.ext.installPiPluginSource); curSrc != s.ext.installPiCheckSource {
+			s.ext.installPiCheckResult = nil
+			s.ext.installPiCheckErr = ""
+		}
+		s.settingsFlatGroup(c, p, s.trPair("Install Pi plugin (0-intrusion private store)", "安装 Pi 插件（私有化 0 侵入）"), func() {
+			ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
+				ui.Text(c, s.trPair(
+					"Install any Pi package or extension (npm:, git:, GitHub URL, or local .ts/.js/folder) strictly inside Vortex's isolated Pi store. Click Check compatibility first to preview OS/RPC/policy status before installing.",
+					"支持通过 npm:、git:、GitHub 链接或本地 .ts/.js/目录安装任意 Pi 插件。安装前可先点击「检测兼容性」查看平台、无头 RPC 适配与策略检查结果，文件完全隔离在 Vortex 私有仓库内（0 侵入宿主 ~/.pi）。",
+				)).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+				field.Input(c.Key("ext-install-pi-source"), &s.ext.installPiPluginSource, field.InputProps{
+					Placeholder: "npm:@scope/pi-plugin  |  git:github.com/user/repo  |  /path/to/ext.ts",
+					Variant:     field.InputOutlined,
+					Size:        ltheme.Small,
+				}).Font(p.CodeFont).FontSize(12).OnSubmit(s.checkManualPiInstallCompat)
+				if s.ext.installPiCheckErr != "" {
+					ui.Row(c).FillWidth().Padding(8, 10).Gap(7).Radius(8).AlignItems(ui.Center).
+						Background(p.DangerSurface.Alpha(0.55)).Border(1, p.Danger.Alpha(0.28)).Children(func() {
+						ui.Icon(c, kubai.CircleAlert()).FontSize(13).TextColor(p.Danger).Shrink(0)
+						ui.Text(c, s.trPair("Compatibility check failed: ", "兼容性检测失败：")+s.ext.installPiCheckErr).
+							FontSize(11.5).TextColor(p.Danger).Grow(1).MinWidth(0)
+					})
+				}
+				if s.ext.installPiCheckResult != nil {
+					s.piCompatReportPanel(c, p, "manual-install", s.ext.installPiCheckResult.Compat, s.ext.installPiCheckResult)
+				}
+				hardBlocked := s.ext.installPiCheckResult != nil && s.ext.installPiCheckResult.Compat.HardBlocked
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+					ui.Text(c, s.trPair(
+						"Stored strictly in Vortex's isolated pi-store; uninstalling never touches host Pi.",
+						"严格隔离在 Vortex 私有 pi-store 目录中，卸载时绝不影响宿主 Pi。",
+					)).FontSize(11.5).TextColor(p.TextSubtle)
+					ui.Spacer(c)
+					settingsGlassButton(c, p, "ext-install-pi-cancel", s.tr("Cancel"), nil, false, false, false, func() {
+						s.ext.installPiPluginOpen = false
+					})
+					settingsGlassButton(c, p, "ext-install-pi-check", s.trPair("Check compatibility", "检测兼容性"), kubai.ShieldCheck(), false, s.ext.installPiCheckLoading, false, s.checkManualPiInstallCompat)
+					installLbl := s.trPair("Install", "安装")
+					if hardBlocked {
+						installLbl = s.trPair("Blocked · Incompatible", "不可安装（不兼容）")
+					} else if s.ext.installPiCheckResult != nil && s.ext.installPiCheckResult.Compat.Level == domain.PiCompatPartial {
+						installLbl = s.trPair("Install with caveats", "了解风险并安装")
+					}
+					lobeBtn(c, p, "ext-install-pi-save", installLbl, btnOpts{
+						Variant:  action.Primary,
+						Size:     ltheme.Small,
+						Icon:     kubai.Download(),
+						Loading:  s.ext.saving,
+						Disabled: hardBlocked,
+						Danger:   hardBlocked,
+					}).OnClick(s.installPiPlugin)
+				})
+			})
+		})
+	})
+}
+
 func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
 	reduceMotion := s.reduceMotion(c)
+	s.settingsPiInstallDrawer(c, p, host, reduceMotion)
+
+	s.animatedDisclosureOn(c, host, "ext-new-script-plugin-fold", s.ext.createScriptPluginOpen, reduceMotion, func() {
+		s.settingsFlatGroup(c, p, s.tr("Create embedded JS/TS plugin (moejs)"), func() {
+			ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
+				ui.Text(c, s.tr("Scaffolds a sandboxed TypeScript plugin powered by MoeForge/moejs (pure-Go ES2024 + TypeScript, zero Node.js required) with a sample PreToolUse hook, /command, MCP tool, KV storage, and status badge.")).
+					FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
+					ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
+						ui.Text(c, s.tr("Plugin name")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
+						field.Input(c.Key("ext-new-script-name"), &s.ext.newScriptPluginName, field.InputProps{
+							Placeholder: "e.g. PR Guardian",
+							Variant:     field.InputOutlined,
+							Size:        ltheme.Small,
+						}).FontSize(12.5)
+					})
+					ui.Column(c).Grow(2).MinWidth(200).Gap(4).Children(func() {
+						ui.Text(c, s.tr("Description")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
+						field.Input(c.Key("ext-new-script-desc"), &s.ext.newScriptPluginDesc, field.InputProps{
+							Placeholder: s.tr("Optional summary of what this plugin does"),
+							Variant:     field.InputOutlined,
+							Size:        ltheme.Small,
+						}).FontSize(12.5)
+					})
+				})
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+					ui.Text(c, s.tr("Stored strictly inside Vortex's isolated plugin directory with capability-gated permissions.")).
+						FontSize(11.5).TextColor(p.TextSubtle)
+					ui.Spacer(c)
+					settingsGlassButton(c, p, "ext-new-script-cancel", s.tr("Cancel"), nil, false, false, false, func() {
+						s.ext.createScriptPluginOpen = false
+					})
+					lobeBtn(c, p, "ext-new-script-save", s.tr("Create plugin"), btnOpts{
+						Variant: action.Primary,
+						Size:    ltheme.Small,
+						Icon:    kubai.Plus(),
+						Loading: s.ext.saving,
+					}).OnClick(s.createScriptPlugin)
+				})
+			})
+		})
+	})
+
 	s.animatedDisclosureOn(c, host, "ext-imp-plugin-fold", s.ext.importPluginOpen, reduceMotion, func() {
 		s.settingsFlatGroup(c, p, s.tr("Import local plugin folder"), func() {
 			ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
-				ui.Text(c, s.tr("Supports standard CLI plugin manifests (plugin.json / .claude-plugin) and shared plugin folders. Bundled skills, MCP servers, and hooks are automatically unpacked across all connected agents.")).
-					FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+				ui.Text(c, s.trPair(
+					"Supports CLI plugin manifests (plugin.json / .claude-plugin / Pi package.json), standalone Pi .ts/.js extensions, and shared plugin folders. Bundled skills, MCP servers, and hooks unpack across connected agents while native Pi extensions mount privately.",
+					"支持各类 CLI 插件清单（plugin.json / .claude-plugin / Pi package.json）、单文件 Pi .ts/.js 扩展及插件目录；内含的 Skill、MCP 与 Hook 会自动解包跨 Agent 复用，Pi 原生扩展则私有挂载。",
+				)).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 				field.Input(c.Key("ext-imp-plugin-path"), &s.ext.importPluginPath, field.InputProps{
-					Placeholder: "/path/to/my-plugin",
+					Placeholder: "/path/to/my-plugin  or  /path/to/my-ext.ts",
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
 				}).Font(p.CodeFont).FontSize(12)
@@ -485,6 +853,9 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 					ui.Text(c, s.tr("No plugins configured")).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
 					ui.Text(c, s.tr("Import a local plugin folder or pick installed plugins from Host Import. Skills, MCP, and hooks inside a plugin work across all connected agents.")).
 						FontSize(12).TextColor(p.TextSubtle)
+					settingsGlassButton(c, p, "ext-empty-open-pi-market", s.trPair("Browse Pi Plugin Marketplace", "浏览 Pi 插件市场"), kubai.Sparkles(), true, false, false, func() {
+						s.openPiPluginsPage(2)
+					})
 				}
 			})
 			return
@@ -506,7 +877,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 			row.Wrap()
 		}
 		row.Children(func() {
-			expBtn := ui.ButtonBase(c.Key("ext-plugin-exp-" + pl.Key)).Label(pl.Name).
+			expBtn := ui.ButtonBase(c.Key("ext-plugin-exp-"+pl.Key)).Label(pl.Name).
 				Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer)
 			if expBtn.Hovered() {
 				expBtn.Background(settingsGlassHoverBg(p))
@@ -531,6 +902,20 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 						ui.Text(c, "v"+strings.TrimPrefix(pl.Version, "v")).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					}
 					s.extensionOriginBadge(c, p, pl.Origin)
+					if pl.Script != nil {
+						ui.Row(c).Padding(1.5, 6.5).Radius(999).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32)).Children(func() {
+							ui.Text(c, "moejs · JS/TS").Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
+						})
+					}
+					if pl.Format == domain.PluginFormatPi || len(pl.PiNativeExtra) > 0 {
+						spec := agentColors("pi", p.Dark)
+						ui.Row(c).Padding(1.5, 6.5).Radius(999).Background(spec.Acc2.Alpha(0.14)).Border(1, spec.Acc2.Alpha(0.32)).Children(func() {
+							ui.Text(c, s.trPair("Pi · 0-intrusion", "Pi 插件 · 0 侵入")).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(spec.Acc).SingleLine()
+						})
+						if pl.PiCompat != nil {
+							s.piCompatBadge(c, p, *pl.PiCompat)
+						}
+					}
 					if len(pl.ClaudeNativeExtra) > 0 {
 						ui.Row(c).Padding(1.5, 6.5).Radius(999).Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.24)).Children(func() {
 							ui.Text(c, s.tr("Claude native extras")).FontSize(10.5).FontWeight(560).TextColor(p.Warning).SingleLine()
@@ -540,12 +925,37 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 				if pl.Description != "" {
 					ui.Text(c, pl.Description).FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted).MaxLines(2)
 				}
-				ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d hook events"),
-					len(pl.SkillNames), len(pl.MCPIDs), len(pl.HookEvents))).
-					Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				if pl.Script != nil {
+					ui.Text(c, fmt.Sprintf(s.tr("%d commands · %d tools · %d hooks · %d skills · %d MCP"),
+						len(pl.ScriptCommands), len(pl.ScriptTools), len(pl.HookEvents), len(pl.SkillNames), len(pl.MCPIDs))).
+						Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				} else if len(pl.PiNativeExtra) > 0 {
+					summaryLine := fmt.Sprintf("Pi: %s · %s",
+						strings.Join(pl.PiNativeExtra, ", "),
+						fmt.Sprintf(s.tr("%d skills · %d MCP · %d hook events"), len(pl.SkillNames), len(pl.MCPIDs), len(pl.HookEvents)))
+					ui.Text(c, summaryLine).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				} else {
+					ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d hook events"),
+						len(pl.SkillNames), len(pl.MCPIDs), len(pl.HookEvents))).
+						Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				}
+				if pl.ScriptError != "" {
+					ui.Text(c, pl.ScriptError).Font(p.CodeFont).FontSize(11).TextColor(p.Danger).MaxLines(2)
+				}
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if pl.Script != nil && pl.Enabled {
+					reloadKey := "reload:" + strings.ToLower(pl.ID)
+					settingsGlassButton(c, p, "ext-plugin-reload-"+pl.Key, s.tr("Reload"), kubai.RefreshCw(), false, s.ext.pluginInvoking[reloadKey], false, func() {
+						s.reloadScriptPlugin(pl)
+					})
+				}
+				if pl.Format == domain.PluginFormatPi && pl.Source != "" && pl.Enabled {
+					settingsGlassButton(c, p, "ext-plugin-update-pi-"+pl.Key, s.trPair("Update", "更新"), kubai.RefreshCw(), false, s.ext.piPluginUpdating[pl.Key], false, func() {
+						s.updatePiPlugin(pl)
+					})
+				}
 				if pl.Enabled {
 					s.agentScopeSelector(c, p, "pl-"+pl.Key, pl.Runtimes, nil, func(rt string) {
 						s.togglePluginRuntime(pl, rt)
@@ -554,7 +964,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 					})
 				}
 				if pl.Origin != domain.OriginSharedAgents && pl.Origin != domain.OriginProjectAgents {
-					delBtn := ui.ButtonBase(c.Key("ext-plugin-del-" + pl.Key)).Label(s.tr("Remove")).
+					delBtn := ui.ButtonBase(c.Key("ext-plugin-del-"+pl.Key)).Label(s.tr("Remove")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if delBtn.Hovered() {
 						delBtn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3))
@@ -580,6 +990,9 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 		s.animatedDisclosureBody(c, rowHost, "ext-plugin-det-"+pl.Key, expanded, expProg, func() {
 			ui.Column(c).FillWidth().Padding(0, 16, 12, 48).Gap(6).Children(func() {
 				ui.Text(c, pl.Path).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				if pl.Source != "" {
+					ui.Text(c, s.trPair("Source: ", "安装源: ")+pl.Source).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
+				}
 				if len(pl.SkillNames) > 0 {
 					s.pluginDetailPills(c, p, s.tr("Skills"), pl.SkillNames)
 				}
@@ -593,8 +1006,17 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 					}
 					s.pluginDetailPills(c, p, s.tr("Hooks"), evs)
 				}
+				if len(pl.PiNativeExtra) > 0 {
+					s.pluginDetailPills(c, p, s.trPair("Pi native passthrough", "Pi 原生隔离挂载"), pl.PiNativeExtra)
+				}
+				if pl.PiCompat != nil {
+					s.piCompatReportPanel(c, p, "installed-"+pl.Key, *pl.PiCompat, nil)
+				}
 				if len(pl.ClaudeNativeExtra) > 0 {
 					s.pluginDetailPills(c, p, s.tr("Claude native passthrough"), pl.ClaudeNativeExtra)
+				}
+				if pl.Script != nil {
+					s.settingsScriptPluginDetails(c, p, pl)
 				}
 			})
 		})
@@ -614,6 +1036,132 @@ func (s *desktop) pluginDetailPills(c *ui.Context, p palette, label string, item
 			})
 		}
 	})
+}
+
+func (s *desktop) settingsScriptPluginDetails(c *ui.Context, p palette, pl domain.PluginItem) {
+	idKey := strings.ToLower(strings.TrimSpace(pl.ID))
+	running := s.ext.pluginInvoking[idKey]
+	lastRes, hasRes := s.ext.pluginResults[idKey]
+
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Text(c, s.tr("Entry")+":").FontSize(11).FontWeight(580).TextColor(p.TextMuted).Shrink(0)
+		ui.Text(c, pl.Script.Entry).Font(p.CodeFont).FontSize(11).TextColor(p.Text).SingleLine()
+		ui.Text(c, fmt.Sprintf("%dMB · %dms", pl.Script.MemoryLimitMB, pl.Script.TimeoutMs)).
+			Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+	})
+	if len(pl.Script.Permissions) > 0 {
+		s.pluginDetailPills(c, p, s.tr("Permissions"), pl.Script.Permissions)
+	}
+
+	if len(pl.ScriptCommands) > 0 {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, s.tr("Commands")+":").FontSize(11).FontWeight(580).TextColor(p.TextMuted).Shrink(0)
+			for _, cmdItem := range pl.ScriptCommands {
+				cmd := cmdItem
+				btn := ui.ButtonBase(c.Key("ext-pl-run-cmd-"+pl.Key+"-"+cmd.Name)).Label("/"+cmd.Name).
+					Height(23).Padding(0, 8).Gap(5).Radius(6).AlignItems(ui.Center).
+					Disabled(!pl.Enabled || running).Cursor(ui.CursorPointer).Transition(p.Transition).
+					Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28))
+				if btn.Hovered() && pl.Enabled && !running {
+					btn.BorderColor(p.Accent)
+				}
+				btn.Children(func() {
+					ui.Icon(c, kubai.Zap()).FontSize(10.5).TextColor(p.Accent).Shrink(0)
+					ui.Text(c, "/"+cmd.Name).Font(p.CodeFont).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
+				}).OnClick(func() {
+					s.invokeScriptPlugin(app.InvokePluginParams{
+						PluginID:    pl.ID,
+						Command:     cmd.Name,
+						Worktree:    s.activeExtensionsWorktree(),
+						ProjectPath: s.activeExtensionsProjectPath(),
+					}, nil)
+				})
+			}
+		})
+	}
+
+	if len(pl.ScriptTools) > 0 {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, s.tr("MCP Tools")+":").FontSize(11).FontWeight(580).TextColor(p.TextMuted).Shrink(0)
+			for _, toolItem := range pl.ScriptTools {
+				tool := toolItem
+				btn := ui.ButtonBase(c.Key("ext-pl-run-tool-"+pl.Key+"-"+tool.Name)).Label("plugin_"+tool.Name).
+					Height(23).Padding(0, 8).Gap(5).Radius(6).AlignItems(ui.Center).
+					Disabled(!pl.Enabled || running).Cursor(ui.CursorPointer).Transition(p.Transition).
+					Background(settingsGlassTint(p, 0.46, 0.36)).Border(1, p.BorderSubtle)
+				if btn.Hovered() && pl.Enabled && !running {
+					btn.BorderColor(p.BorderStrong)
+				}
+				btn.Children(func() {
+					ui.Icon(c, kubai.Zap()).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
+					ui.Text(c, "plugin_"+tool.Name).Font(p.CodeFont).FontSize(10.5).TextColor(p.Text).SingleLine()
+				}).OnClick(func() {
+					s.invokeScriptPlugin(app.InvokePluginParams{
+						PluginID:    pl.ID,
+						Tool:        tool.Name,
+						Worktree:    s.activeExtensionsWorktree(),
+						ProjectPath: s.activeExtensionsProjectPath(),
+					}, nil)
+				})
+			}
+		})
+	}
+
+	if hasRes {
+		resCol := p.Success
+		resTxt := fmt.Sprintf(s.tr("OK · %dms"), lastRes.LatencyMs)
+		if !lastRes.OK {
+			resCol = p.Danger
+			resTxt = lastRes.Error
+		} else if lastRes.Text != "" {
+			resTxt += " · " + lastRes.Text
+		} else if lastRes.ValueJSON != "" && lastRes.ValueJSON != "null" {
+			resTxt += " · " + lastRes.ValueJSON
+		}
+		ui.Text(c, resTxt).Font(p.CodeFont).FontSize(11).TextColor(resCol).MaxLines(3)
+	}
+
+	logsOpen := s.ext.pluginLogsOpen[idKey]
+	logs := s.ext.pluginLogs[idKey]
+	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+		lbl := fmt.Sprintf("%s (%d)", s.tr("Console logs"), len(logs))
+		settingsGlassButton(c, p, "ext-pl-logs-toggle-"+pl.Key, lbl, kubai.Terminal(), false, false, false, func() {
+			if s.ext.pluginLogsOpen == nil {
+				s.ext.pluginLogsOpen = map[string]bool{}
+			}
+			next := !logsOpen
+			s.ext.pluginLogsOpen[idKey] = next
+			if next {
+				s.loadPluginLogs(pl.ID, false)
+			}
+		})
+		if logsOpen && len(logs) > 0 {
+			settingsGlassButton(c, p, "ext-pl-logs-clear-"+pl.Key, s.tr("Clear"), kubai.X(), false, false, false, func() {
+				s.loadPluginLogs(pl.ID, true)
+			})
+		}
+	})
+	if logsOpen {
+		ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Gap(3).
+			Background(settingsGlassTint(p, 0.36, 0.32)).Border(1, p.BorderSubtle).Children(func() {
+			if len(logs) == 0 {
+				ui.Text(c, s.tr("No console logs captured yet.")).FontSize(11).TextColor(p.TextSubtle)
+				return
+			}
+			start := max(0, len(logs)-12)
+			for _, entry := range logs[start:] {
+				fg := p.TextMuted
+				switch entry.Level {
+				case "warn":
+					fg = p.Warning
+				case "error":
+					fg = p.Danger
+				}
+				line := fmt.Sprintf("[%s] %s: %s", entry.Timestamp, entry.Level, entry.Message)
+				ui.Text(c, line).Font(p.CodeFont).FontSize(10.5).TextColor(fg).MaxLines(2)
+			}
+		})
+	}
 }
 
 // --- Hooks Sub-Tab UI ---
@@ -730,7 +1278,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 				})
 
 				if hk.Origin != domain.OriginSharedAgents && hk.Origin != domain.OriginProjectAgents {
-					editBtn := ui.ButtonBase(c.Key("ext-hk-edit-" + item.Key)).Label(s.tr("Edit")).
+					editBtn := ui.ButtonBase(c.Key("ext-hk-edit-"+item.Key)).Label(s.tr("Edit")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if editBtn.Hovered() {
 						editBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
@@ -743,7 +1291,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 						s.openHookFormForEdit(hk)
 					})
 
-					delBtn := ui.ButtonBase(c.Key("ext-hk-del-" + item.Key)).Label(s.tr("Remove")).
+					delBtn := ui.ButtonBase(c.Key("ext-hk-del-"+item.Key)).Label(s.tr("Remove")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if delBtn.Hovered() {
 						delBtn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3))
@@ -903,8 +1451,14 @@ func (s *desktop) settingsHostPluginsList(c *ui.Context, p palette, q string, ma
 						if item.Description != "" {
 							ui.Text(c, item.Description).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2)
 						}
-						ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d hooks"), item.SkillCount, item.MCPCount, item.HookCount)).
-							Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						metaLine := fmt.Sprintf(s.tr("%d skills · %d MCP · %d hooks"), item.SkillCount, item.MCPCount, item.HookCount)
+						if len(item.PiNativeExtra) > 0 {
+							metaLine = "Pi: " + strings.Join(item.PiNativeExtra, ", ") + " · " + metaLine
+						}
+						if item.Source != "" {
+							metaLine += " · " + item.Source
+						}
+						ui.Text(c, metaLine).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					})
 					if item.Imported {
 						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {

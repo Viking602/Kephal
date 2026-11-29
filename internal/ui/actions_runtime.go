@@ -111,7 +111,6 @@ func (s *desktop) moveAgentOrder(id string, delta int) {
 }
 
 func (s *desktop) ensureSettingsInit() {
-	rts := domain.RegisteredRuntimes()
 	if s.runtimeSettings.Runtimes == nil {
 		s.runtimeSettings = domain.DefaultRuntimeSettings()
 	}
@@ -119,23 +118,20 @@ func (s *desktop) ensureSettingsInit() {
 		s.settingsDraft = s.runtimeSettings.Clone()
 	}
 	if s.settingsEnvText == nil {
+		rts := domain.RegisteredRuntimes()
 		s.settingsEnvText = make(map[string]string, len(rts))
 		s.syncDraftEnvText()
 	}
-	if s.settingsRuntime == "" && len(rts) > 0 {
-		s.settingsRuntime = rts[0].ID
+	if s.settingsRuntime == "" {
+		if rts := domain.RegisteredRuntimes(); len(rts) > 0 {
+			s.settingsRuntime = rts[0].ID
+		}
 	}
 	if s.settingsDataDir == "" {
 		s.settingsDataDir = s.client.DataDir
 	}
 	if s.installJobs == nil {
 		s.installJobs = make(map[string]app.InstallJob)
-	}
-	if s.installOptions == nil {
-		s.installOptions = make(map[string][]app.InstallOption, len(rts))
-		for _, desc := range rts {
-			s.installOptions[desc.ID] = app.InstallOptionsFor(desc.ID)
-		}
 	}
 }
 
@@ -166,9 +162,9 @@ func (s *desktop) openSettings(tab int, rt string) {
 	s.settingsTitleModelPopOpen = false
 	s.settingsUIFontPopOpen = false
 	s.settingsCodeFontPopOpen = false
+	s.loadInstallStatus()
 	if s.connected {
 		s.loadSettings()
-		s.loadInstallStatus()
 		if s.settingsTab == 4 {
 			s.loadUsageStats()
 		}
@@ -216,19 +212,27 @@ func (s *desktop) loadInstallStatus() {
 	if s.ctx == nil {
 		return
 	}
+	connected, needsOptions := s.connected, s.installOptions == nil
 	go func() {
 		var status app.InstallStatusResponse
-		err := s.client.Call(s.ctx, "runtime.install.status", "", nil, &status)
+		hasStatus := connected && s.client.Call(s.ctx, "runtime.install.status", "", nil, &status) == nil
+		if needsOptions && len(status.Options) == 0 {
+			rts := domain.RegisteredRuntimes()
+			status.Options = make(map[string][]app.InstallOption, len(rts))
+			for _, desc := range rts {
+				status.Options[desc.ID] = app.InstallOptionsFor(desc.ID)
+			}
+		}
 		s.post(func() {
-			if err != nil {
+			if len(status.Options) > 0 && (hasStatus || s.installOptions == nil) {
+				s.installOptions = status.Options
+			}
+			if !hasStatus {
 				return
 			}
 			s.ensureSettingsInit()
 			wasRunning := s.anyInstallRunning()
 			s.installJobs = status.Jobs
-			if len(status.Options) > 0 {
-				s.installOptions = status.Options
-			}
 			nowRunning := s.anyInstallRunning()
 			if nowRunning {
 				s.ensureInstallPoll()
@@ -388,17 +392,23 @@ func (s *desktop) loadSettings() {
 				return
 			}
 			dirty := s.settingsLoaded && s.settingsDirty()
+			mpDirty := s.settingsLoaded && s.modelProvidersDirty()
 			s.runtimeSettings = state.Settings.Clone()
+			s.mp.codexHostAuth = state.CodexAuth
 			if state.DataDir != "" {
 				s.settingsDataDir = state.DataDir
 			}
 			s.settingsLoaded = true
-			if !dirty {
+			if !dirty && !mpDirty {
 				s.settingsDraft = s.runtimeSettings.Clone()
 				s.syncDraftEnvText()
 			} else {
 				s.settingsDraft.TitleGenerator = s.runtimeSettings.TitleGenerator
 				s.settingsDraft.CLITerminal = s.runtimeSettings.CLITerminal
+				if !mpDirty {
+					s.settingsDraft.ModelProviders = s.runtimeSettings.Clone().ModelProviders
+					s.settingsDraft.BridgeCodexToPi = s.runtimeSettings.Clone().BridgeCodexToPi
+				}
 			}
 			if !s.cliTerm.saving {
 				cfg := domain.NormalizeCLITerminalConfig(s.runtimeSettings.CLITerminal)
@@ -475,12 +485,238 @@ func (s *desktop) saveRuntimeSettings() {
 		}
 		s.runtimeSettings = state.Settings.Clone()
 		s.settingsDraft = state.Settings.Clone()
+		s.mp.codexHostAuth = state.CodexAuth
 		s.syncDraftEnvText()
 		s.settingsSaved = true
 		s.settingsErr = ""
 		s.pushSaveToast(s.tr("Saved and applied to daemon"))
 		s.probe()
 	})
+}
+
+func (s *desktop) modelProvidersDirty() bool {
+	s.ensureSettingsInit()
+	if s.runtimeSettings.IsCodexPiBridgeEnabled() != s.settingsDraft.IsCodexPiBridgeEnabled() {
+		return true
+	}
+	return !reflect.DeepEqual(s.runtimeSettings.ModelProviders, s.settingsDraft.ModelProviders)
+}
+
+func (s *desktop) resetModelProvidersDraft() {
+	s.ensureSettingsInit()
+	cp := s.runtimeSettings.Clone()
+	s.settingsDraft.ModelProviders = cp.ModelProviders
+	s.settingsDraft.BridgeCodexToPi = cp.BridgeCodexToPi
+	s.mp.fetched = nil
+	s.mp.fetchErr = ""
+	s.pushInfoToast(s.tr("Reverted unsaved model provider changes"))
+}
+
+func (s *desktop) saveModelProvidersDraft() {
+	s.ensureSettingsInit()
+	next := s.runtimeSettings.Clone()
+	draft := s.settingsDraft.Clone()
+	next.ModelProviders = draft.ModelProviders
+	next.BridgeCodexToPi = draft.BridgeCodexToPi
+	clean, err := app.ValidateRuntimeSettings(next)
+	if err != nil {
+		s.pushWarningToast(err.Error())
+		return
+	}
+	if s.writes == nil {
+		s.runtimeSettings = clean.Clone()
+		s.settingsDraft.ModelProviders = clean.Clone().ModelProviders
+		s.settingsDraft.BridgeCodexToPi = clean.Clone().BridgeCodexToPi
+		s.pushSaveToast(s.tr("Model providers saved"))
+		return
+	}
+	s.settingsSaving = true
+	var state app.SettingsState
+	s.callQuiet("settings.save", clean, &state, func(err error) {
+		s.settingsSaving = false
+		if err != nil {
+			s.pushErrorToast(err.Error())
+			return
+		}
+		saved := state.Settings.Clone()
+		s.runtimeSettings = saved
+		s.settingsDraft.ModelProviders = saved.Clone().ModelProviders
+		s.settingsDraft.BridgeCodexToPi = saved.Clone().BridgeCodexToPi
+		s.mp.codexHostAuth = state.CodexAuth
+		s.pushSaveToast(s.tr("Model providers saved"))
+		s.hydrateModelCatalogNow()
+	})
+}
+
+func (s *desktop) hydrateModelCatalogNow() {
+	if !s.connected || s.closing.Load() || s.ctx == nil {
+		return
+	}
+	go func() {
+		var cached map[string]agent.Info
+		if err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{CachedOnly: true}, &cached); err == nil && len(cached) > 0 {
+			s.post(func() {
+				if s.probes == nil {
+					s.probes = make(map[string]agent.Info, len(cached))
+				}
+				for k, v := range cached {
+					s.probes[k] = v
+				}
+				s.runtimeCmdProbeGen++
+			})
+		}
+	}()
+	s.probeRuntimesWith(domain.CustomProviderRuntimeIDs(), false)
+}
+
+func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
+	if s.mp.fetching {
+		return
+	}
+	if !s.connected || s.ctx == nil {
+		s.mp.fetchErr = s.tr("Daemon is not connected.")
+		return
+	}
+	s.mp.fetching = true
+	s.mp.fetchErr = ""
+	s.mp.fetched = nil
+	s.mp.fetchFilter = ""
+	req := app.FetchProviderModelsParams{
+		API:     prov.API,
+		BaseURL: prov.BaseURL,
+		APIKey:  prov.APIKey,
+		Headers: prov.Headers,
+	}
+	go func() {
+		var res app.FetchProviderModelsResult
+		ctx, cancel := context.WithTimeout(s.ctx, 14*time.Second)
+		err := s.client.Call(ctx, "providers.fetch_models", "", req, &res)
+		cancel()
+		s.post(func() {
+			s.mp.fetching = false
+			if err != nil {
+				s.mp.fetchErr = err.Error()
+				return
+			}
+			if res.Error != "" {
+				s.mp.fetchErr = res.Error
+				return
+			}
+			s.mp.fetched = res.Models
+		})
+	}()
+}
+
+func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, forWizard bool) {
+	if s.mp.testing {
+		return
+	}
+	if !s.connected || s.ctx == nil {
+		res := &app.TestProviderConnectionResult{OK: false, Error: s.tr("Daemon is not connected.")}
+		if forWizard {
+			s.mp.wizTestResult = res
+		} else {
+			s.mp.testResult = res
+		}
+		return
+	}
+	s.mp.testing = true
+	if forWizard {
+		s.mp.wizTestResult = nil
+	} else {
+		s.mp.testResult = nil
+	}
+	req := app.TestProviderConnectionParams{
+		API:     prov.API,
+		BaseURL: prov.BaseURL,
+		APIKey:  prov.APIKey,
+		Headers: prov.Headers,
+	}
+	go func() {
+		var res app.TestProviderConnectionResult
+		ctx, cancel := context.WithTimeout(s.ctx, 14*time.Second)
+		err := s.client.Call(ctx, "providers.test_connection", "", req, &res)
+		cancel()
+		s.post(func() {
+			s.mp.testing = false
+			if err != nil {
+				res = app.TestProviderConnectionResult{OK: false, Error: err.Error()}
+			}
+			cp := res
+			if forWizard {
+				s.mp.wizTestResult = &cp
+			} else {
+				s.mp.testResult = &cp
+			}
+		})
+	}()
+}
+
+func (s *desktop) fetchWizardModels(prov domain.CustomModelProvider) {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.mp.wizFetching = true
+	s.mp.wizFetchErr = ""
+	req := app.FetchProviderModelsParams{
+		API:     prov.API,
+		BaseURL: prov.BaseURL,
+		APIKey:  prov.APIKey,
+		Headers: prov.Headers,
+	}
+	go func() {
+		var res app.FetchProviderModelsResult
+		ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
+		err := s.client.Call(ctx, "providers.fetch_models", "", req, &res)
+		cancel()
+		s.post(func() {
+			s.mp.wizFetching = false
+			if err != nil {
+				s.mp.wizFetchErr = err.Error()
+				return
+			}
+			if res.Error != "" {
+				s.mp.wizFetchErr = res.Error
+				return
+			}
+			s.mergeWizardFetchedModels(res.Models)
+		})
+	}()
+}
+
+func (s *desktop) detectLocalMagpieAsync() {
+	if s.mp.magpieDetecting {
+		return
+	}
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	s.mp.magpieDetecting = true
+	go func() {
+		var status app.MagpieStatus
+		ctx, cancel := context.WithTimeout(s.ctx, 2500*time.Millisecond)
+		err := s.client.Call(ctx, "providers.detect_magpie", "", nil, &status)
+		cancel()
+		s.post(func() {
+			s.mp.magpieDetecting = false
+			s.mp.magpieProbed = true
+			if err != nil {
+				if s.mp.magpieStatus == nil {
+					s.mp.magpieStatus = &app.MagpieStatus{
+						BaseURL: "http://127.0.0.1:3425",
+						Error:   err.Error(),
+					}
+				} else {
+					cp := *s.mp.magpieStatus
+					cp.Error = err.Error()
+					s.mp.magpieStatus = &cp
+				}
+				return
+			}
+			cp := status
+			s.mp.magpieStatus = &cp
+		})
+	}()
 }
 
 func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {

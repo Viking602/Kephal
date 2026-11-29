@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -89,6 +90,35 @@ func TestRightPanelFirstOpenCindyT3LauncherTabsAndExpand(t *testing.T) {
 	settleFrames(t, tester, 350*time.Millisecond)
 	if s.page != wsPageFiles {
 		t.Fatalf("expected wsPageFiles after clicking 文件浏览器, got %d", s.page)
+	}
+
+	// Open Terminal from right-panel launcher -> opens directly as a right-panel tab
+	// instead of toggling the bottom drawer.
+	mustClick(t, tester, "打开面板")
+	settleFrames(t, tester, 350*time.Millisecond)
+	mustClick(t, tester, "终端")
+	settleFrames(t, tester, 350*time.Millisecond)
+	if s.page != wsPageTerminal {
+		t.Fatalf("expected wsPageTerminal in right panel after clicking 终端, got %d", s.page)
+	}
+	if len(s.wsOpenTabs) != 2 || s.wsOpenTabs[1] != wsPageTerminal {
+		t.Fatalf("expected Terminal added as right-panel tab alongside Files, got %v", s.wsOpenTabs)
+	}
+	if s.prefs.ShowChecks {
+		t.Fatalf("expected bottom drawer to stay closed when opening Terminal in right panel")
+	}
+	if !tester.HasText("打开终端") {
+		t.Fatalf("expected right-panel terminal view rendered, visible: %v", tester.Texts())
+	}
+
+	// Moving Terminal to bottom closes the right-panel Terminal tab and activates bottom terminal.
+	mustClick(t, tester, "移到底部")
+	settleFrames(t, tester, 350*time.Millisecond)
+	if !s.prefs.ShowChecks || s.prefs.BottomTab != 1 {
+		t.Fatalf("expected bottom terminal active after clicking 移到底部 (show=%v tab=%d)", s.prefs.ShowChecks, s.prefs.BottomTab)
+	}
+	if s.page == wsPageTerminal {
+		t.Fatalf("expected right-panel Terminal tab closed after moving to bottom, tabs=%v", s.wsOpenTabs)
 	}
 }
 
@@ -536,6 +566,54 @@ func TestWorkspacePRAndIssueLoadingAndEmptyStates(t *testing.T) {
 	pv.gh.stopWatch()
 }
 
+func TestWorkspaceLauncherOpeningStartsGradually(t *testing.T) {
+	for _, width := range []int{1560, 1050} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Appearance = "light"
+			s.prefs.Sidebar = 240
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.prefs.Wallpaper = wallpaperPresetRef("celestial-bloom")
+			s.snapshot.Approvals = nil
+			s.snapshot.Runs = nil
+			tt := ui.NewTester(s.view, width, 850)
+			settleFrames(t, tt, 600*time.Millisecond)
+			closed := tt.Image()
+			closedInput, _ := tt.Find(s.tr("Message"))
+			if err := tt.Click(s.tr("Toggle workspace panel")); err != nil {
+				t.Fatal(err)
+			}
+			first := tt.Image()
+			tt.Advance(96 * time.Millisecond)
+			mid := tt.Image()
+			midInput, _ := tt.Find(s.tr("Message"))
+			settleFrames(t, tt, 600*time.Millisecond)
+			opened := tt.Image()
+			if !s.prefs.ShowWorkspace || s.page != wsPageLauncher || !tt.HasText(s.tr("Review & diff")) || tt.FramePending() {
+				t.Fatal("workspace launcher did not settle after opening")
+			}
+			saveShotIfRequested(t, fmt.Sprintf("workspace-%d-closed", width), closed)
+			saveShotIfRequested(t, fmt.Sprintf("workspace-%d-opening", width), first)
+			saveShotIfRequested(t, fmt.Sprintf("workspace-%d-mid", width), mid)
+			saveShotIfRequested(t, fmt.Sprintf("workspace-%d-open", width), opened)
+			fullChange := avgRegionRGBDiff(closed, opened, width-248, 120, width-32, 650, 3)
+			firstChange := avgRegionRGBDiff(closed, first, width-248, 120, width-32, 650, 3)
+			midChange := avgRegionRGBDiff(closed, mid, width-248, 120, width-32, 650, 3)
+			midToOpen := avgRegionRGBDiff(mid, opened, width-248, 120, width-32, 650, 3)
+			if fullChange < 3 || firstChange > fullChange*0.35 || midChange < firstChange+1 || midToOpen < 2 {
+				t.Fatalf("workspace should ease in from the first frame, RGB change first=%.2f middle=%.2f settled=%.2f", firstChange, midChange, fullChange)
+			}
+			if !s.workbench.wsOverlayOpen {
+				openInput, _ := tt.Find(s.tr("Message"))
+				if midInput.X <= openInput.X+1 || midInput.X >= closedInput.X-1 {
+					t.Fatalf("conversation should yield space during opening: closed=%.1f middle=%.1f open=%.1f", closedInput.X, midInput.X, openInput.X)
+				}
+			}
+		})
+	}
+}
+
 func TestWorkspaceTogglePreservesMainIslandWithoutFlashOrRemount(t *testing.T) {
 	setup := func(sidebarW float32) *desktop {
 		s := demoDesktop()
@@ -587,6 +665,7 @@ func TestWorkspaceTogglePreservesMainIslandWithoutFlashOrRemount(t *testing.T) {
 	if tester.FramePending() {
 		t.Fatal("expected 0 FPS after workspace open settles")
 	}
+	openInput, _ := tester.Find(s.tr("Message"))
 
 	if err := tester.Click(s.tr("Toggle workspace panel")); err != nil {
 		t.Fatalf("click topbar workspace toggle to close: %v", err)
@@ -595,8 +674,13 @@ func TestWorkspaceTogglePreservesMainIslandWithoutFlashOrRemount(t *testing.T) {
 	if s.prefs.ShowWorkspace {
 		t.Fatal("expected workspace panel to close after second topbar toggle click")
 	}
+	firstClosedFrame := tester.Image()
+	var midCloseInput ui.Rect
 	for frame := range 25 {
 		tester.Advance(16 * time.Millisecond)
+		if frame == 4 {
+			midCloseInput, _ = tester.Find(s.tr("Message"))
+		}
 		if s.workbench.wsOverlayOpen {
 			t.Fatalf("frame %d (wide close): unexpected overlay scrim during docked close", frame)
 		}
@@ -607,6 +691,14 @@ func TestWorkspaceTogglePreservesMainIslandWithoutFlashOrRemount(t *testing.T) {
 	settleFrames(t, tester, 600*time.Millisecond)
 	if tester.FramePending() {
 		t.Fatal("expected 0 FPS after workspace close settles")
+	}
+	settledClosedFrame := tester.Image()
+	if diff := avgRegionRGBDiff(firstClosedFrame, settledClosedFrame, 1110, 110, 1400, 270, 3); diff < 2 {
+		t.Fatalf("workspace vanished without playing its exit (RGB difference %.2f)", diff)
+	}
+	closedInput, _ := tester.Find(s.tr("Message"))
+	if midCloseInput.X <= openInput.X+1 || midCloseInput.X >= closedInput.X-1 {
+		t.Fatalf("conversation should regain space during dismissal: open=%.1f middle=%.1f closed=%.1f", openInput.X, midCloseInput.X, closedInput.X)
 	}
 
 	// 2. Medium desktop (1160x760 with 260px sidebar): opening and closing workspace yields the
@@ -748,5 +840,27 @@ func TestWorkspaceOverlayDoesNotOverflowWhenCollapsingSidebar(t *testing.T) {
 	}
 	if !s.workbench.wsOverlayOpen {
 		t.Fatal("expected workspace to return to overlay mode once expanded sidebar settles")
+	}
+
+	if err := tt.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("close overlay workspace: %v", err)
+	}
+	firstClose := tt.Image()
+	for range 5 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	midClose := tt.Image()
+	if !s.workbench.wsOverlayOpen {
+		t.Fatal("expected the overlay workspace to still be sliding out mid-dismissal")
+	}
+	settleFrames(t, tt, 600*time.Millisecond)
+	if s.workbench.wsOverlayOpen || tt.FramePending() {
+		t.Fatal("expected the overlay workspace to clear and stop drawing after dismissal")
+	}
+	if diff := avgRegionRGBDiff(firstClose, midClose, 650, 110, 980, 290, 3); diff < 2 {
+		t.Fatalf("expected the overlay workspace to move while closing (RGB difference %.2f)", diff)
+	}
+	if diff := avgRegionRGBDiff(midClose, tt.Image(), winW-9, 110, winW, 290, 1); diff > 1.5 {
+		t.Fatalf("overlay workspace painted outside the stage while closing (RGB difference %.2f)", diff)
 	}
 }

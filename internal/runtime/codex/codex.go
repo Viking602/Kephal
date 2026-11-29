@@ -81,6 +81,18 @@ func hasExplicitReasoningSummary(extraArgs string) bool {
 // BuildArgs returns the structured CLI arguments and JSON-RPC thread params
 // for launching Codex app-server under the given thread and runtime config.
 func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess) ([]string, map[string]any, error) {
+	return BuildArgsWithProviders(t, cfg, tool, nil)
+}
+
+// BuildArgsWithProviders extends BuildArgs with custom OpenAI-compatible model provider
+// routing (`-c model_provider=vortex_<slug>` and upstream model ID resolution).
+func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess, providers []domain.CustomModelProvider) ([]string, map[string]any, error) {
+	resolvedModel := strings.TrimSpace(t.Model)
+	if resolvedModel == "" {
+		resolvedModel = strings.TrimSpace(cfg.Model)
+	}
+	customProv, customEntry, isCustom := domain.ResolveCustomModel(providers, "codex", resolvedModel)
+
 	if t.Role == "title" {
 		args := []string{
 			"app-server", "--listen", "stdio://",
@@ -100,12 +112,12 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 		if t.Worktree != "" {
 			params["cwd"] = t.Worktree
 		}
-		model := strings.TrimSpace(t.Model)
-		if model == "" {
-			model = strings.TrimSpace(cfg.Model)
-		}
-		if model != "" {
-			params["model"] = model
+		if isCustom {
+			cfgKey, _ := domain.CodexProviderConfigKey(customProv.ID)
+			args = append(args, "-c", "model_provider="+cfgKey)
+			params["model"] = customEntry.ID
+		} else if resolvedModel != "" {
+			params["model"] = resolvedModel
 		}
 		return args, params, nil
 	}
@@ -114,7 +126,11 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 	effort := domain.EffectiveEffort(t.Effort, cfg.Effort)
 	tier := domain.EffectiveServiceTier(t.ServiceTier, cfg.ServiceTier)
 	args := []string{"app-server", "--listen", "stdio://"}
-	if mode == domain.ModeFullAccess {
+	if isCustom {
+		cfgKey, _ := domain.CodexProviderConfigKey(customProv.ID)
+		args = append(args, "-c", "model_provider="+cfgKey)
+	}
+	if t.Role != "subagent-readonly" && mode == domain.ModeFullAccess {
 		args = append(args, "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access")
 	}
 	if effort != "" {
@@ -146,38 +162,56 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 		return nil, nil, err
 	}
 	args = append(args, extra...)
+	if t.Role == "subagent-readonly" {
+		// Enforce read-only policy after ExtraArgs so user overrides cannot escalate subagents;
+		// on Windows an isolated CODEX_HOME without windows.sandbox enabled blocks even read-only shell commands.
+		args = append(args, "-c", "approval_policy=never", "-c", "sandbox_mode=read-only")
+		if goruntime.GOOS == "windows" {
+			args = append(args, "-c", "windows.sandbox=unelevated")
+		}
+	}
 
 	params := map[string]any{}
 	if t.Worktree != "" {
 		params["cwd"] = t.Worktree
 	}
-	switch mode {
-	case domain.ModeFullAccess:
+	if t.Role == "subagent-readonly" {
 		params["approvalPolicy"] = "never"
-		params["sandbox"] = "danger-full-access"
-	case domain.ModeAuto:
-		params["approvalPolicy"] = "on-request"
-		params["approvalsReviewer"] = "auto_review"
-		params["sandbox"] = "workspace-write"
-	case domain.ModeAutoAcceptEdits:
-		params["approvalPolicy"] = "on-request"
-		params["approvalsReviewer"] = "user"
-		params["sandbox"] = "workspace-write"
-	default: // ModeApprovalRequired
-		params["approvalPolicy"] = "untrusted"
-		params["approvalsReviewer"] = "user"
 		params["sandbox"] = "read-only"
+	} else {
+		switch mode {
+		case domain.ModeFullAccess:
+			params["approvalPolicy"] = "never"
+			params["sandbox"] = "danger-full-access"
+		case domain.ModeAuto:
+			params["approvalPolicy"] = "on-request"
+			params["approvalsReviewer"] = "auto_review"
+			params["sandbox"] = "workspace-write"
+		case domain.ModeAutoAcceptEdits:
+			params["approvalPolicy"] = "on-request"
+			params["approvalsReviewer"] = "user"
+			params["sandbox"] = "workspace-write"
+		default: // ModeApprovalRequired
+			params["approvalPolicy"] = "untrusted"
+			params["approvalsReviewer"] = "user"
+			params["sandbox"] = "read-only"
+		}
 	}
 	if t.ProviderID != "" {
 		params["threadId"] = t.ProviderID
 		params["excludeTurns"] = true
 	}
-	model := strings.TrimSpace(t.Model)
-	if model == "" {
-		model = strings.TrimSpace(cfg.Model)
-	}
-	if model != "" {
-		params["model"] = model
+	if isCustom {
+		params["model"] = customEntry.ID
+		ctxWin := t.ContextWindow
+		if ctxWin <= 0 && customEntry.ContextWindow > 0 {
+			ctxWin = customEntry.ContextWindow
+		}
+		if ctxWin > 0 {
+			params["config"] = map[string]any{"model_context_window": ctxWin}
+		}
+	} else if resolvedModel != "" {
+		params["model"] = resolvedModel
 		if t.Runtime == "codex" && t.ContextWindow > 0 {
 			params["config"] = map[string]any{"model_context_window": t.ContextWindow}
 		}
@@ -1273,9 +1307,19 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if err != nil {
 		return fail(err)
 	}
-	args, params, err := BuildArgs(spec.Thread, spec.Config, spec.Tools)
+	args, params, err := BuildArgsWithProviders(spec.Thread, spec.Config, spec.Tools, spec.ModelProviders)
 	if err != nil {
 		return fail(err)
+	}
+	// Preserve Vortex's qualified `<providerID>/<modelID>` label in Bound() when executing a
+	// custom provider model so multi-provider threads keep their exact provider routing across turns.
+	selectedModel := strings.TrimSpace(spec.Thread.Model)
+	if selectedModel == "" {
+		selectedModel = strings.TrimSpace(spec.Config.Model)
+	}
+	customBoundModel := ""
+	if prov, entry, ok := domain.ResolveCustomModel(spec.ModelProviders, "codex", selectedModel); ok {
+		customBoundModel = domain.CustomModelQualifiedID(prov.ID, entry.ID)
 	}
 	cfgForEnv := spec.Config
 	applyProfile := spec.Profile != nil && (len(spec.Profile.ExtraArgs) > 0 || len(spec.Profile.Env) > 0)
@@ -1372,7 +1416,9 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		if reused && spec.Thread.ProviderID != "" && srv.loadedThreadID == spec.Thread.ProviderID && srv.loadedThreadSig == threadSig {
 			boundID = srv.loadedThreadID
 			boundModel = srv.loadedModel
-			if model, ok := params["model"].(string); ok && model != "" {
+			if customBoundModel != "" {
+				boundModel = customBoundModel
+			} else if model, ok := params["model"].(string); ok && model != "" {
 				boundModel = model
 			}
 		} else {
@@ -1408,6 +1454,10 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 			srv.loadedModel = thread.Model
 			boundID = thread.Thread.ID
 			boundModel = thread.Model
+			if customBoundModel != "" {
+				boundModel = customBoundModel
+				srv.loadedModel = customBoundModel
+			}
 			if !reused {
 				if err := sink.Bound(boundID, boundModel); err != nil {
 					releaseServer(srv, false)

@@ -6,10 +6,50 @@ import (
 	"sync"
 )
 
+// ProviderConfigMode describes how a coding agent runtime consumes custom
+// third-party model providers configured in Vortex.
+type ProviderConfigMode string
+
+const (
+	ProviderConfigNone         ProviderConfigMode = ""
+	ProviderConfigModelsJSON   ProviderConfigMode = "models_json"
+	ProviderConfigTOMLProvider ProviderConfigMode = "toml_provider"
+	ProviderConfigRPCSession   ProviderConfigMode = "rpc_session"
+	ProviderConfigEnvOverride  ProviderConfigMode = "env_override"
+)
+
+// CustomProviderCapability declares custom third-party provider support,
+// compatible wire protocols, and execution mechanism for an agent runtime.
+type CustomProviderCapability struct {
+	SupportedAPIs     []ProviderAPI      `json:"supported_apis,omitempty"`
+	BridgedAPIs       []ProviderAPI      `json:"bridged_apis,omitempty"`
+	ConfigMode        ProviderConfigMode `json:"config_mode,omitempty"`
+	SupportsCodexSync bool               `json:"supports_codex_sync,omitempty"`
+}
+
+// QuotaSyncMode describes how an agent runtime obtains first-party subscription quota state.
+type QuotaSyncMode string
+
+const (
+	QuotaSyncNone    QuotaSyncMode = ""
+	QuotaSyncActive  QuotaSyncMode = "active"
+	QuotaSyncPassive QuotaSyncMode = "passive"
+)
+
+// SubscriptionQuotaCapability declares whether an agent runtime supports first-party
+// subscription plans and quota reporting, and how quota refreshes behave.
+type SubscriptionQuotaCapability struct {
+	SyncMode        QuotaSyncMode `json:"sync_mode,omitempty"`
+	ManualRefresh   bool          `json:"manual_refresh,omitempty"`
+	RequirePlanMeta bool          `json:"require_plan_meta,omitempty"`
+}
+
 // RuntimeCapabilities declares optional features supported by an agent runtime.
 type RuntimeCapabilities struct {
-	SpeedTiers   bool `json:"speed_tiers,omitempty"`
-	MidTurnSteer bool `json:"mid_turn_steer,omitempty"`
+	SpeedTiers        bool                         `json:"speed_tiers,omitempty"`
+	MidTurnSteer      bool                         `json:"mid_turn_steer,omitempty"`
+	CustomProviders   *CustomProviderCapability    `json:"custom_providers,omitempty"`
+	SubscriptionQuota *SubscriptionQuotaCapability `json:"subscription_quota,omitempty"`
 }
 
 // RuntimeDescriptor describes a registered coding agent runtime in display order.
@@ -28,6 +68,36 @@ func huePtr(h int) *int {
 	return &v
 }
 
+func cloneCustomProviderCap(cap *CustomProviderCapability) *CustomProviderCapability {
+	if cap == nil {
+		return nil
+	}
+	return &CustomProviderCapability{
+		SupportedAPIs:     slices.Clone(cap.SupportedAPIs),
+		BridgedAPIs:       slices.Clone(cap.BridgedAPIs),
+		ConfigMode:        cap.ConfigMode,
+		SupportsCodexSync: cap.SupportsCodexSync,
+	}
+}
+
+func cloneSubscriptionQuotaCap(cap *SubscriptionQuotaCapability) *SubscriptionQuotaCapability {
+	if cap == nil {
+		return nil
+	}
+	cp := *cap
+	return &cp
+}
+
+func cloneRuntimeDescriptor(d RuntimeDescriptor) RuntimeDescriptor {
+	if d.BrandHue != nil {
+		h := *d.BrandHue
+		d.BrandHue = &h
+	}
+	d.Capabilities.CustomProviders = cloneCustomProviderCap(d.Capabilities.CustomProviders)
+	d.Capabilities.SubscriptionQuota = cloneSubscriptionQuotaCap(d.Capabilities.SubscriptionQuota)
+	return d
+}
+
 var (
 	runtimeRegistryMu sync.RWMutex
 	runtimeRegistry   = []RuntimeDescriptor{
@@ -40,6 +110,14 @@ var (
 			Capabilities: RuntimeCapabilities{
 				SpeedTiers:   true,
 				MidTurnSteer: true,
+				CustomProviders: &CustomProviderCapability{
+					SupportedAPIs: []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions},
+					BridgedAPIs:   []ProviderAPI{ProviderAPIOpenAICompletions},
+					ConfigMode:    ProviderConfigTOMLProvider,
+				},
+				SubscriptionQuota: &SubscriptionQuotaCapability{
+					SyncMode: QuotaSyncActive,
+				},
 			},
 		},
 		{
@@ -48,6 +126,16 @@ var (
 			Short:    "Claude",
 			BrandHue: huePtr(18),
 			LogoSlug: "claude",
+			Capabilities: RuntimeCapabilities{
+				CustomProviders: &CustomProviderCapability{
+					SupportedAPIs: []ProviderAPI{ProviderAPIAnthropic},
+					ConfigMode:    ProviderConfigEnvOverride,
+				},
+				SubscriptionQuota: &SubscriptionQuotaCapability{
+					SyncMode:        QuotaSyncPassive,
+					RequirePlanMeta: true,
+				},
+			},
 		},
 		{
 			ID:       "agy",
@@ -57,6 +145,43 @@ var (
 			LogoSlug: "antigravity",
 			Capabilities: RuntimeCapabilities{
 				MidTurnSteer: true,
+				SubscriptionQuota: &SubscriptionQuotaCapability{
+					SyncMode:      QuotaSyncActive,
+					ManualRefresh: true,
+				},
+			},
+		},
+		{
+			ID:       "pi",
+			Name:     "Pi",
+			Short:    "Pi",
+			BrandHue: huePtr(288),
+			LogoSlug: "pi",
+			Capabilities: RuntimeCapabilities{
+				MidTurnSteer: true,
+				CustomProviders: &CustomProviderCapability{
+					SupportedAPIs:     []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIGoogle},
+					ConfigMode:        ProviderConfigModelsJSON,
+					SupportsCodexSync: true,
+				},
+			},
+		},
+		{
+			ID:       "dim",
+			Name:     "DimAgent",
+			Short:    "Dim",
+			BrandHue: huePtr(138),
+			LogoSlug: "dim",
+			Capabilities: RuntimeCapabilities{
+				MidTurnSteer: true,
+				CustomProviders: &CustomProviderCapability{
+					SupportedAPIs: []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIGoogle, ProviderAPIAnthropic},
+					ConfigMode:    ProviderConfigRPCSession,
+				},
+				SubscriptionQuota: &SubscriptionQuotaCapability{
+					SyncMode:      QuotaSyncActive,
+					ManualRefresh: true,
+				},
 			},
 		},
 	}
@@ -68,11 +193,7 @@ func RegisteredRuntimes() []RuntimeDescriptor {
 	defer runtimeRegistryMu.RUnlock()
 	out := make([]RuntimeDescriptor, len(runtimeRegistry))
 	for i, d := range runtimeRegistry {
-		if d.BrandHue != nil {
-			h := *d.BrandHue
-			d.BrandHue = &h
-		}
-		out[i] = d
+		out[i] = cloneRuntimeDescriptor(d)
 	}
 	return out
 }
@@ -98,11 +219,7 @@ func RuntimeByID(id string) (RuntimeDescriptor, bool) {
 	defer runtimeRegistryMu.RUnlock()
 	for _, d := range runtimeRegistry {
 		if d.ID == norm {
-			if d.BrandHue != nil {
-				h := *d.BrandHue
-				d.BrandHue = &h
-			}
-			return d, true
+			return cloneRuntimeDescriptor(d), true
 		}
 	}
 	return RuntimeDescriptor{}, false
@@ -131,6 +248,121 @@ func RuntimeSupportsSteer(id string) bool {
 	return false
 }
 
+// CustomProviderRuntimes returns all registered runtimes that support at least
+// one custom third-party model provider wire protocol, preserving registry order.
+func CustomProviderRuntimes() []RuntimeDescriptor {
+	runtimeRegistryMu.RLock()
+	defer runtimeRegistryMu.RUnlock()
+	var out []RuntimeDescriptor
+	for _, d := range runtimeRegistry {
+		if d.Capabilities.CustomProviders != nil && len(d.Capabilities.CustomProviders.SupportedAPIs) > 0 {
+			out = append(out, cloneRuntimeDescriptor(d))
+		}
+	}
+	return out
+}
+
+// CustomProviderRuntimeIDs returns the ordered IDs of runtimes supporting custom providers.
+func CustomProviderRuntimeIDs() []string {
+	rts := CustomProviderRuntimes()
+	out := make([]string, len(rts))
+	for i, d := range rts {
+		out[i] = d.ID
+	}
+	return out
+}
+
+// RuntimesSupportingProviderAPI returns all registered runtimes capable of
+// executing custom providers using wire protocol api, preserving registry order.
+func RuntimesSupportingProviderAPI(api ProviderAPI) []RuntimeDescriptor {
+	norm := NormalizeProviderAPI(api)
+	runtimeRegistryMu.RLock()
+	defer runtimeRegistryMu.RUnlock()
+	var out []RuntimeDescriptor
+	for _, d := range runtimeRegistry {
+		if _, ok := ResolveProviderAPIForCap(norm, d.Capabilities.CustomProviders); ok {
+			out = append(out, cloneRuntimeDescriptor(d))
+		}
+	}
+	return out
+}
+
+// RuntimeIDsSupportingProviderAPI returns the ordered IDs of runtimes capable of
+// executing custom providers using wire protocol api.
+func RuntimeIDsSupportingProviderAPI(api ProviderAPI) []string {
+	rts := RuntimesSupportingProviderAPI(api)
+	out := make([]string, len(rts))
+	for i, d := range rts {
+		out[i] = d.ID
+	}
+	return out
+}
+
+// RuntimeCustomProviderCap returns a deep-cloned custom provider capability
+// descriptor for runtime id if registered and eligible.
+func RuntimeCustomProviderCap(id string) (*CustomProviderCapability, bool) {
+	desc, ok := RuntimeByID(id)
+	if !ok || desc.Capabilities.CustomProviders == nil || len(desc.Capabilities.CustomProviders.SupportedAPIs) == 0 {
+		return nil, false
+	}
+	return cloneCustomProviderCap(desc.Capabilities.CustomProviders), true
+}
+
+// RuntimeNeedsProviderBridge reports whether runtime id requires Vortex's local
+// loopback proxy translation to execute custom provider wire protocol api.
+func RuntimeNeedsProviderBridge(id string, api ProviderAPI) bool {
+	cap, ok := RuntimeCustomProviderCap(id)
+	if !ok {
+		return false
+	}
+	effAPI, resolved := ResolveProviderAPIForCap(api, cap)
+	if !resolved {
+		return false
+	}
+	return slices.Contains(cap.BridgedAPIs, effAPI)
+}
+
+// RuntimeProviderConfigMode returns the custom provider configuration delivery
+// mechanism declared by runtime id.
+func RuntimeProviderConfigMode(id string) ProviderConfigMode {
+	cap, ok := RuntimeCustomProviderCap(id)
+	if !ok {
+		return ProviderConfigNone
+	}
+	return cap.ConfigMode
+}
+
+// RuntimeSubscriptionQuotaCap returns a cloned subscription/quota capability descriptor
+// when runtime id declares support for first-party account subscriptions.
+func RuntimeSubscriptionQuotaCap(id string) (*SubscriptionQuotaCapability, bool) {
+	desc, ok := RuntimeByID(id)
+	if !ok || desc.Capabilities.SubscriptionQuota == nil || desc.Capabilities.SubscriptionQuota.SyncMode == QuotaSyncNone {
+		return nil, false
+	}
+	return cloneSubscriptionQuotaCap(desc.Capabilities.SubscriptionQuota), true
+}
+
+// RuntimeSupportsSubscriptionQuota reports whether runtime id supports first-party
+// subscription plans and quota visibility.
+func RuntimeSupportsSubscriptionQuota(id string) bool {
+	_, ok := RuntimeSubscriptionQuotaCap(id)
+	return ok
+}
+
+// RuntimeSupportsActiveQuotaSync reports whether runtime id actively refreshes
+// quota via runtime probes or daemon background triggers.
+func RuntimeSupportsActiveQuotaSync(id string) bool {
+	cap, ok := RuntimeSubscriptionQuotaCap(id)
+	return ok && cap.SyncMode == QuotaSyncActive
+}
+
+// RuntimeSupportsManualQuotaRefresh reports whether runtime id supports user-triggered
+// on-demand quota refresh alongside automatic cache retention across non-quota probes.
+func RuntimeSupportsManualQuotaRefresh(id string) bool {
+	cap, ok := RuntimeSubscriptionQuotaCap(id)
+	return ok && cap.ManualRefresh
+}
+
 // RegisterRuntime adds or updates a runtime descriptor in the registry and keeps
 // the compatibility KnownRuntimes slice synchronized.
 func RegisterRuntime(desc RuntimeDescriptor) {
@@ -144,8 +376,24 @@ func RegisterRuntime(desc RuntimeDescriptor) {
 	if strings.TrimSpace(desc.Short) == "" {
 		desc.Short = desc.Name
 	}
-	if desc.BrandHue != nil {
-		desc.BrandHue = huePtr(*desc.BrandHue)
+	desc = cloneRuntimeDescriptor(desc)
+	if desc.Capabilities.CustomProviders != nil {
+		var apis []ProviderAPI
+		for _, a := range desc.Capabilities.CustomProviders.SupportedAPIs {
+			na := NormalizeProviderAPI(a)
+			if !slices.Contains(apis, na) {
+				apis = append(apis, na)
+			}
+		}
+		desc.Capabilities.CustomProviders.SupportedAPIs = apis
+		var bridged []ProviderAPI
+		for _, a := range desc.Capabilities.CustomProviders.BridgedAPIs {
+			na := NormalizeProviderAPI(a)
+			if !slices.Contains(bridged, na) {
+				bridged = append(bridged, na)
+			}
+		}
+		desc.Capabilities.CustomProviders.BridgedAPIs = bridged
 	}
 	runtimeRegistryMu.Lock()
 	replaced := false

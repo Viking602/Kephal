@@ -1,12 +1,10 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -169,7 +167,7 @@ func normalizeBoardColumn(col string) string {
 
 func normalizeAssignedAgent(rt string) string {
 	switch strings.ToLower(strings.TrimSpace(rt)) {
-	case "claude", "codex", "agy":
+	case "claude", "codex", "agy", "pi", "dim":
 		return strings.ToLower(strings.TrimSpace(rt))
 	default:
 		return "claude"
@@ -324,7 +322,7 @@ func (a *App) boardSnapshot(ctx context.Context, projectID, syncErr string) Boar
 	if a.tern != nil {
 		_ = a.tern.EnsureStarted(ctx)
 	}
-	_, ghErr := exec.LookPath("gh")
+	ghAvailable := ghResolveBinFn() != ""
 	var projPath string
 	if projectID != "" {
 		if proj, err := a.projectByID(ctx, projectID); err == nil {
@@ -354,7 +352,7 @@ func (a *App) boardSnapshot(ctx context.Context, projectID, syncErr string) Boar
 	return BoardState{
 		ProjectID:   projectID,
 		RepoSlug:    slug,
-		GHAvailable: ghErr == nil,
+		GHAvailable: ghAvailable,
 		Items:       items,
 		Issues:      issues,
 		DAGURL:      dagURL,
@@ -391,7 +389,7 @@ func detectGitHubSlug(projectPath string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", projectPath, "remote", "get-url", "origin").Output()
+	out, err := runSilentGitOutput(ctx, projectPath, "remote", "get-url", "origin")
 	if err != nil {
 		return ""
 	}
@@ -433,17 +431,11 @@ func (a *App) syncBoardGitHub(ctx context.Context, p BoardQueryParams) (BoardSta
 }
 
 func fetchGitHubIssues(ctx context.Context, slug, cwd string) ([]GitHubIssue, error) {
-	if ghBin, err := exec.LookPath("gh"); err == nil {
+	if ghBin := ghResolveBinFn(); ghBin != "" {
 		ghCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		cmd := exec.CommandContext(ghCtx, ghBin, "issue", "list", "-R", slug, "--state", "open", "--limit", "30",
+		stdout, _, runErr := ghRunCmdFn(ghCtx, ghBin, cwd,
+			"issue", "list", "-R", slug, "--state", "open", "--limit", "30",
 			"--json", "number,title,body,state,url,labels,updatedAt")
-		if cwd != "" {
-			cmd.Dir = cwd
-		}
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		runErr := cmd.Run()
 		cancel()
 		if runErr == nil {
 			var raw []struct {
@@ -457,7 +449,7 @@ func fetchGitHubIssues(ctx context.Context, slug, cwd string) ([]GitHubIssue, er
 					Name string `json:"name"`
 				} `json:"labels"`
 			}
-			if json.Unmarshal(stdout.Bytes(), &raw) == nil {
+			if json.Unmarshal(stdout, &raw) == nil {
 				out := make([]GitHubIssue, 0, len(raw))
 				for _, it := range raw {
 					lbls := make([]string, 0, len(it.Labels))
@@ -546,7 +538,7 @@ func (a *App) generateBoardTasks(parent context.Context, p BoardGenerateParams) 
 	rt := normalizeAssignedAgent(p.Runtime)
 	adapter := a.adapters[rt]
 	if adapter == nil {
-		for _, cand := range []string{"claude", "codex", "agy"} {
+		for _, cand := range []string{"claude", "codex", "agy", "pi", "dim"} {
 			if a.adapters[cand] != nil {
 				rt = cand
 				adapter = a.adapters[cand]
@@ -578,7 +570,7 @@ func (a *App) generateBoardTasks(parent context.Context, p BoardGenerateParams) 
 	prompt := strings.Join([]string{
 		"You are decomposing a software engineering goal into 2 to 5 concrete, independently verifiable board tasks.",
 		"Reply with ONLY a valid JSON array (no markdown prose outside JSON). Each element must have:",
-		`{"title": "short task title", "description": "clear scope, files/blackbox checks, and acceptance criteria", "agent": "claude|codex|agy", "workflow": "pr_merge|bug_fix|direct_cli"}`,
+		`{"title": "short task title", "description": "clear scope, files/blackbox checks, and acceptance criteria", "agent": "claude|codex|agy|pi|dim", "workflow": "pr_merge|bug_fix|direct_cli"}`,
 		"Match the user's language (Simplified Chinese if Chinese).",
 		"",
 		"Goal:",

@@ -18,6 +18,8 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
+	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 // GitHub PR & Issue panel DTOs.
@@ -261,14 +263,17 @@ var (
 )
 
 func defaultResolveGHBinary() string {
-	if p, err := exec.LookPath("gh"); err == nil && p != "" {
-		return p
+	if resolved, err := platform.ResolveExecutable("gh"); err == nil && resolved.Path != "" && len(resolved.PrefixArgs) == 0 {
+		return resolved.Path
 	}
 	home, _ := os.UserHomeDir()
 	var cands []string
 	if runtime.GOOS == "windows" {
 		if pf := os.Getenv("ProgramFiles"); pf != "" {
 			cands = append(cands, filepath.Join(pf, "GitHub CLI", "gh.exe"))
+		}
+		if pf86 := os.Getenv("ProgramFiles(x86)"); pf86 != "" {
+			cands = append(cands, filepath.Join(pf86, "GitHub CLI", "gh.exe"))
 		}
 		if lad := os.Getenv("LocalAppData"); lad != "" {
 			cands = append(cands, filepath.Join(lad, "Programs", "GitHub CLI", "gh.exe"))
@@ -288,10 +293,80 @@ func defaultResolveGHBinary() string {
 	}
 	for _, p := range cands {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
+			return platform.CanonicalPath(p)
 		}
 	}
+	if p, err := exec.LookPath("gh"); err == nil && p != "" {
+		return platform.CanonicalPath(p)
+	}
 	return ""
+}
+
+func enrichUnixPATH(base []string) []string {
+	env := append([]string(nil), base...)
+	if runtime.GOOS == "windows" {
+		return env
+	}
+	extra := "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			cur := strings.TrimPrefix(kv, "PATH=")
+			if cur == "" {
+				env[i] = "PATH=" + extra
+			} else {
+				env[i] = "PATH=" + extra + ":" + cur
+			}
+			return env
+		}
+	}
+	return append(env, "PATH="+extra)
+}
+
+func buildSilentGHEnv(base []string) []string {
+	env := enrichUnixPATH(base)
+	return agent.BuildEnv(env, nil, []domain.EnvVar{
+		{Key: "GH_PROMPT_DISABLED", Value: "1"},
+		{Key: "GH_NO_UPDATE_NOTIFIER", Value: "1"},
+		{Key: "GH_SPINNER_DISABLED", Value: "1"},
+		{Key: "GH_PAGER", Value: ""},
+		{Key: "PAGER", Value: ""},
+		{Key: "NO_COLOR", Value: "1"},
+		{Key: "CLICOLOR", Value: "0"},
+		{Key: "TERM", Value: "dumb"},
+		{Key: "GIT_TERMINAL_PROMPT", Value: "0"},
+		{Key: "GIT_OPTIONAL_LOCKS", Value: "0"},
+		{Key: "GCM_INTERACTIVE", Value: "never"},
+		{Key: "GIT_ASKPASS", Value: ""},
+		{Key: "SSH_ASKPASS", Value: ""},
+		{Key: "SSH_ASKPASS_REQUIRE", Value: "never"},
+	})
+}
+
+func buildSilentGHCommand(ctx context.Context, ghBin, cwd string, stdin []byte, args ...string) *exec.Cmd {
+	exePath := ghBin
+	finalArgs := args
+	if runtime.GOOS == "windows" {
+		ext := strings.ToLower(filepath.Ext(exePath))
+		if ext == ".cmd" || ext == ".bat" {
+			if resolved, err := platform.ResolveExecutable(exePath); err == nil && resolved.Path != "" {
+				exePath = resolved.Path
+				if len(resolved.PrefixArgs) > 0 {
+					finalArgs = append(append([]string(nil), resolved.PrefixArgs...), args...)
+				}
+			}
+		}
+	}
+	cmd := exec.CommandContext(ctx, exePath, finalArgs...)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	cmd.Env = buildSilentGHEnv(os.Environ())
+	cmd.WaitDelay = 2 * time.Second
+	platform.Silent(cmd)
+	return cmd
 }
 
 func defaultRunGHCommand(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
@@ -299,37 +374,53 @@ func defaultRunGHCommand(ctx context.Context, ghBin, cwd string, args ...string)
 }
 
 func defaultRunGHCommandWithStdin(ctx context.Context, ghBin, cwd string, stdin []byte, args ...string) ([]byte, string, error) {
-	cmd := exec.CommandContext(ctx, ghBin, args...)
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	if len(stdin) > 0 {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-	// Enrich PATH so macOS GUI .app bundles can locate git and credential helpers.
-	env := os.Environ()
-	if runtime.GOOS != "windows" {
-		extra := "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-		foundPath := false
-		for i, kv := range env {
-			if strings.HasPrefix(kv, "PATH=") {
-				env[i] = "PATH=" + extra + ":" + strings.TrimPrefix(kv, "PATH=")
-				foundPath = true
-				break
-			}
-		}
-		if !foundPath {
-			env = append(env, "PATH="+extra)
-		}
-	}
-	env = append(env, "GH_PROMPT_DISABLED=1", "NO_COLOR=1")
-	cmd.Env = env
-
+	cmd := buildSilentGHCommand(ctx, ghBin, cwd, stdin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), strings.TrimSpace(stderr.String()), err
+}
+
+func buildSilentGitEnv(base []string) []string {
+	env := enrichUnixPATH(base)
+	return agent.BuildEnv(env, []string{
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+		"GIT_PREFIX", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CEILING_DIRECTORIES",
+	}, []domain.EnvVar{
+		{Key: "GIT_OPTIONAL_LOCKS", Value: "0"},
+		{Key: "GIT_TERMINAL_PROMPT", Value: "0"},
+		{Key: "GCM_INTERACTIVE", Value: "never"},
+		{Key: "GIT_ASKPASS", Value: ""},
+		{Key: "SSH_ASKPASS", Value: ""},
+		{Key: "SSH_ASKPASS_REQUIRE", Value: "never"},
+	})
+}
+
+func buildSilentGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	gitBin := "git"
+	if resolved, err := platform.FindExecutable("git"); err == nil && resolved != "" {
+		gitBin = resolved
+	}
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-C", dir)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, gitBin, fullArgs...)
+	cmd.Env = buildSilentGitEnv(os.Environ())
+	cmd.WaitDelay = 2 * time.Second
+	platform.Silent(cmd)
+	return cmd
+}
+
+func runSilentGitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := buildSilentGitCommand(ctx, dir, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return stdout.Bytes(), nil
 }
 
 func defaultGitDetectRepoAndBranch(dir string) (slug string, branch string) {
@@ -341,7 +432,7 @@ func defaultGitDetectRepoAndBranch(dir string) (slug string, branch string) {
 
 	// Try origin first, then upstream, then any remote matching GitHub.
 	for _, remote := range []string{"origin", "upstream"} {
-		if out, err := exec.CommandContext(ctx, "git", "-C", dir, "remote", "get-url", remote).Output(); err == nil {
+		if out, err := runSilentGitOutput(ctx, dir, "remote", "get-url", remote); err == nil {
 			if s := parseGitHubSlugFromRemote(string(out)); s != "" {
 				slug = s
 				break
@@ -349,7 +440,7 @@ func defaultGitDetectRepoAndBranch(dir string) (slug string, branch string) {
 		}
 	}
 	if slug == "" {
-		if out, err := exec.CommandContext(ctx, "git", "-C", dir, "remote", "-v").Output(); err == nil {
+		if out, err := runSilentGitOutput(ctx, dir, "remote", "-v"); err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				fields := strings.Fields(line)
 				if len(fields) >= 2 {
@@ -361,7 +452,7 @@ func defaultGitDetectRepoAndBranch(dir string) (slug string, branch string) {
 			}
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD").Output(); err == nil {
+	if out, err := runSilentGitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		b := strings.TrimSpace(string(out))
 		if b != "" && b != "HEAD" {
 			branch = b

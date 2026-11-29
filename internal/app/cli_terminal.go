@@ -197,7 +197,7 @@ func formatCLICachedPreview(cfg domain.CLITerminalConfig, hosts []domain.CLITerm
 func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchSpec, []string) {
 	kind := strings.ToLower(strings.TrimSpace(agentKind))
 	switch kind {
-	case "claude", "codex", "agy":
+	case "claude", "codex", "agy", "pi", "dim":
 	default:
 		return nil, nil
 	}
@@ -212,13 +212,22 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 
 	exe := strings.TrimSpace(rtCfg.Executable)
 	if exe == "" && goruntime.GOOS != "windows" {
-		if resolved, err := platform.ResolveExecutable(kind); err == nil && len(resolved.PrefixArgs) == 0 && strings.TrimSpace(resolved.Path) != "" {
+		lookup := kind
+		if kind == "dim" {
+			lookup = "dimcode"
+		}
+		if resolved, err := platform.ResolveExecutable(lookup); err == nil && len(resolved.PrefixArgs) == 0 && strings.TrimSpace(resolved.Path) != "" {
 			exe = resolved.Path
 		}
 	}
 	spec.Executable = exe
 
 	if strings.TrimSpace(a.dataDir) != "" {
+		var codexModels []domain.ModelInfo
+		if kind == "pi" {
+			codexModels = a.cachedNativeCodexModels()
+		}
+		proxyBase, proxyToken := a.proxyForRuntime(kind, rtSettings)
 		profile, _, err := extensions.Materialize(extensions.MaterializeOptions{
 			DataDir:            a.dataDir,
 			Worktree:           cwd,
@@ -231,6 +240,11 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 			EnableDesktopGuard: false,
 			CodexExe:           rtSettings.ConfigFor("codex").Executable,
 			ConfigEnv:          rtCfg.Env,
+			ModelProviders:     rtSettings.ModelProviders,
+			BridgeCodexToPi:    rtSettings.BridgeCodexToPi,
+			CodexModels:        codexModels,
+			ProxyBaseURL:       proxyBase,
+			ProxyToken:         proxyToken,
 		})
 		if err != nil {
 			slog.Warn("materialize interactive CLI isolation profile failed", "runtime", kind, "error", err)
@@ -251,6 +265,8 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		)
 	case "claude":
 		spec.Env = append(spec.Env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
+	case "pi":
+		spec.Env = append(spec.Env, domain.EnvVar{Key: "PI_SKIP_VERSION_CHECK", Value: "1"})
 	}
 
 	// Keep user-configured per-runtime env vars (which may contain API keys or proxies)

@@ -50,6 +50,21 @@ func TestWindowsProcessHidingFlags(t *testing.T) {
 	if owned.SysProcAttr == nil || !owned.SysProcAttr.HideWindow || owned.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
 		t.Fatalf("Start must enforce HideWindow and CREATE_NO_WINDOW, got %+v", owned.SysProcAttr)
 	}
+
+	// Silent must enforce HideWindow + CREATE_NO_WINDOW and clear CREATE_NEW_CONSOLE / DETACHED_PROCESS.
+	silenced := exec.Command("cmd.exe", "/c", "echo hi")
+	Detach(silenced)
+	silenced.SysProcAttr.CreationFlags |= windows.CREATE_NEW_CONSOLE
+	Silent(silenced)
+	if silenced.SysProcAttr == nil || !silenced.SysProcAttr.HideWindow {
+		t.Fatalf("Silent must set HideWindow=true, got %+v", silenced.SysProcAttr)
+	}
+	if silenced.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
+		t.Fatalf("Silent must set CREATE_NO_WINDOW, got 0x%x", silenced.SysProcAttr.CreationFlags)
+	}
+	if silenced.SysProcAttr.CreationFlags&(windows.CREATE_NEW_CONSOLE|windows.DETACHED_PROCESS) != 0 {
+		t.Fatalf("Silent must clear CREATE_NEW_CONSOLE and DETACHED_PROCESS, got 0x%x", silenced.SysProcAttr.CreationFlags)
+	}
 }
 
 func TestDisableBackgroundThrottling(t *testing.T) {

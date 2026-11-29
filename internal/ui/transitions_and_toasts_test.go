@@ -9,6 +9,70 @@ import (
 	agent "vortex/internal/runtime"
 )
 
+func TestCompactPageMotionAndReducedMotion(t *testing.T) {
+	s := demoDesktop()
+	s.narrowPage = 0
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+	s.prefs.ShowChecks = false
+	tester := ui.NewTester(s.view, 640, 760)
+	settleFrames(t, tester, 600*time.Millisecond)
+
+	s.narrowPage = 1
+	tester.Frame()
+	if !tester.FramePending() {
+		t.Fatal("changing compact pages must schedule a transition")
+	}
+	settleFrames(t, tester, 600*time.Millisecond)
+	if tester.FramePending() {
+		t.Fatal("compact page kept animating after it settled")
+	}
+
+	s.prefs.ReduceMotion = true
+	s.selected = ""
+	s.narrowPage = 2
+	tester.Frame()
+	first, ok := tester.Find(s.tr("Choose a session"))
+	if !ok {
+		t.Fatal("workspace page did not appear on the first reduced-motion frame")
+	}
+	settleFrames(t, tester, 600*time.Millisecond)
+	settled, ok := tester.Find(s.tr("Choose a session"))
+	if !ok || first != settled {
+		t.Fatalf("workspace page moved with reduced motion: first=%+v settled=%+v", first, settled)
+	}
+}
+
+func TestSettingsExitAnimatesAndClearsOverlay(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	tester := ui.NewTester(s.view, 1120, 790)
+	settleFrames(t, tester, 600*time.Millisecond)
+	closed := tester.Image()
+
+	s.openSettings(0, "")
+	tester.Frame()
+	settleFrames(t, tester, 600*time.Millisecond)
+	s.settings = false
+	tester.Frame()
+	if !tester.FramePending() {
+		t.Fatal("Settings disappeared before playing its exit")
+	}
+	if diff := avgRegionRGBDiff(closed, tester.Image(), 90, 110, 480, 500, 6); diff < 5 {
+		t.Fatalf("no Settings sheet visible during exit (RGB difference %.2f)", diff)
+	}
+	settleFrames(t, tester, 600*time.Millisecond)
+	if diff := avgRegionRGBDiff(closed, tester.Image(), 90, 110, 480, 500, 6); diff > 1 {
+		t.Fatalf("Settings exit left something visible (RGB difference %.2f)", diff)
+	}
+	if tester.FramePending() {
+		t.Fatal("Settings exit continued rendering after it settled")
+	}
+}
+
 func advanceFrames(tt *ui.Tester, count int, dt time.Duration) {
 	for range count {
 		tt.Advance(dt)

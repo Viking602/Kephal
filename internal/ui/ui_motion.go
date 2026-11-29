@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"vortex/internal/ui/kubai"
 )
 
@@ -18,6 +19,15 @@ var disclosureOpenEase = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
 
 func (s *desktop) reduceMotion(c *ui.Context) bool {
 	return c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+}
+
+func (s *desktop) upwardPopupTransition(c *ui.Context) ui.ElementTransition {
+	if s.reduceMotion(c) || s.themeWave.active {
+		return ui.ElementTransition{Duration: -1}
+	}
+	transition := motion.Toward(motion.Popup(), motion.Top)
+	transition.Position = true
+	return transition
 }
 
 // animatedDisclosureProgress evaluates a smooth 0..1 progress curve on host for

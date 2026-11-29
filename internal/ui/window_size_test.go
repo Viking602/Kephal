@@ -416,6 +416,51 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 	})
 }
 
+func TestSplitterClickKeepsWallpaperPanelsStable(t *testing.T) {
+	for _, label := range []string{"Resize workspace", "Resize sidebar"} {
+		t.Run(label, func(t *testing.T) {
+			s := demoDesktop()
+			s.page = wsPageLauncher
+			s.prefs.Appearance = "light"
+			s.prefs.Wallpaper = wallpaperPresetRef("celestial-bloom")
+			s.prefs.setWallpaperBlur(0)
+			s.prefs.ShowChecks = false
+			s.snapshot.Approvals = nil
+			s.snapshot.Runs = nil
+			tt := ui.NewTester(s.view, 1600, 900)
+			settleFrames(t, tt, 600*time.Millisecond)
+
+			div, ok := tt.AccessByRole(ui.RoleSplitter, s.tr(label))
+			if !ok {
+				t.Fatal("splitter missing")
+			}
+			x, y := div.Bounds.X+div.Bounds.W/2, div.Bounds.Y+div.Bounds.H/2
+			tt.Move(x, y)
+			before := tt.Image()
+			main, sidebar := s.prefs.Main, s.prefs.Sidebar
+			assertStable := func(phase string) {
+				t.Helper()
+				if diff := avgRegionRGBDiff(before, tt.Image(), int(x)+28, 100, int(x)+260, 780, 4); diff > 0.5 {
+					t.Errorf("%s changed panel appearance by %.2f RGB", phase, diff)
+				}
+				if s.wsDragActive || s.sidebarDragActive || main != s.prefs.Main || sidebar != s.prefs.Sidebar {
+					t.Errorf("%s entered resize mode or changed split widths", phase)
+				}
+			}
+
+			tt.Press(x, y)
+			tt.Advance(16 * time.Millisecond)
+			assertStable("press")
+			tt.Move(x, y+8)
+			tt.Advance(16 * time.Millisecond)
+			assertStable("vertical motion")
+			tt.Release(x, y+8)
+			tt.Advance(16 * time.Millisecond)
+			assertStable("release")
+		})
+	}
+}
+
 func TestWideScreenCollapsedSidebarWorkspaceSplitDrag(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Theme = "spring-missive"

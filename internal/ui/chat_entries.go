@@ -146,10 +146,12 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			livePill := ui.Row(c.Key("live-speed-"+run.ID)).Height(24).Padding(0, 8).Gap(6).Radius(7).
 				AlignItems(ui.Center).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
 			sessionSnap := false
+			scrolling := false
 			if v := s.sessions[run.ThreadID]; v != nil {
 				sessionSnap = v.snapStreamOnEnter
+				scrolling = c.Now().Before(v.scrollUntil)
 			}
-			snapLive := s.bgResumeSnap || sessionSnap || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+			snapLive := s.bgResumeSnap || sessionSnap || scrolling || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 			var animTPS float64
 			var animOut int64
 			if snapLive {
@@ -252,10 +254,10 @@ func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []
 
 	panel := ui.PopoverBase(c.Key(key+"/warning-popover"), icon, &state.open, func(panel ui.Element) {
 		width, height := c.Size()
-		panel.AttachTo(icon, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 5, 0).
+		panel.AttachTo(icon, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 5, 0).AttachedOrigin().
 			Width(min(400, max(0, width-20))).Padding(5).Radius(12).Clip().
 			Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 12, 30, 0, liquidGlassShadow(p))
+			Shadow(0, 12, 30, 0, liquidGlassShadow(p)).Transition(s.upwardPopupTransition(c))
 		ui.Scroll(c.Key(key + "/warning-list")).Label(s.tr("Warnings in this turn")).
 			MaxHeight(min(280, max(0, height-48))).FillWidth().KeepScrollbars(true).Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
@@ -346,7 +348,12 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 						ui.Icon(c, kubai.Clock()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
 						ui.Text(c, fmt.Sprintf("%d %s", len(queued), s.tr("queued messages"))).
 							FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine().Shrink(0)
-						if preview := strings.TrimSpace(strings.ReplaceAll(queued[0].Input, "\n", " ")); preview != "" {
+						rawPreview := queued[0].Input
+						if pm, ok := domain.ParsePeerMessage(rawPreview); ok {
+							sender, _, _, _ := s.resolvePeerSender(pm, "")
+							rawPreview = fmt.Sprintf("[%s · %s] %s", s.tr("Peer session"), sender, pm.Body)
+						}
+						if preview := strings.TrimSpace(strings.ReplaceAll(rawPreview, "\n", " ")); preview != "" {
 							ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 							ui.Text(c, preview).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(300)
 						}
@@ -450,7 +457,7 @@ func (s *desktop) queuedMessageItem(
 			} else {
 				bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
 			}
-			if hasAtts && txt == "" && len(r.Skills) == 0 {
+			if hasAtts && txt == "" && len(r.Skills) == 0 && len(r.Delegations) == 0 {
 				bubble.Padding(6).Radius(14)
 				sheenRad = 14
 			} else if hasAtts {
@@ -461,6 +468,7 @@ func (s *desktop) queuedMessageItem(
 				paintBubbleLaunchSheen(bubble, p, sheenRad, sentProg, false)
 			}
 			bubble.Children(func() {
+				s.messageDelegationBadges(c, p, "q-"+r.ID, r.Delegations)
 				if len(r.Skills) > 0 {
 					s.messageSkillBadges(c, p, "q-"+r.ID, r.Skills)
 				}
@@ -468,10 +476,17 @@ func (s *desktop) queuedMessageItem(
 					s.messageAttachmentGrid(c, p, "q-"+r.ID, r.Attachments)
 				}
 				if txt != "" {
-					txtEl := ui.Text(c, txt).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+					qTxtKey := r.ID + "/q-txt"
+					txtWrap := ui.Column(c.Key(qTxtKey + "-wrap"))
 					if hasAtts {
-						txtEl.Padding(0, 6)
+						txtWrap.Padding(0, 6)
 					}
+					var txtEl ui.Element
+					txtWrap.Children(func() {
+						txtEl = ui.Text(c.Key(qTxtKey), txt).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+						s.renderMessageAnnotationPins(c, p, t.ID, qTxtKey, txtWrap)
+					})
+					s.attachSelectableTextMenu(c, p, txtEl, t.ID, qTxtKey, txt)
 				}
 			})
 			// Match user-msg copy-row height (24px - 6px margin) so handoff to input entry has 0px shift.
@@ -479,23 +494,26 @@ func (s *desktop) queuedMessageItem(
 			return
 		}
 		if v.editingQueueID == r.ID {
-			ui.Column(c.Key("queued-edit-card-"+r.ID)).FillWidth().MaxWidth(580).Padding(10, 12, 8, 12).Radius(16).
-				Gap(8).Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.75)).Shadow(0, 4, 14, 0, p.Shadow).Children(func() {
-				ui.TextAreaBase(c.Key("queued-edit-ta-"+r.ID), &v.editingQueueDraft).
+			qHasEditPayload := len(r.Delegations) > 0 || len(r.Attachments) > 0 || len(r.Skills) > 0
+			card := ui.Column(c.Key("queued-edit-card-"+r.ID)).FillWidth().MaxWidth(580).Padding(10, 12, 8, 12).Radius(16).
+				Gap(8).Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.75)).Shadow(0, 4, 14, 0, p.Shadow)
+			card.Children(func() {
+				s.messageDelegationBadges(c, p, "queued-edit-"+r.ID, r.Delegations)
+				editor := *ui.Local(card, "draftEditor", func() *composerDraftEditor { return &composerDraftEditor{} })
+				editor.textArea(c.Key("queued-edit-ta-"+r.ID), &v.editingQueueDraft, nil).
 					Label(s.tr("Edit")).FillWidth().Lines(2, 6).Padding(2, 2).
 					FontSize(13.5).LineHeight(1.5).TextColor(p.Text).FocusRing(false).
-					OnTextKey(func(key ui.TextKey) bool {
+					OnTextKey(editor.keyHandler(&v.editingQueueDraft, func(key ui.TextKey) bool {
 						if key.Key == ui.KeyEscape {
 							s.cancelEditQueued(v)
 							return true
 						}
 						if key.Key == ui.KeyEnter && key.Mods == ui.Cmd {
-							v.editingQueueDraft = key.Text()
 							s.saveEditQueued(v)
 							return true
 						}
 						return false
-					})
+					}))
 				ui.Row(c).FillWidth().Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
 					lobeBtn(c, p, "queued-edit-cancel-"+r.ID, s.tr("Cancel"), btnOpts{
 						Variant: action.Default,
@@ -504,7 +522,7 @@ func (s *desktop) queuedMessageItem(
 					lobeBtn(c, p, "queued-edit-save-"+r.ID, s.tr("Save"), btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Small,
-						Disabled: strings.TrimSpace(v.editingQueueDraft) == "" || len(v.editingQueueDraft) > app.MaxInput,
+						Disabled: (!qHasEditPayload && strings.TrimSpace(v.editingQueueDraft) == "") || len(v.editingQueueDraft) > app.MaxInput,
 					}).OnClick(func() { s.saveEditQueued(v) })
 				})
 			})
@@ -513,12 +531,23 @@ func (s *desktop) queuedMessageItem(
 
 		// Dashed rounded queued message bubble
 		qTxt := strings.TrimSpace(r.Input)
+		qPeer, qIsPeer := domain.ParsePeerMessage(qTxt)
 		qHasAtts := len(r.Attachments) > 0
+		qBorder := dashedBorder
+		if qIsPeer {
+			qBorder = p.Info.Alpha(0.45)
+		}
 		qBubble := ui.Column(c.Key("queued-bub-"+r.ID)).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
-			Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed)
+			Background(bubbleBg).Border(1, qBorder).BorderStyle(ui.BorderDashed)
+		if qIsPeer {
+			qBubble.Radius(14)
+		}
 		sentActive, sentProg := v.animateSentMessage(c, qBubble, r.ID)
 		qRad := float32(18)
-		if qHasAtts && qTxt == "" && len(r.Skills) == 0 {
+		if qIsPeer {
+			qRad = 14
+		}
+		if qHasAtts && qTxt == "" && len(r.Skills) == 0 && len(r.Delegations) == 0 {
 			qBubble.Padding(6).Radius(14)
 			qRad = 14
 		} else if qHasAtts {
@@ -529,6 +558,24 @@ func (s *desktop) queuedMessageItem(
 			paintBubbleLaunchSheen(qBubble, p, qRad, sentProg, false)
 		}
 		qBubble.Children(func() {
+			if qIsPeer {
+				senderTitle, senderRT, _, _ := s.resolvePeerSender(qPeer, "")
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).Height(19).Padding(0, 6).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(p.Info.Alpha(0.14)).Children(func() {
+						ui.Icon(c, kubai.Link2()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.Info).Shrink(0)
+						ui.Text(c, s.tr("Peer session")).FontSize(10.5).FontWeight(600).TextColor(p.Info).SingleLine()
+					})
+					ui.Text(c, s.tr("From")).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+					if senderRT != "" {
+						runtimeLogo(c, senderRT, 11.5)
+					}
+					ui.Text(c, senderTitle).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(300)
+				})
+				ui.Box(c).FillWidth().Height(1).Background(p.Info.Alpha(0.16))
+				qTxt = strings.TrimSpace(qPeer.Body)
+			}
+			s.messageDelegationBadges(c, p, "q-"+r.ID, r.Delegations)
 			if len(r.Skills) > 0 {
 				s.messageSkillBadges(c, p, "q-"+r.ID, r.Skills)
 			}
@@ -536,10 +583,17 @@ func (s *desktop) queuedMessageItem(
 				s.messageAttachmentGrid(c, p, "q-"+r.ID, r.Attachments)
 			}
 			if qTxt != "" {
-				txtEl := ui.Text(c, qTxt).FontSize(13.5).LineHeight(1.5).TextColor(p.Text.Alpha(0.88)).Selectable()
+				qpTxtKey := r.ID + "/qp-txt"
+				txtWrap := ui.Column(c.Key(qpTxtKey + "-wrap"))
 				if qHasAtts {
-					txtEl.Padding(0, 6)
+					txtWrap.Padding(0, 6)
 				}
+				var txtEl ui.Element
+				txtWrap.Children(func() {
+					txtEl = ui.Text(c.Key(qpTxtKey), qTxt).FontSize(13.5).LineHeight(1.5).TextColor(p.Text.Alpha(0.88)).Selectable()
+					s.renderMessageAnnotationPins(c, p, t.ID, qpTxtKey, txtWrap)
+				})
+				s.attachSelectableTextMenu(c, p, txtEl, t.ID, qpTxtKey, qTxt)
 			}
 		})
 
@@ -619,35 +673,6 @@ func usageForRun(history []domain.Entry, runID string) (domain.UsageMetrics, boo
 	return domain.UsageMetrics{}, false
 }
 
-// usageForAssistant returns the turn's UsageMetrics only for the final assistant entry of that RunID,
-// avoiding duplicate footers when a run emits multiple assistant blocks.
-func usageForAssistant(history []domain.Entry, e domain.Entry) (domain.UsageMetrics, bool) {
-	if e.RunID == "" {
-		return domain.UsageMetrics{}, false
-	}
-	lastAssistantID := ""
-	var latest domain.UsageMetrics
-	foundUsage := false
-	for _, item := range history {
-		if item.RunID != e.RunID {
-			continue
-		}
-		if item.Kind == "assistant" {
-			lastAssistantID = item.ID
-		}
-		if item.Kind == "usage" && strings.TrimSpace(item.Text) != "" {
-			if m, ok := domain.ParseUsage(item.Text); ok {
-				latest = m
-				foundUsage = true
-			}
-		}
-	}
-	if !foundUsage || lastAssistantID != e.ID {
-		return domain.UsageMetrics{}, false
-	}
-	return latest, true
-}
-
 func formatTokenCount(n int64) string {
 	switch {
 	case n >= 1_000_000:
@@ -716,6 +741,10 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 
 	switch e.Kind {
 	case "input":
+		if pm, ok := domain.ParsePeerMessage(e.Text); ok {
+			s.peerMessageBubble(c, p, v, e, pm, false, false)
+			return
+		}
 		label := s.tr("You")
 		if e.Title != "User" && e.Title != "" {
 			label = s.tr(e.Title)
@@ -769,7 +798,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
 				}
 				hasAtts := len(e.Attachments) > 0
-				if body == "" && hasAtts && len(e.Skills) == 0 && (e.Title == "" || e.Title == "User") {
+				if body == "" && hasAtts && len(e.Skills) == 0 && len(e.Delegations) == 0 && (e.Title == "" || e.Title == "User") {
 					bubble.Padding(6).Radius(14)
 					sheenRad = 14
 				} else if hasAtts {
@@ -787,6 +816,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					if e.Title != "User" && e.Title != "" {
 						display.Tag(c, label, display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
 					}
+					s.messageDelegationBadges(c, p, e.ID, e.Delegations)
 					if len(e.Skills) > 0 {
 						s.messageSkillBadges(c, p, e.ID, e.Skills)
 					}
@@ -794,10 +824,17 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 						s.messageAttachmentGrid(c, p, e.ID, e.Attachments)
 					}
 					if body != "" {
-						txtEl := ui.Text(c, body).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+						bodyTxtKey := e.ID + "/body-txt"
+						txtWrap := ui.Column(c.Key(bodyTxtKey + "-wrap"))
 						if hasAtts {
-							txtEl.Padding(0, 6)
+							txtWrap.Padding(0, 6)
 						}
+						var txtEl ui.Element
+						txtWrap.Children(func() {
+							txtEl = ui.Text(c.Key(bodyTxtKey), body).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+							s.renderMessageAnnotationPins(c, p, t.ID, bodyTxtKey, txtWrap)
+						})
+						s.attachSelectableTextMenu(c, p, txtEl, t.ID, bodyTxtKey, body)
 					}
 					if r, ok := s.run(e.RunID); ok && r.State == domain.Queued {
 						ui.Row(c).Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -844,6 +881,10 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			rt = "claude"
 		case "agy":
 			rt = "agy"
+		case "pi":
+			rt = "pi"
+		case "dim", "dimagent", "dimcode":
+			rt = "dim"
 		}
 		headerName := e.Title
 		if headerName == "" {
@@ -869,8 +910,12 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			asstCol.Opacity(appearK)
 		}
 		asstCol.Children(func() {
-			m, hasUsage := usageForAssistant(v.history, e)
-			showUsage := !isRunActive && hasUsage && (m.TokensPerSec > 0 || m.TotalTokens > 0 || m.OutputTokens > 0)
+			var m domain.UsageMetrics
+			hasUsage := !isRunActive && row.usage != nil
+			if hasUsage {
+				m = *row.usage
+			}
+			showUsage := hasUsage && (m.TokensPerSec > 0 || m.TotalTokens > 0 || m.OutputTokens > 0)
 			showHeaderCopy := showHeader && !isStreaming && !showUsage && (asstCol.Hovered() || asstCol.FocusWithin())
 
 			if showHeader {
@@ -1060,6 +1105,18 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		}
 
 	case "steer":
+		if pm, ok := domain.ParsePeerMessage(e.Text); ok {
+			s.peerMessageBubble(c, p, v, e, pm, true, false)
+			return
+		}
+		if domain.IsPeerSteerEntryID(e.ID) {
+			fallback := domain.PeerMessageEnvelope{
+				SenderTitle: strings.TrimSpace(e.Title),
+				Body:        strings.TrimSpace(e.Text),
+			}
+			s.peerMessageBubble(c, p, v, e, fallback, true, fallback.Body == "")
+			return
+		}
 		steerWrap := ui.Column(c.Key("steer-" + e.ID)).FillWidth().AlignItems(ui.End).Gap(4)
 		steerWrap.Children(func() {
 			steerBubble := ui.Column(c.Key("steer-bub-"+e.ID)).MaxWidth(580).Padding(9, 14).Radius(18).
@@ -1077,7 +1134,15 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				}
 			}
 			steerBubble.Children(func() {
-				ui.Text(c, strings.TrimSpace(e.Text)).FontSize(13.5).LineHeight(1.5).TextColor(p.Text).Selectable()
+				steerTxt := strings.TrimSpace(e.Text)
+				steerKey := e.ID + "/steer-txt"
+				steerWrap := ui.Column(c.Key(steerKey + "-wrap"))
+				var steerEl ui.Element
+				steerWrap.Children(func() {
+					steerEl = ui.Text(c.Key(steerKey), steerTxt).FontSize(13.5).LineHeight(1.5).TextColor(p.Text).Selectable()
+					s.renderMessageAnnotationPins(c, p, t.ID, steerKey, steerWrap)
+				})
+				s.attachSelectableTextMenu(c, p, steerEl, t.ID, steerKey, steerTxt)
 			})
 			steerMeta := ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4)
 			if sentActive && sentProg < 0.78 {
@@ -1273,4 +1338,189 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 	}
 
 	s.expandableCenteredEventDivider(c, p, v, "result:"+e.ID, iconSVG, accent, false, title, titleCol, detail)
+}
+
+func (s *desktop) resolvePeerSender(pm domain.PeerMessageEnvelope, fallbackTitle string) (title, runtimeID string, target domain.Thread, hasThread bool) {
+	if pm.SenderThreadID != "" {
+		if th, ok := s.thread(pm.SenderThreadID); ok {
+			target = th
+			hasThread = true
+			title = strings.TrimSpace(th.Title)
+			runtimeID = strings.TrimSpace(th.Runtime)
+		}
+	}
+	if title == "" {
+		title = strings.TrimSpace(pm.SenderTitle)
+	}
+	if title == "" {
+		title = strings.TrimSpace(fallbackTitle)
+	}
+	if title == "" {
+		if pm.SenderThreadID != "" {
+			title = pm.SenderThreadID
+			if len(title) > 10 {
+				title = title[:10] + "…"
+			}
+		} else {
+			title = s.tr("Unknown session")
+		}
+	}
+	if runtimeID == "" {
+		runtimeID = strings.TrimSpace(pm.SenderRuntime)
+	}
+	return title, runtimeID, target, hasThread
+}
+
+// peerMessageBubble renders a cross-session collaboration message on the user-bubble side
+// with a fixed structured header strip and distinct blue-slate card chrome so it is
+// immediately distinguishable from human-authored messages and attributes the sending session.
+func (s *desktop) peerMessageBubble(
+	c *ui.Context, p palette, v *sessionView,
+	e domain.Entry, pm domain.PeerMessageEnvelope,
+	isSteer, legacyEmpty bool,
+) {
+	_ = v
+	senderTitle, senderRT, targetThread, hasThread := s.resolvePeerSender(pm, e.Title)
+	body := strings.TrimSpace(pm.Body)
+
+	peerAccent := p.Info
+	peerBg := p.SurfaceRaised.Mix(peerAccent, 0.055)
+	peerHeaderBg := p.SurfaceRaised.Mix(peerAccent, 0.11)
+	peerBorder := peerAccent.Alpha(0.32)
+	peerDivider := peerAccent.Alpha(0.16)
+	peerBadgeBg := peerAccent.Alpha(0.12)
+	if p.Dark {
+		peerBg = p.SurfaceRaised.Mix(peerAccent, 0.085)
+		peerHeaderBg = p.SurfaceRaised.Mix(peerAccent, 0.15)
+		peerBorder = peerAccent.Alpha(0.36)
+		peerDivider = peerAccent.Alpha(0.20)
+		peerBadgeBg = peerAccent.Alpha(0.18)
+	}
+
+	wrapKey := "peer-msg-" + e.ID
+	if isSteer {
+		wrapKey = "peer-steer-" + e.ID
+	}
+	ui.Column(c.Key(wrapKey)).FillWidth().AlignItems(ui.End).Children(func() {
+		bubbleWrap := ui.Column(c.Key(wrapKey + "/wrap")).AlignItems(ui.End).MaxWidth(580).Gap(4)
+		bubbleWrap.Children(func() {
+			bubble := ui.Column(c.Key(wrapKey+"/bub")).MinWidth(240).MaxWidth(580).
+				Radius(14, 14, 4, 14).Clip().
+				Background(peerBg).Border(1, peerBorder)
+			if !p.Dark {
+				bubble.Shadow(0, 2, 10, 0, peerAccent.Alpha(0.08))
+			}
+			bubble.Children(func() {
+				// 1. Fixed structured header strip: [Peer session badge] · From · [Agent logo + Sender session title]
+				ui.Row(c.Key(wrapKey+"/hdr")).FillWidth().Padding(7, 12).Gap(7).AlignItems(ui.Center).
+					Background(peerHeaderBg).Children(func() {
+					ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(peerBadgeBg).Children(func() {
+						ui.Icon(c, kubai.Link2()).Size(11, 11).FontSize(11).TextColor(peerAccent).Shrink(0)
+						ui.Text(c, s.tr("Peer session")).FontSize(10.5).FontWeight(600).TextColor(peerAccent).SingleLine()
+					})
+					ui.Text(c, s.tr("From")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+
+					if hasThread {
+						senderBtn := ui.ButtonBase(c.Key(wrapKey+"/sender")).Label(senderTitle).
+							Height(22).Padding(0, 6).Gap(5).Radius(6).AlignItems(ui.Center).MinWidth(0).
+							Cursor(ui.CursorPointer).Transition(p.Transition)
+						if senderBtn.Hovered() {
+							senderBtn.Background(peerAccent.Alpha(0.14))
+						}
+						senderBtn.Children(func() {
+							if senderRT != "" {
+								runtimeLogo(c, senderRT, 12)
+							}
+							ui.Text(c, senderTitle).FontSize(12).FontWeight(600).TextColor(p.Text).
+								SingleLine().Ellipsis("…").MaxWidth(310)
+							ui.Icon(c, kubai.ArrowRight()).Size(11, 11).FontSize(11).TextColor(peerAccent.Alpha(0.82)).Shrink(0)
+						}).OnClick(func() {
+							s.selectThread(targetThread)
+						})
+						tip := s.tr("Open source session") + " · " + senderTitle
+						if senderRT != "" {
+							tip += " (" + runtimeName(senderRT) + ")"
+						}
+						overlay.Tooltip(c, senderBtn, tip, overlay.TooltipProps{})
+					} else {
+						ui.Row(c).Height(22).Padding(0, 4).Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
+							if senderRT != "" {
+								runtimeLogo(c, senderRT, 12)
+							}
+							ui.Text(c, senderTitle).FontSize(12).FontWeight(600).TextColor(p.Text).
+								SingleLine().Ellipsis("…").MaxWidth(320)
+						})
+					}
+				})
+
+				// Hairline divider separating fixed header from message body
+				ui.Box(c).FillWidth().Height(1).Background(peerDivider)
+
+				// 2. Fixed body area
+				ui.Column(c.Key(wrapKey+"/body")).FillWidth().Padding(9, 13, 10, 13).Gap(6).Children(func() {
+					if body != "" {
+						peerKey := wrapKey + "/peer-txt"
+						peerWrap := ui.Column(c.Key(peerKey + "-wrap")).FillWidth()
+						var peerEl ui.Element
+						peerWrap.Children(func() {
+							peerEl = ui.Text(c.Key(peerKey), body).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
+							s.renderMessageAnnotationPins(c, p, "", peerKey, peerWrap)
+						})
+						s.attachSelectableTextMenu(c, p, peerEl, "", peerKey, body)
+					} else if legacyEmpty {
+						ui.Text(c, s.tr("Earlier peer message (content not recorded)")).
+							FontSize(12.5).LineHeight(1.45).TextColor(p.TextSubtle)
+					}
+				})
+			})
+
+			// 3. Fixed meta footer row below bubble
+			showCopy := body != "" && (bubbleWrap.Hovered() || bubbleWrap.FocusWithin())
+			copyTarget := float32(0)
+			if showCopy {
+				copyTarget = 1
+			}
+			copyOp := bubbleWrap.Animate("peer-copy-op", copyTarget, 140*time.Millisecond)
+
+			ui.Row(c.Key(wrapKey+"/meta")).AlignItems(ui.Center).Gap(6).Padding(0, 4).Children(func() {
+				if body != "" {
+					copyBox := ui.Row(c).AlignItems(ui.Center).Shrink(0).Opacity(copyOp)
+					if !showCopy {
+						copyBox.PassThrough()
+					}
+					copyBox.Children(func() {
+						action.CopyButton(c.Key(e.ID+"/copy-peer"), body, action.CopyButtonProps{Size: ltheme.Small})
+					})
+				}
+				ui.Icon(c, kubai.CornerDownRight()).FontSize(12).TextColor(peerAccent).Shrink(0)
+				if isSteer {
+					ui.Text(c, s.tr("Peer steering")).FontSize(11.5).FontWeight(540).TextColor(peerAccent).SingleLine()
+					if e.Status != "" {
+						stCol := p.TextSubtle
+						switch e.Status {
+						case "acknowledged":
+							stCol = p.Success
+						case "dispatching":
+							stCol = peerAccent
+						case "declined", "not_delivered", "unknown":
+							stCol = p.Warning
+						}
+						ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle)
+						ui.Text(c, s.tr(e.Status)).FontSize(11.5).TextColor(stCol).SingleLine()
+					}
+				} else {
+					ui.Text(c, s.tr("Peer wake")).FontSize(11.5).FontWeight(540).TextColor(peerAccent).SingleLine()
+					if r, ok := s.run(e.RunID); ok && r.State == domain.Queued {
+						display.Tag(c, s.tr("Queued"), display.TagProps{Color: display.TagWarning, Size: ltheme.Small, Round: true})
+						lobeBtn(c, p, e.ID+"/remove", s.tr("Withdraw"), btnOpts{
+							Variant: action.Text,
+							Size:    ltheme.Small,
+							Danger:  true,
+						}).OnClick(func() { s.changeRun("run.cancel", e.RunID) })
+					}
+				}
+			})
+		})
+	})
 }

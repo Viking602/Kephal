@@ -7,10 +7,10 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/ui/kubai"
 )
 
 const (
@@ -80,18 +80,20 @@ func settingsTabNavOrder(tab int) int {
 		return 2
 	case 1: // Agents
 		return 3
-	case 9: // CLI Terminal
+	case 10: // Model Providers
 		return 4
-	case 6: // Extensions
+	case 9: // CLI Terminal
 		return 5
-	case 7: // Automation
+	case 6: // Extensions
 		return 6
-	case 8: // Remote Access (Relay)
+	case 7: // Automation
 		return 7
-	case 4: // Usage & stats
+	case 8: // Remote Access (Relay)
 		return 8
-	default: // Storage (3)
+	case 4: // Usage & stats
 		return 9
+	default: // Storage (3)
+		return 10
 	}
 }
 
@@ -137,6 +139,8 @@ func (s *desktop) settingsTabTitle() string {
 			return "CLI 终端与 Shell"
 		}
 		return "CLI Terminal"
+	case 10:
+		return s.modelProvidersTabTitle()
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -151,12 +155,13 @@ func settingsModalTransition(p palette, reduceMotion bool) ui.ElementTransition 
 		Ease:         motion.SoftEase,
 		ExitDuration: 130 * time.Millisecond,
 		ExitEase:     motion.SoftEase,
-		Enter:        &ui.Motion{Opacity: 0, Y: 10, Scale: 0.985},
-		Exit:         &ui.Motion{Opacity: 0, Y: 6, Scale: 0.99},
+		Position:     true,
+		Enter:        &ui.Motion{Opacity: 1, Y: 10},
+		Exit:         &ui.Motion{Opacity: 1, Y: 6},
 	}
 }
 
-func settingsScrimTransition(p palette, reduceMotion bool) ui.ElementTransition {
+func overlayFadeTransition(p palette, reduceMotion bool) ui.ElementTransition {
 	if p.Transition.Duration < 0 || reduceMotion {
 		return ui.ElementTransition{Duration: -1}
 	}
@@ -178,12 +183,10 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	scrimBg := ui.RGBA(24, 28, 42, 0.14)
-	scrimBlur := float32(4)
 	if p.Dark {
 		scrimBg = ui.RGBA(4, 6, 14, 0.30)
 	}
 	if glassIsSolid(p.GlassLevel) {
-		scrimBlur = 0
 		if p.Nebula {
 			scrimBg = nebulaModalBackdropColor(p.Dark)
 		} else if p.Dark {
@@ -220,131 +223,133 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	navW := clampF32(modalW*0.18, 212, 256)
 
 	ui.Overlay(c.Key("settings-modal"), func() {
-		ov := ui.Column(c.Key("settings-modal-scrim")).Fill().Modal().
-			Material(modalScrimGlassMaterial(p, scrimBg, scrimBlur)).
-			Padding(topInset, sideInset, bottomInset, sideInset).
-			AlignItems(ui.Center).Justify(ui.Center).
-			Transition(settingsScrimTransition(p, reduceMotion))
-
-		if !s.hasSettingsChildOverlay() && (ov.OverlayShortcut(0, ui.KeyEscape) || ov.OverlayShortcut(ui.Cmd, ui.KeyComma)) {
+		// Direct overlay children keep their transitions when Settings closes.
+		dim := modalScrimGlassMaterial(p, scrimBg, 0).Tint
+		ui.Box(c.Key("settings-dim")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+			Background(dim).
+			Transition(overlayFadeTransition(p, reduceMotion))
+		sheetMotion := settingsModalTransition(p, reduceMotion)
+		if sheetMotion.Exit != nil {
+			sheetMotion.Exit = &ui.Motion{Opacity: 0, Y: 12}
+		}
+		sheet := ui.Box(c.Key("settings-workspace")).Role(ui.RoleDialog).Label(s.tr("Settings")).
+			Absolute().Left((winW-modalW)/2).Top(topInset+(winH-topInset-bottomInset-modalH)/2).Modal().
+			Width(modalW).Height(modalH).MaxWidth(modalW).MaxHeight(modalH).
+			Radius(sheetRadius).Clip().
+			Material(liquidSettingsSheetMaterial(p, sheetBg, s.themeWave.active)).
+			Border(1, sheetBorder).
+			Shadow(0, 28, 84, 0, liquidGlassShadow(p)).
+			Transition(sheetMotion)
+		if !s.hasSettingsChildOverlay() && (sheet.OverlayShortcut(0, ui.KeyEscape) || sheet.OverlayShortcut(ui.Cmd, ui.KeyComma)) {
 			s.settings = false
 		}
+		if !s.hasSettingsChildOverlay() && sheet.PressedOutside() {
+			if s.hasVisibleTopNotification() {
+				s.settingsOutsidePressed = true
+			} else {
+				s.settings = false
+			}
+		}
 
-		ov.Children(func() {
-			sheet := ui.Box(c.Key("settings-workspace")).Role(ui.RoleDialog).Label(s.tr("Settings")).
-				Width(modalW).Height(modalH).MaxWidth(modalW).MaxHeight(modalH).
-				Radius(sheetRadius).Clip().
-				Material(liquidSettingsSheetMaterial(p, sheetBg, s.themeWave.active)).
-				Border(1, sheetBorder).
-				Shadow(0, 28, 84, 0, liquidGlassShadow(p)).
-				Transition(settingsModalTransition(p, reduceMotion))
-			if !s.hasSettingsChildOverlay() && sheet.PressedOutside() {
-				if s.hasVisibleTopNotification() {
-					s.settingsOutsidePressed = true
-				} else {
-					s.settings = false
-				}
+		sheet.Children(func() {
+			if narrow {
+				ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
+					ui.Row(c).Height(44).Padding(0, 12, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).
+						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+						vortexBrandMark(c, p, 15)
+						ui.Text(c, s.tr("Settings")).FontSize(14.5).FontWeight(650).TextColor(p.Text).SingleLine()
+						ui.Spacer(c)
+						if s.settingsTab == 1 {
+							lobeBtn(c, p, "settings-probe-top", s.tr("Refresh status"), btnOpts{
+								Variant: action.Default,
+								Size:    ltheme.Small,
+								Icon:    kubai.RefreshCw(),
+								Loading: s.probing,
+							}).OnClick(func() {
+								s.refreshRuntimeStatusFromSettings(s.settingsRuntime)
+							})
+						}
+						s.settingsCloseButton(c, p)
+					})
+					narrowTabs := []struct {
+						idx   int
+						label string
+					}{
+						{0, s.tr("Appearance")},
+						{1, s.tr("Agents")},
+						{10, s.modelProvidersTabTitle()},
+						{9, func() string {
+							if s.isZH() {
+								return "CLI 终端"
+							}
+							return "CLI Terminal"
+						}()},
+						{6, s.tr("Extensions")},
+						{7, s.tr("Automation")},
+						{8, s.tr("Remote Access")},
+						{5, s.tr("Projects")},
+						{2, s.tr("Shortcuts")},
+						{4, s.tr("Usage & stats")},
+						{3, s.tr("Data & Storage")},
+					}
+					ui.Row(c).FillWidth().Padding(0, 14).Gap(14).AlignItems(ui.Center).Shrink(0).
+						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+						for _, tab := range narrowTabs {
+							tb := tab
+							active := s.settingsTab == tb.idx
+							btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-narrow-tab-%d", tb.idx))).Label(tb.label).
+								Height(34).Padding(0, 2).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
+							if active {
+								btn.BorderWidth(0, 0, 2, 0).BorderColor(p.Accent)
+							} else {
+								btn.BorderWidth(0, 0, 2, 0).BorderColor(ui.Transparent)
+							}
+							txtCol, weight := p.TextMuted, 500
+							if active {
+								txtCol, weight = p.Text, 600
+							}
+							btn.Children(func() {
+								ui.Text(c, tb.label).FontSize(12.5).FontWeight(weight).TextColor(txtCol).SingleLine()
+							}).OnClick(func() {
+								s.settingsTab = tb.idx
+								if tb.idx == 4 {
+									s.loadUsageStats()
+									s.probe()
+								} else if tb.idx == 6 {
+									s.loadExtensions(true)
+								} else if tb.idx == 7 {
+									s.loadComputerStatus(false)
+								} else if tb.idx == 8 {
+									s.loadRelayStatus()
+								} else if tb.idx == 9 {
+									s.loadCLITerminalConfig(false)
+								}
+							})
+						}
+					})
+					s.settingsContent(c, p, true, modalW)
+				})
+				return
 			}
 
-			sheet.Children(func() {
-				if narrow {
-					ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
-						ui.Row(c).Height(44).Padding(0, 12, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).
-							BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-							vortexBrandMark(c, p, 15)
-							ui.Text(c, s.tr("Settings")).FontSize(14.5).FontWeight(650).TextColor(p.Text).SingleLine()
-							ui.Spacer(c)
-							if s.settingsTab == 1 {
-								lobeBtn(c, p, "settings-probe-top", s.tr("Refresh status"), btnOpts{
-									Variant: action.Default,
-									Size:    ltheme.Small,
-									Icon:    kubai.RefreshCw(),
-									Loading: s.probing,
-								}).OnClick(func() {
-									s.refreshRuntimeStatusFromSettings(s.settingsRuntime)
-								})
-							}
-							s.settingsCloseButton(c, p)
+			// Desktop centered Nebula Glass modal sheet:
+			// fluid left nav rail + spacious right content pane scaling with window size.
+			ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
+				s.settingsNavRail(c, p, navW, reduceMotion)
+
+				ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
+					// Quiet modal top strip: subtle breadcrumb + Esc close
+					ui.Row(c).Height(40).Padding(0, 12, 0, 26).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, s.tr("Settings")).FontSize(12).FontWeight(520).TextColor(p.TextSubtle).SingleLine()
+							ui.Icon(c, kubai.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.7)).Shrink(0)
+							ui.Text(c, s.settingsTabTitle()).FontSize(12).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 						})
-						narrowTabs := []struct {
-							idx   int
-							label string
-						}{
-							{0, s.tr("Appearance")},
-							{1, s.tr("Agents")},
-							{9, func() string {
-								if s.isZH() {
-									return "CLI 终端"
-								}
-								return "CLI Terminal"
-							}()},
-							{6, s.tr("Extensions")},
-							{7, s.tr("Automation")},
-							{8, s.tr("Remote Access")},
-							{5, s.tr("Projects")},
-							{2, s.tr("Shortcuts")},
-							{4, s.tr("Usage & stats")},
-							{3, s.tr("Data & Storage")},
-						}
-						ui.Row(c).FillWidth().Padding(0, 14).Gap(14).AlignItems(ui.Center).Shrink(0).
-							BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-							for _, tab := range narrowTabs {
-								tb := tab
-								active := s.settingsTab == tb.idx
-								btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-narrow-tab-%d", tb.idx))).Label(tb.label).
-									Height(34).Padding(0, 2).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-								if active {
-									btn.BorderWidth(0, 0, 2, 0).BorderColor(p.Accent)
-								} else {
-									btn.BorderWidth(0, 0, 2, 0).BorderColor(ui.Transparent)
-								}
-								txtCol, weight := p.TextMuted, 500
-								if active {
-									txtCol, weight = p.Text, 600
-								}
-								btn.Children(func() {
-									ui.Text(c, tb.label).FontSize(12.5).FontWeight(weight).TextColor(txtCol).SingleLine()
-								}).OnClick(func() {
-									s.settingsTab = tb.idx
-									if tb.idx == 4 {
-										s.loadUsageStats()
-										s.probe()
-									} else if tb.idx == 6 {
-										s.loadExtensions(true)
-									} else if tb.idx == 7 {
-										s.loadComputerStatus(false)
-									} else if tb.idx == 8 {
-										s.loadRelayStatus()
-									} else if tb.idx == 9 {
-										s.loadCLITerminalConfig(false)
-									}
-								})
-							}
-						})
-						s.settingsContent(c, p, true, modalW)
+						ui.Spacer(c)
+						s.settingsCloseButton(c, p)
 					})
-					return
-				}
 
-				// Desktop centered Nebula Glass modal sheet:
-				// fluid left nav rail + spacious right content pane scaling with window size.
-				ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-					s.settingsNavRail(c, p, navW, reduceMotion)
-
-					ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
-						// Quiet modal top strip: subtle breadcrumb + Esc close
-						ui.Row(c).Height(40).Padding(0, 12, 0, 26).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-								ui.Text(c, s.tr("Settings")).FontSize(12).FontWeight(520).TextColor(p.TextSubtle).SingleLine()
-								ui.Icon(c, kubai.ChevronRight()).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.7)).Shrink(0)
-								ui.Text(c, s.settingsTabTitle()).FontSize(12).FontWeight(580).TextColor(p.TextMuted).SingleLine()
-							})
-							ui.Spacer(c)
-							s.settingsCloseButton(c, p)
-						})
-
-						s.settingsContent(c, p, false, modalW-navW)
-					})
+					s.settingsContent(c, p, false, modalW-navW)
 				})
 			})
 		})
@@ -602,6 +607,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 			title: s.tr("Agents"),
 			items: []navEntry{
 				{idx: 1, label: s.tr("Agent providers"), icon: kubai.Bot()},
+				{idx: 10, label: s.modelProvidersTabTitle(), icon: kubai.Layers(), meta: s.modelProvidersNavBadge()},
 				{idx: 9, label: func() string {
 					if s.isZH() {
 						return "CLI 终端"
@@ -733,7 +739,11 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 	}
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	pageKey := fmt.Sprintf("tab:%d", s.settingsTab)
-	pageProg, pageDir, pageEntered := s.settingsPageAnim.eval(c, pageKey, settingsTabNavOrder(s.settingsTab), settingsPageRevealDur, reduceMotion, s.themeWave.active)
+	pageOrder := settingsTabNavOrder(s.settingsTab)
+	if s.settingsPageAnim.key == "" {
+		s.settingsPageAnim = settingsRevealAnim{key: pageKey, lastOrder: pageOrder, startedAt: c.Now()}
+	}
+	pageProg, pageDir, pageEntered := s.settingsPageAnim.eval(c, pageKey, pageOrder, settingsPageRevealDur, reduceMotion, s.themeWave.active)
 	if s.settingsTab == 1 && !pageEntered.IsZero() && pageEntered.After(s.settingsQuotaEntered) {
 		s.settingsQuotaEntered = pageEntered
 	}
@@ -746,8 +756,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 	maxW := min(innerW, float32(980))
 	if s.settingsTab == 4 {
 		maxW = min(innerW, float32(1280))
-	} else if s.settingsTab == 1 || s.settingsTab == 6 {
-		maxW = min(innerW, float32(1040))
+	} else if s.settingsTab == 1 || s.settingsTab == 6 || s.settingsTab == 10 {
+		maxW = min(innerW, float32(1080))
 	}
 	topPad := float32(2)
 	sectionGap := float32(16)
@@ -756,13 +766,7 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(topPad, padX, 24, padX).Children(func() {
 				stage := ui.Column(c.Key(fmt.Sprintf("settings-stage-%d", s.settingsTab))).
 					FillWidth().MaxWidth(maxW).MinWidth(0).Gap(sectionGap)
-				if pageProg < 0.999 {
-					if narrow {
-						stage.Translate((1-pageProg)*16*pageDir, 0).Opacity(0.18 + 0.82*pageProg)
-					} else {
-						stage.Translate(0, (1-pageProg)*14*pageDir).Opacity(0.18 + 0.82*pageProg)
-					}
-				}
+				applyDirectionalReveal(stage, pageProg, pageDir, narrow, 14, 0)
 				stage.Children(func() {
 					switch s.settingsTab {
 					case 0:
@@ -783,14 +787,18 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 						s.settingsRelayPage(c, p, narrow)
 					case 9:
 						s.settingsCLITerminalPage(c, p, narrow)
+					case 10:
+						s.settingsModelProvidersPage(c, p, narrow)
 					default:
 						s.settingsStoragePage(c, p)
 					}
 				})
 			})
 		})
-		if s.settingsTab == 1 {
+		if s.settingsTab == 1 && !(s.settingsRuntime == "pi" && s.ext.piRuntimeSubTab != 0 && !s.settingsDirty()) {
 			s.settingsRuntimesFooter(c, p, padX, maxW)
+		} else if s.settingsTab == 10 {
+			s.settingsModelProvidersFooter(c, p, padX, maxW)
 		}
 	})
 }

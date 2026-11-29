@@ -226,6 +226,48 @@ func TestTurnChangesFallbackFromToolEdits(t *testing.T) {
 	}
 }
 
+func TestTurnChangesFallbackIgnoresFailedExternalAndAuthoritativeEmpty(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	threadID := s.selected
+	for i := range s.snapshot.Threads {
+		if s.snapshot.Threads[i].ID == threadID {
+			s.snapshot.Threads[i].Worktree = filepath.FromSlash("/repo/project")
+		}
+	}
+
+	// Case 1: failed edit + external artifact path outside worktree must produce NO TurnChanges card.
+	run1 := "run-failed-ext-1"
+	// Case 2: authoritative empty `{"files":[]}` changes entry (e.g. reverted edit in Git repo) suppresses tool fallback.
+	run2 := "run-reverted-2"
+	s.snapshot.Runs = []domain.Run{
+		{ID: run1, ThreadID: threadID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-60 * time.Second), FinishedAt: now.Add(-40 * time.Second)},
+		{ID: run2, ThreadID: threadID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-30 * time.Second), FinishedAt: now.Add(-5 * time.Second)},
+	}
+	history := []domain.Entry{
+		{Seq: 1, ID: "f1", RunID: run1, Kind: "input", Title: "User", Text: "分析方案"},
+		{Seq: 2, ID: "f2", RunID: run1, Kind: "tool", Title: "edit_file", Status: "failed",
+			Text: `{"Path":"/repo/project/internal/ui/chat.go","Target":"missing","Replacement":"x"}`},
+		{Seq: 3, ID: "f3", RunID: run1, Kind: "tool", Title: "write_file", Status: "completed",
+			Text: `{"Path":"/other/appdata/brain/plan.md","Content":"# plan\n"}`},
+		{Seq: 4, ID: "f4", RunID: run1, Kind: "assistant", Title: "AGY", Text: "已完成分析。", Status: "completed"},
+
+		{Seq: 5, ID: "r1", RunID: run2, Kind: "input", Title: "User", Text: "临时修改并撤销"},
+		{Seq: 6, ID: "r2", RunID: run2, Kind: "tool", Title: "Edit", Status: "completed",
+			Text: `{"file_path":"/repo/project/internal/ui/chat.go","old_string":"a\n","new_string":"b\n"}`},
+		{Seq: 7, ID: "r3", RunID: run2, Kind: "assistant", Title: "Claude Code", Text: "已撤销更改。", Status: "completed"},
+		{Seq: 8, ID: "r4", RunID: run2, Kind: "changes", Title: "Changed files", Text: `{"files":[]}`, Status: "completed"},
+	}
+
+	rows := s.buildTimelineRows(threadID, history)
+	for _, r := range rows {
+		if r.kind == timelineRowChanges {
+			t.Fatalf("expected NO TurnChanges row for failed/external/reverted turns, got run=%s tc=%+v", r.runID, r.turnChanges)
+		}
+	}
+}
+
 func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
 	now := time.Now()
 	s := demoDesktop()
@@ -281,8 +323,8 @@ func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
 		})},
 		{Seq: 4, ID: "lc-chg", RunID: runID, Kind: "changes", Title: "Changed files", Text: domain.FormatTurnChanges(tc), Status: "completed"},
 	}
-	s.timelineCache.rows = nil
-	s.timelineCache.listRows = nil
+	s.session(s.selected).timelineCache.rows = nil
+	s.session(s.selected).timelineCache.listRows = nil
 
 	// Frame right after completion: changes card waits for reveal + breathing beat instead of slamming in immediately.
 	tester.Frame()

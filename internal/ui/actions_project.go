@@ -131,6 +131,7 @@ func (s *desktop) applyProjectRemovedLocally(projectID string) {
 			}
 		}
 		s.snapshot.Runs = keptRuns
+		s.runsChanged()
 
 		keptApprovals := make([]domain.Approval, 0, len(s.snapshot.Approvals))
 		for _, a := range s.snapshot.Approvals {

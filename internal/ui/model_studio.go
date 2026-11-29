@@ -6,11 +6,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"vortex/internal/app"
 	"vortex/internal/domain"
-	"github.com/egoist/mygo/ui"
 	"vortex/internal/ui/kubai"
-	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 
 func formatModelContextBadge(rt string, m domain.ModelInfo) string {
@@ -433,7 +433,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 	// ── Popover Panel: Fixed 330 × 456, Opaque, Upward 6px, Right-Aligned (R-05, R-19, R-39, R-49) ──
 	ui.PopoverBase(c.Key(opts.Key+"-pop"), btn, activeOpen, func(panel ui.Element) {
 		panel.AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 6, 0).AttachedOrigin()
-		panel.TextColor(p.Text)
+		panel.TextColor(p.Text).Transition(s.upwardPopupTransition(c))
 
 		const (
 			panelW       float32 = 364
@@ -904,6 +904,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					if s.modelRailItemRects == nil {
 						s.modelRailItemRects = make(map[string]ui.Rect, len(visibleRTs)+2)
 					}
+					// Exit frames keep these draw callbacks alive after the picker clears its rail state.
+					railRects := s.modelRailItemRects
 					railCol := ui.Column(c.Key(opts.Key + "-rail")).Width(railW).Height(middleH).Shrink(0).
 						Background(railBg)
 					railCol.Draw(func(pt *ui.Painter, r ui.Rect) {
@@ -912,7 +914,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 					// Determine animated indicator target Y and color (Snappy 240ms + color morph, Section 3.7).
 					activeRailKey := opts.Key + ":" + s.modelProviderTab
-					activeRailRect, hasRailRect := s.modelRailItemRects[activeRailKey]
+					activeRailRect, hasRailRect := railRects[activeRailKey]
 					railIndColorTarget := p.Accent
 					switch s.modelProviderTab {
 					case "":
@@ -937,7 +939,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					}
 
 					railCol.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-						s.modelRailBarRect = r
+						if *activeOpen {
+							s.modelRailBarRect = r
+						}
 						if canGlideRail {
 							// Clip indicator bar to stay strictly inside rail bounds (and out of bottom + area).
 							iy := r.Y + railIndY
@@ -974,7 +978,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							}
 							allBtn.Draw(func(_ *ui.Painter, br ui.Rect) {
 								if br.H > 10 {
-									s.modelRailItemRects[opts.Key+":"] = br
+									railRects[opts.Key+":"] = br
 								}
 							})
 							allBtn.Children(func() {
@@ -1015,7 +1019,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							}
 							favBtn.Draw(func(_ *ui.Painter, br ui.Rect) {
 								if br.H > 10 {
-									s.modelRailItemRects[opts.Key+":"+modelTabFreq] = br
+									railRects[opts.Key+":"+modelTabFreq] = br
 								}
 							})
 							favBtn.Children(func() {
@@ -1056,7 +1060,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 										abHovered := ab.Hovered()
 										ab.Draw(func(pt *ui.Painter, br ui.Rect) {
 											if br.H > 10 {
-												s.modelRailItemRects[opts.Key+":"+rt] = br
+												railRects[opts.Key+":"+rt] = br
 											}
 											if isViewed {
 												pt.FillGradient(br, ui.LinearGradient{
@@ -1241,6 +1245,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							kbFocused := kbIdx >= 0 && kbIdx == s.modelSelectedIdx
 							fav := s.isFavoriteModel(rt, m.ID)
 							starClicked := false
+							altEngineClicked := false
+							altRT, altModelID, hasAltEngine := s.alternatePiCodexTarget(rt, m)
 							desc := cleanModelDescription(m.Name, m.Description)
 							if subtitlePrefix != "" {
 								if desc != "" {
@@ -1313,7 +1319,28 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								})
 
 								ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-									if !opts.ModelOnly {
+									if !opts.ReadOnly && !opts.Disabled && opts.AllowSwitchRT && !opts.ModelOnly && hasAltEngine && (rowHovered || selected) {
+										altSpec := agentColors(altRT, p.Dark)
+										altTip := fmt.Sprintf(s.tr("Run this model with %s"), runtimeName(altRT))
+										altBtn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-alt-%s-%s-%s", opts.Key, keyPrefix, rt, m.ID))).
+											Label(altTip).Height(19).Padding(0, 6, 0, 4).Gap(3).Radius(999).
+											AlignItems(ui.Center).Cursor(ui.CursorPointer).
+											Background(altSpec.Acc2.Alpha(0.14)).Border(1, altSpec.Acc2.Alpha(0.38))
+										if altBtn.Hovered() {
+											altBtn.Background(altSpec.Acc2.Alpha(0.24)).Border(1, altSpec.Acc2.Alpha(0.65))
+										}
+										altBtn.Children(func() {
+											agentTileBadge(c, altRT, p.Dark, 12, false)
+											ui.Text(c, runtimeName(altRT)).FontSize(9.5).FontWeight(620).TextColor(altSpec.Acc).SingleLine()
+										})
+										overlay.Tooltip(c, altBtn, altTip, overlay.TooltipProps{})
+										if altBtn.Clicked() {
+											altEngineClicked = true
+											if opts.OnSelectModel != nil {
+												opts.OnSelectModel(altRT, altModelID)
+											}
+										}
+									} else if !opts.ModelOnly {
 										ui.Text(c, effCountText).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 									}
 									if !opts.ReadOnly && (fav || rowHovered) {
@@ -1341,7 +1368,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									}
 								})
 							})
-							if !opts.ReadOnly && !opts.Disabled && row.Clicked() && !starClicked {
+							if !opts.ReadOnly && !opts.Disabled && row.Clicked() && !starClicked && !altEngineClicked {
 								if selected {
 									closeAll()
 								} else if opts.OnSelectModel != nil {
@@ -1733,6 +1760,20 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							closeAll()
 							s.openSettings(1, menuRT)
 						})
+
+						// Quick link to Cindy-style Model Providers for eligible agents (Pi & Codex only)
+						if domain.IsCustomProviderEligibleRuntime(menuRT) {
+							mpBtn := ui.ButtonBase(c.Key(opts.Key+"-am-mp")).Label(s.tr("Model Providers")).
+								FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
+								Cursor(ui.CursorPointer)
+							styleGlassOptionRow(mpBtn, p, false, mpBtn.Hovered())
+							mpBtn.Children(func() {
+								ui.Text(c, s.tr("Add models / providers")).FontSize(11.5).FontWeight(540).TextColor(p.Accent).SingleLine()
+							}).OnClick(func() {
+								closeAll()
+								s.openSettings(10, "")
+							})
+						}
 					})
 				}
 
@@ -1880,8 +1921,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							})
 						})
 
-						// Footer link to Settings > Agent
-						mngFoot := ui.Box(c).FillWidth().Padding(6, 10, 8, 10).Shrink(0)
+						// Footer links to Settings > Agent & Model Providers
+						mngFoot := ui.Row(c).FillWidth().Padding(6, 10, 8, 10).Gap(6).AlignItems(ui.Center).Shrink(0)
 						mngFoot.Draw(func(pt *ui.Painter, r ui.Rect) {
 							pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}, divColor, 0)
 						})
@@ -1893,10 +1934,24 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								openCfg.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 							}
 							openCfg.Children(func() {
-								ui.Text(c, s.tr("Open Settings > Agent")).FontSize(10.5).FontWeight(560).TextColor(p.Accent).SingleLine()
+								ui.Text(c, s.tr("Open Settings > Agent")).FontSize(10.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 							}).OnClick(func() {
 								closeAll()
 								s.openSettings(1, opts.RuntimeID)
+							})
+							ui.Spacer(c)
+							openMP := ui.ButtonBase(c.Key(opts.Key+"-mng-mp")).Label(s.tr("Add models / providers")).
+								Height(22).Padding(0, 7).Radius(6).AlignItems(ui.Center).
+								Background(p.AccentSurface.Alpha(0.65)).Border(1, p.Accent.Alpha(0.28)).
+								Cursor(ui.CursorPointer).Transition(p.Transition)
+							if openMP.Hovered() {
+								openMP.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.50))
+							}
+							openMP.Children(func() {
+								ui.Text(c, "+ "+s.tr("Model Providers")).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
+							}).OnClick(func() {
+								closeAll()
+								s.openSettings(10, "")
 							})
 						})
 					})
@@ -1923,6 +1978,72 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			})
 		})
 	})
+}
+
+// alternatePiCodexTarget resolves whether model m on runtime rt also has a live
+// runnable counterpart on another custom-provider-eligible runtime, enabling 1-click
+// inline engine switching directly on the model row.
+func (s *desktop) alternatePiCodexTarget(rt string, m domain.ModelInfo) (altRT, altModelID string, ok bool) {
+	if !domain.IsCustomProviderEligibleRuntime(rt) || s.probes == nil {
+		return "", "", false
+	}
+	id := strings.TrimSpace(m.ID)
+	if id == "" {
+		return "", "", false
+	}
+	eligible := domain.CustomProviderRuntimeIDs()
+	findInRuntime := func(targetRT string, candidates ...string) (string, bool) {
+		otherInfo, avail := s.probes[targetRT]
+		if !avail || !otherInfo.Available || len(otherInfo.Models) == 0 {
+			return "", false
+		}
+		for _, cand := range candidates {
+			for _, om := range otherInfo.Models {
+				if strings.EqualFold(strings.TrimSpace(om.ID), cand) {
+					return om.ID, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	low := strings.ToLower(id)
+	// 1. Bridged Codex model on a Codex-synced runtime -> native Codex.
+	if cap, capOK := domain.RuntimeCustomProviderCap(rt); capOK && cap.SupportsCodexSync && strings.HasPrefix(low, "openai-codex/") {
+		bare := id[len("openai-codex/"):]
+		if match, found := findInRuntime("codex", bare); found {
+			return "codex", match, true
+		}
+		return "", "", false
+	}
+
+	// 2. Native Codex model -> synced Codex-bridge runtime.
+	if rt == "codex" && !strings.Contains(id, "/") {
+		for _, candRT := range eligible {
+			if candRT == rt {
+				continue
+			}
+			if cap, capOK := domain.RuntimeCustomProviderCap(candRT); capOK && cap.SupportsCodexSync {
+				if match, found := findInRuntime(candRT, "openai-codex/"+id, "openai/"+id); found {
+					return candRT, match, true
+				}
+			}
+		}
+		return "", "", false
+	}
+
+	// 3. Exact custom `<provider>/<model>` shared across eligible runtimes.
+	if strings.Contains(id, "/") {
+		for _, candRT := range eligible {
+			if strings.EqualFold(candRT, rt) {
+				continue
+			}
+			if match, found := findInRuntime(candRT, id); found {
+				return candRT, match, true
+			}
+		}
+	}
+	return "", "", false
 }
 
 func scrollModelIdxIntoView(sc *ui.ScrollState, idx int, viewportH float32) {

@@ -21,5 +21,15 @@ func startOwned(cmd *exec.Cmd) (func(), error) {
 	return func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }, nil
 }
 
-func hide(*exec.Cmd)       {}
+func hide(*exec.Cmd) {}
+
+func silent(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	if !cmd.SysProcAttr.Setpgid && !cmd.SysProcAttr.Setctty {
+		cmd.SysProcAttr.Setsid = true
+	}
+}
+
 func Detach(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }

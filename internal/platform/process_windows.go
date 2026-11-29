@@ -108,6 +108,17 @@ func hide(cmd *exec.Cmd) {
 	}
 }
 
+func silent(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	// Strip CREATE_NEW_CONSOLE and DETACHED_PROCESS so CREATE_NO_WINDOW always
+	// takes effect: child console processes inherit an invisible console and
+	// never trigger conhost/Windows Terminal windows.
+	cmd.SysProcAttr.CreationFlags &^= windows.CREATE_NEW_CONSOLE | windows.DETACHED_PROCESS
+	hide(cmd)
+}
+
 func Detach(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,

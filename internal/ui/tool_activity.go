@@ -96,12 +96,6 @@ func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int,
 	addHop := row.AnimateTo("add-hop", 0, motion.Bouncy(380*time.Millisecond))
 	delHop := row.AnimateTo("del-hop", 0, motion.Bouncy(380*time.Millisecond))
 
-	pulse := float32(1)
-	if running {
-		phase := row.Loop("diff-pulse", 1300*time.Millisecond, ui.Linear)
-		pulse = 0.82 + 0.18*float32(0.5+0.5*math.Sin(float64(phase)*2*math.Pi))
-	}
-
 	dispAdded := max(0, int(math.Round(float64(addF))))
 	dispRemoved := max(0, int(math.Round(float64(delF))))
 
@@ -110,9 +104,6 @@ func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int,
 			glow := clamp01(addHop)
 			bgAlpha := clamp01(0.18 * glow)
 			fg := p.DiffAdd
-			if running {
-				fg = fg.Alpha(0.78 + 0.22*pulse)
-			}
 			chip := ui.Box(c.Key(key+"/add")).Padding(0, 1).Radius(3.5).Shrink(0)
 			if bgAlpha > 0.01 {
 				chip.Background(p.SuccessSurface.Alpha(bgAlpha))
@@ -129,9 +120,6 @@ func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int,
 			glow := clamp01(delHop)
 			bgAlpha := clamp01(0.18 * glow)
 			fg := p.DiffDel
-			if running {
-				fg = fg.Alpha(0.78 + 0.22*pulse)
-			}
 			chip := ui.Box(c.Key(key+"/del")).Padding(0, 1).Radius(3.5).Shrink(0)
 			if bgAlpha > 0.01 {
 				chip.Background(p.DangerSurface.Alpha(bgAlpha))

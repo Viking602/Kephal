@@ -129,8 +129,16 @@ func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 		}
 	}
 	st = t.conn.snapshot()
-	if d.Mode != "" && st.mode != d.Mode && (len(st.modeOptions) == 0 || st.modeOptions[d.Mode]) {
-		if err := t.setOption(ctx, "mode", d.Mode, d); err != nil {
+	modeTarget := d.Mode
+	if t.spec.Thread.Role == "subagent-readonly" && modeTarget != "" && len(st.modeOptions) > 0 && !st.modeOptions[modeTarget] {
+		if st.modeOptions["default"] {
+			modeTarget = "default"
+		} else {
+			modeTarget = ""
+		}
+	}
+	if modeTarget != "" && st.mode != modeTarget && (len(st.modeOptions) == 0 || st.modeOptions[modeTarget]) {
+		if err := t.setOption(ctx, "mode", modeTarget, d); err != nil {
 			return err
 		}
 	}
@@ -207,6 +215,8 @@ func (t *acpTurn) setOption(ctx context.Context, id, value string, d acpDesired)
 func pickThoughtLevel(effort domain.EffortLevel, opts map[string]bool) string {
 	chain := []string{string(effort)}
 	switch effort {
+	case domain.EffortUltra:
+		chain = append(chain, "max", "xhigh", "high")
 	case domain.EffortMax:
 		chain = append(chain, "xhigh", "high")
 	case domain.EffortXHigh:
@@ -1235,6 +1245,35 @@ func (t *acpTurn) emitPlan(planJSON, status string) {
 	})
 }
 
+func isReadOnlyAGYTool(kind, name, title string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch k {
+	case "edit", "delete", "move", "execute":
+		return false
+	}
+	for _, raw := range []string{name, title} {
+		n := strings.ToLower(strings.TrimSpace(raw))
+		if n == "" {
+			continue
+		}
+		if idx := strings.IndexByte(n, '('); idx > 0 {
+			n = strings.TrimSpace(n[:idx])
+		}
+		switch n {
+		case "read_file", "view_file", "view_file_outline", "view_code_item",
+			"grep_search", "find_by_name", "list_dir", "list_directory",
+			"search_web", "read_url_content", "list_resources", "read_resource",
+			"update_steps":
+			return true
+		case "edit_file", "write_file", "write_to_file", "replace_file_content",
+			"multi_replace_file_content", "delete_file", "run_command", "command_status",
+			"send_command_input", "bash", "powershell", "shell", "call_mcp_tool":
+			return false
+		}
+	}
+	return k == "read" || k == "search" || k == "fetch" || k == "think"
+}
+
 // permission turns session/request_permission into an Vortex approval card.
 func (t *acpTurn) permission(m rpcMsg) {
 	var p struct {
@@ -1246,12 +1285,35 @@ func (t *acpTurn) permission(m rpcMsg) {
 		return
 	}
 	cancelled := map[string]any{"outcome": map[string]string{"outcome": "cancelled"}}
+	var tu acpToolUpdate
+	_ = json.UnmarshalNoCopy(p.ToolCall, &tu)
+	if t.spec.Thread.Role == "subagent-readonly" {
+		if t.cancelling || len(p.Options) == 0 {
+			_ = t.conn.respond(m.ID, cancelled)
+			return
+		}
+		st := t.tool(p.ToolCall)
+		kind, name, title := tu.Kind, tu.Name, tu.Title
+		if st != nil {
+			kind = firstNonEmpty(st.kind, kind)
+			name = firstNonEmpty(st.name, name)
+			title = firstNonEmpty(st.title, title)
+		}
+		decision := "decline"
+		if isReadOnlyAGYTool(kind, name, title) {
+			decision = "accept"
+		}
+		if opt := pickPermissionOption(p.Options, decision); opt != "" {
+			_ = t.conn.respond(m.ID, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": opt}})
+		} else {
+			_ = t.conn.respond(m.ID, cancelled)
+		}
+		return
+	}
 	if t.cancelling || len(t.pending) >= 8 || len(p.Options) == 0 {
 		_ = t.conn.respond(m.ID, cancelled)
 		return
 	}
-	var tu acpToolUpdate
-	_ = json.UnmarshalNoCopy(p.ToolCall, &tu)
 	st := t.tool(p.ToolCall)
 	method := "item/commandExecution/requestApproval"
 	kind, title, input := tu.Kind, tu.Title, compactJSON(tu.RawInput)

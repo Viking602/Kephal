@@ -49,6 +49,59 @@ type queuePromoteAnim struct {
 	fromQueue bool
 }
 
+type composerDraftEditor struct {
+	buffer ui.TextBuffer
+	text   string
+}
+
+// The indexed editor measures just enough paragraphs for the visible lines.
+// Keep the string binding for draft persistence, sends, and menu edits.
+func (e *composerDraftEditor) textArea(c *ui.Context, draft *string, onChange func()) ui.Element {
+	if *draft != e.text {
+		e.text = *draft
+		e.buffer.Set(e.text)
+	}
+	return ui.TextAreaBufferBase(c, &e.buffer).OnChange(func() {
+		text := e.buffer.String()
+		if text == e.text {
+			return
+		}
+		e.text, *draft = text, text
+		if onChange != nil {
+			onChange()
+		}
+	})
+}
+
+func (e *composerDraftEditor) keyHandler(draft *string, handle func(ui.TextKey) bool) func(ui.TextKey) bool {
+	return func(key ui.TextKey) bool {
+		switch key.Key {
+		case ui.KeyEscape, ui.KeyDown, ui.KeyUp, ui.KeyTab, ui.KeyEnter:
+		default:
+			return false
+		}
+		// Text and the shortcut can arrive in the same frame. Read the live value
+		// before handling the shortcut, then apply any replacement immediately.
+		text := key.Text()
+		*draft = text
+		if !handle(key) {
+			return false
+		}
+		if *draft != text {
+			e.text = *draft
+			key.SetText(e.text)
+		}
+		return true
+	}
+}
+
+func (s *desktop) handleComposerCompletionKey(key ui.TextKey, mention agentMentionTarget, slash slashMenuTarget) bool {
+	if key.Key == ui.KeyEnter && key.Mods != 0 {
+		return false
+	}
+	return s.handleComposerAgentMentionKey(key, mention) || s.handleComposerSlashKey(key, slash)
+}
+
 const (
 	messageFadeDuration   = 110 * time.Millisecond
 	messageLaunchDuration = 360 * time.Millisecond
@@ -304,6 +357,11 @@ func (s *desktop) syncQueuePromotions(c *ui.Context, v *sessionView, queued []do
 	if !v.historySeeded {
 		return
 	}
+	// Promotions only concern newly arrived entries. syncLiveEntryArrivals
+	// records this revision after promotions have seen it on each update.
+	if s.win != nil && v.knownEntries != nil && (v.arrivalsRevision == v.historyRevision || v.onlyStreamTextChangedSince(v.arrivalsRevision)) {
+		return
+	}
 	for _, e := range v.history {
 		if e.ID == "" {
 			continue
@@ -520,7 +578,11 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 	ui.Column(c).Padding(4, 22, 18, 22).Shrink(0).PassThrough().Children(func() {
 		chatLanePassThrough(c, func() {
 			cardRad := floatingDockRadius(p)
-			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().Radius(cardRad).Transition(p.Transition)
+			// MinHeight(115) keeps glass.Glass blur >= 4.025px at 1x scale so MyGo's
+			// BackdropOf uses down=2 (26 taps/px, ~0.70M taps) instead of down=1 (50 taps/px,
+			// 5.38M taps) — a ~7.7x reduction in composer blur texture fetches while keeping
+			// 100% live Liquid Glass refraction and blur during scrolling.
+			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().MinHeight(115).Radius(cardRad).Transition(p.Transition)
 			dragOver := s.handleComposerDrop(card, &v.attachments)
 			focused := card.FocusWithin()
 			cardTint := floatingDockGlassTint(p, focused)
@@ -545,6 +607,18 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 					}
 				},
 			}
+			sessMentionTarget := agentMentionTarget{
+				keyPrefix:   "sess-" + t.ID,
+				runtimeID:   t.Runtime,
+				draft:       &v.draft,
+				delegations: &v.delegations,
+				menu:        &v.agentMentionMenu,
+				onDraft:     func() { s.changeDraft(t.ID) },
+				onChange: func() {
+					v.delegationsGen++
+					s.changeDraft(t.ID)
+				},
+			}
 
 			card.Children(func() {
 				// Paint text and controls cleanly over the frosted glass composer surface.
@@ -557,25 +631,27 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 								ui.Text(c, s.tr("Drop to attach files (paste or drag supported)")).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
 							})
 						}
+						s.composerAnnotationsStrip(c, p, t, v)
+						s.composerDelegationsStrip(c, p, "sess-"+t.ID, &v.delegations, &v.agentMentionMenu, sessMentionTarget.onChange)
 						s.composerSkillsStrip(c, p, "sess-"+t.ID, &v.skills)
 						s.composerAttachmentsStrip(c, p, "sess-"+t.ID, &v.attachments)
-						in := ui.TextAreaBase(c.Key("compose-"+t.ID), &v.draft).
+						editor := *ui.Local(card, "draftEditor", func() *composerDraftEditor { return &composerDraftEditor{} })
+						in := editor.textArea(c.Key("compose-"+t.ID), &v.draft, func() { s.changeDraft(t.ID) }).
 							Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Message")).FillWidth().Lines(2, 7).Padding(2, 0).
 							FontSize(p.ChatFontSize).LineHeight(1.55).TextColor(p.Text).FocusRing(false).
-							OnChange(func() { s.changeDraft(t.ID) }).
 							OnPaste(func(pasted string) bool {
 								return s.handleComposerPaste(c, &v.attachments, pasted)
 							}).
-							OnTextKey(func(key ui.TextKey) bool {
-								if s.handleComposerSlashKey(key, sessSlashTarget) {
+							OnTextKey(editor.keyHandler(&v.draft, func(key ui.TextKey) bool {
+								if s.handleComposerCompletionKey(key, sessMentionTarget, sessSlashTarget) {
 									return true
 								}
 								if key.Key != ui.KeyEnter || !s.connected || v.sending {
 									return false
 								}
 								if key.Mods == ui.Alt && canSteer {
-									text := strings.TrimSpace(key.Text())
+									text := strings.TrimSpace(v.draft)
 									if text == "" || len(text) > app.MaxInput {
 										return true
 									}
@@ -586,8 +662,9 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 								if key.Mods != 0 && key.Mods != ui.Cmd {
 									return false
 								}
-								text := strings.TrimSpace(key.Text())
-								if (text == "" && len(v.attachments) == 0 && len(v.skills) == 0) || len(text) > app.MaxInput {
+								text := strings.TrimSpace(v.draft)
+								if (text == "" && len(v.attachments) == 0 && len(v.skills) == 0 && len(v.delegations) == 0 && len(v.annotations) == 0) ||
+									len(formatAnnotationsForPrompt(v.annotations, text)) > app.MaxInput {
 									return true
 								}
 								v.draft, v.editingDraft = text, true
@@ -596,9 +673,11 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 								}
 								s.send(t.ID)
 								return true
-							})
-						if v.slashMenu.refocusInput {
+							}))
+						if v.slashMenu.refocusInput || v.agentMentionMenu.refocusInput || v.annotationsFocusComposer {
 							v.slashMenu.refocusInput = false
+							v.agentMentionMenu.refocusInput = false
+							v.annotationsFocusComposer = false
 							in.Focus()
 						}
 						if r := in.LayoutBounds(); r.W > 4 && r.H > 4 {
@@ -697,9 +776,9 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 							}
 
 							hasTextDraft := strings.TrimSpace(v.draft) != ""
-							hasDraft := hasTextDraft || len(v.attachments) > 0 || len(v.skills) > 0
-							validDraft := hasDraft && len(v.draft) <= app.MaxInput
-							validSteer := hasTextDraft && len(v.draft) <= app.MaxInput
+							hasDraft := hasTextDraft || len(v.attachments) > 0 || len(v.skills) > 0 || len(v.delegations) > 0 || len(v.annotations) > 0
+							validDraft := hasDraft && len(formatAnnotationsForPrompt(v.annotations, v.draft)) <= app.MaxInput
+							validSteer := hasTextDraft && len(v.attachments) == 0 && len(v.skills) == 0 && len(v.delegations) == 0 && len(v.annotations) == 0 && len(v.draft) <= app.MaxInput
 							canStop := running && activeRun.State != domain.NeedsReconcile
 							stopping := activeRun.State == domain.Cancelling
 
@@ -741,8 +820,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 										sqCol = p.Danger
 									}
 									if stopping {
-										spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(14).TextColor(sqCol)
-										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+										paintSpinningIcon(c, "stop-spin-"+t.ID, kubai.LoaderCircle(), 14, 14, sqCol, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 									} else {
 										ui.Box(c).Size(9, 9).Radius(2).Background(sqCol)
 									}
@@ -785,8 +863,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 									}
 									stopBtn.Children(func() {
 										if stopping {
-											spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(13.5).TextColor(p.Danger)
-											spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+											paintSpinningIcon(c, "stop-compact-spin-"+t.ID, kubai.LoaderCircle(), 14, 13.5, p.Danger, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 										} else {
 											ui.Box(c).Size(9, 9).Radius(2).Background(p.Danger)
 										}
@@ -809,8 +886,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 								styleComposerSendButton(sendBtn, p, disabled, sendRad)
 								sendBtn.Children(func() {
 									if v.sending {
-										spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(15)
-										spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+										paintSpinningIcon(c, "send-spin-"+t.ID, kubai.LoaderCircle(), 15, 15, p.TextSubtle, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 									} else {
 										ui.Icon(c, kubai.ArrowUp()).FontSize(15)
 									}
@@ -834,6 +910,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 					s.sessionTelemetryPill(c, p, t, sessionStats, activeRun, running, false)
 				})
 			}
+			s.composerAgentMentionMenu(c, p, card, sessMentionTarget)
 			s.composerSlashMenu(c, p, card, sessSlashTarget)
 		})
 	})

@@ -269,7 +269,7 @@ func originRank(o domain.ExtensionOrigin) int {
 		return 0
 	case domain.OriginVortex:
 		return 1
-	case domain.OriginHostClaude, domain.OriginHostCodex, domain.OriginHostAGY:
+	case domain.OriginHostClaude, domain.OriginHostCodex, domain.OriginHostAGY, domain.OriginHostPi:
 		return 2
 	case domain.OriginSharedAgents:
 		return 3
@@ -289,7 +289,7 @@ func canonicalDirKey(dir string) string {
 // isReservedMCPID reports whether id is reserved for Vortex's built-in workbench MCP servers.
 func isReservedMCPID(id string) bool {
 	low := strings.ToLower(strings.TrimSpace(id))
-	return low == "vortex" || low == "vortex_computer"
+	return low == "vortex" || low == "vortex_computer" || low == "vortex_browser"
 }
 
 // DiscoverVisibleMCPs builds the unified list of all MCP servers visible and
@@ -372,6 +372,8 @@ func DiscoverSystemSkills(home string) map[string][]domain.AgentCommand {
 		"claude": filterSystemCommands(agent.BuiltinCommandsForRuntime("claude")),
 		"codex":  nil,
 		"agy":    nil,
+		"pi":     filterSystemCommands(agent.BuiltinCommandsForRuntime("pi")),
+		"dim":    filterSystemCommands(agent.BuiltinCommandsForRuntime("dim")),
 	}
 
 	var codexList [][]domain.AgentCommand
@@ -454,6 +456,7 @@ func ScanHostCandidates(home string, visibleSkills []domain.SkillItem, visibleMC
 	scanSkillSource(filepath.Join(h, ".codex", "skills"), domain.OriginHostCodex)
 	scanSkillSource(filepath.Join(h, ".gemini", "config", "skills"), domain.OriginHostAGY)
 	scanSkillSource(filepath.Join(h, ".gemini", "antigravity-cli", "skills"), domain.OriginHostAGY)
+	scanSkillSource(filepath.Join(h, ".pi", "agent", "skills"), domain.OriginHostPi)
 
 	sort.SliceStable(hostSkills, func(i, j int) bool {
 		if hostSkills[i].Origin != hostSkills[j].Origin {
@@ -491,6 +494,9 @@ func ScanHostCandidates(home string, visibleSkills []domain.SkillItem, visibleMC
 		addHostMCP(cfg)
 	}
 	for _, cfg := range parseJSONMCPFile(filepath.Join(h, ".gemini", "config", "mcp_config.json"), domain.OriginHostAGY) {
+		addHostMCP(cfg)
+	}
+	for _, cfg := range parseJSONMCPFile(filepath.Join(h, ".pi", "agent", "mcp.json"), domain.OriginHostPi) {
 		addHostMCP(cfg)
 	}
 

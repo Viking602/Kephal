@@ -7,10 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"vortex/internal/browser"
+	bAgent "vortex/internal/browser/agent"
 	"vortex/internal/cua"
 	"vortex/internal/domain"
 	"vortex/internal/extensions"
 	"vortex/internal/judge"
+	"vortex/internal/pluginjs"
 	agent "vortex/internal/runtime"
 	"vortex/internal/store"
 	"vortex/internal/tern"
@@ -38,19 +41,25 @@ type App struct {
 	tools         toolsState
 	collab        *sessionCollabState
 	asks          *hostAskState
+	subagents     *subagentManager
 	installer     installerState
 	cua           *cua.Manager
+	browserMgr    *browser.Manager
+	browserAgent  *bAgent.Facade
 	relay         *relayManager
 	tern          *tern.Manager
 	cliTerms      *cliTerminals
 	judge         *judge.Manager
 	board         *boardStore
+	plugins       *pluginjs.Manager
 	probeMu       sync.Mutex
 	probeSaveMu   sync.Mutex
 	probeCache    map[string]cachedProbe
 	probeInFlight map[string]*probeCall
 	quotaInFlight map[string]*probeCall
 	quotaSync     *quotaSyncState
+	proxyMu       sync.Mutex
+	providerProxy *providerProxy
 	retryBackoffs []time.Duration // optional override for tests; nil uses defaultAutoRetryBackoffs
 }
 
@@ -89,16 +98,24 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
 		collab:        newSessionCollabState(),
 		asks:          newHostAskState(),
+		subagents:     newSubagentManager(),
 		installer:     newInstallerState(),
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		tern:          tern.NewManager(dataDir),
 		cliTerms:      newCLITerminals(),
 		judge:         judge.NewManager(dataDir),
 		board:         newBoardStore(dataDir),
+		plugins:       pluginjs.NewManager(dataDir),
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
 		probeInFlight: make(map[string]*probeCall),
 		quotaInFlight: make(map[string]*probeCall),
 		quotaSync:     newQuotaSyncState()}
+	a.browserMgr = browser.NewManager(dataDir, func() {
+		if a.db != nil {
+			_ = a.db.EmitEvent(context.Background(), "browser.updated", "browser")
+		}
+	})
+	a.browserAgent = bAgent.NewFacade(a.browserMgr)
 	a.tern.SetConfig(settings.CLITerminal)
 	a.tern.SetTabSpawner(a.spawnCLITab)
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
@@ -125,6 +142,12 @@ func ProbeAll(ctx context.Context, adapters map[string]agent.Adapter) map[string
 	return out
 }
 
+func (a *App) EnableInProcessBrowserEngine() {
+	if a != nil && a.browserMgr != nil {
+		a.browserMgr.SetInProcessEngine(true)
+	}
+}
+
 func (a *App) schedule(ctx context.Context) {
 	defer close(a.done)
 	defer a.closeAdapters()
@@ -146,6 +169,10 @@ func (a *App) schedule(ctx context.Context) {
 		if a.cua != nil {
 			a.cua.Shutdown()
 		}
+		if a.browserMgr != nil {
+			a.browserMgr.Shutdown()
+		}
+		a.closeProviderProxy()
 	}()
 	defer a.workers.Wait()
 	wakeup := make(chan struct{}, 1)

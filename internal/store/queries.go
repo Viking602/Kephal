@@ -49,11 +49,12 @@ const (
 // for bandwidth-constrained remote/mobile clients while preserving full PC defaults
 // when zero-valued.
 type TimelineOptions struct {
-	Limit      int   // max entries per page (0 = default historyPage)
-	MaxTurns   int   // if > 0, keep at most the newest MaxTurns distinct RunIDs
-	AfterSeq   int64 // if > 0, delta sync returning only entries with seq > AfterSeq
-	Compact    bool  // if true, trim oversized tool payloads while keeping metadata JSON valid
-	SkipExtras bool  // if true, do not auto-bundle ExtraTimelines of unrelated active threads
+	Limit               int   // max entries per page (0 = default historyPage)
+	MaxTurns            int   // if > 0, keep at most the newest MaxTurns distinct RunIDs
+	AfterSeq            int64 // if > 0, delta sync returning only entries with seq > AfterSeq
+	Compact             bool  // if true, trim oversized tool payloads while keeping metadata JSON valid
+	SkipExtras          bool  // if true, do not auto-bundle ExtraTimelines of unrelated active threads
+	TimelineEventsAfter int64 // if > 0, include only background timelines changed since this snapshot cutoff
 }
 
 func truncateUTF8Head(s string, maxBytes int) string {
@@ -352,8 +353,7 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 	if err != nil {
 		return out, err
 	}
-	// Include timelines for every non-selected thread that is actively running or
-	// explicitly reported dirty by recent events, unless the caller opted out via SkipExtras.
+	// Include active background timelines on initial load, and only changed ones on subsequent refreshes.
 	const maxExtraTimelines = 16
 	extraSet := make(map[string]struct{}, len(extraThreads)+4)
 	extraOrder := make([]string, 0, len(extraThreads)+4)
@@ -367,7 +367,15 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		extraSet[tid] = struct{}{}
 		extraOrder = append(extraOrder, tid)
 	}
-	if !opts.SkipExtras {
+	if !opts.SkipExtras && opts.TimelineEventsAfter > 0 {
+		threads, err := changedTimelineThreads(tx, thread, opts.TimelineEventsAfter, maxExtraTimelines)
+		if err != nil {
+			return out, err
+		}
+		for _, tid := range threads {
+			addExtra(tid)
+		}
+	} else if !opts.SkipExtras {
 		for _, r := range out.Runs {
 			switch r.State {
 			case domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
@@ -406,6 +414,26 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		return out, err
 	}
 	return out, tx.Commit()
+}
+
+func changedTimelineThreads(tx *sql.Tx, selected string, after int64, limit int) ([]string, error) {
+	// The snapshot and this query share a transaction, so updates committed
+	// between the event poll and snapshot request still reach background views.
+	rows, err := tx.Query(`SELECT thread_id FROM events WHERE seq>? AND thread_id<>'' AND thread_id<>? AND kind<>'DraftSaved'
+		GROUP BY thread_id ORDER BY MAX(seq) DESC LIMIT ?`, after, selected, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var threads []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		threads = append(threads, id)
+	}
+	return threads, rows.Err()
 }
 
 func (s *Store) Project(id string) (domain.Project, error) {

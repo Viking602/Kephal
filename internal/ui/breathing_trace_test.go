@@ -633,7 +633,7 @@ func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
 		Seq: 7, ID: "il/a3", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "inProgress",
 		Text: "排查完成：这是流畅的流式输出测试段落，包含英文 identifier 和中文内容。",
 	})
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(60 * time.Millisecond)
 	if !tt.FramePending() {
@@ -645,7 +645,7 @@ func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
 	s.snapshot.Runs[0].State = domain.Completed
 	s.snapshot.Runs[0].FinishedAt = now
 	v.history[6].Status = "completed"
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 120 {
 		tt.Advance(20 * time.Millisecond)
@@ -672,7 +672,7 @@ func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
 		domain.Entry{Seq: 10, ID: "ii/t1", RunID: intrRunID, Kind: "tool", Title: "Shell · go test ./...", Status: "interrupted", StartedAt: now.Add(-4 * time.Second), EndedAt: now.Add(-1 * time.Second)},
 		domain.Entry{Seq: 11, ID: "ii/res", RunID: intrRunID, Kind: "result", Status: string(domain.Interrupted), Text: "Interrupted"},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(300 * time.Millisecond)
 	if !tt.HasText("继续") || tt.HasText("我已经开始重构，先运行一次测试。") {
@@ -744,7 +744,7 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 		domain.Entry{Seq: 9, ID: "sp/a2", RunID: runID, Kind: "assistant", Title: "Codex", Status: "inProgress",
 			Text: "统计已完成：当前 Akivili 主工作树共包含 **64,210 行**有效源码，相比上一轮清理减少了 `1,840` 行冗余实现。\n\n主要变化集中在以下三个维度：\n- `internal/ui/chat.go`：由单一临界阻尼滚动控制器驱动，彻底消除多弹簧叠加抖动。\n- `internal/ui/file_icons.go`：引入抗突发的平滑节拍器与 680ms 逐词淡入曲线，即使极速模型输出也保持丝滑液态渐显。\n- `internal/ui/breathing_trace.go`：结束后自动折叠中间过程只保留最终回答，并保留每轮对话之间的柔和分隔线。"},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 
 	anchorY := func() (float32, bool) {
@@ -783,7 +783,7 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	s.snapshot.Runs[0].State = domain.Completed
 	s.snapshot.Runs[0].FinishedAt = now
 	v.history[len(v.history)-1].Status = "completed"
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 
 	// Immediately on turn/completed (while sp/a2 is still revealing), intro prose MUST still stay in place!
@@ -843,7 +843,7 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 		{Seq: -2, ID: "sp0/in", RunID: prevRunID, Kind: "input", Title: "User", Text: "帮我清理一下多余的测试文件"},
 		{Seq: -1, ID: "sp0/a1", RunID: prevRunID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已完成清理，移除了冗余快照脚本并保留核心回归用例。"},
 	}, v.history...)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 }
 
@@ -896,7 +896,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	//     MUST NOT flash a phantom second "思考中" row or snap prematurely while revealing/in 380ms grace!
 	v.history[1].Status = "completed"
 	v.history[1].EndedAt = tt.Now()
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 10 {
 		tt.Advance(18 * time.Millisecond)
@@ -918,7 +918,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	v.history = append(v.history,
 		domain.Entry{Seq: 3, ID: "st/t1", RunID: runID, Kind: "tool", Title: `Shell · rg -n "v1LiveWorkBar" internal/ui`, Status: "inProgress", StartedAt: tt.Now()},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(64 * time.Millisecond)
 	if !tt.FramePending() {
@@ -936,7 +936,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	// 2. Tool[1] finishes -> 100ms inter-tool gap (<320ms grace): MUST hold stationary without spawning a separate 思考中 row!
 	v.history[2].Status = "completed (0)"
 	v.history[2].EndedAt = tt.Now()
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 	if !tt.HasText("正在搜索") || !tt.HasText("中断") {
@@ -947,7 +947,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	v.history = append(v.history,
 		domain.Entry{Seq: 4, ID: "st/t2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
 	if !tt.HasText("正在查 git") || !tt.HasText("调用了 2 个工具") {
@@ -990,7 +990,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	//    preserving exact Y position and tool counts!
 	v.history[3].Status = "completed (0)"
 	v.history[3].EndedAt = tt.Now()
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 45 {
 		tt.Advance(16 * time.Millisecond)
@@ -1015,7 +1015,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	v.history = append(v.history,
 		domain.Entry{Seq: 5, ID: "st/t3", RunID: runID, Kind: "tool", Title: "edit_file", Status: "inProgress", StartedAt: tt.Now(), Text: `{"Path":"internal/ui/trace_bars.go"}`},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(64 * time.Millisecond)
 	for range 32 {
@@ -1046,7 +1046,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 			StartedAt: tt.Now(),
 			Text:      "**已确认工具返回结果，准备整理最终回复**\n核心改动收敛在 `syncLiveTraceGrace` 与统一竖脊过渡。"},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(80 * time.Millisecond)
 	if len(v.toolSettleAnims) == 0 {
@@ -1131,7 +1131,7 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 		StartedAt: now.Add(-7 * time.Second),
 		Text:      "**核对当前分支改动**\nChecking prior notes and git worktree diff.",
 	})
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 26 {
 		tt.Advance(16 * time.Millisecond)
@@ -1159,7 +1159,7 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 		StartedAt: now.Add(-2 * time.Second),
 		Text:      "**Reviewing source changes**",
 	})
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 12 {
 		tt.Advance(16 * time.Millisecond)
@@ -1183,7 +1183,7 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	}
 	v.history[3].Status = "completed"
 	v.history[3].EndedAt = now
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 10 {
 		tt.Advance(16 * time.Millisecond)
@@ -1209,7 +1209,7 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 		Seq: 5, ID: "seg/t1", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat",
 		Status: "inProgress", StartedAt: tt.Now(),
 	})
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 28 {
 		tt.Advance(16 * time.Millisecond)
@@ -1232,7 +1232,7 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	})
 	s.snapshot.Runs[0].State = domain.Completed
 	s.snapshot.Runs[0].FinishedAt = tt.Now()
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 120 {
 		tt.Advance(16 * time.Millisecond)
@@ -1547,7 +1547,7 @@ func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
 		domain.Entry{Seq: 5, ID: "mp/t2", RunID: runID, Kind: "tool", Title: "Shell · python3 scripts/commit_and_push.py", Status: "inProgress",
 			StartedAt: tt.Now()},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 
 	// Frame 0 MUST NOT slam the entire mid-turn prose sentence onto screen instantaneously!
@@ -1586,7 +1586,7 @@ func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
 	})
 	s.snapshot.Runs[0].State = domain.Completed
 	s.snapshot.Runs[0].FinishedAt = tt.Now()
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	if tt.HasText("静态检查均已通过。") {
 		t.Fatal("fast 1-shot completed final reply slammed onto screen in 1 frame instead of streaming smoothly")
@@ -1911,7 +1911,7 @@ func TestInitialDispatchDoesNotShowQueuedAndTurnHeaderLayout(t *testing.T) {
 		CreatedAt: now.Add(-2 * time.Second),
 		StartedAt: now.Add(-2 * time.Second),
 	}}
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt := ui.NewTester(s.view, 1280, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -1965,7 +1965,7 @@ func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
 		domain.Entry{Seq: 4, ID: "tu/git1", RunID: runID, Kind: "tool", Title: "Shell · git add internal/ui/nebula_sidebar.go internal/ui/chat.go",
 			Status: "inProgress", StartedAt: tt.Now().Add(-9 * time.Second)},
 	)
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 
 	if !v.liveArrived["tu/ed1"] || !v.liveArrived["tu/git1"] {
@@ -1997,7 +1997,7 @@ func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
 	//    and shows ONLY summary counts until clicked to expand.
 	v.history[3].Status = "completed (0)"
 	v.history[3].EndedAt = tt.Now()
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 30 {
 		tt.Advance(16 * time.Millisecond)

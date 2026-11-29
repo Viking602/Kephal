@@ -95,34 +95,17 @@ func traceTextMorph(reduceMotion bool, _ bool) ui.ContentTransition {
 }
 
 // v1LiveStepIcon renders a crisp monochrome/accent Lucide vector icon inside a 20×20
-// trace slot with a gentle breathing pulse while active (0 FPS under ReduceMotion).
+// trace slot with a gentle paint-only breathing pulse while active (0 view rebuilds;
+// 0 FPS under ReduceMotion).
 func v1LiveStepIcon(c *ui.Context, key string, icon *ui.SVG, size float32, color ui.Color, reduceMotion bool) {
-	if icon == nil {
-		icon = kubai.Terminal()
-	}
-	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
-	op := float32(1.0)
-	if !reduceMotion {
-		// Shared clock (live_shimmer.go): every live glyph breathes in phase with the
-		// shimmering verbs instead of on its own mount-relative loop.
-		op = liveBreath(c)
-	}
-	box.Opacity(op).Children(func() {
-		ui.Icon(c, icon).Size(size, size).FontSize(size).TextColor(color).Shrink(0)
-	})
+	paintBreathingIcon(c, key, icon, 20, size, color, reduceMotion)
 }
 
 // v1SpinningLoaderIcon renders a crisp 14px smoothly rotating vector loader inside a
-// 20×20 slot for the bottom live status line (0 FPS under ReduceMotion).
+// 20×20 slot for the bottom live status line using paint-only repaintParts (0 view
+// rebuilds; 0 FPS under ReduceMotion).
 func v1SpinningLoaderIcon(c *ui.Context, key string, size float32, color ui.Color, reduceMotion bool) {
-	box := ui.Box(c.Key(key)).Size(20, 20).Center().Shrink(0)
-	var deg float32
-	if !reduceMotion {
-		deg = box.Loop("v1-spin", 1100*time.Millisecond, ui.Linear) * 360
-	}
-	box.Children(func() {
-		ui.Icon(c, kubai.Loader()).Size(size, size).FontSize(size).TextColor(color).Shrink(0).Rotate(deg)
-	})
+	paintSpinningIcon(c, key, kubai.Loader(), 20, size, color, 1100*time.Millisecond, reduceMotion)
 }
 
 // v1StepGlyph renders the 18×18 icon slot for any step state.

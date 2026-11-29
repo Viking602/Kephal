@@ -657,8 +657,8 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 		}
 		// Partial streaming JSON fallback (e.g. Claude `input_json_delta` mid-edit).
 		fp := strings.TrimSpace(extractPartialJSONString(trimmed, "file_path", "filePath", "path", "targetFile", "target_file"))
-		oldStr := extractPartialJSONString(trimmed, "old_string", "oldString", "Target", "TargetContent")
-		newStr := extractPartialJSONString(trimmed, "new_string", "newString", "Replacement", "ReplacementContent")
+		oldStr := extractPartialJSONString(trimmed, "old_string", "oldString", "oldText", "Target", "TargetContent")
+		newStr := extractPartialJSONString(trimmed, "new_string", "newString", "newText", "Replacement", "ReplacementContent")
 		added, removed := 0, 0
 		if oldStr != "" || newStr != "" {
 			added, removed = diffBlockLines(oldStr, newStr)
@@ -679,8 +679,8 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 		hasStructuredEdit = true
 		for _, item := range edits {
 			if m, ok := item.(map[string]any); ok {
-				oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "target")
-				newStr, _ := jsonRawStringField(m, "new_string", "newString", "replacement")
+				oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "oldText", "target")
+				newStr, _ := jsonRawStringField(m, "new_string", "newString", "newText", "replacement")
 				a, r := diffBlockLines(oldStr, newStr)
 				added += a
 				removed += r
@@ -698,8 +698,8 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 			}
 		}
 	} else {
-		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "Target", "TargetContent", "targetContent")
-		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "Replacement", "ReplacementContent", "replacementContent")
+		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "oldText", "Target", "TargetContent", "targetContent")
+		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "newText", "Replacement", "ReplacementContent", "replacementContent")
 		if hasOld || hasNew {
 			hasStructuredEdit = true
 			added, removed = diffBlockLines(oldStr, newStr)
@@ -920,8 +920,8 @@ func formatJSONEditAsDiff(raw string) (string, bool) {
 			if !ok {
 				continue
 			}
-			oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "target")
-			newStr, _ := jsonRawStringField(m, "new_string", "newString", "replacement")
+			oldStr, _ := jsonRawStringField(m, "old_string", "oldString", "oldText", "target")
+			newStr, _ := jsonRawStringField(m, "new_string", "newString", "newText", "replacement")
 			hdr := ""
 			if len(edits) > 1 {
 				hdr = fmt.Sprintf("@@ #%d @@", idx+1)
@@ -947,8 +947,8 @@ func formatJSONEditAsDiff(raw string) (string, bool) {
 			appendHunk(hdr, buildUnifiedDiffLines(oldStr, newStr))
 		}
 	} else {
-		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "Target", "TargetContent", "targetContent")
-		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "Replacement", "ReplacementContent", "replacementContent")
+		oldStr, hasOld := jsonRawStringField(obj, "old_string", "oldString", "oldText", "Target", "TargetContent", "targetContent")
+		newStr, hasNew := jsonRawStringField(obj, "new_string", "newString", "newText", "Replacement", "ReplacementContent", "replacementContent")
 		if hasOld || hasNew {
 			start := jsonIntField(obj, "StartLine", "start_line", "startLine")
 			end := jsonIntField(obj, "EndLine", "end_line", "endLine")

@@ -190,15 +190,7 @@ func (s *quotaSyncState) clearPending(rt string) {
 }
 
 func runtimeSupportsActiveQuotaSync(rt string) bool {
-	switch strings.ToLower(strings.TrimSpace(rt)) {
-	case "agy", "codex":
-		return true
-	default:
-		// Claude Code reports live quota passively via official stream-json
-		// `rate_limit_event` packets during execution; `claude auth status`
-		// does not return quota buckets.
-		return false
-	}
+	return domain.RuntimeSupportsActiveQuotaSync(rt)
 }
 
 func (s *quotaSyncState) onProgress(rt string, delta int) (bool, time.Duration) {

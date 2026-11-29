@@ -72,3 +72,29 @@ func TestDaemonExitsWhenParentPipeCloses(t *testing.T) {
 		t.Fatal("expected daemon IPC endpoint to be closed after exit")
 	}
 }
+
+func TestInProcessDaemonSessionEnsureAndStop(t *testing.T) {
+	dir := t.TempDir()
+	client := ipc.Client{DataDir: dir}
+	ds := &daemonSession{
+		client:   client,
+		adapters: map[string]agent.Adapter{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := ds.Ensure(ctx); err != nil {
+		t.Fatalf("in-process Ensure failed: %v", err)
+	}
+	if err := ping(ctx, client); err != nil {
+		t.Fatalf("expected in-process daemon to answer IPC ping: %v", err)
+	}
+	// Second Ensure is idempotent and does not start another daemon.
+	if err := ds.Ensure(ctx); err != nil {
+		t.Fatalf("second Ensure failed: %v", err)
+	}
+	ds.Stop()
+	if err := ping(context.Background(), client); err == nil {
+		t.Fatal("expected IPC endpoint closed after in-process daemon Stop")
+	}
+}

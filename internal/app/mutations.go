@@ -286,12 +286,30 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.importExtensionPlugin(p)
+	case "extensions.plugin.install_pi":
+		p, err := params[InstallPiPluginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.installPiExtensionPlugin(ctx, p)
+	case "extensions.plugin.update_pi":
+		p, err := params[UpdatePiPluginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.updatePiExtensionPlugin(ctx, p)
+	case "extensions.plugin.create_script":
+		p, err := params[CreateScriptPluginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.createScriptPlugin(p)
 	case "extensions.plugin.delete":
 		p, err := params[DeletePluginParams](req)
 		if err != nil {
 			return nil, err
 		}
-		return a.deleteExtensionPlugin(p)
+		return a.deleteExtensionPlugin(ctx, p)
 	case "extensions.skill.save_content":
 		p, err := params[SkillContentParams](req)
 		if err != nil {
@@ -335,6 +353,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		}
 		var atts []domain.Attachment
 		var skills []domain.SkillInvocation
+		var delegations []domain.AgentMention
 		if req.Method == "run.send" && len(p.Attachments) > 0 {
 			if len(p.Attachments) > 10 {
 				return nil, fmt.Errorf("%w: too many attachments (max 10)", domain.ErrInvalid)
@@ -369,17 +388,55 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 				skills = append(skills, sk)
 			}
 		}
-		if len(p.Text) > MaxInput || (req.Method != "draft.save" && strings.TrimSpace(p.Text) == "" && len(atts) == 0 && len(skills) == 0) {
+		if (req.Method == "run.send" || req.Method == "draft.save") && len(p.Delegations) > 0 {
+			if len(p.Delegations) > 6 {
+				return nil, fmt.Errorf("%w: too many delegated agents (max 6)", domain.ErrInvalid)
+			}
+			for _, d := range p.Delegations {
+				rtID := domain.ResolveAgentMentionAlias(d.Agent)
+				if rtID == "" {
+					continue
+				}
+				modelStr := strings.Join(strings.Fields(strings.TrimSpace(d.Model)), " ")
+				if len(modelStr) > 160 {
+					modelStr = truncateRunes(modelStr, 160)
+				}
+				idStr := strings.TrimSpace(d.ID)
+				if len(idStr) > 32 {
+					idStr = idStr[:32]
+				}
+				var ro *bool
+				if d.ReadOnly != nil {
+					v := *d.ReadOnly
+					ro = &v
+				}
+				delegations = append(delegations, domain.AgentMention{
+					ID:       idStr,
+					Agent:    rtID,
+					Model:    modelStr,
+					Effort:   domain.NormalizeEffortLevel(d.Effort),
+					ReadOnly: ro,
+				})
+			}
+		}
+		if len(p.Text) > MaxInput || (req.Method != "draft.save" && strings.TrimSpace(p.Text) == "" && len(atts) == 0 && len(skills) == 0 && len(delegations) == 0) {
 			return nil, fmt.Errorf("%w: message is empty or exceeds %d KiB", domain.ErrInvalid, MaxInput>>10)
+		}
+		if req.Method == "run.send" && len(delegations) > 0 {
+			if th, err := a.db.Thread(p.ThreadID); err == nil {
+				if strings.EqualFold(th.Runtime, "claude") && domain.EffectiveMode(th.PermissionMode, a.settings.ConfigFor("claude").Mode) == domain.ModeApprovalRequired {
+					return nil, fmt.Errorf("%w: Claude approval-required (plan) mode disables workspace MCP tools and cannot run delegated subagents; switch to Auto, Accept Edits, or Full Access mode", domain.ErrInvalid)
+				}
+			}
 		}
 		return save(func(c *store.Command) (any, error) {
 			switch req.Method {
 			case "draft.save":
-				return c.Draft(p.ThreadID, p.Text)
+				return c.DraftWithDelegations(p.ThreadID, p.Text, delegations)
 			case "run.check":
 				return c.Enqueue(p.ThreadID, p.Text, "check", false)
 			default:
-				return c.EnqueueWithAttachmentsAndSkills(p.ThreadID, p.Text, "agent", true, atts, skills)
+				return c.EnqueueWithMedia(p.ThreadID, p.Text, "agent", true, atts, skills, delegations)
 			}
 		})
 	case "run.browser":
@@ -403,8 +460,14 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		return a.changeRun(req.Method, p.RunID, save)
 	case "run.edit":
 		p, err := params[EditRunParams](req)
-		if err != nil || len(p.Text) > MaxInput || strings.TrimSpace(p.Text) == "" {
+		if err != nil || len(p.Text) > MaxInput {
 			return nil, fmt.Errorf("%w: message is empty or exceeds %d KiB", domain.ErrInvalid, MaxInput>>10)
+		}
+		if strings.TrimSpace(p.Text) == "" {
+			q, qerr := a.db.Run(p.RunID)
+			if qerr != nil || (len(q.Delegations) == 0 && len(q.Attachments) == 0 && len(q.Skills) == 0) {
+				return nil, fmt.Errorf("%w: message is empty or exceeds %d KiB", domain.ErrInvalid, MaxInput>>10)
+			}
 		}
 		return save(func(c *store.Command) (any, error) {
 			return c.EditQueued(p.RunID, p.Text)

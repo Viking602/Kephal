@@ -380,6 +380,24 @@ func DiffTurn(ctx context.Context, base TurnBaseline) (domain.TurnChanges, error
 	return out, nil
 }
 
+// FilterTurnChanges returns a copy of tc keeping only files accepted by keep,
+// recomputing total Added and Removed line counts from the retained files.
+func FilterTurnChanges(tc domain.TurnChanges, keep func(path string) bool) domain.TurnChanges {
+	if len(tc.Files) == 0 || keep == nil {
+		return tc
+	}
+	var out domain.TurnChanges
+	for _, f := range tc.Files {
+		if !keep(f.Path) {
+			continue
+		}
+		out.Files = append(out.Files, f)
+		out.Added += f.Added
+		out.Removed += f.Removed
+	}
+	return out
+}
+
 func gitReflogCount(ctx context.Context, dir string) int {
 	raw, err := git(ctx, dir, "rev-list", "-g", "--count", "HEAD")
 	if err != nil {

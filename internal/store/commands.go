@@ -264,12 +264,56 @@ func (c *Command) CreateThread(thread domain.Thread) (domain.Thread, error) {
 		thread.ID, thread.ProjectID, thread.Worktree, seq)
 }
 
+func cloneAgentMentions(delegations []domain.AgentMention) []domain.AgentMention {
+	if len(delegations) == 0 {
+		return nil
+	}
+	out := make([]domain.AgentMention, len(delegations))
+	for i, d := range delegations {
+		if d.ReadOnly != nil {
+			ro := *d.ReadOnly
+			d.ReadOnly = &ro
+		}
+		out[i] = d
+	}
+	return out
+}
+
+func agentMentionsEqual(a, b []domain.AgentMention) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Raw != b[i].Raw || a[i].Agent != b[i].Agent ||
+			a[i].Model != b[i].Model || a[i].Effort != b[i].Effort ||
+			a[i].Start != b[i].Start || a[i].End != b[i].End {
+			return false
+		}
+		if (a[i].ReadOnly == nil) != (b[i].ReadOnly == nil) {
+			return false
+		}
+		if a[i].ReadOnly != nil && *a[i].ReadOnly != *b[i].ReadOnly {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Command) Draft(id, text string) (bool, error) {
+	return c.DraftWithDelegations(id, text, nil)
+}
+
+func (c *Command) DraftWithDelegations(id, text string, delegations []domain.AgentMention) (bool, error) {
 	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", id)
-	if err != nil || t.Draft == text {
+	if err != nil {
 		return true, err
 	}
+	cleanDels := cloneAgentMentions(delegations)
+	if t.Draft == text && agentMentionsEqual(t.DraftDelegations, cleanDels) {
+		return true, nil
+	}
 	t.Draft = text
+	t.DraftDelegations = cleanDels
 	if _, err := event(c.tx, "DraftSaved", "host", t.ID, "", t.Epoch); err != nil {
 		return false, err
 	}
@@ -532,22 +576,26 @@ func saveEntry(tx *sql.Tx, thread string, e domain.Entry) error {
 }
 
 func (c *Command) Enqueue(threadID, input, kind string, clearDraft bool) (domain.Run, error) {
-	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", nil, nil)
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", nil, nil, nil)
 }
 
 func (c *Command) EnqueueWithAttachments(threadID, input, kind string, clearDraft bool, attachments []domain.Attachment) (domain.Run, error) {
-	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", attachments, nil)
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", attachments, nil, nil)
 }
 
 func (c *Command) EnqueueWithAttachmentsAndSkills(threadID, input, kind string, clearDraft bool, attachments []domain.Attachment, skills []domain.SkillInvocation) (domain.Run, error) {
-	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", attachments, skills)
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", attachments, skills, nil)
+}
+
+func (c *Command) EnqueueWithMedia(threadID, input, kind string, clearDraft bool, attachments []domain.Attachment, skills []domain.SkillInvocation, delegations []domain.AgentMention) (domain.Run, error) {
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, "", attachments, skills, delegations)
 }
 
 func (c *Command) enqueue(threadID, input, kind string, clearDraft bool, taskID string) (domain.Run, error) {
-	return c.enqueueWithMedia(threadID, input, kind, clearDraft, taskID, nil, nil)
+	return c.enqueueWithMedia(threadID, input, kind, clearDraft, taskID, nil, nil, nil)
 }
 
-func (c *Command) enqueueWithMedia(threadID, input, kind string, clearDraft bool, taskID string, attachments []domain.Attachment, skills []domain.SkillInvocation) (domain.Run, error) {
+func (c *Command) enqueueWithMedia(threadID, input, kind string, clearDraft bool, taskID string, attachments []domain.Attachment, skills []domain.SkillInvocation, delegations []domain.AgentMention) (domain.Run, error) {
 	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", threadID)
 	if err != nil {
 		return domain.Run{}, err
@@ -570,10 +618,14 @@ func (c *Command) enqueueWithMedia(threadID, input, kind string, clearDraft bool
 	if len(skills) > 0 {
 		sks = append([]domain.SkillInvocation(nil), skills...)
 	}
+	var dels []domain.AgentMention
+	if len(delegations) > 0 {
+		dels = cloneAgentMentions(delegations)
+	}
 	r := domain.Run{
 		ID: domain.ID(), ThreadID: threadID, Input: input, Kind: kind,
 		State: domain.Queued, CreatedAt: time.Now().UTC(), TaskID: taskID,
-		Attachments: atts, Skills: sks,
+		Attachments: atts, Skills: sks, Delegations: dels,
 	}
 	seq, err := event(c.tx, "RunQueued", "host", threadID, r.ID, t.Epoch)
 	if err != nil {
@@ -585,8 +637,9 @@ func (c *Command) enqueueWithMedia(threadID, input, kind string, clearDraft bool
 	if _, err := txExecOutbox(c.tx, r.ID, seq); err != nil {
 		return r, err
 	}
-	if clearDraft && (t.Draft == input || strings.TrimSpace(t.Draft) == strings.TrimSpace(input)) {
+	if clearDraft && ((t.Draft == input || strings.TrimSpace(t.Draft) == strings.TrimSpace(input)) || len(t.DraftDelegations) > 0) {
 		t.Draft = ""
+		t.DraftDelegations = nil
 		if err := saveThread(c.tx, t); err != nil {
 			return r, err
 		}
@@ -599,7 +652,7 @@ func (c *Command) enqueueWithMedia(threadID, input, kind string, clearDraft bool
 	}
 	return r, saveEntry(c.tx, threadID, domain.Entry{
 		Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
-		Title: inputTitle(kind), Text: input, Attachments: atts, Skills: sks,
+		Title: inputTitle(kind), Text: input, Attachments: atts, Skills: sks, Delegations: dels,
 	})
 }
 

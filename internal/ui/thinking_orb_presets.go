@@ -456,6 +456,66 @@ var builtInOrbPresets = map[string]orbPreset{
 			Phases:      map[orbPhase]orbPhaseOverride{},
 		}
 	}(),
+	"pi": func() orbPreset {
+		b := defaultOrbParams()
+		b.Primary = ui.Hex("#C084FC")
+		b.Secondary = ui.Hex("#A855F7")
+		b.PrimaryLight = ui.Hex("#7E22CE")
+		b.SecondaryLight = ui.Hex("#9333EA")
+		b.Loop = loopHelix
+		b.ColorMode = colorModeDual
+		b.Speed = 1.05
+		b.Wobble = 0.08
+		b.Spin = 0.9
+		b.Tilt = 20
+		b.Dots = 1.0
+		b.DotSize = 0.94
+		b.Highlight = 0.08
+		b.Accent = ui.Hex("#F5D0FE")
+		b.Chroma = 0.9
+		b.Glow = 0.32
+		b.Aura = 0.28
+		return orbPreset{
+			ID: "pi", Name: "Pi", Short: "Pi", Logo: "pi",
+			Motto:       "极简 · 螺旋 · 可扩展",
+			Personality: "极简螺旋：Pi 的紫罗兰双螺旋粒子束以紧凑节奏旋转，兼顾速度、清晰度与多模型扩展性。",
+			Base:        b,
+			Phases: map[orbPhase]orbPhaseOverride{
+				phaseStreaming: {hasLoop: true, loop: loopStream, hasSpeedMul: true, speedMul: 1.45},
+				phaseApproval:  {hasLoop: true, loop: loopRings},
+			},
+		}
+	}(),
+	"dim": func() orbPreset {
+		b := defaultOrbParams()
+		b.Primary = ui.Hex("#4ADE80")
+		b.Secondary = ui.Hex("#22C55E")
+		b.PrimaryLight = ui.Hex("#15803D")
+		b.SecondaryLight = ui.Hex("#16A34A")
+		b.Loop = loopHelix
+		b.ColorMode = colorModeDual
+		b.Speed = 1.08
+		b.Wobble = 0.07
+		b.Spin = 0.92
+		b.Tilt = 18
+		b.Dots = 1.0
+		b.DotSize = 0.96
+		b.Highlight = 0.1
+		b.Accent = ui.Hex("#BBF7D0")
+		b.Chroma = 0.92
+		b.Glow = 0.32
+		b.Aura = 0.28
+		return orbPreset{
+			ID: "dim", Name: "DimAgent", Short: "Dim", Logo: "dim",
+			Motto:       "常驻 · 棱镜 · 多路复用",
+			Personality: "棱镜阵列：DimAgent 的翠绿粒子束围绕轻量核心同步运转，兼具常驻低延迟与清晰结构。",
+			Base:        b,
+			Phases: map[orbPhase]orbPhaseOverride{
+				phaseStreaming: {hasLoop: true, loop: loopStream, hasSpeedMul: true, speedMul: 1.4},
+				phaseApproval:  {hasLoop: true, loop: loopRings},
+			},
+		}
+	}(),
 }
 
 func canonicalOrbAgentID(id string) string {
@@ -469,6 +529,10 @@ func canonicalOrbAgentID(id string) string {
 		return "agy"
 	case "opencode", "open code":
 		return "opencode"
+	case "pi", "pi-coding-agent":
+		return "pi"
+	case "dim", "dimcode", "dimagent", "dima":
+		return "dim"
 	default:
 		return norm
 	}

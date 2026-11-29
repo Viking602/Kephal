@@ -11,16 +11,16 @@ func TestRuntimeRegistryAndCompatibility(t *testing.T) {
 		t.Fatalf("expected at least 3 official runtimes, got %d", len(rts))
 	}
 	ids := RegisteredRuntimeIDs()
-	if !slices.Equal(ids[:3], []string{"codex", "claude", "agy"}) {
+	if len(ids) < 5 || !slices.Equal(ids[:5], []string{"codex", "claude", "agy", "pi", "dim"}) {
 		t.Fatalf("unexpected official order: %v", ids)
 	}
 	if !slices.Equal(KnownRuntimes, ids) {
 		t.Fatalf("KnownRuntimes (%v) out of sync with registry (%v)", KnownRuntimes, ids)
 	}
-	if !RuntimeSupportsSpeed("codex") || RuntimeSupportsSpeed("claude") || RuntimeSupportsSpeed("agy") {
+	if !RuntimeSupportsSpeed("codex") || RuntimeSupportsSpeed("claude") || RuntimeSupportsSpeed("agy") || RuntimeSupportsSpeed("pi") || RuntimeSupportsSpeed("dim") {
 		t.Fatalf("unexpected speed tier capabilities")
 	}
-	if !RuntimeSupportsSteer("codex") || RuntimeSupportsSteer("claude") || !RuntimeSupportsSteer("agy") {
+	if !RuntimeSupportsSteer("codex") || RuntimeSupportsSteer("claude") || !RuntimeSupportsSteer("agy") || !RuntimeSupportsSteer("pi") || !RuntimeSupportsSteer("dim") {
 		t.Fatalf("unexpected mid-turn steer capabilities")
 	}
 
@@ -36,12 +36,101 @@ func TestRuntimeRegistryAndCompatibility(t *testing.T) {
 	if !ok || agy.Name != "AGY" || agy.BrandHue == nil || *agy.BrandHue != 228 {
 		t.Fatalf("unexpected agy descriptor: %+v ok=%v", agy, ok)
 	}
+	piDesc, ok := RuntimeByID("PI")
+	if !ok || piDesc.Name != "Pi" || piDesc.LogoSlug != "pi" || piDesc.BrandHue == nil || *piDesc.BrandHue != 288 {
+		t.Fatalf("unexpected pi descriptor: %+v ok=%v", piDesc, ok)
+	}
+	dimDesc, ok := RuntimeByID("DIM")
+	if !ok || dimDesc.Name != "DimAgent" || dimDesc.Short != "Dim" || dimDesc.LogoSlug != "dim" || dimDesc.BrandHue == nil || *dimDesc.BrandHue != 138 {
+		t.Fatalf("unexpected dim descriptor: %+v ok=%v", dimDesc, ok)
+	}
 
-	// Dynamic registration and unregistration keeps KnownRuntimes in sync.
-	RegisterRuntime(RuntimeDescriptor{ID: "test-custom", Name: "Test Custom", Short: "TC"})
+	// Dynamic registration and unregistration keeps KnownRuntimes and CustomProviderRuntimes in sync.
+	RegisterRuntime(RuntimeDescriptor{
+		ID:    "test-custom",
+		Name:  "Test Custom",
+		Short: "TC",
+		Capabilities: RuntimeCapabilities{
+			CustomProviders: &CustomProviderCapability{
+				SupportedAPIs: []ProviderAPI{ProviderAPIAnthropic, ProviderAPIOpenAICompletions},
+				ConfigMode:    ProviderConfigEnvOverride,
+			},
+		},
+	})
 	defer UnregisterRuntime("test-custom")
 	if !IsKnownRuntime("test-custom") || !slices.Contains(KnownRuntimes, "test-custom") {
 		t.Fatalf("custom runtime was not registered into registry + KnownRuntimes")
+	}
+	if !IsCustomProviderEligibleRuntime("test-custom") || !slices.Contains(CustomProviderRuntimeIDs(), "test-custom") {
+		t.Fatalf("custom runtime with CustomProviders should appear dynamically in CustomProviderRuntimeIDs: %v", CustomProviderRuntimeIDs())
+	}
+	if !ProviderAPISupportsRuntime(ProviderAPIAnthropic, "test-custom") {
+		t.Fatalf("expected dynamically registered runtime to support anthropic-messages")
+	}
+	if !slices.Contains(NormalizeCustomProviderAgents(ProviderAPIAnthropic, nil), "test-custom") {
+		t.Fatalf("expected NormalizeCustomProviderAgents fallback to include dynamically registered runtime")
+	}
+
+	// Verify built-in custom provider capabilities across official runtimes.
+	for _, rt := range []string{"codex", "claude", "pi", "dim"} {
+		if !IsCustomProviderEligibleRuntime(rt) {
+			t.Fatalf("expected %q to support custom providers", rt)
+		}
+	}
+	if IsCustomProviderEligibleRuntime("agy") {
+		t.Fatalf("expected agy to remain ineligible for custom providers")
+	}
+	if !RuntimeNeedsProviderBridge("codex", ProviderAPIOpenAICompletions) || RuntimeNeedsProviderBridge("codex", ProviderAPIOpenAIResponses) || RuntimeNeedsProviderBridge("codex", ProviderAPIMagpie) {
+		t.Fatalf("unexpected codex bridge capabilities")
+	}
+	if RuntimeProviderConfigMode("dim") != ProviderConfigRPCSession || RuntimeProviderConfigMode("claude") != ProviderConfigEnvOverride {
+		t.Fatalf("unexpected provider config modes: dim=%q claude=%q", RuntimeProviderConfigMode("dim"), RuntimeProviderConfigMode("claude"))
+	}
+
+	// Verify SubscriptionQuota capabilities across built-in runtimes and dynamically registered runtimes.
+	for _, rt := range []string{"codex", "claude", "agy", "dim"} {
+		if !RuntimeSupportsSubscriptionQuota(rt) {
+			t.Fatalf("expected %q to support subscription/quota", rt)
+		}
+	}
+	if RuntimeSupportsSubscriptionQuota("pi") || RuntimeSupportsActiveQuotaSync("pi") || RuntimeSupportsManualQuotaRefresh("pi") {
+		t.Fatalf("expected pi to declare NO subscription/quota support")
+	}
+	for _, rt := range []string{"codex", "agy", "dim"} {
+		if !RuntimeSupportsActiveQuotaSync(rt) {
+			t.Fatalf("expected %q to support active quota sync", rt)
+		}
+	}
+	if RuntimeSupportsActiveQuotaSync("claude") {
+		t.Fatalf("expected claude to use passive (non-active) quota sync")
+	}
+	for _, rt := range []string{"agy", "dim"} {
+		if !RuntimeSupportsManualQuotaRefresh(rt) {
+			t.Fatalf("expected %q to support manual quota refresh", rt)
+		}
+	}
+	if RuntimeSupportsManualQuotaRefresh("codex") || RuntimeSupportsManualQuotaRefresh("claude") {
+		t.Fatalf("did not expect manual quota refresh for codex/claude")
+	}
+	claudeSubCap, ok := RuntimeSubscriptionQuotaCap("claude")
+	if !ok || claudeSubCap.SyncMode != QuotaSyncPassive || !claudeSubCap.RequirePlanMeta {
+		t.Fatalf("unexpected claude SubscriptionQuota capability: %+v ok=%v", claudeSubCap, ok)
+	}
+
+	RegisterRuntime(RuntimeDescriptor{
+		ID:    "test-sub",
+		Name:  "Test Sub",
+		Short: "TS",
+		Capabilities: RuntimeCapabilities{
+			SubscriptionQuota: &SubscriptionQuotaCapability{
+				SyncMode:      QuotaSyncActive,
+				ManualRefresh: true,
+			},
+		},
+	})
+	defer UnregisterRuntime("test-sub")
+	if !RuntimeSupportsSubscriptionQuota("test-sub") || !RuntimeSupportsActiveQuotaSync("test-sub") || !RuntimeSupportsManualQuotaRefresh("test-sub") {
+		t.Fatalf("expected dynamically registered test-sub to expose SubscriptionQuota capabilities")
 	}
 	if k := ModelEffortKey(" Codex ", " GPT-5.5-Codex "); k != "codex/gpt-5.5-codex" {
 		t.Fatalf("unexpected ModelEffortKey: %q", k)

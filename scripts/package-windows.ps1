@@ -1,3 +1,7 @@
+param(
+    [switch]$Dev
+)
+
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $source
@@ -9,12 +13,41 @@ try {
 
     $dist = Join-Path $source 'dist'
     $null = New-Item -ItemType Directory -Path $dist -Force
-    $stage = Join-Path $dist 'vortex-windows-amd64'
+    if ($Dev) {
+        $stageName = 'vortex-dev-windows-amd64'
+        $exeName = 'vortex-dev.exe'
+        $buildTags = 'dev'
+    } else {
+        $stageName = 'vortex-windows-amd64'
+        $exeName = 'vortex.exe'
+        $buildTags = 'mygo_noinspector'
+    }
+
+    $stage = Join-Path $dist $stageName
     $null = New-Item -ItemType Directory -Path $stage -Force
     $licenses = Join-Path $stage 'licenses'
     $null = New-Item -ItemType Directory -Path $licenses -Force
-    go build -trimpath -tags mygo_noinspector -ldflags="-H windowsgui" -o (Join-Path $stage 'vortex.exe') ./cmd/vortex
-    if ($LASTEXITCODE -ne 0) { throw 'vortex build failed' }
+
+    # Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName) for this edition
+    # so Windows Explorer, Taskbar, and Task Manager display the Vortex icon and group processes.
+    $rsrcScript = Join-Path $PSScriptRoot 'gen-windows-rsrc.ps1'
+    $sysoPath = Join-Path $source 'cmd\vortex\resource_windows_amd64.syso'
+    if ($Dev) {
+        & $rsrcScript -Dev -OutPath $sysoPath
+    } else {
+        & $rsrcScript -OutPath $sysoPath
+    }
+
+    # Build the unified binary (GUI + in-process daemon + merged pure-Go CEF 158 browser-engine).
+    try {
+        go build -trimpath -tags $buildTags -ldflags="-H windowsgui" -o (Join-Path $stage $exeName) ./cmd/vortex
+        if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
+    } finally {
+        if ($Dev) {
+            # Always restore default Release .syso in the workspace after a DEV build.
+            & $rsrcScript -OutPath $sysoPath
+        }
+    }
 
     $mygo = go list -m -f '{{.Dir}}' github.com/egoist/mygo
     if ($LASTEXITCODE -ne 0) { throw 'Could not locate the pinned MyGo module' }
@@ -34,7 +67,7 @@ try {
     $ghosttyLicense = 'https://raw.githubusercontent.com/ghostty-org/ghostty/' + $ghosttyRevision + '/LICENSE'
     Invoke-WebRequest -Uri $ghosttyLicense -OutFile (Join-Path $licenses 'ghostty-LICENSE') -UseBasicParsing
 
-    $entries = go list -tags mygo_noinspector -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/vortex
+    $entries = go list -tags $buildTags -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/vortex
     if ($LASTEXITCODE -ne 0) { throw 'Could not list linked Go modules' }
     $dependencies = foreach ($entry in ($entries | Where-Object { $_ } | Sort-Object -Unique)) {
         $module, $version, $location = $entry -split '\|', 3
@@ -52,7 +85,7 @@ try {
     $docs = Join-Path $stage 'docs'
     $null = New-Item -ItemType Directory -Path $docs -Force
     Copy-Item -LiteralPath (Join-Path $source 'docs\acceptance.md') -Destination $docs -Force
-    $archive = Join-Path $dist 'vortex-windows-amd64.zip'
+    $archive = Join-Path $dist ($stageName + '.zip')
     Compress-Archive -LiteralPath $stage -DestinationPath $archive -Force
     Get-Item -LiteralPath $archive
 } finally {

@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"strings"
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -20,6 +21,9 @@ func (a *App) changeRun(method, id string, commit commitCommand) (any, error) {
 	})
 	if err == nil && r.State == domain.Cancelling {
 		a.cancelHostAsksForRun(id)
+		if a.subagents != nil {
+			a.subagents.cancelRun(id, 0)
+		}
 		if controls := a.active[id]; controls != nil {
 			offer(controls, agent.Control{Kind: "cancel"})
 		}
@@ -42,22 +46,25 @@ func (a *App) promoteRun(commandID, queuedRunID string, commit commitCommand) (a
 
 	// If the runtime supports mid-turn steering (Codex, AGY) and has a live running turn
 	// on this thread, atomically promote the queued message straight into an in-flight
-	// steer without interrupting the turn.
-	if active, err := a.db.ActiveRun(q.ThreadID); err == nil &&
-		active.State == domain.Running && active.ProviderID != "" &&
-		active.Kind == "agent" && domain.RuntimeSupportsSteer(t.Runtime) && t.TaskID == "" {
-		if control := a.active[active.ID]; control != nil && len(control) < cap(control)-1 {
-			steerID := domain.Digest([]byte("promote-steer/" + commandID))[:24]
-			var res store.PromoteResult
-			out, err := commit(func(c *store.Command) (any, error) {
-				var perr error
-				res, perr = c.PromoteToSteer(queuedRunID, active.ID, steerID)
-				return res, perr
-			})
-			if err == nil && res.Mode == "steer" {
-				control <- agent.Control{Kind: "steer", ID: res.SteerID, Text: res.Text}
+	// steer without interrupting the turn — unless it carries structured delegations,
+	// attachments, skills, or empty text, which require a full delegated run.
+	if len(q.Delegations) == 0 && len(q.Attachments) == 0 && len(q.Skills) == 0 && strings.TrimSpace(q.Input) != "" {
+		if active, err := a.db.ActiveRun(q.ThreadID); err == nil &&
+			active.State == domain.Running && active.ProviderID != "" &&
+			active.Kind == "agent" && domain.RuntimeSupportsSteer(t.Runtime) && t.TaskID == "" {
+			if control := a.active[active.ID]; control != nil && len(control) < cap(control)-1 {
+				steerID := domain.Digest([]byte("promote-steer/" + commandID))[:24]
+				var res store.PromoteResult
+				out, err := commit(func(c *store.Command) (any, error) {
+					var perr error
+					res, perr = c.PromoteToSteer(queuedRunID, active.ID, steerID)
+					return res, perr
+				})
+				if err == nil && res.Mode == "steer" {
+					control <- agent.Control{Kind: "steer", ID: res.SteerID, Text: res.Text}
+				}
+				return out, err
 			}
-			return out, err
 		}
 	}
 
@@ -70,6 +77,9 @@ func (a *App) promoteRun(commandID, queuedRunID string, commit commitCommand) (a
 		return res, perr
 	})
 	if err == nil && res.InterruptedRunID != "" {
+		if a.subagents != nil {
+			a.subagents.cancelRun(res.InterruptedRunID, 0)
+		}
 		if controls := a.active[res.InterruptedRunID]; controls != nil {
 			offer(controls, agent.Control{Kind: "cancel"})
 		}

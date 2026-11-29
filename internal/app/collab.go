@@ -12,6 +12,7 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/platform"
+	agent "vortex/internal/runtime"
 )
 
 const (
@@ -84,6 +85,7 @@ type sessionCollabState struct {
 	waiters      map[string]map[chan struct{}]struct{}
 	wakesByRun   map[string]int
 	wakesTarget  map[string][]time.Time
+	turns        *turnAttributionTracker
 }
 
 func newSessionCollabState() *sessionCollabState {
@@ -93,6 +95,7 @@ func newSessionCollabState() *sessionCollabState {
 		waiters:     make(map[string]map[chan struct{}]struct{}),
 		wakesByRun:  make(map[string]int),
 		wakesTarget: make(map[string][]time.Time),
+		turns:       newTurnAttributionTracker(),
 	}
 }
 
@@ -224,6 +227,9 @@ func (c *sessionCollabState) ClaimFiles(worktree, threadID, title, runtime strin
 			Note:      note,
 			ClaimedAt: now,
 		}
+	}
+	if c.turns != nil {
+		c.turns.RecordClaim(worktree, threadID, normPaths)
 	}
 	return ClaimFilesResult{
 		OK:      true,
@@ -470,6 +476,41 @@ func (c *sessionCollabState) ClearRunWakeBudget(runID string) {
 	c.mu.Lock()
 	delete(c.wakesByRun, runID)
 	c.mu.Unlock()
+}
+
+func (c *sessionCollabState) BeginTurnRun(worktree, threadID, runID string) {
+	if c == nil || c.turns == nil {
+		return
+	}
+	ws := canonicalWorkspaceKey(worktree)
+	var initialClaims []string
+	if ws != "" && threadID != "" {
+		c.mu.Lock()
+		initialClaims = c.threadClaimsLocked(ws, threadID)
+		c.mu.Unlock()
+	}
+	c.turns.BeginRun(worktree, threadID, runID, initialClaims)
+}
+
+func (c *sessionCollabState) ObserveTurnUpdate(runID string, u agent.Update) {
+	if c == nil || c.turns == nil {
+		return
+	}
+	c.turns.ObserveUpdate(runID, u)
+}
+
+func (c *sessionCollabState) FinalizeTurnChanges(runID string, raw domain.TurnChanges) (domain.TurnChanges, bool) {
+	if c == nil || c.turns == nil {
+		return raw, false
+	}
+	return c.turns.FinalizeTurnChanges(runID, raw)
+}
+
+func (c *sessionCollabState) AbortTurnRun(runID string) {
+	if c == nil || c.turns == nil {
+		return
+	}
+	c.turns.AbortRun(runID)
 }
 
 // isThreadActive returns true if threadID currently has a live lease / active run.

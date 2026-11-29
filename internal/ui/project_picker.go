@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -836,24 +837,36 @@ func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 		backdropCol = ui.RGBA(0, 0, 0, 0.54)
 	}
 
+	reduceMotion := s.reduceMotion(c)
 	ui.DialogBase(c.Key("project-picker-dialog"), &s.picker.open, func(backdrop, panel ui.Element) {
-		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16)
+		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).
+			Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16).
+			Transition(overlayFadeTransition(p, reduceMotion))
 		panel.Width(560).MaxWidth(560).Radius(panelRad).
 			Material(liquidDialogMaterial(p, s.themeWave.active)).
-			Border(1, liquidGlassBorder(p)).Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().Children(func() {
-			ui.Column(c).FillWidth().Children(func() {
-				switch s.picker.mode {
-				case pickerModeSources:
-					s.projectPickerSourcesView(c, p)
-				case pickerModeLocal:
-					s.projectPickerLocalView(c, p)
-				case pickerModeCreate:
-					s.projectPickerCreateView(c, p)
-				case pickerModeGitURL:
-					s.projectPickerCloneView(c, p, false)
-				case pickerModeGitHub:
-					s.projectPickerCloneView(c, p, true)
-				}
+			Border(1, liquidGlassBorder(p)).Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().
+			Transition(settingsModalTransition(p, reduceMotion)).Children(func() {
+			mode := s.picker.mode
+			host := ui.Column(c.Key("project-picker-page-host")).FillWidth().Clip()
+			key := fmt.Sprintf("project-picker-page-%d", mode)
+			prog, dir := s.localRevealAnim(c, host, "project-picker-page-motion", key, int(mode), sidePanelOpenDur, reduceMotion)
+			host.Children(func() {
+				page := ui.Column(c.Key(key)).FillWidth()
+				applyDirectionalReveal(page, prog, dir, true, 16, 0)
+				page.Children(func() {
+					switch mode {
+					case pickerModeSources:
+						s.projectPickerSourcesView(c, p)
+					case pickerModeLocal:
+						s.projectPickerLocalView(c, p)
+					case pickerModeCreate:
+						s.projectPickerCreateView(c, p)
+					case pickerModeGitURL:
+						s.projectPickerCloneView(c, p, false)
+					case pickerModeGitHub:
+						s.projectPickerCloneView(c, p, true)
+					}
+				})
 			})
 		})
 	})

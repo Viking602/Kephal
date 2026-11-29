@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -23,24 +24,96 @@ func (v *sessionView) merge(entries []domain.Entry, hasOlder bool) {
 	if len(v.history) > 0 {
 		prevOldest = v.history[0].Seq
 	}
-	index := make(map[string]int, len(v.history))
-	for i, entry := range v.history {
-		index[entry.ID] = i
+	bySeq := func(a, b domain.Entry) int { return cmp.Compare(a.Seq, b.Seq) }
+	index := v.historyIndex
+	needsSort := false
+	if index == nil || v.historyIndexRevision != v.historyRevision {
+		index = make(map[string]int, len(v.history)+len(entries))
+		for i, entry := range v.history {
+			index[entry.ID] = i
+		}
+		needsSort = !slices.IsSortedFunc(v.history, bySeq)
 	}
+	changed := false
+	streamTextPosition := -1
 	for _, entry := range entries {
 		if pos, ok := index[entry.ID]; ok {
-			v.history[pos] = entry
+			old := v.history[pos]
+			needsSort = needsSort || old.Seq != entry.Seq
+			if !sameTimelineEntry(old, entry) {
+				streamTextPosition = -1
+				if !changed && (entry.Kind == "assistant" || entry.Kind == "reasoning") && entry.Text != old.Text &&
+					strings.HasPrefix(entry.Text, old.Text) && strings.TrimSpace(old.Text) != "" {
+					old.Text = entry.Text
+					if sameTimelineEntry(old, entry) {
+						streamTextPosition = pos
+					}
+				}
+				changed = true
+				v.history[pos] = entry
+			}
 		} else {
+			if n := len(v.history); n > 0 && v.history[n-1].Seq > entry.Seq {
+				needsSort = true
+			}
+			index[entry.ID] = len(v.history)
 			v.history = append(v.history, entry)
+			changed = true
+			streamTextPosition = -1
 		}
 	}
-	slices.SortFunc(v.history, func(a, b domain.Entry) int { return cmp.Compare(a.Seq, b.Seq) })
+	if needsSort && !slices.IsSortedFunc(v.history, bySeq) {
+		slices.SortFunc(v.history, bySeq)
+		index = nil
+		changed = true
+		streamTextPosition = -1
+	}
+	if changed {
+		if streamTextPosition >= 0 && (v.streamTextRevision != v.historyRevision || v.streamTextPosition != streamTextPosition) {
+			v.streamTextBase = v.historyRevision
+		}
+		v.historyRevision++
+		if streamTextPosition >= 0 {
+			v.streamTextRevision = v.historyRevision
+			v.streamTextPosition = streamTextPosition
+		}
+	}
+	v.historyIndex, v.historyIndexRevision = index, v.historyRevision
 	if !v.paged {
 		if !hasOlder {
 			v.older = false
 		} else if len(entries) > 0 && (prevOldest == 0 || entries[0].Seq <= prevOldest) {
 			v.older = true
 		}
+	}
+}
+
+func (v *sessionView) onlyStreamTextChangedSince(revision uint64) bool {
+	return revision >= v.streamTextBase && revision < v.historyRevision && v.streamTextRevision == v.historyRevision
+}
+
+func (v *sessionView) discardMissingHandoffs(entries []domain.Entry, hasOlder bool) {
+	var present map[string]struct{}
+	minSeq := int64(0)
+	if len(entries) > 0 {
+		minSeq = entries[0].Seq
+	}
+	oldLen := len(v.history)
+	v.history = slices.DeleteFunc(v.history, func(e domain.Entry) bool {
+		if e.Kind != "handoff" || e.Status != "pending" || (hasOlder && e.Seq < minSeq) {
+			return false
+		}
+		if present == nil {
+			present = make(map[string]struct{}, len(entries))
+			for _, entry := range entries {
+				present[entry.ID] = struct{}{}
+			}
+		}
+		_, ok := present[e.ID]
+		return !ok
+	})
+	if len(v.history) != oldLen {
+		v.historyRevision++
 	}
 }
 
@@ -281,6 +354,13 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							}
 						},
 					}
+					newMentionTarget := agentMentionTarget{
+						keyPrefix:   "new",
+						runtimeID:   s.newRuntime,
+						draft:       &s.newDraft,
+						delegations: &s.newDelegations,
+						menu:        &s.newAgentMentionMenu,
+					}
 					card.Children(func() {
 						if newDragOver && p.Nebula {
 							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
@@ -289,24 +369,26 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								ui.Text(c, s.tr("Drop to attach files (paste or drag supported)")).FontSize(11.5).FontWeight(560).TextColor(p.Accent).SingleLine()
 							})
 						}
+						s.composerDelegationsStrip(c, p, "new", &s.newDelegations, &s.newAgentMentionMenu, nil)
 						s.composerSkillsStrip(c, p, "new", &s.newSkills)
 						s.composerAttachmentsStrip(c, p, "new", &s.newAttachments)
-						in := ui.TextAreaBase(c.Key("new-compose-input"), &s.newDraft).
+						editor := *ui.Local(card, "draftEditor", func() *composerDraftEditor { return &composerDraftEditor{} })
+						in := editor.textArea(c.Key("new-compose-input"), &s.newDraft, nil).
 							Placeholder(s.tr("Ask anything…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Message")).FillWidth().Lines(2, 7).Padding(2, 0).
 							FontSize(p.ChatFontSize).LineHeight(1.55).TextColor(p.Text).FocusRing(false).
 							OnPaste(func(pasted string) bool {
 								return s.handleComposerPaste(c, &s.newAttachments, pasted)
 							}).
-							OnTextKey(func(key ui.TextKey) bool {
-								if s.handleComposerSlashKey(key, newSlashTarget) {
+							OnTextKey(editor.keyHandler(&s.newDraft, func(key ui.TextKey) bool {
+								if s.handleComposerCompletionKey(key, newMentionTarget, newSlashTarget) {
 									return true
 								}
 								if key.Key != ui.KeyEnter || (key.Mods != 0 && key.Mods != ui.Cmd) || !s.connected || s.newSending || len(avail) == 0 {
 									return false
 								}
-								text := strings.TrimSpace(key.Text())
-								if (text == "" && len(s.newAttachments) == 0 && len(s.newSkills) == 0) || len(text) > app.MaxInput {
+								text := strings.TrimSpace(s.newDraft)
+								if (text == "" && len(s.newAttachments) == 0 && len(s.newSkills) == 0 && len(s.newDelegations) == 0) || len(text) > app.MaxInput {
 									return true
 								}
 								s.newDraft = text
@@ -315,10 +397,11 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								}
 								s.sendNewSession()
 								return true
-							})
-						if s.newDraftFocus || s.newSlashMenu.refocusInput {
+							}))
+						if s.newDraftFocus || s.newSlashMenu.refocusInput || s.newAgentMentionMenu.refocusInput {
 							s.newDraftFocus = false
 							s.newSlashMenu.refocusInput = false
+							s.newAgentMentionMenu.refocusInput = false
 							in.Focus()
 						}
 						if r := in.LayoutBounds(); r.W > 4 && r.H > 4 {
@@ -389,7 +472,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								},
 							})
 
-							disabled := !s.connected || len(avail) == 0 || (strings.TrimSpace(s.newDraft) == "" && len(s.newAttachments) == 0 && len(s.newSkills) == 0) || len(s.newDraft) > app.MaxInput || s.newSending
+							disabled := !s.connected || len(avail) == 0 || (strings.TrimSpace(s.newDraft) == "" && len(s.newAttachments) == 0 && len(s.newSkills) == 0 && len(s.newDelegations) == 0) || len(s.newDraft) > app.MaxInput || s.newSending
 							sendRad := float32(8)
 							if p.Nebula {
 								sendRad = 15
@@ -399,8 +482,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							styleComposerSendButton(sendBtn, p, disabled, sendRad)
 							sendBtn.Children(func() {
 								if s.newSending {
-									spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(15)
-									spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+									paintSpinningIcon(c, "new-send-spin", kubai.LoaderCircle(), 15, 15, p.TextSubtle, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 								} else {
 									ui.Icon(c, kubai.ArrowUp()).FontSize(15)
 								}
@@ -416,6 +498,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							overlay.Tooltip(c, sendBtn, sendTip, overlay.TooltipProps{Hotkey: "mod+enter"})
 						})
 					})
+					s.composerAgentMentionMenu(c, p, card, newMentionTarget)
 					s.composerSlashMenu(c, p, card, newSlashTarget)
 
 					// 3. Subtle Metadata Strip directly beneath Composer Card
@@ -604,6 +687,9 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	if t.TaskID == "" {
 		bottomInset = 186
 		bottomInset += s.composerAttachmentInset(c, "sess-"+t.ID, view.attachments, reduceMotion)
+		if len(view.annotations) > 0 {
+			bottomInset += 36
+		}
 	}
 	approvals := s.threadApprovals(t.ID)
 	if len(approvals) > 0 {
@@ -635,11 +721,19 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	}
 
 	conversation.Children(func() {
+		scrolling := view.timelineScrolling(c)
+		s.markTimelineScrolling(scrolling)
 		if s.isTimelineLoading(view, queued, hasActive) {
 			s.conversationLoadingSkeleton(c, p, view, bottomInset, reduceMotion)
 		} else {
 			revProg, revDir := s.conversationRevealProgress(c, reduceMotion)
 			contentStage := ui.Column(c.Key(t.ID + "/content-stage")).Grow(1).Fill().MinHeight(0).MinWidth(0)
+			// The browser can present a new texture hundreds of times a second.
+			// Keep just the stationary, clipped transcript viewport on the GPU.
+			if s.prefs.ShowWorkspace && s.page == wsPageBrowser && len(view.history) > 0 &&
+				!scrolling && !hasActive && revProg >= 0.999 {
+				contentStage.Clip().Background(convBg).Cache()
+			}
 			if revProg < 0.999 {
 				slideY := float32(14)
 				if revDir != 0 {
@@ -655,8 +749,6 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 				}
 			})
 		}
-		scrolling := view.timelineScrolling(c)
-
 		// Let the timeline scroll behind the floating dock and its gutters.
 		ui.Column(c.Key(t.ID + "/bottom-dock")).Absolute().Bottom(0).Left(0).Right(0).
 			PassThrough().Children(func() {
@@ -968,13 +1060,19 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 	s.syncQueuePromotions(c, v, queued, reduceMotion)
 	s.syncLiveEntryArrivals(v, reduceMotion)
 	s.syncOlderHistoryReveal(c, v, reduceMotion)
-	s.syncTurnSettleStates(c, t, v, reduceMotion)
-	s.syncTurnChangesReveal(c, t, v, reduceMotion)
-	s.syncLiveTraceGrace(c, t, v, reduceMotion)
-	if s.syncDisclosureAnims(c, t, v, reduceMotion) {
+	modelRows := s.cachedTimelineRows(t.ID, v)
+	// A cached list has no pending settle or change animation. Revisit
+	// historical turns only when the model or its disclosure state changes.
+	cache := &v.timelineCache
+	if s.win == nil || cache.listRows == nil || !maps.Equal(cache.expanded, v.expanded) || s.bgResumeSnap || s.windowHidden {
+		s.syncTurnSettleStates(c, t, v, modelRows, reduceMotion)
+		s.syncTurnChangesReveal(c, v, modelRows, reduceMotion)
+	}
+	s.syncLiveTraceGrace(c, v, modelRows[v.timelineCache.firstLiveRow:], reduceMotion)
+	if s.syncDisclosureAnims(c, v, modelRows, reduceMotion) {
 		v.list.HoldPlace()
 	}
-	rows := s.timelineListRows(t.ID, v)
+	rows := s.buildTimelineListRows(v, modelRows)
 	hasOlder := v.older
 	offset := 0
 	if hasOlder {
@@ -1066,7 +1164,8 @@ func (v *sessionView) timelineScrolling(c *ui.Context) bool {
 
 func chatLane(c *ui.Context, build func()) {
 	ui.Row(c).FillWidth().MinWidth(0).Justify(ui.Center).Children(func() {
-		ui.Column(c).FillWidth().MaxWidth(760).MinWidth(0).Children(build)
+		// Keep animated rows and their retained exit paint inside the message column.
+		ui.Column(c).FillWidth().MaxWidth(760).MinWidth(0).ClipX().Children(build)
 	})
 }
 
@@ -1076,7 +1175,51 @@ func chatLanePassThrough(c *ui.Context, build func()) {
 	})
 }
 
+type threadRunIndex struct {
+	recent, active int
+	running        []string
+	queued         []int
+}
+
+func (s *desktop) indexRuns() bool {
+	if s.win == nil || len(s.snapshot.Runs) <= 8 {
+		return false
+	}
+	if s.runPositions != nil {
+		return true
+	}
+	s.runPositions = make(map[string]int, len(s.snapshot.Runs))
+	s.threadRunPositions = make(map[string]threadRunIndex)
+	for i := range s.snapshot.Runs {
+		r := &s.snapshot.Runs[i]
+		if _, exists := s.runPositions[r.ID]; !exists {
+			s.runPositions[r.ID] = i
+		}
+		positions := s.threadRunPositions[r.ThreadID]
+		if positions.recent == 0 && r.State != "" {
+			positions.recent = i + 1
+		}
+		if positions.active == 0 && isActiveRunState(r.State) {
+			positions.active = i + 1
+		}
+		if r.State == domain.Dispatching || r.State == domain.Running {
+			positions.running = append(positions.running, r.ID)
+		}
+		if r.State == domain.Queued && r.Kind == "agent" && r.TaskID == "" {
+			positions.queued = append(positions.queued, i)
+		}
+		s.threadRunPositions[r.ThreadID] = positions
+	}
+	return true
+}
+
 func (s *desktop) run(id string) (domain.Run, bool) {
+	if s.indexRuns() {
+		if i, ok := s.runPositions[id]; ok {
+			return s.snapshot.Runs[i], true
+		}
+		return domain.Run{}, false
+	}
 	for _, r := range s.snapshot.Runs {
 		if r.ID == id {
 			return r, true
@@ -1085,15 +1228,31 @@ func (s *desktop) run(id string) (domain.Run, bool) {
 	return domain.Run{}, false
 }
 
+func (s *desktop) runsChanged() {
+	s.runPositions = nil
+	s.threadRunPositions = nil
+	s.runsRevision++
+}
+
 func (s *desktop) active(id string) (domain.Run, bool) {
+	if s.indexRuns() {
+		if i := s.threadRunPositions[id].active; i > 0 {
+			return s.snapshot.Runs[i-1], true
+		}
+		return domain.Run{}, false
+	}
 	for _, r := range s.snapshot.Runs {
 		if r.ThreadID != id {
 			continue
 		}
-		switch r.State {
-		case domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
+		if isActiveRunState(r.State) {
 			return r, true
 		}
 	}
 	return domain.Run{}, false
+}
+
+func isActiveRunState(state domain.State) bool {
+	return state == domain.Dispatching || state == domain.Running ||
+		state == domain.Cancelling || state == domain.NeedsReconcile
 }

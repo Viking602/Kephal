@@ -270,6 +270,17 @@ func BuiltinCommandsForRuntime(runtimeID string) []domain.AgentCommand {
 			{Name: "schedule", Description: "Run an instruction on a recurring schedule or timer", ArgumentHint: "<schedule>", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "agy"},
 			{Name: "learn", Description: "Capture and persist learned workflows or setup knowledge", ArgumentHint: "[topic]", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "agy"},
 		}, hostCommon...)
+	case "pi":
+		return append([]domain.AgentCommand{
+			{Name: "compact", Description: "Compact conversation history via Pi RPC compaction", ArgumentHint: "[instructions]", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "pi"},
+		}, hostCommon...)
+	case "dim":
+		return append([]domain.AgentCommand{
+			{Name: "compact", Description: "Compact conversation history on the active branch", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "dim"},
+			{Name: "usage", Description: "Show provider account subscription and quota usage", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "dim"},
+			{Name: "goal", Description: "Inspect or set an autonomous branch goal", ArgumentHint: "[set|edit|pause|resume|clear] [objective]", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "dim"},
+			{Name: "loop", Description: "Start or manage scheduled agent loops", ArgumentHint: "[interval] <prompt> | stop [id]", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "dim"},
+		}, hostCommon...)
 	default:
 		return hostCommon
 	}
@@ -349,6 +360,44 @@ func DiscoverRuntimeCommands(runtimeID, worktree string, probed []domain.AgentCo
 			)
 		}
 		lists = append(lists, BuiltinCommandsForRuntime("agy"))
+
+	case "pi":
+		if wt != "" {
+			lists = append(lists,
+				ScanSkillsDir(filepath.Join(wt, ".pi", "skills"), "pi", "project"),
+				ScanSkillsDir(filepath.Join(wt, ".agents", "skills"), "pi", "project"),
+				ScanMarkdownCommandsDir(filepath.Join(wt, ".pi", "prompts"), "pi", "project"),
+			)
+		}
+		if len(probed) > 0 {
+			lists = append(lists, probed)
+		}
+		if home != "" {
+			lists = append(lists,
+				ScanSkillsDir(filepath.Join(home, ".pi", "agent", "skills"), "pi", "user"),
+				ScanSkillsDir(filepath.Join(home, ".agents", "skills"), "pi", "user"),
+				ScanMarkdownCommandsDir(filepath.Join(home, ".pi", "agent", "prompts"), "pi", "user"),
+			)
+		}
+		lists = append(lists, BuiltinCommandsForRuntime("pi"))
+
+	case "dim":
+		if wt != "" {
+			lists = append(lists,
+				ScanSkillsDir(filepath.Join(wt, ".agents", "skills"), "dim", "project"),
+				ScanSkillsDir(filepath.Join(wt, ".dimcode", "skills"), "dim", "project"),
+			)
+		}
+		if len(probed) > 0 {
+			lists = append(lists, probed)
+		}
+		if home != "" {
+			lists = append(lists,
+				ScanSkillsDir(filepath.Join(home, ".agents", "skills"), "dim", "user"),
+				ScanSkillsDir(filepath.Join(home, ".dimcode", "skills"), "dim", "user"),
+			)
+		}
+		lists = append(lists, BuiltinCommandsForRuntime("dim"))
 	}
 	return domain.MergeAgentCommands(lists...)
 }

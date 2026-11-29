@@ -1,0 +1,1823 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"image"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"vortex/internal/browser"
+
+	"github.com/egoist/mygo/ui"
+)
+
+type pendingSurfaceFrame struct {
+	img     *image.RGBA
+	texture browser.TextureFrame
+	scale   float32
+	recycle func()
+	version uint64
+}
+
+// browserSurfaceHub maintains the direct GUI <-> Sidecar AF_UNIX connection
+// ("surface" role) so high-frequency SHM frames and user pointer/keyboard/wheel
+// events bypass the Vortex Daemon RPC hop completely.
+type browserSurfaceHub struct {
+	mu                sync.Mutex
+	sockPath          string
+	connecting        bool
+	connectionVersion uint64
+	conn              *browser.SidecarConn
+	lastResize        map[uint64][3]int32
+	lastResizeAt      map[uint64]time.Time
+	retryCount        map[uint64]int
+	viewportW         float32
+	viewportH         float32
+	viewportScale     float32
+
+	// Mailbox from background socket reader -> UI thread. Outside a repaint
+	// burst it is latest-wins so rapid frames coalesce instead of flooding
+	// Window.Update closures; during a burst GPU texture frames queue up to
+	// queueDepthLocked() deep and present on a phase-locked cadence so CEF
+	// delivery jitter does not produce bunched 2ms jumps or dropped frames.
+	pendingFrames map[uint64][]pendingSurfaceFrame
+	flushQueued   bool
+	visibleTab    uint64
+	trackVisible  bool
+	repaintArmed  bool
+	repaintUntil  time.Time
+	lastDrawAt    time.Time
+	lastPresentAt time.Time
+	heldForPace   bool
+	paceTimer     paceTimerHandle
+	paceArmed     bool
+	paceSeq       uint64
+	requestPaint  func()
+	waitForFrame  bool
+	frameRate     int32 // Target FPS sent to CEF for this window (guarded by mu).
+	nowFn         func() time.Time
+	afterFunc     func(time.Duration, func()) paceTimerHandle
+
+	// Main-thread owned bitmap cache (tabID -> reusable GPU-backed *ui.Bitmap +
+	// frame scale + recycle hook for the currently displayed Go-heap buffer).
+	bitmaps           map[uint64]*ui.Bitmap
+	textures          map[uint64]ui.ImageSource
+	frameScales       map[uint64]float32
+	displayedRecycles map[uint64]func()
+	cursors           map[uint64]browser.CursorKind
+	imeCarets         map[uint64]ui.Rect
+	imeComposing      map[uint64]bool
+	keysDown          map[uint64]map[ui.Key]bool
+
+	// Zero-rebuild input & cursor fast path (protected by mu where accessed
+	// across the socket reader goroutine and the main UI thread).
+	surfaceTabID           uint64
+	surfaceRect            ui.Rect
+	fastInputTab           uint64
+	pointerInSurface       bool
+	buttonsDown            uint32
+	setNativeCursor        func(uint8)
+	setNativeCursorNow     func(uint8)
+	getSurfaceRefreshRate  func() float64
+	lastBuiltCursor        ui.Cursor
+	nativeCursorOverridden bool
+	sendHook               func(browser.HostMsg)
+}
+
+type browserFastEventKind uint8
+
+const (
+	fastEventOther browserFastEventKind = iota
+	fastEventPointerMove
+	fastEventPointerDown
+	fastEventPointerUp
+	fastEventPointerCancel
+	fastEventPointerLeave
+	fastEventPointerScroll
+	fastEventSurfaceBlur
+)
+
+type browserSurfaceInputEvent struct {
+	kind     browserFastEventKind
+	x, y     float64
+	dx, dy   float64
+	precise  bool
+	momentum bool
+	button   int
+	mods     ui.Modifiers
+}
+
+const (
+	browserRepaintBurstWindow = 350 * time.Millisecond
+	browserRepaintWatchdog    = 200 * time.Millisecond
+)
+
+type paceTimerHandle interface {
+	Stop() bool
+}
+
+// browserFrameQueueDepth overrides the automatic GPU texture dejitter queue
+// depth when > 0 (via VORTEX_BROWSER_FRAME_QUEUE=1..4 or tests). When 0
+// (default), queueDepthLocked uses 3 frames for high-refresh streams (>=100 Hz,
+// absorbing Chromium FrameSinkVideoCapturer 8-12 ms arrival jitter without
+// dropping valid bunched frames) and 2 frames for 60 Hz streams.
+// VORTEX_BROWSER_FRAME_QUEUE=1 restores latest-wins.
+var browserFrameQueueDepth = func() int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("VORTEX_BROWSER_FRAME_QUEUE"))); err == nil {
+		return min(max(n, 1), 4)
+	}
+	return 0
+}()
+
+func (h *browserSurfaceHub) now() time.Time {
+	if h != nil && h.nowFn != nil {
+		return h.nowFn()
+	}
+	return time.Now()
+}
+
+func (h *browserSurfaceHub) queueDepthLocked() int {
+	if browserFrameQueueDepth > 0 {
+		return browserFrameQueueDepth
+	}
+	if h.frameRate >= 100 {
+		return 3
+	}
+	return 2
+}
+
+func (h *browserSurfaceHub) targetFramePeriodLocked() time.Duration {
+	if h.frameRate <= 0 {
+		return 0
+	}
+	return time.Second / time.Duration(h.frameRate)
+}
+
+func (h *browserSurfaceHub) advancePresentPhaseLocked(now time.Time, period time.Duration) {
+	if period <= 0 || h.lastPresentAt.IsZero() {
+		h.lastPresentAt = now
+		return
+	}
+	nextBeat := h.lastPresentAt.Add(period)
+	if !now.Before(nextBeat.Add(-period/3)) && !now.After(nextBeat.Add(period/4)) {
+		// Phase-lock to the ideal beat (matching MyGo's rt.pacedNext) when Draw
+		// lands within timer lead/jitter of nextBeat, without pulling phase
+		// backwards if presentation actually slipped to a later VBlank.
+		h.lastPresentAt = nextBeat
+		return
+	}
+	h.lastPresentAt = now
+}
+
+func (h *browserSurfaceHub) cancelPaceTimerLocked() {
+	h.paceSeq++
+	h.paceArmed = false
+	if h.paceTimer != nil {
+		h.paceTimer.Stop()
+		h.paceTimer = nil
+	}
+}
+
+func (h *browserSurfaceHub) armPaceTimerLocked(tabID uint64, wait time.Duration) {
+	if h.paceArmed || h.requestPaint == nil {
+		return
+	}
+	if wait < 500*time.Microsecond {
+		wait = 500 * time.Microsecond
+	}
+	h.paceSeq++
+	seq := h.paceSeq
+	h.paceArmed = true
+	fire := func() {
+		var wake func()
+		h.mu.Lock()
+		if h.paceSeq == seq {
+			h.paceArmed = false
+			h.paceTimer = nil
+			if h.waitForFrame && h.repaintArmed && (!h.trackVisible || h.visibleTab == tabID) && len(h.pendingFrames[tabID]) > 0 {
+				wake = h.requestPaint
+				h.waitForFrame = false
+			}
+		}
+		h.mu.Unlock()
+		if wake != nil {
+			wake()
+		}
+	}
+	if h.afterFunc != nil {
+		h.paceTimer = h.afterFunc(wait, fire)
+	} else {
+		h.paceTimer = time.AfterFunc(wait, fire)
+	}
+}
+
+func newBrowserSurfaceHub() *browserSurfaceHub {
+	return &browserSurfaceHub{
+		frameRate:         60,
+		lastResize:        make(map[uint64][3]int32),
+		lastResizeAt:      make(map[uint64]time.Time),
+		retryCount:        make(map[uint64]int),
+		pendingFrames:     make(map[uint64][]pendingSurfaceFrame),
+		bitmaps:           make(map[uint64]*ui.Bitmap),
+		textures:          make(map[uint64]ui.ImageSource),
+		frameScales:       make(map[uint64]float32),
+		displayedRecycles: make(map[uint64]func()),
+		cursors:           make(map[uint64]browser.CursorKind),
+		imeCarets:         make(map[uint64]ui.Rect),
+		imeComposing:      make(map[uint64]bool),
+		keysDown:          make(map[uint64]map[ui.Key]bool),
+	}
+}
+
+func (s *desktop) postSafe(fn func()) bool {
+	if s == nil || s.ctx == nil || s.ctx.Err() != nil || s.win == nil {
+		return false
+	}
+	s.win.Update(fn)
+	return true
+}
+
+func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, ready bool, postSafe func(func()) bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if !ready || sockPath == "" {
+		old := h.conn
+		if h.sockPath != "" {
+			h.connectionVersion++
+		}
+		h.conn = nil
+		h.sockPath = ""
+		h.connecting = false
+		h.mu.Unlock()
+		if old != nil {
+			old.Close(false)
+		}
+		return
+	}
+	if h.sockPath == sockPath && (h.conn != nil || h.connecting) {
+		h.mu.Unlock()
+		return
+	}
+	old := h.conn
+	h.connectionVersion++
+	version := h.connectionVersion
+	h.conn = nil
+	h.sockPath = sockPath
+	h.connecting = true
+	h.lastResize = make(map[uint64][3]int32)
+	h.lastResizeAt = make(map[uint64]time.Time)
+	h.retryCount = make(map[uint64]int)
+	h.mu.Unlock()
+
+	if old != nil {
+		old.Close(false)
+	}
+
+	go func() {
+		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		var sc *browser.SidecarConn
+		var err error
+		sc, err = browser.DialSidecar(dialCtx, sockPath, "surface", browser.SidecarCallbacks{
+			OnFrameScaled: func(tabID, frameID uint64, frameScale float32, img *image.RGBA, release func()) {
+				h.enqueueSurfaceFrame(tabID, version, pendingSurfaceFrame{img: img, scale: frameScale, recycle: release}, postSafe)
+			},
+			OnTexture: func(tabID uint64, frameScale float32, frame browser.TextureFrame, release func()) {
+				h.enqueueSurfaceFrame(tabID, version, pendingSurfaceFrame{texture: frame, scale: frameScale, recycle: release}, postSafe)
+			},
+			OnCursor: func(tabID uint64, cursor browser.CursorKind) {
+				if h.handleCursorUpdate(tabID, cursor) && postSafe != nil {
+					postSafe(func() {})
+				}
+			},
+			OnDisconnect: func(error) {
+				h.mu.Lock()
+				if h.connectionVersion == version {
+					h.connectionVersion++
+					h.conn = nil
+					h.connecting = false
+					h.repaintArmed = false
+					h.waitForFrame = false
+					h.heldForPace = false
+					h.repaintUntil = time.Time{}
+					h.lastPresentAt = time.Time{}
+					h.cancelPaceTimerLocked()
+					h.lastResize = make(map[uint64][3]int32)
+					h.lastResizeAt = make(map[uint64]time.Time)
+					h.retryCount = make(map[uint64]int)
+					h.cursors = make(map[uint64]browser.CursorKind)
+				}
+				h.mu.Unlock()
+				if postSafe != nil {
+					postSafe(func() {})
+				}
+			},
+		})
+
+		h.mu.Lock()
+		if h.connectionVersion != version {
+			h.mu.Unlock()
+			if sc != nil {
+				sc.Close(false)
+			}
+			return
+		}
+		h.connecting = false
+		if err != nil {
+			if h.sockPath == sockPath {
+				h.sockPath = ""
+			}
+			h.mu.Unlock()
+			return
+		}
+		if h.sockPath != sockPath {
+			h.mu.Unlock()
+			sc.Close(false)
+			return
+		}
+		h.conn = sc
+		h.cursors = make(map[uint64]browser.CursorKind)
+		h.mu.Unlock()
+		if postSafe != nil {
+			postSafe(func() {
+				// Read the current window rate on the same thread as monitor
+				// changes, including changes made while the dial was pending.
+				h.mu.Lock()
+				fps := h.frameRate
+				h.mu.Unlock()
+				h.send(browser.HostMsg{Type: "set_frame_rate", FPS: uint32(fps)})
+			})
+		}
+	}()
+}
+
+// enqueueFrame stores the latest decoded Go-heap frame for tabID and schedules a
+// single coalesced UI-thread flush, recycling any superseded un-drawn frame immediately.
+func (h *browserSurfaceHub) enqueueFrame(tabID uint64, frameScale float32, img *image.RGBA, recycle func(), postSafe func(func()) bool) {
+	h.enqueueSurfaceFrame(tabID, 0, pendingSurfaceFrame{img: img, scale: frameScale, recycle: recycle}, postSafe)
+}
+
+func (h *browserSurfaceHub) enqueueSurfaceFrame(tabID, version uint64, frame pendingSurfaceFrame, postSafe func(func()) bool) {
+	if h == nil || (frame.img == nil && frame.texture.Handle == 0) || postSafe == nil {
+		if frame.recycle != nil {
+			frame.recycle()
+		}
+		return
+	}
+	needSchedule := false
+	h.mu.Lock()
+	if (version != 0 && h.connectionVersion != version) || (h.trackVisible && h.visibleTab != tabID) {
+		h.mu.Unlock()
+		if frame.recycle != nil {
+			frame.recycle()
+		}
+		return
+	}
+	if h.pendingFrames == nil {
+		h.pendingFrames = make(map[uint64][]pendingSurfaceFrame)
+	}
+	// Extend active repaint window. When box.Draw is actively armed inside
+	// MyGo's repaintParts loop, drain frames directly in Draw without queuing
+	// a full s.view() rebuild on every frame.
+	now := h.now()
+	h.repaintUntil = now.Add(browserRepaintBurstWindow)
+	fastRepaint := h.repaintArmed && !h.lastDrawAt.IsZero() && now.Sub(h.lastDrawAt) < browserRepaintWatchdog
+	// Draw pops one queued frame per cadence beat; keep at most one more
+	// than it trims to. Outside a burst, and for CPU frames (large Go-heap
+	// copies), only the newest frame matters.
+	depth := h.queueDepthLocked()
+	keep := 1
+	queue := h.pendingFrames[tabID]
+	if fastRepaint && frame.texture.Handle != 0 {
+		keep = depth + 1
+		if len(queue) > 0 {
+			prev := queue[len(queue)-1]
+			if prev.texture.Width != frame.texture.Width || prev.texture.Height != frame.texture.Height || prev.scale != frame.scale {
+				// Present the latest geometry as soon as a resized frame arrives.
+				keep = 1
+			}
+		}
+	}
+	frame.version = version
+	queue, dropped := trimSurfaceFrames(append(queue, frame), keep)
+	h.pendingFrames[tabID] = queue
+	var wake func()
+	if fastRepaint && h.waitForFrame && h.requestPaint != nil {
+		period := h.targetFramePeriodLocked()
+		minGap := period * 2 / 3
+		elapsed := now.Sub(h.lastPresentAt)
+		if frame.texture.Handle == 0 || h.lastPresentAt.IsZero() || period <= 0 || elapsed >= minGap || len(queue) >= depth {
+			h.cancelPaceTimerLocked()
+			wake = h.requestPaint
+			h.waitForFrame = false
+		} else {
+			// Bunched arrival right after the last presented frame: wait for
+			// the next target cadence beat instead of painting early on an odd
+			// 500 Hz VBlank (which would turn [8ms, 0.5ms] jitter into visible
+			// [8ms freeze -> 2ms jump] stutter).
+			lead := min(500*time.Microsecond, period/8)
+			h.armPaceTimerLocked(tabID, period-elapsed-lead)
+		}
+	}
+	if !fastRepaint && !h.flushQueued {
+		h.flushQueued = true
+		needSchedule = true
+	}
+	h.mu.Unlock()
+	recycleSurfaceFrames(dropped)
+	if wake != nil {
+		wake()
+	}
+	if needSchedule {
+		if !postSafe(h.flushPendingFramesMain) {
+			h.drainPendingFrames()
+		}
+	}
+}
+
+// trimSurfaceFrames drops the oldest frames of queue beyond keep, returning
+// the kept frames (newest last) and the dropped ones for recycling outside
+// the hub lock.
+func trimSurfaceFrames(queue []pendingSurfaceFrame, keep int) (kept, dropped []pendingSurfaceFrame) {
+	if n := len(queue) - keep; n > 0 {
+		dropped = append(dropped, queue[:n]...)
+		rest := copy(queue, queue[n:])
+		clear(queue[rest:])
+		queue = queue[:rest]
+	}
+	return queue, dropped
+}
+
+func recycleSurfaceFrames(frames []pendingSurfaceFrame) {
+	for _, fr := range frames {
+		if fr.recycle != nil {
+			fr.recycle()
+		}
+	}
+}
+
+func (h *browserSurfaceHub) setVisibleTab(tabID uint64) {
+	h.mu.Lock()
+	old := h.visibleTab
+	h.visibleTab, h.trackVisible = tabID, true
+	var dropped []pendingSurfaceFrame
+	if old != tabID {
+		h.repaintArmed = false
+		h.waitForFrame = false
+		h.heldForPace = false
+		h.repaintUntil = time.Time{}
+		h.lastPresentAt = time.Time{}
+		h.cancelPaceTimerLocked()
+		dropped = h.pendingFrames[old]
+		delete(h.pendingFrames, old)
+		delete(h.imeComposing, old)
+		delete(h.keysDown, old)
+	}
+	h.mu.Unlock()
+	recycleSurfaceFrames(dropped)
+}
+
+func (h *browserSurfaceHub) setCursor(tabID uint64, cur browser.CursorKind) bool {
+	if h == nil || tabID == 0 || cur == "" {
+		return false
+	}
+	h.mu.Lock()
+	if h.cursors == nil {
+		h.cursors = make(map[uint64]browser.CursorKind)
+	}
+	if h.cursors[tabID] == cur {
+		h.mu.Unlock()
+		return false
+	}
+	h.cursors[tabID] = cur
+	visible := !h.trackVisible || h.visibleTab == tabID
+	h.mu.Unlock()
+	return visible
+}
+
+// handleCursorUpdate records cur and, when the native cursor hook is attached
+// on the active unoccluded browser tab, updates the OS cursor directly without
+// requesting a full s.view() rebuild. Returns true only when callers should
+// fall back to postSafe(func(){}).
+func (h *browserSurfaceHub) handleCursorUpdate(tabID uint64, cur browser.CursorKind) bool {
+	if h == nil || tabID == 0 || cur == "" {
+		return false
+	}
+	h.mu.Lock()
+	if h.cursors == nil {
+		h.cursors = make(map[uint64]browser.CursorKind)
+	}
+	if h.cursors[tabID] == cur {
+		h.mu.Unlock()
+		return false
+	}
+	h.cursors[tabID] = cur
+	visible := !h.trackVisible || h.visibleTab == tabID
+	if !visible {
+		h.mu.Unlock()
+		return false
+	}
+	if h.setNativeCursor != nil && h.fastInputTab == tabID {
+		var apply func(uint8)
+		var mapped uint8
+		if h.pointerInSurface {
+			h.nativeCursorOverridden = true
+			apply = h.setNativeCursor
+			mapped = uint8(mapBrowserCursor(cur))
+		}
+		h.mu.Unlock()
+		if apply != nil {
+			apply(mapped)
+		}
+		return false
+	}
+	h.mu.Unlock()
+	return true
+}
+
+func (h *browserSurfaceHub) recordSurfaceBox(tabID uint64, r ui.Rect) {
+	if h == nil || tabID == 0 || r.W < 1 || r.H < 1 {
+		return
+	}
+	h.mu.Lock()
+	h.surfaceTabID = tabID
+	h.surfaceRect = r
+	h.mu.Unlock()
+}
+
+func (h *browserSurfaceHub) recordBuiltCursor(cur ui.Cursor) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.lastBuiltCursor = cur
+	h.nativeCursorOverridden = false
+	h.mu.Unlock()
+}
+
+func (h *browserSurfaceHub) setFastInputState(tabID uint64) {
+	if h == nil {
+		return
+	}
+	var restore func(uint8)
+	var restoreCur uint8
+	h.mu.Lock()
+	h.fastInputTab = tabID
+	if tabID == 0 {
+		h.pointerInSurface = false
+		if h.nativeCursorOverridden && h.setNativeCursorNow != nil {
+			h.nativeCursorOverridden = false
+			restore = h.setNativeCursorNow
+			restoreCur = uint8(h.lastBuiltCursor)
+		}
+	}
+	h.mu.Unlock()
+	if restore != nil {
+		restore(restoreCur)
+	}
+}
+
+func (s *desktop) syncBrowserFastInput() {
+	if s == nil || s.browserSurface == nil {
+		return
+	}
+	tabID := uint64(0)
+	if s.browserFastInputAllowed() {
+		tabID = s.browserFastInputTab
+	}
+	s.browserSurface.setFastInputState(tabID)
+}
+
+func (s *desktop) browserFastInputAllowed() bool {
+	if s == nil || s.browserFastInputTab == 0 || s.windowHidden || !s.prefs.ShowWorkspace {
+		return false
+	}
+	if s.settings || s.paletteOpen || s.picker.open || s.needsConfirm ||
+		s.handoff.open || s.reviewOpen || s.imageViewer.open ||
+		s.narrowSidebarDrawerOpen || s.subagentPanelOpen ||
+		s.primaryPointerDown || s.sidebarDragActive || s.wsDragActive || s.termSplitActive ||
+		s.filterMenuOpen || s.quotaPopOpen || s.statsPopOpen || s.contextPopOpen ||
+		s.contextWindowOptionsOpen || s.modelPopOpen || s.effortPopOpen || s.speedPopOpen ||
+		s.composerPermMenuOpen || s.composerSpeedMenuOpen || s.quickSpeedMenuOpen ||
+		s.modeMenuOpen || s.modelPermMenuOpen || s.newModelPopOpen || s.newEffortPopOpen ||
+		s.newSpeedPopOpen || s.newProjectMenuOpen || s.newWorkspaceMenuOpen ||
+		s.newPermMenuOpen || s.themeWave.active {
+		return false
+	}
+	if t, ok := s.current(); ok {
+		if sv := s.sessions[t.ID]; sv != nil {
+			if sv.annotationsPopOpen || sv.activeAnnotationPinID != "" ||
+				sv.planCapsuleOpen || sv.slashMenu.manualOpen ||
+				sv.agentMentionMenu.hasOpenChipPopover() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func surfaceRectContains(r ui.Rect, x, y float64) bool {
+	if r.W < 1 || r.H < 1 {
+		return false
+	}
+	fx, fy := float32(x), float32(y)
+	return fx >= r.X && fy >= r.Y && fx < r.X+r.W && fy < r.Y+r.H
+}
+
+// handleFastSurfaceEvent runs on the UI thread ahead of MyGo's runtime router.
+// For wheel and interior pointer moves over an unoccluded browser surface it
+// forwards input straight to CEF and returns true so MyGo keeps its retained
+// repaint state (rt.redraw) instead of triggering a full s.view() rebuild.
+func (h *browserSurfaceHub) handleFastSurfaceEvent(ev browserSurfaceInputEvent) bool {
+	if h == nil {
+		return false
+	}
+	var restore func(uint8)
+	var restoreCur uint8
+	var entryApply func(uint8)
+	var entryCur uint8
+	var msg *browser.HostMsg
+	consumed := false
+
+	h.mu.Lock()
+	tabID := h.fastInputTab
+	active := tabID != 0 && h.surfaceTabID == tabID && h.surfaceRect.W >= 1 && h.surfaceRect.H >= 1
+	rect := h.surfaceRect
+	inNow := active && surfaceRectContains(rect, ev.x, ev.y)
+
+	switch ev.kind {
+	case fastEventPointerDown:
+		if ev.button >= 0 && ev.button < 32 {
+			h.buttonsDown |= 1 << uint(ev.button)
+		}
+		h.pointerInSurface = inNow
+		if !inNow {
+			if tabID != 0 && h.imeComposing[tabID] {
+				delete(h.imeComposing, tabID)
+				m := browser.HostMsg{Type: "ime", TabID: tabID}
+				msg = &m
+			}
+			delete(h.keysDown, tabID)
+		}
+		if !inNow && h.nativeCursorOverridden && h.setNativeCursorNow != nil {
+			h.nativeCursorOverridden = false
+			restore = h.setNativeCursorNow
+			restoreCur = uint8(h.lastBuiltCursor)
+		}
+
+	case fastEventPointerUp:
+		if ev.button >= 0 && ev.button < 32 {
+			h.buttonsDown &^= 1 << uint(ev.button)
+		}
+		h.pointerInSurface = inNow
+
+	case fastEventPointerCancel, fastEventPointerLeave, fastEventSurfaceBlur:
+		h.buttonsDown = 0
+		h.pointerInSurface = false
+		if ev.kind == fastEventSurfaceBlur && tabID != 0 {
+			if h.imeComposing[tabID] {
+				delete(h.imeComposing, tabID)
+				m := browser.HostMsg{Type: "ime", TabID: tabID}
+				msg = &m
+			}
+			delete(h.keysDown, tabID)
+		}
+		if h.nativeCursorOverridden && h.setNativeCursorNow != nil {
+			h.nativeCursorOverridden = false
+			restore = h.setNativeCursorNow
+			restoreCur = uint8(h.lastBuiltCursor)
+		}
+
+	case fastEventPointerScroll:
+		if inNow && ev.mods&ui.Cmd == 0 {
+			h.pointerInSurface = true
+			m := browser.HostMsg{
+				Type:    "wheel",
+				TabID:   tabID,
+				X:       float32(ev.x) - rect.X,
+				Y:       float32(ev.y) - rect.Y,
+				DX:      float32(-ev.dx),
+				DY:      float32(-ev.dy),
+				Precise: ev.precise,
+				Mods:    mapBrowserMods(ev.mods),
+			}
+			msg = &m
+			consumed = true
+		}
+
+	case fastEventPointerMove:
+		wasIn := h.pointerInSurface
+		h.pointerInSurface = inNow
+		if wasIn && !inNow {
+			if h.nativeCursorOverridden && h.setNativeCursorNow != nil {
+				h.nativeCursorOverridden = false
+				restore = h.setNativeCursorNow
+				restoreCur = uint8(h.lastBuiltCursor)
+			}
+		} else if h.buttonsDown == 0 && wasIn && inNow {
+			m := browser.HostMsg{
+				Type:  "mouse_move",
+				TabID: tabID,
+				X:     float32(ev.x) - rect.X,
+				Y:     float32(ev.y) - rect.Y,
+				Mods:  mapBrowserMods(ev.mods),
+			}
+			msg = &m
+			consumed = true
+		} else if !wasIn && inNow && h.setNativeCursor != nil {
+			if cur := h.cursors[tabID]; cur != "" {
+				if want := mapBrowserCursor(cur); want != h.lastBuiltCursor {
+					h.nativeCursorOverridden = true
+					entryApply = h.setNativeCursor
+					entryCur = uint8(want)
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	if restore != nil {
+		restore(restoreCur)
+	}
+	if entryApply != nil {
+		entryApply(entryCur)
+	}
+	if msg != nil {
+		h.send(*msg)
+	}
+	return consumed
+}
+
+func (h *browserSurfaceHub) cursorFor(tabID uint64, fallback browser.CursorKind) browser.CursorKind {
+	if h == nil || tabID == 0 {
+		return fallback
+	}
+	h.mu.Lock()
+	cur := h.cursors[tabID]
+	h.mu.Unlock()
+	if cur != "" {
+		return cur
+	}
+	return fallback
+}
+
+func (h *browserSurfaceHub) drainPendingFrames() {
+	h.mu.Lock()
+	pending := h.pendingFrames
+	h.pendingFrames = make(map[uint64][]pendingSurfaceFrame)
+	h.flushQueued = false
+	h.repaintArmed = false
+	h.waitForFrame = false
+	h.heldForPace = false
+	h.repaintUntil = time.Time{}
+	h.lastPresentAt = time.Time{}
+	h.cancelPaceTimerLocked()
+	h.mu.Unlock()
+	for _, queue := range pending {
+		recycleSurfaceFrames(queue)
+	}
+}
+
+func (h *browserSurfaceHub) drainForDraw(tabID uint64) (keepAnimating bool, needViewRebuild bool) {
+	if h == nil || tabID == 0 {
+		return false, false
+	}
+	now := h.now()
+	h.mu.Lock()
+	h.lastDrawAt = now
+	h.heldForPace = false
+	// Show the oldest queued frame, after trimming the queue so latency stays
+	// bounded when frames come faster than the display refreshes.
+	depth := h.queueDepthLocked()
+	queue, dropped := trimSurfaceFrames(h.pendingFrames[tabID], depth)
+	var fr pendingSurfaceFrame
+	hasFrame := len(queue) > 0
+	period := h.targetFramePeriodLocked()
+	if hasFrame && h.requestPaint != nil && queue[0].texture.Handle != 0 && len(queue) < depth && period > 0 && !h.lastPresentAt.IsZero() {
+		// Hold a bunched frame if an unrelated early repaint (or odd 500 Hz
+		// VBlank) fires before the target cadence beat; schedulePaint arms
+		// paceTimer atomically under mu so it wakes right on beat.
+		if now.Sub(h.lastPresentAt) < period*2/3 {
+			hasFrame = false
+			h.heldForPace = true
+		}
+	}
+	if hasFrame {
+		h.cancelPaceTimerLocked()
+		fr = queue[0]
+		rest := copy(queue, queue[1:])
+		clear(queue[rest:])
+		queue = queue[:rest]
+		if fr.texture.Handle != 0 {
+			h.advancePresentPhaseLocked(now, period)
+		}
+	}
+	if len(queue) > 0 {
+		h.pendingFrames[tabID] = queue
+	} else {
+		delete(h.pendingFrames, tabID)
+	}
+	version, visible, tracking := h.connectionVersion, h.visibleTab, h.trackVisible
+	keepAnimating = (now.Before(h.repaintUntil) || len(queue) > 0) && (!tracking || visible == tabID)
+	h.repaintArmed = keepAnimating
+	if !keepAnimating {
+		h.cancelPaceTimerLocked()
+		h.lastPresentAt = time.Time{}
+		h.heldForPace = false
+	}
+	h.mu.Unlock()
+	recycleSurfaceFrames(dropped)
+
+	if hasFrame {
+		if (fr.version != 0 && fr.version != version) || (tracking && tabID != visible) {
+			if fr.recycle != nil {
+				fr.recycle()
+			}
+		} else if fr.texture.Handle != 0 {
+			needViewRebuild = h.updateTextureMain(tabID, fr)
+		} else {
+			needViewRebuild = h.updateBitmapMainWithRecycle(tabID, fr.scale, fr.img, fr.recycle)
+		}
+	}
+	return keepAnimating, needViewRebuild
+}
+
+func (h *browserSurfaceHub) flushPendingFramesMain() {
+	now := h.now()
+	h.mu.Lock()
+	pending := h.pendingFrames
+	h.pendingFrames = make(map[uint64][]pendingSurfaceFrame)
+	h.flushQueued = false
+	h.cancelPaceTimerLocked()
+	h.heldForPace = false
+	version, visible, tracking := h.connectionVersion, h.visibleTab, h.trackVisible
+	h.mu.Unlock()
+
+	presentedTex := false
+	for tabID, queue := range pending {
+		if len(queue) == 0 {
+			continue
+		}
+		// A wake-up flush shows the newest frame at once.
+		recycleSurfaceFrames(queue[:len(queue)-1])
+		fr := queue[len(queue)-1]
+		if (fr.version != 0 && fr.version != version) || (tracking && tabID != visible) {
+			if fr.recycle != nil {
+				fr.recycle()
+			}
+			continue
+		}
+		if fr.texture.Handle != 0 {
+			h.updateTextureMain(tabID, fr)
+			presentedTex = true
+		} else {
+			h.updateBitmapMainWithRecycle(tabID, fr.scale, fr.img, fr.recycle)
+		}
+	}
+	if presentedTex {
+		h.mu.Lock()
+		h.lastPresentAt = now
+		h.mu.Unlock()
+	}
+}
+
+func (h *browserSurfaceHub) updateTextureMain(tabID uint64, fr pendingSurfaceFrame) bool {
+	if h.textures == nil {
+		h.textures = make(map[uint64]ui.ImageSource)
+	}
+	if h.frameScales == nil {
+		h.frameScales = make(map[uint64]float32)
+	}
+	if h.displayedRecycles == nil {
+		h.displayedRecycles = make(map[uint64]func())
+	}
+	img, inPlace := updateBrowserTexture(h.textures[tabID], fr.texture)
+	if img == nil {
+		if fr.texture.Fallback != nil {
+			fr.texture.Fallback()
+		}
+		if fr.recycle != nil {
+			fr.recycle()
+		}
+		return false
+	}
+	prev := h.displayedRecycles[tabID]
+	h.textures[tabID] = img
+	delete(h.bitmaps, tabID)
+	h.frameScales[tabID] = fr.scale
+	h.displayedRecycles[tabID] = fr.recycle
+	if prev != nil {
+		prev()
+	}
+	return !inPlace
+}
+
+// updateBitmapMain runs strictly on the MyGo UI thread, updating the tab's
+// persistent GPU texture in-place.
+func (h *browserSurfaceHub) updateBitmapMain(tabID uint64, img *image.RGBA) {
+	h.updateBitmapMainWithRecycle(tabID, 0, img, nil)
+}
+
+func (h *browserSurfaceHub) updateBitmapMainScaled(tabID uint64, frameScale float32, img *image.RGBA) {
+	h.updateBitmapMainWithRecycle(tabID, frameScale, img, nil)
+}
+
+func (h *browserSurfaceHub) updateBitmapMainWithRecycle(tabID uint64, frameScale float32, img *image.RGBA, recycle func()) bool {
+	if h == nil || img == nil {
+		if recycle != nil {
+			recycle()
+		}
+		return false
+	}
+	if h.bitmaps == nil {
+		h.bitmaps = make(map[uint64]*ui.Bitmap)
+	}
+	if h.frameScales == nil {
+		h.frameScales = make(map[uint64]float32)
+	}
+	if h.displayedRecycles == nil {
+		h.displayedRecycles = make(map[uint64]func())
+	}
+	prevRecycle := h.displayedRecycles[tabID]
+	_, hadTex := h.textures[tabID]
+	delete(h.textures, tabID)
+	h.frameScales[tabID] = frameScale
+	if bm := h.bitmaps[tabID]; bm != nil {
+		bm.Update(img)
+	} else {
+		h.bitmaps[tabID] = ui.NewBitmap(img)
+	}
+	h.displayedRecycles[tabID] = recycle
+	// Only recycle the previous Go-heap frame buffer AFTER bm.Update has switched
+	// bm.img.Pix to the new buffer so mygo never sees mutated pixels.
+	if prevRecycle != nil {
+		prevRecycle()
+	}
+	return hadTex
+}
+
+func (h *browserSurfaceHub) bitmap(tabID uint64) *ui.Bitmap {
+	if h == nil {
+		return nil
+	}
+	return h.bitmaps[tabID]
+}
+
+func (h *browserSurfaceHub) bitmapWithScale(tabID uint64) (*ui.Bitmap, float32) {
+	if h == nil {
+		return nil, 0
+	}
+	return h.bitmaps[tabID], h.frameScales[tabID]
+}
+
+func (h *browserSurfaceHub) dropTab(tabID uint64) {
+	if h == nil {
+		return
+	}
+	delete(h.bitmaps, tabID)
+	delete(h.textures, tabID)
+	delete(h.frameScales, tabID)
+	if prev := h.displayedRecycles[tabID]; prev != nil {
+		delete(h.displayedRecycles, tabID)
+		prev()
+	}
+	var dropped []pendingSurfaceFrame
+	h.mu.Lock()
+	if pending, ok := h.pendingFrames[tabID]; ok {
+		dropped = pending
+		delete(h.pendingFrames, tabID)
+	}
+	delete(h.lastResize, tabID)
+	delete(h.lastResizeAt, tabID)
+	delete(h.retryCount, tabID)
+	delete(h.cursors, tabID)
+	delete(h.imeCarets, tabID)
+	delete(h.imeComposing, tabID)
+	delete(h.keysDown, tabID)
+	if h.visibleTab == tabID {
+		h.repaintArmed = false
+		h.waitForFrame = false
+		h.heldForPace = false
+		h.repaintUntil = time.Time{}
+		h.lastPresentAt = time.Time{}
+		h.cancelPaceTimerLocked()
+	}
+	h.mu.Unlock()
+	recycleSurfaceFrames(dropped)
+}
+
+func (h *browserSurfaceHub) clearLastResize(tabID uint64) {
+	if h == nil || tabID == 0 {
+		return
+	}
+	h.mu.Lock()
+	delete(h.lastResize, tabID)
+	delete(h.lastResizeAt, tabID)
+	delete(h.retryCount, tabID)
+	h.mu.Unlock()
+}
+
+func (h *browserSurfaceHub) recordViewport(wPt, hPt, scale float32) {
+	if h == nil || wPt < 1 || hPt < 1 {
+		return
+	}
+	if scale <= 0 {
+		scale = 1
+	}
+	h.mu.Lock()
+	h.viewportW = float32(math.Round(float64(wPt)))
+	h.viewportH = float32(math.Round(float64(hPt)))
+	h.viewportScale = scale
+	h.mu.Unlock()
+}
+
+func (h *browserSurfaceHub) preferredViewport() (wPt, hPt, scale float32) {
+	if h != nil {
+		h.mu.Lock()
+		wPt, hPt, scale = h.viewportW, h.viewportH, h.viewportScale
+		h.mu.Unlock()
+	}
+	if wPt < 100 {
+		wPt = 960
+	}
+	if hPt < 100 {
+		hPt = 640
+	}
+	if scale <= 0 {
+		scale = 1
+	}
+	return wPt, hPt, scale
+}
+
+func (h *browserSurfaceHub) send(msg browser.HostMsg) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	conn := h.conn
+	hook := h.sendHook
+	h.mu.Unlock()
+	if hook != nil {
+		hook(msg)
+	}
+	if conn != nil {
+		_ = conn.Send(msg)
+	}
+}
+
+func (h *browserSurfaceHub) setFrameRate(hz int32) {
+	h.mu.Lock()
+	changed := h.frameRate != hz
+	if changed {
+		h.frameRate = hz
+	}
+	h.mu.Unlock()
+	if changed {
+		h.send(browser.HostMsg{Type: "set_frame_rate", FPS: uint32(hz)})
+	}
+}
+
+func (h *browserSurfaceHub) surfaceRefreshRate() float64 {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	fn := h.getSurfaceRefreshRate
+	h.mu.Unlock()
+	if fn == nil {
+		return 0
+	}
+	return fn()
+}
+
+func (h *browserSurfaceHub) sendResize(tabID uint64, wPt, hPt, scale float32) {
+	if h == nil || tabID == 0 || wPt < 1 || hPt < 1 {
+		return
+	}
+	if scale <= 0 {
+		scale = 1
+	}
+	key := [3]int32{
+		int32(math.Round(float64(wPt))),
+		int32(math.Round(float64(hPt))),
+		int32(math.Round(float64(scale * 100))),
+	}
+	h.mu.Lock()
+	h.viewportW = float32(key[0])
+	h.viewportH = float32(key[1])
+	h.viewportScale = scale
+	conn := h.conn
+	if conn == nil {
+		h.mu.Unlock()
+		return
+	}
+	if prev, ok := h.lastResize[tabID]; ok && prev == key {
+		h.mu.Unlock()
+		return
+	}
+	h.lastResize[tabID] = key
+	h.lastResizeAt[tabID] = time.Now()
+	h.retryCount[tabID] = 0
+	h.mu.Unlock()
+
+	_ = conn.Send(browser.HostMsg{
+		Type:     "resize",
+		TabID:    tabID,
+		WidthPt:  float32(key[0]),
+		HeightPt: float32(key[1]),
+		Scale:    scale,
+	})
+}
+
+// retryResizeIfStale re-dispatches a resize when a rendered frame's dimensions
+// still do not match the live viewport after 250ms (e.g. tab wake or reconnect).
+func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale float32) {
+	if h == nil || tabID == 0 || wPt < 1 || hPt < 1 {
+		return
+	}
+	if scale <= 0 {
+		scale = 1
+	}
+	now := time.Now()
+	h.mu.Lock()
+	conn := h.conn
+	if conn == nil {
+		h.mu.Unlock()
+		return
+	}
+	if lastAt, ok := h.lastResizeAt[tabID]; ok && now.Sub(lastAt) < 250*time.Millisecond {
+		h.mu.Unlock()
+		return
+	}
+	if h.retryCount[tabID] >= 6 {
+		h.mu.Unlock()
+		return
+	}
+	key := [3]int32{
+		int32(math.Round(float64(wPt))),
+		int32(math.Round(float64(hPt))),
+		int32(math.Round(float64(scale * 100))),
+	}
+	h.lastResize[tabID] = key
+	h.lastResizeAt[tabID] = now
+	h.retryCount[tabID]++
+	h.mu.Unlock()
+
+	_ = conn.Send(browser.HostMsg{
+		Type:     "resize",
+		TabID:    tabID,
+		WidthPt:  float32(key[0]),
+		HeightPt: float32(key[1]),
+		Scale:    scale,
+	})
+}
+
+// computeBrowserSurfacePaint determines the source/destination rects for painting a
+// browser bitmap into a logical viewport rect (rW x rH at display scale paintScale).
+// matched reports whether the frame has caught up to the requested viewport.
+func computeBrowserSurfacePaint(bw, bh int, frameScale, rW, rH, paintScale float32) (src, dst ui.Rect, matched bool) {
+	if bw <= 0 || bh <= 0 || rW < 1 || rH < 1 {
+		return ui.Rect{}, ui.Rect{}, false
+	}
+	if paintScale <= 0 {
+		paintScale = 1
+	}
+	fbw, fbh := float32(bw), float32(bh)
+	// Keep the last frame filling the viewport while CEF lays out the new size.
+	src, dst = ui.Rect{W: fbw, H: fbh}, ui.Rect{W: rW, H: rH}
+	effScale := frameScale
+	if effScale <= 0 {
+		// Compatibility fallback for engines that do not report frame scale:
+		// if the bitmap matches logical CSS points rather than physical pixels
+		// (e.g. 1x CDP screencast on a 1.5x/2x HiDPI monitor), treat scale as 1.0
+		// so the page fills the full viewport instead of shrinking by 1/paintScale.
+		physDiff := math.Abs(float64(fbw-rW*paintScale)) + math.Abs(float64(fbh-rH*paintScale))
+		cssDiff := math.Abs(float64(fbw-rW)) + math.Abs(float64(fbh-rH))
+		if paintScale > 1.01 && cssDiff <= 8 && cssDiff < physDiff {
+			effScale = 1.0
+		} else {
+			effScale = paintScale
+		}
+	}
+	logicalW := fbw / effScale
+	logicalH := fbh / effScale
+
+	// 1. Steady-state logical match (within ±4pt rounding): fill full viewport edge-to-edge.
+	if math.Abs(float64(logicalW-rW)) <= 4 && math.Abs(float64(logicalH-rH)) <= 4 {
+		return src, dst, true
+	}
+
+	// 2. Same aspect ratio (within 2.5%) when display scale exceeds engine HiDPI cap (e.g. 2x on 2.5x/3x display).
+	frameAspect := float64(fbw) / float64(fbh)
+	viewAspect := float64(rW) / float64(rH)
+	if viewAspect > 0 && math.Abs(frameAspect-viewAspect)/viewAspect <= 0.025 && fbw >= rW*0.85 && fbh >= rH*0.85 {
+		return src, dst, true
+	}
+
+	return src, dst, false
+}
+
+func (h *browserSurfaceHub) close() {
+	if h == nil {
+		return
+	}
+	h.drainPendingFrames()
+	h.mu.Lock()
+	conn := h.conn
+	h.conn = nil
+	h.sockPath = ""
+	h.connecting = false
+	h.mu.Unlock()
+	if conn != nil {
+		conn.Close(false)
+	}
+}
+
+type browserSurfaceHooks struct {
+	onZoom          func(dir int)
+	onNewTab        func()
+	onNewPrivateTab func()
+	onCloseTab      func()
+	onReload        func(ignoreCache bool)
+	onBack          func()
+	onForward       func()
+	onToggleFind    func()
+	onEscape        func() bool
+}
+
+func (h *browserSurfaceHub) imeCaretFor(tabID uint64) ui.Rect {
+	def := ui.Rect{X: 24, Y: 24, W: 1, H: 20}
+	if h == nil || tabID == 0 {
+		return def
+	}
+	h.mu.Lock()
+	r, ok := h.imeCarets[tabID]
+	h.mu.Unlock()
+	if !ok || r.H <= 0 {
+		return def
+	}
+	return r
+}
+
+func (h *browserSurfaceHub) setIMECaret(tabID uint64, x, y float32) {
+	if h == nil || tabID == 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.imeCarets == nil {
+		h.imeCarets = make(map[uint64]ui.Rect)
+	}
+	cx := max(x, 0)
+	cy := max(y-10, 0)
+	if h.surfaceTabID == tabID && h.surfaceRect.W > 2 && h.surfaceRect.H > 20 {
+		cx = min(cx, h.surfaceRect.W-2)
+		cy = min(cy, h.surfaceRect.H-20)
+	}
+	h.imeCarets[tabID] = ui.Rect{X: cx, Y: cy, W: 1, H: 20}
+	h.mu.Unlock()
+}
+
+func (h *browserSurfaceHub) setIMEComposing(tabID uint64, composing bool) {
+	if h == nil || tabID == 0 {
+		return
+	}
+	h.mu.Lock()
+	if composing {
+		if h.imeComposing == nil {
+			h.imeComposing = make(map[uint64]bool)
+		}
+		h.imeComposing[tabID] = true
+	} else {
+		delete(h.imeComposing, tabID)
+	}
+	h.mu.Unlock()
+}
+
+func (h *browserSurfaceHub) isIMEComposing(tabID uint64) bool {
+	if h == nil || tabID == 0 {
+		return false
+	}
+	h.mu.Lock()
+	v := h.imeComposing[tabID]
+	h.mu.Unlock()
+	return v
+}
+
+func (h *browserSurfaceHub) consumeIMEComposing(tabID uint64) bool {
+	if h == nil || tabID == 0 {
+		return false
+	}
+	h.mu.Lock()
+	v := h.imeComposing[tabID]
+	delete(h.imeComposing, tabID)
+	h.mu.Unlock()
+	return v
+}
+
+func (h *browserSurfaceHub) trackKeyForward(tabID uint64, key ui.Key, down bool) bool {
+	if h == nil || tabID == 0 || key == ui.KeyUnknown {
+		return down
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if down {
+		if h.keysDown == nil {
+			h.keysDown = make(map[uint64]map[ui.Key]bool)
+		}
+		m := h.keysDown[tabID]
+		if m == nil {
+			m = make(map[ui.Key]bool)
+			h.keysDown[tabID] = m
+		}
+		m[key] = true
+		return true
+	}
+	m := h.keysDown[tabID]
+	if m == nil || !m[key] {
+		return false
+	}
+	delete(m, key)
+	return true
+}
+
+func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabRecord, hooks browserSurfaceHooks) {
+	tabID := tab.Snapshot.TabID
+	hub := s.browserSurface
+	builtCursor := mapBrowserCursor(hub.cursorFor(tabID, tab.Snapshot.Cursor))
+	hub.recordBuiltCursor(builtCursor)
+	box := ui.Box(c.Key(fmt.Sprintf("browser-surface-%d", tabID))).
+		Fill().Grow(1).MinWidth(0).MinHeight(0).
+		Focusable().FocusRing(false).TextCaret(hub.imeCaretFor(tabID)).Clip().
+		Background(p.Surface).
+		Cursor(builtCursor)
+
+	box.HandleInput(func(ev ui.InputEvent) bool {
+		if hub == nil || tabID == 0 {
+			return false
+		}
+		mods := mapBrowserMods(ev.Mods)
+		switch ev.Kind {
+		case ui.InputPointerMove:
+			hub.send(browser.HostMsg{
+				Type:  "mouse_move",
+				TabID: tabID,
+				X:     ev.X,
+				Y:     ev.Y,
+				Mods:  mods,
+			})
+			// Returning false avoids triggering MyGo rt.requestFrame() (s.view rebuild)
+			// on every cursor pixel; MyGo already delivers moves solely to this box.
+			return false
+
+		case ui.InputPointerDown:
+			hub.setIMECaret(tabID, ev.X, ev.Y)
+			if hub.consumeIMEComposing(tabID) {
+				hub.send(browser.HostMsg{
+					Type:  "ime",
+					TabID: tabID,
+				})
+			}
+			clicks := uint32(max(ev.Clicks, 1))
+			hub.send(browser.HostMsg{
+				Type:   "mouse_button",
+				TabID:  tabID,
+				X:      ev.X,
+				Y:      ev.Y,
+				Button: mapPointerButton(ev.Button),
+				Up:     false,
+				Clicks: clicks,
+				Mods:   mods,
+			})
+			return true
+
+		case ui.InputPointerUp:
+			clicks := uint32(max(ev.Clicks, 1))
+			hub.send(browser.HostMsg{
+				Type:   "mouse_button",
+				TabID:  tabID,
+				X:      ev.X,
+				Y:      ev.Y,
+				Button: mapPointerButton(ev.Button),
+				Up:     true,
+				Clicks: clicks,
+				Mods:   mods,
+			})
+			return true
+
+		case ui.InputScroll:
+			if ev.Mods&ui.Cmd != 0 && ev.DY != 0 {
+				if hooks.onZoom != nil {
+					if ev.DY < 0 {
+						hooks.onZoom(1)
+					} else {
+						hooks.onZoom(-1)
+					}
+				}
+				return true
+			}
+			hub.send(browser.HostMsg{
+				Type:    "wheel",
+				TabID:   tabID,
+				X:       ev.X,
+				Y:       ev.Y,
+				DX:      -ev.DX,
+				DY:      -ev.DY,
+				Precise: ev.Precise,
+				Mods:    mods,
+			})
+			return false
+
+		case ui.InputZoom:
+			if hooks.onZoom != nil {
+				if ev.Scale > 1.01 {
+					hooks.onZoom(1)
+				} else if ev.Scale < 0.99 {
+					hooks.onZoom(-1)
+				}
+			}
+			return true
+
+		case ui.InputKeyDown, ui.InputKeyUp:
+			down := ev.Kind == ui.InputKeyDown
+			if hub.isIMEComposing(tabID) && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
+				// While the OS IME is actively composing, keep plain keys (e.g.
+				// Enter/Backspace/Escape/Arrows) out of CEF and Vortex global
+				// shortcuts so the IME owns candidate navigation & cancellation.
+				return true
+			}
+			if down {
+				primary := ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&ui.Alt == 0
+				switch {
+				case ev.Key == ui.KeyF5:
+					if hooks.onReload != nil {
+						hooks.onReload(ev.Mods&(ui.Ctrl|ui.Shift) != 0)
+						return true
+					}
+				case ev.Key == ui.KeyBack || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyLeft):
+					if hooks.onBack != nil {
+						hooks.onBack()
+						return true
+					}
+				case ev.Key == ui.KeyForward || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyRight):
+					if hooks.onForward != nil {
+						hooks.onForward()
+						return true
+					}
+				case ev.Key == ui.KeyEscape && hooks.onEscape != nil && hooks.onEscape():
+					return true
+				case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyN:
+					if hooks.onNewPrivateTab != nil {
+						hooks.onNewPrivateTab()
+						return true
+					}
+				case primary && ev.Key == ui.KeyT:
+					if hooks.onNewTab != nil {
+						hooks.onNewTab()
+						return true
+					}
+				case primary && ev.Key == ui.KeyW:
+					if hooks.onCloseTab != nil {
+						hooks.onCloseTab()
+						return true
+					}
+				case primary && ev.Key == ui.KeyR:
+					if hooks.onReload != nil {
+						hooks.onReload(ev.Mods&ui.Shift != 0)
+						return true
+					}
+				case primary && ev.Key == ui.KeyF:
+					if hooks.onToggleFind != nil {
+						hooks.onToggleFind()
+						return true
+					}
+				case primary && ev.Key == ui.Key0:
+					if hooks.onZoom != nil {
+						hooks.onZoom(0)
+						return true
+					}
+				case primary && ev.Key == ui.KeyEqual:
+					if hooks.onZoom != nil {
+						hooks.onZoom(1)
+						return true
+					}
+				case primary && ev.Key == ui.KeyMinus:
+					if hooks.onZoom != nil {
+						hooks.onZoom(-1)
+						return true
+					}
+				}
+			}
+			if named := mapBrowserNamedKey(ev.Key); named != "" {
+				if !hub.trackKeyForward(tabID, ev.Key, down) {
+					return true
+				}
+				hub.send(browser.HostMsg{
+					Type:  "key",
+					TabID: tabID,
+					Down:  down,
+					Named: named,
+					Mods:  mods,
+				})
+				return true
+			}
+			// Forward modified shortcut chords (e.g. Ctrl+A, Ctrl+Z, Alt+Left)
+			if ev.Mods&(ui.Ctrl|ui.Alt|ui.Super) != 0 {
+				if ch := keyASCIIHint(ev.Key); ch != "" {
+					if !hub.trackKeyForward(tabID, ev.Key, down) {
+						return true
+					}
+					hub.send(browser.HostMsg{
+						Type:  "key",
+						TabID: tabID,
+						Down:  down,
+						Text:  ch,
+						Mods:  mods,
+					})
+					return true
+				}
+			}
+			return false
+
+		case ui.InputText:
+			if ev.Text == "" {
+				return false
+			}
+			wasComposing := hub.consumeIMEComposing(tabID)
+			if wasComposing || utf8.RuneCountInString(ev.Text) > 1 || ev.Text[0] >= 0x80 {
+				hub.send(browser.HostMsg{
+					Type:   "ime",
+					TabID:  tabID,
+					Commit: ev.Text,
+				})
+			} else {
+				hub.send(browser.HostMsg{
+					Type:  "key",
+					TabID: tabID,
+					Down:  true,
+					Text:  ev.Text,
+					Mods:  mods,
+				})
+			}
+			return true
+
+		case ui.InputCompose:
+			if ev.Text == "" {
+				if hub.consumeIMEComposing(tabID) {
+					hub.send(browser.HostMsg{
+						Type:  "ime",
+						TabID: tabID,
+					})
+				}
+				return true
+			}
+			hub.setIMEComposing(tabID, true)
+			caret := ev.Caret
+			hub.send(browser.HostMsg{
+				Type:    "ime",
+				TabID:   tabID,
+				Preedit: ev.Text,
+				Caret:   &caret,
+			})
+			return true
+
+		case ui.InputCommand:
+			switch ev.Text {
+			case "copy", "cut", "paste", "selectAll", "undo", "redo":
+				hub.send(browser.HostMsg{
+					Type:  "edit_cmd",
+					TabID: tabID,
+					Cmd:   ev.Text,
+				})
+				return true
+			}
+		}
+		return false
+	})
+
+	box.Draw(func(painter *ui.Painter, r ui.Rect) {
+		if hub == nil {
+			return
+		}
+		hub.recordSurfaceBox(tabID, r)
+		keepAnimating, needViewRebuild := hub.drainForDraw(tabID)
+		if keepAnimating {
+			hub.schedulePaint(painter, tabID)
+		}
+		if needViewRebuild && s != nil {
+			s.postSafe(func() {})
+		}
+		scale := painter.Scale()
+		if scale <= 0 {
+			scale = 1
+		}
+		hub.sendResize(tabID, r.W, r.H, scale)
+		if tex := hub.textures[tabID]; tex != nil {
+			w, h := ui.ImageSize(tex)
+			if _, _, matched := computeBrowserSurfacePaint(int(w), int(h), hub.frameScales[tabID], r.W, r.H, scale); !matched {
+				hub.retryResizeIfStale(tabID, r.W, r.H, scale)
+			}
+			return
+		}
+		bmp, frameScale := hub.bitmapWithScale(tabID)
+		if bmp == nil {
+			return
+		}
+		bw, bh := bmp.Size()
+		if bw <= 0 || bh <= 0 {
+			return
+		}
+		src, dst, matched := computeBrowserSurfacePaint(bw, bh, frameScale, r.W, r.H, scale)
+		if !matched {
+			hub.retryResizeIfStale(tabID, r.W, r.H, scale)
+		}
+		if src.W <= 0 || src.H <= 0 || dst.W <= 0 || dst.H <= 0 {
+			return
+		}
+		painter.ImageRegion(
+			bmp,
+			src,
+			ui.Rect{X: r.X + dst.X, Y: r.Y + dst.Y, W: dst.W, H: dst.H},
+			ui.ImageOptions{},
+		)
+	})
+	if hub != nil && hub.textures[tabID] != nil {
+		box.Children(func() {
+			ui.Image(c.Key("browser-gpu-frame"), hub.textures[tabID]).
+				Absolute().Left(0).Top(0).Right(0).Bottom(0).Fit(ui.FillBox).IgnoreInput(true)
+		})
+	}
+}
+
+func (h *browserSurfaceHub) schedulePaint(painter *ui.Painter, tabID uint64) {
+	now := h.now()
+	h.mu.Lock()
+	driven := h.requestPaint != nil && h.textures[tabID] != nil
+	queued := len(h.pendingFrames[tabID]) > 0
+	held := h.heldForPace
+	h.heldForPace = false
+	fps := h.frameRate
+	waitOnPace := false
+	if driven && held && queued {
+		period := h.targetFramePeriodLocked()
+		elapsed := now.Sub(h.lastPresentAt)
+		if period > 0 && !h.lastPresentAt.IsZero() && elapsed < period*2/3 {
+			lead := min(500*time.Microsecond, period/8)
+			h.waitForFrame = true
+			h.armPaceTimerLocked(tabID, period-elapsed-lead)
+			waitOnPace = true
+		}
+	}
+	if !waitOnPace {
+		h.waitForFrame = driven && !queued
+	}
+	h.mu.Unlock()
+	if !driven || (queued && !waitOnPace) {
+		// A queued texture is already ready. Pace presentation to the target
+		// CEF frame rate so ultra-high refresh displays (e.g. 500 Hz) drain
+		// 250 Hz frames on every 2nd VBlank instead of 2 ms apart followed by
+		// a 6 ms gap. When fps == displayHz, AnimationFrameRate draws 1:1.
+		if fps > 0 {
+			painter.AnimationFrameRate(float32(fps))
+		} else {
+			painter.AnimationFrame()
+		}
+		return
+	}
+	// Either the queue is empty (waiting for CEF) or a bunched frame is held
+	// until its paceTimer fires at the next target beat. Only arm an idle
+	// deadline here. An empty D3D11 repaint can defer the next real frame by a
+	// 60 Hz interval, even on a much faster display.
+	painter.After(browserRepaintBurstWindow)
+}
+
+func mapBrowserMods(m ui.Modifiers) uint8 {
+	var out uint8
+	if m&ui.Shift != 0 {
+		out |= browser.ModShift
+	}
+	if m&ui.Ctrl != 0 {
+		out |= browser.ModCtrl
+	}
+	if m&ui.Alt != 0 {
+		out |= browser.ModAlt
+	}
+	if m&ui.Super != 0 {
+		out |= browser.ModCmd
+	}
+	return out
+}
+
+func mapPointerButton(btn int) browser.PointerBtn {
+	switch btn {
+	case 1:
+		return browser.PointerSecondary
+	case 2:
+		return browser.PointerMiddle
+	default:
+		return browser.PointerPrimary
+	}
+}
+
+func mapBrowserCursor(cur browser.CursorKind) ui.Cursor {
+	switch cur {
+	case browser.CursorPointer:
+		return ui.CursorPointer
+	case browser.CursorText:
+		return ui.CursorText
+	case browser.CursorCrosshair:
+		return ui.CursorCrosshair
+	case browser.CursorResizeColumn:
+		return ui.CursorResizeColumn
+	case browser.CursorResizeRow:
+		return ui.CursorResizeRow
+	case browser.CursorGrab:
+		return ui.CursorGrab
+	case browser.CursorGrabbing:
+		return ui.CursorGrabbing
+	case browser.CursorNotAllowed:
+		return ui.CursorNotAllowed
+	case browser.CursorMove:
+		return ui.CursorMove
+	default:
+		return ui.CursorDefault
+	}
+}
+
+func mapBrowserNamedKey(k ui.Key) string {
+	switch k {
+	case ui.KeyEnter:
+		return "Enter"
+	case ui.KeyBackspace:
+		return "Backspace"
+	case ui.KeyDelete:
+		return "Delete"
+	case ui.KeyTab:
+		return "Tab"
+	case ui.KeyEscape:
+		return "Escape"
+	case ui.KeyLeft:
+		return "ArrowLeft"
+	case ui.KeyRight:
+		return "ArrowRight"
+	case ui.KeyUp:
+		return "ArrowUp"
+	case ui.KeyDown:
+		return "ArrowDown"
+	case ui.KeyHome:
+		return "Home"
+	case ui.KeyEnd:
+		return "End"
+	case ui.KeyPageUp:
+		return "PageUp"
+	case ui.KeyPageDown:
+		return "PageDown"
+	case ui.KeyF1:
+		return "F1"
+	case ui.KeyF2:
+		return "F2"
+	case ui.KeyF3:
+		return "F3"
+	case ui.KeyF4:
+		return "F4"
+	case ui.KeyF5:
+		return "F5"
+	case ui.KeyF6:
+		return "F6"
+	case ui.KeyF7:
+		return "F7"
+	case ui.KeyF8:
+		return "F8"
+	case ui.KeyF9:
+		return "F9"
+	case ui.KeyF10:
+		return "F10"
+	case ui.KeyF11:
+		return "F11"
+	case ui.KeyF12:
+		return "F12"
+	default:
+		return ""
+	}
+}
+
+func keyASCIIHint(k ui.Key) string {
+	if k >= ui.KeyA && k <= ui.KeyZ {
+		return string(rune('a' + (k - ui.KeyA)))
+	}
+	if k >= ui.Key0 && k <= ui.Key9 {
+		return string(rune('0' + (k - ui.Key0)))
+	}
+	if k == ui.KeySpace {
+		return " "
+	}
+	return ""
+}

@@ -32,7 +32,25 @@ type processPowerThrottlingState struct {
 var (
 	modKernel32Power          = windows.NewLazySystemDLL("kernel32.dll")
 	procSetProcessInformation = modKernel32Power.NewProc("SetProcessInformation")
+	modWinmmTimer             = windows.NewLazySystemDLL("winmm.dll")
+	procTimeBeginPeriod       = modWinmmTimer.NewProc("timeBeginPeriod")
+	procTimeEndPeriod         = modWinmmTimer.NewProc("timeEndPeriod")
 )
+
+// EnableHighResTimer raises the Windows system timer resolution to 1 ms for
+// this process so DWM/VSync frame pacing sleeps and sub-refresh animation
+// timers wake on time instead of quantizing to ~15.6 ms (64 Hz).
+func EnableHighResTimer() func() {
+	if procTimeBeginPeriod.Find() != nil || procTimeEndPeriod.Find() != nil {
+		return func() {}
+	}
+	if r, _, _ := procTimeBeginPeriod.Call(1); r != 0 {
+		return func() {}
+	}
+	return func() {
+		_, _, _ = procTimeEndPeriod.Call(1)
+	}
+}
 
 // DisableBackgroundThrottling opts the current process out of Windows 11
 // EcoQoS execution throttling and background timer resolution throttling so

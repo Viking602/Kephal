@@ -989,16 +989,20 @@ var (
 	sliderIconClaude *ui.SVG
 	sliderIconGemini *ui.SVG
 	sliderIconAGY    *ui.SVG
+	sliderIconPi     *ui.SVG
+	sliderIconDim    *ui.SVG
 )
 
-func sliderVendorSVGs() (openaiSVG, claudeSVG, geminiSVG, agySVG *ui.SVG) {
+func sliderVendorSVGs() (openaiSVG, claudeSVG, geminiSVG, agySVG, piSVG, dimSVG *ui.SVG) {
 	if sliderIconOpenAI == nil {
 		sliderIconOpenAI = aiBrandSVG("openai", false)
 		sliderIconClaude = aiBrandSVG("claude", false)
 		sliderIconGemini = aiBrandSVG("gemini", false)
 		sliderIconAGY = aiBrandSVG("agy", false)
+		sliderIconPi = aiBrandSVG("pi", false)
+		sliderIconDim = aiBrandSVG("dim", false)
 	}
-	return sliderIconOpenAI, sliderIconClaude, sliderIconGemini, sliderIconAGY
+	return sliderIconOpenAI, sliderIconClaude, sliderIconGemini, sliderIconAGY, sliderIconPi, sliderIconDim
 }
 
 func (s *desktop) tactileEffortSlider(
@@ -1038,7 +1042,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		brandSecondary = brandAccent
 	}
 	normRT := strings.ToLower(strings.TrimSpace(runtimeStyle))
-	if normRT != "codex" && normRT != "claude" && normRT != "agy" {
+	if normRT != "codex" && normRT != "claude" && normRT != "agy" && normRT != "pi" && normRT != "dim" {
 		normRT = "agy"
 	}
 	idx := effortIndex(levels, current)
@@ -1255,19 +1259,25 @@ func (s *desktop) tactileEffortSliderStyled(
 	fastBlend := clampF32(sl.Spring("fast", fastTarget, ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
 	hyperBlend := clampF32(sl.Spring("hyper", hyperTarget, ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
 
-	// Smooth cross-fade weights between the 3 agent cosmic worlds (Codex Emerald Stream | Claude Golden Fireflies | AGY Sapphire-Violet Starlight)
-	codexTarget, claudeTarget, agyTarget := float32(0), float32(0), float32(0)
+	// Smooth cross-fade weights between agent cosmic worlds (Codex Emerald | Claude Golden | AGY Sapphire | Pi Orchid | Dim Mint)
+	codexTarget, claudeTarget, agyTarget, piTarget, dimTarget := float32(0), float32(0), float32(0), float32(0), float32(0)
 	switch normRT {
 	case "codex":
 		codexTarget = 1
 	case "claude":
 		claudeTarget = 1
+	case "pi":
+		piTarget = 1
+	case "dim":
+		dimTarget = 1
 	default:
 		agyTarget = 1
 	}
 	codexW := clampF32(sl.Spring("rt-codex", codexTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
 	claudeW := clampF32(sl.Spring("rt-claude", claudeTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
 	agyW := clampF32(sl.Spring("rt-agy", agyTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
+	piW := clampF32(sl.Spring("rt-pi", piTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
+	dimW := clampF32(sl.Spring("rt-dim", dimTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
 
 	// Geometry: Tall pure-flat capsule (18px compact / 20px regular) with concentric inset flat thumb (14px / 16px).
 	geometry := func(r ui.Rect) (cy, trackRad, minX, maxX, span, cx float32, trackR, fillR ui.Rect, ok bool) {
@@ -1399,7 +1409,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		Bounce:    0.06,
 		Precision: 0.004,
 	}), 0, 1)
-	openaiSVG, claudeSVG, geminiSVG, agySVG := sliderVendorSVGs()
+	openaiSVG, claudeSVG, geminiSVG, agySVG, piSVG, dimSVG := sliderVendorSVGs()
 
 	sl.Children(func() {
 		ui.Box(c.Key(key + "-intel-fx")).Absolute().Fill().PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
@@ -1494,6 +1504,16 @@ func (s *desktop) tactileEffortSliderStyled(
 							hoverY = float32(math.Sin(phase*4.0)) * 0.65
 						}
 						pt.Icon(agySVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2 + hoverY, W: sz, H: sz}, sheenHighlight.Alpha(ga))
+					}
+					if piW > 0.02 && piSVG != nil {
+						pa := anchorFade * piW * (0.56 + 0.30*iqDensity)
+						sz := float32(8.5)
+						pt.Icon(piSVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2, W: sz, H: sz}, sheenHighlight.Alpha(pa))
+					}
+					if dimW > 0.02 && dimSVG != nil {
+						da := anchorFade * dimW * (0.56 + 0.30*iqDensity)
+						sz := float32(8.5)
+						pt.Icon(dimSVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2, W: sz, H: sz}, sheenHighlight.Alpha(da))
 					}
 				}
 
@@ -1605,6 +1625,12 @@ func (s *desktop) tactileEffortSliderStyled(
 		}
 		if agyW > 0.02 && geminiSVG != nil {
 			pt.Icon(geminiSVG, emblemRect, coreCol.Alpha(emblemAlpha*agyW))
+		}
+		if piW > 0.02 && piSVG != nil {
+			pt.Icon(piSVG, emblemRect, coreCol.Alpha(emblemAlpha*piW))
+		}
+		if dimW > 0.02 && dimSVG != nil {
+			pt.Icon(dimSVG, emblemRect, coreCol.Alpha(emblemAlpha*dimW))
 		}
 	})
 }

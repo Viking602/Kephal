@@ -32,22 +32,46 @@ var githubBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000
 
 var opencodeBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/></svg>`))
 
+var piBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M4.25 5.5C3.56 5.5 3 6.06 3 6.75S3.56 8 4.25 8h2.5v8.25c0 1.24-.56 1.85-1.15 2.15a1.25 1.25 0 0 0 .56 2.37c1.95 0 3.09-1.56 3.09-4.52V8h5.5v8.35c0 2.42 1.32 3.9 3.35 3.9 1.15 0 2.08-.46 2.6-.96a1.25 1.25 0 1 0-1.72-1.81c-.21.2-.48.32-.88.32-.55 0-.85-.41-.85-1.45V8h2.5c.69 0 1.25-.56 1.25-1.25S20.44 5.5 19.75 5.5H4.25z"/></svg>`))
+
+var dimBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5 20.5 7.25v9.5L12 21.5l-8.5-4.75v-9.5L12 2.5zm0 2.3L5.5 8.43v7.14L12 19.2l6.5-3.63V8.43L12 4.8zm0 3.2 4 2.25v3.5L12 16l-4-2.25v-3.5L12 8z"/></svg>`))
+
+var magpieBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M21 5.5 16.2 7c-.8-1.4-2.4-2.2-4.1-2-1.8.2-3.3 1.5-3.8 3.3l-5.3 8.9 4.9-2.1 2.5 3.4 2.2-4.4 4.1 1.3c1-.9 1.6-2.3 1.4-3.7l2.9-6.2zm-7.8 2.3a1 1 0 1 1 0 2 1 1 0 0 1 0-2z"/></svg>`))
+
 func aiBrandSlug(id string) string {
 	norm := strings.ToLower(strings.TrimSpace(id))
 	if desc, ok := domain.RuntimeByID(norm); ok && strings.TrimSpace(desc.LogoSlug) != "" {
 		return strings.ToLower(strings.TrimSpace(desc.LogoSlug))
 	}
-	switch norm {
-	case "codex", "openai", "chatgpt":
-		return "openai"
-	case "claude", "claude code", "claudecode":
+	if norm == "magpie" || norm == "magpie-gateway" || strings.HasPrefix(norm, "magpie-") {
+		return "magpie"
+	}
+	if norm == "anthropic-compat" || strings.HasPrefix(norm, "anthropic-") {
 		return "claude"
-	case "gemini":
+	}
+	switch norm {
+	case "codex", "openai", "openai-codex", "chatgpt":
+		return "openai"
+	case "claude", "claude code", "claudecode", "anthropic":
+		return "claude"
+	case "gemini", "google":
 		return "gemini"
+	case "xai":
+		return "grok"
+	case "openrouter":
+		return "openrouter"
+	case "siliconflow":
+		return "siliconcloud"
+	case "ollama":
+		return "ollama"
 	case "agy", "antigravity":
 		return "antigravity"
 	case "opencode", "open code":
 		return "opencode"
+	case "pi", "pi-coding-agent":
+		return "pi"
+	case "dim", "dimcode", "dimagent", "dima":
+		return "dim"
 	case "chrome":
 		return "chrome"
 	case "git":
@@ -62,7 +86,7 @@ func hasBrandLogo(id string) bool {
 	if slug == "" {
 		return false
 	}
-	if slug == "opencode" {
+	if slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" {
 		return true
 	}
 	if _, err := ailogo.Parse(slug, ailogo.Color); err == nil {
@@ -121,16 +145,53 @@ func agentTileBadge(c *ui.Context, runtimeID string, dark bool, size float32, gl
 
 func modelBrandSlug(runtimeID, model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
+	prov := ""
+	subProv := ""
+	if i := strings.IndexByte(m, '/'); i > 0 && i < len(m)-1 {
+		prov = m[:i]
+		m = m[i+1:]
+	}
+	leaf := m
+	if j := strings.IndexByte(m, '/'); j > 0 && j < len(m)-1 {
+		subProv = m[:j]
+		leaf = m[j+1:]
+	}
+	hasProv := func(candidates ...string) bool {
+		for _, c := range candidates {
+			if prov == c || subProv == c {
+				return true
+			}
+		}
+		return false
+	}
 	switch {
 	case strings.Contains(m, "orchestrator"):
 		return "antigravity"
-	case strings.HasPrefix(m, "gpt"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"),
-		strings.HasPrefix(m, "o4"), strings.Contains(m, "codex"), strings.Contains(m, "chatgpt"):
+	case strings.HasPrefix(leaf, "gpt"), strings.HasPrefix(leaf, "o1"), strings.HasPrefix(leaf, "o3"),
+		strings.HasPrefix(leaf, "o4"), strings.Contains(m, "codex"), strings.Contains(m, "chatgpt"),
+		hasProv("openai", "openai-codex"):
 		return "openai"
-	case strings.HasPrefix(m, "claude"), m == "sonnet", m == "opus", m == "haiku", m == "fable":
+	case strings.HasPrefix(leaf, "claude"), leaf == "sonnet", leaf == "opus", leaf == "haiku", leaf == "fable",
+		hasProv("anthropic"):
 		return "claude"
-	case strings.HasPrefix(m, "gemini"):
+	case strings.HasPrefix(leaf, "gemini"), hasProv("google", "google-vertex", "google-gemini-cli"):
 		return "gemini"
+	case strings.Contains(m, "deepseek") || hasProv("deepseek"):
+		return "deepseek"
+	case strings.Contains(m, "qwen") || hasProv("qwen"):
+		return "qwen"
+	case strings.Contains(m, "grok") || hasProv("xai"):
+		return "grok"
+	case strings.Contains(m, "mistral") || strings.Contains(m, "devstral") || hasProv("mistral"):
+		return "mistral"
+	case strings.Contains(m, "kimi") || hasProv("kimi-coding"):
+		return "kimi"
+	case strings.Contains(m, "minimax") || hasProv("minimax"):
+		return "minimax"
+	case strings.Contains(m, "glm") || hasProv("zai"):
+		return "zhipu"
+	case aiBrandSlug(prov) == "magpie":
+		return "magpie"
 	default:
 		return aiBrandSlug(runtimeID)
 	}
@@ -138,6 +199,15 @@ func modelBrandSlug(runtimeID, model string) string {
 
 func aiBrandSVG(id string, color bool) *ui.SVG {
 	slug := aiBrandSlug(id)
+	if slug == "pi" {
+		return piBrandIcon
+	}
+	if slug == "dim" {
+		return dimBrandIcon
+	}
+	if slug == "magpie" {
+		return magpieBrandIcon
+	}
 	if slug == "opencode" {
 		if svg, err := ailogo.Parse(slug, ailogo.Mono); err == nil {
 			return svg
@@ -158,7 +228,7 @@ func aiBrandSVG(id string, color bool) *ui.SVG {
 }
 
 func brandMark(c *ui.Context, slug string, size float32) ui.Element {
-	if slug == "openai" || slug == "opencode" {
+	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" {
 		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).Shrink(0)
 	}
 	svg := aiBrandSVG(slug, true)
@@ -171,7 +241,7 @@ func runtimeLogo(c *ui.Context, runtimeID string, size float32) ui.Element {
 
 func runtimeLogoTinted(c *ui.Context, runtimeID string, size float32, monoCol ui.Color) ui.Element {
 	slug := aiBrandSlug(runtimeID)
-	if slug == "openai" || slug == "opencode" {
+	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" {
 		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).TextColor(monoCol).Shrink(0)
 	}
 	return brandMark(c, slug, size)
@@ -433,8 +503,7 @@ func statusPill(c *ui.Context, text string, fg, bg ui.Color, spinning bool) ui.E
 	return ui.Row(c).AlignItems(ui.Center).Gap(5).Padding(2, 8).Radius(999).Shrink(0).
 		Background(bg).Border(1, fg.Alpha(0.22)).Children(func() {
 		if spinning {
-			spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(11).TextColor(fg).Shrink(0)
-			spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+			paintSpinningIcon(c, "", kubai.LoaderCircle(), 11, 11, fg, time.Second, c.Preferences().ReduceMotion)
 		} else {
 			ui.Box(c).Size(6, 6).Radius(3).Background(fg).Shrink(0)
 		}

@@ -496,7 +496,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 							}(),
 						},
 					}
-					chosenWS := liquidDropdownMenu(c, "proj-ws-mode-"+proj.ID, &s.settingsProjectWorkspaceMenu, wsItems, p, s.themeWave.active, func(trigger ui.Element) {
+					chosenWS := liquidDropdownMenu(c, "proj-ws-mode-"+proj.ID, &s.settingsProjectWorkspaceMenu, func() []overlay.MenuItem { return wsItems }, p, s.themeWave.active, func(trigger ui.Element) {
 						hovered := trigger.Hovered() || s.settingsProjectWorkspaceMenu
 						trigger.Label(s.tr("Workspace")+": "+wsLabel).
 							Height(30).Padding(0, 10).Gap(8).Radius(8).AlignItems(ui.Center).

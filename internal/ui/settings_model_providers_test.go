@@ -1,0 +1,383 @@
+package ui
+
+import (
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"vortex/internal/app"
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+)
+
+func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
+	for _, appearance := range []string{"light", "dark"} {
+		s := demoDesktop()
+		s.prefs.Language = "zh-Hans"
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = appearance
+		s.openSettings(10, "")
+		s.mp.codexHostAuth = &agent.AccountInfo{
+			LoggedIn:   true,
+			AuthMethod: "chatgpt",
+			Email:      "user@example.com",
+			Plan:       "Plus",
+		}
+		s.probes["codex"] = agent.Info{
+			Name:      "Codex",
+			Available: true,
+			Models: []domain.ModelInfo{
+				{ID: "gpt-5.4", Name: "GPT-5.4"},
+				{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex"},
+			},
+		}
+
+		ds := domain.CustomModelProvider{
+			ID:      "deepseek",
+			Name:    "DeepSeek",
+			API:     domain.ProviderAPIOpenAICompletions,
+			BaseURL: "https://api.deepseek.com/v1",
+			APIKey:  "sk-1234567890abcd",
+			Enabled: true,
+			Agents:  []string{"pi", "codex", "dim"},
+			Models: []domain.CustomModelEntry{
+				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, ContextWindow: 128_000},
+				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, Agents: []string{"pi", "dim"}},
+			},
+		}
+		ant := domain.CustomModelProvider{
+			ID:      "anthropic-compat",
+			Name:    "Anthropic Proxy",
+			API:     domain.ProviderAPIAnthropic,
+			BaseURL: "https://claude-proxy.example.com",
+			APIKey:  "sk-ant-1234",
+			Enabled: true,
+			Agents:  []string{"claude", "dim"},
+			Models: []domain.CustomModelEntry{
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true},
+			},
+		}
+		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{ds, ant}
+		s.settingsDraft.ModelProviders = []domain.CustomModelProvider{ds.Clone(), ant.Clone()}
+
+		tt := ui.NewTester(s.view, 1280, 860)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+
+		// 1. Built-in OpenAI (Codex) unified detail view & Agent Compatibility strip
+		s.selectModelProvider(builtinCodexProviderID)
+		tt.Frame()
+		for _, want := range []string{
+			"模型与供应商",
+			"Agent 能力与模型分布",
+			"OpenAI (Codex)",
+			"user@example.com · Plus",
+			"已同步 2 个原生 Codex 模型",
+			"DeepSeek",
+			"Anthropic Proxy",
+			"DimAgent",
+			"Claude Code",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s builtin codex view missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		assertNoIneligibleAgentInModelProviders(t, appearance, "compat-strip", tt.Texts(), "Agent 能力与模型分布")
+
+		// 2. OpenAI Chat custom provider detail editor (Codex bridge + Dim RPC direct notices)
+		s.selectModelProvider("deepseek")
+		tt.Frame()
+		for _, want := range []string{
+			"DeepSeek",
+			"测试连接",
+			"Codex 将自动使用 Vortex 本地 Responses↔Chat 协议桥接",
+			"DimAgent 将通过原生 RPC 会话直连参数动态生效",
+			"DeepSeek V3",
+			"DeepSeek R1",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s custom detail view missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "供应商列表 (3)")
+
+		// 3. Anthropic-compatible provider detail editor (Claude session env override + Dim RPC direct)
+		s.selectModelProvider("anthropic-compat")
+		tt.Frame()
+		for _, want := range []string{
+			"Anthropic Proxy",
+			"Claude Code 将按会话注入独立环境变量覆盖，不改动全局宿主配置",
+			"DimAgent 将通过原生 RPC 会话直连参数动态生效",
+			"Claude Sonnet 4.6",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s anthropic detail view missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+
+		// 4. 3-Step Add Provider Wizard: Step 1 -> Step 2 -> Step 3
+		s.mp.magpieStatus = &app.MagpieStatus{
+			Installed:  true,
+			Running:    true,
+			BaseURL:    "http://127.0.0.1:3425",
+			ModelCount: 5,
+			GroupCount: 2,
+			Models: []domain.CustomModelEntry{
+				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true},
+				{ID: "deepseek/deepseek-v4-pro", Name: "DeepSeek V4 Pro", Enabled: true, Reasoning: true},
+			},
+		}
+		s.openAddProviderWizard()
+		tt.Frame()
+		for _, want := range []string{
+			"1. 选择供应商",
+			"2. 连接并测试",
+			"3. 选择模型",
+			"已在本机检测到",
+			"Magpie (本地网关)",
+			"运行中",
+			"API 密钥供应商",
+			"本地与自定义接口",
+			"Anthropic 兼容接口",
+			"OpenRouter",
+			"Ollama (Local)",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s wizard step 1 missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		assertNoIneligibleAgentInModelProviders(t, appearance, "wizard-step-1", tt.Texts(), "添加供应商向导")
+
+		// Opening detected Magpie pre-populates multi-protocol wizard and shows capability-driven notices + Group badges.
+		s.openDetectedMagpieWizard()
+		tt.Frame()
+		for _, want := range []string{
+			"Magpie (本地网关)",
+			"Claude Code 将通过 Magpie 自动适配 (Anthropic)",
+			"Codex 将通过 Magpie 自动适配 (Responses)",
+			"测试连接",
+			"下一步：选择模型",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s magpie wizard step 2 missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		s.mp.wizardStep = 3
+		tt.Frame()
+		for _, want := range []string{"完成并保存", "Daily Coding", "分组"} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s magpie wizard step 3 missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+
+		presets := domain.BuiltinProviderPresets()
+		var dsPreset domain.CustomProviderPreset
+		for _, pre := range presets {
+			if pre.ID == "deepseek" {
+				dsPreset = pre
+				break
+			}
+		}
+		s.startWizardStep2FromPreset(dsPreset)
+		tt.Frame()
+		for _, want := range []string{"测试连接", "下一步：选择模型"} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s wizard step 2 missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+
+		s.mp.wizardStep = 3
+		tt.Frame()
+		for _, want := range []string{"完成并保存", "DeepSeek V3"} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s wizard step 3 missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+	}
+}
+
+func assertNoIneligibleAgentInModelProviders(t *testing.T, appearance, stage string, texts []string, anchor string) {
+	t.Helper()
+	tabStart := -1
+	for i, txt := range texts {
+		if txt == anchor {
+			tabStart = i
+			break
+		}
+	}
+	if tabStart < 0 {
+		t.Fatalf("appearance=%s stage=%s could not locate anchor %q in texts: %v", appearance, stage, anchor, texts)
+	}
+	for _, txt := range texts[tabStart:] {
+		if txt == "Antigravity" || txt == "AGY" {
+			t.Fatalf("appearance=%s stage=%s unexpected ineligible agent %q inside Model Providers tab", appearance, stage, txt)
+		}
+	}
+}
+
+func TestPiAccountCardShowsOpenAIBridgeNotAnthropic(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.openSettings(1, "pi")
+	s.probes["pi"] = agent.Info{
+		Name:      "pi",
+		Available: true,
+		Version:   "0.67.2",
+		Account: &agent.AccountInfo{
+			LoggedIn:   true,
+			AuthMethod: "codex_bridge",
+			Email:      "viking962@icloud.com",
+			Plan:       "Plus",
+		},
+		Models: []domain.ModelInfo{
+			{ID: "openai-codex/gpt-5.4", Name: "GPT-5.4"},
+			{ID: "openai-codex/gpt-5.3-codex", Name: "GPT-5.3 Codex"},
+		},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	for _, want := range []string{
+		"viking962@icloud.com",
+		"Codex 桥接",
+		"OpenAI 账号 · 已复用 Codex 认证与模型",
+		"已接入来源",
+		"OpenAI (Codex) · 2 个模型",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("Pi account card missing expected text %q; got=%v", want, tt.Texts())
+		}
+	}
+	for _, bad := range []string{"Plus", "Pro", "Anthropic OAuth", "Anthropic OAuth 账号", "openai-codex"} {
+		if tt.HasText(bad) {
+			t.Fatalf("Pi account card should NOT render %q; got=%v", bad, tt.Texts())
+		}
+	}
+}
+
+func TestModelProvidersDraftAddAndSave(t *testing.T) {
+	s := demoDesktop()
+	s.ensureSettingsInit()
+	s.writes = nil // local headless save
+
+	presets := domain.BuiltinProviderPresets()
+	var openrouter domain.CustomProviderPreset
+	for _, p := range presets {
+		if p.ID == "openrouter" {
+			openrouter = p
+			break
+		}
+	}
+	s.addProviderFromPreset(openrouter)
+	if len(s.settingsDraft.ModelProviders) != 1 || s.settingsDraft.ModelProviders[0].ID != "openrouter" {
+		t.Fatalf("expected openrouter added, got %+v", s.settingsDraft.ModelProviders)
+	}
+	if !s.modelProvidersDirty() {
+		t.Fatalf("expected draft to be dirty after adding preset")
+	}
+
+	s.mp.newModelID = "qwen/qwen3-coder"
+	s.mp.newModelName = "Qwen3 Coder"
+	s.mp.newModelCtx = "256000"
+	s.mp.newModelReason = true
+	s.mp.newModelAgents = []string{"pi"}
+	s.commitManualModelAdd(0)
+
+	models := s.settingsDraft.ModelProviders[0].Models
+	last := models[len(models)-1]
+	if last.ID != "qwen/qwen3-coder" || last.ContextWindow != 256000 || !last.Reasoning {
+		t.Fatalf("unexpected manually added model: %+v", last)
+	}
+
+	s.saveModelProvidersDraft()
+	if s.modelProvidersDirty() {
+		t.Fatalf("expected dirty flag cleared after saveModelProvidersDraft")
+	}
+	if len(s.runtimeSettings.ModelProviders) != 1 || len(s.runtimeSettings.ModelProviders[0].Models) != len(models) {
+		t.Fatalf("expected saved runtimeSettings updated, got %+v", s.runtimeSettings.ModelProviders)
+	}
+}
+
+func TestModelStudioAlternatePiCodexTarget(t *testing.T) {
+	s := demoDesktop()
+	s.probes = map[string]agent.Info{
+		"codex": {
+			Name:      "Codex",
+			Available: true,
+			Models: []domain.ModelInfo{
+				{ID: "gpt-5.4", Name: "GPT-5.4"},
+				{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3"},
+			},
+		},
+		"pi": {
+			Name:      "Pi",
+			Available: true,
+			Models: []domain.ModelInfo{
+				{ID: "openai-codex/gpt-5.4", Name: "GPT-5.4"},
+				{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3"},
+				{ID: "deepseek/deepseek-reasoner", Name: "DeepSeek R1"},
+			},
+		},
+		"dim": {
+			Name:      "DimAgent",
+			Available: true,
+			Models: []domain.ModelInfo{
+				{ID: "deepseek/deepseek-reasoner", Name: "DeepSeek R1"},
+				{ID: "anthropic-proxy/claude-sonnet-4-6", Name: "Claude Sonnet 4.6"},
+			},
+		},
+		"claude": {
+			Name:      "Claude Code",
+			Available: true,
+			Models: []domain.ModelInfo{
+				{ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5"},
+				{ID: "anthropic-proxy/claude-sonnet-4-6", Name: "Claude Sonnet 4.6"},
+			},
+		},
+		"agy": {
+			Name:      "AGY",
+			Available: true,
+			Models: []domain.ModelInfo{
+				{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3"},
+			},
+		},
+	}
+
+	// Native Codex -> bridged Pi
+	if rt, mid, ok := s.alternatePiCodexTarget("codex", domain.ModelInfo{ID: "gpt-5.4"}); !ok || rt != "pi" || mid != "openai-codex/gpt-5.4" {
+		t.Fatalf("codex->pi failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	// Bridged Pi -> native Codex
+	if rt, mid, ok := s.alternatePiCodexTarget("pi", domain.ModelInfo{ID: "openai-codex/gpt-5.4"}); !ok || rt != "codex" || mid != "gpt-5.4" {
+		t.Fatalf("pi->codex failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	// Shared custom model Pi <-> Codex
+	if rt, mid, ok := s.alternatePiCodexTarget("pi", domain.ModelInfo{ID: "deepseek/deepseek-chat"}); !ok || rt != "codex" || mid != "deepseek/deepseek-chat" {
+		t.Fatalf("custom pi->codex failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	if rt, mid, ok := s.alternatePiCodexTarget("codex", domain.ModelInfo{ID: "deepseek/deepseek-chat"}); !ok || rt != "pi" || mid != "deepseek/deepseek-chat" {
+		t.Fatalf("custom codex->pi failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	// Shared custom OpenAI model Pi <-> DimAgent
+	if rt, mid, ok := s.alternatePiCodexTarget("pi", domain.ModelInfo{ID: "deepseek/deepseek-reasoner"}); !ok || rt != "dim" || mid != "deepseek/deepseek-reasoner" {
+		t.Fatalf("custom pi->dim failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	if rt, mid, ok := s.alternatePiCodexTarget("dim", domain.ModelInfo{ID: "deepseek/deepseek-reasoner"}); !ok || rt != "pi" || mid != "deepseek/deepseek-reasoner" {
+		t.Fatalf("custom dim->pi failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	// Shared custom Anthropic model Claude <-> DimAgent
+	if rt, mid, ok := s.alternatePiCodexTarget("claude", domain.ModelInfo{ID: "anthropic-proxy/claude-sonnet-4-6"}); !ok || rt != "dim" || mid != "anthropic-proxy/claude-sonnet-4-6" {
+		t.Fatalf("custom claude->dim failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	// Built-in bare Claude model -> no alternate
+	if _, _, ok := s.alternatePiCodexTarget("claude", domain.ModelInfo{ID: "claude-sonnet-4-5"}); ok {
+		t.Fatalf("expected no alternate for native bare claude model")
+	}
+	// Ineligible runtime (agy) -> never offers alternate
+	if _, _, ok := s.alternatePiCodexTarget("agy", domain.ModelInfo{ID: "deepseek/deepseek-chat"}); ok {
+		t.Fatalf("expected no alternate for ineligible agy runtime")
+	}
+}

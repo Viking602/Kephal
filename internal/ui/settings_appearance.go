@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"vortex/internal/ui/kubai"
@@ -37,6 +38,11 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 		}
 		lightPal := resolvePalette(activeThemeID, false, ui.Preferences{})
 		darkPal := resolvePalette(activeThemeID, true, ui.Preferences{})
+		lightPal.GlassLevel, darkPal.GlassLevel = p.GlassLevel, p.GlassLevel
+		lightPal.Wallpaper, darkPal.Wallpaper = p.Wallpaper, p.Wallpaper
+		lightPal.WallpaperFit, darkPal.WallpaperFit = p.WallpaperFit, p.WallpaperFit
+		lightPal.WallpaperBlur, darkPal.WallpaperBlur = p.WallpaperBlur, p.WallpaperBlur
+		lightPal.WallpaperTextClarity, darkPal.WallpaperTextClarity = p.WallpaperTextClarity, p.WallpaperTextClarity
 
 		row := ui.Row(c).FillWidth().Gap(14)
 		if narrow {
@@ -150,6 +156,9 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			seg := action.Segmented(c.Key("language-seg"), &langIdx, []string{"简体中文", "English"}, action.SegmentedProps{Size: ltheme.Small})
 			if seg.Changed() {
 				s.prefs.Language = langs[langIdx]
+				if s.win != nil {
+					mygo.App.SetLocale(s.prefs.Language)
+				}
 				lbl := "简体中文"
 				if langs[langIdx] == "en" {
 					lbl = "English"
@@ -171,6 +180,9 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			})
 		})
 	})
+
+	// Wallpaper & frosted glass reveal section
+	s.settingsWallpaperSection(c, p, narrow)
 
 	// Typography & Fonts section (system-first, ChatGPT desktop client parity)
 	s.settingsTypographySection(c, p, narrow)
@@ -296,6 +308,10 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 			preview := ui.Box(c.Key("glass-transparency-preview")).
 				Size(68, 30).Radius(9).Clip().Border(1, p.Border).Shrink(0).Center()
 			preview.Draw(func(pt *ui.Painter, r ui.Rect) {
+				if p.hasWallpaper() && !pt.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
+					drawThemeBackdropRounded(pt, r, p, 9)
+					return
+				}
 				if p.Dark {
 					pt.FillGradient(r, ui.LinearGradient{
 						Angle: 135,
@@ -461,7 +477,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 			ui.Column(c).FillWidth().Padding(padY, padX).Gap(10).Children(func() {
 				ui.Column(c).FillWidth().Gap(3).Children(func() {
 					ui.Text(c, s.tr("Glass transparency")).FontSize(13.5).FontWeight(560).TextColor(p.Text)
-					ui.Text(c, s.tr("Adjust translucency and clarity of frosted bars, docks, popovers, and dropdowns (0% solid, 60% default).")).
+					ui.Text(c, s.tr("Adjust translucency of frosted panels, main canvas, docks, popovers, and wallpaper reveal (0% solid, 60% default).")).
 						FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 					if sysOpaque {
 						ui.Text(c, s.tr("System Reduce Transparency is active and currently overrides glass effects.")).
@@ -474,7 +490,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 			ui.Row(c).FillWidth().Padding(padY, padX).Gap(18).AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 					ui.Text(c, s.tr("Glass transparency")).FontSize(13.5).FontWeight(560).TextColor(p.Text)
-					ui.Text(c, s.tr("Adjust translucency and clarity of frosted bars, docks, popovers, and dropdowns (0% solid, 60% default).")).
+					ui.Text(c, s.tr("Adjust translucency of frosted panels, main canvas, docks, popovers, and wallpaper reveal (0% solid, 60% default).")).
 						FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 					if sysOpaque {
 						ui.Text(c, s.tr("System Reduce Transparency is active and currently overrides glass effects.")).
@@ -857,16 +873,16 @@ func (s *desktop) pushPrefSavedToast(settingName, value string) {
 
 func renderMiniWindow(c *ui.Context, pp palette) {
 	w := ui.Row(c).Fill()
-	if pp.Nebula {
-		w.Draw(func(pt *ui.Painter, r ui.Rect) {
-			drawNebulaBackdrop(pt, r, pp.Dark)
-		})
-	} else {
-		w.Background(pp.Canvas)
-	}
+	w.Draw(func(pt *ui.Painter, r ui.Rect) {
+		drawThemeBackdropRounded(pt, r, pp, 0)
+	})
 	w.Children(func() {
 		// Mini sidebar
-		ui.Column(c).Width(38).FillHeight().Background(pp.Sidebar).
+		sbCol := pp.Sidebar
+		if pp.hasWallpaper() && !glassIsSolid(pp.GlassLevel) {
+			sbCol = pp.Sidebar.Alpha(scaleGlassTint(0.68, pp.GlassLevel))
+		}
+		ui.Column(c).Width(38).FillHeight().Background(sbCol).
 			BorderWidth(0, 1, 0, 0).BorderColor(pp.SidebarBorder).Padding(8, 5).Gap(5).Children(func() {
 			ui.Row(c).Gap(3).Children(func() {
 				ui.Box(c).Size(4, 4).Radius(2).Background(pp.TextSubtle.Alpha(0.45))
@@ -894,15 +910,15 @@ func renderMiniWindow(c *ui.Context, pp palette) {
 
 func renderMiniWindowLeftHalf(c *ui.Context, pp palette) {
 	w := ui.Row(c).Fill()
-	if pp.Nebula {
-		w.Draw(func(pt *ui.Painter, r ui.Rect) {
-			drawNebulaBackdrop(pt, r, pp.Dark)
-		})
-	} else {
-		w.Background(pp.Canvas)
-	}
+	w.Draw(func(pt *ui.Painter, r ui.Rect) {
+		drawThemeBackdropRounded(pt, r, pp, 0)
+	})
 	w.Children(func() {
-		ui.Column(c).Width(34).FillHeight().Background(pp.Sidebar).
+		sbCol := pp.Sidebar
+		if pp.hasWallpaper() && !glassIsSolid(pp.GlassLevel) {
+			sbCol = pp.Sidebar.Alpha(scaleGlassTint(0.68, pp.GlassLevel))
+		}
+		ui.Column(c).Width(34).FillHeight().Background(sbCol).
 			BorderWidth(0, 1, 0, 0).BorderColor(pp.SidebarBorder).Padding(8, 5).Gap(5).Children(func() {
 			ui.Row(c).Gap(3).Children(func() {
 				ui.Box(c).Size(4, 4).Radius(2).Background(pp.TextSubtle.Alpha(0.45))
@@ -922,7 +938,11 @@ func renderMiniWindowLeftHalf(c *ui.Context, pp palette) {
 }
 
 func renderMiniWindowRightHalf(c *ui.Context, pp palette) {
-	ui.Column(c).Fill().Background(pp.Canvas).Padding(9, 8, 9, 0).Gap(6).Children(func() {
+	w := ui.Column(c).Fill().Padding(9, 8, 9, 0).Gap(6)
+	w.Draw(func(pt *ui.Painter, r ui.Rect) {
+		drawThemeBackdropRounded(pt, r, pp, 0)
+	})
+	w.Children(func() {
 		ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
 			ui.Box(c).Width(36).Height(8).Radius(4).Background(pp.MessageSurface)
 		})

@@ -77,6 +77,10 @@ func agentBrandHue(p palette, rt string) ui.Color {
 		return ui.Hex("#EA580C")
 	case "agy":
 		return p.Accent
+	case "pi":
+		return ui.Hex("#A855F7")
+	case "dim":
+		return ui.Hex("#22C55E")
 	default:
 		return p.TextMuted
 	}
@@ -96,14 +100,18 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 		hasQuotaRT[it.Runtime] = true
 	}
 
-	// Collect available/logged-in providers that don't report first-party quota buckets
-	// (e.g. Claude Code via a custom proxy/API endpoint) so all installed agents remain visible.
+	// Collect signed-in subscription runtimes that do not yet have bucket metrics
+	// (e.g. Claude Code before rate_limit_event, or AGY / Dim before manual quota refresh).
+	// Runtimes without SubscriptionQuota (like Pi) and signed-out / non-subscription entries are excluded.
 	type connectedNoQuota struct {
-		rt       string
-		endpoint string
-		plan     string
-		note     string
-		models   int
+		rt           string
+		endpoint     string
+		plan         string
+		note         string
+		credits      string
+		resetCredits int
+		unlimited    bool
+		models       int
 	}
 	var customProviders []connectedNoQuota
 	for _, rtDesc := range domain.RegisteredRuntimes() {
@@ -112,7 +120,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 			continue
 		}
 		info, ok := s.probes[rt]
-		if !ok || !info.Available {
+		if !ok || !runtimeHasActiveSubscriptionQuota(rt, info) {
 			continue
 		}
 		ep := ""
@@ -125,22 +133,31 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 			}
 		}
 		note := ""
+		var credits string
+		var resetCredits int
+		var unlimited bool
 		if info.Quota != nil {
 			note = info.Quota.Note
+			credits = info.Quota.Credits
+			resetCredits = info.Quota.ResetCredits
+			unlimited = info.Quota.Unlimited
 		}
 		if note == "" {
-			if rt == "agy" {
+			if domain.RuntimeSupportsManualQuotaRefresh(rt) {
 				note = "Syncs on startup & during runs"
-			} else if info.Account != nil && info.Account.LoggedIn && rt == "codex" && info.Account.AuthMethod == "chatgpt" {
+			} else if info.Account != nil && info.Account.LoggedIn && domain.RuntimeSupportsActiveQuotaSync(rt) && info.Account.AuthMethod == "chatgpt" {
 				note = "No live quota reported yet."
 			}
 		}
 		customProviders = append(customProviders, connectedNoQuota{
-			rt:       rt,
-			endpoint: ep,
-			plan:     plan,
-			note:     note,
-			models:   len(info.Models),
+			rt:           rt,
+			endpoint:     ep,
+			plan:         plan,
+			note:         note,
+			credits:      credits,
+			resetCredits: resetCredits,
+			unlimited:    unlimited,
+			models:       len(info.Models),
 		})
 	}
 
@@ -184,27 +201,82 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 		}
 
 		if p.Nebula {
-			// Spec 5.10, 36-settings-usage-cockpit: side-by-side 270° dual-dial (96px, stroke 7) provider cockpit cards!
+			// Uniform equal-width grid of subscription quota cockpit cards (3 cols desktop, 2 cols for 4 items, 1 col narrow).
 			trackCol := p.Border.Alpha(0.40)
 			if p.Dark {
 				trackCol = p.BorderStrong.Alpha(0.42)
 			}
-			deckRow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch)
-			if narrow {
-				deckRow.Column()
+			totalCards := len(items) + len(customProviders)
+			cols := min(totalCards, 3)
+			if narrow || totalCards <= 1 {
+				cols = 1
+			} else if totalCards == 4 {
+				cols = 2
 			}
-			deckRow.Children(func() {
-				for idx, it := range items {
-					item := it
-					stagger := time.Duration(idx) * 45 * time.Millisecond
+			cardRenderers := make([]func(bool), 0, totalCards)
+
+			for idx, it := range items {
+				cardIdx := idx
+				item := it
+				cardRenderers = append(cardRenderers, func(fullWidth bool) {
+					stagger := time.Duration(cardIdx) * 45 * time.Millisecond
 					enterAt := rtEnterAt[item.Runtime]
 					revProg := rtRevProg[item.Runtime]
 					probingRT := s.isProbingRuntime(item.Runtime)
-					card := ui.Column(c.Key("quota-cockpit-card-"+item.Runtime)).Padding(14, 16).Gap(12).Radius(14).Clip().
+
+					groups := groupQuotaBuckets(item.Buckets)
+					multiGroup := len(groups) > 1
+					activeGroupIdx := 0
+					activeGroupName := ""
+					shownBuckets := item.PrimaryBuckets
+					cardStatusText := item.StatusText
+					cardStatusFg := item.StatusFg
+					if multiGroup {
+						if s.quotaCardGroupIdx != nil {
+							activeGroupIdx = s.quotaCardGroupIdx[item.Runtime]
+						}
+						activeGroupIdx = ((activeGroupIdx % len(groups)) + len(groups)) % len(groups)
+						grp := groups[activeGroupIdx]
+						activeGroupName = grp.Name
+						shownBuckets = grp.Buckets
+						cardStatusText, cardStatusFg, _ = s.quotaStatusForBuckets(p, grp.Buckets, item.QuotaNote)
+					} else if len(shownBuckets) == 0 {
+						shownBuckets = item.Buckets
+					}
+					if len(shownBuckets) > 2 {
+						shownBuckets = shownBuckets[:2]
+					}
+					anyGroupHasReset := false
+					if multiGroup {
+						for _, g := range groups {
+							for bi, gb := range g.Buckets {
+								if bi >= 2 {
+									break
+								}
+								if s.formatResetCountdown(gb.ResetsAt, now) != "" {
+									anyGroupHasReset = true
+									break
+								}
+							}
+							if anyGroupHasReset {
+								break
+							}
+						}
+					}
+
+					var card ui.Element
+					if multiGroup {
+						card = ui.ButtonBase(c.Key("quota-cockpit-card-"+item.Runtime)).
+							Label(s.tr("Switch quota group")+" "+item.Name).
+							Column().AlignItems(ui.Stretch).Justify(ui.Start).Cursor(ui.CursorPointer)
+					} else {
+						card = ui.Column(c.Key("quota-cockpit-card-" + item.Runtime))
+					}
+					card.Padding(14, 16).Gap(12).Radius(14).Clip().
 						Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 						Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).
 						Transition(s.withEnterMotion(p.Transition, reduceMotion, ui.Motion{Opacity: 0, Scale: 0.975, Y: 6}))
-					if !narrow {
+					if !fullWidth {
 						card.Grow(1).Basis(0).MinWidth(0)
 					} else {
 						card.FillWidth()
@@ -212,9 +284,14 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 					if revProg < 0.999 {
 						card.Opacity(0.22 + 0.78*revProg).Translate(0, (1-revProg)*8)
 					}
-					if card.Hovered() {
+					cardHovered := card.Hovered()
+					if cardHovered {
 						s.hoveredQuotaRT = item.Runtime
-						card.BorderColor(p.Accent.Alpha(0.50)).Shadow(0, 4, 16, 0, p.Accent.Alpha(0.10))
+						if multiGroup {
+							card.BorderColor(p.Accent.Alpha(0.56)).Shadow(0, 4, 16, 0, p.Accent.Alpha(0.12))
+						} else {
+							card.BorderColor(p.Accent.Alpha(0.50)).Shadow(0, 4, 16, 0, p.Accent.Alpha(0.10))
+						}
 					}
 					card.Children(func() {
 						hdrCol := ui.Column(c.Key("neb-hdr-" + item.Runtime)).FillWidth()
@@ -231,27 +308,24 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 								} else {
 									ui.Spacer(c)
 								}
-								nebulaStatusPill(c, item.StatusText, item.StatusFg)
+								nebulaStatusPill(c, cardStatusText, cardStatusFg)
 							})
 							s.quotaQueryShimmerBarOn(c, hdrCol, p, "neb-card-shimmer-"+item.Runtime, probingRT, reduceMotion, 8, 0)
 						})
 
-						// Up to 2 primary 270° 96px dials (5h + Weekly / primary model group buckets)
-						shownBuckets := item.PrimaryBuckets
-						if len(shownBuckets) == 0 {
-							shownBuckets = item.Buckets
-						}
-						if len(shownBuckets) > 2 {
-							shownBuckets = shownBuckets[:2]
-						}
-						ui.Row(c).FillWidth().Justify(ui.SpaceEvenly).AlignItems(ui.Center).Gap(10).Padding(4, 0).Children(func() {
+						// Up to 2 primary 270° 96px dials (5h + Weekly / active bucket group)
+						ui.Row(c).FillWidth().Grow(1).Justify(ui.SpaceEvenly).AlignItems(ui.Center).Gap(10).Padding(4, 0).Children(func() {
 							for bi, b := range shownBuckets {
 								rem := quotaRemainingPct(b)
 								dialCol := hudHealthColor(p, rem)
 								winLbl := s.formatBucketWindowLabel(b)
 								resetStr := s.formatResetCountdown(b.ResetsAt, now)
+								dialDelay := time.Duration(bi) * 35 * time.Millisecond
+								if !enterAt.IsZero() && now.Sub(enterAt) < 900*time.Millisecond {
+									dialDelay = stagger + time.Duration(bi)*40*time.Millisecond
+								}
 								ui.Column(c).AlignItems(ui.Center).Gap(8).Children(func() {
-									cockpitArcGauge(c, fmt.Sprintf("neb-dial-%s-%d", item.Runtime, bi), 96, 7, float32(rem), enterAt, stagger+time.Duration(bi)*40*time.Millisecond, dialCol, trackCol, func() {
+									cockpitArcGauge(c, fmt.Sprintf("neb-dial-%s-%d", item.Runtime, bi), 96, 7, float32(rem), enterAt, dialDelay, dialCol, trackCol, func() {
 										ui.Column(c).AlignItems(ui.Center).Gap(1).Children(func() {
 											ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(19).FontWeight(700).
 												FontFeatures("tnum").TextColor(p.Text).SingleLine()
@@ -260,12 +334,53 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 									})
 									if resetStr != "" {
 										ui.Text(c, resetStr).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(148)
+									} else if anyGroupHasReset {
+										ui.Box(c).Height(15)
 									}
 								})
 							}
 						})
-						if item.Credits != "" || item.ResetCredits > 0 {
+						if multiGroup || item.Credits != "" || item.ResetCredits > 0 {
 							ui.Row(c).FillWidth().Justify(ui.Center).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+								if multiGroup {
+									grpLabel := s.tr(activeGroupName)
+									if grpLabel == "" {
+										grpLabel = s.tr("Default")
+									}
+									pillBg := settingsGlassTint(p, 0.46, 0.34)
+									pillBorder := settingsGlassCardBorder(p)
+									lblCol := p.TextMuted
+									metaCol := p.TextSubtle
+									iconCol := p.TextSubtle
+									if cardHovered {
+										pillBg = p.Accent.Alpha(0.12)
+										pillBorder = p.Accent.Alpha(0.32)
+										lblCol = p.Accent
+										metaCol = p.Accent
+										iconCol = p.Accent
+									}
+									ui.Row(c.Key("quota-group-pill-"+item.Runtime)).Height(22).Padding(0, 9).Gap(6).Radius(999).
+										AlignItems(ui.Center).MaxWidth(280).
+										Background(pillBg).Border(1, pillBorder).Transition(p.Transition).Children(func() {
+										ui.Text(c, grpLabel).FontSize(10.5).FontWeight(580).TextColor(lblCol).SingleLine().Ellipsis("…").MinWidth(0)
+										ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+											for gi := 0; gi < len(groups); gi++ {
+												if gi == activeGroupIdx {
+													ui.Box(c).Width(12).Height(4).Radius(999).Background(p.Accent)
+												} else {
+													ui.Box(c).Width(4).Height(4).Radius(999).Background(p.TextSubtle.Alpha(0.35))
+												}
+											}
+										})
+										ui.Text(c, fmt.Sprintf("%d/%d", activeGroupIdx+1, len(groups))).FontSize(10).
+											FontFeatures("tnum").TextColor(metaCol).SingleLine().Shrink(0)
+										if cardHovered {
+											ui.Text(c, s.tr("Click to switch")).FontSize(10).FontWeight(580).
+												TextColor(p.Accent).SingleLine().Shrink(0)
+										}
+										ui.Icon(c, kubai.ChevronRight()).FontSize(11).TextColor(iconCol).Shrink(0)
+									})
+								}
 								if item.Credits != "" {
 									ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
 										Background(settingsGlassTint(p, 0.46, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
@@ -287,16 +402,28 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 							})
 						}
 					})
-				}
+					if multiGroup {
+						nextIdx := (activeGroupIdx + 1) % len(groups)
+						card.OnClick(func() {
+							if s.quotaCardGroupIdx == nil {
+								s.quotaCardGroupIdx = make(map[string]int)
+							}
+							s.quotaCardGroupIdx[item.Runtime] = nextIdx
+						})
+					}
+				})
+			}
 
-				for _, cp := range customProviders {
-					prov := cp
+			for _, cp := range customProviders {
+				prov := cp
+				manualRefresh := domain.RuntimeSupportsManualQuotaRefresh(prov.rt)
+				cardRenderers = append(cardRenderers, func(fullWidth bool) {
 					probingRT := s.isProbingRuntime(prov.rt)
 					card := ui.Column(c.Key("quota-custom-"+prov.rt)).Padding(14, 16).Gap(10).Radius(14).Clip().
 						Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 						Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).
 						Transition(s.withEnterMotion(p.Transition, reduceMotion, ui.Motion{Opacity: 0, Scale: 0.975, Y: 6}))
-					if !narrow {
+					if !fullWidth {
 						card.Grow(1).Basis(0).MinWidth(0)
 					} else {
 						card.FillWidth()
@@ -332,26 +459,57 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 						})
 						ui.Column(c).FillWidth().Grow(1).Center().Gap(10).Padding(12, 8).Children(func() {
 							meta := prov.plan
-							if probingRT {
+							switch {
+							case probingRT:
 								meta = s.queryingQuotaLabel()
-							} else if prov.rt == "agy" {
+							case prov.plan != "" && manualRefresh:
+								meta = prov.plan + " · " + s.tr("Quota syncs on startup and randomly as tasks progress.")
+							case manualRefresh:
 								meta = s.tr("Quota syncs on startup and randomly as tasks progress.")
-							} else if prov.endpoint != "" {
+							case prov.plan != "":
+								meta = prov.plan
+							case prov.endpoint != "":
 								meta = s.tr("Custom endpoint") + " · " + prov.endpoint
-							} else if meta == "" && prov.models > 0 {
+							case prov.models > 0:
 								meta = fmt.Sprintf("%d %s", prov.models, s.tr("models available"))
-							} else if meta == "" {
+							default:
 								meta = s.tr("Connected without quota")
 							}
 							ui.Text(c, meta).FontSize(11.5).LineHeight(1.5).TextColor(p.TextMuted).TextAlign(ui.Center)
+							if prov.unlimited || prov.credits != "" || prov.resetCredits > 0 {
+								ui.Row(c).FillWidth().Justify(ui.Center).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+									if prov.unlimited {
+										ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+											Background(p.SuccessSurface).Children(func() {
+											ui.Text(c, s.tr("Unlimited")).FontSize(10.5).FontWeight(560).TextColor(p.Success).SingleLine()
+										})
+									} else if prov.credits != "" {
+										ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+											Background(settingsGlassTint(p, 0.46, 0.34)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+											ui.Text(c, fmt.Sprintf("%s %s", prov.credits, s.tr("Credits"))).FontSize(10.5).FontWeight(560).
+												FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+										})
+									}
+									if prov.resetCredits > 0 {
+										rcTxt := fmt.Sprintf("%d resets", prov.resetCredits)
+										if s.isZH() {
+											rcTxt = fmt.Sprintf("可用 %d 次", prov.resetCredits)
+										}
+										ui.Row(c).Height(20).Padding(0, 8).Radius(999).AlignItems(ui.Center).
+											Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.22)).Children(func() {
+											ui.Text(c, rcTxt).FontSize(10.5).FontWeight(560).FontFeatures("tnum").TextColor(p.Accent).SingleLine()
+										})
+									}
+								})
+							}
 							ui.Row(c).Gap(6).AlignItems(ui.Center).Justify(ui.Center).Wrap().Children(func() {
-								if prov.rt == "agy" {
+								if manualRefresh {
 									chkLbl := s.tr("Check quota")
 									if probingRT {
 										chkLbl = s.queryingShortLabel()
 									}
-									settingsGlassButton(c, p, "quota-check-agy", chkLbl, kubai.RefreshCw(), true, probingRT, false, func() {
-										s.probeManualQuota("agy")
+									settingsGlassButton(c, p, "quota-check-"+prov.rt, chkLbl, kubai.RefreshCw(), true, probingRT, false, func() {
+										s.probeManualQuota(prov.rt)
 									}).Label(s.tr("Check quota") + " " + runtimeName(prov.rt))
 								}
 								settingsGlassButton(c, p, "quota-cfg-"+prov.rt, s.tr("Configure"), kubai.SlidersHorizontal(), true, false, false, func() {
@@ -359,6 +517,23 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 								}).Label(s.tr("Configure") + " " + runtimeName(prov.rt))
 							})
 						})
+					})
+				})
+			}
+
+			ui.Column(c.Key("quota-cockpit-grid")).FillWidth().Gap(12).Children(func() {
+				for rowStart := 0; rowStart < len(cardRenderers); rowStart += cols {
+					rowEnd := min(rowStart+cols, len(cardRenderers))
+					ui.Row(c.Key(fmt.Sprintf("quota-cockpit-row-%d", rowStart/cols))).
+						FillWidth().Gap(12).AlignItems(ui.Stretch).Children(func() {
+						for ci := rowStart; ci < rowEnd; ci++ {
+							cardRenderers[ci](cols == 1)
+						}
+						if cols > 1 {
+							for pad := rowEnd - rowStart; pad < cols; pad++ {
+								ui.Box(c).Grow(1).Basis(0).MinWidth(0)
+							}
+						}
 					})
 				}
 			})
@@ -407,8 +582,8 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 								ui.Text(c, fmt.Sprintf("%d %s", prov.models, s.tr("models available"))).
 									FontSize(11).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
 							}
-							if prov.rt == "agy" {
-								chk := ui.ButtonBase(c.Key("quota-check-agy-row")).Label(s.tr("Check quota")+" "+runtimeName(prov.rt)).
+							if domain.RuntimeSupportsManualQuotaRefresh(prov.rt) {
+								chk := ui.ButtonBase(c.Key("quota-check-row-"+prov.rt)).Label(s.tr("Check quota")+" "+runtimeName(prov.rt)).
 									Height(24).Padding(0, 8).Gap(4).Radius(7).AlignItems(ui.Center).Shrink(0).
 									Cursor(ui.CursorPointer).Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Transition(p.Transition)
 								if probingRT {
@@ -418,14 +593,14 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 									chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
 								}
 								chk.Children(func() {
-									s.quotaSpinnerIcon(c, chk, "cls-agy-spin", 10.5, p.Accent, probingRT, kubai.RefreshCw(), reduceMotion)
+									s.quotaSpinnerIcon(c, chk, "cls-spin-"+prov.rt, 10.5, p.Accent, probingRT, kubai.RefreshCw(), reduceMotion)
 									lbl := s.tr("Check quota")
 									if probingRT {
 										lbl = s.queryingShortLabel()
 									}
 									ui.Text(c, lbl).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
 								}).OnClick(func() {
-									s.probeManualQuota("agy")
+									s.probeManualQuota(prov.rt)
 								})
 							}
 							cfgLink := ui.ButtonBase(c.Key("quota-cfg-"+prov.rt)).Label(s.tr("Configure")+" "+runtimeName(prov.rt)).

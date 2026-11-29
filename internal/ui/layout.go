@@ -50,6 +50,7 @@ func (s *desktop) view(c *ui.Context) {
 	s.beginViewFrame(c)
 	defer s.endViewFrame()
 	_, p := s.applyTheme(c)
+	c.SetMenuPresentation(ui.PopoverMenus)
 	// Defense-in-depth: if the active thread changed via any path, ensure all
 	// session-scoped sidebars/drawers close immediately without cross-thread ghosting.
 	if s.lastRenderedThreadID != "" && s.selected != s.lastRenderedThreadID {
@@ -156,12 +157,23 @@ func (s *desktop) view(c *ui.Context) {
 	}
 
 	root := ui.Column(c).Fill().TextColor(p.Text)
-	// Draw the unified Atelier workbench atmospheric backdrop ONCE on the root canvas
-	// for every theme preset (Spring silk, Nebula aurora, and tailored tonal trays).
-	root.Draw(func(pt *ui.Painter, r ui.Rect) {
-		drawThemeBackdropRounded(pt, r, p, 0)
+	root.ObserveInput(func(ev ui.InputEvent) {
+		if ev.Button == 0 {
+			switch ev.Kind {
+			case ui.InputPointerDown:
+				s.primaryPointerDown = true
+			case ui.InputPointerUp:
+				s.primaryPointerDown = false
+			}
+		}
 	})
+	s.browserVisibleTab = 0
+	s.browserFastInputTab = 0
 	root.Children(func() {
+		ui.Box(c.Key("workbench-backdrop")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+			ZIndex(-1).IgnoreInput(true).Cache().Draw(func(pt *ui.Painter, r ui.Rect) {
+			drawThemeBackdropRounded(pt, r, p, 0)
+		})
 		s.settingsOutsidePressed = false
 		if narrow {
 			s.header(c, p, t, found, true)
@@ -185,6 +197,8 @@ func (s *desktop) view(c *ui.Context) {
 		}
 		s.renderThemeRevealWave(c, p, width, height)
 	})
+	s.syncBrowserVisibility(s.browserVisibleTab)
+	s.syncBrowserFastInput()
 	s.persistLayout()
 }
 
@@ -206,7 +220,7 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 				return
 			}
 			if s.workbench.mode != "" {
-				s.renderWorkbenchModeStage(c, p)
+				s.renderWorkbenchModeStage(c, p, 1)
 				return
 			}
 
@@ -219,7 +233,7 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 					if wsOpen && wsProg >= 0.995 {
 						ui.SplitPercent(c.Key("workspace-split"), &s.prefs.Main,
 							func() { s.conversation(c, p, t, true) },
-							func() { s.workspace(c, p, t) },
+							func() { s.workspace(c, p, t, false) },
 						).Grow(1).MinHeight(0).Fill()
 					} else if wsProg > 0.005 && found {
 						availW := winW
@@ -232,9 +246,8 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 						})
 						ui.Box(c.Key("ws-anim-slot")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
 							ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
-								Opacity(clampF32(wsProg*1.15, 0, 1)).
 								Translate((1-wsProg)*24, 0).Children(func() {
-								s.workspace(c, p, t)
+								s.workspace(c, p, t, true)
 							})
 						})
 					} else {
@@ -453,7 +466,6 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 }
 
 func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	ui.Row(c).Padding(8, 14).Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		nav.Tabs(c.Key("compact-tabs"), &s.narrowPage, nav.TabsProps{
 			Variant: nav.TabsRounded,
@@ -465,6 +477,21 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 			},
 		}, nil)
 	})
+	pageKey := fmt.Sprintf("compact-page-%d", s.narrowPage)
+	if s.narrowPage == 1 && s.composingNew {
+		pageKey = "compact-page-new-session"
+	}
+	host := ui.Column(c.Key("compact-page-host")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
+	prog, dir := s.localRevealAnim(c, host, "compact-page-motion", pageKey, s.narrowPage, sidePanelOpenDur, s.reduceMotion(c))
+	host.Children(func() {
+		page := ui.Column(c.Key(pageKey)).Fill().MinWidth(0).MinHeight(0)
+		applyDirectionalReveal(page, prog, dir, true, 18, 0)
+		page.Children(func() { s.renderCompactPage(c, p, t, found, resetPanels) })
+	})
+}
+
+func (s *desktop) renderCompactPage(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
+	reduceMotion := s.reduceMotion(c)
 	switch s.narrowPage {
 	case 0:
 		s.sidebar(c, p, true)
@@ -474,6 +501,8 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 			return
 		}
 		width, height := c.Size()
+		chrome := resolveAtelierChrome(p)
+		bypassGlass := s.themeWave.active || s.workbench.stageAnim.active
 		subOpen := s.subagentPanelOpen && found
 		if width < minConversationPaneWidth+minSubagentPaneWidth {
 			stage := ui.Column(c.Key("compact-sub-stage")).Grow(1).FillWidth().MinHeight(0)
@@ -484,7 +513,9 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 				})
 				if subProg > 0.005 && found {
 					drawerH := clampF32(height*0.48, 260, 440)
-					ui.Box(c.Key("compact-sub-slot")).FillWidth().Height(drawerH * subProg).Clip().Shrink(0).Children(func() {
+					ui.Box(c.Key("compact-sub-slot")).FillWidth().Height(drawerH * subProg).Clip().Shrink(0).
+						Material(wallpaperRightIslandMaterial(p, chrome.RightIslandBg, 0.56, 0.52, 18, bypassGlass)).
+						BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p)).Children(func() {
 						ui.Box(c).FillWidth().Height(drawerH).
 							Opacity(clampF32(subProg*1.15, 0, 1)).
 							Translate(0, (1-subProg)*22).Children(func() {
@@ -502,7 +533,9 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 				})
 				if subProg > 0.005 && found {
 					const panelW = float32(438)
-					ui.Box(c.Key("compact-sub-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
+					ui.Box(c.Key("compact-sub-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).
+						Material(wallpaperRightIslandMaterial(p, chrome.RightIslandBg, 0.56, 0.52, 18, bypassGlass)).
+						BorderWidth(0, 0, 0, 1).BorderColor(liquidGlassBorder(p)).Children(func() {
 						ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
 							Opacity(clampF32(subProg*1.15, 0, 1)).
 							Translate((1-subProg)*26, 0).Children(func() {
@@ -515,7 +548,7 @@ func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found
 	default:
 		if found && !s.composingNew {
 			ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-				s.workspace(c, p, t)
+				s.workspace(c, p, t, false)
 				s.bottom(c, p, t, true)
 			})
 		} else {
@@ -1399,7 +1432,8 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 }
 
 func (s *desktop) threadContextMenu(c *ui.Context, p palette, target ui.Element, t domain.Thread, branch string, settled bool) {
-	if key := liquidContextMenu(c, target, s.threadMenuItems(t, branch, settled), p, s.themeWave.active); key != "" {
+	items := func() []overlay.MenuItem { return s.threadMenuItems(t, branch, settled) }
+	if key := liquidContextMenu(c, target, items, p, s.themeWave.active); key != "" {
 		s.handleThreadMenu(c, key, t, branch, settled)
 	}
 }
@@ -1742,6 +1776,16 @@ func (s *desktop) stateTagColor(state domain.State) display.TagColor {
 }
 
 func (s *desktop) threadState(id string) domain.State {
+	if s.indexRuns() {
+		positions := s.threadRunPositions[id]
+		if positions.active > 0 {
+			return s.snapshot.Runs[positions.active-1].State
+		}
+		if positions.recent > 0 {
+			return s.snapshot.Runs[positions.recent-1].State
+		}
+		return ""
+	}
 	var recent domain.State
 	for _, r := range s.snapshot.Runs {
 		if r.ThreadID != id {
@@ -1750,8 +1794,7 @@ func (s *desktop) threadState(id string) domain.State {
 		if recent == "" {
 			recent = r.State
 		}
-		switch r.State {
-		case domain.Running, domain.Dispatching, domain.Cancelling, domain.NeedsReconcile:
+		if isActiveRunState(r.State) {
 			return r.State
 		}
 	}
@@ -1893,7 +1936,7 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 			ov := ui.Column(c.Key("command-palette-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
 				Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).
 				AlignItems(ui.Center).Justify(ui.Start).Padding(110, 20, 20, 20).
-				Transition(settingsScrimTransition(p, reduceMotion))
+				Transition(overlayFadeTransition(p, reduceMotion))
 			if ov.OverlayShortcut(0, ui.KeyEscape) {
 				s.paletteOpen = false
 			}
@@ -2136,7 +2179,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 			ui.Overlay(c.Key("confirm-modal"), func() {
 				ov := ui.Column(c.Key("confirm-modal-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
 					Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).Center().Padding(20).
-					Transition(settingsScrimTransition(p, reduceMotion))
+					Transition(overlayFadeTransition(p, reduceMotion))
 				if ov.OverlayShortcut(0, ui.KeyEscape) {
 					s.needsConfirm = false
 				}

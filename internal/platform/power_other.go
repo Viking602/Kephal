@@ -7,3 +7,8 @@ package platform
 func DisableBackgroundThrottling() error {
 	return nil
 }
+
+// EnableHighResTimer is a no-op outside Windows.
+func EnableHighResTimer() func() {
+	return func() {}
+}

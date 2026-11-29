@@ -84,6 +84,27 @@ func seedExtensionsDemoState(cleanOn bool) domain.ExtensionsState {
 				HookEvents:        []domain.HookEvent{domain.HookPreToolUse},
 				ClaudeNativeExtra: []string{"commands"},
 			},
+			{
+				Key:           "managed-plugin:pi-toolkit",
+				ID:            "pi-toolkit",
+				Name:          "@acme/pi-toolkit",
+				Version:       "1.0.0",
+				Description:   "Private 0-intrusion Pi extension bundle.",
+				Path:          "/tmp/data/extensions/pi-store/npm/node_modules/@acme/pi-toolkit",
+				Source:        "npm:@acme/pi-toolkit@1.0.0",
+				Format:        domain.PluginFormatPi,
+				Origin:        domain.OriginVortex,
+				Enabled:       true,
+				Runtimes:      []string{"pi"},
+				PiNativeExtra: []string{"extensions", "prompts"},
+				PiCompat: &domain.PiCompatReport{
+					Level:        domain.PiCompatCompatible,
+					Inspected:    true,
+					Summary:      "Compatible with Vortex isolated Pi RPC runtime",
+					SummaryZH:    "兼容 Vortex 0 侵入隔离运行环境",
+					Capabilities: []string{"extensions", "tools", "commands"},
+				},
+			},
 		},
 		Hooks: []domain.HookItem{
 			{
@@ -153,6 +174,15 @@ func seedExtensionsDemoState(cleanOn bool) domain.ExtensionsState {
 				SkillCount:  4,
 				MCPCount:    1,
 				HookCount:   1,
+			},
+			{
+				Key:           "host-pi:guard",
+				ID:            "guard",
+				Name:          "guard",
+				Path:          "/tmp/.pi/agent/extensions/guard.ts",
+				Format:        domain.PluginFormatPi,
+				Origin:        domain.OriginHostPi,
+				PiNativeExtra: []string{"extensions"},
 			},
 		},
 		HostHooks: []domain.HostHookCandidate{
@@ -256,7 +286,7 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 		tt := ui.NewTester(s.view, 1280, 860)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		for _, want := range []string{"全部 Agent", "仅 Claude", "2/3 Agent", "生效 Agent", "全部生效"} {
+		for _, want := range []string{"全部 Agent", "仅 Claude", "2/5 Agent", "生效 Agent", "全部生效", "Pi", "DimAgent"} {
 			if !tt.HasText(want) {
 				t.Fatalf("expected scope UI text %q, got=%v", want, tt.Texts())
 			}
@@ -287,6 +317,217 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 		}
 		if tt.HasText("claude-only-review") {
 			t.Fatalf("expected Claude-only skill to be filtered out when Codex lens is active")
+		}
+	}
+
+	// Verify Pi plugin install drawer (with pre-install compat report) + 0-intrusion Pi plugin card + Host Pi plugin candidate render cleanly
+	{
+		s := demoDesktop()
+		s.prefs.Language = "zh-Hans"
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "light"
+		s.openSettings(6, "")
+		s.ext = extUIState{
+			loaded:                true,
+			subTab:                2,
+			installPiPluginOpen:   true,
+			installPiPluginSource: "npm:pi-mcp-adapter",
+			installPiCheckSource:  "npm:pi-mcp-adapter",
+			installPiCheckResult: &domain.PiCompatCheckResult{
+				Source:  "npm:pi-mcp-adapter",
+				Name:    "pi-mcp-adapter",
+				Version: "7.0.1",
+				License: "MIT",
+				Compat: domain.PiCompatReport{
+					Level:        domain.PiCompatPartial,
+					Inspected:    true,
+					Summary:      "Partially compatible — core features work with caveats",
+					SummaryZH:    "部分兼容 · 核心能力可用，存在注意事项",
+					Capabilities: []string{"extensions"},
+					Issues: []domain.PiCompatIssue{{
+						Code:     "mcp_overlap",
+						Severity: "warning",
+						Title:    "Overlaps with Vortex built-in MCP",
+						TitleZH:  "与 Vortex 内置 MCP 管理重叠",
+						Detail:   "Use Vortex MCP tab instead when possible.",
+						DetailZH: "Vortex 已内置隔离 MCP 托管，避免重复注册工具。",
+					}},
+				},
+			},
+			state:          seedExtensionsDemoState(true),
+			pluginExpanded: map[string]bool{"managed-plugin:pi-toolkit": true},
+		}
+		tt := ui.NewTester(s.view, 1280, 860)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		tt.Frame()
+		for _, want := range []string{
+			"Pi 插件市场",
+			"安装 Pi 插件",
+			"安装 Pi 插件（私有化 0 侵入）",
+			"检测兼容性",
+			"与 Vortex 内置 MCP 管理重叠",
+			"了解风险并安装",
+			"@acme/pi-toolkit",
+			"Pi 插件 · 0 侵入",
+			"兼容",
+			"更新",
+			"Pi 原生隔离挂载:",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("Pi plugins UI missing %q; got=%v", want, tt.Texts())
+			}
+		}
+
+		// Also verify Host Import -> Plugins surfaces host-pi candidate cleanly.
+		s.ext.subTab = 4
+		s.ext.hostTab = 2
+		tt.Frame()
+		for _, want := range []string{"guard", "Pi CLI", "Pi: extensions · 0 技能 · 0 MCP · 0 钩子"} {
+			if !tt.HasText(want) {
+				t.Fatalf("Host Pi plugins UI missing %q; got=%v", want, tt.Texts())
+			}
+		}
+	}
+
+	// Verify Pi Plugin Management (piRuntimeSubTab=1) & Pi Plugin Marketplace (piRuntimeSubTab=2)
+	// live directly inside Settings -> Agent Providers -> Pi (settingsTab=1, rt="pi"), light & dark.
+	for _, appearance := range []string{"light", "dark"} {
+		s := demoDesktop()
+		s.prefs.Language = "zh-Hans"
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = appearance
+		s.openSettings(1, "pi")
+		s.ext = extUIState{
+			loaded:                true,
+			piRuntimeSubTab:       1,
+			installPiPluginOpen:   true,
+			installPiPluginSource: "npm:pi-mcp-adapter",
+			installPiCheckSource:  "npm:pi-mcp-adapter",
+			installPiCheckResult: &domain.PiCompatCheckResult{
+				Source:  "npm:pi-mcp-adapter",
+				Name:    "pi-mcp-adapter",
+				Version: "7.0.1",
+				License: "MIT",
+				Compat: domain.PiCompatReport{
+					Level:        domain.PiCompatPartial,
+					Inspected:    true,
+					SummaryZH:    "部分兼容 · 核心能力可用，存在注意事项",
+					Capabilities: []string{"extensions"},
+					Issues: []domain.PiCompatIssue{{
+						Code:     "mcp_overlap",
+						Severity: "warning",
+						TitleZH:  "与 Vortex 内置 MCP 管理重叠",
+					}},
+				},
+			},
+			state:          seedExtensionsDemoState(true),
+			pluginExpanded: map[string]bool{"managed-plugin:pi-toolkit": true},
+		}
+		tt := ui.NewTester(s.view, 1280, 860)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		tt.Frame()
+		for _, want := range []string{
+			"Agent 供应商",
+			"概览与配置",
+			"插件管理 (1)",
+			"插件市场",
+			"Pi 插件管理 · 私有化 0 侵入隔离",
+			"已安装 Pi 插件 (1)",
+			"@acme/pi-toolkit",
+			"Pi 插件 · 0 侵入",
+			"检测兼容性",
+			"与 Vortex 内置 MCP 管理重叠",
+			"本机宿主 ~/.pi/agent 发现的插件 (1)",
+			"私有化导入",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s Agent Providers -> Pi Plugins UI missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+
+		// Switch to Pi Plugin Marketplace inside Agent Providers -> Pi
+		s.ext.piRuntimeSubTab = 2
+		s.ext.piMarketLoaded = true
+		s.ext.piMarketCategory = "all"
+		s.ext.piMarketSort = "popular"
+		s.ext.piMarketTotal = 14474
+		s.ext.piMarketHasMore = true
+		s.ext.piMarketExpandedPkg = "pi-web-access"
+		s.ext.piMarketPackages = []domain.PiMarketplacePackage{
+			{
+				Name:             "pi-web-access",
+				Version:          "0.48.0",
+				Description:      "Web search, URL fetching, and PDF extraction for Pi.",
+				Source:           "npm:pi-web-access",
+				Author:           "nicopreme",
+				License:          "MIT",
+				Category:         "tools",
+				MonthlyDownloads: 1194562,
+				UpdatedAt:        "2026-11-25T10:00:00Z",
+				Keywords:         []string{"web-search", "fetch"},
+				NPMURL:           "https://www.npmjs.com/package/pi-web-access",
+				RepositoryURL:    "https://github.com/nicobailon/pi-web-access",
+				Compat: domain.PiCompatReport{
+					Level:        domain.PiCompatCompatible,
+					Inspected:    true,
+					SummaryZH:    "兼容 Vortex 0 侵入隔离运行环境",
+					Capabilities: []string{"extensions", "tools"},
+					RequiredNode: ">=20",
+				},
+			},
+			{
+				Name:             "pi-claude-bridge",
+				Version:          "0.13.1",
+				Description:      "Claude Code provider bridge.",
+				Source:           "npm:pi-claude-bridge",
+				Category:         "tools",
+				MonthlyDownloads: 159889,
+				Compat: domain.PiCompatReport{
+					Level:       domain.PiCompatIncompatible,
+					HardBlocked: true,
+					Inspected:   true,
+					SummaryZH:   "与 Vortex 不兼容（平台或策略限制）",
+					Issues: []domain.PiCompatIssue{{
+						Code:     "anthropic_disallowed",
+						Severity: "error",
+						TitleZH:  "不支持 Anthropic / Claude 供应商桥接",
+					}},
+				},
+			},
+		}
+		s.ext.piMarketCompatCache = map[string]domain.PiCompatCheckResult{
+			"pi-web-access": {
+				Source:        "npm:pi-web-access",
+				Name:          "pi-web-access",
+				Version:       "0.48.0",
+				License:       "MIT",
+				UnpackedBytes: 245760,
+				Compat: domain.PiCompatReport{
+					Level:        domain.PiCompatCompatible,
+					Inspected:    true,
+					SummaryZH:    "兼容 Vortex 0 侵入隔离运行环境",
+					Capabilities: []string{"extensions", "tools"},
+					RequiredNode: ">=20",
+				},
+			},
+		}
+		tt.Frame()
+		for _, want := range []string{
+			"Agent 供应商",
+			"插件市场",
+			"Pi 插件市场 · 0 侵入私有安装与兼容预检",
+			"pi-web-access",
+			"1.2M/月",
+			"兼容 Vortex 0 侵入隔离运行环境",
+			"确认私有化安装（0 侵入）",
+			"pi-claude-bridge",
+			"不兼容·拦截",
+			"仅看兼容",
+			"加载更多插件",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s Agent Providers -> Pi Marketplace UI missing %q; got=%v", appearance, want, tt.Texts())
+			}
 		}
 	}
 
@@ -322,13 +563,13 @@ func TestAgentScopeHelpersScaleDynamically(t *testing.T) {
 		t.Fatalf("RuntimeIDFromHostOrigin(shared) = %q, want empty", got)
 	}
 
-	// Toggling off one runtime from a PreCompact hook (which only supports claude + codex)
-	// should leave only the remaining supported runtime (not include unsupported agy).
+	// Toggling off one runtime from a PreCompact hook (which supports claude + codex + pi,
+	// excluding agy) should leave only the remaining supported runtimes.
 	mask := toggleRuntimeInMaskFor(nil, "codex", func(id string) bool {
 		return domain.HookEventSupportsRuntime(domain.HookPreCompact, id)
 	})
-	if len(mask) != 1 || mask[0] != "claude" {
-		t.Fatalf("PreCompact mask after toggling codex off = %v, want [claude]", mask)
+	if len(mask) != 2 || mask[0] != "claude" || mask[1] != "pi" {
+		t.Fatalf("PreCompact mask after toggling codex off = %v, want [claude pi]", mask)
 	}
 	// Toggling codex back on restores canonical nil (all supported agents).
 	mask = toggleRuntimeInMaskFor(mask, "codex", func(id string) bool {

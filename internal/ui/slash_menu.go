@@ -65,22 +65,19 @@ func detectInlineSlashTrigger(draft string) slashTrigger {
 		}
 	}
 	// Trailing `$skill` mention trigger anywhere in the prompt.
-	idx := strings.LastIndexByte(draft, '$')
-	if idx >= 0 {
+	idx := strings.LastIndexAny(draft, " \t\r\n/\\$")
+	if idx >= 0 && draft[idx] == '$' {
 		validBoundary := idx == 0
 		if !validBoundary {
 			prev := draft[idx-1]
 			validBoundary = prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == '(' || prev == '['
 		}
 		if validBoundary {
-			tail := draft[idx+1:]
-			if !strings.ContainsAny(tail, " \t\r\n/\\") {
-				return slashTrigger{
-					kind:       slashTriggerSkill,
-					query:      tail,
-					tokenStart: idx,
-					tokenEnd:   len(draft),
-				}
+			return slashTrigger{
+				kind:       slashTriggerSkill,
+				query:      draft[idx+1:],
+				tokenStart: idx,
+				tokenEnd:   len(draft),
 			}
 		}
 	}
@@ -175,6 +172,17 @@ func scanProjectCommandsOnly(rt, wt string) []domain.AgentCommand {
 			agent.ScanSkillsDir(wt+"/.agent/skills", "agy", "project"),
 			agent.ScanMarkdownCommandsDir(wt+"/.agents/workflows", "agy", "project"),
 			agent.ScanMarkdownCommandsDir(wt+"/.agent/workflows", "agy", "project"),
+		)
+	case "pi":
+		return domain.MergeAgentCommands(
+			agent.ScanSkillsDir(wt+"/.pi/skills", "pi", "project"),
+			agent.ScanSkillsDir(wt+"/.agents/skills", "pi", "project"),
+			agent.ScanMarkdownCommandsDir(wt+"/.pi/prompts", "pi", "project"),
+		)
+	case "dim":
+		return domain.MergeAgentCommands(
+			agent.ScanSkillsDir(wt+"/.dimcode/skills", "dim", "project"),
+			agent.ScanSkillsDir(wt+"/.agents/skills", "dim", "project"),
 		)
 	default:
 		return nil
@@ -353,9 +361,6 @@ func (s *desktop) handleComposerSlashKey(key ui.TextKey, tgt slashMenuTarget) bo
 	if tgt.menu == nil || tgt.draft == nil {
 		return false
 	}
-	// Sync draft with the live widget text before inspecting inline triggers.
-	liveText := key.Text()
-	*tgt.draft = liveText
 	open, trig, _, _, filtered := s.resolveSlashMenu(tgt)
 	if !open {
 		return false
@@ -367,7 +372,7 @@ func (s *desktop) handleComposerSlashKey(key ui.TextKey, tgt slashMenuTarget) bo
 		menu.query = ""
 		menu.tabOverride = ""
 		if trig.kind == slashTriggerSlash || trig.kind == slashTriggerSkill {
-			menu.dismissedDraft = liveText
+			menu.dismissedDraft = *tgt.draft
 		}
 		return true
 	case ui.KeyDown:
@@ -536,6 +541,55 @@ func (s *desktop) tryExecuteHostSlashCommand(tgt slashMenuTarget) bool {
 }
 
 func (s *desktop) executeHostAction(tgt slashMenuTarget, action, arg string) {
+	if strings.HasPrefix(action, "plugin:") {
+		rest := strings.TrimPrefix(action, "plugin:")
+		parts := strings.SplitN(rest, ":", 2)
+		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+			pluginID, cmdName := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			var threadTitle string
+			if !tgt.isNew && tgt.threadID != "" {
+				if th, ok := s.thread(tgt.threadID); ok {
+					threadTitle = th.Title
+				}
+			}
+			s.invokeScriptPlugin(app.InvokePluginParams{
+				PluginID:    pluginID,
+				Command:     cmdName,
+				Arg:         arg,
+				Worktree:    tgt.worktree,
+				ProjectPath: s.activeExtensionsProjectPath(),
+				ThreadID:    tgt.threadID,
+				ThreadTitle: threadTitle,
+				Runtime:     tgt.runtimeID,
+			}, func(res domain.PluginInvokeResult, _ error) {
+				if !res.OK {
+					return
+				}
+				if res.InsertText != "" && tgt.draft != nil {
+					*tgt.draft = res.InsertText
+					if tgt.onDraft != nil {
+						tgt.onDraft()
+					}
+					return
+				}
+				if res.Prompt != "" && tgt.draft != nil {
+					*tgt.draft = res.Prompt
+					if tgt.onDraft != nil {
+						tgt.onDraft()
+					}
+					return
+				}
+				if res.Toast == "" {
+					if res.Text != "" {
+						s.pushSaveToast(res.Text)
+					} else if res.ValueJSON != "" && res.ValueJSON != "null" && res.ValueJSON != "{}" {
+						s.pushSaveToast(res.ValueJSON)
+					}
+				}
+			})
+		}
+		return
+	}
 	switch action {
 	case "new":
 		s.openNew()
@@ -746,11 +800,11 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 	ui.Overlay(c, func() {
 		shadow := liquidGlassShadow(p)
 		panel := ui.Column(c.Key(tgt.keyPrefix+"-slash-menu")).
-			AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorBottomLeft).
+			AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorBottomLeft).AttachedOrigin().
 			Margin(0, 0, 8, 0).
 			Width(520).Radius(16).
 			Material(liquidDropdownMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 16, 38, 0, shadow).Clip()
+			Shadow(0, 16, 38, 0, shadow).Clip().Transition(s.upwardPopupTransition(c))
 		if panel.PressedOutside() {
 			menu.manualOpen = false
 			menu.query = ""

@@ -2,6 +2,8 @@ package ui
 
 import (
 	"fmt"
+	"runtime"
+	"strings"
 
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
@@ -61,6 +63,53 @@ func (m frostedMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]floa
 	}
 
 	// 3. Subtle optical glass sheen + delicate 1px top inner specular catchlight.
+	paintGlassOpticalSheen(p, box, radii, m.SheenTop, m.SpecEdge)
+}
+
+// scopedBlurFrostedMaterial wraps frostedMaterial so full-width translucent chrome
+// (tint + optical sheen + ReduceTransparency fallback) spans the entire bar, while the
+// GPU backdrop blur pass is scoped horizontally to the centered scrolling content lane
+// (e.g. 804px chatLane). This prevents scene.Differ.AddBackdrops from unioning a 2200px+
+// single-pane header with the 760px scrolling column into an >85% full-screen redraw.
+type scopedBlurFrostedMaterial struct {
+	frostedMaterial
+	maxBlurWidth float32
+	scopeBlur    bool
+}
+
+func (m scopedBlurFrostedMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
+	if box.W <= 0 || box.H <= 0 {
+		return
+	}
+	if p.Preferences().ReduceTransparency {
+		m.frostedMaterial.PaintMaterial(p, box, radii)
+		return
+	}
+	if m.Radius > 0 && !m.BypassBlur {
+		blurBox := box
+		blurRadii := radii
+		if m.scopeBlur && m.maxBlurWidth > 0 && box.W > m.maxBlurWidth {
+			blurBox = ui.Rect{
+				X: box.X + (box.W-m.maxBlurWidth)*0.5,
+				Y: box.Y,
+				W: m.maxBlurWidth,
+				H: box.H,
+			}
+			blurRadii = [4]float32{}
+		}
+		glass.Blur{Radius: m.Radius}.PaintMaterial(p, blurBox, blurRadii)
+	}
+	tint := m.Tint
+	if m.Radius > 0 && m.BypassBlur {
+		if m.Fallback.A > 0 {
+			tint = m.Fallback
+		} else {
+			tint = frostedOpaqueFallback(tint)
+		}
+	}
+	if tint.A > 0 {
+		p.FillRadii(box, radii, tint)
+	}
 	paintGlassOpticalSheen(p, box, radii, m.SheenTop, m.SpecEdge)
 }
 
@@ -328,6 +377,26 @@ func shellGlassMaterial(p palette, base ui.Color, lightAlpha, darkAlpha, radius 
 		SpecEdge:   scaleGlassSheen(spec, p.GlassLevel),
 		BypassBlur: bypass,
 	}
+}
+
+// wallpaperShellGlassMaterial renders Tier-1 static shell chrome (topbar & morphing sidebar)
+// over workbench-backdrop.Cache(). Because workbench-backdrop already applies the cached GPU
+// Gaussian blur once for the active wallpaper, zero-split translucent silk glass preserves
+// identical optical frost, tint, sheen, and ReduceTransparency behavior without running
+// per-frame full-res backdrop passes or triggering partial-redraw damage cascades.
+func wallpaperShellGlassMaterial(p palette, base ui.Color, lightAlpha, darkAlpha float32, bypass bool) frostedMaterial {
+	_ = bypass
+	return translucentGlassMaterial(p, base, lightAlpha, darkAlpha)
+}
+
+// wallpaperRightIslandMaterial renders docked right islands (workspace / subagent panels)
+// over static workbench-backdrop.Cache() + smooth ambient radial aura gradients.
+// Using zero-split optical silk glass eliminates redundant per-frame backdrop blur passes
+// (especially behind opaque embedded browser / file / terminal views) and stops the wide
+// blur reach halo from crossing the 10px split gutter into atelier-main-island.
+func wallpaperRightIslandMaterial(p palette, base ui.Color, lightAlpha, darkAlpha, baseRadius float32, bypass bool) frostedMaterial {
+	_, _ = baseRadius, bypass
+	return translucentGlassMaterial(p, base, lightAlpha, darkAlpha)
 }
 
 // liquidPillMaterial builds interactive macOS 26 Liquid Glass for floating pills and capsules
@@ -824,7 +893,7 @@ func liquidDropdownMenu(
 	c *ui.Context,
 	key string,
 	open *bool,
-	items []overlay.MenuItem,
+	items func() []overlay.MenuItem,
 	p palette,
 	bypass bool,
 	renderTrigger func(trigger ui.Element),
@@ -846,7 +915,7 @@ func liquidDropdownMenu(
 		styleLiquidMenuPanel(panel, p, bypass)
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
-				for i, item := range items {
+				for i, item := range items() {
 					it := item
 					if it.Divider {
 						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
@@ -871,7 +940,7 @@ func liquidDropdownMenu(
 func liquidContextMenu(
 	c *ui.Context,
 	target ui.Element,
-	items []overlay.MenuItem,
+	items func() []overlay.MenuItem,
 	p palette,
 	bypass bool,
 ) string {
@@ -883,7 +952,7 @@ func liquidContextMenu(
 		styleLiquidMenuPanel(panel, p, bypass)
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
-				for i, item := range items {
+				for i, item := range items() {
 					it := item
 					if it.Divider {
 						ui.Box(c.Key(i)).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
@@ -900,4 +969,282 @@ func liquidContextMenu(
 		})
 	})
 	return chosen
+}
+
+func sliceRunesRange(s string, from, to int) string {
+	if from > to {
+		from, to = to, from
+	}
+	if from < 0 {
+		from = 0
+	}
+	if to <= from || s == "" {
+		return ""
+	}
+	byteStart := len(s)
+	byteEnd := len(s)
+	idx := 0
+	for i := range s {
+		if idx == from {
+			byteStart = i
+		}
+		if idx == to {
+			byteEnd = i
+			break
+		}
+		idx++
+	}
+	if from > idx {
+		return ""
+	}
+	return s[byteStart:byteEnd]
+}
+
+func joinSelectedMarkdownTexts(parts []ui.SelectedText) string {
+	var b strings.Builder
+	for _, p := range parts {
+		chunk := sliceRunesRange(p.Text, p.Start, p.End)
+		chunk = strings.ReplaceAll(chunk, "\uFFFC", "")
+		chunk = strings.ReplaceAll(chunk, "\u2060", "")
+		if chunk == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(chunk)
+	}
+	return b.String()
+}
+
+type selectionContextMenuState struct {
+	open                   bool
+	pendingUp              bool
+	reopened               bool
+	x, y                   float32
+	dragStartX, dragStartY float32
+	dragEndX, dragEndY     float32
+	hasAnchor              bool
+	dismissedSel           string
+	hasSelection           bool
+	selectedText           string
+	fullText               string
+}
+
+// attachSelectionContextMenu attaches a floating "Add to conversation | Copy"
+// action pill on selection release plus a right-click Liquid Glass context menu
+// to host when text is currently selected, intercepting secondary clicks before
+// MyGo's default textSelectionMenu so right-clicking never clears selection or
+// steals focus from the selected text.
+func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.Element, threadID, key string, hasSelection bool, selectedText, fullText string) {
+	st := *ui.Local(host, "sel-ctx-menu", func() *selectionContextMenuState { return &selectionContextMenuState{} })
+	host.ObserveInput(func(ev ui.InputEvent) {
+		if ev.Button != 0 {
+			return
+		}
+		switch ev.Kind {
+		case ui.InputPointerDown:
+			st.dragStartX, st.dragStartY = ev.X, ev.Y
+			st.dragEndX, st.dragEndY = ev.X, ev.Y
+			st.hasAnchor = true
+			st.dismissedSel = ""
+		case ui.InputPointerMove:
+			if s.primaryPointerDown {
+				st.dragEndX, st.dragEndY = ev.X, ev.Y
+			}
+		case ui.InputPointerUp:
+			st.dragEndX, st.dragEndY = ev.X, ev.Y
+		}
+	})
+
+	st.hasSelection = hasSelection && selectedText != ""
+	st.selectedText = selectedText
+	st.fullText = fullText
+	if !st.hasSelection {
+		st.open = false
+		st.pendingUp = false
+		st.reopened = false
+		st.dismissedSel = ""
+		return
+	}
+
+	targetThreadID := s.resolveAnnotationThreadID(threadID)
+	hb := host.Bounds()
+	var pinX, pinY float32
+	if st.hasAnchor {
+		pinX = max(st.dragStartX, st.dragEndX) + 6
+		pinY = max(float32(0), max(st.dragStartY, st.dragEndY)-10)
+	} else {
+		pinX = max(float32(8), hb.W-28)
+		pinY = 4
+	}
+
+	host.HandleInput(func(ev ui.InputEvent) bool {
+		if (!st.hasSelection && !st.open) || ev.Button != 1 {
+			return false
+		}
+		switch ev.Kind {
+		case ui.InputPointerDown:
+			if runtime.GOOS == "windows" {
+				st.pendingUp = true
+			} else {
+				st.open = true
+				st.x, st.y = ev.X, ev.Y
+				st.reopened = true
+			}
+			return true
+		case ui.InputPointerUp:
+			if st.pendingUp {
+				st.pendingUp = false
+				if !ev.Canceled {
+					st.open = true
+					st.x, st.y = ev.X, ev.Y
+					st.reopened = true
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	})
+
+	if st.hasSelection && !s.primaryPointerDown && !st.open && st.dismissedSel != st.selectedText && targetThreadID != "" {
+		midX := hb.W / 2
+		var pillY float32
+		if st.hasAnchor {
+			topY := min(st.dragStartY, st.dragEndY)
+			midX = (st.dragStartX + st.dragEndX) / 2
+			if hb.W > 48 {
+				midX = clampF32(midX, 24, hb.W-24)
+			}
+			pillY = max(float32(0), topY-10)
+		}
+		ui.Overlay(c, func() {
+			anchor := ui.Box(c.Key(key+"/sel-pill-anchor")).Size(0, 0).
+				AttachTo(host, ui.AnchorTopLeft, ui.AnchorTopLeft).
+				Margin(pillY, 0, 0, midX)
+			pill := ui.Row(c.Key(key+"/sel-pill")).
+				AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).
+				KeepFocus().AttachedOrigin().AlignItems(ui.Center).
+				Height(34).Padding(3).Radius(12).
+				Material(liquidPopoverMaterial(p, s.themeWave.active)).
+				Border(1, liquidGlassBorder(p)).
+				Shadow(0, 6, 20, 0, liquidGlassShadow(p)).
+				Transition(motion.Popup())
+			pill.Children(func() {
+				addLbl := s.tr("Add to conversation")
+				addBtn := ui.ButtonBase(c.Key(key+"/sel-pill-add")).KeepFocus().Label(addLbl).
+					Height(28).Padding(0, 11).Radius(9).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Transition(p.Transition)
+				if addBtn.Hovered() {
+					addBtn.Background(settingsGlassHoverBg(p))
+				}
+				addBtn.Children(func() {
+					ui.Text(c, addLbl).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine()
+				}).OnClick(func() {
+					s.addSelectionAnnotation(targetThreadID, key, st.selectedText, pinX, pinY)
+					st.dismissedSel = st.selectedText
+				})
+
+				ui.Box(c).Width(1).Height(16).Margin(0, 2).Background(p.BorderSubtle).Shrink(0)
+
+				copyLbl := s.tr("Copy")
+				copyBtn := ui.ButtonBase(c.Key(key+"/sel-pill-copy")).KeepFocus().Label(copyLbl).
+					Height(28).Padding(0, 11).Radius(9).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Transition(p.Transition)
+				if copyBtn.Hovered() {
+					copyBtn.Background(settingsGlassHoverBg(p))
+				}
+				copyBtn.Children(func() {
+					ui.Text(c, copyLbl).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine()
+				}).OnClick(func() {
+					c.WriteClipboard(st.selectedText)
+					st.dismissedSel = st.selectedText
+				})
+			})
+		})
+	}
+
+	if !st.open {
+		return
+	}
+	reopened := st.reopened
+	st.reopened = false
+	hotkeyCopy := "Ctrl+C"
+	if runtime.GOOS == "darwin" {
+		hotkeyCopy = "⌘C"
+	}
+
+	ui.Overlay(c, func() {
+		anchor := ui.Box(c.Key(key+"/sel-menu-anchor")).Size(0, 0).
+			AttachTo(host, ui.AnchorTopLeft, ui.AnchorTopLeft).
+			Margin(st.y, 0, 0, st.x)
+		panel := ui.Column(c.Key(key+"/sel-menu-panel")).
+			AttachTo(anchor, ui.AnchorTopStart, ui.AnchorTopStart).
+			KeepFocus().Role(ui.RoleMenu).AttachedOrigin()
+		styleLiquidMenuPanel(panel, p, s.themeWave.active)
+		if panel.OverlayShortcut(0, ui.KeyEscape) || (!reopened && !st.pendingUp && panel.PressedOutside()) {
+			st.open = false
+			return
+		}
+		panel.Children(func() {
+			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
+				if targetThreadID != "" {
+					addItem := overlay.MenuItem{
+						Key:   "sel-add-to-conv",
+						Label: s.tr("Add to conversation"),
+						Icon:  kubai.MessageSquare(),
+					}
+					addRow := ui.ButtonBase(c.Key(key + "/sel-add")).KeepFocus()
+					renderLiquidMenuItem(c, addRow, addItem, p)
+					addRow.OnClick(func() {
+						s.addSelectionAnnotation(targetThreadID, key, st.selectedText, st.x, max(float32(0), st.y-10))
+						st.open = false
+						st.dismissedSel = st.selectedText
+					})
+					ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+				}
+
+				copyItem := overlay.MenuItem{
+					Key:    "sel-copy",
+					Label:  s.tr("Copy"),
+					Icon:   kubai.Copy(),
+					Hotkey: hotkeyCopy,
+				}
+				copyRow := ui.ButtonBase(c.Key(key + "/sel-copy")).KeepFocus()
+				renderLiquidMenuItem(c, copyRow, copyItem, p)
+				copyRow.OnClick(func() {
+					c.WriteClipboard(st.selectedText)
+					st.open = false
+					st.dismissedSel = st.selectedText
+				})
+
+				if trimmedFull := strings.TrimSpace(st.fullText); trimmedFull != "" && trimmedFull != strings.TrimSpace(st.selectedText) {
+					ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+					copyAllItem := overlay.MenuItem{
+						Key:   "sel-copy-all",
+						Label: s.tr("Copy full text"),
+						Icon:  kubai.FileText(),
+					}
+					copyAllRow := ui.ButtonBase(c.Key(key + "/sel-copy-all")).KeepFocus()
+					renderLiquidMenuItem(c, copyAllRow, copyAllItem, p)
+					copyAllRow.OnClick(func() {
+						c.WriteClipboard(trimmedFull)
+						st.open = false
+						st.dismissedSel = st.selectedText
+					})
+				}
+			})
+		})
+	})
+}
+
+func (s *desktop) attachSelectableTextMenu(c *ui.Context, p palette, el ui.Element, threadID, key, fullText string) {
+	start, end := el.TextSelection()
+	hasSel := el.Focused() && start != end
+	selText := ""
+	if hasSel {
+		selText = sliceRunesRange(fullText, start, end)
+	}
+	s.attachSelectionContextMenu(c, p, el, threadID, key, hasSel, selText, fullText)
 }

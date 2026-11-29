@@ -27,13 +27,14 @@ type ProbeParams struct {
 }
 
 type ThreadParams struct {
-	ThreadID     string
-	ExtraThreads []string `json:"ExtraThreads,omitempty"`
-	Limit        int      `json:"Limit,omitempty"`
-	MaxTurns     int      `json:"MaxTurns,omitempty"`
-	AfterSeq     int64    `json:"AfterSeq,omitempty"`
-	Compact      bool     `json:"Compact,omitempty"`
-	SkipExtras   bool     `json:"SkipExtras,omitempty"`
+	ThreadID            string
+	ExtraThreads        []string `json:"ExtraThreads,omitempty"`
+	Limit               int      `json:"Limit,omitempty"`
+	MaxTurns            int      `json:"MaxTurns,omitempty"`
+	AfterSeq            int64    `json:"AfterSeq,omitempty"`
+	Compact             bool     `json:"Compact,omitempty"`
+	SkipExtras          bool     `json:"SkipExtras,omitempty"`
+	TimelineEventsAfter int64    `json:"TimelineEventsAfter,omitempty"`
 }
 type ProjectParams struct {
 	Path    string
@@ -78,6 +79,7 @@ type TextParams struct {
 	Text        string                   `json:"Text"`
 	Attachments []domain.Attachment      `json:"Attachments,omitempty"`
 	Skills      []domain.SkillInvocation `json:"Skills,omitempty"`
+	Delegations []domain.AgentMention    `json:"Delegations,omitempty"`
 }
 type RuntimeCommandsParams struct {
 	Runtime     string `json:"Runtime"`
@@ -133,6 +135,9 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	if strings.HasPrefix(req.Method, "computer.") {
 		return a.computer(ctx, req)
 	}
+	if strings.HasPrefix(req.Method, "browser.") {
+		return a.browserRPC(ctx, req)
+	}
 	if strings.HasPrefix(req.Method, "relay.") {
 		return a.relayRPC(ctx, req)
 	}
@@ -156,13 +161,18 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return a.db.SnapshotWithOptions(ctx, p.ThreadID, p.ExtraThreads, store.TimelineOptions{
-			Limit:      p.Limit,
-			MaxTurns:   p.MaxTurns,
-			AfterSeq:   p.AfterSeq,
-			Compact:    p.Compact,
-			SkipExtras: p.SkipExtras,
+		snap, err := a.db.SnapshotWithOptions(ctx, p.ThreadID, p.ExtraThreads, store.TimelineOptions{
+			Limit:               p.Limit,
+			MaxTurns:            p.MaxTurns,
+			AfterSeq:            p.AfterSeq,
+			Compact:             p.Compact,
+			SkipExtras:          p.SkipExtras,
+			TimelineEventsAfter: p.TimelineEventsAfter,
 		})
+		if err == nil && a.browserMgr != nil {
+			snap.BrowserRevision = a.browserMgr.Revision()
+		}
+		return snap, err
 	case "events":
 		p, err := params[EventsParams](req)
 		if err != nil {
@@ -203,12 +213,38 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		return a.runtimeCommands(p), nil
 	case "settings.get":
 		return a.settingsState(a.runtimeSettings()), nil
+	case "providers.fetch_models":
+		p, err := params[FetchProviderModelsParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.fetchProviderModels(ctx, p), nil
+	case "providers.test_connection":
+		p, err := params[TestProviderConnectionParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.testProviderConnection(ctx, p), nil
+	case "providers.detect_magpie":
+		return a.detectLocalMagpie(ctx), nil
 	case "extensions.get":
 		p, err := params[ExtensionsQueryParams](req)
 		if err != nil {
 			return nil, err
 		}
 		return a.buildExtensionsState(a.extensionSettings(), p.Worktree, p.ProjectPath, p.IncludeHost), nil
+	case "extensions.pi_market.search":
+		p, err := params[PiMarketplaceSearchParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.searchPiMarketplace(ctx, p)
+	case "extensions.pi_market.check_compat":
+		p, err := params[PiCompatCheckParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.checkPiPluginCompat(ctx, p)
 	case "extensions.probe_mcp":
 		p, err := params[domain.MCPServerConfig](req)
 		if err != nil {
@@ -221,6 +257,30 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return a.testExtensionHook(ctx, p), nil
+	case "extensions.plugin.invoke":
+		p, err := params[InvokePluginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.invokePlugin(ctx, p)
+	case "extensions.plugin.logs":
+		p, err := params[PluginLogsParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.pluginLogs(p), nil
+	case "extensions.plugin.reload":
+		p, err := params[PluginReloadParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.reloadPlugin(p), nil
+	case "extensions.plugin.badges":
+		p, err := params[PluginBadgesParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.evaluatePluginBadges(ctx, p), nil
 	case "extensions.skill.read":
 		p, err := params[SkillContentParams](req)
 		if err != nil {

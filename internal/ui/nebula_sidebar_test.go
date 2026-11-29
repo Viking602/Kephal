@@ -531,14 +531,23 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 		t.Fatalf("a settled turn with an unfinished hook must report it as incomplete, texts=%v", tt.Texts())
 	}
 
-	// A failed/blocked hook must remain surfaced inline with clear error context.
+	// A hook process failure must remain visible without implying a tool denial.
 	v.history = append(v.history, domain.Entry{
 		Seq: 21, ID: "hk-fail", RunID: runID, Kind: "event", Title: "hook", Status: "failed",
+		Text: `{"eventName":"preToolUse","durationMs":12,"status":"failed","message":"hook exited with code 1"}`,
+	})
+	tt.Frame()
+	if !tt.HasText("钩子执行失败") || !tt.HasText("hook exited with code 1") || tt.HasText("钩子拦截") {
+		t.Fatalf("expected hook failure with its exit code, texts=%v", tt.Texts())
+	}
+
+	v.history = append(v.history, domain.Entry{
+		Seq: 22, ID: "hk-blocked", RunID: runID, Kind: "event", Title: "hook", Status: "blocked",
 		Text: `{"eventName":"preToolUse","durationMs":12,"message":"blocked rm -rf by guard hook"}`,
 	})
 	tt.Frame()
 	if !tt.HasText("钩子拦截") || !tt.HasText("blocked rm -rf by guard hook") {
-		t.Fatalf("expected failed hook to surface inline with reason, texts=%v", tt.Texts())
+		t.Fatalf("expected hook denial to surface inline with reason, texts=%v", tt.Texts())
 	}
 }
 

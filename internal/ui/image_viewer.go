@@ -475,10 +475,13 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 	pillFg := ui.RGB(244, 246, 250)
 	pillMuted := ui.RGBA(226, 232, 240, 0.72)
 	pillHover := ui.RGBA(255, 255, 255, 0.13)
+	reduceMotion := s.reduceMotion(c)
+	fade := overlayFadeTransition(p, reduceMotion)
+	fade.Colors = true
 
 	ui.Overlay(c, func() {
 		layer := ui.Box(c.Key("vortex-image-lightbox")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-			Background(backdropCol).Cursor(ui.CursorDefault)
+			Background(backdropCol).Cursor(ui.CursorDefault).Transition(fade)
 		if b := layer.Bounds(); b.W > 0 && b != v.viewport {
 			v.viewport = b
 			fit = v.fitRect(item.Src)
@@ -495,7 +498,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 		switch {
 		case layer.OverlayShortcut(0, ui.KeyEscape):
 			s.closeImageViewer()
-			return
+			c.After(0)
 		case layer.OverlayShortcut(0, ui.KeyLeft) && v.index > 0:
 			s.showViewerIndex(v.index - 1)
 		case layer.OverlayShortcut(0, ui.KeyRight) && v.index < len(v.items)-1:
@@ -560,7 +563,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 		turn := float32(v.quarter * 90)
 		anim := motion.Smooth(160 * time.Millisecond)
 		var animW, animH, animX, animY, animTurn float32
-		if v.snap {
+		if v.snap || reduceMotion {
 			animW = layer.Jump("iv-w", unrotW)
 			animH = layer.Jump("iv-h", unrotH)
 			animX = layer.Jump("iv-x", v.panX)
@@ -636,7 +639,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 				ui.Box(c.Key(fmt.Sprintf("iv-frame-%d", v.index))).Absolute().
 					Left(imgCenterX-animW/2).Top(imgCenterY-animH/2).Size(animW, animH).
 					Radius(6).Background(ui.RGBA(255, 255, 255, 0.04)).Border(1, ui.RGBA(255, 255, 255, 0.12)).
-					Shadow(0, 14, 44, 0, ui.RGBA(0, 0, 0, 0.48)).Rotate(animTurn).Clip().IgnoreInput(true).
+					Shadow(0, 14, 44, 0, ui.RGBA(0, 0, 0, 0.48)).Rotate(animTurn).Clip().IgnoreInput(true).Transition(fade).
 					Children(func() {
 						ui.Image(c, item.Src).Fill().Fit(ui.Contain).Label(item.Name)
 					})

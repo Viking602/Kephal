@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -388,6 +389,91 @@ func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *t
 		t.Fatalf("click second multi-select option failed: %v", err)
 	}
 	tt.Frame()
+}
+
+func TestSessionSwitchShowsLatestAfterReadingHistory(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.ShowWorkspace, s.prefs.ShowChecks = false, false
+	s.snapshot.Runs, s.snapshot.Approvals = nil, nil
+	a, b := s.snapshot.Threads[0], s.snapshot.Threads[1]
+	for _, thread := range []domain.Thread{a, b} {
+		v := s.session(thread.ID)
+		v.history = nil
+		for i := range 40 {
+			id := fmt.Sprintf("%s message %02d", thread.ID, i)
+			v.history = append(v.history, domain.Entry{Seq: int64(i + 1), ID: id, RunID: id, Kind: "input", Text: id})
+		}
+		v.timelineLoaded = true
+	}
+
+	tt := ui.NewTester(s.view, 1280, 840)
+	assertPosition := func(thread domain.Thread, atEnd bool) {
+		t.Helper()
+		if s.selected != thread.ID {
+			t.Fatalf("expected session %q selected, got %q", thread.ID, s.selected)
+		}
+		if got := s.session(thread.ID).list.AtEnd(); got != atEnd || tt.HasText(thread.ID+" message 39") != atEnd || tt.HasText(thread.ID+" message 00") == atEnd {
+			t.Fatalf("session %q should show atEnd=%v, got %v; texts=%v", thread.ID, atEnd, got, tt.Texts())
+		}
+	}
+
+	s.selectThread(a)
+	tt.Frame()
+	s.session(a.ID).list.ScrollTo(0, ui.Start)
+	tt.Frame()
+	assertPosition(a, false)
+
+	s.selectThread(a)
+	tt.Frame()
+	assertPosition(a, false)
+
+	s.selectThread(b)
+	tt.Frame()
+	assertPosition(b, true)
+	s.session(b.ID).list.ScrollTo(0, ui.Start)
+	tt.Frame()
+	assertPosition(b, false)
+
+	s.navBack()
+	tt.Frame()
+	assertPosition(a, true)
+	s.navForward()
+	tt.Frame()
+	assertPosition(b, true)
+}
+
+func TestFollowSkipsDraftEventsAndReadsTheNextOutput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	ln, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = ipc.Serve(ctx, ln, func(_ context.Context, req ipc.Request) (any, error) {
+			var params app.EventsParams
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return nil, err
+			}
+			if params.After == 4 {
+				return []domain.Event{{Seq: 5, ThreadID: "visible", Kind: "DraftSaved"}}, nil
+			}
+			if params.After == 5 {
+				return []domain.Event{
+					{Seq: 6, ThreadID: "draft-only", Kind: "DraftSaved"},
+					{Seq: 7, ThreadID: "streaming", Kind: "TextDelta"},
+				}, nil
+			}
+			return nil, domain.ErrInvalid
+		})
+	}()
+	s := &desktop{ctx: ctx, client: ipc.Client{DataDir: dir}, changes: make(chan struct{}, 1)}
+	s.target.Store("visible")
+	ok, changed := s.follow("visible", 4)
+	if !ok || len(changed) != 1 || changed[0] != "streaming" {
+		t.Fatalf("expected the next real timeline change after a draft save, got ok=%v threads=%v", ok, changed)
+	}
 }
 
 func TestUserInputCardStepByStepNextAndFinalSubmit(t *testing.T) {

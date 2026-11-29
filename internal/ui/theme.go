@@ -118,12 +118,25 @@ type palette struct {
 	// (0 = crisp opaque solid, 0.60 = default calibrated sweet spot, 1 = crystal clear).
 	GlassLevel float32
 
+	// Active wallpaper image, fit mode, independent background blur in [0, 1]
+	// (0 = razor-sharp original image, 0.25 = default gentle soft focus, 1 = deep bokeh),
+	// and foreground text clarity protection in [0, 1] (0 = original, 0.50 = default
+	// contrast + adaptive glyph halo, 0.55..1 = progressive localized reading veil).
+	Wallpaper            ui.ImageSource
+	WallpaperFit         ui.Fit
+	WallpaperBlur        float32
+	WallpaperTextClarity float32
+
 	// Active resolved font stacks and chat reading size from client preferences.
 	UIFont       string
 	CodeFont     string
 	ChatFontSize float32
 
 	Transition ui.ElementTransition
+}
+
+func (p palette) hasWallpaper() bool {
+	return p.Wallpaper != nil
 }
 
 type themeFontConfigKey struct {
@@ -138,6 +151,28 @@ var (
 	themeFontConfigs     = map[themeFontConfigKey]*ltheme.Config{}
 )
 
+func textSelectionColor(p palette) ui.Color {
+	switch {
+	case p.Nebula && !p.Spring && p.Dark:
+		return ui.RGBA(96, 165, 250, 0.34)
+	case p.Nebula && !p.Spring && !p.Dark:
+		return ui.RGBA(79, 129, 255, 0.25)
+	case p.Dark:
+		return ui.RGBA(96, 165, 250, 0.32)
+	default:
+		return ui.RGBA(59, 130, 246, 0.24)
+	}
+}
+
+func applyThemeConfigDefaults(cfg *ltheme.Config, lp, dp palette, uiFont string) {
+	lt := cfg.Theme(false)
+	dt := cfg.Theme(true)
+	lt.Font = uiFont
+	dt.Font = uiFont
+	lt.Selection = textSelectionColor(lp)
+	dt.Selection = textSelectionColor(dp)
+}
+
 func initThemeConfigs() {
 	themeConfigsOnce.Do(func() {
 		ensureAppFontsRegistered()
@@ -146,8 +181,7 @@ func initThemeConfigs() {
 			lp := resolvePalette(preset.ID, false, ui.Preferences{})
 			dp := resolvePalette(preset.ID, true, ui.Preferences{})
 			cfg := ltheme.NewConfig(lobeTokensFrom(lp), lobeTokensFrom(dp))
-			cfg.Theme(false).Font = defaultUIFont
-			cfg.Theme(true).Font = defaultUIFont
+			applyThemeConfigDefaults(cfg, lp, dp, defaultUIFont)
 			themeConfigs[preset.ID] = cfg
 		}
 	})
@@ -184,8 +218,7 @@ func themeConfigForFont(preset, uiFont string) *ltheme.Config {
 	lp := resolvePalette(preset, false, ui.Preferences{})
 	dp := resolvePalette(preset, true, ui.Preferences{})
 	cfg = ltheme.NewConfig(lobeTokensFrom(lp), lobeTokensFrom(dp))
-	cfg.Theme(false).Font = uiFont
-	cfg.Theme(true).Font = uiFont
+	applyThemeConfigDefaults(cfg, lp, dp, uiFont)
 	themeFontConfigs[key] = cfg
 	return cfg
 }
@@ -327,6 +360,12 @@ func (s *desktop) applyTheme(c *ui.Context) (*ltheme.Tokens, palette) {
 	p.CodeFont = codeFont
 	p.ChatFontSize = s.chatFontSize()
 	p.GlassLevel = float32(s.prefs.glassTransparency()) / 100.0
+	p.Wallpaper, p.WallpaperFit = s.resolveActiveWallpaper()
+	p.WallpaperBlur = float32(s.prefs.wallpaperBlur()) / 100.0
+	if p.hasWallpaper() && !c.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
+		p.WallpaperTextClarity = float32(s.prefs.wallpaperTextClarity()) / 100.0
+	}
+	p = applyWallpaperTextContrast(p)
 	themeKey := s.prefs.Theme + "|" + strconv.FormatBool(dark)
 	if s.lastThemeKey != "" && s.lastThemeKey != themeKey {
 		// Hold instant color snap across the c.SetTheme rebuild + first painted frame so
@@ -341,6 +380,7 @@ func (s *desktop) applyTheme(c *ui.Context) (*ltheme.Tokens, palette) {
 	}
 	s.lastThemeKey = themeKey
 	s.syncAppIcon(p, themeKey)
+	s.framePalette = p
 	return ltheme.TokensOf(c), p
 }
 
@@ -710,6 +750,8 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 		p.Focus = p.Text
 	}
 	p.GlassLevel = float32(defaultGlassTransparency) / 100.0
+	p.WallpaperFit = ui.Cover
+	p.WallpaperBlur = float32(defaultWallpaperBlur) / 100.0
 	p.UIFont = defaultUIFont
 	p.CodeFont = defaultCodeFont
 	p.ChatFontSize = defaultChatFontSize
@@ -1092,16 +1134,185 @@ func resolveAtelierChrome(p palette) atelierChrome {
 
 // drawThemeBackdropRounded dispatches the atmospheric L0 workbench/modal backdrop for
 // EVERY theme preset (Spring Missive, Nebula Glass, and all tonal coding presets).
+// When a custom or preset wallpaper is active, the wallpaper is composited behind a
+// clarity-scaled frosted veil while strictly preserving EVERY theme's signature linear
+// and radial gradients on top.
 func drawThemeBackdropRounded(pt *ui.Painter, r ui.Rect, p palette, radius float32) {
 	if p.Spring {
-		drawSpringBackdropRounded(pt, r, p.Dark, radius)
+		drawSpringBackdropWithPalette(pt, r, p, radius)
 		return
 	}
 	if p.Nebula {
-		drawNebulaBackdropRounded(pt, r, p.Dark, radius)
+		drawNebulaBackdropWithPalette(pt, r, p, radius)
 		return
 	}
 	drawPresetBackdropRounded(pt, r, p, radius)
+}
+
+func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius float32) {
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	if !p.hasWallpaper() || pt.Preferences().ReduceTransparency || glassIsSolid(p.GlassLevel) {
+		drawNebulaBackdropRounded(pt, r, p.Dark, radius)
+		return
+	}
+	from, to := ui.Hex("#F7F4FF"), ui.Hex("#EEF5FB")
+	if p.Dark {
+		from, to = ui.Hex("#120E2A"), ui.Hex("#0B1528")
+	}
+	// 1. Solid theme gradient underlay (clean fallback for transparent PNG/SVG or Contain fit).
+	pt.FillGradient(r, ui.LinearGradient{From: from, To: to, Angle: 135}, radius)
+	// 2. Clipped wallpaper image + L0 frosted backdrop Gaussian blur.
+	drawWallpaperLayer(pt, r, p, radius)
+	// 3. Preserved theme diagonal linear gradient wash (driven solely by global GlassLevel).
+	washA := wallpaperThemeWashAlpha(p.Dark, p.GlassLevel)
+	pt.FillGradient(r, ui.LinearGradient{
+		From:  from.Alpha(washA),
+		To:    to.Alpha(washA),
+		Angle: 135,
+	}, radius)
+	// 4. Preserved Nebula Glass triple radial aurora glows on top.
+	if p.Dark {
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 0.08, Y: 0.0},
+			Radius: max(r.W*0.48, 420),
+			Stops: []ui.GradientStop{
+				{Color: ui.Hex("#6D28D9").Alpha(0.35), At: 0},
+				{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.62},
+			},
+		}, radius)
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 1.0, Y: 1.0},
+			Radius: max(r.W*0.52, 460),
+			Stops: []ui.GradientStop{
+				{Color: ui.Hex("#0891B2").Alpha(0.35), At: 0},
+				{Color: ui.Hex("#0891B2").Alpha(0), At: 0.62},
+			},
+		}, radius)
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 0.62, Y: 0.30},
+			Radius: max(r.W*0.36, 340),
+			Stops: []ui.GradientStop{
+				{Color: ui.Hex("#DB2777").Alpha(0.22), At: 0},
+				{Color: ui.Hex("#DB2777").Alpha(0), At: 0.65},
+			},
+		}, radius)
+		return
+	}
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.08, Y: 0.0},
+		Radius: max(r.W*0.48, 420),
+		Stops: []ui.GradientStop{
+			{Color: ui.Hex("#C4B5FD").Alpha(0.45), At: 0},
+			{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.62},
+		},
+	}, radius)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 1.0, Y: 1.0},
+		Radius: max(r.W*0.52, 460),
+		Stops: []ui.GradientStop{
+			{Color: ui.Hex("#A5F3FC").Alpha(0.45), At: 0},
+			{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.62},
+		},
+	}, radius)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.62, Y: 0.30},
+		Radius: max(r.W*0.36, 340),
+		Stops: []ui.GradientStop{
+			{Color: ui.Hex("#FBCFE8").Alpha(0.35), At: 0},
+			{Color: ui.Hex("#FBCFE8").Alpha(0), At: 0.65},
+		},
+	}, radius)
+}
+
+func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius float32) {
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	if !p.hasWallpaper() || pt.Preferences().ReduceTransparency || glassIsSolid(p.GlassLevel) {
+		drawSpringBackdropRounded(pt, r, p.Dark, radius)
+		return
+	}
+	from, to := ui.Hex("#F5F3EC"), ui.Hex("#EFECE4")
+	if p.Dark {
+		from, to = ui.Hex("#111525"), ui.Hex("#171E35")
+	}
+	// 1. Solid theme gradient underlay.
+	pt.FillGradient(r, ui.LinearGradient{From: from, To: to, Angle: 145}, radius)
+	// 2. Clipped wallpaper image + L0 frosted backdrop Gaussian blur.
+	drawWallpaperLayer(pt, r, p, radius)
+	// 3. Preserved FireFly diagonal linear gradient wash (driven solely by global GlassLevel).
+	washA := wallpaperThemeWashAlpha(p.Dark, p.GlassLevel)
+	pt.FillGradient(r, ui.LinearGradient{
+		From:  from.Alpha(washA),
+		To:    to.Alpha(washA),
+		Angle: 145,
+	}, radius)
+	// 4. Preserved FireFly multi-corner radial glows (and light plaid weave).
+	if p.Dark {
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 0.08, Y: 0.02},
+			Radius: max(r.W*0.48, 420),
+			Stops: []ui.GradientStop{
+				{Color: ui.Hex("#248F83").Alpha(0.18), At: 0},
+				{Color: ui.Hex("#248F83").Alpha(0), At: 0.70},
+			},
+		}, radius)
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 0.58, Y: 1.02},
+			Radius: max(r.W*0.56, 480),
+			Stops: []ui.GradientStop{
+				{Color: ui.Hex("#6674D4").Alpha(0.19), At: 0},
+				{Color: ui.Hex("#D17D96").Alpha(0.11), At: 0.44},
+				{Color: ui.Hex("#6674D4").Alpha(0), At: 0.76},
+			},
+		}, radius)
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 0.92, Y: 0.06},
+			Radius: max(r.W*0.34, 320),
+			Stops: []ui.GradientStop{
+				{Color: ui.Hex("#CBB27D").Alpha(0.11), At: 0},
+				{Color: ui.Hex("#CBB27D").Alpha(0), At: 0.68},
+			},
+		}, radius)
+		return
+	}
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.10, Y: 0.02},
+		Radius: max(r.W*0.50, 460),
+		Stops: []ui.GradientStop{
+			{Color: ui.Hex("#52DEC9").Alpha(0.20), At: 0},
+			{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.76},
+		},
+	}, radius)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.84, Y: 0.06},
+		Radius: max(r.W*0.40, 380),
+		Stops: []ui.GradientStop{
+			{Color: ui.Hex("#E5C787").Alpha(0.15), At: 0},
+			{Color: ui.Hex("#E5C787").Alpha(0), At: 0.72},
+		},
+	}, radius)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.90, Y: 0.96},
+		Radius: max(r.W*0.56, 520),
+		Stops: []ui.GradientStop{
+			{Color: ui.Hex("#7484EC").Alpha(0.18), At: 0},
+			{Color: ui.Hex("#E78FA8").Alpha(0.12), At: 0.44},
+			{Color: ui.Hex("#7484EC").Alpha(0), At: 0.78},
+		},
+	}, radius)
+	if radius == 0 {
+		const step = float32(32)
+		lineCol := ui.Hex("#B8904C").Alpha(0.038)
+		for x := r.X + step; x < r.X+r.W; x += step {
+			pt.Fill(ui.Rect{X: x, Y: r.Y, W: 1, H: r.H}, lineCol, 0)
+		}
+		for y := r.Y + step; y < r.Y+r.H; y += step {
+			pt.Fill(ui.Rect{X: r.X, Y: y, W: r.W, H: 1}, lineCol, 0)
+		}
+	}
 }
 
 // drawPresetBackdropRounded paints a refined tonal L0 workbench tray for non-Spring /
@@ -1121,6 +1332,14 @@ func drawPresetBackdropRounded(pt *ui.Painter, r ui.Rect, p palette, radius floa
 		To:    to,
 		Angle: 145,
 	}, radius)
+	if drawWallpaperLayer(pt, r, p, radius) {
+		washA := wallpaperThemeWashAlpha(p.Dark, p.GlassLevel)
+		pt.FillGradient(r, ui.LinearGradient{
+			From:  from.Alpha(washA),
+			To:    to.Alpha(washA),
+			Angle: 145,
+		}, radius)
+	}
 	glowAlpha := float32(0.06)
 	if p.Dark {
 		glowAlpha = 0.09
@@ -1145,7 +1364,112 @@ func drawPresetBackdropRounded(pt *ui.Painter, r ui.Rect, p palette, radius floa
 
 // drawAtelierIslandBg paints the elevated L1 main stage island surface for every theme preset.
 func drawAtelierIslandBg(pt *ui.Painter, r ui.Rect, p palette, radius float32) {
+	drawAtelierIslandBgWithBypass(pt, r, p, radius, false)
+}
+
+// drawAtelierIslandBgWithBypass paints the L1 main stage island surface. When a wallpaper is
+// active (and frosted glass is enabled), it transforms into a clarity-responsive frosted glass
+// pane that reveals the wallpaper underneath while strictly preserving EVERY theme's corner
+// radial gradients and adding delicate optical glass catchlights.
+func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius float32, bypass bool) {
 	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	if p.hasWallpaper() && !pt.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
+		_ = bypass
+		radii := [4]float32{radius, radius, radius, radius}
+		// Wallpaper Gaussian diffusion is pre-folded into workbench-backdrop.Cache()
+		// (see wallpaperCachedBackdropBlur). Avoiding a second live backdrop blur here
+		// eliminates 60–120M texture taps/frame and preserves GPU partial redraw while
+		// scrolling or animating active-run spinners inside atelier-main-island.
+		tintA := wallpaperIslandTintAlpha(p, p.GlassLevel)
+		if p.Spring {
+			if p.Dark {
+				pt.Fill(r, ui.Hex("#171E32").Alpha(tintA), radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.94, Y: 0.94},
+					Radius: max(r.W*0.44, 360),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#6F7EE8").Alpha(0.15), At: 0},
+						{Color: ui.Hex("#E48BA4").Alpha(0.09), At: 0.45},
+						{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
+					},
+				}, radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.08, Y: 0.04},
+					Radius: max(r.W*0.38, 300),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#29B2A1").Alpha(0.13), At: 0},
+						{Color: ui.Hex("#29B2A1").Alpha(0), At: 0.68},
+					},
+				}, radius)
+			} else {
+				pt.Fill(r, ui.Hex("#FCFBF8").Alpha(tintA), radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.94, Y: 0.94},
+					Radius: max(r.W*0.48, 420),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#7484EC").Alpha(0.12), At: 0},
+						{Color: ui.Hex("#E78FA8").Alpha(0.075), At: 0.44},
+						{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
+					},
+				}, radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.08, Y: 0.04},
+					Radius: max(r.W*0.42, 340),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#52DEC9").Alpha(0.11), At: 0},
+						{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.70},
+					},
+				}, radius)
+			}
+		} else if p.Nebula {
+			if p.Dark {
+				pt.Fill(r, ui.RGB(18, 15, 40).Alpha(tintA), radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.92, Y: 0.92},
+					Radius: max(r.W*0.44, 360),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#0891B2").Alpha(0.12), At: 0},
+						{Color: ui.Hex("#0891B2").Alpha(0), At: 0.72},
+					},
+				}, radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.08, Y: 0.04},
+					Radius: max(r.W*0.38, 300),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#6D28D9").Alpha(0.11), At: 0},
+						{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.70},
+					},
+				}, radius)
+			} else {
+				pt.Fill(r, ui.RGB(255, 255, 255).Alpha(tintA), radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.94, Y: 0.94},
+					Radius: max(r.W*0.44, 380),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#A5F3FC").Alpha(0.16), At: 0},
+						{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.72},
+					},
+				}, radius)
+				pt.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.08, Y: 0.04},
+					Radius: max(r.W*0.38, 320),
+					Stops: []ui.GradientStop{
+						{Color: ui.Hex("#C4B5FD").Alpha(0.14), At: 0},
+						{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.70},
+					},
+				}, radius)
+			}
+		} else {
+			base := p.Canvas
+			if p.Dark {
+				base = p.Canvas.Mix(p.Surface, 0.55)
+			}
+			pt.Fill(r, base.Alpha(tintA), radius)
+		}
+		sheen, spec := frostedGlassSheen(p.Dark, false)
+		paintGlassOpticalSheen(pt, r, radii, scaleGlassSheen(sheen.Alpha(0.65), p.GlassLevel), scaleGlassSheen(spec.Alpha(0.75), p.GlassLevel))
 		return
 	}
 	if p.Spring {
@@ -1582,6 +1906,48 @@ func agentColors(id string, dark bool) agentColorSpec {
 			RainbowRim: true,
 			Hue:        228,
 		}
+	case "pi":
+		if dark {
+			return agentColorSpec{
+				Acc:      ui.Hex("#C084FC"),
+				Acc2:     ui.Hex("#A855F7"),
+				Tile:     ui.Hex("#1F1233"),
+				GradFrom: ui.Hex("#9333EA"),
+				GradTo:   ui.Hex("#E879F9"),
+				LogoMono: ui.Hex("#C084FC"),
+				Hue:      288,
+			}
+		}
+		return agentColorSpec{
+			Acc:      ui.Hex("#7E22CE"),
+			Acc2:     ui.Hex("#9333EA"),
+			Tile:     ui.Hex("#F3E8FF"),
+			GradFrom: ui.Hex("#7E22CE"),
+			GradTo:   ui.Hex("#C026D3"),
+			LogoMono: ui.Hex("#7E22CE"),
+			Hue:      288,
+		}
+	case "dim":
+		if dark {
+			return agentColorSpec{
+				Acc:      ui.Hex("#4ADE80"),
+				Acc2:     ui.Hex("#22C55E"),
+				Tile:     ui.Hex("#0D2618"),
+				GradFrom: ui.Hex("#16A34A"),
+				GradTo:   ui.Hex("#4ADE80"),
+				LogoMono: ui.Hex("#4ADE80"),
+				Hue:      138,
+			}
+		}
+		return agentColorSpec{
+			Acc:      ui.Hex("#15803D"),
+			Acc2:     ui.Hex("#16A34A"),
+			Tile:     ui.Hex("#DCFCE7"),
+			GradFrom: ui.Hex("#15803D"),
+			GradTo:   ui.Hex("#22C55E"),
+			LogoMono: ui.Hex("#15803D"),
+			Hue:      138,
+		}
 	case "opencode":
 		if dark {
 			return agentColorSpec{
@@ -1606,10 +1972,10 @@ func agentColors(id string, dark bool) agentColorSpec {
 	}
 
 	// Dynamic agent: reserve official + preceding registered hues in registry order.
-	used := []int{160, 18, 228}
+	used := []int{160, 18, 228, 288, 138}
 	var brandHue *int
 	for _, desc := range domain.RegisteredRuntimes() {
-		if desc.ID == "codex" || desc.ID == "claude" || desc.ID == "agy" {
+		if desc.ID == "codex" || desc.ID == "claude" || desc.ID == "agy" || desc.ID == "pi" || desc.ID == "dim" {
 			continue
 		}
 		h := allocateAgentHue(desc.ID, desc.BrandHue, used)

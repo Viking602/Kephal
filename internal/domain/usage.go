@@ -46,6 +46,8 @@ func InferModelContextWindow(runtimeID, model string) int64 {
 		return 272_000
 	case strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
 		return 200_000
+	case strings.Contains(m, "deepseek"), strings.Contains(m, "qwen"), strings.Contains(m, "kimi"), strings.Contains(m, "glm"), strings.Contains(m, "minimax"):
+		return 128_000
 	}
 	switch rt {
 	case "agy":
@@ -54,6 +56,10 @@ func InferModelContextWindow(runtimeID, model string) int64 {
 		return 200_000
 	case "codex":
 		return 272_000
+	case "pi":
+		return 200_000
+	case "dim":
+		return 200_000
 	default:
 		return 200_000
 	}

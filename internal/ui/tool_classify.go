@@ -1148,7 +1148,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		s.enrichToolResult(e, &pt, isErr, exitCode)
 		return pt
 
-	case "glob", "find_by_name", "list_dir":
+	case "glob", "find", "find_by_name", "ls", "list_dir":
 		pat := truncateInline(extractJSONField(e.Text, "pattern", "path", "directory", "searchDirectory", "directoryPath"), 34)
 		verbRun, verbDone := "正在列目录", "列目录"
 		if !zh {
@@ -1183,7 +1183,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		s.enrichToolResult(e, &pt, isErr, exitCode)
 		return pt
 
-	case "bash", "run_command", "shell":
+	case "bash", "powershell", "run_command", "shell":
 		if cmd := extractJSONField(e.Text, "command", "cmd", "commandLine", "command_line"); cmd != "" {
 			pt := s.classifyShellCommand(cmd, running, exitCode)
 			pt.IsInterrupted = interrupted
@@ -1611,7 +1611,15 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 		return parsedTool{}, false
 	}
 	isNativeAsk := low == "ask_question" || low == "askuserquestion" || low == "ask_user" || low == "request_user_input"
-	isVortex := strings.Contains(low, "mcp__vortex__") || strings.HasPrefix(low, "vortex ·") || strings.HasPrefix(low, "vortex/") || strings.HasPrefix(low, "vortex.")
+	vortexTool, isVortex := vortexMCPToolName(title)
+	var unwrappedArgs map[string]any
+	if !isVortex {
+		if tl, args, _, ok := unwrapAGYVortexMCPCall(e); ok {
+			isVortex = true
+			vortexTool = tl
+			unwrappedArgs = args
+		}
+	}
 	if !isVortex && !isNativeAsk {
 		return parsedTool{}, false
 	}
@@ -1619,7 +1627,7 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 	icon := kubai.Users()
 	var verbRun, verbDone, obj string
 	switch {
-	case isNativeAsk || strings.Contains(low, "ask_user") || strings.Contains(low, "ask_question"):
+	case isNativeAsk || vortexTool == "ask_user" || strings.Contains(low, "ask_user") || strings.Contains(low, "ask_question"):
 		icon = kubai.CircleHelp()
 		if zh {
 			verbRun, verbDone = "正在等待你的回答", "向你提问"
@@ -1627,14 +1635,47 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 			verbRun, verbDone = "Waiting for your answer", "Asked you a question"
 		}
 		obj = truncateInline(extractAskQuestionLabel(e.Text), 36)
-	case strings.Contains(low, "thread_list"):
+	case vortexTool == "list_agents":
+		icon = kubai.Bot()
+		if zh {
+			verbRun, verbDone = "正在查看可用智能体与模型", "查看可用智能体与模型"
+		} else {
+			verbRun, verbDone = "Listing available agents", "Listed available agents"
+		}
+		if ag := strings.TrimSpace(jsonStringField(unwrappedArgs, "agent")); ag != "" {
+			obj = ag
+		} else if ag := extractJSONField(e.Text, "agent"); ag != "" {
+			obj = ag
+		}
+	case vortexTool == "subagent_status":
+		icon = kubai.Bot()
+		if zh {
+			verbRun, verbDone = "正在查看子智能体状态", "查看子智能体状态"
+		} else {
+			verbRun, verbDone = "Checking subagent status", "Checked subagent status"
+		}
+	case vortexTool == "subagent_wait":
+		icon = kubai.Clock()
+		if zh {
+			verbRun, verbDone = "正在等待子智能体完成", "等待子智能体完成"
+		} else {
+			verbRun, verbDone = "Waiting for subagent", "Waited for subagent"
+		}
+	case vortexTool == "subagent_cancel":
+		icon = kubai.GitFork()
+		if zh {
+			verbRun, verbDone = "正在终止子智能体", "终止子智能体"
+		} else {
+			verbRun, verbDone = "Cancelling subagent", "Cancelled subagent"
+		}
+	case vortexTool == "thread_list" || strings.Contains(low, "thread_list"):
 		icon = kubai.Users()
 		if zh {
 			verbRun, verbDone = "正在查看同项目会话", "查看同项目会话"
 		} else {
 			verbRun, verbDone = "Listing project sessions", "Listed project sessions"
 		}
-	case strings.Contains(low, "session_claim_files"):
+	case vortexTool == "session_claim_files" || strings.Contains(low, "session_claim_files"):
 		icon = kubai.Lock()
 		if zh {
 			verbRun, verbDone = "正在锁定编辑文件", "锁定编辑文件"
@@ -1642,14 +1683,14 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 			verbRun, verbDone = "Claiming files", "Claimed files"
 		}
 		obj = truncateInline(extractJSONField(e.Text, "note"), 32)
-	case strings.Contains(low, "session_release_files"):
+	case vortexTool == "session_release_files" || strings.Contains(low, "session_release_files"):
 		icon = kubai.Unlock()
 		if zh {
 			verbRun, verbDone = "正在释放文件锁", "释放文件锁"
 		} else {
 			verbRun, verbDone = "Releasing file claims", "Released file claims"
 		}
-	case strings.Contains(low, "message_send"):
+	case vortexTool == "message_send" || strings.Contains(low, "message_send"):
 		icon = kubai.MessageSquare()
 		if zh {
 			verbRun, verbDone = "正在向协作会话发消息", "向协作会话发消息"
@@ -1657,7 +1698,7 @@ func (s *desktop) classifyVortexCollabMCPTool(title string, e domain.Entry, runn
 			verbRun, verbDone = "Messaging peer session", "Messaged peer session"
 		}
 		obj = truncateInline(extractJSONField(e.Text, "text"), 32)
-	case strings.Contains(low, "session_messages"):
+	case vortexTool == "session_messages" || strings.Contains(low, "session_messages"):
 		icon = kubai.Inbox()
 		if zh {
 			verbRun, verbDone = "正在读取协作消息", "读取协作消息"

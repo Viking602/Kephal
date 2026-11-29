@@ -190,14 +190,14 @@ func TestCodexFileCitationStreamingNeverLeaksRawDirectiveAndRendersLink(t *testi
 			end++
 		}
 		v.history[1].Text = full[:end]
-		s.timelineCache.rows = nil
+		s.session(s.selected).timelineCache.rows = nil
 		tt.Advance(7 * time.Millisecond)
 		assertNoRawDirective("streaming")
 	}
 
 	v.history[1].Status = "completed"
 	s.snapshot.Runs[0].State = domain.Completed
-	s.timelineCache.rows = nil
+	s.session(s.selected).timelineCache.rows = nil
 	for frame := 0; frame < 180; frame++ {
 		tt.Advance(7 * time.Millisecond)
 		assertNoRawDirective("settling")

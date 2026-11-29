@@ -252,6 +252,8 @@ const dagCanvasHTML = `<!doctype html>
             <option value="claude">Claude Code</option>
             <option value="codex">OpenAI Codex</option>
             <option value="agy">Antigravity AGY</option>
+            <option value="pi">Pi</option>
+            <option value="dim">DimAgent</option>
             <option value="shell">Shell / 脚本 (无 AI)</option>
             <option value="mude-1.0">Mu (mude 1.0)</option>
             <option value="openjev-9b">OpenJev-9B</option>
@@ -368,6 +370,8 @@ const dagCanvasHTML = `<!doctype html>
               <option value="claude">Claude Code</option>
               <option value="codex">OpenAI Codex</option>
               <option value="agy">Antigravity (AGY)</option>
+              <option value="pi">Pi</option>
+              <option value="dim">DimAgent</option>
               <option value="mude-1.0">Mu (mude 1.0)</option>
               <option value="human">Human</option>
             </select>

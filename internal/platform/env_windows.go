@@ -118,6 +118,7 @@ func FreshPathDirs() []string {
 			filepath.Join(home, ".local", "bin"),
 			filepath.Join(home, ".antigravity", "bin"),
 			filepath.Join(home, ".gemini", "antigravity-cli", "bin"),
+			filepath.Join(home, ".pi", "agent", "bin"),
 			filepath.Join(home, ".claude", "local"),
 			filepath.Join(home, ".cargo", "bin"),
 			filepath.Join(home, "scoop", "shims"),

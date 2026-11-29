@@ -1,0 +1,582 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+
+	"vortex/internal/domain"
+	agent "vortex/internal/runtime"
+)
+
+// FetchProviderModelsParams parameterizes the `providers.fetch_models` RPC.
+type FetchProviderModelsParams struct {
+	API     domain.ProviderAPI `json:"api"`
+	BaseURL string             `json:"base_url"`
+	APIKey  string             `json:"api_key,omitempty"`
+	Headers map[string]string  `json:"headers,omitempty"`
+}
+
+// FetchProviderModelsResult returns models discovered from a remote provider's `/models` endpoint.
+type FetchProviderModelsResult struct {
+	Models []domain.CustomModelEntry `json:"models,omitempty"`
+	Error  string                    `json:"error,omitempty"`
+}
+
+// TestProviderConnectionParams parameterizes the `providers.test_connection` RPC.
+type TestProviderConnectionParams struct {
+	API       domain.ProviderAPI `json:"api"`
+	BaseURL   string             `json:"base_url"`
+	APIKey    string             `json:"api_key,omitempty"`
+	Headers   map[string]string  `json:"headers,omitempty"`
+	TestModel string             `json:"test_model,omitempty"`
+}
+
+// TestProviderConnectionResult summarizes live endpoint connectivity and latency.
+type TestProviderConnectionResult struct {
+	OK          bool   `json:"ok"`
+	LatencyMs   int64  `json:"latency_ms"`
+	ModelCount  int    `json:"model_count,omitempty"`
+	SampleModel string `json:"sample_model,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+var providerFetchClient = &http.Client{Timeout: 12 * time.Second}
+
+func (a *App) fetchProviderModels(ctx context.Context, p FetchProviderModelsParams) FetchProviderModelsResult {
+	return FetchProviderModels(ctx, p)
+}
+
+func (a *App) testProviderConnection(ctx context.Context, p TestProviderConnectionParams) TestProviderConnectionResult {
+	return TestProviderConnection(ctx, p)
+}
+
+// TestProviderConnection verifies endpoint reachability and credentials (similar to Cindy's
+// Step-2 "Test connection" action) against the provider's `/models` listing endpoint.
+func TestProviderConnection(ctx context.Context, p TestProviderConnectionParams) TestProviderConnectionResult {
+	started := time.Now()
+	if domain.IsUnsupportedProviderAPI(p.API) {
+		return TestProviderConnectionResult{Error: fmt.Sprintf("Protocol %q is not supported by any registered runtime.", p.API)}
+	}
+	res := FetchProviderModels(ctx, FetchProviderModelsParams{
+		API:     p.API,
+		BaseURL: p.BaseURL,
+		APIKey:  p.APIKey,
+		Headers: p.Headers,
+	})
+	elapsed := max(int64(1), time.Since(started).Milliseconds())
+	if res.Error != "" {
+		return TestProviderConnectionResult{
+			OK:        false,
+			LatencyMs: elapsed,
+			Error:     res.Error,
+		}
+	}
+	sample := ""
+	if len(res.Models) > 0 {
+		sample = res.Models[0].ID
+	}
+	return TestProviderConnectionResult{
+		OK:          true,
+		LatencyMs:   elapsed,
+		ModelCount:  len(res.Models),
+		SampleModel: sample,
+	}
+}
+
+// FetchProviderModels queries an OpenAI-compatible, Anthropic, or Google Gemini `/models`
+// endpoint and converts discovered models into CustomModelEntry items ready for selection.
+func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) FetchProviderModelsResult {
+	baseURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+	if baseURL == "" {
+		return FetchProviderModelsResult{Error: "Base URL is required."}
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return FetchProviderModelsResult{Error: "Base URL must be a valid http:// or https:// URL."}
+	}
+
+	if domain.IsUnsupportedProviderAPI(p.API) {
+		return FetchProviderModelsResult{Error: fmt.Sprintf("Protocol %q is not supported by any registered runtime.", p.API)}
+	}
+	api := domain.NormalizeProviderAPI(p.API)
+	apiKey := agent.ResolveAPIKeyRef(p.APIKey, os.Environ())
+
+	var endpoint string
+	switch api {
+	case domain.ProviderAPIGoogle:
+		endpoint = baseURL + "/models"
+		if apiKey != "" {
+			sep := "?"
+			if strings.Contains(endpoint, "?") {
+				sep = "&"
+			}
+			endpoint += sep + "key=" + url.QueryEscape(apiKey)
+		}
+	case domain.ProviderAPIAnthropic:
+		if strings.HasSuffix(strings.ToLower(baseURL), "/v1") {
+			endpoint = baseURL + "/models"
+		} else {
+			endpoint = baseURL + "/v1/models"
+		}
+	case domain.ProviderAPIMagpie:
+		root := domain.MagpieBaseRootURL(baseURL)
+		if root == "" {
+			return FetchProviderModelsResult{Error: "Base URL is required."}
+		}
+		endpoint = root + "/v1/models"
+		apiKey = domain.ResolveMagpieAuthToken(apiKey, "vortex")
+	default:
+		endpoint = baseURL + "/models"
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return FetchProviderModelsResult{Error: err.Error()}
+	}
+	req.Header.Set("Accept", "application/json")
+	switch api {
+	case domain.ProviderAPIGoogle:
+		// API key passed via query parameter above.
+	case domain.ProviderAPIAnthropic:
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if apiKey != "" {
+			req.Header.Set("x-api-key", apiKey)
+		}
+	default:
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	for k, v := range p.Headers {
+		kk := strings.TrimSpace(k)
+		if kk != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(kk, strings.TrimSpace(v))
+		}
+	}
+
+	resp, err := providerFetchClient.Do(req)
+	if err != nil {
+		return FetchProviderModelsResult{Error: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return FetchProviderModelsResult{Error: err.Error()}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 220 {
+			msg = msg[:220] + "…"
+		}
+		if msg == "" {
+			msg = resp.Status
+		}
+		return FetchProviderModelsResult{Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)}
+	}
+
+	models, parseErr := parseFetchedModels(api, body)
+	if parseErr != nil {
+		return FetchProviderModelsResult{Error: parseErr.Error()}
+	}
+	if len(models) == 0 {
+		if api == domain.ProviderAPIMagpie {
+			return FetchProviderModelsResult{Error: "Magpie is reachable, but no models are currently enabled in Magpie."}
+		}
+		return FetchProviderModelsResult{Error: "Endpoint returned no models."}
+	}
+	return FetchProviderModelsResult{Models: models}
+}
+
+func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomModelEntry, error) {
+	seen := make(map[string]bool)
+	var all []domain.CustomModelEntry
+	var filtered []domain.CustomModelEntry
+
+	add := func(id, name string, ctxWin, maxTok int64, reasonOverride, visionOverride *bool) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		low := strings.ToLower(id)
+		if seen[low] {
+			return
+		}
+		seen[low] = true
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = id
+		}
+		if ctxWin <= 0 {
+			ctxWin = domain.InferModelContextWindow("pi", id)
+		}
+		reasoning := inferModelReasoning(id)
+		if reasonOverride != nil {
+			reasoning = *reasonOverride
+		}
+		vision := inferModelVision(id)
+		if visionOverride != nil {
+			vision = *visionOverride
+		}
+		entry := domain.CustomModelEntry{
+			ID:            id,
+			Name:          name,
+			Enabled:       true,
+			Reasoning:     reasoning,
+			ContextWindow: ctxWin,
+			MaxTokens:     maxTok,
+			InputImages:   vision,
+		}
+		all = append(all, entry)
+		if !isNonChatUtilityModel(low) {
+			filtered = append(filtered, entry)
+		}
+	}
+
+	switch api {
+	case domain.ProviderAPIGoogle:
+		var doc struct {
+			Models []struct {
+				Name                       string   `json:"name"`
+				DisplayName                string   `json:"displayName"`
+				InputTokenLimit            int64    `json:"inputTokenLimit"`
+				OutputTokenLimit           int64    `json:"outputTokenLimit"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
+		}
+		if err := json.Unmarshal(body, &doc); err != nil {
+			return nil, fmt.Errorf("failed to parse Gemini models response: %w", err)
+		}
+		for _, m := range doc.Models {
+			if len(m.SupportedGenerationMethods) > 0 && !containsStringFold(m.SupportedGenerationMethods, "generateContent") {
+				continue
+			}
+			id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
+			add(id, m.DisplayName, m.InputTokenLimit, m.OutputTokenLimit, nil, nil)
+		}
+	default:
+		var doc struct {
+			Data []struct {
+				ID              string   `json:"id"`
+				Name            string   `json:"name"`
+				DisplayName     string   `json:"display_name"`
+				MagpieLabel     string   `json:"magpie_label"`
+				ContextLength   int64    `json:"context_length"`
+				ContextWindow   int64    `json:"context_window"`
+				MaxOutputTokens int64    `json:"max_output_tokens"`
+				Reasoning       *bool    `json:"reasoning"`
+				ReasoningLevels []string `json:"reasoning_levels"`
+				Modalities      *struct {
+					Input []string `json:"input"`
+				} `json:"modalities"`
+			} `json:"data"`
+			Models []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"models"`
+		}
+		if err := json.Unmarshal(body, &doc); err != nil {
+			return nil, fmt.Errorf("failed to parse models response: %w", err)
+		}
+		for _, m := range doc.Data {
+			name := strings.TrimSpace(m.MagpieLabel)
+			if name == "" {
+				name = strings.TrimSpace(m.DisplayName)
+			}
+			if name == "" {
+				name = strings.TrimSpace(m.Name)
+			}
+			ctxWin := m.ContextWindow
+			if ctxWin <= 0 {
+				ctxWin = m.ContextLength
+			}
+			var reasonOverride *bool
+			if m.Reasoning != nil {
+				r := *m.Reasoning || len(m.ReasoningLevels) > 0
+				reasonOverride = &r
+			} else if len(m.ReasoningLevels) > 0 {
+				r := true
+				reasonOverride = &r
+			}
+			var visionOverride *bool
+			if m.Modalities != nil && len(m.Modalities.Input) > 0 {
+				v := containsStringFold(m.Modalities.Input, "image")
+				visionOverride = &v
+			}
+			add(m.ID, name, ctxWin, m.MaxOutputTokens, reasonOverride, visionOverride)
+		}
+		if len(doc.Data) == 0 {
+			for _, m := range doc.Models {
+				id := strings.TrimSpace(m.ID)
+				if id == "" {
+					id = strings.TrimSpace(m.Name)
+				}
+				add(id, m.Name, 0, 0, nil, nil)
+			}
+		}
+	}
+
+	result := filtered
+	if len(result) == 0 {
+		result = all
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if api == domain.ProviderAPIMagpie {
+			gi := strings.HasPrefix(strings.ToLower(result[i].ID), "group/")
+			gj := strings.HasPrefix(strings.ToLower(result[j].ID), "group/")
+			if gi != gj {
+				return gi
+			}
+		}
+		return strings.ToLower(result[i].ID) < strings.ToLower(result[j].ID)
+	})
+	return result, nil
+}
+
+func containsStringFold(list []string, target string) bool {
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonChatUtilityModel(lowID string) bool {
+	for _, kw := range []string{
+		"embedding", "embed-", "whisper", "tts-", "dall-e", "gpt-image",
+		"moderation", "rerank", "babbage", "davinci", "transcribe", "realtime", "audio-preview",
+	} {
+		if strings.Contains(lowID, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferModelReasoning(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	for _, kw := range []string{
+		"gpt-5", "o1", "o3", "o4", "codex", "reasoner", "deepseek-r1", "r1-",
+		"thinking", "qwq", "claude-3-7", "claude-3.7", "claude-sonnet-4", "claude-opus-4",
+		"claude-haiku-4", "gemini-2.5", "gemini-3", "grok-3-mini", "grok-4",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferModelVision(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	for _, kw := range []string{
+		"gpt-4o", "gpt-4.1", "gpt-5", "codex", "claude-", "gemini-", "grok-4", "grok-2-vision", "vision", "-vl", "vl-",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func envVarsAsStrings(vars []domain.EnvVar) []string {
+	if len(vars) == 0 {
+		return nil
+	}
+	out := append([]string(nil), os.Environ()...)
+	for _, kv := range vars {
+		k := strings.TrimSpace(kv.Key)
+		if k != "" {
+			out = append(out, k+"="+kv.Value)
+		}
+	}
+	return out
+}
+
+func modelProvidersChanged(prev, next domain.RuntimeSettings) bool {
+	if prev.IsCodexPiBridgeEnabled() != next.IsCodexPiBridgeEnabled() {
+		return true
+	}
+	a, _ := json.Marshal(prev.ModelProviders)
+	b, _ := json.Marshal(next.ModelProviders)
+	return string(a) != string(b)
+}
+
+func (a *App) cachedNativeCodexModels() []domain.ModelInfo {
+	a.probeMu.Lock()
+	var probed []domain.ModelInfo
+	if entry, ok := a.probeCache["codex"]; ok {
+		probed = append([]domain.ModelInfo(nil), entry.info.Models...)
+	}
+	a.probeMu.Unlock()
+	if native := agent.FilterNativeCodexModels(probed); len(native) > 0 {
+		return native
+	}
+	home, _ := os.UserHomeDir()
+	return agent.ReadCodexCachedModels(home, a.dataDir)
+}
+
+// enrichRuntimeCatalog overlays synced Codex models (for runtimes declaring SupportsCodexSync)
+// and user-configured custom model providers dynamically according to runtime capabilities.
+func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSettings, codexModels []domain.ModelInfo, homeDir, dataDir string) agent.Info {
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	cap, ok := domain.RuntimeCustomProviderCap(rt)
+	if !ok || len(cap.SupportedAPIs) == 0 {
+		return info
+	}
+	models := append([]domain.ModelInfo(nil), info.Models...)
+	idxByID := make(map[string]int, len(models))
+	for i, m := range models {
+		idxByID[strings.ToLower(strings.TrimSpace(m.ID))] = i
+	}
+	upsertModel := func(m domain.ModelInfo, preferIncoming bool) {
+		key := strings.ToLower(strings.TrimSpace(m.ID))
+		if key == "" {
+			return
+		}
+		if idx, exists := idxByID[key]; exists {
+			if preferIncoming {
+				m.IsDefault = models[idx].IsDefault
+				models[idx] = m
+			}
+			return
+		}
+		idxByID[key] = len(models)
+		models = append(models, m)
+	}
+
+	if cap.ConfigMode == domain.ProviderConfigModelsJSON && !domain.ProviderAPISupportsRuntime(domain.ProviderAPIAnthropic, rt) {
+		// Strip disallowed anthropic/* models for file-based catalogs whose runtime does not accept Anthropic.
+		filtered := models[:0]
+		clear(idxByID)
+		for _, m := range models {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "anthropic/") {
+				continue
+			}
+			idxByID[strings.ToLower(strings.TrimSpace(m.ID))] = len(filtered)
+			filtered = append(filtered, m)
+		}
+		models = filtered
+	}
+
+	if cap.SupportsCodexSync && settings.IsCodexPiBridgeEnabled() {
+		codexEnv := envVarsAsStrings(settings.ConfigFor("codex").Env)
+		codexAuth := agent.ReadCodexHostAuth(homeDir, codexEnv)
+		if codexAuth.Authenticated() {
+			native := agent.FilterNativeCodexModels(codexModels)
+			if len(native) == 0 {
+				native = agent.ReadCodexCachedModels(homeDir, dataDir)
+			}
+			if len(native) == 0 {
+				native = agent.FallbackCodexModelsForPi()
+			}
+			for _, bm := range agent.CodexModelsForPiBridge(native, codexAuth) {
+				upsertModel(bm, false)
+			}
+			allowSubPlan := domain.RuntimeSupportsSubscriptionQuota(rt)
+			if codexAuth.HasOAuth {
+				if info.Account == nil || !info.Account.LoggedIn {
+					plan := ""
+					if allowSubPlan {
+						plan = codexAuth.Plan
+					}
+					info.Account = &agent.AccountInfo{
+						LoggedIn:   true,
+						AuthMethod: "codex_bridge",
+						Email:      codexAuth.Email,
+						Plan:       plan,
+						Workspace:  codexAuth.Workspace,
+					}
+				} else {
+					acc := *info.Account
+					if acc.AuthMethod == "" || acc.AuthMethod == "oauth" || acc.AuthMethod == rt {
+						acc.AuthMethod = "codex_bridge"
+					}
+					if acc.Email == "" && codexAuth.Email != "" {
+						acc.Email = codexAuth.Email
+					}
+					if !allowSubPlan {
+						acc.Plan = ""
+					} else if acc.Plan == "" || strings.EqualFold(strings.TrimSpace(acc.Plan), "openai-codex") {
+						acc.Plan = codexAuth.Plan
+					}
+					if acc.Workspace == "" && codexAuth.Workspace != "" {
+						acc.Workspace = codexAuth.Workspace
+					}
+					info.Account = &acc
+				}
+			} else if codexAuth.APIKey != "" {
+				if info.Account == nil || !info.Account.LoggedIn {
+					plan := ""
+					if allowSubPlan {
+						plan = "OpenAI"
+					}
+					info.Account = &agent.AccountInfo{
+						LoggedIn:   true,
+						AuthMethod: "openai_api_key",
+						Plan:       plan,
+					}
+				}
+			}
+		}
+	}
+
+	for _, p := range settings.ModelProviders {
+		if domain.IsUnsupportedProviderAPI(p.API) {
+			continue
+		}
+		norm := p.Clone()
+		for _, m := range norm.EnabledModelsForRuntime(rt) {
+			upsertModel(m.ToModelInfo(norm, rt), true)
+		}
+	}
+
+	// If an eligible runtime has enabled custom providers configured while no CLI OAuth is active, reflect that cleanly.
+	if info.Account == nil || !info.Account.LoggedIn {
+		for _, p := range settings.ModelProviders {
+			if !domain.IsUnsupportedProviderAPI(p.API) && len(p.Clone().EnabledModelsForRuntime(rt)) > 0 {
+				info.Account = &agent.AccountInfo{
+					LoggedIn:   true,
+					AuthMethod: "custom_providers",
+				}
+				break
+			}
+		}
+	}
+
+	if !domain.RuntimeSupportsSubscriptionQuota(rt) && info.Account != nil && info.Account.Plan != "" {
+		acc := *info.Account
+		acc.Plan = ""
+		info.Account = &acc
+	}
+
+	info.Models = models
+	return info
+}
+
+func enrichRuntimeMap(in map[string]agent.Info, settings domain.RuntimeSettings, homeDir, dataDir string) map[string]agent.Info {
+	if len(in) == 0 {
+		return in
+	}
+	var codexModels []domain.ModelInfo
+	if c, ok := in["codex"]; ok {
+		codexModels = agent.FilterNativeCodexModels(c.Models)
+	}
+	out := make(map[string]agent.Info, len(in))
+	for k, v := range in {
+		out[k] = enrichRuntimeCatalog(k, v, settings, codexModels, homeDir, dataDir)
+	}
+	return out
+}

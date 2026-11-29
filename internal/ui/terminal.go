@@ -231,50 +231,130 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 			pv.terminalIssue = ""
 		}
 
-		if pv.terminal == nil {
-			termEmptyHint := s.tr("Session terminal runs inside this project directory.")
-			if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
-				termEmptyHint = s.tr("Session terminal runs inside this worktree.")
+		// Prevent mounting a single *terminal.Terminal in both the bottom drawer and
+		// the right workspace panel simultaneously (which would fight over PTY resize).
+		if s.prefs.ShowWorkspace && s.page == wsPageTerminal {
+			ui.Column(c.Key("bottom-terminal-docked-right")).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
+				ui.Icon(c, kubai.SquareTerminal()).FontSize(20).TextColor(p.TextSubtle)
+				ui.Text(c, s.tr("Terminal is open in the right panel.")).FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
+				lobeBtn(c, p, "bottom-terminal-reclaim", s.tr("Move to bottom"), btnOpts{
+					Variant: action.Default,
+					Size:    ltheme.Small,
+					Icon:    kubai.PanelBottom(),
+				}).OnClick(func() {
+					s.closeWorkspaceTab(wsPageTerminal)
+					s.prefs.ShowChecks = true
+					s.prefs.BottomTab = 1
+					if t.ID != "" {
+						s.tryAttachTerminal(t.ID)
+					}
+				})
+			})
+			return
+		}
+
+		s.terminalBody(c, p, t, pv, "terminal-view", compact)
+	})
+}
+
+func (s *desktop) terminalBody(c *ui.Context, p palette, t domain.Thread, pv *panelView, viewKey string, compact bool) {
+	if pv.terminal == nil {
+		termEmptyHint := s.tr("Session terminal runs inside this project directory.")
+		if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
+			termEmptyHint = s.tr("Session terminal runs inside this worktree.")
+		}
+		ui.Column(c).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
+			if p.Nebula {
+				ui.Box(c).Size(40, 40).Radius(12).Center().Background(p.Surface).Border(1, p.Border).Children(func() {
+					ui.Icon(c, kubai.Terminal()).FontSize(19).TextColor(p.Accent)
+				})
+				ui.Text(c, termEmptyHint).
+					FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
+				nebulaGradientButton(c, p, viewKey+"-open", s.tr("Open terminal"), kubai.Terminal(), 28, !s.connected || pv.terminalBusy, func() {
+					s.openTerminal(t.ID)
+				})
+			} else {
+				ui.Icon(c, kubai.Terminal()).FontSize(22).TextColor(p.TextSubtle)
+				ui.Text(c, termEmptyHint).
+					FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
+				lobeBtn(c, p, viewKey+"-open", s.tr("Open terminal"), btnOpts{
+					Variant:  action.Primary,
+					Size:     ltheme.Small,
+					Icon:     kubai.Terminal(),
+					Loading:  pv.terminalBusy,
+					Disabled: !s.connected,
+				}).OnClick(func() { s.openTerminal(t.ID) })
 			}
-			ui.Column(c).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
+		})
+		return
+	}
+	if pv.terminalThemeKey != s.prefs.Theme {
+		lt, dt := terminalThemes(s.prefs.Theme, c.Preferences())
+		pv.terminal.SetTheme(lt, dt)
+		pv.terminalThemeKey = s.prefs.Theme
+	}
+	if pv.terminalFontKey != p.CodeFont {
+		pv.terminal.SetFont(terminal.Font{Family: p.CodeFont})
+		pv.terminalFontKey = p.CodeFont
+	}
+	view := terminal.View(c.Key(viewKey), pv.terminal).FillWidth()
+	if compact {
+		view.Height(180)
+	} else {
+		view.Grow(1).MinHeight(0)
+	}
+}
+
+// terminalPanel renders the integrated session terminal inside the right workspace panel.
+func (s *desktop) terminalPanel(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
+	if pv.terminalIssue != "" {
+		s.pushErrorToast(pv.terminalIssue)
+		pv.terminalIssue = ""
+	}
+	proj := s.projectFor(t.ProjectID)
+	ui.Column(c.Key("ws-terminal-panel-"+t.ID)).Fill().Grow(1).MinWidth(0).MinHeight(0).Children(func() {
+		ui.Row(c.Key("ws-terminal-header")).FillWidth().Height(36).Padding(0, 12).Gap(8).
+			AlignItems(ui.Center).Shrink(0).
+			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).Children(func() {
+			if branch := displayThreadBranch(t, proj); branch != "" {
+				pill := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center)
 				if p.Nebula {
-					ui.Box(c).Size(40, 40).Radius(12).Center().Background(p.Surface).Border(1, p.Border).Children(func() {
-						ui.Icon(c, kubai.Terminal()).FontSize(19).TextColor(p.Accent)
-					})
-					ui.Text(c, termEmptyHint).
-						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
-					nebulaGradientButton(c, p, "terminal-open", s.tr("Open terminal"), kubai.Terminal(), 28, !s.connected || pv.terminalBusy, func() {
-						s.openTerminal(t.ID)
+					pill.Background(p.Surface).Border(1, p.BorderSubtle)
+				}
+				pill.Children(func() {
+					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Accent)
+					ui.Text(c, branch).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(180)
+				})
+			}
+			if pv.terminal != nil {
+				feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeSuccess, Text: s.tr("Attached")}, nil).FontSize(11).AlignSelf(ui.Center)
+			}
+			ui.Spacer(c)
+			if pv.terminal != nil {
+				if p.Nebula {
+					nebulaDangerButton(c, p, "ws-terminal-stop", s.tr("Stop terminal"), kubai.Square(), 24, false, false, func() {
+						s.stopTerminal(t.ID, pv)
 					})
 				} else {
-					ui.Icon(c, kubai.Terminal()).FontSize(22).TextColor(p.TextSubtle)
-					ui.Text(c, termEmptyHint).
-						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
-					lobeBtn(c, p, "terminal-open", s.tr("Open terminal"), btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Small,
-						Icon:     kubai.Terminal(),
-						Loading:  pv.terminalBusy,
-						Disabled: !s.connected,
-					}).OnClick(func() { s.openTerminal(t.ID) })
+					lobeBtn(c, p, "ws-terminal-stop", s.tr("Stop terminal"), btnOpts{
+						Variant: action.Default,
+						Size:    ltheme.Small,
+						Icon:    kubai.Square(),
+						Danger:  true,
+					}).OnClick(func() { s.stopTerminal(t.ID, pv) })
 				}
-			})
-		} else {
-			if pv.terminalThemeKey != s.prefs.Theme {
-				lt, dt := terminalThemes(s.prefs.Theme, c.Preferences())
-				pv.terminal.SetTheme(lt, dt)
-				pv.terminalThemeKey = s.prefs.Theme
 			}
-			if pv.terminalFontKey != p.CodeFont {
-				pv.terminal.SetFont(terminal.Font{Family: p.CodeFont})
-				pv.terminalFontKey = p.CodeFont
-			}
-			view := terminal.View(c.Key("terminal-view"), pv.terminal).FillWidth()
-			if compact {
-				view.Height(180)
-			} else {
-				view.Grow(1).MinHeight(0)
-			}
-		}
+			toolbarIconBtn(c, p, "ws-terminal-move-bottom", s.tr("Move to bottom"), "", kubai.PanelBottom(), false, false).
+				OnClick(func() {
+					s.closeWorkspaceTab(wsPageTerminal)
+					s.prefs.ShowChecks = true
+					s.prefs.BottomTab = 1
+					if t.ID != "" {
+						s.tryAttachTerminal(t.ID)
+					}
+				})
+		})
+
+		s.terminalBody(c, p, t, pv, "ws-terminal-view-"+t.ID, false)
 	})
 }

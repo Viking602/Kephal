@@ -379,9 +379,10 @@ func (s *desktop) expandableCenteredEventDivider(
 			ui.Row(c).Height(26).Padding(0, 10).Gap(6).Radius(999).AlignItems(ui.Center).
 				Shrink(1).MinWidth(0).MaxWidth(620).
 				Background(pillBg).Border(1, p.BorderSubtle).Transition(p.Transition).Children(func() {
-				iconEl := ui.Icon(c, ic).FontSize(12).TextColor(icCol).Shrink(0)
 				if spinIcon {
-					iconEl.Rotate(iconEl.Loop(key+"/spin", 1100*time.Millisecond, ui.Linear) * 360)
+					paintSpinningIcon(c, key+"/spin", ic, 12, 12, icCol, 1100*time.Millisecond, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
+				} else {
+					ui.Icon(c, ic).FontSize(12).TextColor(icCol).Shrink(0)
 				}
 				ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
 				dividerDot(c, p)
@@ -573,9 +574,15 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 		hk := parseHookEntry(e)
 		stage := hookStageLabel(hk.eventName, hk.handler, zh)
 		if hk.failed {
-			label := "Hook blocked"
+			label := "Hook failed"
 			if zh {
-				label = "钩子拦截"
+				label = "钩子执行失败"
+			}
+			if hk.blocked {
+				label = "Hook blocked"
+				if zh {
+					label = "钩子拦截"
+				}
 			}
 			if stage != "" {
 				label += " · " + stage
@@ -633,10 +640,10 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			return
 		}
 		s.centeredEventDivider(c, p, "ev-st-"+e.ID, func() {
+			rm := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 			if running {
-				sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-				sp.Rotate(sp.Loop("st-spin", 1100*time.Millisecond, ui.Linear) * 360)
-				liveText(c, "ev-st-lbl-"+e.ID, label, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
+				paintSpinningIcon(c, "st-spin-"+e.ID, kubai.LoaderCircle(), 12, 12, p.TextMuted, 1100*time.Millisecond, rm)
+				liveText(c, "ev-st-lbl-"+e.ID, label, true, rm).
 					FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 			} else {
 				ui.Icon(c, kubai.Sparkles()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
@@ -708,9 +715,10 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 	isMultiLine := strings.Contains(msgText, "\n") || resultDisplayWidth(msgText) > 76
 	if !isMultiLine {
 		s.centeredEventDivider(c, p, "diag-"+e.ID, func() {
-			iconEl := ui.Icon(c, ic).FontSize(12).TextColor(toneCol).Shrink(0)
 			if spinIcon {
-				iconEl.Rotate(iconEl.Loop("diag-spin", 1100*time.Millisecond, ui.Linear) * 360)
+				paintSpinningIcon(c, "diag-spin-"+e.ID, ic, 12, 12, toneCol, 1100*time.Millisecond, reduceMotion)
+			} else {
+				ui.Icon(c, ic).FontSize(12).TextColor(toneCol).Shrink(0)
 			}
 			ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
 			dividerDot(c, p)
@@ -740,10 +748,10 @@ func (s *desktop) expandableQuietEventRow(c *ui.Context, p palette, v *sessionVi
 			tr.Disabled(true)
 		}
 		tr.Children(func() {
+			rm := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 			if running {
-				sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(12.5).TextColor(icCol).Shrink(0)
-				sp.Rotate(sp.Loop("qev-spin", 1100*time.Millisecond, ui.Linear) * 360)
-				liveText(c, key+"/live-lbl", label, true, c.Preferences().ReduceMotion || s.prefs.ReduceMotion).
+				paintSpinningIcon(c, key+"/qev-spin", kubai.LoaderCircle(), 13, 12.5, icCol, 1100*time.Millisecond, rm)
+				liveText(c, key+"/live-lbl", label, true, rm).
 					FontSize(12).FontWeight(480).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0)
 			} else {
 				ui.Icon(c, ic).FontSize(12.5).TextColor(icCol).Shrink(0)
@@ -774,6 +782,7 @@ type parsedHookEvent struct {
 	message    string
 	running    bool
 	failed     bool
+	blocked    bool
 }
 
 type hookStageSummary struct {
@@ -797,19 +806,15 @@ func isHookEntry(e domain.Entry) bool {
 }
 
 func isHookFailed(e domain.Entry) bool {
-	if strings.EqualFold(strings.TrimSpace(e.Status), "failed") {
-		return true
-	}
-	obj, _ := splitLeadingJSONObject(e.Text)
-	st := strings.ToLower(strings.TrimSpace(jsonStringField(obj, "status")))
-	return st == "failed" || st == "error" || st == "blocked"
+	return parseHookEntry(e).failed
 }
 
 func parseHookEntry(e domain.Entry) parsedHookEvent {
 	obj, trailing := splitLeadingJSONObject(e.Text)
 	stLow := strings.ToLower(strings.TrimSpace(e.Status))
 	jsonSt := strings.ToLower(strings.TrimSpace(jsonStringField(obj, "status")))
-	failed := stLow == "failed" || jsonSt == "failed" || jsonSt == "error" || jsonSt == "blocked"
+	blocked := stLow == "blocked" || jsonSt == "blocked"
+	failed := blocked || stLow == "failed" || stLow == "error" || jsonSt == "failed" || jsonSt == "error"
 	running := !failed && (stLow == "inprogress" || stLow == "running" || jsonSt == "running")
 	return parsedHookEvent{
 		eventName:  strings.TrimSpace(jsonStringField(obj, "eventName")),
@@ -818,6 +823,7 @@ func parseHookEntry(e domain.Entry) parsedHookEvent {
 		message:    strings.TrimSpace(runtimeEventMessage(obj, trailing)),
 		running:    running,
 		failed:     failed,
+		blocked:    blocked,
 	}
 }
 
@@ -1010,8 +1016,7 @@ func (s *desktop) turnHooks(c *ui.Context, p palette, key string, entries []doma
 
 	btn.Children(func() {
 		if active && !reduceMotion {
-			sp := ui.Icon(c, kubai.LoaderCircle()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
-			sp.Rotate(sp.Loop("hk-spin", 1100*time.Millisecond, ui.Linear) * 360)
+			paintSpinningIcon(c, key+"/hk-spin", kubai.LoaderCircle(), 11, 11, fg, 1100*time.Millisecond, false)
 		} else {
 			ui.Icon(c, kubai.Zap()).Size(11, 11).FontSize(11).TextColor(fg).Shrink(0)
 		}
@@ -1122,10 +1127,10 @@ func (s *desktop) renderHookInspectorPopover(
 	}
 	ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
 		width, height := c.Size()
-		panel.AttachTo(anchor, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 6, 0).
+		panel.AttachTo(anchor, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 6, 0).AttachedOrigin().
 			Width(min(372, max(240, width-24))).Radius(14).Clip().
 			Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 14, 34, 0, liquidGlassShadow(p))
+			Shadow(0, 14, 34, 0, liquidGlassShadow(p)).Transition(s.upwardPopupTransition(c))
 
 		ui.Column(c).FillWidth().Children(func() {
 			// Popover header: summary count, aggregate duration, and status pill

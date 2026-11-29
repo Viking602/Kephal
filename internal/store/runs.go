@@ -57,7 +57,7 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 		if r.Kind == "agent" {
 			e := domain.Entry{
 				Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
-				Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments, Skills: r.Skills,
+				Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments, Skills: r.Skills, Delegations: r.Delegations,
 			}
 			if err := put(tx, e, `INSERT INTO timeline(id,thread_id,seq,data) VALUES(?,?,?,?)
 				ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,data=excluded.data`, e.ID, t.ID, e.Seq); err != nil {
@@ -407,6 +407,25 @@ func (c *Command) Steer(runID, entryID, text string) (domain.Run, error) {
 	return r, err
 }
 
+// SteerPeer persists a cross-session collaboration steering message into the active
+// run's timeline before dispatching it to the runtime control channel so status-only
+// runtime acknowledgments preserve the sender title and message body.
+func (c *Command) SteerPeer(runID, entryID, title, text string) (domain.Run, error) {
+	r, err := one[domain.Run](c.tx, "SELECT data FROM runs WHERE id=?", runID)
+	if err != nil {
+		return r, err
+	}
+	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", r.ThreadID)
+	if err != nil {
+		return r, err
+	}
+	if r.State != domain.Running || r.ProviderID == "" || !domain.RuntimeSupportsSteer(t.Runtime) || r.Kind != "agent" || t.TaskID != "" {
+		return r, domain.ErrConflict
+	}
+	err = updateEntry(c.tx, r, "peer", Update{ID: entryID, Kind: "steer", Title: title, Text: text, Status: "dispatching"})
+	return r, err
+}
+
 func (s *Store) ActiveRun(threadID string) (domain.Run, error) {
 	return one[domain.Run](s.db, `SELECT data FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile') ORDER BY ordinal DESC LIMIT 1`, threadID)
 }
@@ -441,6 +460,9 @@ func (c *Command) EditQueued(runID, text string) (domain.Run, error) {
 	}
 	if r.State != domain.Queued || r.Kind != "agent" || r.TaskID != "" {
 		return r, fmt.Errorf("%w: only queued user messages can be edited", domain.ErrConflict)
+	}
+	if strings.TrimSpace(text) == "" && len(r.Delegations) == 0 && len(r.Attachments) == 0 && len(r.Skills) == 0 {
+		return r, fmt.Errorf("%w: message cannot be empty", domain.ErrInvalid)
 	}
 	r.Input = text
 	if err := saveRun(c.tx, r); err != nil {

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -569,6 +570,16 @@ type streamPacer struct {
 	shown       int
 	carry       float64
 	lastAt      time.Time
+	limitSource string
+	limit       int
+}
+
+func (sp *streamPacer) safeEnd(src string) int {
+	if sp.limitSource != src {
+		sp.limitSource = src
+		sp.limit = safeMarkdownStreamEnd(src, true)
+	}
+	return sp.limit
 }
 
 func (sp *streamPacer) step(now time.Time, src string, active, reduceMotion bool) (string, bool) {
@@ -577,6 +588,9 @@ func (sp *streamPacer) step(now time.Time, src string, active, reduceMotion bool
 }
 
 func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMotion, snapNow bool) (string, bool, bool) {
+	if !active || reduceMotion {
+		sp.limitSource, sp.limit = "", 0
+	}
 	if reduceMotion {
 		sp.initialized = true
 		sp.pacingPrev = false
@@ -599,7 +613,7 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 			// Active message first rendered when resuming from background/hidden:
 			// show already-accumulated text immediately with zero catch-up replay,
 			// while keeping liveSeen=true so subsequent live chunks still glide smoothly.
-			limit := safeMarkdownStreamEnd(src, true)
+			limit := sp.safeEnd(src)
 			sp.shown = limit
 			sp.carry = 0
 			sp.pacingPrev = false
@@ -624,7 +638,7 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 	}
 	limit := len(src)
 	if active {
-		limit = safeMarkdownStreamEnd(src, true)
+		limit = sp.safeEnd(src)
 		if limit < sp.shown {
 			limit = sp.shown
 		}
@@ -722,15 +736,26 @@ func isStreamASCIIWordByte(r rune) bool {
 }
 
 type chatMarkdownViewState struct {
-	opts     mmd.Options
-	dark     bool
-	spring   bool
-	muted    bool
-	fontSize float32
-	lineH    float32
-	uiFont   string
-	codeFont string
-	set      bool
+	opts        mmd.Options
+	dark        bool
+	spring      bool
+	muted       bool
+	fontSize    float32
+	lineH       float32
+	uiFont      string
+	codeFont    string
+	textClarity float32
+	set         bool
+	source      string
+	normalized  string
+	sourceDark  bool
+	hasImages   bool
+	large       bool
+	viewport    markdownBlockViewport
+	codeBlocks  map[int]*markdownCodeState
+	details     []mdDetailSegment
+	hasDetails  bool
+	sourceReady bool
 }
 
 // chatMarkdownStreamState persists across ui.List virtualization unmounts and remounts
@@ -753,8 +778,9 @@ func (s *desktop) markdownStreamState(threadID, key string) *chatMarkdownStreamS
 	}
 	if len(s.mdStreamStates) > 2048 {
 		// Evict entries that are no longer actively fading to keep memory bounded.
+		now := time.Now()
 		for k, v := range s.mdStreamStates {
-			if v.fadeUntil.IsZero() && !v.pacer.pacingPrev {
+			if !v.pacer.pacingPrev && !now.Before(v.fadeUntil) {
 				delete(s.mdStreamStates, k)
 				if len(s.mdStreamStates) <= 1024 {
 					break
@@ -778,10 +804,14 @@ func chatMarkdownRevealed(el ui.Element) bool {
 }
 
 func chatMarkdownTheme(tk *ltheme.Tokens, fontSize, lineHeight float32) *mmd.Theme {
-	return chatMarkdownThemeFor(tk, false, false, fontSize, lineHeight, defaultUIFont, defaultCodeFont)
+	return chatMarkdownThemeForClarity(tk, false, false, fontSize, lineHeight, defaultUIFont, defaultCodeFont, 0)
 }
 
 func chatMarkdownThemeFor(tk *ltheme.Tokens, spring, muted bool, fontSize, lineHeight float32, uiFont, codeFont string) *mmd.Theme {
+	return chatMarkdownThemeForClarity(tk, spring, muted, fontSize, lineHeight, uiFont, codeFont, 0)
+}
+
+func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize, lineHeight float32, uiFont, codeFont string, textClarity float32) *mmd.Theme {
 	if fontSize <= 0 {
 		fontSize = defaultChatFontSize
 	}
@@ -828,14 +858,46 @@ func chatMarkdownThemeFor(tk *ltheme.Tokens, spring, muted bool, fontSize, lineH
 			codeBg = tk.FillQuaternary
 		}
 	}
+	mutedFg := tk.TextSecondary
+	quoteTextFg := tk.TextSecondary
+	headingBaseFg := tk.Text
+	linkFg := tk.InfoText
+	quoteBarCol := tk.Border
+	ruleCol := tk.Border
+	if k := wallpaperTextContrastFactor(textClarity); k > 0 {
+		primaryInk, mutedInk, subtleInk, _ := wallpaperTextInkTargets(tk.Dark)
+		if muted {
+			// Deepen (Light) or brighten (Dark) muted thinking/reasoning narration ink cleanly
+			// with zero backing plates or chunky weights, keeping calm visual hierarchy.
+			textFg = textFg.Mix(mutedInk, k*0.96)
+			strongFg = strongFg.Mix(primaryInk, k*0.98)
+			codeFg = codeFg.Mix(mutedInk, k*0.72)
+			strongWeight = 520 + int(math.Round(float64(80*k)))
+		} else {
+			textFg = textFg.Mix(primaryInk, k)
+			strongFg = strongFg.Mix(primaryInk, k)
+			if spring && !tk.Dark {
+				codeFg = codeFg.Mix(ui.Hex("#043D36"), k*0.75)
+				codeBg = ui.RGBA(36, 179, 162, 0.095+0.055*k)
+			} else {
+				codeFg = codeFg.Mix(primaryInk, k*0.70)
+			}
+		}
+		linkFg = linkFg.Mix(primaryInk, k*0.36)
+		mutedFg = mutedFg.Mix(mutedInk, k*0.94)
+		quoteTextFg = quoteTextFg.Mix(mutedInk, k*0.94)
+		headingBaseFg = headingBaseFg.Mix(primaryInk, k)
+		quoteBarCol = quoteBarCol.Mix(subtleInk, k*0.60)
+		ruleCol = ruleCol.Mix(subtleInk, k*0.48)
+	}
 	th := &mmd.Theme{
 		FontSize:         fontSize,
 		Font:             uiFont,
 		CodeFont:         codeFont,
 		LineHeight:       lineHeight,
 		Text:             textFg,
-		Muted:            tk.TextSecondary,
-		Link:             tk.InfoText,
+		Muted:            mutedFg,
+		Link:             linkFg,
 		Strong:           strongFg,
 		StrongWeight:     strongWeight,
 		Code:             codeFg,
@@ -843,11 +905,11 @@ func chatMarkdownThemeFor(tk *ltheme.Tokens, spring, muted bool, fontSize, lineH
 		CodeSize:         0.875,
 		BlockSpacing:     blockSpacing,
 		ItemSpacing:      itemSpacing,
-		QuoteBar:         tk.Border,
-		QuoteText:        tk.TextSecondary,
+		QuoteBar:         quoteBarCol,
+		QuoteText:        quoteTextFg,
 		QuoteBarWidth:    3,
 		Alerts:           [5]ui.Color{tk.Info, tk.Success, tk.Purple, tk.Warning, tk.Error},
-		Rule:             tk.Border,
+		Rule:             ruleCol,
 		TableBorder:      tk.BorderSecondary,
 		TableHeader:      tk.FillQuaternary,
 		TableCellPadding: [2]float32{1, 0.75},
@@ -868,7 +930,7 @@ func chatMarkdownThemeFor(tk *ltheme.Tokens, spring, muted bool, fontSize, lineH
 		if i == 0 {
 			w = 650
 		}
-		th.Headings[i] = mmd.HeadingStyle{Size: headingSizes[i], Weight: w, Color: tk.Text, Top: headingTop[i], Bottom: headingBot[i]}
+		th.Headings[i] = mmd.HeadingStyle{Size: headingSizes[i], Weight: w, Color: headingBaseFg, Top: headingTop[i], Bottom: headingBot[i]}
 	}
 	return th
 }
@@ -954,12 +1016,23 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 
 	root := ui.Column(c.Key(key)).AlignSelf(ui.Stretch)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	st := *ui.Local(root, "chat-md", func() *chatMarkdownViewState { return &chatMarkdownViewState{} })
+	sourceChanged := st.source != src
+	if sourceChanged {
+		if st.codeBlocks != nil && !strings.HasPrefix(src, st.source) {
+			st.codeBlocks = nil
+		}
+		st.source = src
+		st.large = len(src) >= 3072 && strings.Count(src, "\n") >= 32
+		st.details, st.hasDetails = splitTopLevelMarkdownDetails(src)
+		st.sourceReady = false
+	}
 
 	// Render top-level GFM <details><summary>...</summary>...</details> as genuine
 	// interactive collapsible disclosure cards with smooth chevron rotation & reveal.
-	if segs, hasDetails := splitTopLevelMarkdownDetails(src); hasDetails {
+	if st.hasDetails {
 		root.Gap(6).Children(func() {
-			for idx, segItem := range segs {
+			for idx, segItem := range st.details {
 				seg := segItem
 				i := idx
 				if !seg.isDetails {
@@ -1019,16 +1092,28 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 		return root
 	}
 
-	st := ui.Local(root, "chat-md", func() *chatMarkdownViewState { return &chatMarkdownViewState{} })
-	if !(*st).set || (*st).dark != tk.Dark || (*st).spring != spring || (*st).muted != muted ||
-		(*st).fontSize != fontSize || (*st).lineH != lineH || (*st).uiFont != uiFont || (*st).codeFont != codeFont {
-		(*st).opts.Theme = chatMarkdownThemeFor(tk, spring, muted, fontSize, lineH, uiFont, codeFont)
-		(*st).dark, (*st).spring, (*st).muted, (*st).fontSize, (*st).lineH = tk.Dark, spring, muted, fontSize, lineH
-		(*st).uiFont, (*st).codeFont, (*st).set = uiFont, codeFont, true
+	textClarity := s.activeWallpaperTextClarity(c)
+	styleChanged := !st.set || st.dark != tk.Dark || st.spring != spring || st.muted != muted ||
+		st.fontSize != fontSize || st.lineH != lineH || st.uiFont != uiFont || st.codeFont != codeFont ||
+		st.textClarity != textClarity
+	if styleChanged {
+		st.opts.Theme = chatMarkdownThemeForClarity(tk, spring, muted, fontSize, lineH, uiFont, codeFont, textClarity)
+		st.dark, st.spring, st.muted, st.fontSize, st.lineH = tk.Dark, spring, muted, fontSize, lineH
+		st.uiFont, st.codeFont, st.textClarity, st.set = uiFont, codeFont, textClarity, true
 	}
-	o := &(*st).opts
+	remeasureBlocks := styleChanged
+	if !st.sourceReady || st.sourceDark != tk.Dark {
+		previous := st.normalized
+		st.normalized = normalizeMarkdownDirectives(normalizeGitHubMarkdownHTML(src, tk.Dark))
+		if st.large && (previous == "" || !strings.HasPrefix(st.normalized, previous)) {
+			remeasureBlocks = true
+		}
+		st.hasImages = strings.Contains(st.normalized, "![")
+		st.sourceDark, st.sourceReady = tk.Dark, true
+	}
+	o := &st.opts
 	now := c.Now()
-	normSrc := normalizeMarkdownDirectives(normalizeGitHubMarkdownHTML(src, tk.Dark))
+	normSrc := st.normalized
 
 	// Detect ui.List unmount -> remount: if this markdown entry was already rendered before
 	// (persist.seenBefore) and its DOM/element node just mounted fresh (firstMount), snap all
@@ -1054,7 +1139,9 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	if usePacer {
 		displaySrc, pacing, snapped = persist.pacer.stepWithOpts(now, normSrc, p.Animated, reduceMotion, snapNow)
 		if pacing {
-			c.AnimationFrame()
+			// Pace streaming text reveal at ~60 FPS via c.After instead of pinning
+			// rt.animating=true at 240-500Hz full Markdown re-layouts on high-refresh displays.
+			c.After(16 * time.Millisecond)
 		}
 	}
 	// streamPacer already paces and snaps to syntax-safe Markdown boundaries (complete
@@ -1071,13 +1158,17 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	if reduceMotion || snapped || snapNow {
 		persist.fadeUntil = time.Time{}
 		reveal = mmd.Reveal{Unit: mmd.AtOnce, Fade: -1}
-	} else if pacing || (len(displaySrc) > persist.lastLen && (p.Animated || persist.pacer.liveSeen)) {
+	} else if len(displaySrc) > persist.lastLen && (p.Animated || persist.pacer.liveSeen) {
 		persist.fadeUntil = now.Add(reveal.Fade)
 	}
 	persist.lastLen = len(displaySrc)
 	fading := !reduceMotion && !persist.fadeUntil.IsZero() && now.Before(persist.fadeUntil)
 	if fading {
-		c.AnimationFrame()
+		// Markdown drives visible ink fades. The deadline also clears our reveal
+		// flag when the renderer has no visible span to animate.
+		c.After(persist.fadeUntil.Sub(now))
+	} else {
+		persist.fadeUntil = time.Time{}
 	}
 	o.Reveal = &reveal
 	o.LinkIcon = fileLinkInlineIcon
@@ -1156,9 +1247,15 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 		src, _, err := loadPreviewImageSource(abs)
 		return src, err
 	}
+	streamNow := (p.Animated || pacing || fading) && !reduceMotion
+	windowBlocks := st.large && s.sessions[t.ID] != nil
+	canSkip := windowBlocks && st.viewport.canSkip(c, root, s.sessions[t.ID], remeasureBlocks, streamNow)
 	o.Block = func(bc *ui.Context, d *mdparser.Document, blockIdx int) bool {
 		b := d.Block(blockIdx)
-		if b.Kind != mdparser.Paragraph {
+		if windowBlocks && st.viewport.placeholder(bc, d, b, canSkip, st.hasImages, streamNow) {
+			return true
+		}
+		if !st.hasImages || b.Kind != mdparser.Paragraph {
 			return false
 		}
 		inlines := d.Inlines(blockIdx)
@@ -1370,11 +1467,34 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 		return true
 	}
 
+	// The Markdown renderer adds a layout container to every block when a
+	// block override is installed. Only image galleries need that override.
+	if !st.hasImages && !windowBlocks {
+		o.Block = nil
+	}
 	codeSize := o.Theme.FontSize * 0.875
 	full := p.FullFeaturedCodeBlock
 	o.CodeBlock = func(c *ui.Context, b *mmd.CodeBlockView) {
 		body := b.Code()
 		trimmed := strings.TrimRight(body, "\n")
+		var saved *markdownCodeState
+		if windowBlocks {
+			if st.codeBlocks == nil {
+				st.codeBlocks = make(map[int]*markdownCodeState)
+			}
+			saved = st.codeBlocks[b.Index]
+			if saved == nil {
+				saved = &markdownCodeState{}
+				st.codeBlocks[b.Index] = saved
+			}
+		}
+		drawCode := func(key, source string, lineHeight, padV, padH float32) ui.Element {
+			el := renderSyntaxCode(c, key, source, b.Language, codeFont, codeSize, lineHeight, false, padV, padH)
+			if saved != nil {
+				el.TrackScroll(&saved.scroll)
+			}
+			return el
+		}
 		langLabel := code.LanguageName(b.Language)
 		if strings.TrimSpace(langLabel) == "" {
 			langLabel = "Code"
@@ -1384,7 +1504,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				Radius(tk.BorderRadius).Clip().Background(tk.FillTertiary)
 			copiedAt := ui.Local(snip, "snip-copied", func() time.Time { return time.Time{} })
 			snip.Children(func() {
-				renderSyntaxCode(c, "snip-code", trimmed, b.Language, codeFont, codeSize, 1.4, false, 0, 0).Grow(1).MinWidth(0)
+				drawCode("snip-code", trimmed, 1.4, 0, 0).Grow(1).MinWidth(0)
 				copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
 				copyCol := tk.TextSecondary
 				copyIcon := kubai.Copy()
@@ -1446,7 +1566,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 					})
 				})
 				ui.Box(c).FillWidth().Background(ui.Hex("#FFFFFF")).Children(func() {
-					renderSyntaxCode(c, "sc-body", body, b.Language, codeFont, codeSize, 1.58, false, 12, 14)
+					drawCode("sc-body", body, 1.58, 12, 14)
 				})
 			})
 			return
@@ -1455,6 +1575,9 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 			Background(tk.FillQuaternary).Border(1, tk.BorderSecondary)
 		copiedAt := ui.Local(card, "cb-copied", func() time.Time { return time.Time{} })
 		open := ui.Local(card, "cb-open", func() bool { return true })
+		if saved != nil {
+			*open = !saved.collapsed
+		}
 		codeOpen := !full || *open
 		codeProg := s.animatedDisclosureProgress(card, "cb-fold", codeOpen, reduceMotion)
 		card.Children(func() {
@@ -1492,25 +1615,43 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(tk.TextSecondary).Rotate(90 * codeProg)
 					}).OnClick(func() {
 						*open = !*open
+						if saved != nil {
+							saved.collapsed = !*open
+						}
 					})
 				})
 			}
 			s.animatedDisclosureBody(c, card, "cb-body-fold", codeOpen, codeProg, func() {
-				renderSyntaxCode(c, "cb-body", body, b.Language, codeFont, codeSize, 1.58, false, 12, 14)
+				drawCode("cb-body", body, 1.58, 12, 14)
 			})
 		})
 	}
 
+	selPalette := s.framePalette
+	if selPalette.Text.A == 0 {
+		selPalette = resolvePalette(s.prefs.Theme, tk.Dark, c.Preferences())
+	}
 	var md ui.Element
-	streamNow := (p.Animated || pacing || fading) && !reduceMotion
 	root.Children(func() {
 		if streamNow {
 			md = mmd.Stream(c, displaySrc, o)
 		} else {
 			md = mmd.View(c, displaySrc, o)
 		}
+		s.renderMessageAnnotationPins(c, selPalette, t.ID, key, root)
 	})
 	pFlag := ui.Local(md, "chat-md-pacing", func() *bool { b := false; return &b })
 	**pFlag = pacing || fading
+
+	var selectedParts []ui.SelectedText
+	if md.FocusWithin() {
+		selectedParts = md.SelectedTexts()
+	}
+	hasSel := len(selectedParts) > 0
+	selText := ""
+	if hasSel {
+		selText = joinSelectedMarkdownTexts(selectedParts)
+	}
+	s.attachSelectionContextMenu(c, selPalette, root, t.ID, key, hasSel, selText, strings.TrimSpace(normSrc))
 	return md
 }

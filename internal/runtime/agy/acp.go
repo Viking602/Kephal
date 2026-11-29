@@ -89,7 +89,7 @@ func acpArgs(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error) {
 	if t.Role == "title" {
 		return append(args, "--include-default-customizations=false"), nil
 	}
-	if domain.EffectiveMode(t.PermissionMode, cfg.Mode) == domain.ModeFullAccess {
+	if t.Role != "subagent-readonly" && domain.EffectiveMode(t.PermissionMode, cfg.Mode) == domain.ModeFullAccess {
 		args = append(args, "--dangerously-skip-permissions")
 	}
 	extra, err := agent.SplitArgs(cfg.ExtraArgs)
@@ -121,6 +121,10 @@ func desiredACPConfig(t domain.Thread, cfg domain.RuntimeConfig) acpDesired {
 	d.Orchestrator = domain.IsOrchestratorModel(d.Model)
 	if !d.Orchestrator {
 		d.Effort = domain.EffectiveEffort(t.Effort, cfg.Effort)
+	}
+	if t.Role == "subagent-readonly" {
+		d.Mode = "plan"
+		return d
 	}
 	switch domain.EffectiveMode(t.PermissionMode, cfg.Mode) {
 	case domain.ModeAuto:

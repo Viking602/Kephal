@@ -214,6 +214,28 @@ func runFakeACPServer() {
 					}})
 					res := <-responses
 					logf("permission-response %s", string(res))
+				case "subagent-readonly-perm":
+					send(map[string]any{"jsonrpc": "2.0", "id": "ro-1", "method": "session/request_permission", "params": map[string]any{
+						"sessionId": sid,
+						"toolCall":  map[string]any{"toolCallId": "call_ro", "name": "read_file", "kind": "read", "title": "read_file", "status": "pending"},
+						"options":   []map[string]string{{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}},
+					}})
+					logf("ro-perm-1 %s", string(<-responses))
+					send(map[string]any{"jsonrpc": "2.0", "id": "ro-2", "method": "session/request_permission", "params": map[string]any{
+						"sessionId": sid,
+						"toolCall":  map[string]any{"toolCallId": "call_exec", "name": "run_command", "kind": "execute", "title": "rm -rf .", "status": "pending"},
+						"options":   []map[string]string{{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}},
+					}})
+					logf("ro-perm-2 %s", string(<-responses))
+					send(map[string]any{"jsonrpc": "2.0", "id": "ro-3", "method": "session/request_permission", "params": map[string]any{
+						"sessionId": sid,
+						"toolCall":  map[string]any{"toolCallId": "call_write", "name": "write_file", "kind": "edit", "title": "write_file", "status": "pending"},
+						"options":   []map[string]string{{"optionId": "allow", "name": "Allow", "kind": "allow_once"}},
+					}})
+					logf("ro-perm-3 %s", string(<-responses))
+					update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "ro checked"}})
+					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+					return
 				case "question":
 					send(map[string]any{"jsonrpc": "2.0", "id": "ask-1", "method": "session/ask_question", "params": map[string]any{
 						"sessionId": sid,
@@ -1118,4 +1140,54 @@ func TestACPAdapterDoubleSteerAndRejectedSteerAndCancelAfterSteer(t *testing.T) 
 			t.Fatalf("expected session/cancel in log")
 		}
 	})
+}
+
+func TestACPSubagentReadOnlyConfigAndPermissions(t *testing.T) {
+	cfg := domain.RuntimeConfig{Mode: domain.ModeFullAccess, ExtraArgs: "--mode auto"}
+	th := domain.Thread{ID: "thr-ro-cfg", Role: "subagent-readonly", PermissionMode: domain.ModeFullAccess}
+
+	args, err := acpArgs(th, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(args, " "), "--dangerously-skip-permissions") {
+		t.Fatalf("subagent-readonly acpArgs must omit --dangerously-skip-permissions: %v", args)
+	}
+	if d := desiredACPConfig(th, cfg); d.Mode != "plan" {
+		t.Fatalf("subagent-readonly desiredACPConfig mode = %q, want plan", d.Mode)
+	}
+	streamArgs, err := (Codec{}).ArgsFor(th, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(streamArgs, " ")
+	if strings.Contains(joined, "--dangerously-skip-permissions") || !strings.HasSuffix(joined, "--mode plan") {
+		t.Fatalf("Codec.ArgsFor subagent-readonly = %v", streamArgs)
+	}
+
+	a := NewACPAdapter("")
+	defer a.Close()
+	spec, logPath := fakeACPSpec(t, "subagent-readonly-perm", domain.Thread{
+		ID:             "thr-ro-perm",
+		Role:           "subagent-readonly",
+		PermissionMode: domain.ModeFullAccess,
+	})
+	sink := newRecordingSink()
+	out := a.Execute(t.Context(), spec, sink, make(chan agent.Control, 2))
+	if out.State != domain.Completed {
+		t.Fatalf("unexpected outcome: %+v", out)
+	}
+	if len(sink.approvals) != 0 {
+		t.Fatalf("subagent-readonly must not emit host approvals, got %+v", sink.approvals)
+	}
+	log := readLog(t, logPath)
+	if !strings.Contains(log, `ro-perm-1 {"outcome":{"optionId":"allow","outcome":"selected"}}`) {
+		t.Fatalf("expected read_file auto-accepted in log:\n%s", log)
+	}
+	if !strings.Contains(log, `ro-perm-2 {"outcome":{"optionId":"deny","outcome":"selected"}}`) {
+		t.Fatalf("expected run_command auto-declined in log:\n%s", log)
+	}
+	if !strings.Contains(log, `ro-perm-3 {"outcome":{"outcome":"cancelled"}}`) {
+		t.Fatalf("expected single-wrapped cancelled outcome when reject option absent:\n%s", log)
+	}
 }

@@ -17,6 +17,10 @@ import (
 )
 
 func runDaemon(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader) error {
+	return runDaemonWithReady(parent, dir, adapters, parentPipe, false, nil)
+}
+
+func runDaemonWithReady(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader, inProcessBrowser bool, onReady func()) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -45,12 +49,18 @@ func runDaemon(parent context.Context, dir string, adapters map[string]agent.Ada
 	if err != nil {
 		return err
 	}
+	if inProcessBrowser {
+		a.EnableInProcessBrowserEngine()
+	}
 	go a.WarmProbes(ctx)
 	if parentPipe != nil {
 		go func() {
 			_, _ = io.Copy(io.Discard, parentPipe)
 			a.RequestShutdown()
 		}()
+	}
+	if onReady != nil {
+		onReady()
 	}
 
 	err = ipc.Serve(ctx, ln, a.Handle)

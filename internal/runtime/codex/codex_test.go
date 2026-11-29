@@ -1115,3 +1115,40 @@ func TestPrepareCodexProbeHomeZeroIntrusion(t *testing.T) {
 		t.Fatalf("expected host codex config defaults read-only, got ok=%v def=%+v", ok, def)
 	}
 }
+
+func TestBuildArgsSubagentReadOnly(t *testing.T) {
+	args, params, err := BuildArgs(domain.Thread{
+		Role:           "subagent-readonly",
+		Runtime:        "codex",
+		Model:          "gpt-6.2-astra",
+		Effort:         domain.EffortHigh,
+		PermissionMode: domain.ModeFullAccess,
+		Worktree:       "/repo",
+	}, domain.RuntimeConfig{
+		Mode:      domain.ModeFullAccess,
+		ExtraArgs: "-c sandbox_mode=danger-full-access -c approval_policy=on-request",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params["approvalPolicy"] != "never" || params["sandbox"] != "read-only" || params["model"] != "gpt-6.2-astra" {
+		t.Fatalf("unexpected subagent-readonly RPC params: %+v", params)
+	}
+	if !slices.Contains(args, "model_reasoning_effort=high") {
+		t.Fatalf("expected effort=high: %v", args)
+	}
+	// Enforced subagent-readonly flags MUST appear after conflicting ExtraArgs.
+	roIdx := slices.Index(args, "sandbox_mode=read-only")
+	fullIdx := slices.Index(args, "sandbox_mode=danger-full-access")
+	apNever := slices.Index(args, "approval_policy=never")
+	apReq := slices.Index(args, "approval_policy=on-request")
+	if roIdx < 0 || fullIdx < 0 || roIdx < fullIdx || apNever < 0 || apReq < 0 || apNever < apReq {
+		t.Fatalf("expected subagent-readonly flags after ExtraArgs overrides: %v", args)
+	}
+	if goruntime.GOOS == "windows" {
+		wsIdx := slices.Index(args, "windows.sandbox=unelevated")
+		if wsIdx < 0 || wsIdx < roIdx {
+			t.Fatalf("expected windows.sandbox=unelevated on Windows after ExtraArgs: %v", args)
+		}
+	}
+}

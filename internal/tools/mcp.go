@@ -2,18 +2,24 @@ package tools
 
 import (
 	"context"
+	stdjson "encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"vortex/internal/app"
+	"vortex/internal/domain"
 	"vortex/internal/ipc"
 )
 
-const vortexMCPInstructions = `Vortex workspace & interactive user-prompt tools:
+const vortexMCPInstructions = `Vortex workspace, cross-agent subagent delegation & interactive user-prompt tools:
 - Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Vortex renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
+- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel to launch and coordinate cross-agent subagents (codex, claude, agy, pi, dim) with an explicit model (ID or display name such as "Astra 6.2") and thinking effort (low, medium, high, xhigh, max, ultra).
+- When the user @-mentions an agent (e.g. '@codex', '@claude', '@agy', '@pi', '@dim', '@agent/model:effort', or '@agent(model, effort)'), delegate the requested subtask via delegate_task.
 - When sibling sessions share the same project directory, use thread_list, session_claim_files, session_release_files, message_send, and session_messages to coordinate bilaterally without overwriting files.`
 
 func Serve(ctx context.Context, client ipc.Client, token string) error {
@@ -25,6 +31,7 @@ func Serve(ctx context.Context, client ipc.Client, token string) error {
 		&mcp.ServerOptions{Instructions: vortexMCPInstructions},
 	)
 	addAskUserTool(server, client, token)
+	addSubagentTools(server, client, token)
 	add(server, client, token, "thread_list", "List this session, sibling sessions in the same project (including running state and claimed files), and handoff participants.", true,
 		func(struct{}) app.ToolParams { return app.ToolParams{} })
 	add(server, client, token, "session_claim_files", "Reserve project-relative file or directory paths before editing in a shared project directory so concurrent sibling sessions do not overwrite each other. Returns conflicts with the owner session if another active session holds an overlapping path.", false,
@@ -51,7 +58,64 @@ func Serve(ctx context.Context, client ipc.Client, token string) error {
 		})
 	add(server, client, token, "artifact_publish", "Publish a named text artifact as an immutable new revision.", false,
 		func(in publishInput) app.ToolParams { return app.ToolParams{Name: in.Name, Key: in.Key, Text: in.Text} })
+	addPluginTools(ctx, server, client, token)
 	return server.Run(ctx, &mcp.StdioTransport{})
+}
+
+func addPluginTools(ctx context.Context, server *mcp.Server, client ipc.Client, token string) {
+	listCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var specs []domain.PluginToolSpec
+	if err := client.Call(listCtx, "tool.plugin_tools", "", app.ToolParams{Token: token}, &specs); err != nil || len(specs) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(specs))
+	for _, specItem := range specs {
+		spec := specItem
+		name := strings.TrimSpace(spec.Name)
+		if name == "" {
+			continue
+		}
+		mcpName := "plugin_" + name
+		if seen[mcpName] {
+			continue
+		}
+		seen[mcpName] = true
+		desc := strings.TrimSpace(spec.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("Tool %s contributed by moejs plugin %s", name, spec.PluginName)
+		}
+		schema := stdjson.RawMessage(`{"type":"object"}`)
+		if s := strings.TrimSpace(spec.InputSchema); s != "" && stdjson.Valid([]byte(s)) {
+			schema = stdjson.RawMessage(s)
+		}
+		server.AddTool(&mcp.Tool{
+			Name:        mcpName,
+			Description: desc,
+			InputSchema: schema,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: spec.ReadOnly},
+		}, func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var rawArgs json.RawMessage
+			if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
+				rawArgs = json.RawMessage(req.Params.Arguments)
+			}
+			var body json.RawMessage
+			if err := client.Call(callCtx, "tool.plugin_call", "", app.ToolParams{
+				Token:    token,
+				Target:   spec.PluginID,
+				Name:     spec.Name,
+				ToolArgs: rawArgs,
+			}, &body); err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+				}, nil
+			}
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+			}, nil
+		})
+	}
 }
 
 type askUserOptionInput struct {
@@ -167,6 +231,245 @@ type publishInput struct {
 	Name string `json:"name"`
 	Key  string `json:"idempotency_key"`
 	Text string `json:"text"`
+}
+
+type listAgentsInput struct {
+	Agent   string `json:"agent,omitempty" jsonschema:"Optional runtime agent ID or alias to filter (e.g. codex, claude, agy, pi, dim)"`
+	Refresh bool   `json:"refresh,omitempty" jsonschema:"Force a live CLI probe instead of using cached model catalogs"`
+}
+
+type delegateTaskInput struct {
+	Agent          string `json:"agent,omitempty" jsonschema:"Target coding agent runtime: codex, claude, agy, pi, or dim (defaults to the current session agent)"`
+	Model          string `json:"model,omitempty" jsonschema:"Model ID or display name (e.g. 'Astra 6.2', 'gpt-6.2-astra', 'claude-opus-4-6', 'gemini-2.5-pro')"`
+	Effort         string `json:"effort,omitempty" jsonschema:"Thinking / reasoning depth: low, medium, high, xhigh, max, or ultra"`
+	ServiceTier    string `json:"service_tier,omitempty" jsonschema:"Optional inference speed tier (e.g. default, fast, ultrafast)"`
+	Title          string `json:"title,omitempty" jsonschema:"Short task label shown in the Vortex subagent card"`
+	Prompt         string `json:"prompt" jsonschema:"Complete, self-contained instructions for the subagent"`
+	ReadOnly       *bool  `json:"read_only,omitempty" jsonschema:"Set true for read-only reviews, audits, and exploration without modifying files"`
+	Mode           string `json:"mode,omitempty" jsonschema:"Optional access mode hint: readonly or write"`
+	Workdir        string `json:"workdir,omitempty" jsonschema:"Optional subdirectory path relative to the current workspace"`
+	Background     bool   `json:"background,omitempty" jsonschema:"Run asynchronously and return immediately with subagent_id (wait later with subagent_wait)"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Synchronous wait timeout in seconds (default 120, max 150)"`
+}
+
+type subagentWaitInput struct {
+	SubagentID     string   `json:"subagent_id,omitempty" jsonschema:"Single subagent ID returned by delegate_task"`
+	SubagentIDs    []string `json:"subagent_ids,omitempty" jsonschema:"List of subagent IDs to wait for"`
+	WaitAll        *bool    `json:"wait_all,omitempty" jsonschema:"When true (default), wait for all listed subagents; when false, return as soon as any one finishes"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"Maximum wait duration in seconds (default 120, max 150)"`
+}
+
+type subagentStatusInput struct {
+	SubagentID string `json:"subagent_id,omitempty" jsonschema:"Optional subagent ID; omit to list all subagents spawned in this session"`
+}
+
+type subagentFollowupInput struct {
+	SubagentID     string `json:"subagent_id" jsonschema:"Existing subagent ID to continue"`
+	Prompt         string `json:"prompt" jsonschema:"Follow-up instructions or question for the subagent"`
+	Effort         string `json:"effort,omitempty" jsonschema:"Optional thinking depth override for this follow-up turn"`
+	Background     bool   `json:"background,omitempty" jsonschema:"Run follow-up asynchronously and return immediately"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Synchronous wait timeout in seconds (default 120, max 150)"`
+}
+
+type subagentCancelInput struct {
+	SubagentID string `json:"subagent_id" jsonschema:"Subagent ID to cancel"`
+}
+
+func clampSubagentTotalTimeout(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 120 * time.Second
+	}
+	if seconds < 5 {
+		return 5 * time.Second
+	}
+	if seconds > 150 {
+		return 150 * time.Second
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func cancelSubagentBestEffort(client ipc.Client, token, subagentID string) {
+	if strings.TrimSpace(subagentID) == "" {
+		return
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = client.Call(cancelCtx, "tool.subagent_cancel", "", app.ToolParams{
+		Token: token,
+		ID:    subagentID,
+	}, nil)
+}
+
+func pollSubagentResult(ctx context.Context, client ipc.Client, token string, res app.SubagentResult, deadline time.Time) (app.SubagentResult, error) {
+	for res.Status == "running" {
+		if err := ctx.Err(); err != nil {
+			cancelSubagentBestEffort(client, token, res.SubagentID)
+			return app.SubagentResult{}, err
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		waitSec := int(rem / time.Second)
+		if rem%time.Second > 0 {
+			waitSec++
+		}
+		waitSec = min(25, max(1, waitSec))
+
+		var waitRes app.SubagentWaitResult
+		if err := client.Call(ctx, "tool.subagent_wait", "", app.ToolParams{
+			Token:       token,
+			ID:          res.SubagentID,
+			WaitSeconds: waitSec,
+		}, &waitRes); err != nil {
+			if ctx.Err() != nil {
+				cancelSubagentBestEffort(client, token, res.SubagentID)
+			}
+			return app.SubagentResult{}, err
+		}
+		if len(waitRes.Results) > 0 {
+			res = waitRes.Results[0]
+		}
+	}
+	return res, nil
+}
+
+func addSubagentTools(server *mcp.Server, client ipc.Client, token string) {
+	add(server, client, token, "list_agents",
+		"List available Vortex coding agents (codex, claude, agy, pi, dim), their models (IDs, display names, aliases), supported thinking efforts, and defaults.",
+		true,
+		func(in listAgentsInput) app.ToolParams {
+			return app.ToolParams{Agent: in.Agent, Refresh: in.Refresh}
+		})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "delegate_task",
+		Description: "Launch a specified coding agent (codex, claude, agy, pi, dim) as a Vortex subagent with explicit model (exact ID or display name like 'Astra 6.2') and thinking effort (low, medium, high, xhigh, max, ultra).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in delegateTaskInput) (*mcp.CallToolResult, any, error) {
+		timeout := clampSubagentTotalTimeout(in.TimeoutSeconds)
+		deadline := time.Now().Add(timeout)
+		// Return subagent_id immediately and block inside pollSubagentResult so
+		// cancellation mid-wait can issue subagent_cancel with the known ID.
+		waitChunk := -1
+		var res app.SubagentResult
+		if err := client.Call(ctx, "tool.subagent_start", "", app.ToolParams{
+			Token:       token,
+			Agent:       in.Agent,
+			Model:       in.Model,
+			Effort:      in.Effort,
+			ServiceTier: in.ServiceTier,
+			Name:        in.Title,
+			Text:        in.Prompt,
+			ReadOnly:    in.ReadOnly,
+			Mode:        in.Mode,
+			Workdir:     in.Workdir,
+			Background:  in.Background,
+			WaitSeconds: waitChunk,
+		}, &res); err != nil {
+			return nil, nil, err
+		}
+		if !in.Background && res.Status == "running" {
+			var err error
+			res, err = pollSubagentResult(ctx, client, token, res, deadline)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		body, err := json.Marshal(res)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(body)}}}, nil, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "subagent_wait",
+		Description: "Wait for one or more background or timed-out delegated subagents to complete and return their results.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in subagentWaitInput) (*mcp.CallToolResult, any, error) {
+		timeout := clampSubagentTotalTimeout(in.TimeoutSeconds)
+		deadline := time.Now().Add(timeout)
+		var res app.SubagentWaitResult
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			rem := time.Until(deadline)
+			waitSec := 0
+			if rem > 0 {
+				waitSec = int(rem / time.Second)
+				if rem%time.Second > 0 {
+					waitSec++
+				}
+				waitSec = min(25, max(1, waitSec))
+			}
+			var next app.SubagentWaitResult
+			if err := client.Call(ctx, "tool.subagent_wait", "", app.ToolParams{
+				Token:       token,
+				ID:          in.SubagentID,
+				IDs:         in.SubagentIDs,
+				WaitAll:     in.WaitAll,
+				WaitSeconds: waitSec,
+			}, &next); err != nil {
+				return nil, nil, err
+			}
+			res = next
+			if res.Done || time.Until(deadline) <= 0 {
+				break
+			}
+		}
+		body, err := json.Marshal(res)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(body)}}}, nil, nil
+	})
+
+	add(server, client, token, "subagent_status",
+		"Check status, recent tool steps, and output for one delegated subagent (pass subagent_id) or list all subagents in this session.",
+		true,
+		func(in subagentStatusInput) app.ToolParams {
+			return app.ToolParams{ID: in.SubagentID}
+		})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "subagent_followup",
+		Description: "Send a follow-up prompt to an existing completed/stopped subagent (resuming its session) with an optional thinking effort override.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in subagentFollowupInput) (*mcp.CallToolResult, any, error) {
+		timeout := clampSubagentTotalTimeout(in.TimeoutSeconds)
+		deadline := time.Now().Add(timeout)
+		waitChunk := -1
+		var res app.SubagentResult
+		if err := client.Call(ctx, "tool.subagent_followup", "", app.ToolParams{
+			Token:       token,
+			ID:          in.SubagentID,
+			Text:        in.Prompt,
+			Effort:      in.Effort,
+			Background:  in.Background,
+			WaitSeconds: waitChunk,
+		}, &res); err != nil {
+			return nil, nil, err
+		}
+		if !in.Background && res.Status == "running" {
+			var err error
+			res, err = pollSubagentResult(ctx, client, token, res, deadline)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		body, err := json.Marshal(res)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(body)}}}, nil, nil
+	})
+
+	add(server, client, token, "subagent_cancel",
+		"Cancel a currently running delegated subagent.",
+		false,
+		func(in subagentCancelInput) app.ToolParams {
+			return app.ToolParams{ID: in.SubagentID}
+		})
 }
 
 func add[T any](server *mcp.Server, client ipc.Client, token, name, description string, readOnly bool, mapInput func(T) app.ToolParams) {
