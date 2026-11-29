@@ -318,9 +318,6 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 	if s.installJobs[rt].State == app.InstallRunning {
 		return
 	}
-	if method == "" {
-		method = "official"
-	}
 	actionName := "install"
 	msg := "Installing…"
 	if update {
@@ -685,6 +682,10 @@ func (s *desktop) fetchWizardModels(prov domain.CustomModelProvider) {
 }
 
 func (s *desktop) detectLocalMagpieAsync() {
+	s.probeMagpieGatewayAsync(app.DetectMagpieParams{})
+}
+
+func (s *desktop) probeMagpieGatewayAsync(req app.DetectMagpieParams) {
 	if s.mp.magpieDetecting {
 		return
 	}
@@ -694,16 +695,28 @@ func (s *desktop) detectLocalMagpieAsync() {
 	s.mp.magpieDetecting = true
 	go func() {
 		var status app.MagpieStatus
-		ctx, cancel := context.WithTimeout(s.ctx, 2500*time.Millisecond)
-		err := s.client.Call(ctx, "providers.detect_magpie", "", nil, &status)
+		timeout := 2500 * time.Millisecond
+		if strings.TrimSpace(req.BaseURL) != "" {
+			timeout = 8 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, timeout)
+		var params any
+		if strings.TrimSpace(req.BaseURL) != "" || strings.TrimSpace(req.APIKey) != "" || len(req.Headers) > 0 {
+			params = req
+		}
+		err := s.client.Call(ctx, "providers.detect_magpie", "", params, &status)
 		cancel()
 		s.post(func() {
 			s.mp.magpieDetecting = false
 			s.mp.magpieProbed = true
 			if err != nil {
 				if s.mp.magpieStatus == nil {
+					base := strings.TrimSpace(req.BaseURL)
+					if base == "" {
+						base = "http://127.0.0.1:3425"
+					}
 					s.mp.magpieStatus = &app.MagpieStatus{
-						BaseURL: "http://127.0.0.1:3425",
+						BaseURL: base,
 						Error:   err.Error(),
 					}
 				} else {
@@ -715,6 +728,67 @@ func (s *desktop) detectLocalMagpieAsync() {
 			}
 			cp := status
 			s.mp.magpieStatus = &cp
+		})
+	}()
+}
+
+// syncMagpieProviderModels live-probes a configured Magpie provider via `/api/hello` +
+// `/v1/models` and smart-merges discovered models into the draft while preserving user
+// enable toggles and per-model agent overrides.
+func (s *desktop) syncMagpieProviderModels(idx int) {
+	if s.mp.magpieSyncing || idx < 0 || idx >= len(s.settingsDraft.ModelProviders) {
+		return
+	}
+	if !s.connected || s.ctx == nil {
+		s.mp.fetchErr = s.tr("Daemon is not connected.")
+		return
+	}
+	prov := s.settingsDraft.ModelProviders[idx]
+	provID := prov.ID
+	s.mp.magpieSyncing = true
+	s.mp.fetchErr = ""
+	req := app.DetectMagpieParams{
+		BaseURL: prov.BaseURL,
+		APIKey:  prov.APIKey,
+		Headers: prov.Headers,
+	}
+	go func() {
+		var status app.MagpieStatus
+		ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
+		err := s.client.Call(ctx, "providers.detect_magpie", "", req, &status)
+		cancel()
+		s.post(func() {
+			s.mp.magpieSyncing = false
+			if err != nil {
+				s.mp.fetchErr = err.Error()
+				return
+			}
+			cp := status
+			s.mp.magpieStatus = &cp
+			if !status.Running {
+				if status.Error != "" {
+					s.mp.fetchErr = status.Error
+				} else {
+					s.mp.fetchErr = s.tr("Magpie gateway is not reachable.")
+				}
+				return
+			}
+			targetIdx := -1
+			for i, p := range s.settingsDraft.ModelProviders {
+				if p.ID == provID {
+					targetIdx = i
+					break
+				}
+			}
+			if targetIdx < 0 {
+				return
+			}
+			added, updated := s.mergeMagpieCatalogIntoProvider(targetIdx, status.Models)
+			if status.Version != "" {
+				s.pushSaveToast(fmt.Sprintf(s.tr("Synced Magpie v%s · %d added, %d updated"), status.Version, added, updated))
+			} else {
+				s.pushSaveToast(fmt.Sprintf(s.tr("Synced Magpie · %d added, %d updated"), added, updated))
+			}
 		})
 	}()
 }

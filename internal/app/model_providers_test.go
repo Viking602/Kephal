@@ -57,8 +57,7 @@ func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {
 		{ID: "gpt-5.4", Name: "GPT-5.4", Efforts: []domain.EffortLevel{domain.EffortMedium, domain.EffortHigh}},
 	}
 
-	// Pi receives: bridged openai-codex/gpt-5.4 + deepseek/deepseek-chat + deepseek/deepseek-reasoner + google/gemini-2.5-pro
-	// and strips any disallowed anthropic/* models.
+	// Pi receives: host anthropic model (now allowed!) + bridged openai-codex/gpt-5.4 + deepseek/* + google/gemini-2.5-pro.
 	piInfo := enrichRuntimeCatalog("pi", agent.Info{
 		Name:      "pi",
 		Available: true,
@@ -72,13 +71,10 @@ func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {
 		}
 		return false
 	}
-	for _, want := range []string{"openai-codex/gpt-5.4", "deepseek/deepseek-chat", "deepseek/deepseek-reasoner", "google/gemini-2.5-pro"} {
+	for _, want := range []string{"anthropic/claude-sonnet-4-5", "openai-codex/gpt-5.4", "deepseek/deepseek-chat", "deepseek/deepseek-reasoner", "google/gemini-2.5-pro"} {
 		if !hasModel(piInfo.Models, want) {
 			t.Fatalf("expected Pi catalog to include %q, got %+v", want, piInfo.Models)
 		}
-	}
-	if hasModel(piInfo.Models, "anthropic/claude-sonnet-4-5") {
-		t.Fatalf("expected anthropic/* stripped from Pi catalog, got %+v", piInfo.Models)
 	}
 	if piInfo.Account == nil || !piInfo.Account.LoggedIn || piInfo.Account.AuthMethod != "codex_bridge" {
 		t.Fatalf("expected Pi account enriched with codex_bridge OpenAI identity, got %+v", piInfo.Account)
@@ -93,7 +89,7 @@ func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {
 		t.Fatalf("unexpected pi-only model leaked into Codex catalog: %+v", codexInfo.Models)
 	}
 
-	// Add an Anthropic-compatible provider and test DimAgent, Claude Code, and AGY filtering.
+	// Add an Anthropic-compatible provider and test Pi, DimAgent, Claude Code, and AGY filtering.
 	settings.ModelProviders = append(settings.ModelProviders, domain.CustomModelProvider{
 		ID:      "anthropic-proxy",
 		Name:    "Anthropic Proxy",
@@ -101,7 +97,7 @@ func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {
 		BaseURL: "https://anthropic-proxy.example.com",
 		APIKey:  "sk-ant-test",
 		Enabled: true,
-		Agents:  []string{"claude", "dim"},
+		Agents:  []string{"claude", "pi", "dim"},
 		Models: []domain.CustomModelEntry{
 			{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true},
 		},
@@ -109,6 +105,14 @@ func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {
 	settings.ModelProviders[0].Agents = []string{"pi", "codex", "dim"}
 	settings.ModelProviders[0].Models[1].Agents = []string{"pi", "dim"}
 	settings.ModelProviders[1].Agents = []string{"pi", "dim"}
+
+	// Pi supports Anthropic, OpenAI Responses/Chat, and Gemini custom models dynamically.
+	piWithAnth := enrichRuntimeCatalog("pi", agent.Info{Name: "pi", Available: true}, settings, codexModels, home, "")
+	for _, want := range []string{"openai-codex/gpt-5.4", "deepseek/deepseek-chat", "deepseek/deepseek-reasoner", "google/gemini-2.5-pro", "anthropic-proxy/claude-sonnet-4-6"} {
+		if !hasModel(piWithAnth.Models, want) {
+			t.Fatalf("expected Pi catalog to include %q, got %+v", want, piWithAnth.Models)
+		}
+	}
 
 	// DimAgent supports OpenAI, Gemini, and Anthropic custom models dynamically.
 	dimInfo := enrichRuntimeCatalog("dim", agent.Info{Name: "DimAgent", Available: true}, settings, codexModels, home, "")
@@ -200,7 +204,7 @@ func TestValidateRuntimeSettingsModelProviders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected anthropic-messages provider to validate cleanly, got %v", err)
 	}
-	if len(cleanAnth.ModelProviders) != 1 || strings.Join(cleanAnth.ModelProviders[0].Agents, ",") != "claude,dim" {
+	if len(cleanAnth.ModelProviders) != 1 || strings.Join(cleanAnth.ModelProviders[0].Agents, ",") != "pi,claude,dim" {
 		t.Fatalf("unexpected normalized anthropic provider agents: %+v", cleanAnth.ModelProviders)
 	}
 }
@@ -300,47 +304,61 @@ func TestTestProviderConnection(t *testing.T) {
 
 func TestMagpieDetectionAndModelDiscovery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/models" {
+		switch r.URL.Path {
+		case "/api/hello":
+			_, _ = w.Write([]byte(`{"name":"magpie","version":"0.42.0"}`))
+			return
+		case "/v1/magpie/quotas":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"provider":"claude"},{"provider":"codex"}]}`))
+			return
+		case "/v1/models":
+			if r.Header.Get("Authorization") != "Bearer magpie-kephal" && r.Header.Get("Authorization") != "Bearer sk-magpie-lan" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"object":"list",
+				"data":[
+					{"id":"deepseek/deepseek-v4-pro","object":"model","owned_by":"deepseek","magpie_label":"DeepSeek V4 Pro · DeepSeek","context_length":128000,"max_output_tokens":16384,"reasoning":true,"modalities":{"input":["text"],"output":["text"]}},
+					{"id":"group/daily-coding","object":"model","owned_by":"group","magpie_label":"Daily Coding Group","context_window":200000,"reasoning_levels":["low","high","xhigh"],"modalities":{"input":["text","image"],"output":["text"]}},
+					{"id":"claude/claude-opus-4-6","object":"model","owned_by":"claude","display_name":"Claude Opus 4.6","context_window":200000,"reasoning":true,"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"max"}],"native_endpoints":["/v1/messages"],"modalities":{"input":["text","image"]}},
+					{"id":"openai/gpt-image-1","object":"model","kind":"image","display_name":"GPT Image 1"}
+				]
+			}`))
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		if r.Header.Get("Authorization") != "Bearer magpie-vortex" && r.Header.Get("Authorization") != "Bearer sk-magpie-lan" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		_, _ = w.Write([]byte(`{
-			"object":"list",
-			"data":[
-				{"id":"deepseek/deepseek-v4-pro","object":"model","magpie_label":"DeepSeek V4 Pro · DeepSeek","context_length":128000,"max_output_tokens":16384,"reasoning":true,"modalities":{"input":["text"],"output":["text"]}},
-				{"id":"group/daily-coding","object":"model","magpie_label":"Daily Coding Group","context_window":200000,"reasoning_levels":["low","high"],"modalities":{"input":["text","image"],"output":["text"]}},
-				{"id":"openai/gpt-5.4","object":"model","display_name":"GPT-5.4","context_length":400000,"reasoning":true,"modalities":{"input":["text","image"]}}
-			]
-		}`))
 	}))
 	defer srv.Close()
 
-	// 1. FetchProviderModels for Magpie canonicalizes /v1, parses rich Magpie metadata, and sorts groups first.
+	// 1. FetchProviderModels for Magpie canonicalizes /v1, skips non-chat kinds, parses rich metadata, and sorts groups first.
 	fetched := FetchProviderModels(context.Background(), FetchProviderModelsParams{
 		API:     domain.ProviderAPIMagpie,
 		BaseURL: srv.URL + "/v1/",
 	})
-	if fetched.Error != "" || len(fetched.Models) != 3 {
+	if fetched.Error != "" || len(fetched.Models) != 3 || fetched.GroupCount != 1 {
 		t.Fatalf("unexpected Magpie fetch result: %+v", fetched)
 	}
-	if fetched.Models[0].ID != "group/daily-coding" || fetched.Models[0].Name != "Daily Coding Group" || !fetched.Models[0].Reasoning || !fetched.Models[0].InputImages || fetched.Models[0].ContextWindow != 200000 {
+	if fetched.Models[0].ID != "group/daily-coding" || !fetched.Models[0].IsGroup || fetched.Models[0].Name != "Daily Coding Group" || !fetched.Models[0].Reasoning || !fetched.Models[0].InputImages || fetched.Models[0].ContextWindow != 200000 {
 		t.Fatalf("unexpected first Magpie model (expected group sorted first): %+v", fetched.Models[0])
 	}
-	if fetched.Models[1].ID != "deepseek/deepseek-v4-pro" || fetched.Models[1].InputImages || !fetched.Models[1].Reasoning {
-		t.Fatalf("expected Magpie modalities/reasoning preserved without false vision inference: %+v", fetched.Models[1])
+	if len(fetched.Models[0].Efforts) != 3 || fetched.Models[0].Efforts[2] != domain.EffortXHigh {
+		t.Fatalf("expected Magpie group efforts [low high xhigh], got %+v", fetched.Models[0].Efforts)
+	}
+	if fetched.Models[1].ID != "claude/claude-opus-4-6" || !fetched.Models[1].PrefersAnthropicNative() || len(fetched.Models[1].Efforts) != 4 {
+		t.Fatalf("expected Claude Magpie model native_endpoints & supported_reasoning_levels preserved: %+v", fetched.Models[1])
+	}
+	if fetched.Models[2].ID != "deepseek/deepseek-v4-pro" || fetched.Models[2].InputImages || !fetched.Models[2].Reasoning {
+		t.Fatalf("expected Magpie modalities/reasoning preserved without false vision inference: %+v", fetched.Models[2])
 	}
 
-	// 2. TestProviderConnection succeeds with explicit remote gateway key too.
+	// 2. TestProviderConnection verifies /api/hello version, group count, and explicit remote gateway key.
 	connRes := TestProviderConnection(context.Background(), TestProviderConnectionParams{
 		API:     domain.ProviderAPIMagpie,
 		BaseURL: srv.URL,
 		APIKey:  "sk-magpie-lan",
 	})
-	if !connRes.OK || connRes.ModelCount != 3 || connRes.SampleModel != "group/daily-coding" {
+	if !connRes.OK || connRes.Version != "0.42.0" || connRes.ModelCount != 3 || connRes.GroupCount != 1 || connRes.SampleModel != "group/daily-coding" {
 		t.Fatalf("unexpected Magpie connection test result: %+v", connRes)
 	}
 
@@ -362,9 +380,9 @@ func TestMagpieDetectionAndModelDiscovery(t *testing.T) {
 		t.Fatalf("unexpected MAGPIE_ADDR resolution: addr=%q src=%q found=%v", envAddr, envSrc, envFound)
 	}
 
-	// 4. DetectLocalMagpie returns running status, model count, and routing group count.
+	// 4. DetectLocalMagpie returns version, running status, model count, group count, and cached quota count.
 	st := DetectLocalMagpie(context.Background(), home, []string{"MAGPIE_ADDR=" + srv.URL})
-	if !st.Installed || !st.Running || st.ModelCount != 3 || st.GroupCount != 1 {
+	if !st.Installed || !st.Running || st.Version != "0.42.0" || st.ModelCount != 3 || st.GroupCount != 1 || st.QuotaCount != 2 {
 		t.Fatalf("unexpected DetectLocalMagpie status: %+v", st)
 	}
 }

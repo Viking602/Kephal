@@ -474,6 +474,7 @@ type timelineListRow struct {
 	key           string
 	animKey       string
 	model         *timelineRow
+	editFile      *fileEditStat
 	items         []timelineRow
 	settle        *runSettleState
 	disclosure    *disclosureAnim
@@ -756,7 +757,7 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 			gap = timelineRowGap(&items[i-1], row)
 		}
 		if !isLiveTraceBundleRow(row) {
-			listRows = appendTimelineListRows(listRows, row, v.expanded, nil, gap, false, false)
+			listRows = s.appendTimelineListRows(listRows, row, v.expanded, nil, gap, false, false)
 			i++
 			continue
 		}
@@ -816,7 +817,7 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 			if cur.kind == timelineRowWorkHeader && len(cur.folded) > 0 &&
 				(v.disclosureAnims[cur.key] != nil || v.expanded[cur.key]) {
 				flushGroup()
-				listRows = appendTimelineDetails(listRows, &items[j], v.expanded, v.disclosureAnims, false)
+				listRows = s.appendTimelineDetails(listRows, &items[j], v.expanded, v.disclosureAnims, false)
 			}
 			j++
 		}
@@ -912,7 +913,7 @@ func (s *desktop) buildTimelineListRows(v *sessionView, rows []timelineRow) []ti
 				}
 			}
 		}
-		listRows = appendTimelineListRows(listRows, row, v.expanded, v.disclosureAnims, gap, false, false)
+		listRows = s.appendTimelineListRows(listRows, row, v.expanded, v.disclosureAnims, gap, false, false)
 		i++
 	}
 	if !settleActive {
@@ -937,15 +938,34 @@ func foldedRowGap(folded []timelineRow, j int) float32 {
 	return 7
 }
 
-func appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, gap float32, folded, inSegment bool) []timelineListRow {
-	rows = append(rows, timelineListRow{kind: timelineListContent, key: row.key, model: row, gap: gap, folded: folded, inSegment: inSegment})
+func (s *desktop) multiFileStepEdits(row *timelineRow) []fileEditStat {
+	if row.kind == timelineRowToolStep && len(row.tools) == 1 {
+		return s.classifyToolEntry(row.tools[0]).multiFileEdits()
+	}
+	return nil
+}
+
+func (s *desktop) appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, gap float32, folded, inSegment bool) []timelineListRow {
+	item := timelineListRow{kind: timelineListContent, key: row.key, model: row, gap: gap, folded: folded, inSegment: inSegment}
+	if files := s.multiFileStepEdits(row); len(files) > 0 {
+		// Give each file its own virtual row while the trace statistics still
+		// refer to the one original tool call.
+		for i := range files {
+			item.key = row.key + "/file/" + normalizeEditFileKey(files[i].Path)
+			item.editFile = &files[i]
+			rows = append(rows, item)
+			item.gap = 2
+		}
+		return rows
+	}
+	rows = append(rows, item)
 	if row.kind != timelineRowToolGroup && len(row.folded) == 0 {
 		return rows
 	}
-	return appendTimelineDetails(rows, row, expanded, discAnims, inSegment)
+	return s.appendTimelineDetails(rows, row, expanded, discAnims, inSegment)
 }
 
-func appendTimelineDetails(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, inSegment bool) []timelineListRow {
+func (s *desktop) appendTimelineDetails(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, inSegment bool) []timelineListRow {
 	group := row.kind == timelineRowToolGroup
 	segment := row.kind == timelineRowWorkHeader && row.isSegment
 	key := row.key
@@ -963,7 +983,7 @@ func appendTimelineDetails(rows []timelineListRow, row *timelineRow, expanded ma
 	}
 	// Large disclosures stay in the virtual list throughout their animation.
 	// Keep their row heights so the list can stop building at the viewport.
-	if anim != nil && timelineDetailCount(row, expanded, 12) <= 12 {
+	if anim != nil && s.timelineDetailCount(row, expanded, 12) <= 12 {
 		return append(rows, timelineListRow{
 			kind:       timelineListDisclosureAnim,
 			key:        "disc-anim/" + key,
@@ -985,7 +1005,7 @@ func appendTimelineDetails(rows []timelineListRow, row *timelineRow, expanded ma
 			if segment {
 				childGap = 2
 			}
-			rows = appendTimelineListRows(rows, &row.folded[j], expanded, discAnims, childGap, true, inSegment)
+			rows = s.appendTimelineListRows(rows, &row.folded[j], expanded, discAnims, childGap, true, inSegment)
 		}
 	}
 	if anim != nil {
@@ -996,7 +1016,7 @@ func appendTimelineDetails(rows []timelineListRow, row *timelineRow, expanded ma
 	return rows
 }
 
-func timelineDetailCount(row *timelineRow, expanded map[string]bool, limit int) int {
+func (s *desktop) timelineDetailCount(row *timelineRow, expanded map[string]bool, limit int) int {
 	if row.kind == timelineRowToolGroup {
 		return len(row.tools)
 	}
@@ -1006,6 +1026,7 @@ func timelineDetailCount(row *timelineRow, expanded map[string]bool, limit int) 
 			break
 		}
 		child := &row.folded[j]
+		count += max(0, len(s.multiFileStepEdits(child))-1)
 		if child.kind == timelineRowEntry && child.entry.Kind == "reasoning" {
 			count += max(0, len(child.tools)-1)
 		}
@@ -1014,7 +1035,7 @@ func timelineDetailCount(row *timelineRow, expanded map[string]bool, limit int) 
 			key += "/group"
 		}
 		if expanded[key] {
-			count += timelineDetailCount(child, expanded, limit-count)
+			count += s.timelineDetailCount(child, expanded, limit-count)
 		}
 	}
 	return count
@@ -1037,11 +1058,13 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		return
 	}
 	if row.inSegment {
-		ui.Column(c).FillWidth().Margin(0, 0, 0, 10).Padding(0, 0, 0, 14).
-			BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
-			inner := row
-			inner.inSegment = false
-			s.renderTimelineListRow(c, p, t, v, inner)
+		ui.Box(c).FillWidth().Padding(0, 0, 0, 10).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, 0, 0, 14).
+				BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
+				inner := row
+				inner.inSegment = false
+				s.renderTimelineListRow(c, p, t, v, inner)
+			})
 		})
 		return
 	}
@@ -1076,7 +1099,12 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 	case timelineRowToolGroup:
 		s.toolGroup(c, p, v, model)
 	case timelineRowToolStep:
-		s.v1StepRow(c, p, v, model)
+		if row.editFile != nil {
+			e := model.tools[0]
+			s.v1FileEditStep(c, p, v, e, s.classifyToolEntry(e), *row.editFile, false)
+		} else {
+			s.v1StepRow(c, p, v, model)
+		}
 	case timelineRowSubagentGroup:
 		s.subagentGroup(c, p, t, v, model.tools)
 	case timelineRowHookGroup:
@@ -1187,28 +1215,32 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 				}
 			}
 			renderSegmentChildren := func(seg *timelineRow) {
-				ui.Column(c).FillWidth().Margin(0, 0, 0, 10).Padding(1, 0, 1, 14).Gap(2).
-					BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
-					sLimit := min(len(seg.folded), 20)
-					for k := range sLimit {
-						sf := seg.folded[k]
-						s.renderTimelineListRow(c, p, t, v, timelineListRow{
-							kind:   timelineListContent,
-							key:    sf.key,
-							model:  &sf,
-							folded: true,
-						})
-						if sf.kind == timelineRowToolGroup && v.expanded[sf.key+"/group"] {
-							renderToolGroupChildren(&sf, 16)
+				ui.Box(c).FillWidth().Padding(0, 0, 0, 10).Children(func() {
+					ui.Column(c).FillWidth().Padding(1, 0, 1, 14).Gap(2).
+						BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
+						sLimit := min(len(seg.folded), 20)
+						for k := range sLimit {
+							sf := seg.folded[k]
+							s.renderTimelineListRow(c, p, t, v, timelineListRow{
+								kind:   timelineListContent,
+								key:    sf.key,
+								model:  &sf,
+								folded: true,
+							})
+							if sf.kind == timelineRowToolGroup && v.expanded[sf.key+"/group"] {
+								renderToolGroupChildren(&sf, 16)
+							}
 						}
-					}
+					})
 				})
 			}
 			if model.kind == timelineRowToolGroup {
 				if row.inSegment {
-					ui.Column(c).FillWidth().Margin(0, 0, 0, 11.25).Padding(1, 0, 1, 14).
-						BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, false)).Children(func() {
-						renderToolGroupChildren(model, 40)
+					ui.Box(c).FillWidth().Padding(0, 0, 0, 11.25).Children(func() {
+						ui.Column(c).FillWidth().Padding(1, 0, 1, 14).
+							BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, false)).Children(func() {
+							renderToolGroupChildren(model, 40)
+						})
 					})
 					return
 				}

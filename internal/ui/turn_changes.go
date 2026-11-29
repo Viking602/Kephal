@@ -304,19 +304,17 @@ func (s *desktop) openTurnChangesDiff(t domain.Thread, tc domain.TurnChanges, fi
 	s.prefs.ShowWorkspace = true
 	pv := s.panel(t.ID)
 	if t.HasGitBaseline() {
-		s.page = 1
+		s.page = wsPageChanges
+		if filePath == "" && len(tc.Files) == 1 {
+			filePath = tc.Files[0].Path
+		}
 		if filePath != "" {
+			pv.changesDirty = true
 			s.openDiff(t.ID, filePath)
-			s.loadChanges(true)
 			return
 		}
-		if len(tc.Files) == 1 && tc.Files[0].Path != "" {
-			s.openDiff(t.ID, tc.Files[0].Path)
-			s.loadChanges(true)
-			return
-		}
-		pv.diff, pv.diffPath, pv.binaryDiff = nil, "", false
-		s.loadChanges(true)
+		pv.selectDiff("")
+		s.loadChangesFor(t.ID, true)
 		return
 	}
 	// Plain folder fallback: open the target file in Workspace -> Files tab.

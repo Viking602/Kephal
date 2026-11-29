@@ -51,14 +51,41 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			API:     domain.ProviderAPIAnthropic,
 			BaseURL: "https://claude-proxy.example.com",
 			APIKey:  "sk-ant-1234",
+			Headers: map[string]string{"X-Team": "core"},
 			Enabled: true,
-			Agents:  []string{"claude", "dim"},
+			Agents:  []string{"claude", "pi", "dim"},
 			Models: []domain.CustomModelEntry{
-				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true},
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}},
 			},
 		}
-		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{ds, ant}
-		s.settingsDraft.ModelProviders = []domain.CustomModelProvider{ds.Clone(), ant.Clone()}
+		mag := domain.CustomModelProvider{
+			ID:      "magpie",
+			Name:    "Magpie (Local Gateway)",
+			API:     domain.ProviderAPIMagpie,
+			BaseURL: "http://127.0.0.1:3425",
+			Enabled: true,
+			Agents:  []string{"codex", "claude", "pi", "dim"},
+			Models: []domain.CustomModelEntry{
+				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true, IsGroup: true, ContextWindow: 200_000},
+				{ID: "claude/claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, NativeEndpoints: []string{"/v1/messages"}, ContextWindow: 200_000},
+			},
+		}
+		s.mp.magpieStatus = &app.MagpieStatus{
+			Installed:  true,
+			Running:    true,
+			BaseURL:    "http://127.0.0.1:3425",
+			Version:    "0.42.0",
+			LatencyMs:  4,
+			ModelCount: 5,
+			GroupCount: 2,
+			QuotaCount: 3,
+			Models: []domain.CustomModelEntry{
+				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true, IsGroup: true},
+				{ID: "deepseek/deepseek-v4-pro", Name: "DeepSeek V4 Pro", Enabled: true, Reasoning: true},
+			},
+		}
+		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{ds, ant, mag}
+		s.settingsDraft.ModelProviders = []domain.CustomModelProvider{ds.Clone(), ant.Clone(), mag.Clone()}
 
 		tt := ui.NewTester(s.view, 1280, 860)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
@@ -98,34 +125,48 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 				t.Fatalf("appearance=%s custom detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "供应商列表 (3)")
+		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "供应商列表 (4)")
 
-		// 3. Anthropic-compatible provider detail editor (Claude session env override + Dim RPC direct)
+		// 3. Anthropic-compatible provider detail editor (Claude + Pi + DimAgent + Custom Headers + Inline Model Editor)
 		s.selectModelProvider("anthropic-compat")
+		s.mp.headersOpen = true
+		s.mp.editingModelIdx = 1
 		tt.Frame()
 		for _, want := range []string{
 			"Anthropic Proxy",
 			"Claude Code 将按会话注入独立环境变量覆盖，不改动全局宿主配置",
 			"DimAgent 将通过原生 RPC 会话直连参数动态生效",
 			"Claude Sonnet 4.6",
+			"自定义请求头 (HTTP Headers) (1)",
+			"X-Team",
+			"上下文窗口",
+			"最大输出 Token",
+			"思考档位:",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s anthropic detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
 
-		// 4. 3-Step Add Provider Wizard: Step 1 -> Step 2 -> Step 3
-		s.mp.magpieStatus = &app.MagpieStatus{
-			Installed:  true,
-			Running:    true,
-			BaseURL:    "http://127.0.0.1:3425",
-			ModelCount: 5,
-			GroupCount: 2,
-			Models: []domain.CustomModelEntry{
-				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true},
-				{ID: "deepseek/deepseek-v4-pro", Name: "DeepSeek V4 Pro", Enabled: true, Reasoning: true},
-			},
+		// 3b. Magpie Gateway detail view (version badge, Sync Magpie, pooled accounts, per-agent auto-routes, Group badge)
+		s.selectModelProvider("magpie")
+		tt.Frame()
+		for _, want := range []string{
+			"Magpie 多协议本地网关",
+			"同步 Magpie",
+			"v0.42.0",
+			"Daily Coding",
+			"分组",
+			"Claude Opus 4.6",
+			"Claude Code 将通过 Magpie 自动适配 (Anthropic)",
+			"Codex 将通过 Magpie 自动适配 (Responses)",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s magpie detail view missing %q; got=%v", appearance, want, tt.Texts())
+			}
 		}
+
+		// 4. 3-Step Add Provider Wizard: Step 1 -> Step 2 -> Step 3
 		s.openAddProviderWizard()
 		tt.Frame()
 		for _, want := range []string{
@@ -134,10 +175,11 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"3. 选择模型",
 			"已在本机检测到",
 			"Magpie (本地网关)",
-			"运行中",
+			"Anthropic 协议供应商",
+			"智谱 GLM",
+			"Kimi 编程版",
 			"API 密钥供应商",
 			"本地与自定义接口",
-			"Anthropic 兼容接口",
 			"OpenRouter",
 			"Ollama (Local)",
 		} {
@@ -147,7 +189,8 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		}
 		assertNoIneligibleAgentInModelProviders(t, appearance, "wizard-step-1", tt.Texts(), "添加供应商向导")
 
-		// Opening detected Magpie pre-populates multi-protocol wizard and shows capability-driven notices + Group badges.
+		// Remove existing magpie draft so openDetectedMagpieWizard opens Step 2 fresh for Magpie.
+		s.settingsDraft.ModelProviders = s.settingsDraft.ModelProviders[:2]
 		s.openDetectedMagpieWizard()
 		tt.Frame()
 		for _, want := range []string{
@@ -299,6 +342,37 @@ func TestModelProvidersDraftAddAndSave(t *testing.T) {
 	if len(s.runtimeSettings.ModelProviders) != 1 || len(s.runtimeSettings.ModelProviders[0].Models) != len(models) {
 		t.Fatalf("expected saved runtimeSettings updated, got %+v", s.runtimeSettings.ModelProviders)
 	}
+
+	// Verify duplicate provider and smart Magpie catalog merge preserve user toggles.
+	s.duplicateModelProviderAt(0)
+	if len(s.settingsDraft.ModelProviders) != 2 || s.settingsDraft.ModelProviders[1].ID != "openrouter-copy" {
+		t.Fatalf("expected duplicated provider openrouter-copy, got %+v", s.settingsDraft.ModelProviders)
+	}
+
+	s.settingsDraft.ModelProviders = append(s.settingsDraft.ModelProviders, (domain.CustomModelProvider{
+		ID:      "magpie",
+		Name:    "Magpie",
+		API:     domain.ProviderAPIMagpie,
+		BaseURL: "http://127.0.0.1:3425",
+		Enabled: true,
+		Models: []domain.CustomModelEntry{
+			{ID: "claude/claude-opus-4-6", Name: "Old Label", Enabled: false, Agents: []string{"claude", "pi"}},
+		},
+	}).Clone())
+	added, updated := s.mergeMagpieCatalogIntoProvider(2, []domain.CustomModelEntry{
+		{ID: "claude/claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortHigh, domain.EffortMax}, NativeEndpoints: []string{"/v1/messages"}},
+		{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, IsGroup: true},
+	})
+	if added != 1 || updated != 1 {
+		t.Fatalf("expected mergeMagpieCatalogIntoProvider added=1 updated=1, got added=%d updated=%d", added, updated)
+	}
+	merged := s.settingsDraft.ModelProviders[2].Models
+	if merged[0].Enabled || merged[0].Name != "Claude Opus 4.6" || !merged[0].PrefersAnthropicNative() {
+		t.Fatalf("expected existing model to keep Enabled=false while updating metadata: %+v", merged[0])
+	}
+	if !merged[1].Enabled || !merged[1].IsRoutingGroup() {
+		t.Fatalf("expected newly merged Magpie routing group enabled: %+v", merged[1])
+	}
 }
 
 func TestModelStudioAlternatePiCodexTarget(t *testing.T) {
@@ -319,6 +393,7 @@ func TestModelStudioAlternatePiCodexTarget(t *testing.T) {
 				{ID: "openai-codex/gpt-5.4", Name: "GPT-5.4"},
 				{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3"},
 				{ID: "deepseek/deepseek-reasoner", Name: "DeepSeek R1"},
+				{ID: "anthropic-proxy/claude-sonnet-4-6", Name: "Claude Sonnet 4.6"},
 			},
 		},
 		"dim": {
@@ -368,9 +443,12 @@ func TestModelStudioAlternatePiCodexTarget(t *testing.T) {
 	if rt, mid, ok := s.alternatePiCodexTarget("dim", domain.ModelInfo{ID: "deepseek/deepseek-reasoner"}); !ok || rt != "pi" || mid != "deepseek/deepseek-reasoner" {
 		t.Fatalf("custom dim->pi failed: rt=%q mid=%q ok=%v", rt, mid, ok)
 	}
-	// Shared custom Anthropic model Claude <-> DimAgent
-	if rt, mid, ok := s.alternatePiCodexTarget("claude", domain.ModelInfo{ID: "anthropic-proxy/claude-sonnet-4-6"}); !ok || rt != "dim" || mid != "anthropic-proxy/claude-sonnet-4-6" {
-		t.Fatalf("custom claude->dim failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	// Shared custom Anthropic model Claude <-> Pi / DimAgent
+	if rt, mid, ok := s.alternatePiCodexTarget("claude", domain.ModelInfo{ID: "anthropic-proxy/claude-sonnet-4-6"}); !ok || (rt != "pi" && rt != "dim") || mid != "anthropic-proxy/claude-sonnet-4-6" {
+		t.Fatalf("custom claude->pi/dim failed: rt=%q mid=%q ok=%v", rt, mid, ok)
+	}
+	if rt, mid, ok := s.alternatePiCodexTarget("pi", domain.ModelInfo{ID: "anthropic-proxy/claude-sonnet-4-6"}); !ok || (rt != "claude" && rt != "dim") || mid != "anthropic-proxy/claude-sonnet-4-6" {
+		t.Fatalf("custom pi->claude/dim failed: rt=%q mid=%q ok=%v", rt, mid, ok)
 	}
 	// Built-in bare Claude model -> no alternate
 	if _, _, ok := s.alternatePiCodexTarget("claude", domain.ModelInfo{ID: "claude-sonnet-4-5"}); ok {

@@ -81,6 +81,13 @@ type parsedTool struct {
 	TestInfo      testSummary
 }
 
+func (pt parsedTool) multiFileEdits() []fileEditStat {
+	if pt.Category == toolCatEdit && !pt.IsRealError && !pt.IsInterrupted && len(pt.EditFiles) > 1 {
+		return pt.EditFiles
+	}
+	return nil
+}
+
 var (
 	shellLauncherPrefixRe = regexp.MustCompile(`^(?:/usr/bin/env\s+)?(?:(?:/[^\s]*/)?(?:zsh|bash|sh|fish|dash)|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\s+(?:-(?:l?c|Command)|/c)\s+`)
 	exitCodeParenRe       = regexp.MustCompile(`\((\-?\d+)\)\s*$`)
@@ -456,6 +463,20 @@ func normalizeEditFileKey(raw string) string {
 	return s
 }
 
+func unifiedDiffHeaderPath(header, prefix string) string {
+	name, _, _ := strings.Cut(header[4:], "\t")
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, "\"") {
+		if unquoted, err := strconv.Unquote(name); err == nil {
+			name = unquoted
+		}
+	}
+	if name == "/dev/null" {
+		return ""
+	}
+	return strings.TrimPrefix(name, prefix)
+}
+
 // parseUnifiedDiffEditStats parses Codex `File changes` blocks (path header + unified diff)
 // as well as standard git unified diffs into per-file +added/-removed line counts.
 func parseUnifiedDiffEditStats(diffText string) ([]fileEditStat, int, int) {
@@ -467,6 +488,8 @@ func parseUnifiedDiffEditStats(diffText string) ([]fileEditStat, int, int) {
 	curIdx := -1
 	totalAdded, totalRemoved := 0, 0
 	prevBlank := true
+	bareHeader := false
+	oldPath := ""
 
 	ensureFile := func(p string) {
 		p = strings.TrimSpace(p)
@@ -491,8 +514,16 @@ func parseUnifiedDiffEditStats(diffText string) ([]fileEditStat, int, int) {
 			continue
 		}
 		switch {
-		case strings.HasPrefix(line, "diff --git "),
-			strings.HasPrefix(line, "index "),
+		case strings.HasPrefix(line, "diff --git "):
+			if !bareHeader {
+				curIdx = -1
+			}
+			oldPath, prevBlank = "", false
+			continue
+		case strings.HasPrefix(line, "--- "):
+			oldPath, prevBlank = unifiedDiffHeaderPath(line, "a/"), false
+			continue
+		case strings.HasPrefix(line, "index "),
 			strings.HasPrefix(line, "new file mode"),
 			strings.HasPrefix(line, "deleted file mode"),
 			strings.HasPrefix(line, "old mode"),
@@ -501,22 +532,24 @@ func parseUnifiedDiffEditStats(diffText string) ([]fileEditStat, int, int) {
 			strings.HasPrefix(line, "rename to "),
 			strings.HasPrefix(line, "similarity index "),
 			strings.HasPrefix(line, "Binary files "),
-			strings.HasPrefix(line, "--- "),
-			strings.HasPrefix(line, "@@"),
 			strings.HasPrefix(line, `\ No newline`):
 			prevBlank = false
 			continue
+		case strings.HasPrefix(line, "@@"):
+			bareHeader, prevBlank = false, false
+			continue
 		case strings.HasPrefix(line, "+++ "):
 			if curIdx < 0 {
-				p := strings.TrimSpace(line[4:])
-				p = strings.TrimPrefix(p, "b/")
-				if p != "" && p != "/dev/null" {
-					ensureFile(p)
+				p := unifiedDiffHeaderPath(line, "b/")
+				if p == "" {
+					p = oldPath
 				}
+				ensureFile(p)
 			}
 			prevBlank = false
 			continue
 		case strings.HasPrefix(line, "+"):
+			bareHeader = false
 			totalAdded++
 			if curIdx >= 0 {
 				files[curIdx].Added++
@@ -524,6 +557,7 @@ func parseUnifiedDiffEditStats(diffText string) ([]fileEditStat, int, int) {
 			prevBlank = false
 			continue
 		case strings.HasPrefix(line, "-"):
+			bareHeader = false
 			totalRemoved++
 			if curIdx >= 0 {
 				files[curIdx].Removed++
@@ -536,6 +570,7 @@ func parseUnifiedDiffEditStats(diffText string) ([]fileEditStat, int, int) {
 		}
 		if prevBlank || curIdx < 0 {
 			ensureFile(trimmed)
+			bareHeader, oldPath = true, ""
 		}
 		prevBlank = false
 	}

@@ -369,9 +369,14 @@ func resolveDimCustomModel(spec agent.Spec, rawModel string) (sel *modelSelectio
 	if !ok {
 		return parseModelSelection(q), nil, "", 0
 	}
-	effAPI, effURL, ok := domain.ResolveProviderEndpointForRuntime(prov, "dim")
+	effAPI, effURL, ok := domain.ResolveMagpieModelEndpointForRuntime(prov, entry, "dim")
 	if !ok || effURL == "" {
 		return parseModelSelection(q), nil, "", 0
+	}
+	if effAPI == domain.ProviderAPIAnthropic {
+		if low := strings.ToLower(effURL); strings.HasSuffix(low, "/v1/messages") {
+			effURL = strings.TrimRight(effURL[:len(effURL)-len("/v1/messages")], "/")
+		}
 	}
 	var apiFormat string
 	switch effAPI {
@@ -385,7 +390,8 @@ func resolveDimCustomModel(spec agent.Spec, rawModel string) (sel *modelSelectio
 		apiFormat = "openai-compatible"
 	}
 	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, buildDaemonEnv(spec.Config.Env))
-	if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
+	isMagpie := domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie
+	if isMagpie {
 		apiKey = domain.ResolveMagpieAuthToken(apiKey, "dim")
 	}
 	var skipHeader string

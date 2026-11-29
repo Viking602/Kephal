@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"path"
@@ -1722,58 +1723,81 @@ func (s *desktop) loadChangesFor(id string, force bool) {
 		pv.listingChanges = false
 		return
 	}
+	pv.changesRequest++
+	request, previewRequest := pv.changesRequest, pv.diffRequest
 	go func() {
 		var changes []workspace.Change
 		err := s.client.Call(s.ctx, "changes", "", workspaceFileParams(id, ""), &changes)
 		s.post(func() {
+			if pv.changesRequest != request {
+				return
+			}
 			pv.listingChanges = false
 			if err != nil {
 				s.pushErrorToast(err.Error())
 				return
 			}
-			pv.changes = changes
-			if pv.diffPath != "" {
-				for _, change := range changes {
-					if change.Path == pv.diffPath {
-						s.openDiff(id, pv.diffPath)
-						return
-					}
-				}
-				pv.diff, pv.diffPath, pv.binaryDiff = nil, "", false
+			pv.changes, pv.changesDirty = changes, false
+			if pv.diffPath == "" || pv.diffRequest != previewRequest {
+				return
 			}
+			for _, change := range changes {
+				if change.Path == pv.diffPath {
+					s.openDiff(id, pv.diffPath)
+					return
+				}
+			}
+			pv.selectDiff("")
 		})
 	}()
 }
 
-func (s *desktop) openDiff(id, name string) {
-	pv := s.panel(id)
-	pv.diffPath, pv.issue = name, ""
-	if s.ctx == nil {
+func (pv *panelView) selectDiff(name string) uint64 {
+	if pv.cancelDiff != nil {
+		pv.cancelDiff()
+		pv.cancelDiff = nil
+	}
+	pv.diffRequest++
+	if name == "" || pv.diffPath != name {
+		pv.diff, pv.binaryDiff = nil, false
+	}
+	pv.diffPath, pv.diffErr = name, nil
+	return pv.diffRequest
+}
+
+func (pv *panelView) finishDiff(request uint64, diff *editor.DiffState, binary bool, err error) {
+	if request != pv.diffRequest || pv.diffPath == "" {
 		return
 	}
+	pv.cancelDiff = nil
+	pv.diff, pv.binaryDiff, pv.diffErr = diff, binary, err
+}
+
+func (s *desktop) openDiff(id, name string) {
+	pv := s.panel(id)
+	request := pv.selectDiff(name)
+	pv.issue = ""
+	if s.ctx == nil || name == "" {
+		return
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	pv.cancelDiff = cancel
 	go func() {
+		defer cancel()
 		var f workspace.FileDiff
-		err := s.client.Call(s.ctx, "diff", "", workspaceFileParams(id, name), &f)
-		s.post(func() {
-			if pv.diffPath != name {
-				return
-			}
-			if err != nil {
-				pv.diff = nil
-				s.pushErrorToast(err.Error())
-				return
-			}
-			pv.binaryDiff = f.Binary
+		err := s.client.Call(ctx, "diff", "", workspaceFileParams(id, name), &f)
+		if ctx.Err() != nil {
+			return
+		}
+		var diff *editor.DiffState
+		if err == nil && !f.Binary {
 			old, after := editor.NewBuffer(f.Before), editor.NewBuffer(f.After)
 			language := editor.LanguageFor(f.Path)
 			old.SetLanguage(language)
 			after.SetLanguage(language)
-			layoutMode := editor.DiffUnified
-			if s.prefs.DiffSplit {
-				layoutMode = editor.DiffSplit
-			}
-			pv.diff = &editor.DiffState{Old: old, New: after, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, Layout: layoutMode, Wrap: true}
-		})
+			diff = &editor.DiffState{Old: old, New: after, Font: ui.Font{Size: 13}, Wrap: true}
+		}
+		s.post(func() { pv.finishDiff(request, diff, f.Binary, err) })
 	}()
 }
 
@@ -1795,7 +1819,12 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		if pv.diffPath != "" {
 			toolbarIconBtn(c, p, "changes-back", s.tr("Back to changes"), "", kubai.ChevronLeft(), false, false).
-				OnClick(func() { pv.diff, pv.diffPath, pv.binaryDiff = nil, "", false })
+				OnClick(func() {
+					pv.selectDiff("")
+					if pv.changesDirty || pv.changes == nil {
+						s.loadChangesFor(t.ID, false)
+					}
+				})
 			fileIconView(c, pv.diffPath, 14)
 			ui.Text(c, pv.diffPath).Font(p.CodeFont).FontSize(11.5).FontWeight(550).TextColor(p.Text).
 				Grow(1).SingleLine().Ellipsis("…").MinWidth(0)
@@ -1859,13 +1888,18 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 			})
 		}
 		s.ghGhostIconBtn(c, p, "refresh-changes", s.tr("Refresh"), kubai.RefreshCw(), false, pv.listingChanges).
-			OnClick(func() { s.loadChanges(false) })
+			OnClick(func() { s.loadChangesFor(t.ID, false) })
 	})
 
 	if pv.listingChanges && len(pv.changes) > 0 && pv.diffPath == "" {
 		wsShimmerBar(c, p, "changes-sync-bar", s.reduceMotion(c))
 	}
 
+	if pv.diffErr != nil {
+		s.wsEmptyState(c, p, "diff-error", kubai.FileDiff(), s.tr("Could not load file diff"),
+			pv.diffErr.Error(), s.tr("Retry"), func() { s.openDiff(t.ID, pv.diffPath) })
+		return
+	}
 	if pv.binaryDiff {
 		display.Empty(c, display.EmptyProps{
 			Icon:  kubai.FileDiff(),

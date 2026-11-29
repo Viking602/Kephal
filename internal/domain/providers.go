@@ -97,6 +97,25 @@ func ResolveProviderAPIForRuntime(api ProviderAPI, rt string) (ProviderAPI, bool
 	return ResolveProviderAPIForCap(api, cap)
 }
 
+// NormalizeAnthropicSDKBaseURL normalizes an Anthropic Messages base URL for SDKs
+// (such as @anthropic-ai/sdk used by Pi) that automatically append `/v1/messages`.
+func NormalizeAnthropicSDKBaseURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if u == "" {
+		return ""
+	}
+	low := strings.ToLower(u)
+	switch {
+	case strings.HasSuffix(low, "/v1/messages"):
+		u = u[:len(u)-len("/v1/messages")]
+	case strings.HasSuffix(low, "/messages"):
+		u = u[:len(u)-len("/messages")]
+	case strings.HasSuffix(low, "/v1"):
+		u = u[:len(u)-len("/v1")]
+	}
+	return strings.TrimRight(u, "/")
+}
+
 // ResolveProviderEndpointForRuntime resolves the concrete wire protocol and
 // protocol-specific base URL for executing provider p under runtime rt.
 func ResolveProviderEndpointForRuntime(p CustomModelProvider, rt string) (effectiveAPI ProviderAPI, baseURL string, ok bool) {
@@ -112,16 +131,48 @@ func ResolveProviderEndpointForRuntime(p CustomModelProvider, rt string) (effect
 	if root == "" {
 		return "", "", false
 	}
+	return magpieEndpointForWire(effectiveAPI, root), magpieURLForWire(effectiveAPI, root), true
+}
+
+func magpieEndpointForWire(effectiveAPI ProviderAPI, _ string) ProviderAPI {
+	return effectiveAPI
+}
+
+func magpieURLForWire(effectiveAPI ProviderAPI, root string) string {
 	switch effectiveAPI {
 	case ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions:
-		return effectiveAPI, root + "/v1", true
+		return root + "/v1"
 	case ProviderAPIAnthropic:
-		return effectiveAPI, root, true
+		return root
 	case ProviderAPIGoogle:
-		return effectiveAPI, root + "/v1beta", true
+		return root + "/v1beta"
 	default:
-		return effectiveAPI, root, true
+		return root
 	}
+}
+
+// ResolveMagpieModelEndpointForRuntime resolves the optimal concrete wire protocol and
+// base URL for executing a specific model entry m on provider p under runtime rt.
+// For Magpie gateways, runtimes that support both OpenAI Responses and Anthropic Messages
+// (such as Pi and DimAgent) automatically route Anthropic-native models (whose Magpie
+// `native_endpoints` advertise `/v1/messages` without `/v1/responses`) directly over
+// Anthropic Messages at `<root>` to preserve native thinking blocks and prompt caching.
+func ResolveMagpieModelEndpointForRuntime(p CustomModelProvider, m CustomModelEntry, rt string) (effectiveAPI ProviderAPI, baseURL string, ok bool) {
+	if NormalizeProviderAPI(p.API) != ProviderAPIMagpie {
+		return ResolveProviderEndpointForRuntime(p, rt)
+	}
+	root := MagpieBaseRootURL(p.BaseURL)
+	if root == "" {
+		return "", "", false
+	}
+	cap, hasCap := RuntimeCustomProviderCap(rt)
+	if !hasCap || len(cap.SupportedAPIs) == 0 {
+		return "", "", false
+	}
+	if m.PrefersAnthropicNative() && slices.Contains(cap.SupportedAPIs, ProviderAPIAnthropic) {
+		return ProviderAPIAnthropic, root, true
+	}
+	return ResolveProviderEndpointForRuntime(p, rt)
 }
 
 // ResolveMagpieAuthToken preserves explicit LAN/remote gateway keys while defaulting
@@ -191,16 +242,53 @@ func NormalizeCustomModelAgents(api ProviderAPI, agents []string) []string {
 	return out
 }
 
+var canonicalEffortOrder = []EffortLevel{
+	EffortLow,
+	EffortMedium,
+	EffortHigh,
+	EffortXHigh,
+	EffortMax,
+}
+
+// NormalizeEffortLevels deduplicates and orders valid reasoning effort levels.
+func NormalizeEffortLevels(raw []EffortLevel) []EffortLevel {
+	if len(raw) == 0 {
+		return nil
+	}
+	have := make(map[EffortLevel]bool, len(raw))
+	for _, item := range raw {
+		norm := EffortLevel(strings.ToLower(strings.TrimSpace(string(item))))
+		switch norm {
+		case EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax:
+			have[norm] = true
+		}
+	}
+	if len(have) == 0 {
+		return nil
+	}
+	out := make([]EffortLevel, 0, len(have))
+	for _, lv := range canonicalEffortOrder {
+		if have[lv] {
+			out = append(out, lv)
+		}
+	}
+	return out
+}
+
 // CustomModelEntry defines one selectable model belonging to a CustomModelProvider.
 type CustomModelEntry struct {
-	ID            string   `json:"id"`
-	Name          string   `json:"name,omitempty"`
-	Enabled       bool     `json:"enabled"`
-	Reasoning     bool     `json:"reasoning,omitempty"`
-	ContextWindow int64    `json:"context_window,omitempty"`
-	MaxTokens     int64    `json:"max_tokens,omitempty"`
-	InputImages   bool     `json:"input_images,omitempty"`
-	Agents        []string `json:"agents,omitempty"` // Optional override within runtimes supporting parent API; empty inherits provider.Agents.
+	ID              string        `json:"id"`
+	Name            string        `json:"name,omitempty"`
+	Enabled         bool          `json:"enabled"`
+	Reasoning       bool          `json:"reasoning,omitempty"`
+	Efforts         []EffortLevel `json:"efforts,omitempty"`          // Optional explicit reasoning effort levels (e.g., from Magpie or user config).
+	ContextWindow   int64         `json:"context_window,omitempty"`
+	MaxTokens       int64         `json:"max_tokens,omitempty"`
+	InputImages     bool          `json:"input_images,omitempty"`
+	OwnedBy         string        `json:"owned_by,omitempty"`         // Optional upstream vendor ID (e.g., from Magpie /v1/models).
+	IsGroup         bool          `json:"is_group,omitempty"`         // True for Magpie routing groups.
+	NativeEndpoints []string      `json:"native_endpoints,omitempty"` // Optional Magpie native_endpoints hint (e.g. ["/v1/messages"]).
+	Agents          []string      `json:"agents,omitempty"`           // Optional override within runtimes supporting parent API; empty inherits provider.Agents.
 }
 
 // Clone returns a normalized deep copy of CustomModelEntry.
@@ -217,8 +305,69 @@ func (m CustomModelEntry) Clone(api ProviderAPI) CustomModelEntry {
 	if out.MaxTokens < 0 {
 		out.MaxTokens = 0
 	}
+	out.OwnedBy = strings.TrimSpace(m.OwnedBy)
+	out.IsGroup = out.IsRoutingGroup()
+	out.Efforts = NormalizeEffortLevels(m.Efforts)
+	if len(out.Efforts) > 0 {
+		out.Reasoning = true
+	}
+	if len(m.NativeEndpoints) > 0 {
+		seenEp := make(map[string]bool, len(m.NativeEndpoints))
+		eps := make([]string, 0, len(m.NativeEndpoints))
+		for _, rawEp := range m.NativeEndpoints {
+			ep := strings.ToLower(strings.TrimSpace(rawEp))
+			if ep != "" && !seenEp[ep] {
+				seenEp[ep] = true
+				eps = append(eps, ep)
+			}
+		}
+		out.NativeEndpoints = eps
+	} else {
+		out.NativeEndpoints = nil
+	}
 	out.Agents = NormalizeCustomModelAgents(api, m.Agents)
 	return out
+}
+
+// EffectiveEfforts returns the model's supported reasoning effort levels.
+func (m CustomModelEntry) EffectiveEfforts() []EffortLevel {
+	if norm := NormalizeEffortLevels(m.Efforts); len(norm) > 0 {
+		return norm
+	}
+	if m.Reasoning {
+		return []EffortLevel{EffortLow, EffortMedium, EffortHigh}
+	}
+	return nil
+}
+
+// IsRoutingGroup reports whether this model entry represents a Magpie routing group.
+func (m CustomModelEntry) IsRoutingGroup() bool {
+	if m.IsGroup {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "group/") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(m.OwnedBy), "group")
+}
+
+// PrefersAnthropicNative reports whether Magpie metadata indicates this model is served
+// natively over Anthropic Messages (`/v1/messages`) without native OpenAI Responses.
+func (m CustomModelEntry) PrefersAnthropicNative() bool {
+	if len(m.NativeEndpoints) == 0 {
+		return false
+	}
+	hasMessages := false
+	hasResponses := false
+	for _, ep := range m.NativeEndpoints {
+		switch strings.ToLower(strings.TrimSpace(ep)) {
+		case "/v1/messages", "anthropic-messages", "anthropic_messages":
+			hasMessages = true
+		case "/v1/responses", "responses", "openai-responses":
+			hasResponses = true
+		}
+	}
+	return hasMessages && !hasResponses
 }
 
 // EffectiveAgents returns the target agent IDs for this model under parent provider p.
@@ -437,11 +586,17 @@ func (m CustomModelEntry) ToModelInfo(p CustomModelProvider, rt string) ModelInf
 	if name == "" {
 		name = m.ID
 	}
-	var efforts []EffortLevel
+	efforts := m.EffectiveEfforts()
 	var defEffort EffortLevel
-	if m.Reasoning {
-		efforts = []EffortLevel{EffortLow, EffortMedium, EffortHigh}
-		defEffort = EffortMedium
+	if len(efforts) > 0 {
+		switch {
+		case slices.Contains(efforts, EffortMedium):
+			defEffort = EffortMedium
+		case slices.Contains(efforts, EffortHigh):
+			defEffort = EffortHigh
+		default:
+			defEffort = efforts[0]
+		}
 	}
 	ctxWin := m.ContextWindow
 	if ctxWin <= 0 {
@@ -466,10 +621,11 @@ func (m CustomModelEntry) ToModelInfo(p CustomModelProvider, rt string) ModelInf
 	}
 }
 
-// CustomProviderPreset describes a one-click Cindy-style provider template.
+// CustomProviderPreset describes a one-click provider template.
 type CustomProviderPreset struct {
 	ID             string
 	Name           string
+	Category       string // "anthropic" | "openai" | "gateway" | "local"
 	API            ProviderAPI
 	BaseURL        string
 	DefaultAgents  []string
@@ -480,37 +636,97 @@ type CustomProviderPreset struct {
 // BuiltinProviderPresets returns ready-to-use model provider templates with
 // default execution agents resolved dynamically from runtime capabilities.
 func BuiltinProviderPresets() []CustomProviderPreset {
+	anthropicAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIAnthropic)
+	responsesAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAIResponses)
+	chatAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions)
+	googleAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIGoogle)
+	magpieAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIMagpie)
+
 	return []CustomProviderPreset{
+		// Anthropic protocol presets (Claude Code + Pi + DimAgent)
 		{
-			ID:             "openai",
-			Name:           "OpenAI",
-			API:            ProviderAPIOpenAIResponses,
-			BaseURL:        "https://api.openai.com/v1",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAIResponses),
-			KeyPlaceholder: "sk-...",
+			ID:             "anthropic-compat",
+			Name:           "Anthropic",
+			Category:       "anthropic",
+			API:            ProviderAPIAnthropic,
+			BaseURL:        "https://api.anthropic.com",
+			DefaultAgents:  anthropicAgents,
+			KeyPlaceholder: "sk-ant-...",
 			DefaultModels: []CustomModelEntry{
-				{ID: "gpt-5.4", Name: "GPT-5.4", Enabled: true, Reasoning: true, ContextWindow: 400_000, MaxTokens: 32768, InputImages: true},
-				{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", Enabled: true, Reasoning: true, ContextWindow: 400_000, MaxTokens: 32768, InputImages: true},
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
+				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
 			},
 		},
 		{
-			ID:             "anthropic-compat",
-			Name:           "Anthropic Compatible",
+			ID:             "deepseek-anthropic",
+			Name:           "DeepSeek (Anthropic)",
+			Category:       "anthropic",
 			API:            ProviderAPIAnthropic,
-			BaseURL:        "https://api.anthropic.com",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIAnthropic),
-			KeyPlaceholder: "sk-ant-...",
+			BaseURL:        "https://api.deepseek.com/anthropic",
+			DefaultAgents:  anthropicAgents,
+			KeyPlaceholder: "sk-...",
 			DefaultModels: []CustomModelEntry{
-				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
-				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
+				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
+				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, ContextWindow: 128_000, MaxTokens: 16384},
+			},
+		},
+		{
+			ID:             "zhipu",
+			Name:           "Zhipu GLM",
+			Category:       "anthropic",
+			API:            ProviderAPIAnthropic,
+			BaseURL:        "https://open.bigmodel.cn/api/anthropic",
+			DefaultAgents:  anthropicAgents,
+			KeyPlaceholder: "sk-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "glm-4.7", Name: "GLM-4.7", Enabled: true, Reasoning: true, ContextWindow: 200_000, MaxTokens: 16384},
+			},
+		},
+		{
+			ID:             "kimi",
+			Name:           "Kimi Coding",
+			Category:       "anthropic",
+			API:            ProviderAPIAnthropic,
+			BaseURL:        "https://api.kimi.com/coding",
+			DefaultAgents:  anthropicAgents,
+			KeyPlaceholder: "sk-kimi-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "kimi-for-coding", Name: "Kimi for Coding", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 32768},
+			},
+		},
+		{
+			ID:             "minimax",
+			Name:           "MiniMax",
+			Category:       "anthropic",
+			API:            ProviderAPIAnthropic,
+			BaseURL:        "https://api.minimaxi.com/anthropic",
+			DefaultAgents:  anthropicAgents,
+			KeyPlaceholder: "sk-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "MiniMax-M2.5", Name: "MiniMax M2.5", Enabled: true, Reasoning: true, ContextWindow: 204_800, MaxTokens: 16384},
+			},
+		},
+		// OpenAI / Codex Responses & OpenAI Chat & Gemini presets
+		{
+			ID:             "openai",
+			Name:           "OpenAI",
+			Category:       "openai",
+			API:            ProviderAPIOpenAIResponses,
+			BaseURL:        "https://api.openai.com/v1",
+			DefaultAgents:  responsesAgents,
+			KeyPlaceholder: "sk-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "gpt-5.4", Name: "GPT-5.4", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh}, ContextWindow: 400_000, MaxTokens: 32768, InputImages: true},
+				{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh}, ContextWindow: 400_000, MaxTokens: 32768, InputImages: true},
 			},
 		},
 		{
 			ID:             "openrouter",
 			Name:           "OpenRouter",
+			Category:       "openai",
 			API:            ProviderAPIOpenAICompletions,
 			BaseURL:        "https://openrouter.ai/api/v1",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions),
+			DefaultAgents:  chatAgents,
 			KeyPlaceholder: "sk-or-v1-...",
 			DefaultModels: []CustomModelEntry{
 				{ID: "openai/gpt-5.4", Name: "GPT-5.4", Enabled: true, Reasoning: true, ContextWindow: 400_000, MaxTokens: 32768, InputImages: true},
@@ -520,9 +736,10 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 		{
 			ID:             "deepseek",
 			Name:           "DeepSeek",
+			Category:       "openai",
 			API:            ProviderAPIOpenAICompletions,
 			BaseURL:        "https://api.deepseek.com/v1",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions),
+			DefaultAgents:  chatAgents,
 			KeyPlaceholder: "sk-...",
 			DefaultModels: []CustomModelEntry{
 				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
@@ -532,9 +749,10 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 		{
 			ID:             "google",
 			Name:           "Google Gemini",
+			Category:       "openai",
 			API:            ProviderAPIGoogle,
 			BaseURL:        "https://generativelanguage.googleapis.com/v1beta",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIGoogle),
+			DefaultAgents:  googleAgents,
 			KeyPlaceholder: "AIza...",
 			DefaultModels: []CustomModelEntry{
 				{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro", Enabled: true, Reasoning: true, ContextWindow: 1_000_000, MaxTokens: 65536, InputImages: true},
@@ -544,9 +762,10 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 		{
 			ID:             "xai",
 			Name:           "xAI",
+			Category:       "openai",
 			API:            ProviderAPIOpenAICompletions,
 			BaseURL:        "https://api.x.ai/v1",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions),
+			DefaultAgents:  chatAgents,
 			KeyPlaceholder: "xai-...",
 			DefaultModels: []CustomModelEntry{
 				{ID: "grok-4", Name: "Grok 4", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 16384, InputImages: true},
@@ -555,39 +774,62 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 		{
 			ID:             "siliconflow",
 			Name:           "SiliconFlow",
+			Category:       "openai",
 			API:            ProviderAPIOpenAICompletions,
 			BaseURL:        "https://api.siliconflow.cn/v1",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions),
+			DefaultAgents:  chatAgents,
 			KeyPlaceholder: "sk-...",
 			DefaultModels: []CustomModelEntry{
 				{ID: "deepseek-ai/DeepSeek-V3", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
 			},
 		},
+		// Gateways, Local & Custom endpoints
 		{
 			ID:             "magpie",
 			Name:           "Magpie (Local Gateway)",
+			Category:       "gateway",
 			API:            ProviderAPIMagpie,
 			BaseURL:        "http://127.0.0.1:3425",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIMagpie),
+			DefaultAgents:  magpieAgents,
 			KeyPlaceholder: "magpie (local) or sk-magpie-...",
 		},
 		{
 			ID:             "ollama",
 			Name:           "Ollama (Local)",
+			Category:       "local",
 			API:            ProviderAPIOpenAICompletions,
 			BaseURL:        "http://localhost:11434/v1",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions),
+			DefaultAgents:  chatAgents,
 			KeyPlaceholder: "ollama",
 			DefaultModels: []CustomModelEntry{
 				{ID: "qwen2.5-coder:32b", Name: "Qwen 2.5 Coder 32B", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
 			},
 		},
 		{
+			ID:             "custom-anthropic",
+			Name:           "Custom Anthropic Compatible",
+			Category:       "local",
+			API:            ProviderAPIAnthropic,
+			BaseURL:        "https://api.example.com",
+			DefaultAgents:  anthropicAgents,
+			KeyPlaceholder: "sk-ant-...",
+		},
+		{
+			ID:             "custom-responses",
+			Name:           "Custom Codex Responses",
+			Category:       "local",
+			API:            ProviderAPIOpenAIResponses,
+			BaseURL:        "https://api.example.com/v1",
+			DefaultAgents:  responsesAgents,
+			KeyPlaceholder: "sk-...",
+		},
+		{
 			ID:             "custom",
 			Name:           "Custom OpenAI Compatible",
+			Category:       "local",
 			API:            ProviderAPIOpenAICompletions,
 			BaseURL:        "https://api.example.com/v1",
-			DefaultAgents:  RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions),
+			DefaultAgents:  chatAgents,
 			KeyPlaceholder: "sk-...",
 		},
 	}

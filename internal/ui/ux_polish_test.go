@@ -282,3 +282,79 @@ func TestCoalesceConsecutiveSameFileEdits(t *testing.T) {
 		t.Fatalf("expected growing merged edit row to stay expanded and update to '· 7 次修改', texts=%q", joined2)
 	}
 }
+
+func TestIndentedTraceSegmentAndToolGroupDoNotClipRightMeta(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	v := s.session(s.selected)
+	now := time.Now().UTC()
+
+	editEntry := domain.Entry{
+		ID:        "ed-seg-1",
+		RunID:     "run-seg",
+		Kind:      "tool",
+		Title:     "edit_file",
+		Status:    "completed",
+		StartedAt: now.Add(-1300 * time.Millisecond),
+		EndedAt:   now,
+		Text:      `{"Path":"D:/code/Akivili/internal/domain/registry.go","Target":"a","Replacement":"b"}`,
+	}
+	readEntry := domain.Entry{
+		ID:          "rd-seg-1",
+		RunID:       "run-seg",
+		Kind:        "tool",
+		Title:       "read_file",
+		Status:      "completed",
+		OutputLines: 289,
+		StartedAt:   now.Add(-3400 * time.Millisecond),
+		EndedAt:     now,
+		Text:        `{"Path":"D:/code/Akivili/internal/domain/providers_test.go"}` + "\n" + strings.Repeat("line\n", 289),
+	}
+	stepModel := timelineRow{
+		key:   "step-ed-seg-1",
+		kind:  timelineRowToolStep,
+		runID: "run-seg",
+		tools: []domain.Entry{editEntry},
+	}
+	groupModel := timelineRow{
+		key:   "grp-seg-1",
+		kind:  timelineRowToolGroup,
+		runID: "run-seg",
+		tools: []domain.Entry{readEntry},
+	}
+
+	p := resolvePalette("spring-missive", false, ui.Preferences{})
+	th, _ := s.current()
+	const containerW float32 = 720
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Width(containerW).Clip().Children(func() {
+			s.renderTimelineListRow(c, p, th, v, timelineListRow{
+				kind:      timelineListContent,
+				key:       stepModel.key,
+				model:     &stepModel,
+				inSegment: true,
+			})
+			s.renderTimelineListRow(c, p, th, v, timelineListRow{
+				kind:      timelineListTool,
+				key:       groupModel.key + "/tool/rd-seg-1",
+				model:     &groupModel,
+				toolIndex: 0,
+				inSegment: true,
+			})
+		})
+	}, int(containerW), 320)
+	tt.Frame()
+
+	for _, want := range []string{"1.3s", "3.4s", "289 行"} {
+		rect, ok := tt.Find(want)
+		if !ok {
+			t.Fatalf("missing expected right-aligned metadata %q in texts=%v", want, tt.Texts())
+		}
+		rightEdge := rect.X + rect.W
+		if rightEdge > containerW+0.5 {
+			t.Fatalf("right-aligned metadata %q overflows container right edge: rect=(x=%.1f w=%.1f right=%.1f) > containerW=%.1f",
+				want, rect.X, rect.W, rightEdge, containerW)
+		}
+	}
+}

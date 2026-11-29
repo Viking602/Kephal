@@ -246,9 +246,6 @@ func fetchLatestVersion(parent context.Context, runtimeID string) string {
 		}
 		return fetchJSONTagVersion(ctx, "https://api.github.com/repos/earendil-works/pi/releases/latest")
 	case "dim":
-		if v := fetchJSONTagVersion(ctx, "https://registry.npmjs.org/dimcode/alpha"); v != "" {
-			return v
-		}
 		if v := fetchJSONTagVersion(ctx, "https://registry.npmjs.org/dimcode-alpha/alpha"); v != "" {
 			return v
 		}

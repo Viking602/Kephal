@@ -300,6 +300,10 @@ type panelView struct {
 	edit                                       *editor.State
 	diff                                       *editor.DiffState
 	diffPath, issue                            string
+	diffErr                                    error
+	diffRequest, changesRequest                uint64
+	cancelDiff                                 context.CancelFunc
+	changesDirty                               bool
 	check                                      string
 	busy                                       bool
 	loaded, saving, listingChanges, binaryDiff bool
@@ -331,6 +335,7 @@ type desktop struct {
 	writes                       chan func(context.Context)
 	connected                    bool
 	starting                     bool
+	startup                      *startupTransition
 	wasDisconnected              bool
 	disconnectDismissed          bool
 	reconnectedUntil             time.Time
@@ -579,6 +584,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		retryConnectCh:  make(chan struct{}, 1),
 		writes:          make(chan func(context.Context), 128),
 		starting:        true,
+		startup:         &startupTransition{},
 		sessions:        make(map[string]*sessionView),
 		panels:          make(map[string]*panelView),
 		collapsed:       make(map[string]bool),
@@ -862,7 +868,7 @@ func (s *desktop) watch() {
 				if s.wasDisconnected {
 					s.reconnectedUntil = time.Now().Add(2 * time.Second)
 				}
-				s.starting, s.connected, s.wasDisconnected, s.disconnectDismissed = false, true, false, false
+				s.connected, s.wasDisconnected, s.disconnectDismissed = true, false, false
 				s.notice = ""
 				s.loadSettings()
 				s.loadInstallStatus()
@@ -880,7 +886,7 @@ func (s *desktop) watch() {
 		if err := s.client.Call(s.ctx, "snapshot", "", reqParams, &snap); err != nil {
 			attached = false
 			s.post(func() {
-				s.connected = false
+				s.starting, s.connected = false, false
 				s.wasDisconnected = true
 				s.disconnectDismissed = false
 				s.reconnectedUntil = time.Time{}
@@ -1093,6 +1099,13 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 		s.applyBackgroundTimelines(snap)
 		return
 	}
+	if s.starting {
+		defer func() {
+			// The first snapshot may pick a fallback thread. Wait for that
+			// thread's own snapshot before revealing its conversation.
+			s.starting = s.selected != "" && s.selected != id
+		}()
+	}
 	if !slices.EqualFunc(s.snapshot.Runs, snap.Runs, sameTimelineRun) {
 		s.runsChanged()
 	}
@@ -1153,7 +1166,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			s.bgStalledUpdates++
 			s.syncBackgroundSnapshot(t.ID, view)
 		}
-		if !wasLoaded {
+		if !wasLoaded && !s.starting {
 			s.triggerContentReveal(s.sessionSwitchDir)
 		}
 	}

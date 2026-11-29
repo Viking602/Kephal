@@ -160,7 +160,7 @@ var (
 			Capabilities: RuntimeCapabilities{
 				MidTurnSteer: true,
 				CustomProviders: &CustomProviderCapability{
-					SupportedAPIs:     []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIGoogle},
+					SupportedAPIs:     []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIAnthropic, ProviderAPIGoogle},
 					ConfigMode:        ProviderConfigModelsJSON,
 					SupportsCodexSync: true,
 				},

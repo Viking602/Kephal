@@ -12,6 +12,99 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestMultiFileEditUsesIndependentFileRows(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace, s.prefs.ShowChecks = false, false
+	s.prefs.ReduceMotion = true
+	s.snapshot.Approvals = nil
+	thread := s.snapshot.Threads[0]
+	s.selected = thread.ID
+	now := time.Now().UTC()
+	const runID = "run-multi-file-edit"
+	s.snapshot.Runs = []domain.Run{{
+		ID: runID, ThreadID: thread.ID, Kind: "agent", State: domain.Completed,
+		CreatedAt: now.Add(-30 * time.Second), StartedAt: now.Add(-30 * time.Second), FinishedAt: now.Add(-8 * time.Second),
+	}}
+	patch := strings.Join([]string{
+		"C:/repo/server/conf.go\ndiff --git a/server/conf.go b/server/conf.go\n--- a/server/conf.go\n+++ b/server/conf.go\n@@ -1 +1,2 @@\n-old_server\n+server_only_new\n+second_line",
+		"C:/repo/client/conf.go\n@@ -1,2 +1 @@\n-old_client_1\n-old_client_2\n+client_only_new",
+		"main.go\n@@ -0,0 +1,3 @@\n+first\n+second\n+third",
+		"docs/notes.md",
+	}, "\n\n")
+	v := s.session(thread.ID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "multi-in", RunID: runID, Kind: "input", Title: "User", Text: "Edit the configuration"},
+		{Seq: 2, ID: "multi-edit", RunID: runID, Kind: "tool", Title: "File changes", Status: "completed", Text: patch},
+		{Seq: 3, ID: "multi-reply", RunID: runID, Kind: "assistant", Status: "completed", Text: "Done."},
+	}
+	v.expanded["work-hdr/"+runID] = true
+	v.expanded[settledSegmentKey(runID, 0)] = true
+	tt := ui.NewTester(s.view, 1360, 950)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+
+	fileRows := 0
+	for _, row := range s.timelineListRows(thread.ID, v) {
+		if row.editFile != nil && row.model.tools[0].ID == "multi-edit" {
+			fileRows++
+		}
+	}
+	if fileRows != 4 {
+		t.Fatalf("expected four individual virtual rows, got %d", fileRows)
+	}
+	if !tt.HasText("调用了 1 个工具") || tt.HasText("已编辑 4 个文件") {
+		t.Fatalf("expected the original tool count with separate edited files, texts=%v", tt.Texts())
+	}
+	labels := []string{"已编辑 C:/repo/server/conf.go", "已编辑 C:/repo/client/conf.go", "已编辑 main.go", "已编辑 notes.md"}
+	var previousY float32
+	for i, label := range labels {
+		r, found := tt.Find(label)
+		if !found || (i > 0 && r.Y <= previousY) {
+			t.Fatalf("expected %q on its own row, texts=%v", label, tt.Texts())
+		}
+		previousY = r.Y
+	}
+	for label, count := range map[string]string{labels[0]: "+2", labels[1]: "-2", labels[2]: "+3"} {
+		file, _ := tt.Find(label)
+		stat, ok := tt.Find(count)
+		if !ok || stat.Y < file.Y-4 || stat.Y > file.Y+4 {
+			t.Fatalf("expected %q on the row for %q, texts=%v", count, label, tt.Texts())
+		}
+	}
+
+	if err := tt.Click(labels[0]); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("server_only_new") || tt.HasText("client_only_new") {
+		t.Fatalf("expanding the server file must show only its diff, texts=%v", tt.Texts())
+	}
+	if err := tt.Click(labels[1]); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("server_only_new") || !tt.HasText("client_only_new") {
+		t.Fatalf("the second file should expand independently, texts=%v", tt.Texts())
+	}
+}
+
+func TestGitEditStatsMatchInlineDiffFiles(t *testing.T) {
+	patch := "diff --git a/file with space.go b/file with space.go\n--- a/file with space.go\n+++ b/file with space.go\t\n@@ -1 +1,2 @@\n-old\n+new one\n+new two\n" +
+		"diff --git a/deleted.go b/deleted.go\n--- a/deleted.go\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-first\n-second\n"
+	stats, added, removed := parseUnifiedDiffEditStats(patch)
+	files := parseUnifiedDiffIntoFiles(patch, "")
+	if len(stats) != 2 || len(files) != 2 || added != 2 || removed != 3 {
+		t.Fatalf("expected two files at +2 -3, got stats=%+v files=%+v +%d -%d", stats, files, added, removed)
+	}
+	for i, want := range []fileEditStat{{Path: "file with space.go", Added: 2, Removed: 1}, {Path: "deleted.go", Removed: 2}} {
+		if stats[i] != want || files[i].FilePath != want.Path || files[i].Added != want.Added || files[i].Removed != want.Removed {
+			t.Fatalf("file %d mismatch: stats=%+v diff=%+v want=%+v", i, stats[i], files[i], want)
+		}
+	}
+}
+
 func TestCodexInlineDiffParsingAndIntraLineHighlights(t *testing.T) {
 	// 1. Structured JSON edit (Claude/AGY style) with StartLine & intra-line regex token diff
 	jsonEntry := domain.Entry{

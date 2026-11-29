@@ -215,16 +215,23 @@ func SaveFile(dir, rel, expected, text string) (File, error) {
 	return result, root.Rename(temp, name)
 }
 
-func Diff(ctx context.Context, t domain.Thread, change Change) (FileDiff, error) {
+func Diff(ctx context.Context, t domain.Thread, rel string) (FileDiff, error) {
 	if !t.HasGitBaseline() {
-		return FileDiff{}, fmt.Errorf("%w: git diff requires a Git repository with an initial commit", domain.ErrInvalid)
+		return FileDiff{}, domain.ErrNotFound
 	}
-	name, err := fileName(change.Path)
+	name, err := fileName(rel)
 	if err != nil {
 		return FileDiff{}, err
 	}
-	file := FileDiff{Path: filepath.ToSlash(name), Status: change.Status}
-	if change.Status != "?" && change.Status != "A" {
+	if name == "." {
+		return FileDiff{}, domain.ErrNotFound
+	}
+	file := FileDiff{Path: filepath.ToSlash(name)}
+	file.Status, err = fileChangeStatus(ctx, t, file.Path)
+	if err != nil {
+		return file, err
+	}
+	if file.Status != "?" && file.Status != "A" {
 		base, err := git(ctx, t.Worktree, "cat-file", "blob", t.BaseCommit+":"+file.Path)
 		if err != nil {
 			return file, err
@@ -237,7 +244,7 @@ func Diff(ctx context.Context, t domain.Thread, change Change) (FileDiff, error)
 			file.Before = string(base)
 		}
 	}
-	if change.Status != "D" {
+	if file.Status != "D" {
 		after, err := ReadFile(t.Worktree, file.Path)
 		if err != nil {
 			return file, err

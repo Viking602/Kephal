@@ -663,4 +663,37 @@ func TestClaudeCustomModelExecutionEnv(t *testing.T) {
 	if magEnv["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:3425" || magEnv["ANTHROPIC_AUTH_TOKEN"] != "magpie-claude" {
 		t.Fatalf("unexpected Claude Magpie env: %+v", magEnv)
 	}
+	if magEnv["ANTHROPIC_DEFAULT_HAIKU_MODEL"] != "deepseek/deepseek-v4-pro" || magEnv["CLAUDE_CODE_SUBAGENT_MODEL"] != "deepseek/deepseek-v4-pro" {
+		t.Fatalf("expected Claude tier/subagent fallbacks pointing to custom model, got %+v", magEnv)
+	}
+	for _, cloudVar := range []string{"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_MODEL"} {
+		if !slices.Contains(stripMagpie, cloudVar) {
+			t.Fatalf("expected conflicting switch %q stripped, got %v", cloudVar, stripMagpie)
+		}
+	}
+
+	// Official api.anthropic.com custom provider uses ANTHROPIC_API_KEY and strips ANTHROPIC_AUTH_TOKEN.
+	officialProviders := []domain.CustomModelProvider{
+		(domain.CustomModelProvider{
+			ID:      "anthropic",
+			Name:    "Anthropic Direct",
+			API:     domain.ProviderAPIAnthropic,
+			BaseURL: "https://api.anthropic.com",
+			APIKey:  "sk-ant-direct-key",
+			Enabled: true,
+			Models:  []domain.CustomModelEntry{{ID: "claude-opus-4-6", Enabled: true}},
+		}).Clone(),
+	}
+	_, offExtra, offStrip, offBound := codec.ResolveCustomModelExecution(
+		domain.Thread{Runtime: "claude", Model: "anthropic/claude-opus-4-6"},
+		cfg,
+		officialProviders,
+	)
+	offMap := map[string]string{}
+	for _, ev := range offExtra {
+		offMap[ev.Key] = ev.Value
+	}
+	if offBound != "anthropic/claude-opus-4-6" || offMap["ANTHROPIC_API_KEY"] != "sk-ant-direct-key" || !slices.Contains(offStrip, "ANTHROPIC_AUTH_TOKEN") {
+		t.Fatalf("expected official Anthropic provider to use ANTHROPIC_API_KEY and strip ANTHROPIC_AUTH_TOKEN, got map=%+v strip=%v", offMap, offStrip)
+	}
 }

@@ -1261,7 +1261,7 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 
 func (s *desktop) installMethodLabel(method string) string {
 	switch strings.ToLower(strings.TrimSpace(method)) {
-	case "official", "":
+	case "official":
 		return s.tr("Official installer")
 	case "winget":
 		return "WinGet"
@@ -1341,7 +1341,10 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 		verbFail = s.tr("update failed")
 		verbCancel = s.tr("update cancelled")
 	}
-	headline := fmt.Sprintf("%s %s (%s)…", verbRunning, runtimeName(rt), s.installMethodLabel(job.Method))
+	headline := fmt.Sprintf("%s %s…", verbRunning, runtimeName(rt))
+	if job.Method != "" {
+		headline = fmt.Sprintf("%s %s (%s)…", verbRunning, runtimeName(rt), s.installMethodLabel(job.Method))
+	}
 	switch job.State {
 	case app.InstallSucceeded:
 		bg, border, iconColor = p.SuccessSurface, p.Success.Alpha(0.32), p.Success

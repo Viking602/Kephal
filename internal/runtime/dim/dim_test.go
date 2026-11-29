@@ -1008,6 +1008,7 @@ func TestMagpieStartupConnectionForDim(t *testing.T) {
 		Enabled: true,
 		Models: []domain.CustomModelEntry{
 			{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true, ContextWindow: 200_000, MaxTokens: 16384},
+			{ID: "claude/claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, ContextWindow: 200_000, MaxTokens: 16384, NativeEndpoints: []string{"/v1/messages"}},
 		},
 	}).Clone()
 
@@ -1026,5 +1027,16 @@ func TestMagpieStartupConnectionForDim(t *testing.T) {
 	conn := startup.Connection
 	if conn.APIFormat != "openai-responses" || conn.BaseURL != "http://127.0.0.1:3425/v1" || conn.APIKey != "magpie-dim" {
 		t.Fatalf("unexpected Magpie Dim connection: %+v", conn)
+	}
+
+	// Anthropic-native Magpie model routes directly over Dim's native anthropic apiFormat at root.
+	selAnt, startupAnt, boundAnt, _ := resolveDimCustomModel(agent.Spec{
+		ModelProviders: []domain.CustomModelProvider{magpie},
+	}, "magpie/claude/claude-opus-4-6")
+	if boundAnt != "magpie/claude/claude-opus-4-6" || selAnt == nil || selAnt.ModelID != "claude/claude-opus-4-6" {
+		t.Fatalf("unexpected Anthropic-native Magpie Dim selection: sel=%+v bound=%q", selAnt, boundAnt)
+	}
+	if startupAnt == nil || startupAnt.Connection == nil || startupAnt.Connection.APIFormat != "anthropic" || startupAnt.Connection.BaseURL != "http://127.0.0.1:3425" || startupAnt.Connection.APIKey != "magpie-dim" {
+		t.Fatalf("expected Anthropic-native Magpie model to route via anthropic root in Dim, got %+v", startupAnt)
 	}
 }

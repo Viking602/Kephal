@@ -171,6 +171,10 @@ func (s *desktop) view(c *ui.Context) {
 	s.browserVisibleTab = 0
 	s.browserFastInputTab = 0
 	root.Children(func() {
+		if s.starting {
+			s.renderStartup(c, p)
+			return
+		}
 		ui.Box(c.Key("workbench-backdrop")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
 			ZIndex(-1).IgnoreInput(true).Cache().Draw(func(pt *ui.Painter, r ui.Rect) {
 			drawThemeBackdropRounded(pt, r, p, 0)
@@ -197,6 +201,7 @@ func (s *desktop) view(c *ui.Context) {
 			s.settings = false
 		}
 		s.renderThemeRevealWave(c, p, width, height)
+		s.renderStartup(c, p)
 	})
 	s.syncBrowserVisibility(s.browserVisibleTab)
 	s.syncBrowserFastInput()

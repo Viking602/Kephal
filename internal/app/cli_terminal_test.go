@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -93,6 +94,24 @@ func TestCLITerminalConfigRPCAndPersistence(t *testing.T) {
 		if tb.HostKind == domain.CLITermHostTern {
 			t.Fatalf("non-Tern host %q must not leak stale Tern daemon tab %+v", st.Capabilities.Config.Host, tb)
 		}
+	}
+}
+
+func TestBuildDimCLILaunchUsesAlphaCommand(t *testing.T) {
+	binDir := t.TempDir()
+	exe := filepath.Join(binDir, "dima")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	if err := os.WriteFile(exe, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	a := &App{}
+	spec, _ := a.buildCLIAgentLaunchSpec("dim", "")
+	if spec == nil || !strings.EqualFold(spec.Executable, exe) {
+		t.Fatalf("DimAgent CLI launch spec = %+v, want executable %q", spec, exe)
 	}
 }
 

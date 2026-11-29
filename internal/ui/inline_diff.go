@@ -47,8 +47,8 @@ type inlineDiffFile struct {
 }
 
 type cachedInlineDiff struct {
-	raw   string
-	files []inlineDiffFile
+	raw, fallback string
+	files         []inlineDiffFile
 }
 
 var (
@@ -114,22 +114,23 @@ func getCachedInlineDiff(entries []domain.Entry, fallbackFile string) []inlineDi
 	if len(entries) == 0 {
 		return nil
 	}
-	var keyBuf strings.Builder
-	var rawBuf strings.Builder
-	for i, e := range entries {
-		if i > 0 {
-			keyBuf.WriteByte('|')
-			rawBuf.WriteString("\n---\n")
+	cacheKey, rawKey := entries[0].ID, entries[0].Text
+	if len(entries) > 1 {
+		var keyBuf, rawBuf strings.Builder
+		for i, e := range entries {
+			if i > 0 {
+				keyBuf.WriteByte('|')
+				rawBuf.WriteString("\n---\n")
+			}
+			keyBuf.WriteString(e.ID)
+			rawBuf.WriteString(e.Text)
 		}
-		keyBuf.WriteString(e.ID)
-		rawBuf.WriteString(e.Text)
+		cacheKey, rawKey = keyBuf.String(), rawBuf.String()
 	}
-	cacheKey := keyBuf.String()
-	rawKey := rawBuf.String()
 
 	if cacheKey != "" {
 		inlineDiffCacheMu.Lock()
-		if hit, ok := inlineDiffCache[cacheKey]; ok && hit.raw == rawKey {
+		if hit, ok := inlineDiffCache[cacheKey]; ok && hit.raw == rawKey && hit.fallback == fallbackFile {
 			inlineDiffCacheMu.Unlock()
 			return hit.files
 		}
@@ -142,7 +143,7 @@ func getCachedInlineDiff(entries []domain.Entry, fallbackFile string) []inlineDi
 		if len(inlineDiffCache) > 256 {
 			clear(inlineDiffCache)
 		}
-		inlineDiffCache[cacheKey] = &cachedInlineDiff{raw: rawKey, files: files}
+		inlineDiffCache[cacheKey] = &cachedInlineDiff{raw: rawKey, fallback: fallbackFile, files: files}
 		inlineDiffCacheMu.Unlock()
 	}
 	return files
@@ -390,6 +391,8 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 	var curRaw []string
 	oldNo, newNo := 1, 1
 	prevBlank := true
+	bareHeader := false
+	oldPath := ""
 	const maxLinesPerFile = 180
 
 	flush := func() {
@@ -410,6 +413,7 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 		}
 		cur = nil
 		curRaw = nil
+		bareHeader, oldPath = false, ""
 	}
 	ensureFile := func(fp string) {
 		if cur == nil {
@@ -434,13 +438,11 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
-			flush()
-			parts := strings.Fields(line)
-			fp := ""
-			if len(parts) >= 4 {
-				fp = strings.TrimPrefix(parts[3], "b/")
+			if !bareHeader {
+				flush()
+				cur = &inlineDiffFile{}
 			}
-			ensureFile(fp)
+			oldPath = ""
 			curRaw = append(curRaw, line)
 			oldNo, newNo = 1, 1
 			prevBlank = false
@@ -452,9 +454,11 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 			oldNo, newNo = 1, 1
 			prevBlank = false
 		case strings.HasPrefix(line, "+++ "):
-			fp := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
-			fp = strings.TrimPrefix(fp, "b/")
-			if fp != "/dev/null" && fp != "" {
+			fp := unifiedDiffHeaderPath(line, "b/")
+			if fp == "" {
+				fp = oldPath
+			}
+			if fp != "" {
 				if cur != nil && cur.FilePath != "" && cur.FilePath != fp && len(cur.Lines) > 0 {
 					flush()
 				}
@@ -462,13 +466,18 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 			}
 			curRaw = append(curRaw, line)
 			prevBlank = false
-		case strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "new file ") || strings.HasPrefix(line, "deleted file ") || strings.HasPrefix(line, "old mode") || strings.HasPrefix(line, "new mode") || strings.HasPrefix(line, "rename ") || strings.HasPrefix(line, "similarity ") || strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, `\ No newline`) || strings.HasPrefix(line, "*** Begin Patch") || strings.HasPrefix(line, "*** End Patch"):
+		case strings.HasPrefix(line, "--- "):
+			oldPath = unifiedDiffHeaderPath(line, "a/")
+			curRaw = append(curRaw, line)
+			prevBlank = false
+		case strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "new file ") || strings.HasPrefix(line, "deleted file ") || strings.HasPrefix(line, "old mode") || strings.HasPrefix(line, "new mode") || strings.HasPrefix(line, "rename ") || strings.HasPrefix(line, "similarity ") || strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, `\ No newline`) || strings.HasPrefix(line, "*** Begin Patch") || strings.HasPrefix(line, "*** End Patch"):
 			if cur != nil {
 				curRaw = append(curRaw, line)
 			}
 			prevBlank = false
 			continue
 		case strings.HasPrefix(line, "@@"):
+			bareHeader = false
 			ensureFile(fallbackFile)
 			curRaw = append(curRaw, line)
 			if m := unifiedHunkRe.FindStringSubmatch(line); len(m) == 3 {
@@ -488,6 +497,7 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 			}
 			prevBlank = false
 		case strings.HasPrefix(line, "+"):
+			bareHeader = false
 			ensureFile(fallbackFile)
 			curRaw = append(curRaw, line)
 			cur.Added++
@@ -501,6 +511,7 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 			newNo++
 			prevBlank = false
 		case strings.HasPrefix(line, "-"):
+			bareHeader = false
 			ensureFile(fallbackFile)
 			curRaw = append(curRaw, line)
 			cur.Removed++
@@ -540,6 +551,7 @@ func parseUnifiedDiffIntoFiles(raw, fallbackFile string) []inlineDiffFile {
 				}
 				curRaw = []string{trimmed}
 				oldNo, newNo = 1, 1
+				bareHeader, oldPath = true, ""
 			}
 			prevBlank = false
 		}

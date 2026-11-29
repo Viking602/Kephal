@@ -189,6 +189,44 @@ func TestResolveInstallCommandUsesNativeUpdateForInstalledCLI(t *testing.T) {
 	}
 }
 
+func TestDimInstallUsesNativeAlphaPackage(t *testing.T) {
+	binDir := t.TempDir()
+	npm := "npm"
+	if goruntime.GOOS == "windows" {
+		npm += ".cmd"
+	}
+	npmPath := filepath.Join(binDir, npm)
+	if err := os.WriteFile(npmPath, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	for _, tc := range []struct {
+		name, method string
+		update       bool
+	}{
+		{name: "one-click install"},
+		{name: "retry from an older client", method: "official"},
+		{name: "update", method: "npm", update: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, method, err := resolveInstallCommand(context.Background(), "dim", tc.method, tc.update, domain.RuntimeConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"install", "-g", "--ignore-scripts", "--include=optional", "dimcode-alpha@alpha"}
+			if method != "npm" || !strings.EqualFold(cmd.Path, npmPath) || !slices.Equal(cmd.Args[1:], want) {
+				t.Fatalf("got method=%q path=%q args=%v, want npm %v", method, cmd.Path, cmd.Args, want)
+			}
+		})
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	if _, method, err := defaultInstallCommand(context.Background(), "dim", ""); method != "npm" || err == nil || !strings.Contains(err.Error(), "requires npm") {
+		t.Fatalf("without npm got method=%q error=%v, want a missing npm diagnostic", method, err)
+	}
+}
+
 func TestUpdateDetectsNoOpAndRefreshesProbeCacheOnSuccess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

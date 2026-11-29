@@ -217,9 +217,11 @@ func (s *desktop) toolGroupEntry(c *ui.Context, p palette, v *sessionView, row *
 	if pt.IsRunning {
 		c.After(250 * time.Millisecond)
 	}
-	ui.Column(c).FillWidth().Margin(top, 0, bottom, 13).Padding(1, 0, bottom, 12).
-		BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
-		s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, true)
+	ui.Box(c).FillWidth().Padding(top, 0, bottom, 13).Children(func() {
+		ui.Column(c).FillWidth().Padding(1, 0, bottom, 12).
+			BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+			s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, true)
+		})
 	})
 }
 

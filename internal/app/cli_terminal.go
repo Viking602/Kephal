@@ -17,6 +17,7 @@ import (
 	"vortex/internal/platform"
 	agent "vortex/internal/runtime"
 	"vortex/internal/runtime/agy"
+	"vortex/internal/runtime/claude"
 	"vortex/internal/tern"
 	"github.com/egoist/mygo/plugins/terminal"
 )
@@ -211,6 +212,9 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 	}
 
 	exe := strings.TrimSpace(rtCfg.Executable)
+	if exe == "" && kind == "dim" {
+		exe, _ = platform.FindExecutable("dima")
+	}
 	if exe == "" && goruntime.GOOS != "windows" {
 		lookup := kind
 		if kind == "dim" {
@@ -265,6 +269,20 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		)
 	case "claude":
 		spec.Env = append(spec.Env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
+		if strings.TrimSpace(rtCfg.Model) != "" && len(rtSettings.ModelProviders) > 0 {
+			eff, extraEnv, stripEnv, bound := (claude.Codec{}).ResolveCustomModelExecution(
+				domain.Thread{Runtime: "claude", Model: rtCfg.Model},
+				rtCfg,
+				rtSettings.ModelProviders,
+			)
+			if bound != "" {
+				spec.UnsetEnv = append(spec.UnsetEnv, stripEnv...)
+				spec.Env = append(spec.Env, extraEnv...)
+				if strings.TrimSpace(eff.Model) != "" {
+					spec.ExtraArgs = append(spec.ExtraArgs, "--model", eff.Model)
+				}
+			}
+		}
 	case "pi":
 		spec.Env = append(spec.Env, domain.EnvVar{Key: "PI_SKIP_VERSION_CHECK", Value: "1"})
 	}

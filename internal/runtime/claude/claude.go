@@ -1125,10 +1125,41 @@ func claudeEnv(extra []domain.EnvVar) []string {
 	return agent.WithDefaultEnv(env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
 }
 
-// ResolveCustomModelExecution resolves qualified custom Anthropic-compatible model
-// IDs (`<providerID>/<modelID>`) into a bare CLI `--model` value and session-scoped
-// `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_CUSTOM_HEADERS` env overrides
-// without mutating global host `~/.claude` settings.
+// claudeConflictingCloudSwitches lists Claude Code cloud provider switches whose
+// presence causes Claude Code to ignore ANTHROPIC_BASE_URL and route directly to a
+// cloud vendor endpoint. Stripping them for custom Anthropic/Magpie sessions keeps
+// custom routing reliable without modifying host shell or ~/.claude configuration.
+var claudeConflictingCloudSwitches = []string{
+	"CLAUDE_CODE_USE_BEDROCK",
+	"CLAUDE_CODE_USE_VERTEX",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"CLAUDE_CODE_USE_ANTHROPIC_AWS",
+	"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+	"CLAUDE_CODE_USE_MANTLE",
+	"ANTHROPIC_MODEL",
+}
+
+// claudeTierFallbackEnvKeys are Claude Code's tier/helper model variables. Pointing
+// them at the selected custom model prevents internal Haiku/subagent/compaction calls
+// from failing against third-party Anthropic-compatible gateways or Magpie.
+var claudeTierFallbackEnvKeys = []string{
+	"ANTHROPIC_DEFAULT_OPUS_MODEL",
+	"ANTHROPIC_DEFAULT_SONNET_MODEL",
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	"ANTHROPIC_SMALL_FAST_MODEL",
+	"CLAUDE_CODE_SUBAGENT_MODEL",
+}
+
+func isOfficialAnthropicBaseURL(raw string) bool {
+	u := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	return u == "https://api.anthropic.com" || u == "https://api.anthropic.com/v1"
+}
+
+// ResolveCustomModelExecution resolves qualified custom Anthropic-compatible or Magpie
+// model IDs (`<providerID>/<modelID>`) into a bare CLI `--model` value and session-scoped
+// `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY` for official
+// Anthropic API) / `ANTHROPIC_CUSTOM_HEADERS` / tier fallback env overrides without
+// mutating global host `~/.claude` settings.
 func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider) (domain.Thread, []domain.EnvVar, []string, string) {
 	selected := strings.TrimSpace(t.Model)
 	if selected == "" {
@@ -1142,20 +1173,45 @@ func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConf
 	if !ok {
 		return t, nil, nil, ""
 	}
+	isMagpie := domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie
+	// Strip trailing `/v1/messages` if pasted directly.
+	if low := strings.ToLower(effURL); strings.HasSuffix(low, "/v1/messages") {
+		effURL = strings.TrimRight(effURL[:len(effURL)-len("/v1/messages")], "/")
+	}
 	eff := t
 	eff.Model = entry.ID
 	var extra []domain.EnvVar
 	if effURL != "" {
 		extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_BASE_URL", Value: effURL})
 	}
-	var strip []string
+	strip := append([]string(nil), claudeConflictingCloudSwitches...)
 	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, claudeEnv(cfg.Env))
-	if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
+	if isMagpie {
 		apiKey = domain.ResolveMagpieAuthToken(apiKey, "claude")
 	}
 	if apiKey != "" {
-		extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_AUTH_TOKEN", Value: apiKey})
-		strip = append(strip, "ANTHROPIC_API_KEY")
+		if !isMagpie && isOfficialAnthropicBaseURL(effURL) {
+			extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_API_KEY", Value: apiKey})
+			strip = append(strip, "ANTHROPIC_AUTH_TOKEN")
+		} else {
+			extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_AUTH_TOKEN", Value: apiKey})
+			strip = append(strip, "ANTHROPIC_API_KEY")
+		}
+	}
+	// Route Claude Code's internal tier/helper/subagent calls to the selected custom model
+	// unless the user explicitly pinned a tier env var in cfg.Env.
+	userPinned := map[string]bool{}
+	for _, kv := range cfg.Env {
+		if k := strings.ToUpper(strings.TrimSpace(kv.Key)); k != "" && strings.TrimSpace(kv.Value) != "" {
+			userPinned[k] = true
+		}
+	}
+	if !isOfficialAnthropicBaseURL(effURL) || isMagpie {
+		for _, tierKey := range claudeTierFallbackEnvKeys {
+			if !userPinned[tierKey] {
+				extra = append(extra, domain.EnvVar{Key: tierKey, Value: entry.ID})
+			}
+		}
 	}
 	if len(prov.Headers) > 0 {
 		lines := make([]string, 0, len(prov.Headers))

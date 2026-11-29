@@ -1251,8 +1251,9 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 		if zh {
 			contLbl = "继续"
 		}
-		ui.Column(c.Key("failed-card-"+e.ID)).FillWidth().Margin(4, 0, 6, 4).Padding(2, 0, 4, 14).Gap(6).
-			BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.80)).Children(func() {
+		ui.Box(c.Key("failed-card-"+e.ID)).FillWidth().Padding(4, 0, 6, 4).Children(func() {
+			ui.Column(c).FillWidth().Padding(2, 0, 4, 14).Gap(6).
+				BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.80)).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
 					ui.Icon(c, kubai.CircleAlert()).Size(14, 14).FontSize(14).TextColor(p.FailAccent).Shrink(0)
@@ -1305,6 +1306,7 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 					ui.Text(c, detail).Font(p.CodeFont).FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
 				})
 			}
+		})
 		})
 		return
 	}

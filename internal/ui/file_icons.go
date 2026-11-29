@@ -281,8 +281,6 @@ func parseFileLinkDest(dest string) (parsedFileLink, bool) {
 		p = u.Path
 		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 			p = "//" + u.Host + p
-		} else if runtime.GOOS == "windows" && strings.HasPrefix(p, "/") && filepath.IsAbs(p[1:]) {
-			p = p[1:]
 		}
 		if frag := strings.TrimSpace(u.Fragment); frag != "" {
 			if m := hashLineRe.FindStringSubmatch(frag); len(m) == 2 {
@@ -321,6 +319,10 @@ func parseFileLinkDest(dest string) (parsedFileLink, bool) {
 		p = p[:m[0]]
 	}
 	p = strings.TrimSpace(p)
+	// Both file URLs and bare Markdown destinations can prefix a drive path with a slash.
+	if runtime.GOOS == "windows" && strings.HasPrefix(p, "/") && isWindowsAbsPath(p[1:]) {
+		p = p[1:]
+	}
 	if p == "" || strings.ContainsRune(p, 0) || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) {
 		return parsedFileLink{}, false
 	}
@@ -526,7 +528,11 @@ func (s *desktop) openMarkdownLink(t domain.Thread, dest string) {
 	}
 	if absPath != "" && isExternalOpenFilePath(absPath) {
 		if err := mygo.Shell.OpenPath(absPath); err != nil {
-			s.openFolderInOS(absPath)
+			if runtime.GOOS == "windows" {
+				s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
+			} else {
+				s.openFolderInOS(absPath)
+			}
 		}
 		return
 	}
@@ -1046,7 +1052,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				isOpen := **openPtr
 				prog := panelRevealProgress(card, "det-prog", isOpen, reduceMotion, false)
 				card.Children(func() {
-					hdr := ui.ButtonBase(c.Key(detKey + "-hdr")).Label(seg.summary).
+				hdr := ui.ButtonBase(c.Key(detKey + "-hdr")).Label(seg.summary).
 						FillWidth().MinHeight(32).Padding(6, 10).Gap(7).
 						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
 					if !reduceMotion {

@@ -27,8 +27,10 @@ type FetchProviderModelsParams struct {
 
 // FetchProviderModelsResult returns models discovered from a remote provider's `/models` endpoint.
 type FetchProviderModelsResult struct {
-	Models []domain.CustomModelEntry `json:"models,omitempty"`
-	Error  string                    `json:"error,omitempty"`
+	Models        []domain.CustomModelEntry `json:"models,omitempty"`
+	MagpieVersion string                    `json:"magpie_version,omitempty"`
+	GroupCount    int                       `json:"group_count,omitempty"`
+	Error         string                    `json:"error,omitempty"`
 }
 
 // TestProviderConnectionParams parameterizes the `providers.test_connection` RPC.
@@ -45,6 +47,8 @@ type TestProviderConnectionResult struct {
 	OK          bool   `json:"ok"`
 	LatencyMs   int64  `json:"latency_ms"`
 	ModelCount  int    `json:"model_count,omitempty"`
+	GroupCount  int    `json:"group_count,omitempty"`
+	Version     string `json:"version,omitempty"`
 	SampleModel string `json:"sample_model,omitempty"`
 	Error       string `json:"error,omitempty"`
 }
@@ -59,12 +63,39 @@ func (a *App) testProviderConnection(ctx context.Context, p TestProviderConnecti
 	return TestProviderConnection(ctx, p)
 }
 
-// TestProviderConnection verifies endpoint reachability and credentials (similar to Cindy's
-// Step-2 "Test connection" action) against the provider's `/models` listing endpoint.
+// TestProviderConnection verifies endpoint reachability and credentials
+// against the provider's `/models` listing endpoint (and `/api/hello` for Magpie).
 func TestProviderConnection(ctx context.Context, p TestProviderConnectionParams) TestProviderConnectionResult {
 	started := time.Now()
 	if domain.IsUnsupportedProviderAPI(p.API) {
 		return TestProviderConnectionResult{Error: fmt.Sprintf("Protocol %q is not supported by any registered runtime.", p.API)}
+	}
+	if domain.NormalizeProviderAPI(p.API) == domain.ProviderAPIMagpie {
+		st := ProbeMagpie(ctx, p.BaseURL, "custom", false, p.APIKey, p.Headers, 12*time.Second)
+		elapsed := max(int64(1), time.Since(started).Milliseconds())
+		if !st.Running {
+			errMsg := st.Error
+			if errMsg == "" {
+				errMsg = "Magpie gateway is not reachable."
+			}
+			return TestProviderConnectionResult{
+				OK:        false,
+				LatencyMs: elapsed,
+				Error:     errMsg,
+			}
+		}
+		sample := ""
+		if len(st.Models) > 0 {
+			sample = st.Models[0].ID
+		}
+		return TestProviderConnectionResult{
+			OK:          true,
+			LatencyMs:   elapsed,
+			ModelCount:  st.ModelCount,
+			GroupCount:  st.GroupCount,
+			Version:     st.Version,
+			SampleModel: sample,
+		}
 	}
 	res := FetchProviderModels(ctx, FetchProviderModelsParams{
 		API:     p.API,
@@ -88,6 +119,8 @@ func TestProviderConnection(ctx context.Context, p TestProviderConnectionParams)
 		OK:          true,
 		LatencyMs:   elapsed,
 		ModelCount:  len(res.Models),
+		GroupCount:  res.GroupCount,
+		Version:     res.MagpieVersion,
 		SampleModel: sample,
 	}
 }
@@ -122,10 +155,16 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 			endpoint += sep + "key=" + url.QueryEscape(apiKey)
 		}
 	case domain.ProviderAPIAnthropic:
-		if strings.HasSuffix(strings.ToLower(baseURL), "/v1") {
-			endpoint = baseURL + "/models"
-		} else {
-			endpoint = baseURL + "/v1/models"
+		anthBase := strings.TrimRight(baseURL, "/")
+		lowAnth := strings.ToLower(anthBase)
+		switch {
+		case strings.HasSuffix(lowAnth, "/v1/messages"):
+			anthBase = anthBase[:len(anthBase)-len("/messages")]
+			endpoint = anthBase + "/models"
+		case strings.HasSuffix(lowAnth, "/v1"):
+			endpoint = anthBase + "/models"
+		default:
+			endpoint = anthBase + "/v1/models"
 		}
 	case domain.ProviderAPIMagpie:
 		root := domain.MagpieBaseRootURL(baseURL)
@@ -133,47 +172,69 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 			return FetchProviderModelsResult{Error: "Base URL is required."}
 		}
 		endpoint = root + "/v1/models"
-		apiKey = domain.ResolveMagpieAuthToken(apiKey, "vortex")
+		apiKey = domain.ResolveMagpieAuthToken(apiKey, "kephal")
 	default:
 		endpoint = baseURL + "/models"
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return FetchProviderModelsResult{Error: err.Error()}
-	}
-	req.Header.Set("Accept", "application/json")
-	switch api {
-	case domain.ProviderAPIGoogle:
-		// API key passed via query parameter above.
-	case domain.ProviderAPIAnthropic:
-		req.Header.Set("anthropic-version", "2023-06-01")
-		if apiKey != "" {
-			req.Header.Set("x-api-key", apiKey)
+
+	doRequest := func(useAnthropicBearer bool) (*http.Response, []byte, error) {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, nil, err
 		}
-	default:
-		if apiKey != "" {
-			req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Accept", "application/json")
+		switch api {
+		case domain.ProviderAPIGoogle:
+			// API key passed via query parameter above.
+		case domain.ProviderAPIAnthropic:
+			req.Header.Set("anthropic-version", "2023-06-01")
+			if apiKey != "" {
+				if useAnthropicBearer {
+					req.Header.Set("Authorization", "Bearer "+apiKey)
+				} else {
+					req.Header.Set("x-api-key", apiKey)
+				}
+			}
+		case domain.ProviderAPIMagpie:
+			req.Header.Set("User-Agent", magpieClientUserAgent)
+			if apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
+		default:
+			if apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
 		}
-	}
-	for k, v := range p.Headers {
-		kk := strings.TrimSpace(k)
-		if kk != "" && strings.TrimSpace(v) != "" {
-			req.Header.Set(kk, strings.TrimSpace(v))
+		for k, v := range p.Headers {
+			kk := strings.TrimSpace(k)
+			if kk != "" && strings.TrimSpace(v) != "" {
+				req.Header.Set(kk, strings.TrimSpace(v))
+			}
 		}
+		resp, err := providerFetchClient.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return resp, body, err
 	}
 
-	resp, err := providerFetchClient.Do(req)
+	resp, body, err := doRequest(false)
 	if err != nil {
 		return FetchProviderModelsResult{Error: err.Error()}
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return FetchProviderModelsResult{Error: err.Error()}
+	// Many third-party Anthropic-compatible gateways accept Bearer auth rather than x-api-key;
+	// retry once transparently with Authorization: Bearer on 401/403.
+	if api == domain.ProviderAPIAnthropic && apiKey != "" &&
+		(resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+		!hasHeaderKeyFold(p.Headers, "Authorization") {
+		if retryResp, retryBody, retryErr := doRequest(true); retryErr == nil && retryResp.StatusCode >= 200 && retryResp.StatusCode < 300 {
+			resp, body = retryResp, retryBody
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(body))
@@ -196,7 +257,22 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 		}
 		return FetchProviderModelsResult{Error: "Endpoint returned no models."}
 	}
-	return FetchProviderModelsResult{Models: models}
+	groups := 0
+	for _, m := range models {
+		if m.IsRoutingGroup() {
+			groups++
+		}
+	}
+	return FetchProviderModelsResult{Models: models, GroupCount: groups}
+}
+
+func hasHeaderKeyFold(headers map[string]string, target string) bool {
+	for k := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), target) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomModelEntry, error) {
@@ -204,8 +280,8 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 	var all []domain.CustomModelEntry
 	var filtered []domain.CustomModelEntry
 
-	add := func(id, name string, ctxWin, maxTok int64, reasonOverride, visionOverride *bool) {
-		id = strings.TrimSpace(id)
+	add := func(entry domain.CustomModelEntry, reasonOverride, visionOverride *bool) {
+		id := strings.TrimSpace(entry.ID)
 		if id == "" {
 			return
 		}
@@ -214,30 +290,31 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			return
 		}
 		seen[low] = true
-		name = strings.TrimSpace(name)
-		if name == "" {
-			name = id
+		entry.ID = id
+		entry.Name = strings.TrimSpace(entry.Name)
+		if entry.Name == "" {
+			entry.Name = id
 		}
-		if ctxWin <= 0 {
-			ctxWin = domain.InferModelContextWindow("pi", id)
+		if entry.ContextWindow <= 0 {
+			entry.ContextWindow = domain.InferModelContextWindow("pi", id)
 		}
+		entry.Efforts = domain.NormalizeEffortLevels(entry.Efforts)
 		reasoning := inferModelReasoning(id)
 		if reasonOverride != nil {
 			reasoning = *reasonOverride
+		}
+		if len(entry.Efforts) > 0 {
+			reasoning = true
 		}
 		vision := inferModelVision(id)
 		if visionOverride != nil {
 			vision = *visionOverride
 		}
-		entry := domain.CustomModelEntry{
-			ID:            id,
-			Name:          name,
-			Enabled:       true,
-			Reasoning:     reasoning,
-			ContextWindow: ctxWin,
-			MaxTokens:     maxTok,
-			InputImages:   vision,
-		}
+		entry.Enabled = true
+		entry.Reasoning = reasoning
+		entry.InputImages = vision
+		entry.OwnedBy = strings.TrimSpace(entry.OwnedBy)
+		entry.IsGroup = entry.IsRoutingGroup()
 		all = append(all, entry)
 		if !isNonChatUtilityModel(low) {
 			filtered = append(filtered, entry)
@@ -263,20 +340,34 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				continue
 			}
 			id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
-			add(id, m.DisplayName, m.InputTokenLimit, m.OutputTokenLimit, nil, nil)
+			add(domain.CustomModelEntry{
+				ID:            id,
+				Name:          m.DisplayName,
+				ContextWindow: m.InputTokenLimit,
+				MaxTokens:     m.OutputTokenLimit,
+				OwnedBy:       "google",
+			}, nil, nil)
 		}
 	default:
 		var doc struct {
 			Data []struct {
-				ID              string   `json:"id"`
-				Name            string   `json:"name"`
-				DisplayName     string   `json:"display_name"`
-				MagpieLabel     string   `json:"magpie_label"`
-				ContextLength   int64    `json:"context_length"`
-				ContextWindow   int64    `json:"context_window"`
-				MaxOutputTokens int64    `json:"max_output_tokens"`
-				Reasoning       *bool    `json:"reasoning"`
-				ReasoningLevels []string `json:"reasoning_levels"`
+				ID                       string   `json:"id"`
+				Name                     string   `json:"name"`
+				DisplayName              string   `json:"display_name"`
+				MagpieLabel              string   `json:"magpie_label"`
+				OwnedBy                  string   `json:"owned_by"`
+				Kind                     string   `json:"kind"`
+				ContextLength            int64    `json:"context_length"`
+				ContextWindow            int64    `json:"context_window"`
+				MaxInputTokens           int64    `json:"max_input_tokens"`
+				MaxOutputTokens          int64    `json:"max_output_tokens"`
+				MaxTokens                int64    `json:"max_tokens"`
+				Reasoning                *bool    `json:"reasoning"`
+				ReasoningLevels          []string `json:"reasoning_levels"`
+				SupportedReasoningLevels []struct {
+					Effort string `json:"effort"`
+				} `json:"supported_reasoning_levels"`
+				NativeEndpoints []string `json:"native_endpoints"`
 				Modalities      *struct {
 					Input []string `json:"input"`
 				} `json:"modalities"`
@@ -290,6 +381,9 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			return nil, fmt.Errorf("failed to parse models response: %w", err)
 		}
 		for _, m := range doc.Data {
+			if kind := strings.TrimSpace(m.Kind); kind != "" && !strings.EqualFold(kind, "chat") {
+				continue
+			}
 			name := strings.TrimSpace(m.MagpieLabel)
 			if name == "" {
 				name = strings.TrimSpace(m.DisplayName)
@@ -301,11 +395,32 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			if ctxWin <= 0 {
 				ctxWin = m.ContextLength
 			}
+			if ctxWin <= 0 {
+				ctxWin = m.MaxInputTokens
+			}
+			maxTok := m.MaxOutputTokens
+			if maxTok <= 0 {
+				maxTok = m.MaxTokens
+			}
+			var rawEfforts []domain.EffortLevel
+			for _, lv := range m.ReasoningLevels {
+				if s := strings.TrimSpace(lv); s != "" {
+					rawEfforts = append(rawEfforts, domain.EffortLevel(s))
+				}
+			}
+			if len(rawEfforts) == 0 {
+				for _, item := range m.SupportedReasoningLevels {
+					if s := strings.TrimSpace(item.Effort); s != "" {
+						rawEfforts = append(rawEfforts, domain.EffortLevel(s))
+					}
+				}
+			}
+			efforts := domain.NormalizeEffortLevels(rawEfforts)
 			var reasonOverride *bool
 			if m.Reasoning != nil {
-				r := *m.Reasoning || len(m.ReasoningLevels) > 0
+				r := *m.Reasoning || len(efforts) > 0
 				reasonOverride = &r
-			} else if len(m.ReasoningLevels) > 0 {
+			} else if len(efforts) > 0 {
 				r := true
 				reasonOverride = &r
 			}
@@ -314,7 +429,18 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				v := containsStringFold(m.Modalities.Input, "image")
 				visionOverride = &v
 			}
-			add(m.ID, name, ctxWin, m.MaxOutputTokens, reasonOverride, visionOverride)
+			isGroup := strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "group/") ||
+				strings.EqualFold(strings.TrimSpace(m.OwnedBy), "group")
+			add(domain.CustomModelEntry{
+				ID:              m.ID,
+				Name:            name,
+				Efforts:         efforts,
+				ContextWindow:   ctxWin,
+				MaxTokens:       maxTok,
+				OwnedBy:         m.OwnedBy,
+				IsGroup:         isGroup,
+				NativeEndpoints: m.NativeEndpoints,
+			}, reasonOverride, visionOverride)
 		}
 		if len(doc.Data) == 0 {
 			for _, m := range doc.Models {
@@ -322,7 +448,7 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				if id == "" {
 					id = strings.TrimSpace(m.Name)
 				}
-				add(id, m.Name, 0, 0, nil, nil)
+				add(domain.CustomModelEntry{ID: id, Name: m.Name}, nil, nil)
 			}
 		}
 	}
@@ -333,8 +459,8 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 	}
 	sort.Slice(result, func(i, j int) bool {
 		if api == domain.ProviderAPIMagpie {
-			gi := strings.HasPrefix(strings.ToLower(result[i].ID), "group/")
-			gj := strings.HasPrefix(strings.ToLower(result[j].ID), "group/")
+			gi := result[i].IsRoutingGroup()
+			gj := result[j].IsRoutingGroup()
 			if gi != gj {
 				return gi
 			}

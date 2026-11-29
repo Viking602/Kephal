@@ -567,8 +567,6 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 
 	// --- 1. Stage merged auth.json ---
 	authDoc := readJSONObjectMap(filepath.Join(realPiAgent, "auth.json"))
-	// Anthropic is intentionally not supported in Vortex's Pi isolation profile.
-	delete(authDoc, "anthropic")
 	authModified := false
 	if bridgeCodex && codexAuth.Authenticated() {
 		if authDoc == nil {
@@ -624,9 +622,6 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 	if modelsDoc != nil {
 		if existing, ok := modelsDoc["providers"].(map[string]any); ok {
 			for k, v := range existing {
-				if strings.EqualFold(strings.TrimSpace(k), "anthropic") {
-					continue
-				}
 				providersMap[k] = v
 			}
 		}
@@ -689,6 +684,9 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 		if !ok || effURL == "" {
 			continue
 		}
+		if effAPI == domain.ProviderAPIAnthropic {
+			effURL = domain.NormalizeAnthropicSDKBaseURL(effURL)
+		}
 		enabledModels := norm.EnabledModelsForRuntime("pi")
 		if len(enabledModels) == 0 {
 			continue
@@ -716,7 +714,7 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 			}
 			provEntry["headers"] = headers
 		}
-		provEntry["models"] = mergePiModelSpecs(provEntry["models"], buildPiCustomModelSpecs(enabledModels))
+		provEntry["models"] = mergePiModelSpecs(provEntry["models"], buildPiCustomModelSpecs(norm, effAPI, effURL, enabledModels))
 		providersMap[norm.ID] = provEntry
 		modelsModified = true
 	}
@@ -890,8 +888,9 @@ func buildPiCodexModelSpecs(models []domain.ModelInfo) []map[string]any {
 	return specs
 }
 
-func buildPiCustomModelSpecs(models []domain.CustomModelEntry) []map[string]any {
+func buildPiCustomModelSpecs(prov domain.CustomModelProvider, providerAPI domain.ProviderAPI, providerURL string, models []domain.CustomModelEntry) []map[string]any {
 	specs := make([]map[string]any, 0, len(models))
+	isMagpie := domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie
 	for _, m := range models {
 		id := strings.TrimSpace(m.ID)
 		if id == "" {
@@ -916,14 +915,45 @@ func buildPiCustomModelSpecs(models []domain.CustomModelEntry) []map[string]any 
 		if m.InputImages {
 			inputs = append(inputs, "image")
 		}
-		specs = append(specs, map[string]any{
+		efforts := m.EffectiveEfforts()
+		reasoning := m.Reasoning || len(efforts) > 0
+		spec := map[string]any{
 			"id":            id,
 			"name":          name,
-			"reasoning":     m.Reasoning,
+			"reasoning":     reasoning,
 			"input":         inputs,
 			"contextWindow": ctxWin,
 			"maxTokens":     maxTok,
-		})
+		}
+		modelAPI := providerAPI
+		if isMagpie {
+			if mAPI, mURL, ok := domain.ResolveMagpieModelEndpointForRuntime(prov, m, "pi"); ok {
+				modelAPI = mAPI
+				if mAPI != providerAPI {
+					spec["api"] = string(mAPI)
+				}
+				if mURL != "" && mURL != providerURL {
+					spec["baseUrl"] = mURL
+				}
+			}
+		}
+		if modelAPI == domain.ProviderAPIOpenAIResponses {
+			spec["compat"] = map[string]any{"supportsStrictMode": true}
+		}
+		if len(efforts) > 0 {
+			thinkingMap := map[string]string{}
+			for _, eff := range efforts {
+				if eff == domain.EffortXHigh {
+					thinkingMap["xhigh"] = "xhigh"
+				} else if eff == domain.EffortMax {
+					thinkingMap["max"] = "max"
+				}
+			}
+			if len(thinkingMap) > 0 {
+				spec["thinkingLevelMap"] = thinkingMap
+			}
+		}
+		specs = append(specs, spec)
 	}
 	return specs
 }

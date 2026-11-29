@@ -112,7 +112,7 @@ func TestReadCodexHostAuthAndStagePiBridge(t *testing.T) {
 		t.Fatalf("StagePiAuthAndModels failed: %v", err)
 	}
 
-	// Check staged auth.json preserves host google key, strips anthropic, and bridges openai-codex OAuth.
+	// Check staged auth.json preserves both host google & anthropic keys and bridges openai-codex OAuth.
 	stagedAuthRaw, err := os.ReadFile(filepath.Join(staged, "auth.json"))
 	if err != nil {
 		t.Fatalf("read staged auth.json: %v", err)
@@ -124,8 +124,8 @@ func TestReadCodexHostAuthAndStagePiBridge(t *testing.T) {
 	if stagedAuth["google"]["key"] != "AIza-host" {
 		t.Fatalf("host google key lost: %+v", stagedAuth["google"])
 	}
-	if _, hasAnth := stagedAuth["anthropic"]; hasAnth {
-		t.Fatalf("expected anthropic stripped from staged Pi auth.json: %+v", stagedAuth)
+	if stagedAuth["anthropic"]["key"] != "sk-ant-host" {
+		t.Fatalf("expected host anthropic key preserved in staged Pi auth.json: %+v", stagedAuth)
 	}
 	codexCred := stagedAuth["openai-codex"]
 	if codexCred["type"] != "oauth" || codexCred["access"] != accJWT || codexCred["refresh"] != "rt_codex_xyz" || codexCred["accountId"] != "acct_jwt_123" {
@@ -264,7 +264,20 @@ func TestStagePiAuthAndModelsMagpieProvider(t *testing.T) {
 			Enabled: true,
 			Models: []domain.CustomModelEntry{
 				{ID: "deepseek/deepseek-v4-pro", Name: "DeepSeek V4 Pro", Enabled: true, Reasoning: true},
-				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true},
+				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortHigh, domain.EffortXHigh}},
+				{ID: "claude/claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortHigh, domain.EffortMax}, NativeEndpoints: []string{"/v1/messages"}},
+			},
+		},
+		{
+			ID:      "zhipu",
+			Name:    "Zhipu GLM",
+			API:     domain.ProviderAPIAnthropic,
+			BaseURL: "https://open.bigmodel.cn/api/anthropic/v1",
+			APIKey:  "sk-zhipu-test",
+			Enabled: true,
+			Agents:  []string{"claude", "pi", "dim"},
+			Models: []domain.CustomModelEntry{
+				{ID: "glm-4.7", Name: "GLM-4.7", Enabled: true, Reasoning: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}},
 			},
 		},
 	}
@@ -281,7 +294,11 @@ func TestStagePiAuthAndModelsMagpieProvider(t *testing.T) {
 			API     string `json:"api"`
 			APIKey  string `json:"apiKey"`
 			Models  []struct {
-				ID string `json:"id"`
+				ID               string            `json:"id"`
+				API              string            `json:"api"`
+				BaseURL          string            `json:"baseUrl"`
+				ThinkingLevelMap map[string]string `json:"thinkingLevelMap"`
+				Compat           map[string]any    `json:"compat"`
 			} `json:"models"`
 		} `json:"providers"`
 	}
@@ -295,7 +312,25 @@ func TestStagePiAuthAndModelsMagpieProvider(t *testing.T) {
 	if mp.BaseURL != "http://127.0.0.1:3425/v1" || mp.API != string(domain.ProviderAPIOpenAIResponses) || mp.APIKey != "magpie-pi" {
 		t.Fatalf("unexpected magpie staged Pi config: %+v", mp)
 	}
-	if len(mp.Models) != 2 || mp.Models[0].ID != "deepseek/deepseek-v4-pro" || mp.Models[1].ID != "group/daily-coding" {
+	if len(mp.Models) != 3 || mp.Models[0].ID != "deepseek/deepseek-v4-pro" || mp.Models[1].ID != "group/daily-coding" || mp.Models[2].ID != "claude/claude-opus-4-6" {
 		t.Fatalf("unexpected magpie models in staged Pi models.json: %+v", mp.Models)
+	}
+	if mp.Models[1].ThinkingLevelMap["xhigh"] != "xhigh" || mp.Models[1].Compat["supportsStrictMode"] != true {
+		t.Fatalf("expected xhigh thinkingLevelMap and strict compat on Responses model: %+v", mp.Models[1])
+	}
+	if mp.Models[2].API != string(domain.ProviderAPIAnthropic) || mp.Models[2].BaseURL != "http://127.0.0.1:3425" || mp.Models[2].ThinkingLevelMap["max"] != "max" {
+		t.Fatalf("expected Anthropic-native Magpie model override in Pi models.json: %+v", mp.Models[2])
+	}
+
+	// Custom Anthropic provider is materialized cleanly for Pi with /v1 stripped for @anthropic-ai/sdk.
+	zp, ok := doc.Providers["zhipu"]
+	if !ok {
+		t.Fatalf("expected zhipu Anthropic provider in staged Pi models.json: %s", modelsRaw)
+	}
+	if zp.API != string(domain.ProviderAPIAnthropic) || zp.BaseURL != "https://open.bigmodel.cn/api/anthropic" || zp.APIKey != "sk-zhipu-test" {
+		t.Fatalf("unexpected zhipu staged Pi Anthropic config: %+v", zp)
+	}
+	if len(zp.Models) != 1 || zp.Models[0].ID != "glm-4.7" || zp.Models[0].ThinkingLevelMap["max"] != "max" {
+		t.Fatalf("unexpected zhipu staged Pi models: %+v", zp.Models)
 	}
 }

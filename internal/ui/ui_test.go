@@ -1940,6 +1940,34 @@ func TestFileLinkDefaultAppMenu(t *testing.T) {
 	}
 }
 
+func TestWindowsMarkdownFileLinksResolveDrivePaths(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows path semantics")
+	}
+	const worktree = `D:\code\Akivili`
+	for _, tc := range []struct {
+		dest, wantAbs, wantRel string
+		wantLine               int
+	}{
+		{"/D:/code/Akivili/dist/kephal-windows-amd64.zip", `D:\code\Akivili\dist\kephal-windows-amd64.zip`, "dist/kephal-windows-amd64.zip", 0},
+		{"D:/code/Akivili/dist/kephal-windows-amd64.zip", `D:\code\Akivili\dist\kephal-windows-amd64.zip`, "dist/kephal-windows-amd64.zip", 0},
+		{"/C:/Release%20files/便携版.zip", `C:\Release files\便携版.zip`, "", 0},
+		{"/D:/code/Akivili/internal/ui/file_icons.go:532", `D:\code\Akivili\internal\ui\file_icons.go`, "internal/ui/file_icons.go", 532},
+		{"file:///C:/Release%20files/便携版.zip", `C:\Release files\便携版.zip`, "", 0},
+		{"file://server/releases/kephal.zip", `\\server\releases\kephal.zip`, "", 0},
+	} {
+		parsed, ok := parseFileLinkDest(tc.dest)
+		if !ok || parsed.Line != tc.wantLine {
+			t.Errorf("parseFileLinkDest(%q) = (%+v, %v), want file at line %d", tc.dest, parsed, ok, tc.wantLine)
+			continue
+		}
+		abs, rel, inWorktree := resolveFilePathForThread(parsed.Path, worktree)
+		if abs != tc.wantAbs || rel != tc.wantRel || inWorktree != (tc.wantRel != "") {
+			t.Errorf("resolving %q = (%q, %q, %t), want (%q, %q, %t)", tc.dest, abs, rel, inWorktree, tc.wantAbs, tc.wantRel, tc.wantRel != "")
+		}
+	}
+}
+
 func makeSamplePNG(w, h int, c1, c2 color.RGBA) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
@@ -2469,8 +2497,6 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	}
 	v.expanded["work-hdr/run-edit-done"] = true
 	v.expanded["work-seg/run-edit-done/0"] = true
-	v.expanded["e1/fc/group"] = true
-	v.expanded["e1/fc"] = true
 	v.expanded["work-hdr/run-edit-live"] = true
 	v.expanded["e2/live-fc/group"] = true
 
@@ -2500,11 +2526,11 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	tt.Advance(90 * time.Millisecond)
 	tt.Advance(500 * time.Millisecond)
 
-	if !tt.HasText("2 个文件") || !tt.HasText("tool_activity.go") || !tt.HasText("chat.go") {
-		t.Fatal("expected settled V1 edit step to report 2 edited files with file chips")
+	if !tt.HasText("已编辑 chat.go") || !tt.HasText("已编辑 ui_test.go") || !tt.HasText("tool_activity.go") {
+		t.Fatalf("expected each settled file edit on its own row, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("+7") || !tt.HasText("-2") || !tt.HasText("+4") || !tt.HasText("+3") {
-		t.Fatal("expected settled row and per-file +N -M diff counts")
+	if !tt.HasText("-1") || !tt.HasText("+4") || !tt.HasText("+3") {
+		t.Fatal("expected per-file +N -M diff counts")
 	}
 	if !tt.HasText("+30") || !tt.HasText("-4") {
 		t.Fatal("expected live streaming edit counter to settle on updated +30 -4")
@@ -2705,6 +2731,26 @@ func TestTurnWarningsPopover(t *testing.T) {
 	}
 	if v.expanded["work-hdr/"+runID] {
 		t.Fatal("opening warnings should not expand the work details")
+	}
+}
+
+func TestDimOneClickInstallUsesDefaultMethod(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.probes["dim"] = agent.Info{Name: "DimAgent"}
+	s.openSettings(1, "dim")
+	tt := ui.NewTester(s.view, 1280, 900)
+	tt.Frame()
+	if err := tt.Click("一键安装"); err != nil {
+		t.Fatal(err)
+	}
+	job := s.installJobs["dim"]
+	if job.State != app.InstallRunning || job.Method != "" {
+		t.Fatalf("one-click install must let the backend pick the method, got %+v", job)
+	}
+	if tt.HasText(s.tr("Official installer")) {
+		t.Fatalf("pending install shows the wrong method, texts=%v", tt.Texts())
 	}
 }
 

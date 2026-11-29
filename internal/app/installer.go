@@ -28,6 +28,8 @@ const (
 	InstallCancelled InstallState = "cancelled"
 )
 
+const dimInstallPackage = "dimcode-alpha@alpha"
+
 type InstallParams struct {
 	Runtime string `json:"Runtime"`
 	Method  string `json:"Method,omitempty"`
@@ -165,7 +167,7 @@ func InstallOptionsFor(runtimeID string) []InstallOption {
 		}
 	case "dim":
 		return []InstallOption{
-			{ID: "npm", Label: "npm (dimcode@alpha)", Available: hasCmd("npm"), Recommended: true},
+			{ID: "npm", Label: "npm (" + dimInstallPackage + ")", Available: hasCmd("npm"), Recommended: true},
 		}
 	default:
 		return nil
@@ -208,6 +210,10 @@ func resolveInstallCommand(ctx context.Context, runtimeID, method string, isUpda
 			method = "official"
 		}
 	}
+	// Older Kephal clients sent "official" for DimAgent even though it ships through npm.
+	if runtimeID == "dim" && method == "official" {
+		method = "npm"
+	}
 
 	// For already-installed CLIs using the default ("official") method, invoke the
 	// CLI's own built-in `update` subcommand directly. Official bootstrap scripts
@@ -216,14 +222,10 @@ func resolveInstallCommand(ctx context.Context, runtimeID, method string, isUpda
 	if method == "official" {
 		exeName := strings.TrimSpace(cfg.Executable)
 		if exeName == "" {
-			if runtimeID == "dim" {
-				exeName = "dimcode"
-			} else {
-				exeName = runtimeID
-			}
+			exeName = runtimeID
 		}
 		if resolved, err := platform.ResolveExecutable(exeName); err == nil && resolved.Path != "" {
-			if isUpdate || runtimeID == "agy" || runtimeID == "pi" || runtimeID == "dim" {
+			if isUpdate || runtimeID == "agy" || runtimeID == "pi" {
 				args := make([]string, 0, len(resolved.PrefixArgs)+1)
 				args = append(args, resolved.PrefixArgs...)
 				args = append(args, "update")
@@ -313,7 +315,11 @@ func resolveInstallCommand(ctx context.Context, runtimeID, method string, isUpda
 	case "dim":
 		switch method {
 		case "npm":
-			return exec.CommandContext(ctx, "npm", "install", "-g", "--ignore-scripts", "dimcode@alpha"), method, nil
+			cmd := exec.CommandContext(ctx, "npm", "install", "-g", "--ignore-scripts", "--include=optional", dimInstallPackage)
+			if cmd.Err != nil {
+				return nil, method, fmt.Errorf("DimAgent installation requires npm from a supported Node.js installation: %w", cmd.Err)
+			}
+			return cmd, method, nil
 		}
 	}
 

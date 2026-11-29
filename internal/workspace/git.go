@@ -374,30 +374,18 @@ func Changes(ctx context.Context, t domain.Thread) ([]Change, error) {
 	if !t.HasGitBaseline() {
 		return []Change{}, nil
 	}
-	raw, err := git(ctx, t.Worktree, "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", t.BaseCommit, "--")
+	out, err := trackedChanges(ctx, t)
 	if err != nil {
 		return nil, err
 	}
-	var numstats map[string]gitNumstat
 	if nsRaw, nsErr := git(ctx, t.Worktree, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", t.BaseCommit, "--"); nsErr == nil {
-		numstats = parseGitNumstatZ(nsRaw)
-	}
-	out := make([]Change, 0)
-	items := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
-	for i := 0; i+1 < len(items); i += 2 {
-		p := string(items[i+1])
-		if visible(p) {
-			ns := numstats[p]
-			out = append(out, Change{
-				Path:    p,
-				Status:  string(items[i]),
-				Added:   ns.added,
-				Removed: ns.removed,
-				Binary:  ns.binary,
-			})
+		numstats := parseGitNumstatZ(nsRaw)
+		for i := range out {
+			ns := numstats[out[i].Path]
+			out[i].Added, out[i].Removed, out[i].Binary = ns.added, ns.removed, ns.binary
 		}
 	}
-	raw, err = git(ctx, t.Worktree, "ls-files", "--others", "--exclude-standard", "-z")
+	raw, err := git(ctx, t.Worktree, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -414,4 +402,44 @@ func Changes(ctx context.Context, t domain.Thread) ([]Change, error) {
 		}
 	}
 	return out, nil
+}
+
+func trackedChanges(ctx context.Context, t domain.Thread, pathspecs ...string) ([]Change, error) {
+	args := []string{"diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", t.BaseCommit, "--"}
+	raw, err := git(ctx, t.Worktree, append(args, pathspecs...)...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Change, 0)
+	items := bytes.Split(raw, []byte{0})
+	for i := 0; i+1 < len(items); i += 2 {
+		if p := string(items[i+1]); visible(p) {
+			out = append(out, Change{Path: p, Status: string(items[i])})
+		}
+	}
+	return out, nil
+}
+
+func fileChangeStatus(ctx context.Context, t domain.Thread, path string) (string, error) {
+	pathspec := ":(literal)" + path
+	tracked, err := trackedChanges(ctx, t, pathspec)
+	if err != nil {
+		return "", err
+	}
+	for _, change := range tracked {
+		if change.Path == path {
+			return change.Status, nil
+		}
+	}
+
+	untracked, err := git(ctx, t.Worktree, "ls-files", "--others", "--exclude-standard", "-z", "--", pathspec)
+	if err != nil {
+		return "", err
+	}
+	for _, name := range bytes.Split(untracked, []byte{0}) {
+		if string(name) == path {
+			return "?", nil
+		}
+	}
+	return "", domain.ErrNotFound
 }

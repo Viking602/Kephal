@@ -29,6 +29,8 @@ var piProviderEnvHints = []struct {
 	envKey   string
 	provider string
 }{
+	{"ANTHROPIC_API_KEY", "anthropic"},
+	{"ANTHROPIC_AUTH_TOKEN", "anthropic"},
 	{"OPENAI_API_KEY", "openai"},
 	{"GEMINI_API_KEY", "google"},
 	{"GOOGLE_API_KEY", "google"},
@@ -477,7 +479,7 @@ func readPiAccountInfo(env []string, models []domain.ModelInfo, bridgeCodex bool
 	)
 	addProvider := func(list *[]string, prov string) {
 		p := strings.ToLower(strings.TrimSpace(prov))
-		if p == "" || p == "anthropic" || seen[p] {
+		if p == "" || seen[p] {
 			return
 		}
 		seen[p] = true
@@ -607,6 +609,10 @@ func readPiAccountInfo(env []string, models []domain.ModelInfo, bridgeCodex bool
 
 func formatPiProviderDisplayName(prov string) string {
 	switch strings.ToLower(strings.TrimSpace(prov)) {
+	case "anthropic":
+		return "Anthropic"
+	case "magpie":
+		return "Magpie"
 	case "openai-codex":
 		return "OpenAI (Codex)"
 	case "openai":

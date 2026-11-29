@@ -1311,7 +1311,17 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									if selected {
 										weight = 620
 									}
-									renderHighlightedLabel(c, p, m.Name, query, 13, weight, p.Text)
+									isMagpieGroup := strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ResolvedID)), "group/") ||
+										strings.Contains(strings.ToLower(strings.TrimSpace(m.ID)), "/group/")
+									if isMagpieGroup {
+										ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
+											renderHighlightedLabel(c, p, m.Name, query, 13, weight, p.Text)
+											ui.Text(c, s.tr("Group")).FontSize(9).FontWeight(600).TextColor(p.Accent).
+												Padding(1, 4).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
+										})
+									} else {
+										renderHighlightedLabel(c, p, m.Name, query, 13, weight, p.Text)
+									}
 									if desc != "" {
 										ui.Text(c, desc).FontSize(11).TextColor(p.TextSubtle).
 											SingleLine().Ellipsis("…").FillWidth()

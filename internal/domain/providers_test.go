@@ -36,16 +36,16 @@ func TestCustomProviderAgentRestrictionsAndProtocols(t *testing.T) {
 		t.Fatalf("expected google-generative-ai to reject codex and claude")
 	}
 
-	// Anthropic Messages supports claude and dim (not pi, codex, or agy).
+	// Anthropic Messages supports claude, pi, and dim (not codex or agy).
 	for _, api := range []ProviderAPI{"anthropic", "anthropic-messages"} {
 		if IsUnsupportedProviderAPI(api) {
-			t.Fatalf("expected %q to be supported by claude and dim", api)
+			t.Fatalf("expected %q to be supported by claude, pi, and dim", api)
 		}
-		if !ProviderAPISupportsRuntime(api, "claude") || !ProviderAPISupportsRuntime(api, "dim") {
-			t.Fatalf("expected %q to support claude and dim", api)
+		if !ProviderAPISupportsRuntime(api, "claude") || !ProviderAPISupportsRuntime(api, "pi") || !ProviderAPISupportsRuntime(api, "dim") {
+			t.Fatalf("expected %q to support claude, pi, and dim", api)
 		}
-		if ProviderAPISupportsRuntime(api, "pi") || ProviderAPISupportsRuntime(api, "codex") || ProviderAPISupportsRuntime(api, "agy") {
-			t.Fatalf("expected %q to be rejected for pi, codex, and agy", api)
+		if ProviderAPISupportsRuntime(api, "codex") || ProviderAPISupportsRuntime(api, "agy") {
+			t.Fatalf("expected %q to be rejected for codex and agy", api)
 		}
 	}
 	hasAnthropicPreset := false
@@ -71,9 +71,9 @@ func TestCustomProviderAgentRestrictionsAndProtocols(t *testing.T) {
 	if !slices.Equal(gotGem, []string{"pi", "dim"}) {
 		t.Fatalf("expected Google Gemini provider to default to [pi dim], got %v", gotGem)
 	}
-	gotAnth := NormalizeCustomProviderAgents(ProviderAPIAnthropic, []string{"codex", "pi"})
-	if !slices.Equal(gotAnth, []string{"claude", "dim"}) {
-		t.Fatalf("expected Anthropic provider to default to [claude dim], got %v", gotAnth)
+	gotAnth := NormalizeCustomProviderAgents(ProviderAPIAnthropic, []string{"codex", "agy"})
+	if !slices.Equal(gotAnth, []string{"claude", "pi", "dim"}) {
+		t.Fatalf("expected Anthropic provider to default to [claude pi dim], got %v", gotAnth)
 	}
 }
 
@@ -128,8 +128,8 @@ func TestCustomModelResolveAndEffectiveAgents(t *testing.T) {
 	if !slices.Equal(providers[1].Agents, []string{"pi", "dim"}) {
 		t.Fatalf("expected codex stripped from Google Gemini provider, got %v", providers[1].Agents)
 	}
-	if !slices.Equal(providers[2].Agents, []string{"claude", "dim"}) {
-		t.Fatalf("expected pi stripped from Anthropic provider, got %v", providers[2].Agents)
+	if !slices.Equal(providers[2].Agents, []string{"claude", "dim", "pi"}) {
+		t.Fatalf("expected Anthropic provider to keep claude, dim, and pi, got %v", providers[2].Agents)
 	}
 
 	// deepseek-chat targets pi/codex/dim; deepseek-reasoner targets pi/dim only.
@@ -144,6 +144,9 @@ func TestCustomModelResolveAndEffectiveAgents(t *testing.T) {
 	}
 	if got := providers[2].EnabledModelsForRuntime("claude"); len(got) != 1 || got[0].ID != "claude-sonnet-4-6" {
 		t.Fatalf("unexpected claude enabled models: %+v", got)
+	}
+	if got := providers[2].EnabledModelsForRuntime("pi"); len(got) != 1 || got[0].ID != "claude-sonnet-4-6" {
+		t.Fatalf("unexpected pi Anthropic enabled models: %+v", got)
 	}
 
 	// ResolveCustomModel routes qualified IDs accurately per runtime.
@@ -162,6 +165,15 @@ func TestCustomModelResolveAndEffectiveAgents(t *testing.T) {
 	}
 	if _, m, ok := ResolveCustomModel(providers, "claude", "anthropic-compat/claude-sonnet-4-6"); !ok || m.ID != "claude-sonnet-4-6" {
 		t.Fatalf("expected claude to resolve anthropic-compat/claude-sonnet-4-6")
+	}
+	if _, m, ok := ResolveCustomModel(providers, "pi", "anthropic-compat/claude-sonnet-4-6"); !ok || m.ID != "claude-sonnet-4-6" {
+		t.Fatalf("expected pi to resolve anthropic-compat/claude-sonnet-4-6")
+	}
+	if _, m, ok := ResolveCustomModel(providers, "dim", "anthropic-compat/claude-sonnet-4-6"); !ok || m.ID != "claude-sonnet-4-6" {
+		t.Fatalf("expected dim to resolve anthropic-compat/claude-sonnet-4-6")
+	}
+	if _, _, ok := ResolveCustomModel(providers, "codex", "anthropic-compat/claude-sonnet-4-6"); ok {
+		t.Fatalf("expected codex NOT to resolve Anthropic custom provider model")
 	}
 	if _, _, ok := ResolveCustomModel(providers, "agy", "deepseek-prod/deepseek-chat"); ok {
 		t.Fatalf("expected agy NOT to resolve any custom provider model")
@@ -283,5 +295,44 @@ func TestMagpieMultiProtocolGatewayResolution(t *testing.T) {
 	}
 	if !hasMagpiePreset {
 		t.Fatalf("expected BuiltinProviderPresets to include magpie")
+	}
+
+	// Verify per-model Magpie native_endpoints routing & rich efforts preservation.
+	claudeNative := (CustomModelEntry{
+		ID:              "claude/claude-opus-4-6",
+		Name:            "Claude Opus 4.6",
+		Enabled:         true,
+		Efforts:         []EffortLevel{EffortMax, EffortLow, EffortHigh, EffortXHigh},
+		OwnedBy:         "claude",
+		NativeEndpoints: []string{"/v1/messages"},
+	}).Clone(ProviderAPIMagpie)
+	if !claudeNative.Reasoning || !slices.Equal(claudeNative.EffectiveEfforts(), []EffortLevel{EffortLow, EffortHigh, EffortXHigh, EffortMax}) {
+		t.Fatalf("unexpected normalized efforts: reasoning=%v efforts=%v", claudeNative.Reasoning, claudeNative.EffectiveEfforts())
+	}
+	mi := claudeNative.ToModelInfo(magpie, "pi")
+	if !slices.Equal(mi.Efforts, []EffortLevel{EffortLow, EffortHigh, EffortXHigh, EffortMax}) || mi.DefaultEffort != EffortHigh {
+		t.Fatalf("unexpected ModelInfo efforts/default: %+v", mi)
+	}
+	// Pi and DimAgent route Anthropic-native Magpie models over Anthropic Messages at root; Codex stays on Responses.
+	for _, rt := range []string{"pi", "dim", "claude"} {
+		api, u, ok := ResolveMagpieModelEndpointForRuntime(magpie, claudeNative, rt)
+		if !ok || api != ProviderAPIAnthropic || u != "http://127.0.0.1:3425" {
+			t.Fatalf("ResolveMagpieModelEndpointForRuntime(%q, claudeNative) = (%q, %q, %v), want (anthropic-messages, root, true)", rt, api, u, ok)
+		}
+	}
+	if api, u, ok := ResolveMagpieModelEndpointForRuntime(magpie, claudeNative, "codex"); !ok || api != ProviderAPIOpenAIResponses || u != "http://127.0.0.1:3425/v1" {
+		t.Fatalf("ResolveMagpieModelEndpointForRuntime(codex, claudeNative) = (%q, %q, %v), want (openai-responses, /v1, true)", api, u, ok)
+	}
+
+	// NormalizeAnthropicSDKBaseURL strips trailing /v1 and /v1/messages cleanly.
+	for _, tc := range [][2]string{
+		{"https://api.anthropic.com/v1/", "https://api.anthropic.com"},
+		{"https://api.anthropic.com/v1/messages", "https://api.anthropic.com"},
+		{"https://open.bigmodel.cn/api/anthropic/", "https://open.bigmodel.cn/api/anthropic"},
+		{"http://127.0.0.1:3425/v1", "http://127.0.0.1:3425"},
+	} {
+		if got := NormalizeAnthropicSDKBaseURL(tc[0]); got != tc[1] {
+			t.Fatalf("NormalizeAnthropicSDKBaseURL(%q) = %q, want %q", tc[0], got, tc[1])
+		}
 	}
 }

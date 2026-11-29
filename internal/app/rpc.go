@@ -226,7 +226,11 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		}
 		return a.testProviderConnection(ctx, p), nil
 	case "providers.detect_magpie":
-		return a.detectLocalMagpie(ctx), nil
+		var p DetectMagpieParams
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &p)
+		}
+		return a.detectLocalMagpie(ctx, p), nil
 	case "extensions.get":
 		p, err := params[ExtensionsQueryParams](req)
 		if err != nil {
@@ -437,15 +441,6 @@ func (a *App) workspace(ctx context.Context, req ipc.Request) (any, error) {
 	case "changes":
 		return workspace.Changes(ctx, t)
 	default:
-		changes, err := workspace.Changes(ctx, t)
-		if err != nil {
-			return nil, err
-		}
-		for _, change := range changes {
-			if change.Path == p.Path {
-				return workspace.Diff(ctx, t, change)
-			}
-		}
-		return nil, domain.ErrNotFound
+		return workspace.Diff(ctx, t, p.Path)
 	}
 }

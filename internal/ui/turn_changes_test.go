@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -8,7 +9,55 @@ import (
 	"vortex/internal/domain"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
+
+func TestSwitchingDiffFilesClearsPreviewAndRejectsStaleResults(t *testing.T) {
+	s := &desktop{}
+	pv := s.panel("thread")
+	oldDiff := &editor.DiffState{New: editor.NewBuffer("first preview")}
+	pv.finishDiff(pv.selectDiff("first.go"), oldDiff, false, nil)
+
+	oldRequest := pv.selectDiff("first.go")
+	if pv.diff != oldDiff {
+		t.Fatal("refreshing the selected file should keep its preview visible")
+	}
+	cancelled := false
+	pv.cancelDiff = func() { cancelled = true }
+
+	s.openDiff("thread", "second.go")
+	if !cancelled || pv.diffPath != "second.go" || pv.diff != nil || pv.binaryDiff {
+		t.Fatal("switching files should cancel the previous load and clear its preview immediately")
+	}
+	pv.finishDiff(pv.diffRequest, nil, true, nil)
+
+	s.openDiff("thread", "first.go")
+	if pv.binaryDiff {
+		t.Fatal("the previous file's binary state should not carry over")
+	}
+	pv.finishDiff(oldRequest, oldDiff, false, nil)
+	if pv.diff != nil {
+		t.Fatal("an earlier request for the same path must not replace the current preview")
+	}
+
+	newDiff := &editor.DiffState{New: editor.NewBuffer("updated preview")}
+	currentRequest := pv.diffRequest
+	pv.finishDiff(currentRequest, newDiff, false, nil)
+	if pv.diff != newDiff {
+		t.Fatal("the latest result should populate the selected file's preview")
+	}
+	currentRequest = pv.selectDiff("first.go")
+	loadErr := errors.New("load failed")
+	pv.finishDiff(currentRequest, nil, false, loadErr)
+	if pv.diff != nil || pv.diffErr != loadErr {
+		t.Fatal("a failed refresh should expose the error state")
+	}
+	pv.selectDiff("")
+	pv.finishDiff(currentRequest, newDiff, false, nil)
+	if pv.diffPath != "" || pv.diff != nil || pv.diffErr != nil {
+		t.Fatal("a completed request must not reopen a closed preview")
+	}
+}
 
 func TestBuildChangeTreeCompressionAndAggregation(t *testing.T) {
 	// 1. Branching under internal/ keeps "internal" as the single top-level collapsed row.

@@ -508,21 +508,23 @@ func v1LiveSlice(c *ui.Context, p palette, key string, lines []string, reduceMot
 	if len(lines) > 3 {
 		lines = lines[len(lines)-3:]
 	}
-	rail := ui.Column(c.Key(key)).FillWidth().Margin(1, 0, 4, 13.5).Padding(2, 0, 2, 17).Gap(1).
-		BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Clip().
+	rail := ui.Box(c.Key(key)).FillWidth().Padding(1, 0, 4, 13.5).Clip().
 		Transition(traceCollapseTransition(p, reduceMotion))
 	rail.Children(func() {
-		for i, line := range lines {
-			fg := p.TextMuted
-			if i == len(lines)-1 {
-				fg = p.Text
+		ui.Column(c).FillWidth().Padding(2, 0, 2, 17).Gap(1).
+			BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Children(func() {
+			for i, line := range lines {
+				fg := p.TextMuted
+				if i == len(lines)-1 {
+					fg = p.Text
+				}
+				el := ui.Text(c.Key(fmt.Sprintf("%s/l%d", key, i)), line).Font(p.CodeFont).FontSize(11.5).LineHeight(1.42).
+					TextColor(fg).SingleLine().Ellipsis("…").FillWidth()
+				if !reduceMotion {
+					el.ContentTransition(traceTextMorph(false, false))
+				}
 			}
-			el := ui.Text(c.Key(fmt.Sprintf("%s/l%d", key, i)), line).Font(p.CodeFont).FontSize(11.5).LineHeight(1.42).
-				TextColor(fg).SingleLine().Ellipsis("…").FillWidth()
-			if !reduceMotion {
-				el.ContentTransition(traceTextMorph(false, false))
-			}
-		}
+		})
 	})
 }
 
@@ -540,9 +542,10 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 		return
 	}
 
-	ui.Column(c.Key("v1-err-"+e.ID)).FillWidth().Margin(2, 0, 6, 13.5).Padding(2, 0, 3, 16.5).Gap(4).
-		BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).
+	ui.Box(c.Key("v1-err-"+e.ID)).FillWidth().Padding(2, 0, 6, 13.5).
 		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
+		ui.Column(c).FillWidth().Padding(2, 0, 3, 16.5).Gap(4).
+			BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).Children(func() {
 		// Up to 3 extracted key error lines directly on the canvas
 		if len(keyLines) > 0 {
 			ui.Column(c).FillWidth().Gap(1).Padding(1, 0, 2, 0).Children(func() {
@@ -593,6 +596,7 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 				action.CopyButton(c.Key("v1-err-copy-"+e.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
 			}
 		})
+		})
 	})
 }
 
@@ -610,35 +614,37 @@ func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain
 		extra = len(files) - 5
 	}
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	ui.Row(c.Key("v1-fchips-"+e.ID)).FillWidth().Wrap().Margin(1, 0, 4, 13.5).Padding(1, 0, 1, 17).Gap(10).
-		AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).
+	ui.Box(c.Key("v1-fchips-"+e.ID)).FillWidth().Padding(1, 0, 4, 13.5).
 		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
-		for i, f := range visible {
-			item := f
-			chip := ui.ButtonBase(c.Key(fmt.Sprintf("v1-fc-%s-%d", e.ID, i))).Label(shortBasePath(item.Path)).
-				Height(20).Padding(0, 4).Gap(5).Radius(4).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			if chip.Hovered() {
-				chip.Background(p.SurfaceHover.Alpha(0.70))
-			}
-			chip.Children(func() {
-				fileIconView(c, item.Path, 12)
-				ui.Text(c, shortBasePath(item.Path)).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
-					TextColor(p.TextMuted).SingleLine()
-				if item.Added > 0 || item.Removed > 0 {
-					animatedDiffStats(c, p, fmt.Sprintf("v1-fcd-%s-%d", e.ID, i), item.Added, item.Removed, running)
+		ui.Row(c).FillWidth().Wrap().Padding(1, 0, 1, 17).Gap(10).
+			AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+			for i, f := range visible {
+				item := f
+				chip := ui.ButtonBase(c.Key(fmt.Sprintf("v1-fc-%s-%d", e.ID, i))).Label(shortBasePath(item.Path)).
+					Height(20).Padding(0, 4).Gap(5).Radius(4).AlignItems(ui.Center).Shrink(0).
+					Cursor(ui.CursorPointer).Transition(p.Transition)
+				if chip.Hovered() {
+					chip.Background(p.SurfaceHover.Alpha(0.70))
 				}
-			}).OnClick(func() {
-				v.toggleTimelineDetails(e.ID)
-			})
-		}
-		if extra > 0 {
-			moreLbl := fmt.Sprintf("+%d", extra)
-			if s.isZH() {
-				moreLbl = fmt.Sprintf("还有 %d 个", extra)
+				chip.Children(func() {
+					fileIconView(c, item.Path, 12)
+					ui.Text(c, shortBasePath(item.Path)).Font(p.CodeFont).FontSize(11.5).FontWeight(500).
+						TextColor(p.TextMuted).SingleLine()
+					if item.Added > 0 || item.Removed > 0 {
+						animatedDiffStats(c, p, fmt.Sprintf("v1-fcd-%s-%d", e.ID, i), item.Added, item.Removed, running)
+					}
+				}).OnClick(func() {
+					v.toggleTimelineDetails(e.ID)
+				})
 			}
-			ui.Text(c, moreLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-		}
+			if extra > 0 {
+				moreLbl := fmt.Sprintf("+%d", extra)
+				if s.isZH() {
+					moreLbl = fmt.Sprintf("还有 %d 个", extra)
+				}
+				ui.Text(c, moreLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+			}
+		})
 	})
 }
 
@@ -1054,6 +1060,33 @@ func (s *desktop) v1RenderStep(c *ui.Context, p palette, v *sessionView, e domai
 }
 
 func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, tools []domain.Entry, e domain.Entry, pt parsedTool, repeatCount int, dur time.Duration, parallelTotal, parallelIndex int, inGroup bool) {
+	if files := pt.multiFileEdits(); len(tools) == 1 && len(files) > 0 {
+		// Small disclosure animations render their children together before
+		// handing off to the individual virtual rows.
+		ui.Column(c).FillWidth().Gap(2).Children(func() {
+			for _, file := range files {
+				s.v1FileEditStep(c, p, v, e, pt, file, inGroup)
+			}
+		})
+		return
+	}
+	s.v1RenderStepLine(c, p, v, tools, e, pt, repeatCount, dur, parallelTotal, parallelIndex, inGroup, false)
+}
+
+func (s *desktop) v1FileEditStep(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool, file fileEditStat, inGroup bool) {
+	name := shortBasePath(file.Path)
+	for _, other := range pt.EditFiles {
+		if other.Path != file.Path && shortBasePath(other.Path) == name {
+			name = normalizeEditFileKey(file.Path)
+			break
+		}
+	}
+	pt.FileKey, pt.Object = file.Path, name
+	pt.Added, pt.Removed, pt.EditFiles = file.Added, file.Removed, nil
+	s.v1RenderStepLine(c, p, v, []domain.Entry{e}, e, pt, 1, 0, 0, 0, inGroup, true)
+}
+
+func (s *desktop) v1RenderStepLine(c *ui.Context, p palette, v *sessionView, tools []domain.Entry, e domain.Entry, pt parsedTool, repeatCount int, dur time.Duration, parallelTotal, parallelIndex int, inGroup, fileOnly bool) {
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	zh := s.isZH()
 	width, _ := c.Size()
@@ -1097,7 +1130,11 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 	if len(tools) > 0 && tools[0].ID != "" {
 		stepKey = tools[0].ID
 	}
-	expanded := v.expanded[stepKey] || (e.ID != stepKey && v.expanded[e.ID])
+	if fileOnly {
+		stepKey += "/file/" + normalizeEditFileKey(pt.FileKey)
+	}
+	expanded := v.expanded[stepKey] || (!fileOnly && e.ID != stepKey && v.expanded[e.ID])
+	summaryExpanded := expanded && !fileOnly
 	outer := ui.Column(c.Key("v1-step-" + stepKey)).FillWidth()
 	animDur := 190 * time.Millisecond
 	if reduceMotion {
@@ -1116,7 +1153,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 			tr.Cursor(ui.CursorPointer).OnClick(func() {
 				next := !expanded
 				v.expanded[stepKey] = next
-				if e.ID != stepKey {
+				if !fileOnly && e.ID != stepKey {
 					delete(v.expanded, e.ID)
 				}
 				v.list.HoldPlace()
@@ -1132,7 +1169,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 			v1StepGlyph(c, p, "g-"+stepKey, pt, reduceMotion)
 
 			ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				s.renderCodexStepSummary(c, p, "sm-"+stepKey, pt, repeatCount, expanded, prog, reduceMotion)
+				s.renderCodexStepSummary(c, p, "sm-"+stepKey, pt, repeatCount, summaryExpanded, prog, reduceMotion)
 				if parallelTotal > 1 && parallelIndex == 0 && pt.IsRunning {
 					parLbl := fmt.Sprintf("并行 %d", parallelTotal)
 					if !zh {
@@ -1156,13 +1193,15 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 					}).OnClick(func() { s.openImageFile(imagePath, "") })
 				}
 				s.v1StepRightMeta(c, p, "rm-"+stepKey, pt, dur, narrow)
-				if hasDetails && !(pt.Category == toolCatEdit && expanded) && (tr.Hovered() || expanded) {
+				if hasDetails && !(pt.Category == toolCatEdit && summaryExpanded) && (tr.Hovered() || expanded) {
 					ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 				}
 			})
 		})
 
-		if pt.RawCommand != "" && !expanded {
+		if fileOnly {
+			tr.Tooltip(normalizeEditFileKey(pt.FileKey))
+		} else if pt.RawCommand != "" && !expanded {
 			tr.Tooltip(truncateInline(pt.RawCommand, 160))
 		}
 
@@ -1197,7 +1236,7 @@ func (s *desktop) v1RenderStepTools(c *ui.Context, p palette, v *sessionView, to
 					inner.Opacity(clamp01(prog*1.45)).Translate(0, -(1-prog)*5)
 				}
 				inner.Children(func() {
-					s.v1ExpandedInspector(c, p, outer, tools, e, pt, totalLines)
+					s.v1ExpandedInspector(c, p, outer, tools, e, pt, totalLines, fileOnly)
 				})
 			})
 			measuredH := ui.Local(outer, "step-h:"+stepKey, func() *float32 { h := float32(0); return &h })
@@ -1222,7 +1261,7 @@ type inspectorViewState struct {
 // - Search results grouped by file with hit counts
 // - MCP structured key-value view with sensitive token/email redaction + Raw JSON toggle
 // - Diff file chips header for multi-file edits
-func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element, tools []domain.Entry, e domain.Entry, pt parsedTool, totalLines int) {
+func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element, tools []domain.Entry, e domain.Entry, pt parsedTool, totalLines int, fileOnly bool) {
 	zh := s.isZH()
 	st := ui.Local(owner, "insp-st:"+e.ID, func() inspectorViewState {
 		return inspectorViewState{}
@@ -1235,10 +1274,30 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 	// For Edit tool steps, render the cached Codex-style rounded line-numbered diff card directly
 	// BEFORE doing any uncached mojibake/LCS diff formatting (O(1) cache hit on every frame!).
 	if pt.Category == toolCatEdit && !st.filterErrOnly {
-		if diffFiles := getCachedInlineDiff(tools, pt.FileKey); len(diffFiles) > 0 {
+		fallback := pt.FileKey
+		if fileOnly {
+			fallback = ""
+		}
+		diffFiles := getCachedInlineDiff(tools, fallback)
+		if fileOnly {
+			path := normalizeEditFileKey(platform.RepairMojibake(pt.FileKey))
+			var selected []inlineDiffFile
+			for i, file := range diffFiles {
+				if normalizeEditFileKey(file.FilePath) == path {
+					selected = diffFiles[i : i+1]
+					break
+				}
+			}
+			diffFiles = selected
+		}
+		if len(diffFiles) > 0 {
 			ui.Column(c.Key("edit-diff-wrap-"+e.ID)).FillWidth().Padding(4, 0, 6, 0).Children(func() {
 				s.renderCodexInlineDiffCards(c, p, "edit-diff-"+e.ID, diffFiles)
 			})
+			return
+		}
+		if fileOnly {
+			ui.Text(c, s.tr("No diff available for this file.")).FontSize(11.5).TextColor(p.TextSubtle).Margin(2, 0, 6, 25)
 			return
 		}
 	}
@@ -1264,8 +1323,9 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 		}
 	}
 
-	ui.Column(c.Key("tool-rail-"+e.ID)).FillWidth().Margin(2, 0, 6, 10).Padding(2, 0, 4, 14).Gap(6).
-		BorderWidth(0, 0, 0, 1).BorderColor(p.BorderSubtle).Children(func() {
+	ui.Box(c.Key("tool-rail-"+e.ID)).FillWidth().Padding(2, 0, 6, 10).Children(func() {
+		ui.Column(c).FillWidth().Padding(2, 0, 4, 14).Gap(6).
+			BorderWidth(0, 0, 0, 1).BorderColor(p.BorderSubtle).Children(func() {
 		// Multi-file edit flat inline links (no card or bordered chips)
 		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
 			ui.Row(c.Key("tool-edit-files-" + e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
@@ -1452,5 +1512,6 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 				})
 			})
 		}
+		})
 	})
 }

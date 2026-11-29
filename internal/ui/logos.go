@@ -46,8 +46,23 @@ func aiBrandSlug(id string) string {
 	if norm == "magpie" || norm == "magpie-gateway" || strings.HasPrefix(norm, "magpie-") {
 		return "magpie"
 	}
-	if norm == "anthropic-compat" || strings.HasPrefix(norm, "anthropic-") {
+	if norm == "anthropic-compat" || norm == "custom-anthropic" || strings.HasPrefix(norm, "anthropic-") {
 		return "claude"
+	}
+	if strings.HasPrefix(norm, "deepseek") {
+		return "deepseek"
+	}
+	if norm == "zhipu" || strings.HasPrefix(norm, "zhipu-") || strings.HasPrefix(norm, "glm") {
+		return "zhipu"
+	}
+	if norm == "kimi" || strings.HasPrefix(norm, "kimi-") || strings.HasPrefix(norm, "moonshot") {
+		return "kimi"
+	}
+	if norm == "minimax" || strings.HasPrefix(norm, "minimax-") {
+		return "minimax"
+	}
+	if norm == "custom-responses" || strings.HasPrefix(norm, "openai-") {
+		return "openai"
 	}
 	switch norm {
 	case "codex", "openai", "openai-codex", "chatgpt":
@@ -228,7 +243,7 @@ func aiBrandSVG(id string, color bool) *ui.SVG {
 }
 
 func brandMark(c *ui.Context, slug string, size float32) ui.Element {
-	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" {
+	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" {
 		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).Shrink(0)
 	}
 	svg := aiBrandSVG(slug, true)
@@ -241,7 +256,7 @@ func runtimeLogo(c *ui.Context, runtimeID string, size float32) ui.Element {
 
 func runtimeLogoTinted(c *ui.Context, runtimeID string, size float32, monoCol ui.Color) ui.Element {
 	slug := aiBrandSlug(runtimeID)
-	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" {
+	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" {
 		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).TextColor(monoCol).Shrink(0)
 	}
 	return brandMark(c, slug, size)
