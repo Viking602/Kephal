@@ -27,7 +27,7 @@ import (
 	"vortex/internal/ui"
 )
 
-// Run parses CLI arguments and dispatches to the requested Vortex mode
+// Run parses CLI arguments and dispatches to the requested application mode
 // (gui, daemon, mcp, hook-shim, doctor, or ctl).
 func Run(args []string) error {
 	args = stripLaunchArgs(args)

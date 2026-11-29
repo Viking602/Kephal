@@ -13,7 +13,7 @@ const (
 )
 
 // PeerMessageEnvelope holds the structured metadata parsed from a canonical
-// cross-session collaboration message sent via vortex.message_send.
+// cross-session collaboration message sent by the workspace MCP.
 type PeerMessageEnvelope struct {
 	SenderTitle    string
 	SenderRuntime  string
@@ -32,8 +32,12 @@ func FormatPeerMessage(senderTitle, senderRuntime, senderThreadID, body string) 
 	rt := strings.TrimSpace(senderRuntime)
 	tid := strings.TrimSpace(senderThreadID)
 	body = strings.TrimSpace(body)
-	return fmt.Sprintf("%s%s%s%s%s%s%s\n%s\n\nPlease reply directly to thread_id=%q via vortex.message_send (with wake=false) so both sessions stay coordinated.",
-		peerMessageHeaderPrefix, title, peerMessageRuntimeSep, rt, peerMessageThreadSep, tid, peerMessageHeaderSuffix, body, tid)
+	return fmt.Sprintf("%s%s%s%s%s%s%s\n%s\n\n%s",
+		peerMessageHeaderPrefix, title, peerMessageRuntimeSep, rt, peerMessageThreadSep, tid, peerMessageHeaderSuffix, body, peerMessageReplyHint(tid, BuiltinWorkspaceMCPID))
+}
+
+func peerMessageReplyHint(threadID, serverID string) string {
+	return fmt.Sprintf("Please reply directly to thread_id=%q via %s.message_send (with wake=false) so both sessions stay coordinated.", threadID, serverID)
 }
 
 // ParsePeerMessage extracts sender metadata and clean message body from a canonical
@@ -73,10 +77,13 @@ func ParsePeerMessage(raw string) (PeerMessageEnvelope, bool) {
 	body := strings.TrimSpace(rest)
 	replyHint := ""
 	if senderThreadID != "" {
-		expectedSuffix := fmt.Sprintf("Please reply directly to thread_id=%q via vortex.message_send (with wake=false) so both sessions stay coordinated.", senderThreadID)
-		if strings.HasSuffix(body, expectedSuffix) {
-			replyHint = expectedSuffix
-			body = strings.TrimSpace(strings.TrimSuffix(body, expectedSuffix))
+		for _, serverID := range []string{BuiltinWorkspaceMCPID, legacyWorkspaceMCPID} {
+			expectedSuffix := peerMessageReplyHint(senderThreadID, serverID)
+			if text, found := strings.CutSuffix(body, expectedSuffix); found {
+				replyHint = expectedSuffix
+				body = strings.TrimSpace(text)
+				break
+			}
 		}
 	}
 

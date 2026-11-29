@@ -521,7 +521,7 @@ func formatAskDecision(approvalID string, questions []normalizedAskQuestion, dec
 
 // appendInteractiveAskContext prepends a brief one-time note for headless runtimes (AGY ACP
 // and Claude stream-json) whose built-in interactive question prompts may be unavailable in
-// non-TTY mode, guiding them to call the host-managed `vortex` MCP `ask_user` tool so Vortex
+// non-TTY mode, guiding them to call the host-managed `ask_user` tool so Kephal
 // renders its native interactive multiple-choice card instead of plain-text numbered lists.
 func (a *App) appendInteractiveAskContext(t domain.Thread, hasWorkspaceMCP bool, input string) string {
 	if !hasWorkspaceMCP || a.asks == nil || t.Role == "title" || t.Role == "reviewer" {
@@ -536,13 +536,15 @@ func (a *App) appendInteractiveAskContext(t domain.Thread, hasWorkspaceMCP bool,
 	}
 	var b strings.Builder
 	b.WriteString("<vortex_interactive_ask>\n")
+	server := domain.BuiltinWorkspaceMCPID
+	qualifiedAsk := "mcp__" + server + "__ask_user"
 	switch rt {
 	case "agy":
-		b.WriteString("When you need to ask the user clarifying questions or present multiple-choice options in Vortex, call the `vortex` MCP tool `ask_user` (server `vortex`, tool `ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text `[1]/[2]/[3]` option lists (native `ask_question` may be unavailable in headless ACP mode).\n")
+		fmt.Fprintf(&b, "When you need to ask the user clarifying questions or present multiple-choice options in Kephal, call the `%[1]s` MCP tool `ask_user` (server `%[1]s`, tool `ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text `[1]/[2]/[3]` option lists (native `ask_question` may be unavailable in headless ACP mode).\n", server)
 	case "pi":
-		b.WriteString("When you need to ask the user clarifying questions or present multiple-choice options in Vortex, call the `vortex` MCP tool `ask_user` (`mcp__vortex__ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text numbered option lists.\n")
+		fmt.Fprintf(&b, "When you need to ask the user clarifying questions or present multiple-choice options in Kephal, call the `%s` MCP tool `ask_user` (`%s`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text numbered option lists.\n", server, qualifiedAsk)
 	default:
-		b.WriteString("When you need to ask the user clarifying questions or present multiple-choice options in Vortex, prefer the `vortex` MCP tool `ask_user` (`mcp__vortex__ask_user`) if native `AskUserQuestion` is unavailable in headless mode, rather than printing plain-text numbered option lists.\n")
+		fmt.Fprintf(&b, "When you need to ask the user clarifying questions or present multiple-choice options in Kephal, prefer the `%s` MCP tool `ask_user` (`%s`) if native `AskUserQuestion` is unavailable in headless mode, rather than printing plain-text numbered option lists.\n", server, qualifiedAsk)
 	}
 	b.WriteString("</vortex_interactive_ask>\n\n")
 	b.WriteString(input)

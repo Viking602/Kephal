@@ -9,6 +9,7 @@ import (
 
 	"vortex/internal/app"
 	"vortex/internal/cua"
+	"vortex/internal/domain"
 	"vortex/internal/ipc"
 )
 
@@ -21,14 +22,14 @@ type computerCallToolInput struct {
 	Args map[string]any `json:"args,omitempty" jsonschema:"Arguments object for the selected tool"`
 }
 
-// ServeComputer runs the host-managed `vortex_computer` stdio MCP server,
+// ServeComputer runs the host-managed computer MCP server over stdio,
 // exposing only progressive-disclosure `list_tools` and `call_tool` and bridging
 // calls over local IPC to the Vortex daemon's CUA facade.
 func ServeComputer(ctx context.Context, client ipc.Client, token, threadID string) error {
 	if len(token) < 40 || len(token) > 128 {
-		return errors.New("vortex_computer MCP server requires a live vortex session grant")
+		return errors.New(domain.BuiltinComputerMCPID + " MCP server requires a live Kephal session grant")
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "vortex_computer", Version: "0.1.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: domain.BuiltinComputerMCPID, Version: "0.1.0"}, nil)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_tools",

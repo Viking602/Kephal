@@ -576,12 +576,12 @@ func (a *App) appendSharedWorkspaceContext(ctx context.Context, t domain.Thread,
 	var b strings.Builder
 	b.WriteString("<vortex_shared_workspace>\n")
 	if len(activePeers) > 0 {
-		b.WriteString("Other Vortex sessions are running concurrently in this same project directory (shared workspace, not isolated worktrees):\n")
+		b.WriteString("Other Kephal sessions are running concurrently in this same project directory (shared workspace, not isolated worktrees):\n")
 		for _, line := range activePeers {
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
-		b.WriteString("Before editing files, call vortex.session_claim_files to reserve your target paths (and vortex.session_release_files when done) so concurrent sessions do not overwrite each other. Use vortex.thread_list, vortex.message_send, and vortex.session_messages to coordinate bilaterally with sibling sessions.\n")
+		fmt.Fprintf(&b, "Before editing files, call %[1]s.session_claim_files to reserve your target paths (and %[1]s.session_release_files when done) so concurrent sessions do not overwrite each other. Use %[1]s.thread_list, %[1]s.message_send, and %[1]s.session_messages to coordinate bilaterally with sibling sessions.\n", domain.BuiltinWorkspaceMCPID)
 	}
 	if len(unread) > 0 {
 		b.WriteString("Unread messages from sibling sessions in this project:\n")
@@ -592,7 +592,7 @@ func (a *App) appendSharedWorkspaceContext(ctx context.Context, t domain.Thread,
 			}
 			fmt.Fprintf(&b, "- From %s (thread_id=%q, runtime=%s): %s\n", sender, m.FromThreadID, m.FromRuntime, strings.TrimSpace(m.Text))
 		}
-		b.WriteString("Reply via vortex.message_send if coordination is needed.\n")
+		fmt.Fprintf(&b, "Reply via %s.message_send if coordination is needed.\n", domain.BuiltinWorkspaceMCPID)
 	}
 	b.WriteString("</vortex_shared_workspace>\n\n")
 	b.WriteString(input)

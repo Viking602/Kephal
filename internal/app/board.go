@@ -830,7 +830,7 @@ func (a *App) launchDAGWorkflowInTern(ctx context.Context, p BoardLaunchDAGParam
 	taskFile := filepath.Join(tasksDir, itemID+".md")
 
 	var contract strings.Builder
-	fmt.Fprintf(&contract, "# Vortex DAG 编排执行契约 · %s\n\n", tplLabel)
+	fmt.Fprintf(&contract, "# Kephal DAG 编排执行契约 · %s\n\n", tplLabel)
 	fmt.Fprintf(&contract, "- Run ID: `%s`\n- 主管 Agent (Lead Orchestrator): `%s`\n- 模板标识: `%s`\n\n", itemID, rt, tplKey)
 	fmt.Fprintf(&contract, "## 任务目标\n%s\n\n", goal)
 	fmt.Fprintf(&contract, "## 有界状态图拓扑 (Bounded DAG Stages)\n%s\n", stages)

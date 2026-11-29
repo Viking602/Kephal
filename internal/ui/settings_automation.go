@@ -228,7 +228,7 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 					}
 					ui.Column(c).FillWidth().Padding(8, 12).Gap(5).Radius(8).
 						Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
-						kv(s.tr("MCP server"), "vortex_computer")
+						kv(s.tr("MCP server"), domain.BuiltinComputerMCPID)
 						kv(s.tr("Driver binary"), drv.BinaryPath)
 						if runtime.GOOS == "darwin" {
 							kv(s.tr("App bundle"), drv.AppBundlePath)

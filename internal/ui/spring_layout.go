@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"vortex/internal/app"
+	"vortex/internal/buildinfo"
 	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -741,7 +742,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
 			vortexBrandMark(c, p, 17)
-			ui.Text(c, "Vortex").FontSize(14).FontWeight(650).LetterSpacing(-0.2).
+			ui.Text(c, buildinfo.ProductName).FontSize(14).FontWeight(650).LetterSpacing(-0.2).
 				TextColor(p.Text).SingleLine().Shrink(0)
 
 			var proj domain.Project

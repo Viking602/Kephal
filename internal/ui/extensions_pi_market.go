@@ -328,7 +328,7 @@ func (s *desktop) pushPiInstallSuccessToast(st domain.ExtensionsState, name, src
 			return
 		}
 	}
-	s.pushSaveToast(s.trPair("Pi plugin installed privately (0-intrusion · compatible)", "Pi 插件已私有化安装（0 侵入 · 兼容 Vortex）"))
+	s.pushSaveToast(s.trPair("Pi plugin installed privately (0-intrusion · compatible)", "Pi 插件已私有化安装（0 侵入 · 兼容 Kephal）"))
 }
 
 // --- Reusable Compatibility Display Components ---
@@ -468,8 +468,8 @@ func (s *desktop) piCompatReportPanel(c *ui.Context, p palette, key string, rep 
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, kubai.CheckCircle2()).FontSize(12.5).TextColor(p.Success).Shrink(0)
 				ui.Text(c, s.trPair(
-					"No platform restrictions, Anthropic policy conflicts, or TUI blockers detected. Safe to run privately in Vortex.",
-					"未检测到系统平台限制、Anthropic 策略冲突或 TUI 阻塞依赖，可在 Vortex 0 侵入隔离环境中正常运行。",
+					"No platform restrictions, Anthropic policy conflicts, or TUI blockers detected. Safe to run privately in Kephal.",
+					"未检测到系统平台限制、Anthropic 策略冲突或 TUI 阻塞依赖，可在 Kephal 0 侵入隔离环境中正常运行。",
 				)).FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted).Grow(1).MinWidth(0)
 			})
 		} else {
@@ -526,8 +526,8 @@ func (s *desktop) settingsPiPluginsManageSection(c *ui.Context, p palette, host 
 				"Pi 插件管理 · 私有化 0 侵入隔离",
 			)).FontSize(12.5).FontWeight(620).TextColor(p.Text)
 			ui.Text(c, s.trPair(
-				"Installed Pi packages live strictly inside Vortex's private pi-store and mount cleanly via -e per session without touching host ~/.pi/agent. Skills bundled in Pi packages can also be shared with other agents.",
-				"所有 Pi 插件严格安装于 Vortex 私有 pi-store，按会话通过 -e 精准挂载，0 侵入不污染宿主 ~/.pi/agent；插件内附带的 Skill 还可跨 Agent 复用。",
+				"Installed Pi packages live strictly inside Kephal's private pi-store and mount cleanly via -e per session without touching host ~/.pi/agent. Skills bundled in Pi packages can also be shared with other agents.",
+				"所有 Pi 插件严格安装于 Kephal 私有 pi-store，按会话通过 -e 精准挂载，0 侵入不污染宿主 ~/.pi/agent；插件内附带的 Skill 还可跨 Agent 复用。",
 			)).FontSize(11.5).LineHeight(1.42).TextColor(p.TextMuted)
 		})
 		settingsGlassButton(c, p, "pi-manage-go-market", s.trPair("Browse market", "前往插件市场"), kubai.Sparkles(), true, false, false, func() {
@@ -638,8 +638,8 @@ func (s *desktop) settingsPiMarketplaceSection(c *ui.Context, p palette, host ui
 				"Pi 插件市场 · 0 侵入私有安装与兼容预检",
 			)).FontSize(12.5).FontWeight(620).TextColor(p.Text)
 			ui.Text(c, s.trPair(
-				"Browse official npm Pi packages (keywords:pi-package). Click any plugin to inspect Vortex compatibility (OS/CPU, headless RPC, MCP overlap, no-Anthropic policy) before installing privately into Vortex's isolated pi-store.",
-				"实时检索 npm 官方 Pi 插件生态（keywords:pi-package）。安装前自动检测系统架构、无头 RPC 适配、MCP 重叠与禁用策略，所有插件均隔离安装于 Vortex 私有 pi-store，0 侵入宿主 ~/.pi。",
+				"Browse official npm Pi packages (keywords:pi-package). Click any plugin to inspect Kephal compatibility (OS/CPU, headless RPC, MCP overlap, no-Anthropic policy) before installing privately into Kephal's isolated pi-store.",
+				"实时检索 npm 官方 Pi 插件生态（keywords:pi-package）。安装前自动检测系统架构、无头 RPC 适配、MCP 重叠与禁用策略，所有插件均隔离安装于 Kephal 私有 pi-store，0 侵入宿主 ~/.pi。",
 			)).FontSize(11.5).LineHeight(1.42).TextColor(p.TextMuted)
 		})
 	})
@@ -998,8 +998,8 @@ func (s *desktop) settingsPiMarketplaceRow(c *ui.Context, p palette, pkg domain.
 						Background(settingsGlassTint(p, 0.44, 0.36)).Border(1, p.BorderSubtle).Children(func() {
 						ui.Icon(c, kubai.LoaderCircle()).FontSize(14).TextColor(p.Accent).Shrink(0)
 						ui.Text(c, s.trPair(
-							"Fetching package.json manifest & running Vortex compatibility check…",
-							"正在拉取 package.json 清单并进行 Vortex 兼容性深度检测…",
+							"Fetching package.json manifest & running Kephal compatibility check…",
+							"正在拉取 package.json 清单并进行 Kephal 兼容性深度检测…",
 						)).FontSize(12).TextColor(p.TextMuted)
 					})
 					return

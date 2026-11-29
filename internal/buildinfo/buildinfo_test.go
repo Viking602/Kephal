@@ -7,7 +7,7 @@ import (
 
 func TestChannelAndDefaults(t *testing.T) {
 	if compiledChannel == ChannelDev {
-		if !IsDev() || AppTitle() != "Vortex Dev" || DefaultDataDirName() != ".vortex-dev" || BinaryBaseName() != "vortex-dev" {
+		if !IsDev() || AppTitle() != "Kephal Dev" || DefaultDataDirName() != ".vortex-dev" || BinaryBaseName() != "kephal-dev" {
 			t.Fatalf("unexpected dev buildinfo: channel=%q title=%q dir=%q bin=%q",
 				Channel(), AppTitle(), DefaultDataDirName(), BinaryBaseName())
 		}
@@ -16,13 +16,13 @@ func TestChannelAndDefaults(t *testing.T) {
 
 	t.Setenv("VORTEX_DEV", "")
 	t.Setenv("VORTEX_CHANNEL", "")
-	if IsDev() || Channel() != ChannelRelease || AppTitle() != "Vortex" || DefaultDataDirName() != ".vortex" || BinaryBaseName() != "vortex" {
+	if IsDev() || Channel() != ChannelRelease || AppTitle() != "Kephal" || DefaultDataDirName() != ".vortex" || BinaryBaseName() != "kephal" {
 		t.Fatalf("unexpected release defaults: channel=%q title=%q dir=%q bin=%q",
 			Channel(), AppTitle(), DefaultDataDirName(), BinaryBaseName())
 	}
 
 	t.Setenv("VORTEX_DEV", "1")
-	if !IsDev() || Channel() != ChannelDev || AppTitle() != "Vortex Dev" || DefaultDataDirName() != ".vortex-dev" || BinaryBaseName() != "vortex-dev" {
+	if !IsDev() || Channel() != ChannelDev || AppTitle() != "Kephal Dev" || DefaultDataDirName() != ".vortex-dev" || BinaryBaseName() != "kephal-dev" {
 		t.Fatalf("expected VORTEX_DEV=1 to switch to dev edition: channel=%q title=%q dir=%q bin=%q",
 			Channel(), AppTitle(), DefaultDataDirName(), BinaryBaseName())
 	}

@@ -41,7 +41,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 		statusLbl, statusCol, statusBg := s.relayStatusBadge(p, st.Status, st.ConnectedCount)
 		s.settingsFlatRow(c, p,
 			s.tr("Enable Relay Host"),
-			s.tr("Publish this Vortex daemon over an outbound E2EE WebSocket tunnel. No account or public IP required."),
+			s.tr("Publish this Kephal daemon over an outbound E2EE WebSocket tunnel. No account or public IP required."),
 			true,
 			func() {
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -352,7 +352,7 @@ func (s *desktop) relayActivePairingPanel(c *ui.Context, p palette, narrow bool)
 		if qrImg != nil {
 			ui.Box(c).Size(176, 176).Padding(8).Radius(12).Shrink(0).Center().
 				Background(ui.Hex("#FFFFFF")).Border(1, p.BorderSubtle).Children(func() {
-				ui.Image(c, qrImg).Size(160, 160).Fit(ui.Contain).Label("Vortex Relay Pairing QR")
+				ui.Image(c, qrImg).Size(160, 160).Fit(ui.Contain).Label("Kephal Relay Pairing QR")
 			})
 		}
 		ui.Column(c).Grow(1).MinWidth(0).Gap(8).Children(func() {

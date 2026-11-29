@@ -89,7 +89,7 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		for _, want := range []string{
 			"DeepSeek",
 			"测试连接",
-			"Codex 将自动使用 Vortex 本地 Responses↔Chat 协议桥接",
+			"Codex 将自动使用 Kephal 本地 Responses↔Chat 协议桥接",
 			"DimAgent 将通过原生 RPC 会话直连参数动态生效",
 			"DeepSeek V3",
 			"DeepSeek R1",

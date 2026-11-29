@@ -405,7 +405,7 @@ func firstCompatBlockMessage(rep domain.PiCompatReport) string {
 	if strings.TrimSpace(rep.Summary) != "" {
 		return rep.Summary
 	}
-	return "Pi plugin is incompatible with Vortex"
+	return "Pi plugin is incompatible with Kephal"
 }
 
 func (a *App) updatePiExtensionPlugin(ctx context.Context, p UpdatePiPluginParams) (domain.ExtensionsState, error) {
@@ -725,7 +725,7 @@ func (a *App) saveSkillContent(p SkillContentParams) (bool, error) {
 		return false, fmt.Errorf("%w: skill path is required", domain.ErrInvalid)
 	}
 	if !a.isWritableSkillPath(target) {
-		return false, fmt.Errorf("%w: only Vortex-managed skills inside Vortex data directory can be edited (host and ~/.agents skills are read-only)", domain.ErrInvalid)
+		return false, fmt.Errorf("%w: only Kephal-managed skills inside Kephal data directory can be edited (host and ~/.agents skills are read-only)", domain.ErrInvalid)
 	}
 	if len(p.Content) > 512<<10 {
 		return false, fmt.Errorf("%w: SKILL.md exceeds 512 KiB limit", domain.ErrInvalid)

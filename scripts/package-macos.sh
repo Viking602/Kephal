@@ -8,18 +8,17 @@ if [[ "${1:-}" == "--dev" ]]; then
   shift
 fi
 if [[ "$DEV_MODE" -eq 1 ]]; then
-  APP_DIR="${1:-$ROOT/bin/Vortex Dev.app}"
-  BIN_NAME="vortex-dev"
-  DISPLAY_NAME="Vortex Dev"
+  BIN_NAME="kephal-dev"
+  DISPLAY_NAME="Kephal Dev"
   BUNDLE_ID="dev.vortex.desktop.dev"
   BUILD_ARGS=(-tags dev)
 else
-  APP_DIR="${1:-$ROOT/bin/Vortex.app}"
-  BIN_NAME="vortex"
-  DISPLAY_NAME="Vortex"
+  BIN_NAME="kephal"
+  DISPLAY_NAME="Kephal"
   BUNDLE_ID="dev.vortex.desktop"
   BUILD_ARGS=(-tags mygo_noinspector)
 fi
+APP_DIR="${1:-$ROOT/bin/$DISPLAY_NAME.app}"
 [[ "$APP_DIR" == /* ]] || APP_DIR="$PWD/$APP_DIR"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -127,7 +126,7 @@ while IFS=$'\t' read -r lib_name lib_sha256 lib_url; do
   BUNDLED_NATIVES+=("$dest_file")
 done <<< "$NATIVE_SPECS"
 
-cp "$ICNS_SRC" "$RES_DIR/vortex.icns"
+cp "$ICNS_SRC" "$RES_DIR/kephal.icns"
 
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -141,7 +140,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundleExecutable</key>
 	<string>${BIN_NAME}</string>
 	<key>CFBundleIconFile</key>
-	<string>vortex.icns</string>
+	<string>kephal.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>${BUNDLE_ID}</string>
 	<key>CFBundleInfoDictionaryVersion</key>

@@ -13,7 +13,7 @@ func TestClassifyComputerMCPTool(t *testing.T) {
 	// 1. list_tools
 	listEntry := domain.Entry{
 		Kind:   "tool",
-		Title:  "mcp__vortex_computer__list_tools",
+		Title:  "mcp__kephal_computer__list_tools",
 		Text:   `{"names":["list_windows","click"]}`,
 		Status: "completed",
 	}
@@ -25,7 +25,7 @@ func TestClassifyComputerMCPTool(t *testing.T) {
 	// 2. call_tool get_window_state with managed screenshot_out_file
 	shotEntry := domain.Entry{
 		Kind:   "tool",
-		Title:  "mcp__vortex_computer__call_tool",
+		Title:  "mcp__kephal_computer__call_tool",
 		Text:   `{"name":"get_window_state","args":{"pid":42,"window_id":7,"app_name":"Finder"},"screenshot_out_file":"/tmp/vortex/artifacts/cua/t1/window-1.png"}`,
 		Status: "completed",
 	}
@@ -51,12 +51,12 @@ func TestClassifyComputerMCPTool(t *testing.T) {
 	}
 }
 
-func TestClassifyVortexCollabMCPTool(t *testing.T) {
+func TestClassifyWorkspaceMCPTool(t *testing.T) {
 	d := &desktop{prefs: prefs{Language: "zh"}}
 
 	claim := d.classifyToolEntry(domain.Entry{
 		Kind:   "tool",
-		Title:  "mcp__vortex__session_claim_files",
+		Title:  "mcp__kephal__session_claim_files",
 		Text:   `{"paths":["internal/ui/chat.go"],"note":"chat layout"}`,
 		Status: "completed",
 	})
@@ -66,7 +66,7 @@ func TestClassifyVortexCollabMCPTool(t *testing.T) {
 
 	send := d.classifyToolEntry(domain.Entry{
 		Kind:   "tool",
-		Title:  "mcp__vortex__message_send",
+		Title:  "mcp__kephal__message_send",
 		Text:   `{"target_thread_id":"t2","text":"check rpc"}`,
 		Status: "inProgress",
 	})
@@ -88,7 +88,7 @@ func TestClassifyVortexCollabMCPTool(t *testing.T) {
 	d.prefs.Language = "zh-Hans"
 	ask := d.classifyToolEntry(domain.Entry{
 		Kind:   "tool",
-		Title:  "mcp__vortex__ask_user",
+		Title:  "mcp__kephal__ask_user",
 		Text:   `{"questions":[{"header":"架构选择","question":"是否支持多选？"}]}`,
 		Status: "inProgress",
 	})

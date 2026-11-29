@@ -282,7 +282,7 @@ func (a *ACPAdapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Si
 	cwd := spec.Thread.Worktree
 	usePool := spec.Thread.ID != "" && spec.Thread.Role != "reviewer"
 	// When clean-startup profile isolation is active, `--gemini-dir <staged>` already loads
-	// config/mcp_config.json (including built-in `vortex` and `vortex_computer`). Only pass
+	// config/mcp_config.json with the built-in servers. Only pass
 	// ACP session mcpServers when clean-startup is off or profile materialization fell back,
 	// so built-in MCPs are never lost and never spawned twice.
 	var sessionMCPServers []any
@@ -448,14 +448,15 @@ func (a *ACPAdapter) openSession(ctx context.Context, conn *acpConn, sessionID, 
 	return nil
 }
 
-// buildACPFallbackMCPServers encodes Vortex-managed built-in MCP servers (`vortex`,
-// `vortex_computer`) in ACP's `mcpServers` schema when clean-startup `--gemini-dir`
-// isolation is disabled or unavailable.
+// buildACPFallbackMCPServers adds the workspace and computer MCP servers to ACP
+// sessions when clean-startup profile isolation is disabled or unavailable.
 func buildACPFallbackMCPServers(spec agent.Spec) []any {
 	var cfgs []domain.MCPServerConfig
 	if spec.Profile != nil && len(spec.Profile.MCPServers) > 0 {
 		for _, srv := range spec.Profile.MCPServers {
-			if srv.ID == "vortex" || srv.ID == "vortex_computer" {
+			id := domain.CanonicalBuiltinMCPID(srv.ID)
+			if id == domain.BuiltinWorkspaceMCPID || id == domain.BuiltinComputerMCPID {
+				srv.ID = id
 				cfgs = append(cfgs, srv)
 			}
 		}
@@ -465,7 +466,7 @@ func buildACPFallbackMCPServers(spec agent.Spec) []any {
 			mcpArgs = append(mcpArgs, "--data-dir", spec.Tools.DataDir)
 		}
 		cfgs = append(cfgs, domain.MCPServerConfig{
-			ID:        "vortex",
+			ID:        domain.BuiltinWorkspaceMCPID,
 			Transport: domain.MCPTransportStdio,
 			Command:   spec.Tools.Executable,
 			Args:      mcpArgs,

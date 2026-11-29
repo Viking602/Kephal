@@ -104,7 +104,7 @@ func TestPeerMessageBubblesRenderAndNavigate(t *testing.T) {
 	for _, forbidden := range []string{
 		"[Peer message from",
 		"Please reply directly to thread_id=",
-		"via vortex.message_send",
+		"via kephal.message_send",
 	} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("did not expect raw wire protocol text %q in rendered UI, got:\n%s", forbidden, joined)

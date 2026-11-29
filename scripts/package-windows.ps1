@@ -14,12 +14,12 @@ try {
     $dist = Join-Path $source 'dist'
     $null = New-Item -ItemType Directory -Path $dist -Force
     if ($Dev) {
-        $stageName = 'vortex-dev-windows-amd64'
-        $exeName = 'vortex-dev.exe'
+        $stageName = 'kephal-dev-windows-amd64'
+        $exeName = 'kephal-dev.exe'
         $buildTags = 'dev'
     } else {
-        $stageName = 'vortex-windows-amd64'
-        $exeName = 'vortex.exe'
+        $stageName = 'kephal-windows-amd64'
+        $exeName = 'kephal.exe'
         $buildTags = 'mygo_noinspector'
     }
 
@@ -29,7 +29,7 @@ try {
     $null = New-Item -ItemType Directory -Path $licenses -Force
 
     # Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName) for this edition
-    # so Windows Explorer, Taskbar, and Task Manager display the Vortex icon and group processes.
+    # so Windows Explorer, Taskbar, and Task Manager display the app icon and group processes.
     $rsrcScript = Join-Path $PSScriptRoot 'gen-windows-rsrc.ps1'
     $sysoPath = Join-Path $source 'cmd\vortex\resource_windows_amd64.syso'
     if ($Dev) {
@@ -51,7 +51,7 @@ try {
 
     $mygo = go list -m -f '{{.Dir}}' github.com/egoist/mygo
     if ($LASTEXITCODE -ne 0) { throw 'Could not locate the pinned MyGo module' }
-    $manifest = Get-Content -LiteralPath (Join-Path $mygo 'plugins\terminal\mygo-plugin.json') -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath (Join-Path $mygo 'plugins\terminal\mygo-plugin.json') -Encoding UTF8 -Raw | ConvertFrom-Json
     $asset = $manifest.libraries[0].files.'windows-amd64'
     $native = Join-Path $stage $asset.name
     $cached = Join-Path $env:LOCALAPPDATA ('mygo\natives\' + $asset.sha256 + '\' + $asset.name)

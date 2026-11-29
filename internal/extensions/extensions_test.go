@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,9 +74,11 @@ func TestStoreSaveLoadAndValidate(t *testing.T) {
 
 	// Reserved ID rejected
 	bad := domain.DefaultExtensionSettings()
-	bad.MCPServers = []domain.MCPServerConfig{{ID: "vortex", Transport: domain.MCPTransportStdio, Command: "echo"}}
-	if _, err := ValidateSettings(bad); err == nil {
-		t.Fatal("expected reserved MCP ID 'vortex' to fail validation")
+	for _, id := range []string{"kephal", "kephal_computer", "kephal_browser", "vortex"} {
+		bad.MCPServers = []domain.MCPServerConfig{{ID: id, Transport: domain.MCPTransportStdio, Command: "echo"}}
+		if _, err := ValidateSettings(bad); err == nil {
+			t.Fatalf("expected reserved MCP ID %q to fail validation", id)
+		}
 	}
 }
 
@@ -656,7 +659,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s Materialize with ComputerUseEnabled: %v", rt, err)
 		}
-		// Raw cua-driver skill & MCP must be suppressed; vortex_computer & docs must be present.
+		// Raw cua-driver skill and MCP are suppressed when the built-in computer MCP is enabled.
 		for _, sk := range profOn.EnabledSkills {
 			if sk.Name == "cua-driver" {
 				t.Fatalf("%s failed to suppress raw cua-driver skill", rt)
@@ -667,7 +670,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 			if id == "cua-driver" {
 				t.Fatalf("%s failed to suppress raw cua-driver MCP", rt)
 			}
-			if id == "vortex_computer" {
+			if id == "kephal_computer" {
 				hasVortexCUA = true
 			}
 			if id == "docs" {
@@ -675,7 +678,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 			}
 		}
 		if !hasVortexCUA || !hasDocs {
-			t.Fatalf("%s expected vortex_computer + docs MCPs, got %v", rt, profOn.EnabledMCPs)
+			t.Fatalf("%s expected kephal_computer and docs MCPs, got %v", rt, profOn.EnabledMCPs)
 		}
 		if sumOn.EnabledHookCount < 1 {
 			t.Fatalf("%s expected built-in desktop input guard hook, got count=%d", rt, sumOn.EnabledHookCount)
@@ -736,7 +739,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			tomlStr := string(tomlStrBytes)
-			for _, want := range []string{"[mcp_servers.vortex_computer]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, "computer-mcp"} {
+			for _, want := range []string{"[mcp_servers.kephal_computer]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, "computer-mcp"} {
 				if !strings.Contains(tomlStr, want) {
 					t.Fatalf("codex config.toml missing %q:\n%s", want, tomlStr)
 				}
@@ -749,13 +752,15 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 	}
 }
 
-func TestMaterializeInjectsBuiltInVortexWorkspaceMCPAcrossAllRuntimes(t *testing.T) {
+func TestMaterializeRegistersKephalMCPServers(t *testing.T) {
 	dataDir := t.TempDir()
 	home := t.TempDir()
 	work := t.TempDir()
 	settings := domain.DefaultExtensionSettings()
 
-	for _, rt := range []string{"claude", "codex", "agy"} {
+	wantIDs := []string{"kephal", "kephal_computer", "kephal_browser"}
+	configPaths := map[string]string{"claude": "mcp.json", "agy": "config/mcp_config.json", "pi": "mcp.json"}
+	for _, rt := range []string{"claude", "codex", "agy", "pi", "dim"} {
 		prof, _, err := Materialize(MaterializeOptions{
 			DataDir:            dataDir,
 			HomeDir:            home,
@@ -763,20 +768,21 @@ func TestMaterializeInjectsBuiltInVortexWorkspaceMCPAcrossAllRuntimes(t *testing
 			Runtime:            rt,
 			Settings:           settings,
 			EnableWorkspaceMCP: true,
-			VortexExe:          "/usr/local/bin/vortex",
+			ComputerUseEnabled: true,
+			BrowserMCPEnabled:  true,
+			VortexExe:          "/usr/local/bin/kephal",
 			SkipTrustRPC:       true,
 		})
 		if err != nil {
 			t.Fatalf("%s Materialize with EnableWorkspaceMCP: %v", rt, err)
 		}
-		found := false
-		for _, id := range prof.EnabledMCPs {
-			if id == "vortex" {
-				found = true
-			}
+		if len(prof.EnabledMCPs) != len(wantIDs) {
+			t.Fatalf("%s expected %v, got %v", rt, wantIDs, prof.EnabledMCPs)
 		}
-		if !found {
-			t.Fatalf("%s expected built-in 'vortex' MCP in EnabledMCPs, got %v", rt, prof.EnabledMCPs)
+		for _, id := range wantIDs {
+			if !slices.Contains(prof.EnabledMCPs, id) {
+				t.Fatalf("%s expected built-in MCP %q, got %v", rt, id, prof.EnabledMCPs)
+			}
 		}
 		if rt == "codex" {
 			tomlBytes, err := os.ReadFile(filepath.Join(prof.WorkDir, "config.toml"))
@@ -784,9 +790,29 @@ func TestMaterializeInjectsBuiltInVortexWorkspaceMCPAcrossAllRuntimes(t *testing
 				t.Fatal(err)
 			}
 			tomlStr := string(tomlBytes)
-			for _, want := range []string{"[mcp_servers.vortex]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, `"mcp"`} {
+			for _, want := range []string{"[mcp_servers.kephal]", "[mcp_servers.kephal_computer]", "[mcp_servers.kephal_browser]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, `"mcp"`} {
 				if !strings.Contains(tomlStr, want) {
 					t.Fatalf("codex config.toml missing %q:\n%s", want, tomlStr)
+				}
+			}
+		}
+		if configPath := configPaths[rt]; configPath != "" {
+			raw, err := os.ReadFile(filepath.Join(prof.WorkDir, configPath))
+			if err != nil {
+				t.Fatalf("%s MCP config: %v", rt, err)
+			}
+			var config struct {
+				MCPServers map[string]json.RawMessage `json:"mcpServers"`
+			}
+			if err := json.Unmarshal(raw, &config); err != nil {
+				t.Fatalf("%s MCP config: %v", rt, err)
+			}
+			if len(config.MCPServers) != len(wantIDs) {
+				t.Fatalf("%s expected %d registered MCPs, got %d", rt, len(wantIDs), len(config.MCPServers))
+			}
+			for _, id := range wantIDs {
+				if _, ok := config.MCPServers[id]; !ok {
+					t.Fatalf("%s did not register %s", rt, id)
 				}
 			}
 		}
@@ -919,7 +945,7 @@ func TestAGYMaterializeZeroIntrusionAndWindowsHookQuoting(t *testing.T) {
 		t.Fatalf("AGY Materialize unmanaged: %v", err)
 	}
 	if len(profOff.MCPServers) < 2 {
-		t.Fatalf("expected built-in vortex & vortex_computer in RuntimeProfile.MCPServers when CleanStartup=false, got %+v", profOff.MCPServers)
+		t.Fatalf("expected workspace and computer MCPs in unmanaged AGY profile, got %+v", profOff.MCPServers)
 	}
 	if !strings.Contains(strings.Join(profOff.ExtraArgs, " "), "--gemini-dir") || !strings.HasPrefix(profOff.WorkDir, dataDir) {
 		t.Fatalf("expected unmanaged AGY to still isolate --gemini-dir inside dataDir, args=%v workdir=%q", profOff.ExtraArgs, profOff.WorkDir)
@@ -1114,8 +1140,8 @@ func TestMaterializeInteractiveCLIZeroIntrusionAcrossRuntimes(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(wantCodexCLI, "auth.json")); err != nil {
 		t.Fatalf("expected Codex CLI profile to link auth.json: %v", err)
 	}
-	if cfgBytes, err := os.ReadFile(filepath.Join(wantCodexCLI, "config.toml")); err != nil || strings.Contains(string(cfgBytes), "[mcp_servers.vortex]") {
-		t.Fatalf("expected Codex CLI config.toml without GUI-only vortex MCP, err=%v body=%s", err, string(cfgBytes))
+	if cfgBytes, err := os.ReadFile(filepath.Join(wantCodexCLI, "config.toml")); err != nil || strings.Contains(string(cfgBytes), "[mcp_servers.kephal]") || strings.Contains(string(cfgBytes), "[mcp_servers.vortex]") {
+		t.Fatalf("expected Codex CLI config.toml without the GUI-only workspace MCP, err=%v body=%s", err, string(cfgBytes))
 	}
 
 	agyProf, _, err := Materialize(MaterializeOptions{

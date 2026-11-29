@@ -363,10 +363,10 @@ export default function (pi) {
     if (mode === "" || mode === "full-access") {
       return;
     }
-    if (READONLY_TOOLS.has(lowTool) || lowTool === "mcp__vortex__ask_user" || lowTool === "mcp__vortex__list_agents" || lowTool === "mcp__vortex__subagent_status" || lowTool === "mcp__vortex__subagent_wait" || lowTool === "mcp__vortex__subagent_cancel") {
+    if (READONLY_TOOLS.has(lowTool) || lowTool === "mcp__kephal__ask_user" || lowTool === "mcp__kephal__list_agents" || lowTool === "mcp__kephal__subagent_status" || lowTool === "mcp__kephal__subagent_wait" || lowTool === "mcp__kephal__subagent_cancel") {
       return;
     }
-    if (mode === "auto-accept-edits" && (EDIT_TOOLS.has(lowTool) || lowTool.startsWith("mcp__vortex__"))) {
+    if (mode === "auto-accept-edits" && (EDIT_TOOLS.has(lowTool) || lowTool.startsWith("mcp__kephal__"))) {
       return;
     }
     if (mode === "auto") {

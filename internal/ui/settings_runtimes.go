@@ -400,7 +400,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 							pathText := info.Path
 							if pathText == "" {
-								pathText = s.tr("Not detected on PATH — install directly inside Vortex or pick an executable below.")
+								pathText = s.tr("Not detected on PATH — install directly inside Kephal or pick an executable below.")
 							}
 							ui.Text(c, pathText).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextSubtle).
 								SingleLine().Ellipsis("…").Selectable().Grow(1).MinWidth(0)
@@ -1528,7 +1528,7 @@ func (s *desktop) runtimeModeSpecs(rt string) []modeOptionSpec {
 			{
 				mode:  domain.ModeApprovalRequired,
 				title: s.tr("Supervised"),
-				desc:  s.tr("Asks before file edits, shell commands, and external tool executions via Vortex approvals."),
+				desc:  s.tr("Asks before file edits, shell commands, and external tool executions via Kephal approvals."),
 				icon:  kubai.Lock(),
 			},
 			{

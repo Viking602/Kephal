@@ -276,12 +276,12 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 			if s.prefs.Sidebar < sidebarMinWidth {
 				t.Fatalf("expected sidebar width to clamp to >= %.0f, got %.1f", sidebarMinWidth, s.prefs.Sidebar)
 			}
-			if !tt.HasText("Vortex") {
-				t.Fatalf("expected full wordmark 'Vortex', texts=%v", tt.Texts())
+			if !tt.HasText("Kephal") {
+				t.Fatalf("expected full wordmark 'Kephal', texts=%v", tt.Texts())
 			}
-			wordBounds, okWord := tt.Find("Vortex")
+			wordBounds, okWord := tt.Find("Kephal")
 			if !okWord {
-				t.Fatal("expected bounds for 'Vortex' wordmark")
+				t.Fatal("expected bounds for 'Kephal' wordmark")
 			}
 			// Keep compact single-row header optically centered on macOS traffic-light axis (barHeight / 2).
 			if wordBounds.X < tc.barLeft+24 {
@@ -407,8 +407,8 @@ func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 
-			if !tt.HasText("Vortex") {
-				t.Fatalf("expected Vortex wordmark in %s", tc.name)
+			if !tt.HasText("Kephal") {
+				t.Fatalf("expected Kephal wordmark in %s", tc.name)
 			}
 			if tt.HasText("已就绪") || tt.HasText("需登录") {
 				t.Fatalf("home page should not display runtime readiness pills, texts=%v", tt.Texts())

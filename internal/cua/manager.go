@@ -12,7 +12,7 @@ import (
 
 // Manager is the daemon-scoped coordinator for standalone cua-driver lifecycle,
 // macOS permission probing/granting, update installation, MCP session pooling,
-// and the guarded vortex_computer tool facade.
+// and the guarded kephal_computer tool facade.
 type Manager struct {
 	dataDir   string
 	mu        sync.RWMutex
@@ -177,17 +177,17 @@ func (m *Manager) CancelPermissionGrant() {
 	}
 }
 
-// ListTools handles vortex_computer.list_tools requests.
+// ListTools handles kephal_computer.list_tools requests.
 func (m *Manager) ListTools(names []string) map[string]any {
 	return m.facade.ListTools(names)
 }
 
-// CallTool handles vortex_computer.call_tool requests.
+// CallTool handles kephal_computer.call_tool requests.
 func (m *Manager) CallTool(ctx context.Context, cctx CallContext, name string, args map[string]any) CallResult {
 	if !m.Config().Enabled {
 		return errorResult("COMPUTER_USE_DISABLED", map[string]any{
 			"tool":    name,
-			"message": "Computer Automation is currently disabled in Vortex Settings > Automation.",
+			"message": "Computer Automation is currently disabled in Kephal Settings > Automation.",
 		})
 	}
 	return m.facade.CallTool(ctx, cctx, name, args)

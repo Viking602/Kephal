@@ -205,7 +205,7 @@ func (p *DriverPool) evictSession(sessionKey string, target *driverSession) {
 func (p *DriverPool) getOrStart(ctx context.Context, sessionKey, sessionGoal string) (*driverSession, error) {
 	bin := strings.TrimSpace(p.resolveBinFn())
 	if bin == "" {
-		return nil, errors.New("cua-driver is not installed; install it from Vortex Settings > Automation")
+		return nil, errors.New("cua-driver is not installed; install it from Kephal Settings > Automation")
 	}
 
 	p.mu.Lock()
@@ -372,7 +372,7 @@ func (p *DriverPool) invokeOnSession(ctx context.Context, sess *driverSession, s
 }
 
 func (p *DriverPool) setupAgentCursorLocked(ctx context.Context, sess *driverSession, sessionGoal string) {
-	label := "Vortex"
+	label := "Kephal"
 	if g := sanitizeGoalLabel(sessionGoal); g != "" {
 		label = g
 		sess.goalSet = true

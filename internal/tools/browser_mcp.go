@@ -10,6 +10,7 @@ import (
 
 	"vortex/internal/app"
 	bAgent "vortex/internal/browser/agent"
+	"vortex/internal/domain"
 	"vortex/internal/ipc"
 )
 
@@ -22,14 +23,14 @@ type browserCallToolInput struct {
 	Args map[string]any `json:"args,omitempty" jsonschema:"Arguments object for the selected browser tool"`
 }
 
-// ServeBrowser runs the host-managed `vortex_browser` stdio MCP server, exposing
+// ServeBrowser runs the host-managed browser MCP server over stdio, exposing
 // progressive-disclosure `list_tools` and `call_tool` bridged over local IPC to
 // Vortex daemon's CEF sidecar browser manager.
 func ServeBrowser(ctx context.Context, client ipc.Client, token, threadID string) error {
 	if len(token) < 40 || len(token) > 128 {
-		return errors.New("vortex_browser MCP server requires a live vortex session grant")
+		return errors.New(domain.BuiltinBrowserMCPID + " MCP server requires a live Kephal session grant")
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "vortex_browser", Version: "0.1.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: domain.BuiltinBrowserMCPID, Version: "0.1.0"}, nil)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_tools",

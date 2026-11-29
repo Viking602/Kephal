@@ -1306,7 +1306,7 @@ func buildUserInputAnswers(questions []userInputQuestion, draft *userInputDraftS
 }
 
 // userInputApprovalCard renders a step-by-step interactive question card for
-// Codex's `item/tool/requestUserInput`, Vortex MCP `ask_user`, AGY ACP
+// Codex's `item/tool/requestUserInput`, the workspace MCP `ask_user`, AGY ACP
 // questions, and Claude Code `AskUserQuestion` requests (supporting
 // single-select, multi-select, and custom free-text answers). Multi-question
 // prompts show one question at a time with Previous/Next navigation and submit

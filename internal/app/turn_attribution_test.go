@@ -556,8 +556,8 @@ func TestObserveUpdateStreamingPreservesClassificationAndExtractsPatchPaths(t *t
 	tr.ObserveUpdate("r1", agent.Update{ID: "a1", Kind: "tool", Title: "Agent", Text: `{"subagent_type":"Explore","prompt":"find files"}`, Status: "inProgress"})
 	tr.ObserveUpdate("r1", agent.Update{ID: "a1", Kind: "tool", Title: "", Text: "Found 3 matching files.", Status: "completed"})
 
-	// 3. AGY vortex MCP call_mcp_tool -> read-only.
-	tr.ObserveUpdate("r1", agent.Update{ID: "m1", Kind: "tool", Title: "call_mcp_tool", Text: `{"ServerName":"vortex","ToolName":"thread_list","Arguments":{}}`, Status: "completed"})
+	// 3. AGY workspace MCP call_mcp_tool -> read-only.
+	tr.ObserveUpdate("r1", agent.Update{ID: "m1", Kind: "tool", Title: "call_mcp_tool", Text: `{"ServerName":"kephal","ToolName":"thread_list","Arguments":{}}`, Status: "completed"})
 
 	// Should still be strictly read-only -> filters out all concurrent diffs.
 	raw := domain.TurnChanges{

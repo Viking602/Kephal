@@ -119,6 +119,49 @@ func NormalizeMCPTransport(t MCPTransport) MCPTransport {
 	}
 }
 
+const (
+	BuiltinWorkspaceMCPID = "kephal"
+	BuiltinComputerMCPID  = "kephal_computer"
+	BuiltinBrowserMCPID   = "kephal_browser"
+
+	legacyWorkspaceMCPID = "vortex"
+)
+
+// CanonicalBuiltinMCPID maps current and legacy built-in server IDs to their
+// current IDs. It returns an empty string for other servers.
+func CanonicalBuiltinMCPID(id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case BuiltinWorkspaceMCPID, legacyWorkspaceMCPID:
+		return BuiltinWorkspaceMCPID
+	case BuiltinComputerMCPID, "vortex_computer":
+		return BuiltinComputerMCPID
+	case BuiltinBrowserMCPID, "vortex_browser":
+		return BuiltinBrowserMCPID
+	default:
+		return ""
+	}
+}
+
+// SplitBuiltinMCPToolName recognizes qualified tool names in runtime events,
+// including the server IDs used in saved sessions.
+func SplitBuiltinMCPToolName(title string) (server, tool string, ok bool) {
+	title = strings.ToLower(strings.TrimSpace(title))
+	separators := []string{"/", " · ", "."}
+	if name, qualified := strings.CutPrefix(title, "mcp__"); qualified {
+		title = name
+		separators = []string{"__"}
+	}
+	for _, sep := range separators {
+		prefix, suffix, found := strings.Cut(title, sep)
+		if found {
+			if id, name := CanonicalBuiltinMCPID(prefix), strings.TrimSpace(suffix); id != "" && name != "" {
+				return id, name, true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // MCPServerConfig describes a cross-agent MCP server definition.
 type MCPServerConfig struct {
 	ID                string            `json:"id"`

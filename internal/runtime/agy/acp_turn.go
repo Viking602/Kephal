@@ -630,7 +630,7 @@ func (t *acpTurn) handle(m rpcMsg) {
 		}
 	default:
 		if len(m.ID) > 0 {
-			_ = t.conn.respondError(m.ID, rpcMethodNotFound, "Method not supported by Vortex: "+m.Method)
+			_ = t.conn.respondError(m.ID, rpcMethodNotFound, "Method not supported by Kephal: "+m.Method)
 		}
 	}
 }
@@ -1370,7 +1370,7 @@ func pickPermissionOption(options []acpPermOption, decision string) string {
 
 // askQuestion bridges native ACP interactive question requests onto Vortex's
 // unified `item/tool/requestUserInput` card so AGY's native ask_question flow
-// renders identically to Codex and Vortex MCP ask_user.
+// renders identically to Codex and the workspace MCP ask_user.
 func (t *acpTurn) askQuestion(m rpcMsg) {
 	cancelled := map[string]any{"answers": map[string]any{}, "cancelled": true}
 	if t.cancelling || len(t.pending) >= 8 {

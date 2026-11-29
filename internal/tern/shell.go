@@ -106,8 +106,8 @@ func DetectTerminalHostOptions(cfg domain.CLITerminalConfig) []domain.CLITermina
 			ID:        domain.CLITermHostBuiltin,
 			Name:      "Built-in Ghostty VT",
 			NameZH:    "内置 Ghostty VT 终端",
-			Desc:      "Native GPU-accelerated multi-tab PTY embedded inside Vortex (zero external setup).",
-			DescZH:    "Vortex 原生内嵌 GPU 多标签终端，免外部配置、全平台开箱即用。",
+			Desc:      "Native GPU-accelerated multi-tab PTY embedded inside Kephal (zero external setup).",
+			DescZH:    "Kephal 原生内嵌 GPU 多标签终端，免外部配置、全平台开箱即用。",
 			Kind:      "builtin",
 			Available: true,
 			Path:      "embedded",
@@ -669,7 +669,7 @@ func buildPowerShellScriptWithSpec(sh ResolvedShell, kind, taskFile, effPrompt s
 		if effPrompt == "" && strings.TrimSpace(taskFile) == "" {
 			return ""
 		}
-		return fmt.Sprintf("Write-Host '[Vortex · Shell]' -ForegroundColor Cyan; %s", effPrompt)
+		return fmt.Sprintf("Write-Host '[Kephal · Shell]' -ForegroundColor Cyan; %s", effPrompt)
 	}
 
 	bin, displayName, args, ok := resolveAgentInvocation(kind, effPrompt, spec)
@@ -715,7 +715,7 @@ func buildPowerShellScriptWithSpec(sh ResolvedShell, kind, taskFile, effPrompt s
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Write-Host '[Vortex · %s CLI]  (%s)' -ForegroundColor Cyan; ", strings.ToUpper(kind), sh.Label)
+	fmt.Fprintf(&sb, "Write-Host '[Kephal · %s CLI]  (%s)' -ForegroundColor Cyan; ", strings.ToUpper(kind), sh.Label)
 	if taskFile != "" {
 		fmt.Fprintf(&sb, "if (Test-Path %s) { Write-Host ('Contract: ' + %s) -ForegroundColor Yellow }; ", psSingleQuote(taskFile), psSingleQuote(taskFile))
 	}
@@ -796,9 +796,9 @@ func buildCMDScriptWithSpec(kind, effPrompt string, spec *AgentLaunchSpec) strin
 		elseCleanup = fmt.Sprintf("del /f /q %s >nul 2>nul & ", cmdDoubleQuote(spec.EnvFile))
 	}
 	if strings.ContainsAny(bin, `/\`) {
-		return fmt.Sprintf("echo [Vortex - %s CLI] && (if exist %s (%s) else (%secho %s not found in PATH))", strings.ToUpper(kind), cmdDoubleQuote(bin), invokeExpr, elseCleanup, displayName)
+		return fmt.Sprintf("echo [Kephal - %s CLI] && (if exist %s (%s) else (%secho %s not found in PATH))", strings.ToUpper(kind), cmdDoubleQuote(bin), invokeExpr, elseCleanup, displayName)
 	}
-	return fmt.Sprintf("echo [Vortex - %s CLI] && (where %s >nul 2>nul && %s || (%secho %s not found in PATH))", strings.ToUpper(kind), binToken, invokeExpr, elseCleanup, displayName)
+	return fmt.Sprintf("echo [Kephal - %s CLI] && (where %s >nul 2>nul && %s || (%secho %s not found in PATH))", strings.ToUpper(kind), binToken, invokeExpr, elseCleanup, displayName)
 }
 
 func buildCMDAgentCommand(sh ResolvedShell, kind, taskFile, effPrompt string) []string {
@@ -835,7 +835,7 @@ func buildNushellScript(kind, taskFile, effPrompt, shellPath string) string {
 func buildNushellScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec *AgentLaunchSpec) string {
 	if kind == "" || kind == "shell" {
 		var sb strings.Builder
-		sb.WriteString("print '[Vortex · Shell]'; ")
+		sb.WriteString("print '[Kephal · Shell]'; ")
 		if effPrompt != "" {
 			fmt.Fprintf(&sb, "%s; ", effPrompt)
 		}
@@ -877,7 +877,7 @@ func buildNushellScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spe
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "print %s; ", nuQuote(fmt.Sprintf("[Vortex · %s CLI]  (Nushell)", strings.ToUpper(kind))))
+	fmt.Fprintf(&sb, "print %s; ", nuQuote(fmt.Sprintf("[Kephal · %s CLI]  (Nushell)", strings.ToUpper(kind))))
 	if taskFile != "" {
 		fmt.Fprintf(&sb, "if (%s | path exists) { print %s }; ", nuQuote(taskFile), nuQuote("Contract: "+taskFile))
 	}
@@ -1017,7 +1017,7 @@ func buildPosixScript(kind, taskFile, effPrompt, shellPath string) string {
 func buildPosixScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec *AgentLaunchSpec) string {
 	if kind == "" || kind == "shell" {
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "printf '\\033[1;36m[Vortex · Shell]\\033[0m\\n'; ")
+		fmt.Fprintf(&sb, "printf '\\033[1;36m[Kephal · Shell]\\033[0m\\n'; ")
 		if effPrompt != "" {
 			fmt.Fprintf(&sb, "%s; ", effPrompt)
 		}
@@ -1060,7 +1060,7 @@ func buildPosixScriptWithSpec(kind, taskFile, effPrompt, shellPath string, spec 
 	}
 
 	var script strings.Builder
-	fmt.Fprintf(&script, "printf '\\033[1;36m[Vortex · %s CLI]\\033[0m  cwd: %s\\n'; ", strings.ToUpper(kind), cwdHint(taskFile))
+	fmt.Fprintf(&script, "printf '\\033[1;36m[Kephal · %s CLI]\\033[0m  cwd: %s\\n'; ", strings.ToUpper(kind), cwdHint(taskFile))
 	if taskFile != "" {
 		fmt.Fprintf(&script, "if [ -f %s ]; then printf '\\033[0;33mContract: %s\\033[0m\\n'; fi; ", shellQuote(taskFile), taskFile)
 	}

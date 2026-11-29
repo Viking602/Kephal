@@ -343,7 +343,7 @@ func NewHost(opts HostOptions) (*VortexRelayHost, error) {
 		if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
 			hostName = strings.TrimSpace(hn)
 		} else {
-			hostName = "Vortex Host"
+			hostName = "Kephal Host"
 		}
 	}
 	store := opts.PeerStore

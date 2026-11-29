@@ -12,7 +12,7 @@ import (
 	"vortex/internal/browser/policy"
 )
 
-// ToolDef describes one progressive-disclosure browser tool exposed via vortex_browser MCP.
+// ToolDef describes one progressive-disclosure browser tool exposed via the built-in browser MCP.
 type ToolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`

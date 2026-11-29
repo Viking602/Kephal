@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"vortex/internal/app"
+	"vortex/internal/buildinfo"
 	"vortex/internal/domain"
 	"vortex/internal/platform"
 	"github.com/egoist/mygo/ui"
@@ -605,7 +606,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 	brandMarkBadge := func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 			vortexBrandMark(c, p, 15)
-			ui.Text(c, "Vortex").FontSize(14).FontWeight(700).LetterSpacing(-0.2).TextColor(p.Text).SingleLine().Shrink(0)
+			ui.Text(c, buildinfo.ProductName).FontSize(14).FontWeight(700).LetterSpacing(-0.2).TextColor(p.Text).SingleLine().Shrink(0)
 		})
 	}
 

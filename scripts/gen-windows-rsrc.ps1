@@ -14,16 +14,16 @@ if (-not (Test-Path -LiteralPath $ico)) {
 }
 
 if ($Dev) {
-    $fileDesc     = 'Vortex Dev'
-    $prodName     = 'Vortex Dev'
-    $origName     = 'vortex-dev.exe'
-    $intName      = 'vortex-dev'
+    $fileDesc     = 'Kephal Dev'
+    $prodName     = 'Kephal Dev'
+    $origName     = 'kephal-dev.exe'
+    $intName      = 'kephal-dev'
     $assemblyName = 'Vortex.Desktop.Dev'
 } else {
-    $fileDesc     = 'Vortex'
-    $prodName     = 'Vortex'
-    $origName     = 'vortex.exe'
-    $intName      = 'vortex'
+    $fileDesc     = 'Kephal'
+    $prodName     = 'Kephal'
+    $origName     = 'kephal.exe'
+    $intName      = 'kephal'
     $assemblyName = 'Vortex.Desktop'
 }
 
@@ -190,7 +190,7 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName",      "Vortex\0"
+            VALUE "CompanyName",      "Kephal\0"
             VALUE "FileDescription",  "$fileDesc\0"
             VALUE "FileVersion",      "0.1.0.0\0"
             VALUE "InternalName",     "$intName\0"

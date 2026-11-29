@@ -771,7 +771,7 @@ func (s *desktop) renderWizardStep2(c *ui.Context, p palette, narrow bool) {
 				Size:        ltheme.Middle,
 			}).FillWidth()
 			if api == domain.ProviderAPIMagpie {
-				ui.Text(c, s.tr("Vortex automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).
+				ui.Text(c, s.tr("Kephal automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).
 					FontSize(11).TextColor(p.TextSubtle)
 			}
 		})
@@ -1342,7 +1342,7 @@ func (s *desktop) settingsProviderDetailEditor(c *ui.Context, p palette, idx int
 					})
 				})
 				if api == domain.ProviderAPIMagpie {
-					ui.Text(c, s.tr("Vortex automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).
+					ui.Text(c, s.tr("Kephal automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).
 						FontSize(11).TextColor(p.TextSubtle)
 				}
 			})
@@ -1462,7 +1462,7 @@ func (s *desktop) renderProviderAgentsSelector(c *ui.Context, p palette, keyPref
 				notices = append(notices, struct {
 					text  string
 					green bool
-				}{fmt.Sprintf(s.tr("%s uses Vortex's local Responses↔Chat bridge automatically"), rtTitle), true})
+				}{fmt.Sprintf(s.tr("%s uses Kephal's local Responses↔Chat bridge automatically"), rtTitle), true})
 			case rtCap.ConfigMode == domain.ProviderConfigEnvOverride:
 				notices = append(notices, struct {
 					text  string

@@ -36,14 +36,14 @@ type ComputerSetEnabledParams struct {
 	DriverPath *string `json:"driver_path,omitempty"`
 }
 
-// ComputerListToolsParams is sent by `vortex computer-mcp` for list_tools.
+// ComputerListToolsParams is sent by `kephal computer-mcp` for list_tools.
 type ComputerListToolsParams struct {
 	Token    string   `json:"token"`
 	ThreadID string   `json:"thread_id,omitempty"`
 	Names    []string `json:"names,omitempty"`
 }
 
-// ComputerCallToolParams is sent by `vortex computer-mcp` for call_tool.
+// ComputerCallToolParams is sent by `kephal computer-mcp` for call_tool.
 type ComputerCallToolParams struct {
 	Token    string         `json:"token"`
 	ThreadID string         `json:"thread_id,omitempty"`

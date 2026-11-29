@@ -410,7 +410,7 @@ func (s *desktop) renderCodexStepSummary(
 		return
 	}
 
-	// Default (MCP, vortex_computer, web, image, subagent, generic tool): calm unbolded verb + object
+	// Default (MCP, kephal_computer, web, image, subagent, generic tool): calm unbolded verb + object
 	v1VerbText(c, p, key, pt, reduceMotion)
 	v1ObjectSpan(c, p, key, pt, repeatCount, reduceMotion)
 }

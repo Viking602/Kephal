@@ -64,11 +64,11 @@ func (s *desktop) confirmRemoveProject(proj domain.Project) {
 	count := s.projectThreadCount(proj.ID)
 	var msg string
 	if count > 0 {
-		msg = fmt.Sprintf(s.tr("Remove project %q from Vortex? This clears %d in-app session(s) only. Local files will NOT be touched."), proj.Name, count)
+		msg = fmt.Sprintf(s.tr("Remove project %q from Kephal? This clears %d in-app session(s) only. Local files will NOT be touched."), proj.Name, count)
 	} else {
-		msg = fmt.Sprintf(s.tr("Remove project %q from Vortex? Local files will NOT be touched."), proj.Name)
+		msg = fmt.Sprintf(s.tr("Remove project %q from Kephal? Local files will NOT be touched."), proj.Name)
 	}
-	s.askWithPath(s.tr("Remove project"), msg, proj.Path, s.tr("Remove from Vortex"), func() {
+	s.askWithPath(s.tr("Remove project"), msg, proj.Path, s.tr("Remove from Kephal"), func() {
 		s.removeProject(proj)
 	})
 }

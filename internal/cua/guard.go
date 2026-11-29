@@ -117,9 +117,9 @@ func IsShellDesktopInputCommand(command string) bool {
 // ShellDesktopInputDenialReason returns the actionable refusal message shown to the agent.
 func ShellDesktopInputDenialReason(computerUseEnabled bool) string {
 	if computerUseEnabled {
-		return ShellDesktopInputDenialCode + ": desktop keyboard and mouse input goes only through the vortex_computer tools (set_value, type_text, click, press_key, hotkey). Shell-synthesized input (osascript System Events keystroke/click, clipboard paste via keystroke, cliclick, CGEvent scripts, or the cua-driver CLI) is not allowed: it ignores the target window, secure fields, and the user actively using this computer. If vortex_computer refused or could not deliver the input, report that result and stop instead of simulating keys."
+		return ShellDesktopInputDenialCode + ": desktop keyboard and mouse input goes only through the kephal_computer tools (set_value, type_text, click, press_key, hotkey). Shell-synthesized input (osascript System Events keystroke/click, clipboard paste via keystroke, cliclick, CGEvent scripts, or the cua-driver CLI) is not allowed: it ignores the target window, secure fields, and the user actively using this computer. If kephal_computer refused or could not deliver the input, report that result and stop instead of simulating keys."
 	}
-	return ShellDesktopInputDenialCode + ": desktop automation is currently disabled in Vortex Settings > Automation, and shell-synthesized desktop keyboard/mouse input (osascript System Events, cliclick, CGEvent, cua-driver CLI, xdotool, SendKeys) is not allowed. Ask the user to enable Computer Automation in Vortex Settings > Automation or perform the UI step themselves."
+	return ShellDesktopInputDenialCode + ": desktop automation is currently disabled in Kephal Settings > Automation, and shell-synthesized desktop keyboard/mouse input (osascript System Events, cliclick, CGEvent, cua-driver CLI, xdotool, SendKeys) is not allowed. Ask the user to enable Computer Automation in Kephal Settings > Automation or perform the UI step themselves."
 }
 
 func isReadOnlyShellSegment(seg string) bool {

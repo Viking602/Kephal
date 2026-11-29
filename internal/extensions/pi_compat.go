@@ -297,11 +297,11 @@ func finalizeCompatReport(issues []domain.PiCompatIssue, caps []string, required
 	case hasError || hardBlocked:
 		rep.Level = domain.PiCompatIncompatible
 		if hardBlocked {
-			rep.Summary = "Incompatible with Vortex (blocked by platform or policy)"
-			rep.SummaryZH = "与 Vortex 不兼容（平台或策略限制）"
+			rep.Summary = "Incompatible with Kephal (blocked by platform or policy)"
+			rep.SummaryZH = "与 Kephal 不兼容（平台或策略限制）"
 		} else {
-			rep.Summary = "Incompatible with Vortex headless RPC mode"
-			rep.SummaryZH = "与 Vortex 桌面端无头 RPC 模式不兼容"
+			rep.Summary = "Incompatible with Kephal headless RPC mode"
+			rep.SummaryZH = "与 Kephal 桌面端无头 RPC 模式不兼容"
 		}
 	case hasWarn:
 		rep.Level = domain.PiCompatPartial
@@ -310,8 +310,8 @@ func finalizeCompatReport(issues []domain.PiCompatIssue, caps []string, required
 	default:
 		rep.Level = domain.PiCompatCompatible
 		if inspected {
-			rep.Summary = "Compatible with Vortex isolated Pi RPC runtime"
-			rep.SummaryZH = "兼容 Vortex 0 侵入隔离运行环境"
+			rep.Summary = "Compatible with Kephal isolated Pi RPC runtime"
+			rep.SummaryZH = "兼容 Kephal 0 侵入隔离运行环境"
 		} else {
 			rep.Summary = "Likely compatible — inspect manifest before installing"
 			rep.SummaryZH = "预计兼容 · 安装前将自动拉取清单深度检测"
@@ -339,8 +339,8 @@ func AssessMarketplaceMetadataCompat(pkg domain.PiMarketplacePackage) domain.PiC
 			Severity: "error",
 			Title:    "Anthropic / Claude provider unsupported",
 			TitleZH:  "不支持 Anthropic / Claude 供应商桥接",
-			Detail:   "Vortex disables Anthropic/Claude-SDK model providers for Pi; only OpenAI/Codex and compatible custom providers are permitted.",
-			DetailZH: "Vortex 已按策略禁用 Anthropic / Claude SDK 模型供应商桥接，仅支持 OpenAI / Codex 及自定义兼容供应商。",
+			Detail:   "Kephal disables Anthropic/Claude-SDK model providers for Pi; only OpenAI/Codex and compatible custom providers are permitted.",
+			DetailZH: "Kephal 已按策略禁用 Anthropic / Claude SDK 模型供应商桥接，仅支持 OpenAI / Codex 及自定义兼容供应商。",
 		})
 	}
 
@@ -348,10 +348,10 @@ func AssessMarketplaceMetadataCompat(pkg domain.PiMarketplacePackage) domain.PiC
 		addCompatIssue(&issues, seen, domain.PiCompatIssue{
 			Code:     "mcp_overlap",
 			Severity: "warning",
-			Title:    "Overlaps with Vortex built-in MCP",
-			TitleZH:  "与 Vortex 内置 MCP 管理重叠",
-			Detail:   "Vortex already bridges MCP servers via builtin:mcp under the MCP tab. Installing a separate Pi MCP adapter may duplicate tools or read unmanaged host configs.",
-			DetailZH: "Vortex 已在 MCP 标签页通过 builtin:mcp 隔离托管 MCP 服务；额外安装 Pi MCP 适配器可能导致工具重复或读取宿主配置。",
+			Title:    "Overlaps with Kephal built-in MCP",
+			TitleZH:  "与 Kephal 内置 MCP 管理重叠",
+			Detail:   "Kephal already bridges MCP servers via builtin:mcp under the MCP tab. Installing a separate Pi MCP adapter may duplicate tools or read unmanaged host configs.",
+			DetailZH: "Kephal 已在 MCP 标签页通过 builtin:mcp 隔离托管 MCP 服务；额外安装 Pi MCP 适配器可能导致工具重复或读取宿主配置。",
 		})
 	}
 
@@ -374,8 +374,8 @@ func AssessMarketplaceMetadataCompat(pkg domain.PiMarketplacePackage) domain.PiC
 			Severity: "error",
 			Title:    "Terminal TUI theme / chrome only",
 			TitleZH:  "仅面向终端 TUI 主题/状态栏",
-			Detail:   "Vortex renders Pi inside a native desktop UI via headless RPC; terminal themes, footers, and keybindings have no effect here.",
-			DetailZH: "Vortex 通过无头 RPC 渲染桌面对话界面，终端 TUI 主题、底部状态栏与终端快捷键不会在桌面端生效。",
+			Detail:   "Kephal renders Pi inside a native desktop UI via headless RPC; terminal themes, footers, and keybindings have no effect here.",
+			DetailZH: "Kephal 通过无头 RPC 渲染桌面对话界面，终端 TUI 主题、底部状态栏与终端快捷键不会在桌面端生效。",
 		})
 	} else if reTUIOverlayHint.MatchString(desc) || strings.Contains(lowName, "tui") || strings.Contains(lowName, "statusline") || strings.Contains(lowName, "glimpseui") {
 		addCompatIssue(&issues, seen, domain.PiCompatIssue{
@@ -383,8 +383,8 @@ func AssessMarketplaceMetadataCompat(pkg domain.PiMarketplacePackage) domain.PiC
 			Severity: "warning",
 			Title:    "Contains terminal / custom UI elements",
 			TitleZH:  "包含终端 TUI 或自定义窗口元素",
-			Detail:   "Interactive confirm/select/input dialogs and notifications work in Vortex, but raw TUI widgets, status lines, and overlays are skipped in RPC mode.",
-			DetailZH: "confirm/select/input 对话框与 notify 通知在 Vortex 中可用，但终端状态栏、TUI 小部件与浮层组件在无头 RPC 模式下将被忽略。",
+			Detail:   "Interactive confirm/select/input dialogs and notifications work in Kephal, but raw TUI widgets, status lines, and overlays are skipped in RPC mode.",
+			DetailZH: "confirm/select/input 对话框与 notify 通知在 Kephal 中可用，但终端状态栏、TUI 小部件与浮层组件在无头 RPC 模式下将被忽略。",
 		})
 	}
 
@@ -433,8 +433,8 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 			Severity: "error",
 			Title:    "Anthropic / Claude provider unsupported",
 			TitleZH:  "不支持 Anthropic / Claude 供应商桥接",
-			Detail:   "This package depends on Claude Agent SDK or provides an Anthropic model bridge, which is disabled by Vortex policy.",
-			DetailZH: "该插件依赖 Claude Agent SDK 或提供 Anthropic 模型桥接，已被 Vortex 策略禁用（仅支持 OpenAI / Codex 与自定义兼容供应商）。",
+			Detail:   "This package depends on Claude Agent SDK or provides an Anthropic model bridge, which is disabled by Kephal policy.",
+			DetailZH: "该插件依赖 Claude Agent SDK 或提供 Anthropic 模型桥接，已被 Kephal 策略禁用（仅支持 OpenAI / Codex 与自定义兼容供应商）。",
 		})
 	}
 
@@ -483,8 +483,8 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 			Severity: "error",
 			Title:    "Terminal TUI theme pack only",
 			TitleZH:  "纯终端 TUI 主题包",
-			Detail:   "This package only provides Pi terminal themes, which do not apply to Vortex's native desktop interface.",
-			DetailZH: "该插件仅提供 Pi 终端配色主题，在 Vortex 桌面界面中不会生效。",
+			Detail:   "This package only provides Pi terminal themes, which do not apply to Kephal's native desktop interface.",
+			DetailZH: "该插件仅提供 Pi 终端配色主题，在 Kephal 桌面界面中不会生效。",
 		})
 	} else if hasThemes {
 		addCompatIssue(&issues, seen, domain.PiCompatIssue{
@@ -492,8 +492,8 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 			Severity: "warning",
 			Title:    "Bundled TUI themes are ignored",
 			TitleZH:  "内含的终端主题将被忽略",
-			Detail:   "Extensions, skills, and prompts from this package will load cleanly, while bundled Pi terminal themes are ignored in Vortex desktop UI.",
-			DetailZH: "该插件的扩展、技能与提示词可正常挂载，但附带的 Pi 终端主题在 Vortex 桌面端不会生效。",
+			Detail:   "Extensions, skills, and prompts from this package will load cleanly, while bundled Pi terminal themes are ignored in Kephal desktop UI.",
+			DetailZH: "该插件的扩展、技能与提示词可正常挂载，但附带的 Pi 终端主题在 Kephal 桌面端不会生效。",
 		})
 	}
 
@@ -504,7 +504,7 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 			Severity: "warning",
 			Title:    fmt.Sprintf("Depends on terminal UI library (%s)", strings.Join(tuiDeps, ", ")),
 			TitleZH:  fmt.Sprintf("依赖终端 TUI 库（%s）", strings.Join(tuiDeps, ", ")),
-			Detail:   "Custom terminal widgets, overlays, and footers are skipped in Vortex headless RPC mode; standard tools, hooks, and confirm/select/input dialogs still work.",
+			Detail:   "Custom terminal widgets, overlays, and footers are skipped in Kephal headless RPC mode; standard tools, hooks, and confirm/select/input dialogs still work.",
 			DetailZH: "自定义终端小部件、浮层和底栏在无头 RPC 模式下将被跳过；标准工具、钩子与 confirm/select/input 对话框仍可正常工作。",
 		})
 	} else if reTUIOverlayHint.MatchString(doc.Description) && !hasSkills {
@@ -513,8 +513,8 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 			Severity: "warning",
 			Title:    "Uses custom UI / terminal chrome",
 			TitleZH:  "包含自定义界面或终端 TUI 元素",
-			Detail:   "Vortex runs Pi over headless RPC. Core tools and prompt workflows work, while custom TUI widgets or native overlays may not render.",
-			DetailZH: "Vortex 以无头 RPC 运行 Pi：核心工具与工作流可用，但自定义 TUI 小部件或独立终端浮层可能无法显示。",
+			Detail:   "Kephal runs Pi over headless RPC. Core tools and prompt workflows work, while custom TUI widgets or native overlays may not render.",
+			DetailZH: "Kephal 以无头 RPC 运行 Pi：核心工具与工作流可用，但自定义 TUI 小部件或独立终端浮层可能无法显示。",
 		})
 	}
 
@@ -523,10 +523,10 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 		addCompatIssue(&issues, seen, domain.PiCompatIssue{
 			Code:     "mcp_overlap",
 			Severity: "warning",
-			Title:    "Overlaps with Vortex built-in MCP",
-			TitleZH:  "与 Vortex 内置 MCP 管理重叠",
-			Detail:   "Vortex already mounts managed MCP servers via builtin:mcp in the MCP tab. Installing another Pi MCP adapter can duplicate tools.",
-			DetailZH: "Vortex 已在 MCP 标签页通过 builtin:mcp 隔离托管 MCP 服务；额外安装 MCP 适配器可能导致工具重复或冲突。",
+			Title:    "Overlaps with Kephal built-in MCP",
+			TitleZH:  "与 Kephal 内置 MCP 管理重叠",
+			Detail:   "Kephal already mounts managed MCP servers via builtin:mcp in the MCP tab. Installing another Pi MCP adapter can duplicate tools.",
+			DetailZH: "Kephal 已在 MCP 标签页通过 builtin:mcp 隔离托管 MCP 服务；额外安装 MCP 适配器可能导致工具重复或冲突。",
 		})
 	}
 
@@ -544,8 +544,8 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 			Severity: "warning",
 			Title:    "Runs npm install script",
 			TitleZH:  "包含 npm 安装生命周期脚本",
-			Detail:   "Package defines preinstall/install/postinstall scripts that execute inside Vortex's isolated pi-store during npm install.",
-			DetailZH: "该插件定义了 preinstall/install/postinstall 脚本，安装时会在 Vortex 隔离的 pi-store 中执行。",
+			Detail:   "Package defines preinstall/install/postinstall scripts that execute inside Kephal's isolated pi-store during npm install.",
+			DetailZH: "该插件定义了 preinstall/install/postinstall 脚本，安装时会在 Kephal 隔离的 pi-store 中执行。",
 		})
 	}
 
@@ -567,7 +567,7 @@ func analyzePackumentCompat(doc npmPackumentLatest) domain.PiCompatReport {
 			Severity: "info",
 			Title:    "Bundled skills unpack across agents",
 			TitleZH:  "内含 Skill 可跨 Agent 复用",
-			Detail:   "Skills declared in this Pi package are unpacked by Vortex and can also be enabled for Codex, Claude, and AGY.",
+			Detail:   "Skills declared in this Pi package are unpacked by Kephal and can also be enabled for Codex, Claude, and AGY.",
 			DetailZH: "该 Pi 插件声明的 Skill 会自动解包，除 Pi 外也可在 Codex、Claude 与 AGY 中按需启用。",
 		})
 	}
@@ -738,8 +738,8 @@ func AnalyzeLocalPiPluginCompat(path string) *domain.PiCompatReport {
 			Severity: "error",
 			Title:    "Registers Anthropic / Claude provider",
 			TitleZH:  "注册了被禁用的 Anthropic / Claude 供应商",
-			Detail:   "Source code registers an Anthropic/Claude provider or uses claude-agent-sdk, which is disallowed in Vortex.",
-			DetailZH: "源码中检测到注册 Anthropic / Claude 模型供应商或使用 claude-agent-sdk，Vortex 已禁用 Anthropic 供应商。",
+			Detail:   "Source code registers an Anthropic/Claude provider or uses claude-agent-sdk, which is disallowed in Kephal.",
+			DetailZH: "源码中检测到注册 Anthropic / Claude 模型供应商或使用 claude-agent-sdk，Kephal 已禁用 Anthropic 供应商。",
 		})
 	}
 	if usesRawTTY {
@@ -748,8 +748,8 @@ func AnalyzeLocalPiPluginCompat(path string) *domain.PiCompatReport {
 			Severity: "error",
 			Title:    "Requires raw terminal stdin (setRawMode)",
 			TitleZH:  "依赖原始终端 TTY 输入（setRawMode）",
-			Detail:   "Extension directly manipulates terminal raw mode, which is unavailable in Vortex headless RPC sessions.",
-			DetailZH: "扩展直接操作原始终端输入模式（setRawMode），在 Vortex 无头 RPC 会话中不可用。",
+			Detail:   "Extension directly manipulates terminal raw mode, which is unavailable in Kephal headless RPC sessions.",
+			DetailZH: "扩展直接操作原始终端输入模式（setRawMode），在 Kephal 无头 RPC 会话中不可用。",
 		})
 	}
 	if usesCustomTUI {
@@ -762,8 +762,8 @@ func AnalyzeLocalPiPluginCompat(path string) *domain.PiCompatReport {
 			Severity: sev,
 			Title:    "Uses custom terminal TUI component (ctx.ui.custom)",
 			TitleZH:  "调用了自定义终端 TUI 组件（ctx.ui.custom）",
-			Detail:   "Custom raw-TTY overlays via ctx.ui.custom() cannot render inside Vortex desktop UI; standard tools/hooks/dialogs still work if present.",
-			DetailZH: "通过 ctx.ui.custom() 绘制的终端交互浮层无法在 Vortex 桌面端渲染；若包含工具/钩子/标准对话框则那些部分仍可用。",
+			Detail:   "Custom raw-TTY overlays via ctx.ui.custom() cannot render inside Kephal desktop UI; standard tools/hooks/dialogs still work if present.",
+			DetailZH: "通过 ctx.ui.custom() 绘制的终端交互浮层无法在 Kephal 桌面端渲染；若包含工具/钩子/标准对话框则那些部分仍可用。",
 		})
 	}
 	if usesChromeTUI {
@@ -772,7 +772,7 @@ func AnalyzeLocalPiPluginCompat(path string) *domain.PiCompatReport {
 			Severity: "warning",
 			Title:    "Terminal status/widget calls ignored",
 			TitleZH:  "终端状态栏/小部件调用将被静默忽略",
-			Detail:   "Calls such as ctx.ui.setStatus / setWidget / setFooter / setTheme are safely ignored in Vortex RPC mode; agent tools & lifecycle hooks remain fully functional.",
+			Detail:   "Calls such as ctx.ui.setStatus / setWidget / setFooter / setTheme are safely ignored in Kephal RPC mode; agent tools & lifecycle hooks remain fully functional.",
 			DetailZH: "ctx.ui.setStatus / setWidget / setFooter / setTheme 等终端装饰调用在桌面端会被安全忽略，不影响核心工具与钩子运行。",
 		})
 	}
@@ -793,8 +793,8 @@ func AnalyzeLocalPiPluginCompat(path string) *domain.PiCompatReport {
 			Severity: "error",
 			Title:    "Terminal TUI theme pack only",
 			TitleZH:  "纯终端 TUI 主题包",
-			Detail:   "Contains only terminal themes, which have no visual effect in Vortex desktop UI.",
-			DetailZH: "仅包含终端主题文件，在 Vortex 桌面端无视觉效果。",
+			Detail:   "Contains only terminal themes, which have no visual effect in Kephal desktop UI.",
+			DetailZH: "仅包含终端主题文件，在 Kephal 桌面端无视觉效果。",
 		})
 	}
 
@@ -1008,8 +1008,8 @@ func CheckPiPluginCompatibility(ctx context.Context, source, home string, instal
 				Severity: "info",
 				Title:    "No public package.json found before clone",
 				TitleZH:  "安装前未读取到公开 package.json",
-				Detail:   "Could not fetch package.json remotely. Installing will clone privately inside Vortex's pi-store without modifying host ~/.pi/agent.",
-				DetailZH: "未能远程读取仓库的 package.json；安装过程将完全隔离在 Vortex 私有 pi-store 中，不会修改宿主 ~/.pi/agent。",
+				Detail:   "Could not fetch package.json remotely. Installing will clone privately inside Kephal's pi-store without modifying host ~/.pi/agent.",
+				DetailZH: "未能远程读取仓库的 package.json；安装过程将完全隔离在 Kephal 私有 pi-store 中，不会修改宿主 ~/.pi/agent。",
 			}},
 		}
 		applyInstalled(res.Name, res.Source)

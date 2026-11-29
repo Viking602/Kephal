@@ -372,7 +372,7 @@ func (s *desktop) pairRemoteRelayHost() {
 			s.relay.clientQRURI = ""
 			s.relay.clientCode = ""
 			s.applyRelayState(st)
-			s.pushSaveToast(s.tr("Paired and connected to remote Vortex host."))
+			s.pushSaveToast(s.tr("Paired and connected to remote Kephal host."))
 		})
 	}()
 }

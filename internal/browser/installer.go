@@ -146,8 +146,8 @@ func engineSearchRoots(dataDir string) []string {
 //     (and ~/.vortex/browser-engine read-only fallback when running in ~/.vortex-dev)
 //
 // On Windows and Linux, CEF 158 runs through the merged `vortex browser-engine`
-// subcommand so all Chromium child processes share the main `vortex.exe` /
-// `vortex-dev.exe` binary and fold cleanly under it in Task Manager.
+// subcommand so all Chromium child processes use the desktop executable
+// and are grouped with the main application in Task Manager.
 func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 	if override := strings.TrimSpace(os.Getenv("VORTEX_BROWSER_ENGINE_BIN")); override != "" {
 		info, err := os.Stat(override)

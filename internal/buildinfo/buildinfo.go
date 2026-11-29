@@ -7,6 +7,7 @@ import (
 )
 
 const (
+	ProductName    = "Kephal"
 	ChannelRelease = "release"
 	ChannelDev     = "dev"
 )
@@ -28,7 +29,7 @@ func Channel() string {
 	return ChannelRelease
 }
 
-// IsDev reports whether Vortex is running in the isolated DEV edition.
+// IsDev reports whether the app is running in the isolated DEV edition.
 func IsDev() bool {
 	return Channel() == ChannelDev
 }
@@ -36,14 +37,15 @@ func IsDev() bool {
 // AppTitle returns the native window title distinguishing Release vs DEV.
 func AppTitle() string {
 	if IsDev() {
-		return "Vortex Dev"
+		return ProductName + " Dev"
 	}
-	return "Vortex"
+	return ProductName
 }
 
 // AppUserModelID returns the explicit Windows Shell Application User Model ID
 // shared across the main GUI process and all merged browser subprocesses so
 // Windows Taskbar and Task Manager recognize them as one application identity.
+// Keep the IDs stable for existing taskbar pins.
 func AppUserModelID() string {
 	if IsDev() {
 		return "dev.vortex.desktop.dev"
@@ -51,15 +53,16 @@ func AppUserModelID() string {
 	return "dev.vortex.desktop"
 }
 
-// BinaryBaseName returns the canonical executable stem ("vortex" or "vortex-dev").
+// BinaryBaseName returns the canonical executable stem ("kephal" or "kephal-dev").
 func BinaryBaseName() string {
 	if IsDev() {
-		return "vortex-dev"
+		return "kephal-dev"
 	}
-	return "vortex"
+	return "kephal"
 }
 
 // DefaultDataDirName returns the default home subdirectory for the active edition.
+// Keep the existing directories so upgrades can open user data in place.
 func DefaultDataDirName() string {
 	if IsDev() {
 		return ".vortex-dev"

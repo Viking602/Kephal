@@ -10,10 +10,10 @@ import (
 	agent "vortex/internal/runtime"
 )
 
-// daemonSession hosts the Vortex daemon in-process inside the single GUI main
-// process so launching Vortex spawns only ONE host process (zero duplicate
+// daemonSession hosts the daemon in-process inside the single GUI main
+// process so launching Kephal spawns only ONE host process (zero duplicate
 // daemon executable), while still serving the standard IPC endpoint for MCP
-// tools and `vortex ctl`. If a standalone `vortex daemon` is already running
+// tools and `kephal ctl`. If a standalone `kephal daemon` is already running
 // for this dataDir, Ensure transparently reuses it.
 type daemonSession struct {
 	client   ipc.Client
@@ -46,7 +46,7 @@ func (d *daemonSession) Ensure(ctx context.Context) error {
 	}
 	d.mu.Unlock()
 
-	// If a standalone `vortex daemon` is already serving this dataDir, attach to it.
+	// If a standalone `kephal daemon` is already serving this dataDir, attach to it.
 	if err := ping(ctx, d.client); err == nil {
 		d.mu.Lock()
 		d.external = true

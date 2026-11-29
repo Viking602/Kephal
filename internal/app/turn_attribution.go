@@ -594,7 +594,7 @@ func isRefinableShellOrSubagentTitle(title string) bool {
 	case "bash", "powershell", "run_command", "shell", "agent", "task", "invoke_subagent", "call_mcp_tool", "vortex:subagent":
 		return true
 	}
-	if server, toolName, ok := splitMCPServerTool(title); ok && server == "vortex" && (toolName == "delegate_task" || toolName == "subagent_followup") {
+	if server, toolName, ok := domain.SplitBuiltinMCPToolName(title); ok && server == domain.BuiltinWorkspaceMCPID && (toolName == "delegate_task" || toolName == "subagent_followup") {
 		return true
 	}
 	return strings.HasPrefix(title, "Shell · ")
@@ -619,9 +619,6 @@ func hasStructuredCommandInput(title, text string) bool {
 	case "vortex:subagent":
 		return true
 	default:
-		if server, toolName, ok := splitMCPServerTool(title); ok && server == "vortex" && (toolName == "delegate_task" || toolName == "subagent_followup") {
-			return true
-		}
 		return true
 	}
 }
@@ -722,32 +719,35 @@ func classifyObservedTool(title, text, worktree string) (class observedToolClass
 	if lowTitle == "call_mcp_tool" {
 		server := strings.ToLower(strings.TrimSpace(extractAttributionJSONString(text, "ServerName", "serverName", "server_name", "server")))
 		toolName := strings.ToLower(strings.TrimSpace(extractAttributionJSONString(text, "ToolName", "toolName", "tool_name", "tool")))
-		if isReadOnlyVortexMCPCall(server, toolName, text, true) {
+		if isReadOnlyWorkspaceMCPCall(server, toolName, text, true) {
 			return toolClassReadOnly, nil, false, false
 		}
 		return toolClassMutating, nil, false, false
 	}
 
-	// 10. Direct MCP tool names (`vortex / thread_list`, `mcp__vortex__thread_list`, `vortex.thread_list`)
-	if server, toolName, ok := splitMCPServerTool(trimmedTitle); ok {
-		if isReadOnlyVortexMCPCall(server, toolName, text, false) {
-			return toolClassReadOnly, nil, false, false
-		}
-		return toolClassMutating, nil, false, false
+	// 10. Direct MCP tool names in Codex, Claude, and Pi tool events.
+	if server, toolName, ok := domain.SplitBuiltinMCPToolName(trimmedTitle); ok && isReadOnlyWorkspaceMCPCall(server, toolName, text, false) {
+		return toolClassReadOnly, nil, false, false
 	}
 
 	// 11. Unknown / custom tools default conservatively to mutating so we never drop real changes.
 	return toolClassMutating, nil, false, false
 }
 
-func isReadOnlyVortexMCPCall(server, toolName, text string, wrapped bool) bool {
-	if isReadOnlyVortexMCP(server, toolName) {
+func isReadOnlyWorkspaceMCPCall(server, toolName, text string, wrapped bool) bool {
+	if domain.CanonicalBuiltinMCPID(server) != domain.BuiltinWorkspaceMCPID {
+		return false
+	}
+	switch toolName {
+	case "ask_user", "thread_list", "session_claim_files", "session_release_files",
+		"message_send", "session_messages", "task_status", "artifact_read", "artifact_publish",
+		"list_agents", "subagent_status", "subagent_wait", "subagent_followup", "subagent_cancel":
 		return true
-	}
-	if server == "vortex" && toolName == "delegate_task" {
+	case "delegate_task":
 		return isReadOnlyVortexSubagentPayload(text, wrapped)
+	default:
+		return false
 	}
-	return false
 }
 
 func isReadOnlyVortexSubagentPayload(raw string, wrapped bool) bool {
@@ -787,42 +787,6 @@ func isReadOnlyVortexSubagentPayload(raw string, wrapped bool) bool {
 		}
 	}
 	return false
-}
-
-func isReadOnlyVortexMCP(server, toolName string) bool {
-	if server != "vortex" {
-		return false
-	}
-	switch toolName {
-	case "ask_user", "thread_list", "session_claim_files", "session_release_files",
-		"message_send", "session_messages", "task_status", "artifact_read", "artifact_publish",
-		"list_agents", "subagent_status", "subagent_wait", "subagent_followup", "subagent_cancel":
-		return true
-	default:
-		return false
-	}
-}
-
-func splitMCPServerTool(title string) (string, string, bool) {
-	low := strings.ToLower(strings.TrimSpace(title))
-	if rest, ok := strings.CutPrefix(low, "mcp__"); ok {
-		if srv, tl, ok := strings.Cut(rest, "__"); ok && srv != "" && tl != "" {
-			return srv, tl, true
-		}
-	}
-	if srv, tl, ok := strings.Cut(low, " / "); ok {
-		srv = strings.TrimSpace(srv)
-		tl = strings.TrimSpace(tl)
-		if srv != "" && tl != "" {
-			return srv, tl, true
-		}
-	}
-	if srv, tl, ok := strings.Cut(low, "."); ok {
-		if srv == "vortex" && tl != "" {
-			return srv, tl, true
-		}
-	}
-	return "", "", false
 }
 
 func extractStructuredEditPaths(raw, worktree string) ([]string, bool) {

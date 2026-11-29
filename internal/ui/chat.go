@@ -290,7 +290,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 							ui.Icon(c, kubai.Download()).FontSize(15).TextColor(p.Accent).Shrink(0)
-							ui.Text(c, s.tr("Install an Agent CLI directly inside Vortex")).FontSize(13).FontWeight(620).TextColor(p.Text).Grow(1)
+							ui.Text(c, s.tr("Install an Agent CLI directly inside Kephal")).FontSize(13).FontWeight(620).TextColor(p.Text).Grow(1)
 							lobeBtn(c, p, "new-open-settings", s.tr("Settings"), btnOpts{
 								Variant: action.Text,
 								Size:    ltheme.Small,

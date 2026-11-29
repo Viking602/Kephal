@@ -25,6 +25,26 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestACPFallbackUsesCurrentBuiltinMCPNames(t *testing.T) {
+	spec := agent.Spec{
+		Tools: &agent.ToolAccess{Executable: "kephal"},
+	}
+	servers := buildACPFallbackMCPServers(spec)
+	if len(servers) != 1 || servers[0].(map[string]any)["name"] != "kephal" {
+		t.Fatalf("unexpected workspace MCP fallback: %+v", servers)
+	}
+
+	spec.Profile = &agent.RuntimeProfile{MCPServers: []domain.MCPServerConfig{
+		{ID: "kephal", Command: "kephal"},
+		{ID: "vortex_computer", Command: "kephal", Args: []string{"computer-mcp"}},
+		{ID: "custom", Command: "custom"},
+	}}
+	servers = buildACPFallbackMCPServers(spec)
+	if len(servers) != 2 || servers[0].(map[string]any)["name"] != "kephal" || servers[1].(map[string]any)["name"] != "kephal_computer" {
+		t.Fatalf("unexpected named MCP fallbacks: %+v", servers)
+	}
+}
+
 func runFakeACPServer() {
 	scenario := os.Getenv("AKIVLI_FAKE_ACP_SCENARIO")
 	logPath := os.Getenv("AKIVLI_FAKE_ACP_LOG")

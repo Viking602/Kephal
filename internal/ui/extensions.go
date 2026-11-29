@@ -1399,9 +1399,9 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 				}).Font(p.CodeFont).FontSize(12)
 			})
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-				isolatedHint := "Saved strictly inside Vortex's isolated directory (0-intrusion on local standalone CLIs)."
+				isolatedHint := "Saved strictly inside Kephal's isolated directory (0-intrusion on local standalone CLIs)."
 				if s.isZH() {
-					isolatedHint = "仅保存在 Vortex 独立目录内，0 侵入不影响本地独立 CLI。"
+					isolatedHint = "仅保存在 Kephal 独立目录内，0 侵入不影响本地独立 CLI。"
 				}
 				ui.Text(c, isolatedHint).FontSize(11.5).TextColor(p.TextSubtle)
 				ui.Spacer(c)

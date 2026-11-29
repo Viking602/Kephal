@@ -164,7 +164,7 @@ func openACPConn(ctx context.Context, threadKey, launchSig string, resolved plat
 			"fs":       map[string]bool{"readTextFile": false, "writeTextFile": false},
 			"terminal": false,
 		},
-		"clientInfo": map[string]string{"name": "vortex", "title": "Vortex"},
+		"clientInfo": map[string]string{"name": "vortex", "title": "Kephal"},
 	}, &init); err != nil {
 		c.close()
 		return nil, fmt.Errorf("AGY ACP initialize failed: %w", err)
@@ -250,7 +250,7 @@ func (c *acpConn) answerIdle(m rpcMsg) {
 		_ = c.respond(m.ID, map[string]any{"answers": map[string]any{}, "cancelled": true})
 		return
 	}
-	_ = c.respondError(m.ID, rpcMethodNotFound, "Method not supported by Vortex: "+m.Method)
+	_ = c.respondError(m.ID, rpcMethodNotFound, "Method not supported by Kephal: "+m.Method)
 }
 
 // observe folds configuration notices into the session state before routing.

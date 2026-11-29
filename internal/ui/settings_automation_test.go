@@ -89,7 +89,7 @@ func TestSettingsAutomationTechnicalDetailsDisclosureAndCopy(t *testing.T) {
 	if tt.HasText("适用范围") || tt.HasText("支持持续扩展") {
 		t.Fatalf("expected removed '适用范围' row to be absent, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("vortex_computer") || !tt.HasText("97046") {
+	if !tt.HasText("kephal_computer") || !tt.HasText("97046") {
 		t.Fatalf("expected remaining Technical details fields to render, texts=%v", tt.Texts())
 	}
 

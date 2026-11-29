@@ -225,7 +225,7 @@ func PairWithCode(ctx context.Context, relayURL, pairingCode string, opts PairOp
 
 	deviceName := strings.TrimSpace(opts.DeviceName)
 	if deviceName == "" {
-		deviceName = "Vortex Peer"
+		deviceName = "Kephal Peer"
 	}
 
 	var spakeResult *Spake2Result

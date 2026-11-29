@@ -76,7 +76,7 @@ func TestPiMaterializerZeroIntrusionIsolation(t *testing.T) {
 		}
 	}
 
-	// Verify staged mcp.json includes built-in `vortex` with exposure="direct" and excludes host-only-mcp.
+	// Verify the workspace MCP is exposed directly in the staged configuration.
 	mcpRaw, err := os.ReadFile(filepath.Join(prof.WorkDir, "mcp.json"))
 	if err != nil {
 		t.Fatalf("read staged mcp.json: %v", err)
@@ -90,9 +90,9 @@ func TestPiMaterializerZeroIntrusionIsolation(t *testing.T) {
 	if _, hasHost := mcpDoc.MCPServers["host-only-mcp"]; hasHost {
 		t.Fatalf("host-only-mcp leaked into clean Pi profile")
 	}
-	vortexMCP, ok := mcpDoc.MCPServers["vortex"]
-	if !ok || vortexMCP["exposure"] != "direct" {
-		t.Fatalf("expected vortex MCP with exposure=direct, got %+v", vortexMCP)
+	workspaceMCP, ok := mcpDoc.MCPServers["kephal"]
+	if !ok || workspaceMCP["exposure"] != "direct" {
+		t.Fatalf("expected kephal MCP with exposure=direct, got %+v", workspaceMCP)
 	}
 
 	// Verify staged settings.json kept defaultProvider/defaultModel and stripped host extensions.

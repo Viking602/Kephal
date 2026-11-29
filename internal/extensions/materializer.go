@@ -33,9 +33,9 @@ type MaterializeOptions struct {
 	InteractiveCLI     bool   // True when launching an interactive CLI mode terminal tab (isolated from GUI profile files & ACP-only flags).
 	SubagentRole       string // Non-empty for delegated subagent invocations ("subagent" or "subagent-readonly").
 	ReadOnlyPlan       bool   // True for Claude approval-required plan mode (no MCP tools).
-	EnableWorkspaceMCP bool   // Inject built-in `vortex` workspace & sibling-session collaboration MCP across all runtimes.
-	ComputerUseEnabled bool   // Inject host-managed vortex_computer MCP and suppress duplicate raw cua-driver skill/MCP.
-	BrowserMCPEnabled  bool   // Inject host-managed vortex_browser MCP backed by Vortex's CEF OSR browser manager.
+	EnableWorkspaceMCP bool   // Inject the workspace MCP across all runtimes.
+	ComputerUseEnabled bool   // Inject the computer MCP and suppress duplicate raw cua-driver skill/MCP.
+	BrowserMCPEnabled  bool   // Inject the browser MCP backed by Kephal's CEF browser manager.
 	EnableDesktopGuard bool   // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
 	VortexExe          string                       // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
 	CodexExe           string                       // Optional custom codex executable for auto-signing Codex hook trusted_hash.
@@ -579,7 +579,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	for _, sk := range visibleSkills {
 		effEnabled := applyBoolOverride(sk.Enabled, projOv.Skills, sk.Key)
 		// Capability routing: when Vortex Computer Automation is enabled, suppress raw cua-driver CLI skills
-		// so agents route exclusively through vortex_computer instead of invoking raw cua-driver commands.
+		// so agents use the built-in computer MCP.
 		if opts.ComputerUseEnabled && isSuppressedRawCUASkill(sk.Name) {
 			effEnabled = false
 		}
@@ -661,17 +661,17 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		}
 	}
 
-	// 4b. Built-in host-managed Vortex Workspace & Session Collaboration MCP (`vortex`)
+	// 4b. Built-in workspace and session collaboration MCP.
 	if opts.EnableWorkspaceMCP && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
 		mcpArgs := []string{"mcp"}
 		if strings.TrimSpace(opts.DataDir) != "" {
 			mcpArgs = append(mcpArgs, "--data-dir", opts.DataDir)
 		}
 		enabledMCPs = append(enabledMCPs, domain.MCPItem{
-			Key: "builtin-mcp:vortex",
+			Key: "builtin-mcp:" + domain.BuiltinWorkspaceMCPID,
 			Config: domain.MCPServerConfig{
-				ID:                "vortex",
-				Name:              "Vortex Workspace Collaboration",
+				ID:                domain.BuiltinWorkspaceMCPID,
+				Name:              "Kephal Workspace Collaboration",
 				Transport:         domain.MCPTransportStdio,
 				Command:           opts.VortexExe,
 				Args:              mcpArgs,
@@ -683,17 +683,17 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		})
 	}
 
-	// 5. Built-in host-managed Computer Automation MCP (`vortex_computer`)
+	// 5. Built-in computer automation MCP.
 	if opts.ComputerUseEnabled && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
 		cuaArgs := []string{"computer-mcp"}
 		if strings.TrimSpace(opts.DataDir) != "" {
 			cuaArgs = append(cuaArgs, "--data-dir", opts.DataDir)
 		}
 		enabledMCPs = append(enabledMCPs, domain.MCPItem{
-			Key: "builtin-mcp:vortex_computer",
+			Key: "builtin-mcp:" + domain.BuiltinComputerMCPID,
 			Config: domain.MCPServerConfig{
-				ID:                "vortex_computer",
-				Name:              "Vortex Computer Automation",
+				ID:                domain.BuiltinComputerMCPID,
+				Name:              "Kephal Computer Automation",
 				Transport:         domain.MCPTransportStdio,
 				Command:           opts.VortexExe,
 				Args:              cuaArgs,
@@ -705,7 +705,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		})
 	}
 
-	// 5b. Built-in host-managed Chromium Browser MCP (`vortex_browser`)
+	// 5b. Built-in browser MCP.
 	browserReady := opts.BrowserMCPEnabled
 	if !browserReady && opts.EnableWorkspaceMCP && strings.TrimSpace(opts.DataDir) != "" {
 		if _, err := browser.ResolveInstalledEngine(opts.DataDir); err == nil {
@@ -718,10 +718,10 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 			brArgs = append(brArgs, "--data-dir", opts.DataDir)
 		}
 		enabledMCPs = append(enabledMCPs, domain.MCPItem{
-			Key: "builtin-mcp:vortex_browser",
+			Key: "builtin-mcp:" + domain.BuiltinBrowserMCPID,
 			Config: domain.MCPServerConfig{
-				ID:                "vortex_browser",
-				Name:              "Vortex Built-in Browser",
+				ID:                domain.BuiltinBrowserMCPID,
+				Name:              "Kephal Built-in Browser",
 				Transport:         domain.MCPTransportStdio,
 				Command:           opts.VortexExe,
 				Args:              brArgs,
@@ -755,7 +755,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 			Key: "builtin-hook:vortex-desktop-input-guard",
 			Config: domain.HookConfig{
 				ID:         "vortex-desktop-input-guard",
-				Name:       "Vortex Desktop Input Guard",
+				Name:       "Kephal Desktop Input Guard",
 				Event:      domain.HookPreToolUse,
 				Matcher:    matcher,
 				Command:    guardCmd,
@@ -867,9 +867,9 @@ func isSuppressedRawCUAMCP(id string) bool {
 }
 
 func codexDesktopGuardRules(computerUseEnabled bool) string {
-	justification := "Direct cua-driver CLI automation is blocked; use the host-managed vortex_computer MCP tools instead."
+	justification := "Direct cua-driver CLI automation is blocked; use the host-managed " + domain.BuiltinComputerMCPID + " MCP tools instead."
 	if !computerUseEnabled {
-		justification = "Direct cua-driver CLI automation is blocked; ask the user to enable Computer Automation in Vortex Settings > Automation."
+		justification = "Direct cua-driver CLI automation is blocked; ask the user to enable Computer Automation in Kephal Settings > Automation."
 	}
 	return fmt.Sprintf(`# Managed by Vortex desktop input guard.
 prefix_rule(
@@ -1504,7 +1504,7 @@ func buildCodexConfigTOMLWithProvidersProxy(disabledSkills []domain.SkillItem, e
 			if srv.Cwd != "" {
 				b.WriteString("cwd = " + strconv.Quote(srv.Cwd) + "\n")
 			}
-			if srv.ID == "vortex" || srv.ID == "vortex_computer" || srv.ID == "vortex_browser" {
+			if domain.CanonicalBuiltinMCPID(srv.ID) != "" {
 				b.WriteString(`env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]` + "\n")
 			}
 		}

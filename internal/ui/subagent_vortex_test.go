@@ -25,9 +25,9 @@ func TestVortexSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 		{Seq: 1, ID: "in-1", RunID: "run-vx", Kind: "input", Title: "User", Text: "启动codex subagent 使用Astra 6.2 进行 review"},
 		{Seq: 2, ID: "ls-1", RunID: "run-vx", Kind: "tool", Title: "vortex / list_agents", Status: "completed", Text: `{"agent":"codex"}`},
 		// Raw MCP wrappers that MUST be hidden when vsub- exists and succeeded
-		{Seq: 3, ID: "wrap-1", RunID: "run-vx", Kind: "tool", Title: "vortex / delegate_task", Status: "completed", Text: `{"agent":"codex","model":"Astra 6.2","effort":"high","prompt":"review"}`},
+		{Seq: 3, ID: "wrap-1", RunID: "run-vx", Kind: "tool", Title: "kephal / delegate_task", Status: "completed", Text: `{"agent":"codex","model":"Astra 6.2","effort":"high","prompt":"review"}`},
 		{Seq: 4, ID: "wrap-2", RunID: "run-vx", Kind: "tool", Title: "mcp__vortex__delegate_task", Status: "completed", Text: `{"agent":"pi","model":"gpt-5.4","effort":"medium","prompt":"check"}`},
-		{Seq: 5, ID: "wrap-3", RunID: "run-vx", Kind: "tool", Title: "call_mcp_tool", Status: "completed", Text: `{"ServerName":"vortex","ToolName":"delegate_task","Arguments":{"agent":"claude","model":"opus 4.6"}}`},
+		{Seq: 5, ID: "wrap-3", RunID: "run-vx", Kind: "tool", Title: "call_mcp_tool", Status: "completed", Text: `{"ServerName":"kephal","ToolName":"delegate_task","Arguments":{"agent":"claude","model":"opus 4.6"}}`},
 		{Seq: 6, ID: "wrap-4", RunID: "run-vx", Kind: "tool", Title: "vortex / subagent_wait", Status: "completed", Text: `{"subagent_id":"sub1"}`},
 		// Canonical host entries
 		{

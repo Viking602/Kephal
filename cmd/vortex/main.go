@@ -24,7 +24,7 @@ func main() {
 	platform.SetAppUserModelID(buildinfo.AppUserModelID())
 
 	// Intercept CEF child processes (--type=gpu-process, --type=renderer,
-	// --type=utility) immediately so they share the vortex.exe binary without
+	// --type=utility) immediately so they share the desktop executable without
 	// initializing any GUI, daemon, or SQLite state.
 	if handled, code := cefentry.MaybeExecuteSubprocess(); handled {
 		os.Exit(code)

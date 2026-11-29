@@ -2208,13 +2208,15 @@ func shouldInjectSubagentDelegationHint(input string) bool {
 }
 
 func subagentMCPToolRefs(rt string) (toolRef, listRef string) {
+	server := domain.BuiltinWorkspaceMCPID
 	switch strings.ToLower(strings.TrimSpace(rt)) {
 	case "agy":
-		return "`call_mcp_tool` with `ServerName: \"vortex\"`, `ToolName: \"delegate_task\"`", "`vortex` / `list_agents`"
+		return fmt.Sprintf("`call_mcp_tool` with `ServerName: %q`, `ToolName: \"delegate_task\"`", server), "`" + server + "` / `list_agents`"
 	case "claude", "pi":
-		return "`mcp__vortex__delegate_task`", "`mcp__vortex__list_agents`"
+		prefix := "`mcp__" + server + "__"
+		return prefix + "delegate_task`", prefix + "list_agents`"
 	default:
-		return "`vortex` MCP tool `delegate_task`", "`list_agents`"
+		return "`" + server + "` MCP tool `delegate_task`", "`list_agents`"
 	}
 }
 
@@ -2232,7 +2234,7 @@ func (a *App) appendSubagentRecoveryOrDelegationContext(t domain.Thread, hasWork
 		toolRef, _ := subagentMCPToolRefs(rt)
 		var b strings.Builder
 		b.WriteString("<vortex_subagent_recovery>\n")
-		b.WriteString("The previous turn attempt crashed or was interrupted, and the following Vortex subagent(s) were already started for this turn:\n")
+		b.WriteString("The previous turn attempt crashed or was interrupted, and the following Kephal subagent(s) were already started for this turn:\n")
 		for _, s := range subs {
 			mode := "writable"
 			if s.ReadOnly {
@@ -2309,7 +2311,7 @@ func (a *App) appendSubagentDelegationContext(t domain.Thread, hasWorkspaceMCP b
 
 		var b strings.Builder
 		b.WriteString("<vortex_agent_mention_directive>\n")
-		fmt.Fprintf(&b, "The user explicitly `@`-mentioned the following Vortex agent(s) to run as delegated subagent(s) for this turn. You MUST delegate the requested subtask(s) by calling %s rather than answering on their behalf or using runtime-native single-agent tools.\n", toolRef)
+		fmt.Fprintf(&b, "The user explicitly `@`-mentioned the following Kephal agent(s) to run as delegated subagent(s) for this turn. You MUST delegate the requested subtask(s) by calling %s rather than answering on their behalf or using runtime-native single-agent tools.\n", toolRef)
 		for idx, m := range merged {
 			label := "@" + m.Agent
 			if m.Model != "" {
@@ -2382,7 +2384,7 @@ func (a *App) appendSubagentDelegationContext(t domain.Thread, hasWorkspaceMCP b
 
 	var b strings.Builder
 	b.WriteString("<vortex_subagent_delegation>\n")
-	fmt.Fprintf(&b, "To delegate work to a specific coding agent, model, or thinking effort in Vortex (available agents: %s), call %s rather than your runtime-native single-agent tool.\n", availList, toolRef)
+	fmt.Fprintf(&b, "To delegate work to a specific coding agent, model, or thinking effort in Kephal (available agents: %s), call %s rather than your runtime-native single-agent tool.\n", availList, toolRef)
 	b.WriteString("Parameters: `agent` (e.g. `codex`, `claude`, `agy`, `pi`), `model` (exact ID or display name like `\"Astra 6.2\"`), `effort` (`low`|`medium`|`high`|`xhigh`|`max`|`ultra`), `read_only` (`true` for reviews/audits), `background` (`true` for parallel tasks + `subagent_wait`), `title`, `prompt`.\n")
 	fmt.Fprintf(&b, "Use %s to inspect exact models/efforts, and `subagent_status` / `subagent_followup` / `subagent_cancel` to manage delegated subagents.\n", listRef)
 	b.WriteString("</vortex_subagent_delegation>\n\n")

@@ -151,11 +151,12 @@ func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *age
 		for _, value := range values {
 			quoted = append(quoted, strconv.Quote(value))
 		}
+		mcpKey := "mcp_servers." + domain.BuiltinWorkspaceMCPID
 		args = append(args,
-			"-c", "mcp_servers.vortex.command="+strconv.Quote(tool.Executable),
-			"-c", "mcp_servers.vortex.args=["+strings.Join(quoted, ",")+"]",
-			"-c", "mcp_servers.vortex.env_vars=["+strconv.Quote(agent.ToolTokenEnv)+","+strconv.Quote(agent.ThreadIDEnv)+"]",
-			"-c", "mcp_servers.vortex.tool_timeout_sec=660")
+			"-c", mcpKey+".command="+strconv.Quote(tool.Executable),
+			"-c", mcpKey+".args=["+strings.Join(quoted, ",")+"]",
+			"-c", mcpKey+".env_vars=["+strconv.Quote(agent.ToolTokenEnv)+","+strconv.Quote(agent.ThreadIDEnv)+"]",
+			"-c", mcpKey+".tool_timeout_sec=660")
 	}
 	extra, err := agent.SplitArgs(cfg.ExtraArgs)
 	if err != nil {

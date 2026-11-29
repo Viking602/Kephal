@@ -80,7 +80,7 @@ func LaunchExternalTerminalWithEnv(cfg domain.CLITerminalConfig, title, cwd stri
 		agentCmd = BuildPlainShellCommand(cfg)
 	}
 	if strings.TrimSpace(title) == "" {
-		title = "Vortex CLI"
+		title = "Kephal CLI"
 	}
 
 	exe, args, err := buildExternalTerminalExec(cfg, sh, title, cwd, agentCmd)

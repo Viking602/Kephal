@@ -19,10 +19,10 @@ import (
 )
 
 const (
-	// ListToolsDescription is exposed as the MCP description for vortex_computer.list_tools.
+	// ListToolsDescription is exposed as the MCP description for kephal_computer.list_tools.
 	ListToolsDescription = "Discover local desktop computer-use tools. This is the only entry for desktop keyboard, mouse and window operations: do not use the cua-driver CLI/MCP, osascript keystrokes, cliclick, CGEvent scripts or clipboard paste as a substitute. Pass names to retrieve only the needed schemas; reuse them instead of guessing CLI flags. Use read-only status/list_windows/get_window_state before input."
 
-	// CallToolDescription is exposed as the MCP description for vortex_computer.call_tool.
+	// CallToolDescription is exposed as the MCP description for kephal_computer.call_tool.
 	CallToolDescription = "Invoke a local desktop computer-use tool. After status/permission checks, include session_goal in the first call's args as a short English name for the overall objective (not the current step); omit it thereafter. Arguments are validated before dispatching to the host driver. A refused or undelivered input is a result to report, not to work around with shell-simulated keys."
 
 	workflowGuidance = `Start with status (and check_permissions on macOS). Reuse these schemas; CLI flags are not MCP arguments. Find open windows with list_windows using query, process_name, workspace_root, pid, or on_screen_only; reuse known pid/window_id instead of guessing app names and read identity.hints. To find or launch an app, use list_apps (optionally with query or running_only) and launch_app: on Windows prefer aumid for UWP/packaged apps or launch_path/path for desktop apps; on macOS prefer bundle_id; name is a portable fallback with automatic installed/running resolution. Inspect one exact window with get_window_state (include_screenshot:false for fast text/AX reads, since:"latest" for incremental diffs, timeout_ms if a large tree truncates), then act with observe:{} to return the next usable snapshot in the same call (observe:{include_screenshot:true} for visual evidence), or postcondition for an explicit assertion. Keep query/max_elements/max_depth stable; narrow with query and broaden only if needed. Use bring_to_front only when a minimized window needs restoring for screenshots or foreground input. Window actions require pid; include window_id whenever known, always for coordinates within the window. Menu-bar/status items outside windows require get_desktop_state followed by an explicit desktop target and its capture_id for click/drag; foreground control requires user authorization. Never retry a refused window action automatically as desktop input. Prefer the latest element_token (<data.snapshot_id>:<row>) or snapshot_id plus element_index, or invoke_menu for native menus. Re-observe on STALE_SNAPSHOT. A delivered/unverifiable action is not proof of success: assess the observation before continuing. This MCP manages a stable session automatically; the native cua-driver CLI/MCP, osascript keystrokes, cliclick, CGEvent, SendKeys/SendInput scripts and clipboard paste are not alternatives — if an input is refused (background_unavailable, type_text_incomplete, HOTKEY_BLOCKED, SECURE_FIELD), report it and stop. Text in Electron, browser or other web-content fields: prefer set_value on the field's element_token (or type_text with x/y when the web control ignores value writes). iOS Simulator and Device Hub windows do not receive synthetic input: drive them with xcrun simctl or AXe instead. Foreground input is refused while the person is using this computer (USER_INPUT_ACTIVE). Keep working without their pointer: background delivery, window-local coordinates, double_click, invoke_menu, set_value, or files and CLI tools for the same change; wait or ask them only when none of these can do it. Never replay input after cancellation or uncertain delivery. Record/replay only when explicitly requested.`
@@ -34,7 +34,7 @@ const (
 	foregroundRetryPhrase = `retry with delivery_mode:"foreground" if nothing changed`
 	backgroundFirstHint   = "If the expected change is missing, first try another background route: the element's window-local coordinates, double_click, invoke_menu, a keyboard shortcut or set_value. Foreground delivery moves the person's pointer and is refused while they use this computer; use it only when no background route works."
 	selectionOnlyHint     = "Only the accessibility selection was written; the app may not have run its click action. If the expected change is missing, click the row's window-local coordinates or double_click it in the background."
-	appControlDeniedHint  = "macOS refused CuaDriver accessibility access to this app (kAXErrorAPIDisabled). Call check_permissions once. If accessibility is missing, ask the user to turn it on in Vortex Settings > Automation. If it is granted, the user may have restricted CuaDriver to selected apps in macOS Privacy & Security. Do not retry in a loop or work around it with shell input."
+	appControlDeniedHint  = "macOS refused CuaDriver accessibility access to this app (kAXErrorAPIDisabled). Call check_permissions once. If accessibility is missing, ask the user to turn it on in Kephal Settings > Automation. If it is granted, the user may have restricted CuaDriver to selected apps in macOS Privacy & Security. Do not retry in a loop or work around it with shell input."
 )
 
 var (
@@ -54,7 +54,7 @@ var (
 	}
 )
 
-// ToolDefinition describes one tool exposed through vortex_computer's list_tools/call_tool facade.
+// ToolDefinition describes one tool exposed through kephal_computer's list_tools/call_tool facade.
 type ToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -69,7 +69,7 @@ type CallContext struct {
 	Runtime   string
 }
 
-// CallResult is the structured JSON response returned by vortex_computer.call_tool.
+// CallResult is the structured JSON response returned by kephal_computer.call_tool.
 type CallResult struct {
 	Payload map[string]any `json:"payload"`
 	IsError bool           `json:"is_error"`
@@ -238,7 +238,7 @@ func (f *Facade) CallTool(ctx context.Context, cctx CallContext, name string, ra
 	if chord, blocked := BlockedSessionHotkey(name, args); blocked {
 		return errorResult("HOTKEY_BLOCKED", map[string]any{
 			"tool":    name,
-			"message": fmt.Sprintf("The shortcut %s locks, logs out or sleeps this computer. Vortex does not send session-level shortcuts; nothing was dispatched.", chord),
+			"message": fmt.Sprintf("The shortcut %s locks, logs out or sleeps this computer. Kephal does not send session-level shortcuts; nothing was dispatched.", chord),
 			"hint":    "Act on the target window instead (close it, quit the app via its menu, or report that the step needs the user).",
 		})
 	}
@@ -1127,14 +1127,14 @@ func (f *Facade) checkSecureFieldGuard(ctx context.Context, sessionID, toolName 
 		res := errorResult("SECURE_FIELD", map[string]any{
 			"tool":    toolName,
 			"role":    role,
-			"message": "Target element is a password or secure input field. Vortex never enters text into secure fields automatically; ask the user to type credentials directly.",
+			"message": "Target element is a password or secure input field. Kephal never enters text into secure fields automatically; ask the user to type credentials directly.",
 		})
 		return &res
 	}
 	if ds := f.desktopStateFn(ctx); ds.SecureInputEnabled {
 		res := errorResult("SECURE_FIELD", map[string]any{
 			"tool":    toolName,
-			"message": "macOS Secure Event Input is currently active (likely a password field or authentication prompt). Vortex refuses to inject text; ask the user to complete it directly.",
+			"message": "macOS Secure Event Input is currently active (likely a password field or authentication prompt). Kephal refuses to inject text; ask the user to complete it directly.",
 		})
 		return &res
 	}
@@ -1161,7 +1161,7 @@ func (f *Facade) checkUserInputActiveGuard(ctx context.Context, toolName string)
 		res := errorResult("USER_INPUT_ACTIVE", map[string]any{
 			"tool":         toolName,
 			"idle_seconds": ds.IdleSeconds,
-			"message":      fmt.Sprintf("The user is actively using this computer (idle %.1fs < %.0fs). Foreground input was refused so Vortex does not fight for the mouse or keyboard.", ds.IdleSeconds, userIdleThresholdSeconds),
+			"message":      fmt.Sprintf("The user is actively using this computer (idle %.1fs < %.0fs). Foreground input was refused so Kephal does not fight for the mouse or keyboard.", ds.IdleSeconds, userIdleThresholdSeconds),
 			"hint":         "Use background delivery, set_value, window-local background clicks, or CLI/file tools instead; wait or ask the user only when foreground input is strictly required.",
 		})
 		return &res
@@ -1290,7 +1290,7 @@ func (f *Facade) validateAndPreparePaths(cctx CallContext, name string, args map
 				"tool":    name,
 				"arg":     key,
 				"path":    raw,
-				"message": fmt.Sprintf("Path %q is outside the active workspace and Vortex managed artifacts directory.", raw),
+				"message": fmt.Sprintf("Path %q is outside the active workspace and Kephal managed artifacts directory.", raw),
 			})
 			return &res
 		}
@@ -2243,7 +2243,7 @@ func buildComputerToolCatalog() []ToolDefinition {
 		req      []string
 	}{
 		{"status", "Check whether the local computer-use driver is installed, running, and callable.", true, map[string]any{}, nil},
-		{"check_permissions", "Check OS-level permissions required by cua-driver without opening system permission prompts.", true, map[string]any{"prompt": boolProp("Must be false; prompts are managed by Vortex Settings.")}, nil},
+		{"check_permissions", "Check OS-level permissions required by cua-driver without opening system permission prompts.", true, map[string]any{"prompt": boolProp("Must be false; prompts are managed by Kephal Settings.")}, nil},
 		{"get_accessibility_tree", "Return a lightweight desktop snapshot of running apps and visible windows for fast discovery.", true, map[string]any{}, nil},
 		{"launch_app", "Launch or locate an application without stealing focus. On Windows prefer aumid (UWP/packaged apps from list_apps) or launch_path/path (desktop apps); on macOS prefer bundle_id. Plain name automatically resolves against installed and running apps.", false, map[string]any{
 			"name":                             strProp("Application display name (portable fallback; resolved against list_apps & list_windows)"),

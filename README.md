@@ -1,19 +1,20 @@
-# Vortex
+# Kephal
 
 用 Go 和 MyGo 构建的本地多 Agent 开发工作台。桌面界面通过本地 IPC 连接 daemon。关闭窗口后，daemon 继续运行会话、验证和终端。
 
 ## 启动
 
-Windows 便携包解压后可运行 `vortex.exe`。从源码构建需要 Go 1.27.4 和 Git。
+Windows 便携包 `kephal-windows-amd64.zip` 解压后可运行 `kephal.exe`。从源码构建需要 Go 1.27.4 和 Git。
 
 ```powershell
-go build -ldflags="-H windowsgui" -o bin/vortex.exe ./cmd/vortex
-.\bin\vortex.exe
+.\scripts\gen-windows-rsrc.ps1
+go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
+.\bin\kephal.exe
 ```
 
-在 Windows 上运行 `scripts\package-windows.ps1` 可重新生成便携包，其中包含终端库和依赖许可。
+在 Windows 上运行 `scripts\package-windows.ps1` 可重新生成便携包，其中包含终端库和依赖许可。加上 `-Dev` 会生成 `kephal-dev-windows-amd64.zip`。
 
-在 macOS 上可通过 `bash scripts/package-macos.sh` 构建 `bin/Vortex.app`，或在 macOS / Linux 上直接运行 `go run ./cmd/vortex gui`。终端使用 MyGo 的 Ghostty VT 库，源码构建首次使用时由 MyGo 按固定哈希下载。浏览器验证使用已安装的 Chrome 或 Chromium。
+在 macOS 上可通过 `bash scripts/package-macos.sh` 构建 `bin/Kephal.app`，加上 `--dev` 可构建 `bin/Kephal Dev.app`。在 macOS / Linux 上也可直接运行 `go run ./cmd/vortex gui`。终端使用 MyGo 的 Ghostty VT 库，源码构建首次使用时由 MyGo 按固定哈希下载。浏览器验证使用已安装的 Chrome 或 Chromium。
 
 1. 在设置中确认运行时能被检测到，再导入一个已有提交的 Git 目录。
 2. 创建会话并发送任务。会话会生成独立分支和 worktree。在「工作区」可打开文件、比较变更、查看协作任务和浏览器证据。
@@ -29,16 +30,17 @@ Codex 任务可选 Claude 审查，也可从当前 Codex 会话发起独立审�
 
 ## 运行时与数据目录
 
-- 默认数据目录为 `~/.vortex`（Windows 为 `%USERPROFILE%\.vortex`）。
+- Release 和 Dev 分别使用 `~/.vortex` 和 `~/.vortex-dev`（Windows 下位于 `%USERPROFILE%`）。从 Vortex 升级时，Kephal 会从原位置读取会话、设置和浏览器资料。
 - 可通过 `VORTEX_DATA_DIR` 或 `--data-dir` 切换数据库、worktree 和工件目录。
 - `VORTEX_CODEX`、`VORTEX_CLAUDE`、`VORTEX_AGY`、`VORTEX_PI`、`VORTEX_CHROME` 可指定可执行文件路径。Windows 使用实际的 `.exe`。运行时沿用 CLI 自身的认证方式，模型可在新建会话时指定。
 - AGY 通过 ACP 服务（`agy acp`）接入：思考过程、工具调用、权限审批、模型 / 思考强度 / 模式按会话下发。设置 `VORTEX_AGY_TRANSPORT=stream-json` 可回退到旧的 print 模式（该模式不输出思考内容）。
 - Pi 通过原生无头 JSONL RPC（`pi --mode rpc`）接入：支持多供应商模型、思考强度切换、实时工具流、回合中引导（steer）、扩展 UI 审批卡片以及 `--agent-dir` 零侵入隔离。
-- `vortex doctor` 检查 CLI 和本地后台。支持 `gui`、`daemon`、`mcp`、`hook-shim`、`doctor`、`ctl` 入口。`mcp` 由 Codex 运行时拉起，访问范围绑定到活跃回合和已关联的协作任务。
+- `kephal doctor` 检查 CLI 和本地后台。支持 `gui`、`daemon`、`mcp`、`hook-shim`、`doctor`、`ctl` 入口。`mcp` 由 Codex 运行时拉起，访问范围绑定到活跃回合和已关联的协作任务。
+- 内置 MCP 的注册名分别是 `kephal`（工作区协作）、`kephal_computer`（桌面自动化）和 `kephal_browser`（内置浏览器）。例如，工作区提问工具的完整名称是 `mcp__kephal__ask_user`。
 
 ```powershell
-.\bin\vortex.exe doctor
-.\bin\vortex.exe ctl snapshot
+.\bin\kephal.exe doctor
+.\bin\kephal.exe ctl snapshot
 go test ./...
 go vet ./...
 ```

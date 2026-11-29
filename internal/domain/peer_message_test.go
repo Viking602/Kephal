@@ -1,6 +1,9 @@
 package domain
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestFormatAndParsePeerMessage(t *testing.T) {
 	wire := FormatPeerMessage("分析opencode-rune项目的浏览器实现 (v2)", "agy", "55d7413d784bc84b69f13cd8", "Line 1: `internal/app/execute.go` is free.\nLine 2: Go ahead!")
@@ -22,8 +25,12 @@ func TestFormatAndParsePeerMessage(t *testing.T) {
 	if env.Body != wantBody {
 		t.Fatalf("Body = %q, want %q", env.Body, wantBody)
 	}
-	if env.ReplyHint == "" {
-		t.Fatal("expected ReplyHint to be populated")
+	if !strings.Contains(env.ReplyHint, "via kephal.message_send") {
+		t.Fatalf("expected Kephal reply hint, got %q", env.ReplyHint)
+	}
+	legacy := strings.Replace(wire, "via kephal.message_send", "via vortex.message_send", 1)
+	if old, ok := ParsePeerMessage(legacy); !ok || old.Body != wantBody || !strings.Contains(old.ReplyHint, "via vortex.message_send") {
+		t.Fatalf("expected legacy reply hint to be recognized: ok=%v envelope=%+v", ok, old)
 	}
 }
 

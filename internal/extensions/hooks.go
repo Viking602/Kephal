@@ -394,7 +394,7 @@ func writeHookShimResponse(rt string, ev domain.HookEvent, hookID string, exitCo
 				reason = outStr
 			}
 			if reason == "" {
-				reason = fmt.Sprintf("Blocked by Vortex hook %s", hookID)
+				reason = fmt.Sprintf("Blocked by Kephal hook %s", hookID)
 			}
 			resp := map[string]any{"decision": "deny", "reason": reason}
 			_ = json.NewEncoder(stdout).Encode(resp)

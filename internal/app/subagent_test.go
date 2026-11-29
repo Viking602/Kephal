@@ -372,7 +372,7 @@ func TestSubagentDelegationSyncParallelFollowupAndCancel(t *testing.T) {
 	}
 	if codexCalls[0].Profile != nil {
 		for _, srv := range codexCalls[0].Profile.MCPServers {
-			if srv.ID == "vortex" || srv.ID == "vortex_computer" || srv.ID == "vortex_browser" {
+			if domain.CanonicalBuiltinMCPID(srv.ID) != "" {
 				t.Fatalf("subagent profile must not expose host MCP %q", srv.ID)
 			}
 		}
@@ -559,12 +559,14 @@ func TestClassifyObservedToolVortexSubagent(t *testing.T) {
 	}{
 		{"host-readonly", "vortex:subagent", `{"executorAgent":"codex","readOnly":true}`, toolClassReadOnly},
 		{"host-write", "vortex:subagent", `{"executorAgent":"codex","readOnly":false}`, toolClassMutating},
-		{"codex-list-agents", "vortex / list_agents", `{}`, toolClassReadOnly},
-		{"claude-subagent-status", "mcp__vortex__subagent_status", `{}`, toolClassReadOnly},
-		{"codex-delegate-ro", "vortex / delegate_task", `{"agent":"codex","read_only":true}`, toolClassReadOnly},
-		{"codex-delegate-rw", "vortex / delegate_task", `{"agent":"codex","read_only":false}`, toolClassMutating},
-		{"agy-delegate-ro", "call_mcp_tool", `{"ServerName":"vortex","ToolName":"delegate_task","Arguments":{"agent":"codex","read_only":true}}`, toolClassReadOnly},
-		{"agy-delegate-rw", "call_mcp_tool", `{"ServerName":"vortex","ToolName":"delegate_task","Arguments":{"agent":"codex","mode":"write"}}`, toolClassMutating},
+		{"codex-list-agents", "kephal / list_agents", `{}`, toolClassReadOnly},
+		{"claude-subagent-status", "mcp__kephal__subagent_status", `{}`, toolClassReadOnly},
+		{"legacy-claude-subagent-status", "mcp__vortex__subagent_status", `{}`, toolClassReadOnly},
+		{"codex-delegate-ro", "kephal / delegate_task", `{"agent":"codex","read_only":true}`, toolClassReadOnly},
+		{"codex-delegate-rw", "kephal / delegate_task", `{"agent":"codex","read_only":false}`, toolClassMutating},
+		{"agy-delegate-ro", "call_mcp_tool", `{"ServerName":"kephal","ToolName":"delegate_task","Arguments":{"agent":"codex","read_only":true}}`, toolClassReadOnly},
+		{"agy-delegate-rw", "call_mcp_tool", `{"ServerName":"kephal","ToolName":"delegate_task","Arguments":{"agent":"codex","mode":"write"}}`, toolClassMutating},
+		{"legacy-agy-delegate-ro", "call_mcp_tool", `{"ServerName":"vortex","ToolName":"delegate_task","Arguments":{"read_only":true}}`, toolClassReadOnly},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

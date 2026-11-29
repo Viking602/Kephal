@@ -204,7 +204,7 @@ func writeProxyJSONError(w http.ResponseWriter, code int, msg string) {
 func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Request) {
 	settings := p.getSettings()
 	if !settings.IsCodexPiBridgeEnabled() {
-		writeProxyJSONError(w, http.StatusForbidden, "Codex-to-Pi bridge is disabled in Vortex settings.")
+		writeProxyJSONError(w, http.StatusForbidden, "Codex-to-Pi bridge is disabled in Kephal settings.")
 		return
 	}
 	codexEnv := envVarsAsStrings(settings.ConfigFor("codex").Env)

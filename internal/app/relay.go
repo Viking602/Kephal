@@ -168,7 +168,7 @@ func (m *relayManager) Shutdown() {
 		_ = host.Stop()
 	}
 	if client != nil {
-		_ = client.Close(1000, "Vortex shutting down")
+		_ = client.Close(1000, "Kephal shutting down")
 	}
 }
 
@@ -179,7 +179,7 @@ func (m *relayManager) effectiveHostName(cfg domain.RelayConfig) string {
 	if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
 		return strings.TrimSpace(hn)
 	}
-	return "Vortex Host"
+	return "Kephal Host"
 }
 
 func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.RelayConfig) error {
@@ -929,7 +929,7 @@ func (m *relayManager) clientPair(ctx context.Context, p RelayClientPairParams) 
 		if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
 			devName = strings.TrimSpace(hn)
 		} else {
-			devName = "Vortex Desktop"
+			devName = "Kephal Desktop"
 		}
 	}
 	var res *relay.PairResult

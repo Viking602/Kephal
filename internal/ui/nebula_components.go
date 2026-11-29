@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"vortex/internal/buildinfo"
 	"vortex/internal/ui/kubai"
 )
 
@@ -13,7 +14,7 @@ func vortexSidebarBrand(c *ui.Context, p palette) ui.Element {
 	if p.Spring {
 		return ui.Row(c).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
 			vortexBrandMark(c, p, 17)
-			ui.Text(c, "Vortex").FontSize(14.5).FontWeight(700).LetterSpacing(-0.2).
+			ui.Text(c, buildinfo.ProductName).FontSize(14.5).FontWeight(700).LetterSpacing(-0.2).
 				TextColor(p.Text).SingleLine().Shrink(0)
 			ui.Row(c).Height(18).Padding(0, 6).Radius(9).AlignItems(ui.Center).Shrink(0).
 				Background(p.Accent2Fill.Alpha(0.22)).Border(1, p.Accent2Fill.Alpha(0.55)).Children(func() {
@@ -23,7 +24,7 @@ func vortexSidebarBrand(c *ui.Context, p palette) ui.Element {
 	}
 	return ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 		vortexBrandMark(c, p, 16)
-		ui.Text(c, "Vortex").FontSize(14.5).FontWeight(650).LetterSpacing(-0.25).
+		ui.Text(c, buildinfo.ProductName).FontSize(14.5).FontWeight(650).LetterSpacing(-0.25).
 			TextColor(p.Text).SingleLine().Shrink(0)
 	})
 }

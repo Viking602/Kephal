@@ -16,19 +16,19 @@ import (
 	"vortex/internal/ipc"
 )
 
-const vortexMCPInstructions = `Vortex workspace, cross-agent subagent delegation & interactive user-prompt tools:
-- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Vortex renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
+const workspaceMCPInstructions = `Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
+- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
 - Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel to launch and coordinate cross-agent subagents (codex, claude, agy, pi, dim) with an explicit model (ID or display name such as "Astra 6.2") and thinking effort (low, medium, high, xhigh, max, ultra).
 - When the user @-mentions an agent (e.g. '@codex', '@claude', '@agy', '@pi', '@dim', '@agent/model:effort', or '@agent(model, effort)'), delegate the requested subtask via delegate_task.
 - When sibling sessions share the same project directory, use thread_list, session_claim_files, session_release_files, message_send, and session_messages to coordinate bilaterally without overwriting files.`
 
 func Serve(ctx context.Context, client ipc.Client, token string) error {
 	if len(token) < 40 || len(token) > 128 {
-		return errors.New("the MCP server requires a live vortex session grant")
+		return errors.New(domain.BuiltinWorkspaceMCPID + " MCP server requires a live Kephal session grant")
 	}
 	server := mcp.NewServer(
-		&mcp.Implementation{Name: "vortex", Version: "0.1.0"},
-		&mcp.ServerOptions{Instructions: vortexMCPInstructions},
+		&mcp.Implementation{Name: domain.BuiltinWorkspaceMCPID, Version: "0.1.0"},
+		&mcp.ServerOptions{Instructions: workspaceMCPInstructions},
 	)
 	addAskUserTool(server, client, token)
 	addSubagentTools(server, client, token)
@@ -134,13 +134,13 @@ type askUserQuestionInput struct {
 }
 
 type askUserInput struct {
-	Questions []askUserQuestionInput `json:"questions" jsonschema:"One to six structured questions to present in Vortex's interactive question card"`
+	Questions []askUserQuestionInput `json:"questions" jsonschema:"One to six structured questions to present in Kephal's interactive question card"`
 }
 
 func addAskUserTool(server *mcp.Server, client ipc.Client, token string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ask_user",
-		Description: "Ask the user one or more structured questions in Vortex's interactive question card (supports single-select, multi-select, and custom free-text answers) and wait for their reply. Use this instead of printing numbered [1]/[2]/[3] choices in plain text.",
+		Description: "Ask the user one or more structured questions in Kephal's interactive question card (supports single-select, multi-select, and custom free-text answers) and wait for their reply. Use this instead of printing numbered [1]/[2]/[3] choices in plain text.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in askUserInput) (*mcp.CallToolResult, any, error) {
 		rawQ, err := json.Marshal(in.Questions)
@@ -243,7 +243,7 @@ type delegateTaskInput struct {
 	Model          string `json:"model,omitempty" jsonschema:"Model ID or display name (e.g. 'Astra 6.2', 'gpt-6.2-astra', 'claude-opus-4-6', 'gemini-2.5-pro')"`
 	Effort         string `json:"effort,omitempty" jsonschema:"Thinking / reasoning depth: low, medium, high, xhigh, max, or ultra"`
 	ServiceTier    string `json:"service_tier,omitempty" jsonschema:"Optional inference speed tier (e.g. default, fast, ultrafast)"`
-	Title          string `json:"title,omitempty" jsonschema:"Short task label shown in the Vortex subagent card"`
+	Title          string `json:"title,omitempty" jsonschema:"Short task label shown in the Kephal subagent card"`
 	Prompt         string `json:"prompt" jsonschema:"Complete, self-contained instructions for the subagent"`
 	ReadOnly       *bool  `json:"read_only,omitempty" jsonschema:"Set true for read-only reviews, audits, and exploration without modifying files"`
 	Mode           string `json:"mode,omitempty" jsonschema:"Optional access mode hint: readonly or write"`
@@ -336,7 +336,7 @@ func pollSubagentResult(ctx context.Context, client ipc.Client, token string, re
 
 func addSubagentTools(server *mcp.Server, client ipc.Client, token string) {
 	add(server, client, token, "list_agents",
-		"List available Vortex coding agents (codex, claude, agy, pi, dim), their models (IDs, display names, aliases), supported thinking efforts, and defaults.",
+		"List available Kephal coding agents (codex, claude, agy, pi, dim), their models (IDs, display names, aliases), supported thinking efforts, and defaults.",
 		true,
 		func(in listAgentsInput) app.ToolParams {
 			return app.ToolParams{Agent: in.Agent, Refresh: in.Refresh}
@@ -344,7 +344,7 @@ func addSubagentTools(server *mcp.Server, client ipc.Client, token string) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "delegate_task",
-		Description: "Launch a specified coding agent (codex, claude, agy, pi, dim) as a Vortex subagent with explicit model (exact ID or display name like 'Astra 6.2') and thinking effort (low, medium, high, xhigh, max, ultra).",
+		Description: "Launch a specified coding agent (codex, claude, agy, pi, dim) as a Kephal subagent with explicit model (exact ID or display name like 'Astra 6.2') and thinking effort (low, medium, high, xhigh, max, ultra).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in delegateTaskInput) (*mcp.CallToolResult, any, error) {
 		timeout := clampSubagentTotalTimeout(in.TimeoutSeconds)
 		deadline := time.Now().Add(timeout)

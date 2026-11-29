@@ -131,29 +131,15 @@ func normalizedToolBaseName(title string) string {
 	return lower
 }
 
-func vortexMCPToolName(title string) (string, bool) {
-	low := strings.ToLower(strings.TrimSpace(title))
-	switch {
-	case strings.HasPrefix(low, "mcp__vortex__"):
-		tl := strings.TrimSpace(strings.TrimPrefix(low, "mcp__vortex__"))
-		return tl, tl != ""
-	case strings.HasPrefix(low, "vortex / "):
-		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex / "))
-		return tl, tl != ""
-	case strings.HasPrefix(low, "vortex/"):
-		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex/"))
-		return tl, tl != ""
-	case strings.HasPrefix(low, "vortex."):
-		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex."))
-		return tl, tl != ""
-	case strings.HasPrefix(low, "vortex · "):
-		tl := strings.TrimSpace(strings.TrimPrefix(low, "vortex · "))
-		return tl, tl != ""
+func workspaceMCPToolName(title string) (string, bool) {
+	server, tool, ok := domain.SplitBuiltinMCPToolName(title)
+	if ok && server == domain.BuiltinWorkspaceMCPID {
+		return tool, true
 	}
 	return "", false
 }
 
-func unwrapAGYVortexMCPCall(e domain.Entry) (toolName string, args map[string]any, trailing string, ok bool) {
+func unwrapAGYWorkspaceMCPCall(e domain.Entry) (toolName string, args map[string]any, trailing string, ok bool) {
 	if normalizedToolBaseName(e.Title) != "call_mcp_tool" {
 		return "", nil, "", false
 	}
@@ -161,8 +147,8 @@ func unwrapAGYVortexMCPCall(e domain.Entry) (toolName string, args map[string]an
 	if obj == nil {
 		return "", nil, rest, false
 	}
-	server := strings.ToLower(jsonStringField(obj, "ServerName", "serverName", "server_name", "server"))
-	if server != "vortex" {
+	server := jsonStringField(obj, "ServerName", "serverName", "server_name", "server")
+	if domain.CanonicalBuiltinMCPID(server) != domain.BuiltinWorkspaceMCPID {
 		return "", nil, rest, false
 	}
 	toolName = strings.ToLower(jsonStringField(obj, "ToolName", "toolName", "tool_name", "tool"))
@@ -246,9 +232,9 @@ func isHiddenVortexSubagentWrapper(e domain.Entry, hostRuns map[string]hostVorte
 	if strings.HasPrefix(lowStatus, "failed") || strings.HasPrefix(lowStatus, "declined") || strings.HasPrefix(lowStatus, "error") {
 		return false
 	}
-	tl, args, trailing, ok := unwrapAGYVortexMCPCall(e)
+	tl, args, trailing, ok := unwrapAGYWorkspaceMCPCall(e)
 	if !ok {
-		tl, ok = vortexMCPToolName(e.Title)
+		tl, ok = workspaceMCPToolName(e.Title)
 		if ok {
 			args, trailing = splitLeadingJSONObject(e.Text)
 		}
@@ -298,10 +284,10 @@ func isSubagentToolEntry(e domain.Entry) bool {
 	if lower == "vortex:subagent" {
 		return true
 	}
-	if tl, _, _, ok := unwrapAGYVortexMCPCall(e); ok {
+	if tl, _, _, ok := unwrapAGYWorkspaceMCPCall(e); ok {
 		return tl == "delegate_task" || tl == "subagent_followup" || tl == "subagent_wait" || tl == "subagent_cancel"
 	}
-	if tl, ok := vortexMCPToolName(title); ok {
+	if tl, ok := workspaceMCPToolName(title); ok {
 		return tl == "delegate_task" || tl == "subagent_followup" || tl == "subagent_wait" || tl == "subagent_cancel"
 	}
 	if strings.HasPrefix(lower, "collab:") {
@@ -644,13 +630,13 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 		base = "collab:" + strings.TrimSpace(sub)
 	} else if lowerTitle == "vortex:subagent" {
 		base = "vortex:subagent"
-	} else if tl, args, rest, ok := unwrapAGYVortexMCPCall(e); ok {
+	} else if tl, args, rest, ok := unwrapAGYWorkspaceMCPCall(e); ok {
 		base = tl
 		if args != nil {
 			obj = args
 		}
 		output, outAgentID = cleanTrailingOutput(rest)
-	} else if tl, ok := vortexMCPToolName(title); ok {
+	} else if tl, ok := workspaceMCPToolName(title); ok {
 		base = tl
 	}
 

@@ -52,7 +52,7 @@ func runDoctor(ctx context.Context, dir string, client ipc.Client, adapters map[
 
 func runCtl(ctx context.Context, client ipc.Client, commandID string, posArgs []string) error {
 	if len(posArgs) < 1 || len(posArgs) > 2 {
-		return errors.New("usage: vortex ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]")
+		return errors.New("usage: kephal ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]")
 	}
 	if commandID == "" {
 		commandID = domain.ID()
@@ -88,7 +88,7 @@ func runHookShim(args []string) int {
 	timeoutSec := fs.Int("timeout", 30, "hook timeout in seconds")
 	pluginDir := fs.String("plugin-dir", "", "optional moejs script plugin root directory")
 	handler := fs.String("handler", "", "optional exported JS/TS handler name")
-	dataDir := fs.String("data-dir", os.Getenv("VORTEX_DATA_DIR"), "optional vortex data directory for plugin KV/data")
+	dataDir := fs.String("data-dir", os.Getenv("VORTEX_DATA_DIR"), "optional Kephal data directory for plugin KV/data")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -114,7 +114,7 @@ func runGuardDesktopInput(args []string) int {
 	fs := flag.NewFlagSet("guard-desktop-input", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	rt := fs.String("runtime", "", "agent runtime id (claude, codex, agy, pi, dim)")
-	enabled := fs.Bool("enabled", false, "whether vortex_computer is currently enabled")
+	enabled := fs.Bool("enabled", false, "whether "+domain.BuiltinComputerMCPID+" is currently enabled")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

@@ -704,8 +704,8 @@ func (s *desktop) settingsPiInstallDrawer(c *ui.Context, p palette, host ui.Elem
 		s.settingsFlatGroup(c, p, s.trPair("Install Pi plugin (0-intrusion private store)", "安装 Pi 插件（私有化 0 侵入）"), func() {
 			ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
 				ui.Text(c, s.trPair(
-					"Install any Pi package or extension (npm:, git:, GitHub URL, or local .ts/.js/folder) strictly inside Vortex's isolated Pi store. Click Check compatibility first to preview OS/RPC/policy status before installing.",
-					"支持通过 npm:、git:、GitHub 链接或本地 .ts/.js/目录安装任意 Pi 插件。安装前可先点击「检测兼容性」查看平台、无头 RPC 适配与策略检查结果，文件完全隔离在 Vortex 私有仓库内（0 侵入宿主 ~/.pi）。",
+					"Install any Pi package or extension (npm:, git:, GitHub URL, or local .ts/.js/folder) strictly inside Kephal's isolated Pi store. Click Check compatibility first to preview OS/RPC/policy status before installing.",
+					"支持通过 npm:、git:、GitHub 链接或本地 .ts/.js/目录安装任意 Pi 插件。安装前可先点击「检测兼容性」查看平台、无头 RPC 适配与策略检查结果，文件完全隔离在 Kephal 私有仓库内（0 侵入宿主 ~/.pi）。",
 				)).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 				field.Input(c.Key("ext-install-pi-source"), &s.ext.installPiPluginSource, field.InputProps{
 					Placeholder: "npm:@scope/pi-plugin  |  git:github.com/user/repo  |  /path/to/ext.ts",
@@ -726,8 +726,8 @@ func (s *desktop) settingsPiInstallDrawer(c *ui.Context, p palette, host ui.Elem
 				hardBlocked := s.ext.installPiCheckResult != nil && s.ext.installPiCheckResult.Compat.HardBlocked
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
 					ui.Text(c, s.trPair(
-						"Stored strictly in Vortex's isolated pi-store; uninstalling never touches host Pi.",
-						"严格隔离在 Vortex 私有 pi-store 目录中，卸载时绝不影响宿主 Pi。",
+						"Stored strictly in Kephal's isolated pi-store; uninstalling never touches host Pi.",
+						"严格隔离在 Kephal 私有 pi-store 目录中，卸载时绝不影响宿主 Pi。",
 					)).FontSize(11.5).TextColor(p.TextSubtle)
 					ui.Spacer(c)
 					settingsGlassButton(c, p, "ext-install-pi-cancel", s.tr("Cancel"), nil, false, false, false, func() {
@@ -782,7 +782,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 					})
 				})
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-					ui.Text(c, s.tr("Stored strictly inside Vortex's isolated plugin directory with capability-gated permissions.")).
+					ui.Text(c, s.tr("Stored strictly inside Kephal's isolated plugin directory with capability-gated permissions.")).
 						FontSize(11.5).TextColor(p.TextSubtle)
 					ui.Spacer(c)
 					settingsGlassButton(c, p, "ext-new-script-cancel", s.tr("Cancel"), nil, false, false, false, func() {
@@ -812,9 +812,9 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 					Size:        ltheme.Small,
 				}).Font(p.CodeFont).FontSize(12)
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-					isolatedHint := "Imported strictly into Vortex's isolated directory (0-intrusion on local standalone CLIs)."
+					isolatedHint := "Imported strictly into Kephal's isolated directory (0-intrusion on local standalone CLIs)."
 					if s.isZH() {
-						isolatedHint = "仅导入至 Vortex 独立目录内，0 侵入不影响本地独立 CLI。"
+						isolatedHint = "仅导入至 Kephal 独立目录内，0 侵入不影响本地独立 CLI。"
 					}
 					ui.Text(c, isolatedHint).FontSize(11.5).TextColor(p.TextSubtle)
 					ui.Spacer(c)
@@ -1191,7 +1191,7 @@ func (s *desktop) settingsHooksSection(c *ui.Context, p palette, host ui.Element
 					})
 				} else {
 					ui.Text(c, s.tr("No lifecycle hooks configured")).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
-					ui.Text(c, s.tr("Add a cross-agent hook (unified via vortex hook-shim) or import existing hooks from Host Import.")).
+					ui.Text(c, s.tr("Add a cross-agent hook (unified via kephal hook-shim) or import existing hooks from Host Import.")).
 						FontSize(12).TextColor(p.TextSubtle)
 				}
 			})
