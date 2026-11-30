@@ -438,6 +438,7 @@ func Initialize(opts InitOptions) (*Lib, error) {
 
 func (l *Lib) DoMessageLoopWork() {
 	if l != nil && l.doMessageLoopWork != nil {
+		pumpNativeWindowMessages()
 		l.doMessageLoopWork()
 	}
 }
