@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -31,8 +32,34 @@ func (a *App) changeRun(method, id string, commit commitCommand) (any, error) {
 	return result, err
 }
 
-func (a *App) promoteRun(commandID, queuedRunID string, commit commitCommand) (any, error) {
-	q, err := a.db.Run(queuedRunID)
+const (
+	PromoteFront     = "front"
+	PromoteSteer     = "steer"
+	PromoteInterrupt = "interrupt_and_run"
+)
+
+func QueuePromotionFor(q domain.Run, t domain.Thread, active domain.Run) PromoteRunParams {
+	p := PromoteRunParams{RunID: q.ID, Mode: PromoteFront}
+	if active.State != domain.Running && active.State != domain.Dispatching {
+		return p
+	}
+	if canPromoteToSteer(q, t, active) {
+		if active.State == domain.Running {
+			p.Mode, p.ActiveRunID = PromoteSteer, active.ID
+		}
+		return p
+	}
+	p.Mode, p.ActiveRunID = PromoteInterrupt, active.ID
+	return p
+}
+
+func canPromoteToSteer(q domain.Run, t domain.Thread, active domain.Run) bool {
+	return active.Kind == "agent" && t.TaskID == "" && domain.RuntimeSupportsSteer(t.Runtime) &&
+		len(q.Delegations) == 0 && len(q.Attachments) == 0 && len(q.Skills) == 0 && strings.TrimSpace(q.Input) != ""
+}
+
+func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitCommand) (any, error) {
+	q, err := a.db.Run(p.RunID)
 	if err != nil {
 		return nil, err
 	}
@@ -44,36 +71,45 @@ func (a *App) promoteRun(commandID, queuedRunID string, commit commitCommand) (a
 		return nil, err
 	}
 
-	// If the runtime supports mid-turn steering (Codex, AGY) and has a live running turn
-	// on this thread, atomically promote the queued message straight into an in-flight
-	// steer without interrupting the turn — unless it carries structured delegations,
-	// attachments, skills, or empty text, which require a full delegated run.
-	if len(q.Delegations) == 0 && len(q.Attachments) == 0 && len(q.Skills) == 0 && strings.TrimSpace(q.Input) != "" {
-		if active, err := a.db.ActiveRun(q.ThreadID); err == nil &&
-			active.State == domain.Running && active.ProviderID != "" &&
-			active.Kind == "agent" && domain.RuntimeSupportsSteer(t.Runtime) && t.TaskID == "" {
-			if control := a.active[active.ID]; control != nil && len(control) < cap(control)-1 {
-				steerID := domain.Digest([]byte("promote-steer/" + commandID))[:24]
-				var res store.PromoteResult
-				out, err := commit(func(c *store.Command) (any, error) {
-					var perr error
-					res, perr = c.PromoteToSteer(queuedRunID, active.ID, steerID)
-					return res, perr
-				})
-				if err == nil && res.Mode == "steer" {
-					control <- agent.Control{Kind: "steer", ID: res.SteerID, Text: res.Text}
-				}
-				return out, err
-			}
+	active, err := a.db.ActiveRun(q.ThreadID)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return nil, err
+	}
+	if p.Mode == "" {
+		p = QueuePromotionFor(q, t, active)
+	}
+	if p.Mode == PromoteSteer {
+		control := a.active[active.ID]
+		// A stale button or a busy control channel must leave the message queued.
+		if active.ID != p.ActiveRunID || active.State != domain.Running || active.ProviderID == "" ||
+			!canPromoteToSteer(q, t, active) || control == nil || len(control) >= cap(control)-1 {
+			return nil, fmt.Errorf("%w: the active turn cannot accept steering right now", domain.ErrConflict)
 		}
+		steerID := domain.Digest([]byte("promote-steer/" + commandID))[:24]
+		var res store.PromoteResult
+		out, err := commit(func(c *store.Command) (any, error) {
+			var err error
+			res, err = c.PromoteToSteer(q.ID, active.ID, steerID)
+			return res, err
+		})
+		if err == nil && res.Mode == PromoteSteer {
+			control <- agent.Control{Kind: "steer", ID: res.SteerID, Text: res.Text}
+		}
+		return out, err
 	}
 
-	// Otherwise reorder the queued message to the very front and interrupt any active turn
-	// so the scheduler immediately dispatches this message next.
+	var interruptRunID string
+	switch p.Mode {
+	case PromoteFront:
+	case PromoteInterrupt:
+		interruptRunID = p.ActiveRunID
+	default:
+		return nil, domain.ErrInvalid
+	}
 	var res store.PromoteResult
 	out, err := commit(func(c *store.Command) (any, error) {
 		var perr error
-		res, perr = c.PromoteToFront(queuedRunID)
+		res, perr = c.PromoteToFront(q.ID, interruptRunID)
 		return res, perr
 	})
 	if err == nil && res.InterruptedRunID != "" {

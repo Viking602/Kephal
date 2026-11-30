@@ -407,6 +407,15 @@ func (c *acpConn) call(ctx context.Context, method string, params any, out any) 
 }
 
 func (c *acpConn) callRaw(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	await, err := c.sendRequest(method, params)
+	if err != nil {
+		return nil, err
+	}
+	return await(ctx)
+}
+
+// sendRequest writes before handing back the waiter so callers can order prompts on the wire.
+func (c *acpConn) sendRequest(method string, params any) (func(context.Context) (json.RawMessage, error), error) {
 	id := c.nextID.Add(1)
 	key := strconv.FormatInt(id, 10)
 	ch := make(chan rpcMsg, 1)
@@ -422,19 +431,21 @@ func (c *acpConn) callRaw(ctx context.Context, method string, params any) (json.
 		unregister()
 		return nil, fmt.Errorf("send %s: %w", method, err)
 	}
-	select {
-	case m := <-ch:
-		if m.Error != nil {
-			return nil, m.Error
+	return func(ctx context.Context) (json.RawMessage, error) {
+		select {
+		case m := <-ch:
+			if m.Error != nil {
+				return nil, m.Error
+			}
+			return m.Result, nil
+		case <-ctx.Done():
+			unregister()
+			return nil, ctx.Err()
+		case <-c.dead:
+			unregister()
+			return nil, c.exitError(method)
 		}
-		return m.Result, nil
-	case <-ctx.Done():
-		unregister()
-		return nil, ctx.Err()
-	case <-c.dead:
-		unregister()
-		return nil, c.exitError(method)
-	}
+	}, nil
 }
 
 func (c *acpConn) exitError(method string) error {

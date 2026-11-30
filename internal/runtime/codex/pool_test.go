@@ -128,7 +128,7 @@ func servePoolFixture() error {
 			}); err != nil {
 				return err
 			}
-			if strings.Contains(prompt, "wait-cancel") {
+			if strings.Contains(prompt, "wait-cancel") || strings.Contains(prompt, "wait-steer") {
 				continue
 			}
 			if err := send("turn/completed", map[string]any{
@@ -142,6 +142,41 @@ func servePoolFixture() error {
 			}
 			if os.Getenv("CODEX_TEST_EXIT_AFTER_TURN1") == "1" && turnCount == 1 {
 				return nil
+			}
+		case "turn/steer":
+			var p struct {
+				ExpectedTurnID string
+				Input          []map[string]string
+			}
+			if err := json.Unmarshal(m.Params, &p); err != nil {
+				return err
+			}
+			if p.ExpectedTurnID != fmt.Sprintf("pool-turn-%d", turnCount) || len(p.Input) != 1 {
+				return fmt.Errorf("unexpected steer request")
+			}
+			switch p.Input[0]["text"] {
+			case "confirmed":
+				if err := reply(map[string]any{"turnId": p.ExpectedTurnID}); err != nil {
+					return err
+				}
+			case "rejected":
+				if err := enc.Encode(envelope{ID: m.ID, Error: &rpcError{Code: -32602, Message: "steer rejected"}}); err != nil {
+					return err
+				}
+			case "lost":
+				// Stream the rest of the turn while omitting the steer RPC reply.
+			default:
+				return fmt.Errorf("unexpected steer input")
+			}
+			if err := send("item/agentMessage/delta", map[string]string{
+				"threadId": threadID, "turnId": p.ExpectedTurnID, "itemId": "msg-" + p.ExpectedTurnID, "delta": " continued",
+			}); err != nil {
+				return err
+			}
+			if err := send("turn/completed", map[string]any{
+				"threadId": threadID, "turn": turn{ID: p.ExpectedTurnID, Status: "completed"},
+			}); err != nil {
+				return err
 			}
 		case "turn/interrupt":
 			var p struct {
@@ -205,6 +240,41 @@ func decodePoolReport(t *testing.T, s *poolSink) poolTurnReport {
 		t.Fatalf("failed to decode fixture report %q: %v", s.assistant, err)
 	}
 	return rep
+}
+
+func TestCodexSteerAcknowledgmentDoesNotStopTurn(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := newAdapterWithPool(exe, time.Minute, 4)
+	defer adapter.Close()
+	worktree := t.TempDir()
+	for input, want := range map[string]string{"confirmed": "acknowledged", "rejected": "declined", "lost": "unknown"} {
+		t.Run(input, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			control := make(chan agent.Control, 1)
+			sink := &poolSink{onDelta: func() { control <- agent.Control{Kind: "steer", ID: "guidance", Text: input} }}
+			out := adapter.Execute(ctx, agent.Spec{
+				Thread: domain.Thread{ID: "steer-fixture", Worktree: worktree, Runtime: "codex"},
+				Run:    domain.Run{ID: "turn-" + input, Input: "wait-steer", Kind: "agent"},
+				Config: domain.RuntimeConfig{Env: []domain.EnvVar{
+					{Key: "CODEX_TEST_POOL_FIXTURE", Value: "1"},
+					{Key: "CODEX_HOME", Value: worktree},
+				}},
+			}, sink, control)
+			if out.State != domain.Completed || !strings.HasSuffix(sink.assistant, " continued") {
+				t.Fatalf("turn stopped or lost output after %s steer confirmation: %+v", input, out)
+			}
+			for _, u := range sink.updates {
+				if u.ID == "guidance" && u.Kind == "steer" && u.Status == want {
+					return
+				}
+			}
+			t.Fatalf("no %q status for the steering message", want)
+		})
+	}
 }
 
 func TestCodexPoolWarmReuseSkipsInitializeAndResume(t *testing.T) {

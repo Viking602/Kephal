@@ -480,11 +480,11 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return c.EditQueued(p.RunID, p.Text)
 		})
 	case "run.promote":
-		p, err := params[RunParams](req)
+		p, err := params[PromoteRunParams](req)
 		if err != nil || strings.TrimSpace(p.RunID) == "" {
 			return nil, domain.ErrInvalid
 		}
-		return a.promoteRun(req.CommandID, p.RunID, save)
+		return a.promoteRun(req.CommandID, p, save)
 	case "run.steer":
 		p, err := params[SteerParams](req)
 		if err != nil || len(p.Text) > MaxInput || strings.TrimSpace(p.Text) == "" {

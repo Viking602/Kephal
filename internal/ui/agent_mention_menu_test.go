@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"vortex/internal/app"
 	"vortex/internal/domain"
 
 	"github.com/egoist/mygo/ui"
@@ -369,7 +370,9 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 	histLenBefore := len(v.history)
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == threadID {
-			s.promoteQueued(s.snapshot.Threads[i], queuedAfter[0])
+			thread := s.snapshot.Threads[i]
+			active, _ := s.active(threadID)
+			s.promoteQueued(thread, queuedAfter[0], app.QueuePromotionFor(queuedAfter[0], thread, active))
 			break
 		}
 	}

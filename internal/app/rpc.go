@@ -87,6 +87,7 @@ type RuntimeCommandsParams struct {
 	ProjectPath string `json:"ProjectPath,omitempty"`
 }
 type RunParams struct{ RunID string }
+type PromoteRunParams struct{ RunID, Mode, ActiveRunID string }
 type EditRunParams struct{ RunID, Text string }
 type SteerParams struct{ RunID, Text string }
 type ApprovalParams struct{ ID, Digest, Decision string }

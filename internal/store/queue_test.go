@@ -126,7 +126,7 @@ func TestQueueEditCancelAndPromoteToSteer(t *testing.T) {
 	r4 := enqueue("q-4", "fourth task")
 	r5 := enqueue("q-5", "fifth priority task")
 	b, err = db.Command(ctx, "promote-r5", "promote-r5", func(c *Command) (any, error) {
-		return c.PromoteToFront(r5.ID)
+		return c.PromoteToFront(r5.ID, active.ID)
 	})
 	must(t, err)
 	var front PromoAlias

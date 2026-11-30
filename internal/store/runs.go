@@ -509,7 +509,7 @@ func (c *Command) PromoteToSteer(queuedRunID, activeRunID, steerEntryID string) 
 	}, nil
 }
 
-func (c *Command) PromoteToFront(queuedRunID string) (PromoteResult, error) {
+func (c *Command) PromoteToFront(queuedRunID, interruptRunID string) (PromoteResult, error) {
 	q, err := one[domain.Run](c.tx, "SELECT data FROM runs WHERE id=?", queuedRunID)
 	if err != nil {
 		return PromoteResult{}, err
@@ -534,17 +534,19 @@ func (c *Command) PromoteToFront(queuedRunID string) (PromoteResult, error) {
 		}
 	}
 	res := PromoteResult{Mode: "front", Run: q, Text: q.Input}
-	active, err := one[domain.Run](c.tx, `SELECT data FROM runs WHERE thread_id=? AND state IN ('dispatching','running') ORDER BY ordinal DESC LIMIT 1`, q.ThreadID)
-	if err == nil {
-		if _, err := c.Cancel(active.ID); err != nil {
+	if interruptRunID != "" {
+		active, err := one[domain.Run](c.tx, `SELECT data FROM runs WHERE id=? AND thread_id=? AND state IN ('dispatching','running')`, interruptRunID, q.ThreadID)
+		if err == nil {
+			if _, err := c.Cancel(active.ID); err != nil {
+				return PromoteResult{}, err
+			}
+			res.Mode = "interrupt_and_run"
+			res.InterruptedRunID = active.ID
+			return res, nil
+		}
+		if !errors.Is(err, domain.ErrNotFound) {
 			return PromoteResult{}, err
 		}
-		res.Mode = "interrupt_and_run"
-		res.InterruptedRunID = active.ID
-		return res, nil
-	}
-	if !errors.Is(err, domain.ErrNotFound) {
-		return PromoteResult{}, err
 	}
 	if _, err := event(c.tx, "RunUpdated", "host", q.ThreadID, q.ID, q.Epoch); err != nil {
 		return PromoteResult{}, err

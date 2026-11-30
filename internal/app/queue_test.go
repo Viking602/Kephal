@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"testing"
 	"time"
@@ -129,8 +130,19 @@ func TestAppQueueEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("run.edit did not update queued input: %+v", queued)
 	}
 
+	stale, err := json.Marshal(PromoteRunParams{RunID: queued.ID, Mode: PromoteSteer, ActiveRunID: "previous-turn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Handle(ctx, ipc.Request{Method: "run.promote", CommandID: "prom-q-stale", Params: stale}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("steer targeting a previous turn: %v", err)
+	}
 	var promo store.PromoteResult
-	call("run.promote", "prom-q-002", RunParams{RunID: queued.ID}, &promo)
+	call("run.promote", "prom-q-front", PromoteRunParams{RunID: queued.ID, Mode: PromoteFront}, &promo)
+	if promo.Mode != PromoteFront || promo.InterruptedRunID != "" {
+		t.Fatalf("queue reordering unexpectedly touched the running turn: %+v", promo)
+	}
+	call("run.promote", "prom-q-002", PromoteRunParams{RunID: queued.ID, Mode: PromoteSteer, ActiveRunID: first.ID}, &promo)
 	if promo.Mode != "steer" || promo.Text != "edited urgent steer" {
 		t.Fatalf("expected live steer promotion, got %+v", promo)
 	}

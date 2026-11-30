@@ -58,13 +58,13 @@ type acpTurn struct {
 	sink  agent.Sink
 	speed *agent.SpeedTracker
 
-	model       string
-	openKind    string // "assistant" | "reasoning" while a text entry is streaming
-	openID      string
-	seq         int
-	tools       map[string]*acpTool
-	toolOrder   []string
-	planToolIDs map[string]bool
+	model                string
+	openKind             string // "assistant" | "reasoning" while a text entry is streaming
+	openID               string
+	seq                  int
+	tools                map[string]*acpTool
+	toolOrder            []string
+	planToolIDs          map[string]bool
 	pending              map[string]acpPending
 	cancelling           bool
 	sawUpdate            bool
@@ -285,24 +285,30 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 	defer close(turnDone)
 
 	results := make(chan promptResult, 8)
-	inFlight := make(map[int]string, 4)
+	inFlight := make(map[int]struct{}, 4)
 	pendingSteers := make(map[int]string, 4)
 	latestGen := 0
+	var completedPrompt promptResult
 
-	startPrompt := func(steerID string, blocks []map[string]any) {
+	startPrompt := func(steerID string, blocks []map[string]any) error {
+		await, err := t.conn.sendRequest("session/prompt", map[string]any{"sessionId": sid, "prompt": blocks})
+		if err != nil {
+			return err
+		}
 		latestGen++
 		gen := latestGen
-		inFlight[gen] = steerID
+		inFlight[gen] = struct{}{}
 		if steerID != "" {
 			pendingSteers[gen] = steerID
 		}
 		go func() {
-			raw, err := t.conn.callRaw(promptCtx, "session/prompt", map[string]any{"sessionId": sid, "prompt": blocks})
+			raw, err := await(promptCtx)
 			select {
 			case results <- promptResult{gen: gen, steerID: steerID, raw: raw, err: err}:
 			case <-turnDone:
 			}
 		}()
+		return nil
 	}
 
 	ackSteer := func(gen int, status string) {
@@ -347,7 +353,9 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 		}
 	}
 
-	startPrompt("", t.promptBlocks())
+	if err := startPrompt("", t.promptBlocks()); err != nil {
+		return t.finish(promptResult{err: err})
+	}
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -379,7 +387,9 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 				// below the user's steering bubble in strict chronological order.
 				t.flushHeldWarning()
 				t.finishOpen("completed")
-				startPrompt(c.ID, []map[string]any{{"type": "text", "text": text}})
+				if err := startPrompt(c.ID, []map[string]any{{"type": "text", "text": text}}); err != nil && c.ID != "" {
+					_ = t.sink.Update(agent.Update{ID: c.ID, Kind: "steer", Status: "unknown"})
+				}
 			}
 		case <-stopAfter:
 			t.conn.kill()
@@ -402,35 +412,40 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 			drainEvents()
 			delete(inFlight, res.gen)
 
-			if len(inFlight) > 0 {
-				if res.err == nil {
-					// AGY ACP hands the turn lease to the newer concurrent session/prompt by
-					// immediately completing the superseded prompt RPC with stopReason="end_turn".
-					if res.steerID != "" {
-						ackSteer(res.gen, "acknowledged")
+			if res.err == nil {
+				ackSteer(res.gen, "acknowledged")
+				if res.gen > completedPrompt.gen {
+					completedPrompt = res
+				}
+				if len(inFlight) > 0 {
+					// The superseded prompt can finish before the replacement finishes streaming.
+					if res.gen == completedPrompt.gen {
+						ackNextInFlight()
 					}
-					ackNextInFlight()
 					t.recordPromptUsage(res.raw)
 					continue
 				}
-				if !t.conn.alive() {
-					declinePendingSteers()
-					return t.finish(res)
-				}
-				if res.steerID != "" {
-					// If an older ACP server rejects concurrent session/prompt with an RPC error,
-					// decline only the steer and let the active turn finish cleanly.
-					ackSteer(res.gen, "declined")
-				}
-				continue
-			}
-
-			if res.err == nil {
 				for g := range pendingSteers {
 					ackSteer(g, "acknowledged")
 				}
-			} else {
+				return t.finish(completedPrompt)
+			}
+
+			if !t.conn.alive() {
 				declinePendingSteers()
+				return t.finish(res)
+			}
+			if res.steerID != "" {
+				// A rejected steer may reach this loop after the original prompt's
+				// success. Correct any inferred acknowledgment and keep that outcome.
+				delete(pendingSteers, res.gen)
+				_ = t.sink.Update(agent.Update{ID: res.steerID, Kind: "steer", Status: "declined"})
+			}
+			if len(inFlight) > 0 {
+				continue
+			}
+			if completedPrompt.gen != 0 {
+				return t.finish(completedPrompt)
 			}
 			return t.finish(res)
 		}

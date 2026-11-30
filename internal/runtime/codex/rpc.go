@@ -59,13 +59,17 @@ func connect(ctx context.Context, p *stdio.Process) *rpc {
 			}
 			if msg.Method == "" {
 				r.mu.Lock()
-				reply := r.pending[string(msg.ID)]
+				reply, tracked := r.pending[string(msg.ID)]
 				delete(r.pending, string(msg.ID))
 				r.mu.Unlock()
-				if reply != nil {
+				switch {
+				case !tracked:
+					continue
+				case reply != nil:
 					reply <- msg
+					continue
 				}
-				continue
+				// An asynchronous reply is delivered in order with turn notifications.
 			}
 			if !r.active.Load() {
 				// While the pooled app-server sits idle between turns, discard stray
@@ -113,21 +117,33 @@ func (r *rpc) drainInbox() {
 	}
 }
 
-func (r *rpc) call(ctx context.Context, method string, params any, v any) error {
+// sendRequest routes the response through inbox when reply is nil.
+func (r *rpc) sendRequest(method string, params any, reply chan envelope) (string, error) {
 	r.mu.Lock()
 	r.next++
 	id := strconv.Itoa(r.next)
-	ch := make(chan envelope, 1)
-	r.pending[id] = ch
+	r.pending[id] = reply
 	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		delete(r.pending, id)
-		r.mu.Unlock()
-	}()
 	if err := r.p.Write(map[string]any{"id": json.RawMessage(id), "method": method, "params": params}); err != nil {
+		r.forgetRequest(id)
+		return "", err
+	}
+	return id, nil
+}
+
+func (r *rpc) forgetRequest(id string) {
+	r.mu.Lock()
+	delete(r.pending, id)
+	r.mu.Unlock()
+}
+
+func (r *rpc) call(ctx context.Context, method string, params any, v any) error {
+	ch := make(chan envelope, 1)
+	id, err := r.sendRequest(method, params, ch)
+	if err != nil {
 		return err
 	}
+	defer r.forgetRequest(id)
 	select {
 	case msg := <-ch:
 		return unwrap(msg, v)

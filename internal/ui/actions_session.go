@@ -482,7 +482,7 @@ func (s *desktop) saveEditQueued(v *sessionView) {
 	s.call("run.edit", app.EditRunParams{RunID: runID, Text: text}, nil, nil)
 }
 
-func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
+func (s *desktop) promoteQueued(t domain.Thread, r domain.Run, promotion app.PromoteRunParams) {
 	v := s.session(t.ID)
 	if v.editingQueueID == r.ID {
 		s.cancelEditQueued(v)
@@ -494,11 +494,8 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
 		v.promotedRunIDs[r.ID] = true
 	}
 	if s.writes == nil {
-		// Headless/demo mode: simulate live steer promotion (Codex/AGY) or queue front promotion.
-		if active, ok := s.active(t.ID); ok && active.State == domain.Running && domain.RuntimeSupportsSteer(t.Runtime) &&
-			active.Kind == "agent" && t.TaskID == "" &&
-			strings.TrimSpace(r.Input) != "" &&
-			len(r.Attachments) == 0 && len(r.Skills) == 0 && len(r.Delegations) == 0 {
+		if active, ok := s.active(t.ID); promotion.Mode == app.PromoteSteer && ok &&
+			active.State == domain.Running && active.ID == promotion.ActiveRunID {
 			for i := range s.snapshot.Runs {
 				if s.snapshot.Runs[i].ID == r.ID {
 					s.snapshot.Runs[i].State = domain.Cancelled
@@ -531,7 +528,11 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run) {
 		}
 		return
 	}
-	s.call("run.promote", app.RunParams{RunID: r.ID}, nil, nil)
+	s.call("run.promote", promotion, nil, func(err error) {
+		if err != nil {
+			delete(v.promotedRunIDs, r.ID)
+		}
+	})
 }
 
 func (s *desktop) cancelQueued(t domain.Thread, r domain.Run) {

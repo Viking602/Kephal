@@ -308,16 +308,6 @@ func (s *desktop) foldedPreambleEntry(c *ui.Context, t domain.Thread, e domain.E
 }
 
 func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sessionView, queued []domain.Run) {
-	activeRun, hasActive := s.active(t.ID)
-	canSteer := hasActive && activeRun.State == domain.Running && activeRun.Kind == "agent" && domain.RuntimeSupportsSteer(t.Runtime) && t.TaskID == ""
-
-	sendNowTip := s.tr("Move to front of queue")
-	if canSteer {
-		sendNowTip = s.tr("Inject as steering message into active turn")
-	} else if hasActive {
-		sendNowTip = s.tr("Interrupt active turn and run next")
-	}
-
 	dashedBorder := p.BorderStrong
 	if !p.Dark {
 		dashedBorder = ui.RGB(0xC6, 0xCA, 0xD2)
@@ -375,7 +365,7 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 						}
 						prevMinute = hhmm
 					}
-					s.queuedMessageItem(c, p, t, v, r, ts, sendNowTip, bubbleBg, dashedBorder)
+					s.queuedMessageItem(c, p, t, v, r, ts, bubbleBg, dashedBorder)
 				}
 			})
 		})
@@ -405,11 +395,19 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 
 func (s *desktop) queuedMessageItem(
 	c *ui.Context, p palette, t domain.Thread, v *sessionView,
-	r domain.Run, timestamp, sendNowTip string,
+	r domain.Run, timestamp string,
 	bubbleBg, dashedBorder ui.Color,
 ) {
 	item := ui.Column(c.Key("queued-item-" + r.ID)).FillWidth().AlignItems(ui.End).Gap(4)
-	_, hasActive := s.active(t.ID)
+	active, hasActive := s.active(t.ID)
+	promotion := app.QueuePromotionFor(r, t, active)
+	sendNowTip := s.tr("Move to front of queue")
+	switch promotion.Mode {
+	case app.PromoteSteer:
+		sendNowTip = s.tr("Inject as steering message into active turn")
+	case app.PromoteInterrupt:
+		sendNowTip = s.tr("Interrupt active turn and run next")
+	}
 	// When a message was just sent on an idle thread, Claim() promotes it from Queued -> Dispatching
 	// within ~15ms. Render it directly in its settled solid user-bubble look during that brief window
 	// so large image bubbles never flash a dashed queue card + action bar before solidifying.
@@ -618,7 +616,7 @@ func (s *desktop) queuedMessageItem(
 			sendNow.Children(func() {
 				ui.Icon(c, kubai.ArrowUp()).FontSize(12).TextColor(fg).Shrink(0)
 				ui.Text(c, s.tr("Send now")).FontSize(12).FontWeight(500).TextColor(fg).SingleLine()
-			}).OnClick(func() { s.promoteQueued(t, r) })
+			}).OnClick(func() { s.promoteQueued(t, r, promotion) })
 			overlay.Tooltip(c, sendNow, sendNowTip, overlay.TooltipProps{})
 
 			editBtn := ui.ButtonBase(c.Key("queued-edit-"+r.ID)).Label(s.tr("Edit")).

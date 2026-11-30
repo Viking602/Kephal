@@ -1685,6 +1685,20 @@ type run struct {
 func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.Outcome, bool) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	type pendingSteer struct {
+		entryID  string
+		deadline time.Time
+	}
+	steers := make(map[string]pendingSteer)
+	updateSteer := func(entryID, status string) error {
+		return r.sink.Update(agent.Update{ID: entryID, Kind: "steer", Status: status})
+	}
+	defer func() {
+		for id, steer := range steers {
+			r.forgetRequest(id)
+			_ = updateSteer(steer.entryID, "unknown")
+		}
+	}()
 	var stopAfter <-chan time.Time
 	for {
 		select {
@@ -1695,25 +1709,19 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 		case control := <-controls:
 			switch control.Kind {
 			case "steer":
-				u := agent.Update{ID: control.ID, Kind: "steer", Status: "acknowledged"}
-				if r.cancelling {
-					u.Status = "declined"
-				} else {
-					callCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-					err := r.call(callCtx, "turn/steer", map[string]any{
+				status := "declined"
+				if !r.cancelling {
+					id, err := r.sendRequest("turn/steer", map[string]any{
 						"threadId": r.thread, "expectedTurnId": r.turn, "clientUserMessageId": control.ID,
 						"input": []map[string]string{{"type": "text", "text": control.Text}},
 					}, nil)
-					cancel()
-					if err != nil {
-						var rejected *rpcError
-						if !errors.As(err, &rejected) {
-							return unknown(fmt.Errorf("steer confirmation was lost: %w", err)), false
-						}
-						u.Status = "declined"
+					if err == nil {
+						steers[id] = pendingSteer{entryID: control.ID, deadline: time.Now().Add(6 * time.Second)}
+						continue
 					}
+					status = "unknown"
 				}
-				if err := r.sink.Update(u); err != nil {
+				if err := updateSteer(control.ID, status); err != nil {
 					return unknown(err), false
 				}
 			case "cancel":
@@ -1744,6 +1752,15 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 				r.pending[control.ID] = p
 			}
 		case now := <-ticker.C:
+			for id, steer := range steers {
+				if !now.Before(steer.deadline) {
+					r.forgetRequest(id)
+					delete(steers, id)
+					if err := updateSteer(steer.entryID, "unknown"); err != nil {
+						return unknown(err), false
+					}
+				}
+			}
 			for id, approval := range r.pending {
 				if !approval.expires.IsZero() && !now.Before(approval.expires) {
 					if err := r.respondApproval(approval, "decline"); err != nil {
@@ -1765,6 +1782,20 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 					return agent.Result(domain.Interrupted, "Codex confirmed interruption."), false
 				}
 				return fail(r.readErr), false
+			}
+			if msg.Method == "" {
+				// An RPC reply settles only the steering entry. The turn keeps receiving events.
+				if steer, ok := steers[string(msg.ID)]; ok {
+					delete(steers, string(msg.ID))
+					status := "acknowledged"
+					if msg.Error != nil {
+						status = "declined"
+					}
+					if err := updateSteer(steer.entryID, status); err != nil {
+						return unknown(err), false
+					}
+				}
+				continue
 			}
 			outcome, err := r.handle(ctx, msg)
 			if err != nil {

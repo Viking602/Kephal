@@ -178,11 +178,6 @@ func runFakeACPServer() {
 			callNum := promptCount
 			promptMu.Unlock()
 			if callNum > 1 && (scenario == "steer" || scenario == "steer-double" || scenario == "steer-reject" || scenario == "steer-cancel") {
-				if scenario == "steer-reject" {
-					send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603, "message": "prompt already active"}})
-					steers <- fakeSteerReq{id: id, text: promptText}
-					continue
-				}
 				steers <- fakeSteerReq{id: id, text: promptText}
 				continue
 			}
@@ -215,10 +210,13 @@ func runFakeACPServer() {
 					send(map[string]any{"jsonrpc": "2.0", "id": s2.id, "result": map[string]any{"stopReason": "end_turn"}})
 					return
 				case "steer-reject":
-					<-steers
+					steer := <-steers
 					update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "call_1", "status": "completed", "rawOutput": map[string]any{"output": "hi\n", "exit_code": 0}})
 					update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Original finished cleanly."}})
 					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+					// Let the original result reach the turn loop before the rejected steer.
+					time.Sleep(50 * time.Millisecond)
+					send(map[string]any{"jsonrpc": "2.0", "id": steer.id, "error": map[string]any{"code": -32603, "message": "prompt already active"}})
 					return
 				case "steer-cancel":
 					s1 := <-steers
