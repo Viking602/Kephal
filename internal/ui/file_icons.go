@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -880,13 +879,11 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 		blockSpacing = 0.36
 		itemSpacing = 0.28
 		if spring && !tk.Dark {
-			textFg = ui.Hex("#646D7D")
-			strongFg = ui.Hex("#505968")
+			textFg = tk.TextTertiary
 			codeFg = ui.Hex("#4B6463")
 			codeBg = ui.RGBA(36, 179, 162, 0.065)
 		} else if spring && tk.Dark {
-			textFg = ui.Hex("#8E98B0")
-			strongFg = ui.Hex("#A4AEC6")
+			textFg = tk.TextTertiary
 			codeFg = ui.Hex("#84C6BD")
 			codeBg = ui.RGBA(79, 226, 205, 0.08)
 		} else {
@@ -901,14 +898,13 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 	quoteBarCol := tk.Border
 	ruleCol := tk.Border
 	if k := wallpaperTextContrastFactor(textClarity); k > 0 {
-		primaryInk, mutedInk, subtleInk, _ := wallpaperTextInkTargets(tk.Dark)
+		primaryInk, mutedInk, subtleInk := wallpaperTextInkTargets(spring, tk.Dark)
 		if muted {
 			// Deepen (Light) or brighten (Dark) muted thinking/reasoning narration ink cleanly
 			// with zero backing plates or chunky weights, keeping calm visual hierarchy.
-			textFg = textFg.Mix(mutedInk, k*0.96)
-			strongFg = strongFg.Mix(primaryInk, k*0.98)
+			textFg = textFg.Mix(subtleInk, k*0.94)
+			strongFg = strongFg.Mix(mutedInk, k*0.96)
 			codeFg = codeFg.Mix(mutedInk, k*0.72)
-			strongWeight = 520 + int(math.Round(float64(80*k)))
 		} else {
 			textFg = textFg.Mix(primaryInk, k)
 			strongFg = strongFg.Mix(primaryInk, k)
@@ -1087,9 +1083,6 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
 					if !reduceMotion {
 						hdr.Transition(ui.ElementTransition{Duration: 150 * time.Millisecond})
-						if hdr.Pressed() {
-							hdr.Scale(0.988, 0.988)
-						}
 					}
 					if hdr.Hovered() {
 						hdr.Background(tk.FillTertiary)
@@ -1433,9 +1426,6 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						if pill.Hovered() {
 							pill.Background(tk.FillTertiary)
 						}
-						if !reduceMotion && pill.Pressed() {
-							pill.Scale(0.96, 0.96)
-						}
 					}
 					pill.Children(func() {
 						ic := kubai.Image()
@@ -1590,7 +1580,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				hdr.Children(func() {
 					// Antique brass gold dot (v2 Light Porcelain Code Header)
 					ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(ui.Hex("#B8904C")).Shrink(0)
-					ui.Text(c, langLabel).Font(codeFont).FontSize(11).FontWeight(560).TextColor(ui.Hex("#515A6A")).SingleLine()
+					ui.Text(c, langLabel).Font(codeFont).FontSize(11).FontWeight(560).TextColor(tk.TextSecondary).SingleLine()
 					ui.Spacer(c)
 					copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
 					copyBtn := ui.ButtonBase(c).Label(s.tr("Copy")).Height(22).Padding(0, 7).Gap(4).Radius(5).

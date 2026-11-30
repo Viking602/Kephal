@@ -343,12 +343,12 @@ func (s *desktop) settingsOrchestratorRows(c *ui.Context, p palette, rt string, 
 						} else {
 							pill.Background(ui.Transparent).Border(1, ui.Transparent)
 						}
-						fg, fw := p.TextMuted, 500
+						fg := p.TextMuted
 						if active {
-							fg, fw = p.Text, 600
+							fg = p.Text
 						}
 						pill.Children(func() {
-							ui.Text(c, lbl).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+							emphasizedText(c, lbl, 11.5, 500, fg, active).SingleLine()
 						}).OnClick(func() {
 							nextE := resolvedEff
 							if nextLevels := s.pickerEffortsForModel(rt, cid); len(nextLevels) > 0 && !slices.Contains(nextLevels, nextE) {

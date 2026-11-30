@@ -684,11 +684,7 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 							row.Children(func() {
 								projectBadge(c, item, p.Dark, 18)
 								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									weight := 490
-									if sel {
-										weight = 600
-									}
-									ui.Text(c, item.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Ellipsis("…")
+									emphasizedText(c, item.Name, 12.5, 490, p.Text, sel).SingleLine().Ellipsis("…")
 									if item.Path != "" {
 										ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 									}
@@ -794,12 +790,12 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 							tb := ui.ButtonBase(c.Key("icon-tab-" + key)).Label(label).
 								Grow(1).Basis(0).Height(26).Radius(6).Center().Cursor(ui.CursorPointer)
 							styleGlassOptionRow(tb, p, active, tb.Hovered())
-							fg, wt := p.TextMuted, 500
+							fg := p.TextMuted
 							if active {
-								fg, wt = p.Accent, 600
+								fg = p.Accent
 							}
 							tb.Children(func() {
-								ui.Text(c, label).FontSize(12).FontWeight(wt).TextColor(fg).SingleLine()
+								emphasizedText(c, label, 12, 500, fg, active).SingleLine()
 							}).OnClick(onClick)
 						}
 						tabBtn("mono", s.tr("Monogram"), curKind != "lucide", func() {

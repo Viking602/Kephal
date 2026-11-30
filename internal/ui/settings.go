@@ -304,12 +304,12 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 							} else {
 								btn.BorderWidth(0, 0, 2, 0).BorderColor(ui.Transparent)
 							}
-							txtCol, weight := p.TextMuted, 500
+							txtCol := p.TextMuted
 							if active {
-								txtCol, weight = p.Text, 600
+								txtCol = p.Text
 							}
 							btn.Children(func() {
-								ui.Text(c, tb.label).FontSize(12.5).FontWeight(weight).TextColor(txtCol).SingleLine()
+								emphasizedText(c, tb.label, 12.5, 500, txtCol, active).SingleLine()
 							}).OnClick(func() {
 								s.settingsTab = tb.idx
 								if tb.idx == 4 {
@@ -566,14 +566,14 @@ func settingsGlassSegmented(c *ui.Context, p palette, keyPrefix string, labels [
 				btn.Border(1, ui.Transparent)
 			}
 			btn.Children(func() {
-				col, fw := p.TextMuted, 500
+				col := p.TextMuted
 				if active {
-					col, fw = p.Accent, 620
+					col = p.Accent
 					if !p.Nebula {
 						col = p.Text
 					}
 				}
-				ui.Text(c, lbl).FontSize(11).FontWeight(fw).TextColor(col).SingleLine()
+				emphasizedText(c, lbl, 11, 500, col, active).SingleLine()
 			}).OnClick(func() {
 				if onChange != nil {
 					onChange(mIdx)
@@ -669,7 +669,6 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 						btn.Children(func() {
 							iconColor := p.IconMuted
 							textColor := p.TextMuted
-							weight := 500
 							if active {
 								if p.Nebula {
 									iconColor = p.Accent
@@ -677,10 +676,9 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 									iconColor = p.Text
 								}
 								textColor = p.Text
-								weight = 620
 							}
 							ui.Icon(c, entry.icon).FontSize(15).TextColor(iconColor).Shrink(0)
-							ui.Text(c, entry.label).FontSize(13).FontWeight(weight).TextColor(textColor).SingleLine().Grow(1).MinWidth(0)
+							emphasizedText(c, entry.label, 13, 500, textColor, active).SingleLine().Grow(1).MinWidth(0)
 							if entry.meta != "" {
 								metaCol := p.TextSubtle
 								if active && p.Nebula {

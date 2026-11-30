@@ -398,11 +398,7 @@ func (s *desktop) modelSelectorPill(
 						styleGlassOptionRow(row, p, selected, row.Hovered())
 						row.Children(func() {
 							modelLogo(c, runtimeID, info.ID, 15)
-							weight := 500
-							if selected {
-								weight = 620
-							}
-							ui.Text(c, info.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							emphasizedText(c, info.Name, 12.5, 500, p.Text, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 						}).OnClick(func() {
 							*open = false
 							if onSelect != nil {
@@ -942,9 +938,7 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 						}
 					}
 					fg := p.TextMuted
-					fw := 480
 					if isCur {
-						fw = 650
 						if step == domain.EffortUltra {
 							fg = p.Accent2
 							stepBtn.Background(p.Accent2.Alpha(0.12))
@@ -956,7 +950,7 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 						fg = p.Text
 					}
 					stepBtn.Children(func() {
-						ui.Text(c, stepLbl).FontSize(stepFontSize).FontWeight(fw).TextColor(fg).SingleLine()
+						emphasizedText(c, stepLbl, stepFontSize, 480, fg, isCur).SingleLine()
 					}).OnClick(func() {
 						if !locked && onChange != nil && step != activeLevel {
 							onChange(step)
@@ -1717,17 +1711,15 @@ func (s *desktop) effortSliderControl(
 						}
 					}
 					fg := p.TextSubtle
-					weight := 480
 					if isCur {
 						if stepLvl == domain.EffortUltra {
 							fg = ultraAccentColor(p.Dark)
 						} else {
 							fg = p.Accent
 						}
-						weight = 650
 					}
 					tick.Children(func() {
-						ui.Text(c, s.effortLabel(stepLvl)).FontSize(11).FontWeight(weight).TextColor(fg).SingleLine()
+						emphasizedText(c, s.effortLabel(stepLvl), 11, 480, fg, isCur).SingleLine()
 					}).OnClick(func() {
 						if stepLvl != activeLevel && onChange != nil {
 							onChange(stepLvl)
@@ -1863,11 +1855,7 @@ func (s *desktop) unifiedModelSelectorPill(
 							}
 							row.Children(func() {
 								modelLogo(c, rt, info.ID, 15)
-								weight := 500
-								if selected {
-									weight = 620
-								}
-								ui.Text(c, info.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								emphasizedText(c, info.Name, 12.5, 500, p.Text, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 							}).OnClick(func() {
 								*open = false
 								if onSelect != nil {
@@ -2123,15 +2111,11 @@ func (s *desktop) speedTierPill(
 					}
 					ui.Icon(c, optIcon).FontSize(14).TextColor(icCol).Shrink(0)
 					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						weight := 540
-						if selected {
-							weight = 630
-						}
 						txtCol := p.Text
 						if selected && opt.tier != domain.TierStandard {
 							txtCol = optFg
 						}
-						ui.Text(c, opt.label).FontSize(12.5).FontWeight(weight).TextColor(txtCol).SingleLine()
+						emphasizedText(c, opt.label, 12.5, 540, txtCol, selected).SingleLine()
 						ui.Text(c, opt.desc).FontSize(11).LineHeight(1.35).TextColor(p.TextMuted)
 					})
 					if selected {
@@ -2254,11 +2238,7 @@ func (s *desktop) permissionModeList(
 					ui.Icon(c, permissionModeIcon(opt)).FontSize(13).TextColor(icCol)
 				})
 				ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-					weight := 530
-					if selected {
-						weight = 620
-					}
-					ui.Text(c, s.permissionModeFullLabel(opt)).FontSize(12).FontWeight(weight).TextColor(p.Text).SingleLine()
+					emphasizedText(c, s.permissionModeFullLabel(opt), 12, 530, p.Text, selected).SingleLine()
 					ui.Text(c, s.permissionModeShortDesc(opt)).FontSize(11).LineHeight(1.32).TextColor(p.TextMuted)
 				})
 				if selected {
@@ -2408,15 +2388,11 @@ func (s *desktop) composerSpeedToolbarBtn(
 					}
 					ui.Icon(c, optIcon).FontSize(13).TextColor(icCol).Shrink(0)
 					ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-						w := 520
-						if selected {
-							w = 620
-						}
 						txtCol := p.Text
 						if selected && opt.tier != domain.TierStandard {
 							txtCol = optFg
 						}
-						ui.Text(c, opt.label).FontSize(12).FontWeight(w).TextColor(txtCol).SingleLine()
+						emphasizedText(c, opt.label, 12, 520, txtCol, selected).SingleLine()
 						if sub := s.speedMenuSubtitle(opt); sub != "" {
 							ui.Text(c, sub).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 						}

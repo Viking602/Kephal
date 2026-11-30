@@ -315,24 +315,8 @@ func shortWorkspaceLabel(branch, projName, fallback string) string {
 func applyGlassButtonMotion(el ui.Element, p palette, reduceMotion, iconOnly bool) ui.Element {
 	if !reduceMotion {
 		el.Transition(p.Transition)
-		if el.Pressed() {
-			if iconOnly {
-				el.Scale(0.92, 0.92)
-			} else {
-				el.Scale(0.965, 0.965)
-			}
-		}
-	}
-	return el
-}
-
-func applyRowMotion(el ui.Element, p palette, reduceMotion bool) ui.Element {
-	if !reduceMotion {
-		el.Transition(p.Transition)
-		if el.Pressed() {
-			el.Scale(0.986, 0.986)
-		} else if el.Hovered() {
-			el.Translate(2, 0)
+		if iconOnly && el.Pressed() {
+			el.Scale(0.92, 0.92)
 		}
 	}
 	return el
@@ -744,7 +728,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 								} else {
 									ui.Icon(c, meta.icon()).FontSize(12.5).TextColor(iconColor).Shrink(0)
 								}
-								title := ui.Text(c.Key("ws-tab-title-"+key), label).FontSize(12).FontWeight(500).TextColor(fg).
+								title := emphasizedText(c.Key("ws-tab-title-"+key), label, 12, 500, fg, active).
 									SingleLine().MinWidth(0).Shrink(1).Ellipsis("…")
 								if idx == wsPageBrowser {
 									title.MaxWidth(128)
@@ -927,7 +911,7 @@ func (s *desktop) workspaceLauncher(c *ui.Context, p palette, t domain.Thread, p
 					row := ui.ButtonBase(c.Key("ws-launch-"+key)).Label(title).
 						FillWidth().MinHeight(54).Padding(10, 12).Gap(13).Radius(11).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer)
-					applyRowMotion(row, p, reduceMotion)
+					applyGlassButtonMotion(row, p, reduceMotion, false)
 					hovered := row.Hovered()
 					if hovered {
 						row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypassGlass)).
@@ -1260,10 +1244,8 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 					cb := ui.ButtonBase(c.Key("crumb-"+cr.path)).Label(cr.label).Disabled(isLast).
 						Height(22).Padding(0, 5).Radius(5).AlignItems(ui.Center).Transition(p.Transition)
 					fg := p.TextMuted
-					fw := 460
 					if isLast {
 						fg = p.Text
-						fw = 580
 					} else {
 						cb.Cursor(ui.CursorPointer)
 						if cb.Hovered() {
@@ -1272,7 +1254,7 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 						}
 					}
 					cb.Children(func() {
-						ui.Text(c, cr.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine().Ellipsis("…")
+						emphasizedText(c, cr.label, 11.5, 460, fg, isLast).SingleLine().Ellipsis("…")
 					}).OnClick(func() {
 						pv.fileFilter = ""
 						s.loadFiles(t.ID, cr.path)
@@ -1634,36 +1616,32 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 					Height(22).Padding(0, 8).Gap(4).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 				applyGlassButtonMotion(prevBtn, p, reduceMotion, false)
 				pFg := p.TextMuted
-				pW := 490
 				if pv.mdPreview {
 					prevBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
 						Border(1, floatingDockGlassBorder(p))
 					pFg = p.Accent
-					pW = 600
 				} else if prevBtn.Hovered() {
 					prevBtn.Background(p.SurfaceHover.Alpha(0.55))
 				}
 				prevBtn.Children(func() {
 					ui.Icon(c, kubai.Eye()).FontSize(11.5).TextColor(pFg).Shrink(0)
-					ui.Text(c, s.tr("Preview")).FontSize(11).FontWeight(pW).TextColor(pFg).SingleLine()
+					emphasizedText(c, s.tr("Preview"), 11, 490, pFg, pv.mdPreview).SingleLine()
 				}).OnClick(func() { pv.mdPreview = true })
 
 				srcBtn := ui.ButtonBase(c.Key("ws-md-mode-source")).Label(s.tr("Source")).
 					Height(22).Padding(0, 8).Gap(4).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 				applyGlassButtonMotion(srcBtn, p, reduceMotion, false)
 				sFg := p.TextMuted
-				sW := 490
 				if !pv.mdPreview {
 					srcBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
 						Border(1, floatingDockGlassBorder(p))
 					sFg = p.Text
-					sW = 600
 				} else if srcBtn.Hovered() {
 					srcBtn.Background(p.SurfaceHover.Alpha(0.55))
 				}
 				srcBtn.Children(func() {
 					ui.Icon(c, kubai.Code()).FontSize(11.5).TextColor(sFg).Shrink(0)
-					ui.Text(c, s.tr("Source")).FontSize(11).FontWeight(sW).TextColor(sFg).SingleLine()
+					emphasizedText(c, s.tr("Source"), 11, 490, sFg, !pv.mdPreview).SingleLine()
 				}).OnClick(func() { pv.mdPreview = false })
 			})
 		}
@@ -1960,13 +1938,11 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						uBtn.Background(p.SurfaceHover)
 					}
 					uCol := p.TextMuted
-					uW := 500
 					if !s.prefs.DiffSplit {
 						uCol = p.Text
-						uW = 620
 					}
 					uBtn.Children(func() {
-						ui.Text(c, s.tr("Unified")).FontSize(11).FontWeight(uW).TextColor(uCol).SingleLine()
+						emphasizedText(c, s.tr("Unified"), 11, 500, uCol, !s.prefs.DiffSplit).SingleLine()
 					}).OnClick(func() { s.prefs.DiffSplit = false })
 
 					sBtn := ui.ButtonBase(c.Key("diff-mode-split")).Label(s.tr("Split diff")).
@@ -1977,13 +1953,11 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						sBtn.Background(p.SurfaceHover)
 					}
 					sCol := p.TextMuted
-					sW := 500
 					if s.prefs.DiffSplit {
 						sCol = p.Text
-						sW = 620
 					}
 					sBtn.Children(func() {
-						ui.Text(c, s.tr("Side by side")).FontSize(11).FontWeight(sW).TextColor(sCol).SingleLine()
+						emphasizedText(c, s.tr("Side by side"), 11, 500, sCol, s.prefs.DiffSplit).SingleLine()
 					}).OnClick(func() { s.prefs.DiffSplit = true })
 				})
 			} else {

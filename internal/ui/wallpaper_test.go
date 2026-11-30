@@ -665,7 +665,7 @@ func TestWallpaperTextClarityOpticalAndReadability(t *testing.T) {
 		}
 
 		// With wallpaper present, foreground ink tokens AND muted Markdown narration deepen
-		// (Light) or brighten (Dark) strongly and monotonically across 0% -> 50% -> 100%.
+		// (Light) or brighten (Dark) steadily across 0% -> 50% -> 100%.
 		wp := presetWallpaperBitmap("alpine-dusk", true)
 		p0 := base
 		p0.Wallpaper = wp
@@ -686,40 +686,22 @@ func TestWallpaperTextClarityOpticalAndReadability(t *testing.T) {
 		mdMain0 := chatMarkdownThemeForClarity(&tk, true, false, 14, 1.64, "", "", 0)
 		mdMain100 := chatMarkdownThemeForClarity(&tk, true, false, 14, 1.64, "", "", 1.0)
 
-		if dark {
-			if !(colorLuma(c50.TextMuted) > colorLuma(c0.TextMuted)+30 && colorLuma(c100.TextMuted) > colorLuma(c50.TextMuted)+18 && colorLuma(c100.TextMuted) >= 240) {
-				t.Fatalf("dark mode expected TextMuted luma to brighten strongly: 0%%=%.1f 50%%=%.1f 100%%=%.1f",
-					colorLuma(c0.TextMuted), colorLuma(c50.TextMuted), colorLuma(c100.TextMuted))
+		for name, levels := range map[string][3]ui.Color{
+			"main":      {c0.Text, c50.Text, c100.Text},
+			"secondary": {c0.TextMuted, c50.TextMuted, c100.TextMuted},
+			"metadata":  {c0.TextSubtle, c50.TextSubtle, c100.TextSubtle},
+			"reasoning": {mdMuted0.Text, mdMuted50.Text, mdMuted100.Text},
+		} {
+			before, middle, after := colorLuma(levels[0]), colorLuma(levels[1]), colorLuma(levels[2])
+			if (dark && !(before < middle && middle < after)) || (!dark && !(before > middle && middle > after)) {
+				t.Errorf("dark=%t %s ink did not gain contrast steadily: %.1f -> %.1f -> %.1f", dark, name, before, middle, after)
 			}
-			if !(colorLuma(c50.TextSubtle) > colorLuma(c0.TextSubtle)+45 && colorLuma(c100.TextSubtle) > colorLuma(c50.TextSubtle)+25 && colorLuma(c100.TextSubtle) >= 224) {
-				t.Fatalf("dark mode expected TextSubtle luma to brighten strongly: 0%%=%.1f 50%%=%.1f 100%%=%.1f",
-					colorLuma(c0.TextSubtle), colorLuma(c50.TextSubtle), colorLuma(c100.TextSubtle))
+			if after < 25 || after > 246 {
+				t.Errorf("dark=%t %s ink at maximum clarity is outside the reading palette: %.1f", dark, name, after)
 			}
-			if !(colorLuma(c100.Text) >= 254.5 && colorLuma(mdMain100.Text) >= 254.5 && colorLuma(mdMain100.Text) > colorLuma(mdMain0.Text)) {
-				t.Fatalf("dark mode expected 100%% primary ink to reach pure white: pal=%.1f md0=%.1f md100=%.1f",
-					colorLuma(c100.Text), colorLuma(mdMain0.Text), colorLuma(mdMain100.Text))
-			}
-			if !(colorLuma(mdMuted50.Text) > colorLuma(mdMuted0.Text)+40 && colorLuma(mdMuted100.Text) > colorLuma(mdMuted50.Text)+25 && colorLuma(mdMuted100.Text) >= 235) {
-				t.Fatalf("dark mode expected muted reasoning narration ink to brighten strongly: 0%%=%.1f 50%%=%.1f 100%%=%.1f",
-					colorLuma(mdMuted0.Text), colorLuma(mdMuted50.Text), colorLuma(mdMuted100.Text))
-			}
-		} else {
-			if !(colorLuma(c50.TextMuted) < colorLuma(c0.TextMuted)-35 && colorLuma(c100.TextMuted) < colorLuma(c50.TextMuted)-20 && colorLuma(c100.TextMuted) <= 16) {
-				t.Fatalf("light mode expected TextMuted luma to darken strongly: 0%%=%.1f 50%%=%.1f 100%%=%.1f",
-					colorLuma(c0.TextMuted), colorLuma(c50.TextMuted), colorLuma(c100.TextMuted))
-			}
-			if !(colorLuma(c50.TextSubtle) < colorLuma(c0.TextSubtle)-40 && colorLuma(c100.TextSubtle) < colorLuma(c50.TextSubtle)-22 && colorLuma(c100.TextSubtle) <= 28) {
-				t.Fatalf("light mode expected TextSubtle luma to darken strongly: 0%%=%.1f 50%%=%.1f 100%%=%.1f",
-					colorLuma(c0.TextSubtle), colorLuma(c50.TextSubtle), colorLuma(c100.TextSubtle))
-			}
-			if !(colorLuma(c100.Text) <= 0.5 && colorLuma(mdMain100.Text) <= 0.5 && colorLuma(mdMain100.Text) < colorLuma(mdMain0.Text)) {
-				t.Fatalf("light mode expected 100%% primary ink to reach jet black: pal=%.1f md0=%.1f md100=%.1f",
-					colorLuma(c100.Text), colorLuma(mdMain0.Text), colorLuma(mdMain100.Text))
-			}
-			if !(colorLuma(mdMuted50.Text) < colorLuma(mdMuted0.Text)-45 && colorLuma(mdMuted100.Text) < colorLuma(mdMuted50.Text)-25 && colorLuma(mdMuted100.Text) <= 18) {
-				t.Fatalf("light mode expected muted reasoning narration ink to darken strongly: 0%%=%.1f 50%%=%.1f 100%%=%.1f",
-					colorLuma(mdMuted0.Text), colorLuma(mdMuted50.Text), colorLuma(mdMuted100.Text))
-			}
+		}
+		if mdMain0.Text != c0.Text || mdMain100.Text != c100.Text {
+			t.Fatal("body Markdown and native text use different ink at the same clarity")
 		}
 	}
 
@@ -762,7 +744,7 @@ func TestWallpaperTextClarityOpticalAndReadability(t *testing.T) {
 				{Seq: 1, ID: "cl-in-1", RunID: "r-clar", Kind: "input", Title: "User", Text: "清晰壁纸下测试纯文字颜色深度调节（无玻璃背景板）"},
 				{Seq: 2, ID: "cl-tool-1", RunID: "r-clar", Kind: "tool", Title: "read_file", Status: "completed", Text: "internal/ui/wallpaper.go", StartedAt: now.Add(-110 * time.Second), EndedAt: now.Add(-108 * time.Second)},
 				{Seq: 3, ID: "cl-reason-1", RunID: "r-clar", Kind: "reasoning", Title: "Thinking", Status: "completed", StartedAt: now.Add(-105 * time.Second), EndedAt: now.Add(-57 * time.Second), Text: "思考过程旁白与工具摘要不再叠加额外的毛玻璃底板，而是直接通过加深前景墨色深度来提升清晰壁纸下的阅读锐度。"},
-				{Seq: 4, ID: "cl-asst-1", RunID: "r-clar", Kind: "assistant", Title: "Codex", Status: "completed", Text: "### 纯字色深度调节验证\n\n- [wallpaper.go](internal/ui/wallpaper.go) — 移除正文、思考块与工具条背后的局部玻璃背景板，保持通透无遮挡的对话画布。\n- 拖动「文字清晰度」滑块（`0%` → `50%` → `100%`）仅增强前景文字、思考旁白、元信息与图标的颜色深度，浅色趋向纯黑墨色，深色趋向明亮纯白。"},
+				{Seq: 4, ID: "cl-asst-1", RunID: "r-clar", Kind: "assistant", Title: "Codex", Status: "completed", Text: "### 纯字色深度调节验证\n\n- [wallpaper.go](internal/ui/wallpaper.go) — 移除正文、思考块与工具条背后的局部玻璃背景板，保持通透无遮挡的对话画布。\n- 拖动「文字清晰度」滑块（`0%` → `50%` → `100%`）仅增强前景文字、思考旁白、元信息与图标的颜色深度，浅色加深为柔和的蓝灰，深色提亮为暖灰。"},
 			}
 
 			imported, err := s.importCustomWallpaperFile(scenicPath)
@@ -811,16 +793,16 @@ func TestWallpaperTextClarityOpticalAndReadability(t *testing.T) {
 				darkest0 := minRegionLuma(img0, 440, 180, 1000, 560)
 				darkest50 := minRegionLuma(img50, 440, 180, 1000, 560)
 				darkest100 := minRegionLuma(img100, 440, 180, 1000, 560)
-				if !(darkest50 < darkest0-8 && darkest100 < darkest50-4 && darkest100 < 20) {
-					t.Fatalf("light mode expected foreground glyph ink to deepen strongly (minLuma 0%%=%.1f 50%%=%.1f 100%%=%.1f)",
+				if !(darkest100 < darkest50 && darkest50 < darkest0) {
+					t.Fatalf("light mode expected foreground glyph ink to deepen (minLuma 0%%=%.1f 50%%=%.1f 100%%=%.1f)",
 						darkest0, darkest50, darkest100)
 				}
 			} else {
 				brightest0 := maxRegionLuma(img0, 440, 180, 1000, 560)
 				brightest50 := maxRegionLuma(img50, 440, 180, 1000, 560)
 				brightest100 := maxRegionLuma(img100, 440, 180, 1000, 560)
-				if !(brightest50 > brightest0+6 && brightest100 > brightest50+4 && brightest100 > 240) {
-					t.Fatalf("dark mode expected foreground glyph ink to brighten strongly (maxLuma 0%%=%.1f 50%%=%.1f 100%%=%.1f)",
+				if !(brightest100 > brightest50 && brightest50 > brightest0) {
+					t.Fatalf("dark mode expected foreground glyph ink to brighten (maxLuma 0%%=%.1f 50%%=%.1f 100%%=%.1f)",
 						brightest0, brightest50, brightest100)
 				}
 			}

@@ -1381,15 +1381,13 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 					btn := ui.ButtonBase(c.Key(k)).Label(label).Height(20).Padding(0, 4).Radius(4).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 					fg := p.TextSubtle
-					fw := 500
 					if active {
 						fg = p.Text
-						fw = 620
 					} else if btn.Hovered() {
 						fg = p.TextMuted
 					}
 					btn.Children(func() {
-						ui.Text(c, label).FontSize(11).FontWeight(fw).TextColor(fg).SingleLine()
+						emphasizedText(c, label, 11, 500, fg, active).SingleLine()
 					}).OnClick(onClick)
 				}
 				if showErrFilter {

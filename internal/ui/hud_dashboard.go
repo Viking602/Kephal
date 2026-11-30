@@ -1033,13 +1033,13 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 							Height(24).Padding(0, 10).Gap(4.5).Radius(999).Shrink(0).
 							AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
 							Transition(p.Transition)
-						fg, fw := p.TextMuted, 500
+						fg := p.TextMuted
 						if active {
 							pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.36))
 							if !p.Dark {
 								pill.Shadow(0, 1, 5, 0, p.PrimaryFill.Alpha(0.10))
 							}
-							fg, fw = p.Accent, 620
+							fg = p.Accent
 							if !p.Nebula {
 								fg = p.Text
 							}
@@ -1057,7 +1057,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 									runtimeLogo(c, rtID, 13)
 								}
 							}
-							ui.Text(c, display).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+							emphasizedText(c, display, 11.5, 500, fg, active).SingleLine()
 						}).OnClick(func() {
 							s.usagePinnedQuotaRT = rtID
 							s.usageSchedDayFilter = 0
@@ -1120,13 +1120,13 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 					dayCard.Children(func() {
 						// Day header: Weekday + MM/DD
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
-							wkCol, wkWeight := p.TextSubtle, 500
+							wkCol := p.TextSubtle
 							if isToday || isPinned {
-								wkCol, wkWeight = p.Accent, 640
+								wkCol = p.Accent
 							} else if hasEv {
-								wkCol, wkWeight = p.Text, 600
+								wkCol = p.Text
 							}
-							ui.Text(c, wk).FontSize(11).FontWeight(wkWeight).TextColor(wkCol).SingleLine()
+							emphasizedText(c, wk, 11, 500, wkCol, isToday || isPinned || hasEv).SingleLine()
 							if !narrow {
 								ui.Text(c, md).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 							}
@@ -1298,13 +1298,10 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 
 						// 4. Right-aligned countdown
 						etaCol := p.TextMuted
-						etaWeight := 520
 						if item.Imminent {
 							etaCol = p.Accent
-							etaWeight = 620
 						}
-						ui.Text(c, item.EtaShort).MinWidth(98).TextAlign(ui.End).FontSize(11.5).FontWeight(etaWeight).
-							FontFeatures("tnum").TextColor(etaCol).SingleLine().Shrink(0)
+						emphasizedText(c, item.EtaShort, 11.5, 520, etaCol, item.Imminent).MinWidth(98).TextAlign(ui.End).FontFeatures("tnum").SingleLine().Shrink(0)
 					})
 				}
 			})

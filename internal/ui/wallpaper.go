@@ -1046,11 +1046,17 @@ func wallpaperTextContrastFactor(clarity float32) float32 {
 	return float32(math.Pow(float64(c), 0.72))
 }
 
-func wallpaperTextInkTargets(dark bool) (primary, muted, subtle, icon ui.Color) {
+func wallpaperTextInkTargets(spring, dark bool) (primary, muted, subtle ui.Color) {
 	if dark {
-		return ui.Hex("#FFFFFF"), ui.Hex("#F6F8FF"), ui.Hex("#E4EAF8"), ui.Hex("#EAF0FC")
+		if spring {
+			return ui.Hex("#F0EFE8"), ui.Hex("#CDD5E4"), ui.Hex("#BAC5DB")
+		}
+		return ui.Hex("#F1EDF9"), ui.Hex("#D9D0EE"), ui.Hex("#C8BFDF")
 	}
-	return ui.Hex("#000000"), ui.Hex("#06080D"), ui.Hex("#0F141E"), ui.Hex("#0B0F18")
+	if spring {
+		return ui.Hex("#20252E"), ui.Hex("#364052"), ui.Hex("#444F62")
+	}
+	return ui.Hex("#211C35"), ui.Hex("#3C3453"), ui.Hex("#483F61")
 }
 
 // applyWallpaperTextContrast deepens/brightens foreground typography, icon, and semantic
@@ -1061,12 +1067,12 @@ func applyWallpaperTextContrast(p palette) palette {
 		return p
 	}
 	k := wallpaperTextContrastFactor(p.WallpaperTextClarity)
-	primary, muted, subtle, icon := wallpaperTextInkTargets(p.Dark)
+	primary, muted, subtle := wallpaperTextInkTargets(p.Spring, p.Dark)
 
 	p.Text = p.Text.Mix(primary, k)
 	p.TextMuted = p.TextMuted.Mix(muted, k*0.96)
 	p.TextSubtle = p.TextSubtle.Mix(subtle, k*0.94)
-	p.IconMuted = p.IconMuted.Mix(icon, k*0.92)
+	p.IconMuted = p.IconMuted.Mix(subtle, k*0.92)
 	p.MultiplierText = p.MultiplierText.Mix(subtle, k*0.88)
 
 	// Modestly deepen (Light) or brighten (Dark) semantic foreground text & icon accents

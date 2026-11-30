@@ -871,11 +871,7 @@ func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p 
 		if it.Icon != nil {
 			ui.Icon(c, it.Icon).FontSize(13.5).TextColor(icFg).Shrink(0)
 		}
-		wt := 500
-		if active && !it.Danger {
-			wt = 560
-		}
-		ui.Text(c, it.Label).FontSize(12.5).FontWeight(wt).TextColor(fg).
+		emphasizedText(c, it.Label, 12.5, 500, fg, active && !it.Danger).
 			SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 		if it.Extra != "" {
 			ui.Text(c, it.Extra).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)

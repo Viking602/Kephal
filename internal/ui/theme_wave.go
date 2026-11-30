@@ -65,9 +65,8 @@ func maxCornerDist(ox, oy, w, h float32) float32 {
 	return float32(math.Hypot(float64(dx), float64(dy)))
 }
 
-// renderThemeRevealWave draws the 100% GPU-native expanding circular Light <-> Dark
-// transition overlay (zero CPU path rasterization, zero CapturePage PNG encode/decode)
-// on top of the live new-theme root without blocking pointer input (PassThrough).
+// renderThemeRevealWave animates the wallpaper behind the live interface.
+// Editors and controls can immediately paint the new palette at full opacity.
 func (s *desktop) renderThemeRevealWave(c *ui.Context, p palette, winW, winH float32) {
 	if !s.themeWave.active || winW <= 0 || winH <= 0 {
 		return
@@ -118,7 +117,7 @@ func (s *desktop) renderThemeRevealWave(c *ui.Context, p palette, winW, winH flo
 
 	fromPal := s.themeWave.fromPalette
 	ui.Box(c.Key("theme-reveal-old")).Absolute().Top(0).Left(0).Width(winW).Height(winH).
-		PassThrough().MaskRadialGradient(ui.RadialGradient{
+		ZIndex(-1).IgnoreInput(true).MaskRadialGradient(ui.RadialGradient{
 		Center: ui.Point{X: cx, Y: cy},
 		Radius: rMax,
 		Stops:  stops,
@@ -139,7 +138,7 @@ func (s *desktop) renderThemeRevealWave(c *ui.Context, p palette, winW, winH flo
 		ringInner := clampF32((curR-2.2)/outerR, innerGlow+0.001, 0.985)
 		ringPeak := clampF32(curR/outerR, ringInner+0.0005, 0.995)
 		ui.Box(c.Key("theme-reveal-ring")).Absolute().Top(0).Left(0).Width(winW).Height(winH).
-			PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
+			ZIndex(-1).IgnoreInput(true).Draw(func(pt *ui.Painter, r ui.Rect) {
 			pt.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: cx, Y: cy},
 				Radius: outerR,

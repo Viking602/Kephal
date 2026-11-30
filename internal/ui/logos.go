@@ -308,7 +308,7 @@ func lobeBtn(c *ui.Context, p palette, key, label string, o btnOpts) ui.Element 
 		b.Opacity(0.45).Cursor(ui.CursorNotAllowed)
 	} else if !c.Preferences().ReduceMotion {
 		b.Transition(p.Transition)
-		if b.Pressed() {
+		if b.Pressed() && label == "" {
 			b.Scale(0.965, 0.965)
 		}
 	}

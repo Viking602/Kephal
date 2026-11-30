@@ -844,13 +844,11 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 							Height(22).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer)
 						styleGlassOptionRow(b, p, selected, b.Hovered())
 						txtCol := p.TextMuted
-						weight := 500
 						if selected {
 							txtCol = p.Accent
-							weight = 600
 						}
 						b.Children(func() {
-							ui.Text(c, tab.label).FontSize(11).FontWeight(weight).TextColor(txtCol).SingleLine()
+							emphasizedText(c, tab.label, 11, 500, txtCol, selected).SingleLine()
 						}).OnClick(func() {
 							if menu.manualOpen {
 								menu.manualTab = tab.id

@@ -811,7 +811,7 @@ func (s *desktop) browserToolbar(c *ui.Context, p palette, t domain.Thread, v *b
 					Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).
 					FocusRing(false).Label(s.tr("Address bar")).
 					Placeholder(s.tr("Search or enter web address")).
-					PlaceholderColor(cp.navIcon.Alpha(0.86)).
+					PlaceholderColor(p.TextSubtle).
 					OnSubmit(func() {
 						v.menuOpen = false
 						v.library.page = ""
@@ -1171,7 +1171,7 @@ func (s *desktop) browserNewTabPage(c *ui.Context, p palette, t domain.Thread, v
 				Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false).
 				Label(s.tr("Search or enter web address")).
 				Placeholder(s.tr("Search or enter web address")).
-				PlaceholderColor(p.TextSubtle.Alpha(0.75)).
+				PlaceholderColor(p.TextSubtle).
 				OnSubmit(func() { goURL(v.ntpDraft) })
 			if strings.TrimSpace(v.ntpDraft) != "" {
 				s.browserIconButton(c, p, "browser-ntp-go", s.tr("Go"), kubai.ArrowRight(), false, true,

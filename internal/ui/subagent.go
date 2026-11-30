@@ -2080,13 +2080,11 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 									Cursor(ui.CursorPointer)
 								applyGlassButtonMotion(tab, p, reduceMotion, false)
 								fg := p.TextMuted
-								fw := 520
 								if isSel {
 									tab.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
 										Border(1, floatingDockGlassBorder(p)).
 										Shadow(0, 1, 6, 0, floatingDockGlassShadow(p))
 									fg = p.Text
-									fw = 600
 								} else if tab.Hovered() {
 									tab.Background(p.SurfaceHover.Alpha(0.55)).Border(1, ui.Transparent)
 									fg = p.Text
@@ -2109,8 +2107,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 									} else {
 										ui.Box(c).Size(5.5, 5.5).Radius(3).Background(dotCol).Shrink(0)
 									}
-									ui.Text(c, truncateInline(subagentDisplayName(tabItem.Info), 18)).FontSize(11.5).FontWeight(fw).
-										TextColor(fg).SingleLine()
+									emphasizedText(c, truncateInline(subagentDisplayName(tabItem.Info), 18), 11.5, 520, fg, isSel).SingleLine()
 								}).OnClick(func() {
 									s.selectedSubagentID = tabItem.Entry.ID
 								})

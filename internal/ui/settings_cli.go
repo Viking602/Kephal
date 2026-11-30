@@ -666,11 +666,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 									dotCol = p.Accent
 								}
 								ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-								fw := 540
-								if selected {
-									fw = 640
-								}
-								ui.Text(c, name).FontSize(12.5).FontWeight(fw).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								emphasizedText(c, name, 12.5, 540, txtCol, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 								if unavailable {
 									lbl := "Not found"
 									if zh {

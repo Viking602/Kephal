@@ -263,7 +263,7 @@ func (s *desktop) settingsAgentCompatStrip(c *ui.Context, p palette, providers [
 	ui.Column(c.Key("mp-agent-compat-section")).FillWidth().Gap(7).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, s.tr("Agent compatibility")).FontSize(12).FontWeight(600).TextColor(p.TextSubtle)
-			ui.Text(c, s.tr("Click an agent to filter providers")).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Ellipsis("…")
+			ui.Text(c, s.tr("Click an agent to filter providers")).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 			ui.Spacer(c)
 			if s.mp.agentFilter != "" {
 				clr := ui.ButtonBase(c.Key("mp-agent-filter-clear")).Label(s.tr("Clear filter")).
@@ -309,12 +309,10 @@ func (s *desktop) settingsAgentCompatStrip(c *ui.Context, p palette, providers [
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 								agentTileBadge(c, rtID, p.Dark, 20, selected)
 								nameCol := p.TextMuted
-								fw := 570
 								if selected {
 									nameCol = p.Text
-									fw = 650
 								}
-								ui.Text(c, runtimeName(rtID)).FontSize(12.5).FontWeight(fw).TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								emphasizedText(c, runtimeName(rtID), 12.5, 570, nameCol, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 								if cnt > 0 {
 									ui.Row(c).Height(18).Padding(0, 6).Radius(999).AlignItems(ui.Center).Shrink(0).
 										Background(spec.Acc2.Alpha(0.16)).Children(func() {
@@ -506,11 +504,11 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 					runtimeLogoTinted(c, "openai", 18, p.Text)
 					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-							fw, col := 560, p.TextMuted
+							col := p.TextMuted
 							if codexActive {
-								fw, col = 640, p.Text
+								col = p.Text
 							}
-							ui.Text(c, "OpenAI (Codex)").FontSize(12.5).FontWeight(fw).TextColor(col).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							emphasizedText(c, "OpenAI (Codex)", 12.5, 560, col, codexActive).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 							dotCol := p.TextSubtle.Alpha(0.45)
 							if codexLoggedIn {
 								dotCol = p.Success
@@ -624,11 +622,11 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 					runtimeLogoTinted(c, prov.ID, 18, p.Text)
 					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
-							fw, col := 540, p.TextMuted
+							col := p.TextMuted
 							if active {
-								fw, col = 630, p.Text
+								col = p.Text
 							}
-							ui.Text(c, prov.Name).FontSize(12.5).FontWeight(fw).TextColor(col).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							emphasizedText(c, prov.Name, 12.5, 540, col, active).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 							if (active || btn.Hovered()) && len(providers) > 1 {
 								if idx > 0 {
 									up := ui.ButtonBase(c.Key("mp-up-"+prov.ID)).Label("↑").Size(16, 16).Radius(4).Center().Cursor(ui.CursorPointer)
@@ -759,12 +757,10 @@ func (s *desktop) renderAgentSelectChip(c *ui.Context, p palette, key, rt string
 	btn.Children(func() {
 		agentTileBadge(c, rt, p.Dark, 16, selected)
 		col := p.TextMuted
-		fw := 520
 		if selected {
 			col = p.Text
-			fw = 620
 		}
-		ui.Text(c, runtimeName(rt)).FontSize(12).FontWeight(fw).TextColor(col).SingleLine()
+		emphasizedText(c, runtimeName(rt), 12, 520, col, selected).SingleLine()
 		if selected {
 			ui.Icon(c, kubai.Check()).FontSize(11).TextColor(spec.Acc).Shrink(0)
 		}
@@ -795,12 +791,10 @@ func (s *desktop) renderCompactModelAgentChip(c *ui.Context, p palette, key, rt 
 	btn.Children(func() {
 		agentTileBadge(c, rt, p.Dark, 13, false)
 		col := p.TextSubtle
-		fw := 500
 		if active {
 			col = p.Text
-			fw = 600
 		}
-		ui.Text(c, runtimeName(rt)).FontSize(10.5).FontWeight(fw).TextColor(col).SingleLine()
+		emphasizedText(c, runtimeName(rt), 10.5, 500, col, active).SingleLine()
 	})
 	if !disabled && onClick != nil {
 		btn.OnClick(onClick)
@@ -819,12 +813,10 @@ func (s *desktop) renderSmallTogglePill(c *ui.Context, p palette, key, label str
 	}
 	btn.Children(func() {
 		col := p.TextSubtle
-		fw := 500
 		if active {
 			col = p.Accent
-			fw = 600
 		}
-		ui.Text(c, label).FontSize(10.5).FontWeight(fw).TextColor(col).SingleLine()
+		emphasizedText(c, label, 10.5, 500, col, active).SingleLine()
 	}).OnClick(onClick)
 }
 

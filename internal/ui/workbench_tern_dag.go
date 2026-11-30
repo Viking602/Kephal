@@ -947,11 +947,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 										row.Children(func() {
 											projectBadge(c, item, p.Dark, 18)
 											ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-												fw := 500
-												if sel {
-													fw = 620
-												}
-												ui.Text(c, item.Name).FontSize(12.5).FontWeight(fw).TextColor(p.Text).SingleLine().Ellipsis("…")
+												emphasizedText(c, item.Name, 12.5, 500, p.Text, sel).SingleLine().Ellipsis("…")
 												if item.Path != "" {
 													ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 												}
@@ -1219,11 +1215,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 							}
 							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								fw := 520
-								if sel {
-									fw = 620
-								}
-								ui.Text(c, name).FontSize(12).FontWeight(fw).TextColor(txtCol).SingleLine().Ellipsis("…")
+								emphasizedText(c, name, 12, 520, txtCol, sel).SingleLine().Ellipsis("…")
 								if h.Path != "" && h.Path != "embedded" {
 									ui.Text(c, h.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 								}
@@ -1322,11 +1314,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 							}
 							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								fw := 520
-								if sel {
-									fw = 620
-								}
-								ui.Text(c, name).FontSize(12).FontWeight(fw).TextColor(txtCol).SingleLine().Ellipsis("…")
+								emphasizedText(c, name, 12, 520, txtCol, sel).SingleLine().Ellipsis("…")
 								if sh.Path != "" {
 									ui.Text(c, sh.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 								}

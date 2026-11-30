@@ -542,7 +542,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				}
 				var narrowThemeBtn ui.Element
 				narrowThemeBtn = sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", kubai.Contrast(), false, false)
-				narrowThemeBtn.OnClick(func() {
+				narrowThemeBtn.KeepFocus().OnClick(func() {
 					s.toggleAppearanceFrom(c, p, narrowThemeBtn.Bounds())
 				})
 				sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+comma", kubai.SlidersHorizontal(), false, false).
@@ -732,7 +732,7 @@ func sidebarProjectBranchMeta(c *ui.Context, p palette, proj domain.Project, bra
 		if projName != "" {
 			ui.Text(c, "·").FontSize(fontSz).TextColor(p.TextSubtle.Alpha(0.48)).SingleLine().Shrink(0)
 		}
-		ui.Text(c, branch).FontSize(fontSz).FontWeight(420).TextColor(p.TextSubtle.Alpha(0.78)).
+		ui.Text(c, branch).FontSize(fontSz).FontWeight(450).TextColor(p.TextSubtle).
 			SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 	}
 }
@@ -838,27 +838,27 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		}
 	})
 
-	title := func(weight int, fg ui.Color) {
+	title := func(emphasized bool) {
 		if s.titleGenInFlight[t.ID] {
 			ui.Row(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
 				paintBreathingIcon(c, "title-gen-pulse-"+t.ID, kubai.Sparkles(), 12, 11, p.Accent, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 				if query != "" {
 					ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-						renderHighlightedLabel(c, p, t.Title, query, 13, weight, fg)
+						renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text, emphasized)
 					})
 				} else {
-					ui.Text(c, t.Title).FontSize(13).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+					emphasizedText(c, t.Title, 13, 520, p.Text, emphasized).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 				}
 			})
 			return
 		}
 		if query != "" {
 			ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-				renderHighlightedLabel(c, p, t.Title, query, 13, weight, fg)
+				renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text, emphasized)
 			})
 			return
 		}
-		ui.Text(c, t.Title).FontSize(13).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+		emphasizedText(c, t.Title, 13, 520, p.Text, emphasized).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 	}
 	// Hover (or an open 更多 menu) swaps the time for 收尾 + 更多 inside a fixed 20px slot (0px height jump).
 	trailing := func(timeText string, timeColor ui.Color) {
@@ -1063,7 +1063,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 				ui.Column(c.Key("sb-text-" + t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
 					if live {
 						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-							title(620, p.Text)
+							title(true)
 							if hovered {
 								trailing("", p.TextSubtle)
 							} else if lt := liveTimeText(); lt != "" {
@@ -1089,7 +1089,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 									})
 								} else if liveBranch != "" {
 									ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.48)).SingleLine().Shrink(0)
-									ui.Text(c, liveBranch).FontSize(11).FontWeight(420).TextColor(p.TextSubtle.Alpha(0.78)).
+									ui.Text(c, liveBranch).FontSize(11).FontWeight(450).TextColor(p.TextSubtle).
 										SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 								}
 							})
@@ -1099,12 +1099,8 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 						})
 					} else {
 						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-							weight, fg := 520, p.Text.Alpha(0.90)
-							if selected {
-								weight, fg = 620, p.Text
-							}
-							title(weight, fg)
-							trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.76))
+							title(selected)
+							trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
 						})
 						hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
 						if hasStatus || projName != "" || showBranch || hasExtras {

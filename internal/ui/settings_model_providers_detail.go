@@ -451,14 +451,14 @@ func (s *desktop) renderProtocolSegmentedControl(c *ui.Context, p palette, keyPr
 					btn.Border(1, ui.Transparent)
 				}
 				btn.Children(func() {
-					col, fw := p.TextMuted, 500
+					col := p.TextMuted
 					if active {
-						col, fw = p.Accent, 630
+						col = p.Accent
 						if !p.Nebula {
 							col = p.Text
 						}
 					}
-					ui.Text(c, lbl).FontSize(11).FontWeight(fw).TextColor(col).SingleLine()
+					emphasizedText(c, lbl, 11, 500, col, active).SingleLine()
 				}).OnClick(func() {
 					if onChange != nil && mIdx >= 0 && mIdx < len(protoOrder) {
 						onChange(protoOrder[mIdx])

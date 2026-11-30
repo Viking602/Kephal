@@ -198,11 +198,7 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 			}
 			btn.Children(func() {
 				ui.Icon(c, o.icon).FontSize(12).TextColor(icCol).Shrink(0)
-				fw := 560
-				if active {
-					fw = 640
-				}
-				ui.Text(c, o.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+				emphasizedText(c, o.label, 11.5, 560, fg, active).SingleLine()
 			}).OnClick(func() {
 				s.setCLIMode(o.cli)
 			})

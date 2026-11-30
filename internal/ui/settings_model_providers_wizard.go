@@ -216,24 +216,21 @@ func (s *desktop) settingsAddProviderWizard(c *ui.Context, p palette, narrow boo
 				bg := settingsGlassTrackBg(p)
 				bd := p.BorderSubtle
 				fg := p.TextSubtle
-				fw := 520
 				if active {
 					bg = p.AccentSurface
 					bd = p.Accent.Alpha(0.45)
 					fg = p.Accent
-					fw = 620
 				} else if done {
 					bg = p.SuccessSurface
 					bd = p.Success.Alpha(0.32)
 					fg = p.Success
-					fw = 580
 				}
 				ui.Row(c).Height(24).Padding(0, 10).Gap(5).Radius(999).AlignItems(ui.Center).
 					Background(bg).Border(1, bd).Children(func() {
 					if done {
 						ui.Icon(c, kubai.Check()).FontSize(11).TextColor(fg)
 					}
-					ui.Text(c, lbl).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+					emphasizedText(c, lbl, 11.5, 520, fg, active || done).SingleLine()
 				})
 			}
 			ui.Spacer(c)
@@ -408,7 +405,7 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Text(c, title).FontSize(12).FontWeight(620).TextColor(p.TextSubtle)
 					if subtitle != "" {
-						ui.Text(c, subtitle).FontSize(11).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Ellipsis("…")
+						ui.Text(c, subtitle).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 					}
 				})
 				ui.Column(c).FillWidth().Gap(8).Children(func() {

@@ -587,7 +587,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 			focused := card.FocusWithin()
 			cardTint := floatingDockGlassTint(p, focused)
 			_ = scrolling
-			card.Material(liquidDockMaterial(p, cardTint, frostedOpaqueFallback(cardTint), 0.46, s.themeWave.active))
+			card.Material(liquidDockMaterial(p, cardTint, p.PanelOpaque, 0.46, false))
 			paintComposerChrome(card, p, focused, dragOver, cardRad, true)
 
 			var sessSlashTarget slashMenuTarget

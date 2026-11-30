@@ -198,9 +198,10 @@ func (s *desktop) view(c *ui.Context) {
 			return
 		}
 		ui.Box(c.Key("workbench-backdrop")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-			ZIndex(-1).IgnoreInput(true).Cache().Draw(func(pt *ui.Painter, r ui.Rect) {
+			ZIndex(-2).IgnoreInput(true).Cache().Draw(func(pt *ui.Painter, r ui.Rect) {
 			drawThemeBackdropRounded(pt, r, p, 0)
 		})
+		s.renderThemeRevealWave(c, p, width, height)
 		s.settingsOutsidePressed = false
 		if narrow {
 			s.header(c, p, t, found, true)
@@ -222,7 +223,6 @@ func (s *desktop) view(c *ui.Context) {
 			s.settingsOutsidePressed = false
 			s.settings = false
 		}
-		s.renderThemeRevealWave(c, p, width, height)
 		s.renderStartup(c, p)
 	})
 	s.syncBrowserVisibility(s.browserVisibleTab)
@@ -954,7 +954,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 				ui.Icon(c, kubai.Folder()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
 			}
 			ui.Text(c, label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle.Alpha(0.82)).SingleLine().Shrink(0)
+			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 			ui.Icon(c, kubai.ChevronsUpDown()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 		})
 	} else {
@@ -1075,11 +1075,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 							styleGlassOptionRow(allRow, p, allSelected, allRow.Hovered())
 							allRow.Children(func() {
 								ui.Icon(c, kubai.Layers()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-								weight := 480
-								if allSelected {
-									weight = 600
-								}
-								ui.Text(c, allText).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
+								emphasizedText(c, allText, 12.5, 480, p.Text, allSelected).SingleLine().Grow(1).MinWidth(0)
 								ui.Text(c, fmt.Sprintf("%d", len(s.snapshot.Threads))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 							}).OnClick(func() {
 								s.clearProjectFilter()
@@ -1102,11 +1098,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 							row.Children(func() {
 								nebulaCheckbox(c, p, isSelected)
 								projectBadge(c, proj, p.Dark, 16)
-								weight := 480
-								if isSelected {
-									weight = 600
-								}
-								ui.Text(c, proj.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).
+								emphasizedText(c, proj.Name, 12.5, 480, p.Text, isSelected).
 									SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 
 								// Right actions on hover (Settings + Pin) or clean thread count when idle
@@ -1433,16 +1425,12 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 			ui.Text(c, monogramLetters(name)).FontSize(9).FontWeight(750).TextColor(spec.Acc).SingleLine()
 		})
 		titleColor := p.TextMuted
-		weight := 480
 		if selected || row.Hovered() {
 			titleColor = p.Text
-			if selected {
-				weight = 560
-			}
 		}
 		ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
 			ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, t.Title).FontSize(12.5).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+				emphasizedText(c, t.Title, 12.5, 480, titleColor, selected).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 				reopenOrTime()
 			})
 			if projName != "" || showBranch {
@@ -1700,14 +1688,11 @@ func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now tim
 		})
 
 		// Row 2: Crisp Thread Title
-		titleWeight := 480
 		titleColor := p.Text
-		if selected {
-			titleWeight = 600
-		} else if !card.Hovered() {
+		if !selected && !card.Hovered() {
 			titleColor = p.Text.Mix(p.TextMuted, 0.14)
 		}
-		ui.Text(c, t.Title).FontSize(13).FontWeight(titleWeight).LineHeight(1.36).TextColor(titleColor).
+		emphasizedText(c, t.Title, 13, 480, titleColor, selected).LineHeight(1.36).
 			MaxLines(2).Ellipsis("…").MinWidth(0)
 
 		// Row 3: Branch Name or Local Folder (+ optional Task pill) | Full-color AI Brand Logo

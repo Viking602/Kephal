@@ -413,11 +413,7 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 			}
 			btn.Children(func() {
 				ui.Icon(c, it.icon).FontSize(13.5).TextColor(icCol).Shrink(0)
-				fw := 520
-				if active {
-					fw = 620
-				}
-				ui.Text(c, lbl).FontSize(12.5).FontWeight(fw).TextColor(fg).SingleLine().Grow(1).MinWidth(0)
+				emphasizedText(c, lbl, 12.5, 520, fg, active).SingleLine().Grow(1).MinWidth(0)
 				if it.count > 0 {
 					badgeBg := p.Surface
 					badgeFg := p.TextSubtle
@@ -605,11 +601,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 						ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
 					}
 					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						fw := 560
-						if selected {
-							fw = 640
-						}
-						ui.Text(c, tb.Title).FontSize(12).FontWeight(fw).TextColor(p.Text).SingleLine().Ellipsis("…")
+						emphasizedText(c, tb.Title, 12, 560, p.Text, selected).SingleLine().Ellipsis("…")
 						sub := tb.Cwd
 						if tb.HostLabel != "" || tb.ShellLabel != "" {
 							meta := strings.Trim(strings.Join([]string{tb.HostLabel, tb.ShellLabel}, " · "), " ·")

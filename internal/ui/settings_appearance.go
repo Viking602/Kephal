@@ -88,11 +88,11 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 						}
 					})
 
-					lblCol, weight := p.TextMuted, 500
+					lblCol := p.TextMuted
 					if selected {
-						lblCol, weight = p.Text, 600
+						lblCol = p.Text
 					}
-					ui.Text(c, m.label).FontSize(12).FontWeight(weight).TextColor(lblCol).SingleLine()
+					emphasizedText(c, m.label, 12, 500, lblCol, selected).SingleLine()
 				}).OnClick(func() {
 					if s.prefs.Appearance != m.id {
 						s.prefs.Appearance = m.id
@@ -130,11 +130,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 						ui.Box(c).Grow(1).FillHeight().Background(pp.Sidebar)
 						ui.Box(c).Grow(1).FillHeight().Background(ui.Hex(pr.Swatch))
 					})
-					weight := 500
-					if active {
-						weight = 600
-					}
-					ui.Text(c, pr.Name).FontSize(12.5).FontWeight(weight).TextColor(p.Text).SingleLine()
+					emphasizedText(c, pr.Name, 12.5, 500, p.Text, active).SingleLine()
 				}).OnClick(func() {
 					if s.prefs.Theme != pr.ID {
 						s.prefs.Theme = pr.ID
@@ -782,11 +778,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 								styleGlassOptionRow(row, p, sel, row.Hovered())
 								row.Children(func() {
 									ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-										w := 520
-										if sel {
-											w = 620
-										}
-										ui.Text(c, sysLabel).FontSize(12.5).FontWeight(w).TextColor(p.Text).SingleLine()
+										emphasizedText(c, sysLabel, 12.5, 520, p.Text, sel).SingleLine()
 										ui.Text(c, sysSub).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 									})
 									if sel {
@@ -823,12 +815,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 									Justify(ui.Start).Cursor(ui.CursorPointer)
 								styleGlassOptionRow(row, p, sel, row.Hovered())
 								row.Children(func() {
-									w := 480
-									if sel {
-										w = 600
-									}
-									ui.Text(c, opt.Name).Font(rowFont).FontSize(12.5).FontWeight(w).
-										TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+									emphasizedText(c, opt.Name, 12.5, 480, p.Text, sel).Font(rowFont).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 									if opt.Bundled {
 										ui.Text(c, s.tr("Bundled")).FontSize(10).FontWeight(540).TextColor(p.Accent).
 											Padding(1, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)

@@ -117,15 +117,13 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 							}
 							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-									weight := 540
 									txtCol := p.TextMuted
 									if selected {
-										weight = 640
 										txtCol = p.Text
 									} else if card.Hovered() {
 										txtCol = p.Text
 									}
-									ui.Text(c, name).FontSize(13).FontWeight(weight).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+									emphasizedText(c, name, 13, 540, txtCol, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 									switch {
 									case job.State == app.InstallRunning:
 										ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
@@ -552,12 +550,12 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 								pill.Background(ui.Transparent).Border(1, ui.Transparent)
 							}
 							pill.Children(func() {
-								icCol, txtCol, weight := p.IconMuted, p.TextMuted, 500
+								icCol, txtCol := p.IconMuted, p.TextMuted
 								if active {
-									icCol, txtCol, weight = p.Text, p.Text, 600
+									icCol, txtCol = p.Text, p.Text
 								}
 								ui.Icon(c, m.icon).FontSize(12.5).TextColor(icCol).Shrink(0)
-								ui.Text(c, m.title).FontSize(12).FontWeight(weight).TextColor(txtCol).SingleLine()
+								emphasizedText(c, m.title, 12, 500, txtCol, active).SingleLine()
 							}).OnClick(func() {
 								updated := s.settingsDraft.ConfigFor(rt)
 								updated.Mode = m.mode
@@ -653,16 +651,16 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 								pill.Background(ui.Transparent).Border(1, ui.Transparent)
 							}
 							pill.Children(func() {
-								icCol, txtCol, weight := p.IconMuted, p.TextMuted, 500
+								icCol, txtCol := p.IconMuted, p.TextMuted
 								if active && opt.tier != domain.TierStandard {
-									icCol, txtCol, weight = optFg, optFg, 620
+									icCol, txtCol = optFg, optFg
 								} else if active {
-									icCol, txtCol, weight = p.Text, p.Text, 600
+									icCol, txtCol = p.Text, p.Text
 								} else if opt.tier != domain.TierStandard {
 									icCol = optFg.Alpha(0.75)
 								}
 								ui.Icon(c, optIcon).FontSize(12.5).TextColor(icCol).Shrink(0)
-								ui.Text(c, opt.label).FontSize(12).FontWeight(weight).TextColor(txtCol).SingleLine()
+								emphasizedText(c, opt.label, 12, 500, txtCol, active).SingleLine()
 							}).OnClick(func() {
 								updated := s.settingsDraft.ConfigFor(rt)
 								updated.ServiceTier = opt.tier
@@ -731,14 +729,14 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 											pill.Background(ui.Transparent).Border(1, ui.Transparent)
 										}
 										pill.Children(func() {
-											txtCol, weight := p.TextMuted, 500
+											txtCol := p.TextMuted
 											if active {
-												txtCol, weight = p.Text, 600
+												txtCol = p.Text
 												if stepLvl == domain.EffortUltra {
 													txtCol = ultraAccentColor(p.Dark)
 												}
 											}
-											ui.Text(c, lbl).FontSize(12).FontWeight(weight).TextColor(txtCol).SingleLine()
+											emphasizedText(c, lbl, 12, 500, txtCol, active).SingleLine()
 										}).OnClick(func() {
 											updated := s.settingsDraft.ConfigFor(rt)
 											updated.Effort = stepLvl

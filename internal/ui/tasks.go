@@ -292,14 +292,12 @@ func (s *desktop) taskPipelineStrip(c *ui.Context, p palette, state domain.TaskS
 			cur := !allDone && activeStep == st.step
 			barCol := p.BorderSubtle
 			lblCol := p.TextSubtle
-			fw := 480
 			if done {
 				barCol = p.Success
 				lblCol = p.TextMuted
 			} else if cur {
 				barCol = p.Accent
 				lblCol = p.Accent
-				fw = 640
 			}
 			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(3).Children(func() {
 				bar := ui.Box(c).FillWidth().Height(3).Radius(1.5)
@@ -316,7 +314,7 @@ func (s *desktop) taskPipelineStrip(c *ui.Context, p palette, state domain.TaskS
 				} else {
 					bar.Background(barCol)
 				}
-				ui.Text(c, st.label).FontSize(9.5).FontWeight(fw).TextColor(lblCol).SingleLine().Ellipsis("…")
+				emphasizedText(c, st.label, 9.5, 480, lblCol, cur).SingleLine().Ellipsis("…")
 			})
 		}
 	})

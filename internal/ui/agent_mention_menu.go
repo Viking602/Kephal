@@ -968,13 +968,11 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 										Height(20).Padding(0, 6).Radius(5).Center().Cursor(ui.CursorPointer)
 									styleGlassOptionRow(mb, p, activeMode, mb.Hovered())
 									fg := p.TextMuted
-									wt := 500
 									if activeMode {
 										fg = p.Accent
-										wt = 600
 									}
 									mb.Children(func() {
-										ui.Text(c, modeItem.label).FontSize(10.5).FontWeight(wt).TextColor(fg).SingleLine()
+										emphasizedText(c, modeItem.label, 10.5, 500, fg, activeMode).SingleLine()
 									}).OnClick(func() {
 										if curIdx := findDelegationByID(*dst, chipID); curIdx >= 0 {
 											if modeItem.val == nil {
@@ -1005,11 +1003,7 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 								styleGlassOptionRow(defRow, p, defSel, defRow.Hovered())
 								defRow.Children(func() {
 									runtimeLogoTinted(c, cur.Agent, 14, p.Text)
-									w := 500
-									if defSel {
-										w = 620
-									}
-									ui.Text(c, s.tr("Default model")).FontSize(12).FontWeight(w).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
+									emphasizedText(c, s.tr("Default model"), 12, 500, p.Text, defSel).SingleLine().Grow(1).MinWidth(0)
 									if defSel {
 										ui.Icon(c, kubai.Check()).FontSize(12).TextColor(p.Accent).Shrink(0)
 									}
@@ -1032,11 +1026,7 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 									styleGlassOptionRow(mRow, p, selected, mRow.Hovered())
 									mRow.Children(func() {
 										modelLogo(c, cur.Agent, info.ID, 14)
-										w := 500
-										if selected {
-											w = 620
-										}
-										ui.Text(c, mTitle).FontSize(12).FontWeight(w).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+										emphasizedText(c, mTitle, 12, 500, p.Text, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 										if selected {
 											ui.Icon(c, kubai.Check()).FontSize(12).TextColor(p.Accent).Shrink(0)
 										}
@@ -1076,13 +1066,11 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 									Height(24).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer)
 								styleGlassOptionRow(defEffBtn, p, defEffSel, defEffBtn.Hovered())
 								fg := p.TextMuted
-								wt := 500
 								if defEffSel {
 									fg = p.Accent
-									wt = 600
 								}
 								defEffBtn.Children(func() {
-									ui.Text(c, s.tr("Effort default")).FontSize(11).FontWeight(wt).TextColor(fg).SingleLine()
+									emphasizedText(c, s.tr("Effort default"), 11, 500, fg, defEffSel).SingleLine()
 								}).OnClick(func() {
 									if curIdx := findDelegationByID(*dst, chipID); curIdx >= 0 {
 										(*dst)[curIdx].Effort = domain.EffortDefault
@@ -1099,13 +1087,11 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 										Height(24).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer)
 									styleGlassOptionRow(eb, p, eSel, eb.Hovered())
 									efg := p.TextMuted
-									ewt := 500
 									if eSel {
 										efg = p.Accent
-										ewt = 600
 									}
 									eb.Children(func() {
-										ui.Text(c, string(eLvl)).FontSize(11).FontWeight(ewt).TextColor(efg).SingleLine()
+										emphasizedText(c, string(eLvl), 11, 500, efg, eSel).SingleLine()
 									}).OnClick(func() {
 										if curIdx := findDelegationByID(*dst, chipID); curIdx >= 0 {
 											(*dst)[curIdx].Effort = eLvl

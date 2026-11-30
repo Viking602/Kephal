@@ -261,22 +261,16 @@ func renderPlanStepRail(c *ui.Context, p palette, keyPrefix string, steps []pars
 				})
 
 				textCol := p.TextMuted
-				weight := 450
 				if isFailed {
 					textCol = p.Danger
-					weight = 580
 				} else if isActive {
 					textCol = p.Text
-					weight = 600
 				} else if isDone {
 					textCol = p.Text.Mix(p.TextMuted, 0.22)
-					weight = 480
 				} else if isSkipped {
 					textCol = p.TextSubtle
-					weight = 430
 				}
-				ui.Text(c, strings.TrimSpace(step.Step)).FontSize(12.5).FontWeight(weight).
-					TextColor(textCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				emphasizedText(c, strings.TrimSpace(step.Step), 12.5, 450, textCol, isFailed || isActive).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 
 				switch {
 				case isDone:

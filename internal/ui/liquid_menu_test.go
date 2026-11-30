@@ -44,6 +44,52 @@ func TestComposerLongDraftIMECommitAndUndo(t *testing.T) {
 	}
 }
 
+func TestComposerThemeWavePreservesDraftSelectionAndLayout(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Approvals = nil
+	s.prefs.Appearance = "dark"
+	s.prefs.ShowWorkspace = false
+	v := s.session(s.selected)
+	v.draft = "草稿 PDF"
+	v.attachments = []domain.Attachment{{ID: "paper", Name: "notes.pdf", MIMEType: "application/pdf"}}
+	tt := ui.NewTester(s.view, 1280, 860)
+	if err := tt.Click(s.tr("Message")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Command("selectAll")
+	tt.Advance(450 * time.Millisecond)
+	original, ok := tt.Find(s.tr("Message"))
+	if !ok || !tt.Focused(s.tr("Message")) {
+		t.Fatal("composer did not receive focus")
+	}
+	for _, appearance := range []string{"light", "dark"} {
+		if err := tt.Click(s.tr("Switch to " + appearance + " mode")); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if s.prefs.Appearance != appearance || !s.themeWave.active {
+			t.Fatalf("expected the %s wallpaper wave", appearance)
+		}
+		tt.Advance(90 * time.Millisecond)
+		got, ok := tt.Find(s.tr("Message"))
+		if !ok || got != original || !tt.Focused(s.tr("Message")) {
+			t.Fatalf("composer moved or lost focus during the %s switch: %v -> %v", appearance, original, got)
+		}
+		if v.draft != "草稿 PDF" || len(v.attachments) != 1 || v.attachments[0].ID != "paper" {
+			t.Fatalf("composer draft or attachments changed during the %s switch", appearance)
+		}
+		saveShotIfRequested(t, "composer-theme-wave-"+appearance, tt.Image())
+		tt.Advance(themeWaveDuration)
+		if s.themeWave.active {
+			t.Fatal("theme wave did not settle")
+		}
+	}
+	tt.Type("替换")
+	if v.draft != "替换" {
+		t.Fatalf("input selection was lost during the theme switch: %q", v.draft)
+	}
+}
+
 func TestComposerEditMenuFollowsLanguageAndEditsText(t *testing.T) {
 	s := demoDesktop()
 	s.snapshot.Approvals = nil

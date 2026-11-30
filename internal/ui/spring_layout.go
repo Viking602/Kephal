@@ -1139,7 +1139,7 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 		var railThemeBtn ui.Element
 		railThemeBtn = railBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
 			s.toggleAppearanceFrom(c, p, railThemeBtn.Bounds())
-		})
+		}).KeepFocus()
 		railBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
 			s.openSettings(-1, "")
 		})
@@ -1348,8 +1348,8 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 							firstGroup = false
 							ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(22+topPad).Padding(topPad, 8, 2, 8).
 								AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
-								ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(600).TextColor(p.TextSubtle.Alpha(0.88)).SingleLine().Grow(1)
-								ui.Text(c, fmt.Sprintf("%d", len(g.threads))).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.70)).SingleLine()
+								ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1)
+								ui.Text(c, fmt.Sprintf("%d", len(g.threads))).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 							})
 							for _, th := range g.threads {
 								s.nebulaSessionRow(c, p, th, now, query)
@@ -1422,7 +1422,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			var footerThemeBtn ui.Element
 			footerThemeBtn = utilBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
 				s.toggleAppearanceFrom(c, p, footerThemeBtn.Bounds())
-			})
+			}).KeepFocus()
 			utilBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
 				s.openSettings(-1, "")
 			})

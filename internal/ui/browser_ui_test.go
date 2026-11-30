@@ -404,6 +404,17 @@ func TestBrowserPageContextMenuKeyboardAndViewportEdges(t *testing.T) {
 		}
 	}
 	saveOptionalBrowserShot(t, tt, "context-menu-page-light.png")
+	pdf := s.tr("Save page as PDF")
+	pdfBefore, ok := tt.Find(pdf)
+	if !ok {
+		t.Fatalf("the page menu is missing %q", pdf)
+	}
+	tt.Move(pdfBefore.X+pdfBefore.W/2, pdfBefore.Y+pdfBefore.H/2)
+	tt.Frame()
+	if pdfAfter, ok := tt.Find(pdf); !ok || pdfAfter != pdfBefore {
+		t.Fatalf("highlight changed the PDF label bounds: %v -> %v", pdfBefore, pdfAfter)
+	}
+	saveOptionalBrowserShot(t, tt, "context-menu-page-light-highlighted.png")
 	tt.Key(0, ui.KeyEscape)
 	if v.contextMenu(v.tabs[0]) != nil {
 		t.Fatal("Escape did not close the page menu")

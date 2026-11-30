@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -137,38 +138,41 @@ func absF32(v float32) float32 {
 
 // renderHighlightedLabel renders text with case-insensitive query matches highlighted
 // in a low-alpha primary pill (Section 3.3, R-25).
-func renderHighlightedLabel(c *ui.Context, p palette, text, query string, fontSize float32, weight int, fg ui.Color) {
-	q := strings.TrimSpace(query)
-	if q == "" {
-		ui.Text(c, text).FontSize(fontSize).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+func renderHighlightedLabel(c *ui.Context, p palette, text, query string, fontSize float32, weight int, fg ui.Color, emphasized bool) {
+	query = strings.TrimSpace(query)
+	var lowered string
+	idx := -1
+	if query != "" {
+		lowered = strings.ToLower(text)
+		idx = strings.Index(lowered, strings.ToLower(query))
+	}
+	if idx < 0 {
+		emphasizedText(c, text, fontSize, weight, fg, emphasized).SingleLine().Ellipsis("…").MinWidth(0)
 		return
 	}
-	lowText := strings.ToLower(text)
-	lowQ := strings.ToLower(q)
-	idx := strings.Index(lowText, lowQ)
-	if idx < 0 || idx+len(lowQ) > len(text) {
-		ui.Text(c, text).FontSize(fontSize).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
-		return
-	}
-	before := text[:idx]
-	match := text[idx : idx+len(lowQ)]
-	after := text[idx+len(lowQ):]
+	// Lowercasing can change the byte length of a rune.
+	runes := []rune(text)
+	start := utf8.RuneCountInString(lowered[:idx])
+	end := start + utf8.RuneCountInString(query)
 
 	hlBg := p.PrimaryFill.Alpha(0.18)
 	hlFg := p.Accent
 	if p.Dark {
-		hlBg = p.PrimaryFill.Alpha(0.34)
-		hlFg = ui.Hex("#FFFFFF")
+		hlBg = p.PrimaryFill.Alpha(0.24)
+		hlFg = p.Text
 	}
 
-	ui.Row(c).AlignItems(ui.Center).MinWidth(0).Clip().Children(func() {
-		if before != "" {
-			ui.Text(c, before).FontSize(fontSize).FontWeight(weight).TextColor(fg).SingleLine().Shrink(0)
+	label := ui.RichText(c).FontSize(fontSize).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+	if emphasized {
+		label.TextStroke(labelEmphasisStroke, fg)
+	}
+	label.Children(func() {
+		if start > 0 {
+			ui.Text(c, string(runes[:start]))
 		}
-		ui.Text(c, match).FontSize(fontSize).FontWeight(max(weight, 620)).TextColor(hlFg).
-			Background(hlBg).Padding(0, 1).Radius(2.5).SingleLine().Shrink(0)
-		if after != "" {
-			ui.Text(c, after).FontSize(fontSize).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+		ui.Text(c, string(runes[start:end])).Background(hlBg).TextColor(hlFg).TextStroke(labelEmphasisStroke, hlFg)
+		if end < len(runes) {
+			ui.Text(c, string(runes[end:]))
 		}
 	})
 }
@@ -383,12 +387,10 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 		// Effort label (pink when Ultra, "默认" when no-effort; dual-role tag ellipsizes gracefully in narrow widths)
 		effCol := p.Text
-		effW := 500
 		if isUltra {
 			effCol = p.Accent2
-			effW = 650
 		}
-		effTxt := ui.Text(c, effDisplay).FontSize(11.5).FontWeight(effW).TextColor(effCol).SingleLine()
+		effTxt := emphasizedText(c, effDisplay, 11.5, 500, effCol, isUltra).SingleLine()
 		if isOrch {
 			effTxt.Ellipsis("…").MinWidth(0)
 		} else {
@@ -1307,20 +1309,16 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								}
 
 								ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-									weight := 480
-									if selected {
-										weight = 620
-									}
 									isMagpieGroup := strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ResolvedID)), "group/") ||
 										strings.Contains(strings.ToLower(strings.TrimSpace(m.ID)), "/group/")
 									if isMagpieGroup {
 										ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
-											renderHighlightedLabel(c, p, m.Name, query, 13, weight, p.Text)
+											renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text, selected)
 											ui.Text(c, s.tr("Group")).FontSize(9).FontWeight(600).TextColor(p.Accent).
 												Padding(1, 4).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
 										})
 									} else {
-										renderHighlightedLabel(c, p, m.Name, query, 13, weight, p.Text)
+										renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text, selected)
 									}
 									if desc != "" {
 										ui.Text(c, desc).FontSize(11).TextColor(p.TextSubtle).
@@ -1423,7 +1421,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 											aRow.Children(func() {
 												agentTileBadge(c, rID, p.Dark, 20, false)
 												ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-													renderHighlightedLabel(c, p, runtimeName(rID), query, 12, 600, p.Text)
+													renderHighlightedLabel(c, p, runtimeName(rID), query, 12, 600, p.Text, false)
 													ui.Text(c, fmt.Sprintf("agent · "+s.tr("%d models"), n)).
 														FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
 												})

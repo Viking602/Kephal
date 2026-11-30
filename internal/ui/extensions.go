@@ -1109,14 +1109,12 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 					allBtn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
 				}
 				allCol := p.TextMuted
-				allWt := 520
 				if allActive {
 					allCol = p.Accent
-					allWt = 600
 				}
 				allBtn.Children(func() {
 					ui.Icon(c, kubai.Globe()).FontSize(12.5).TextColor(allCol).Shrink(0)
-					ui.Text(c, s.tr("All agents")).FontSize(12).FontWeight(allWt).TextColor(allCol).SingleLine()
+					emphasizedText(c, s.tr("All agents"), 12, 520, allCol, allActive).SingleLine()
 				}).OnClick(func() {
 					s.ext.agentFilterRT = ""
 					s.ext.agentScopePopOpen = false
@@ -1814,15 +1812,15 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 			} else {
 				btn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
 			}
-			fg, wt := p.TextMuted, 520
+			fg := p.TextMuted
 			if active {
-				fg, wt = p.Accent, 600
+				fg = p.Accent
 			}
 			btn.Children(func() {
 				if cur.rtID != "" {
 					runtimeLogo(c, cur.rtID, 12)
 				}
-				ui.Text(c, cur.label).FontSize(11.5).FontWeight(wt).TextColor(fg).SingleLine()
+				emphasizedText(c, cur.label, 11.5, 520, fg, active).SingleLine()
 			}).OnClick(func() {
 				s.ext.hostSourceFilter = cur.origin
 			})
@@ -2067,10 +2065,8 @@ func (s *desktop) agentScopeSelector(
 	}
 
 	fg := p.TextMuted
-	wt := 520
 	if isOpen || customSubset {
 		fg = p.Accent
-		wt = 580
 	}
 
 	btn.Children(func() {
@@ -2082,7 +2078,7 @@ func (s *desktop) agentScopeSelector(
 				runtimeLogo(c, selected[i].ID, 12)
 			}
 		}
-		ui.Text(c, triggerLabel).FontSize(11.5).FontWeight(wt).TextColor(fg).SingleLine()
+		emphasizedText(c, triggerLabel, 11.5, 520, fg, isOpen || customSubset).SingleLine()
 		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
 	})
 

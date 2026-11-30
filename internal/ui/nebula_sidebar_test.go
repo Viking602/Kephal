@@ -1076,19 +1076,20 @@ func TestAppearanceCircularExpandWave(t *testing.T) {
 		t.Fatalf("wave originY mismatch: got %.1f want %.1f", s.themeWave.originY, wantOY)
 	}
 
-	// Mid-flight (160ms): inside circle near button is dark, far top-right corner outside circle is still light!
+	// The live controls use the new palette while the wallpaper reveals underneath.
+	// Sample the uncovered strip to the right of the workbench island.
 	tt.Advance(160 * time.Millisecond)
 	if !tt.FramePending() {
 		t.Fatal("expected outward circular wave to keep animating at 160ms")
 	}
 	img := tt.Image()
 	insidePx := img.RGBAAt(int(wantOX), int(wantOY))
-	outsidePx := img.RGBAAt(1240, 28)
+	outsidePx := img.RGBAAt(1277, 72)
 	if insidePx.R > 90 || insidePx.G > 90 || insidePx.B > 110 {
 		t.Fatalf("expected dark theme revealed inside expanding circle near origin, got rgba=%+v", insidePx)
 	}
 	if outsidePx.R < 180 || outsidePx.G < 180 || outsidePx.B < 180 {
-		t.Fatalf("expected old light theme still visible outside expanding circle at far corner, got rgba=%+v", outsidePx)
+		t.Fatalf("expected the old light backdrop outside the circle, got rgba=%+v", outsidePx)
 	}
 
 	// After 380ms duration finishes: wave clears cleanly and settles strictly to 0 FPS.
@@ -1099,7 +1100,7 @@ func TestAppearanceCircularExpandWave(t *testing.T) {
 	if tt.FramePending() {
 		t.Fatal("expected appearance wave to settle strictly to 0 FPS after completion")
 	}
-	settledFarPx := tt.Image().RGBAAt(1240, 28)
+	settledFarPx := tt.Image().RGBAAt(1277, 72)
 	if settledFarPx.R > 90 || settledFarPx.G > 90 || settledFarPx.B > 110 {
 		t.Fatalf("expected far corner settled into dark theme after wave completion, got rgba=%+v", settledFarPx)
 	}

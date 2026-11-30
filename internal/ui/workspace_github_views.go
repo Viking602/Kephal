@@ -89,11 +89,7 @@ func (s *desktop) ghLiquidPillBtn(c *ui.Context, p palette, key, label string, i
 		if icon != nil {
 			ui.Icon(c, icon).FontSize(12).TextColor(icCol).Shrink(0)
 		}
-		fw := 530
-		if active || accent {
-			fw = 600
-		}
-		ui.Text(c, label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+		emphasizedText(c, label, 11.5, 530, fg, active || accent).SingleLine()
 	})
 	return btn
 }
@@ -187,18 +183,16 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 						Height(22).Padding(0, 8).Radius(7).Center().Cursor(ui.CursorPointer)
 					applyGlassButtonMotion(btn, p, reduceMotion, false)
 					fg := p.TextMuted
-					fw := 490
 					if active {
 						btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypass)).
 							Border(1, floatingDockGlassBorder(p))
 						fg = p.Text
-						fw = 600
 					} else if btn.Hovered() {
 						btn.Background(p.SurfaceHover.Alpha(0.55))
 						fg = p.Text
 					}
 					btn.Children(func() {
-						ui.Text(c, f.label).FontSize(11).FontWeight(fw).TextColor(fg).SingleLine()
+						emphasizedText(c, f.label, 11, 490, fg, active).SingleLine()
 					}).OnClick(func() {
 						if pv.gh.prFilter != f.id {
 							pv.gh.prFilter = f.id
@@ -335,7 +329,7 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 				row := ui.ButtonBase(c.Key(fmt.Sprintf("pr-card-%d", pr.Number))).Label(pr.Title).
 					FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
 					Cursor(ui.CursorPointer)
-				applyRowMotion(row, p, reduceMotion)
+				applyGlassButtonMotion(row, p, reduceMotion, false)
 				hovered := row.Hovered()
 				if hovered {
 					row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
@@ -649,16 +643,14 @@ func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *pa
 						Height(30).Column().Justify(ui.SpaceBetween).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 					applyGlassButtonMotion(btn, p, s.reduceMotion(c), false)
 					fg := p.TextMuted
-					fw := 490
 					if active {
 						fg = p.Text
-						fw = 600
 					} else if btn.Hovered() {
 						fg = p.Text
 					}
 					btn.Children(func() {
 						ui.Row(c).Grow(1).Gap(5).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, tab.label).FontSize(12).FontWeight(fw).TextColor(fg).SingleLine()
+							emphasizedText(c, tab.label, 12, 490, fg, active).SingleLine()
 							if tab.badge != "" {
 								if tab.alert {
 									ui.Text(c, tab.badge).FontSize(10).FontWeight(640).FontFeatures("tnum").
@@ -1015,18 +1007,16 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 								Height(24).Padding(0, 9).Radius(7.5).Center().Cursor(ui.CursorPointer)
 							applyGlassButtonMotion(mb, p, reduceMotion, false)
 							fg := p.TextMuted
-							fw := 490
 							if act {
 								mb.Material(liquidPillMaterial(p, p.Accent.Alpha(0.14), p.AccentSurface, true, bypass)).
 									Border(1, p.Accent.Alpha(0.32))
 								fg = p.Accent
-								fw = 600
 							} else if mb.Hovered() {
 								mb.Background(p.SurfaceHover.Alpha(0.55))
 								fg = p.Text
 							}
 							mb.Children(func() {
-								ui.Text(c, m.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+								emphasizedText(c, m.label, 11.5, 490, fg, act).SingleLine()
 							}).OnClick(func() { pv.gh.prReviewMode = m.id })
 						}
 						ui.Spacer(c)
@@ -1506,18 +1496,16 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 						Height(22).Padding(0, 8).Radius(7).Center().Cursor(ui.CursorPointer)
 					applyGlassButtonMotion(btn, p, reduceMotion, false)
 					fg := p.TextMuted
-					fw := 490
 					if active {
 						btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypass)).
 							Border(1, floatingDockGlassBorder(p))
 						fg = p.Text
-						fw = 600
 					} else if btn.Hovered() {
 						btn.Background(p.SurfaceHover.Alpha(0.55))
 						fg = p.Text
 					}
 					btn.Children(func() {
-						ui.Text(c, f.label).FontSize(11).FontWeight(fw).TextColor(fg).SingleLine()
+						emphasizedText(c, f.label, 11, 490, fg, active).SingleLine()
 					}).OnClick(func() {
 						if pv.gh.issueFilter != f.id {
 							pv.gh.issueFilter = f.id
@@ -1630,7 +1618,7 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 				row := ui.ButtonBase(c.Key(fmt.Sprintf("issue-card-%d", iss.Number))).Label(iss.Title).
 					FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
 					Cursor(ui.CursorPointer)
-				applyRowMotion(row, p, reduceMotion)
+				applyGlassButtonMotion(row, p, reduceMotion, false)
 				hovered := row.Hovered()
 				if hovered {
 					row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
