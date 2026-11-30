@@ -59,6 +59,8 @@ type TabSnapshot struct {
 	AgentDriven  bool        `json:"agent_driven,omitempty"`
 	Document     uint64      `json:"document,omitempty"`
 	Audible      bool        `json:"audible,omitempty"`
+	Fullscreen   bool        `json:"fullscreen,omitempty"`
+	Muted        bool        `json:"muted,omitempty"`
 }
 
 type PageDialog struct {
@@ -69,12 +71,42 @@ type PageDialog struct {
 	DefaultText string `json:"default_text,omitempty"`
 }
 
+type PageContextMenu struct {
+	ID        uint64  `json:"id"`
+	X         int32   `json:"x"`
+	Y         int32   `json:"y"`
+	Link      string  `json:"link,omitempty"`
+	Image     string  `json:"image,omitempty"`
+	Text      string  `json:"text,omitempty"`
+	Edit      bool    `json:"edit,omitempty"`
+	EditFlags *uint32 `json:"edit_flags,omitempty"`
+}
+
+type PageFilePicker struct {
+	ID     uint64   `json:"id"`
+	Mode   string   `json:"mode"`
+	Name   string   `json:"name,omitempty"`
+	Accept []string `json:"accept,omitempty"`
+}
+
 type PermissionPrompt struct {
 	ID        uint64   `json:"id"`
 	Origin    string   `json:"origin"`
 	TopOrigin string   `json:"top_origin"`
 	Kinds     []string `json:"kinds"`
 	IsMedia   bool     `json:"is_media,omitempty"`
+}
+
+type DownloadFile struct {
+	ID        string `json:"id"`
+	TabID     uint64 `json:"tab_id"`
+	Name      string `json:"name"`
+	Mime      string `json:"mime"`
+	Bytes     uint64 `json:"bytes"`
+	Total     uint64 `json:"total,omitempty"`
+	State     string `json:"state"`
+	Path      string `json:"path"`
+	SourceURL string `json:"source_url,omitempty"`
 }
 
 type HostMsg struct {
@@ -102,6 +134,7 @@ type HostMsg struct {
 	Context     *ContextKind `json:"context,omitempty"`
 	AgentDriven bool         `json:"agent_driven,omitempty"`
 	Isolated    bool         `json:"isolated,omitempty"`
+	KeepAlive   bool         `json:"keep_alive,omitempty"`
 
 	// Lifecycle / Reload / Zoom / Theme / FPS
 	Active      bool    `json:"active,omitempty"`
@@ -110,26 +143,30 @@ type HostMsg struct {
 	Factor      float64 `json:"factor,omitempty"`
 	Dark        bool    `json:"dark,omitempty"`
 	FPS         uint32  `json:"fps,omitempty"`
+	Language    string  `json:"language,omitempty"`
 
 	// Pointer & Keyboard & IME
 	X float32 `json:"x,omitempty"`
 	Y float32 `json:"y,omitempty"`
 	// Wheel deltas are in DIPs, positive left/up (the CEF convention).
-	DX      float32    `json:"dx,omitempty"`
-	DY      float32    `json:"dy,omitempty"`
-	Precise bool       `json:"precise,omitempty"`
-	Mods    uint8      `json:"mods,omitempty"`
-	Leave   bool       `json:"leave,omitempty"`
-	Button  PointerBtn `json:"button,omitempty"`
-	Up      bool       `json:"up,omitempty"`
-	Clicks  uint32     `json:"clicks,omitempty"`
-	Down    bool       `json:"down,omitempty"`
-	Text    string     `json:"text,omitempty"`
-	Named   string     `json:"named,omitempty"`
-	Commit  string     `json:"commit,omitempty"`
-	Preedit string     `json:"preedit,omitempty"`
-	Caret   *int       `json:"caret,omitempty"`
-	Cmd     string     `json:"cmd,omitempty"`
+	DX       float32    `json:"dx,omitempty"`
+	DY       float32    `json:"dy,omitempty"`
+	Precise  bool       `json:"precise,omitempty"`
+	Mods     uint8      `json:"mods,omitempty"`
+	Leave    bool       `json:"leave,omitempty"`
+	Button   PointerBtn `json:"button,omitempty"`
+	Up       bool       `json:"up,omitempty"`
+	Clicks   uint32     `json:"clicks,omitempty"`
+	Down     bool       `json:"down,omitempty"`
+	Repeat   bool       `json:"repeat,omitempty"`
+	Raw      bool       `json:"raw,omitempty"`
+	Physical string     `json:"physical,omitempty"`
+	Text     string     `json:"text,omitempty"`
+	Named    string     `json:"named,omitempty"`
+	Commit   string     `json:"commit,omitempty"`
+	Preedit  string     `json:"preedit,omitempty"`
+	Caret    *int       `json:"caret,omitempty"`
+	Cmd      string     `json:"cmd,omitempty"`
 
 	// Find
 	Query          string `json:"query,omitempty"`
@@ -149,11 +186,13 @@ type HostMsg struct {
 	FrameID uint64 `json:"frame_id,omitempty"`
 
 	// Dialog / Permission answers
-	ID      uint64 `json:"id,omitempty"`
-	Accept  bool   `json:"accept,omitempty"`
-	Allow   bool   `json:"allow,omitempty"`
-	Dismiss bool   `json:"dismiss,omitempty"`
-	Persist bool   `json:"persist,omitempty"`
+	ID      uint64   `json:"id,omitempty"`
+	Accept  bool     `json:"accept,omitempty"`
+	Allow   bool     `json:"allow,omitempty"`
+	Dismiss bool     `json:"dismiss,omitempty"`
+	Persist bool     `json:"persist,omitempty"`
+	Path    string   `json:"path,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
 }
 
 type EngineMsg struct {
@@ -166,6 +205,7 @@ type EngineMsg struct {
 	ShmFrames     bool   `json:"shm_frames,omitempty"`
 	TabLifecycle  bool   `json:"tab_lifecycle,omitempty"`
 	Hibernation   bool   `json:"tab_hibernation,omitempty"`
+	CEF           bool   `json:"cef,omitempty"`
 
 	// Tab snapshots / lifecycle
 	TabID  uint64        `json:"tab_id,omitempty"`
@@ -192,11 +232,15 @@ type EngineMsg struct {
 	// Policy / Popups / Find / Prompts
 	Reason      string            `json:"reason,omitempty"`
 	URL         string            `json:"url,omitempty"`
+	Background  bool              `json:"background,omitempty"`
 	Count       uint32            `json:"count,omitempty"`
 	ActiveMatch uint32            `json:"active_match,omitempty"`
 	FinalUpdate bool              `json:"final_update,omitempty"`
 	Dialog      *PageDialog       `json:"dialog,omitempty"`
 	Permission  *PermissionPrompt `json:"request,omitempty"`
+	ContextMenu *PageContextMenu  `json:"context_menu,omitempty"`
+	FilePicker  *PageFilePicker   `json:"file_picker,omitempty"`
+	File        *DownloadFile     `json:"file,omitempty"`
 	ID          uint64            `json:"id,omitempty"`
 
 	// CDP Response & Events

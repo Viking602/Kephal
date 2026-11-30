@@ -180,9 +180,6 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 			if p.Enabled && p.BaseURL == "" {
 				return clean, fmt.Errorf("%w: model provider %q requires a base_url", domain.ErrInvalid, p.Name)
 			}
-			if len(p.Models) > 500 {
-				return clean, fmt.Errorf("%w: model provider %q exceeds 500 models", domain.ErrInvalid, p.Name)
-			}
 			clean.ModelProviders = append(clean.ModelProviders, p)
 		}
 	}
@@ -277,9 +274,13 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	if a.tern != nil {
 		a.tern.SetConfig(clean.CLITerminal)
 	}
+	providersChanged := modelProvidersChanged(prev, clean)
+	if providersChanged {
+		a.evictPiRuntimePool()
+	}
 	if runtimeConfigsChanged(prev, clean) {
 		a.invalidateProbeCache("")
-	} else if modelProvidersChanged(prev, clean) {
+	} else if providersChanged {
 		for _, rt := range domain.CustomProviderRuntimeIDs() {
 			a.invalidateProbeCache(rt)
 		}
@@ -503,9 +504,9 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 	liveOK := !signedOut && hasQuotaData(quota) && (quota == nil || quota.Note == "")
 
 	var (
-		info      agent.Info
-		prevQuota *agent.QuotaInfo
-		publish   bool
+		info       agent.Info
+		prevQuota  *agent.QuotaInfo
+		publish    bool
 		shouldSave bool
 	)
 	a.probeMu.Lock()

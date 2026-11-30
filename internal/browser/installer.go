@@ -738,6 +738,11 @@ func (ins *Installer) installOfficialCEF(ctx context.Context, indexURL string) (
 		chrVer = strings.SplitN(chosenVer.CEFVersion, "+", 2)[0]
 	}
 	engVer := fmt.Sprintf("%s.%d", chrVer, EngineRevision)
+	if current, err := ResolveInstalledEngine(ins.dataDir); err == nil &&
+		current.CEFDir != "" && strings.HasPrefix(current.Version, TargetCEFMajor) &&
+		compareEngineVersions(current.Version, engVer) >= 0 {
+		return current, nil
+	}
 
 	archiveURL := url.PathEscape(strings.TrimSpace(chosenFile.Name))
 	if base, berr := url.Parse(indexURL); berr == nil {

@@ -53,6 +53,7 @@ func TestProviderProxyDynamicCodexBridgeForPi(t *testing.T) {
 	defer upstream.Close()
 
 	settings := domain.DefaultRuntimeSettings()
+	settings.Runtimes["codex"] = domain.RuntimeConfig{Env: []domain.EnvVar{{Key: "CODEX_HOME", Value: codexDir}}}
 	var setMu sync.Mutex
 	px, err := newProviderProxy(func() domain.RuntimeSettings {
 		setMu.Lock()
@@ -112,10 +113,10 @@ func TestProviderProxyDynamicCodexBridgeForPi(t *testing.T) {
 		t.Fatalf("internal proxy token header leaked upstream")
 	}
 	if len(gotAuths) != 2 || gotAuths[0] != "Bearer real_tok_v1" || gotAuths[1] != "Bearer real_tok_v2" {
-		t.Fatalf("expected dynamic token refresh v1->v2, got %v", gotAuths)
+		t.Fatal("expected dynamic token refresh v1->v2")
 	}
 	if len(gotAccounts) != 2 || gotAccounts[0] != "acct_v1" || gotAccounts[1] != "acct_v2" {
-		t.Fatalf("expected dynamic account refresh acct_v1->acct_v2, got %v", gotAccounts)
+		t.Fatal("expected dynamic account refresh acct_v1->acct_v2")
 	}
 	if gotPaths[0] != "/codex/responses" {
 		t.Fatalf("unexpected forwarded path: %v", gotPaths)

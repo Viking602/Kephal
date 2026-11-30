@@ -9,10 +9,10 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/domain"
+	"vortex/internal/ui/kubai"
 )
 
 // Tab 0: General & Appearance (miniature window previews + flat theme swatches + flat hairline rows)
@@ -147,7 +147,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 
 	// Interface section (flat hairline rows)
 	s.settingsFlatGroup(c, p, s.tr("Interface"), func() {
-		s.settingsFlatRow(c, p, s.tr("Language"), s.tr("Display language for workbench labels and dialogs."), true, func() {
+		s.settingsFlatRow(c, p, s.tr("Language"), s.tr("Display language for the workbench and preferred language for websites."), true, func() {
 			langs := []string{"zh-Hans", "en"}
 			langIdx := 0
 			if s.prefs.Language == "en" {

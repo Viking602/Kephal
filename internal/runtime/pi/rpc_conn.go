@@ -84,9 +84,6 @@ func (m rpcModel) QualifiedID() string {
 	if id == "" {
 		return p
 	}
-	if strings.HasPrefix(strings.ToLower(id), strings.ToLower(p)+"/") {
-		return id
-	}
 	return p + "/" + id
 }
 

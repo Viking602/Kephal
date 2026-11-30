@@ -351,7 +351,7 @@ type desktop struct {
 	bgStalledUpdates             int
 	snapshot                     domain.Snapshot
 	selected                     string
-	lastRenderedThreadID         string
+	sidePanelThreadID            string
 	panelResetAnim               bool
 	sidebarDragActive            bool
 	sidebarDragRawW              float32
@@ -569,6 +569,7 @@ type desktop struct {
 	browserSurface               *browserSurfaceHub
 	browserLastVisibleTab        uint64
 	browserVisibleTab            uint64
+	browserFull                  browserFullscreen
 	browserFastInputTab          uint64
 	browserVisibilityPending     bool
 }
@@ -621,6 +622,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 	if cachedProbes := app.LoadProbeCache(client.DataDir, s.runtimeSettings); len(cachedProbes) > 0 {
 		s.probes = cachedProbes
 	}
+	s.applySavedProviderModels()
 	if s.prefs.LayoutVersion < 2 {
 		s.prefs.ShowWorkspace, s.prefs.ShowChecks = false, false
 	}
@@ -1467,8 +1469,13 @@ func (s *desktop) persistLayout() {
 		return
 	}
 	p := clonePrefs(s.prefs)
+	languageChanged := p.Language != s.lastPrefs.Language
 	s.lastPrefs = clonePrefs(p)
-	s.queue(func(context.Context) { _ = writePrefs(s.client.DataDir, p) })
+	s.queue(func(ctx context.Context) {
+		if err := writePrefs(s.client.DataDir, p); err == nil && languageChanged {
+			_ = s.client.Call(ctx, "browser.sync_language", "", nil, nil)
+		}
+	})
 }
 
 func writePrefs(dir string, p prefs) error {

@@ -43,6 +43,80 @@ func saveOptionalBrowserShot(t *testing.T, tester *ui.Tester, name string) {
 	}
 }
 
+func TestBrowserWorkspaceRestoresAfterSwitchingSessions(t *testing.T) {
+	s := demoDesktop()
+	s.browserSurface = newBrowserSurfaceHub()
+	s.prefs.ShowChecks = false
+	s.prefs.ReduceMotion = true
+	first, second := s.snapshot.Threads[0], s.snapshot.Threads[1]
+	s.selectThread(first)
+	firstBrowser := &s.panel(first.ID).browser
+	firstBrowser.loaded, firstBrowser.lastThreadID = true, first.ID
+	firstBrowser.tabs = []browser.TabRecord{
+		{Snapshot: browser.TabSnapshot{TabID: 11, URL: "https://example.com/first", Zoom: 1}},
+		{Snapshot: browser.TabSnapshot{TabID: 12, URL: "https://example.com/game", Zoom: 0.5}},
+	}
+	firstBrowser.activeTabID = 12
+	s.openWorkspacePage(wsPageBrowser)
+	s.prefs.ShowWorkspace, s.wsExpanded = true, true
+	view := ui.NewTester(s.view, 1440, 900)
+	view.Frame()
+	if s.browserVisibleTab != 12 {
+		t.Fatalf("expected game tab before switching, got %d", s.browserVisibleTab)
+	}
+	s.prefs.SidebarHidden = true
+	view.Frame()
+	if s.browserVisibleTab != 12 {
+		t.Fatalf("hiding the sidebar hid the game tab, got %d", s.browserVisibleTab)
+	}
+
+	s.setSettled(first.ID, true)
+	s.selectThread(second)
+	view.Frame()
+	if s.prefs.ShowWorkspace || s.browserVisibleTab != 0 {
+		t.Fatal("the first session's browser pane carried over to an unopened session")
+	}
+
+	secondBrowser := &s.panel(second.ID).browser
+	secondBrowser.loaded, secondBrowser.lastThreadID = true, second.ID
+	secondBrowser.tabs = []browser.TabRecord{
+		{Snapshot: browser.TabSnapshot{TabID: 21, URL: "https://example.com/second", Zoom: 1}},
+	}
+	secondBrowser.activeTabID = 21
+	s.openWorkspacePage(wsPageBrowser)
+	s.prefs.ShowWorkspace = true
+	view.Frame()
+
+	s.selectThread(first)
+	view.Frame()
+	if !s.prefs.ShowWorkspace || !s.wsExpanded || s.page != wsPageBrowser || s.browserVisibleTab != 12 {
+		t.Fatalf("expected the first session's expanded browser and game tab, got open=%v expanded=%v page=%d tab=%d",
+			s.prefs.ShowWorkspace, s.wsExpanded, s.page, s.browserVisibleTab)
+	}
+	if len(firstBrowser.tabs) != 2 || firstBrowser.tabs[1].Snapshot.Zoom != 0.5 {
+		t.Fatalf("the first session lost its browser tabs or zoom: %+v", firstBrowser.tabs)
+	}
+
+	s.toggleWorkspacePanel()
+	s.selectThread(second)
+	view.Frame()
+	if !s.prefs.ShowWorkspace || s.wsExpanded || s.browserVisibleTab != 21 {
+		t.Fatalf("expected the second session's own browser layout, got open=%v expanded=%v tab=%d",
+			s.prefs.ShowWorkspace, s.wsExpanded, s.browserVisibleTab)
+	}
+	s.openNew()
+	s.selectThread(second)
+	view.Frame()
+	if !s.prefs.ShowWorkspace || s.browserVisibleTab != 21 {
+		t.Fatal("returning from the new-session composer lost the browser pane")
+	}
+	s.selectThread(first)
+	view.Frame()
+	if s.prefs.ShowWorkspace || len(firstBrowser.tabs) != 2 {
+		t.Fatal("a manually hidden browser pane must stay hidden with its tabs retained")
+	}
+}
+
 func TestBrowserReloadIconAnimatesOnlyWhileLoading(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.ShowWorkspace = true
@@ -221,6 +295,7 @@ func TestBrowserSiteInformationAndClearControls(t *testing.T) {
 	if !tt.HasText(s.tr("Clear this site's offline cache?")) {
 		t.Fatal("clearing site data should ask for confirmation")
 	}
+	saveOptionalBrowserShot(t, tt, "site-clear-confirm.png")
 	mustClick(t, tt, s.tr("Confirm clear"))
 	awaitPost()
 	select {
@@ -241,6 +316,118 @@ func TestBrowserSiteInformationAndClearControls(t *testing.T) {
 		t.Fatal("HTTP page must report an unencrypted connection")
 	}
 	saveOptionalBrowserShot(t, tt, "site-information.png")
+}
+
+func TestBrowserLibraryEmptyResultsAndReturnToPage(t *testing.T) {
+	for _, appearance := range []string{"light", "dark"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Theme, s.prefs.Appearance = "spring-missive", appearance
+			s.prefs.Language, s.prefs.ReduceMotion, s.prefs.ShowWorkspace = "zh-Hans", true, true
+			s.page, s.wsOpenTabs, s.wsExpanded = wsPageBrowser, []int{wsPageBrowser}, true
+			s.browserSurface = newBrowserSurfaceHub()
+			v := &s.panel(s.selected).browser
+			v.loaded, v.lastThreadID, v.activeTabID = true, s.selected, 10
+			v.engine.Status = browser.EngineReady
+			v.tabs = []browser.TabRecord{{Snapshot: browser.TabSnapshot{TabID: 10, URL: "https://example.com", Title: "Example"}}}
+			v.library.page = "downloads"
+
+			tt := ui.NewTester(s.view, 1380, 880)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			settleFrames(t, tt, 400*time.Millisecond)
+			if !tt.HasText(s.tr("No downloads yet")) {
+				t.Fatal("the download pane should explain the empty state")
+			}
+			saveOptionalBrowserShot(t, tt, "downloads-empty-"+appearance+".png")
+
+			v.library.downloads = []browser.DownloadFile{
+				{ID: "1", Name: "workspace-export.zip", State: browser.DownloadPending, Bytes: 400000, Total: 800000},
+				{ID: "2", Name: "reference.pdf", State: browser.DownloadCompleted, Bytes: 120000, Path: "reference.pdf"},
+			}
+			tt.Frame()
+			if !tt.HasText("workspace-export.zip") || !tt.HasText("reference.pdf") {
+				t.Fatal("the download pane did not render the live transfers")
+			}
+			saveOptionalBrowserShot(t, tt, "downloads-active-"+appearance+".png")
+
+			v.library.query = "no such download"
+			tt.Frame()
+			if !tt.HasText(s.tr("No matching results")) {
+				t.Fatal("a search with no results should have a clear empty state")
+			}
+			mustClick(t, tt, s.tr("Clear search"))
+			if v.library.query != "" || !tt.HasText("reference.pdf") {
+				t.Fatal("clearing the filter should restore the download list")
+			}
+			tt.Key(0, ui.KeyEscape)
+			if v.library.page != "" || !s.wsExpanded || v.activeTabID != 10 {
+				t.Fatal("Escape should close the list and return to the page in the expanded workspace")
+			}
+		})
+	}
+}
+
+func TestBrowserPageContextMenuKeyboardAndViewportEdges(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Theme, s.prefs.Appearance = "spring-missive", "light"
+	s.prefs.Language, s.prefs.ReduceMotion, s.prefs.ShowWorkspace = "zh-Hans", true, true
+	s.browserSurface = newBrowserSurfaceHub()
+	s.page, s.wsOpenTabs = wsPageBrowser, []int{wsPageBrowser}
+	v := &s.panel(s.selected).browser
+	v.loaded, v.lastThreadID, v.activeTabID = true, s.selected, 10
+	v.engine = browser.ConnectInfo{Status: browser.EngineReady, CEF: true}
+	v.tabs = []browser.TabRecord{{Snapshot: browser.TabSnapshot{
+		TabID: 10, URL: "https://example.com", Title: "Example", CanGoBack: true,
+	}}}
+
+	tt := ui.NewTester(s.view, 1180, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 400*time.Millisecond)
+	viewport := s.browserSurface.surfaceRect
+	open := func(menu browser.PageContextMenu) {
+		t.Helper()
+		menu.X, menu.Y = int32(viewport.W-2), int32(viewport.H-2)
+		v.tabs[0].ContextMenu = &menu
+		tt.Frame()
+		if node, ok := tt.AccessByRole(ui.RoleMenu, s.tr("Page menu")); !ok ||
+			node.Bounds.W == 0 || node.Bounds.H == 0 ||
+			node.Bounds.X < viewport.X || node.Bounds.Y < viewport.Y ||
+			node.Bounds.X+node.Bounds.W > viewport.X+viewport.W ||
+			node.Bounds.Y+node.Bounds.H > viewport.Y+viewport.H {
+			t.Fatalf("the page menu should stay inside the viewport near its lower-right edge: menu=%+v viewport=%+v", node.Bounds, viewport)
+		}
+	}
+	open(browser.PageContextMenu{ID: 1})
+	for _, label := range []string{"Back", "Forward", "Reload", "Print page", "Inspect element"} {
+		if !tt.HasText(s.tr(label)) {
+			t.Fatalf("the page menu is missing %q", label)
+		}
+	}
+	saveOptionalBrowserShot(t, tt, "context-menu-page-light.png")
+	tt.Key(0, ui.KeyEscape)
+	if v.contextMenu(v.tabs[0]) != nil {
+		t.Fatal("Escape did not close the page menu")
+	}
+
+	open(browser.PageContextMenu{ID: 2, Link: "https://example.com/docs"})
+	tt.Key(0, ui.KeyHome)
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyEnter)
+	if v.contextMenu(v.tabs[0]) != nil || tt.Clipboard() != "https://example.com/docs" {
+		t.Fatal("the arrow keys and Enter should choose Copy link and close the menu")
+	}
+
+	s.prefs.Appearance = "dark"
+	settleFrames(t, tt, 400*time.Millisecond)
+	flags := uint32(1<<0 | 1<<3 | 1<<6) // undo, copy, select all
+	open(browser.PageContextMenu{ID: 3, Edit: true, EditFlags: &flags, Text: "Selected text"})
+	for label, disabled := range map[string]bool{"Undo": false, "Redo": true, "Cut": true, "Copy": false, "Paste": true, "Select all": false} {
+		item, ok := tt.AccessByRole(ui.RoleMenuItem, s.tr(label))
+		if !ok || item.Disabled != disabled {
+			t.Fatalf("edit state for %q: found=%v disabled=%v, want disabled=%v", label, ok, item.Disabled, disabled)
+		}
+	}
+	saveOptionalBrowserShot(t, tt, "context-menu-edit-dark.png")
 }
 
 func TestInteractiveBrowserChromeLayoutAndNoChecks(t *testing.T) {

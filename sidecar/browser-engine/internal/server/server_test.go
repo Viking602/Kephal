@@ -3,6 +3,7 @@ package server_test
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,13 @@ import (
 	"vortex-browser-engine/internal/server"
 	"vortex-browser-engine/internal/wire"
 )
+
+const backgroundAnimationProbe = `new Promise(resolve => {
+	let frames = 0;
+	function tick() { if (++frames < 2) requestAnimationFrame(tick); }
+	requestAnimationFrame(tick);
+	setTimeout(() => resolve(!document.hidden && frames >= 2), 250);
+})`
 
 func TestSidecarPolicyAndKeys(t *testing.T) {
 	if !policy.IsNavigationAllowed("http://127.0.0.1:3000") || !policy.IsNavigationAllowed("https://example.com") {
@@ -52,6 +60,10 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 
 	gotHTTPHeaders := make(chan [3]string, 4)
 	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/language" {
+			_, _ = fmt.Fprint(w, r.Header.Get("Accept-Language"))
+			return
+		}
 		select {
 		case gotHTTPHeaders <- [3]string{r.Header.Get("User-Agent"), r.Header.Get("Sec-Ch-Ua"), r.Header.Get("Sec-Ch-Ua-Mobile")}:
 		default:
@@ -76,6 +88,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 		errCh <- server.Run(server.Options{
 			SocketPath:     sockPath,
 			ProfileDir:     profileDir,
+			Language:       "zh-CN",
 			ReconnectGrace: 10 * time.Second,
 			EmptyGrace:     30 * time.Second,
 			OnListening:    func() { close(readyCh) },
@@ -195,7 +208,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 					case gotAX <- m:
 					default:
 					}
-				} else if m.RequestID == 502 {
+				} else if m.RequestID == 502 || m.RequestID == 503 {
 					select {
 					case gotUA <- m:
 					default:
@@ -218,13 +231,14 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 	// resize (500x760 @ 1.5x -> 750x1140 physical px) before openTab finishes to verify both
 	// pendingResize race preservation and true HiDPI screencast rendering.
 	send(ctrlConn, wire.HostMsg{
-		Type:     "open_tab",
-		TabID:    1,
-		URL:      pageSrv.URL,
-		WidthPt:  960,
-		HeightPt: 640,
-		Scale:    1,
-		Focused:  true,
+		Type:      "open_tab",
+		TabID:     1,
+		URL:       pageSrv.URL,
+		WidthPt:   960,
+		HeightPt:  640,
+		KeepAlive: true,
+		Scale:     1,
+		Focused:   true,
 	})
 	send(surfConn, wire.HostMsg{
 		Type:     "resize",
@@ -361,7 +375,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 		RequestID: 502,
 		Method:    "Runtime.evaluate",
 		Params: map[string]any{
-			"expression":    `({ua: navigator.userAgent, brands: navigator.userAgentData?.brands, mobile: navigator.userAgentData?.mobile})`,
+			"expression":    `({ua: navigator.userAgent, brands: navigator.userAgentData?.brands, mobile: navigator.userAgentData?.mobile, language: navigator.language})`,
 			"returnByValue": true,
 		},
 	})
@@ -373,8 +387,51 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 			!strings.Contains(s, "Google Chrome") || !strings.Contains(s, `"mobile":false`) {
 			t.Fatalf("expected standard Chrome navigator.userAgent & userAgentData.brands, got %s", s)
 		}
+		if !strings.Contains(s, `"language":"zh-CN"`) {
+			t.Fatalf("unexpected initial browser language: %s", s)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for JS navigator.userAgent check")
+	}
+
+	send(ctrlConn, wire.HostMsg{Type: "set_language", Language: "en-US"})
+	send(ctrlConn, wire.HostMsg{Type: "set_zoom", TabID: 1, Factor: 0.1})
+	send(ctrlConn, wire.HostMsg{Type: "set_visible_tabs"})
+	send(ctrlConn, wire.HostMsg{
+		Type: "cdp_call", TabID: 1, RequestID: 503, Method: "Runtime.evaluate",
+		Params: map[string]any{
+			"expression": `Promise.all([
+				fetch('/language', {cache: 'no-store'}).then(r => r.text()),
+				` + backgroundAnimationProbe + `,
+			]).then(([header, backgroundRunning]) => ({
+				request: header.split(',')[0],
+				language: navigator.language,
+				locale: Intl.DateTimeFormat().resolvedOptions().locale,
+				zoom: Number(getComputedStyle(document.documentElement).zoom),
+				backgroundRunning,
+			}))`,
+			"returnByValue": true,
+			"awaitPromise":  true,
+		},
+	})
+	select {
+	case result := <-gotUA:
+		var value struct {
+			Result struct {
+				Value struct {
+					Request, Language, Locale string
+					Zoom                      float64
+					BackgroundRunning         bool
+				}
+			}
+		}
+		if !result.OK || json.Unmarshal(result.Result, &value) != nil ||
+			value.Result.Value.Request != "en-US" || value.Result.Value.Language != "en-US" ||
+			value.Result.Value.Locale != "en-US" || value.Result.Value.Zoom != 0.1 || !value.Result.Value.BackgroundRunning {
+			t.Fatalf("unexpected browser state in the background: %s", result.Result)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for updated language and zoom")
 	}
 
 	// Clean shutdown
@@ -404,10 +461,14 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 		t.Skipf("no libcef runtime found at %q (set CEF_PATH to run live CEF 158 OSR test)", cefDir)
 	}
 
-	gotHTTPHeaders := make(chan [2]string, 4)
+	gotHTTPHeaders := make(chan [3]string, 4)
 	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/language" {
+			_, _ = fmt.Fprint(w, r.Header.Get("Accept-Language"))
+			return
+		}
 		select {
-		case gotHTTPHeaders <- [2]string{r.Header.Get("User-Agent"), r.Header.Get("Sec-Ch-Ua")}:
+		case gotHTTPHeaders <- [3]string{r.Header.Get("User-Agent"), r.Header.Get("Sec-Ch-Ua"), r.Header.Get("Accept-Language")}:
 		default:
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -441,7 +502,7 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 	profileDir := filepath.Join(tmp, "profile")
 
 	cmd := exec.Command(binPath, "--socket", sockPath, "--profile", profileDir)
-	cmd.Env = append(os.Environ(), "CEF_PATH="+cefDir, "VORTEX_BROWSER_BACKEND=cef")
+	cmd.Env = append(os.Environ(), "CEF_PATH="+cefDir, "VORTEX_BROWSER_BACKEND=cef", "VORTEX_BROWSER_LANGUAGE=zh-CN")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("stdout pipe: %v", err)
@@ -602,13 +663,14 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 	}
 
 	send(ctrlConn, wire.HostMsg{
-		Type:     "open_tab",
-		TabID:    1,
-		URL:      pageSrv.URL,
-		WidthPt:  500,
-		HeightPt: 760,
-		Scale:    1.5,
-		Focused:  true,
+		Type:      "open_tab",
+		TabID:     1,
+		URL:       pageSrv.URL,
+		WidthPt:   500,
+		HeightPt:  760,
+		Scale:     1.5,
+		Focused:   true,
+		KeepAlive: true,
 	})
 	send(ctrlConn, wire.HostMsg{Type: "set_visible_tabs", TabIDs: []uint64{1}})
 
@@ -690,11 +752,11 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 	}
 
 	// Verify real in-process CDP Accessibility.getFullAXTree
-	waitCDP := func(reqID uint64, method string, params map[string]any) wire.EngineMsg {
+	waitCDP := func(tabID, reqID uint64, method string, params map[string]any) wire.EngineMsg {
 		t.Helper()
 		send(ctrlConn, wire.HostMsg{
 			Type:      "cdp_call",
-			TabID:     1,
+			TabID:     tabID,
 			RequestID: reqID,
 			Method:    method,
 			Params:    params,
@@ -714,7 +776,7 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 		}
 	}
 
-	ax := waitCDP(701, "Accessibility.getFullAXTree", map[string]any{})
+	ax := waitCDP(1, 701, "Accessibility.getFullAXTree", map[string]any{})
 	if !ax.OK || !strings.Contains(string(ax.Result), "Hello From Pure-Go CEF 158 OSR") {
 		t.Fatalf("unexpected CEF AXTree: ok=%v result=%s", ax.OK, string(ax.Result))
 	}
@@ -726,11 +788,14 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 		if !strings.Contains(hdr[0], "Chrome/158") || strings.Contains(hdr[0], "HeadlessChrome") {
 			t.Fatalf("unexpected CEF HTTP User-Agent: %q", hdr[0])
 		}
+		if !strings.HasPrefix(hdr[2], "zh-CN") {
+			t.Fatalf("initial Accept-Language = %q, want zh-CN", hdr[2])
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing HTTP request headers")
 	}
 
-	envResp := waitCDP(702, "Runtime.evaluate", map[string]any{
+	envResp := waitCDP(1, 702, "Runtime.evaluate", map[string]any{
 		"expression":    `JSON.stringify({ua: navigator.userAgent, webdriver: navigator.webdriver, brands: navigator.userAgentData ? navigator.userAgentData.brands : []})`,
 		"returnByValue": true,
 	})
@@ -761,7 +826,7 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 	}
 
 	// Verify real CEF OSR mouse click updates DOM title via #go-btn onclick handler
-	btnBox := waitCDP(703, "Runtime.evaluate", map[string]any{
+	btnBox := waitCDP(1, 703, "Runtime.evaluate", map[string]any{
 		"expression":    `(() => { const r = document.getElementById('go-btn').getBoundingClientRect(); return JSON.stringify({x: r.left + r.width/2, y: r.top + r.height/2}); })()`,
 		"returnByValue": true,
 	})
@@ -785,9 +850,67 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 	send(surfConn, wire.HostMsg{Type: "mouse_button", TabID: 1, X: pt.X, Y: pt.Y, Button: wire.PointerPrimary, Up: true, Clicks: 1})
 	waitTitle("Clicked OK")
 
-	// Verify float64 purego vtable call (set_zoom_level) + wheel scroll without crash
-	send(ctrlConn, wire.HostMsg{Type: "set_zoom", TabID: 1, Factor: 1.25})
+	var evalID uint64 = 800
+	awaitValue := func(tabID uint64, expression, want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			evalID++
+			result := waitCDP(tabID, evalID, "Runtime.evaluate", map[string]any{
+				"expression": expression, "returnByValue": true, "awaitPromise": true,
+			})
+			var value struct {
+				Result struct{ Value json.RawMessage }
+			}
+			if result.OK && json.Unmarshal(result.Result, &value) == nil && string(value.Result.Value) == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: want %s, got %s", expression, want, result.Result)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	awaitValue(1, `[navigator.language, Intl.DateTimeFormat().resolvedOptions().locale]`, `["zh-CN","zh-CN"]`)
+	send(ctrlConn, wire.HostMsg{Type: "set_language", Language: "en-US"})
+	awaitValue(1, `[navigator.language, Intl.DateTimeFormat().resolvedOptions().locale]`, `["en-US","en-US"]`)
+	awaitValue(1, `fetch('/language', {cache:'no-store'}).then(r => r.text()).then(s => s.split(',')[0])`, `"en-US"`)
+
+	awaitValue(1, `(() => {
+		window.keys = [];
+		for (const type of ['keydown', 'keyup']) {
+			addEventListener(type, event => keys.push([type, event.code, event.repeat]));
+		}
+		document.querySelector('#txt').focus();
+		return true;
+	})()`, "true")
+	send(surfConn, wire.HostMsg{Type: "key", TabID: 1, Down: true, Text: "w", Raw: true})
+	send(surfConn, wire.HostMsg{Type: "key_char", TabID: 1, Text: "w"})
+	send(surfConn, wire.HostMsg{Type: "key", TabID: 1, Down: true, Text: "w", Raw: true, Repeat: true})
+	send(surfConn, wire.HostMsg{Type: "key", TabID: 1, Text: "w", Raw: true})
+	awaitValue(1, `[keys, document.querySelector('#txt').value]`, `[[["keydown","KeyW",false],["keydown","KeyW",true],["keyup","KeyW",false]],"w"]`)
+
+	const zoomReadback = `Math.round(devicePixelRatio * Number(getComputedStyle(document.documentElement).zoom) * 100)`
+	for _, factor := range []float64{0.1, 10, 1} {
+		send(ctrlConn, wire.HostMsg{Type: "set_zoom", TabID: 1, Factor: factor})
+		awaitValue(1, zoomReadback, fmt.Sprint(int(factor*100)))
+	}
 	send(surfConn, wire.HostMsg{Type: "wheel", TabID: 1, X: pt.X, Y: pt.Y, DX: 0, DY: -120})
+
+	// A tab opened after switching languages must send the new header on its first request.
+	private := wire.ContextKind{Kind: "private"}
+	send(ctrlConn, wire.HostMsg{
+		Type: "open_tab", TabID: 2, URL: pageSrv.URL + "/language",
+		WidthPt: 640, HeightPt: 720, Scale: 1, Focused: true, Context: &private, Factor: 0.15,
+	})
+	awaitValue(2, `document.body?.textContent.split(',')[0]`, `"en-US"`)
+	awaitValue(2, zoomReadback, "15")
+
+	// Switching sessions stops frame delivery for the old tab while its document runs.
+	send(ctrlConn, wire.HostMsg{Type: "set_visible_tabs", TabIDs: []uint64{2}})
+	awaitValue(1, backgroundAnimationProbe, "true")
+	send(ctrlConn, wire.HostMsg{Type: "set_visible_tabs", TabIDs: []uint64{1}})
+	awaitValue(1, `document.querySelector('#txt').value`, `"w"`)
 
 	// Clean shutdown
 	send(ctrlConn, wire.HostMsg{Type: "shutdown"})

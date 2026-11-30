@@ -18,7 +18,11 @@ import (
 	"vortex/internal/ui/kubai"
 )
 
-const builtinCodexProviderID = "__builtin_codex__"
+const (
+	builtinCodexProviderID = "__builtin_codex__"
+	modelCatalogID         = "__model_catalog__"
+	localMagpieCatalogID   = "__local_magpie__"
+)
 
 type modelProvidersUIState struct {
 	selectedID     string
@@ -29,9 +33,11 @@ type modelProvidersUIState struct {
 	wizShowKey     bool
 	wizTestResult  *app.TestProviderConnectionResult
 	wizFetching    bool
+	wizFetchID     uint64
 	wizFetchErr    string
 	wizModelFilter string
 	wizModelScope  string // "" | "groups"
+	wizModelList   ui.ListState
 	wizHeadersOpen bool
 	wizNewHdrKey   string
 	wizNewHdrVal   string
@@ -53,6 +59,8 @@ type modelProvidersUIState struct {
 	fetchErr       string
 	fetched        []domain.CustomModelEntry
 	fetchFilter    string
+	fetchedList    ui.ListState
+	providerModels ui.ListState
 	codexHostAuth  *agent.AccountInfo
 
 	agentFilter     string
@@ -63,11 +71,15 @@ type modelProvidersUIState struct {
 	editingModelIdx int // 1-based index of inline-expanded model editor; 0 = none
 	editModelCtx    string
 	editModelMaxTok string
+	catalogAgent    string
+	catalogQuery    string
+	catalogList     ui.ListState
 
-	magpieStatus    *app.MagpieStatus
-	magpieDetecting bool
-	magpieProbed    bool
-	magpieSyncing   bool
+	magpieStatus         *app.MagpieStatus
+	magpieProviderStatus map[string]app.MagpieStatus
+	magpieDetecting      bool
+	magpieProbed         bool
+	magpieSyncing        bool
 }
 
 func (s *desktop) modelProvidersNavBadge() string {
@@ -128,13 +140,12 @@ func (s *desktop) codexSyncedRuntimeNames() []string {
 	return names
 }
 
-func (s *desktop) hasConfiguredMagpieProvider(providers []domain.CustomModelProvider) bool {
-	for _, prov := range providers {
-		if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
-			return true
-		}
-	}
-	return false
+func (s *desktop) configuredLocalMagpie(providers []domain.CustomModelProvider) int {
+	root := s.defaultMagpieBaseURL()
+	return slices.IndexFunc(providers, func(p domain.CustomModelProvider) bool {
+		return domain.NormalizeProviderAPI(p.API) == domain.ProviderAPIMagpie &&
+			strings.EqualFold(domain.MagpieBaseRootURL(p.BaseURL), root)
+	})
 }
 
 // Tab 10: Refactored Multi-Protocol Model Providers Studio & 3-Step Add Provider Wizard
@@ -157,12 +168,16 @@ func (s *desktop) settingsModelProvidersPage(c *ui.Context, p palette, narrow bo
 				})
 				return
 			}
-			lobeBtn(c, p, "mp-add-provider-btn", s.tr("Add provider"), btnOpts{
-				Variant: action.Primary,
-				Size:    ltheme.Small,
-				Icon:    kubai.Plus(),
-			}).OnClick(func() {
-				s.openAddProviderWizard()
+			ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+				settingsGlassButton(c, p, "mp-refresh-catalog", s.tr("Refresh models"), kubai.RefreshCw(), true, s.probing || s.mp.magpieDetecting, !s.connected, func() {
+					s.probeWith(true)
+					s.detectLocalMagpieAsync()
+				})
+				lobeBtn(c, p, "mp-add-provider-btn", s.tr("Add provider"), btnOpts{
+					Variant: action.Primary,
+					Size:    ltheme.Small,
+					Icon:    kubai.Plus(),
+				}).OnClick(s.openAddProviderWizard)
 			})
 		},
 	)
@@ -174,6 +189,20 @@ func (s *desktop) settingsModelProvidersPage(c *ui.Context, p palette, narrow bo
 
 	providers := s.settingsDraft.ModelProviders
 	selectedIdx := s.ensureSelectedModelProvider(providers)
+	renderDetail := func() {
+		switch s.mp.selectedID {
+		case builtinCodexProviderID:
+			s.settingsBuiltinCodexDetail(c, p, narrow)
+		case modelCatalogID:
+			s.settingsAgentModelCatalog(c, p)
+		case localMagpieCatalogID:
+			s.settingsLocalMagpieCatalog(c, p)
+		default:
+			if selectedIdx >= 0 && selectedIdx < len(providers) {
+				s.settingsProviderDetailEditor(c, p, selectedIdx, narrow)
+			}
+		}
+	}
 
 	// Top capability & agent filter matrix
 	s.settingsAgentCompatStrip(c, p, providers, narrow)
@@ -181,11 +210,7 @@ func (s *desktop) settingsModelProvidersPage(c *ui.Context, p palette, narrow bo
 	if narrow {
 		ui.Column(c.Key("mp-workbench-narrow")).FillWidth().Gap(12).Children(func() {
 			s.settingsProviderRail(c, p, providers, selectedIdx)
-			if s.mp.selectedID == builtinCodexProviderID {
-				s.settingsBuiltinCodexDetail(c, p, narrow)
-			} else if selectedIdx >= 0 && selectedIdx < len(providers) {
-				s.settingsProviderDetailEditor(c, p, selectedIdx, true)
-			}
+			renderDetail()
 		})
 		return
 	}
@@ -194,13 +219,7 @@ func (s *desktop) settingsModelProvidersPage(c *ui.Context, p palette, narrow bo
 		ui.Column(c).Width(272).Shrink(0).Children(func() {
 			s.settingsProviderRail(c, p, providers, selectedIdx)
 		})
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			if s.mp.selectedID == builtinCodexProviderID {
-				s.settingsBuiltinCodexDetail(c, p, false)
-			} else if selectedIdx >= 0 && selectedIdx < len(providers) {
-				s.settingsProviderDetailEditor(c, p, selectedIdx, false)
-			}
-		})
+		ui.Column(c).Grow(1).MinWidth(0).Children(renderDetail)
 	})
 }
 
@@ -450,7 +469,7 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 	bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
 	nativeCodexCount := len(s.detectedNativeCodexModels())
 	syncedIDs := codexSyncedRuntimeIDs()
-	hasMagpie := s.hasConfiguredMagpieProvider(providers)
+	hasLocalMagpie := s.configuredLocalMagpie(providers) >= 0
 	magpieSt := s.mp.magpieStatus
 
 	agentFilter := strings.ToLower(strings.TrimSpace(s.mp.agentFilter))
@@ -458,6 +477,7 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 
 	s.settingsFlatGroup(c, p, fmt.Sprintf("%s (%d)", s.tr("Providers"), len(providers)+1), func() {
 		ui.Column(c).FillWidth().Padding(8, 8).Gap(6).Children(func() {
+			s.settingsModelCatalogButton(c, p)
 			if len(providers) >= 2 || searchQ != "" {
 				field.Input(c.Key("mp-rail-search"), &s.mp.providerSearch, field.InputProps{
 					Placeholder: s.tr("Search providers…"),
@@ -466,7 +486,8 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 			}
 
 			// Built-in OpenAI (Codex) local bridge source
-			if agentFilter == "" || agentFilter == "codex" || slices.Contains(syncedIDs, agentFilter) {
+			if (agentFilter == "" || agentFilter == "codex" || (bridgeOn && slices.Contains(syncedIDs, agentFilter))) &&
+				(searchQ == "" || strings.Contains("openai codex", searchQ)) {
 				codexActive := s.mp.selectedID == builtinCodexProviderID
 				cBtn := ui.ButtonBase(c.Key("mp-rail-builtin-codex")).Label("OpenAI (Codex)").
 					FillWidth().Padding(9, 10).Gap(9).Radius(9).
@@ -513,13 +534,15 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 			}
 
 			// Quick Magpie Gateway discovery card when not yet added as a provider
-			if !hasMagpie && searchQ == "" {
+			if !hasLocalMagpie && (searchQ == "" || strings.Contains("magpie", searchQ)) {
 				mRunning := magpieSt != nil && magpieSt.Running
 				mInstalled := magpieSt != nil && magpieSt.Installed
 				mBtn := ui.ButtonBase(c.Key("mp-rail-quick-magpie")).Label(s.tr("Magpie (Local Gateway)")).
 					FillWidth().Padding(8, 10).Gap(9).Radius(9).
 					AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if mBtn.Hovered() {
+				if s.mp.selectedID == localMagpieCatalogID {
+					mBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.45))
+				} else if mBtn.Hovered() {
 					mBtn.Background(p.AccentSurface.Alpha(0.65)).Border(1, p.Accent.Alpha(0.42))
 				} else if mRunning {
 					mBtn.Background(p.SuccessSurface.Alpha(0.45)).Border(1, p.Success.Alpha(0.30))
@@ -540,7 +563,7 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 								ui.Text(c, lbl).Font(p.CodeFont).FontSize(9.5).FontWeight(600).TextColor(p.Success).
 									Padding(1, 5).Radius(999).Background(p.SuccessSurface).SingleLine().Shrink(0)
 							case mInstalled:
-								ui.Text(c, s.tr("Detected")).FontSize(9.5).FontWeight(580).TextColor(p.Accent).
+								ui.Text(c, s.tr("Not running")).FontSize(9.5).FontWeight(580).TextColor(p.TextMuted).
 									Padding(1, 5).Radius(999).Background(p.AccentSurface).SingleLine().Shrink(0)
 							default:
 								ui.Text(c, s.tr("Connect")).FontSize(9.5).FontWeight(580).TextColor(p.Accent).
@@ -558,7 +581,8 @@ func (s *desktop) settingsProviderRail(c *ui.Context, p palette, providers []dom
 						ui.Text(c, sub).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 					})
 				}).OnClick(func() {
-					s.openDetectedMagpieWizard()
+					s.selectModelProvider(localMagpieCatalogID)
+					s.detectLocalMagpieAsync()
 				})
 			}
 
@@ -862,7 +886,14 @@ func (s *desktop) apiKeyPlaceholder(api domain.ProviderAPI) string {
 }
 
 func (s *desktop) ensureSelectedModelProvider(providers []domain.CustomModelProvider) int {
-	if s.mp.selectedID == builtinCodexProviderID {
+	switch s.mp.selectedID {
+	case builtinCodexProviderID, modelCatalogID:
+		return -1
+	case localMagpieCatalogID:
+		if idx := s.configuredLocalMagpie(providers); idx >= 0 {
+			s.selectModelProvider(providers[idx].ID)
+			return idx
+		}
 		return -1
 	}
 	for i, p := range providers {
@@ -874,7 +905,7 @@ func (s *desktop) ensureSelectedModelProvider(providers []domain.CustomModelProv
 		s.mp.selectedID = providers[0].ID
 		return 0
 	}
-	s.mp.selectedID = builtinCodexProviderID
+	s.mp.selectedID = modelCatalogID
 	return -1
 }
 
@@ -893,6 +924,8 @@ func (s *desktop) selectModelProvider(id string) {
 	s.mp.fetchFilter = ""
 	s.mp.modelFilter = ""
 	s.mp.modelScope = ""
+	s.mp.providerModels = ui.ListState{}
+	s.mp.catalogList = ui.ListState{}
 	s.mp.manualAddOpen = false
 	s.mp.editingModelIdx = 0
 	s.mp.newModelID = ""
@@ -914,6 +947,9 @@ func (s *desktop) moveModelProvider(idx, delta int) {
 func (s *desktop) nextUniqueProviderID(raw string) string {
 	used := make(map[string]bool, len(s.settingsDraft.ModelProviders))
 	for _, existing := range s.settingsDraft.ModelProviders {
+		used[strings.ToLower(existing.ID)] = true
+	}
+	for _, existing := range s.runtimeSettings.ModelProviders {
 		used[strings.ToLower(existing.ID)] = true
 	}
 	baseID := domain.SanitizeProviderSlug(raw)
@@ -973,7 +1009,7 @@ func (s *desktop) removeModelProviderAt(idx int) {
 	}
 	s.settingsDraft.ModelProviders = append(list[:idx], list[idx+1:]...)
 	if len(s.settingsDraft.ModelProviders) == 0 {
-		s.selectModelProvider(builtinCodexProviderID)
+		s.selectModelProvider(modelCatalogID)
 	} else {
 		nextIdx := min(idx, len(s.settingsDraft.ModelProviders)-1)
 		s.selectModelProvider(s.settingsDraft.ModelProviders[nextIdx].ID)
@@ -989,8 +1025,7 @@ func (s *desktop) mergeMagpieCatalogIntoProvider(idx int, discovered []domain.Cu
 	for i, m := range prov.Models {
 		existingIdx[strings.ToLower(strings.TrimSpace(m.ID))] = i
 	}
-	hadModels := len(prov.Models) > 0
-	for i, dm := range discovered {
+	for _, dm := range discovered {
 		key := strings.ToLower(strings.TrimSpace(dm.ID))
 		if key == "" {
 			continue
@@ -1005,11 +1040,7 @@ func (s *desktop) mergeMagpieCatalogIntoProvider(idx int, discovered []domain.Cu
 			continue
 		}
 		entry := dm.Clone(prov.API)
-		if !hadModels {
-			entry.Enabled = entry.IsRoutingGroup() || i < 5
-		} else {
-			entry.Enabled = entry.IsRoutingGroup() || len(discovered) <= 8
-		}
+		entry.Enabled = true
 		existingIdx[key] = len(prov.Models)
 		prov.Models = append(prov.Models, entry)
 		added++

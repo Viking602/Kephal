@@ -62,6 +62,8 @@ type TabSnapshot struct {
 	AgentDriven  bool        `json:"agent_driven,omitempty"`
 	Document     uint64      `json:"document,omitempty"`
 	Audible      bool        `json:"audible,omitempty"`
+	Fullscreen   bool        `json:"fullscreen,omitempty"`
+	Muted        bool        `json:"muted,omitempty"`
 }
 
 type DialogKind string
@@ -91,6 +93,24 @@ const (
 	PermClipboardRead PermissionKind = "clipboard-read"
 )
 
+type PageContextMenu struct {
+	ID        uint64  `json:"id"`
+	X         int32   `json:"x"`
+	Y         int32   `json:"y"`
+	Link      string  `json:"link,omitempty"`
+	Image     string  `json:"image,omitempty"`
+	Text      string  `json:"text,omitempty"`
+	Edit      bool    `json:"edit,omitempty"`
+	EditFlags *uint32 `json:"edit_flags,omitempty"`
+}
+
+type PageFilePicker struct {
+	ID     uint64   `json:"id"`
+	Mode   string   `json:"mode"`
+	Name   string   `json:"name,omitempty"`
+	Accept []string `json:"accept,omitempty"`
+}
+
 type PermissionPrompt struct {
 	ID        uint64           `json:"id"`
 	Origin    string           `json:"origin"`
@@ -103,6 +123,9 @@ type DownloadState string
 
 const (
 	DownloadPending   DownloadState = "pending"
+	DownloadWaiting   DownloadState = "waiting"
+	DownloadPaused    DownloadState = "paused"
+	DownloadCanceled  DownloadState = "canceled"
 	DownloadCompleted DownloadState = "completed"
 	DownloadFailed    DownloadState = "failed"
 )
@@ -112,6 +135,8 @@ type DownloadFile struct {
 	Name      string        `json:"name"`
 	Mime      string        `json:"mime"`
 	Bytes     uint64        `json:"bytes"`
+	Total     uint64        `json:"total,omitempty"`
+	TabID     uint64        `json:"tab_id"`
 	State     DownloadState `json:"state"`
 	Path      string        `json:"path"`
 	Error     string        `json:"error,omitempty"`
@@ -144,6 +169,7 @@ type HostMsg struct {
 	Context     *ContextKind `json:"context,omitempty"`
 	AgentDriven bool         `json:"agent_driven,omitempty"`
 	Isolated    bool         `json:"isolated,omitempty"`
+	KeepAlive   bool         `json:"keep_alive,omitempty"`
 
 	// Lifecycle / Reload / Zoom / Theme / FPS
 	Active      bool    `json:"active,omitempty"`
@@ -152,26 +178,30 @@ type HostMsg struct {
 	Factor      float64 `json:"factor,omitempty"`
 	Dark        bool    `json:"dark,omitempty"`
 	FPS         uint32  `json:"fps,omitempty"`
+	Language    string  `json:"language,omitempty"`
 
 	// Pointer & Keyboard & IME
 	X float32 `json:"x,omitempty"`
 	Y float32 `json:"y,omitempty"`
 	// Wheel deltas are in DIPs, positive left/up (the CEF convention).
-	DX      float32    `json:"dx,omitempty"`
-	DY      float32    `json:"dy,omitempty"`
-	Precise bool       `json:"precise,omitempty"`
-	Mods    uint8      `json:"mods,omitempty"`
-	Leave   bool       `json:"leave,omitempty"`
-	Button  PointerBtn `json:"button,omitempty"`
-	Up      bool       `json:"up,omitempty"`
-	Clicks  uint32     `json:"clicks,omitempty"`
-	Down    bool       `json:"down,omitempty"`
-	Text    string     `json:"text,omitempty"`
-	Named   string     `json:"named,omitempty"`
-	Commit  string     `json:"commit,omitempty"`
-	Preedit string     `json:"preedit,omitempty"`
-	Caret   *int       `json:"caret,omitempty"`
-	Cmd     string     `json:"cmd,omitempty"`
+	DX       float32    `json:"dx,omitempty"`
+	DY       float32    `json:"dy,omitempty"`
+	Precise  bool       `json:"precise,omitempty"`
+	Mods     uint8      `json:"mods,omitempty"`
+	Leave    bool       `json:"leave,omitempty"`
+	Button   PointerBtn `json:"button,omitempty"`
+	Up       bool       `json:"up,omitempty"`
+	Clicks   uint32     `json:"clicks,omitempty"`
+	Down     bool       `json:"down,omitempty"`
+	Repeat   bool       `json:"repeat,omitempty"`
+	Raw      bool       `json:"raw,omitempty"`
+	Physical string     `json:"physical,omitempty"`
+	Text     string     `json:"text,omitempty"`
+	Named    string     `json:"named,omitempty"`
+	Commit   string     `json:"commit,omitempty"`
+	Preedit  string     `json:"preedit,omitempty"`
+	Caret    *int       `json:"caret,omitempty"`
+	Cmd      string     `json:"cmd,omitempty"`
 
 	// Find
 	Query          string `json:"query,omitempty"`
@@ -191,11 +221,13 @@ type HostMsg struct {
 	FrameID uint64 `json:"frame_id,omitempty"`
 
 	// Dialog / Permission answers
-	ID      uint64 `json:"id,omitempty"`
-	Accept  bool   `json:"accept,omitempty"`
-	Allow   bool   `json:"allow,omitempty"`
-	Dismiss bool   `json:"dismiss,omitempty"`
-	Persist bool   `json:"persist,omitempty"`
+	ID      uint64   `json:"id,omitempty"`
+	Accept  bool     `json:"accept,omitempty"`
+	Allow   bool     `json:"allow,omitempty"`
+	Dismiss bool     `json:"dismiss,omitempty"`
+	Persist bool     `json:"persist,omitempty"`
+	Path    string   `json:"path,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
 }
 
 // EngineMsg is a line-delimited JSON event emitted by the CEF sidecar.
@@ -209,6 +241,7 @@ type EngineMsg struct {
 	ShmFrames     bool   `json:"shm_frames,omitempty"`
 	TabLifecycle  bool   `json:"tab_lifecycle,omitempty"`
 	Hibernation   bool   `json:"tab_hibernation,omitempty"`
+	CEF           bool   `json:"cef,omitempty"`
 
 	// Tab snapshots / lifecycle
 	TabID  uint64        `json:"tab_id,omitempty"`
@@ -241,6 +274,8 @@ type EngineMsg struct {
 	FinalUpdate bool              `json:"final_update,omitempty"`
 	Dialog      *PageDialog       `json:"dialog,omitempty"`
 	Permission  *PermissionPrompt `json:"request,omitempty"`
+	ContextMenu *PageContextMenu  `json:"context_menu,omitempty"`
+	FilePicker  *PageFilePicker   `json:"file_picker,omitempty"`
 	ID          uint64            `json:"id,omitempty"`
 	File        *DownloadFile     `json:"file,omitempty"`
 
@@ -253,10 +288,10 @@ type EngineMsg struct {
 	SessionID string          `json:"session_id,omitempty"`
 }
 
-// ZoomSteps matches Chromium's standard 17-step zoom ladder.
+// ZoomSteps keeps Chromium's usual steps and extends both ends for fixed-size pages.
 var ZoomSteps = []float64{
-	0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.00,
-	1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00, 5.00,
+	0.10, 0.15, 0.20, 0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.00,
+	1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00, 5.00, 6.00, 7.50, 10.00,
 }
 
 // StepZoom moves cur one step in dir (+1 zoom in, -1 zoom out, 0 reset to 1.0).

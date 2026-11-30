@@ -16,13 +16,14 @@ type BrowserTabsParams struct {
 }
 
 type BrowserOpenParams struct {
-	ThreadID string  `json:"thread_id,omitempty"`
-	URL      string  `json:"url"`
-	WidthPt  float32 `json:"width_pt,omitempty"`
-	HeightPt float32 `json:"height_pt,omitempty"`
-	Scale    float32 `json:"scale,omitempty"`
-	Focused  bool    `json:"focused,omitempty"`
-	Private  bool    `json:"private,omitempty"`
+	ThreadID  string  `json:"thread_id,omitempty"`
+	URL       string  `json:"url"`
+	WidthPt   float32 `json:"width_pt,omitempty"`
+	HeightPt  float32 `json:"height_pt,omitempty"`
+	Scale     float32 `json:"scale,omitempty"`
+	Focused   bool    `json:"focused,omitempty"`
+	Private   bool    `json:"private,omitempty"`
+	Transient bool    `json:"transient,omitempty"`
 }
 
 type BrowserTabIDParams struct {
@@ -38,6 +39,31 @@ type BrowserActionParams struct {
 	TabID       uint64 `json:"tab_id"`
 	Action      string `json:"action"` // "back" | "forward" | "reload" | "stop" | "focus"
 	IgnoreCache bool   `json:"ignore_cache,omitempty"`
+}
+
+type BrowserNativeParams struct {
+	TabID  uint64 `json:"tab_id"`
+	Action string `json:"action"`
+	Active bool   `json:"active,omitempty"`
+}
+
+type BrowserContextMenuParams struct {
+	TabID  uint64 `json:"tab_id"`
+	ID     uint64 `json:"id"`
+	Action string `json:"action"`
+}
+
+type BrowserSaveParams struct {
+	TabID  uint64 `json:"tab_id"`
+	ID     string `json:"id,omitempty"`
+	Action string `json:"action,omitempty"`
+	Path   string `json:"path,omitempty"`
+}
+
+type BrowserFilePickerParams struct {
+	TabID uint64   `json:"tab_id"`
+	ID    uint64   `json:"id"`
+	Paths []string `json:"paths,omitempty"`
 }
 
 type BrowserVisibleParams struct {
@@ -87,6 +113,16 @@ type BrowserHistoryParams struct {
 	Limit int    `json:"limit,omitempty"`
 }
 
+type BrowserBookmarkParams struct {
+	browser.Bookmark
+	Saved bool `json:"saved"`
+}
+
+type BrowserPinParams struct {
+	TabID  uint64 `json:"tab_id"`
+	Pinned bool   `json:"pinned"`
+}
+
 type BrowserListToolsParams struct {
 	Token    string   `json:"token"`
 	ThreadID string   `json:"thread_id,omitempty"`
@@ -133,20 +169,38 @@ func (a *App) browserRPC(ctx context.Context, req ipc.Request) (any, error) {
 		}
 		return a.browserMgr.ConnectInfo(), nil
 
+	case "browser.sync_language":
+		return true, a.browserMgr.SyncLanguage()
+
 	case "browser.open":
 		p, err := params[BrowserOpenParams](req)
 		if err != nil {
 			return nil, err
 		}
 		return a.browserMgr.OpenTab(ctx, browser.OpenTabOptions{
-			ThreadID: p.ThreadID,
-			URL:      p.URL,
-			WidthPt:  p.WidthPt,
-			HeightPt: p.HeightPt,
-			Scale:    p.Scale,
-			Focused:  p.Focused,
-			Private:  p.Private,
+			ThreadID:  p.ThreadID,
+			URL:       p.URL,
+			WidthPt:   p.WidthPt,
+			HeightPt:  p.HeightPt,
+			Scale:     p.Scale,
+			Focused:   p.Focused,
+			Private:   p.Private,
+			Transient: p.Transient,
 		})
+
+	case "browser.reopen_tab":
+		p, err := params[BrowserTabsParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.browserMgr.ReopenClosedTab(ctx, p.ThreadID)
+
+	case "browser.pin_tab":
+		p, err := params[BrowserPinParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.browserMgr.SetPinned(p.TabID, p.Pinned)
 
 	case "browser.close":
 		p, err := params[BrowserTabIDParams](req)
@@ -168,6 +222,37 @@ func (a *App) browserRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return true, a.browserMgr.Action(ctx, p.TabID, p.Action, p.IgnoreCache)
+
+	case "browser.native_action":
+		p, err := params[BrowserNativeParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.browserMgr.NativeAction(ctx, p.TabID, p.Action, p.Active)
+
+	case "browser.context_menu":
+		p, err := params[BrowserContextMenuParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.browserMgr.ContextMenuAction(ctx, p.TabID, p.ID, p.Action)
+
+	case "browser.download_action", "browser.save_pdf":
+		p, err := params[BrowserSaveParams](req)
+		if err != nil {
+			return nil, err
+		}
+		if req.Method == "browser.save_pdf" {
+			return true, a.browserMgr.SavePDF(ctx, p.TabID, p.Path)
+		}
+		return true, a.browserMgr.DownloadAction(p.TabID, p.ID, p.Action, p.Path)
+
+	case "browser.file_picker":
+		p, err := params[BrowserFilePickerParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.browserMgr.AnswerFilePicker(p.TabID, p.ID, p.Paths)
 
 	case "browser.visible":
 		p, err := params[BrowserVisibleParams](req)
@@ -204,13 +289,16 @@ func (a *App) browserRPC(ctx context.Context, req ipc.Request) (any, error) {
 		}
 		return true, a.browserMgr.AnswerPermission(p.TabID, p.ID, p.Allow, p.Dismiss, p.Persist)
 
-	case "browser.site_data", "browser.clear_site_data":
+	case "browser.site_data", "browser.clear_site_data", "browser.reset_site_permissions":
 		p, err := params[BrowserSiteParams](req)
 		if err != nil {
 			return nil, err
 		}
 		if req.Method == "browser.clear_site_data" {
 			return true, a.browserMgr.ClearSiteData(ctx, p.TabID, p.Origin, p.Kind)
+		}
+		if req.Method == "browser.reset_site_permissions" {
+			return true, a.browserMgr.ResetSitePermissions(ctx, p.TabID, p.Origin)
 		}
 		return a.browserMgr.ReadSiteData(ctx, p.TabID, p.Origin)
 
@@ -220,6 +308,31 @@ func (a *App) browserRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return a.browserMgr.History(p.Query, p.Limit), nil
+
+	case "browser.remove_history":
+		p, err := params[browser.Bookmark](req)
+		if err != nil {
+			return nil, err
+		}
+		a.browserMgr.RemoveHistory(p.URL)
+		return true, nil
+
+	case "browser.bookmarks":
+		return a.browserMgr.Bookmarks(), nil
+
+	case "browser.set_bookmark":
+		p, err := params[BrowserBookmarkParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return true, a.browserMgr.SetBookmark(p.URL, p.Title, p.Saved)
+
+	case "browser.downloads":
+		p, err := params[BrowserTabsParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.browserMgr.Downloads(p.ThreadID), nil
 
 	case "browser.list_tools":
 		p, err := params[BrowserListToolsParams](req)

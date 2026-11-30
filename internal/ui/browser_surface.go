@@ -77,7 +77,7 @@ type browserSurfaceHub struct {
 	cursors           map[uint64]browser.CursorKind
 	imeCarets         map[uint64]ui.Rect
 	imeComposing      map[uint64]bool
-	keysDown          map[uint64]map[ui.Key]bool
+	keysDown          map[uint64]map[browserKeyID]browser.HostMsg
 
 	// Zero-rebuild input & cursor fast path (protected by mu where accessed
 	// across the socket reader goroutine and the main UI thread).
@@ -238,7 +238,7 @@ func newBrowserSurfaceHub() *browserSurfaceHub {
 		cursors:           make(map[uint64]browser.CursorKind),
 		imeCarets:         make(map[uint64]ui.Rect),
 		imeComposing:      make(map[uint64]bool),
-		keysDown:          make(map[uint64]map[ui.Key]bool),
+		keysDown:          make(map[uint64]map[browserKeyID]browser.HostMsg),
 	}
 }
 
@@ -486,6 +486,7 @@ func (h *browserSurfaceHub) setVisibleTab(tabID uint64) {
 	old := h.visibleTab
 	h.visibleTab, h.trackVisible = tabID, true
 	var dropped []pendingSurfaceFrame
+	var keys map[browserKeyID]browser.HostMsg
 	if old != tabID {
 		h.repaintArmed = false
 		h.waitForFrame = false
@@ -496,9 +497,11 @@ func (h *browserSurfaceHub) setVisibleTab(tabID uint64) {
 		dropped = h.pendingFrames[old]
 		delete(h.pendingFrames, old)
 		delete(h.imeComposing, old)
+		keys = h.keysDown[old]
 		delete(h.keysDown, old)
 	}
 	h.mu.Unlock()
+	h.releaseKeys(keys)
 	recycleSurfaceFrames(dropped)
 }
 
@@ -662,6 +665,7 @@ func (h *browserSurfaceHub) handleFastSurfaceEvent(ev browserSurfaceInputEvent) 
 	var entryApply func(uint8)
 	var entryCur uint8
 	var msg *browser.HostMsg
+	var keys map[browserKeyID]browser.HostMsg
 	consumed := false
 
 	h.mu.Lock()
@@ -682,6 +686,7 @@ func (h *browserSurfaceHub) handleFastSurfaceEvent(ev browserSurfaceInputEvent) 
 				m := browser.HostMsg{Type: "ime", TabID: tabID}
 				msg = &m
 			}
+			keys = h.keysDown[tabID]
 			delete(h.keysDown, tabID)
 		}
 		if !inNow && h.nativeCursorOverridden && h.setNativeCursorNow != nil {
@@ -699,12 +704,16 @@ func (h *browserSurfaceHub) handleFastSurfaceEvent(ev browserSurfaceInputEvent) 
 	case fastEventPointerCancel, fastEventPointerLeave, fastEventSurfaceBlur:
 		h.buttonsDown = 0
 		h.pointerInSurface = false
-		if ev.kind == fastEventSurfaceBlur && tabID != 0 {
+		if ev.kind == fastEventSurfaceBlur {
+			if tabID == 0 {
+				tabID = h.visibleTab
+			}
 			if h.imeComposing[tabID] {
 				delete(h.imeComposing, tabID)
 				m := browser.HostMsg{Type: "ime", TabID: tabID}
 				msg = &m
 			}
+			keys = h.keysDown[tabID]
 			delete(h.keysDown, tabID)
 		}
 		if h.nativeCursorOverridden && h.setNativeCursorNow != nil {
@@ -770,6 +779,7 @@ func (h *browserSurfaceHub) handleFastSurfaceEvent(ev browserSurfaceInputEvent) 
 	if msg != nil {
 		h.send(*msg)
 	}
+	h.releaseKeys(keys)
 	return consumed
 }
 
@@ -1363,6 +1373,12 @@ func (h *browserSurfaceHub) close() {
 }
 
 type browserSurfaceHooks struct {
+	onFullscreen    func()
+	onDevTools      func()
+	onPrint         func()
+	onReopenTab     func()
+	onBookmark      func()
+	onLibrary       func(string)
 	onZoom          func(dir int)
 	onNewTab        func()
 	onNewPrivateTab func()
@@ -1443,30 +1459,50 @@ func (h *browserSurfaceHub) consumeIMEComposing(tabID uint64) bool {
 	return v
 }
 
-func (h *browserSurfaceHub) trackKeyForward(tabID uint64, key ui.Key, down bool) bool {
-	if h == nil || tabID == 0 || key == ui.KeyUnknown {
-		return down
+type browserKeyID struct {
+	code ui.KeyCode
+	key  ui.Key
+}
+
+func browserKeyForEvent(ev ui.InputEvent) browserKeyID {
+	if ev.Code != ui.CodeUnknown {
+		return browserKeyID{code: ev.Code}
 	}
+	return browserKeyID{key: ev.Key}
+}
+
+func (h *browserSurfaceHub) sendKeyDown(tabID uint64, ev ui.InputEvent, msg browser.HostMsg) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if down {
-		if h.keysDown == nil {
-			h.keysDown = make(map[uint64]map[ui.Key]bool)
-		}
-		m := h.keysDown[tabID]
-		if m == nil {
-			m = make(map[ui.Key]bool)
-			h.keysDown[tabID] = m
-		}
-		m[key] = true
-		return true
+	keys := h.keysDown[tabID]
+	if keys == nil {
+		keys = make(map[browserKeyID]browser.HostMsg)
+		h.keysDown[tabID] = keys
 	}
-	m := h.keysDown[tabID]
-	if m == nil || !m[key] {
-		return false
+	keys[browserKeyForEvent(ev)] = msg
+	h.mu.Unlock()
+	h.send(msg)
+}
+
+func (h *browserSurfaceHub) sendKeyUp(tabID uint64, ev ui.InputEvent) bool {
+	h.mu.Lock()
+	keys := h.keysDown[tabID]
+	key := browserKeyForEvent(ev)
+	msg, ok := keys[key]
+	delete(keys, key)
+	h.mu.Unlock()
+	if ok {
+		msg.Down, msg.Repeat = false, false
+		msg.Mods = mapBrowserMods(ev.Mods)
+		h.send(msg)
 	}
-	delete(m, key)
-	return true
+	return ok
+}
+
+func (h *browserSurfaceHub) releaseKeys(keys map[browserKeyID]browser.HostMsg) {
+	for _, msg := range keys {
+		msg.Down, msg.Repeat, msg.Mods = false, false, 0
+		h.send(msg)
+	}
 }
 
 func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabRecord, hooks browserSurfaceHooks) {
@@ -1567,105 +1603,115 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 			return true
 
 		case ui.InputKeyDown, ui.InputKeyUp:
-			down := ev.Kind == ui.InputKeyDown
+			if ev.Kind == ui.InputKeyUp {
+				return hub.sendKeyUp(tabID, ev)
+			}
 			if hub.isIMEComposing(tabID) && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
 				// While the OS IME is actively composing, keep plain keys (e.g.
 				// Enter/Backspace/Escape/Arrows) out of CEF and Vortex global
 				// shortcuts so the IME owns candidate navigation & cancellation.
 				return true
 			}
-			if down {
-				primary := ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&ui.Alt == 0
-				switch {
-				case ev.Key == ui.KeyF5:
-					if hooks.onReload != nil {
-						hooks.onReload(ev.Mods&(ui.Ctrl|ui.Shift) != 0)
-						return true
-					}
-				case ev.Key == ui.KeyBack || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyLeft):
-					if hooks.onBack != nil {
-						hooks.onBack()
-						return true
-					}
-				case ev.Key == ui.KeyForward || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyRight):
-					if hooks.onForward != nil {
-						hooks.onForward()
-						return true
-					}
-				case ev.Key == ui.KeyEscape && hooks.onEscape != nil && hooks.onEscape():
-					return true
-				case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyN:
-					if hooks.onNewPrivateTab != nil {
-						hooks.onNewPrivateTab()
-						return true
-					}
-				case primary && ev.Key == ui.KeyT:
-					if hooks.onNewTab != nil {
-						hooks.onNewTab()
-						return true
-					}
-				case primary && ev.Key == ui.KeyW:
-					if hooks.onCloseTab != nil {
-						hooks.onCloseTab()
-						return true
-					}
-				case primary && ev.Key == ui.KeyR:
-					if hooks.onReload != nil {
-						hooks.onReload(ev.Mods&ui.Shift != 0)
-						return true
-					}
-				case primary && ev.Key == ui.KeyF:
-					if hooks.onToggleFind != nil {
-						hooks.onToggleFind()
-						return true
-					}
-				case primary && ev.Key == ui.Key0:
-					if hooks.onZoom != nil {
-						hooks.onZoom(0)
-						return true
-					}
-				case primary && ev.Key == ui.KeyEqual:
-					if hooks.onZoom != nil {
-						hooks.onZoom(1)
-						return true
-					}
-				case primary && ev.Key == ui.KeyMinus:
-					if hooks.onZoom != nil {
-						hooks.onZoom(-1)
-						return true
-					}
-				}
-			}
-			if named := mapBrowserNamedKey(ev.Key); named != "" {
-				if !hub.trackKeyForward(tabID, ev.Key, down) {
+			primary := ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&ui.Alt == 0
+			switch {
+			case ev.Key == ui.KeyF5:
+				if hooks.onReload != nil {
+					hooks.onReload(ev.Mods&(ui.Ctrl|ui.Shift) != 0)
 					return true
 				}
-				hub.send(browser.HostMsg{
-					Type:  "key",
-					TabID: tabID,
-					Down:  down,
-					Named: named,
-					Mods:  mods,
-				})
+			case ev.Key == ui.KeyBack || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyLeft):
+				if hooks.onBack != nil {
+					hooks.onBack()
+					return true
+				}
+			case ev.Key == ui.KeyForward || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyRight):
+				if hooks.onForward != nil {
+					hooks.onForward()
+					return true
+				}
+			case ev.Key == ui.KeyEscape && hooks.onEscape != nil && hooks.onEscape():
 				return true
-			}
-			// Forward modified shortcut chords (e.g. Ctrl+A, Ctrl+Z, Alt+Left)
-			if ev.Mods&(ui.Ctrl|ui.Alt|ui.Super) != 0 {
-				if ch := keyASCIIHint(ev.Key); ch != "" {
-					if !hub.trackKeyForward(tabID, ev.Key, down) {
-						return true
-					}
-					hub.send(browser.HostMsg{
-						Type:  "key",
-						TabID: tabID,
-						Down:  down,
-						Text:  ch,
-						Mods:  mods,
-					})
+			case ev.Key == ui.KeyF11 && hooks.onFullscreen != nil:
+				hooks.onFullscreen()
+				return true
+			case ev.Key == ui.KeyF12 && hooks.onDevTools != nil:
+				hooks.onDevTools()
+				return true
+			case primary && ev.Key == ui.KeyP && hooks.onPrint != nil:
+				hooks.onPrint()
+				return true
+			case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyT && hooks.onReopenTab != nil:
+				hooks.onReopenTab()
+				return true
+			case primary && ev.Key == ui.KeyD && hooks.onBookmark != nil:
+				hooks.onBookmark()
+				return true
+			case primary && ev.Key == ui.KeyH && hooks.onLibrary != nil:
+				hooks.onLibrary("history")
+				return true
+			case primary && ev.Key == ui.KeyJ && hooks.onLibrary != nil:
+				hooks.onLibrary("downloads")
+				return true
+			case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyN:
+				if hooks.onNewPrivateTab != nil {
+					hooks.onNewPrivateTab()
+					return true
+				}
+			case primary && ev.Key == ui.KeyT:
+				if hooks.onNewTab != nil {
+					hooks.onNewTab()
+					return true
+				}
+			case primary && ev.Key == ui.KeyW:
+				if hooks.onCloseTab != nil {
+					hooks.onCloseTab()
+					return true
+				}
+			case primary && ev.Key == ui.KeyR:
+				if hooks.onReload != nil {
+					hooks.onReload(ev.Mods&ui.Shift != 0)
+					return true
+				}
+			case primary && ev.Key == ui.KeyF:
+				if hooks.onToggleFind != nil {
+					hooks.onToggleFind()
+					return true
+				}
+			case primary && ev.Key == ui.Key0:
+				if hooks.onZoom != nil {
+					hooks.onZoom(0)
+					return true
+				}
+			case primary && ev.Key == ui.KeyEqual:
+				if hooks.onZoom != nil {
+					hooks.onZoom(1)
+					return true
+				}
+			case primary && ev.Key == ui.KeyMinus:
+				if hooks.onZoom != nil {
+					hooks.onZoom(-1)
 					return true
 				}
 			}
-			return false
+			msg := browser.HostMsg{Type: "key", TabID: tabID, Down: true, Repeat: ev.Repeat, Mods: mods}
+			msg.Named = mapBrowserNamedKey(ev.Key)
+			if msg.Named == "" {
+				msg.Named = mapBrowserModifierKey(ev.Code)
+			}
+			if msg.Named == "" {
+				msg.Text = keyASCIIHint(ev.Key)
+				msg.Physical = keyASCIIHint(ev.PhysicalKey)
+				if msg.Text == "" {
+					msg.Text = msg.Physical
+				}
+				if msg.Text == "" {
+					return false
+				}
+				// The OS delivers the layout's text separately in InputText.
+				msg.Raw = true
+			}
+			hub.sendKeyDown(tabID, ev, msg)
+			return true
 
 		case ui.InputText:
 			if ev.Text == "" {
@@ -1680,9 +1726,8 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 				})
 			} else {
 				hub.send(browser.HostMsg{
-					Type:  "key",
+					Type:  "key_char",
 					TabID: tabID,
-					Down:  true,
 					Text:  ev.Text,
 					Mods:  mods,
 				})
@@ -1953,8 +1998,53 @@ func keyASCIIHint(k ui.Key) string {
 	if k >= ui.Key0 && k <= ui.Key9 {
 		return string(rune('0' + (k - ui.Key0)))
 	}
-	if k == ui.KeySpace {
+	switch k {
+	case ui.KeySpace:
 		return " "
+	case ui.KeyMinus:
+		return "-"
+	case ui.KeyEqual:
+		return "="
+	case ui.KeyBracketLeft:
+		return "["
+	case ui.KeyBracketRight:
+		return "]"
+	case ui.KeyBackslash:
+		return "\\"
+	case ui.KeySemicolon:
+		return ";"
+	case ui.KeyQuote:
+		return "'"
+	case ui.KeyBackquote:
+		return "`"
+	case ui.KeyComma:
+		return ","
+	case ui.KeyPeriod:
+		return "."
+	case ui.KeySlash:
+		return "/"
+	}
+	return ""
+}
+
+func mapBrowserModifierKey(code ui.KeyCode) string {
+	switch code {
+	case ui.CodeShiftLeft:
+		return "ShiftLeft"
+	case ui.CodeShiftRight:
+		return "ShiftRight"
+	case ui.CodeControlLeft:
+		return "ControlLeft"
+	case ui.CodeControlRight:
+		return "ControlRight"
+	case ui.CodeAltLeft:
+		return "AltLeft"
+	case ui.CodeAltRight:
+		return "AltRight"
+	case ui.CodeSuperLeft:
+		return "MetaLeft"
+	case ui.CodeSuperRight:
+		return "MetaRight"
 	}
 	return ""
 }

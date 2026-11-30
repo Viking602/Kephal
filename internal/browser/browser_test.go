@@ -807,6 +807,18 @@ func TestMockSidecarEndToEndSHMAndAgentAXTree(t *testing.T) {
 		t.Fatalf("expected thread isolation, got %d tabs for thread-beta", len(otherTabs))
 	}
 
+	owned := mgr.ListTabs(callCtx.ThreadID)
+	if len(owned) != 1 {
+		t.Fatalf("expected one open tab for thread-alpha, got %d", len(owned))
+	}
+	if err := mgr.SetVisibleTabs(nil); err != nil {
+		t.Fatal(err)
+	}
+	mgr.StepResidencyTick(time.Now().Add(2 * browser.HibernateAfter))
+	if hidden, ok := mgr.GetTab(owned[0].Snapshot.TabID); !ok || hidden.Residency.Phase != browser.PhaseHidden {
+		t.Fatalf("session tab must survive the idle timeout, got %+v", hidden)
+	}
+
 	// 8. Close tab
 	closeRes := facade.CallTool(context.Background(), callCtx, "browser_close", map[string]any{"tab_id": tabID})
 	if closeRes.IsError {

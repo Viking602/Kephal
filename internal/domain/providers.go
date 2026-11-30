@@ -281,7 +281,7 @@ type CustomModelEntry struct {
 	Name            string        `json:"name,omitempty"`
 	Enabled         bool          `json:"enabled"`
 	Reasoning       bool          `json:"reasoning,omitempty"`
-	Efforts         []EffortLevel `json:"efforts,omitempty"`          // Optional explicit reasoning effort levels (e.g., from Magpie or user config).
+	Efforts         []EffortLevel `json:"efforts,omitempty"` // Optional explicit reasoning effort levels (e.g., from Magpie or user config).
 	ContextWindow   int64         `json:"context_window,omitempty"`
 	MaxTokens       int64         `json:"max_tokens,omitempty"`
 	InputImages     bool          `json:"input_images,omitempty"`
@@ -382,9 +382,6 @@ func (m CustomModelEntry) EffectiveAgents(p CustomModelProvider) []string {
 		if slices.Contains(parentAgents, a) {
 			out = append(out, a)
 		}
-	}
-	if len(out) == 0 {
-		return parentAgents
 	}
 	return out
 }
@@ -527,9 +524,6 @@ func CustomModelQualifiedID(providerID, modelID string) string {
 	if mid == "" {
 		return pid
 	}
-	if strings.HasPrefix(strings.ToLower(mid), pid+"/") {
-		return mid
-	}
 	return pid + "/" + mid
 }
 
@@ -565,18 +559,25 @@ func ResolveCustomModel(providers []CustomModelProvider, rt, rawModel string) (C
 			}
 		}
 	}
-	// 2. Fallback: exact bare model ID match across enabled providers for rt.
+	// 2. Fall back to a unique bare ID, including saved selections with the old
+	// prefix format when the upstream model ID already started with its provider ID.
+	var provider CustomModelProvider
+	var model CustomModelEntry
+	found := false
 	for _, p := range providers {
 		if !p.SupportsRuntime(rt) {
 			continue
 		}
 		for _, m := range p.Models {
 			if m.SupportsRuntime(p, rt) && strings.EqualFold(m.ID, q) {
-				return p, m, true
+				if found {
+					return CustomModelProvider{}, CustomModelEntry{}, false
+				}
+				provider, model, found = p, m, true
 			}
 		}
 	}
-	return CustomModelProvider{}, CustomModelEntry{}, false
+	return provider, model, found
 }
 
 // ToModelInfo converts a CustomModelEntry under provider p into a Vortex ModelInfo.
@@ -611,14 +612,50 @@ func (m CustomModelEntry) ToModelInfo(p CustomModelProvider, rt string) ModelInf
 		desc = p.ID
 	}
 	return ModelInfo{
-		ID:            qid,
-		Name:          name,
-		ResolvedID:    m.ID,
-		Description:   desc,
-		Efforts:       efforts,
-		DefaultEffort: defEffort,
-		ContextWindow: cwInfo,
+		ID:               qid,
+		Name:             name,
+		CustomProviderID: p.ID,
+		ResolvedID:       m.ID,
+		Description:      desc,
+		Efforts:          efforts,
+		DefaultEffort:    defEffort,
+		ContextWindow:    cwInfo,
 	}
+}
+
+// MergeConfiguredModelCatalog overlays the saved provider models for one runtime.
+// Replace previously projected entries so edits take effect even while a CLI
+// probe is in flight or has no native models to report.
+func MergeConfiguredModelCatalog(rt string, base []ModelInfo, providers []CustomModelProvider) []ModelInfo {
+	models := make([]ModelInfo, 0, len(base))
+	idxByID := make(map[string]int, len(base))
+	var customDefault string
+	for _, m := range base {
+		if m.CustomProviderID == "" {
+			idxByID[strings.ToLower(m.ID)] = len(models)
+			models = append(models, m)
+		} else if m.IsDefault {
+			customDefault = strings.ToLower(m.ID)
+		}
+	}
+	for _, p := range providers {
+		if IsUnsupportedProviderAPI(p.API) {
+			continue
+		}
+		for _, m := range p.EnabledModelsForRuntime(rt) {
+			item := m.ToModelInfo(p, rt)
+			key := strings.ToLower(item.ID)
+			item.IsDefault = key == customDefault
+			if idx, exists := idxByID[key]; exists {
+				item.IsDefault = item.IsDefault || models[idx].IsDefault
+				models[idx] = item
+			} else {
+				idxByID[key] = len(models)
+				models = append(models, item)
+			}
+		}
+	}
+	return models
 }
 
 // CustomProviderPreset describes a one-click provider template.

@@ -40,7 +40,9 @@ type cefTab struct {
 	lastPaintW         uint32
 	lastPaintH         uint32
 	lastPaintScale     float32
-	awake              atomic.Bool
+	awake              atomic.Bool // Frame delivery is active.
+	keepAlive          bool        // Chromium stays visible to the page in the background.
+	popup              *cefPopup
 	frozen             bool
 	heldButtons        uint32
 	frameSeq           atomic.Uint64
@@ -57,6 +59,10 @@ type cefTab struct {
 	nextDialogID    uint64
 	pendingDialogID uint64
 	pendingDialogCB uintptr // *cef.JSDialogCallback
+	permission      cefPermission
+	downloads       map[uint32]*cefDownload
+	contextMenu     wire.PageContextMenu
+	filePicker      cefFilePicker
 
 	cdpPending map[int]uint64
 }
@@ -70,10 +76,12 @@ type CEFBackend struct {
 	wakePump   func(int64)
 
 	lib        *cef.Lib
-	privateCtx uintptr // *cef.RequestContext (lazy)
+	privateCtx uintptr
+	language   string
 
 	mu              sync.Mutex
 	tabs            map[uint64]*cefTab
+	downloadTabs    map[uint64]*cefTab
 	closing         map[uint64]*cefTab
 	visibleTabs     map[uint64]bool
 	unthrottledTabs map[uint64]bool
@@ -85,6 +93,8 @@ type CEFBackend struct {
 	gpu             acceleratedSource
 	gpuFailed       bool
 	reopen          map[uint64]wire.HostMsg
+	pendingPopups   map[cefPopupKey]*cefTab
+	nextPopupID     uint64
 }
 
 func clampPaneFPS(fps int32) int32 {
@@ -97,17 +107,21 @@ func clampPaneFPS(fps int32) int32 {
 	return fps
 }
 
-func NewCEFBackend(profileDir string, hub *output.Hub, wakePump func(int64)) *CEFBackend {
+func NewCEFBackend(profileDir string, hub *output.Hub, wakePump func(int64), language string) *CEFBackend {
 	b := &CEFBackend{
 		profileDir:      profileDir,
 		hub:             hub,
 		wakePump:        wakePump,
+		language:        language,
 		tabs:            make(map[uint64]*cefTab),
+		downloadTabs:    make(map[uint64]*cefTab),
 		closing:         make(map[uint64]*cefTab),
 		visibleTabs:     make(map[uint64]bool),
 		unthrottledTabs: make(map[uint64]bool),
 		paneFPS:         clampPaneFPS(platform.DisplayRefreshRate()),
 		reopen:          make(map[uint64]wire.HostMsg),
+		pendingPopups:   make(map[cefPopupKey]*cefTab),
+		nextPopupID:     1 << 52,
 	}
 	b.nextCDPID.Store(100)
 	return b
@@ -180,12 +194,14 @@ func (b *CEFBackend) Start() error {
 
 	subPath := resolveSubprocessPath(cefDir)
 	lib, err := cef.Initialize(cef.InitOptions{
-		CEFDir:         cefDir,
-		ProfileDir:     b.profileDir,
-		SubprocessPath: subPath,
-		NoSandbox:      true,
-		GPUCompositor:  b.gpu != nil,
-		AdapterLUID:    luid,
+		CEFDir:          cefDir,
+		ProfileDir:      b.profileDir,
+		SubprocessPath:  subPath,
+		NoSandbox:       true,
+		GPUCompositor:   b.gpu != nil,
+		AdapterLUID:     luid,
+		Language:        b.language,
+		AcceptLanguages: acceptLanguages(b.language),
 	})
 	if err != nil {
 		if b.gpu != nil {
@@ -203,20 +219,25 @@ func (b *CEFBackend) PumpWork() {
 	if b.initialized && b.lib != nil {
 		b.lib.DoMessageLoopWork()
 		b.recoverTextureTabs()
+		for id, tab := range b.downloadTabs {
+			if len(tab.downloads) == 0 {
+				b.closeTab(id, false)
+			}
+		}
 	}
 }
 
 func (b *CEFBackend) IsEmpty() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.tabs) == 0
+	return len(b.tabs) == 0 && len(b.downloadTabs) == 0
 }
 
 func (b *CEFBackend) HasAwakeTabs() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, t := range b.tabs {
-		if t.awake.Load() {
+		if t.awake.Load() || t.keepAlive {
 			return true
 		}
 	}
@@ -265,6 +286,9 @@ func (b *CEFBackend) Close() {
 	b.mu.Lock()
 	ids := make([]uint64, 0, len(b.tabs))
 	for id := range b.tabs {
+		ids = append(ids, id)
+	}
+	for id := range b.downloadTabs {
 		ids = append(ids, id)
 	}
 	b.mu.Unlock()
@@ -326,6 +350,7 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 			ShmFrames:     true,
 			TabLifecycle:  true,
 			Hibernation:   true,
+			CEF:           true,
 		})
 		b.mu.Lock()
 		snaps := make([]wire.TabSnapshot, 0, len(b.tabs))
@@ -354,7 +379,10 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 		b.openTab(msg, true)
 	case "close_tab":
 		delete(b.reopen, msg.TabID)
-		b.closeTab(msg.TabID, true)
+		if !b.keepDownloadsAfterClose(msg.TabID) {
+			b.closeTab(msg.TabID, true)
+		}
+		b.releaseUnusedPrivateContext()
 	case "focus_tab":
 		b.mu.Lock()
 		b.focusedTab = msg.TabID
@@ -391,6 +419,9 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 		}
 		b.setFrozen(msg.TabID, false)
 		if t := b.tab(msg.TabID); t != nil {
+			if msg.AgentDriven {
+				t.snap.AgentDriven = true
+			}
 			t.armFirstPaint(msg.URL)
 			t.navigate(msg.URL)
 		}
@@ -414,17 +445,12 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 			t.stopLoad()
 		}
 	case "set_zoom":
-		if t := b.tab(msg.TabID); t != nil {
-			f := msg.Factor
-			if f < 0.25 {
-				f = 0.25
-			}
-			level := math.Log(f) / math.Log(1.2)
-			t.setZoomLevel(level)
+		if t := b.tab(msg.TabID); t != nil && msg.Factor > 0 {
 			b.mu.Lock()
-			t.snap.Zoom = f
+			t.snap.Zoom = msg.Factor
 			snap := t.snap
 			b.mu.Unlock()
+			t.applyZoom(msg.Factor)
 			b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &snap})
 		}
 	case "set_color_scheme":
@@ -439,6 +465,8 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 		for _, t := range tabs {
 			b.sendColorScheme(t, d)
 		}
+	case "set_language":
+		b.setLanguage(msg.Language)
 	case "set_frame_rate":
 		fps := clampPaneFPS(int32(msg.FPS))
 		b.mu.Lock()
@@ -511,7 +539,7 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 		if t := b.tab(msg.TabID); t != nil {
 			t.sendWheel(msg.X, msg.Y, msg.DX, msg.DY, msg.Precise, cefMods(msg.Mods)|t.heldButtons)
 		}
-	case "key":
+	case "key", "key_char":
 		if t := b.tab(msg.TabID); t != nil {
 			b.sendCEFKey(t, msg)
 		}
@@ -541,6 +569,30 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 				b.hub.SendControl(wire.EngineMsg{Type: "dialog_closed", TabID: msg.TabID, ID: msg.ID})
 			}
 		}
+	case "answer_permission":
+		if t := b.tab(msg.TabID); t != nil {
+			t.answerPermission(msg.ID, msg.Allow, msg.Dismiss)
+		}
+	case "download_action":
+		t := b.tab(msg.TabID)
+		if t == nil {
+			t = b.downloadTabs[msg.TabID]
+		}
+		if t != nil {
+			t.downloadAction(uint32(msg.ID), msg.Cmd, msg.Path)
+		}
+	case "context_menu_action":
+		if t := b.tab(msg.TabID); t != nil {
+			t.contextMenuAction(msg.ID, msg.Cmd)
+		}
+	case "answer_file_picker":
+		if t := b.tab(msg.TabID); t != nil {
+			t.answerFilePicker(msg.ID, msg.Paths)
+		}
+	case "print", "dev_tools", "exit_fullscreen", "set_muted":
+		if t := b.tab(msg.TabID); t != nil {
+			t.nativeAction(msg.Type, msg.Active)
+		}
 	case "cdp_call":
 		b.setFrozen(msg.TabID, false)
 		t := b.tab(msg.TabID)
@@ -552,6 +604,10 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 				OK:        false,
 				Result:    json.RawMessage(`{"message":"tab not open in engine"}`),
 			})
+			return true
+		}
+		if msg.Method == "Kephal.sitePermissions" {
+			t.sitePermissions(msg)
 			return true
 		}
 		cdpID := int(b.nextCDPID.Add(1))
@@ -629,6 +685,24 @@ func (b *CEFBackend) openTab(msg wire.HostMsg, allowTexture bool) {
 		ctxKind = *msg.Context
 	}
 	isPrivate := ctxKind.Kind == "private" || msg.Isolated
+	var reqCtx uintptr
+	if isPrivate {
+		ctxKind.Kind = "private"
+		if b.privateCtx == 0 {
+			b.privateCtx = b.lib.CreatePrivateRequestContext()
+		}
+		if b.privateCtx == 0 {
+			b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &wire.TabSnapshot{
+				TabID: msg.TabID, URL: msg.URL, Context: ctxKind, LoadError: "Could not create a private browser session",
+			}})
+			return
+		}
+		reqCtx = b.privateCtx
+	}
+	zoom := msg.Factor
+	if zoom <= 0 {
+		zoom = 1
+	}
 
 	isBlank := msg.URL == "" || strings.EqualFold(strings.TrimSpace(msg.URL), "about:blank")
 	t := &cefTab{
@@ -641,7 +715,7 @@ func (b *CEFBackend) openTab(msg wire.HostMsg, allowTexture bool) {
 			TabID:       msg.TabID,
 			URL:         msg.URL,
 			Loading:     !isBlank,
-			Zoom:        1.0,
+			Zoom:        zoom,
 			Cursor:      wire.CursorDefault,
 			Context:     ctxKind,
 			AgentDriven: msg.AgentDriven,
@@ -649,6 +723,7 @@ func (b *CEFBackend) openTab(msg wire.HostMsg, allowTexture bool) {
 		ring:        shm.NewTabRing(msg.TabID, filepath.Join(b.profileDir, "shm")),
 		cdpPending:  make(map[int]uint64),
 		accelerated: allowTexture && b.gpu != nil && !b.gpuFailed,
+		keepAlive:   msg.KeepAlive,
 	}
 	t.awake.Store(isAwake)
 	t.armFirstPaint(msg.URL)
@@ -656,16 +731,6 @@ func (b *CEFBackend) openTab(msg wire.HostMsg, allowTexture bool) {
 	// Register handlers BEFORE CreateBrowserSync so initial GetViewRect /
 	// GetScreenInfo / OnLoadStart callbacks immediately see t.
 	t.pinned = cef.RegisterTab(msg.TabID, t)
-
-	var reqCtx uintptr
-	if isPrivate {
-		if b.privateCtx == 0 {
-			b.privateCtx = b.lib.CreatePrivateRequestContext()
-		}
-		reqCtx = b.privateCtx
-	} else {
-		reqCtx = b.lib.GlobalRequestContext()
-	}
 
 	b.mu.Lock()
 	b.tabs[msg.TabID] = t
@@ -676,11 +741,16 @@ func (b *CEFBackend) openTab(msg wire.HostMsg, allowTexture bool) {
 
 	// Match Chromium's windowless BeginFrame interval to the host display refresh rate.
 	fps := b.currentPaneFPS()
-	browserPtr := b.lib.CreateBrowserSync(t.pinned.ClientPtr(), msg.URL, fps, reqCtx, t.accelerated)
+	url := msg.URL
+	if b.language != "" && !isBlank {
+		// Set the page language before the first navigation and its HTTP request.
+		url = ""
+	}
+	browserPtr := b.lib.CreateBrowserSync(t.pinned.ClientPtr(), url, fps, reqCtx, t.accelerated)
 	if browserPtr == 0 && t.accelerated {
 		t.accelerated = false
 		t.firstPaintDeadline = time.Time{}
-		browserPtr = b.lib.CreateBrowserSync(t.pinned.ClientPtr(), msg.URL, fps, reqCtx, false)
+		browserPtr = b.lib.CreateBrowserSync(t.pinned.ClientPtr(), url, fps, reqCtx, false)
 	}
 	if browserPtr == 0 {
 		b.mu.Lock()
@@ -690,43 +760,46 @@ func (b *CEFBackend) openTab(msg wire.HostMsg, allowTexture bool) {
 		t.pinned.Unpin()
 		t.ring.Release()
 		t.textures.clear()
+		b.releaseUnusedPrivateContext()
+		b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &wire.TabSnapshot{
+			TabID: msg.TabID, URL: msg.URL, Context: ctxKind, LoadError: "Could not create a browser tab",
+		}})
 		return
 	}
-	t.browserPtr = browserPtr
-	browser := (*cef.Browser)(unsafe.Pointer(browserPtr))
-	if browser.GetHost != 0 {
-		t.hostPtr = cef.Call1(browser.GetHost, browserPtr)
-	}
-	if t.hostPtr != 0 {
-		host := (*cef.BrowserHost)(unsafe.Pointer(t.hostPtr))
-		if host.AddDevToolsMessageObserver != 0 {
-			t.cdpRegPtr = cef.Call2(host.AddDevToolsMessageObserver, t.hostPtr, t.pinned.CDPObserverPtr())
-		}
-		if host.WasHidden != 0 {
-			hidden := uintptr(1)
-			if isAwake {
-				hidden = 0
-			}
-			cef.Call2(host.WasHidden, t.hostPtr, hidden)
-		}
-	}
+	t.attachBrowser(browserPtr)
 
 	if msg.Focused && isAwake {
 		t.setFocus(true)
 	}
-	if msg.Factor > 0 {
-		t.snap.Zoom = msg.Factor
-		t.setZoomLevel(math.Log(msg.Factor) / math.Log(1.2))
-	}
+	b.applyPageLanguage(t)
 	b.sendInternalCDP(t, "Runtime.enable", map[string]any{})
 	b.sendInternalCDP(t, "Log.enable", map[string]any{})
 	if dark != nil {
 		b.sendColorScheme(t, *dark)
 	}
+	if url != msg.URL {
+		t.navigate(msg.URL)
+	} else if zoom != 1 {
+		t.applyZoom(zoom)
+	}
 	b.mu.Lock()
 	snap := t.snap
 	b.mu.Unlock()
 	b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &snap})
+}
+
+func (t *cefTab) attachBrowser(browserPtr uintptr) {
+	t.browserPtr = browserPtr
+	browser := (*cef.Browser)(unsafe.Pointer(browserPtr))
+	t.hostPtr = cef.Call1(browser.GetHost, browserPtr)
+	if t.hostPtr == 0 {
+		return
+	}
+	host := (*cef.BrowserHost)(unsafe.Pointer(t.hostPtr))
+	t.cdpRegPtr = cef.Call2(host.AddDevToolsMessageObserver, t.hostPtr, t.pinned.CDPObserverPtr())
+	if !t.IsAwake() && !t.keepAlive {
+		cef.Call2(host.WasHidden, t.hostPtr, 1)
+	}
 }
 
 func (b *CEFBackend) closeTab(tabID uint64, notify bool) {
@@ -738,43 +811,74 @@ func (b *CEFBackend) closeTab(tabID uint64, notify bool) {
 	}
 	t := b.tabs[tabID]
 	delete(b.tabs, tabID)
+	if t == nil {
+		t = b.downloadTabs[tabID]
+		delete(b.downloadTabs, tabID)
+	}
 	if t != nil {
 		b.closing[tabID] = t
 	}
 	b.mu.Unlock()
 
 	if t != nil {
-		t.awake.Store(false)
-		t.ring.Release()
-		t.textures.clear()
-		t.dialogMu.Lock()
-		cb := t.pendingDialogCB
-		t.pendingDialogCB = 0
-		t.pendingDialogID = 0
-		t.dialogMu.Unlock()
-		if cb != 0 {
-			dlg := (*cef.JSDialogCallback)(unsafe.Pointer(cb))
-			cef.Call3(dlg.Cont, cb, 0, 0)
-			cef.Release(cb)
-		}
-		if t.cdpRegPtr != 0 {
-			cef.Release(t.cdpRegPtr)
-			t.cdpRegPtr = 0
-		}
-		if t.hostPtr != 0 {
-			host := (*cef.BrowserHost)(unsafe.Pointer(t.hostPtr))
-			cef.Call2(host.CloseBrowser, t.hostPtr, 1)
-			cef.Release(t.hostPtr)
-			t.hostPtr = 0
-		}
-		if t.browserPtr != 0 {
-			cef.Release(t.browserPtr)
-			t.browserPtr = 0
-		}
+		t.releaseBrowser(true)
 	}
 	if notify {
 		b.hub.SendControl(wire.EngineMsg{Type: "tab_closed", TabID: tabID})
 	}
+}
+
+func (t *cefTab) releaseBrowser(closeBrowser bool) {
+	t.awake.Store(false)
+	t.ring.Release()
+	t.textures.clear()
+	t.dialogMu.Lock()
+	cb := t.pendingDialogCB
+	t.pendingDialogCB = 0
+	t.pendingDialogID = 0
+	t.dialogMu.Unlock()
+	if cb != 0 {
+		dlg := (*cef.JSDialogCallback)(unsafe.Pointer(cb))
+		if closeBrowser {
+			cef.Call3(dlg.Cont, cb, 0, 0)
+		}
+		cef.Release(cb)
+	}
+	t.closeSiteFeatures()
+	cef.Release(t.cdpRegPtr)
+	t.cdpRegPtr = 0
+	hostPtr, browserPtr := t.hostPtr, t.browserPtr
+	t.hostPtr, t.browserPtr = 0, 0
+	if closeBrowser && hostPtr != 0 {
+		host := (*cef.BrowserHost)(unsafe.Pointer(hostPtr))
+		cef.Call2(host.CloseBrowser, hostPtr, 1)
+	}
+	cef.Release(hostPtr)
+	cef.Release(browserPtr)
+}
+
+// A closing browser maintains its own reference. A later private tab starts a
+// new session once the last managed tab is closed, even if CEF is still closing it.
+func (b *CEFBackend) releaseUnusedPrivateContext() {
+	if b.privateCtx == 0 {
+		return
+	}
+	b.mu.Lock()
+	for _, tab := range b.tabs {
+		if tab.snap.Context.Kind == "private" {
+			b.mu.Unlock()
+			return
+		}
+	}
+	for _, msg := range b.reopen {
+		if msg.Context != nil && msg.Context.Kind == "private" {
+			b.mu.Unlock()
+			return
+		}
+	}
+	b.mu.Unlock()
+	cef.Release(b.privateCtx)
+	b.privateCtx = 0
 }
 
 func (b *CEFBackend) reconcileResidency() {
@@ -837,6 +941,33 @@ func (b *CEFBackend) sendColorScheme(t *cefTab, dark bool) {
 	})
 }
 
+func (b *CEFBackend) setLanguage(language string) {
+	if language == "" || language == b.language {
+		return
+	}
+	b.language = language
+	b.mu.Lock()
+	tabs := make([]*cefTab, 0, len(b.tabs))
+	for _, tab := range b.tabs {
+		tabs = append(tabs, tab)
+	}
+	b.mu.Unlock()
+	for _, tab := range tabs {
+		b.applyPageLanguage(tab)
+	}
+}
+
+func (b *CEFBackend) applyPageLanguage(tab *cefTab) {
+	if b.language == "" {
+		return
+	}
+	b.sendInternalCDP(tab, "Emulation.setUserAgentOverride", map[string]any{
+		"userAgent":      "",
+		"acceptLanguage": acceptLanguages(b.language),
+	})
+	b.sendInternalCDP(tab, "Emulation.setLocaleOverride", localeOverride(b.language))
+}
+
 func (b *CEFBackend) sendInternalCDP(t *cefTab, method string, params map[string]any) {
 	id := int(b.nextCDPID.Add(1))
 	raw, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
@@ -862,28 +993,38 @@ func cefMods(bits uint8) uint32 {
 
 func (b *CEFBackend) sendCEFKey(t *cefTab, msg wire.HostMsg) {
 	mods := cefMods(msg.Mods)
+	if msg.Repeat {
+		mods |= cef.EventFlagIsRepeat
+	}
+	typeOfKey := cef.KeyEventKeyUp
+	if msg.Down {
+		typeOfKey = cef.KeyEventRawKeyDown
+	}
 	if msg.Text != "" {
 		for _, ch := range msg.Text {
-			vk := keys.AsciiVK(ch)
-			nc := keys.NativeKeyCode(vk, keys.MacKeyCode(ch))
-			if msg.Down {
-				t.sendKey(cef.KeyEventRawKeyDown, int32(vk), int32(nc), uint16(ch), uint16(ch), mods)
-				t.sendKey(cef.KeyEventChar, int32(ch), int32(nc), uint16(ch), uint16(ch), mods)
-			} else {
-				t.sendKey(cef.KeyEventKeyUp, int32(vk), int32(nc), uint16(ch), uint16(ch), mods)
+			physical := keys.PhysicalChar(msg, ch)
+			key := ch
+			if msg.Raw && msg.Mods&wire.ModShift != 0 {
+				key = keys.ShiftASCII(ch)
+			}
+			spec := keys.KeySpec{
+				VK: keys.AsciiVK(ch), Mac: keys.MacKeyCode(physical),
+				USB: keys.AsciiUSBCode(physical), DOMKey: 1<<22 | uint32(key),
+			}
+			if msg.Type != "key_char" {
+				t.sendKey(typeOfKey, spec, uint16(key), uint16(ch), mods)
+			}
+			if msg.Type == "key_char" || (msg.Down && !msg.Raw) {
+				spec.VK = int32(ch)
+				t.sendKey(cef.KeyEventChar, spec, uint16(ch), uint16(ch), mods)
 			}
 		}
 		return
 	}
 	if spec, ok := keys.LookupNamed(msg.Named); ok {
-		nc := keys.NativeKeyCode(spec.VK, spec.Mac)
-		ty := cef.KeyEventKeyUp
-		if msg.Down {
-			ty = cef.KeyEventRawKeyDown
-		}
-		t.sendKey(ty, int32(spec.VK), int32(nc), uint16(spec.Char), uint16(spec.Char), mods)
+		t.sendKey(typeOfKey, spec, spec.Char, spec.Char, mods)
 		if msg.Down && spec.Char != 0 {
-			t.sendKey(cef.KeyEventChar, int32(spec.VK), int32(nc), uint16(spec.Char), uint16(spec.Char), mods)
+			t.sendKey(cef.KeyEventChar, spec, spec.Char, spec.Char, mods)
 		}
 	}
 }
@@ -939,12 +1080,16 @@ func (t *cefTab) stopLoad() {
 	}
 }
 
-func (t *cefTab) setZoomLevel(level float64) {
+func (t *cefTab) applyZoom(factor float64) {
 	if t.hostPtr == 0 {
 		return
 	}
+	// Chromium's native zoom is limited to 25–500%. Scale page content
+	// further for values outside that range.
+	nativeFactor := min(5.0, max(0.25, factor))
 	host := (*cef.BrowserHost)(unsafe.Pointer(t.hostPtr))
-	cef.CallSetZoomLevel(host.SetZoomLevel, t.hostPtr, level)
+	cef.CallSetZoomLevel(host.SetZoomLevel, t.hostPtr, math.Log(nativeFactor)/math.Log(1.2))
+	t.backend.sendInternalCDP(t, "Runtime.evaluate", pageCSSZoom(factor/nativeFactor))
 }
 
 func (t *cefTab) lastPaintMatchesLocked() bool {
@@ -985,7 +1130,9 @@ func (t *cefTab) setAwake(awake bool) {
 		cef.Call2(host.Invalidate, t.hostPtr, uintptr(cef.PETView))
 	} else {
 		t.firstPaintDeadline = time.Time{}
-		cef.Call2(host.WasHidden, t.hostPtr, 1)
+		if !t.keepAlive {
+			cef.Call2(host.WasHidden, t.hostPtr, 1)
+		}
 	}
 }
 
@@ -1105,17 +1252,37 @@ func (t *cefTab) sendMouseWheel(x, y, dx, dy int32, mods uint32) {
 	cef.Call4(host.SendMouseWheelEvent, t.hostPtr, uintptr(unsafe.Pointer(&ev)), uintptr(dx), uintptr(dy))
 }
 
-func (t *cefTab) sendKey(evType, vk, nativeCode int32, ch, unmod uint16, mods uint32) {
+func (t *cefTab) sendKey(evType int32, spec keys.KeySpec, ch, unmod uint16, mods uint32) {
 	if t.hostPtr == 0 {
 		return
 	}
 	host := (*cef.BrowserHost)(unsafe.Pointer(t.hostPtr))
+	if host.SendKeyboardEvent != 0 && spec.USB != 0 {
+		switch {
+		case spec.USB >= 0xE0 && spec.USB <= 0xE3:
+			mods |= cef.EventFlagIsLeft
+		case spec.USB >= 0xE4 && spec.USB <= 0xE7:
+			mods |= cef.EventFlagIsRight
+		}
+		ev := cef.KeyboardInputEvent{
+			Size:           unsafe.Sizeof(cef.KeyboardInputEvent{}),
+			Type:           evType,
+			Modifiers:      mods,
+			DOMCode:        0x70000 | uint32(spec.USB),
+			DOMKey:         spec.DOMKey,
+			WindowsKeyCode: spec.VK,
+			Text:           [4]uint16{ch},
+			UnmodifiedText: [4]uint16{unmod},
+		}
+		cef.Call2(host.SendKeyboardEvent, t.hostPtr, uintptr(unsafe.Pointer(&ev)))
+		return
+	}
 	ev := cef.KeyEvent{
 		Size:                unsafe.Sizeof(cef.KeyEvent{}),
 		Type:                evType,
 		Modifiers:           mods,
-		WindowsKeyCode:      vk,
-		NativeKeyCode:       nativeCode,
+		WindowsKeyCode:      spec.VK,
+		NativeKeyCode:       keys.NativeKeyCode(spec.VK, spec.Mac),
 		Character:           ch,
 		UnmodifiedCharacter: unmod,
 	}
@@ -1328,7 +1495,7 @@ func (t *cefTab) OnPaint(bgra []byte, width, height int) {
 
 func (t *cefTab) OnAcceleratedPaint(info uintptr) {
 	b := t.backend
-	if !t.accelerated || t.restartCPU || b.gpu == nil {
+	if !t.IsAwake() || !t.accelerated || t.restartCPU || b.gpu == nil {
 		return
 	}
 	peer := b.hub.TextureSurface(textureFormat)
@@ -1394,7 +1561,7 @@ func (b *CEFBackend) recoverTextureTabs() {
 		msg := wire.HostMsg{
 			TabID: id, URL: t.snap.URL, WidthPt: t.widthPt, HeightPt: t.heightPt, Scale: t.scale,
 			Context: &t.snap.Context, AgentDriven: t.snap.AgentDriven, Focused: id == b.focusedTab,
-			Factor: t.snap.Zoom,
+			Factor: t.snap.Zoom, KeepAlive: t.keepAlive,
 		}
 		visible, unthrottled := b.visibleTabs[id], b.unthrottledTabs[id]
 		b.closeTab(id, false)
@@ -1470,10 +1637,16 @@ func (t *cefTab) OnLoading(loading, canBack, canForward bool) {
 	t.snap.CanGoForward = canForward
 	snap := t.snap
 	b.mu.Unlock()
+	if !loading && snap.Zoom > 0 && snap.Zoom != 1 {
+		t.applyZoom(snap.Zoom)
+	}
 	b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &snap})
 }
 
 func (t *cefTab) OnLoadStart() {
+	t.contextMenu = wire.PageContextMenu{}
+	t.answerFilePicker(t.filePicker.id, nil)
+	t.answerPermission(t.permission.id, false, true)
 	b := t.backend
 	b.mu.Lock()
 	t.snap.Document++
@@ -1617,8 +1790,33 @@ func (t *cefTab) OnCDPEvent(method string, payload []byte) {
 func (t *cefTab) OnBeforeClose() {
 	b := t.backend
 	b.mu.Lock()
+	live := b.tabs[t.tabID] == t
+	detached := b.downloadTabs[t.tabID] == t
+	if detached {
+		delete(b.downloadTabs, t.tabID)
+	}
+	if live {
+		delete(b.tabs, t.tabID)
+		delete(b.visibleTabs, t.tabID)
+		delete(b.unthrottledTabs, t.tabID)
+		if b.focusedTab == t.tabID {
+			b.focusedTab = 0
+		}
+	}
 	delete(b.closing, t.tabID)
 	b.mu.Unlock()
+	for key := range b.pendingPopups {
+		if key.opener == t.tabID {
+			b.discardPendingPopup(key)
+		}
+	}
+	if live || detached {
+		t.releaseBrowser(false)
+		b.releaseUnusedPrivateContext()
+	}
+	if live {
+		b.hub.SendControl(wire.EngineMsg{Type: "tab_closed", TabID: t.tabID})
+	}
 	cef.UnregisterTab(t.tabID)
 	t.pinned.Unpin()
 }

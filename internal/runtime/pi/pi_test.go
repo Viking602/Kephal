@@ -137,6 +137,10 @@ func runFakePiCLI(args []string) int {
 		case "set_model":
 			prov, _ := cmd["provider"].(string)
 			mid, _ := cmd["modelId"].(string)
+			if scenario == "reject-model" {
+				emit(map[string]any{"id": id, "type": "response", "command": "set_model", "success": false, "error": "model unavailable"})
+				continue
+			}
 			activeModel = map[string]any{
 				"id": mid, "name": mid, "provider": prov,
 				"reasoning": true, "contextWindow": 272000,
@@ -463,6 +467,35 @@ func TestPiExecuteStreamToolAndPoolReuse(t *testing.T) {
 	rawSpawns, _ := os.ReadFile(spawnFile)
 	if lines := strings.Fields(string(rawSpawns)); len(lines) != 1 {
 		t.Fatalf("expected warm pool reuse (1 spawn), got %d spawns", len(lines))
+	}
+}
+
+func TestPiRoutesQualifiedProviderModelOnStart(t *testing.T) {
+	for _, scenario := range []string{"", "reject-model"} {
+		t.Run(scenario, func(t *testing.T) {
+			ad := NewAdapter("")
+			defer ad.Close()
+			p := domain.CustomModelProvider{
+				ID: "magpie", API: domain.ProviderAPIMagpie, BaseURL: "http://127.0.0.1:3425",
+				Enabled: true, Agents: []string{"pi"},
+				Models: []domain.CustomModelEntry{{ID: "magpie/nested", Enabled: true}},
+			}
+			spec := agent.Spec{
+				Thread:         domain.Thread{ID: "thr-provider", Runtime: "pi", Model: "magpie/nested", Worktree: t.TempDir()},
+				Run:            domain.Run{ID: "run-provider", Input: "hello provider"},
+				Config:         fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SCENARIO", Value: scenario}),
+				ModelProviders: []domain.CustomModelProvider{p},
+			}
+			sink := &recordSink{}
+			out := ad.Execute(t.Context(), spec, sink, make(chan agent.Control, 4))
+			if scenario == "reject-model" {
+				if out.State != domain.Failed || !strings.Contains(out.Detail, "model unavailable") || sink.textByKind("assistant") != "" {
+					t.Fatalf("a rejected provider model must fail before sending a prompt: %+v", out)
+				}
+			} else if out.State != domain.Completed || sink.boundMod != "magpie/magpie/nested" {
+				t.Fatalf("Pi did not bind to the exact provider and upstream ID: outcome=%+v model=%q", out, sink.boundMod)
+			}
+		})
 	}
 }
 

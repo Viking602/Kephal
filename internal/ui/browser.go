@@ -25,6 +25,8 @@ type browserView struct {
 	tabs              []browser.TabRecord
 	tabRevision       uint64
 	workspaceOrder    []workspaceTabKey
+	workspaceOpen     bool
+	workspaceExpanded bool
 	placeholderTabID  uint64
 	activeTabID       uint64
 	revealTabID       uint64
@@ -36,6 +38,11 @@ type browserView struct {
 	findOpen          bool
 	findQuery         string
 	menuOpen          bool
+	fullscreenSeen    uint64
+	library           browserLibraryView
+	lastContextMenu   browserMenuID
+	filePickerBusy    bool
+	wakeRequested     uint64
 	site              browserSiteView
 	dialogInput       string
 	dialogID          uint64
@@ -44,9 +51,60 @@ type browserView struct {
 	postOverride      func(func())
 }
 
+func (s *desktop) rememberSessionBrowser(threadID string) {
+	if s.composingNew || s.workbench.mode != workbenchSessions {
+		return
+	}
+	if panel := s.panels[threadID]; panel != nil {
+		panel.browser.workspaceOpen = s.prefs.ShowWorkspace && s.page == wsPageBrowser
+		panel.browser.workspaceExpanded = panel.browser.workspaceOpen && s.wsExpanded
+	}
+}
+
+func (s *desktop) restoreSessionBrowser(threadID string) {
+	panel := s.panels[threadID]
+	if panel == nil || !panel.browser.workspaceOpen {
+		return
+	}
+	s.openWorkspacePage(wsPageBrowser)
+	s.prefs.ShowWorkspace = true
+	s.wsExpanded = panel.browser.workspaceExpanded
+	s.refreshBrowserState(threadID, &panel.browser)
+}
+
 func isBrowserNewTabURL(raw string) bool {
 	u := strings.TrimSpace(strings.ToLower(raw))
 	return u == "" || u == "about:blank"
+}
+
+// Native menus handle Escape themselves. The workspace handles its own
+// shortcuts only after browser overlays and panels have had a chance to close.
+func (s *desktop) browserOverlayHandlesEscape(c *ui.Context, t domain.Thread, found bool) bool {
+	if !found || !s.prefs.ShowWorkspace || s.page != wsPageBrowser || s.settings ||
+		s.paletteOpen || s.imageViewer.open || s.picker.open || s.needsConfirm ||
+		s.handoff.open || s.reviewOpen || s.narrowSidebarDrawerOpen {
+		return false
+	}
+	panel := s.panels[t.ID]
+	if panel == nil {
+		return false
+	}
+	v := &panel.browser
+	tab, _ := s.activeBrowserTab(v)
+	if v.menuOpen || v.site.open || (v.library.page == "" && !isBrowserNewTabURL(tab.Snapshot.URL) && v.contextMenu(tab) != nil) {
+		return true
+	}
+	if v.library.page == "" && !v.findOpen {
+		return false
+	}
+	if c.Shortcut(0, ui.KeyEscape) {
+		if v.library.page != "" {
+			v.library.page = ""
+		} else {
+			s.closeBrowserFind(t.ID, v, tab.Snapshot.TabID)
+		}
+	}
+	return true
 }
 
 func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserView) {
@@ -61,7 +119,8 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 
 		// While the Chromium runtime is not yet installed or is downloading/failing
 		// and there are no active tabs, show the calm onboarding/download view cleanly.
-		if !hasTab && v.engine.Status != browser.EngineInstalled && v.engine.Status != browser.EngineReady {
+		if v.engine.Status != browser.EngineInstalled && v.engine.Status != browser.EngineReady &&
+			(!hasTab || activeTab.Residency.Phase == browser.PhaseHibernated) {
 			s.browserSetupView(c, p, t, v)
 			return
 		}
@@ -69,27 +128,45 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 		var activePtr *browser.TabRecord
 		if hasTab {
 			activePtr = &activeTab
+			if activeTab.Residency.Phase == browser.PhaseHibernated && v.wakeRequested != activeTab.Snapshot.TabID {
+				v.wakeRequested = activeTab.Snapshot.TabID
+				s.browserTabAction(t.ID, v, activeTab.Snapshot.TabID, "focus", false)
+			}
 		}
 
-		s.browserToolbar(c, p, t, v, activePtr)
+		if hasTab && activeTab.Snapshot.Fullscreen {
+			if v.fullscreenSeen != activeTab.Snapshot.TabID {
+				v.fullscreenSeen = activeTab.Snapshot.TabID
+				s.enterBrowserFullscreen(t.ID, v, v.fullscreenSeen, true)
+			}
+		} else {
+			v.fullscreenSeen = 0
+		}
+		if s.browserFull.view != v {
+			s.browserToolbar(c, p, t, v, activePtr)
+		}
 
 		if hasTab {
 			s.browserContextBars(c, p, t, v, activeTab)
 		}
 
 		showNTP := !hasTab || isBrowserNewTabURL(activeTab.Snapshot.URL)
+		contextMenu := v.contextMenu(activeTab)
+		if contextMenu != nil && (showNTP || v.library.page != "" || v.menuOpen || v.site.open) {
+			s.finishBrowserContextMenu(v, activeTab.Snapshot.TabID, contextMenu.ID, "dismiss")
+			contextMenu = nil
+		}
 		if hasTab && s.prefs.ShowWorkspace && !s.windowHidden {
 			s.browserVisibleTab = activeTab.Snapshot.TabID
 			if !showNTP &&
-				!v.findOpen && !v.menuOpen && !v.site.open &&
+				!v.findOpen && !v.menuOpen && !v.site.open && v.library.page == "" && contextMenu == nil &&
 				activeTab.Residency.Phase != browser.PhaseHibernated &&
 				activeTab.Residency.Phase != browser.PhaseWaking {
 				s.browserFastInputTab = activeTab.Snapshot.TabID
 			}
 		}
 
-		// Viewport host: holds either the live Chromium SHM surface or Chrome New Tab Page,
-		// plus floating Chrome overlays (Find bar & 3-dot Menu) that never shift page layout.
+		// Keep the find bar and page menu outside the page's resize path.
 		vpHost := ui.Box(c.Key("browser-viewport-host")).Fill().Grow(1).MinWidth(0).MinHeight(0).Clip()
 		vpHost.Draw(func(pt *ui.Painter, r ui.Rect) {
 			if s.browserSurface != nil && r.W >= 1 && r.H >= 1 {
@@ -97,11 +174,21 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 			}
 		})
 		vpHost.Children(func() {
+			if v.library.page != "" {
+				s.browserLibrary(c, p, t, v, hasTab && activeTab.Snapshot.Context.Kind == "private")
+				return
+			}
 			if showNTP {
 				s.browserNewTabPage(c, p, t, v, activePtr)
 			} else {
 				tabID := activeTab.Snapshot.TabID
 				renderBrowserSurface(c, p, s, activeTab, browserSurfaceHooks{
+					onFullscreen: func() { s.toggleBrowserFullscreen(t.ID, v, tabID) },
+					onDevTools:   func() { s.browserNativeAction(v, tabID, "dev_tools", false) },
+					onPrint:      func() { s.browserNativeAction(v, tabID, "print", false) },
+					onReopenTab:  func() { s.reopenBrowserTab(t.ID, v) },
+					onBookmark:   func() { s.saveBrowserBookmark(t.ID, v, activeTab) },
+					onLibrary:    func(page string) { s.openBrowserLibrary(t.ID, v, page) },
 					onZoom: func(dir int) {
 						s.browserTabZoom(t.ID, v, tabID, dir)
 					},
@@ -132,14 +219,16 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 						v.findOpen = true
 					},
 					onEscape: func() bool {
+						if s.browserFull.tabID == tabID {
+							s.leaveBrowserFullscreen(true)
+							return true
+						}
 						if v.menuOpen {
 							v.menuOpen = false
 							return true
 						}
 						if v.findOpen {
-							v.findOpen = false
-							v.findQuery = ""
-							s.browserFind(t.ID, v, tabID, "", true, false)
+							s.closeBrowserFind(t.ID, v, tabID)
 							return true
 						}
 						return false
@@ -156,8 +245,8 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 			if v.findOpen && hasTab {
 				s.browserFindOverlay(c, p, t, v, activeTab)
 			}
-			if v.menuOpen {
-				s.browserMenuOverlay(c, p, t, v, activePtr)
+			if contextMenu != nil && s.browserSurface != nil {
+				s.browserPageContextMenu(c, p, t, v, activeTab, contextMenu)
 			}
 		})
 	})

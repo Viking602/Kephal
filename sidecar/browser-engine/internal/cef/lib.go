@@ -25,11 +25,15 @@ type Lib struct {
 	doMessageLoopWork func()
 	shutdown          func()
 	createBrowserSync func(windowInfo, client, url, settings, extraInfo, requestContext uintptr) uintptr
-	getGlobalReqCtx   func() uintptr
 	createReqCtx      func(settings, handler uintptr) uintptr
 	utf8ToUTF16       func(src uintptr, srcLen uintptr, output uintptr) int32
 	utf16Clear        func(str uintptr)
 	userfreeUTF16Free func(str uintptr)
+	stringListAlloc   func() uintptr
+	stringListFree    func(uintptr)
+	stringListSize    func(uintptr) uintptr
+	stringListValue   func(uintptr, uintptr, uintptr) int32
+	stringListAppend  func(uintptr, uintptr)
 }
 
 var (
@@ -134,7 +138,6 @@ func (l *Lib) bindSymbols() error {
 	if !registerOptional(&l.createBrowserSync, l.handle, "cef_browser_host_create_browser_sync") {
 		return errors.New("libcef missing cef_browser_host_create_browser_sync")
 	}
-	registerOptional(&l.getGlobalReqCtx, l.handle, "cef_request_context_get_global_context")
 	registerOptional(&l.createReqCtx, l.handle, "cef_request_context_create_context")
 	if !registerOptional(&l.utf8ToUTF16, l.handle, "cef_string_utf8_to_utf16") {
 		return errors.New("libcef missing cef_string_utf8_to_utf16")
@@ -143,6 +146,11 @@ func (l *Lib) bindSymbols() error {
 		return errors.New("libcef missing cef_string_utf16_clear")
 	}
 	registerOptional(&l.userfreeUTF16Free, l.handle, "cef_string_userfree_utf16_free")
+	registerOptional(&l.stringListAlloc, l.handle, "cef_string_list_alloc")
+	registerOptional(&l.stringListFree, l.handle, "cef_string_list_free")
+	registerOptional(&l.stringListSize, l.handle, "cef_string_list_size")
+	registerOptional(&l.stringListValue, l.handle, "cef_string_list_value")
+	registerOptional(&l.stringListAppend, l.handle, "cef_string_list_append")
 	return nil
 }
 
@@ -315,12 +323,14 @@ func ExecuteSubprocess() int {
 
 // InitOptions configures CEF browser-process initialization.
 type InitOptions struct {
-	CEFDir         string
-	ProfileDir     string
-	SubprocessPath string
-	NoSandbox      bool
-	GPUCompositor  bool
-	AdapterLUID    string
+	CEFDir          string
+	ProfileDir      string
+	SubprocessPath  string
+	NoSandbox       bool
+	GPUCompositor   bool
+	AdapterLUID     string
+	Language        string
+	AcceptLanguages string
 }
 
 // Initialize initializes CEF in off-screen windowless mode with external message pump.
@@ -368,6 +378,10 @@ func Initialize(opts InitOptions) (*Lib, error) {
 	settings.RootCachePath = rootS
 	settings.CachePath = cacheS
 	settings.LogFile = logS
+	if opts.Language != "" {
+		settings.Locale = l.ToCEFString(opts.Language)
+		settings.AcceptLanguageList = l.ToCEFString(opts.AcceptLanguages)
+	}
 
 	var subS, fwS, mbS, resS, locS StringUTF16
 	if opts.SubprocessPath != "" {
@@ -408,6 +422,8 @@ func Initialize(opts InitOptions) (*Lib, error) {
 	l.ClearCEFString(&rootS)
 	l.ClearCEFString(&cacheS)
 	l.ClearCEFString(&logS)
+	l.ClearCEFString(&settings.Locale)
+	l.ClearCEFString(&settings.AcceptLanguageList)
 	l.ClearCEFString(&subS)
 	l.ClearCEFString(&fwS)
 	l.ClearCEFString(&mbS)
@@ -432,13 +448,6 @@ func (l *Lib) Shutdown() {
 	}
 }
 
-func (l *Lib) GlobalRequestContext() uintptr {
-	if l == nil || l.getGlobalReqCtx == nil {
-		return 0
-	}
-	return l.getGlobalReqCtx()
-}
-
 func (l *Lib) CreatePrivateRequestContext() uintptr {
 	if l == nil || l.createReqCtx == nil {
 		return 0
@@ -449,11 +458,16 @@ func (l *Lib) CreatePrivateRequestContext() uintptr {
 	return l.createReqCtx(uintptr(unsafe.Pointer(&rcs)), 0)
 }
 
-func (l *Lib) CreateBrowserSync(clientPtr uintptr, url string, fps int32, reqCtx uintptr, sharedTexture bool) uintptr {
+func WindowlessInfo(sharedTexture bool) WindowInfo {
 	winfo := newWindowlessInfo()
 	if sharedTexture {
 		winfo.SharedTextureEnabled = 1
 	}
+	return winfo
+}
+
+func (l *Lib) CreateBrowserSync(clientPtr uintptr, url string, fps int32, reqCtx uintptr, sharedTexture bool) uintptr {
+	winfo := WindowlessInfo(sharedTexture)
 	var bs BrowserSettings
 	bs.Size = unsafe.Sizeof(bs)
 	if fps < 1 {
@@ -465,6 +479,8 @@ func (l *Lib) CreateBrowserSync(clientPtr uintptr, url string, fps int32, reqCtx
 	urlS := l.ToCEFString(url)
 	defer l.ClearCEFString(&urlS)
 
+	// Transfer a reference to CEF and retain the caller's request context.
+	AddRef(reqCtx)
 	return l.createBrowserSync(
 		uintptr(unsafe.Pointer(&winfo)),
 		clientPtr,

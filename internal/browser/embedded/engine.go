@@ -1018,6 +1018,13 @@ func (s *engineState) openTab(msg browser.HostMsg) {
 			}
 		}
 		ctxID = privCtx
+		if ctxID == "" {
+			s.hub.sendControl(browser.EngineMsg{Type: "tab_update", Tab: &browser.TabSnapshot{
+				TabID: msg.TabID, URL: msg.URL, Context: browser.PrivateContext(),
+				LoadError: "Could not create a private browser session",
+			}})
+			return
+		}
 	}
 
 	createParams := map[string]any{"url": "about:blank"}

@@ -18,13 +18,23 @@ type TabCallbacks interface {
 	OnAddress(url string)
 	OnTitle(title string)
 	OnCursor(cursorType int32)
+	OnFullscreen(fullscreen bool)
 	OnLoading(loading, canBack, canForward bool)
 	OnLoadStart()
 	OnLoadError(errText string)
 	AllowURL(url string) bool
 	OnCrashed()
 	OnPopupBlocked(url string)
+	OnBeforePopup(id int32, url string, disposition int32, userGesture bool, info *WindowInfo, settings *BrowserSettings) uintptr
+	OnPopupAborted(id int32)
+	OnAfterCreated(browser uintptr)
 	OnDialog(kind int32, origin, message, defaultPrompt string, callbackPtr uintptr) bool
+	OnPermission(origin string, mask uint32, media bool, promptID uint64, callback uintptr) bool
+	OnPermissionDismissed(promptID uint64)
+	OnBeforeDownload(file Download, callback uintptr) bool
+	OnDownloadUpdated(file Download, callback uintptr)
+	OnContextMenu(menu ContextMenu)
+	OnFileDialog(mode int32, name string, filters []string, callback uintptr) bool
 	OnFindResult(count, active int32, finalUpdate bool)
 	OnCDPResult(msgID int32, ok bool, payload []byte)
 	OnCDPEvent(method string, payload []byte)
@@ -82,6 +92,8 @@ type TabHandlers struct {
 	Find    findWrap
 	CDP     cdpWrap
 	Client  clientWrap
+	Site    siteHandlers
+	Menu    contextMenuWrap
 }
 
 // PinnedTab keeps a tab's CEF handler block pinned until CEF finishes OnBeforeClose.
@@ -149,9 +161,10 @@ var (
 	cbRHOnPaint            uintptr
 	cbRHOnAcceleratedPaint uintptr
 
-	cbDHAddress uintptr
-	cbDHTitle   uintptr
-	cbDHCursor  uintptr
+	cbDHAddress    uintptr
+	cbDHTitle      uintptr
+	cbDHCursor     uintptr
+	cbDHFullscreen uintptr
 
 	cbLHLoading   uintptr
 	cbLHLoadStart uintptr
@@ -160,8 +173,10 @@ var (
 	cbRQBeforeBrowse uintptr
 	cbRQTerminated   uintptr
 
-	cbLSBeforePopup uintptr
-	cbLSBeforeClose uintptr
+	cbLSBeforePopup  uintptr
+	cbLSPopupAborted uintptr
+	cbLSAfterCreated uintptr
+	cbLSBeforeClose  uintptr
 
 	cbJSDDialog       uintptr
 	cbJSDBeforeUnload uintptr
@@ -195,6 +210,7 @@ func RegisterTab(tabID uint64, cb TabCallbacks) *PinnedTab {
 	h.Display.H.OnAddressChange = cbDHAddress
 	h.Display.H.OnTitleChange = cbDHTitle
 	h.Display.H.OnCursorChange = cbDHCursor
+	h.Display.H.OnFullscreenModeChange = cbDHFullscreen
 
 	initBase(&h.Load.H.Base, unsafe.Sizeof(h.Load.H))
 	h.Load.TabID = tabID
@@ -210,6 +226,8 @@ func RegisterTab(tabID uint64, cb TabCallbacks) *PinnedTab {
 	initBase(&h.Life.H.Base, unsafe.Sizeof(h.Life.H))
 	h.Life.TabID = tabID
 	h.Life.H.OnBeforePopup = cbLSBeforePopup
+	h.Life.H.OnBeforePopupAborted = cbLSPopupAborted
+	h.Life.H.OnAfterCreated = cbLSAfterCreated
 	h.Life.H.OnBeforeClose = cbLSBeforeClose
 
 	initBase(&h.JSD.H.Base, unsafe.Sizeof(h.JSD.H))
@@ -235,6 +253,11 @@ func RegisterTab(tabID uint64, cb TabCallbacks) *PinnedTab {
 	h.Client.H.GetLifeSpanHandler = cbClientLifeSpan
 	h.Client.H.GetJSDialogHandler = cbClientJSDialog
 	h.Client.H.GetFindHandler = cbClientFind
+	h.Site.init(tabID, &h.Client.H)
+	initBase(&h.Menu.Base, unsafe.Offsetof(h.Menu.tabID))
+	h.Menu.tabID = tabID
+	h.Menu.Before = cbBeforeContextMenu
+	h.Client.H.GetContextMenuHandler = cbContextMenu
 
 	pt := &PinnedTab{TabID: tabID, Handlers: h}
 	pt.pinner.Pin(h)
@@ -308,6 +331,14 @@ func initCallbacks() {
 		cbNoopRelease = purego.NewCallback(func(_ uintptr) uintptr { return 0 })
 		cbNoopHasOneRef = purego.NewCallback(func(_ uintptr) uintptr { return 1 })
 		cbNoopHasAtLeastOneRef = purego.NewCallback(func(_ uintptr) uintptr { return 1 })
+		initSiteCallbacks()
+		initContextMenuCallbacks()
+		cbDHFullscreen = purego.NewCallback(func(self, _, fullscreen uintptr) uintptr {
+			if e := lookupTab((*displayWrap)(unsafe.Pointer(self)).TabID); e != nil {
+				e.cb.OnFullscreen(fullscreen != 0)
+			}
+			return 0
+		})
 
 		cbAppGetBPH = purego.NewCallback(func(_ uintptr) uintptr {
 			if globalBPH == nil {
@@ -625,11 +656,32 @@ func initCallbacks() {
 		})
 
 		// cef_life_span_handler_t callbacks (14 params — valid on Windows <= 15!)
-		cbLSBeforePopup = purego.NewCallback(func(self, _, _, _, targetURLPtr, _, _, _, _, _, _, _, _, _ uintptr) uintptr {
-			if e := lookupTab((*lifeWrap)(unsafe.Pointer(self)).TabID); e != nil && targetURLPtr != 0 {
-				e.cb.OnPopupBlocked(FromCEFString(targetURLPtr))
+		cbLSBeforePopup = purego.NewCallback(func(self, _, _, popupID, targetURLPtr, _, disposition, userGesture, _, info, client, settings, _, _ uintptr) uintptr {
+			if e := lookupTab((*lifeWrap)(unsafe.Pointer(self)).TabID); e != nil {
+				target := FromCEFString(targetURLPtr)
+				if info != 0 && client != 0 && settings != 0 {
+					ptr := e.cb.OnBeforePopup(int32(popupID), target, int32(disposition), userGesture != 0,
+						(*WindowInfo)(unsafe.Pointer(info)), (*BrowserSettings)(unsafe.Pointer(settings)))
+					if ptr != 0 {
+						*(*uintptr)(unsafe.Pointer(client)) = ptr
+						return 0
+					}
+				}
+				e.cb.OnPopupBlocked(target)
 			}
-			return 1 // always cancel unmanaged native popup window
+			return 1
+		})
+		cbLSPopupAborted = purego.NewCallback(func(self, _, popupID uintptr) uintptr {
+			if e := lookupTab((*lifeWrap)(unsafe.Pointer(self)).TabID); e != nil {
+				e.cb.OnPopupAborted(int32(popupID))
+			}
+			return 0
+		})
+		cbLSAfterCreated = purego.NewCallback(func(self, browser uintptr) uintptr {
+			if e := lookupTab((*lifeWrap)(unsafe.Pointer(self)).TabID); e != nil {
+				e.cb.OnAfterCreated(browser)
+			}
+			return 0
 		})
 		cbLSBeforeClose = purego.NewCallback(func(self, _ uintptr) uintptr {
 			if e := lookupTab((*lifeWrap)(unsafe.Pointer(self)).TabID); e != nil {

@@ -59,7 +59,7 @@ func TestBrowserSurfaceEnablesIMEAndUpdatesCaretOnClick(t *testing.T) {
 }
 
 func TestBrowserSurfaceChineseIMECommitCancelAndKeyUpFiltering(t *testing.T) {
-	tt, _, sent := newTestBrowserSurfaceTester(t, 7)
+	tt, hub, sent := newTestBrowserSurfaceTester(t, 7)
 
 	tt.ClickAt(120, 160)
 	*sent = nil
@@ -114,19 +114,37 @@ func TestBrowserSurfaceChineseIMECommitCancelAndKeyUpFiltering(t *testing.T) {
 
 	// 4. Normal non-IME ASCII and Enter keydown+keyup still work as expected.
 	*sent = nil
-	tt.Type("x")
+	tt.KeyDown(ui.KeyW)
+	tt.Type("w")
+	tt.KeyUp(ui.KeyW)
 	tt.KeyDown(ui.KeyEnter)
 	tt.KeyUp(ui.KeyEnter)
-	if len(*sent) != 3 {
-		t.Fatalf("expected 3 key messages (x + Enter down + Enter up), got %d: %+v", len(*sent), *sent)
+	if len(*sent) != 5 {
+		t.Fatalf("expected W press, character and release, then Enter press and release, got %+v", *sent)
 	}
-	if (*sent)[0].Type != "key" || (*sent)[0].Text != "x" || !(*sent)[0].Down {
-		t.Fatalf("plain ASCII key mismatch: %+v", (*sent)[0])
+	if msg := (*sent)[0]; msg.Type != "key" || msg.Text != "w" || !msg.Down || !msg.Raw {
+		t.Fatalf("W press mismatch: %+v", msg)
 	}
-	if (*sent)[1].Type != "key" || (*sent)[1].Named != "Enter" || !(*sent)[1].Down {
-		t.Fatalf("Enter down mismatch: %+v", (*sent)[1])
+	if msg := (*sent)[1]; msg.Type != "key_char" || msg.Text != "w" {
+		t.Fatalf("W character mismatch: %+v", msg)
 	}
-	if (*sent)[2].Type != "key" || (*sent)[2].Named != "Enter" || (*sent)[2].Down {
-		t.Fatalf("Enter up mismatch: %+v", (*sent)[2])
+	if msg := (*sent)[2]; msg.Type != "key" || msg.Text != "w" || msg.Down || !msg.Raw {
+		t.Fatalf("W release mismatch: %+v", msg)
+	}
+	if msg := (*sent)[3]; msg.Type != "key" || msg.Named != "Enter" || !msg.Down {
+		t.Fatalf("Enter down mismatch: %+v", msg)
+	}
+	if msg := (*sent)[4]; msg.Type != "key" || msg.Named != "Enter" || msg.Down {
+		t.Fatalf("Enter up mismatch: %+v", msg)
+	}
+
+	// A game must receive the release even if focus leaves while a key is held.
+	*sent = nil
+	hub.setVisibleTab(7)
+	tt.KeyDown(ui.KeySpace)
+	hub.setVisibleTab(8)
+	tt.KeyUp(ui.KeySpace)
+	if len(*sent) != 2 || !(*sent)[0].Down || (*sent)[1].Down || (*sent)[1].Text != " " {
+		t.Fatalf("expected Space press and release when switching tabs, got %+v", *sent)
 	}
 }

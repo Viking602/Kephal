@@ -210,6 +210,7 @@ type ServiceTierOption struct {
 type ModelInfo struct {
 	ID                 string                   `json:"id"`
 	Name               string                   `json:"name"`
+	CustomProviderID   string                   `json:"custom_provider_id,omitempty"`
 	ResolvedID         string                   `json:"resolved_id,omitempty"`
 	Aliases            []string                 `json:"aliases,omitempty"`
 	Description        string                   `json:"description,omitempty"`

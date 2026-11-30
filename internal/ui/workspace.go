@@ -120,6 +120,27 @@ func (s *desktop) workspaceTabKeys(v *browserView) []workspaceTabKey {
 			v.workspaceOrder = append(v.workspaceOrder, tab)
 		}
 	}
+	var pinned, normal []workspaceTabKey
+	for _, key := range v.workspaceOrder {
+		if key.page != wsPageBrowser {
+			continue
+		}
+		if tab, ok := v.tab(key.browserID); ok && tab.Pinned {
+			pinned = append(pinned, key)
+		} else {
+			normal = append(normal, key)
+		}
+	}
+	if len(pinned) > 0 {
+		browserTabs := append(pinned, normal...)
+		i := 0
+		for slot, key := range v.workspaceOrder {
+			if key.page == wsPageBrowser {
+				v.workspaceOrder[slot] = browserTabs[i]
+				i++
+			}
+		}
+	}
 	return v.workspaceOrder
 }
 
@@ -717,6 +738,9 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 							selectTab.Children(func() {
 								if idx == wsPageBrowser {
 									renderBrowserTabIcon(c, p, browserTab, iconColor, reduceMotion)
+									if browserTab.Pinned {
+										ui.Icon(c, kubai.Pin()).FontSize(10).TextColor(iconColor).Shrink(0)
+									}
 								} else {
 									ui.Icon(c, meta.icon()).FontSize(12.5).TextColor(iconColor).Shrink(0)
 								}

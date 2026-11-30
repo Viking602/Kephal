@@ -44,8 +44,12 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	if s.collapsed == nil {
 		s.collapsed = make(map[string]bool)
 	}
-	wasComposing := s.composingNew || s.workbench.mode != ""
+	wasNew := s.composingNew
+	wasComposing := wasNew || s.workbench.mode != ""
 	prevSelected := s.selected
+	if t.ID != prevSelected {
+		s.rememberSessionBrowser(prevSelected)
+	}
 	s.collapsed[t.ProjectID] = false
 	s.composingNew = false
 	s.workbench.mode = ""
@@ -68,6 +72,9 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	}
 	if t.ID == prevSelected {
 		if wasComposing {
+			if wasNew {
+				s.restoreSessionBrowser(t.ID)
+			}
 			s.triggerSessionSwitch("", t.ID)
 			if s.writes == nil || s.session(t.ID).timelineLoaded {
 				s.triggerContentReveal(-1)
@@ -93,6 +100,8 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	s.flushDraft(prevSelected)
 	s.closeSessionSidePanels()
 	s.selected, s.project, s.prefs.Thread = t.ID, t.ProjectID, t.ID
+	s.sidePanelThreadID = t.ID
+	s.restoreSessionBrowser(t.ID)
 	s.target.Store(t.ID)
 	s.notice = ""
 	s.wake()
@@ -557,6 +566,7 @@ func (s *desktop) openNew() {
 	}
 	s.ensureSettingsInit()
 	wasComposing := s.composingNew
+	s.rememberSessionBrowser(s.selected)
 	s.closeSessionSidePanels()
 	s.settings = false
 	s.narrowSidebarDrawerOpen = false

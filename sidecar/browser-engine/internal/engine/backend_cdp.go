@@ -9,6 +9,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -106,6 +107,7 @@ type CDPBackend struct {
 	cdp             *cdpClient
 	chromiumMajor   uint32
 	userAgentParams map[string]any
+	language        string
 	privateCtxID    string
 	tabs            map[uint64]*cdpTab
 	bySession       map[string]*cdpTab
@@ -117,11 +119,12 @@ type CDPBackend struct {
 	closed          bool
 }
 
-func NewCDPBackend(profileDir string, hub *output.Hub) *CDPBackend {
+func NewCDPBackend(profileDir string, hub *output.Hub, language string) *CDPBackend {
 	return &CDPBackend{
 		profileDir:      profileDir,
 		hub:             hub,
 		chromiumMajor:   136,
+		language:        language,
 		tabs:            make(map[uint64]*cdpTab),
 		bySession:       make(map[string]*cdpTab),
 		pendingResize:   make(map[uint64]pendingViewport),
@@ -482,6 +485,10 @@ func (b *CDPBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 		b.setColorScheme(msg.Dark)
 		return true
 
+	case "set_language":
+		b.setLanguage(msg.Language)
+		return true
+
 	case "resize":
 		b.resizeTab(msg.TabID, msg.WidthPt, msg.HeightPt, msg.Scale)
 		return true
@@ -515,7 +522,7 @@ func (b *CDPBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 		}
 		return true
 
-	case "key":
+	case "key", "key_char":
 		b.handleKey(msg)
 		return true
 
@@ -603,6 +610,10 @@ func (b *CDPBackend) openTab(msg wire.HostMsg) {
 	if sc < 1 {
 		sc = 1
 	}
+	zoom := msg.Factor
+	if zoom <= 0 {
+		zoom = 1
+	}
 
 	b.mu.Lock()
 	if _, exists := b.tabs[msg.TabID]; exists {
@@ -628,7 +639,7 @@ func (b *CDPBackend) openTab(msg wire.HostMsg) {
 				TabID:       msg.TabID,
 				URL:         msg.URL,
 				Loading:     true,
-				Zoom:        1.0,
+				Zoom:        zoom,
 				Cursor:      wire.CursorDefault,
 				Context:     ctxKindEarly,
 				AgentDriven: msg.AgentDriven,
@@ -678,6 +689,13 @@ func (b *CDPBackend) openTab(msg wire.HostMsg) {
 			}
 		}
 		ctxID = privCtxID
+		if ctxID == "" {
+			b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &wire.TabSnapshot{
+				TabID: msg.TabID, URL: msg.URL, Context: wire.ContextKind{Kind: "private"},
+				LoadError: "Could not create a private browser session",
+			}})
+			return
+		}
 	}
 
 	createParams := map[string]any{
@@ -730,7 +748,7 @@ func (b *CDPBackend) openTab(msg wire.HostMsg) {
 			TabID:       msg.TabID,
 			URL:         msg.URL,
 			Loading:     true,
-			Zoom:        1.0,
+			Zoom:        zoom,
 			Cursor:      wire.CursorDefault,
 			Context:     ctxKind,
 			AgentDriven: msg.AgentDriven,
@@ -769,17 +787,18 @@ func (b *CDPBackend) openTab(msg wire.HostMsg) {
 	_ = cdp.Send(tab.sessionID, "Network.enable", nil)
 	_ = cdp.Send(tab.sessionID, "DOM.enable", nil)
 	_ = cdp.Send(tab.sessionID, "Accessibility.enable", nil)
+	if msg.KeepAlive {
+		// Keep animations running when this target loses focus or screencasting stops.
+		_ = cdp.Send(tab.sessionID, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+	}
 	_, _ = cdp.Call(ctx, tab.sessionID, "Page.enable", nil)
 
 	tab.resizeMu.Lock()
 	b.mu.Lock()
 	curW, curH, curSc := tab.widthPt, tab.heightPt, tab.scale
-	uaParams := b.userAgentParams
 	tab.lastApplyAt = time.Now()
+	b.applyLanguageLocked(tab.sessionID)
 	b.mu.Unlock()
-	if uaParams != nil {
-		_, _ = cdp.Call(ctx, tab.sessionID, "Emulation.setUserAgentOverride", uaParams)
-	}
 	wInt := max(int(math.Round(float64(curW))), 1)
 	hInt := max(int(math.Round(float64(curH))), 1)
 	_, _ = cdp.Call(ctx, tab.sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
@@ -1072,12 +1091,40 @@ func (b *CDPBackend) setZoom(tabID uint64, factor float64) {
 	snapCopy := t.snap
 	b.mu.Unlock()
 
-	if cdp != nil {
-		_ = cdp.Send(t.sessionID, "Runtime.evaluate", map[string]any{
-			"expression": fmt.Sprintf("document.documentElement.style.zoom=%g", factor),
-		})
-	}
+	applyCDPZoom(cdp, t.sessionID, factor)
 	b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &snapCopy})
+}
+
+func applyCDPZoom(cdp *cdpClient, sessionID string, factor float64) {
+	if cdp != nil {
+		_ = cdp.Send(sessionID, "Runtime.evaluate", pageCSSZoom(factor))
+	}
+}
+
+func (b *CDPBackend) setLanguage(language string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if language == "" || language == b.language {
+		return
+	}
+	b.language = language
+	for _, tab := range b.tabs {
+		b.applyLanguageLocked(tab.sessionID)
+	}
+}
+
+func (b *CDPBackend) applyLanguageLocked(sessionID string) {
+	if b.cdp == nil || b.userAgentParams == nil {
+		return
+	}
+	params := maps.Clone(b.userAgentParams)
+	if b.language != "" {
+		params["acceptLanguage"] = acceptLanguages(b.language)
+	}
+	_ = b.cdp.Send(sessionID, "Emulation.setUserAgentOverride", params)
+	if b.language != "" {
+		_ = b.cdp.Send(sessionID, "Emulation.setLocaleOverride", localeOverride(b.language))
+	}
 }
 
 func (b *CDPBackend) setColorScheme(dark bool) {
@@ -1189,25 +1236,30 @@ func (b *CDPBackend) handleKey(msg wire.HostMsg) {
 	mods := keys.CDPModifiers(msg.Mods)
 	if msg.Text != "" {
 		for _, ch := range msg.Text {
-			vk := keys.AsciiVK(ch)
-			s := string(ch)
-			if msg.Down {
-				_ = cdp.Send(t.sessionID, "Input.dispatchKeyEvent", map[string]any{
-					"type":                  "keyDown",
-					"key":                   s,
-					"text":                  s,
-					"unmodifiedText":        s,
-					"windowsVirtualKeyCode": int(vk),
-					"modifiers":             mods,
-				})
-			} else {
-				_ = cdp.Send(t.sessionID, "Input.dispatchKeyEvent", map[string]any{
-					"type":                  "keyUp",
-					"key":                   s,
-					"windowsVirtualKeyCode": int(vk),
-					"modifiers":             mods,
-				})
+			key := ch
+			if msg.Raw && msg.Mods&wire.ModShift != 0 {
+				key = keys.ShiftASCII(ch)
 			}
+			payload := map[string]any{
+				"type":                  "keyUp",
+				"key":                   string(key),
+				"code":                  keys.AsciiCode(keys.PhysicalChar(msg, ch)),
+				"windowsVirtualKeyCode": keys.AsciiVK(ch),
+				"modifiers":             mods,
+				"autoRepeat":            msg.Repeat,
+			}
+			switch {
+			case msg.Type == "key_char":
+				payload["type"] = "char"
+				payload["text"] = string(ch)
+			case msg.Down && msg.Raw:
+				payload["type"] = "rawKeyDown"
+			case msg.Down:
+				payload["type"] = "keyDown"
+				payload["text"] = string(ch)
+				payload["unmodifiedText"] = string(ch)
+			}
+			_ = cdp.Send(t.sessionID, "Input.dispatchKeyEvent", payload)
 		}
 		return
 	}
@@ -1222,6 +1274,7 @@ func (b *CDPBackend) handleKey(msg wire.HostMsg) {
 			"code":                  spec.Code,
 			"windowsVirtualKeyCode": int(spec.VK),
 			"modifiers":             mods,
+			"autoRepeat":            msg.Repeat,
 		}
 		if msg.Down && spec.Char != 0 {
 			payload["type"] = "keyDown"
@@ -1387,6 +1440,13 @@ func (b *CDPBackend) onCDPEvent(sessionID, method string, params json.RawMessage
 		snapCopy := t.snap
 		b.mu.Unlock()
 		b.hub.SendControl(wire.EngineMsg{Type: "tab_update", Tab: &snapCopy})
+
+	case "Page.domContentEventFired":
+		b.mu.Lock()
+		if t.snap.Zoom != 1 {
+			applyCDPZoom(cdp, sessionID, t.snap.Zoom)
+		}
+		b.mu.Unlock()
 
 	case "Page.frameStoppedLoading", "Page.loadEventFired":
 		b.mu.Lock()

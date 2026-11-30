@@ -10,6 +10,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"vortex/internal/app"
 	"vortex/internal/domain"
 	"vortex/internal/ui/kubai"
 )
@@ -22,6 +23,7 @@ func (s *desktop) openAddProviderWizard() {
 	s.mp.wizardStep = 1
 	s.mp.wizTestResult = nil
 	s.mp.wizFetching = false
+	s.mp.wizFetchID++
 	s.mp.wizFetchErr = ""
 	s.mp.wizModelFilter = ""
 	s.mp.wizModelScope = ""
@@ -54,36 +56,33 @@ func magpieBuiltinPreset() (domain.CustomProviderPreset, bool) {
 
 func (s *desktop) openDetectedMagpieWizard() {
 	s.ensureSettingsInit()
-	targetRoot := s.defaultMagpieBaseURL()
-	for _, existing := range s.settingsDraft.ModelProviders {
-		if domain.NormalizeProviderAPI(existing.API) == domain.ProviderAPIMagpie &&
-			strings.EqualFold(domain.MagpieBaseRootURL(existing.BaseURL), targetRoot) {
-			s.closeAddProviderWizard()
-			s.selectModelProvider(existing.ID)
-			return
-		}
+	if idx := s.configuredLocalMagpie(s.settingsDraft.ModelProviders); idx >= 0 {
+		s.closeAddProviderWizard()
+		s.selectModelProvider(s.settingsDraft.ModelProviders[idx].ID)
+		return
 	}
+	s.startWizardStep2(s.detectedMagpieProvider(s.mp.magpieStatus))
+}
+
+func (s *desktop) detectedMagpieProvider(st *app.MagpieStatus) domain.CustomModelProvider {
 	pre, ok := magpieBuiltinPreset()
 	if !ok {
 		pre = domain.CustomProviderPreset{
 			ID:            "magpie",
 			Name:          "Magpie (Local Gateway)",
 			API:           domain.ProviderAPIMagpie,
-			BaseURL:       targetRoot,
 			DefaultAgents: domain.RuntimeIDsSupportingProviderAPI(domain.ProviderAPIMagpie),
 		}
 	}
-	pre.BaseURL = targetRoot
-	s.startWizardStep2FromPreset(pre)
-	if st := s.mp.magpieStatus; st != nil && len(st.Models) > 0 {
-		models := make([]domain.CustomModelEntry, len(st.Models))
+	pre.BaseURL = s.defaultMagpieBaseURL()
+	if st != nil && st.Running && st.Error == "" && len(st.Models) > 0 {
+		pre.DefaultModels = make([]domain.CustomModelEntry, len(st.Models))
 		for i, m := range st.Models {
-			cm := m.Clone(domain.ProviderAPIMagpie)
-			cm.Enabled = cm.IsRoutingGroup() || i < 4
-			models[i] = cm
+			pre.DefaultModels[i] = m.Clone(pre.API)
+			pre.DefaultModels[i].Enabled = true
 		}
-		s.mp.wizDraft.Models = models
 	}
+	return s.modelProviderFromPreset(pre)
 }
 
 func (s *desktop) closeAddProviderWizard() {
@@ -92,6 +91,7 @@ func (s *desktop) closeAddProviderWizard() {
 	s.mp.wizardStep = 0
 	s.mp.wizTestResult = nil
 	s.mp.wizFetching = false
+	s.mp.wizFetchID++
 	s.mp.wizFetchErr = ""
 	s.mp.wizModelScope = ""
 	s.mp.wizHeadersOpen = false
@@ -99,11 +99,15 @@ func (s *desktop) closeAddProviderWizard() {
 
 func (s *desktop) startWizardStep2FromPreset(pre domain.CustomProviderPreset) {
 	s.ensureSettingsInit()
+	s.startWizardStep2(s.modelProviderFromPreset(pre))
+}
+
+func (s *desktop) modelProviderFromPreset(pre domain.CustomProviderPreset) domain.CustomModelProvider {
 	models := make([]domain.CustomModelEntry, len(pre.DefaultModels))
 	for i, m := range pre.DefaultModels {
 		models[i] = m.Clone(pre.API)
 	}
-	s.mp.wizDraft = domain.CustomModelProvider{
+	return domain.CustomModelProvider{
 		ID:      s.nextUniqueProviderID(pre.ID),
 		Name:    s.tr(pre.Name),
 		API:     pre.API,
@@ -112,9 +116,16 @@ func (s *desktop) startWizardStep2FromPreset(pre domain.CustomProviderPreset) {
 		Agents:  domain.NormalizeCustomProviderAgents(pre.API, pre.DefaultAgents),
 		Models:  models,
 	}
+}
+
+func (s *desktop) startWizardStep2(prov domain.CustomModelProvider) {
+	s.mp.wizardOpen, s.mp.presetPicker = true, true
+	s.mp.wizDraft = prov
 	s.mp.wizardStep = 2
 	s.mp.wizTestResult = nil
 	s.mp.wizFetchErr = ""
+	s.mp.wizFetching = false
+	s.mp.wizFetchID++
 	s.mp.wizHeadersOpen = false
 	s.mp.wizShowKey = true
 }
@@ -131,6 +142,7 @@ func (s *desktop) advanceWizardToStep3() {
 	s.mp.wizModelFilter = ""
 	s.mp.wizModelScope = ""
 	s.mp.wizFetchErr = ""
+	s.mp.wizModelList = ui.ListState{}
 	s.fetchWizardModels(s.mp.wizDraft)
 }
 
@@ -143,29 +155,43 @@ func (s *desktop) mergeWizardFetchedModels(fetched []domain.CustomModelEntry) {
 	for i, m := range s.mp.wizDraft.Models {
 		existing[strings.ToLower(m.ID)] = i
 	}
-	hasPresetDefaults := len(s.mp.wizDraft.Models) > 0
-	for i, fm := range fetched {
+	for _, fm := range fetched {
 		key := strings.ToLower(fm.ID)
-		if _, exists := existing[key]; exists {
+		if pos, exists := existing[key]; exists {
+			cur := s.mp.wizDraft.Models[pos]
+			entry := fm.Clone(api)
+			entry.Enabled, entry.Agents = cur.Enabled, cur.Agents
+			s.mp.wizDraft.Models[pos] = entry
 			continue
 		}
 		entry := fm.Clone(api)
-		entry.Enabled = !hasPresetDefaults && (entry.IsRoutingGroup() || i < 4)
+		entry.Enabled = true
 		existing[key] = len(s.mp.wizDraft.Models)
 		s.mp.wizDraft.Models = append(s.mp.wizDraft.Models, entry)
 	}
 }
 
 func (s *desktop) finishAddProviderWizard() {
+	if s.mp.wizFetching || s.settingsSaving {
+		return
+	}
 	s.ensureSettingsInit()
 	prov := s.mp.wizDraft.Clone()
+	s.closeAddProviderWizard()
+	s.addAndSaveModelProvider(prov)
+}
+
+func (s *desktop) addAndSaveModelProvider(prov domain.CustomModelProvider) {
+	s.ensureSettingsInit()
+	prov = prov.Clone()
 	if prov.ID == "" {
 		prov.ID = s.nextUniqueProviderID(prov.Name)
 	}
 	s.settingsDraft.ModelProviders = append(s.settingsDraft.ModelProviders, prov)
-	s.closeAddProviderWizard()
 	s.selectModelProvider(prov.ID)
-	s.saveModelProvidersDraft()
+	next := s.runtimeSettings.Clone()
+	next.ModelProviders = append(next.ModelProviders, prov)
+	s.saveModelProviderSettings(next, false)
 }
 
 func (s *desktop) settingsAddProviderWizard(c *ui.Context, p palette, narrow bool) {
@@ -438,7 +464,9 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 		renderPresetGroup(
 			s.tr("Local & Custom Endpoints"),
 			s.tr("Magpie gateway, Ollama & custom compatible URLs"),
-			func(pre domain.CustomProviderPreset) bool { return pre.Category == "gateway" || pre.Category == "local" },
+			func(pre domain.CustomProviderPreset) bool {
+				return pre.Category == "gateway" || pre.Category == "local"
+			},
 		)
 	})
 }
@@ -619,69 +647,67 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 		})
 
 		q := strings.ToLower(strings.TrimSpace(s.mp.wizModelFilter))
-		ui.Scroll(c.Key("mp-wiz-models-scroll")).FillWidth().MaxHeight(268).Children(func() {
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				shown := 0
-				for i := range prov.Models {
-					mIdx := i
-					m := prov.Models[mIdx]
-					if s.mp.wizModelScope == "groups" && !m.IsRoutingGroup() {
-						continue
-					}
-					if q != "" && !strings.Contains(strings.ToLower(m.ID), q) && !strings.Contains(strings.ToLower(m.Name), q) {
-						continue
-					}
-					if shown >= 80 {
-						break
-					}
-					shown++
-					effAgents := m.EffectiveAgents(*prov)
-					ui.Row(c.Key(fmt.Sprintf("mp-wiz-m-%d", mIdx))).FillWidth().Padding(7, 10).Gap(8).Radius(9).AlignItems(ui.Center).
-						Background(settingsGlassTint(p, 0.44, 0.36)).Border(1, p.BorderSubtle).Children(func() {
-						nebulaToggleSwitch(c, p, fmt.Sprintf("mp-wiz-men-%d", mIdx), m.Name, m.Enabled, false, func(next bool) {
-							prov.Models[mIdx].Enabled = next
-						})
-						modelLogo(c, logoRT, prov.ID+"/"+m.ID, 15)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, m.Name).FontSize(12.5).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-								if m.IsRoutingGroup() {
-									ui.Text(c, s.tr("Group")).FontSize(9.5).FontWeight(580).TextColor(p.Accent).
-										Padding(1, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
-								}
-								if m.ContextWindow > 0 {
-									ui.Text(c, formatModelContextBadge(logoRT, domain.ModelInfo{
-										ID:            m.ID,
-										ContextWindow: &domain.ContextWindowInfo{Default: m.ContextWindow},
-									})).Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).
-										Padding(1, 4).Radius(4).Background(settingsGlassTrackBg(p)).SingleLine().Shrink(0)
-								}
-							})
-							ui.Text(c, m.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-						})
-						for _, desc := range eligible {
-							rtID := desc.ID
-							allowed := slices.Contains(parentAgents, rtID) && domain.ProviderAPISupportsRuntime(api, rtID)
-							active := allowed && slices.Contains(effAgents, rtID)
-							s.renderCompactModelAgentChip(c, p, fmt.Sprintf("mp-wiz-mag-%d-%s", mIdx, rtID), rtID, active, !allowed, func() {
-								prov.Models[mIdx].Agents = toggleAgentInOverride(api, effAgents, rtID)
-							})
-						}
+		var visible []int
+		for i, m := range prov.Models {
+			if (s.mp.wizModelScope != "groups" || m.IsRoutingGroup()) && modelCatalogMatches(q, m.Name, m.ID, m.OwnedBy) {
+				visible = append(visible, i)
+			}
+		}
+		if len(visible) == 0 {
+			label := s.tr("No models match your filter — you can add models manually after finishing.")
+			if s.mp.wizFetching {
+				label = s.tr("Loading…")
+			}
+			ui.Text(c, label).FontSize(11.5).TextColor(p.TextSubtle).Padding(12, 6)
+		} else {
+			s.mp.wizModelList.Key = func(i int) any { return prov.Models[visible[i]].ID }
+			ui.List(c.Key("mp-wiz-models-scroll"), &s.mp.wizModelList, len(visible), func(i int) {
+				mIdx := visible[i]
+				m := prov.Models[mIdx]
+				effAgents := m.EffectiveAgents(*prov)
+				ui.Row(c.Key(fmt.Sprintf("mp-wiz-m-%d", mIdx))).FillWidth().Padding(7, 10).Gap(8).Radius(9).AlignItems(ui.Center).
+					Background(settingsGlassTint(p, 0.44, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+					nebulaToggleSwitch(c, p, fmt.Sprintf("mp-wiz-men-%d", mIdx), m.Name, m.Enabled, false, func(next bool) {
+						prov.Models[mIdx].Enabled = next
 					})
-				}
-				if shown == 0 {
-					ui.Text(c, s.tr("No models match your filter — you can add models manually after finishing.")).
-						FontSize(11.5).TextColor(p.TextSubtle).Padding(12, 6)
-				}
-			})
-		})
+					modelLogo(c, logoRT, prov.ID+"/"+m.ID, 15)
+					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, m.Name).FontSize(12.5).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+							if m.IsRoutingGroup() {
+								ui.Text(c, s.tr("Group")).FontSize(9.5).FontWeight(580).TextColor(p.Accent).
+									Padding(1, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
+							}
+							if m.ContextWindow > 0 {
+								ui.Text(c, formatModelContextBadge(logoRT, domain.ModelInfo{
+									ID:            m.ID,
+									ContextWindow: &domain.ContextWindowInfo{Default: m.ContextWindow},
+								})).Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).
+									Padding(1, 4).Radius(4).Background(settingsGlassTrackBg(p)).SingleLine().Shrink(0)
+							}
+						})
+						ui.Text(c, m.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+					})
+					for _, desc := range eligible {
+						rtID := desc.ID
+						allowed := slices.Contains(parentAgents, rtID) && domain.ProviderAPISupportsRuntime(api, rtID)
+						active := allowed && slices.Contains(effAgents, rtID)
+						s.renderCompactModelAgentChip(c, p, fmt.Sprintf("mp-wiz-mag-%d-%s", mIdx, rtID), rtID, active, !allowed, func() {
+							prov.Models[mIdx].Agents = toggleAgentInOverride(api, effAgents, rtID)
+						})
+					}
+				})
+				ui.Box(c).Height(5)
+			}).FillWidth().Height(min(268, float32(len(visible)*51)))
+		}
 
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Spacer(c)
 			lobeBtn(c, p, "mp-wiz-finish", s.tr("Finish & save"), btnOpts{
-				Variant: action.Primary,
-				Size:    ltheme.Small,
-				Icon:    kubai.Check(),
+				Variant:  action.Primary,
+				Size:     ltheme.Small,
+				Icon:     kubai.Check(),
+				Disabled: s.mp.wizFetching || s.settingsSaving,
 			}).OnClick(func() {
 				s.finishAddProviderWizard()
 			})

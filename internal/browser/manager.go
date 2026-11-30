@@ -29,7 +29,13 @@ type TabRecord struct {
 	FindActive    uint32            `json:"find_active,omitempty"`
 	PendingDialog *PageDialog       `json:"pending_dialog,omitempty"`
 	PendingPerm   *PermissionPrompt `json:"pending_permission,omitempty"`
+	ContextMenu   *PageContextMenu  `json:"context_menu,omitempty"`
+	FilePicker    *PageFilePicker   `json:"file_picker,omitempty"`
 	BlockedPopup  string            `json:"blocked_popup,omitempty"`
+	PopupOpener   uint64            `json:"popup_opener,omitempty"`
+	Background    bool              `json:"background,omitempty"`
+	Pinned        bool              `json:"pinned,omitempty"`
+	Transient     bool              `json:"-"`
 	Downloads     []DownloadFile    `json:"downloads,omitempty"`
 	Unseen        bool              `json:"unseen,omitempty"`
 	RevealedAt    time.Time         `json:"revealed_at,omitempty"`
@@ -62,14 +68,18 @@ type ConnectInfo struct {
 	ChromiumMajor uint32       `json:"chromium_major,omitempty"`
 	EnginePID     uint32       `json:"engine_pid,omitempty"`
 	ShmFrames     bool         `json:"shm_frames,omitempty"`
+	CEF           bool         `json:"cef,omitempty"`
 	Hung          bool         `json:"hung,omitempty"`
 	Install       InstallState `json:"install"`
 }
 
 type persistedState struct {
-	History     []HistoryEntry     `json:"history,omitempty"`
-	SiteZoom    map[string]float64 `json:"site_zoom,omitempty"`
-	Permissions map[string]bool    `json:"permissions,omitempty"` // "<origin>|<kind>" -> allow
+	History     []HistoryEntry        `json:"history,omitempty"`
+	SiteZoom    map[string]float64    `json:"site_zoom,omitempty"`
+	Permissions map[string]bool       `json:"permissions,omitempty"`
+	Bookmarks   []Bookmark            `json:"bookmarks,omitempty"`
+	Sessions    map[string][]savedTab `json:"sessions,omitempty"`
+	Downloads   []DownloadFile        `json:"downloads,omitempty"`
 }
 
 type cdpWaiter struct {
@@ -81,38 +91,42 @@ type cdpReply struct {
 	result json.RawMessage
 }
 
-// Manager is the daemon-scoped coordinator for the out-of-process CEF 156 sidecar,
-// multi-tab session isolation, 3-tier memory residency, URL/CDP policy, history/zoom
-// persistence, and AI Agent automation.
+// Manager coordinates the browser engine, session-owned tabs, URL/CDP policy,
+// history and zoom persistence, and AI Agent automation.
 type Manager struct {
 	dataDir    string
 	profileDir string
 	sockPath   string
 	installer  *Installer
 
-	mu             sync.RWMutex
-	ensureMu       sync.Mutex
-	readyWake      chan struct{}
-	allowInProcess bool
-	inProc         *cefentry.InProcessServer
-	conn           *SidecarConn
-	status         EngineStatus
-	chromiumMajor uint32
-	enginePID     uint32
-	shmFrames     bool
-	hung          bool
-	lastErr       string
+	mu              sync.RWMutex
+	ensureMu        sync.Mutex
+	readyWake       chan struct{}
+	allowInProcess  bool
+	inProc          *cefentry.InProcessServer
+	conn            *SidecarConn
+	status          EngineStatus
+	chromiumMajor   uint32
+	enginePID       uint32
+	shmFrames       bool
+	cef             bool
+	hung            bool
+	lastErr         string
+	language        string
+	nextUpdateCheck time.Time
 
-	tabs         map[uint64]*TabRecord
-	threadTabs   map[string][]uint64
-	visibleTabs  map[uint64]bool
-	unthrottled  map[uint64]int // refcount of active agent RPC holds per tab
-	cdpWaiters   map[uint64]*cdpWaiter
-	persisted    persistedState
-	nextTabID    atomic.Uint64
-	nextReqID    atomic.Uint64
-	revision     atomic.Uint64
-	faviconSlots chan struct{}
+	tabs                map[uint64]*TabRecord
+	threadTabs          map[string][]uint64
+	closedTabs          map[string][]savedTab
+	backgroundDownloads map[uint64][]DownloadFile
+	visibleTabs         map[uint64]bool
+	unthrottled         map[uint64]int // refcount of active agent RPC holds per tab
+	cdpWaiters          map[uint64]*cdpWaiter
+	persisted           persistedState
+	nextTabID           atomic.Uint64
+	nextReqID           atomic.Uint64
+	revision            atomic.Uint64
+	faviconSlots        chan struct{}
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -123,17 +137,20 @@ type Manager struct {
 // installed engine, and state under dataDir.
 func NewManager(dataDir string, onChange func()) *Manager {
 	m := &Manager{
-		dataDir:      dataDir,
-		profileDir:   filepath.Join(dataDir, "browser-profile"),
-		sockPath:     EngineSocketPath(dataDir),
-		installer:    NewInstaller(dataDir),
-		status:       EngineNotInstalled,
-		tabs:         make(map[uint64]*TabRecord),
-		threadTabs:   make(map[string][]uint64),
-		visibleTabs:  make(map[uint64]bool),
-		unthrottled:  make(map[uint64]int),
-		cdpWaiters:   make(map[uint64]*cdpWaiter),
-		faviconSlots: make(chan struct{}, 3),
+		dataDir:             dataDir,
+		profileDir:          filepath.Join(dataDir, "browser-profile"),
+		sockPath:            EngineSocketPath(dataDir),
+		installer:           NewInstaller(dataDir),
+		status:              EngineNotInstalled,
+		language:            loadBrowserLanguage(dataDir),
+		tabs:                make(map[uint64]*TabRecord),
+		threadTabs:          make(map[string][]uint64),
+		closedTabs:          make(map[string][]savedTab),
+		backgroundDownloads: make(map[uint64][]DownloadFile),
+		visibleTabs:         make(map[uint64]bool),
+		unthrottled:         make(map[uint64]int),
+		cdpWaiters:          make(map[uint64]*cdpWaiter),
+		faviconSlots:        make(chan struct{}, 3),
 		persisted: persistedState{
 			SiteZoom:    make(map[string]float64),
 			Permissions: make(map[string]bool),
@@ -149,6 +166,7 @@ func NewManager(dataDir string, onChange func()) *Manager {
 		m.status = EngineInstalled
 	}
 	m.loadPersisted()
+	m.restoreSavedTabs()
 	go m.residencyLoop()
 	return m
 }
@@ -159,6 +177,36 @@ func (m *Manager) SetInProcessEngine(allow bool) {
 	m.mu.Lock()
 	m.allowInProcess = allow
 	m.mu.Unlock()
+}
+
+func loadBrowserLanguage(dataDir string) string {
+	var layout struct{ Language string }
+	if data, err := os.ReadFile(filepath.Join(dataDir, "layout.json")); err == nil {
+		_ = json.Unmarshal(data, &layout)
+	}
+	if layout.Language == "en" {
+		return "en-US"
+	}
+	return "zh-CN"
+}
+
+// SyncLanguage applies the persisted workbench language to the embedded browser.
+func (m *Manager) SyncLanguage() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.language = loadBrowserLanguage(m.dataDir)
+	if m.conn != nil {
+		return m.conn.Send(HostMsg{Type: "set_language", Language: m.language})
+	}
+	return nil
+}
+
+func (m *Manager) attachEngine(sc *SidecarConn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// A language change may have landed while the engine was starting.
+	_ = sc.Send(HostMsg{Type: "set_language", Language: m.language})
+	m.conn = sc
 }
 
 func (m *Manager) shouldUseInProcessEngine() bool {
@@ -220,10 +268,11 @@ func (m *Manager) ConnectInfo() ConnectInfo {
 		ChromiumMajor: m.chromiumMajor,
 		EnginePID:     m.enginePID,
 		ShmFrames:     m.shmFrames,
+		CEF:           m.cef,
 		Hung:          m.hung,
 		Install:       m.installer.State(),
 	}
-	if info.Install.Status == EngineDownloading || info.Install.Status == EngineVerifying {
+	if st != EngineReady && (info.Install.Status == EngineDownloading || info.Install.Status == EngineVerifying) {
 		info.Status = info.Install.Status
 	}
 	if m.lastErr != "" && info.Install.Error == "" {
@@ -237,12 +286,14 @@ func (m *Manager) ConnectInfo() ConnectInfo {
 func (m *Manager) StartInstall(ctx context.Context, sourceOverride string) InstallState {
 	return m.installer.StartDownload(ctx, sourceOverride, func(eng *InstalledEngine, err error) {
 		m.mu.Lock()
-		if err != nil {
-			m.status = EngineFailed
-			m.lastErr = err.Error()
-		} else {
-			m.status = EngineInstalled
-			m.lastErr = ""
+		if m.status != EngineReady {
+			if err != nil {
+				m.status = EngineFailed
+				m.lastErr = err.Error()
+			} else {
+				m.status = EngineInstalled
+				m.lastErr = ""
+			}
 		}
 		m.mu.Unlock()
 		m.notify()
@@ -277,6 +328,7 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 	m.lastErr = ""
 	sockPath := m.sockPath
 	profileDir := m.profileDir
+	language := m.language
 	m.mu.Unlock()
 
 	cb := SidecarCallbacks{
@@ -295,9 +347,7 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 	// within its 15s reconnect grace when running out-of-process).
 	if !useInProc || hasInProc {
 		if sc, err := DialSidecar(ctx, sockPath, "control", cb); err == nil {
-			m.mu.Lock()
-			m.conn = sc
-			m.mu.Unlock()
+			m.attachEngine(sc)
 			return m.waitReady(ctx, sc)
 		}
 	}
@@ -316,6 +366,7 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 			SocketPath: sockPath,
 			ProfileDir: profileDir,
 			CEFDir:     eng.CEFDir,
+			Language:   language,
 		})
 		if serr == nil {
 			m.mu.Lock()
@@ -329,15 +380,14 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 				m.mu.Unlock()
 				return fmt.Errorf("connect in-process browser engine: %w", derr)
 			}
-			m.mu.Lock()
-			m.conn = sc
-			m.mu.Unlock()
+			m.attachEngine(sc)
 			return m.waitReady(ctx, sc)
 		}
 		// If in-process CEF failed to start (e.g., already shut down), fall back to out-of-process sidecar.
 	}
 
-	sc, err := SpawnAndAttachSidecarWithArgs(ctx, eng.BinaryPath, eng.ExtraArgs, eng.ExtraEnv, sockPath, profileDir, cb)
+	extraEnv := append(eng.ExtraEnv, "VORTEX_BROWSER_LANGUAGE="+language)
+	sc, err := SpawnAndAttachSidecarWithArgs(ctx, eng.BinaryPath, eng.ExtraArgs, extraEnv, sockPath, profileDir, cb)
 	if err != nil {
 		m.mu.Lock()
 		m.status = EngineFailed
@@ -345,9 +395,7 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
-	m.mu.Lock()
-	m.conn = sc
-	m.mu.Unlock()
+	m.attachEngine(sc)
 	return m.waitReady(ctx, sc)
 }
 
@@ -379,6 +427,7 @@ func (m *Manager) onEngineReady(msg EngineMsg) {
 	m.chromiumMajor = msg.ChromiumMajor
 	m.enginePID = msg.PID
 	m.shmFrames = msg.ShmFrames
+	m.cef = msg.CEF
 	m.hung = false
 	m.lastErr = ""
 	m.mu.Unlock()
@@ -387,6 +436,9 @@ func (m *Manager) onEngineReady(msg EngineMsg) {
 	default:
 	}
 	m.notify()
+	if msg.CEF {
+		m.maybeUpdateCEF(time.Now())
+	}
 }
 
 func (m *Manager) onEngineDisconnect(err error) {
@@ -395,7 +447,15 @@ func (m *Manager) onEngineDisconnect(err error) {
 		m.lastErr = err.Error()
 	}
 	m.conn = nil
+	m.cef = false
 	m.hung = false
+	now := time.Now()
+	for _, tab := range m.tabs {
+		tab.Residency = ResidencyState{Phase: PhaseHibernated, Since: now}
+		tab.PendingPerm, tab.PendingDialog, tab.ContextMenu = nil, nil, nil
+		tab.FilePicker = nil
+		tab.Snapshot.Loading, tab.Snapshot.Fullscreen = false, false
+	}
 	if _, ierr := ResolveInstalledEngine(m.dataDir); ierr == nil {
 		m.status = EngineInstalled
 	} else {
@@ -439,6 +499,12 @@ func (m *Manager) onEngineMessage(msg EngineMsg) {
 				}
 				m.tabs[snap.TabID] = rec
 			} else {
+				if rec.Snapshot.Context.Kind == "private" {
+					snap.Context = rec.Snapshot.Context
+				}
+				if rec.Snapshot.Zoom > 0 {
+					snap.Zoom = rec.Snapshot.Zoom
+				}
 				rec.Snapshot = snap
 				StepResidency(&rec.Residency, ResidencyEvent{Kind: ResEngineConfirmed, Now: now, Awake: m.visibleTabs[snap.TabID]})
 			}
@@ -456,30 +522,48 @@ func (m *Manager) onEngineMessage(msg EngineMsg) {
 			snap.Loading = false
 		}
 		m.mu.Lock()
+		if len(m.backgroundDownloads[snap.TabID]) != 0 {
+			m.mu.Unlock()
+			return
+		}
 		now := time.Now()
 		rec, ok := m.tabs[snap.TabID]
+		recordVisit := !ok
 		if !ok {
 			rec = &TabRecord{Snapshot: snap, Residency: ResidencyState{Phase: PhaseActive, Since: now}}
 			m.tabs[snap.TabID] = rec
 		} else {
+			recordVisit = rec.Snapshot.Loading || rec.Snapshot.URL != snap.URL ||
+				rec.Snapshot.Title != snap.Title || rec.Snapshot.Document != snap.Document
 			prevURL := rec.Snapshot.URL
+			if rec.Snapshot.Context.Kind == "private" {
+				snap.Context = rec.Snapshot.Context
+			}
+			if rec.Snapshot.Zoom > 0 {
+				snap.Zoom = rec.Snapshot.Zoom
+			}
 			rec.Snapshot = snap
 			if prevURL != snap.URL {
 				rec.Refusal = ""
 				rec.BlockedPopup = ""
+				rec.ContextMenu = nil
 			}
 			StepResidency(&rec.Residency, ResidencyEvent{Kind: ResEngineConfirmed, Now: now, Awake: m.visibleTabs[snap.TabID] || m.unthrottled[snap.TabID] > 0})
 		}
-		if !snap.Loading && snap.URL != "" && snap.URL != "about:blank" {
+		if recordVisit && snap.Context.Kind != "private" && !snap.Loading && snap.LoadError == "" && !isBlankTabURL(snap.URL) {
 			m.recordHistoryLocked(snap.URL, snap.Title)
 		}
 		m.syncFaviconLocked(rec)
+		m.persistTabsLocked(rec.ThreadID)
 		m.mu.Unlock()
 		m.notify()
 
 	case "tab_closed":
 		m.mu.Lock()
-		m.forgetTabLocked(msg.TabID)
+		if rec := m.tabs[msg.TabID]; rec != nil {
+			m.forgetTabLocked(msg.TabID)
+			m.persistTabsLocked(rec.ThreadID)
+		}
 		m.mu.Unlock()
 		m.notify()
 
@@ -499,20 +583,49 @@ func (m *Manager) onEngineMessage(msg EngineMsg) {
 		m.mu.Unlock()
 		m.notify()
 
+	case "popup_created":
+		if msg.Tab == nil {
+			return
+		}
+		m.mu.Lock()
+		parent := m.tabs[msg.TabID]
+		if parent == nil {
+			conn := m.conn
+			m.mu.Unlock()
+			if conn != nil {
+				_ = conn.Send(HostMsg{Type: "close_tab", TabID: msg.Tab.TabID})
+			}
+			return
+		}
+		tabID := msg.Tab.TabID
+		rec := &TabRecord{
+			Snapshot: *msg.Tab, ThreadID: parent.ThreadID, PopupOpener: msg.TabID, Background: msg.Background,
+			Residency: ResidencyState{Phase: PhaseActive, Since: time.Now()},
+		}
+		rec.Snapshot.Context = parent.Snapshot.Context
+		m.tabs[tabID] = rec
+		if rec.ThreadID != "" {
+			m.threadTabs[rec.ThreadID] = append(m.threadTabs[rec.ThreadID], tabID)
+		}
+		m.mu.Unlock()
+		m.notify()
+
 	case "popup_open":
 		if code := policy.CheckNavigation(msg.URL, true, false); code == policy.RefusalNone {
 			m.mu.RLock()
 			parent := m.tabs[msg.TabID]
-			var tid string
-			if parent != nil {
-				tid = parent.ThreadID
+			if parent == nil {
+				m.mu.RUnlock()
+				return
 			}
+			tid, private := parent.ThreadID, parent.Snapshot.Context.Kind == "private"
 			m.mu.RUnlock()
 			go func() {
 				_, _ = m.OpenTab(context.Background(), OpenTabOptions{
 					ThreadID: tid,
 					URL:      msg.URL,
 					Focused:  !msg.Background,
+					Private:  private,
 				})
 			}()
 		}
@@ -546,8 +659,43 @@ func (m *Manager) onEngineMessage(msg EngineMsg) {
 
 	case "permission_request":
 		m.mu.Lock()
-		if rec := m.tabs[msg.TabID]; rec != nil {
+		var automatic bool
+		conn := m.conn
+		if rec := m.tabs[msg.TabID]; rec != nil && msg.Permission != nil {
+			automatic = conn != nil && m.rememberedMediaPermission(rec, msg.Permission)
 			rec.PendingPerm = msg.Permission
+			if automatic {
+				rec.PendingPerm = nil
+			}
+		}
+		m.mu.Unlock()
+		if automatic {
+			if err := conn.Send(HostMsg{Type: "answer_permission", TabID: msg.TabID, ID: msg.Permission.ID, Allow: true}); err != nil {
+				m.mu.Lock()
+				if rec := m.tabs[msg.TabID]; rec != nil && rec.PendingPerm == nil {
+					rec.PendingPerm = msg.Permission
+				}
+				m.mu.Unlock()
+			}
+		}
+		m.notify()
+
+	case "context_menu":
+		m.mu.Lock()
+		if rec := m.tabs[msg.TabID]; rec != nil {
+			rec.ContextMenu = msg.ContextMenu
+		}
+		m.mu.Unlock()
+		m.notify()
+
+	case "file_picker", "file_picker_closed":
+		m.mu.Lock()
+		if rec := m.tabs[msg.TabID]; rec != nil {
+			if msg.FilePicker != nil {
+				rec.FilePicker = msg.FilePicker
+			} else if rec.FilePicker != nil && rec.FilePicker.ID == msg.ID {
+				rec.FilePicker = nil
+			}
 		}
 		m.mu.Unlock()
 		m.notify()
@@ -565,19 +713,7 @@ func (m *Manager) onEngineMessage(msg EngineMsg) {
 			return
 		}
 		m.mu.Lock()
-		if rec := m.tabs[msg.TabID]; rec != nil {
-			updated := false
-			for i := range rec.Downloads {
-				if rec.Downloads[i].ID == msg.File.ID {
-					rec.Downloads[i] = *msg.File
-					updated = true
-					break
-				}
-			}
-			if !updated {
-				rec.Downloads = append(rec.Downloads, *msg.File)
-			}
-		}
+		m.updateDownloadLocked(msg.TabID, *msg.File)
 		m.mu.Unlock()
 		m.notify()
 
@@ -604,6 +740,8 @@ type OpenTabOptions struct {
 	Scale       float32
 	Focused     bool
 	Private     bool
+	Pinned      bool
+	Transient   bool
 	AgentDriven bool
 }
 
@@ -645,15 +783,21 @@ func (m *Manager) OpenTab(ctx context.Context, opts OpenTabOptions) (*TabRecord,
 	if opts.Private {
 		ctxKind = PrivateContext()
 	}
+	zoom := 1.0
+	if !opts.Private {
+		zoom = m.siteZoomFor(rawURL)
+	}
 	now := time.Now()
 	rec := &TabRecord{
-		ThreadID: opts.ThreadID,
+		ThreadID:  opts.ThreadID,
+		Pinned:    opts.Pinned,
+		Transient: opts.Transient,
 		Snapshot: TabSnapshot{
 			TabID:       tabID,
 			URL:         rawURL,
 			Title:       "New tab",
 			Loading:     rawURL != "about:blank",
-			Zoom:        m.siteZoomFor(rawURL),
+			Zoom:        zoom,
 			Cursor:      CursorDefault,
 			Context:     ctxKind,
 			AgentDriven: opts.AgentDriven,
@@ -674,27 +818,33 @@ func (m *Manager) OpenTab(ctx context.Context, opts OpenTabOptions) (*TabRecord,
 	conn := m.conn
 	m.mu.Unlock()
 
-	if conn == nil {
-		return nil, errors.New("browser engine disconnected")
-	}
-	err := conn.Send(HostMsg{
+	msg := HostMsg{
 		Type:        "open_tab",
 		TabID:       tabID,
 		URL:         rawURL,
 		WidthPt:     w,
 		HeightPt:    h,
 		Scale:       sc,
+		Factor:      zoom,
 		Focused:     opts.Focused,
 		Context:     &ctxKind,
 		AgentDriven: opts.AgentDriven,
 		Isolated:    opts.Private,
-	})
+		KeepAlive:   opts.ThreadID != "",
+	}
+	err := errors.New("browser engine disconnected")
+	if conn != nil {
+		err = conn.Send(msg)
+	}
 	if err != nil {
+		m.mu.Lock()
+		m.forgetTabLocked(tabID)
+		m.mu.Unlock()
 		return nil, err
 	}
-	if rec.Snapshot.Zoom != 1.0 && rec.Snapshot.Zoom > 0 {
-		_ = conn.Send(HostMsg{Type: "set_zoom", TabID: tabID, Factor: rec.Snapshot.Zoom})
-	}
+	m.mu.Lock()
+	m.persistTabsLocked(rec.ThreadID)
+	m.mu.Unlock()
 	m.notify()
 	m.mu.RLock()
 	cp := *rec
@@ -721,6 +871,9 @@ func (m *Manager) ListTabs(threadID string) []TabRecord {
 			out = append(out, *rec)
 		}
 	}
+	if threadID != "" {
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Pinned && !out[j].Pinned })
+	}
 	return out
 }
 
@@ -738,7 +891,18 @@ func (m *Manager) GetTab(tabID uint64) (*TabRecord, bool) {
 func (m *Manager) CloseTab(tabID uint64) error {
 	m.mu.Lock()
 	conn := m.conn
-	m.forgetTabLocked(tabID)
+	if rec := m.tabs[tabID]; rec != nil {
+		m.rememberClosedTabLocked(rec)
+		if rec.Snapshot.Context.Kind != "private" {
+			for _, file := range rec.Downloads {
+				if activeDownload(file.State) {
+					m.backgroundDownloads[tabID] = append(m.backgroundDownloads[tabID], file)
+				}
+			}
+		}
+		m.forgetTabLocked(tabID)
+		m.persistTabsLocked(rec.ThreadID)
+	}
 	m.mu.Unlock()
 	if conn != nil {
 		_ = conn.Send(HostMsg{Type: "close_tab", TabID: tabID})
@@ -806,7 +970,7 @@ func (m *Manager) Navigate(ctx context.Context, tabID uint64, rawInput string, a
 	if conn == nil {
 		return errors.New("browser engine not connected")
 	}
-	return conn.Send(HostMsg{Type: "navigate", TabID: tabID, URL: target})
+	return conn.Send(HostMsg{Type: "navigate", TabID: tabID, URL: target, AgentDriven: agentDriven})
 }
 
 func (m *Manager) Action(ctx context.Context, tabID uint64, action string, ignoreCache bool) error {
@@ -841,8 +1005,7 @@ func (m *Manager) Action(ctx context.Context, tabID uint64, action string, ignor
 	}
 }
 
-// SetVisibleTabs synchronizes which tabs are currently rendered in GUI panes,
-// driving Tier 1 hide/throttle (1 FPS + SHM release) automatically.
+// SetVisibleTabs synchronizes which tabs send frames to the GUI.
 func (m *Manager) SetVisibleTabs(tabIDs []uint64) error {
 	now := time.Now()
 	next := make(map[uint64]bool, len(tabIDs))
@@ -877,8 +1040,12 @@ func (m *Manager) SetZoom(tabID uint64, dir int) (float64, error) {
 		return 1.0, fmt.Errorf("tab %d not found", tabID)
 	}
 	next := StepZoom(rec.Snapshot.Zoom, dir)
+	if next == rec.Snapshot.Zoom {
+		m.mu.Unlock()
+		return next, nil
+	}
 	rec.Snapshot.Zoom = next
-	if origin, ok := policy.DestinationOrigin(rec.Snapshot.URL); ok {
+	if origin, ok := policy.DestinationOrigin(rec.Snapshot.URL); ok && rec.Snapshot.Context.Kind != "private" {
 		if next == 1.0 {
 			delete(m.persisted.SiteZoom, origin)
 		} else {
@@ -886,11 +1053,11 @@ func (m *Manager) SetZoom(tabID uint64, dir int) (float64, error) {
 		}
 		m.savePersistedLocked()
 	}
-	conn := m.conn
-	m.mu.Unlock()
-	if conn != nil {
-		_ = conn.Send(HostMsg{Type: "set_zoom", TabID: tabID, Factor: next})
+	m.persistTabsLocked(rec.ThreadID)
+	if m.conn != nil {
+		_ = m.conn.Send(HostMsg{Type: "set_zoom", TabID: tabID, Factor: next})
 	}
+	m.mu.Unlock()
 	m.notify()
 	return next, nil
 }
@@ -938,22 +1105,27 @@ func (m *Manager) AnswerDialog(tabID, dialogID uint64, accept bool, text string)
 
 func (m *Manager) AnswerPermission(tabID, reqID uint64, allow, dismiss, persist bool) error {
 	m.mu.Lock()
-	if rec := m.tabs[tabID]; rec != nil && rec.PendingPerm != nil && rec.PendingPerm.ID == reqID {
-		if persist {
-			for _, k := range rec.PendingPerm.Kinds {
-				m.persisted.Permissions[rec.PendingPerm.Origin+"|"+string(k)] = allow
-			}
-			m.savePersistedLocked()
-		}
-		rec.PendingPerm = nil
-	}
 	conn := m.conn
-	m.mu.Unlock()
-	if conn == nil {
-		return errors.New("browser engine not connected")
+	rec := m.tabs[tabID]
+	if conn == nil || rec == nil || rec.PendingPerm == nil || rec.PendingPerm.ID != reqID {
+		m.mu.Unlock()
+		return errors.New("browser permission request has expired")
 	}
+	decision := HostMsg{Type: "answer_permission", TabID: tabID, ID: reqID, Allow: allow, Dismiss: dismiss}
+	if err := conn.Send(decision); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if persist && allow && !dismiss && canRememberMediaPermission(rec, rec.PendingPerm) {
+		for _, k := range rec.PendingPerm.Kinds {
+			m.persisted.Permissions[mediaPermissionKey(rec.PendingPerm.Origin, k)] = true
+		}
+		m.savePersistedLocked()
+	}
+	rec.PendingPerm = nil
+	m.mu.Unlock()
 	m.notify()
-	return conn.Send(HostMsg{Type: "answer_permission", TabID: tabID, ID: reqID, Allow: allow, Dismiss: dismiss, Persist: persist})
+	return nil
 }
 
 // AcquireAgentHold keeps a tab unthrottled while an AI agent tool executes on it.
@@ -1121,7 +1293,9 @@ func (m *Manager) wakeIfHibernated(ctx context.Context, tabID uint64, overrideUR
 		url = overrideURL
 	}
 	ctxKind := rec.Snapshot.Context
+	zoom := rec.Snapshot.Zoom
 	agentDriven := rec.Snapshot.AgentDriven
+	keepAlive := rec.ThreadID != ""
 	m.mu.Unlock()
 
 	if err := m.EnsureEngine(ctx); err != nil {
@@ -1145,10 +1319,12 @@ func (m *Manager) wakeIfHibernated(ctx context.Context, tabID uint64, overrideUR
 		WidthPt:     1120,
 		HeightPt:    740,
 		Scale:       1.0,
+		Factor:      zoom,
 		Focused:     true,
 		Context:     &ctxKind,
 		AgentDriven: agentDriven,
 		Isolated:    ctxKind.Kind == "private",
+		KeepAlive:   keepAlive,
 	})
 }
 
@@ -1161,20 +1337,52 @@ func (m *Manager) residencyLoop() {
 			return
 		case now := <-tick.C:
 			m.StepResidencyTick(now)
+			m.maybeUpdateCEF(now)
 		}
 	}
 }
 
-// StepResidencyTick evaluates Tier 2 CDP Freeze and Tier 3 Hibernation for all idle tabs.
+func (m *Manager) maybeUpdateCEF(now time.Time) {
+	m.mu.Lock()
+	if !m.cef || m.status != EngineReady || now.Before(m.nextUpdateCheck) {
+		m.mu.Unlock()
+		return
+	}
+	m.nextUpdateCheck = now.Add(24 * time.Hour)
+	m.mu.Unlock()
+
+	go func() {
+		if m.installer.sourceURL != "" || os.Getenv("VORTEX_CEF_INDEX_URL") != "" ||
+			os.Getenv("VORTEX_CHROMIUM_MANIFEST_URL") != "" {
+			return
+		}
+		running, err := ResolveInstalledEngine(m.dataDir)
+		if err != nil || running.Override || running.CEFDir == "" ||
+			!strings.HasPrefix(running.Version, TargetCEFMajor) {
+			return
+		}
+		select {
+		case <-m.stopCh:
+			return
+		default:
+			m.StartInstall(context.Background(), "")
+		}
+	}()
+}
+
+// StepResidencyTick reclaims memory from idle tabs without a session owner.
 func (m *Manager) StepResidencyTick(now time.Time) {
 	var toSend []HostMsg
 	m.mu.Lock()
 	conn := m.conn
 	if conn != nil && m.status == EngineReady {
 		for id, rec := range m.tabs {
+			if rec.ThreadID != "" {
+				continue
+			}
 			pendingDL := false
 			for _, d := range rec.Downloads {
-				if d.State == DownloadPending {
+				if activeDownload(d.State) {
 					pendingDL = true
 					break
 				}
@@ -1184,7 +1392,7 @@ func (m *Manager) StepResidencyTick(now time.Time) {
 				Unthrottled:  m.unthrottled[id] > 0,
 				Loading:      rec.Snapshot.Loading,
 				Audible:      rec.Snapshot.Audible,
-				HasPrompt:    rec.PendingDialog != nil || rec.PendingPerm != nil,
+				HasPrompt:    rec.PendingDialog != nil || rec.PendingPerm != nil || rec.FilePicker != nil,
 				PendingDL:    pendingDL,
 				IsPrivate:    rec.Snapshot.Context.Kind == "private",
 				BlankOrEmpty: rec.Snapshot.URL == "" || strings.EqualFold(rec.Snapshot.URL, "about:blank"),
@@ -1277,7 +1485,16 @@ func (m *Manager) savePersistedLocked() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(p, b, 0600)
+	stage, err := os.CreateTemp(filepath.Dir(p), ".browser-state-*")
+	if err != nil {
+		return
+	}
+	defer os.Remove(stage.Name())
+	_, err = stage.Write(b)
+	closeErr := stage.Close()
+	if err == nil && closeErr == nil {
+		_ = os.Rename(stage.Name(), p)
+	}
 }
 
 func truncateText(s string, maxLen int) string {

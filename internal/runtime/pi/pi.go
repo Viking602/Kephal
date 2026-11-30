@@ -52,9 +52,10 @@ func (a *Adapter) commandName(cfg domain.RuntimeConfig) string {
 }
 
 type desiredConfig struct {
-	Model  string
-	Effort domain.EffortLevel
-	Mode   domain.PermissionMode
+	Model        string
+	Effort       domain.EffortLevel
+	Mode         domain.PermissionMode
+	RequireModel bool
 }
 
 func desiredPiConfig(t domain.Thread, cfg domain.RuntimeConfig) desiredConfig {
@@ -232,6 +233,10 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 		}
 	}
 
+	provider, model, custom := domain.ResolveCustomModel(spec.ModelProviders, "pi", firstNonEmpty(spec.Thread.Model, spec.Config.Model))
+	if custom {
+		spec.Thread.Model = domain.CustomModelQualifiedID(provider.ID, model.ID)
+	}
 	args, err := baseRPCArgs(spec.Thread, spec.Config, sessionRef)
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
@@ -251,6 +256,7 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 		)
 	}
 	want := desiredPiConfig(spec.Thread, spec.Config)
+	want.RequireModel = custom
 	if spec.Thread.Role == "subagent-readonly" {
 		extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_PERMISSION_MODE", Value: "subagent-readonly"})
 	} else if spec.Thread.Role != "title" {
@@ -315,8 +321,11 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 
 	turn := newRPCTurn(conn, spec, sink)
 	cfgCtx, cfgCancel := context.WithTimeout(ctx, 20*time.Second)
-	_ = turn.configure(cfgCtx, want)
+	err = turn.configure(cfgCtx, want)
 	cfgCancel()
+	if err != nil {
+		return agent.Result(domain.Failed, err.Error())
+	}
 
 	if ref := conn.snapshot().SessionRef(); ref != "" {
 		conn.sessionRef = ref

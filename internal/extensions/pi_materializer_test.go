@@ -231,6 +231,7 @@ func TestCustomProvidersMaterializeForPiAndCodex(t *testing.T) {
 		ProjectPath:    worktree,
 		Runtime:        "pi",
 		Settings:       domain.DefaultExtensionSettings(),
+		ConfigEnv:      []domain.EnvVar{{Key: "CODEX_HOME", Value: codexDir}},
 		ModelProviders: providers,
 		CodexModels: []domain.ModelInfo{
 			{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", Efforts: []domain.EffortLevel{domain.EffortHigh}},
@@ -244,7 +245,7 @@ func TestCustomProvidersMaterializeForPiAndCodex(t *testing.T) {
 		t.Fatalf("read pi auth.json: %v", err)
 	}
 	if !strings.Contains(string(piAuthRaw), `"openai-codex"`) || !strings.Contains(string(piAuthRaw), `"tok_codex"`) {
-		t.Fatalf("expected bridged Codex OAuth in pi auth.json: %s", piAuthRaw)
+		t.Fatal("expected fixture Codex OAuth in pi auth.json")
 	}
 	piModelsRaw, err := os.ReadFile(filepath.Join(piProf.WorkDir, "models.json"))
 	if err != nil {
@@ -350,6 +351,7 @@ func TestCustomProvidersMaterializeWithLocalProxy(t *testing.T) {
 		ProjectPath:    worktree,
 		Runtime:        "pi",
 		Settings:       domain.DefaultExtensionSettings(),
+		ConfigEnv:      []domain.EnvVar{{Key: "CODEX_HOME", Value: codexDir}},
 		ModelProviders: providers,
 		CodexModels:    []domain.ModelInfo{{ID: "gpt-5.4", Name: "GPT-5.4"}},
 		ProxyBaseURL:   "http://127.0.0.1:54321",
@@ -363,7 +365,7 @@ func TestCustomProvidersMaterializeWithLocalProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(piAuthRaw), "tok_host_real") || strings.Contains(string(piAuthRaw), "ref_host_real") {
-		t.Fatalf("real host Codex OAuth tokens leaked into proxied Pi auth.json:\n%s", piAuthRaw)
+		t.Fatal("fixture Codex OAuth tokens leaked into proxied Pi auth.json")
 	}
 	piModelsRaw, err := os.ReadFile(filepath.Join(piProf.WorkDir, "models.json"))
 	if err != nil {

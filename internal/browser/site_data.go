@@ -17,8 +17,9 @@ type SiteData struct {
 type SiteDataKind string
 
 const (
-	SiteStorage SiteDataKind = "site_storage"
-	SiteCache   SiteDataKind = "site_cache"
+	SiteStorage     SiteDataKind = "site_storage"
+	SiteCache       SiteDataKind = "site_cache"
+	SitePermissions SiteDataKind = "site_permissions"
 )
 
 func (m *Manager) siteDataURL(tabID uint64, origin string) (string, error) {
@@ -51,9 +52,20 @@ func (m *Manager) ReadSiteData(ctx context.Context, tabID uint64, origin string)
 	}
 	data := SiteData{CookieCount: len(reply.Cookies)}
 	m.mu.RLock()
+	cef := m.cef
+	m.mu.RUnlock()
+	if cef {
+		if settings, err := m.callCDP(ctx, tabID, "Kephal.sitePermissions", map[string]any{"origin": origin}); err == nil {
+			_ = json.Unmarshal(settings, &data.Permissions)
+		}
+	}
+	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if tab := m.tabs[tabID]; tab == nil || tab.Snapshot.Context.Kind == "private" {
+		return data, nil
+	}
 	for key, allow := range m.persisted.Permissions {
-		if kind, ok := strings.CutPrefix(key, origin+"|"); ok {
+		if kind, ok := strings.CutPrefix(key, "media|"+origin+"|"); ok {
 			if data.Permissions == nil {
 				data.Permissions = make(map[PermissionKind]bool)
 			}
@@ -61,6 +73,33 @@ func (m *Manager) ReadSiteData(ctx context.Context, tabID uint64, origin string)
 		}
 	}
 	return data, nil
+}
+
+func (m *Manager) ResetSitePermissions(ctx context.Context, tabID uint64, origin string) error {
+	if _, err := m.siteDataURL(tabID, origin); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	cef := m.cef
+	m.mu.RUnlock()
+	if !cef {
+		return errors.New("site permission settings require the embedded CEF engine")
+	}
+	if _, err := m.callCDP(ctx, tabID, "Kephal.sitePermissions", map[string]any{"origin": origin, "reset": true}); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if tab := m.tabs[tabID]; tab != nil && tab.Snapshot.Context.Kind != "private" {
+		for key := range m.persisted.Permissions {
+			if strings.HasPrefix(key, "media|"+origin+"|") || strings.HasPrefix(key, origin+"|") {
+				delete(m.persisted.Permissions, key)
+			}
+		}
+		m.savePersistedLocked()
+	}
+	m.mu.Unlock()
+	m.notify()
+	return nil
 }
 
 // ClearSiteData clears storage for the site shown when the user confirmed.

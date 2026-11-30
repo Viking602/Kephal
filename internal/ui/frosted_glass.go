@@ -626,7 +626,7 @@ func liquidPopoverMaterial(p palette, bypass bool) ui.Material {
 }
 
 // liquidPopoverMaterialAlpha builds a Liquid Glass surface with explicit Light/Dark tint alpha and clarity.
-func liquidPopoverMaterialAlpha(p palette, lightAlpha, darkAlpha, clarity float32, bypass bool) ui.Material {
+func liquidPopoverMaterialAlpha(p palette, lightAlpha, darkAlpha, clarity float32, bypass bool) liquidGlassMaterial {
 	base := p.PanelOpaque
 	if glassIsSolid(p.GlassLevel) {
 		return liquidGlassMaterial{

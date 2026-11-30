@@ -25,6 +25,7 @@ type InProcessOptions struct {
 	SocketPath     string
 	ProfileDir     string
 	CEFDir         string
+	Language       string
 	BackendFactory engine.Factory
 }
 
@@ -81,6 +82,7 @@ func StartInProcess(ctx context.Context, opts InProcessOptions) (*InProcessServe
 		err := server.Run(server.Options{
 			SocketPath:     opts.SocketPath,
 			ProfileDir:     opts.ProfileDir,
+			Language:       opts.Language,
 			BackendFactory: opts.BackendFactory,
 			InProcess:      true,
 			StopCh:         srv.stopCh,

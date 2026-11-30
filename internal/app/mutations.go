@@ -108,6 +108,13 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		a.closeThreadTerminals(removedThreads)
 		a.evictThreadSessions(removedThreads)
 		a.revokeThreadTokens(removedThreads)
+		if a.browserMgr != nil {
+			for _, threadID := range append(removedThreads, "cli-proj:"+projectID) {
+				for _, tab := range a.browserMgr.ListTabs(threadID) {
+					_ = a.browserMgr.CloseTab(tab.Snapshot.TabID)
+				}
+			}
+		}
 		return res, nil
 	case "project.update":
 		p, err := params[ProjectUpdateParams](req)

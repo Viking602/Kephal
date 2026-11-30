@@ -25,6 +25,7 @@ func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {
 	}
 
 	settings := domain.DefaultRuntimeSettings()
+	settings.Runtimes["codex"] = domain.RuntimeConfig{Env: []domain.EnvVar{{Key: "CODEX_HOME", Value: codexDir}}}
 	settings.ModelProviders = []domain.CustomModelProvider{
 		{
 			ID:      "deepseek",
@@ -259,6 +260,42 @@ func TestFetchProviderModelsAllProtocols(t *testing.T) {
 	}
 }
 
+func TestFetchProviderModelsFollowsCatalogPages(t *testing.T) {
+	for _, tc := range []struct {
+		api                  domain.ProviderAPI
+		cursor, page1, page2 string
+	}{
+		{
+			domain.ProviderAPIAnthropic, "after_id",
+			`{"data":[{"id":"first"}],"has_more":true,"last_id":"cursor"}`,
+			`{"data":[{"id":"first"},{"id":"last"}],"has_more":false}`,
+		},
+		{
+			domain.ProviderAPIGoogle, "pageToken",
+			`{"models":[{"name":"models/first"}],"nextPageToken":"cursor"}`,
+			`{"models":[{"name":"models/first"},{"name":"models/last"}]}`,
+		},
+	} {
+		t.Run(string(tc.api), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get(tc.cursor) {
+				case "":
+					_, _ = w.Write([]byte(tc.page1))
+				case "cursor":
+					_, _ = w.Write([]byte(tc.page2))
+				default:
+					http.Error(w, "unexpected page cursor", http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			got := FetchProviderModels(t.Context(), FetchProviderModelsParams{API: tc.api, BaseURL: srv.URL})
+			if got.Error != "" || len(got.Models) != 2 || got.Models[0].ID != "first" || got.Models[1].ID != "last" {
+				t.Fatalf("expected both pages with overlapping rows deduplicated, got %+v", got)
+			}
+		})
+	}
+}
+
 func TestTestProviderConnection(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "Bearer valid-key" {
@@ -402,6 +439,7 @@ func TestEnrichRuntimeCatalogPiStripsSubscriptionPlan(t *testing.T) {
 	}
 
 	settings := domain.DefaultRuntimeSettings()
+	settings.Runtimes["codex"] = domain.RuntimeConfig{Env: []domain.EnvVar{{Key: "CODEX_HOME", Value: codexDir}}}
 	codexModels := []domain.ModelInfo{{ID: "gpt-5.4", Name: "GPT-5.4"}}
 	piInfo := enrichRuntimeCatalog("pi", agent.Info{
 		Name:      "pi",
@@ -413,7 +451,7 @@ func TestEnrichRuntimeCatalogPiStripsSubscriptionPlan(t *testing.T) {
 		t.Fatalf("expected Pi codex_bridge account, got %+v", piInfo.Account)
 	}
 	if piInfo.Account.Email != "pro@example.com" {
-		t.Fatalf("expected bridged email preserved, got %q", piInfo.Account.Email)
+		t.Fatal("expected the fixture Codex email to be preserved")
 	}
 	if piInfo.Account.Plan != "" {
 		t.Fatalf("expected Pi Account.Plan stripped because Pi has no subscription quota capability, got %q", piInfo.Account.Plan)

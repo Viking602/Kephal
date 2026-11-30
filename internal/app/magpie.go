@@ -141,9 +141,7 @@ func ProbeMagpie(ctx context.Context, rawBaseURL, source string, configFound boo
 	resp, err := client.Do(req)
 	if err != nil {
 		status.LatencyMs = max(int64(1), time.Since(started).Milliseconds())
-		if !helloConfirmed {
-			status.Error = err.Error()
-		}
+		status.Error = err.Error()
 		return status
 	}
 	defer resp.Body.Close()
@@ -151,9 +149,7 @@ func ProbeMagpie(ctx context.Context, rawBaseURL, source string, configFound boo
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	status.LatencyMs = max(int64(1), time.Since(started).Milliseconds())
 	if err != nil {
-		if !helloConfirmed {
-			status.Error = err.Error()
-		}
+		status.Error = err.Error()
 		return status
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -182,9 +178,7 @@ func ProbeMagpie(ctx context.Context, rawBaseURL, source string, configFound boo
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Data == nil {
-		if !helloConfirmed {
-			status.Error = "unexpected /v1/models payload"
-		}
+		status.Error = "unexpected /v1/models payload"
 		return status
 	}
 	if !helloConfirmed && !configFound && !strings.EqualFold(strings.TrimSpace(envelope.Object), "list") {

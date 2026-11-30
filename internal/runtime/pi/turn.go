@@ -149,18 +149,24 @@ func (t *rpcTurn) configure(ctx context.Context, want desiredConfig) error {
 		}
 		if prov != "" && mid != "" {
 			var selected rpcModel
-			if err := t.conn.call(ctx, "set_model", map[string]any{
+			err := t.conn.call(ctx, "set_model", map[string]any{
 				"provider": prov,
 				"modelId":  mid,
-			}, &selected); err == nil {
+			}, &selected)
+			if err == nil {
 				st.Model = &selected
 				t.conn.setState(st)
 				t.model = selected.QualifiedID()
 				if selected.ContextWindow > 0 {
 					t.ctxWindow = selected.ContextWindow
 				}
+			} else if want.RequireModel {
+				return fmt.Errorf("Pi could not select model %s: %w", want.Model, err)
 			}
 		}
+	}
+	if want.RequireModel && !strings.EqualFold(st.ModelID(), want.Model) {
+		return fmt.Errorf("Pi could not select model %s", want.Model)
 	}
 
 	// 2. Thinking level selection (clamped smoothly to available levels).

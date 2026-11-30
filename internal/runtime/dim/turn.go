@@ -275,8 +275,7 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 			if attachRes.Model.ModelID != "" {
 				t.model = joinModelID(attachRes.Model)
 			}
-			t.syncResumedConfig(ctx, mode, effort, resolvedSel, startup)
-			return nil
+			return t.syncResumedConfig(ctx, mode, effort, resolvedSel, startup)
 		}
 		var rpcErr *rpcError
 		if !errors.As(err, &rpcErr) || !rpcErr.isSessionNotFound() {
@@ -314,7 +313,7 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 	return nil
 }
 
-func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionMode, effort domain.EffortLevel, resolvedSel *modelSelectionWire, startup *startupInputWire) {
+func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionMode, effort domain.EffortLevel, resolvedSel *modelSelectionWire, startup *startupInputWire) error {
 	wantPreset := mapPermissionPreset(t.spec.Thread.Role, mode)
 	var perm permissionResult
 	if err := t.rpc.Call(ctx, "session.permission.get", permissionGetParams{
@@ -339,10 +338,11 @@ func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionM
 		if effort != domain.EffortDefault {
 			upd.ModelPreferences = &modelPreferenceUpdateWire{ReasoningEffort: mapEffortValue(effort)}
 		}
-		if err := t.rpc.Call(ctx, "session.model.update", upd, nil); err == nil {
-			t.model = resolvedSel.ModelID
+		if err := t.rpc.Call(ctx, "session.model.update", upd, nil); err != nil {
+			return fmt.Errorf("DimAgent could not select model %s: %w", t.customBoundModel, err)
 		}
-		return
+		t.model = resolvedSel.ModelID
+		return nil
 	}
 	if resolvedSel != nil {
 		wantFull := joinModelID(modelIDWire{ProviderID: resolvedSel.Provider, ModelID: resolvedSel.ModelID})
@@ -361,6 +361,7 @@ func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionM
 			}
 		}
 	}
+	return nil
 }
 
 func resolveDimCustomModel(spec agent.Spec, rawModel string) (sel *modelSelectionWire, startup *startupInputWire, bound string, ctxWin int64) {

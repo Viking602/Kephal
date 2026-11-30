@@ -54,6 +54,9 @@ const (
 	EventFlagMiddleMouseButton uint32 = 1 << 5
 	EventFlagRightMouseButton  uint32 = 1 << 6
 	EventFlagCommandDown       uint32 = 1 << 7
+	EventFlagIsLeft            uint32 = 1 << 10
+	EventFlagIsRight           uint32 = 1 << 11
+	EventFlagIsRepeat          uint32 = 1 << 13
 
 	// Chromium net_error_list.h
 	ErrAborted int32 = -3
@@ -171,6 +174,20 @@ type KeyEvent struct {
 	Character            uint16
 	UnmodifiedCharacter  uint16
 	FocusOnEditableField int32
+}
+
+// KeyboardInputEvent matches cef_keyboard_input_event_t for CEF API 15800.
+type KeyboardInputEvent struct {
+	Size           uintptr
+	Type           int32
+	Modifiers      uint32
+	Timestamp      int64
+	DOMCode        uint32
+	DOMKey         uint32
+	WindowsKeyCode int32
+	IsSystemKey    int32
+	Text           [4]uint16
+	UnmodifiedText [4]uint16
 }
 
 // Composition underline styles matching cef_composition_underline_style_t.

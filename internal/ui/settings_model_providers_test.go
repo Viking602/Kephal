@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -9,6 +11,77 @@ import (
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
 )
+
+func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.openSettings(10, "")
+	s.probes["agy"] = agent.Info{Available: true, Models: []domain.ModelInfo{
+		{ID: "agy-native-fixture", Name: "AGY native fixture"},
+	}}
+	st := &app.MagpieStatus{Installed: true, BaseURL: "http://127.0.0.1:3425"}
+	s.mp.magpieStatus = st
+	tt := ui.NewTester(s.view, 1360, 880)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 400*time.Millisecond)
+
+	s.mp.catalogQuery = "agy-native-fixture"
+	tt.Frame()
+	if !tt.HasText("AGY native fixture") {
+		t.Fatal("the overview should include native AGY models")
+	}
+	mustClick(t, tt, s.tr("Magpie (Local Gateway)"))
+	if !tt.HasText(s.tr("Start Magpie, then refresh to discover its models.")) {
+		t.Fatal("an installed but offline gateway should explain how to discover its models")
+	}
+	mustClick(t, tt, s.tr("Configure gateway"))
+	if !s.mp.wizardOpen || s.mp.wizardStep != 2 {
+		t.Fatal("configuring the detected gateway should open the connection wizard")
+	}
+	s.closeAddProviderWizard()
+
+	st.Running = true
+	for i := 0; i < 505; i++ {
+		st.Models = append(st.Models, domain.CustomModelEntry{
+			ID: fmt.Sprintf("magpie/fixture-%03d", i), Name: fmt.Sprintf("Fixture %03d", i), Enabled: true,
+		})
+	}
+	st.ModelCount = len(st.Models)
+	tt.Frame()
+	s.mp.catalogList.ScrollTo(len(st.Models)-1, ui.End)
+	settleFrames(t, tt, 150*time.Millisecond)
+	if !tt.HasText("Fixture 504") {
+		t.Fatal("the complete discovery list should scroll past the old 80-model limit")
+	}
+	saveShotIfRequested(t, "model-catalog-magpie", tt.Image())
+	mustClick(t, tt, s.tr("Connect all models"))
+	if len(s.runtimeSettings.ModelProviders) != 1 || len(s.runtimeSettings.ModelProviders[0].Models) != len(st.Models) {
+		t.Fatal("one-click connect should save the entire discovered catalog")
+	}
+	prov := s.runtimeSettings.ModelProviders[0]
+	lastID := domain.CustomModelQualifiedID(prov.ID, st.Models[len(st.Models)-1].ID)
+	for _, rt := range []string{"codex", "claude", "pi", "dim"} {
+		if m, ok := s.findModel(rt, lastID); !ok || m.CustomProviderID != prov.ID {
+			t.Fatalf("%s picker did not receive the selected provider's complete catalog", rt)
+		}
+	}
+	if _, ok := s.findModel("agy", lastID); ok {
+		t.Fatal("AGY must keep its native model catalog")
+	}
+
+	oldProbe := s.probes["codex"]
+	last := len(st.Models) - 1
+	s.settingsDraft.ModelProviders[0].Models[last].Agents = []string{"pi"}
+	s.saveModelProvidersDraft()
+	s.applyRuntimeProbe("codex", oldProbe)
+	if _, ok := s.findModel("codex", lastID); ok {
+		t.Fatal("a stale probe must not restore a model removed from Codex")
+	}
+	if _, ok := s.findModel("pi", lastID); !ok {
+		t.Fatal("the model should remain available to the assigned Pi agent")
+	}
+}
 
 func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 	for _, appearance := range []string{"light", "dark"} {

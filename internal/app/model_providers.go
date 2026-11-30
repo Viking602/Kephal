@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -73,7 +74,7 @@ func TestProviderConnection(ctx context.Context, p TestProviderConnectionParams)
 	if domain.NormalizeProviderAPI(p.API) == domain.ProviderAPIMagpie {
 		st := ProbeMagpie(ctx, p.BaseURL, "custom", false, p.APIKey, p.Headers, 12*time.Second)
 		elapsed := max(int64(1), time.Since(started).Milliseconds())
-		if !st.Running {
+		if !st.Running || st.Error != "" {
 			errMsg := st.Error
 			if errMsg == "" {
 				errMsg = "Magpie gateway is not reachable."
@@ -143,45 +144,29 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 	api := domain.NormalizeProviderAPI(p.API)
 	apiKey := agent.ResolveAPIKeyRef(p.APIKey, os.Environ())
 
-	var endpoint string
+	endpoint := u.JoinPath("models")
 	switch api {
 	case domain.ProviderAPIGoogle:
-		endpoint = baseURL + "/models"
 		if apiKey != "" {
-			sep := "?"
-			if strings.Contains(endpoint, "?") {
-				sep = "&"
-			}
-			endpoint += sep + "key=" + url.QueryEscape(apiKey)
+			query := endpoint.Query()
+			query.Set("key", apiKey)
+			endpoint.RawQuery = query.Encode()
 		}
 	case domain.ProviderAPIAnthropic:
-		anthBase := strings.TrimRight(baseURL, "/")
-		lowAnth := strings.ToLower(anthBase)
-		switch {
-		case strings.HasSuffix(lowAnth, "/v1/messages"):
-			anthBase = anthBase[:len(anthBase)-len("/messages")]
-			endpoint = anthBase + "/models"
-		case strings.HasSuffix(lowAnth, "/v1"):
-			endpoint = anthBase + "/models"
-		default:
-			endpoint = anthBase + "/v1/models"
-		}
+		root := domain.NormalizeAnthropicSDKBaseURL(u.Path)
+		endpoint = u.JoinPath()
+		endpoint.Path, endpoint.RawPath = root+"/v1/models", ""
 	case domain.ProviderAPIMagpie:
-		root := domain.MagpieBaseRootURL(baseURL)
-		if root == "" {
-			return FetchProviderModelsResult{Error: "Base URL is required."}
-		}
-		endpoint = root + "/v1/models"
+		endpoint = u.JoinPath()
+		endpoint.Path, endpoint.RawPath = domain.MagpieBaseRootURL(u.Path)+"/v1/models", ""
 		apiKey = domain.ResolveMagpieAuthToken(apiKey, "kephal")
-	default:
-		endpoint = baseURL + "/models"
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
 	doRequest := func(useAnthropicBearer bool) (*http.Response, []byte, error) {
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint.String(), nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -216,6 +201,10 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 		}
 		resp, err := providerFetchClient.Do(req)
 		if err != nil {
+			var requestErr *url.Error
+			if errors.As(err, &requestErr) {
+				err = requestErr.Err // The Gemini URL can contain an API key.
+			}
 			return nil, nil, err
 		}
 		defer resp.Body.Close()
@@ -223,33 +212,55 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 		return resp, body, err
 	}
 
-	resp, body, err := doRequest(false)
-	if err != nil {
-		return FetchProviderModelsResult{Error: err.Error()}
-	}
-	// Many third-party Anthropic-compatible gateways accept Bearer auth rather than x-api-key;
-	// retry once transparently with Authorization: Bearer on 401/403.
-	if api == domain.ProviderAPIAnthropic && apiKey != "" &&
-		(resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
-		!hasHeaderKeyFold(p.Headers, "Authorization") {
-		if retryResp, retryBody, retryErr := doRequest(true); retryErr == nil && retryResp.StatusCode >= 200 && retryResp.StatusCode < 300 {
-			resp, body = retryResp, retryBody
+	var models []domain.CustomModelEntry
+	seenModels, seenCursors := make(map[string]bool), make(map[string]bool)
+	useAnthropicBearer := false
+	for {
+		resp, body, err := doRequest(useAnthropicBearer)
+		if err != nil {
+			return FetchProviderModelsResult{Error: err.Error()}
 		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 220 {
-			msg = msg[:220] + "…"
+		// Keep the accepted auth scheme on all subsequent pages.
+		if api == domain.ProviderAPIAnthropic && apiKey != "" && !useAnthropicBearer &&
+			(resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+			!hasHeaderKeyFold(p.Headers, "Authorization") {
+			if next, content, retryErr := doRequest(true); retryErr == nil && next.StatusCode >= 200 && next.StatusCode < 300 {
+				resp, body, useAnthropicBearer = next, content, true
+			}
 		}
-		if msg == "" {
-			msg = resp.Status
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg := strings.TrimSpace(string(body))
+			if len(msg) > 220 {
+				msg = msg[:220] + "…"
+			}
+			if msg == "" {
+				msg = resp.Status
+			}
+			return FetchProviderModelsResult{Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)}
 		}
-		return FetchProviderModelsResult{Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)}
-	}
 
-	models, parseErr := parseFetchedModels(api, body)
-	if parseErr != nil {
-		return FetchProviderModelsResult{Error: parseErr.Error()}
+		page, parseErr := parseFetchedModels(api, body)
+		if parseErr != nil {
+			return FetchProviderModelsResult{Error: parseErr.Error()}
+		}
+		for _, m := range page {
+			key := strings.ToLower(m.ID)
+			if !seenModels[key] {
+				seenModels[key] = true
+				models = append(models, m)
+			}
+		}
+		key, cursor := providerCatalogCursor(api, body)
+		if key == "" {
+			break
+		}
+		if cursor == "" || seenCursors[cursor] {
+			return FetchProviderModelsResult{Error: "The provider returned an invalid model pagination cursor."}
+		}
+		seenCursors[cursor] = true
+		query := endpoint.Query()
+		query.Set(key, cursor)
+		endpoint.RawQuery = query.Encode()
 	}
 	if len(models) == 0 {
 		if api == domain.ProviderAPIMagpie {
@@ -264,6 +275,27 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 		}
 	}
 	return FetchProviderModelsResult{Models: models, GroupCount: groups}
+}
+
+func providerCatalogCursor(api domain.ProviderAPI, body []byte) (key, cursor string) {
+	switch api {
+	case domain.ProviderAPIAnthropic:
+		var page struct {
+			HasMore bool   `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		if json.Unmarshal(body, &page) == nil && page.HasMore {
+			return "after_id", page.LastID
+		}
+	case domain.ProviderAPIGoogle:
+		var page struct {
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if json.Unmarshal(body, &page) == nil && page.NextPageToken != "" {
+			return "pageToken", page.NextPageToken
+		}
+	}
+	return "", ""
 }
 
 func hasHeaderKeyFold(headers map[string]string, target string) bool {
@@ -567,16 +599,12 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 	for i, m := range models {
 		idxByID[strings.ToLower(strings.TrimSpace(m.ID))] = i
 	}
-	upsertModel := func(m domain.ModelInfo, preferIncoming bool) {
+	addModel := func(m domain.ModelInfo) {
 		key := strings.ToLower(strings.TrimSpace(m.ID))
 		if key == "" {
 			return
 		}
-		if idx, exists := idxByID[key]; exists {
-			if preferIncoming {
-				m.IsDefault = models[idx].IsDefault
-				models[idx] = m
-			}
+		if _, exists := idxByID[key]; exists {
 			return
 		}
 		idxByID[key] = len(models)
@@ -609,7 +637,7 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 				native = agent.FallbackCodexModelsForPi()
 			}
 			for _, bm := range agent.CodexModelsForPiBridge(native, codexAuth) {
-				upsertModel(bm, false)
+				addModel(bm)
 			}
 			allowSubPlan := domain.RuntimeSupportsSubscriptionQuota(rt)
 			if codexAuth.HasOAuth {
@@ -659,20 +687,12 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 		}
 	}
 
-	for _, p := range settings.ModelProviders {
-		if domain.IsUnsupportedProviderAPI(p.API) {
-			continue
-		}
-		norm := p.Clone()
-		for _, m := range norm.EnabledModelsForRuntime(rt) {
-			upsertModel(m.ToModelInfo(norm, rt), true)
-		}
-	}
+	models = domain.MergeConfiguredModelCatalog(rt, models, settings.ModelProviders)
 
 	// If an eligible runtime has enabled custom providers configured while no CLI OAuth is active, reflect that cleanly.
 	if info.Account == nil || !info.Account.LoggedIn {
-		for _, p := range settings.ModelProviders {
-			if !domain.IsUnsupportedProviderAPI(p.API) && len(p.Clone().EnabledModelsForRuntime(rt)) > 0 {
+		for _, m := range models {
+			if m.CustomProviderID != "" {
 				info.Account = &agent.AccountInfo{
 					LoggedIn:   true,
 					AuthMethod: "custom_providers",

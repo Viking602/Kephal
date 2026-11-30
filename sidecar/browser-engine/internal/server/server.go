@@ -32,6 +32,7 @@ const (
 type Options struct {
 	SocketPath     string
 	ProfileDir     string
+	Language       string
 	ReconnectGrace time.Duration
 	EmptyGrace     time.Duration
 	BackendFactory engine.Factory
@@ -77,7 +78,10 @@ func Run(opts Options) error {
 		opts.EmptyGrace = defaultEmptyGrace
 	}
 	if opts.BackendFactory == nil {
-		opts.BackendFactory = engine.DefaultFactory()
+		if opts.Language == "" {
+			opts.Language = os.Getenv("VORTEX_BROWSER_LANGUAGE")
+		}
+		opts.BackendFactory = engine.DefaultFactory(opts.Language)
 	}
 
 	cleanupProc := platform.InitProcess()

@@ -7,21 +7,21 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/buildinfo"
-	"vortex/internal/domain"
-	"vortex/internal/platform"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/app"
+	"vortex/internal/buildinfo"
+	"vortex/internal/domain"
+	"vortex/internal/platform"
+	"vortex/internal/ui/kubai"
 )
 
 const (
@@ -52,17 +52,37 @@ func (s *desktop) view(c *ui.Context) {
 	defer s.endViewFrame()
 	_, p := s.applyTheme(c)
 	c.SetMenuPresentation(ui.PopoverMenus)
-	// Defense-in-depth: if the active thread changed via any path, ensure all
-	// session-scoped sidebars/drawers close immediately without cross-thread ghosting.
-	if s.lastRenderedThreadID != "" && s.selected != s.lastRenderedThreadID {
+	// Handle selection changes made outside selectThreadWithHistory.
+	if s.sidePanelThreadID != "" && s.selected != s.sidePanelThreadID {
+		s.rememberSessionBrowser(s.sidePanelThreadID)
 		s.closeSessionSidePanels()
+		s.restoreSessionBrowser(s.selected)
 	}
-	s.lastRenderedThreadID = s.selected
+	s.sidePanelThreadID = s.selected
 	resetPanels := s.panelResetAnim
 	s.panelResetAnim = false
 
 	t, found := s.current()
 	width, height := c.Size()
+	browserHandlesEscape := s.browserOverlayHandlesEscape(c, t, found)
+	if full := s.browserFull; full.tabID != 0 {
+		tab, hasTab := full.view.tab(full.tabID)
+		switch {
+		case !found || t.ID != full.threadID || !hasTab || full.view.activeTabID != full.tabID ||
+			s.settings || s.page != wsPageBrowser || !s.prefs.ShowWorkspace:
+			s.leaveBrowserFullscreen(true)
+		case full.pageRequest && !tab.Snapshot.Fullscreen:
+			s.leaveBrowserFullscreen(false)
+		case c.Shortcut(0, ui.KeyF11) || (!browserHandlesEscape && c.Shortcut(0, ui.KeyEscape)):
+			s.leaveBrowserFullscreen(true)
+		default:
+			s.browserVisibleTab, s.browserFastInputTab = 0, 0
+			s.browser(c, p, t, full.view)
+			s.syncBrowserVisibility(s.browserVisibleTab)
+			s.syncBrowserFastInput()
+			return
+		}
+	}
 	narrow := width < atelierCompactShellThreshold
 	settingsNarrow := width < 840
 
@@ -99,7 +119,9 @@ func (s *desktop) view(c *ui.Context) {
 	if !s.settings && c.Shortcut(ui.Cmd, ui.KeyComma) {
 		s.openSettings(-1, "")
 	}
-	if s.narrowSidebarDrawerOpen && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
+	if browserHandlesEscape {
+		// Escape belongs to the browser controls while an overlay is active.
+	} else if s.narrowSidebarDrawerOpen && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
 		s.narrowSidebarDrawerOpen = false
 	} else if s.wsExpanded && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && c.Shortcut(0, ui.KeyEscape) {
 		s.wsExpanded = false

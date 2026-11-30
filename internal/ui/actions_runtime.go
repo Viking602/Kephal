@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 	"vortex/internal/app"
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
@@ -391,6 +392,7 @@ func (s *desktop) loadSettings() {
 			dirty := s.settingsLoaded && s.settingsDirty()
 			mpDirty := s.settingsLoaded && s.modelProvidersDirty()
 			s.runtimeSettings = state.Settings.Clone()
+			s.applySavedProviderModels()
 			s.mp.codexHostAuth = state.CodexAuth
 			if state.DataDir != "" {
 				s.settingsDataDir = state.DataDir
@@ -466,6 +468,7 @@ func (s *desktop) saveRuntimeSettings() {
 		// Headless/demo mode: update locally
 		s.runtimeSettings = clean.Clone()
 		s.settingsDraft = clean.Clone()
+		s.applySavedProviderModels()
 		s.syncDraftEnvText()
 		s.settingsSaved = true
 		s.pushSaveToast(s.tr("Saved and applied to daemon"))
@@ -482,6 +485,7 @@ func (s *desktop) saveRuntimeSettings() {
 		}
 		s.runtimeSettings = state.Settings.Clone()
 		s.settingsDraft = state.Settings.Clone()
+		s.applySavedProviderModels()
 		s.mp.codexHostAuth = state.CodexAuth
 		s.syncDraftEnvText()
 		s.settingsSaved = true
@@ -515,16 +519,30 @@ func (s *desktop) saveModelProvidersDraft() {
 	draft := s.settingsDraft.Clone()
 	next.ModelProviders = draft.ModelProviders
 	next.BridgeCodexToPi = draft.BridgeCodexToPi
+	s.saveModelProviderSettings(next, true)
+}
+
+func (s *desktop) saveModelProviderSettings(next domain.RuntimeSettings, applyDraft bool) {
+	if s.settingsSaving {
+		return
+	}
 	clean, err := app.ValidateRuntimeSettings(next)
 	if err != nil {
 		s.pushWarningToast(err.Error())
 		return
 	}
-	if s.writes == nil {
-		s.runtimeSettings = clean.Clone()
-		s.settingsDraft.ModelProviders = clean.Clone().ModelProviders
-		s.settingsDraft.BridgeCodexToPi = clean.Clone().BridgeCodexToPi
+	applySaved := func(saved domain.RuntimeSettings) {
+		s.runtimeSettings = saved.Clone()
+		if applyDraft {
+			draft := saved.Clone()
+			s.settingsDraft.ModelProviders = draft.ModelProviders
+			s.settingsDraft.BridgeCodexToPi = draft.BridgeCodexToPi
+		}
+		s.applySavedProviderModels()
 		s.pushSaveToast(s.tr("Model providers saved"))
+	}
+	if s.writes == nil {
+		applySaved(clean)
 		return
 	}
 	s.settingsSaving = true
@@ -535,14 +553,30 @@ func (s *desktop) saveModelProvidersDraft() {
 			s.pushErrorToast(err.Error())
 			return
 		}
-		saved := state.Settings.Clone()
-		s.runtimeSettings = saved
-		s.settingsDraft.ModelProviders = saved.Clone().ModelProviders
-		s.settingsDraft.BridgeCodexToPi = saved.Clone().BridgeCodexToPi
 		s.mp.codexHostAuth = state.CodexAuth
-		s.pushSaveToast(s.tr("Model providers saved"))
+		applySaved(state.Settings)
 		s.hydrateModelCatalogNow()
 	})
+}
+
+func (s *desktop) applySavedProviderModels() {
+	for _, rt := range domain.CustomProviderRuntimeIDs() {
+		info, known := s.probes[rt]
+		info.Models = domain.MergeConfiguredModelCatalog(rt, info.Models, s.runtimeSettings.ModelProviders)
+		if known || len(info.Models) > 0 {
+			if s.probes == nil {
+				s.probes = make(map[string]agent.Info)
+			}
+			s.probes[rt] = info
+		}
+	}
+}
+
+func (s *desktop) applyRuntimeProbe(rt string, info agent.Info) {
+	if domain.IsCustomProviderEligibleRuntime(rt) {
+		info.Models = domain.MergeConfiguredModelCatalog(rt, info.Models, s.runtimeSettings.ModelProviders)
+	}
+	s.probes[rt] = info
 }
 
 func (s *desktop) hydrateModelCatalogNow() {
@@ -557,7 +591,7 @@ func (s *desktop) hydrateModelCatalogNow() {
 					s.probes = make(map[string]agent.Info, len(cached))
 				}
 				for k, v := range cached {
-					s.probes[k] = v
+					s.applyRuntimeProbe(k, v)
 				}
 				s.runtimeCmdProbeGen++
 			})
@@ -578,12 +612,7 @@ func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
 	s.mp.fetchErr = ""
 	s.mp.fetched = nil
 	s.mp.fetchFilter = ""
-	req := app.FetchProviderModelsParams{
-		API:     prov.API,
-		BaseURL: prov.BaseURL,
-		APIKey:  prov.APIKey,
-		Headers: prov.Headers,
-	}
+	req := fetchProviderModelsParams(prov)
 	go func() {
 		var res app.FetchProviderModelsResult
 		ctx, cancel := context.WithTimeout(s.ctx, 14*time.Second)
@@ -591,6 +620,13 @@ func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
 		cancel()
 		s.post(func() {
 			s.mp.fetching = false
+			if s.mp.selectedID != prov.ID {
+				return
+			}
+			idx := s.ensureSelectedModelProvider(s.settingsDraft.ModelProviders)
+			if idx < 0 || !reflect.DeepEqual(req, fetchProviderModelsParams(s.settingsDraft.ModelProviders[idx])) {
+				return
+			}
 			if err != nil {
 				s.mp.fetchErr = err.Error()
 				return
@@ -600,8 +636,19 @@ func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
 				return
 			}
 			s.mp.fetched = res.Models
+			s.mp.fetchedList = ui.ListState{}
 		})
 	}()
+}
+
+func fetchProviderModelsParams(prov domain.CustomModelProvider) app.FetchProviderModelsParams {
+	prov = prov.Clone()
+	return app.FetchProviderModelsParams{
+		API:     prov.API,
+		BaseURL: prov.BaseURL,
+		APIKey:  prov.APIKey,
+		Headers: prov.Headers,
+	}
 }
 
 func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, forWizard bool) {
@@ -650,24 +697,27 @@ func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, for
 }
 
 func (s *desktop) fetchWizardModels(prov domain.CustomModelProvider) {
-	if !s.connected || s.ctx == nil {
+	if s.mp.wizFetching || !s.connected || s.ctx == nil {
 		return
 	}
 	s.mp.wizFetching = true
 	s.mp.wizFetchErr = ""
-	req := app.FetchProviderModelsParams{
-		API:     prov.API,
-		BaseURL: prov.BaseURL,
-		APIKey:  prov.APIKey,
-		Headers: prov.Headers,
-	}
+	s.mp.wizFetchID++
+	id := s.mp.wizFetchID
+	req := fetchProviderModelsParams(prov)
 	go func() {
 		var res app.FetchProviderModelsResult
 		ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
 		err := s.client.Call(ctx, "providers.fetch_models", "", req, &res)
 		cancel()
 		s.post(func() {
+			if s.mp.wizFetchID != id {
+				return
+			}
 			s.mp.wizFetching = false
+			if !s.mp.wizardOpen || !reflect.DeepEqual(req, fetchProviderModelsParams(s.mp.wizDraft)) {
+				return
+			}
 			if err != nil {
 				s.mp.wizFetchErr = err.Error()
 				return
@@ -682,10 +732,6 @@ func (s *desktop) fetchWizardModels(prov domain.CustomModelProvider) {
 }
 
 func (s *desktop) detectLocalMagpieAsync() {
-	s.probeMagpieGatewayAsync(app.DetectMagpieParams{})
-}
-
-func (s *desktop) probeMagpieGatewayAsync(req app.DetectMagpieParams) {
 	if s.mp.magpieDetecting {
 		return
 	}
@@ -695,39 +741,17 @@ func (s *desktop) probeMagpieGatewayAsync(req app.DetectMagpieParams) {
 	s.mp.magpieDetecting = true
 	go func() {
 		var status app.MagpieStatus
-		timeout := 2500 * time.Millisecond
-		if strings.TrimSpace(req.BaseURL) != "" {
-			timeout = 8 * time.Second
-		}
-		ctx, cancel := context.WithTimeout(s.ctx, timeout)
-		var params any
-		if strings.TrimSpace(req.BaseURL) != "" || strings.TrimSpace(req.APIKey) != "" || len(req.Headers) > 0 {
-			params = req
-		}
-		err := s.client.Call(ctx, "providers.detect_magpie", "", params, &status)
+		ctx, cancel := context.WithTimeout(s.ctx, 2500*time.Millisecond)
+		err := s.client.Call(ctx, "providers.detect_magpie", "", nil, &status)
 		cancel()
 		s.post(func() {
 			s.mp.magpieDetecting = false
 			s.mp.magpieProbed = true
 			if err != nil {
-				if s.mp.magpieStatus == nil {
-					base := strings.TrimSpace(req.BaseURL)
-					if base == "" {
-						base = "http://127.0.0.1:3425"
-					}
-					s.mp.magpieStatus = &app.MagpieStatus{
-						BaseURL: base,
-						Error:   err.Error(),
-					}
-				} else {
-					cp := *s.mp.magpieStatus
-					cp.Error = err.Error()
-					s.mp.magpieStatus = &cp
-				}
-				return
+				status.BaseURL = s.defaultMagpieBaseURL()
+				status.Error = err.Error()
 			}
-			cp := status
-			s.mp.magpieStatus = &cp
+			s.mp.magpieStatus = &status
 		})
 	}()
 }
@@ -743,7 +767,7 @@ func (s *desktop) syncMagpieProviderModels(idx int) {
 		s.mp.fetchErr = s.tr("Daemon is not connected.")
 		return
 	}
-	prov := s.settingsDraft.ModelProviders[idx]
+	prov := s.settingsDraft.ModelProviders[idx].Clone()
 	provID := prov.ID
 	s.mp.magpieSyncing = true
 	s.mp.fetchErr = ""
@@ -759,35 +783,31 @@ func (s *desktop) syncMagpieProviderModels(idx int) {
 		cancel()
 		s.post(func() {
 			s.mp.magpieSyncing = false
+			targetIdx := slices.IndexFunc(s.settingsDraft.ModelProviders, func(p domain.CustomModelProvider) bool { return p.ID == provID })
+			if targetIdx < 0 || !reflect.DeepEqual(fetchProviderModelsParams(prov), fetchProviderModelsParams(s.settingsDraft.ModelProviders[targetIdx])) {
+				return
+			}
 			if err != nil {
-				s.mp.fetchErr = err.Error()
-				return
+				status = app.MagpieStatus{BaseURL: prov.BaseURL, Error: err.Error()}
 			}
-			cp := status
-			s.mp.magpieStatus = &cp
-			if !status.Running {
-				if status.Error != "" {
+			if s.mp.magpieProviderStatus == nil {
+				s.mp.magpieProviderStatus = make(map[string]app.MagpieStatus)
+			}
+			s.mp.magpieProviderStatus[provID] = status
+			if !status.Running || status.Error != "" {
+				if s.mp.selectedID == provID {
 					s.mp.fetchErr = status.Error
-				} else {
-					s.mp.fetchErr = s.tr("Magpie gateway is not reachable.")
+					if s.mp.fetchErr == "" {
+						s.mp.fetchErr = s.tr("Magpie gateway is not reachable.")
+					}
 				}
-				return
-			}
-			targetIdx := -1
-			for i, p := range s.settingsDraft.ModelProviders {
-				if p.ID == provID {
-					targetIdx = i
-					break
-				}
-			}
-			if targetIdx < 0 {
 				return
 			}
 			added, updated := s.mergeMagpieCatalogIntoProvider(targetIdx, status.Models)
 			if status.Version != "" {
-				s.pushSaveToast(fmt.Sprintf(s.tr("Synced Magpie v%s · %d added, %d updated"), status.Version, added, updated))
+				s.pushInfoToast(fmt.Sprintf(s.tr("Synced Magpie v%s · %d added, %d updated"), status.Version, added, updated))
 			} else {
-				s.pushSaveToast(fmt.Sprintf(s.tr("Synced Magpie · %d added, %d updated"), added, updated))
+				s.pushInfoToast(fmt.Sprintf(s.tr("Synced Magpie · %d added, %d updated"), added, updated))
 			}
 		})
 	}()
@@ -871,7 +891,7 @@ func (s *desktop) hydrateCachedQuota(rt string) {
 					s.probes = make(map[string]agent.Info, len(cached))
 				}
 				for k, v := range cached {
-					s.probes[k] = v
+					s.applyRuntimeProbe(k, v)
 				}
 			})
 		}
@@ -986,7 +1006,7 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, col
 					}
 					for k, v := range cached {
 						if cur, exists := s.probes[k]; !exists || len(cur.Models) == 0 {
-							s.probes[k] = v
+							s.applyRuntimeProbe(k, v)
 						}
 					}
 					s.runtimeCmdProbeGen++
@@ -1030,7 +1050,7 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, col
 						s.probes = make(map[string]agent.Info, len(rts))
 					}
 					for k, v := range data {
-						s.probes[k] = v
+						s.applyRuntimeProbe(k, v)
 					}
 					s.runtimeCmdProbeGen++
 					// If composer is open and waiting on real models (or holding a stale non-existent LastModel),

@@ -122,6 +122,15 @@ func (a *Adapter) ProbeWith(ctx context.Context, cfg domain.RuntimeConfig) agent
 			info.Diagnostic = rpcErr.Error()
 		}
 	}
+	configured := make(map[string]string)
+	for _, p := range bridgeCfg.ModelProviders {
+		for _, m := range p.EnabledModelsForRuntime("pi") {
+			configured[strings.ToLower(domain.CustomModelQualifiedID(p.ID, m.ID))] = p.ID
+		}
+	}
+	for i := range models {
+		models[i].CustomProviderID = configured[strings.ToLower(models[i].ID)]
+	}
 	info.Models = models
 	info.Commands = cmds
 	info.Account = readPiAccountInfo(baseEnv, models, bridgeCfg.BridgeCodexToPi)
