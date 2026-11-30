@@ -623,6 +623,9 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 		t.Fatalf("click GUI: %v", err)
 	}
 	tt.Frame()
+	if s.workbench.stageAnim.active {
+		t.Fatal("returning from CLI should restore the conversation with its settled header material")
+	}
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
 	}
@@ -632,5 +635,15 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); !ok {
 		t.Fatal("expected bottom terminal drawer toggle restored in GUI mode")
+	}
+
+	// Returning before the CLI slide finishes must also end the stage animation.
+	mustClick(t, tt, "CLI")
+	if !s.workbench.stageAnim.active {
+		t.Fatal("expected CLI stage reveal to be in flight")
+	}
+	mustClick(t, tt, "GUI")
+	if s.workbench.stageAnim.active {
+		t.Fatal("the in-flight CLI stage reveal continued after returning to GUI")
 	}
 }

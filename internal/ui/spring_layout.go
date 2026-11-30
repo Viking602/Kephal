@@ -1433,6 +1433,14 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 // atelierMainIsland renders Zone 3: the Elevated Floating Stage Island containing the
 // slim session sub-header, conversation stream, collapsible terminal drawer, and composer.
 func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, winH, subBottomProg float32, reduceMotion, resetPanels bool) {
+	wbKey, wbOrder, wbHoriz := s.workbenchStageKey(t.ID)
+	// Restore the conversation with its settled material on the first frame.
+	// Sliding the transcript under the floating header would require bypassing
+	// its backdrop blur, then swapping the opaque fallback out at the end.
+	resumeConversation := found && wbKey == "gui:sessions" && s.workbench.stageAnim.key == "wb:"+workbenchCLI
+	wbProg, wbDir, _ := s.workbench.stageAnim.eval(c, wbKey, wbOrder, wbStageRevealDur, reduceMotion, s.themeWave.active || resumeConversation)
+	s.workbench.lastStageOrder = wbOrder
+
 	islandBypass := s.themeWave.active || s.workbench.stageAnim.active || s.sidebarDragActive || s.wsDragActive
 	island := ui.Column(c.Key("atelier-main-island")).Fill().MinWidth(0).MinHeight(0).
 		Radius(14).Clip().Border(1, chrome.IslandBorder).Shadow(0, 4, 18, 0, chrome.IslandShadow)
@@ -1465,12 +1473,8 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 			islandBg.Cache()
 		}
 		// ── Main Stage Content (New Session OR Conversation / Workbench Mode Stage) ──
-		// Smooth directional glide when switching GUI <-> CLI <-> Task Board <-> DAG Studio,
-		// settling strictly to 0 FPS (zero transform once settled so text & WebViews stay crisp).
-		wbKey, wbOrder, wbHoriz := s.workbenchStageKey(t.ID)
+		// Stage entrances settle without a transform so text and WebViews stay crisp.
 		useWebViewStage := s.activeStageUsesNativeWebView()
-		wbProg, wbDir, _ := s.workbench.stageAnim.eval(c, wbKey, wbOrder, wbStageRevealDur, reduceMotion, s.themeWave.active)
-		s.workbench.lastStageOrder = wbOrder
 
 		stageBody := ui.Column(c.Key("atelier-stage-motion")).Grow(1).Fill().MinWidth(0).MinHeight(0)
 		// Avoid translating a container wrapping a native OS WebView HWND (WebView2 on Windows)
@@ -1568,8 +1572,8 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 			} else if p.Dark {
 				hdrBase = p.Canvas.Mix(p.Surface, 0.55)
 			}
-			// Keep the 40px floating session header rendered with live frosted glass
-			// continuously while scrolling (only bypass during the full-window theme wave).
+			// Keep live frosted glass during scrolling. Bypass the effect
+			// while a stage or theme transition is moving the background.
 			// Scope the live blur pass horizontally to the centered 804px chatLane column
 			// (unless a near-sharp wallpaper is active) so SinglePane scrolling keeps
 			// GPU partial redraw active (~33% instead of unioning to 87% whole-frame).
