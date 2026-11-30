@@ -39,8 +39,9 @@ type TabRing struct {
 	tabID  uint64
 	shmDir string
 
-	mu   sync.Mutex
-	pool *activePool
+	mu       sync.Mutex
+	pool     *activePool
+	prevPool *activePool
 }
 
 func NewTabRing(tabID uint64, shmDir string) *TabRing {
@@ -79,6 +80,7 @@ func (r *TabRing) ForgetReads() {
 }
 
 func (r *TabRing) MarkRead(poolID, frameID uint64) {
+	var retired *activePool
 	r.mu.Lock()
 	if r.pool != nil && r.pool.poolID == poolID {
 		for i := range r.pool.inFlight {
@@ -86,8 +88,15 @@ func (r *TabRing) MarkRead(poolID, frameID uint64) {
 				r.pool.inFlight[i] = 0
 			}
 		}
+		if r.prevPool != nil {
+			retired = r.prevPool
+			r.prevPool = nil
+		}
 	}
 	r.mu.Unlock()
+	if retired != nil && retired.reg != nil && retired.reg.close != nil {
+		_ = retired.reg.close()
+	}
 }
 
 // Release immediately unmaps and frees the 3-slot SHM buffer (~16-24 MiB)
@@ -95,10 +104,15 @@ func (r *TabRing) MarkRead(poolID, frameID uint64) {
 func (r *TabRing) Release() {
 	r.mu.Lock()
 	p := r.pool
+	prev := r.prevPool
 	r.pool = nil
+	r.prevPool = nil
 	r.mu.Unlock()
 	if p != nil && p.reg != nil && p.reg.close != nil {
 		_ = p.reg.close()
+	}
+	if prev != nil && prev.reg != nil && prev.reg.close != nil {
+		_ = prev.reg.close()
 	}
 }
 
@@ -111,10 +125,17 @@ func (r *TabRing) ensurePoolLocked(width, height uint32, format string, hub *out
 	if r.pool != nil && r.pool.width == width && r.pool.height == height && r.pool.format == format {
 		return r.pool
 	}
-	if r.pool != nil {
-		if r.pool.reg != nil && r.pool.reg.close != nil {
-			_ = r.pool.reg.close()
+	if r.prevPool != nil {
+		if r.prevPool.reg != nil && r.prevPool.reg.close != nil {
+			_ = r.prevPool.reg.close()
 		}
+		r.prevPool = nil
+	}
+	if r.pool != nil {
+		// Keep the immediately preceding pool open until the GUI acknowledges
+		// the new pool (MarkRead) or another resize supersedes it, avoiding
+		// ENOENT races on Unix when rapid drags recreate SHM files.
+		r.prevPool = r.pool
 		r.pool = nil
 	}
 	poolID := nextPoolID.Add(1)

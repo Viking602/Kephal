@@ -813,3 +813,69 @@ func TestMockSidecarEndToEndSHMAndAgentAXTree(t *testing.T) {
 		t.Fatalf("browser_close error: %+v", closeRes.Payload)
 	}
 }
+
+func TestDarwinResolveRepairsIncompleteSpotifyCEFBundle(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS bundle repair test")
+	}
+	t.Setenv("VORTEX_BROWSER_ENGINE_BIN", "")
+
+	dataDir := t.TempDir()
+	root := browser.EnginesRoot(dataDir)
+
+	// Seed an older version holding the sidecar binary (simulating companion binary availability),
+	// and a newer version holding only the extracted Spotify CEF framework (missing Info.plist,
+	// Contents/MacOS/vortex-browser-engine, and Contents/Frameworks/Vortex Browser Engine Helper*.app).
+	oldVer := fmt.Sprintf("158.0.8127.88.%d", browser.EngineRevision)
+	oldBin := filepath.Join(root, oldVer, browser.EngineBundleName, browser.EngineBinRel)
+	if err := os.MkdirAll(filepath.Dir(oldBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldBin, []byte("mock-sidecar-v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	engVer := fmt.Sprintf("158.0.8127.89.%d", browser.EngineRevision)
+	bundle := filepath.Join(root, engVer, browser.EngineBundleName)
+	cefBin := filepath.Join(bundle, "Contents", "Frameworks", "Chromium Embedded Framework.framework", "Chromium Embedded Framework")
+	if err := os.MkdirAll(filepath.Dir(cefBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cefBin, []byte("mock-cef-framework"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := browser.ResolveInstalledEngine(dataDir)
+	if err != nil {
+		t.Fatalf("ResolveInstalledEngine should repair incomplete macOS CEF bundle: %v", err)
+	}
+	if resolved.Version != engVer {
+		t.Fatalf("expected repaired version %q, got %q", engVer, resolved.Version)
+	}
+	wantBin := filepath.Join(bundle, browser.EngineBinRel)
+	if resolved.BinaryPath != wantBin {
+		t.Fatalf("expected bundle binary %q, got %q", wantBin, resolved.BinaryPath)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "Contents", "Info.plist")); err != nil {
+		t.Fatalf("expected main Info.plist created: %v", err)
+	}
+	for _, suffix := range []string{"", " (GPU)", " (Renderer)", " (Plugin)", " (Alerts)"} {
+		hName := "Kephal Browser Engine Helper" + suffix
+		hApp := filepath.Join(bundle, "Contents", "Frameworks", hName+".app")
+		if _, err := os.Stat(filepath.Join(hApp, "Contents", "MacOS", hName)); err != nil {
+			t.Fatalf("expected helper binary for %s: %v", hName, err)
+		}
+		if _, err := os.Stat(filepath.Join(hApp, "Contents", "Info.plist")); err != nil {
+			t.Fatalf("expected helper Info.plist for %s: %v", hName, err)
+		}
+	}
+	hasSubprocessEnv := false
+	for _, kv := range resolved.ExtraEnv {
+		if strings.HasPrefix(kv, "VORTEX_CEF_SUBPROCESS=") && strings.HasSuffix(kv, "Kephal Browser Engine Helper") {
+			hasSubprocessEnv = true
+		}
+	}
+	if !hasSubprocessEnv {
+		t.Fatalf("expected VORTEX_CEF_SUBPROCESS in ExtraEnv, got %v", resolved.ExtraEnv)
+	}
+}

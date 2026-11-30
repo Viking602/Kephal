@@ -17,6 +17,8 @@ type browserView struct {
 	prewarmed         bool
 	autoOpenedDefault bool
 	openingTabs       int
+	previewQueue      []localWebPreview
+	previewClosers    map[uint64]func()
 	lastThreadID      string
 	lastPollAt        time.Time
 	engine            browser.ConnectInfo

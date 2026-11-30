@@ -1,13 +1,88 @@
 package ui
 
 import (
+	"encoding/json"
 	"math"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"vortex/internal/browser"
+	"vortex/internal/domain"
+
+	"github.com/egoist/mygo/ui"
 )
+
+func TestBrowserSurfaceReconnectsWhenWorkspaceReopens(t *testing.T) {
+	socket := browser.EngineSocketPath(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	acceptSurface := func() *net.UnixConn {
+		t.Helper()
+		if err := listener.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		peer, err := listener.AcceptUnix()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { peer.Close() })
+		if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var hello browser.HostMsg
+		if err := json.NewDecoder(peer).Decode(&hello); err != nil {
+			t.Fatal(err)
+		}
+		if hello.Type != "hello" || hello.Role != "surface" {
+			t.Fatalf("expected surface hello, got %+v", hello)
+		}
+		return peer
+	}
+
+	hub := newBrowserSurfaceHub()
+	defer hub.close()
+	const tabID = 7
+	hub.setVisibleTab(tabID)
+	connectionEvents := make(chan struct{}, 2)
+	hub.syncConnect(t.Context(), socket, true, func(func()) bool {
+		connectionEvents <- struct{}{}
+		return true
+	})
+	waitForConnectionEvent := func() {
+		t.Helper()
+		select {
+		case <-connectionEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for surface connection event")
+		}
+	}
+	peer := acceptSurface()
+	waitForConnectionEvent()
+	hub.setVisibleTab(0)
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForConnectionEvent()
+
+	s := &desktop{connected: true, ctx: t.Context(), browserSurface: hub}
+	thread := domain.Thread{ID: "thread"}
+	v := &browserView{
+		loaded:       true,
+		lastThreadID: thread.ID,
+		engine:       browser.ConnectInfo{Status: browser.EngineReady, SocketPath: socket},
+	}
+	s.ensureBrowserSynced(thread, v)
+	acceptSurface()
+}
 
 func TestTargetBrowserFrameRate(t *testing.T) {
 	cases := map[int32]int32{

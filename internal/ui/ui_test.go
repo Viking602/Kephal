@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1921,7 +1922,7 @@ func TestFileLinkDefaultAppMenu(t *testing.T) {
 	}{
 		{"\uFFFC\u2060报告", []string{"打开文件", "用默认程序打开", "复制路径"}},
 		{"\uFFFC\u2060预览", []string{"预览图片", "用默认程序打开", "复制路径"}},
-		{"\uFFFC\u2060外部文档", []string{"用默认程序打开", "复制路径"}},
+		{"\uFFFC\u2060外部文档", []string{"打开文件", "用默认程序打开", "复制路径"}},
 	} {
 		if err := tt.RightClick(tc.link); err != nil {
 			t.Fatal(err)
@@ -1937,6 +1938,64 @@ func TestFileLinkDefaultAppMenu(t *testing.T) {
 	}
 	if slices.Contains(tt.Menu(), "用默认程序打开") {
 		t.Fatal("the default file app action was shown for a web link")
+	}
+}
+
+func TestChatOpensLocalFilesInWorkspace(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.ShowChecks, s.prefs.ShowWorkspace = false, false
+	s.snapshot.Approvals, s.snapshot.Runs = nil, nil
+	root := t.TempDir()
+	s.snapshot.Threads[0].Worktree = root
+	artifactDir := t.TempDir()
+	report := filepath.Join(artifactDir, "设计报告 #1.md")
+	source := filepath.Join(artifactDir, "asset_hw_device.go")
+	data := filepath.Join(root, "report.xlsx")
+	for name, content := range map[string]string{
+		report: "# Contract design\n\nSee [Source file](asset_hw_device.go).",
+		source: "package inventory",
+		data:   strings.Repeat("x", workspace.MaxFile+1),
+	} {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	location := filepath.ToSlash(report)
+	if !strings.HasPrefix(location, "/") {
+		location = "/" + location
+	}
+	link := url.URL{Scheme: "file", Path: location}
+	s.session(s.selected).history = []domain.Entry{{
+		ID: "assistant/local-report", Kind: "assistant", Title: "AGY",
+		Text: "[设计报告](" + link.String() + ")",
+	}}
+	tester := ui.NewTester(s.view, 1440, 900)
+	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tester.Frame()
+	clickFileLink := func(label string) {
+		t.Helper()
+		bounds, ok := tester.Find("\uFFFC\u2060" + label)
+		if !ok {
+			t.Fatalf("could not find file link %q", label)
+		}
+		// The paragraph can extend past the link. Click its leading file icon.
+		tester.ClickAt(bounds.X+5, bounds.Y+bounds.H/2)
+	}
+	clickFileLink("设计报告")
+	settleFrames(t, tester, 450*time.Millisecond)
+	pv := s.panel(s.selected)
+	if s.page != wsPageFiles || !s.prefs.ShowWorkspace || pv.file.Path != report || !pv.mdPreview ||
+		pv.edit == nil || !pv.edit.ReadOnly || !tester.HasText("Contract design") {
+		t.Fatalf("expected a rendered read-only Markdown preview, got page %d and file %q", s.page, pv.file.Path)
+	}
+	clickFileLink("Source file")
+	if pv.file.Path != source || pv.edit == nil || !pv.edit.ReadOnly || pv.edit.Buffer.String() != "package inventory" {
+		t.Fatalf("expected the linked source file in the same directory, got %q", pv.file.Path)
+	}
+
+	s.openFile(s.selected, "report.xlsx")
+	if pv.file.Path != data || !pv.file.Binary || pv.edit != nil {
+		t.Fatalf("expected the large spreadsheet to open as a binary file in the panel, got %q", pv.file.Path)
 	}
 }
 

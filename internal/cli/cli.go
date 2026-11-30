@@ -33,6 +33,9 @@ func Run(args []string) error {
 	args = stripLaunchArgs(args)
 
 	mode := "gui"
+	if len(os.Args) > 0 && strings.Contains(strings.ToLower(filepath.Base(os.Args[0])), "browser-engine") {
+		mode = "browser-engine"
+	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		mode, args = args[0], args[1:]
 	}

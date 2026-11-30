@@ -37,6 +37,9 @@ type cefTab struct {
 	widthPt            float32
 	heightPt           float32
 	scale              float32
+	lastPaintW         uint32
+	lastPaintH         uint32
+	lastPaintScale     float32
 	awake              atomic.Bool
 	frozen             bool
 	heldButtons        uint32
@@ -115,7 +118,25 @@ func resolveSubprocessPath(cefDir string) string {
 		return p
 	}
 	if runtime.GOOS == "darwin" {
-		// On macOS, CEF automatically locates the Helper.app inside Contents/Frameworks.
+		helperRels := []string{
+			"Kephal Browser Engine Helper.app/Contents/MacOS/Kephal Browser Engine Helper",
+			"Vortex Browser Engine Helper.app/Contents/MacOS/Vortex Browser Engine Helper",
+		}
+		var dirs []string
+		if exe, err := os.Executable(); err == nil {
+			dirs = append(dirs, filepath.Join(filepath.Dir(exe), "..", "Frameworks"))
+		}
+		if cefDir != "" {
+			dirs = append(dirs, cefDir, filepath.Dir(cefDir))
+		}
+		for _, d := range dirs {
+			for _, rel := range helperRels {
+				cand := filepath.Clean(filepath.Join(d, filepath.FromSlash(rel)))
+				if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+					return cand
+				}
+			}
+		}
 		return ""
 	}
 	exe, err := os.Executable()
@@ -221,10 +242,14 @@ func (b *CEFBackend) WaitsForTexture() bool {
 }
 
 func (b *CEFBackend) PollFrames() {
+	var writable func(uintptr) bool
+	if b.gpu != nil {
+		writable = b.gpu.slotWritable
+	}
 	b.mu.Lock()
 	var wake []*cefTab
 	for _, t := range b.tabs {
-		if t.awake.Load() && t.textures.blocked && t.textures.hasFree() {
+		if t.awake.Load() && t.textures.blocked && t.textures.hasWritable(writable) {
 			t.textures.blocked = false
 			wake = append(wake, t)
 		}
@@ -317,6 +342,7 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 					t.ring.ForgetReads()
 					t.ring.AnnounceTo(clientID, b.hub)
 					if t.awake.Load() {
+						t.notifyResized(true)
 						t.invalidate()
 					}
 				}
@@ -442,9 +468,15 @@ func (b *CEFBackend) Handle(clientID uint64, msg wire.HostMsg) bool {
 			if changed {
 				t.widthPt, t.heightPt, t.scale = msg.WidthPt, msg.HeightPt, sc
 			}
+			staleFrame := !changed && t.awake.Load() && !t.lastPaintMatchesLocked()
 			b.mu.Unlock()
 			if changed {
 				t.notifyResized(scaleChanged)
+			} else if staleFrame {
+				// Re-trigger CEF layout + repaint when the GUI retries a resize
+				// whose previous frame was dropped or captured before wake.
+				t.notifyResized(true)
+				t.invalidate()
 			}
 		}
 	case "mouse_move":
@@ -915,6 +947,21 @@ func (t *cefTab) setZoomLevel(level float64) {
 	cef.CallSetZoomLevel(host.SetZoomLevel, t.hostPtr, level)
 }
 
+func (t *cefTab) lastPaintMatchesLocked() bool {
+	if t.lastPaintW == 0 || t.lastPaintH == 0 {
+		return false
+	}
+	sc := t.scale
+	if sc < 1 {
+		sc = 1
+	}
+	wantW := math.Round(float64(t.widthPt * sc))
+	wantH := math.Round(float64(t.heightPt * sc))
+	return math.Abs(float64(t.lastPaintW)-wantW) <= 4 &&
+		math.Abs(float64(t.lastPaintH)-wantH) <= 4 &&
+		math.Abs(float64(t.lastPaintScale-sc)) <= 0.01
+}
+
 func (t *cefTab) notifyResized(scaleChanged bool) {
 	if t.hostPtr == 0 {
 		return
@@ -934,6 +981,7 @@ func (t *cefTab) setAwake(awake bool) {
 	if awake {
 		t.armFirstPaint(t.snap.URL)
 		cef.Call2(host.WasHidden, t.hostPtr, 0)
+		t.notifyResized(true)
 		cef.Call2(host.Invalidate, t.hostPtr, uintptr(cef.PETView))
 	} else {
 		t.firstPaintDeadline = time.Time{}
@@ -1267,10 +1315,13 @@ func (t *cefTab) OnPaint(bgra []byte, width, height int) {
 	t.hasPainted = true
 	t.backend.mu.Lock()
 	sc := t.scale
-	t.backend.mu.Unlock()
 	if sc <= 0 {
 		sc = 1
 	}
+	t.lastPaintW = uint32(width)
+	t.lastPaintH = uint32(height)
+	t.lastPaintScale = sc
+	t.backend.mu.Unlock()
 	fid := t.frameSeq.Add(1)
 	t.ring.PaintBGRA(fid, uint32(width), uint32(height), sc, bgra, t.backend.hub)
 }
@@ -1291,9 +1342,18 @@ func (t *cefTab) OnAcceleratedPaint(info uintptr) {
 		if err == nil {
 			t.firstPaintDeadline = time.Time{}
 			t.hasPainted = true
+			b.mu.Lock()
+			sc := t.scale
+			if sc <= 0 {
+				sc = 1
+			}
+			t.lastPaintW = slot.width
+			t.lastPaintH = slot.height
+			t.lastPaintScale = sc
+			b.mu.Unlock()
 			msg := wire.EngineMsg{
 				Type: "texture_frame", TabID: t.tabID, FrameID: fid, Pool: slot.id,
-				Width: slot.width, Height: slot.height, Scale: t.scale,
+				Width: slot.width, Height: slot.height, Scale: sc,
 				Texture: textureFormat,
 			}
 			if textureFormat == "d3d11" {

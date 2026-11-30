@@ -4,16 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/browser"
-	"vortex/internal/domain"
-	"vortex/internal/workspace"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -21,9 +18,13 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/app"
+	"vortex/internal/browser"
+	"vortex/internal/domain"
+	"vortex/internal/ui/kubai"
+	"vortex/internal/workspace"
 )
 
 const (
@@ -755,6 +756,12 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 									s.closeBrowserTab(t.ID, &pv.browser, tabKey.browserID)
 									return
 								}
+								if idx == wsPageBrowser {
+									for _, preview := range pv.browser.previewQueue {
+										preview.close()
+									}
+									pv.browser.previewQueue = nil
+								}
 								s.closeWorkspaceTab(idx)
 							})
 						})
@@ -1108,7 +1115,9 @@ func (s *desktop) loadFiles(id, dir string) {
 			if pv.dir != dir {
 				return
 			}
-			pv.busy = false
+			if pv.requestFile == "" {
+				pv.busy = false
+			}
 			if err != nil {
 				s.pushErrorToast(err.Error())
 				return
@@ -1404,6 +1413,14 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 				}
 			}
 		})
+		if !f.Directory && isLocalWebDocument(f.Path) {
+			items := func() []overlay.MenuItem {
+				return []overlay.MenuItem{{Key: "source", Label: s.tr("Open source")}}
+			}
+			if liquidContextMenu(c, row, items, p, s.themeWave.active) == "source" {
+				s.openFileEditor(t.ID, f.Path)
+			}
+		}
 		if row.Clicked() && !actionClicked {
 			if f.Directory {
 				pv.fileFilter = ""
@@ -1416,8 +1433,50 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 }
 
 func (s *desktop) openFile(id, name string) {
+	if isLocalWebDocument(name) || isBinaryFileFormat(name) {
+		var root string
+		if projectID, ok := strings.CutPrefix(id, "cli-proj:"); ok {
+			root = s.projectFor(projectID).Path
+		} else {
+			for _, thread := range s.snapshot.Threads {
+				if thread.ID == id {
+					root = thread.Worktree
+					break
+				}
+			}
+		}
+		if root == "" {
+			s.pushErrorToast(s.tr("Could not open file"))
+			return
+		}
+		absPath, _, inWorkspace := resolveFilePathForThread(name, root)
+		if !inWorkspace {
+			s.pushErrorToast(s.tr("Could not open file"))
+			return
+		}
+		if isLocalWebDocument(name) {
+			s.openLocalWebDocument(id, absPath, root, "")
+		} else {
+			s.openFileEditor(id, absPath)
+		}
+		return
+	}
+	s.openFileEditor(id, name)
+}
+
+func (s *desktop) openFileEditor(id, name string) {
 	pv := s.panel(id)
 	pv.issue, pv.busy, pv.requestFile = "", true, name
+	if filepath.IsAbs(name) {
+		result, err := readLocalFilePreview(name)
+		pv.busy, pv.requestFile = false, ""
+		if err != nil {
+			s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
+			return
+		}
+		s.showFileInEditor(pv, result)
+		return
+	}
 	if isPreviewableImagePath(name) {
 		if strings.HasPrefix(id, "cli-proj:") {
 			if pr := s.projectFor(strings.TrimPrefix(id, "cli-proj:")); pr.Path != "" {
@@ -1456,25 +1515,52 @@ func (s *desktop) openFile(id, name string) {
 				s.pushErrorToast(err.Error())
 				return
 			}
-			pv.file, pv.edit = result, nil
-			if isMarkdownPath(result.Path) && !result.Binary {
-				pv.mdPreview = true
-				pv.mdPreviewPath = result.Path
-			} else {
-				pv.mdPreview = false
-				pv.mdPreviewPath = ""
-			}
-			if !result.Binary {
-				buf := editor.NewBuffer(result.Text)
-				buf.SetLanguage(editor.LanguageFor(result.Path))
-				pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true}
-			}
+			s.showFileInEditor(pv, result)
 		})
 	}()
 }
 
+func readLocalFilePreview(filename string) (workspace.File, error) {
+	if isBinaryFileFormat(filename) {
+		info, err := os.Stat(filename)
+		if err != nil {
+			return workspace.File{}, err
+		}
+		if !info.Mode().IsRegular() {
+			return workspace.File{}, fmt.Errorf("%w: only regular files can be opened", domain.ErrInvalid)
+		}
+		return workspace.File{Path: filename, Binary: true}, nil
+	}
+	result, err := workspace.ReadFile(filepath.Dir(filename), filepath.Base(filename))
+	if err != nil {
+		return workspace.File{}, err
+	}
+	result.Path = filename
+	return result, nil
+}
+
+func (s *desktop) showFileInEditor(pv *panelView, file workspace.File) {
+	pv.file, pv.edit = file, nil
+	pv.mdPreview, pv.mdPreviewPath = !file.Binary && isMarkdownPath(file.Path), ""
+	if file.Binary {
+		return
+	}
+	if pv.mdPreview {
+		pv.mdPreviewPath = file.Path
+	}
+	buf := editor.NewBuffer(file.Text)
+	buf.SetLanguage(editor.LanguageFor(file.Path))
+	pv.edit = &editor.State{
+		Buffer:   buf,
+		Font:     ui.Font{Family: s.codeFontFamily(), Size: 13},
+		SoftWrap: true,
+		ReadOnly: filepath.IsAbs(file.Path),
+	}
+}
+
 func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
 	dirty := pv.edit != nil && pv.edit.Buffer.Modified()
+	readOnly := filepath.IsAbs(pv.file.Path)
 	isImgFile := pv.file.Binary && isPreviewableImagePath(pv.file.Path) && t.Worktree != ""
 	isMDFile := !pv.file.Binary && isMarkdownPath(pv.file.Path)
 	if isMDFile && pv.mdPreviewPath != pv.file.Path {
@@ -1503,7 +1589,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 		})
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).MinWidth(0).Children(func() {
 			fileIconView(c, pv.file.Path, 14)
-			ui.Text(c, path.Base(pv.file.Path)).Font(p.CodeFont).FontSize(12).FontWeight(560).
+			ui.Text(c, filepath.Base(pv.file.Path)).Font(p.CodeFont).FontSize(12).FontWeight(560).
 				TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 			if isImgFile && imgSrc != nil {
 				if iw, ih := ui.ImageSize(imgSrc); iw > 0 && ih > 0 {
@@ -1565,21 +1651,28 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 			}).OnClick(func() {
 				s.openWorkspaceImageGallery(t, pv, pv.file.Path)
 			})
+		} else if pv.file.Binary {
+			absPath, _, _ := resolveFilePathForThread(pv.file.Path, t.Worktree)
+			toolbarIconBtn(c, p, "open-file-system", s.tr("Open with default app"), "", kubai.ExternalLink(), false, !filepath.IsAbs(absPath)).OnClick(func() {
+				s.openFileWithDefaultApp(absPath)
+			})
 		} else {
 			toolbarIconBtn(c, p, "reload-file", s.tr("Reload"), "", kubai.RefreshCw(), false, pv.busy).OnClick(func() {
-				reload := func() { s.openFile(t.ID, pv.file.Path) }
+				reload := func() { s.openFileEditor(t.ID, pv.file.Path) }
 				if dirty {
 					s.ask(s.tr("Discard unsaved edits?"), reload)
 				} else {
 					reload()
 				}
 			})
-			lobeBtn(c, p, "save-file", s.tr("Save"), btnOpts{
-				Variant:  action.Primary,
-				Size:     ltheme.Small,
-				Disabled: !dirty || pv.saving,
-				Loading:  pv.saving,
-			}).OnClick(func() { s.saveFile(t.ID, pv) })
+			if !readOnly {
+				lobeBtn(c, p, "save-file", s.tr("Save"), btnOpts{
+					Variant:  action.Primary,
+					Size:     ltheme.Small,
+					Disabled: !dirty || pv.saving,
+					Loading:  pv.saving,
+				}).OnClick(func() { s.saveFile(t.ID, pv) })
+			}
 		}
 	})
 	if isImgFile {
@@ -1595,7 +1688,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 				Grow(1).FillWidth().MinHeight(0).Center().Radius(10).Padding(12).
 				Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn).Clip()
 			previewBtn.Children(func() {
-				ui.Image(c, imgSrc).Fill().Fit(ui.Contain).Label(path.Base(pv.file.Path))
+				ui.Image(c, imgSrc).Fill().Fit(ui.Contain).Label(filepath.Base(pv.file.Path))
 			}).OnClick(func() {
 				s.openWorkspaceImageGallery(t, pv, pv.file.Path)
 			})
@@ -1645,11 +1738,15 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 								ui.Text(c, s.tr("Empty Markdown document")).FontSize(12.5).TextColor(p.TextSubtle)
 								return
 							}
-							s.chatMarkdown(c, t, "ws-md-doc/"+pv.file.Path, mdText, lmarkdown.MarkdownProps{
+							linkBase := t.Worktree
+							if readOnly {
+								linkBase = filepath.Dir(pv.file.Path)
+							}
+							s.chatMarkdownWith(c, t, "ws-md-doc/"+pv.file.Path, mdText, lmarkdown.MarkdownProps{
 								Variant:    lmarkdown.Default,
 								FontSize:   13.5,
 								LineHeight: 1.68,
-							})
+							}, false, linkBase)
 						})
 					})
 					return
@@ -1657,7 +1754,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 				if pv.edit == nil {
 					buf := editor.NewBuffer(pv.file.Text)
 					buf.SetLanguage(editor.LanguageFor(pv.file.Path))
-					pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true}
+					pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true, ReadOnly: readOnly}
 				}
 				pv.edit.Font.Family = p.CodeFont
 				pv.edit.Theme = p.editorTheme(c.Theme())
@@ -1669,7 +1766,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 	if pv.edit == nil {
 		buf := editor.NewBuffer(pv.file.Text)
 		buf.SetLanguage(editor.LanguageFor(pv.file.Path))
-		pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true}
+		pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true, ReadOnly: readOnly}
 	}
 	pv.edit.Font.Family = p.CodeFont
 	pv.edit.Theme = p.editorTheme(c.Theme())
@@ -1677,7 +1774,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 }
 
 func (s *desktop) saveFile(id string, pv *panelView) {
-	if pv.edit == nil || pv.saving {
+	if pv.edit == nil || pv.edit.ReadOnly || pv.saving {
 		return
 	}
 	state := pv.edit

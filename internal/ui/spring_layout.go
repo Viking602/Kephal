@@ -258,7 +258,7 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 				if wsExpandedFull {
 					rightSlot := ui.Box(c.Key("atelier-ws-right-slot")).Grow(1).Fill().MinWidth(0).MinHeight(0)
 					if !reduceMotion && !resetPanels {
-						rightSlot.ZIndex(1).Transition(workspaceDockTransition())
+						rightSlot.ZIndex(1).Transition(workspaceExpandTransition())
 					}
 					rightSlot.Children(func() {
 						ui.Box(c.Key("atelier-ws-right-inner")).Fill().MinWidth(0).MinHeight(0).Children(func() {
@@ -274,8 +274,14 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 					rightSlot := ui.Box(c.Key("atelier-ws-right-slot")).FillHeight().MinHeight(0).Shrink(0)
 					if wsSettledDocked {
 						rightSlot.Width(wsW)
-						if nativeDock && !reduceMotion && !resetPanels && !s.wsDragActive {
-							rightSlot.ZIndex(1).Transition(workspaceDockTransition())
+						if nativeDock && !reduceMotion && !resetPanels {
+							if s.wsDragActive {
+								// Keep the transition record alive without Exit while dragging
+								// so starting a splitter drag never spawns an exit ghost.
+								rightSlot.Transition(ui.ElementTransition{})
+							} else {
+								rightSlot.ZIndex(1).Transition(workspaceDockTransition())
+							}
 						}
 					} else {
 						rightSlot.Width(wsW * wsProg).Clip()
@@ -378,6 +384,17 @@ func workspaceDockTransition() ui.ElementTransition {
 		ScaleContent: true,
 		Enter:        &ui.Motion{X: workspaceSlideOffset},
 		Exit:         &ui.Motion{Opacity: 1, XPercent: 100, X: 10},
+	}
+}
+
+func workspaceExpandTransition() ui.ElementTransition {
+	return ui.ElementTransition{
+		Duration:     workspaceOpenDuration,
+		Ease:         workspaceOpenEase,
+		Position:     true,
+		Width:        true,
+		ScaleContent: true,
+		Enter:        &ui.Motion{X: workspaceSlideOffset},
 	}
 }
 

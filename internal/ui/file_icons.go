@@ -15,15 +15,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"vortex/internal/domain"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	mmd "github.com/egoist/mygo/ui/markdown"
 	mdparser "github.com/egoist/mygo/ui/markdown/parser"
 	"github.com/lobehub/lobe-mygo/pkg/code"
-	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/domain"
+	"vortex/internal/ui/kubai"
 )
 
 // Pure-vector full-color file-type icons (viewBox 0 0 24 24, no <text> elements
@@ -390,7 +390,7 @@ func fileIconForPath(filePath string) *ui.SVG {
 		return fileIconVue
 	case ".svelte":
 		return fileIconSvelte
-	case ".html", ".htm", ".xml", ".plist":
+	case ".html", ".htm", ".xhtml", ".xml", ".plist":
 		return fileIconHTML
 	case ".css":
 		return fileIconCSS
@@ -441,17 +441,17 @@ func fileIconForPath(filePath string) *ui.SVG {
 	}
 }
 
-// isExternalOpenFilePath reports whether a file format is binary/document/media that
-// cannot be edited inside Vortex's text editor and should open directly in the OS default app.
-func isExternalOpenFilePath(filePath string) bool {
+// isBinaryFileFormat identifies formats that the text editor should not read.
+func isBinaryFileFormat(filePath string) bool {
 	ext := strings.ToLower(path.Ext(strings.ReplaceAll(strings.TrimSpace(filePath), `\`, `/`)))
 	switch ext {
 	case ".xlsx", ".xls", ".xlsm", ".xlsb", ".ods", ".numbers",
-		".docx", ".doc", ".rtf", ".odt", ".pages",
-		".pptx", ".ppt", ".odp", ".key",
+		".docx", ".doc", ".docm", ".rtf", ".odt", ".pages",
+		".pptx", ".ppt", ".pptm", ".pps", ".ppsx", ".odp", ".key",
 		".pdf",
-		".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".dmg", ".pkg",
-		".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a":
+		".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".dmg", ".pkg",
+		".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus",
+		".tiff", ".tif", ".heic", ".heif", ".avif", ".psd":
 		return true
 	}
 	return false
@@ -508,6 +508,10 @@ func resolveFilePathForThread(filePath, worktree string) (absPath string, relPat
 }
 
 func (s *desktop) openMarkdownLink(t domain.Thread, dest string) {
+	s.openMarkdownLinkFrom(t, t.Worktree, dest)
+}
+
+func (s *desktop) openMarkdownLinkFrom(t domain.Thread, base, dest string) {
 	raw := strings.TrimSpace(dest)
 	if raw == "" {
 		return
@@ -521,29 +525,55 @@ func (s *desktop) openMarkdownLink(t domain.Thread, dest string) {
 	if !ok {
 		return
 	}
-	absPath, relPath, inWT := resolveFilePathForThread(parsed.Path, t.Worktree)
-	if absPath != "" && isPreviewableImagePath(absPath) {
+	absPath, _, _ := resolveFilePathForThread(parsed.Path, base)
+	if !filepath.IsAbs(absPath) {
+		s.pushErrorToast(s.tr("Could not open file"))
+		return
+	}
+	_, relPath, inWT := resolveFilePathForThread(absPath, t.Worktree)
+	if isLocalWebDocument(absPath) {
+		root := filepath.Dir(absPath)
+		if inWT {
+			root = t.Worktree
+		}
+		fragment := ""
+		if _, value, ok := strings.Cut(raw, "#"); ok {
+			fragment, _ = url.PathUnescape(value)
+		}
+		threadID := t.ID
+		if current, found := s.workspaceTarget(s.current()); found {
+			threadID = current.ID
+		}
+		s.openLocalWebDocument(threadID, absPath, root, fragment)
+		return
+	}
+	if isPreviewableImagePath(absPath) {
 		s.openImageFile(absPath, "")
 		return
 	}
-	if absPath != "" && isExternalOpenFilePath(absPath) {
-		if err := mygo.Shell.OpenPath(absPath); err != nil {
-			if runtime.GOOS == "windows" {
-				s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
-			} else {
-				s.openFolderInOS(absPath)
-			}
-		}
+	if t.ID == "" {
+		s.pushErrorToast(s.tr("Could not open file"))
 		return
 	}
-	if inWT && t.ID != "" {
+	name := absPath
+	if inWT && !isBinaryFileFormat(absPath) {
+		name = relPath
+	}
+	open := func() {
 		s.prefs.ShowWorkspace = true
-		s.page = 0
-		s.openFile(t.ID, relPath)
-		return
+		s.openWorkspacePage(wsPageFiles)
+		s.openFileEditor(t.ID, name)
 	}
-	if absPath != "" {
-		s.openFolderInOS(absPath)
+	if pv := s.panel(t.ID); pv.edit != nil && pv.edit.Buffer.Modified() {
+		s.ask(s.tr("Discard unsaved edits?"), open)
+	} else {
+		open()
+	}
+}
+
+func (s *desktop) openFileWithDefaultApp(filename string) {
+	if err := mygo.Shell.OpenPath(filename); err != nil {
+		s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
 	}
 }
 
@@ -997,16 +1027,16 @@ func renderSyntaxCode(c *ui.Context, key, src, lang, fontFamily string, fontSize
 // colored inline file-type icons on file links, click-to-open in Workspace,
 // and right-click file actions.
 func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
-	return s.chatMarkdownWith(c, t, key, src, p, false)
+	return s.chatMarkdownWith(c, t, key, src, p, false, t.Worktree)
 }
 
 // chatMarkdownNarration renders muted editorial Markdown for reasoning/thinking narration,
 // keeping bold summaries calm and whisper-light beneath primary assistant prose.
 func (s *desktop) chatMarkdownNarration(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
-	return s.chatMarkdownWith(c, t, key, src, p, true)
+	return s.chatMarkdownWith(c, t, key, src, p, true, t.Worktree)
 }
 
-func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps, muted bool) ui.Element {
+func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps, muted bool, linkBase string) ui.Element {
 	tk := ltheme.TokensOf(c)
 	spring := s.prefs.Theme == "spring-missive"
 	uiFont := s.uiFontFamily()
@@ -1042,7 +1072,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				seg := segItem
 				i := idx
 				if !seg.isDetails {
-					s.chatMarkdownWith(c, t, fmt.Sprintf("%s/seg-%d", key, i), seg.body, p, muted)
+					s.chatMarkdownWith(c, t, fmt.Sprintf("%s/seg-%d", key, i), seg.body, p, muted, linkBase)
 					continue
 				}
 				detKey := fmt.Sprintf("%s/det-%d", key, i)
@@ -1052,7 +1082,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				isOpen := **openPtr
 				prog := panelRevealProgress(card, "det-prog", isOpen, reduceMotion, false)
 				card.Children(func() {
-				hdr := ui.ButtonBase(c.Key(detKey + "-hdr")).Label(seg.summary).
+					hdr := ui.ButtonBase(c.Key(detKey+"-hdr")).Label(seg.summary).
 						FillWidth().MinHeight(32).Padding(6, 10).Gap(7).
 						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
 					if !reduceMotion {
@@ -1089,7 +1119,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						nestedProps.Animated = false
 						nestedProps.Smoothing = 0
 						bodyWrap.Children(func() {
-							s.chatMarkdownWith(c, t, fmt.Sprintf("%s/det-md-%d", key, i), seg.body, nestedProps, muted)
+							s.chatMarkdownWith(c, t, fmt.Sprintf("%s/det-md-%d", key, i), seg.body, nestedProps, muted, linkBase)
 						})
 					}
 				})
@@ -1178,27 +1208,34 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	}
 	o.Reveal = &reveal
 	o.LinkIcon = fileLinkInlineIcon
-	o.OnLink = func(dest string) {
-		s.openMarkdownLink(t, dest)
+	openLink := func(dest string) {
+		s.openMarkdownLinkFrom(t, linkBase, dest)
 	}
+	o.OnLink = openLink
 	o.LinkMenu = func(m *ui.Menu, dest string) {
 		if parsed, ok := parseFileLinkDest(dest); ok {
-			absPath, relPath, inWT := resolveFilePathForThread(parsed.Path, t.Worktree)
-			if absPath != "" && isPreviewableImagePath(absPath) {
+			absPath, _, _ := resolveFilePathForThread(parsed.Path, linkBase)
+			if isLocalWebDocument(absPath) {
+				if m.Item(s.tr("Open in browser")).Chosen() {
+					openLink(dest)
+				}
+				_, relPath, inWT := resolveFilePathForThread(absPath, t.Worktree)
+				if inWT && t.ID != "" && m.Item(s.tr("Open source")).Chosen() {
+					s.prefs.ShowWorkspace = true
+					s.openWorkspacePage(wsPageFiles)
+					s.openFileEditor(t.ID, relPath)
+				}
+			} else if absPath != "" && isPreviewableImagePath(absPath) {
 				if m.Item(s.tr("Preview image")).Chosen() {
 					s.openImageFile(absPath, "")
 				}
-			} else if inWT && t.ID != "" && !isExternalOpenFilePath(absPath) {
+			} else if filepath.IsAbs(absPath) && t.ID != "" {
 				if m.Item(s.tr("Open file")).Chosen() {
-					s.prefs.ShowWorkspace = true
-					s.page = 0
-					s.openFile(t.ID, relPath)
+					openLink(dest)
 				}
 			}
 			if filepath.IsAbs(absPath) && m.Item(s.tr("Open with default app")).Chosen() {
-				if err := mygo.Shell.OpenPath(absPath); err != nil {
-					s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
-				}
+				s.openFileWithDefaultApp(absPath)
 			}
 			if m.Item(s.tr("Copy path")).Chosen() {
 				copyVal := absPath
@@ -1227,12 +1264,12 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 			return ""
 		}
 		if parsed, ok := parseFileLinkDest(dest); ok {
-			abs, _, _ := resolveFilePathForThread(parsed.Path, t.Worktree)
+			abs, _, _ := resolveFilePathForThread(parsed.Path, linkBase)
 			if abs != "" && isPreviewableImagePath(abs) {
 				return abs
 			}
 		}
-		abs, _, _ := resolveFilePathForThread(dest, t.Worktree)
+		abs, _, _ := resolveFilePathForThread(dest, linkBase)
 		if abs != "" && isPreviewableImagePath(abs) {
 			return abs
 		}
@@ -1409,7 +1446,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						ui.Text(bc, ref.alt).FontSize(12).FontWeight(560).TextColor(tk.Text).SingleLine()
 					})
 					if ref.linkURL != "" {
-						pill.OnClick(func() { s.openMarkdownLink(t, ref.linkURL) })
+						pill.OnClick(func() { openLink(ref.linkURL) })
 					}
 					continue
 				}
@@ -1463,7 +1500,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 					}
 				}).OnClick(func() {
 					if ref.linkURL != "" {
-						s.openMarkdownLink(t, ref.linkURL)
+						openLink(ref.linkURL)
 					} else if gi := galleryIdx[i]; gi >= 0 && gi < len(gallery) {
 						s.openImageViewer(gallery, gi)
 					}
@@ -1482,6 +1519,9 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	full := p.FullFeaturedCodeBlock
 	o.CodeBlock = func(c *ui.Context, b *mmd.CodeBlockView) {
 		body := b.Code()
+		if s.markdownMermaid(c, b, body, tk.Dark) {
+			return
+		}
 		trimmed := strings.TrimRight(body, "\n")
 		var saved *markdownCodeState
 		if windowBlocks {

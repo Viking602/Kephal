@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds and packages the 100% Pure-Go (CGO_ENABLED=0, ZERO Rust, ZERO C compiler)
-# `Vortex Browser Engine.app` with Spotify CEF 158.0.6 for macOS.
+# `Kephal Browser Engine.app` with Spotify CEF 158.0.6 for macOS.
 #
 # Usage:
 #   sidecar/browser-engine/scripts/package-macos.sh [--arch arm64|amd64] [<out-dir>]
@@ -49,16 +49,17 @@ VERSION="$CHROMIUM_BUILD.$REVISION"
 
 WORK="$(mktemp -d "$OUT_DIR/.mac.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-APP="$WORK/Vortex Browser Engine.app"
+APP="$WORK/Kephal Browser Engine.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleExecutable</key><string>vortex-browser-engine</string>
-  <key>CFBundleIdentifier</key><string>ai.vortex.browser-engine</string>
-  <key>CFBundleName</key><string>Vortex Browser Engine</string>
+  <key>CFBundleExecutable</key><string>kephal-browser-engine</string>
+  <key>CFBundleIdentifier</key><string>dev.kephal.browser-engine</string>
+  <key>CFBundleName</key><string>Kephal Browser Engine</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
@@ -95,29 +96,33 @@ if [ ! -d "$CEF_DIR/Chromium Embedded Framework.framework" ]; then
 fi
 
 CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -trimpath -ldflags '-s -w' \
-  -o "$APP/Contents/MacOS/vortex-browser-engine" ./cmd/vortex-browser-engine
+  -o "$APP/Contents/MacOS/kephal-browser-engine" ./cmd/vortex-browser-engine
 CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -trimpath -ldflags '-s -w' \
-  -o "$WORK/vortex-browser-engine-helper" ./cmd/vortex-browser-engine-helper
+  -o "$WORK/kephal-browser-engine-helper" ./cmd/vortex-browser-engine-helper
 
 cp -R "$CEF_DIR/Chromium Embedded Framework.framework" "$APP/Contents/Frameworks/"
-for SUFFIX in "" " (GPU)" " (Renderer)" " (Plugin)" " (Alerts)"; do
-  HNAME="Vortex Browser Engine Helper$SUFFIX"
+for PAIR in ":helper" " (GPU):helper.gpu" " (Renderer):helper.renderer" " (Plugin):helper.plugin" " (Alerts):helper.alerts"; do
+  SUFFIX="${PAIR%%:*}"
+  ID_SUFFIX="${PAIR##*:}"
+  HNAME="Kephal Browser Engine Helper$SUFFIX"
   HAPP="$APP/Contents/Frameworks/$HNAME.app"
   mkdir -p "$HAPP/Contents/MacOS"
-  cp "$WORK/vortex-browser-engine-helper" "$HAPP/Contents/MacOS/$HNAME"
+  cp "$WORK/kephal-browser-engine-helper" "$HAPP/Contents/MacOS/$HNAME"
   cat > "$HAPP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>$HNAME</string>
-  <key>CFBundleIdentifier</key><string>ai.vortex.browser-engine.helper</string>
+  <key>CFBundleIdentifier</key><string>dev.kephal.browser-engine.$ID_SUFFIX</string>
+  <key>CFBundleName</key><string>$HNAME</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
 EOF
 done
 
-ZIP_NAME="Vortex-Browser-Engine-$VERSION-darwin-$GO_ARCH.zip"
-(cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent "Vortex Browser Engine.app" "$OUT_DIR/$ZIP_NAME")
+ZIP_NAME="Kephal-Browser-Engine-$VERSION-darwin-$GO_ARCH.zip"
+(cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent "Kephal Browser Engine.app" "$OUT_DIR/$ZIP_NAME")
 SIZE="$(stat -f%z "$OUT_DIR/$ZIP_NAME")"
 SHA="$(shasum -a 256 "$OUT_DIR/$ZIP_NAME" | awk '{print $1}')"
 TARGET_KEY="darwin-$GO_ARCH"

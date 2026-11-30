@@ -172,31 +172,43 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 	exe, exeErr := os.Executable()
 	useEmbeddedCEF := runtime.GOOS != "darwin" && exeErr == nil && !isGoTestBinary(exe)
 	if exeErr == nil {
-		bundle := filepath.Join(filepath.Dir(exe), EngineBundleName)
-		cefDir := findBundledCEF(bundle)
-		if cefDir != "" && useEmbeddedCEF {
-			return &InstalledEngine{
-				Version:    "bundled",
-				BundleDir:  bundle,
-				BinaryPath: exe,
-				ExtraArgs:  []string{"browser-engine"},
-				ExtraEnv:   []string{"CEF_PATH=" + cefDir},
-				CEFDir:     cefDir,
-			}, nil
+		exeDir := filepath.Dir(exe)
+		bundledCandidates := []string{
+			filepath.Join(exeDir, "..", "Helpers", EngineBundleName),
+			filepath.Join(exeDir, EngineBundleName),
+			filepath.Join(exeDir, "..", "Helpers", LegacyEngineBundleName),
+			filepath.Join(exeDir, LegacyEngineBundleName),
 		}
-		adjacent := filepath.Join(bundle, EngineBinRel)
-		if info, err := os.Stat(adjacent); err == nil && !info.IsDir() {
-			var extraEnv []string
-			if cefDir != "" {
-				extraEnv = []string{"CEF_PATH=" + cefDir}
+		for _, bundle := range bundledCandidates {
+			bundle = filepath.Clean(bundle)
+			cefDir := findBundledCEF(bundle)
+			if cefDir != "" && useEmbeddedCEF {
+				return &InstalledEngine{
+					Version:    "bundled",
+					BundleDir:  bundle,
+					BinaryPath: exe,
+					ExtraArgs:  []string{"browser-engine"},
+					ExtraEnv:   append([]string{"CEF_PATH=" + cefDir}, platformExtraEnv(bundle)...),
+					CEFDir:     cefDir,
+				}, nil
 			}
-			return &InstalledEngine{
-				Version:    "bundled",
-				BundleDir:  bundle,
-				BinaryPath: adjacent,
-				ExtraEnv:   extraEnv,
-				CEFDir:     cefDir,
-			}, nil
+			for _, binRel := range []string{EngineBinRel, LegacyEngineBinRel} {
+				adjacent := filepath.Join(bundle, binRel)
+				if info, err := os.Stat(adjacent); err == nil && !info.IsDir() {
+					var extraEnv []string
+					if cefDir != "" {
+						extraEnv = append(extraEnv, "CEF_PATH="+cefDir)
+						extraEnv = append(extraEnv, platformExtraEnv(bundle)...)
+					}
+					return &InstalledEngine{
+						Version:    "bundled",
+						BundleDir:  bundle,
+						BinaryPath: adjacent,
+						ExtraEnv:   extraEnv,
+						CEFDir:     cefDir,
+					}, nil
+				}
+			}
 		}
 	}
 	type candidate struct {
@@ -222,17 +234,30 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 				continue
 			}
 			bundle := filepath.Join(root, e.Name(), EngineBundleName)
+			if _, serr := os.Stat(bundle); serr != nil {
+				legacyBundle := filepath.Join(root, e.Name(), LegacyEngineBundleName)
+				if _, lerr := os.Stat(legacyBundle); lerr == nil {
+					bundle = legacyBundle
+				}
+			}
 			cefDir := findBundledCEF(bundle)
 			chrPath := findBundledChromium(bundle)
+			if cefDir != "" {
+				// On macOS, self-heal extracted CEF frameworks missing Info.plist,
+				// sidecar binary, or Helper.app bundles, and keep binaries synced
+				// with newer Kephal.app builds without re-downloading CEF.
+				_ = prepareInstalledEngineBundle(bundle, e.Name(), root)
+			}
 			var extraEnv []string
 			if cefDir != "" {
 				extraEnv = append(extraEnv, "CEF_PATH="+cefDir)
+				extraEnv = append(extraEnv, platformExtraEnv(bundle)...)
 			}
 			if chrPath != "" {
 				extraEnv = append(extraEnv, "VORTEX_CHROMIUM_BIN="+chrPath)
 			}
 			// On Windows and Linux, run CEF 158 directly through the merged
-			// `vortex browser-engine` subcommand so every Chromium subprocess
+			// `kephal browser-engine` subcommand so every Chromium subprocess
 			// shares the main executable name and process tree.
 			if cefDir != "" && useEmbeddedCEF {
 				cands = append(cands, candidate{
@@ -247,8 +272,15 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 				continue
 			}
 			bin := filepath.Join(bundle, EngineBinRel)
-			if info, err := os.Stat(bin); err == nil && !info.IsDir() {
-				if cefDir != "" {
+			info, err := os.Stat(bin)
+			if err != nil || info.IsDir() {
+				legacyBin := filepath.Join(bundle, LegacyEngineBinRel)
+				if linfo, lerr := os.Stat(legacyBin); lerr == nil && !linfo.IsDir() {
+					bin, info, err = legacyBin, linfo, nil
+				}
+			}
+			if err == nil && !info.IsDir() {
+				if cefDir != "" && runtime.GOOS != "darwin" {
 					if comp, compInfo := findExeCompanionBinary(); comp != "" && compInfo.ModTime().After(info.ModTime()) {
 						cands = append(cands, candidate{ver: e.Name(), dir: bundle, bin: comp, env: extraEnv, cefDir: cefDir, chr: chrPath})
 						continue
@@ -388,27 +420,43 @@ func hasCEFLibInDir(dir string) bool {
 }
 
 func findExeCompanionBinary() (string, os.FileInfo) {
-	binName := filepath.Base(EngineBinRel)
 	exe, err := os.Executable()
 	if err != nil {
 		return "", nil
 	}
-	cand := filepath.Join(filepath.Dir(exe), binName)
-	info, err := os.Stat(cand)
-	if err != nil || info.IsDir() {
-		return "", nil
+	exeDir := filepath.Dir(exe)
+	for _, binName := range []string{filepath.Base(EngineBinRel), filepath.Base(LegacyEngineBinRel)} {
+		cand := filepath.Join(exeDir, binName)
+		if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+			return cand, info
+		}
 	}
-	return cand, info
+	return "", nil
 }
 
 func findCompanionEngineBinary(enginesRoot string) string {
-	binName := filepath.Base(EngineBinRel)
+	binNames := []string{filepath.Base(EngineBinRel), filepath.Base(LegacyEngineBinRel)}
+	bundleNames := []string{EngineBundleName, LegacyEngineBundleName}
+	binRels := []string{EngineBinRel, LegacyEngineBinRel}
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
-		for _, cand := range []string{
-			filepath.Join(exeDir, binName),
-			filepath.Join(exeDir, EngineBundleName, EngineBinRel),
-		} {
+		var cands []string
+		for _, bn := range binNames {
+			cands = append(cands,
+				filepath.Join(exeDir, bn),
+				filepath.Join(exeDir, "..", "Helpers", bn),
+				filepath.Join(exeDir, "..", "Resources", bn),
+			)
+		}
+		for _, bnd := range bundleNames {
+			for _, rel := range binRels {
+				cands = append(cands,
+					filepath.Join(exeDir, "..", "Helpers", bnd, rel),
+					filepath.Join(exeDir, bnd, rel),
+				)
+			}
+		}
+		for _, cand := range cands {
 			if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
 				return cand
 			}
@@ -419,9 +467,13 @@ func findCompanionEngineBinary(enginesRoot string) string {
 			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasPrefix(e.Name(), "stage-") {
 				continue
 			}
-			cand := filepath.Join(enginesRoot, e.Name(), EngineBundleName, EngineBinRel)
-			if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
-				return cand
+			for _, bnd := range bundleNames {
+				for _, rel := range binRels {
+					cand := filepath.Join(enginesRoot, e.Name(), bnd, rel)
+					if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+						return cand
+					}
+				}
 			}
 		}
 	}
@@ -733,11 +785,18 @@ func (ins *Installer) installOfficialCEF(ctx context.Context, indexURL string) (
 		return nil, errors.New("extracted Spotify CEF archive missing libcef runtime")
 	}
 
-	// Copy companion pure-Go vortex-browser-engine sidecar into the bundle if present.
-	stagedBin := filepath.Join(bundleStage, EngineBinRel)
-	if comp := findCompanionEngineBinary(root); comp != "" {
-		if err := copyExecutableFile(comp, stagedBin); err != nil {
-			return nil, fmt.Errorf("copy sidecar binary: %w", err)
+	// Assemble platform bundle metadata & helper apps (on macOS, populates Info.plist,
+	// Contents/MacOS/vortex-browser-engine, and the 5 Helper.app bundles).
+	if err := prepareInstalledEngineBundle(bundleStage, engVer, root); err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "darwin" {
+		// Copy companion pure-Go vortex-browser-engine sidecar into the bundle if present.
+		stagedBin := filepath.Join(bundleStage, EngineBinRel)
+		if comp := findCompanionEngineBinary(root); comp != "" {
+			if err := copyExecutableFile(comp, stagedBin); err != nil {
+				return nil, fmt.Errorf("copy sidecar binary: %w", err)
+			}
 		}
 	}
 
@@ -764,6 +823,7 @@ func (ins *Installer) installOfficialCEF(ctx context.Context, indexURL string) (
 	finalBundle := filepath.Join(finalDir, EngineBundleName)
 	finalCEFDir := filepath.Clean(filepath.Join(finalBundle, filepath.FromSlash(cefRel)))
 	var extraArgs []string
+	extraEnv := append([]string{"CEF_PATH=" + finalCEFDir}, platformExtraEnv(finalBundle)...)
 	binPath := filepath.Join(finalBundle, EngineBinRel)
 	if exe, eerr := os.Executable(); runtime.GOOS != "darwin" && eerr == nil && !isGoTestBinary(exe) {
 		binPath = exe
@@ -771,9 +831,11 @@ func (ins *Installer) installOfficialCEF(ctx context.Context, indexURL string) (
 	} else if _, serr := os.Stat(binPath); serr != nil {
 		if comp := findCompanionEngineBinary(root); comp != "" {
 			binPath = comp
-		} else if eerr == nil {
+		} else if eerr == nil && runtime.GOOS != "darwin" {
 			binPath = exe
 			extraArgs = []string{"browser-engine"}
+		} else {
+			return nil, fmt.Errorf("browser engine executable missing after install: %w", serr)
 		}
 	}
 	return &InstalledEngine{
@@ -781,7 +843,7 @@ func (ins *Installer) installOfficialCEF(ctx context.Context, indexURL string) (
 		BundleDir:  finalBundle,
 		BinaryPath: binPath,
 		ExtraArgs:  extraArgs,
-		ExtraEnv:   []string{"CEF_PATH=" + finalCEFDir},
+		ExtraEnv:   extraEnv,
 		CEFDir:     finalCEFDir,
 	}, nil
 }

@@ -70,6 +70,10 @@ type browserSurfaceHub struct {
 	textures          map[uint64]ui.ImageSource
 	frameScales       map[uint64]float32
 	displayedRecycles map[uint64]func()
+	displayedTexSize  map[uint64][2]int // last GPU texture (W, H) mirrored under mu
+	displayedHasTex   map[uint64]bool   // whether ui.Image is mounted for tabID (mirrored under mu)
+	buildGen          map[uint64]uint64 // monotonic renderBrowserSurface generation per tabID (main thread)
+	updateTextureFn   func(ui.ImageSource, browser.TextureFrame) (ui.ImageSource, bool)
 	cursors           map[uint64]browser.CursorKind
 	imeCarets         map[uint64]ui.Rect
 	imeComposing      map[uint64]bool
@@ -228,6 +232,9 @@ func newBrowserSurfaceHub() *browserSurfaceHub {
 		textures:          make(map[uint64]ui.ImageSource),
 		frameScales:       make(map[uint64]float32),
 		displayedRecycles: make(map[uint64]func()),
+		displayedTexSize:  make(map[uint64][2]int),
+		displayedHasTex:   make(map[uint64]bool),
+		buildGen:          make(map[uint64]uint64),
 		cursors:           make(map[uint64]browser.CursorKind),
 		imeCarets:         make(map[uint64]ui.Rect),
 		imeComposing:      make(map[uint64]bool),
@@ -386,14 +393,15 @@ func (h *browserSurfaceHub) enqueueSurfaceFrame(tabID, version uint64, frame pen
 		h.pendingFrames = make(map[uint64][]pendingSurfaceFrame)
 	}
 	// Extend active repaint window. When box.Draw is actively armed inside
-	// MyGo's repaintParts loop, drain frames directly in Draw without queuing
-	// a full s.view() rebuild on every frame.
+	// MyGo's repaintParts loop, drain same-size frames directly in Draw without
+	// queuing a full s.view() rebuild on every frame.
 	now := h.now()
 	h.repaintUntil = now.Add(browserRepaintBurstWindow)
-	fastRepaint := h.repaintArmed && !h.lastDrawAt.IsZero() && now.Sub(h.lastDrawAt) < browserRepaintWatchdog
+	needsSceneRebuild := h.frameNeedsSceneRebuildLocked(tabID, frame)
+	fastRepaint := !needsSceneRebuild && h.repaintArmed && !h.lastDrawAt.IsZero() && now.Sub(h.lastDrawAt) < browserRepaintWatchdog
 	// Draw pops one queued frame per cadence beat; keep at most one more
-	// than it trims to. Outside a burst, and for CPU frames (large Go-heap
-	// copies), only the newest frame matters.
+	// than it trims to. Outside a burst, on geometry/mode changes, and for
+	// CPU frames (large Go-heap copies), only the newest frame matters.
 	depth := h.queueDepthLocked()
 	keep := 1
 	queue := h.pendingFrames[tabID]
@@ -411,7 +419,15 @@ func (h *browserSurfaceHub) enqueueSurfaceFrame(tabID, version uint64, frame pen
 	queue, dropped := trimSurfaceFrames(append(queue, frame), keep)
 	h.pendingFrames[tabID] = queue
 	var wake func()
-	if fastRepaint && h.waitForFrame && h.requestPaint != nil {
+	if needsSceneRebuild {
+		// Force a full view rebuild via flushPendingFramesMain so SharedIOSurface /
+		// SharedBGRA dimensions and child ui.Image's OpImage.Src always update
+		// atomically in the same frame (preventing 1-frame UV stretch/smear flicker
+		// inside MyGo's repaintParts fast path).
+		h.cancelPaceTimerLocked()
+		h.waitForFrame = false
+		h.heldForPace = false
+	} else if fastRepaint && h.waitForFrame && h.requestPaint != nil {
 		period := h.targetFramePeriodLocked()
 		minGap := period * 2 / 3
 		elapsed := now.Sub(h.lastPresentAt)
@@ -787,7 +803,45 @@ func (h *browserSurfaceHub) drainPendingFrames() {
 	}
 }
 
+// frameNeedsSceneRebuildLocked reports whether presenting fr changes the
+// mounted ui.Image child (mounting, unmounting, or changing texture dimensions)
+// and therefore requires a full view rebuild rather than an in-place repaintParts.
+func (h *browserSurfaceHub) frameNeedsSceneRebuildLocked(tabID uint64, fr pendingSurfaceFrame) bool {
+	hasTex := h.displayedHasTex[tabID]
+	if fr.texture.Handle != 0 {
+		if !hasTex {
+			return true
+		}
+		sz := h.displayedTexSize[tabID]
+		return sz[0] != fr.texture.Width || sz[1] != fr.texture.Height
+	}
+	return hasTex
+}
+
+func (h *browserSurfaceHub) nextBuildGen(tabID uint64) uint64 {
+	if h == nil || tabID == 0 {
+		return 0
+	}
+	if h.buildGen == nil {
+		h.buildGen = make(map[uint64]uint64)
+	}
+	gen := h.buildGen[tabID] + 1
+	h.buildGen[tabID] = gen
+	return gen
+}
+
+func (h *browserSurfaceHub) isCurrentBuildGen(tabID, gen uint64) bool {
+	if h == nil || tabID == 0 {
+		return true
+	}
+	return h.buildGen[tabID] == gen
+}
+
 func (h *browserSurfaceHub) drainForDraw(tabID uint64) (keepAnimating bool, needViewRebuild bool) {
+	return h.drainForDrawMode(tabID, true, false)
+}
+
+func (h *browserSurfaceHub) drainForDrawMode(tabID uint64, inFullBuild, canDeferRebuild bool) (keepAnimating bool, needViewRebuild bool) {
 	if h == nil || tabID == 0 {
 		return false, false
 	}
@@ -801,6 +855,36 @@ func (h *browserSurfaceHub) drainForDraw(tabID uint64) (keepAnimating bool, need
 	queue, dropped := trimSurfaceFrames(h.pendingFrames[tabID], depth)
 	var fr pendingSurfaceFrame
 	hasFrame := len(queue) > 0
+	if hasFrame && canDeferRebuild {
+		// Never mutate GPU texture dimensions inside repaintParts() (where
+		// child ui.Image does not re-emit OpImage.Src), and never swap between
+		// GPU texture and CPU bitmap while the current build's child tree is
+		// already fixed. Defer to flushPendingFramesMain before the next s.view().
+		first, latest := queue[0], queue[len(queue)-1]
+		deferFrame := false
+		if !inFullBuild && (h.frameNeedsSceneRebuildLocked(tabID, first) || h.frameNeedsSceneRebuildLocked(tabID, latest)) {
+			deferFrame = true
+		} else if (first.texture.Handle == 0 || latest.texture.Handle == 0) && h.displayedHasTex[tabID] {
+			deferFrame = true
+		} else if (first.texture.Handle != 0 || latest.texture.Handle != 0) && !h.displayedHasTex[tabID] {
+			deferFrame = true
+		}
+		if deferFrame {
+			var extra []pendingSurfaceFrame
+			queue, extra = trimSurfaceFrames(queue, 1)
+			dropped = append(dropped, extra...)
+			h.pendingFrames[tabID] = queue
+			h.cancelPaceTimerLocked()
+			h.repaintArmed = false
+			h.waitForFrame = false
+			h.heldForPace = false
+			scheduleFlush := !h.flushQueued
+			h.flushQueued = true
+			h.mu.Unlock()
+			recycleSurfaceFrames(dropped)
+			return false, scheduleFlush
+		}
+	}
 	period := h.targetFramePeriodLocked()
 	if hasFrame && h.requestPaint != nil && queue[0].texture.Handle != 0 && len(queue) < depth && period > 0 && !h.lastPresentAt.IsZero() {
 		// Hold a bunched frame if an unrelated early repaint (or odd 500 Hz
@@ -900,7 +984,11 @@ func (h *browserSurfaceHub) updateTextureMain(tabID uint64, fr pendingSurfaceFra
 	if h.displayedRecycles == nil {
 		h.displayedRecycles = make(map[uint64]func())
 	}
-	img, inPlace := updateBrowserTexture(h.textures[tabID], fr.texture)
+	updateFn := h.updateTextureFn
+	if updateFn == nil {
+		updateFn = updateBrowserTexture
+	}
+	img, inPlace := updateFn(h.textures[tabID], fr.texture)
 	if img == nil {
 		if fr.texture.Fallback != nil {
 			fr.texture.Fallback()
@@ -915,6 +1003,20 @@ func (h *browserSurfaceHub) updateTextureMain(tabID uint64, fr pendingSurfaceFra
 	delete(h.bitmaps, tabID)
 	h.frameScales[tabID] = fr.scale
 	h.displayedRecycles[tabID] = fr.recycle
+	tw, th := fr.texture.Width, fr.texture.Height
+	if iw, ih := ui.ImageSize(img); iw > 0 && ih > 0 {
+		tw, th = int(iw), int(ih)
+	}
+	h.mu.Lock()
+	if h.displayedTexSize == nil {
+		h.displayedTexSize = make(map[uint64][2]int)
+	}
+	if h.displayedHasTex == nil {
+		h.displayedHasTex = make(map[uint64]bool)
+	}
+	h.displayedTexSize[tabID] = [2]int{tw, th}
+	h.displayedHasTex[tabID] = true
+	h.mu.Unlock()
 	if prev != nil {
 		prev()
 	}
@@ -950,6 +1052,10 @@ func (h *browserSurfaceHub) updateBitmapMainWithRecycle(tabID uint64, frameScale
 	prevRecycle := h.displayedRecycles[tabID]
 	_, hadTex := h.textures[tabID]
 	delete(h.textures, tabID)
+	h.mu.Lock()
+	delete(h.displayedHasTex, tabID)
+	delete(h.displayedTexSize, tabID)
+	h.mu.Unlock()
 	h.frameScales[tabID] = frameScale
 	if bm := h.bitmaps[tabID]; bm != nil {
 		bm.Update(img)
@@ -986,12 +1092,15 @@ func (h *browserSurfaceHub) dropTab(tabID uint64) {
 	delete(h.bitmaps, tabID)
 	delete(h.textures, tabID)
 	delete(h.frameScales, tabID)
+	delete(h.buildGen, tabID)
 	if prev := h.displayedRecycles[tabID]; prev != nil {
 		delete(h.displayedRecycles, tabID)
 		prev()
 	}
 	var dropped []pendingSurfaceFrame
 	h.mu.Lock()
+	delete(h.displayedHasTex, tabID)
+	delete(h.displayedTexSize, tabID)
 	if pending, ok := h.pendingFrames[tabID]; ok {
 		dropped = pending
 		delete(h.pendingFrames, tabID)
@@ -1125,7 +1234,7 @@ func (h *browserSurfaceHub) sendResize(tabID uint64, wPt, hPt, scale float32) {
 		return
 	}
 	h.lastResize[tabID] = key
-	h.lastResizeAt[tabID] = time.Now()
+	h.lastResizeAt[tabID] = h.now()
 	h.retryCount[tabID] = 0
 	h.mu.Unlock()
 
@@ -1139,28 +1248,34 @@ func (h *browserSurfaceHub) sendResize(tabID uint64, wPt, hPt, scale float32) {
 }
 
 // retryResizeIfStale re-dispatches a resize when a rendered frame's dimensions
-// still do not match the live viewport after 250ms (e.g. tab wake or reconnect).
-func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale float32) {
+// still do not match the live viewport after 250ms (e.g. tab wake, reconnect,
+// or dropped frame). It returns the remaining delay until the next retry check
+// so callers can arm painter.After on static pages.
+func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale float32) time.Duration {
 	if h == nil || tabID == 0 || wPt < 1 || hPt < 1 {
-		return
+		return 0
 	}
 	if scale <= 0 {
 		scale = 1
 	}
-	now := time.Now()
+	const retryInterval = 250 * time.Millisecond
+	const maxRetries = 6
+	now := h.now()
 	h.mu.Lock()
 	conn := h.conn
 	if conn == nil {
 		h.mu.Unlock()
-		return
+		return 0
 	}
-	if lastAt, ok := h.lastResizeAt[tabID]; ok && now.Sub(lastAt) < 250*time.Millisecond {
+	if h.retryCount[tabID] >= maxRetries {
 		h.mu.Unlock()
-		return
+		return 0
 	}
-	if h.retryCount[tabID] >= 6 {
-		h.mu.Unlock()
-		return
+	if lastAt, ok := h.lastResizeAt[tabID]; ok {
+		if rem := retryInterval - now.Sub(lastAt); rem > 0 {
+			h.mu.Unlock()
+			return rem
+		}
 	}
 	key := [3]int32{
 		int32(math.Round(float64(wPt))),
@@ -1170,6 +1285,7 @@ func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale flo
 	h.lastResize[tabID] = key
 	h.lastResizeAt[tabID] = now
 	h.retryCount[tabID]++
+	more := h.retryCount[tabID] < maxRetries
 	h.mu.Unlock()
 
 	_ = conn.Send(browser.HostMsg{
@@ -1179,6 +1295,10 @@ func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale flo
 		HeightPt: float32(key[1]),
 		Scale:    scale,
 	})
+	if more {
+		return retryInterval
+	}
+	return 0
 }
 
 // computeBrowserSurfacePaint determines the source/destination rects for painting a
@@ -1603,17 +1723,30 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 		return false
 	})
 
+	buildGen := hub.nextBuildGen(tabID)
+	freshBuild := true
 	box.Draw(func(painter *ui.Painter, r ui.Rect) {
 		if hub == nil {
 			return
 		}
+		// Ignore draw callbacks invoked on MyGo transition exit ghosts from an
+		// earlier frame so a leaving copy can never overwrite surfaceRect or
+		// send stale viewport dimensions back to CEF.
+		if !hub.isCurrentBuildGen(tabID, buildGen) {
+			return
+		}
+		inFullBuild := freshBuild
+		freshBuild = false
+		canDeferRebuild := s != nil && s.win != nil
 		hub.recordSurfaceBox(tabID, r)
-		keepAnimating, needViewRebuild := hub.drainForDraw(tabID)
+		keepAnimating, needViewRebuild := hub.drainForDrawMode(tabID, inFullBuild, canDeferRebuild)
 		if keepAnimating {
 			hub.schedulePaint(painter, tabID)
 		}
 		if needViewRebuild && s != nil {
-			s.postSafe(func() {})
+			if !s.postSafe(hub.flushPendingFramesMain) {
+				hub.drainPendingFrames()
+			}
 		}
 		scale := painter.Scale()
 		if scale <= 0 {
@@ -1623,7 +1756,9 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 		if tex := hub.textures[tabID]; tex != nil {
 			w, h := ui.ImageSize(tex)
 			if _, _, matched := computeBrowserSurfacePaint(int(w), int(h), hub.frameScales[tabID], r.W, r.H, scale); !matched {
-				hub.retryResizeIfStale(tabID, r.W, r.H, scale)
+				if nextRetry := hub.retryResizeIfStale(tabID, r.W, r.H, scale); nextRetry > 0 {
+					painter.After(nextRetry)
+				}
 			}
 			return
 		}
@@ -1637,7 +1772,9 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 		}
 		src, dst, matched := computeBrowserSurfacePaint(bw, bh, frameScale, r.W, r.H, scale)
 		if !matched {
-			hub.retryResizeIfStale(tabID, r.W, r.H, scale)
+			if nextRetry := hub.retryResizeIfStale(tabID, r.W, r.H, scale); nextRetry > 0 {
+				painter.After(nextRetry)
+			}
 		}
 		if src.W <= 0 || src.H <= 0 || dst.W <= 0 || dst.H <= 0 {
 			return

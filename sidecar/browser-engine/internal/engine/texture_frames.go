@@ -50,6 +50,16 @@ func (r *textureRing) hasFree() bool {
 	return r.hasFreeExcluding(0)
 }
 
+func (r *textureRing) hasWritable(writable func(uintptr) bool) bool {
+	for i := range r.slots {
+		slot := &r.slots[i]
+		if slot.frame == 0 && (slot.handle == 0 || writable == nil || writable(slot.handle)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *textureRing) hasFreeExcluding(skipMask uint32) bool {
 	for i := range r.slots {
 		if skipMask&(1<<uint(i)) == 0 && r.slots[i].frame == 0 {
@@ -149,6 +159,7 @@ func (r *textureRing) clear() {
 
 type acceleratedSource interface {
 	adapterLUID() string
+	slotWritable(handle uintptr) bool
 	publish(info uintptr, peer output.TextureSurface, ring *textureRing, frameID uint64) (*textureSlot, error)
 	pixels(info uintptr, paint func(bgra []byte, w, h int)) error
 	close()

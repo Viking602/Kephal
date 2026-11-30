@@ -2,6 +2,7 @@ package machframe
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -10,11 +11,23 @@ import (
 )
 
 const (
-	complexMessage = 0x80000000
-	copySend       = 19
-	portSend       = 17
-	messageID      = 0x56545846
+	complexMessage    = 0x80000000
+	copySend          = 19
+	portSend          = 17
+	messageID         = 0x56545846
+	portLimitsInfo    = 1 // MACH_PORT_LIMITS_INFO
+	portLimitsCount   = 1 // MACH_PORT_LIMITS_INFO_COUNT
+	portQueueLimit    = 64
+	machSendTimedOut  = 0x10000004 // MACH_SEND_TIMED_OUT
 )
+
+// ErrQueueFull reports transient Mach port backpressure when the receiver has
+// not yet drained queued surface descriptors.
+var ErrQueueFull = errors.New("browser IOSurface Mach queue full")
+
+type portLimits struct {
+	qlimit uint32
+}
 
 type message struct {
 	bits, size, remote, local, voucher, id uint32
@@ -30,6 +43,7 @@ var api struct {
 	task, bootstrap uint32
 	special         func(uint32, int32, *uint32) int32
 	allocate        func(uint32, int32, *uint32) int32
+	setAttributes   func(uint32, uint32, int32, unsafe.Pointer, uint32) int32
 	deallocate      func(uint32, uint32) int32
 	destroy         func(uint32, uint32) int32
 	register        func(uint32, string, uint32, uint64) int32
@@ -69,6 +83,7 @@ func Available() bool {
 		}{
 			{system, "task_get_special_port", &api.special},
 			{system, "mach_port_allocate", &api.allocate},
+			{system, "mach_port_set_attributes", &api.setAttributes},
 			{system, "mach_port_deallocate", &api.deallocate},
 			{system, "mach_port_destroy", &api.destroy},
 			{system, "bootstrap_register2", &api.register},
@@ -100,11 +115,16 @@ func Listen() (*Listener, error) {
 	if !Available() {
 		return nil, fmt.Errorf("Mach surface transport unavailable")
 	}
-	name := "dev.vortex.browser." + rand.Text()
+	name := "dev.kephal.browser." + rand.Text()
 	var port uint32
 	if status := api.allocate(api.task, 1, &port); status != 0 {
 		return nil, fmt.Errorf("allocate Mach receive right: %d", status)
 	}
+	// Raise the kernel queue limit above MACH_PORT_QLIMIT_DEFAULT (5) so
+	// 120 Hz ProMotion resize/scroll bursts never drop frames or trigger CPU
+	// readback fallback before the GUI socket reader drains the port.
+	limits := portLimits{qlimit: portQueueLimit}
+	_ = api.setAttributes(api.task, port, portLimitsInfo, unsafe.Pointer(&limits), portLimitsCount)
 	if status := api.register(api.bootstrap, name, port, 0); status != 0 {
 		api.destroy(api.task, port)
 		return nil, fmt.Errorf("register browser Mach endpoint: %d", status)
@@ -172,6 +192,9 @@ func (s Sender) Send(surface uintptr, slot, frame uint64) error {
 	m.size = uint32(unsafe.Sizeof(m))
 	const sendNonblocking = 1 | 0x10
 	if status := api.msg(unsafe.Pointer(&m), sendNonblocking, m.size, 0, 0, 0, 0); status != 0 {
+		if uint32(status) == machSendTimedOut {
+			return fmt.Errorf("send browser IOSurface: %w", ErrQueueFull)
+		}
 		return fmt.Errorf("send browser IOSurface: %d", status)
 	}
 	return nil

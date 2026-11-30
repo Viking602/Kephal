@@ -1205,11 +1205,11 @@ func (s *desktop) collectTurnTraceStats(rows []timelineRow, turnChanges *domain.
 }
 
 // subagentsForWorkRow returns the subagents relevant to a work header or interrupted bar.
-// Whole-turn bars report the full run's subagents; interleaved segment bars only report
-// subagents that belong to that segment so chips never duplicate across segments.
+// Whole-turn bars and the newest live bar report the full run. Other segment
+// bars report the subagents that belong to their own steps.
 func (s *desktop) subagentsForWorkRow(history []domain.Entry, parentRuntime string, row timelineRow) ([]subagentPanelItem, []satOrbSpec) {
 	items, sats := s.collectSubagentsForRun(history, row.runID, parentRuntime)
-	if !row.isSegment || len(items) == 0 {
+	if !row.isSegment || row.showTurnSubagents || len(items) == 0 {
 		return items, sats
 	}
 	want := make(map[string]struct{}, 4)

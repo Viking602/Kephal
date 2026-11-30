@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	EngineBundleName = "Vortex Browser Engine"
-	EngineBinRel     = "vortex-browser-engine.exe"
+	EngineBundleName       = "Kephal Browser Engine"
+	LegacyEngineBundleName = "Vortex Browser Engine"
+	EngineBinRel           = "kephal-browser-engine.exe"
+	LegacyEngineBinRel     = "vortex-browser-engine.exe"
 )
 
 // EngineSocketPath returns the per-dataDir private AF_UNIX socket path for the browser engine.
@@ -106,5 +108,17 @@ func VerifyEngineTrust(bundleDir, expectedPublisher string) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func prepareInstalledEngineBundle(bundleDir, version, enginesRoot string) error {
+	_ = bundleDir
+	_ = version
+	_ = enginesRoot
+	return nil
+}
+
+func platformExtraEnv(bundleDir string) []string {
+	_ = bundleDir
 	return nil
 }

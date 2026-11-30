@@ -40,6 +40,116 @@ TARGET_KEY="darwin-${TARGET_ARCH}"
   GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -o "$MACOS_DIR/$BIN_NAME" ./cmd/vortex
 )
 
+# Bundle the built-in browser runtime (Kephal Browser Engine.app + Spotify CEF 158) inside
+# Contents/Helpers so the built-in browser works out of the box immediately after install
+# without asking the user to download a browser runtime.
+BUNDLED_HELPERS=()
+if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
+  CEF_FULL_VERSION="158.0.6+g23f1736+chromium-158.0.8127.89"
+  CHROMIUM_BUILD="158.0.8127.89"
+  ENGINE_REV="$(sed -n 's/^const EngineRevision = \([0-9]*\)/\1/p' "$ROOT/internal/browser/protocol.go")"
+  ENGINE_VER="${CHROMIUM_BUILD}.${ENGINE_REV:-1}"
+  case "$TARGET_ARCH" in
+    arm64)
+      CEF_PLATFORM="macosarm64"
+      CEF_SHA1="63faae7ccd6a497430c06d26b17c4cac20dca387"
+      ;;
+    amd64)
+      CEF_PLATFORM="macosx64"
+      CEF_SHA1="49f270a76788af4ff8d5d6de05b1adf22377108c"
+      ;;
+    *)
+      echo "error: unsupported macOS arch for CEF: $TARGET_ARCH" >&2
+      exit 1
+      ;;
+  esac
+
+  CEF_CACHE_DIR="$HOME/Library/Caches/kephal/cef/${CEF_FULL_VERSION}/${CEF_PLATFORM}"
+  CEF_FW_CACHE="$CEF_CACHE_DIR/Chromium Embedded Framework.framework"
+  if [[ ! -f "$CEF_FW_CACHE/Chromium Embedded Framework" ]]; then
+    mkdir -p "$CEF_CACHE_DIR"
+    EXISTING_FW=""
+    for cand in \
+      "$HOME/.vortex/browser-engine"/*/Kephal\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework \
+      "$HOME/.vortex/browser-engine"/*/Vortex\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework; do
+      if [[ -f "$cand/Chromium Embedded Framework" ]]; then
+        EXISTING_FW="$cand"
+        break
+      fi
+    done
+    if [[ -n "$EXISTING_FW" ]]; then
+      echo "Reusing cached CEF framework from $EXISTING_FW..."
+      cp -R "$EXISTING_FW" "$CEF_FW_CACHE"
+    else
+      ARCHIVE_NAME="cef_binary_${CEF_FULL_VERSION}_${CEF_PLATFORM}_minimal.tar.bz2"
+      URL_NAME="${ARCHIVE_NAME//+/%2B}"
+      TMP_CEF="$(mktemp -d "$CEF_CACHE_DIR/.unpack.XXXXXX")"
+      echo "Downloading Spotify CEF ${CEF_FULL_VERSION} (${CEF_PLATFORM})..."
+      curl -fsSL --retry 3 --retry-delay 1 -o "$TMP_CEF/$ARCHIVE_NAME" "https://cef-builds.spotifycdn.com/$URL_NAME"
+      GOT_SHA1="$(shasum -a 1 "$TMP_CEF/$ARCHIVE_NAME" | awk '{print tolower($1)}')"
+      if [[ "$GOT_SHA1" != "$CEF_SHA1" ]]; then
+        rm -rf "$TMP_CEF"
+        echo "error: CEF SHA-1 mismatch: got $GOT_SHA1, want $CEF_SHA1" >&2
+        exit 1
+      fi
+      tar -xjf "$TMP_CEF/$ARCHIVE_NAME" -C "$TMP_CEF"
+      mv "$TMP_CEF/${ARCHIVE_NAME%.tar.bz2}/Release/Chromium Embedded Framework.framework" "$CEF_FW_CACHE"
+      rm -rf "$TMP_CEF"
+    fi
+  fi
+
+  HELPERS_DIR="$CONTENTS/Helpers"
+  BR_APP="$HELPERS_DIR/Kephal Browser Engine.app"
+  mkdir -p "$BR_APP/Contents/MacOS" "$BR_APP/Contents/Frameworks" "$BR_APP/Contents/Resources"
+
+  TMP_HELPER_BIN="$(mktemp "${TMPDIR:-/tmp}/kephal-browser-helper.XXXXXX")"
+  (
+    cd "$ROOT/sidecar/browser-engine"
+    CGO_ENABLED=0 GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" \
+      go build -trimpath -ldflags '-s -w' -o "$BR_APP/Contents/MacOS/kephal-browser-engine" ./cmd/vortex-browser-engine
+    CGO_ENABLED=0 GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" \
+      go build -trimpath -ldflags '-s -w' -o "$TMP_HELPER_BIN" ./cmd/vortex-browser-engine-helper
+  )
+
+  cat > "$BR_APP/Contents/Info.plist" <<BRPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>kephal-browser-engine</string>
+  <key>CFBundleIdentifier</key><string>dev.kephal.browser-engine</string>
+  <key>CFBundleName</key><string>Kephal Browser Engine</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>${ENGINE_VER}</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+BRPLIST
+
+  cp -cR "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/" 2>/dev/null || cp -R "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/"
+  for PAIR in ":helper" " (GPU):helper.gpu" " (Renderer):helper.renderer" " (Plugin):helper.plugin" " (Alerts):helper.alerts"; do
+    SUFFIX="${PAIR%%:*}"
+    ID_SUFFIX="${PAIR##*:}"
+    HNAME="Kephal Browser Engine Helper${SUFFIX}"
+    HAPP="$BR_APP/Contents/Frameworks/${HNAME}.app"
+    mkdir -p "$HAPP/Contents/MacOS"
+    cp -f "$TMP_HELPER_BIN" "$HAPP/Contents/MacOS/$HNAME"
+    chmod 0755 "$HAPP/Contents/MacOS/$HNAME"
+    cat > "$HAPP/Contents/Info.plist" <<HPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>${HNAME}</string>
+  <key>CFBundleIdentifier</key><string>dev.kephal.browser-engine.${ID_SUFFIX}</string>
+  <key>CFBundleName</key><string>${HNAME}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+HPLIST
+    BUNDLED_HELPERS+=("$HAPP")
+  done
+  rm -f "$TMP_HELPER_BIN"
+  xattr -dr com.apple.quarantine "$BR_APP" >/dev/null 2>&1 || true
+fi
+
 # Bundle native libraries declared by MyGo plugins (e.g. libghostty-vt.dylib)
 # into Contents/Resources, where mygo.App.Path(mygo.PathResources) resolves them.
 sha256_file() {
@@ -167,7 +277,22 @@ if command -v codesign >/dev/null 2>&1; then
       codesign --force --sign - "$native_file" >/dev/null
     done
   fi
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null
+  if [[ ${#BUNDLED_HELPERS[@]} -gt 0 ]]; then
+    CEF_FW="$CONTENTS/Helpers/Kephal Browser Engine.app/Contents/Frameworks/Chromium Embedded Framework.framework"
+    if [[ -d "$CEF_FW/Libraries" ]]; then
+      for cef_lib in "$CEF_FW/Libraries"/*.dylib; do
+        [[ -f "$cef_lib" ]] && codesign --force --sign - "$cef_lib" >/dev/null
+      done
+    fi
+    if [[ -d "$CEF_FW" ]]; then
+      codesign --force --sign - "$CEF_FW" >/dev/null
+    fi
+    for helper_app in "${BUNDLED_HELPERS[@]}"; do
+      codesign --force --sign - "$helper_app" >/dev/null
+    done
+    codesign --force --sign - "$CONTENTS/Helpers/Kephal Browser Engine.app" >/dev/null
+  fi
+  codesign --force --sign - "$APP_DIR" >/dev/null
 fi
 
 # Refresh macOS LaunchServices / Finder icon cache for this bundle.

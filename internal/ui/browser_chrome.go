@@ -39,6 +39,10 @@ func (s *desktop) ensureBrowserSynced(t domain.Thread, v *browserView) {
 		s.refreshBrowserState(t.ID, v)
 		return
 	}
+	// The engine can stay ready when the GUI's separate surface connection is lost.
+	if v.loaded && s.ctx != nil && v.engine.Status == browser.EngineReady && v.engine.SocketPath != "" {
+		s.browserSurface.syncConnect(s.ctx, v.engine.SocketPath, true, s.postSafe)
+	}
 	// Poll periodically while downloading/extracting/connecting so progress bar updates smoothly.
 	if (v.engine.Status == browser.EngineDownloading ||
 		v.engine.Status == browser.EngineVerifying ||
@@ -93,6 +97,12 @@ func (s *desktop) refreshBrowserState(threadID string, v *browserView) {
 			v.loaded = true
 			v.engine = resp.Engine
 			v.tabs = resp.Tabs
+			for tabID, closePreview := range v.previewClosers {
+				if _, ok := v.tab(tabID); !ok {
+					closePreview()
+					delete(v.previewClosers, tabID)
+				}
+			}
 			if len(v.tabs) > 0 {
 				v.autoOpenedDefault = true
 			}
@@ -107,6 +117,7 @@ func (s *desktop) refreshBrowserState(threadID string, v *browserView) {
 				v.prewarmed = true
 				s.ensureBrowserEngine(threadID, v)
 			}
+			s.openReadyLocalPreviews(threadID, v)
 			// Materialize the default 1st "New Tab" once the engine is ready so the tab
 			// shown on screen is immediately backed by a real tab (and clicking "+" adds Tab 2).
 			if resp.Engine.Status == browser.EngineReady && len(v.tabs) == 0 && !v.autoOpenedDefault && v.openingTabs == 0 {
@@ -200,7 +211,14 @@ func (s *desktop) syncBrowserVisibility(visibleTabID uint64) {
 }
 
 func (s *desktop) openBrowserTab(threadID string, v *browserView, rawURL string, private bool) {
+	s.openBrowserTabWithPreview(threadID, v, rawURL, private, nil)
+}
+
+func (s *desktop) openBrowserTabWithPreview(threadID string, v *browserView, rawURL string, private bool, closePreview func()) {
 	if !s.connected || s.ctx == nil {
+		if closePreview != nil {
+			closePreview()
+		}
 		return
 	}
 	target := strings.TrimSpace(rawURL)
@@ -226,8 +244,17 @@ func (s *desktop) openBrowserTab(threadID string, v *browserView, rawURL string,
 				v.openingTabs--
 			}
 			if err != nil {
+				if closePreview != nil {
+					closePreview()
+				}
 				s.pushErrorToast(err.Error())
 				return
+			}
+			if closePreview != nil {
+				if v.previewClosers == nil {
+					v.previewClosers = make(map[uint64]func())
+				}
+				v.previewClosers[rec.Snapshot.TabID] = closePreview
 			}
 			if s.browserSurface != nil {
 				s.browserSurface.clearLastResize(rec.Snapshot.TabID)
@@ -346,6 +373,10 @@ func (s *desktop) closeBrowserTab(threadID string, v *browserView, tabID uint64)
 			if err != nil {
 				s.pushErrorToast(err.Error())
 				return
+			}
+			if closePreview := v.previewClosers[tabID]; closePreview != nil {
+				closePreview()
+				delete(v.previewClosers, tabID)
 			}
 			if s.browserSurface != nil {
 				s.browserSurface.dropTab(tabID)
@@ -1212,9 +1243,9 @@ func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v 
 			})
 
 			ui.Column(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, s.tr("Embedded Browser Engine")).
+				ui.Text(c, s.tr("Built-in Browser")).
 					FontSize(15).FontWeight(630).TextColor(p.Text).TextAlign(ui.Center)
-				ui.Text(c, s.tr("Out-of-process Chromium runtime with zero-copy shared frames & AI Accessibility Tree.")).
+				ui.Text(c, s.tr("Preview local apps and web pages right in this workspace, with optional agent assistance.")).
 					FontSize(12).LineHeight(1.55).TextColor(p.TextMuted).TextAlign(ui.Center).MaxWidth(308)
 			})
 
@@ -1229,7 +1260,7 @@ func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v 
 				}
 				ui.Column(c).FillWidth().Gap(7).Padding(4, 2).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-						ui.Text(c, s.tr("Downloading browser engine…")).FontSize(11.5).FontWeight(560).TextColor(p.Text)
+						ui.Text(c, s.tr("Preparing browser component…")).FontSize(11.5).FontWeight(560).TextColor(p.Text)
 						ui.Spacer(c)
 						if inst.TotalBytes > 0 {
 							ui.Text(c, fmt.Sprintf("%.1f / %.1f MB · %d%%",
@@ -1258,20 +1289,20 @@ func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v 
 				ui.Row(c).Padding(7, 12).Gap(7).Radius(9).AlignItems(ui.Center).
 					Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
 					ui.Icon(c, kubai.ShieldCheck()).FontSize(13).TextColor(p.Accent)
-					ui.Text(c, s.tr("Extracting and verifying Chromium runtime…")).FontSize(11.5).FontWeight(560).TextColor(p.Accent)
+					ui.Text(c, s.tr("Verifying browser component…")).FontSize(11.5).FontWeight(560).TextColor(p.Accent)
 				})
 
 			case browser.EngineConnecting:
 				ui.Row(c).Padding(7, 12).Gap(7).Radius(9).AlignItems(ui.Center).
 					Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
 					ui.Icon(c, kubai.Globe()).FontSize(13).TextColor(p.Accent)
-					ui.Text(c, s.tr("Starting browser engine sidecar…")).FontSize(11.5).FontWeight(560).TextColor(p.Accent)
+					ui.Text(c, s.tr("Starting built-in browser…")).FontSize(11.5).FontWeight(560).TextColor(p.Accent)
 				})
 
 			case browser.EngineFailed:
 				errMsg := strings.TrimSpace(inst.Error)
 				if errMsg == "" {
-					errMsg = s.tr("Browser engine failed to start or install.")
+					errMsg = s.tr("Unable to start the built-in browser. Please try again.")
 				}
 				ui.Row(c).FillWidth().Padding(8, 10).Gap(7).Radius(9).AlignItems(ui.Start).
 					Background(p.DangerSurface.Alpha(0.8)).Border(1, p.Danger.Alpha(0.28)).Children(func() {
@@ -1282,9 +1313,9 @@ func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v 
 
 			ui.Row(c).Gap(8).Margin(4, 0, 0, 0).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 				if st == browser.EngineNotInstalled || st == browser.EngineFailed {
-					label := s.tr("Install Browser Engine")
+					label := s.tr("Install Browser Component")
 					if st == browser.EngineFailed {
-						label = s.tr("Retry Install")
+						label = s.tr("Retry")
 					}
 					priBtn := ui.ButtonBase(c.Key("browser-install-btn")).Label(label).
 						Height(34).Padding(0, 18).Gap(6).Radius(17).AlignItems(ui.Center).
@@ -1297,7 +1328,7 @@ func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v 
 				}
 			})
 
-			ui.Text(c, s.tr("Portable Chromium · Resumable download · Isolated from system browser")).
+			ui.Text(c, s.tr("Session-isolated · Keeps your system browser untouched")).
 				FontSize(10.5).LineHeight(1.45).TextColor(p.TextSubtle.Alpha(0.8)).TextAlign(ui.Center).MaxWidth(308)
 		})
 	})

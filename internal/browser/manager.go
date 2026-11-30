@@ -308,7 +308,7 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 		m.status = EngineNotInstalled
 		m.lastErr = err.Error()
 		m.mu.Unlock()
-		return fmt.Errorf("browser engine is not installed (set VORTEX_BROWSER_ENGINE_BIN or install via Browser panel): %w", err)
+		return fmt.Errorf("built-in browser component is unavailable: %w", err)
 	}
 
 	if useInProc && !eng.Override && eng.CEFDir != "" {

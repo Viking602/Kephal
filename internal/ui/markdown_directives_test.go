@@ -34,8 +34,8 @@ func TestNormalizeMarkdownDirectivesCodexFileCitation(t *testing.T) {
 	if fileIconForPath(parsed.Path) != fileIconSheet {
 		t.Fatalf("expected spreadsheet icon for .xlsx path %q", parsed.Path)
 	}
-	if !isExternalOpenFilePath(parsed.Path) {
-		t.Fatalf("expected .xlsx to open with OS default app instead of text workspace viewer")
+	if !isBinaryFileFormat(parsed.Path) {
+		t.Fatal("expected .xlsx to be treated as a binary file format")
 	}
 
 	cases := []struct {

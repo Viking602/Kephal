@@ -54,7 +54,10 @@ func ResolveCEFDir() string {
 			filepath.Join(dir, "Release"),
 		}
 		if runtime.GOOS == "darwin" {
-			candidates = append(candidates, filepath.Join(dir, "..", "Frameworks"))
+			candidates = append(candidates,
+				filepath.Join(dir, "..", "Frameworks"),
+				filepath.Join(dir, "..", "..", ".."),
+			)
 		}
 		for _, c := range candidates {
 			if HasLibrary(c) {
@@ -366,10 +369,24 @@ func Initialize(opts InitOptions) (*Lib, error) {
 	settings.CachePath = cacheS
 	settings.LogFile = logS
 
-	var subS, resS, locS StringUTF16
+	var subS, fwS, mbS, resS, locS StringUTF16
 	if opts.SubprocessPath != "" {
 		subS = l.ToCEFString(opts.SubprocessPath)
 		settings.BrowserSubprocessPath = subS
+	}
+	if runtime.GOOS == "darwin" {
+		if strings.HasSuffix(l.resolvedDir, ".framework") {
+			fwS = l.ToCEFString(l.resolvedDir)
+			settings.FrameworkDirPath = fwS
+		}
+		if exe, eerr := os.Executable(); eerr == nil {
+			contentsDir := filepath.Dir(filepath.Dir(exe))
+			appBundle := filepath.Dir(contentsDir)
+			if filepath.Base(contentsDir) == "Contents" && strings.HasSuffix(appBundle, ".app") {
+				mbS = l.ToCEFString(appBundle)
+				settings.MainBundlePath = mbS
+			}
+		}
 	}
 	if resDir, locDir := platformResourceDirs(l.resolvedDir); resDir != "" {
 		resS = l.ToCEFString(resDir)
@@ -392,6 +409,8 @@ func Initialize(opts InitOptions) (*Lib, error) {
 	l.ClearCEFString(&cacheS)
 	l.ClearCEFString(&logS)
 	l.ClearCEFString(&subS)
+	l.ClearCEFString(&fwS)
+	l.ClearCEFString(&mbS)
 	l.ClearCEFString(&resS)
 	l.ClearCEFString(&locS)
 

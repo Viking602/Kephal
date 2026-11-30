@@ -175,3 +175,48 @@ func TestVortexSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveWorkBarShowsSubagentsFromEarlierSegment(t *testing.T) {
+	now := time.Now().UTC()
+	s := nebulaDemoDesktop("dark")
+	s.prefs.Language = "en"
+	s.snapshot.Approvals = nil
+	thread := s.snapshot.Threads[0]
+	s.selected = thread.ID
+	const runID = "run-background-delegate"
+	s.snapshot.Runs = []domain.Run{
+		{ID: runID, ThreadID: thread.ID, Kind: "agent", State: domain.Running, CreatedAt: now.Add(-10 * time.Second), StartedAt: now.Add(-10 * time.Second)},
+	}
+	const subEntryID = "vsub-background"
+	v := &sessionView{expanded: map[string]bool{}, history: []domain.Entry{
+		{Seq: 1, ID: "input", RunID: runID, Kind: "input", Text: "Check the app"},
+		{Seq: 2, ID: subEntryID, RunID: runID, Kind: "tool", Title: "vortex:subagent", Status: "inProgress", Text: `{"subagentId":"background","executorAgent":"codex","title":"Review in background","background":true}`},
+		{Seq: 3, ID: "reasoning", RunID: runID, Kind: "reasoning", Text: "Continue with local changes", Status: "completed"},
+		{Seq: 4, ID: "test", RunID: runID, Kind: "tool", Title: "Shell · npm test", Status: "inProgress"},
+	}}
+	s.sessions[thread.ID] = v
+	rows := s.buildTimelineRows(thread.ID, v.history)
+	var latest timelineRow
+	for _, row := range rows {
+		if row.kind == timelineRowWorkHeader && row.isLive {
+			latest = row
+		}
+	}
+	if latest.key != workSegmentKey(runID, 1) {
+		t.Fatalf("latest live bar = %q, want second tool segment", latest.key)
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		s.v1LiveWorkBar(c, resolvePalette(s.prefs.Theme, true, c.Preferences()), thread, v, latest)
+	}, 1000, 360)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if !tt.HasText("1 subagent") {
+		t.Fatalf("latest bar is missing the background subagent chip: %v", tt.Texts())
+	}
+	if err := tt.Click("Toggle subagents panel"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.subagentPanelOpen || s.selectedSubagentID != subEntryID {
+		t.Fatalf("panel open = %v, selected subagent = %q", s.subagentPanelOpen, s.selectedSubagentID)
+	}
+}

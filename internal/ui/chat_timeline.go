@@ -52,6 +52,8 @@ type timelineRow struct {
 	parallelIndex  int
 	traceStats     turnTraceStats
 	usage          *domain.UsageMetrics
+
+	showTurnSubagents bool
 }
 
 type timelineCache struct {
@@ -758,6 +760,14 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 						tailAfter:      tailAfter,
 						startedAt:      startedAt,
 					})
+				}
+			}
+			// The newest live bar stays relevant while the parent moves on to
+			// another tool segment and a delegated task continues in the background.
+			for j := len(liveItems) - 1; j >= 0; j-- {
+				if liveItems[j].kind == timelineRowWorkHeader && liveItems[j].isLive {
+					liveItems[j].showTurnSubagents = true
+					break
 				}
 			}
 			out = append(out, liveItems...)

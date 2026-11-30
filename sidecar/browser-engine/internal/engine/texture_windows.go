@@ -9,7 +9,6 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"vortex-browser-engine/internal/cef"
 	"vortex-browser-engine/internal/output"
 )
 
@@ -73,19 +72,8 @@ type d3dBox struct {
 	left, top, front, right, bottom, back uint32
 }
 
-// The prefix of cef_accelerated_paint_info_t on Windows, through extra.content_rect.
-type cefD3DPaintInfo struct {
-	size   uintptr
-	handle uintptr
-	format int32
-	extra  struct {
-		size      uintptr
-		timestamp uint64
-		codedSize cef.Size
-		visible   cef.Rect
-		content   cef.Rect
-	}
-}
+// cefD3DPaintInfo aliases the shared CEF 158 accelerated paint info prefix.
+type cefD3DPaintInfo = cefAcceleratedPaintInfo
 
 type cefD3D struct {
 	device, device1, context, context4, fence uintptr
@@ -173,6 +161,8 @@ func queryDeviceAdapterLUID(device uintptr) string {
 
 func (d *cefD3D) adapterLUID() string { return d.luid }
 
+func (d *cefD3D) slotWritable(uintptr) bool { return true }
+
 func (d *cefD3D) close() {
 	if d.event != 0 {
 		_ = windows.CloseHandle(d.event)
@@ -201,27 +191,6 @@ func (d *cefD3D) open(info uintptr) (uintptr, d3dTextureDesc, image.Rectangle, e
 		return 0, desc, image.Rectangle{}, fmt.Errorf("unsupported CEF texture description: %+v", desc)
 	}
 	return src, desc, paint.contentArea(desc.width, desc.height), nil
-}
-
-// CEF can letterbox the captured page into a new texture while its compositor
-// catches up to a viewport resize. Copy the page area so those bars never reach the GUI.
-func (p *cefD3DPaintInfo) contentArea(width, height uint32) image.Rectangle {
-	bounds := image.Rect(0, 0, int(width), int(height))
-	if p.size < unsafe.Sizeof(*p) || p.extra.size < unsafe.Sizeof(p.extra) {
-		return bounds
-	}
-	area := func(r cef.Rect) image.Rectangle {
-		x, y := int(r.X), int(r.Y)
-		return image.Rectangle{Min: image.Pt(x, y), Max: image.Pt(x+int(r.Width), y+int(r.Height))}
-	}
-	visible := area(p.extra.visible).Intersect(bounds)
-	if visible.Empty() {
-		visible = bounds
-	}
-	if content := area(p.extra.content).Intersect(visible); !content.Empty() {
-		return content
-	}
-	return visible
 }
 
 func (d *cefD3D) copyPaintArea(dst, src uintptr, desc d3dTextureDesc, area image.Rectangle) {

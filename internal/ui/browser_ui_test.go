@@ -267,8 +267,8 @@ func TestInteractiveBrowserChromeLayoutAndNoChecks(t *testing.T) {
 	settleFrames(t, tester, 600*time.Millisecond)
 
 	// 1. Setup card renders without the deleted Web Checks button or mode toggle
-	if !tester.HasText("Embedded Browser Engine") || !tester.HasText("Install Browser Engine") {
-		t.Fatalf("expected browser engine onboarding card, visible: %v", tester.Texts())
+	if !tester.HasText("Built-in Browser") || !tester.HasText("Install Browser Component") {
+		t.Fatalf("expected built-in browser fallback card, visible: %v", tester.Texts())
 	}
 	for _, forbidden := range []string{"Open Web Checks", "Browser check", "Run browser check", "Checks"} {
 		if tester.HasText(forbidden) {
@@ -284,8 +284,8 @@ func TestInteractiveBrowserChromeLayoutAndNoChecks(t *testing.T) {
 		TotalBytes:      200 * 1024 * 1024,
 	}
 	settleFrames(t, tester, 400*time.Millisecond)
-	if !tester.HasText("Downloading browser engine…") {
-		t.Fatalf("expected downloading progress label, visible: %v", tester.Texts())
+	if !tester.HasText("Preparing browser component…") {
+		t.Fatalf("expected preparing progress label, visible: %v", tester.Texts())
 	}
 	saveOptionalBrowserShot(t, tester, "06_setup_downloading.png")
 
