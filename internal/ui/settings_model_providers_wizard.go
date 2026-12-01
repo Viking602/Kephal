@@ -2,12 +2,10 @@ package ui
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/field"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"vortex/internal/app"
@@ -15,7 +13,7 @@ import (
 	"vortex/internal/ui/kubai"
 )
 
-// --- 3-Step Add Provider Wizard ---
+// --- 3-Step Add Provider Wizard (Unified Kephal Liquid Glass Language) ---
 
 func (s *desktop) openAddProviderWizard() {
 	s.mp.wizardOpen = true
@@ -31,6 +29,7 @@ func (s *desktop) openAddProviderWizard() {
 	s.mp.wizNewHdrKey = ""
 	s.mp.wizNewHdrVal = ""
 	s.mp.wizShowKey = true
+	s.mp.modelAgentPopOpen = false
 	if s.connected && s.ctx != nil && !s.mp.magpieDetecting {
 		s.detectLocalMagpieAsync()
 	}
@@ -95,6 +94,7 @@ func (s *desktop) closeAddProviderWizard() {
 	s.mp.wizFetchErr = ""
 	s.mp.wizModelScope = ""
 	s.mp.wizHeadersOpen = false
+	s.mp.modelAgentPopOpen = false
 }
 
 func (s *desktop) startWizardStep2FromPreset(pre domain.CustomProviderPreset) {
@@ -128,6 +128,7 @@ func (s *desktop) startWizardStep2(prov domain.CustomModelProvider) {
 	s.mp.wizFetchID++
 	s.mp.wizHeadersOpen = false
 	s.mp.wizShowKey = true
+	s.mp.modelAgentPopOpen = false
 }
 
 func (s *desktop) advanceWizardToStep3() {
@@ -143,6 +144,7 @@ func (s *desktop) advanceWizardToStep3() {
 	s.mp.wizModelScope = ""
 	s.mp.wizFetchErr = ""
 	s.mp.wizModelList = ui.ListState{}
+	s.mp.modelAgentPopOpen = false
 	s.fetchWizardModels(s.mp.wizDraft)
 }
 
@@ -187,10 +189,20 @@ func (s *desktop) addAndSaveModelProvider(prov domain.CustomModelProvider) {
 	if prov.ID == "" {
 		prov.ID = s.nextUniqueProviderID(prov.Name)
 	}
+	isLocalMagpie := domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie &&
+		strings.EqualFold(domain.MagpieBaseRootURL(prov.BaseURL), s.defaultMagpieBaseURL())
 	s.settingsDraft.ModelProviders = append(s.settingsDraft.ModelProviders, prov)
+	if isLocalMagpie {
+		on := true
+		s.settingsDraft.AutoSyncLocalMagpie = &on
+	}
 	s.selectModelProvider(prov.ID)
 	next := s.runtimeSettings.Clone()
 	next.ModelProviders = append(next.ModelProviders, prov)
+	if isLocalMagpie {
+		on := true
+		next.AutoSyncLocalMagpie = &on
+	}
 	s.saveModelProviderSettings(next, false)
 }
 
@@ -201,9 +213,13 @@ func (s *desktop) settingsAddProviderWizard(c *ui.Context, p palette, narrow boo
 	}
 	eligibleCnt := len(domain.CustomProviderRuntimes())
 
-	s.settingsFlatGroup(c, p, s.tr("Add provider wizard"), func() {
-		ui.Row(c).FillWidth().Padding(12, 16).Gap(10).AlignItems(ui.Center).Wrap().
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+	// Top Stepper Bar Card
+	ui.Column(c.Key("mp-wizard-stepper-wrap")).FillWidth().Gap(8).Children(func() {
+		ui.Text(c, s.tr("Add provider wizard")).FontSize(12).FontWeight(620).TextColor(p.TextSubtle).Padding(0, 4)
+
+		ui.Row(c.Key("mp-wizard-stepper")).FillWidth().Padding(11, 16).Gap(8).Radius(14).AlignItems(ui.Center).Wrap().
+			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 			steps := []string{
 				s.tr("1. Choose provider"),
 				s.tr("2. Connect & test"),
@@ -213,6 +229,9 @@ func (s *desktop) settingsAddProviderWizard(c *ui.Context, p palette, narrow boo
 				stIdx := i + 1
 				active := stIdx == step
 				done := stIdx < step
+				if i > 0 {
+					ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(p.TextSubtle.Alpha(0.55)).Shrink(0)
+				}
 				bg := settingsGlassTrackBg(p)
 				bd := p.BorderSubtle
 				fg := p.TextSubtle
@@ -225,27 +244,41 @@ func (s *desktop) settingsAddProviderWizard(c *ui.Context, p palette, narrow boo
 					bd = p.Success.Alpha(0.32)
 					fg = p.Success
 				}
-				ui.Row(c).Height(24).Padding(0, 10).Gap(5).Radius(999).AlignItems(ui.Center).
-					Background(bg).Border(1, bd).Children(func() {
+				renderStepContent := func() {
 					if done {
-						ui.Icon(c, kubai.Check()).FontSize(11).TextColor(fg)
+						ui.Icon(c, kubai.Check()).FontSize(11).TextColor(fg).Shrink(0)
 					}
-					emphasizedText(c, lbl, 11.5, 520, fg, active || done).SingleLine()
-				})
+					ui.Text(c, lbl).FontSize(12).FontWeight(560).TextColor(fg).SingleLine()
+				}
+				if done {
+					stepBtn := ui.ButtonBase(c.Key(fmt.Sprintf("mp-wiz-step-%d", stIdx))).Label(lbl).
+						Height(26).Padding(0, 11).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(bg).Border(1, bd).Cursor(ui.CursorPointer).Transition(p.Transition)
+					if stepBtn.Hovered() {
+						stepBtn.BorderColor(p.Success.Alpha(0.55))
+					}
+					stepBtn.Children(renderStepContent).OnClick(func() {
+						s.mp.wizardStep = stIdx
+					})
+				} else {
+					ui.Row(c.Key(fmt.Sprintf("mp-wiz-step-%d", stIdx))).
+						Height(26).Padding(0, 11).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
+						Background(bg).Border(1, bd).Children(renderStepContent)
+				}
 			}
 			ui.Spacer(c)
-			ui.Text(c, fmt.Sprintf(s.tr("%d compatible agents"), eligibleCnt)).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+			ui.Text(c, fmt.Sprintf(s.tr("%d compatible agents"), eligibleCnt)).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 		})
-
-		switch step {
-		case 1:
-			s.renderWizardStep1(c, p, narrow)
-		case 2:
-			s.renderWizardStep2(c, p, narrow)
-		case 3:
-			s.renderWizardStep3(c, p, narrow)
-		}
 	})
+
+	switch step {
+	case 1:
+		s.renderWizardStep1(c, p, narrow)
+	case 2:
+		s.renderWizardStep2(c, p, narrow)
+	case 3:
+		s.renderWizardStep3(c, p, narrow)
+	}
 }
 
 func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
@@ -272,28 +305,38 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 				s.selectModelProvider(builtinCodexProviderID)
 			},
 			renderFn: func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
-					runtimeLogoTinted(c, "openai", 18, p.Text)
-					ui.Text(c, "OpenAI (Codex)").FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+					tone := ""
 					if codexLoggedIn {
-						s.renderConnectedStatusPill(c, p, true, s.tr("Use local account"))
-					} else {
-						s.renderConnectedStatusPill(c, p, false, s.tr("Codex not signed in"))
+						tone = "success"
 					}
-				})
-				sub := s.tr("Sign in with Codex CLI (`codex login`) to enable automatic bridging.")
-				if codexLoggedIn {
-					sub = s.tr("Reuses ~/.codex/auth.json dynamically via local loopback proxy for synced runtimes.")
-					if codexAcc.Email != "" {
-						sub = codexAcc.Email + " · " + sub
-					}
-				}
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, sub).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-					agentTileBadge(c, "codex", p.Dark, 14, false)
-					for _, sid := range syncedIDs {
-						agentTileBadge(c, sid, p.Dark, 14, false)
-					}
+					s.mpBrandTile(c, p, "openai", 34, tone)
+					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
+							ui.Text(c, "OpenAI (Codex)").FontSize(13.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							if codexLoggedIn {
+								s.mpStatusDotPill(c, p, "ok", s.tr("Use local account"))
+							} else {
+								s.mpStatusDotPill(c, p, "muted", s.tr("Codex not signed in"))
+							}
+						})
+						sub := s.tr("Sign in with Codex CLI (`codex login`) to enable automatic bridging.")
+						if codexLoggedIn {
+							sub = s.tr("Reuses ~/.codex/auth.json dynamically via local loopback proxy for synced runtimes.")
+							if codexAcc.Email != "" {
+								sub = codexAcc.Email + " · " + sub
+							}
+						}
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+							ui.Text(c, sub).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+								runtimeLogo(c, "codex", 13)
+								for _, sid := range syncedIDs {
+									runtimeLogo(c, sid, 13)
+								}
+							})
+						})
+					})
 				})
 			},
 		})
@@ -303,169 +346,187 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 		label:   s.tr("Magpie (Local Gateway)"),
 		onClick: s.openDetectedMagpieWizard,
 		renderFn: func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
-				runtimeLogoTinted(c, "magpie", 18, p.Text)
-				ui.Text(c, s.tr("Magpie (Local Gateway)")).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				switch {
-				case s.mp.magpieDetecting:
-					s.renderConnectedStatusPill(c, p, false, s.tr("Probing"))
-				case magpieSt != nil && magpieSt.Running:
-					lbl := s.tr("Running")
-					if magpieSt.Version != "" {
-						lbl = fmt.Sprintf("%s · v%s", lbl, magpieSt.Version)
+			mRunning := magpieSt != nil && magpieSt.Running && magpieSt.Error == ""
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				tone := ""
+				if mRunning {
+					tone = "success"
+				}
+				s.mpBrandTile(c, p, "magpie", 34, tone)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
+						ui.Text(c, s.tr("Magpie (Local Gateway)")).FontSize(13.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						switch {
+						case s.mp.magpieDetecting:
+							s.mpStatusDotPill(c, p, "accent", s.tr("Probing"))
+						case mRunning:
+							lbl := s.tr("Running")
+							if magpieSt.Version != "" {
+								lbl = fmt.Sprintf("%s · v%s", lbl, magpieSt.Version)
+							}
+							s.mpStatusDotPill(c, p, "ok", lbl)
+						case magpieSt != nil && magpieSt.Installed:
+							s.mpStatusDotPill(c, p, "warn", s.tr("Installed"))
+						default:
+							s.mpStatusDotPill(c, p, "muted", s.tr("Not running"))
+						}
+					})
+					var sub string
+					baseAddr := s.defaultMagpieBaseURL()
+					switch {
+					case mRunning:
+						if magpieSt.GroupCount > 0 {
+							sub = fmt.Sprintf(s.tr("%d models (%d groups)"), magpieSt.ModelCount, magpieSt.GroupCount) + " · " + baseAddr
+						} else {
+							sub = fmt.Sprintf(s.tr("%d models ready on %s"), magpieSt.ModelCount, baseAddr)
+						}
+					case magpieSt != nil && magpieSt.Installed:
+						sub = fmt.Sprintf(s.tr("Gateway configured (%s) — start Magpie to fetch models"), baseAddr)
+					default:
+						sub = s.tr("Local AI gateway on port 3425 unifying OpenAI Responses, Chat, Anthropic & Gemini.")
 					}
-					s.renderConnectedStatusPill(c, p, true, lbl)
-				case magpieSt != nil && magpieSt.Installed:
-					s.renderConnectedStatusPill(c, p, false, s.tr("Installed"))
-				default:
-					s.renderConnectedStatusPill(c, p, false, s.tr("Not running"))
-				}
-			})
-			var sub string
-			baseAddr := s.defaultMagpieBaseURL()
-			switch {
-			case magpieSt != nil && magpieSt.Running:
-				if magpieSt.GroupCount > 0 {
-					sub = fmt.Sprintf(s.tr("%d models (%d groups)"), magpieSt.ModelCount, magpieSt.GroupCount) + " · " + baseAddr
-				} else {
-					sub = fmt.Sprintf(s.tr("%d models ready on %s"), magpieSt.ModelCount, baseAddr)
-				}
-			case magpieSt != nil && magpieSt.Installed:
-				sub = fmt.Sprintf(s.tr("Gateway configured (%s) — start Magpie to fetch models"), baseAddr)
-			default:
-				sub = s.tr("Local AI gateway on port 3425 unifying OpenAI Responses, Chat, Anthropic & Gemini.")
-			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, sub).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				for _, rt := range magpieAgents {
-					agentTileBadge(c, rt, p.Dark, 14, false)
-				}
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, sub).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+							for _, rt := range magpieAgents {
+								runtimeLogo(c, rt, 13)
+							}
+						})
+					})
+				})
 			})
 		},
 	})
 
-	ui.Column(c).FillWidth().Padding(14, 16).Gap(14).Children(func() {
-		if len(detectedCards) > 0 {
-			detCols := min(len(detectedCards), 2)
-			if narrow {
-				detCols = 1
-			}
-			ui.Column(c).FillWidth().Gap(7).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, s.tr("Detected on this device")).FontSize(12).FontWeight(620).TextColor(p.TextSubtle)
-					ui.Spacer(c)
-					if s.connected && s.ctx != nil {
-						settingsGlassButton(c, p, "mp-wiz-redetect-magpie", s.tr("Re-detect"), kubai.RefreshCw(), true, s.mp.magpieDetecting, false, func() {
-							s.detectLocalMagpieAsync()
-						})
-					}
-				})
-				ui.Column(c.Key("mp-wiz-detected-grid")).FillWidth().Gap(8).Children(func() {
-					for rowStart := 0; rowStart < len(detectedCards); rowStart += detCols {
-						rowEnd := min(rowStart+detCols, len(detectedCards))
-						ui.Row(c).FillWidth().Gap(8).Children(func() {
-							for _, dc := range detectedCards[rowStart:rowEnd] {
-								item := dc
-								detBtn := ui.ButtonBase(c.Key(item.key)).Label(item.label).
-									Grow(1).Basis(0).MinWidth(0).Height(78).
-									Padding(10, 12).Gap(6).Radius(10).Column().
-									AlignItems(ui.Stretch).Justify(ui.SpaceBetween).Cursor(ui.CursorPointer).Transition(p.Transition)
-								if detBtn.Hovered() {
-									detBtn.Background(settingsGlassControlBg(p, true)).Border(1, p.Accent.Alpha(0.45))
-								} else {
-									detBtn.Background(settingsGlassTint(p, 0.52, 0.44)).Border(1, p.Border)
-								}
-								detBtn.Children(item.renderFn).OnClick(item.onClick)
-							}
-							for pad := rowEnd - rowStart; pad < detCols; pad++ {
-								ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(78)
-							}
-						})
-					}
-				})
-			})
+	// 1. Detected on this device card
+	if len(detectedCards) > 0 {
+		const detCardH float32 = 76
+		detCols := min(len(detectedCards), 2)
+		if narrow {
+			detCols = 1
 		}
-
-		// Categorized Preset Grids
-		renderPresetGroup := func(title, subtitle string, filter func(domain.CustomProviderPreset) bool) {
-			var items []domain.CustomProviderPreset
-			for _, pre := range presets {
-				if filter(pre) {
-					items = append(items, pre)
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(0, 4).Children(func() {
+				ui.Text(c, s.tr("Detected on this device")).FontSize(12).FontWeight(620).TextColor(p.TextSubtle)
+				ui.Spacer(c)
+				if s.connected && s.ctx != nil {
+					settingsGlassButton(c, p, "mp-wiz-redetect-magpie", s.tr("Re-detect"), kubai.RefreshCw(), true, s.mp.magpieDetecting, false, func() {
+						s.detectLocalMagpieAsync()
+					})
 				}
+			})
+			ui.Column(c.Key("mp-wiz-detected-grid")).FillWidth().Padding(14, 16).Gap(10).Radius(14).Clip().
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
+				for rowStart := 0; rowStart < len(detectedCards); rowStart += detCols {
+					rowEnd := min(rowStart+detCols, len(detectedCards))
+					ui.Row(c).FillWidth().Gap(10).Children(func() {
+						for _, dc := range detectedCards[rowStart:rowEnd] {
+							item := dc
+							detBtn := ui.ButtonBase(c.Key(item.key)).Label(item.label).
+								Grow(1).Basis(0).MinWidth(0).Height(detCardH).
+								Padding(0, 14).Radius(11).AlignItems(ui.Center).Justify(ui.Start).
+								Cursor(ui.CursorPointer).Transition(p.Transition)
+							if detBtn.Hovered() {
+								detBtn.Background(settingsGlassHoverBg(p)).Border(1.5, p.Accent.Alpha(0.55))
+							} else {
+								detBtn.Background(settingsGlassTint(p, 0.36, 0.28)).Border(1.5, p.BorderSubtle)
+							}
+							detBtn.Children(item.renderFn).OnClick(item.onClick)
+						}
+						for pad := rowEnd - rowStart; pad < detCols; pad++ {
+							ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(detCardH).Padding(0, 14).Border(1.5, ui.Transparent)
+						}
+					})
+				}
+			})
+		})
+	}
+
+	// 2–4. Categorized Preset Cards (separate modular frosted cards with pixel-aligned columns)
+	const presetCardH float32 = 68
+	renderPresetGroup := func(title, subtitle string, filter func(domain.CustomProviderPreset) bool) {
+		var items []domain.CustomProviderPreset
+		for _, pre := range presets {
+			if filter(pre) {
+				items = append(items, pre)
 			}
-			if len(items) == 0 {
-				return
-			}
-			cols := 3
-			if narrow {
-				cols = 2
-			}
-			ui.Column(c).FillWidth().Gap(7).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, title).FontSize(12).FontWeight(620).TextColor(p.TextSubtle)
-					if subtitle != "" {
-						ui.Text(c, subtitle).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-					}
-				})
-				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					for rowStart := 0; rowStart < len(items); rowStart += cols {
-						rowEnd := min(rowStart+cols, len(items))
-						ui.Row(c).FillWidth().Gap(8).Children(func() {
-							for _, pre := range items[rowStart:rowEnd] {
-								preset := pre
-								btn := ui.ButtonBase(c.Key("mp-preset-"+preset.ID)).Label(preset.Name).
-									Grow(1).Basis(0).MinWidth(0).Height(72).
-									Padding(10, 12).Gap(10).Radius(10).
-									AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-								if btn.Hovered() {
-									btn.Background(settingsGlassControlBg(p, true)).Border(1, p.Accent.Alpha(0.45))
-								} else {
-									btn.Background(settingsGlassTint(p, 0.52, 0.44)).Border(1, p.Border)
-								}
-								btn.Children(func() {
-									runtimeLogoTinted(c, preset.ID, 20, p.Text)
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										ui.Text(c, s.tr(preset.Name)).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
-										ui.Row(c).Gap(4).AlignItems(ui.Center).Clip().Children(func() {
-											ui.Text(c, providerProtocolShortLabelFor(s, preset.API)).FontSize(10).FontWeight(550).TextColor(p.TextMuted).
-												Padding(1, 5).Radius(4).Background(settingsGlassTrackBg(p)).SingleLine().Shrink(0)
+		}
+		if len(items) == 0 {
+			return
+		}
+		cols := 3
+		if narrow {
+			cols = 2
+		}
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(0, 4).Wrap().Children(func() {
+				ui.Text(c, title).FontSize(12).FontWeight(620).TextColor(p.TextSubtle)
+				if subtitle != "" {
+					ui.Text(c, subtitle).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.82)).SingleLine().Ellipsis("…")
+				}
+			})
+			ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Radius(14).Clip().
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
+				for rowStart := 0; rowStart < len(items); rowStart += cols {
+					rowEnd := min(rowStart+cols, len(items))
+					ui.Row(c).FillWidth().Gap(10).Children(func() {
+						for _, pre := range items[rowStart:rowEnd] {
+							preset := pre
+							btn := ui.ButtonBase(c.Key("mp-preset-"+preset.ID)).Label(preset.Name).
+								Grow(1).Basis(0).MinWidth(0).Height(presetCardH).
+								Padding(0, 13).Gap(11).Radius(11).
+								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+							if btn.Hovered() {
+								btn.Background(settingsGlassHoverBg(p)).Border(1.5, p.Accent.Alpha(0.55))
+							} else {
+								btn.Background(settingsGlassTint(p, 0.36, 0.28)).Border(1.5, p.BorderSubtle)
+							}
+							btn.Children(func() {
+								s.mpBrandTile(c, p, preset.ID, 34, "")
+								ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+									ui.Text(c, s.tr(preset.Name)).FontSize(13).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
+									ui.Row(c).Gap(6).AlignItems(ui.Center).Clip().Children(func() {
+										s.mpQuietBadge(c, p, providerProtocolShortLabelFor(s, preset.API), false, false)
+										ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 											for _, rt := range preset.DefaultAgents {
-												agentTileBadge(c, rt, p.Dark, 14, false)
+												runtimeLogo(c, rt, 12)
 											}
 										})
 									})
-								}).OnClick(func() {
-									s.startWizardStep2FromPreset(preset)
 								})
-							}
-							for pad := rowEnd - rowStart; pad < cols; pad++ {
-								ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(72)
-							}
-						})
-					}
-				})
+							}).OnClick(func() {
+								s.startWizardStep2FromPreset(preset)
+							})
+						}
+						// Exact padding & border on spacers keeps columns 100% aligned across rows
+						for pad := rowEnd - rowStart; pad < cols; pad++ {
+							ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(presetCardH).Padding(0, 13).Border(1.5, ui.Transparent)
+						}
+					})
+				}
 			})
-		}
+		})
+	}
 
-		renderPresetGroup(
-			s.tr("Anthropic Protocol Providers"),
-			s.tr("Works with Claude Code, Pi & DimAgent"),
-			func(pre domain.CustomProviderPreset) bool { return pre.Category == "anthropic" },
-		)
-		renderPresetGroup(
-			s.tr("API Key Providers"),
-			s.tr("OpenAI Responses, Chat Completions & Gemini"),
-			func(pre domain.CustomProviderPreset) bool { return pre.Category == "openai" },
-		)
-		renderPresetGroup(
-			s.tr("Local & Custom Endpoints"),
-			s.tr("Magpie gateway, Ollama & custom compatible URLs"),
-			func(pre domain.CustomProviderPreset) bool {
-				return pre.Category == "gateway" || pre.Category == "local"
-			},
-		)
-	})
+	renderPresetGroup(
+		s.tr("Anthropic Protocol Providers"),
+		s.tr("Works with Claude Code, Pi & DimAgent"),
+		func(pre domain.CustomProviderPreset) bool { return pre.Category == "anthropic" },
+	)
+	renderPresetGroup(
+		s.tr("API Key Providers"),
+		s.tr("OpenAI Responses, Chat Completions & Gemini"),
+		func(pre domain.CustomProviderPreset) bool { return pre.Category == "openai" },
+	)
+	renderPresetGroup(
+		s.tr("Local & Custom Endpoints"),
+		s.tr("Magpie gateway, Ollama & custom compatible URLs"),
+		func(pre domain.CustomProviderPreset) bool {
+			return pre.Category == "gateway" || pre.Category == "local"
+		},
+	)
 }
 
 func (s *desktop) renderWizardStep2(c *ui.Context, p palette, narrow bool) {
@@ -474,88 +535,110 @@ func (s *desktop) renderWizardStep2(c *ui.Context, p palette, narrow bool) {
 	prov.API = api
 	prov.Agents = domain.NormalizeCustomProviderAgents(api, prov.Agents)
 
-	ui.Column(c).FillWidth().Padding(14, 16).Gap(12).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			runtimeLogoTinted(c, prov.ID, 22, p.Text)
-			ui.Text(c, prov.Name).FontSize(14).FontWeight(630).TextColor(p.Text).Grow(1).MinWidth(0)
+	s.settingsFlatGroup(c, p, "", func() {
+		// Header Row
+		ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+			s.mpBrandTile(c, p, prov.ID, 38, "")
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, prov.Name).FontSize(15).FontWeight(650).TextColor(p.Text).SingleLine().Ellipsis("…")
+				ui.Text(c, providerProtocolFullLabel(api)).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+			})
 			settingsGlassButton(c, p, "mp-wiz-back-1", s.tr("Back"), kubai.ArrowLeft(), true, false, false, func() {
 				s.mp.wizardStep = 1
 			})
 		})
 
-		s.renderProtocolSegmentedControl(c, p, "mp-wiz-proto", api, func(nextAPI domain.ProviderAPI) {
-			prov.API = nextAPI
-			prov.Agents = domain.NormalizeCustomProviderAgents(nextAPI, prov.Agents)
-			if nextAPI == domain.ProviderAPIMagpie {
-				curURL := strings.TrimSpace(prov.BaseURL)
-				if curURL == "" || curURL == "https://api.example.com/v1" || curURL == "https://api.example.com" {
-					prov.BaseURL = s.defaultMagpieBaseURL()
+		// Row A: API Protocol
+		protoRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(16).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+		if narrow {
+			protoRow.Column().AlignItems(ui.Stretch)
+		}
+		protoRow.Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+				ui.Text(c, s.tr("API protocol")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
+				preview := computeProviderEndpointPreview(api, prov.BaseURL)
+				if preview == "" {
+					preview = providerProtocolFullLabel(api)
 				}
-			}
+				ui.Text(c, preview).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+			})
+			s.renderProtocolSegmentedControl(c, p, "mp-wiz-proto", api, func(nextAPI domain.ProviderAPI) {
+				prov.API = nextAPI
+				prov.Agents = domain.NormalizeCustomProviderAgents(nextAPI, prov.Agents)
+				if nextAPI == domain.ProviderAPIMagpie {
+					curURL := strings.TrimSpace(prov.BaseURL)
+					if curURL == "" || curURL == "https://api.example.com/v1" || curURL == "https://api.example.com" {
+						prov.BaseURL = s.defaultMagpieBaseURL()
+					}
+				}
+			})
 		})
 
-		s.renderProviderAgentsSelector(c, p, "mp-wiz-agent", api, prov.Agents, func(nextAgents []string) {
+		// Row B: Execution Agents
+		s.renderProviderAgentsRow(c, p, "mp-wiz-agent", api, prov.Agents, narrow, func(nextAgents []string) {
 			prov.Agents = domain.NormalizeCustomProviderAgents(api, nextAgents)
 		})
 
-		nameCol := func() {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-				ui.Text(c, s.tr("Provider name")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
-				field.Input(c.Key("mp-wiz-name"), &prov.Name, field.InputProps{Placeholder: "DeepSeek", Size: ltheme.Middle}).FillWidth()
-			})
-		}
-		urlPh := "https://api.openai.com/v1"
-		switch api {
-		case domain.ProviderAPIMagpie:
-			urlPh = "http://127.0.0.1:3425"
-		case domain.ProviderAPIAnthropic:
-			urlPh = "https://api.anthropic.com"
-		case domain.ProviderAPIGoogle:
-			urlPh = "https://generativelanguage.googleapis.com/v1beta"
-		}
-		urlCol := func() {
-			ui.Column(c).Grow(2).MinWidth(0).Gap(4).Children(func() {
-				ui.Text(c, s.tr("Base URL")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
-				field.Input(c.Key("mp-wiz-url"), &prov.BaseURL, field.InputProps{Placeholder: urlPh, Size: ltheme.Middle}).FillWidth()
-			})
-		}
-		if narrow {
-			nameCol()
-			urlCol()
-		} else {
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+		// Row C: Name, Base URL, API Key
+		ui.Column(c).FillWidth().Padding(14, 18).Gap(12).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+			nameCol := func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
+					ui.Text(c, s.tr("Provider name")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
+					s.mpGlassTextField(c, p, "mp-wiz-name", &prov.Name, "DeepSeek", false, 34)
+				})
+			}
+			urlPh := "https://api.openai.com/v1"
+			switch api {
+			case domain.ProviderAPIMagpie:
+				urlPh = "http://127.0.0.1:3425"
+			case domain.ProviderAPIAnthropic:
+				urlPh = "https://api.anthropic.com"
+			case domain.ProviderAPIGoogle:
+				urlPh = "https://generativelanguage.googleapis.com/v1beta"
+			}
+			urlCol := func() {
+				ui.Column(c).Grow(2).MinWidth(0).Gap(5).Children(func() {
+					ui.Text(c, s.tr("Base URL")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
+					s.mpGlassTextField(c, p, "mp-wiz-url", &prov.BaseURL, urlPh, true, 34)
+				})
+			}
+			if narrow {
 				nameCol()
 				urlCol()
-			})
-		}
-
-		if preview := computeProviderEndpointPreview(api, prov.BaseURL); preview != "" {
-			ui.Row(c).FillWidth().Padding(5, 9).Gap(6).Radius(7).AlignItems(ui.Center).
-				Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-				ui.Icon(c, kubai.Globe()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-				ui.Text(c, preview).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			})
-		}
-
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, s.tr("API Key")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
-			field.Input(c.Key("mp-wiz-key"), &prov.APIKey, field.InputProps{
-				Placeholder: s.apiKeyPlaceholder(api),
-				Size:        ltheme.Middle,
-			}).FillWidth()
-			if api == domain.ProviderAPIMagpie {
-				ui.Text(c, s.tr("Kephal automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).
-					FontSize(11).TextColor(p.TextSubtle)
+			} else {
+				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
+					nameCol()
+					urlCol()
+				})
 			}
+
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, s.tr("API Key")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
+				s.mpGlassTextField(c, p, "mp-wiz-key", &prov.APIKey, s.apiKeyPlaceholder(api), true, 34)
+				if api == domain.ProviderAPIMagpie {
+					ui.Text(c, s.tr("Kephal automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).
+						FontSize(11.5).TextColor(p.TextSubtle)
+				}
+			})
 		})
 
-		s.renderCustomHeadersEditor(c, p, "mp-wiz-hdr", &prov.Headers, &s.mp.wizHeadersOpen, &s.mp.wizNewHdrKey, &s.mp.wizNewHdrVal)
+		// Row D: Collapsible Custom HTTP Headers
+		s.renderCustomHeadersRow(c, p, "mp-wiz-hdr", &prov.Headers, &s.mp.wizHeadersOpen, &s.mp.wizNewHdrKey, &s.mp.wizNewHdrVal)
 
 		if res := s.mp.wizTestResult; res != nil {
-			s.renderTestConnectionBanner(c, p, res)
+			ui.Box(c).FillWidth().Padding(0, 18, 12, 18).Children(func() {
+				s.renderTestConnectionBanner(c, p, res, func() {
+					s.mp.wizTestResult = nil
+				})
+			})
 		}
 
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		// Action Footer
+		ui.Row(c).FillWidth().Padding(12, 18).Gap(8).AlignItems(ui.Center).
+			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
 			settingsGlassButton(c, p, "mp-wiz-test", s.tr("Test connection"), kubai.Wifi(), true, s.mp.testing, strings.TrimSpace(prov.BaseURL) == "", func() {
 				s.testProviderConnectionRPC(*prov, true)
 			})
@@ -575,7 +658,6 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 	prov := &s.mp.wizDraft
 	api := domain.NormalizeProviderAPI(prov.API)
 	parentAgents := domain.NormalizeCustomProviderAgents(api, prov.Agents)
-	eligible := domain.CustomProviderRuntimes()
 	logoRT := firstLogoRuntimeForProvider(parentAgents)
 
 	enabledCnt := 0
@@ -589,11 +671,16 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 		}
 	}
 
-	ui.Column(c).FillWidth().Padding(14, 16).Gap(11).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Text(c, fmt.Sprintf("%s · %s", prov.Name, s.tr("Choose models"))).
-				FontSize(13.5).FontWeight(620).TextColor(p.Text)
-			ui.Spacer(c)
+	s.settingsFlatGroup(c, p, "", func() {
+		// Header Row
+		ui.Row(c).FillWidth().Padding(14, 18).Gap(10).AlignItems(ui.Center).Wrap().
+			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+			s.mpBrandTile(c, p, prov.ID, 34, "")
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s · %s", prov.Name, s.tr("Choose models"))).
+					FontSize(14.5).FontWeight(640).TextColor(p.Text).SingleLine().Ellipsis("…")
+				ui.Text(c, fmt.Sprintf(s.tr("%d selected"), enabledCnt)).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+			})
 			settingsGlassButton(c, p, "mp-wiz-back-2", s.tr("Back"), kubai.ArrowLeft(), true, false, false, func() {
 				s.mp.wizardStep = 2
 			})
@@ -603,27 +690,34 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 		})
 
 		if s.mp.wizFetchErr != "" {
-			ui.Row(c).FillWidth().Padding(8, 11).Gap(8).Radius(9).AlignItems(ui.Center).
-				Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.30)).Children(func() {
-				ui.Text(c, s.tr("Could not fetch remote model list — using recommended models instead:")+" "+s.mp.wizFetchErr).
-					FontSize(11.5).TextColor(p.Warning).Grow(1).MinWidth(0)
+			ui.Box(c).FillWidth().Padding(10, 18).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+				ui.Row(c).FillWidth().Padding(8, 11).Gap(8).Radius(9).AlignItems(ui.Center).
+					Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.30)).Children(func() {
+					ui.Text(c, s.tr("Could not fetch remote model list — using recommended models instead:")+" "+s.mp.wizFetchErr).
+						FontSize(11.5).TextColor(p.Warning).Grow(1).MinWidth(0)
+				})
 			})
 		}
 
-		ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-			field.Input(c.Key("mp-wiz-filter"), &s.mp.wizModelFilter, field.InputProps{
-				Placeholder: s.tr("Filter fetched models…"),
-				Size:        ltheme.Small,
-			}).Grow(1).MinWidth(120)
+		// Search & Filter Toolbar
+		ui.Row(c).FillWidth().Padding(12, 18).Gap(8).AlignItems(ui.Center).Wrap().
+			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+			ui.Box(c).Grow(1).MinWidth(180).Children(func() {
+				s.mpSearchBar(c, p, "mp-wiz-filter", &s.mp.wizModelFilter, s.tr("Filter fetched models…"), 30)
+			})
 			if groupCnt > 0 {
-				s.renderSmallTogglePill(c, p, "mp-wiz-scope-all", s.tr("All"), s.mp.wizModelScope == "", func() {
-					s.mp.wizModelScope = ""
-				})
-				s.renderSmallTogglePill(c, p, "mp-wiz-scope-grp", fmt.Sprintf("%s (%d)", s.tr("Groups"), groupCnt), s.mp.wizModelScope == "groups", func() {
-					if s.mp.wizModelScope == "groups" {
-						s.mp.wizModelScope = ""
-					} else {
+				activeScope := 0
+				if s.mp.wizModelScope == "groups" {
+					activeScope = 1
+				}
+				settingsGlassSegmented(c, p, "mp-wiz-scope", []string{
+					s.tr("All"),
+					fmt.Sprintf("%s (%d)", s.tr("Groups"), groupCnt),
+				}, activeScope, func(idx int) {
+					if idx == 1 {
 						s.mp.wizModelScope = "groups"
+					} else {
+						s.mp.wizModelScope = ""
 					}
 				})
 			}
@@ -633,14 +727,13 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 				if allOn {
 					lbl = s.tr("Deselect all")
 				}
-				settingsGlassButton(c, p, "mp-wiz-sel-all", lbl, nil, true, false, false, func() {
+				settingsGlassButton(c, p, "mp-wiz-sel-all", lbl, nil, false, false, false, func() {
 					next := !allOn
 					for i := range prov.Models {
 						prov.Models[i].Enabled = next
 					}
 				})
 			}
-			ui.Text(c, fmt.Sprintf(s.tr("%d selected"), enabledCnt)).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
 		})
 
 		q := strings.ToLower(strings.TrimSpace(s.mp.wizModelFilter))
@@ -655,50 +748,61 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 			if s.mp.wizFetching {
 				label = s.tr("Loading…")
 			}
-			ui.Text(c, label).FontSize(11.5).TextColor(p.TextSubtle).Padding(12, 6)
+			nebulaEmptyState(c, p, kubai.Layers(), label, "", "", nil)
 		} else {
+			const rowH float32 = 54
 			s.mp.wizModelList.Key = func(i int) any { return prov.Models[visible[i]].ID }
 			ui.List(c.Key("mp-wiz-models-scroll"), &s.mp.wizModelList, len(visible), func(i int) {
 				mIdx := visible[i]
 				m := prov.Models[mIdx]
 				effAgents := m.EffectiveAgents(*prov)
-				ui.Row(c.Key(fmt.Sprintf("mp-wiz-m-%d", mIdx))).FillWidth().Padding(7, 10).Gap(8).Radius(9).AlignItems(ui.Center).
-					Background(settingsGlassTint(p, 0.44, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+				row := ui.Row(c.Key(fmt.Sprintf("mp-wiz-m-%d", mIdx))).FillWidth().Height(rowH).
+					Padding(0, 18).Gap(12).AlignItems(ui.Center)
+				if i+1 < len(visible) {
+					row.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+				}
+				row.Children(func() {
 					nebulaToggleSwitch(c, p, fmt.Sprintf("mp-wiz-men-%d", mIdx), m.Name, m.Enabled, false, func(next bool) {
 						prov.Models[mIdx].Enabled = next
 					})
-					modelLogo(c, logoRT, prov.ID+"/"+m.ID, 15)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					s.mpModelIconTile(c, p, logoRT, prov.ID+"/"+m.ID)
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, m.Name).FontSize(12.5).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+							ui.Text(c, m.Name).FontSize(13).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 							if m.IsRoutingGroup() {
-								ui.Text(c, s.tr("Group")).FontSize(9.5).FontWeight(580).TextColor(p.Accent).
-									Padding(1, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
+								s.mpQuietBadge(c, p, s.tr("Group"), true, false)
 							}
 							if m.ContextWindow > 0 {
-								ui.Text(c, formatModelContextBadge(logoRT, domain.ModelInfo{
+								s.mpQuietBadge(c, p, formatModelContextBadge(logoRT, domain.ModelInfo{
 									ID:            m.ID,
 									ContextWindow: &domain.ContextWindowInfo{Default: m.ContextWindow},
-								})).Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).
-									Padding(1, 4).Radius(4).Background(settingsGlassTrackBg(p)).SingleLine().Shrink(0)
+								}), false, true)
 							}
 						})
-						ui.Text(c, m.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						ui.Text(c, m.ID).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 					})
-					for _, desc := range eligible {
-						rtID := desc.ID
-						allowed := slices.Contains(parentAgents, rtID) && domain.ProviderAPISupportsRuntime(api, rtID)
-						active := allowed && slices.Contains(effAgents, rtID)
-						s.renderCompactModelAgentChip(c, p, fmt.Sprintf("mp-wiz-mag-%d-%s", mIdx, rtID), rtID, active, !allowed, func() {
+					s.mpModelAgentScopePill(
+						c, p,
+						fmt.Sprintf("wiz-%d", mIdx),
+						api,
+						parentAgents,
+						effAgents,
+						len(m.Agents) > 0,
+						func(rtID string) {
 							prov.Models[mIdx].Agents = toggleAgentInOverride(api, effAgents, rtID)
-						})
-					}
+						},
+						func() {
+							prov.Models[mIdx].Agents = nil
+						},
+					)
 				})
-				ui.Box(c).Height(5)
-			}).FillWidth().Height(min(268, float32(len(visible)*51)))
+			}).FillWidth().Height(min(324, float32(len(visible))*rowH))
 		}
 
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		// Footer
+		ui.Row(c).FillWidth().Padding(12, 18).Gap(8).AlignItems(ui.Center).
+			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+			ui.Text(c, fmt.Sprintf(s.tr("%d selected"), enabledCnt)).FontSize(12).FontWeight(540).TextColor(p.TextMuted)
 			ui.Spacer(c)
 			lobeBtn(c, p, "mp-wiz-finish", s.tr("Finish & save"), btnOpts{
 				Variant:  action.Primary,

@@ -9,9 +9,9 @@ import (
 	"vortex/internal/domain"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
+	"vortex/internal/ui/kubai"
 )
 
 func sidebarRowTransition(p palette, reduceMotion bool) ui.ElementTransition {
@@ -124,9 +124,6 @@ type sidebarSelGlideState struct {
 // triggers spurious motion while switching sessions glides with spring physics and
 // settles strictly to 0 FPS.
 func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chrome atelierChrome, activeThreads []domain.Thread, reduceMotion bool) bool {
-	if s.sidebarRowRects == nil {
-		s.sidebarRowRects = make(map[string]ui.Rect, len(activeThreads)+4)
-	}
 	st := ui.Local(listCol, "sb-sel-glide", func() sidebarSelGlideState { return sidebarSelGlideState{} })
 
 	selectedID := ""
@@ -144,7 +141,8 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 	}
 
 	activeRect, hasRowRect := s.sidebarRowRects[selectedID]
-	hasListRect := s.sidebarListRect.W > 40 && s.sidebarListRect.H > 10
+	listRect := listCol.LayoutBounds()
+	hasListRect := listRect.W > 40 && listRect.H > 10
 	hasTarget := hasActiveThread && hasRowRect && hasListRect && activeRect.H > 10
 	instant := reduceMotion || p.Transition.Duration < 0 || s.themeWave.active
 
@@ -159,7 +157,7 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 
 	var animY, animH, animAlpha, animCardAlpha float32
 	if hasTarget {
-		relY := activeRect.Y - s.sidebarListRect.Y
+		relY := activeRect.Y - listRect.Y
 		relH := activeRect.H
 		cardTarget := float32(1)
 		if targetIsLive {
@@ -209,7 +207,6 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 	selBd := p.AccentFill.Alpha(selBdAlpha)
 
 	listCol.Draw(func(pt *ui.Painter, r ui.Rect) {
-		s.sidebarListRect = r
 		cardOp := clampF32(animAlpha*animCardAlpha, 0, 1)
 		if cardOp <= 0.01 || animH <= 10 {
 			return
@@ -433,104 +430,102 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 			if s.workbench.cliMode {
 				s.sidebarCLIWorkspaceBody(c, p)
 			} else {
-			// ── 项目 chips ──
-			projects := s.sortedVisibleProjects()
-			ui.Row(c).Padding(12, 14, 6, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Text(c, s.tr("Projects")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1)
-				addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(20, 20).Radius(6).Center().
-					Disabled(!s.connected).Cursor(ui.CursorPointer)
-				if addBtn.Hovered() {
-					addBtn.Background(p.SurfaceHover)
-				}
-				addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(13).TextColor(p.TextSubtle) }).OnClick(s.pickProject)
-				overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
-			})
-			if len(projects) > 0 {
-				// Searchable selector instead of chips: scales to any number of projects.
-				ui.Row(c).Padding(0, 12, 0, 12).Shrink(0).Children(func() {
-					s.sidebarProjectFilterPopover(c, p, true)
+				// ── 项目 chips ──
+				projects := s.sortedVisibleProjects()
+				ui.Row(c).Padding(12, 14, 6, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Text(c, s.tr("Projects")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1)
+					addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(20, 20).Radius(6).Center().
+						Disabled(!s.connected).Cursor(ui.CursorPointer)
+					if addBtn.Hovered() {
+						addBtn.Background(p.SurfaceHover)
+					}
+					addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(13).TextColor(p.TextSubtle) }).OnClick(s.pickProject)
+					overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
 				})
-			}
-
-			query := strings.ToLower(strings.TrimSpace(s.search))
-			now := c.Now()
-			var activeThreads, settledThreads []domain.Thread
-			if len(s.snapshot.Projects) > 0 {
-				activeThreads, settledThreads = s.splitInboxThreads(query)
-			}
-			// Direction D (Timeline Groups): live sessions float as glass cards under 「进行中 · N」,
-			// stopped sessions fall into 今天 / 昨天 / 更早 by their last activity.
-			liveThreads, dayGroups := s.groupSidebarThreads(activeThreads, now)
-			reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-
-			// ── 会话 · N + 仅看运行中 ──
-			ui.Row(c).Padding(10, 12, 4, 18).AlignItems(ui.Center).Shrink(0).Children(func() {
-				cntEl := ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).FontSize(11).FontWeight(620).
-					FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
-				if !reduceMotion && p.Transition.Duration >= 0 {
-					cntEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
+				if len(projects) > 0 {
+					// Searchable selector instead of chips: scales to any number of projects.
+					ui.Row(c).Padding(0, 12, 0, 12).Shrink(0).Children(func() {
+						s.sidebarProjectFilterPopover(c, p, true)
+					})
 				}
-				ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).Height(20).Padding(0, 6).Radius(6).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-				fg := p.TextSubtle
-				if s.filterActiveOnly {
-					ro.Background(p.AccentSurface)
-					fg = p.Accent
-				} else if ro.Hovered() {
-					ro.Background(p.SurfaceHover)
-					fg = p.TextMuted
-				}
-				ro.Children(func() { ui.Text(c, s.tr("Running only")).FontSize(11).FontWeight(500).TextColor(fg).SingleLine() }).
-					OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
-			})
 
-			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				listCol := ui.Column(c.Key("nebula-sb-list")).FillWidth().Padding(0, 8, 10, 8).Gap(2)
-				s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, resolveAtelierChrome(p), activeThreads, reduceMotion)
-				listCol.Children(func() {
-					if len(s.snapshot.Projects) == 0 {
-						ui.Column(c).Margin(6, 8).Padding(20, 14).Gap(10).Radius(12).AlignItems(ui.Center).
-							Background(p.Surface).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
-							ui.Text(c, s.tr("No projects yet.")).FontSize(13).FontWeight(580).TextColor(p.Text)
-							ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
-								FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
-							nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), kubai.FolderPlus(), 28, !s.connected, s.pickProject)
-						})
-						return
-					}
-					if len(activeThreads) == 0 {
-						msg := s.tr("No sessions yet")
-						if query != "" || len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly {
-							msg = s.tr("No matching sessions.")
+				query := strings.ToLower(strings.TrimSpace(s.search))
+				now := c.Now()
+				var activeThreads, settledThreads []domain.Thread
+				if len(s.snapshot.Projects) > 0 {
+					activeThreads, settledThreads = s.splitInboxThreads(query)
+				}
+				// Direction D (Timeline Groups): live sessions float as glass cards under 「进行中 · N」,
+				// stopped sessions fall into 今天 / 昨天 / 更早 by their last activity.
+				liveThreads, dayGroups := s.groupSidebarThreads(activeThreads, now)
+				reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+
+				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
+					ui.Row(c.Key("sidebar-running-filter")).FillWidth().Padding(10, 12, 4, 18).AlignItems(ui.Center).Shrink(0).Children(func() {
+						cntEl := ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).FontSize(11).FontWeight(620).
+							FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
+						if !reduceMotion && p.Transition.Duration >= 0 {
+							cntEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
 						}
-						ui.Box(c.Key("sb-empty-state")).FillWidth().Transition(sidebarGroupHeaderTransition(p, reduceMotion)).Children(func() {
-							nebulaEmptyState(c, p, kubai.Search(), msg, "", "", nil)
-						})
-						return
-					}
-					groupTr := sidebarGroupHeaderTransition(p, reduceMotion)
-					for _, th := range liveThreads {
-						s.nebulaSessionRow(c, p, th, now, query)
-					}
-					for _, g := range dayGroups {
-						if len(g.threads) == 0 {
-							continue
+						ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).Height(20).Padding(0, 6).Radius(6).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						fg := p.TextSubtle
+						if s.filterActiveOnly {
+							ro.Background(p.AccentSurface)
+							fg = p.Accent
+						} else if ro.Hovered() {
+							ro.Background(p.SurfaceHover)
+							fg = p.TextMuted
 						}
-						ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(26).Padding(8, 10, 0, 10).
-							AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
-							ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
-						})
-						for _, th := range g.threads {
+						ro.Children(func() { ui.Text(c, s.tr("Running only")).FontSize(11).FontWeight(500).TextColor(fg).SingleLine() }).
+							OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
+					})
+					listCol := ui.Column(c.Key("nebula-sb-list")).FillWidth().Padding(0, 8, 10, 8).Gap(2)
+					listCol.Children(func() {
+						if len(s.snapshot.Projects) == 0 {
+							ui.Column(c).Margin(6, 8).Padding(20, 14).Gap(10).Radius(12).AlignItems(ui.Center).
+								Background(p.Surface).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
+								ui.Text(c, s.tr("No projects yet.")).FontSize(13).FontWeight(580).TextColor(p.Text)
+								ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
+									FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
+								nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), kubai.FolderPlus(), 28, !s.connected, s.pickProject)
+							})
+							return
+						}
+						if len(activeThreads) == 0 {
+							msg := s.tr("No sessions yet")
+							if query != "" || len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly {
+								msg = s.tr("No matching sessions.")
+							}
+							ui.Box(c.Key("sb-empty-state")).FillWidth().Transition(sidebarGroupHeaderTransition(p, reduceMotion)).Children(func() {
+								nebulaEmptyState(c, p, kubai.Search(), msg, "", "", nil)
+							})
+							return
+						}
+						groupTr := sidebarGroupHeaderTransition(p, reduceMotion)
+						for _, th := range liveThreads {
 							s.nebulaSessionRow(c, p, th, now, query)
 						}
-					}
+						for _, g := range dayGroups {
+							if len(g.threads) == 0 {
+								continue
+							}
+							ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(26).Padding(8, 10, 0, 10).
+								AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
+								ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
+							})
+							for _, th := range g.threads {
+								s.nebulaSessionRow(c, p, th, now, query)
+							}
+						}
+					})
+					s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, resolveAtelierChrome(p), activeThreads, reduceMotion)
 				})
-			})
 
-			// ── 已收尾 (docked bottom, collapsed by default) ──
-			if len(settledThreads) > 0 {
-				s.settledSection(c, p, settledThreads, query, now)
-			}
+				// ── 已收尾 (docked bottom, collapsed by default) ──
+				if len(settledThreads) > 0 {
+					s.settledSection(c, p, settledThreads, query, now)
+				}
 			}
 
 			// ── Footer: appearance + settings ──
@@ -772,6 +767,15 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(10.5).
 		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
 		Transition(sidebarRowTransition(p, reduceMotion))
+	// Read layout even when a row is outside the scroll clip and receives no paint callback.
+	if bounds := row.LayoutBounds(); bounds.H > 10 {
+		if s.sidebarRowRects == nil {
+			s.sidebarRowRects = make(map[string]ui.Rect)
+		}
+		s.sidebarRowRects[t.ID] = bounds
+	} else {
+		delete(s.sidebarRowRects, t.ID)
+	}
 	moreOpen := ui.Local(row, "sb-more-open", func() bool { return false })
 	hovered := row.Hovered() || *moreOpen
 	if live {
@@ -800,13 +804,16 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		default:
 			row.Background(ui.Transparent).Border(1, ui.Transparent)
 		}
-		if selected && !s.sidebarGlideActive {
+		if selected {
 			selBdAlpha := float32(0.28)
 			if p.Dark {
 				selBdAlpha = 0.34
 			}
 			selBd := p.AccentFill.Alpha(selBdAlpha)
 			row.Draw(func(pt *ui.Painter, r ui.Rect) {
+				if s.sidebarGlideActive {
+					return
+				}
 				pt.Shadow(r, 10.5, 0, 2, 8, 0, p.Shadow.Alpha(0.26))
 				pt.Fill(r, p.SidebarRowSelected, 10.5)
 				pt.Stroke(r, selBd, 10.5, 1)
@@ -814,12 +821,6 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		}
 	}
 	row.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-		if r.H > 10 {
-			if s.sidebarRowRects == nil {
-				s.sidebarRowRects = make(map[string]ui.Rect, 16)
-			}
-			s.sidebarRowRects[t.ID] = r
-		}
 		if selected && !s.sidebarGlideActive {
 			// Fallback static ribbon on initial frame before row bounds are captured.
 			rib := chrome.RibbonGrad
@@ -838,27 +839,27 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		}
 	})
 
-	title := func(emphasized bool) {
+	title := func() {
 		if s.titleGenInFlight[t.ID] {
 			ui.Row(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
 				paintBreathingIcon(c, "title-gen-pulse-"+t.ID, kubai.Sparkles(), 12, 11, p.Accent, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 				if query != "" {
 					ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-						renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text, emphasized)
+						renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text)
 					})
 				} else {
-					emphasizedText(c, t.Title, 13, 520, p.Text, emphasized).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+					ui.Text(c, t.Title).FontSize(13).FontWeight(520).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 				}
 			})
 			return
 		}
 		if query != "" {
 			ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-				renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text, emphasized)
+				renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text)
 			})
 			return
 		}
-		emphasizedText(c, t.Title, 13, 520, p.Text, emphasized).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+		ui.Text(c, t.Title).FontSize(13).FontWeight(520).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 	}
 	// Hover (or an open 更多 menu) swaps the time for 收尾 + 更多 inside a fixed 20px slot (0px height jump).
 	trailing := func(timeText string, timeColor ui.Color) {
@@ -1063,7 +1064,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 				ui.Column(c.Key("sb-text-" + t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
 					if live {
 						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-							title(true)
+							title()
 							if hovered {
 								trailing("", p.TextSubtle)
 							} else if lt := liveTimeText(); lt != "" {
@@ -1099,7 +1100,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 						})
 					} else {
 						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-							title(selected)
+							title()
 							trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
 						})
 						hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued

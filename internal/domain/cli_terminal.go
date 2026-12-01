@@ -4,7 +4,7 @@ import "strings"
 
 // CLITerminalHost constants identify the managed terminal program/backend used by CLI Mode.
 const (
-	CLITermHostBuiltin    = "builtin"    // Vortex native Ghostty VT multi-tab PTY terminal
+	CLITermHostBuiltin    = "builtin"    // Vortex native Go multi-tab PTY terminal
 	CLITermHostTern       = "tern"       // Host Tern persistent daemon + WebView portal
 	CLITermHostWT         = "wt"         // Windows Terminal (wt.exe)
 	CLITermHostWezTerm    = "wezterm"    // WezTerm
@@ -44,7 +44,7 @@ type CLITerminalConfig struct {
 	CustomShellArgs string `json:"custom_shell_args,omitempty"` // Optional extra flags when Shell == "custom"
 }
 
-// DefaultCLITerminalConfig returns clean defaults: native built-in Ghostty VT terminal + auto OS shell.
+// DefaultCLITerminalConfig returns clean defaults: native built-in terminal + auto OS shell.
 func DefaultCLITerminalConfig() CLITerminalConfig {
 	return CLITerminalConfig{
 		Host:  CLITermHostBuiltin,

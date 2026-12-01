@@ -205,6 +205,12 @@ func (v *sessionView) animateSentMessage(c *ui.Context, bubble ui.Element, runID
 }
 
 // animateSentSteer drives the composer-to-message trajectory launch for a mid-turn steer bubble.
+func validSteerDraft(runtime string, v *sessionView) bool {
+	text := strings.TrimSpace(formatAnnotationsForPrompt(v.annotations, v.draft))
+	structured := len(v.attachments)+len(v.skills)+len(v.delegations) > 0
+	return (text != "" || structured) && (runtime == "codex" || !structured) && len(text) <= app.MaxInput
+}
+
 func (v *sessionView) animateSentSteer(c *ui.Context, bubble ui.Element, runID, text string) (bool, float32) {
 	launch := &v.sentMessage
 	match := launch.isSteer && runID != "" && runID == launch.runID && !launch.acceptedAt.IsZero() &&
@@ -652,7 +658,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 								}
 								if key.Mods == ui.Alt && canSteer {
 									text := strings.TrimSpace(v.draft)
-									if text == "" || len(text) > app.MaxInput {
+									if !validSteerDraft(t.Runtime, v) {
 										return true
 									}
 									v.draft, v.editingDraft = text, true
@@ -744,6 +750,16 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 												tierPtr = &defTier
 											}
 										}
+										if domain.RuntimeSupportsSpeed(targetRT) {
+											selected := t.ServiceTier
+											if selected == domain.TierDefault {
+												selected = s.runtimeSettings.ConfigFor(targetRT).ServiceTier
+											}
+											if target, ok := s.findModel(targetRT, m); ok && !target.SupportsServiceTier(selected) {
+												next := s.defaultServiceTierForModel(targetRT, m)
+												tierPtr = &next
+											}
+										}
 										// Section 4.2 (R-30/R-31/R-32): resolve target effort for both cross-agent and same-agent switches.
 										curEff := s.resolvedEffort(t.Runtime, s.effectiveModelID(t.Runtime, t.Model, fallbackModel), s.effectiveThreadEffort(t))
 										nextEff := s.resolveEffortOnModelSelect(t.ModelEfforts, targetRT, m, curEff)
@@ -778,7 +794,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 							hasTextDraft := strings.TrimSpace(v.draft) != ""
 							hasDraft := hasTextDraft || len(v.attachments) > 0 || len(v.skills) > 0 || len(v.delegations) > 0 || len(v.annotations) > 0
 							validDraft := hasDraft && len(formatAnnotationsForPrompt(v.annotations, v.draft)) <= app.MaxInput
-							validSteer := hasTextDraft && len(v.attachments) == 0 && len(v.skills) == 0 && len(v.delegations) == 0 && len(v.annotations) == 0 && len(v.draft) <= app.MaxInput
+							validSteer := validSteerDraft(t.Runtime, v)
 							canStop := running && activeRun.State != domain.NeedsReconcile
 							stopping := activeRun.State == domain.Cancelling
 

@@ -644,7 +644,11 @@ func (s *desktop) executeHostAction(tgt slashMenuTarget, action, arg string) {
 		case domain.TierUltrafast:
 			label = "Ultrafast"
 		}
-		s.pushSaveToast(fmt.Sprintf(s.tr("Codex speed set to %s"), label))
+		if tgt.runtimeID == "codex" {
+			s.pushSaveToast(fmt.Sprintf(s.tr("Codex speed set to %s"), label))
+		} else {
+			s.pushSaveToast(fmt.Sprintf(s.tr("Speed set to %s"), label))
+		}
 	}
 }
 
@@ -848,7 +852,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 							txtCol = p.Accent
 						}
 						b.Children(func() {
-							emphasizedText(c, tab.label, 11, 500, txtCol, selected).SingleLine()
+							ui.Text(c, tab.label).FontSize(11).FontWeight(500).TextColor(txtCol).SingleLine()
 						}).OnClick(func() {
 							if menu.manualOpen {
 								menu.manualTab = tab.id

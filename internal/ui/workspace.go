@@ -728,7 +728,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 								} else {
 									ui.Icon(c, meta.icon()).FontSize(12.5).TextColor(iconColor).Shrink(0)
 								}
-								title := emphasizedText(c.Key("ws-tab-title-"+key), label, 12, 500, fg, active).
+								title := ui.Text(c.Key("ws-tab-title-"+key), label).FontSize(12).FontWeight(500).TextColor(fg).
 									SingleLine().MinWidth(0).Shrink(1).Ellipsis("…")
 								if idx == wsPageBrowser {
 									title.MaxWidth(128)
@@ -1254,7 +1254,7 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 						}
 					}
 					cb.Children(func() {
-						emphasizedText(c, cr.label, 11.5, 460, fg, isLast).SingleLine().Ellipsis("…")
+						ui.Text(c, cr.label).FontSize(11.5).FontWeight(460).TextColor(fg).SingleLine().Ellipsis("…")
 					}).OnClick(func() {
 						pv.fileFilter = ""
 						s.loadFiles(t.ID, cr.path)
@@ -1625,7 +1625,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 				}
 				prevBtn.Children(func() {
 					ui.Icon(c, kubai.Eye()).FontSize(11.5).TextColor(pFg).Shrink(0)
-					emphasizedText(c, s.tr("Preview"), 11, 490, pFg, pv.mdPreview).SingleLine()
+					ui.Text(c, s.tr("Preview")).FontSize(11).FontWeight(490).TextColor(pFg).SingleLine()
 				}).OnClick(func() { pv.mdPreview = true })
 
 				srcBtn := ui.ButtonBase(c.Key("ws-md-mode-source")).Label(s.tr("Source")).
@@ -1641,7 +1641,7 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 				}
 				srcBtn.Children(func() {
 					ui.Icon(c, kubai.Code()).FontSize(11.5).TextColor(sFg).Shrink(0)
-					emphasizedText(c, s.tr("Source"), 11, 490, sFg, !pv.mdPreview).SingleLine()
+					ui.Text(c, s.tr("Source")).FontSize(11).FontWeight(490).TextColor(sFg).SingleLine()
 				}).OnClick(func() { pv.mdPreview = false })
 			})
 		}
@@ -1942,7 +1942,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						uCol = p.Text
 					}
 					uBtn.Children(func() {
-						emphasizedText(c, s.tr("Unified"), 11, 500, uCol, !s.prefs.DiffSplit).SingleLine()
+						ui.Text(c, s.tr("Unified")).FontSize(11).FontWeight(500).TextColor(uCol).SingleLine()
 					}).OnClick(func() { s.prefs.DiffSplit = false })
 
 					sBtn := ui.ButtonBase(c.Key("diff-mode-split")).Label(s.tr("Split diff")).
@@ -1957,7 +1957,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						sCol = p.Text
 					}
 					sBtn.Children(func() {
-						emphasizedText(c, s.tr("Side by side"), 11, 500, sCol, s.prefs.DiffSplit).SingleLine()
+						ui.Text(c, s.tr("Side by side")).FontSize(11).FontWeight(500).TextColor(sCol).SingleLine()
 					}).OnClick(func() { s.prefs.DiffSplit = true })
 				})
 			} else {

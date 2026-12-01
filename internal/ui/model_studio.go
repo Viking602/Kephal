@@ -138,7 +138,7 @@ func absF32(v float32) float32 {
 
 // renderHighlightedLabel renders text with case-insensitive query matches highlighted
 // in a low-alpha primary pill (Section 3.3, R-25).
-func renderHighlightedLabel(c *ui.Context, p palette, text, query string, fontSize float32, weight int, fg ui.Color, emphasized bool) {
+func renderHighlightedLabel(c *ui.Context, p palette, text, query string, fontSize float32, weight int, fg ui.Color) {
 	query = strings.TrimSpace(query)
 	var lowered string
 	idx := -1
@@ -147,7 +147,7 @@ func renderHighlightedLabel(c *ui.Context, p palette, text, query string, fontSi
 		idx = strings.Index(lowered, strings.ToLower(query))
 	}
 	if idx < 0 {
-		emphasizedText(c, text, fontSize, weight, fg, emphasized).SingleLine().Ellipsis("…").MinWidth(0)
+		ui.Text(c, text).FontSize(fontSize).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
 		return
 	}
 	// Lowercasing can change the byte length of a rune.
@@ -163,14 +163,11 @@ func renderHighlightedLabel(c *ui.Context, p palette, text, query string, fontSi
 	}
 
 	label := ui.RichText(c).FontSize(fontSize).FontWeight(weight).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
-	if emphasized {
-		label.TextStroke(labelEmphasisStroke, fg)
-	}
 	label.Children(func() {
 		if start > 0 {
 			ui.Text(c, string(runes[:start]))
 		}
-		ui.Text(c, string(runes[start:end])).Background(hlBg).TextColor(hlFg).TextStroke(labelEmphasisStroke, hlFg)
+		ui.Text(c, string(runes[start:end])).Background(hlBg).TextColor(hlFg)
 		if end < len(runes) {
 			ui.Text(c, string(runes[end:]))
 		}
@@ -390,7 +387,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		if isUltra {
 			effCol = p.Accent2
 		}
-		effTxt := emphasizedText(c, effDisplay, 11.5, 500, effCol, isUltra).SingleLine()
+		effTxt := ui.Text(c, effDisplay).FontSize(11.5).FontWeight(500).TextColor(effCol).SingleLine()
 		if isOrch {
 			effTxt.Ellipsis("…").MinWidth(0)
 		} else {
@@ -1247,8 +1244,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							kbFocused := kbIdx >= 0 && kbIdx == s.modelSelectedIdx
 							fav := s.isFavoriteModel(rt, m.ID)
 							starClicked := false
-							altEngineClicked := false
-							altRT, altModelID, hasAltEngine := s.alternatePiCodexTarget(rt, m)
 							desc := cleanModelDescription(m.Name, m.Description)
 							if subtitlePrefix != "" {
 								if desc != "" {
@@ -1313,12 +1308,12 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 										strings.Contains(strings.ToLower(strings.TrimSpace(m.ID)), "/group/")
 									if isMagpieGroup {
 										ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
-											renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text, selected)
+											renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text)
 											ui.Text(c, s.tr("Group")).FontSize(9).FontWeight(600).TextColor(p.Accent).
 												Padding(1, 4).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
 										})
 									} else {
-										renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text, selected)
+										renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text)
 									}
 									if desc != "" {
 										ui.Text(c, desc).FontSize(11).TextColor(p.TextSubtle).
@@ -1327,28 +1322,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								})
 
 								ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-									if !opts.ReadOnly && !opts.Disabled && opts.AllowSwitchRT && !opts.ModelOnly && hasAltEngine && (rowHovered || selected) {
-										altSpec := agentColors(altRT, p.Dark)
-										altTip := fmt.Sprintf(s.tr("Run this model with %s"), runtimeName(altRT))
-										altBtn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-alt-%s-%s-%s", opts.Key, keyPrefix, rt, m.ID))).
-											Label(altTip).Height(19).Padding(0, 6, 0, 4).Gap(3).Radius(999).
-											AlignItems(ui.Center).Cursor(ui.CursorPointer).
-											Background(altSpec.Acc2.Alpha(0.14)).Border(1, altSpec.Acc2.Alpha(0.38))
-										if altBtn.Hovered() {
-											altBtn.Background(altSpec.Acc2.Alpha(0.24)).Border(1, altSpec.Acc2.Alpha(0.65))
-										}
-										altBtn.Children(func() {
-											agentTileBadge(c, altRT, p.Dark, 12, false)
-											ui.Text(c, runtimeName(altRT)).FontSize(9.5).FontWeight(620).TextColor(altSpec.Acc).SingleLine()
-										})
-										overlay.Tooltip(c, altBtn, altTip, overlay.TooltipProps{})
-										if altBtn.Clicked() {
-											altEngineClicked = true
-											if opts.OnSelectModel != nil {
-												opts.OnSelectModel(altRT, altModelID)
-											}
-										}
-									} else if !opts.ModelOnly {
+									if !opts.ModelOnly {
 										ui.Text(c, effCountText).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 									}
 									if !opts.ReadOnly && (fav || rowHovered) {
@@ -1376,7 +1350,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									}
 								})
 							})
-							if !opts.ReadOnly && !opts.Disabled && row.Clicked() && !starClicked && !altEngineClicked {
+							if !opts.ReadOnly && !opts.Disabled && row.Clicked() && !starClicked {
 								if selected {
 									closeAll()
 								} else if opts.OnSelectModel != nil {
@@ -1421,7 +1395,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 											aRow.Children(func() {
 												agentTileBadge(c, rID, p.Dark, 20, false)
 												ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-													renderHighlightedLabel(c, p, runtimeName(rID), query, 12, 600, p.Text, false)
+													renderHighlightedLabel(c, p, runtimeName(rID), query, 12, 600, p.Text)
 													ui.Text(c, fmt.Sprintf("agent · "+s.tr("%d models"), n)).
 														FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
 												})

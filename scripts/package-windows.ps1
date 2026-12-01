@@ -53,24 +53,6 @@ try {
         }
     }
 
-    $mygo = go list -m -f '{{.Dir}}' github.com/egoist/mygo
-    if ($LASTEXITCODE -ne 0) { throw 'Could not locate the pinned MyGo module' }
-    $manifest = Get-Content -LiteralPath (Join-Path $mygo 'plugins\terminal\mygo-plugin.json') -Encoding UTF8 -Raw | ConvertFrom-Json
-    $asset = $manifest.libraries[0].files.'windows-amd64'
-    $native = Join-Path $stage $asset.name
-    $cached = Join-Path $env:LOCALAPPDATA ('mygo\natives\' + $asset.sha256 + '\' + $asset.name)
-    if (Test-Path -LiteralPath $cached) {
-        Copy-Item -LiteralPath $cached -Destination $native -Force
-    } else {
-        Invoke-WebRequest -Uri $asset.url -OutFile $native -UseBasicParsing
-    }
-    if ((Get-FileHash -LiteralPath $native -Algorithm SHA256).Hash -ne $asset.sha256) {
-        throw 'Ghostty VT library hash mismatch'
-    }
-    $ghosttyRevision = Split-Path -Leaf $manifest.libraries[0].source
-    $ghosttyLicense = 'https://raw.githubusercontent.com/ghostty-org/ghostty/' + $ghosttyRevision + '/LICENSE'
-    Invoke-WebRequest -Uri $ghosttyLicense -OutFile (Join-Path $licenses 'ghostty-LICENSE') -UseBasicParsing
-
     $entries = go list -tags $buildTags -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/vortex
     if ($LASTEXITCODE -ne 0) { throw 'Could not list linked Go modules' }
     $dependencies = foreach ($entry in ($entries | Where-Object { $_ } | Sort-Object -Unique)) {

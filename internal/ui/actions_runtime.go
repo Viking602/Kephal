@@ -155,6 +155,9 @@ func (s *desktop) openSettings(tab int, rt string) {
 		s.settingsRuntime = rt
 	}
 	s.settings = true
+	if tab == 9 {
+		s.cliTerm.showAppearance = false
+	}
 	s.settingsPageAnim = settingsRevealAnim{}
 	s.settingsSubAnim = settingsRevealAnim{}
 	s.settingsQuotaEntered = time.Time{}
@@ -163,6 +166,7 @@ func (s *desktop) openSettings(tab int, rt string) {
 	s.settingsTitleModelPopOpen = false
 	s.settingsUIFontPopOpen = false
 	s.settingsCodeFontPopOpen = false
+	s.mp.modelAgentPopOpen = false
 	s.loadInstallStatus()
 	if s.connected {
 		s.loadSettings()
@@ -405,8 +409,10 @@ func (s *desktop) loadSettings() {
 				s.settingsDraft.TitleGenerator = s.runtimeSettings.TitleGenerator
 				s.settingsDraft.CLITerminal = s.runtimeSettings.CLITerminal
 				if !mpDirty {
-					s.settingsDraft.ModelProviders = s.runtimeSettings.Clone().ModelProviders
-					s.settingsDraft.BridgeCodexToPi = s.runtimeSettings.Clone().BridgeCodexToPi
+					cloned := s.runtimeSettings.Clone()
+					s.settingsDraft.ModelProviders = cloned.ModelProviders
+					s.settingsDraft.BridgeCodexToPi = cloned.BridgeCodexToPi
+					s.settingsDraft.AutoSyncLocalMagpie = cloned.AutoSyncLocalMagpie
 				}
 			}
 			if !s.cliTerm.saving {
@@ -444,6 +450,7 @@ func (s *desktop) settingsDirty() bool {
 		if strings.TrimSpace(a.Executable) != strings.TrimSpace(b.Executable) ||
 			domain.NormalizePermissionMode(a.Mode) != domain.NormalizePermissionMode(b.Mode) ||
 			domain.NormalizeEffortLevel(a.Effort) != domain.NormalizeEffortLevel(b.Effort) ||
+			domain.NormalizeServiceTier(a.ServiceTier) != domain.NormalizeServiceTier(b.ServiceTier) ||
 			strings.TrimSpace(a.Model) != strings.TrimSpace(b.Model) ||
 			!reflect.DeepEqual(a.Orchestrator, b.Orchestrator) ||
 			strings.TrimSpace(a.ExtraArgs) != strings.TrimSpace(b.ExtraArgs) ||
@@ -500,6 +507,9 @@ func (s *desktop) modelProvidersDirty() bool {
 	if s.runtimeSettings.IsCodexPiBridgeEnabled() != s.settingsDraft.IsCodexPiBridgeEnabled() {
 		return true
 	}
+	if s.runtimeSettings.IsAutoSyncLocalMagpieEnabled() != s.settingsDraft.IsAutoSyncLocalMagpieEnabled() {
+		return true
+	}
 	return !reflect.DeepEqual(s.runtimeSettings.ModelProviders, s.settingsDraft.ModelProviders)
 }
 
@@ -508,6 +518,7 @@ func (s *desktop) resetModelProvidersDraft() {
 	cp := s.runtimeSettings.Clone()
 	s.settingsDraft.ModelProviders = cp.ModelProviders
 	s.settingsDraft.BridgeCodexToPi = cp.BridgeCodexToPi
+	s.settingsDraft.AutoSyncLocalMagpie = cp.AutoSyncLocalMagpie
 	s.mp.fetched = nil
 	s.mp.fetchErr = ""
 	s.pushInfoToast(s.tr("Reverted unsaved model provider changes"))
@@ -519,6 +530,7 @@ func (s *desktop) saveModelProvidersDraft() {
 	draft := s.settingsDraft.Clone()
 	next.ModelProviders = draft.ModelProviders
 	next.BridgeCodexToPi = draft.BridgeCodexToPi
+	next.AutoSyncLocalMagpie = draft.AutoSyncLocalMagpie
 	s.saveModelProviderSettings(next, true)
 }
 
@@ -537,6 +549,7 @@ func (s *desktop) saveModelProviderSettings(next domain.RuntimeSettings, applyDr
 			draft := saved.Clone()
 			s.settingsDraft.ModelProviders = draft.ModelProviders
 			s.settingsDraft.BridgeCodexToPi = draft.BridgeCodexToPi
+			s.settingsDraft.AutoSyncLocalMagpie = draft.AutoSyncLocalMagpie
 		}
 		s.applySavedProviderModels()
 		s.pushSaveToast(s.tr("Model providers saved"))
@@ -573,7 +586,7 @@ func (s *desktop) applySavedProviderModels() {
 }
 
 func (s *desktop) applyRuntimeProbe(rt string, info agent.Info) {
-	if domain.IsCustomProviderEligibleRuntime(rt) {
+	if domain.IsCustomProviderEligibleRuntime(rt) && (s.settingsLoaded || len(s.runtimeSettings.ModelProviders) > 0) {
 		info.Models = domain.MergeConfiguredModelCatalog(rt, info.Models, s.runtimeSettings.ModelProviders)
 	}
 	s.probes[rt] = info
@@ -752,6 +765,9 @@ func (s *desktop) detectLocalMagpieAsync() {
 				status.Error = err.Error()
 			}
 			s.mp.magpieStatus = &status
+			if err == nil && status.Running && status.Error == "" && len(status.Models) > 0 && s.runtimeSettings.IsAutoSyncLocalMagpieEnabled() {
+				s.loadSettings()
+			}
 		})
 	}()
 }
@@ -936,7 +952,8 @@ func (s *desktop) probeColdStart() {
 }
 
 // probeForceQuota runs a manual user-initiated refresh across all runtimes,
-// opting in to on-demand CLI quota checks (such as AGY's `/usage`).
+// including live quota checks (such as AGY's `/usage`, Codex's `account/rateLimits/read`,
+// and Dim's `account.usage`).
 func (s *desktop) probeForceQuota() {
 	rts := domain.RegisteredRuntimes()
 	ids := make([]string, 0, len(rts))
@@ -952,22 +969,11 @@ func (s *desktop) probeManualQuota(runtimeIDs ...string) {
 }
 
 func (s *desktop) refreshRuntimeStatusFromSettings(activeRT string) {
-	if activeRT == "agy" {
-		s.probeManualQuota("agy")
+	if len(domain.RegisteredRuntimes()) == 0 && activeRT != "" {
+		s.probeManualQuota(activeRT)
 		return
 	}
-	rts := domain.RegisteredRuntimes()
-	ids := make([]string, 0, len(rts))
-	for _, desc := range rts {
-		if desc.ID == "agy" {
-			continue
-		}
-		ids = append(ids, desc.ID)
-	}
-	if len(ids) == 0 && activeRT != "" {
-		ids = []string{activeRT}
-	}
-	s.probeManualQuota(ids...)
+	s.probeForceQuota()
 }
 
 func (s *desktop) probeWith(force bool) {

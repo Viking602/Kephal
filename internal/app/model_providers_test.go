@@ -12,6 +12,7 @@ import (
 
 	"vortex/internal/domain"
 	agent "vortex/internal/runtime"
+	"vortex/internal/store"
 )
 
 func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {
@@ -455,5 +456,235 @@ func TestEnrichRuntimeCatalogPiStripsSubscriptionPlan(t *testing.T) {
 	}
 	if piInfo.Account.Plan != "" {
 		t.Fatalf("expected Pi Account.Plan stripped because Pi has no subscription quota capability, got %q", piInfo.Account.Plan)
+	}
+}
+
+func TestEnrichRuntimeCatalogOverlaysPiCodexServiceTiers(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"tok_abc","refresh_token":"ref_abc"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := domain.DefaultRuntimeSettings()
+	settings.Runtimes["codex"] = domain.RuntimeConfig{Env: []domain.EnvVar{{Key: "CODEX_HOME", Value: codexDir}}}
+
+	codexModels := []domain.ModelInfo{
+		{
+			ID:                 "gpt-6.2-sol",
+			Name:               "GPT-6.2-Sol",
+			Efforts:            []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax},
+			DefaultEffort:      domain.EffortHigh,
+			DefaultServiceTier: domain.TierUltrafast,
+			ServiceTiers: []domain.ServiceTierOption{
+				{Tier: domain.TierStandard, Name: "Standard"},
+				{Tier: domain.TierFast, Name: "Fast"},
+				{Tier: domain.TierUltrafast, Name: "Ultrafast"},
+			},
+		},
+		{
+			ID:                 "gpt-6.2-astra",
+			Name:               "GPT-6.2-Astra",
+			Efforts:            []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh},
+			DefaultEffort:      domain.EffortMedium,
+			DefaultServiceTier: domain.TierStandard,
+			ServiceTiers: []domain.ServiceTierOption{
+				{Tier: domain.TierStandard, Name: "Standard"},
+				{Tier: domain.TierFast, Name: "Fast"},
+			},
+		},
+	}
+
+	// Simulate probePiRPC returning openai-codex/* models WITHOUT ServiceTiers plus an unrelated Ollama model.
+	piInfo := enrichRuntimeCatalog("pi", agent.Info{
+		Name:      "pi",
+		Available: true,
+		Models: []domain.ModelInfo{
+			{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)"},
+			{ID: "openai-codex/gpt-6.2-astra", Name: "GPT-6.2-Astra (openai-codex)"},
+			{ID: "ollama/glm-5.2:cloud", Name: "glm-5.2:cloud (ollama)"},
+		},
+	}, settings, codexModels, home, "")
+
+	find := func(id string) (domain.ModelInfo, bool) {
+		for _, m := range piInfo.Models {
+			if strings.EqualFold(m.ID, id) {
+				return m, true
+			}
+		}
+		return domain.ModelInfo{}, false
+	}
+
+	sol, ok := find("openai-codex/gpt-6.2-sol")
+	if !ok || !sol.SupportsServiceTier(domain.TierFast) || !sol.SupportsServiceTier(domain.TierUltrafast) || sol.DefaultServiceTier != domain.TierUltrafast {
+		t.Fatalf("expected Pi openai-codex/gpt-6.2-sol enriched with fast+ultrafast tiers, got %+v", sol)
+	}
+	astra, ok := find("openai-codex/gpt-6.2-astra")
+	if !ok || !astra.SupportsServiceTier(domain.TierFast) || astra.SupportsServiceTier(domain.TierUltrafast) {
+		t.Fatalf("expected Pi openai-codex/gpt-6.2-astra enriched with fast only, got %+v", astra)
+	}
+	ollama, ok := find("ollama/glm-5.2:cloud")
+	if !ok || len(ollama.ServiceTiers) != 0 {
+		t.Fatalf("expected non-Codex Pi model to remain without ServiceTiers, got %+v", ollama)
+	}
+}
+
+type staticProbeAdapter struct {
+	info agent.Info
+}
+
+func (s staticProbeAdapter) Probe(context.Context) agent.Info { return s.info }
+func (s staticProbeAdapter) Preview(domain.Thread, domain.RuntimeConfig) agent.LaunchPreview {
+	return agent.LaunchPreview{Executable: s.info.Name}
+}
+func (s staticProbeAdapter) Execute(context.Context, agent.Spec, agent.Sink, <-chan agent.Control) agent.Outcome {
+	return agent.Result(domain.Completed, "")
+}
+
+func TestAutoSyncLocalMagpieSyncsAcrossAllEligibleAgents(t *testing.T) {
+	phase := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/hello":
+			_, _ = w.Write([]byte(`{"name":"magpie","version":"0.1.5235"}`))
+		case "/v1/models":
+			if phase == 1 {
+				_, _ = w.Write([]byte(`{
+					"object": "list",
+					"data": [
+						{"id":"group/smart-split","magpie_label":"智能分组 · routing group","owned_by":"yylx","reasoning":true,"reasoning_levels":["low","high","max"],"service_tiers":[{"id":"priority","name":"Fast"}]},
+						{"id":"auto/claude-opus-5-5","magpie_label":"Claude Opus 5.5 · routing group","owned_by":"yylx","reasoning":true,"reasoning_levels":["low","high","max"]},
+						{"id":"yylx/claude-opus-5-5","magpie_label":"Claude Opus 5.5 · 鱼鱼连线","owned_by":"yylx","reasoning":true,"native_endpoints":["/v1/messages"]},
+						{"id":"codex/gpt-6.2-sol","magpie_label":"GPT-6.2-Sol · ChatGPT","owned_by":"codex","reasoning":true,"native_endpoints":["/v1/responses"],"service_tiers":[{"id":"priority","name":"Fast"},{"id":"ultrafast","name":"Ultrafast"}]}
+					]
+				}`))
+				return
+			}
+			// Phase 2: remove auto/claude-opus-5-5 and add codex/gpt-6.2-astra
+			_, _ = w.Write([]byte(`{
+				"object": "list",
+				"data": [
+					{"id":"group/smart-split","magpie_label":"智能分组 v2 · routing group","owned_by":"yylx","reasoning":true,"reasoning_levels":["low","high","max"]},
+					{"id":"yylx/claude-opus-5-5","magpie_label":"Claude Opus 5.5 · 鱼鱼连线","owned_by":"yylx","reasoning":true,"native_endpoints":["/v1/messages"]},
+					{"id":"codex/gpt-6.2-sol","magpie_label":"GPT-6.2-Sol · ChatGPT","owned_by":"codex","reasoning":true,"native_endpoints":["/v1/responses"],"service_tiers":[{"id":"priority","name":"Fast"},{"id":"ultrafast","name":"Ultrafast"}]},
+					{"id":"codex/gpt-6.2-astra","magpie_label":"GPT-6.2-Astra · ChatGPT","owned_by":"codex","reasoning":true,"native_endpoints":["/v1/responses"],"service_tiers":[{"id":"priority","name":"Fast"}]}
+				]
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	adapters := map[string]agent.Adapter{
+		"codex":  staticProbeAdapter{info: agent.Info{Name: "Codex", Available: true, Models: []domain.ModelInfo{{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"}}}},
+		"claude": staticProbeAdapter{info: agent.Info{Name: "Claude", Available: true, Models: []domain.ModelInfo{{ID: "opus", Name: "Claude Opus 5.5"}}}},
+		"agy":    staticProbeAdapter{info: agent.Info{Name: "AGY", Available: true, Models: []domain.ModelInfo{{ID: "gemini-4-neon", Name: "Gemini 4 Neon"}}}},
+		"pi":     staticProbeAdapter{info: agent.Info{Name: "pi", Available: true}},
+		"dim":    staticProbeAdapter{info: agent.Info{Name: "DimAgent", Available: true}},
+	}
+	a, err := New(ctx, dir, db, adapters, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.EnableAutoMagpieSync()
+	a.magpieDetector = func(ctx context.Context, homeDir string, env []string) MagpieStatus {
+		return DetectLocalMagpie(ctx, homeDir, []string{"MAGPIE_ADDR=" + srv.URL})
+	}
+
+	// 1. WarmProbes automatically discovers local Magpie and syncs into Codex, Claude Code, Pi, and DimAgent.
+	a.WarmProbes(ctx)
+	probed := a.probeRuntimes(ctx, ProbeParams{CachedOnly: true})
+
+	hasModel := func(models []domain.ModelInfo, id string) (domain.ModelInfo, bool) {
+		for _, m := range models {
+			if strings.EqualFold(m.ID, id) {
+				return m, true
+			}
+		}
+		return domain.ModelInfo{}, false
+	}
+
+	for _, rt := range []string{"codex", "claude", "pi", "dim"} {
+		for _, want := range []string{"magpie/group/smart-split", "magpie/auto/claude-opus-5-5", "magpie/yylx/claude-opus-5-5", "magpie/codex/gpt-6.2-sol"} {
+			if _, ok := hasModel(probed[rt].Models, want); !ok {
+				t.Fatalf("expected auto-synced Magpie model %q in %s catalog, got %+v", want, rt, probed[rt].Models)
+			}
+		}
+	}
+	if _, ok := hasModel(probed["agy"].Models, "magpie/group/smart-split"); ok {
+		t.Fatalf("AGY must remain unaffected by Magpie custom provider auto-sync")
+	}
+
+	// Verify service_tiers parsed from Magpie are projected to speed-capable agents (Codex & Pi) only.
+	if m, ok := hasModel(probed["pi"].Models, "magpie/codex/gpt-6.2-sol"); !ok || !m.SupportsServiceTier(domain.TierFast) || !m.SupportsServiceTier(domain.TierUltrafast) {
+		t.Fatalf("expected Pi Magpie Codex model to advertise fast+ultrafast, got %+v", m)
+	}
+	if m, ok := hasModel(probed["claude"].Models, "magpie/codex/gpt-6.2-sol"); !ok || len(m.ServiceTiers) != 0 {
+		t.Fatalf("expected Claude Magpie model not to advertise speed tiers, got %+v", m)
+	}
+
+	// 2. Customize per-model toggle & agent scope, then force re-sync on phase 2:
+	// user overrides must survive while removed models are pruned and new models are added.
+	st := a.runtimeSettings()
+	for i := range st.ModelProviders[0].Models {
+		if st.ModelProviders[0].Models[i].ID == "yylx/claude-opus-5-5" {
+			st.ModelProviders[0].Models[i].Enabled = false
+		}
+		if st.ModelProviders[0].Models[i].ID == "codex/gpt-6.2-sol" {
+			st.ModelProviders[0].Models[i].Agents = []string{"pi"}
+		}
+	}
+	if _, err := a.saveSettings(st); err != nil {
+		t.Fatal(err)
+	}
+
+	phase = 2
+	if !a.syncLocalMagpie(ctx, true) {
+		t.Fatalf("expected phase 2 forced Magpie sync to apply catalog updates")
+	}
+	probed2 := a.probeRuntimes(ctx, ProbeParams{CachedOnly: true})
+	if _, ok := hasModel(probed2["dim"].Models, "magpie/codex/gpt-6.2-astra"); !ok {
+		t.Fatalf("expected new phase 2 Magpie model synced into DimAgent")
+	}
+	if _, ok := hasModel(probed2["dim"].Models, "magpie/auto/claude-opus-5-5"); ok {
+		t.Fatalf("expected removed Magpie model pruned from DimAgent")
+	}
+	if _, ok := hasModel(probed2["claude"].Models, "magpie/yylx/claude-opus-5-5"); ok {
+		t.Fatalf("expected user-disabled model to remain disabled after auto-sync")
+	}
+	if _, ok := hasModel(probed2["codex"].Models, "magpie/codex/gpt-6.2-sol"); ok {
+		t.Fatalf("expected user per-model agent scope (pi-only) preserved after auto-sync")
+	}
+	if _, ok := hasModel(probed2["pi"].Models, "magpie/codex/gpt-6.2-sol"); !ok {
+		t.Fatalf("expected pi-only scoped model to remain in Pi after auto-sync")
+	}
+
+	// 3. Respect explicit user opt-out (removing local Magpie sets AutoSyncLocalMagpie=false).
+	off := false
+	optOut := a.runtimeSettings()
+	optOut.ModelProviders = nil
+	optOut.AutoSyncLocalMagpie = &off
+	if _, err := a.saveSettings(optOut); err != nil {
+		t.Fatal(err)
+	}
+	if a.syncLocalMagpie(ctx, true) {
+		t.Fatalf("expected auto-sync to respect explicit AutoSyncLocalMagpie=false opt-out")
+	}
+	if len(a.runtimeSettings().ModelProviders) != 0 {
+		t.Fatalf("expected ModelProviders to remain empty after opt-out")
 	}
 }

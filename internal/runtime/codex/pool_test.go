@@ -151,10 +151,15 @@ func servePoolFixture() error {
 			if err := json.Unmarshal(m.Params, &p); err != nil {
 				return err
 			}
-			if p.ExpectedTurnID != fmt.Sprintf("pool-turn-%d", turnCount) || len(p.Input) != 1 {
+			if p.ExpectedTurnID != fmt.Sprintf("pool-turn-%d", turnCount) || len(p.Input) < 1 {
 				return fmt.Errorf("unexpected steer request")
 			}
 			switch p.Input[0]["text"] {
+			case "image":
+				if len(p.Input) != 3 || p.Input[2]["type"] != "skill" || p.Input[2]["name"] != "review" || p.Input[1]["type"] != "localImage" || p.Input[1]["path"] != "/tmp/screen.png" {
+					return fmt.Errorf("missing image in steer: %v", p.Input)
+				}
+				fallthrough
 			case "confirmed":
 				if err := reply(map[string]any{"turnId": p.ExpectedTurnID}); err != nil {
 					return err
@@ -250,12 +255,17 @@ func TestCodexSteerAcknowledgmentDoesNotStopTurn(t *testing.T) {
 	adapter := newAdapterWithPool(exe, time.Minute, 4)
 	defer adapter.Close()
 	worktree := t.TempDir()
-	for input, want := range map[string]string{"confirmed": "acknowledged", "rejected": "declined", "lost": "unknown"} {
+	for input, want := range map[string]string{"image": "acknowledged", "confirmed": "acknowledged", "rejected": "declined", "lost": "unknown"} {
 		t.Run(input, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			control := make(chan agent.Control, 1)
-			sink := &poolSink{onDelta: func() { control <- agent.Control{Kind: "steer", ID: "guidance", Text: input} }}
+			guidance := agent.Control{Kind: "steer", ID: "guidance", Text: input}
+			if input == "image" {
+				guidance.Skills = []domain.SkillInvocation{{Name: "review", Path: "/tmp/review/SKILL.md"}}
+				guidance.Attachments = []domain.Attachment{{Path: "/tmp/screen.png"}}
+			}
+			sink := &poolSink{onDelta: func() { control <- guidance }}
 			out := adapter.Execute(ctx, agent.Spec{
 				Thread: domain.Thread{ID: "steer-fixture", Worktree: worktree, Runtime: "codex"},
 				Run:    domain.Run{ID: "turn-" + input, Input: "wait-steer", Kind: "agent"},

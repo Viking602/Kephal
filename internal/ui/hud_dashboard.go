@@ -101,7 +101,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 	}
 
 	// Collect signed-in subscription runtimes that do not yet have bucket metrics
-	// (e.g. Claude Code before rate_limit_event, or AGY / Dim before manual quota refresh).
+	// (e.g. Claude Code before rate_limit_event, Dim before manual refresh, or Codex/AGY before initial poll).
 	// Runtimes without SubscriptionQuota (like Pi) and signed-out / non-subscription entries are excluded.
 	type connectedNoQuota struct {
 		rt           string
@@ -145,7 +145,8 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 		if note == "" {
 			if domain.RuntimeSupportsManualQuotaRefresh(rt) {
 				note = "Syncs on startup & during runs"
-			} else if info.Account != nil && info.Account.LoggedIn && domain.RuntimeSupportsActiveQuotaSync(rt) && info.Account.AuthMethod == "chatgpt" {
+			} else if info.Account != nil && info.Account.LoggedIn && domain.RuntimeSupportsPeriodicQuotaPoll(rt) &&
+				(rt != "codex" || info.Account.AuthMethod == "chatgpt") {
 				note = "No live quota reported yet."
 			}
 		}
@@ -1057,7 +1058,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 									runtimeLogo(c, rtID, 13)
 								}
 							}
-							emphasizedText(c, display, 11.5, 500, fg, active).SingleLine()
+							ui.Text(c, display).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
 						}).OnClick(func() {
 							s.usagePinnedQuotaRT = rtID
 							s.usageSchedDayFilter = 0
@@ -1126,7 +1127,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 							} else if hasEv {
 								wkCol = p.Text
 							}
-							emphasizedText(c, wk, 11, 500, wkCol, isToday || isPinned || hasEv).SingleLine()
+							ui.Text(c, wk).FontSize(11).FontWeight(500).TextColor(wkCol).SingleLine()
 							if !narrow {
 								ui.Text(c, md).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 							}
@@ -1301,7 +1302,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 						if item.Imminent {
 							etaCol = p.Accent
 						}
-						emphasizedText(c, item.EtaShort, 11.5, 520, etaCol, item.Imminent).MinWidth(98).TextAlign(ui.End).FontFeatures("tnum").SingleLine().Shrink(0)
+						ui.Text(c, item.EtaShort).FontSize(11.5).FontWeight(520).TextColor(etaCol).MinWidth(98).TextAlign(ui.End).FontFeatures("tnum").SingleLine().Shrink(0)
 					})
 				}
 			})

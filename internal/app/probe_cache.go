@@ -22,7 +22,7 @@ const (
 	probeCacheFileName = "probe_cache.json"
 	probeCacheVersion  = 4
 	probeFreshTTL      = 90 * time.Second
-	agyProbeFreshTTL   = 30 * time.Minute
+	agyModelFreshTTL   = 30 * time.Minute
 	probeEmptyTTL      = 3 * time.Second
 	probeDiskMaxAge    = 7 * 24 * time.Hour
 	codexQuotaStaleTTL = 15 * time.Minute
@@ -50,10 +50,25 @@ func codexQuotaIncomplete(info agent.Info) bool {
 	return info.Available && expectsQuota && (info.Quota == nil || len(info.Quota.Buckets) == 0)
 }
 
+func agyQuotaIncomplete(info agent.Info) bool {
+	if !info.Available {
+		return false
+	}
+	if info.Account != nil && !info.Account.LoggedIn {
+		return false
+	}
+	if info.Quota != nil && info.Quota.Note != "" {
+		return true
+	}
+	return info.Quota == nil || len(info.Quota.Buckets) == 0
+}
+
 func runtimeQuotaIncomplete(rt string, info agent.Info) bool {
 	switch rt {
 	case "codex":
 		return codexQuotaIncomplete(info)
+	case "agy":
+		return agyQuotaIncomplete(info)
 	default:
 		return false
 	}
@@ -61,6 +76,19 @@ func runtimeQuotaIncomplete(rt string, info agent.Info) bool {
 
 func hasQuotaData(q *agent.QuotaInfo) bool {
 	return q != nil && (len(q.Buckets) > 0 || q.Credits != "" || q.Unlimited || q.ResetCredits > 0)
+}
+
+func cachedAGYInfo(info agent.Info, now time.Time) agent.Info {
+	if q := info.Quota; q != nil {
+		if !hasQuotaData(q) {
+			info.Quota = nil
+		} else if pruned := pruneExpiredQuota(q, now); pruned != nil {
+			info.Quota = pruned
+		} else {
+			info.Quota = nil
+		}
+	}
+	return info
 }
 
 func cachedCodexInfo(info agent.Info, now time.Time) agent.Info {
@@ -404,7 +432,7 @@ func loadProbeCacheEntries(dataDir string, settings domain.RuntimeSettings) map[
 		}
 		if rt == "codex" {
 			entry.Info = cachedCodexInfo(entry.Info, now)
-		} else if rt == "claude" || rt == "agy" {
+		} else if rt == "claude" || rt == "agy" || domain.RuntimeSupportsManualQuotaRefresh(rt) {
 			if kept := pruneExpiredQuota(entry.Info.Quota, now); kept != nil {
 				kept.Note = ""
 				entry.Info.Quota = kept

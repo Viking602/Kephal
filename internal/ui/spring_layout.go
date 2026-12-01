@@ -5,15 +5,15 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/buildinfo"
-	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/app"
+	"vortex/internal/buildinfo"
+	"vortex/internal/domain"
+	"vortex/internal/ui/kubai"
 )
 
 const (
@@ -818,7 +818,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 									for _, pr := range s.sortedVisibleProjects() {
 										item := pr
 										sel := item.ID == proj.ID
-										row := ui.ButtonBase(c.Key("topbar-wb-proj-opt-" + item.ID)).Label(item.Name).
+										row := ui.ButtonBase(c.Key("topbar-wb-proj-opt-"+item.ID)).Label(item.Name).
 											FillWidth().Padding(6, 8).Gap(8).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
 										if sel {
 											row.Background(p.SidebarRowSelected)
@@ -1281,36 +1281,32 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			if s.workbench.cliMode {
 				s.sidebarCLIWorkspaceBody(c, p)
 			} else {
-				// ── ✦ 进行中 · N  +  quiet ghost [仅看运行中] toggle ──
-				ui.Row(c).FillWidth().Padding(4, 10, 4, 12).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-					starCol := p.TextSubtle.Alpha(0.75)
-					if len(liveThreads) > 0 {
-						starCol = p.Accent2
-					}
-					ui.Text(c, "✦").FontSize(10).TextColor(starCol).SingleLine().Shrink(0)
-					ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).
-						FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
-					ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).
-						Height(22).Padding(0, 8).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-					fg := p.TextSubtle
-					if s.filterActiveOnly {
-						ro.Background(p.AccentFill.Alpha(0.14)).Border(1, p.AccentFill.Alpha(0.32))
-						fg = chrome.RailActiveFg
-					} else if ro.Hovered() {
-						ro.Background(p.SidebarRowHover).Border(1, ui.Transparent)
-						fg = p.Text
-					} else {
-						ro.Background(ui.Transparent).Border(1, ui.Transparent)
-					}
-					ro.Children(func() {
-						ui.Text(c, s.tr("Running only")).FontSize(11).FontWeight(540).TextColor(fg).SingleLine()
-					}).OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
-				})
-
-				// ── Scrollable Session List ──
 				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
+					ui.Row(c.Key("sidebar-running-filter")).FillWidth().Padding(4, 10, 4, 12).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						starCol := p.TextSubtle.Alpha(0.75)
+						if len(liveThreads) > 0 {
+							starCol = p.Accent2
+						}
+						ui.Text(c, "✦").FontSize(10).TextColor(starCol).SingleLine().Shrink(0)
+						ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).
+							FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
+						ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).
+							Height(22).Padding(0, 8).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						fg := p.TextSubtle
+						if s.filterActiveOnly {
+							ro.Background(p.AccentFill.Alpha(0.14)).Border(1, p.AccentFill.Alpha(0.32))
+							fg = chrome.RailActiveFg
+						} else if ro.Hovered() {
+							ro.Background(p.SidebarRowHover).Border(1, ui.Transparent)
+							fg = p.Text
+						} else {
+							ro.Background(ui.Transparent).Border(1, ui.Transparent)
+						}
+						ro.Children(func() {
+							ui.Text(c, s.tr("Running only")).FontSize(11).FontWeight(540).TextColor(fg).SingleLine()
+						}).OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
+					})
 					listCol := ui.Column(c.Key("atelier-sb-list")).FillWidth().Padding(0, 8, 10, 8).Gap(3)
-					s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, chrome, activeThreads, reduceMotion)
 					listCol.Children(func() {
 						if len(s.snapshot.Projects) == 0 {
 							ui.Column(c).Margin(6, 4).Padding(18, 12).Gap(10).Radius(12).AlignItems(ui.Center).
@@ -1356,6 +1352,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 							}
 						}
 					})
+					s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, chrome, activeThreads, reduceMotion)
 				})
 
 				// ── Docked Settled Drawer ──
@@ -1540,7 +1537,7 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 			// side by side without squeezing Conversation below minConversationPaneWidth.
 			if subBottomProg > 0.005 && found {
 				drawerH := clampF32(islandH*0.42, 200, max(200, min(float32(380), islandH-minConversationPaneHeight)))
-				ui.Box(c.Key("atelier-sub-bottom-slot")).FillWidth().Height(drawerH * subBottomProg).Clip().Shrink(0).
+				ui.Box(c.Key("atelier-sub-bottom-slot")).FillWidth().Height(drawerH*subBottomProg).Clip().Shrink(0).
 					Material(translucentGlassMaterial(p, chrome.RightIslandBg, 0.36, 0.38)).
 					BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75)).Children(func() {
 					ui.Box(c).FillWidth().Height(drawerH).

@@ -580,3 +580,278 @@ func TestExecuteAuthOrVerificationFailureSkipsPostRunQuotaSyncAndSetsBackoff(t *
 		t.Fatalf("auth/verification failure must not schedule immediate post-run quota probe (pending=%v calls=%d)", pending, ad.quotaOnlyCalls.Load())
 	}
 }
+
+func TestPeriodicQuotaPollingStateEvery3MinAndScope(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	qs := &quotaSyncState{
+		now:      func() time.Time { return now },
+		randIntn: func(int) int { return 0 }, // deterministic 3m00s periodic interval
+		byRT:     make(map[string]*rtQuotaSync),
+	}
+
+	// Only AGY and Codex participate in periodic polling; Claude, Dim, and Pi never trigger.
+	for _, excluded := range []string{"claude", "dim", "pi"} {
+		if qs.onPeriodicTick(excluded) {
+			t.Fatalf("did not expect periodic polling to trigger for %q", excluded)
+		}
+	}
+
+	// Record initial cold-start sync at t=0 for both AGY and Codex.
+	qs.recordSync("agy", now)
+	qs.recordSync("codex", now)
+
+	// Before 3 minutes, neither AGY nor Codex triggers.
+	now = now.Add(2*time.Minute + 59*time.Second)
+	if qs.onPeriodicTick("agy") || qs.onPeriodicTick("codex") {
+		t.Fatal("periodic polling must not trigger before 3-minute interval")
+	}
+
+	// At t=3m, both AGY and Codex become due, and pending suppresses duplicate triggers.
+	now = now.Add(1 * time.Second)
+	if !qs.onPeriodicTick("agy") {
+		t.Fatal("expected AGY periodic poll trigger at 3m")
+	}
+	if qs.onPeriodicTick("agy") {
+		t.Fatal("must not double-trigger AGY while poll is pending")
+	}
+	if !qs.onPeriodicTick("codex") {
+		t.Fatal("expected Codex periodic poll trigger at 3m")
+	}
+	qs.clearPending("agy")
+	qs.recordSync("agy", now)
+	qs.clearPending("codex")
+	qs.recordSync("codex", now)
+
+	// Failure backoff suppresses periodic retries until backoff expires.
+	qs.recordFailure("agy", false, now)
+	now = now.Add(89 * time.Second)
+	if qs.onPeriodicTick("agy") {
+		t.Fatal("must honor error backoff on AGY periodic polling")
+	}
+	now = now.Add(quotaPeriodicPollInterval)
+	if !qs.onPeriodicTick("agy") {
+		t.Fatal("expected AGY periodic poll retry once backoff and interval elapsed")
+	}
+	qs.clearPending("agy")
+
+	// Auth-blocked / signed-out failure sets 10-minute backoff.
+	qs.recordFailure("agy", true, now)
+	now = now.Add(5 * time.Minute)
+	if qs.onPeriodicTick("agy") {
+		t.Fatal("must honor 10m auth-blocked backoff for AGY")
+	}
+	now = now.Add(5 * time.Minute)
+	if !qs.onPeriodicTick("agy") {
+		t.Fatal("expected AGY periodic poll retry after 10m backoff expired")
+	}
+}
+
+func TestRunQuotaPollingPollsAGYAndCodexAndSkipsNonEligible(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	future := time.Now().Add(4 * time.Hour).Unix()
+	agyPolled := make(chan struct{}, 4)
+	codexPolled := make(chan struct{}, 4)
+	var agyStep atomic.Int32
+
+	agyAd := &quotaProberTestAdapter{
+		fullFn: func(context.Context) agent.Info {
+			return agent.Info{
+				Name:      "AGY",
+				Version:   "1.5.20",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "pilot@example.test"},
+				Models:    []domain.ModelInfo{{ID: "gemini-4-neon", IsDefault: true}},
+				Quota: &agent.QuotaInfo{
+					UpdatedAt: time.Now().Unix(),
+					Buckets:   []agent.QuotaBucket{{ID: "gemini-5h", Group: "Gemini Models", Label: "5h", UsedPercent: 10, WindowMinutes: 300, ResetsAt: future}},
+				},
+			}
+		},
+		quotaFn: func(context.Context) (*agent.AccountInfo, *agent.QuotaInfo) {
+			step := agyStep.Add(1)
+			defer func() {
+				select {
+				case agyPolled <- struct{}{}:
+				default:
+				}
+			}()
+			if step == 1 {
+				return &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "pilot@example.test"},
+					&agent.QuotaInfo{
+						UpdatedAt: time.Now().Unix(),
+						Buckets:   []agent.QuotaBucket{{ID: "gemini-5h", Group: "Gemini Models", Label: "5h", UsedPercent: 28, WindowMinutes: 300, ResetsAt: future}},
+					}
+			}
+			// Simulate HTTP 403 account verification required on second poll: must keep cached 28% clean and apply 10m backoff.
+			return &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "pilot@example.test"},
+				&agent.QuotaInfo{Note: "AGY requires account verification (HTTP 403). Run `agy` in a terminal to complete verification in your browser."}
+		},
+	}
+
+	codexAd := &quotaProberTestAdapter{
+		fullFn: func(context.Context) agent.Info {
+			return agent.Info{
+				Name:      "Codex",
+				Version:   "0.171.0",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Email: "codex@example.test", Plan: "Pro"},
+				Models:    []domain.ModelInfo{{ID: "gpt-5.4", IsDefault: true}},
+				Quota: &agent.QuotaInfo{
+					UpdatedAt: time.Now().Unix(),
+					Buckets:   []agent.QuotaBucket{{ID: "codex:primary", Group: "Codex", Label: "5h", UsedPercent: 15, WindowMinutes: 300, ResetsAt: future}},
+				},
+			}
+		},
+		quotaFn: func(context.Context) (*agent.AccountInfo, *agent.QuotaInfo) {
+			defer func() {
+				select {
+				case codexPolled <- struct{}{}:
+				default:
+				}
+			}()
+			return &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Email: "codex@example.test", Plan: "Pro"},
+				&agent.QuotaInfo{
+					UpdatedAt: time.Now().Unix(),
+					Buckets:   []agent.QuotaBucket{{ID: "codex:primary", Group: "Codex", Label: "5h", UsedPercent: 33, WindowMinutes: 300, ResetsAt: future}},
+				}
+		},
+	}
+
+	claudeAd := &quotaProberTestAdapter{
+		fullFn: func(context.Context) agent.Info {
+			return agent.Info{
+				Name:      "Claude Code",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth_token", Plan: "Max 5x"},
+				Models:    []domain.ModelInfo{{ID: "claude-sonnet-4-6"}},
+			}
+		},
+	}
+
+	dimAd := &quotaProberTestAdapter{
+		fullFn: func(context.Context) agent.Info {
+			return agent.Info{
+				Name:      "DimAgent",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Pro"},
+				Models:    []domain.ModelInfo{{ID: "dim/auto"}},
+			}
+		},
+	}
+
+	a, err := New(ctx, dir, db, map[string]agent.Adapter{
+		"agy":    agyAd,
+		"codex":  codexAd,
+		"claude": claudeAd,
+		"dim":    dimAd,
+	}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		a.Wait()
+	}()
+
+	a.WarmProbes(ctx)
+	if agyAd.quotaOnlyCalls.Load() != 0 || codexAd.quotaOnlyCalls.Load() != 0 {
+		t.Fatalf("expected cold start to use full probe, got agy=%d codex=%d", agyAd.quotaOnlyCalls.Load(), codexAd.quotaOnlyCalls.Load())
+	}
+
+	// Advance clock by 3m+ and start periodic polling loop with a fast test tick.
+	baseNow := time.Now().Add(quotaPeriodicPollInterval + quotaPeriodicPollJitterMax + time.Second)
+	var curNowMu sync.Mutex
+	curNow := baseNow
+	a.quotaSync.mu.Lock()
+	a.quotaSync.now = func() time.Time {
+		curNowMu.Lock()
+		defer curNowMu.Unlock()
+		return curNow
+	}
+	a.quotaSync.randIntn = func(int) int { return 0 }
+	a.quotaSync.mu.Unlock()
+
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		a.runQuotaPollingWithInterval(pollCtx, 15*time.Millisecond)
+	}()
+
+	select {
+	case <-agyPolled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for periodic AGY `/usage` poll")
+	}
+	select {
+	case <-codexPolled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for periodic Codex RPC poll")
+	}
+	cancelPoll()
+	<-pollDone
+
+	// Wait briefly for cache publish after ProbeQuota returns.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c := a.cachedRuntimes(domain.DefaultRuntimeSettings(), "")
+		if c["agy"].Quota != nil && len(c["agy"].Quota.Buckets) == 1 && c["agy"].Quota.Buckets[0].UsedPercent == 28 &&
+			c["codex"].Quota != nil && len(c["codex"].Quota.Buckets) == 1 && c["codex"].Quota.Buckets[0].UsedPercent == 33 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cached := a.cachedRuntimes(domain.DefaultRuntimeSettings(), "")
+	if cached["agy"].Quota == nil || cached["agy"].Quota.Buckets[0].UsedPercent != 28 {
+		t.Fatalf("expected AGY quota updated to 28%% by periodic poll, got %+v", cached["agy"].Quota)
+	}
+	if cached["codex"].Quota == nil || cached["codex"].Quota.Buckets[0].UsedPercent != 33 {
+		t.Fatalf("expected Codex quota updated to 33%% by periodic poll, got %+v", cached["codex"].Quota)
+	}
+	if claudeAd.quotaOnlyCalls.Load() != 0 || dimAd.quotaOnlyCalls.Load() != 0 {
+		t.Fatalf("periodic polling must NOT poll Claude or Dim, got claude=%d dim=%d", claudeAd.quotaOnlyCalls.Load(), dimAd.quotaOnlyCalls.Load())
+	}
+
+	// Second AGY poll returns HTTP 403 verification required -> cached 28% remains clean and 10m backoff is applied.
+	curNowMu.Lock()
+	curNow = curNow.Add(quotaPeriodicPollInterval + time.Second)
+	checkAt := curNow
+	curNowMu.Unlock()
+	a.runBackgroundQuotaSync(ctx, "agy")
+	after403 := a.cachedRuntimes(domain.DefaultRuntimeSettings(), "agy")["agy"]
+	if after403.Quota == nil || len(after403.Quota.Buckets) != 1 || after403.Quota.Buckets[0].UsedPercent != 28 || after403.Quota.Note != "" {
+		t.Fatalf("background 403 error must preserve cached AGY quota cleanly without warning note, got %+v", after403.Quota)
+	}
+	a.quotaSync.mu.Lock()
+	backoff := a.quotaSync.byRT["agy"].backoffUntil
+	a.quotaSync.mu.Unlock()
+	if backoff.Sub(checkAt) < quotaSignedOutBackoff-time.Second {
+		t.Fatalf("expected 403 verification error to trigger 10m backoff, got %v", backoff.Sub(checkAt))
+	}
+
+	// Signed-out AGY and API-key Codex must be skipped cleanly by periodic polling.
+	a.probeMu.Lock()
+	agyEntry := a.probeCache["agy"]
+	agyEntry.info.Account = &agent.AccountInfo{LoggedIn: false, AuthMethod: "google"}
+	a.probeCache["agy"] = agyEntry
+	codexEntry := a.probeCache["codex"]
+	codexEntry.info.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}
+	a.probeCache["codex"] = codexEntry
+	a.probeMu.Unlock()
+
+	if !a.shouldSkipPeriodicQuotaPoll("agy") {
+		t.Fatal("expected signed-out AGY to be skipped by periodic quota polling")
+	}
+	if !a.shouldSkipPeriodicQuotaPoll("codex") {
+		t.Fatal("expected non-ChatGPT (api_key) Codex to be skipped by periodic quota polling")
+	}
+}

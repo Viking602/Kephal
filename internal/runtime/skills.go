@@ -273,6 +273,9 @@ func BuiltinCommandsForRuntime(runtimeID string) []domain.AgentCommand {
 	case "pi":
 		return append([]domain.AgentCommand{
 			{Name: "compact", Description: "Compact conversation history via Pi RPC compaction", ArgumentHint: "[instructions]", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "pi"},
+			{Name: "fast", Description: "Switch ChatGPT/Codex speed tier to Fast", Kind: domain.CommandKindSlash, Scope: "host", Source: "pi", HostAction: "speed:fast"},
+			{Name: "ultrafast", Description: "Switch ChatGPT/Codex speed tier to Ultrafast", Kind: domain.CommandKindSlash, Scope: "host", Source: "pi", HostAction: "speed:ultrafast"},
+			{Name: "standard", Description: "Switch ChatGPT/Codex speed tier back to Standard", Kind: domain.CommandKindSlash, Scope: "host", Source: "pi", HostAction: "speed:standard"},
 		}, hostCommon...)
 	case "dim":
 		return append([]domain.AgentCommand{
@@ -280,6 +283,9 @@ func BuiltinCommandsForRuntime(runtimeID string) []domain.AgentCommand {
 			{Name: "usage", Description: "Show provider account subscription and quota usage", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "dim"},
 			{Name: "goal", Description: "Inspect or set an autonomous branch goal", ArgumentHint: "[set|edit|pause|resume|clear] [objective]", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "dim"},
 			{Name: "loop", Description: "Start or manage scheduled agent loops", ArgumentHint: "[interval] <prompt> | stop [id]", Kind: domain.CommandKindSlash, Scope: "builtin", Source: "dim"},
+			{Name: "fast", Description: "Switch speed tier to Fast", Kind: domain.CommandKindSlash, Scope: "host", Source: "dim", HostAction: "speed:fast"},
+			{Name: "ultrafast", Description: "Switch speed tier to Ultrafast", Kind: domain.CommandKindSlash, Scope: "host", Source: "dim", HostAction: "speed:ultrafast"},
+			{Name: "standard", Description: "Switch speed tier back to Standard", Kind: domain.CommandKindSlash, Scope: "host", Source: "dim", HostAction: "speed:standard"},
 		}, hostCommon...)
 	default:
 		return hostCommon

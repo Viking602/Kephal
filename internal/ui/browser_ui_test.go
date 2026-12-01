@@ -404,15 +404,16 @@ func TestBrowserPageContextMenuKeyboardAndViewportEdges(t *testing.T) {
 		}
 	}
 	saveOptionalBrowserShot(t, tt, "context-menu-page-light.png")
-	pdf := s.tr("Save page as PDF")
-	pdfBefore, ok := tt.Find(pdf)
+	reload := s.tr("Reload")
+	reloadBefore, ok := tt.Find(reload)
 	if !ok {
-		t.Fatalf("the page menu is missing %q", pdf)
+		t.Fatalf("the page menu is missing %q", reload)
 	}
-	tt.Move(pdfBefore.X+pdfBefore.W/2, pdfBefore.Y+pdfBefore.H/2)
-	tt.Frame()
-	if pdfAfter, ok := tt.Find(pdf); !ok || pdfAfter != pdfBefore {
-		t.Fatalf("highlight changed the PDF label bounds: %v -> %v", pdfBefore, pdfAfter)
+	tt.Key(0, ui.KeyHome)
+	tt.Key(0, ui.KeyDown)
+	tt.Advance(220 * time.Millisecond)
+	if reloadAfter, ok := tt.Find(reload); !ok || reloadAfter != reloadBefore {
+		t.Fatalf("highlight changed the Reload label bounds: %v -> %v", reloadBefore, reloadAfter)
 	}
 	saveOptionalBrowserShot(t, tt, "context-menu-page-light-highlighted.png")
 	tt.Key(0, ui.KeyEscape)

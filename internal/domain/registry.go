@@ -40,6 +40,7 @@ const (
 // subscription plans and quota reporting, and how quota refreshes behave.
 type SubscriptionQuotaCapability struct {
 	SyncMode        QuotaSyncMode `json:"sync_mode,omitempty"`
+	PeriodicPoll    bool          `json:"periodic_poll,omitempty"`
 	ManualRefresh   bool          `json:"manual_refresh,omitempty"`
 	RequirePlanMeta bool          `json:"require_plan_meta,omitempty"`
 }
@@ -116,7 +117,8 @@ var (
 					ConfigMode:    ProviderConfigTOMLProvider,
 				},
 				SubscriptionQuota: &SubscriptionQuotaCapability{
-					SyncMode: QuotaSyncActive,
+					SyncMode:     QuotaSyncActive,
+					PeriodicPoll: true,
 				},
 			},
 		},
@@ -146,8 +148,8 @@ var (
 			Capabilities: RuntimeCapabilities{
 				MidTurnSteer: true,
 				SubscriptionQuota: &SubscriptionQuotaCapability{
-					SyncMode:      QuotaSyncActive,
-					ManualRefresh: true,
+					SyncMode:     QuotaSyncActive,
+					PeriodicPoll: true,
 				},
 			},
 		},
@@ -158,6 +160,7 @@ var (
 			BrandHue: huePtr(288),
 			LogoSlug: "pi",
 			Capabilities: RuntimeCapabilities{
+				SpeedTiers:   true,
 				MidTurnSteer: true,
 				CustomProviders: &CustomProviderCapability{
 					SupportedAPIs:     []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIAnthropic, ProviderAPIGoogle},
@@ -173,6 +176,7 @@ var (
 			BrandHue: huePtr(138),
 			LogoSlug: "dim",
 			Capabilities: RuntimeCapabilities{
+				SpeedTiers:   true,
 				MidTurnSteer: true,
 				CustomProviders: &CustomProviderCapability{
 					SupportedAPIs: []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIGoogle, ProviderAPIAnthropic},
@@ -354,6 +358,14 @@ func RuntimeSupportsSubscriptionQuota(id string) bool {
 func RuntimeSupportsActiveQuotaSync(id string) bool {
 	cap, ok := RuntimeSubscriptionQuotaCap(id)
 	return ok && cap.SyncMode == QuotaSyncActive
+}
+
+// RuntimeSupportsPeriodicQuotaPoll reports whether runtime id participates in
+// background periodic quota polling (e.g. Codex `account/rateLimits/read` and
+// AGY `agy -p /usage`).
+func RuntimeSupportsPeriodicQuotaPoll(id string) bool {
+	cap, ok := RuntimeSubscriptionQuotaCap(id)
+	return ok && cap.SyncMode == QuotaSyncActive && cap.PeriodicPoll
 }
 
 // RuntimeSupportsManualQuotaRefresh reports whether runtime id supports user-triggered

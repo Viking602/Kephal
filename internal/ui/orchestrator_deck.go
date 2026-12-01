@@ -348,7 +348,7 @@ func (s *desktop) settingsOrchestratorRows(c *ui.Context, p palette, rt string, 
 							fg = p.Text
 						}
 						pill.Children(func() {
-							emphasizedText(c, lbl, 11.5, 500, fg, active).SingleLine()
+							ui.Text(c, lbl).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
 						}).OnClick(func() {
 							nextE := resolvedEff
 							if nextLevels := s.pickerEffortsForModel(rt, cid); len(nextLevels) > 0 && !slices.Contains(nextLevels, nextE) {

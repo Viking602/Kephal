@@ -100,7 +100,38 @@ func TestParseAGYUsageCamelCaseNestedDisabledAndGlog(t *testing.T) {
 	}
 }
 
-func TestProbeStatusSkipsCLIWithoutManualQuotaContext(t *testing.T) {
+func TestParseAGYUsageEpochResetTimeNormalizedToZero(t *testing.T) {
+	raw := []byte(`{
+		"status": "SUCCESS",
+		"command": {
+			"name": "usage",
+			"data": {
+				"groups": [{
+					"name": "Claude and GPT models",
+					"buckets": [{
+						"id": "3p-5h",
+						"name": "Five Hour Limit Remaining",
+						"window": "5h",
+						"remaining_fraction": 1,
+						"reset_time": "1970-01-01T00:00:00Z"
+					}]
+				}]
+			}
+		}
+	}`)
+	_, quota := parseAGYUsageJSON(raw)
+	if quota == nil || len(quota.Buckets) != 1 {
+		t.Fatalf("expected 1 quota bucket, got %+v", quota)
+	}
+	if quota.Buckets[0].ResetsAt != 0 {
+		t.Fatalf("expected epoch reset_time to normalize to 0, got %d", quota.Buckets[0].ResetsAt)
+	}
+}
+
+func TestProbeStatusQueriesUsageCLIWithoutManualQuotaContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture requires a POSIX shell")
+	}
 	geminiHome := t.TempDir()
 	settingsDir := filepath.Join(geminiHome, "antigravity-cli")
 	if err := os.MkdirAll(settingsDir, 0o700); err != nil {
@@ -112,14 +143,21 @@ func TestProbeStatusSkipsCLIWithoutManualQuotaContext(t *testing.T) {
 	}
 	t.Setenv("GEMINI_HOME", geminiHome)
 
-	// Point at a bogus/sentinel path: automated probes must NEVER execute `agy -p /usage`.
-	cli := filepath.Join(t.TempDir(), "must-not-run-agy")
+	cli := filepath.Join(t.TempDir(), "agy")
+	script := `#!/bin/sh
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"Five Hour Limit","window":"5h","remaining_fraction":0.75,"reset_time":"2099-01-01T05:00:00Z"}]}]}}}'
+`
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Standard/polling probes without WithManualQuota must still invoke `agy -p /usage`.
 	acc, quota := (Codec{}).ProbeStatus(t.Context(), platform.ResolvedExecutable{Path: cli}, domain.RuntimeConfig{})
 	if acc == nil || !acc.LoggedIn || acc.Email != "dev@example.test" || acc.Plan != "Google AI Pro" {
-		t.Fatalf("expected non-secret settings account without running CLI, got account=%+v", acc)
+		t.Fatalf("expected enriched settings account, got account=%+v", acc)
 	}
-	if quota != nil {
-		t.Fatalf("expected nil quota when manual quota context is absent, got quota=%+v", quota)
+	if quota == nil || len(quota.Buckets) != 1 || math.Abs(quota.Buckets[0].UsedPercent-25.0) > 0.01 {
+		t.Fatalf("expected live CLI quota without manual context, got quota=%+v", quota)
 	}
 }
 

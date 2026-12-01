@@ -123,7 +123,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 									} else if card.Hovered() {
 										txtCol = p.Text
 									}
-									emphasizedText(c, name, 13, 540, txtCol, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+									ui.Text(c, name).FontSize(13).FontWeight(540).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 									switch {
 									case job.State == app.InstallRunning:
 										ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
@@ -555,7 +555,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 									icCol, txtCol = p.Text, p.Text
 								}
 								ui.Icon(c, m.icon).FontSize(12.5).TextColor(icCol).Shrink(0)
-								emphasizedText(c, m.title, 12, 500, txtCol, active).SingleLine()
+								ui.Text(c, m.title).FontSize(12).FontWeight(500).TextColor(txtCol).SingleLine()
 							}).OnClick(func() {
 								updated := s.settingsDraft.ConfigFor(rt)
 								updated.Mode = m.mode
@@ -607,13 +607,16 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				})
 			})
 
-			// Row B2: Codex Speed Tier
-			if rt == "codex" {
+			// Row B2: Speed Tier (Codex & Pi ChatGPT/Codex models)
+			if domain.RuntimeSupportsSpeed(rt) {
 				speedSpecs := s.serviceTiersForModel(rt, cfg.Model)
 				if len(speedSpecs) == 0 {
 					speedSpecs = s.codexSpeedSpecs()
 				}
 				effTier := s.resolvedServiceTier(rt, cfg.Model, cfg.ServiceTier)
+				if effTier == domain.TierStandard && cfg.ServiceTier != domain.TierDefault {
+					effTier = domain.NormalizeServiceTier(cfg.ServiceTier)
+				}
 				var activeSpeed speedTierSpec
 				for _, sp := range speedSpecs {
 					if sp.tier == effTier {
@@ -637,7 +640,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							opt := sp
 							active := effTier == opt.tier
 							optBg, optBorder, optFg, optIcon := speedTierColors(p, opt.tier)
-							pill := ui.ButtonBase(c.Key("speed-codex-"+string(opt.tier))).Label(opt.label).
+							pill := ui.ButtonBase(c.Key("speed-"+rt+"-"+string(opt.tier))).Label(opt.label).
 								Height(28).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 								Cursor(ui.CursorPointer).Transition(p.Transition)
 							switch {
@@ -660,7 +663,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 									icCol = optFg.Alpha(0.75)
 								}
 								ui.Icon(c, optIcon).FontSize(12.5).TextColor(icCol).Shrink(0)
-								emphasizedText(c, opt.label, 12, 500, txtCol, active).SingleLine()
+								ui.Text(c, opt.label).FontSize(12).FontWeight(500).TextColor(txtCol).SingleLine()
 							}).OnClick(func() {
 								updated := s.settingsDraft.ConfigFor(rt)
 								updated.ServiceTier = opt.tier
@@ -736,7 +739,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 													txtCol = ultraAccentColor(p.Dark)
 												}
 											}
-											emphasizedText(c, lbl, 12, 500, txtCol, active).SingleLine()
+											ui.Text(c, lbl).FontSize(12).FontWeight(500).TextColor(txtCol).SingleLine()
 										}).OnClick(func() {
 											updated := s.settingsDraft.ConfigFor(rt)
 											updated.Effort = stepLvl
@@ -1189,7 +1192,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 					})
 				})
 			} else {
-				// Smooth querying status row while fetching initial quota for non-AGY providers
+				// Smooth querying status row while fetching initial quota for auto-polled providers
 				s.animatedDisclosureOn(c, cardHost, "rt-other-probing-"+rt, !hasBuckets && probingRT, reduceMotion, func() {
 					ui.Row(c).FillWidth().Padding(12, 18).Gap(8).AlignItems(ui.Center).Children(func() {
 						s.quotaSpinnerIcon(c, cardHost, "rt-other-probe-spin-"+rt, 13, p.Accent, true, kubai.Gauge(), reduceMotion)

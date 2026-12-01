@@ -9,11 +9,10 @@ import (
 	"sync"
 	"unicode"
 
-	"vortex/internal/domain"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"vortex/internal/domain"
 )
 
 type themePreset struct {
@@ -145,10 +144,10 @@ type themeFontConfigKey struct {
 }
 
 var (
-	themeConfigsOnce     sync.Once
-	themeConfigs         map[string]*ltheme.Config
-	themeFontConfigsMu   sync.RWMutex
-	themeFontConfigs     = map[themeFontConfigKey]*ltheme.Config{}
+	themeConfigsOnce   sync.Once
+	themeConfigs       map[string]*ltheme.Config
+	themeFontConfigsMu sync.RWMutex
+	themeFontConfigs   = map[themeFontConfigKey]*ltheme.Config{}
 )
 
 func textSelectionColor(p palette) ui.Color {
@@ -785,22 +784,6 @@ func (p palette) editorTheme(native *ui.Theme) *editor.Theme {
 		ct.Modified = p.Accent
 	}
 	return ct
-}
-
-func terminalThemes(preset string, prefs ui.Preferences) (light, dark *terminal.Theme) {
-	lp := resolvePalette(preset, false, prefs)
-	dp := resolvePalette(preset, true, prefs)
-	lt := terminal.LightTheme()
-	lt.Background = lp.TerminalBg
-	lt.Foreground = lp.TerminalFg
-	lt.Cursor = lp.TerminalCursor
-	lt.Selection = lp.Accent.Alpha(0.24)
-	dt := terminal.DarkTheme()
-	dt.Background = dp.TerminalBg
-	dt.Foreground = dp.TerminalFg
-	dt.Cursor = dp.TerminalCursor
-	dt.Selection = dp.Accent.Alpha(0.28)
-	return lt, dt
 }
 
 var monogramSwatchesDark = [][2]string{

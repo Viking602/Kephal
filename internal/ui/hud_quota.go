@@ -781,7 +781,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 					})
 				}
 
-				// Show connected subscription providers currently without quota buckets (e.g. AGY / Dim before manual refresh)
+				// Show connected subscription providers currently without quota buckets (e.g. Dim before manual refresh, or Codex/AGY/Claude before first bucket arrives)
 				for _, rtDesc := range domain.RegisteredRuntimes() {
 					if seenRT[rtDesc.ID] {
 						continue
@@ -793,14 +793,14 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 					unloadedWrap := ui.Column(c.Key("hdr-quota-unloaded-" + rtDesc.ID)).FillWidth()
 					manualRefresh := domain.RuntimeSupportsManualQuotaRefresh(rtDesc.ID)
+					rtID := rtDesc.ID
+					rtProbing := s.isProbingRuntime(rtID)
 					unloadedWrap.Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 0).Children(func() {
 							agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
 							ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
 							ui.Spacer(c)
 							if manualRefresh {
-								rtID := rtDesc.ID
-								rtProbing := s.isProbingRuntime(rtID)
 								chk := ui.ButtonBase(c.Key("hdr-quota-check-"+rtID)).Label(s.tr("Check quota")).
 									Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
 									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
@@ -819,6 +819,12 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 									}
 									ui.Text(c, chkLbl).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
 								}).OnClick(func() { s.probeManualQuota(rtID) })
+							} else if rtProbing {
+								ui.Row(c).Height(18).Padding(0, 7).Gap(4).Radius(9).AlignItems(ui.Center).
+									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
+									s.quotaSpinnerIcon(c, unloadedWrap, "hdr-spin-"+rtID, 10, p.Accent, true, kubai.RefreshCw(), reduceMotion)
+									ui.Text(c, s.queryingShortLabel()).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
+								})
 							} else {
 								ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
 									Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
@@ -826,8 +832,8 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 								})
 							}
 						})
-						if manualRefresh {
-							s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-shimmer-"+rtDesc.ID, s.isProbingRuntime(rtDesc.ID), reduceMotion, 6, 2)
+						if manualRefresh || rtProbing {
+							s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-shimmer-"+rtDesc.ID, rtProbing, reduceMotion, 6, 2)
 						}
 					})
 				}

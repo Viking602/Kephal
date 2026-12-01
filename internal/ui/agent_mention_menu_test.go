@@ -336,15 +336,14 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 		t.Fatalf("expected Claude chip updated via stable ID after earlier removal, got %+v", v.delegations)
 	}
 
-	// 3. Running Codex turn disables Steer ("引导") whenever composer carries Delegations,
-	//    and demo promoteQueued refuses steer promotion for delegated runs.
+	// Structured delegations can steer a running Codex turn.
 	s.snapshot.Runs = []domain.Run{
 		{ID: "run-live-1", ThreadID: threadID, Kind: "agent", State: domain.Running, CreatedAt: now, StartedAt: now},
 	}
 	v.draft = "check this"
 	tester.Frame()
-	if _, hasSteer := tester.AccessByRole(ui.RoleButton, "引导"); hasSteer {
-		t.Fatal("expected Steer button hidden when composer has structured delegations")
+	if !validSteerDraft("codex", v) {
+		t.Fatal("delegated draft cannot steer Codex")
 	}
 	s.send(threadID)
 	tester.Frame()
@@ -366,7 +365,7 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 		t.Fatalf("expected queued delegated run to accept empty text edit, got %+v", queuedAfter)
 	}
 
-	// Demo promoteQueued must NOT steer-promote a delegated run into history.
+	// Demo promoteQueued must steer-promote a delegated run into history.
 	histLenBefore := len(v.history)
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == threadID {
@@ -376,8 +375,8 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 			break
 		}
 	}
-	if len(v.history) != histLenBefore {
-		t.Fatalf("delegated queued run must not promote to mid-turn steer in demo mode")
+	if len(v.history) != histLenBefore+1 || len(v.history[histLenBefore].Delegations) == 0 {
+		t.Fatalf("delegated queued run must promote to mid-turn steer in demo mode")
 	}
 
 	// 4. Keyboard Tab in composer syncs TextKey text without stale token.

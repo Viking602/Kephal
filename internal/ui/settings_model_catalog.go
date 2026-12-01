@@ -10,23 +10,10 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/field"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func (s *desktop) settingsModelCatalogButton(c *ui.Context, p palette) {
-	label := s.tr("All models")
-	active := s.mp.selectedID == modelCatalogID
-	btn := ui.ButtonBase(c.Key("mp-rail-catalog")).Label(label).FillWidth().Height(34).
-		Padding(0, 10).Gap(8).Radius(9).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-	styleGlassOptionRow(btn, p, active, btn.Hovered() || btn.Focused())
-	btn.Children(func() {
-		ui.Icon(c, kubai.Layers()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-		ui.Text(c, label).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
-	}).OnClick(func() { s.selectModelProvider(modelCatalogID) })
-}
-
-func (s *desktop) settingsAgentModelCatalog(c *ui.Context, p palette) {
+func (s *desktop) settingsAgentModelCatalog(c *ui.Context, p palette, narrow bool) {
 	type modelRow struct {
 		runtime string
 		model   domain.ModelInfo
@@ -45,53 +32,68 @@ func (s *desktop) settingsAgentModelCatalog(c *ui.Context, p palette) {
 		}
 	}
 
+	// Clean search + segmented runtime filter bar (matches Extensions tab grammar)
+	segLabels := make([]string, 0, len(runtimes)+1)
+	segIDs := make([]string, 0, len(runtimes)+1)
+	segLabels = append(segLabels, s.tr("All"))
+	segIDs = append(segIDs, "")
+	activeSeg := 0
+	for i, desc := range runtimes {
+		segLabels = append(segLabels, runtimeShortName(desc.ID))
+		segIDs = append(segIDs, desc.ID)
+		if s.mp.catalogAgent == desc.ID {
+			activeSeg = i + 1
+		}
+	}
+
+	ui.Row(c.Key("mp-catalog-bar")).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Box(c).Grow(1).MinWidth(220).Children(func() {
+			s.mpSearchBar(c, p, "mp-catalog-query", &s.mp.catalogQuery, s.tr("Search models…"), 32)
+		})
+		settingsGlassSegmented(c, p, "mp-catalog-agent", segLabels, activeSeg, func(idx int) {
+			if idx >= 0 && idx < len(segIDs) {
+				s.mp.catalogAgent = segIDs[idx]
+			}
+		})
+	})
+
 	s.settingsFlatGroup(c, p, fmt.Sprintf("%s (%d)", s.tr("All models"), len(rows)), func() {
-		ui.Column(c).FillWidth().Padding(12).Gap(9).Children(func() {
-			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
-				s.renderSmallTogglePill(c, p, "mp-catalog-all", s.tr("All"), s.mp.catalogAgent == "", func() {
-					s.mp.catalogAgent = ""
-				})
-				for _, desc := range runtimes {
-					rt := desc.ID
-					s.renderSmallTogglePill(c, p, "mp-catalog-agent-"+rt, runtimeName(rt), s.mp.catalogAgent == rt, func() {
-						s.mp.catalogAgent = rt
-					})
+		if len(rows) == 0 {
+			label := s.tr("No matching models")
+			if query == "" {
+				label = s.tr("No models available")
+				if s.probing {
+					label = s.tr("Loading…")
+				}
+			}
+			nebulaEmptyState(c, p, kubai.Layers(), label, "", "", nil)
+			return
+		}
+		const rowH float32 = 54
+		s.mp.catalogList.Key = func(i int) any { return rows[i].runtime + "\x00" + rows[i].model.ID }
+		ui.List(c.Key("mp-agent-catalog-list"), &s.mp.catalogList, len(rows), func(i int) {
+			row := rows[i]
+			detail := row.model.ID
+			if row.model.CustomProviderID != "" && row.model.Description != "" {
+				detail += " · " + row.model.Description
+			}
+			s.modelCatalogFlatRow(c, p, row.runtime, row.model.ID, row.model.Name, detail, i+1 < len(rows), func() {
+				if row.model.ContextWindow != nil && row.model.ContextWindow.Default > 0 {
+					s.mpQuietBadge(c, p, formatModelContextBadge(row.runtime, row.model), false, true)
+				}
+				s.mpQuietAgentChip(c, p, row.runtime)
+				if !s.probes[row.runtime].Available {
+					s.mpQuietBadge(c, p, s.tr("Unavailable"), false, false)
 				}
 			})
-			field.Input(c.Key("mp-catalog-query"), &s.mp.catalogQuery, field.InputProps{
-				Placeholder: s.tr("Search models…"),
-				Size:        ltheme.Small,
-			}).FillWidth()
-			if len(rows) == 0 {
-				label := s.tr("No matching models")
-				if query == "" {
-					label = s.tr("No models available for the selected agents.")
-					if s.probing {
-						label = s.tr("Loading…")
-					}
-				}
-				ui.Text(c, label).FontSize(12).TextColor(p.TextMuted).Padding(6, 0)
-				return
-			}
-			s.mp.catalogList.Key = func(i int) any { return rows[i].runtime + "\x00" + rows[i].model.ID }
-			ui.List(c.Key("mp-agent-catalog-list"), &s.mp.catalogList, len(rows), func(i int) {
-				row := rows[i]
-				detail := row.model.ID
-				if row.model.CustomProviderID != "" && row.model.Description != "" {
-					detail += " · " + row.model.Description
-				}
-				s.modelCatalogRow(c, p, row.runtime, row.model.ID, row.model.Name, detail, func() {
-					s.miniAgentBadge(c, p, row.runtime)
-					if !s.probes[row.runtime].Available {
-						ui.Text(c, s.tr("Unavailable")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-					}
-				})
-			}).FillWidth().Height(min(420, float32(len(rows)*45)))
-		})
+		}).FillWidth().Height(min(460, float32(len(rows))*rowH))
 	})
 }
 
 func modelCatalogMatches(q string, fields ...string) bool {
+	if q == "" {
+		return true
+	}
 	for _, value := range fields {
 		if strings.Contains(strings.ToLower(value), q) {
 			return true
@@ -100,39 +102,53 @@ func modelCatalogMatches(q string, fields ...string) bool {
 	return false
 }
 
-func (s *desktop) modelCatalogRow(c *ui.Context, p palette, rt, id, name, detail string, trailing func()) {
+func (s *desktop) modelCatalogFlatRow(c *ui.Context, p palette, rt, id, name, detail string, dividerBelow bool, trailing func()) {
 	if name == "" {
 		name = id
 	}
-	ui.Row(c).FillWidth().Height(40).Padding(0, 9).Gap(8).AlignItems(ui.Center).
-		Radius(8).Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-		modelLogo(c, rt, id, 15)
-		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-			ui.Text(c, name).FontSize(12.5).FontWeight(570).TextColor(p.Text).SingleLine().Ellipsis("…")
-			ui.Text(c, detail).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+	row := ui.Row(c).FillWidth().Height(54).Padding(0, 18).Gap(12).AlignItems(ui.Center)
+	if dividerBelow {
+		row.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+	}
+	row.Children(func() {
+		s.mpModelIconTile(c, p, rt, id)
+		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+			ui.Text(c, name).FontSize(13).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…")
+			ui.Text(c, detail).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 		})
 		if trailing != nil {
-			trailing()
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(trailing)
 		}
 	})
-	ui.Box(c).Height(5)
 }
 
-func (s *desktop) settingsLocalMagpieCatalog(c *ui.Context, p palette) {
+func (s *desktop) settingsLocalMagpieCatalog(c *ui.Context, p palette, narrow bool) {
 	st := s.mp.magpieStatus
 	var models []domain.CustomModelEntry
-	status := s.tr("Not running")
+	statusState := "muted"
+	statusLabel := s.tr("Not running")
 	var note string
+	running := false
+
 	switch {
 	case s.mp.magpieDetecting:
-		status = s.tr("Probing")
+		statusState = "accent"
+		statusLabel = s.tr("Probing")
 	case st != nil && st.Running:
-		status = s.tr("Running")
+		running = st.Error == ""
+		if running {
+			statusState = "ok"
+			statusLabel = s.tr("Running")
+		} else {
+			statusState = "warn"
+			statusLabel = s.tr("Not running")
+		}
 		models = st.Models
 		if len(models) == 0 && st.Error == "" {
 			note = s.tr("Enable chat models in Magpie, then refresh the list.")
 		}
 	case st != nil && st.Installed:
+		statusState = "warn"
 		note = s.tr("Start Magpie, then refresh to discover its models.")
 	default:
 		note = s.tr("Start Magpie locally or configure a gateway address.")
@@ -141,19 +157,55 @@ func (s *desktop) settingsLocalMagpieCatalog(c *ui.Context, p palette) {
 		note = st.Error
 	}
 
-	s.settingsFlatGroup(c, p, s.tr("Magpie Multi-Protocol Gateway"), func() {
-		ui.Column(c).FillWidth().Padding(12).Gap(9).Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				runtimeLogoTinted(c, "magpie", 16, p.Text)
-				ui.Text(c, s.defaultMagpieBaseURL()).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-				s.renderConnectedStatusPill(c, p, st != nil && st.Running && st.Error == "" && !s.mp.magpieDetecting, status)
-				ui.Spacer(c)
-				settingsGlassButton(c, p, "mp-local-refresh", s.tr("Refresh models"), kubai.RefreshCw(), true, s.mp.magpieDetecting, !s.connected, s.detectLocalMagpieAsync)
+	groupCount := 0
+	for _, m := range models {
+		if m.IsRoutingGroup() {
+			groupCount++
+		}
+	}
+	magpieAgents := domain.RuntimeIDsSupportingProviderAPI(domain.ProviderAPIMagpie)
+	baseURL := s.defaultMagpieBaseURL()
+
+	// 1. Standalone Hero Card (matching Agent Providers Hero Card)
+	ui.Column(c.Key("mp-local-magpie-hero")).FillWidth().Radius(14).Clip().
+		Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+		Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
+		topRow := ui.Row(c).FillWidth().Padding(16, 18).Gap(14).AlignItems(ui.Center)
+		if narrow {
+			topRow.Column().AlignItems(ui.Stretch)
+		}
+		topRow.Children(func() {
+			ui.Row(c).Grow(1).MinWidth(0).Gap(13).AlignItems(ui.Center).Children(func() {
+				tone := ""
+				if running {
+					tone = "success"
+				}
+				s.mpBrandTile(c, p, "magpie", 42, tone)
+
+				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+					ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+						ui.Text(c, s.tr("Magpie Multi-Protocol Gateway")).FontSize(16).FontWeight(650).TextColor(p.Text).SingleLine()
+						if st != nil && st.Version != "" {
+							s.mpQuietBadge(c, p, "v"+st.Version, false, true)
+						}
+						s.mpStatusDotPill(c, p, statusState, statusLabel)
+					})
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+						ui.Text(c, baseURL).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Selectable()
+						action.CopyButton(c.Key("mp-local-copy-url"), baseURL, action.CopyButtonProps{Size: ltheme.Small})
+						if len(models) > 0 {
+							ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+							summary := fmt.Sprintf(s.tr("%d models"), len(models))
+							if groupCount > 0 {
+								summary = fmt.Sprintf(s.tr("%d models (%d groups)"), len(models), groupCount)
+							}
+							ui.Text(c, summary).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+						}
+					})
+				})
 			})
-			if note != "" {
-				ui.Text(c, note).FontSize(12).TextColor(p.TextMuted).Wrap()
-			}
-			ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Wrap().Children(func() {
 				settingsGlassButton(c, p, "mp-local-configure", s.tr("Configure gateway"), kubai.Settings(), true, false, false, s.openDetectedMagpieWizard)
 				if len(models) > 0 {
 					lobeBtn(c, p, "mp-local-connect", s.tr("Connect all models"), btnOpts{
@@ -166,36 +218,95 @@ func (s *desktop) settingsLocalMagpieCatalog(c *ui.Context, p palette) {
 					})
 				}
 			})
-			if len(models) == 0 {
-				return
-			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-				ui.Text(c, fmt.Sprintf(s.tr("%d models"), len(models))).FontSize(12).TextColor(p.TextMuted)
-				for _, rt := range domain.RuntimeIDsSupportingProviderAPI(domain.ProviderAPIMagpie) {
-					s.miniAgentBadge(c, p, rt)
+		})
+
+		// Full-bleed compatible agents footer strip inside Hero (matches configured provider Hero)
+		if len(magpieAgents) > 0 {
+			ui.Row(c).FillWidth().Padding(10, 18).Gap(8).AlignItems(ui.Center).Wrap().
+				Background(settingsGlassTint(p, 0.28, 0.24)).
+				BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+				ui.Text(c, s.tr("Execution agents")).FontSize(11.5).FontWeight(550).TextColor(p.TextSubtle).SingleLine()
+				for _, rt := range magpieAgents {
+					s.mpQuietAgentChip(c, p, rt)
 				}
 			})
-			field.Input(c.Key("mp-local-filter"), &s.mp.modelFilter, field.InputProps{
-				Placeholder: s.tr("Search models…"),
-				Size:        ltheme.Small,
-			}).FillWidth()
-			query := strings.ToLower(strings.TrimSpace(s.mp.modelFilter))
-			var visible []domain.CustomModelEntry
-			for _, m := range models {
-				if modelCatalogMatches(query, m.Name, m.ID, m.OwnedBy) {
-					visible = append(visible, m)
+		}
+	})
+
+	// 2. Offline / Empty State Card
+	if len(models) == 0 {
+		s.settingsFlatGroup(c, p, s.tr("Discovered models"), func() {
+			nebulaEmptyState(c, p, kubai.Wifi(), statusLabel, note, s.tr("Refresh models"), func() {
+				if s.connected && !s.mp.magpieDetecting {
+					s.detectLocalMagpieAsync()
 				}
-			}
-			if len(visible) == 0 {
-				ui.Text(c, s.tr("No matching models")).FontSize(12).TextColor(p.TextMuted)
-				return
-			}
-			s.mp.catalogList.Key = func(i int) any { return visible[i].ID }
-			ui.List(c.Key("mp-local-catalog-list"), &s.mp.catalogList, len(visible), func(i int) {
-				m := visible[i]
-				s.modelCatalogRow(c, p, "magpie", m.ID, m.Name, m.ID, nil)
-			}).FillWidth().Height(min(360, float32(len(visible)*45)))
+			})
 		})
+		return
+	}
+
+	// 3. Discovered Models Card with integrated glass search, optional scope tabs & flat hairline rows
+	query := strings.ToLower(strings.TrimSpace(s.mp.modelFilter))
+	if groupCount == 0 && s.mp.localScope != 0 {
+		s.mp.localScope = 0
+	}
+	var visible []domain.CustomModelEntry
+	for _, m := range models {
+		switch s.mp.localScope {
+		case 1:
+			if !m.IsRoutingGroup() {
+				continue
+			}
+		case 2:
+			if m.IsRoutingGroup() {
+				continue
+			}
+		}
+		if modelCatalogMatches(query, m.Name, m.ID, m.OwnedBy) {
+			visible = append(visible, m)
+		}
+	}
+
+	// Search + scope filter bar right above the models card (matches Extensions tab)
+	ui.Row(c.Key("mp-local-filter-bar")).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Box(c).Grow(1).MinWidth(220).Children(func() {
+			s.mpSearchBar(c, p, "mp-local-filter", &s.mp.modelFilter, s.tr("Search models…"), 32)
+		})
+		if groupCount > 0 {
+			settingsGlassSegmented(c, p, "mp-local-scope", []string{
+				fmt.Sprintf("%s (%d)", s.tr("All"), len(models)),
+				fmt.Sprintf("%s (%d)", s.tr("Routing groups"), groupCount),
+				fmt.Sprintf("%s (%d)", s.tr("Standard models"), len(models)-groupCount),
+			}, s.mp.localScope, func(idx int) {
+				s.mp.localScope = idx
+			})
+		}
+	})
+
+	s.settingsFlatGroup(c, p, fmt.Sprintf("%s (%d)", s.tr("Discovered models"), len(visible)), func() {
+		if len(visible) == 0 {
+			nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching models"), "", "", nil)
+			return
+		}
+		const rowH float32 = 54
+		s.mp.catalogList.Key = func(i int) any { return visible[i].ID }
+		ui.List(c.Key("mp-local-catalog-list"), &s.mp.catalogList, len(visible), func(i int) {
+			m := visible[i]
+			s.modelCatalogFlatRow(c, p, "magpie", m.ID, m.Name, m.ID, i+1 < len(visible), func() {
+				if m.IsRoutingGroup() {
+					s.mpQuietBadge(c, p, s.tr("Group"), true, false)
+				}
+				if m.ContextWindow > 0 {
+					s.mpQuietBadge(c, p, formatModelContextBadge("magpie", domain.ModelInfo{
+						ID:            m.ID,
+						ContextWindow: &domain.ContextWindowInfo{Default: m.ContextWindow},
+					}), false, true)
+				}
+				if m.Reasoning {
+					s.mpQuietBadge(c, p, s.tr("Reasoning"), false, false)
+				}
+			})
+		}).FillWidth().Height(min(440, float32(len(visible))*rowH))
 	})
 }
 

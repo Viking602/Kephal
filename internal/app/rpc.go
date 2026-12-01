@@ -75,6 +75,7 @@ type CreateParams struct {
 	WorkspaceMode                                domain.WorkspaceMode       `json:"WorkspaceMode,omitempty"`
 }
 type TextParams struct {
+	RunID       string                   `json:"RunID,omitempty"`
 	ThreadID    string                   `json:"ThreadID"`
 	Text        string                   `json:"Text"`
 	Attachments []domain.Attachment      `json:"Attachments,omitempty"`
@@ -89,7 +90,7 @@ type RuntimeCommandsParams struct {
 type RunParams struct{ RunID string }
 type PromoteRunParams struct{ RunID, Mode, ActiveRunID string }
 type EditRunParams struct{ RunID, Text string }
-type SteerParams struct{ RunID, Text string }
+type SteerParams = TextParams
 type ApprovalParams struct{ ID, Digest, Decision string }
 type HistoryParams struct {
 	ThreadID string

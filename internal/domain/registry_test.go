@@ -17,7 +17,7 @@ func TestRuntimeRegistryAndCompatibility(t *testing.T) {
 	if !slices.Equal(KnownRuntimes, ids) {
 		t.Fatalf("KnownRuntimes (%v) out of sync with registry (%v)", KnownRuntimes, ids)
 	}
-	if !RuntimeSupportsSpeed("codex") || RuntimeSupportsSpeed("claude") || RuntimeSupportsSpeed("agy") || RuntimeSupportsSpeed("pi") || RuntimeSupportsSpeed("dim") {
+	if !RuntimeSupportsSpeed("codex") || RuntimeSupportsSpeed("claude") || RuntimeSupportsSpeed("agy") || !RuntimeSupportsSpeed("pi") || !RuntimeSupportsSpeed("dim") {
 		t.Fatalf("unexpected speed tier capabilities")
 	}
 	if !RuntimeSupportsSteer("codex") || RuntimeSupportsSteer("claude") || !RuntimeSupportsSteer("agy") || !RuntimeSupportsSteer("pi") || !RuntimeSupportsSteer("dim") {
@@ -93,7 +93,7 @@ func TestRuntimeRegistryAndCompatibility(t *testing.T) {
 			t.Fatalf("expected %q to support subscription/quota", rt)
 		}
 	}
-	if RuntimeSupportsSubscriptionQuota("pi") || RuntimeSupportsActiveQuotaSync("pi") || RuntimeSupportsManualQuotaRefresh("pi") {
+	if RuntimeSupportsSubscriptionQuota("pi") || RuntimeSupportsActiveQuotaSync("pi") || RuntimeSupportsPeriodicQuotaPoll("pi") || RuntimeSupportsManualQuotaRefresh("pi") {
 		t.Fatalf("expected pi to declare NO subscription/quota support")
 	}
 	for _, rt := range []string{"codex", "agy", "dim"} {
@@ -101,16 +101,24 @@ func TestRuntimeRegistryAndCompatibility(t *testing.T) {
 			t.Fatalf("expected %q to support active quota sync", rt)
 		}
 	}
+	for _, rt := range []string{"codex", "agy"} {
+		if !RuntimeSupportsPeriodicQuotaPoll(rt) {
+			t.Fatalf("expected %q to support periodic quota polling", rt)
+		}
+	}
+	for _, rt := range []string{"claude", "dim", "pi"} {
+		if RuntimeSupportsPeriodicQuotaPoll(rt) {
+			t.Fatalf("did not expect %q to support periodic quota polling", rt)
+		}
+	}
 	if RuntimeSupportsActiveQuotaSync("claude") {
 		t.Fatalf("expected claude to use passive (non-active) quota sync")
 	}
-	for _, rt := range []string{"agy", "dim"} {
-		if !RuntimeSupportsManualQuotaRefresh(rt) {
-			t.Fatalf("expected %q to support manual quota refresh", rt)
-		}
+	if !RuntimeSupportsManualQuotaRefresh("dim") {
+		t.Fatalf("expected dim to support manual quota refresh")
 	}
-	if RuntimeSupportsManualQuotaRefresh("codex") || RuntimeSupportsManualQuotaRefresh("claude") {
-		t.Fatalf("did not expect manual quota refresh for codex/claude")
+	if RuntimeSupportsManualQuotaRefresh("codex") || RuntimeSupportsManualQuotaRefresh("agy") || RuntimeSupportsManualQuotaRefresh("claude") {
+		t.Fatalf("did not expect manual-only quota refresh for codex/agy/claude")
 	}
 	claudeSubCap, ok := RuntimeSubscriptionQuotaCap("claude")
 	if !ok || claudeSubCap.SyncMode != QuotaSyncPassive || !claudeSubCap.RequirePlanMeta {

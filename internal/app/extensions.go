@@ -836,6 +836,16 @@ func (a *App) proxyForRuntime(rt string, rtSettings domain.RuntimeSettings) (str
 				return a.ensureProviderProxy()
 			}
 		}
+	case "dim":
+		for _, p := range rtSettings.ModelProviders {
+			if domain.IsUnsupportedProviderAPI(p.API) {
+				continue
+			}
+			norm := p.Clone()
+			if norm.SupportsRuntime("dim") && len(norm.EnabledModelsForRuntime("dim")) > 0 {
+				return a.ensureProviderProxy()
+			}
+		}
 	}
 	return "", ""
 }

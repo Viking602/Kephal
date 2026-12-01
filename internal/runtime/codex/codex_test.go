@@ -364,7 +364,7 @@ func TestBuildArgsModesAndPreview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(strings.Join(stdArgs, " "), "service_tier=ultrafast") || stdParams["serviceTier"] != nil {
+	if tier, present := stdParams["serviceTier"]; !present || tier != nil || strings.Contains(strings.Join(stdArgs, " "), "service_tier=ultrafast") {
 		t.Fatalf("explicit standard tier should override runtime ultrafast: args=%v params=%+v", stdArgs, stdParams)
 	}
 }

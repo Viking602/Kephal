@@ -66,6 +66,7 @@ type parsedTool struct {
 	ErrorKeyLines []string
 	RawCommand    string
 	FileKey       string
+	ReadFiles     []string
 	EditFiles     []fileEditStat
 	Added         int
 	Removed       int
@@ -264,14 +265,37 @@ func firstShellSegment(cmd string) string {
 }
 
 func tokenizeShellWords(segment string) []string {
+	words, _ := shellSummaryWords(segment, false)
+	return words
+}
+
+// Read summaries can resolve static brace lists. Keep quote and escape
+// information until that point so a literal "{a,b}" remains one filename.
+func shellSummaryWords(segment string, readPaths bool) ([]string, bool) {
 	var tokens []string
 	var cur strings.Builder
+	var braces []int
 	var inSingle, inDouble, escaped bool
-	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, cur.String())
+	var redirectTarget, quotedWord bool
+	flush := func() bool {
+		if cur.Len() > 0 || readPaths && quotedWord {
+			word := cur.String()
+			if redirectTarget {
+				redirectTarget = false
+			} else if len(braces) != 0 {
+				alts, ok := expandReadBraces(word, braces)
+				if !ok || len(tokens)+len(alts) > 256 {
+					return false
+				}
+				tokens = append(tokens, alts...)
+			} else {
+				tokens = append(tokens, word)
+			}
+			braces = braces[:0]
 			cur.Reset()
 		}
+		quotedWord = false
+		return true
 	}
 	for i := 0; i < len(segment); i++ {
 		ch := segment[i]
@@ -281,24 +305,61 @@ func tokenizeShellWords(segment string) []string {
 			continue
 		}
 		if ch == '\\' && !inSingle {
+			quotedWord = true
+			if readPaths && inDouble && i+1 < len(segment) && !strings.ContainsRune("\\\"$`\n", rune(segment[i+1])) {
+				cur.WriteByte(ch)
+				continue
+			}
 			escaped = true
 			continue
 		}
 		if ch == '\'' && !inDouble {
+			quotedWord = true
 			inSingle = !inSingle
 			continue
 		}
 		if ch == '"' && !inSingle {
+			quotedWord = true
 			inDouble = !inDouble
 			continue
 		}
 		if !inSingle && !inDouble && (ch == ' ' || ch == '\t') {
-			flush()
+			if !flush() {
+				return nil, false
+			}
 			continue
+		}
+		if readPaths && !inSingle && !inDouble && ch == '>' {
+			// An adjacent, unquoted decimal number is a file descriptor.
+			if fd := cur.String(); fd != "" && !quotedWord && strings.Trim(fd, "0123456789") == "" {
+				cur.Reset()
+			} else if !flush() {
+				return nil, false
+			}
+			if i+1 < len(segment) && strings.ContainsRune(">&|", rune(segment[i+1])) {
+				i++
+			}
+			redirectTarget = true
+			continue
+		}
+		if readPaths && !inSingle && !redirectTarget {
+			if ch == '$' || ch == '`' {
+				return nil, false
+			}
+			if !inDouble {
+				switch ch {
+				case '{', '}', ',':
+					braces = append(braces, cur.Len())
+				case '*', '?', '[', '<':
+					return nil, false
+				}
+			}
 		}
 		cur.WriteByte(ch)
 	}
-	flush()
+	if readPaths && (inSingle || inDouble || escaped) || !flush() || readPaths && redirectTarget {
+		return nil, false
+	}
 	// Drop leading KEY=VALUE env assignments
 	start := 0
 	for start < len(tokens) && strings.Contains(tokens[start], "=") && !strings.HasPrefix(tokens[start], "-") {
@@ -307,7 +368,75 @@ func tokenizeShellWords(segment string) []string {
 	if start > 0 && start < len(tokens) {
 		tokens = tokens[start:]
 	}
-	return tokens
+	return tokens, true
+}
+
+// marks are offsets of unquoted punctuation in this word. Each open brace
+// saves its prefix, and each comma starts a new alternative at that level.
+func expandReadBraces(word string, marks []int) ([]string, bool) {
+	const limit = 64
+	if len(word) > 4096 || len(marks) > 128 {
+		return nil, false
+	}
+	type group struct{ prefix, choices []string }
+	var stack []group
+	paths := []string{""}
+	appendText := func(s string) {
+		for i := range paths {
+			paths[i] += s
+		}
+	}
+	start := 0
+	for _, i := range marks {
+		appendText(word[start:i])
+		start = i + 1
+		switch word[i] {
+		case '{':
+			stack = append(stack, group{prefix: paths})
+			paths = []string{""}
+		case ',':
+			if len(stack) == 0 {
+				appendText(",")
+				continue
+			}
+			g := &stack[len(stack)-1]
+			if len(g.choices)+len(paths) > limit {
+				return nil, false
+			}
+			g.choices = append(g.choices, paths...)
+			paths = []string{""}
+		case '}':
+			if len(stack) == 0 {
+				appendText("}")
+				continue
+			}
+			g := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if len(g.choices) == 0 {
+				for i, p := range paths {
+					if strings.Contains(p, "..") {
+						return nil, false // Range expansion depends on the shell.
+					}
+					paths[i] = "{" + p + "}"
+				}
+			}
+			choices := append(g.choices, paths...)
+			if len(g.prefix)*len(choices) > limit {
+				return nil, false
+			}
+			paths = make([]string, 0, len(g.prefix)*len(choices))
+			for _, prefix := range g.prefix {
+				for _, choice := range choices {
+					paths = append(paths, prefix+choice)
+				}
+			}
+		}
+	}
+	if len(stack) != 0 {
+		return nil, false
+	}
+	appendText(word[start:])
+	return paths, true
 }
 
 func shortBasePath(raw string) string {

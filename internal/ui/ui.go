@@ -18,7 +18,6 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -68,6 +67,7 @@ type prefs struct {
 	Theme                        string
 	UIFont                       string
 	CodeFont                     string
+	TerminalAppearance           terminalAppearancePrefs `json:",omitzero"`
 	ChatFontSize                 int
 	Sidebar, Main, TerminalSplit float32
 	SidebarHidden                bool
@@ -168,6 +168,7 @@ func prefsEqual(a, b prefs) bool {
 		a.Theme == b.Theme &&
 		a.UIFont == b.UIFont &&
 		a.CodeFont == b.CodeFont &&
+		a.TerminalAppearance == b.TerminalAppearance &&
 		a.ChatFontSize == b.ChatFontSize &&
 		a.Sidebar == b.Sidebar &&
 		a.Main == b.Main &&
@@ -311,10 +312,8 @@ type panelView struct {
 	requestFile                                string
 	mdPreview                                  bool
 	mdPreviewPath                              string
-	terminal                                   *terminal.Terminal
-	terminalThemeKey                           string
-	terminalFontKey                            string
-	attachment, terminalIssue                  string
+	terminal                                   *nativeTerminalView
+	terminalIssue                              string
 	terminalBusy                               bool
 	browser                                    browserView
 	gh                                         ghPanelState
@@ -327,6 +326,7 @@ type desktop struct {
 
 	ctx                          context.Context
 	client                       ipc.Client
+	localBackend                 func() *app.App
 	ensure                       func(context.Context) error
 	win                          *mygo.Window
 	target                       atomic.Value
@@ -523,7 +523,6 @@ type desktop struct {
 	hostName                     string
 	navHistory                   []string
 	navPos                       int
-	sidebarListRect              ui.Rect
 	sidebarRowRects              map[string]ui.Rect
 	sidebarGlideActive           bool
 	sessionSwitchGen             int
@@ -574,12 +573,24 @@ type desktop struct {
 	browserVisibilityPending     bool
 }
 
-func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), singleInstance *platform.SingleInstance) error {
+func (s *desktop) localApp() *app.App {
+	if s == nil || s.localBackend == nil {
+		return nil
+	}
+	return s.localBackend()
+}
+
+func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), singleInstance *platform.SingleInstance, localBackend ...func() *app.App) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var backendFn func() *app.App
+	if len(localBackend) > 0 {
+		backendFn = localBackend[0]
+	}
 	s := &desktop{
 		ctx:             ctx,
 		client:          client,
+		localBackend:    backendFn,
 		ensure:          ensure,
 		changes:         make(chan struct{}, 1),
 		retryConnectCh:  make(chan struct{}, 1),
@@ -966,6 +977,12 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 				rt := strings.ToLower(strings.TrimSpace(e.Source))
 				s.post(func() {
 					s.hydrateCachedQuota(rt)
+				})
+			}
+			if e.Kind == "SettingsUpdated" {
+				s.post(func() {
+					s.loadSettings()
+					s.hydrateModelCatalogNow()
 				})
 			}
 			if e.Kind == "browser.updated" {

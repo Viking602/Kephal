@@ -277,18 +277,20 @@ func NormalizeEffortLevels(raw []EffortLevel) []EffortLevel {
 
 // CustomModelEntry defines one selectable model belonging to a CustomModelProvider.
 type CustomModelEntry struct {
-	ID              string        `json:"id"`
-	Name            string        `json:"name,omitempty"`
-	Enabled         bool          `json:"enabled"`
-	Reasoning       bool          `json:"reasoning,omitempty"`
-	Efforts         []EffortLevel `json:"efforts,omitempty"` // Optional explicit reasoning effort levels (e.g., from Magpie or user config).
-	ContextWindow   int64         `json:"context_window,omitempty"`
-	MaxTokens       int64         `json:"max_tokens,omitempty"`
-	InputImages     bool          `json:"input_images,omitempty"`
-	OwnedBy         string        `json:"owned_by,omitempty"`         // Optional upstream vendor ID (e.g., from Magpie /v1/models).
-	IsGroup         bool          `json:"is_group,omitempty"`         // True for Magpie routing groups.
-	NativeEndpoints []string      `json:"native_endpoints,omitempty"` // Optional Magpie native_endpoints hint (e.g. ["/v1/messages"]).
-	Agents          []string      `json:"agents,omitempty"`           // Optional override within runtimes supporting parent API; empty inherits provider.Agents.
+	ID                 string              `json:"id"`
+	Name               string              `json:"name,omitempty"`
+	Enabled            bool                `json:"enabled"`
+	Reasoning          bool                `json:"reasoning,omitempty"`
+	Efforts            []EffortLevel       `json:"efforts,omitempty"` // Optional explicit reasoning effort levels (e.g., from Magpie or user config).
+	ServiceTiers       []ServiceTierOption `json:"service_tiers,omitempty"`
+	DefaultServiceTier ServiceTier         `json:"default_service_tier,omitempty"`
+	ContextWindow      int64               `json:"context_window,omitempty"`
+	MaxTokens          int64               `json:"max_tokens,omitempty"`
+	InputImages        bool                `json:"input_images,omitempty"`
+	OwnedBy            string              `json:"owned_by,omitempty"`         // Optional upstream vendor ID (e.g., from Magpie /v1/models).
+	IsGroup            bool                `json:"is_group,omitempty"`         // True for Magpie routing groups.
+	NativeEndpoints    []string            `json:"native_endpoints,omitempty"` // Optional Magpie native_endpoints hint (e.g. ["/v1/messages"]).
+	Agents             []string            `json:"agents,omitempty"`           // Optional override within runtimes supporting parent API; empty inherits provider.Agents.
 }
 
 // Clone returns a normalized deep copy of CustomModelEntry.
@@ -311,6 +313,37 @@ func (m CustomModelEntry) Clone(api ProviderAPI) CustomModelEntry {
 	if len(out.Efforts) > 0 {
 		out.Reasoning = true
 	}
+	if len(m.ServiceTiers) > 0 {
+		seenTier := make(map[ServiceTier]bool, len(m.ServiceTiers))
+		tiers := make([]ServiceTierOption, 0, len(m.ServiceTiers))
+		for _, opt := range m.ServiceTiers {
+			normTier := NormalizeServiceTier(opt.Tier)
+			if normTier == TierDefault || seenTier[normTier] {
+				continue
+			}
+			seenTier[normTier] = true
+			name := strings.TrimSpace(opt.Name)
+			if name == "" {
+				switch normTier {
+				case TierFast:
+					name = "Fast"
+				case TierUltrafast:
+					name = "Ultrafast"
+				default:
+					name = "Standard"
+				}
+			}
+			tiers = append(tiers, ServiceTierOption{
+				Tier:        normTier,
+				Name:        name,
+				Description: strings.TrimSpace(opt.Description),
+			})
+		}
+		out.ServiceTiers = tiers
+	} else {
+		out.ServiceTiers = nil
+	}
+	out.DefaultServiceTier = NormalizeServiceTier(m.DefaultServiceTier)
 	if len(m.NativeEndpoints) > 0 {
 		seenEp := make(map[string]bool, len(m.NativeEndpoints))
 		eps := make([]string, 0, len(m.NativeEndpoints))
@@ -329,6 +362,20 @@ func (m CustomModelEntry) Clone(api ProviderAPI) CustomModelEntry {
 	return out
 }
 
+// SupportsServiceTier reports whether this custom model entry advertises tier.
+func (m CustomModelEntry) SupportsServiceTier(tier ServiceTier) bool {
+	norm := NormalizeServiceTier(tier)
+	if norm == TierDefault || norm == TierStandard {
+		return true
+	}
+	for _, opt := range m.ServiceTiers {
+		if NormalizeServiceTier(opt.Tier) == norm {
+			return true
+		}
+	}
+	return false
+}
+
 // EffectiveEfforts returns the model's supported reasoning effort levels.
 func (m CustomModelEntry) EffectiveEfforts() []EffortLevel {
 	if norm := NormalizeEffortLevels(m.Efforts); len(norm) > 0 {
@@ -345,7 +392,8 @@ func (m CustomModelEntry) IsRoutingGroup() bool {
 	if m.IsGroup {
 		return true
 	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "group/") {
+	lowID := strings.ToLower(strings.TrimSpace(m.ID))
+	if strings.HasPrefix(lowID, "group/") || strings.HasPrefix(lowID, "auto/") {
 		return true
 	}
 	return strings.EqualFold(strings.TrimSpace(m.OwnedBy), "group")
@@ -611,15 +659,26 @@ func (m CustomModelEntry) ToModelInfo(p CustomModelProvider, rt string) ModelInf
 	if desc == "" {
 		desc = p.ID
 	}
+	var serviceTiers []ServiceTierOption
+	var defTier ServiceTier
+	if RuntimeSupportsSpeed(rt) && len(m.ServiceTiers) > 0 {
+		serviceTiers = slices.Clone(m.ServiceTiers)
+		defTier = NormalizeServiceTier(m.DefaultServiceTier)
+		if defTier == TierDefault {
+			defTier = TierStandard
+		}
+	}
 	return ModelInfo{
-		ID:               qid,
-		Name:             name,
-		CustomProviderID: p.ID,
-		ResolvedID:       m.ID,
-		Description:      desc,
-		Efforts:          efforts,
-		DefaultEffort:    defEffort,
-		ContextWindow:    cwInfo,
+		ID:                 qid,
+		Name:               name,
+		CustomProviderID:   p.ID,
+		ResolvedID:         m.ID,
+		Description:        desc,
+		Efforts:            efforts,
+		DefaultEffort:      defEffort,
+		ServiceTiers:       serviceTiers,
+		DefaultServiceTier: defTier,
+		ContextWindow:      cwInfo,
 	}
 }
 

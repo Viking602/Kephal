@@ -104,8 +104,8 @@ func DetectTerminalHostOptions(cfg domain.CLITerminalConfig) []domain.CLITermina
 	opts := []domain.CLITerminalHostOption{
 		{
 			ID:        domain.CLITermHostBuiltin,
-			Name:      "Built-in Ghostty VT",
-			NameZH:    "内置 Ghostty VT 终端",
+			Name:      "Built-in terminal",
+			NameZH:    "内置终端",
 			Desc:      "Native GPU-accelerated multi-tab PTY embedded inside Kephal (zero external setup).",
 			DescZH:    "Kephal 原生内嵌 GPU 多标签终端，免外部配置、全平台开箱即用。",
 			Kind:      "builtin",
@@ -1118,7 +1118,7 @@ func BuildLaunchPreview(cfg domain.CLITerminalConfig) string {
 	sh := ResolveShell(cfg)
 	switch cfg.Host {
 	case domain.CLITermHostBuiltin:
-		return fmt.Sprintf("[Built-in Ghostty VT] %s (%s)", sh.Label, sh.Path)
+		return fmt.Sprintf("[Built-in terminal] %s (%s)", sh.Label, sh.Path)
 	case domain.CLITermHostTern:
 		bin := ResolveTernBinary(cfg.TernPath)
 		if bin == "" {

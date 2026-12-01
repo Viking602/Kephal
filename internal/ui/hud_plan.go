@@ -270,7 +270,7 @@ func renderPlanStepRail(c *ui.Context, p palette, keyPrefix string, steps []pars
 				} else if isSkipped {
 					textCol = p.TextSubtle
 				}
-				emphasizedText(c, strings.TrimSpace(step.Step), 12.5, 450, textCol, isFailed || isActive).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				ui.Text(c, strings.TrimSpace(step.Step)).FontSize(12.5).FontWeight(450).TextColor(textCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 
 				switch {
 				case isDone:

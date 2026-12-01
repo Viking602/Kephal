@@ -49,13 +49,13 @@ func QueuePromotionFor(q domain.Run, t domain.Thread, active domain.Run) Promote
 		}
 		return p
 	}
-	p.Mode, p.ActiveRunID = PromoteInterrupt, active.ID
 	return p
 }
 
 func canPromoteToSteer(q domain.Run, t domain.Thread, active domain.Run) bool {
+	structured := len(q.Attachments)+len(q.Skills)+len(q.Delegations) > 0
 	return active.Kind == "agent" && t.TaskID == "" && domain.RuntimeSupportsSteer(t.Runtime) &&
-		len(q.Delegations) == 0 && len(q.Attachments) == 0 && len(q.Skills) == 0 && strings.TrimSpace(q.Input) != ""
+		(!structured || t.Runtime == "codex") && (structured || strings.TrimSpace(q.Input) != "")
 }
 
 func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitCommand) (any, error) {
@@ -93,7 +93,7 @@ func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitComm
 			return res, err
 		})
 		if err == nil && res.Mode == PromoteSteer {
-			control <- agent.Control{Kind: "steer", ID: res.SteerID, Text: res.Text}
+			control <- a.steerControl(t, res.SteerID, q)
 		}
 		return out, err
 	}
@@ -121,6 +121,15 @@ func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitComm
 		}
 	}
 	return out, err
+}
+
+// Called while the mutation holds a.mu.
+func (a *App) steerControl(t domain.Thread, id string, msg domain.Run) agent.Control {
+	body := msg.Input
+	if t.Runtime == "codex" && (len(msg.Delegations) > 0 || len(domain.ParseAgentMentions(body)) > 0) {
+		body = a.delegationContextWithSettings(t, true, msg.Delegations, body, body, a.settings)
+	}
+	return agent.Control{Kind: "steer", ID: id, Text: body, Attachments: msg.Attachments, Skills: msg.Skills}
 }
 
 func offer(ch chan agent.Control, c agent.Control) bool {

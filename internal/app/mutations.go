@@ -11,7 +11,6 @@ import (
 
 	"vortex/internal/domain"
 	"vortex/internal/ipc"
-	agent "vortex/internal/runtime"
 	"vortex/internal/store"
 	"vortex/internal/workspace"
 )
@@ -353,30 +352,22 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.acceptTask(ctx, p.ID, save)
-	case "draft.save", "run.send", "run.check":
+	case "draft.save", "run.send", "run.steer", "run.check":
 		p, err := params[TextParams](req)
 		if err != nil {
 			return nil, err
 		}
+		message := req.Method == "run.send" || req.Method == "run.steer"
 		var atts []domain.Attachment
 		var skills []domain.SkillInvocation
 		var delegations []domain.AgentMention
-		if req.Method == "run.send" && len(p.Attachments) > 0 {
-			if len(p.Attachments) > 10 {
-				return nil, fmt.Errorf("%w: too many attachments (max 10)", domain.ErrInvalid)
-			}
-			for _, a := range p.Attachments {
-				a.Path = strings.TrimSpace(a.Path)
-				if a.Path == "" {
-					continue
-				}
-				if strings.TrimSpace(a.Name) == "" {
-					a.Name = filepath.Base(a.Path)
-				}
-				atts = append(atts, a)
+		if message && len(p.Attachments) > 0 {
+			atts, err = normalizeMessageAttachments(p.Attachments)
+			if err != nil {
+				return nil, err
 			}
 		}
-		if req.Method == "run.send" && len(p.Skills) > 0 {
+		if message && len(p.Skills) > 0 {
 			if len(p.Skills) > 10 {
 				return nil, fmt.Errorf("%w: too many skills (max 10)", domain.ErrInvalid)
 			}
@@ -395,7 +386,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 				skills = append(skills, sk)
 			}
 		}
-		if (req.Method == "run.send" || req.Method == "draft.save") && len(p.Delegations) > 0 {
+		if (message || req.Method == "draft.save") && len(p.Delegations) > 0 {
 			if len(p.Delegations) > 6 {
 				return nil, fmt.Errorf("%w: too many delegated agents (max 6)", domain.ErrInvalid)
 			}
@@ -428,6 +419,27 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		}
 		if len(p.Text) > MaxInput || (req.Method != "draft.save" && strings.TrimSpace(p.Text) == "" && len(atts) == 0 && len(skills) == 0 && len(delegations) == 0) {
 			return nil, fmt.Errorf("%w: message is empty or exceeds %d KiB", domain.ErrInvalid, MaxInput>>10)
+		}
+		if req.Method == "run.steer" {
+			control := a.active[p.RunID]
+			if control == nil || len(control) >= cap(control)-1 {
+				return nil, domain.ErrConflict
+			}
+			r, err := a.db.Run(p.RunID)
+			if err != nil {
+				return nil, err
+			}
+			t, err := a.db.Thread(r.ThreadID)
+			if err != nil {
+				return nil, err
+			}
+			msg := domain.Run{Input: p.Text, Attachments: atts, Skills: skills, Delegations: delegations}
+			id := domain.Digest([]byte("steer/" + req.CommandID))[:24]
+			out, err := save(func(c *store.Command) (any, error) { return c.Steer(r.ID, id, msg) })
+			if err == nil {
+				control <- a.steerControl(t, id, msg)
+			}
+			return out, err
 		}
 		if req.Method == "run.send" && len(delegations) > 0 {
 			if th, err := a.db.Thread(p.ThreadID); err == nil {
@@ -485,21 +497,6 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, domain.ErrInvalid
 		}
 		return a.promoteRun(req.CommandID, p, save)
-	case "run.steer":
-		p, err := params[SteerParams](req)
-		if err != nil || len(p.Text) > MaxInput || strings.TrimSpace(p.Text) == "" {
-			return nil, domain.ErrInvalid
-		}
-		control := a.active[p.RunID]
-		if control == nil || len(control) >= cap(control)-1 {
-			return nil, domain.ErrConflict
-		}
-		id := domain.Digest([]byte("steer/" + req.CommandID))[:24]
-		out, err := save(func(c *store.Command) (any, error) { return c.Steer(p.RunID, id, p.Text) })
-		if err == nil {
-			control <- agent.Control{Kind: "steer", ID: id, Text: p.Text}
-		}
-		return out, err
 	case "approval.decide":
 		p, err := params[ApprovalParams](req)
 		if err != nil {
@@ -523,6 +520,24 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 	default:
 		return nil, fmt.Errorf("%w: unknown method %q", domain.ErrInvalid, req.Method)
 	}
+}
+
+func normalizeMessageAttachments(attachments []domain.Attachment) ([]domain.Attachment, error) {
+	var atts []domain.Attachment
+	if len(attachments) > 10 {
+		return nil, fmt.Errorf("%w: too many attachments (max 10)", domain.ErrInvalid)
+	}
+	for _, a := range attachments {
+		a.Path = strings.TrimSpace(a.Path)
+		if a.Path == "" {
+			continue
+		}
+		if strings.TrimSpace(a.Name) == "" {
+			a.Name = filepath.Base(a.Path)
+		}
+		atts = append(atts, a)
+	}
+	return atts, nil
 }
 
 type commitCommand = func(func(*store.Command) (any, error)) (any, error)
@@ -581,9 +596,9 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 	}
 	effort := domain.EffectiveEffort(effIn, rtCfg.Effort)
 	var tier domain.ServiceTier
-	if p.Runtime == "codex" {
+	if domain.RuntimeSupportsSpeed(p.Runtime) {
 		tierIn := p.ServiceTier
-		if tierIn == domain.TierDefault && project.DefaultServiceTier != domain.TierDefault && (project.DefaultRuntime == "" || project.DefaultRuntime == "codex") {
+		if tierIn == domain.TierDefault && project.DefaultServiceTier != domain.TierDefault && (project.DefaultRuntime == "" || project.DefaultRuntime == p.Runtime) {
 			tierIn = project.DefaultServiceTier
 		}
 		tier = domain.EffectiveServiceTier(tierIn, rtCfg.ServiceTier)

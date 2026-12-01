@@ -58,9 +58,13 @@ type App struct {
 	probeInFlight map[string]*probeCall
 	quotaInFlight map[string]*probeCall
 	quotaSync     *quotaSyncState
-	proxyMu       sync.Mutex
-	providerProxy *providerProxy
-	retryBackoffs []time.Duration // optional override for tests; nil uses defaultAutoRetryBackoffs
+	proxyMu           sync.Mutex
+	providerProxy     *providerProxy
+	magpieSyncMu      sync.Mutex
+	autoMagpieSync    bool
+	lastMagpieSync    time.Time
+	magpieDetector    func(context.Context, string, []string) MagpieStatus
+	retryBackoffs     []time.Duration // optional override for tests; nil uses defaultAutoRetryBackoffs
 }
 
 type cachedProbe struct {
@@ -146,6 +150,17 @@ func (a *App) EnableInProcessBrowserEngine() {
 	if a != nil && a.browserMgr != nil {
 		a.browserMgr.SetInProcessEngine(true)
 	}
+}
+
+// EnableAutoMagpieSync enables automatic background discovery and synchronization of a
+// running local Magpie multi-protocol gateway into compatible agent catalogs.
+func (a *App) EnableAutoMagpieSync() {
+	if a == nil {
+		return
+	}
+	a.magpieSyncMu.Lock()
+	a.autoMagpieSync = true
+	a.magpieSyncMu.Unlock()
 }
 
 func (a *App) schedule(ctx context.Context) {

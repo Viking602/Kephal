@@ -180,6 +180,20 @@ func EffectiveServiceTier(threadTier, runtimeDefault ServiceTier) ServiceTier {
 	return n
 }
 
+// CodexWireServiceTier maps a normalized Vortex ServiceTier to the exact wire
+// `service_tier` value expected by OpenAI/ChatGPT Codex Responses APIs:
+// Fast -> "priority", Ultrafast -> "ultrafast", Standard/Default -> "".
+func CodexWireServiceTier(tier ServiceTier) string {
+	switch NormalizeServiceTier(tier) {
+	case TierFast:
+		return "priority"
+	case TierUltrafast:
+		return "ultrafast"
+	default:
+		return ""
+	}
+}
+
 // SupportedServiceTiers returns the ordered speed tiers for a runtime (when supported by its capabilities).
 func SupportedServiceTiers(runtimeID string) []ServiceTier {
 	if RuntimeSupportsSpeed(runtimeID) {
@@ -487,13 +501,14 @@ func NormalizeTitleGeneratorConfig(c TitleGeneratorConfig) TitleGeneratorConfig 
 
 // RuntimeSettings persists user-configured launch settings across runtimes.
 type RuntimeSettings struct {
-	Runtimes        map[string]RuntimeConfig `json:"runtimes"`
-	ModelProviders  []CustomModelProvider    `json:"model_providers,omitempty"`
-	BridgeCodexToPi *bool                    `json:"bridge_codex_to_pi,omitempty"` // Defaults to true: sync Codex auth + models to Pi
-	TitleGenerator  TitleGeneratorConfig     `json:"title_generator,omitempty"`
-	ComputerUse     ComputerUseConfig        `json:"computer_use,omitempty"`
-	Relay           RelayConfig              `json:"relay,omitempty"`
-	CLITerminal     CLITerminalConfig        `json:"cli_terminal,omitempty"`
+	Runtimes            map[string]RuntimeConfig `json:"runtimes"`
+	ModelProviders      []CustomModelProvider    `json:"model_providers,omitempty"`
+	BridgeCodexToPi     *bool                    `json:"bridge_codex_to_pi,omitempty"`     // Defaults to true: sync Codex auth + models to Pi
+	AutoSyncLocalMagpie *bool                    `json:"auto_sync_local_magpie,omitempty"` // Defaults to true: auto-connect running local Magpie gateway
+	TitleGenerator      TitleGeneratorConfig     `json:"title_generator,omitempty"`
+	ComputerUse         ComputerUseConfig        `json:"computer_use,omitempty"`
+	Relay               RelayConfig              `json:"relay,omitempty"`
+	CLITerminal         CLITerminalConfig        `json:"cli_terminal,omitempty"`
 }
 
 // IsCodexPiBridgeEnabled reports whether Codex credentials and models should be bridged into Pi.
@@ -504,14 +519,25 @@ func (s RuntimeSettings) IsCodexPiBridgeEnabled() bool {
 	return *s.BridgeCodexToPi
 }
 
+// IsAutoSyncLocalMagpieEnabled reports whether a running local Magpie gateway should be
+// automatically discovered and synced into compatible agent model catalogs.
+func (s RuntimeSettings) IsAutoSyncLocalMagpieEnabled() bool {
+	if s.AutoSyncLocalMagpie == nil {
+		return true
+	}
+	return *s.AutoSyncLocalMagpie
+}
+
 // DefaultRuntimeSettings returns a clean default configuration map for all registered runtimes.
 func DefaultRuntimeSettings() RuntimeSettings {
 	rts := RegisteredRuntimes()
 	bridgeOn := true
+	autoMagpie := true
 	out := RuntimeSettings{
-		Runtimes:        make(map[string]RuntimeConfig, len(rts)),
-		BridgeCodexToPi: &bridgeOn,
-		CLITerminal:     DefaultCLITerminalConfig(),
+		Runtimes:            make(map[string]RuntimeConfig, len(rts)),
+		BridgeCodexToPi:     &bridgeOn,
+		AutoSyncLocalMagpie: &autoMagpie,
+		CLITerminal:         DefaultCLITerminalConfig(),
 	}
 	for _, rt := range rts {
 		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}
@@ -523,13 +549,15 @@ func DefaultRuntimeSettings() RuntimeSettings {
 func (s RuntimeSettings) Clone() RuntimeSettings {
 	rts := RegisteredRuntimes()
 	bridgeOn := s.IsCodexPiBridgeEnabled()
+	autoMagpie := s.IsAutoSyncLocalMagpieEnabled()
 	out := RuntimeSettings{
-		Runtimes:        make(map[string]RuntimeConfig, max(len(s.Runtimes), len(rts))),
-		BridgeCodexToPi: &bridgeOn,
-		TitleGenerator:  NormalizeTitleGeneratorConfig(s.TitleGenerator),
-		ComputerUse:     NormalizeComputerUseConfig(s.ComputerUse),
-		Relay:           NormalizeRelayConfig(s.Relay),
-		CLITerminal:     NormalizeCLITerminalConfig(s.CLITerminal),
+		Runtimes:            make(map[string]RuntimeConfig, max(len(s.Runtimes), len(rts))),
+		BridgeCodexToPi:     &bridgeOn,
+		AutoSyncLocalMagpie: &autoMagpie,
+		TitleGenerator:      NormalizeTitleGeneratorConfig(s.TitleGenerator),
+		ComputerUse:         NormalizeComputerUseConfig(s.ComputerUse),
+		Relay:               NormalizeRelayConfig(s.Relay),
+		CLITerminal:         NormalizeCLITerminalConfig(s.CLITerminal),
 	}
 	if len(s.ModelProviders) > 0 {
 		out.ModelProviders = make([]CustomModelProvider, 0, len(s.ModelProviders))

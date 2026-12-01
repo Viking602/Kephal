@@ -10,7 +10,6 @@ import (
 	"vortex/internal/domain"
 	"vortex/internal/tern"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -478,7 +477,7 @@ func (s *desktop) syncTernWebView(targetURL string) *mygo.WebView {
 }
 
 // ternCLIStage replaces the main UI conversation island with the Multi-Tab Agent CLI Workbench.
-// Supports Built-in Ghostty VT PTY tabs, Tern daemon tabs, and External Managed Terminal tabs
+// Supports native PTY tabs, Tern daemon tabs, and External Managed Terminal tabs
 // with smooth directional transitions between Launchpad and active tabs.
 func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 	s.ensureCLICapsDefaults()
@@ -604,7 +603,11 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 				})
 			}
 			hdrIconBtn("cli-hdr-settings", cfgTip, kubai.SlidersHorizontal(), false, func() {
-				s.openSettings(9, "")
+				if activeTab.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(activeTab.BlockID, "vpty-") {
+					s.openTerminalAppearance()
+				} else {
+					s.openSettings(9, "")
+				}
 			})
 			hdrIconBtn("cli-hdr-close", clsTip, kubai.X(), true, func() {
 				s.closeTernTab(activeTab.BlockID)
@@ -642,31 +645,23 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
 	}
 	if pv.term != nil {
-		if pv.themeKey != s.prefs.Theme {
-			lt, dt := terminalThemes(s.prefs.Theme, c.Preferences())
-			pv.term.SetTheme(lt, dt)
-			pv.themeKey = s.prefs.Theme
-		}
-		if pv.fontKey != p.CodeFont {
-			pv.term.SetFont(terminal.Font{Family: p.CodeFont})
-			pv.fontKey = p.CodeFont
-		}
-		terminal.View(c.Key("cli-builtin-pty-"+tb.BlockID), pv.term).Grow(1).FillWidth().MinHeight(0)
+		s.nativeTerminal(c.Key("cli-builtin-pty-"+tb.BlockID), p, pv.term, terminalWorkspace).Grow(1).FillWidth().MinHeight(0)
 		return
 	}
 
 	// Connecting / Demo headless preview fallback
+	style := s.prefs.TerminalAppearance.resolve(p)
 	ui.Column(c.Key("cli-builtin-fallback-"+tb.BlockID)).Grow(1).FillWidth().MinHeight(0).
-		Background(p.TerminalBg).Padding(16, 18).Gap(10).Children(func() {
+		Background(style.backdrop).Padding(16, 18).Gap(10).Children(func() {
 		if pv.busy {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(14).TextColor(p.Accent)
 				if !reduceMotion {
 					sp.Rotate(sp.Loop("cli-pty-spin-"+tb.BlockID, 850*time.Millisecond, ui.Linear) * 360)
 				}
-				msg := "Starting built-in Ghostty VT terminal…"
+				msg := "Starting built-in terminal…"
 				if zh {
-					msg = "正在启动内置 Ghostty VT 终端…"
+					msg = "正在启动内置终端…"
 				}
 				ui.Text(c, msg).FontSize(12.5).TextColor(p.TextMuted)
 			})
@@ -680,7 +675,7 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 		if strings.TrimSpace(preview) == "" {
 			preview = fmt.Sprintf("[%s · %s · %s] %s", strings.ToUpper(tb.AgentKind), tb.HostLabel, tb.ShellLabel, tb.Title)
 		}
-		ui.Text(c, preview).Font(p.CodeFont).FontSize(12.5).LineHeight(1.5).TextColor(p.Text).Selectable()
+		ui.Text(c, preview).Font(style.font.Family).FontSize(style.font.Size).LineHeight(1.5).TextColor(style.foreground).Selectable()
 	})
 }
 
@@ -947,7 +942,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 										row.Children(func() {
 											projectBadge(c, item, p.Dark, 18)
 											ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-												emphasizedText(c, item.Name, 12.5, 500, p.Text, sel).SingleLine().Ellipsis("…")
+												ui.Text(c, item.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…")
 												if item.Path != "" {
 													ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 												}
@@ -1215,7 +1210,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 							}
 							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								emphasizedText(c, name, 12, 520, txtCol, sel).SingleLine().Ellipsis("…")
+								ui.Text(c, name).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine().Ellipsis("…")
 								if h.Path != "" && h.Path != "embedded" {
 									ui.Text(c, h.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 								}
@@ -1314,7 +1309,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 							}
 							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								emphasizedText(c, name, 12, 520, txtCol, sel).SingleLine().Ellipsis("…")
+								ui.Text(c, name).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine().Ellipsis("…")
 								if sh.Path != "" {
 									ui.Text(c, sh.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 								}

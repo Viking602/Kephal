@@ -33,16 +33,11 @@ func (a *ACPAdapter) ProbeQuota(ctx context.Context, cfg domain.RuntimeConfig) (
 	return a.probe.ProbeQuota(ctx, cfg)
 }
 
-// ProbeStatus returns AGY account metadata from local non-secret settings and,
-// when authorized by `agent.AllowQuotaProbe` (cold-start sync, randomized
-// task-progress sync, or explicit manual refresh), queries live per-model-group
-// quota buckets via `agy -p /usage --output-format json`. Non-quota metadata
-// probes and idle background checks never invoke `agy -p`.
+// ProbeStatus queries live AGY per-model-group quota buckets via
+// `agy -p /usage --output-format json` in an isolated probe home and enriches
+// account display metadata from local non-secret settings.json.
 func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutable, cfg domain.RuntimeConfig) (*agent.AccountInfo, *agent.QuotaInfo) {
 	env := agyEnv(cfg.Env)
-	if !agent.AllowQuotaProbe(ctx) {
-		return readAGYSettingsAccount(env), nil
-	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, agyTotalProbeTimeout)
 	defer cancel()
@@ -511,10 +506,16 @@ func parseAGYResetTime(raws ...json.RawMessage) int64 {
 				continue
 			}
 			if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
-				return ts.Unix()
+				if u := ts.Unix(); u > 0 {
+					return u
+				}
+				return 0
 			}
 			if ts, err := time.Parse(time.RFC3339, s); err == nil {
-				return ts.Unix()
+				if u := ts.Unix(); u > 0 {
+					return u
+				}
+				return 0
 			}
 			if n, err := strconv.ParseFloat(s, 64); err == nil && n > 0 {
 				if n > 1e11 {

@@ -113,7 +113,8 @@ func (s *desktop) hasSettingsChildOverlay() bool {
 		s.settingsCodeFontPopOpen ||
 		s.installMethodMenu ||
 		s.settingsRuntimePopOpen ||
-		s.ext.agentScopePopOpen
+		s.ext.agentScopePopOpen ||
+		s.mp.modelAgentPopOpen
 }
 
 func (s *desktop) settingsTabTitle() string {
@@ -309,7 +310,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 								txtCol = p.Text
 							}
 							btn.Children(func() {
-								emphasizedText(c, tb.label, 12.5, 500, txtCol, active).SingleLine()
+								ui.Text(c, tb.label).FontSize(12.5).FontWeight(500).TextColor(txtCol).SingleLine()
 							}).OnClick(func() {
 								s.settingsTab = tb.idx
 								if tb.idx == 4 {
@@ -573,7 +574,7 @@ func settingsGlassSegmented(c *ui.Context, p palette, keyPrefix string, labels [
 						col = p.Text
 					}
 				}
-				emphasizedText(c, lbl, 11, 500, col, active).SingleLine()
+				ui.Text(c, lbl).FontSize(11).FontWeight(500).TextColor(col).SingleLine()
 			}).OnClick(func() {
 				if onChange != nil {
 					onChange(mIdx)
@@ -678,7 +679,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 								textColor = p.Text
 							}
 							ui.Icon(c, entry.icon).FontSize(15).TextColor(iconColor).Shrink(0)
-							emphasizedText(c, entry.label, 13, 500, textColor, active).SingleLine().Grow(1).MinWidth(0)
+							ui.Text(c, entry.label).FontSize(13).FontWeight(500).TextColor(textColor).SingleLine().Grow(1).MinWidth(0)
 							if entry.meta != "" {
 								metaCol := p.TextSubtle
 								if active && p.Nebula {
@@ -759,7 +760,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 	}
 	topPad := float32(2)
 	sectionGap := float32(16)
-	ui.Column(c).Grow(1).FillHeight().MinHeight(0).MinWidth(0).Clip().Children(func() {
+	content := ui.Column(c).Grow(1).FillHeight().MinHeight(0).MinWidth(0).Clip()
+	content.Children(func() {
 		ui.Scroll(c.Key(fmt.Sprintf("settings-scroll-%d", s.settingsTab))).Grow(1).FillHeight().MinHeight(0).MinWidth(0).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(topPad, padX, 24, padX).Children(func() {
 				stage := ui.Column(c.Key(fmt.Sprintf("settings-stage-%d", s.settingsTab))).

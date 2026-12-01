@@ -728,3 +728,91 @@ func TestMaterializeSubagentProfileIsolationAndPiBridgeJS(t *testing.T) {
 		}
 	}
 }
+
+func TestPiBridgeExtensionBeforeProviderRequestServiceTier(t *testing.T) {
+	nodeExe, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available on PATH")
+	}
+	jsBytes, err := buildPiBridgeExtensionJS(nil, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	bridgeFile := filepath.Join(tmp, "vortex-bridge.mjs")
+	tierFile := filepath.Join(tmp, "turn-tier.txt")
+	if err := os.WriteFile(bridgeFile, jsBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(tmp, "harness.mjs")
+	harnessSrc := `
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const bridgePath = process.env.BRIDGE_PATH;
+const tierPath = process.env.VORTEX_PI_SERVICE_TIER_FILE;
+
+const handlers = new Map();
+const fakePi = {
+  on(event, fn) {
+    handlers.set(event, fn);
+  },
+};
+const mod = await import(pathToFileURL(bridgePath).href);
+mod.default(fakePi);
+
+const beforeReq = handlers.get("before_provider_request");
+assert.ok(beforeReq, "before_provider_request handler must be registered");
+
+// 1. Fast (priority) on openai-codex-responses
+writeFileSync(tierPath, "priority\n");
+let out = await beforeReq(
+  { type: "before_provider_request", payload: { model: "gpt-6.2-sol", input: [] } },
+  { model: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6.2-sol" } },
+);
+assert.equal(out.service_tier, "priority");
+
+// 2. Dynamic mid-session switch on same process to ultrafast
+writeFileSync(tierPath, "ultrafast\n");
+out = await beforeReq(
+  { type: "before_provider_request", payload: { model: "gpt-6.2-sol", input: [] } },
+  { model: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6.2-sol" } },
+);
+assert.equal(out.service_tier, "ultrafast");
+
+// 3. Switch back to default deletes service_tier
+writeFileSync(tierPath, "default\n");
+out = await beforeReq(
+  { type: "before_provider_request", payload: { model: "gpt-6.2-sol", service_tier: "ultrafast", input: [] } },
+  { model: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6.2-sol" } },
+);
+assert.equal("service_tier" in out, false);
+
+// 4. Magpie openai-responses model also receives ultrafast
+writeFileSync(tierPath, "ultrafast\n");
+out = await beforeReq(
+  { type: "before_provider_request", payload: { model: "codex/gpt-6.2-sol", input: [] } },
+  { model: { api: "openai-responses", provider: "magpie", id: "codex/gpt-6.2-sol" } },
+);
+assert.equal(out.service_tier, "ultrafast");
+
+// 5. Non-Codex/OpenAI providers (e.g. ollama / anthropic) remain completely untouched
+out = await beforeReq(
+  { type: "before_provider_request", payload: { model: "glm-5.2:cloud", messages: [] } },
+  { model: { api: "openai-completions", provider: "ollama", id: "glm-5.2:cloud" } },
+);
+assert.equal(out, undefined);
+`
+	if err := os.WriteFile(harness, []byte(harnessSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nodeExe, harness)
+	cmd.Env = append(os.Environ(),
+		"BRIDGE_PATH="+bridgeFile,
+		"VORTEX_PI_SERVICE_TIER_FILE="+tierFile,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Pi bridge before_provider_request harness failed: %v\n%s", err, string(out))
+	}
+}

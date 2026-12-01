@@ -64,8 +64,8 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 		t.Fatal("expected Task Board view to settle cleanly to 0 FPS")
 	}
 
-	// 2. Flip the top bar [GUI | CLI] toggle switch to CLI (0 tabs -> shows centered CLI Agent Launchpad).
-	if err := tt.Click("CLI"); err != nil {
+	// Open Terminal from the top bar with no terminal tabs.
+	if err := tt.Click("终端"); err != nil {
 		t.Fatalf("click CLI: %v", err)
 	}
 	tt.Frame()
@@ -163,7 +163,7 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 	}
 
 	// 4. Flip the top bar [GUI | CLI] toggle switch back to GUI.
-	if err := tt.Click("GUI"); err != nil {
+	if err := tt.Click("桌面"); err != nil {
 		t.Fatalf("click GUI: %v", err)
 	}
 	tt.Frame()
@@ -187,7 +187,7 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 	tt.Advance(500 * time.Millisecond)
 
 	// 1. GUI -> CLI triggers smooth sliding thumb, sidebar crossfade, stage glide, and launchpad stagger.
-	if err := tt.Click("CLI"); err != nil {
+	if err := tt.Click("终端"); err != nil {
 		t.Fatalf("click CLI: %v", err)
 	}
 	tt.Frame()
@@ -471,7 +471,7 @@ func TestCLIModeSyncsWithTerminalSettingsChange(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	// Switch Managed Terminal Host from Tern -> Built-in Ghostty VT + PowerShell in Settings.
+	// Switch Managed Terminal Host from Tern -> Built-in terminal + PowerShell in Settings.
 	s.saveCLITerminalConfig(domain.CLITerminalConfig{
 		Host:  domain.CLITermHostBuiltin,
 		Shell: domain.CLIShellPowerShell,
@@ -496,8 +496,8 @@ func TestCLIModeSyncsWithTerminalSettingsChange(t *testing.T) {
 	if tt.HasText("CLAUDE #1") {
 		t.Fatal("stale Tern tab must not reappear after switching terminal host in Settings")
 	}
-	if !tt.HasText("内置 Ghostty VT 终端") {
-		t.Fatalf("expected CLI Mode synced to Built-in Ghostty VT, texts=%v", tt.Texts())
+	if !tt.HasText("内置终端") {
+		t.Fatalf("expected CLI Mode synced to Built-in terminal, texts=%v", tt.Texts())
 	}
 }
 
@@ -517,7 +517,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 				AgentKind:  "claude",
 				HostKind:   domain.CLITermHostBuiltin,
 				HostID:     domain.CLITermHostBuiltin,
-				HostLabel:  "Ghostty VT",
+				HostLabel:  "Built-in terminal",
 				ShellLabel: "Windows PowerShell",
 				Cwd:        s.snapshot.Projects[0].Path,
 				Live:       true,
@@ -534,11 +534,11 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	}
 
 	// 1. Capture exact topbar positions in GUI mode: [GUI | CLI], Bottom Terminal toggle, Right Workspace toggle.
-	guiBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, "GUI")
+	guiBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, "桌面")
 	if !ok {
 		t.Fatal("expected GUI toggle button in GUI mode")
 	}
-	cliBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, "CLI")
+	cliBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, "终端")
 	if !ok {
 		t.Fatal("expected CLI toggle button in GUI mode")
 	}
@@ -552,7 +552,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 
 	// 2. Switch GUI -> CLI and measure full animated transition frame cost + settle.
 	start := time.Now()
-	if err := tt.Click("CLI"); err != nil {
+	if err := tt.Click("终端"); err != nil {
 		t.Fatalf("click CLI: %v", err)
 	}
 	tt.Frame()
@@ -573,11 +573,11 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 
 	// 3. Verify [GUI | CLI] did NOT move horizontally, Bottom Drawer button is GONE,
 	//    and Right Workspace button IS PRESENT at the exact same X position!
-	guiBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, "GUI")
+	guiBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, "桌面")
 	if !ok {
 		t.Fatal("expected GUI toggle button in CLI mode")
 	}
-	cliBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, "CLI")
+	cliBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, "终端")
 	if !ok {
 		t.Fatal("expected CLI toggle button in CLI mode")
 	}
@@ -619,7 +619,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 
 	// 5. Switch CLI -> GUI and verify [GUI | CLI] stays locked at the exact same X coordinate.
 	s.selected = s.snapshot.Threads[0].ID
-	if err := tt.Click("GUI"); err != nil {
+	if err := tt.Click("桌面"); err != nil {
 		t.Fatalf("click GUI: %v", err)
 	}
 	tt.Frame()
@@ -629,7 +629,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
 	}
-	guiBtnBack, ok := tt.AccessByRole(ui.RoleButton, "GUI")
+	guiBtnBack, ok := tt.AccessByRole(ui.RoleButton, "桌面")
 	if !ok || absF32(guiBtnBack.Bounds.X-guiBtnInGUI.Bounds.X) > 0.5 {
 		t.Fatalf("[GUI | CLI] shifted after returning to GUI: want %.1f got %.1f", guiBtnInGUI.Bounds.X, guiBtnBack.Bounds.X)
 	}
@@ -637,12 +637,14 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 		t.Fatal("expected bottom terminal drawer toggle restored in GUI mode")
 	}
 
-	// Returning before the CLI slide finishes must also end the stage animation.
-	mustClick(t, tt, "CLI")
+	// Switch language, then return to Desktop before the terminal slide finishes.
+	s.prefs.Language = "en"
+	tt.Frame()
+	mustClick(t, tt, "Terminal")
 	if !s.workbench.stageAnim.active {
 		t.Fatal("expected CLI stage reveal to be in flight")
 	}
-	mustClick(t, tt, "GUI")
+	mustClick(t, tt, "Desktop")
 	if s.workbench.stageAnim.active {
 		t.Fatal("the in-flight CLI stage reveal continued after returning to GUI")
 	}

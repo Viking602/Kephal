@@ -16,7 +16,7 @@ import (
 
 // frostedMaterial paints a calibrated frosted or translucent silk glass surface:
 //   - When Radius > 0 and not bypassed: GPU Gaussian backdrop blur (MyGo Metal shader)
-//     + translucent tinted wash + subtle top frost glaze + 1px inner specular catchlight.
+//   - translucent tinted wash + subtle top frost glaze + 1px inner specular catchlight.
 //   - When Radius == 0 (optical translucent silk glass): translucent tint + frost glaze +
 //     specular catchlight with ZERO GPU backdrop render-pass splits (locked 120 FPS on hover/drag).
 //   - When macOS/Windows Reduce Transparency is active: crisp opaque Fallback fill.
@@ -856,7 +856,8 @@ func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p 
 			if it.Danger {
 				row.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.28))
 			} else {
-				row.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+				row.Background(settingsGlassHoverBg(p).Mix(p.Accent, 0.12)).
+					Border(1, settingsGlassHoverBorder(p).Mix(p.Accent, 0.24))
 				if !glassIsSolid(p.GlassLevel) {
 					sh := p.Shadow.Alpha(0.18)
 					if p.Dark {
@@ -871,7 +872,7 @@ func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p 
 		if it.Icon != nil {
 			ui.Icon(c, it.Icon).FontSize(13.5).TextColor(icFg).Shrink(0)
 		}
-		emphasizedText(c, it.Label, 12.5, 500, fg, active && !it.Danger).
+		ui.Text(c, it.Label).FontSize(12.5).FontWeight(500).TextColor(fg).
 			SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 		if it.Extra != "" {
 			ui.Text(c, it.Extra).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)

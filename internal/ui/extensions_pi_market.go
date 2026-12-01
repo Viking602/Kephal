@@ -731,7 +731,7 @@ func (s *desktop) settingsPiMarketplaceSection(c *ui.Context, p palette, host ui
 				fg = p.Accent
 			}
 			btn.Children(func() {
-				emphasizedText(c, cur.label, 11.5, 520, fg, active).SingleLine()
+				ui.Text(c, cur.label).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
 			}).OnClick(func() {
 				if s.ext.piMarketCategory != cur.id {
 					s.ext.piMarketCategory = cur.id
@@ -758,7 +758,7 @@ func (s *desktop) settingsPiMarketplaceSection(c *ui.Context, p palette, host ui
 		}
 		compatBtn.Children(func() {
 			ui.Icon(c, kubai.ShieldCheck()).FontSize(12).TextColor(cCol).Shrink(0)
-			emphasizedText(c, s.trPair("Compatible only", "仅看兼容"), 11.5, 520, cCol, s.ext.piMarketCompatOnly).SingleLine()
+			ui.Text(c, s.trPair("Compatible only", "仅看兼容")).FontSize(11.5).FontWeight(520).TextColor(cCol).SingleLine()
 		}).OnClick(func() {
 			s.ext.piMarketCompatOnly = !s.ext.piMarketCompatOnly
 		})

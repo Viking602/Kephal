@@ -399,8 +399,15 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				SupportedReasoningLevels []struct {
 					Effort string `json:"effort"`
 				} `json:"supported_reasoning_levels"`
-				NativeEndpoints []string `json:"native_endpoints"`
-				Modalities      *struct {
+				ServiceTiers []struct {
+					ID          string `json:"id"`
+					Name        string `json:"name"`
+					Description string `json:"description"`
+				} `json:"service_tiers"`
+				AdditionalSpeedTiers []string `json:"additional_speed_tiers"`
+				DefaultServiceTier   string   `json:"default_service_tier"`
+				NativeEndpoints      []string `json:"native_endpoints"`
+				Modalities           *struct {
 					Input []string `json:"input"`
 				} `json:"modalities"`
 			} `json:"data"`
@@ -461,17 +468,68 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				v := containsStringFold(m.Modalities.Input, "image")
 				visionOverride = &v
 			}
-			isGroup := strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "group/") ||
-				strings.EqualFold(strings.TrimSpace(m.OwnedBy), "group")
+			var serviceTiers []domain.ServiceTierOption
+			seenTiers := make(map[domain.ServiceTier]bool, 4)
+			addTier := func(rawID, tierName, desc string) {
+				t := domain.NormalizeServiceTier(domain.ServiceTier(rawID))
+				if t == domain.TierDefault || t == domain.TierStandard || seenTiers[t] {
+					return
+				}
+				seenTiers[t] = true
+				if strings.TrimSpace(tierName) == "" {
+					switch t {
+					case domain.TierFast:
+						tierName = "Fast"
+					case domain.TierUltrafast:
+						tierName = "Ultrafast"
+					}
+				}
+				serviceTiers = append(serviceTiers, domain.ServiceTierOption{
+					Tier:        t,
+					Name:        strings.TrimSpace(tierName),
+					Description: strings.TrimSpace(desc),
+				})
+			}
+			if len(m.ServiceTiers) > 0 {
+				for _, st := range m.ServiceTiers {
+					addTier(st.ID, st.Name, st.Description)
+				}
+			} else {
+				for _, rawTier := range m.AdditionalSpeedTiers {
+					addTier(rawTier, "", "")
+				}
+			}
+			if len(serviceTiers) > 0 {
+				serviceTiers = append([]domain.ServiceTierOption{{
+					Tier: domain.TierStandard,
+					Name: "Standard",
+				}}, serviceTiers...)
+			}
+			defTier := domain.TierDefault
+			if normDef := domain.NormalizeServiceTier(domain.ServiceTier(m.DefaultServiceTier)); normDef != domain.TierDefault {
+				for _, st := range serviceTiers {
+					if st.Tier == normDef {
+						defTier = normDef
+						break
+					}
+				}
+			}
+			lowID := strings.ToLower(strings.TrimSpace(m.ID))
+			isGroup := strings.HasPrefix(lowID, "group/") ||
+				strings.HasPrefix(lowID, "auto/") ||
+				strings.EqualFold(strings.TrimSpace(m.OwnedBy), "group") ||
+				strings.HasSuffix(strings.ToLower(strings.TrimSpace(m.MagpieLabel)), "routing group")
 			add(domain.CustomModelEntry{
-				ID:              m.ID,
-				Name:            name,
-				Efforts:         efforts,
-				ContextWindow:   ctxWin,
-				MaxTokens:       maxTok,
-				OwnedBy:         m.OwnedBy,
-				IsGroup:         isGroup,
-				NativeEndpoints: m.NativeEndpoints,
+				ID:                 m.ID,
+				Name:               name,
+				Efforts:            efforts,
+				ServiceTiers:       serviceTiers,
+				DefaultServiceTier: defTier,
+				ContextWindow:      ctxWin,
+				MaxTokens:          maxTok,
+				OwnedBy:            m.OwnedBy,
+				IsGroup:            isGroup,
+				NativeEndpoints:    m.NativeEndpoints,
 			}, reasonOverride, visionOverride)
 		}
 		if len(doc.Data) == 0 {
@@ -567,6 +625,9 @@ func modelProvidersChanged(prev, next domain.RuntimeSettings) bool {
 	if prev.IsCodexPiBridgeEnabled() != next.IsCodexPiBridgeEnabled() {
 		return true
 	}
+	if prev.IsAutoSyncLocalMagpieEnabled() != next.IsAutoSyncLocalMagpieEnabled() {
+		return true
+	}
 	a, _ := json.Marshal(prev.ModelProviders)
 	b, _ := json.Marshal(next.ModelProviders)
 	return string(a) != string(b)
@@ -599,12 +660,33 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 	for i, m := range models {
 		idxByID[strings.ToLower(strings.TrimSpace(m.ID))] = i
 	}
-	addModel := func(m domain.ModelInfo) {
+	addOrEnrichModel := func(m domain.ModelInfo) {
 		key := strings.ToLower(strings.TrimSpace(m.ID))
 		if key == "" {
 			return
 		}
-		if _, exists := idxByID[key]; exists {
+		if idx, exists := idxByID[key]; exists {
+			cur := models[idx]
+			if cur.ResolvedID == "" && m.ResolvedID != "" {
+				cur.ResolvedID = m.ResolvedID
+			}
+			if len(m.ServiceTiers) > 0 {
+				cur.ServiceTiers = append([]domain.ServiceTierOption(nil), m.ServiceTiers...)
+			}
+			if m.DefaultServiceTier != domain.TierDefault && (cur.DefaultServiceTier == domain.TierDefault || len(m.ServiceTiers) > 0) {
+				cur.DefaultServiceTier = m.DefaultServiceTier
+			}
+			if cur.ContextWindow == nil && m.ContextWindow != nil {
+				cp := *m.ContextWindow
+				cur.ContextWindow = &cp
+			}
+			if len(cur.Efforts) == 0 && len(m.Efforts) > 0 {
+				cur.Efforts = append([]domain.EffortLevel(nil), m.Efforts...)
+				if cur.DefaultEffort == domain.EffortDefault {
+					cur.DefaultEffort = m.DefaultEffort
+				}
+			}
+			models[idx] = cur
 			return
 		}
 		idxByID[key] = len(models)
@@ -637,7 +719,7 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 				native = agent.FallbackCodexModelsForPi()
 			}
 			for _, bm := range agent.CodexModelsForPiBridge(native, codexAuth) {
-				addModel(bm)
+				addOrEnrichModel(bm)
 			}
 			allowSubPlan := domain.RuntimeSupportsSubscriptionQuota(rt)
 			if codexAuth.HasOAuth {

@@ -25,7 +25,7 @@ import (
 )
 
 // AgentTab describes one persistent CLI terminal pane/tab mapped to an agent or shell
-// (hosted by built-in Ghostty VT PTY, Tern daemon, or an external terminal program).
+// (hosted by built-in terminal PTY, Tern daemon, or an external terminal program).
 type AgentTab struct {
 	SessionID   int64  `json:"session_id"`
 	SessionName string `json:"session_name"`
@@ -64,7 +64,7 @@ type WorkflowMeta struct {
 	Builtin bool   `json:"builtin"`
 }
 
-// Status reports the live state of CLI Mode terminals (built-in Ghostty VT, Tern, external),
+// Status reports the live state of CLI Mode terminals (built-in terminal, Tern, external),
 // web server, portal, DAG URL, capabilities, and active tabs.
 type Status struct {
 	Available          bool                            `json:"available"`

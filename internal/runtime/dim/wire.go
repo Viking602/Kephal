@@ -585,6 +585,12 @@ type modelReasoningWire struct {
 	EffortOptions []string `json:"effortOptions,omitempty"`
 }
 
+type modelServiceTierWire struct {
+	Supported bool     `json:"supported"`
+	Default   string   `json:"default,omitempty"`
+	Options   []string `json:"options,omitempty"`
+}
+
 type catalogCapabilitiesWire struct {
 	ContextWindow   *uint64 `json:"contextWindow,omitempty"`
 	MaxOutputTokens *uint64 `json:"maxOutputTokens,omitempty"`
@@ -592,8 +598,9 @@ type catalogCapabilitiesWire struct {
 }
 
 type modelMetadataWire struct {
-	Description string              `json:"description,omitempty"`
-	Reasoning   *modelReasoningWire `json:"reasoning,omitempty"`
+	Description string                `json:"description,omitempty"`
+	Reasoning   *modelReasoningWire   `json:"reasoning,omitempty"`
+	ServiceTier *modelServiceTierWire `json:"serviceTier,omitempty"`
 }
 
 type providerModelWire struct {

@@ -795,7 +795,11 @@ func computeExploreGroupStats(entries []domain.Entry, parsed []parsedTool, now t
 		}
 		switch pt.Category {
 		case toolCatRead:
-			if pt.FileKey != "" {
+			if len(pt.ReadFiles) > 0 {
+				for _, fp := range pt.ReadFiles {
+					fileSet[normalizeEditFileKey(fp)] = struct{}{}
+				}
+			} else if pt.FileKey != "" {
 				fileSet[normalizeEditFileKey(pt.FileKey)] = struct{}{}
 			} else {
 				st.Files++
@@ -1387,7 +1391,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 						fg = p.TextMuted
 					}
 					btn.Children(func() {
-						emphasizedText(c, label, 11, 500, fg, active).SingleLine()
+						ui.Text(c, label).FontSize(11).FontWeight(500).TextColor(fg).SingleLine()
 					}).OnClick(onClick)
 				}
 				if showErrFilter {

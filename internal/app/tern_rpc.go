@@ -108,7 +108,8 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 		}
 		return a.relaunchCLITabInExternal(p.BlockID, p.HostOverride)
 
-	case "tern.pty.attach":
+	case "tern.pty.attach", "tern.pty.frame", "tern.pty.stream", "tern.pty.input", "tern.pty.resize",
+		"tern.pty.focus", "tern.pty.split", "tern.pty.ratio", "tern.pty.closePane":
 		if a.cliTerms == nil {
 			return nil, domain.ErrInvalid
 		}
@@ -116,37 +117,7 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return true, a.cliTerms.attachPTY(p)
-
-	case "tern.pty.frame":
-		if a.cliTerms == nil {
-			return nil, domain.ErrInvalid
-		}
-		p, err := params[CLITerminalPTYParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.cliTerms.framePTY(p)
-
-	case "tern.pty.input":
-		if a.cliTerms == nil {
-			return nil, domain.ErrInvalid
-		}
-		p, err := params[CLITerminalPTYParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return true, a.cliTerms.inputPTY(p)
-
-	case "tern.pty.resize":
-		if a.cliTerms == nil {
-			return nil, domain.ErrInvalid
-		}
-		p, err := params[CLITerminalPTYParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return true, a.cliTerms.resizePTY(p)
+		return a.cliTerms.controlPTY(p, strings.TrimPrefix(req.Method, "tern.pty."))
 
 	case "tern.focus":
 		p, err := params[TernBlockParams](req)

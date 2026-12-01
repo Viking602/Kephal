@@ -20,7 +20,7 @@ func runDaemon(parent context.Context, dir string, adapters map[string]agent.Ada
 	return runDaemonWithReady(parent, dir, adapters, parentPipe, false, nil)
 }
 
-func runDaemonWithReady(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader, inProcessBrowser bool, onReady func()) error {
+func runDaemonWithReady(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader, inProcessBrowser bool, onReady func(*app.App)) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -52,7 +52,11 @@ func runDaemonWithReady(parent context.Context, dir string, adapters map[string]
 	if inProcessBrowser {
 		a.EnableInProcessBrowserEngine()
 	}
-	go a.WarmProbes(ctx)
+	a.EnableAutoMagpieSync()
+	go func() {
+		a.WarmProbes(ctx)
+		a.RunQuotaPolling(ctx)
+	}()
 	if parentPipe != nil {
 		go func() {
 			_, _ = io.Copy(io.Discard, parentPipe)
@@ -60,7 +64,7 @@ func runDaemonWithReady(parent context.Context, dir string, adapters map[string]
 		}()
 	}
 	if onReady != nil {
-		onReady()
+		onReady(a)
 	}
 
 	err = ipc.Serve(ctx, ln, a.Handle)

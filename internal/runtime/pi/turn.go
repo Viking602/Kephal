@@ -103,6 +103,10 @@ func newRPCTurn(conn *rpcConn, spec agent.Spec, sink agent.Sink) *rpcTurn {
 	}
 }
 
+func (t *rpcTurn) setServiceTier(tier domain.ServiceTier) {
+	t.speed = agent.NewSpeedTracker(time.Now(), string(tier))
+}
+
 func mapEffortToPiThinking(e domain.EffortLevel) string {
 	switch domain.NormalizeEffortLevel(e) {
 	case domain.EffortLow:

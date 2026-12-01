@@ -654,7 +654,7 @@ func TestUninstalledCLITerminalAndShellCannotBeSwitched(t *testing.T) {
 	s.cliTerm.caps = domain.CLITerminalCapabilities{
 		Config: s.cliTerm.draft,
 		Hosts: []domain.CLITerminalHostOption{
-			{ID: domain.CLITermHostBuiltin, Name: "Built-in Ghostty VT", NameZH: "内置 Ghostty VT 终端", Kind: "builtin", Available: true, Path: "embedded"},
+			{ID: domain.CLITermHostBuiltin, Name: "Built-in terminal", NameZH: "内置终端", Kind: "builtin", Available: true, Path: "embedded"},
 			{ID: domain.CLITermHostGhostty, Name: "Ghostty", NameZH: "Ghostty", Kind: "external", Available: false},
 			{ID: domain.CLITermHostAppleTerm, Name: "Terminal.app", NameZH: "macOS 终端 (Terminal)", Kind: "external", Available: true, Path: "/System/Applications/Utilities/Terminal.app"},
 			{ID: domain.CLITermHostCustom, Name: "Custom Terminal Program", NameZH: "自定义托管终端程序", Kind: "external", Available: false},

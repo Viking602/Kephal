@@ -334,3 +334,46 @@ func TestStagePiAuthAndModelsMagpieProvider(t *testing.T) {
 		t.Fatalf("unexpected zhipu staged Pi models: %+v", zp.Models)
 	}
 }
+
+func TestCodexModelsCacheAndPiBridgePreserveServiceTiers(t *testing.T) {
+	raw := []byte(`{
+		"models": [
+			{
+				"slug": "gpt-6.2-sol",
+				"display_name": "GPT-6.2-Sol",
+				"visibility": "list",
+				"context_window": 400000,
+				"default_service_tier": "ultrafast",
+				"service_tiers": [
+					{"id": "priority", "name": "Fast", "description": "2x speed"},
+					{"id": "ultrafast", "name": "Ultrafast", "description": "Fastest available"}
+				]
+			},
+			{
+				"slug": "gpt-6.2-astra",
+				"display_name": "GPT-6.2-Astra",
+				"visibility": "list",
+				"service_tiers": [
+					{"id": "priority", "name": "Fast"}
+				]
+			}
+		]
+	}`)
+	cached := parseCodexModelsCacheJSON(raw)
+	if len(cached) != 2 {
+		t.Fatalf("expected 2 cached models, got %d", len(cached))
+	}
+	if !cached[0].SupportsServiceTier(domain.TierFast) || !cached[0].SupportsServiceTier(domain.TierUltrafast) || cached[0].DefaultServiceTier != domain.TierUltrafast {
+		t.Fatalf("expected gpt-6.2-sol cache entry to preserve fast+ultrafast tiers, got %+v", cached[0])
+	}
+	bridged := CodexModelsForPiBridge(cached, CodexHostAuth{HasOAuth: true, AccessToken: "tok"})
+	if len(bridged) != 2 {
+		t.Fatalf("expected 2 bridged Pi models, got %d", len(bridged))
+	}
+	if bridged[0].ID != "openai-codex/gpt-6.2-sol" || !bridged[0].SupportsServiceTier(domain.TierFast) || !bridged[0].SupportsServiceTier(domain.TierUltrafast) || bridged[0].DefaultServiceTier != domain.TierUltrafast {
+		t.Fatalf("expected bridged openai-codex/gpt-6.2-sol to preserve ServiceTiers, got %+v", bridged[0])
+	}
+	if bridged[1].ID != "openai-codex/gpt-6.2-astra" || !bridged[1].SupportsServiceTier(domain.TierFast) || bridged[1].SupportsServiceTier(domain.TierUltrafast) {
+		t.Fatalf("expected bridged openai-codex/gpt-6.2-astra to support fast only, got %+v", bridged[1])
+	}
+}

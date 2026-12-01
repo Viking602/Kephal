@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"vortex/internal/app"
 	"vortex/internal/ipc"
 	agent "vortex/internal/runtime"
 )
@@ -18,6 +20,7 @@ import (
 type daemonSession struct {
 	client   ipc.Client
 	adapters map[string]agent.Adapter
+	localApp atomic.Pointer[app.App]
 
 	mu       sync.Mutex
 	cancel   context.CancelFunc
@@ -25,6 +28,10 @@ type daemonSession struct {
 	err      error
 	external bool
 	stopped  bool
+}
+
+func (d *daemonSession) LocalApp() *app.App {
+	return d.localApp.Load()
 }
 
 func (d *daemonSession) Ensure(ctx context.Context) error {
@@ -48,6 +55,7 @@ func (d *daemonSession) Ensure(ctx context.Context) error {
 
 	// If a standalone `kephal daemon` is already serving this dataDir, attach to it.
 	if err := ping(ctx, d.client); err == nil {
+		d.localApp.Store(nil)
 		d.mu.Lock()
 		d.external = true
 		d.mu.Unlock()
@@ -75,9 +83,13 @@ func (d *daemonSession) Ensure(ctx context.Context) error {
 	d.mu.Unlock()
 
 	var readyOnce sync.Once
-	markReady := func() { readyOnce.Do(func() { close(ready) }) }
+	markReady := func(a *app.App) {
+		d.localApp.Store(a)
+		readyOnce.Do(func() { close(ready) })
+	}
 	go func() {
 		err := runDaemonWithReady(daemonCtx, dir, adapters, nil, true, markReady)
+		d.localApp.Store(nil)
 		d.mu.Lock()
 		d.err = err
 		d.mu.Unlock()

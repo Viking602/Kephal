@@ -8,12 +8,12 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"vortex/internal/app"
 	"vortex/internal/domain"
+	"vortex/internal/ui/kubai"
 )
 
 // thoughtCountChip renders the flat "思考 N 次" metadata item (no pill border, no particle orb).
@@ -417,7 +417,7 @@ func (s *desktop) queuedMessageItem(
 		if seamlessImmediate {
 			txt := strings.TrimSpace(r.Input)
 			hasAtts := len(r.Attachments) > 0
-			bubble := ui.Column(c.Key("queued-imm-" + r.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+			bubble := ui.Column(c.Key("queued-imm-"+r.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
 			sentActive, sentProg := v.animateSentMessage(c, bubble, r.ID)
 			sheenRad := float32(18)
 			if p.Spring && !p.Dark {
@@ -753,7 +753,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			// fades in the copy icon smoothly with zero vertical layout shift.
 			bubbleWrap := ui.Column(c.Key("user-wrap-" + e.ID)).AlignItems(ui.End).MaxWidth(580).Gap(0)
 			bubbleWrap.Children(func() {
-				bubble := ui.Column(c.Key("user-bub-" + e.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
+				bubble := ui.Column(c.Key("user-bub-"+e.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
 				sentActive, sentProg := v.animateSentMessage(c, bubble, e.RunID)
 				promoteActive, promoteProg := false, float32(1)
 				if !sentActive {
@@ -1132,6 +1132,13 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				}
 			}
 			steerBubble.Children(func() {
+				s.messageDelegationBadges(c, p, e.ID, e.Delegations)
+				if len(e.Skills) > 0 {
+					s.messageSkillBadges(c, p, e.ID, e.Skills)
+				}
+				if len(e.Attachments) > 0 {
+					s.messageAttachmentGrid(c, p, e.ID, e.Attachments)
+				}
 				steerTxt := strings.TrimSpace(e.Text)
 				steerKey := e.ID + "/steer-txt"
 				steerWrap := ui.Column(c.Key(steerKey + "-wrap"))
@@ -1252,59 +1259,59 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 		ui.Box(c.Key("failed-card-"+e.ID)).FillWidth().Padding(4, 0, 6, 4).Children(func() {
 			ui.Column(c).FillWidth().Padding(2, 0, 4, 14).Gap(6).
 				BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.80)).Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-					ui.Icon(c, kubai.CircleAlert()).Size(14, 14).FontSize(14).TextColor(p.FailAccent).Shrink(0)
-				})
-				ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseError, zh)).
-						FontSize(12.5).FontWeight(620).TextColor(p.FailAccent).SingleLine()
-					ui.Text(c, s.tr("Runtime error")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-				})
-				contBtn := ui.ButtonBase(c.Key("failed-continue-"+e.ID)).Label(contLbl).
-					Height(22).Padding(0, 8).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
-					Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).
-					Cursor(ui.CursorPointer).Disabled(!s.connected).Transition(p.Transition)
-				if contBtn.Hovered() {
-					contBtn.Background(p.Accent.Alpha(0.18)).BorderColor(p.Accent.Alpha(0.45))
-				}
-				contBtn.Children(func() {
-					ui.Icon(c, kubai.CornerDownRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, contLbl).FontSize(11.5).FontWeight(600).TextColor(p.Accent).SingleLine()
-				}).OnClick(func() {
-					v.draft = contLbl
-					s.send(t.ID)
-				})
-				if r, ok := s.run(e.RunID); ok && strings.TrimSpace(r.Input) != "" {
-					retryInput := r.Input
-					retryBtn := ui.ButtonBase(c.Key("failed-retry-"+e.ID)).Label(s.tr("Retry")).
-						Height(22).Padding(0, 7).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
+						ui.Icon(c, kubai.CircleAlert()).Size(14, 14).FontSize(14).TextColor(p.FailAccent).Shrink(0)
+					})
+					ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseError, zh)).
+							FontSize(12.5).FontWeight(620).TextColor(p.FailAccent).SingleLine()
+						ui.Text(c, s.tr("Runtime error")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+					})
+					contBtn := ui.ButtonBase(c.Key("failed-continue-"+e.ID)).Label(contLbl).
+						Height(22).Padding(0, 8).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
+						Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).
 						Cursor(ui.CursorPointer).Disabled(!s.connected).Transition(p.Transition)
-					if retryBtn.Hovered() {
-						retryBtn.Background(p.SurfaceHover)
+					if contBtn.Hovered() {
+						contBtn.Background(p.Accent.Alpha(0.18)).BorderColor(p.Accent.Alpha(0.45))
 					}
-					retryBtn.Children(func() {
-						ui.Icon(c, kubai.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
-						ui.Text(c, s.tr("Retry")).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
+					contBtn.Children(func() {
+						ui.Icon(c, kubai.CornerDownRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Accent).Shrink(0)
+						ui.Text(c, contLbl).FontSize(11.5).FontWeight(600).TextColor(p.Accent).SingleLine()
 					}).OnClick(func() {
-						v.draft = retryInput
+						v.draft = contLbl
 						s.send(t.ID)
 					})
-				}
+					if r, ok := s.run(e.RunID); ok && strings.TrimSpace(r.Input) != "" {
+						retryInput := r.Input
+						retryBtn := ui.ButtonBase(c.Key("failed-retry-"+e.ID)).Label(s.tr("Retry")).
+							Height(22).Padding(0, 7).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
+							Cursor(ui.CursorPointer).Disabled(!s.connected).Transition(p.Transition)
+						if retryBtn.Hovered() {
+							retryBtn.Background(p.SurfaceHover)
+						}
+						retryBtn.Children(func() {
+							ui.Icon(c, kubai.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
+							ui.Text(c, s.tr("Retry")).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
+						}).OnClick(func() {
+							v.draft = retryInput
+							s.send(t.ID)
+						})
+					}
+					if detail != "" {
+						diagPayload := fmt.Sprintf("runtime=%s run=%s\n%s", t.Runtime, e.RunID, detail)
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, s.tr("Copy diagnostics")).FontSize(11).TextColor(p.TextMuted).SingleLine()
+							action.CopyButton(c.Key("failed-copy-"+e.ID), diagPayload, action.CopyButtonProps{Size: ltheme.Small})
+						})
+					}
+				})
 				if detail != "" {
-					diagPayload := fmt.Sprintf("runtime=%s run=%s\n%s", t.Runtime, e.RunID, detail)
-					ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, s.tr("Copy diagnostics")).FontSize(11).TextColor(p.TextMuted).SingleLine()
-						action.CopyButton(c.Key("failed-copy-"+e.ID), diagPayload, action.CopyButtonProps{Size: ltheme.Small})
+					ui.Scroll(c.Key("failed-scroll-"+e.ID)).MaxHeight(130).FillWidth().Padding(2, 0).Children(func() {
+						ui.Text(c, detail).Font(p.CodeFont).FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
 					})
 				}
 			})
-			if detail != "" {
-				ui.Scroll(c.Key("failed-scroll-"+e.ID)).MaxHeight(130).FillWidth().Padding(2, 0).Children(func() {
-					ui.Text(c, detail).Font(p.CodeFont).FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
-				})
-			}
-		})
 		})
 		return
 	}

@@ -54,8 +54,15 @@ func (a *Adapter) Preview(t domain.Thread, cfg domain.RuntimeConfig) agent.Launc
 			rpcParams["model"] = sel
 		}
 	}
+	modelPrefs := map[string]any{}
 	if effort := domain.EffectiveEffort(t.Effort, cfg.Effort); effort != domain.EffortDefault {
-		rpcParams["modelPreferences"] = map[string]any{"reasoningEffort": mapEffortValue(effort)}
+		modelPrefs["reasoningEffort"] = mapEffortValue(effort)
+	}
+	if tier := domain.EffectiveServiceTier(t.ServiceTier, cfg.ServiceTier); tier == domain.TierFast || tier == domain.TierUltrafast {
+		modelPrefs["serviceTier"] = domain.CodexWireServiceTier(tier)
+	}
+	if len(modelPrefs) > 0 {
+		rpcParams["modelPreferences"] = modelPrefs
 	}
 	if extra, splitErr := agent.SplitArgs(cfg.ExtraArgs); splitErr == nil && len(extra) > 0 {
 		args = append(args, extra...)
@@ -209,6 +216,9 @@ func queryAllSelectableModels(ctx context.Context, rpc *rpcClient) ([]domain.Mod
 			if pref := domain.NormalizeEffortLevel(domain.EffortLevel(row.Preferences.ReasoningEffort)); pref != domain.EffortDefault {
 				m.DefaultEffort = pref
 			}
+			if row.Model.Metadata != nil && row.Model.Metadata.ServiceTier != nil && row.Model.Metadata.ServiceTier.Supported {
+				m.ServiceTiers, m.DefaultServiceTier = mapDimServiceTiers(row.Model.Metadata.ServiceTier, row.Preferences.ServiceTier)
+			}
 			all = append(all, m)
 		}
 		if res.Next == nil || res.Next.ModelID == "" {
@@ -245,6 +255,42 @@ func mapDimEfforts(opts []string) []domain.EffortLevel {
 		return nil
 	}
 	return out
+}
+
+func mapDimServiceTiers(meta *modelServiceTierWire, prefTier string) ([]domain.ServiceTierOption, domain.ServiceTier) {
+	if meta == nil || !meta.Supported {
+		return nil, domain.TierDefault
+	}
+	seen := make(map[domain.ServiceTier]bool, 4)
+	var extra []domain.ServiceTierOption
+	for _, raw := range meta.Options {
+		t := domain.NormalizeServiceTier(domain.ServiceTier(raw))
+		if t == domain.TierDefault || t == domain.TierStandard || seen[t] {
+			continue
+		}
+		seen[t] = true
+		name := "Fast"
+		if t == domain.TierUltrafast {
+			name = "Ultrafast"
+		}
+		extra = append(extra, domain.ServiceTierOption{Tier: t, Name: name})
+	}
+	if len(extra) == 0 {
+		return nil, domain.TierDefault
+	}
+	tiers := append([]domain.ServiceTierOption{{Tier: domain.TierStandard, Name: "Standard"}}, extra...)
+	defTier := domain.TierStandard
+	for _, cand := range []string{prefTier, meta.Default} {
+		if norm := domain.NormalizeServiceTier(domain.ServiceTier(cand)); norm != domain.TierDefault {
+			for _, opt := range tiers {
+				if opt.Tier == norm {
+					defTier = norm
+					return tiers, defTier
+				}
+			}
+		}
+	}
+	return tiers, defTier
 }
 
 func sortDimAccountProviders(providers []accountProviderDescriptorWire) {

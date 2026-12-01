@@ -47,8 +47,187 @@ func (a *App) detectLocalMagpie(ctx context.Context, p DetectMagpieParams) Magpi
 	if strings.TrimSpace(p.BaseURL) != "" {
 		return ProbeMagpie(ctx, p.BaseURL, "custom", false, p.APIKey, p.Headers, 6*time.Second)
 	}
+	st := a.probeLocalMagpieHost(ctx)
+	a.magpieSyncMu.Lock()
+	autoSync := a.autoMagpieSync
+	a.magpieSyncMu.Unlock()
+	if autoSync {
+		a.applyLocalMagpieSyncStatus(st)
+	}
+	return st
+}
+
+const localMagpieAutoSyncCooldown = 15 * time.Second
+
+func (a *App) probeLocalMagpieHost(ctx context.Context) MagpieStatus {
+	a.magpieSyncMu.Lock()
+	det := a.magpieDetector
+	a.magpieSyncMu.Unlock()
 	home, _ := os.UserHomeDir()
+	if det != nil {
+		return det(ctx, home, os.Environ())
+	}
 	return DetectLocalMagpie(ctx, home, os.Environ())
+}
+
+// syncLocalMagpie discovers a running local Magpie gateway and automatically registers
+// or refreshes its models across all compatible agent runtimes (Codex, Claude Code, Pi, DimAgent)
+// while respecting explicit user disable/removal and per-model overrides.
+func (a *App) syncLocalMagpie(ctx context.Context, force bool) bool {
+	if a == nil {
+		return false
+	}
+	a.magpieSyncMu.Lock()
+	if !a.autoMagpieSync {
+		a.magpieSyncMu.Unlock()
+		return false
+	}
+	if !force && !a.lastMagpieSync.IsZero() && time.Since(a.lastMagpieSync) < localMagpieAutoSyncCooldown {
+		a.magpieSyncMu.Unlock()
+		return false
+	}
+	a.lastMagpieSync = time.Now()
+	det := a.magpieDetector
+	a.magpieSyncMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	home, _ := os.UserHomeDir()
+	var st MagpieStatus
+	if det != nil {
+		st = det(ctx, home, os.Environ())
+	} else {
+		st = DetectLocalMagpie(ctx, home, os.Environ())
+	}
+	return a.applyLocalMagpieSyncStatus(st)
+}
+
+func (a *App) applyLocalMagpieSyncStatus(st MagpieStatus) bool {
+	if !st.Running || st.Error != "" || len(st.Models) == 0 {
+		return false
+	}
+	root := domain.MagpieBaseRootURL(st.BaseURL)
+	if root == "" {
+		return false
+	}
+
+	a.mu.Lock()
+	prev := a.settings.Clone()
+	next := prev.Clone()
+
+	existingIdx := -1
+	for i, p := range next.ModelProviders {
+		if domain.NormalizeProviderAPI(p.API) == domain.ProviderAPIMagpie &&
+			strings.EqualFold(domain.MagpieBaseRootURL(p.BaseURL), root) {
+			existingIdx = i
+			break
+		}
+	}
+
+	if existingIdx >= 0 {
+		prov := next.ModelProviders[existingIdx]
+		if !prov.Enabled {
+			a.mu.Unlock()
+			return false
+		}
+		prov.Models = mergeSyncedMagpieModels(prov.API, prov.Models, st.Models)
+		next.ModelProviders[existingIdx] = prov
+	} else {
+		if !next.IsAutoSyncLocalMagpieEnabled() {
+			a.mu.Unlock()
+			return false
+		}
+		id := nextUniqueModelProviderID(next.ModelProviders, "magpie")
+		models := make([]domain.CustomModelEntry, 0, len(st.Models))
+		for _, m := range st.Models {
+			cp := m.Clone(domain.ProviderAPIMagpie)
+			cp.Enabled = true
+			models = append(models, cp)
+		}
+		next.ModelProviders = append(next.ModelProviders, domain.CustomModelProvider{
+			ID:      id,
+			Name:    "Magpie (Local Gateway)",
+			API:     domain.ProviderAPIMagpie,
+			BaseURL: root,
+			Enabled: true,
+			Agents:  domain.RuntimeIDsSupportingProviderAPI(domain.ProviderAPIMagpie),
+			Models:  models,
+		})
+	}
+
+	if !modelProvidersChanged(prev, next) {
+		a.mu.Unlock()
+		return false
+	}
+	clean, err := ValidateRuntimeSettings(next)
+	if err != nil {
+		a.mu.Unlock()
+		return false
+	}
+	if err := SaveRuntimeSettings(a.dataDir, clean); err != nil {
+		a.mu.Unlock()
+		return false
+	}
+	a.settings = clean
+	a.mu.Unlock()
+
+	a.evictPiRuntimePool()
+	a.notifySettingsUpdated("model_providers")
+	return true
+}
+
+func mergeSyncedMagpieModels(api domain.ProviderAPI, existing, discovered []domain.CustomModelEntry) []domain.CustomModelEntry {
+	byID := make(map[string]domain.CustomModelEntry, len(existing))
+	for _, cur := range existing {
+		key := strings.ToLower(strings.TrimSpace(cur.ID))
+		if key != "" {
+			byID[key] = cur
+		}
+	}
+	out := make([]domain.CustomModelEntry, 0, len(discovered))
+	seen := make(map[string]bool, len(discovered))
+	for _, dm := range discovered {
+		key := strings.ToLower(strings.TrimSpace(dm.ID))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		entry := dm.Clone(api)
+		if cur, ok := byID[key]; ok {
+			entry.Enabled = cur.Enabled
+			entry.Agents = domain.NormalizeCustomModelAgents(api, cur.Agents)
+		} else {
+			entry.Enabled = true
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func nextUniqueModelProviderID(existing []domain.CustomModelProvider, base string) string {
+	used := make(map[string]bool, len(existing))
+	for _, p := range existing {
+		used[strings.ToLower(strings.TrimSpace(p.ID))] = true
+	}
+	slug := domain.SanitizeProviderSlug(base)
+	if slug == "" {
+		slug = "magpie"
+	}
+	cand := slug
+	for n := 2; used[strings.ToLower(cand)]; n++ {
+		cand = fmt.Sprintf("%s-%d", slug, n)
+	}
+	return cand
+}
+
+func (a *App) notifySettingsUpdated(source string) {
+	if a == nil || a.db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = a.db.EmitEvent(ctx, "SettingsUpdated", source)
 }
 
 // ResolveLocalMagpieConfig inspects MAGPIE_ADDR and ~/.config/magpie (or

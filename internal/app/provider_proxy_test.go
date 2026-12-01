@@ -374,3 +374,70 @@ func TestProviderProxyCodexResponsesOverChatCompletionsNonStreaming(t *testing.T
 		t.Fatalf("expected 3 output items, got %#v", out)
 	}
 }
+
+func TestProviderProxyDimTierInjection(t *testing.T) {
+	var (
+		capturedPath  string
+		capturedAuth  string
+		capturedToken string
+		capturedBody  map[string]any
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		capturedAuth = r.Header.Get("Authorization")
+		capturedToken = r.Header.Get(proxyTokenHeader)
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody = nil
+		_ = json.Unmarshal(raw, &capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+	}))
+	defer upstream.Close()
+
+	settings := domain.DefaultRuntimeSettings()
+	settings.ModelProviders = []domain.CustomModelProvider{
+		{
+			ID:      "magpie",
+			Name:    "Magpie (Local Gateway)",
+			API:     domain.ProviderAPIMagpie,
+			BaseURL: upstream.URL,
+			Enabled: true,
+			Agents:  []string{"codex", "claude", "pi", "dim"},
+			Models: []domain.CustomModelEntry{
+				{ID: "codex/gpt-6.2-sol", Name: "GPT-6.2-Sol", Enabled: true},
+			},
+		},
+	}
+
+	px, err := newProviderProxy(func() domain.RuntimeSettings { return settings.Clone() }, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+
+	for _, tier := range []string{"priority", "ultrafast"} {
+		req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/dim-tier/magpie/"+tier+"/responses",
+			strings.NewReader(`{"model":"codex/gpt-6.2-sol","stream":true,"input":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(proxyTokenHeader, px.Token())
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("tier=%s expected 200, got %d", tier, resp.StatusCode)
+		}
+		if capturedPath != "/v1/responses" || capturedAuth != "Bearer magpie-dim" || capturedToken != "" {
+			t.Fatalf("tier=%s unexpected upstream forwarding: path=%q auth=%q leakedToken=%q", tier, capturedPath, capturedAuth, capturedToken)
+		}
+		if capturedBody["service_tier"] != tier || capturedBody["model"] != "codex/gpt-6.2-sol" {
+			t.Fatalf("tier=%s expected service_tier injected into payload, got %#v", tier, capturedBody)
+		}
+	}
+}

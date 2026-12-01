@@ -100,7 +100,7 @@ func Run(args []string) error {
 		defer platform.EnableHighResTimer()()
 		ds := &daemonSession{client: client, adapters: adapters}
 		defer ds.Stop()
-		return ui.Run(client, ds.Ensure, ds.Stop, guard)
+		return ui.Run(client, ds.Ensure, ds.Stop, guard, ds.LocalApp)
 	case "daemon":
 		_ = platform.DisableBackgroundThrottling()
 		var parentPipe io.Reader

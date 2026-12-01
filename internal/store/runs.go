@@ -182,6 +182,9 @@ func (s *Store) Started(ctx context.Context, expected domain.Run, turnID, source
 }
 
 type Update struct {
+	Skills                        []domain.SkillInvocation
+	Delegations                   []domain.AgentMention
+	Attachments                   []domain.Attachment
 	ID, Kind, Title, Text, Status string
 	Append                        bool
 	ExitCode                      *int
@@ -360,6 +363,15 @@ func updateEntry(tx *sql.Tx, r domain.Run, source string, u Update) error {
 	if e.Seq == 0 {
 		e = domain.Entry{Seq: seq, ID: id, RunID: r.ID, Kind: u.Kind, StartedAt: now}
 	}
+	if len(u.Skills) > 0 {
+		e.Skills = u.Skills
+	}
+	if len(u.Delegations) > 0 {
+		e.Delegations = u.Delegations
+	}
+	if len(u.Attachments) > 0 {
+		e.Attachments = u.Attachments
+	}
 	if u.Title != "" {
 		e.Title = limited(u.Title, false)
 	}
@@ -384,7 +396,7 @@ func updateEntry(tx *sql.Tx, r domain.Run, source string, u Update) error {
 	return saveEntry(tx, r.ThreadID, e)
 }
 
-func (c *Command) Steer(runID, entryID, text string) (domain.Run, error) {
+func (c *Command) Steer(runID, entryID string, msg domain.Run) (domain.Run, error) {
 	r, err := one[domain.Run](c.tx, "SELECT data FROM runs WHERE id=?", runID)
 	if err != nil {
 		return r, err
@@ -396,11 +408,21 @@ func (c *Command) Steer(runID, entryID, text string) (domain.Run, error) {
 	if r.State != domain.Running || r.ProviderID == "" || !domain.RuntimeSupportsSteer(t.Runtime) || r.Kind != "agent" || t.TaskID != "" {
 		return r, domain.ErrConflict
 	}
-	err = updateEntry(c.tx, r, "host", Update{ID: entryID, Kind: "steer", Text: text, Status: "dispatching"})
+	if len(msg.Attachments)+len(msg.Skills)+len(msg.Delegations) > 0 && t.Runtime != "codex" {
+		return r, domain.ErrConflict
+	}
+	err = updateEntry(c.tx, r, "host", Update{ID: entryID, Kind: "steer", Attachments: msg.Attachments, Skills: msg.Skills, Delegations: msg.Delegations, Text: msg.Input, Status: "dispatching"})
 	if err != nil {
 		return r, err
 	}
-	if t.Draft == text {
+	if len(msg.Delegations) > 0 {
+		r.Delegations = append(r.Delegations, msg.Delegations...)
+		if err := saveRun(c.tx, r); err != nil {
+			return r, err
+		}
+	}
+	if t.Draft == msg.Input {
+		t.DraftDelegations = nil
 		t.Draft = ""
 		err = saveThread(c.tx, t)
 	}
@@ -497,7 +519,7 @@ func (c *Command) PromoteToSteer(queuedRunID, activeRunID, steerEntryID string) 
 	if _, err := cancelQueuedClean(c.tx, q); err != nil {
 		return PromoteResult{}, err
 	}
-	steered, err := c.Steer(activeRunID, steerEntryID, q.Input)
+	steered, err := c.Steer(activeRunID, steerEntryID, q)
 	if err != nil {
 		return PromoteResult{}, err
 	}

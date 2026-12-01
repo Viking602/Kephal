@@ -22,16 +22,16 @@ import (
 )
 
 const (
-	maxSubagentsPerRun         = 12
-	maxConcurrentSubagents     = 6
+	maxSubagentsPerRun          = 12
+	maxConcurrentSubagents      = 6
 	maxSubagentHistoryPerThread = 64
-	subagentMaxWaitChunk       = 25 * time.Second
-	subagentDefaultSyncWait    = 600 * time.Second
-	subagentMaxSyncWait        = 1800 * time.Second
-	subagentMaxOutputBytes     = 96 << 10
-	subagentMaxChildSteps      = 60
-	subagentFlushInterval      = 250 * time.Millisecond
-	subagentTimelineJSONBudget = 54 * 1024
+	subagentMaxWaitChunk        = 25 * time.Second
+	subagentDefaultSyncWait     = 600 * time.Second
+	subagentMaxSyncWait         = 1800 * time.Second
+	subagentMaxOutputBytes      = 96 << 10
+	subagentMaxChildSteps       = 60
+	subagentFlushInterval       = 250 * time.Millisecond
+	subagentTimelineJSONBudget  = 54 * 1024
 )
 
 // AgentModelSummary describes a single selectable model advertised by a runtime.
@@ -1497,6 +1497,8 @@ func (a *App) launchSubagentExecution(subCtx context.Context, exec *subagentExec
 			parentRunID: parentRunID,
 			collab:      a.collab,
 		}
+		rtSettings := a.runtimeSettings()
+		proxyBase, proxyToken := a.proxyForRuntime(subThread.Runtime, rtSettings)
 		spec := agent.Spec{
 			Thread: subThread,
 			Run: domain.Run{
@@ -1507,7 +1509,9 @@ func (a *App) launchSubagentExecution(subCtx context.Context, exec *subagentExec
 			},
 			Config:         rtCfg,
 			Profile:        a.materializeProfile(subThread, rtCfg),
-			ModelProviders: a.runtimeSettings().ModelProviders,
+			ModelProviders: rtSettings.ModelProviders,
+			ProxyBaseURL:   proxyBase,
+			ProxyToken:     proxyToken,
 		}
 		outcome := adapter.Execute(subCtx, spec, sink, exec.controls)
 
@@ -2255,6 +2259,10 @@ func (a *App) appendSubagentRecoveryOrDelegationContext(t domain.Thread, hasWork
 }
 
 func (a *App) appendSubagentDelegationContext(t domain.Thread, hasWorkspaceMCP bool, delegations []domain.AgentMention, rawUserInput, specInput string) string {
+	return a.delegationContextWithSettings(t, hasWorkspaceMCP, delegations, rawUserInput, specInput, a.runtimeSettings())
+}
+
+func (a *App) delegationContextWithSettings(t domain.Thread, hasWorkspaceMCP bool, delegations []domain.AgentMention, rawUserInput, specInput string, rtSettings domain.RuntimeSettings) string {
 	if !hasWorkspaceMCP || a.subagents == nil || t.Role != "" {
 		return specInput
 	}
@@ -2306,7 +2314,7 @@ func (a *App) appendSubagentDelegationContext(t domain.Thread, hasWorkspaceMCP b
 
 	if len(merged) > 0 {
 		a.subagents.markHintSent(t.ID + ":" + rt)
-		rtSettings := a.runtimeSettings()
+
 		cached := a.cachedRuntimes(rtSettings, "")
 
 		var b strings.Builder

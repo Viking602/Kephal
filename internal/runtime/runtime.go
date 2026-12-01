@@ -76,6 +76,8 @@ type Spec struct {
 	Config         domain.RuntimeConfig
 	Profile        *RuntimeProfile
 	ModelProviders []domain.CustomModelProvider
+	ProxyBaseURL   string
+	ProxyToken     string
 }
 
 // RuntimeProfile holds materialized clean-startup isolation overrides (CLI args,
@@ -130,6 +132,9 @@ const (
 )
 
 type Update struct {
+	Skills                        []domain.SkillInvocation
+	Delegations                   []domain.AgentMention
+	Attachments                   []domain.Attachment
 	ID, Kind, Title, Text, Status string
 	Append                        bool
 	ExitCode                      *int
@@ -141,6 +146,8 @@ type ApprovalRequest struct {
 }
 
 type Control struct {
+	Skills                   []domain.SkillInvocation
+	Attachments              []domain.Attachment
 	Kind, ID, Decision, Text string
 }
 
@@ -212,9 +219,10 @@ func DataDirFromContext(ctx context.Context) string {
 	return strings.TrimSpace(v)
 }
 
-// WithQuotaProbe authorizes on-demand CLI quota checks (such as `agy -p /usage`)
-// for controlled sync triggers: cold-start sync, randomized task-progress sync,
-// and explicit manual user clicks. Idle background timers must never set this.
+// WithQuotaProbe authorizes on-demand CLI/RPC quota checks for runtimes that
+// opt out of querying quota during plain metadata probes (e.g. Dim's `account.usage`).
+// Runtimes with periodic polling enabled (such as Codex and AGY) query quota
+// on standard probes as well as periodic background polls.
 func WithQuotaProbe(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -222,8 +230,8 @@ func WithQuotaProbe(ctx context.Context) context.Context {
 	return context.WithValue(ctx, quotaProbeContextKey{}, true)
 }
 
-// AllowQuotaProbe reports whether ctx authorizes running on-demand CLI quota
-// checks (such as `agy -p /usage --output-format json`).
+// AllowQuotaProbe reports whether ctx authorizes running on-demand quota checks
+// for runtimes that gate quota probing on explicit triggers.
 func AllowQuotaProbe(ctx context.Context) bool {
 	if ctx == nil {
 		return false

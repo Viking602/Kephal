@@ -1114,7 +1114,7 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 				}
 				allBtn.Children(func() {
 					ui.Icon(c, kubai.Globe()).FontSize(12.5).TextColor(allCol).Shrink(0)
-					emphasizedText(c, s.tr("All agents"), 12, 520, allCol, allActive).SingleLine()
+					ui.Text(c, s.tr("All agents")).FontSize(12).FontWeight(520).TextColor(allCol).SingleLine()
 				}).OnClick(func() {
 					s.ext.agentFilterRT = ""
 					s.ext.agentScopePopOpen = false
@@ -1820,7 +1820,7 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 				if cur.rtID != "" {
 					runtimeLogo(c, cur.rtID, 12)
 				}
-				emphasizedText(c, cur.label, 11.5, 520, fg, active).SingleLine()
+				ui.Text(c, cur.label).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
 			}).OnClick(func() {
 				s.ext.hostSourceFilter = cur.origin
 			})
@@ -2078,7 +2078,7 @@ func (s *desktop) agentScopeSelector(
 				runtimeLogo(c, selected[i].ID, 12)
 			}
 		}
-		emphasizedText(c, triggerLabel, 11.5, 520, fg, isOpen || customSubset).SingleLine()
+		ui.Text(c, triggerLabel).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
 		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
 	})
 

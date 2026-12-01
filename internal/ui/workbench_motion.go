@@ -114,17 +114,18 @@ func (a *cliComposeStaggerState) evalRaw(c *ui.Context, key string, dur time.Dur
 	return clamp01(float32(elapsed) / float32(dur))
 }
 
-// headerCLIGUISwitch renders the spring-animated [GUI | CLI] sliding capsule toggle
-// in the unified top command bar. The floating frosted thumb glides horizontally with
-// spring physics between GUI (0) and CLI (1) and settles strictly to 0 FPS.
+// headerCLIGUISwitch switches between the desktop and terminal in the top command bar.
 func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	const (
-		segW   float32 = 56
 		segH   float32 = 22
 		segGap float32 = 2
 		padX   float32 = 2.5
 	)
+	segW := float32(56)
+	if !s.isZH() {
+		segW = 72
+	}
 	inBaseMode := s.workbench.mode == workbenchSessions || s.workbench.mode == workbenchCLI
 	targetPos := float32(0)
 	if s.workbench.cliMode {
@@ -174,8 +175,8 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 			label string
 			icon  *ui.SVG
 		}{
-			{false, "hdr-sw-gui", "GUI", kubai.MessageSquare()},
-			{true, "hdr-sw-cli", "CLI", kubai.Terminal()},
+			{false, "hdr-sw-gui", s.tr("Desktop"), kubai.MessageSquare()},
+			{true, "hdr-sw-cli", s.tr("Terminal"), kubai.Terminal()},
 		} {
 			o := opt
 			active := s.workbench.cliMode == o.cli && inBaseMode
@@ -198,7 +199,7 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 			}
 			btn.Children(func() {
 				ui.Icon(c, o.icon).FontSize(12).TextColor(icCol).Shrink(0)
-				emphasizedText(c, o.label, 11.5, 560, fg, active).SingleLine()
+				ui.Text(c, o.label).FontSize(11.5).FontWeight(560).TextColor(fg).SingleLine()
 			}).OnClick(func() {
 				s.setCLIMode(o.cli)
 			})

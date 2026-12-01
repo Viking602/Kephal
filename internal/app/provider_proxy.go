@@ -183,6 +183,8 @@ func (p *providerProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handlePiCodexProxy(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_vortex/codex-chat/"):
 		p.handleCodexChatBridge(w, r)
+	case strings.HasPrefix(r.URL.Path, "/_vortex/dim-tier/"):
+		p.handleDimTierProxy(w, r)
 	default:
 		writeProxyJSONError(w, http.StatusNotFound, "unknown proxy route")
 	}
@@ -250,6 +252,101 @@ func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Reques
 	resp, err := p.client.Do(upReq)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream Codex request failed: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	streamCopyWithFlush(w, resp.Body)
+}
+
+// --- Route 3: DimAgent Custom/Magpie Service Tier Injection (`/_vortex/dim-tier/{providerID}/{tier}/...`) ---
+
+func (p *providerProxy) handleDimTierProxy(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/_vortex/dim-tier/")
+	provID, afterProv, ok := strings.Cut(rest, "/")
+	if !ok {
+		writeProxyJSONError(w, http.StatusBadRequest, "missing provider id or tier")
+		return
+	}
+	tierRaw, subPath, _ := strings.Cut(afterProv, "/")
+	provID = domain.SanitizeProviderSlug(provID)
+	wireTier := strings.ToLower(strings.TrimSpace(tierRaw))
+	if provID == "" || (wireTier != "priority" && wireTier != "ultrafast") {
+		writeProxyJSONError(w, http.StatusBadRequest, "invalid provider id or service tier")
+		return
+	}
+
+	settings := p.getSettings()
+	var prov domain.CustomModelProvider
+	found := false
+	for _, cand := range settings.ModelProviders {
+		if domain.IsUnsupportedProviderAPI(cand.API) {
+			continue
+		}
+		norm := cand.Clone()
+		if norm.SupportsRuntime("dim") && strings.EqualFold(norm.ID, provID) {
+			prov = norm
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeProxyJSONError(w, http.StatusNotFound, fmt.Sprintf("DimAgent custom provider %q is not enabled or not configured", provID))
+		return
+	}
+	_, effURL, ok := domain.ResolveProviderEndpointForRuntime(prov, "dim")
+	if !ok || strings.TrimSpace(effURL) == "" {
+		writeProxyJSONError(w, http.StatusBadGateway, fmt.Sprintf("DimAgent provider %q has no valid endpoint", provID))
+		return
+	}
+
+	subPath = "/" + strings.TrimLeft(subPath, "/")
+	targetURL := strings.TrimRight(effURL, "/") + subPath
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+
+	var bodyReader io.Reader = r.Body
+	if r.Method == http.MethodPost {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+		if err != nil {
+			writeProxyJSONError(w, http.StatusBadRequest, "failed to read request body: "+err.Error())
+			return
+		}
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) == nil && doc != nil {
+			doc["service_tier"] = wireTier
+			if encoded, err := json.Marshal(doc); err == nil {
+				raw = encoded
+			}
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
+	if err != nil {
+		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	copySafeForwardHeaders(upReq.Header, r.Header)
+	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, envVarsAsStrings(settings.ConfigFor("dim").Env))
+	if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
+		apiKey = domain.ResolveMagpieAuthToken(apiKey, "dim")
+	}
+	if apiKey != "" {
+		upReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	for hk, hv := range prov.Headers {
+		if kk, vv := strings.TrimSpace(hk), strings.TrimSpace(hv); kk != "" && vv != "" && !strings.EqualFold(kk, "authorization") {
+			upReq.Header.Set(kk, vv)
+		}
+	}
+
+	resp, err := p.client.Do(upReq)
+	if err != nil {
+		writeProxyJSONError(w, http.StatusBadGateway, "upstream DimAgent request failed: "+err.Error())
 		return
 	}
 	defer resp.Body.Close()

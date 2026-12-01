@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,7 +125,7 @@ func TestAppQueueEditAndPromoteToSteer(t *testing.T) {
 
 	// Queue a follow-up message, edit it, then promote it straight into live Codex steer.
 	var queued domain.Run
-	call("run.send", "send-q-002", TextParams{ThreadID: thr.ID, Text: "draft follow-up"}, &queued)
+	call("run.send", "send-q-002", TextParams{ThreadID: thr.ID, Text: "draft follow-up", Attachments: []domain.Attachment{{Path: "screen.png"}}}, &queued)
 	call("run.edit", "edit-q-002", EditRunParams{RunID: queued.ID, Text: "edited urgent steer"}, &queued)
 	if queued.Input != "edited urgent steer" {
 		t.Fatalf("run.edit did not update queued input: %+v", queued)
@@ -142,7 +143,7 @@ func TestAppQueueEditAndPromoteToSteer(t *testing.T) {
 	if promo.Mode != PromoteFront || promo.InterruptedRunID != "" {
 		t.Fatalf("queue reordering unexpectedly touched the running turn: %+v", promo)
 	}
-	call("run.promote", "prom-q-002", PromoteRunParams{RunID: queued.ID, Mode: PromoteSteer, ActiveRunID: first.ID}, &promo)
+	call("run.promote", "prom-q-002", PromoteRunParams{RunID: queued.ID}, &promo)
 	if promo.Mode != "steer" || promo.Text != "edited urgent steer" {
 		t.Fatalf("expected live steer promotion, got %+v", promo)
 	}
@@ -155,6 +156,21 @@ func TestAppQueueEditAndPromoteToSteer(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Codex runtime to receive promoted steer control")
 	}
+	var live domain.Run
+	readOnly := true
+	call("run.steer", "steer-delegation", SteerParams{RunID: first.ID, Delegations: []domain.AgentMention{{Agent: "claude", ReadOnly: &readOnly}}}, &live)
+	if live.ID != first.ID || live.State != domain.Running || len(live.Delegations) != 1 {
+		t.Fatalf("unexpected steered run: %+v", live)
+	}
+	select {
+	case body := <-rt.steered:
+		if !strings.Contains(body, `agent="claude"`) || !strings.Contains(body, "read_only=true") {
+			t.Fatalf("missing delegation in steer: %s", body)
+		}
+	case <-ctx.Done():
+		t.Fatal("delegated steer did not arrive")
+	}
+
 }
 
 func TestAppAGYQueuePromoteToSteerWithoutInterrupt(t *testing.T) {

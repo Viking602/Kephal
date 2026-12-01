@@ -89,7 +89,7 @@ func (s *desktop) ghLiquidPillBtn(c *ui.Context, p palette, key, label string, i
 		if icon != nil {
 			ui.Icon(c, icon).FontSize(12).TextColor(icCol).Shrink(0)
 		}
-		emphasizedText(c, label, 11.5, 530, fg, active || accent).SingleLine()
+		ui.Text(c, label).FontSize(11.5).FontWeight(530).TextColor(fg).SingleLine()
 	})
 	return btn
 }
@@ -192,7 +192,7 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 						fg = p.Text
 					}
 					btn.Children(func() {
-						emphasizedText(c, f.label, 11, 490, fg, active).SingleLine()
+						ui.Text(c, f.label).FontSize(11).FontWeight(490).TextColor(fg).SingleLine()
 					}).OnClick(func() {
 						if pv.gh.prFilter != f.id {
 							pv.gh.prFilter = f.id
@@ -650,7 +650,7 @@ func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *pa
 					}
 					btn.Children(func() {
 						ui.Row(c).Grow(1).Gap(5).AlignItems(ui.Center).Children(func() {
-							emphasizedText(c, tab.label, 12, 490, fg, active).SingleLine()
+							ui.Text(c, tab.label).FontSize(12).FontWeight(490).TextColor(fg).SingleLine()
 							if tab.badge != "" {
 								if tab.alert {
 									ui.Text(c, tab.badge).FontSize(10).FontWeight(640).FontFeatures("tnum").
@@ -1016,7 +1016,7 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 								fg = p.Text
 							}
 							mb.Children(func() {
-								emphasizedText(c, m.label, 11.5, 490, fg, act).SingleLine()
+								ui.Text(c, m.label).FontSize(11.5).FontWeight(490).TextColor(fg).SingleLine()
 							}).OnClick(func() { pv.gh.prReviewMode = m.id })
 						}
 						ui.Spacer(c)
@@ -1505,7 +1505,7 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 						fg = p.Text
 					}
 					btn.Children(func() {
-						emphasizedText(c, f.label, 11, 490, fg, active).SingleLine()
+						ui.Text(c, f.label).FontSize(11).FontWeight(490).TextColor(fg).SingleLine()
 					}).OnClick(func() {
 						if pv.gh.issueFilter != f.id {
 							pv.gh.issueFilter = f.id

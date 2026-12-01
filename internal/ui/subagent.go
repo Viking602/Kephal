@@ -2107,7 +2107,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 									} else {
 										ui.Box(c).Size(5.5, 5.5).Radius(3).Background(dotCol).Shrink(0)
 									}
-									emphasizedText(c, truncateInline(subagentDisplayName(tabItem.Info), 18), 11.5, 520, fg, isSel).SingleLine()
+									ui.Text(c, truncateInline(subagentDisplayName(tabItem.Info), 18)).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
 								}).OnClick(func() {
 									s.selectedSubagentID = tabItem.Entry.ID
 								})

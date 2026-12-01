@@ -17,9 +17,13 @@ const (
 	// Deduplicate daemon WarmProbes vs UI initial ColdStart probe within one boot.
 	coldStartQuotaDedupTTL = 60 * time.Second
 
-	// Task-progress-driven randomized quota sync parameters.
-	// Zero background polling occurs while idle; quota refreshes happen only
-	// during active task progress or right after a turn completes past cooldown.
+	// Periodic background polling parameters for runtimes declaring PeriodicPoll
+	// (Codex via `account/rateLimits/read`, AGY via `agy -p /usage`).
+	quotaPeriodicPollInterval  = 3 * time.Minute
+	quotaPeriodicPollJitterMax = 15 * time.Second
+	quotaPeriodicTickInterval  = 15 * time.Second
+
+	// Task-progress-driven randomized quota sync parameters for active runs.
 	quotaProgressMinUnits   = 4
 	quotaProgressMaxUnits   = 9
 	quotaMidRunMinInterval  = 75 * time.Second
@@ -40,15 +44,16 @@ const (
 )
 
 type rtQuotaSync struct {
-	coldStartAt         time.Time
-	lastSyncAt          time.Time
-	backoffUntil        time.Time
-	progressUnits       int
-	nextProgressTarget  int
-	nextMinInterval     time.Duration
-	nextMaxInterval     time.Duration
-	nextPostRunCooldown time.Duration
-	pending             bool
+	coldStartAt          time.Time
+	lastSyncAt           time.Time
+	backoffUntil         time.Time
+	progressUnits        int
+	nextProgressTarget   int
+	nextMinInterval      time.Duration
+	nextMaxInterval      time.Duration
+	nextPostRunCooldown  time.Duration
+	nextPeriodicInterval time.Duration
+	pending              bool
 }
 
 type quotaSyncState struct {
@@ -123,6 +128,7 @@ func (s *quotaSyncState) rollThresholdsLocked(st *rtQuotaSync) {
 	st.nextMinInterval = s.randDuration(quotaMidRunMinInterval, quotaMidRunMaxInterval)
 	st.nextMaxInterval = s.randDuration(quotaSlowRunMinInterval, quotaSlowRunMaxInterval)
 	st.nextPostRunCooldown = s.randDuration(quotaPostRunMinCooldown, quotaPostRunMaxCooldown)
+	st.nextPeriodicInterval = quotaPeriodicPollInterval + s.randDuration(0, quotaPeriodicPollJitterMax)
 }
 
 func (s *quotaSyncState) markColdStartAttempt(rt string, at time.Time) {
@@ -191,6 +197,37 @@ func (s *quotaSyncState) clearPending(rt string) {
 
 func runtimeSupportsActiveQuotaSync(rt string) bool {
 	return domain.RuntimeSupportsActiveQuotaSync(rt)
+}
+
+func runtimeSupportsPeriodicQuotaPoll(rt string) bool {
+	return domain.RuntimeSupportsPeriodicQuotaPoll(rt)
+}
+
+func (s *quotaSyncState) onPeriodicTick(rt string) bool {
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	if !runtimeSupportsPeriodicQuotaPoll(rt) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.ensureLocked(rt)
+	if st.pending {
+		return false
+	}
+	now := s.clock()
+	if !st.backoffUntil.IsZero() && now.Before(st.backoffUntil) {
+		return false
+	}
+	ref := st.lastSyncAt
+	if ref.IsZero() {
+		ref = st.coldStartAt
+	}
+	if !ref.IsZero() && now.Sub(ref) < st.nextPeriodicInterval {
+		return false
+	}
+	st.pending = true
+	st.progressUnits = 0
+	return true
 }
 
 func (s *quotaSyncState) onProgress(rt string, delta int) (bool, time.Duration) {
@@ -467,6 +504,98 @@ func (a *App) scheduleAutoQuotaSync(rt string, jitter time.Duration) {
 	}()
 }
 
+func isNonSubscriptionQuotaAuth(method string) bool {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "custom_providers", "api_key", "openai_api_key", "anthropic_api_key", "codex_bridge", "none":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) shouldSkipPeriodicQuotaPoll(rt string) bool {
+	if !runtimeSupportsPeriodicQuotaPoll(rt) {
+		return true
+	}
+	if _, ok := a.adapters[rt]; !ok {
+		return true
+	}
+	a.probeMu.Lock()
+	entry, hasCache := a.probeCache[rt]
+	a.probeMu.Unlock()
+	if !hasCache {
+		return false
+	}
+	if !entry.info.Available {
+		return true
+	}
+	if acc := entry.info.Account; acc != nil {
+		if !acc.LoggedIn {
+			return true
+		}
+		if rt == "codex" && acc.AuthMethod != "" && acc.AuthMethod != "chatgpt" {
+			return true
+		}
+		if isNonSubscriptionQuotaAuth(acc.AuthMethod) {
+			return true
+		}
+	}
+	return false
+}
+
+// RunQuotaPolling runs the background periodic quota polling loop for runtimes
+// that declare PeriodicPoll support (Codex via `account/rateLimits/read` and
+// AGY via `agy -p /usage`). It exits cleanly on ctx cancellation or shutdown.
+func (a *App) RunQuotaPolling(ctx context.Context) {
+	a.runQuotaPollingWithInterval(ctx, quotaPeriodicTickInterval)
+}
+
+func (a *App) runQuotaPollingWithInterval(ctx context.Context, tickEvery time.Duration) {
+	if ctx == nil {
+		ctx = a.lifecycleCtx()
+	}
+	if tickEvery <= 0 {
+		tickEvery = quotaPeriodicTickInterval
+	}
+	ticker := time.NewTicker(tickEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if a.isStopping() || ctx.Err() != nil {
+				return
+			}
+			a.pollDueQuotas(ctx)
+		}
+	}
+}
+
+func (a *App) pollDueQuotas(ctx context.Context) {
+	if a.isStopping() || ctx.Err() != nil {
+		return
+	}
+	qs := a.ensureQuotaSync()
+	for _, desc := range domain.RegisteredRuntimes() {
+		rt := desc.ID
+		if a.shouldSkipPeriodicQuotaPoll(rt) {
+			continue
+		}
+		if !qs.onPeriodicTick(rt) {
+			continue
+		}
+		rtID := rt
+		go func() {
+			defer qs.clearPending(rtID)
+			if a.isStopping() || ctx.Err() != nil {
+				return
+			}
+			a.runBackgroundQuotaSync(ctx, rtID)
+		}()
+	}
+}
+
 func (a *App) runBackgroundQuotaSync(ctx context.Context, rt string) {
 	ad, ok := a.adapters[rt]
 	if !ok {
@@ -474,9 +603,9 @@ func (a *App) runBackgroundQuotaSync(ctx context.Context, rt string) {
 	}
 	qs := a.ensureQuotaSync()
 	cfg := a.runtimeConfig(rt)
-	_, refreshed, signedOut := a.probeQuotaOnlyStatus(ctx, rt, ad, cfg, false)
+	_, refreshed, authBlocked := a.probeQuotaOnlyStatus(ctx, rt, ad, cfg, false)
 	now := qs.clock()
-	if signedOut {
+	if authBlocked {
 		qs.recordFailure(rt, true, now)
 		return
 	}

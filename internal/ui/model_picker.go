@@ -237,8 +237,15 @@ func (s *desktop) serviceTiersForModel(rt, modelID string) []speedTierSpec {
 		}
 		return out
 	}
-	if strings.EqualFold(strings.TrimSpace(rt), "codex") {
+	normRT := strings.ToLower(strings.TrimSpace(rt))
+	if normRT == "codex" {
 		return allSpecs
+	}
+	if normRT == "pi" || normRT == "dim" {
+		lowModel := strings.ToLower(strings.TrimSpace(modelID))
+		if strings.HasPrefix(lowModel, "openai-codex/") || strings.HasPrefix(lowModel, "openai/") {
+			return allSpecs
+		}
 	}
 	return nil
 }
@@ -398,7 +405,7 @@ func (s *desktop) modelSelectorPill(
 						styleGlassOptionRow(row, p, selected, row.Hovered())
 						row.Children(func() {
 							modelLogo(c, runtimeID, info.ID, 15)
-							emphasizedText(c, info.Name, 12.5, 500, p.Text, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							ui.Text(c, info.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 						}).OnClick(func() {
 							*open = false
 							if onSelect != nil {
@@ -950,7 +957,7 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 						fg = p.Text
 					}
 					stepBtn.Children(func() {
-						emphasizedText(c, stepLbl, stepFontSize, 480, fg, isCur).SingleLine()
+						ui.Text(c, stepLbl).FontSize(stepFontSize).FontWeight(480).TextColor(fg).SingleLine()
 					}).OnClick(func() {
 						if !locked && onChange != nil && step != activeLevel {
 							onChange(step)
@@ -1719,7 +1726,7 @@ func (s *desktop) effortSliderControl(
 						}
 					}
 					tick.Children(func() {
-						emphasizedText(c, s.effortLabel(stepLvl), 11, 480, fg, isCur).SingleLine()
+						ui.Text(c, s.effortLabel(stepLvl)).FontSize(11).FontWeight(480).TextColor(fg).SingleLine()
 					}).OnClick(func() {
 						if stepLvl != activeLevel && onChange != nil {
 							onChange(stepLvl)
@@ -1855,7 +1862,7 @@ func (s *desktop) unifiedModelSelectorPill(
 							}
 							row.Children(func() {
 								modelLogo(c, rt, info.ID, 15)
-								emphasizedText(c, info.Name, 12.5, 500, p.Text, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								ui.Text(c, info.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 							}).OnClick(func() {
 								*open = false
 								if onSelect != nil {
@@ -2115,7 +2122,7 @@ func (s *desktop) speedTierPill(
 						if selected && opt.tier != domain.TierStandard {
 							txtCol = optFg
 						}
-						emphasizedText(c, opt.label, 12.5, 540, txtCol, selected).SingleLine()
+						ui.Text(c, opt.label).FontSize(12.5).FontWeight(540).TextColor(txtCol).SingleLine()
 						ui.Text(c, opt.desc).FontSize(11).LineHeight(1.35).TextColor(p.TextMuted)
 					})
 					if selected {
@@ -2238,7 +2245,7 @@ func (s *desktop) permissionModeList(
 					ui.Icon(c, permissionModeIcon(opt)).FontSize(13).TextColor(icCol)
 				})
 				ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-					emphasizedText(c, s.permissionModeFullLabel(opt), 12, 530, p.Text, selected).SingleLine()
+					ui.Text(c, s.permissionModeFullLabel(opt)).FontSize(12).FontWeight(530).TextColor(p.Text).SingleLine()
 					ui.Text(c, s.permissionModeShortDesc(opt)).FontSize(11).LineHeight(1.32).TextColor(p.TextMuted)
 				})
 				if selected {
@@ -2299,8 +2306,9 @@ func (s *desktop) permissionModePopover(
 }
 
 // composerSpeedToolbarBtn renders the standalone composer toolbar Speed control (R-38).
-// Speed tiers are only enabled for runtimes declaring Capabilities.SpeedTiers (Codex);
-// other agents show the button disabled with a clear tooltip.
+// Speed tiers are enabled for runtimes declaring Capabilities.SpeedTiers (Codex & Pi)
+// whenever the active model advertises fast/ultrafast tiers; other agents or non-tiered
+// models show the button disabled with a clear tooltip.
 func (s *desktop) composerSpeedToolbarBtn(
 	c *ui.Context,
 	p palette,
@@ -2312,11 +2320,8 @@ func (s *desktop) composerSpeedToolbarBtn(
 ) {
 	supported := domain.RuntimeSupportsSpeed(runtimeID)
 	specs := s.serviceTiersForModel(runtimeID, modelID)
-	if supported && len(specs) == 0 {
-		specs = s.codexSpeedSpecs()
-	}
 	eff := domain.TierStandard
-	if supported {
+	if supported && len(specs) > 1 {
 		eff = s.resolvedServiceTier(runtimeID, modelID, current)
 	}
 	label := s.speedTierLabel(eff)
@@ -2356,7 +2361,9 @@ func (s *desktop) composerSpeedToolbarBtn(
 	})
 
 	if !supported {
-		overlay.Tooltip(c, btn, s.tr("Only Codex supports speed tiers"), overlay.TooltipProps{})
+		overlay.Tooltip(c, btn, s.tr("Current agent does not support speed tiers"), overlay.TooltipProps{})
+	} else if len(specs) <= 1 {
+		overlay.Tooltip(c, btn, s.tr("Current model does not support speed tiers"), overlay.TooltipProps{})
 	}
 	if disabled {
 		if open != nil {
@@ -2392,7 +2399,7 @@ func (s *desktop) composerSpeedToolbarBtn(
 						if selected && opt.tier != domain.TierStandard {
 							txtCol = optFg
 						}
-						emphasizedText(c, opt.label, 12, 520, txtCol, selected).SingleLine()
+						ui.Text(c, opt.label).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine()
 						if sub := s.speedMenuSubtitle(opt); sub != "" {
 							ui.Text(c, sub).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 						}

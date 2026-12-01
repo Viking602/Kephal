@@ -219,6 +219,9 @@ func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *age
 	}
 	if tier == domain.TierFast || tier == domain.TierUltrafast {
 		params["serviceTier"] = string(tier)
+	} else if domain.NormalizeServiceTier(t.ServiceTier) == domain.TierStandard || domain.NormalizeServiceTier(cfg.ServiceTier) == domain.TierStandard {
+		// A present null clears the tier inherited from config or a resumed thread.
+		params["serviceTier"] = nil
 	}
 	if goruntime.GOOS == "windows" {
 		params["developerInstructions"] = windowsUTF8DeveloperInstructions
@@ -1151,14 +1154,7 @@ func listSkills(ctx context.Context, r *rpc) []domain.AgentCommand {
 	return ParseSkillsList(raw)
 }
 
-func buildCodexTurnInputs(worktree, input string, attachments []domain.Attachment, skills []domain.SkillInvocation, catalog []domain.AgentCommand) []map[string]any {
-	body := input
-	if expanded, ok := agent.ExpandCodexPromptCommand(worktree, body); ok {
-		body = expanded
-	} else if expanded, ok := agent.ExpandCodexBuiltinCommand(body); ok {
-		body = expanded
-	}
-
+func codexAttachmentInputs(body string, attachments []domain.Attachment) (string, []map[string]any) {
 	var imageInputs []map[string]any
 	var files []domain.Attachment
 	for _, att := range attachments {
@@ -1172,7 +1168,18 @@ func buildCodexTurnInputs(worktree, input string, attachments []domain.Attachmen
 			files = append(files, att)
 		}
 	}
-	body = agent.AppendAttachmentPaths(body, files)
+	return agent.AppendAttachmentPaths(body, files), imageInputs
+}
+
+func buildCodexTurnInputs(worktree, input string, attachments []domain.Attachment, skills []domain.SkillInvocation, catalog []domain.AgentCommand) []map[string]any {
+	body := input
+	if expanded, ok := agent.ExpandCodexPromptCommand(worktree, body); ok {
+		body = expanded
+	} else if expanded, ok := agent.ExpandCodexBuiltinCommand(body); ok {
+		body = expanded
+	}
+
+	body, imageInputs := codexAttachmentInputs(body, attachments)
 
 	inlineMentions := agent.ExtractInlineSkillMentions(body)
 	needCatalog := len(inlineMentions) > 0
@@ -1353,7 +1360,6 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 
 	isCompact := strings.EqualFold(strings.TrimSpace(spec.Run.Input), "/compact") &&
 		len(spec.Run.Attachments) == 0 && len(spec.Run.Skills) == 0
-	tier := domain.EffectiveServiceTier(spec.Thread.ServiceTier, spec.Config.ServiceTier)
 
 	var (
 		srv         *codexServer
@@ -1559,13 +1565,9 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		if !hasExplicitReasoningSummary(spec.Config.ExtraArgs) {
 			turnParams["summary"] = "detailed"
 		}
-		explicitStd := domain.NormalizeServiceTier(spec.Thread.ServiceTier) == domain.TierStandard ||
-			(strings.TrimSpace(string(spec.Thread.ServiceTier)) == "" && domain.NormalizeServiceTier(spec.Config.ServiceTier) == domain.TierStandard)
-		if tier == domain.TierFast || tier == domain.TierUltrafast {
-			turnParams["serviceTier"] = string(tier)
-		} else if explicitStd {
-			turnParams["serviceTier"] = "default"
-			if spec.Thread.ProviderID != "" {
+		if wireTier, explicit := params["serviceTier"]; explicit {
+			turnParams["serviceTier"] = wireTier
+			if wireTier == nil && spec.Thread.ProviderID != "" {
 				turnParams["serviceTierForTurn"] = "default"
 			}
 		} else if spec.Thread.ProviderID != "" {
@@ -1619,12 +1621,12 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		break
 	}
 
-	speedTier := string(tier)
+	speedTier := string(domain.EffectiveServiceTier(spec.Thread.ServiceTier, spec.Config.ServiceTier))
 	if compactOnly {
 		speedTier = ""
 	}
 	rn := &run{
-		rpc: srv.rpc, thread: boundID, turn: turnID, compactOnly: compactOnly, sink: sink,
+		worktree: spec.Thread.Worktree, rpc: srv.rpc, thread: boundID, turn: turnID, compactOnly: compactOnly, sink: sink,
 		pending:   make(map[string]pendingApproval),
 		subagents: make(map[string]*subAgentState),
 		speed:     agent.NewSpeedTracker(turnStarted, speedTier),
@@ -1672,6 +1674,7 @@ type pendingApproval struct {
 }
 
 type run struct {
+	worktree string
 	*rpc
 	thread, turn string
 	compactOnly  bool
@@ -1711,9 +1714,10 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 			case "steer":
 				status := "declined"
 				if !r.cancelling {
+					inputs := buildCodexTurnInputs(r.worktree, control.Text, control.Attachments, control.Skills, nil)
 					id, err := r.sendRequest("turn/steer", map[string]any{
 						"threadId": r.thread, "expectedTurnId": r.turn, "clientUserMessageId": control.ID,
-						"input": []map[string]string{{"type": "text", "text": control.Text}},
+						"input": inputs,
 					}, nil)
 					if err == nil {
 						steers[id] = pendingSteer{entryID: control.ID, deadline: time.Now().Add(6 * time.Second)}

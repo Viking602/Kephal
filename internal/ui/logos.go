@@ -230,7 +230,7 @@ func aiBrandSVG(id string, color bool) *ui.SVG {
 		return opencodeBrandIcon
 	}
 	variant := ailogo.Mono
-	if color && slug != "openai" {
+	if color && slug != "openai" && slug != "kimi" {
 		variant = ailogo.Color
 	}
 	if svg, err := ailogo.Parse(slug, variant); err == nil {
@@ -243,7 +243,7 @@ func aiBrandSVG(id string, color bool) *ui.SVG {
 }
 
 func brandMark(c *ui.Context, slug string, size float32) ui.Element {
-	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" {
+	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" || slug == "kimi" {
 		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).Shrink(0)
 	}
 	svg := aiBrandSVG(slug, true)
@@ -256,7 +256,7 @@ func runtimeLogo(c *ui.Context, runtimeID string, size float32) ui.Element {
 
 func runtimeLogoTinted(c *ui.Context, runtimeID string, size float32, monoCol ui.Color) ui.Element {
 	slug := aiBrandSlug(runtimeID)
-	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" {
+	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" || slug == "kimi" {
 		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).TextColor(monoCol).Shrink(0)
 	}
 	return brandMark(c, slug, size)

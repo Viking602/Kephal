@@ -92,7 +92,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 					if selected {
 						lblCol = p.Text
 					}
-					emphasizedText(c, m.label, 12, 500, lblCol, selected).SingleLine()
+					ui.Text(c, m.label).FontSize(12).FontWeight(500).TextColor(lblCol).SingleLine()
 				}).OnClick(func() {
 					if s.prefs.Appearance != m.id {
 						s.prefs.Appearance = m.id
@@ -130,7 +130,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 						ui.Box(c).Grow(1).FillHeight().Background(pp.Sidebar)
 						ui.Box(c).Grow(1).FillHeight().Background(ui.Hex(pr.Swatch))
 					})
-					emphasizedText(c, pr.Name, 12.5, 500, p.Text, active).SingleLine()
+					ui.Text(c, pr.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine()
 				}).OnClick(func() {
 					if s.prefs.Theme != pr.ID {
 						s.prefs.Theme = pr.ID
@@ -523,12 +523,12 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 	s.settingsFlatGroup(c, p, s.tr("Typography"), func() {
 		s.settingsFlatRow(c, p, s.tr("Interface font"),
 			s.tr("Used for chat messages, headings, and interface controls. Defaults to the system font."), true, func() {
-				s.settingsFontPickerControl(c, p, false)
+				s.settingsFontPickerControl(c, p, interfaceFontPicker)
 			})
 
 		s.settingsFlatRow(c, p, s.tr("Code font"),
 			s.tr("Used for code blocks, inline code, terminal, editor, and file paths. Defaults to system monospace."), true, func() {
-				s.settingsFontPickerControl(c, p, true)
+				s.settingsFontPickerControl(c, p, codeFontPicker)
 			})
 
 		s.settingsFlatRow(c, p, s.tr("Message font size"),
@@ -596,8 +596,18 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 	})
 }
 
-func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly bool) {
+type fontPickerTarget int
+
+const (
+	interfaceFontPicker fontPickerTarget = iota
+	codeFontPicker
+	terminalFontPicker
+)
+
+func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fontPickerTarget) {
 	zh := s.isZH()
+	codeOnly := target != interfaceFontPicker
+	setting := s.tr("Interface font")
 	var (
 		pref      *string
 		open      *bool
@@ -610,6 +620,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 		searchPh  string
 	)
 	if codeOnly {
+		setting = s.tr("Code font")
 		pref = &s.prefs.CodeFont
 		open = &s.settingsCodeFontPopOpen
 		otherOpen = &s.settingsUIFontPopOpen
@@ -619,6 +630,15 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 		sysLabel = s.tr("System monospace")
 		sysSub = systemCodeFontSubtitle(zh)
 		searchPh = s.tr("Search monospace fonts…")
+		if target == terminalFontPicker {
+			pref = &s.prefs.TerminalAppearance.FontFamily
+			setting = s.trPair("Terminal font", "终端字体")
+			keyPrefix = "settings-terminal-font"
+			sysLabel = s.trPair("Use code font", "跟随代码字体")
+			if name := normalizeFontPref(s.prefs.CodeFont); name != "" {
+				sysSub = name
+			}
+		}
 	} else {
 		pref = &s.prefs.UIFont
 		open = &s.settingsUIFontPopOpen
@@ -639,6 +659,9 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 	}
 	if curPref != "" {
 		triggerLabel = curPref
+		if target == terminalFontPicker {
+			triggerFont = resolveCodeFontStack(curPref)
+		}
 	}
 
 	ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -654,11 +677,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 			}).OnClick(func() {
 				*pref = ""
 				*open = false
-				lbl := s.tr("Interface font")
-				if codeOnly {
-					lbl = s.tr("Code font")
-				}
-				s.pushPrefSavedToast(lbl, sysLabel)
+				s.pushPrefSavedToast(setting, sysLabel)
 			})
 		}
 
@@ -778,7 +797,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 								styleGlassOptionRow(row, p, sel, row.Hovered())
 								row.Children(func() {
 									ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-										emphasizedText(c, sysLabel, 12.5, 520, p.Text, sel).SingleLine()
+										ui.Text(c, sysLabel).FontSize(12.5).FontWeight(520).TextColor(p.Text).SingleLine()
 										ui.Text(c, sysSub).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 									})
 									if sel {
@@ -787,11 +806,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 								}).OnClick(func() {
 									*pref = ""
 									*open = false
-									lbl := s.tr("Interface font")
-									if codeOnly {
-										lbl = s.tr("Code font")
-									}
-									s.pushPrefSavedToast(lbl, sysLabel)
+									s.pushPrefSavedToast(setting, sysLabel)
 								})
 							})
 
@@ -815,7 +830,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 									Justify(ui.Start).Cursor(ui.CursorPointer)
 								styleGlassOptionRow(row, p, sel, row.Hovered())
 								row.Children(func() {
-									emphasizedText(c, opt.Name, 12.5, 480, p.Text, sel).Font(rowFont).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+									ui.Text(c, opt.Name).FontSize(12.5).FontWeight(480).TextColor(p.Text).Font(rowFont).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 									if opt.Bundled {
 										ui.Text(c, s.tr("Bundled")).FontSize(10).FontWeight(540).TextColor(p.Accent).
 											Padding(1, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
@@ -827,11 +842,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, codeOnly b
 								}).OnClick(func() {
 									*pref = opt.Name
 									*open = false
-									lbl := s.tr("Interface font")
-									if codeOnly {
-										lbl = s.tr("Code font")
-									}
-									s.pushPrefSavedToast(lbl, opt.Name)
+									s.pushPrefSavedToast(setting, opt.Name)
 								})
 							})
 						}

@@ -349,6 +349,13 @@ func parseCodexModelsCacheJSON(raw []byte) []domain.ModelInfo {
 			SupportedReasoningLevels []struct {
 				Effort string `json:"effort"`
 			} `json:"supported_reasoning_levels"`
+			ServiceTiers []struct {
+				ID          string `json:"id"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"service_tiers"`
+			AdditionalSpeedTiers []string `json:"additional_speed_tiers"`
+			DefaultServiceTier   string   `json:"default_service_tier"`
 		} `json:"models"`
 	}
 	if json.Unmarshal(raw, &doc) != nil || len(doc.Models) == 0 {
@@ -382,6 +389,52 @@ func parseCodexModelsCacheJSON(raw []byte) []domain.ModelInfo {
 				efforts = append(efforts, lvl)
 			}
 		}
+		var serviceTiers []domain.ServiceTierOption
+		seenTiers := make(map[domain.ServiceTier]bool, 4)
+		addTier := func(rawID, tierName, desc string) {
+			t := domain.NormalizeServiceTier(domain.ServiceTier(rawID))
+			if t == domain.TierDefault || t == domain.TierStandard || seenTiers[t] {
+				return
+			}
+			seenTiers[t] = true
+			if strings.TrimSpace(tierName) == "" {
+				switch t {
+				case domain.TierFast:
+					tierName = "Fast"
+				case domain.TierUltrafast:
+					tierName = "Ultrafast"
+				}
+			}
+			serviceTiers = append(serviceTiers, domain.ServiceTierOption{
+				Tier:        t,
+				Name:        strings.TrimSpace(tierName),
+				Description: strings.TrimSpace(desc),
+			})
+		}
+		if len(m.ServiceTiers) > 0 {
+			for _, st := range m.ServiceTiers {
+				addTier(st.ID, st.Name, st.Description)
+			}
+		} else {
+			for _, rawTier := range m.AdditionalSpeedTiers {
+				addTier(rawTier, "", "")
+			}
+		}
+		if len(serviceTiers) > 0 {
+			serviceTiers = append([]domain.ServiceTierOption{{
+				Tier: domain.TierStandard,
+				Name: "Standard",
+			}}, serviceTiers...)
+		}
+		defTier := domain.TierStandard
+		if normDef := domain.NormalizeServiceTier(domain.ServiceTier(m.DefaultServiceTier)); normDef != domain.TierDefault {
+			for _, st := range serviceTiers {
+				if st.Tier == normDef {
+					defTier = normDef
+					break
+				}
+			}
+		}
 		var cw *domain.ContextWindowInfo
 		nominal := m.ContextWindow
 		if nominal <= 0 {
@@ -395,12 +448,14 @@ func parseCodexModelsCacheJSON(raw []byte) []domain.ModelInfo {
 			}
 		}
 		out = append(out, domain.ModelInfo{
-			ID:            slug,
-			Name:          name,
-			Description:   strings.TrimSpace(m.Description),
-			Efforts:       efforts,
-			DefaultEffort: domain.NormalizeEffortLevel(domain.EffortLevel(m.DefaultReasoningLevel)),
-			ContextWindow: cw,
+			ID:                 slug,
+			Name:               name,
+			Description:        strings.TrimSpace(m.Description),
+			Efforts:            efforts,
+			DefaultEffort:      domain.NormalizeEffortLevel(domain.EffortLevel(m.DefaultReasoningLevel)),
+			ServiceTiers:       serviceTiers,
+			DefaultServiceTier: defTier,
+			ContextWindow:      cw,
 		})
 	}
 	return out
@@ -411,30 +466,40 @@ func parseCodexModelsCacheJSON(raw []byte) []domain.ModelInfo {
 // has populated a model catalog yet.
 func FallbackCodexModelsForPi() []domain.ModelInfo {
 	defaultEfforts := []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}
+	defaultTiers := []domain.ServiceTierOption{
+		{Tier: domain.TierStandard, Name: "Standard"},
+		{Tier: domain.TierFast, Name: "Fast"},
+	}
 	return []domain.ModelInfo{
 		{
-			ID:            "gpt-5.4",
-			Name:          "GPT-5.4",
-			Description:   "Codex flagship coding model",
-			Efforts:       defaultEfforts,
-			DefaultEffort: domain.EffortMedium,
-			ContextWindow: &domain.ContextWindowInfo{Default: 400_000, Max: 400_000},
+			ID:                 "gpt-5.4",
+			Name:               "GPT-5.4",
+			Description:        "Codex flagship coding model",
+			Efforts:            defaultEfforts,
+			DefaultEffort:      domain.EffortMedium,
+			ServiceTiers:       append([]domain.ServiceTierOption(nil), defaultTiers...),
+			DefaultServiceTier: domain.TierStandard,
+			ContextWindow:      &domain.ContextWindowInfo{Default: 400_000, Max: 400_000},
 		},
 		{
-			ID:            "gpt-5.3-codex",
-			Name:          "GPT-5.3 Codex",
-			Description:   "Codex agentic coding model",
-			Efforts:       defaultEfforts,
-			DefaultEffort: domain.EffortMedium,
-			ContextWindow: &domain.ContextWindowInfo{Default: 400_000, Max: 400_000},
+			ID:                 "gpt-5.3-codex",
+			Name:               "GPT-5.3 Codex",
+			Description:        "Codex agentic coding model",
+			Efforts:            defaultEfforts,
+			DefaultEffort:      domain.EffortMedium,
+			ServiceTiers:       append([]domain.ServiceTierOption(nil), defaultTiers...),
+			DefaultServiceTier: domain.TierStandard,
+			ContextWindow:      &domain.ContextWindowInfo{Default: 400_000, Max: 400_000},
 		},
 		{
-			ID:            "gpt-5.2-codex",
-			Name:          "GPT-5.2 Codex",
-			Description:   "Codex coding model",
-			Efforts:       defaultEfforts,
-			DefaultEffort: domain.EffortMedium,
-			ContextWindow: &domain.ContextWindowInfo{Default: 400_000, Max: 400_000},
+			ID:                 "gpt-5.2-codex",
+			Name:               "GPT-5.2 Codex",
+			Description:        "Codex coding model",
+			Efforts:            defaultEfforts,
+			DefaultEffort:      domain.EffortMedium,
+			ServiceTiers:       append([]domain.ServiceTierOption(nil), defaultTiers...),
+			DefaultServiceTier: domain.TierStandard,
+			ContextWindow:      &domain.ContextWindowInfo{Default: 400_000, Max: 400_000},
 		},
 	}
 }
@@ -499,14 +564,24 @@ func CodexModelsForPiBridge(codexModels []domain.ModelInfo, auth CodexHostAuth) 
 		} else if w := domain.InferModelContextWindow("codex", m.ID); w > 0 {
 			cw = &domain.ContextWindowInfo{Default: w, Max: w}
 		}
+		var serviceTiers []domain.ServiceTierOption
+		if len(m.ServiceTiers) > 0 {
+			serviceTiers = append([]domain.ServiceTierOption(nil), m.ServiceTiers...)
+		}
+		defTier := domain.NormalizeServiceTier(m.DefaultServiceTier)
+		if defTier == domain.TierDefault && len(serviceTiers) > 0 {
+			defTier = domain.TierStandard
+		}
 		out = append(out, domain.ModelInfo{
-			ID:            providerKey + "/" + m.ID,
-			Name:          name,
-			ResolvedID:    m.ID,
-			Description:   desc,
-			Efforts:       efforts,
-			DefaultEffort: defEff,
-			ContextWindow: cw,
+			ID:                 providerKey + "/" + m.ID,
+			Name:               name,
+			ResolvedID:         m.ID,
+			Description:        desc,
+			Efforts:            efforts,
+			DefaultEffort:      defEff,
+			ServiceTiers:       serviceTiers,
+			DefaultServiceTier: defTier,
+			ContextWindow:      cw,
 		})
 	}
 	return out

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,8 +33,8 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 		t.Fatal("the overview should include native AGY models")
 	}
 	mustClick(t, tt, s.tr("Magpie (Local Gateway)"))
-	if !tt.HasText(s.tr("Start Magpie, then refresh to discover its models.")) {
-		t.Fatal("an installed but offline gateway should explain how to discover its models")
+	if !tt.HasText(s.tr("Not running")) {
+		t.Fatal("an installed but offline gateway should display its status")
 	}
 	mustClick(t, tt, s.tr("Configure gateway"))
 	if !s.mp.wizardOpen || s.mp.wizardStep != 2 {
@@ -48,7 +49,12 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 		})
 	}
 	st.ModelCount = len(st.Models)
-	tt.Frame()
+	st.Version = "0.1.5235"
+	s.selectModelProvider(modelCatalogID)
+	settleFrames(t, tt, 300*time.Millisecond)
+	saveShotIfRequested(t, "model-providers-magpie-idle", tt.Image())
+	mustClick(t, tt, s.tr("Magpie (Local Gateway)"))
+	settleFrames(t, tt, 300*time.Millisecond)
 	s.mp.catalogList.ScrollTo(len(st.Models)-1, ui.End)
 	settleFrames(t, tt, 150*time.Millisecond)
 	if !tt.HasText("Fixture 504") {
@@ -165,13 +171,13 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 
 		// 1. Built-in OpenAI (Codex) unified detail view & Agent Compatibility strip
 		s.selectModelProvider(builtinCodexProviderID)
-		tt.Frame()
+		settleFrames(t, tt, 300*time.Millisecond)
 		for _, want := range []string{
 			"模型与供应商",
-			"Agent 能力与模型分布",
+			"筛选 Agent",
 			"OpenAI (Codex)",
-			"user@example.com · Plus",
-			"已同步 2 个原生 Codex 模型",
+			"user@example.com",
+			"同步 Codex 至 Pi",
 			"DeepSeek",
 			"Anthropic Proxy",
 			"DimAgent",
@@ -181,7 +187,8 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 				t.Fatalf("appearance=%s builtin codex view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		assertNoIneligibleAgentInModelProviders(t, appearance, "compat-strip", tt.Texts(), "Agent 能力与模型分布")
+		assertNoIneligibleAgentInModelProviders(t, appearance, "compat-strip", tt.Texts(), "筛选 Agent")
+		saveShotIfRequested(t, "model-providers-"+appearance, tt.Image())
 
 		// 2. OpenAI Chat custom provider detail editor (Codex bridge + Dim RPC direct notices)
 		s.selectModelProvider("deepseek")
@@ -189,8 +196,6 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		for _, want := range []string{
 			"DeepSeek",
 			"测试连接",
-			"Codex 将自动使用 Kephal 本地 Responses↔Chat 协议桥接",
-			"DimAgent 将通过原生 RPC 会话直连参数动态生效",
 			"DeepSeek V3",
 			"DeepSeek R1",
 		} {
@@ -198,7 +203,7 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 				t.Fatalf("appearance=%s custom detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "供应商列表 (4)")
+		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "供应商列表")
 
 		// 3. Anthropic-compatible provider detail editor (Claude + Pi + DimAgent + Custom Headers + Inline Model Editor)
 		s.selectModelProvider("anthropic-compat")
@@ -207,8 +212,6 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		tt.Frame()
 		for _, want := range []string{
 			"Anthropic Proxy",
-			"Claude Code 将按会话注入独立环境变量覆盖，不改动全局宿主配置",
-			"DimAgent 将通过原生 RPC 会话直连参数动态生效",
 			"Claude Sonnet 4.6",
 			"自定义请求头 (HTTP Headers) (1)",
 			"X-Team",
@@ -231,8 +234,6 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"Daily Coding",
 			"分组",
 			"Claude Opus 4.6",
-			"Claude Code 将通过 Magpie 自动适配 (Anthropic)",
-			"Codex 将通过 Magpie 自动适配 (Responses)",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s magpie detail view missing %q; got=%v", appearance, want, tt.Texts())
@@ -268,8 +269,6 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		tt.Frame()
 		for _, want := range []string{
 			"Magpie (本地网关)",
-			"Claude Code 将通过 Magpie 自动适配 (Anthropic)",
-			"Codex 将通过 Magpie 自动适配 (Responses)",
 			"测试连接",
 			"下一步：选择模型",
 		} {
@@ -530,5 +529,265 @@ func TestModelStudioAlternatePiCodexTarget(t *testing.T) {
 	// Ineligible runtime (agy) -> never offers alternate
 	if _, _, ok := s.alternatePiCodexTarget("agy", domain.ModelInfo{ID: "deepseek/deepseek-chat"}); ok {
 		t.Fatalf("expected no alternate for ineligible agy runtime")
+	}
+}
+
+func TestModelProvidersAgentScopePopoverAndNarrowLayout(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.ReduceMotion = true
+	s.openSettings(10, "")
+
+	ds := domain.CustomModelProvider{
+		ID:      "deepseek",
+		Name:    "DeepSeek",
+		API:     domain.ProviderAPIOpenAICompletions,
+		BaseURL: "https://api.deepseek.com/v1",
+		APIKey:  "sk-1234567890abcd",
+		Enabled: true,
+		Agents:  []string{"codex", "pi", "dim"},
+		Models: []domain.CustomModelEntry{
+			{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, ContextWindow: 128_000},
+		},
+	}
+	s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{ds}
+	s.settingsDraft.ModelProviders = []domain.CustomModelProvider{ds.Clone()}
+	s.selectModelProvider("deepseek")
+
+	tt := ui.NewTester(s.view, 1280, 960)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 300*time.Millisecond)
+
+	// Clicking the per-model Agent Scope pill opens the checklist popover and guards Settings Esc close.
+	mustClick(t, tt, s.tr("Provider default"))
+	if !s.mp.modelAgentPopOpen || !s.hasSettingsChildOverlay() {
+		t.Fatalf("expected model agent scope popover open and registered in hasSettingsChildOverlay")
+	}
+	if !tt.HasText(s.tr("Agent scope")) {
+		t.Fatalf("expected Agent scope popover header; texts=%v", tt.Texts())
+	}
+
+	// Switching provider closes the popover cleanly.
+	s.selectModelProvider(modelCatalogID)
+	if s.mp.modelAgentPopOpen {
+		t.Fatalf("expected popover closed after switching provider")
+	}
+
+	// Narrow viewport renders all key Model Providers states cleanly.
+	ttNarrow := ui.NewTester(s.view, 760, 860)
+	ttNarrow.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	s.selectModelProvider("deepseek")
+	settleFrames(t, ttNarrow, 300*time.Millisecond)
+	if !ttNarrow.HasText("DeepSeek") || !ttNarrow.HasText("DeepSeek V3") {
+		t.Fatalf("narrow detail view missing expected provider/model text; got=%v", ttNarrow.Texts())
+	}
+	s.openAddProviderWizard()
+	ttNarrow.Frame()
+	if !ttNarrow.HasText("1. 选择供应商") {
+		t.Fatalf("narrow wizard view missing step 1; got=%v", ttNarrow.Texts())
+	}
+}
+
+func TestPiChatGPTFastAndUltrafastSpeedTierUI(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.probes["pi"] = agent.Info{
+		Name:      "pi",
+		Available: true,
+		Models: []domain.ModelInfo{
+			{
+				ID:                 "openai-codex/gpt-6.2-sol",
+				Name:               "GPT-6.2-Sol (openai-codex)",
+				Efforts:            []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax},
+				DefaultEffort:      domain.EffortHigh,
+				DefaultServiceTier: domain.TierStandard,
+				ServiceTiers: []domain.ServiceTierOption{
+					{Tier: domain.TierStandard, Name: "Standard"},
+					{Tier: domain.TierFast, Name: "Fast"},
+					{Tier: domain.TierUltrafast, Name: "Ultrafast"},
+				},
+			},
+			{
+				ID:                 "openai-codex/gpt-6.2-astra",
+				Name:               "GPT-6.2-Astra (openai-codex)",
+				Efforts:            []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh},
+				DefaultEffort:      domain.EffortMedium,
+				DefaultServiceTier: domain.TierStandard,
+				ServiceTiers: []domain.ServiceTierOption{
+					{Tier: domain.TierStandard, Name: "Standard"},
+					{Tier: domain.TierFast, Name: "Fast"},
+				},
+			},
+			{
+				ID:   "ollama/glm-5.2:cloud",
+				Name: "glm-5.2:cloud (ollama)",
+			},
+		},
+	}
+
+	// 1. Existing thread on Pi openai-codex/gpt-6.2-sol supports Fast and Ultrafast switching.
+	rtPi := "pi"
+	mSol := "openai-codex/gpt-6.2-sol"
+	s.updateThreadConfig(s.selected, &rtPi, &mSol, nil, nil, nil)
+	tt := ui.NewTester(s.view, 1280, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	s.composerSpeedMenuOpen = true
+	tt.Frame()
+	if !tt.HasText("快速") || !tt.HasText("超快") {
+		t.Fatalf("expected Pi openai-codex/gpt-6.2-sol speed popover to offer Fast and Ultrafast; texts=%v", tt.Texts())
+	}
+	mustClick(t, tt, "超快")
+	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierUltrafast {
+		t.Fatalf("expected Pi thread ServiceTier updated to ultrafast, got %+v", cur)
+	}
+
+	s.composerSpeedMenuOpen = true
+	tt.Frame()
+	mustClick(t, tt, "快速")
+	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierFast {
+		t.Fatalf("expected Pi thread ServiceTier updated to fast, got %+v", cur)
+	}
+
+	// 2. Switching to Pi openai-codex/gpt-6.2-astra only offers Standard + Fast (no Ultrafast).
+	mAstra := "openai-codex/gpt-6.2-astra"
+	s.updateThreadConfig(s.selected, &rtPi, &mAstra, nil, nil, nil)
+	s.composerSpeedMenuOpen = true
+	tt.Frame()
+	if !tt.HasText("快速") || tt.HasText("超快") {
+		t.Fatalf("expected Pi openai-codex/gpt-6.2-astra to offer Fast without Ultrafast")
+	}
+	s.composerSpeedMenuOpen = false
+
+	// 3. Switching to non-ChatGPT Pi model (ollama/glm-5.2:cloud) disables speed popover cleanly.
+	mOllama := "ollama/glm-5.2:cloud"
+	s.updateThreadConfig(s.selected, &rtPi, &mOllama, nil, nil, nil)
+	s.composerSpeedMenuOpen = true
+	tt.Frame()
+	if s.composerSpeedMenuOpen {
+		t.Fatalf("expected speed menu closed/disabled on non-speed-tier Ollama Pi model")
+	}
+
+	// 4. Settings -> Agent Providers -> Pi exposes Speed Tier selector and marks settings dirty on change.
+	s.openSettings(1, "pi")
+	settleFrames(t, tt, 300*time.Millisecond)
+	if !tt.HasText(s.tr("Speed tier")) {
+		t.Fatalf("expected Settings -> Agent Providers -> Pi to show Speed tier row")
+	}
+	mustClick(t, tt, "超快")
+	if s.settingsDraft.ConfigFor("pi").ServiceTier != domain.TierUltrafast {
+		t.Fatalf("expected Pi draft ServiceTier updated to ultrafast, got %q", s.settingsDraft.ConfigFor("pi").ServiceTier)
+	}
+	if !s.settingsDirty() {
+		t.Fatalf("expected settingsDirty() to detect Pi ServiceTier change")
+	}
+}
+
+func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.probes["pi"] = agent.Info{
+		Name:      "pi",
+		Available: true,
+		Models: []domain.ModelInfo{
+			{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)"},
+		},
+	}
+	s.probes["dim"] = agent.Info{
+		Name:      "DimAgent",
+		Available: true,
+		Models: []domain.ModelInfo{
+			{
+				ID:                 "magpie/codex/gpt-6.2-sol",
+				Name:               "GPT-6.2-Sol · ChatGPT",
+				CustomProviderID:   "magpie",
+				ResolvedID:         "codex/gpt-6.2-sol",
+				Efforts:            []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax},
+				DefaultEffort:      domain.EffortHigh,
+				DefaultServiceTier: domain.TierStandard,
+				ServiceTiers: []domain.ServiceTierOption{
+					{Tier: domain.TierStandard, Name: "Standard"},
+					{Tier: domain.TierFast, Name: "Fast"},
+					{Tier: domain.TierUltrafast, Name: "Ultrafast"},
+				},
+			},
+			{
+				ID:               "magpie/yylx/claude-opus-5-5",
+				Name:             "Claude Opus 5.5 · 鱼鱼连线",
+				CustomProviderID: "magpie",
+				ResolvedID:       "yylx/claude-opus-5-5",
+			},
+		},
+	}
+
+	// 1. In Model Picker under Codex tab, selected GPT-6.2-Sol must NOT render another agent's pill ("Pi").
+	// Note: "Pi" appears once on the left Agent Rail icon button label, never inside the model list after the header.
+	s.modelPopOpen = true
+	s.modelProviderTab = "codex"
+	tt := ui.NewTester(s.view, 1280, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	texts := tt.Texts()
+	listStart := -1
+	for i, txt := range texts {
+		if strings.Contains(txt, "个模型") {
+			listStart = i + 1
+			break
+		}
+	}
+	if listStart < 0 {
+		t.Fatalf("expected Codex model list header in Model Picker; texts=%v", texts)
+	}
+	hasEffortCount := false
+	for _, txt := range texts[listStart:] {
+		if txt == "6 档" {
+			hasEffortCount = true
+		}
+		if txt == "Pi" || txt == "DimAgent" || txt == "Claude Code" || txt == "AGY" || strings.Contains(txt, "切换到 Pi") {
+			t.Fatalf("Model Picker model rows inside Codex must not display another agent pill (%q); listTexts=%v", txt, texts[listStart:])
+		}
+	}
+	if !hasEffortCount {
+		t.Fatalf("expected Codex GPT-6.2-Sol row to keep effort count (6 档); listTexts=%v", texts[listStart:])
+	}
+	s.modelPopOpen = false
+
+	// 2. DimAgent with Magpie Codex model supports Fast and Ultrafast switching.
+	rtDim := "dim"
+	mSol := "magpie/codex/gpt-6.2-sol"
+	s.updateThreadConfig(s.selected, &rtDim, &mSol, nil, nil, nil)
+	s.composerSpeedMenuOpen = true
+	tt.Frame()
+	if !tt.HasText("快速") || !tt.HasText("超快") {
+		t.Fatalf("expected DimAgent magpie/codex/gpt-6.2-sol to offer Fast and Ultrafast; texts=%v", tt.Texts())
+	}
+	mustClick(t, tt, "超快")
+	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierUltrafast {
+		t.Fatalf("expected DimAgent thread ServiceTier updated to ultrafast, got %+v", cur)
+	}
+
+	// 3. DimAgent with non-tiered Claude model disables the speed popover cleanly.
+	mClaude := "magpie/yylx/claude-opus-5-5"
+	s.updateThreadConfig(s.selected, &rtDim, &mClaude, nil, nil, nil)
+	s.composerSpeedMenuOpen = true
+	tt.Frame()
+	if s.composerSpeedMenuOpen {
+		t.Fatalf("expected speed menu closed/disabled on non-tiered DimAgent Claude model")
+	}
+
+	// 4. Settings -> Agent Providers -> DimAgent exposes Speed Tier selector.
+	s.openSettings(1, "dim")
+	settleFrames(t, tt, 300*time.Millisecond)
+	if !tt.HasText(s.tr("Speed tier")) {
+		t.Fatalf("expected Settings -> Agent Providers -> DimAgent to show Speed tier row")
+	}
+	mustClick(t, tt, "快速")
+	if s.settingsDraft.ConfigFor("dim").ServiceTier != domain.TierFast {
+		t.Fatalf("expected DimAgent draft ServiceTier updated to fast, got %q", s.settingsDraft.ConfigFor("dim").ServiceTier)
 	}
 }

@@ -18,8 +18,8 @@ import (
 	agent "vortex/internal/runtime"
 	"vortex/internal/runtime/agy"
 	"vortex/internal/runtime/claude"
+	"vortex/internal/terminal"
 	"vortex/internal/tern"
-	"github.com/egoist/mygo/plugins/terminal"
 )
 
 const (
@@ -29,10 +29,7 @@ const (
 )
 
 type cliPTYTab struct {
-	term      *terminal.Terminal
-	mirror    *terminal.Mirror
-	owner     string
-	last      TerminalFrame
+	terminalSession
 	meta      tern.AgentTab
 	launchCmd []string
 	extraEnv  []string
@@ -160,7 +157,7 @@ func formatCLICachedPreview(cfg domain.CLITerminalConfig, hosts []domain.CLITerm
 	}
 	switch cfg.Host {
 	case domain.CLITermHostBuiltin:
-		return fmt.Sprintf("[Built-in Ghostty VT] %s (%s)", shellLabel, shellPath)
+		return fmt.Sprintf("[Built-in terminal] %s (%s)", shellLabel, shellPath)
 	case domain.CLITermHostWT:
 		return fmt.Sprintf("wt.exe -w 0 new-tab -d <cwd> -- %s", shellPath)
 	case domain.CLITermHostWezTerm:
@@ -351,29 +348,20 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 		return tern.AgentTab{}, fmt.Errorf("%w: CLI terminal manager unavailable", domain.ErrInvalid)
 	}
 	ct.mu.Lock()
+	defer ct.mu.Unlock()
 	if len(ct.builtin) >= maxCLIBuiltinTabs {
-		ct.mu.Unlock()
 		return tern.AgentTab{}, fmt.Errorf("%w: too many open CLI tabs (max %d); close one first", domain.ErrConflict, maxCLIBuiltinTabs)
 	}
 	ct.nextSeq++
 	seq := ct.nextSeq
-	ct.mu.Unlock()
 
 	cmd := p.Command
 	if len(cmd) == 0 {
 		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	sh := tern.ResolveShell(cfg)
-	// terminal.New merges Options.Env onto os.Environ() internally (see mygo/plugins/terminal),
-	// so passing only extraEnv overrides preserves PATH, HOME, and parent credentials.
-	term, err := terminal.New(terminal.Options{
-		Command:          cmd,
-		Dir:              p.Cwd,
-		Env:              extraEnv,
-		Scrollback:       1 << 20,
-		NoClipboardWrite: true,
-		ImageLimit:       1,
-	})
+	term, err := terminal.Start(terminal.Options{Command: cmd, Dir: p.Cwd, Env: extraEnv},
+		terminal.Options{Command: tern.BuildPlainShellCommand(cfg), Dir: p.Cwd})
 	if err != nil {
 		return tern.AgentTab{}, fmt.Errorf("start built-in CLI terminal (%s): %w", sh.Label, err)
 	}
@@ -402,17 +390,15 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 		Focused:     true,
 	}
 
-	ct.mu.Lock()
 	ct.builtin[blockID] = &cliPTYTab{
-		term:      term,
-		meta:      meta,
-		launchCmd: cmd,
-		extraEnv:  extraEnv,
-		createdAt: time.Now(),
+		terminalSession: terminalSession{term: term},
+		meta:            meta,
+		launchCmd:       cmd,
+		extraEnv:        extraEnv,
+		createdAt:       time.Now(),
 	}
 	ct.lastSpawnID = blockID
 	ct.activeID = blockID
-	ct.mu.Unlock()
 	return meta, nil
 }
 
@@ -561,7 +547,7 @@ func (a *App) cliStatus(ctx context.Context) (tern.Status, error) {
 	}
 
 	if cfg.Host != domain.CLITermHostTern {
-		// Built-in Ghostty VT & External hosts are available even when Tern isn't installed.
+		// Built-in terminal & External hosts are available even when Tern isn't installed.
 		st.Available = true
 		if cfg.Host == domain.CLITermHostBuiltin {
 			st.Diagnostic = ""
@@ -596,15 +582,11 @@ func (ct *cliTerminals) snapshotTabs() ([]tern.AgentTab, string) {
 		m := s.meta
 		m.Shown = id == ct.activeID
 		m.Focused = id == ct.activeID
-		cols, rows := s.term.Size()
-		m.Cols, m.Rows = cols, rows
-		select {
-		case <-s.term.Done():
-			m.Live = false
-			code := s.term.ExitCode()
+		size, live, code := s.term.Status()
+		m.Cols, m.Rows, m.Live = size.Cols, size.Rows, live
+		if !live {
 			m.Exited = &code
-		default:
-			m.Live = true
+		} else {
 			m.Exited = nil
 		}
 		all = append(all, ordered{tab: m, at: s.createdAt})
@@ -645,27 +627,27 @@ func (ct *cliTerminals) sendInput(p tern.SendParams) (bool, error) {
 		return false, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(p.Kind)) {
-	case "text", "paste":
-		if p.Value != "" {
-			s.term.Send([]byte(strings.ReplaceAll(p.Value, "\n", "\r")))
-		}
-		return true, nil
+	case "text":
+		return true, s.term.Send(0, terminal.Input{Kind: "text", Text: strings.ReplaceAll(p.Value, "\n", "\r")}, nil)
+	case "paste":
+		return true, s.term.Send(0, terminal.Input{Kind: "paste", Text: p.Value}, nil)
 	case "keys":
+		var keys []byte
 		for _, k := range strings.Fields(strings.ToLower(p.Value)) {
 			switch k {
 			case "ctrl+c":
-				s.term.Send([]byte{0x03})
+				keys = append(keys, 0x03)
 			case "ctrl+d":
-				s.term.Send([]byte{0x04})
+				keys = append(keys, 0x04)
 			case "ctrl+z":
-				s.term.Send([]byte{0x1a})
+				keys = append(keys, 0x1a)
 			case "enter":
-				s.term.Send([]byte{'\r'})
+				keys = append(keys, '\r')
 			case "escape", "esc":
-				s.term.Send([]byte{0x1b})
+				keys = append(keys, 0x1b)
 			}
 		}
-		return true, nil
+		return true, s.term.Send(0, terminal.Input{}, keys)
 	default:
 		return true, nil
 	}
@@ -682,10 +664,7 @@ func (ct *cliTerminals) closeTab(blockID string) bool {
 			ct.lastSpawnID = ""
 		}
 		ct.mu.Unlock()
-		if s.mirror != nil {
-			s.mirror.Close()
-		}
-		_ = s.term.Close()
+		_ = s.close()
 		return true
 	}
 	if _, ok := ct.external[blockID]; ok {
@@ -703,104 +682,37 @@ func (ct *cliTerminals) closeTab(blockID string) bool {
 	return false
 }
 
-// CLITerminalPTYParams parameterizes streaming RPCs for built-in Ghostty VT CLI tabs.
+// CLITerminalPTYParams identifies a built-in CLI tab and its attachment.
 type CLITerminalPTYParams struct {
 	BlockID    string `json:"block_id"`
 	Attachment string `json:"attachment"`
-	After      int64  `json:"after,omitempty"`
-	Cols       int    `json:"cols,omitempty"`
-	Rows       int    `json:"rows,omitempty"`
-	Input      []byte `json:"input,omitempty"`
+	TerminalControl
 }
 
-func (ct *cliTerminals) attachPTY(p CLITerminalPTYParams) error {
-	if p.BlockID == "" || p.Attachment == "" || len(p.Attachment) > 80 {
-		return domain.ErrInvalid
-	}
+func (ct *cliTerminals) controlPTY(p CLITerminalPTYParams, action string) (any, error) {
 	ct.mu.Lock()
-	defer ct.mu.Unlock()
-	s, ok := ct.builtin[p.BlockID]
-	if !ok {
-		return domain.ErrNotFound
+	tab := ct.builtin[p.BlockID]
+	ct.mu.Unlock()
+	if tab == nil {
+		return nil, domain.ErrNotFound
 	}
-	if s.owner == p.Attachment {
+	if action == "attach" {
+		return tab.attach(p.Attachment, p.Protocol)
+	}
+	return tab.control(p.Attachment, action, p.TerminalControl)
+}
+
+func (ct *cliTerminals) attachDirectPTY(p CLITerminalPTYParams) (*DirectTerminal, error) {
+	ct.mu.Lock()
+	tab := ct.builtin[p.BlockID]
+	ct.mu.Unlock()
+	if tab == nil {
+		return nil, domain.ErrNotFound
+	}
+	return tab.attachDirect(p.Attachment, p.Protocol, func() error {
+		ct.closeTab(p.BlockID)
 		return nil
-	}
-	mirror, err := s.term.NewMirror()
-	if err != nil {
-		return err
-	}
-	if s.mirror != nil {
-		s.mirror.Close()
-	}
-	s.mirror, s.owner, s.last = mirror, p.Attachment, TerminalFrame{}
-	return nil
-}
-
-func (ct *cliTerminals) framePTY(p CLITerminalPTYParams) (TerminalFrame, error) {
-	ct.mu.Lock()
-	defer ct.mu.Unlock()
-	s, ok := ct.builtin[p.BlockID]
-	if !ok {
-		return TerminalFrame{}, domain.ErrNotFound
-	}
-	if p.Attachment == "" || s.owner != p.Attachment {
-		return TerminalFrame{}, domain.ErrConflict
-	}
-	if p.After > s.last.Sequence {
-		return TerminalFrame{}, domain.ErrConflict
-	}
-	if p.After < s.last.Sequence {
-		return s.last, nil
-	}
-	data, _ := s.mirror.Frame()
-	col, row := s.term.Size()
-	f := TerminalFrame{Sequence: s.last.Sequence, Cols: col, Rows: row}
-	select {
-	case <-s.term.Done():
-		f.Ended, f.ExitCode = true, s.term.ExitCode()
-	default:
-	}
-	if len(data) > 0 || f.Cols != s.last.Cols || f.Rows != s.last.Rows || f.Ended != s.last.Ended {
-		f.Sequence++
-		f.Data = data
-		s.last = f
-	}
-	return f, nil
-}
-
-func (ct *cliTerminals) inputPTY(p CLITerminalPTYParams) error {
-	if len(p.Input) > 48<<10 {
-		return domain.ErrInvalid
-	}
-	ct.mu.Lock()
-	defer ct.mu.Unlock()
-	s, ok := ct.builtin[p.BlockID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if p.Attachment == "" || s.owner != p.Attachment {
-		return domain.ErrConflict
-	}
-	s.term.Send(p.Input)
-	return nil
-}
-
-func (ct *cliTerminals) resizePTY(p CLITerminalPTYParams) error {
-	if p.Cols < 10 || p.Cols > 500 || p.Rows < 3 || p.Rows > 200 {
-		return domain.ErrInvalid
-	}
-	ct.mu.Lock()
-	defer ct.mu.Unlock()
-	s, ok := ct.builtin[p.BlockID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if p.Attachment == "" || s.owner != p.Attachment {
-		return domain.ErrConflict
-	}
-	s.term.Resize(p.Cols, p.Rows)
-	return nil
+	})
 }
 
 func (ct *cliTerminals) closeAll() {
@@ -816,17 +728,10 @@ func (ct *cliTerminals) closeAll() {
 	ct.external = make(map[string]*cliExternalTab)
 	ct.mu.Unlock()
 	var wg sync.WaitGroup
-	for _, s := range list {
-		tab := s
+	for _, tab := range list {
 		wg.Go(func() {
-			if tab.mirror != nil {
-				tab.mirror.Close()
-			}
-			_ = tab.term.Close()
-			select {
-			case <-tab.term.Done():
-			case <-time.After(time.Second):
-			}
+			_ = tab.close()
+			tab.term.Wait()
 		})
 	}
 	wg.Wait()

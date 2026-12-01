@@ -217,7 +217,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 										row.Children(func() {
 											projectBadge(c, item, p.Dark, 18)
 											ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-												emphasizedText(c, item.Name, 12.5, 500, p.Text, selected).SingleLine().Ellipsis("…")
+												ui.Text(c, item.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…")
 												if item.Path != "" {
 													ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 												}
@@ -575,7 +575,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 											}
 											ui.Icon(c, item.icon).FontSize(14).TextColor(icCol).Shrink(0)
 											ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-												emphasizedText(c, item.label, 12.5, 520, p.Text, active).SingleLine()
+												ui.Text(c, item.label).FontSize(12.5).FontWeight(520).TextColor(p.Text).SingleLine()
 												ui.Text(c, item.desc).FontSize(11).LineHeight(1.35).TextColor(p.TextMuted)
 											})
 											if active {

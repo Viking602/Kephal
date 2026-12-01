@@ -159,7 +159,7 @@ func executeTurn(
 		branchID:         "main",
 		ephemeral:        ephemeral,
 		model:            strings.TrimSpace(firstNonEmpty(spec.Thread.Model, spec.Config.Model)),
-		speed:            agent.NewSpeedTracker(time.Now(), string(spec.Thread.ServiceTier)),
+		speed:            agent.NewSpeedTracker(time.Now(), ""),
 		textStreams:      make(map[string]*blockStreamState),
 		thinkingStreams:  make(map[string]*blockStreamState),
 		tools:            make(map[string]*dimToolState),
@@ -242,6 +242,10 @@ func executeTurn(
 func (t *dimTurn) openSession(ctx context.Context) error {
 	mode := domain.EffectiveMode(t.spec.Thread.PermissionMode, t.spec.Config.Mode)
 	effort := domain.EffectiveEffort(t.spec.Thread.Effort, t.spec.Config.Effort)
+	requestedTier := domain.TierStandard
+	if !strings.EqualFold(strings.TrimSpace(t.spec.Thread.Role), "title") {
+		requestedTier = domain.EffectiveServiceTier(t.spec.Thread.ServiceTier, t.spec.Config.ServiceTier)
+	}
 
 	cwd := strings.TrimSpace(t.spec.Thread.Worktree)
 	if cwd == "" && t.spec.Profile != nil {
@@ -254,12 +258,17 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 		cwd = abs
 	}
 
-	resolvedSel, startup, customBound, ctxWin := resolveDimCustomModel(t.spec, t.model)
+	resolvedSel, startup, customBound, ctxWin, customTier := resolveDimCustomModelWithTier(t.spec, t.model, requestedTier)
 	if customBound != "" {
 		t.customBoundModel = customBound
 	}
 	if ctxWin > 0 && t.ctxWindow <= 0 {
 		t.ctxWindow = ctxWin
+	}
+	if startup != nil {
+		if customTier == domain.TierFast || customTier == domain.TierUltrafast {
+			t.speed = agent.NewSpeedTracker(time.Now(), string(customTier))
+		}
 	}
 
 	if !t.ephemeral && strings.TrimSpace(t.spec.Thread.ProviderID) != "" {
@@ -275,7 +284,11 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 			if attachRes.Model.ModelID != "" {
 				t.model = joinModelID(attachRes.Model)
 			}
-			return t.syncResumedConfig(ctx, mode, effort, resolvedSel, startup)
+			var prevTier domain.ServiceTier
+			if attachRes.ModelPreferences != nil {
+				prevTier = domain.NormalizeServiceTier(domain.ServiceTier(attachRes.ModelPreferences.ServiceTier))
+			}
+			return t.syncResumedConfig(ctx, mode, effort, requestedTier, prevTier, resolvedSel, startup)
 		}
 		var rpcErr *rpcError
 		if !errors.As(err, &rpcErr) || !rpcErr.isSessionNotFound() {
@@ -289,10 +302,11 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 		Startup:          startup,
 		PermissionPolicy: &permissionPolicyWire{Preset: mapPermissionPreset(t.spec.Thread.Role, mode)},
 	}
-	if effort != domain.EffortDefault {
-		v := mapEffortValue(effort)
-		params.ModelPreferences = &modelPreferenceUpdateWire{ReasoningEffort: v}
+	nativeTier := domain.TierStandard
+	if startup == nil && (requestedTier == domain.TierFast || requestedTier == domain.TierUltrafast) {
+		nativeTier = requestedTier
 	}
+	params.ModelPreferences = buildDimModelPreferenceUpdate(effort, nativeTier, false)
 	if t.ephemeral {
 		f := false
 		params.Interactive = &f
@@ -304,7 +318,18 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 
 	var createRes sessionCreateResult
 	if err := t.rpc.Call(ctx, "session.create", params, &createRes); err != nil {
-		return err
+		if nativeTier != domain.TierStandard && isDimUnsupportedServiceTierError(err) {
+			nativeTier = domain.TierStandard
+			params.ModelPreferences = buildDimModelPreferenceUpdate(effort, domain.TierStandard, false)
+			if retryErr := t.rpc.Call(ctx, "session.create", params, &createRes); retryErr != nil {
+				return retryErr
+			}
+		} else {
+			return err
+		}
+	}
+	if startup == nil && (nativeTier == domain.TierFast || nativeTier == domain.TierUltrafast) {
+		t.speed = agent.NewSpeedTracker(time.Now(), string(nativeTier))
 	}
 	t.sessionID = createRes.SessionID
 	if createRes.Model.ModelID != "" {
@@ -313,7 +338,7 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 	return nil
 }
 
-func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionMode, effort domain.EffortLevel, resolvedSel *modelSelectionWire, startup *startupInputWire) error {
+func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionMode, effort domain.EffortLevel, requestedTier, prevTier domain.ServiceTier, resolvedSel *modelSelectionWire, startup *startupInputWire) error {
 	wantPreset := mapPermissionPreset(t.spec.Thread.Role, mode)
 	var perm permissionResult
 	if err := t.rpc.Call(ctx, "session.permission.get", permissionGetParams{
@@ -346,33 +371,102 @@ func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionM
 	}
 	if resolvedSel != nil {
 		wantFull := joinModelID(modelIDWire{ProviderID: resolvedSel.Provider, ModelID: resolvedSel.ModelID})
-		if wantFull != "" && !strings.EqualFold(wantFull, t.model) || effort != domain.EffortDefault {
+		resetToStd := requestedTier == domain.TierStandard && (prevTier == domain.TierFast || prevTier == domain.TierUltrafast)
+		tierChanged := (requestedTier == domain.TierFast || requestedTier == domain.TierUltrafast) || resetToStd
+		if wantFull != "" && !strings.EqualFold(wantFull, t.model) || effort != domain.EffortDefault || tierChanged {
 			upd := modelUpdateParams{
-				SessionID:  t.sessionID,
-				BranchID:   t.branchID,
-				ProviderID: resolvedSel.Provider,
-				ModelID:    resolvedSel.ModelID,
+				SessionID:        t.sessionID,
+				BranchID:         t.branchID,
+				ProviderID:       resolvedSel.Provider,
+				ModelID:          resolvedSel.ModelID,
+				ModelPreferences: buildDimModelPreferenceUpdate(effort, requestedTier, resetToStd),
 			}
-			if effort != domain.EffortDefault {
-				upd.ModelPreferences = &modelPreferenceUpdateWire{ReasoningEffort: mapEffortValue(effort)}
+			err := t.rpc.Call(ctx, "session.model.update", upd, nil)
+			if err != nil && tierChanged && isDimUnsupportedServiceTierError(err) {
+				requestedTier = domain.TierStandard
+				upd.ModelPreferences = buildDimModelPreferenceUpdate(effort, domain.TierStandard, false)
+				if wantFull != "" && !strings.EqualFold(wantFull, t.model) || upd.ModelPreferences != nil {
+					err = t.rpc.Call(ctx, "session.model.update", upd, nil)
+				} else {
+					err = nil
+				}
 			}
-			if err := t.rpc.Call(ctx, "session.model.update", upd, nil); err == nil && wantFull != "" {
-				t.model = wantFull
+			if err == nil {
+				if wantFull != "" {
+					t.model = wantFull
+				}
+				if requestedTier == domain.TierFast || requestedTier == domain.TierUltrafast {
+					t.speed = agent.NewSpeedTracker(time.Now(), string(requestedTier))
+				}
 			}
 		}
 	}
 	return nil
 }
 
+func buildDimModelPreferenceUpdate(effort domain.EffortLevel, tier domain.ServiceTier, sendDefaultTier bool) *modelPreferenceUpdateWire {
+	var prefs modelPreferenceUpdateWire
+	hasAny := false
+	if effort != domain.EffortDefault {
+		prefs.ReasoningEffort = mapEffortValue(effort)
+		hasAny = true
+	}
+	if wire := domain.CodexWireServiceTier(tier); wire != "" {
+		prefs.ServiceTier = wire
+		hasAny = true
+	} else if sendDefaultTier {
+		prefs.ServiceTier = "default"
+		hasAny = true
+	}
+	if !hasAny {
+		return nil
+	}
+	return &prefs
+}
+
+func isDimUnsupportedServiceTierError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "service tier") && strings.Contains(low, "not supported")
+}
+
+func resolveDimCustomServiceTier(prov domain.CustomModelProvider, entry domain.CustomModelEntry, effAPI domain.ProviderAPI, requested domain.ServiceTier) domain.ServiceTier {
+	tier := domain.EffectiveServiceTier(requested, domain.TierStandard)
+	if tier != domain.TierFast && tier != domain.TierUltrafast {
+		return domain.TierStandard
+	}
+	if effAPI != domain.ProviderAPIOpenAIResponses && effAPI != domain.ProviderAPIOpenAICompletions {
+		return domain.TierStandard
+	}
+	if len(entry.ServiceTiers) > 0 && entry.SupportsServiceTier(tier) {
+		return tier
+	}
+	if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
+		lowEntry := strings.ToLower(strings.TrimSpace(entry.ID))
+		if strings.HasPrefix(lowEntry, "codex/") || strings.HasPrefix(lowEntry, "openai/") {
+			return tier
+		}
+	}
+	return domain.TierStandard
+}
+
 func resolveDimCustomModel(spec agent.Spec, rawModel string) (sel *modelSelectionWire, startup *startupInputWire, bound string, ctxWin int64) {
+	reqTier := domain.EffectiveServiceTier(spec.Thread.ServiceTier, spec.Config.ServiceTier)
+	sel, startup, bound, ctxWin, _ = resolveDimCustomModelWithTier(spec, rawModel, reqTier)
+	return sel, startup, bound, ctxWin
+}
+
+func resolveDimCustomModelWithTier(spec agent.Spec, rawModel string, requestedTier domain.ServiceTier) (sel *modelSelectionWire, startup *startupInputWire, bound string, ctxWin int64, activeTier domain.ServiceTier) {
 	q := strings.TrimSpace(rawModel)
 	prov, entry, ok := domain.ResolveCustomModel(spec.ModelProviders, "dim", q)
 	if !ok {
-		return parseModelSelection(q), nil, "", 0
+		return parseModelSelection(q), nil, "", 0, domain.TierStandard
 	}
 	effAPI, effURL, ok := domain.ResolveMagpieModelEndpointForRuntime(prov, entry, "dim")
 	if !ok || effURL == "" {
-		return parseModelSelection(q), nil, "", 0
+		return parseModelSelection(q), nil, "", 0, domain.TierStandard
 	}
 	if effAPI == domain.ProviderAPIAnthropic {
 		if low := strings.ToLower(effURL); strings.HasSuffix(low, "/v1/messages") {
@@ -421,6 +515,17 @@ func resolveDimCustomModel(spec agent.Spec, rawModel string) (sel *modelSelectio
 			headers = nil
 		}
 	}
+	activeTier = resolveDimCustomServiceTier(prov, entry, effAPI, requestedTier)
+	if wireTier := domain.CodexWireServiceTier(activeTier); wireTier != "" &&
+		strings.TrimSpace(spec.ProxyBaseURL) != "" && strings.TrimSpace(spec.ProxyToken) != "" {
+		effURL = strings.TrimRight(strings.TrimSpace(spec.ProxyBaseURL), "/") + "/_vortex/dim-tier/" + prov.ID + "/" + wireTier
+		if headers == nil {
+			headers = make(map[string]string, 1)
+		}
+		headers["X-Vortex-Proxy-Token"] = strings.TrimSpace(spec.ProxyToken)
+	} else if activeTier != domain.TierStandard && (strings.TrimSpace(spec.ProxyBaseURL) == "" || strings.TrimSpace(spec.ProxyToken) == "") {
+		activeTier = domain.TierStandard
+	}
 	conn := &startupConnectionWire{
 		APIFormat: apiFormat,
 		BaseURL:   effURL,
@@ -435,7 +540,7 @@ func resolveDimCustomModel(spec agent.Spec, rawModel string) (sel *modelSelectio
 		st.MaxOutputTokens = uint64(entry.MaxTokens)
 	}
 	// Dim forbids pairing startup.connection with an explicit model.provider.
-	return &modelSelectionWire{ModelID: entry.ID}, st, domain.CustomModelQualifiedID(prov.ID, entry.ID), entry.ContextWindow
+	return &modelSelectionWire{ModelID: entry.ID}, st, domain.CustomModelQualifiedID(prov.ID, entry.ID), entry.ContextWindow, activeTier
 }
 
 func (t *dimTurn) buildUserContent(ctx context.Context, prompt string) ([]contentBlockWire, error) {

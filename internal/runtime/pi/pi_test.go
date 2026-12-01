@@ -709,3 +709,72 @@ func TestSubagentReadOnlyArgsRestrictToolsAndMCP(t *testing.T) {
 		t.Fatalf("enforcePiReadOnlyArgs failed: %v", enforced)
 	}
 }
+
+func TestPiServiceTierResolutionStateFileAndPreview(t *testing.T) {
+	magpie := domain.CustomModelProvider{
+		ID:      "magpie",
+		Name:    "Magpie",
+		API:     domain.ProviderAPIMagpie,
+		BaseURL: "http://127.0.0.1:3425",
+		Enabled: true,
+		Agents:  []string{"pi"},
+		Models: []domain.CustomModelEntry{
+			{
+				ID:      "codex/gpt-6.2-sol",
+				Name:    "GPT-6.2-Sol",
+				Enabled: true,
+				ServiceTiers: []domain.ServiceTierOption{
+					{Tier: domain.TierStandard, Name: "Standard"},
+					{Tier: domain.TierFast, Name: "Fast"},
+					{Tier: domain.TierUltrafast, Name: "Ultrafast"},
+				},
+			},
+			{
+				ID:      "yylx/claude-opus-5-5",
+				Name:    "Claude Opus 5.5",
+				Enabled: true,
+			},
+		},
+	}
+	providers := []domain.CustomModelProvider{magpie}
+
+	if got := resolvePiTurnServiceTier("openai-codex/gpt-6.2-sol", providers, domain.TierFast); got != domain.TierFast {
+		t.Fatalf("expected fast for openai-codex model, got %q", got)
+	}
+	if got := resolvePiTurnServiceTier("openai-codex/gpt-6.2-sol", providers, domain.TierUltrafast); got != domain.TierUltrafast {
+		t.Fatalf("expected ultrafast for openai-codex model, got %q", got)
+	}
+	if got := resolvePiTurnServiceTier("magpie/codex/gpt-6.2-sol", providers, domain.TierUltrafast); got != domain.TierUltrafast {
+		t.Fatalf("expected ultrafast for Magpie Codex model, got %q", got)
+	}
+	if got := resolvePiTurnServiceTier("magpie/yylx/claude-opus-5-5", providers, domain.TierFast); got != domain.TierStandard {
+		t.Fatalf("expected standard for non-tiered Magpie Claude model, got %q", got)
+	}
+	if got := resolvePiTurnServiceTier("ollama/glm-5.2:cloud", providers, domain.TierUltrafast); got != domain.TierStandard {
+		t.Fatalf("expected standard for Ollama model, got %q", got)
+	}
+
+	dir := t.TempDir()
+	path := piServiceTierStatePath(dir, "thr-pi-speed")
+	writePiServiceTierState(path, domain.TierFast)
+	raw, err := os.ReadFile(path)
+	if err != nil || strings.TrimSpace(string(raw)) != "priority" {
+		t.Fatalf("expected priority wire tier in state file, got %q err=%v", string(raw), err)
+	}
+	writePiServiceTierState(path, domain.TierUltrafast)
+	raw, _ = os.ReadFile(path)
+	if strings.TrimSpace(string(raw)) != "ultrafast" {
+		t.Fatalf("expected ultrafast wire tier in state file, got %q", string(raw))
+	}
+	writePiServiceTierState(path, domain.TierStandard)
+	raw, _ = os.ReadFile(path)
+	if strings.TrimSpace(string(raw)) != "default" {
+		t.Fatalf("expected default wire tier in state file, got %q", string(raw))
+	}
+
+	ad := NewAdapter("pi")
+	prev := ad.Preview(domain.Thread{Runtime: "pi", Model: "openai-codex/gpt-6.2-sol", ServiceTier: domain.TierUltrafast}, domain.RuntimeConfig{})
+	if prev.RPCParams["serviceTier"] != "ultrafast" {
+		t.Fatalf("expected Pi preview RPCParams to report serviceTier=ultrafast, got %+v", prev.RPCParams)
+	}
+}

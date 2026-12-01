@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,49 @@ import (
 	"vortex/internal/domain"
 	"vortex/internal/platform"
 )
+
+func (pt *parsedTool) setReadTargets(paths []string, zh bool) {
+	pt.Category, pt.Icon = toolCatRead, kubai.BookOpen()
+	pt.VerbRunning, pt.VerbDone, pt.Object = "Reading", "Read", "file"
+	separator := ", "
+	if zh {
+		pt.VerbRunning, pt.VerbDone, pt.Object = "正在读取", "读取", "文件"
+		separator = "、"
+	}
+	seen := make(map[string]bool)
+	baseCount := make(map[string]int)
+	for _, fp := range paths {
+		if fp == "" || fp == "-" || seen[fp] {
+			continue
+		}
+		seen[fp] = true
+		pt.ReadFiles = append(pt.ReadFiles, fp)
+		baseCount[shortBasePath(fp)]++
+	}
+	if len(pt.ReadFiles) == 1 {
+		pt.FileKey = pt.ReadFiles[0]
+		pt.Object = shortBasePath(pt.FileKey)
+	} else if len(pt.ReadFiles) > 1 {
+		names := make([]string, 0, len(pt.ReadFiles))
+		for _, fp := range pt.ReadFiles {
+			name := shortBasePath(fp)
+			if baseCount[name] > 1 {
+				name = normalizeEditFileKey(fp)
+			}
+			names = append(names, name)
+		}
+		pt.Object = strings.Join(names, separator)
+	}
+	verb := pt.VerbDone
+	if pt.IsRunning {
+		verb = pt.VerbRunning
+	}
+	if zh && len(pt.ReadFiles) == 0 {
+		pt.Label = verb + pt.Object
+	} else {
+		pt.Label = verb + " " + pt.Object
+	}
+}
 
 func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *int) parsedTool {
 	unwrapped := unwrapShellCommand(rawCmd)
@@ -126,9 +170,31 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 	rawTool := strings.ToLower(path.Base(strings.ReplaceAll(tokens[0], `\`, `/`)))
 	tool := strings.TrimSuffix(rawTool, ".exe")
 	args := tokens[1:]
+	// Shell quoting matters for read operands; structured Read tools already
+	// provide literal paths. Keep the raw command for the inspector.
+	staticReadArgs := func() bool {
+		if !strings.ContainsAny(seg, "{}$\x60*?[<>\\") {
+			return true
+		}
+		words, ok := shellSummaryWords(seg, true)
+		if !ok || len(words) == 0 {
+			return false
+		}
+		if strings.Contains(seg, "{") && !slices.Equal(words, tokens) {
+			launcher := quotedShellLauncherRe.FindString(strings.TrimSpace(rawCmd))
+			if launcher == "" {
+				launcher = shellLauncherPrefixRe.FindString(strings.TrimSpace(rawCmd))
+			}
+			if launcher != "" && !strings.Contains(launcher, "bash") && !strings.Contains(launcher, "zsh") && !strings.Contains(launcher, "fish") {
+				return false
+			}
+		}
+		args = words[1:]
+		return true
+	}
 
 	// Pick non-flag positional arguments (skipping option values for common short flags)
-	positionals := func(skipValueFlags string) []string {
+	positionals := func(skipValueFlags string, longValueFlags ...string) []string {
 		var out []string
 		for i := 0; i < len(args); i++ {
 			a := args[i]
@@ -137,7 +203,7 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 				break
 			}
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				if len(a) == 2 && strings.ContainsRune(skipValueFlags, rune(a[1])) && i+1 < len(args) {
+				if len(a) == 2 && strings.ContainsRune(skipValueFlags, rune(a[1])) || slices.Contains(longValueFlags, a) {
 					i++
 				}
 				continue
@@ -244,25 +310,27 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 
 	switch tool {
 	case "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type":
-		pt.Category = toolCatRead
-		pt.Icon = kubai.BookOpen()
-		pt.IsExplore = allSegmentsReadOnly()
-		if zh {
-			pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
-		} else {
-			pt.VerbRunning, pt.VerbDone = "Reading", "Read"
-		}
+		var paths []string
 		if tool == "get-content" || tool == "gc" || tool == "type" {
 			fp := psParam("path", "literalpath")
 			if fp == "" {
 				fp = psPositional()
 			}
-			pt.FileKey = fp
+			paths = []string{fp}
 			pt.ObjectSub = detectPSRange(unwrapped)
 		} else {
-			pos := positionals("nbcw")
-			if len(pos) > 0 {
-				pt.FileKey = pos[len(pos)-1]
+			if !staticReadArgs() {
+				break
+			}
+			switch tool {
+			case "head", "tail":
+				paths = positionals("nc", "--lines", "--bytes")
+			case "nl":
+				paths = positionals("bdfhilnsvw")
+			case "bat":
+				paths = positionals("lr", "--language", "--line-range", "--theme", "--style", "--color", "--paging")
+			default:
+				paths = positionals("")
 			}
 			for i := 0; i < len(args); i++ {
 				if args[i] == "-n" && i+1 < len(args) {
@@ -279,31 +347,8 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 				}
 			}
 		}
-		target := shortBasePath(pt.FileKey)
-		pt.Object = target
-		if target == "" {
-			if zh {
-				pt.Object = "文件"
-				if running {
-					pt.Label = "正在读取文件"
-				} else {
-					pt.Label = "读取文件"
-				}
-			} else {
-				pt.Object = "file"
-				if running {
-					pt.Label = "Reading file"
-				} else {
-					pt.Label = "Read file"
-				}
-			}
-		} else {
-			if running {
-				pt.Label = pt.VerbRunning + " " + target
-			} else {
-				pt.Label = pt.VerbDone + " " + target
-			}
-		}
+		pt.IsExplore = allSegmentsReadOnly()
+		pt.setReadTargets(paths, zh)
 		return pt
 
 	case "sed":
@@ -315,33 +360,23 @@ func (s *desktop) classifyShellCommand(rawCmd string, running bool, exitCode *in
 				break
 			}
 		}
-		pos := positionals("ef")
-		fileArg := ""
-		if len(pos) >= 2 {
-			fileArg = pos[len(pos)-1]
-			if m := sedRangeRe.FindStringSubmatch(strings.Trim(pos[0], `"'`)); len(m) == 3 {
+		if isInPlace || !staticReadArgs() {
+			break
+		}
+		pos := positionals("ef", "--expression", "--file")
+		hasScript := slices.ContainsFunc(args, func(arg string) bool {
+			return strings.HasPrefix(arg, "-e") || strings.HasPrefix(arg, "-f") ||
+				arg == "--file" || arg == "--expression" || strings.HasPrefix(arg, "--file=") || strings.HasPrefix(arg, "--expression=")
+		})
+		if !hasScript && len(pos) > 0 {
+			if m := sedRangeRe.FindStringSubmatch(pos[0]); len(m) == 3 {
 				pt.ObjectSub = fmt.Sprintf("L%s–%s", m[1], m[2])
 			}
-		} else if len(pos) == 1 && (strings.Contains(pos[0], "/") || strings.Contains(pos[0], ".")) {
-			fileArg = pos[0]
+			pos = pos[1:]
 		}
-		if !isInPlace && fileArg != "" {
-			pt.Category = toolCatRead
-			pt.Icon = kubai.BookOpen()
+		if len(pos) > 0 {
 			pt.IsExplore = allSegmentsReadOnly()
-			pt.FileKey = fileArg
-			target := shortBasePath(fileArg)
-			pt.Object = target
-			if zh {
-				pt.VerbRunning, pt.VerbDone = "正在读取", "读取"
-			} else {
-				pt.VerbRunning, pt.VerbDone = "Reading", "Read"
-			}
-			if running {
-				pt.Label = pt.VerbRunning + " " + target
-			} else {
-				pt.Label = pt.VerbDone + " " + target
-			}
+			pt.setReadTargets(pos, zh)
 			return pt
 		}
 
@@ -1406,6 +1441,15 @@ func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *u
 				}
 				continue
 			}
+		}
+		if pt.Category == toolCatRead && len(pt.ReadFiles) > 0 {
+			if distinctFiles[toolCatRead] == nil {
+				distinctFiles[toolCatRead] = make(map[string]struct{}, len(pt.ReadFiles))
+			}
+			for _, fp := range pt.ReadFiles {
+				distinctFiles[toolCatRead][normalizeEditFileKey(fp)] = struct{}{}
+			}
+			continue
 		}
 		if (pt.Category == toolCatRead || pt.Category == toolCatEdit) && pt.FileKey != "" {
 			if distinctFiles[pt.Category] == nil {

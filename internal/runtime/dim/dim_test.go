@@ -1040,3 +1040,80 @@ func TestMagpieStartupConnectionForDim(t *testing.T) {
 		t.Fatalf("expected Anthropic-native Magpie model to route via anthropic root in Dim, got %+v", startupAnt)
 	}
 }
+
+func TestDimServiceTierParsingAndMagpieProxyRouting(t *testing.T) {
+	// 1. Native Dim catalog metadata.serviceTier maps priority -> Fast, ultrafast -> Ultrafast.
+	tiers, def := mapDimServiceTiers(&modelServiceTierWire{
+		Supported: true,
+		Default:   "default",
+		Options:   []string{"default", "priority", "ultrafast"},
+	}, "priority")
+	if len(tiers) != 3 || tiers[0].Tier != domain.TierStandard || tiers[1].Tier != domain.TierFast || tiers[2].Tier != domain.TierUltrafast || def != domain.TierFast {
+		t.Fatalf("unexpected mapped Dim service tiers: tiers=%+v def=%q", tiers, def)
+	}
+
+	// 2. Magpie Codex model with Fast/Ultrafast routes via /_vortex/dim-tier proxy when proxy is available.
+	magpie := (domain.CustomModelProvider{
+		ID:      "magpie",
+		Name:    "Magpie",
+		API:     domain.ProviderAPIMagpie,
+		BaseURL: "http://127.0.0.1:3425",
+		Enabled: true,
+		Models: []domain.CustomModelEntry{
+			{
+				ID:      "codex/gpt-6.2-sol",
+				Name:    "GPT-6.2-Sol",
+				Enabled: true,
+				ServiceTiers: []domain.ServiceTierOption{
+					{Tier: domain.TierStandard, Name: "Standard"},
+					{Tier: domain.TierFast, Name: "Fast"},
+					{Tier: domain.TierUltrafast, Name: "Ultrafast"},
+				},
+			},
+			{
+				ID:              "yylx/claude-opus-5-5",
+				Name:            "Claude Opus 5.5",
+				Enabled:         true,
+				NativeEndpoints: []string{"/v1/messages"},
+			},
+		},
+	}).Clone()
+
+	spec := agent.Spec{
+		ModelProviders: []domain.CustomModelProvider{magpie},
+		ProxyBaseURL:   "http://127.0.0.1:45678",
+		ProxyToken:     "tok-dim-123",
+	}
+
+	_, stUltra, _, _, activeUltra := resolveDimCustomModelWithTier(spec, "magpie/codex/gpt-6.2-sol", domain.TierUltrafast)
+	if activeUltra != domain.TierUltrafast || stUltra == nil || stUltra.Connection == nil {
+		t.Fatalf("expected Ultrafast active for Magpie Codex model in Dim, got tier=%q startup=%+v", activeUltra, stUltra)
+	}
+	if stUltra.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/dim-tier/magpie/ultrafast" || stUltra.Connection.Headers["X-Vortex-Proxy-Token"] != "tok-dim-123" {
+		t.Fatalf("expected Dim Magpie Ultrafast routed through dim-tier proxy, got %+v", stUltra.Connection)
+	}
+
+	_, stFast, _, _, activeFast := resolveDimCustomModelWithTier(spec, "magpie/codex/gpt-6.2-sol", domain.TierFast)
+	if activeFast != domain.TierFast || stFast.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/dim-tier/magpie/priority" {
+		t.Fatalf("expected Dim Magpie Fast routed with wire tier priority, got tier=%q conn=%+v", activeFast, stFast.Connection)
+	}
+
+	_, stStd, _, _, activeStd := resolveDimCustomModelWithTier(spec, "magpie/codex/gpt-6.2-sol", domain.TierStandard)
+	if activeStd != domain.TierStandard || stStd.Connection.BaseURL != "http://127.0.0.1:3425/v1" {
+		t.Fatalf("expected Standard speed to bypass proxy directly to Magpie, got tier=%q conn=%+v", activeStd, stStd.Connection)
+	}
+
+	// Anthropic-native model stays direct even if Ultrafast is requested.
+	_, stAnth, _, _, activeAnth := resolveDimCustomModelWithTier(spec, "magpie/yylx/claude-opus-5-5", domain.TierUltrafast)
+	if activeAnth != domain.TierStandard || stAnth.Connection.BaseURL != "http://127.0.0.1:3425" {
+		t.Fatalf("expected Anthropic-native Magpie model to ignore speed tier and stay direct, got tier=%q conn=%+v", activeAnth, stAnth.Connection)
+	}
+
+	// 3. Preview reports serviceTier in modelPreferences.
+	ad := NewAdapter("dimcode")
+	prev := ad.Preview(domain.Thread{Runtime: "dim", Model: "openai-codex/gpt-6.2-sol", ServiceTier: domain.TierUltrafast}, domain.RuntimeConfig{})
+	mp, _ := prev.RPCParams["modelPreferences"].(map[string]any)
+	if mp["serviceTier"] != "ultrafast" {
+		t.Fatalf("expected Dim preview modelPreferences.serviceTier=ultrafast, got %+v", prev.RPCParams)
+	}
+}

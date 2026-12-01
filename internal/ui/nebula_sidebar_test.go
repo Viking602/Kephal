@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,49 @@ import (
 
 	"github.com/egoist/mygo/ui"
 )
+
+func TestSidebarFilterAndSelectionScrollWithSessions(t *testing.T) {
+	for _, theme := range []string{"spring-missive", "nebula"} {
+		t.Run(theme, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Theme = theme
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.snapshot.Runs = nil
+			s.snapshot.Approvals = nil
+			for i := range 30 {
+				thread := s.snapshot.Threads[0]
+				thread.ID = fmt.Sprintf("scroll-thread-%d", i)
+				s.snapshot.Threads = append(s.snapshot.Threads, thread)
+			}
+
+			tt := ui.NewTester(s.view, 1280, 820)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			filter, ok := tt.Find("仅看运行中")
+			if !ok {
+				t.Fatal("running filter missing at the top of the list")
+			}
+			selected := s.sidebarRowRects[s.selected]
+			if selected.H == 0 || !s.sidebarGlideActive {
+				t.Fatal("selected session highlight missing before scrolling")
+			}
+			tt.Scroll(filter.X+filter.W/2, filter.Y+80, 0, 220)
+			tt.Frame()
+			offscreen := s.sidebarRowRects[s.selected]
+			if offscreen.Y+offscreen.H >= filter.Y || selected.Y-offscreen.Y < 219 {
+				t.Fatalf("highlight target did not follow the clipped row: before=%+v after=%+v", selected, offscreen)
+			}
+			if bounds, visible := tt.Find("仅看运行中"); visible && bounds.Y >= filter.Y {
+				t.Fatal("running filter stayed at the top while the sessions scrolled")
+			}
+			tt.Scroll(filter.X+filter.W/2, filter.Y+80, 0, -220)
+			if bounds, visible := tt.Find("仅看运行中"); !visible || bounds.Y != filter.Y {
+				t.Fatal("running filter did not return to its original position")
+			}
+		})
+	}
+}
 
 func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	now := time.Now()

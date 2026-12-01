@@ -299,11 +299,14 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		}
 		rtSettings := a.runtimeSettings()
 		rtCfg := rtSettings.ConfigFor(t.Runtime)
+		proxyBase, proxyToken := a.proxyForRuntime(t.Runtime, rtSettings)
 		spec := agent.Spec{
 			Thread:         t,
 			Run:            r,
 			Config:         rtCfg,
 			ModelProviders: rtSettings.ModelProviders,
+			ProxyBaseURL:   proxyBase,
+			ProxyToken:     proxyToken,
 		}
 		hasWorkspaceMCP := false
 		if r.Kind == "agent" || r.Kind == "review" {

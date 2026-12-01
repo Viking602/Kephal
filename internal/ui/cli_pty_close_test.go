@@ -2,8 +2,6 @@ package ui
 
 import (
 	"context"
-	"io"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,13 +13,7 @@ import (
 )
 
 func TestCloseCLIBuiltinTabDoesNotReattachOrToastRecordNotFound(t *testing.T) {
-	// Use short /tmp path so Unix socket path stays within macOS SUN_LEN.
-	sockDir, err := os.MkdirTemp("/tmp", "vui-pty-*")
-	if err != nil {
-		t.Fatalf("mkdir temp: %v", err)
-	}
-	defer os.RemoveAll(sockDir)
-
+	sockDir := t.TempDir()
 	ln, err := ipc.Listen(sockDir)
 	if err != nil {
 		t.Fatalf("ipc.Listen: %v", err)
@@ -42,12 +34,14 @@ func TestCloseCLIBuiltinTabDoesNotReattachOrToastRecordNotFound(t *testing.T) {
 				if closedOnServer.Load() {
 					return nil, domain.ErrNotFound
 				}
-				return true, nil
-			case "tern.pty.frame":
+				return app.TerminalAttachment{Protocol: app.NativeTerminalProtocol}, nil
+			case "tern.pty.stream":
 				if closedOnServer.Load() {
 					return nil, domain.ErrNotFound
 				}
-				return app.TerminalFrame{Sequence: 1}, nil
+				return ipc.Stream(func(_ context.Context, emit func(any) error) error {
+					return emit(app.TerminalFrame{Sequence: 1})
+				}), nil
 			case "tern.close":
 				closeCalls.Add(1)
 				closedOnServer.Store(true)
@@ -92,7 +86,7 @@ func TestCloseCLIBuiltinTabDoesNotReattachOrToastRecordNotFound(t *testing.T) {
 				AgentKind:  "shell",
 				HostKind:   domain.CLITermHostBuiltin,
 				HostID:     domain.CLITermHostBuiltin,
-				HostLabel:  "内置 Ghostty VT 终端",
+				HostLabel:  "内置终端",
 				ShellLabel: "zsh",
 				Live:       true,
 			},
@@ -135,24 +129,24 @@ func TestCloseCLIBuiltinTabDoesNotReattachOrToastRecordNotFound(t *testing.T) {
 		t.Fatalf("expected exactly 1 tern.close RPC despite double-click, got %d", got)
 	}
 
-	// Verify cliPTYConn.Read suppresses domain.ErrNotFound ("record not found") as clean EOF.
+	// The terminal stream can see a close between selection and subscription.
 	var reported error
-	ready := make(chan struct{})
-	close(ready)
-	cCtx, cCancel := context.WithCancel(ctx)
+	stopped := false
+	cCtx, cCancel := context.WithTimeout(ctx, time.Second)
 	defer cCancel()
-	conn := &cliPTYConn{
-		client: s.client,
+	view := &nativeTerminalView{
+		client: s.client, prefix: "tern.pty.",
 		ctx:    cCtx,
 		cancel: cCancel,
-		params: app.CLITerminalPTYParams{BlockID: blockID, Attachment: "att-1"},
-		ready:  ready,
-		report: func(err error) { reported = err },
+		params: func(control app.TerminalControl) any {
+			return app.CLITerminalPTYParams{BlockID: blockID, Attachment: "att-1", TerminalControl: control}
+		},
+		report:  func(err error) { reported = err },
+		stopped: func() { stopped = true },
 	}
-	buf := make([]byte, 64)
-	n, readErr := conn.Read(buf)
-	if n != 0 || readErr != io.EOF {
-		t.Fatalf("expected (0, io.EOF) on not_found frame read, got (%d, %v)", n, readErr)
+	view.watch()
+	if !stopped {
+		t.Fatalf("not_found must stop the terminal stream")
 	}
 	if reported != nil {
 		t.Fatalf("expected not_found on closed PTY frame read to NOT report error toast, got %v", reported)

@@ -150,7 +150,7 @@ HPLIST
   xattr -dr com.apple.quarantine "$BR_APP" >/dev/null 2>&1 || true
 fi
 
-# Bundle native libraries declared by MyGo plugins (e.g. libghostty-vt.dylib)
+# Bundle native libraries declared by MyGo plugins
 # into Contents/Resources, where mygo.App.Path(mygo.PathResources) resolves them.
 sha256_file() {
   shasum -a 256 "$1" | awk '{print tolower($1)}'
@@ -199,11 +199,6 @@ for raw in sys.stdin:
         print(f"{name}\t{sha}\t{url}")
 ' "$TARGET_KEY"
 )"
-
-if [[ -z "$NATIVE_SPECS" ]]; then
-  echo "error: no MyGo native libraries discovered for $TARGET_KEY" >&2
-  exit 1
-fi
 
 NATIVE_CACHE_ROOT="$HOME/Library/Caches/mygo/natives"
 BUNDLED_NATIVES=()

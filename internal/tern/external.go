@@ -26,9 +26,9 @@ func HostDisplayLabel(hostID string, zh bool) string {
 	switch strings.ToLower(strings.TrimSpace(hostID)) {
 	case "", domain.CLITermHostBuiltin:
 		if zh {
-			return "内置 Ghostty VT"
+			return "内置终端"
 		}
-		return "Ghostty VT"
+		return "Built-in terminal"
 	case domain.CLITermHostTern:
 		return "Tern"
 	case domain.CLITermHostWT:

@@ -154,6 +154,11 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 		bridge = *settings.BridgeCodexToPi
 	}
 	clean.BridgeCodexToPi = &bridge
+	autoMagpie := true
+	if settings.AutoSyncLocalMagpie != nil {
+		autoMagpie = *settings.AutoSyncLocalMagpie
+	}
+	clean.AutoSyncLocalMagpie = &autoMagpie
 
 	if len(settings.ModelProviders) > 0 {
 		seenProv := make(map[string]bool, len(settings.ModelProviders))
@@ -282,10 +287,20 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 		a.invalidateProbeCache("")
 	} else if providersChanged {
 		for _, rt := range domain.CustomProviderRuntimeIDs() {
-			a.invalidateProbeCache(rt)
+			a.markProbeCacheStale(rt)
 		}
 	}
 	return a.settingsState(clean), nil
+}
+
+func (a *App) markProbeCacheStale(rt string) {
+	a.probeMu.Lock()
+	if entry, ok := a.probeCache[rt]; ok {
+		entry.updatedAt = time.Time{}
+		a.probeCache[rt] = entry
+	}
+	delete(a.probeInFlight, rt)
+	a.probeMu.Unlock()
 }
 
 func (a *App) invalidateProbeCache(rt string) {
@@ -330,9 +345,6 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 	if !force && !needQuota {
 		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash && !runtimeQuotaIncomplete(rt, entry.info) {
 			ttl := probeFreshTTL
-			if rt == "agy" && entry.info.Available && len(entry.info.Models) > 0 {
-				ttl = agyProbeFreshTTL
-			}
 			if !entry.info.Available || len(entry.info.Models) == 0 {
 				ttl = probeEmptyTTL
 			}
@@ -400,6 +412,11 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 				retainRuntimeQuota(rt, &info, entry.info, updatedAt)
 			}
 			cacheInfo = cachedCodexInfo(info, updatedAt)
+		} else if rt == "agy" {
+			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
+				retainManualAGYQuota(&info, entry.info, updatedAt, true)
+			}
+			cacheInfo = cachedAGYInfo(info, updatedAt)
 		} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
 			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
 				retainManualAGYQuota(&info, entry.info, updatedAt, manualQuota)
@@ -423,8 +440,18 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 
 	if publish {
 		a.persistProbeCache()
+		qs := a.ensureQuotaSync()
+		syncNow := qs.clock()
 		if hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "") {
-			a.ensureQuotaSync().recordSync(rt, updatedAt)
+			qs.recordSync(rt, syncNow)
+		} else if runtimeSupportsActiveQuotaSync(rt) {
+			signedOut := info.Account != nil && !info.Account.LoggedIn
+			authBlocked := signedOut || (info.Quota != nil && agent.IsAuthOrVerificationError(info.Quota.Note))
+			if authBlocked {
+				qs.recordFailure(rt, true, syncNow)
+			} else if info.Quota != nil && info.Quota.Note != "" {
+				qs.recordFailure(rt, false, syncNow)
+			}
 		}
 		if quotaMeaningfullyChanged(prevQuota, info.Quota) || (needQuota && hasQuotaData(info.Quota)) {
 			a.notifyQuotaUpdated(rt)
@@ -468,15 +495,17 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 		a.probeMu.Unlock()
 		info := a.probeOneWithOptions(ctx, rt, ad, cfg, true, true, manualQuota)
 		signedOut := info.Account != nil && !info.Account.LoggedIn
+		authBlocked := signedOut || (info.Quota != nil && agent.IsAuthOrVerificationError(info.Quota.Note))
 		refreshed := !signedOut && hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "")
-		return info, refreshed, signedOut
+		return info, refreshed, authBlocked
 	}
 	if existing, ok := a.probeInFlight[rt]; ok && existing.configHash == cfgHash && existing.fetchQuota && (!manualQuota || existing.manualQuota) {
 		a.probeMu.Unlock()
 		info := a.waitForProbeCall(ctx, rt, cfgHash, existing)
 		signedOut := info.Account != nil && !info.Account.LoggedIn
+		authBlocked := signedOut || (info.Quota != nil && agent.IsAuthOrVerificationError(info.Quota.Note))
 		refreshed := !signedOut && hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "")
-		return info, refreshed, signedOut
+		return info, refreshed, authBlocked
 	}
 	if a.quotaInFlight == nil {
 		a.quotaInFlight = make(map[string]*probeCall)
@@ -485,8 +514,9 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 		a.probeMu.Unlock()
 		info := a.waitForProbeCall(ctx, rt, cfgHash, existing)
 		signedOut := info.Account != nil && !info.Account.LoggedIn
+		authBlocked := signedOut || (info.Quota != nil && agent.IsAuthOrVerificationError(info.Quota.Note))
 		refreshed := !signedOut && hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "")
-		return info, refreshed, signedOut
+		return info, refreshed, authBlocked
 	}
 	call := &probeCall{
 		done:        make(chan struct{}),
@@ -501,6 +531,7 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 	acc, quota := qp.ProbeQuota(agent.WithQuotaProbe(agent.WithDataDir(ctx, a.dataDir)), cfg)
 	updatedAt := time.Now()
 	signedOut := acc != nil && !acc.LoggedIn
+	authBlocked := signedOut || (quota != nil && agent.IsAuthOrVerificationError(quota.Note))
 	liveOK := !signedOut && hasQuotaData(quota) && (quota == nil || quota.Note == "")
 
 	var (
@@ -519,7 +550,14 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 		if !manualQuota && !liveOK && !signedOut && hasQuotaData(prev.Quota) {
 			// Background auto-sync encountered a transient error while valid cached quota exists:
 			// preserve cached account & unexpired quota cleanly without flashing warning notes.
-			if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && (cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
+			if rt == "agy" {
+				if pruned := pruneExpiredQuota(prev.Quota, updatedAt); pruned != nil {
+					pruned.Note = ""
+					info.Quota = pruned
+				} else {
+					info.Quota = nil
+				}
+			} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && (cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
 				info.Quota = pruneExpiredQuota(prev.Quota, updatedAt)
 			}
 			if acc != nil && acc.LoggedIn {
@@ -534,6 +572,9 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 			if rt == "codex" {
 				retainRuntimeQuota(rt, &info, prev, updatedAt)
 				cacheInfo = cachedCodexInfo(info, updatedAt)
+			} else if rt == "agy" {
+				retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
+				cacheInfo = cachedAGYInfo(info, updatedAt)
 			} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
 				retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
 				cacheInfo = info
@@ -558,12 +599,13 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 		a.persistProbeCache()
 	}
 	if liveOK {
-		a.ensureQuotaSync().recordSync(rt, updatedAt)
+		qs := a.ensureQuotaSync()
+		qs.recordSync(rt, qs.clock())
 	}
 	if publish && (quotaMeaningfullyChanged(prevQuota, info.Quota) || liveOK) {
 		a.notifyQuotaUpdated(rt)
 	}
-	return info, liveOK, signedOut
+	return info, liveOK, authBlocked
 }
 
 func (a *App) coldStartProbeOne(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig) agent.Info {
@@ -584,7 +626,7 @@ func (a *App) coldStartProbeOne(ctx context.Context, rt string, ad agent.Adapter
 	cacheValid := hasCache && entry.configHash == cfgHash && entry.info.Available
 	modelTTL := probeFreshTTL
 	if rt == "agy" {
-		modelTTL = agyProbeFreshTTL
+		modelTTL = agyModelFreshTTL
 	}
 	hasFreshModels := cacheValid && len(entry.info.Models) > 0 && time.Since(entry.updatedAt) < modelTTL
 	a.probeMu.Unlock()
@@ -614,6 +656,7 @@ func (a *App) WarmProbes(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	a.syncLocalMagpie(ctx, false)
 	settings := a.runtimeSettings()
 	var workers sync.WaitGroup
 	for key, adapter := range a.adapters {
@@ -640,7 +683,7 @@ func (a *App) cachedRuntimes(settings domain.RuntimeSettings, rt string) map[str
 		}
 		if entry.configHash == probeConfigHash(k, settings.ConfigFor(k)) && entry.info.Available {
 			info := entry.info
-			if cap, ok := domain.RuntimeSubscriptionQuotaCap(k); ok && (cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
+			if cap, ok := domain.RuntimeSubscriptionQuotaCap(k); ok && (k == "agy" || cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
 				info.Quota = pruneExpiredQuota(info.Quota, now)
 			}
 			out[k] = info
@@ -689,7 +732,8 @@ func (a *App) recordLiveQuota(rt string, incoming agent.QuotaInfo) {
 	a.probeCache[rt] = entry
 	a.probeMu.Unlock()
 
-	a.ensureQuotaSync().recordSync(rt, now)
+	qs := a.ensureQuotaSync()
+	qs.recordSync(rt, qs.clock())
 	if changed {
 		a.persistProbeCache()
 		a.notifyQuotaUpdated(rt)
@@ -709,8 +753,11 @@ func (a *App) runtimeCommands(p RuntimeCommandsParams) []domain.AgentCommand {
 }
 
 func (a *App) probeRuntimes(ctx context.Context, p ProbeParams) map[string]agent.Info {
-	settings := a.runtimeSettings()
 	rt := strings.ToLower(strings.TrimSpace(p.Runtime))
+	if !p.CachedOnly && (p.ColdStart || p.Force) && (rt == "" || domain.IsCustomProviderEligibleRuntime(rt)) {
+		a.syncLocalMagpie(ctx, p.Force)
+	}
+	settings := a.runtimeSettings()
 	if p.CachedOnly {
 		return a.cachedRuntimes(settings, rt)
 	}

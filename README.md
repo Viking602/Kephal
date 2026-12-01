@@ -1,6 +1,6 @@
 # Kephal
 
-用 Go 和 MyGo 构建的本地多 Agent 开发工作台。桌面界面通过本地 IPC 连接 daemon。关闭窗口后，daemon 继续运行会话、验证和终端。
+用 Go 和 MyGo 构建的本地多 Agent 开发工作台。桌面界面通过本地 IPC 连接 daemon。独立运行的 daemon 可以在桌面进程退出后继续维护会话、验证和终端。
 
 ## 启动
 
@@ -12,13 +12,15 @@ go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
 .\bin\kephal.exe
 ```
 
-在 Windows 上运行 `scripts\package-windows.ps1` 可重新生成便携包，其中包含终端库和依赖许可。加上 `-Dev` 会生成 `kephal-dev-windows-amd64.zip`。
+在 Windows 上运行 `scripts\package-windows.ps1` 可重新生成便携包，其中包含依赖许可。加上 `-Dev` 会生成 `kephal-dev-windows-amd64.zip`。
 
-在 macOS 上可通过 `bash scripts/package-macos.sh` 构建 `bin/Kephal.app`，加上 `--dev` 可构建 `bin/Kephal Dev.app`。在 macOS / Linux 上也可直接运行 `go run ./cmd/vortex gui`。终端使用 MyGo 的 Ghostty VT 库，源码构建首次使用时由 MyGo 按固定哈希下载。浏览器验证使用已安装的 Chrome 或 Chromium。
+在 macOS 上可通过 `bash scripts/package-macos.sh` 构建 `bin/Kephal.app`，加上 `--dev` 可构建 `bin/Kephal Dev.app`。在 macOS / Linux 上也可直接运行 `go run ./cmd/vortex gui`。内置终端使用 Go 实现的 VT 内核和 MyGo 原生控件，支持分屏、滚动历史和会话续接。浏览器验证使用已安装的 Chrome 或 Chromium。
 
 1. 在设置中确认运行时能被检测到，再导入一个已有提交的 Git 目录。
 2. 创建会话并发送任务。会话会生成独立分支和 worktree。在「工作区」可打开文件、比较变更、查看协作任务和浏览器证据。
-3. 在下方运行验证命令或打开终端。验证记录保留退出码、输出和对应代码快照。日常关闭窗口会保留后台，显式停止后台可在设置中操作。
+3. 在下方运行验证命令或打开终端。验证记录保留退出码、输出和对应代码快照。关闭终端面板后，重新打开即可接回同一 daemon 中的分屏和历史。
+
+需要退出整个桌面进程后继续运行终端时，先用 `kephal daemon` 启动独立后台，再用同一个数据目录打开 `kephal gui`。
 
 ## 协作与审查
 

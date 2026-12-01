@@ -15,6 +15,8 @@ import (
 )
 
 type cliSettingsUIState struct {
+	showAppearance bool
+
 	caps    domain.CLITerminalCapabilities
 	draft   domain.CLITerminalConfig
 	loaded  bool
@@ -61,8 +63,8 @@ func (s *desktop) ensureCLICapsDefaults() {
 			Hosts: []domain.CLITerminalHostOption{
 				{
 					ID:        domain.CLITermHostBuiltin,
-					Name:      "Built-in Ghostty VT",
-					NameZH:    "内置 Ghostty VT 终端",
+					Name:      "Built-in terminal",
+					NameZH:    "内置终端",
 					Desc:      "Native GPU-accelerated multi-tab PTY embedded inside Kephal (zero external setup).",
 					DescZH:    "Kephal 原生内嵌 GPU 多标签终端，免外部配置、全平台开箱即用。",
 					Kind:      "builtin",
@@ -171,7 +173,7 @@ func (s *desktop) ensureCLIPreviewCache(draft domain.CLITerminalConfig) {
 func formatCLIPreviewInMemory(cfg domain.CLITerminalConfig, hosts []domain.CLITerminalHostOption, shellLabel, shellPath string) string {
 	switch cfg.Host {
 	case "", domain.CLITermHostBuiltin:
-		return fmt.Sprintf("[Built-in Ghostty VT] %s (%s)", shellLabel, shellPath)
+		return fmt.Sprintf("[Built-in terminal] %s (%s)", shellLabel, shellPath)
 	case domain.CLITermHostTern:
 		bin := strings.TrimSpace(cfg.TernPath)
 		if bin == "" {
@@ -398,22 +400,36 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 	s.ensureCLIPreviewCache(draft)
 
 	title := "CLI Terminal"
-	subtitle := "Choose the managed terminal program and shell used when launching CLI Agents and local terminals."
+	subtitle := "Choose the terminal and shell used for CLI agents and customize the built-in terminal."
 	refreshLbl := "Rescan"
 	if zh {
 		title = "CLI 终端与 Shell"
-		subtitle = "自定义 CLI 模式托管启动的终端程序（内置 Ghostty VT / Tern / Windows Terminal / WezTerm / 自定义）以及终端默认启动 Shell。"
+		subtitle = "选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。"
 		refreshLbl = "重新检测"
 	}
 	s.settingsPageHeader(c, p, title, subtitle, func() {
-		settingsGlassButton(c, p, "cli-term-refresh-btn", refreshLbl, kubai.RefreshCw(), false, s.cliTerm.loading, false, func() {
-			s.loadCLITerminalConfig(true)
-		})
+		if s.cliTerm.showAppearance {
+			settingsGlassButton(c, p, "cli-term-programs", s.trPair("Terminal & shell", "终端与 Shell"), kubai.Terminal(), false, false, false, func() {
+				s.cliTerm.showAppearance = false
+			})
+		} else {
+			settingsGlassButton(c, p, "cli-term-appearance", s.trPair("Terminal appearance", "终端外观"), kubai.SlidersHorizontal(), false, false, false, func() {
+				s.cliTerm.showAppearance = true
+			})
+			settingsGlassButton(c, p, "cli-term-refresh-btn", refreshLbl, kubai.RefreshCw(), false, s.cliTerm.loading, false, func() {
+				s.loadCLITerminalConfig(true)
+			})
+		}
 	})
 
 	if s.cliTerm.err != "" {
 		s.pushErrorToast(s.cliTerm.err)
 		s.cliTerm.err = ""
+	}
+
+	if s.cliTerm.showAppearance {
+		s.settingsTerminalAppearance(c.Key("terminal-appearance"), p)
+		return
 	}
 
 	// ── Group 1: Managed Terminal Host Program (uniform fixed-size grid, zero checkmark, instant 1-frame switch) ──
@@ -616,7 +632,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 		ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Children(func() {
 			hint := "Applies to newly created CLI Agent tabs, Local Shell tabs, and the bottom session terminal drawer."
 			if zh {
-				hint = "对 CLI 模式新建的所有 Agent 终端、本地 Shell 标签以及会话底部终端均立即生效。"
+				hint = "适用于终端模式下新建的 Agent 标签页、本地 Shell 标签页，以及会话底部的终端。"
 			}
 			ui.Text(c, hint).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 
@@ -666,7 +682,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 									dotCol = p.Accent
 								}
 								ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-								emphasizedText(c, name, 12.5, 540, txtCol, selected).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								ui.Text(c, name).FontSize(12.5).FontWeight(540).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 								if unavailable {
 									lbl := "Not found"
 									if zh {
@@ -766,7 +782,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				resetLbl := "Reset to defaults"
 				if zh {
-					resetLbl = "恢复默认（内置 Ghostty VT + 系统默认 Shell）"
+					resetLbl = "恢复默认（内置终端 + 系统默认 Shell）"
 				}
 				settingsGlassButton(c, p, "cli-term-reset-btn", resetLbl, kubai.RotateCcw(), false, false, false, func() {
 					s.saveCLITerminalConfig(domain.DefaultCLITerminalConfig())

@@ -260,25 +260,25 @@ func (s *desktop) sendDraft(id, method, run string) {
 	var skills []domain.SkillInvocation
 	var delegations []domain.AgentMention
 	var annotations []chatQuoteAnnotation
-	if method == "run.send" && len(v.attachments) > 0 {
+	if len(v.attachments) > 0 {
 		atts = append([]domain.Attachment(nil), v.attachments...)
 	}
-	if method == "run.send" && len(v.skills) > 0 {
+	if len(v.skills) > 0 {
 		skills = append([]domain.SkillInvocation(nil), v.skills...)
 	}
 	sentGen := v.delegationsGen
-	if method == "run.send" && len(v.delegations) > 0 {
+	if len(v.delegations) > 0 {
 		delegations = cloneAgentMentionsUI(v.delegations)
 	}
 	sentAnnGen := v.annotationsGen
-	if method == "run.send" && len(v.annotations) > 0 {
+	if len(v.annotations) > 0 {
 		annotations = append([]chatQuoteAnnotation(nil), v.annotations...)
 	}
 	if (text == "" && len(atts) == 0 && len(skills) == 0 && len(delegations) == 0 && len(annotations) == 0) || v.sending {
 		return
 	}
 	sendText := text
-	if method == "run.send" && len(annotations) > 0 {
+	if len(annotations) > 0 {
 		sendText = formatAnnotationsForPrompt(annotations, text)
 	}
 	s.setSettled(id, false)
@@ -291,12 +291,12 @@ func (s *desktop) sendDraft(id, method, run string) {
 			v.historyRevision++
 			v.history = append(v.history, domain.Entry{
 				Seq: seq, ID: run + "/steer-" + domain.ID()[:8], RunID: run,
-				Kind: "steer", Text: text, Status: "acknowledged",
+				Kind: "steer", Text: sendText, Skills: skills, Delegations: delegations, Attachments: atts, Status: "acknowledged",
 			})
 			v.markMessageSentWithTrajectory(messageLaunchOpts{
 				runID:       run,
 				isSteer:     true,
-				steerText:   text,
+				steerText:   sendText,
 				previewText: text,
 				originRect:  originRect,
 			})
@@ -318,24 +318,22 @@ func (s *desktop) sendDraft(id, method, run string) {
 			})
 		}
 		v.draft, v.savedDraft, v.editingDraft = "", "", false
-		if method == "run.send" {
-			if len(v.attachments) > 0 {
-				s.markComposerAttachmentsCleared("sess-"+id, true)
-			}
-			v.attachments = nil
-			v.skills = nil
-			v.delegations = nil
-			v.savedDelegations = nil
-			v.delegationsGen++
-			v.annotations = nil
-			v.annotationsPopOpen = false
-			v.activeAnnotationPinID = ""
-			v.annotationsGen++
-			v.slashMenu.manualOpen = false
-			v.slashMenu.dismissedDraft = ""
-			v.agentMentionMenu.dismissedDraft = ""
-			v.agentMentionMenu.closeChipPopovers("")
+		if len(v.attachments) > 0 {
+			s.markComposerAttachmentsCleared("sess-"+id, true)
 		}
+		v.attachments = nil
+		v.skills = nil
+		v.delegations = nil
+		v.savedDelegations = nil
+		v.delegationsGen++
+		v.annotations = nil
+		v.annotationsPopOpen = false
+		v.activeAnnotationPinID = ""
+		v.annotationsGen++
+		v.slashMenu.manualOpen = false
+		v.slashMenu.dismissedDraft = ""
+		v.agentMentionMenu.dismissedDraft = ""
+		v.agentMentionMenu.closeChipPopovers("")
 		v.list.ScrollToEnd()
 		return
 	}
@@ -345,32 +343,32 @@ func (s *desktop) sendDraft(id, method, run string) {
 	v.sending = true
 	var input any = app.TextParams{ThreadID: id, Text: sendText, Attachments: atts, Skills: skills, Delegations: delegations}
 	if method == "run.steer" {
-		input = app.SteerParams{RunID: run, Text: text}
+		input = app.SteerParams{RunID: run, Text: sendText, Attachments: atts, Skills: skills, Delegations: delegations}
 	}
 	var sent domain.Run
 	s.call(method, input, &sent, func(err error) {
 		v.sending = false
 		if err == nil {
 			v.savedDraft = ""
+			if len(v.attachments) > 0 {
+				s.markComposerAttachmentsCleared("sess-"+id, true)
+			}
+			v.attachments = nil
+			v.skills = nil
+			if v.delegationsGen == sentGen {
+				v.delegations = nil
+				v.savedDelegations = nil
+			}
+			if v.annotationsGen == sentAnnGen {
+				v.annotations = nil
+				v.annotationsPopOpen = false
+				v.activeAnnotationPinID = ""
+			}
+			v.slashMenu.manualOpen = false
+			v.slashMenu.dismissedDraft = ""
+			v.agentMentionMenu.dismissedDraft = ""
+			v.agentMentionMenu.closeChipPopovers("")
 			if method == "run.send" {
-				if len(v.attachments) > 0 {
-					s.markComposerAttachmentsCleared("sess-"+id, true)
-				}
-				v.attachments = nil
-				v.skills = nil
-				if v.delegationsGen == sentGen {
-					v.delegations = nil
-					v.savedDelegations = nil
-				}
-				if v.annotationsGen == sentAnnGen {
-					v.annotations = nil
-					v.annotationsPopOpen = false
-					v.activeAnnotationPinID = ""
-				}
-				v.slashMenu.manualOpen = false
-				v.slashMenu.dismissedDraft = ""
-				v.agentMentionMenu.dismissedDraft = ""
-				v.agentMentionMenu.closeChipPopovers("")
 				v.markMessageSentWithTrajectory(messageLaunchOpts{
 					runID:           sent.ID,
 					hasMedia:        hasMedia,
@@ -409,7 +407,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 				v.markMessageSentWithTrajectory(messageLaunchOpts{
 					runID:       run,
 					isSteer:     true,
-					steerText:   text,
+					steerText:   sendText,
 					previewText: text,
 					originRect:  originRect,
 				})
@@ -507,7 +505,7 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run, promotion app.Pro
 			v.historyRevision++
 			v.history = append(v.history, domain.Entry{
 				Seq: seq, ID: active.ID + "/steer-" + r.ID, RunID: active.ID,
-				Kind: "steer", Text: r.Input, Status: "acknowledged",
+				Kind: "steer", Text: r.Input, Skills: r.Skills, Delegations: r.Delegations, Attachments: r.Attachments, Status: "acknowledged",
 			})
 			v.list.ScrollToEnd()
 			return
@@ -735,9 +733,13 @@ func (s *desktop) selectNewModel(rt, model string) {
 	if nk := domain.ModelEffortKey(rt, effTargetModel); nk != "" {
 		s.newModelEfforts[nk] = nextEff
 	}
-	if m, ok := s.findModel(rt, s.newModel); ok {
-		if s.newServiceTier != domain.TierDefault && !m.SupportsServiceTier(s.newServiceTier) {
-			s.newServiceTier = domain.TierDefault
+	if m, ok := s.findModel(rt, s.newModel); ok && domain.RuntimeSupportsSpeed(rt) {
+		selected := s.newServiceTier
+		if selected == domain.TierDefault {
+			selected = s.runtimeSettings.ConfigFor(rt).ServiceTier
+		}
+		if !m.SupportsServiceTier(selected) {
+			s.newServiceTier = s.defaultServiceTierForModel(rt, s.newModel)
 		}
 	}
 }
@@ -969,7 +971,7 @@ func (s *desktop) sendNewSession() {
 
 	effMode := domain.EffectiveMode(s.newPermMode, cfg.Mode)
 	var tier domain.ServiceTier
-	if rt == "codex" {
+	if domain.RuntimeSupportsSpeed(rt) {
 		tier = domain.EffectiveServiceTier(s.newServiceTier, cfg.ServiceTier)
 	}
 
@@ -1287,13 +1289,13 @@ func (s *desktop) effectiveThreadEffort(t domain.Thread) domain.EffortLevel {
 
 func (s *desktop) effectiveThreadSpeed(t domain.Thread) domain.ServiceTier {
 	s.ensureSettingsInit()
-	if t.Runtime != "codex" {
+	if !domain.RuntimeSupportsSpeed(t.Runtime) {
 		return domain.TierDefault
 	}
 	if strings.TrimSpace(string(t.ServiceTier)) != "" {
 		return domain.NormalizeServiceTier(t.ServiceTier)
 	}
-	return domain.NormalizeServiceTier(s.runtimeSettings.ConfigFor("codex").ServiceTier)
+	return domain.NormalizeServiceTier(s.runtimeSettings.ConfigFor(t.Runtime).ServiceTier)
 }
 
 func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, force bool) {

@@ -54,6 +54,7 @@ func (a *Adapter) commandName(cfg domain.RuntimeConfig) string {
 type desiredConfig struct {
 	Model        string
 	Effort       domain.EffortLevel
+	ServiceTier  domain.ServiceTier
 	Mode         domain.PermissionMode
 	RequireModel bool
 }
@@ -65,10 +66,71 @@ func desiredPiConfig(t domain.Thread, cfg domain.RuntimeConfig) desiredConfig {
 	}
 	if t.Role == "title" {
 		d.Effort = domain.EffortLow
+		d.ServiceTier = domain.TierStandard
 		return d
 	}
 	d.Effort = domain.EffectiveEffort(t.Effort, cfg.Effort)
+	d.ServiceTier = domain.EffectiveServiceTier(t.ServiceTier, cfg.ServiceTier)
 	return d
+}
+
+// resolvePiTurnServiceTier resolves the concrete service tier to apply for a Pi turn.
+// Only ChatGPT/Codex (`openai-codex/*`), OpenAI (`openai/*`), and custom providers whose
+// model entry advertises speed tiers (e.g. Magpie Codex/routing models) receive fast/ultrafast.
+func resolvePiTurnServiceTier(modelID string, providers []domain.CustomModelProvider, requested domain.ServiceTier) domain.ServiceTier {
+	tier := domain.EffectiveServiceTier(requested, domain.TierStandard)
+	if tier != domain.TierFast && tier != domain.TierUltrafast {
+		return domain.TierStandard
+	}
+	if prov, entry, ok := domain.ResolveCustomModel(providers, "pi", modelID); ok {
+		if len(entry.ServiceTiers) > 0 && entry.SupportsServiceTier(tier) {
+			return tier
+		}
+		if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
+			lowEntry := strings.ToLower(strings.TrimSpace(entry.ID))
+			if strings.HasPrefix(lowEntry, "codex/") || strings.HasPrefix(lowEntry, "openai/") {
+				return tier
+			}
+		}
+		return domain.TierStandard
+	}
+	provKey, _ := splitProviderModel(modelID)
+	if strings.EqualFold(provKey, "openai-codex") || strings.EqualFold(provKey, "openai") {
+		return tier
+	}
+	return domain.TierStandard
+}
+
+func piServiceTierStatePath(workDir, threadID string) string {
+	dir := strings.TrimSpace(workDir)
+	tid := strings.TrimSpace(threadID)
+	if dir == "" || tid == "" {
+		return ""
+	}
+	h := domain.Digest([]byte(tid))
+	if len(h) > 16 {
+		h = h[:16]
+	}
+	return filepath.Join(dir, "turn-tier-"+h+".txt")
+}
+
+func writePiServiceTierState(path string, tier domain.ServiceTier) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	wire := domain.CodexWireServiceTier(tier)
+	if wire == "" {
+		wire = "default"
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(wire+"\n"), 0o600); err == nil {
+		if err := os.Rename(tmp, path); err == nil {
+			return
+		}
+		_ = os.Remove(tmp)
+	}
+	_ = os.WriteFile(path, []byte(wire+"\n"), 0o600)
 }
 
 // baseRPCArgs builds the Pi RPC command line. Session file, model, and thinking level
@@ -204,6 +266,9 @@ func (a *Adapter) Preview(t domain.Thread, cfg domain.RuntimeConfig) agent.Launc
 	if lv := mapEffortToPiThinking(d.Effort); lv != "" {
 		params["thinkingLevel"] = lv
 	}
+	if d.ServiceTier == domain.TierFast || d.ServiceTier == domain.TierUltrafast {
+		params["serviceTier"] = string(d.ServiceTier)
+	}
 	if mode != "" {
 		params["permissionMode"] = string(mode)
 	}
@@ -257,6 +322,21 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 	}
 	want := desiredPiConfig(spec.Thread, spec.Config)
 	want.RequireModel = custom
+	tierFile := ""
+	if spec.Profile != nil && spec.Thread.Role != "title" {
+		tierFile = piServiceTierStatePath(spec.Profile.WorkDir, spec.Thread.ID)
+	}
+	initTier := resolvePiTurnServiceTier(want.Model, spec.ModelProviders, want.ServiceTier)
+	if tierFile != "" {
+		writePiServiceTierState(tierFile, initTier)
+		extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_SERVICE_TIER_FILE", Value: tierFile})
+	} else if spec.Thread.Role != "title" {
+		if wire := domain.CodexWireServiceTier(initTier); wire != "" {
+			extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_SERVICE_TIER", Value: wire})
+		} else {
+			extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_SERVICE_TIER", Value: "default"})
+		}
+	}
 	if spec.Thread.Role == "subagent-readonly" {
 		extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_PERMISSION_MODE", Value: "subagent-readonly"})
 	} else if spec.Thread.Role != "title" {
@@ -325,6 +405,15 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 	cfgCancel()
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
+	}
+	activeTier := resolvePiTurnServiceTier(turn.model, spec.ModelProviders, want.ServiceTier)
+	if tierFile != "" {
+		writePiServiceTierState(tierFile, activeTier)
+	}
+	if activeTier == domain.TierFast || activeTier == domain.TierUltrafast {
+		turn.setServiceTier(activeTier)
+	} else {
+		turn.setServiceTier("")
 	}
 
 	if ref := conn.snapshot().SessionRef(); ref != "" {

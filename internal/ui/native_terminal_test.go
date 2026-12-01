@@ -1,0 +1,386 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"image/png"
+	"runtime"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"vortex/internal/domain"
+	"vortex/internal/terminal"
+)
+
+func TestNativeTerminalSidebarDocking(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language, s.prefs.BottomTab = "en", 1
+	s.prefs.ShowWorkspace, s.page = true, wsPageTerminal
+	thread := domain.Thread{ID: "thr-1", ProjectID: "proj-1"}
+	pv := s.panel(thread.ID)
+	v := &nativeTerminalView{ctx: context.Background(), panes: make(map[int]*terminalViewport),
+		splitRatios: make(map[int]float64), queue: make(chan terminalRequest, 128)}
+	pv.terminal = v
+	size := terminal.Size{Cols: 20, Rows: 8}
+	layout := &terminal.Layout{Split: 1, Ratio: 0.5, A: &terminal.Layout{Pane: 1}, B: &terminal.Layout{Pane: 2}}
+	if err := v.apply(terminal.Frame{Sequence: 1, Active: 2, Layout: layout, Panes: []terminal.PaneFrame{
+		{ID: 1, Title: "build log", Size: size}, {ID: 2, Size: size},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		p := resolvePalette("system", false, c.Preferences())
+		if s.prefs.ShowWorkspace && s.page == wsPageTerminal {
+			s.terminalPanel(c, p, thread, pv)
+		} else {
+			s.bottom(c, p, thread, false)
+		}
+	}, 620, 300)
+	tt.Frame()
+	tt.Frame()
+	for _, label := range []string{"Pane 2", "build log", "Split right", "Split below", "Close pane", "Stop terminal", "Reopen terminal"} {
+		if tt.HasText(label) {
+			t.Fatalf("sidebar contains %q", label)
+		}
+	}
+	if len(v.panes) != 1 || v.panes[2] == nil {
+		t.Fatal("hidden split was mounted in the sidebar")
+	}
+	if grid, ok := tt.Find("Terminal"); !ok || grid.Y != 36 {
+		t.Fatalf("untitled pane left a header above the grid: %+v", grid)
+	}
+	tt.Type("echo sidebar")
+	typed := false
+	for len(v.queue) > 0 {
+		r := <-v.queue
+		if r.params.Pane != 2 {
+			t.Fatalf("sidebar sent %s to hidden pane %d", r.action, r.params.Pane)
+		}
+		if r.params.Event.Text == "echo sidebar" {
+			typed = true
+		}
+	}
+	if !typed {
+		t.Fatal("sidebar input did not reach the active terminal")
+	}
+	if err := tt.Click("Move to bottom"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("build log") || !tt.HasText("Split right") || !tt.HasText("Split below") || tt.HasText("Pane 2") || tt.HasText("Stop terminal") {
+		t.Fatalf("bottom drawer did not restore the existing split: %v", tt.Texts())
+	}
+	if err := tt.Click("Terminal settings"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.settings || s.settingsTab != 9 || !s.cliTerm.showAppearance {
+		t.Fatal("toolbar did not open built-in terminal appearance")
+	}
+	// A finished active pane must never offer to restart another live pane.
+	s.settings = false
+	s.prefs.ShowWorkspace, s.page = true, wsPageTerminal
+	if err := v.apply(terminal.Frame{Sequence: 2, BaseSequence: 1, Active: 2,
+		Panes: []terminal.PaneFrame{{ID: 2, Ended: true, ExitCode: 7, Size: size}}}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Exit 7") || tt.HasText("Reopen terminal") {
+		t.Fatalf("unexpected partially exited terminal: %v", tt.Texts())
+	}
+	if err := v.apply(terminal.Frame{Sequence: 3, BaseSequence: 2, Active: 2,
+		Panes: []terminal.PaneFrame{{ID: 1, Ended: true, Size: size}}}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Reopen terminal") {
+		t.Fatal("all shells exited without a way to reopen the terminal")
+	}
+}
+
+func TestNativeTerminalReflowKeepsSelectionAndScrollAnchor(t *testing.T) {
+	run := func(col, width int, text string) terminal.Run {
+		return terminal.Run{Col: col, Width: width, Text: text}
+	}
+	old := &terminalDisplayPane{PaneFrame: terminal.PaneFrame{
+		Size: terminal.Size{Cols: 5, Rows: 2}, HistoryEnd: 2,
+		History: []terminal.Row{{ID: 10, Runs: []terminal.Run{run(0, 3, "top")}},
+			{ID: 20, Wrapped: true, WrapWidth: 4, Runs: []terminal.Run{run(0, 4, "abc ")}}},
+		Rows: []terminal.Row{{ID: 21, Wrapped: true, Runs: []terminal.Run{run(0, 2, "界"), run(2, 3, "Q  ")}},
+			{ID: 22, Runs: []terminal.Run{run(0, 2, "👩🏽‍💻"), run(2, 1, "z")}}}}}
+	next := &terminalDisplayPane{PaneFrame: terminal.PaneFrame{
+		Size: terminal.Size{Cols: 3, Rows: 2}, HistoryEnd: 4,
+		History: []terminal.Row{old.History[0],
+			{ID: 20, Wrapped: true, Runs: []terminal.Run{run(0, 3, "abc")}},
+			{ID: 31, Wrapped: true, Runs: []terminal.Run{run(0, 1, " "), run(1, 2, "界")}},
+			{ID: 32, Wrapped: true, Runs: []terminal.Run{run(0, 3, "Q  ")}}},
+		Rows: []terminal.Row{{ID: 33, Runs: old.Rows[1].Runs}, {ID: 34}}}}
+	p := terminalViewport{data: old, offset: 1, selected: true,
+		anchor: terminalPoint{20, 1}, end: terminalPoint{22, 1}, font: ui.Font{Family: "monospace"}}
+	want := "bc 界Q  👩🏽‍💻"
+	if got := p.copyText(); got != want {
+		t.Fatalf("original selection = %q", got)
+	}
+	p.update(next, p.font)
+	if got := p.copyText(); got != want || p.visibleRows()[0].ID != 20 {
+		t.Fatalf("reflow selection %q, top %d, endpoints %+v to %+v", got, p.visibleRows()[0].ID, p.anchor, p.end)
+	}
+	p.anchor, p.end = p.end, p.anchor
+	p.offset = 0
+	if got := p.copyText(); got != want {
+		t.Fatalf("backwards selection spanning off-screen history = %q", got)
+	}
+	// The same emoji took just one cell in a one-column terminal.
+	single := &terminalDisplayPane{PaneFrame: terminal.PaneFrame{
+		Size: terminal.Size{Cols: 1, Rows: 2}, Rows: []terminal.Row{
+			{ID: 99, Wrapped: true, Runs: []terminal.Run{run(0, 1, "👩🏽‍💻")}},
+			{ID: 100, Runs: []terminal.Run{run(0, 1, "z")}}}}}
+	wide := &terminalDisplayPane{PaneFrame: terminal.PaneFrame{
+		Size: terminal.Size{Cols: 3, Rows: 2}, Rows: []terminal.Row{
+			{ID: 99, Runs: old.Rows[1].Runs}, {ID: 101}}}}
+	_, at, ok := wide.reflowPoint(single, terminalPoint{100, 0})
+	if !ok || at != (terminalPoint{99, 2}) {
+		t.Fatalf("single-column remap = %+v, %t", at, ok)
+	}
+}
+
+func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v := &nativeTerminalView{
+		ctx: ctx, cancel: cancel, panes: make(map[int]*terminalViewport),
+		queue: make(chan terminalRequest, 128), splitRatios: make(map[int]float64),
+		report: func(err error) { t.Error(err) },
+	}
+	src := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	constr := color.NRGBA{R: 233, G: 12, B: 147, A: 255}
+	src.SetNRGBA(0, 0, constr)
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, src); err != nil {
+		t.Fatal(err)
+	}
+	size := terminal.Size{Cols: 28, Rows: 10, CellWidth: 8, CellHeight: 16}
+	if err := v.apply(terminal.Frame{
+		Sequence: 1, Active: 2,
+		Layout: &terminal.Layout{Split: 1, Ratio: 0.6, A: &terminal.Layout{Pane: 1}, B: &terminal.Layout{Pane: 2}},
+		Panes: []terminal.PaneFrame{
+			{ID: 1, Title: "Image pane", Size: size,
+				Rows: []terminal.Row{{ID: 1}}, GraphicsChanged: true, ImageIDs: []int64{1},
+				Images:     []terminal.Image{{ID: 1, Width: 1, Height: 1, Data: encoded.Bytes()}},
+				Placements: []terminal.Placement{{ImageID: 1, RowID: 1, Width: 1, Height: 1, Cols: 2, Rows: 2}}},
+			{ID: 2, Title: "Text pane", Size: size, Rows: []terminal.Row{
+				{ID: 7, Runs: []terminal.Run{{Col: 0, Width: 2, Text: "中"}, {Col: 2, Width: 2, Text: "👩🏽‍💻"}}},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := demoDesktop()
+	tt := ui.NewTester(func(c *ui.Context) {
+		p := resolvePalette("system", false, c.Preferences())
+		s.nativeTerminal(c, p, v, terminalWorkspace).Fill()
+	}, 640, 260)
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("Image pane") || !tt.HasText("Text pane") || len(v.panes) != 2 {
+		t.Fatalf("both panes must be rendered, got %v", tt.Texts())
+	}
+	img := tt.Image()
+	painted := false
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := 0; x < img.Bounds().Dx(); x++ {
+			c := img.RGBAAt(x, y)
+			if c.R == constr.R && c.G == constr.G && c.B == constr.B {
+				painted = true
+			}
+		}
+	}
+	if !painted {
+		pane := v.panes[1]
+		t.Fatalf("inline image pixels were not painted (terminal size %+v, image count %d)", pane.sentSize, len(pane.data.assets))
+	}
+	right := v.panes[2]
+	if runtime.GOOS == "darwin" {
+		label, _ := tt.Find("Text pane")
+		left, top := int(label.X+2*right.cellW), 29
+		colored := false
+		for y := top; y < top+int(right.cellH); y++ {
+			for x := left; x < left+int(2*right.cellW); x++ {
+				c := img.RGBAAt(x, y)
+				if int(c.R)-int(c.B) > 60 && int(c.R)-int(c.G) > 25 {
+					colored = true
+				}
+			}
+		}
+		if !colored {
+			t.Fatal("the joined emoji was not painted with its color font")
+		}
+	}
+	tt.Type("中文")
+	typed := false
+	for len(v.queue) > 0 {
+		req := <-v.queue
+		if req.action == "input" && req.params.Event.Kind == "text" {
+			typed = req.params.Pane == 2 && req.params.Event.Text == "中文"
+		}
+	}
+	if !typed {
+		t.Fatal("text input did not reach the focused pane")
+	}
+	right.selected, right.anchor, right.end = true, terminalPoint{7, 0}, terminalPoint{7, 3}
+	if got := right.copyText(); got != "中👩🏽‍💻" {
+		t.Fatalf("copied %q", got)
+	}
+	if err := v.apply(terminal.Frame{Sequence: 2, BaseSequence: 1, Active: 2,
+		Layout: &terminal.Layout{Split: 1, Vertical: true, Ratio: 0.6, A: &terminal.Layout{Pane: 1}, B: &terminal.Layout{Pane: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	a, _ := tt.Find("Image pane")
+	b, _ := tt.Find("Text pane")
+	if a.Y >= b.Y || a.X != b.X {
+		t.Fatalf("stacked panes have unexpected positions: %+v, %+v", a, b)
+	}
+	if err := v.apply(terminal.Frame{Sequence: 3, BaseSequence: 2, Active: 2,
+		Layout: &terminal.Layout{Pane: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.display.Load().panes) != 1 {
+		t.Fatal("removed split retained its viewport data")
+	}
+}
+
+func TestPagedHistoryGlyphCacheAndBoxDrawing(t *testing.T) {
+	// 1. Paged COW history shares pages across 1-line scrolls and handles non-monotonic reflow IDs.
+	var baseRows []terminal.Row
+	for i := range 200 {
+		baseRows = append(baseRows, terminal.Row{
+			ID:    int64(100 + i),
+			Index: i,
+			Runs:  []terminal.Run{{Col: 0, Width: 3, Text: "log"}},
+		})
+	}
+	pane1, err := applyTerminalPane(nil, terminal.PaneFrame{
+		ID:           1,
+		Size:         terminal.Size{Cols: 40, Rows: 10},
+		HistoryStart: 0,
+		HistoryEnd:   200,
+		History:      baseRows,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Scroll 1 line with eviction (start: 1, end: 201) -> page 1 (abs 64..127) must share pointer!
+	pane2, err := applyTerminalPane(pane1, terminal.PaneFrame{
+		ID:           1,
+		Size:         terminal.Size{Cols: 40, Rows: 10},
+		HistoryStart: 1,
+		HistoryEnd:   201,
+		History:      []terminal.Row{{ID: 300, Index: 199, Runs: []terminal.Run{{Col: 0, Width: 4, Text: "tail"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pane1.paged.pages[1] != pane2.paged.pages[1] {
+		t.Fatal("unchanged history page was not shared across COW frame patch")
+	}
+	if got := pane2.findRow(300); got != 199 {
+		t.Fatalf("findRow(300) = %d, want 199", got)
+	}
+	if got := pane2.findRow(150); got != 49 {
+		t.Fatalf("findRow(150) = %d, want 49", got)
+	}
+
+	// 2. Direct NRGBA Pix image + Procedural Box Drawing + 2-tier Glyph Cache rotation.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v := &nativeTerminalView{
+		ctx: ctx, cancel: cancel, panes: make(map[int]*terminalViewport),
+		queue: make(chan terminalRequest, 128), splitRatios: make(map[int]float64),
+	}
+	rawPix := []byte{12, 222, 98, 255}
+	size := terminal.Size{Cols: 20, Rows: 6, CellWidth: 8, CellHeight: 16}
+	if err := v.apply(terminal.Frame{
+		Sequence: 1, Active: 1, Layout: &terminal.Layout{Pane: 1},
+		Panes: []terminal.PaneFrame{{
+			ID: 1, Size: size, GraphicsChanged: true, ImageIDs: []int64{7},
+			Images:     []terminal.Image{{ID: 7, Width: 1, Height: 1, Pix: rawPix}},
+			Placements: []terminal.Placement{{ImageID: 7, RowID: 1, Width: 1, Height: 1, Cols: 2, Rows: 1}},
+			Rows: []terminal.Row{
+				{ID: 1, Index: 0},
+				{ID: 2, Index: 1, Runs: []terminal.Run{
+					{Col: 0, Width: 1, Text: "┌"},
+					{Col: 1, Width: 1, Text: "─"},
+					{Col: 2, Width: 1, Text: "┐"},
+					{Col: 3, Width: 1, Text: "█"},
+				}},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := demoDesktop()
+	tt := ui.NewTester(func(c *ui.Context) {
+		p := resolvePalette("system", false, c.Preferences())
+		s.nativeTerminal(c, p, v, terminalWorkspace).Fill()
+	}, 320, 180)
+	tt.Frame()
+	tt.Frame()
+	img := tt.Image()
+	foundDirectPix := false
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := 0; x < img.Bounds().Dx(); x++ {
+			c := img.RGBAAt(x, y)
+			if c.R == 12 && c.G == 222 && c.B == 98 {
+				foundDirectPix = true
+			}
+		}
+	}
+	if !foundDirectPix {
+		t.Fatal("direct Pix NRGBA image was not rendered without PNG encoding")
+	}
+
+	// Verify resident ASCII + hot/cold two-generation rotation preserves hot layout pointer.
+	vp := v.panes[1]
+	asciiA := vp.glyph("A", 0)
+	keepLayout := vp.glyph("persistent-header-line", 0)
+	for i := range 2100 {
+		_ = vp.glyph("transient-"+string(rune(0x4e00+(i%1000)))+"-"+string(rune('a'+(i%26))), 0)
+	}
+	if vp.glyph("A", 0) != asciiA {
+		t.Fatal("resident ASCII glyph was evicted")
+	}
+	if vp.glyph("persistent-header-line", 0) != keepLayout {
+		t.Fatal("cold-generation glyph was wiped instead of promoted back to hot")
+	}
+}
+
+func BenchmarkApplyTerminalPanePagedScrollback(b *testing.B) {
+	size := terminal.Size{Cols: 120, Rows: 40}
+	initRows := make([]terminal.Row, 4000)
+	for i := range initRows {
+		initRows[i] = terminal.Row{ID: int64(i + 1), Index: i, Runs: []terminal.Run{{Col: 0, Width: 20, Text: "01234567890123456789"}}}
+	}
+	pane, err := applyTerminalPane(nil, terminal.PaneFrame{
+		ID: 1, Size: size, HistoryStart: 0, HistoryEnd: 4000, History: initRows,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var step int64
+	for b.Loop() {
+		step++
+		pane, _ = applyTerminalPane(pane, terminal.PaneFrame{
+			ID:           1,
+			Size:         size,
+			HistoryStart: step,
+			HistoryEnd:   4000 + step,
+			History:      []terminal.Row{{ID: 4000 + step, Index: 3999, Runs: []terminal.Run{{Col: 0, Width: 8, Text: "appended"}}}},
+			Rows:         []terminal.Row{{ID: 900000 + step, Index: 39, Runs: []terminal.Run{{Col: 0, Width: 6, Text: "prompt"}}}},
+		})
+	}
+}

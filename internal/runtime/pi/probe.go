@@ -128,8 +128,28 @@ func (a *Adapter) ProbeWith(ctx context.Context, cfg domain.RuntimeConfig) agent
 			configured[strings.ToLower(domain.CustomModelQualifiedID(p.ID, m.ID))] = p.ID
 		}
 	}
+	codexBySlug := make(map[string]domain.ModelInfo, len(bridgeCfg.CodexModels))
+	for _, cm := range agent.FilterNativeCodexModels(bridgeCfg.CodexModels) {
+		codexBySlug[strings.ToLower(strings.TrimSpace(cm.ID))] = cm
+	}
 	for i := range models {
 		models[i].CustomProviderID = configured[strings.ToLower(models[i].ID)]
+		prov, slug := splitProviderModel(models[i].ID)
+		if (strings.EqualFold(prov, "openai-codex") || strings.EqualFold(prov, "openai")) && slug != "" {
+			if cm, ok := codexBySlug[strings.ToLower(slug)]; ok {
+				if models[i].ResolvedID == "" {
+					models[i].ResolvedID = cm.ID
+				}
+				if len(cm.ServiceTiers) > 0 {
+					models[i].ServiceTiers = append([]domain.ServiceTierOption(nil), cm.ServiceTiers...)
+					if cm.DefaultServiceTier != domain.TierDefault {
+						models[i].DefaultServiceTier = cm.DefaultServiceTier
+					} else if models[i].DefaultServiceTier == domain.TierDefault {
+						models[i].DefaultServiceTier = domain.TierStandard
+					}
+				}
+			}
+		}
 	}
 	info.Models = models
 	info.Commands = cmds

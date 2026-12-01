@@ -314,7 +314,7 @@ func (s *desktop) taskPipelineStrip(c *ui.Context, p palette, state domain.TaskS
 				} else {
 					bar.Background(barCol)
 				}
-				emphasizedText(c, st.label, 9.5, 480, lblCol, cur).SingleLine().Ellipsis("…")
+				ui.Text(c, st.label).FontSize(9.5).FontWeight(480).TextColor(lblCol).SingleLine().Ellipsis("…")
 			})
 		}
 	})
