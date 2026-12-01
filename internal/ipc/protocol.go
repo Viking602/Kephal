@@ -42,7 +42,7 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
-func readFrame(r io.Reader, v any) error {
+func readFrameBuf(r io.Reader, scratch *[]byte, v any) error {
 	var size [4]byte
 	if _, err := io.ReadFull(r, size[:]); err != nil {
 		return err
@@ -51,11 +51,23 @@ func readFrame(r io.Reader, v any) error {
 	if n == 0 || n > maxFrame {
 		return fmt.Errorf("IPC frame size %d is outside bounds", n)
 	}
-	b := make([]byte, n)
+	var b []byte
+	if scratch != nil && cap(*scratch) >= int(n) {
+		b = (*scratch)[:n]
+	} else {
+		b = make([]byte, n)
+		if scratch != nil {
+			*scratch = b
+		}
+	}
 	if _, err := io.ReadFull(r, b); err != nil {
 		return err
 	}
 	return json.Unmarshal(b, v)
+}
+
+func readFrame(r io.Reader, v any) error {
+	return readFrameBuf(r, nil, v)
 }
 
 func writeFrame(w io.Writer, v any) error {
@@ -68,10 +80,8 @@ func writeFrame(w io.Writer, v any) error {
 	}
 	var size [4]byte
 	binary.BigEndian.PutUint32(size[:], uint32(len(b)))
-	if _, err := w.Write(size[:]); err != nil {
-		return err
-	}
-	_, err = w.Write(b)
+	bufs := net.Buffers{size[:], b}
+	_, err = bufs.WriteTo(w)
 	return err
 }
 
@@ -116,12 +126,17 @@ func (c Client) Call(ctx context.Context, method, commandID string, params, resu
 type Handler func(context.Context, Request) (any, error)
 
 func Serve(ctx context.Context, ln net.Listener, handler Handler) error {
+	ctx, cancel := context.WithCancel(ctx)
 	defer ln.Close()
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
 	var workers sync.WaitGroup
-	defer workers.Wait()
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
 	slots := make(chan struct{}, 32)
+	streams := make(chan struct{}, 32)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -133,8 +148,9 @@ func Serve(ctx context.Context, ln net.Listener, handler Handler) error {
 		select {
 		case slots <- struct{}{}:
 			workers.Go(func() {
-				defer func() { <-slots }()
-				serveOne(ctx, conn, handler)
+				release := sync.OnceFunc(func() { <-slots })
+				defer release()
+				serveOne(ctx, conn, handler, streams, release)
 			})
 		default:
 			_ = conn.Close()
@@ -142,7 +158,7 @@ func Serve(ctx context.Context, ln net.Listener, handler Handler) error {
 	}
 }
 
-func serveOne(ctx context.Context, conn net.Conn, handler Handler) {
+func serveOne(ctx context.Context, conn net.Conn, handler Handler, streams chan struct{}, release func()) {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
@@ -156,6 +172,17 @@ func serveOne(ctx context.Context, conn net.Conn, handler Handler) {
 		res.Error = &Error{Code: "version", Message: fmt.Sprintf("IPC v%d is required", Version)}
 	} else {
 		result, err := handler(ctx, req)
+		if stream, ok := result.(Stream); ok && err == nil {
+			select {
+			case streams <- struct{}{}:
+				release()
+				defer func() { <-streams }()
+				serveStream(ctx, conn, req, stream)
+				return
+			default:
+				err = fmt.Errorf("%w: too many open terminal streams", domain.ErrConflict)
+			}
+		}
 		if err == nil {
 			res.Result, err = json.Marshal(result)
 		}
