@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const (

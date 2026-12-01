@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 )
 
 // defaultCandidates lists CLI binary names in preference order per upstream Dim channels.

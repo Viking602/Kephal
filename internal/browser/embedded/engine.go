@@ -26,8 +26,8 @@ import (
 	"time"
 	"unicode"
 
-	"vortex/internal/browser"
-	"vortex/internal/browser/policy"
+	"kephal/internal/browser"
+	"kephal/internal/browser/policy"
 )
 
 const (

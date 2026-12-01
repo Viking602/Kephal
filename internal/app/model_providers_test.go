@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
 )
 
 func TestEnrichRuntimeCatalogCodexBridgeAndCustomProviders(t *testing.T) {

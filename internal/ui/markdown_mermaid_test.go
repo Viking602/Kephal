@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"vortex/internal/workspace/webcheck"
+	"kephal/internal/workspace/webcheck"
 )
 
 func TestRenderMermaidER(t *testing.T) {

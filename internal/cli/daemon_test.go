@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/ipc"
-	agent "vortex/internal/runtime"
+	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
 )
 
 func TestStripLaunchArgs(t *testing.T) {

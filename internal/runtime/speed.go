@@ -5,7 +5,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 type speedSample struct {

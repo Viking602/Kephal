@@ -8,10 +8,11 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/store"
-	"vortex/internal/workspace"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
+	"kephal/internal/workspace"
 )
 
 // ProbeParams optionally scopes a probe RPC call to a single runtime,
@@ -207,6 +208,12 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return a.probeRuntimes(ctx, p), nil
+	case "codex.quota.reset":
+		p, err := params[agent.QuotaResetParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.resetCodexQuota(ctx, p)
 	case "runtime.commands":
 		p, err := params[RuntimeCommandsParams](req)
 		if err != nil {

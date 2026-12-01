@@ -8,9 +8,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 type messageLaunch struct {

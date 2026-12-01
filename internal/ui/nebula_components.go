@@ -4,8 +4,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/buildinfo"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/buildinfo"
+	"kephal/internal/ui/kubai"
 )
 
 // vortexSidebarBrand renders the open theme-adaptive Vortex v6 brand mark + wordmark

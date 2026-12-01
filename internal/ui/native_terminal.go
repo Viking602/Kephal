@@ -16,10 +16,10 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/app"
-	"vortex/internal/ipc"
-	"vortex/internal/terminal"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/ipc"
+	"kephal/internal/terminal"
+	"kephal/internal/ui/kubai"
 )
 
 type terminalRequest struct {
@@ -605,7 +605,14 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 	}
 	pane.update(data, v.style.font)
 	ui.Column(c.Key(fmt.Sprintf("terminal-pane-%d", id))).Basis(0).Grow(weight).MinWidth(0).MinHeight(0).Clip().Children(func() {
-		label := strings.TrimSpace(data.Title)
+		label := ""
+		if v.surface == terminalWorkspace {
+			title := strings.TrimSpace(data.Title)
+			homePath := title == "~" || strings.HasPrefix(title, "~/") || strings.HasPrefix(title, "~\\")
+			if !isAbsolutePath(title) && !homePath {
+				label = title
+			}
+		}
 		if data.Ended {
 			if label != "" {
 				label += " · "

@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/tern"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/tern"
 )
 
 type TernStatus = tern.Status

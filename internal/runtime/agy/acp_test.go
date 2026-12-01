@@ -12,8 +12,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 // The test binary doubles as a fake `agy acp` server when AKIVLI_FAKE_ACP is set.

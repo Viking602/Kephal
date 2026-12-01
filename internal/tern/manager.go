@@ -21,7 +21,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 // AgentTab describes one persistent CLI terminal pane/tab mapped to an agent or shell

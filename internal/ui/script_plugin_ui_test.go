@@ -6,7 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestScriptPluginSettingsUIAndTopbarBadge(t *testing.T) {

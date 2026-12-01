@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/browser"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/browser"
+	"kephal/internal/ipc"
 )
 
 func TestLocalHTMLRoutesToBrowser(t *testing.T) {

@@ -7,10 +7,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
-	"vortex/internal/workspace"
-	"vortex/internal/workspace/webcheck"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/workspace"
+	"kephal/internal/workspace/webcheck"
 )
 
 type BrowserParams struct {

@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 )
 
 type topToastKind int

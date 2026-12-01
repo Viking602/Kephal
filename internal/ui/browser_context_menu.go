@@ -3,11 +3,11 @@ package ui
 import (
 	"fmt"
 
-	"vortex/internal/app"
-	"vortex/internal/browser"
-	"vortex/internal/browser/policy"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/browser"
+	"kephal/internal/browser/policy"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 
 	"github.com/egoist/mygo/ui"
 )

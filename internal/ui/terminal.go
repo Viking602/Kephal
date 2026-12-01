@@ -1,24 +1,37 @@
 package ui
 
 import (
+	"context"
+	"time"
+
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 func (s *desktop) openTerminal(id string) {
 	pv := s.panel(id)
+	if pv.terminalClosing {
+		pv.terminalOpenAfterClose = true
+		if !pv.terminalBusy {
+			s.stopTerminal(id, pv)
+		}
+		return
+	}
 	if pv.terminalBusy || (pv.terminal != nil && !pv.terminal.allExited()) || s.ctx == nil {
 		return
 	}
 	pv.terminalBusy = true
 	pv.terminalIssue = ""
 	reopen := pv.terminal != nil
-	token := domain.ID()
+	if pv.terminalAttachment == "" {
+		pv.terminalAttachment = domain.ID()
+	}
+	token := pv.terminalAttachment
 	go func() {
 		params := func(control app.TerminalControl) any {
 			return app.TerminalParams{ThreadID: id, Attachment: token, Reopen: reopen && control.Protocol != 0, TerminalControl: control}
@@ -32,24 +45,84 @@ func (s *desktop) openTerminal(id string) {
 				}
 			})
 		})
-		s.post(func() {
-			pv.terminalBusy = false
-			if err != nil {
-				s.pushErrorToast(err.Error())
-				return
-			}
-			if pv.terminal != nil {
-				pv.terminal.Close()
-			}
-			pv.terminal = view
-			view.start()
-		})
+		s.post(func() { s.finishOpenTerminal(id, pv, view, err) })
 	}()
+}
+
+func (s *desktop) finishOpenTerminal(id string, pv *panelView, view *nativeTerminalView, err error) {
+	pv.terminalBusy = false
+	if pv.terminalClosing || s.panels[id] != pv {
+		if view != nil {
+			view.Close()
+		}
+		s.stopTerminal(id, pv)
+		return
+	}
+	if err != nil {
+		s.pushErrorToast(err.Error())
+		return
+	}
+	if pv.terminal != nil {
+		pv.terminal.Close()
+	}
+	pv.terminal = view
+	view.start()
+}
+
+func (s *desktop) closeTerminal(id string) {
+	pv := s.panel(id)
+	pv.terminalCloseGeneration++
+	pv.terminalOpenAfterClose = false
+	pv.terminalClosing = true
+	pv.terminalIssue = ""
+	if pv.terminal != nil {
+		pv.terminal.Close()
+		pv.terminal = nil
+	}
+	// An in-flight attach still owns this token. Stop it when its result arrives.
+	if !pv.terminalBusy {
+		s.stopTerminal(id, pv)
+	}
+}
+
+func (s *desktop) stopTerminal(id string, pv *panelView) {
+	attachment := pv.terminalAttachment
+	if attachment == "" || s.ctx == nil {
+		s.finishCloseTerminal(id, pv, nil)
+		return
+	}
+	pv.terminalBusy = true
+	go func() {
+		var err error
+		if local := s.localApp(); local != nil {
+			err = local.StopThreadTerminal(id, attachment)
+		} else {
+			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			defer cancel()
+			err = s.client.Call(ctx, "terminal.stop", "", app.TerminalParams{ThreadID: id, Attachment: attachment}, nil)
+		}
+		s.post(func() { s.finishCloseTerminal(id, pv, err) })
+	}()
+}
+
+func (s *desktop) finishCloseTerminal(id string, pv *panelView, err error) {
+	pv.terminalBusy = false
+	if err != nil && !isIPCNotFound(err) {
+		s.pushErrorToast(err.Error())
+		return
+	}
+	pv.terminalAttachment = ""
+	pv.terminalClosing = false
+	reopen := pv.terminalOpenAfterClose
+	pv.terminalOpenAfterClose = false
+	if reopen && s.panels[id] == pv {
+		s.openTerminal(id)
+	}
 }
 
 func (s *desktop) tryAttachTerminal(id string) {
 	pv := s.panel(id)
-	if pv.terminal != nil || pv.terminalBusy || s.ctx == nil {
+	if pv.terminal != nil || pv.terminalBusy || pv.terminalClosing || s.ctx == nil {
 		return
 	}
 	if local := s.localApp(); local != nil {
@@ -58,11 +131,16 @@ func (s *desktop) tryAttachTerminal(id string) {
 		}
 		return
 	}
+	generation := pv.terminalCloseGeneration
 	go func() {
 		var exists bool
 		err := s.client.Call(s.ctx, "terminal.status", "", app.TerminalParams{ThreadID: id}, &exists)
 		if err == nil && exists {
-			s.post(func() { s.openTerminal(id) })
+			s.post(func() {
+				if s.panels[id] == pv && pv.terminalCloseGeneration == generation && !pv.terminalClosing {
+					s.openTerminal(id)
+				}
+			})
 		}
 	}()
 }
@@ -70,7 +148,7 @@ func (s *desktop) tryAttachTerminal(id string) {
 func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool) {
 	pv := s.panel(t.ID)
 	container := ui.Column(c.Key("bottom-"+t.ID)).FillWidth().MinHeight(0).
-		Background(p.Sidebar).BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder)
+		BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder)
 	if !compact {
 		container.Fill()
 	}
@@ -113,15 +191,26 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 			ui.Spacer(c)
 
 			if s.prefs.BottomTab == 1 {
-				s.terminalToolbarActions(c, p, t.ID, pv)
+				s.terminalToolbarActions(c, p, t.ID, pv, false)
 			}
 			if !compact {
-				toolbarIconBtn(c, p, "toggle-checks", s.tr("Hide"), "mod+j", kubai.X(), false, false).
-					OnClick(func() { s.prefs.ShowChecks = false })
+				closeTip, closeHotkey := s.tr("Hide"), "mod+j"
+				ownsTerminal := s.prefs.BottomTab == 1 && !(s.prefs.ShowWorkspace && s.page == wsPageTerminal)
+				if ownsTerminal {
+					closeTip, closeHotkey = s.trPair("Close terminal", "关闭终端"), ""
+				}
+				toolbarIconBtn(c, p, "toggle-checks", closeTip, closeHotkey, kubai.X(), false, false).
+					OnClick(func() {
+						if ownsTerminal {
+							s.closeTerminal(t.ID)
+						}
+						s.prefs.ShowChecks = false
+					})
 			}
 		})
 
 		if s.prefs.BottomTab == 0 {
+			container.Background(p.Sidebar)
 			s.checkBar(c, p, t)
 			return
 		}
@@ -134,7 +223,8 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 		// Prevent mounting a single terminal view in both the bottom drawer and
 		// the right workspace panel simultaneously (which would fight over PTY resize).
 		if s.prefs.ShowWorkspace && s.page == wsPageTerminal {
-			ui.Column(c.Key("bottom-terminal-docked-right")).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).Background(p.TerminalBg).Children(func() {
+			ui.Column(c.Key("bottom-terminal-docked-right")).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).
+				Background(s.prefs.TerminalAppearance.resolve(p).backdrop).Children(func() {
 				ui.Icon(c, kubai.SquareTerminal()).FontSize(20).TextColor(p.TextSubtle)
 				ui.Text(c, s.tr("Terminal is open in the right panel.")).FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
 				lobeBtn(c, p, "bottom-terminal-reclaim", s.tr("Move to bottom"), btnOpts{
@@ -142,12 +232,7 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 					Size:    ltheme.Small,
 					Icon:    kubai.PanelBottom(),
 				}).OnClick(func() {
-					s.closeWorkspaceTab(wsPageTerminal)
-					s.prefs.ShowChecks = true
-					s.prefs.BottomTab = 1
-					if t.ID != "" {
-						s.tryAttachTerminal(t.ID)
-					}
+					s.moveTerminalToBottom(t.ID)
 				})
 			})
 			return
@@ -157,18 +242,31 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 	})
 }
 
-func (s *desktop) terminalToolbarActions(c *ui.Context, p palette, threadID string, pv *panelView) {
+func (s *desktop) terminalToolbarActions(c *ui.Context, p palette, threadID string, pv *panelView, compact bool) {
+	iconButton := toolbarIconBtn
+	if compact {
+		iconButton = sidebarIconBtn
+	}
 	if pv.terminal != nil && pv.terminal.allExited() {
-		toolbarIconBtn(c, p, "terminal-reopen", s.trPair("Reopen terminal", "重新打开终端"), "", kubai.RotateCcw(), false, pv.terminalBusy).
+		iconButton(c, p, "terminal-reopen", s.trPair("Reopen terminal", "重新打开终端"), "", kubai.RotateCcw(), false, pv.terminalBusy).
 			OnClick(func() { s.openTerminal(threadID) })
 	}
-	toolbarIconBtn(c, p, "terminal-settings", s.trPair("Terminal settings", "终端设置"), "", kubai.SlidersHorizontal(), false, false).
+	iconButton(c, p, "terminal-settings", s.trPair("Terminal settings", "终端设置"), "", kubai.SlidersHorizontal(), false, false).
 		OnClick(s.openTerminalAppearance)
 }
 
 func (s *desktop) openTerminalAppearance() {
 	s.openSettings(9, "")
 	s.cliTerm.showAppearance = true
+}
+
+func (s *desktop) moveTerminalToBottom(threadID string) {
+	s.removeWorkspaceTab(wsPageTerminal)
+	s.prefs.ShowChecks = true
+	s.prefs.BottomTab = 1
+	if threadID != "" {
+		s.tryAttachTerminal(threadID)
+	}
 }
 
 func (s *desktop) terminalBody(c *ui.Context, p palette, t domain.Thread, pv *panelView, viewKey string, compact bool, surface terminalSurface) {
@@ -216,35 +314,34 @@ func (s *desktop) terminalPanel(c *ui.Context, p palette, t domain.Thread, pv *p
 		s.pushErrorToast(pv.terminalIssue)
 		pv.terminalIssue = ""
 	}
-	proj := s.projectFor(t.ProjectID)
+	branch := displayThreadBranch(t, s.projectFor(t.ProjectID))
 	ui.Column(c.Key("ws-terminal-panel-" + t.ID)).Fill().Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-		ui.Row(c.Key("ws-terminal-header")).FillWidth().Height(36).Padding(0, 12).Gap(8).
-			AlignItems(ui.Center).Shrink(0).
-			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).Children(func() {
-			if branch := displayThreadBranch(t, proj); branch != "" {
-				pill := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center)
-				if p.Nebula {
-					pill.Background(p.Surface).Border(1, p.BorderSubtle)
-				}
-				pill.Children(func() {
-					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Accent)
-					ui.Text(c, branch).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(180)
+		workspaceToolbar(c.Key("ws-terminal-header"), p).Children(func() {
+			if branch != "" {
+				ui.Row(c.Key("ws-terminal-branch")).Height(22).MaxWidth(156).MinWidth(0).
+					Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).
+					Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
+					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Accent).Shrink(0)
+					ui.Text(c, branch).Font(p.CodeFont).FontSize(11).TextColor(p.Text).
+						SingleLine().Ellipsis("…").MinWidth(0)
 				})
 			}
 			if pv.terminal != nil {
-				feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeSuccess, Text: s.tr("Attached")}, nil).FontSize(11).AlignSelf(ui.Center)
+				status, dot := s.tr("Attached"), p.Success
+				if pv.terminal.allExited() {
+					status, dot = s.trPair("Exited", "已退出"), p.TextSubtle
+				}
+				ui.Row(c.Key("ws-terminal-status")).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Box(c).Size(5, 5).Radius(2.5).Background(dot).Shrink(0)
+					ui.Text(c, status).FontSize(11).TextColor(p.TextMuted).SingleLine()
+				})
 			}
 			ui.Spacer(c)
-			s.terminalToolbarActions(c, p, t.ID, pv)
-			toolbarIconBtn(c, p, "ws-terminal-move-bottom", s.tr("Move to bottom"), "", kubai.PanelBottom(), false, false).
-				OnClick(func() {
-					s.closeWorkspaceTab(wsPageTerminal)
-					s.prefs.ShowChecks = true
-					s.prefs.BottomTab = 1
-					if t.ID != "" {
-						s.tryAttachTerminal(t.ID)
-					}
-				})
+			workspaceToolbarActions(c.Key("ws-terminal-actions"), p).Children(func() {
+				s.terminalToolbarActions(c, p, t.ID, pv, true)
+				sidebarIconBtn(c, p, "ws-terminal-move-bottom", s.tr("Move to bottom"), "", kubai.PanelBottom(), false, false).
+					OnClick(func() { s.moveTerminalToBottom(t.ID) })
+			})
 		})
 
 		s.terminalBody(c, p, t, pv, "ws-terminal-view-"+t.ID, false, terminalSidebar)

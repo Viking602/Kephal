@@ -3,7 +3,7 @@ package ui
 import (
 	"testing"
 
-	"vortex/internal/browser"
+	"kephal/internal/browser"
 
 	"github.com/egoist/mygo/ui"
 )

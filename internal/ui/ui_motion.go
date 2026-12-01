@@ -6,7 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 )
 
 const (

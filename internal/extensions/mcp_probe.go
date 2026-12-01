@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

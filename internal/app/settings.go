@@ -14,14 +14,14 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/agy"
-	"vortex/internal/runtime/claude"
-	"vortex/internal/runtime/codex"
-	"vortex/internal/runtime/dim"
-	"vortex/internal/runtime/pi"
+	"kephal/internal/domain"
+	"kephal/internal/extensions"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/agy"
+	"kephal/internal/runtime/claude"
+	"kephal/internal/runtime/codex"
+	"kephal/internal/runtime/dim"
+	"kephal/internal/runtime/pi"
 )
 
 const settingsFileName = "settings.json"
@@ -342,6 +342,11 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 	}
 	cfgHash := probeConfigHash(rt, cfg)
 	a.probeMu.Lock()
+	if rt == "codex" && a.codexQuotaReset != nil && a.codexQuotaReset.configHash == cfgHash {
+		reset := a.codexQuotaReset
+		a.probeMu.Unlock()
+		return a.waitForProbeCall(ctx, rt, cfgHash, reset)
+	}
 	if !force && !needQuota {
 		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash && !runtimeQuotaIncomplete(rt, entry.info) {
 			ttl := probeFreshTTL
@@ -489,6 +494,12 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 	cfgHash := probeConfigHash(rt, cfg)
 
 	a.probeMu.Lock()
+	if rt == "codex" && a.codexQuotaReset != nil && a.codexQuotaReset.configHash == cfgHash {
+		reset := a.codexQuotaReset
+		a.probeMu.Unlock()
+		info := a.waitForProbeCall(ctx, rt, cfgHash, reset)
+		return info, hasQuotaData(info.Quota) && info.Quota.Note == "", info.Account != nil && !info.Account.LoggedIn
+	}
 	entry, hasCache := a.probeCache[rt]
 	hasCatalog := hasCache && entry.configHash == cfgHash && entry.info.Available && len(entry.info.Models) > 0
 	if !supportsQuotaOnly || !hasCatalog {
@@ -710,6 +721,10 @@ func (a *App) recordLiveQuota(rt string, incoming agent.QuotaInfo) {
 	cfgHash := probeConfigHash(rt, settings.ConfigFor(rt))
 
 	a.probeMu.Lock()
+	if rt == "codex" && a.codexQuotaReset != nil && a.codexQuotaReset.configHash == cfgHash {
+		a.probeMu.Unlock()
+		return
+	}
 	if a.probeCache == nil {
 		a.probeCache = make(map[string]cachedProbe)
 	}

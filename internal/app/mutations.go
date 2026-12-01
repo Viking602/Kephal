@@ -9,10 +9,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/store"
-	"vortex/internal/workspace"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/store"
+	"kephal/internal/workspace"
 )
 
 func (a *App) handleProjectClone(ctx context.Context, req ipc.Request) (any, error) {

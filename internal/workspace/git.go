@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
 )
 
 const gitOutputLimit = 6 << 20

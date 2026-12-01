@@ -16,7 +16,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moejs"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const (

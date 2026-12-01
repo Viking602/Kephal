@@ -11,9 +11,9 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 const workspaceMCPInstructions = `Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:

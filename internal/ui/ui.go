@@ -21,13 +21,13 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
-	"vortex/internal/app"
-	"vortex/internal/buildinfo"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/workspace"
+	"kephal/internal/app"
+	"kephal/internal/buildinfo"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/workspace"
 )
 
 const (
@@ -315,6 +315,9 @@ type panelView struct {
 	terminal                                   *nativeTerminalView
 	terminalIssue                              string
 	terminalBusy                               bool
+	terminalAttachment                         string
+	terminalClosing, terminalOpenAfterClose    bool
+	terminalCloseGeneration                    uint64
 	browser                                    browserView
 	gh                                         ghPanelState
 }
@@ -389,12 +392,15 @@ type desktop struct {
 	confirmLabel                 string
 	confirmPath                  string
 	confirmAction                string
+	confirmIcon                  *ui.SVG
 	confirm                      func()
 	settings                     bool
 	settingsTab                  int
 	settingsPageAnim             settingsRevealAnim
 	settingsSubAnim              settingsRevealAnim
 	settingsQuotaEntered         time.Time
+	codexQuotaReset              codexQuotaResetView
+	codexQuotaResetPicker        codexQuotaResetPicker
 	settingsRuntime              string
 	settingsRuntimeQuery         string
 	settingsRuntimePopOpen       bool

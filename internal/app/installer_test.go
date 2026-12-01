@@ -14,10 +14,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
 )
 
 func TestInAppInstallerLifecycle(t *testing.T) {

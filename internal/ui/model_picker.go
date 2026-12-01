@@ -6,12 +6,12 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
+	"kephal/internal/app"
+	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )

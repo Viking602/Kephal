@@ -10,9 +10,9 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 func TestStreamPacerBackgroundStallAndResumeSnapsWithoutCatchUp(t *testing.T) {

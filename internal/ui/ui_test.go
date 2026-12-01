@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
-	"vortex/internal/workspace"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/workspace"
 
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
@@ -2915,8 +2915,11 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	codexNoAcc.Account = nil
 	s.probes["codex"] = codexNoAcc
 	tt.Frame()
-	if !tt.HasText("已登录 · ChatGPT 账号") {
+	if !tt.HasText("ChatGPT 账号") || !tt.HasText("每周额度") {
 		t.Fatalf("expected fallback signed-in account row when Account is nil alongside quota buckets, texts=%v", tt.Texts())
+	}
+	if btn, ok := tt.AccessByRole(ui.RoleButton, "可用重置 ×3"); !ok || !btn.Disabled {
+		t.Fatal("reset credits without account identity should remain read-only")
 	}
 	s.probes["codex"] = codexInfo
 	s.openSettings(1, "agy")

@@ -6,12 +6,12 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 )
 
 func sidebarRowTransition(p palette, reduceMotion bool) ui.ElementTransition {

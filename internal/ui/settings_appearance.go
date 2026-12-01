@@ -11,8 +11,8 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 // Tab 0: General & Appearance (miniature window previews + flat theme swatches + flat hairline rows)

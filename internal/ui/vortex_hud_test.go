@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 
 	"github.com/egoist/mygo/ui"
 )

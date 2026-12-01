@@ -15,10 +15,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/stdio"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/stdio"
 )
 
 type Adapter struct {
@@ -569,6 +569,13 @@ func parseCodexRateLimits(raw json.RawMessage) (*agent.QuotaInfo, string) {
 		RateLimitsByLimitID map[string]*codexRateLimitSnap `json:"rateLimitsByLimitId"`
 		ResetCredits        *struct {
 			AvailableCount int `json:"availableCount"`
+			Credits        []struct {
+				ID        string `json:"id"`
+				Title     string `json:"title"`
+				Status    string `json:"status"`
+				GrantedAt int64  `json:"grantedAt"`
+				ExpiresAt int64  `json:"expiresAt"`
+			} `json:"credits"`
 		} `json:"rateLimitResetCredits"`
 	}
 	if json.Unmarshal(raw, &resp) != nil {
@@ -645,11 +652,26 @@ func parseCodexRateLimits(raw json.RawMessage) (*agent.QuotaInfo, string) {
 		}
 		appendSnap(snap, group)
 	}
-	if resp.ResetCredits != nil && resp.ResetCredits.AvailableCount > 0 {
-		quota.ResetCredits = resp.ResetCredits.AvailableCount
+	if resp.ResetCredits != nil {
+		quota.ResetCredits = max(0, resp.ResetCredits.AvailableCount)
+		quota.ResetCreditsKnown = true
+		seen := make(map[string]struct{}, len(resp.ResetCredits.Credits))
+		for _, entry := range resp.ResetCredits.Credits {
+			if strings.TrimSpace(entry.ID) == "" {
+				continue
+			}
+			if _, exists := seen[entry.ID]; exists {
+				continue
+			}
+			seen[entry.ID] = struct{}{}
+			quota.ResetCards = append(quota.ResetCards, agent.QuotaResetCredit{
+				ID: entry.ID, Title: entry.Title, Status: entry.Status,
+				GrantedAt: entry.GrantedAt, ExpiresAt: entry.ExpiresAt,
+			})
+		}
 	}
 
-	if len(quota.Buckets) == 0 && quota.Credits == "" && !quota.Unlimited && quota.ResetCredits == 0 {
+	if len(quota.Buckets) == 0 && quota.Credits == "" && !quota.Unlimited && !quota.ResetCreditsKnown {
 		return nil, planType
 	}
 	return quota, planType

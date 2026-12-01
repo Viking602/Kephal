@@ -9,9 +9,9 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 )
 
 type collabAgentState struct {

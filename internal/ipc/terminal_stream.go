@@ -10,7 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 // Stream is a handler result for a long-lived sequence of responses to a

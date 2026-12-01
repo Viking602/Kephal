@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 // ============================================================================
@@ -757,7 +757,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 									ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
 										FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0)
 								})
-								animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), enterAt, time.Duration(bi)*45*time.Millisecond, barCol, trackCol)
+								animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), enterAt, time.Duration(bi)*45*time.Millisecond, barCol, trackCol, reduceMotion)
 							})
 						}
 						if item.Credits != "" || item.ResetCredits > 0 {

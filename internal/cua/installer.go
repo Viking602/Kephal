@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const (

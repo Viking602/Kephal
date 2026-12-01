@@ -11,8 +11,8 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
 )
 
 // ResolvedShell describes a concrete shell binary and its command syntax dialect.

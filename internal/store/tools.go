@@ -3,7 +3,7 @@ package store
 import (
 	"fmt"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func (c *Command) SendNote(run domain.Run, t domain.Task, target, body string) (domain.Entry, error) {

@@ -15,9 +15,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/app"
-	"vortex/internal/browser"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/browser"
+	"kephal/internal/ipc"
 )
 
 func saveOptionalBrowserShot(t *testing.T, tester *ui.Tester, name string) {

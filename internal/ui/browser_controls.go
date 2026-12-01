@@ -1,7 +1,7 @@
 package ui
 
 import (
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"

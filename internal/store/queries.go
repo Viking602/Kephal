@@ -10,7 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func (s *Store) Events(ctx context.Context, after int64) ([]domain.Event, error) {

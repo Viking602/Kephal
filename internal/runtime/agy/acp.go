@@ -11,10 +11,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/streamjson"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/streamjson"
 )
 
 // TransportEnv selects how Vortex talks to AGY. The default is the ACP server

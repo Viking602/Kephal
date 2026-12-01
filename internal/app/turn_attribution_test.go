@@ -14,10 +14,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
 )
 
 func initSharedGitRepo(t *testing.T, dir string) {
@@ -353,7 +353,7 @@ func TestSharedWorkspaceTurnChangesAttribution(t *testing.T) {
 		// Simulate Claude's streaming Bash (`go test ./...`) including non-JSON tool_result.
 		_ = sink.Update(agent.Update{ID: "t-bash", Kind: "tool", Title: "Bash", Text: "", Status: "inProgress"})
 		_ = sink.Update(agent.Update{ID: "t-bash", Kind: "tool", Title: "Bash", Text: `{"command":"go test ./..."}`, Status: "inProgress"})
-		_ = sink.Update(agent.Update{ID: "t-bash", Kind: "tool", Title: "", Text: "ok vortex/internal/app 0.2s", Status: "completed"})
+		_ = sink.Update(agent.Update{ID: "t-bash", Kind: "tool", Title: "", Text: "ok kephal/internal/app 0.2s", Status: "completed"})
 		wg3.Done()
 		<-bothEdited
 		_ = sink.Update(agent.Update{ID: "reply-b3", Kind: "assistant", Text: "done b3", Status: "completed"})

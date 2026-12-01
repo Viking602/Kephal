@@ -10,7 +10,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 )
 
 func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool) {

@@ -12,9 +12,9 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
-	"vortex/internal/workspace"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/workspace"
 )
 
 func (a *App) reviewPrompt(r domain.Run, artifact domain.Artifact) (string, error) {

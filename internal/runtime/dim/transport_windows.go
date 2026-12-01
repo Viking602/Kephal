@@ -19,7 +19,7 @@ import (
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 
-	"vortex/internal/platform"
+	"kephal/internal/platform"
 )
 
 const (

@@ -8,10 +8,10 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vortex/internal/app"
-	bAgent "vortex/internal/browser/agent"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	bAgent "kephal/internal/browser/agent"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 type browserListToolsInput struct {

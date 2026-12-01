@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/domain"
-	"vortex/internal/platform"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
 )
 
 // Additional V1 Breathing Trace tool categories (tool-calls-v3 §5.3).

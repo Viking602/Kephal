@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"vortex/internal/browser/policy"
+	"kephal/internal/browser/policy"
 )
 
 type Bookmark struct {

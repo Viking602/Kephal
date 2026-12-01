@@ -12,8 +12,8 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/code"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/domain"
-	"vortex/internal/platform"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
 )
 
 type inlineDiffLineKind uint8

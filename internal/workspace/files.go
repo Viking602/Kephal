@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const MaxFile = 512 << 10

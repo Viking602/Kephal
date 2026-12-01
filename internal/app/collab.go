@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 )
 
 const (

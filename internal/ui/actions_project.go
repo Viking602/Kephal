@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
+	"kephal/internal/app"
+	"kephal/internal/domain"
 )
 
 func (s *desktop) pickProject() {

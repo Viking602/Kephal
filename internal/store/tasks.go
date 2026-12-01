@@ -8,7 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func (s *Store) Task(id string) (domain.Task, error) {

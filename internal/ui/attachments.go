@@ -17,11 +17,11 @@ import (
 	"sync"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	_ "golang.org/x/image/webp"

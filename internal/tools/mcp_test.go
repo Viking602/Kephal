@@ -10,9 +10,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 func TestClampSubagentTotalTimeout(t *testing.T) {

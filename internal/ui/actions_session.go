@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 func (s *desktop) triggerContentReveal(dir float32) {

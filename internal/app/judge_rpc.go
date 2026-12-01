@@ -3,9 +3,9 @@ package app
 import (
 	"context"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/judge"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/judge"
 )
 
 type JudgeHealth = judge.HealthStatus

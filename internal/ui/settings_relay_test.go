@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/domain"
-	"vortex/internal/relay"
+	"kephal/internal/domain"
+	"kephal/internal/relay"
 )
 
 func TestSettingsRelayPageRendersHostPairingQRAndPeerClient(t *testing.T) {

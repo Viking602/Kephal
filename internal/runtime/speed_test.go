@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestSpeedTrackerExcludesToolPausesAndUpdatesAcrossSteps(t *testing.T) {

@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
 	"github.com/chromedp/cdproto/network"
 	cdpruntime "github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"

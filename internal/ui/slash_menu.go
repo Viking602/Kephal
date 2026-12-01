@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"strings"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 

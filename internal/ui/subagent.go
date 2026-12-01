@@ -9,12 +9,12 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 type subagentAction string

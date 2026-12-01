@@ -10,7 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/runtime/stdio"
+	"kephal/internal/runtime/stdio"
 )
 
 type rpcError struct {

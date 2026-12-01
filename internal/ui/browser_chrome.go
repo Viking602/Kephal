@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/browser"
-	"vortex/internal/browser/policy"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/browser"
+	"kephal/internal/browser/policy"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -419,7 +419,7 @@ func (s *desktop) closeBrowserTab(threadID string, v *browserView, tabID uint64)
 			inWorkspace := found && t.ID == threadID
 			wasSelected := inWorkspace && s.page == wsPageBrowser && v.activeTabID == tabID
 			if inWorkspace && len(v.tabs) == 0 && v.openingTabs == 0 {
-				s.closeWorkspaceTab(wsPageBrowser)
+				s.removeWorkspaceTab(wsPageBrowser)
 			}
 			if v.activeTabID == tabID {
 				v.activeTabID = 0

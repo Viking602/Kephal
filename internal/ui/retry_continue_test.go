@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestFailedTurnShowsContinueAndRetryAndRetryDiagnostics(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"os/exec"
 	"runtime"
 
-	"vortex/internal/browser/policy"
+	"kephal/internal/browser/policy"
 )
 
 // OpenChrome opens a desktop Chrome window on an explicit user action. Passing

@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/app"
-	"vortex/internal/domain"
+	"kephal/internal/app"
+	"kephal/internal/domain"
 )
 
 type relayUIState struct {

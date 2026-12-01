@@ -13,18 +13,18 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
+	"kephal/internal/buildinfo"
+	"kephal/internal/ipc"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/agy"
+	"kephal/internal/runtime/claude"
+	"kephal/internal/runtime/codex"
+	"kephal/internal/runtime/dim"
+	"kephal/internal/runtime/pi"
+	"kephal/internal/tools"
+	"kephal/internal/ui"
 	cefentry "vortex-browser-engine/entry"
-	"vortex/internal/buildinfo"
-	"vortex/internal/ipc"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/agy"
-	"vortex/internal/runtime/claude"
-	"vortex/internal/runtime/codex"
-	"vortex/internal/runtime/dim"
-	"vortex/internal/runtime/pi"
-	"vortex/internal/tools"
-	"vortex/internal/ui"
 )
 
 // Run parses CLI arguments and dispatches to the requested application mode

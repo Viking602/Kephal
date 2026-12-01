@@ -5,10 +5,10 @@ import (
 	"os"
 	"runtime"
 
+	"kephal/internal/buildinfo"
+	"kephal/internal/cli"
+	"kephal/internal/platform"
 	cefentry "vortex-browser-engine/entry"
-	"vortex/internal/buildinfo"
-	"vortex/internal/cli"
-	"vortex/internal/platform"
 )
 
 func init() {

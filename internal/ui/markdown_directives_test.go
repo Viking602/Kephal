@@ -7,8 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
+	"kephal/internal/app"
+	"kephal/internal/domain"
 
 	"github.com/egoist/mygo/ui"
 )

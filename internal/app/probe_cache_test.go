@@ -11,9 +11,9 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
 )
 
 type slowCountingProbeAdapter struct {

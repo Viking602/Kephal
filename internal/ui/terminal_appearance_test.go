@@ -10,7 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/terminal"
+	"kephal/internal/terminal"
 )
 
 func TestNativeTerminalAppearanceSettings(t *testing.T) {
@@ -180,5 +180,70 @@ func TestNativeTerminalAppearanceRendering(t *testing.T) {
 	}
 	if !glyphVisible {
 		t.Fatal("a fully opaque block cursor concealed the glyph underneath")
+	}
+}
+
+func TestBottomTerminalUsesAppearanceBackdrop(t *testing.T) {
+	const width, height = 520, 230
+	for _, mode := range []struct {
+		name  string
+		dark  bool
+		under ui.Color
+	}{
+		{"light", false, ui.Hex("#BCD0DD")},
+		{"dark", true, ui.Hex("#344260")},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			s := demoDesktop()
+			thread, ok := s.current()
+			if !ok {
+				t.Fatal("missing test thread")
+			}
+			pv := s.panel(thread.ID)
+			v := &nativeTerminalView{ctx: context.Background(), queue: make(chan terminalRequest, 64), panes: make(map[int]*terminalViewport)}
+			if err := v.apply(terminal.Frame{
+				Sequence: 1, Active: 1, Layout: &terminal.Layout{Pane: 1},
+				Panes: []terminal.PaneFrame{{ID: 1, Size: terminal.Size{Rows: 8, Cols: 60},
+					Rows: []terminal.Row{{ID: 1, Runs: []terminal.Run{
+						{Text: "Terminal output", Width: 15},
+					}}},
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p := resolvePalette("spring-missive", mode.dark, ui.Preferences{})
+			pv.terminal = v
+			a := &s.prefs.TerminalAppearance
+			tt := ui.NewTester(func(c *ui.Context) {
+				c.SetTheme(themeConfigFor("spring-missive").Theme(mode.dark))
+				ui.Row(c).Fill().Background(mode.under).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() { s.bottom(c, p, thread, false) })
+					ui.Box(c).Width(10).FillHeight().Shrink(0).Background(a.resolve(p).backdrop)
+				})
+			}, width, height)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			s.prefs.BottomTab = 0
+			tt.Frame()
+			s.prefs.BottomTab = 1
+			s.page = wsPageTerminal
+			for _, state := range []string{"attached", "docked", "empty"} {
+				s.prefs.ShowWorkspace = state == "docked"
+				if state == "empty" {
+					pv.terminal = nil
+				}
+				for _, percent := range []int{0, 81, 100} {
+					a.BackgroundTransparency = terminalPercent{Set: true, Value: percent}
+					tt.Frame()
+					shot := tt.Image()
+					actual, reference := shot.RGBAAt(12, height-15), shot.RGBAAt(width-5, height-15)
+					if actual != reference {
+						t.Errorf("%s at %d%% composited over the wrong background: got %v, expected %v", state, percent, actual, reference)
+					}
+					if state == "attached" && percent == 81 {
+						saveShotIfRequested(t, "bottom-terminal-81-"+mode.name, shot)
+					}
+				}
+			}
+		})
 	}
 }

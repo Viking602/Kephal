@@ -5,12 +5,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/tern"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/tern"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 

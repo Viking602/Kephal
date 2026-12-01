@@ -8,17 +8,17 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/ui/kubai"
 )
 
 // ============================================================================
 // 5. Settings → Usage & Stats: Horizontal Quota Deck + Reset Schedule + Telemetry Bento
 // ============================================================================
 
-func animatedFluidFuelBar(c *ui.Context, key string, height, pct float32, enterAt time.Time, delay time.Duration, fillCol, trackCol ui.Color) ui.Element {
+func animatedFluidFuelBar(c *ui.Context, key string, height, pct float32, enterAt time.Time, delay time.Duration, fillCol, trackCol ui.Color, reduceMotion bool) ui.Element {
 	if pct < 0 {
 		pct = 0
 	}
@@ -26,8 +26,18 @@ func animatedFluidFuelBar(c *ui.Context, key string, height, pct float32, enterA
 		pct = 100
 	}
 	el := ui.Box(c.Key(key)).FillWidth().Height(height)
-	shown := el.AnimateTo("bar", pct, hudBarAnim)
-	reduceMotion := c.Preferences().ReduceMotion
+	reduceMotion = reduceMotion || c.Preferences().ReduceMotion
+	anim := hudBarAnim
+	restoring := pct == 100 && !reduceMotion
+	if restoring {
+		anim = ui.Animation{Duration: 560 * time.Millisecond, Ease: ui.CubicBezier(0.22, 0.78, 0.26, 1)}
+	}
+	shown := pct
+	if reduceMotion {
+		el.Jump("bar", pct)
+	} else {
+		shown = el.AnimateTo("bar", pct, anim)
+	}
 	const enterDur = 420 * time.Millisecond
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		val := shown
@@ -46,6 +56,9 @@ func animatedFluidFuelBar(c *ui.Context, key string, height, pct float32, enterA
 				glintAlpha = float32(math.Sin(t*math.Pi)) * 0.48
 				pt.AnimationFrameRate(60)
 			}
+		}
+		if restoring && shown < 100 {
+			glintAlpha = max(glintAlpha, min(0.38, (100-shown)*0.028))
 		}
 		rad := r.H / 2
 		pt.Fill(r, trackCol, rad)
@@ -267,8 +280,8 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 
 					var card ui.Element
 					if multiGroup {
-						card = ui.ButtonBase(c.Key("quota-cockpit-card-"+item.Runtime)).
-							Label(s.tr("Switch quota group")+" "+item.Name).
+						card = ui.ButtonBase(c.Key("quota-cockpit-card-" + item.Runtime)).
+							Label(s.tr("Switch quota group") + " " + item.Name).
 							Column().AlignItems(ui.Stretch).Justify(ui.Start).Cursor(ui.CursorPointer)
 					} else {
 						card = ui.Column(c.Key("quota-cockpit-card-" + item.Runtime))
@@ -283,7 +296,7 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 						card.FillWidth()
 					}
 					if revProg < 0.999 {
-						card.Opacity(0.22 + 0.78*revProg).Translate(0, (1-revProg)*8)
+						card.Opacity(0.22+0.78*revProg).Translate(0, (1-revProg)*8)
 					}
 					cardHovered := card.Hovered()
 					if cardHovered {
@@ -665,7 +678,7 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 		Material(settingsGlassCardMaterial(p)).Border(1, borderCol).
 		Shadow(0, 2, 10, 0, cardShadow).Transition(cardTr)
 	if revProg < 0.999 {
-		cardWrap.Opacity(0.22 + 0.78*revProg).Translate(0, (1-revProg)*8)
+		cardWrap.Opacity(0.22+0.78*revProg).Translate(0, (1-revProg)*8)
 	}
 	if cardWrap.Hovered() {
 		s.hoveredQuotaRT = item.Runtime
@@ -760,7 +773,7 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 									FontFeatures("tnum").TextColor(barCol).SingleLine()
 							})
 						})
-						animatedFluidFuelBar(c, fmt.Sprintf("deck-bar-%s-0", item.Runtime), 5.5, float32(rem), enterAt, stagger+30*time.Millisecond, barCol, trackCol)
+						animatedFluidFuelBar(c, fmt.Sprintf("deck-bar-%s-0", item.Runtime), 5.5, float32(rem), enterAt, stagger+30*time.Millisecond, barCol, trackCol, reduceMotion)
 						if resetCountdown != "" || resetExact != "" || item.ResetCredits > 0 {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 								ui.Text(c, resetCountdown).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
@@ -813,7 +826,7 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 									ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(12).FontWeight(650).
 										FontFeatures("tnum").TextColor(barCol).SingleLine().Shrink(0)
 								})
-								animatedFluidFuelBar(c, fmt.Sprintf("deck-bar-%s-%d", item.Runtime, bi), 4.5, float32(rem), enterAt, stagger+time.Duration(bi)*30*time.Millisecond, barCol, trackCol)
+								animatedFluidFuelBar(c, fmt.Sprintf("deck-bar-%s-%d", item.Runtime, bi), 4.5, float32(rem), enterAt, stagger+time.Duration(bi)*30*time.Millisecond, barCol, trackCol, reduceMotion)
 								if resetTxt != "" {
 									ui.Text(c, resetTxt).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 								}
@@ -1278,7 +1291,7 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 									if t, ok := rtEnterAt[item.Runtime]; ok {
 										ea = t
 									}
-									animatedFluidFuelBar(c, fmt.Sprintf("sched-rec-%s-%d", item.Runtime, i), 4.5, float32(item.Remaining), ea, time.Duration(i)*25*time.Millisecond, item.Accent, trackCol)
+									animatedFluidFuelBar(c, fmt.Sprintf("sched-rec-%s-%d", item.Runtime, i), 4.5, float32(item.Remaining), ea, time.Duration(i)*25*time.Millisecond, item.Accent, trackCol, s.reduceMotion(c))
 								})
 								if item.Remaining < 99.5 {
 									ui.Row(c).MinWidth(88).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {

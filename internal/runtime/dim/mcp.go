@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const tempMCPRenewInterval = 10 * time.Second

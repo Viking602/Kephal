@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/domain"
-	"vortex/internal/pluginjs"
+	"kephal/internal/domain"
+	"kephal/internal/pluginjs"
 )
 
 func TestScriptPluginEndToEndDiscoveryMaterializeAndHookShim(t *testing.T) {

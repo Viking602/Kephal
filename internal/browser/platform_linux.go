@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const (

@@ -11,7 +11,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {

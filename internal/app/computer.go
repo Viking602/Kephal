@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	"vortex/internal/cua"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/cua"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 // ComputerStatusParams parameterizes computer.status RPC calls.

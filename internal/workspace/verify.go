@@ -12,8 +12,8 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 )
 
 func checkCommand(cwd, text string) (*exec.Cmd, error) {

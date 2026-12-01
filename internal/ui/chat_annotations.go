@@ -8,8 +8,8 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 func (s *desktop) resolveAnnotationThreadID(threadID string) string {

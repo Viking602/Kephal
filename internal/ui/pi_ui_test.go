@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestPiBrandIdentityAndModelLogos(t *testing.T) {
@@ -74,7 +74,7 @@ func TestPiToolClassificationAndEditDiff(t *testing.T) {
 		Kind:   "tool",
 		Title:  "powershell",
 		Status: "completed",
-		Text:   `{"command":"go test ./internal/runtime/pi/..."}` + "\nok vortex/internal/runtime/pi",
+		Text:   `{"command":"go test ./internal/runtime/pi/..."}` + "\nok kephal/internal/runtime/pi",
 	}
 	ptPS := d.classifyToolEntryUncached(psEntry, domain.Completed, false)
 	if ptPS.Category != toolCatTest {

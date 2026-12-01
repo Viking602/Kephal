@@ -9,7 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	agent "vortex/internal/runtime"
+	agent "kephal/internal/runtime"
 )
 
 var codexReadLocalAccountFn = readCodexLocalAccount

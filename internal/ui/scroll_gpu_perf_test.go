@@ -13,8 +13,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	vorteximage "github.com/egoist/mygo/vorteximage"
 
-	"vortex/internal/browser"
-	"vortex/internal/domain"
+	"kephal/internal/browser"
+	"kephal/internal/domain"
 )
 
 func buildScrollGPUBenchDesktop(t *testing.T, showWorkspace bool, withWallpaper bool, activeRun bool) (*desktop, string) {

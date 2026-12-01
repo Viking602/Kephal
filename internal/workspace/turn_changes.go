@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const (

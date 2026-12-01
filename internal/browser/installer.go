@@ -24,8 +24,8 @@ import (
 	"sync"
 	"time"
 
-	"vortex/internal/browser/policy"
-	"vortex/internal/buildinfo"
+	"kephal/internal/browser/policy"
+	"kephal/internal/buildinfo"
 )
 
 // EngineStatus describes the lifecycle availability of the out-of-process CEF sidecar.

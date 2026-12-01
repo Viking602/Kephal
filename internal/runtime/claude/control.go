@@ -6,7 +6,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/runtime/streamjson"
+	"kephal/internal/runtime/streamjson"
 )
 
 type claudeAskOption struct {

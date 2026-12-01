@@ -11,7 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 // CodexHostAuth holds read-only credentials discovered from ~/.codex/auth.json

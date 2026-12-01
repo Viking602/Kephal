@@ -8,7 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	agent "vortex/internal/runtime"
+	agent "kephal/internal/runtime"
 )
 
 func makeTestJWT(t *testing.T, claims any) string {

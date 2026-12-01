@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"strings"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 // ExternalLaunchResult describes an externally spawned terminal session.

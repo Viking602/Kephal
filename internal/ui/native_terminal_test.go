@@ -11,8 +11,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/domain"
-	"vortex/internal/terminal"
+	"kephal/internal/domain"
+	"kephal/internal/terminal"
 )
 
 func TestNativeTerminalSidebarDocking(t *testing.T) {
@@ -26,8 +26,9 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 	pv.terminal = v
 	size := terminal.Size{Cols: 20, Rows: 8}
 	layout := &terminal.Layout{Split: 1, Ratio: 0.5, A: &terminal.Layout{Pane: 1}, B: &terminal.Layout{Pane: 2}}
+	const directory = "D:\\code\\Akivili"
 	if err := v.apply(terminal.Frame{Sequence: 1, Active: 2, Layout: layout, Panes: []terminal.PaneFrame{
-		{ID: 1, Title: "build log", Size: size}, {ID: 2, Size: size},
+		{ID: 1, Title: "build log", Size: size}, {ID: 2, Title: directory, Size: size},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +42,7 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 	}, 620, 300)
 	tt.Frame()
 	tt.Frame()
-	for _, label := range []string{"Pane 2", "build log", "Split right", "Split below", "Close pane", "Stop terminal", "Reopen terminal"} {
+	for _, label := range []string{"Pane 2", "build log", directory, "Split right", "Split below", "Close pane", "Stop terminal", "Reopen terminal"} {
 		if tt.HasText(label) {
 			t.Fatalf("sidebar contains %q", label)
 		}
@@ -50,7 +51,7 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 		t.Fatal("hidden split was mounted in the sidebar")
 	}
 	if grid, ok := tt.Find("Terminal"); !ok || grid.Y != 36 {
-		t.Fatalf("untitled pane left a header above the grid: %+v", grid)
+		t.Fatalf("the sidebar shell title left a header above the grid: %+v", grid)
 	}
 	tt.Type("echo sidebar")
 	typed := false
@@ -70,7 +71,8 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("build log") || !tt.HasText("Split right") || !tt.HasText("Split below") || tt.HasText("Pane 2") || tt.HasText("Stop terminal") {
+	if !tt.HasText("build log") || !tt.HasText("Split right") || !tt.HasText("Split below") || tt.HasText(directory) ||
+		tt.HasText("Pane 2") || tt.HasText("Stop terminal") {
 		t.Fatalf("bottom drawer did not restore the existing split: %v", tt.Texts())
 	}
 	if err := tt.Click("Terminal settings"); err != nil {
@@ -83,7 +85,7 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 	s.settings = false
 	s.prefs.ShowWorkspace, s.page = true, wsPageTerminal
 	if err := v.apply(terminal.Frame{Sequence: 2, BaseSequence: 1, Active: 2,
-		Panes: []terminal.PaneFrame{{ID: 2, Ended: true, ExitCode: 7, Size: size}}}); err != nil {
+		Panes: []terminal.PaneFrame{{ID: 2, Title: directory, Ended: true, ExitCode: 7, Size: size}}}); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -97,6 +99,66 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Reopen terminal") {
 		t.Fatal("all shells exited without a way to reopen the terminal")
+	}
+}
+
+func TestNativeTerminalSidebarToolbar(t *testing.T) {
+	const width, height = 280, 240
+	for _, mode := range []struct {
+		name string
+		dark bool
+	}{{"light", false}, {"dark", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Language = "zh-Hans"
+			s.prefs.ShowWorkspace, s.page = true, wsPageTerminal
+			s.wsOpenTabs = []int{wsPageFiles, wsPageTerminal}
+			s.prefs.TerminalAppearance.BackgroundTransparency = terminalPercent{Set: true, Value: 81}
+			thread := domain.Thread{ID: "toolbar-thread", Branch: "feature/terminal-toolbar-long-branch"}
+			v := &nativeTerminalView{
+				ctx: context.Background(), panes: make(map[int]*terminalViewport), queue: make(chan terminalRequest, 32),
+			}
+			size := terminal.Size{Cols: 45, Rows: 7}
+			if err := v.apply(terminal.Frame{
+				Sequence: 1, Active: 1, Layout: &terminal.Layout{Pane: 1},
+				Panes: []terminal.PaneFrame{{ID: 1, Size: size, Rows: []terminal.Row{
+					{ID: 1, Runs: []terminal.Run{{Text: "Welcome to Nushell", Width: 18}}},
+				}}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s.panel(thread.ID).terminal = v
+			p := resolvePalette("spring-missive", mode.dark, ui.Preferences{})
+			p.Wallpaper = presetWallpaperBitmap("alpine-dusk", true)
+			tt := ui.NewTester(func(c *ui.Context) {
+				c.SetTheme(themeConfigFor("spring-missive").Theme(mode.dark))
+				ui.Box(c).Fill().Draw(func(pt *ui.Painter, r ui.Rect) {
+					drawThemeBackdropRounded(pt, r, p, 0)
+				}).Children(func() { s.workspace(c, p, thread, false) })
+			}, width, height)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			status, ok := tt.Find(s.tr("Attached"))
+			settings, settingsOK := tt.AccessByRole(ui.RoleButton, s.trPair("Terminal settings", "终端设置"))
+			move, moveOK := tt.AccessByRole(ui.RoleButton, s.tr("Move to bottom"))
+			if !ok || !settingsOK || !moveOK || status.X+status.W > settings.Bounds.X ||
+				settings.Bounds.X+settings.Bounds.W > move.Bounds.X || move.Bounds.X+move.Bounds.W > width {
+				t.Fatalf("terminal toolbar overflows or overlaps at %d DIP: status %+v, settings %+v, move %+v",
+					width, status, settings.Bounds, move.Bounds)
+			}
+			thread.Branch = "main"
+			tt.Frame()
+			saveShotIfRequested(t, "right-terminal-toolbar-"+mode.name, tt.Image())
+
+			if err := v.apply(terminal.Frame{Sequence: 2, BaseSequence: 1, Active: 1,
+				Panes: []terminal.PaneFrame{{ID: 1, Size: size, Ended: true}}}); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			if !tt.HasText("已退出") || tt.HasText(s.tr("Attached")) || !tt.HasText("重新打开终端") {
+				t.Fatalf("unexpected toolbar after the shell exits: %v", tt.Texts())
+			}
+		})
 	}
 }
 

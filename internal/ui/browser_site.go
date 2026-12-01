@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/browser"
-	"vortex/internal/browser/policy"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/browser"
+	"kephal/internal/browser/policy"
+	"kephal/internal/ui/kubai"
 
 	"github.com/egoist/mygo/ui"
 )

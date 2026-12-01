@@ -8,9 +8,9 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	"vortex/internal/runtime/stdio"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	"kephal/internal/runtime/stdio"
 )
 
 const (

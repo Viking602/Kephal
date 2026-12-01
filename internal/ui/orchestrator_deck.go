@@ -5,9 +5,9 @@ import (
 	"slices"
 	"strings"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 )
 
 var (

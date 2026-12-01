@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestSnapshotIncludesChangedBackgroundTimelinesSinceCutoff(t *testing.T) {

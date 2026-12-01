@@ -15,11 +15,11 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/relay"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/relay"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
 )
 
 func startAppTestRelayServer(t *testing.T) *httptest.Server {

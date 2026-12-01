@@ -14,7 +14,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func makeTestWallpaperPNG(t *testing.T, w, h int, fn func(x, y int) color.NRGBA) []byte {

@@ -7,10 +7,10 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vortex/internal/app"
-	"vortex/internal/cua"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/cua"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 type computerListToolsInput struct {

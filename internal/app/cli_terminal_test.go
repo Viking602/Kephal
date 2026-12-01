@@ -2,17 +2,20 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/store"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/store"
 )
 
 func TestCLITerminalConfigRPCAndPersistence(t *testing.T) {
@@ -276,4 +279,88 @@ func TestCLITerminalCloseIdempotentAndNoExternalTernFallthrough(t *testing.T) {
 	if _, err := call("terminal.stop", TerminalParams{ThreadID: "nonexistent-thread", Attachment: "att-1"}); err != nil {
 		t.Fatalf("terminal.stop on missing session should be idempotent, got %v", err)
 	}
+}
+
+func TestSessionTerminalStopDiscardsSessionBeforeReopen(t *testing.T) {
+	shellName, shellArgs := "sh", "-i"
+	if runtime.GOOS == "windows" {
+		shellName, shellArgs = "cmd.exe", "/d"
+	}
+	shell, err := exec.LookPath(shellName)
+	if err != nil {
+		t.Skipf("test shell unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dir := t.TempDir()
+	const id = "terminal-thread"
+	if _, err := db.Command(ctx, "setup-terminal", "setup-terminal", func(c *store.Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: "terminal-project", Path: dir}, dir); err != nil {
+			return nil, err
+		}
+		return c.CreateThread(domain.Thread{ID: id, ProjectID: "terminal-project", Worktree: dir})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db}
+	a.settings.CLITerminal = domain.CLITerminalConfig{
+		Shell: domain.CLIShellCustom, CustomShellPath: shell, CustomShellArgs: shellArgs,
+	}
+	a.terminals.sessions = make(map[string]*terminalSession)
+	defer a.closeTerminals()
+
+	attach := func(owner string) *DirectTerminal {
+		t.Helper()
+		term, err := a.AttachDirectTerminal(ctx, "terminal.", TerminalParams{
+			ThreadID: id, Attachment: owner, TerminalControl: TerminalControl{Protocol: NativeTerminalProtocol},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return term
+	}
+	waitForShellExit := func(closed *DirectTerminal) {
+		t.Helper()
+		exited := make(chan struct{})
+		go func() {
+			closed.session.term.Wait()
+			close(exited)
+		}()
+		select {
+		case <-exited:
+		case <-ctx.Done():
+			t.Fatal("closing the terminal did not exit its shell")
+		}
+	}
+	first := attach("first-owner")
+	if err := a.StopThreadTerminal(id, "first-owner"); err != nil {
+		t.Fatal(err)
+	}
+	if a.HasThreadTerminal(id) || first.scope.Err() == nil {
+		t.Fatal("explicit stop left the shell registered or its stream attached")
+	}
+	waitForShellExit(first)
+	fresh := attach("fresh-owner")
+	if fresh.session == first.session {
+		t.Fatal("reopened terminal reused the stopped session and its history")
+	}
+	if err := first.Control("stop", TerminalControl{}); !errors.Is(err, domain.ErrConflict) || !a.HasThreadTerminal(id) {
+		t.Fatalf("a stale close request touched the reopened terminal: %v", err)
+	}
+	raw, err := json.Marshal(TerminalParams{ThreadID: id, Attachment: "fresh-owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Handle(ctx, ipc.Request{Method: "terminal.stop", Params: raw}); err != nil {
+		t.Fatal(err)
+	}
+	if a.HasThreadTerminal(id) || fresh.scope.Err() == nil {
+		t.Fatal("IPC stop left the reopened terminal registered")
+	}
+	waitForShellExit(fresh)
 }

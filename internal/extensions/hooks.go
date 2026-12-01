@@ -16,10 +16,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	"vortex/internal/pluginjs"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	"kephal/internal/pluginjs"
+	agent "kephal/internal/runtime"
 )
 
 // SharedHookKey returns the canonical override key for an auto-discovered hook

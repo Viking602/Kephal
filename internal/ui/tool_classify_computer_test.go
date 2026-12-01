@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestClassifyComputerMCPTool(t *testing.T) {

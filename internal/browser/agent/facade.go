@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"vortex/internal/browser"
-	"vortex/internal/browser/policy"
+	"kephal/internal/browser"
+	"kephal/internal/browser/policy"
 )
 
 // ToolDef describes one progressive-disclosure browser tool exposed via the built-in browser MCP.

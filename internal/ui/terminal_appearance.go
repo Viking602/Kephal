@@ -8,7 +8,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/choice"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 )
 
 const (

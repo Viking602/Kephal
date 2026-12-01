@@ -12,7 +12,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	_ "modernc.org/sqlite"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 type Store struct {

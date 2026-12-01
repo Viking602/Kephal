@@ -13,9 +13,9 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 // --- Shared Frosted & Liquid Glass Micro-Helpers for Right Dock Panels ---

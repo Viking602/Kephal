@@ -10,7 +10,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 )
 
 const (
@@ -99,6 +99,7 @@ func settingsTabNavOrder(tab int) int {
 
 func (s *desktop) hasSettingsChildOverlay() bool {
 	return s.needsConfirm ||
+		s.codexQuotaResetPicker.open ||
 		s.picker.open ||
 		s.paletteOpen ||
 		s.imageViewer.open ||

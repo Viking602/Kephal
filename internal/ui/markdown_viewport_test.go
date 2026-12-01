@@ -9,7 +9,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestLongMarkdownScrollKeepsExtentAndRestoresContent(t *testing.T) {

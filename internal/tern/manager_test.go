@@ -15,7 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {

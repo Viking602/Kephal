@@ -15,14 +15,16 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "app-server" {
 		var err error
-		if os.Getenv("CODEX_TEST_POOL_FIXTURE") != "" {
+		if outcome := os.Getenv("CODEX_TEST_RESET_FIXTURE"); outcome != "" {
+			err = serveQuotaResetFixture(outcome)
+		} else if os.Getenv("CODEX_TEST_POOL_FIXTURE") != "" {
 			err = servePoolFixture()
 		} else {
 			err = serveFixture()

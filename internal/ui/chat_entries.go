@@ -11,9 +11,9 @@ import (
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 // thoughtCountChip renders the flat "思考 N 次" metadata item (no pill border, no particle orb).

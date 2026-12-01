@@ -10,14 +10,14 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
+	"kephal/internal/app"
+	"kephal/internal/domain"
 )
 
 type parsedPlanStep struct {

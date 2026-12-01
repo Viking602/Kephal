@@ -10,11 +10,11 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
-	"vortex/internal/pluginjs"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/agy"
+	"kephal/internal/domain"
+	"kephal/internal/extensions"
+	"kephal/internal/pluginjs"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/agy"
 )
 
 // ExtensionsQueryParams parameterizes extensions.get RPC calls.

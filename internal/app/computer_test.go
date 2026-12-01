@@ -6,10 +6,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/cua"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/store"
+	"kephal/internal/cua"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/store"
 )
 
 func TestComputerRPCsAndSettingsPersistence(t *testing.T) {

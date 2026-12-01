@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/browser"
-	"vortex/internal/browser/policy"
+	"kephal/internal/browser"
+	"kephal/internal/browser/policy"
 )
 
 func isLocalWebDocument(name string) bool {

@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"sync"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 // Manager is the daemon-scoped coordinator for standalone cua-driver lifecycle,

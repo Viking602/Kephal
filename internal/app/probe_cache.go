@@ -7,15 +7,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 )
 
 const (
@@ -75,7 +76,7 @@ func runtimeQuotaIncomplete(rt string, info agent.Info) bool {
 }
 
 func hasQuotaData(q *agent.QuotaInfo) bool {
-	return q != nil && (len(q.Buckets) > 0 || q.Credits != "" || q.Unlimited || q.ResetCredits > 0)
+	return q != nil && (len(q.Buckets) > 0 || q.Credits != "" || q.Unlimited || q.ResetCreditsKnown || q.ResetCredits > 0)
 }
 
 func cachedAGYInfo(info agent.Info, now time.Time) agent.Info {
@@ -141,7 +142,7 @@ func pruneExpiredQuota(q *agent.QuotaInfo, now time.Time) *agent.QuotaInfo {
 		}
 		active = append(active, b)
 	}
-	if len(active) == 0 && q.Credits == "" && !q.Unlimited && q.ResetCredits == 0 {
+	if len(active) == 0 && q.Credits == "" && !q.Unlimited && !q.ResetCreditsKnown && q.ResetCredits == 0 {
 		return nil
 	}
 	cp := *q
@@ -193,6 +194,8 @@ func mergeLiveQuota(existing *agent.QuotaInfo, incoming agent.QuotaInfo, now tim
 		out.Credits = existing.Credits
 		out.Unlimited = existing.Unlimited
 		out.ResetCredits = existing.ResetCredits
+		out.ResetCreditsKnown = existing.ResetCreditsKnown
+		out.ResetCards = existing.ResetCards
 		for _, b := range existing.Buckets {
 			upsert(b)
 		}
@@ -203,8 +206,10 @@ func mergeLiveQuota(existing *agent.QuotaInfo, incoming agent.QuotaInfo, now tim
 	if incoming.Unlimited {
 		out.Unlimited = true
 	}
-	if incoming.ResetCredits > 0 {
+	if incoming.ResetCreditsKnown || incoming.ResetCredits > 0 {
 		out.ResetCredits = incoming.ResetCredits
+		out.ResetCreditsKnown = incoming.ResetCreditsKnown
+		out.ResetCards = incoming.ResetCards
 	}
 	for _, b := range incoming.Buckets {
 		upsert(b)
@@ -284,8 +289,8 @@ func quotaMeaningfullyChanged(prev, next *agent.QuotaInfo) bool {
 		return true
 	}
 	if prev.Credits != next.Credits || prev.Unlimited != next.Unlimited ||
-		prev.ResetCredits != next.ResetCredits || prev.Note != next.Note ||
-		len(prev.Buckets) != len(next.Buckets) {
+		prev.ResetCredits != next.ResetCredits || prev.ResetCreditsKnown != next.ResetCreditsKnown || prev.Note != next.Note ||
+		!slices.Equal(prev.ResetCards, next.ResetCards) || len(prev.Buckets) != len(next.Buckets) {
 		return true
 	}
 	for i := range prev.Buckets {

@@ -12,10 +12,10 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/ui/kubai"
 )
 
 // Tab 1: Agent Providers — Sleek inline provider card strip inside the modal sheet
@@ -895,6 +895,8 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 		// still render an account header row instead of showing orphan quota bars.
 		acc = &agent.AccountInfo{LoggedIn: true}
 	}
+	hasResetCredits := quota != nil && quota.ResetCredits > 0
+	showCodexReset := rt == "codex" && (hasResetCredits || s.codexQuotaReset.request.MatchesAccount(acc))
 	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key" || acc.AuthMethod == "openai_api_key")
 	manualQuotaCap := domain.RuntimeSupportsManualQuotaRefresh(rt)
 	showManualQuota := manualQuotaCap && acc != nil && acc.LoggedIn && !isNonSubscriptionAuthMethod(acc.AuthMethod)
@@ -1006,7 +1008,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						})
 					}
 
-					if (quota != nil && (quota.Unlimited || quota.Credits != "" || quota.ResetCredits > 0)) || (showManualQuota && hasBuckets) {
+					if (quota != nil && (quota.Unlimited || quota.Credits != "")) || hasResetCredits || showCodexReset || (showManualQuota && hasBuckets) {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 							if quota != nil && quota.Unlimited {
 								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
@@ -1022,7 +1024,9 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 									ui.Text(c, quota.Credits).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
 								})
 							}
-							if quota != nil && quota.ResetCredits > 0 {
+							if showCodexReset {
+								s.codexQuotaResetButton(c, p, acc, quota)
+							} else if hasResetCredits {
 								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 									ui.Icon(c, kubai.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
@@ -1222,7 +1226,8 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 	} else if rem < 30 {
 		barCol = p.Warning
 	}
-	if c.Preferences().ReduceMotion || s.prefs.ReduceMotion || s.themeWave.active {
+	reduceMotion := s.reduceMotion(c) || s.themeWave.active
+	if reduceMotion {
 		enterAt = time.Time{}
 	}
 	stagger := time.Duration(seq) * 55 * time.Millisecond
@@ -1240,7 +1245,7 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 		})
 
 		// Fluid animated remaining-capacity progress bar (smooth sweep on tab/agent switch + live value updates, 0 FPS at rest)
-		animatedFluidFuelBar(c, key+"-bar", 6, float32(rem), enterAt, stagger, barCol, p.TextSubtle.Alpha(0.16))
+		animatedFluidFuelBar(c, key+"-bar", 6, float32(rem), enterAt, stagger, barCol, p.TextSubtle.Alpha(0.16), reduceMotion)
 
 		// Bottom metadata: used % + reset time
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {

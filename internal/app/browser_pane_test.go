@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/browser"
-	bAgent "vortex/internal/browser/agent"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
+	"kephal/internal/browser"
+	bAgent "kephal/internal/browser/agent"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
 )
 
 func TestBrowserRPCsAndToolGrantAuth(t *testing.T) {

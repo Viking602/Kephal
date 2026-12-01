@@ -1,6 +1,6 @@
 package ui
 
-import "vortex/internal/domain"
+import "kephal/internal/domain"
 
 var zhHans = map[string]string{
 	"%d projects":                  "%d 个项目",
@@ -747,6 +747,34 @@ var zhHans = map[string]string{
 	"Credits":                              "积分余额",
 	"Unlimited":                            "无限额度",
 	"Quota resets":                         "可用重置",
+	"Codex reset cards":                    "Codex 重置卡",
+	"Reset card":                           "重置卡",
+	"Rate-limit reset":                     "额度重置卡",
+	"%d available":                         "可用 %d 张",
+	"Expires %s":                           "%s 到期",
+	"Issued %s":                            "%s 发放",
+	"No expiration date":                   "无到期时间",
+	"Loading reset cards…":                 "正在读取重置卡…",
+	"Card details are unavailable from Codex.": "Codex 暂未提供卡片明细。",
+	"Codex returned details for %d of %d available cards.": "Codex 返回了 %d 张可选卡片，共 %d 张可用。",
+	"Let Codex choose":                     "由 Codex 选卡",
+	"Codex will choose the card to use.":   "本次使用的卡将由 Codex 选择。",
+	"Reset card used":                      "已使用",
+	"Reset card expired":                   "已过期",
+	"Reset in progress":                    "重置中",
+	"This reset card is no longer available. Choose another card.": "所选重置卡已不可用，请重新选择。",
+	"Reset Codex usage": "重置 Codex 用量",
+	"Use one available reset to restore eligible Codex usage limits.": "使用 1 次重置额度，恢复 Codex 当前可重置的用量窗口。",
+	"Use one reset":     "使用 1 次重置",
+	"Retry quota reset": "重试重置",
+	"Sync reset result": "同步重置结果",
+	"Could not confirm the reset. Retry to check the same request.": "暂未确认重置结果，重试会沿用同一次请求。",
+	"Codex usage reset": "已重置 Codex 用量",
+	"Codex usage reset. Syncing the updated quota…":                     "已重置 Codex 用量，正在同步最新额度…",
+	"There is no eligible Codex usage to reset.":                        "当前没有可重置的 Codex 用量。",
+	"No Codex quota resets are available.":                              "当前没有可用的 Codex 重置次数。",
+	"The signed-in Codex account changed. Refresh quota and try again.": "Codex 登录账号已变化，请刷新额度后重试。",
+	"Update Codex to use quota resets.":                                 "更新 Codex 后即可使用额度重置。",
 	"Remaining":                            "剩余",
 	"5-hour limit":                         "5 小时额度",
 	"Weekly limit":                         "每周额度",

@@ -8,9 +8,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {

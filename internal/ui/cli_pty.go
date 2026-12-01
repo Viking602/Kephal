@@ -5,9 +5,9 @@ import (
 	"errors"
 	"strings"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 func isIPCNotFound(err error) bool {

@@ -14,10 +14,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/streamjson"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/streamjson"
 )
 
 // Codec decodes AGY's print-mode stream-json output. It backs the legacy transport

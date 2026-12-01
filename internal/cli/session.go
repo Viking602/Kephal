@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/ipc"
-	agent "vortex/internal/runtime"
+	"kephal/internal/app"
+	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
 )
 
 // daemonSession hosts the daemon in-process inside the single GUI main

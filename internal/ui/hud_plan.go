@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
-	"vortex/internal/domain"
+	"kephal/internal/ui/kubai"
+	"kephal/internal/domain"
 )
 
 // ============================================================================

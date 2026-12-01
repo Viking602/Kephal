@@ -3,9 +3,9 @@ package ui
 import (
 	"time"
 
-	"vortex/internal/app"
+	"kephal/internal/app"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 )
 

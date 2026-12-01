@@ -11,14 +11,14 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/app"
-	"vortex/internal/cua"
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
-	"vortex/internal/ipc"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/workspace/webcheck"
+	"kephal/internal/app"
+	"kephal/internal/cua"
+	"kephal/internal/domain"
+	"kephal/internal/extensions"
+	"kephal/internal/ipc"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/workspace/webcheck"
 )
 
 func runDoctor(ctx context.Context, dir string, client ipc.Client, adapters map[string]agent.Adapter) error {

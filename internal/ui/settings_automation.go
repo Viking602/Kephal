@@ -7,9 +7,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const cuaGitHubURL = "https://github.com/trycua/cua"

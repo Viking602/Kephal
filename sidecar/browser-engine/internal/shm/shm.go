@@ -34,7 +34,7 @@ type activePool struct {
 }
 
 // TabRing manages a per-tab 3-slot shared memory pixel ring
-// compatible with `vortex/internal/browser/shm*.go`.
+// compatible with `kephal/internal/browser/shm*.go`.
 type TabRing struct {
 	tabID  uint64
 	shmDir string

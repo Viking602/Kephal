@@ -7,16 +7,16 @@ import (
 	"sync"
 	"time"
 
-	"vortex/internal/browser"
-	bAgent "vortex/internal/browser/agent"
-	"vortex/internal/cua"
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
-	"vortex/internal/judge"
-	"vortex/internal/pluginjs"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
-	"vortex/internal/tern"
+	"kephal/internal/browser"
+	bAgent "kephal/internal/browser/agent"
+	"kephal/internal/cua"
+	"kephal/internal/domain"
+	"kephal/internal/extensions"
+	"kephal/internal/judge"
+	"kephal/internal/pluginjs"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
+	"kephal/internal/tern"
 )
 
 const (
@@ -57,6 +57,7 @@ type App struct {
 	probeCache    map[string]cachedProbe
 	probeInFlight map[string]*probeCall
 	quotaInFlight map[string]*probeCall
+	codexQuotaReset *probeCall
 	quotaSync     *quotaSyncState
 	proxyMu           sync.Mutex
 	providerProxy     *providerProxy

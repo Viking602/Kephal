@@ -10,9 +10,9 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 func (s *desktop) availableRuntimes() []string {
@@ -590,6 +590,11 @@ func (s *desktop) applyRuntimeProbe(rt string, info agent.Info) {
 		info.Models = domain.MergeConfiguredModelCatalog(rt, info.Models, s.runtimeSettings.ModelProviders)
 	}
 	s.probes[rt] = info
+	reset := &s.codexQuotaReset
+	if rt == "codex" && reset.confirmed && !reset.busy && reset.request.MatchesAccount(info.Account) &&
+		reset.quotaSynced(info.Quota) {
+		*reset = codexQuotaResetView{}
+	}
 }
 
 func (s *desktop) hydrateModelCatalogNow() {

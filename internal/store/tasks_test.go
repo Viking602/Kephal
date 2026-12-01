@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestReviewKeepsEvidenceAndCapsCorrections(t *testing.T) {

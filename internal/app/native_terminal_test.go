@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/store"
-	"vortex/internal/terminal"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/store"
+	"kephal/internal/terminal"
 )
 
 func TestNativeTerminalReopenAfterShellExit(t *testing.T) {

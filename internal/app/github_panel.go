@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 )
 
 // GitHub PR & Issue panel DTOs.

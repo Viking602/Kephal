@@ -10,10 +10,10 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/app"
-	"vortex/internal/buildinfo"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/buildinfo"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 const (

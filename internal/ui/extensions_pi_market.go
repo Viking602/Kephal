@@ -8,10 +8,10 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/extensions"
+	"kephal/internal/ui/kubai"
 )
 
 // --- Pi Plugin Marketplace & Compatibility Actions ---

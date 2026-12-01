@@ -14,8 +14,8 @@ import (
 	"sync"
 	"testing"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 func TestProviderProxyDynamicCodexBridgeForPi(t *testing.T) {

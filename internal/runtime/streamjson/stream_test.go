@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/agy"
-	"vortex/internal/runtime/claude"
-	"vortex/internal/runtime/streamjson"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/agy"
+	"kephal/internal/runtime/claude"
+	"kephal/internal/runtime/streamjson"
 )
 
 type captureSink struct {

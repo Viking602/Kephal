@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestCaptureFreezesUntrackedBinaryLargeAndSymlinkFiles(t *testing.T) {

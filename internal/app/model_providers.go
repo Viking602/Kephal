@@ -14,8 +14,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	agent "vortex/internal/runtime"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 // FetchProviderModelsParams parameterizes the `providers.fetch_models` RPC.

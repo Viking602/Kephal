@@ -24,9 +24,9 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/browser"
-	bAgent "vortex/internal/browser/agent"
-	"vortex/internal/browser/policy"
+	"kephal/internal/browser"
+	bAgent "kephal/internal/browser/agent"
+	"kephal/internal/browser/policy"
 )
 
 func TestPolicyResolutionAndSecurity(t *testing.T) {

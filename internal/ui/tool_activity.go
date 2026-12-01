@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"vortex/internal/domain"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 type disclosureOpenState struct {
@@ -451,12 +451,12 @@ func (s *desktop) liveReasoningAppearProgress(c *ui.Context, v *sessionView, ent
 	return raw, ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(raw), true
 }
 
-// reasoningBlock renders one or more consecutive reasoning entries inside ONE persistent
-// header and continuous vertical editorial rail (both while streaming and after settling).
+// reasoningBlock renders consecutive reasoning entries under one persistent
+// header while streaming and after settling.
 // Keeping a single stable widget tree across 1 -> 2 -> N segments eliminates the abrupt
 // unmount/remount snap when multi-segment thinking completes:
 //   - live: breathing Brain + shimmering "思考中" + right-side [Esc 中断] + segments unfolding
-//     smoothly beneath each other inside the same continuous rail with silky 680ms ink reveal.
+//     smoothly beneath each other with the same ink reveal.
 //   - settled: calm Brain + "思考了 N 秒" (or "思考了 N 秒 · M 段") morphing cleanly in place
 //     with zero layout shift (click header to fold/unfold on demand).
 func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive, defaultOpen bool) {
@@ -649,15 +649,7 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 				}
 				inner.Children(func() {
 					bodyCol := ui.Column(c.Key(key+"/body")).FillWidth().Gap(6).
-						Padding(2, 4, 6, 16).
-						BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, live))
-					if !reduceMotion {
-						bodyCol.Transition(ui.ElementTransition{
-							Duration: 220 * time.Millisecond,
-							Ease:     motion.SoftEase,
-							Colors:   true,
-						})
-					}
+						Padding(2, 4, 6, 17.5)
 					bodyCol.Children(func() {
 						for idx, item := range nonEmpty {
 							itemRawLive := isReasoningEntryLive(item, v.history, isRunActive)

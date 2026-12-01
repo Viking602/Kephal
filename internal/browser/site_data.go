@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strings"
 
-	"vortex/internal/browser/policy"
+	"kephal/internal/browser/policy"
 )
 
 type SiteData struct {

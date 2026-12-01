@@ -8,9 +8,9 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 // --- 3-Step Add Provider Wizard (Unified Kephal Liquid Glass Language) ---

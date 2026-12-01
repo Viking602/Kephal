@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 
 	"github.com/egoist/mygo/ui"
 )

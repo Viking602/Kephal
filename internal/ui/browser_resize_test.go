@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/browser"
+	"kephal/internal/browser"
 
 	"github.com/egoist/mygo/ui"
 )

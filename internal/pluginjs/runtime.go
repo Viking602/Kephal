@@ -16,7 +16,7 @@ import (
 	"github.com/MoeForge/moejs/node"
 	"github.com/MoeForge/moejs/webapi"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 const maxRingLogsPerPlugin = 120

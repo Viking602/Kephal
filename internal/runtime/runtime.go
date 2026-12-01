@@ -10,7 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 type Capability struct {
@@ -48,12 +48,14 @@ type QuotaBucket struct {
 }
 
 type QuotaInfo struct {
-	Buckets      []QuotaBucket `json:"buckets,omitempty"`
-	Credits      string        `json:"credits,omitempty"`
-	Unlimited    bool          `json:"unlimited,omitempty"`
-	ResetCredits int           `json:"reset_credits,omitempty"`
-	Note         string        `json:"note,omitempty"`
-	UpdatedAt    int64         `json:"updated_at,omitempty"`
+	Buckets           []QuotaBucket      `json:"buckets,omitempty"`
+	Credits           string             `json:"credits,omitempty"`
+	Unlimited         bool               `json:"unlimited,omitempty"`
+	ResetCredits      int                `json:"reset_credits,omitempty"`
+	ResetCreditsKnown bool               `json:"reset_credits_known,omitempty"`
+	ResetCards        []QuotaResetCredit `json:"reset_cards,omitempty"`
+	Note              string             `json:"note,omitempty"`
+	UpdatedAt         int64              `json:"updated_at,omitempty"`
 }
 
 type Info struct {

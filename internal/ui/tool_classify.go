@@ -10,10 +10,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
 )
 
 func (pt *parsedTool) setReadTargets(paths []string, zh bool) {

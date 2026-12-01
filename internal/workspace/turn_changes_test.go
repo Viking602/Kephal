@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func initTurnTestRepo(t *testing.T) (string, string) {

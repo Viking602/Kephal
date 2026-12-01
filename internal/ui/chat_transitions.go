@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
-	"vortex/internal/app"
-	"vortex/internal/domain"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 type runSettlePhase uint8
@@ -483,7 +483,7 @@ type timelineListRow struct {
 	gap           float32
 	folded        bool
 	inSegment     bool
-	leadSpine     bool
+	leadingGap    bool
 	toolIndex     int
 }
 
@@ -746,7 +746,7 @@ func timelineRowGap(prev, row *timelineRow) float32 {
 // when the viewport intersects just one part of it.
 const liveTraceItemsPerRow = 4
 
-// Consecutive reasoning shares a heading and rail within each virtual row.
+// Consecutive reasoning shares a heading within each virtual row.
 const reasoningEntriesPerBlock = 8
 
 func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []timelineRow, v *sessionView, firstGap float32, runID string) []timelineListRow {
@@ -764,21 +764,21 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 		// Expanded tool sections get their own virtual rows beneath the header.
 		var group []timelineRow
 		groupGap := gap
-		leadSpine := false
+		leadingGap := false
 		flushGroup := func() {
 			if len(group) == 0 {
 				return
 			}
 			listRows = append(listRows, timelineListRow{
-				kind:      timelineListLiveTrace,
-				key:       "live-trace/" + group[0].key,
-				items:     group,
-				gap:       groupGap,
-				leadSpine: leadSpine,
+				kind:       timelineListLiveTrace,
+				key:        "live-trace/" + group[0].key,
+				items:      group,
+				gap:        groupGap,
+				leadingGap: leadingGap,
 			})
 			group = nil
 			groupGap = 4
-			leadSpine = false
+			leadingGap = false
 		}
 		j := i
 		for j < len(items) && items[j].runID == runID && isLiveTraceBundleRow(&items[j]) {
@@ -811,7 +811,7 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 			if len(group) == liveTraceItemsPerRow {
 				flushGroup()
 				groupGap = 0
-				leadSpine = true
+				leadingGap = true
 			}
 			group = append(group, cur)
 			if cur.kind == timelineRowWorkHeader && len(cur.folded) > 0 &&
@@ -1059,8 +1059,7 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 	}
 	if row.inSegment {
 		ui.Box(c).FillWidth().Padding(0, 0, 0, 10).Children(func() {
-			ui.Column(c).FillWidth().Padding(0, 0, 0, 14).
-				BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, 0, 0, 15).Children(func() {
 				inner := row
 				inner.inSegment = false
 				s.renderTimelineListRow(c, p, t, v, inner)
@@ -1073,7 +1072,7 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		return
 	}
 	if row.kind == timelineListLiveTrace {
-		s.renderLiveTraceSpine(c, p, t, v, row)
+		s.renderLiveTraceGroup(c, p, t, v, row)
 		return
 	}
 	model := row.model
@@ -1127,27 +1126,24 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 	}
 }
 
-// Continue the trace's connector across virtual row boundaries.
-func (s *desktop) renderLiveTraceSpine(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+func (s *desktop) renderLiveTraceGroup(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	collapseTr := traceCollapseTransition(p, reduceMotion)
 	ui.Column(c.Key(row.key)).FillWidth().Children(func() {
 		for i := range row.items {
 			item := &row.items[i]
-			if i > 0 || row.leadSpine {
-				conn := ui.Box(c.Key(item.key+"/spine-conn")).Height(6).Margin(0, 0, 0, 11.25).
-					BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, false)).
-					Transition(collapseTr)
+			if i > 0 || row.leadingGap {
+				gap := ui.Box(c.Key(item.key + "/trace-gap")).Height(6).Transition(collapseTr)
 				switch {
 				case item.kind == timelineRowWorkHeader:
 					if _, ak := s.liveSegmentAppearProgress(c, v, *item, reduceMotion); ak < 0.999 {
-						conn.Height(6 * ak).Opacity(ak)
+						gap.Height(6 * ak)
 					}
 				case item.kind == timelineRowEntry && item.entry.Kind == "reasoning":
 					entries := reasoningRowEntries(*item)
 					live := isReasoningEntryLive(reasoningRowTail(*item), v.history, s.isRunActiveState(item.runID))
 					if _, ak, _ := s.liveReasoningAppearProgress(c, v, entries, live, reduceMotion); ak < 0.999 {
-						conn.Height(6 * ak).Opacity(ak)
+						gap.Height(6 * ak)
 					}
 				}
 			}
@@ -1216,8 +1212,7 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 			}
 			renderSegmentChildren := func(seg *timelineRow) {
 				ui.Box(c).FillWidth().Padding(0, 0, 0, 10).Children(func() {
-					ui.Column(c).FillWidth().Padding(1, 0, 1, 14).Gap(2).
-						BorderWidth(0, 0, 0, 1).BorderColor(traceSpineColor(p, false)).Children(func() {
+					ui.Column(c).FillWidth().Padding(1, 0, 1, 15).Gap(2).Children(func() {
 						sLimit := min(len(seg.folded), 20)
 						for k := range sLimit {
 							sf := seg.folded[k]
@@ -1237,8 +1232,7 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 			if model.kind == timelineRowToolGroup {
 				if row.inSegment {
 					ui.Box(c).FillWidth().Padding(0, 0, 0, 11.25).Children(func() {
-						ui.Column(c).FillWidth().Padding(1, 0, 1, 14).
-							BorderWidth(0, 0, 0, 1.5).BorderColor(traceSpineColor(p, false)).Children(func() {
+						ui.Column(c).FillWidth().Padding(1, 0, 1, 15.5).Children(func() {
 							renderToolGroupChildren(model, 40)
 						})
 					})

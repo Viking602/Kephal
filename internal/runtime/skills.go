@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 // Frontmatter holds parsed metadata from a SKILL.md or custom command .md header.

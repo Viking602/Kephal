@@ -21,9 +21,9 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/relay"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/relay"
 )
 
 // RelayConfigParams updates relay configuration via `relay.config`.

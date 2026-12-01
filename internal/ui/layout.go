@@ -17,11 +17,11 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/app"
-	"vortex/internal/buildinfo"
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/buildinfo"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	"kephal/internal/ui/kubai"
 )
 
 const (
@@ -2175,6 +2175,7 @@ func (s *desktop) commandPalette(c *ui.Context, p palette) {
 
 func (s *desktop) dialogs(c *ui.Context, p palette) {
 	s.projectPickerModal(c, p)
+	s.codexQuotaResetPickerModal(c, p)
 
 	// Confirmation Modal (Spec 5.11, 40-remove-project-confirm: 440px, R=16, P=20, 36px Danger icon tile,
 	// mono path block, secondary Cancel + solid Danger confirmation button).
@@ -2185,6 +2186,10 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 	confirmAction := s.confirmAction
 	if confirmAction == "" {
 		confirmAction = s.tr("Continue")
+	}
+	confirmIcon := s.confirmIcon
+	if confirmIcon == nil {
+		confirmIcon = kubai.Trash2()
 	}
 	if p.Nebula {
 		if s.needsConfirm {
@@ -2208,7 +2213,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 						ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
 							ui.Box(c).Size(36, 36).Radius(10).Center().Shrink(0).
 								Background(p.Danger.Alpha(0.14)).Border(1, p.Danger.Alpha(0.32)).Children(func() {
-								ui.Icon(c, kubai.Trash2()).FontSize(17).TextColor(p.Danger)
+								ui.Icon(c, confirmIcon).FontSize(17).TextColor(p.Danger)
 							})
 							ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 								ui.Text(c, confirmTitle).FontSize(15).FontWeight(700).TextColor(p.Text)
@@ -2224,7 +2229,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 							nebulaSecondaryButton(c, p, "dismiss-confirmation", s.tr("Cancel"), nil, 30, false, func() {
 								s.needsConfirm = false
 							})
-							nebulaDangerButton(c, p, "apply-confirmation", confirmAction, kubai.Trash2(), 30, true, false, func() {
+							nebulaDangerButton(c, p, "apply-confirmation", confirmAction, confirmIcon, 30, true, false, func() {
 								s.needsConfirm = false
 								if s.confirm != nil {
 									s.confirm()
@@ -2271,6 +2276,7 @@ func (s *desktop) askWith(title, label, actionLabel string, yes func()) {
 	s.confirmLabel = label
 	s.confirmPath = ""
 	s.confirmAction = actionLabel
+	s.confirmIcon = nil
 	s.confirm = yes
 	s.needsConfirm = true
 }
@@ -2280,6 +2286,7 @@ func (s *desktop) askWithPath(title, label, path, actionLabel string, yes func()
 	s.confirmLabel = label
 	s.confirmPath = path
 	s.confirmAction = actionLabel
+	s.confirmIcon = nil
 	s.confirm = yes
 	s.needsConfirm = true
 }

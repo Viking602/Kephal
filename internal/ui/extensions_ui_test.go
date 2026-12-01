@@ -3,8 +3,8 @@ package ui
 import (
 	"testing"
 
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
+	"kephal/internal/domain"
+	"kephal/internal/extensions"
 
 	"github.com/egoist/mygo/ui"
 )

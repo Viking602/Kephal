@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"kephal/internal/browser/policy"
 	cefentry "vortex-browser-engine/entry"
-	"vortex/internal/browser/policy"
 )
 
 // TabRecord is the Daemon's authoritative state for a browser tab owned by a Vortex Thread.

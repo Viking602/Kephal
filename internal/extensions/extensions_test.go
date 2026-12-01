@@ -13,7 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func writeSkillFixture(t *testing.T, root, slug, desc string) string {

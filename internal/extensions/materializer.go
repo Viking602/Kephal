@@ -15,10 +15,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/browser"
-	"vortex/internal/domain"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
+	"kephal/internal/browser"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
 )
 
 // MaterializeOptions provides the context needed to compile an isolated runtime

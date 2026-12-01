@@ -8,7 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func coldStartDesktop() (*desktop, domain.Snapshot) {

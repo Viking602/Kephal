@@ -12,7 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 type themePreset struct {
@@ -786,46 +786,39 @@ func (p palette) editorTheme(native *ui.Theme) *editor.Theme {
 	return ct
 }
 
-var monogramSwatchesDark = [][2]string{
-	{"#1e2a45", "#8fb3ff"},
-	{"#19302a", "#6ee7b7"},
-	{"#2e223d", "#c4b5fd"},
-	{"#362519", "#fdba74"},
-	{"#192d38", "#7dd3fc"},
-	{"#381e2c", "#f9a8d4"},
-	{"#2c2d19", "#fde047"},
-	{"#1d2e2e", "#5eead4"},
-}
-
-var monogramSwatchesLight = [][2]string{
-	{"#e0e9ff", "#1d4ed8"},
-	{"#dcfce7", "#15803d"},
-	{"#ede9fe", "#6d28d9"},
-	{"#ffedd5", "#c2410c"},
-	{"#e0f2fe", "#0369a1"},
-	{"#fce7f3", "#be185d"},
-	{"#fef9c3", "#a16207"},
-	{"#ccfbf1", "#0f766e"},
-}
-
 type projectColorSwatch struct {
-	Key       string
-	LightBg   string
-	LightFg   string
-	DarkBg    string
-	DarkFg    string
-	SwatchDot string
+	Key     string
+	LightBg string
+	LightFg string
+	DarkBg  string
+	DarkFg  string
 }
 
-var projectColorSwatches = []projectColorSwatch{
-	{Key: "rose", LightBg: "#fee2e2", LightFg: "#dc2626", DarkBg: "#3b1c24", DarkFg: "#fda4af", SwatchDot: "#ef4444"},
-	{Key: "blue", LightBg: "#e0e9ff", LightFg: "#1d4ed8", DarkBg: "#1e2a45", DarkFg: "#8fb3ff", SwatchDot: "#3b82f6"},
-	{Key: "emerald", LightBg: "#dcfce7", LightFg: "#15803d", DarkBg: "#19302a", DarkFg: "#6ee7b7", SwatchDot: "#10b981"},
-	{Key: "violet", LightBg: "#ede9fe", LightFg: "#6d28d9", DarkBg: "#2e223d", DarkFg: "#c4b5fd", SwatchDot: "#8b5cf6"},
-	{Key: "orange", LightBg: "#ffedd5", LightFg: "#c2410c", DarkBg: "#362519", DarkFg: "#fdba74", SwatchDot: "#f97316"},
-	{Key: "cyan", LightBg: "#e0f2fe", LightFg: "#0369a1", DarkBg: "#192d38", DarkFg: "#7dd3fc", SwatchDot: "#06b6d4"},
-	{Key: "amber", LightBg: "#fef9c3", LightFg: "#a16207", DarkBg: "#2c2d19", DarkFg: "#fde047", SwatchDot: "#eab308"},
-	{Key: "teal", LightBg: "#ccfbf1", LightFg: "#0f766e", DarkBg: "#1d2e2e", DarkFg: "#5eead4", SwatchDot: "#14b8a6"},
+var (
+	projectRose    = projectColorSwatch{Key: "rose", LightBg: "#F4DDE1", LightFg: "#9B354B", DarkBg: "#3E2A34", DarkFg: "#E2A7B4"}
+	projectBlue    = projectColorSwatch{Key: "blue", LightBg: "#E3EBF9", LightFg: "#375D97", DarkBg: "#28364C", DarkFg: "#A6BCE4"}
+	projectEmerald = projectColorSwatch{Key: "emerald", LightBg: "#DFF0E5", LightFg: "#326C4D", DarkBg: "#273A32", DarkFg: "#98CBAE"}
+	projectViolet  = projectColorSwatch{Key: "violet", LightBg: "#EDE6F6", LightFg: "#6E4D96", DarkBg: "#362D47", DarkFg: "#C3B0DF"}
+	projectOrange  = projectColorSwatch{Key: "orange", LightBg: "#F6E7DA", LightFg: "#984A2D", DarkBg: "#3E3028", DarkFg: "#E0AD8F"}
+	projectCyan    = projectColorSwatch{Key: "cyan", LightBg: "#DFEDF4", LightFg: "#35647C", DarkBg: "#283A47", DarkFg: "#98C8DB"}
+	projectPink    = projectColorSwatch{LightBg: "#F4E3ED", LightFg: "#8E416B", DarkBg: "#402C3A", DarkFg: "#DBA9C4"}
+	projectAmber   = projectColorSwatch{Key: "amber", LightBg: "#F6EDD0", LightFg: "#795417", DarkBg: "#3A3325", DarkFg: "#DCC486"}
+	projectTeal    = projectColorSwatch{Key: "teal", LightBg: "#DDEFEA", LightFg: "#2B685D", DarkBg: "#293C3A", DarkFg: "#97C9BD"}
+
+	projectColorSwatches = []projectColorSwatch{
+		projectRose, projectBlue, projectEmerald, projectViolet, projectOrange, projectCyan, projectAmber, projectTeal,
+	}
+	// Keep the name-to-color mapping for projects with automatic colors.
+	projectMonogramSwatches = [...]projectColorSwatch{
+		projectBlue, projectEmerald, projectViolet, projectOrange, projectCyan, projectPink, projectAmber, projectTeal,
+	}
+)
+
+func (sw projectColorSwatch) colors(dark bool) (bg, fg ui.Color) {
+	if dark {
+		return ui.Hex(sw.DarkBg), ui.Hex(sw.DarkFg)
+	}
+	return ui.Hex(sw.LightBg), ui.Hex(sw.LightFg)
 }
 
 func projectSwatchColors(colorKey, fallbackName string, dark bool) (bg, fg, border ui.Color) {
@@ -833,11 +826,7 @@ func projectSwatchColors(colorKey, fallbackName string, dark bool) (bg, fg, bord
 	if key != "" {
 		for _, sw := range projectColorSwatches {
 			if sw.Key == key {
-				if dark {
-					bg, fg = ui.Hex(sw.DarkBg), ui.Hex(sw.DarkFg)
-				} else {
-					bg, fg = ui.Hex(sw.LightBg), ui.Hex(sw.LightFg)
-				}
+				bg, fg = sw.colors(dark)
 				return bg, fg, fg.Alpha(0.16)
 			}
 		}
@@ -848,12 +837,8 @@ func projectSwatchColors(colorKey, fallbackName string, dark bool) (bg, fg, bord
 func monogramStyle(name string, dark bool) (bg, fg, border ui.Color) {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
-	idx := int(h.Sum32()) % len(monogramSwatchesDark)
-	pair := monogramSwatchesDark[idx]
-	if !dark {
-		pair = monogramSwatchesLight[idx]
-	}
-	bg, fg = ui.Hex(pair[0]), ui.Hex(pair[1])
+	sw := projectMonogramSwatches[h.Sum32()%uint32(len(projectMonogramSwatches))]
+	bg, fg = sw.colors(dark)
 	border = fg.Alpha(0.14)
 	return bg, fg, border
 }
@@ -1834,7 +1819,7 @@ func agentColors(id string, dark bool) agentColorSpec {
 				Tile:     ui.Hex("#0E211B"),
 				GradFrom: ui.Hex("#10A37F"),
 				GradTo:   ui.Hex("#5EEAD4"),
-				LogoMono: ui.Hex("#E8FFF6"),
+				LogoMono: ui.Hex("#9BCDBE"),
 				Hue:      160,
 			}
 		}
@@ -1844,7 +1829,7 @@ func agentColors(id string, dark bool) agentColorSpec {
 			Tile:     ui.Hex("#E2F5EE"),
 			GradFrom: ui.Hex("#0E8F6E"),
 			GradTo:   ui.Hex("#22B8A0"),
-			LogoMono: ui.Hex("#065F46"),
+			LogoMono: ui.Hex("#276A58"),
 			Hue:      160,
 		}
 	case "claude":
@@ -1941,7 +1926,7 @@ func agentColors(id string, dark bool) agentColorSpec {
 				Tile:     ui.Hex("#1A1730"),
 				GradFrom: ui.Hex("#9B95BE"),
 				GradTo:   ui.Hex("#ECEAF8"),
-				LogoMono: ui.Hex("#ECEAF8"),
+				LogoMono: ui.Hex("#C4B9DE"),
 				Hue:      250,
 			}
 		}
@@ -1951,7 +1936,7 @@ func agentColors(id string, dark bool) agentColorSpec {
 			Tile:     ui.Hex("#ECEAF5"),
 			GradFrom: ui.Hex("#4F4970"),
 			GradTo:   ui.Hex("#1C1838"),
-			LogoMono: ui.Hex("#1C1838"),
+			LogoMono: ui.Hex("#51466C"),
 			Hue:      250,
 		}
 	}

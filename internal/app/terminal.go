@@ -7,10 +7,10 @@ import (
 	"strings"
 	"sync"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/terminal"
-	"vortex/internal/tern"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/terminal"
+	"kephal/internal/tern"
 )
 
 const NativeTerminalProtocol = 1
@@ -235,28 +235,18 @@ func (a *App) terminal(ctx context.Context, req ipc.Request) (any, error) {
 		return nil, domain.ErrInvalid
 	}
 	action, _ := strings.CutPrefix(req.Method, "terminal.")
-	if action == "attach" {
+	switch action {
+	case "attach":
 		return a.attachSessionTerminal(ctx, p)
+	case "stop":
+		return true, a.StopThreadTerminal(p.ThreadID, p.Attachment)
 	}
 	a.terminals.mu.Lock()
 	s := a.terminals.sessions[p.ThreadID]
-	switch action {
-	case "status":
-		a.terminals.mu.Unlock()
-		return s != nil, nil
-	case "stop":
-		if s == nil {
-			a.terminals.mu.Unlock()
-			return true, nil
-		}
-		result, err := s.control(p.Attachment, action, p.TerminalControl)
-		if result != nil {
-			delete(a.terminals.sessions, p.ThreadID)
-		}
-		a.terminals.mu.Unlock()
-		return result, err
-	}
 	a.terminals.mu.Unlock()
+	if action == "status" {
+		return s != nil, nil
+	}
 	if s == nil {
 		return nil, domain.ErrNotFound
 	}
@@ -281,6 +271,28 @@ func (a *App) HasThreadTerminal(threadID string) bool {
 	return exists
 }
 
+// StopThreadTerminal closes the terminal controlled by this attachment.
+func (a *App) StopThreadTerminal(threadID, attachment string) error {
+	return a.stopThreadTerminal(threadID, attachment, nil)
+}
+
+func (a *App) stopThreadTerminal(threadID, attachment string, expected *terminalSession) error {
+	a.terminals.mu.Lock()
+	defer a.terminals.mu.Unlock()
+	cur := a.terminals.sessions[threadID]
+	if cur == nil {
+		return nil
+	}
+	if expected != nil && cur != expected {
+		return domain.ErrConflict
+	}
+	result, err := cur.control(attachment, "stop", TerminalControl{})
+	if result != nil {
+		delete(a.terminals.sessions, threadID)
+	}
+	return err
+}
+
 // AttachDirectTerminal attaches directly in-memory without any IPC socket or JSON framing.
 func (a *App) AttachDirectTerminal(ctx context.Context, prefix string, rawParams any) (*DirectTerminal, error) {
 	if a == nil {
@@ -297,17 +309,7 @@ func (a *App) AttachDirectTerminal(ctx context.Context, prefix string, rawParams
 			return nil, err
 		}
 		return s.attachDirect(p.Attachment, p.Protocol, func() error {
-			a.terminals.mu.Lock()
-			defer a.terminals.mu.Unlock()
-			cur := a.terminals.sessions[p.ThreadID]
-			if cur == nil {
-				return nil
-			}
-			res, err := cur.control(p.Attachment, "stop", TerminalControl{})
-			if res != nil {
-				delete(a.terminals.sessions, p.ThreadID)
-			}
-			return err
+			return a.stopThreadTerminal(p.ThreadID, p.Attachment, s)
 		})
 	case "tern.pty.":
 		p, ok := rawParams.(CLITerminalPTYParams)

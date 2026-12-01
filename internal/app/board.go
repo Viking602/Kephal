@@ -13,10 +13,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	agent "vortex/internal/runtime"
-	"vortex/internal/tern"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
+	"kephal/internal/tern"
 )
 
 type BoardItem struct {

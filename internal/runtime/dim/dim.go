@@ -3,7 +3,7 @@ package dim
 import (
 	"context"
 
-	agent "vortex/internal/runtime"
+	agent "kephal/internal/runtime"
 )
 
 // Compile-time assertions confirming full Vortex adapter interface compliance.

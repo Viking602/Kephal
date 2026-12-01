@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"time"
 
-	"vortex/internal/app"
-	"vortex/internal/ipc"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/store"
+	"kephal/internal/app"
+	"kephal/internal/ipc"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
 )
 
 func runDaemon(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader) error {

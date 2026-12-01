@@ -15,11 +15,11 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
-	"vortex/internal/platform"
-	"vortex/internal/relay"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
+	"kephal/internal/platform"
+	"kephal/internal/relay"
 )
 
 // runRelay handles `kephal relay <subcommand>`:

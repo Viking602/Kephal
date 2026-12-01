@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
-	"vortex/internal/browser"
-	bAgent "vortex/internal/browser/agent"
-	"vortex/internal/domain"
-	"vortex/internal/ipc"
+	"kephal/internal/browser"
+	bAgent "kephal/internal/browser/agent"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 type BrowserTabsParams struct {

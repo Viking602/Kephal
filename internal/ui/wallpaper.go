@@ -1072,7 +1072,8 @@ func applyWallpaperTextContrast(p palette) palette {
 	p.Text = p.Text.Mix(primary, k)
 	p.TextMuted = p.TextMuted.Mix(muted, k*0.96)
 	p.TextSubtle = p.TextSubtle.Mix(subtle, k*0.94)
-	p.IconMuted = p.IconMuted.Mix(subtle, k*0.92)
+	// Keep controls visually secondary even at maximum reading clarity.
+	p.IconMuted = p.IconMuted.Mix(subtle, k*0.58)
 	p.MultiplierText = p.MultiplierText.Mix(subtle, k*0.88)
 
 	// Modestly deepen (Light) or brighten (Dark) semantic foreground text & icon accents

@@ -17,7 +17,7 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/egoist/mygo/ui"
 	mmd "github.com/egoist/mygo/ui/markdown"
-	"vortex/internal/workspace/webcheck"
+	"kephal/internal/workspace/webcheck"
 )
 
 // The gzip contains dist/mermaid.min.js from the mermaid@12.4.0 npm package.

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"vortex/internal/ipc"
+	"kephal/internal/ipc"
 )
 
 func mustRPCReq(t *testing.T, method string, payload any) ipc.Request {

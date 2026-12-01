@@ -12,7 +12,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestIsShellDesktopInputCommand(t *testing.T) {

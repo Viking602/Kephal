@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"vortex/internal/app"
-	"vortex/internal/browser"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/app"
+	"kephal/internal/browser"
+	"kephal/internal/ui/kubai"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"

@@ -9,7 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/browser"
+	"kephal/internal/browser"
 )
 
 func TestWindowsMonitorStructsAndInPlaceTexture(t *testing.T) {

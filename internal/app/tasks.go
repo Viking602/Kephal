@@ -10,9 +10,9 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/domain"
-	"vortex/internal/store"
-	"vortex/internal/workspace"
+	"kephal/internal/domain"
+	"kephal/internal/store"
+	"kephal/internal/workspace"
 )
 
 type DelegateParams struct {

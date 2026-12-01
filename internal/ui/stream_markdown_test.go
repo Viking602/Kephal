@@ -10,7 +10,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 )
 
 func TestStreamingTimelineReusesRowsUntilStructureChanges(t *testing.T) {

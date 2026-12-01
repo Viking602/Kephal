@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 
@@ -175,7 +175,7 @@ func isFailedEditToolStatus(status string) bool {
 		strings.HasPrefix(low, "interrupted")
 }
 
-func isAbsoluteChangedPath(rawPath string) bool {
+func isAbsolutePath(rawPath string) bool {
 	p := strings.TrimSpace(strings.ReplaceAll(rawPath, `\`, `/`))
 	if strings.HasPrefix(p, "/") {
 		return true
@@ -188,7 +188,7 @@ func normalizeWorktreeChangedPath(rawPath, worktree string) string {
 	if p == "" {
 		return ""
 	}
-	if wt := strings.TrimSpace(worktree); wt != "" && isAbsoluteChangedPath(p) {
+	if wt := strings.TrimSpace(worktree); wt != "" && isAbsolutePath(p) {
 		pSlash := strings.ReplaceAll(p, `\`, `/`)
 		wtSlash := strings.TrimRight(strings.ReplaceAll(filepath.Clean(wt), `\`, `/`), "/")
 		if wtSlash == "" {

@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"vortex/internal/browser"
+	"kephal/internal/browser"
 
 	"github.com/egoist/mygo/ui"
 )

@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"vortex/internal/domain"
+	"kephal/internal/domain"
 	"golang.org/x/sys/unix"
 )
 

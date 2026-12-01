@@ -5,13 +5,13 @@ import (
 	"strings"
 	"time"
 
-	"vortex/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	ailogo "github.com/yldm-tech/ai-logo/mygo"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 //go:embed brand/vortex-mac-512.png
@@ -101,16 +101,8 @@ func hasBrandLogo(id string) bool {
 	if slug == "" {
 		return false
 	}
-	if slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" {
-		return true
-	}
-	if _, err := ailogo.Parse(slug, ailogo.Color); err == nil {
-		return true
-	}
-	if _, err := ailogo.Parse(slug, ailogo.Mono); err == nil {
-		return true
-	}
-	return false
+	svg, _ := brandSVG(slug, true)
+	return svg != nil
 }
 
 // agentTileBadge renders the signature per-agent square rounded tile (R-12, R-13, R-14):
@@ -213,41 +205,38 @@ func modelBrandSlug(runtimeID, model string) string {
 }
 
 func aiBrandSVG(id string, color bool) *ui.SVG {
-	slug := aiBrandSlug(id)
-	if slug == "pi" {
-		return piBrandIcon
+	svg, _ := brandSVG(aiBrandSlug(id), color)
+	if svg == nil {
+		return kubai.Sparkles()
 	}
-	if slug == "dim" {
-		return dimBrandIcon
-	}
-	if slug == "magpie" {
-		return magpieBrandIcon
-	}
-	if slug == "opencode" {
+	return svg
+}
+
+func brandSVG(slug string, preferColor bool) (svg *ui.SVG, colored bool) {
+	switch slug {
+	case "pi":
+		return piBrandIcon, false
+	case "dim":
+		return dimBrandIcon, false
+	case "magpie":
+		return magpieBrandIcon, false
+	case "opencode":
 		if svg, err := ailogo.Parse(slug, ailogo.Mono); err == nil {
-			return svg
+			return svg, false
 		}
-		return opencodeBrandIcon
+		return opencodeBrandIcon, false
 	}
-	variant := ailogo.Mono
-	if color && slug != "openai" && slug != "kimi" {
-		variant = ailogo.Color
+	if preferColor && slug != "openai" && slug != "kimi" {
+		if svg, err := ailogo.Parse(slug, ailogo.Color); err == nil {
+			return svg, true
+		}
 	}
-	if svg, err := ailogo.Parse(slug, variant); err == nil {
-		return svg
-	}
-	if svg, err := ailogo.Parse(slug, ailogo.Mono); err == nil {
-		return svg
-	}
-	return kubai.Sparkles()
+	svg, _ = ailogo.Parse(slug, ailogo.Mono)
+	return svg, false
 }
 
 func brandMark(c *ui.Context, slug string, size float32) ui.Element {
-	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" || slug == "kimi" {
-		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).Shrink(0)
-	}
-	svg := aiBrandSVG(slug, true)
-	return ui.Image(c, svg).Size(size, size).Fit(ui.Contain).Shrink(0)
+	return runtimeLogoTinted(c, slug, size, c.Theme().TextMuted)
 }
 
 func runtimeLogo(c *ui.Context, runtimeID string, size float32) ui.Element {
@@ -255,11 +244,14 @@ func runtimeLogo(c *ui.Context, runtimeID string, size float32) ui.Element {
 }
 
 func runtimeLogoTinted(c *ui.Context, runtimeID string, size float32, monoCol ui.Color) ui.Element {
-	slug := aiBrandSlug(runtimeID)
-	if slug == "openai" || slug == "opencode" || slug == "pi" || slug == "dim" || slug == "magpie" || slug == "kimi" {
-		return ui.Icon(c, aiBrandSVG(slug, false)).Size(size, size).FontSize(size).TextColor(monoCol).Shrink(0)
+	svg, colored := brandSVG(aiBrandSlug(runtimeID), true)
+	if colored {
+		return ui.Image(c, svg).Size(size, size).Fit(ui.Contain).Shrink(0)
 	}
-	return brandMark(c, slug, size)
+	if svg == nil {
+		svg = kubai.Sparkles()
+	}
+	return ui.Icon(c, svg).Size(size, size).FontSize(size).TextColor(monoCol).Shrink(0)
 }
 
 func modelLogo(c *ui.Context, runtimeID, model string, size float32) ui.Element {

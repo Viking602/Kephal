@@ -12,14 +12,14 @@ import (
 	"sync"
 	"time"
 
-	"vortex/internal/domain"
-	"vortex/internal/extensions"
-	"vortex/internal/platform"
-	agent "vortex/internal/runtime"
-	"vortex/internal/runtime/agy"
-	"vortex/internal/runtime/claude"
-	"vortex/internal/terminal"
-	"vortex/internal/tern"
+	"kephal/internal/domain"
+	"kephal/internal/extensions"
+	"kephal/internal/platform"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/agy"
+	"kephal/internal/runtime/claude"
+	"kephal/internal/terminal"
+	"kephal/internal/tern"
 )
 
 const (

@@ -9,9 +9,9 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
-	"vortex/internal/app"
-	"vortex/internal/domain"
-	"vortex/internal/workspace"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/workspace"
 )
 
 func settleFrames(t *testing.T, tester *ui.Tester, maxDur time.Duration) {
@@ -96,7 +96,7 @@ func TestRightPanelFirstOpenCindyT3LauncherTabsAndExpand(t *testing.T) {
 	// instead of toggling the bottom drawer.
 	mustClick(t, tester, "打开面板")
 	settleFrames(t, tester, 350*time.Millisecond)
-	mustClick(t, tester, "终端")
+	mustClick(t, tester, s.tr("Open integrated session terminal in right panel"))
 	settleFrames(t, tester, 350*time.Millisecond)
 	if s.page != wsPageTerminal {
 		t.Fatalf("expected wsPageTerminal in right panel after clicking 终端, got %d", s.page)
@@ -165,6 +165,97 @@ func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {
 	settleFrames(t, tester, 400*time.Millisecond)
 	if !pv.mdPreview {
 		t.Fatal("expected pv.mdPreview=true after clicking Preview")
+	}
+}
+
+func TestWorkspaceFileToolbarAndReadingSurface(t *testing.T) {
+	const width, height = int(minWorkspacePaneWidth), 340
+	for _, mode := range []struct {
+		name string
+		dark bool
+	}{{"light", false}, {"dark", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Language = "en"
+			s.prefs.ShowWorkspace, s.page = true, wsPageFiles
+			s.wsOpenTabs = []int{wsPageTerminal, wsPageFiles}
+			thread := domain.Thread{ID: "file-toolbar-thread", Worktree: t.TempDir(), Branch: "main"}
+			pv := s.panel(thread.ID)
+			pv.dir = "workspace/directory-with-a-long-name/another-long-directory/source"
+			pv.files = []workspace.FileNode{
+				{Name: "cmd", Path: pv.dir + "/cmd", Directory: true},
+				{Name: "go.mod", Path: pv.dir + "/go.mod"},
+				{Name: "README.md", Path: pv.dir + "/README.md"},
+			}
+			p := resolvePalette("spring-missive", mode.dark, ui.Preferences{})
+			p.Wallpaper = presetWallpaperBitmap("alpine-dusk", true)
+			tt := ui.NewTester(func(c *ui.Context) {
+				c.SetTheme(themeConfigFor("spring-missive").Theme(mode.dark))
+				ui.Box(c).Fill().Draw(func(pt *ui.Painter, r ui.Rect) {
+					drawThemeBackdropRounded(pt, r, p, 0)
+				}).Children(func() { s.workspace(c, p, thread, false) })
+			}, width, height)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			saveShotIfRequested(t, "right-files-list-"+mode.name, tt.Image())
+			current, hasCurrent := tt.Find("source")
+			open, hasOpen := tt.AccessByRole(ui.RoleButton, s.tr("Open folder"))
+			if !hasCurrent || !hasOpen || current.W < 35 || current.X+current.W > open.Bounds.X {
+				t.Fatalf("current folder is clipped or overlaps the file actions at %d DIP: %+v", width, current)
+			}
+			filter, ok := tt.AccessByRole(ui.RoleTextField, s.tr("Filter files…"))
+			if !ok || !tt.HasText("go.mod") || !tt.HasText("README.md") {
+				t.Fatalf("missing file filter or entries: %v", tt.Texts())
+			}
+			tt.ClickAt(filter.Bounds.X+15, filter.Bounds.Y+8)
+			tt.Type("go.mod")
+			if pv.fileFilter != "go.mod" || !tt.HasText("go.mod") || tt.HasText("README.md") {
+				t.Fatalf("file filter did not narrow the list: %v", tt.Texts())
+			}
+
+			s.showFileInEditor(pv, workspace.File{Path: pv.dir + "/go.mod", Text: "module example.org/workbench\n\ngo 1.27.4\n\nrequire example.org/widget v1.2.0\n"})
+			tt.SetSize(540, height)
+			tt.Frame()
+			img := tt.Image()
+			bg := img.RGBAAt(img.Bounds().Dx()/2, img.Bounds().Dy()-20)
+			if ratio := contrastRatio(pv.edit.Theme.Text, ui.RGB(bg.R, bg.G, bg.B)); ratio < 4.5 {
+				t.Fatalf("file text contrast is %.2f on the rendered reading surface", ratio)
+			}
+			saveShotIfRequested(t, "right-files-editor-"+mode.name, img)
+
+			file := workspace.File{Path: pv.dir + "/long-file-browser-documentation-guide.md", Text: "# File browser\n\nEdit or preview Markdown."}
+			s.showFileInEditor(pv, file)
+			tt.SetSize(width, height)
+			tt.Frame()
+			saveShotIfRequested(t, "right-files-markdown-"+mode.name, tt.Image())
+			var lastEdge, lastY float32
+			for _, label := range []string{"Back to files", "Reload", "Save", "Preview", "Source"} {
+				button, ok := tt.AccessByRole(ui.RoleButton, s.tr(label))
+				bounds := button.Bounds
+				if !ok || bounds.W < 22 || (bounds.Y < lastY+4 && bounds.X < lastEdge) || bounds.X+bounds.W > float32(width) {
+					t.Fatalf("file toolbar button %q is clipped or overlaps at %d DIP: %+v (previous edge %.1f)", label, width, bounds, lastEdge)
+				}
+				lastEdge, lastY = bounds.X+bounds.W, bounds.Y
+			}
+			save, _ := tt.AccessByRole(ui.RoleButton, s.tr("Save"))
+			if !save.Disabled || !pv.mdPreview {
+				t.Fatal("a freshly opened Markdown file should show Preview with Save disabled")
+			}
+			mustClick(t, tt, s.tr("Source"))
+			if pv.mdPreview {
+				t.Fatal("Source did not activate the editor")
+			}
+			pv.edit.Buffer.Set(file.Text + "\n\nUnsaved edits.")
+			tt.Frame()
+			save, _ = tt.AccessByRole(ui.RoleButton, s.tr("Save"))
+			if save.Disabled {
+				t.Fatal("Save stayed disabled after editing")
+			}
+			mustClick(t, tt, s.tr("Back to files"))
+			if !s.needsConfirm || pv.file.Path != file.Path {
+				t.Fatal("going back should confirm before discarding edits")
+			}
+		})
 	}
 }
 

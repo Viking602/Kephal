@@ -13,8 +13,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"vortex/internal/platform"
-	"vortex/internal/runtime/stdio"
+	"kephal/internal/platform"
+	"kephal/internal/runtime/stdio"
 )
 
 // ACP (Agent Client Protocol) transport for `agy acp`.

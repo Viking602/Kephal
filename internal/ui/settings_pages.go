@@ -9,12 +9,12 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"vortex/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
-	"vortex/internal/app"
-	"vortex/internal/domain"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 // Tab 2: Shortcuts (flat hairline table directly on canvas)
@@ -819,7 +819,8 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 									b.Border(2, p.Text)
 								}
 								b.Children(func() {
-									ui.Box(c).Size(16, 16).Radius(8).Background(ui.Hex(swatch.SwatchDot))
+									_, ink := swatch.colors(p.Dark)
+									ui.Box(c).Size(16, 16).Radius(8).Background(ink)
 								}).OnClick(func() {
 									applyIcon(curKind, swatch.Key, curSym, curText)
 								})

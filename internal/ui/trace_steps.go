@@ -9,12 +9,12 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"vortex/internal/ui/kubai"
+	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"vortex/internal/domain"
-	"vortex/internal/platform"
+	"kephal/internal/domain"
+	"kephal/internal/platform"
 )
 
 // ============================================================================
@@ -499,8 +499,7 @@ func (s *desktop) v1StepRightMeta(c *ui.Context, p palette, key string, pt parse
 	}
 }
 
-// v1LiveSlice renders a borderless 3-line real-time output stream along the left
-// trace rail for commands running ≥3s (no card box; smooth unfold/fold).
+// v1LiveSlice displays up to three lines of live output below a running command.
 func v1LiveSlice(c *ui.Context, p palette, key string, lines []string, reduceMotion bool) {
 	if len(lines) == 0 {
 		return
@@ -508,11 +507,10 @@ func v1LiveSlice(c *ui.Context, p palette, key string, lines []string, reduceMot
 	if len(lines) > 3 {
 		lines = lines[len(lines)-3:]
 	}
-	rail := ui.Box(c.Key(key)).FillWidth().Padding(1, 0, 4, 13.5).Clip().
+	body := ui.Box(c.Key(key)).FillWidth().Padding(1, 0, 4, 13.5).Clip().
 		Transition(traceCollapseTransition(p, reduceMotion))
-	rail.Children(func() {
-		ui.Column(c).FillWidth().Padding(2, 0, 2, 17).Gap(1).
-			BorderWidth(0, 0, 0, 1.5).BorderColor(p.RunAccent.Alpha(0.45)).Children(func() {
+	body.Children(func() {
+		ui.Column(c).FillWidth().Padding(2, 0, 2, 18.5).Gap(1).Children(func() {
 			for i, line := range lines {
 				fg := p.TextMuted
 				if i == len(lines)-1 {
@@ -600,8 +598,7 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 	})
 }
 
-// v1FileChips renders flat borderless inline file links with +added/-removed counts along
-// the left trace rail under multi-file edit or python script steps.
+// v1FileChips shows file links and edit counts below multi-file edits or script steps.
 func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain.Entry, files []fileEditStat, running bool) {
 	if len(files) == 0 {
 		return
@@ -616,8 +613,8 @@ func (s *desktop) v1FileChips(c *ui.Context, p palette, v *sessionView, e domain
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	ui.Box(c.Key("v1-fchips-"+e.ID)).FillWidth().Padding(1, 0, 4, 13.5).
 		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
-		ui.Row(c).FillWidth().Wrap().Padding(1, 0, 1, 17).Gap(10).
-			AlignItems(ui.Center).BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Padding(1, 0, 1, 18.5).Gap(10).
+			AlignItems(ui.Center).Children(func() {
 			for i, f := range visible {
 				item := f
 				chip := ui.ButtonBase(c.Key(fmt.Sprintf("v1-fc-%s-%d", e.ID, i))).Label(shortBasePath(item.Path)).
@@ -1328,8 +1325,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 	}
 
 	ui.Box(c.Key("tool-rail-"+e.ID)).FillWidth().Padding(2, 0, 6, 10).Children(func() {
-		ui.Column(c).FillWidth().Padding(2, 0, 4, 14).Gap(6).
-			BorderWidth(0, 0, 0, 1).BorderColor(p.BorderSubtle).Children(func() {
+		ui.Column(c).FillWidth().Padding(2, 0, 4, 15).Gap(6).Children(func() {
 		// Multi-file edit flat inline links (no card or bordered chips)
 		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
 			ui.Row(c.Key("tool-edit-files-" + e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
@@ -1347,7 +1343,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			})
 		}
 
-		// Command line directly on the trace rail (no card header strip)
+		// Command line
 		if hasCmd {
 			cmdText := strings.Trim(pt.RawCommand, "\r\n")
 			cmdDisplay := "$ " + cmdText
@@ -1428,7 +1424,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			})
 		}
 
-		// Structured MCP view directly on the rail
+		// Structured MCP output
 		if showMCPToggle && !st.rawJSON {
 			if obj, _ := splitLeadingJSONObject(outText); len(obj) > 0 {
 				keys := make([]string, 0, len(obj))
@@ -1472,7 +1468,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			return
 		}
 
-		// Standard output or Errors-only filtered output directly on the rail
+		// Standard or filtered output
 		if hasOut {
 			displayOut := outText
 			if st.filterErrOnly {
