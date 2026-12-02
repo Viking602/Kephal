@@ -23,6 +23,11 @@ var defaultAutoRetryBackoffs = []time.Duration{
 	10 * time.Second,
 }
 
+var defaultSilentRetryBackoffs = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+}
+
 const autoRetryContinuePrompt = "The previous response was interrupted by a transient network or server error before finishing. Continue directly from where you left off without repeating already-completed work."
 
 func buildMidTurnRetryPrompt(r domain.Run, entries []domain.Entry) (string, bool) {
@@ -85,6 +90,13 @@ func (a *App) autoRetryBackoffs() []time.Duration {
 	return defaultAutoRetryBackoffs
 }
 
+func (a *App) silentRetryBackoffs() []time.Duration {
+	if a != nil && a.silentRetryDelays != nil {
+		return a.silentRetryDelays
+	}
+	return defaultSilentRetryBackoffs
+}
+
 func isSingletonEntryID(id string) bool {
 	switch id {
 	case "usage", "turn-changes", "plan", "agy-plan", "codex-plan", "claude-plan", "pi-plan", "dim-plan":
@@ -107,6 +119,7 @@ type streamSink struct {
 	boundSessionID   string
 	madeProgress     bool
 	hadActionOrReply bool
+	progressUpdates  int
 	attemptPrefix    string
 }
 
@@ -135,10 +148,10 @@ func (s *streamSink) setAttemptPrefix(prefix string) {
 	s.mu.Unlock()
 }
 
-func (s *streamSink) progressSnapshot() (sessionID string, madeProgress bool, hadActionOrReply bool) {
+func (s *streamSink) progressSnapshot() (sessionID string, madeProgress bool, hadActionOrReply bool, progressUpdates int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.boundSessionID, s.madeProgress, s.hadActionOrReply
+	return s.boundSessionID, s.madeProgress, s.hadActionOrReply, s.progressUpdates
 }
 
 func (s *streamSink) Update(u agent.Update) error {
@@ -151,8 +164,10 @@ func (s *streamSink) Update(u agent.Update) error {
 		(u.Kind == "assistant" && strings.TrimSpace(u.Text) != "") {
 		s.madeProgress = true
 		s.hadActionOrReply = true
+		s.progressUpdates++
 	} else if (u.Kind == "reasoning" || u.Kind == "plan") && strings.TrimSpace(u.Text) != "" {
 		s.madeProgress = true
+		s.progressUpdates++
 	}
 	s.mu.Unlock()
 	return s.pushUpdate(u)
@@ -380,17 +395,49 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 
 		if r.Kind == "agent" {
 			backoffs := a.autoRetryBackoffs()
-			for retryAttempt := 1; retryAttempt <= len(backoffs); retryAttempt++ {
-				if !agent.ShouldAutoRetry(outcome) || ctx.Err() != nil || a.isStopping() {
+			silentBackoffs := a.silentRetryBackoffs()
+			maxTotalSilent := len(silentBackoffs) * 2
+			visibleAttempt := 0
+			consecutiveSilent := 0
+			totalSilent := 0
+			attemptSeq := 0
+			for {
+				if ctx.Err() != nil || a.isStopping() {
 					break
 				}
-				delay := backoffs[retryAttempt-1]
-				retryID := fmt.Sprintf("auto-retry-%d", retryAttempt)
+				visibleRetry := agent.ShouldAutoRetry(outcome)
+				silentRetry := !visibleRetry && agent.ShouldSilentRetry(outcome)
+				if !visibleRetry && !silentRetry {
+					break
+				}
+
+				var delay time.Duration
+				if visibleRetry {
+					if visibleAttempt >= len(backoffs) {
+						break
+					}
+					visibleAttempt++
+					consecutiveSilent = 0
+					delay = backoffs[visibleAttempt-1]
+				} else {
+					if len(silentBackoffs) == 0 || consecutiveSilent >= len(silentBackoffs) || totalSilent >= maxTotalSilent {
+						break
+					}
+					delay = silentBackoffs[consecutiveSilent]
+					consecutiveSilent++
+					totalSilent++
+				}
+				attemptSeq++
+
+				retryID := fmt.Sprintf("auto-retry-%d", visibleAttempt)
 				reason := compactRetryReason(outcome.Detail)
 				emitRetryDiag := func(status, msg string, willRetry bool) {
+					if silentRetry {
+						return
+					}
 					payload, _ := json.Marshal(map[string]any{
 						"message":     msg,
-						"attempt":     retryAttempt,
+						"attempt":     visibleAttempt,
 						"maxAttempts": len(backoffs),
 						"willRetry":   willRetry,
 						"error":       outcome.Detail,
@@ -405,12 +452,19 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					_ = sink.flush()
 				}
 
-				slog.Warn("transient agent error; scheduling automatic retry",
-					"runtime", t.Runtime, "thread", t.ID, "run", r.ID,
-					"attempt", retryAttempt, "max_attempts", len(backoffs), "delay", delay, "detail", outcome.Detail)
-				emitRetryDiag("warning",
-					fmt.Sprintf("%s · retrying in %s (%d/%d)", reason, formatRetryDelay(delay), retryAttempt, len(backoffs)),
-					true)
+				if silentRetry {
+					slog.Warn("transient verification error; scheduling silent retry",
+						"runtime", t.Runtime, "thread", t.ID, "run", r.ID,
+						"attempt", consecutiveSilent, "max_attempts", len(silentBackoffs),
+						"total_attempts", totalSilent, "delay", delay, "detail", outcome.Detail)
+				} else {
+					slog.Warn("transient agent error; scheduling automatic retry",
+						"runtime", t.Runtime, "thread", t.ID, "run", r.ID,
+						"attempt", visibleAttempt, "max_attempts", len(backoffs), "delay", delay, "detail", outcome.Detail)
+					emitRetryDiag("warning",
+						fmt.Sprintf("%s · retrying in %s (%d/%d)", reason, formatRetryDelay(delay), visibleAttempt, len(backoffs)),
+						true)
+				}
 
 				if waitAutoRetryDelay(ctx, delay, controls, a.isStopping) {
 					emitRetryDiag("cancelled", "Stopped during automatic retry.", false)
@@ -421,9 +475,11 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					break
 				}
 
-				emitRetryDiag("warning", fmt.Sprintf("Retrying automatically (%d/%d)…", retryAttempt, len(backoffs)), true)
+				if !silentRetry {
+					emitRetryDiag("warning", fmt.Sprintf("Retrying automatically (%d/%d)…", visibleAttempt, len(backoffs)), true)
+				}
 
-				if retryAttempt >= 2 {
+				if silentRetry || visibleAttempt >= 2 {
 					if sm, ok := adapter.(agent.SessionManager); ok {
 						sm.EvictThread(t.ID)
 					}
@@ -432,7 +488,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					t = latest
 				}
 				_ = sink.flush()
-				boundSess, madeProgress, hadActionOrReply := sink.progressSnapshot()
+				boundSess, madeProgress, hadActionOrReply, progressBefore := sink.progressSnapshot()
 				if t.ProviderID == "" && boundSess != "" {
 					t.ProviderID = boundSess
 				}
@@ -467,20 +523,33 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 					retrySpec.Run.Input = a.appendSubagentRecoveryOrDelegationContext(t, hasWorkspaceMCP, r, retrySpec.Run.Input)
 				}
 
-				sink.setAttemptPrefix(fmt.Sprintf("r%d/", retryAttempt))
+				sink.setAttemptPrefix(fmt.Sprintf("r%d/", attemptSeq))
 				outcome = runAttempt(retrySpec)
+				_, _, _, progressAfter := sink.progressSnapshot()
+				if silentRetry && progressAfter > progressBefore {
+					consecutiveSilent = 0
+				}
 
-				switch outcome.State {
-				case domain.Completed:
-					emitRetryDiag("completed", fmt.Sprintf("Recovered on automatic retry (%d/%d)", retryAttempt, len(backoffs)), false)
-				case domain.Failed:
-					if !agent.ShouldAutoRetry(outcome) || retryAttempt == len(backoffs) {
-						emitRetryDiag("failed", fmt.Sprintf("Automatic retry failed (%d/%d): %s", retryAttempt, len(backoffs), compactRetryReason(outcome.Detail)), false)
-					} else {
-						emitRetryDiag("warning", fmt.Sprintf("Retry %d/%d failed: %s", retryAttempt, len(backoffs), compactRetryReason(outcome.Detail)), true)
+				if silentRetry {
+					if outcome.State == domain.Completed {
+						slog.Info("recovered on silent retry",
+							"runtime", t.Runtime, "thread", t.ID, "run", r.ID,
+							"total_attempts", totalSilent)
 					}
-				default:
-					emitRetryDiag("completed", fmt.Sprintf("Retry %d/%d stopped", retryAttempt, len(backoffs)), false)
+				} else {
+					switch outcome.State {
+					case domain.Completed:
+						emitRetryDiag("completed", fmt.Sprintf("Recovered on automatic retry (%d/%d)", visibleAttempt, len(backoffs)), false)
+					case domain.Failed:
+						hasMoreSilent := agent.ShouldSilentRetry(outcome) && len(silentBackoffs) > 0 && consecutiveSilent < len(silentBackoffs) && totalSilent < maxTotalSilent
+						if (!agent.ShouldAutoRetry(outcome) && !hasMoreSilent) || (!hasMoreSilent && visibleAttempt == len(backoffs)) {
+							emitRetryDiag("failed", fmt.Sprintf("Automatic retry failed (%d/%d): %s", visibleAttempt, len(backoffs), compactRetryReason(outcome.Detail)), false)
+						} else {
+							emitRetryDiag("warning", fmt.Sprintf("Retry %d/%d failed: %s", visibleAttempt, len(backoffs), compactRetryReason(outcome.Detail)), true)
+						}
+					default:
+						emitRetryDiag("completed", fmt.Sprintf("Retry %d/%d stopped", visibleAttempt, len(backoffs)), false)
+					}
 				}
 				if outcome.State != domain.Failed {
 					break

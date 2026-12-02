@@ -71,17 +71,19 @@ func (s *blockStreamState) applyCommitted(delta string) string {
 }
 
 type dimToolState struct {
-	id         string
-	name       string
-	input      string
-	output     string
-	status     string
-	exitCode   *int
-	dispatched bool
+	id                 string
+	name               string
+	input              string
+	output             string
+	status             string
+	exitCode           *int
+	dispatched         bool
+	argumentsCommitted bool
 }
 
 type pendingQuestionEntry struct {
 	branchID  string
+	eventID   string
 	requestID string
 	callID    string
 	questions []dimQuestion
@@ -93,6 +95,9 @@ type dimTurn struct {
 	rpc              *rpcClient
 	sessionID        string
 	branchID         string
+	events           *rpcSubscription
+	unsubscribe      func()
+	attachedRunning  bool
 	ephemeral        bool
 	model            string
 	customBoundModel string
@@ -105,10 +110,12 @@ type dimTurn struct {
 	textStreams      map[string]*blockStreamState
 	thinkingStreams  map[string]*blockStreamState
 	tools            map[string]*dimToolState
-	pendingApprovals map[string]string
+	approvalBranches map[string]string
 	pendingQuestions map[string]pendingQuestionEntry
+	questionThrough  map[string]uint64
 	pendingInputID   string
 	pendingSteers    map[string]bool
+	observedTurnID   string
 	activeTurnID     string
 	cancelling       bool
 	usageTotal       domain.UsageMetrics
@@ -163,20 +170,15 @@ func executeTurn(
 		textStreams:      make(map[string]*blockStreamState),
 		thinkingStreams:  make(map[string]*blockStreamState),
 		tools:            make(map[string]*dimToolState),
-		pendingApprovals: make(map[string]string),
+		approvalBranches: make(map[string]string),
 		pendingQuestions: make(map[string]pendingQuestionEntry),
+		questionThrough:  make(map[string]uint64),
 		pendingSteers:    make(map[string]bool),
 	}
 
+	defer t.closeSession()
 	if err := t.openSession(ctx); err != nil {
 		return agent.Result(domain.Failed, err.Error()), agent.IsTransientRetryableError(err.Error())
-	}
-	if t.ephemeral {
-		defer func() {
-			delCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = t.rpc.Call(delCtx, "session.delete", sessionDeleteParams{SessionID: t.sessionID}, nil)
-		}()
 	}
 
 	if t.ctxWindow <= 0 {
@@ -186,7 +188,7 @@ func executeTurn(
 
 	// Attach turn-scoped MCP servers via Dim's TemporaryMcp lease protocol.
 	if spec.Profile != nil && !ephemeral && len(spec.Profile.MCPServers) > 0 {
-		detachMCP, mcpErr := attachTemporaryMCP(ctx, t.rpc, t.sessionID, spec.Profile.MCPServers)
+		detachMCP, mcpErr := attachTemporaryMCP(ctx, t.rpc, t.sessionID, spec.Profile.MCPServers, spec.Tools)
 		if mcpErr != nil {
 			t.seq++
 			_ = sink.Update(agent.Update{
@@ -200,9 +202,6 @@ func executeTurn(
 			defer detachMCP()
 		}
 	}
-
-	events, unsub := t.rpc.Subscribe(t.sessionID)
-	defer unsub()
 
 	prompt := strings.TrimSpace(spec.Run.Input)
 	if len(spec.Run.Skills) > 0 {
@@ -218,6 +217,9 @@ func executeTurn(
 	}
 	if len(content) == 0 {
 		return agent.Result(domain.Failed, "empty user input"), false
+	}
+	if t.attachedRunning {
+		t.restoreQuestions(ctx)
 	}
 
 	subID, err := newUUIDv4()
@@ -236,7 +238,7 @@ func executeTurn(
 	}
 	t.pendingInputID = subRes.Event.ID
 
-	return t.loop(ctx, controls, events)
+	return t.loop(ctx, controls)
 }
 
 func (t *dimTurn) openSession(ctx context.Context) error {
@@ -272,15 +274,8 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 	}
 
 	if !t.ephemeral && strings.TrimSpace(t.spec.Thread.ProviderID) != "" {
-		var attachRes sessionAttachResult
-		err := t.rpc.Call(ctx, "session.attach", sessionAttachParams{
-			SessionID: t.spec.Thread.ProviderID,
-		}, &attachRes)
+		attachRes, err := t.attachSession(ctx, t.spec.Thread.ProviderID)
 		if err == nil {
-			t.sessionID = attachRes.SessionID
-			if attachRes.DefaultBranch != nil && attachRes.DefaultBranch.BranchID != "" {
-				t.branchID = attachRes.DefaultBranch.BranchID
-			}
 			if attachRes.Model.ModelID != "" {
 				t.model = joinModelID(attachRes.Model)
 			}
@@ -331,11 +326,52 @@ func (t *dimTurn) openSession(ctx context.Context) error {
 	if startup == nil && (nativeTier == domain.TierFast || nativeTier == domain.TierUltrafast) {
 		t.speed = agent.NewSpeedTracker(time.Now(), string(nativeTier))
 	}
-	t.sessionID = createRes.SessionID
+	if _, err := t.attachSession(ctx, createRes.SessionID); err != nil {
+		t.releaseSession(createRes.SessionID, true)
+		return fmt.Errorf("attach new dim session: %w", err)
+	}
 	if createRes.Model.ModelID != "" {
 		t.model = joinModelID(createRes.Model)
 	}
 	return nil
+}
+
+func (t *dimTurn) attachSession(ctx context.Context, sessionID string) (sessionAttachResult, error) {
+	// Dim can send replayed approvals immediately after the attach reply.
+	events, unsubscribe := t.rpc.Subscribe(sessionID)
+	var result sessionAttachResult
+	if err := t.rpc.Call(ctx, "session.attach", sessionAttachParams{SessionID: sessionID}, &result); err != nil {
+		unsubscribe()
+		return result, err
+	}
+	t.sessionID = sessionID
+	t.events = events
+	t.unsubscribe = unsubscribe
+	t.attachedRunning = result.Running
+	if result.DefaultBranch != nil && result.DefaultBranch.BranchID != "" {
+		t.branchID = result.DefaultBranch.BranchID
+	}
+	return result, nil
+}
+
+func (t *dimTurn) closeSession() {
+	if t.unsubscribe != nil {
+		t.unsubscribe()
+	}
+	t.releaseSession(t.sessionID, t.ephemeral)
+}
+
+func (t *dimTurn) releaseSession(sessionID string, remove bool) {
+	if sessionID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if remove {
+		_ = t.rpc.Call(ctx, "session.delete", sessionDeleteParams{SessionID: sessionID}, nil)
+		return
+	}
+	_ = t.rpc.Call(ctx, "session.detach", sessionIDParams{SessionID: sessionID}, nil)
 }
 
 func (t *dimTurn) syncResumedConfig(ctx context.Context, mode domain.PermissionMode, effort domain.EffortLevel, requestedTier, prevTier domain.ServiceTier, resolvedSel *modelSelectionWire, startup *startupInputWire) error {
@@ -616,23 +652,14 @@ func (t *dimTurn) runCompact(ctx context.Context) agent.Outcome {
 	return agent.Result(domain.Completed, "")
 }
 
-func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control, events <-chan rpcNotification) (agent.Outcome, bool) {
+func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agent.Outcome, bool) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	var (
 		stopAfter <-chan time.Time
-		steerWait <-chan time.Time
-		steerT    *time.Timer
+		stopped   <-chan error
 	)
-	stopSteerWait := func() {
-		if steerT != nil {
-			steerT.Stop()
-			steerT = nil
-		}
-		steerWait = nil
-	}
-	defer stopSteerWait()
 
 	for {
 		if t.turnEnded && len(t.pendingSteers) == 0 {
@@ -641,20 +668,25 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control, event
 
 		select {
 		case <-ctx.Done():
-			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = t.rpc.Call(stopCtx, "session.stop", sessionStopParams{
-				SessionID: t.sessionID,
-				BranchID:  t.branchID,
-				Reason:    "context_cancelled",
-			}, nil)
-			cancel()
+			if !t.cancelling {
+				_ = t.stopTurn(t.pendingInputID, "context_cancelled")
+			}
 			t.finishAll("interrupted")
 			return agent.StoppedOutcome(ctx), false
 
 		case <-t.rpc.Closed():
-			t.finishAll("failed")
+			// The last frame may have ended the turn before the socket closed.
+			queueErr := t.drainNotifications(ctx)
+			if t.turnEnded && len(t.pendingSteers) == 0 {
+				return t.finalizeOutcome(), t.shouldRetry()
+			}
 			if t.cancelling {
+				t.finishAll("interrupted")
 				return agent.Result(domain.Interrupted, "Dim session interrupted."), false
+			}
+			t.finishAll("failed")
+			if queueErr != nil {
+				return agent.Result(domain.Failed, queueErr.Error()), false
 			}
 			detail := "dim daemon connection closed"
 			if err := t.rpc.CloseErr(); err != nil {
@@ -662,13 +694,20 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control, event
 			}
 			return agent.Result(domain.Failed, detail), agent.IsTransientRetryableError(detail)
 
-		case ctrl := <-controls:
+		case ctrl, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
 			switch ctrl.Kind {
 			case "cancel":
 				if !t.cancelling {
 					t.cancelling = true
 					stopAfter = time.After(8 * time.Second)
-					go t.sendCancel()
+					result := make(chan error, 1)
+					stopped = result
+					inputID := t.pendingInputID
+					go func() { result <- t.stopTurn(inputID, "cancelled") }()
 				}
 			case "approval":
 				t.handleApprovalDecision(ctrl.ID, ctrl.Decision)
@@ -680,46 +719,68 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control, event
 			t.finishAll("interrupted")
 			return agent.Result(domain.Interrupted, "Dim did not confirm turn stop before timeout."), false
 
-		case <-steerWait:
-			clear(t.pendingSteers)
-			return t.finalizeOutcome(), t.shouldRetry()
+		case err := <-stopped:
+			stopped = nil
+			if err == nil {
+				// The stop reply is a delivery barrier. A withdrawn or idle input
+				// can settle without emitting a turn/end for this run.
+				_ = t.drainNotifications(ctx)
+				if !t.turnEnded || len(t.pendingSteers) > 0 {
+					t.endTurn("cancelled", "Dim session interrupted.")
+				}
+				clear(t.pendingSteers)
+			}
 
 		case now := <-ticker.C:
 			if t.speed.ShouldEmit(now) {
 				t.emitLiveUsage(now, false)
 			}
 
-		case n := <-events:
-			t.handleNotification(ctx, n)
-			if t.turnEnded {
-				if len(t.pendingSteers) == 0 {
-					return t.finalizeOutcome(), t.shouldRetry()
+		case <-t.events.ready:
+			n, err := t.events.next()
+			if err != nil {
+				if !t.cancelling {
+					_ = t.stopTurn(t.pendingInputID, "notification_overflow")
 				}
-				if steerT == nil {
-					steerT = time.NewTimer(150 * time.Millisecond)
-					steerWait = steerT.C
-				}
-			} else if len(t.pendingSteers) == 0 {
-				stopSteerWait()
+				t.finishAll("failed")
+				return agent.Result(domain.Failed, err.Error()), false
 			}
+			t.handleNotification(ctx, n)
 		}
 	}
 }
 
-func (t *dimTurn) sendCancel() {
+func (t *dimTurn) drainNotifications(ctx context.Context) error {
+	notices, err := t.events.drain()
+	for _, notice := range notices {
+		if t.turnEnded && len(t.pendingSteers) == 0 {
+			break
+		}
+		t.handleNotification(ctx, notice)
+	}
+	return err
+}
+
+func (t *dimTurn) stopTurn(inputID, reason string) error {
 	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if t.pendingInputID != "" && t.rpc.HasFeature("session.input.withdraw") {
-		_ = t.rpc.Call(cctx, "session.input.withdraw", map[string]any{
+	if inputID != "" {
+		var withdraw struct {
+			Status string `json:"status"`
+		}
+		err := t.rpc.Call(cctx, "session.input.withdraw", map[string]any{
 			"sessionId": t.sessionID,
 			"branchId":  t.branchID,
-			"inputId":   t.pendingInputID,
-		}, nil)
+			"inputId":   inputID,
+		}, &withdraw)
+		if err == nil && withdraw.Status == "deleted" {
+			return nil
+		}
 	}
-	_ = t.rpc.Call(cctx, "session.stop", sessionStopParams{
+	return t.rpc.Call(cctx, "session.stop", sessionStopParams{
 		SessionID: t.sessionID,
 		BranchID:  t.branchID,
-		Reason:    "cancelled",
+		Reason:    reason,
 	}, nil)
 }
 
@@ -743,7 +804,6 @@ func (t *dimTurn) handleSteer(ctx context.Context, text string) {
 		Mode:         "steer",
 	}, &subRes); err == nil && subRes.Event.ID != "" {
 		t.pendingSteers[subRes.Event.ID] = true
-		t.turnEnded = false
 	}
 }
 
@@ -758,8 +818,7 @@ func (t *dimTurn) handleApprovalDecision(id, decision string) {
 		t.speed.ResumeGeneration(time.Now())
 		return
 	}
-	if branchID, ok := t.pendingApprovals[id]; ok {
-		delete(t.pendingApprovals, id)
+	if branchID := t.approvalBranches[id]; branchID != "" {
 		dimDec := mapApprovalDecision(decision)
 		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = t.rpc.Call(cctx, "approval.respond", approvalRespondParams{
@@ -769,8 +828,7 @@ func (t *dimTurn) handleApprovalDecision(id, decision string) {
 			Decision:  dimDec,
 		}, nil)
 		cancel()
-		_ = t.sink.ApprovalResolved(id, "resolved")
-		t.speed.ResumeGeneration(time.Now())
+		t.resolveApproval(id, "resolved")
 	}
 }
 
@@ -793,11 +851,12 @@ func (t *dimTurn) handleNotification(ctx context.Context, n rpcNotification) {
 		}
 	case "approval.cancelled", "approval.resolved":
 		var resolved approvalResolvedNoticeWire
-		if json.Unmarshal(n.Params, &resolved) == nil && resolved.RequestID != "" {
-			if _, ok := t.pendingApprovals[resolved.RequestID]; ok {
-				delete(t.pendingApprovals, resolved.RequestID)
-				_ = t.sink.ApprovalResolved(resolved.RequestID, "resolved")
+		if json.Unmarshal(n.Params, &resolved) == nil {
+			state := "resolved"
+			if n.Method == "approval.cancelled" {
+				state = "expired"
 			}
+			t.resolveApproval(resolved.RequestID, state)
 		}
 	case "session.context.usage":
 		var cu contextUsageWire
@@ -807,7 +866,15 @@ func (t *dimTurn) handleNotification(ctx context.Context, n rpcNotification) {
 	case "session.notice":
 		var sn sessionNoticeWire
 		if json.Unmarshal(n.Params, &sn) == nil {
-			if sn.Kind == "context.usage" || strings.Contains(sn.Kind, "usage") {
+			switch {
+			case sn.Source == "Collaboration" && sn.Kind == "memberApprovalEnded":
+				var ended struct {
+					ApprovalID string `json:"approvalId"`
+				}
+				if json.Unmarshal(sn.Data, &ended) == nil {
+					t.resolveApproval(ended.ApprovalID, "expired")
+				}
+			case sn.Kind == "context.usage" || strings.Contains(sn.Kind, "usage"):
 				var cu contextUsageWire
 				if json.Unmarshal(sn.Data, &cu) == nil && cu.ContextWindow > 0 {
 					t.applyContextUsage(cu)
@@ -817,19 +884,14 @@ func (t *dimTurn) handleNotification(ctx context.Context, n rpcNotification) {
 	case "session.closed":
 		var closed sessionClosedNoticeWire
 		_ = json.Unmarshal(n.Params, &closed)
-		if !t.turnEnded {
-			t.turnEnded = true
-			if t.cancelling {
-				t.turnEndStatus = "cancelled"
-			} else {
-				t.turnEndStatus = "failed"
-				t.turnEndReason = firstNonEmpty(closed.Reason, "session closed")
-			}
-		}
+		t.endSession(firstNonEmpty(closed.Reason, "Dim session closed."))
 	}
 }
 
 func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
+	if !t.isActiveTurn() || (p.BranchID != "" && p.BranchID != t.branchID) || (p.TurnID != "" && p.TurnID != t.activeTurnID) {
+		return
+	}
 	reqKey := firstNonEmpty(p.RequestID, "default")
 	now := time.Now()
 	if p.Thinking != "" || p.ThinkingOffset > 0 {
@@ -846,6 +908,18 @@ func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
 			t.speed.RecordDelta(now, delta)
 		}
 	}
+	for _, progress := range p.Tools {
+		if progress.CallID == "" {
+			continue
+		}
+		tool := t.ensureTool(progress.CallID, progress.Name)
+		if tool.argumentsCommitted || tool.status != "inProgress" || (tool.dispatched && tool.input == progress.Arguments) {
+			continue
+		}
+		t.finishOpenBlock("completed")
+		tool.input = progress.Arguments
+		t.emitTool(tool)
+	}
 	if p.Retry != nil && p.Retry.Attempt > 0 {
 		_ = t.sink.Update(agent.Update{
 			ID:     fmt.Sprintf("dim-retry-%s-%d", reqKey, p.Retry.Attempt),
@@ -861,40 +935,59 @@ func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
 }
 
 func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEventWire) {
-	if ev.ParentCallID != "" {
-		// Child delegation events belong to sub-timeline batches rather than primary assistant output.
+	branchID = firstNonEmpty(branchID, t.branchID)
+	primary := branchID == t.branchID && ev.ParentCallID == ""
+	eventType := ev.Type + "/" + ev.Name
+	if primary && t.handleTurnBoundary(eventType, ev.Data) {
 		return
 	}
-	if branchID == "" {
-		branchID = firstNonEmpty(t.branchID, "main")
-	}
-	eventType := ev.Type + "/" + ev.Name
-	now := time.Now()
-
+	active := primary && t.isActiveTurn()
+	// Child calls can ask questions, while only this turn's own tool calls
+	// are rendered in the transcript.
 	switch eventType {
-	case "turn/start":
-		var d turnStartDataWire
-		if json.Unmarshal(ev.Data, &d) == nil && d.TurnID != "" {
-			t.activeTurnID = d.TurnID
-			_ = t.sink.Started(d.TurnID)
-			t.speed.ResumeGeneration(now)
-		}
-	case "input/consumed":
-		var d inputConsumedDataWire
+	case "step/tool-call":
+		var d toolCallDataWire
 		if json.Unmarshal(ev.Data, &d) == nil {
-			if d.InputID == t.pendingInputID {
-				t.pendingInputID = ""
+			if active {
+				t.finishOpenBlock("completed")
 			}
-			delete(t.pendingSteers, d.InputID)
+			for _, call := range d.Calls {
+				if active {
+					t.emitToolCall(call)
+				}
+				if cutoff := t.questionThrough[branchID]; call.Name == "ask_user" && (cutoff == 0 || ev.Sequence > cutoff) {
+					t.onAskUserToolCall(branchID, ev.ID, d.RequestID, call)
+				}
+			}
 		}
-	case "input/deleted":
-		var d inputDeletedDataWire
+		return
+	case "step/tool-completed":
+		var d toolCompletedDataWire
+		if json.Unmarshal(ev.Data, &d) == nil && d.CallID != "" {
+			t.resolveQuestionForCall(branchID, d.CallEventID, d.RequestID, d.CallID)
+			if active {
+				t.finishToolCall(d.CallID, "", d.Result)
+			}
+		}
+		return
+	case "step/tool-result":
+		var d toolResultDataWire
 		if json.Unmarshal(ev.Data, &d) == nil {
-			if d.InputID == t.pendingInputID {
-				t.pendingInputID = ""
+			for _, item := range d.Results {
+				t.resolveQuestionForCall(branchID, d.CallEventID, d.RequestID, item.CallID)
+				if active {
+					t.finishToolCall(item.CallID, "", item.Result)
+				}
 			}
-			delete(t.pendingSteers, d.InputID)
 		}
+		return
+	}
+	if !active {
+		return
+	}
+
+	now := time.Now()
+	switch eventType {
 	case "step/model-start":
 		t.speed.ResumeGeneration(now)
 	case "step/thinking":
@@ -926,26 +1019,7 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 		var d toolUseDataWire
 		if json.Unmarshal(ev.Data, &d) == nil && d.Call.ID != "" {
 			t.finishOpenBlock("completed")
-			st := t.ensureTool(d.Call.ID, d.Call.Name)
-			if len(d.Call.Input) > 0 {
-				st.input = compactAnyJSON(d.Call.Input)
-			}
-			t.emitTool(st)
-		}
-	case "step/tool-call":
-		var d toolCallDataWire
-		if json.Unmarshal(ev.Data, &d) == nil {
-			t.finishOpenBlock("completed")
-			for _, call := range d.Calls {
-				st := t.ensureTool(call.ID, call.Name)
-				if len(call.Input) > 0 {
-					st.input = compactAnyJSON(call.Input)
-				}
-				t.emitTool(st)
-				if call.Name == "ask_user" {
-					t.onAskUserToolCall(branchID, d.RequestID, call)
-				}
-			}
+			t.emitToolCall(d.Call)
 		}
 	case "step/tool-start":
 		var d toolStartDataWire
@@ -953,20 +1027,6 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 			st := t.ensureTool(d.CallID, "")
 			st.status = "inProgress"
 			t.emitTool(st)
-		}
-	case "step/tool-completed":
-		var d toolCompletedDataWire
-		if json.Unmarshal(ev.Data, &d) == nil && d.CallID != "" {
-			t.resolveQuestionForCall(d.RequestID, d.CallID)
-			t.finishToolCall(d.CallID, "", d.Result)
-		}
-	case "step/tool-result":
-		var d toolResultDataWire
-		if json.Unmarshal(ev.Data, &d) == nil {
-			for _, item := range d.Results {
-				t.resolveQuestionForCall(d.RequestID, item.CallID)
-				t.finishToolCall(item.CallID, "", item.Result)
-			}
 		}
 	case "step/model-output-end":
 		var d modelOutputEndDataWire
@@ -1011,18 +1071,129 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 			Text:   marshalJSONString(map[string]any{"status": d.Status, "reason": d.Reason, "error": d.Error}),
 			Status: status,
 		})
+	}
+}
+
+func (t *dimTurn) handleTurnBoundary(eventType string, data json.RawMessage) bool {
+	switch eventType {
+	case "turn/start":
+		// A resumed branch can already have work in progress. The consumed
+		// input event identifies which turn belongs to Kephal's submission.
+		var started turnStartDataWire
+		if json.Unmarshal(data, &started) == nil && started.TurnID != "" {
+			t.observedTurnID = started.TurnID
+		}
+	case "input/consumed", "input/deleted":
+		var input inputEventDataWire
+		if json.Unmarshal(data, &input) != nil || input.InputID == "" {
+			return true
+		}
+		initial := input.InputID == t.pendingInputID
+		steered := t.pendingSteers[input.InputID]
+		if initial {
+			t.pendingInputID = ""
+		}
+		delete(t.pendingSteers, input.InputID)
+		if eventType == "input/consumed" && (initial || (steered && t.pendingInputID == "")) {
+			t.startObservedTurn()
+		} else if eventType == "input/deleted" && initial {
+			clear(t.pendingSteers)
+			t.endTurn("cancelled", "Dim withdrew the input before the turn started.")
+		}
 	case "turn/end":
-		var d turnEndDataWire
-		if json.Unmarshal(ev.Data, &d) == nil {
-			t.turnEnded = true
-			t.turnEndStatus = d.Status
-			t.turnEndReason = firstNonEmpty(d.Error, d.Reason)
-			t.finishAll(mapTurnStatusToUpdateStatus(d.Status))
+		var ended turnEndDataWire
+		if t.isActiveTurn() && json.Unmarshal(data, &ended) == nil && ended.TurnID == t.activeTurnID {
+			t.endTurn(ended.Status, firstNonEmpty(ended.Error, ended.Reason))
+		}
+	case "branch/end":
+		t.endSession("Dim conversation branch ended.")
+	default:
+		return false
+	}
+	return true
+}
+
+func (t *dimTurn) startObservedTurn() {
+	if t.observedTurnID == "" || t.observedTurnID == t.activeTurnID {
+		return
+	}
+	t.activeTurnID = t.observedTurnID
+	t.turnEnded = false
+	t.lastError = ""
+	_ = t.sink.Started(t.activeTurnID)
+	t.speed.ResumeGeneration(time.Now())
+}
+
+func (t *dimTurn) isActiveTurn() bool {
+	return !t.turnEnded && t.activeTurnID != "" && t.activeTurnID == t.observedTurnID
+}
+
+func (t *dimTurn) endTurn(status, reason string) {
+	t.turnEnded = true
+	t.turnEndStatus = status
+	t.turnEndReason = reason
+	t.finishAll(mapTurnStatusToUpdateStatus(status))
+}
+
+func (t *dimTurn) endSession(reason string) {
+	if !t.turnEnded || len(t.pendingSteers) > 0 {
+		status := "failed"
+		if t.cancelling {
+			status = "cancelled"
+		}
+		t.endTurn(status, reason)
+	}
+	clear(t.pendingSteers)
+}
+
+func (t *dimTurn) restoreQuestions(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	t.restoreBranchQuestions(ctx, t.branchID)
+	var directory struct {
+		Branches []struct {
+			ID    string `json:"branchId"`
+			State string `json:"state"`
+		} `json:"branches"`
+	}
+	if err := t.rpc.Call(ctx, "session.branches", sessionIDParams{SessionID: t.sessionID}, &directory); err != nil {
+		return
+	}
+	for _, branch := range directory.Branches {
+		if branch.State == "open" && branch.ID != "" && branch.ID != t.branchID && ctx.Err() == nil {
+			t.restoreBranchQuestions(ctx, branch.ID)
 		}
 	}
 }
 
-func (t *dimTurn) onAskUserToolCall(branchID, requestID string, call toolCallWire) {
+func (t *dimTurn) restoreBranchQuestions(ctx context.Context, branchID string) {
+	params := pendingQuestionsParams{SessionID: t.sessionID, BranchID: branchID}
+	var batches []pendingQuestionBatch
+	for {
+		var page pendingQuestionsResult
+		if err := t.rpc.Call(ctx, "session.question.pending", params, &page); err != nil {
+			return
+		}
+		batches = append(batches, page.Batches...)
+		if len(page.Next) == 0 || string(page.Next) == "null" {
+			t.questionThrough[branchID] = page.Through
+			break
+		}
+		params.Through = page.Through
+		params.After = page.Next
+	}
+	for _, batch := range batches {
+		for _, call := range batch.Calls {
+			t.onAskUserToolCall(branchID, batch.EventID, batch.RequestID, call)
+		}
+	}
+}
+
+func (t *dimTurn) onAskUserToolCall(branchID, eventID, requestID string, call toolCallWire) {
+	qID := firstNonEmpty(eventID, requestID) + ":" + call.ID
+	if _, exists := t.pendingQuestions[qID]; exists {
+		return
+	}
 	qs, ok := parseDimQuestions(call.Input)
 	if !ok {
 		return
@@ -1031,9 +1202,9 @@ func (t *dimTurn) onAskUserToolCall(branchID, requestID string, call toolCallWir
 	if err != nil {
 		return
 	}
-	qID := requestID + ":" + call.ID
 	t.pendingQuestions[qID] = pendingQuestionEntry{
 		branchID:  branchID,
+		eventID:   eventID,
 		requestID: requestID,
 		callID:    call.ID,
 		questions: qs,
@@ -1053,15 +1224,10 @@ func (t *dimTurn) onAskUserToolCall(branchID, requestID string, call toolCallWir
 	})
 }
 
-func (t *dimTurn) resolveQuestionForCall(requestID, callID string) {
-	qID := requestID + ":" + callID
-	if _, ok := t.pendingQuestions[qID]; ok {
-		delete(t.pendingQuestions, qID)
-		_ = t.sink.ApprovalResolved(qID, "resolved")
-		return
-	}
+func (t *dimTurn) resolveQuestionForCall(branchID, eventID, requestID, callID string) {
 	for id, entry := range t.pendingQuestions {
-		if entry.callID == callID && (requestID == "" || entry.requestID == requestID) {
+		if entry.branchID == branchID && entry.callID == callID &&
+			(eventID == "" || entry.eventID == eventID) && (requestID == "" || entry.requestID == requestID) {
 			delete(t.pendingQuestions, id)
 			_ = t.sink.ApprovalResolved(id, "resolved")
 		}
@@ -1069,8 +1235,11 @@ func (t *dimTurn) resolveQuestionForCall(requestID, callID string) {
 }
 
 func (t *dimTurn) onApprovalRequest(req approvalRequestNoticeWire) {
+	if _, seen := t.approvalBranches[req.RequestID]; seen || req.RequestID == "" {
+		return
+	}
 	branchID := firstNonEmpty(req.BranchID, t.branchID, "main")
-	t.pendingApprovals[req.RequestID] = branchID
+	t.approvalBranches[req.RequestID] = branchID
 	t.speed.PauseGeneration(time.Now())
 	summary := req.Reason
 	if summary == "" && len(req.Call.Input) > 0 {
@@ -1091,6 +1260,25 @@ func (t *dimTurn) onApprovalRequest(req approvalRequestNoticeWire) {
 		Digest:    digest,
 		ExpiresAt: time.Now().Add(approvalTTL),
 	})
+}
+
+func (t *dimTurn) resolveApproval(id, state string) {
+	if t.approvalBranches[id] != "" {
+		// Retain the ID so a replay racing the live stream cannot reopen it.
+		t.approvalBranches[id] = ""
+		_ = t.sink.ApprovalResolved(id, state)
+		t.speed.ResumeGeneration(time.Now())
+	}
+}
+
+func (t *dimTurn) emitToolCall(call toolCallWire) {
+	tool := t.ensureTool(call.ID, call.Name)
+	tool.argumentsCommitted = true
+	tool.input = ""
+	if len(call.Input) > 0 {
+		tool.input = compactAnyJSON(call.Input)
+	}
+	t.emitTool(tool)
 }
 
 func (t *dimTurn) finishToolCall(callID, callName string, res toolResultWire) {
@@ -1331,6 +1519,8 @@ func (t *dimTurn) finishAll(status string) {
 
 func (t *dimTurn) finalizeOutcome() agent.Outcome {
 	switch t.turnEndStatus {
+	case "completed":
+		return agent.Result(domain.Completed, "")
 	case "cancelled":
 		return agent.Result(domain.Interrupted, firstNonEmpty(t.turnEndReason, "DimAgent turn interrupted."))
 	case "failed":

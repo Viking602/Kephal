@@ -66,6 +66,7 @@ type App struct {
 	lastMagpieSync    time.Time
 	magpieDetector    func(context.Context, string, []string) MagpieStatus
 	retryBackoffs     []time.Duration // optional override for tests; nil uses defaultAutoRetryBackoffs
+	silentRetryDelays []time.Duration // optional override for tests; nil uses defaultSilentRetryBackoffs
 }
 
 type cachedProbe struct {

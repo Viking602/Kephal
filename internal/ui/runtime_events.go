@@ -10,11 +10,11 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"kephal/internal/ui/kubai"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/ui/kubai"
 
 	"kephal/internal/app"
 	"kephal/internal/domain"
@@ -338,8 +338,8 @@ func firstNonEmptyLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func (s *desktop) centeredEventDivider(c *ui.Context, p palette, key string, content func()) {
-	ui.Row(c.Key(key)).FillWidth().AlignItems(ui.Center).Gap(10).Padding(4, 0).Children(func() {
+func (s *desktop) centeredEventDivider(c *ui.Context, p palette, key string, content func()) ui.Element {
+	return ui.Row(c.Key(key)).FillWidth().AlignItems(ui.Center).Gap(10).Padding(4, 0).Children(func() {
 		ui.Box(c).Grow(1).MinWidth(16).Height(1).Background(p.BorderSubtle)
 		ui.Row(c).Height(26).Padding(0, 10).Gap(6).Radius(999).AlignItems(ui.Center).Shrink(1).MinWidth(0).
 			Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition).Children(content)
@@ -532,7 +532,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			titleCol = p.Danger
 			label = s.tr("Rate limit reached")
 		}
-		s.centeredEventDivider(c, p, "ev-rl-"+e.ID, func() {
+		divider := s.centeredEventDivider(c, p, "ev-rl-"+e.ID, func() {
 			ui.Icon(c, kubai.Gauge()).FontSize(12).TextColor(toneCol).Shrink(0)
 			ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
 			if limitName != "" {
@@ -568,6 +568,14 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 				ui.Text(c, resetText).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
 			}
 		})
+		if v != nil {
+			reduceMotion := s.reduceMotion(c) || s.themeWave.active || v.snapStreamOnEnter
+			progress, _ := s.messageAppear(c, e.ID, v.liveArrived[e.ID] && !reduceMotion, reduceMotion)
+			delete(v.liveArrived, e.ID)
+			if progress < 1 {
+				divider.Opacity(progress).Translate(0, (1-progress)*6)
+			}
+		}
 		return
 
 	case "hook":

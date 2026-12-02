@@ -260,6 +260,30 @@ type Outcome struct {
 	Structured      json.RawMessage
 	SessionNotFound bool
 	Retryable       bool
+	SilentRetry     bool
+}
+
+// IsBareVerificationError reports whether detail represents a bare upstream
+// account-verification error (such as Google Cloud Code Assist's intermittent
+// HTTP 403 "Verify your account to continue." / "Verification Required") without
+// an interactive browser verification URL. Genuine login/API-key errors and
+// verification banners that provide an explicit URL return false.
+func IsBareVerificationError(detail string) bool {
+	low := strings.ToLower(strings.TrimSpace(detail))
+	if low == "" || strings.Contains(low, "http://") || strings.Contains(low, "https://") {
+		return false
+	}
+	for _, kw := range []string{
+		"verification required",
+		"verify your account",
+		"account verification",
+		"validation_required",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsAuthOrVerificationError reports whether an error detail indicates an
@@ -413,6 +437,16 @@ func ShouldAutoRetry(o Outcome) bool {
 		return false
 	}
 	return o.Retryable || IsTransientRetryableError(o.Detail)
+}
+
+// ShouldSilentRetry reports whether a failed run outcome qualifies for a bounded
+// silent retry (without emitting retry diagnostic entries to the timeline), such
+// as AGY's intermittent bare HTTP 403 "Verify your account to continue." glitch.
+func ShouldSilentRetry(o Outcome) bool {
+	if o.State != domain.Failed || o.SessionNotFound {
+		return false
+	}
+	return o.SilentRetry
 }
 
 type Adapter interface {

@@ -562,6 +562,10 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 			out.Updates = append(out.Updates, agent.Update{ID: "usage", Kind: "usage", Title: "Session tokens", Text: domain.MarshalUsage(*finalUsage)})
 		}
 		result := agent.Result(state, detail)
+		if state == domain.Failed && agent.IsBareVerificationError(detail) {
+			result.Detail = agyVerificationRequiredMsg
+			result.SilentRetry = true
+		}
 		out.Result = &result
 	}
 	return out, nil

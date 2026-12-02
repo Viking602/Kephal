@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1263,11 +1264,26 @@ func extractSubagentDiagnosticWarning(raw string) string {
 }
 
 type subagentSink struct {
-	sub         *managedSubagent
-	controls    chan agent.Control
-	readOnly    bool
-	parentRunID string
-	collab      *sessionCollabState
+	sub              *managedSubagent
+	controls         chan agent.Control
+	readOnly         bool
+	parentRunID      string
+	collab           *sessionCollabState
+	attemptPrefix    string
+	progressUpdates  int
+	hadActionOrReply bool
+}
+
+func (s *subagentSink) setAttemptPrefix(prefix string) {
+	s.sub.mu.Lock()
+	s.attemptPrefix = prefix
+	s.sub.mu.Unlock()
+}
+
+func (s *subagentSink) progressSnapshot() (sessionID string, progressUpdates int, hadActionOrReply bool) {
+	s.sub.mu.Lock()
+	defer s.sub.mu.Unlock()
+	return s.sub.providerSessionID, s.progressUpdates, s.hadActionOrReply
 }
 
 func (s *subagentSink) Bound(providerID, model string) error {
@@ -1305,13 +1321,22 @@ func (s *subagentSink) ApprovalResolved(string, string) error { return nil }
 func (s *subagentSink) Update(u agent.Update) error {
 	changed := false
 	forwardIdx := 0
+	var forwardToolID string
 	s.sub.mu.Lock()
+	prefix := s.attemptPrefix
 	switch u.Kind {
 	case "assistant":
 		if u.Text != "" {
+			if strings.TrimSpace(u.Text) != "" {
+				s.progressUpdates++
+				s.hadActionOrReply = true
+			}
 			id := strings.TrimSpace(u.ID)
 			if id == "" {
 				id = "_default"
+			}
+			if prefix != "" {
+				id = prefix + id
 			}
 			if s.sub.outputByID == nil {
 				s.sub.outputByID = make(map[string]string, 4)
@@ -1353,8 +1378,20 @@ func (s *subagentSink) Update(u agent.Update) error {
 				}
 			}
 		}
+	case "reasoning", "plan":
+		if strings.TrimSpace(u.Text) != "" {
+			s.progressUpdates++
+		}
 	case "tool":
+		if strings.TrimSpace(u.Text) != "" || strings.TrimSpace(u.Title) != "" {
+			s.progressUpdates++
+			s.hadActionOrReply = true
+		}
 		rawID := strings.TrimSpace(u.ID)
+		if prefix != "" && rawID != "" {
+			rawID = prefix + rawID
+		}
+		forwardToolID = rawID
 		key := fmt.Sprintf("t%d:%s", s.sub.turnCount, rawID)
 		if strings.TrimSpace(u.Title) == "" && rawID != "" && s.sub.stepIdx != nil {
 			if idx, exists := s.sub.stepIdx[key]; exists && idx >= 0 && idx < len(s.sub.steps) {
@@ -1412,7 +1449,7 @@ func (s *subagentSink) Update(u agent.Update) error {
 
 	if !s.readOnly && s.collab != nil && s.parentRunID != "" && u.Kind == "tool" {
 		childU := u
-		rawID := strings.TrimSpace(u.ID)
+		rawID := forwardToolID
 		if rawID == "" {
 			rawID = fmt.Sprintf("anon-%d", forwardIdx)
 		}
@@ -1514,6 +1551,51 @@ func (a *App) launchSubagentExecution(subCtx context.Context, exec *subagentExec
 			ProxyToken:     proxyToken,
 		}
 		outcome := adapter.Execute(subCtx, spec, sink, exec.controls)
+		if agent.ShouldSilentRetry(outcome) {
+			silentBackoffs := a.silentRetryBackoffs()
+			maxTotalSilent := len(silentBackoffs) * 2
+			consecutiveSilent := 0
+			totalSilent := 0
+			for agent.ShouldSilentRetry(outcome) && subCtx.Err() == nil && !a.isStopping() {
+				if len(silentBackoffs) == 0 || consecutiveSilent >= len(silentBackoffs) || totalSilent >= maxTotalSilent {
+					break
+				}
+				delay := silentBackoffs[consecutiveSilent]
+				consecutiveSilent++
+				totalSilent++
+				slog.Warn("transient subagent verification error; scheduling silent retry",
+					"runtime", subThread.Runtime, "subagent", sub.id,
+					"attempt", consecutiveSilent, "max_attempts", len(silentBackoffs),
+					"total_attempts", totalSilent, "delay", delay, "detail", outcome.Detail)
+				if waitAutoRetryDelay(subCtx, delay, exec.controls, a.isStopping) {
+					outcome = agent.Result(domain.Interrupted, "Stopped during automatic retry.")
+					break
+				}
+				if subCtx.Err() != nil || a.isStopping() {
+					break
+				}
+				if sm, ok := adapter.(agent.SessionManager); ok {
+					sm.EvictThread(subThread.ID)
+				}
+				boundSess, progressBefore, hadActionOrReply := sink.progressSnapshot()
+				retrySpec := spec
+				if boundSess != "" {
+					retrySpec.Thread.ProviderID = boundSess
+				}
+				if progressBefore > 0 && retrySpec.Thread.ProviderID != "" {
+					retrySpec.Run.Input = autoRetryContinuePrompt
+				} else if hadActionOrReply && !isReadOnly {
+					break
+				}
+				sink.setAttemptPrefix(fmt.Sprintf("r%d/", totalSilent))
+				outcome = adapter.Execute(subCtx, retrySpec, sink, exec.controls)
+				_, progressAfter, _ := sink.progressSnapshot()
+				if progressAfter > progressBefore {
+					consecutiveSilent = 0
+				}
+			}
+			sink.setAttemptPrefix("")
+		}
 
 		finalStatus := "completed"
 		switch outcome.State {

@@ -548,3 +548,25 @@ func TestAGYCompactTranscriptDoubleEncodedArgsFallback(t *testing.T) {
 		t.Fatalf("expected double-encoded compact strings normalized cleanly, got %+v", obj)
 	}
 }
+
+func TestAGYStreamResultMarksBareVerificationSilentRetry(t *testing.T) {
+	dec := (Codec{}).NewDecoder()
+	evBare, err := dec.Decode(json.RawMessage(`{"event":"result","result":{"conversation_id":"c1","status":"FAILED","error":"PERMISSION_DENIED (code 403): Verify your account to continue."}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evBare.Result == nil || evBare.Result.State != domain.Failed || !evBare.Result.SilentRetry || evBare.Result.Retryable {
+		t.Fatalf("expected bare HTTP 403 result to set SilentRetry only, got %+v", evBare.Result)
+	}
+	if evBare.Result.Detail != agyVerificationRequiredMsg {
+		t.Fatalf("detail = %q, want %q", evBare.Result.Detail, agyVerificationRequiredMsg)
+	}
+
+	evURL, err := dec.Decode(json.RawMessage(`{"event":"result","result":{"conversation_id":"c2","status":"FAILED","error":"Verification Required: https://accounts.google.com/verify"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evURL.Result == nil || evURL.Result.State != domain.Failed || evURL.Result.SilentRetry || evURL.Result.Retryable {
+		t.Fatalf("verification error with explicit URL must not silent-retry, got %+v", evURL.Result)
+	}
+}

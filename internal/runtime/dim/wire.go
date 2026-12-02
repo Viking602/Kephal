@@ -214,6 +214,7 @@ type sessionAttachResult struct {
 	SessionID        string                `json:"sessionId"`
 	Cwd              string                `json:"cwd"`
 	Model            modelIDWire           `json:"model"`
+	Running          bool                  `json:"running"`
 	Sequence         uint64                `json:"sequence"`
 	DefaultBranch    *branchCursorWire     `json:"defaultBranch,omitempty"`
 	ModelPreferences *modelPreferencesWire `json:"modelPreferences,omitempty"`
@@ -322,6 +323,25 @@ type questionRespondParams struct {
 	CallID    string `json:"callId"`
 	Answers   any    `json:"answers,omitempty"`
 	Declined  *bool  `json:"declined,omitempty"`
+}
+
+type pendingQuestionsParams struct {
+	SessionID string          `json:"sessionId"`
+	BranchID  string          `json:"branchId"`
+	Through   uint64          `json:"through,omitempty"`
+	After     json.RawMessage `json:"after,omitempty"`
+}
+
+type pendingQuestionBatch struct {
+	EventID   string         `json:"eventId"`
+	RequestID string         `json:"requestId"`
+	Calls     []toolCallWire `json:"calls"`
+}
+
+type pendingQuestionsResult struct {
+	Through uint64                 `json:"through"`
+	Batches []pendingQuestionBatch `json:"batches"`
+	Next    json.RawMessage        `json:"next"`
 }
 
 // Notification & Timeline event structs.
@@ -433,11 +453,7 @@ type deltaDataWire struct {
 	Delta     string `json:"delta"`
 }
 
-type inputConsumedDataWire struct {
-	InputID string `json:"input_id"`
-}
-
-type inputDeletedDataWire struct {
+type inputEventDataWire struct {
 	InputID string `json:"input_id"`
 }
 
@@ -612,10 +628,10 @@ type providerModelWire struct {
 }
 
 type modelRowWire struct {
-	ProviderID   string             `json:"providerId"`
-	ProviderName string             `json:"providerName"`
-	Model        providerModelWire  `json:"model"`
-	Disabled     bool               `json:"disabled"`
+	ProviderID   string               `json:"providerId"`
+	ProviderName string               `json:"providerName"`
+	Model        providerModelWire    `json:"model"`
+	Disabled     bool                 `json:"disabled"`
 	Preferences  modelPreferencesWire `json:"preferences"`
 }
 

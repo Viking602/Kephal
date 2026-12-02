@@ -799,6 +799,9 @@ func TestACPDetectsVerificationRequiredAsNonRetryableFailureAndEvictsConn(t *tes
 		if out.State != domain.Failed || out.Retryable {
 			t.Fatalf("expected Failed+NonRetryable outcome for Verification Required, got %+v", out)
 		}
+		if !out.SilentRetry || !agent.ShouldSilentRetry(out) || agent.ShouldAutoRetry(out) {
+			t.Fatalf("expected bare Verification Required to qualify for SilentRetry only, got %+v", out)
+		}
 		if out.Detail != agyVerificationRequiredMsg {
 			t.Fatalf("detail = %q, want %q", out.Detail, agyVerificationRequiredMsg)
 		}
@@ -827,8 +830,8 @@ func TestACPDetectsVerificationRequiredAsNonRetryableFailureAndEvictsConn(t *tes
 		spec, _ := fakeACPSpec(t, "verification-required-trailing-ws", domain.Thread{ID: "thr-verif-ws"})
 		sink := newRecordingSink()
 		out := a.Execute(t.Context(), spec, sink, make(chan agent.Control))
-		if out.State != domain.Failed || out.Retryable {
-			t.Fatalf("expected Failed+NonRetryable with trailing whitespace chunk, got %+v", out)
+		if out.State != domain.Failed || out.Retryable || !out.SilentRetry {
+			t.Fatalf("expected Failed+NonRetryable+SilentRetry with trailing whitespace chunk, got %+v", out)
 		}
 		if out.Detail != agyVerificationRequiredMsg {
 			t.Fatalf("detail = %q, want %q", out.Detail, agyVerificationRequiredMsg)
@@ -842,8 +845,8 @@ func TestACPDetectsVerificationRequiredAsNonRetryableFailureAndEvictsConn(t *tes
 		spec, _ := fakeACPSpec(t, "verification-required-url", domain.Thread{ID: "thr-verif-url"})
 		sink := newRecordingSink()
 		out := a.Execute(t.Context(), spec, sink, make(chan agent.Control))
-		if out.State != domain.Failed || out.Retryable {
-			t.Fatalf("expected Failed+NonRetryable for multiline verification banner, got %+v", out)
+		if out.State != domain.Failed || out.Retryable || out.SilentRetry {
+			t.Fatalf("expected Failed+NonRetryable+NoSilentRetry for multiline verification banner with URL, got %+v", out)
 		}
 		if !strings.Contains(out.Detail, "https://accounts.google.com/verify") {
 			t.Fatalf("expected verification URL preserved in detail, got %q", out.Detail)

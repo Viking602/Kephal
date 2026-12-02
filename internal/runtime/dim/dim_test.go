@@ -93,17 +93,17 @@ type mockDimServer struct {
 	ln       net.Listener
 	endpoint string
 
-	mu            sync.Mutex
-	conns         []net.Conn
-	writeMu       sync.Mutex
-	calls         []recordedCall
-	maxProtocol   uint32
-	features      []string
-	sessionSeq    atomic.Int64
-	deletedSess   []string
-	attachedSess  []string
-	unknownAttach bool
-	onCall        func(conn net.Conn, reqID json.RawMessage, method string, params map[string]any, send func(method string, p any))
+	mu           sync.Mutex
+	conns        []net.Conn
+	writeMu      sync.Mutex
+	calls        []recordedCall
+	maxProtocol  uint32
+	features     []string
+	sessionSeq   atomic.Int64
+	deletedSess  []string
+	attachedSess []string
+	missingSess  string
+	onCall       func(conn net.Conn, reqID json.RawMessage, method string, params map[string]any, send func(method string, p any))
 }
 
 func startMockDimServer(t *testing.T, name string, maxProto uint32) *mockDimServer {
@@ -242,13 +242,17 @@ func (s *mockDimServer) dispatchCall(
 	case "session.attach":
 		sid, _ := params["sessionId"].(string)
 		s.mu.Lock()
-		unknown := s.unknownAttach
+		unknown := sid == s.missingSess
 		if !unknown {
 			s.attachedSess = append(s.attachedSess, sid)
 		}
 		s.mu.Unlock()
 		if unknown {
 			s.replyErr(conn, id, -32000, "session_not_found", "session not found")
+			return
+		}
+		if hook != nil {
+			hook(conn, id, method, params, func(m string, p any) { s.notify(conn, m, p) })
 			return
 		}
 		s.replyOK(conn, id, map[string]any{
@@ -353,6 +357,7 @@ func TestStreamProgressRuneOffsetMergeCJKAndEmoji(t *testing.T) {
 				})
 			}
 			emitEvent("turn", "start", map[string]any{"turn_id": "turn-1"})
+			emitEvent("input", "consumed", map[string]any{"input_id": "inp-1"})
 			emitEvent("step", "model-start", map[string]any{"turn_id": "turn-1", "request_id": "req-1"})
 			// Thinking streamed via progress then committed in step/thinking.
 			send("session.model.progress", map[string]any{
@@ -397,6 +402,12 @@ func TestStreamProgressRuneOffsetMergeCJKAndEmoji(t *testing.T) {
 	if got := sink.combinedText("assistant"); got != "你好🚀世界!完成" {
 		t.Fatalf("assistant mismatch: got %q, want %q", got, "你好🚀世界!完成")
 	}
+	methods := srv.recordedMethods()
+	attach := slices.Index(methods, "session.attach")
+	submit := slices.Index(methods, "session.submit")
+	if attach <= slices.Index(methods, "session.create") || submit <= attach || slices.Index(methods, "session.detach") <= submit {
+		t.Fatalf("expected create, attach, submit, and detach in order, got %v", methods)
+	}
 }
 
 func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
@@ -405,8 +416,8 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 
 	var mu sync.Mutex
 	var approvalDecided, questionAnswered, steeredReceived string
-	var mcpAttachSeen bool
-	var mcpBearerHeader string
+	var mcpServers map[string]any
+	token := strings.Repeat("kephal-test-token", 3)
 
 	srv.onCall = func(conn net.Conn, id json.RawMessage, method string, params map[string]any, send func(string, any)) {
 		switch method {
@@ -418,14 +429,7 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 			})
 		case "session.mcp_temporary.attach":
 			mu.Lock()
-			mcpAttachSeen = true
-			if servers, ok := params["servers"].(map[string]any); ok {
-				if remote, ok := servers["remote-mcp"].(map[string]any); ok {
-					if hdrs, ok := remote["headers"].(map[string]any); ok {
-						mcpBearerHeader, _ = hdrs["Authorization"].(string)
-					}
-				}
-			}
+			mcpServers, _ = params["servers"].(map[string]any)
 			mu.Unlock()
 			srv.replyOK(conn, id, map[string]any{})
 		case "session.submit":
@@ -464,6 +468,11 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 					})
 				}
 				emitEvent("turn", "start", map[string]any{"turn_id": "turn-full"})
+				emitEvent("input", "consumed", map[string]any{"input_id": "inp-main"})
+				send("session.model.progress", map[string]any{
+					"sessionId": sid, "branchId": "main", "turnId": "turn-full", "requestId": "r1",
+					"tools": []any{map[string]any{"callId": "c-exec", "name": "exec", "arguments": `{"command":`}},
+				})
 				emitEvent("step", "tool-use-start", map[string]any{
 					"turn_id": "turn-full", "request_id": "r1", "call_id": "c-exec", "name": "exec",
 				})
@@ -600,8 +609,12 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 	out := ad.Execute(ctx, agent.Spec{
 		Thread: domain.Thread{ID: "t-full", Runtime: "dim", Worktree: t.TempDir(), PermissionMode: domain.ModeAutoAcceptEdits},
 		Run:    domain.Run{ID: "r-full", Input: "run checks"},
+		Tools:  &agent.ToolAccess{Token: token, ThreadID: "t-full"},
 		Profile: &agent.RuntimeProfile{
 			MCPServers: []domain.MCPServerConfig{
+				{ID: domain.BuiltinWorkspaceMCPID, Command: "kephal", Args: []string{"mcp"}},
+				{ID: domain.BuiltinComputerMCPID, Command: "kephal", Args: []string{"computer-mcp"}},
+				{ID: domain.BuiltinBrowserMCPID, Command: "kephal", Args: []string{"browser-mcp"}},
 				{ID: "local-mcp", Command: "npx", Args: []string{"-y", "mcp"}, Env: map[string]string{"FOO": "bar"}},
 				{ID: "remote-mcp", Transport: domain.MCPTransportHTTP, URL: "https://mcp.example.com", BearerTokenEnv: "TEST_DIM_BEARER"},
 			},
@@ -613,8 +626,22 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !mcpAttachSeen || mcpBearerHeader != "Bearer secret-tok-123" {
-		t.Fatalf("temp mcp not properly attached: seen=%v auth=%q", mcpAttachSeen, mcpBearerHeader)
+	for _, id := range []string{domain.BuiltinWorkspaceMCPID, domain.BuiltinComputerMCPID, domain.BuiltinBrowserMCPID} {
+		server, _ := mcpServers[id].(map[string]any)
+		env, _ := server["env"].(map[string]any)
+		if env[agent.ToolTokenEnv] != token || env[agent.ThreadIDEnv] != "t-full" {
+			t.Fatalf("expected current tool grant and thread ID in %s environment", id)
+		}
+	}
+	local, _ := mcpServers["local-mcp"].(map[string]any)
+	localEnv, _ := local["env"].(map[string]any)
+	if len(localEnv) != 1 || localEnv["FOO"] != "bar" {
+		t.Fatal("expected third-party stdio MCP to receive only its configured environment overrides")
+	}
+	remote, _ := mcpServers["remote-mcp"].(map[string]any)
+	headers, _ := remote["headers"].(map[string]any)
+	if len(headers) != 1 || headers["Authorization"] != "Bearer secret-tok-123" {
+		t.Fatal("expected HTTP MCP to receive only its configured bearer authorization")
 	}
 	if !slices.Contains(srv.recordedMethods(), "session.mcp_temporary.detach") {
 		t.Fatalf("expected session.mcp_temporary.detach, calls=%v", srv.recordedMethods())
@@ -629,8 +656,11 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 		t.Fatalf("unexpected ask_user answer payload: %s", questionAnswered)
 	}
 
-	var sawFailedExec, sawUsage bool
+	var sawToolProgress, sawFailedExec, sawUsage bool
 	for _, u := range sink.updates {
+		if u.ID == "tool-c-exec" && u.Status == "inProgress" && u.Text == `{"command":` {
+			sawToolProgress = true
+		}
 		if u.ID == "tool-c-exec" && u.ExitCode != nil && *u.ExitCode == 2 && u.Status == "failed" {
 			sawFailedExec = true
 		}
@@ -639,6 +669,9 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 				sawUsage = true
 			}
 		}
+	}
+	if !sawToolProgress {
+		t.Fatal("expected streamed tool arguments before tool execution")
 	}
 	if !sawFailedExec {
 		t.Fatalf("expected commandRun exitCode=2 to produce failed tool update, updates=%+v", sink.updates)
@@ -650,7 +683,7 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 
 func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 	srv := startMockDimServer(t, "multi", 4)
-	srv.unknownAttach = true
+	srv.missingSess = "stale-sid"
 	srv.onCall = func(conn net.Conn, id json.RawMessage, method string, params map[string]any, send func(string, any)) {
 		if method == "session.create" {
 			sid := fmt.Sprintf("sess-%d", srv.sessionSeq.Add(1))
@@ -662,16 +695,8 @@ func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 			return
 		}
 		if method == "session.stop" {
-			sid, _ := params["sessionId"].(string)
+			// Stopping a branch before its queued input starts has no turn/end.
 			srv.replyOK(conn, id, map[string]any{})
-			go send("session.event", map[string]any{
-				"sessionId": sid, "branchId": "main",
-				"event": map[string]any{
-					"id": "e-end", "sequence": 9, "create_at": 1,
-					"type": "turn", "name": "end",
-					"data": map[string]any{"turn_id": "t-cancel", "status": "cancelled", "reason": "user"},
-				},
-			})
 			return
 		}
 		if method == "session.submit" {
@@ -680,6 +705,7 @@ func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 			// Only auto-complete sessions created for quick title check (detected via test below or keep alive unless stopped).
 			if strings.Contains(fmt.Sprint(params["user"]), "make title") {
 				go func() {
+					sendTestTurnStart(send, sid, "main", "t-ttl", "inp-x")
 					send("session.event", map[string]any{
 						"sessionId": sid, "branchId": "main",
 						"event": map[string]any{
@@ -720,6 +746,9 @@ func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 		out1 = ad.Execute(ctx, agent.Spec{
 			Thread: domain.Thread{ID: "t-canc", Runtime: "dim", ProviderID: "stale-sid", Worktree: dataDir},
 			Run:    domain.Run{ID: "r-canc", Input: "long work"},
+			Profile: &agent.RuntimeProfile{
+				MCPServers: []domain.MCPServerConfig{{ID: domain.BuiltinWorkspaceMCPID, Command: "kephal", Args: []string{"mcp"}}},
+			},
 		}, sink1, ctrlCancel)
 	}()
 
@@ -735,8 +764,8 @@ func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 	}, sinkTitle, make(chan agent.Control))
 	wg.Wait()
 
-	if out1.State != domain.Interrupted {
-		t.Fatalf("expected Interrupted on cancel, got %s (%s)", out1.State, out1.Detail)
+	if out1.State != domain.Interrupted || out1.Detail != "Dim session interrupted." {
+		t.Fatalf("expected the stop reply to confirm interruption, got %s (%s)", out1.State, out1.Detail)
 	}
 	if outTitle.State != domain.Completed || sinkTitle.combinedText("assistant") != "Title" {
 		t.Fatalf("unexpected ephemeral title outcome: %+v text=%q", outTitle, sinkTitle.combinedText("assistant"))
@@ -752,7 +781,7 @@ func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 		t.Fatalf("expected shared multiplexed daemon connection count=1, got %d", conns)
 	}
 	if slices.Contains(srv.recordedMethods(), "session.mcp_temporary.attach") {
-		t.Fatalf("expected CleanStartup title session to skip MCP attach, calls=%v", srv.recordedMethods())
+		t.Fatalf("expected title and missing-grant sessions to skip MCP attach, calls=%v", srv.recordedMethods())
 	}
 }
 
@@ -923,6 +952,7 @@ func TestCustomProviderStartupConnection(t *testing.T) {
 			sid := params["sessionId"].(string)
 			srv.replyOK(conn, id, map[string]any{"event": map[string]any{"id": "inp-custom"}})
 			go func() {
+				sendTestTurnStart(send, sid, "main", "turn-custom", "inp-custom")
 				send("session.event", map[string]any{
 					"sessionId": sid, "branchId": "main",
 					"event": map[string]any{

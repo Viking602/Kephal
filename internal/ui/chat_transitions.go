@@ -3,6 +3,7 @@ package ui
 import (
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -171,12 +172,8 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, v *sessionView, rows []time
 	return anyActive
 }
 
-// syncLiveEntryArrivals seeds pre-existing history IDs on the first non-empty snapshot so
-// loaded history renders immediately at 0 FPS, and tags any assistant or reasoning entry
-// that arrives later during an active (or live-observed) run in v.liveArrived. That way
-// short mid-turn commentary prose or fast reasoning summaries that arrive already marked
-// "completed" alongside the next tool call STILL glide smoothly through streamPacer +
-// 680ms ink bloom instead of slamming onto screen in 0ms.
+// syncLiveEntryArrivals seeds loaded history, then tracks new entries from live
+// runs. Replies and reasoning can already be complete in their first snapshot.
 func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 	if v == nil || len(v.history) == 0 {
 		return
@@ -201,10 +198,16 @@ func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 			continue
 		}
 		v.knownEntries[e.ID] = struct{}{}
-		if reduceMotion || s.bgResumeSnap || s.windowHidden || (e.Kind != "assistant" && e.Kind != "reasoning" && e.Kind != "tool" && e.Kind != "subagent") {
+		if reduceMotion || s.bgResumeSnap || s.windowHidden || e.RunID == "" {
 			continue
 		}
-		if e.RunID == "" {
+		switch e.Kind {
+		case "assistant", "reasoning", "tool", "subagent":
+		case "event", "diagnostic":
+			if v.olderReveal.entryIDs[e.ID] || !strings.EqualFold(strings.TrimSpace(e.Title), "ratelimit") {
+				continue
+			}
+		default:
 			continue
 		}
 		active := s.isRunActiveState(e.RunID)

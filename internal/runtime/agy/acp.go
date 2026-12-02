@@ -333,6 +333,10 @@ func (a *ACPAdapter) executeAttempt(
 			}
 			out := agent.Result(domain.Failed, err.Error())
 			out.Retryable = agent.IsTransientRetryableError(out.Detail)
+			if !out.Retryable && agent.IsBareVerificationError(out.Detail) {
+				out.Detail = agyVerificationRequiredMsg
+				out.SilentRetry = true
+			}
 			return out, false
 		}
 		conn = c
@@ -369,6 +373,9 @@ func (a *ACPAdapter) executeAttempt(
 				out.SessionNotFound = true
 			} else if agent.IsTransientRetryableError(out.Detail) {
 				out.Retryable = true
+			} else if agent.IsBareVerificationError(out.Detail) {
+				out.Detail = agyVerificationRequiredMsg
+				out.SilentRetry = true
 			}
 			return out, false
 		}
@@ -386,6 +393,10 @@ func (a *ACPAdapter) executeAttempt(
 		}
 		out := agent.Result(domain.Failed, err.Error())
 		out.Retryable = isCatalogErr || agent.IsTransientRetryableError(out.Detail)
+		if !out.Retryable && agent.IsBareVerificationError(out.Detail) {
+			out.Detail = agyVerificationRequiredMsg
+			out.SilentRetry = true
+		}
 		return out, false
 	}
 	outcome, clean := t.run(ctx, controls)

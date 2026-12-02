@@ -17,9 +17,77 @@ import (
 )
 
 type rpcNotification struct {
-	Method    string
-	SessionID string
-	Params    json.RawMessage
+	Method string
+	Params json.RawMessage
+}
+
+const (
+	maxPendingNotifications = 1024
+	maxPendingNoticeBytes   = 32 * 1024 * 1024
+)
+
+var errNotificationOverflow = errors.New("dim session notification queue exceeded its limit")
+
+// A turn may issue RPCs while consuming notifications. Queue notices without
+// blocking the reader so replies can still be delivered on the same connection.
+type rpcSubscription struct {
+	ready chan struct{}
+	mu    sync.Mutex
+	queue []rpcNotification
+	bytes int
+	err   error
+}
+
+func (s *rpcSubscription) push(notice rpcNotification) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return
+	}
+	size := len(notice.Method) + len(notice.Params)
+	if len(s.queue) >= maxPendingNotifications || s.bytes+size > maxPendingNoticeBytes {
+		s.err = errNotificationOverflow
+	} else {
+		s.queue = append(s.queue, notice)
+		s.bytes += size
+	}
+	s.signal()
+}
+
+func (s *rpcSubscription) next() (rpcNotification, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return rpcNotification{}, s.err
+	}
+	notice := s.queue[0]
+	s.queue[0] = rpcNotification{}
+	if len(s.queue) == 1 {
+		s.queue = s.queue[:0]
+	} else {
+		s.queue = s.queue[1:]
+	}
+	s.bytes -= len(notice.Method) + len(notice.Params)
+	if len(s.queue) > 0 || s.err != nil {
+		s.signal()
+	}
+	return notice, nil
+}
+
+func (s *rpcSubscription) drain() ([]rpcNotification, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	notices := s.queue
+	s.queue = nil
+	s.bytes = 0
+	return notices, s.err
+}
+
+func (s *rpcSubscription) signal() {
+	select {
+	case s.ready <- struct{}{}:
+	default:
+	}
 }
 
 // rpcClient multiplexes JSON-RPC 2.0 requests and session-scoped server
@@ -34,10 +102,10 @@ type rpcClient struct {
 	pending   map[int64]chan rpcResponse
 
 	subMu       sync.RWMutex
-	subscribers map[string][]chan rpcNotification
+	subscribers map[string][]*rpcSubscription
 
-	hello   helloResult
-	closeCh chan struct{}
+	hello     helloResult
+	closeCh   chan struct{}
 	closeOnce sync.Once
 
 	errMu    sync.Mutex
@@ -53,7 +121,7 @@ func newRPCClient(conn net.Conn) *rpcClient {
 	c := &rpcClient{
 		conn:        conn,
 		pending:     make(map[int64]chan rpcResponse),
-		subscribers: make(map[string][]chan rpcNotification),
+		subscribers: make(map[string][]*rpcSubscription),
 		closeCh:     make(chan struct{}),
 	}
 	go c.readLoop()
@@ -217,20 +285,17 @@ func (c *rpcClient) Call(ctx context.Context, method string, params any, out any
 	}
 }
 
-func (c *rpcClient) Subscribe(sessionID string) (<-chan rpcNotification, func()) {
-	ch := make(chan rpcNotification, 256)
+func (c *rpcClient) Subscribe(sessionID string) (*rpcSubscription, func()) {
+	sub := &rpcSubscription{ready: make(chan struct{}, 1)}
 	c.subMu.Lock()
-	c.subscribers[sessionID] = append(c.subscribers[sessionID], ch)
+	c.subscribers[sessionID] = append(c.subscribers[sessionID], sub)
 	c.subMu.Unlock()
 
 	unsub := func() {
 		c.subMu.Lock()
 		list := c.subscribers[sessionID]
-		for i, item := range list {
-			if item == ch {
-				list = append(list[:i], list[i+1:]...)
-				break
-			}
+		if i := slices.Index(list, sub); i >= 0 {
+			list = slices.Delete(list, i, i+1)
 		}
 		if len(list) == 0 {
 			delete(c.subscribers, sessionID)
@@ -239,7 +304,7 @@ func (c *rpcClient) Subscribe(sessionID string) (<-chan rpcNotification, func())
 		}
 		c.subMu.Unlock()
 	}
-	return ch, unsub
+	return sub, unsub
 }
 
 func (c *rpcClient) readLoop() {
@@ -296,22 +361,15 @@ func (c *rpcClient) dispatchLine(line []byte) {
 	if len(env.Params) > 0 {
 		_ = json.Unmarshal(env.Params, &sessionHeader)
 	}
-	notice := rpcNotification{
-		Method:    env.Method,
-		SessionID: sessionHeader.SessionID,
-		Params:    env.Params,
+	if sessionHeader.SessionID == "" {
+		return
 	}
-	if notice.SessionID != "" {
-		c.subMu.RLock()
-		targets := slices.Clone(c.subscribers[notice.SessionID])
-		c.subMu.RUnlock()
-		for _, ch := range targets {
-			select {
-			case ch <- notice:
-			default:
-			}
-		}
+	notice := rpcNotification{Method: env.Method, Params: env.Params}
+	c.subMu.RLock()
+	for _, sub := range c.subscribers[sessionHeader.SessionID] {
+		sub.push(notice)
 	}
+	c.subMu.RUnlock()
 }
 
 func parseNumericID(raw json.RawMessage) (int64, bool) {

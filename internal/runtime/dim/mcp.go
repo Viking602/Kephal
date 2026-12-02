@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 const tempMCPRenewInterval = 10 * time.Second
 
-func buildTempMCPServers(configs []domain.MCPServerConfig) map[string]tempMcpServerWire {
+func buildTempMCPServers(configs []domain.MCPServerConfig, access *agent.ToolAccess) map[string]tempMcpServerWire {
 	if len(configs) == 0 {
 		return nil
 	}
@@ -55,6 +56,10 @@ func buildTempMCPServers(configs []domain.MCPServerConfig) map[string]tempMcpSer
 			continue
 		}
 		if cmd := strings.TrimSpace(cfg.Command); cmd != "" {
+			builtin := domain.CanonicalBuiltinMCPID(cfg.ID) != ""
+			if builtin && (access == nil || access.Token == "") {
+				continue
+			}
 			srv := tempMcpServerWire{
 				Command: cmd,
 				Args:    append([]string(nil), cfg.Args...),
@@ -67,6 +72,13 @@ func buildTempMCPServers(configs []domain.MCPServerConfig) map[string]tempMcpSer
 					}
 				}
 				srv.Env = env
+			}
+			if builtin {
+				if srv.Env == nil {
+					srv.Env = make(map[string]string, 2)
+				}
+				srv.Env[agent.ToolTokenEnv] = access.Token
+				srv.Env[agent.ThreadIDEnv] = access.ThreadID
 			}
 			out[name] = srv
 		}
@@ -85,8 +97,9 @@ func attachTemporaryMCP(
 	rpc *rpcClient,
 	sessionID string,
 	configs []domain.MCPServerConfig,
+	access *agent.ToolAccess,
 ) (func(), error) {
-	servers := buildTempMCPServers(configs)
+	servers := buildTempMCPServers(configs, access)
 	if len(servers) == 0 {
 		return func() {}, nil
 	}

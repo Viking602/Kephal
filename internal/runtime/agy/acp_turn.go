@@ -506,6 +506,10 @@ func (t *acpTurn) finish(res promptResult) (agent.Outcome, bool) {
 		t.end("failed")
 		out := agent.Result(domain.Failed, res.err.Error())
 		out.Retryable = agent.IsTransientRetryableError(out.Detail)
+		if !out.Retryable && agent.IsBareVerificationError(out.Detail) {
+			out.Detail = agyVerificationRequiredMsg
+			out.SilentRetry = true
+		}
 		return out, false
 	}
 	var r struct {
@@ -557,15 +561,17 @@ func (t *acpTurn) finish(res promptResult) (agent.Outcome, bool) {
 		if t.heldWarningMsg != "" {
 			msg := t.heldWarningMsg
 			detail := formatAGYACPWarningDetail(msg)
-			retryable := (t.heldWarningRetryable || agent.IsTransientRetryableError(msg)) && !agent.IsAuthOrVerificationError(msg)
+			isAuthOrVerif := agent.IsAuthOrVerificationError(msg)
+			retryable := (t.heldWarningRetryable || agent.IsTransientRetryableError(msg)) && !isAuthOrVerif
 			t.heldWarningRaw, t.heldWarningMsg, t.heldWarningRetryable = "", "", false
 			t.end("failed")
 			out := agent.Result(domain.Failed, detail)
 			out.Retryable = retryable
+			out.SilentRetry = !retryable && agent.IsBareVerificationError(msg)
 			clean := t.conn.alive() &&
 				!t.conn.snapshot().modelCatalogUnavailable() &&
 				!isAGYModelCatalogError(msg) &&
-				!agent.IsAuthOrVerificationError(msg)
+				!isAuthOrVerif
 			return out, clean
 		}
 		t.end("completed")
@@ -746,31 +752,12 @@ func isAGYModelCatalogError(msg string) bool {
 	return false
 }
 
-func isAGYVerificationError(msg string) bool {
-	low := strings.ToLower(strings.TrimSpace(msg))
-	if low == "" {
-		return false
-	}
-	for _, kw := range []string{
-		"verification required",
-		"verify your account",
-		"account verification",
-		"validation_required",
-	} {
-		if strings.Contains(low, kw) {
-			return true
-		}
-	}
-	return false
-}
-
 func formatAGYACPWarningDetail(msg string) string {
 	trimmed := strings.TrimSpace(msg)
 	if trimmed == "" {
 		return ""
 	}
-	low := strings.ToLower(trimmed)
-	if isAGYVerificationError(trimmed) && !strings.Contains(low, "http://") && !strings.Contains(low, "https://") {
+	if agent.IsBareVerificationError(trimmed) {
 		return agyVerificationRequiredMsg
 	}
 	return trimmed

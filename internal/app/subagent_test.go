@@ -875,3 +875,126 @@ func TestSubagentReviewSecurityFollowupAndRecovery(t *testing.T) {
 		t.Fatalf("expected sanitized single-line label & distinct RO/RW codex directives, got:\n%s", multiOut)
 	}
 }
+
+func TestSubagentSilentRetryRecoversMidTurnVerification(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	root := t.TempDir()
+	db, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	parent := &fakeSubagentParentRuntime{
+		started: make(chan agent.Spec, 2),
+		release: make(chan struct{}),
+	}
+	var workerCalls []agent.Spec
+	var workerEvictions []string
+	var workerMu sync.Mutex
+	worker := &scriptedRetryRuntime{
+		handler: func(attempt int, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+			workerMu.Lock()
+			workerCalls = append(workerCalls, spec)
+			workerMu.Unlock()
+			_ = sink.Bound("sub-agy-sess-1", spec.Thread.Model)
+			_ = sink.Started("sub-turn-" + spec.Run.ID)
+			if attempt == 0 {
+				_ = sink.Update(agent.Update{ID: "t1", Kind: "tool", Title: "read_file", Text: `{"path":"a.go"}`, Status: "completed"})
+				_ = sink.Update(agent.Update{ID: "a1", Kind: "assistant", Title: "AGY", Text: "Part 1. ", Status: "completed"})
+				out := agent.Result(domain.Failed, "AGY account verification required (HTTP 403 from Google Cloud Code Assist). Try Continue/Retry; if it persists, run `agy` in a terminal to complete verification in your browser.")
+				out.SilentRetry = true
+				return out
+			}
+			_ = sink.Update(agent.Update{ID: "t1", Kind: "tool", Title: "read_file", Text: `{"path":"b.go"}`, Status: "completed"})
+			_ = sink.Update(agent.Update{ID: "a1", Kind: "assistant", Title: "AGY", Text: "Part 2 done.", Status: "completed"})
+			return agent.Result(domain.Completed, "")
+		},
+	}
+
+	a, err := New(ctx, root, db, map[string]agent.Adapter{
+		"agy":    parent,
+		"claude": worker,
+	}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.silentRetryDelays = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	defer func() {
+		close(parent.release)
+		cancel()
+		a.Wait()
+	}()
+
+	call := func(method, cmdID string, in, out any) error {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		res, err := a.Handle(ctx, ipc.Request{Method: method, CommandID: cmdID, Params: b})
+		if err != nil {
+			return err
+		}
+		if out != nil {
+			raw, err := json.Marshal(res)
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, out)
+		}
+		return nil
+	}
+
+	repo := createGitProject(t, root, "sub-silent-repo")
+	var proj domain.Project
+	if err := call("project.import", "imp-sub-silent", ProjectParams{Path: repo}, &proj); err != nil {
+		t.Fatal(err)
+	}
+	var thr domain.Thread
+	if err := call("thread.create", "thr-sub-silent", CreateParams{
+		ProjectID: proj.ID,
+		Title:     "Parent Thread",
+		Runtime:   "agy",
+		Model:     "gemini-2.5-pro",
+	}, &thr); err != nil {
+		t.Fatal(err)
+	}
+	if err := call("run.send", "send-sub-silent", TextParams{ThreadID: thr.ID, Text: "delegate"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	parentSpec := <-parent.started
+
+	var delRes SubagentResult
+	if err := call("tool.subagent_start", "", ToolParams{
+		Token:       parentSpec.Tools.Token,
+		Agent:       "claude",
+		Text:        "inspect files",
+		WaitSeconds: 10,
+	}, &delRes); err != nil {
+		t.Fatalf("tool.subagent_start failed: %v", err)
+	}
+	if delRes.Status != "completed" {
+		t.Fatalf("expected subagent to recover silently and complete, got %+v", delRes)
+	}
+	if !strings.Contains(delRes.Output, "Part 1.") || !strings.Contains(delRes.Output, "Part 2 done.") {
+		t.Fatalf("expected subagent output to preserve both attempts without ID collision, got %q", delRes.Output)
+	}
+
+	workerMu.Lock()
+	calls := append([]agent.Spec(nil), workerCalls...)
+	workerMu.Unlock()
+	worker.mu.Lock()
+	workerEvictions = append([]string(nil), worker.evictions...)
+	worker.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 subagent attempts, got %d", len(calls))
+	}
+	if calls[1].Thread.ProviderID != "sub-agy-sess-1" || calls[1].Run.Input != autoRetryContinuePrompt {
+		t.Fatalf("expected subagent silent retry to resume bound session with continue prompt, got %+v", calls[1])
+	}
+	if len(workerEvictions) != 1 {
+		t.Fatalf("expected subagent silent retry to evict thread once, got %v", workerEvictions)
+	}
+}
