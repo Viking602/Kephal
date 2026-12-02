@@ -72,21 +72,34 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 		}
 		visibleRTs = append(visibleRTs, rtDesc)
 	}
-	if len(visibleRTs) == 0 {
-		ui.Text(c, s.tr("No matching agents")).FontSize(12).TextColor(p.TextSubtle).Padding(12, 6)
-	} else {
+	reduceMotion := s.reduceMotion(c)
+	stripWrap := ui.Column(c.Key("settings-provider-strip-wrap")).FillWidth()
+	stripWrap.Children(func() {
+		if len(visibleRTs) == 0 {
+			beginGridReflow(c, stripWrap, "settings-runtimes-grid", nil, 0, 56, 8, narrow, reduceMotion, s.themeWave.active)
+			ui.Text(c.Key("settings-provider-empty"), s.tr("No matching agents")).
+				FontSize(12).TextColor(p.TextSubtle).Padding(12, 6).
+				Transition(searchEmptyStateTransition(p, reduceMotion, s.themeWave.active))
+			return
+		}
 		cols := len(visibleRTs)
 		if narrow {
 			cols = min(len(visibleRTs), 2)
 		} else if cols > 5 {
 			cols = 4
 		}
+		visibleIDs := make([]string, len(visibleRTs))
+		for i, rtDesc := range visibleRTs {
+			visibleIDs[i] = rtDesc.ID
+		}
+		reflow := beginGridReflow(c, stripWrap, "settings-runtimes-grid", visibleIDs, cols, 56, 8, narrow, reduceMotion, s.themeWave.active)
+
 		ui.Column(c.Key("settings-provider-strip")).FillWidth().Gap(8).Children(func() {
 			for rowStart := 0; rowStart < len(visibleRTs); rowStart += cols {
 				rowEnd := min(rowStart+cols, len(visibleRTs))
 				rowIdx := rowStart / cols
 				ui.Row(c.Key(fmt.Sprintf("settings-provider-row-%d", rowIdx))).FillWidth().Gap(8).Children(func() {
-					for _, rtDesc := range visibleRTs[rowStart:rowEnd] {
+					for colIdx, rtDesc := range visibleRTs[rowStart:rowEnd] {
 						itemRT := rtDesc.ID
 						name := runtimeName(itemRT)
 						info := s.probes[itemRT]
@@ -98,6 +111,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 							Grow(1).Basis(0).MinWidth(0).Height(56).
 							Padding(0, 11).Gap(9).Radius(11).AlignItems(ui.Center).
 							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+						reflow.apply(card, itemRT, rowIdx, colIdx)
 						switch {
 						case selected && p.Nebula:
 							card.Background(p.AccentSurface).Border(1.5, p.Accent)
@@ -185,7 +199,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 				})
 			}
 		})
-	}
+	})
 
 	// Provider detail form with directional horizontal slide/fade on provider switch
 	rtOrder := 0
@@ -195,7 +209,6 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 			break
 		}
 	}
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	subProg, subDir, subEntered := s.settingsSubAnim.eval(c, "rt:"+rt, rtOrder, settingsSubRevealDur, reduceMotion, s.themeWave.active)
 	if !subEntered.IsZero() && subEntered.After(s.settingsQuotaEntered) {
 		s.settingsQuotaEntered = subEntered

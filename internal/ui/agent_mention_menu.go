@@ -703,7 +703,16 @@ func (s *desktop) composerAgentMentionMenu(c *ui.Context, p palette, anchor ui.E
 				})
 			} else {
 				ui.Scroll(c.Key(tgt.keyPrefix+"-mention-scroll")).TrackScroll(&menu.scroll).MaxHeight(agentMentionListMaxH).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Padding(6, 6).Gap(2).Children(func() {
+					rm := s.reduceMotion(c)
+					instant := s.themeWave.active || p.Transition.Duration < 0
+					listCol := ui.Column(c.Key(tgt.keyPrefix + "-mention-list-col")).FillWidth().Padding(6, 6).Gap(2)
+					stagger := beginMenuStagger(c, listCol, tgt.keyPrefix+"-mention", len(options), rm, instant)
+					rowTr := menuRowReflowTransition(p, rm, instant)
+					var hlItems []menuHighlightItem
+					var hlOwned bool
+					selectedKey := ""
+					hoveredKey := ""
+					listCol.Children(func() {
 						for idx, item := range options {
 							opt := item
 							isSelected := idx == menu.selected
@@ -725,8 +734,23 @@ func (s *desktop) composerAgentMentionMenu(c *ui.Context, p palette, anchor ui.E
 							}
 
 							outer := ui.Row(c.Key(rowKey)).FillWidth().MinHeight(agentMentionRowHeight).
-								Radius(9).AlignItems(ui.Center).Gap(4).Padding(0, 6, 0, 0)
-							styleGlassOptionRow(outer, p, isSelected, outer.Hovered())
+								Radius(9).AlignItems(ui.Center).Gap(4).Padding(0, 6, 0, 0).
+								Border(1, ui.Transparent).Transition(rowTr)
+							hovered := outer.Hovered()
+							if isSelected {
+								selectedKey = rowKey
+							}
+							if hovered {
+								hoveredKey = rowKey
+							}
+							if isSelected || hovered {
+								selMix := boolToF32(isSelected)
+								paintElasticPillFallback(outer, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+									paintGlassRowHighlight(pt, p, pr, 9, selMix, alpha)
+								})
+							}
+							stagger.Apply(outer, idx, 1)
+							hlItems = append(hlItems, menuHighlightItem{Key: rowKey, El: outer, Selected: isSelected})
 
 							outer.Children(func() {
 								mainBtn := ui.ButtonBase(c.Key(rowKey+"-pick")).Label(optAccessLabel).
@@ -805,6 +829,16 @@ func (s *desktop) composerAgentMentionMenu(c *ui.Context, p palette, anchor ui.E
 							})
 						}
 					})
+					activeHLKey, fromKbd := resolveMenuActiveHighlight(listCol, tgt.keyPrefix+"-mention-arb", selectedKey, hoveredKey)
+					hlSnap := attachSlidingMenuHighlight(listCol, tgt.keyPrefix+"-mention-hl", activeHLKey, hlItems, menuHighlightOpts{
+						Radius:            9,
+						KeyboardTriggered: fromKbd,
+						ReduceMotion:      rm,
+						Instant:           instant,
+					}, func(pt *ui.Painter, pr ui.Rect, _, selMix, alpha float32) {
+						paintGlassRowHighlight(pt, p, pr, 9, selMix, alpha)
+					})
+					hlOwned = hlSnap.Active
 				})
 			}
 
@@ -995,12 +1029,38 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 						// Model selection section
 						ui.Text(c, s.tr("Select model")).FontSize(11).FontWeight(600).TextColor(p.TextMuted).Padding(0, 4)
 						ui.Scroll(c.Key(chipKey+"-models-scroll")).MaxHeight(168).FillWidth().Children(func() {
-							ui.Column(c).FillWidth().Gap(2).Children(func() {
+							rm := s.reduceMotion(c)
+							instant := s.themeWave.active || p.Transition.Duration < 0
+							chipModels := s.runtimeModels(cur.Agent)
+							listCol := ui.Column(c.Key(chipKey + "-models-col")).FillWidth().Gap(2)
+							stagger := beginMenuStagger(c, listCol, chipKey+"-models", len(chipModels)+1, rm, instant)
+							rowTr := menuRowReflowTransition(p, rm, instant)
+							var hlItems []menuHighlightItem
+							var hlOwned bool
+							hoverKey := ""
+							listCol.Children(func() {
 								defSel := strings.TrimSpace(cur.Model) == ""
-								defRow := ui.ButtonBase(c.Key(chipKey+"-m-default")).Label(s.tr("Default model")).
+								defKey := chipKey + "-m-default"
+								defRow := ui.ButtonBase(c.Key(defKey)).Label(s.tr("Default model")).
 									FillWidth().Height(30).Padding(0, 8).Gap(8).Radius(8).
 									AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-								styleGlassOptionRow(defRow, p, defSel, defRow.Hovered())
+								defHov := defRow.Hovered()
+								if defSel {
+									styleGlassOptionRow(defRow, p, true, false)
+								} else {
+									defRow.Border(1, ui.Transparent)
+									if defHov {
+										paintElasticPillFallback(defRow, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+											paintGlassHoverHighlight(pt, p, pr, 8, alpha)
+										})
+									}
+								}
+								defRow.Transition(rowTr)
+								stagger.Apply(defRow, 0, 1)
+								hlItems = append(hlItems, menuHighlightItem{Key: defKey, El: defRow})
+								if defHov && !defSel {
+									hoverKey = defKey
+								}
 								defRow.Children(func() {
 									runtimeLogoTinted(c, cur.Agent, 14, p.Text)
 									ui.Text(c, s.tr("Default model")).FontSize(12).FontWeight(500).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
@@ -1016,14 +1076,31 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 									}
 								})
 
-								for _, m := range s.runtimeModels(cur.Agent) {
+								for i, m := range chipModels {
 									info := m
 									selected := cur.Model != "" && info.MatchesID(cur.Model)
 									mTitle := firstNonEmptyStr(info.Name, info.ID)
-									mRow := ui.ButtonBase(c.Key(chipKey+"-m-"+info.ID)).Label(mTitle).
+									mKey := chipKey + "-m-" + info.ID
+									mRow := ui.ButtonBase(c.Key(mKey)).Label(mTitle).
 										FillWidth().Height(30).Padding(0, 8).Gap(8).Radius(8).
 										AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-									styleGlassOptionRow(mRow, p, selected, mRow.Hovered())
+									mHov := mRow.Hovered()
+									if selected {
+										styleGlassOptionRow(mRow, p, true, false)
+									} else {
+										mRow.Border(1, ui.Transparent)
+										if mHov {
+											paintElasticPillFallback(mRow, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+												paintGlassHoverHighlight(pt, p, pr, 8, alpha)
+											})
+										}
+									}
+									mRow.Transition(rowTr)
+									stagger.Apply(mRow, i+1, 1)
+									hlItems = append(hlItems, menuHighlightItem{Key: mKey, El: mRow})
+									if mHov && !selected {
+										hoverKey = mKey
+									}
 									mRow.Children(func() {
 										modelLogo(c, cur.Agent, info.ID, 14)
 										ui.Text(c, mTitle).FontSize(12).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
@@ -1046,6 +1123,14 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 									})
 								}
 							})
+							hlSnap := attachSlidingMenuHighlight(listCol, chipKey+"-models-hl", hoverKey, hlItems, menuHighlightOpts{
+								Radius:       8,
+								ReduceMotion: rm,
+								Instant:      instant,
+							}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
+								paintGlassHoverHighlight(pt, p, pr, 8, alpha)
+							})
+							hlOwned = hlSnap.Active
 						})
 
 						// Thinking depth pills

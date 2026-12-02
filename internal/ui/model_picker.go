@@ -394,15 +394,40 @@ func (s *desktop) modelSelectorPill(
 			})
 
 			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(260).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
-					for _, m := range models {
+				rm := s.reduceMotion(c)
+				instant := s.themeWave.active || p.Transition.Duration < 0
+				listCol := ui.Column(c.Key(key + "-list")).FillWidth().Gap(2)
+				stagger := beginMenuStagger(c, listCol, key+"-list", len(models), rm, instant)
+				rowTr := menuRowReflowTransition(p, rm, instant)
+				var hlItems []menuHighlightItem
+				var hlOwned bool
+				hoverKey := ""
+				listCol.Children(func() {
+					for i, m := range models {
 						info := m
 						selected := (activeModel != "" && info.MatchesID(activeModel)) ||
 							(activeModel == "" && fallbackModel != "" && info.MatchesID(fallbackModel))
-						row := ui.ButtonBase(c.Key(key+"-opt-"+info.ID)).Label(info.Name).
+						itemKey := key + "-opt-" + info.ID
+						row := ui.ButtonBase(c.Key(itemKey)).Label(info.Name).
 							FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(8).
 							Justify(ui.Start).Cursor(ui.CursorPointer)
-						styleGlassOptionRow(row, p, selected, row.Hovered())
+						hovered := row.Hovered()
+						if selected {
+							styleGlassOptionRow(row, p, true, false)
+						} else {
+							row.Border(1, ui.Transparent)
+							if hovered {
+								paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+									paintGlassHoverHighlight(pt, p, pr, 8, alpha)
+								})
+							}
+						}
+						row.Transition(rowTr)
+						stagger.Apply(row, i, 1)
+						hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
+						if hovered && !selected {
+							hoverKey = itemKey
+						}
 						row.Children(func() {
 							modelLogo(c, runtimeID, info.ID, 15)
 							ui.Text(c, info.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
@@ -436,6 +461,14 @@ func (s *desktop) modelSelectorPill(
 						}
 					}
 				})
+				hlSnap := attachSlidingMenuHighlight(listCol, key+"-list-hl", hoverKey, hlItems, menuHighlightOpts{
+					Radius:       8,
+					ReduceMotion: rm,
+					Instant:      instant,
+				}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
+					paintGlassHoverHighlight(pt, p, pr, 8, alpha)
+				})
+				hlOwned = hlSnap.Active
 			})
 
 			// Custom model input row
@@ -1420,7 +1453,7 @@ func (s *desktop) tactileEffortSliderStyled(
 			}
 			nowDraw := pt.Now()
 			kineticBurst := !st.kineticUntil.IsZero() && nowDraw.Before(st.kineticUntil)
-			kineticActive := !disabled && !pt.Preferences().ReduceMotion && (hovered || dragging || kineticBurst || fastBlend > 0.15 || ultraBlend > 0.25)
+			kineticActive := !disabled && !(p.ReduceMotion || pt.Preferences().ReduceMotion) && (hovered || dragging || kineticBurst || fastBlend > 0.15 || ultraBlend > 0.25)
 
 			targetRate := 0.24 + 0.18*float64(iqDensity) + 0.14*float64(ultraBlend)
 			switch normSpeed {
@@ -1591,7 +1624,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		_, _, _, coreCol := activeDeepColors()
 
 		switchPulse := float32(0)
-		if !st.switchAt.IsZero() && !pt.Preferences().ReduceMotion {
+		if !st.switchAt.IsZero() && !(p.ReduceMotion || pt.Preferences().ReduceMotion) {
 			el := float32(pt.Now().Sub(st.switchAt).Seconds())
 			if el >= 0 && el < 0.34 {
 				switchPulse = float32(math.Sin(float64(el/0.34)*math.Pi)) * 0.10
@@ -1808,12 +1841,22 @@ func (s *desktop) unifiedModelSelectorPill(
 			})
 
 			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(300).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
+				rm := s.reduceMotion(c)
+				instant := s.themeWave.active || p.Transition.Duration < 0
+				listCol := ui.Column(c.Key(key + "-list")).FillWidth().Gap(2)
+				stagger := beginMenuStagger(c, listCol, key+"-list", menuStaggerMaxItems, rm, instant)
+				rowTr := menuRowReflowTransition(p, rm, instant)
+				var hlItems []menuHighlightItem
+				var hlOwned bool
+				hoverKey := ""
+				listCol.Children(func() {
+					visIdx := 0
 					for gi, desc := range domain.RegisteredRuntimes() {
 						rt := desc.ID
 						avail := s.probes[rt].Available
 						if gi > 0 {
-							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 6, 4, 6)
+							div := ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 6, 4, 6)
+							stagger.Apply(div, visIdx, 1)
 						}
 						models := append([]domain.ModelInfo(nil), s.runtimeModels(rt)...)
 						if rt == currentRT && activeModel != "" && !s.hasLiveModel(rt, activeModel) {
@@ -1821,7 +1864,10 @@ func (s *desktop) unifiedModelSelectorPill(
 						}
 						if !avail {
 							installing := s.installJobs[rt].State == app.InstallRunning
-							ui.Row(c).FillWidth().Padding(4, 8).Gap(6).AlignItems(ui.Center).Children(func() {
+							unavailRow := ui.Row(c).FillWidth().Padding(4, 8).Gap(6).AlignItems(ui.Center)
+							stagger.Apply(unavailRow, visIdx, 1)
+							visIdx++
+							unavailRow.Children(func() {
 								ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Opacity(0.65).Children(func() {
 									runtimeLogo(c, rt, 14)
 									ui.Text(c, runtimeName(rt)).FontSize(12).FontWeight(560).TextColor(p.TextMuted).SingleLine()
@@ -1852,13 +1898,23 @@ func (s *desktop) unifiedModelSelectorPill(
 						for _, m := range models {
 							info := m
 							selected := rt == currentRT && info.MatchesID(activeModel)
-							row := ui.ButtonBase(c.Key(key+"-"+rt+"-"+info.ID)).Label(info.Name).
+							itemKey := key + "-" + rt + "-" + info.ID
+							row := ui.ButtonBase(c.Key(itemKey)).Label(info.Name).
 								FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
-								Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+								Justify(ui.Start).Cursor(ui.CursorPointer).Transition(rowTr)
+							hovered := row.Hovered()
 							if selected {
 								row.Background(p.AccentSurface)
-							} else if row.Hovered() {
-								row.Background(p.SurfaceHover)
+							} else if hovered {
+								paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+									pt.Fill(pr, scaleColorAlpha(p.SurfaceHover, alpha), 7)
+								})
+							}
+							stagger.Apply(row, visIdx, 1)
+							visIdx++
+							hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
+							if hovered && !selected {
+								hoverKey = itemKey
 							}
 							row.Children(func() {
 								modelLogo(c, rt, info.ID, 15)
@@ -1872,6 +1928,17 @@ func (s *desktop) unifiedModelSelectorPill(
 						}
 					}
 				})
+				hlSnap := attachSlidingMenuHighlight(listCol, key+"-list-hl", hoverKey, hlItems, menuHighlightOpts{
+					Radius:       7,
+					ReduceMotion: rm,
+					Instant:      instant,
+				}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
+					if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+						return
+					}
+					pt.Fill(pr, scaleColorAlpha(p.SurfaceHover, alpha), 7)
+				})
+				hlOwned = hlSnap.Active
 			})
 
 			// Custom model input for the active runtime
@@ -2096,49 +2163,81 @@ func (s *desktop) speedTierPill(
 	}
 
 	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
+		rm := s.reduceMotion(c)
+		instant := s.themeWave.active || p.Transition.Duration < 0
 		ui.Column(c).Width(256).Gap(4).Children(func() {
 			ui.Text(c, s.tr("Codex speed tier")).FontSize(11.5).FontWeight(620).TextColor(p.TextMuted).Padding(2, 8, 4, 8)
-			for _, spec := range s.codexSpeedSpecs() {
-				opt := spec
-				selected := eff == opt.tier
-				optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
-				row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt.tier))).Label(opt.label).
-					FillWidth().Padding(8, 10).Gap(9).Radius(9).AlignItems(ui.Center).
-					Justify(ui.Start).Cursor(ui.CursorPointer)
-				if selected && opt.tier != domain.TierStandard {
-					_, optBd, _, _ := speedTierColors(p, opt.tier)
-					row.Background(optBg).Border(1, optBd).Transition(p.Transition)
-				} else {
-					styleGlassOptionRow(row, p, selected, row.Hovered())
-				}
-				row.Children(func() {
-					icCol := optFg
-					if opt.tier == domain.TierStandard && selected {
-						icCol = p.Accent
-					}
-					ui.Icon(c, optIcon).FontSize(14).TextColor(icCol).Shrink(0)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						txtCol := p.Text
-						if selected && opt.tier != domain.TierStandard {
-							txtCol = optFg
+			specs := s.codexSpeedSpecs()
+			listCol := ui.Column(c.Key(key + "-speed-list")).FillWidth().Gap(4)
+			stagger := beginMenuStagger(c, listCol, key+"-speed-list", len(specs), rm, instant)
+			var hlItems []menuHighlightItem
+			var hlOwned bool
+			hoverKey := ""
+			listCol.Children(func() {
+				for i, spec := range specs {
+					opt := spec
+					selected := eff == opt.tier
+					optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
+					itemKey := key + "-opt-" + string(opt.tier)
+					row := ui.ButtonBase(c.Key(itemKey)).Label(opt.label).
+						FillWidth().Padding(8, 10).Gap(9).Radius(9).AlignItems(ui.Center).
+						Justify(ui.Start).Cursor(ui.CursorPointer)
+					hovered := row.Hovered()
+					if selected && opt.tier != domain.TierStandard {
+						_, optBd, _, _ := speedTierColors(p, opt.tier)
+						row.Background(optBg).Border(1, optBd).Transition(p.Transition)
+					} else if selected {
+						styleGlassOptionRow(row, p, true, false)
+					} else {
+						row.Border(1, ui.Transparent).Transition(p.Transition)
+						if hovered {
+							paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+								paintGlassHoverHighlight(pt, p, pr, 9, alpha)
+							})
 						}
-						ui.Text(c, opt.label).FontSize(12.5).FontWeight(540).TextColor(txtCol).SingleLine()
-						ui.Text(c, opt.desc).FontSize(11).LineHeight(1.35).TextColor(p.TextMuted)
+					}
+					stagger.Apply(row, i, 1)
+					hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
+					if hovered && !selected {
+						hoverKey = itemKey
+					}
+					row.Children(func() {
+						icCol := optFg
+						if opt.tier == domain.TierStandard && selected {
+							icCol = p.Accent
+						}
+						ui.Icon(c, optIcon).FontSize(14).TextColor(icCol).Shrink(0)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							txtCol := p.Text
+							if selected && opt.tier != domain.TierStandard {
+								txtCol = optFg
+							}
+							ui.Text(c, opt.label).FontSize(12.5).FontWeight(540).TextColor(txtCol).SingleLine()
+							ui.Text(c, opt.desc).FontSize(11).LineHeight(1.35).TextColor(p.TextMuted)
+						})
+						if selected {
+							chkCol := p.Accent
+							if opt.tier != domain.TierStandard {
+								chkCol = optFg
+							}
+							ui.Icon(c, kubai.Check()).FontSize(13).TextColor(chkCol).Shrink(0)
+						}
+					}).OnClick(func() {
+						*open = false
+						if onChange != nil {
+							onChange(opt.tier)
+						}
 					})
-					if selected {
-						chkCol := p.Accent
-						if opt.tier != domain.TierStandard {
-							chkCol = optFg
-						}
-						ui.Icon(c, kubai.Check()).FontSize(13).TextColor(chkCol).Shrink(0)
-					}
-				}).OnClick(func() {
-					*open = false
-					if onChange != nil {
-						onChange(opt.tier)
-					}
-				})
-			}
+				}
+			})
+			hlSnap := attachSlidingMenuHighlight(listCol, key+"-speed-hl", hoverKey, hlItems, menuHighlightOpts{
+				Radius:       9,
+				ReduceMotion: rm,
+				Instant:      instant,
+			}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
+				paintGlassHoverHighlight(pt, p, pr, 9, alpha)
+			})
+			hlOwned = hlSnap.Active
 		})
 	})
 }
@@ -2227,38 +2326,72 @@ func (s *desktop) permissionModeList(
 	effMode domain.PermissionMode,
 	onSelect func(domain.PermissionMode),
 ) {
+	rm := s.reduceMotion(c)
+	instant := s.themeWave.active || p.Transition.Duration < 0
 	ui.Column(c).Width(262).Gap(1.5).Children(func() {
 		ui.Text(c, s.tr("Permissions")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-		for _, m := range domain.SupportedPermissionModes() {
-			opt := m
-			selected := effMode == opt
-			row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt))).Label(s.permissionModeFullLabel(opt)).
-				FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Start).
-				Justify(ui.Start).Cursor(ui.CursorPointer)
-			styleGlassOptionRow(row, p, selected, row.Hovered())
-			row.Children(func() {
-				icCol := p.IconMuted
+		modes := domain.SupportedPermissionModes()
+		listCol := ui.Column(c.Key(key + "-perm-list")).FillWidth().Gap(1.5)
+		stagger := beginMenuStagger(c, listCol, key+"-perm-list", len(modes), rm, instant)
+		var hlItems []menuHighlightItem
+		var hlOwned bool
+		hoverKey := ""
+		listCol.Children(func() {
+			for i, m := range modes {
+				opt := m
+				selected := effMode == opt
+				itemKey := key + "-opt-" + string(opt)
+				row := ui.ButtonBase(c.Key(itemKey)).Label(s.permissionModeFullLabel(opt)).
+					FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Start).
+					Justify(ui.Start).Cursor(ui.CursorPointer)
+				hovered := row.Hovered()
 				if selected {
-					icCol = p.Text
+					styleGlassOptionRow(row, p, true, false)
+				} else {
+					row.Border(1, ui.Transparent).Transition(p.Transition)
+					if hovered {
+						paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+							paintGlassHoverHighlight(pt, p, pr, 9, alpha)
+						})
+					}
 				}
-				ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
-					ui.Icon(c, permissionModeIcon(opt)).FontSize(13).TextColor(icCol)
-				})
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-					ui.Text(c, s.permissionModeFullLabel(opt)).FontSize(12).FontWeight(530).TextColor(p.Text).SingleLine()
-					ui.Text(c, s.permissionModeShortDesc(opt)).FontSize(11).LineHeight(1.32).TextColor(p.TextMuted)
-				})
-				if selected {
+				stagger.Apply(row, i, 1)
+				hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
+				if hovered && !selected {
+					hoverKey = itemKey
+				}
+				row.Children(func() {
+					icCol := p.IconMuted
+					if selected {
+						icCol = p.Text
+					}
 					ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
-						ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent)
+						ui.Icon(c, permissionModeIcon(opt)).FontSize(13).TextColor(icCol)
 					})
-				}
-			}).OnClick(func() {
-				if onSelect != nil {
-					onSelect(opt)
-				}
-			})
-		}
+					ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
+						ui.Text(c, s.permissionModeFullLabel(opt)).FontSize(12).FontWeight(530).TextColor(p.Text).SingleLine()
+						ui.Text(c, s.permissionModeShortDesc(opt)).FontSize(11).LineHeight(1.32).TextColor(p.TextMuted)
+					})
+					if selected {
+						ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
+							ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent)
+						})
+					}
+				}).OnClick(func() {
+					if onSelect != nil {
+						onSelect(opt)
+					}
+				})
+			}
+		})
+		hlSnap := attachSlidingMenuHighlight(listCol, key+"-perm-hl", hoverKey, hlItems, menuHighlightOpts{
+			Radius:       9,
+			ReduceMotion: rm,
+			Instant:      instant,
+		}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
+			paintGlassHoverHighlight(pt, p, pr, 9, alpha)
+		})
+		hlOwned = hlSnap.Active
 	})
 }
 
@@ -2373,47 +2506,78 @@ func (s *desktop) composerSpeedToolbarBtn(
 	}
 
 	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
+		rm := s.reduceMotion(c)
+		instant := s.themeWave.active || p.Transition.Duration < 0
 		ui.Column(c).Width(244).Gap(3).Children(func() {
 			ui.Text(c, s.tr("Speed tier")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-			for _, spec := range specs {
-				opt := spec
-				selected := eff == opt.tier
-				optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
-				row := ui.ButtonBase(c.Key(key+"-opt-"+string(opt.tier))).Label(opt.label).
-					FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Center).
-					Justify(ui.Start).Cursor(ui.CursorPointer)
-				if selected && opt.tier != domain.TierStandard {
-					_, optBd, _, _ := speedTierColors(p, opt.tier)
-					row.Background(optBg).Border(1, optBd).Transition(p.Transition)
-				} else {
-					styleGlassOptionRow(row, p, selected, row.Hovered())
-				}
-				row.Children(func() {
-					icCol := optFg
-					if opt.tier == domain.TierStandard && selected {
-						icCol = p.Accent
-					}
-					ui.Icon(c, optIcon).FontSize(13).TextColor(icCol).Shrink(0)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-						txtCol := p.Text
-						if selected && opt.tier != domain.TierStandard {
-							txtCol = optFg
+			listCol := ui.Column(c.Key(key + "-tb-speed-list")).FillWidth().Gap(3)
+			stagger := beginMenuStagger(c, listCol, key+"-tb-speed-list", len(specs), rm, instant)
+			var hlItems []menuHighlightItem
+			var hlOwned bool
+			hoverKey := ""
+			listCol.Children(func() {
+				for i, spec := range specs {
+					opt := spec
+					selected := eff == opt.tier
+					optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
+					itemKey := key + "-opt-" + string(opt.tier)
+					row := ui.ButtonBase(c.Key(itemKey)).Label(opt.label).
+						FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Center).
+						Justify(ui.Start).Cursor(ui.CursorPointer)
+					hovered := row.Hovered()
+					if selected && opt.tier != domain.TierStandard {
+						_, optBd, _, _ := speedTierColors(p, opt.tier)
+						row.Background(optBg).Border(1, optBd).Transition(p.Transition)
+					} else if selected {
+						styleGlassOptionRow(row, p, true, false)
+					} else {
+						row.Border(1, ui.Transparent).Transition(p.Transition)
+						if hovered {
+							paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+								paintGlassHoverHighlight(pt, p, pr, 9, alpha)
+							})
 						}
-						ui.Text(c, opt.label).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine()
-						if sub := s.speedMenuSubtitle(opt); sub != "" {
-							ui.Text(c, sub).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+					}
+					stagger.Apply(row, i, 1)
+					hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
+					if hovered && !selected {
+						hoverKey = itemKey
+					}
+					row.Children(func() {
+						icCol := optFg
+						if opt.tier == domain.TierStandard && selected {
+							icCol = p.Accent
+						}
+						ui.Icon(c, optIcon).FontSize(13).TextColor(icCol).Shrink(0)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
+							txtCol := p.Text
+							if selected && opt.tier != domain.TierStandard {
+								txtCol = optFg
+							}
+							ui.Text(c, opt.label).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine()
+							if sub := s.speedMenuSubtitle(opt); sub != "" {
+								ui.Text(c, sub).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+							}
+						})
+						if selected {
+							ui.Icon(c, kubai.Check()).FontSize(12.5).TextColor(icCol).Shrink(0)
+						}
+					}).OnClick(func() {
+						*open = false
+						if onChange != nil {
+							onChange(opt.tier)
 						}
 					})
-					if selected {
-						ui.Icon(c, kubai.Check()).FontSize(12.5).TextColor(icCol).Shrink(0)
-					}
-				}).OnClick(func() {
-					*open = false
-					if onChange != nil {
-						onChange(opt.tier)
-					}
-				})
-			}
+				}
+			})
+			hlSnap := attachSlidingMenuHighlight(listCol, key+"-tb-speed-hl", hoverKey, hlItems, menuHighlightOpts{
+				Radius:       9,
+				ReduceMotion: rm,
+				Instant:      instant,
+			}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
+				paintGlassHoverHighlight(pt, p, pr, 9, alpha)
+			})
+			hlOwned = hlSnap.Active
 		})
 	})
 }

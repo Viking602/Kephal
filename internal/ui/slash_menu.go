@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"kephal/internal/app"
 	"kephal/internal/domain"
@@ -839,14 +840,34 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 					{"skill", s.tr("Skills")},
 					{"command", cmdTabLabel},
 				}
-				ui.Row(c).Gap(2).Padding(2).Radius(8).
-					Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).Shrink(0).Children(func() {
+				tabTrack := ui.Row(c.Key(tgt.keyPrefix+"-slash-tab-track")).Gap(2).Padding(2).Radius(8).
+					Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).Shrink(0)
+				var tabItems []elasticPillItem
+				var tabGlide bool
+				paintSlashPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+					if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+						return
+					}
+					rad := min(float32(6), min(pr.W, pr.H)*0.5)
+					if !glassIsSolid(p.GlassLevel) && !p.Dark {
+						pt.Shadow(pr, rad, 0, 1, 5, 0, scaleColorAlpha(p.PrimaryFill.Alpha(0.10), alpha))
+					}
+					pt.Fill(pr, scaleColorAlpha(settingsGlassActivePillBg(p), alpha), rad)
+					pt.Stroke(pr, scaleColorAlpha(p.Accent.Alpha(0.32), alpha), rad, 1)
+				}
+				tabTrack.Children(func() {
 					for _, tb := range tabs {
 						tab := tb
 						selected := activeTab == tab.id
 						b := ui.ButtonBase(c.Key(tgt.keyPrefix+"-slash-tab-"+tab.id)).Label(tab.label).
 							Height(22).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer)
-						styleGlassOptionRow(b, p, selected, b.Hovered())
+						tabItems = append(tabItems, elasticPillItem{Key: tab.id, El: b})
+						if selected {
+							b.Border(1, ui.Transparent).Transition(p.Transition)
+							paintElasticPillFallback(b, &tabGlide, 0, paintSlashPill)
+						} else {
+							styleGlassOptionRow(b, p, false, b.Hovered())
+						}
 						txtCol := p.TextMuted
 						if selected {
 							txtCol = p.Accent
@@ -864,6 +885,13 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 						})
 					}
 				})
+				slashSnap := attachElasticPill(tabTrack, tgt.keyPrefix+"-slash-tab", activeTab, tabItems, elasticPillOpts{
+					Axis:            elasticPillHorizontal,
+					MaxCrossSqueeze: 0.15,
+					ReduceMotion:    s.reduceMotion(c),
+					Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+				}, paintSlashPill)
+				tabGlide = slashSnap.Active
 			})
 			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 
@@ -939,87 +967,136 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 				truncated = len(shown) - maxDisplay
 				shown = shown[:maxDisplay]
 			}
-			if len(shown) == 0 {
-				ui.Column(c).FillWidth().Padding(22, 16).Gap(4).Center().Children(func() {
-					ui.Text(c, s.tr("No matching commands or skills")).FontSize(12.5).FontWeight(560).TextColor(p.TextMuted)
-					if trig.query != "" {
-						ui.Text(c, fmt.Sprintf(s.tr("Try another keyword for %s"), runtimeName(tgt.runtimeID))).
-							FontSize(11.5).TextColor(p.TextSubtle)
+			tabOrder := 0
+			switch activeTab {
+			case "skill":
+				tabOrder = 1
+			case "command":
+				tabOrder = 2
+			}
+			listHost := ui.Column(c.Key(tgt.keyPrefix + "-slash-list-host")).FillWidth().Clip()
+			listHost.Children(func() {
+				listStage := ui.Column(c.Key(tgt.keyPrefix + "-slash-list-stage")).FillWidth()
+				s.applyTabContentReveal(c, listHost, listStage, "slash-tab-reveal", activeTab, tabOrder, 170*time.Millisecond, 10, true, s.reduceMotion(c))
+				listStage.Children(func() {
+					if len(shown) == 0 {
+						ui.Column(c).FillWidth().Padding(22, 16).Gap(4).Center().Children(func() {
+							ui.Text(c, s.tr("No matching commands or skills")).FontSize(12.5).FontWeight(560).TextColor(p.TextMuted)
+							if trig.query != "" {
+								ui.Text(c, fmt.Sprintf(s.tr("Try another keyword for %s"), runtimeName(tgt.runtimeID))).
+									FontSize(11.5).TextColor(p.TextSubtle)
+							}
+						})
+					} else {
+						ui.Scroll(c.Key(tgt.keyPrefix+"-slash-scroll")).TrackScroll(&menu.scroll).MaxHeight(slashListMaxH).FillWidth().Children(func() {
+							rm := s.reduceMotion(c)
+							instant := s.themeWave.active || p.Transition.Duration < 0
+							listCol := ui.Column(c.Key(tgt.keyPrefix + "-slash-list-col")).FillWidth().Padding(6, 6).Gap(2)
+							stagger := beginMenuStagger(c, listCol, tgt.keyPrefix+"-slash", len(shown), rm, instant)
+							rowTr := menuRowReflowTransition(p, rm, instant)
+							var hlItems []menuHighlightItem
+							var hlOwned bool
+							selectedKey := ""
+							hoveredKey := ""
+							listCol.Children(func() {
+								for idx, entry := range shown {
+									i := idx
+									item := entry
+									isSelected := i == menu.selected
+									isSkill := item.Kind == domain.CommandKindSkill
+									attached := isSkill && hasAttachedSkill(tgt.skills, item.Name)
+									rowKey := fmt.Sprintf("%s-slash-row-%s-%s", tgt.keyPrefix, item.Kind, item.Name)
+
+									row := ui.ButtonBase(c.Key(rowKey)).
+										Label(item.Name).FillWidth().MinHeight(slashRowHeight).Padding(6, 9).Gap(9).
+										Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
+										Border(1, ui.Transparent).Transition(rowTr)
+									hovered := row.Hovered()
+									if isSelected {
+										selectedKey = rowKey
+									}
+									if hovered {
+										hoveredKey = rowKey
+									}
+									if isSelected || hovered {
+										selMix := boolToF32(isSelected)
+										paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+											paintGlassRowHighlight(pt, p, pr, 9, selMix, alpha)
+										})
+									}
+									stagger.Apply(row, i, 1)
+									hlItems = append(hlItems, menuHighlightItem{Key: rowKey, El: row, Selected: isSelected})
+									row.Children(func() {
+										iconBg := settingsGlassTint(p, 0.50, 0.34)
+										iconCol := p.IconMuted
+										if isSkill {
+											if p.Nebula {
+												iconBg = p.Accent2.Alpha(0.14)
+												iconCol = p.Accent2
+											} else {
+												iconBg = p.AccentSurface
+												iconCol = p.Accent
+											}
+										} else if p.Nebula {
+											iconBg = p.AccentSurface
+											iconCol = p.Accent
+										}
+										ui.Box(c).Size(26, 26).Radius(7).Center().Background(iconBg).Shrink(0).Children(func() {
+											if isSkill {
+												ui.Icon(c, kubai.Sparkles()).FontSize(13).TextColor(iconCol)
+											} else {
+												ui.Icon(c, kubai.Terminal()).FontSize(13).TextColor(iconCol)
+											}
+										})
+
+										ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+											ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+												prefix := "/"
+												if isSkill {
+													prefix = "$"
+												}
+												ui.Text(c, prefix+item.Name).FontSize(12.5).FontWeight(600).
+													TextColor(p.Text).SingleLine().Ellipsis("…")
+												if item.ArgumentHint != "" {
+													ui.Text(c, item.ArgumentHint).Font(p.CodeFont).FontSize(10.5).
+														TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+												}
+											})
+											if item.Description != "" {
+												ui.Text(c, item.Description).FontSize(11.5).TextColor(p.TextMuted).
+													SingleLine().Ellipsis("…").FillWidth()
+											}
+										})
+
+										if attached {
+											ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+										}
+										s.slashScopePill(c, p, item)
+									}).OnClick(func() {
+										s.applySlashMenuItem(tgt, trig, item, false)
+									})
+								}
+								if truncated > 0 {
+									ui.Row(c).FillWidth().Padding(6, 10).Center().Children(func() {
+										ui.Text(c, fmt.Sprintf(s.tr("%d more items — type to filter"), truncated)).
+											FontSize(11).TextColor(p.TextSubtle).SingleLine()
+									})
+								}
+							})
+							activeHLKey, fromKbd := resolveMenuActiveHighlight(listCol, tgt.keyPrefix+"-slash-arb", selectedKey, hoveredKey)
+							hlSnap := attachSlidingMenuHighlight(listCol, tgt.keyPrefix+"-slash-hl", activeHLKey, hlItems, menuHighlightOpts{
+								Radius:            9,
+								KeyboardTriggered: fromKbd,
+								ReduceMotion:      rm,
+								Instant:           instant,
+							}, func(pt *ui.Painter, pr ui.Rect, _, selMix, alpha float32) {
+								paintGlassRowHighlight(pt, p, pr, 9, selMix, alpha)
+							})
+							hlOwned = hlSnap.Active
+						})
 					}
 				})
-			} else {
-				ui.Scroll(c.Key(tgt.keyPrefix+"-slash-scroll")).TrackScroll(&menu.scroll).MaxHeight(slashListMaxH).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Padding(6, 6).Gap(2).Children(func() {
-						for idx, entry := range shown {
-							i := idx
-							item := entry
-							isSelected := i == menu.selected
-							isSkill := item.Kind == domain.CommandKindSkill
-							attached := isSkill && hasAttachedSkill(tgt.skills, item.Name)
-
-							row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-slash-row-%s-%s", tgt.keyPrefix, item.Kind, item.Name))).
-								Label(item.Name).FillWidth().MinHeight(slashRowHeight).Padding(6, 9).Gap(9).
-								Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-							styleGlassOptionRow(row, p, isSelected, row.Hovered())
-							row.Children(func() {
-								iconBg := settingsGlassTint(p, 0.50, 0.34)
-								iconCol := p.IconMuted
-								if isSkill {
-									if p.Nebula {
-										iconBg = p.Accent2.Alpha(0.14)
-										iconCol = p.Accent2
-									} else {
-										iconBg = p.AccentSurface
-										iconCol = p.Accent
-									}
-								} else if p.Nebula {
-									iconBg = p.AccentSurface
-									iconCol = p.Accent
-								}
-								ui.Box(c).Size(26, 26).Radius(7).Center().Background(iconBg).Shrink(0).Children(func() {
-									if isSkill {
-										ui.Icon(c, kubai.Sparkles()).FontSize(13).TextColor(iconCol)
-									} else {
-										ui.Icon(c, kubai.Terminal()).FontSize(13).TextColor(iconCol)
-									}
-								})
-
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-										prefix := "/"
-										if isSkill {
-											prefix = "$"
-										}
-										ui.Text(c, prefix+item.Name).FontSize(12.5).FontWeight(600).
-											TextColor(p.Text).SingleLine().Ellipsis("…")
-										if item.ArgumentHint != "" {
-											ui.Text(c, item.ArgumentHint).Font(p.CodeFont).FontSize(10.5).
-												TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-										}
-									})
-									if item.Description != "" {
-										ui.Text(c, item.Description).FontSize(11.5).TextColor(p.TextMuted).
-											SingleLine().Ellipsis("…").FillWidth()
-									}
-								})
-
-								if attached {
-									ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
-								}
-								s.slashScopePill(c, p, item)
-							}).OnClick(func() {
-								s.applySlashMenuItem(tgt, trig, item, false)
-							})
-						}
-						if truncated > 0 {
-							ui.Row(c).FillWidth().Padding(6, 10).Center().Children(func() {
-								ui.Text(c, fmt.Sprintf(s.tr("%d more items — type to filter"), truncated)).
-									FontSize(11).TextColor(p.TextSubtle).SingleLine()
-							})
-						}
-					})
-				})
-			}
+			})
 
 			// 4. Footer keyboard hint strip
 			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)

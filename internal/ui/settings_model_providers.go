@@ -260,8 +260,11 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 	agentFilter := strings.ToLower(strings.TrimSpace(s.mp.agentFilter))
 	searchQ := strings.ToLower(strings.TrimSpace(s.mp.providerSearch))
 
+	reduceMotion := s.reduceMotion(c)
+
 	// Compact strip header: "Providers" + uniform Agent filter pills + optional search
-	ui.Column(c.Key("mp-provider-strip-wrap")).FillWidth().Gap(10).Children(func() {
+	stripWrap := ui.Column(c.Key("mp-provider-strip-wrap")).FillWidth().Gap(10)
+	stripWrap.Children(func() {
 		ui.Row(c.Key("mp-strip-toolbar")).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
 			ui.Text(c, s.tr("Providers")).FontSize(12).FontWeight(620).TextColor(p.TextSubtle).Padding(0, 4, 0, 2).SingleLine()
 
@@ -417,15 +420,17 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 			})
 		}
 
+		const cardH float32 = 58
 		if len(items) == 0 {
-			ui.Row(c).FillWidth().Padding(14, 16).Radius(12).AlignItems(ui.Center).Justify(ui.Center).
-				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+			beginGridReflow(c, stripWrap, "mp-provider-grid", nil, 0, cardH, 8, narrow, reduceMotion, s.themeWave.active)
+			ui.Row(c.Key("mp-provider-empty")).FillWidth().Padding(14, 16).Radius(12).AlignItems(ui.Center).Justify(ui.Center).
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+				Transition(searchEmptyStateTransition(p, reduceMotion, s.themeWave.active)).Children(func() {
 				ui.Text(c, s.tr("No matching providers")).FontSize(12.5).TextColor(p.TextSubtle)
 			})
 			return
 		}
 
-		const cardH float32 = 58
 		cols := len(items)
 		if narrow {
 			cols = min(len(items), 2)
@@ -434,18 +439,24 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 		} else if cols < 3 {
 			cols = 3
 		}
+		itemIDs := make([]string, len(items))
+		for i, it := range items {
+			itemIDs[i] = it.id
+		}
+		reflow := beginGridReflow(c, stripWrap, "mp-provider-grid", itemIDs, cols, cardH, 8, narrow, reduceMotion, s.themeWave.active)
 
 		ui.Column(c.Key("mp-provider-strip")).FillWidth().Gap(8).Children(func() {
 			for rowStart := 0; rowStart < len(items); rowStart += cols {
 				rowEnd := min(rowStart+cols, len(items))
 				rowIdx := rowStart / cols
 				ui.Row(c.Key(fmt.Sprintf("mp-provider-row-%d", rowIdx))).FillWidth().Gap(8).Children(func() {
-					for _, it := range items[rowStart:rowEnd] {
+					for colIdx, it := range items[rowStart:rowEnd] {
 						cardItem := it
 						card := ui.ButtonBase(c.Key(cardItem.key)).Label(cardItem.label).
 							Grow(1).Basis(0).MinWidth(0).Height(cardH).
 							Padding(0, 12).Gap(10).Radius(12).AlignItems(ui.Center).
 							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+						reflow.apply(card, cardItem.id, rowIdx, colIdx)
 						switch {
 						case cardItem.active && p.Nebula:
 							card.Background(p.AccentSurface).Border(1.5, p.Accent)

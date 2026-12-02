@@ -1399,7 +1399,8 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				if pStr == "" {
 					pStr = r.imgURL
 				}
-				gallery = append(gallery, imageViewerItem{Path: pStr, Name: r.alt, Src: r.src, SizeBytes: r.size})
+				originKey := fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i)
+				gallery = append(gallery, imageViewerItem{Path: pStr, Name: r.alt, Src: r.src, SizeBytes: r.size, OriginKey: originKey, OriginRadius: 10})
 			} else {
 				galleryIdx[i] = -1
 			}
@@ -1465,7 +1466,8 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				if ref.linkURL != "" {
 					cur = ui.CursorPointer
 				}
-				btn := ui.ButtonBase(bc.Key(fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i))).Label(ref.alt).
+				originKey := fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i)
+				btn := ui.ButtonBase(bc.Key(originKey)).Label(ref.alt).
 					Size(dispW, dispH).Radius(rad).Clip().Cursor(cur).Transition(ui.ElementTransition{Duration: 140 * time.Millisecond})
 				if !isCompactBadge {
 					btn.Background(tk.FillQuaternary).Border(1, tk.BorderSecondary)
@@ -1473,8 +1475,15 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 				if !reduceMotion && btn.Pressed() {
 					btn.Scale(0.96, 0.96)
 				}
+				if ref.linkURL == "" {
+					s.registerImageOrigin(originKey, btn, rad)
+				}
+				hideOrigin := ref.linkURL == "" && s.isImageOriginHidden(originKey, reduceMotion)
 				btn.Children(func() {
-					ui.Image(bc, ref.src).Fill().Fit(ui.Contain).Label(ref.alt)
+					imgEl := ui.Image(bc, ref.src).Fill().Fit(ui.Contain).Label(ref.alt)
+					if hideOrigin {
+						imgEl.Opacity(0)
+					}
 					if btn.Hovered() && !isCompactBadge && ref.linkURL == "" {
 						ui.Row(bc).Absolute().Top(8).Right(8).Size(26, 26).Radius(7).Center().
 							Background(ui.RGBA(15, 23, 42, 0.72)).Children(func() {
@@ -1485,7 +1494,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 					if ref.linkURL != "" {
 						openLink(ref.linkURL)
 					} else if gi := galleryIdx[i]; gi >= 0 && gi < len(gallery) {
-						s.openImageViewer(gallery, gi)
+						s.openImageViewerWithOrigin(gallery, gi, btn.FocusVisible())
 					}
 				})
 			}

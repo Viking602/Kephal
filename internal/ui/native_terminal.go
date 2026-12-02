@@ -186,7 +186,88 @@ type terminalSurface int
 const (
 	terminalWorkspace terminalSurface = iota
 	terminalSidebar
+	terminalCLI
 )
+
+const terminalCursorBlinkInterval = 530 * time.Millisecond
+
+func formatTerminalPaneTitle(raw string) string {
+	title := strings.TrimSpace(raw)
+	if title == "" {
+		return ""
+	}
+	homePath := title == "~" || strings.HasPrefix(title, "~/") || strings.HasPrefix(title, "~\\")
+	if isAbsolutePath(title) || homePath {
+		return ""
+	}
+	return title
+}
+
+// liveTitle returns the active pane's current OSC terminal title when it is a
+// meaningful session/host/process title (ignoring bare filesystem paths already
+// displayed in Cwd metadata), or "" when none is set.
+func (v *nativeTerminalView) liveTitle() string {
+	if v == nil {
+		return ""
+	}
+	d := v.display.Load()
+	if d == nil {
+		return ""
+	}
+	pane := d.panes[d.active]
+	if pane == nil {
+		return ""
+	}
+	return formatTerminalPaneTitle(pane.Title)
+}
+
+func (v *nativeTerminalView) paneCount() int {
+	if v == nil {
+		return 0
+	}
+	d := v.display.Load()
+	if d == nil {
+		return 0
+	}
+	return len(d.panes)
+}
+
+func (v *nativeTerminalView) isZoomed() bool {
+	if v == nil || v.zoom == 0 {
+		return false
+	}
+	d := v.display.Load()
+	return d != nil && len(d.panes) > 1 && d.panes[v.zoom] != nil
+}
+
+func (v *nativeTerminalView) splitActive(vertical bool) bool {
+	if v == nil {
+		return false
+	}
+	d := v.display.Load()
+	if d == nil || d.active == 0 {
+		return false
+	}
+	v.zoom = 0
+	return v.send("split", app.TerminalControl{Pane: d.active, Vertical: vertical})
+}
+
+func (v *nativeTerminalView) toggleZoomActive() bool {
+	if v == nil {
+		return false
+	}
+	d := v.display.Load()
+	if d == nil || len(d.panes) <= 1 || d.active == 0 {
+		return false
+	}
+	if v.zoom == d.active {
+		v.zoom = 0
+	} else {
+		v.zoom = d.active
+	}
+	v.focus = d.active
+	return true
+}
 
 func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string,
 	params func(app.TerminalControl) any, stopped func()) (*nativeTerminalView, error) {
@@ -499,6 +580,8 @@ type terminalViewport struct {
 	preedit      string
 	suppress     bool
 	focused      bool
+	blinkStart   time.Time
+	lastCursor   terminal.Cursor
 	selecting    bool
 	selected     bool
 	anchor, end  terminalPoint
@@ -571,13 +654,29 @@ func (s *desktop) nativeTerminalLayout(c *ui.Context, p palette, v *nativeTermin
 			}
 		}
 		s.nativeTerminalLayout(k.Key("a"), p, v, d, n.A, float32(ratio))
-		divider := ui.Box(k.Key("divider")).Background(p.Border).Shrink(0)
+		divider := ui.Box(k.Key("divider")).Shrink(0)
 		if n.Vertical {
-			divider.Height(5).FillWidth()
+			divider.Height(5).FillWidth().Cursor(ui.CursorResizeRow)
 		} else {
-			divider.Width(5).FillHeight()
+			divider.Width(5).FillHeight().Cursor(ui.CursorResizeColumn)
 		}
-		if dx, dy, dragging := divider.Dragged(); dragging {
+		dx, dy, dragging := divider.Dragged()
+		hov := divider.Hovered() || dragging
+		divider.Draw(func(pt *ui.Painter, r ui.Rect) {
+			pt.Fill(r, v.style.backdrop, 0)
+			lineCol := p.BorderSubtle
+			thick := float32(1)
+			if hov {
+				lineCol = p.Accent.Alpha(0.72)
+				thick = 2
+			}
+			if n.Vertical {
+				pt.Fill(ui.Rect{X: r.X, Y: r.Y + (r.H-thick)/2, W: r.W, H: thick}, lineCol, thick/2)
+			} else {
+				pt.Fill(ui.Rect{X: r.X + (r.W-thick)/2, Y: r.Y, W: thick, H: r.H}, lineCol, thick/2)
+			}
+		})
+		if dragging {
 			span, delta := box.Bounds().W, dx
 			if n.Vertical {
 				span, delta = box.Bounds().H, dy
@@ -606,11 +705,14 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 	pane.update(data, v.style.font)
 	ui.Column(c.Key(fmt.Sprintf("terminal-pane-%d", id))).Basis(0).Grow(weight).MinWidth(0).MinHeight(0).Clip().Children(func() {
 		label := ""
-		if v.surface == terminalWorkspace {
-			title := strings.TrimSpace(data.Title)
-			homePath := title == "~" || strings.HasPrefix(title, "~/") || strings.HasPrefix(title, "~\\")
-			if !isAbsolutePath(title) && !homePath {
-				label = title
+		if v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1) {
+			label = formatTerminalPaneTitle(data.Title)
+			if label == "" && v.surface == terminalCLI && len(d.panes) > 1 {
+				if s.isZH() {
+					label = fmt.Sprintf("窗格 %d", id)
+				} else {
+					label = fmt.Sprintf("Pane %d", id)
+				}
 			}
 		}
 		if data.Ended {
@@ -619,9 +721,20 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 			}
 			label += fmt.Sprintf("%s %d", s.tr("Exit"), data.ExitCode)
 		}
-		if label != "" || v.surface == terminalWorkspace {
-			ui.Row(c.Key("pane-header")).Height(26).FillWidth().Shrink(0).Padding(0, 5).AlignItems(ui.Center).
-				Background(p.Toolbar).Children(func() {
+		if label != "" || v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1) {
+			hdrH := float32(26)
+			if v.surface == terminalCLI {
+				hdrH = 24
+			}
+			ui.Row(c.Key("pane-header")).Height(hdrH).FillWidth().Shrink(0).Padding(0, 8).Gap(6).AlignItems(ui.Center).
+				Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+				if v.surface == terminalCLI && len(d.panes) > 1 {
+					dotCol := p.TextSubtle.Alpha(0.55)
+					if id == d.active {
+						dotCol = p.Accent
+					}
+					ui.Box(c).Size(5.5, 5.5).Radius(3).Background(dotCol).Shrink(0)
+				}
 				if label != "" {
 					fg := p.TextMuted
 					if id == d.active {
@@ -669,6 +782,7 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 			status := "out"
 			if focused {
 				status = "in"
+				pane.blinkStart = c.Now()
 				v.send("focus", app.TerminalControl{Pane: id})
 			}
 			if !data.Ended {
@@ -1013,11 +1127,29 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 		}
 		p.paintImages(paint, rows, x0, y0, false)
 		if cursor := p.data.Cursor; p.offset == 0 && cursor.Visible && !p.data.Ended && p.focused {
+			now := paint.Now()
+			if p.blinkStart.IsZero() || p.lastCursor != cursor {
+				p.blinkStart = now
+				p.lastCursor = cursor
+			}
+			cursorOn := true
+			reduceMotion := theme.ReduceMotion || paint.Preferences().ReduceMotion
+			if !reduceMotion && p.preedit == "" {
+				phase := now.Sub(p.blinkStart)
+				if phase < 0 {
+					phase = 0
+					p.blinkStart = now
+				}
+				cursorOn = (phase/terminalCursorBlinkInterval)%2 == 0
+				paint.After(terminalCursorBlinkInterval - phase%terminalCursorBlinkInterval)
+			}
 			cell := cellRect(cursor.Row, cursor.Col, 1)
-			r, ink := style.cursorMark(cell, cursor.Shape)
-			paint.Fill(r, ink, 0)
-			if ink.A > 0 && style.shape(cursor.Shape) == cursorBlock && cursor.Row >= 0 && cursor.Row < len(rows) {
-				p.paintCursorText(paint, cell, rows[cursor.Row], cursor.Col, ink)
+			if cursorOn {
+				r, ink := style.cursorMark(cell, cursor.Shape)
+				paint.Fill(r, ink, 0)
+				if ink.A > 0 && style.shape(cursor.Shape) == cursorBlock && cursor.Row >= 0 && cursor.Row < len(rows) {
+					p.paintCursorText(paint, cell, rows[cursor.Row], cursor.Col, ink)
+				}
 			}
 			if p.preedit != "" {
 				paint.TextLayout(p.glyph(p.preedit, terminal.Underline), cell.X, cell.Y, style.foreground)
@@ -1242,6 +1374,9 @@ func nativeTerminalKey(k ui.Key, shift bool) (string, bool) {
 func (p *terminalViewport) input(v *nativeTerminalView, services ui.Services, ev ui.InputEvent) bool {
 	emit := func(in terminal.Input) {
 		if !p.data.Ended {
+			if in.Kind == "text" || in.Kind == "key" || in.Kind == "paste" {
+				p.blinkStart = time.Time{}
+			}
 			v.send("input", app.TerminalControl{Pane: p.data.ID, Event: in})
 		}
 	}

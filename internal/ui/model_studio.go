@@ -733,7 +733,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		}
 		_ = panelBorder
 
-		reduceMotion := c.Preferences().ReduceMotion
+		reduceMotion := s.reduceMotion(c)
 		panel.Children(func() {
 			// Liquid Glass 330 × 456 model studio card (falls back to strictly opaque p.PanelOpaque under ReduceTransparency).
 			card := ui.Column(c.Key(opts.Key+"-studio-card")).Width(panelW).Height(panelH).

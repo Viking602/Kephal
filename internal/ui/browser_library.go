@@ -195,8 +195,20 @@ func (s *desktop) browserLibrary(c *ui.Context, p palette, t domain.Thread, v *b
 		}
 	}
 
+	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	rowTr := searchResultRowTransition(p, reduceMotion, instant)
+	emptyTr := searchEmptyStateTransition(p, reduceMotion, instant)
+	panelTr := searchBarRevealTransition(p, reduceMotion, instant)
+	emitSearchFilterSnapshot("browser-library", searchFilterSnapshot{
+		Query:         query,
+		ResultCount:   len(rows) + len(downloads),
+		RowTransition: rowTr,
+		ReduceMotion:  reduceMotion,
+	})
+
 	ui.Column(c.Key("browser-library")).Fill().MinHeight(0).AlignItems(ui.Center).
-		Padding(0, 16).Children(func() {
+		Padding(0, 16).Transition(panelTr).Children(func() {
 		ui.Column(c.Key("browser-library-inner")).Fill().MaxWidth(720).MinHeight(0).
 			Gap(10).Padding(12, 0, 8).Children(func() {
 			ui.Row(c.Key("browser-library-header")).FillWidth().Height(32).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -209,28 +221,33 @@ func (s *desktop) browserLibrary(c *ui.Context, p palette, t domain.Thread, v *b
 				s.browserSearchField(c, p, "browser-library-search", &lib.query, s.tr("Search…"), nil, nil).FillWidth()
 			}
 			if len(rows)+len(downloads) == 0 {
-				switch {
-				case total == 0 && lib.loading:
-					s.wsLoadingView(c, p, "browser-library-loading", s.tr("Loading…"), 4)
-				case total == 0 && lib.failed:
-					s.wsEmptyState(c, p, "browser-library-error", kubai.TriangleAlert(), s.tr("Unable to load this list."), "", s.tr("Retry"),
-						func() { s.refreshBrowserLibrary(t.ID, v) })
-				case query != "":
-					s.wsEmptyState(c, p, "browser-library-filter-empty", kubai.Search(), s.tr("No matching results"), "", s.tr("Clear search"),
-						func() { lib.query = "" })
-				default:
-					s.wsEmptyState(c, p, "browser-library-empty", icon, s.tr(empty), "", "", nil)
-				}
+				ui.Column(c.Key("browser-library-empty-wrap")).Grow(1).FillWidth().MinHeight(0).Transition(emptyTr).Children(func() {
+					switch {
+					case total == 0 && lib.loading:
+						s.wsLoadingView(c, p, "browser-library-loading", s.tr("Loading…"), 4)
+					case total == 0 && lib.failed:
+						s.wsEmptyState(c, p, "browser-library-error", kubai.TriangleAlert(), s.tr("Unable to load this list."), "", s.tr("Retry"),
+							func() { s.refreshBrowserLibrary(t.ID, v) })
+					case query != "":
+						s.wsEmptyState(c, p, "browser-library-filter-empty", kubai.Search(), s.tr("No matching results"), "", s.tr("Clear search"),
+							func() { lib.query = "" })
+					default:
+						s.wsEmptyState(c, p, "browser-library-empty", icon, s.tr(empty), "", "", nil)
+					}
+				})
 				return
 			}
 			ui.Scroll(c.Key("browser-library-list-" + lib.page)).Grow(1).FillWidth().MinHeight(0).
 				Children(func() {
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						for _, row := range rows {
-							s.browserLibraryRow(c, p, row.key, row.title, row.url, row.time, row.open, row.remove)
+							s.browserLibraryRow(c, p, row.key, row.title, row.url, row.time, rowTr, row.open, row.remove)
 						}
 						for _, file := range downloads {
-							s.browserDownloadRow(c, p, v, file)
+							dlKey := fmt.Sprintf("lib-dl-%d-%s-%s", file.TabID, file.ID, file.Path)
+							ui.Box(c.Key(dlKey)).FillWidth().Transition(rowTr).Children(func() {
+								s.browserDownloadRow(c, p, v, file)
+							})
 						}
 					})
 				})
@@ -238,11 +255,11 @@ func (s *desktop) browserLibrary(c *ui.Context, p palette, t domain.Thread, v *b
 	})
 }
 
-func (s *desktop) browserLibraryRow(c *ui.Context, p palette, key, title, url, when string, open, remove func()) {
+func (s *desktop) browserLibraryRow(c *ui.Context, p palette, key, title, url, when string, rowTr ui.ElementTransition, open, remove func()) {
 	if title == "" {
 		title = url
 	}
-	ui.Row(c.Key(key)).FillWidth().MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c.Key(key)).FillWidth().MinWidth(0).Gap(4).AlignItems(ui.Center).Transition(rowTr).Children(func() {
 		row := ui.ButtonBase(c.Key("open")).Label(title).Grow(1).MinWidth(0).Height(48).
 			Padding(0, 9).Gap(9).Radius(9).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 		styleGlassOptionRow(row, p, false, row.Hovered() || row.Focused())

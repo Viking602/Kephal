@@ -838,21 +838,21 @@ func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 	}
 
 	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
 	ui.DialogBase(c.Key("project-picker-dialog"), &s.picker.open, func(backdrop, panel ui.Element) {
 		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).
 			Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16).
-			Transition(overlayFadeTransition(p, reduceMotion))
+			Transition(searchModalScrimTransition(p, reduceMotion, instant))
 		panel.Width(560).MaxWidth(560).Radius(panelRad).
 			Material(liquidDialogMaterial(p, s.themeWave.active)).
 			Border(1, liquidGlassBorder(p)).Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().
-			Transition(settingsModalTransition(p, reduceMotion)).Children(func() {
+			Transition(searchModalSurfaceTransition(p, reduceMotion, instant, false)).Children(func() {
 			mode := s.picker.mode
 			host := ui.Column(c.Key("project-picker-page-host")).FillWidth().Clip()
 			key := fmt.Sprintf("project-picker-page-%d", mode)
-			prog, dir := s.localRevealAnim(c, host, "project-picker-page-motion", key, int(mode), sidePanelOpenDur, reduceMotion)
 			host.Children(func() {
 				page := ui.Column(c.Key(key)).FillWidth()
-				applyDirectionalReveal(page, prog, dir, true, 16, 0)
+				s.applyTabContentReveal(c, host, page, "project-picker-page-motion", key, int(mode), sidePanelOpenDur, 16, true, reduceMotion)
 				page.Children(func() {
 					switch mode {
 					case pickerModeSources:
@@ -975,44 +975,87 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 	})
 
 	// Sources list body
+	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	rowTr := searchResultRowTransition(p, reduceMotion, instant)
+	emptyTr := searchEmptyStateTransition(p, reduceMotion, instant)
+	emitSearchFilterSnapshot("picker-sources", searchFilterSnapshot{
+		Query:         q,
+		ResultCount:   len(sources),
+		RowTransition: rowTr,
+		ReduceMotion:  reduceMotion,
+	})
 	ui.Column(c).FillWidth().Padding(4, 10, 12, 10).Gap(2).Children(func() {
 		ui.Text(c, s.tr("Sources")).FontSize(12).FontWeight(500).TextColor(p.TextSubtle).Padding(4, 8, 6, 8)
 		if len(sources) == 0 {
-			ui.Text(c, s.tr("No matching sources")).FontSize(13).TextColor(p.TextMuted).Padding(16, 10)
+			ui.Text(c.Key("picker-src-empty"), s.tr("No matching sources")).FontSize(13).TextColor(p.TextMuted).Padding(16, 10).Transition(emptyTr)
 		} else {
-			for i, src := range sources {
-				item := src
-				active := i == s.picker.sourceIndex
-				row := ui.ButtonBase(c.Key(item.id)).Label(item.title).
-					FillWidth().MinHeight(50).Padding(9, 10).Gap(12).Radius(10).AlignItems(ui.Center).
-					Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if active {
-					if p.Nebula {
-						row.Background(p.SidebarRowSelected).Border(1, p.Accent.Alpha(0.28))
-					} else {
-						row.Background(p.SurfaceHover)
+			listCol := ui.Column(c.Key("picker-sources-list")).FillWidth().Gap(2)
+			var hlItems []menuHighlightItem
+			var selectedKey, hoveredKey string
+			var hlActive bool
+			selBg, selBorder := p.SurfaceHover, ui.Transparent
+			if p.Nebula {
+				selBg, selBorder = p.SidebarRowSelected, p.Accent.Alpha(0.28)
+			}
+			paintSrcHL := func(pt *ui.Painter, pr ui.Rect, _, selectedMix, alpha float32) {
+				paintSearchHighlight(pt, pr, 10, p.SurfaceHover, selBg, selBorder, selectedMix, alpha)
+			}
+			listCol.Children(func() {
+				for i, src := range sources {
+					item := src
+					active := i == s.picker.sourceIndex
+					row := ui.ButtonBase(c.Key(item.id)).Label(item.title).
+						FillWidth().MinHeight(50).Padding(9, 10).Gap(12).Radius(10).AlignItems(ui.Center).
+						Justify(ui.Start).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(rowTr)
+					hov := row.Hovered()
+					if active {
+						selectedKey = item.id
 					}
-				} else if row.Hovered() {
-					row.Background(p.SurfaceHover)
-				}
-				row.Children(func() {
-					if p.Nebula {
-						tileBg, tileBd, tileFg := p.Surface, p.BorderSubtle, p.IconMuted
+					if hov {
+						hoveredKey = item.id
+					}
+					hlItems = append(hlItems, menuHighlightItem{Key: item.id, El: row, Selected: active})
+					if active || hov {
+						selMix := float32(0)
 						if active {
-							tileBg, tileBd, tileFg = p.AccentSurface, p.Accent.Alpha(0.32), p.Accent
+							selMix = 1
 						}
-						ui.Box(c).Size(32, 32).Radius(9).Center().Shrink(0).
-							Background(tileBg).Border(1, tileBd).Children(func() {
-							ui.Icon(c, item.icon).FontSize(16).TextColor(tileFg)
+						row.Draw(func(pt *ui.Painter, r ui.Rect) {
+							if hlActive {
+								return
+							}
+							paintSrcHL(pt, r, 0, selMix, 1)
 						})
-					} else {
-						ui.Icon(c, item.icon).FontSize(18).TextColor(p.IconMuted).Shrink(0)
 					}
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, item.title).FontSize(13.5).FontWeight(580).TextColor(p.Text).SingleLine()
-						ui.Text(c, item.desc).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-					})
-				}).OnClick(func() { s.enterPickerMode(item.mode) })
+					row.Children(func() {
+						if p.Nebula {
+							tileBg, tileBd, tileFg := p.Surface, p.BorderSubtle, p.IconMuted
+							if active {
+								tileBg, tileBd, tileFg = p.AccentSurface, p.Accent.Alpha(0.32), p.Accent
+							}
+							ui.Box(c).Size(32, 32).Radius(9).Center().Shrink(0).
+								Background(tileBg).Border(1, tileBd).Children(func() {
+								ui.Icon(c, item.icon).FontSize(16).TextColor(tileFg)
+							})
+						} else {
+							ui.Icon(c, item.icon).FontSize(18).TextColor(p.IconMuted).Shrink(0)
+						}
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Text(c, item.title).FontSize(13.5).FontWeight(580).TextColor(p.Text).SingleLine()
+							ui.Text(c, item.desc).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+						})
+					}).OnClick(func() { s.enterPickerMode(item.mode) })
+				}
+			})
+			if len(hlItems) > 0 {
+				activeKey, fromKbd := resolveMenuActiveHighlight(listCol, "picker-sources-hl", selectedKey, hoveredKey)
+				hlSnap := attachSlidingMenuHighlight(listCol, "picker-sources-hl", activeKey, hlItems, menuHighlightOpts{
+					ReduceMotion:      reduceMotion,
+					Instant:           instant || p.Transition.Duration < 0,
+					KeyboardTriggered: fromKbd,
+				}, paintSrcHL)
+				hlActive = hlSnap.Active
 			}
 		}
 	})
@@ -1179,6 +1222,16 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 	}
 
 	// Directory list section ("目录")
+	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	rowTr := searchResultRowTransition(p, reduceMotion, instant)
+	emptyTr := searchEmptyStateTransition(p, reduceMotion, instant)
+	emitSearchFilterSnapshot("picker-local", searchFilterSnapshot{
+		Query:         strings.TrimSpace(s.picker.pathInput),
+		ResultCount:   len(s.picker.visibleDirs),
+		RowTransition: rowTr,
+		ReduceMotion:  reduceMotion,
+	})
 	ui.Column(c).FillWidth().Padding(4, 10, 10, 10).Gap(2).Children(func() {
 		ui.Row(c).FillWidth().Padding(4, 8, 6, 8).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, s.tr("Directories")).FontSize(12).FontWeight(500).TextColor(p.TextSubtle)
@@ -1191,10 +1244,17 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 		})
 
 		if len(s.picker.visibleDirs) == 0 && !s.picker.scanning {
-			ui.Text(c, s.tr("No matching directories")).FontSize(12.5).TextColor(p.TextMuted).Padding(10, 10)
+			ui.Text(c.Key("picker-dir-empty"), s.tr("No matching directories")).FontSize(12.5).TextColor(p.TextMuted).Padding(10, 10).Transition(emptyTr)
 		} else if len(s.picker.visibleDirs) > 0 {
 			ui.Scroll(c.Key("picker-dir-scroll")).MaxHeight(260).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
+				listCol := ui.Column(c.Key("picker-dir-list")).FillWidth().Gap(2)
+				var hlItems []menuHighlightItem
+				var selectedKey, hoveredKey string
+				var hlActive bool
+				paintDirHL := func(pt *ui.Painter, pr ui.Rect, _, selectedMix, alpha float32) {
+					paintSearchHighlight(pt, pr, 8, p.Surface, p.SurfaceHover, ui.Transparent, selectedMix, alpha)
+				}
+				listCol.Children(func() {
 					for i, item := range s.picker.visibleDirs {
 						entry := item
 						active := i == s.picker.dirIndex
@@ -1204,11 +1264,26 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 						}
 						row := ui.ButtonBase(c.Key(rowKey)).Label(entry.name).
 							FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(8).
-							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(rowTr)
+						hov := row.Hovered()
 						if active {
-							row.Background(p.SurfaceHover)
-						} else if row.Hovered() {
-							row.Background(p.Surface)
+							selectedKey = rowKey
+						}
+						if hov {
+							hoveredKey = rowKey
+						}
+						hlItems = append(hlItems, menuHighlightItem{Key: rowKey, El: row, Selected: active})
+						if active || hov {
+							selMix := float32(0)
+							if active {
+								selMix = 1
+							}
+							row.Draw(func(pt *ui.Painter, r ui.Rect) {
+								if hlActive {
+									return
+								}
+								paintDirHL(pt, r, 0, selMix, 1)
+							})
 						}
 						row.Children(func() {
 							ic := kubai.Folder()
@@ -1223,6 +1298,15 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 						}).OnClick(func() { s.enterDirRow(entry) })
 					}
 				})
+				if len(hlItems) > 0 {
+					activeKey, fromKbd := resolveMenuActiveHighlight(listCol, "picker-dir-hl", selectedKey, hoveredKey)
+					hlSnap := attachSlidingMenuHighlight(listCol, "picker-dir-hl", activeKey, hlItems, menuHighlightOpts{
+						ReduceMotion:      reduceMotion,
+						Instant:           instant || p.Transition.Duration < 0,
+						KeyboardTriggered: fromKbd,
+					}, paintDirHL)
+					hlActive = hlSnap.Active
+				}
 			})
 		}
 	})

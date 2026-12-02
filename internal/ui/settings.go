@@ -149,8 +149,11 @@ func (s *desktop) settingsTabTitle() string {
 }
 
 func settingsModalTransition(p palette, reduceMotion bool) ui.ElementTransition {
-	if p.Transition.Duration < 0 || reduceMotion {
+	if p.Transition.Duration < 0 {
 		return ui.ElementTransition{Duration: -1}
+	}
+	if reduceMotion {
+		return reduceMotionFadeTransition()
 	}
 	return ui.ElementTransition{
 		Duration:     180 * time.Millisecond,
@@ -164,8 +167,11 @@ func settingsModalTransition(p palette, reduceMotion bool) ui.ElementTransition 
 }
 
 func overlayFadeTransition(p palette, reduceMotion bool) ui.ElementTransition {
-	if p.Transition.Duration < 0 || reduceMotion {
+	if p.Transition.Duration < 0 {
 		return ui.ElementTransition{Duration: -1}
+	}
+	if reduceMotion {
+		return reduceMotionFadeTransition()
 	}
 	return ui.ElementTransition{
 		Duration:     160 * time.Millisecond,
@@ -182,7 +188,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	s.drainLegacyNotice()
 	bar := c.TitleBar()
 	winW, winH := c.Size()
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	scrimBg := ui.RGBA(24, 28, 42, 0.14)
 	if p.Dark {
@@ -227,13 +233,16 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	ui.Overlay(c.Key("settings-modal"), func() {
 		// Direct overlay children keep their transitions when Settings closes.
 		dim := modalScrimGlassMaterial(p, scrimBg, 0).Tint
+		dimMotion := overlayFadeTransition(p, reduceMotion)
+		emitModalA11ySnapshot("settings-dim", dimMotion, reduceMotion)
 		ui.Box(c.Key("settings-dim")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
 			Background(dim).
-			Transition(overlayFadeTransition(p, reduceMotion))
+			Transition(dimMotion)
 		sheetMotion := settingsModalTransition(p, reduceMotion)
-		if sheetMotion.Exit != nil {
+		if !reduceMotion && sheetMotion.Exit != nil {
 			sheetMotion.Exit = &ui.Motion{Opacity: 0, Y: 12}
 		}
+		emitModalA11ySnapshot("settings-workspace", sheetMotion, reduceMotion)
 		sheet := ui.Box(c.Key("settings-workspace")).Role(ui.RoleDialog).Label(s.tr("Settings")).
 			Absolute().Left((winW-modalW)/2).Top(topInset+(winH-topInset-bottomInset-modalH)/2).Modal().
 			Width(modalW).Height(modalH).MaxWidth(modalW).MaxHeight(modalH).
@@ -294,17 +303,26 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 						{4, s.tr("Usage & stats")},
 						{3, s.tr("Data & Storage")},
 					}
-					ui.Row(c).FillWidth().Padding(0, 14).Gap(14).AlignItems(ui.Center).Shrink(0).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+					narrowTrack := ui.Row(c.Key("settings-narrow-tab-track")).FillWidth().Padding(0, 14).Gap(14).AlignItems(ui.Center).Shrink(0).
+						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+					var narrowItems []elasticPillItem
+					var narrowGlide bool
+					paintNarrowBar := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+						if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+							return
+						}
+						pt.Fill(pr, scaleColorAlpha(p.Accent, alpha), 0)
+					}
+					narrowTrack.Children(func() {
 						for _, tab := range narrowTabs {
 							tb := tab
 							active := s.settingsTab == tb.idx
 							btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-narrow-tab-%d", tb.idx))).Label(tb.label).
-								Height(34).Padding(0, 2).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
+								Height(34).Padding(0, 2).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).
+								BorderWidth(0, 0, 2, 0).BorderColor(ui.Transparent)
+							narrowItems = append(narrowItems, elasticPillItem{Key: fmt.Sprintf("%d", tb.idx), El: btn})
 							if active {
-								btn.BorderWidth(0, 0, 2, 0).BorderColor(p.Accent)
-							} else {
-								btn.BorderWidth(0, 0, 2, 0).BorderColor(ui.Transparent)
+								paintElasticPillFallback(btn, &narrowGlide, 2, paintNarrowBar)
 							}
 							txtCol := p.TextMuted
 							if active {
@@ -329,6 +347,13 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 							})
 						}
 					})
+					narrowSnap := attachElasticPill(narrowTrack, "settings-narrow-tab", fmt.Sprintf("%d", s.settingsTab), narrowItems, elasticPillOpts{
+						Axis:            elasticPillHorizontal,
+						UnderlineHeight: 2,
+						ReduceMotion:    reduceMotion,
+						Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+					}, paintNarrowBar)
+					narrowGlide = narrowSnap.Active
 					s.settingsContent(c, p, true, modalW)
 				})
 				return
@@ -505,7 +530,7 @@ func settingsGlassButton(
 		rad = 999
 		padX = 12
 	}
-	reduceMotion := c.Preferences().ReduceMotion
+	reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
 		Height(28).Padding(0, padX).Gap(5.5).Radius(rad).
 		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
@@ -548,24 +573,35 @@ func settingsGlassButton(
 }
 
 // settingsGlassSegmented renders a frosted-glass capsule segmented toggle shared by
-// Usage analytics charts and Settings controls.
+// Usage analytics charts and Settings controls, using a single shared elastic pill.
 func settingsGlassSegmented(c *ui.Context, p palette, keyPrefix string, labels []string, activeIdx int, onChange func(int)) {
-	ui.Row(c).Padding(2.5).Gap(2).Radius(999).Shrink(0).
-		Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
+	track := ui.Row(c.Key(keyPrefix+"-track")).Padding(2.5).Gap(2).Radius(999).Shrink(0).
+		Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle)
+	var items []elasticPillItem
+	var glideActive bool
+	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+		if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+			return
+		}
+		rad := min(pr.W, pr.H) * 0.5
+		if !p.Dark {
+			pt.Shadow(pr, rad, 0, 1, 4, 0, scaleColorAlpha(p.PrimaryFill.Alpha(0.08), alpha))
+		}
+		pt.Fill(pr, scaleColorAlpha(settingsGlassActivePillBg(p), alpha), rad)
+		pt.Stroke(pr, scaleColorAlpha(p.Accent.Alpha(0.32), alpha), rad, 1)
+	}
+	track.Children(func() {
 		for idx, lbl := range labels {
 			mIdx := idx
 			active := activeIdx == mIdx
 			btn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%d", keyPrefix, mIdx))).Label(lbl).
-				Height(22).Padding(0, 9).Radius(999).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+				Height(22).Padding(0, 9).Radius(999).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+				Border(1, ui.Transparent).Transition(p.Transition)
+			items = append(items, elasticPillItem{Key: fmt.Sprintf("%d", mIdx), El: btn})
 			if active {
-				btn.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
-				if !p.Dark {
-					btn.Shadow(0, 1, 4, 0, p.PrimaryFill.Alpha(0.08))
-				}
+				paintElasticPillFallback(btn, &glideActive, 0, paintPill)
 			} else if btn.Hovered() {
-				btn.Background(settingsGlassHoverBg(p)).Border(1, ui.Transparent)
-			} else {
-				btn.Border(1, ui.Transparent)
+				btn.Background(settingsGlassHoverBg(p))
 			}
 			btn.Children(func() {
 				col := p.TextMuted
@@ -583,6 +619,17 @@ func settingsGlassSegmented(c *ui.Context, p palette, keyPrefix string, labels [
 			})
 		}
 	})
+	activeKey := ""
+	if activeIdx >= 0 && activeIdx < len(labels) {
+		activeKey = fmt.Sprintf("%d", activeIdx)
+	}
+	snap := attachElasticPill(track, keyPrefix, activeKey, items, elasticPillOpts{
+		Axis:            elasticPillHorizontal,
+		MaxCrossSqueeze: 0.15,
+		ReduceMotion:    p.ReduceMotion || c.Preferences().ReduceMotion,
+		Instant:         p.Transition.Duration < 0,
+	}, paintPill)
+	glideActive = snap.Active
 }
 
 func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduceMotion bool) {
@@ -640,8 +687,28 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 			ui.Text(c, s.tr("Settings")).FontSize(14.5).FontWeight(650).TextColor(p.Text).SingleLine()
 		})
 
-		// Grouped navigation list (compact 2 groups, zero visual clutter)
-		ui.Column(c).Grow(1).MinHeight(0).Padding(4, 10, 14, 10).Gap(16).Children(func() {
+		// Grouped navigation list (compact 2 groups, shared vertical elastic selection pill)
+		navTrack := ui.Column(c.Key("settings-nav-track")).Grow(1).MinHeight(0).Padding(4, 10, 14, 10).Gap(16)
+		var navItems []elasticPillItem
+		var navGlide bool
+		paintNavPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+			if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+				return
+			}
+			rad := min(float32(9), min(pr.W, pr.H)*0.5)
+			switch {
+			case p.Nebula && !p.Dark:
+				pt.Shadow(pr, rad, 0, 2, 8, 0, scaleColorAlpha(p.PrimaryFill.Alpha(0.10), alpha))
+				pt.Fill(pr, scaleColorAlpha(ui.Hex("#FFFFFF").Alpha(scaleGlassTint(0.76, p.GlassLevel)), alpha), rad)
+				pt.Stroke(pr, scaleColorAlpha(p.Accent.Alpha(0.28), alpha), rad, 1)
+			case p.Nebula:
+				pt.Fill(pr, scaleColorAlpha(p.AccentSurface, alpha), rad)
+				pt.Stroke(pr, scaleColorAlpha(p.Accent.Alpha(0.28), alpha), rad, 1)
+			default:
+				pt.Fill(pr, scaleColorAlpha(p.SidebarRowSelected, alpha), rad)
+			}
+		}
+		navTrack.Children(func() {
 			for _, g := range groups {
 				grp := g
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
@@ -655,14 +722,11 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 						if !reduceMotion {
 							btn.Transition(p.Transition)
 						}
+						navItems = append(navItems, elasticPillItem{Key: fmt.Sprintf("%d", entry.idx), El: btn})
 						switch {
-						case active && p.Nebula && !p.Dark:
-							btn.Background(ui.Hex("#FFFFFF").Alpha(scaleGlassTint(0.76, p.GlassLevel))).Border(1, p.Accent.Alpha(0.28)).
-								Shadow(0, 2, 8, 0, p.PrimaryFill.Alpha(0.10))
-						case active && p.Nebula:
-							btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28))
 						case active:
-							btn.Background(p.SidebarRowSelected).Border(1, ui.Transparent)
+							btn.Background(ui.Transparent).Border(1, ui.Transparent)
+							paintElasticPillFallback(btn, &navGlide, 0, paintNavPill)
 						case btn.Hovered():
 							btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 						default:
@@ -708,6 +772,13 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 				})
 			}
 		})
+		navSnap := attachElasticPill(navTrack, "settings-nav", fmt.Sprintf("%d", s.settingsTab), navItems, elasticPillOpts{
+			Axis:            elasticPillVertical,
+			MaxCrossSqueeze: 0.05,
+			ReduceMotion:    reduceMotion,
+			Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+		}, paintNavPill)
+		navGlide = navSnap.Active
 
 		// Quiet modal footer mirroring main sidebar appearance toggle
 		ui.Row(c).Shrink(0).Height(44).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
@@ -737,7 +808,7 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 		// Allow Usage Cockpit gauges & 14-day bars to replay cleanly when re-entering Tab 4.
 		s.quotaCockpitOpen = false
 	}
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+	reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	pageKey := fmt.Sprintf("tab:%d", s.settingsTab)
 	pageOrder := settingsTabNavOrder(s.settingsTab)
 	if s.settingsPageAnim.key == "" {

@@ -131,6 +131,10 @@ type palette struct {
 	CodeFont     string
 	ChatFontSize float32
 
+	// ReduceMotion reflects both OS Preferences.ReduceMotion and s.prefs.ReduceMotion
+	// so stateless helpers without a *desktop receiver respect reduced motion.
+	ReduceMotion bool
+
 	Transition ui.ElementTransition
 }
 
@@ -355,6 +359,7 @@ func (s *desktop) applyTheme(c *ui.Context) (*ltheme.Tokens, palette) {
 	cfg := themeConfigForFont(s.prefs.Theme, uiFont)
 	c.SetTheme(cfg.Theme(dark))
 	p := resolvePalette(s.prefs.Theme, dark, c.Preferences())
+	p.ReduceMotion = s.reduceMotion(c)
 	p.UIFont = uiFont
 	p.CodeFont = codeFont
 	p.ChatFontSize = s.chatFontSize()
@@ -756,6 +761,7 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 	p.UIFont = defaultUIFont
 	p.CodeFont = defaultCodeFont
 	p.ChatFontSize = defaultChatFontSize
+	p.ReduceMotion = prefs.ReduceMotion
 	return p
 }
 

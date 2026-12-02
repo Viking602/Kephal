@@ -2669,6 +2669,57 @@ func TestRuntimeEventsPlansAndInteractiveUserInputUI(t *testing.T) {
 
 }
 
+func TestTimelineQuotaNoticeAnimatesOnceOnArrival(t *testing.T) {
+	for _, reduceMotion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reduce-motion=%t", reduceMotion), func(t *testing.T) {
+			th := domain.Thread{ID: "quota-thread", Runtime: "codex"}
+			run := domain.Run{ID: "quota-run", ThreadID: th.ID, State: domain.Running}
+			s := &desktop{snapshot: domain.Snapshot{Runs: []domain.Run{run}}}
+			s.prefs.Language = "zh-Hans"
+			v := s.session(th.ID)
+			history := domain.Entry{Seq: 1, ID: "history-quota", RunID: run.ID, Kind: "event", Title: "ratelimit", Text: `{"usedPercent":80}`}
+			v.merge([]domain.Entry{history}, false)
+			p := resolvePalette("spring-missive", false, ui.Preferences{})
+			tt := ui.NewTesterWith(func(c *ui.Context) {
+				s.syncLiveEntryArrivals(v, s.reduceMotion(c))
+				ui.Column(c).Fill().Background(p.Canvas).Children(func() {
+					for _, entry := range v.history {
+						s.entry(c, p, th, v, timelineRow{entry: entry})
+					}
+				})
+			}, 760, 120, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: reduceMotion}})
+			if !tt.HasText("80%") || tt.FramePending() {
+				t.Fatal("loaded quota notice must render without an entrance animation")
+			}
+
+			live := domain.Entry{Seq: 2, ID: "live-quota", RunID: run.ID, Kind: "event", Title: "ratelimit", Text: `{"usedPercent":87}`}
+			v.merge([]domain.Entry{live}, false)
+			tt.Frame()
+			if got := tt.FramePending(); got == reduceMotion {
+				t.Fatalf("quota notice has pending animation frame=%t with Reduce Motion=%t", got, reduceMotion)
+			}
+			if !reduceMotion {
+				start := tt.Image()
+				tt.Advance(75 * time.Millisecond)
+				middle := tt.Image()
+				tt.Advance(180 * time.Millisecond)
+				if bytes.Equal(start.Pix, middle.Pix) || bytes.Equal(middle.Pix, tt.Image().Pix) {
+					t.Fatal("quota notice must render distinct start, middle, and settled frames")
+				}
+			}
+			if !tt.HasText("87%") || tt.FramePending() {
+				t.Fatal("quota notice must settle after its entrance")
+			}
+			live.Text = `{"usedPercent":89}`
+			v.merge([]domain.Entry{live}, false)
+			tt.Frame()
+			if !tt.HasText("89%") || tt.FramePending() {
+				t.Fatal("updating the same quota notice must not replay its entrance")
+			}
+		})
+	}
+}
+
 func TestTurnWarningsPopover(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Appearance = "light"

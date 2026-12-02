@@ -76,32 +76,28 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 		t.Fatalf("expected centered CLI Agent Launchpad cards + Switch project button rendered, texts=%v", tt.Texts())
 	}
 
-	// Pick Antigravity (AGY) on the center launchpad and open the interactive CLI tab.
+	// Clicking Antigravity (AGY) on the 2x3 quick-launch grid immediately opens an interactive CLI tab in 1 click.
 	if err := tt.Click("Antigravity (AGY)"); err != nil {
 		t.Fatalf("click Antigravity (AGY) card: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("直接打开 Antigravity (AGY) 终端 ↵"); err != nil {
-		t.Fatalf("click 直接打开 Antigravity (AGY) 终端 ↵: %v", err)
-	}
-	tt.Frame()
 	if len(s.workbench.ternStatus.Tabs) != 1 || s.workbench.composingCLI {
-		t.Fatalf("expected 1 active tab and composingCLI=false, got tabs=%d composingCLI=%v", len(s.workbench.ternStatus.Tabs), s.workbench.composingCLI)
+		t.Fatalf("expected 1 active tab and composingCLI=false after 1-click launch, got tabs=%d composingCLI=%v", len(s.workbench.ternStatus.Tabs), s.workbench.composingCLI)
 	}
 
-	// Click '新建 Agent 终端' on the left sidebar to reopen the CLI Launchpad and start a task with initial prompt.
-	if err := tt.Click("新建 Agent 终端"); err != nil {
-		t.Fatalf("click 新建 Agent 终端: %v", err)
+	// Click '新建终端' on the left sidebar to reopen the CLI Launchpad and start a task with an initial prompt.
+	if err := tt.Click("新建终端"); err != nil {
+		t.Fatalf("click 新建终端: %v", err)
 	}
 	tt.Frame()
 	if !s.workbench.composingCLI {
-		t.Fatal("expected composingCLI=true after clicking 新建 Agent 终端")
+		t.Fatal("expected composingCLI=true after clicking 新建终端")
 	}
 	s.workbench.cliAgent = "claude"
 	s.workbench.cliPromptDraft = "审查当前分支改动并运行测试"
 	tt.Frame()
-	if err := tt.Click("发送并启动 Claude Code ↵"); err != nil {
-		t.Fatalf("click 发送并启动 Claude Code ↵: %v", err)
+	if err := tt.Click("发送启动 ↵"); err != nil {
+		t.Fatalf("click 发送启动 ↵: %v", err)
 	}
 	tt.Frame()
 	if len(s.workbench.ternStatus.Tabs) != 2 {
@@ -194,8 +190,8 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 	if !tt.FramePending() {
 		t.Fatal("expected active switch animations right after flipping GUI -> CLI")
 	}
-	if !tt.HasText("托管终端：") || !tt.HasText("启动 Shell：") || !tt.HasText("自定义设置") {
-		t.Fatalf("expected inline Host & Shell quick-switcher pills in CLI Launchpad, texts=%v", tt.Texts())
+	if !tt.HasText("内置终端") || !tt.HasText("终端与 Shell 设置") || !tt.HasText("快速启动 · 点击即开终端") {
+		t.Fatalf("expected consolidated Host/Shell pills and Quick Launch grid in redesigned CLI Launchpad, texts=%v", tt.Texts())
 	}
 	// Advance past all springs/staggers and confirm strict 0-FPS settle.
 	for i := 0; i < 6; i++ {
@@ -205,16 +201,20 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 		t.Fatal("expected GUI -> CLI launchpad animations to settle cleanly to 0 FPS")
 	}
 
-	// 2. Switching Agent cards triggers hero pop & card lift, then settles to 0 FPS.
-	if err := tt.Click("OpenAI Codex"); err != nil {
-		t.Fatalf("click OpenAI Codex card: %v", err)
+	// 2. Switching command-bar target Agent via the inline target pill triggers micro-glide, then settles cleanly.
+	if err := tt.Click("目标 Agent：Claude Code"); err != nil {
+		t.Fatalf("open command-bar target agent popover: %v", err)
 	}
 	tt.Frame()
-	if !tt.FramePending() {
-		t.Fatal("expected hero & card animations when switching selected CLI agent")
+	if !s.workbench.cliAgentMenuOpen {
+		t.Fatal("expected command-bar target agent popover open")
 	}
-	// Clicking an agent card intentionally focuses the composer TextArea (blinking caret).
-	// Advance past our finite animations and verify our motion controllers settled cleanly.
+	s.workbench.cliAgent = "codex"
+	s.workbench.cliAgentMenuOpen = false
+	tt.Frame()
+	if !tt.FramePending() {
+		t.Fatal("expected target pill micro-glide when switching selected CLI agent")
+	}
 	for i := 0; i < 6; i++ {
 		tt.Advance(110 * time.Millisecond)
 	}
@@ -223,19 +223,17 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 			s.workbench.cliAgentAnim.active, s.workbench.cliComposeAnim.active, s.workbench.stageAnim.active)
 	}
 
-	// 3. Launch 2 tabs and click between them in the CLI sidebar to exercise spring selection glide & tab reveal.
-	if err := tt.Click("直接打开 OpenAI Codex 终端 ↵"); err != nil {
-		t.Fatalf("launch first CLI tab: %v", err)
+	// 3. Launch 2 tabs (via command-bar CTA + 1-click card) and click between them in sidebar to verify spring glide & 0-FPS settle.
+	if err := tt.Click("打开终端 ↵"); err != nil {
+		t.Fatalf("launch first CLI tab via command bar: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("新建 Agent 终端"); err != nil {
+	if err := tt.Click("新建终端"); err != nil {
 		t.Fatalf("open launchpad for second tab: %v", err)
 	}
 	tt.Frame()
-	s.workbench.cliAgent = "claude"
-	tt.Frame()
-	if err := tt.Click("直接打开 Claude Code 终端 ↵"); err != nil {
-		t.Fatalf("launch second CLI tab: %v", err)
+	if err := tt.Click("Claude Code"); err != nil {
+		t.Fatalf("1-click launch second CLI tab: %v", err)
 	}
 	tt.Frame()
 	for i := 0; i < 6; i++ {
@@ -647,5 +645,119 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	mustClick(t, tt, "Desktop")
 	if s.workbench.stageAnim.active {
 		t.Fatal("the in-flight CLI stage reveal continued after returning to GUI")
+	}
+}
+
+func TestRedesignedCLITerminalWorkbenchFlows(t *testing.T) {
+	if got := cliAgentDisplayName("pi", true); got != "Pi" {
+		t.Fatalf("cliAgentDisplayName(pi) = %q, want Pi", got)
+	}
+	if got := cliAgentDisplayName("dim", false); got != "DimAgent" {
+		t.Fatalf("cliAgentDisplayName(dim) = %q, want DimAgent", got)
+	}
+	if got := cliAgentCommandHint("shell", "系统默认（zsh）"); got != "zsh" {
+		t.Fatalf("cliAgentCommandHint(shell, 系统默认（zsh）) = %q, want zsh", got)
+	}
+
+	s := demoDesktop()
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.workbench.ternLoaded = true
+	s.workbench.ternStatus = app.TernStatus{Available: true}
+	s.setCLIMode(true)
+
+	s.prefs.Appearance = "light"
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+	saveShotIfRequested(t, "cli-redesign-launchpad-light", tt.Image())
+
+	s.prefs.Appearance = "dark"
+	tt.Frame()
+	tt.Frame()
+	saveShotIfRequested(t, "cli-redesign-launchpad-dark", tt.Image())
+	s.prefs.Appearance = "light"
+	tt.Frame()
+
+	// 1. Redundant Launchpad DAG/Board buttons & old sidebar env summary box must be gone.
+	for _, removed := range []string{"用 DAG 编排多 Agent 协作 →", "从任务看板选任务 →"} {
+		if tt.HasText(removed) {
+			t.Fatalf("redundant launchpad link %q must not be rendered", removed)
+		}
+	}
+
+	// 2. Desktop width renders a clean 2×3 quick-launch grid (Claude/Codex/AGY on row 1, Pi/Dim/Shell on row 2).
+	claudeBtn, okC := tt.AccessByRole(ui.RoleButton, "Claude Code")
+	agyBtn, okA := tt.AccessByRole(ui.RoleButton, "Antigravity (AGY)")
+	piBtn, okP := tt.AccessByRole(ui.RoleButton, "Pi")
+	shellBtn, okS := tt.AccessByRole(ui.RoleButton, "本地终端 (Shell)")
+	if !okC || !okA || !okP || !okS {
+		t.Fatalf("expected all quick-launch cards rendered (c=%v a=%v p=%v s=%v)", okC, okA, okP, okS)
+	}
+	claudeRect, agyRect, piRect, shellRect := claudeBtn.Bounds, agyBtn.Bounds, piBtn.Bounds, shellBtn.Bounds
+	if absF32(claudeRect.Y-agyRect.Y) > 6 {
+		t.Fatalf("expected 3 columns on desktop row 1 (claude=%+v agy=%+v)", claudeRect, agyRect)
+	}
+	if piRect.Y <= claudeRect.Y+claudeRect.H {
+		t.Fatalf("expected Pi on row 2 below Claude (claude=%+v pi=%+v)", claudeRect, piRect)
+	}
+	if absF32(piRect.Y-shellRect.Y) > 6 {
+		t.Fatalf("expected Shell on row 2 alongside Pi (pi=%+v shell=%+v)", piRect, shellRect)
+	}
+	if !tt.HasText("zsh") && !tt.HasText("shell") {
+		t.Fatalf("expected concise shell command hint on local shell card, texts=%v", tt.Texts())
+	}
+
+	// 3. Narrow width cleanly reflows the grid to 2 columns (AGY moves to row 2 below Claude).
+	tt.SetSize(780, 760)
+	tt.Frame()
+	tt.Frame()
+	claudeNarrowBtn, okCN := tt.AccessByRole(ui.RoleButton, "Claude Code")
+	codexNarrowBtn, okXN := tt.AccessByRole(ui.RoleButton, "OpenAI Codex")
+	agyNarrowBtn, okAN := tt.AccessByRole(ui.RoleButton, "Antigravity (AGY)")
+	if !okCN || !okXN || !okAN {
+		t.Fatalf("expected cards visible at narrow width (c=%v x=%v a=%v)", okCN, okXN, okAN)
+	}
+	claudeNarrow, codexNarrow, agyNarrow := claudeNarrowBtn.Bounds, codexNarrowBtn.Bounds, agyNarrowBtn.Bounds
+	if absF32(claudeNarrow.Y-codexNarrow.Y) > 6 || agyNarrow.Y <= claudeNarrow.Y+claudeNarrow.H {
+		t.Fatalf("expected responsive 2-column grid at narrow width (claude=%+v codex=%+v agy=%+v)", claudeNarrow, codexNarrow, agyNarrow)
+	}
+
+	// Restore desktop width and verify sidebar quick local shell + 1-click Pi launch + quick-close × without bleed.
+	tt.SetSize(1360, 860)
+	tt.Frame()
+	tt.Frame()
+	if err := tt.Click("快速打开本地 Shell"); err != nil {
+		t.Fatalf("click sidebar quick local shell: %v", err)
+	}
+	tt.Frame()
+	if len(s.workbench.ternStatus.Tabs) != 1 || s.workbench.ternStatus.Tabs[0].AgentKind != "shell" {
+		t.Fatalf("expected 1 shell tab from sidebar quick-shell, got %+v", s.workbench.ternStatus.Tabs)
+	}
+	if err := tt.Click("新建终端"); err != nil {
+		t.Fatalf("open launchpad from sidebar: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Pi"); err != nil {
+		t.Fatalf("1-click launch Pi card: %v", err)
+	}
+	tt.Frame()
+	if len(s.workbench.ternStatus.Tabs) != 2 || s.workbench.ternStatus.Tabs[1].AgentKind != "pi" {
+		t.Fatalf("expected 2nd tab to be Pi, got %+v", s.workbench.ternStatus.Tabs)
+	}
+	// Selected sidebar row exposes quick-close × ('关闭终端'); clicking it closes the active tab cleanly.
+	if err := tt.Click("关闭终端"); err != nil {
+		t.Fatalf("click sidebar quick-close button: %v", err)
+	}
+	tt.Frame()
+	if len(s.workbench.ternStatus.Tabs) != 1 || s.workbench.ternStatus.Tabs[0].AgentKind != "shell" {
+		t.Fatalf("expected Pi tab closed leaving shell tab, got %+v", s.workbench.ternStatus.Tabs)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected ReduceMotion redesigned CLI workbench to settle cleanly to 0 FPS")
 	}
 }

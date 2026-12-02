@@ -29,11 +29,21 @@ var (
 	hudRibbonAnim = motion.Smooth(320 * time.Millisecond)
 )
 
+type arcGaugeColorState struct {
+	initialized bool
+	from        ui.Color
+	target      ui.Color
+}
+
 // cockpitArcGauge draws Vortex's signature open-bottom 270° instrument arc gauge
 // (sweeping smoothly from -135° to +135° with a luminous end-cap node).
-// Supports both smooth mount-entrance sweep (bounded to 380ms) and live value transitions
+// Supports both smooth mount-entrance sweep (bounded to 420ms) and live value transitions
 // via finite AnimateTo, dropping to 0 FPS (0% GPU) immediately upon settling.
 func cockpitArcGauge(c *ui.Context, key string, diameter, stroke, pct float32, enterAt time.Time, delay time.Duration, fg, track ui.Color, center func()) ui.Element {
+	return cockpitArcGaugeWithMotion(c, key, diameter, stroke, pct, enterAt, delay, fg, track, c.Preferences().ReduceMotion, center)
+}
+
+func cockpitArcGaugeWithMotion(c *ui.Context, key string, diameter, stroke, pct float32, enterAt time.Time, delay time.Duration, fg, track ui.Color, reduceMotion bool, center func()) ui.Element {
 	clamped := pct
 	if clamped < 0 {
 		clamped = 0
@@ -42,10 +52,40 @@ func cockpitArcGauge(c *ui.Context, key string, diameter, stroke, pct float32, e
 		clamped = 100
 	}
 	el := ui.Box(c.Key(key)).Size(diameter, diameter).Center().Shrink(0)
+	rm := reduceMotion || c.Preferences().ReduceMotion
 	anim := hudGaugeAnim
 	anim.Delay = delay
-	shown := el.AnimateTo("cockpit-arc", clamped, anim)
-	reduceMotion := c.Preferences().ReduceMotion
+
+	var shown float32
+	paintFg := fg
+	colMoving := false
+	if rm {
+		shown = el.Jump("cockpit-arc", clamped)
+		el.Jump("arc-col-k", 1)
+	} else {
+		shown = el.AnimateTo("cockpit-arc", clamped, anim)
+		cst := ui.Local(el, "arc-col-st", func() arcGaugeColorState {
+			return arcGaugeColorState{initialized: true, from: fg, target: fg}
+		})
+		colAnim := hudGaugeAnim
+		colAnim.Delay = 0
+		if cst.target != fg {
+			curK := el.AnimateTo("arc-col-k", 1, colAnim)
+			cst.from = cst.from.Mix(cst.target, clamp01(curK))
+			cst.target = fg
+			el.Jump("arc-col-k", 0)
+		}
+		colK := el.AnimateTo("arc-col-k", 1, colAnim)
+		paintFg = cst.from.Mix(cst.target, clamp01(colK))
+		colMoving = !el.Settled("arc-col-k")
+	}
+
+	emitHUDContinuity(key, hudContinuitySnapshot{
+		Value:        shown,
+		Target:       clamped,
+		InFlight:     !el.Settled("cockpit-arc") || colMoving,
+		ReduceMotion: rm,
+	})
 
 	const (
 		startDeg = -135.0
@@ -81,7 +121,7 @@ func cockpitArcGauge(c *ui.Context, key string, diameter, stroke, pct float32, e
 		pt.StrokePath(bgArc.Cap(ui.RoundCap), stroke, track)
 
 		enterMult := float64(1.0)
-		if !reduceMotion && !enterAt.IsZero() {
+		if !rm && !enterAt.IsZero() {
 			elapsed := pt.Now().Sub(enterAt) - delay
 			if elapsed < 0 {
 				enterMult = 0
@@ -101,16 +141,16 @@ func cockpitArcGauge(c *ui.Context, key string, diameter, stroke, pct float32, e
 			sx := cx + rad*float32(math.Sin(rad0))
 			sy := cy - rad*float32(math.Cos(rad0))
 			var dot ui.Path
-			pt.FillPath(dot.Circle(sx, sy, stroke*0.56), fg)
+			pt.FillPath(dot.Circle(sx, sy, stroke*0.56), paintFg)
 			return
 		}
 		if frac > 1 {
 			frac = 1
 		}
 		fgArc, ex, ey := buildArc(frac)
-		pt.StrokePath(fgArc.Cap(ui.RoundCap), stroke, fg)
+		pt.StrokePath(fgArc.Cap(ui.RoundCap), stroke, paintFg)
 		var tipHalo, tipCore ui.Path
-		pt.FillPath(tipHalo.Circle(ex, ey, stroke*0.72), fg.Alpha(0.28))
+		pt.FillPath(tipHalo.Circle(ex, ey, stroke*0.72), paintFg.Alpha(0.28))
 		pt.FillPath(tipCore.Circle(ex, ey, stroke*0.38), ui.RGB(255, 255, 255).Alpha(0.85))
 	})
 	if center != nil {
@@ -152,7 +192,7 @@ func animatedFuelBar(c *ui.Context, key string, w, h, pct float32, delay time.Du
 // settled/idle modes render crisp static Kubai Line icons at strictly 0 FPS.
 func orbitalStatusNode(c *ui.Context, key string, size float32, active, done bool, p palette) ui.Element {
 	el := ui.Box(c.Key(key)).Size(size, size).Center().Shrink(0)
-	reduceMotion := c.Preferences().ReduceMotion
+	reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		var kind kubaiMotionKind
 		var cols kubaiMotionColors
@@ -659,8 +699,11 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 					runtimeLogo(c, it.Runtime, 13)
 					ui.Text(c, it.ShortName).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
 					ui.Text(c, win).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-					ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(wpct))).FontSize(11.5).FontWeight(620).
-						FontFeatures("tnum").TextColor(hudHealthColor(p, wpct)).SingleLine()
+					applyNumericContentTransition(
+						ui.Text(c.Key("hdr-quota-pct-"+it.Runtime), fmt.Sprintf("%.0f%%", math.Round(wpct))).FontSize(11.5).FontWeight(620).
+							FontFeatures("tnum").TextColor(hudHealthColor(p, wpct)).SingleLine(),
+						reduceMotion, s.themeWave.active,
+					)
 				})
 				continue
 			}
@@ -668,8 +711,11 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 				Transition(itemTrans).Children(func() {
 				runtimeLogo(c, it.Runtime, 13)
 				animatedFuelBar(c, "hdr-fuel-"+it.Runtime, 22, 4, float32(pct), 0, barCol, trackCol)
-				ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(pct))).FontSize(11).FontWeight(560).
-					FontFeatures("tnum").TextColor(pctCol).SingleLine()
+				applyNumericContentTransition(
+					ui.Text(c.Key("hdr-quota-pct-"+it.Runtime), fmt.Sprintf("%.0f%%", math.Round(pct))).FontSize(11).FontWeight(560).
+						FontFeatures("tnum").TextColor(pctCol).SingleLine(),
+					reduceMotion, s.themeWave.active,
+				)
 			})
 		}
 		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0).Rotate(180 * chevProg)
@@ -680,11 +726,22 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 		}
 	})
 
+	var popFocusWithin, popPressedOutside bool
 	ui.PopoverBase(c.Key("header-quota-pop"), btn, &s.quotaPopOpen, func(panel ui.Element) {
+		popTr := panelCornerOpenTransition(motion.Bottom, reduceMotion, s.themeWave.active)
 		panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
 		panel.Width(392).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(motion.Popup())
+			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(popTr)
+		popFocusWithin = panel.FocusWithin()
+		popPressedOutside = panel.PressedOutside()
 		now := c.Now()
+		emitHUDContinuity("header-quota-pop", hudContinuitySnapshot{
+			Value:        chevProg,
+			Target:       boolToF32(s.quotaPopOpen),
+			PopoverDur:   popTr.Duration,
+			InFlight:     !btn.Settled("hdr-quota-chev"),
+			ReduceMotion: reduceMotion,
+		})
 		panel.Children(func() {
 			ui.Column(c).FillWidth().Padding(14, 14, 10, 14).Gap(10).Children(func() {
 				hdrWrap := ui.Column(c.Key("hdr-quota-pop-hdr")).FillWidth()
@@ -754,8 +811,11 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 									if resetTxt != "" {
 										ui.Text(c, resetTxt).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 									}
-									ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
-										FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0)
+									applyNumericContentTransition(
+										ui.Text(c.Key(fmt.Sprintf("pop-pct-%s-%d", item.Runtime, bi)), fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
+											FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0),
+										reduceMotion, s.themeWave.active,
+									)
 								})
 								animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), enterAt, time.Duration(bi)*45*time.Millisecond, barCol, trackCol, reduceMotion)
 							})
@@ -859,4 +919,5 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 			})
 		})
 	})
+	syncPopoverFocus(btn, "header-quota-pop", s.quotaPopOpen, popFocusWithin, popPressedOutside)
 }

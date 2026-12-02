@@ -55,6 +55,20 @@ func (s *desktop) cliPTYView(blockID string) *cliPTYClientView {
 	return v
 }
 
+// cliTabDisplayTitle returns the active built-in PTY pane's live OSC title when
+// present (so SSH/shell titles like "maintain@app-159-115:~" sync directly to the
+// top header bar and sidebar tab list), falling back to tb.Title.
+func (s *desktop) cliTabDisplayTitle(tb app.TernTab) string {
+	if s.workbench.cliPTYs != nil {
+		if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
+			if live := pv.term.liveTitle(); live != "" {
+				return live
+			}
+		}
+	}
+	return tb.Title
+}
+
 func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 	if !strings.HasPrefix(blockID, "vpty-") || s.ctx == nil || s.isBlockClosing(blockID) {
 		return

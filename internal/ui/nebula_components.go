@@ -226,7 +226,7 @@ func nebulaToggleSwitch(c *ui.Context, p palette, key, label string, checked boo
 		target = 1
 	}
 	pos := target
-	if !c.Preferences().ReduceMotion {
+	if !(p.ReduceMotion || c.Preferences().ReduceMotion) {
 		pos = clampF32(btn.AnimateTo("sw-pos", target, ui.Animation{Spring: ui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.12}}), 0, 1)
 	}
 	btn.Draw(func(pt *ui.Painter, r ui.Rect) {

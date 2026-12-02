@@ -974,7 +974,7 @@ func thinkingLogoOrb(
 	centerXInHost, centerYInHost float32,
 ) ui.Element {
 	el := ui.Box(c.Key(key)).Size(size, size).Shrink(0)
-	reduceMotion := c.Preferences().ReduceMotion
+	reduceMotion := spec.Theme.ReduceMotion || c.Preferences().ReduceMotion
 	_, speed, _, _, _ := logoParticleBudget(size, spec.Effort)
 
 	st := ui.Local(el, "tl-state", func() thinkingLogoWidgetState {
@@ -1158,7 +1158,7 @@ func heroOrbSquircle(c *ui.Context, p palette, key string, boxSize float32, bran
 	markSz := boxSize * 0.50
 	box.Children(func() {
 		wrap := ui.Box(c).Center().Transition(p.Transition)
-		if hov && !c.Preferences().ReduceMotion {
+		if hov && !(p.ReduceMotion || c.Preferences().ReduceMotion) {
 			wrap.Scale(1.06, 1.06)
 		}
 		wrap.Children(func() {

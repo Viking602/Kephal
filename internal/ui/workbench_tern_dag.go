@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,7 +15,6 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"kephal/internal/ui/kubai"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -36,11 +36,65 @@ func cliAgentDisplayName(agentKind string, zh bool) string {
 		return "OpenAI Codex"
 	case "agy", "antigravity":
 		return "Antigravity (AGY)"
+	case "pi":
+		return "Pi"
+	case "dim":
+		return "DimAgent"
 	default:
 		if zh {
 			return "本地终端 (Shell)"
 		}
 		return "Local Shell"
+	}
+}
+
+func cliAgentShortName(agentKind string, zh bool) string {
+	switch strings.ToLower(strings.TrimSpace(agentKind)) {
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex"
+	case "agy", "antigravity":
+		return "Antigravity"
+	case "pi":
+		return "Pi"
+	case "dim":
+		return "DimAgent"
+	default:
+		if zh {
+			return "本地 Shell"
+		}
+		return "Shell"
+	}
+}
+
+func cliAgentCommandHint(agentKind, shellLabel string) string {
+	switch strings.ToLower(strings.TrimSpace(agentKind)) {
+	case "claude":
+		return "claude"
+	case "codex":
+		return "codex"
+	case "agy", "antigravity":
+		return "agy"
+	case "pi":
+		return "pi"
+	case "dim":
+		return "dim"
+	default:
+		sh := strings.TrimSpace(shellLabel)
+		for _, pair := range [][2]string{{"(", ")"}, {"（", "）"}} {
+			if idx := strings.LastIndex(sh, pair[0]); idx >= 0 {
+				rest := sh[idx+len(pair[0]):]
+				if end := strings.Index(rest, pair[1]); end > 0 {
+					sh = strings.TrimSpace(rest[:end])
+					break
+				}
+			}
+		}
+		if sh == "" || strings.Contains(sh, " ") {
+			return "shell"
+		}
+		return strings.ToLower(sh)
 	}
 }
 
@@ -51,7 +105,7 @@ func (s *desktop) anyOverlayOverWebView() bool {
 	return s.settings || s.paletteOpen || s.picker.open || s.narrowSidebarDrawerOpen ||
 		s.workbench.wsOverlayOpen ||
 		s.workbench.topProjMenuOpen || s.workbench.dagTplMenuOpen || s.workbench.dagAgentMenuOpen ||
-		s.workbench.cliHostMenuOpen || s.workbench.cliShellMenuOpen || s.workbench.cliProjMenuOpen
+		s.workbench.cliHostMenuOpen || s.workbench.cliShellMenuOpen || s.workbench.cliProjMenuOpen || s.workbench.cliAgentMenuOpen
 }
 
 // activeStageUsesNativeWebView reports whether the currently displayed workbench stage
@@ -476,6 +530,39 @@ func (s *desktop) syncTernWebView(targetURL string) *mygo.WebView {
 	return s.workbench.ternWebView
 }
 
+// activeCLIBuiltinTerminal returns the attached native PTY view for the currently displayed
+// active CLI tab when not on the Launchpad, or nil otherwise.
+func (s *desktop) activeCLIBuiltinTerminal() *nativeTerminalView {
+	if !s.workbench.cliMode || s.workbench.mode != workbenchCLI || s.workbench.composingCLI {
+		return nil
+	}
+	tabs := s.workbench.ternStatus.Tabs
+	if len(tabs) == 0 {
+		return nil
+	}
+	id := s.workbench.activeBlockID
+	var active *app.TernTab
+	for i := range tabs {
+		if tabs[i].BlockID == id {
+			active = &tabs[i]
+			break
+		}
+	}
+	if active == nil {
+		active = &tabs[0]
+	}
+	if active.HostKind != domain.CLITermHostBuiltin && !strings.HasPrefix(active.BlockID, "vpty-") {
+		return nil
+	}
+	if s.workbench.cliPTYs == nil {
+		return nil
+	}
+	if pv := s.workbench.cliPTYs[active.BlockID]; pv != nil {
+		return pv.term
+	}
+	return nil
+}
+
 // ternCLIStage replaces the main UI conversation island with the Multi-Tab Agent CLI Workbench.
 // Supports native PTY tabs, Tern daemon tabs, and External Managed Terminal tabs
 // with smooth directional transitions between Launchpad and active tabs.
@@ -522,59 +609,92 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 			return
 		}
 
-		// ── Slim Active-Agent Sub-Header with animated tab-switch glide & host/shell badges ──
-		hdrRow := ui.Row(c.Key("tern-active-hdr")).FillWidth().Height(40).Padding(0, 14).Gap(8).
+		isBuiltin := activeTab.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(activeTab.BlockID, "vpty-")
+		var activeTerm *nativeTerminalView
+		if isBuiltin && s.workbench.cliPTYs != nil {
+			if pv := s.workbench.cliPTYs[activeTab.BlockID]; pv != nil {
+				activeTerm = pv.term
+			}
+		}
+		paneCount := activeTerm.paneCount()
+		isZoomed := activeTerm.isZoomed()
+
+		// ── Restrained Single-Line Terminal Workbench Header ──
+		hdrRow := ui.Row(c.Key("tern-active-hdr")).FillWidth().Height(38).Padding(0, 12).Gap(8).
 			AlignItems(ui.Center).Shrink(0).
 			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 		applyDirectionalReveal(hdrRow, nativeReveal, -1, true, 12, 0)
 		hdrRow.Children(func() {
-			titleGrp := ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1)
+			titleGrp := ui.Row(c).Gap(7).AlignItems(ui.Center).MinWidth(0).Shrink(1)
 			if subProg < 0.999 {
 				titleGrp.Translate(0, (1-subProg)*6*subDir)
 			}
 			titleGrp.Children(func() {
-				dot := p.TextSubtle
+				dot := p.TextSubtle.Alpha(0.55)
 				if activeTab.Live {
 					dot = p.Success
 				}
-				ui.Box(c).Size(7, 7).Radius(3.5).Background(dot).Shrink(0)
+				ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(dot).Shrink(0)
 				if activeTab.AgentKind != "shell" {
 					runtimeLogo(c, cliLogoID(activeTab.AgentKind), 13.5)
 				} else {
 					ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
 				}
-				ui.Text(c, activeTab.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+				ui.Text(c, s.cliTabDisplayTitle(*activeTab)).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 
 				hostLbl := activeTab.HostLabel
 				if hostLbl == "" {
 					hostLbl = tern.HostDisplayLabel(activeTab.HostID, zh)
 				}
-				if hostLbl != "" {
-					ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-						Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-						ui.Text(c, hostLbl).FontSize(10.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+				if hostLbl != "" || activeTab.ShellLabel != "" {
+					ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
+					ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if hostLbl != "" {
+							ui.Text(c, hostLbl).FontSize(11).FontWeight(500).TextColor(p.TextSubtle).SingleLine()
+						}
+						if hostLbl != "" && activeTab.ShellLabel != "" {
+							ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).SingleLine()
+						}
+						if activeTab.ShellLabel != "" {
+							ui.Text(c, activeTab.ShellLabel).Font(p.CodeFont).FontSize(11).FontWeight(520).TextColor(p.TextMuted).SingleLine()
+						}
 					})
 				}
-				if activeTab.ShellLabel != "" {
-					ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-						Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
-						ui.Text(c, activeTab.ShellLabel).Font(p.CodeFont).FontSize(10.5).FontWeight(560).TextColor(p.Accent).SingleLine()
+				if paneCount > 1 {
+					paneLbl := fmt.Sprintf("%d panes", paneCount)
+					if zh {
+						paneLbl = fmt.Sprintf("%d 窗格", paneCount)
+					}
+					if isZoomed {
+						if zh {
+							paneLbl = fmt.Sprintf("已最大化 · %d", paneCount)
+						} else {
+							paneLbl = fmt.Sprintf("Zoomed · %d", paneCount)
+						}
+					}
+					ui.Row(c.Key("cli-hdr-pane-badge")).Height(19).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
+						Background(p.AccentSurface).Children(func() {
+						ui.Text(c, paneLbl).FontSize(10.5).FontWeight(580).FontFeatures("tnum").TextColor(p.Accent).SingleLine()
 					})
 				}
 			})
 
 			ui.Spacer(c)
 
-			if activeTab.Cwd != "" {
-				ui.Text(c, activeTab.Cwd).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(210)
+			if shortCwd := compactPathTail(activeTab.Cwd); shortCwd != "" {
+				ui.Text(c, shortCwd).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(190)
 				ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
 			}
 
-			hdrIconBtn := func(key, tip string, icon *ui.SVG, danger bool, onClick func()) {
+			hdrIconBtn := func(key, tip, hotkey string, icon *ui.SVG, active, danger bool, onClick func()) {
 				b := ui.ButtonBase(c.Key(key)).Label(tip).Size(26, 26).Radius(7).Center().Shrink(0).
 					Cursor(ui.CursorPointer).Transition(p.Transition)
 				fg := p.IconMuted
-				if b.Hovered() {
+				switch {
+				case active:
+					b.Background(p.AccentSurface)
+					fg = p.Accent
+				case b.Hovered():
 					if danger {
 						b.Background(p.DangerSurface)
 						fg = p.Danger
@@ -586,30 +706,61 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 				b.Children(func() {
 					ui.Icon(c, icon).FontSize(13).TextColor(fg)
 				}).OnClick(onClick)
-				overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
+				if !b.Focused() {
+					overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hotkey})
+				}
 			}
 
+			// Built-in PTY Split & Zoom controls directly in the single consolidated header bar.
+			if activeTerm != nil {
+				splitRightHotkey := "ctrl+shift+d"
+				splitBelowHotkey := "ctrl+shift+e"
+				if runtime.GOOS == "darwin" {
+					splitRightHotkey = "mod+d"
+					splitBelowHotkey = "mod+shift+d"
+				}
+				hdrIconBtn("cli-hdr-split-right", s.tr("Split right"), splitRightHotkey, kubai.PanelRight(), false, false, func() {
+					activeTerm.splitActive(false)
+				})
+				hdrIconBtn("cli-hdr-split-below", s.tr("Split below"), splitBelowHotkey, kubai.PanelBottom(), false, false, func() {
+					activeTerm.splitActive(true)
+				})
+				if paneCount > 1 {
+					zoomIcon, zoomTip := kubai.Maximize2(), s.tr("Maximize pane")
+					if isZoomed {
+						zoomIcon, zoomTip = kubai.Minimize2(), s.tr("Restore panes")
+					}
+					hdrIconBtn("cli-hdr-pane-zoom", zoomTip, "", zoomIcon, isZoomed, false, func() {
+						activeTerm.toggleZoomActive()
+					})
+				}
+				ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
+			}
+
+			newTip := "New terminal"
 			extTip := "Open in external terminal"
-			cfgTip := "CLI terminal & shell settings"
+			cfgTip := "Terminal appearance & settings"
 			clsTip := "Close tab"
 			if zh {
+				newTip = "新建终端"
 				extTip = "在外部托管终端中打开"
-				cfgTip = "CLI 终端与 Shell 设置"
+				cfgTip = "终端外观与 Shell 设置"
 				clsTip = "关闭当前终端标签"
 			}
+			hdrIconBtn("cli-hdr-new", newTip, "mod+n", kubai.Plus(), false, false, s.openNewCLISession)
 			if strings.HasPrefix(activeTab.BlockID, "vpty-") || strings.HasPrefix(activeTab.BlockID, "ext-") {
-				hdrIconBtn("cli-hdr-ext-open", extTip, kubai.ExternalLink(), false, func() {
+				hdrIconBtn("cli-hdr-ext-open", extTip, "", kubai.ExternalLink(), false, false, func() {
 					s.relaunchCLITab(activeTab.BlockID, "")
 				})
 			}
-			hdrIconBtn("cli-hdr-settings", cfgTip, kubai.SlidersHorizontal(), false, func() {
-				if activeTab.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(activeTab.BlockID, "vpty-") {
+			hdrIconBtn("cli-hdr-settings", cfgTip, "", kubai.SlidersHorizontal(), false, false, func() {
+				if isBuiltin {
 					s.openTerminalAppearance()
 				} else {
 					s.openSettings(9, "")
 				}
 			})
-			hdrIconBtn("cli-hdr-close", clsTip, kubai.X(), true, func() {
+			hdrIconBtn("cli-hdr-close", clsTip, "", kubai.X(), false, true, func() {
 				s.closeTernTab(activeTab.BlockID)
 			})
 		})
@@ -645,7 +796,7 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
 	}
 	if pv.term != nil {
-		s.nativeTerminal(c.Key("cli-builtin-pty-"+tb.BlockID), p, pv.term, terminalWorkspace).Grow(1).FillWidth().MinHeight(0)
+		s.nativeTerminal(c.Key("cli-builtin-pty-"+tb.BlockID), p, pv.term, terminalCLI).Grow(1).FillWidth().MinHeight(0)
 		return
 	}
 
@@ -790,16 +941,47 @@ func cliAgentOrder(agentKind string) int {
 		return 0
 	case "codex":
 		return 1
-	case "agy":
+	case "agy", "antigravity":
 		return 2
-	default:
+	case "pi":
 		return 3
+	case "dim":
+		return 4
+	default:
+		return 5
 	}
 }
 
-// cliComposeStage mirrors GUI mode's `newSessionCanvas`: a centered, animated Agent CLI
-// Launchpad with staggered entrance choreography, agent switch micro-motion, and inline
-// Managed Terminal Host + Shell quick switchers.
+type cliAgentLaunchSpec struct {
+	key  string
+	name string
+	desc string
+}
+
+func cliAgentLaunchSpecs(zh bool) []cliAgentLaunchSpec {
+	if zh {
+		return []cliAgentLaunchSpec{
+			{"claude", "Claude Code", "主力架构设计与深度代码实现"},
+			{"codex", "OpenAI Codex", "沙盒执行验证与自动化测试"},
+			{"agy", "Antigravity (AGY)", "多模态协作与全局任务规划"},
+			{"pi", "Pi", "多模型可扩展极简编码代理"},
+			{"dim", "DimAgent", "Rust 常驻多路复用代理"},
+			{"shell", "本地终端 (Shell)", "原生交互式命令行环境"},
+		}
+	}
+	return []cliAgentLaunchSpec{
+		{"claude", "Claude Code", "Architecture & deep implementation"},
+		{"codex", "OpenAI Codex", "Sandboxed execution & testing"},
+		{"agy", "Antigravity (AGY)", "Multimodal & global task planning"},
+		{"pi", "Pi", "Minimal extensible multi-model agent"},
+		{"dim", "DimAgent", "Resident multiplexed Rust agent"},
+		{"shell", "Local Shell", "Native interactive login shell"},
+	}
+}
+
+// cliComposeStage renders the redesigned Terminal-First Studio Launchpad:
+// a compact workspace context bar (project path + Host/Shell pills), a Spotlight/Warp-style
+// single-line command & initial-prompt bar, and a spacious responsive 2×3 1-click launch grid.
 func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.TernTab) {
 	s.ensureCLICapsDefaults()
 	if !s.cliTerm.loaded && !s.cliTerm.loading && s.connected {
@@ -818,326 +1000,394 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 	projID := s.activeBoardProjectID()
 	proj := s.projectFor(projID)
 	zh := s.isZH()
-	chosenAgentName := cliAgentDisplayName(s.workbench.cliAgent, zh)
+	specs := cliAgentLaunchSpecs(zh)
+	shellLbl := s.activeCLIShellLabel()
 
-	// One-shot staggered slide entrance across the 4 Launchpad bands (pure Translate, zero offscreen saveLayers).
+	// Clean 3-band deterministic stagger entrance (pure Translate, strictly 0-FPS settling).
 	stagKey := fmt.Sprintf("compose:%d", s.workbench.cliComposeGen)
 	rawStag := s.workbench.cliComposeAnim.evalRaw(c, stagKey, cliComposeStagDur, reduceMotion, s.themeWave.active)
-	bHero := staggerBandProgress(rawStag, 0.00, 0.56)
-	bCards := staggerBandProgress(rawStag, 0.14, 0.74)
-	bEnv := staggerBandProgress(rawStag, 0.26, 0.86)
-	bComp := staggerBandProgress(rawStag, 0.38, 1.00)
+	bHead := staggerBandProgress(rawStag, 0.00, 0.54)
+	bBar := staggerBandProgress(rawStag, 0.16, 0.78)
+	bGrid := staggerBandProgress(rawStag, 0.30, 1.00)
 
-	// Hero micro-animation when switching selected Agent card.
+	// Target agent switch micro-glide inside the command bar pill.
 	agProg, agDir, _ := s.workbench.cliAgentAnim.eval(c, "ag:"+s.workbench.cliAgent, cliAgentOrder(s.workbench.cliAgent), cliAgentPopDur, reduceMotion, s.themeWave.active)
 
-	ui.Scroll(c.Key("cli-compose-scroll")).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		ui.Column(c).FillWidth().MinHeight(520).Center().Padding(24, 24, 48, 24).Children(func() {
-			ui.Column(c).MaxWidth(696).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
-				if existingTab != nil {
-					ui.Row(c).FillWidth().Children(func() {
-						backLbl := fmt.Sprintf("← Back to %s", existingTab.Title)
+	scroll := ui.Scroll(c.Key("cli-compose-scroll")).Grow(1).FillWidth().MinHeight(0)
+	centerH := max(scroll.Bounds().H, 460)
+	scroll.Children(func() {
+		ui.Column(c).FillWidth().MinHeight(centerH).Center().Padding(24, 28, 68, 28).Children(func() {
+			content := ui.Column(c.Key("cli-compose-studio")).MaxWidth(760).FillWidth().Gap(18)
+			content.Children(func() {
+				// ── Band 1: Optional Back Chip + Consolidated Workspace Context Header ──
+				headCol := ui.Column(c).FillWidth().Gap(10)
+				if bHead < 0.999 {
+					headCol.Translate(0, (1-bHead)*8)
+				}
+				headCol.Children(func() {
+					if existingTab != nil {
+						activeTitle := s.cliTabDisplayTitle(*existingTab)
+						backLbl := fmt.Sprintf("Back to %s", activeTitle)
 						if zh {
-							backLbl = fmt.Sprintf("← 返回正在运行的终端：%s", existingTab.Title)
+							backLbl = fmt.Sprintf("返回 %s", activeTitle)
 						}
-						backBtn := ui.ButtonBase(c.Key("cli-compose-back")).Label(backLbl).
-							Height(26).Padding(0, 10).Radius(7).AlignItems(ui.Center).
-							Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if backBtn.Hovered() {
-							backBtn.Background(p.SurfaceHover).BorderColor(p.Border)
-						}
-						backBtn.Children(func() {
-							ui.Text(c, backLbl).FontSize(11.5).FontWeight(550).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-						}).OnClick(func() {
-							s.workbench.composingCLI = false
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+							backBtn := ui.ButtonBase(c.Key("cli-compose-back")).Label(backLbl).
+								Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).
+								Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+							if !reduceMotion {
+								backBtn.Transition(p.Transition)
+							}
+							if backBtn.Hovered() {
+								backBtn.Background(p.SurfaceHover).BorderColor(p.Border)
+							}
+							backBtn.Children(func() {
+								ui.Icon(c, kubai.ArrowLeft()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+								ui.Text(c, backLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(260)
+								nebulaKbd(c, "Esc", p.TextSubtle, p.BorderSubtle)
+							}).OnClick(func() {
+								s.workbench.composingCLI = false
+							})
 						})
-					})
-				}
+					}
 
-				// 1. Hero Headline + Project Switcher (stagger band 1 + agent switch glide)
-				heroCol := ui.Column(c).Gap(8).AlignItems(ui.Center)
-				if bHero < 0.999 {
-					heroCol.Translate(0, (1-bHero)*10)
-				}
-				heroCol.Children(func() {
-					badgeRow := ui.Row(c).AlignItems(ui.Center).Gap(10)
-					if agProg < 0.999 {
-						badgeRow.Translate(0, -(1-agProg)*4)
-					}
-					badgeRow.Children(func() {
-						if proj.Name != "" {
-							projectBadge(c, proj, p.Dark, 34)
-						} else {
-							vortexBrandMark(c, p, 34)
-						}
-						if s.workbench.cliAgent != "shell" {
-							agentTileBadge(c, cliLogoID(s.workbench.cliAgent), p.Dark, 38, true)
-						} else {
-							ui.Box(c).Size(38, 38).Radius(11).Center().Background(p.SurfaceRaised).Border(1, p.Border).Children(func() {
-								ui.Icon(c, kubai.Terminal()).FontSize(18).TextColor(p.Accent)
-							})
-						}
-					})
-
-					headline := fmt.Sprintf("Start a CLI Agent in %s", proj.Name)
-					subline := "Pick an Agent, terminal host and shell below — press Enter to launch & send, or open an interactive CLI directly."
-					if zh {
-						if proj.Name != "" {
-							headline = fmt.Sprintf("在 %s 启动哪个 CLI Agent？", proj.Name)
-						} else {
-							headline = "选择 CLI Agent 开始终端对话"
-						}
-						subline = "选好 Agent、托管终端和 Shell 后直接输入第一句话回车开聊，或留空一键进入原生交互式终端。"
-					}
-					titleWrap := ui.Column(c).Gap(4).AlignItems(ui.Center)
-					if agProg < 0.999 {
-						titleWrap.Translate((1-agProg)*8*agDir, 0)
-					}
-					titleWrap.Children(func() {
-						ui.Text(c, headline).FontSize(23).FontWeight(650).TextColor(p.Text).TextAlign(ui.Center)
-						ui.Text(c, subline).FontSize(12.5).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
-					})
-
-					swBtn := ui.ButtonBase(c.Key("cli-proj-switch")).Label(s.tr("Switch project")).
-						Height(26).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).
-						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(p.Transition)
-					if swBtn.Hovered() || s.workbench.cliProjMenuOpen {
-						swBtn.Background(p.SurfaceHover).BorderColor(p.Border)
-					}
-					swBtn.Children(func() {
-						ui.Text(c, s.tr("Switch project")).FontSize(12).FontWeight(500).TextColor(p.TextMuted).SingleLine()
-						ui.Icon(c, kubai.ChevronDown()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
-					})
-					liquidPopover(c, "cli-proj-switch-pop", swBtn, &s.workbench.cliProjMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
-						ui.Column(c).Width(312).Gap(3).Children(func() {
-							ui.Row(c).FillWidth().Padding(2, 6, 4, 8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, s.tr("Projects")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Grow(1)
-								addRow := ui.ButtonBase(c.Key("cli-proj-pop-add")).Label(s.tr("Add project")).
-									Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
-									Cursor(ui.CursorPointer).Transition(p.Transition)
-								if addRow.Hovered() {
-									addRow.Background(p.SurfaceHover)
+					ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Wrap().Children(func() {
+						// Left: Project badge + crisp workspace title + inline project path switcher
+						ui.Row(c).Gap(11).AlignItems(ui.Center).MinWidth(0).Grow(1).Children(func() {
+							if proj.Name != "" {
+								projectBadge(c, proj, p.Dark, 32)
+							} else {
+								vortexBrandMark(c, p, 32)
+							}
+							ui.Column(c).Gap(2).MinWidth(0).Grow(1).AlignItems(ui.Start).Children(func() {
+								headline := "New Terminal"
+								if zh {
+									if proj.Name != "" {
+										headline = fmt.Sprintf("在 %s 启动终端", proj.Name)
+									} else {
+										headline = "新建终端"
+									}
+								} else if proj.Name != "" {
+									headline = fmt.Sprintf("New Terminal in %s", proj.Name)
 								}
-								addRow.Children(func() {
-									ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
-									ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(550).TextColor(p.Accent).SingleLine()
-								}).OnClick(func() {
-									s.workbench.cliProjMenuOpen = false
-									s.pickProject()
+								ui.Text(c, headline).FontSize(18.5).FontWeight(650).TextColor(p.Text).SingleLine().Ellipsis("…")
+
+								pathLbl := compactPathTail(proj.Path)
+								if pathLbl == "" {
+									pathLbl = s.tr("Switch project")
+								}
+								swBtn := ui.ButtonBase(c.Key("cli-proj-switch")).Label(s.tr("Switch project")).
+									Height(20).Padding(0, 5, 0, 0).Gap(4).Radius(5).AlignItems(ui.Center).Justify(ui.Start).
+									Cursor(ui.CursorPointer)
+								if !reduceMotion {
+									swBtn.Transition(p.Transition)
+								}
+								if swBtn.Hovered() || s.workbench.cliProjMenuOpen {
+									swBtn.Background(p.SurfaceHover).Padding(0, 6)
+								}
+								swBtn.Children(func() {
+									ui.Icon(c, kubai.Folder()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+									ui.Text(c, pathLbl).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280)
+									ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 								})
-							})
-							ui.Scroll(c.Key("cli-proj-pop-scroll")).MaxHeight(240).FillWidth().Children(func() {
-								ui.Column(c).FillWidth().Gap(2).Children(func() {
-									for _, pr := range s.sortedVisibleProjects() {
-										item := pr
-										sel := item.ID == projID
-										row := ui.ButtonBase(c.Key("cli-proj-opt-" + item.ID)).Label(item.Name).
-											FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-											Cursor(ui.CursorPointer).Transition(p.Transition)
-										if sel {
-											row.Background(p.SidebarRowSelected)
-										} else if row.Hovered() {
-											row.Background(p.SurfaceHover)
-										}
-										row.Children(func() {
-											projectBadge(c, item, p.Dark, 18)
-											ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-												ui.Text(c, item.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…")
-												if item.Path != "" {
-													ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+								liquidPopover(c, "cli-proj-switch-pop", swBtn, &s.workbench.cliProjMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
+									ui.Column(c).Width(312).Gap(3).Children(func() {
+										ui.Row(c).FillWidth().Padding(2, 6, 4, 8).AlignItems(ui.Center).Children(func() {
+											ui.Text(c, s.tr("Projects")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Grow(1)
+											addRow := ui.ButtonBase(c.Key("cli-proj-pop-add")).Label(s.tr("Add project")).
+												Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
+												Cursor(ui.CursorPointer).Transition(p.Transition)
+											if addRow.Hovered() {
+												addRow.Background(p.SurfaceHover)
+											}
+											addRow.Children(func() {
+												ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+												ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(550).TextColor(p.Accent).SingleLine()
+											}).OnClick(func() {
+												s.workbench.cliProjMenuOpen = false
+												s.pickProject()
+											})
+										})
+										ui.Scroll(c.Key("cli-proj-pop-scroll")).MaxHeight(240).FillWidth().Children(func() {
+											ui.Column(c).FillWidth().Gap(2).Children(func() {
+												for _, pr := range s.sortedVisibleProjects() {
+													item := pr
+													sel := item.ID == projID
+													row := ui.ButtonBase(c.Key("cli-proj-opt-" + item.ID)).Label(item.Name).
+														FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
+														Cursor(ui.CursorPointer).Transition(p.Transition)
+													if sel {
+														row.Background(p.SidebarRowSelected)
+													} else if row.Hovered() {
+														row.Background(p.SurfaceHover)
+													}
+													row.Children(func() {
+														projectBadge(c, item, p.Dark, 18)
+														ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+															ui.Text(c, item.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…")
+															if item.Path != "" {
+																ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+															}
+														})
+														if sel {
+															ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
+														}
+													}).OnClick(func() {
+														s.selectWorkbenchProject(item.ID)
+														s.workbench.cliProjMenuOpen = false
+													})
 												}
 											})
-											if sel {
-												ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-											}
-										}).OnClick(func() {
-											s.selectWorkbenchProject(item.ID)
-											s.workbench.cliProjMenuOpen = false
 										})
-									}
+									})
 								})
 							})
+						})
+
+						// Right: Low-chrome Host · Shell · Customize environment bar
+						ui.Row(c.Key("cli-host-shell-strip")).Gap(6).AlignItems(ui.Center).Shrink(0).Wrap().Children(func() {
+							s.cliLaunchpadHostShellPills(c, p, zh, reduceMotion)
 						})
 					})
 				})
 
-				// 2. Visual Agent Cards with spring lift & selection check pop (stagger band 2)
-				type cliAgentSpec struct {
-					key  string
-					name string
-					desc string
+				// ── Band 2: Compact Single-Line Spotlight / Warp Command & Initial-Prompt Bar ──
+				barRad := float32(12)
+				cmdBar := ui.Row(c.Key("cli-compose-card")).FillWidth().Height(48).Padding(0, 7, 0, 8).Gap(8).
+					Radius(barRad).AlignItems(ui.Center)
+				if bBar < 0.999 {
+					cmdBar.Translate(0, (1-bBar)*10)
 				}
-				specs := []cliAgentSpec{
-					{"claude", "Claude Code", "主力架构与深度编码"},
-					{"codex", "OpenAI Codex", "沙盒验证与测试实现"},
-					{"agy", "Antigravity (AGY)", "多模态与全局任务规划"},
-					{"pi", "Pi", "多模型可扩展极简编码代理"},
-					{"dim", "DimAgent", "Rust 常驻多路复用代理"},
-					{"shell", "本地终端 (Shell)", "原生交互式命令行"},
-				}
-				if !zh {
-					specs = []cliAgentSpec{
-						{"claude", "Claude Code", "Architecture & deep coding"},
-						{"codex", "OpenAI Codex", "Sandboxed execution & tests"},
-						{"agy", "Antigravity (AGY)", "Multimodal & planning"},
-						{"pi", "Pi", "Minimal extensible multi-provider agent"},
-						{"dim", "DimAgent", "Resident multiplexed Rust agent"},
-						{"shell", "Local Shell", "Interactive login shell"},
-					}
-				}
-				cardsRow := ui.Row(c.Key("cli-agent-cards-row")).FillWidth().Gap(8)
-				if bCards < 0.999 {
-					cardsRow.Translate(0, (1-bCards)*12)
-				}
-				cardsRow.Children(func() {
-					for _, sp := range specs {
-						spec := sp
-						selected := s.workbench.cliAgent == spec.key
-						card := ui.ButtonBase(c.Key("cli-pick-agent-" + spec.key)).Label(spec.name).
-							Grow(1).Basis(0).Padding(11, 10).Gap(6).Radius(11).Column().AlignItems(ui.Start).
-							Cursor(ui.CursorPointer)
-						if !reduceMotion {
-							card.Transition(p.Transition)
-						}
-						hov := card.Hovered()
-						liftTarget := float32(0)
-						if selected {
-							liftTarget = 1
-						} else if hov {
-							liftTarget = 0.65
-						}
-						var lift, selPop float32
-						if reduceMotion || p.Transition.Duration < 0 {
-							lift = card.Jump("cli-card-lift-"+spec.key, liftTarget)
-							selPop = card.Jump("cli-card-sel-"+spec.key, boolToF32(selected))
-						} else {
-							lift = card.AnimateTo("cli-card-lift-"+spec.key, liftTarget, ui.Animation{
-								Duration: 180 * time.Millisecond,
-								Ease:     motion.SoftEase,
-							})
-							selPop = card.AnimateTo("cli-card-sel-"+spec.key, boolToF32(selected), ui.Animation{
-								Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.18, Precision: 0.01},
-							})
-						}
-						if lift > 0.01 {
-							card.Translate(0, -1.8*lift)
-						}
-						switch {
-						case selected:
-							card.Background(p.SurfaceRaised).Border(1.5, p.Accent)
-							if !p.Dark {
-								card.Shadow(0, 3, 12, 0, p.PrimaryFill.Alpha(0.11))
-							}
-						case hov:
-							card.Background(p.SurfaceHover).Border(1, p.BorderStrong)
-						default:
-							card.Background(p.Surface).Border(1, p.BorderSubtle)
-						}
-						card.Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-								if spec.key != "shell" {
-									agentTileBadge(c, cliLogoID(spec.key), p.Dark, 26, selected)
-								} else {
-									ui.Box(c).Size(26, 26).Radius(8).Center().Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
-										ui.Icon(c, kubai.Terminal()).FontSize(13).TextColor(p.TextMuted)
-									})
-								}
-								ui.Spacer(c)
-								if selPop > 0.05 {
-									chk := ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent)
-									if selPop < 0.99 {
-										sc := 0.55 + 0.45*selPop
-										chk.Scale(sc, sc).Opacity(clamp01(selPop))
-									}
-								}
-							})
-							ui.Text(c, spec.name).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…")
-							ui.Text(c, spec.desc).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-						}).OnClick(func() {
-							s.workbench.cliAgent = spec.key
-							s.workbench.cliPromptFocus = true
-						})
-					}
-				})
-
-				// 3. Inline Managed Terminal Program & Shell Quick-Switcher Strip (stagger band 3)
-				envStrip := ui.Row(c.Key("cli-host-shell-strip")).FillWidth().Gap(8).AlignItems(ui.Center).Justify(ui.Center).Wrap()
-				if bEnv < 0.999 {
-					envStrip.Translate(0, (1-bEnv)*10)
-				}
-				envStrip.Children(func() {
-					s.cliLaunchpadHostShellPills(c, p, zh, reduceMotion)
-				})
-
-				// 4. Direct Prompt Composer Card (stagger band 4)
-				cardRad := float32(13)
-				compCard := ui.Column(c.Key("cli-compose-card")).FillWidth().Gap(10).Padding(13, 15, 11, 15).Radius(cardRad)
-				if bComp < 0.999 {
-					compCard.Translate(0, (1-bComp)*12)
-				}
-				paintComposerChrome(compCard, p, compCard.FocusWithin(), false, cardRad, false)
-				compCard.Children(func() {
-					ph := fmt.Sprintf("Ask %s anything (Enter to launch & send, or leave empty to open interactive CLI)…", chosenAgentName)
+				paintComposerChrome(cmdBar, p, cmdBar.FocusWithin(), false, barRad, false)
+				cmdBar.Children(func() {
+					// Compact Agent Target selector pill
+					targetName := cliAgentShortName(s.workbench.cliAgent, zh)
+					agentBtnLbl := "Target Agent: " + cliAgentDisplayName(s.workbench.cliAgent, zh)
 					if zh {
-						ph = fmt.Sprintf("直接给 %s 输入任务或问题（按 Enter 启动终端并立即发送；留空点右下角可直接进入交互终端）…", chosenAgentName)
+						agentBtnLbl = "目标 Agent：" + cliAgentDisplayName(s.workbench.cliAgent, zh)
 					}
-					in := ui.TextAreaBase(c.Key("cli-compose-input"), &s.workbench.cliPromptDraft).
-						Placeholder(ph).PlaceholderColor(p.TextSubtle).
-						Label("CLI Initial Prompt").FillWidth().Lines(2, 6).Padding(2, 0).
-						FontSize(p.ChatFontSize).LineHeight(1.52).TextColor(p.Text).FocusRing(false).
-						OnTextKey(func(key ui.TextKey) bool {
-							if key.Key == ui.KeyEnter && (key.Mods == 0 || key.Mods == ui.Cmd) && s.connected {
-								s.workbench.cliPromptDraft = key.Text()
-								s.submitCLICompose()
-								return true
+					agentBtn := ui.ButtonBase(c.Key("cli-agent-target-btn")).Label(agentBtnLbl).
+						Height(32).Padding(0, 9).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
+						Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+					if !reduceMotion {
+						agentBtn.Transition(p.Transition)
+					}
+					if agentBtn.Hovered() || s.workbench.cliAgentMenuOpen {
+						agentBtn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
+					}
+					agentBtn.Children(func() {
+						inner := ui.Row(c).Gap(6).AlignItems(ui.Center)
+						if agProg < 0.999 {
+							inner.Translate((1-agProg)*5*agDir, 0)
+						}
+						inner.Children(func() {
+							if s.workbench.cliAgent != "shell" {
+								runtimeLogo(c, cliLogoID(s.workbench.cliAgent), 14.5)
+							} else {
+								ui.Icon(c, kubai.Terminal()).FontSize(14).TextColor(p.Accent).Shrink(0)
 							}
-							return false
+							ui.Text(c.Key("cli-agent-target-name"), targetName).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine()
 						})
+						ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+					})
+					liquidPopover(c, "cli-agent-target-pop", agentBtn, &s.workbench.cliAgentMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
+						ui.Column(c).Width(268).Gap(2).Children(func() {
+							hdr := "Target CLI Agent"
+							if zh {
+								hdr = "选择命令行目标"
+							}
+							ui.Text(c, hdr).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
+							for _, sp := range specs {
+								spec := sp
+								sel := s.workbench.cliAgent == spec.key
+								row := ui.ButtonBase(c.Key("cli-target-opt-"+spec.key)).Label(spec.name).
+									FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
+									Cursor(ui.CursorPointer)
+								if !reduceMotion {
+									row.Transition(p.Transition)
+								}
+								if sel {
+									row.Background(p.SidebarRowSelected)
+								} else if row.Hovered() {
+									row.Background(p.SurfaceHover)
+								}
+								row.Children(func() {
+									if spec.key != "shell" {
+										runtimeLogo(c, cliLogoID(spec.key), 15)
+									} else {
+										ui.Icon(c, kubai.Terminal()).FontSize(14.5).TextColor(p.TextMuted).Shrink(0)
+									}
+									ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+										ui.Text(c, spec.name).FontSize(12.5).FontWeight(550).TextColor(p.Text).SingleLine().Ellipsis("…")
+										ui.Text(c, spec.desc).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+									})
+									if sel {
+										ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+									}
+								}).OnClick(func() {
+									s.workbench.cliAgent = spec.key
+									s.workbench.cliAgentMenuOpen = false
+									s.workbench.cliPromptFocus = true
+								})
+							}
+						})
+					})
+
+					ui.Box(c).Width(1).Height(18).Background(p.BorderSubtle).Shrink(0)
+					ui.Text(c, "›").Font(p.CodeFont).FontSize(15).FontWeight(700).TextColor(p.Accent).Shrink(0)
+
+					ph := fmt.Sprintf("Initial prompt for %s (Enter to launch, or leave empty)…", targetName)
+					if zh {
+						ph = fmt.Sprintf("输入给 %s 的首条指令回车启动，或留空直接按 Enter 打开终端…", targetName)
+					}
+					in := ui.TextInputBase(c.Key("cli-compose-input"), &s.workbench.cliPromptDraft).
+						Placeholder(ph).PlaceholderColor(p.TextSubtle).
+						Label("CLI Initial Prompt").Grow(1).MinWidth(0).
+						FontSize(13).TextColor(p.Text).FocusRing(false)
+					in.OnSubmit(s.submitCLICompose)
 					if s.workbench.cliPromptFocus {
 						s.workbench.cliPromptFocus = false
 						in.Focus()
 					}
 
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						dagQuick := "Multi-Agent DAG Flow →"
-						boardQuick := "Pick from Task Board →"
+					if strings.TrimSpace(s.workbench.cliPromptDraft) != "" {
+						clrTip := "Clear"
 						if zh {
-							dagQuick = "用 DAG 编排多 Agent 协作 →"
-							boardQuick = "从任务看板选任务 →"
+							clrTip = "清空"
 						}
-						lobeBtn(c, p, "cli-jump-dag", dagQuick, btnOpts{
-							Variant: action.Text,
-							Size:    ltheme.Small,
-							Icon:    kubai.GitFork(),
-						}).OnClick(func() { s.setWorkbenchMode(workbenchDAG) })
+						clr := ui.ButtonBase(c.Key("cli-compose-clear")).Label(clrTip).
+							Size(22, 22).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
+						if clr.Hovered() {
+							clr.Background(p.SurfaceHover)
+						}
+						clr.Children(func() {
+							ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextMuted)
+						}).OnClick(func() {
+							s.workbench.cliPromptDraft = ""
+							s.workbench.cliPromptFocus = true
+						})
+					}
 
-						lobeBtn(c, p, "cli-jump-board", boardQuick, btnOpts{
-							Variant: action.Text,
-							Size:    ltheme.Small,
-							Icon:    kubai.Layers(),
-						}).OnClick(func() { s.setWorkbenchMode(workbenchBoard) })
-
-						ui.Spacer(c)
-
-						hasDraft := strings.TrimSpace(s.workbench.cliPromptDraft) != ""
-						startLbl := fmt.Sprintf("Open %s CLI ↵", chosenAgentName)
+					hasDraft := strings.TrimSpace(s.workbench.cliPromptDraft) != ""
+					startLbl := "Open ↵"
+					if hasDraft {
+						startLbl = "Send ↵"
+					}
+					if zh {
 						if hasDraft {
-							startLbl = fmt.Sprintf("Send & Launch %s ↵", chosenAgentName)
+							startLbl = "发送启动 ↵"
+						} else {
+							startLbl = "打开终端 ↵"
+						}
+					}
+					lobeBtn(c, p, "cli-compose-launch", startLbl, btnOpts{
+						Variant:  action.Primary,
+						Size:     ltheme.Small,
+						Icon:     kubai.Play(),
+						Disabled: !s.connected,
+					}).OnClick(s.submitCLICompose)
+				})
+
+				// ── Band 3: Spacious Responsive 2×3 1-Click Quick-Launch Grid ──
+				gridWrap := ui.Column(c.Key("cli-agent-cards-grid")).FillWidth().Gap(10)
+				if bGrid < 0.999 {
+					gridWrap.Translate(0, (1-bGrid)*12)
+				}
+				cols := 3
+				if w := content.Bounds().W; w > 0 && w < 660 {
+					cols = 2
+				}
+				gridWrap.Children(func() {
+					ui.Row(c).FillWidth().Padding(0, 2).AlignItems(ui.Center).Children(func() {
+						secLbl := "Quick Launch · Click any card to open terminal"
+						hintLbl := "Ctrl+N New · Ctrl+Shift+D Split"
+						if runtime.GOOS == "darwin" {
+							hintLbl = "⌘N New · ⌘D Split"
 						}
 						if zh {
-							if hasDraft {
-								startLbl = fmt.Sprintf("发送并启动 %s ↵", chosenAgentName)
+							secLbl = "快速启动 · 点击即开终端"
+							if runtime.GOOS == "darwin" {
+								hintLbl = "⌘N 新建 · ⌘D 分屏"
 							} else {
-								startLbl = fmt.Sprintf("直接打开 %s 终端 ↵", chosenAgentName)
+								hintLbl = "Ctrl+N 新建 · Ctrl+Shift+D 分屏"
 							}
 						}
-						lobeBtn(c, p, "cli-compose-launch", startLbl, btnOpts{
-							Variant:  action.Primary,
-							Size:     ltheme.Small,
-							Icon:     kubai.Play(),
-							Disabled: !s.connected,
-						}).OnClick(s.submitCLICompose)
+						ui.Text(c, secLbl).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
+						ui.Text(c, hintLbl).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.85)).SingleLine().Shrink(0)
 					})
+
+					for start := 0; start < len(specs); start += cols {
+						end := start + cols
+						if end > len(specs) {
+							end = len(specs)
+						}
+						ui.Row(c.Key(fmt.Sprintf("cli-agent-row-%d", start))).FillWidth().Gap(10).Children(func() {
+							for _, sp := range specs[start:end] {
+								spec := sp
+								isTarget := s.workbench.cliAgent == spec.key
+								cmdHint := cliAgentCommandHint(spec.key, shellLbl)
+								card := ui.ButtonBase(c.Key("cli-pick-agent-" + spec.key)).Label(spec.name).
+									Grow(1).Basis(0).MinWidth(0).Padding(13, 14).Gap(8).Radius(11).
+									Column().AlignItems(ui.Start).Disabled(!s.connected)
+								if !reduceMotion {
+									card.Transition(p.Transition)
+								}
+								if !s.connected {
+									card.Opacity(0.55).Cursor(ui.CursorNotAllowed)
+								} else {
+									card.Cursor(ui.CursorPointer)
+								}
+								hov := card.Hovered() && s.connected
+								switch {
+								case hov:
+									card.Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.55))
+								case isTarget:
+									card.Background(p.SurfaceRaised.Alpha(0.88)).Border(1, p.Accent.Alpha(0.32))
+								default:
+									card.Background(p.Surface).Border(1, p.BorderSubtle)
+								}
+								card.Children(func() {
+									ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
+										if spec.key != "shell" {
+											agentTileBadge(c, cliLogoID(spec.key), p.Dark, 28, isTarget || hov)
+										} else {
+											icBg := p.SurfaceRaised
+											icCol := p.TextMuted
+											if hov || isTarget {
+												icBg = p.AccentSurface
+												icCol = p.Accent
+											}
+											ui.Box(c).Size(28, 28).Radius(8).Center().Background(icBg).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
+												ui.Icon(c, kubai.Terminal()).FontSize(14).TextColor(icCol)
+											})
+										}
+										ui.Row(c).Grow(1).MinWidth(0).Gap(5).AlignItems(ui.Center).Children(func() {
+											ui.Text(c, spec.name).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…")
+											if isTarget {
+												ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Accent).Shrink(0)
+											}
+										})
+										if hov {
+											launchCue := "Open ↵"
+											if zh {
+												launchCue = "打开 ↵"
+											}
+											ui.Text(c, launchCue).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine().Shrink(0)
+										} else {
+											ui.Row(c).Height(19).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
+												Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
+												ui.Text(c, cmdHint).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+											})
+										}
+									})
+									ui.Text(c, spec.desc).FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+								}).OnClick(func() {
+									s.workbench.cliAgent = spec.key
+									s.submitCLICompose()
+								})
+							}
+						})
+					}
 				})
 			})
 		})
@@ -1147,26 +1397,25 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduceMotion bool) {
 	cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
 
-	// Pill 1: Managed Terminal Host Picker
-	hostPrefix := "Terminal:"
+	// Pill 1: Managed Terminal Host Picker (compact low-chrome)
+	hostTip := "Managed terminal"
 	if zh {
-		hostPrefix = "托管终端："
+		hostTip = "托管终端"
 	}
 	hostLbl := s.activeCLIHostLabel()
-	hostBtn := ui.ButtonBase(c.Key("cli-host-picker-btn")).Label(hostPrefix + " " + hostLbl).
-		Height(28).Padding(0, 10).Gap(6).Radius(8).AlignItems(ui.Center).
+	hostBtn := ui.ButtonBase(c.Key("cli-host-picker-btn")).Label(hostTip + ": " + hostLbl).
+		Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).
 		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 	if !reduceMotion {
 		hostBtn.Transition(p.Transition)
 	}
 	if hostBtn.Hovered() || s.workbench.cliHostMenuOpen {
-		hostBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
+		hostBtn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
 	}
 	hostBtn.Children(func() {
-		ui.Icon(c, kubai.AppWindow()).FontSize(12).TextColor(p.Accent).Shrink(0)
-		ui.Text(c, hostPrefix).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-		ui.Text(c.Key("cli-host-pill-val"), hostLbl).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+		ui.Icon(c, kubai.AppWindow()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+		ui.Text(c.Key("cli-host-pill-val"), hostLbl).FontSize(11.5).FontWeight(550).TextColor(p.TextMuted).SingleLine()
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 	})
 	liquidPopover(c, "cli-host-picker-pop", hostBtn, &s.workbench.cliHostMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 		ui.Column(c).Width(292).Gap(3).Children(func() {
@@ -1246,26 +1495,25 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 		})
 	})
 
-	// Pill 2: Shell Picker
-	shellPrefix := "Shell:"
+	// Pill 2: Shell Picker (compact low-chrome)
+	shellTip := "Launch shell"
 	if zh {
-		shellPrefix = "启动 Shell："
+		shellTip = "启动 Shell"
 	}
 	shellLbl := s.activeCLIShellLabel()
-	shellBtn := ui.ButtonBase(c.Key("cli-shell-picker-btn")).Label(shellPrefix + " " + shellLbl).
-		Height(28).Padding(0, 10).Gap(6).Radius(8).AlignItems(ui.Center).
+	shellBtn := ui.ButtonBase(c.Key("cli-shell-picker-btn")).Label(shellTip + ": " + shellLbl).
+		Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).
 		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 	if !reduceMotion {
 		shellBtn.Transition(p.Transition)
 	}
 	if shellBtn.Hovered() || s.workbench.cliShellMenuOpen {
-		shellBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
+		shellBtn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
 	}
 	shellBtn.Children(func() {
-		ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.Accent).Shrink(0)
-		ui.Text(c, shellPrefix).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-		ui.Text(c.Key("cli-shell-pill-val"), shellLbl).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+		ui.Icon(c, kubai.Terminal()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+		ui.Text(c.Key("cli-shell-pill-val"), shellLbl).Font(p.CodeFont).FontSize(11).FontWeight(550).TextColor(p.TextMuted).SingleLine()
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 	})
 	liquidPopover(c, "cli-shell-picker-pop", shellBtn, &s.workbench.cliShellMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 		ui.Column(c).Width(272).Gap(3).Children(func() {
@@ -1345,26 +1593,30 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 		})
 	})
 
-	// Pill 3: Quick jump to full CLI Terminal Settings (Tab 9)
-	cfgLbl := "Customize"
+	// Compact icon trigger for full CLI Terminal Settings (Tab 9)
+	cfgLbl := "CLI terminal settings"
 	if zh {
-		cfgLbl = "自定义设置"
+		cfgLbl = "终端与 Shell 设置"
 	}
 	cfgBtn := ui.ButtonBase(c.Key("cli-open-term-settings")).Label(cfgLbl).
-		Height(28).Padding(0, 9).Gap(5).Radius(8).AlignItems(ui.Center).
+		Size(26, 26).Radius(7).Center().Shrink(0).
 		Background(ui.Transparent).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 	if !reduceMotion {
 		cfgBtn.Transition(p.Transition)
 	}
+	cfgFg := p.IconMuted
 	if cfgBtn.Hovered() {
 		cfgBtn.Background(p.SurfaceHover).BorderColor(p.Border)
+		cfgFg = p.Text
 	}
 	cfgBtn.Children(func() {
-		ui.Icon(c, kubai.SlidersHorizontal()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-		ui.Text(c, cfgLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+		ui.Icon(c, kubai.SlidersHorizontal()).FontSize(12).TextColor(cfgFg)
 	}).OnClick(func() {
 		s.openSettings(9, "")
 	})
+	if !cfgBtn.Focused() {
+		overlay.Tooltip(c, cfgBtn, cfgLbl, overlay.TooltipProps{})
+	}
 }
 
 func (s *desktop) ensureDAGLoaded() {

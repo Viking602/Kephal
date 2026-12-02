@@ -130,6 +130,13 @@ func (s *desktop) ghComposerSubmitBtn(c *ui.Context, p palette, key, label strin
 
 // --- PR Panel View ---
 
+type (
+	wsPRNumMatch      struct{ threadID string; num int }
+	wsPRTitleMatch    struct{ threadID string; num int }
+	wsIssueNumMatch   struct{ threadID string; num int }
+	wsIssueTitleMatch struct{ threadID string; num int }
+)
+
 func (s *desktop) prPanel(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
 	pv.gh.ensureDefaults()
 	if !pv.gh.prLoaded && !pv.gh.prLoading && s.ctx != nil {
@@ -143,26 +150,31 @@ func (s *desktop) prPanel(c *ui.Context, p palette, t domain.Thread, pv *panelVi
 		rank = 1
 		viewKey = fmt.Sprintf("pr-detail-%d", pv.gh.prSelected)
 	}
-	host := ui.Column(c.Key("pr-view-host")).Grow(1).FillWidth().MinHeight(0).Clip()
-	prog, dir := s.localRevealAnim(c, host, "pr-view-anim", viewKey, rank, 200*time.Millisecond, reduceMotion)
+	navKey := "ws-pr-nav-" + t.ID
+	host := ui.Column(c.Key("pr-view-host-" + t.ID)).Grow(1).FillWidth().MinHeight(0).Clip()
+	nav := s.evalPaneNavTransition(c, host, navKey, viewKey, rank, reduceMotion)
+	listScroll := ui.Local(host, "pr-list-scroll-state-"+t.ID, func() ui.ScrollState { return ui.ScrollState{} })
 	host.Children(func() {
-		stage := ui.Column(c.Key("pr-view-stage-" + viewKey)).Grow(1).FillWidth().MinHeight(0)
-		if prog < 0.999 {
-			stage.Translate((1-prog)*18*dir, 0).Opacity(0.18 + 0.82*prog)
+		stage := ui.Column(c.Key("pr-view-stage-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+		if nav.ReduceMotion && nav.InFlight {
+			stage.Opacity(nav.StageAlpha)
 		}
 		stage.Children(func() {
 			if pv.gh.prSelected > 0 {
-				s.prDetailView(c, p, t, pv)
+				s.prDetailView(c, p, t, pv, host, navKey, nav)
 				return
 			}
-			s.prListView(c, p, t, pv)
+			s.prListView(c, p, t, pv, host, navKey, nav, listScroll)
 		})
 	})
 }
 
-func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
+func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot, listScroll *ui.ScrollState) {
+	defer clearPaneNavPendingRestore(navHost, navKey)
 	bypass := s.ghGlassBypass()
 	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
 
 	// Airy frosted toolbar: Liquid Glass segmented filter + quiet Create & Refresh
 	ui.Column(c).Padding(10, 14, 9, 14).Gap(8).Shrink(0).
@@ -174,18 +186,24 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 				{"closed", s.tr("Closed")},
 				{"all", s.tr("All")},
 			}
-			ui.Row(c).Padding(2).Gap(2).Radius(9).
-				Background(p.Surface.Alpha(0.42)).Border(1, liquidGlassBorder(p).Alpha(0.65)).Shrink(0).Children(func() {
+			filterTrack := ui.Row(c.Key("pr-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(9).
+				Background(p.Surface.Alpha(0.42)).Border(1, liquidGlassBorder(p).Alpha(0.65)).Shrink(0)
+			var filterItems []elasticPillItem
+			var filterGlide bool
+			paintFilterPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+				paintLiquidElasticPill(pt, p, pr, 7, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
+			}
+			filterTrack.Children(func() {
 				for _, fl := range filters {
 					f := fl
 					active := pv.gh.prFilter == f.id
 					btn := ui.ButtonBase(c.Key("pr-filter-"+f.id)).Label(f.label).
-						Height(22).Padding(0, 8).Radius(7).Center().Cursor(ui.CursorPointer)
+						Height(22).Padding(0, 8).Radius(7).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 					applyGlassButtonMotion(btn, p, reduceMotion, false)
+					filterItems = append(filterItems, elasticPillItem{Key: f.id, El: btn})
 					fg := p.TextMuted
 					if active {
-						btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypass)).
-							Border(1, floatingDockGlassBorder(p))
+						paintElasticPillFallback(btn, &filterGlide, 0, paintFilterPill)
 						fg = p.Text
 					} else if btn.Hovered() {
 						btn.Background(p.SurfaceHover.Alpha(0.55))
@@ -202,6 +220,13 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 					})
 				}
 			})
+			filterSnap := attachElasticPill(filterTrack, "pr-filter-"+t.ID, pv.gh.prFilter, filterItems, elasticPillOpts{
+				Axis:            elasticPillHorizontal,
+				MaxCrossSqueeze: 0.15,
+				ReduceMotion:    reduceMotion,
+				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+			}, paintFilterPill)
+			filterGlide = filterSnap.Active
 
 			ui.Spacer(c)
 
@@ -322,86 +347,102 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 	}
 
 	// Clean hairline-separated PR list directly on frosted glass canvas
-	ui.Scroll(c.Key("pr-list-scroll")).Grow(1).FillWidth().MinHeight(0).Padding(8, 12, 16, 12).Children(func() {
-		ui.Column(c).FillWidth().Gap(2).Children(func() {
-			for i, item := range filtered {
-				pr := item
-				row := ui.ButtonBase(c.Key(fmt.Sprintf("pr-card-%d", pr.Number))).Label(pr.Title).
-					FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
-					Cursor(ui.CursorPointer)
-				applyGlassButtonMotion(row, p, reduceMotion, false)
-				hovered := row.Hovered()
-				if hovered {
-					row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
-						Border(1, floatingDockGlassBorder(p)).
-						Shadow(0, 3, 12, 0, floatingDockGlassShadow(p))
-				} else if pr.IsCurrentBranch {
-					row.Background(p.Accent.Alpha(0.055)).Border(1, p.Accent.Alpha(0.22))
-				} else {
-					row.Border(1, ui.Transparent)
-				}
-				row.Children(func() {
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
-						stCol := prStateColor(p, pr.State, pr.IsDraft)
-						ui.Icon(c, kubai.GitPullRequest()).FontSize(14.5).TextColor(stCol).Margin(2, 0, 0, 0).Shrink(0)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, fmt.Sprintf("#%d", pr.Number)).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-								if pr.IsCurrentBranch {
-									ui.Text(c, s.tr("Current branch")).FontSize(10).FontWeight(600).
-										TextColor(p.Accent).Padding(1, 6).Radius(999).Background(p.AccentSurface.Alpha(0.85)).SingleLine().Shrink(0)
-								}
-								if pr.IsDraft {
-									ui.Text(c, s.tr("Draft")).FontSize(10).FontWeight(550).
-										TextColor(p.TextMuted).Padding(1, 6).Radius(999).Background(p.Surface.Alpha(0.75)).SingleLine().Shrink(0)
-								}
-								ui.Spacer(c)
-								s.renderPRCheckSummaryPill(c, p, pr)
-							})
-							ui.Text(c, pr.Title).FontSize(13).FontWeight(600).TextColor(p.Text).LineHeight(1.38)
-							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-								if pr.HeadRef != "" {
-									branchTxt := pr.HeadRef
-									if pr.BaseRef != "" {
-										branchTxt += " → " + pr.BaseRef
+	listWrap := ui.Column(c.Key("pr-list-body-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+	if nav.InFlight && nav.Direction < 0 && !nav.ReduceMotion {
+		listWrap.Opacity(nav.ListAlpha)
+	}
+	listWrap.Children(func() {
+		ui.Scroll(c.Key("pr-list-scroll")).TrackScroll(listScroll).Grow(1).FillWidth().MinHeight(0).Padding(8, 12, 16, 12).Children(func() {
+			ui.Column(c).FillWidth().Gap(2).Children(func() {
+				for i, item := range filtered {
+					pr := item
+					rowKey := fmt.Sprintf("pr-%d", pr.Number)
+					row := ui.ButtonBase(c.Key(fmt.Sprintf("pr-card-%d", pr.Number))).Label(pr.Title).
+						FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
+						Cursor(ui.CursorPointer)
+					consumePaneNavRestoreRow(navHost, navKey, rowKey, row)
+					applyGlassButtonMotion(row, p, reduceMotion, false)
+					hovered := row.Hovered()
+					if hovered {
+						row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
+							Border(1, floatingDockGlassBorder(p)).
+							Shadow(0, 3, 12, 0, floatingDockGlassShadow(p))
+					} else if pr.IsCurrentBranch {
+						row.Background(p.Accent.Alpha(0.055)).Border(1, p.Accent.Alpha(0.22))
+					} else {
+						row.Border(1, ui.Transparent)
+					}
+					row.Children(func() {
+						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
+							stCol := prStateColor(p, pr.State, pr.IsDraft)
+							ui.Icon(c, kubai.GitPullRequest()).FontSize(14.5).TextColor(stCol).Margin(2, 0, 0, 0).Shrink(0)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+									applySharedNavText(
+										ui.Text(c.Key(fmt.Sprintf("pr-row-num-%d", pr.Number)), fmt.Sprintf("#%d", pr.Number)).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0),
+										wsPRNumMatch{t.ID, pr.Number}, reduceMotion, instant, kbdFlight,
+									)
+									if pr.IsCurrentBranch {
+										ui.Text(c, s.tr("Current branch")).FontSize(10).FontWeight(600).
+											TextColor(p.Accent).Padding(1, 6).Radius(999).Background(p.AccentSurface.Alpha(0.85)).SingleLine().Shrink(0)
 									}
-									ui.Text(c, branchTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).
-										SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								} else {
+									if pr.IsDraft {
+										ui.Text(c, s.tr("Draft")).FontSize(10).FontWeight(550).
+											TextColor(p.TextMuted).Padding(1, 6).Radius(999).Background(p.Surface.Alpha(0.75)).SingleLine().Shrink(0)
+									}
 									ui.Spacer(c)
-								}
-								if pr.Additions > 0 || pr.Deletions > 0 {
-									renderDiffDeltaPair(c, p, pr.Additions, pr.Deletions, 10.5, 580)
-								}
-							})
-							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-								if pr.Author != "" {
-									ui.Text(c, "@"+pr.Author).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-								}
-								if pr.ReviewDecision != "" {
-									s.renderReviewDecisionChip(c, p, pr.ReviewDecision)
-								}
-								if pr.CommentsCount > 0 {
-									ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-										ui.Icon(c, kubai.MessageSquare()).FontSize(10.5).TextColor(p.TextSubtle)
-										ui.Text(c, fmt.Sprint(pr.CommentsCount)).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-									})
-								}
-								ui.Spacer(c)
-								if rel := ghRelativeTime(pr.UpdatedAt, s.isZH()); rel != "" {
-									ui.Text(c, rel).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-								}
+									s.renderPRCheckSummaryPill(c, p, pr)
+								})
+								applySharedNavText(
+									ui.Text(c.Key(fmt.Sprintf("pr-row-title-%d", pr.Number)), pr.Title).FontSize(13).FontWeight(600).TextColor(p.Text).LineHeight(1.38),
+									wsPRTitleMatch{t.ID, pr.Number}, reduceMotion, instant, kbdFlight,
+								)
+								ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+									if pr.HeadRef != "" {
+										branchTxt := pr.HeadRef
+										if pr.BaseRef != "" {
+											branchTxt += " → " + pr.BaseRef
+										}
+										ui.Text(c, branchTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).
+											SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+									} else {
+										ui.Spacer(c)
+									}
+									if pr.Additions > 0 || pr.Deletions > 0 {
+										renderDiffDeltaPair(c, p, pr.Additions, pr.Deletions, 10.5, 580)
+									}
+								})
+								ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+									if pr.Author != "" {
+										ui.Text(c, "@"+pr.Author).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+									}
+									if pr.ReviewDecision != "" {
+										s.renderReviewDecisionChip(c, p, pr.ReviewDecision)
+									}
+									if pr.CommentsCount > 0 {
+										ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+											ui.Icon(c, kubai.MessageSquare()).FontSize(10.5).TextColor(p.TextSubtle)
+											ui.Text(c, fmt.Sprint(pr.CommentsCount)).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+										})
+									}
+									ui.Spacer(c)
+									if rel := ghRelativeTime(pr.UpdatedAt, s.isZH()); rel != "" {
+										ui.Text(c, rel).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+									}
+								})
 							})
 						})
+					}).OnClick(func() {
+						markPaneNavDrill(navHost, navKey, rowKey, row.FocusVisible())
+						s.loadGitHubPRDetail(t.ID, pr.Number, false)
 					})
-				}).OnClick(func() {
-					s.loadGitHubPRDetail(t.ID, pr.Number, false)
-				})
-				if i < len(filtered)-1 && !hovered {
-					ui.Box(c).FillWidth().Height(1).Margin(0, 10).Background(p.BorderSubtle.Alpha(0.45))
+					if i < len(filtered)-1 && !hovered {
+						ui.Box(c).FillWidth().Height(1).Margin(0, 10).Background(p.BorderSubtle.Alpha(0.45))
+					}
 				}
-			}
+			})
 		})
+		clearPaneNavPendingRestore(navHost, navKey)
 	})
 }
 
@@ -483,12 +524,25 @@ func (s *desktop) renderCreatePRForm(c *ui.Context, p palette, t domain.Thread, 
 	})
 }
 
-func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
+func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot) {
 	detail := pv.gh.prDetail
 	num := pv.gh.prSelected
 	bypass := s.ghGlassBypass()
 	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
 	ready := detail != nil && detail.Number == num
+	headerTitle := ""
+	if ready {
+		headerTitle = detail.Title
+	} else {
+		for _, item := range pv.gh.prList {
+			if item.Number == num {
+				headerTitle = item.Title
+				break
+			}
+		}
+	}
 
 	// Unified Editorial PR Header (1 compact frosted chrome block, zero stacked divider bloat)
 	chrome := resolveAtelierChrome(p)
@@ -505,6 +559,10 @@ func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *pa
 				Height(24).Padding(0, 6, 0, 2).Gap(3).Radius(7).AlignItems(ui.Center).Shrink(0).
 				Cursor(ui.CursorPointer)
 			applyGlassButtonMotion(backBtn, p, reduceMotion, false)
+			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+				backBtn.Translate(nav.BackOffsetX, 0).Opacity(nav.BackAlpha)
+			}
+			consumePaneNavFocusBack(navHost, navKey, backBtn)
 			backFg := p.TextMuted
 			if backBtn.Hovered() {
 				backBtn.Background(p.SurfaceHover.Alpha(0.6))
@@ -514,160 +572,204 @@ func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *pa
 				ui.Icon(c, kubai.ChevronLeft()).FontSize(13.5).TextColor(backFg)
 				ui.Text(c, s.tr("Back to PRs")).FontSize(11.5).FontWeight(540).TextColor(backFg).SingleLine()
 			}).OnClick(func() {
+				markPaneNavBack(navHost, navKey, backBtn.FocusVisible())
 				pv.gh.prSelected = 0
 				pv.gh.prMoreMenuOpen = false
 				pv.gh.prMergeMenuOpen = false
 			})
 
-			ui.Text(c, fmt.Sprintf("#%d", num)).Font(p.CodeFont).FontSize(11.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+			applySharedNavText(
+				ui.Text(c.Key(fmt.Sprintf("pr-det-num-%d", num)), fmt.Sprintf("#%d", num)).Font(p.CodeFont).FontSize(11.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine().Shrink(0),
+				wsPRNumMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
+			)
 			if ready {
-				s.renderPRStateBadge(c, p, detail.State, detail.IsDraft)
+				badgeWrap := ui.Row(c.Key(fmt.Sprintf("pr-det-state-wrap-%d", num))).AlignItems(ui.Center).Shrink(0)
+				if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+					badgeWrap.Opacity(nav.BodyAlpha)
+				}
+				badgeWrap.Children(func() {
+					s.renderPRStateBadge(c, p, detail.State, detail.IsDraft)
+				})
 			}
 			ui.Spacer(c)
 
-			if ready {
-				watching := pv.gh.prWatchEnabled && pv.gh.prWatchPR == num
-				watchLbl := s.tr("Watch CI")
-				if watching {
-					watchLbl = s.tr("Watching CI")
+			utilRow := ui.Row(c.Key(fmt.Sprintf("pr-det-util-%d", num))).Gap(6).AlignItems(ui.Center).Shrink(0)
+			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+				utilRow.Opacity(nav.BodyAlpha)
+			}
+			utilRow.Children(func() {
+				if ready {
+					watching := pv.gh.prWatchEnabled && pv.gh.prWatchPR == num
+					watchLbl := s.tr("Watch CI")
+					if watching {
+						watchLbl = s.tr("Watching CI")
+					}
+					s.ghLiquidPillBtn(c, p, "pr-watch-toggle", watchLbl, kubai.Radar(), watching, false, false).
+						OnClick(func() { s.togglePRWatch(t.ID, pv, num) })
+
+					if detail.URL != "" {
+						s.ghGhostIconBtn(c, p, "pr-open-url", s.tr("Open on GitHub"), kubai.ExternalLink(), false, false).
+							OnClick(func() { s.openFolderInOS(detail.URL) })
+					}
 				}
-				s.ghLiquidPillBtn(c, p, "pr-watch-toggle", watchLbl, kubai.Radar(), watching, false, false).
-					OnClick(func() { s.togglePRWatch(t.ID, pv, num) })
+				s.ghGhostIconBtn(c, p, "pr-detail-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.prDetailLoading).
+					OnClick(func() { s.loadGitHubPRDetail(t.ID, num, false) })
 
-				if detail.URL != "" {
-					s.ghGhostIconBtn(c, p, "pr-open-url", s.tr("Open on GitHub"), kubai.ExternalLink(), false, false).
-						OnClick(func() { s.openFolderInOS(detail.URL) })
-				}
-			}
-			s.ghGhostIconBtn(c, p, "pr-detail-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.prDetailLoading).
-				OnClick(func() { s.loadGitHubPRDetail(t.ID, num, false) })
-
-			// Liquid Glass overflow menu for secondary lifecycle actions (Draft/Ready, Checkout, Update branch, Close/Reopen)
-			if ready && detail.State != "MERGED" {
-				moreBtn := s.ghGhostIconBtn(c, p, "pr-more-btn", s.tr("More actions"), kubai.Ellipsis(), pv.gh.prMoreMenuOpen, false)
-				liquidPopover(c, "pr-more-pop", moreBtn, &pv.gh.prMoreMenuOpen, overlay.Bottom, p, bypass, func() {
-					ui.Column(c).Width(176).Gap(2).Children(func() {
-						menuItem := func(key, label string, icon *ui.SVG, danger bool, onClick func()) {
-							r := ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Height(30).Padding(0, 9).Gap(8).
-								Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-							styleGlassOptionRow(r, p, false, r.Hovered())
-							fg := p.Text
-							icCol := p.IconMuted
-							if danger {
-								fg = p.Danger
-								icCol = p.Danger
-							}
-							r.Children(func() {
-								ui.Icon(c, icon).FontSize(13).TextColor(icCol).Shrink(0)
-								ui.Text(c, label).FontSize(12).FontWeight(520).TextColor(fg).SingleLine()
-							}).OnClick(func() {
-								pv.gh.prMoreMenuOpen = false
-								onClick()
-							})
-						}
-						if detail.State == "OPEN" {
-							if detail.IsDraft {
-								menuItem("pr-m-ready", s.tr("Ready for review"), kubai.Check(), false, func() {
-									s.runGitHubPRAction(t.ID, pv, detail.Number, "ready")
-								})
-							} else {
-								menuItem("pr-m-draft", s.tr("Convert to draft"), kubai.CircleSlash(), false, func() {
-									s.runGitHubPRAction(t.ID, pv, detail.Number, "draft")
-								})
-							}
-							menuItem("pr-m-update", s.tr("Update branch"), kubai.RefreshCw(), false, func() {
-								s.runGitHubPRAction(t.ID, pv, detail.Number, "update_branch")
-							})
-							menuItem("pr-m-checkout", s.tr("Checkout PR"), kubai.GitBranch(), false, func() {
-								s.runGitHubPRAction(t.ID, pv, detail.Number, "checkout")
-							})
-							ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.BorderSubtle.Alpha(0.6))
-							menuItem("pr-m-close", s.tr("Close PR"), kubai.X(), true, func() {
-								s.ask(fmt.Sprintf("%s #%d?", s.tr("Close PR"), detail.Number), func() {
-									s.runGitHubPRAction(t.ID, pv, detail.Number, "close")
-								})
-							})
-						} else if detail.State == "CLOSED" {
-							menuItem("pr-m-reopen", s.tr("Reopen PR"), kubai.GitPullRequest(), false, func() {
-								s.runGitHubPRAction(t.ID, pv, detail.Number, "reopen")
-							})
-						}
-					})
-				})
-			}
-		})
-
-		if detail != nil && detail.Number == num {
-			// Editorial PR Title + calm inline metadata
-			ui.Text(c, detail.Title).FontSize(15).FontWeight(650).LetterSpacing(-0.2).TextColor(p.Text).LineHeight(1.36).Selectable()
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "@"+detail.Author).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
-				ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-				ui.Text(c, detail.HeadRef+" → "+detail.BaseRef).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).
-					SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				renderDiffDeltaPair(c, p, detail.Additions, detail.Deletions, 11, 580)
-			})
-			if len(detail.Labels) > 0 || detail.ReviewDecision != "" || len(detail.Reviewers) > 0 {
-				ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-					if detail.ReviewDecision != "" {
-						s.renderReviewDecisionChip(c, p, detail.ReviewDecision)
-					}
-					for _, lb := range detail.Labels {
-						ui.Text(c, lb).FontSize(10).FontWeight(530).TextColor(p.TextMuted).
-							Padding(1.5, 7).Radius(999).Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.5)).SingleLine()
-					}
-					for _, rv := range detail.Reviewers {
-						ui.Text(c, "@"+rv).FontSize(10).TextColor(p.TextSubtle).
-							Padding(1.5, 6).Radius(999).Background(p.Surface.Alpha(0.45)).SingleLine()
-					}
-				})
-			}
-
-			// Minimal underline sub-tabs
-			discCount := len(detail.Comments) + len(detail.Reviews) + len(detail.ReviewThreads)
-			subTabs := []struct {
-				idx   int
-				label string
-				badge string
-				alert bool
-			}{
-				{0, s.tr("Overview & Discussion"), countBadge(discCount), false},
-				{1, s.tr("Checks & Fix"), countBadge(len(detail.Checks)), detail.CheckFailCount > 0},
-				{2, s.tr("Changed files"), countBadge(len(detail.Files)), false},
-			}
-			ui.Row(c.Key("pr-subtabs")).FillWidth().Gap(14).AlignItems(ui.End).Margin(2, 0, 0, 0).Children(func() {
-				for _, st := range subTabs {
-					tab := st
-					active := pv.gh.prSubTab == tab.idx
-					btn := ui.ButtonBase(c.Key(fmt.Sprintf("pr-subtab-%d", tab.idx))).Label(tab.label).
-						Height(30).Column().Justify(ui.SpaceBetween).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					applyGlassButtonMotion(btn, p, s.reduceMotion(c), false)
-					fg := p.TextMuted
-					if active {
-						fg = p.Text
-					} else if btn.Hovered() {
-						fg = p.Text
-					}
-					btn.Children(func() {
-						ui.Row(c).Grow(1).Gap(5).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, tab.label).FontSize(12).FontWeight(490).TextColor(fg).SingleLine()
-							if tab.badge != "" {
-								if tab.alert {
-									ui.Text(c, tab.badge).FontSize(10).FontWeight(640).FontFeatures("tnum").
-										TextColor(p.Danger).Padding(0, 5).Radius(999).Background(p.DangerSurface.Alpha(0.9)).SingleLine()
-								} else {
-									ui.Text(c, tab.badge).FontSize(11).FontWeight(540).FontFeatures("tnum").
-										TextColor(p.TextSubtle).SingleLine()
+				// Liquid Glass overflow menu for secondary lifecycle actions (Draft/Ready, Checkout, Update branch, Close/Reopen)
+				if ready && detail.State != "MERGED" {
+					moreBtn := s.ghGhostIconBtn(c, p, "pr-more-btn", s.tr("More actions"), kubai.Ellipsis(), pv.gh.prMoreMenuOpen, false)
+					liquidPopover(c, "pr-more-pop", moreBtn, &pv.gh.prMoreMenuOpen, overlay.Bottom, p, bypass, func() {
+						ui.Column(c).Width(176).Gap(2).Children(func() {
+							menuItem := func(key, label string, icon *ui.SVG, danger bool, onClick func()) {
+								r := ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Height(30).Padding(0, 9).Gap(8).
+									Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+								styleGlassOptionRow(r, p, false, r.Hovered())
+								fg := p.Text
+								icCol := p.IconMuted
+								if danger {
+									fg = p.Danger
+									icCol = p.Danger
 								}
+								r.Children(func() {
+									ui.Icon(c, icon).FontSize(13).TextColor(icCol).Shrink(0)
+									ui.Text(c, label).FontSize(12).FontWeight(520).TextColor(fg).SingleLine()
+								}).OnClick(func() {
+									pv.gh.prMoreMenuOpen = false
+									onClick()
+								})
+							}
+							if detail.State == "OPEN" {
+								if detail.IsDraft {
+									menuItem("pr-m-ready", s.tr("Ready for review"), kubai.Check(), false, func() {
+										s.runGitHubPRAction(t.ID, pv, detail.Number, "ready")
+									})
+								} else {
+									menuItem("pr-m-draft", s.tr("Convert to draft"), kubai.CircleSlash(), false, func() {
+										s.runGitHubPRAction(t.ID, pv, detail.Number, "draft")
+									})
+								}
+								menuItem("pr-m-update", s.tr("Update branch"), kubai.RefreshCw(), false, func() {
+									s.runGitHubPRAction(t.ID, pv, detail.Number, "update_branch")
+								})
+								menuItem("pr-m-checkout", s.tr("Checkout PR"), kubai.GitBranch(), false, func() {
+									s.runGitHubPRAction(t.ID, pv, detail.Number, "checkout")
+								})
+								ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.BorderSubtle.Alpha(0.6))
+								menuItem("pr-m-close", s.tr("Close PR"), kubai.X(), true, func() {
+									s.ask(fmt.Sprintf("%s #%d?", s.tr("Close PR"), detail.Number), func() {
+										s.runGitHubPRAction(t.ID, pv, detail.Number, "close")
+									})
+								})
+							} else if detail.State == "CLOSED" {
+								menuItem("pr-m-reopen", s.tr("Reopen PR"), kubai.GitPullRequest(), false, func() {
+									s.runGitHubPRAction(t.ID, pv, detail.Number, "reopen")
+								})
 							}
 						})
-						if active {
-							ui.Box(c).FillWidth().Height(2).Radius(2, 2, 0, 0).Background(p.Accent)
-						} else {
-							ui.Box(c).FillWidth().Height(2)
-						}
-					}).OnClick(func() { pv.gh.prSubTab = tab.idx })
+					})
 				}
+			})
+		})
+
+		if headerTitle != "" {
+			// Editorial PR Title (shared element morph from list row card title)
+			applySharedNavText(
+				ui.Text(c.Key(fmt.Sprintf("pr-det-title-%d", num)), headerTitle).FontSize(15).FontWeight(650).LetterSpacing(-0.2).TextColor(p.Text).LineHeight(1.36).Selectable(),
+				wsPRTitleMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
+			)
+		}
+
+		if ready {
+			metaWrap := ui.Column(c.Key(fmt.Sprintf("pr-det-meta-%d", num))).FillWidth().Gap(7)
+			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+				metaWrap.Opacity(nav.BodyAlpha)
+			}
+			metaWrap.Children(func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "@"+detail.Author).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
+					ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+					ui.Text(c, detail.HeadRef+" → "+detail.BaseRef).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).
+						SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+					renderDiffDeltaPair(c, p, detail.Additions, detail.Deletions, 11, 580)
+				})
+				if len(detail.Labels) > 0 || detail.ReviewDecision != "" || len(detail.Reviewers) > 0 {
+					ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
+						if detail.ReviewDecision != "" {
+							s.renderReviewDecisionChip(c, p, detail.ReviewDecision)
+						}
+						for _, lb := range detail.Labels {
+							ui.Text(c, lb).FontSize(10).FontWeight(530).TextColor(p.TextMuted).
+								Padding(1.5, 7).Radius(999).Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.5)).SingleLine()
+						}
+						for _, rv := range detail.Reviewers {
+							ui.Text(c, "@"+rv).FontSize(10).TextColor(p.TextSubtle).
+								Padding(1.5, 6).Radius(999).Background(p.Surface.Alpha(0.45)).SingleLine()
+						}
+					})
+				}
+
+				// Minimal underline sub-tabs
+				discCount := len(detail.Comments) + len(detail.Reviews) + len(detail.ReviewThreads)
+				subTabs := []struct {
+					idx   int
+					label string
+					badge string
+					alert bool
+				}{
+					{0, s.tr("Overview & Discussion"), countBadge(discCount), false},
+					{1, s.tr("Checks & Fix"), countBadge(len(detail.Checks)), detail.CheckFailCount > 0},
+					{2, s.tr("Changed files"), countBadge(len(detail.Files)), false},
+				}
+				subTabTrack := ui.Row(c.Key("pr-subtabs")).FillWidth().Gap(14).AlignItems(ui.End).Margin(2, 0, 0, 0)
+				var subTabItems []elasticPillItem
+				var subTabGlide bool
+				paintSubTabBar := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+					if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+						return
+					}
+					pt.FillRadii(pr, [4]float32{2, 2, 0, 0}, scaleColorAlpha(p.Accent, alpha))
+				}
+				subTabTrack.Children(func() {
+					for _, st := range subTabs {
+						tab := st
+						active := pv.gh.prSubTab == tab.idx
+						btn := ui.ButtonBase(c.Key(fmt.Sprintf("pr-subtab-%d", tab.idx))).Label(tab.label).
+							Height(30).Column().Justify(ui.SpaceBetween).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+						applyGlassButtonMotion(btn, p, reduceMotion, false)
+						subTabItems = append(subTabItems, elasticPillItem{Key: fmt.Sprintf("%d", tab.idx), El: btn})
+						if active {
+							paintElasticPillFallback(btn, &subTabGlide, 2, paintSubTabBar)
+						}
+						fg := p.TextMuted
+						if active {
+							fg = p.Text
+						} else if btn.Hovered() {
+							fg = p.Text
+						}
+						btn.Children(func() {
+							ui.Row(c).Grow(1).Gap(5).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, tab.label).FontSize(12).FontWeight(490).TextColor(fg).SingleLine()
+								if tab.badge != "" {
+									if tab.alert {
+										ui.Text(c, tab.badge).FontSize(10).FontWeight(640).FontFeatures("tnum").
+											TextColor(p.Danger).Padding(0, 5).Radius(999).Background(p.DangerSurface.Alpha(0.9)).SingleLine()
+									} else {
+										ui.Text(c, tab.badge).FontSize(11).FontWeight(540).FontFeatures("tnum").
+											TextColor(p.TextSubtle).SingleLine()
+									}
+								}
+							})
+							ui.Box(c).FillWidth().Height(2)
+						}).OnClick(func() { pv.gh.prSubTab = tab.idx })
+					}
+				})
+				subTabSnap := attachElasticPill(subTabTrack, "pr-subtabs", fmt.Sprintf("%d", pv.gh.prSubTab), subTabItems, elasticPillOpts{
+					Axis:            elasticPillHorizontal,
+					UnderlineHeight: 2,
+					ReduceMotion:    reduceMotion,
+					Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+				}, paintSubTabBar)
+				subTabGlide = subTabSnap.Active
 			})
 		}
 	})
@@ -689,8 +791,21 @@ func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *pa
 	dProg, dDir := s.localRevealAnim(c, detailHost, "pr-detail-load-anim", bodyStateKey, bodyRank, 190*time.Millisecond, reduceMotion)
 	detailHost.Children(func() {
 		stage := ui.Column(c.Key("pr-detail-body-stage-" + bodyStateKey)).Grow(1).FillWidth().MinHeight(0)
+		alpha := float32(1)
+		tx, ty := float32(0), float32(0)
+		if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+			alpha *= nav.BodyAlpha
+			tx += nav.BodyOffsetX
+		}
 		if dProg < 0.999 {
-			stage.Translate(0, (1-dProg)*10*dDir).Opacity(0.18 + 0.82*dProg)
+			alpha *= 0.18 + 0.82*dProg
+			ty += (1 - dProg) * 10 * dDir
+		}
+		if tx != 0 || ty != 0 {
+			stage.Translate(tx, ty)
+		}
+		if alpha < 0.999 {
+			stage.Opacity(clamp01(alpha))
 		}
 		stage.Children(func() {
 			if !ready {
@@ -709,12 +824,9 @@ func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *pa
 			// the floating Liquid Glass Merge Dock so live optical lens refraction is unmistakable.
 			ui.Box(c.Key(fmt.Sprintf("pr-detail-stage-%d", num))).Grow(1).FillWidth().MinHeight(0).Clip().Children(func() {
 				subHost := ui.Column(c.Key(fmt.Sprintf("pr-sub-host-%d", num))).Fill().MinWidth(0).MinHeight(0).Clip()
-				subProg, subDir := s.localRevealAnim(c, subHost, "pr-subtab-anim", fmt.Sprintf("pr:%d:sub:%d", num, pv.gh.prSubTab), pv.gh.prSubTab, 190*time.Millisecond, reduceMotion)
 				subHost.Children(func() {
 					subStage := ui.Column(c.Key(fmt.Sprintf("pr-sub-stage-%d-%d", num, pv.gh.prSubTab))).Fill().MinWidth(0).MinHeight(0)
-					if subProg < 0.999 {
-						subStage.Translate((1-subProg)*14*subDir, 0).Opacity(0.2 + 0.8*subProg)
-					}
+					s.applyTabContentReveal(c, subHost, subStage, "pr-subtab-anim", fmt.Sprintf("pr:%d:sub:%d", num, pv.gh.prSubTab), pv.gh.prSubTab, 190*time.Millisecond, 14, true, reduceMotion)
 					subStage.Children(func() {
 						switch pv.gh.prSubTab {
 						case 1:
@@ -1458,26 +1570,31 @@ func (s *desktop) issuePanel(c *ui.Context, p palette, t domain.Thread, pv *pane
 		rank = 1
 		viewKey = fmt.Sprintf("issue-detail-%d", pv.gh.issueSelected)
 	}
-	host := ui.Column(c.Key("issue-view-host")).Grow(1).FillWidth().MinHeight(0).Clip()
-	prog, dir := s.localRevealAnim(c, host, "issue-view-anim", viewKey, rank, 200*time.Millisecond, reduceMotion)
+	navKey := "ws-issue-nav-" + t.ID
+	host := ui.Column(c.Key("issue-view-host-" + t.ID)).Grow(1).FillWidth().MinHeight(0).Clip()
+	nav := s.evalPaneNavTransition(c, host, navKey, viewKey, rank, reduceMotion)
+	listScroll := ui.Local(host, "issue-list-scroll-state-"+t.ID, func() ui.ScrollState { return ui.ScrollState{} })
 	host.Children(func() {
-		stage := ui.Column(c.Key("issue-view-stage-" + viewKey)).Grow(1).FillWidth().MinHeight(0)
-		if prog < 0.999 {
-			stage.Translate((1-prog)*18*dir, 0).Opacity(0.18 + 0.82*prog)
+		stage := ui.Column(c.Key("issue-view-stage-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+		if nav.ReduceMotion && nav.InFlight {
+			stage.Opacity(nav.StageAlpha)
 		}
 		stage.Children(func() {
 			if pv.gh.issueSelected > 0 {
-				s.issueDetailView(c, p, t, pv)
+				s.issueDetailView(c, p, t, pv, host, navKey, nav)
 				return
 			}
-			s.issueListView(c, p, t, pv)
+			s.issueListView(c, p, t, pv, host, navKey, nav, listScroll)
 		})
 	})
 }
 
-func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
+func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot, listScroll *ui.ScrollState) {
+	defer clearPaneNavPendingRestore(navHost, navKey)
 	bypass := s.ghGlassBypass()
 	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
 
 	ui.Column(c).Padding(10, 14, 9, 14).Gap(8).Shrink(0).
 		BorderWidth(0, 0, 1, 0).BorderColor(liquidGlassBorder(p).Alpha(0.45)).Children(func() {
@@ -1487,18 +1604,24 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 				{"closed", s.tr("Closed")},
 				{"all", s.tr("All")},
 			}
-			ui.Row(c).Padding(2).Gap(2).Radius(9).
-				Background(p.Surface.Alpha(0.42)).Border(1, liquidGlassBorder(p).Alpha(0.65)).Shrink(0).Children(func() {
+			issueTrack := ui.Row(c.Key("issue-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(9).
+				Background(p.Surface.Alpha(0.42)).Border(1, liquidGlassBorder(p).Alpha(0.65)).Shrink(0)
+			var issueItems []elasticPillItem
+			var issueGlide bool
+			paintIssuePill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+				paintLiquidElasticPill(pt, p, pr, 7, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
+			}
+			issueTrack.Children(func() {
 				for _, fl := range filters {
 					f := fl
 					active := pv.gh.issueFilter == f.id
 					btn := ui.ButtonBase(c.Key("issue-filter-"+f.id)).Label(f.label).
-						Height(22).Padding(0, 8).Radius(7).Center().Cursor(ui.CursorPointer)
+						Height(22).Padding(0, 8).Radius(7).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 					applyGlassButtonMotion(btn, p, reduceMotion, false)
+					issueItems = append(issueItems, elasticPillItem{Key: f.id, El: btn})
 					fg := p.TextMuted
 					if active {
-						btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypass)).
-							Border(1, floatingDockGlassBorder(p))
+						paintElasticPillFallback(btn, &issueGlide, 0, paintIssuePill)
 						fg = p.Text
 					} else if btn.Hovered() {
 						btn.Background(p.SurfaceHover.Alpha(0.55))
@@ -1515,6 +1638,13 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 					})
 				}
 			})
+			issueSnap := attachElasticPill(issueTrack, "issue-filter-"+t.ID, pv.gh.issueFilter, issueItems, elasticPillOpts{
+				Axis:            elasticPillHorizontal,
+				MaxCrossSqueeze: 0.15,
+				ReduceMotion:    reduceMotion,
+				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+			}, paintIssuePill)
+			issueGlide = issueSnap.Active
 
 			ui.Spacer(c)
 
@@ -1611,78 +1741,106 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 		wsShimmerBar(c, p, "issue-sync-bar", reduceMotion)
 	}
 
-	ui.Scroll(c.Key("issue-list-scroll")).Grow(1).FillWidth().MinHeight(0).Padding(8, 12, 16, 12).Children(func() {
-		ui.Column(c).FillWidth().Gap(2).Children(func() {
-			for i, item := range filtered {
-				iss := item
-				row := ui.ButtonBase(c.Key(fmt.Sprintf("issue-card-%d", iss.Number))).Label(iss.Title).
-					FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
-					Cursor(ui.CursorPointer)
-				applyGlassButtonMotion(row, p, reduceMotion, false)
-				hovered := row.Hovered()
-				if hovered {
-					row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
-						Border(1, floatingDockGlassBorder(p)).
-						Shadow(0, 3, 12, 0, floatingDockGlassShadow(p))
-				} else {
-					row.Border(1, ui.Transparent)
-				}
-				row.Children(func() {
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
-						stIc := kubai.CircleAlert()
-						stCol := p.Success
-						if iss.State == "closed" {
-							stIc, stCol = kubai.CircleCheck(), p.Accent
-						}
-						ui.Icon(c, stIc).FontSize(14).TextColor(stCol).Margin(2, 0, 0, 0).Shrink(0)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, fmt.Sprintf("#%d", iss.Number)).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine()
-								ui.Spacer(c)
-								if iss.CommentsCount > 0 {
-									ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-										ui.Icon(c, kubai.MessageSquare()).FontSize(10.5).TextColor(p.TextSubtle)
-										ui.Text(c, fmt.Sprint(iss.CommentsCount)).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-									})
-								}
-							})
-							ui.Text(c, iss.Title).FontSize(13).FontWeight(600).TextColor(p.Text).LineHeight(1.38)
-							if len(iss.Labels) > 0 {
-								ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
-									for _, lb := range iss.Labels {
-										ui.Text(c, lb).FontSize(10).FontWeight(530).TextColor(p.TextMuted).
-											Padding(1, 6).Radius(999).Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.5)).SingleLine()
+	listWrap := ui.Column(c.Key("issue-list-body-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+	if nav.InFlight && nav.Direction < 0 && !nav.ReduceMotion {
+		listWrap.Opacity(nav.ListAlpha)
+	}
+	listWrap.Children(func() {
+		ui.Scroll(c.Key("issue-list-scroll")).TrackScroll(listScroll).Grow(1).FillWidth().MinHeight(0).Padding(8, 12, 16, 12).Children(func() {
+			ui.Column(c).FillWidth().Gap(2).Children(func() {
+				for i, item := range filtered {
+					iss := item
+					rowKey := fmt.Sprintf("issue-%d", iss.Number)
+					row := ui.ButtonBase(c.Key(fmt.Sprintf("issue-card-%d", iss.Number))).Label(iss.Title).
+						FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
+						Cursor(ui.CursorPointer)
+					consumePaneNavRestoreRow(navHost, navKey, rowKey, row)
+					applyGlassButtonMotion(row, p, reduceMotion, false)
+					hovered := row.Hovered()
+					if hovered {
+						row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
+							Border(1, floatingDockGlassBorder(p)).
+							Shadow(0, 3, 12, 0, floatingDockGlassShadow(p))
+					} else {
+						row.Border(1, ui.Transparent)
+					}
+					row.Children(func() {
+						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
+							stIc := kubai.CircleAlert()
+							stCol := p.Success
+							if iss.State == "closed" {
+								stIc, stCol = kubai.CircleCheck(), p.Accent
+							}
+							ui.Icon(c, stIc).FontSize(14).TextColor(stCol).Margin(2, 0, 0, 0).Shrink(0)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+									applySharedNavText(
+										ui.Text(c.Key(fmt.Sprintf("issue-row-num-%d", iss.Number)), fmt.Sprintf("#%d", iss.Number)).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine(),
+										wsIssueNumMatch{t.ID, iss.Number}, reduceMotion, instant, kbdFlight,
+									)
+									ui.Spacer(c)
+									if iss.CommentsCount > 0 {
+										ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+											ui.Icon(c, kubai.MessageSquare()).FontSize(10.5).TextColor(p.TextSubtle)
+											ui.Text(c, fmt.Sprint(iss.CommentsCount)).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+										})
 									}
 								})
-							}
-							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-								if iss.Author != "" {
-									ui.Text(c, "@"+iss.Author).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+								applySharedNavText(
+									ui.Text(c.Key(fmt.Sprintf("issue-row-title-%d", iss.Number)), iss.Title).FontSize(13).FontWeight(600).TextColor(p.Text).LineHeight(1.38),
+									wsIssueTitleMatch{t.ID, iss.Number}, reduceMotion, instant, kbdFlight,
+								)
+								if len(iss.Labels) > 0 {
+									ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
+										for _, lb := range iss.Labels {
+											ui.Text(c, lb).FontSize(10).FontWeight(530).TextColor(p.TextMuted).
+												Padding(1, 6).Radius(999).Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.5)).SingleLine()
+										}
+									})
 								}
-								ui.Spacer(c)
-								if rel := ghRelativeTime(iss.UpdatedAt, s.isZH()); rel != "" {
-									ui.Text(c, rel).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-								}
+								ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+									if iss.Author != "" {
+										ui.Text(c, "@"+iss.Author).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+									}
+									ui.Spacer(c)
+									if rel := ghRelativeTime(iss.UpdatedAt, s.isZH()); rel != "" {
+										ui.Text(c, rel).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+									}
+								})
 							})
 						})
+					}).OnClick(func() {
+						markPaneNavDrill(navHost, navKey, rowKey, row.FocusVisible())
+						s.loadGitHubIssueDetail(t.ID, iss.Number, false)
 					})
-				}).OnClick(func() {
-					s.loadGitHubIssueDetail(t.ID, iss.Number, false)
-				})
-				if i < len(filtered)-1 && !hovered {
-					ui.Box(c).FillWidth().Height(1).Margin(0, 10).Background(p.BorderSubtle.Alpha(0.45))
+					if i < len(filtered)-1 && !hovered {
+						ui.Box(c).FillWidth().Height(1).Margin(0, 10).Background(p.BorderSubtle.Alpha(0.45))
+					}
 				}
-			}
+			})
 		})
 	})
 }
 
-func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
+func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot) {
 	detail := pv.gh.issueDetail
 	num := pv.gh.issueSelected
 	bypass := s.ghGlassBypass()
 	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
 	ready := detail != nil && detail.Number == num
+	headerTitle := ""
+	if ready {
+		headerTitle = detail.Title
+	} else {
+		for _, item := range pv.gh.issueList {
+			if item.Number == num {
+				headerTitle = item.Title
+				break
+			}
+		}
+	}
 	chrome := resolveAtelierChrome(p)
 
 	ui.Column(c).Padding(10, 16, 10, 16).Gap(7).Shrink(0).
@@ -1692,6 +1850,10 @@ func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv 
 			backBtn := ui.ButtonBase(c.Key("issue-detail-back")).Label(s.tr("Back to Issue list")).
 				Height(24).Padding(0, 6, 0, 2).Gap(3).Radius(7).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
 			applyGlassButtonMotion(backBtn, p, reduceMotion, false)
+			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+				backBtn.Translate(nav.BackOffsetX, 0).Opacity(nav.BackAlpha)
+			}
+			consumePaneNavFocusBack(navHost, navKey, backBtn)
 			backFg := p.TextMuted
 			if backBtn.Hovered() {
 				backBtn.Background(p.SurfaceHover.Alpha(0.6))
@@ -1701,11 +1863,15 @@ func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv 
 				ui.Icon(c, kubai.ChevronLeft()).FontSize(13.5).TextColor(backFg)
 				ui.Text(c, s.tr("Back to Issues")).FontSize(11.5).FontWeight(540).TextColor(backFg).SingleLine()
 			}).OnClick(func() {
+				markPaneNavBack(navHost, navKey, backBtn.FocusVisible())
 				pv.gh.issueSelected = 0
 				pv.gh.issueMoreMenuOpen = false
 			})
 
-			ui.Text(c, fmt.Sprintf("#%d", num)).Font(p.CodeFont).FontSize(11.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
+			applySharedNavText(
+				ui.Text(c.Key(fmt.Sprintf("issue-det-num-%d", num)), fmt.Sprintf("#%d", num)).Font(p.CodeFont).FontSize(11.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine(),
+				wsIssueNumMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
+			)
 			if ready {
 				lbl := s.tr("Open")
 				bg, fg := p.SuccessSurface.Alpha(0.85), p.Success
@@ -1713,53 +1879,72 @@ func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv 
 					lbl = s.tr("Closed")
 					bg, fg = p.AccentSurface.Alpha(0.85), p.Accent
 				}
-				ui.Text(c, lbl).FontSize(10).FontWeight(620).TextColor(fg).Padding(1.5, 7).Radius(999).Background(bg).SingleLine()
+				stateTxt := ui.Text(c, lbl).FontSize(10).FontWeight(620).TextColor(fg).Padding(1.5, 7).Radius(999).Background(bg).SingleLine()
+				if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+					stateTxt.Opacity(nav.BodyAlpha)
+				}
 			}
 			ui.Spacer(c)
-			if ready && detail.URL != "" {
-				s.ghGhostIconBtn(c, p, "issue-open-url", s.tr("Open on GitHub"), kubai.ExternalLink(), false, false).
-					OnClick(func() { s.openFolderInOS(detail.URL) })
+			utilRow := ui.Row(c.Key(fmt.Sprintf("issue-det-util-%d", num))).Gap(6).AlignItems(ui.Center).Shrink(0)
+			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+				utilRow.Opacity(nav.BodyAlpha)
 			}
-			s.ghGhostIconBtn(c, p, "issue-detail-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.issueDetailLoading).
-				OnClick(func() { s.loadGitHubIssueDetail(t.ID, num, false) })
+			utilRow.Children(func() {
+				if ready && detail.URL != "" {
+					s.ghGhostIconBtn(c, p, "issue-open-url", s.tr("Open on GitHub"), kubai.ExternalLink(), false, false).
+						OnClick(func() { s.openFolderInOS(detail.URL) })
+				}
+				s.ghGhostIconBtn(c, p, "issue-detail-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.issueDetailLoading).
+					OnClick(func() { s.loadGitHubIssueDetail(t.ID, num, false) })
 
-			if ready {
-				moreBtn := s.ghGhostIconBtn(c, p, "issue-more-btn", s.tr("More actions"), kubai.Ellipsis(), pv.gh.issueMoreMenuOpen, false)
-				liquidPopover(c, "issue-more-pop", moreBtn, &pv.gh.issueMoreMenuOpen, overlay.Bottom, p, bypass, func() {
-					ui.Column(c).Width(164).Gap(2).Children(func() {
-						if detail.State == "closed" {
-							r := ui.ButtonBase(c.Key("issue-reopen")).Label(s.tr("Reopen Issue")).
-								FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-							styleGlassOptionRow(r, p, false, r.Hovered())
-							r.Children(func() {
-								ui.Icon(c, kubai.CircleAlert()).FontSize(13).TextColor(p.Success)
-								ui.Text(c, s.tr("Reopen Issue")).FontSize(12).FontWeight(520).TextColor(p.Text)
-							}).OnClick(func() {
-								pv.gh.issueMoreMenuOpen = false
-								s.setGitHubIssueState(t.ID, pv, detail.Number, "reopen")
-							})
-						} else {
-							r := ui.ButtonBase(c.Key("issue-close")).Label(s.tr("Close Issue")).
-								FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-							styleGlassOptionRow(r, p, false, r.Hovered())
-							r.Children(func() {
-								ui.Icon(c, kubai.X()).FontSize(13).TextColor(p.Danger)
-								ui.Text(c, s.tr("Close Issue")).FontSize(12).FontWeight(520).TextColor(p.Danger)
-							}).OnClick(func() {
-								pv.gh.issueMoreMenuOpen = false
-								s.ask(fmt.Sprintf("%s #%d?", s.tr("Close Issue"), detail.Number), func() {
-									s.setGitHubIssueState(t.ID, pv, detail.Number, "close")
+				if ready {
+					moreBtn := s.ghGhostIconBtn(c, p, "issue-more-btn", s.tr("More actions"), kubai.Ellipsis(), pv.gh.issueMoreMenuOpen, false)
+					liquidPopover(c, "issue-more-pop", moreBtn, &pv.gh.issueMoreMenuOpen, overlay.Bottom, p, bypass, func() {
+						ui.Column(c).Width(164).Gap(2).Children(func() {
+							if detail.State == "closed" {
+								r := ui.ButtonBase(c.Key("issue-reopen")).Label(s.tr("Reopen Issue")).
+									FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+								styleGlassOptionRow(r, p, false, r.Hovered())
+								r.Children(func() {
+									ui.Icon(c, kubai.CircleAlert()).FontSize(13).TextColor(p.Success)
+									ui.Text(c, s.tr("Reopen Issue")).FontSize(12).FontWeight(520).TextColor(p.Text)
+								}).OnClick(func() {
+									pv.gh.issueMoreMenuOpen = false
+									s.setGitHubIssueState(t.ID, pv, detail.Number, "reopen")
 								})
-							})
-						}
+							} else {
+								r := ui.ButtonBase(c.Key("issue-close")).Label(s.tr("Close Issue")).
+									FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+								styleGlassOptionRow(r, p, false, r.Hovered())
+								r.Children(func() {
+									ui.Icon(c, kubai.X()).FontSize(13).TextColor(p.Danger)
+									ui.Text(c, s.tr("Close Issue")).FontSize(12).FontWeight(520).TextColor(p.Danger)
+								}).OnClick(func() {
+									pv.gh.issueMoreMenuOpen = false
+									s.ask(fmt.Sprintf("%s #%d?", s.tr("Close Issue"), detail.Number), func() {
+										s.setGitHubIssueState(t.ID, pv, detail.Number, "close")
+									})
+								})
+							}
+						})
 					})
-				})
-			}
+				}
+			})
 		})
 
+		if headerTitle != "" {
+			applySharedNavText(
+				ui.Text(c.Key(fmt.Sprintf("issue-det-title-%d", num)), headerTitle).FontSize(15).FontWeight(650).LetterSpacing(-0.2).TextColor(p.Text).LineHeight(1.36).Selectable(),
+				wsIssueTitleMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
+			)
+		}
+
 		if ready {
-			ui.Text(c, detail.Title).FontSize(15).FontWeight(650).LetterSpacing(-0.2).TextColor(p.Text).LineHeight(1.36).Selectable()
-			ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+			metaRow := ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center)
+			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+				metaRow.Opacity(nav.BodyAlpha)
+			}
+			metaRow.Children(func() {
 				ui.Text(c, "@"+detail.Author).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted)
 				if rel := ghRelativeTime(detail.CreatedAt, s.isZH()); rel != "" {
 					ui.Text(c, "· "+rel).FontSize(11).TextColor(p.TextSubtle)
@@ -1800,8 +1985,21 @@ func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv 
 	dProg, dDir := s.localRevealAnim(c, detailHost, "issue-detail-load-anim", bodyStateKey, bodyRank, 190*time.Millisecond, reduceMotion)
 	detailHost.Children(func() {
 		stage := ui.Column(c.Key("issue-detail-body-stage-" + bodyStateKey)).Grow(1).FillWidth().MinHeight(0)
+		alpha := float32(1)
+		tx, ty := float32(0), float32(0)
+		if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+			alpha *= nav.BodyAlpha
+			tx += nav.BodyOffsetX
+		}
 		if dProg < 0.999 {
-			stage.Translate(0, (1-dProg)*10*dDir).Opacity(0.18 + 0.82*dProg)
+			alpha *= 0.18 + 0.82*dProg
+			ty += (1 - dProg) * 10 * dDir
+		}
+		if tx != 0 || ty != 0 {
+			stage.Translate(tx, ty)
+		}
+		if alpha < 0.999 {
+			stage.Opacity(clamp01(alpha))
 		}
 		stage.Children(func() {
 			if !ready {

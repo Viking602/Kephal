@@ -147,23 +147,84 @@ func (s *desktop) tryAttachTerminal(id string) {
 
 func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool) {
 	pv := s.panel(t.ID)
+	reduceMotion := s.reduceMotion(c)
 	container := ui.Column(c.Key("bottom-"+t.ID)).FillWidth().MinHeight(0).
 		BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder)
 	if !compact {
 		container.Fill()
 	}
 
+	tabKey := "bottom-body-checks"
+	if s.prefs.BottomTab == 1 {
+		tabKey = "bottom-body-terminal"
+	}
+	tabProg, tabDir := s.localRevealAnim(c, container, "bottom-tab-body-"+t.ID, tabKey, s.prefs.BottomTab, 180*time.Millisecond, reduceMotion)
+
 	container.Children(func() {
 		// Terminal Drawer Header Bar
 		ui.Row(c).Height(38).Padding(0, 12).Gap(8).AlignItems(ui.Center).Shrink(0).
 			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).Children(func() {
-			seg := action.Segmented(c.Key("bottom-tabs"), &s.prefs.BottomTab, []string{
+			tabLabels := []string{
 				s.tr("Verification"),
 				s.tr("Terminal"),
-			}, action.SegmentedProps{Size: ltheme.Small})
-			if seg.Changed() && s.prefs.BottomTab == 1 {
-				s.tryAttachTerminal(t.ID)
 			}
+			tabTrack := ui.Row(c.Key("bottom-tabs")).Height(26).Padding(2, 2).Gap(2).Radius(7).
+				AlignItems(ui.Center).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
+			var tabItems []elasticPillItem
+			var tabGlide bool
+			paintBottomPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+				if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+					return
+				}
+				rad := min(float32(5.5), min(pr.W, pr.H)*0.5)
+				pt.Fill(pr, scaleColorAlpha(p.SurfaceRaised, alpha), rad)
+				pt.Stroke(pr, scaleColorAlpha(p.Border, alpha), rad, 1)
+			}
+			tabTrack.Children(func() {
+				for i, lbl := range tabLabels {
+					idx := i
+					active := s.prefs.BottomTab == idx
+					tabKeyID := "checks"
+					if idx == 1 {
+						tabKeyID = "terminal"
+					}
+					btn := ui.ButtonBase(c.Key("bottom-tab-"+tabKeyID)).Label(lbl).
+						Height(22).Padding(0, 9).Radius(5.5).AlignItems(ui.Center).Shrink(0).
+						Cursor(ui.CursorPointer)
+					tabItems = append(tabItems, elasticPillItem{Key: tabKeyID, El: btn})
+					fg := p.TextMuted
+					if active {
+						paintElasticPillFallback(btn, &tabGlide, 0, paintBottomPill)
+						fg = p.Text
+						s.consumeBottomDrawerFocusInside(btn)
+					} else if btn.Hovered() {
+						btn.Background(p.SurfaceHover.Alpha(0.6))
+						fg = p.Text
+					}
+					btn.Children(func() {
+						ui.Text(c, lbl).FontSize(11.5).FontWeight(560).TextColor(fg).SingleLine()
+					}).OnClick(func() {
+						if s.prefs.BottomTab == idx {
+							return
+						}
+						s.prefs.BottomTab = idx
+						if idx == 1 {
+							s.tryAttachTerminal(t.ID)
+						}
+					})
+				}
+			})
+			activeTabKey := "checks"
+			if s.prefs.BottomTab == 1 {
+				activeTabKey = "terminal"
+			}
+			tabSnap := attachElasticPill(tabTrack, "bottom-tabs-"+t.ID, activeTabKey, tabItems, elasticPillOpts{
+				Axis:            elasticPillHorizontal,
+				MaxCrossSqueeze: 0.15,
+				ReduceMotion:    reduceMotion,
+				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+			}, paintBottomPill)
+			tabGlide = tabSnap.Active
 
 			if s.prefs.BottomTab == 1 && pv.terminal != nil {
 				feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeSuccess, Text: s.tr("Attached")}, nil).FontSize(11).AlignSelf(ui.Center)
@@ -199,19 +260,31 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 				if ownsTerminal {
 					closeTip, closeHotkey = s.trPair("Close terminal", "关闭终端"), ""
 				}
-				toolbarIconBtn(c, p, "toggle-checks", closeTip, closeHotkey, kubai.X(), false, false).
-					OnClick(func() {
-						if ownsTerminal {
-							s.closeTerminal(t.ID)
-						}
-						s.prefs.ShowChecks = false
-					})
+				var closeBtn ui.Element
+				closeBtn = toolbarIconBtn(c, p, "toggle-checks", closeTip, closeHotkey, kubai.X(), false, false)
+				closeBtn.OnClick(func() {
+					s.markBottomDrawerClosedByKeyboard(closeBtn.FocusVisible())
+					if ownsTerminal {
+						s.closeTerminal(t.ID)
+					}
+					s.prefs.ShowChecks = false
+				})
 			}
 		})
 
 		if s.prefs.BottomTab == 0 {
 			container.Background(p.Sidebar)
-			s.checkBar(c, p, t)
+			body := ui.Column(c.Key("bottom-checks-body")).Grow(1).FillWidth().MinHeight(0)
+			if tabProg < 0.999 {
+				if reduceMotion {
+					body.Opacity(tabProg)
+				} else {
+					applyDirectionalReveal(body, tabProg, tabDir, true, 14, 0)
+				}
+			}
+			body.Children(func() {
+				s.checkBar(c, p, t)
+			})
 			return
 		}
 
@@ -223,8 +296,16 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 		// Prevent mounting a single terminal view in both the bottom drawer and
 		// the right workspace panel simultaneously (which would fight over PTY resize).
 		if s.prefs.ShowWorkspace && s.page == wsPageTerminal {
-			ui.Column(c.Key("bottom-terminal-docked-right")).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).
-				Background(s.prefs.TerminalAppearance.resolve(p).backdrop).Children(func() {
+			reclaim := ui.Column(c.Key("bottom-terminal-docked-right")).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).
+				Background(s.prefs.TerminalAppearance.resolve(p).backdrop)
+			if tabProg < 0.999 {
+				if reduceMotion {
+					reclaim.Opacity(tabProg)
+				} else {
+					applyDirectionalReveal(reclaim, tabProg, tabDir, true, 14, 0)
+				}
+			}
+			reclaim.Children(func() {
 				ui.Icon(c, kubai.SquareTerminal()).FontSize(20).TextColor(p.TextSubtle)
 				ui.Text(c, s.tr("Terminal is open in the right panel.")).FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
 				lobeBtn(c, p, "bottom-terminal-reclaim", s.tr("Move to bottom"), btnOpts{
@@ -238,7 +319,17 @@ func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool
 			return
 		}
 
-		s.terminalBody(c, p, t, pv, "terminal-view", compact, terminalWorkspace)
+		termWrap := ui.Column(c.Key("bottom-terminal-body")).Grow(1).FillWidth().MinHeight(0)
+		if tabProg < 0.999 {
+			if reduceMotion || pv.terminal != nil {
+				termWrap.Opacity(tabProg)
+			} else {
+				applyDirectionalReveal(termWrap, tabProg, tabDir, true, 14, 0)
+			}
+		}
+		termWrap.Children(func() {
+			s.terminalBody(c, p, t, pv, "terminal-view", compact, terminalWorkspace)
+		})
 	})
 }
 

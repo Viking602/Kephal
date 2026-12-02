@@ -30,6 +30,7 @@ type messageLaunch struct {
 	hasOrigin       bool
 	hasTarget       bool
 	liveProg        float32
+	reduceMotion    bool
 }
 
 type messageLaunchOpts struct {
@@ -45,8 +46,9 @@ type messageLaunchOpts struct {
 }
 
 type queuePromoteAnim struct {
-	startedAt time.Time
-	fromQueue bool
+	startedAt    time.Time
+	fromQueue    bool
+	reduceMotion bool
 }
 
 type composerDraftEditor struct {
@@ -239,7 +241,7 @@ func (v *sessionView) animateSentBubble(c *ui.Context, bubble ui.Element, match 
 		duration = mediaLaunchDuration
 		fadeDur = mediaFadeDuration
 	}
-	reduce := c.Preferences().ReduceMotion
+	reduce := c.Preferences().ReduceMotion || launch.reduceMotion
 	if reduce {
 		duration = messageFadeDuration
 		fadeDur = messageFadeDuration
@@ -346,6 +348,12 @@ func (s *desktop) syncQueuePromotions(c *ui.Context, v *sessionView, queued []do
 	if v == nil {
 		return
 	}
+	v.sentMessage.reduceMotion = reduceMotion
+	for _, anim := range v.queuePromotions {
+		if anim != nil {
+			anim.reduceMotion = reduceMotion
+		}
+	}
 	now := c.Now()
 	if len(queued) > 0 {
 		if v.seenQueuedRuns == nil {
@@ -414,7 +422,7 @@ func (s *desktop) syncQueuePromotions(c *ui.Context, v *sessionView, queued []do
 			if v.queuePromotions == nil {
 				v.queuePromotions = make(map[string]*queuePromoteAnim, 4)
 			}
-			v.queuePromotions[e.RunID] = &queuePromoteAnim{fromQueue: true}
+			v.queuePromotions[e.RunID] = &queuePromoteAnim{fromQueue: true, reduceMotion: reduceMotion}
 			if !reduceMotion {
 				c.AnimationFrame()
 			}
@@ -429,7 +437,7 @@ func (s *desktop) syncQueuePromotions(c *ui.Context, v *sessionView, queued []do
 			if v.queuePromotions == nil {
 				v.queuePromotions = make(map[string]*queuePromoteAnim, 4)
 			}
-			v.queuePromotions[e.ID] = &queuePromoteAnim{fromQueue: true}
+			v.queuePromotions[e.ID] = &queuePromoteAnim{fromQueue: true, reduceMotion: reduceMotion}
 			if !reduceMotion {
 				c.AnimationFrame()
 			}
@@ -450,7 +458,7 @@ func (v *sessionView) animateQueuePromotion(c *ui.Context, bubble ui.Element, ke
 	if anim.startedAt.IsZero() {
 		anim.startedAt = c.Now()
 	}
-	reduce := c.Preferences().ReduceMotion
+	reduce := c.Preferences().ReduceMotion || anim.reduceMotion
 	dur := queuePromoteDuration
 	if reduce {
 		dur = messageFadeDuration

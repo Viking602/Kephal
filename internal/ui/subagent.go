@@ -1406,9 +1406,11 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 	shortRole := subagentShortPath(info)
 	snippet := s.subagentCompactSnippet(info)
 
+	s.syncSubagentPanelOpenState(s.subagentPanelOpen)
 	rowBtn := ui.ButtonBase(c.Key("sub-grow-"+item.ID)).Label(displayName).
 		FillWidth().MinHeight(30).Padding(3, 8, 3, 7).Gap(7).Radius(7).
 		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+	s.consumeSubagentRestoreRow(item.ID, rowBtn)
 	if viewing {
 		rowBtn.Background(panelAcc.Alpha(0.10)).Border(1, panelAcc.Alpha(0.28))
 	} else if rowBtn.Hovered() {
@@ -1421,10 +1423,13 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 		}
 	}
 
+	var avWrap, titleEl ui.Element
 	rowBtn.Children(func() {
-		v1SubagentAvatar(c, p, "sub-g-av-"+item.ID, execAgent, info, 19, reduceMotion)
+		avWrap = ui.Box(c).Shrink(0).Children(func() {
+			v1SubagentAvatar(c, p, "sub-g-av-"+item.ID, execAgent, info, 19, reduceMotion)
+		})
 
-		ui.Text(c, displayName).FontSize(12.5).FontWeight(590).TextColor(p.Text).
+		titleEl = ui.Text(c, displayName).FontSize(12.5).FontWeight(590).TextColor(p.Text).
 			SingleLine().Ellipsis("…").MaxWidth(210).Shrink(0)
 
 		if shortRole != "" {
@@ -1511,6 +1516,7 @@ func (s *desktop) subagentCompactRow(c *ui.Context, p palette, t domain.Thread, 
 			}
 		})
 	}).OnClick(func() {
+		s.recordSubagentCardOrigin(item.ID, rowBtn.Bounds(), avWrap.Bounds(), titleEl.Bounds(), rowBtn.FocusVisible())
 		s.selectedSubagentID = item.ID
 		s.subagentPanelOpen = true
 	})
@@ -1957,6 +1963,7 @@ func (s *desktop) locateSubagentInTimeline(t domain.Thread, v *sessionView, entr
 //  4. Frosted Glass Hero Identity Card with structured spec badges & live shimmer hairline
 //  5. Full-height content-first reading body with final prose first and frosted glass accordions below.
 func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *sessionView, compactDrawer bool) {
+	s.syncSubagentPanelOpenState(true)
 	items, _ := s.threadSubagents(t)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	chrome := resolveAtelierChrome(p)
@@ -2004,8 +2011,31 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 	}
 
 	// Stack layout matching workspace(): content scrolls cleanly underneath the 42px floating frosted header.
-	ui.Box(c.Key("subagent-panel-"+t.ID)).Fill().Grow(1).MinWidth(0).MinHeight(0).
-		Background(ui.Transparent).Children(func() {
+	type subagentTabNavState struct {
+		lastSelectedID    string
+		lastFilterAgent   string
+		lastPointerTarget string
+	}
+	panelRoot := ui.Box(c.Key("subagent-panel-"+t.ID)).Fill().Grow(1).MinWidth(0).MinHeight(0).
+		Background(ui.Transparent)
+	navSt := ui.Local(panelRoot, "sub-tab-nav", func() subagentTabNavState {
+		return subagentTabNavState{
+			lastSelectedID:  s.selectedSubagentID,
+			lastFilterAgent: s.subagentFilterAgent,
+		}
+	})
+	subTabKeyboardTriggered := false
+	if s.subagentFilterAgent != navSt.lastFilterAgent {
+		navSt.lastFilterAgent = s.subagentFilterAgent
+		navSt.lastSelectedID = s.selectedSubagentID
+	} else if s.selectedSubagentID != navSt.lastSelectedID {
+		if navSt.lastSelectedID != "" && navSt.lastPointerTarget != s.selectedSubagentID {
+			subTabKeyboardTriggered = true
+		}
+		navSt.lastSelectedID = s.selectedSubagentID
+	}
+
+	panelRoot.Children(func() {
 		bodyCol := ui.Column(c.Key("sub-panel-body-"+t.ID)).Fill().MinWidth(0).MinHeight(0).
 			Padding(42, 0, 0, 0)
 		bodyCol.Children(func() {
@@ -2018,27 +2048,36 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 				return
 			}
 
-			// ── 2. Executor Filter Strip (single-row Liquid Glass chips, when >=6 subagents) ──
+			// ── 2. Executor Filter Strip (single-row Liquid Glass chips with shared elastic pill, when >=6 subagents) ──
 			if len(items) >= 6 {
 				ui.ScrollHorizontal(c.Key("sub-filter-scroll-" + t.ID)).Scrollbars(false).FillWidth().Shrink(0).Children(func() {
-					ui.Row(c).Padding(8, 14, 2, 14).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+					filterTrack := ui.Row(c.Key("sub-filter-track-"+t.ID)).Padding(8, 14, 2, 14).Gap(5).AlignItems(ui.Center).Shrink(0)
+					var filterItems []elasticPillItem
+					var filterGlide bool
+					activeTint := p.Accent
+					if s.subagentFilterAgent != "" {
+						activeTint = agentColors(s.subagentFilterAgent, p.Dark).Acc
+					}
+					paintFilterPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+						paintLiquidElasticPill(pt, p, pr, 999, activeTint.Alpha(0.45), floatingDockGlassShadow(p), 5, bypassGlass, alpha)
+					}
+					filterTrack.Children(func() {
 						filterChip := func(id, label string, count int, tint ui.Color, showLogo bool) {
 							active := s.subagentFilterAgent == id
 							btn := ui.ButtonBase(c.Key("sub-filter-"+id)).Label(label).
 								Height(24).Padding(0, 8.5, 0, 7.5).Gap(4.5).Radius(999).AlignItems(ui.Center).Shrink(0).
-								Cursor(ui.CursorPointer)
+								Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 							applyGlassButtonMotion(btn, p, reduceMotion, false)
+							filterItems = append(filterItems, elasticPillItem{Key: id, El: btn})
 							fg := p.TextMuted
 							if active {
-								btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
-									Border(1, tint.Alpha(0.45)).
-									Shadow(0, 1, 5, 0, floatingDockGlassShadow(p))
+								paintElasticPillFallback(btn, &filterGlide, 0, paintFilterPill)
 								fg = p.Text
 							} else if btn.Hovered() {
-								btn.Background(p.SurfaceHover.Alpha(0.65)).Border(1, ui.Transparent)
+								btn.Background(p.SurfaceHover.Alpha(0.65))
 								fg = p.Text
 							} else {
-								btn.Background(settingsGlassTint(p, 0.36, 0.22)).Border(1, ui.Transparent)
+								btn.Background(settingsGlassTint(p, 0.36, 0.22))
 							}
 							btn.Children(func() {
 								if showLogo {
@@ -2059,10 +2098,17 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 							}
 						}
 					})
+					filterSnap := attachElasticPill(filterTrack, "sub-filter-"+t.ID, s.subagentFilterAgent, filterItems, elasticPillOpts{
+						Axis:            elasticPillHorizontal,
+						MaxCrossSqueeze: 0.15,
+						ReduceMotion:    reduceMotion,
+						Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+					}, paintFilterPill)
+					filterGlide = filterSnap.Active
 				})
 			}
 
-			// ── 3. Single-Row Liquid Glass Tab Switcher ──
+			// ── 3. Single-Row Liquid Glass Tab Switcher (shared elastic pill across scrollable tabs) ──
 			if len(filtered) > 1 {
 				topPad := float32(8)
 				if len(items) >= 6 {
@@ -2071,25 +2117,28 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 				ui.Box(c).FillWidth().Shrink(0).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
 					ui.ScrollHorizontal(c.Key("sub-tabs-scroll-" + t.ID)).Scrollbars(false).FillWidth().Children(func() {
-						ui.Row(c).Padding(topPad, 14, 8, 14).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						tabTrack := ui.Row(c.Key("sub-tabs-track-"+t.ID)).Padding(topPad, 14, 8, 14).Gap(5).AlignItems(ui.Center).Shrink(0)
+						var tabItems []elasticPillItem
+						var tabGlide bool
+						paintTabPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+							paintLiquidElasticPill(pt, p, pr, 8.5, floatingDockGlassBorder(p), floatingDockGlassShadow(p), 6, bypassGlass, alpha)
+						}
+						tabTrack.Children(func() {
 							for _, it := range filtered {
 								tabItem := it
 								isSel := activeIdx >= 0 && filtered[activeIdx].Entry.ID == tabItem.Entry.ID
 								tab := ui.ButtonBase(c.Key("sub-tab-"+tabItem.Entry.ID)).Label(subagentDisplayName(tabItem.Info)).
 									Height(28).Padding(0, 9, 0, 7).Gap(5.5).Radius(8.5).AlignItems(ui.Center).Shrink(0).
-									Cursor(ui.CursorPointer)
+									Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 								applyGlassButtonMotion(tab, p, reduceMotion, false)
+								tabItems = append(tabItems, elasticPillItem{Key: tabItem.Entry.ID, El: tab})
 								fg := p.TextMuted
 								if isSel {
-									tab.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypassGlass)).
-										Border(1, floatingDockGlassBorder(p)).
-										Shadow(0, 1, 6, 0, floatingDockGlassShadow(p))
+									paintElasticPillFallback(tab, &tabGlide, 0, paintTabPill)
 									fg = p.Text
 								} else if tab.Hovered() {
-									tab.Background(p.SurfaceHover.Alpha(0.55)).Border(1, ui.Transparent)
+									tab.Background(p.SurfaceHover.Alpha(0.55))
 									fg = p.Text
-								} else {
-									tab.Border(1, ui.Transparent)
 								}
 								dotCol := p.OkText
 								switch {
@@ -2109,10 +2158,23 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 									}
 									ui.Text(c, truncateInline(subagentDisplayName(tabItem.Info), 18)).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
 								}).OnClick(func() {
+									navSt.lastPointerTarget = tabItem.Entry.ID
 									s.selectedSubagentID = tabItem.Entry.ID
 								})
 							}
 						})
+						activeTabKey := ""
+						if activeIdx >= 0 {
+							activeTabKey = filtered[activeIdx].Entry.ID
+						}
+						tabSnap := attachElasticPill(tabTrack, "sub-tabs-"+t.ID, activeTabKey, tabItems, elasticPillOpts{
+							Axis:              elasticPillHorizontal,
+							MaxCrossSqueeze:   0.15,
+							ReduceMotion:      reduceMotion,
+							Instant:           p.Transition.Duration < 0 || s.themeWave.active,
+							KeyboardTriggered: subTabKeyboardTriggered,
+						}, paintTabPill)
+						tabGlide = tabSnap.Active
 					})
 				})
 			}
@@ -2126,7 +2188,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 			dur := entryDuration(item.Entry, now, info.IsRunning)
 			stepsCount := max(info.ChildCount, len(info.ChildSteps))
 
-			// ── 4. Frosted Glass Hero Identity Card ──
+			// ── 4. Frosted Glass Hero Identity Card + Reading Body (slides from selected tab's side) ──
 			idCardBorder := settingsGlassCardBorder(p)
 			if info.IsRunning {
 				idCardBorder = p.RunAccent.Alpha(0.32)
@@ -2151,124 +2213,138 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 			}
 			hasSpecBadges := modelTxt != "" || info.ReadOnly || item.IsCross || info.Workspace != ""
 
-			ui.Box(c).FillWidth().Padding(heroTopPad, 14, 4, 14).Shrink(0).Children(func() {
-				ui.Column(c.Key("sub-panel-id-"+item.Entry.ID)).FillWidth().
-					Padding(12, 12).Gap(9).Radius(12).Clip().
-					Material(settingsGlassCardMaterial(p)).
-					Border(1, idCardBorder).Children(func() {
-					// Row 1: Avatar + Title/Path + Status & Telemetry + Copy Button
-					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-						v1SubagentAvatar(c, p, "sub-panel-av-"+item.Entry.ID, item.Spec.Executor, info, 34, reduceMotion)
-
-						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-								ui.Text(c, subagentDisplayName(info)).FontSize(14.5).FontWeight(650).
-									LetterSpacing(-0.15).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-								if sp := subagentShortPath(info); sp != "" {
-									ui.Text(c, truncateInline(sp, 24)).FontSize(11.5).TextColor(p.TextSubtle).
-										SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-								}
-							})
-
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-								var stLbl string
-								var stFg, stBg ui.Color
-								switch {
-								case info.IsRunning:
-									stLbl, stFg, stBg = s.tr("Running"), p.RunAccent, p.RunAccent.Alpha(0.14)
-								case info.IsError:
-									stLbl, stFg, stBg = s.tr("Failed"), p.FailAccent, p.FailAccent.Alpha(0.14)
-								case info.IsInterrupted:
-									stLbl, stFg, stBg = s.tr("Stopped"), p.TextSubtle, p.SurfaceHover
-								default:
-									stLbl, stFg, stBg = s.tr("Done"), p.OkText, p.OkText.Alpha(0.13)
-								}
-								ui.Row(c).Height(19).Padding(0, 7).Gap(4.5).Radius(999).AlignItems(ui.Center).
-									Background(stBg).Shrink(0).Children(func() {
-									if info.IsRunning {
-										ui.Box(c).Size(5.5, 5.5).Radius(3).Background(stFg).Shrink(0)
-									}
-									ui.Text(c, stLbl).FontSize(10.5).FontWeight(600).TextColor(stFg).SingleLine()
+			detailDur := 190 * time.Millisecond
+			if subTabKeyboardTriggered {
+				detailDur = 135 * time.Millisecond
+			}
+			detailHost := ui.Column(c.Key("sub-detail-host-" + t.ID)).Grow(1).FillWidth().MinHeight(0).Clip()
+			detailHost.Children(func() {
+				detailStage := ui.Column(c.Key("sub-detail-stage-" + t.ID + "-" + item.Entry.ID)).Grow(1).FillWidth().MinHeight(0)
+				var heroCard, heroAvWrap, heroTitleEl, specStrip, bodyScroll ui.Element
+				detailStage.Children(func() {
+					ui.Box(c).FillWidth().Padding(heroTopPad, 14, 4, 14).Shrink(0).Children(func() {
+						heroCard = ui.Column(c.Key("sub-panel-id-"+item.Entry.ID)).FillWidth().
+							Padding(12, 12).Gap(9).Radius(12).Clip().
+							Material(settingsGlassCardMaterial(p)).
+							Border(1, idCardBorder)
+						heroCard.Children(func() {
+							// Row 1: Avatar + Title/Path + Status & Telemetry + Copy Button
+							ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+								heroAvWrap = ui.Box(c).Shrink(0).Children(func() {
+									v1SubagentAvatar(c, p, "sub-panel-av-"+item.Entry.ID, item.Spec.Executor, info, 34, reduceMotion)
 								})
 
-								if dur >= time.Second {
-									ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
-										ui.Icon(c, kubai.Clock()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-										ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
-											FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+								ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+										heroTitleEl = ui.Text(c, subagentDisplayName(info)).FontSize(14.5).FontWeight(650).
+											LetterSpacing(-0.15).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+										if sp := subagentShortPath(info); sp != "" {
+											ui.Text(c, truncateInline(sp, 24)).FontSize(11.5).TextColor(p.TextSubtle).
+												SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+										}
 									})
-								}
-								if stepsCount > 0 {
-									stNumLbl := fmt.Sprintf("%d 步", stepsCount)
-									if !zh {
-										stNumLbl = fmt.Sprintf("%d steps", stepsCount)
-									}
-									ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
-										ui.Icon(c, kubai.Layers()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-										ui.Text(c, stNumLbl).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-									})
-								}
-							})
-						})
 
-						if copyPayload != "" {
-							ui.Box(c).Shrink(0).Children(func() {
-								action.CopyButton(c.Key("sub-panel-copy-"+item.Entry.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+										var stLbl string
+										var stFg, stBg ui.Color
+										switch {
+										case info.IsRunning:
+											stLbl, stFg, stBg = s.tr("Running"), p.RunAccent, p.RunAccent.Alpha(0.14)
+										case info.IsError:
+											stLbl, stFg, stBg = s.tr("Failed"), p.FailAccent, p.FailAccent.Alpha(0.14)
+										case info.IsInterrupted:
+											stLbl, stFg, stBg = s.tr("Stopped"), p.TextSubtle, p.SurfaceHover
+										default:
+											stLbl, stFg, stBg = s.tr("Done"), p.OkText, p.OkText.Alpha(0.13)
+										}
+										ui.Row(c).Height(19).Padding(0, 7).Gap(4.5).Radius(999).AlignItems(ui.Center).
+											Background(stBg).Shrink(0).Children(func() {
+											if info.IsRunning {
+												ui.Box(c).Size(5.5, 5.5).Radius(3).Background(stFg).Shrink(0)
+											}
+											ui.Text(c, stLbl).FontSize(10.5).FontWeight(600).TextColor(stFg).SingleLine()
+										})
+
+										if dur >= time.Second {
+											ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
+												ui.Icon(c, kubai.Clock()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+												ui.Text(c, fmtTraceDur(dur, zh)).Font(p.CodeFont).FontFeatures("tnum").
+													FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+											})
+										}
+										if stepsCount > 0 {
+											stNumLbl := fmt.Sprintf("%d 步", stepsCount)
+											if !zh {
+												stNumLbl = fmt.Sprintf("%d steps", stepsCount)
+											}
+											ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
+												ui.Icon(c, kubai.Layers()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+												ui.Text(c, stNumLbl).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+											})
+										}
+									})
+								})
+
+								if copyPayload != "" {
+									ui.Box(c).Shrink(0).Children(func() {
+										action.CopyButton(c.Key("sub-panel-copy-"+item.Entry.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
+									})
+								}
 							})
-						}
+
+							// Row 2: Structured Spec Badges Strip (model/effort, read-only, cross-agent delegation, workspace)
+							if hasSpecBadges {
+								specStrip = ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center)
+								specStrip.Children(func() {
+									if modelTxt != "" {
+										ui.Row(c).Height(21).Padding(0, 7).Gap(4.5).Radius(6.5).AlignItems(ui.Center).
+											Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.55)).Shrink(0).Children(func() {
+											runtimeLogoTinted(c, item.Spec.Executor, 10.5, execSpec.LogoMono)
+											ui.Text(c, modelTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+										})
+									}
+									if info.ReadOnly {
+										roLbl := "Read-only"
+										if zh {
+											roLbl = "只读"
+										}
+										ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
+											Background(p.InfoSurface).Border(1, p.Info.Alpha(0.24)).Shrink(0).Children(func() {
+											ui.Icon(c, kubai.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.Info).Shrink(0)
+											ui.Text(c, roLbl).FontSize(10.5).FontWeight(560).TextColor(p.Info).SingleLine()
+										})
+									}
+									if item.IsCross {
+										crossLbl := fmt.Sprintf("由 %s 委派", orbAgentShortName(item.ParentID))
+										if !zh {
+											crossLbl = fmt.Sprintf("from %s", orbAgentShortName(item.ParentID))
+										}
+										ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
+											Background(execSpec.Acc.Alpha(0.12)).Border(1, execSpec.Acc.Alpha(0.26)).Shrink(0).Children(func() {
+											runtimeLogoTinted(c, item.Spec.Executor, 10.5, execSpec.LogoMono)
+											ui.Text(c, crossLbl).FontSize(10.5).FontWeight(560).TextColor(execSpec.Acc).SingleLine()
+										})
+									}
+									if info.Workspace != "" {
+										ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
+											Background(p.Surface.Alpha(0.45)).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
+											ui.Icon(c, kubai.GitBranch()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+											ui.Text(c, info.Workspace).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+										})
+									}
+								})
+							}
+
+							// Live shimmer hairline along card bottom while executing (0 FPS when idle).
+							if info.IsRunning {
+								wsShimmerBar(c, p, "sub-panel-shimmer-"+item.Entry.ID, reduceMotion)
+							}
+						})
 					})
 
-					// Row 2: Structured Spec Badges Strip (model/effort, read-only, cross-agent delegation, workspace)
-					if hasSpecBadges {
-						ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
-							if modelTxt != "" {
-								ui.Row(c).Height(21).Padding(0, 7).Gap(4.5).Radius(6.5).AlignItems(ui.Center).
-									Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.55)).Shrink(0).Children(func() {
-									runtimeLogoTinted(c, item.Spec.Executor, 10.5, execSpec.LogoMono)
-									ui.Text(c, modelTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
-								})
-							}
-							if info.ReadOnly {
-								roLbl := "Read-only"
-								if zh {
-									roLbl = "只读"
-								}
-								ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
-									Background(p.InfoSurface).Border(1, p.Info.Alpha(0.24)).Shrink(0).Children(func() {
-									ui.Icon(c, kubai.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.Info).Shrink(0)
-									ui.Text(c, roLbl).FontSize(10.5).FontWeight(560).TextColor(p.Info).SingleLine()
-								})
-							}
-							if item.IsCross {
-								crossLbl := fmt.Sprintf("由 %s 委派", orbAgentShortName(item.ParentID))
-								if !zh {
-									crossLbl = fmt.Sprintf("from %s", orbAgentShortName(item.ParentID))
-								}
-								ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
-									Background(execSpec.Acc.Alpha(0.12)).Border(1, execSpec.Acc.Alpha(0.26)).Shrink(0).Children(func() {
-									runtimeLogoTinted(c, item.Spec.Executor, 10.5, execSpec.LogoMono)
-									ui.Text(c, crossLbl).FontSize(10.5).FontWeight(560).TextColor(execSpec.Acc).SingleLine()
-								})
-							}
-							if info.Workspace != "" {
-								ui.Row(c).Height(21).Padding(0, 6.5).Gap(4).Radius(6.5).AlignItems(ui.Center).
-									Background(p.Surface.Alpha(0.45)).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
-									ui.Icon(c, kubai.GitBranch()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-									ui.Text(c, info.Workspace).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
-								})
-							}
-						})
-					}
-
-					// Live shimmer hairline along card bottom while executing (0 FPS when idle).
-					if info.IsRunning {
-						wsShimmerBar(c, p, "sub-panel-shimmer-"+item.Entry.ID, reduceMotion)
-					}
-				})
-			})
-
-			// ── 5. Content-First Full-Height Reading Body ──
-			ui.Scroll(c.Key("sub-panel-scroll-" + t.ID + "-" + item.Entry.ID)).Grow(1).MinHeight(0).FillWidth().Children(func() {
+					// ── 5. Content-First Full-Height Reading Body ──
+					bodyScroll = ui.Scroll(c.Key("sub-panel-scroll-" + t.ID + "-" + item.Entry.ID)).Grow(1).MinHeight(0).FillWidth()
+					bodyScroll.Children(func() {
 				ui.Column(c).FillWidth().Padding(12, 16, 22, 16).Gap(14).Children(func() {
 					hasProse := strings.TrimSpace(info.Output) != ""
 
@@ -2457,6 +2533,26 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 					}
 				})
 			})
+				})
+				heroSnap := s.evalSubagentHeroExpand(c, panelRoot, heroCard, heroAvWrap, heroTitleEl, item.Entry.ID, reduceMotion)
+				if heroSnap.InFlight {
+					s.localRevealAnim(c, detailHost, "sub-detail-tab-anim", item.Entry.ID, activeIdx, detailDur, true)
+					rmSt := ui.Local(detailHost, "sub-detail-tab-anim-rm-fade", func() tabContentFadeState { return tabContentFadeState{key: item.Entry.ID} })
+					rmSt.key = item.Entry.ID
+					if heroSnap.ReduceMotion {
+						detailStage.Opacity(heroSnap.StageAlpha)
+					} else {
+						if specStrip != (ui.Element{}) {
+							specStrip.Opacity(heroSnap.BodyAlpha)
+						}
+						if bodyScroll != (ui.Element{}) {
+							bodyScroll.Opacity(heroSnap.BodyAlpha)
+						}
+					}
+				} else {
+					s.applyTabContentReveal(c, detailHost, detailStage, "sub-detail-tab-anim", item.Entry.ID, activeIdx, detailDur, 14, true, reduceMotion)
+				}
+			})
 		})
 
 		// ── 1. Floating 42px Frosted Glass Top Dock Bar (1:1 parity with workspace-dock-bar) ──
@@ -2501,7 +2597,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 
 			ui.Spacer(c)
 
-			glassIconBtn := func(key, label, tip string, ic *ui.SVG, onClick func()) {
+			glassIconBtn := func(key, label, tip string, ic *ui.SVG, onClick func()) ui.Element {
 				b := ui.ButtonBase(c.Key(key)).Label(label).
 					Size(26, 26).Radius(7.5).Center().Shrink(0).Cursor(ui.CursorPointer)
 				applyGlassButtonMotion(b, p, reduceMotion, true)
@@ -2516,9 +2612,10 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 				b.Children(func() {
 					ui.Icon(c, ic).Size(13, 13).FontSize(13).TextColor(fg)
 				}).OnClick(onClick)
-				if tip != "" {
+				if tip != "" && !b.Focused() {
 					overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
 				}
+				return b
 			}
 
 			if len(filtered) > 1 {
@@ -2547,12 +2644,14 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 					Border(1, liquidGlassBorder(p).Alpha(0.55)).Shrink(0).Children(func() {
 					pagerBtn("sub-panel-prev", prevTip, kubai.ChevronLeft(), func() {
 						s.cycleSubagentPanelTab(t, -1)
+						navSt.lastPointerTarget = s.selectedSubagentID
 					})
 					ui.Text(c, fmt.Sprintf("%d/%d", activeIdx+1, len(filtered))).
 						Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).
 						Padding(0, 3).SingleLine()
 					pagerBtn("sub-panel-next", nextTip, kubai.ChevronRight(), func() {
 						s.cycleSubagentPanelTab(t, 1)
+						navSt.lastPointerTarget = s.selectedSubagentID
 					})
 				})
 			}
@@ -2569,9 +2668,12 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 			}
 
 			closeTip := s.tr("Close") + " (Esc)"
-			glassIconBtn("close-subagent-panel", s.tr("Close"), closeTip, kubai.X(), func() {
+			var closeBtn ui.Element
+			closeBtn = glassIconBtn("close-subagent-panel", s.tr("Close"), closeTip, kubai.X(), func() {
+				s.markSubagentPanelClosedByKeyboard(closeBtn.FocusVisible())
 				s.subagentPanelOpen = false
 			})
+			s.consumeSubagentFocusClose(closeBtn)
 		})
 	})
 }

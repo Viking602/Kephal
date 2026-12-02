@@ -854,7 +854,9 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 					s.wsTabScroll.X = math.MaxFloat32
 				}
 			})
-			overlay.Tooltip(c, expBtn, expTip, overlay.TooltipProps{})
+			if !expBtn.Focused() {
+				overlay.Tooltip(c, expBtn, expTip, overlay.TooltipProps{})
+			}
 
 			closeTip, closeHotkey := s.tr("Hide workspace"), "mod+\\"
 			terminalActive := s.page == wsPageTerminal
@@ -1162,41 +1164,62 @@ func (s *desktop) loadFiles(id, dir string) {
 	}()
 }
 
+type (
+	wsFileIconMatch    struct{ threadID, path string }
+	wsFileTitleMatch   struct{ threadID, path string }
+	wsFolderTitleMatch struct{ threadID, path string }
+	wsDiffIconMatch    struct{ threadID, path string }
+	wsDiffTitleMatch   struct{ threadID, path string }
+)
+
+func normWsNavPath(p string) string {
+	cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(p), `\`, `/`))
+	if cleaned == "" || cleaned == "." || cleaned == "/" {
+		return "."
+	}
+	return strings.TrimPrefix(cleaned, "./")
+}
+
+func wsNavFolderDepth(normDir string) int {
+	if normDir == "" || normDir == "." {
+		return 0
+	}
+	return strings.Count(normDir, "/") + 1
+}
+
 func (s *desktop) filePanel(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
 	isEditor := pv.edit != nil || pv.file.Binary
 	isOpening := !isEditor && pv.busy && pv.requestFile != ""
 	reduceMotion := s.reduceMotion(c)
-	rank := 0
-	viewKey := "list"
+	normDir := normWsNavPath(pv.dir)
+	depth := wsNavFolderDepth(normDir)
+	viewKey := "dir:" + normDir
 	if isEditor {
-		rank = 1
-		viewKey = "edit:" + pv.file.Path
+		depth++
+		viewKey = "edit:" + normWsNavPath(pv.file.Path)
 	} else if isOpening {
-		rank = 1
-		viewKey = "opening:" + pv.requestFile
+		depth++
+		viewKey = "edit:" + normWsNavPath(pv.requestFile)
 	}
-	host := ui.Column(c.Key("ws-file-host")).Grow(1).FillWidth().MinHeight(0).Clip()
-	prog, dir := s.localRevealAnim(c, host, "ws-file-view-anim", viewKey, rank, 195*time.Millisecond, reduceMotion)
+	navKey := "ws-file-nav-" + t.ID
+	host := ui.Column(c.Key("ws-file-host-" + t.ID)).Grow(1).FillWidth().MinHeight(0).Clip()
+	nav := s.evalPaneNavTransition(c, host, navKey, viewKey, depth, reduceMotion)
 	host.Children(func() {
-		stage := ui.Column(c.Key("ws-file-stage-" + viewKey)).Grow(1).FillWidth().MinHeight(0)
-		if prog < 0.999 {
-			stage.Translate((1-prog)*16*dir, 0).Opacity(0.18 + 0.82*prog)
+		stage := ui.Column(c.Key("ws-file-stage-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+		if nav.ReduceMotion && nav.InFlight {
+			stage.Opacity(nav.StageAlpha)
 		}
 		stage.Children(func() {
-			if isEditor {
-				s.fileEditor(c, p, t, pv)
+			if isEditor || isOpening {
+				s.fileEditor(c, p, t, pv, host, navKey, nav, isOpening)
 				return
 			}
-			if isOpening {
-				s.wsDetailLoadingView(c, p, "file-open-loading", s.tr("Loading file…"))
-				return
-			}
-			s.fileListView(c, p, t, pv)
+			s.fileListView(c, p, t, pv, host, navKey, nav)
 		})
 	})
 }
 
-func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
+func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot) {
 	// Build clickable breadcrumb segments
 	cleanDir := strings.Trim(strings.ReplaceAll(pv.dir, `\`, `/`), "/")
 	var crumbs []struct{ label, path string }
@@ -1229,13 +1252,16 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 	}
 
 	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
 	ui.Column(c).Shrink(0).Padding(0, 0, 8, 0).Gap(7).Children(func() {
 		workspaceToolbar(c.Key("ws-file-list-header"), p).Children(func() {
-			sidebarIconBtn(c, p, "file-up", s.tr("Parent folder"), "", kubai.ChevronLeft(), false, len(crumbs) == 1).
-				OnClick(func() {
-					pv.fileFilter = ""
-					s.loadFiles(t.ID, path.Dir(pv.dir))
-				})
+			upBtn := sidebarIconBtn(c, p, "file-up", s.tr("Parent folder"), "", kubai.ChevronLeft(), false, len(crumbs) == 1)
+			upBtn.OnClick(func() {
+				markPaneNavBack(navHost, navKey, upBtn.FocusVisible())
+				pv.fileFilter = ""
+				s.loadFiles(t.ID, path.Dir(pv.dir))
+			})
 
 			// Keep the current folder visible as the ancestor trail contracts.
 			last := len(crumbs) - 1
@@ -1250,7 +1276,9 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 							if i > 0 {
 								ui.Icon(c, kubai.ChevronRight()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 							}
-							cb := ui.ButtonBase(c.Key("crumb-"+cr.path)).Label(cr.label).
+							crPath := cr.path
+							crNorm := normWsNavPath(crPath)
+							cb := ui.ButtonBase(c.Key("crumb-"+crPath)).Label(cr.label).
 								Height(22).Shrink(1).MinWidth(0).Padding(0, 3).Radius(6).
 								Border(1, ui.Transparent).Clip().Cursor(ui.CursorPointer).Transition(p.Transition)
 							fg := p.TextMuted
@@ -1259,20 +1287,28 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 								fg = p.Text
 							}
 							cb.Children(func() {
-								ui.Text(c, cr.label).FontSize(11.5).FontWeight(460).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+								crumbTxt := ui.Text(c.Key("crumb-txt-"+crPath), cr.label).FontSize(11.5).FontWeight(460).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+								if crNorm != "." {
+									applySharedNavText(crumbTxt, wsFolderTitleMatch{t.ID, crNorm}, reduceMotion, instant, kbdFlight)
+								}
 							}).OnClick(func() {
+								markPaneNavBack(navHost, navKey, cb.FocusVisible())
 								pv.fileFilter = ""
-								s.loadFiles(t.ID, cr.path)
+								s.loadFiles(t.ID, crPath)
 							})
-							overlay.Tooltip(c, cb, cr.path, overlay.TooltipProps{})
+							overlay.Tooltip(c, cb, crPath, overlay.TooltipProps{})
 						}
 					})
 					ui.Icon(c, kubai.ChevronRight()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
 				}
 				current := crumbs[last]
-				label := ui.Text(c.Key("ws-file-current-folder"), current.label).FontSize(11.5).FontWeight(500).
+				curNorm := normWsNavPath(current.path)
+				label := ui.Text(c.Key("ws-file-current-folder-"+curNorm), current.label).FontSize(11.5).FontWeight(500).
 					TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(0).MaxWidthPercent(60).
 					Padding(3, 6).Radius(6).Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Clip()
+				if curNorm != "." {
+					applySharedNavText(label, wsFolderTitleMatch{t.ID, curNorm}, reduceMotion, instant, kbdFlight)
+				}
 				overlay.Tooltip(c, label, current.path, overlay.TooltipProps{})
 			})
 
@@ -1340,107 +1376,136 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 		})
 	})
 
-	if pv.busy && len(pv.files) == 0 {
-		s.wsLoadingView(c, p, "files-loading", s.tr("Loading files…"), 5)
-		return
+	listBody := ui.Column(c.Key("ws-file-list-body-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+	if nav.InFlight && !nav.ReduceMotion {
+		if nav.Direction < 0 {
+			listBody.Opacity(nav.ListAlpha)
+		} else if nav.Direction > 0 {
+			listBody.Opacity(nav.BodyAlpha).Translate(nav.BodyOffsetX, 0)
+		}
 	}
-	if len(pv.files) == 0 && !pv.busy {
-		s.wsEmptyState(c, p, "files-empty", kubai.Folder(), s.tr("This folder is empty."), "", s.tr("Refresh"), func() {
-			s.loadFiles(t.ID, pv.dir)
-		})
-		return
-	}
-	if len(filtered) == 0 && q != "" {
-		s.wsEmptyState(c, p, "files-search-empty", kubai.Search(), s.tr("No matching files"),
-			s.tr("Try another keyword or clear the search filter."), s.tr("Clear search"), func() {
-				pv.fileFilter = ""
+	listBody.Children(func() {
+		if pv.busy && len(pv.files) == 0 {
+			s.wsLoadingView(c, p, "files-loading", s.tr("Loading files…"), 5)
+			clearPaneNavPendingRestore(navHost, navKey)
+			return
+		}
+		if len(pv.files) == 0 && !pv.busy {
+			s.wsEmptyState(c, p, "files-empty", kubai.Folder(), s.tr("This folder is empty."), "", s.tr("Refresh"), func() {
+				s.loadFiles(t.ID, pv.dir)
 			})
-		return
-	}
-
-	// Map modified file paths for Nebula status badges (M/A/D) on workspace file tree rows (Spec 5.7).
-	changedMap := make(map[string]string, len(pv.changes))
-	for _, ch := range pv.changes {
-		st := strings.TrimSpace(ch.Status)
-		if st == "" {
-			st = "M"
+			clearPaneNavPendingRestore(navHost, navKey)
+			return
 		}
-		changedMap[strings.ReplaceAll(ch.Path, `\`, `/`)] = st
-	}
-
-	ui.List(c.Key("file-list-"+pv.dir), &pv.fileList, len(filtered), func(i int) {
-		f := filtered[i]
-		rowH := float32(30)
-		if p.Nebula {
-			rowH = 26
-		}
-		row := ui.Row(c.Key("frow-"+f.Path)).FillWidth().Height(rowH).Padding(0, 8, 0, 10).
-			AlignItems(ui.Center).Radius(7).Gap(8).Cursor(ui.CursorPointer).Border(1, ui.Transparent).Transition(p.Transition)
-		hovered := row.Hovered()
-		if hovered {
-			row.Background(settingsGlassHoverBg(p)).BorderColor(settingsGlassHoverBorder(p))
-		}
-		actionClicked := false
-		row.Children(func() {
-			if f.Directory {
-				if p.Nebula {
-					ui.Icon(c, kubai.Folder()).FontSize(14).TextColor(p.Accent).Shrink(0)
-				} else {
-					folderIconView(c, 15.5)
-				}
-			} else {
-				fileIconView(c, f.Name, 14.5)
-			}
-			fw := 440
-			if f.Directory {
-				fw = 520
-			}
-			ui.Text(c, f.Name).FontSize(12.5).FontWeight(fw).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-			if !f.Directory {
-				if st, ok := changedMap[strings.ReplaceAll(f.Path, `\`, `/`)]; ok {
-					_, stFg := gitStatusPalette(p, st)
-					ui.Text(c, st).Font(p.CodeFont).FontSize(10.5).FontWeight(680).TextColor(stFg).SingleLine().Shrink(0)
-				}
-			}
-			if f.Directory {
-				chevCol := p.TextSubtle.Alpha(0.65)
-				if hovered {
-					chevCol = p.TextMuted
-				}
-				ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(chevCol).Shrink(0)
-			} else if hovered {
-				cpBtn := ui.ButtonBase(c.Key("fcopy-"+f.Path)).Label(s.tr("Copy relative path")).
-					Size(22, 22).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
-				if cpBtn.Hovered() {
-					cpBtn.Background(p.SidebarRowSelected)
-				}
-				cpBtn.Children(func() {
-					ui.Icon(c, kubai.Copy()).FontSize(11.5).TextColor(p.IconMuted)
+		if len(filtered) == 0 && q != "" {
+			s.wsEmptyState(c, p, "files-search-empty", kubai.Search(), s.tr("No matching files"),
+				s.tr("Try another keyword or clear the search filter."), s.tr("Clear search"), func() {
+					pv.fileFilter = ""
 				})
-				overlay.Tooltip(c, cpBtn, s.tr("Copy relative path"), overlay.TooltipProps{})
-				if cpBtn.Clicked() {
-					actionClicked = true
-					c.WriteClipboard(f.Path)
+			clearPaneNavPendingRestore(navHost, navKey)
+			return
+		}
+
+		// Map modified file paths for Nebula status badges (M/A/D) on workspace file tree rows (Spec 5.7).
+		changedMap := make(map[string]string, len(pv.changes))
+		for _, ch := range pv.changes {
+			st := strings.TrimSpace(ch.Status)
+			if st == "" {
+				st = "M"
+			}
+			changedMap[strings.ReplaceAll(ch.Path, `\`, `/`)] = st
+		}
+
+		ui.List(c.Key("file-list-"+pv.dir), &pv.fileList, len(filtered), func(i int) {
+			f := filtered[i]
+			normP := normWsNavPath(f.Path)
+			rowH := float32(30)
+			if p.Nebula {
+				rowH = 26
+			}
+			row := ui.Row(c.Key("frow-"+f.Path)).Focusable().Label(f.Name).FillWidth().Height(rowH).Padding(0, 8, 0, 10).
+				AlignItems(ui.Center).Radius(7).Gap(8).Cursor(ui.CursorPointer).Border(1, ui.Transparent).Transition(p.Transition)
+			consumePaneNavRestoreRow(navHost, navKey, normP, row)
+			hovered := row.Hovered() || row.FocusVisible()
+			if hovered {
+				row.Background(settingsGlassHoverBg(p)).BorderColor(settingsGlassHoverBorder(p))
+			}
+			actionClicked := false
+			row.Children(func() {
+				if f.Directory {
+					if p.Nebula {
+						ui.Icon(c, kubai.Folder()).FontSize(14).TextColor(p.Accent).Shrink(0)
+					} else {
+						folderIconView(c, 15.5)
+					}
+				} else {
+					fileIconView(c.Key("frow-ic-"+normP), f.Name, 14.5).
+						Transition(sharedNavElementTransition(wsFileIconMatch{t.ID, normP}, reduceMotion, instant, kbdFlight))
+				}
+				fw := 440
+				if f.Directory {
+					fw = 520
+				}
+				nameEl := ui.Text(c.Key("frow-name-"+normP), f.Name).FontSize(12.5).FontWeight(fw).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+				if f.Directory {
+					applySharedNavText(nameEl, wsFolderTitleMatch{t.ID, normP}, reduceMotion, instant, kbdFlight)
+				} else {
+					applySharedNavText(nameEl, wsFileTitleMatch{t.ID, normP}, reduceMotion, instant, kbdFlight)
+				}
+				if !f.Directory {
+					if st, ok := changedMap[strings.ReplaceAll(f.Path, `\`, `/`)]; ok {
+						_, stFg := gitStatusPalette(p, st)
+						ui.Text(c, st).Font(p.CodeFont).FontSize(10.5).FontWeight(680).TextColor(stFg).SingleLine().Shrink(0)
+					}
+				}
+				if f.Directory {
+					chevCol := p.TextSubtle.Alpha(0.65)
+					if hovered {
+						chevCol = p.TextMuted
+					}
+					ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(chevCol).Shrink(0)
+				} else if hovered {
+					cpBtn := ui.ButtonBase(c.Key("fcopy-"+f.Path)).Label(s.tr("Copy relative path")).
+						Size(22, 22).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
+					if cpBtn.Hovered() {
+						cpBtn.Background(p.SidebarRowSelected)
+					}
+					cpBtn.Children(func() {
+						ui.Icon(c, kubai.Copy()).FontSize(11.5).TextColor(p.IconMuted)
+					})
+					overlay.Tooltip(c, cpBtn, s.tr("Copy relative path"), overlay.TooltipProps{})
+					if cpBtn.Clicked() {
+						actionClicked = true
+						c.WriteClipboard(f.Path)
+					}
+				}
+			})
+			if !f.Directory && isLocalWebDocument(f.Path) {
+				items := func() []overlay.MenuItem {
+					return []overlay.MenuItem{{Key: "source", Label: s.tr("Open source")}}
+				}
+				if liquidContextMenu(c, row, items, p, s.themeWave.active) == "source" {
+					markPaneNavDrill(navHost, navKey, normP, false)
+					s.openFileEditor(t.ID, f.Path)
 				}
 			}
-		})
-		if !f.Directory && isLocalWebDocument(f.Path) {
-			items := func() []overlay.MenuItem {
-				return []overlay.MenuItem{{Key: "source", Label: s.tr("Open source")}}
+			activateRow := func(byKbd bool) {
+				markPaneNavDrill(navHost, navKey, normP, byKbd)
+				if f.Directory {
+					pv.fileFilter = ""
+					s.loadFiles(t.ID, f.Path)
+				} else {
+					s.openFile(t.ID, f.Path)
+				}
 			}
-			if liquidContextMenu(c, row, items, p, s.themeWave.active) == "source" {
-				s.openFileEditor(t.ID, f.Path)
+			if row.Clicked() && !actionClicked {
+				activateRow(row.FocusVisible())
+			} else if row.Focused() && (row.Shortcut(0, ui.KeyEnter) || row.Shortcut(0, ui.KeySpace)) {
+				activateRow(true)
 			}
-		}
-		if row.Clicked() && !actionClicked {
-			if f.Directory {
-				pv.fileFilter = ""
-				s.loadFiles(t.ID, f.Path)
-			} else {
-				s.openFile(t.ID, f.Path)
-			}
-		}
-	}).Grow(1).MinHeight(0).Padding(0, 8, 10, 8).Gap(1)
+		}).Grow(1).MinHeight(0).Padding(0, 8, 10, 8).Gap(1)
+		clearPaneNavPendingRestore(navHost, navKey)
+	})
 }
 
 func (s *desktop) openFile(id, name string) {
@@ -1569,26 +1634,42 @@ func (s *desktop) showFileInEditor(pv *panelView, file workspace.File) {
 	}
 }
 
-func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
-	dirty := pv.edit != nil && pv.edit.Buffer.Modified()
-	readOnly := filepath.IsAbs(pv.file.Path)
-	isImgFile := pv.file.Binary && isPreviewableImagePath(pv.file.Path) && t.Worktree != ""
-	isMDFile := !pv.file.Binary && isMarkdownPath(pv.file.Path)
-	if isMDFile && pv.mdPreviewPath != pv.file.Path {
+func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot, isOpening bool) {
+	filePath := pv.file.Path
+	if isOpening {
+		filePath = pv.requestFile
+	}
+	normFile := normWsNavPath(filePath)
+	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
+
+	dirty := !isOpening && pv.edit != nil && pv.edit.Buffer.Modified()
+	readOnly := filepath.IsAbs(filePath)
+	isImgFile := !isOpening && pv.file.Binary && isPreviewableImagePath(filePath) && t.Worktree != ""
+	isMDFile := !isOpening && !pv.file.Binary && isMarkdownPath(filePath)
+	if isMDFile && pv.mdPreviewPath != filePath {
 		pv.mdPreview = true
-		pv.mdPreviewPath = pv.file.Path
+		pv.mdPreviewPath = filePath
 	}
 	var imgAbsPath string
 	var imgSrc ui.ImageSource
 	var imgSize int64
 	if isImgFile {
-		imgAbsPath = filepath.Join(t.Worktree, filepath.FromSlash(pv.file.Path))
+		imgAbsPath = filepath.Join(t.Worktree, filepath.FromSlash(filePath))
 		imgSrc, imgSize, _ = loadPreviewImageSource(imgAbsPath)
 	}
 	workspaceToolbar(c.Key("ws-file-editor-header"), p).Children(func() {
-		sidebarIconBtn(c, p, "file-close", s.tr("Back to files"), "", kubai.ChevronLeft(), false, false).OnClick(func() {
+		backBtn := sidebarIconBtn(c, p, "file-close", s.tr("Back to files"), "", kubai.ChevronLeft(), false, false)
+		if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+			backBtn.Translate(nav.BackOffsetX, 0).Opacity(nav.BackAlpha)
+		}
+		consumePaneNavFocusBack(navHost, navKey, backBtn)
+		backBtn.OnClick(func() {
+			byKbd := backBtn.FocusVisible()
 			closeFile := func() {
-				pv.file, pv.edit, pv.issue, pv.requestFile = workspace.File{}, nil, "", ""
+				markPaneNavBack(navHost, navKey, byKbd)
+				pv.file, pv.edit, pv.issue, pv.requestFile, pv.busy = workspace.File{}, nil, "", "", false
 				pv.mdPreview, pv.mdPreviewPath = false, ""
 			}
 			if dirty {
@@ -1602,149 +1683,185 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 				Padding(0, 6).Gap(5).Radius(6).AlignItems(ui.Center).Clip().
 				Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle)
 			identity.Children(func() {
-				fileIconView(c, pv.file.Path, 13)
-				ui.Text(c, filepath.Base(pv.file.Path)).Font(p.CodeFont).FontSize(11.5).FontWeight(560).
-					TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).ClipX()
+				fileIconView(c.Key("fedit-ic-"+normFile), filePath, 13).
+					Transition(sharedNavElementTransition(wsFileIconMatch{t.ID, normFile}, reduceMotion, instant, kbdFlight))
+				applySharedNavText(
+					ui.Text(c.Key("fedit-name-"+normFile), filepath.Base(filePath)).Font(p.CodeFont).FontSize(11.5).FontWeight(560).
+						TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).ClipX(),
+					wsFileTitleMatch{t.ID, normFile}, reduceMotion, instant, kbdFlight,
+				)
 				if dirty {
 					ui.Box(c).Size(5, 5).Radius(2.5).Background(p.Warning).Shrink(0)
 				}
 			})
-			overlay.Tooltip(c, identity, pv.file.Path, overlay.TooltipProps{})
+			overlay.Tooltip(c, identity, filePath, overlay.TooltipProps{})
 		})
-		workspaceToolbarActions(c.Key("ws-file-editor-actions"), p).Children(func() {
-			switch {
-			case isImgFile:
-				sidebarIconBtn(c, p, "open-img-viewer", s.tr("Open in viewer"), "", kubai.Maximize2(), false, false).
-					OnClick(func() { s.openWorkspaceImageGallery(t, pv, pv.file.Path) })
-			case pv.file.Binary:
-				absPath, _, _ := resolveFilePathForThread(pv.file.Path, t.Worktree)
-				sidebarIconBtn(c, p, "open-file-system", s.tr("Open with default app"), "", kubai.ExternalLink(), false, !filepath.IsAbs(absPath)).
-					OnClick(func() { s.openFileWithDefaultApp(absPath) })
-			default:
-				sidebarIconBtn(c, p, "reload-file", s.tr("Reload"), "", kubai.RefreshCw(), false, pv.busy).OnClick(func() {
-					reload := func() { s.openFileEditor(t.ID, pv.file.Path) }
-					if dirty {
-						s.ask(s.tr("Discard unsaved edits?"), reload)
-					} else {
-						reload()
-					}
-				})
-				if !readOnly {
-					disabled := !dirty || pv.saving
-					variant := action.Text
-					if !disabled {
-						variant = action.Primary
-					}
-					save := lobeBtn(c, p, "save-file", s.tr("Save"), btnOpts{
-						Variant: variant, Size: ltheme.Small, Disabled: disabled, Loading: pv.saving,
-					}).Height(24).Radius(6).OnClick(func() { s.saveFile(t.ID, pv) })
-					if disabled {
-						save.Opacity(1).TextColor(p.TextSubtle)
-					}
-				}
+		if !isOpening {
+			actions := workspaceToolbarActions(c.Key("ws-file-editor-actions"), p)
+			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+				actions.Opacity(nav.BodyAlpha)
 			}
-		})
-	})
-	surface := frostedOpaqueFallback(p.PanelOpaque)
-	if !c.Preferences().ReduceTransparency {
-		surface = surface.Alpha(1 - 0.16*clampF32(p.GlassLevel, 0, 1))
-	}
-	document := ui.Column(c.Key("ws-file-document")).Grow(1).AlignSelf(ui.Stretch).MinWidth(0).MinHeight(0).
-		Margin(6, 8, 8, 8).Radius(9).Border(1, p.CodeBorder).Clip()
-	document.Children(func() {
-		if isImgFile {
-			ui.Column(c).Grow(1).FillWidth().MinHeight(0).Padding(16).Gap(10).Center().Background(surface).Children(func() {
-				if imgSrc == nil {
-					display.Empty(c, display.EmptyProps{
-						Icon:  kubai.ImageOff(),
-						Title: s.tr("Unable to load image"),
+			actions.Children(func() {
+				switch {
+				case isImgFile:
+					wsImgOriginKey := "ws-img-preview-" + pv.file.Path
+					openBtn := sidebarIconBtn(c, p, "open-img-viewer", s.tr("Open in viewer"), "", kubai.Maximize2(), false, false)
+					openBtn.OnClick(func() {
+						s.openWorkspaceImageGalleryFrom(t, pv, pv.file.Path, wsImgOriginKey, 10, openBtn.FocusVisible())
 					})
-					return
-				}
-				previewBtn := ui.ButtonBase(c.Key("ws-img-preview-"+pv.file.Path)).Label(s.tr("Open in viewer")).
-					Grow(1).FillWidth().MinHeight(0).Center().Radius(10).Padding(12).
-					Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn).Clip()
-				previewBtn.Children(func() {
-					ui.Image(c, imgSrc).Fill().Fit(ui.Contain).Label(filepath.Base(pv.file.Path))
-				}).OnClick(func() {
-					s.openWorkspaceImageGallery(t, pv, pv.file.Path)
-				})
-				var metaParts []string
-				if iw, ih := ui.ImageSize(imgSrc); iw > 0 && ih > 0 {
-					metaParts = append(metaParts, fmt.Sprintf("%d × %d", int(math.Round(float64(iw))), int(math.Round(float64(ih)))))
-				}
-				if sz := formatByteSize(imgSize); sz != "" {
-					metaParts = append(metaParts, sz)
-				}
-				metaParts = append(metaParts, s.tr("Click image to zoom"))
-				ui.Text(c, strings.Join(metaParts, " · ")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-			})
-			return
-		}
-		if pv.file.Binary {
-			document.Background(surface)
-			display.Empty(c, display.EmptyProps{
-				Icon:  kubai.File(),
-				Title: s.tr("This file is binary."),
-			})
-			return
-		}
-		if isMDFile {
-			ui.Row(c.Key("ws-file-preview-bar")).FillWidth().Height(36).Shrink(0).Padding(0, 9).AlignItems(ui.Center).
-				Background(surface).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				s.workspaceFilePreviewMode(c, p, pv)
-			})
-			reduceMotion := s.reduceMotion(c)
-			modeRank := 0
-			modeKey := "preview"
-			if !pv.mdPreview {
-				modeRank = 1
-				modeKey = "source"
-			}
-			mdHost := ui.Column(c.Key("ws-md-stage-" + pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Clip()
-			mdProg, mdDir := s.localRevealAnim(c, mdHost, "ws-md-mode-anim", pv.file.Path+":"+modeKey, modeRank, 190*time.Millisecond, reduceMotion)
-			mdHost.Children(func() {
-				body := ui.Column(c.Key("ws-md-pane-" + modeKey)).Grow(1).FillWidth().MinHeight(0)
-				if mdProg < 0.999 {
-					body.Translate((1-mdProg)*14*mdDir, 0).Opacity(0.2 + 0.8*mdProg)
-				}
-				body.Children(func() {
-					if pv.mdPreview {
-						mdText := pv.file.Text
-						if pv.edit != nil {
-							mdText = pv.edit.Buffer.String()
+				case pv.file.Binary:
+					absPath, _, _ := resolveFilePathForThread(pv.file.Path, t.Worktree)
+					sidebarIconBtn(c, p, "open-file-system", s.tr("Open with default app"), "", kubai.ExternalLink(), false, !filepath.IsAbs(absPath)).
+						OnClick(func() { s.openFileWithDefaultApp(absPath) })
+				default:
+					sidebarIconBtn(c, p, "reload-file", s.tr("Reload"), "", kubai.RefreshCw(), false, pv.busy).OnClick(func() {
+						reload := func() { s.openFileEditor(t.ID, pv.file.Path) }
+						if dirty {
+							s.ask(s.tr("Discard unsaved edits?"), reload)
+						} else {
+							reload()
 						}
-						ui.Scroll(c.Key("ws-md-preview-scroll-" + pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Background(surface).Children(func() {
-							ui.Column(c).FillWidth().Padding(20, 24, 36, 24).Gap(8).Children(func() {
-								if strings.TrimSpace(mdText) == "" {
-									ui.Text(c, s.tr("Empty Markdown document")).FontSize(12.5).TextColor(p.TextSubtle)
-									return
-								}
-								linkBase := t.Worktree
-								if readOnly {
-									linkBase = filepath.Dir(pv.file.Path)
-								}
-								s.chatMarkdownWith(c, t, "ws-md-doc/"+pv.file.Path, mdText, lmarkdown.MarkdownProps{
-									Variant:    lmarkdown.Default,
-									FontSize:   13.5,
-									LineHeight: 1.68,
-								}, false, linkBase)
-							})
+					})
+					if !readOnly {
+						disabled := !dirty || pv.saving
+						variant := action.Text
+						if !disabled {
+							variant = action.Primary
+						}
+						save := lobeBtn(c, p, "save-file", s.tr("Save"), btnOpts{
+							Variant: variant, Size: ltheme.Small, Disabled: disabled, Loading: pv.saving,
+						}).Height(24).Radius(6).OnClick(func() { s.saveFile(t.ID, pv) })
+						if disabled {
+							save.Opacity(1).TextColor(p.TextSubtle)
+						}
+					}
+				}
+			})
+		}
+	})
+	bodyWrap := ui.Column(c.Key("ws-file-body-wrap-" + normFile)).Grow(1).FillWidth().MinHeight(0)
+	if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+		bodyWrap.Opacity(nav.BodyAlpha).Translate(nav.BodyOffsetX, 0)
+	}
+	bodyWrap.Children(func() {
+		if isOpening {
+			s.wsDetailLoadingView(c, p, "file-open-loading", s.tr("Loading file…"))
+			return
+		}
+		surface := frostedOpaqueFallback(p.PanelOpaque)
+		if !c.Preferences().ReduceTransparency {
+			surface = surface.Alpha(1 - 0.16*clampF32(p.GlassLevel, 0, 1))
+		}
+		document := ui.Column(c.Key("ws-file-document")).Grow(1).AlignSelf(ui.Stretch).MinWidth(0).MinHeight(0).
+			Margin(6, 8, 8, 8).Radius(9).Border(1, p.CodeBorder).Clip()
+		document.Children(func() {
+			if isImgFile {
+				ui.Column(c).Grow(1).FillWidth().MinHeight(0).Padding(16).Gap(10).Center().Background(surface).Children(func() {
+					if imgSrc == nil {
+						display.Empty(c, display.EmptyProps{
+							Icon:  kubai.ImageOff(),
+							Title: s.tr("Unable to load image"),
 						})
 						return
 					}
-					workspaceFileSource(c.Key(pv.file.Path), p, pv.edit, surface)
+					wsImgOriginKey := "ws-img-preview-" + pv.file.Path
+					previewBtn := ui.ButtonBase(c.Key(wsImgOriginKey)).Label(s.tr("Open in viewer")).
+						Grow(1).FillWidth().MinHeight(0).Center().Radius(10).Padding(12).
+						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn).Clip()
+					s.registerImageOrigin(wsImgOriginKey, previewBtn, 10)
+					hideOrigin := s.isImageOriginHidden(wsImgOriginKey, s.reduceMotion(c))
+					previewBtn.Children(func() {
+						imgEl := ui.Image(c, imgSrc).Fill().Fit(ui.Contain).Label(filepath.Base(pv.file.Path))
+						if hideOrigin {
+							imgEl.Opacity(0)
+						}
+					}).OnClick(func() {
+						s.openWorkspaceImageGalleryFrom(t, pv, pv.file.Path, wsImgOriginKey, 10, previewBtn.FocusVisible())
+					})
+					var metaParts []string
+					if iw, ih := ui.ImageSize(imgSrc); iw > 0 && ih > 0 {
+						metaParts = append(metaParts, fmt.Sprintf("%d × %d", int(math.Round(float64(iw))), int(math.Round(float64(ih)))))
+					}
+					if sz := formatByteSize(imgSize); sz != "" {
+						metaParts = append(metaParts, sz)
+					}
+					metaParts = append(metaParts, s.tr("Click image to zoom"))
+					ui.Text(c, strings.Join(metaParts, " · ")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 				})
-			})
-			return
-		}
-		workspaceFileSource(c.Key(pv.file.Path), p, pv.edit, surface)
+				return
+			}
+			if pv.file.Binary {
+				document.Background(surface)
+				display.Empty(c, display.EmptyProps{
+					Icon:  kubai.File(),
+					Title: s.tr("This file is binary."),
+				})
+				return
+			}
+			if isMDFile {
+				ui.Row(c.Key("ws-file-preview-bar")).FillWidth().Height(36).Shrink(0).Padding(0, 9).AlignItems(ui.Center).
+					Background(surface).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+					s.workspaceFilePreviewMode(c, p, pv)
+				})
+				modeRank := 0
+				modeKey := "preview"
+				if !pv.mdPreview {
+					modeRank = 1
+					modeKey = "source"
+				}
+				mdHost := ui.Column(c.Key("ws-md-stage-" + pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Clip()
+				mdHost.Children(func() {
+					body := ui.Column(c.Key("ws-md-pane-" + modeKey)).Grow(1).FillWidth().MinHeight(0)
+					s.applyTabContentReveal(c, mdHost, body, "ws-md-mode-anim", pv.file.Path+":"+modeKey, modeRank, 190*time.Millisecond, 14, true, reduceMotion)
+					body.Children(func() {
+						if pv.mdPreview {
+							mdText := pv.file.Text
+							if pv.edit != nil {
+								mdText = pv.edit.Buffer.String()
+							}
+							ui.Scroll(c.Key("ws-md-preview-scroll-" + pv.file.Path)).Grow(1).FillWidth().MinHeight(0).Background(surface).Children(func() {
+								ui.Column(c).FillWidth().Padding(20, 24, 36, 24).Gap(8).Children(func() {
+									if strings.TrimSpace(mdText) == "" {
+										ui.Text(c, s.tr("Empty Markdown document")).FontSize(12.5).TextColor(p.TextSubtle)
+										return
+									}
+									linkBase := t.Worktree
+									if readOnly {
+										linkBase = filepath.Dir(pv.file.Path)
+									}
+									s.chatMarkdownWith(c, t, "ws-md-doc/"+pv.file.Path, mdText, lmarkdown.MarkdownProps{
+										Variant:    lmarkdown.Default,
+										FontSize:   13.5,
+										LineHeight: 1.68,
+									}, false, linkBase)
+								})
+							})
+							return
+						}
+						workspaceFileSource(c.Key(pv.file.Path), p, pv.edit, surface)
+					})
+				})
+				return
+			}
+			workspaceFileSource(c.Key(pv.file.Path), p, pv.edit, surface)
+		})
 	})
 }
 
 func (s *desktop) workspaceFilePreviewMode(c *ui.Context, p palette, pv *panelView) {
 	reduceMotion := s.reduceMotion(c)
-	workspaceToolbarActions(c.Key("ws-md-mode-seg"), p).Children(func() {
+	track := workspaceToolbarActions(c.Key("ws-md-mode-seg"), p)
+	var items []elasticPillItem
+	var glideActive bool
+	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+		if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+			return
+		}
+		rad := min(float32(6), min(pr.W, pr.H)*0.5)
+		pt.Fill(pr, scaleColorAlpha(settingsGlassActivePillBg(p), alpha), rad)
+		pt.Stroke(pr, scaleColorAlpha(p.BorderSubtle, alpha), rad, 1)
+	}
+	track.Children(func() {
 		for _, mode := range []struct {
 			key, label string
 			preview    bool
@@ -1752,24 +1869,37 @@ func (s *desktop) workspaceFilePreviewMode(c *ui.Context, p palette, pv *panelVi
 			{"ws-md-mode-preview", s.tr("Preview"), true},
 			{"ws-md-mode-source", s.tr("Source"), false},
 		} {
-			selected := mode.preview == pv.mdPreview
-			btn := ui.ButtonBase(c.Key(mode.key)).Label(mode.label).AccessSelected(selected).
+			m := mode
+			selected := m.preview == pv.mdPreview
+			btn := ui.ButtonBase(c.Key(m.key)).Label(m.label).AccessSelected(selected).
 				Height(24).Padding(0, 5).Center().Radius(6).
 				Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 			applyGlassButtonMotion(btn, p, reduceMotion, false)
+			items = append(items, elasticPillItem{Key: m.key, El: btn})
 			fg := p.TextMuted
 			if selected {
-				btn.Background(settingsGlassActivePillBg(p)).BorderColor(p.BorderSubtle)
+				paintElasticPillFallback(btn, &glideActive, 0, paintPill)
 				fg = p.Accent
 			} else if btn.Hovered() {
 				btn.Background(settingsGlassHoverBg(p))
 				fg = p.Text
 			}
 			btn.Children(func() {
-				ui.Text(c, mode.label).FontSize(11).FontWeight(500).TextColor(fg).SingleLine()
-			}).OnClick(func() { pv.mdPreview = mode.preview })
+				ui.Text(c, m.label).FontSize(11).FontWeight(500).TextColor(fg).SingleLine()
+			}).OnClick(func() { pv.mdPreview = m.preview })
 		}
 	})
+	activeKey := "ws-md-mode-source"
+	if pv.mdPreview {
+		activeKey = "ws-md-mode-preview"
+	}
+	snap := attachElasticPill(track, "ws-md-mode", activeKey, items, elasticPillOpts{
+		Axis:            elasticPillHorizontal,
+		MaxCrossSqueeze: 0.15,
+		ReduceMotion:    reduceMotion,
+		Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+	}, paintPill)
+	glideActive = snap.Active
 }
 
 func workspaceFileSource(c *ui.Context, p palette, state *editor.State, surface ui.Color) {
@@ -1920,183 +2050,289 @@ func gitStatusPalette(p palette, status string) (bg, fg ui.Color) {
 }
 
 func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
-	ui.Row(c).Padding(7, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-		if pv.diffPath != "" {
-			toolbarIconBtn(c, p, "changes-back", s.tr("Back to changes"), "", kubai.ChevronLeft(), false, false).
-				OnClick(func() {
-					pv.selectDiff("")
-					if pv.changesDirty || pv.changes == nil {
-						s.loadChangesFor(t.ID, false)
-					}
-				})
-			fileIconView(c, pv.diffPath, 14)
-			ui.Text(c, pv.diffPath).Font(p.CodeFont).FontSize(11.5).FontWeight(550).TextColor(p.Text).
-				Grow(1).SingleLine().Ellipsis("…").MinWidth(0)
-			if p.Nebula {
-				// Spec 5.7, 22-turn-changes-diff / 23-side-by-side-diff: inline Unified / Split segmented control
-				ui.Row(c).Padding(2).Gap(2).Radius(8).Background(p.Surface).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
-					uBtn := ui.ButtonBase(c.Key("diff-mode-unified")).Label(s.tr("Unified diff")).
-						Height(22).Padding(0, 7).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-					if !s.prefs.DiffSplit {
-						uBtn.Background(p.SurfaceRaised).Border(1, p.BorderStrong)
-					} else if uBtn.Hovered() {
-						uBtn.Background(p.SurfaceHover)
-					}
-					uCol := p.TextMuted
-					if !s.prefs.DiffSplit {
-						uCol = p.Text
-					}
-					uBtn.Children(func() {
-						ui.Text(c, s.tr("Unified")).FontSize(11).FontWeight(500).TextColor(uCol).SingleLine()
-					}).OnClick(func() { s.prefs.DiffSplit = false })
+	reduceMotion := s.reduceMotion(c)
+	instant := s.themeWave.active
+	normDiff := ""
+	navDepth := 0
+	navViewKey := "changes-list"
+	if pv.diffPath != "" {
+		normDiff = normWsNavPath(pv.diffPath)
+		navDepth = 1
+		navViewKey = "diff:" + normDiff
+	}
+	navKey := "ws-diff-nav-" + t.ID
+	navHost := ui.Column(c.Key("ws-diff-host-" + t.ID)).Grow(1).FillWidth().MinHeight(0).Clip()
+	nav := s.evalPaneNavTransition(c, navHost, navKey, navViewKey, navDepth, reduceMotion)
+	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
 
-					sBtn := ui.ButtonBase(c.Key("diff-mode-split")).Label(s.tr("Split diff")).
-						Height(22).Padding(0, 7).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-					if s.prefs.DiffSplit {
-						sBtn.Background(p.SurfaceRaised).Border(1, p.BorderStrong)
-					} else if sBtn.Hovered() {
-						sBtn.Background(p.SurfaceHover)
-					}
-					sCol := p.TextMuted
-					if s.prefs.DiffSplit {
-						sCol = p.Text
-					}
-					sBtn.Children(func() {
-						ui.Text(c, s.tr("Side by side")).FontSize(11).FontWeight(500).TextColor(sCol).SingleLine()
-					}).OnClick(func() { s.prefs.DiffSplit = true })
-				})
-			} else {
-				diffIcon := kubai.Columns2()
-				diffTip := s.tr("Split diff")
-				if s.prefs.DiffSplit {
-					diffIcon = kubai.AlignLeft()
-					diffTip = s.tr("Unified diff")
-				}
-				toolbarIconBtn(c, p, "toggle-diff-layout", diffTip, "", diffIcon, s.prefs.DiffSplit, false).OnClick(func() {
-					s.prefs.DiffSplit = !s.prefs.DiffSplit
-				})
-			}
-		} else {
-			var totalAdded, totalRemoved int
-			for _, ch := range pv.changes {
-				totalAdded += ch.Added
-				totalRemoved += ch.Removed
-			}
-			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(7).Children(func() {
-				ui.Text(c, fmt.Sprintf("%d %s", len(pv.changes), s.tr("changed files"))).FontSize(12).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-				renderDiffDeltaPair(c, p, totalAdded, totalRemoved, 11.5, 560)
-			})
+	navHost.Children(func() {
+		stage := ui.Column(c.Key("ws-diff-stage-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+		if nav.ReduceMotion && nav.InFlight {
+			stage.Opacity(nav.StageAlpha)
 		}
-		s.ghGhostIconBtn(c, p, "refresh-changes", s.tr("Refresh"), kubai.RefreshCw(), false, pv.listingChanges).
-			OnClick(func() { s.loadChangesFor(t.ID, false) })
-	})
-
-	if pv.listingChanges && len(pv.changes) > 0 && pv.diffPath == "" {
-		wsShimmerBar(c, p, "changes-sync-bar", s.reduceMotion(c))
-	}
-
-	if pv.diffErr != nil {
-		s.wsEmptyState(c, p, "diff-error", kubai.FileDiff(), s.tr("Could not load file diff"),
-			pv.diffErr.Error(), s.tr("Retry"), func() { s.openDiff(t.ID, pv.diffPath) })
-		return
-	}
-	if pv.binaryDiff {
-		display.Empty(c, display.EmptyProps{
-			Icon:  kubai.FileDiff(),
-			Title: s.tr("Binary file changed."),
-		})
-		return
-	}
-	if pv.diff != nil {
-		if s.prefs.DiffSplit {
-			pv.diff.Layout = editor.DiffSplit
-			if p.Nebula {
-				// Spec 5.7, 23-side-by-side-diff: Baseline vs Worktree header bar
-				ui.Row(c).FillWidth().Height(26).Background(p.Surface).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Shrink(0).Children(func() {
-					baseLbl := s.tr("Baseline")
-					if t.BaseCommit != "" {
-						baseLbl += " · " + t.BaseCommit[:min(7, len(t.BaseCommit))]
+		stage.Children(func() {
+			ui.Row(c).Padding(7, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+				if pv.diffPath != "" {
+					backBtn := toolbarIconBtn(c, p, "changes-back", s.tr("Back to changes"), "", kubai.ChevronLeft(), false, false)
+					if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+						backBtn.Translate(nav.BackOffsetX, 0).Opacity(nav.BackAlpha)
 					}
-					ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).
-						BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Text(c, baseLbl).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+					consumePaneNavFocusBack(navHost, navKey, backBtn)
+					backBtn.OnClick(func() {
+						markPaneNavBack(navHost, navKey, backBtn.FocusVisible())
+						pv.selectDiff("")
+						if pv.changesDirty || pv.changes == nil {
+							s.loadChangesFor(t.ID, false)
+						}
 					})
-					rightDiffLbl := s.tr("Current")
-					if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
-						rightDiffLbl = s.tr("Worktree")
+					fileIconView(c.Key("diff-hdr-ic-"+normDiff), pv.diffPath, 14).
+						Transition(sharedNavElementTransition(wsDiffIconMatch{t.ID, normDiff}, reduceMotion, instant, kbdFlight))
+					applySharedNavText(
+						ui.Text(c.Key("diff-hdr-title-"+normDiff), pv.diffPath).Font(p.CodeFont).FontSize(11.5).FontWeight(550).TextColor(p.Text).
+							Grow(1).SingleLine().Ellipsis("…").MinWidth(0),
+						wsDiffTitleMatch{t.ID, normDiff}, reduceMotion, instant, kbdFlight,
+					)
+					diffCtrls := ui.Row(c.Key("diff-hdr-ctrls-"+t.ID)).Gap(6).AlignItems(ui.Center).Shrink(0)
+					if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+						diffCtrls.Opacity(nav.BodyAlpha)
 					}
-					ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, rightDiffLbl).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
+					diffCtrls.Children(func() {
+						if p.Nebula {
+							// Spec 5.7, 22-turn-changes-diff / 23-side-by-side-diff: inline Unified / Split segmented control
+							diffTrack := ui.Row(c.Key("diff-mode-track-"+t.ID)).Padding(2).Gap(2).Radius(8).
+								Background(p.Surface).Border(1, p.BorderSubtle).Shrink(0)
+							var diffItems []elasticPillItem
+							var diffGlide bool
+							paintDiffPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+								if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+									return
+								}
+								rad := min(float32(6), min(pr.W, pr.H)*0.5)
+								pt.Fill(pr, scaleColorAlpha(p.SurfaceRaised, alpha), rad)
+								pt.Stroke(pr, scaleColorAlpha(p.BorderStrong, alpha), rad, 1)
+							}
+							diffTrack.Children(func() {
+								uBtn := ui.ButtonBase(c.Key("diff-mode-unified")).Label(s.tr("Unified diff")).
+									Height(22).Padding(0, 7).Radius(6).Center().Border(1, ui.Transparent).
+									Cursor(ui.CursorPointer).Transition(p.Transition)
+								diffItems = append(diffItems, elasticPillItem{Key: "unified", El: uBtn})
+								if !s.prefs.DiffSplit {
+									paintElasticPillFallback(uBtn, &diffGlide, 0, paintDiffPill)
+								} else if uBtn.Hovered() {
+									uBtn.Background(p.SurfaceHover)
+								}
+								uCol := p.TextMuted
+								if !s.prefs.DiffSplit {
+									uCol = p.Text
+								}
+								uBtn.Children(func() {
+									ui.Text(c, s.tr("Unified")).FontSize(11).FontWeight(500).TextColor(uCol).SingleLine()
+								}).OnClick(func() { s.prefs.DiffSplit = false })
+
+								sBtn := ui.ButtonBase(c.Key("diff-mode-split")).Label(s.tr("Split diff")).
+									Height(22).Padding(0, 7).Radius(6).Center().Border(1, ui.Transparent).
+									Cursor(ui.CursorPointer).Transition(p.Transition)
+								diffItems = append(diffItems, elasticPillItem{Key: "split", El: sBtn})
+								if s.prefs.DiffSplit {
+									paintElasticPillFallback(sBtn, &diffGlide, 0, paintDiffPill)
+								} else if sBtn.Hovered() {
+									sBtn.Background(p.SurfaceHover)
+								}
+								sCol := p.TextMuted
+								if s.prefs.DiffSplit {
+									sCol = p.Text
+								}
+								sBtn.Children(func() {
+									ui.Text(c, s.tr("Side by side")).FontSize(11).FontWeight(500).TextColor(sCol).SingleLine()
+								}).OnClick(func() { s.prefs.DiffSplit = true })
+							})
+							diffActiveKey := "unified"
+							if s.prefs.DiffSplit {
+								diffActiveKey = "split"
+							}
+							diffSnap := attachElasticPill(diffTrack, "diff-mode-"+t.ID, diffActiveKey, diffItems, elasticPillOpts{
+								Axis:            elasticPillHorizontal,
+								MaxCrossSqueeze: 0.15,
+								ReduceMotion:    reduceMotion,
+								Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+							}, paintDiffPill)
+							diffGlide = diffSnap.Active
+						} else {
+							diffIcon := kubai.Columns2()
+							diffTip := s.tr("Split diff")
+							if s.prefs.DiffSplit {
+								diffIcon = kubai.AlignLeft()
+								diffTip = s.tr("Unified diff")
+							}
+							toolbarIconBtn(c, p, "toggle-diff-layout", diffTip, "", diffIcon, s.prefs.DiffSplit, false).OnClick(func() {
+								s.prefs.DiffSplit = !s.prefs.DiffSplit
+							})
+						}
 					})
-				})
-			}
-		} else {
-			pv.diff.Layout = editor.DiffUnified
-		}
-		pv.diff.Font.Family = p.CodeFont
-		pv.diff.Theme = p.editorTheme(c.Theme())
-		editor.DiffView(c.Key(pv.diffPath), pv.diff).Grow(1).FillWidth().MinHeight(0)
-		return
-	}
-	if pv.diffPath != "" && pv.diff == nil && !pv.binaryDiff {
-		s.wsDetailLoadingView(c, p, "diff-loading", s.tr("Loading file diff…"))
-		return
-	}
-	if pv.diffPath == "" {
-		if !t.HasGitBaseline() {
-			s.wsEmptyState(c, p, "diff-plain-folder", kubai.Folder(), s.tr("Plain folder mode"),
-				s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."), "", nil)
-			return
-		}
-		if pv.listingChanges && len(pv.changes) == 0 {
-			s.wsLoadingView(c, p, "changes-loading", s.tr("Checking working tree changes…"), 4)
-			return
-		}
-		if len(pv.changes) == 0 && !pv.listingChanges {
-			cleanDesc := s.tr("Modified files in this session will appear here.")
-			if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
-				cleanDesc = s.tr("Modified files in this session's worktree will appear here.")
-			}
-			s.wsEmptyState(c, p, "changes-empty", kubai.CircleCheck(), s.tr("Working tree clean"), cleanDesc, s.tr("Refresh"), func() {
-				s.loadChanges(false)
-			})
-			return
-		}
-		ui.List(c.Key("changes-list"), &pv.changeList, len(pv.changes), func(i int) {
-			change := pv.changes[i]
-			base := path.Base(change.Path)
-			dir := path.Dir(change.Path)
-			row := ui.ButtonBase(c.Key(change.Path)).Label(change.Path).FillWidth().MinHeight(38).Padding(5, 10).
-				Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(p.Transition)
-			if row.Hovered() {
-				row.Background(p.SidebarRowHover)
-			}
-			row.Children(func() {
-				stBg, stFg := gitStatusPalette(p, change.Status)
-				stTxt := strings.TrimSpace(change.Status)
-				if stTxt == "" {
-					stTxt = "M"
-				}
-				ui.Box(c).MinWidth(18).Height(18).Padding(0, 4).Radius(5).Center().Shrink(0).
-					Background(stBg).Border(1, stFg.Alpha(0.24)).Children(func() {
-					ui.Text(c, stTxt).Font(p.CodeFont).FontSize(10).FontWeight(680).TextColor(stFg).SingleLine()
-				})
-				fileIconView(c, change.Path, 15)
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, base).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
-					if dir != "." && dir != "" {
-						ui.Text(c, dir).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-					}
-				})
-				if change.Binary {
-					ui.Text(c, s.tr("Binary")).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 				} else {
-					renderDiffDeltaPair(c, p, change.Added, change.Removed, 11, 560)
+					var totalAdded, totalRemoved int
+					for _, ch := range pv.changes {
+						totalAdded += ch.Added
+						totalRemoved += ch.Removed
+					}
+					summaryRow := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(7)
+					if nav.InFlight && nav.Direction < 0 && !nav.ReduceMotion {
+						summaryRow.Opacity(nav.ListAlpha)
+					}
+					summaryRow.Children(func() {
+						ui.Text(c, fmt.Sprintf("%d %s", len(pv.changes), s.tr("changed files"))).FontSize(12).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+						renderDiffDeltaPair(c, p, totalAdded, totalRemoved, 11.5, 560)
+					})
 				}
-			}).OnClick(func() { s.openDiff(t.ID, change.Path) })
-		}).Grow(1).MinHeight(0).Padding(4, 8, 10, 8).Gap(2)
-	}
+				s.ghGhostIconBtn(c, p, "refresh-changes", s.tr("Refresh"), kubai.RefreshCw(), false, pv.listingChanges).
+					OnClick(func() { s.loadChangesFor(t.ID, false) })
+			})
+
+			if pv.listingChanges && len(pv.changes) > 0 && pv.diffPath == "" {
+				wsShimmerBar(c, p, "changes-sync-bar", reduceMotion)
+			}
+
+			if pv.diffPath != "" {
+				detailBody := ui.Column(c.Key("ws-diff-detail-body-" + normDiff)).Grow(1).FillWidth().MinHeight(0)
+				if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
+					detailBody.Opacity(nav.BodyAlpha).Translate(nav.BodyOffsetX, 0)
+				}
+				detailBody.Children(func() {
+					if pv.diffErr != nil {
+						s.wsEmptyState(c, p, "diff-error", kubai.FileDiff(), s.tr("Could not load file diff"),
+							pv.diffErr.Error(), s.tr("Retry"), func() { s.openDiff(t.ID, pv.diffPath) })
+						return
+					}
+					if pv.binaryDiff {
+						display.Empty(c, display.EmptyProps{
+							Icon:  kubai.FileDiff(),
+							Title: s.tr("Binary file changed."),
+						})
+						return
+					}
+					if pv.diff != nil {
+						diffModeKey := "unified"
+						diffModeRank := 0
+						if s.prefs.DiffSplit {
+							diffModeKey = "split"
+							diffModeRank = 1
+						}
+						diffHost := ui.Column(c.Key("diff-body-host-" + pv.diffPath)).Grow(1).FillWidth().MinHeight(0).Clip()
+						diffHost.Children(func() {
+							diffStage := ui.Column(c.Key("diff-body-stage-" + pv.diffPath)).Grow(1).FillWidth().MinHeight(0)
+							s.applyTabContentReveal(c, diffHost, diffStage, "diff-mode-reveal", pv.diffPath+":"+diffModeKey, diffModeRank, 175*time.Millisecond, 10, true, reduceMotion)
+							diffStage.Children(func() {
+								if s.prefs.DiffSplit {
+									pv.diff.Layout = editor.DiffSplit
+									if p.Nebula {
+										// Spec 5.7, 23-side-by-side-diff: Baseline vs Worktree header bar
+										ui.Row(c).FillWidth().Height(26).Background(p.Surface).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Shrink(0).Children(func() {
+											baseLbl := s.tr("Baseline")
+											if t.BaseCommit != "" {
+												baseLbl += " · " + t.BaseCommit[:min(7, len(t.BaseCommit))]
+											}
+											ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).
+												BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+												ui.Text(c, baseLbl).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+											})
+											rightDiffLbl := s.tr("Current")
+											if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
+												rightDiffLbl = s.tr("Worktree")
+											}
+											ui.Row(c).Grow(1).Basis(0).Padding(0, 12).AlignItems(ui.Center).Children(func() {
+												ui.Text(c, rightDiffLbl).Font(p.CodeFont).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
+											})
+										})
+									}
+								} else {
+									pv.diff.Layout = editor.DiffUnified
+								}
+								pv.diff.Font.Family = p.CodeFont
+								pv.diff.Theme = p.editorTheme(c.Theme())
+								editor.DiffView(c.Key(pv.diffPath), pv.diff).Grow(1).FillWidth().MinHeight(0)
+							})
+						})
+						return
+					}
+					s.wsDetailLoadingView(c, p, "diff-loading", s.tr("Loading file diff…"))
+				})
+				return
+			}
+
+			listBody := ui.Column(c.Key("ws-diff-list-body-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
+			if nav.InFlight && nav.Direction < 0 && !nav.ReduceMotion {
+				listBody.Opacity(nav.ListAlpha)
+			}
+			listBody.Children(func() {
+				if !t.HasGitBaseline() {
+					s.wsEmptyState(c, p, "diff-plain-folder", kubai.Folder(), s.tr("Plain folder mode"),
+						s.tr("This directory does not have a Git baseline yet. Files and terminal work directly in the folder."), "", nil)
+					clearPaneNavPendingRestore(navHost, navKey)
+					return
+				}
+				if pv.listingChanges && len(pv.changes) == 0 {
+					s.wsLoadingView(c, p, "changes-loading", s.tr("Checking working tree changes…"), 4)
+					clearPaneNavPendingRestore(navHost, navKey)
+					return
+				}
+				if len(pv.changes) == 0 && !pv.listingChanges {
+					cleanDesc := s.tr("Modified files in this session will appear here.")
+					if showsWorktreeContext(t, s.projectFor(t.ProjectID)) {
+						cleanDesc = s.tr("Modified files in this session's worktree will appear here.")
+					}
+					s.wsEmptyState(c, p, "changes-empty", kubai.CircleCheck(), s.tr("Working tree clean"), cleanDesc, s.tr("Refresh"), func() {
+						s.loadChanges(false)
+					})
+					clearPaneNavPendingRestore(navHost, navKey)
+					return
+				}
+				ui.List(c.Key("changes-list"), &pv.changeList, len(pv.changes), func(i int) {
+					change := pv.changes[i]
+					normP := normWsNavPath(change.Path)
+					base := path.Base(change.Path)
+					dir := path.Dir(change.Path)
+					row := ui.ButtonBase(c.Key(change.Path)).Label(change.Path).FillWidth().MinHeight(38).Padding(5, 10).
+						Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(p.Transition)
+					consumePaneNavRestoreRow(navHost, navKey, normP, row)
+					if row.Hovered() {
+						row.Background(p.SidebarRowHover)
+					}
+					row.Children(func() {
+						stBg, stFg := gitStatusPalette(p, change.Status)
+						stTxt := strings.TrimSpace(change.Status)
+						if stTxt == "" {
+							stTxt = "M"
+						}
+						ui.Box(c).MinWidth(18).Height(18).Padding(0, 4).Radius(5).Center().Shrink(0).
+							Background(stBg).Border(1, stFg.Alpha(0.24)).Children(func() {
+							ui.Text(c, stTxt).Font(p.CodeFont).FontSize(10).FontWeight(680).TextColor(stFg).SingleLine()
+						})
+						fileIconView(c.Key("chg-ic-"+normP), change.Path, 15).
+							Transition(sharedNavElementTransition(wsDiffIconMatch{t.ID, normP}, reduceMotion, instant, kbdFlight))
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							applySharedNavText(
+								ui.Text(c.Key("chg-title-"+normP), base).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…"),
+								wsDiffTitleMatch{t.ID, normP}, reduceMotion, instant, kbdFlight,
+							)
+							if dir != "." && dir != "" {
+								ui.Text(c, dir).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							}
+						})
+						if change.Binary {
+							ui.Text(c, s.tr("Binary")).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+						} else {
+							renderDiffDeltaPair(c, p, change.Added, change.Removed, 11, 560)
+						}
+					}).OnClick(func() {
+						markPaneNavDrill(navHost, navKey, normP, row.FocusVisible())
+						s.openDiff(t.ID, change.Path)
+					})
+				}).Grow(1).MinHeight(0).Padding(4, 8, 10, 8).Gap(2)
+				clearPaneNavPendingRestore(navHost, navKey)
+			})
+		})
+	})
 }
 
 func (s *desktop) runPanel(c *ui.Context, p palette, t domain.Thread) {

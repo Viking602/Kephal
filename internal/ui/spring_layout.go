@@ -134,10 +134,16 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 		}
 	}
 
+	bodyResized := detectHostBoundsResized(body, "atelier-body")
+	canDockSideChanged := detectBreakpointChanged(body, "atelier-can-dock-side", canDockExpanded)
+
 	subOpen := s.subagentPanelOpen && found && !s.composingNew && s.workbench.mode == ""
+	s.syncSubagentPanelOpenState(subOpen)
 	subProg := panelRevealProgress(body, "atelier-sub-open", subOpen, reduceMotion, resetPanels)
 	sbDrawerOpen := !canDockExpanded && s.narrowSidebarDrawerOpen
-	sbDrawerProg := panelRevealProgress(body, "atelier-sb-drawer-open", sbDrawerOpen, reduceMotion, resetPanels)
+	sbDrawerKbd := s.syncNarrowSidebarOpenState(sbDrawerOpen)
+	sbDrawerW := clampF32(s.prefs.Sidebar, sidebarMinWidth, max(sidebarMinWidth, min(float32(300), winW-120)))
+	sbOvSnap := evalDrawerReveal(c, body, "atelier-sb-overlay-drawer", sbDrawerOpen, sbDrawerKbd, reduceMotion, resetPanels, s.themeWave.active || bodyResized || canDockSideChanged, -sbDrawerW, 0)
 
 	stageW := max(winW-curSideW-atelierBodyChromeWidth, 0)
 	// Resize a native WebView once. The regular stage can yield space in step
@@ -194,14 +200,15 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 		}
 		wsDocked = wsOpen && wsCanDock
 	}
-	subBottomProg := float32(0)
-	if subProg > 0.005 && !subDockRight && found && !s.composingNew {
-		subBottomProg = subProg
-	}
+	subBottomOpen := subOpen && !subDockRight && found && !s.composingNew
 	if !wsDocked || !liveCanDock || wsProg < 0.995 {
 		s.wsDragActive = false
 	}
-	s.workbench.wsOverlayOpen = !wsCanDock && !s.wsExpanded && (wsOpen || wsProg > 0.005) && wsFound
+	wsCanDockChanged := detectBreakpointChanged(body, "atelier-ws-can-dock", wsCanDock)
+	wsOverlayW := clampF32(stageW*0.58, minWorkspacePaneWidth, max(minWorkspacePaneWidth, min(float32(460), stageW-36)))
+	wsOverlayOpen := !wsCanDock && !s.wsExpanded && wsOpen && wsFound
+	wsOvSnap := evalDrawerReveal(c, body, "atelier-ws-overlay-drawer", wsOverlayOpen, false, reduceMotion, resetPanels, s.themeWave.active || bodyResized || wsCanDockChanged, wsOverlayW, 0)
+	s.workbench.wsOverlayOpen = !wsCanDock && !s.wsExpanded && wsOvSnap.Mounted && wsFound
 
 	body.Children(func() {
 		// ── Zone 2: Single Morphing Sidebar Card (Expanded <-> 48px Minimal Icon Rail) ──
@@ -217,17 +224,96 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 		// ── Zone 3 & 4: Main Stage Floating Island + Collapsible Right Floating Islands ──
 		ui.Row(c.Key("atelier-stage-wrap")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Gap(atelierStageGapWidth).Children(func() {
 			renderMain := func() {
-				s.atelierMainIsland(c, p, chrome, t, found, winH, subBottomProg, reduceMotion, resetPanels)
+				s.atelierMainIsland(c, p, chrome, t, found, winH, subBottomOpen, reduceMotion, resetPanels)
 			}
 
 			// Keep a single structurally persistent split tree across closed, animating, and
 			// docked workspace states so toggling the right panel NEVER unmounts/remounts
 			// atelier-main-island (preventing chat flash, scroll reset, and session-switch replay)
 			// and never remounts atelier-ws-island when the slide animation settles.
-			ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0).Children(func() {
-				wsExpandedFull := wsOpen && s.wsExpanded && wsFound
-				wsDockedVisible := !wsExpandedFull && wsCanDock && wsProg > 0.005 && wsFound
-				wsSettledDocked := wsDocked && liveCanDock && !s.wsExpanded && wsProg >= 0.995
+			type wsExpandState struct {
+				initialized bool
+				wasExpanded bool
+				mode        string // "ws-expand" or "ws-restore"
+				startedAt   time.Time
+				dur         time.Duration
+				active      bool
+				rmRun       bool
+				lastStageW  float32
+				hasStageW   bool
+			}
+			splitRow := ui.Row(c.Key("atelier-workspace-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Gap(0)
+			wsExpandedFull := wsOpen && s.wsExpanded && wsFound
+			wsDockedVisible := !wsExpandedFull && wsCanDock && wsProg > 0.005 && wsFound
+			wsSettledDocked := wsDocked && liveCanDock && !s.wsExpanded && wsProg >= 0.995
+			expSt := ui.Local(splitRow, "ws-exp-st", func() wsExpandState { return wsExpandState{} })
+			stageResized := expSt.hasStageW && wsStageW > 1 && absF32(wsStageW-expSt.lastStageW) > 1.0
+			if wsStageW > 1 {
+				expSt.lastStageW, expSt.hasStageW = wsStageW, true
+			}
+			if !expSt.initialized {
+				expSt.initialized = true
+				expSt.wasExpanded = wsExpandedFull
+			} else if wsExpandedFull != expSt.wasExpanded {
+				expSt.wasExpanded = wsExpandedFull
+				if resetPanels || s.themeWave.active || (!wsExpandedFull && !wsSettledDocked) {
+					expSt.active = false
+				} else {
+					if wsExpandedFull {
+						expSt.mode = "ws-expand"
+					} else {
+						expSt.mode = "ws-restore"
+					}
+					expSt.startedAt = c.Now()
+					expSt.active = true
+					if reduceMotion {
+						expSt.rmRun = true
+						expSt.dur = reduceMotionFadeDur
+					} else {
+						expSt.rmRun = false
+						expSt.dur = workspaceOpenDuration
+					}
+				}
+			} else if expSt.active && (stageResized || resetPanels || s.themeWave.active || s.wsDragActive) {
+				expSt.active = false
+			}
+			var wsExpK, wsExpBodyAlpha, wsExpStageAlpha float32 = 1, 1, 1
+			wsExpInFlight := false
+			wsExpDur := time.Duration(0)
+			if expSt.active {
+				el := c.Now().Sub(expSt.startedAt)
+				if el < 0 {
+					el = 0
+				}
+				if expSt.dur <= 0 || el >= expSt.dur {
+					expSt.active = false
+				} else {
+					raw := clamp01(float32(el) / float32(expSt.dur))
+					wsExpInFlight = true
+					wsExpDur = expSt.dur
+					c.AnimationFrame()
+					if expSt.rmRun || reduceMotion {
+						wsExpK = ui.EaseOut(raw)
+						wsExpStageAlpha = wsExpK
+					} else {
+						wsExpK = motion.SoftEase(raw)
+						wsExpBodyAlpha = clamp01((wsExpK - 0.35) / 0.65)
+					}
+				}
+			}
+			emitCardExpandSnapshot("ws-expand", cardExpandSnapshot{
+				Mode:         expSt.mode,
+				Progress:     wsExpK,
+				ScaleX:       1,
+				ScaleY:       1,
+				BodyAlpha:    wsExpBodyAlpha,
+				StageAlpha:   wsExpStageAlpha,
+				Duration:     wsExpDur,
+				InFlight:     wsExpInFlight,
+				ReduceMotion: reduceMotion,
+			})
+
+			splitRow.Children(func() {
 				renderWorkspace := func(moving bool, opacity float32) {
 					s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island", moving, func() {
 						ui.Box(c.Key("workspace-reveal-content")).Fill().MinWidth(0).MinHeight(0).
@@ -252,12 +338,23 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 					} else {
 						mainSlot.MinWidth(0)
 					}
+					if wsExpInFlight && expSt.mode == "ws-restore" {
+						if expSt.rmRun || reduceMotion {
+							mainSlot.Opacity(wsExpStageAlpha)
+						} else {
+							mainSlot.Opacity(wsExpBodyAlpha)
+						}
+					}
 					mainSlot.Children(renderMain)
 				}
 
 				if wsExpandedFull {
 					rightSlot := ui.Box(c.Key("atelier-ws-right-slot")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-					if !reduceMotion && !resetPanels {
+					if reduceMotion {
+						if wsExpInFlight {
+							rightSlot.Opacity(wsExpStageAlpha)
+						}
+					} else if !resetPanels && !nativeStage {
 						rightSlot.ZIndex(1).Transition(workspaceExpandTransition())
 					}
 					rightSlot.Children(func() {
@@ -274,13 +371,19 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 					rightSlot := ui.Box(c.Key("atelier-ws-right-slot")).FillHeight().MinHeight(0).Shrink(0)
 					if wsSettledDocked {
 						rightSlot.Width(wsW)
-						if nativeDock && !reduceMotion && !resetPanels {
+						if reduceMotion {
+							if wsExpInFlight && expSt.mode == "ws-restore" {
+								rightSlot.Opacity(wsExpStageAlpha)
+							}
+						} else if !resetPanels {
 							if s.wsDragActive {
 								// Keep the transition record alive without Exit while dragging
 								// so starting a splitter drag never spawns an exit ghost.
 								rightSlot.Transition(ui.ElementTransition{})
-							} else {
+							} else if nativeDock {
 								rightSlot.ZIndex(1).Transition(workspaceDockTransition())
+							} else if wsExpInFlight && expSt.mode == "ws-restore" {
+								rightSlot.ZIndex(1).Transition(workspaceRestoreTransition())
 							}
 						}
 					} else {
@@ -314,20 +417,29 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 
 			// Floating Workspace overlay sheet when the stage is too narrow to dock
 			// Conversation/CLI (>=620px) + Workspace (>=280px) side by side.
-			if !wsCanDock && !s.wsExpanded && wsProg > 0.005 && wsFound {
-				scrimCol := ui.RGBA(12, 16, 28, 0.16*wsProg)
+			if !wsCanDock && !s.wsExpanded && wsOvSnap.Mounted && wsFound {
+				scrimCol := ui.RGBA(12, 16, 28, 0.16*wsOvSnap.ScrimAlpha)
 				if p.Dark {
-					scrimCol = ui.RGBA(0, 0, 0, 0.36*wsProg)
+					scrimCol = ui.RGBA(0, 0, 0, 0.36*wsOvSnap.ScrimAlpha)
 				}
-				drawerW := clampF32(stageW*0.58, minWorkspacePaneWidth, max(minWorkspacePaneWidth, min(float32(460), stageW-36)))
-				ui.Box(c.Key("atelier-ws-overlay-layer")).Absolute().Top(0).Bottom(0).Left(0).Right(0).ClipX().Children(func() {
+				wsLayer := ui.Box(c.Key("atelier-ws-overlay-layer")).Absolute().Top(0).Bottom(0).Left(0).Right(0).Clip()
+				if !wsOvSnap.Open {
+					wsLayer.IgnoreInput(true)
+				}
+				wsLayer.Children(func() {
 					ui.Box(c.Key("atelier-ws-overlay-scrim")).Fill().Radius(14).Background(scrimCol).
 						OnClick(func() { s.prefs.ShowWorkspace = false })
-					ui.Box(c.Key("atelier-ws-overlay-panel")).Absolute().Top(0).Bottom(0).Right(0).
-						Width(drawerW).MinHeight(0).Radius(14).Background(p.PanelOpaque).
-						Translate((1-wsProg)*workspaceSlideOffset, 0).Opacity(wsProg).Children(func() {
-						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-overlay", wsAnimating, func() {
-							s.workspace(c, p, wsT, wsAnimating)
+					panel := ui.Box(c.Key("atelier-ws-overlay-panel")).Absolute().Top(0).Bottom(0).Right(0).
+						Width(wsOverlayW).MinHeight(0).Radius(14).Background(p.PanelOpaque).ZIndex(2)
+					if wsOvSnap.TranslateX != 0 {
+						panel.Translate(wsOvSnap.TranslateX, 0)
+					}
+					if wsOvSnap.Opacity < 0.999 {
+						panel.Opacity(wsOvSnap.Opacity)
+					}
+					panel.Children(func() {
+						s.atelierFloatingRightIsland(c, p, chrome, "atelier-ws-island-overlay", wsOvSnap.InFlight, func() {
+							s.workspace(c, p, wsT, wsOvSnap.InFlight)
 						})
 					})
 				})
@@ -336,22 +448,28 @@ func (s *desktop) atelierShell(c *ui.Context, p palette, t domain.Thread, found,
 
 		// Floating expanded sidebar drawer when the window is narrower than atelierExpandedMinWindow
 		// and the user explicitly toggles the sidebar open from the 48px icon rail.
-		if !canDockExpanded && sbDrawerProg > 0.005 {
-			scrimCol := ui.RGBA(12, 16, 28, 0.18*sbDrawerProg)
+		if !canDockExpanded && sbOvSnap.Mounted {
+			scrimCol := ui.RGBA(12, 16, 28, 0.18*sbOvSnap.ScrimAlpha)
 			if p.Dark {
-				scrimCol = ui.RGBA(0, 0, 0, 0.42*sbDrawerProg)
+				scrimCol = ui.RGBA(0, 0, 0, 0.42*sbOvSnap.ScrimAlpha)
 			}
-			drawerW := clampF32(s.prefs.Sidebar, sidebarMinWidth, max(sidebarMinWidth, min(float32(300), winW-120)))
-			ui.Box(c.Key("atelier-sb-overlay-layer")).Absolute().Top(10).Bottom(10).Left(10).Right(10).Children(func() {
+			sbLayer := ui.Box(c.Key("atelier-sb-overlay-layer")).Absolute().Top(10).Bottom(10).Left(10).Right(10).Clip()
+			if !sbOvSnap.Open {
+				sbLayer.IgnoreInput(true)
+			}
+			sbLayer.Children(func() {
 				ui.Box(c.Key("atelier-sb-overlay-scrim")).Fill().Radius(14).Background(scrimCol).
 					OnClick(func() { s.narrowSidebarDrawerOpen = false })
 				card := ui.Box(c.Key("atelier-sb-overlay-card")).Absolute().Top(0).Bottom(0).Left(0).
-					Width(drawerW).MinHeight(0).Radius(14).Clip().
+					Width(sbDrawerW).MinHeight(0).Radius(14).Clip().ZIndex(2).
 					Background(p.PanelOpaque).
 					Border(1, chrome.SidebarBorder).
 					Shadow(0, 14, 34, 0, chrome.SidebarShadow)
-				if sbDrawerProg < 0.999 {
-					card.Translate(-(1-sbDrawerProg)*28, 0).Opacity(clampF32(sbDrawerProg*1.25, 0, 1))
+				if sbOvSnap.TranslateX != 0 {
+					card.Translate(sbOvSnap.TranslateX, 0)
+				}
+				if sbOvSnap.Opacity < 0.999 {
+					card.Opacity(sbOvSnap.Opacity)
 				}
 				card.Children(func() {
 					s.atelierExpandedSidebar(c, p, chrome, t, found, false)
@@ -395,6 +513,16 @@ func workspaceExpandTransition() ui.ElementTransition {
 		Width:        true,
 		ScaleContent: true,
 		Enter:        &ui.Motion{X: workspaceSlideOffset},
+	}
+}
+
+func workspaceRestoreTransition() ui.ElementTransition {
+	return ui.ElementTransition{
+		Duration:     workspaceOpenDuration,
+		Ease:         workspaceOpenEase,
+		Position:     true,
+		Width:        true,
+		ScaleContent: true,
 	}
 }
 
@@ -898,7 +1026,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 				Width(dockSlotW).Height(28).AlignItems(ui.Center).Justify(ui.End).Shrink(0)
 			if showBottomToggle || showRightToggle {
 				dockSlot.Children(func() {
-					dockToggle := func(key, tip, hk string, icon *ui.SVG, active bool, onClick func()) {
+					dockToggle := func(key, tip, hk string, icon *ui.SVG, active bool, onClick func(ui.Element)) ui.Element {
 						b := ui.ButtonBase(c.Key(key)).Label(tip).
 							Size(24, 22).Radius(6.5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 						icCol := p.IconMuted
@@ -913,19 +1041,24 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 						}
 						b.Children(func() {
 							ui.Icon(c, icon).FontSize(14).TextColor(icCol)
-						}).OnClick(onClick)
-						overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+						}).OnClick(func() { onClick(b) })
+						if !b.Focused() {
+							overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+						}
+						return b
 					}
 
 					ui.Row(c.Key("atelier-dock-toggles")).Height(28).Padding(0, 3).Gap(2).Radius(9).
 						AlignItems(ui.Center).Shrink(0).Background(p.SidebarControl).Border(1, p.Border).Children(func() {
 						if showBottomToggle {
-							dockToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func() {
+							checksBtn := dockToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
+								s.markBottomDrawerTriggered(btn.FocusVisible(), true)
 								s.toggleTerminal(t)
 							})
+							s.consumeBottomDrawerRestoreTrigger(checksBtn)
 						}
 						if showRightToggle {
-							dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func() {
+							dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func(_ ui.Element) {
 								s.toggleWorkspacePanel()
 							})
 						}
@@ -1088,13 +1221,16 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 					ui.Box(c).Absolute().Top(4).Right(4).Size(5.5, 5.5).Radius(3).Background(dotCol)
 				}
 			}).OnClick(onClick)
-			overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+			if !b.Focused() {
+				overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+			}
 			return b
 		}
 
 		// Middle navigation icons: clicking Sessions smoothly expands back to remembered width
 		// (or toggles the floating sidebar overlay drawer when window width is below atelierExpandedMinWindow).
-		railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", kubai.MessageSquare(), s.workbench.mode == "" && (!canDockExpanded && s.narrowSidebarDrawerOpen || canDockExpanded), false, false, func() {
+		var railSessBtn ui.Element
+		railSessBtn = railBtn("rail-sessions", s.tr("Show sidebar"), "mod+b", kubai.MessageSquare(), s.workbench.mode == "" && (!canDockExpanded && s.narrowSidebarDrawerOpen || canDockExpanded), false, false, func() {
 			if s.workbench.mode != "" {
 				s.setWorkbenchMode(workbenchSessions)
 				return
@@ -1102,9 +1238,11 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 			if canDockExpanded {
 				s.prefs.SidebarHidden = false
 			} else {
+				s.markNarrowSidebarTriggered(railSessBtn.FocusVisible())
 				s.narrowSidebarDrawerOpen = !s.narrowSidebarDrawerOpen
 			}
 		})
+		s.consumeNarrowSidebarRestoreTrigger(railSessBtn)
 		railBtn("rail-board", "Task Board", "", kubai.Layers(), s.workbench.mode == workbenchBoard, false, false, func() {
 			s.setWorkbenchMode(workbenchBoard)
 		})
@@ -1127,9 +1265,12 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 		ui.Box(c).Width(20).Height(1).Margin(1, 0).Background(p.Border.Alpha(0.75)).Shrink(0)
 
 		// Bottom utility icons: Search (Cmd+K), Appearance toggle, Settings (Cmd+,)
-		railBtn("rail-search", s.tr("Command palette"), "mod+k", kubai.Search(), s.paletteOpen, false, false, func() {
+		var railSearchBtn ui.Element
+		railSearchBtn = railBtn("rail-search", s.tr("Command palette"), "mod+k", kubai.Search(), s.paletteOpen, false, false, func() {
+			armModalTriggerFocus(railSearchBtn, "cmd-palette", railSearchBtn.FocusVisible())
 			s.openPalette()
 		})
+		syncModalTriggerFocus(railSearchBtn, "cmd-palette", s.paletteOpen, s.settings || s.picker.open || s.composingNew)
 		themeTip := s.tr("Switch to dark mode")
 		themeIcon := kubai.Moon()
 		if p.Dark {
@@ -1140,9 +1281,12 @@ func (s *desktop) atelierMinimalRail(c *ui.Context, p palette, chrome atelierChr
 		railThemeBtn = railBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
 			s.toggleAppearanceFrom(c, p, railThemeBtn.Bounds())
 		}).KeepFocus()
-		railBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
+		var railSettingsBtn ui.Element
+		railSettingsBtn = railBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
+			armModalTriggerFocus(railSettingsBtn, "settings-modal", railSettingsBtn.FocusVisible())
 			s.openSettings(-1, "")
 		})
+		syncModalTriggerFocus(railSettingsBtn, "settings-modal", s.settings, s.paletteOpen || s.picker.open || s.needsConfirm)
 	})
 }
 
@@ -1163,7 +1307,8 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 
 	ui.Column(c.Key("atelier-session-shelf")).Fill().MinHeight(0).Gap(0).Children(func() {
 		// ── Top Control Stack: [+ 新建会话 ⌘N] + [⇤]  &  [📁 全部项目 N ↕] + [📁+] ──
-		ui.Column(c).FillWidth().Padding(10, 10, 4, 10).Gap(7).Shrink(0).Children(func() {
+		sbTopStack := ui.Column(c.Key("atelier-sb-top-stack")).FillWidth().Padding(10, 10, 4, 10).Gap(7).Shrink(0)
+		sbTopStack.Children(func() {
 			// Primary Row: New Session CTA (or New Agent CLI dropdown in CLI mode) + Collapse-to-Rail button
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if s.workbench.cliMode {
@@ -1238,15 +1383,21 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 						addBtn.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
 						addFg = p.Text
 					}
-					addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(14).TextColor(addFg) }).OnClick(s.pickProject)
+					addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(14).TextColor(addFg) }).OnClick(func() {
+						armModalTriggerFocus(addBtn, "project-picker", addBtn.FocusVisible())
+						s.pickProject()
+					})
+					syncModalTriggerFocus(addBtn, "project-picker", s.picker.open, s.settings || s.paletteOpen)
 					overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
 				})
 			}
 
 			// Inline search strip only when a query is active (keeps top clean; Cmd+K / bottom 🔍 opens palette)
-			if s.search != "" || s.searchFocus {
-				searchRow := ui.Row(c).FillWidth().Height(32).Padding(0, 8, 0, 10).Gap(6).Radius(9).
-					AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.AccentFill.Alpha(0.38)).Shrink(0)
+			inlineSearchOpen := s.search != "" || s.searchFocus
+			s.animatedDisclosureOn(c, sbTopStack, "atelier-sb-inline-search", inlineSearchOpen, reduceMotion, func() {
+				searchRow := ui.Row(c.Key("atelier-sb-search-row")).FillWidth().Height(32).Padding(0, 8, 0, 10).Gap(6).Radius(9).
+					AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.AccentFill.Alpha(0.38)).Shrink(0).
+					Transition(searchBarRevealTransition(p, reduceMotion, s.themeWave.active))
 				searchRow.Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
@@ -1257,14 +1408,15 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 						in.Focus()
 					}
 					clr := ui.ButtonBase(c.Key("clear-search")).Label(s.tr("Clear search")).
-						Size(18, 18).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
+						Size(18, 18).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).
+						Transition(searchControlSwapTransition(p, reduceMotion, s.themeWave.active))
 					if clr.Hovered() {
 						clr.Background(p.SurfaceHover)
 					}
 					clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
 						OnClick(func() { s.search = "" })
 				})
-			}
+			})
 		})
 
 		s.sidebarModeNav(c, p)
@@ -1392,16 +1544,21 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 					ui.Box(c).Absolute().Top(4).Right(4).Size(5, 5).Radius(2.5).Background(dotCol)
 				}
 			}).OnClick(onClick)
-			overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+			if !b.Focused() {
+				overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+			}
 			return b
 		}
 
 		ui.Row(c.Key("atelier-sb-footer")).Shrink(0).FillWidth().Height(42).
 			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
 			Padding(0, 8).Gap(3).AlignItems(ui.Center).Children(func() {
-			utilBtn("rail-search", s.tr("Command palette"), "mod+k", kubai.Search(), s.paletteOpen, false, false, func() {
+			var footerSearchBtn ui.Element
+			footerSearchBtn = utilBtn("rail-search", s.tr("Command palette"), "mod+k", kubai.Search(), s.paletteOpen, false, false, func() {
+				armModalTriggerFocus(footerSearchBtn, "cmd-palette", footerSearchBtn.FocusVisible())
 				s.openPalette()
 			})
+			syncModalTriggerFocus(footerSearchBtn, "cmd-palette", s.paletteOpen, s.settings || s.picker.open || s.composingNew)
 			_, wsFound := s.workspaceTarget(t, found)
 			utilBtn("rail-workspace", s.tr("Workspace"), "mod+\\", kubai.Folder(), s.prefs.ShowWorkspace && wsFound, !wsFound, changeFiles > 0, func() {
 				s.toggleWorkspacePanel()
@@ -1420,16 +1577,19 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			footerThemeBtn = utilBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
 				s.toggleAppearanceFrom(c, p, footerThemeBtn.Bounds())
 			}).KeepFocus()
-			utilBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
+			var footerSettingsBtn ui.Element
+			footerSettingsBtn = utilBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
+				armModalTriggerFocus(footerSettingsBtn, "settings-modal", footerSettingsBtn.FocusVisible())
 				s.openSettings(-1, "")
 			})
+			syncModalTriggerFocus(footerSettingsBtn, "settings-modal", s.settings, s.paletteOpen || s.picker.open || s.needsConfirm)
 		})
 	})
 }
 
 // atelierMainIsland renders Zone 3: the Elevated Floating Stage Island containing the
 // slim session sub-header, conversation stream, collapsible terminal drawer, and composer.
-func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, winH, subBottomProg float32, reduceMotion, resetPanels bool) {
+func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, winH float32, subBottomOpen, reduceMotion, resetPanels bool) {
 	wbKey, wbOrder, wbHoriz := s.workbenchStageKey(t.ID)
 	// Restore the conversation with its settled material on the first frame.
 	// Sliding the transcript under the floating header would require bypassing
@@ -1492,59 +1652,97 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 				return
 			}
 
-			chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+			chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
 			chkOpen := s.prefs.ShowChecks && found
-			chkProg := panelRevealProgress(chkWrap, "atelier-checks-open", chkOpen, reduceMotion, resetPanels)
+			chkKbd := s.syncBottomDrawerOpenState(chkOpen)
+			chkResized := detectHostBoundsResized(chkWrap, "atelier-checks-stage")
 			islandH := max(winH-66, 360)
 			minTopPct, maxTopPct := atelierTerminalSplitBounds(islandH)
-			if !chkOpen || chkProg < 0.995 {
+			effTop := clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
+			maxChkH := max(minTerminalPaneHeight, islandH-minConversationPaneHeight)
+			chkTargetH := clampF32(islandH*(1-effTop/100), minTerminalPaneHeight, maxChkH)
+			chkSnap := evalDrawerReveal(c, chkWrap, "atelier-checks-drawer", chkOpen, chkKbd, reduceMotion, resetPanels, s.themeWave.active || chkResized, 0, chkTargetH)
+			chkDocked := chkSnap.SettledOpen || (chkOpen && chkSnap.ReduceMotion)
+			s.syncBottomDrawerSettledState(chkDocked)
+			if !chkDocked {
 				s.termSplitActive = false
 			}
 			chkWrap.Children(func() {
-				if chkOpen && chkProg >= 0.995 {
+				if chkDocked {
 					if s.termSplitActive && s.termSplitLive != s.termSplitLastClamped {
 						s.prefs.TerminalSplit = clampF32(s.termSplitLive, minTopPct, maxTopPct)
 					}
-					effTop := clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
+					effTop = clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
 					s.termSplitLive = effTop
 					s.termSplitLastClamped = effTop
 					s.termSplitActive = true
 
 					ui.SplitVerticalPercent(c.Key("atelier-terminal-split"), &s.termSplitLive,
 						func() { s.conversation(c, p, t, found) },
-						func() { s.bottom(c, p, t, false) },
+						func() {
+							if chkSnap.Opacity < 0.999 {
+								ui.Box(c.Key("atelier-term-fade")).Fill().MinHeight(0).Opacity(chkSnap.Opacity).Children(func() {
+									s.bottom(c, p, t, false)
+								})
+							} else {
+								s.bottom(c, p, t, false)
+							}
+						},
 					).SplitReset(clampF32(70, minTopPct, maxTopPct)).Grow(1).MinHeight(0).Fill()
-				} else if chkProg > 0.005 && found {
-					effTop := clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
-					maxChkH := max(minTerminalPaneHeight, islandH-minConversationPaneHeight)
-					chkTargetH := clampF32(islandH*(1-effTop/100), minTerminalPaneHeight, maxChkH)
-					ui.Column(c.Key("atelier-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
-						s.conversation(c, p, t, found)
-					})
-					ui.Box(c.Key("atelier-term-anim")).FillWidth().Height(chkTargetH * chkProg).Clip().Shrink(0).Children(func() {
-						ui.Box(c).FillWidth().Height(chkTargetH).
-							Opacity(clampF32(chkProg*1.15, 0, 1)).
-							Translate(0, (1-chkProg)*18).Children(func() {
-							s.bottom(c, p, t, false)
-						})
-					})
 				} else {
 					s.conversation(c, p, t, found)
+					if chkSnap.Mounted && found {
+						sheet := ui.Box(c.Key("atelier-term-sheet")).Absolute().Bottom(0).Left(0).Right(0).
+							Height(chkTargetH).Background(p.PanelOpaque).ZIndex(2).
+							Shadow(0, -6, 20, 0, ui.RGBA(0, 0, 0, 0.14*chkSnap.Progress))
+						if !chkSnap.Open {
+							sheet.IgnoreInput(true)
+						}
+						if chkSnap.TranslateY != 0 {
+							sheet.Translate(0, chkSnap.TranslateY)
+						}
+						if chkSnap.Opacity < 0.999 {
+							sheet.Opacity(chkSnap.Opacity)
+						}
+						sheet.Children(func() {
+							s.bottom(c, p, t, false)
+						})
+					}
 				}
 			})
 
 			// Bottom Subagent Drawer fallback when horizontal stage cannot dock the Subagent panel
 			// side by side without squeezing Conversation below minConversationPaneWidth.
-			if subBottomProg > 0.005 && found {
-				drawerH := clampF32(islandH*0.42, 200, max(200, min(float32(380), islandH-minConversationPaneHeight)))
-				ui.Box(c.Key("atelier-sub-bottom-slot")).FillWidth().Height(drawerH*subBottomProg).Clip().Shrink(0).
-					Material(translucentGlassMaterial(p, chrome.RightIslandBg, 0.36, 0.38)).
-					BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75)).Children(func() {
-					ui.Box(c).FillWidth().Height(drawerH).
-						Opacity(clampF32(subBottomProg*1.15, 0, 1)).
-						Translate(0, (1-subBottomProg)*20).Children(func() {
-						s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-					})
+			subDrawerH := clampF32(islandH*0.42, 200, max(200, min(float32(380), islandH-minConversationPaneHeight)))
+			subResized := detectHostBoundsResized(stageBody, "atelier-sub-bottom-stage")
+			subBotSnap := evalDrawerReveal(c, stageBody, "atelier-sub-bottom-drawer", subBottomOpen, false, reduceMotion, resetPanels, s.themeWave.active || subResized, 0, subDrawerH)
+			subBotDocked := subBotSnap.SettledOpen || (subBottomOpen && subBotSnap.ReduceMotion)
+			if subBotDocked && found {
+				slot := ui.Box(c.Key("atelier-sub-bottom-slot")).FillWidth().Height(subDrawerH).Clip().Shrink(0).
+					Background(p.PanelOpaque).
+					BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75))
+				if subBotSnap.Opacity < 0.999 {
+					slot.Opacity(subBotSnap.Opacity)
+				}
+				slot.Children(func() {
+					s.subagentPanel(c, p, t, s.sessions[t.ID], true)
+				})
+			} else if subBotSnap.Mounted && found {
+				sheet := ui.Box(c.Key("atelier-sub-bottom-sheet")).Absolute().Bottom(0).Left(0).Right(0).
+					Height(subDrawerH).Clip().Background(p.PanelOpaque).ZIndex(2).
+					BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75)).
+					Shadow(0, -8, 22, 0, ui.RGBA(0, 0, 0, 0.14*subBotSnap.Progress))
+				if !subBotSnap.Open {
+					sheet.IgnoreInput(true)
+				}
+				if subBotSnap.TranslateY != 0 {
+					sheet.Translate(0, subBotSnap.TranslateY)
+				}
+				if subBotSnap.Opacity < 0.999 {
+					sheet.Opacity(subBotSnap.Opacity)
+				}
+				sheet.Children(func() {
+					s.subagentPanel(c, p, t, s.sessions[t.ID], true)
 				})
 			}
 		})

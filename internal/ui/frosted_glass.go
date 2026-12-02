@@ -715,7 +715,8 @@ func modalScrimGlassMaterial(p palette, scrim ui.Color, radius float32) frostedM
 }
 
 // liquidPopover is a drop-in Liquid Glass replacement for overlay.Popover that attaches
-// a vivid curved-bezel Liquid Glass dropdown panel to anchor and wires click toggling.
+// a vivid curved-bezel Liquid Glass dropdown panel to anchor, expands from the anchor
+// corner along SoftEase (150ms fade under ReduceMotion), and restores trigger focus on close.
 func liquidPopover(
 	c *ui.Context,
 	key string,
@@ -732,22 +733,35 @@ func liquidPopover(
 	anchor.OnClick(func() {
 		*open = !*open
 	})
+	rm := p.ReduceMotion || c.Preferences().ReduceMotion
+	instant := bypass || p.Transition.Duration < 0
+	var dir motion.Side
+	switch placement {
+	case overlay.Top:
+		dir = motion.Top
+	case overlay.Left:
+		dir = motion.Left
+	case overlay.Right:
+		dir = motion.Right
+	default:
+		dir = motion.Bottom
+	}
+	tr := panelCornerOpenTransition(dir, rm, instant)
+	panelFocusWithin := false
+	pressedOutside := false
 	ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
-		var tr ui.ElementTransition
 		switch placement {
 		case overlay.Top:
 			panel.AttachTo(anchor, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 8, 0).AttachedOrigin()
-			tr = motion.Toward(motion.Popup(), motion.Top)
 		case overlay.Left:
 			panel.AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorTopRight).Margin(0, 8, 0, 0).AttachedOrigin()
-			tr = motion.Toward(motion.Popup(), motion.Left)
 		case overlay.Right:
 			panel.AttachTo(anchor, ui.AnchorTopRight, ui.AnchorTopLeft).Margin(0, 0, 0, 8).AttachedOrigin()
-			tr = motion.Toward(motion.Popup(), motion.Right)
 		default: // overlay.Bottom
 			panel.AttachTo(anchor, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(8, 0, 0, 0).AttachedOrigin()
-			tr = motion.Toward(motion.Popup(), motion.Bottom)
 		}
+		panelFocusWithin = panel.FocusWithin()
+		pressedOutside = panel.PressedOutside()
 		panel.Padding(8).Radius(16).
 			Material(liquidDropdownMaterial(p, bypass)).
 			Border(1, liquidGlassBorder(p)).
@@ -755,14 +769,21 @@ func liquidPopover(
 			Clip().TextColor(p.Text).Transition(tr)
 		panel.Children(content)
 	})
+	syncPopoverFocus(anchor, key, *open, panelFocusWithin, pressedOutside)
 }
 
 func styleLiquidMenuPanel(panel ui.Element, p palette, bypass bool) {
+	styleLiquidMenuPanelDir(panel, p, motion.Bottom, bypass)
+}
+
+func styleLiquidMenuPanelDir(panel ui.Element, p palette, dir motion.Side, bypass bool) {
+	rm := p.ReduceMotion
+	instant := bypass || p.Transition.Duration < 0
 	panel.MinWidth(188).Padding(5).Radius(14).
 		Material(liquidDropdownMaterial(p, bypass)).
 		Border(1, liquidGlassBorder(p)).
 		Shadow(0, 16, 40, 0, liquidGlassShadow(p)).
-		Clip().TextColor(p.Text).Transition(motion.Popup())
+		Clip().TextColor(p.Text).Transition(panelCornerOpenTransition(dir, rm, instant))
 }
 
 // styleGlassOptionRow applies Vortex's unified crystalline Liquid Glass selected & hover
@@ -807,13 +828,19 @@ func liquidModalDialog(
 	if p.Dark {
 		backdropCol = ui.RGBA(5, 7, 16, 0.56)
 	}
+	rm := p.ReduceMotion || c.Preferences().ReduceMotion
+	backdropTr := overlayFadeTransition(p, rm)
+	panelTr := liquidModalPanelTransition(p, rm)
+	emitModalA11ySnapshot(key+"-backdrop", backdropTr, rm)
+	emitModalA11ySnapshot(key+"-panel", panelTr, rm)
 	ui.DialogBase(c.Key(key), open, func(backdrop, panel ui.Element) {
-		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).Justify(ui.Center).AlignItems(ui.Center).Padding(24)
+		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).Justify(ui.Center).AlignItems(ui.Center).Padding(24).
+			Transition(backdropTr)
 		panel.Width(width).MaxWidth(width).Radius(16).
 			Material(liquidDialogMaterial(p, bypass)).
 			Border(1, liquidGlassBorder(p)).
 			Shadow(0, 28, 72, 0, liquidGlassShadow(p)).
-			Clip().TextColor(p.Text).Transition(motion.Modal()).Children(func() {
+			Clip().TextColor(p.Text).Transition(panelTr).Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
 				ui.Row(c).FillWidth().Padding(14, 16, 12, 18).Gap(10).AlignItems(ui.Center).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
@@ -835,6 +862,10 @@ func liquidModalDialog(
 }
 
 func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p palette) {
+	renderLiquidMenuItemWithHighlight(c, row, it, p, nil)
+}
+
+func renderLiquidMenuItemWithHighlight(c *ui.Context, row ui.Element, it overlay.MenuItem, p palette, highlightOwned *bool) bool {
 	row.Label(it.Label).
 		FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(9).
 		AlignItems(ui.Center).Justify(ui.Start).Disabled(it.Disabled).
@@ -853,18 +884,25 @@ func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p 
 	} else {
 		row.Cursor(ui.CursorPointer)
 		if active {
-			if it.Danger {
-				row.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.28))
-			} else {
-				row.Background(settingsGlassHoverBg(p).Mix(p.Accent, 0.12)).
-					Border(1, settingsGlassHoverBorder(p).Mix(p.Accent, 0.24))
-				if !glassIsSolid(p.GlassLevel) {
-					sh := p.Shadow.Alpha(0.18)
-					if p.Dark {
-						sh = ui.RGBA(0, 0, 0, 0.24)
+			if highlightOwned == nil {
+				if it.Danger {
+					row.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.28))
+				} else {
+					row.Background(settingsGlassHoverBg(p).Mix(p.Accent, 0.12)).
+						Border(1, settingsGlassHoverBorder(p).Mix(p.Accent, 0.24))
+					if !glassIsSolid(p.GlassLevel) {
+						sh := p.Shadow.Alpha(0.18)
+						if p.Dark {
+							sh = ui.RGBA(0, 0, 0, 0.24)
+						}
+						row.Shadow(0, 1, 6, 0, sh)
 					}
-					row.Shadow(0, 1, 6, 0, sh)
 				}
+			} else {
+				dangerMix := boolToF32(it.Danger)
+				paintElasticPillFallback(row, highlightOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+					paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+				})
 			}
 		}
 	}
@@ -881,11 +919,12 @@ func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p 
 			display.Hotkey(c, it.Hotkey, display.HotkeyProps{Compact: true, Size: ltheme.Small})
 		}
 	})
+	return active
 }
 
 // liquidDropdownMenu is a drop-in Liquid Glass replacement for overlay.DropdownMenu:
-// renders the trigger button and a vivid curved-bezel Liquid Glass dropdown menu,
-// returning the chosen MenuItem.Key on the frame it is clicked.
+// renders the trigger button and a corner-expanding Liquid Glass dropdown menu with
+// 25ms item stagger, a single sliding hover/keyboard highlight capsule, and trigger focus return.
 func liquidDropdownMenu(
 	c *ui.Context,
 	key string,
@@ -906,34 +945,84 @@ func liquidDropdownMenu(
 		*open = !*open
 	}
 
+	rm := p.ReduceMotion || c.Preferences().ReduceMotion
+	instant := bypass || p.Transition.Duration < 0
 	var chosen string
+	panelFocusWithin := false
+	pressedOutside := false
+	justOpenedByKbd := false
+	if *open {
+		justOpenedByKbd = syncPopoverFocus(trigger, key+"-menu", true, false, false)
+	}
 	ui.PopoverBase(c.Key(key+"-menu"), trigger, open, func(panel ui.Element) {
 		panel.AttachTo(trigger, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		styleLiquidMenuPanel(panel, p, bypass)
+		styleLiquidMenuPanelDir(panel, p, motion.Bottom, bypass)
+		panelFocusWithin = panel.FocusWithin()
+		pressedOutside = panel.PressedOutside()
 		panel.Children(func() {
-			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
-				for i, item := range items() {
+			list := ui.Column(c.Key(key + "-menu-list")).FillWidth().Gap(1.5)
+			menuItems := items()
+			stagger := beginMenuStagger(c, list, key+"-menu", len(menuItems), rm, instant)
+			var hlItems []menuHighlightItem
+			var hlOwned bool
+			activeKey := ""
+			kbdHighlight := false
+			focusedFirst := false
+			list.Children(func() {
+				visIdx := 0
+				for i, item := range menuItems {
 					it := item
 					if it.Divider {
-						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+						div := ui.Box(c.Key(fmt.Sprintf("%s-div-%d", key, i))).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+						stagger.Apply(div, visIdx, 1)
 						continue
 					}
-					row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-item-%d-%s", key, i, it.Key)))
-					renderLiquidMenuItem(c, row, it, p)
-					row.OnClick(func() {
+					itemKey := fmt.Sprintf("%s-item-%d-%s", key, i, it.Key)
+					row := ui.ButtonBase(c.Key(itemKey))
+					if justOpenedByKbd && !focusedFirst && !it.Disabled {
+						focusedFirst = true
+						row.Focus()
+					}
+					active := renderLiquidMenuItemWithHighlight(c, row, it, p, &hlOwned)
+					baseOp := float32(1)
+					if it.Disabled {
+						baseOp = 0.45
+					}
+					stagger.Apply(row, visIdx, baseOp)
+					visIdx++
+					if !it.Disabled {
+						hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row, Danger: it.Danger})
+						if active {
+							activeKey = itemKey
+							if row.Focused() || row.Highlighted() {
+								kbdHighlight = true
+							}
+						}
+					}
+					if row.Clicked() && !it.Disabled {
 						*open = false
 						chosen = it.Key
-					})
+					}
 				}
 			})
+			snap := attachSlidingMenuHighlight(list, key+"-menu-hl", activeKey, hlItems, menuHighlightOpts{
+				Radius:            9,
+				KeyboardTriggered: kbdHighlight,
+				ReduceMotion:      rm,
+				Instant:           instant,
+			}, func(pt *ui.Painter, pr ui.Rect, dangerMix, _, alpha float32) {
+				paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+			})
+			hlOwned = snap.Active
 		})
 	})
+	syncPopoverFocus(trigger, key+"-menu", *open, panelFocusWithin, pressedOutside)
 	return chosen
 }
 
 // liquidContextMenu is a drop-in Liquid Glass replacement for overlay.ContextMenu:
-// opens at the right-click / Ctrl-click location on target with the exact same Liquid Glass
-// bezel, typography, hover highlights, and divider rhythm as liquidDropdownMenu.
+// opens from the click corner with 25ms item stagger and a single sliding hover/keyboard
+// highlight capsule matching liquidDropdownMenu.
 func liquidContextMenu(
 	c *ui.Context,
 	target ui.Element,
@@ -943,26 +1032,62 @@ func liquidContextMenu(
 ) string {
 	open := ui.Local(target, "liquidContextMenu", func() bool { return false })
 	m := ui.ContextMenuBase(c, target, open)
+	rm := p.ReduceMotion || c.Preferences().ReduceMotion
+	instant := bypass || p.Transition.Duration < 0
 	var chosen string
 	m.Popup(func(panel ui.Element) {
 		panel.AttachedOrigin()
-		styleLiquidMenuPanel(panel, p, bypass)
+		styleLiquidMenuPanelDir(panel, p, motion.Bottom, bypass)
 		panel.Children(func() {
-			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
-				for i, item := range items() {
+			list := ui.Column(c.Key("liquid-ctx-list")).FillWidth().Gap(1.5)
+			menuItems := items()
+			stagger := beginMenuStagger(c, list, "liquid-ctx", len(menuItems), rm, instant)
+			var hlItems []menuHighlightItem
+			var hlOwned bool
+			activeKey := ""
+			kbdHighlight := false
+			list.Children(func() {
+				visIdx := 0
+				for i, item := range menuItems {
 					it := item
 					if it.Divider {
-						ui.Box(c.Key(i)).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+						div := ui.Box(c.Key(i)).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+						stagger.Apply(div, visIdx, 1)
 						continue
 					}
+					itemKey := fmt.Sprintf("ctx-%d-%s", i, it.Key)
 					row := m.Item()
-					renderLiquidMenuItem(c, row, it, p)
+					active := renderLiquidMenuItemWithHighlight(c, row, it, p, &hlOwned)
+					baseOp := float32(1)
+					if it.Disabled {
+						baseOp = 0.45
+					}
+					stagger.Apply(row, visIdx, baseOp)
+					visIdx++
+					if !it.Disabled {
+						hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row, Danger: it.Danger})
+						if active {
+							activeKey = itemKey
+							if row.Highlighted() || row.Focused() {
+								kbdHighlight = true
+							}
+						}
+					}
 					if row.Clicked() && !it.Disabled {
 						*open = false
 						chosen = it.Key
 					}
 				}
 			})
+			snap := attachSlidingMenuHighlight(list, "liquid-ctx-hl", activeKey, hlItems, menuHighlightOpts{
+				Radius:            9,
+				KeyboardTriggered: kbdHighlight,
+				ReduceMotion:      rm,
+				Instant:           instant,
+			}, func(pt *ui.Painter, pr ui.Rect, dangerMix, _, alpha float32) {
+				paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+			})
+			hlOwned = snap.Active
 		})
 	})
 	return chosen
@@ -1127,7 +1252,7 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 				Material(liquidPopoverMaterial(p, s.themeWave.active)).
 				Border(1, liquidGlassBorder(p)).
 				Shadow(0, 6, 20, 0, liquidGlassShadow(p)).
-				Transition(motion.Popup())
+				Transition(panelCornerOpenTransition(motion.Top, s.reduceMotion(c), s.themeWave.active || p.Transition.Duration < 0))
 			pill.Children(func() {
 				addLbl := s.tr("Add to conversation")
 				addBtn := ui.ButtonBase(c.Key(key+"/sel-pill-add")).KeepFocus().Label(addLbl).
@@ -1185,7 +1310,24 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 			return
 		}
 		panel.Children(func() {
-			ui.Column(c).FillWidth().Gap(1.5).Children(func() {
+			rm := s.reduceMotion(c)
+			instant := s.themeWave.active || p.Transition.Duration < 0
+			list := ui.Column(c.Key(key + "/sel-menu-list")).FillWidth().Gap(1.5)
+			itemCount := 1
+			if targetThreadID != "" {
+				itemCount++
+			}
+			trimmedFull := strings.TrimSpace(st.fullText)
+			showCopyAll := trimmedFull != "" && trimmedFull != strings.TrimSpace(st.selectedText)
+			if showCopyAll {
+				itemCount++
+			}
+			stagger := beginMenuStagger(c, list, key+"/sel-menu", itemCount, rm, instant)
+			var hlItems []menuHighlightItem
+			var hlOwned bool
+			activeKey := ""
+			list.Children(func() {
+				visIdx := 0
 				if targetThreadID != "" {
 					addItem := overlay.MenuItem{
 						Key:   "sel-add-to-conv",
@@ -1193,13 +1335,19 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 						Icon:  kubai.MessageSquare(),
 					}
 					addRow := ui.ButtonBase(c.Key(key + "/sel-add")).KeepFocus()
-					renderLiquidMenuItem(c, addRow, addItem, p)
+					if renderLiquidMenuItemWithHighlight(c, addRow, addItem, p, &hlOwned) {
+						activeKey = "sel-add"
+					}
+					stagger.Apply(addRow, visIdx, 1)
+					visIdx++
+					hlItems = append(hlItems, menuHighlightItem{Key: "sel-add", El: addRow})
 					addRow.OnClick(func() {
 						s.addSelectionAnnotation(targetThreadID, key, st.selectedText, st.x, max(float32(0), st.y-10))
 						st.open = false
 						st.dismissedSel = st.selectedText
 					})
-					ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+					div := ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+					stagger.Apply(div, visIdx, 1)
 				}
 
 				copyItem := overlay.MenuItem{
@@ -1209,22 +1357,32 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 					Hotkey: hotkeyCopy,
 				}
 				copyRow := ui.ButtonBase(c.Key(key + "/sel-copy")).KeepFocus()
-				renderLiquidMenuItem(c, copyRow, copyItem, p)
+				if renderLiquidMenuItemWithHighlight(c, copyRow, copyItem, p, &hlOwned) {
+					activeKey = "sel-copy"
+				}
+				stagger.Apply(copyRow, visIdx, 1)
+				visIdx++
+				hlItems = append(hlItems, menuHighlightItem{Key: "sel-copy", El: copyRow})
 				copyRow.OnClick(func() {
 					c.WriteClipboard(st.selectedText)
 					st.open = false
 					st.dismissedSel = st.selectedText
 				})
 
-				if trimmedFull := strings.TrimSpace(st.fullText); trimmedFull != "" && trimmedFull != strings.TrimSpace(st.selectedText) {
-					ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+				if showCopyAll {
+					div := ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+					stagger.Apply(div, visIdx, 1)
 					copyAllItem := overlay.MenuItem{
 						Key:   "sel-copy-all",
 						Label: s.tr("Copy full text"),
 						Icon:  kubai.FileText(),
 					}
 					copyAllRow := ui.ButtonBase(c.Key(key + "/sel-copy-all")).KeepFocus()
-					renderLiquidMenuItem(c, copyAllRow, copyAllItem, p)
+					if renderLiquidMenuItemWithHighlight(c, copyAllRow, copyAllItem, p, &hlOwned) {
+						activeKey = "sel-copy-all"
+					}
+					stagger.Apply(copyAllRow, visIdx, 1)
+					hlItems = append(hlItems, menuHighlightItem{Key: "sel-copy-all", El: copyAllRow})
 					copyAllRow.OnClick(func() {
 						c.WriteClipboard(trimmedFull)
 						st.open = false
@@ -1232,6 +1390,14 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 					})
 				}
 			})
+			snap := attachSlidingMenuHighlight(list, key+"/sel-menu-hl", activeKey, hlItems, menuHighlightOpts{
+				Radius:       9,
+				ReduceMotion: rm,
+				Instant:      instant,
+			}, func(pt *ui.Painter, pr ui.Rect, dangerMix, _, alpha float32) {
+				paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+			})
+			hlOwned = snap.Active
 		})
 	})
 }

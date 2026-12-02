@@ -339,11 +339,17 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 									dialDelay = stagger + time.Duration(bi)*40*time.Millisecond
 								}
 								ui.Column(c).AlignItems(ui.Center).Gap(8).Children(func() {
-									cockpitArcGauge(c, fmt.Sprintf("neb-dial-%s-%d", item.Runtime, bi), 96, 7, float32(rem), enterAt, dialDelay, dialCol, trackCol, func() {
+									cockpitArcGaugeWithMotion(c, fmt.Sprintf("neb-dial-%s-%d", item.Runtime, bi), 96, 7, float32(rem), enterAt, dialDelay, dialCol, trackCol, reduceMotion, func() {
 										ui.Column(c).AlignItems(ui.Center).Gap(1).Children(func() {
-											ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(19).FontWeight(700).
-												FontFeatures("tnum").TextColor(p.Text).SingleLine()
-											ui.Text(c, winLbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+											applyNumericContentTransition(
+												ui.Text(c.Key(fmt.Sprintf("neb-dial-pct-%s-%d", item.Runtime, bi)), fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(19).FontWeight(700).
+													FontFeatures("tnum").TextColor(p.Text).SingleLine(),
+												reduceMotion, s.themeWave.active,
+											)
+											applySummaryTextTransition(
+												ui.Text(c.Key(fmt.Sprintf("neb-dial-win-%s-%d", item.Runtime, bi)), winLbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine(),
+												reduceMotion, s.themeWave.active,
+											)
 										})
 									})
 									if resetStr != "" {
@@ -376,18 +382,72 @@ func (s *desktop) settingsQuotaDashboard(c *ui.Context, p palette, narrow bool) 
 									ui.Row(c.Key("quota-group-pill-"+item.Runtime)).Height(22).Padding(0, 9).Gap(6).Radius(999).
 										AlignItems(ui.Center).MaxWidth(280).
 										Background(pillBg).Border(1, pillBorder).Transition(p.Transition).Children(func() {
-										ui.Text(c, grpLabel).FontSize(10.5).FontWeight(580).TextColor(lblCol).SingleLine().Ellipsis("…").MinWidth(0)
-										ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-											for gi := 0; gi < len(groups); gi++ {
-												if gi == activeGroupIdx {
-													ui.Box(c).Width(12).Height(4).Radius(999).Background(p.Accent)
-												} else {
-													ui.Box(c).Width(4).Height(4).Radius(999).Background(p.TextSubtle.Alpha(0.35))
+										applySummaryTextTransition(
+											ui.Text(c.Key("quota-grp-lbl-"+item.Runtime), grpLabel).FontSize(10.5).FontWeight(580).TextColor(lblCol).SingleLine().Ellipsis("…").MinWidth(0),
+											reduceMotion, s.themeWave.active,
+										)
+										const (
+											dotActiveW   = float32(12)
+											dotInactiveW = float32(4)
+											dotGap       = float32(3)
+											dotH         = float32(4)
+										)
+										totalDotsW := dotActiveW + float32(len(groups)-1)*(dotInactiveW+dotGap)
+										dotsBox := ui.Box(c.Key("quota-group-dots-" + item.Runtime)).Width(totalDotsW).Height(dotH).Shrink(0)
+										dotAnim := ui.Animation{Duration: hudDotAnimDur, Ease: motion.SoftEase}
+										dotWidths := make([]float32, len(groups))
+										dotActives := make([]float32, len(groups))
+										dotsInFlight := false
+										for gi := 0; gi < len(groups); gi++ {
+											tw, ta := dotInactiveW, float32(0)
+											if gi == activeGroupIdx {
+												tw, ta = dotActiveW, 1
+											}
+											wKey := fmt.Sprintf("dw-%d", gi)
+											aKey := fmt.Sprintf("da-%d", gi)
+											if reduceMotion || s.themeWave.active {
+												dotWidths[gi] = dotsBox.Jump(wKey, tw)
+												dotActives[gi] = dotsBox.Jump(aKey, ta)
+											} else {
+												dotWidths[gi] = dotsBox.AnimateTo(wKey, tw, dotAnim)
+												dotActives[gi] = dotsBox.AnimateTo(aKey, ta, dotAnim)
+												if !dotsBox.Settled(wKey) || !dotsBox.Settled(aKey) {
+													dotsInFlight = true
 												}
 											}
+										}
+										emitHUDContinuity("quota-group-dots-"+item.Runtime, hudContinuitySnapshot{
+											Value:        float32(activeGroupIdx),
+											Target:       float32(activeGroupIdx),
+											Values:       dotWidths,
+											InFlight:     dotsInFlight,
+											ReduceMotion: reduceMotion,
 										})
-										ui.Text(c, fmt.Sprintf("%d/%d", activeGroupIdx+1, len(groups))).FontSize(10).
-											FontFeatures("tnum").TextColor(metaCol).SingleLine().Shrink(0)
+										inactiveDotCol := p.TextSubtle.Alpha(0.35)
+										activeDotCol := p.Accent
+										dotsBox.Draw(func(pt *ui.Painter, r ui.Rect) {
+											var sumW float32
+											for _, w := range dotWidths {
+												sumW += max(float32(0), w)
+											}
+											availW := max(float32(0), r.W-float32(max(0, len(dotWidths)-1))*dotGap)
+											scale := float32(1)
+											if sumW > 0.1 {
+												scale = availW / sumW
+											}
+											x := r.X
+											for gi := range dotWidths {
+												w := max(float32(1), dotWidths[gi]*scale)
+												col := inactiveDotCol.Mix(activeDotCol, clamp01(dotActives[gi]))
+												pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, col, r.H/2)
+												x += w + dotGap
+											}
+										})
+										applyNumericContentTransition(
+											ui.Text(c.Key("quota-grp-idx-"+item.Runtime), fmt.Sprintf("%d/%d", activeGroupIdx+1, len(groups))).FontSize(10).
+												FontFeatures("tnum").TextColor(metaCol).SingleLine().Shrink(0),
+											reduceMotion, s.themeWave.active,
+										)
 										if cardHovered {
 											ui.Text(c, s.tr("Click to switch")).FontSize(10).FontWeight(580).
 												TextColor(p.Accent).SingleLine().Shrink(0)
@@ -706,10 +766,13 @@ func (s *desktop) quotaHorizontalDeckCard(c *ui.Context, p palette, item provide
 				leftWing.FillWidth()
 			}
 			leftWing.Children(func() {
-				cockpitArcGauge(c, "quota-arc-"+item.Runtime, 62, 5.4, float32(item.MinRem), enterAt, stagger, gaugeCol, trackCol, func() {
+				cockpitArcGaugeWithMotion(c, "quota-arc-"+item.Runtime, 62, 5.4, float32(item.MinRem), enterAt, stagger, gaugeCol, trackCol, reduceMotion, func() {
 					ui.Column(c).AlignItems(ui.Center).Margin(3, 0, 0, 0).Children(func() {
-						ui.Text(c, fmt.Sprintf("%.0f%%", math.Round(item.MinRem))).FontSize(15.5).FontWeight(700).
-							FontFeatures("tnum").TextColor(p.Text).SingleLine()
+						applyNumericContentTransition(
+							ui.Text(c.Key("quota-arc-pct-"+item.Runtime), fmt.Sprintf("%.0f%%", math.Round(item.MinRem))).FontSize(15.5).FontWeight(700).
+								FontFeatures("tnum").TextColor(p.Text).SingleLine(),
+							reduceMotion, s.themeWave.active,
+						)
 					})
 				})
 
@@ -1748,7 +1811,7 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 			})
 
 			// Interactive 14-day rounded bar chart with finite staggered entrance (0 FPS at idle)
-			reduceMotion := c.Preferences().ReduceMotion
+			reduceMotion := s.reduceMotion(c)
 			const barEnterDur = 360 * time.Millisecond
 			chartBox := ui.Box(c.Key("usage-trend-chart")).FillWidth().Height(124)
 			if !chartBox.Hovered() && !chartBox.FocusWithin() {
@@ -1885,21 +1948,73 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 				}
 			}
 
-			// Single crisp multi-segment stacked proportion bar (replaces awkward full-width underlines)
-			ui.Row(c).FillWidth().Height(9).Radius(5).Gap(2).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
-				if denom <= 0 {
+			// Single crisp multi-segment stacked proportion bar (paint-only continuous GPU interpolation on Threads <-> Tokens)
+			reduceMotion := s.reduceMotion(c)
+			instant := s.themeWave.active
+			stackBar := ui.Box(c.Key("usage-agent-stacked-bar")).FillWidth().Height(9).Radius(5).Background(settingsGlassTrackBg(p)).Clip()
+			segAnim := ui.Animation{Duration: hudChartAnimDur, Ease: motion.SoftEase}
+			type stackedSeg struct {
+				pct float32
+				col ui.Color
+			}
+			segs := make([]stackedSeg, 0, len(stats.ByRuntime))
+			segVals := make([]float32, 0, len(stats.ByRuntime))
+			segInFlight := false
+			for _, rs := range stats.ByRuntime {
+				val := float64(rs.Threads)
+				if useTokens {
+					val = float64(rs.TotalTokens)
+				}
+				targetPct := float32(0)
+				if denom > 0 && val > 0 {
+					targetPct = float32((val / denom) * 100)
+				}
+				segKey := "seg-" + rs.Runtime
+				var animPct float32
+				if reduceMotion || instant {
+					animPct = stackBar.Jump(segKey, targetPct)
+				} else {
+					animPct = stackBar.AnimateTo(segKey, targetPct, segAnim)
+					if !stackBar.Settled(segKey) {
+						segInFlight = true
+					}
+				}
+				segs = append(segs, stackedSeg{pct: animPct, col: agentBrandHue(p, rs.Runtime)})
+				segVals = append(segVals, animPct)
+			}
+			emitHUDContinuity("usage-agent-stacked-bar", hudContinuitySnapshot{
+				Values:       segVals,
+				InFlight:     segInFlight,
+				ReduceMotion: reduceMotion,
+			})
+			stackBar.Draw(func(pt *ui.Painter, r ui.Rect) {
+				if r.W <= 1 || r.H <= 1 {
 					return
 				}
-				for _, rs := range stats.ByRuntime {
-					val := float64(rs.Threads)
-					if useTokens {
-						val = float64(rs.TotalTokens)
+				var visible []stackedSeg
+				var sumPct float32
+				for _, sg := range segs {
+					if sg.pct > 0.05 {
+						visible = append(visible, sg)
+						sumPct += sg.pct
 					}
-					if val <= 0 {
-						continue
+				}
+				if len(visible) == 0 || sumPct <= 0.05 {
+					return
+				}
+				const segGap = float32(2)
+				totalGap := segGap * float32(len(visible)-1)
+				availW := max(float32(0), r.W-totalGap)
+				x := r.X
+				for i, sg := range visible {
+					w := availW * (sg.pct / sumPct)
+					if i == len(visible)-1 {
+						w = max(float32(0), r.X+r.W-x)
 					}
-					pct := float32((val / denom) * 100)
-					ui.Box(c).FillHeight().WidthPercent(pct).Radius(3).Background(agentBrandHue(p, rs.Runtime))
+					if w > 0.5 {
+						pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, sg.col, 3)
+					}
+					x += w + segGap
 				}
 			})
 
@@ -1942,8 +2057,14 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 							}
 						}
 						ui.Column(c).AlignItems(ui.End).Gap(1).Shrink(0).Children(func() {
-							ui.Text(c, valTxt).Font(p.CodeFont).FontFeatures("tnum").FontSize(12.5).FontWeight(640).TextColor(p.Text).SingleLine()
-							ui.Text(c, fmt.Sprintf("%d%%", pct)).Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+							applyNumericContentTransition(
+								ui.Text(c.Key("usage-agent-val-"+rs.Runtime), valTxt).Font(p.CodeFont).FontFeatures("tnum").FontSize(12.5).FontWeight(640).TextColor(p.Text).SingleLine(),
+								reduceMotion, instant,
+							)
+							applyNumericContentTransition(
+								ui.Text(c.Key("usage-agent-pct-"+rs.Runtime), fmt.Sprintf("%d%%", pct)).Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine(),
+								reduceMotion, instant,
+							)
 						})
 					})
 				}

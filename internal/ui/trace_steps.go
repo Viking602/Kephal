@@ -1182,16 +1182,20 @@ func (s *desktop) v1RenderStepLine(c *ui.Context, p palette, v *sessionView, too
 
 			ui.Row(c).AlignItems(ui.Center).Gap(7).Shrink(0).Children(func() {
 				if imagePath != "" && imageSrc == nil {
-					prevChip := ui.ButtonBase(c.Key("tool-img-preview-"+stepKey)).Label(s.tr("Preview image")).
+					chipKey := "tool-img-preview-" + stepKey
+					prevChip := ui.ButtonBase(c.Key(chipKey)).Label(s.tr("Preview image")).
 						Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
 						Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorZoomIn)
 					if prevChip.Hovered() {
 						prevChip.Background(p.SurfaceHover).BorderColor(p.Border)
 					}
+					s.registerImageOrigin(chipKey, prevChip, 10)
 					prevChip.Children(func() {
 						ui.Icon(c, kubai.Eye()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
 						ui.Text(c, s.tr("Preview image")).FontSize(10.5).FontWeight(460).TextColor(p.TextMuted).SingleLine()
-					}).OnClick(func() { s.openImageFile(imagePath, "") })
+					}).OnClick(func() {
+						s.openImageFileFrom(imagePath, "", chipKey, prevChip.Bounds(), 10, prevChip.FocusVisible())
+					})
 				}
 				s.v1StepRightMeta(c, p, "rm-"+stepKey, pt, dur, narrow)
 				if hasDetails && !(pt.Category == toolCatEdit && summaryExpanded) && (tr.Hovered() || expanded) {
@@ -1214,7 +1218,8 @@ func (s *desktop) v1RenderStepLine(c *ui.Context, p palette, v *sessionView, too
 				w, h = maxW, maxH
 			}
 			scale := min(1, maxW/w, maxH/h)
-			preview := ui.ButtonBase(c.Key("tool-img-preview-"+stepKey)).
+			thumbKey := "tool-img-preview-" + stepKey
+			preview := ui.ButtonBase(c.Key(thumbKey)).
 				Label(s.tr("Preview image")).AlignSelf(ui.Start).Margin(3, 0, 5, 25).
 				Size(max(24, w*scale), max(24, h*scale)).MaxWidthPercent(92).
 				Radius(7).Background(p.Surface).Border(1, p.BorderSubtle).Clip().
@@ -1222,9 +1227,16 @@ func (s *desktop) v1RenderStepLine(c *ui.Context, p palette, v *sessionView, too
 			if preview.Hovered() || preview.FocusVisible() {
 				preview.BorderColor(p.Border)
 			}
+			s.registerImageOrigin(thumbKey, preview, 7)
+			hideOrigin := s.isImageOriginHidden(thumbKey, reduceMotion)
 			preview.Children(func() {
-				ui.Image(c, imageSrc).Fill().Fit(ui.Contain).Label(shortBasePath(imagePath))
-			}).OnClick(func() { s.openImageFile(imagePath, "") })
+				imgEl := ui.Image(c, imageSrc).Fill().Fit(ui.Contain).Label(shortBasePath(imagePath))
+				if hideOrigin {
+					imgEl.Opacity(0)
+				}
+			}).OnClick(func() {
+				s.openImageFileFrom(imagePath, "", thumbKey, preview.Bounds(), 7, preview.FocusVisible())
+			})
 		}
 
 		// Smooth height-clipped expanded detail panel (0 overhead when collapsed!)

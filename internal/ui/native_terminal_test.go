@@ -8,9 +8,11 @@ import (
 	"image/png"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"kephal/internal/app"
 	"kephal/internal/domain"
 	"kephal/internal/terminal"
 )
@@ -416,6 +418,313 @@ func TestPagedHistoryGlyphCacheAndBoxDrawing(t *testing.T) {
 	}
 	if vp.glyph("persistent-header-line", 0) != keepLayout {
 		t.Fatal("cold-generation glyph was wiped instead of promoted back to hot")
+	}
+}
+
+func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
+	s := demoDesktop()
+	s.ctx = nil
+	s.connected = true
+	s.prefs.Language = "en"
+	s.prefs.Theme = "nebula-glass"
+	s.prefs.Appearance = "light"
+	s.prefs.ReduceMotion = true
+	s.prefs.SidebarHidden = false
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.workbench.mode = workbenchCLI
+	s.workbench.cliMode = true
+	s.workbench.composingCLI = false
+	s.workbench.activeBlockID = "vpty-live-1"
+	s.workbench.ternStatus = app.TernStatus{
+		Tabs: []app.TernTab{{
+			BlockID:    "vpty-live-1",
+			Title:      "SHELL CLI",
+			AgentKind:  "shell",
+			HostKind:   domain.CLITermHostBuiltin,
+			HostLabel:  "Built-in terminal",
+			ShellLabel: "zsh",
+			Cwd:        "/Users/viking/GolandProjects/Akivili",
+			Live:       true,
+		}},
+	}
+
+	v := &nativeTerminalView{
+		ctx:         context.Background(),
+		panes:       make(map[int]*terminalViewport),
+		splitRatios: make(map[int]float64),
+		queue:       make(chan terminalRequest, 64),
+	}
+	size := terminal.Size{Cols: 80, Rows: 24}
+	if err := v.apply(terminal.Frame{
+		Sequence: 1,
+		Active:   1,
+		Layout:   &terminal.Layout{Pane: 1},
+		Panes: []terminal.PaneFrame{{
+			ID:     1,
+			Title:  "maintain@app-159-115:~",
+			Size:   size,
+			Cursor: terminal.Cursor{Row: 0, Col: 2, Visible: true, Shape: 5},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.cliPTYView("vpty-live-1").term = v
+
+	tt := ui.NewTester(s.view, 1280, 760)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+	saveShotIfRequested(t, "cli-redesign-active-single", tt.Image())
+
+	// 1. Single-pane CLI terminal must NOT render a redundant inner pane-header bar:
+	// the split tools live directly in the consolidated top CLI header on the same vertical row
+	// as the host label, with the terminal grid sitting flush beneath it.
+	gridRect, okGrid := tt.Find("Terminal")
+	hdrBadgeRect, okHdr := tt.Find("Built-in terminal")
+	splitRightRect, okSplitR := tt.Find("Split right")
+	splitBelowRect, okSplitB := tt.Find("Split below")
+	if !okGrid || !okHdr || !okSplitR || !okSplitB {
+		t.Fatalf("expected Terminal grid, CLI header badge, and consolidated split buttons (grid=%v hdr=%v splitR=%v splitB=%v)",
+			okGrid, okHdr, okSplitR, okSplitB)
+	}
+	if _, ok := tt.Access("Close pane"); ok {
+		t.Fatal("single-pane CLI terminal must not render multi-pane Close pane control")
+	}
+	if diff := splitRightRect.Y + splitRightRect.H/2 - (hdrBadgeRect.Y + hdrBadgeRect.H/2); diff < -6 || diff > 6 {
+		t.Fatalf("expected Split right button inside consolidated CLI header row (hdr=%+v splitR=%+v)", hdrBadgeRect, splitRightRect)
+	}
+	if diff := splitBelowRect.Y + splitBelowRect.H/2 - (hdrBadgeRect.Y + hdrBadgeRect.H/2); diff < -6 || diff > 6 {
+		t.Fatalf("expected Split below button inside consolidated CLI header row (hdr=%+v splitB=%+v)", hdrBadgeRect, splitBelowRect)
+	}
+	if gap := gridRect.Y - (hdrBadgeRect.Y + hdrBadgeRect.H); gap > 20 {
+		t.Fatalf("expected no 26px inner pane-header between CLI header and terminal grid, got vertical gap=%.1f (hdr=%+v grid=%+v)", gap, hdrBadgeRect, gridRect)
+	}
+
+	drainQueue := func() {
+		for {
+			select {
+			case <-v.queue:
+			default:
+				return
+			}
+		}
+	}
+	popAction := func(want string) (terminalRequest, bool) {
+		for {
+			select {
+			case req := <-v.queue:
+				if req.action == want {
+					return req, true
+				}
+			default:
+				return terminalRequest{}, false
+			}
+		}
+	}
+
+	// Clicking header split controls dispatches horizontal & vertical split requests on the active pane.
+	drainQueue()
+	if err := tt.Click("Split right"); err != nil {
+		t.Fatalf("click Split right: %v", err)
+	}
+	if req, ok := popAction("split"); !ok || req.params.Pane != 1 || req.params.Vertical {
+		t.Fatalf("expected horizontal split on pane 1, ok=%v req=%+v", ok, req)
+	}
+	drainQueue()
+	if err := tt.Click("Split below"); err != nil {
+		t.Fatalf("click Split below: %v", err)
+	}
+	if req, ok := popAction("split"); !ok || req.params.Pane != 1 || !req.params.Vertical {
+		t.Fatalf("expected vertical split on pane 1, ok=%v req=%+v", ok, req)
+	}
+
+	// 2. Live OSC title must sync to BOTH the left sidebar tab item (button label + text = 2)
+	// AND the top CLI header bar (text = 1), totaling 3 entries with zero pane-header duplication.
+	if _, ok := tt.AccessByRole(ui.RoleButton, "maintain@app-159-115:~"); !ok {
+		t.Fatalf("expected left sidebar CLI tab button synced to live title 'maintain@app-159-115:~', texts=%v", tt.Texts())
+	}
+	liveCount := 0
+	for _, txt := range tt.Texts() {
+		if txt == "maintain@app-159-115:~" {
+			liveCount++
+		}
+	}
+	if liveCount != 3 {
+		t.Fatalf("expected live title 'maintain@app-159-115:~' in sidebar (label+text) and CLI header (text) only (count=3), got %d (texts=%v)", liveCount, tt.Texts())
+	}
+	if tt.HasText("SHELL CLI") {
+		t.Fatalf("expected fallback 'SHELL CLI' replaced by live title while OSC title is set")
+	}
+
+	// 3. Updating OSC title to a new command immediately updates both header and sidebar.
+	if err := v.apply(terminal.Frame{
+		Sequence:     2,
+		BaseSequence: 1,
+		Active:       1,
+		Panes:        []terminal.PaneFrame{{ID: 1, Title: "vim main.go", Size: size}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	vimCount := 0
+	for _, txt := range tt.Texts() {
+		if txt == "vim main.go" {
+			vimCount++
+		}
+	}
+	if vimCount != 3 {
+		t.Fatalf("expected updated live title 'vim main.go' synced to both sidebar and CLI header (count=3), got %d", vimCount)
+	}
+
+	// 4. Bare filesystem path title falls back cleanly to tb.Title ("SHELL CLI").
+	if err := v.apply(terminal.Frame{
+		Sequence:     3,
+		BaseSequence: 2,
+		Active:       1,
+		Panes:        []terminal.PaneFrame{{ID: 1, Title: "/Users/viking/GolandProjects/Akivili", Size: size}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	fallbackCount := 0
+	for _, txt := range tt.Texts() {
+		if txt == "SHELL CLI" {
+			fallbackCount++
+		}
+	}
+	if fallbackCount != 3 {
+		t.Fatalf("expected fallback 'SHELL CLI' in both sidebar and CLI header when OSC title is a bare path (count=3), got %d", fallbackCount)
+	}
+
+	// 5. Multi-pane split surfaces pane count badge and Maximize/Restore toggle in the CLI header.
+	if err := v.apply(terminal.Frame{
+		Sequence: 4,
+		Active:   1,
+		Layout: &terminal.Layout{
+			Split: 1,
+			Ratio: 0.5,
+			A:     &terminal.Layout{Pane: 1},
+			B:     &terminal.Layout{Pane: 2},
+		},
+		Panes: []terminal.PaneFrame{
+			{ID: 1, Title: "server", Size: size},
+			{ID: 2, Title: "tests", Size: size},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("2 panes") {
+		t.Fatalf("expected '2 panes' badge in CLI header when split, texts=%v", tt.Texts())
+	}
+	saveShotIfRequested(t, "cli-redesign-active-split", tt.Image())
+	if err := tt.Click("Maximize pane"); err != nil {
+		t.Fatalf("click Maximize pane: %v", err)
+	}
+	tt.Frame()
+	if !v.isZoomed() || !tt.HasText("Zoomed · 2") {
+		t.Fatalf("expected active pane zoomed with 'Zoomed · 2' badge, zoomed=%v texts=%v", v.isZoomed(), tt.Texts())
+	}
+	if err := tt.Click("Restore panes"); err != nil {
+		t.Fatalf("click Restore panes: %v", err)
+	}
+	tt.Frame()
+	if v.isZoomed() {
+		t.Fatal("expected Restore panes to clear zoom state")
+	}
+}
+
+func TestNativeTerminalCursorBlinksWhenFocusedAndStopsUnderReduceMotion(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "en"
+	s.prefs.ReduceMotion = false
+	s.prefs.TerminalAppearance = terminalAppearancePrefs{
+		Background:    ui.RGB(18, 22, 34),
+		Foreground:    ui.RGB(235, 240, 250),
+		CursorShape:   cursorBar,
+		CursorColor:   ui.RGB(0, 220, 90),
+		CursorOpacity: terminalPercent{Set: true, Value: 100},
+	}
+	v := &nativeTerminalView{
+		ctx:         context.Background(),
+		panes:       make(map[int]*terminalViewport),
+		splitRatios: make(map[int]float64),
+		queue:       make(chan terminalRequest, 64),
+	}
+	if err := v.apply(terminal.Frame{
+		Sequence: 1,
+		Active:   1,
+		Layout:   &terminal.Layout{Pane: 1},
+		Panes: []terminal.PaneFrame{{
+			ID:     1,
+			Size:   terminal.Size{Cols: 30, Rows: 6},
+			Cursor: terminal.Cursor{Row: 0, Col: 0, Visible: true, Shape: 5},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hasCursorPixels := func(img *image.RGBA) bool {
+		b := img.Bounds()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				px := img.RGBAAt(x, y)
+				if px.R <= 10 && px.G >= 200 && px.B >= 70 && px.B <= 110 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		p := resolvePalette("nebula-glass", true, c.Preferences())
+		p.ReduceMotion = s.reduceMotion(c)
+		s.nativeTerminal(c.Key("blink-term"), p, v, terminalCLI).Fill()
+	}, 260, 120)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	if err := tt.Click("Terminal"); err != nil {
+		t.Fatalf("focus terminal: %v", err)
+	}
+	tt.Frame()
+
+	// Phase 0 (t=0): cursor is ON.
+	if !hasCursorPixels(tt.Image()) {
+		t.Fatal("expected focused terminal cursor visible on initial ON phase")
+	}
+
+	// Phase 1 (t=550ms > 530ms): cursor blinks OFF.
+	tt.Advance(550 * time.Millisecond)
+	if hasCursorPixels(tt.Image()) {
+		t.Fatal("expected focused terminal cursor hidden during OFF blink phase at 550ms")
+	}
+
+	// Phase 2 (t=1100ms > 1060ms): cursor blinks back ON.
+	tt.Advance(550 * time.Millisecond)
+	if !hasCursorPixels(tt.Image()) {
+		t.Fatal("expected focused terminal cursor visible again during second ON blink phase at 1100ms")
+	}
+
+	// Typing during OFF phase resets blink timer and immediately shows cursor solid ON.
+	tt.Advance(550 * time.Millisecond)
+	if hasCursorPixels(tt.Image()) {
+		t.Fatal("expected cursor OFF before typing")
+	}
+	tt.Type("x")
+	tt.Frame()
+	if !hasCursorPixels(tt.Image()) {
+		t.Fatal("expected cursor immediately solid ON after key input")
+	}
+
+	// Under ReduceMotion, cursor remains steady ON without blinking off.
+	s.prefs.ReduceMotion = true
+	tt.Frame()
+	tt.Advance(550 * time.Millisecond)
+	if !hasCursorPixels(tt.Image()) {
+		t.Fatal("expected terminal cursor steady ON under ReduceMotion")
 	}
 }
 

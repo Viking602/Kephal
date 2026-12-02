@@ -636,11 +636,16 @@ func (s *desktop) composerAttachmentsStrip(c *ui.Context, p palette, keyPrefix s
 				tile.Children(func() {
 					if bmp != nil {
 						preview := ui.ButtonBase(c.Key(cardKey + "-open")).Label(att.Name).Fill().Cursor(ui.CursorZoomIn)
+						s.registerImageOrigin(cardKey, preview, 10)
+						hideOrigin := s.isImageOriginHidden(cardKey, s.reduceMotion(c))
 						preview.Children(func() {
-							ui.Image(c, bmp).Fill().Fit(ui.Cover)
+							imgEl := ui.Image(c, bmp).Fill().Fit(ui.Cover)
+							if hideOrigin {
+								imgEl.Opacity(0)
+							}
 						}).OnClick(func() {
 							if !exiting {
-								s.openAttachmentGallery(*dst, i)
+								s.openAttachmentGalleryFrom(*dst, i, keyPrefix+"-att", 10, preview.FocusVisible())
 							}
 						})
 					} else {
@@ -779,9 +784,16 @@ func (s *desktop) messageAttachmentGrid(c *ui.Context, p palette, keyPrefix stri
 				if tile.Hovered() {
 					tile.BorderColor(p.Accent.Alpha(0.55))
 				}
+				s.registerImageOrigin(cardKey, tile, 10)
+				hideOrigin := s.isImageOriginHidden(cardKey, s.reduceMotion(c))
 				tile.Children(func() {
-					ui.Image(c, bmp).Fill().Fit(fitMode)
-				}).OnClick(func() { s.openAttachmentGallery(atts, idx) })
+					imgEl := ui.Image(c, bmp).Fill().Fit(fitMode)
+					if hideOrigin {
+						imgEl.Opacity(0)
+					}
+				}).OnClick(func() {
+					s.openAttachmentGalleryFrom(atts, idx, keyPrefix+"-ma", 10, tile.FocusVisible())
+				})
 			}
 			tip := att.Name
 			if sz := formatByteSize(att.SizeBytes); sz != "" {
