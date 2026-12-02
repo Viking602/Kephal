@@ -46,6 +46,7 @@ func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutab
 	if len(rawOut) > 0 {
 		if acc, quota := parseAGYUsageJSON(rawOut); quota != nil {
 			enrichAGYAccountFromSettings(acc, env)
+			enrichAGYAccountFromDisplayCache(ctx, acc)
 			return acc, quota
 		}
 	}
@@ -55,6 +56,7 @@ func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutab
 		if acc == nil {
 			acc = &agent.AccountInfo{LoggedIn: true, AuthMethod: "google"}
 		}
+		enrichAGYAccountFromDisplayCache(ctx, acc)
 		return acc, &agent.QuotaInfo{
 			Note: "AGY requires account verification (HTTP 403). Run `agy` in a terminal to complete verification in your browser.",
 		}
@@ -705,5 +707,47 @@ func enrichAGYAccountFromSettings(acc *agent.AccountInfo, env []string) {
 			acc.Plan = strings.TrimSpace(cfg.Tier)
 		}
 		return
+	}
+}
+
+// SaveDisplayAccountEmail persists only the non-secret Google display email
+// observed during `agy acp --login` so Kephal can display the signed-in account
+// cleanly when AGY's local settings.json omits the email field.
+func SaveDisplayAccountEmail(dataDir, email string) {
+	dataDir = strings.TrimSpace(dataDir)
+	email = strings.TrimSpace(email)
+	if dataDir == "" || email == "" || !strings.Contains(email, "@") {
+		return
+	}
+	dir := filepath.Join(dataDir, "runtime-profiles", "agy")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		Email string `json:"email"`
+	}{Email: email})
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, "display_account.json"), payload, 0o600)
+}
+
+func enrichAGYAccountFromDisplayCache(ctx context.Context, acc *agent.AccountInfo) {
+	if acc == nil || !acc.LoggedIn || acc.Email != "" {
+		return
+	}
+	dataDir := strings.TrimSpace(agent.DataDirFromContext(ctx))
+	if dataDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "runtime-profiles", "agy", "display_account.json"))
+	if err != nil {
+		return
+	}
+	var doc struct {
+		Email string `json:"email"`
+	}
+	if json.Unmarshal(raw, &doc) == nil && strings.Contains(strings.TrimSpace(doc.Email), "@") {
+		acc.Email = strings.TrimSpace(doc.Email)
 	}
 }

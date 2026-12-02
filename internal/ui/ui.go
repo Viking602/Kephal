@@ -570,6 +570,9 @@ type desktop struct {
 	installOptions               map[string][]app.InstallOption
 	installPolling               bool
 	installMethodMenu            bool
+	authJobs                     map[string]app.AuthJob
+	authPolling                  bool
+	authInputText                map[string]string
 	imageViewer                  imageLightboxState
 	browserSurface               *browserSurfaceHub
 	browserLastVisibleTab        uint64

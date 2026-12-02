@@ -22,6 +22,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/domain"
+	"kephal/internal/terminal"
 )
 
 // AgentTab describes one persistent CLI terminal pane/tab mapped to an agent or shell
@@ -34,7 +35,7 @@ type AgentTab struct {
 	TabName     string `json:"tab_name"`
 	BlockID     string `json:"block_id"`
 	Title       string `json:"title"`
-	AgentKind   string `json:"agent_kind"` // "claude", "codex", "agy", "shell"
+	AgentKind   string `json:"agent_kind"`            // "claude", "codex", "agy", "shell"
 	HostKind    string `json:"host_kind,omitempty"`   // "builtin", "tern", "external"
 	HostID      string `json:"host_id,omitempty"`     // "builtin", "tern", "wt", "wezterm", "custom", ...
 	HostLabel   string `json:"host_label,omitempty"`  // Human-readable terminal host name
@@ -83,17 +84,18 @@ type Status struct {
 
 // SpawnParams configures a new persistent agent tab inside CLI Mode.
 type SpawnParams struct {
-	Name          string           `json:"name"`
-	AgentKind     string           `json:"agent_kind"`
-	Cwd           string           `json:"cwd"`
-	InitialPrompt string           `json:"initial_prompt,omitempty"`
-	TaskFile      string           `json:"task_file,omitempty"`
-	SessionName   string           `json:"session_name,omitempty"`
-	Command       []string         `json:"command,omitempty"`
-	HostOverride  string           `json:"host_override,omitempty"`
-	ShellOverride string           `json:"shell_override,omitempty"`
-	Launch        *AgentLaunchSpec `json:"-"` // internal isolation/runtime overrides
-	ExtraEnv      []string         `json:"-"` // internal process-level runtime env overrides (KEY=VAL)
+	Colors        terminal.DefaultColors `json:"-"` // built-in emulator only
+	Name          string                 `json:"name"`
+	AgentKind     string                 `json:"agent_kind"`
+	Cwd           string                 `json:"cwd"`
+	InitialPrompt string                 `json:"initial_prompt,omitempty"`
+	TaskFile      string                 `json:"task_file,omitempty"`
+	SessionName   string                 `json:"session_name,omitempty"`
+	Command       []string               `json:"command,omitempty"`
+	HostOverride  string                 `json:"host_override,omitempty"`
+	ShellOverride string                 `json:"shell_override,omitempty"`
+	Launch        *AgentLaunchSpec       `json:"-"` // internal isolation/runtime overrides
+	ExtraEnv      []string               `json:"-"` // internal process-level runtime env overrides (KEY=VAL)
 }
 
 // SendParams delivers keyboard text, key chords, or bracketed paste to a Tern block.

@@ -22,6 +22,7 @@ type windowsPTY struct {
 	input   *os.File
 	output  *os.File
 	drained chan struct{}
+	exited  chan struct{}
 	read    sync.Once
 }
 
@@ -72,6 +73,7 @@ func startPTY(opts Options, s Size) (ptyProcess, error) {
 		input:   os.NewFile(uintptr(inWrite), "pty-input"),
 		output:  os.NewFile(uintptr(outRead), "pty-output"),
 		drained: make(chan struct{}),
+		exited:  make(chan struct{}),
 	}
 	ok := false
 	defer func() {
@@ -96,6 +98,9 @@ func startPTY(opts Options, s Size) (ptyProcess, error) {
 	}
 	si := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
 	si.Cb = uint32(unsafe.Sizeof(si))
+	// Null standard handles let ConPTY provide its console handles even when the
+	// parent process has redirected stdin or stdout.
+	si.Flags = windows.STARTF_USESTDHANDLES
 	var pi windows.ProcessInformation
 	if err := windows.CreateProcess(exe, args, nil, nil, false,
 		windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT,
@@ -168,13 +173,20 @@ func (p *windowsPTY) Resize(s Size) error {
 }
 
 func (p *windowsPTY) Wait() int {
-	defer windows.CloseHandle(p.process)
-	defer p.Close()
-	if _, err := windows.WaitForSingleObject(p.process, windows.INFINITE); err != nil {
+	process := p.process
+	defer func() {
+		p.mu.Lock()
+		windows.CloseHandle(process)
+		p.process = 0
+		p.mu.Unlock()
+		close(p.exited)
+		_ = p.Close()
+	}()
+	if _, err := windows.WaitForSingleObject(process, windows.INFINITE); err != nil {
 		return -1
 	}
 	var code uint32
-	if err := windows.GetExitCodeProcess(p.process, &code); err != nil {
+	if err := windows.GetExitCodeProcess(process, &code); err != nil {
 		return -1
 	}
 	return int(code)
@@ -197,6 +209,21 @@ func (p *windowsPTY) Close() error {
 			case <-timer.C:
 			}
 			p.output.Close()
+		}()
+		// A console process still starting can miss ConPTY's close notification.
+		go func() {
+			timer := time.NewTimer(time.Second)
+			defer timer.Stop()
+			select {
+			case <-p.exited:
+				return
+			case <-timer.C:
+			}
+			p.mu.Lock()
+			if p.process != 0 {
+				_ = windows.TerminateProcess(p.process, 1)
+			}
+			p.mu.Unlock()
 		}()
 	}
 	return nil

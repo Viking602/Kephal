@@ -32,13 +32,14 @@ func (s *desktop) openTerminal(id string) {
 		pv.terminalAttachment = domain.ID()
 	}
 	token := pv.terminalAttachment
+	colors := s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors()
 	go func() {
 		params := func(control app.TerminalControl) any {
 			return app.TerminalParams{ThreadID: id, Attachment: token, Reopen: reopen && control.Protocol != 0, TerminalControl: control}
 		}
 		var view *nativeTerminalView
 		var err error
-		view, err = s.attachNativeTerminal(s.ctx, "terminal.", params, func() {
+		view, err = s.attachNativeTerminal(s.ctx, "terminal.", colors, params, func() {
 			s.post(func() {
 				if pv.terminal == view {
 					pv.terminal = nil

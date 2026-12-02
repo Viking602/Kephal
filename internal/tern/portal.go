@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+
+	"kephal/internal/terminal"
 )
 
 func (m *Manager) checkToken(r *http.Request) bool {
@@ -584,12 +586,13 @@ func (m *Manager) handleDAGLaunchNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Title   string `json:"title"`
-		Kind    string `json:"kind"`
-		Runner  string `json:"runner"`
-		Sandbox string `json:"sandbox"`
-		Desc    string `json:"desc"`
-		Prompt  string `json:"prompt"`
+		Title   string                 `json:"title"`
+		Colors  terminal.DefaultColors `json:"colors,omitzero"`
+		Kind    string                 `json:"kind"`
+		Runner  string                 `json:"runner"`
+		Sandbox string                 `json:"sandbox"`
+		Desc    string                 `json:"desc"`
+		Prompt  string                 `json:"prompt"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -640,6 +643,7 @@ func (m *Manager) handleDAGLaunchNode(w http.ResponseWriter, r *http.Request) {
 		err error
 	)
 	if hook != nil {
+		spawnParams.Colors = req.Colors
 		tab, err = hook(r.Context(), spawnParams)
 	} else {
 		tab, err = m.SpawnAgentTab(r.Context(), spawnParams)

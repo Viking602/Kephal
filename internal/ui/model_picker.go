@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"kephal/internal/app"
 	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -251,41 +250,17 @@ func (s *desktop) serviceTiersForModel(rt, modelID string) []speedTierSpec {
 }
 
 func (s *desktop) defaultServiceTierForModel(rt, modelID string) domain.ServiceTier {
-	var target domain.ModelInfo
-	found := false
-	if strings.TrimSpace(modelID) != "" {
-		target, found = s.findModel(rt, modelID)
-	} else {
-		target, found = s.defaultModelFor(rt)
-	}
-	if found && target.DefaultServiceTier != domain.TierDefault && target.SupportsServiceTier(target.DefaultServiceTier) {
-		return target.DefaultServiceTier
-	}
-	return domain.TierStandard
+	return s.resolvedServiceTier(rt, modelID, domain.TierDefault)
 }
 
 // resolvedServiceTier returns the concrete speed tier currently active for (rt, modelID):
 // explicit selection (only if supported by THIS model!) -> model/CLI configured default -> Standard.
 func (s *desktop) resolvedServiceTier(rt, modelID string, explicit domain.ServiceTier) domain.ServiceTier {
-	tiers := s.serviceTiersForModel(rt, modelID)
-	if len(tiers) == 0 {
+	if len(s.serviceTiersForModel(rt, modelID)) == 0 {
 		return domain.TierStandard
 	}
-	supports := func(t domain.ServiceTier) bool {
-		for _, sp := range tiers {
-			if sp.tier == t {
-				return true
-			}
-		}
-		return false
-	}
-	if norm := domain.NormalizeServiceTier(explicit); norm != domain.TierDefault && supports(norm) {
-		return norm
-	}
-	if def := s.defaultServiceTierForModel(rt, modelID); def != domain.TierDefault && supports(def) {
-		return def
-	}
-	return domain.TierStandard
+	tier := domain.ResolveModelServiceTier(s.runtimeModels(rt), modelID, explicit)
+	return domain.EffectiveServiceTier(tier, domain.TierStandard)
 }
 
 func displayModelName(s *desktop, runtimeID, model, fallback string) string {
@@ -1675,19 +1650,14 @@ func (s *desktop) prepareFullModelPicker(allowSwitchRT bool, runtimeID string) {
 	s.modelPermMenuOpen = false
 	s.modelAgentMenuRT = ""
 	s.modelManageOpen = false
-	if !allowSwitchRT {
-		s.modelProviderTab = runtimeID
-	} else if domain.IsKnownRuntime(runtimeID) {
-		// Start focused on the active session's provider tab while keeping all
-		// other agents and All/Favorites one click away on the left rail.
-		s.modelProviderTab = runtimeID
-	} else {
-		s.modelProviderTab = ""
-	}
-	// Trigger live CLI model probe if any available runtime still has no models loaded.
+	// Default to All Models ("") for the Cindy-style model-first experience;
+	// locked/read-only sessions automatically filter the catalog to runtimeID.
+	s.modelProviderTab = ""
+	// Trigger live CLI model probe if any available runtime has not been probed for account/models yet.
 	for _, desc := range domain.RegisteredRuntimes() {
 		rt := desc.ID
-		if s.probes[rt].Available && len(s.probes[rt].Models) == 0 && !s.isProbingRuntime(rt) {
+		info := s.probes[rt]
+		if info.Available && len(info.Models) == 0 && info.Account == nil && !s.isProbingRuntime(rt) {
 			s.probe()
 			break
 		}
@@ -1851,55 +1821,27 @@ func (s *desktop) unifiedModelSelectorPill(
 				hoverKey := ""
 				listCol.Children(func() {
 					visIdx := 0
-					for gi, desc := range domain.RegisteredRuntimes() {
-						rt := desc.ID
-						avail := s.probes[rt].Available
+					groups := s.buildPickerCatalog(composerPickerOpts{
+						AllowSwitchRT: true,
+						RuntimeID:     currentRT,
+						Model:         activeModel,
+						FallbackModel: fallback,
+					})
+					for gi, g := range groups {
 						if gi > 0 {
 							div := ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 6, 4, 6)
 							stagger.Apply(div, visIdx, 1)
 						}
-						models := append([]domain.ModelInfo(nil), s.runtimeModels(rt)...)
-						if rt == currentRT && activeModel != "" && !s.hasLiveModel(rt, activeModel) {
-							models = append([]domain.ModelInfo{{ID: activeModel, Name: activeModel}}, models...)
-						}
-						if !avail {
-							installing := s.installJobs[rt].State == app.InstallRunning
-							unavailRow := ui.Row(c).FillWidth().Padding(4, 8).Gap(6).AlignItems(ui.Center)
-							stagger.Apply(unavailRow, visIdx, 1)
-							visIdx++
-							unavailRow.Children(func() {
-								ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Opacity(0.65).Children(func() {
-									runtimeLogo(c, rt, 14)
-									ui.Text(c, runtimeName(rt)).FontSize(12).FontWeight(560).TextColor(p.TextMuted).SingleLine()
-								})
-								if installing {
-									ui.Text(c, s.tr("Installing…")).FontSize(10.5).FontWeight(560).TextColor(p.Accent).
-										Padding(2, 7).Radius(5).Background(p.AccentSurface).SingleLine()
-								} else {
-									inst := ui.ButtonBase(c.Key(key+"-install-"+rt)).Label(s.tr("Install now")+" "+runtimeName(rt)).
-										Height(22).Padding(0, 8).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-										Cursor(ui.CursorPointer).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).
-										Transition(p.Transition)
-									if inst.Hovered() {
-										inst.Background(p.Accent.Alpha(0.22)).BorderColor(p.Accent)
-									}
-									inst.Children(func() {
-										ui.Icon(c, kubai.Download()).FontSize(11).TextColor(p.Accent).Shrink(0)
-										ui.Text(c, s.tr("Install")).FontSize(11).FontWeight(600).TextColor(p.Accent).SingleLine()
-									}).OnClick(func() {
-										*open = false
-										s.openSettings(1, rt)
-										s.startInstall(rt, "")
-									})
-								}
+						for _, cmItem := range g.Models {
+							cm := cmItem
+							targetRT, targetModel := s.canonicalSelectTarget(cm, currentRT)
+							selected := s.isCanonicalModelSelected(cm, composerPickerOpts{
+								RuntimeID:     currentRT,
+								Model:         activeModel,
+								FallbackModel: fallback,
 							})
-							continue
-						}
-						for _, m := range models {
-							info := m
-							selected := rt == currentRT && info.MatchesID(activeModel)
-							itemKey := key + "-" + rt + "-" + info.ID
-							row := ui.ButtonBase(c.Key(itemKey)).Label(info.Name).
+							itemKey := key + "-" + cm.CanonicalKey
+							row := ui.ButtonBase(c.Key(itemKey)).Label(cm.DisplayName).
 								FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
 								Justify(ui.Start).Cursor(ui.CursorPointer).Transition(rowTr)
 							hovered := row.Hovered()
@@ -1917,12 +1859,12 @@ func (s *desktop) unifiedModelSelectorPill(
 								hoverKey = itemKey
 							}
 							row.Children(func() {
-								modelLogo(c, rt, info.ID, 15)
-								ui.Text(c, info.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								modelLogo(c, cm.PrimaryRT, cm.PrimaryModel.ID, 15)
+								ui.Text(c, cm.DisplayName).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 							}).OnClick(func() {
 								*open = false
 								if onSelect != nil {
-									onSelect(rt, info.ID)
+									onSelect(targetRT, targetModel)
 								}
 							})
 						}
@@ -2451,10 +2393,11 @@ func (s *desktop) composerSpeedToolbarBtn(
 	locked bool,
 	onChange func(domain.ServiceTier),
 ) {
+	modelID = s.effectiveModelID(runtimeID, modelID, s.runtimeSettings.ConfigFor(runtimeID).Model)
 	supported := domain.RuntimeSupportsSpeed(runtimeID)
 	specs := s.serviceTiersForModel(runtimeID, modelID)
 	eff := domain.TierStandard
-	if supported && len(specs) > 1 {
+	if supported && len(specs) > 0 {
 		eff = s.resolvedServiceTier(runtimeID, modelID, current)
 	}
 	label := s.speedTierLabel(eff)

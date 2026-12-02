@@ -2,14 +2,12 @@ package ui
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
-	"kephal/internal/app"
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 )
@@ -429,74 +427,69 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		return
 	}
 
-	// ── Popover Panel: Fixed 330 × 456, Opaque, Upward 6px, Right-Aligned (R-05, R-19, R-39, R-49) ──
+	// ── Popover Panel: Cindy-Style Model-First + Execution Agent Switcher (R-05, R-19, R-39, R-49) ──
 	ui.PopoverBase(c.Key(opts.Key+"-pop"), btn, activeOpen, func(panel ui.Element) {
 		panel.AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 6, 0).AttachedOrigin()
 		panel.TextColor(p.Text).Transition(s.upwardPopupTransition(c))
 
 		const (
-			panelW       float32 = 364
+			panelW       float32 = 376
 			searchH      float32 = 44
 			railW        float32 = 48
 			railTopH     float32 = 74
 			railBotH     float32 = 34
-			listW        float32 = panelW - railW - 1 // 315
+			listW        float32 = panelW - railW - 1 // 327
 			modelTabFreq         = "frequent"
 		)
-		middleH := float32(308)
-		deckH := float32(108)
+		showAgentOnlyDeck := opts.ModelOnly && !opts.ReadOnly && opts.AllowSwitchRT && opts.RuntimeID != ""
+		middleH := float32(294)
+		deckH := float32(144)
 		if opts.ModelOnly {
-			deckH = 0
+			middleH = 308
+			if showAgentOnlyDeck {
+				deckH = 42
+			} else {
+				deckH = 0
+			}
 		} else if isOrch {
-			middleH = 278
-			deckH = 186
+			middleH = 256
+			deckH = 222
 		}
 		railScrollH := middleH - railTopH - railBotH
 		panelH := searchH + middleH + deckH
 
+		// Build deduplicated Cindy-style provider/model catalog (hides unlogged-in CLIs completely).
+		catalog := s.buildPickerCatalog(opts)
+		groupByKey := make(map[string]pickerProviderGroup, len(catalog))
+		for _, g := range catalog {
+			groupByKey[g.Key] = g
+		}
+		committedCanonical := s.findCanonicalPickerModel(catalog, opts.RuntimeID, effModelID, opts.Model, opts.FallbackModel)
+
 		// Enforce task session read-only view onto the locked runtime.
 		if opts.ReadOnly || !opts.AllowSwitchRT {
-			s.modelProviderTab = opts.RuntimeID
+			s.modelProviderTab = ""
 			s.modelSearch = ""
 			s.modelAgentMenuRT = ""
 			s.modelManageOpen = false
 		}
 
-		// Build visible rail runtime lists (pinned first, then unpinned; always include active runtime).
-		allOrdered := s.orderedRuntimes()
-		var pinnedRTs, otherRTs, visibleRTs []string
-		for _, rt := range allOrdered {
-			if s.isAgentHidden(rt) && rt != opts.RuntimeID {
-				continue
-			}
-			if s.isAgentPinned(rt) {
-				pinnedRTs = append(pinnedRTs, rt)
-			} else {
-				otherRTs = append(otherRTs, rt)
-			}
-		}
-		visibleRTs = append(visibleRTs, pinnedRTs...)
-		visibleRTs = append(visibleRTs, otherRTs...)
-		if len(visibleRTs) == 0 && opts.RuntimeID != "" {
-			visibleRTs = []string{opts.RuntimeID}
-		}
-
-		// Ensure browsed tab is valid.
-		if s.modelProviderTab != "" && s.modelProviderTab != modelTabFreq && !slices.Contains(visibleRTs, s.modelProviderTab) {
-			if opts.RuntimeID != "" {
-				s.modelProviderTab = opts.RuntimeID
-			} else {
+		// Ensure browsed tab is valid; default cleanly to All Models ("") if previous tab disappeared.
+		if s.modelProviderTab != "" && s.modelProviderTab != modelTabFreq {
+			if _, ok := groupByKey[s.modelProviderTab]; !ok {
 				s.modelProviderTab = ""
 			}
 		}
 
-		// Rail order for Tab / Alt+Up/Down navigation
-		railOrder := make([]string, 0, len(visibleRTs)+2)
+		// Rail order for Tab / Alt+Up/Down navigation.
+		railOrder := make([]string, 0, len(catalog)+2)
 		if !opts.ReadOnly && opts.AllowSwitchRT {
 			railOrder = append(railOrder, "", modelTabFreq)
-			railOrder = append(railOrder, visibleRTs...)
+			for _, g := range catalog {
+				railOrder = append(railOrder, g.Key)
+			}
 		} else {
-			railOrder = append(railOrder, opts.RuntimeID)
+			railOrder = append(railOrder, "")
 		}
 
 		railIndexOf := func(id string) int {
@@ -508,7 +501,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			return 0
 		}
 		switchRail := func(nextID string) {
-			if opts.ReadOnly && nextID != opts.RuntimeID {
+			if (opts.ReadOnly || !opts.AllowSwitchRT) && nextID != "" {
 				return
 			}
 			if nextID == s.modelProviderTab {
@@ -539,7 +532,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			switchRail(railOrder[next])
 		}
 
-		// Track committed model changes for bottom deck Smooth 240ms crossfade (Section 3.7, R-29, R-47).
+		// Track committed model/agent changes for bottom deck Smooth 240ms crossfade (Section 3.7, R-29, R-47).
 		committedDeckKey := opts.RuntimeID + "/" + effModelID
 		if s.modelDeckLastKey == "" {
 			s.modelDeckLastKey = committedDeckKey
@@ -551,47 +544,52 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		query := strings.ToLower(strings.TrimSpace(s.modelSearch))
 		isFrequentTab := s.modelProviderTab == modelTabFreq
 		isAllTab := s.modelProviderTab == ""
-		activeModel := strings.TrimSpace(opts.Model)
 
-		type modelCandidate struct {
-			rt   string
-			info domain.ModelInfo
-		}
 		type kbItem struct {
-			isAgent bool
-			rt      string
-			modelID string
+			isGroup  bool
+			groupKey string
+			model    pickerCanonicalModel
 		}
 
-		// Compute search matches across ALL visible agents when query != "" (R-25).
-		matchedAgentSet := make(map[string]bool)
-		var matchedAgents []string
-		var searchModelMatches []modelCandidate
+		// Compute search matches across ALL connected providers & deduplicated models (R-25).
+		matchedGroupSet := make(map[string]bool)
+		var matchedGroups []pickerProviderGroup
+		var searchModelMatches []pickerCanonicalModel
 		exactMatch := false
 
 		if query != "" {
-			for _, rt := range visibleRTs {
-				rtHit := strings.Contains(strings.ToLower(runtimeName(rt)), query) ||
-					strings.Contains(strings.ToLower(runtimeShortName(rt)), query) ||
-					strings.Contains(strings.ToLower(rt), query)
-				if rtHit {
-					matchedAgents = append(matchedAgents, rt)
-					matchedAgentSet[rt] = true
+			for _, g := range catalog {
+				gHit := strings.Contains(strings.ToLower(g.Name), query) ||
+					strings.Contains(strings.ToLower(g.ShortName), query) ||
+					strings.Contains(strings.ToLower(g.Key), query)
+				if gHit {
+					matchedGroups = append(matchedGroups, g)
+					matchedGroupSet[g.Key] = true
 				}
-				models := s.runtimeModels(rt)
-				for _, m := range models {
-					if opts.ExcludeOrchestrator && s.isAGYOrchestrator(rt, m.ID) {
-						continue
+				for _, cm := range g.Models {
+					agentHit := false
+					for _, rt := range cm.EligibleAgents {
+						if strings.Contains(strings.ToLower(runtimeName(rt)), query) ||
+							strings.Contains(strings.ToLower(runtimeShortName(rt)), query) ||
+							strings.Contains(strings.ToLower(rt), query) {
+							agentHit = true
+							break
+						}
 					}
-					mHit := strings.Contains(strings.ToLower(m.Name), query) ||
-						strings.Contains(strings.ToLower(m.ID), query) ||
-						strings.Contains(strings.ToLower(m.ResolvedID), query) ||
-						strings.Contains(strings.ToLower(m.Description), query) ||
-						rtHit
+					mHit := gHit || agentHit ||
+						strings.Contains(strings.ToLower(cm.DisplayName), query) ||
+						strings.Contains(strings.ToLower(cm.PrimaryModel.ID), query) ||
+						strings.Contains(strings.ToLower(cm.PrimaryModel.ResolvedID), query) ||
+						strings.Contains(strings.ToLower(cm.Description), query)
 					if mHit {
-						matchedAgentSet[rt] = true
-						searchModelMatches = append(searchModelMatches, modelCandidate{rt: rt, info: m})
-						if m.MatchesID(s.modelSearch) {
+						matchedGroupSet[g.Key] = true
+						searchModelMatches = append(searchModelMatches, cm)
+						for _, mid := range cm.ModelIDByRT {
+							if strings.EqualFold(strings.TrimSpace(mid), strings.TrimSpace(s.modelSearch)) {
+								exactMatch = true
+							}
+						}
+						if cm.PrimaryModel.MatchesID(s.modelSearch) {
 							exactMatch = true
 						}
 					}
@@ -599,19 +597,18 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			}
 		}
 
-		// Build list candidates for non-search views.
-		var browsedRuntimes []string
-		if opts.ReadOnly || !opts.AllowSwitchRT {
-			browsedRuntimes = []string{opts.RuntimeID}
-		} else if isAllTab || isFrequentTab {
-			browsedRuntimes = visibleRTs
-		} else {
-			browsedRuntimes = []string{s.modelProviderTab}
+		// Build browsed provider groups for non-search views.
+		var browsedGroups []pickerProviderGroup
+		if isAllTab || isFrequentTab || opts.ReadOnly || !opts.AllowSwitchRT {
+			browsedGroups = catalog
+		} else if g, ok := groupByKey[s.modelProviderTab]; ok {
+			browsedGroups = []pickerProviderGroup{g}
 		}
 
+		// Build usage lookup for Frequent tab.
 		usedModels := make(map[string]int)
 		if isFrequentTab && query == "" {
-			if activeModel != "" {
+			if activeModel := strings.TrimSpace(opts.Model); activeModel != "" {
 				usedModels[opts.RuntimeID+"\x00"+strings.ToLower(activeModel)] = 1000
 			}
 			for idx, ms := range s.usageStats.ByModel {
@@ -633,58 +630,49 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 				}
 			}
 		}
-
-		modelsForRT := func(rt string) []domain.ModelInfo {
-			raw := s.runtimeModels(rt)
-			models := make([]domain.ModelInfo, 0, len(raw))
-			for _, m := range raw {
-				if opts.ExcludeOrchestrator && s.isAGYOrchestrator(rt, m.ID) {
-					continue
+		isCanonicalUsed := func(cm pickerCanonicalModel) bool {
+			for rt, mid := range cm.ModelIDByRT {
+				if usedModels[rt+"\x00"+strings.ToLower(strings.TrimSpace(mid))] > 0 {
+					return true
 				}
-				models = append(models, m)
+				if info, ok := s.findModel(rt, mid); ok && info.ResolvedID != "" {
+					if usedModels[rt+"\x00"+strings.ToLower(strings.TrimSpace(info.ResolvedID))] > 0 {
+						return true
+					}
+				}
 			}
-			if rt == opts.RuntimeID && activeModel != "" && !s.hasLiveModel(rt, activeModel) {
-				models = append([]domain.ModelInfo{{ID: activeModel, Name: activeModel}}, models...)
-			}
-			return models
+			return false
 		}
 
 		var kbItems []kbItem
 		if query != "" {
-			for _, rt := range matchedAgents {
-				kbItems = append(kbItems, kbItem{isAgent: true, rt: rt})
+			for _, g := range matchedGroups {
+				kbItems = append(kbItems, kbItem{isGroup: true, groupKey: g.Key})
 			}
-			for _, mc := range searchModelMatches {
-				kbItems = append(kbItems, kbItem{rt: mc.rt, modelID: mc.info.ID})
+			for _, cm := range searchModelMatches {
+				kbItems = append(kbItems, kbItem{model: cm})
 			}
 		} else if isFrequentTab {
-			for _, rt := range browsedRuntimes {
-				if !s.probes[rt].Available && rt != opts.RuntimeID {
-					continue
-				}
+			for _, g := range browsedGroups {
 				addedDef := false
-				for i, m := range modelsForRT(rt) {
-					isFav := s.isFavoriteModel(rt, m.ID)
-					isUsed := usedModels[rt+"\x00"+strings.ToLower(m.ID)] > 0 ||
-						(m.ResolvedID != "" && usedModels[rt+"\x00"+strings.ToLower(m.ResolvedID)] > 0)
-					isActive := rt == opts.RuntimeID && (m.MatchesID(activeModel) || (activeModel == "" && m.MatchesID(opts.FallbackModel)))
-					isDef := !addedDef && (m.IsDefault || i == 0)
+				for i, cm := range g.Models {
+					isFav := s.isCanonicalFavorite(cm)
+					isUsed := isCanonicalUsed(cm)
+					isActive := s.isCanonicalModelSelected(cm, opts)
+					isDef := !addedDef && (cm.PrimaryModel.IsDefault || i == 0)
 					if !isFav && !isUsed && !isActive && !isDef {
 						continue
 					}
 					if isDef {
 						addedDef = true
 					}
-					kbItems = append(kbItems, kbItem{rt: rt, modelID: m.ID})
+					kbItems = append(kbItems, kbItem{model: cm})
 				}
 			}
 		} else {
-			for _, rt := range browsedRuntimes {
-				if !s.probes[rt].Available && rt != opts.RuntimeID {
-					continue
-				}
-				for _, m := range modelsForRT(rt) {
-					kbItems = append(kbItems, kbItem{rt: rt, modelID: m.ID})
+			for _, g := range browsedGroups {
+				for _, cm := range g.Models {
+					kbItems = append(kbItems, kbItem{model: cm})
 				}
 			}
 		}
@@ -699,8 +687,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			s.modelSelectedIdx = len(kbItems) - 1
 		}
 
-		// Visual palette constants matching v10 (Dark), v11-light (Light), and Spring Missive v2
-		panelBorder := ui.RGBA(34, 26, 82, 0.090)
+		// Visual palette constants matching v10 (Dark), v11-light (Light), and Spring Missive v2.
 		panelShadow := ui.RGBA(60, 44, 130, 0.213)
 		divColor := ui.RGBA(34, 26, 82, 0.060)
 		searchDivider := ui.RGBA(34, 26, 82, 0.053)
@@ -731,18 +718,24 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 			kbdBg = ui.RGBA(255, 255, 255, 0.04)
 			kbdBd = ui.RGBA(255, 255, 255, 0.16)
 		}
-		_ = panelBorder
+
+		commitCanonical := func(cm pickerCanonicalModel) {
+			if opts.OnSelectModel == nil {
+				return
+			}
+			rt, mid := s.canonicalSelectTarget(cm, opts.RuntimeID)
+			opts.OnSelectModel(rt, mid)
+		}
 
 		reduceMotion := s.reduceMotion(c)
 		panel.Children(func() {
-			// Liquid Glass 330 × 456 model studio card (falls back to strictly opaque p.PanelOpaque under ReduceTransparency).
 			card := ui.Column(c.Key(opts.Key+"-studio-card")).Width(panelW).Height(panelH).
 				Radius(16).Material(liquidPopoverMaterialAlpha(p, 0.30, 0.36, 0.42, s.themeWave.active)).
 				Border(1, liquidGlassBorder(p)).
 				Shadow(0, 18, 48, 0, panelShadow).Clip()
 
 			card.Children(func() {
-				// ─── ZONE 1: Search Bar (Height 42) ───
+				// ─── ZONE 1: Search Bar (Height 44) ───
 				searchZone := ui.Box(c).FillWidth().Height(searchH).Padding(6, 6, 5, 6).Shrink(0)
 				searchZone.Draw(func(pt *ui.Painter, r ui.Rect) {
 					pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, searchDivider, 0)
@@ -761,8 +754,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					searchPill.Children(func() {
 						ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 						in := ui.TextInputBase(c.Key(opts.Key+"-search"), &s.modelSearch).
-							Placeholder(s.tr("Search agent or model")).PlaceholderColor(p.TextSubtle).
-							Label(s.tr("Search agent or model")).Grow(1).MinWidth(0).
+							Placeholder(s.tr("Search model or provider")).PlaceholderColor(p.TextSubtle).
+							Label(s.tr("Search model or provider")).Grow(1).MinWidth(0).
 							FontSize(12.5).TextColor(p.Text).FocusRing(false).Disabled(opts.ReadOnly || opts.Disabled)
 						if s.modelSearchFocus && !opts.ReadOnly && !opts.Disabled {
 							s.modelSearchFocus = false
@@ -771,11 +764,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						in.OnTextKey(func(tk ui.TextKey) bool {
 							switch tk.Key {
 							case ui.KeyEscape:
-								if s.modelAgentMenuRT != "" || s.modelManageOpen {
-									s.modelAgentMenuRT = ""
-									s.modelManageOpen = false
-									return true
-								}
 								closeAll()
 								return true
 							case ui.KeyTab:
@@ -835,14 +823,12 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								}
 								if s.modelSelectedIdx >= 0 && s.modelSelectedIdx < len(kbItems) {
 									chosen := kbItems[s.modelSelectedIdx]
-									if chosen.isAgent {
+									if chosen.isGroup {
 										s.modelSearch = ""
-										switchRail(chosen.rt)
+										switchRail(chosen.groupKey)
 										return true
 									}
-									if opts.OnSelectModel != nil {
-										opts.OnSelectModel(chosen.rt, chosen.modelID)
-									}
+									commitCanonical(chosen.model)
 									s.modelSearch = ""
 									if opts.ModelOnly {
 										closeAll()
@@ -851,14 +837,12 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								}
 								if len(kbItems) > 0 && (strings.TrimSpace(tk.Text()) == "" || exactMatch) {
 									chosen := kbItems[0]
-									if chosen.isAgent {
+									if chosen.isGroup {
 										s.modelSearch = ""
-										switchRail(chosen.rt)
+										switchRail(chosen.groupKey)
 										return true
 									}
-									if opts.OnSelectModel != nil {
-										opts.OnSelectModel(chosen.rt, chosen.modelID)
-									}
+									commitCanonical(chosen.model)
 									s.modelSearch = ""
 									if opts.ModelOnly {
 										closeAll()
@@ -867,8 +851,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								}
 								if raw := strings.TrimSpace(tk.Text()); raw != "" && opts.OnSelectModel != nil {
 									targetRT := opts.RuntimeID
-									if opts.AllowSwitchRT && !isAllTab && !isFrequentTab {
-										targetRT = s.modelProviderTab
+									if g, ok := groupByKey[s.modelProviderTab]; ok && g.LoginRT != "" {
+										targetRT = g.LoginRT
 									}
 									opts.OnSelectModel(targetRT, raw)
 									s.modelSearch = ""
@@ -897,13 +881,12 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 				})
 
-				// ─── ZONE 2: Middle Split (Height 308, Grow(1): 48px Rail | 1px | 281px List) ───
+				// ─── ZONE 2: Middle Split (48px Provider Rail | 1px | 327px Deduplicated Model List) ───
 				ui.Row(c).FillWidth().Grow(1).Height(middleH).Children(func() {
-					// ── Left 48px Narrow Rail (R-17, R-18, R-26, R-27, R-47, R-49, R-50) ──
+					// ── Left 48px Provider Rail (Connected Accounts & Custom Providers ONLY) ──
 					if s.modelRailItemRects == nil {
-						s.modelRailItemRects = make(map[string]ui.Rect, len(visibleRTs)+2)
+						s.modelRailItemRects = make(map[string]ui.Rect, len(catalog)+2)
 					}
-					// Exit frames keep these draw callbacks alive after the picker clears its rail state.
 					railRects := s.modelRailItemRects
 					railCol := ui.Column(c.Key(opts.Key + "-rail")).Width(railW).Height(middleH).Shrink(0).
 						Background(railBg)
@@ -911,7 +894,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						pt.Fill(ui.Rect{X: r.X + r.W - 1, Y: r.Y, W: 1, H: r.H}, divColor, 0)
 					})
 
-					// Determine animated indicator target Y and color (Snappy 240ms + color morph, Section 3.7).
 					activeRailKey := opts.Key + ":" + s.modelProviderTab
 					activeRailRect, hasRailRect := railRects[activeRailKey]
 					railIndColorTarget := p.Accent
@@ -921,7 +903,9 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					case modelTabFreq:
 						railIndColorTarget = p.Warning
 					default:
-						railIndColorTarget = agentColors(s.modelProviderTab, p.Dark).Acc
+						if g, ok := groupByKey[s.modelProviderTab]; ok {
+							railIndColorTarget, _ = pickerGroupAccent(g, p)
+						}
 					}
 					railIndColor := railCol.AnimateColor("rail-ind-col", railIndColorTarget, ui.Animation{
 						Duration:  240 * time.Millisecond,
@@ -942,7 +926,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							s.modelRailBarRect = r
 						}
 						if canGlideRail {
-							// Clip indicator bar to stay strictly inside rail bounds (and out of bottom + area).
 							iy := r.Y + railIndY
 							if iy >= r.Y+4 && iy+18 <= r.Y+r.H-railBotH {
 								barR := ui.Rect{X: r.X + 1, Y: iy, W: 3, H: 18}
@@ -953,14 +936,13 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 
 					railCol.Children(func() {
-						// Top fixed section: All (2×2 grid) + Favorites (★) + 1px divider
+						// Top fixed section: All (2×2 grid) + Frequent (★)
 						railTop := ui.Column(c).FillWidth().Height(railTopH).Padding(6, 6, 3, 6).Gap(4).
 							AlignItems(ui.Center).Shrink(0)
 						railTop.Draw(func(pt *ui.Painter, r ui.Rect) {
 							pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + r.H - 1, W: max(float32(0), r.W-16), H: 1}, divColor, 0)
 						})
 						railTop.Children(func() {
-							// All models button (2×2 grid of 5px squares)
 							allSelected := s.modelProviderTab == ""
 							allBtn := ui.ButtonBase(c.Key(opts.Key+"-rail-all")).Label(s.tr("All models")).
 								Size(36, 30).Radius(9).Center().Disabled(opts.ReadOnly || !opts.AllowSwitchRT).
@@ -1001,7 +983,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							})
 							overlay.Tooltip(c, allBtn, s.tr("All models"), overlay.TooltipProps{})
 
-							// Frequent button (★)
 							favSelected := s.modelProviderTab == modelTabFreq
 							favBtn := ui.ButtonBase(c.Key(opts.Key+"-rail-fav")).Label(s.tr("Frequent")).
 								Size(36, 30).Radius(9).Center().Disabled(opts.ReadOnly || !opts.AllowSwitchRT).
@@ -1022,111 +1003,86 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								}
 							})
 							favBtn.Children(func() {
-								starCol := p.Warning
-								ui.Text(c, "★").FontSize(13).TextColor(starCol).SingleLine()
+								ui.Text(c, "★").FontSize(13).TextColor(p.Warning).SingleLine()
 							}).OnClick(func() {
 								switchRail(modelTabFreq)
 							})
 							overlay.Tooltip(c, favBtn, s.tr("Frequent"), overlay.TooltipProps{})
 						})
 
-						// Scrollable agent rail with top/bottom 18px fades (R-18, R-49)
+						// Scrollable Provider Source Rail (ONLY connected login accounts + configured custom providers)
 						railScrollWrap := ui.Box(c).FillWidth().Grow(1).Height(railScrollH).Clip()
 						railScrollWrap.Children(func() {
 							ui.Scroll(c.Key(opts.Key + "-rail-scroll")).TrackScroll(&s.modelRailScroll).
 								FillWidth().Height(railScrollH).Children(func() {
 								ui.Column(c).FillWidth().Padding(6, 6, 8, 6).Gap(4).AlignItems(ui.Center).Children(func() {
-									renderAgentBtn := func(rt string) {
-										spec := agentColors(rt, p.Dark)
-										isViewed := s.modelProviderTab == rt
-										avail := s.probes[rt].Available
-										probing := s.isProbingRuntime(rt)
-										uninstalled := !avail && !probing
-										lockedOut := opts.ReadOnly && rt != opts.RuntimeID
-										searchDim := query != "" && !matchedAgentSet[rt]
-										searchHit := query != "" && matchedAgentSet[rt]
+									hasLoginSection := false
+									customDividerDrawn := false
+									for _, gItem := range catalog {
+										g := gItem
+										if g.LoginRT != "" {
+											hasLoginSection = true
+										} else if hasLoginSection && !customDividerDrawn {
+											customDividerDrawn = true
+											ui.Box(c).Width(24).Height(1).Background(divColor).Margin(2, 0)
+										}
 
-										ab := ui.ButtonBase(c.Key(opts.Key+"-rail-"+rt)).Label(runtimeName(rt)).
+										acc, _ := pickerGroupAccent(g, p)
+										isViewed := s.modelProviderTab == g.Key
+										lockedOut := opts.ReadOnly || !opts.AllowSwitchRT
+										searchDim := query != "" && !matchedGroupSet[g.Key]
+										searchHit := query != "" && matchedGroupSet[g.Key]
+
+										pb := ui.ButtonBase(c.Key(opts.Key+"-rail-"+g.Key)).Label(g.Name).
 											Size(36, 30).Radius(9).Center().Disabled(lockedOut).Transition(p.Transition)
 										if lockedOut {
-											ab.Opacity(0.40).Cursor(ui.CursorNotAllowed)
+											pb.Opacity(0.40).Cursor(ui.CursorNotAllowed)
 										} else {
-											ab.Cursor(ui.CursorPointer)
-											if uninstalled || searchDim {
-												ab.Opacity(0.40)
+											pb.Cursor(ui.CursorPointer)
+											if searchDim {
+												pb.Opacity(0.40)
 											}
 										}
-										abHovered := ab.Hovered()
-										ab.Draw(func(pt *ui.Painter, br ui.Rect) {
+										pbHovered := pb.Hovered()
+										pb.Draw(func(pt *ui.Painter, br ui.Rect) {
 											if br.H > 10 {
-												railRects[opts.Key+":"+rt] = br
+												railRects[opts.Key+":"+g.Key] = br
 											}
 											if isViewed {
 												pt.FillGradient(br, ui.LinearGradient{
 													Angle: 90,
 													Stops: []ui.GradientStop{
-														{Color: spec.Acc.Alpha(0.22), At: 0},
-														{Color: spec.Acc.Alpha(0.07), At: 1},
+														{Color: acc.Alpha(0.22), At: 0},
+														{Color: acc.Alpha(0.07), At: 1},
 													},
 												}, 9)
-												pt.Stroke(br, spec.Acc.Alpha(0.42), 9, 1)
-											} else if !lockedOut && abHovered {
+												pt.Stroke(br, acc.Alpha(0.42), 9, 1)
+											} else if !lockedOut && pbHovered {
 												pt.Fill(br, p.SurfaceHover, 9)
 											}
 										})
-										ab.Children(func() {
-											agentTileBadge(c, rt, p.Dark, 22, isViewed)
+										pb.Children(func() {
+											s.renderPickerGroupBadge(c, p, g, 22, isViewed)
 										}).OnClick(func() {
-											// R-29: clicking rail agent ONLY changes browsed list, never commits!
-											switchRail(rt)
+											switchRail(g.Key)
 										})
-
-										// Status / search / lock micro-badges rendered cleanly over tile corner
-										ab.DrawOver(func(pt *ui.Painter, br ui.Rect) {
+										pb.DrawOver(func(pt *ui.Painter, br ui.Rect) {
 											if searchHit {
 												dotR := ui.Rect{X: br.X + br.W - 6, Y: br.Y, W: 6, H: 6}
 												pt.Shadow(dotR, 3, 0, 0, 5, 0, p.PrimaryFill.Alpha(0.85))
 												pt.Fill(dotR, p.PrimaryFill, 3)
 											}
-											if probing {
+											if g.Probing {
 												dotR := ui.Rect{X: br.X + br.W - 7, Y: br.Y + br.H - 7, W: 5, H: 5}
 												pt.Fill(dotR, p.Warning, 2.5)
-											} else if uninstalled {
-												pt.Text(br.X+br.W-8, br.Y+br.H-10, "↓", 8.5, spec.Acc)
-											}
-											if lockedOut {
-												pt.Text(br.X+br.W-10, br.Y+1, "🔒", 7.5, p.Warning)
 											}
 										})
-
-										// Hover tooltip via overlay (R-17, R-50, Q-01)
-										var tip string
-										if lockedOut {
-											tip = runtimeName(rt) + " · " + s.tr("Read-only badge")
-										} else if probing {
-											tip = runtimeName(rt) + " · " + s.tr("Detecting…")
-										} else if uninstalled {
-											tip = runtimeName(rt) + " · " + s.tr("Not installed · click to view install")
-										} else {
-											n := len(s.runtimeModels(rt))
-											tip = fmt.Sprintf("%s · "+s.tr("Installed · %d models"), runtimeName(rt), n)
-										}
-										overlay.Tooltip(c, ab, tip, overlay.TooltipProps{})
-									}
-
-									for _, rt := range pinnedRTs {
-										renderAgentBtn(rt)
-									}
-									if len(pinnedRTs) > 0 && len(otherRTs) > 0 {
-										ui.Box(c).Width(24).Height(1).Background(divColor).Margin(2, 0)
-									}
-									for _, rt := range otherRTs {
-										renderAgentBtn(rt)
+										tip := fmt.Sprintf("%s · "+s.tr("%d models"), g.Name, len(g.Models))
+										overlay.Tooltip(c, pb, tip, overlay.TooltipProps{})
 									}
 								})
 							})
 
-							// Top & bottom 18px frosted-panel fades for rail scroll overflow (R-18, R-49).
 							if s.modelRailScroll.Y > 2 {
 								ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(18).PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
 									pt.FillGradient(r, ui.LinearGradient{
@@ -1138,7 +1094,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									}, 0)
 								})
 							}
-							if len(visibleRTs) > 5 {
+							if len(catalog) > 5 {
 								ui.Box(c).Absolute().Bottom(0).Left(0).Right(0).Height(18).PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
 									pt.FillGradient(r, ui.LinearGradient{
 										Angle: 180,
@@ -1151,13 +1107,13 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							}
 						})
 
-						// Bottom fixed ＋ button (H=34, R-18, R-27)
+						// Bottom fixed ＋ button: opens Settings > Model Providers directly.
 						railBot := ui.Box(c).FillWidth().Height(railBotH).Center().Shrink(0)
 						railBot.Draw(func(pt *ui.Painter, r ui.Rect) {
 							pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}, divColor, 0)
 						})
 						railBot.Children(func() {
-							plusBtn := ui.ButtonBase(c.Key(opts.Key+"-rail-manage")).Label(s.tr("Manage agents")).
+							plusBtn := ui.ButtonBase(c.Key(opts.Key+"-rail-providers")).Label(s.tr("Model Providers")).
 								Size(28, 24).Radius(7).Center().Disabled(opts.ReadOnly || !opts.AllowSwitchRT).
 								Transition(p.Transition)
 							if opts.ReadOnly || !opts.AllowSwitchRT {
@@ -1168,31 +1124,26 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							plusCol := p.Accent
 							plusHovered := plusBtn.Hovered()
 							plusBtn.Draw(func(pt *ui.Painter, r ui.Rect) {
-								if s.modelManageOpen {
-									pt.Fill(r, p.PrimaryFill.Alpha(0.18), 7)
-									pt.Stroke(r, plusCol.Alpha(0.55), 7, 1)
-								} else {
-									if plusHovered && !opts.ReadOnly {
-										pt.Fill(r, p.SurfaceHover, 7)
-									}
-									dashCol := ui.RGBA(34, 26, 82, 0.20)
-									if p.Dark {
-										dashCol = ui.RGBA(255, 255, 255, 0.22)
-									}
-									pt.StrokeDashed(r, dashCol, 7, 1)
+								if plusHovered && !opts.ReadOnly {
+									pt.Fill(r, p.SurfaceHover, 7)
 								}
+								dashCol := ui.RGBA(34, 26, 82, 0.20)
+								if p.Dark {
+									dashCol = ui.RGBA(255, 255, 255, 0.22)
+								}
+								pt.StrokeDashed(r, dashCol, 7, 1)
 							})
 							plusBtn.Children(func() {
 								ui.Text(c, "＋").FontSize(13).FontWeight(700).TextColor(plusCol).SingleLine()
 							}).OnClick(func() {
-								s.modelAgentMenuRT = ""
-								s.modelManageOpen = !s.modelManageOpen
+								closeAll()
+								s.openSettings(10, "")
 							})
-							overlay.Tooltip(c, plusBtn, s.tr("Manage agents"), overlay.TooltipProps{})
+							overlay.Tooltip(c, plusBtn, s.tr("Add models / providers"), overlay.TooltipProps{})
 						})
 					})
 
-					// ── Right 281px Model List (R-15, R-25, R-26, R-29, R-34, R-47, R-49) ──
+					// ── Right 327px Deduplicated Model List ──
 					listClip := ui.Box(c.Key(opts.Key + "-list-clip")).Width(listW).Grow(1).Height(middleH).Clip()
 					listSlide := listClip.AnimateTo("list-switch", float32(s.modelTabSwitchGen), ui.Animation{
 						Duration: 200 * time.Millisecond,
@@ -1204,57 +1155,47 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						listScroll := ui.Scroll(c.Key(opts.Key + "-models-scroll")).TrackScroll(&s.modelListScroll).
 							FillWidth().Height(middleH)
 						if !reduceMotion && absListDelta > 0.01 {
-							// Smooth 200ms crossfade + 14px horizontal slide (Section 3.7, R-47).
 							listScroll.Translate(listDelta*14*s.modelTabAnimDir, 0).Opacity(clampF32(1.0-absListDelta*0.65, 0.30, 1.0))
 						}
 
-						renderGroupHeader := func(rt string, modelCount int) {
-							spec := agentColors(rt, p.Dark)
-							ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-								agentTileBadge(c, rt, p.Dark, 18, false)
-								ui.Text(c, runtimeName(rt)).FontSize(12.5).FontWeight(650).TextColor(spec.Acc).SingleLine()
-								ui.Text(c, fmt.Sprintf("· "+s.tr("%d models"), modelCount)).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-								ui.Spacer(c)
-								if !opts.ReadOnly && opts.AllowSwitchRT {
-									moreBtn := ui.ButtonBase(c.Key(opts.Key+"-more-"+rt)).Label(s.tr("More actions")).
-										Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-									if s.modelAgentMenuRT == rt || moreBtn.Hovered() {
-										moreBtn.Background(p.SurfaceHover)
-									}
-									moreBtn.Children(func() {
-										ui.Text(c, "⋯").FontSize(13.5).TextColor(p.TextMuted).SingleLine()
-									}).OnClick(func() {
-										s.modelManageOpen = false
-										if s.modelAgentMenuRT == rt {
-											s.modelAgentMenuRT = ""
-										} else {
-											s.modelAgentMenuRT = rt
-										}
-									})
-								}
+						renderProviderHeader := func(g pickerProviderGroup) {
+							acc, _ := pickerGroupAccent(g, p)
+							ui.Row(c).FillWidth().Height(31).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								s.renderPickerGroupBadge(c, p, g, 18, false)
+								ui.Text(c, g.Name).FontSize(12.5).FontWeight(640).TextColor(acc).SingleLine().Ellipsis("…").MinWidth(0)
+								ui.Text(c, fmt.Sprintf("· "+s.tr("%d models"), len(g.Models))).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 							})
 						}
 
-						renderModelRow := func(kbIdx int, rt string, m domain.ModelInfo, keyPrefix string, showAgentTile bool, subtitlePrefix string) {
-							spec := agentColors(rt, p.Dark)
-							selected := rt == opts.RuntimeID &&
-								(m.MatchesID(activeModel) ||
-									(activeModel == "" && m.MatchesID(opts.FallbackModel)) ||
-									(activeModel == "" && opts.FallbackModel == "" && m.IsDefault))
-							kbFocused := kbIdx >= 0 && kbIdx == s.modelSelectedIdx
-							fav := s.isFavoriteModel(rt, m.ID)
-							starClicked := false
-							desc := cleanModelDescription(m.Name, m.Description)
-							if subtitlePrefix != "" {
-								if desc != "" {
-									desc = subtitlePrefix + " · " + desc
-								} else {
-									desc = subtitlePrefix
+						renderCanonicalRow := func(kbIdx int, cm pickerCanonicalModel, keyPrefix string, showProviderSubtitle bool) {
+							selected := s.isCanonicalModelSelected(cm, opts)
+							rowRT, rowModelID := s.canonicalSelectTarget(cm, opts.RuntimeID)
+							if selected && opts.RuntimeID != "" {
+								rowRT = opts.RuntimeID
+								if mid := cm.ModelIDByRT[opts.RuntimeID]; mid != "" {
+									rowModelID = mid
 								}
 							}
-							mEfforts := s.pickerEffortsForModel(rt, m.ID)
+							spec := agentColors(rowRT, p.Dark)
+							kbFocused := kbIdx >= 0 && kbIdx == s.modelSelectedIdx
+							fav := s.isCanonicalFavorite(cm)
+							starClicked := false
+
+							desc := cm.Description
+							if showProviderSubtitle && cm.GroupName != "" {
+								if desc != "" {
+									desc = cm.GroupName + " · " + desc
+								} else {
+									desc = cm.GroupName
+								}
+							}
+
+							mEfforts := s.pickerEffortsForModel(rowRT, rowModelID)
+							if len(mEfforts) == 0 && len(cm.PrimaryModel.Efforts) > 0 {
+								mEfforts = cm.PrimaryModel.Efforts
+							}
 							effCountText := s.tr("No thinking")
-							if s.isAGYOrchestrator(rt, m.ID) {
+							if s.isAGYOrchestrator(rowRT, rowModelID) {
 								effCountText = s.tr("Dual-model")
 								if desc == "" {
 									desc = s.tr("Planner · Executor")
@@ -1263,8 +1204,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								effCountText = fmt.Sprintf(s.tr("%d levels"), len(mEfforts))
 							}
 
-							row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%s-%s-%s", opts.Key, keyPrefix, rt, m.ID))).
-								Label(m.Name).FillWidth().Height(40).Padding(0, 10).Gap(8).Radius(8).
+							row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%s-%s", opts.Key, keyPrefix, cm.CanonicalKey))).
+								Label(cm.DisplayName).FillWidth().Height(40).Padding(0, 10).Gap(8).Radius(8).
 								AlignItems(ui.Center).Justify(ui.Start).Disabled(opts.ReadOnly || opts.Disabled).
 								Transition(p.Transition)
 							if opts.ReadOnly || opts.Disabled {
@@ -1287,7 +1228,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 											{Color: spec.Acc2.Alpha(a2), At: 1},
 										},
 									}, 8)
-									// 2px inset left accent bar (Section 3.3)
 									pt.Clip(rr, 8, func() {
 										pt.Fill(ui.Rect{X: rr.X, Y: rr.Y, W: 2, H: rr.H}, spec.Acc, 0)
 									})
@@ -1297,23 +1237,19 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							})
 
 							row.Children(func() {
-								if showAgentTile {
-									agentTileBadge(c, rt, p.Dark, 18, false)
-								} else {
-									modelLogo(c, rt, m.ID, 16)
-								}
+								modelLogo(c, cm.PrimaryRT, cm.PrimaryModel.ID, 16)
 
 								ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-									isMagpieGroup := strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ResolvedID)), "group/") ||
-										strings.Contains(strings.ToLower(strings.TrimSpace(m.ID)), "/group/")
+									isMagpieGroup := strings.HasPrefix(strings.ToLower(strings.TrimSpace(cm.PrimaryModel.ResolvedID)), "group/") ||
+										strings.Contains(strings.ToLower(strings.TrimSpace(cm.PrimaryModel.ID)), "/group/")
 									if isMagpieGroup {
 										ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
-											renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text)
+											renderHighlightedLabel(c, p, cm.DisplayName, query, 13, 480, p.Text)
 											ui.Text(c, s.tr("Group")).FontSize(9).FontWeight(600).TextColor(p.Accent).
 												Padding(1, 4).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
 										})
 									} else {
-										renderHighlightedLabel(c, p, m.Name, query, 13, 480, p.Text)
+										renderHighlightedLabel(c, p, cm.DisplayName, query, 13, 480, p.Text)
 									}
 									if desc != "" {
 										ui.Text(c, desc).FontSize(11).TextColor(p.TextSubtle).
@@ -1330,8 +1266,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 										if fav {
 											stTip = s.tr("Remove from favorites")
 										}
-										stBtn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-star-%s-%s-%s", opts.Key, keyPrefix, rt, m.ID))).
-											Label(stTip+": "+m.Name).Size(18, 18).Radius(5).Center().Cursor(ui.CursorPointer)
+										stBtn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-star-%s-%s", opts.Key, keyPrefix, cm.CanonicalKey))).
+											Label(stTip+": "+cm.DisplayName).Size(18, 18).Radius(5).Center().Cursor(ui.CursorPointer)
 										if stBtn.Hovered() {
 											stBtn.Background(p.SurfaceHover)
 										}
@@ -1345,7 +1281,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 										overlay.Tooltip(c, stBtn, stTip, overlay.TooltipProps{})
 										if stBtn.Clicked() {
 											starClicked = true
-											s.toggleFavoriteModel(rt, m.ID)
+											s.toggleCanonicalFavorite(cm)
 										}
 									}
 								})
@@ -1354,9 +1290,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								if selected {
 									closeAll()
 								} else if opts.OnSelectModel != nil {
-									// R-29: clicking model commits; keep popover open so user can adjust slider right away (R-15)!
-									// In ModelOnly mode there is no thinking deck, so commit & close in one click.
-									opts.OnSelectModel(rt, m.ID)
+									commitCanonical(cm)
 									if opts.ModelOnly {
 										closeAll()
 									}
@@ -1367,53 +1301,48 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						listScroll.Children(func() {
 							ui.Column(c).FillWidth().Padding(0, 0, 10, 0).Gap(0).Children(func() {
 								if query != "" {
-									// ── Search View (R-25): simultaneous Agent + Model results ──
+									// ── Search View (R-25): Matching Providers + Deduplicated Models ──
 									ui.Row(c).FillWidth().Height(30).Padding(0, 10).Gap(6).AlignItems(ui.Center).Children(func() {
 										ui.Text(c, fmt.Sprintf(s.tr("Search \"%s\""), strings.TrimSpace(s.modelSearch))).
 											FontSize(11.5).FontWeight(650).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-										ui.Text(c, fmt.Sprintf(s.tr("%d agents · %d models"), len(matchedAgents), len(searchModelMatches))).
-											FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+										ui.Text(c, fmt.Sprintf(s.tr("%d models"), len(searchModelMatches))).
+											FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
 									})
 
 									kbIdx := 0
-									if len(matchedAgents) > 0 {
-										ui.Text(c, s.tr("AGENT")).FontSize(9).FontWeight(650).TextColor(p.TextSubtle).
-											Padding(4, 12, 3, 12).SingleLine()
-										for _, rt := range matchedAgents {
-											rID := rt
-											n := len(s.runtimeModels(rID))
+									if len(matchedGroups) > 0 {
+										for _, gItem := range matchedGroups {
+											g := gItem
 											isKb := kbIdx == s.modelSelectedIdx
 											kbIdx++
-											aRow := ui.ButtonBase(c.Key(opts.Key+"-s-ag-"+rID)).Label(runtimeName(rID)).
+											gRow := ui.ButtonBase(c.Key(opts.Key+"-s-grp-"+g.Key)).Label(g.Name).
 												FillWidth().Height(34).Padding(0, 8).Margin(0, 4).Gap(8).Radius(8).
 												AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-											if isKb || aRow.Hovered() {
-												aRow.Background(p.SurfaceHover)
+											if isKb || gRow.Hovered() {
+												gRow.Background(p.SurfaceHover)
 											} else {
-												aRow.Background(p.Surface)
+												gRow.Background(p.Surface)
 											}
-											aRow.Children(func() {
-												agentTileBadge(c, rID, p.Dark, 20, false)
+											gRow.Children(func() {
+												s.renderPickerGroupBadge(c, p, g, 20, false)
 												ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-													renderHighlightedLabel(c, p, runtimeName(rID), query, 12, 600, p.Text)
-													ui.Text(c, fmt.Sprintf("agent · "+s.tr("%d models"), n)).
-														FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
+													renderHighlightedLabel(c, p, g.Name, query, 12, 600, p.Text)
+													ui.Text(c, fmt.Sprintf(s.tr("%d models"), len(g.Models))).
+														FontSize(10).TextColor(p.TextSubtle).SingleLine()
 												})
 												ui.Text(c, "⏎").Font(p.CodeFont).FontSize(10).TextColor(p.TextMuted).
 													Height(18).Padding(0, 5).Radius(5).Background(kbdBg).Border(1, kbdBd).SingleLine().Shrink(0)
 											}).OnClick(func() {
 												s.modelSearch = ""
-												switchRail(rID)
+												switchRail(g.Key)
 											})
 										}
 									}
 
 									if len(searchModelMatches) > 0 {
-										ui.Text(c, s.tr("Models · grouped by agent")).FontSize(9).FontWeight(650).TextColor(p.TextSubtle).
-											Padding(6, 12, 3, 12).SingleLine()
-										ui.Column(c).FillWidth().Padding(0, 4).Gap(2).Children(func() {
-											for _, mc := range searchModelMatches {
-												renderModelRow(kbIdx, mc.rt, mc.info, "srch", true, runtimeShortName(mc.rt))
+										ui.Column(c).FillWidth().Padding(4, 4, 0, 4).Gap(2).Children(func() {
+											for _, cm := range searchModelMatches {
+												renderCanonicalRow(kbIdx, cm, "srch", true)
 												kbIdx++
 											}
 										})
@@ -1421,8 +1350,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 
 									if raw := strings.TrimSpace(s.modelSearch); raw != "" && !exactMatch && !opts.ReadOnly {
 										targetRT := opts.RuntimeID
-										if opts.AllowSwitchRT && !isAllTab && !isFrequentTab {
-											targetRT = s.modelProviderTab
+										if g, ok := groupByKey[s.modelProviderTab]; ok && g.LoginRT != "" {
+											targetRT = g.LoginRT
 										}
 										ui.Box(c).FillWidth().Padding(6, 6, 0, 6).Children(func() {
 											customRow := ui.ButtonBase(c.Key(opts.Key+"-use-custom")).Label(raw).
@@ -1447,57 +1376,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									return
 								}
 
-								// ── Non-Search Views ──
-								// Single uninstalled agent -> install card (R-26, Q-01)
-								if !isAllTab && !isFrequentTab && len(browsedRuntimes) == 1 {
-									rt := browsedRuntimes[0]
-									if !s.probes[rt].Available && !s.isProbingRuntime(rt) && rt != opts.RuntimeID {
-										spec := agentColors(rt, p.Dark)
-										installing := s.installJobs[rt].State == app.InstallRunning
-										renderGroupHeader(rt, 0)
-										ui.Column(c).FillWidth().Padding(22, 14).Gap(9).AlignItems(ui.Center).Children(func() {
-											agentTileBadge(c, rt, p.Dark, 34, true)
-											ui.Text(c, runtimeName(rt)).FontSize(13).FontWeight(650).TextColor(p.Text).SingleLine()
-											ui.Text(c, s.tr("Not installed · Models appear here after install")).
-												FontSize(10.5).TextColor(p.TextSubtle).TextAlign(ui.Center)
-											if installing {
-												ui.Text(c, s.tr("Installing…")).FontSize(11).FontWeight(600).TextColor(spec.Acc).SingleLine()
-											} else {
-												instBtn := ui.ButtonBase(c.Key(opts.Key+"-inst-"+rt)).
-													Label(fmt.Sprintf(s.tr("Install %s"), runtimeName(rt))).
-													Height(26).Padding(0, 12).Gap(5).Radius(8).Center().Cursor(ui.CursorPointer).
-													Background(spec.Acc2.Alpha(0.16)).Border(1, spec.Acc.Alpha(0.45)).Transition(p.Transition)
-												if instBtn.Hovered() {
-													instBtn.Background(spec.Acc2.Alpha(0.24))
-												}
-												instBtn.Children(func() {
-													ui.Text(c, "↓ "+fmt.Sprintf(s.tr("Install %s"), runtimeName(rt))).
-														FontSize(11.5).FontWeight(600).TextColor(spec.Acc).SingleLine()
-												}).OnClick(func() {
-													closeAll()
-													s.openSettings(1, rt)
-													s.startInstall(rt, "")
-												})
-											}
-											pathBtn := ui.ButtonBase(c.Key(opts.Key+"-cfg-path-"+rt)).
-												Label(s.tr("Or set command path in Settings > Agent")).
-												Padding(2, 6).Radius(5).Cursor(ui.CursorPointer)
-											if pathBtn.Hovered() {
-												pathBtn.Background(p.SurfaceHover)
-											}
-											pathBtn.Children(func() {
-												ui.Text(c, s.tr("Or set command path in Settings > Agent")).
-													FontSize(9.5).TextColor(p.TextSubtle).TextAlign(ui.Center)
-											}).OnClick(func() {
-												closeAll()
-												s.openSettings(1, rt)
-											})
-										})
-										return
-									}
-								}
-
-								// Frequent view
+								// ── Frequent View ──
 								if isFrequentTab {
 									ui.Row(c).FillWidth().Height(30).Padding(0, 10).Gap(6).AlignItems(ui.Center).Children(func() {
 										ui.Text(c, "★").FontSize(11.5).TextColor(p.Warning).SingleLine()
@@ -1512,81 +1391,93 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 									}
 									ui.Column(c).FillWidth().Padding(2, 4).Gap(2).Children(func() {
 										for idx, item := range kbItems {
-											if info, ok := s.findModel(item.rt, item.modelID); ok {
-												renderModelRow(idx, item.rt, info, "fav", true, "")
-											} else {
-												renderModelRow(idx, item.rt, domain.ModelInfo{ID: item.modelID, Name: item.modelID}, "fav", true, "")
-											}
+											renderCanonicalRow(idx, item.model, "fav", true)
 										}
 									})
 									return
 								}
 
-								// All or Single Agent view
+								// ── Task Session Read-Only Amber Lock Bar (R-34) ──
+								if opts.ReadOnly {
+									ui.Row(c).FillWidth().Margin(6, 8, 4, 8).Padding(5, 8).Radius(7).AlignItems(ui.Center).
+										Background(p.WarningFill.Alpha(0.14)).Border(1, p.WarningFill.Alpha(0.35)).Children(func() {
+										ui.Text(c, fmt.Sprintf(s.tr("Task session locked to %s · Read-only"), runtimeName(opts.RuntimeID))).
+											FontSize(10.5).FontWeight(560).TextColor(p.Warning).SingleLine().Ellipsis("…")
+									})
+								}
+
+								// ── All Models or Single Provider Group View ──
 								kbIdx := 0
 								anyRendered := false
-								for _, rt := range browsedRuntimes {
-									avail := s.probes[rt].Available
-									probing := s.isProbingRuntime(rt)
-									if !avail && !probing && rt != opts.RuntimeID {
-										continue
-									}
-									models := modelsForRT(rt)
-									renderGroupHeader(rt, len(models))
+								for _, g := range browsedGroups {
+									renderProviderHeader(g)
 
-									// Task session read-only amber lock bar (R-34, Q-01)
-									if opts.ReadOnly {
-										ui.Row(c).FillWidth().Margin(0, 8, 4, 8).Padding(5, 8).Radius(7).AlignItems(ui.Center).
-											Background(p.WarningFill.Alpha(0.14)).Border(1, p.WarningFill.Alpha(0.35)).Children(func() {
-											ui.Text(c, fmt.Sprintf(s.tr("Task session locked to %s · Read-only"), runtimeName(opts.RuntimeID))).
-												FontSize(10.5).FontWeight(560).TextColor(p.Warning).SingleLine().Ellipsis("…")
-										})
-									}
-
-									if len(models) == 0 {
-										if probing {
+									if len(g.Models) == 0 {
+										if g.Probing {
 											ui.Row(c).FillWidth().Padding(16, 12).Gap(6).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 												spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(12).TextColor(p.Accent).Shrink(0)
 												spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
 												ui.Text(c, s.tr("Loading models…")).FontSize(11).TextColor(p.TextSubtle)
 											})
 										} else {
-											ui.Column(c).FillWidth().Padding(16, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+											ui.Column(c).FillWidth().Padding(14, 12).AlignItems(ui.Center).Children(func() {
 												ui.Text(c, s.tr("No models available")).FontSize(11).TextColor(p.TextSubtle)
-												ref := ui.ButtonBase(c.Key(opts.Key+"-reprobe-"+rt)).Label(s.tr("Re-detect")).
-													Height(24).Padding(0, 10).Gap(4).Radius(6).Center().Cursor(ui.CursorPointer).
-													Background(p.Surface).Border(1, p.Border)
-												ref.Children(func() {
-													ui.Icon(c, kubai.RefreshCw()).FontSize(10.5).TextColor(p.TextMuted)
-													ui.Text(c, s.tr("Re-detect")).FontSize(11).TextColor(p.Text).SingleLine()
-												}).OnClick(s.probeForce)
 											})
 										}
 										anyRendered = true
 										continue
 									}
 
-									listCol := ui.Column(c).FillWidth().Padding(2, 4).Gap(2)
+									listCol := ui.Column(c).FillWidth().Padding(2, 4, 4, 4).Gap(2)
 									if opts.ReadOnly {
 										listCol.Opacity(0.50)
 									}
 									listCol.Children(func() {
-										for _, m := range models {
-											renderModelRow(kbIdx, rt, m, "m", isAllTab, "")
+										for _, cm := range g.Models {
+											renderCanonicalRow(kbIdx, cm, "m", false)
 											kbIdx++
 										}
 									})
 									anyRendered = true
 								}
 								if !anyRendered {
-									ui.Column(c).FillWidth().Padding(32, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-										ui.Text(c, s.tr("No models available")).FontSize(11.5).TextColor(p.TextSubtle)
+									ui.Column(c).FillWidth().Padding(32, 16).Gap(10).AlignItems(ui.Center).Children(func() {
+										ui.Icon(c, kubai.KeyRound()).FontSize(20).TextColor(p.TextSubtle)
+										ui.Text(c, s.tr("No connected model providers")).FontSize(12.5).FontWeight(600).TextColor(p.Text).TextAlign(ui.Center)
+										ui.Text(c, s.tr("Sign in to an official CLI account (Codex, Claude Code, AGY) or add any custom API provider to inspect and use models here.")).
+											FontSize(11).TextColor(p.TextSubtle).TextAlign(ui.Center)
+										if !opts.ReadOnly {
+											ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+												openBtn := ui.ButtonBase(c.Key(opts.Key+"-empty-mp")).Label(s.tr("Model Providers")).
+													Height(26).Padding(0, 10).Radius(7).Center().Cursor(ui.CursorPointer).
+													Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).Transition(p.Transition)
+												if openBtn.Hovered() {
+													openBtn.Background(p.Accent.Alpha(0.20))
+												}
+												openBtn.Children(func() {
+													ui.Text(c, s.tr("Model Providers")).FontSize(11).FontWeight(600).TextColor(p.Accent).SingleLine()
+												}).OnClick(func() {
+													closeAll()
+													s.openSettings(10, "")
+												})
+
+												refBtn := ui.ButtonBase(c.Key(opts.Key+"-empty-reprobe")).Label(s.tr("Re-detect")).
+													Height(26).Padding(0, 10).Gap(4).Radius(7).Center().Cursor(ui.CursorPointer).
+													Background(p.Surface).Border(1, p.Border).Transition(p.Transition)
+												if refBtn.Hovered() {
+													refBtn.Background(p.SurfaceHover)
+												}
+												refBtn.Children(func() {
+													ui.Icon(c, kubai.RefreshCw()).FontSize(10.5).TextColor(p.TextMuted)
+													ui.Text(c, s.tr("Re-detect")).FontSize(11).TextColor(p.Text).SingleLine()
+												}).OnClick(s.probeForce)
+											})
+										}
 									})
 								}
 							})
 						})
 
-						// Top & bottom 14px fades on right model list (R-49).
 						if s.modelListScroll.Y > 2 {
 							ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(14).PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
 								pt.FillGradient(r, ui.LinearGradient{
@@ -1612,10 +1503,16 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 				})
 
-				// ─── ZONE 3: Fixed Bottom Thinking Deck (Height 108, ALWAYS committed model; R-15..R-24, R-29) ───
-				if !opts.ModelOnly {
+				// ─── ZONE 3: Fixed Bottom Deck (Execution Agent Switcher + Thinking Level Flow Capsule) ───
+				if !opts.ModelOnly || showAgentOnlyDeck {
+					deckPadTop := float32(9)
+					deckPadBot := float32(10)
+					if showAgentOnlyDeck {
+						deckPadTop = 8
+						deckPadBot = 8
+					}
 					deck := ui.Column(c.Key(opts.Key+"-thinking-deck")).FillWidth().Height(deckH).
-						Padding(10, 12, 10, 12).Gap(4).Shrink(0).Clip()
+						Padding(deckPadTop, 12, deckPadBot, 12).Gap(5).Shrink(0).Clip()
 
 					deckBrand := deck.AnimateColor("deck-brand", committedSpec.Acc2, ui.Animation{
 						Duration:  240 * time.Millisecond,
@@ -1643,23 +1540,36 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 
 					deck.Children(func() {
-						inner := ui.Column(c).FillWidth().Grow(1).Gap(4)
+						inner := ui.Column(c).FillWidth().Grow(1).Gap(5)
 						if opts.ReadOnly {
 							inner.Opacity(0.50)
 						} else if !reduceMotion && deckDelta > 0.01 {
-							// Smooth 240ms crossfade when committed model changes (Section 3.7, R-47).
 							inner.Opacity(clampF32(1.0-deckDelta*0.65, 0.35, 1.0))
 						}
 						inner.Children(func() {
+							// Row 0 (H=26): Cindy-style Execution Agent Switcher (strictly respects AGY / Claude Code client lock)
+							s.renderPickerAgentSwitcherRow(c, p, opts, committedCanonical, effModelID)
+
+							if showAgentOnlyDeck {
+								return
+							}
+
+							ui.Box(c).FillWidth().Height(1).Background(divColor).Shrink(0)
+
 							if isOrch {
 								s.orchestratorStudioDeck(c, p, opts.Key+"-orch", opts.RuntimeID, effModelID, opts.Orchestrator, opts.ReadOnly, opts.Disabled, opts.OnSelectOrchestrator)
 								return
 							}
-							// Row 1 (H=24): "思考等级" · 18px agent tile · committed model name · Spacer · [🔒 只读] · effort name
-							ui.Row(c).FillWidth().Height(24).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
-								ui.Text(c, s.tr("Thinking level")).FontSize(12).FontWeight(520).TextColor(p.TextMuted).SingleLine().Shrink(0)
-								agentTileBadge(c, opts.RuntimeID, p.Dark, 18, false)
-								ui.Text(c, shownModel).FontSize(13).FontWeight(650).TextColor(p.Text).
+
+							// Row 1 (H=22): "思考等级" · model logo · committed model name · Spacer · [🔒 只读] · effort name
+							deckModelName := committedCanonical.DisplayName
+							if deckModelName == "" {
+								deckModelName = shownModel
+							}
+							ui.Row(c).FillWidth().Height(22).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								ui.Text(c, s.tr("Thinking level")).FontSize(11.5).FontWeight(520).TextColor(p.TextMuted).SingleLine().Shrink(0)
+								modelLogo(c, opts.RuntimeID, effModelID, 15)
+								ui.Text(c, deckModelName).FontSize(12.5).FontWeight(640).TextColor(p.Text).
 									SingleLine().Ellipsis("…").MinWidth(0)
 								ui.Spacer(c)
 								if opts.ReadOnly {
@@ -1670,7 +1580,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								if isUltra {
 									effLabelCol = p.Accent2
 								}
-								ui.Text(c, effDisplay).FontSize(12.5).FontWeight(650).TextColor(effLabelCol).SingleLine().Shrink(0)
+								ui.Text(c, effDisplay).FontSize(12).FontWeight(650).TextColor(effLabelCol).SingleLine().Shrink(0)
 							})
 
 							// Row 2: Flow Capsule slider (or full-width "默认" pill for no-effort models)
@@ -1678,262 +1588,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 								if opts.OnSelectEffort != nil {
 									opts.OnSelectEffort(next)
 								}
-							})
-						})
-					})
-				}
-
-				// ─── Floating Liquid Glass Overlay 1: ⋯ Agent Context Menu (R-05, R-27, R-50) ───
-				if s.modelAgentMenuRT != "" && !opts.ReadOnly {
-					menuRT := s.modelAgentMenuRT
-					pinned := s.isAgentPinned(menuRT)
-					canHide := menuRT != opts.RuntimeID
-					ui.Column(c.Key(opts.Key+"-agent-menu")).Absolute().Top(searchH+28).Right(8).
-						Width(164).Padding(5).Gap(2).Radius(12).
-						Material(liquidDropdownMaterial(p, s.themeWave.active)).
-						Border(1, liquidGlassBorder(p)).
-						Shadow(0, 14, 34, 0, liquidGlassShadow(p)).Clip().Children(func() {
-						// Pin / Unpin to favorites
-						pinLbl := "★ " + s.tr("Pin to favorites")
-						if pinned {
-							pinLbl = "★ " + s.tr("Unpin from favorites")
-						}
-						pinBtn := ui.ButtonBase(c.Key(opts.Key+"-am-pin")).Label(pinLbl).
-							FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
-							Cursor(ui.CursorPointer).Background(p.WarningFill.Alpha(0.14)).Border(1, p.WarningFill.Alpha(0.24)).Transition(p.Transition)
-						if pinBtn.Hovered() {
-							pinBtn.Background(p.WarningFill.Alpha(0.22)).Border(1, p.WarningFill.Alpha(0.36))
-						}
-						pinBtn.Children(func() {
-							ui.Text(c, pinLbl).FontSize(11.5).FontWeight(560).TextColor(p.Warning).SingleLine()
-						}).OnClick(func() {
-							s.togglePinAgent(menuRT)
-							s.modelAgentMenuRT = ""
-						})
-
-						// Hide in rail
-						hideBtn := ui.ButtonBase(c.Key(opts.Key+"-am-hide")).Label(s.tr("Hide in rail")).
-							FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
-							Disabled(!canHide)
-						if !canHide {
-							hideBtn.Opacity(0.40).Cursor(ui.CursorNotAllowed).Border(1, ui.Transparent)
-						} else {
-							hideBtn.Cursor(ui.CursorPointer)
-							styleGlassOptionRow(hideBtn, p, false, hideBtn.Hovered())
-						}
-						hideBtn.Children(func() {
-							ui.Text(c, s.tr("Hide in rail")).FontSize(11.5).TextColor(p.Text).SingleLine()
-						}).OnClick(func() {
-							s.setAgentHidden(menuRT, true)
-							if s.modelProviderTab == menuRT {
-								s.modelProviderTab = opts.RuntimeID
-							}
-							s.modelAgentMenuRT = ""
-						})
-
-						// Open Settings > Agent
-						cfgBtn := ui.ButtonBase(c.Key(opts.Key+"-am-cfg")).Label(s.tr("Open Settings > Agent")).
-							FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
-							Cursor(ui.CursorPointer)
-						styleGlassOptionRow(cfgBtn, p, false, cfgBtn.Hovered())
-						cfgBtn.Children(func() {
-							ui.Text(c, s.tr("Open Settings > Agent")).FontSize(11.5).TextColor(p.Text).SingleLine()
-						}).OnClick(func() {
-							closeAll()
-							s.openSettings(1, menuRT)
-						})
-
-						// Quick link to Cindy-style Model Providers for eligible agents (Pi & Codex only)
-						if domain.IsCustomProviderEligibleRuntime(menuRT) {
-							mpBtn := ui.ButtonBase(c.Key(opts.Key+"-am-mp")).Label(s.tr("Model Providers")).
-								FillWidth().Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
-								Cursor(ui.CursorPointer)
-							styleGlassOptionRow(mpBtn, p, false, mpBtn.Hovered())
-							mpBtn.Children(func() {
-								ui.Text(c, s.tr("Add models / providers")).FontSize(11.5).FontWeight(540).TextColor(p.Accent).SingleLine()
-							}).OnClick(func() {
-								closeAll()
-								s.openSettings(10, "")
-							})
-						}
-					})
-				}
-
-				// ─── Floating Liquid Glass Overlay 2: ＋ Manage Agents Sheet (R-05, R-27, R-50) ───
-				if s.modelManageOpen && !opts.ReadOnly {
-					ui.Column(c.Key(opts.Key+"-manage-overlay")).Absolute().Left(14).Bottom(8).
-						Width(302).MaxHeight(360).Radius(14).
-						Material(liquidPopoverMaterial(p, s.themeWave.active)).
-						Border(1, liquidGlassBorder(p)).
-						Shadow(0, 16, 40, 0, liquidGlassShadow(p)).Clip().Children(func() {
-						// Header
-						mngHdr := ui.Row(c).FillWidth().Height(30).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0)
-						mngHdr.Draw(func(pt *ui.Painter, r ui.Rect) {
-							pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, divColor, 0)
-						})
-						mngHdr.Children(func() {
-							ui.Text(c, s.tr("Manage agents")).FontSize(12).FontWeight(650).TextColor(p.Text).SingleLine()
-							ui.Text(c, fmt.Sprintf("· "+s.tr("%d items"), len(allOrdered))).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-							ui.Spacer(c)
-							xBtn := ui.ButtonBase(c.Key(opts.Key+"-mng-close")).Label(s.tr("Close")).
-								Size(20, 20).Radius(6).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if xBtn.Hovered() {
-								xBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-							}
-							xBtn.Children(func() {
-								ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextSubtle)
-							}).OnClick(func() { s.modelManageOpen = false })
-						})
-
-						// Agent rows
-						ui.Scroll(c.Key(opts.Key + "-mng-scroll")).FillWidth().MaxHeight(264).Children(func() {
-							ui.Column(c).FillWidth().Padding(4, 0).Gap(2).Children(func() {
-								for i, rtID := range allOrdered {
-									rt := rtID
-									spec := agentColors(rt, p.Dark)
-									avail := s.probes[rt].Available
-									probing := s.isProbingRuntime(rt)
-									pinned := s.isAgentPinned(rt)
-									hidden := s.isAgentHidden(rt)
-									isActiveRT := rt == opts.RuntimeID
-
-									ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(6).AlignItems(ui.Center).Children(func() {
-										// Reorder ↑ ↓ buttons
-										upBtn := ui.ButtonBase(c.Key(opts.Key+"-mng-up-"+rt)).Label("↑").
-											Size(16, 18).Radius(4).Center().Disabled(i == 0)
-										if i > 0 {
-											upBtn.Cursor(ui.CursorPointer)
-											if upBtn.Hovered() {
-												upBtn.Background(p.SurfaceHover)
-											}
-										} else {
-											upBtn.Opacity(0.28)
-										}
-										upBtn.Children(func() {
-											ui.Text(c, "↑").FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
-										}).OnClick(func() { s.moveAgentOrder(rt, -1) })
-
-										dnBtn := ui.ButtonBase(c.Key(opts.Key+"-mng-dn-"+rt)).Label("↓").
-											Size(16, 18).Radius(4).Center().Disabled(i == len(allOrdered)-1)
-										if i < len(allOrdered)-1 {
-											dnBtn.Cursor(ui.CursorPointer)
-											if dnBtn.Hovered() {
-												dnBtn.Background(p.SurfaceHover)
-											}
-										} else {
-											dnBtn.Opacity(0.28)
-										}
-										dnBtn.Children(func() {
-											ui.Text(c, "↓").FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
-										}).OnClick(func() { s.moveAgentOrder(rt, 1) })
-
-										tileWrap := ui.Box(c).Shrink(0)
-										if !avail && !probing {
-											tileWrap.Opacity(0.45)
-										}
-										tileWrap.Children(func() {
-											agentTileBadge(c, rt, p.Dark, 16, false)
-										})
-
-										ui.Text(c, runtimeName(rt)).FontSize(11).FontWeight(520).TextColor(p.Text).
-											SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-
-										// Status or install trigger
-										if probing {
-											ui.Text(c, s.tr("Detecting…")).FontSize(9.5).TextColor(p.Warning).SingleLine().Shrink(0)
-										} else if avail {
-											ui.Text(c, s.tr("Installed")).FontSize(9.5).TextColor(p.Success).SingleLine().Shrink(0)
-										} else {
-											instMini := ui.ButtonBase(c.Key(opts.Key+"-mng-inst-"+rt)).Label(s.tr("Install")).
-												Height(20).Padding(0, 5).Radius(4).Center().Cursor(ui.CursorPointer)
-											if instMini.Hovered() {
-												instMini.Background(spec.Acc2.Alpha(0.16))
-											}
-											instMini.Children(func() {
-												ui.Text(c, "↓ "+s.tr("Install")).FontSize(9.5).FontWeight(600).TextColor(spec.Acc).SingleLine()
-											}).OnClick(func() {
-												closeAll()
-												s.openSettings(1, rt)
-												s.startInstall(rt, "")
-											})
-										}
-
-										// Pin star toggle
-										starBtn := ui.ButtonBase(c.Key(opts.Key+"-mng-pin-"+rt)).Label(s.tr("Pin to favorites")).
-											Size(18, 18).Radius(4).Center().Cursor(ui.CursorPointer)
-										if starBtn.Hovered() {
-											starBtn.Background(p.SurfaceHover)
-										}
-										starGlyph, starCol := "☆", p.TextSubtle
-										if pinned {
-											starGlyph, starCol = "★", p.Warning
-										}
-										starBtn.Children(func() {
-											ui.Text(c, starGlyph).FontSize(11).TextColor(starCol).SingleLine()
-										}).OnClick(func() { s.togglePinAgent(rt) })
-
-										// Show/Hide pill toggle (22×12)
-										shown := !hidden || isActiveRT
-										swBtn := ui.ButtonBase(c.Key(opts.Key+"-mng-vis-"+rt)).Label(s.tr("Hide in rail")).
-											Size(22, 12).Radius(6).Disabled(isActiveRT).Shrink(0)
-										if isActiveRT {
-											swBtn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-										} else {
-											swBtn.Cursor(ui.CursorPointer)
-										}
-										swBtn.Draw(func(pt *ui.Painter, sr ui.Rect) {
-											trackCol := ui.RGBA(34, 26, 82, 0.16)
-											if p.Dark {
-												trackCol = ui.RGBA(255, 255, 255, 0.16)
-											}
-											if shown {
-												trackCol = p.PrimaryFill
-											}
-											pt.Fill(sr, trackCol, 6)
-											kx := sr.X + 2
-											if shown {
-												kx = sr.X + sr.W - 10
-											}
-											pt.Fill(ui.Rect{X: kx, Y: sr.Y + 2, W: 8, H: 8}, ui.Hex("#FFFFFF"), 4)
-										}).OnClick(func() {
-											s.setAgentHidden(rt, shown)
-										})
-									})
-								}
-							})
-						})
-
-						// Footer links to Settings > Agent & Model Providers
-						mngFoot := ui.Row(c).FillWidth().Padding(6, 10, 8, 10).Gap(6).AlignItems(ui.Center).Shrink(0)
-						mngFoot.Draw(func(pt *ui.Painter, r ui.Rect) {
-							pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}, divColor, 0)
-						})
-						mngFoot.Children(func() {
-							openCfg := ui.ButtonBase(c.Key(opts.Key+"-mng-settings")).Label(s.tr("Open Settings > Agent")).
-								Height(22).Padding(0, 6).Radius(6).AlignItems(ui.Center).
-								Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if openCfg.Hovered() {
-								openCfg.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-							}
-							openCfg.Children(func() {
-								ui.Text(c, s.tr("Open Settings > Agent")).FontSize(10.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-							}).OnClick(func() {
-								closeAll()
-								s.openSettings(1, opts.RuntimeID)
-							})
-							ui.Spacer(c)
-							openMP := ui.ButtonBase(c.Key(opts.Key+"-mng-mp")).Label(s.tr("Add models / providers")).
-								Height(22).Padding(0, 7).Radius(6).AlignItems(ui.Center).
-								Background(p.AccentSurface.Alpha(0.65)).Border(1, p.Accent.Alpha(0.28)).
-								Cursor(ui.CursorPointer).Transition(p.Transition)
-							if openMP.Hovered() {
-								openMP.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.50))
-							}
-							openMP.Children(func() {
-								ui.Text(c, "+ "+s.tr("Model Providers")).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
-							}).OnClick(func() {
-								closeAll()
-								s.openSettings(10, "")
 							})
 						})
 					})
@@ -1958,6 +1612,78 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					})
 				}
 			})
+		})
+	})
+}
+
+func (s *desktop) renderPickerAgentSwitcherRow(
+	c *ui.Context,
+	p palette,
+	opts composerPickerOpts,
+	canonical pickerCanonicalModel,
+	effModelID string,
+) {
+	ui.Row(c.Key(opts.Key+"-deck-agents")).FillWidth().Height(26).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
+		ui.Text(c, s.tr("Execution agent")).FontSize(11.5).FontWeight(520).TextColor(p.TextMuted).SingleLine().Shrink(0)
+		ui.Row(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
+			canSwitch := !opts.ReadOnly && opts.AllowSwitchRT && !opts.Disabled && len(canonical.EligibleAgents) > 1
+			for _, rtID := range canonical.EligibleAgents {
+				rt := rtID
+				isCur := rt == opts.RuntimeID
+				spec := agentColors(rt, p.Dark)
+				pill := ui.ButtonBase(c.Key(opts.Key+"-deck-ag-"+rt)).
+					Label(s.tr("Execution agent")+" · "+runtimeName(rt)).
+					Height(23).Padding(0, 7, 0, 5).Gap(4).Radius(7).
+					AlignItems(ui.Center).Shrink(0).
+					Disabled(opts.ReadOnly || opts.Disabled || (!isCur && !canSwitch)).
+					Transition(p.Transition)
+				if isCur {
+					bgA := float32(0.16)
+					if p.Dark {
+						bgA = 0.22
+					}
+					pill.Background(spec.Acc2.Alpha(bgA)).Border(1, spec.Acc.Alpha(0.55))
+				} else if canSwitch {
+					pill.Cursor(ui.CursorPointer)
+					if pill.Hovered() {
+						pill.Background(spec.Acc2.Alpha(0.11)).Border(1, spec.Acc.Alpha(0.36))
+					} else {
+						pill.Background(p.Surface).Border(1, p.BorderSubtle)
+					}
+				} else {
+					pill.Background(p.Surface).Border(1, p.BorderSubtle).Opacity(0.55)
+				}
+				pill.Children(func() {
+					agentTileBadge(c, rt, p.Dark, 14, isCur)
+					fg := p.TextMuted
+					fw := 500
+					if isCur {
+						fg = spec.Acc
+						fw = 640
+					} else if canSwitch && pill.Hovered() {
+						fg = p.Text
+					}
+					ui.Text(c, runtimeShortName(rt)).FontSize(11).FontWeight(fw).TextColor(fg).SingleLine()
+				}).OnClick(func() {
+					if !canSwitch || isCur || opts.OnSelectModel == nil {
+						return
+					}
+					targetModel := canonical.ModelIDByRT[rt]
+					if targetModel == "" {
+						targetModel = effModelID
+					}
+					opts.OnSelectModel(rt, targetModel)
+				})
+			}
+
+			if canonical.ClientLocked && len(canonical.EligibleAgents) == 1 {
+				onlyRT := canonical.EligibleAgents[0]
+				ui.Row(c).Gap(3).Padding(0, 0, 0, 3).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
+					ui.Icon(c, kubai.Lock()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+					ui.Text(c, fmt.Sprintf(s.tr("%s client only"), runtimeName(onlyRT))).
+						FontSize(10.5).FontWeight(480).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+				})
+			}
 		})
 	})
 }
@@ -1990,8 +1716,8 @@ func (s *desktop) alternatePiCodexTarget(rt string, m domain.ModelInfo) (altRT, 
 	}
 
 	low := strings.ToLower(id)
-	// 1. Bridged Codex model on a Codex-synced runtime -> native Codex.
-	if cap, capOK := domain.RuntimeCustomProviderCap(rt); capOK && cap.SupportsCodexSync && strings.HasPrefix(low, "openai-codex/") {
+	// 1. Bridged Codex model on a Codex-synced (OpenAI Responses) runtime -> native Codex.
+	if domain.RuntimeSupportsCodexSync(rt) && strings.HasPrefix(low, "openai-codex/") {
 		bare := id[len("openai-codex/"):]
 		if match, found := findInRuntime("codex", bare); found {
 			return "codex", match, true
@@ -1999,13 +1725,13 @@ func (s *desktop) alternatePiCodexTarget(rt string, m domain.ModelInfo) (altRT, 
 		return "", "", false
 	}
 
-	// 2. Native Codex model -> synced Codex-bridge runtime.
+	// 2. Native Codex model -> synced OpenAI Responses runtime.
 	if rt == "codex" && !strings.Contains(id, "/") {
 		for _, candRT := range eligible {
 			if candRT == rt {
 				continue
 			}
-			if cap, capOK := domain.RuntimeCustomProviderCap(candRT); capOK && cap.SupportsCodexSync {
+			if domain.RuntimeSupportsCodexSync(candRT) {
 				if match, found := findInRuntime(candRT, "openai-codex/"+id, "openai/"+id); found {
 					return candRT, match, true
 				}

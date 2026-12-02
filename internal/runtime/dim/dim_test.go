@@ -1147,3 +1147,66 @@ func TestDimServiceTierParsingAndMagpieProxyRouting(t *testing.T) {
 		t.Fatalf("expected Dim preview modelPreferences.serviceTier=ultrafast, got %+v", prev.RPCParams)
 	}
 }
+
+func TestDimBridgedCodexStartupConnection(t *testing.T) {
+	spec := agent.Spec{
+		ProxyBaseURL: "http://127.0.0.1:45678",
+		ProxyToken:   "tok-codex-999",
+	}
+
+	selStd, stStd, boundStd, _, tierStd := resolveDimCustomModelWithTier(spec, "openai-codex/gpt-6.2-sol", domain.TierStandard)
+	if selStd == nil || selStd.ModelID != "gpt-6.2-sol" || boundStd != "openai-codex/gpt-6.2-sol" || tierStd != domain.TierStandard {
+		t.Fatalf("unexpected Standard bridged Codex selection: sel=%+v bound=%q tier=%q", selStd, boundStd, tierStd)
+	}
+	if stStd == nil || stStd.Connection == nil || stStd.Connection.APIFormat != "openai-responses" ||
+		stStd.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/codex-responses" ||
+		stStd.Connection.Headers["X-Vortex-Proxy-Token"] != "tok-codex-999" {
+		t.Fatalf("unexpected Standard bridged Codex startup.connection: %+v", stStd)
+	}
+
+	_, stFast, _, _, tierFast := resolveDimCustomModelWithTier(spec, "openai-codex/gpt-6.2-sol", domain.TierFast)
+	if tierFast != domain.TierFast || stFast == nil || stFast.Connection == nil ||
+		stFast.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/codex-responses/tier/priority" {
+		t.Fatalf("expected Fast bridged Codex routed via priority tier, got tier=%q startup=%+v", tierFast, stFast)
+	}
+
+	_, stUltra, _, _, tierUltra := resolveDimCustomModelWithTier(spec, "openai/gpt-6.2-sol", domain.TierUltrafast)
+	if tierUltra != domain.TierUltrafast || stUltra == nil || stUltra.Connection == nil ||
+		stUltra.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/codex-responses/tier/ultrafast" {
+		t.Fatalf("expected Ultrafast bridged OpenAI routed via ultrafast tier, got tier=%q startup=%+v", tierUltra, stUltra)
+	}
+}
+
+func TestDimProbeClearsModelsWhenLoggedOut(t *testing.T) {
+	srv := startMockDimServer(t, "probe-logged-out", 4)
+	srv.onCall = func(conn net.Conn, id json.RawMessage, method string, params map[string]any, send func(string, any)) {
+		switch method {
+		case "account.providers":
+			srv.replyOK(conn, id, map[string]any{
+				"providers": []any{
+					map[string]any{"provider": "dimcode-api-oauth", "authenticated": false},
+				},
+			})
+		case "models.list":
+			srv.replyOK(conn, id, map[string]any{
+				"models": []any{
+					map[string]any{"providerId": "dim", "modelId": "dim-pro-1", "displayName": "Dim Pro 1"},
+				},
+			})
+		default:
+			srv.replyOK(conn, id, map[string]any{})
+		}
+	}
+
+	ad := NewAdapter("")
+	ad.EndpointOverride = srv.endpoint
+	defer ad.Close()
+
+	info := ad.Probe(agent.WithDataDir(context.Background(), t.TempDir()))
+	if info.Account != nil && info.Account.LoggedIn {
+		t.Fatalf("expected logged-out Dim probe account, got %+v", info.Account)
+	}
+	if len(info.Models) != 0 {
+		t.Fatalf("expected logged-out Dim probe to omit native models, got %+v", info.Models)
+	}
+}

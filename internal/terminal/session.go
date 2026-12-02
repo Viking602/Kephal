@@ -80,6 +80,7 @@ func (s *Session) start(opts Options, size Size) (*pane, error) {
 	}
 	s.nextPane++
 	p := &pane{id: s.nextPane, screen: newScreen(size), pty: proc, ptySize: size, writes: make(chan []byte, 16), stop: make(chan struct{})}
+	p.screen.defaultColors = opts.Colors
 	p.screen.rev = s.seq + 1
 	for _, l := range p.screen.main.lines {
 		l.rev = s.seq + 1
@@ -187,6 +188,16 @@ func (s *Session) writingPane(id int) *pane {
 		}
 	}
 	return nil
+}
+
+// SetDefaultColors updates the colors reported by all current and future panes.
+func (s *Session) SetDefaultColors(colors DefaultColors) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shell.Colors = colors
+	for _, p := range s.panes {
+		p.screen.defaultColors = colors
+	}
 }
 
 func (s *Session) Focus(id int) error {

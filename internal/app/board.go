@@ -16,6 +16,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
 	agent "kephal/internal/runtime"
+	"kephal/internal/terminal"
 	"kephal/internal/tern"
 )
 
@@ -93,15 +94,17 @@ type BoardGenerateParams struct {
 }
 
 type BoardLaunchParams struct {
-	ID      string `json:"id"`
-	Runtime string `json:"runtime,omitempty"`
+	Colors  terminal.DefaultColors `json:"colors,omitzero"`
+	ID      string                 `json:"id"`
+	Runtime string                 `json:"runtime,omitempty"`
 }
 
 type BoardLaunchDAGParams struct {
-	ProjectID string `json:"project_id"`
-	Template  string `json:"template"`
-	Runtime   string `json:"runtime"`
-	Goal      string `json:"goal"`
+	Colors    terminal.DefaultColors `json:"colors,omitzero"`
+	ProjectID string                 `json:"project_id"`
+	Template  string                 `json:"template"`
+	Runtime   string                 `json:"runtime"`
+	Goal      string                 `json:"goal"`
 }
 
 type BoardLaunchResult struct {
@@ -723,6 +726,7 @@ func (a *App) launchBoardItemInTern(ctx context.Context, p BoardLaunchParams) (B
 		AgentKind: rt,
 		Cwd:       cwd,
 		TaskFile:  taskFile,
+		Colors:    p.Colors,
 	})
 	if err != nil {
 		return BoardLaunchResult{}, err
@@ -854,6 +858,7 @@ func (a *App) launchDAGWorkflowInTern(ctx context.Context, p BoardLaunchDAGParam
 		Cwd:           cwd,
 		TaskFile:      taskFile,
 		InitialPrompt: kickoffPrompt,
+		Colors:        p.Colors,
 	})
 	if err != nil {
 		return BoardLaunchResult{}, err

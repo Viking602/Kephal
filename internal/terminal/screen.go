@@ -241,6 +241,7 @@ type screen struct {
 	history               scrollback
 	spareRows             []*line
 	style                 Style
+	defaultColors         DefaultColors
 	title                 string
 	visible               bool
 	cursorShape           int

@@ -242,11 +242,15 @@ func (p *parser) finishString(s *screen) {
 			}
 		case "10", "11":
 			if value == "?" {
-				color := "rgb:dede/dede/dede"
+				color, fallback := s.defaultColors.Foreground, uint8(0xde)
 				if command == "11" {
-					color = "rgb:1616/1616/1616"
+					color, fallback = s.defaultColors.Background, 0x16
 				}
-				p.reply("\x1b]" + command + ";" + color + "\x1b\\")
+				r, g, b, ok := color.RGB()
+				if !ok {
+					r, g, b = fallback, fallback, fallback
+				}
+				p.reply(fmt.Sprintf("\x1b]%s;rgb:%04x/%04x/%04x\x1b\\", command, uint16(r)*0x101, uint16(g)*0x101, uint16(b)*0x101))
 			}
 		case "1337":
 			s.itermImage(value)

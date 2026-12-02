@@ -47,18 +47,66 @@ func (Codec) ProbeStatus(ctx context.Context, resolved platform.ResolvedExecutab
 	}
 	mergeClaudeAuthText(acc, textOut)
 
-	// Enrich custom base URL from config env or ~/.claude/settings.json if CLI didn't emit it.
+	// Enrich custom base URL and explicit API key / auth token from config env or ~/.claude/settings.json.
 	if acc.Endpoint == "" {
 		acc.Endpoint = detectClaudeBaseURL(cfg.Env)
 	}
+	if !acc.LoggedIn {
+		if keyMethod := detectClaudeAPIKeyAuth(cfg.Env); keyMethod != "" {
+			acc.LoggedIn = true
+			if acc.AuthMethod == "" || strings.EqualFold(acc.AuthMethod, "none") {
+				acc.AuthMethod = keyMethod
+			}
+		}
+	}
 	if acc.LoggedIn {
 		enrichClaudeAccountFromFiles(acc)
+	} else if acc.AuthMethod == "" {
+		acc.AuthMethod = "none"
 	}
 
-	if !acc.LoggedIn && acc.AuthMethod == "" && acc.Email == "" && acc.Endpoint == "" {
-		return nil, nil
-	}
 	return acc, nil
+}
+
+func detectClaudeAPIKeyAuth(customEnv []domain.EnvVar) string {
+	for _, kv := range customEnv {
+		k := strings.TrimSpace(kv.Key)
+		if strings.TrimSpace(kv.Value) == "" {
+			continue
+		}
+		if strings.EqualFold(k, "ANTHROPIC_AUTH_TOKEN") {
+			return "auth_token"
+		}
+		if strings.EqualFold(k, "ANTHROPIC_API_KEY") {
+			return "api_key"
+		}
+	}
+	if strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")) != "" {
+		return "auth_token"
+	}
+	if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
+		return "api_key"
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Env map[string]string `json:"env"`
+	}
+	if json.Unmarshal(b, &cfg) == nil {
+		if strings.TrimSpace(cfg.Env["ANTHROPIC_AUTH_TOKEN"]) != "" {
+			return "auth_token"
+		}
+		if strings.TrimSpace(cfg.Env["ANTHROPIC_API_KEY"]) != "" {
+			return "api_key"
+		}
+	}
+	return ""
 }
 
 func runQuickCLI(parent context.Context, resolved platform.ResolvedExecutable, env []string, extraArgs ...string) string {

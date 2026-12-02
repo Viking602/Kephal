@@ -360,8 +360,8 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	sh := tern.ResolveShell(cfg)
-	term, err := terminal.Start(terminal.Options{Command: cmd, Dir: p.Cwd, Env: extraEnv},
-		terminal.Options{Command: tern.BuildPlainShellCommand(cfg), Dir: p.Cwd})
+	term, err := terminal.Start(terminal.Options{Command: cmd, Dir: p.Cwd, Env: extraEnv, Colors: p.Colors},
+		terminal.Options{Command: tern.BuildPlainShellCommand(cfg), Dir: p.Cwd, Colors: p.Colors})
 	if err != nil {
 		return tern.AgentTab{}, fmt.Errorf("start built-in CLI terminal (%s): %w", sh.Label, err)
 	}
@@ -697,7 +697,7 @@ func (ct *cliTerminals) controlPTY(p CLITerminalPTYParams, action string) (any, 
 		return nil, domain.ErrNotFound
 	}
 	if action == "attach" {
-		return tab.attach(p.Attachment, p.Protocol)
+		return tab.attach(p.Attachment, p.TerminalControl)
 	}
 	return tab.control(p.Attachment, action, p.TerminalControl)
 }
@@ -709,7 +709,7 @@ func (ct *cliTerminals) attachDirectPTY(p CLITerminalPTYParams) (*DirectTerminal
 	if tab == nil {
 		return nil, domain.ErrNotFound
 	}
-	return tab.attachDirect(p.Attachment, p.Protocol, func() error {
+	return tab.attachDirect(p.Attachment, p.TerminalControl, func() error {
 		ct.closeTab(p.BlockID)
 		return nil
 	})

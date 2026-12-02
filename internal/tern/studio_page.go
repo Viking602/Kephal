@@ -438,6 +438,9 @@ const dagCanvasHTML = `<!doctype html>
   const params = new URLSearchParams(location.search);
   document.documentElement.setAttribute("data-theme", params.get("theme") || "dark");
   const token = params.get("token") || "";
+  const terminalColors = params.has("terminalFg") && params.has("terminalBg")
+    ? { Foreground: Number(params.get("terminalFg")), Background: Number(params.get("terminalBg")) }
+    : undefined;
   const initTpl = params.get("tpl") || "pr_merge";
   let currentView = params.get("view") === "nodes" ? "nodes" : "template";
 
@@ -1061,7 +1064,7 @@ const dagCanvasHTML = `<!doctype html>
       const res = await fetch("/api/dag/launch-node?token=" + encodeURIComponent(token), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: n.title, kind: n.kind, runner: n.runner, sandbox: n.sandbox, desc: n.desc, prompt: n.prompt })
+        body: JSON.stringify({ title: n.title, kind: n.kind, runner: n.runner, sandbox: n.sandbox, desc: n.desc, prompt: n.prompt, colors: terminalColors })
       });
       const data = await res.json();
       inspMsg.style.display = "block";
@@ -1302,6 +1305,7 @@ const dagCanvasHTML = `<!doctype html>
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         title: curNode.name,
+        colors: terminalColors,
         kind: curNode.runner.kind === "exec" ? "shell" : curNode.runner.kind,
         runner: curNode.runner.kind === "exec" ? "shell" : curNode.runner.runtime,
         sandbox: formatMounts(curNode.sandbox),

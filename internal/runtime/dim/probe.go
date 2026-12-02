@@ -148,6 +148,9 @@ func (a *Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) ag
 		} else if acc := queryAccountStatusOnly(ctx, rpc); acc != nil {
 			info.Account = acc
 		}
+		if info.Account == nil || !info.Account.LoggedIn {
+			info.Models = nil
+		}
 	} else if rpcErr != nil {
 		info.Diagnostic = "DimAppServer probe deferred: " + agent.SafeText(rpcErr.Error(), 240)
 	}
@@ -293,13 +296,17 @@ func mapDimServiceTiers(meta *modelServiceTierWire, prefTier string) ([]domain.S
 	return tiers, defTier
 }
 
+func isDimNativeAccountProvider(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	return low == "dim" || strings.HasPrefix(low, "dimcode") || strings.HasPrefix(low, "dim-")
+}
+
 func sortDimAccountProviders(providers []accountProviderDescriptorWire) {
 	sort.SliceStable(providers, func(i, j int) bool {
-		if providers[i].ProviderID == "dim" {
-			return true
-		}
-		if providers[j].ProviderID == "dim" {
-			return false
+		iDim := isDimNativeAccountProvider(providers[i].ProviderID)
+		jDim := isDimNativeAccountProvider(providers[j].ProviderID)
+		if iDim != jDim {
+			return iDim
 		}
 		return providers[i].ProviderID < providers[j].ProviderID
 	})

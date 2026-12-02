@@ -314,6 +314,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		}
 		rtSettings := a.runtimeSettings()
 		rtCfg := rtSettings.ConfigFor(t.Runtime)
+		t.ServiceTier = a.sessionServiceTier(rtSettings, t.Runtime, t.Model, t.ServiceTier)
 		proxyBase, proxyToken := a.proxyForRuntime(t.Runtime, rtSettings)
 		spec := agent.Spec{
 			Thread:         t,

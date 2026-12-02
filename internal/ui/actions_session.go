@@ -972,7 +972,8 @@ func (s *desktop) sendNewSession() {
 	effMode := domain.EffectiveMode(s.newPermMode, cfg.Mode)
 	var tier domain.ServiceTier
 	if domain.RuntimeSupportsSpeed(rt) {
-		tier = domain.EffectiveServiceTier(s.newServiceTier, cfg.ServiceTier)
+		model := s.effectiveModelID(rt, s.newModel, cfg.Model)
+		tier = s.resolvedServiceTier(rt, model, s.newServiceTier)
 	}
 
 	var orchCfg *domain.OrchestratorConfig

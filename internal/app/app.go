@@ -43,6 +43,7 @@ type App struct {
 	asks          *hostAskState
 	subagents     *subagentManager
 	installer     installerState
+	auth          runtimeAuthState
 	cua           *cua.Manager
 	browserMgr    *browser.Manager
 	browserAgent  *bAgent.Facade
@@ -106,6 +107,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		asks:          newHostAskState(),
 		subagents:     newSubagentManager(),
 		installer:     newInstallerState(),
+		auth:          newRuntimeAuthState(),
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		tern:          tern.NewManager(dataDir),
 		cliTerms:      newCLITerminals(),
@@ -170,6 +172,7 @@ func (a *App) schedule(ctx context.Context) {
 	defer a.closeAdapters()
 	defer a.closeTerminals()
 	defer a.cancelInstalls()
+	defer a.cancelAuthJobs()
 	defer func() {
 		if a.relay != nil {
 			a.relay.Shutdown()

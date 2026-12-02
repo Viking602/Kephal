@@ -312,7 +312,7 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 	var all []domain.CustomModelEntry
 	var filtered []domain.CustomModelEntry
 
-	add := func(entry domain.CustomModelEntry, reasonOverride, visionOverride *bool) {
+	add := func(entry domain.CustomModelEntry, reasonOverride, visionOverride, toolOverride *bool) {
 		id := strings.TrimSpace(entry.ID)
 		if id == "" {
 			return
@@ -330,17 +330,24 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 		if entry.ContextWindow <= 0 {
 			entry.ContextWindow = domain.InferModelContextWindow("pi", id)
 		}
+		if entry.MaxTokens <= 0 {
+			entry.MaxTokens = domain.InferModelMaxOutput(id)
+		}
 		entry.Efforts = domain.NormalizeEffortLevels(entry.Efforts)
-		reasoning := inferModelReasoning(id)
+		reasoning := domain.InferModelReasoning(id)
 		if reasonOverride != nil {
 			reasoning = *reasonOverride
 		}
 		if len(entry.Efforts) > 0 {
 			reasoning = true
 		}
-		vision := inferModelVision(id)
+		vision := domain.InferModelVision(id)
 		if visionOverride != nil {
 			vision = *visionOverride
+		}
+		if toolOverride != nil {
+			v := *toolOverride
+			entry.ToolCalling = &v
 		}
 		entry.Enabled = true
 		entry.Reasoning = reasoning
@@ -378,7 +385,7 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				ContextWindow: m.InputTokenLimit,
 				MaxTokens:     m.OutputTokenLimit,
 				OwnedBy:       "google",
-			}, nil, nil)
+			}, nil, nil, nil)
 		}
 	default:
 		var doc struct {
@@ -395,6 +402,10 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				MaxOutputTokens          int64    `json:"max_output_tokens"`
 				MaxTokens                int64    `json:"max_tokens"`
 				Reasoning                *bool    `json:"reasoning"`
+				SupportsReasoning        *bool    `json:"supports_reasoning"`
+				SupportsVision           *bool    `json:"supports_vision"`
+				SupportsFunctionCalling  *bool    `json:"supports_function_calling"`
+				SupportedParameters      []string `json:"supported_parameters"`
 				ReasoningLevels          []string `json:"reasoning_levels"`
 				SupportedReasoningLevels []struct {
 					Effort string `json:"effort"`
@@ -410,6 +421,19 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				Modalities           *struct {
 					Input []string `json:"input"`
 				} `json:"modalities"`
+				Architecture *struct {
+					InputModalities []string `json:"input_modalities"`
+				} `json:"architecture"`
+				TopProvider *struct {
+					ContextLength       int64 `json:"context_length"`
+					MaxCompletionTokens int64 `json:"max_completion_tokens"`
+				} `json:"top_provider"`
+				Capabilities *struct {
+					Vision          *bool `json:"vision"`
+					Reasoning       *bool `json:"reasoning"`
+					Tools           *bool `json:"tools"`
+					FunctionCalling *bool `json:"function_calling"`
+				} `json:"capabilities"`
 			} `json:"data"`
 			Models []struct {
 				ID   string `json:"id"`
@@ -437,9 +461,15 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			if ctxWin <= 0 {
 				ctxWin = m.MaxInputTokens
 			}
+			if ctxWin <= 0 && m.TopProvider != nil {
+				ctxWin = m.TopProvider.ContextLength
+			}
 			maxTok := m.MaxOutputTokens
 			if maxTok <= 0 {
 				maxTok = m.MaxTokens
+			}
+			if maxTok <= 0 && m.TopProvider != nil {
+				maxTok = m.TopProvider.MaxCompletionTokens
 			}
 			var rawEfforts []domain.EffortLevel
 			for _, lv := range m.ReasoningLevels {
@@ -456,17 +486,52 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			}
 			efforts := domain.NormalizeEffortLevels(rawEfforts)
 			var reasonOverride *bool
-			if m.Reasoning != nil {
+			switch {
+			case m.Reasoning != nil:
 				r := *m.Reasoning || len(efforts) > 0
 				reasonOverride = &r
-			} else if len(efforts) > 0 {
+			case m.SupportsReasoning != nil:
+				r := *m.SupportsReasoning || len(efforts) > 0
+				reasonOverride = &r
+			case m.Capabilities != nil && m.Capabilities.Reasoning != nil:
+				r := *m.Capabilities.Reasoning || len(efforts) > 0
+				reasonOverride = &r
+			case containsStringFold(m.SupportedParameters, "reasoning") || containsStringFold(m.SupportedParameters, "include_reasoning"):
+				r := true
+				reasonOverride = &r
+			case len(efforts) > 0:
 				r := true
 				reasonOverride = &r
 			}
 			var visionOverride *bool
-			if m.Modalities != nil && len(m.Modalities.Input) > 0 {
+			switch {
+			case m.Modalities != nil && len(m.Modalities.Input) > 0:
 				v := containsStringFold(m.Modalities.Input, "image")
 				visionOverride = &v
+			case m.Architecture != nil && len(m.Architecture.InputModalities) > 0:
+				v := containsStringFold(m.Architecture.InputModalities, "image")
+				visionOverride = &v
+			case m.SupportsVision != nil:
+				v := *m.SupportsVision
+				visionOverride = &v
+			case m.Capabilities != nil && m.Capabilities.Vision != nil:
+				v := *m.Capabilities.Vision
+				visionOverride = &v
+			}
+			var toolOverride *bool
+			switch {
+			case m.SupportsFunctionCalling != nil:
+				t := *m.SupportsFunctionCalling
+				toolOverride = &t
+			case m.Capabilities != nil && m.Capabilities.Tools != nil:
+				t := *m.Capabilities.Tools
+				toolOverride = &t
+			case m.Capabilities != nil && m.Capabilities.FunctionCalling != nil:
+				t := *m.Capabilities.FunctionCalling
+				toolOverride = &t
+			case len(m.SupportedParameters) > 0:
+				t := containsStringFold(m.SupportedParameters, "tools") || containsStringFold(m.SupportedParameters, "tool_choice")
+				toolOverride = &t
 			}
 			var serviceTiers []domain.ServiceTierOption
 			seenTiers := make(map[domain.ServiceTier]bool, 4)
@@ -530,7 +595,7 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				OwnedBy:            m.OwnedBy,
 				IsGroup:            isGroup,
 				NativeEndpoints:    m.NativeEndpoints,
-			}, reasonOverride, visionOverride)
+			}, reasonOverride, visionOverride, toolOverride)
 		}
 		if len(doc.Data) == 0 {
 			for _, m := range doc.Models {
@@ -538,7 +603,7 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				if id == "" {
 					id = strings.TrimSpace(m.Name)
 				}
-				add(domain.CustomModelEntry{ID: id, Name: m.Name}, nil, nil)
+				add(domain.CustomModelEntry{ID: id, Name: m.Name}, nil, nil, nil)
 			}
 		}
 	}
@@ -575,32 +640,6 @@ func isNonChatUtilityModel(lowID string) bool {
 		"moderation", "rerank", "babbage", "davinci", "transcribe", "realtime", "audio-preview",
 	} {
 		if strings.Contains(lowID, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-func inferModelReasoning(id string) bool {
-	low := strings.ToLower(strings.TrimSpace(id))
-	for _, kw := range []string{
-		"gpt-5", "o1", "o3", "o4", "codex", "reasoner", "deepseek-r1", "r1-",
-		"thinking", "qwq", "claude-3-7", "claude-3.7", "claude-sonnet-4", "claude-opus-4",
-		"claude-haiku-4", "gemini-2.5", "gemini-3", "grok-3-mini", "grok-4",
-	} {
-		if strings.Contains(low, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-func inferModelVision(id string) bool {
-	low := strings.ToLower(strings.TrimSpace(id))
-	for _, kw := range []string{
-		"gpt-4o", "gpt-4.1", "gpt-5", "codex", "claude-", "gemini-", "grok-4", "grok-2-vision", "vision", "-vl", "vl-",
-	} {
-		if strings.Contains(low, kw) {
 			return true
 		}
 	}
@@ -651,6 +690,29 @@ func (a *App) cachedNativeCodexModels() []domain.ModelInfo {
 // and user-configured custom model providers dynamically according to runtime capabilities.
 func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSettings, codexModels []domain.ModelInfo, homeDir, dataDir string) agent.Info {
 	rt = strings.ToLower(strings.TrimSpace(rt))
+	// Strip unauthenticated native CLI models (including any stale on-disk probe cache)
+	// when the official CLI account is not logged in. User-configured custom providers
+	// are merged cleanly below.
+	officialSignedOut := false
+	switch rt {
+	case "claude", "agy", "dim":
+		officialSignedOut = info.Account == nil || !info.Account.LoggedIn ||
+			strings.EqualFold(strings.TrimSpace(info.Account.AuthMethod), "custom_providers") ||
+			strings.EqualFold(strings.TrimSpace(info.Account.AuthMethod), "codex_bridge")
+	case "codex":
+		officialSignedOut = info.Account != nil && (!info.Account.LoggedIn ||
+			strings.EqualFold(strings.TrimSpace(info.Account.AuthMethod), "custom_providers"))
+	}
+	if officialSignedOut && len(info.Models) > 0 {
+		filtered := make([]domain.ModelInfo, 0, len(info.Models))
+		for _, m := range info.Models {
+			if strings.TrimSpace(m.CustomProviderID) != "" {
+				filtered = append(filtered, m)
+			}
+		}
+		info.Models = filtered
+	}
+
 	cap, ok := domain.RuntimeCustomProviderCap(rt)
 	if !ok || len(cap.SupportedAPIs) == 0 {
 		return info
@@ -707,7 +769,7 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 		models = filtered
 	}
 
-	if cap.SupportsCodexSync && settings.IsCodexPiBridgeEnabled() {
+	if domain.RuntimeSupportsCodexSync(rt) && settings.IsCodexPiBridgeEnabled() {
 		codexEnv := envVarsAsStrings(settings.ConfigFor("codex").Env)
 		codexAuth := agent.ReadCodexHostAuth(homeDir, codexEnv)
 		if codexAuth.Authenticated() {
@@ -722,47 +784,53 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 				addOrEnrichModel(bm)
 			}
 			allowSubPlan := domain.RuntimeSupportsSubscriptionQuota(rt)
-			if codexAuth.HasOAuth {
-				if info.Account == nil || !info.Account.LoggedIn {
-					plan := ""
-					if allowSubPlan {
-						plan = codexAuth.Plan
+			// Only synthesize codex_bridge account identity for runtimes that do NOT have their
+			// own first-party OAuth login (e.g. Pi). Runtimes with their own native OAuth (e.g.
+			// DimAgent) still receive bridged openai-codex/* models above, while keeping their
+			// Account strictly reflecting their own sign-in state (or custom_providers below).
+			if !RuntimeSupportsNativeOAuth(rt) {
+				if codexAuth.HasOAuth {
+					if info.Account == nil || !info.Account.LoggedIn {
+						plan := ""
+						if allowSubPlan {
+							plan = codexAuth.Plan
+						}
+						info.Account = &agent.AccountInfo{
+							LoggedIn:   true,
+							AuthMethod: "codex_bridge",
+							Email:      codexAuth.Email,
+							Plan:       plan,
+							Workspace:  codexAuth.Workspace,
+						}
+					} else {
+						acc := *info.Account
+						if acc.AuthMethod == "" || acc.AuthMethod == "oauth" || acc.AuthMethod == rt {
+							acc.AuthMethod = "codex_bridge"
+						}
+						if acc.Email == "" && codexAuth.Email != "" {
+							acc.Email = codexAuth.Email
+						}
+						if !allowSubPlan {
+							acc.Plan = ""
+						} else if acc.Plan == "" || strings.EqualFold(strings.TrimSpace(acc.Plan), "openai-codex") {
+							acc.Plan = codexAuth.Plan
+						}
+						if acc.Workspace == "" && codexAuth.Workspace != "" {
+							acc.Workspace = codexAuth.Workspace
+						}
+						info.Account = &acc
 					}
-					info.Account = &agent.AccountInfo{
-						LoggedIn:   true,
-						AuthMethod: "codex_bridge",
-						Email:      codexAuth.Email,
-						Plan:       plan,
-						Workspace:  codexAuth.Workspace,
-					}
-				} else {
-					acc := *info.Account
-					if acc.AuthMethod == "" || acc.AuthMethod == "oauth" || acc.AuthMethod == rt {
-						acc.AuthMethod = "codex_bridge"
-					}
-					if acc.Email == "" && codexAuth.Email != "" {
-						acc.Email = codexAuth.Email
-					}
-					if !allowSubPlan {
-						acc.Plan = ""
-					} else if acc.Plan == "" || strings.EqualFold(strings.TrimSpace(acc.Plan), "openai-codex") {
-						acc.Plan = codexAuth.Plan
-					}
-					if acc.Workspace == "" && codexAuth.Workspace != "" {
-						acc.Workspace = codexAuth.Workspace
-					}
-					info.Account = &acc
-				}
-			} else if codexAuth.APIKey != "" {
-				if info.Account == nil || !info.Account.LoggedIn {
-					plan := ""
-					if allowSubPlan {
-						plan = "OpenAI"
-					}
-					info.Account = &agent.AccountInfo{
-						LoggedIn:   true,
-						AuthMethod: "openai_api_key",
-						Plan:       plan,
+				} else if codexAuth.APIKey != "" {
+					if info.Account == nil || !info.Account.LoggedIn {
+						plan := ""
+						if allowSubPlan {
+							plan = "OpenAI"
+						}
+						info.Account = &agent.AccountInfo{
+							LoggedIn:   true,
+							AuthMethod: "openai_api_key",
+							Plan:       plan,
+						}
 					}
 				}
 			}

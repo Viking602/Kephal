@@ -827,13 +827,31 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 	maxW := min(innerW, float32(980))
 	if s.settingsTab == 4 {
 		maxW = min(innerW, float32(1280))
-	} else if s.settingsTab == 1 || s.settingsTab == 6 || s.settingsTab == 10 {
+	} else if s.settingsTab == 10 {
+		maxW = min(innerW, float32(980))
+	} else if s.settingsTab == 1 || s.settingsTab == 6 {
 		maxW = min(innerW, float32(1080))
 	}
 	topPad := float32(2)
 	sectionGap := float32(16)
 	content := ui.Column(c).Grow(1).FillHeight().MinHeight(0).MinWidth(0).Clip()
 	content.Children(func() {
+		// Desktop Model Providers split workbench uses a bounded full-height flex stage so
+		// left provider rail and right virtualized model cards fill 100% of available height
+		// without nested scrollbars or mid-screen clipping.
+		if s.settingsTab == 10 && !narrow && !s.mp.wizardOpen {
+			ui.Column(c.Key("settings-stage-wrap-10")).Grow(1).FillHeight().MinHeight(0).MinWidth(0).FillWidth().
+				AlignItems(ui.Center).Padding(topPad, padX, 16, padX).Children(func() {
+				stage := ui.Column(c.Key("settings-stage-10")).
+					Width(maxW).MaxWidth(maxW).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Gap(12)
+				applyDirectionalReveal(stage, pageProg, pageDir, narrow, 14, 0)
+				stage.Children(func() {
+					s.settingsModelProvidersPage(c, p, false)
+				})
+			})
+			s.settingsModelProvidersFooter(c, p, padX, maxW)
+			return
+		}
 		ui.Scroll(c.Key(fmt.Sprintf("settings-scroll-%d", s.settingsTab))).Grow(1).FillHeight().MinHeight(0).MinWidth(0).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(topPad, padX, 24, padX).Children(func() {
 				stage := ui.Column(c.Key(fmt.Sprintf("settings-stage-%d", s.settingsTab))).

@@ -382,11 +382,12 @@ func segmentWorkDuration(rows []timelineRow) time.Duration {
 	return maxEnd.Sub(minStart)
 }
 
+func workSegmentKeyPrefix(runID string) string {
+	return "work-hdr/" + runID + "/seg/"
+}
+
 func workSegmentKey(runID string, segIdx int) string {
-	if segIdx == 0 {
-		return "work-hdr/" + runID
-	}
-	return fmt.Sprintf("work-hdr/%s/seg/%d", runID, segIdx)
+	return fmt.Sprintf("%s%d", workSegmentKeyPrefix(runID), segIdx)
 }
 
 // partitionTurnWorkSegments walks a turn's entries in strict chronological order, folding ONLY

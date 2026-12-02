@@ -281,6 +281,13 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	info.Quota = quota
 	info.Available = true
 	info.Diagnostic = "CLI detected. " + a.Restriction
+	// Do not surface static/built-in login models when the CLI's own status probe
+	// confirms the account is not signed in (e.g. unauthenticated Claude Code or AGY).
+	if _, hasStatus := a.Codec.(StatusProber); hasStatus {
+		if account == nil || !account.LoggedIn {
+			models = nil
+		}
+	}
 	info.Models = models
 	info.Commands = commands
 	return info

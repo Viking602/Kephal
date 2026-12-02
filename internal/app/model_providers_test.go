@@ -688,3 +688,189 @@ func TestAutoSyncLocalMagpieSyncsAcrossAllEligibleAgents(t *testing.T) {
 		t.Fatalf("expected ModelProviders to remain empty after opt-out")
 	}
 }
+
+func TestFetchProviderModelsExtractsRichCapabilities(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "list",
+			"data": [
+				{
+					"id": "openrouter/vision-coder",
+					"name": "Vision Coder",
+					"context_length": 256000,
+					"supported_parameters": ["tools", "reasoning"],
+					"architecture": {"input_modalities": ["text", "image"]},
+					"top_provider": {"max_completion_tokens": 32768}
+				},
+				{
+					"id": "relay/text-only-basic",
+					"name": "Text Only Basic",
+					"context_window": 64000,
+					"max_output_tokens": 4096,
+					"capabilities": {"vision": false, "reasoning": false, "tools": false}
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	res := FetchProviderModels(context.Background(), FetchProviderModelsParams{
+		API:     domain.ProviderAPIOpenAICompletions,
+		BaseURL: srv.URL,
+		APIKey:  "sk-test",
+	})
+	if res.Error != "" || len(res.Models) != 2 {
+		t.Fatalf("unexpected fetch result: %+v", res)
+	}
+	byID := map[string]domain.CustomModelEntry{}
+	for _, m := range res.Models {
+		byID[m.ID] = m
+	}
+
+	vc := byID["openrouter/vision-coder"]
+	if !vc.Reasoning || !vc.InputImages || !vc.SupportsToolCalling() || vc.ContextWindow != 256_000 || vc.MaxTokens != 32_768 {
+		t.Fatalf("expected full capabilities extracted for openrouter/vision-coder, got %+v", vc)
+	}
+	tb := byID["relay/text-only-basic"]
+	if tb.Reasoning || tb.InputImages || tb.SupportsToolCalling() || tb.ContextWindow != 64_000 || tb.MaxTokens != 4_096 {
+		t.Fatalf("expected explicit false capabilities respected for relay/text-only-basic, got %+v", tb)
+	}
+}
+
+func TestEnrichRuntimeCatalogHidesUnloggedInNativeModels(t *testing.T) {
+	home := t.TempDir()
+	data := t.TempDir()
+
+	// 1. Unlogged-in Claude Code with stale/static native models + 1 custom Anthropic provider:
+	//    native aliases MUST be stripped, while custom provider models remain attached.
+	settings := domain.RuntimeSettings{
+		ModelProviders: []domain.CustomModelProvider{
+			{
+				ID:      "anthropic-proxy",
+				Name:    "Anthropic Proxy",
+				API:     domain.ProviderAPIAnthropic,
+				BaseURL: "https://proxy.example.com",
+				APIKey:  "sk-proxy",
+				Enabled: true,
+				Agents:  []string{"claude"},
+				Models: []domain.CustomModelEntry{
+					{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true},
+				},
+			},
+		},
+	}
+	unloggedClaude := agent.Info{
+		Name:      "Claude Code",
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: false, AuthMethod: "none"},
+		Models: []domain.ModelInfo{
+			{ID: "opus", Name: "Claude Opus"},
+			{ID: "sonnet", Name: "Claude Sonnet"},
+			{ID: "haiku", Name: "Claude Haiku"},
+		},
+	}
+	gotClaude := enrichRuntimeCatalog("claude", unloggedClaude, settings, nil, home, data)
+	if len(gotClaude.Models) != 1 || gotClaude.Models[0].CustomProviderID != "anthropic-proxy" {
+		t.Fatalf("expected unlogged-in Claude native models stripped while keeping custom provider, got %+v", gotClaude.Models)
+	}
+
+	// 2. Unlogged-in Claude Code with NO custom providers -> 0 models!
+	gotClaudeEmpty := enrichRuntimeCatalog("claude", unloggedClaude, domain.RuntimeSettings{}, nil, home, data)
+	if len(gotClaudeEmpty.Models) != 0 {
+		t.Fatalf("expected unlogged-in Claude with no custom providers to have 0 models, got %+v", gotClaudeEmpty.Models)
+	}
+
+	// 3. Unlogged-in AGY (not custom-provider-eligible) -> 0 models!
+	unloggedAGY := agent.Info{
+		Name:      "AGY",
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: false},
+		Models: []domain.ModelInfo{
+			{ID: "gemini-4-neon", Name: "Gemini 4 Neon"},
+		},
+	}
+	gotAGY := enrichRuntimeCatalog("agy", unloggedAGY, settings, nil, home, data)
+	if len(gotAGY.Models) != 0 {
+		t.Fatalf("expected unlogged-in AGY to have 0 models, got %+v", gotAGY.Models)
+	}
+
+	// 4. Signed-in Claude Code & AGY keep their native models intact!
+	loggedClaude := unloggedClaude
+	loggedClaude.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Max"}
+	gotLoggedClaude := enrichRuntimeCatalog("claude", loggedClaude, domain.RuntimeSettings{}, nil, home, data)
+	if len(gotLoggedClaude.Models) != 3 {
+		t.Fatalf("expected logged-in Claude to keep all 3 native models, got %+v", gotLoggedClaude.Models)
+	}
+	loggedAGY := unloggedAGY
+	loggedAGY.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "google"}
+	gotLoggedAGY := enrichRuntimeCatalog("agy", loggedAGY, settings, nil, home, data)
+	if len(gotLoggedAGY.Models) != 1 {
+		t.Fatalf("expected logged-in AGY to keep its native model, got %+v", gotLoggedAGY.Models)
+	}
+}
+
+func TestEnrichRuntimeCatalogBridgesCodexToDimAndPreservesDimOAuth(t *testing.T) {
+	home := t.TempDir()
+	data := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"),
+		[]byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"tok_codex","refresh_token":"rt_codex","account_id":"acct_1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := domain.DefaultRuntimeSettings()
+	codexModels := []domain.ModelInfo{
+		{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"},
+	}
+	hasModel := func(models []domain.ModelInfo, id string) bool {
+		for _, m := range models {
+			if m.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Unlogged-in DimAgent strips stale Dim native models, still receives bridged openai-codex/*
+	//    models, and does NOT falsely adopt Codex's codex_bridge Account identity.
+	unloggedDim := agent.Info{
+		Name:      "DimAgent",
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: false},
+		Models: []domain.ModelInfo{
+			{ID: "dim/dim-pro-1", Name: "Dim Pro 1"},
+		},
+	}
+	gotUnlogged := enrichRuntimeCatalog("dim", unloggedDim, settings, codexModels, home, data)
+	if hasModel(gotUnlogged.Models, "dim/dim-pro-1") {
+		t.Fatalf("expected unlogged-in DimAgent stale native model stripped, got %+v", gotUnlogged.Models)
+	}
+	if !hasModel(gotUnlogged.Models, "openai-codex/gpt-6.2-sol") {
+		t.Fatalf("expected DimAgent to receive bridged openai-codex/gpt-6.2-sol, got %+v", gotUnlogged.Models)
+	}
+	if gotUnlogged.Account != nil && gotUnlogged.Account.LoggedIn {
+		t.Fatalf("expected unlogged-in DimAgent account to remain signed out (not impersonate codex_bridge), got %+v", gotUnlogged.Account)
+	}
+
+	// 2. Logged-in DimAgent OAuth preserves its own Dim OAuth account, keeps Dim native models,
+	//    AND also receives bridged openai-codex/* models!
+	loggedDim := agent.Info{
+		Name:      "DimAgent",
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Email: "alice@dim.ai", Plan: "Pro"},
+		Models: []domain.ModelInfo{
+			{ID: "dim/dim-pro-1", Name: "Dim Pro 1"},
+		},
+	}
+	gotLogged := enrichRuntimeCatalog("dim", loggedDim, settings, codexModels, home, data)
+	if gotLogged.Account == nil || !gotLogged.Account.LoggedIn || gotLogged.Account.AuthMethod != "oauth" || gotLogged.Account.Email != "alice@dim.ai" || gotLogged.Account.Plan != "Pro" {
+		t.Fatalf("expected DimAgent own OAuth account preserved intact, got %+v", gotLogged.Account)
+	}
+	if !hasModel(gotLogged.Models, "dim/dim-pro-1") || !hasModel(gotLogged.Models, "openai-codex/gpt-6.2-sol") {
+		t.Fatalf("expected logged-in DimAgent to include both dim/dim-pro-1 and openai-codex/gpt-6.2-sol, got %+v", gotLogged.Models)
+	}
+}

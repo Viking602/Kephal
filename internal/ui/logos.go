@@ -61,8 +61,71 @@ func aiBrandSlug(id string) string {
 	if norm == "minimax" || strings.HasPrefix(norm, "minimax-") {
 		return "minimax"
 	}
+	if norm == "qwen" || strings.HasPrefix(norm, "qwen-") || strings.HasPrefix(norm, "dashscope") || strings.HasPrefix(norm, "bailian") {
+		return "qwen"
+	}
+	if norm == "volcengine" || strings.HasPrefix(norm, "volc") || strings.HasPrefix(norm, "doubao") || strings.HasPrefix(norm, "ark") {
+		return "volcengine"
+	}
+	if norm == "groq" || strings.HasPrefix(norm, "groq-") {
+		return "groq"
+	}
+	if norm == "mistral" || strings.HasPrefix(norm, "mistral-") {
+		return "mistral"
+	}
+	if norm == "lmstudio" || strings.HasPrefix(norm, "lmstudio-") || strings.HasPrefix(norm, "lm-studio") {
+		return "lmstudio"
+	}
+	if norm == "vllm" || strings.HasPrefix(norm, "vllm-") {
+		return "vllm"
+	}
+	if norm == "newapi" || norm == "oneapi" || strings.HasPrefix(norm, "newapi-") || strings.HasPrefix(norm, "oneapi-") || strings.HasPrefix(norm, "new-api") || strings.HasPrefix(norm, "one-api") {
+		return "newapi"
+	}
+	if norm == "together" || strings.HasPrefix(norm, "together-") {
+		return "together"
+	}
+	if norm == "fireworks" || strings.HasPrefix(norm, "fireworks-") {
+		return "fireworks"
+	}
+	if norm == "perplexity" || strings.HasPrefix(norm, "perplexity-") {
+		return "perplexity"
+	}
+	if norm == "azure" || strings.HasPrefix(norm, "azure-") {
+		return "azure"
+	}
+	if norm == "bedrock" || strings.HasPrefix(norm, "bedrock-") {
+		return "bedrock"
+	}
+	if norm == "vertex" || norm == "vertexai" || strings.HasPrefix(norm, "vertex-") {
+		return "vertexai"
+	}
+	if norm == "nvidia" || strings.HasPrefix(norm, "nvidia-") {
+		return "nvidia"
+	}
+	if norm == "cohere" || strings.HasPrefix(norm, "cohere-") {
+		return "cohere"
+	}
+	if norm == "cerebras" || strings.HasPrefix(norm, "cerebras-") {
+		return "cerebras"
+	}
 	if norm == "custom-responses" || strings.HasPrefix(norm, "openai-") {
 		return "openai"
+	}
+	if strings.HasPrefix(norm, "openrouter-") {
+		return "openrouter"
+	}
+	if strings.HasPrefix(norm, "siliconflow-") {
+		return "siliconcloud"
+	}
+	if strings.HasPrefix(norm, "ollama-") {
+		return "ollama"
+	}
+	if strings.HasPrefix(norm, "google-") || strings.HasPrefix(norm, "gemini-") {
+		return "gemini"
+	}
+	if strings.HasPrefix(norm, "xai-") || strings.HasPrefix(norm, "grok-") {
+		return "grok"
 	}
 	switch norm {
 	case "codex", "openai", "openai-codex", "chatgpt":
@@ -195,8 +258,14 @@ func modelBrandSlug(runtimeID, model string) string {
 		return "kimi"
 	case strings.Contains(m, "minimax") || hasProv("minimax"):
 		return "minimax"
-	case strings.Contains(m, "glm") || hasProv("zai"):
+	case strings.Contains(m, "glm") || hasProv("zai", "zhipu"):
 		return "zhipu"
+	case strings.Contains(m, "doubao") || hasProv("volcengine", "doubao"):
+		return "doubao"
+	case strings.Contains(m, "llama") || hasProv("meta", "meta-llama"):
+		return "meta"
+	case strings.Contains(m, "command-") || hasProv("cohere"):
+		return "cohere"
 	case aiBrandSlug(prov) == "magpie":
 		return "magpie"
 	default:

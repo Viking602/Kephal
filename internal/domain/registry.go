@@ -179,8 +179,9 @@ var (
 				SpeedTiers:   true,
 				MidTurnSteer: true,
 				CustomProviders: &CustomProviderCapability{
-					SupportedAPIs: []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIGoogle, ProviderAPIAnthropic},
-					ConfigMode:    ProviderConfigRPCSession,
+					SupportedAPIs:     []ProviderAPI{ProviderAPIOpenAIResponses, ProviderAPIOpenAICompletions, ProviderAPIGoogle, ProviderAPIAnthropic},
+					ConfigMode:        ProviderConfigRPCSession,
+					SupportsCodexSync: true,
 				},
 				SubscriptionQuota: &SubscriptionQuotaCapability{
 					SyncMode:      QuotaSyncActive,
@@ -298,6 +299,46 @@ func RuntimeIDsSupportingProviderAPI(api ProviderAPI) []string {
 	out := make([]string, len(rts))
 	for i, d := range rts {
 		out[i] = d.ID
+	}
+	return out
+}
+
+// RuntimeSupportsCodexSync reports whether runtime id (other than "codex" itself)
+// can execute bridged OpenAI (Codex) models because it declares SupportsCodexSync
+// or natively supports the OpenAI Responses wire protocol (ProviderAPIOpenAIResponses).
+func RuntimeSupportsCodexSync(id string) bool {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if norm == "" || norm == "codex" {
+		return false
+	}
+	cap, ok := RuntimeCustomProviderCap(norm)
+	if !ok {
+		return false
+	}
+	if cap.SupportsCodexSync {
+		return true
+	}
+	return slices.Contains(cap.SupportedAPIs, ProviderAPIOpenAIResponses)
+}
+
+// CodexSyncRuntimeIDs returns all non-Codex registered runtimes that can receive
+// synced OpenAI (Codex) models (any runtime supporting OpenAI Responses API,
+// e.g. Pi, DimAgent, and future OpenAI Responses agents).
+func CodexSyncRuntimeIDs() []string {
+	runtimeRegistryMu.RLock()
+	defer runtimeRegistryMu.RUnlock()
+	var out []string
+	for _, d := range runtimeRegistry {
+		if d.ID == "codex" {
+			continue
+		}
+		cap := d.Capabilities.CustomProviders
+		if cap == nil {
+			continue
+		}
+		if cap.SupportsCodexSync || slices.Contains(cap.SupportedAPIs, ProviderAPIOpenAIResponses) {
+			out = append(out, d.ID)
+		}
 	}
 	return out
 }

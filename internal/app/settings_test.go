@@ -16,6 +16,57 @@ import (
 	"kephal/internal/store"
 )
 
+func TestCodexServiceTierOnCreateAndResume(t *testing.T) {
+	started := make(chan agent.Spec, 1)
+	rt := &fakeSubagentWorkerRuntime{name: "Codex", onStart: started, models: []domain.ModelInfo{{
+		ID: "gpt-6.2-astra", DefaultServiceTier: domain.TierStandard,
+		ServiceTiers: []domain.ServiceTierOption{{Tier: domain.TierStandard}, {Tier: domain.TierFast}},
+	}}}
+	a, dir, call, cleanup := setupSubagentTestApp(t, &fakeSubagentParentRuntime{release: make(chan struct{})}, rt, nil)
+	defer cleanup()
+	settings := a.runtimeSettings()
+	cfg := domain.RuntimeConfig{Model: "gpt-6.2-astra", ServiceTier: domain.TierUltrafast}
+	settings.Runtimes["codex"] = cfg
+	settings.TitleGenerator.Disabled = true
+	if err := call("settings.save", "tier-settings", settings, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.probeOne(t.Context(), "codex", rt, cfg, true)
+	var project domain.Project
+	if err := call("project.import", "tier-project", ProjectParams{Path: dir}, &project); err != nil {
+		t.Fatal(err)
+	}
+	var th domain.Thread
+	if err := call("thread.create", "tier-create", CreateParams{ProjectID: project.ID, Runtime: "codex"}, &th); err != nil {
+		t.Fatal(err)
+	}
+	if th.ServiceTier != domain.TierStandard {
+		t.Fatalf("created thread with tier %q, want standard", th.ServiceTier)
+	}
+
+	// Older versions stored the runtime preference even when the picker displayed Standard.
+	th.ID, th.ProviderID, th.ServiceTier = "old-thread", "old-codex-session", domain.TierUltrafast
+	if _, err := a.db.Command(t.Context(), "old-record", "fixture", func(c *store.Command) (any, error) {
+		return c.CreateThread(th)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := call("run.send", "tier-resume", TextParams{ThreadID: th.ID, Text: "continue"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case spec := <-started:
+		preview := PreviewRuntime("codex", spec.Thread, spec.Config)
+		rpcTier, present := preview.RPCParams["serviceTier"]
+		if preview.Error != "" || preview.RPCParams["threadId"] != th.ProviderID || !present || rpcTier != nil ||
+			strings.Contains(preview.CommandLine, "service_tier=ultrafast") {
+			t.Fatalf("unexpected Codex resume arguments: %+v", preview)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the resumed run")
+	}
+}
+
 func TestRuntimeSettingsAndThreadPermissionModes(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("Git is required")

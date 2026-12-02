@@ -304,7 +304,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		}
 
 		// User clicks the live work bar to inspect live steps on demand (flat Codex-style tool list, no ExploreGroup nesting).
-		v.expanded["work-hdr/"+runID] = true
+		v.expanded[workSegmentKey(runID, 0)] = true
 		tt.Advance(240 * time.Millisecond)
 
 		if !tt.HasText("已读取 order_service.go") || !tt.HasText("已对“CancelOrder”进行搜索") || !tt.HasText("已读取 payment_hook.go") {
@@ -424,7 +424,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		}
 
 		// Expand work trace and click the compact AuthAuditor row directly to open the 448px right-side SubagentPanel
-		v.expanded["work-hdr/"+runID] = true
+		v.expanded[workSegmentKey(runID, 0)] = true
 		tt.Frame()
 		if err := tt.Click("AuthAuditor"); err != nil {
 			t.Fatalf("expected compact 'AuthAuditor' row inside expanded trace, err=%v", err)
@@ -1764,7 +1764,7 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 
 		// Start with the settled work header open (so "调用了 5 个工具" is visible and collapsed);
 		// for live runs, the live work header itself ("调用了 5 个工具") starts collapsed.
-		segKey := "work-hdr/" + runID
+		segKey := workSegmentKey(runID, 0)
 		if !liveRun {
 			v.expanded["work-hdr/"+runID] = true
 			segKey = "work-seg/" + runID + "/0"
@@ -2139,5 +2139,162 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 	}
 	if !tt.HasText("fetch origin --prune") {
 		t.Fatalf("expected underlying git command visible after expanding tool segment, texts=%v", tt.Texts())
+	}
+}
+
+// TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment verifies that
+// expanding the first live tool segment ("调用了 N 个工具") during an active run never
+// collides with the settled turn summary ("work-hdr/<runID>"), so turn completion still
+// plays the multi-frame settleFolding collapse animation and settles collapsed at 0 FPS.
+func TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Language = "zh-CN"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	thID := s.selected
+	runID := "live-seg0-settle-collapse"
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  thID,
+		Kind:      "agent",
+		State:     domain.Running,
+		CreatedAt: now.Add(-30 * time.Second),
+		StartedAt: now.Add(-30 * time.Second),
+	}}
+	v := s.session(thID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "sc/in", RunID: runID, Kind: "input", Title: "User", Text: "排查任务没有进度的原因"},
+		{Seq: 2, ID: "sc/th1", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-29 * time.Second), EndedAt: now.Add(-27 * time.Second),
+			Text: "先读取截图确认界面状态。"},
+		{Seq: 3, ID: "sc/t1", RunID: runID, Kind: "tool", Title: "read_file", Status: "completed",
+			StartedAt: now.Add(-26 * time.Second), EndedAt: now.Add(-25 * time.Second),
+			Text: `{"Path":"C:/repo/internal/ui/chat_timeline.go"}`},
+		{Seq: 4, ID: "sc/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+			StartedAt: now.Add(-24 * time.Second), EndedAt: now.Add(-20 * time.Second),
+			Text: "再检查 Codex 日志定位限流原因。"},
+		{Seq: 5, ID: "sc/t2", RunID: runID, Kind: "tool", Title: "Shell · rg -n responses_retry", Status: "completed (0)",
+			StartedAt: now.Add(-19 * time.Second), EndedAt: now.Add(-16 * time.Second),
+			Text: "429 Too Many Requests"},
+	}
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for range 10 {
+		tt.Advance(16 * time.Millisecond)
+	}
+
+	// User clicks the first live tool segment ("调用了 1 个工具") while the turn is still active.
+	if err := tt.Click("调用了 1 个工具"); err != nil {
+		t.Fatalf("click first live tool segment: %v", err)
+	}
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	seg0Key := workSegmentKey(runID, 0)
+	if !v.expanded[seg0Key] {
+		t.Fatalf("expected live segment 0 key %q expanded, expanded=%v", seg0Key, v.expanded)
+	}
+	if v.expanded["work-hdr/"+runID] {
+		t.Fatalf("expanding live segment 0 must NOT mark settled turn header %q expanded", "work-hdr/"+runID)
+	}
+	if !tt.HasText("chat_timeline.go") {
+		t.Fatalf("expected expanded live segment 0 tool row visible, texts=%v", tt.Texts())
+	}
+
+	// Final reply streams in and the turn completes while live segment 0 is still expanded.
+	v.history = append(v.history, domain.Entry{
+		Seq: 6, ID: "sc/asst", RunID: runID, Kind: "assistant", Title: "AGY", Status: "inProgress",
+		Text: "已定位原因：上游触发 429 限流导致静默重试等待，窗口解除后已自动恢复执行。",
+	})
+	s.session(s.selected).timelineCache.rows = nil
+	tt.Frame()
+	for range 6 {
+		tt.Advance(16 * time.Millisecond)
+	}
+
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = now
+	v.history[len(v.history)-1].Status = "completed"
+	s.session(s.selected).timelineCache.rows = nil
+	tt.Frame()
+
+	// Verify smooth multi-frame settleFolding animation runs and preserves unique row keys.
+	midFoldingFrames := 0
+	for range 120 {
+		tt.Advance(16 * time.Millisecond)
+		if st := v.turnSettle[runID]; st != nil && st.phase == settleFolding {
+			if st.progress > 0.15 && st.progress < 0.85 {
+				midFoldingFrames++
+			}
+			seenKeys := make(map[string]bool)
+			for _, lr := range s.timelineListRows(thID, v) {
+				if seenKeys[lr.key] {
+					t.Fatalf("duplicate timelineListRow key %q during settleFolding", lr.key)
+				}
+				seenKeys[lr.key] = true
+			}
+			for _, item := range st.liveItems {
+				if item.key == "work-hdr/"+runID {
+					t.Fatalf("live folding item must not reuse settled turn summary key %q", item.key)
+				}
+			}
+		}
+	}
+	if midFoldingFrames < 4 {
+		t.Fatalf("expected preserved multi-frame settleFolding collapse animation, midFoldingFrames=%d settle=%+v", midFoldingFrames, v.turnSettle[runID])
+	}
+	if st := v.turnSettle[runID]; st == nil || st.phase != settleDone {
+		t.Fatalf("expected turn settle to finish in settleDone, got %+v", st)
+	}
+	if v.expanded["work-hdr/"+runID] {
+		t.Fatalf("completed turn header must remain collapsed after completion, expanded=%v", v.expanded)
+	}
+	if v.expanded[seg0Key] {
+		t.Fatalf("stale live segment disclosure %q should be cleared once settled, expanded=%v", seg0Key, v.expanded)
+	}
+	if tt.HasText("先读取截图确认界面状态") || tt.HasText("chat_timeline.go") || tt.HasText("429 Too Many Requests") {
+		t.Fatalf("completed turn must collapse intermediate steps after settleFolding, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("已工作 30 秒") || !tt.HasText("已定位原因：上游触发 429 限流导致静默重试等待") {
+		t.Fatalf("expected collapsed turn summary and final answer visible, texts=%v", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatal("settled completed turn must rest at 0 FPS")
+	}
+
+	// Clicking the settled receipt still smoothly expands and collapses via disclosureAnims.
+	if err := tt.Click("已工作 30 秒"); err != nil {
+		t.Fatalf("click settled summary to expand: %v", err)
+	}
+	tt.Frame()
+	if a := v.disclosureAnims["work-hdr/"+runID]; a == nil || !a.opening {
+		t.Fatalf("expected opening disclosureAnim after clicking settled summary, anims=%v", v.disclosureAnims)
+	}
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("先读取截图确认界面状态") || !tt.HasText("调用了 1 个工具") {
+		t.Fatalf("expected expanded settled steps visible on demand, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("已工作 30 秒"); err != nil {
+		t.Fatalf("click settled summary to collapse: %v", err)
+	}
+	tt.Frame()
+	if a := v.disclosureAnims["work-hdr/"+runID]; a == nil || a.opening {
+		t.Fatalf("expected closing disclosureAnim after clicking settled summary again, anims=%v", v.disclosureAnims)
+	}
+	for range 24 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.HasText("先读取截图确认界面状态") || tt.FramePending() {
+		t.Fatalf("expected settled summary to re-collapse cleanly to 0 FPS, pending=%v texts=%v", tt.FramePending(), tt.Texts())
 	}
 }

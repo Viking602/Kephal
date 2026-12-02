@@ -1,6 +1,10 @@
 package terminal
 
-import "io"
+import (
+	"io"
+	"os"
+	"runtime"
+)
 
 // Size is the character grid and, when known, its device-pixel cell size.
 type Size struct {
@@ -17,10 +21,18 @@ func (s Size) normalized() Size {
 	return s
 }
 
+// DefaultColors supplies RGB colors for OSC 10 and 11 queries. Each unset or
+// indexed color uses the emulator's historical default for that query.
+type DefaultColors struct {
+	Foreground Color
+	Background Color
+}
+
 type Options struct {
 	Command []string
 	Dir     string
 	Env     []string
+	Colors  DefaultColors
 }
 
 type ptyProcess interface {
@@ -31,5 +43,13 @@ type ptyProcess interface {
 
 func terminalEnv(opts Options) []string {
 	out := []string{"TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=Kephal"}
+	if os.Getenv("PI_IMAGE_PROTOCOL") == "" {
+		protocol := "kitty"
+		if runtime.GOOS == "windows" {
+			// System ConPTY forwards OSC 1337 but can drop Kitty's APC sequences.
+			protocol = "iterm2"
+		}
+		out = append(out, "PI_IMAGE_PROTOCOL="+protocol)
+	}
 	return append(out, opts.Env...)
 }

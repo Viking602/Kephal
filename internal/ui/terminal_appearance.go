@@ -8,6 +8,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/choice"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"kephal/internal/terminal"
 	"kephal/internal/ui/kubai"
 )
 
@@ -86,6 +87,15 @@ func (a *terminalAppearancePrefs) resolve(p palette) terminalStyle {
 		s.ansi[i] = terminalColorOr(a.ANSI[i], ui.RGB(uint8(rgb>>16), uint8(rgb>>8), uint8(rgb)))
 	}
 	return s
+}
+
+// OSC 10/11 report solid RGB defaults, even when the terminal is composited over wallpaper.
+func (s terminalStyle) defaultColors() terminal.DefaultColors {
+	fg, bg := s.foreground, s.background
+	return terminal.DefaultColors{
+		Foreground: terminal.RGBColor(int(fg.R), int(fg.G), int(fg.B)),
+		Background: terminal.RGBColor(int(bg.R), int(bg.G), int(bg.B)),
+	}
 }
 
 func (s *terminalStyle) shape(programShape int) int {

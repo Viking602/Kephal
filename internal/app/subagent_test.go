@@ -67,6 +67,7 @@ func (r *fakeSubagentWorkerRuntime) Probe(context.Context) agent.Info {
 	return agent.Info{
 		Name:      r.name,
 		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth"},
 		Models:    r.models,
 	}
 }

@@ -349,7 +349,7 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	allBtn, okAll := tt.AccessByRole(ui.RoleButton, "全部模型")
 	freqBtn, okF := tt.AccessByRole(ui.RoleButton, "常用")
 	agBtn, okA := tt.AccessByRole(ui.RoleButton, "AGY")
-	searchIn, okS := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
+	searchIn, okS := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
 	if !okF || !okAll || !okA || !okS {
 		t.Fatalf("expected 全部模型/常用/AGY rail buttons and search input in model picker, okAll=%v okF=%v okA=%v okS=%v", okAll, okF, okA, okS)
 	}

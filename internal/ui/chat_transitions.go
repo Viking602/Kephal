@@ -292,6 +292,7 @@ func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessio
 					progress: 1,
 				}
 			}
+			v.clearLiveSegmentDisclosures(row.runID)
 			if s.bgResumeSnap || s.windowHidden {
 				for j := i + 1; j < len(rows) && rows[j].runID == row.runID; j++ {
 					if rows[j].kind == timelineRowEntry && rows[j].entry.ID != "" {
@@ -360,6 +361,7 @@ func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessio
 				st.progress = 1
 				st.phase = settleDone
 				st.liveItems = nil
+				v.clearLiveSegmentDisclosures(row.runID)
 				continue
 			}
 			st.progress = smoothEaseInOut(float32(el) / float32(foldDur))
@@ -1170,6 +1172,9 @@ func (s *desktop) renderFoldingProcessRow(c *ui.Context, p palette, t domain.Thr
 		if k >= 0.8 {
 			return
 		}
+	} else if k >= 0.8 {
+		outer.ClipY().Height(0)
+		return
 	}
 	outer.Children(func() {
 		inner := ui.Column(c.Key("fold-proc-inner-"+row.key)).FillWidth().Shrink(0).
@@ -1310,6 +1315,23 @@ func (s *desktop) messageAppear(c *ui.Context, id string, streaming, reduceMotio
 	}
 	c.AnimationFrame()
 	return ui.EaseOut(clamp01(float32(el) / float32(dur))), true
+}
+
+func (v *sessionView) clearLiveSegmentDisclosures(runID string) {
+	if v == nil || runID == "" {
+		return
+	}
+	prefix := workSegmentKeyPrefix(runID)
+	for k := range v.expanded {
+		if strings.HasPrefix(k, prefix) {
+			delete(v.expanded, k)
+		}
+	}
+	for k := range v.disclosureAnims {
+		if strings.HasPrefix(k, prefix) {
+			delete(v.disclosureAnims, k)
+		}
+	}
 }
 
 func (v *sessionView) collapseFoldedReasonings(folded []timelineRow) {

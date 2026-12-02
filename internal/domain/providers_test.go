@@ -336,3 +336,58 @@ func TestMagpieMultiProtocolGatewayResolution(t *testing.T) {
 		}
 	}
 }
+
+func TestModelCapabilitiesAndSuggestProviderSlug(t *testing.T) {
+	noTools := false
+	entry := (CustomModelEntry{
+		ID:              "claude/claude-opus-4-6",
+		Name:            "Claude Opus 4.6",
+		Enabled:         true,
+		Reasoning:       true,
+		Efforts:         []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax},
+		InputImages:     true,
+		ToolCalling:     &noTools,
+		ContextWindow:   200_000,
+		MaxTokens:       32_768,
+		NativeEndpoints: []string{"/v1/messages"},
+		ServiceTiers: []ServiceTierOption{
+			{Tier: TierStandard, Name: "Standard"},
+			{Tier: TierFast, Name: "Fast"},
+		},
+	}).Clone(ProviderAPIMagpie)
+
+	caps := entry.ResolveCapabilities(ProviderAPIMagpie)
+	if !caps.Reasoning || len(caps.Efforts) != 4 || !caps.Vision || caps.ToolCalling || caps.ContextWindow != 200_000 || caps.MaxOutputTokens != 32_768 || !caps.HasFastTier || caps.NativeProtocol != "Anthropic" {
+		t.Fatalf("unexpected resolved custom model capabilities: %+v", caps)
+	}
+
+	mi := entry.ToModelInfo(CustomModelProvider{ID: "magpie", Name: "Magpie", API: ProviderAPIMagpie}, "pi")
+	miCaps := mi.ResolveCapabilities("pi")
+	if !miCaps.Reasoning || !miCaps.Vision || miCaps.ToolCalling || miCaps.MaxOutputTokens != 32_768 || !miCaps.HasFastTier {
+		t.Fatalf("unexpected resolved ModelInfo capabilities: %+v", miCaps)
+	}
+
+	for _, tc := range []struct {
+		name, url, want string
+	}{
+		{"DeepSeek Prod", "https://api.deepseek.com/v1", "deepseek-prod"},
+		{"火山方舟", "https://ark.cn-beijing.volces.com/api/v3", "ark"},
+		{"公司私有中转", "http://127.0.0.1:8080/v1", "local-8080"},
+		{"本地网关", "", "custom"},
+	} {
+		if got := SuggestProviderSlug(tc.name, tc.url); got != tc.want {
+			t.Fatalf("SuggestProviderSlug(%q, %q) = %q, want %q", tc.name, tc.url, got, tc.want)
+		}
+	}
+
+	// Non-ASCII custom provider name still gets a valid ID on Clone().
+	zhProv := (CustomModelProvider{
+		Name:    "我的中转站",
+		API:     ProviderAPIOpenAICompletions,
+		BaseURL: "https://relay.example.org/v1",
+		Enabled: true,
+	}).Clone()
+	if zhProv.ID != "relay" {
+		t.Fatalf("expected non-ASCII provider to derive host slug 'relay', got %q", zhProv.ID)
+	}
+}

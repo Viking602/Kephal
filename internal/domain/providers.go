@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -287,10 +288,206 @@ type CustomModelEntry struct {
 	ContextWindow      int64               `json:"context_window,omitempty"`
 	MaxTokens          int64               `json:"max_tokens,omitempty"`
 	InputImages        bool                `json:"input_images,omitempty"`
-	OwnedBy            string              `json:"owned_by,omitempty"`         // Optional upstream vendor ID (e.g., from Magpie /v1/models).
-	IsGroup            bool                `json:"is_group,omitempty"`         // True for Magpie routing groups.
-	NativeEndpoints    []string            `json:"native_endpoints,omitempty"` // Optional Magpie native_endpoints hint (e.g. ["/v1/messages"]).
+	ToolCalling        *bool               `json:"tool_calling,omitempty"`     // Optional explicit tool/function calling support; nil infers from model family.
+	OwnedBy            string              `json:"owned_by,omitempty"`         // Optional upstream vendor ID (e.g., from /v1/models).
+	IsGroup            bool                `json:"is_group,omitempty"`         // True for multi-upstream routing groups.
+	NativeEndpoints    []string            `json:"native_endpoints,omitempty"` // Optional native_endpoints hint (e.g. ["/v1/messages"]).
 	Agents             []string            `json:"agents,omitempty"`           // Optional override within runtimes supporting parent API; empty inherits provider.Agents.
+}
+
+// ModelCapabilities summarizes the resolved runtime capabilities of a model for UI cards & filtering.
+type ModelCapabilities struct {
+	Reasoning       bool
+	Efforts         []EffortLevel
+	Vision          bool
+	ToolCalling     bool
+	ContextWindow   int64
+	MaxOutputTokens int64
+	ServiceTiers    []ServiceTierOption
+	HasFastTier     bool
+	HasUltrafast    bool
+	IsGroup         bool
+	NativeProtocol  string
+}
+
+// InferModelReasoning predicts whether a model supports extended reasoning / chain-of-thought.
+func InferModelReasoning(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"gpt-5", "gpt-6", "o1", "o3", "o4", "codex", "reasoner", "deepseek-r1", "r1-",
+		"thinking", "qwq", "qwen3", "qwen-3", "claude-3-7", "claude-3.7", "claude-sonnet-4",
+		"claude-opus-4", "claude-haiku-4", "claude-opus-5", "claude-sonnet-5",
+		"gemini-2.5", "gemini-3", "gemini-4", "grok-3-mini", "grok-4", "glm-4.7", "glm-5",
+		"kimi-k2", "kimi-for-coding", "minimax-m2", "minimax-m1",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// InferModelVision predicts whether a model accepts image / multimodal visual input.
+func InferModelVision(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o3", "o4", "codex",
+		"claude-", "sonnet", "opus", "haiku",
+		"gemini-", "grok-4", "grok-2-vision", "vision", "-vl", "vl-",
+		"pixtral", "llama-4", "llama4", "glm-4v", "glm-4.5v", "kimi-vl", "qvq", "doubao-1-5-vision",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// InferModelToolCalling predicts whether a model supports structured tool / function calling.
+func InferModelToolCalling(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	if low == "" {
+		return false
+	}
+	for _, noTool := range []string{
+		"embedding", "embed-", "whisper", "tts-", "dall-e", "gpt-image",
+		"moderation", "rerank", "babbage", "davinci", "transcribe", "o1-preview", "o1-mini",
+	} {
+		if strings.Contains(low, noTool) {
+			return false
+		}
+	}
+	return true
+}
+
+// InferModelMaxOutput predicts a typical maximum output token capacity when not advertised explicitly.
+func InferModelMaxOutput(id string) int64 {
+	low := strings.ToLower(strings.TrimSpace(id))
+	switch {
+	case strings.Contains(low, "gemini-2.5"), strings.Contains(low, "gemini-3"), strings.Contains(low, "gemini-4"):
+		return 65_536
+	case strings.Contains(low, "gpt-5"), strings.Contains(low, "gpt-6"), strings.Contains(low, "codex"), strings.Contains(low, "o3"), strings.Contains(low, "o4"):
+		return 32_768
+	case strings.Contains(low, "claude-opus-4"), strings.Contains(low, "claude-sonnet-4"), strings.Contains(low, "claude-opus-5"), strings.Contains(low, "claude-sonnet-5"):
+		return 32_768
+	case strings.Contains(low, "claude-3-7"), strings.Contains(low, "claude-3.7"), strings.Contains(low, "claude-haiku-4"):
+		return 16_384
+	case strings.Contains(low, "kimi"):
+		return 32_768
+	case strings.Contains(low, "deepseek-reasoner"), strings.Contains(low, "deepseek-r1"), strings.Contains(low, "glm-4.7"), strings.Contains(low, "glm-5"), strings.Contains(low, "minimax"), strings.Contains(low, "grok-4"):
+		return 16_384
+	case strings.Contains(low, "deepseek-chat"), strings.Contains(low, "gpt-4o"), strings.Contains(low, "gpt-4.1"), strings.Contains(low, "qwen"), strings.Contains(low, "mistral"), strings.Contains(low, "llama"):
+		return 8_192
+	default:
+		return 0
+	}
+}
+
+// SupportsToolCalling reports whether this custom model entry supports tool/function calling.
+func (m CustomModelEntry) SupportsToolCalling() bool {
+	if m.ToolCalling != nil {
+		return *m.ToolCalling
+	}
+	return InferModelToolCalling(m.ID)
+}
+
+// ResolveCapabilities computes the full capability summary for a CustomModelEntry.
+func (m CustomModelEntry) ResolveCapabilities(api ProviderAPI) ModelCapabilities {
+	efforts := m.EffectiveEfforts()
+	ctxWin := m.ContextWindow
+	if ctxWin <= 0 {
+		ctxWin = InferModelContextWindow("pi", m.ID)
+	}
+	maxOut := m.MaxTokens
+	if maxOut <= 0 {
+		maxOut = InferModelMaxOutput(m.ID)
+	}
+	hasFast, hasUltrafast := false, false
+	for _, st := range m.ServiceTiers {
+		switch NormalizeServiceTier(st.Tier) {
+		case TierFast:
+			hasFast = true
+		case TierUltrafast:
+			hasUltrafast = true
+		}
+	}
+	nativeProto := ""
+	if NormalizeProviderAPI(api) == ProviderAPIMagpie && m.PrefersAnthropicNative() {
+		nativeProto = "Anthropic"
+	}
+	return ModelCapabilities{
+		Reasoning:       m.Reasoning || len(efforts) > 0,
+		Efforts:         efforts,
+		Vision:          m.InputImages,
+		ToolCalling:     m.SupportsToolCalling(),
+		ContextWindow:   ctxWin,
+		MaxOutputTokens: maxOut,
+		ServiceTiers:    m.ServiceTiers,
+		HasFastTier:     hasFast,
+		HasUltrafast:    hasUltrafast,
+		IsGroup:         m.IsRoutingGroup(),
+		NativeProtocol:  nativeProto,
+	}
+}
+
+// ResolveCapabilities computes the full capability summary for a live ModelInfo.
+func (m ModelInfo) ResolveCapabilities(rt string) ModelCapabilities {
+	probeID := strings.TrimSpace(m.ResolvedID)
+	if probeID == "" {
+		probeID = strings.TrimSpace(m.ID)
+	}
+	efforts := NormalizeEffortLevels(m.Efforts)
+	reasoning := len(efforts) > 0 || InferModelReasoning(probeID)
+	if m.Reasoning != nil {
+		reasoning = *m.Reasoning || len(efforts) > 0
+	}
+	vision := InferModelVision(probeID)
+	if m.InputImages != nil {
+		vision = *m.InputImages
+	}
+	tools := InferModelToolCalling(probeID)
+	if m.ToolCalling != nil {
+		tools = *m.ToolCalling
+	}
+	var ctxWin int64
+	if m.ContextWindow != nil && m.ContextWindow.Default > 0 {
+		ctxWin = m.ContextWindow.Default
+	} else {
+		ctxWin = InferModelContextWindow(rt, probeID)
+	}
+	maxOut := m.MaxTokens
+	if maxOut <= 0 {
+		maxOut = InferModelMaxOutput(probeID)
+	}
+	hasFast, hasUltrafast := false, false
+	for _, st := range m.ServiceTiers {
+		switch NormalizeServiceTier(st.Tier) {
+		case TierFast:
+			hasFast = true
+		case TierUltrafast:
+			hasUltrafast = true
+		}
+	}
+	lowID := strings.ToLower(probeID)
+	isGroup := strings.HasPrefix(lowID, "group/") || strings.HasPrefix(lowID, "auto/")
+	return ModelCapabilities{
+		Reasoning:       reasoning,
+		Efforts:         efforts,
+		Vision:          vision,
+		ToolCalling:     tools,
+		ContextWindow:   ctxWin,
+		MaxOutputTokens: maxOut,
+		ServiceTiers:    m.ServiceTiers,
+		HasFastTier:     hasFast,
+		HasUltrafast:    hasUltrafast,
+		IsGroup:         isGroup,
+	}
 }
 
 // Clone returns a normalized deep copy of CustomModelEntry.
@@ -357,6 +554,10 @@ func (m CustomModelEntry) Clone(api ProviderAPI) CustomModelEntry {
 		out.NativeEndpoints = eps
 	} else {
 		out.NativeEndpoints = nil
+	}
+	if m.ToolCalling != nil {
+		v := *m.ToolCalling
+		out.ToolCalling = &v
 	}
 	out.Agents = NormalizeCustomModelAgents(api, m.Agents)
 	return out
@@ -479,8 +680,8 @@ func (p CustomModelProvider) Clone() CustomModelProvider {
 	if out.Name == "" {
 		out.Name = out.ID
 	}
-	if out.ID == "" && out.Name != "" {
-		out.ID = SanitizeProviderSlug(out.Name)
+	if out.ID == "" && (out.Name != "" || out.BaseURL != "") {
+		out.ID = SuggestProviderSlug(out.Name, out.BaseURL)
 	}
 	if len(p.Headers) > 0 {
 		out.Headers = make(map[string]string, len(p.Headers))
@@ -559,6 +760,38 @@ func SanitizeProviderSlug(raw string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// SuggestProviderSlug derives a valid lowercase provider ID slug from a user-entered
+// display name (which may contain non-ASCII characters) and optional BaseURL host.
+func SuggestProviderSlug(name, baseURL string) string {
+	if slug := SanitizeProviderSlug(name); slug != "" {
+		return slug
+	}
+	rawURL := strings.TrimSpace(baseURL)
+	if rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+			host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+			host = strings.TrimPrefix(host, "api.")
+			host = strings.TrimPrefix(host, "www.")
+			if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+				if port := u.Port(); port != "" {
+					return SanitizeProviderSlug("local-" + port)
+				}
+				return "local"
+			}
+			parts := strings.Split(host, ".")
+			if len(parts) >= 2 {
+				if slug := SanitizeProviderSlug(parts[0]); slug != "" {
+					return slug
+				}
+			}
+			if slug := SanitizeProviderSlug(host); slug != "" {
+				return slug
+			}
+		}
+	}
+	return "custom"
 }
 
 // CustomModelQualifiedID returns the unambiguous `<providerID>/<modelID>` identifier
@@ -668,6 +901,9 @@ func (m CustomModelEntry) ToModelInfo(p CustomModelProvider, rt string) ModelInf
 			defTier = TierStandard
 		}
 	}
+	reasoning := m.Reasoning || len(efforts) > 0
+	vision := m.InputImages
+	tools := m.SupportsToolCalling()
 	return ModelInfo{
 		ID:                 qid,
 		Name:               name,
@@ -679,6 +915,10 @@ func (m CustomModelEntry) ToModelInfo(p CustomModelProvider, rt string) ModelInf
 		ServiceTiers:       serviceTiers,
 		DefaultServiceTier: defTier,
 		ContextWindow:      cwInfo,
+		MaxTokens:          m.MaxTokens,
+		Reasoning:          &reasoning,
+		InputImages:        &vision,
+		ToolCalling:        &tools,
 	}
 }
 
@@ -879,16 +1119,56 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 				{ID: "deepseek-ai/DeepSeek-V3", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
 			},
 		},
-		// Gateways, Local & Custom endpoints
 		{
-			ID:             "magpie",
-			Name:           "Magpie (Local Gateway)",
-			Category:       "gateway",
-			API:            ProviderAPIMagpie,
-			BaseURL:        "http://127.0.0.1:3425",
-			DefaultAgents:  magpieAgents,
-			KeyPlaceholder: "magpie (local) or sk-magpie-...",
+			ID:             "qwen",
+			Name:           "Qwen (DashScope)",
+			Category:       "openai",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "sk-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "qwen3-coder-plus", Name: "Qwen3 Coder Plus", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 16384},
+				{ID: "qwen-vl-max", Name: "Qwen VL Max", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192, InputImages: true},
+			},
 		},
+		{
+			ID:             "volcengine",
+			Name:           "Volcengine Ark",
+			Category:       "openai",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "https://ark.cn-beijing.volces.com/api/v3",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "ark-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "doubao-seed-1-6", Name: "Doubao Seed 1.6", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 16384, InputImages: true},
+			},
+		},
+		{
+			ID:             "groq",
+			Name:           "Groq",
+			Category:       "openai",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "https://api.groq.com/openai/v1",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "gsk_...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "llama-3.3-70b-versatile", Name: "Llama 3.3 70B", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
+			},
+		},
+		{
+			ID:             "mistral",
+			Name:           "Mistral",
+			Category:       "openai",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "https://api.mistral.ai/v1",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "sk-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "devstral-medium-latest", Name: "Devstral Medium", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 16384},
+			},
+		},
+		// Gateways, Local & Custom endpoints (Magpie is one of the supported providers)
 		{
 			ID:             "ollama",
 			Name:           "Ollama (Local)",
@@ -900,6 +1180,42 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 			DefaultModels: []CustomModelEntry{
 				{ID: "qwen2.5-coder:32b", Name: "Qwen 2.5 Coder 32B", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
 			},
+		},
+		{
+			ID:             "lmstudio",
+			Name:           "LM Studio (Local)",
+			Category:       "local",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "http://127.0.0.1:1234/v1",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "lm-studio",
+		},
+		{
+			ID:             "vllm",
+			Name:           "vLLM (Self-hosted)",
+			Category:       "local",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "http://127.0.0.1:8000/v1",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "EMPTY",
+		},
+		{
+			ID:             "newapi",
+			Name:           "New API / One API",
+			Category:       "gateway",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "https://your-relay.example.com/v1",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "sk-...",
+		},
+		{
+			ID:             "magpie",
+			Name:           "Magpie (Local Gateway)",
+			Category:       "gateway",
+			API:            ProviderAPIMagpie,
+			BaseURL:        "http://127.0.0.1:3425",
+			DefaultAgents:  magpieAgents,
+			KeyPlaceholder: "magpie (local) or sk-magpie-...",
 		},
 		{
 			ID:             "custom-anthropic",

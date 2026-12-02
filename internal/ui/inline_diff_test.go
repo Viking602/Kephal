@@ -241,7 +241,7 @@ func TestLiveToolExpandAnimatesAndVirtualizesLargeList(t *testing.T) {
 		t.Fatalf("click live 60-tool bar: %v", err)
 	}
 	tt.Frame()
-	hdrKey := "work-hdr/" + runID
+	hdrKey := workSegmentKey(runID, 0)
 	if a := v.disclosureAnims[hdrKey]; a == nil || !a.opening {
 		t.Fatalf("expected active opening disclosureAnim on live 60-tool expand, anims=%v", v.disclosureAnims)
 	}

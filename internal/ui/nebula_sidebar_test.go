@@ -699,7 +699,7 @@ func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
 	}
 
 	// 3. Expanded state: unified trace with ZERO divider row, deduplicated names, zero /root/ noise, zero raw markdown URLs.
-	v.expanded["work-hdr/"+runID] = true
+	v.expanded[workSegmentKey(runID, 0)] = true
 	tt.Frame()
 
 	for _, lr := range s.timelineListRows(thID, v) {

@@ -349,14 +349,18 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		return
 	}
 	var created app.TernTab
-	s.call("tern.spawn", app.TernSpawnParams{
+	params := app.TernSpawnParams{
 		ProjectID:     s.activeBoardProjectID(),
 		Name:          name,
 		AgentKind:     agentKind,
 		InitialPrompt: prompt,
 		HostOverride:  cfg.Host,
 		ShellOverride: cfg.Shell,
-	}, &created, func(err error) {
+	}
+	if cfg.Host == domain.CLITermHostBuiltin {
+		params.Colors = s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors()
+	}
+	s.call("tern.spawn", params, &created, func(err error) {
 		if err == nil && created.BlockID != "" {
 			s.workbench.ternStatusGen++
 			s.workbench.composingCLI = false
@@ -434,16 +438,34 @@ func (s *desktop) ternTabContextMenu(c *ui.Context, p palette, target ui.Element
 		{Divider: true},
 		{Key: "approve-y", Label: approveLbl, Icon: kubai.Check()},
 		{Key: "ctrl-c", Label: ctrlcLbl, Icon: kubai.Square()},
-		{Divider: true},
-		{Key: "close-tab", Label: closeLbl, Icon: kubai.Trash2()},
 	}
-	switch liquidContextMenu(c, target, func() []overlay.MenuItem { return items }, p, s.themeWave.active) {
+	var term *nativeTerminalView
+	var paneID int
+	if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
+		if d := pv.term.display.Load(); d != nil && len(d.panes) == 1 {
+			if pane := d.panes[d.active]; pane != nil && !pane.Ended {
+				term, paneID = pv.term, d.active
+				items = append(items, overlay.MenuItem{Divider: true},
+					overlay.MenuItem{Key: "split-right", Label: s.tr("Split right"), Icon: kubai.PanelRight()},
+					overlay.MenuItem{Key: "split-below", Label: s.tr("Split below"), Icon: kubai.PanelBottom()},
+				)
+			}
+		}
+	}
+	items = append(items, overlay.MenuItem{Divider: true}, overlay.MenuItem{Key: "close-tab", Label: closeLbl, Icon: kubai.Trash2()})
+	choice := liquidContextMenu(c, target, func() []overlay.MenuItem { return items }, p, s.themeWave.active)
+	switch choice {
 	case "open-browser":
 		openExternalURL(extURL)
 	case "approve-y":
 		s.sendTernInputTo(tb.BlockID, "text", "y\n")
 	case "ctrl-c":
 		s.sendTernInputTo(tb.BlockID, "keys", "ctrl+c")
+	case "split-right", "split-below":
+		if term != nil {
+			term.zoom = 0
+			term.send("split", app.TerminalControl{Pane: paneID, Vertical: choice == "split-below"})
+		}
 	case "close-tab":
 		s.closeTernTab(tb.BlockID)
 	}
@@ -796,6 +818,7 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
 	}
 	if pv.term != nil {
+		pv.term.codexCLI = tb.AgentKind == "codex"
 		s.nativeTerminal(c.Key("cli-builtin-pty-"+tb.BlockID), p, pv.term, terminalCLI).Grow(1).FillWidth().MinHeight(0)
 		return
 	}
@@ -1686,6 +1709,7 @@ func (s *desktop) launchDAGWithLeadAgent() {
 	s.workbench.dagLaunching = true
 	var res app.BoardLaunchResult
 	s.call("board.launch_dag", app.BoardLaunchDAGParams{
+		Colors:    s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors(),
 		ProjectID: projID,
 		Template:  tpl,
 		Runtime:   rt,
@@ -1763,6 +1787,8 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 	}
 	if fullURL != "" {
 		fullURL += "&theme=" + themeMode + "&view=" + studioView + "&tpl=" + s.workbench.dagTemplate
+		colors := s.prefs.TerminalAppearance.resolve(p).defaultColors()
+		fullURL += fmt.Sprintf("&terminalFg=%d&terminalBg=%d", colors.Foreground, colors.Background)
 	}
 	zh := s.isZH()
 

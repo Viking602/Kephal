@@ -234,6 +234,10 @@ type ModelInfo struct {
 	ServiceTiers       []ServiceTierOption      `json:"service_tiers,omitempty"`
 	DefaultServiceTier ServiceTier              `json:"default_service_tier,omitempty"`
 	ContextWindow      *ContextWindowInfo       `json:"context_window,omitempty"`
+	MaxTokens          int64                    `json:"max_tokens,omitempty"`
+	Reasoning          *bool                    `json:"reasoning,omitempty"`
+	InputImages        *bool                    `json:"input_images,omitempty"`
+	ToolCalling        *bool                    `json:"tool_calling,omitempty"`
 	Orchestrator       *OrchestratorRoleOptions `json:"orchestrator,omitempty"`
 }
 
@@ -436,6 +440,35 @@ func (m ModelInfo) SupportsServiceTier(t ServiceTier) bool {
 		}
 	}
 	return false
+}
+
+// ResolveModelServiceTier applies the selected model's advertised tiers and default.
+// Without a matching catalog entry, keep the preference for the runtime to resolve.
+func ResolveModelServiceTier(models []ModelInfo, modelID string, preferred ServiceTier) ServiceTier {
+	preferred = NormalizeServiceTier(preferred)
+	if preferred == TierStandard {
+		return TierStandard
+	}
+	if strings.TrimSpace(modelID) == "" {
+		model, ok := DefaultModel(models)
+		if !ok {
+			return preferred
+		}
+		modelID = model.ID
+	}
+	for _, model := range models {
+		if !model.MatchesID(modelID) {
+			continue
+		}
+		if model.SupportsServiceTier(preferred) {
+			return preferred
+		}
+		if model.SupportsServiceTier(model.DefaultServiceTier) {
+			return NormalizeServiceTier(model.DefaultServiceTier)
+		}
+		return TierStandard
+	}
+	return preferred
 }
 
 // MatchesID reports whether raw matches this model's ID, ResolvedID, or Name (case-insensitive).

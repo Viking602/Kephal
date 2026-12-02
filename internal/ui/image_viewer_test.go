@@ -68,7 +68,7 @@ func TestToolImageThumbnail(t *testing.T) {
 		{Seq: 1, ID: "view-image", RunID: runID, Kind: "tool", Title: "Image · " + file, Status: "completed", Text: `{"path":"turn warnings hover.png"}`},
 		{Seq: 2, ID: "missing-image", RunID: runID, Kind: "tool", Title: "Image · " + filepath.Join(dir, "missing.png"), Status: "completed"},
 	}
-	v.expanded["work-hdr/"+runID] = true
+	v.expanded[workSegmentKey(runID, 0)] = true
 	tt := ui.NewTester(s.view, 1000, 720)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()

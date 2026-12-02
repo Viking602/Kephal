@@ -476,9 +476,9 @@ func (s *desktop) liveSegmentAppearProgress(c *ui.Context, v *sessionView, row t
 	return raw, ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(raw)
 }
 
-// v1LiveWorkBar renders the unified collapsed-by-default live progress bar for an active turn.
-// Shares row.key ("work-hdr/" + runID) with settled v1TurnSummary so turn completion morphs in
-// place with zero height jump. Intermediate steps remain folded until the user clicks to inspect.
+// v1LiveWorkBar renders the collapsed-by-default live progress bar for an active tool segment
+// or waiting tail. Live segments use workSegmentKey ("work-hdr/<runID>/seg/<idx>") so their
+// disclosure state never collides with the settled turn summary ("work-hdr/<runID>").
 func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
 	run, ok := s.run(row.runID)
 	if !ok {

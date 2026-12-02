@@ -16,15 +16,16 @@ import (
 const NativeTerminalProtocol = 1
 
 type TerminalControl struct {
-	Protocol int            `json:"protocol,omitempty"`
-	After    int64          `json:"after,omitempty"`
-	Pane     int            `json:"pane,omitempty"`
-	Size     terminal.Size  `json:"size,omitzero"`
-	Event    terminal.Input `json:"event,omitzero"`
-	Input    []byte         `json:"input,omitempty"`
-	Vertical bool           `json:"vertical,omitempty"`
-	Split    int            `json:"split,omitempty"`
-	Ratio    float64        `json:"ratio,omitempty"`
+	Colors   terminal.DefaultColors `json:"colors,omitzero"`
+	Protocol int                    `json:"protocol,omitempty"`
+	After    int64                  `json:"after,omitempty"`
+	Pane     int                    `json:"pane,omitempty"`
+	Size     terminal.Size          `json:"size,omitzero"`
+	Event    terminal.Input         `json:"event,omitzero"`
+	Input    []byte                 `json:"input,omitempty"`
+	Vertical bool                   `json:"vertical,omitempty"`
+	Split    int                    `json:"split,omitempty"`
+	Ratio    float64                `json:"ratio,omitempty"`
 }
 
 type TerminalParams struct {
@@ -120,15 +121,15 @@ func (s *terminalSession) lockIfExited() bool {
 	return true
 }
 
-func (s *terminalSession) attach(owner string, protocol int) (TerminalAttachment, error) {
-	if _, err := s.attachDirect(owner, protocol, nil); err != nil {
+func (s *terminalSession) attach(owner string, p TerminalControl) (TerminalAttachment, error) {
+	if _, err := s.attachDirect(owner, p, nil); err != nil {
 		return TerminalAttachment{}, err
 	}
 	return TerminalAttachment{Protocol: NativeTerminalProtocol}, nil
 }
 
-func (s *terminalSession) attachDirect(owner string, protocol int, onStop func() error) (*DirectTerminal, error) {
-	if owner == "" || len(owner) > 80 || protocol != NativeTerminalProtocol {
+func (s *terminalSession) attachDirect(owner string, p TerminalControl, onStop func() error) (*DirectTerminal, error) {
+	if owner == "" || len(owner) > 80 || p.Protocol != NativeTerminalProtocol {
 		return nil, fmt.Errorf("%w: incompatible terminal attachment", domain.ErrInvalid)
 	}
 	s.mu.Lock()
@@ -142,6 +143,9 @@ func (s *terminalSession) attachDirect(owner string, protocol int, onStop func()
 		}
 		s.owner = owner
 		s.scope, s.cancel = context.WithCancel(context.Background())
+	}
+	if p.Colors != (terminal.DefaultColors{}) {
+		s.term.SetDefaultColors(p.Colors)
 	}
 	return &DirectTerminal{
 		session: s,
@@ -162,6 +166,10 @@ func (s *terminalSession) control(owner, method string, p TerminalControl) (any,
 	}
 	var err error
 	switch method {
+	case "colors":
+		if p.Colors != (terminal.DefaultColors{}) {
+			s.term.SetDefaultColors(p.Colors)
+		}
 	case "frame":
 		return s.term.Snapshot(p.After), nil
 	case "stream":
@@ -258,7 +266,7 @@ func (a *App) attachSessionTerminal(ctx context.Context, p TerminalParams) (Term
 	if err != nil {
 		return TerminalAttachment{}, err
 	}
-	return s.attach(p.Attachment, p.Protocol)
+	return s.attach(p.Attachment, p.TerminalControl)
 }
 
 func (a *App) HasThreadTerminal(threadID string) bool {
@@ -308,7 +316,7 @@ func (a *App) AttachDirectTerminal(ctx context.Context, prefix string, rawParams
 		if err != nil {
 			return nil, err
 		}
-		return s.attachDirect(p.Attachment, p.Protocol, func() error {
+		return s.attachDirect(p.Attachment, p.TerminalControl, func() error {
 			return a.stopThreadTerminal(p.ThreadID, p.Attachment, s)
 		})
 	case "tern.pty.":
@@ -359,7 +367,7 @@ func (a *App) resolveSessionTerminal(ctx context.Context, p TerminalParams) (*te
 	if err != nil {
 		return nil, err
 	}
-	opts := terminal.Options{Command: tern.BuildPlainShellCommand(a.runtimeSettings().CLITerminal), Dir: thread.Worktree}
+	opts := terminal.Options{Command: tern.BuildPlainShellCommand(a.runtimeSettings().CLITerminal), Dir: thread.Worktree, Colors: p.Colors}
 	term, err := terminal.Start(opts, opts)
 	if err != nil {
 		return nil, err

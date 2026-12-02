@@ -134,6 +134,12 @@ func (s *desktop) ensureSettingsInit() {
 	if s.installJobs == nil {
 		s.installJobs = make(map[string]app.InstallJob)
 	}
+	if s.authJobs == nil {
+		s.authJobs = make(map[string]app.AuthJob)
+	}
+	if s.authInputText == nil {
+		s.authInputText = make(map[string]string)
+	}
 }
 
 func (s *desktop) syncDraftEnvText() {
@@ -168,6 +174,7 @@ func (s *desktop) openSettings(tab int, rt string) {
 	s.settingsCodeFontPopOpen = false
 	s.mp.modelAgentPopOpen = false
 	s.loadInstallStatus()
+	s.loadAuthStatus()
 	if s.connected {
 		s.loadSettings()
 		if s.settingsTab == 4 {
@@ -379,6 +386,217 @@ func (s *desktop) cancelInstall(rt string) {
 func (s *desktop) dismissInstallJob(rt string) {
 	if s.installJobs != nil && s.installJobs[rt].State != app.InstallRunning {
 		delete(s.installJobs, rt)
+	}
+}
+
+func (s *desktop) anyAuthRunning() bool {
+	for _, j := range s.authJobs {
+		if j.State == app.AuthRunning {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *desktop) loadAuthStatus() {
+	if s.ctx == nil || !s.connected {
+		return
+	}
+	go func() {
+		var status app.AuthStatusResponse
+		if s.client.Call(s.ctx, "runtime.auth.status", "", nil, &status) != nil {
+			return
+		}
+		s.post(func() {
+			s.ensureSettingsInit()
+			wasRunning := s.anyAuthRunning()
+			s.authJobs = status.Jobs
+			nowRunning := s.anyAuthRunning()
+			if nowRunning {
+				s.ensureAuthPoll()
+			} else if wasRunning {
+				s.probeForceQuota()
+			}
+		})
+	}()
+}
+
+func (s *desktop) ensureAuthPoll() {
+	if s.authPolling || s.ctx == nil {
+		return
+	}
+	s.authPolling = true
+	go func() {
+		defer s.post(func() { s.authPolling = false })
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				var status app.AuthStatusResponse
+				if s.client.Call(s.ctx, "runtime.auth.status", "", nil, &status) != nil {
+					return
+				}
+				running := false
+				for _, j := range status.Jobs {
+					if j.State == app.AuthRunning {
+						running = true
+						break
+					}
+				}
+				s.post(func() {
+					s.ensureSettingsInit()
+					prevJobs := s.authJobs
+					s.authJobs = status.Jobs
+					for rtID, job := range status.Jobs {
+						if prev, ok := prevJobs[rtID]; ok && prev.State == app.AuthRunning && job.State != app.AuthRunning {
+							switch job.State {
+							case app.AuthSucceeded:
+								if job.Action == "logout" {
+									s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("signed out")))
+								} else if job.Account != nil && job.Account.Email != "" {
+									s.pushSaveToast(fmt.Sprintf("%s %s (%s)", runtimeName(rtID), s.tr("signed in"), job.Account.Email))
+								} else {
+									s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("signed in")))
+								}
+							case app.AuthFailed:
+								msg := fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("sign-in failed"))
+								if job.Message != "" {
+									msg += ": " + job.Message
+								}
+								s.pushErrorToast(msg)
+							case app.AuthCancelled:
+								s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("sign-in cancelled")))
+							}
+						}
+					}
+					if !running {
+						s.probeForceQuota()
+					}
+				})
+				if !running {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (s *desktop) startRuntimeAuthLogin(rt string) {
+	s.ensureSettingsInit()
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	if !app.RuntimeSupportsNativeOAuth(rt) {
+		return
+	}
+	if s.authJobs[rt].State == app.AuthRunning {
+		return
+	}
+	s.authInputText[rt] = ""
+	s.authJobs[rt] = app.AuthJob{
+		Runtime:   rt,
+		Action:    "login",
+		State:     app.AuthRunning,
+		Message:   fmt.Sprintf(s.tr("Waiting for %s OAuth login in browser…"), runtimeName(rt)),
+		StartedAt: time.Now().UTC(),
+	}
+	if s.writes == nil {
+		return
+	}
+	var job app.AuthJob
+	s.callQuiet("runtime.auth.login", app.AuthLoginParams{Runtime: rt}, &job, func(err error) {
+		if err != nil {
+			s.authJobs[rt] = app.AuthJob{
+				Runtime: rt,
+				Action:  "login",
+				State:   app.AuthFailed,
+				Message: err.Error(),
+			}
+			s.pushErrorToast(err.Error())
+			return
+		}
+		s.authJobs[rt] = job
+		s.ensureAuthPoll()
+	})
+}
+
+func (s *desktop) startRuntimeAuthLogout(rt string) {
+	s.ensureSettingsInit()
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	if !app.RuntimeSupportsNativeLogout(rt) {
+		return
+	}
+	if s.authJobs[rt].State == app.AuthRunning {
+		return
+	}
+	s.authJobs[rt] = app.AuthJob{
+		Runtime:   rt,
+		Action:    "logout",
+		State:     app.AuthRunning,
+		Message:   fmt.Sprintf(s.tr("Signing out of %s…"), runtimeName(rt)),
+		StartedAt: time.Now().UTC(),
+	}
+	if s.writes == nil {
+		return
+	}
+	var job app.AuthJob
+	s.callQuiet("runtime.auth.logout", app.AuthLoginParams{Runtime: rt}, &job, func(err error) {
+		if err != nil {
+			s.authJobs[rt] = app.AuthJob{
+				Runtime: rt,
+				Action:  "logout",
+				State:   app.AuthFailed,
+				Message: err.Error(),
+			}
+			s.pushErrorToast(err.Error())
+			return
+		}
+		s.authJobs[rt] = job
+		s.ensureAuthPoll()
+	})
+}
+
+func (s *desktop) cancelRuntimeAuth(rt string) {
+	s.ensureSettingsInit()
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	if s.writes == nil {
+		j := s.authJobs[rt]
+		j.State = app.AuthCancelled
+		j.Message = s.tr("Sign-in cancelled.")
+		s.authJobs[rt] = j
+		s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rt), s.tr("sign-in cancelled")))
+		return
+	}
+	s.callQuiet("runtime.auth.cancel", app.AuthLoginParams{Runtime: rt}, nil, func(err error) {
+		if err != nil {
+			s.pushErrorToast(err.Error())
+		}
+		s.loadAuthStatus()
+	})
+}
+
+func (s *desktop) sendRuntimeAuthInput(rt, text string) {
+	s.ensureSettingsInit()
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	s.authInputText[rt] = ""
+	if s.writes == nil {
+		return
+	}
+	s.callQuiet("runtime.auth.input", app.AuthInputParams{Runtime: rt, Text: text}, nil, func(err error) {
+		if err != nil {
+			s.pushErrorToast(err.Error())
+		}
+	})
+}
+
+func (s *desktop) dismissRuntimeAuthJob(rt string) {
+	if s.authJobs != nil && s.authJobs[rt].State != app.AuthRunning {
+		delete(s.authJobs, rt)
 	}
 }
 

@@ -17,7 +17,7 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
-// --- Modular Kephal Detail Editor for Custom Providers & Magpie Gateways ---
+// --- Modular Kephal Detail Workspace for Any Custom or Preset Provider ---
 
 func (s *desktop) settingsProviderDetailEditor(c *ui.Context, p palette, idx int, narrow bool) {
 	prov := &s.settingsDraft.ModelProviders[idx]
@@ -28,225 +28,253 @@ func (s *desktop) settingsProviderDetailEditor(c *ui.Context, p palette, idx int
 	isMagpie := api == domain.ProviderAPIMagpie
 	provCount := len(s.settingsDraft.ModelProviders)
 
-	// 1. Standalone Provider Hero Card (matches Agent Providers Hero Card silhouette)
-	ui.Column(c.Key("mp-prov-hero-"+provID)).FillWidth().Radius(14).Clip().
-		Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-		Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
-		topRow := ui.Row(c).FillWidth().Padding(16, 18).Gap(14).AlignItems(ui.Center)
-		if narrow {
-			topRow.Column().AlignItems(ui.Stretch)
-		}
-		topRow.Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).Gap(13).AlignItems(ui.Center).Children(func() {
-				tone := ""
-				if prov.Enabled && isMagpie {
-					if st := s.magpieStatusForProvider(*prov); st != nil && st.Running && st.Error == "" {
-						tone = "success"
-					}
-				}
-				s.mpBrandTile(c, p, prov.ID, 42, tone)
+	// Show connection settings automatically when a provider is newly created or incomplete,
+	// and keep them collapsible once configured so model cards are immediately front-and-center.
+	autoOpenConfig := strings.TrimSpace(prov.BaseURL) == "" || len(prov.Models) == 0
+	showConfig := s.mp.configOpen || autoOpenConfig
 
-				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-					ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-						ui.Text(c, prov.Name).FontSize(16.5).FontWeight(660).TextColor(p.Text).SingleLine().Ellipsis("…")
-						if prov.Enabled {
-							s.mpStatusDotPill(c, p, "ok", s.tr("Enabled"))
-						} else {
-							s.mpStatusDotPill(c, p, "muted", s.tr("Disabled"))
-						}
-						if isMagpie {
-							if status := s.magpieStatusForProvider(*prov); status != nil && status.Running && status.Version != "" {
-								s.mpQuietBadge(c, p, "v"+status.Version, true, true)
+	// 1. Provider Header + Optional Config + Models Toolbar (rendered as row 0 of the
+	// full-height right-pane virtualized list on desktop so cards NEVER clip at 540px).
+	renderProviderHeaderAndConfig := func() {
+		ui.Column(c).FillWidth().Gap(10).Children(func() {
+			// 1. Compact Provider Hero Bar
+			ui.Column(c.Key("mp-prov-hero-"+provID)).FillWidth().Radius(13).Clip().
+				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
+				topRow := ui.Row(c).FillWidth().Padding(12, 14).Gap(10).AlignItems(ui.Center)
+				if narrow {
+					topRow.Column().AlignItems(ui.Stretch)
+				}
+				topRow.Children(func() {
+					ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
+						tone := ""
+						if prov.Enabled && isMagpie {
+							if st := s.magpieStatusForProvider(*prov); st != nil && st.Running && st.Error == "" {
+								tone = "success"
 							}
 						}
-						s.mpQuietBadge(c, p, prov.ID, false, true)
+						s.mpBrandTileNamed(c, p, prov.ID, prov.Name, 36, tone)
+
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Row(c).Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
+								ui.Text(c, prov.Name).FontSize(14).FontWeight(660).TextColor(p.Text).SingleLine().Ellipsis("…")
+								if prov.Enabled {
+									s.mpStatusDotPill(c, p, "ok", s.tr("Enabled"))
+								} else {
+									s.mpStatusDotPill(c, p, "muted", s.tr("Disabled"))
+								}
+								s.mpQuietBadge(c, p, providerProtocolShortLabelFor(s, api), false, false)
+							})
+							ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
+								sub := strings.TrimSpace(prov.BaseURL)
+								if sub == "" {
+									sub = providerProtocolFullLabel(api)
+								}
+								ui.Text(c, sub).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).
+									SingleLine().Ellipsis("…").Selectable().MinWidth(0)
+								if strings.TrimSpace(prov.BaseURL) != "" {
+									action.CopyButton(c.Key("mp-copy-url-"+provID), prov.BaseURL, action.CopyButtonProps{Size: ltheme.Small})
+								}
+							})
+						})
 					})
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						sub := strings.TrimSpace(prov.BaseURL)
-						if sub == "" {
-							sub = providerProtocolFullLabel(api)
+
+					ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Wrap().Children(func() {
+						settingsGlassButton(c, p, "mp-test-conn-"+provID, s.tr("Test connection"), kubai.Wifi(), true, s.mp.testing, strings.TrimSpace(prov.BaseURL) == "", func() {
+							s.testProviderConnectionRPC(s.settingsDraft.ModelProviders[idx], false)
+						})
+
+						cfgLbl := s.tr("Connection")
+						if showConfig && !autoOpenConfig {
+							cfgLbl = s.tr("Hide config")
 						}
-						ui.Text(c, sub).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextSubtle).
-							SingleLine().Ellipsis("…").Selectable().MinWidth(0)
-						if strings.TrimSpace(prov.BaseURL) != "" {
-							action.CopyButton(c.Key("mp-copy-url-"+provID), prov.BaseURL, action.CopyButtonProps{Size: ltheme.Small})
+						cfgBtn := settingsGlassButton(c, p, "mp-toggle-config-"+provID, cfgLbl, kubai.Settings(), true, false, autoOpenConfig, func() {
+							s.mp.configOpen = !s.mp.configOpen
+						})
+						if showConfig && !autoOpenConfig {
+							cfgBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.40))
 						}
+
+						nebulaToggleSwitch(c, p, "mp-prov-enabled-"+provID, s.tr("Enable provider"), prov.Enabled, false, func(next bool) {
+							s.settingsDraft.ModelProviders[idx].Enabled = next
+						})
+
+						ui.Box(c).Size(1, 16).Background(p.Border).Shrink(0)
+
+						if provCount > 1 {
+							if idx > 0 {
+								s.mpHeroIconAction(c, p, "mp-up-"+provID, s.tr("Move earlier"), kubai.ChevronUp(), false, func() {
+									s.moveModelProvider(idx, -1)
+								})
+							}
+							if idx < provCount-1 {
+								s.mpHeroIconAction(c, p, "mp-dn-"+provID, s.tr("Move later"), kubai.ChevronDown(), false, func() {
+									s.moveModelProvider(idx, 1)
+								})
+							}
+						}
+						s.mpHeroIconAction(c, p, "mp-prov-dup-"+provID, s.tr("Duplicate provider"), kubai.Copy(), false, func() {
+							s.duplicateModelProviderAt(idx)
+						})
+						s.mpHeroIconAction(c, p, "mp-prov-del-"+provID, s.tr("Delete provider"), kubai.Trash2(), true, func() {
+							s.removeModelProviderAt(idx)
+						})
 					})
 				})
-			})
 
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Wrap().Children(func() {
+				if res := s.mp.testResult; res != nil {
+					ui.Box(c).FillWidth().Padding(0, 14, 10, 14).Children(func() {
+						s.renderTestConnectionBanner(c, p, res, func() {
+							s.mp.testResult = nil
+						})
+					})
+				}
+
+				if !showConfig && !isMagpie {
+					agents := domain.NormalizeCustomProviderAgents(api, prov.Agents)
+					if len(agents) > 0 {
+						ui.Row(c).FillWidth().Padding(8, 14).Gap(6).AlignItems(ui.Center).Wrap().
+							Background(settingsGlassTint(p, 0.26, 0.22)).
+							BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+							ui.Text(c, s.tr("Execution agents")).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+							for _, rt := range agents {
+								s.mpQuietAgentChip(c, p, rt)
+							}
+							ui.Spacer(c)
+							if len(prov.Headers) > 0 {
+								s.mpQuietBadge(c, p, fmt.Sprintf("%s (%d)", s.tr("Headers"), len(prov.Headers)), false, true)
+							}
+							s.mpQuietBadge(c, p, prov.ID, false, true)
+						})
+					}
+				}
+
 				if isMagpie {
-					settingsGlassButton(c, p, "mp-magpie-sync-"+provID, s.tr("Sync Magpie"), kubai.RefreshCw(), true, s.mp.magpieSyncing, strings.TrimSpace(prov.BaseURL) == "", func() {
-						s.syncMagpieProviderModels(idx)
+					s.renderMagpieGatewayStatusStrip(c, p, idx)
+				}
+			})
+
+			// 2. Collapsible Connection & Protocol Configuration Card
+			if showConfig {
+				s.settingsFlatGroup(c, p, s.tr("Connection & protocol"), func() {
+					protoRow := ui.Row(c).FillWidth().Padding(12, 14).Gap(12).AlignItems(ui.Center).
+						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
+					if narrow {
+						protoRow.Column().AlignItems(ui.Stretch)
+					}
+					protoRow.Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Text(c, s.tr("API protocol")).FontSize(13).FontWeight(580).TextColor(p.Text)
+							preview := computeProviderEndpointPreview(api, s.settingsDraft.ModelProviders[idx].BaseURL)
+							if preview == "" {
+								preview = providerProtocolFullLabel(api)
+							}
+							ui.Text(c, preview).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						})
+						s.renderProtocolSegmentedControl(c, p, "mp-proto-"+provID, api, func(nextAPI domain.ProviderAPI) {
+							s.settingsDraft.ModelProviders[idx].API = nextAPI
+							s.settingsDraft.ModelProviders[idx].Agents = domain.NormalizeCustomProviderAgents(nextAPI, s.settingsDraft.ModelProviders[idx].Agents)
+							for mi := range s.settingsDraft.ModelProviders[idx].Models {
+								s.settingsDraft.ModelProviders[idx].Models[mi].Agents = domain.NormalizeCustomModelAgents(nextAPI, s.settingsDraft.ModelProviders[idx].Models[mi].Agents)
+							}
+							s.mp.newModelAgents = domain.NormalizeCustomModelAgents(nextAPI, s.mp.newModelAgents)
+							if nextAPI == domain.ProviderAPIMagpie {
+								curURL := strings.TrimSpace(s.settingsDraft.ModelProviders[idx].BaseURL)
+								if curURL == "" || curURL == "https://api.example.com/v1" {
+									s.settingsDraft.ModelProviders[idx].BaseURL = s.defaultMagpieBaseURL()
+								}
+							}
+						})
 					})
-				}
-				settingsGlassButton(c, p, "mp-test-conn-"+provID, s.tr("Test connection"), kubai.Wifi(), true, s.mp.testing, strings.TrimSpace(prov.BaseURL) == "", func() {
-					s.testProviderConnectionRPC(s.settingsDraft.ModelProviders[idx], false)
-				})
 
-				nebulaToggleSwitch(c, p, "mp-prov-enabled-"+provID, s.tr("Enable provider"), prov.Enabled, false, func(next bool) {
-					s.settingsDraft.ModelProviders[idx].Enabled = next
-				})
+					s.renderProviderAgentsRow(c, p, "mp-prov-agent-"+provID, api, prov.Agents, narrow, func(nextAgents []string) {
+						s.settingsDraft.ModelProviders[idx].Agents = domain.NormalizeCustomProviderAgents(api, nextAgents)
+					})
 
-				ui.Box(c).Size(1, 18).Background(p.Border).Shrink(0)
-
-				if provCount > 1 {
-					if idx > 0 {
-						s.mpHeroIconAction(c, p, "mp-up-"+provID, s.tr("Move earlier"), kubai.ArrowLeft(), false, func() {
-							s.moveModelProvider(idx, -1)
-						})
-					}
-					if idx < provCount-1 {
-						s.mpHeroIconAction(c, p, "mp-dn-"+provID, s.tr("Move later"), kubai.ArrowRight(), false, func() {
-							s.moveModelProvider(idx, 1)
-						})
-					}
-				}
-				s.mpHeroIconAction(c, p, "mp-prov-dup-"+provID, s.tr("Duplicate provider"), kubai.Copy(), false, func() {
-					s.duplicateModelProviderAt(idx)
-				})
-				s.mpHeroIconAction(c, p, "mp-prov-del-"+provID, s.tr("Delete provider"), kubai.Trash2(), true, func() {
-					s.removeModelProviderAt(idx)
-				})
-			})
-		})
-
-		if res := s.mp.testResult; res != nil {
-			ui.Box(c).FillWidth().Padding(0, 18, 14, 18).Children(func() {
-				s.renderTestConnectionBanner(c, p, res, func() {
-					s.mp.testResult = nil
-				})
-			})
-		}
-
-		// Quiet Magpie live gateway hairline footer (zero loud rainbow badge soup)
-		if isMagpie {
-			s.renderMagpieGatewayStatusStrip(c, p, idx)
-		}
-	})
-
-	// 2. Connection & Protocol Card (clean Kephal hairline settings rows)
-	s.settingsFlatGroup(c, p, s.tr("Connection & protocol"), func() {
-		// Row A: API Protocol
-		protoRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(16).AlignItems(ui.Center).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-		if narrow {
-			protoRow.Column().AlignItems(ui.Stretch)
-		}
-		protoRow.Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-				ui.Text(c, s.tr("API protocol")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
-				preview := computeProviderEndpointPreview(api, s.settingsDraft.ModelProviders[idx].BaseURL)
-				if preview == "" {
-					preview = providerProtocolFullLabel(api)
-				}
-				ui.Text(c, preview).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-			})
-			s.renderProtocolSegmentedControl(c, p, "mp-proto-"+provID, api, func(nextAPI domain.ProviderAPI) {
-				s.settingsDraft.ModelProviders[idx].API = nextAPI
-				s.settingsDraft.ModelProviders[idx].Agents = domain.NormalizeCustomProviderAgents(nextAPI, s.settingsDraft.ModelProviders[idx].Agents)
-				for mi := range s.settingsDraft.ModelProviders[idx].Models {
-					s.settingsDraft.ModelProviders[idx].Models[mi].Agents = domain.NormalizeCustomModelAgents(nextAPI, s.settingsDraft.ModelProviders[idx].Models[mi].Agents)
-				}
-				s.mp.newModelAgents = domain.NormalizeCustomModelAgents(nextAPI, s.mp.newModelAgents)
-				if nextAPI == domain.ProviderAPIMagpie {
-					curURL := strings.TrimSpace(s.settingsDraft.ModelProviders[idx].BaseURL)
-					if curURL == "" || curURL == "https://api.example.com/v1" {
-						s.settingsDraft.ModelProviders[idx].BaseURL = s.defaultMagpieBaseURL()
-					}
-				}
-			})
-		})
-
-		// Row B: Execution Agents
-		s.renderProviderAgentsRow(c, p, "mp-prov-agent-"+provID, api, prov.Agents, narrow, func(nextAgents []string) {
-			s.settingsDraft.ModelProviders[idx].Agents = domain.NormalizeCustomProviderAgents(api, nextAgents)
-		})
-
-		// Row C: Provider Name, Base URL & API Key (full-width frosted glass inputs)
-		ui.Column(c).FillWidth().Padding(14, 18).Gap(12).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			nameCol := func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
-					ui.Text(c, s.tr("Provider name")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
-					s.mpGlassTextField(c, p, "mp-name-"+provID, &s.settingsDraft.ModelProviders[idx].Name, "e.g. DeepSeek", false, 34)
-				})
-			}
-			urlPh := "https://api.openai.com/v1"
-			switch api {
-			case domain.ProviderAPIMagpie:
-				urlPh = "http://127.0.0.1:3425"
-			case domain.ProviderAPIAnthropic:
-				urlPh = "https://api.anthropic.com"
-			case domain.ProviderAPIGoogle:
-				urlPh = "https://generativelanguage.googleapis.com/v1beta"
-			}
-			urlCol := func() {
-				ui.Column(c).Grow(2).MinWidth(0).Gap(5).Children(func() {
-					ui.Text(c, s.tr("Base URL")).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
-					s.mpGlassTextField(c, p, "mp-url-"+provID, &s.settingsDraft.ModelProviders[idx].BaseURL, urlPh, true, 34)
-				})
-			}
-			if narrow {
-				nameCol()
-				urlCol()
-			} else {
-				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
-					nameCol()
-					urlCol()
-				})
-			}
-
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, s.tr("API Key")).FontSize(12).FontWeight(560).TextColor(p.TextMuted).SingleLine()
-					ui.Text(c, s.tr("Supports literal key, $ENV_VAR, or leave blank for local anonymous endpoints.")).
-						FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				})
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					keyVal := strings.TrimSpace(s.settingsDraft.ModelProviders[idx].APIKey)
-					if !s.mp.showAPIKey && keyVal != "" && !strings.HasPrefix(keyVal, "$") {
-						masked := maskSecretKey(keyVal)
-						maskBtn := ui.ButtonBase(c.Key("mp-key-mask-"+provID)).Label(s.tr("Click to edit API key")).
-							Grow(1).MinWidth(0).Height(34).Padding(0, 11).Radius(9).
-							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
-							Background(settingsGlassControlBg(p, false)).Border(1, p.Border).Transition(p.Transition)
-						if maskBtn.Hovered() {
-							maskBtn.Background(settingsGlassControlBg(p, true)).BorderColor(p.BorderStrong)
+					ui.Column(c).FillWidth().Padding(12, 14).Gap(10).
+						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+						nameCol := func() {
+							ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+								ui.Text(c, s.tr("Provider name")).FontSize(11.5).FontWeight(560).TextColor(p.TextMuted)
+								s.mpGlassTextField(c, p, "mp-name-"+provID, &s.settingsDraft.ModelProviders[idx].Name, "e.g. DeepSeek", false, 32)
+							})
 						}
-						maskBtn.Children(func() {
-							ui.Text(c, masked).Font(p.CodeFont).FontSize(12).TextColor(p.TextMuted).SingleLine()
-						}).OnClick(func() {
-							s.mp.showAPIKey = true
+						urlPh := "https://api.openai.com/v1"
+						switch api {
+						case domain.ProviderAPIMagpie:
+							urlPh = "http://127.0.0.1:3425"
+						case domain.ProviderAPIAnthropic:
+							urlPh = "https://api.anthropic.com"
+						case domain.ProviderAPIGoogle:
+							urlPh = "https://generativelanguage.googleapis.com/v1beta"
+						}
+						urlCol := func() {
+							ui.Column(c).Grow(2).MinWidth(0).Gap(4).Children(func() {
+								ui.Text(c, s.tr("Base URL")).FontSize(11.5).FontWeight(560).TextColor(p.TextMuted)
+								s.mpGlassTextField(c, p, "mp-url-"+provID, &s.settingsDraft.ModelProviders[idx].BaseURL, urlPh, true, 32)
+							})
+						}
+						if narrow {
+							nameCol()
+							urlCol()
+						} else {
+							ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+								nameCol()
+								urlCol()
+							})
+						}
+
+						ui.Column(c).FillWidth().Gap(4).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								ui.Text(c, s.tr("API Key")).FontSize(11.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+								ui.Text(c, s.tr("Supports literal key, $ENV_VAR, or leave blank for local anonymous endpoints.")).
+									FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							})
+							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+								keyVal := strings.TrimSpace(s.settingsDraft.ModelProviders[idx].APIKey)
+								if !s.mp.showAPIKey && keyVal != "" && !strings.HasPrefix(keyVal, "$") {
+									masked := maskSecretKey(keyVal)
+									maskBtn := ui.ButtonBase(c.Key("mp-key-mask-"+provID)).Label(s.tr("Click to edit API key")).
+										Grow(1).MinWidth(0).Height(32).Padding(0, 10).Radius(8).
+										AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
+										Background(settingsGlassControlBg(p, false)).Border(1, p.Border).Transition(p.Transition)
+									if maskBtn.Hovered() {
+										maskBtn.Background(settingsGlassControlBg(p, true)).BorderColor(p.BorderStrong)
+									}
+									maskBtn.Children(func() {
+										ui.Text(c, masked).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+									}).OnClick(func() {
+										s.mp.showAPIKey = true
+									})
+								} else {
+									ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+										s.mpGlassTextField(c, p, "mp-key-"+provID, &s.settingsDraft.ModelProviders[idx].APIKey, s.apiKeyPlaceholder(api), true, 32)
+									})
+								}
+								eyeLbl := s.tr("Show key")
+								if s.mp.showAPIKey {
+									eyeLbl = s.tr("Hide key")
+								}
+								settingsGlassButton(c, p, "mp-key-eye-"+provID, eyeLbl, kubai.Eye(), false, false, false, func() {
+									s.mp.showAPIKey = !s.mp.showAPIKey
+								})
+							})
 						})
-					} else {
-						ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-							s.mpGlassTextField(c, p, "mp-key-"+provID, &s.settingsDraft.ModelProviders[idx].APIKey, s.apiKeyPlaceholder(api), true, 34)
-						})
-					}
-					eyeLbl := s.tr("Show key")
-					if s.mp.showAPIKey {
-						eyeLbl = s.tr("Hide key")
-					}
-					settingsGlassButton(c, p, "mp-key-eye-"+provID, eyeLbl, kubai.Eye(), false, false, false, func() {
-						s.mp.showAPIKey = !s.mp.showAPIKey
 					})
+
+					s.renderCustomHeadersRow(c, p, "mp-hdr-"+provID, &s.settingsDraft.ModelProviders[idx].Headers, &s.mp.headersOpen, &s.mp.newHeaderKey, &s.mp.newHeaderVal)
 				})
-			})
+			}
 		})
+	}
 
-		// Row D: Collapsible Custom HTTP Headers (matches Agent Providers Custom Env Vars disclosure)
-		s.renderCustomHeadersRow(c, p, "mp-hdr-"+provID, &s.settingsDraft.ModelProviders[idx].Headers, &s.mp.headersOpen, &s.mp.newHeaderKey, &s.mp.newHeaderVal)
-	})
-
-	// 3. Models Catalog Card
-	s.settingsProviderModelsSection(c, p, idx, narrow)
+	// 3. Full-height Model Cards Workspace (integrating header + config + virtualized card grid)
+	s.settingsProviderModelsSection(c, p, idx, narrow, renderProviderHeaderAndConfig)
 }
 
 func (s *desktop) mpHeroIconAction(c *ui.Context, p palette, key, label string, icon *ui.SVG, danger bool, onClick func()) {
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Size(28, 28).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+		Size(26, 26).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if btn.Hovered() {
 		if danger {
 			btn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.32))
@@ -275,11 +303,11 @@ func (s *desktop) renderMagpieGatewayStatusStrip(c *ui.Context, p palette, idx i
 	st := s.magpieStatusForProvider(prov)
 	running := st != nil && st.Running && st.Error == ""
 
-	ui.Column(c.Key("mp-magpie-hub-"+prov.ID)).FillWidth().Padding(11, 18).Gap(7).
+	ui.Column(c.Key("mp-magpie-hub-"+prov.ID)).FillWidth().Padding(10, 16).Gap(6).
 		Background(settingsGlassTint(p, 0.28, 0.24)).
 		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Text(c, s.tr("Magpie Multi-Protocol Gateway")).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine()
+			ui.Text(c, s.tr("Magpie Multi-Protocol Gateway")).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
 			switch {
 			case running:
 				lbl := s.tr("Running")
@@ -311,9 +339,12 @@ func (s *desktop) renderMagpieGatewayStatusStrip(c *ui.Context, p palette, idx i
 						FontSize(11).TextColor(p.TextMuted).SingleLine()
 				}
 			}
+			ui.Spacer(c)
+			settingsGlassButton(c, p, "mp-magpie-sync-"+prov.ID, s.tr("Sync Magpie"), kubai.RefreshCw(), true, s.mp.magpieSyncing, strings.TrimSpace(prov.BaseURL) == "", func() {
+				s.syncMagpieProviderModels(idx)
+			})
 		})
 
-		// Calm per-agent wire routing summary (tiny logos + muted monospace routes, zero neon pill clutter)
 		agents := domain.NormalizeCustomProviderAgents(domain.ProviderAPIMagpie, prov.Agents)
 		if len(agents) > 0 {
 			ui.Row(c).FillWidth().Gap(12).Wrap().AlignItems(ui.Center).Children(func() {
@@ -368,7 +399,7 @@ func (s *desktop) renderCustomHeadersRow(c *ui.Context, p palette, keyPrefix str
 	reduceMotion := s.reduceMotion(c)
 	open := *openPtr
 
-	root := ui.Column(c.Key(keyPrefix+"-wrap")).FillWidth().Padding(10, 18, 12, 18).Gap(0)
+	root := ui.Column(c.Key(keyPrefix+"-wrap")).FillWidth().Padding(10, 16, 12, 16).Gap(0)
 	prog := s.animatedDisclosureProgress(root, keyPrefix+"-fold", open, reduceMotion)
 	root.Children(func() {
 		lbl := s.tr("Custom HTTP headers")
@@ -462,14 +493,14 @@ func (s *desktop) renderCustomHeadersRow(c *ui.Context, p palette, keyPrefix str
 
 func (s *desktop) renderProtocolSegmentedControl(c *ui.Context, p palette, keyPrefix string, api domain.ProviderAPI, onChange func(domain.ProviderAPI)) {
 	protoOrder := []domain.ProviderAPI{
-		domain.ProviderAPIAnthropic,
-		domain.ProviderAPIOpenAIResponses,
 		domain.ProviderAPIOpenAICompletions,
+		domain.ProviderAPIOpenAIResponses,
+		domain.ProviderAPIAnthropic,
 		domain.ProviderAPIGoogle,
 		domain.ProviderAPIMagpie,
 	}
-	protoLabels := []string{"Anthropic", "OpenAI Responses", "OpenAI Chat", "Gemini", s.tr("Magpie")}
-	protoIdx := 2
+	protoLabels := []string{"OpenAI Chat", "Responses", "Anthropic", "Gemini", s.tr("Magpie")}
+	protoIdx := 0
 	for i, pa := range protoOrder {
 		if pa == api {
 			protoIdx = i
@@ -482,7 +513,7 @@ func (s *desktop) renderProtocolSegmentedControl(c *ui.Context, p palette, keyPr
 			mIdx := i
 			active := protoIdx == mIdx
 			btn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%d", keyPrefix, mIdx))).Label(lbl).
-				Height(28).Padding(0, 10).Radius(7).AlignItems(ui.Center).Shrink(0).
+				Height(28).Padding(0, 9).Radius(7).AlignItems(ui.Center).Shrink(0).
 				Cursor(ui.CursorPointer).Transition(p.Transition)
 			switch {
 			case active:
@@ -514,15 +545,15 @@ func (s *desktop) renderProviderAgentsRow(c *ui.Context, p palette, keyPrefix st
 	eligible := domain.CustomProviderRuntimes()
 	supportingCount := len(domain.RuntimesSupportingProviderAPI(api))
 
-	row := ui.Row(c).FillWidth().Padding(14, 18).Gap(16).AlignItems(ui.Center).
+	row := ui.Row(c).FillWidth().Padding(13, 16).Gap(14).AlignItems(ui.Center).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 	if narrow {
 		row.Column().AlignItems(ui.Stretch)
 	}
 	row.Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-			ui.Text(c, s.tr("Execution agents")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
-			ui.Text(c, fmt.Sprintf(s.tr("%d compatible agents"), supportingCount)).FontSize(12).TextColor(p.TextMuted)
+			ui.Text(c, s.tr("Execution agents")).FontSize(13).FontWeight(580).TextColor(p.Text)
+			ui.Text(c, fmt.Sprintf(s.tr("%d compatible agents"), supportingCount)).FontSize(11.5).TextColor(p.TextMuted)
 		})
 		ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Shrink(0).Children(func() {
 			for _, desc := range eligible {
@@ -575,7 +606,7 @@ func (s *desktop) renderTestConnectionBanner(c *ui.Context, p palette, res *app.
 	})
 }
 
-func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx int, narrow bool) {
+func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx int, narrow bool, renderTop func()) {
 	prov := &s.settingsDraft.ModelProviders[idx]
 	provID := prov.ID
 	api := domain.NormalizeProviderAPI(prov.API)
@@ -585,6 +616,7 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 
 	enabledModels := 0
 	groupCount := 0
+	hasSpeed := false
 	for _, m := range prov.Models {
 		if m.Enabled {
 			enabledModels++
@@ -592,93 +624,74 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 		if m.IsRoutingGroup() {
 			groupCount++
 		}
+		caps := m.ResolveCapabilities(api)
+		if caps.HasFastTier || caps.HasUltrafast {
+			hasSpeed = true
+		}
 	}
 
-	// Section header toolbar above card (matches Extensions section header + actions pattern)
-	ui.Column(c.Key("mp-models-section-"+provID)).FillWidth().Gap(8).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Padding(0, 4).Children(func() {
-			ui.Text(c, fmt.Sprintf("%s (%d/%d)", s.tr("Models"), enabledModels, len(prov.Models))).
-				FontSize(12).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
-			ui.Spacer(c)
-			if len(prov.Models) >= 2 {
-				allOn := enabledModels == len(prov.Models)
-				bulkLbl := s.tr("Enable all")
-				if allOn {
-					bulkLbl = s.tr("Disable all")
+	mq := strings.ToLower(strings.TrimSpace(s.mp.modelFilter))
+	var visible []int
+	for i, m := range prov.Models {
+		if (s.mp.modelScope == "enabled" && !m.Enabled) || (s.mp.modelScope == "groups" && !m.IsRoutingGroup()) {
+			continue
+		}
+		caps := m.ResolveCapabilities(api)
+		if !mpCapabilityMatchesFilter(caps, s.mp.capFilter) {
+			continue
+		}
+		if modelCatalogMatches(mq, m.ID, m.Name, m.OwnedBy) {
+			visible = append(visible, i)
+		}
+	}
+
+	renderModelsHeader := func() {
+		ui.Column(c.Key("mp-models-section-"+provID)).FillWidth().Gap(9).Padding(0, 0, 9, 0).Children(func() {
+			if renderTop != nil {
+				renderTop()
+			}
+
+			// Models Section Header + Actions
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Wrap().Padding(2, 2, 0, 2).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s (%d/%d)", s.tr("Models"), enabledModels, len(prov.Models))).
+					FontSize(11.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
+				ui.Spacer(c)
+				if len(prov.Models) >= 2 {
+					allOn := enabledModels == len(prov.Models)
+					bulkLbl := s.tr("Enable all")
+					if allOn {
+						bulkLbl = s.tr("Disable all")
+					}
+					settingsGlassButton(c, p, "mp-bulk-toggle-"+provID, bulkLbl, nil, false, false, false, func() {
+						next := !allOn
+						for mi := range s.settingsDraft.ModelProviders[idx].Models {
+							s.settingsDraft.ModelProviders[idx].Models[mi].Enabled = next
+						}
+					})
 				}
-				settingsGlassButton(c, p, "mp-bulk-toggle-"+provID, bulkLbl, nil, false, false, false, func() {
-					next := !allOn
-					for mi := range s.settingsDraft.ModelProviders[idx].Models {
-						s.settingsDraft.ModelProviders[idx].Models[mi].Enabled = next
+				manLbl := s.tr("Add manually")
+				if s.mp.manualAddOpen {
+					manLbl = s.tr("Hide manual form")
+				}
+				settingsGlassButton(c, p, "mp-toggle-manual-"+provID, manLbl, kubai.Plus(), false, false, false, func() {
+					s.mp.manualAddOpen = !s.mp.manualAddOpen
+					if s.mp.manualAddOpen && s.mp.newModelID == "" {
+						s.mp.newModelTools = true
 					}
 				})
-			}
-			manLbl := s.tr("Add manually")
-			if s.mp.manualAddOpen {
-				manLbl = s.tr("Hide manual form")
-			}
-			settingsGlassButton(c, p, "mp-toggle-manual-"+provID, manLbl, kubai.Plus(), false, false, false, func() {
-				s.mp.manualAddOpen = !s.mp.manualAddOpen
-			})
-			settingsGlassButton(c, p, "mp-fetch-models-"+provID, s.tr("Fetch models"), kubai.Download(), true, s.mp.fetching, strings.TrimSpace(prov.BaseURL) == "", func() {
-				s.fetchRemoteProviderModels(s.settingsDraft.ModelProviders[idx])
-			})
-		})
-
-		// Main Frosted Glass Models Card
-		ui.Column(c).FillWidth().Radius(14).Clip().
-			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
-
-			// Integrated Search + Scope Filter Toolbar inside top of card
-			showSearch := len(prov.Models) >= 4 || strings.TrimSpace(s.mp.modelFilter) != ""
-			showScope := len(prov.Models) >= 3
-			if showSearch || showScope {
-				ui.Row(c).FillWidth().Padding(12, 16).Gap(10).AlignItems(ui.Center).Wrap().
-					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-					if showSearch {
-						ui.Box(c).Grow(1).MinWidth(200).Children(func() {
-							s.mpSearchBar(c, p, "mp-model-filter-"+provID, &s.mp.modelFilter, s.tr("Search models…"), 30)
-						})
-					} else {
-						ui.Spacer(c)
-					}
-					if showScope {
-						scopeLabels := []string{
-							s.tr("All"),
-							fmt.Sprintf(s.tr("%d enabled"), enabledModels),
-						}
-						scopeVals := []string{"", "enabled"}
-						if groupCount > 0 {
-							scopeLabels = append(scopeLabels, fmt.Sprintf("%s (%d)", s.tr("Groups"), groupCount))
-							scopeVals = append(scopeVals, "groups")
-						}
-						activeIdx := 0
-						for si, sv := range scopeVals {
-							if s.mp.modelScope == sv {
-								activeIdx = si
-								break
-							}
-						}
-						settingsGlassSegmented(c, p, "mp-scope-"+provID, scopeLabels, activeIdx, func(nextIdx int) {
-							if nextIdx >= 0 && nextIdx < len(scopeVals) {
-								s.mp.modelScope = scopeVals[nextIdx]
-							}
-						})
-					}
+				settingsGlassButton(c, p, "mp-fetch-models-"+provID, s.tr("Fetch models"), kubai.Download(), true, s.mp.fetching, strings.TrimSpace(prov.BaseURL) == "", func() {
+					s.fetchRemoteProviderModels(s.settingsDraft.ModelProviders[idx])
 				})
-			}
+			})
 
 			if s.mp.fetchErr != "" {
-				ui.Box(c).FillWidth().Padding(12, 18).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-					ui.Row(c).FillWidth().Padding(8, 11).Gap(8).Radius(9).AlignItems(ui.Center).
-						Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.30)).Children(func() {
-						ui.Text(c, s.mp.fetchErr).FontSize(12).TextColor(p.Danger).Grow(1).MinWidth(0)
-						dismiss := ui.ButtonBase(c.Key("mp-fetch-err-x")).Label(s.tr("Close")).
-							Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
-						dismiss.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.Danger) }).
-							OnClick(func() { s.mp.fetchErr = "" })
-					})
+				ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(9).AlignItems(ui.Center).
+					Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.30)).Children(func() {
+					ui.Text(c, s.mp.fetchErr).FontSize(11.5).TextColor(p.Danger).Grow(1).MinWidth(0)
+					dismiss := ui.ButtonBase(c.Key("mp-fetch-err-x")).Label(s.tr("Close")).
+						Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
+					dismiss.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.Danger) }).
+						OnClick(func() { s.mp.fetchErr = "" })
 				})
 			}
 
@@ -686,38 +699,32 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 				s.renderFetchedModelsDrawer(c, p, idx)
 			}
 
-			// Manual Add Model Inline Panel
 			if s.mp.manualAddOpen || len(prov.Models) == 0 {
-				ui.Column(c.Key("mp-add-model-box-"+provID)).FillWidth().Padding(14, 18).Gap(10).
-					Background(settingsGlassTint(p, 0.30, 0.24)).
-					BorderWidth(0, 0, func() float32 {
-						if len(prov.Models) > 0 {
-							return 1
-						}
-						return 0
-					}(), 0).BorderColor(p.BorderSubtle).Children(func() {
+				ui.Column(c.Key("mp-add-model-box-"+provID)).FillWidth().Padding(12, 14).Gap(9).Radius(12).
+					Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
+					Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Icon(c, kubai.Plus()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, s.tr("Add model manually")).FontSize(12.5).FontWeight(600).TextColor(p.Text)
+						ui.Icon(c, kubai.Plus()).FontSize(12).TextColor(p.Accent).Shrink(0)
+						ui.Text(c, s.tr("Add model manually")).FontSize(12).FontWeight(600).TextColor(p.Text)
 					})
 					idField := func() {
-						ui.Box(c).Grow(2).MinWidth(150).Children(func() {
-							s.mpGlassTextField(c, p, "mp-new-mid-"+provID, &s.mp.newModelID, s.tr("Model ID (e.g. deepseek-chat)"), true, 32)
+						ui.Box(c).Grow(2).MinWidth(135).Children(func() {
+							s.mpGlassTextField(c, p, "mp-new-mid-"+provID, &s.mp.newModelID, s.tr("Model ID (e.g. deepseek-chat)"), true, 30)
 						})
 					}
 					nameField := func() {
-						ui.Box(c).Grow(2).MinWidth(130).Children(func() {
-							s.mpGlassTextField(c, p, "mp-new-mname-"+provID, &s.mp.newModelName, s.tr("Display name (optional)"), false, 32)
+						ui.Box(c).Grow(2).MinWidth(120).Children(func() {
+							s.mpGlassTextField(c, p, "mp-new-mname-"+provID, &s.mp.newModelName, s.tr("Display name (optional)"), false, 30)
 						})
 					}
 					ctxField := func() {
-						ui.Box(c).Width(130).Children(func() {
-							s.mpGlassTextField(c, p, "mp-new-mctx-"+provID, &s.mp.newModelCtx, s.tr("Context (e.g. 128000)"), true, 32)
+						ui.Box(c).Width(116).Children(func() {
+							s.mpGlassTextField(c, p, "mp-new-mctx-"+provID, &s.mp.newModelCtx, s.tr("Context (e.g. 128000)"), true, 30)
 						})
 					}
 					maxField := func() {
-						ui.Box(c).Width(138).Children(func() {
-							s.mpGlassTextField(c, p, "mp-new-mmax-"+provID, &s.mp.newModelMaxTok, s.tr("Max output (e.g. 16384)"), true, 32)
+						ui.Box(c).Width(120).Children(func() {
+							s.mpGlassTextField(c, p, "mp-new-mmax-"+provID, &s.mp.newModelMaxTok, s.tr("Max output (e.g. 16384)"), true, 30)
 						})
 					}
 					if narrow {
@@ -728,7 +735,7 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 							maxField()
 						})
 					} else {
-						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
 							idField()
 							nameField()
 							ctxField()
@@ -736,15 +743,18 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 						})
 					}
 
-					ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-						s.renderSmallTogglePill(c, p, "mp-new-reason-"+provID, s.tr("Reasoning"), s.mp.newModelReason, func() {
+					ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+						s.renderSmallIconTogglePill(c, p, "mp-new-reason-"+provID, s.tr("Reasoning"), kubai.Brain(), s.mp.newModelReason, func() {
 							s.mp.newModelReason = !s.mp.newModelReason
 						})
-						s.renderSmallTogglePill(c, p, "mp-new-vision-"+provID, s.tr("Vision"), s.mp.newModelVision, func() {
+						s.renderSmallIconTogglePill(c, p, "mp-new-vision-"+provID, s.tr("Vision"), kubai.Eye(), s.mp.newModelVision, func() {
 							s.mp.newModelVision = !s.mp.newModelVision
 						})
-						ui.Box(c).Size(1, 16).Background(p.BorderSubtle).Shrink(0)
-						ui.Text(c, s.tr("Agents:")).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						s.renderSmallIconTogglePill(c, p, "mp-new-tools-"+provID, s.tr("Tool calling"), kubai.Wrench(), s.mp.newModelTools, func() {
+							s.mp.newModelTools = !s.mp.newModelTools
+						})
+						ui.Box(c).Size(1, 15).Background(p.BorderSubtle).Shrink(0)
+						ui.Text(c, s.tr("Agents:")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 						effNewAgents := s.mp.newModelAgents
 						if len(effNewAgents) == 0 {
 							effNewAgents = parentAgents
@@ -771,186 +781,259 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 			}
 
 			if len(prov.Models) == 0 {
-				nebulaEmptyState(c, p, kubai.Layers(), s.tr("No models available"), "", "", nil)
+				s.settingsFlatGroup(c, p, "", func() {
+					nebulaEmptyState(c, p, kubai.Layers(), s.tr("No models available"),
+						s.tr("Fetch models from the provider endpoint or add a model manually above."), "", nil)
+				})
 				return
 			}
 
-			mq := strings.ToLower(strings.TrimSpace(s.mp.modelFilter))
-			var visible []int
-			for i, m := range prov.Models {
-				if (s.mp.modelScope == "enabled" && !m.Enabled) || (s.mp.modelScope == "groups" && !m.IsRoutingGroup()) {
-					continue
+			// Compact Search + Scope + Capability Filter Toolbar
+			showSearch := len(prov.Models) >= 3 || strings.TrimSpace(s.mp.modelFilter) != ""
+			showScope := len(prov.Models) >= 2
+			renderScope := func() {
+				scopeLabels := []string{
+					s.tr("All"),
+					fmt.Sprintf(s.tr("%d enabled"), enabledModels),
 				}
-				if modelCatalogMatches(mq, m.ID, m.Name, m.OwnedBy) {
-					visible = append(visible, i)
+				scopeVals := []string{"", "enabled"}
+				if groupCount > 0 {
+					scopeLabels = append(scopeLabels, fmt.Sprintf("%s (%d)", s.tr("Groups"), groupCount))
+					scopeVals = append(scopeVals, "groups")
 				}
+				activeIdx := 0
+				for si, sv := range scopeVals {
+					if s.mp.modelScope == sv {
+						activeIdx = si
+						break
+					}
+				}
+				settingsGlassSegmented(c, p, "mp-scope-"+provID, scopeLabels, activeIdx, func(nextIdx int) {
+					if nextIdx >= 0 && nextIdx < len(scopeVals) {
+						s.mp.modelScope = scopeVals[nextIdx]
+					}
+				})
 			}
 
-			renderModel := func(mIdx int, dividerBelow bool) {
-				m := prov.Models[mIdx]
-				effAgents := m.EffectiveAgents(*prov)
-				isEditing := s.mp.editingModelIdx == mIdx+1
-
-				wrap := ui.Column(c.Key(fmt.Sprintf("mp-model-wrap-%s-%d", provID, mIdx))).FillWidth()
-				if dividerBelow {
-					wrap.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-				}
-				wrap.Children(func() {
-					row := ui.Row(c.Key(fmt.Sprintf("mp-model-%s-%d", provID, mIdx))).FillWidth().
-						MinHeight(58).Padding(10, 18).Gap(12).AlignItems(ui.Center)
-					if isEditing {
-						row.Background(p.AccentSurface.Alpha(0.28))
-					}
-					row.Children(func() {
-						nebulaToggleSwitch(c, p, fmt.Sprintf("mp-m-en-%s-%d", provID, mIdx), m.Name, m.Enabled, false, func(next bool) {
-							s.settingsDraft.ModelProviders[idx].Models[mIdx].Enabled = next
-						})
-						s.mpModelIconTile(c, p, logoRT, provID+"/"+m.ID)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-								nameCol := p.Text
-								if !m.Enabled {
-									nameCol = p.TextSubtle
-								}
-								ui.Text(c, m.Name).FontSize(13).FontWeight(580).TextColor(nameCol).SingleLine().Ellipsis("…").MinWidth(0)
-								if m.IsRoutingGroup() {
-									s.mpQuietBadge(c, p, s.tr("Group"), true, false)
-								}
-								if api == domain.ProviderAPIMagpie && m.PrefersAnthropicNative() {
-									s.mpQuietBadge(c, p, "Anthropic", false, false)
-								}
-								if m.ContextWindow > 0 {
-									s.mpQuietBadge(c, p, formatModelContextBadge(logoRT, domain.ModelInfo{
-										ID:            m.ID,
-										ContextWindow: &domain.ContextWindowInfo{Default: m.ContextWindow},
-									}), false, true)
-								}
-								if m.Reasoning {
-									lbl := s.tr("Reasoning")
-									if len(m.Efforts) > 0 {
-										lbl = fmt.Sprintf("%s · %d", lbl, len(m.Efforts))
-									}
-									s.mpQuietBadge(c, p, lbl, false, false)
-								}
-								if m.InputImages {
-									s.mpQuietBadge(c, p, s.tr("Vision"), false, false)
-								}
-							})
-							ui.Text(c, provID+"/"+m.ID).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-						})
-
-						// Compact trailing controls: Agent Scope popover pill + Edit params + Remove
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-							s.mpModelAgentScopePill(
-								c, p,
-								fmt.Sprintf("%s-%d", provID, mIdx),
-								api,
-								parentAgents,
-								effAgents,
-								len(m.Agents) > 0,
-								func(rtID string) {
-									s.settingsDraft.ModelProviders[idx].Models[mIdx].Agents = toggleAgentInOverride(api, effAgents, rtID)
-								},
-								func() {
-									s.settingsDraft.ModelProviders[idx].Models[mIdx].Agents = nil
-								},
-							)
-
-							editBtn := ui.ButtonBase(c.Key(fmt.Sprintf("mp-m-ed-%s-%d", provID, mIdx))).Label(s.tr("Edit model parameters")).
-								Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if isEditing {
-								editBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.36))
-							} else if editBtn.Hovered() {
-								editBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-							} else {
-								editBtn.Border(1, ui.Transparent)
-							}
-							editBtn.Children(func() {
-								icCol := p.IconMuted
-								if isEditing {
-									icCol = p.Accent
-								}
-								ui.Icon(c, kubai.SlidersHorizontal()).FontSize(12.5).TextColor(icCol)
-							}).OnClick(func() {
-								if isEditing {
-									s.mp.editingModelIdx = 0
-								} else {
-									s.mp.editingModelIdx = mIdx + 1
-									if m.ContextWindow > 0 {
-										s.mp.editModelCtx = strconv.FormatInt(m.ContextWindow, 10)
-									} else {
-										s.mp.editModelCtx = ""
-									}
-									if m.MaxTokens > 0 {
-										s.mp.editModelMaxTok = strconv.FormatInt(m.MaxTokens, 10)
-									} else {
-										s.mp.editModelMaxTok = ""
-									}
-								}
-							})
-							overlay.Tooltip(c, editBtn, s.tr("Edit model parameters"), overlay.TooltipProps{})
-
-							rmBtn := ui.ButtonBase(c.Key(fmt.Sprintf("mp-m-rm-%s-%d", provID, mIdx))).Label(s.tr("Remove model")).
-								Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if rmBtn.Hovered() {
-								rmBtn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.30))
-							} else {
-								rmBtn.Border(1, ui.Transparent)
-							}
-							rmBtn.Children(func() {
-								icCol := p.IconMuted
-								if rmBtn.Hovered() {
-									icCol = p.Danger
-								}
-								ui.Icon(c, kubai.Trash2()).FontSize(12.5).TextColor(icCol)
-							}).OnClick(func() {
-								list := s.settingsDraft.ModelProviders[idx].Models
-								s.settingsDraft.ModelProviders[idx].Models = append(list[:mIdx], list[mIdx+1:]...)
-								if s.mp.editingModelIdx == mIdx+1 {
-									s.mp.editingModelIdx = 0
-								} else if s.mp.editingModelIdx > mIdx+1 {
-									s.mp.editingModelIdx--
-								}
-							})
-						})
+			if showSearch {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Box(c).Grow(1).MinWidth(170).Children(func() {
+						s.mpSearchBar(c, p, "mp-model-filter-"+provID, &s.mp.modelFilter, s.tr("Search models…"), 30)
 					})
-
-					if isEditing {
-						s.renderInlineModelParamEditor(c, p, idx, mIdx, narrow)
+					if showScope {
+						renderScope()
+					}
+				})
+				s.mpCapabilityFilterBar(c, p, "mp-prov-"+provID, &s.mp.capFilter, hasSpeed)
+			} else {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					s.mpCapabilityFilterBar(c, p, "mp-prov-"+provID, &s.mp.capFilter, hasSpeed)
+					if showScope {
+						ui.Spacer(c)
+						renderScope()
 					}
 				})
 			}
 
-			switch {
-			case len(visible) == 0:
-				nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching models"), "", "", nil)
-			case len(visible) <= 12:
-				ui.Column(c).FillWidth().Children(func() {
-					for vi, mIdx := range visible {
-						renderModel(mIdx, vi+1 < len(visible))
-					}
+			if len(visible) == 0 {
+				s.settingsFlatGroup(c, p, "", func() {
+					nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching models"), "", "", nil)
 				})
-			default:
-				s.mp.providerModels.Key = func(i int) any { return prov.Models[visible[i]].ID }
-				ui.List(c.Key("mp-provider-models-"+provID), &s.mp.providerModels, len(visible), func(i int) {
-					renderModel(visible[i], i+1 < len(visible))
-				}).FillWidth().Height(440)
 			}
 		})
-	})
+	}
+
+	cols := 2
+	if narrow {
+		cols = 1
+	}
+
+	renderModelCard := func(mIdx int) {
+		m := prov.Models[mIdx]
+		effAgents := m.EffectiveAgents(*prov)
+		caps := m.ResolveCapabilities(api)
+		isEditing := s.mp.editingModelIdx == mIdx+1
+
+		s.mpModelCard(c, p, mpModelCardOpts{
+			Key:         fmt.Sprintf("mp-model-%s-%d", provID, mIdx),
+			LogoRuntime: logoRT,
+			LogoModelID: provID + "/" + m.ID,
+			Name:        m.Name,
+			ModelID:     m.ID,
+			Caps:        caps,
+			Disabled:    !m.Enabled,
+			Selected:    isEditing,
+			TopRight: func() {
+				nebulaToggleSwitch(c, p, fmt.Sprintf("mp-m-en-%s-%d", provID, mIdx), m.Name, m.Enabled, false, func(next bool) {
+					s.settingsDraft.ModelProviders[idx].Models[mIdx].Enabled = next
+				})
+			},
+			FooterLeft: func() {
+				s.mpModelAgentScopePill(
+					c, p,
+					fmt.Sprintf("%s-%d", provID, mIdx),
+					api,
+					parentAgents,
+					effAgents,
+					len(m.Agents) > 0,
+					func(rtID string) {
+						s.settingsDraft.ModelProviders[idx].Models[mIdx].Agents = toggleAgentInOverride(api, effAgents, rtID)
+					},
+					func() {
+						s.settingsDraft.ModelProviders[idx].Models[mIdx].Agents = nil
+					},
+				)
+			},
+			FooterRight: func() {
+				editBtn := ui.ButtonBase(c.Key(fmt.Sprintf("mp-m-ed-%s-%d", provID, mIdx))).Label(s.tr("Edit model parameters")).
+					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+				if isEditing {
+					editBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
+				} else if editBtn.Hovered() {
+					editBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+				} else {
+					editBtn.Border(1, ui.Transparent)
+				}
+				editBtn.Children(func() {
+					icCol := p.IconMuted
+					if isEditing {
+						icCol = p.Accent
+					}
+					ui.Icon(c, kubai.SlidersHorizontal()).FontSize(12).TextColor(icCol)
+				}).OnClick(func() {
+					if isEditing {
+						s.mp.editingModelIdx = 0
+						s.mp.editingModelKey = ""
+					} else {
+						s.mp.editingModelIdx = mIdx + 1
+						s.mp.editingModelKey = provID + "\x00" + m.ID
+						if m.ContextWindow > 0 {
+							s.mp.editModelCtx = strconv.FormatInt(m.ContextWindow, 10)
+						} else {
+							s.mp.editModelCtx = ""
+						}
+						if m.MaxTokens > 0 {
+							s.mp.editModelMaxTok = strconv.FormatInt(m.MaxTokens, 10)
+						} else {
+							s.mp.editModelMaxTok = ""
+						}
+					}
+				})
+				overlay.Tooltip(c, editBtn, s.tr("Edit model parameters"), overlay.TooltipProps{})
+
+				rmBtn := ui.ButtonBase(c.Key(fmt.Sprintf("mp-m-rm-%s-%d", provID, mIdx))).Label(s.tr("Remove model")).
+					Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+				if rmBtn.Hovered() {
+					rmBtn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.30))
+				} else {
+					rmBtn.Border(1, ui.Transparent)
+				}
+				rmBtn.Children(func() {
+					icCol := p.IconMuted
+					if rmBtn.Hovered() {
+						icCol = p.Danger
+					}
+					ui.Icon(c, kubai.Trash2()).FontSize(12).TextColor(icCol)
+				}).OnClick(func() {
+					list := s.settingsDraft.ModelProviders[idx].Models
+					s.settingsDraft.ModelProviders[idx].Models = append(list[:mIdx], list[mIdx+1:]...)
+					if s.mp.editingModelIdx == mIdx+1 {
+						s.mp.editingModelIdx = 0
+						s.mp.editingModelKey = ""
+					} else if s.mp.editingModelIdx > mIdx+1 {
+						s.mp.editingModelIdx--
+					}
+				})
+				overlay.Tooltip(c, rmBtn, s.tr("Remove model"), overlay.TooltipProps{})
+			},
+		})
+	}
+
+	rowCount := (len(visible) + cols - 1) / cols
+	renderCardRow := func(rowIdx int) {
+		start := rowIdx * cols
+		end := min(start+cols, len(visible))
+		editedInRow := -1
+		ui.Column(c.Key(fmt.Sprintf("mp-prov-row-%s-%d", provID, rowIdx))).FillWidth().Gap(10).Padding(0, 0, 10, 0).Children(func() {
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
+				for vi := start; vi < end; vi++ {
+					mIdx := visible[vi]
+					if s.mp.editingModelIdx == mIdx+1 {
+						editedInRow = mIdx
+					}
+					renderModelCard(mIdx)
+				}
+				for pad := end - start; pad < cols; pad++ {
+					mpModelCardGridPlaceholder(c)
+				}
+			})
+			if editedInRow >= 0 && editedInRow < len(prov.Models) {
+				s.renderInlineModelParamEditor(c, p, idx, editedInRow, narrow)
+			}
+		})
+	}
+
+	if narrow {
+		renderModelsHeader()
+		for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+			renderCardRow(rowIdx)
+		}
+		return
+	}
+
+	// Desktop: unified full-height virtualized list (Hero + Config + Cards) filling 100% of modal height.
+	totalItems := 1 + rowCount
+	s.mp.providerModels.Key = func(i int) any {
+		if i == 0 {
+			return "__prov_hdr__" + provID
+		}
+		start := (i - 1) * cols
+		if start < len(visible) {
+			return prov.Models[visible[start]].ID
+		}
+		return i
+	}
+	ui.List(c.Key("mp-provider-models-"+provID), &s.mp.providerModels, totalItems, func(i int) {
+		if i == 0 {
+			renderModelsHeader()
+			return
+		}
+		renderCardRow(i - 1)
+	}).FillWidth().Grow(1).MinHeight(0)
 }
 
 func (s *desktop) renderInlineModelParamEditor(c *ui.Context, p palette, provIdx, mIdx int, narrow bool) {
 	prov := &s.settingsDraft.ModelProviders[provIdx]
 	m := &prov.Models[mIdx]
 	keyBase := fmt.Sprintf("mp-medit-%s-%d", prov.ID, mIdx)
-
-	padLeft := float32(60)
-	if narrow {
-		padLeft = 18
+	modelKey := prov.ID + "\x00" + m.ID
+	if s.mp.editingModelKey != modelKey {
+		s.mp.editingModelKey = modelKey
+		if m.ContextWindow > 0 {
+			s.mp.editModelCtx = strconv.FormatInt(m.ContextWindow, 10)
+		} else {
+			s.mp.editModelCtx = ""
+		}
+		if m.MaxTokens > 0 {
+			s.mp.editModelMaxTok = strconv.FormatInt(m.MaxTokens, 10)
+		} else {
+			s.mp.editModelMaxTok = ""
+		}
 	}
-	ui.Column(c.Key(keyBase)).FillWidth().Padding(12, 18, 14, padLeft).Gap(10).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Background(settingsGlassTint(p, 0.30, 0.24)).Children(func() {
+
+	ui.Column(c.Key(keyBase)).FillWidth().Padding(13, 16).Gap(10).Radius(12).
+		Material(settingsGlassCardMaterial(p)).Border(1, p.Accent.Alpha(0.40)).
+		Shadow(0, 4, 16, 0, p.Accent.Alpha(0.10)).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Icon(c, kubai.SlidersHorizontal()).FontSize(13).TextColor(p.Accent).Shrink(0)
+			ui.Text(c, fmt.Sprintf("%s · %s", s.tr("Edit model capabilities"), m.ID)).
+				FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+			settingsGlassButton(c, p, keyBase+"-done", s.tr("Done"), kubai.Check(), true, false, false, func() {
+				s.mp.editingModelIdx = 0
+				s.mp.editingModelKey = ""
+			})
+		})
+
 		nameField := func() {
 			ui.Column(c).Grow(2).MinWidth(140).Gap(4).Children(func() {
 				ui.Text(c, s.tr("Display name")).FontSize(11).FontWeight(560).TextColor(p.TextSubtle)
@@ -993,12 +1076,17 @@ func (s *desktop) renderInlineModelParamEditor(c *ui.Context, p palette, provIdx
 			})
 		}
 
-		// Vision + Reasoning + Effort levels
+		// Capability toggles: Vision + Tool Calling + Reasoning + Effort levels
 		ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			s.renderSmallTogglePill(c, p, keyBase+"-vis", s.tr("Vision"), m.InputImages, func() {
+			s.renderSmallIconTogglePill(c, p, keyBase+"-vis", s.tr("Vision"), kubai.Eye(), m.InputImages, func() {
 				m.InputImages = !m.InputImages
 			})
-			s.renderSmallTogglePill(c, p, keyBase+"-rs", s.tr("Reasoning"), m.Reasoning, func() {
+			toolsOn := m.SupportsToolCalling()
+			s.renderSmallIconTogglePill(c, p, keyBase+"-tools", s.tr("Tool calling"), kubai.Wrench(), toolsOn, func() {
+				next := !toolsOn
+				m.ToolCalling = &next
+			})
+			s.renderSmallIconTogglePill(c, p, keyBase+"-rs", s.tr("Reasoning"), kubai.Brain(), m.Reasoning, func() {
 				m.Reasoning = !m.Reasoning
 				if !m.Reasoning {
 					m.Efforts = nil
@@ -1027,7 +1115,8 @@ func (s *desktop) renderInlineModelParamEditor(c *ui.Context, p palette, provIdx
 
 func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 	prov := &s.settingsDraft.ModelProviders[idx]
-	logoRT := firstLogoRuntimeForProvider(domain.NormalizeCustomProviderAgents(prov.API, prov.Agents))
+	api := domain.NormalizeProviderAPI(prov.API)
+	logoRT := firstLogoRuntimeForProvider(domain.NormalizeCustomProviderAgents(api, prov.Agents))
 	existing := make(map[string]bool, len(prov.Models))
 	for _, m := range prov.Models {
 		existing[strings.ToLower(m.ID)] = true
@@ -1040,9 +1129,8 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 		}
 	}
 
-	ui.Column(c.Key("mp-fetched-drawer")).FillWidth().Padding(14, 18).Gap(10).
-		Background(p.AccentSurface.Alpha(0.28)).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+	ui.Column(c.Key("mp-fetched-drawer")).FillWidth().Padding(13, 15).Gap(10).Radius(14).
+		Background(p.AccentSurface.Alpha(0.32)).Border(1, p.Accent.Alpha(0.35)).Children(func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Text(c, fmt.Sprintf(s.tr("Fetched %d models"), len(s.mp.fetched))).
 				FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
@@ -1073,10 +1161,11 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 
 		ui.Column(c).FillWidth().Radius(10).Clip().
 			Background(settingsGlassTint(p, 0.56, 0.42)).Border(1, p.BorderSubtle).Children(func() {
-			const rowH float32 = 48
+			const rowH float32 = 56
 			s.mp.fetchedList.Key = func(i int) any { return visible[i].ID }
 			ui.List(c.Key("mp-fetched-scroll"), &s.mp.fetchedList, len(visible), func(i int) {
 				fm := visible[i]
+				caps := fm.ResolveCapabilities(api)
 				added := existing[strings.ToLower(fm.ID)]
 				row := ui.Row(c.Key("mp-fm-"+fm.ID)).FillWidth().Height(rowH).Padding(0, 12).Gap(10).AlignItems(ui.Center)
 				if i+1 < len(visible) {
@@ -1084,24 +1173,13 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 				}
 				row.Children(func() {
 					modelLogo(c, logoRT, prov.ID+"/"+fm.ID, 15)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, fm.Name).FontSize(12.5).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-							if fm.IsRoutingGroup() {
-								s.mpQuietBadge(c, p, s.tr("Group"), true, false)
-							}
-							if fm.ContextWindow > 0 {
-								s.mpQuietBadge(c, p, formatModelContextBadge(logoRT, domain.ModelInfo{
-									ID:            fm.ID,
-									ContextWindow: &domain.ContextWindowInfo{Default: fm.ContextWindow},
-								}), false, true)
-							}
+							ui.Text(c, fm.Name).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+							ui.Text(c, fm.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 						})
-						ui.Text(c, fm.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						s.mpModelCapabilityBadges(c, p, caps)
 					})
-					if fm.Reasoning {
-						s.mpQuietBadge(c, p, s.tr("Reasoning"), false, false)
-					}
 					lbl := "+ " + s.tr("Add")
 					if added {
 						lbl = "✓ " + s.tr("Added")
@@ -1134,7 +1212,7 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 						}
 					})
 				})
-			}).FillWidth().Height(min(240, float32(len(visible))*rowH))
+			}).FillWidth().Height(min(260, float32(len(visible))*rowH))
 		})
 	})
 }

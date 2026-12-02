@@ -57,6 +57,7 @@ func demoDesktop() *desktop {
 		probes: map[string]agent.Info{
 			"codex": {
 				Available: true, Version: "codex-cli 0.171.0", Path: `C:\Users\dev\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe`, Diagnostic: "The app-server handshake passed.",
+				Account: &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro", Email: "dev@example.com"},
 				Models: []domain.ModelInfo{
 					{
 						ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol", IsDefault: true, DefaultEffort: domain.EffortMax,
@@ -99,6 +100,7 @@ func demoDesktop() *desktop {
 			},
 			"claude": {
 				Available: true, Version: "2.1.328 (Claude Code)", Path: `C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode\claude.exe`, Diagnostic: "CLI detected. Supports supervised plan, auto-accept edits, auto, and full-access modes.",
+				Account: &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Max", Email: "dev@anthropic-team.io"},
 				Models: []domain.ModelInfo{
 					{ID: "opus", Name: "Claude Opus 5.5", ResolvedID: "claude-opus-5-5", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh, domain.EffortMax}},
 					{ID: "claude-fable-5[1m]", Name: "Claude Fable 5", ResolvedID: "claude-fable-5", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh, domain.EffortMax}},
@@ -299,7 +301,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if tt.HasText("claude-sonnet-4-6") || tt.HasText("gpt-5.4") {
 			t.Fatal("empty probe must never fall back to mock models")
 		}
-		if !tt.HasText("暂无可用模型") || !tt.HasText("重新检测") {
+		if !tt.HasText("暂无已连接的模型供应商") || !tt.HasText("重新检测") {
 			t.Fatal("empty probe should render empty state with Re-detect button")
 		}
 	})
@@ -663,7 +665,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 			t.Fatalf("live intermediate steps should stay collapsed by default, got texts=%v", tt.Texts())
 		}
 		// Expand the 5-tool segment on demand to verify flat Codex-style tool list (no nested ExploreGroup).
-		v.expanded["work-hdr/run-1"] = true
+		v.expanded[workSegmentKey("run-1", 0)] = true
 		tt.Frame()
 		if !tt.HasText("已读取 axios.ts") || !tt.HasText("已对“usePolling|fetchSheet”进行搜索") ||
 			!tt.HasText("已列出 views/iteration 中的文件") || !tt.HasText("Command failed (python3") {
@@ -1421,7 +1423,7 @@ func TestToolCardMultiLineAndLightbulbIcon(t *testing.T) {
 		},
 	}
 	// Pre-expand live work bar, group, and both multi-line tools to inspect unified terminal cards & labels
-	v.expanded["work-hdr/run-ml"] = true
+	v.expanded[workSegmentKey("run-ml", 0)] = true
 	v.expanded["ml/t1/group"] = true
 	v.expanded["ml/t1"] = true
 	v.expanded["ml/t2"] = true
@@ -2376,7 +2378,7 @@ func TestSubagentDisplayCards(t *testing.T) {
 	}
 
 	// Expand live work bar: compact subagent group appears seamlessly inside the turn trace with zero divider line.
-	v.expanded["work-hdr/run-live-sub"] = true
+	v.expanded[workSegmentKey("run-live-sub", 0)] = true
 	tt.Frame()
 	if !tt.HasText("深度扫描拦截器与会话状态") || !tt.HasText("Explore") || !tt.HasText("端到端回归测试执行") {
 		t.Fatal("expected compact subagent group rows inside expanded live turn trace")
@@ -2438,7 +2440,7 @@ func TestCodexSubAgentMojibakeRepairAndNoOverviewCard(t *testing.T) {
 	}
 
 	// Expand live work bar, shell command group/row, and Codex subagent card.
-	v.expanded["work-hdr/run-codex-sub"] = true
+	v.expanded[workSegmentKey("run-codex-sub", 0)] = true
 	v.expanded["c1/ps-mojibake/group"] = true
 	v.expanded["c1/ps-mojibake"] = true
 	v.expanded["sub:c1/codex-sub"] = true
@@ -2556,7 +2558,7 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	}
 	v.expanded["work-hdr/run-edit-done"] = true
 	v.expanded["work-seg/run-edit-done/0"] = true
-	v.expanded["work-hdr/run-edit-live"] = true
+	v.expanded[workSegmentKey("run-edit-live", 0)] = true
 	v.expanded["e2/live-fc/group"] = true
 
 	tt := ui.NewTester(s.view, 1180, 860)

@@ -364,10 +364,14 @@ func (a Adapter) ProbeWith(parent context.Context, cfg domain.RuntimeConfig) age
 	if hasDefaults {
 		models = ApplyConfigDefaults(models, cfgDefaults)
 	}
-	info.Models = models
 	info.Commands = agent.DiscoverRuntimeCommands("codex", "", skills)
 
 	info.Account, info.Quota, info.Diagnostic = probeCodexAccountAndQuota(ctx, rpc, env)
+	if (info.Account != nil && !info.Account.LoggedIn) ||
+		(info.Account == nil && strings.Contains(info.Diagnostic, "Sign in")) {
+		models = nil
+	}
+	info.Models = models
 
 	verWg.Wait()
 	if verErr != nil {

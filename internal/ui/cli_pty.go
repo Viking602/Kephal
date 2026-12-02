@@ -82,13 +82,14 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 	pv.attachCancel = attachCancel
 	pv.issue = ""
 	token := domain.ID()
+	colors := s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors()
 	go func() {
 		params := func(control app.TerminalControl) any {
 			return app.CLITerminalPTYParams{BlockID: blockID, Attachment: token, TerminalControl: control}
 		}
 		var view *nativeTerminalView
 		var err error
-		view, err = s.attachNativeTerminal(attachCtx, "tern.pty.", params, func() {
+		view, err = s.attachNativeTerminal(attachCtx, "tern.pty.", colors, params, func() {
 			s.post(func() {
 				if pv.term == view && s.workbench.cliPTYs[blockID] == pv {
 					s.releaseCLIBuiltinPTY(blockID)

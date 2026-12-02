@@ -304,6 +304,8 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		return a.db.UsageStats(ctx, time.Now())
 	case "runtime.install.status":
 		return a.installStatus(), nil
+	case "runtime.auth.status":
+		return a.authStatus(), nil
 	case "files", "file", "changes", "diff":
 		return a.workspace(ctx, req)
 	case "artifact":

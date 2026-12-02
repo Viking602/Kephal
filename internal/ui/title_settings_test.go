@@ -14,6 +14,7 @@ func seedTitlePickerProbes() map[string]agent.Info {
 	return map[string]agent.Info{
 		"codex": {
 			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro"},
 			Models: []domain.ModelInfo{
 				{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}},
 				{ID: "gpt-5-mini", Name: "GPT-5 Mini", Description: "Fast lightweight coding model"},
@@ -21,6 +22,7 @@ func seedTitlePickerProbes() map[string]agent.Info {
 		},
 		"claude": {
 			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Max"},
 			Models: []domain.ModelInfo{
 				{ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortHigh}},
 				{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", Description: "Fast and compact"},
@@ -28,6 +30,7 @@ func seedTitlePickerProbes() map[string]agent.Info {
 		},
 		"agy": {
 			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google"},
 			Models: []domain.ModelInfo{
 				{ID: "agy-orchestrator", Name: "AGY Orchestrator", Description: "Dual-model planner & executor"},
 				{ID: "gemini-3-pro", Name: "Gemini 3 Pro", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortHigh}},

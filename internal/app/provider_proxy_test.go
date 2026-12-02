@@ -441,3 +441,126 @@ func TestProviderProxyDimTierInjection(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authPath := filepath.Join(codexDir, "auth.json")
+	writeAuth := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(authPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAuth(`{"auth_mode":"chatgpt","tokens":{"access_token":"tok_oauth_1","refresh_token":"rt_1","account_id":"acct_42"}}`)
+
+	var (
+		mu          sync.Mutex
+		gotPath     string
+		gotAuth     string
+		gotAcct     string
+		gotBeta     string
+		gotBody     map[string]any
+		leakedProxy bool
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotAcct = r.Header.Get("chatgpt-account-id")
+		gotBeta = r.Header.Get("OpenAI-Beta")
+		gotBody = doc
+		if r.Header.Get(proxyTokenHeader) != "" {
+			leakedProxy = true
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+	}))
+	defer upstream.Close()
+
+	settings := domain.DefaultRuntimeSettings()
+	px, err := newProviderProxy(func() domain.RuntimeSettings { return settings.Clone() }, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+	px.codexOAuthUpstream = upstream.URL
+	px.codexAPIUpstream = upstream.URL + "/v1"
+
+	// 1. ChatGPT OAuth mode: /_vortex/codex-responses/tier/priority/responses
+	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-responses/tier/priority/responses",
+		strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"max_output_tokens":4096,"input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(proxyTokenHeader, px.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 in OAuth mode, got %d", resp.StatusCode)
+	}
+	if gotPath != "/codex/responses" || gotAuth != "Bearer tok_oauth_1" || gotAcct != "acct_42" || gotBeta != "responses=experimental" || leakedProxy {
+		t.Fatalf("unexpected OAuth forwarding: path=%q auth=%q acct=%q beta=%q leaked=%v", gotPath, gotAuth, gotAcct, gotBeta, leakedProxy)
+	}
+	if gotBody["store"] != false || gotBody["service_tier"] != "priority" {
+		t.Fatalf("expected store=false and service_tier=priority, got %#v", gotBody)
+	}
+	if _, hasMax := gotBody["max_output_tokens"]; hasMax {
+		t.Fatalf("expected max_output_tokens stripped for ChatGPT Codex backend, got %#v", gotBody)
+	}
+	if _, hasInstr := gotBody["instructions"]; !hasInstr {
+		t.Fatalf("expected instructions field guaranteed for ChatGPT Codex backend, got %#v", gotBody)
+	}
+
+	// 2. OpenAI API Key mode: forwards to /v1/responses with Bearer sk-...
+	writeAuth(`{"OPENAI_API_KEY":"sk-openai-direct"}`)
+	req2, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-responses/responses",
+		strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set(proxyTokenHeader, px.Token())
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 in API key mode, got %d", resp2.StatusCode)
+	}
+	if gotPath != "/v1/responses" || gotAuth != "Bearer sk-openai-direct" {
+		t.Fatalf("unexpected API key forwarding: path=%q auth=%q", gotPath, gotAuth)
+	}
+
+	// 3. Disabled sync setting rejects with 403 Forbidden.
+	off := false
+	settings.BridgeCodexToPi = &off
+	req3, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-responses/responses",
+		strings.NewReader(`{"model":"gpt-6.2-sol","input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req3.Header.Set(proxyTokenHeader, px.Token())
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when sync disabled, got %d", resp3.StatusCode)
+	}
+}

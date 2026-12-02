@@ -35,12 +35,48 @@ func nebulaDemoDesktop(appearance string) *desktop {
 		Name:      "AGY",
 		Available: true,
 		Version:   "1.5.13",
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "dev@google.com"},
 		Models: []domain.ModelInfo{
 			{ID: "gemini-4-neon", Name: "Gemini 4 Neon", IsDefault: true, DefaultEffort: domain.EffortHigh, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}},
 			{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon", DefaultEffort: domain.EffortMedium, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}},
 		},
 	}
 	return s
+}
+
+func TestNewSessionSendsDisplayedServiceTier(t *testing.T) {
+	for _, tc := range []struct {
+		model                  string
+		runtime, project, want domain.ServiceTier
+	}{
+		{"gpt-6.2-astra", domain.TierUltrafast, domain.TierDefault, domain.TierStandard},
+		{"gpt-6.2-astra", domain.TierFast, domain.TierDefault, domain.TierFast},
+		{"gpt-6.2-sol", domain.TierUltrafast, domain.TierDefault, domain.TierUltrafast},
+		{"gpt-6.2-sol", domain.TierUltrafast, domain.TierStandard, domain.TierStandard},
+		{"gpt-6.2-sol", domain.TierDefault, domain.TierDefault, domain.TierUltrafast},
+	} {
+		t.Run(tc.model+"/"+string(tc.runtime)+"/"+string(tc.project), func(t *testing.T) {
+			s := demoDesktop()
+			cfg := s.runtimeSettings.ConfigFor("codex")
+			cfg.ServiceTier = tc.runtime
+			s.runtimeSettings.Runtimes["codex"] = cfg
+			s.snapshot.Projects[0].DefaultServiceTier = tc.project
+			s.prefs.LastRuntime, s.prefs.LastModel = "codex", tc.model
+			s.openNew()
+			tt := ui.NewTester(s.view, 1360, 860)
+			tt.Frame()
+			label := s.tr("Speed tier") + " · " + s.speedTierLabel(tc.want)
+			if _, ok := tt.AccessByRole(ui.RoleButton, label); !ok {
+				t.Fatalf("missing speed button %q", label)
+			}
+			s.newDraft = "hello"
+			s.sendNewSession()
+			th, ok := s.current()
+			if !ok || th.Model != tc.model || th.ServiceTier != tc.want {
+				t.Fatalf("created model %q, tier %q; want %q, %q", th.Model, th.ServiceTier, tc.model, tc.want)
+			}
+		})
+	}
 }
 
 func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
@@ -55,7 +91,7 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			tt.Frame()
 
 			capBtn, okCap := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol 高")
-			searchIn, okSearch := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
+			searchIn, okSearch := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
 			slider, okSlider := tt.AccessByRole(ui.RoleSlider, "思考等级")
 			allBtn, okAll := tt.AccessByRole(ui.RoleButton, "全部模型")
 			if !okCap || !okSearch || !okSlider || !okAll {
@@ -75,10 +111,11 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			baseSliderY := slider.Bounds.Y
 			baseSpan := baseSliderY - baseSearchY
 
-			// Verify strictly fixed panel geometry across All, Frequent, Claude, AGY, and empty search (R-19).
+			// Verify strictly fixed panel geometry across All, Frequent, OpenAI (Codex), Claude, AGY, and empty search (R-19).
 			for _, tab := range []struct{ label, id string }{
 				{"全部模型", ""},
 				{"常用", "frequent"},
+				{"OpenAI (Codex)", "codex"},
 				{"Claude Code", "claude"},
 				{"AGY", "agy"},
 			} {
@@ -88,7 +125,7 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 				if s.modelProviderTab != tab.id {
 					t.Fatalf("click %q selected tab %q, want %q", tab.label, s.modelProviderTab, tab.id)
 				}
-				s2, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
+				s2, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
 				sl2, ok2 := tt.AccessByRole(ui.RoleSlider, "思考等级")
 				if !ok1 || !ok2 {
 					t.Fatalf("tab %q missing search/slider", tab.label)
@@ -102,7 +139,7 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			// Empty search keeps identical vertical span.
 			s.modelSearch = "zz-no-match-999"
 			tt.Frame()
-			s3, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索 agent 或模型")
+			s3, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
 			sl3, ok2 := tt.AccessByRole(ui.RoleSlider, "思考等级")
 			if !ok1 || !ok2 || math.Abs(float64((sl3.Bounds.Y-s3.Bounds.Y)-baseSpan)) > 0.5 {
 				t.Fatalf("empty search changed fixed panel height")
@@ -169,9 +206,9 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	}
 
 	// 4. Switching back to Codex GPT-6.2-Sol restores saved Ultra from Thread.ModelEfforts (Rule ①, R-31)!
-	codexBtn, okCodex := tt.AccessByRole(ui.RoleButton, "Codex")
+	codexBtn, okCodex := tt.AccessByRole(ui.RoleButton, "OpenAI (Codex)")
 	if !okCodex {
-		t.Fatal("missing Codex rail button")
+		t.Fatal("missing OpenAI (Codex) rail button")
 	}
 	tt.ClickAt(codexBtn.Bounds.X+codexBtn.Bounds.W/2, codexBtn.Bounds.Y+codexBtn.Bounds.H/2)
 	tt.Frame()
@@ -194,57 +231,241 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	}
 }
 
-func TestNebulaModelPickerSearchUninstalledAndManagement(t *testing.T) {
-	s := nebulaDemoDesktop("light")
-	// Mark AGY uninstalled to verify install card (R-26).
-	s.probes["agy"] = agent.Info{Name: "AGY", Available: false, Diagnostic: "AGY not found"}
-	s.modelPopOpen = true
-	s.modelProviderTab = "codex"
+func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
+	for _, appearance := range []string{"dark", "light"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := nebulaDemoDesktop(appearance)
+			// Simulate the exact user scenario: Claude Code CLI is installed, returns static aliases,
+			// but is NOT logged in (Account.LoggedIn == false). It must NEVER show up in the picker!
+			claude := s.probes["claude"]
+			claude.Available = true
+			claude.Account = &agent.AccountInfo{LoggedIn: false, AuthMethod: "none"}
+			s.probes["claude"] = claude
 
-	tt := ui.NewTester(s.view, 1360, 860)
-	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	tt.Frame()
+			// Add Pi (with bridged Codex model + shared DeepSeek) and DimAgent (shared DeepSeek).
+			ds := domain.CustomModelProvider{
+				ID:      "deepseek",
+				Name:    "DeepSeek",
+				API:     domain.ProviderAPIOpenAICompletions,
+				BaseURL: "https://api.deepseek.com/v1",
+				APIKey:  "sk-test",
+				Enabled: true,
+				Agents:  []string{"codex", "pi", "dim"},
+				Models: []domain.CustomModelEntry{
+					{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, ContextWindow: 128_000},
+				},
+			}
+			s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{ds}
+			codexInfo := s.probes["codex"]
+			codexInfo.Models = append(codexInfo.Models, domain.ModelInfo{
+				ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat",
+			})
+			s.probes["codex"] = codexInfo
+			s.probes["pi"] = agent.Info{
+				Name:      "Pi",
+				Available: true,
+				Models: []domain.ModelInfo{
+					{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh, domain.EffortMax, domain.EffortUltra}},
+					{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat"},
+				},
+			}
+			s.probes["dim"] = agent.Info{
+				Name:      "DimAgent",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: false},
+				Models: []domain.ModelInfo{
+					{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh, domain.EffortMax, domain.EffortUltra}},
+					{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat"},
+				},
+			}
 
-	// 1. Unified search matches agent AND models simultaneously while keeping bottom deck on committed Codex model (R-25).
-	s.modelSearch = "claude"
-	tt.Frame()
-	if !tt.HasText("Claude Code") || !tt.HasText("Claude Opus 5.5") || !tt.HasText("GPT-6.2-Sol") {
-		t.Fatalf("unified search for 'claude' should show matching agent + models while keeping committed Codex deck")
-	}
-	s.modelSearch = ""
-	tt.Frame()
+			s.modelPopOpen = true
+			s.modelProviderTab = "" // Cindy-style All Models view (deduplicated by real provider)
 
-	// 2. Uninstalled agent shows install card on the right (R-26).
-	if err := tt.Click("AGY"); err != nil {
-		t.Fatalf("click uninstalled AGY rail button: %v", err)
-	}
-	if !tt.HasText("安装 AGY") {
-		t.Fatalf("uninstalled agent should show '安装 AGY' install card (R-26), texts=%v", tt.Texts())
-	}
+			tt := ui.NewTester(s.view, 1360, 860)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
 
-	// 3. ⋯ agent menu opens inside panel and supports Pin / Hide (R-27).
-	if err := tt.Click("Claude Code"); err != nil {
-		t.Fatalf("click Claude Code rail: %v", err)
-	}
-	if err := tt.Click("更多操作"); err != nil {
-		t.Fatalf("click ⋯ more actions button: %v", err)
-	}
-	if s.modelAgentMenuRT != "claude" || !tt.HasText("置顶到常用") || !tt.HasText("在竖栏隐藏") {
-		t.Fatalf("⋯ agent menu did not open with Pin/Hide/Settings items, menuRT=%q", s.modelAgentMenuRT)
-	}
-	if err := tt.Click("★ 置顶到常用"); err != nil {
-		t.Fatalf("click Pin to favorites: %v", err)
-	}
-	if !s.isAgentPinned("claude") {
-		t.Fatal("expected claude to be pinned in prefs.PinnedAgents (R-27)")
-	}
+			// 1. Unlogged-in Claude Code & unlogged-in DimAgent OAuth MUST NOT appear on rail!
+			if _, ok := tt.AccessByRole(ui.RoleButton, "Claude Code"); ok {
+				t.Fatal("unlogged-in Claude Code must NOT appear on picker left rail")
+			}
+			if _, ok := tt.AccessByRole(ui.RoleButton, "DimAgent"); ok {
+				t.Fatal("unlogged-in DimAgent OAuth must NOT appear on picker left rail")
+			}
+			if tt.HasText("Claude Opus 5.5") || tt.HasText("Claude Sonnet 5.5") || tt.HasText("Claude Haiku 5.5") {
+				t.Fatalf("unlogged-in Claude Code static models must NOT appear in picker; texts=%v", tt.Texts())
+			}
 
-	// 4. ＋ opens Manage Agents overlay inside panel (R-27).
-	if err := tt.Click("管理 agent"); err != nil {
-		t.Fatalf("click ＋ manage agents button: %v", err)
-	}
-	if !s.modelManageOpen || !tt.HasText("管理 agent") {
-		t.Fatalf("Manage Agents overlay did not open (open=%v)", s.modelManageOpen)
+			// 2. Deduplicated models grouped by real provider: OpenAI (Codex), AGY, DeepSeek.
+			for _, want := range []string{"OpenAI (Codex)", "GPT-6.2-Sol", "AGY", "Gemini 4 Neon", "DeepSeek", "DeepSeek V3", "执行 Agent"} {
+				if !tt.HasText(want) {
+					t.Fatalf("missing expected Cindy picker item %q; texts=%v", want, tt.Texts())
+				}
+			}
+
+			// 3. Codex model (GPT-6.2-Sol) allows switching Execution Agent: Codex <-> Pi <-> DimAgent right in bottom deck!
+			piSwitchBtn, okPi := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi")
+			if !okPi {
+				t.Fatalf("expected Codex GPT-6.2-Sol bottom deck to offer Pi agent switch; texts=%v", tt.Texts())
+			}
+			dimCodexBtn, okDimCodex := tt.AccessByRole(ui.RoleButton, "执行 Agent · DimAgent")
+			if !okDimCodex {
+				t.Fatalf("expected Codex GPT-6.2-Sol bottom deck to offer DimAgent switch (OpenAI Responses runtime); texts=%v", tt.Texts())
+			}
+			saveShotIfRequested(t, "picker-cindy-codex-all-agents-"+appearance, tt.Image())
+
+			tt.ClickAt(piSwitchBtn.Bounds.X+piSwitchBtn.Bounds.W/2, piSwitchBtn.Bounds.Y+piSwitchBtn.Bounds.H/2)
+			tt.Frame()
+			cur, _ := s.current()
+			if cur.Runtime != "pi" || cur.Model != "openai-codex/gpt-6.2-sol" {
+				t.Fatalf("clicking Pi agent pill should switch to pi/openai-codex/gpt-6.2-sol, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+
+			dimCodexBtn, okDimCodex = tt.AccessByRole(ui.RoleButton, "执行 Agent · DimAgent")
+			if !okDimCodex {
+				t.Fatal("expected DimAgent switch pill after switching GPT-6.2-Sol to Pi")
+			}
+			tt.ClickAt(dimCodexBtn.Bounds.X+dimCodexBtn.Bounds.W/2, dimCodexBtn.Bounds.Y+dimCodexBtn.Bounds.H/2)
+			tt.Frame()
+			cur, _ = s.current()
+			if cur.Runtime != "dim" || cur.Model != "openai-codex/gpt-6.2-sol" {
+				t.Fatalf("clicking DimAgent pill should switch to dim/openai-codex/gpt-6.2-sol, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+
+			codexSwitchBtn, okCodex := tt.AccessByRole(ui.RoleButton, "执行 Agent · Codex")
+			if !okCodex {
+				t.Fatal("expected Codex agent switch pill after switching to DimAgent")
+			}
+			tt.ClickAt(codexSwitchBtn.Bounds.X+codexSwitchBtn.Bounds.W/2, codexSwitchBtn.Bounds.Y+codexSwitchBtn.Bounds.H/2)
+			tt.Frame()
+			cur, _ = s.current()
+			if cur.Runtime != "codex" || cur.Model != "gpt-6.2-sol" {
+				t.Fatalf("clicking Codex agent pill should switch back to codex/gpt-6.2-sol, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+
+			// 4. Custom provider model (DeepSeek V3) is switchable across Codex / Pi / DimAgent (NEVER AGY!).
+			if err := tt.Click("DeepSeek"); err != nil {
+				t.Fatalf("click DeepSeek provider rail button: %v", err)
+			}
+			if err := tt.Click("DeepSeek V3"); err != nil {
+				t.Fatalf("select DeepSeek V3: %v", err)
+			}
+			cur, _ = s.current()
+			if cur.Runtime != "codex" || cur.Model != "deepseek/deepseek-chat" {
+				t.Fatalf("selecting DeepSeek V3 from Codex should keep Codex, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+			if _, hasAGY := tt.AccessByRole(ui.RoleButton, "执行 Agent · AGY"); hasAGY {
+				t.Fatal("custom provider model must NEVER offer AGY as execution agent")
+			}
+			dimSwitchBtn, okDim := tt.AccessByRole(ui.RoleButton, "执行 Agent · DimAgent")
+			if !okDim {
+				t.Fatalf("expected DeepSeek V3 bottom deck to offer DimAgent switch; texts=%v", tt.Texts())
+			}
+			tt.ClickAt(dimSwitchBtn.Bounds.X+dimSwitchBtn.Bounds.W/2, dimSwitchBtn.Bounds.Y+dimSwitchBtn.Bounds.H/2)
+			tt.Frame()
+			cur, _ = s.current()
+			if cur.Runtime != "dim" || cur.Model != "deepseek/deepseek-chat" {
+				t.Fatalf("clicking DimAgent pill should switch to dim/deepseek/deepseek-chat, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+
+			// 5. AGY model (Gemini 4 Neon) auto-switches to AGY and strictly locks to AGY client ONLY!
+			if err := tt.Click("AGY"); err != nil {
+				t.Fatalf("click AGY provider rail button: %v", err)
+			}
+			if err := tt.Click("Gemini 4 Neon"); err != nil {
+				t.Fatalf("select Gemini 4 Neon: %v", err)
+			}
+			cur, _ = s.current()
+			if cur.Runtime != "agy" || cur.Model != "gemini-4-neon" {
+				t.Fatalf("selecting AGY model should switch to agy/gemini-4-neon, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+			if !tt.HasText("仅限 AGY 客户端") {
+				t.Fatalf("AGY model must show client-only restriction; texts=%v", tt.Texts())
+			}
+			if _, hasCodex := tt.AccessByRole(ui.RoleButton, "执行 Agent · Codex"); hasCodex {
+				t.Fatal("AGY model must NOT offer Codex in Execution Agent switcher")
+			}
+			if _, hasPi := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi"); hasPi {
+				t.Fatal("AGY model must NOT offer Pi in Execution Agent switcher")
+			}
+			if appearance == "dark" {
+				saveShotIfRequested(t, "picker-cindy-agy-locked-dark", tt.Image())
+			}
+
+			// 6. Once Claude Code logs in, its OAuth models appear and strictly lock to Claude Code client ONLY!
+			claude.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Max"}
+			s.probes["claude"] = claude
+			tt.Frame()
+			if err := tt.Click("Claude Code"); err != nil {
+				t.Fatalf("logged-in Claude Code should appear on left rail: %v", err)
+			}
+			if err := tt.Click("Claude Opus 5.5"); err != nil {
+				t.Fatalf("select Claude Opus 5.5: %v", err)
+			}
+			cur, _ = s.current()
+			if cur.Runtime != "claude" || cur.Model != "opus" {
+				t.Fatalf("selecting Claude OAuth model should switch to claude/opus, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+			if !tt.HasText("仅限 Claude Code 客户端") {
+				t.Fatalf("Claude OAuth model must show client-only restriction; texts=%v", tt.Texts())
+			}
+			if _, hasCodex := tt.AccessByRole(ui.RoleButton, "执行 Agent · Codex"); hasCodex {
+				t.Fatal("Claude OAuth model must NOT offer Codex in Execution Agent switcher")
+			}
+			if appearance == "light" {
+				saveShotIfRequested(t, "picker-cindy-claude-locked-light", tt.Image())
+			}
+
+			// 6b. Once DimAgent OAuth logs in, its own Dim native OAuth models appear under DimAgent
+			//     and strictly lock to DimAgent ONLY (never offering Codex/Pi/Claude/AGY, and never
+			//     duplicating bridged openai-codex/* models inside DimAgent's OAuth group).
+			dimInfo := s.probes["dim"]
+			dimInfo.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Email: "dim@example.com", Plan: "Pro"}
+			dimInfo.Models = append([]domain.ModelInfo{
+				{ID: "dim/dim-pro-1", Name: "Dim Pro 1", Efforts: []domain.EffortLevel{domain.EffortMedium, domain.EffortHigh}},
+			}, dimInfo.Models...)
+			s.probes["dim"] = dimInfo
+			tt.Frame()
+			if err := tt.Click("DimAgent"); err != nil {
+				t.Fatalf("logged-in DimAgent OAuth should appear on left rail: %v", err)
+			}
+			if tt.HasText("GPT-6.2-Sol") {
+				t.Fatalf("DimAgent OAuth group must NOT duplicate bridged OpenAI (Codex) models; texts=%v", tt.Texts())
+			}
+			if err := tt.Click("Dim Pro 1"); err != nil {
+				t.Fatalf("select Dim Pro 1: %v", err)
+			}
+			cur, _ = s.current()
+			if cur.Runtime != "dim" || cur.Model != "dim/dim-pro-1" {
+				t.Fatalf("selecting Dim OAuth model should switch to dim/dim/dim-pro-1, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+			if !tt.HasText("仅限 DimAgent 客户端") {
+				t.Fatalf("DimAgent OAuth model must show client-only restriction; texts=%v", tt.Texts())
+			}
+			if _, hasCodex := tt.AccessByRole(ui.RoleButton, "执行 Agent · Codex"); hasCodex {
+				t.Fatal("DimAgent OAuth model must NOT offer Codex in Execution Agent switcher")
+			}
+			if _, hasPi := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi"); hasPi {
+				t.Fatal("DimAgent OAuth model must NOT offer Pi in Execution Agent switcher")
+			}
+			saveShotIfRequested(t, "picker-cindy-dim-locked-"+appearance, tt.Image())
+
+			// 7. Search matches provider & deduplicated models; ＋ opens Settings > Model Providers.
+			s.modelSearch = "deepseek"
+			tt.Frame()
+			if !tt.HasText("DeepSeek") || !tt.HasText("DeepSeek V3") {
+				t.Fatalf("search for 'deepseek' should show matching provider + model; texts=%v", tt.Texts())
+			}
+			s.modelSearch = ""
+			tt.Frame()
+			if err := tt.Click("模型与供应商"); err != nil {
+				t.Fatalf("click ＋ Model Providers button: %v", err)
+			}
+			if !s.settings || s.settingsTab != 10 {
+				t.Fatalf("clicking ＋ in picker rail should open Settings > Model Providers (tab 10), open=%v tab=%d", s.settings, s.settingsTab)
+			}
+		})
 	}
 }
 

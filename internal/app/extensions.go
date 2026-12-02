@@ -819,20 +819,20 @@ func (a *App) testExtensionHook(ctx context.Context, p TestHookParams) domain.Ho
 }
 
 func (a *App) proxyForRuntime(rt string, rtSettings domain.RuntimeSettings) (string, string) {
-	switch strings.ToLower(strings.TrimSpace(rt)) {
-	case "pi":
-		if rtSettings.IsCodexPiBridgeEnabled() {
-			return a.ensureProviderProxy()
-		}
+	norm := strings.ToLower(strings.TrimSpace(rt))
+	if domain.RuntimeSupportsCodexSync(norm) && rtSettings.IsCodexPiBridgeEnabled() {
+		return a.ensureProviderProxy()
+	}
+	switch norm {
 	case "codex":
 		for _, p := range rtSettings.ModelProviders {
 			if domain.IsUnsupportedProviderAPI(p.API) {
 				continue
 			}
-			norm := p.Clone()
-			if norm.SupportsRuntime("codex") &&
-				domain.RuntimeNeedsProviderBridge("codex", norm.API) &&
-				len(norm.EnabledModelsForRuntime("codex")) > 0 {
+			normProv := p.Clone()
+			if normProv.SupportsRuntime("codex") &&
+				domain.RuntimeNeedsProviderBridge("codex", normProv.API) &&
+				len(normProv.EnabledModelsForRuntime("codex")) > 0 {
 				return a.ensureProviderProxy()
 			}
 		}
@@ -841,8 +841,8 @@ func (a *App) proxyForRuntime(rt string, rtSettings domain.RuntimeSettings) (str
 			if domain.IsUnsupportedProviderAPI(p.API) {
 				continue
 			}
-			norm := p.Clone()
-			if norm.SupportsRuntime("dim") && len(norm.EnabledModelsForRuntime("dim")) > 0 {
+			normProv := p.Clone()
+			if normProv.SupportsRuntime("dim") && len(normProv.EnabledModelsForRuntime("dim")) > 0 {
 				return a.ensureProviderProxy()
 			}
 		}

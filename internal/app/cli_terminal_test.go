@@ -16,7 +16,44 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
 	"kephal/internal/store"
+	"kephal/internal/terminal"
+	"kephal/internal/tern"
 )
+
+func TestTerminalColorsWireFormat(t *testing.T) {
+	colors := terminal.DefaultColors{Foreground: terminal.RGBColor(1, 2, 3), Background: terminal.RGBColor(4, 5, 6)}
+	for _, tc := range []struct {
+		params any
+		want   bool
+	}{
+		{TernSpawnParams{}, false},
+		{TerminalParams{}, false},
+		{CLITerminalPTYParams{}, false},
+		{TernSpawnParams{Colors: colors}, true},
+		{TerminalParams{TerminalControl: TerminalControl{Colors: colors}}, true},
+		{CLITerminalPTYParams{TerminalControl: TerminalControl{Colors: colors}}, true},
+		{tern.SpawnParams{Colors: colors}, false},
+	} {
+		raw, err := json.Marshal(tc.params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		data, ok := fields["colors"]
+		if ok != tc.want {
+			t.Fatalf("%T: unexpected colors field in %s", tc.params, raw)
+		}
+		if ok {
+			var got terminal.DefaultColors
+			if err := json.Unmarshal(data, &got); err != nil || got != colors {
+				t.Fatalf("%T: decoding %s gave %+v, %v", tc.params, data, got, err)
+			}
+		}
+	}
+}
 
 func TestCLITerminalConfigRPCAndPersistence(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

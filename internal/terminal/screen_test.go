@@ -87,6 +87,40 @@ func TestCellLayoutAndSyncOutputMode(t *testing.T) {
 	}
 }
 
+func TestOSCDefaultColors(t *testing.T) {
+	const queries = "\x1b]10;?\x07\x1b]11;?\x1b\\"
+	const oldFG = "\x1b]10;rgb:dede/dede/dede\x1b\\"
+	const oldBG = "\x1b]11;rgb:1616/1616/1616\x1b\\"
+	const themeFG = "\x1b]10;rgb:0101/8080/ffff\x1b\\"
+	const blackBG = "\x1b]11;rgb:0000/0000/0000\x1b\\"
+	theme := DefaultColors{Foreground: RGBColor(1, 128, 255), Background: RGBColor(0, 0, 0)}
+	for _, tc := range []struct {
+		name   string
+		colors DefaultColors
+		input  string
+		want   string
+	}{
+		{"zero", DefaultColors{}, queries, oldFG + oldBG},
+		{"foreground only", DefaultColors{Foreground: theme.Foreground}, queries, themeFG + oldBG},
+		{"indexed foreground", DefaultColors{Foreground: IndexedColor(7), Background: theme.Background}, queries, oldFG + blackBG},
+		{"reset", theme, "\x1b[31;47m\x1b[?1049h\x1bc" + queries, themeFG + blackBG},
+		{"alternate", theme, "\x1b[?1049h" + queries, themeFG + blackBG},
+		{"tmux", theme, "\x1bPtmux;" + strings.ReplaceAll(queries, "\x1b", "\x1b\x1b") + "\x1b\\", themeFG + blackBG},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newScreen(Size{Cols: 20, Rows: 5})
+			s.defaultColors = tc.colors
+			var got []byte
+			for i := 0; i < len(tc.input); i++ {
+				got = append(got, s.parser.feed(s, []byte(tc.input[i:i+1]))...)
+			}
+			if string(got) != tc.want {
+				t.Errorf("replies = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestFastPathPacketSplitEquivalence(t *testing.T) {
 	stream := []byte(
 		"0123456789abcdef_SWAR_ASCII_run!\r\n" +

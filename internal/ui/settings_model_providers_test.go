@@ -18,30 +18,62 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 	s.prefs.Language = "zh-Hans"
 	s.prefs.ReduceMotion = true
 	s.openSettings(10, "")
-	s.probes["agy"] = agent.Info{Available: true, Models: []domain.ModelInfo{
-		{ID: "agy-native-fixture", Name: "AGY native fixture"},
-	}}
+	s.probes["agy"] = agent.Info{
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "agy@example.com"},
+		Models: []domain.ModelInfo{
+			{ID: "agy-native-fixture", Name: "AGY native fixture"},
+		},
+	}
+	// Simulate an unlogged-in Claude Code CLI that returned static models: must NOT appear in sidebar!
+	s.probes["claude"] = agent.Info{
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: false, AuthMethod: "none"},
+		Models: []domain.ModelInfo{
+			{ID: "opus", Name: "Claude Opus 5.5"},
+		},
+	}
 	st := &app.MagpieStatus{Installed: true, BaseURL: "http://127.0.0.1:3425"}
 	s.mp.magpieStatus = st
 	tt := ui.NewTester(s.view, 1360, 880)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	settleFrames(t, tt, 400*time.Millisecond)
 
-	s.mp.catalogQuery = "agy-native-fixture"
-	tt.Frame()
-	if !tt.HasText("AGY native fixture") {
-		t.Fatal("the overview should include native AGY models")
+	// Offline/unconfigured Magpie must NOT pollute the default provider sidebar as a phantom entry.
+	if tt.HasText("Magpie 多协议本地网关") || tt.HasText("未运行") {
+		t.Fatalf("unconfigured offline Magpie must not hijack the default provider view; texts=%v", tt.Texts())
 	}
-	mustClick(t, tt, s.tr("Magpie (Local Gateway)"))
-	if !tt.HasText(s.tr("Not running")) {
-		t.Fatal("an installed but offline gateway should display its status")
+	// Cross-agent overview AND duplicate "各 Agent 模型" sidebar section must NOT exist.
+	if tt.HasText("跨 Agent 模型总览") || tt.HasText("各 Agent 模型") {
+		t.Fatalf("duplicate agent overview section must be removed; texts=%v", tt.Texts())
 	}
-	mustClick(t, tt, s.tr("Configure gateway"))
-	if !s.mp.wizardOpen || s.mp.wizardStep != 2 {
-		t.Fatal("configuring the detected gateway should open the connection wizard")
+	// Unlogged-in Claude Code must NOT appear anywhere inside Settings -> Model Providers!
+	mpTexts := tt.Texts()
+	subIdx := -1
+	for i, txt := range mpTexts {
+		if txt == "订阅与登录" {
+			subIdx = i
+			break
+		}
 	}
-	s.closeAddProviderWizard()
+	if subIdx < 0 {
+		t.Fatalf("expected '订阅与登录' section in Settings -> Model Providers; texts=%v", mpTexts)
+	}
+	for _, txt := range mpTexts[subIdx:] {
+		if strings.Contains(txt, "Claude Code") || strings.Contains(txt, "Claude Opus 5.5") {
+			t.Fatalf("unlogged-in Claude Code must NOT appear in Settings -> Model Providers (%q); texts=%v", txt, mpTexts[subIdx:])
+		}
+	}
 
+	// Switch to logged-in AGY login provider: AGY native model must appear cleanly with AGY-only scope.
+	s.selectModelProvider(builtinAGYProviderID)
+	settleFrames(t, tt, 150*time.Millisecond)
+	if !tt.HasText("AGY native fixture") || !tt.HasText("Google 登录模型仅在 AGY 会话内生效。") {
+		t.Fatalf("AGY login provider view should display its native models; texts=%v", tt.Texts())
+	}
+	saveShotIfRequested(t, "mp-01-agy-exclusive", tt.Image())
+
+	// Magpie is one of the supported presets inside Add Provider.
 	st.Running = true
 	for i := 0; i < 505; i++ {
 		st.Models = append(st.Models, domain.CustomModelEntry{
@@ -50,20 +82,39 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 	}
 	st.ModelCount = len(st.Models)
 	st.Version = "0.1.5235"
-	s.selectModelProvider(modelCatalogID)
+
+	s.openAddProviderWizard()
+	settleFrames(t, tt, 200*time.Millisecond)
+	if !tt.HasText(s.tr("Custom provider (any API endpoint)")) {
+		t.Fatal("Add Provider wizard step 1 should lead with arbitrary custom provider creation")
+	}
+	if !tt.HasText(s.tr("Magpie (Local Gateway)")) {
+		t.Fatal("Magpie should be available as one preset inside Add Provider")
+	}
+	saveShotIfRequested(t, "mp-02-add-wizard-step1", tt.Image())
+
+	// Filter to Gateways & local so Magpie preset card is visible on screen, then select it.
+	mustClick(t, tt, s.tr("Gateways & local"))
 	settleFrames(t, tt, 300*time.Millisecond)
-	saveShotIfRequested(t, "model-providers-magpie-idle", tt.Image())
-	mustClick(t, tt, s.tr("Magpie (Local Gateway)"))
+	mustClick(t, tt, "Magpie (Local Gateway)")
 	settleFrames(t, tt, 300*time.Millisecond)
-	s.mp.catalogList.ScrollTo(len(st.Models)-1, ui.End)
+	if !s.mp.wizardOpen || s.mp.wizardStep != 2 {
+		t.Fatalf("selecting Magpie preset should open Step 2, got open=%v step=%d", s.mp.wizardOpen, s.mp.wizardStep)
+	}
+	s.advanceWizardToStep3()
+	settleFrames(t, tt, 150*time.Millisecond)
+	// Scroll virtualized 2-column card list to the final row to ensure all 505 models are reachable.
+	rowCount := (len(st.Models) + 1) / 2
+	s.mp.wizModelList.ScrollTo(rowCount-1, ui.End)
 	settleFrames(t, tt, 150*time.Millisecond)
 	if !tt.HasText("Fixture 504") {
-		t.Fatal("the complete discovery list should scroll past the old 80-model limit")
+		t.Fatal("the complete discovery card grid should scroll past the old 80-model limit")
 	}
-	saveShotIfRequested(t, "model-catalog-magpie", tt.Image())
-	mustClick(t, tt, s.tr("Connect all models"))
+	saveShotIfRequested(t, "mp-03-add-wizard-step3-cards", tt.Image())
+
+	s.finishAddProviderWizard()
 	if len(s.runtimeSettings.ModelProviders) != 1 || len(s.runtimeSettings.ModelProviders[0].Models) != len(st.Models) {
-		t.Fatal("one-click connect should save the entire discovered catalog")
+		t.Fatal("finishing wizard should save the entire discovered catalog")
 	}
 	prov := s.runtimeSettings.ModelProviders[0]
 	lastID := domain.CustomModelQualifiedID(prov.ID, st.Models[len(st.Models)-1].ID)
@@ -93,7 +144,7 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 	for _, appearance := range []string{"light", "dark"} {
 		s := demoDesktop()
 		s.prefs.Language = "zh-Hans"
-		s.prefs.Theme = "spring-missive"
+		s.prefs.Theme = "nebula"
 		s.prefs.Appearance = appearance
 		s.openSettings(10, "")
 		s.mp.codexHostAuth = &agent.AccountInfo{
@@ -106,11 +157,60 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			Name:      "Codex",
 			Available: true,
 			Models: []domain.ModelInfo{
-				{ID: "gpt-5.4", Name: "GPT-5.4"},
-				{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex"},
+				{
+					ID:        "gpt-5.4",
+					Name:      "GPT-5.4",
+					IsDefault: true,
+					Efforts:   []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh},
+					MaxTokens: 32_768,
+					ServiceTiers: []domain.ServiceTierOption{
+						{Tier: domain.TierStandard, Name: "Standard"},
+						{Tier: domain.TierFast, Name: "Fast"},
+					},
+				},
+				{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}},
+				{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat", ContextWindow: &domain.ContextWindowInfo{Default: 128_000}, MaxTokens: 8192},
+			},
+		}
+		s.probes["claude"] = agent.Info{
+			Name:      "Claude Code",
+			Available: true,
+			Account: &agent.AccountInfo{
+				LoggedIn:   true,
+				AuthMethod: "oauth",
+				Email:      "claude@example.com",
+				Plan:       "Max 5x",
+			},
+			Models: []domain.ModelInfo{
+				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}, ContextWindow: &domain.ContextWindowInfo{Default: 200_000}, MaxTokens: 32_768},
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, ContextWindow: &domain.ContextWindowInfo{Default: 200_000}, MaxTokens: 16_384},
+				{ID: "anthropic-compat/claude-sonnet-4-6", Name: "Claude Proxy Sonnet", CustomProviderID: "anthropic-compat", ResolvedID: "claude-sonnet-4-6", ContextWindow: &domain.ContextWindowInfo{Default: 200_000}, MaxTokens: 16_384},
+			},
+		}
+		s.probes["agy"] = agent.Info{
+			Name:      "AGY",
+			Available: true,
+			Account: &agent.AccountInfo{
+				LoggedIn:   true,
+				AuthMethod: "google",
+				Email:      "agy@example.com",
+			},
+			Models: []domain.ModelInfo{
+				{ID: "gemini-4-neon", Name: "Gemini 4 Neon", IsDefault: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}, ContextWindow: &domain.ContextWindowInfo{Default: 1_000_000}, MaxTokens: 65_536},
+				{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, ContextWindow: &domain.ContextWindowInfo{Default: 1_000_000}, MaxTokens: 65_536},
+			},
+		}
+		s.probes["pi"] = agent.Info{
+			Name:      "Pi",
+			Available: true,
+			Models: []domain.ModelInfo{
+				{ID: "local-qwen/qwen3-coder", Name: "Qwen3 Coder (Local)", ContextWindow: &domain.ContextWindowInfo{Default: 128_000}, MaxTokens: 16_384},
+				{ID: "openai-codex/gpt-5.4", Name: "GPT-5.4", Description: "Codex", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh}, ContextWindow: &domain.ContextWindowInfo{Default: 400_000}, MaxTokens: 32_768},
+				{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat", ContextWindow: &domain.ContextWindowInfo{Default: 128_000}, MaxTokens: 8192},
 			},
 		}
 
+		noTools := false
 		ds := domain.CustomModelProvider{
 			ID:      "deepseek",
 			Name:    "DeepSeek",
@@ -120,8 +220,9 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			Enabled: true,
 			Agents:  []string{"pi", "codex", "dim"},
 			Models: []domain.CustomModelEntry{
-				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, ContextWindow: 128_000},
-				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, Agents: []string{"pi", "dim"}},
+				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, ContextWindow: 128_000, MaxTokens: 8192},
+				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, ContextWindow: 128_000, MaxTokens: 16384, InputImages: false, ToolCalling: &noTools, Agents: []string{"pi", "dim"}},
+				{ID: "deepseek-vl2", Name: "DeepSeek VL2", Enabled: true, InputImages: true, ContextWindow: 128_000, MaxTokens: 8192},
 			},
 		}
 		ant := domain.CustomModelProvider{
@@ -134,7 +235,8 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			Enabled: true,
 			Agents:  []string{"claude", "pi", "dim"},
 			Models: []domain.CustomModelEntry{
-				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}},
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true, InputImages: true, ContextWindow: 200_000, MaxTokens: 16384, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}},
+				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, InputImages: true, ContextWindow: 200_000, MaxTokens: 32768, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}},
 			},
 		}
 		mag := domain.CustomModelProvider{
@@ -146,7 +248,7 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			Agents:  []string{"codex", "claude", "pi", "dim"},
 			Models: []domain.CustomModelEntry{
 				{ID: "group/daily-coding", Name: "Daily Coding", Enabled: true, Reasoning: true, IsGroup: true, ContextWindow: 200_000},
-				{ID: "claude/claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, NativeEndpoints: []string{"/v1/messages"}, ContextWindow: 200_000},
+				{ID: "claude/claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, InputImages: true, NativeEndpoints: []string{"/v1/messages"}, ContextWindow: 200_000},
 			},
 		}
 		s.mp.magpieStatus = &app.MagpieStatus{
@@ -166,55 +268,135 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{ds, ant, mag}
 		s.settingsDraft.ModelProviders = []domain.CustomModelProvider{ds.Clone(), ant.Clone(), mag.Clone()}
 
-		tt := ui.NewTester(s.view, 1280, 860)
+		tt := ui.NewTester(s.view, 1360, 880)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 
-		// 1. Built-in OpenAI (Codex) unified detail view & Agent Compatibility strip
+		// 1. Merged 2-group zero-duplication sidebar: "订阅与登录" (connected accounts ONLY) + "自定义供应商 (3)"
 		s.selectModelProvider(builtinCodexProviderID)
 		settleFrames(t, tt, 300*time.Millisecond)
 		for _, want := range []string{
 			"模型与供应商",
-			"筛选 Agent",
+			"订阅与登录",
+			"自定义供应商 (3)",
 			"OpenAI (Codex)",
+			"Claude Code",
+			"AGY",
 			"user@example.com",
 			"同步 Codex 至 Pi",
 			"DeepSeek",
 			"Anthropic Proxy",
-			"DimAgent",
-			"Claude Code",
+			"GPT-5.4",
+			"深度思考 · 4档",
+			"视觉",
+			"工具调用",
+			"400K",
+			"快速",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s builtin codex view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		assertNoIneligibleAgentInModelProviders(t, appearance, "compat-strip", tt.Texts(), "筛选 Agent")
-		saveShotIfRequested(t, "model-providers-"+appearance, tt.Image())
+		for _, unwanted := range []string{"各 Agent 模型", "跨 Agent 模型总览", "共享供应商池", "可共享"} {
+			if tt.HasText(unwanted) {
+				t.Fatalf("appearance=%s must not display duplicate/noisy label %q; got=%v", appearance, unwanted, tt.Texts())
+			}
+		}
+		saveShotIfRequested(t, "mp-codex-"+appearance, tt.Image())
 
-		// 2. OpenAI Chat custom provider detail editor (Codex bridge + Dim RPC direct notices)
-		s.selectModelProvider("deepseek")
+		// 1b. Subscription/Login Provider views: Claude Code (OAuth) & AGY (Google Login)
+		s.selectModelProvider(builtinClaudeProviderID)
+		settleFrames(t, tt, 200*time.Millisecond)
+		for _, want := range []string{
+			"Claude Code",
+			"OAuth",
+			"Max 5x",
+			"claude@example.com",
+			"OAuth 登录模型仅在 Claude Code 会话内生效。",
+			"Claude Opus 4.6",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s claude login view missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		if tt.HasText("Claude Proxy Sonnet") {
+			t.Fatalf("appearance=%s Claude OAuth login view must not leak custom provider models", appearance)
+		}
+		saveShotIfRequested(t, "mp-login-claude-"+appearance, tt.Image())
+
+		s.selectModelProvider(builtinAGYProviderID)
+		settleFrames(t, tt, 200*time.Millisecond)
+		for _, want := range []string{
+			"AGY",
+			"Google 登录",
+			"agy@example.com",
+			"Google 登录模型仅在 AGY 会话内生效。",
+			"Gemini 4 Neon",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s agy login view missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		saveShotIfRequested(t, "mp-login-agy-"+appearance, tt.Image())
+
+		// 1c. Unlogged-in official CLI accounts MUST disappear completely from the sidebar.
+		savedClaude := s.probes["claude"]
+		loggedOutClaude := savedClaude
+		loggedOutClaude.Account = &agent.AccountInfo{LoggedIn: false, AuthMethod: "none"}
+		s.probes["claude"] = loggedOutClaude
 		tt.Frame()
+		if tt.HasText("Max 5x") {
+			t.Fatalf("appearance=%s unlogged-in Claude Code must be hidden from sidebar; got=%v", appearance, tt.Texts())
+		}
+		s.probes["claude"] = savedClaude
+		tt.Frame()
+
+		// 2. Custom provider detail with Model Cards + Capability Filtering (config collapsed by default)
+		s.selectModelProvider("deepseek")
+		settleFrames(t, tt, 250*time.Millisecond)
 		for _, want := range []string{
 			"DeepSeek",
 			"测试连接",
+			"连接配置",
 			"DeepSeek V3",
 			"DeepSeek R1",
+			"DeepSeek VL2",
+			"深度思考 · 3档",
+			"工具调用",
+			"视觉",
+			"128K",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s custom detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "供应商列表")
+		saveShotIfRequested(t, "mp-deepseek-cards-"+appearance, tt.Image())
 
-		// 3. Anthropic-compatible provider detail editor (Claude + Pi + DimAgent + Custom Headers + Inline Model Editor)
-		s.selectModelProvider("anthropic-compat")
-		s.mp.headersOpen = true
-		s.mp.editingModelIdx = 1
+		// Capability Filter: filter to Vision only -> DeepSeek VL2 stays, DeepSeek V3/R1 filtered out.
+		s.mp.capFilter = "vision"
 		tt.Frame()
+		if !tt.HasText("DeepSeek VL2") || tt.HasText("DeepSeek V3") || tt.HasText("DeepSeek R1") {
+			t.Fatalf("appearance=%s vision capability filter failed; texts=%v", appearance, tt.Texts())
+		}
+		s.mp.capFilter = ""
+		// Inside the custom provider detail pane (after "连接配置"), AGY must never appear as an execution agent.
+		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "连接配置")
+
+		// 3. Anthropic provider with Inline Model Capability Editor (config collapsed so cards + editor are visible)
+		s.selectModelProvider("anthropic-compat")
+		s.mp.editingModelIdx = 1
+		settleFrames(t, tt, 250*time.Millisecond)
+		saveShotIfRequested(t, "mp-anthropic-card-edit-"+appearance, tt.Image())
+
+		// Expand Connection Config + Custom Headers as well
+		s.mp.configOpen = true
+		s.mp.headersOpen = true
+		settleFrames(t, tt, 250*time.Millisecond)
 		for _, want := range []string{
 			"Anthropic Proxy",
 			"Claude Sonnet 4.6",
 			"自定义请求头 (HTTP Headers) (1)",
 			"X-Team",
+			"编辑模型能力与参数 · claude-sonnet-4-6",
 			"上下文窗口",
 			"最大输出 Token",
 			"思考档位:",
@@ -223,8 +405,9 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 				t.Fatalf("appearance=%s anthropic detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
+		saveShotIfRequested(t, "mp-anthropic-edit-"+appearance, tt.Image())
 
-		// 3b. Magpie Gateway detail view (version badge, Sync Magpie, pooled accounts, per-agent auto-routes, Group badge)
+		// 3b. Magpie Gateway as an equal configured provider
 		s.selectModelProvider("magpie")
 		tt.Frame()
 		for _, want := range []string{
@@ -232,80 +415,68 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"同步 Magpie",
 			"v0.42.0",
 			"Daily Coding",
-			"分组",
+			"路由分组",
 			"Claude Opus 4.6",
+			"Anthropic",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s magpie detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
 
-		// 4. 3-Step Add Provider Wizard: Step 1 -> Step 2 -> Step 3
+		// 4. Add Provider Wizard: Arbitrary Custom Provider (Chinese name + any endpoint) + Searchable Presets
 		s.openAddProviderWizard()
 		tt.Frame()
 		for _, want := range []string{
 			"1. 选择供应商",
 			"2. 连接并测试",
 			"3. 选择模型",
-			"已在本机检测到",
-			"Magpie (本地网关)",
+			"自定义任意供应商（支持任意接口地址）",
+			"自定义接入",
+			"主流云端供应商",
 			"Anthropic 协议供应商",
+			"网关与本地模型",
 			"智谱 GLM",
 			"Kimi 编程版",
-			"API 密钥供应商",
-			"本地与自定义接口",
+			"通义千问 (DashScope)",
+			"火山方舟 (豆包)",
 			"OpenRouter",
 			"Ollama (Local)",
+			"Magpie (本地网关)",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s wizard step 1 missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
 		assertNoIneligibleAgentInModelProviders(t, appearance, "wizard-step-1", tt.Texts(), "添加供应商向导")
+		saveShotIfRequested(t, "mp-wizard1-"+appearance, tt.Image())
 
-		// Remove existing magpie draft so openDetectedMagpieWizard opens Step 2 fresh for Magpie.
-		s.settingsDraft.ModelProviders = s.settingsDraft.ModelProviders[:2]
-		s.openDetectedMagpieWizard()
+		// Create an arbitrary custom provider with a pure-Chinese name and save directly.
+		s.startCustomProviderWizard(domain.ProviderAPIOpenAICompletions)
+		s.mp.wizDraft.Name = "公司自建中转"
+		s.mp.wizDraft.BaseURL = "https://llm-relay.corp.internal/v1"
+		s.mp.wizDraft.APIKey = "sk-corp-123456"
 		tt.Frame()
-		for _, want := range []string{
-			"Magpie (本地网关)",
-			"测试连接",
-			"下一步：选择模型",
-		} {
+		for _, want := range []string{"测试连接", "直接保存", "下一步：选择模型"} {
 			if !tt.HasText(want) {
-				t.Fatalf("appearance=%s magpie wizard step 2 missing %q; got=%v", appearance, want, tt.Texts())
+				t.Fatalf("appearance=%s custom wizard step 2 missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		s.mp.wizardStep = 3
+		s.advanceWizardToStep3()
+		s.mp.wizNewModelID = "corp-coder-r1"
+		s.mp.wizNewModelName = "Corp Coder R1"
 		tt.Frame()
-		for _, want := range []string{"完成并保存", "Daily Coding", "分组"} {
+		mustClick(t, tt, s.tr("Add model"))
+		tt.Frame()
+		for _, want := range []string{"完成并保存", "Corp Coder R1", "深度思考", "工具调用"} {
 			if !tt.HasText(want) {
-				t.Fatalf("appearance=%s magpie wizard step 3 missing %q; got=%v", appearance, want, tt.Texts())
+				t.Fatalf("appearance=%s custom wizard step 3 missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-
-		presets := domain.BuiltinProviderPresets()
-		var dsPreset domain.CustomProviderPreset
-		for _, pre := range presets {
-			if pre.ID == "deepseek" {
-				dsPreset = pre
-				break
-			}
-		}
-		s.startWizardStep2FromPreset(dsPreset)
+		s.finishAddProviderWizard()
 		tt.Frame()
-		for _, want := range []string{"测试连接", "下一步：选择模型"} {
-			if !tt.HasText(want) {
-				t.Fatalf("appearance=%s wizard step 2 missing %q; got=%v", appearance, want, tt.Texts())
-			}
-		}
-
-		s.mp.wizardStep = 3
-		tt.Frame()
-		for _, want := range []string{"完成并保存", "DeepSeek V3"} {
-			if !tt.HasText(want) {
-				t.Fatalf("appearance=%s wizard step 3 missing %q; got=%v", appearance, want, tt.Texts())
-			}
+		if !tt.HasText("公司自建中转") || !tt.HasText("Corp Coder R1") {
+			t.Fatalf("appearance=%s saved arbitrary Chinese provider missing from workbench; texts=%v", appearance, tt.Texts())
 		}
 	}
 }
@@ -366,9 +537,22 @@ func TestPiAccountCardShowsOpenAIBridgeNotAnthropic(t *testing.T) {
 			t.Fatalf("Pi account card missing expected text %q; got=%v", want, tt.Texts())
 		}
 	}
+	allTexts := tt.Texts()
+	cardStart := -1
+	for i, txt := range allTexts {
+		if txt == "账号与额度" {
+			cardStart = i
+			break
+		}
+	}
+	if cardStart < 0 {
+		t.Fatalf("missing Pi account card header '账号与额度'; got=%v", allTexts)
+	}
 	for _, bad := range []string{"Plus", "Pro", "Anthropic OAuth", "Anthropic OAuth 账号", "openai-codex"} {
-		if tt.HasText(bad) {
-			t.Fatalf("Pi account card should NOT render %q; got=%v", bad, tt.Texts())
+		for _, txt := range allTexts[cardStart:] {
+			if strings.Contains(txt, bad) {
+				t.Fatalf("Pi account card should NOT render %q (found in %q); cardTexts=%v", bad, txt, allTexts[cardStart:])
+			}
 		}
 	}
 }
@@ -725,8 +909,8 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 		},
 	}
 
-	// 1. In Model Picker under Codex tab, selected GPT-6.2-Sol must NOT render another agent's pill ("Pi").
-	// Note: "Pi" appears once on the left Agent Rail icon button label, never inside the model list after the header.
+	// 1. In Cindy-style Model Picker under OpenAI (Codex) tab, model rows stay uncluttered
+	// (NO "切换到 Pi" text inside model rows) while the bottom Execution Agent deck cleanly offers Codex & Pi!
 	s.modelPopOpen = true
 	s.modelProviderTab = "codex"
 	tt := ui.NewTester(s.view, 1280, 860)
@@ -734,26 +918,33 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 	tt.Frame()
 	texts := tt.Texts()
 	listStart := -1
+	deckStart := -1
 	for i, txt := range texts {
-		if strings.Contains(txt, "个模型") {
+		if listStart < 0 && strings.Contains(txt, "个模型") {
 			listStart = i + 1
+		}
+		if listStart >= 0 && txt == "执行 Agent" {
+			deckStart = i
 			break
 		}
 	}
-	if listStart < 0 {
-		t.Fatalf("expected Codex model list header in Model Picker; texts=%v", texts)
+	if listStart < 0 || deckStart <= listStart {
+		t.Fatalf("expected Codex model list header and Execution Agent deck; texts=%v", texts)
 	}
 	hasEffortCount := false
-	for _, txt := range texts[listStart:] {
+	for _, txt := range texts[listStart:deckStart] {
 		if txt == "6 档" {
 			hasEffortCount = true
 		}
 		if txt == "Pi" || txt == "DimAgent" || txt == "Claude Code" || txt == "AGY" || strings.Contains(txt, "切换到 Pi") {
-			t.Fatalf("Model Picker model rows inside Codex must not display another agent pill (%q); listTexts=%v", txt, texts[listStart:])
+			t.Fatalf("Model Picker model rows inside Codex must not display another agent pill (%q); rowTexts=%v", txt, texts[listStart:deckStart])
 		}
 	}
 	if !hasEffortCount {
-		t.Fatalf("expected Codex GPT-6.2-Sol row to keep effort count (6 档); listTexts=%v", texts[listStart:])
+		t.Fatalf("expected Codex GPT-6.2-Sol row to keep effort count (6 档); rowTexts=%v", texts[listStart:deckStart])
+	}
+	if _, okPiDeck := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi"); !okPiDeck {
+		t.Fatalf("expected bottom Execution Agent deck to offer Pi switch for bridged GPT-6.2-Sol; deckTexts=%v", texts[deckStart:])
 	}
 	s.modelPopOpen = false
 
@@ -789,5 +980,320 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 	mustClick(t, tt, "快速")
 	if s.settingsDraft.ConfigFor("dim").ServiceTier != domain.TierFast {
 		t.Fatalf("expected DimAgent draft ServiceTier updated to fast, got %q", s.settingsDraft.ConfigFor("dim").ServiceTier)
+	}
+}
+
+func TestModelProvidersTallViewportCatalogNoMidScreenTruncation(t *testing.T) {
+	for _, appearance := range []string{"dark", "light"} {
+		s := demoDesktop()
+		s.prefs.Appearance = appearance
+		s.prefs.Language = "zh-Hans"
+		s.prefs.ReduceMotion = true
+		s.openSettings(10, "")
+
+		// Build 30 realistic models matching a large Magpie + DeepSeek setup on a tall monitor.
+		magModels := make([]domain.CustomModelEntry, 0, 26)
+		for i := 1; i <= 26; i++ {
+			id := fmt.Sprintf("relay/model-%02d", i)
+			name := fmt.Sprintf("Model Pro %02d", i)
+			var native []string
+			if i%3 == 0 {
+				native = []string{"/v1/messages"}
+				id = fmt.Sprintf("anthropic/claude-tier-%02d", i)
+				name = fmt.Sprintf("Claude Tier %02d", i)
+			} else if i%2 == 0 {
+				native = []string{"/v1/responses"}
+				id = fmt.Sprintf("openai/gpt-tier-%02d", i)
+				name = fmt.Sprintf("GPT Tier %02d", i)
+			}
+			magModels = append(magModels, domain.CustomModelEntry{
+				ID:              id,
+				Name:            name,
+				Enabled:         true,
+				Reasoning:       i%2 == 1,
+				InputImages:     i%3 != 0,
+				ContextWindow:   200_000,
+				MaxTokens:       32_768,
+				NativeEndpoints: native,
+			})
+		}
+		mag := domain.CustomModelProvider{
+			ID:      "magpie",
+			Name:    "Magpie (Local Gateway)",
+			Enabled: true,
+			BaseURL: "http://127.0.0.1:3425",
+			API:     domain.ProviderAPIMagpie,
+			Agents:  []string{"codex", "claude", "pi", "dim"},
+			Models:  magModels,
+		}
+		ds := domain.CustomModelProvider{
+			ID:      "deepseek",
+			Name:    "DeepSeek",
+			Enabled: true,
+			BaseURL: "https://api.deepseek.com/v1",
+			API:     domain.ProviderAPIOpenAICompletions,
+			APIKey:  "sk-ds",
+			Agents:  []string{"codex", "pi", "dim"},
+			Models: []domain.CustomModelEntry{
+				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, ContextWindow: 128_000, MaxTokens: 8192},
+				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh}, ContextWindow: 128_000, MaxTokens: 32_768},
+				{ID: "deepseek-vl2", Name: "DeepSeek VL2", Enabled: true, InputImages: true, ContextWindow: 128_000, MaxTokens: 8192},
+				{ID: "deepseek-coder", Name: "DeepSeek Coder", Enabled: true, ContextWindow: 128_000, MaxTokens: 8192},
+			},
+		}
+		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{mag, ds}
+		s.settingsDraft.ModelProviders = []domain.CustomModelProvider{mag.Clone(), ds.Clone()}
+
+		// Populate Codex with 2 native shareable models + 30 shared models (32 total) on a tall monitor.
+		catalog := make([]domain.ModelInfo, 0, 32)
+		catalog = append(catalog,
+			domain.ModelInfo{
+				ID:            "gpt-5.4",
+				Name:          "GPT-5.4",
+				IsDefault:     true,
+				Efforts:       []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh},
+				ContextWindow: &domain.ContextWindowInfo{Default: 400_000},
+				MaxTokens:     32_768,
+			},
+			domain.ModelInfo{
+				ID:            "gpt-5.3-codex",
+				Name:          "GPT-5.3 Codex",
+				Efforts:       []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh},
+				ContextWindow: &domain.ContextWindowInfo{Default: 400_000},
+				MaxTokens:     32_768,
+			},
+		)
+		for _, m := range ds.Models {
+			r, v := m.Reasoning, m.InputImages
+			catalog = append(catalog, domain.ModelInfo{
+				ID:               "deepseek/" + m.ID,
+				Name:             m.Name,
+				CustomProviderID: "deepseek",
+				ResolvedID:       m.ID,
+				ContextWindow:    &domain.ContextWindowInfo{Default: m.ContextWindow},
+				MaxTokens:        m.MaxTokens,
+				Reasoning:        &r,
+				InputImages:      &v,
+				Efforts:          m.Efforts,
+			})
+		}
+		for _, m := range mag.Models {
+			r, v := m.Reasoning, m.InputImages
+			catalog = append(catalog, domain.ModelInfo{
+				ID:               "magpie/" + m.ID,
+				Name:             m.Name,
+				CustomProviderID: "magpie",
+				ResolvedID:       m.ID,
+				ContextWindow:    &domain.ContextWindowInfo{Default: m.ContextWindow},
+				MaxTokens:        m.MaxTokens,
+				Reasoning:        &r,
+				InputImages:      &v,
+			})
+		}
+		s.probes["codex"] = agent.Info{
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro", Email: "dev@example.com"},
+			Models:    catalog,
+		}
+		s.probes["pi"] = agent.Info{Available: true, Models: catalog[2:]}
+		s.probes["dim"] = agent.Info{Available: true, Models: catalog[2:]}
+		s.probes["claude"] = agent.Info{
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Max"},
+			Models: []domain.ModelInfo{
+				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", ContextWindow: &domain.ContextWindowInfo{Default: 200_000}, MaxTokens: 32_768},
+			},
+		}
+		s.probes["agy"] = agent.Info{
+			Available: true,
+			Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "pilot@example.com"},
+			Models: []domain.ModelInfo{
+				{ID: "gemini-4-neon", Name: "Gemini 4 Neon", ContextWindow: &domain.ContextWindowInfo{Default: 1_000_000}, MaxTokens: 65_536},
+			},
+		}
+		s.mp.magpieStatus = &app.MagpieStatus{
+			Installed:  true,
+			Running:    true,
+			BaseURL:    "http://127.0.0.1:3425",
+			Version:    "0.42.0",
+			LatencyMs:  3,
+			ModelCount: len(magModels),
+		}
+
+		// Tall desktop monitor viewport (1440x1160): must fill available height cleanly without 540px clipping.
+		tt := ui.NewTester(s.view, 1440, 1160)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+
+		s.selectModelProvider(builtinCodexProviderID)
+		settleFrames(t, tt, 300*time.Millisecond)
+		for _, want := range []string{
+			"OpenAI (Codex)",
+			"GPT-5.4",
+			"GPT-5.3 Codex",
+			"订阅与登录",
+			"自定义供应商 (2)",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s tall Codex provider view missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		saveShotIfRequested(t, "mp-tall-codex-"+appearance, tt.Image())
+
+		// Also inspect 26-model custom provider detail view on tall monitor (proves zero mid-screen clipping!).
+		s.selectModelProvider("magpie")
+		settleFrames(t, tt, 250*time.Millisecond)
+		for _, want := range []string{
+			"Magpie (Local Gateway)",
+			"Model Pro 01",
+			"GPT Tier 08",
+			"Model Pro 11",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("appearance=%s tall custom-provider view clipped/missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		if appearance == "dark" {
+			saveShotIfRequested(t, "mp-tall-provider-dark", tt.Image())
+		}
+	}
+}
+
+func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
+	for _, appearance := range []string{"dark", "light"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Language = "zh-Hans"
+			s.prefs.Appearance = appearance
+			s.prefs.ReduceMotion = true
+			s.connected = true
+
+			s.probes["codex"] = agent.Info{
+				Name:      "Codex",
+				Available: true,
+				Version:   "0.118.0",
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "chatgpt", Plan: "Pro", Email: "codex@example.com"},
+				Models: []domain.ModelInfo{
+					{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax}},
+				},
+			}
+			s.probes["pi"] = agent.Info{
+				Name:      "Pi",
+				Available: true,
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "codex_bridge", Email: "codex@example.com"},
+				Models: []domain.ModelInfo{
+					{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)"},
+				},
+			}
+			s.probes["dim"] = agent.Info{
+				Name:      "DimAgent",
+				Available: true,
+				Version:   "0.22.0",
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Pro", Email: "dim@example.com"},
+				Models: []domain.ModelInfo{
+					{ID: "dim/dim-pro-1", Name: "Dim Pro 1", Efforts: []domain.EffortLevel{domain.EffortMedium, domain.EffortHigh}},
+					{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)"},
+				},
+			}
+			s.probes["agy"] = agent.Info{
+				Name:      "AGY",
+				Available: true,
+				Version:   "1.2.0",
+				Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Email: "pilot@gmail.com"},
+				Models: []domain.ModelInfo{
+					{ID: "gemini-4-neon", Name: "Gemini 4 Neon"},
+				},
+			}
+			s.probes["claude"] = agent.Info{
+				Name:      "Claude Code",
+				Available: true,
+				Version:   "2.1.0",
+				Account:   &agent.AccountInfo{LoggedIn: false, AuthMethod: "none"},
+			}
+
+			tt := ui.NewTester(s.view, 1360, 920)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+
+			// 1. Settings Tab 1 (Agent Providers) -> DimAgent shows logged-in email, native OAuth controls, and Codex active source.
+			s.openSettings(1, "dim")
+			settleFrames(t, tt, 250*time.Millisecond)
+			for _, want := range []string{"dim@example.com", "Pro", "切换账号", "退出登录", "OpenAI (Codex)"} {
+				if !tt.HasText(want) {
+					t.Fatalf("Tab 1 DimAgent missing %q; texts=%v", want, tt.Texts())
+				}
+			}
+			saveShotIfRequested(t, "oauth-tab1-dim-"+appearance, tt.Image())
+
+			// 2. Settings Tab 1 -> AGY shows Google account email + Switch account (no Logout button).
+			s.openSettings(1, "agy")
+			settleFrames(t, tt, 200*time.Millisecond)
+			if !tt.HasText("pilot@gmail.com") || !tt.HasText("切换账号") {
+				t.Fatalf("Tab 1 AGY missing email or Switch account; texts=%v", tt.Texts())
+			}
+			if _, hasLogout := tt.AccessByRole(ui.RoleButton, "退出登录"); hasLogout {
+				t.Fatal("AGY must not show standalone Logout button")
+			}
+
+			// 3. Settings Tab 1 -> unlogged-in Claude Code shows OAuth Login button + live URL/code banner when running.
+			s.openSettings(1, "claude")
+			settleFrames(t, tt, 200*time.Millisecond)
+			if !tt.HasText("未登录") || !tt.HasText("OAuth 登录") {
+				t.Fatalf("Tab 1 unlogged Claude missing Not signed in / OAuth login; texts=%v", tt.Texts())
+			}
+			s.authJobs = map[string]app.AuthJob{
+				"claude": {
+					Runtime:  "claude",
+					Action:   "login",
+					State:    app.AuthRunning,
+					Message:  "等待在浏览器中完成 Claude Code OAuth 登录…",
+					AuthURL:  "https://claude.ai/oauth/authorize?code=test",
+					UserCode: "ABCD-1234",
+				},
+			}
+			tt.Frame()
+			for _, want := range []string{"打开登录页", "ABCD-1234", "取消"} {
+				if !tt.HasText(want) {
+					t.Fatalf("Tab 1 running Claude OAuth banner missing %q; texts=%v", want, tt.Texts())
+				}
+			}
+			saveShotIfRequested(t, "oauth-tab1-claude-running-"+appearance, tt.Image())
+			delete(s.authJobs, "claude")
+
+			// 4. Settings Tab 10 (Model Providers): connected logins show emails in sidebar; unlogged Claude hidden.
+			s.openSettings(10, "")
+			s.selectModelProvider(builtinCodexProviderID)
+			settleFrames(t, tt, 250*time.Millisecond)
+			for _, want := range []string{"codex@example.com", "pilot@gmail.com", "dim@example.com", "同步 Codex 至 Pi / DimAgent", "切换账号", "退出登录"} {
+				if !tt.HasText(want) {
+					t.Fatalf("Tab 10 OpenAI (Codex) missing %q; texts=%v", want, tt.Texts())
+				}
+			}
+			if _, hasClaude := tt.AccessByRole(ui.RoleButton, "Claude Code"); hasClaude {
+				t.Fatal("unlogged-in Claude Code must NOT appear in Tab 10 connected sidebar")
+			}
+			saveShotIfRequested(t, "oauth-tab10-codex-"+appearance, tt.Image())
+
+			// 5. Settings Tab 10 -> DimAgent exclusive OAuth view shows Dim-only note + Dim Pro 1 (never leaks bridged Codex model!).
+			s.selectModelProvider(builtinDimProviderID)
+			settleFrames(t, tt, 200*time.Millisecond)
+			for _, want := range []string{"dim@example.com", "Dim Pro 1", "模型列表 (1)", "OAuth 登录模型仅在 DimAgent 会话内生效。"} {
+				if !tt.HasText(want) {
+					t.Fatalf("Tab 10 DimAgent exclusive view missing %q; texts=%v", want, tt.Texts())
+				}
+			}
+			if tt.HasText("openai-codex/gpt-6.2-sol") {
+				t.Fatalf("Tab 10 DimAgent OAuth view must NOT leak bridged Codex model openai-codex/gpt-6.2-sol; texts=%v", tt.Texts())
+			}
+			saveShotIfRequested(t, "oauth-tab10-dim-"+appearance, tt.Image())
+
+			// 6. Settings Tab 10 -> + Add provider Step 1 surfaces unlogged-in Claude Code for 1-click native OAuth login!
+			s.openAddProviderWizard()
+			settleFrames(t, tt, 200*time.Millisecond)
+			for _, want := range []string{"官方 CLI 原生 OAuth 登录", "Claude Code", "OAuth 登录"} {
+				if !tt.HasText(want) {
+					t.Fatalf("Tab 10 Wizard Step 1 missing native OAuth card %q; texts=%v", want, tt.Texts())
+				}
+			}
+			saveShotIfRequested(t, "oauth-tab10-wizard-"+appearance, tt.Image())
+		})
 	}
 }

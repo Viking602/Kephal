@@ -520,7 +520,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 		}
 
 		// 2. Account & Quota Card (smooth disclosure when CLI becomes ready or account/quota arrives)
-		showAccQuota := info.Available && (info.Account != nil || info.Quota != nil || rt == "agy")
+		showAccQuota := info.Available && (info.Account != nil || info.Quota != nil || app.RuntimeSupportsNativeOAuth(rt))
 		s.animatedDisclosureOn(c, detailCol, "rt-acc-quota-card-"+rt, showAccQuota, reduceMotion, func() {
 			s.settingsProviderAccountQuotaCard(c, p, rt, info, narrow)
 		})
@@ -908,20 +908,33 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 		// still render an account header row instead of showing orphan quota bars.
 		acc = &agent.AccountInfo{LoggedIn: true}
 	}
+	if acc == nil && app.RuntimeSupportsNativeOAuth(rt) {
+		acc = &agent.AccountInfo{LoggedIn: false}
+	}
+	officialLoggedIn := s.isLoginAccountConnected(rt)
+	hasAuthBanner := s.authJobs != nil && s.authJobs[rt].State != "" && s.authJobs[rt].State != app.AuthIdle
 	hasResetCredits := quota != nil && quota.ResetCredits > 0
 	showCodexReset := rt == "codex" && (hasResetCredits || s.codexQuotaReset.request.MatchesAccount(acc))
 	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key" || acc.AuthMethod == "openai_api_key")
 	manualQuotaCap := domain.RuntimeSupportsManualQuotaRefresh(rt)
 	showManualQuota := manualQuotaCap && acc != nil && acc.LoggedIn && !isNonSubscriptionAuthMethod(acc.AuthMethod)
-	rtCap, hasRTCap := domain.RuntimeCustomProviderCap(rt)
-	codexSyncActive := hasRTCap && rtCap.SupportsCodexSync && acc != nil && acc.LoggedIn &&
-		s.runtimeSettings.IsCodexPiBridgeEnabled() &&
-		(acc.AuthMethod == "codex_bridge" || acc.AuthMethod == "openai" || acc.AuthMethod == "openai_api_key")
+	_, hasRTCap := domain.RuntimeCustomProviderCap(rt)
+	hasBridgedCodexModels := false
+	if domain.RuntimeSupportsCodexSync(rt) && s.runtimeSettings.IsCodexPiBridgeEnabled() {
+		for _, m := range info.Models {
+			if s.isBridgedCodexModel(rt, m) {
+				hasBridgedCodexModels = true
+				break
+			}
+		}
+	}
+	codexSyncActive := domain.RuntimeSupportsCodexSync(rt) && s.runtimeSettings.IsCodexPiBridgeEnabled() &&
+		(hasBridgedCodexModels || (acc != nil && acc.LoggedIn && (acc.AuthMethod == "codex_bridge" || acc.AuthMethod == "openai" || acc.AuthMethod == "openai_api_key")))
 	hasCustomSources := false
-	if hasRTCap && acc != nil && acc.LoggedIn {
+	if hasRTCap {
 		if codexSyncActive {
 			hasCustomSources = true
-		} else {
+		} else if acc != nil && acc.LoggedIn {
 			for _, prov := range s.runtimeSettings.ModelProviders {
 				if !domain.IsUnsupportedProviderAPI(prov.API) && len(prov.Clone().EnabledModelsForRuntime(rt)) > 0 {
 					hasCustomSources = true
@@ -939,7 +952,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 			// Top row: Logged-in account identity + credits/resets chips
 			if acc != nil {
 				accRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center)
-				if hasBuckets || hasQuotaNote || showTokenNote || showActiveSources || showManualQuota || probingRT {
+				if hasBuckets || hasQuotaNote || showTokenNote || showActiveSources || showManualQuota || probingRT || hasAuthBanner {
 					accRow.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 				}
 				if narrow {
@@ -961,15 +974,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						})
 						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 							ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-								primary := s.tr("Not signed in")
-								if acc.Email != "" {
-									primary = acc.Email
-								} else if acc.LoggedIn {
-									primary = s.tr("Signed in")
-									if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" && m != primary {
-										primary = m
-									}
-								}
+								primary := s.formatAccountPrimaryLabel(rt, acc)
 								ui.Text(c, primary).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
 								planBadge := ""
 								if domain.RuntimeSupportsSubscriptionQuota(rt) {
@@ -988,7 +993,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 										ui.Text(c, s.tr("Codex Bridge")).FontSize(10.5).FontWeight(600).TextColor(p.Success).SingleLine()
 									})
 								}
-								if acc.Workspace != "" {
+								if acc.Workspace != "" && !strings.EqualFold(acc.Workspace, primary) {
 									ui.Row(c).Height(19).Padding(0, 7).Radius(6).AlignItems(ui.Center).Shrink(0).
 										Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
 										ui.Text(c, acc.Workspace).FontSize(11).TextColor(p.TextMuted).SingleLine()
@@ -997,9 +1002,9 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 							})
 							var subParts []string
 							if !acc.LoggedIn {
-								subParts = append(subParts, s.tr("Sign in with the official CLI to view account details and live quota."))
+								subParts = append(subParts, s.nativeOAuthSignInHint(rt))
 							} else {
-								if acc.Email != "" {
+								if acc.Email != "" || acc.Workspace != "" {
 									if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" {
 										subParts = append(subParts, m)
 									}
@@ -1014,6 +1019,10 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 							ui.Text(c, strings.Join(subParts, " · ")).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 						})
 					})
+
+					if app.RuntimeSupportsNativeOAuth(rt) {
+						s.renderNativeOAuthActionButtons(c, p, "rt-oauth-"+rt, rt, officialLoggedIn, info.Available)
+					}
 
 					if domain.IsCustomProviderEligibleRuntime(rt) {
 						settingsGlassButton(c, p, "rt-open-mp-"+rt, s.tr("Model Providers"), kubai.Layers(), true, false, false, func() {
@@ -1060,6 +1069,9 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 					}
 				})
 			}
+
+			// Live native OAuth login/logout progress & browser link strip
+			s.renderNativeOAuthJobBanner(c, p, "rt-oauth-banner-"+rt, rt)
 
 			// Smooth querying shimmer strip while probing this runtime's quota
 			s.quotaQueryShimmerBarOn(c, cardHost, p, "rt-quota-shimmer-"+rt, probingRT, reduceMotion, 0, 0)

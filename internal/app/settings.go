@@ -54,6 +54,29 @@ type ThreadConfigParams struct {
 	ContextWindow  *domain.ContextWindowSelection `json:"ContextWindow,omitempty"`
 }
 
+func (a *App) sessionServiceTier(settings domain.RuntimeSettings, rt, model string, preferred domain.ServiceTier) domain.ServiceTier {
+	if !domain.RuntimeSupportsSpeed(rt) {
+		return domain.TierDefault
+	}
+	cfg := settings.ConfigFor(rt)
+	if strings.TrimSpace(string(preferred)) == "" {
+		preferred = cfg.ServiceTier
+	}
+	if preferred == domain.TierStandard {
+		return preferred
+	}
+	if strings.TrimSpace(model) == "" {
+		model = cfg.Model
+	}
+	models := a.cachedRuntimes(settings, rt)[rt].Models
+	if rt == "codex" && model != "" && len(models) == 0 {
+		// A previous session can resume before the first live probe finishes.
+		home, _ := os.UserHomeDir()
+		models = domain.MergeConfiguredModelCatalog(rt, agent.ReadCodexCachedModels(home, a.dataDir), settings.ModelProviders)
+	}
+	return domain.ResolveModelServiceTier(models, model, preferred)
+}
+
 // validateContextWindow uses the same Codex model catalog sent to the desktop.
 func (a *App) validateContextWindow(choice domain.ContextWindowSelection) (string, error) {
 	models := a.cachedRuntimes(a.settings, "codex")["codex"].Models

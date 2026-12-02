@@ -181,6 +181,8 @@ func (p *providerProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(r.URL.Path, "/_vortex/pi-codex"):
 		p.handlePiCodexProxy(w, r)
+	case strings.HasPrefix(r.URL.Path, "/_vortex/codex-responses"):
+		p.handleCodexResponsesProxy(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_vortex/codex-chat/"):
 		p.handleCodexChatBridge(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_vortex/dim-tier/"):
@@ -252,6 +254,131 @@ func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Reques
 	resp, err := p.client.Do(upReq)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream Codex request failed: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	streamCopyWithFlush(w, resp.Body)
+}
+
+// --- Route 1b: Generic OpenAI Responses Proxy for Codex OAuth / API Key (`/_vortex/codex-responses/...`) ---
+// Enables ANY runtime supporting the OpenAI Responses API (such as DimAgent and future OpenAI Responses
+// clients) to execute OpenAI (Codex) models using the user's fresh ~/.codex/auth.json credentials.
+
+func (p *providerProxy) handleCodexResponsesProxy(w http.ResponseWriter, r *http.Request) {
+	settings := p.getSettings()
+	if !settings.IsCodexPiBridgeEnabled() {
+		writeProxyJSONError(w, http.StatusForbidden, "Codex model sync is disabled in Kephal settings.")
+		return
+	}
+	codexEnv := envVarsAsStrings(settings.ConfigFor("codex").Env)
+	codexAuth := agent.ReadCodexHostAuth(p.homeDir, codexEnv)
+	if !codexAuth.Authenticated() {
+		writeProxyJSONError(w, http.StatusUnauthorized, "Codex CLI is not signed in. Sign in to Codex to use OpenAI (Codex) models.")
+		return
+	}
+
+	subPath := strings.TrimPrefix(r.URL.Path, "/_vortex/codex-responses")
+	wireTier := ""
+	if strings.HasPrefix(subPath, "/tier/") {
+		rest := strings.TrimPrefix(subPath, "/tier/")
+		tierSeg, afterTier, _ := strings.Cut(rest, "/")
+		tierSeg = strings.ToLower(strings.TrimSpace(tierSeg))
+		if tierSeg != "priority" && tierSeg != "ultrafast" {
+			writeProxyJSONError(w, http.StatusBadRequest, "invalid service tier")
+			return
+		}
+		wireTier = tierSeg
+		subPath = "/" + strings.TrimLeft(afterTier, "/")
+	}
+	if subPath == "" || subPath == "/" {
+		subPath = "/responses"
+	}
+
+	var targetBase, authHeader, accountID string
+	if codexAuth.HasOAuth {
+		targetBase = strings.TrimRight(p.codexOAuthUpstream, "/")
+		subPath = strings.TrimPrefix(subPath, "/v1")
+		if subPath == "" || subPath == "/" {
+			subPath = "/responses"
+		}
+		if !strings.HasPrefix(subPath, "/codex/") {
+			subPath = "/codex" + subPath
+		}
+		authHeader = "Bearer " + codexAuth.AccessToken
+		accountID = codexAuth.AccountID
+	} else {
+		targetBase = strings.TrimRight(p.codexAPIUpstream, "/")
+		subPath = strings.TrimPrefix(subPath, "/v1")
+		subPath = strings.TrimPrefix(subPath, "/codex")
+		if subPath == "" || subPath == "/" {
+			subPath = "/responses"
+		}
+		authHeader = "Bearer " + codexAuth.APIKey
+	}
+
+	targetURL := targetBase + subPath
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+
+	var bodyReader io.Reader = r.Body
+	if r.Method == http.MethodPost {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+		if err != nil {
+			writeProxyJSONError(w, http.StatusBadRequest, "failed to read request body: "+err.Error())
+			return
+		}
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) == nil && doc != nil {
+			modified := false
+			if codexAuth.HasOAuth {
+				// ChatGPT Codex backend requires store=false, instructions string, and rejects max_output_tokens.
+				doc["store"] = false
+				if _, hasInstr := doc["instructions"]; !hasInstr {
+					doc["instructions"] = ""
+				}
+				delete(doc, "max_output_tokens")
+				delete(doc, "max_completion_tokens")
+				modified = true
+			}
+			if wireTier != "" {
+				doc["service_tier"] = wireTier
+				modified = true
+			}
+			if modified {
+				if encoded, err := json.Marshal(doc); err == nil {
+					raw = encoded
+				}
+			}
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
+	if err != nil {
+		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	copySafeForwardHeaders(upReq.Header, r.Header)
+	upReq.Header.Set("Authorization", authHeader)
+	if accountID != "" {
+		upReq.Header.Set("chatgpt-account-id", accountID)
+	}
+	if codexAuth.HasOAuth {
+		if upReq.Header.Get("OpenAI-Beta") == "" {
+			upReq.Header.Set("OpenAI-Beta", "responses=experimental")
+		}
+		if upReq.Header.Get("originator") == "" {
+			upReq.Header.Set("originator", "codex_cli_rs")
+		}
+	}
+
+	resp, err := p.client.Do(upReq)
+	if err != nil {
+		writeProxyJSONError(w, http.StatusBadGateway, "upstream Codex Responses request failed: "+err.Error())
 		return
 	}
 	defer resp.Body.Close()

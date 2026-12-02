@@ -494,10 +494,54 @@ func resolveDimCustomModel(spec agent.Spec, rawModel string) (sel *modelSelectio
 	return sel, startup, bound, ctxWin
 }
 
+func resolveDimBridgedCodexModel(spec agent.Spec, rawModel string, requestedTier domain.ServiceTier) (sel *modelSelectionWire, startup *startupInputWire, bound string, ctxWin int64, activeTier domain.ServiceTier, ok bool) {
+	q := strings.TrimSpace(rawModel)
+	low := strings.ToLower(q)
+	var bare string
+	switch {
+	case strings.HasPrefix(low, "openai-codex/"):
+		bare = strings.TrimSpace(q[len("openai-codex/"):])
+	case strings.HasPrefix(low, "openai/"):
+		bare = strings.TrimSpace(q[len("openai/"):])
+	default:
+		return nil, nil, "", 0, domain.TierStandard, false
+	}
+	proxyBase := strings.TrimRight(strings.TrimSpace(spec.ProxyBaseURL), "/")
+	proxyToken := strings.TrimSpace(spec.ProxyToken)
+	if bare == "" || proxyBase == "" || proxyToken == "" {
+		return nil, nil, "", 0, domain.TierStandard, false
+	}
+
+	effURL := proxyBase + "/_vortex/codex-responses"
+	activeTier = domain.TierStandard
+	if requestedTier == domain.TierFast || requestedTier == domain.TierUltrafast {
+		if wireTier := domain.CodexWireServiceTier(requestedTier); wireTier != "" {
+			effURL = effURL + "/tier/" + wireTier
+			activeTier = requestedTier
+		}
+	}
+	ctxWin = domain.InferModelContextWindow("codex", bare)
+	st := &startupInputWire{
+		Connection: &startupConnectionWire{
+			APIFormat: "openai-responses",
+			BaseURL:   effURL,
+			APIKey:    proxyToken,
+			Headers:   map[string]string{"X-Vortex-Proxy-Token": proxyToken},
+		},
+	}
+	if ctxWin > 0 {
+		st.ContextWindow = uint64(ctxWin)
+	}
+	return &modelSelectionWire{ModelID: bare}, st, q, ctxWin, activeTier, true
+}
+
 func resolveDimCustomModelWithTier(spec agent.Spec, rawModel string, requestedTier domain.ServiceTier) (sel *modelSelectionWire, startup *startupInputWire, bound string, ctxWin int64, activeTier domain.ServiceTier) {
 	q := strings.TrimSpace(rawModel)
 	prov, entry, ok := domain.ResolveCustomModel(spec.ModelProviders, "dim", q)
 	if !ok {
+		if bSel, bStartup, bBound, bCtx, bTier, bridged := resolveDimBridgedCodexModel(spec, q, requestedTier); bridged {
+			return bSel, bStartup, bBound, bCtx, bTier
+		}
 		return parseModelSelection(q), nil, "", 0, domain.TierStandard
 	}
 	effAPI, effURL, ok := domain.ResolveMagpieModelEndpointForRuntime(prov, entry, "dim")

@@ -184,7 +184,7 @@ func TestSubagentPanelOverflowFilteringAndCompactDrawer(t *testing.T) {
 	}
 
 	// 1. Expand live work bar -> timeline overflow: 8 subagents show "展开其余 4 个子智能体" button.
-	s.sessions[thID].expanded["work-hdr/run-ov"] = true
+	s.sessions[thID].expanded[workSegmentKey("run-ov", 0)] = true
 	tt.Frame()
 	if err := tt.Click("展开其余 4 个子智能体"); err != nil {
 		t.Fatalf("expected 6+ timeline overflow button after expanding work-hdr, got err: %v", err)

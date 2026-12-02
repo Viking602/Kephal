@@ -179,6 +179,8 @@ type nativeTerminalView struct {
 	focus       int
 	surface     terminalSurface
 	style       terminalStyle
+	sentColors  terminal.DefaultColors
+	codexCLI    bool
 }
 
 type terminalSurface int
@@ -269,18 +271,19 @@ func (v *nativeTerminalView) toggleZoomActive() bool {
 	return true
 }
 
-func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string,
+func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string, colors terminal.DefaultColors,
 	params func(app.TerminalControl) any, stopped func()) (*nativeTerminalView, error) {
 	var direct *app.DirectTerminal
+	attach := params(app.TerminalControl{Protocol: app.NativeTerminalProtocol, Colors: colors})
 	if local := s.localApp(); local != nil {
 		var err error
-		direct, err = local.AttachDirectTerminal(ctx, prefix, params(app.TerminalControl{Protocol: app.NativeTerminalProtocol}))
+		direct, err = local.AttachDirectTerminal(ctx, prefix, attach)
 		if err != nil {
 			return nil, fmt.Errorf("attach terminal: %w", err)
 		}
 	} else {
 		var attached app.TerminalAttachment
-		if err := s.client.Call(ctx, prefix+"attach", "", params(app.TerminalControl{Protocol: app.NativeTerminalProtocol}), &attached); err != nil {
+		if err := s.client.Call(ctx, prefix+"attach", "", attach, &attached); err != nil {
 			return nil, fmt.Errorf("attach terminal: %w", err)
 		}
 		if attached.Protocol != app.NativeTerminalProtocol {
@@ -291,7 +294,7 @@ func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string,
 	v := &nativeTerminalView{
 		ctx: lifetime, cancel: cancel, client: s.client, direct: direct, prefix: prefix, params: params,
 		queue: make(chan terminalRequest, 128), panes: make(map[int]*terminalViewport),
-		splitRatios: make(map[int]float64), stopped: stopped,
+		splitRatios: make(map[int]float64), stopped: stopped, sentColors: colors,
 	}
 	v.notify = func() {
 		if v.pending.CompareAndSwap(false, true) {
@@ -385,7 +388,7 @@ func (v *nativeTerminalView) send(action string, params app.TerminalControl) boo
 	case v.queue <- terminalRequest{action, params}:
 		return true
 	default:
-		if action != "resize" && params.Event.Kind != "mouse" {
+		if action != "resize" && action != "colors" && params.Event.Kind != "mouse" {
 			v.report(errors.New("terminal input queue is full"))
 		}
 		return false
@@ -603,6 +606,9 @@ func (s *desktop) nativeTerminal(c *ui.Context, p palette, v *nativeTerminalView
 		})
 		return root
 	}
+	if colors := v.style.defaultColors(); colors != v.sentColors && v.send("colors", app.TerminalControl{Colors: colors}) {
+		v.sentColors = colors
+	}
 	for id := range v.panes {
 		if data.panes[id] == nil {
 			delete(v.panes, id)
@@ -704,8 +710,10 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 	}
 	pane.update(data, v.style.font)
 	ui.Column(c.Key(fmt.Sprintf("terminal-pane-%d", id))).Basis(0).Grow(weight).MinWidth(0).MinHeight(0).Clip().Children(func() {
+		// CLI tabs already have a header. Only identify individual panes when split.
+		showPaneControls := v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1)
 		label := ""
-		if v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1) {
+		if showPaneControls {
 			label = formatTerminalPaneTitle(data.Title)
 			if label == "" && v.surface == terminalCLI && len(d.panes) > 1 {
 				if s.isZH() {
@@ -721,7 +729,7 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 			}
 			label += fmt.Sprintf("%s %d", s.tr("Exit"), data.ExitCode)
 		}
-		if label != "" || v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1) {
+		if label != "" || showPaneControls {
 			hdrH := float32(26)
 			if v.surface == terminalCLI {
 				hdrH = 24
@@ -742,7 +750,7 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 					}
 					ui.Text(c, label).FontSize(11).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
 				}
-				if v.surface == terminalSidebar {
+				if !showPaneControls {
 					return
 				}
 				ui.Spacer(c)
@@ -1078,6 +1086,13 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 		return ui.Rect{X: x0 + float32(col)*w, Y: y0 + float32(row)*h, W: float32(span) * w, H: h}
 	}
 	style := &v.style
+	var promptRows []bool
+	var promptTint ui.Color
+	if v.codexCLI && p.data.ID == 1 {
+		// The CLI launches in pane 1. Additional panes run the user's shell.
+		promptTint = style.codexPromptTint()
+		promptRows = p.data.codexHistoryPrompts(rows, top)
+	}
 	paint.Clip(bounds, 0, func() {
 		for i, row := range rows {
 			for _, run := range row.Runs {
@@ -1085,7 +1100,11 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 				if run.Style.Attr&terminal.Inverse != 0 {
 					paint.Fill(cellRect(i, run.Col, run.Width), style.color(run.Style.Foreground, style.foreground), 0)
 				} else if bg != 0 {
-					paint.Fill(cellRect(i, run.Col, run.Width), style.color(bg, style.background), 0)
+					fill := style.color(bg, style.background)
+					if promptRows != nil && promptRows[i] {
+						fill = promptTint
+					}
+					paint.Fill(cellRect(i, run.Col, run.Width), fill, 0)
 				}
 			}
 		}
@@ -1101,6 +1120,9 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 				}
 				r := cellRect(i, run.Col, run.Width)
 				fg := style.color(run.Style.Foreground, style.foreground)
+				if promptRows != nil && promptRows[i] && isCodexFallbackText(run.Style) {
+					fg = style.foreground
+				}
 				if attr&terminal.Inverse != 0 {
 					fg = style.color(run.Style.Background, style.background)
 				}

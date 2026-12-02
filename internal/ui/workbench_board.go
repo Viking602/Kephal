@@ -344,6 +344,7 @@ func (s *desktop) launchBoardTaskInCLI(itemID, runtimeOverride string) {
 	}
 	var res app.BoardLaunchResult
 	s.call("board.launch_tern", app.BoardLaunchParams{
+		Colors:  s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors(),
 		ID:      itemID,
 		Runtime: runtimeOverride,
 	}, &res, func(err error) {

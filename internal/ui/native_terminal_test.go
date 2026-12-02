@@ -59,6 +59,9 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 	typed := false
 	for len(v.queue) > 0 {
 		r := <-v.queue
+		if r.action == "colors" {
+			continue // Default colors belong to the whole session.
+		}
 		if r.params.Pane != 2 {
 			t.Fatalf("sidebar sent %s to hidden pane %d", r.action, r.params.Pane)
 		}
@@ -242,9 +245,11 @@ func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := demoDesktop()
+	tb := app.TernTab{BlockID: "vpty-test"}
+	s.cliPTYView(tb.BlockID).term = v
 	tt := ui.NewTester(func(c *ui.Context) {
 		p := resolvePalette("system", false, c.Preferences())
-		s.nativeTerminal(c, p, v, terminalWorkspace).Fill()
+		s.cliBuiltinTerminalViewport(c, p, tb)
 	}, 640, 260)
 	tt.Frame()
 	tt.Frame()
@@ -313,6 +318,10 @@ func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
 	}
 	if len(v.display.Load().panes) != 1 {
 		t.Fatal("removed split retained its viewport data")
+	}
+	tt.Frame()
+	if tt.HasText("Text pane") {
+		t.Fatal("single CLI pane should not repeat its title below the tab header")
 	}
 }
 

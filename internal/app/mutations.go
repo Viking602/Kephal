@@ -340,6 +340,30 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.cancelInstall(p)
+	case "runtime.auth.login":
+		p, err := params[AuthLoginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.startRuntimeAuth(ctx, "login", p)
+	case "runtime.auth.logout":
+		p, err := params[AuthLoginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.startRuntimeAuth(ctx, "logout", p)
+	case "runtime.auth.cancel":
+		p, err := params[AuthLoginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.cancelRuntimeAuth(p)
+	case "runtime.auth.input":
+		p, err := params[AuthInputParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.sendRuntimeAuthInput(p)
 	case "task.delegate":
 		p, err := params[DelegateParams](req)
 		if err != nil {
@@ -597,11 +621,11 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 	effort := domain.EffectiveEffort(effIn, rtCfg.Effort)
 	var tier domain.ServiceTier
 	if domain.RuntimeSupportsSpeed(p.Runtime) {
-		tierIn := p.ServiceTier
+		tierIn := domain.NormalizeServiceTier(p.ServiceTier)
 		if tierIn == domain.TierDefault && project.DefaultServiceTier != domain.TierDefault && (project.DefaultRuntime == "" || project.DefaultRuntime == p.Runtime) {
 			tierIn = project.DefaultServiceTier
 		}
-		tier = domain.EffectiveServiceTier(tierIn, rtCfg.ServiceTier)
+		tier = domain.EffectiveServiceTier(a.sessionServiceTier(a.settings, p.Runtime, model, tierIn), domain.TierStandard)
 	}
 	var modelEfforts map[string]domain.EffortLevel
 	if len(p.ModelEfforts) > 0 {

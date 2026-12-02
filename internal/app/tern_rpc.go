@@ -7,6 +7,7 @@ import (
 
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
+	"kephal/internal/terminal"
 	"kephal/internal/tern"
 )
 
@@ -15,13 +16,14 @@ type TernTab = tern.AgentTab
 type TernSendParams = tern.SendParams
 
 type TernSpawnParams struct {
-	ProjectID     string `json:"project_id,omitempty"`
-	Name          string `json:"name,omitempty"`
-	AgentKind     string `json:"agent_kind"`
-	Cwd           string `json:"cwd,omitempty"`
-	InitialPrompt string `json:"initial_prompt,omitempty"`
-	HostOverride  string `json:"host_override,omitempty"`
-	ShellOverride string `json:"shell_override,omitempty"`
+	Colors        terminal.DefaultColors `json:"colors,omitzero"`
+	ProjectID     string                 `json:"project_id,omitempty"`
+	Name          string                 `json:"name,omitempty"`
+	AgentKind     string                 `json:"agent_kind"`
+	Cwd           string                 `json:"cwd,omitempty"`
+	InitialPrompt string                 `json:"initial_prompt,omitempty"`
+	HostOverride  string                 `json:"host_override,omitempty"`
+	ShellOverride string                 `json:"shell_override,omitempty"`
 }
 
 type TernBlockParams struct {
@@ -93,6 +95,7 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 			}
 		}
 		return a.spawnCLITab(ctx, tern.SpawnParams{
+			Colors:        p.Colors,
 			Name:          p.Name,
 			AgentKind:     p.AgentKind,
 			Cwd:           cwd,
@@ -109,7 +112,7 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 		return a.relaunchCLITabInExternal(p.BlockID, p.HostOverride)
 
 	case "tern.pty.attach", "tern.pty.frame", "tern.pty.stream", "tern.pty.input", "tern.pty.resize",
-		"tern.pty.focus", "tern.pty.split", "tern.pty.ratio", "tern.pty.closePane":
+		"tern.pty.focus", "tern.pty.split", "tern.pty.ratio", "tern.pty.closePane", "tern.pty.colors":
 		if a.cliTerms == nil {
 			return nil, domain.ErrInvalid
 		}
