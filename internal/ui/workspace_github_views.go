@@ -240,7 +240,7 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 		// Search + subtle repo switcher chip
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				field.Input(c.Key("pr-search"), &pv.gh.prSearch, field.InputProps{
+				glassFieldInput(c.Key("pr-search"), p, &pv.gh.prSearch, field.InputProps{
 					Placeholder: s.tr("Filter PRs…"),
 					Prefix:      kubai.Search(),
 					Variant:     field.InputOutlined,
@@ -449,7 +449,7 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 func (s *desktop) renderGitHubRepoEditor(c *ui.Context, p palette, t domain.Thread, pv *panelView, forPR bool) {
 	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			field.Input(c.Key("gh-repo-override"), &pv.gh.repoDraft, field.InputProps{
+			glassFieldInput(c.Key("gh-repo-override"), p, &pv.gh.repoDraft, field.InputProps{
 				Placeholder: "owner/repo",
 				Prefix:      kubai.FolderGit2(),
 				Variant:     field.InputOutlined,
@@ -487,17 +487,17 @@ func (s *desktop) renderCreatePRForm(c *ui.Context, p palette, t domain.Thread, 
 					Padding(1, 7).Radius(999).Background(p.AccentSurface.Alpha(0.85)).SingleLine()
 			}
 		})
-		field.Input(c.Key("pr-create-title"), &pv.gh.prCreateTitle, field.InputProps{
+		glassFieldInput(c.Key("pr-create-title"), p, &pv.gh.prCreateTitle, field.InputProps{
 			Placeholder: s.tr("PR title"),
 			Variant:     field.InputOutlined,
 			Size:        ltheme.Small,
 		}).Label(s.tr("PR title"))
-		field.Input(c.Key("pr-create-base"), &pv.gh.prCreateBase, field.InputProps{
+		glassFieldInput(c.Key("pr-create-base"), p, &pv.gh.prCreateBase, field.InputProps{
 			Placeholder: s.tr("Base branch (optional)"),
 			Variant:     field.InputOutlined,
 			Size:        ltheme.Small,
 		}).Label(s.tr("Base branch (optional)")).Font(p.CodeFont)
-		field.TextArea(c.Key("pr-create-body"), &pv.gh.prCreateBody, field.TextAreaProps{
+		glassFieldTextArea(c.Key("pr-create-body"), p, &pv.gh.prCreateBody, field.TextAreaProps{
 			Placeholder: s.tr("Describe this pull request in Markdown…"),
 			MinRows:     3,
 		})
@@ -993,7 +993,7 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 							paintComposerChrome(replyCard, p, replyFocused, false, 11, true)
 							replyCard.Children(func() {
 								ui.Column(c).FillWidth().Padding(9, 11, 8, 11).Gap(6).Children(func() {
-									ui.TextAreaBase(c.Key("pr-reply-ta-"+th.ID), &pv.gh.prReplyDraft).
+									glassTextArea(c.Key("pr-reply-ta-"+th.ID), p, &pv.gh.prReplyDraft).
 										Placeholder(s.tr("Write a reply in Markdown…")).PlaceholderColor(p.TextSubtle).
 										Label(s.tr("Reply")).FillWidth().Lines(2, 5).Padding(1, 0).
 										FontSize(12.5).LineHeight(1.5).TextColor(p.Text).FocusRing(false).
@@ -1184,7 +1184,7 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 									}
 								})
 							} else {
-								ui.TextAreaBase(c.Key("pr-comment-ta"), &pv.gh.prCommentDraft).
+								glassTextArea(c.Key("pr-comment-ta"), p, &pv.gh.prCommentDraft).
 									Placeholder(s.tr("Write a comment or review in Markdown…")).PlaceholderColor(p.TextSubtle).
 									Label(s.tr("Comment")).FillWidth().Lines(2, 6).Padding(2, 0).
 									FontSize(13).LineHeight(1.55).TextColor(p.Text).FocusRing(false).
@@ -1654,7 +1654,7 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				field.Input(c.Key("issue-search"), &pv.gh.issueSearch, field.InputProps{
+				glassFieldInput(c.Key("issue-search"), p, &pv.gh.issueSearch, field.InputProps{
 					Placeholder: s.tr("Filter issues…"),
 					Prefix:      kubai.Search(),
 					Variant:     field.InputOutlined,
@@ -2119,7 +2119,7 @@ func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv 
 											}
 										})
 									} else {
-										ui.TextAreaBase(c.Key("issue-comment-ta"), &pv.gh.issueCommentDraft).
+										glassTextArea(c.Key("issue-comment-ta"), p, &pv.gh.issueCommentDraft).
 											Placeholder(s.tr("Write a comment or review in Markdown…")).PlaceholderColor(p.TextSubtle).
 											Label(s.tr("Comment")).FillWidth().Lines(2, 6).Padding(2, 0).
 											FontSize(13).LineHeight(1.55).TextColor(p.Text).FocusRing(false).

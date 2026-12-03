@@ -64,7 +64,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 				ui.Text(c, s.tr("Relay server URL")).FontSize(12.5).FontWeight(560).TextColor(p.Text)
 				ui.Text(c, s.tr("Cloudflare Workers or self-hosted vortex-relay URL (leave blank until deployed).")).
 					FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted)
-				field.Input(c.Key("relay-url-input"), &s.relay.relayURL, field.InputProps{
+				glassFieldInput(c.Key("relay-url-input"), p, &s.relay.relayURL, field.InputProps{
 					Placeholder: "https://vortex-relay.<your-subdomain>.workers.dev",
 					Size:        ltheme.Middle,
 				}).FillWidth()
@@ -257,20 +257,20 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 			}
 			modeStage.Children(func() {
 				if s.relay.clientMode == 0 {
-					field.Input(c.Key("relay-client-qr-in"), &s.relay.clientQRURI, field.InputProps{
+					glassFieldInput(c.Key("relay-client-qr-in"), p, &s.relay.clientQRURI, field.InputProps{
 						Placeholder: "vortex-relay://pair?v=1&r=...&c=7K4M-9P2X",
 						Size:        ltheme.Middle,
 					}).FillWidth()
 				} else {
 					ui.Row(c).FillWidth().Gap(10).Children(func() {
 						ui.Box(c).Grow(2).MinWidth(0).Children(func() {
-							field.Input(c.Key("relay-client-url-in"), &s.relay.clientURL, field.InputProps{
+							glassFieldInput(c.Key("relay-client-url-in"), p, &s.relay.clientURL, field.InputProps{
 								Placeholder: "https://vortex-relay.<your-subdomain>.workers.dev",
 								Size:        ltheme.Middle,
 							}).FillWidth()
 						})
 						ui.Box(c).Grow(1).MinWidth(140).Children(func() {
-							field.Input(c.Key("relay-client-code-in"), &s.relay.clientCode, field.InputProps{
+							glassFieldInput(c.Key("relay-client-code-in"), p, &s.relay.clientCode, field.InputProps{
 								Placeholder: "7K4M-9P2X",
 								Size:        ltheme.Middle,
 							}).FillWidth()
@@ -323,7 +323,7 @@ func (s *desktop) relayHostMetaInputs(c *ui.Context, p palette, stack bool) {
 	}
 	col1.Children(func() {
 		ui.Text(c, s.tr("Host display name")).FontSize(12).FontWeight(560).TextColor(p.Text)
-		field.Input(c.Key("relay-hostname-input"), &s.relay.hostName, field.InputProps{
+		glassFieldInput(c.Key("relay-hostname-input"), p, &s.relay.hostName, field.InputProps{
 			Placeholder: "My Mac Studio",
 			Size:        ltheme.Middle,
 		}).FillWidth()

@@ -146,7 +146,11 @@ func (a *App) startRuntimeAuth(ctx context.Context, action string, p AuthLoginPa
 	if action == "logout" {
 		timeout = 30 * time.Second
 	}
-	jobCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	baseCtx := a.appCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	jobCtx, cancel := context.WithTimeout(baseCtx, timeout)
 
 	var (
 		cmd *exec.Cmd
@@ -320,19 +324,26 @@ var (
 
 func extractAuthHints(output string) (authURL, userCode, email string) {
 	if matches := authURLRegex.FindAllString(output, -1); len(matches) > 0 {
+		var fallbackLoopback string
 		for _, raw := range matches {
 			u := strings.TrimRight(raw, ".,;:!?)]}\"'")
 			low := strings.ToLower(u)
+			if strings.Contains(low, "://localhost") || strings.Contains(low, "://127.0.0.1") {
+				fallbackLoopback = u
+				continue
+			}
 			if strings.Contains(low, "oauth") || strings.Contains(low, "auth") ||
 				strings.Contains(low, "login") || strings.Contains(low, "authorize") ||
 				strings.Contains(low, "device") || strings.Contains(low, "accounts.google") ||
 				strings.Contains(low, "claude.ai") || strings.Contains(low, "anthropic") ||
-				strings.Contains(low, "openai") || strings.Contains(low, "chatgpt") ||
-				strings.Contains(low, "localhost") || strings.Contains(low, "127.0.0.1") {
+				strings.Contains(low, "openai") || strings.Contains(low, "chatgpt") {
 				authURL = u
 			} else if authURL == "" {
 				authURL = u
 			}
+		}
+		if authURL == "" {
+			authURL = fallbackLoopback
 		}
 	}
 	if m := authCodeRegex.FindStringSubmatch(output); len(m) >= 2 {
@@ -388,36 +399,55 @@ func (a *App) runRuntimeAuth(ctx context.Context, cancel context.CancelFunc, rt,
 	defer stopWatch()
 
 	var observedEmail string
-	buf := make([]byte, 2048)
-	for {
-		n, rerr := pr.Read(buf)
-		if n > 0 {
-			chunk := sanitizeInstallChunk(string(buf[:n]))
-			if chunk != "" {
-				a.auth.mu.Lock()
-				j := a.auth.jobs[rt]
-				j.Output = appendCappedLog(j.Output, chunk)
-				u, code, em := extractAuthHints(j.Output)
-				if u != "" {
-					j.AuthURL = u
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 2048)
+		for {
+			n, rerr := pr.Read(buf)
+			if n > 0 {
+				chunk := sanitizeInstallChunk(string(buf[:n]))
+				if chunk != "" {
+					a.auth.mu.Lock()
+					j := a.auth.jobs[rt]
+					j.Output = appendCappedLog(j.Output, chunk)
+					u, code, em := extractAuthHints(j.Output)
+					if u != "" {
+						j.AuthURL = u
+					}
+					if code != "" {
+						j.UserCode = code
+					}
+					if em != "" {
+						observedEmail = em
+					}
+					a.auth.jobs[rt] = j
+					a.auth.mu.Unlock()
 				}
-				if code != "" {
-					j.UserCode = code
-				}
-				if em != "" {
-					observedEmail = em
-				}
-				a.auth.jobs[rt] = j
-				a.auth.mu.Unlock()
+			}
+			if rerr != nil {
+				return
 			}
 		}
-		if rerr != nil {
-			break
-		}
-	}
-	_ = pr.Close()
+	}()
 
 	waitErr := proc.Wait()
+	select {
+	case <-readDone:
+		_ = pr.Close()
+	case <-time.After(500 * time.Millisecond):
+		// A detached grandchild (such as a browser) may still hold the write end
+		// of the pipe. Proceed with login completion and close pr once EOF arrives.
+		go func() {
+			<-readDone
+			_ = pr.Close()
+		}()
+	}
+
+	a.auth.mu.Lock()
+	email := observedEmail
+	a.auth.mu.Unlock()
+
 	if ctx.Err() != nil {
 		state := AuthCancelled
 		msg := "Sign-in cancelled."
@@ -440,8 +470,8 @@ func (a *App) runRuntimeAuth(ctx context.Context, cancel context.CancelFunc, rt,
 		return
 	}
 
-	if action == "login" && rt == "agy" && observedEmail != "" && a.dataDir != "" {
-		agy.SaveDisplayAccountEmail(a.dataDir, observedEmail)
+	if action == "login" && rt == "agy" && email != "" && a.dataDir != "" {
+		agy.SaveDisplayAccountEmail(a.dataDir, email)
 	}
 
 	// Refresh live account, quota, and model catalog immediately after login/logout.

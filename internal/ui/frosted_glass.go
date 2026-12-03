@@ -73,8 +73,9 @@ func (m frostedMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]floa
 // single-pane header with the 760px scrolling column into an >85% full-screen redraw.
 type scopedBlurFrostedMaterial struct {
 	frostedMaterial
-	maxBlurWidth float32
-	scopeBlur    bool
+	maxBlurWidth            float32
+	scopeBlur               bool
+	keepTranslucentOnBypass bool
 }
 
 func (m scopedBlurFrostedMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
@@ -100,7 +101,7 @@ func (m scopedBlurFrostedMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, rad
 		glass.Blur{Radius: m.Radius}.PaintMaterial(p, blurBox, blurRadii)
 	}
 	tint := m.Tint
-	if m.Radius > 0 && m.BypassBlur {
+	if m.Radius > 0 && m.BypassBlur && !m.keepTranslucentOnBypass {
 		if m.Fallback.A > 0 {
 			tint = m.Fallback
 		} else {

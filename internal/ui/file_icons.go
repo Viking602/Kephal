@@ -16,8 +16,8 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	mmd "github.com/egoist/mygo/ui/markdown"
 	mdparser "github.com/egoist/mygo/ui/markdown/parser"
+	mmd "github.com/egoist/mygo/vorteximage/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/code"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -828,7 +828,7 @@ func chatMarkdownRevealed(el ui.Element) bool {
 	if pacing != nil && *pacing != nil && **pacing {
 		return false
 	}
-	return lmarkdown.Revealed(el)
+	return mmd.Revealed(el)
 }
 
 func chatMarkdownTheme(tk *ltheme.Tokens, fontSize, lineHeight float32) *mmd.Theme {
@@ -1673,6 +1673,8 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	if selPalette.Text.A == 0 {
 		selPalette = resolvePalette(s.prefs.Theme, tk.Dark, c.Preferences())
 	}
+	menuOptions := glassContextMenuOptions(selPalette)
+	o.MenuOptions = &menuOptions
 	var md ui.Element
 	root.Children(func() {
 		if streamNow {

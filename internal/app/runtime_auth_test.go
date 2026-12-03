@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"kephal/internal/domain"
+	"kephal/internal/ipc"
 	agent "kephal/internal/runtime"
 )
 
@@ -50,6 +52,13 @@ Successfully logged in as alice@example.com
 	}
 	if email != "alice@example.com" {
 		t.Fatalf("unexpected email: %q", email)
+	}
+
+	// Loopback callback URLs printed after an OAuth authorize URL must not overwrite it.
+	both := "Navigate to https://auth.openai.com/oauth/authorize?state=xyz\nListening on http://localhost:1455/auth/callback\n"
+	u2, _, _ := extractAuthHints(both)
+	if u2 != "https://auth.openai.com/oauth/authorize?state=xyz" {
+		t.Fatalf("expected non-loopback auth URL to win over callback URL, got %q", u2)
 	}
 }
 
@@ -209,5 +218,129 @@ func TestStartRuntimeAuthLoginLogoutAndCancel(t *testing.T) {
 	agyDone := waitDone("agy")
 	if agyDone.State != AuthCancelled {
 		t.Fatalf("expected AuthCancelled after cancel, got %+v", agyDone)
+	}
+}
+
+// TestHandleRuntimeAuthRPCNoDeadlock guards against re-entering a.mu when
+// runtime.auth.login/logout/cancel/input are dispatched through App.Handle.
+func TestHandleRuntimeAuthRPCNoDeadlock(t *testing.T) {
+	appCtx, appCancel := context.WithCancel(context.Background())
+	defer appCancel()
+
+	a := &App{
+		appCtx:   appCtx,
+		dataDir:  t.TempDir(),
+		settings: domain.DefaultRuntimeSettings(),
+		auth:     newRuntimeAuthState(),
+		adapters: map[string]agent.Adapter{
+			"codex": &authMockAdapter{name: "Codex", email: "codex@example.com"},
+		},
+	}
+	t.Cleanup(func() {
+		appCancel()
+		a.cancelAuthJobs()
+		a.workers.Wait()
+	})
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.auth.buildCmd = func(ctx context.Context, runtimeID, action, providerID string, cfg domain.RuntimeConfig) (*exec.Cmd, error) {
+		mode := "hang"
+		if action == "logout" {
+			mode = "logout_ok"
+		}
+		cmd := exec.CommandContext(ctx, exePath, "-test.run=^TestRuntimeAuthHelperProcess$")
+		cmd.Env = append(os.Environ(), "KEPHAL_TEST_AUTH_HELPER="+mode)
+		return cmd, nil
+	}
+
+	callRPC := func(method string, payload any) any {
+		t.Helper()
+		var raw json.RawMessage
+		if payload != nil {
+			b, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatalf("marshal %s: %v", method, err)
+			}
+			raw = b
+		}
+		type result struct {
+			res any
+			err error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			r, err := a.Handle(context.Background(), ipc.Request{
+				Version:   ipc.Version,
+				Method:    method,
+				CommandID: domain.ID(),
+				Params:    raw,
+			})
+			ch <- result{res: r, err: err}
+		}()
+		select {
+		case out := <-ch:
+			if out.err != nil {
+				t.Fatalf("Handle(%s) failed: %v", method, out.err)
+			}
+			return out.res
+		case <-time.After(3 * time.Second):
+			t.Fatalf("Handle(%s) timed out (possible deadlock on App.mu)", method)
+			return nil
+		}
+	}
+
+	// 1. runtime.auth.login through Handle must not deadlock on a.mu and must not block settings.get.
+	res := callRPC("runtime.auth.login", AuthLoginParams{Runtime: "codex"})
+	job, ok := res.(AuthJob)
+	if !ok || job.State != AuthRunning {
+		t.Fatalf("expected running AuthJob, got %#v", res)
+	}
+	_ = callRPC("settings.get", nil)
+	_ = callRPC("runtime.auth.status", nil)
+
+	// 2. runtime.auth.cancel through Handle must stop the hanging job promptly.
+	_ = callRPC("runtime.auth.cancel", AuthLoginParams{Runtime: "codex"})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := callRPC("runtime.auth.status", nil).(AuthStatusResponse)
+		if st.Jobs["codex"].State == AuthCancelled {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if st := a.authStatus().Jobs["codex"]; st.State != AuthCancelled {
+		t.Fatalf("expected AuthCancelled after Handle cancel, got %+v", st)
+	}
+
+	// 3. runtime.auth.logout through Handle must also run without deadlock.
+	_ = callRPC("runtime.auth.logout", AuthLoginParams{Runtime: "codex"})
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := a.authStatus().Jobs["codex"]
+		if st.State == AuthSucceeded {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if st := a.authStatus().Jobs["codex"]; st.State != AuthSucceeded {
+		t.Fatalf("expected AuthSucceeded after Handle logout, got %+v", st)
+	}
+
+	// 4. App shutdown context cancellation must cancel active auth jobs immediately.
+	_ = callRPC("runtime.auth.login", AuthLoginParams{Runtime: "codex"})
+	time.Sleep(80 * time.Millisecond)
+	appCancel()
+	done := make(chan struct{})
+	go func() {
+		a.workers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("active auth worker did not exit promptly after appCtx cancellation")
 	}
 }

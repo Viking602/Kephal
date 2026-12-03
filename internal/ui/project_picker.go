@@ -934,7 +934,7 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 	ui.Row(c).FillWidth().Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, s.closeProjectPicker)
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := field.Input(c.Key("picker-source-search"), &s.picker.sourceQuery, field.InputProps{
+			in := glassFieldInput(c.Key("picker-source-search"), p, &s.picker.sourceQuery, field.InputProps{
 				Placeholder: s.tr("Search…"),
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
@@ -1091,7 +1091,7 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := field.Input(c.Key("picker-local-path"), &s.picker.pathInput, field.InputProps{
+			in := glassFieldInput(c.Key("picker-local-path"), p, &s.picker.pathInput, field.InputProps{
 				Placeholder: pathPlaceholder,
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
@@ -1347,7 +1347,7 @@ func (s *desktop) projectPickerCreateView(c *ui.Context, p palette) {
 	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := field.Input(c.Key("picker-create-name"), &s.picker.nameOrURL, field.InputProps{
+			in := glassFieldInput(c.Key("picker-create-name"), p, &s.picker.nameOrURL, field.InputProps{
 				Placeholder: s.tr("Project name (e.g. my-app)"),
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
@@ -1407,7 +1407,7 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := field.Input(c.Key("picker-clone-url"), &s.picker.nameOrURL, field.InputProps{
+			in := glassFieldInput(c.Key("picker-clone-url"), p, &s.picker.nameOrURL, field.InputProps{
 				Placeholder: placeholder,
 				Variant:     field.InputBorderless,
 				Size:        ltheme.Middle,
@@ -1460,7 +1460,7 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, destLabel).FontSize(12).FontWeight(500).TextColor(p.TextSubtle).Shrink(0)
 			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				field.Input(c.Key("picker-dest-parent"), &s.picker.destParent, field.InputProps{
+				glassFieldInput(c.Key("picker-dest-parent"), p, &s.picker.destParent, field.InputProps{
 					Placeholder: s.defaultProjectParentDir(),
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,

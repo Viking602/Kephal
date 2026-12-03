@@ -340,30 +340,6 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.cancelInstall(p)
-	case "runtime.auth.login":
-		p, err := params[AuthLoginParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.startRuntimeAuth(ctx, "login", p)
-	case "runtime.auth.logout":
-		p, err := params[AuthLoginParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.startRuntimeAuth(ctx, "logout", p)
-	case "runtime.auth.cancel":
-		p, err := params[AuthLoginParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.cancelRuntimeAuth(p)
-	case "runtime.auth.input":
-		p, err := params[AuthInputParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.sendRuntimeAuthInput(p)
 	case "task.delegate":
 		p, err := params[DelegateParams](req)
 		if err != nil {

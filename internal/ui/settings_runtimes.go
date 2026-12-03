@@ -41,7 +41,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 		ui.Row(c).FillWidth().Height(34).Padding(0, 10, 0, 12).Gap(7).Radius(9).AlignItems(ui.Center).
 			Background(p.Surface).Border(1, p.Border).Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
-			ui.TextInputBase(c.Key("settings-agent-search"), &s.settingsRuntimeQuery).
+			glassTextInput(c.Key("settings-agent-search"), p, &s.settingsRuntimeQuery).
 				Placeholder(s.tr("Search agents…")).PlaceholderColor(p.TextSubtle).
 				Label(s.tr("Search agents…")).FontSize(12.5).TextColor(p.Text).FocusRing(false).
 				Grow(1).MinWidth(0)
@@ -781,7 +781,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				}
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						in := field.Input(c.Key("exe-"+rt), &exeVal, field.InputProps{
+						in := glassFieldInput(c.Key("exe-"+rt), p, &exeVal, field.InputProps{
 							Placeholder: exePlaceholder,
 							Variant:     field.InputOutlined,
 							Size:        ltheme.Small,
@@ -836,7 +836,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 					inWrap.Width(260)
 				}
 				inWrap.Children(func() {
-					in := field.Input(c.Key("extra-"+rt), &extraVal, field.InputProps{
+					in := glassFieldInput(c.Key("extra-"+rt), p, &extraVal, field.InputProps{
 						Placeholder: runtimeExtraArgsPlaceholder(rt),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
@@ -873,7 +873,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				s.animatedDisclosureBody(c, envRoot, "rt-env-body-"+rt, envOpen, envProg, func() {
 					ui.Column(c).FillWidth().Padding(10, 0, 0, 21).Gap(6).Children(func() {
 						envBuf := s.settingsEnvText[rt]
-						ta := field.TextArea(c.Key("env-"+rt), &envBuf, field.TextAreaProps{
+						ta := glassFieldTextArea(c.Key("env-"+rt), p, &envBuf, field.TextAreaProps{
 							Placeholder: runtimeEnvPlaceholder(rt),
 							Variant:     field.InputOutlined,
 							MinRows:     2,

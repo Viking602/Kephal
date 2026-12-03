@@ -153,6 +153,9 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	if strings.HasPrefix(req.Method, "board.") {
 		return a.boardRPC(ctx, req)
 	}
+	if strings.HasPrefix(req.Method, "dag.") {
+		return a.dagRPC(ctx, req)
+	}
 	if strings.HasPrefix(req.Method, "github.") {
 		return a.githubRPC(ctx, req)
 	}
@@ -306,6 +309,30 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		return a.installStatus(), nil
 	case "runtime.auth.status":
 		return a.authStatus(), nil
+	case "runtime.auth.login":
+		p, err := params[AuthLoginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.startRuntimeAuth(ctx, "login", p)
+	case "runtime.auth.logout":
+		p, err := params[AuthLoginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.startRuntimeAuth(ctx, "logout", p)
+	case "runtime.auth.cancel":
+		p, err := params[AuthLoginParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.cancelRuntimeAuth(p)
+	case "runtime.auth.input":
+		p, err := params[AuthInputParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.sendRuntimeAuthInput(p)
 	case "files", "file", "changes", "diff":
 		return a.workspace(ctx, req)
 	case "artifact":

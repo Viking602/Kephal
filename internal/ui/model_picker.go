@@ -450,7 +450,7 @@ func (s *desktop) modelSelectorPill(
 			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 0, 4, 0)
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					in := field.Input(c.Key(key+"-custom-input"), &s.customModelDraft, field.InputProps{
+					in := glassFieldInput(c.Key(key+"-custom-input"), p, &s.customModelDraft, field.InputProps{
 						Placeholder: s.tr("Custom model ID…"),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
@@ -1900,7 +1900,7 @@ func (s *desktop) unifiedModelSelectorPill(
 			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 0, 4, 0)
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					in := field.Input(c.Key(key+"-custom-input"), &s.customModelDraft, field.InputProps{
+					in := glassFieldInput(c.Key(key+"-custom-input"), p, &s.customModelDraft, field.InputProps{
 						Placeholder: s.tr("Custom model ID…"),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,

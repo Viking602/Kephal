@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
-
-	"kephal/internal/terminal"
 )
 
 func (m *Manager) checkToken(r *http.Request) bool {
@@ -585,81 +583,14 @@ func (m *Manager) handleDAGLaunchNode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	var req struct {
-		Title   string                 `json:"title"`
-		Colors  terminal.DefaultColors `json:"colors,omitzero"`
-		Kind    string                 `json:"kind"`
-		Runner  string                 `json:"runner"`
-		Sandbox string                 `json:"sandbox"`
-		Desc    string                 `json:"desc"`
-		Prompt  string                 `json:"prompt"`
-	}
+	var req LaunchNodeParams
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	runner := strings.ToLower(strings.TrimSpace(req.Runner))
-	if runner == "mude-1.0" || runner == "openjev-9b" {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = w.Write([]byte(`{"ok":false,"message":"System-1 判断节点由工作流自动路由（可点击右上角「试跑门禁」测试）"}`))
-		return
-	}
-	agentKind := runner
-	switch agentKind {
-	case "claude", "codex", "agy", "pi", "dim", "shell":
-	case "container-exec":
-		agentKind = "codex"
-	default:
-		if req.Kind == "shell" {
-			agentKind = "shell"
-		} else {
-			agentKind = "claude"
-		}
-	}
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = "DAG 节点"
-	}
-	bodyPrompt := strings.TrimSpace(req.Prompt)
-	if bodyPrompt == "" {
-		bodyPrompt = strings.TrimSpace(req.Desc)
-	}
-	var prompt string
-	if agentKind == "shell" {
-		prompt = bodyPrompt
-	} else {
-		prompt = fmt.Sprintf("[DAG 节点: %s]\n沙盒隔离要求: %s\n执行指令:\n%s", title, strings.TrimSpace(req.Sandbox), bodyPrompt)
-	}
-	spawnParams := SpawnParams{
-		Name:          fmt.Sprintf("DAG · %s", title),
-		AgentKind:     agentKind,
-		InitialPrompt: prompt,
-	}
-	m.mu.Lock()
-	hook := m.spawnHook
-	m.mu.Unlock()
-	var (
-		tab AgentTab
-		err error
-	)
-	if hook != nil {
-		spawnParams.Colors = req.Colors
-		tab, err = hook(r.Context(), spawnParams)
-	} else {
-		tab, err = m.SpawnAgentTab(r.Context(), spawnParams)
-	}
+	res := m.LaunchDAGNode(r.Context(), req)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if err != nil {
-		resp, _ := json.Marshal(map[string]any{"ok": false, "message": err.Error()})
-		_, _ = w.Write(resp)
-		return
-	}
-	resp, _ := json.Marshal(map[string]any{
-		"ok":       true,
-		"block_id": tab.BlockID,
-		"title":    tab.Title,
-		"message":  fmt.Sprintf("已启动 [%s] 终端标签，点击顶部「CLI」即可查看输出或交互", tab.Title),
-	})
+	resp, _ := json.Marshal(res)
 	_, _ = w.Write(resp)
 }
 

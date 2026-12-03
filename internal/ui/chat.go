@@ -369,7 +369,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						s.composerSkillsStrip(c, p, "new", &s.newSkills)
 						s.composerAttachmentsStrip(c, p, "new", &s.newAttachments)
 						editor := *ui.Local(card, "draftEditor", func() *composerDraftEditor { return &composerDraftEditor{} })
-						in := editor.textArea(c.Key("new-compose-input"), &s.newDraft, nil).
+						in := editor.textArea(c.Key("new-compose-input"), p, &s.newDraft, nil).
 							Placeholder(s.tr("Ask anything…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Message")).FillWidth().Lines(2, 7).Padding(2, 0).
 							FontSize(p.ChatFontSize).LineHeight(1.55).TextColor(p.Text).FocusRing(false).
@@ -631,17 +631,8 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 						ui.Row(c).FillWidth().Gap(10).Margin(8, 0, 0, 0).AlignItems(ui.Stretch).Children(func() {
 							for _, st := range starters {
 								item := st
-								card := ui.ButtonBase(c.Key(item.key)).Label(item.title).
-									Grow(1).Basis(0).Padding(12, 13).Gap(6).Radius(12).Column().AlignItems(ui.Start).Justify(ui.Start).
-									Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
-								if card.Hovered() {
-									card.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-								}
-								card.Children(func() {
-									ui.Icon(c, item.icon).FontSize(15).TextColor(p.Accent).Shrink(0)
-									ui.Text(c, item.title).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…")
-									ui.Text(c, item.desc).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).MaxLines(3).Ellipsis("…")
-								}).OnClick(func() {
+								starterPromptCard(c, p, item.key, item.title, item.desc, item.icon).
+									Grow(1).Basis(0).OnClick(func() {
 									s.newDraft = item.prompt
 								})
 							}
@@ -948,6 +939,37 @@ func (s *desktop) conversationLoadingSkeleton(c *ui.Context, p palette, v *sessi
 	})
 }
 
+// starterPromptCard shares the workbench's optical glass card treatment across
+// the new-session canvas and the welcome screen for empty conversations.
+func starterPromptCard(c *ui.Context, p palette, key, title, description string, icon *ui.SVG) ui.Element {
+	card := ui.ButtonBase(c.Key(key)).Label(title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
+		MinWidth(0).Padding(12, 13).Gap(7).Radius(radiusCard).
+		Cursor(ui.CursorPointer).Transition(p.Transition)
+	material, border := settingsGlassCardMaterial(p), settingsGlassCardBorder(p)
+	if card.Pressed() || card.Hovered() {
+		// Keep the same material as the card gains contrast against its backdrop.
+		base := settingsSurfaceBase(p).Mix(p.Text, 0.035)
+		if card.Pressed() {
+			base = base.Mix(p.Text, 0.05)
+		}
+		material = translucentGlassMaterial(p, base, 0.64, 0.58)
+		border = border.Mix(p.Text, 0.14)
+	}
+	if card.FocusVisible() {
+		border = p.Focus
+	}
+	return card.Material(material).Border(1, border).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(23, 23).Radius(radiusBadge).Center().Shrink(0).
+				Background(p.AccentSurface).Children(func() {
+					ui.Icon(c, icon).FontSize(13).TextColor(p.Accent)
+				})
+			ui.Text(c, title).Grow(1).MinWidth(0).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
+		})
+		ui.Text(c, description).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).MaxLines(3).Ellipsis("…")
+	})
+}
+
 func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *sessionView, bottomInset float32) {
 	proj := s.projectFor(t.ProjectID)
 	effModel := s.effectiveThreadModel(t)
@@ -1013,23 +1035,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 				ui.Row(c).Wrap().Justify(ui.Center).Gap(10).FillWidth().Margin(6, 0, 0, 0).Children(func() {
 					for _, st := range starters {
 						item := st
-						card := ui.ButtonBase(c.Key(item.key)).Label(item.title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
-							Width(188).Padding(12, 13).Gap(7).Radius(10).
-							Background(p.SurfaceRaised).Border(1, p.Border).
-							Cursor(ui.CursorPointer).Transition(p.Transition)
-						if card.Hovered() {
-							card.Background(p.Surface).BorderColor(p.BorderStrong)
-						}
-						card.Children(func() {
-							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-								ui.Box(c).Size(23, 23).Radius(6).Center().Shrink(0).
-									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Icon(c, item.icon).FontSize(13).TextColor(p.Text)
-								})
-								ui.Text(c, item.title).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
-							})
-							ui.Text(c, item.prompt).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
-						}).OnClick(func() {
+						starterPromptCard(c, p, item.key, item.title, item.prompt, item.icon).Width(188).OnClick(func() {
 							v.draft = item.prompt
 							s.changeDraft(t.ID)
 						})

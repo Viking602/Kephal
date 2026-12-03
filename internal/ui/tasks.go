@@ -357,13 +357,13 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 			})
 			ui.Column(c).Gap(5).Children(func() {
 				fieldLabel(c, p, s.tr("Task title"))
-				field.Input(c.Key("handoff-title"), &h.title, field.InputProps{
+				glassFieldInput(c.Key("handoff-title"), p, &h.title, field.InputProps{
 					Placeholder: s.tr("Task title"),
 				}).Label(s.tr("Task title"))
 			})
 			ui.Column(c).Gap(5).Children(func() {
 				fieldLabel(c, p, s.tr("Requirements and acceptance criteria"))
-				field.TextArea(c.Key("handoff-request"), &h.request, field.TextAreaProps{
+				glassFieldTextArea(c.Key("handoff-request"), p, &h.request, field.TextAreaProps{
 					Placeholder: s.tr("Requirements and acceptance criteria"),
 					MinRows:     3,
 					MaxRows:     6,
@@ -371,7 +371,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 			})
 			ui.Column(c).Gap(5).Children(func() {
 				fieldLabel(c, p, s.tr("Contract (optional)"))
-				field.TextArea(c.Key("handoff-contract"), &h.contract, field.TextAreaProps{
+				glassFieldTextArea(c.Key("handoff-contract"), p, &h.contract, field.TextAreaProps{
 					Placeholder: s.tr("Contract (optional)"),
 					MinRows:     2,
 					MaxRows:     5,
@@ -379,7 +379,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 			})
 			ui.Column(c).Gap(5).Children(func() {
 				fieldLabel(c, p, s.tr("Verification command"))
-				field.Input(c.Key("handoff-check"), &h.check, field.InputProps{
+				glassFieldInput(c.Key("handoff-check"), p, &h.check, field.InputProps{
 					Placeholder: "go test ./...",
 					Prefix:      kubai.Terminal(),
 				}).Label(s.tr("Verification command")).Font(p.CodeFont)
@@ -395,7 +395,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 				if useReview {
 					ui.Column(c).Gap(5).Children(func() {
 						fieldLabel(c, p, s.tr("Claude model (optional)"))
-						field.Input(c.Key("reviewer-model"), &h.reviewerModel, field.InputProps{
+						glassFieldInput(c.Key("reviewer-model"), p, &h.reviewerModel, field.InputProps{
 							Placeholder: s.tr("Claude model (optional)"),
 						}).Label(s.tr("Claude model (optional)"))
 					})

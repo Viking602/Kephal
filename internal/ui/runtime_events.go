@@ -1533,7 +1533,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 							Size:        ltheme.Small,
 						}).FillWidth()
 					} else {
-						field.Input(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), &val, field.InputProps{
+						glassFieldInput(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), p, &val, field.InputProps{
 							Placeholder: ph,
 							Size:        ltheme.Small,
 						}).FillWidth()

@@ -240,7 +240,7 @@ func (s *desktop) composerAnnotationsStrip(c *ui.Context, p palette, t domain.Th
 											s.removeSelectionAnnotation(threadID, annID)
 										})
 									})
-									field.Input(c.Key("ann-note-"+annID), &v.annotations[i].Note, field.InputProps{
+									glassFieldInput(c.Key("ann-note-"+annID), p, &v.annotations[i].Note, field.InputProps{
 										Placeholder: s.tr("Add a note (optional)…"),
 										Size:        ltheme.Small,
 									}).FillWidth()
@@ -349,7 +349,7 @@ func (s *desktop) renderMessageAnnotationPins(c *ui.Context, p palette, threadID
 						ui.Text(c, v.annotations[idx].Quote).FontSize(11.5).LineHeight(1.42).
 							TextColor(p.TextMuted).MaxLines(3).Ellipsis("…")
 					})
-					field.Input(c.Key("ann-pin-note-"+annID), &v.annotations[idx].Note, field.InputProps{
+					glassFieldInput(c.Key("ann-pin-note-"+annID), p, &v.annotations[idx].Note, field.InputProps{
 						Placeholder: s.tr("Add a note (optional)…"),
 						Size:        ltheme.Small,
 					}).FillWidth()

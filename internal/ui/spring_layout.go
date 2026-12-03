@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -897,8 +898,13 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 	if bar.Left > 0 {
 		innerLeftPad = max(innerLeftPad, bar.Left+12-sideMargin)
 	}
+	showWinControls := s.useCustomWindowsCaption(c)
 	innerRightPad := float32(12)
-	if bar.Right > 0 {
+	if showWinControls {
+		// Exact 6px right inset aligns 28px-tall Radius(8) caption controls concentrically
+		// inside the 40px-tall Radius(14) floating Liquid Glass topbar capsule.
+		innerRightPad = 6
+	} else if bar.Right > 0 {
 		innerRightPad = max(innerRightPad, bar.Right+8-sideMargin)
 	}
 	winW, _ := c.Size()
@@ -1117,6 +1123,9 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 							})
 						}
 					})
+				}
+				if showWinControls {
+					s.renderWindowsCaptionControls(c, p, "atelier-win-ctrl", !s.hasModalCoveringTopbar())
 				}
 			})
 		})
@@ -1497,63 +1506,56 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 	if len(s.snapshot.Projects) > 0 {
 		activeThreads, settledThreads = s.splitInboxThreads(query)
 	}
-	liveThreads, dayGroups := s.groupSidebarThreads(activeThreads, now)
+	liveThreads, projGroups := s.groupSidebarThreadsByProject(activeThreads)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	changeFiles, _, _ := s.atelierChangeStats(t, found)
 	_, subs := s.threadSubagents(t)
 
 	ui.Column(c.Key("atelier-session-shelf")).Fill().MinHeight(0).Gap(0).Children(func() {
-		// ── Top Control Stack: [+ 新建会话 ⌘N] + [⇤]  &  [📁 全部项目 N ↕] + [📁+] ──
-		sbTopStack := ui.Column(c.Key("atelier-sb-top-stack")).FillWidth().Padding(10, 10, 4, 10).Gap(7).Shrink(0)
+		// ── Classic Codex App Top Action Row: flat borderless [✎ 新建会话] + [⇤] ──
+		sbTopStack := ui.Column(c.Key("atelier-sb-top-stack")).FillWidth().Padding(10, 10, 2, 10).Gap(2).Shrink(0)
 		sbTopStack.Children(func() {
-			// Primary Row: New Session CTA (or New Agent CLI dropdown in CLI mode) + Collapse-to-Rail button
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if s.workbench.cliMode {
 					s.sidebarNewCLIButton(c, p)
 				} else {
 					newDisabled := !s.connected
 					nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).
-						Grow(1).MinWidth(0).Height(32).Padding(0, 8, 0, 10).Gap(7).Radius(radiusControl).
-						AlignItems(ui.Center).Disabled(newDisabled).Transition(p.Transition)
-					if newDisabled {
-						nb.Opacity(0.48).Cursor(ui.CursorNotAllowed)
-					} else {
-						nb.Cursor(ui.CursorPointer)
-					}
-					nbHov := nb.Hovered()
-					nb.Draw(func(pt *ui.Painter, r ui.Rect) {
-						drawAtelierPrimaryCTA(pt, r, p, radiusControl, nbHov)
-					})
-					ctaFg := ui.Hex("#FFFFFF")
-					ctaIconFg := ui.Hex("#FFFFFF")
-					kbdFg := ui.Hex("#FFFFFF")
-					kbdBd := ui.Hex("#FFFFFF").Alpha(0.32)
-					if p.Dark {
+						Grow(1).MinWidth(0).Height(34).Padding(0, 10).Gap(10).Radius(8.5).
+						AlignItems(ui.Center).Justify(ui.Start).Disabled(newDisabled).Transition(p.Transition)
+					ctaFg := p.Text.Alpha(0.90)
+					ctaIconFg := p.IconMuted
+					switch {
+					case newDisabled:
+						nb.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+					case nb.Hovered():
+						nb.Cursor(ui.CursorPointer).Background(p.SidebarRowHover).Border(1, ui.Transparent)
 						ctaFg = p.Text
-						ctaIconFg = p.Primary
-						kbdFg = p.TextMuted
-						kbdBd = p.SendGrad[0].Alpha(0.30)
+						ctaIconFg = p.Text
+					default:
+						nb.Cursor(ui.CursorPointer).Background(ui.Transparent).Border(1, ui.Transparent)
 					}
 					nb.Children(func() {
-						ui.Icon(c, kubai.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
-						ui.Text(c, s.tr("New session")).FontSize(12.5).FontWeight(600).TextColor(ctaFg).
+						ui.Icon(c, kubai.SquarePen()).FontSize(15.5).TextColor(ctaIconFg).Shrink(0)
+						ui.Text(c, s.tr("New session")).FontSize(13.5).FontWeight(520).TextColor(ctaFg).
 							SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-						nebulaKbd(c, shortcut("N"), kbdFg, kbdBd)
+						ui.Text(c, shortcut("N")).Font(p.CodeFont).FontSize(10.5).FontWeight(500).
+							TextColor(p.TextSubtle.Alpha(0.68)).SingleLine().Shrink(0)
 					}).OnClick(s.atelierOpenNewSession)
 					overlay.Tooltip(c, nb, s.tr("New session"), overlay.TooltipProps{Hotkey: "mod+n"})
 				}
 
 				collapseBtn := ui.ButtonBase(c.Key("collapse-sidebar")).Label(s.tr("Hide sidebar")).
-					Size(32, 32).Radius(radiusControl).Center().Shrink(0).
-					Background(p.SidebarControl).Border(1, p.Border).
+					Size(32, 32).Radius(8.5).Center().Shrink(0).
+					Background(ui.Transparent).Border(1, ui.Transparent).
 					Cursor(ui.CursorPointer).Transition(p.Transition)
 				colFg := p.IconMuted
 				if collapseBtn.Hovered() {
-					collapseBtn.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
+					collapseBtn.Background(p.SidebarRowHover)
 					colFg = p.Text
 				}
 				collapseBtn.Children(func() {
-					ui.Icon(c, kubai.PanelLeftClose()).FontSize(14).TextColor(colFg)
+					ui.Icon(c, kubai.PanelLeftClose()).FontSize(15.5).TextColor(colFg)
 				}).OnClick(func() {
 					if canDockExpanded {
 						s.prefs.SidebarHidden = true
@@ -1564,31 +1566,6 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 				overlay.Tooltip(c, collapseBtn, s.tr("Hide sidebar"), overlay.TooltipProps{Hotkey: "mod+b"})
 			})
 
-			// Project Selector Row: Unified 32px / Radius 9 selector + matched Add Project button
-			if len(projects) > 0 {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-						s.sidebarProjectFilterPopover(c, p, true)
-					})
-					addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(32, 32).Radius(radiusControl).Center().
-						Disabled(!s.connected).Background(p.SidebarControl).Border(1, p.Border).
-						Cursor(ui.CursorPointer).Shrink(0).Transition(p.Transition)
-					addFg := p.IconMuted
-					if !s.connected {
-						addBtn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-					} else if addBtn.Hovered() {
-						addBtn.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
-						addFg = p.Text
-					}
-					addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(14).TextColor(addFg) }).OnClick(func() {
-						armModalTriggerFocus(addBtn, "project-picker", addBtn.FocusVisible())
-						s.pickProject()
-					})
-					syncModalTriggerFocus(addBtn, "project-picker", s.picker.open, s.settings || s.paletteOpen)
-					overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
-				})
-			}
-
 			// Inline search strip only when a query is active (keeps top clean; Cmd+K / bottom 🔍 opens palette)
 			inlineSearchOpen := s.search != "" || s.searchFocus
 			s.animatedDisclosureOn(c, sbTopStack, "atelier-sb-inline-search", inlineSearchOpen, reduceMotion, func() {
@@ -1597,7 +1574,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 					Transition(searchBarRevealTransition(p, reduceMotion, s.themeWave.active))
 				searchRow.Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
-					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
+					in := glassTextInput(c.Key("search-sessions"), p, &s.search).
 						Placeholder(s.tr("Search sessions…")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false)
 					if s.searchFocus {
@@ -1617,6 +1594,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 		})
 
 		s.sidebarModeNav(c, p)
+		ui.Box(c).FillWidth().Height(1).Margin(0, 12, 0, 12).Background(p.BorderSubtle.Alpha(0.55)).Shrink(0)
 		sbModeKey := "sb:gui"
 		sbModeOrder := 0
 		if s.workbench.cliMode {
@@ -1631,16 +1609,54 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 				s.sidebarCLIWorkspaceBody(c, p)
 			} else {
 				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Padding(0, 4, 0, 0).ScrollbarInsets(4, 0, 6, 0).Children(func() {
-					ui.Row(c.Key("sidebar-running-filter")).FillWidth().Padding(4, 10, 4, 12).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-						starCol := p.TextSubtle.Alpha(0.75)
+					// Breathable borderless scope & live-filter strip (scrolls smoothly with sessions).
+					if len(projects) > 0 {
+						ui.Row(c.Key("sidebar-proj-scope-row")).FillWidth().Padding(8, 12, 2, 10).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+								s.sidebarProjectFilterPopover(c, p, true)
+							})
+							addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(28, 28).Radius(7.5).Center().
+								Disabled(!s.connected).Background(ui.Transparent).Border(1, ui.Transparent).
+								Cursor(ui.CursorPointer).Shrink(0).Transition(p.Transition)
+							addFg := p.IconMuted
+							if !s.connected {
+								addBtn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+							} else if addBtn.Hovered() {
+								addBtn.Background(p.SidebarRowHover)
+								addFg = p.Text
+							}
+							addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(15).TextColor(addFg) }).OnClick(func() {
+								armModalTriggerFocus(addBtn, "project-picker", addBtn.FocusVisible())
+								s.pickProject()
+							})
+							syncModalTriggerFocus(addBtn, "project-picker", s.picker.open, s.settings || s.paletteOpen)
+							overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
+						})
+					}
+
+					ui.Row(c.Key("sidebar-running-filter")).FillWidth().Padding(4, 12, 6, 14).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 						if len(liveThreads) > 0 {
-							starCol = p.Accent2
+							liveDotCol := p.RunAccent
+							if p.Mono {
+								liveDotCol = p.Text.Alpha(0.75)
+							} else if p.Nebula {
+								liveDotCol = p.Primary
+							}
+							ui.Box(c).Size(6, 6).Radius(3).Background(liveDotCol).Shrink(0)
 						}
-						ui.Text(c, "✦").FontSize(10).TextColor(starCol).SingleLine().Shrink(0)
-						ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).
-							FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
+						liveLblCol := p.TextSubtle.Alpha(0.84)
+						liveLblWeight := 540
+						if len(liveThreads) > 0 {
+							liveLblCol = p.Text
+							liveLblWeight = 580
+						}
+						cntEl := ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).
+							FontSize(11.5).FontWeight(liveLblWeight).FontFeatures("tnum").TextColor(liveLblCol).SingleLine().Grow(1)
+						if !reduceMotion && p.Transition.Duration >= 0 {
+							cntEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
+						}
 						ro := ui.ButtonBase(c.Key("filter-running-only")).Label(s.tr("Running only")).
-							Height(22).Padding(0, 8).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+							Height(24).Padding(0, 8.5).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 						fg := p.TextSubtle
 						if s.filterActiveOnly {
 							ro.Background(p.AccentFill.Alpha(0.14)).Border(1, p.AccentFill.Alpha(0.32))
@@ -1652,18 +1668,19 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 							ro.Background(ui.Transparent).Border(1, ui.Transparent)
 						}
 						ro.Children(func() {
-							ui.Text(c, s.tr("Running only")).FontSize(11).FontWeight(540).TextColor(fg).SingleLine()
+							ui.Text(c, s.tr("Running only")).FontSize(11.5).FontWeight(550).TextColor(fg).SingleLine()
 						}).OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
 					})
-					listCol := ui.Column(c.Key("atelier-sb-list")).FillWidth().Padding(0, 8, 10, 8).Gap(3)
+					listCol := ui.Column(c.Key("atelier-sb-list")).FillWidth().Padding(0, 8, 12, 8).Gap(2)
+					visibleThreads := make([]domain.Thread, 0, len(activeThreads))
 					listCol.Children(func() {
 						if len(s.snapshot.Projects) == 0 {
 							ui.Column(c).Margin(6, 4).Padding(18, 12).Gap(10).Radius(12).AlignItems(ui.Center).
 								Background(p.SurfaceRaised.Alpha(0.88)).Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).Children(func() {
-								ui.Text(c, s.tr("No projects yet.")).FontSize(12.5).FontWeight(600).TextColor(p.Text)
+								ui.Text(c, s.tr("No projects yet.")).FontSize(13).FontWeight(600).TextColor(p.Text)
 								ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
-									FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
-								nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), kubai.FolderPlus(), 28, !s.connected, s.pickProject)
+									FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
+								nebulaSecondaryButton(c, p, "sidebar-empty-add-proj", s.tr("Add project"), kubai.FolderPlus(), 30, !s.connected, s.pickProject)
 							})
 							return
 						}
@@ -1678,39 +1695,128 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 							return
 						}
 						groupTr := sidebarGroupHeaderTransition(p, reduceMotion)
-						for _, th := range liveThreads {
-							s.nebulaSessionRow(c, p, th, now, query)
-						}
 						firstGroup := true
-						for _, g := range dayGroups {
-							if len(g.threads) == 0 {
+						for _, pg := range projGroups {
+							if len(pg.threads) == 0 {
 								continue
 							}
+							grp := pg
+							proj := grp.project
+							projKey := grp.projectID
+							if projKey == "" {
+								projKey = "_default"
+							}
+							projTitle := strings.TrimSpace(proj.Name)
+							if projTitle == "" {
+								projTitle = s.tr("Local folder")
+							}
+							projBranch := strings.TrimSpace(proj.Branch)
+							collapsed := s.sidebarProjCollapsed[projKey] && query == "" && !s.filterActiveOnly
+
 							topPad := float32(10)
-							if firstGroup && len(liveThreads) == 0 {
+							if firstGroup {
 								topPad = 2
 							}
 							firstGroup = false
-							ui.Row(c.Key("sb-group-"+g.key)).FillWidth().Height(22+topPad).Padding(topPad, 8, 2, 8).
-								AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
-								ui.Text(c, s.tr(g.label)).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1)
-								badgeBg := ui.RGBA(255, 255, 255, 0.42)
-								badgeBd := ui.RGBA(255, 255, 255, 0.66)
-								if p.Dark {
-									badgeBg = ui.RGBA(255, 255, 255, 0.08)
-									badgeBd = ui.RGBA(255, 255, 255, 0.12)
+
+							// Classic Codex App project folder row: [📂] ProjectName [branch]  [spinner?]  [+]
+							ui.Row(c.Key("sb-proj-grp-"+projKey)).FillWidth().Height(34+topPad).Padding(topPad, 2, 2, 2).
+								Gap(2).AlignItems(ui.Center).Shrink(0).Transition(groupTr).Children(func() {
+								hdrBtn := ui.ButtonBase(c.Key("sb-proj-hdr-"+projKey)).Label(projTitle).
+									Grow(1).MinWidth(0).Height(32).Padding(0, 8, 0, 8).Gap(9).Radius(8).
+									AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+								folderCol := p.IconMuted
+								if hdrBtn.Hovered() {
+									hdrBtn.Background(p.SidebarRowHover)
+									folderCol = p.Text
 								}
-								ui.Row(c).MinWidth(18).Height(18).Padding(0, 5).Radius(9).Center().Shrink(0).
-									Background(badgeBg).Border(1, badgeBd).Children(func() {
-									ui.Text(c, fmt.Sprintf("%d", len(g.threads))).FontFeatures("tnum").FontSize(10).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
+								hdrBtn.Children(func() {
+									folderIcon := kubai.FolderOpen()
+									if collapsed {
+										folderIcon = kubai.Folder()
+									}
+									ui.Icon(c, folderIcon).FontSize(15.5).TextColor(folderCol).Shrink(0)
+									ui.Text(c, projTitle).FontSize(13.5).FontWeight(560).TextColor(p.Text).
+										SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+									if projBranch != "" && projBranch != projTitle {
+										ui.Text(c, projBranch).Font(p.CodeFont).FontSize(11).FontWeight(460).
+											TextColor(p.TextSubtle.Alpha(0.68)).SingleLine().Ellipsis("…").MaxWidth(76).MinWidth(0).Shrink(1)
+									}
+									ui.Spacer(c)
+									if collapsed && grp.liveCount > 0 {
+										// Quiet inline Codex spinner on collapsed folders with active runs.
+										ui.Row(c.Key("sb-proj-live-"+projKey)).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+											spinBox := ui.Box(c.Key("sb-proj-spin-" + projKey)).Size(14, 14).Shrink(0)
+											type grpSpinState struct {
+												angle    float64
+												lastTick time.Time
+											}
+											spinSt := ui.Local(spinBox, "sb-proj-spin-st", func() grpSpinState { return grpSpinState{} })
+											spinBox.Draw(func(pt *ui.Painter, r ui.Rect) {
+												nowPt := pt.Now()
+												if !reduceMotion {
+													if !spinSt.lastTick.IsZero() {
+														dt := nowPt.Sub(spinSt.lastTick).Seconds()
+														if dt > 0 && dt < 0.25 {
+															spinSt.angle = math.Mod(spinSt.angle+dt*2*math.Pi/1.05, 2*math.Pi)
+														}
+													}
+													spinSt.lastTick = nowPt
+													pt.AnimationFrameRate(36)
+												} else {
+													spinSt.lastTick = time.Time{}
+												}
+												paintSidebarMiniSpinner(pt, r.X+r.W/2, r.Y+r.H/2, 4.8, 1.45, float32(spinSt.angle), 1, p)
+											})
+											if grp.liveCount > 1 {
+												cntCol := p.RunAccent
+												if p.Mono {
+													cntCol = p.TextMuted
+												} else if p.Nebula {
+													cntCol = p.Primary
+												}
+												ui.Text(c, fmt.Sprintf("%d", grp.liveCount)).FontSize(11).FontWeight(580).
+													FontFeatures("tnum").TextColor(cntCol).SingleLine().Shrink(0)
+											}
+										})
+									}
+								}).OnClick(func() {
+									if s.sidebarProjCollapsed == nil {
+										s.sidebarProjCollapsed = make(map[string]bool)
+									}
+									s.sidebarProjCollapsed[projKey] = !s.sidebarProjCollapsed[projKey]
 								})
+
+								if proj.ID != "" {
+									newInProj := ui.ButtonBase(c.Key("sb-proj-new-"+proj.ID)).Label(s.tr("New session")+" · "+projTitle).
+										Size(28, 28).Radius(7).Center().Shrink(0).Disabled(!s.connected).
+										Cursor(ui.CursorPointer).Transition(p.Transition)
+									plusCol := p.TextSubtle.Alpha(0.75)
+									if newInProj.Hovered() {
+										newInProj.Background(p.SidebarRowHover)
+										plusCol = p.Text
+									}
+									newInProj.Children(func() {
+										ui.Icon(c, kubai.SquarePen()).FontSize(14).TextColor(plusCol)
+									}).OnClick(func() {
+										s.openNewFor(proj.ID)
+									})
+									overlay.Tooltip(c, newInProj, s.tr("New session")+" · "+projTitle, overlay.TooltipProps{})
+								}
 							})
-							for _, th := range g.threads {
-								s.nebulaSessionRow(c, p, th, now, query)
+							if collapsed {
+								for _, th := range grp.threads {
+									delete(s.sidebarRowRects, th.ID)
+								}
+							} else {
+								for _, th := range grp.threads {
+									visibleThreads = append(visibleThreads, th)
+									s.nebulaSessionRow(c, p, th, now, query)
+								}
 							}
 						}
 					})
-					s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, chrome, activeThreads, reduceMotion)
+					s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, chrome, visibleThreads, reduceMotion)
 				})
 
 				// ── Docked Settled Drawer ──
@@ -1720,9 +1826,9 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			}
 		})
 
-		// ── Compact Bottom Utility Bar (1:1 parity with 48px Minimal Icon Rail) ──
+		// ── Comfortable Bottom Utility Bar (1:1 parity with 48px Minimal Icon Rail) ──
 		utilBtn := func(key, tip, hk string, icon *ui.SVG, active, disabled, badgeDot bool, onClick func()) ui.Element {
-			b := ui.ButtonBase(c.Key(key)).Label(tip).Size(28, 28).Radius(8).Center().Shrink(0).
+			b := ui.ButtonBase(c.Key(key)).Label(tip).Size(32, 32).Radius(8.5).Center().Shrink(0).
 				Disabled(disabled).Transition(p.Transition)
 			fg := p.IconMuted
 			if disabled {
@@ -1741,13 +1847,13 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 				}
 			}
 			b.Children(func() {
-				ui.Icon(c, icon).FontSize(14).TextColor(fg)
+				ui.Icon(c, icon).FontSize(15.5).TextColor(fg)
 				if badgeDot {
 					dotCol := chrome.BrandChipFg
 					if p.Spring {
 						dotCol = ui.Hex("#B8904C")
 					}
-					ui.Box(c).Absolute().Top(4).Right(4).Size(5, 5).Radius(2.5).Background(dotCol)
+					ui.Box(c).Absolute().Top(5).Right(5).Size(5.5, 5.5).Radius(2.75).Background(dotCol)
 				}
 			}).OnClick(onClick)
 			if !b.Focused() {
@@ -1756,9 +1862,42 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			return b
 		}
 
-		ui.Row(c.Key("atelier-sb-footer")).Shrink(0).FillWidth().Height(42).
-			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
-			Padding(0, 8).Gap(3).AlignItems(ui.Center).Children(func() {
+		ui.Row(c.Key("atelier-sb-footer")).Shrink(0).FillWidth().Height(44).
+			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle.Alpha(0.65)).
+			Padding(0, 10).Gap(3).AlignItems(ui.Center).Children(func() {
+			// Classic Codex App bottom-left labeled Settings button.
+			var footerSettingsBtn ui.Element
+			footerSettingsBtn = ui.ButtonBase(c.Key("settings-button")).Label(s.tr("Settings")).
+				Height(32).Padding(0, 9).Gap(7.5).Radius(8.5).AlignItems(ui.Center).Shrink(0).
+				Cursor(ui.CursorPointer).Transition(p.Transition)
+			setFg := p.TextMuted
+			setIc := p.IconMuted
+			switch {
+			case s.settings:
+				footerSettingsBtn.Background(chrome.RailActiveBg).Border(1, chrome.RailActiveBd)
+				setFg = chrome.RailActiveFg
+				setIc = chrome.RailActiveFg
+			case footerSettingsBtn.Hovered():
+				footerSettingsBtn.Background(p.SurfaceHover.Alpha(0.82)).Border(1, ui.Transparent)
+				setFg = p.Text
+				setIc = p.Text
+			default:
+				footerSettingsBtn.Border(1, ui.Transparent)
+			}
+			footerSettingsBtn.Children(func() {
+				ui.Icon(c, kubai.Settings()).FontSize(15).TextColor(setIc).Shrink(0)
+				ui.Text(c, s.tr("Settings")).FontSize(13).FontWeight(520).TextColor(setFg).SingleLine()
+			}).OnClick(func() {
+				armModalTriggerFocus(footerSettingsBtn, "settings-modal", footerSettingsBtn.FocusVisible())
+				s.openSettings(-1, "")
+			})
+			syncModalTriggerFocus(footerSettingsBtn, "settings-modal", s.settings, s.paletteOpen || s.picker.open || s.needsConfirm)
+			if !footerSettingsBtn.Focused() {
+				overlay.Tooltip(c, footerSettingsBtn, s.tr("Settings"), overlay.TooltipProps{Hotkey: "mod+,"})
+			}
+
+			ui.Spacer(c)
+
 			var footerSearchBtn ui.Element
 			footerSearchBtn = utilBtn("rail-search", s.tr("Command palette"), "mod+k", kubai.Search(), s.paletteOpen, false, false, func() {
 				armModalTriggerFocus(footerSearchBtn, "cmd-palette", footerSearchBtn.FocusVisible())
@@ -1772,7 +1911,6 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			utilBtn("rail-subagents", s.tr("Subagents"), "", kubai.Sparkles(), s.subagentPanelOpen && found, !found || s.composingNew || len(subs) == 0, len(subs) > 0, func() {
 				s.subagentPanelOpen = !s.subagentPanelOpen
 			})
-			ui.Spacer(c)
 			themeTip := s.tr("Switch to dark mode")
 			themeIcon := kubai.Moon()
 			if p.Dark {
@@ -1783,12 +1921,6 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			footerThemeBtn = utilBtn("toggle-appearance", themeTip, "", themeIcon, false, false, false, func() {
 				s.toggleAppearanceFrom(c, p, footerThemeBtn.Bounds())
 			}).KeepFocus()
-			var footerSettingsBtn ui.Element
-			footerSettingsBtn = utilBtn("settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), s.settings, false, false, func() {
-				armModalTriggerFocus(footerSettingsBtn, "settings-modal", footerSettingsBtn.FocusVisible())
-				s.openSettings(-1, "")
-			})
-			syncModalTriggerFocus(footerSettingsBtn, "settings-modal", s.settings, s.paletteOpen || s.picker.open || s.needsConfirm)
 		})
 	})
 }
@@ -1797,10 +1929,11 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 // slim session sub-header, conversation stream, collapsible terminal drawer, and composer.
 func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found bool, winH float32, subBottomOpen, reduceMotion, resetPanels bool) {
 	wbKey, wbOrder, wbHoriz := s.workbenchStageKey(t.ID)
-	// Restore the conversation with its settled material on the first frame.
-	// Sliding the transcript under the floating header would require bypassing
-	// its backdrop blur, then swapping the opaque fallback out at the end.
-	resumeConversation := found && wbKey == "gui:sessions" && s.workbench.stageAnim.key == "wb:"+workbenchCLI
+	// Restore the conversation with its settled material on the first frame
+	// whenever entering sessions from New Session, CLI, Board, DAG, or startup.
+	// Sliding the transcript under the floating header would bypass its backdrop
+	// blur and flash an opaque header bar before re-rendering back to glass.
+	resumeConversation := found && wbKey == "gui:sessions" && s.workbench.stageAnim.key != wbKey
 	wbProg, wbDir, _ := s.workbench.stageAnim.eval(c, wbKey, wbOrder, wbStageRevealDur, reduceMotion, s.themeWave.active || resumeConversation)
 	s.workbench.lastStageOrder = wbOrder
 
@@ -1989,9 +2122,10 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 			ui.Row(c.Key("atelier-island-hdr")).Absolute().Top(0).Left(0).Right(0).Height(40).Padding(0, 16).Gap(8).
 				AlignItems(ui.Center).
 				Material(scopedBlurFrostedMaterial{
-					frostedMaterial: hdrMat,
-					maxBlurWidth:    804,
-					scopeBlur:       scopeBlurToLane,
+					frostedMaterial:         hdrMat,
+					maxBlurWidth:            804,
+					scopeBlur:               scopeBlurToLane,
+					keepTranslucentOnBypass: p.hasWallpaper() && !glassIsSolid(p.GlassLevel),
 				}).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 				titleGrp := ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1)

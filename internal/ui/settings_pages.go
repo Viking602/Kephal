@@ -277,7 +277,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 						box.Background(settingsGlassTint(p, 0.80, 0.56)).BorderColor(p.Accent)
 					}
 					box.Children(func() {
-						in := ui.TextInputBase(c.Key("proj-name-input-"+proj.ID), &s.settingsProjectNameDraft).
+						in := glassTextInput(c.Key("proj-name-input-"+proj.ID), p, &s.settingsProjectNameDraft).
 							Label(s.tr("Project name")).Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false)
 						in.OnSubmit(commitName)
 						focused := in.Focused()
@@ -646,7 +646,7 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 					ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(7).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 						ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-						ui.TextInputBase(c.Key("settings-proj-scope-search"), &s.settingsProjectQuery).
+						glassTextInput(c.Key("settings-proj-scope-search"), p, &s.settingsProjectQuery).
 							Placeholder(s.tr("Search projects…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Search projects…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 					})
@@ -866,7 +866,7 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 							ui.Text(c, s.tr("Custom text")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle)
 							ui.Row(c).FillWidth().Height(32).Padding(0, 10).Radius(8).AlignItems(ui.Center).
 								Background(settingsGlassTint(p, 0.56, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-								in := ui.TextInputBase(c.Key("icon-mono-text-"+proj.ID), &s.settingsProjectIconText).
+								in := glassTextInput(c.Key("icon-mono-text-"+proj.ID), p, &s.settingsProjectIconText).
 									Placeholder(monogramLetters(proj.Name)).PlaceholderColor(p.TextSubtle).
 									Label(s.tr("Custom text")).Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false)
 								if in.Changed() {

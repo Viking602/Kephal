@@ -148,8 +148,38 @@ func (s *desktop) view(c *ui.Context) {
 		s.narrowSidebarDrawerOpen = false
 	} else if s.wsExpanded && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && c.Shortcut(0, ui.KeyEscape) {
 		s.wsExpanded = false
-	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topProjMenuOpen && c.Shortcut(0, ui.KeyEscape) {
-		s.setWorkbenchMode(s.activeBaseMode())
+	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topProjMenuOpen && !s.workbench.boardProjMenuOpen && !s.workbench.boardSourceMenuOpen && c.Shortcut(0, ui.KeyEscape) {
+		switch s.workbench.mode {
+		case workbenchBoard:
+			switch {
+			case s.workbench.newTaskOpen:
+				s.workbench.newTaskOpen = false
+			case s.workbench.aiGenOpen:
+				s.workbench.aiGenOpen = false
+			case s.workbench.selectedTaskID != "":
+				s.workbench.selectedTaskID = ""
+			default:
+				s.setWorkbenchMode(s.activeBaseMode())
+			}
+		case workbenchDAG:
+			d := &s.workbench.dag
+			switch {
+			case d.gesture == dagGestureConnect:
+				d.gesture = dagGestureNone
+				d.connectFromNodeID = ""
+				d.connectSnapNodeID = ""
+			case d.dslMode:
+				d.dslMode = false
+				d.dslErr = ""
+			case d.addMenuOpen:
+				d.addMenuOpen = false
+			case d.selectedNodeID != "" || d.selectedEdgeIdx >= 0:
+				d.selectedNodeID = ""
+				d.selectedEdgeIdx = -1
+			default:
+				s.setWorkbenchMode(s.activeBaseMode())
+			}
+		}
 	} else if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 && !s.workbench.cliProjMenuOpen && !s.workbench.cliAgentMenuOpen && !s.workbench.cliHostMenuOpen && !s.workbench.cliShellMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		s.workbench.composingCLI = false
 	} else if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && !s.newWorkspaceMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
@@ -428,8 +458,11 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 	if fullWidth && bar.Left > 0 {
 		leftPad = max(leftPad, bar.Left+12)
 	}
+	showWinControls := s.useCustomWindowsCaption(c)
 	rightPad := float32(14)
-	if bar.Right > 0 {
+	if showWinControls {
+		rightPad = 8
+	} else if bar.Right > 0 {
 		rightPad = max(rightPad, bar.Right+10)
 	}
 	width, _ := c.Size()
@@ -548,6 +581,9 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 				s.openSettings(-1, "")
 			})
 			syncModalTriggerFocus(hdrSettingsBtn, "settings-modal", s.settings, s.paletteOpen || s.picker.open || s.needsConfirm)
+		}
+		if showWinControls {
+			s.renderWindowsCaptionControls(c, p, "hdr-win-ctrl", !s.hasModalCoveringTopbar())
 		}
 	})
 }
@@ -776,7 +812,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 				}
 				searchRow.Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
+					in := glassTextInput(c.Key("search-sessions"), p, &s.search).
 						Placeholder(s.tr("Search")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 					if s.searchFocus {
@@ -1012,16 +1048,16 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 	trigger := ui.ButtonBase(c.Key("sidebar-filter-menu")).Label(s.tr("Filter threads by project")).
 		Cursor(ui.CursorPointer).Transition(p.Transition)
 	if isWide {
-		// Unified searchable project selector matching the 32px / radiusControl (8px) control family.
-		trigger.FillWidth().Height(32).Padding(0, 9, 0, 10).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
-			Background(p.SidebarControl).Border(1, p.Border)
+		// Spacious, borderless project-filter trigger (30px height, 13px legible label, zero stacked white box).
+		trigger.FillWidth().Height(30).Padding(0, 7, 0, 7).Gap(7).Radius(8).AlignItems(ui.Center).
+			Background(ui.Transparent).Border(1, ui.Transparent)
 		switch {
 		case s.filterMenuOpen:
-			trigger.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
+			trigger.Background(p.SidebarRowHover)
 		case len(selectedProjects) > 0:
-			trigger.Background(p.AccentSurface).BorderColor(p.AccentFill.Alpha(0.35))
+			trigger.Background(p.AccentSurface).BorderColor(p.AccentFill.Alpha(0.28))
 		case trigger.Hovered():
-			trigger.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
+			trigger.Background(p.SidebarRowHover)
 		}
 		label := s.tr("All projects")
 		switch {
@@ -1034,19 +1070,23 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 			switch {
 			case len(selectedProjects) >= 2:
 				ui.Row(c).AlignItems(ui.Center).Shrink(0).Children(func() {
-					projectBadge(c, selectedProjects[0], p.Dark, 14)
-					ui.Box(c).Margin(0, 0, 0, -5).Radius(4).Border(1.5, p.Sidebar).Children(func() {
-						projectBadge(c, selectedProjects[1], p.Dark, 14)
+					projectBadge(c, selectedProjects[0], p.Dark, 16)
+					ui.Box(c).Margin(0, 0, 0, -5).Radius(4.5).Border(1.5, p.Sidebar).Children(func() {
+						projectBadge(c, selectedProjects[1], p.Dark, 16)
 					})
 				})
 			case len(selectedProjects) == 1:
-				projectBadge(c, selectedProjects[0], p.Dark, 14)
+				projectBadge(c, selectedProjects[0], p.Dark, 16)
 			default:
-				ui.Icon(c, kubai.Folder()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
+				ui.Icon(c, kubai.Folder()).FontSize(14.5).TextColor(p.TextSubtle).Shrink(0)
 			}
-			ui.Text(c, label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-			ui.Icon(c, kubai.ChevronsUpDown()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+			lblCol := p.TextMuted
+			if len(selectedProjects) > 0 || trigger.Hovered() || s.filterMenuOpen {
+				lblCol = p.Text
+			}
+			ui.Text(c, label).FontSize(13).FontWeight(580).TextColor(lblCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle.Alpha(0.78)).SingleLine().Shrink(0)
+			ui.Icon(c, kubai.ChevronsUpDown()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 		})
 	} else {
 		trigger.Size(26, 26).Radius(6).Center().Shrink(0)
@@ -1114,7 +1154,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 				ui.Row(c).FillWidth().Height(38).Padding(0, 10).Gap(7).AlignItems(ui.Center).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-					in := ui.TextInputBase(c.Key("sidebar-filter-search"), &s.projectFilterQuery).
+					in := glassTextInput(c.Key("sidebar-filter-search"), p, &s.projectFilterQuery).
 						Placeholder(s.tr("Search projects…")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search projects…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 					if s.projectFilterFocus {
@@ -1490,20 +1530,21 @@ func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread
 	open := query != "" || !s.prefs.SettledCollapsed
 	reduceMotion := s.reduceMotion(c)
 	sec := ui.Column(c.Key("settled-section")).Shrink(0).FillWidth().
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
-		Padding(6, 6, 4, 6)
+		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle.Alpha(0.65)).
+		Padding(5, 8, 5, 8)
 	prog := s.animatedDisclosureProgress(sec, "settled-fold", open, reduceMotion)
 	sec.Children(func() {
 		hdrLabel := fmt.Sprintf("%s · %d", s.tr("Settled"), len(items))
-		hdr := ui.ButtonBase(c.Key("settled-toggle")).Label(s.tr("Settled")).FillWidth().Height(28).
-			Padding(0, 8).Gap(6).Radius(8).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+		hdr := ui.ButtonBase(c.Key("settled-toggle")).Label(s.tr("Settled")).FillWidth().Height(32).
+			Padding(0, 8).Gap(7).Radius(8.5).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 		if hdr.Hovered() {
 			hdr.Background(p.SidebarRowHover)
 		}
 		hdr.Children(func() {
-			ui.Text(c, hdrLabel).FontSize(11).FontWeight(600).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+			ui.Icon(c, kubai.Archive()).FontSize(13.5).TextColor(p.TextSubtle.Alpha(0.85)).Shrink(0)
+			ui.Text(c, hdrLabel).FontSize(12).FontWeight(580).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 			ui.Spacer(c)
-			ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.85)).
+			ui.Icon(c, kubai.ChevronRight()).Size(12.5, 12.5).FontSize(12.5).TextColor(p.TextSubtle.Alpha(0.85)).
 				Shrink(0).Rotate(90 * prog)
 		}).OnClick(func() { s.prefs.SettledCollapsed = !s.prefs.SettledCollapsed })
 
@@ -1522,7 +1563,7 @@ func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread
 }
 
 func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time.Time) {
-	selected := !s.composingNew && t.ID == s.selected
+	selected := t.ID == s.visibleSessionSelection()
 	proj := s.projectFor(t.ProjectID)
 	projName := strings.TrimSpace(proj.Name)
 	relTime := s.formatRelativeTime(now, s.threadActivityTime(t.ID))
@@ -1530,15 +1571,14 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 	if branch == "" {
 		branch = proj.Branch
 	}
-	where := displayThreadBranch(t, proj)
 
 	actionClicked := false
-	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).FillWidth().Padding(6, 10).
-		Gap(8).Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
+	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).FillWidth().Height(34).Padding(0, 10, 0, 14).
+		Gap(8.5).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 	switch {
 	case selected:
 		row.Background(ui.Transparent).Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
-			paintLiquidActivePill(pt, r, 9, p, 1)
+			paintLiquidActivePill(pt, r, 8, p, 1)
 		})
 	case row.Hovered():
 		row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
@@ -1546,61 +1586,48 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 		row.Background(ui.Transparent).Border(1, ui.Transparent)
 	}
 
-	showBranch := where != "" && where != projName
 	reopenOrTime := func() {
 		if row.Hovered() {
 			reopen := ui.ButtonBase(c.Key("reopen-"+t.ID)).Label(s.tr("Reopen session")).
-				Size(18, 18).Radius(5.5).Center().Shrink(0).Cursor(ui.CursorPointer)
+				Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
 			if reopen.Hovered() {
 				reopen.Background(p.SurfaceHover)
 			}
-			reopen.Children(func() { ui.Icon(c, kubai.RotateCcw()).FontSize(12).TextColor(p.TextMuted) })
+			reopen.Children(func() { ui.Icon(c, kubai.RotateCcw()).FontSize(13).TextColor(p.TextMuted) })
 			overlay.Tooltip(c, reopen, s.tr("Reopen session"), overlay.TooltipProps{})
 			if reopen.Clicked() {
 				actionClicked = true
 				s.setSettled(t.ID, false)
 			}
 		} else if relTime != "" {
-			ui.Text(c, relTime).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+			ui.Text(c, relTime).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
 		}
 	}
 
 	row.Children(func() {
 		spec := agentColors(t.Runtime, p.Dark)
-		settledTileBg := ui.RGBA(255, 255, 255, 0.48)
-		settledTileBd := ui.RGBA(255, 255, 255, 0.72)
-		if p.Mono && !p.Dark {
-			settledTileBg = ui.RGBA(255, 255, 255, 0.42)
-			settledTileBd = ui.RGBA(255, 255, 255, 0.66)
-		} else if p.Dark {
-			settledTileBg = ui.RGBA(255, 255, 255, 0.06)
-			settledTileBd = ui.RGBA(255, 255, 255, 0.10)
-		}
-		ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(settledTileBg).Border(1, settledTileBd).Children(func() {
+		ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
 			if hasBrandLogo(t.Runtime) {
-				runtimeLogoTinted(c, t.Runtime, 12, spec.LogoMono)
+				runtimeLogoTinted(c, t.Runtime, 14, spec.LogoMono)
 				return
 			}
 			name := runtimeName(t.Runtime)
 			if name == "" {
 				name = t.Runtime
 			}
-			ui.Text(c, monogramLetters(name)).FontSize(9).FontWeight(750).TextColor(spec.Acc).SingleLine()
+			ui.Text(c, monogramLetters(name)).FontSize(10).FontWeight(750).TextColor(spec.Acc).SingleLine()
 		})
 		titleColor := p.TextMuted
 		if selected || row.Hovered() {
 			titleColor = p.Text
 		}
-		ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-			ui.Row(c).FillWidth().Height(18).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, t.Title).FontSize(12.5).FontWeight(480).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-				reopenOrTime()
-			})
-			if projName != "" || showBranch {
-				ui.Row(c).FillWidth().Gap(4.5).AlignItems(ui.Center).Children(func() {
-					sidebarProjectBranchMeta(c, p, proj, where, 100, selected || row.Hovered(), true)
-				})
+		singleProjCtx := s.isSingleProjectSidebarView()
+		ui.Row(c).Grow(1).MinWidth(0).Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, t.Title).FontSize(13).FontWeight(480).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+			if !singleProjCtx && projName != "" && !row.Hovered() {
+				sidebarProjectTag(c, p, proj, 72, selected, true)
 			}
+			reopenOrTime()
 		})
 	})
 	if row.Clicked() && !actionClicked {
@@ -1753,7 +1780,7 @@ func displayThreadBranch(t domain.Thread, proj domain.Project) string {
 }
 
 func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now time.Time) {
-	selected := !s.composingNew && t.ID == s.selected
+	selected := t.ID == s.visibleSessionSelection()
 	proj := s.projectFor(t.ProjectID)
 	state := s.threadState(t.ID)
 	relTime := s.formatRelativeTime(now, s.threadActivityTime(t.ID))
@@ -2146,7 +2173,7 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 					ui.Row(c).FillWidth().Height(48).Padding(0, 14).Gap(10).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 						ui.Icon(c, kubai.Search()).FontSize(15).TextColor(p.IconMuted).Shrink(0)
-						in := ui.TextInputBase(c.Key("palette-query"), &s.paletteQuery).
+						in := glassTextInput(c.Key("palette-query"), p, &s.paletteQuery).
 							Placeholder(s.tr("Jump to session or run a command…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Command palette")).Grow(1).MinWidth(0).FontSize(14).TextColor(p.Text).FocusRing(false)
 						if s.paletteFocus {

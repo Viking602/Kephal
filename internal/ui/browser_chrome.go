@@ -807,7 +807,7 @@ func (s *desktop) browserToolbar(c *ui.Context, p palette, t domain.Thread, v *b
 			omnibox.Children(func() {
 				s.browserSiteBadge(c, p, v, activeTab, cp, reduceMotion)
 
-				addrInput = ui.TextInputBase(c.Key("browser-address-input"), &v.addressDraft).
+				addrInput = glassTextInput(c.Key("browser-address-input"), p, &v.addressDraft).
 					Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).
 					FocusRing(false).Label(s.tr("Address bar")).
 					Placeholder(s.tr("Search or enter web address")).
@@ -969,7 +969,7 @@ func (s *desktop) browserContextBars(c *ui.Context, p palette, t domain.Thread, 
 					ui.Text(c, dlg.Message).FontSize(12).TextColor(p.TextMuted).Selectable().Wrap()
 				}
 				if dlg.Kind == browser.DialogPrompt {
-					field.Input(c.Key("browser-dlg-input"), &v.dialogInput, field.InputProps{
+					glassFieldInput(c.Key("browser-dlg-input"), p, &v.dialogInput, field.InputProps{
 						Placeholder: s.tr("Enter response…"), Size: ltheme.Small,
 					}).Label(s.tr("Prompt input")).OnSubmit(func() {
 						if !guarded {
@@ -1167,7 +1167,7 @@ func (s *desktop) browserNewTabPage(c *ui.Context, p palette, t domain.Thread, v
 		var ntpInput ui.Element
 		searchBox.Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(15).TextColor(p.TextSubtle).Shrink(0)
-			ntpInput = ui.TextInputBase(c.Key("browser-ntp-input"), &v.ntpDraft).
+			ntpInput = glassTextInput(c.Key("browser-ntp-input"), p, &v.ntpDraft).
 				Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false).
 				Label(s.tr("Search or enter web address")).
 				Placeholder(s.tr("Search or enter web address")).

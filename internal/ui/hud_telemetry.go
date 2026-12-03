@@ -1100,7 +1100,7 @@ func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread
 // ============================================================================
 
 func (s *desktop) sidebarRunningCard(c *ui.Context, p palette, t domain.Thread, now time.Time) {
-	selected := !s.composingNew && t.ID == s.selected
+	selected := t.ID == s.visibleSessionSelection()
 	proj := s.projectFor(t.ProjectID)
 	relTime := s.formatRelativeTime(now, s.threadActivityTime(t.ID))
 	rawBranch := strings.TrimSpace(t.Branch)

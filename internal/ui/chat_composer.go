@@ -58,12 +58,12 @@ type composerDraftEditor struct {
 
 // The indexed editor measures just enough paragraphs for the visible lines.
 // Keep the string binding for draft persistence, sends, and menu edits.
-func (e *composerDraftEditor) textArea(c *ui.Context, draft *string, onChange func()) ui.Element {
+func (e *composerDraftEditor) textArea(c *ui.Context, p palette, draft *string, onChange func()) ui.Element {
 	if *draft != e.text {
 		e.text = *draft
 		e.buffer.Set(e.text)
 	}
-	return ui.TextAreaBufferBase(c, &e.buffer).OnChange(func() {
+	return glassEditMenu(ui.TextAreaBufferBase(c, &e.buffer), p).OnChange(func() {
 		text := e.buffer.String()
 		if text == e.text {
 			return
@@ -652,7 +652,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 						s.composerSkillsStrip(c, p, "sess-"+t.ID, &v.skills)
 						s.composerAttachmentsStrip(c, p, "sess-"+t.ID, &v.attachments)
 						editor := *ui.Local(card, "draftEditor", func() *composerDraftEditor { return &composerDraftEditor{} })
-						in := editor.textArea(c.Key("compose-"+t.ID), &v.draft, func() { s.changeDraft(t.ID) }).
+						in := editor.textArea(c.Key("compose-"+t.ID), p, &v.draft, func() { s.changeDraft(t.ID) }).
 							Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Message")).FillWidth().Lines(2, 7).Padding(2, 0).
 							FontSize(p.ChatFontSize).LineHeight(1.55).TextColor(p.Text).FocusRing(false).

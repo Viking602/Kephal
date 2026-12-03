@@ -348,6 +348,12 @@ type desktop struct {
 	windowStateInit              bool
 	windowHidden                 bool
 	windowFocused                bool
+	winMaximized                 bool
+	winFullScreen                bool
+	forceCustomWinControls       bool
+	winMinimizeFn                func()
+	winMaximizeToggleFn          func()
+	winCloseFn                   func()
 	lastViewFrameAt              time.Time
 	lastViewWallAt               time.Time
 	bgResumeSnap                 bool
@@ -535,6 +541,7 @@ type desktop struct {
 	navHistory                   []string
 	navPos                       int
 	sidebarRowRects              map[string]ui.Rect
+	sidebarProjCollapsed         map[string]bool
 	sidebarGlideActive           bool
 	sessionSwitchGen             int
 	sessionSwitchDir             float32
@@ -719,10 +726,12 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 			Maximized:            initMax,
 			TitleBarStyle:        mygo.TitleBarHidden,
 			TitleBarHeight:       60,
+			HideWindowButtons:    runtime.GOOS == "windows",
 			TrafficLightPosition: &mygo.Point{X: 24, Y: 23},
 			BackgroundColor:      "light-dark(#F4F1FF, #110E24)",
 			Content:              s.browserSurface.windowContent(ui.View(s.view)),
 		})
+		s.winMaximized = initMax
 		if singleInstance != nil {
 			singleInstance.SetWindow(s.win.NativeHandle(), func() {
 				s.postSafe(func() {
@@ -1263,16 +1272,45 @@ func (s *desktop) attachWindowLifecycleTracking() {
 	s.windowStateInit = true
 	s.windowFocused = true
 	s.windowHidden = s.win.IsMinimized()
+	s.winMaximized = s.win.IsMaximized()
+	s.winFullScreen = s.win.IsFullScreen()
 	s.win.OnFocus(func() { s.onWindowFocused() })
 	s.win.OnBlur(func() {
 		s.windowStateInit = true
 		s.windowFocused = false
+		if s.win != nil {
+			s.win.Invalidate()
+		}
 	})
 	s.win.OnMinimize(func() {
 		s.windowStateInit = true
 		s.windowHidden = true
 	})
 	s.win.OnRestore(func() { s.onWindowRestored() })
+	s.win.OnMaximize(func() {
+		s.winMaximized = true
+		if s.win != nil {
+			s.win.Invalidate()
+		}
+	})
+	s.win.OnUnmaximize(func() {
+		s.winMaximized = false
+		if s.win != nil {
+			s.win.Invalidate()
+		}
+	})
+	s.win.OnEnterFullScreen(func() {
+		s.winFullScreen = true
+		if s.win != nil {
+			s.win.Invalidate()
+		}
+	})
+	s.win.OnLeaveFullScreen(func() {
+		s.winFullScreen = false
+		if s.win != nil {
+			s.win.Invalidate()
+		}
+	})
 }
 
 func (s *desktop) onWindowFocused() {

@@ -1234,17 +1234,16 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 				}
 			}
 
-			// Verify project names sit calmly inside the secondary metadata subline of each compact
-			// 2-line card (below the primary title, never squeezed down to tiny widths even on narrow
-			// sidebars or failed/live rows with long branches).
+			// Verify project names sit cleanly inside collapsible Project Group headers (and live cards)
+			// while every stopped session row maintains spacious, uniform 56px 2-line height.
 			for _, pair := range []struct {
 				proj, title string
 				minW        float32
 				maxCardH    float32
 			}{
-				{proj: "order-svc", title: "排查线上支付回调延迟", minW: 44, maxCardH: 66},
-				{proj: "bc-core-h5", title: "分析一下这个项目", minW: 48, maxCardH: 56},
-				{proj: "lobe-workbench", title: "初始化仓库脚手架", minW: 64, maxCardH: 52},
+				{proj: "order-svc", title: "排查线上支付回调延迟", minW: 44, maxCardH: 72},
+				{proj: "bc-core-h5", title: "分析一下这个项目", minW: 48, maxCardH: 58},
+				{proj: "lobe-workbench", title: "初始化仓库脚手架", minW: 60, maxCardH: 50},
 			} {
 				pb, okP := tt.Find(pair.proj)
 				card, okC := tt.AccessByRole(ui.RoleButton, pair.title)
@@ -1255,11 +1254,7 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 					t.Fatalf("%s project label %q looks squeezed: width=%.1f < %.1f (bounds=%+v)", tc.name, pair.proj, pb.W, pair.minW, pb)
 				}
 				if card.Bounds.H > pair.maxCardH {
-					t.Fatalf("%s expected compact 2-line card %q height <= %.1f, got %.1f", tc.name, pair.title, pair.maxCardH, card.Bounds.H)
-				}
-				cardMidY := card.Bounds.Y + card.Bounds.H*0.45
-				if pb.Y < cardMidY || pb.Y+pb.H > card.Bounds.Y+card.Bounds.H {
-					t.Fatalf("%s expected quiet project label %q inside lower metadata subline of card %q (projY=%.1f..%.1f cardY=%.1f..%.1f)", tc.name, pair.proj, pair.title, pb.Y, pb.Y+pb.H, card.Bounds.Y, card.Bounds.Y+card.Bounds.H)
+					t.Fatalf("%s expected compact card %q height <= %.1f, got %.1f", tc.name, pair.title, pair.maxCardH, card.Bounds.H)
 				}
 			}
 
@@ -1634,5 +1629,345 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 	tt.Frame()
 	if v.olderReveal.active || tt.FramePending() {
 		t.Fatal("expected 0 pending frames under ReduceMotion when loading earlier messages")
+	}
+}
+
+func TestRedesignedSidebarTwinNavAndAdaptiveDensity(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name       string
+		theme      string
+		appearance string
+	}{
+		{name: "light-firefly", theme: "spring-missive", appearance: "light"},
+		{name: "dark-nebula", theme: "nebula", appearance: "dark"},
+		{name: "light-graphite", theme: "graphite", appearance: "light"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Theme = tc.theme
+			s.prefs.Appearance = tc.appearance
+			s.prefs.Language = "zh-Hans"
+			s.prefs.Sidebar = sidebarDefaultWidth
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.prefs.SettledCollapsed = true
+			s.snapshot.Approvals = nil
+			s.probes = seedHUDProbes(now)
+
+			// Replicate the exact user single-project workspace: 1 project (Akivili / main),
+			// mix of normal completed sessions, interrupted sessions, a feature branch session,
+			// and settled history.
+			s.snapshot.Projects = []domain.Project{
+				{ID: "p-akivili", Name: "Akivili", Path: `D:\code\Akivili`, Branch: "main"},
+			}
+			s.project = "p-akivili"
+			s.snapshot.Threads = []domain.Thread{
+				{ID: "th-1", ProjectID: "p-akivili", Title: "模型供应商扩展与能力卡片展示", Runtime: "agy", Branch: "main"},
+				{ID: "th-2", ProjectID: "p-akivili", Title: "排查任务无进度原因", Runtime: "agy", Branch: "main"},
+				{ID: "th-3", ProjectID: "p-akivili", Title: "构建最新 ZIP 压缩包", Runtime: "agy", Branch: "main"},
+				{ID: "th-4", ProjectID: "p-akivili", Title: "拉取最新代码并构建ZIP包", Runtime: "codex", Branch: "main"},
+				{ID: "th-5", ProjectID: "p-akivili", Title: "查下为啥这个任务没有进度", Runtime: "codex", Branch: "main"},
+				{ID: "th-6", ProjectID: "p-akivili", Title: "重构侧边栏视觉层级与自适应密度", Runtime: "codex", Branch: "feat/sidebar-v2"},
+				{ID: "th-7", ProjectID: "p-akivili", Title: "排查默认标准触发ultrafast报错", Runtime: "codex", Branch: "main"},
+				{ID: "th-8", ProjectID: "p-akivili", Title: "Codex终端黑色对话外观修改", Runtime: "codex", Branch: "main"},
+				{ID: "th-9", ProjectID: "p-akivili", Title: "重构模型供应商与多协议支持", Runtime: "agy", Branch: "main"},
+				{ID: "th-10", ProjectID: "p-akivili", Title: "优化内置浏览器打开Google涂鸦性能", Runtime: "agy", Branch: "main"},
+				{ID: "th-s1", ProjectID: "p-akivili", Title: "历史归档会话", Runtime: "codex", Branch: "main"},
+			}
+			s.selected = "th-1"
+			s.prefs.Settled = map[string]bool{"th-s1": true}
+			s.snapshot.Runs = []domain.Run{
+				{ID: "r-1", ThreadID: "th-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-5 * time.Minute), FinishedAt: now.Add(-4 * time.Minute)},
+				{ID: "r-2", ThreadID: "th-2", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-26 * time.Hour), FinishedAt: now.Add(-25 * time.Hour)},
+				{ID: "r-3", ThreadID: "th-3", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-50 * time.Hour), FinishedAt: now.Add(-49 * time.Hour)},
+				{ID: "r-4", ThreadID: "th-4", Kind: "agent", State: domain.Interrupted, CreatedAt: now.Add(-52 * time.Hour), FinishedAt: now.Add(-51 * time.Hour)},
+				{ID: "r-5", ThreadID: "th-5", Kind: "agent", State: domain.Interrupted, CreatedAt: now.Add(-54 * time.Hour), FinishedAt: now.Add(-53 * time.Hour)},
+				{ID: "r-6", ThreadID: "th-6", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-56 * time.Hour), FinishedAt: now.Add(-55 * time.Hour)},
+				{ID: "r-7", ThreadID: "th-7", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-58 * time.Hour), FinishedAt: now.Add(-57 * time.Hour)},
+				{ID: "r-8", ThreadID: "th-8", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-60 * time.Hour), FinishedAt: now.Add(-59 * time.Hour)},
+				{ID: "r-9", ThreadID: "th-9", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-90 * time.Hour), FinishedAt: now.Add(-89 * time.Hour)},
+				{ID: "r-10", ThreadID: "th-10", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-96 * time.Hour), FinishedAt: now.Add(-95 * time.Hour)},
+			}
+
+			// Add 4 subagent entries on th-8 so we verify inline stacked subagent badges (+2) NEVER break row height!
+			s.session("th-8").history = []domain.Entry{
+				{Seq: 1, ID: "sub-1", RunID: "r-8", Kind: "tool", Title: "collab:subAgent", Status: "completed", Text: `{"provider":"codex","tool":"subAgent","role":"a"}`},
+				{Seq: 2, ID: "sub-2", RunID: "r-8", Kind: "tool", Title: "collab:subAgent", Status: "completed", Text: `{"provider":"codex","tool":"subAgent","role":"b"}`},
+				{Seq: 3, ID: "sub-3", RunID: "r-8", Kind: "tool", Title: "collab:subAgent", Status: "completed", Text: `{"provider":"codex","tool":"subAgent","role":"c"}`},
+				{Seq: 4, ID: "sub-4", RunID: "r-8", Kind: "tool", Title: "collab:subAgent", Status: "completed", Text: `{"provider":"codex","tool":"subAgent","role":"d"}`},
+			}
+
+			tt := ui.NewTester(s.view, 1360, 880)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+			tt.Frame()
+
+			// 1. Classic Codex App flat top nav list: 新建会话, 任务看板, DAG 编排 stacked cleanly.
+			newBtn, okN := tt.AccessByRole(ui.RoleButton, "新建会话")
+			boardBtn, okB := tt.AccessByRole(ui.RoleButton, "任务看板")
+			dagBtn, okD := tt.AccessByRole(ui.RoleButton, "DAG 编排")
+			if !okN || !okB || !okD {
+				t.Fatalf("expected classic Codex App top nav items, got new=%v board=%v dag=%v", okN, okB, okD)
+			}
+			if !(newBtn.Bounds.Y < boardBtn.Bounds.Y && boardBtn.Bounds.Y < dagBtn.Bounds.Y) {
+				t.Fatalf("expected vertical Codex App nav order 新建会话 < 任务看板 < DAG 编排, got y=%.1f/%.1f/%.1f",
+					newBtn.Bounds.Y, boardBtn.Bounds.Y, dagBtn.Bounds.Y)
+			}
+
+			// 2. Classic Codex App collapsible project folder row is clearly visible.
+			projHdr, okProj := tt.AccessByRole(ui.RoleButton, "Akivili")
+			if !okProj {
+				t.Fatalf("expected collapsible Project Folder header 'Akivili', texts=%v", tt.Texts())
+			}
+
+			// 3. Strictly UNIFORM 36px height AND identical width across EVERY stopped thread row.
+			titles := []string{
+				"模型供应商扩展与能力卡片展示",
+				"拉取最新代码并构建ZIP包",
+				"重构侧边栏视觉层级与自适应密度",
+				"Codex终端黑色对话外观修改",
+			}
+			var refW, refH float32
+			for i, title := range titles {
+				r, ok := tt.AccessByRole(ui.RoleButton, title)
+				if !ok {
+					t.Fatalf("missing session row %q", title)
+				}
+				if r.Bounds.H < 35 || r.Bounds.H > 37 {
+					t.Fatalf("session row %q expected strictly uniform 36px height, got %.1f", title, r.Bounds.H)
+				}
+				if i == 0 {
+					refW, refH = r.Bounds.W, r.Bounds.H
+				} else if absF32(r.Bounds.W-refW) > 0.5 || absF32(r.Bounds.H-refH) > 0.5 {
+					t.Fatalf("session row %q geometry mismatch vs %q: got %.1fx%.1f want %.1fx%.1f",
+						title, titles[0], r.Bounds.W, r.Bounds.H, refW, refH)
+				}
+			}
+
+			// 4. Classic Codex App bottom-left labeled Settings button.
+			if !tt.HasText("设置") {
+				t.Fatalf("expected classic Codex App labeled '设置' footer button, texts=%v", tt.Texts())
+			}
+
+			saveShotIfRequested(t, "sidebar-codex-classic-"+tc.name, tt.Image())
+
+			// 5. Collapsing the project header hides its sessions AND clears the selection glide pill
+			//    (zero ghost white bar left behind below the collapsed project row!).
+			tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+			tt.Frame()
+			if tt.HasText("构建最新 ZIP 压缩包") {
+				t.Fatal("expected collapsing project group header to hide its session rows")
+			}
+			if s.sidebarGlideActive {
+				t.Fatal("expected selection glide pill cleared when selected session's project folder is collapsed")
+			}
+			if _, stillCached := s.sidebarRowRects["th-1"]; stillCached {
+				t.Fatal("expected collapsed project's session rects removed from sidebarRowRects")
+			}
+			if tc.name == "light-firefly" {
+				saveShotIfRequested(t, "sidebar-codex-collapsed-light", tt.Image())
+			}
+			tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+			tt.Frame()
+			if !tt.HasText("构建最新 ZIP 压缩包") {
+				t.Fatal("expected expanding project group header to restore its session rows")
+			}
+		})
+	}
+}
+
+func TestSidebarCollapseClearsSelectionGlideWithMotion(t *testing.T) {
+	now := time.Now().UTC()
+	s := nebulaDemoDesktop("light")
+	s.prefs.Theme = "firefly"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.prefs.SettledCollapsed = true
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	s.snapshot.Projects = []domain.Project{
+		{ID: "p-a", Name: "Akivili", Path: `D:\code\Akivili`, Branch: "main"},
+		{ID: "p-b", Name: "NebulaCore", Path: `D:\code\NebulaCore`, Branch: "dev"},
+	}
+	s.project = "p-a"
+	s.snapshot.Threads = []domain.Thread{
+		{ID: "th-a1", ProjectID: "p-a", Title: "首个项目选中会话", Runtime: "agy", Branch: "main"},
+		{ID: "th-b1", ProjectID: "p-b", Title: "第二个项目会话", Runtime: "codex", Branch: "dev"},
+	}
+	s.selected = "th-a1"
+	s.snapshot.Runs = []domain.Run{
+		{ID: "r-a1", ThreadID: "th-a1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-5 * time.Minute), FinishedAt: now.Add(-4 * time.Minute)},
+		{ID: "r-b1", ThreadID: "th-b1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-10 * time.Minute), FinishedAt: now.Add(-9 * time.Minute)},
+	}
+
+	tt := ui.NewTester(s.view, 1360, 880)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+	tt.Frame()
+	tt.Frame() // capture sidebarRowRects so glide pill is active
+
+	if !s.sidebarGlideActive {
+		t.Fatal("expected selection glide pill active before collapsing project")
+	}
+
+	projHdr, ok := tt.AccessByRole(ui.RoleButton, "Akivili")
+	if !ok {
+		t.Fatalf("missing Akivili folder header, texts=%v", tt.Texts())
+	}
+
+	// Collapse Akivili while its thread is selected and NebulaCore sits directly below it.
+	tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+	tt.Frame()
+	if s.sidebarGlideActive {
+		t.Fatal("expected selection glide pill cleared immediately on folder collapse")
+	}
+	if _, cached := s.sidebarRowRects["th-a1"]; cached {
+		t.Fatal("expected collapsed thread rect evicted from sidebarRowRects")
+	}
+
+	// Advance past exit animation (250ms) and ensure no ghost pill remains and NebulaCore is intact.
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if s.sidebarGlideActive {
+		t.Fatal("expected selection glide pill to stay cleared after exit animation settles")
+	}
+	if !tt.HasText("NebulaCore") || !tt.HasText("第二个项目会话") {
+		t.Fatalf("expected sibling project to remain visible, texts=%v", tt.Texts())
+	}
+	saveShotIfRequested(t, "sidebar-codex-collapsed-motion-multi", tt.Image())
+
+	// Re-expand Akivili and verify glide pill smoothly re-acquires th-a1.
+	projHdr, ok = tt.AccessByRole(ui.RoleButton, "Akivili")
+	if !ok {
+		t.Fatal("missing Akivili folder header after collapse")
+	}
+	tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+	tt.Frame()
+	tt.Advance(260 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("首个项目选中会话") {
+		t.Fatal("expected re-expanding Akivili to restore its thread")
+	}
+	if !s.sidebarGlideActive {
+		t.Fatal("expected selection glide pill to re-activate after re-expanding Akivili")
+	}
+}
+
+func TestSidebarCodexRunningSessionsVisualAndParity(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		name       string
+		theme      string
+		appearance string
+	}{
+		{name: "light-firefly", theme: "firefly", appearance: "light"},
+		{name: "dark-nebula", theme: "nebula", appearance: "dark"},
+		{name: "light-graphite", theme: "graphite", appearance: "light"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nebulaDemoDesktop(tc.appearance)
+			s.prefs.Theme = tc.theme
+			s.prefs.Appearance = tc.appearance
+			s.prefs.Language = "zh-Hans"
+			s.prefs.Sidebar = sidebarDefaultWidth
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.prefs.SettledCollapsed = true
+			s.probes = seedHUDProbes(now)
+
+			s.snapshot.Projects = []domain.Project{
+				{ID: "p-akivili", Name: "Akivili", Path: `D:\code\Akivili`, Branch: "main"},
+				{ID: "p-order", Name: "order-svc", Path: `D:\code\order-svc`, Branch: "master"},
+			}
+			s.project = "p-akivili"
+			s.snapshot.Threads = []domain.Thread{
+				{ID: "th-run", ProjectID: "p-akivili", Title: "模型供应商扩展与能力卡片展示", Runtime: "agy", Branch: "main"},
+				{ID: "th-wait", ProjectID: "p-akivili", Title: "排查线上支付回调延迟", Runtime: "codex", Branch: "main"},
+				{ID: "th-idle-1", ProjectID: "p-akivili", Title: "拉取最新代码并构建ZIP包", Runtime: "codex", Branch: "main"},
+				{ID: "th-idle-2", ProjectID: "p-akivili", Title: "重构侧边栏视觉层级与自适应密度", Runtime: "agy", Branch: "main"},
+				{ID: "th-o1", ProjectID: "p-order", Title: "优化支付订单回调重试机制", Runtime: "codex", Branch: "master"},
+			}
+			s.selected = "th-run"
+			s.snapshot.Runs = []domain.Run{
+				{ID: "r-run", ThreadID: "th-run", Kind: "agent", State: domain.Running, CreatedAt: now.Add(-28 * time.Second), StartedAt: now.Add(-28 * time.Second)},
+				{ID: "r-wait", ThreadID: "th-wait", Kind: "agent", State: domain.Running, CreatedAt: now.Add(-45 * time.Second), StartedAt: now.Add(-45 * time.Second)},
+				{ID: "r-idle-1", ThreadID: "th-idle-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-30 * time.Minute), FinishedAt: now.Add(-29 * time.Minute)},
+				{ID: "r-idle-2", ThreadID: "th-idle-2", Kind: "agent", State: domain.Interrupted, CreatedAt: now.Add(-3 * time.Hour), FinishedAt: now.Add(-3 * time.Hour)},
+				{ID: "r-o1", ThreadID: "th-o1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-26 * time.Hour), FinishedAt: now.Add(-25 * time.Hour)},
+			}
+			s.snapshot.Approvals = []domain.Approval{
+				{ID: "ap-1", ThreadID: "th-wait", RunID: "r-wait", State: "pending", Summary: "Run npm test"},
+			}
+
+			tt := ui.NewTester(s.view, 1360, 880)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+			tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+			tt.Frame()
+			tt.Advance(180 * time.Millisecond)
+			tt.Frame()
+
+			// 1. Live count strip reflects 2 active sessions cleanly.
+			if !tt.HasText("进行中 · 2") {
+				t.Fatalf("expected '进行中 · 2', texts=%v", tt.Texts())
+			}
+
+			// 2. Running and waiting sessions MUST stay IN-PLACE inside their Akivili folder
+			//    (below the Akivili folder header, NEVER pulled above it as giant orphan cards!).
+			projHdr, okP := tt.AccessByRole(ui.RoleButton, "Akivili")
+			runRow, okR := tt.AccessByRole(ui.RoleButton, "模型供应商扩展与能力卡片展示")
+			waitRow, okW := tt.AccessByRole(ui.RoleButton, "排查线上支付回调延迟")
+			idleRow, okI := tt.AccessByRole(ui.RoleButton, "拉取最新代码并构建ZIP包")
+			if !okP || !okR || !okW || !okI {
+				t.Fatalf("missing expected rows: proj=%v run=%v wait=%v idle=%v", okP, okR, okW, okI)
+			}
+			if runRow.Bounds.Y <= projHdr.Bounds.Y {
+				t.Fatalf("running session must stay inside Akivili folder (below header %.1f), got y=%.1f", projHdr.Bounds.Y, runRow.Bounds.Y)
+			}
+
+			// 3. Strictly UNIFORM 36px height and identical width across running, waiting, and idle rows!
+			for _, pair := range []struct {
+				name string
+				b    ui.Rect
+			}{
+				{"running", runRow.Bounds},
+				{"waiting", waitRow.Bounds},
+				{"idle", idleRow.Bounds},
+			} {
+				if pair.b.H < 35 || pair.b.H > 37 {
+					t.Fatalf("%s row must keep uniform 36px height, got %.1f", pair.name, pair.b.H)
+				}
+				if absF32(pair.b.W-idleRow.Bounds.W) > 0.5 || absF32(pair.b.X-idleRow.Bounds.X) > 0.5 {
+					t.Fatalf("%s row geometry mismatch vs idle row: got %.1f/%.1f want %.1f/%.1f",
+						pair.name, pair.b.X, pair.b.W, idleRow.Bounds.X, idleRow.Bounds.W)
+				}
+			}
+
+			// 4. Selection glide pill works seamlessly on selected running sessions too!
+			if !s.sidebarGlideActive {
+				t.Fatal("expected Liquid Glass selection glide active on selected running session")
+			}
+
+			saveShotIfRequested(t, "sidebar-codex-running-"+tc.name, tt.Image())
+
+			// 5. Collapsing Akivili while it has running sessions hides rows, clears glide pill,
+			//    and keeps a subtle inline spinner indicator on the collapsed folder header.
+			if tc.name == "light-firefly" {
+				tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+				tt.Frame()
+				tt.Advance(260 * time.Millisecond)
+				tt.Frame()
+				if s.sidebarGlideActive {
+					t.Fatal("expected selection glide pill cleared when collapsing folder with selected running session")
+				}
+				saveShotIfRequested(t, "sidebar-codex-running-collapsed-light", tt.Image())
+			}
+		})
 	}
 }

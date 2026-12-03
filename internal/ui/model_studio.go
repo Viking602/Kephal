@@ -1330,7 +1330,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 							}
 							searchPill.Children(func() {
 								ui.Icon(c, kubai.Search()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-								in := ui.TextInputBase(c.Key(opts.Key+"-search"), &s.modelSearch).
+								in := glassTextInput(c.Key(opts.Key+"-search"), p, &s.modelSearch).
 									Placeholder(s.tr("Search model or provider")).PlaceholderColor(p.TextSubtle).
 									Label(s.tr("Search model or provider")).Grow(1).MinWidth(0).
 									FontSize(12.5).TextColor(p.Text).FocusRing(false).Disabled(opts.ReadOnly || opts.Disabled)

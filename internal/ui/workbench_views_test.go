@@ -57,7 +57,7 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 	if s.workbench.mode != workbenchBoard {
 		t.Fatalf("expected workbenchBoard mode, got %q", s.workbench.mode)
 	}
-	if !tt.HasText("任务看板 (Task Board)") || !tt.HasText("编写播放器切页帧率黑盒基准") {
+	if !tt.HasText("任务看板") || !tt.HasText("编写播放器切页帧率黑盒基准") {
 		t.Fatalf("expected Task Board content rendered, texts=%v", tt.Texts())
 	}
 	if tt.FramePending() {
@@ -759,5 +759,277 @@ func TestRedesignedCLITerminalWorkbenchFlows(t *testing.T) {
 	tt.Advance(200 * time.Millisecond)
 	if tt.FramePending() {
 		t.Fatal("expected ReduceMotion redesigned CLI workbench to settle cleanly to 0 FPS")
+	}
+}
+
+func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
+	s := demoDesktop()
+	s.snapshot.Runs = nil
+	s.prefs.Language = "zh-CN"
+	s.prefs.Theme = "nebula"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.workbench.ternLoaded = true
+	s.workbench.ternStatus = app.TernStatus{Available: true}
+	s.workbench.boardState = app.BoardState{
+		ProjectID: "proj-1",
+		RepoSlug:  "bintis/Akivili",
+		Items: []app.BoardItem{
+			{
+				ID:            "t-1",
+				ProjectID:     "proj-1",
+				Title:         "编写播放器切页帧率黑盒基准",
+				Description:   "物理屏蔽 src 目录，验证切页首帧延迟 <= 60ms 与像素差分容忍度",
+				Source:        "github",
+				IssueNumber:   42,
+				Labels:        []string{"perf", "blackbox"},
+				Column:        "backlog",
+				AssignedAgent: "codex",
+				Workflow:      "pr_merge",
+			},
+			{
+				ID:            "t-2",
+				ProjectID:     "proj-1",
+				Title:         "重构原生 DAG 贝塞尔连线与拖拽连桩",
+				Description:   "移除 WebView2 依赖，使用 MyGo GPU Painter 原生绘制节点、端口、箭头与小地图",
+				Source:        "agent",
+				Column:        "in_progress",
+				AssignedAgent: "claude",
+				Workflow:      "feature",
+				TernBlockID:   "vpty-dag-1",
+			},
+			{
+				ID:            "t-3",
+				ProjectID:     "proj-1",
+				Title:         "核查 Mu System-1 门禁路由置信度阈值",
+				Description:   "对边界失败日志运行 3 轮回归判定并人工复核结论",
+				Source:        "dag",
+				Column:        "review",
+				AssignedAgent: "agy",
+				Workflow:      "pr_merge",
+			},
+			{
+				ID:            "t-4",
+				ProjectID:     "proj-1",
+				Title:         "修复 Windows 终端字体缩放对齐",
+				Description:   "DPI 150% 下单元格基线像素级对齐",
+				Source:        "manual",
+				Column:        "done",
+				AssignedAgent: "pi",
+				Workflow:      "bug_fix",
+			},
+		},
+		Issues: []app.GitHubIssue{
+			{
+				Number: 42,
+				Title:  "Player frame drop when switching tabs",
+				Body:   "Verify click latency and settle frames in blackbox harness.",
+				State:  "open",
+				URL:    "https://github.com/bintis/Akivili/issues/42",
+				Labels: []string{"perf", "bug"},
+			},
+			{
+				Number: 57,
+				Title:  "Support topological auto-layout in native DAG editor",
+				Body:   "Arrange workflow nodes left-to-right cleanly with minimal edge crossings.",
+				State:  "open",
+				URL:    "https://github.com/bintis/Akivili/issues/57",
+				Labels: []string{"enhancement", "dag"},
+			},
+		},
+	}
+
+	tt := ui.NewTester(s.view, 1440, 880)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+
+	// ── 1. Task Board Light & Dark Snapshots + Filter + Inspector ──
+	s.setWorkbenchMode(workbenchBoard)
+	s.prefs.Appearance = "light"
+	tt.Frame()
+	tt.Frame()
+	saveShotIfRequested(t, "board-redesign-light", tt.Image())
+
+	s.prefs.Appearance = "dark"
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	saveShotIfRequested(t, "board-redesign-dark", tt.Image())
+
+	// Filter by Agent (Claude -> only t-2 visible).
+	if err := tt.Click("Claude"); err != nil {
+		t.Fatalf("click Claude filter: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("重构原生 DAG 贝塞尔连线与拖拽连桩") || tt.HasText("编写播放器切页帧率黑盒基准") {
+		t.Fatalf("expected Claude filter to isolate t-2")
+	}
+	if err := tt.Click("全部"); err != nil {
+		t.Fatalf("click All filter: %v", err)
+	}
+	tt.Frame()
+
+	// Click a card title to open the right-side Task Detail Inspector & capture screenshot.
+	if err := tt.Click("编写播放器切页帧率黑盒基准"); err != nil {
+		t.Fatalf("open task detail inspector: %v", err)
+	}
+	tt.Frame()
+	if s.workbench.selectedTaskID != "t-1" || !tt.HasText("任务详情") || !tt.HasText("保存修改") {
+		t.Fatalf("expected task detail inspector open for t-1, selected=%q", s.workbench.selectedTaskID)
+	}
+	saveShotIfRequested(t, "board-inspector-dark", tt.Image())
+
+	// Switch to GitHub Issues tab and verify #42 shows "已在看板" while #57 can be imported.
+	if err := tt.Click("GitHub Issues"); err != nil {
+		t.Fatalf("switch to GitHub Issues tab: %v", err)
+	}
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("已在看板") || !tt.HasText("导入到任务看板") {
+		t.Fatalf("expected imported badge for #42 and import CTA for #57")
+	}
+	saveShotIfRequested(t, "board-issues-dark", tt.Image())
+	if tt.FramePending() {
+		t.Fatal("expected redesigned Task Board to settle cleanly to 0 FPS")
+	}
+
+	// ── 2. Native GPU DAG Studio (ZERO WebView) ──
+	s.setWorkbenchMode(workbenchDAG)
+	s.workbench.dagSubTab = 0
+	s.prefs.Appearance = "light"
+	tt.Frame()
+	tt.Frame()
+	if s.activeStageUsesNativeWebView() {
+		t.Fatal("DAG stage MUST NOT report activeStageUsesNativeWebView() == true")
+	}
+	// Verify zero WebViews exist anywhere on the DAG canvas!
+	if wv := tt.WebViewAt(720, 440); wv != nil {
+		t.Fatalf("DAG stage MUST NOT embed any WebView, got %T", wv)
+	}
+	saveShotIfRequested(t, "dag-canvas-light", tt.Image())
+
+	s.prefs.Appearance = "dark"
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	saveShotIfRequested(t, "dag-canvas-dark", tt.Image())
+
+	// Interactive Canvas: Click node n4 on the GPU canvas -> selects n4 & opens Node Inspector.
+	d := &s.workbench.dag
+	canvasR := d.lastCanvasRect
+	if canvasR.W < 400 || canvasR.H < 300 {
+		t.Fatalf("expected native DAG canvas laid out, got rect=%+v", canvasR)
+	}
+	var n4 app.DAGNode
+	for _, n := range d.workflow.Nodes {
+		if n.ID == "n4" {
+			n4 = n
+			break
+		}
+	}
+	n4ScreenX := canvasR.X + d.panX + (n4.X+dagNodeW*0.5)*d.scale
+	n4ScreenY := canvasR.Y + d.panY + (n4.Y+dagNodeHeight(n4)*0.5)*d.scale
+	tt.ClickAt(n4ScreenX, n4ScreenY)
+	tt.Frame()
+	if d.selectedNodeID != "n4" || !tt.HasText("节点实例配置") {
+		t.Fatalf("expected clicking canvas node n4 to select it & open inspector, selected=%q", d.selectedNodeID)
+	}
+	saveShotIfRequested(t, "dag-inspector-dark", tt.Image())
+
+	// Drag node n4 by +50,+35 DIPs on canvas and verify its world position moved.
+	origX, origY := n4.X, n4.Y
+	tt.Press(n4ScreenX, n4ScreenY)
+	tt.Move(n4ScreenX+50, n4ScreenY+35)
+	tt.Release(n4ScreenX+50, n4ScreenY+35)
+	tt.Frame()
+	for _, n := range d.workflow.Nodes {
+		if n.ID == "n4" {
+			if absF32(n.X-origX) < 10 || absF32(n.Y-origY) < 10 {
+				t.Fatalf("expected dragging node n4 to move it, before=(%.1f,%.1f) after=(%.1f,%.1f)", origX, origY, n.X, n.Y)
+			}
+			break
+		}
+	}
+
+	// Close inspector & fit canvas so all 6 nodes are centered, then drag wire from n6[done] back to n4 -> creates feedback loop edge!
+	d.selectedNodeID = ""
+	tt.Frame()
+	s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+	tt.Frame()
+	canvasR = d.lastCanvasRect
+	prevEdges := len(d.workflow.Edges)
+	var n6, n4Cur app.DAGNode
+	for _, n := range d.workflow.Nodes {
+		if n.ID == "n6" {
+			n6 = n
+		}
+		if n.ID == "n4" {
+			n4Cur = n
+		}
+	}
+	ox, oy := dagOutputPortPos(n6, "done")
+	ix, iy := dagInputPortPos(n4Cur)
+	startSX := canvasR.X + d.panX + ox*d.scale
+	startSY := canvasR.Y + d.panY + oy*d.scale
+	endSX := canvasR.X + d.panX + ix*d.scale
+	endSY := canvasR.Y + d.panY + iy*d.scale
+	tt.Press(startSX, startSY)
+	tt.Move(endSX, endSY)
+	tt.Release(endSX, endSY)
+	tt.Frame()
+	if len(d.workflow.Edges) != prevEdges+1 {
+		t.Fatalf("expected wire drag n6[done]->n4 to create new edge, edges before=%d after=%d", prevEdges, len(d.workflow.Edges))
+	}
+	saveShotIfRequested(t, "dag-feedback-edge-dark", tt.Image())
+
+	// Wheel zoom changes scale.
+	scaleBefore := d.scale
+	tt.Wheel(canvasR.X+canvasR.W*0.5, canvasR.Y+canvasR.H*0.5, 0, -120)
+	tt.Frame()
+	if d.scale <= scaleBefore {
+		t.Fatalf("expected wheel zoom-in to increase scale, before=%.3f after=%.3f", scaleBefore, d.scale)
+	}
+
+	// Auto-layout button snaps graph cleanly & settles at 0 FPS.
+	if err := tt.Click("自动排版"); err != nil {
+		t.Fatalf("click auto-layout: %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+
+	// JSON DSL Editor view (native syntax-highlighted editor.View).
+	if err := tt.Click("DSL"); err != nil {
+		t.Fatalf("click DSL mode: %v", err)
+	}
+	tt.Frame()
+	if !d.dslMode || !tt.HasText("模板 JSON DSL 源码") {
+		t.Fatalf("expected native JSON DSL editor open")
+	}
+	saveShotIfRequested(t, "dag-dsl-dark", tt.Image())
+	if err := tt.Click("← 返回画布"); err != nil {
+		t.Fatalf("exit DSL mode: %v", err)
+	}
+	tt.Frame()
+
+	// Node Plugin Studio (native 3-pane IDE).
+	if err := tt.Click("节点编辑器"); err != nil {
+		t.Fatalf("switch to Node Editor: %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("节点插件库") || !tt.HasText("节点声明、沙盒与参数表单设计器") {
+		t.Fatalf("expected native Node Plugin Studio rendered")
+	}
+	saveShotIfRequested(t, "dag-nodes-dark", tt.Image())
+
+	s.prefs.Appearance = "light"
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	saveShotIfRequested(t, "dag-nodes-light", tt.Image())
+
+	tt.Advance(250 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected Native DAG Studio to settle cleanly to 0 FPS")
 	}
 }

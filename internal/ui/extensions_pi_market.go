@@ -649,7 +649,7 @@ func (s *desktop) settingsPiMarketplaceSection(c *ui.Context, p palette, host ui
 		ui.Row(c).Grow(1).MinWidth(220).Height(34).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
 			Background(settingsGlassTint(p, 0.56, 0.44)).Border(1, settingsGlassCardBorder(p)).Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-			ui.TextInputBase(c.Key("ext-pi-market-search"), &s.ext.piMarketQuery).
+			glassTextInput(c.Key("ext-pi-market-search"), p, &s.ext.piMarketQuery).
 				Placeholder(s.trPair("Search Pi plugins (e.g. web, subagent, safety, skills)…", "搜索 Pi 插件（如 web、subagent、safety、skills）…")).
 				PlaceholderColor(p.TextSubtle).
 				Label(s.trPair("Search Pi plugins", "搜索 Pi 插件")).

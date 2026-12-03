@@ -67,6 +67,7 @@ type BoardCreateParams struct {
 	Title         string   `json:"title"`
 	Description   string   `json:"description"`
 	Source        string   `json:"source,omitempty"`
+	Column        string   `json:"column,omitempty"`
 	IssueNumber   int      `json:"issue_number,omitempty"`
 	IssueURL      string   `json:"issue_url,omitempty"`
 	Labels        []string `json:"labels,omitempty"`
@@ -75,12 +76,14 @@ type BoardCreateParams struct {
 }
 
 type BoardUpdateParams struct {
-	ID            string `json:"id"`
-	Column        string `json:"column,omitempty"`
-	AssignedAgent string `json:"assigned_agent,omitempty"`
-	TernBlockID   string `json:"tern_block_id,omitempty"`
-	Title         string `json:"title,omitempty"`
-	Description   string `json:"description,omitempty"`
+	ID            string  `json:"id"`
+	Column        string  `json:"column,omitempty"`
+	AssignedAgent string  `json:"assigned_agent,omitempty"`
+	Workflow      *string `json:"workflow,omitempty"`
+	TernBlockID   string  `json:"tern_block_id,omitempty"`
+	Title         string  `json:"title,omitempty"`
+	Description   string  `json:"description,omitempty"`
+	DescSet       bool    `json:"desc_set,omitempty"`
 }
 
 type BoardDeleteParams struct {
@@ -229,7 +232,7 @@ func (a *App) boardRPC(ctx context.Context, req ipc.Request) (any, error) {
 			IssueNumber:   p.IssueNumber,
 			IssueURL:      strings.TrimSpace(p.IssueURL),
 			Labels:        p.Labels,
-			Column:        "backlog",
+			Column:        normalizeBoardColumn(p.Column),
 			AssignedAgent: normalizeAssignedAgent(p.AssignedAgent),
 			Workflow:      strings.TrimSpace(p.Workflow),
 			CreatedAt:     now,
@@ -259,13 +262,16 @@ func (a *App) boardRPC(ctx context.Context, req ipc.Request) (any, error) {
 			if p.AssignedAgent != "" {
 				it.AssignedAgent = normalizeAssignedAgent(p.AssignedAgent)
 			}
+			if p.Workflow != nil {
+				it.Workflow = strings.TrimSpace(*p.Workflow)
+			}
 			if p.TernBlockID != "" {
 				it.TernBlockID = strings.TrimSpace(p.TernBlockID)
 			}
 			if strings.TrimSpace(p.Title) != "" {
 				it.Title = strings.TrimSpace(p.Title)
 			}
-			if p.Description != "" {
+			if p.Description != "" || p.DescSet {
 				it.Description = strings.TrimSpace(p.Description)
 			}
 			it.UpdatedAt = time.Now().UTC()

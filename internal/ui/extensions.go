@@ -1211,7 +1211,7 @@ func (s *desktop) settingsSkillsSection(c *ui.Context, p palette, host ui.Elemen
 		ui.Row(c).Grow(1).MinWidth(200).Height(32).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
 			Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-			ui.TextInputBase(c.Key("ext-skill-search"), &s.ext.skillQuery).
+			glassTextInput(c.Key("ext-skill-search"), p, &s.ext.skillQuery).
 				Placeholder(s.tr("Filter skills…")).PlaceholderColor(p.TextSubtle).
 				Label(s.tr("Filter skills…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 			if s.ext.skillQuery != "" {
@@ -1372,7 +1372,7 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 			ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
 				ui.Column(c).Grow(1).MinWidth(180).Gap(4).Children(func() {
 					ui.Text(c, s.tr("Skill name")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-					field.Input(c.Key("ext-new-skill-name"), &s.ext.newSkillName, field.InputProps{
+					glassFieldInput(c.Key("ext-new-skill-name"), p, &s.ext.newSkillName, field.InputProps{
 						Placeholder: "e.g. go-release-checklist",
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
@@ -1380,7 +1380,7 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 				})
 				ui.Column(c).Grow(2).MinWidth(240).Gap(4).Children(func() {
 					ui.Text(c, s.tr("Description")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-					field.Input(c.Key("ext-new-skill-desc"), &s.ext.newSkillDesc, field.InputProps{
+					glassFieldInput(c.Key("ext-new-skill-desc"), p, &s.ext.newSkillDesc, field.InputProps{
 						Placeholder: s.tr("Describe when the agent should activate this skill"),
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
@@ -1389,7 +1389,7 @@ func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
 			})
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				ui.Text(c, s.tr("Instructions (SKILL.md body)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-				field.TextArea(c.Key("ext-new-skill-body"), &s.ext.newSkillBody, field.TextAreaProps{
+				glassFieldTextArea(c.Key("ext-new-skill-body"), p, &s.ext.newSkillBody, field.TextAreaProps{
 					Placeholder: s.tr("Step-by-step workflow instructions for the agent…"),
 					Variant:     field.InputOutlined,
 					MinRows:     4,
@@ -1457,7 +1457,7 @@ func (s *desktop) settingsSkillEditorCard(c *ui.Context, p palette) {
 			if s.ext.editSkillLoading {
 				ui.Text(c, s.tr("Loading…")).FontSize(12).TextColor(p.TextMuted).Padding(8, 0)
 			} else {
-				field.TextArea(c.Key("ext-edit-skill-ta-"+s.ext.editSkillKey), &s.ext.editSkillBody, field.TextAreaProps{
+				glassFieldTextArea(c.Key("ext-edit-skill-ta-"+s.ext.editSkillKey), p, &s.ext.editSkillBody, field.TextAreaProps{
 					Variant: field.InputOutlined,
 					MinRows: 8,
 					MaxRows: 16,
@@ -1627,7 +1627,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 			if s.ext.mcpFormMode == 1 {
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					ui.Text(c, s.tr("MCP JSON snippet (supports standard mcpServers format)")).FontSize(11.5).TextColor(p.TextMuted)
-					field.TextArea(c.Key("ext-mcp-json-ta"), &s.ext.mcpJSONText, field.TextAreaProps{
+					glassFieldTextArea(c.Key("ext-mcp-json-ta"), p, &s.ext.mcpJSONText, field.TextAreaProps{
 						Placeholder: "{\n  \"mcpServers\": {\n    \"context7\": { \"url\": \"https://mcp.context7.com/mcp\" }\n  }\n}",
 						Variant:     field.InputOutlined,
 						MinRows:     6,
@@ -1638,7 +1638,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
 					ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
 						ui.Text(c, s.tr("Server ID")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						field.Input(c.Key("ext-mcp-id"), &s.ext.mcpID, field.InputProps{
+						glassFieldInput(c.Key("ext-mcp-id"), p, &s.ext.mcpID, field.InputProps{
 							Placeholder: "e.g. context7",
 							Variant:     field.InputOutlined,
 							Size:        ltheme.Small,
@@ -1656,7 +1656,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 					ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
 						ui.Column(c).Grow(2).MinWidth(240).Gap(4).Children(func() {
 							ui.Text(c, s.tr("Server URL")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							field.Input(c.Key("ext-mcp-url"), &s.ext.mcpURL, field.InputProps{
+							glassFieldInput(c.Key("ext-mcp-url"), p, &s.ext.mcpURL, field.InputProps{
 								Placeholder: "https://mcp.example.com/mcp",
 								Variant:     field.InputOutlined,
 								Size:        ltheme.Small,
@@ -1664,7 +1664,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 						})
 						ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
 							ui.Text(c, s.tr("Bearer token env var (optional)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							field.Input(c.Key("ext-mcp-bearer"), &s.ext.mcpBearerEnv, field.InputProps{
+							glassFieldInput(c.Key("ext-mcp-bearer"), p, &s.ext.mcpBearerEnv, field.InputProps{
 								Placeholder: "EXAMPLE_API_KEY",
 								Variant:     field.InputOutlined,
 								Size:        ltheme.Small,
@@ -1673,7 +1673,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 					})
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						ui.Text(c, s.tr("HTTP Headers (KEY=VALUE per line, optional)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						field.TextArea(c.Key("ext-mcp-headers"), &s.ext.mcpHeadersText, field.TextAreaProps{
+						glassFieldTextArea(c.Key("ext-mcp-headers"), p, &s.ext.mcpHeadersText, field.TextAreaProps{
 							Placeholder: "X-API-Key=...",
 							Variant:     field.InputOutlined,
 							MinRows:     2,
@@ -1684,7 +1684,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 					ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
 						ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
 							ui.Text(c, s.tr("Command")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							field.Input(c.Key("ext-mcp-cmd"), &s.ext.mcpCommand, field.InputProps{
+							glassFieldInput(c.Key("ext-mcp-cmd"), p, &s.ext.mcpCommand, field.InputProps{
 								Placeholder: "npx",
 								Variant:     field.InputOutlined,
 								Size:        ltheme.Small,
@@ -1692,7 +1692,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 						})
 						ui.Column(c).Grow(2).MinWidth(220).Gap(4).Children(func() {
 							ui.Text(c, s.tr("Arguments")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							field.Input(c.Key("ext-mcp-args"), &s.ext.mcpArgs, field.InputProps{
+							glassFieldInput(c.Key("ext-mcp-args"), p, &s.ext.mcpArgs, field.InputProps{
 								Placeholder: "-y @modelcontextprotocol/server-filesystem /path",
 								Variant:     field.InputOutlined,
 								Size:        ltheme.Small,
@@ -1701,7 +1701,7 @@ func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
 					})
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						ui.Text(c, s.tr("Environment variables (KEY=VALUE per line, optional)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						field.TextArea(c.Key("ext-mcp-env"), &s.ext.mcpEnvText, field.TextAreaProps{
+						glassFieldTextArea(c.Key("ext-mcp-env"), p, &s.ext.mcpEnvText, field.TextAreaProps{
 							Placeholder: "API_KEY=...",
 							Variant:     field.InputOutlined,
 							MinRows:     2,
@@ -1830,7 +1830,7 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 	ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
 		Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Children(func() {
 		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-		ui.TextInputBase(c.Key("ext-host-search"), &s.ext.hostQuery).
+		glassTextInput(c.Key("ext-host-search"), p, &s.ext.hostQuery).
 			Placeholder(s.tr("Search host CLI items…")).PlaceholderColor(p.TextSubtle).
 			Label(s.tr("Search host CLI items…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 		if s.ext.hostQuery != "" {
@@ -2130,7 +2130,7 @@ func (s *desktop) agentScopeSelector(
 					ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
 						Background(settingsGlassTint(p, 0.56, 0.44)).Border(1, p.BorderSubtle).Children(func() {
 						ui.Icon(c, kubai.Search()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-						ui.TextInputBase(c.Key("ext-scope-q-"+key), &s.ext.agentScopeSearch).
+						glassTextInput(c.Key("ext-scope-q-"+key), p, &s.ext.agentScopeSearch).
 							Placeholder(s.tr("Filter agents…")).PlaceholderColor(p.TextSubtle).
 							Label(s.tr("Filter agents…")).Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
 					})

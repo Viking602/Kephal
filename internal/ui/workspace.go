@@ -1345,7 +1345,7 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 			}
 			searchBox.Children(func() {
 				ui.Icon(c, kubai.Search()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-				ui.TextInputBase(c.Key("ws-file-filter"), &pv.fileFilter).
+				glassTextInput(c.Key("ws-file-filter"), p, &pv.fileFilter).
 					Placeholder(s.tr("Filter files…")).PlaceholderColor(p.TextSubtle).
 					Label(s.tr("Filter files…")).Grow(1).MinWidth(0).
 					FontSize(12).TextColor(p.Text).FocusRing(false)
@@ -2412,7 +2412,7 @@ func (s *desktop) checkBar(c *ui.Context, p palette, t domain.Thread) {
 		} else {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					field.Input(c.Key("check-input"), &pv.check, field.InputProps{
+					glassFieldInput(c.Key("check-input"), p, &pv.check, field.InputProps{
 						Placeholder: "go test ./...",
 						Prefix:      kubai.Terminal(),
 						Variant:     field.InputOutlined,

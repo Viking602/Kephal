@@ -707,7 +707,7 @@ func (s *desktop) settingsPiInstallDrawer(c *ui.Context, p palette, host ui.Elem
 					"Install any Pi package or extension (npm:, git:, GitHub URL, or local .ts/.js/folder) strictly inside Kephal's isolated Pi store. Click Check compatibility first to preview OS/RPC/policy status before installing.",
 					"支持通过 npm:、git:、GitHub 链接或本地 .ts/.js/目录安装任意 Pi 插件。安装前可先点击「检测兼容性」查看平台、无头 RPC 适配与策略检查结果，文件完全隔离在 Kephal 私有仓库内（0 侵入宿主 ~/.pi）。",
 				)).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-				field.Input(c.Key("ext-install-pi-source"), &s.ext.installPiPluginSource, field.InputProps{
+				glassFieldInput(c.Key("ext-install-pi-source"), p, &s.ext.installPiPluginSource, field.InputProps{
 					Placeholder: "npm:@scope/pi-plugin  |  git:github.com/user/repo  |  /path/to/ext.ts",
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
@@ -766,7 +766,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
 					ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
 						ui.Text(c, s.tr("Plugin name")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						field.Input(c.Key("ext-new-script-name"), &s.ext.newScriptPluginName, field.InputProps{
+						glassFieldInput(c.Key("ext-new-script-name"), p, &s.ext.newScriptPluginName, field.InputProps{
 							Placeholder: "e.g. PR Guardian",
 							Variant:     field.InputOutlined,
 							Size:        ltheme.Small,
@@ -774,7 +774,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 					})
 					ui.Column(c).Grow(2).MinWidth(200).Gap(4).Children(func() {
 						ui.Text(c, s.tr("Description")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						field.Input(c.Key("ext-new-script-desc"), &s.ext.newScriptPluginDesc, field.InputProps{
+						glassFieldInput(c.Key("ext-new-script-desc"), p, &s.ext.newScriptPluginDesc, field.InputProps{
 							Placeholder: s.tr("Optional summary of what this plugin does"),
 							Variant:     field.InputOutlined,
 							Size:        ltheme.Small,
@@ -806,7 +806,7 @@ func (s *desktop) settingsPluginsSection(c *ui.Context, p palette, host ui.Eleme
 					"Supports CLI plugin manifests (plugin.json / .claude-plugin / Pi package.json), standalone Pi .ts/.js extensions, and shared plugin folders. Bundled skills, MCP servers, and hooks unpack across connected agents while native Pi extensions mount privately.",
 					"支持各类 CLI 插件清单（plugin.json / .claude-plugin / Pi package.json）、单文件 Pi .ts/.js 扩展及插件目录；内含的 Skill、MCP 与 Hook 会自动解包跨 Agent 复用，Pi 原生扩展则私有挂载。",
 				)).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-				field.Input(c.Key("ext-imp-plugin-path"), &s.ext.importPluginPath, field.InputProps{
+				glassFieldInput(c.Key("ext-imp-plugin-path"), p, &s.ext.importPluginPath, field.InputProps{
 					Placeholder: "/path/to/my-plugin  or  /path/to/my-ext.ts",
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
@@ -1359,7 +1359,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 			ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
 				ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
 					ui.Text(c, s.tr("Hook name")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-					field.Input(c.Key("ext-hk-name"), &s.ext.hookName, field.InputProps{
+					glassFieldInput(c.Key("ext-hk-name"), p, &s.ext.hookName, field.InputProps{
 						Placeholder: "e.g. safety-guard",
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
@@ -1367,7 +1367,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 				})
 				ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
 					ui.Text(c, s.tr("Tool / source matcher (optional)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-					field.Input(c.Key("ext-hk-matcher"), &s.ext.hookMatcher, field.InputProps{
+					glassFieldInput(c.Key("ext-hk-matcher"), p, &s.ext.hookMatcher, field.InputProps{
 						Placeholder: "e.g. Bash|run_command or *",
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
@@ -1375,7 +1375,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 				})
 				ui.Column(c).Width(96).Shrink(0).Gap(4).Children(func() {
 					ui.Text(c, s.tr("Timeout (s)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-					field.Input(c.Key("ext-hk-timeout"), &s.ext.hookTimeout, field.InputProps{
+					glassFieldInput(c.Key("ext-hk-timeout"), p, &s.ext.hookTimeout, field.InputProps{
 						Placeholder: "30",
 						Variant:     field.InputOutlined,
 						Size:        ltheme.Small,
@@ -1385,7 +1385,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				ui.Text(c, s.tr("Shell command")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-				field.Input(c.Key("ext-hk-cmd"), &s.ext.hookCommand, field.InputProps{
+				glassFieldInput(c.Key("ext-hk-cmd"), p, &s.ext.hookCommand, field.InputProps{
 					Placeholder: "e.g. ./scripts/check.sh (exit 0=allow, exit 2=block)",
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,

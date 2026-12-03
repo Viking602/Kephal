@@ -903,14 +903,15 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	for range 10 {
 		tt.Advance(18 * time.Millisecond)
 	}
-	// Sidebar card shows 1 "思考中" badge; timeline must have ONLY Thinking[1] (never a second phantom live-tail row).
+	// Timeline must have ONLY Thinking[1] (never a second phantom live-tail row);
+	// the streamlined Codex sidebar no longer duplicates a "思考中" badge.
 	thinkGapCount := 0
 	for _, txt := range tt.Texts() {
 		if txt == "思考中" {
 			thinkGapCount++
 		}
 	}
-	if thinkGapCount != 2 || tt.HasText("思考了") || !(v.entryRevealing["st/th1"] || v.liveReasonGraceActive["st/th1"]) {
+	if thinkGapCount != 1 || tt.HasText("思考了") || !(v.entryRevealing["st/th1"] || v.liveReasonGraceActive["st/th1"]) {
 		t.Fatalf("expected Thinking[1] to stay smoothly active without flashing a phantom live-tail row during 180ms Thinking->Tool gap (thinkCount=%d revealing=%v grace=%v), texts=%v",
 			thinkGapCount, v.entryRevealing["st/th1"], v.liveReasonGraceActive["st/th1"], tt.Texts())
 	}

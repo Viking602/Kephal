@@ -1028,6 +1028,10 @@ func paintGlassRowHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, selec
 	pt.Stroke(pr, scaleColorAlpha(bd, alpha), rad, 1)
 }
 
+func liquidMenuHighlightColors(p palette) (bg, border ui.Color) {
+	return settingsGlassHoverBg(p).Mix(p.Accent, 0.12), settingsGlassHoverBorder(p).Mix(p.Accent, 0.24)
+}
+
 // paintLiquidMenuHighlight paints the active row highlight for Liquid Glass dropdown and
 // context menus, blending smoothly between standard accent glass and danger tint.
 func paintLiquidMenuHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, dangerMix, alpha float32) {
@@ -1036,8 +1040,7 @@ func paintLiquidMenuHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, dan
 	}
 	rad := min(radius, min(pr.W, pr.H)*0.5)
 	dm := clamp01(dangerMix)
-	normBg := settingsGlassHoverBg(p).Mix(p.Accent, 0.12)
-	normBd := settingsGlassHoverBorder(p).Mix(p.Accent, 0.24)
+	normBg, normBd := liquidMenuHighlightColors(p)
 	bg := normBg.Mix(p.DangerSurface, dm)
 	bd := normBd.Mix(p.Danger.Alpha(0.28), dm)
 	if !glassIsSolid(p.GlassLevel) && dm < 0.95 {

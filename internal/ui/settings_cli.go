@@ -813,7 +813,7 @@ func (s *desktop) cliStyledTextField(c *ui.Context, p palette, key string, val *
 	box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).Radius(8).AlignItems(ui.Center).
 		Background(settingsGlassControlBg(p, false)).Border(1, p.Border)
 	box.Children(func() {
-		ui.TextInputBase(c.Key(key), val).
+		glassTextInput(c.Key(key), p, val).
 			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
 			Label(placeholder).Grow(1).MinWidth(0).Font(p.CodeFont).FontSize(12).TextColor(p.Text).FocusRing(false)
 	})

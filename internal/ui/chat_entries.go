@@ -554,7 +554,7 @@ func (s *desktop) queuedMessageItem(
 			card.Children(func() {
 				s.messageDelegationBadges(c, p, "queued-edit-"+r.ID, r.Delegations)
 				editor := *ui.Local(card, "draftEditor", func() *composerDraftEditor { return &composerDraftEditor{} })
-				editor.textArea(c.Key("queued-edit-ta-"+r.ID), &v.editingQueueDraft, nil).
+				editor.textArea(c.Key("queued-edit-ta-"+r.ID), p, &v.editingQueueDraft, nil).
 					Label(s.tr("Edit")).FillWidth().Lines(2, 6).Padding(2, 2).
 					FontSize(13.5).LineHeight(1.5).TextColor(p.Text).FocusRing(false).
 					OnTextKey(editor.keyHandler(&v.editingQueueDraft, func(key ui.TextKey) bool {

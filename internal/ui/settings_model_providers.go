@@ -1093,7 +1093,7 @@ func (s *desktop) mpSearchBar(c *ui.Context, p palette, key string, val *string,
 	}
 	box.Children(func() {
 		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-		ui.TextInputBase(c.Key(key), val).
+		glassTextInput(c.Key(key), p, val).
 			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
 			Label(placeholder).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 		if val != nil && *val != "" {
@@ -1119,7 +1119,7 @@ func (s *desktop) mpGlassTextField(c *ui.Context, p palette, key string, val *st
 		box.Background(settingsGlassControlBg(p, true)).BorderColor(p.Accent)
 	}
 	box.Children(func() {
-		in := ui.TextInputBase(c.Key(key), val).
+		in := glassTextInput(c.Key(key), p, val).
 			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
 			Label(placeholder).Grow(1).MinWidth(0).TextColor(p.Text).FocusRing(false)
 		if mono {

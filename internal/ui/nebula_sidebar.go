@@ -118,6 +118,15 @@ type sidebarSelGlideState struct {
 	lastH       float32
 }
 
+// visibleSessionSelection keeps the last session for return navigation without
+// highlighting it when another page occupies the main area.
+func (s *desktop) visibleSessionSelection() string {
+	if s.composingNew || s.workbench.mode != workbenchSessions {
+		return ""
+	}
+	return s.selected
+}
+
 // attachSidebarSelectionGlide animates a single floating selection card backdrop and
 // vertical gradient accent ribbon smoothly between active sidebar session rows.
 // Coordinates are tracked relative to listCol (inside ui.Scroll), so scrolling never
@@ -126,15 +135,12 @@ type sidebarSelGlideState struct {
 func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chrome atelierChrome, activeThreads []domain.Thread, reduceMotion bool) bool {
 	st := ui.Local(listCol, "sb-sel-glide", func() sidebarSelGlideState { return sidebarSelGlideState{} })
 
-	selectedID := ""
-	targetIsLive := false
+	selectedID := s.visibleSessionSelection()
 	hasActiveThread := false
-	if !s.composingNew && s.selected != "" {
-		selectedID = s.selected
+	if selectedID != "" {
 		for _, th := range activeThreads {
 			if th.ID == selectedID {
 				hasActiveThread = true
-				targetIsLive = s.threadIsLive(th)
 				break
 			}
 		}
@@ -159,10 +165,7 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 	if hasTarget {
 		relY := activeRect.Y - listRect.Y
 		relH := activeRect.H
-		cardTarget := float32(1)
-		if targetIsLive {
-			cardTarget = 0
-		}
+		const cardTarget float32 = 1
 		if instant || !st.tracked {
 			animY = listCol.Jump("sb-sel-y", relY)
 			animH = listCol.Jump("sb-sel-h", relH)
@@ -186,9 +189,10 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 		if !hasActiveThread {
 			st.initialized = true
 		}
-		if instant || !st.tracked {
+		if instant || !st.tracked || !hasActiveThread {
 			animAlpha = listCol.Jump("sb-sel-a", 0)
 			animCardAlpha = listCol.Jump("sb-sel-card", 0)
+			st.tracked = false
 		} else {
 			animAlpha = listCol.AnimateTo("sb-sel-a", 0, fadeAnim)
 			animCardAlpha = listCol.AnimateTo("sb-sel-card", 0, fadeAnim)
@@ -209,6 +213,11 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 	listCol.Draw(func(pt *ui.Painter, r ui.Rect) {
 		cardOp := clampF32(animAlpha*animCardAlpha, 0, 1)
 		if cardOp <= 0.01 || animH <= 10 {
+			return
+		}
+		// Never paint a ghost selection pill below the actual list bounds when
+		// a project folder collapses and hides the selected row.
+		if animY < 0 || animY+animH > r.H+2 {
 			return
 		}
 		pillW := max(float32(0), r.W-16)
@@ -389,7 +398,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				}
 				searchRow.Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(14).TextColor(p.TextSubtle).Shrink(0)
-					in := ui.TextInputBase(c.Key("search-sessions"), &s.search).
+					in := glassTextInput(c.Key("search-sessions"), p, &s.search).
 						Placeholder(s.tr("Search sessions or commands…")).PlaceholderColor(p.TextSubtle).
 						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 					if s.searchFocus {
@@ -620,20 +629,95 @@ func sidebarDayIndex(now, at time.Time) int {
 	}
 }
 
-// sidebarRowTime is the right-aligned time on a stopped row: HH:MM for today and
-// yesterday (the group header already says which day), a short date otherwise.
+type sidebarProjectGroup struct {
+	projectID string
+	project   domain.Project
+	liveCount int
+	threads   []domain.Thread
+}
+
+// groupSidebarThreadsByProject groups all active sessions cleanly under their Project
+// folder (keeping running sessions in-place at the top of their own project folder
+// instead of pulling them out into a separate orphan box).
+func (s *desktop) groupSidebarThreadsByProject(threads []domain.Thread) (live []domain.Thread, groups []sidebarProjectGroup) {
+	idxByProj := make(map[string]int)
+	addToProj := func(th domain.Thread, isLive bool) {
+		pid := strings.TrimSpace(th.ProjectID)
+		idx, ok := idxByProj[pid]
+		if !ok {
+			idx = len(groups)
+			idxByProj[pid] = idx
+			groups = append(groups, sidebarProjectGroup{
+				projectID: pid,
+				project:   s.projectFor(pid),
+			})
+		}
+		if isLive {
+			groups[idx].liveCount++
+		}
+		groups[idx].threads = append(groups[idx].threads, th)
+	}
+	for _, th := range threads {
+		if s.threadIsLive(th) {
+			live = append(live, th)
+			addToProj(th, true)
+		}
+	}
+	for _, th := range threads {
+		if !s.threadIsLive(th) {
+			addToProj(th, false)
+		}
+	}
+	return live, groups
+}
+
+// paintSidebarMiniSpinner draws a crisp, minimal Codex-style single-arc ring spinner
+// inside the sidebar's 18×18 icon slot (or collapsed folder header).
+func paintSidebarMiniSpinner(pt *ui.Painter, cx, cy, rad, strokeW, angle, op float32, p palette) {
+	if op <= 0.01 || rad <= 1 {
+		return
+	}
+	arcCol := p.RunAccent
+	if p.Mono {
+		arcCol = p.Text.Alpha(0.78)
+	} else if p.Nebula {
+		if p.Dark {
+			arcCol = ui.Hex("#A78BFA")
+		} else {
+			arcCol = p.Primary
+		}
+	}
+	trackAlpha := float32(0.18)
+	if p.Dark {
+		trackAlpha = 0.24
+	}
+	trackCol := arcCol.Alpha(trackAlpha * op)
+	trackR := ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2}
+	pt.Stroke(trackR, trackCol, rad, strokeW*0.92)
+	sweep := float32(0.72 * math.Pi * float64(ui.EaseOut(clampF32(op, 0, 1))))
+	paintOrbArc(pt, cx, cy, rad, rad, angle, sweep, strokeW, arcCol.Alpha(op))
+}
+
+// sidebarRowTime is the compact right-aligned time on a stopped session row:
+// HH:MM for today, "昨天"/"Yest" for yesterday, and a short date otherwise.
 func (s *desktop) sidebarRowTime(now, at time.Time) string {
 	if at.IsZero() {
 		return ""
 	}
 	a := at.Local()
-	if sidebarDayIndex(now, at) < 2 {
+	switch sidebarDayIndex(now, at) {
+	case 0:
 		return a.Format("15:04")
+	case 1:
+		if s.isZH() {
+			return "昨天"
+		}
+		return "Yest"
 	}
 	sameYear := a.Year() == now.Local().Year()
 	if s.isZH() {
 		if sameYear {
-			return fmt.Sprintf("%d月%d日", int(a.Month()), a.Day())
+			return fmt.Sprintf("%d/%d", int(a.Month()), a.Day())
 		}
 		return a.Format("2006/1/2")
 	}
@@ -716,39 +800,40 @@ func sidebarProjectBranchMeta(c *ui.Context, p palette, proj domain.Project, bra
 	}
 }
 
-// nebulaSessionRow renders one session in the Direction D sidebar: live sessions as glass
-// cards (orb tile + live status + progress), stopped sessions as flat rows with a
-// brand-tinted icon square, dot + word for 失败 / 已中断 / 已排队 and a right-aligned time.
+// isSingleProjectSidebarView reports whether every visible session in the sidebar
+// belongs to a single project (either only 1 visible project exists, or the user
+// explicitly filtered to 1 project). In that case, repeating "• Project · main"
+// under every completed session adds clutter without signal.
+func (s *desktop) isSingleProjectSidebarView() bool {
+	return len(s.sortedVisibleProjects()) <= 1 || len(s.activeFilterProjectIDs()) == 1
+}
+
+// nebulaSessionRow renders one session in the Classic Codex App sidebar:
+// strictly uniform 36px single-line rows for both running and idle sessions,
+// with a clean minimal Codex spinner replacing the leading icon while active.
 func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, now time.Time, query string) {
-	selected := !s.composingNew && t.ID == s.selected
+	selected := t.ID == s.visibleSessionSelection()
 	proj := s.projectFor(t.ProjectID)
-	projName := strings.TrimSpace(proj.Name)
 	state := s.threadState(t.ID)
 	phase := s.threadOrbPhase(t, state)
-	_, subs := s.threadSubagents(t)
 	activity := s.threadActivityTime(t.ID)
 	rawBranch := strings.TrimSpace(t.Branch)
 	if rawBranch == "" {
 		rawBranch = strings.TrimSpace(proj.Branch)
 	}
-	branchName := displayThreadBranch(t, proj)
-	where := branchName
-	if where == "" && projName == "" {
-		where = s.tr("Local folder")
-	}
-	label, hue := s.nebulaSessionStatus(p, t, state)
+	label, _ := s.nebulaSessionStatus(p, t, state)
 	spec := agentColors(t.Runtime, p.Dark)
 	running := state == domain.Running || state == domain.Dispatching
 	live := s.threadIsLive(t)
-	// Waiting on Ice (approval / confirmation) reads as paused: no spinning arc, no progress sweep.
+	// Waiting on approval / confirmation reads as paused amber dot, never spinning.
 	waiting := phase == phaseApproval || phase == phaseConfirm || s.threadHasPendingApproval(t.ID)
 	working := running && !waiting
 	canSettle := !running && state != domain.Cancelling && state != domain.NeedsReconcile && state != domain.Queued
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
 	actionClicked := false
-	chrome := resolveAtelierChrome(p)
 	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(radiusControl).
+		Height(36).Padding(0, 10, 0, 22).Margin(0, 0, 0, 0).
 		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
 		Transition(sidebarRowTransition(p, reduceMotion))
 	// Read layout even when a row is outside the scroll clip and receives no paint callback.
@@ -762,67 +847,63 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 	}
 	moreOpen := ui.Local(row, "sb-more-open", func() bool { return false })
 	hovered := row.Hovered() || *moreOpen
-	if live {
-		border := p.Border
-		if selected {
-			border = p.AccentFill.Alpha(0.34)
-		}
-		shadowCol := spec.Acc2.Alpha(0.45)
-		if p.Mono || !p.Dark {
-			shadowCol = p.Shadow.Alpha(0.35)
-		}
-		row.Padding(8, 10, 8, 11).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
-			Shadow(0, 4, 14, -6, shadowCol)
-		if hovered && !selected {
-			row.Background(p.SurfaceRaised.Alpha(1))
-		}
-	} else {
-		row.Padding(7, 10, 7, 11).Margin(0, 0, 0, 0)
-		switch {
-		case selected:
-			// Selected card backdrop is painted smoothly by attachSidebarSelectionGlide
-			// (or in row.Draw below on the initial frame before row bounds are captured).
-			row.Background(ui.Transparent).Border(1, ui.Transparent)
-		case hovered:
-			row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
-		default:
-			row.Background(ui.Transparent).Border(1, ui.Transparent)
-		}
-		if selected {
-			row.Draw(func(pt *ui.Painter, r ui.Rect) {
-				if s.sidebarGlideActive {
-					return
-				}
-				paintLiquidActivePill(pt, r, radiusControl, p, 1)
-			})
-		}
-	}
-	_ = chrome
+	hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
 
+	switch {
+	case selected:
+		// Selected backdrop is painted smoothly by attachSidebarSelectionGlide
+		// (or in row.Draw below on the initial frame before row bounds are captured).
+		row.Background(ui.Transparent).Border(1, ui.Transparent)
+	case hovered:
+		row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
+	default:
+		row.Background(ui.Transparent).Border(1, ui.Transparent)
+	}
+	if selected {
+		row.Draw(func(pt *ui.Painter, r ui.Rect) {
+			if s.sidebarGlideActive {
+				return
+			}
+			paintLiquidActivePill(pt, r, radiusControl, p, 1)
+		})
+	}
+
+	titleWeight := 510
+	titleCol := p.Text.Alpha(0.92)
+	if selected {
+		titleWeight = 600
+		titleCol = p.Text
+	} else if live {
+		titleWeight = 560
+		titleCol = p.Text
+	} else if hovered {
+		titleWeight = 540
+		titleCol = p.Text
+	}
 	title := func() {
 		if s.titleGenInFlight[t.ID] {
-			ui.Row(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Center).Children(func() {
-				paintBreathingIcon(c, "title-gen-pulse-"+t.ID, kubai.Sparkles(), 12, 11, p.Accent, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
+			ui.Row(c).Grow(1).MinWidth(0).Gap(5).AlignItems(ui.Center).Children(func() {
+				paintBreathingIcon(c, "title-gen-pulse-"+t.ID, kubai.Sparkles(), 13, 12, p.Accent, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 				if query != "" {
 					ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-						renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text)
+						renderHighlightedLabel(c, p, t.Title, query, 13.5, titleWeight, titleCol)
 					})
 				} else {
-					ui.Text(c, t.Title).FontSize(13).FontWeight(520).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+					ui.Text(c, t.Title).FontSize(13.5).FontWeight(titleWeight).TextColor(titleCol).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 				}
 			})
 			return
 		}
 		if query != "" {
 			ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-				renderHighlightedLabel(c, p, t.Title, query, 13, 520, p.Text)
+				renderHighlightedLabel(c, p, t.Title, query, 13.5, titleWeight, titleCol)
 			})
 			return
 		}
-		ui.Text(c, t.Title).FontSize(13).FontWeight(520).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+		ui.Text(c, t.Title).FontSize(13.5).FontWeight(titleWeight).TextColor(titleCol).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 	}
-	// Hover (or an open 更多 menu) swaps the time for 收尾 + 更多 inside a fixed 20px slot (0px height jump).
-	trailing := func(timeText string, timeColor ui.Color) {
+	// Hover (or an open 更多 menu) swaps the trailing time for 收尾 + 更多 inside a fixed 20px slot (0px height jump).
+	trailing := func(timeText string, timeColor ui.Color, timeWeight int) {
 		if hovered {
 			ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Margin(0, -2, 0, 0).Children(func() {
 				if canSettle {
@@ -857,7 +938,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 			return
 		}
 		if timeText != "" {
-			ui.Text(c, timeText).FontSize(11).FontFeatures("tnum").TextColor(timeColor).SingleLine().Shrink(0)
+			ui.Text(c.Key("sb-time-"+t.ID), timeText).FontSize(11).FontWeight(timeWeight).FontFeatures("tnum").TextColor(timeColor).SingleLine().Shrink(0)
 		}
 	}
 	liveTimeText := func() string {
@@ -869,270 +950,109 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		}
 		return lt
 	}
-	extras := func() {
-		if len(subs) > 0 {
-			stackedSubagentLogos(c, p, "sb-subs-"+t.ID, subs, 13, 3)
-		}
-		if t.TaskID != "" {
-			tagBg := ui.RGBA(255, 255, 255, 0.50)
-			tagBd := ui.RGBA(255, 255, 255, 0.74)
-			if p.Dark {
-				tagBg = ui.RGBA(255, 255, 255, 0.08)
-				tagBd = ui.RGBA(255, 255, 255, 0.14)
-			}
-			ui.Row(c).Height(16).Padding(0, 5.5).Radius(radiusBadge).Center().Shrink(0).
-				Background(tagBg).Border(1, tagBd).Children(func() {
-				ui.Text(c, s.tr("Task")).FontSize(9.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
-			})
-		}
-	}
 
-	tileTr := sidebarTileTransition(p, reduceMotion)
-	iconFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 0.72, 0)
-	subFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 1, 3)
-	if !reduceMotion && p.Transition.Duration >= 0 {
-		subFadeTr.Enter.Collapse = true
-		subFadeTr.Exit.Collapse = true
-	}
-	progTr := sidebarProgressTransition(p, reduceMotion)
-	showBranch := where != "" && where != projName
-	hasExtras := len(subs) > 0 || t.TaskID != ""
-	emphasized := selected || hovered
+	iconFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 0.78, 0)
 
 	row.Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
-			// Compact 2-line row: persistent Agent tile + full-width Title & calm inline metadata subline.
-			ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
-				// Persistent icon tile smoothly morphs 30×30 circular live theme ring <-> 26×26 stopped brand square.
-				tile := ui.Box(c.Key("sb-tile-" + t.ID)).Center().Shrink(0).Transition(tileTr)
-				targetRad := float32(8)
-				if live {
-					targetRad = 15
-				}
-				ringTarget := float32(0)
-				if live && working {
-					ringTarget = 1
-				}
-				var tileRad, ringOp float32
-				if reduceMotion || p.Transition.Duration < 0 {
-					tileRad = tile.Jump("sb-tile-rad", targetRad)
-					ringOp = clampF32(tile.Jump("sb-ring-op", ringTarget), 0, 1)
-				} else {
-					tileRad = tile.AnimateTo("sb-tile-rad", targetRad, ui.Animation{Duration: 240 * time.Millisecond, Ease: motion.SoftEase})
-					ringOp = clampF32(tile.AnimateTo("sb-ring-op", ringTarget, ui.Animation{Duration: 260 * time.Millisecond, Ease: motion.SoftEase}), 0, 1)
-				}
+		ui.Row(c).FillWidth().Gap(8.5).AlignItems(ui.Center).Children(func() {
+			// Fixed 18×18 leading icon slot: crisp 14px Codex spinner while working,
+			// calm amber dot while awaiting approval, frameless 14.5px brand icon when idle.
+			tile := ui.Box(c.Key("sb-tile-" + t.ID)).Size(18, 18).Center().Shrink(0)
+			ringTarget := float32(0)
+			if live && working {
+				ringTarget = 1
+			}
+			var ringOp float32
+			if reduceMotion || p.Transition.Duration < 0 {
+				ringOp = clampF32(tile.Jump("sb-ring-op", ringTarget), 0, 1)
+			} else {
+				ringOp = clampF32(tile.AnimateTo("sb-ring-op", ringTarget, ui.Animation{Duration: 240 * time.Millisecond, Ease: motion.SoftEase}), 0, 1)
+			}
 
-				type sbRingState struct {
-					angle    float64
-					lastTick time.Time
-				}
-				ringSt := ui.Local(tile, "sb-ring-st", func() sbRingState { return sbRingState{} })
+			type sbRingState struct {
+				angle    float64
+				lastTick time.Time
+			}
+			ringSt := ui.Local(tile, "sb-ring-st", func() sbRingState { return sbRingState{} })
 
-				if live {
-					liveTint := p.Primary
-					if phase == phaseApproval || phase == phaseConfirm {
-						liveTint = p.WaitAccent
-					} else if phase == phaseError {
-						liveTint = p.FailAccent
-					}
-					tileBgAlpha := float32(0.09)
-					tileBdAlpha := float32(0.22)
-					if p.Dark {
-						tileBgAlpha = 0.14
-						tileBdAlpha = 0.28
-					}
-					tile.Size(30, 30).Radius(tileRad).Margin(0, 0).
-						Background(liveTint.Alpha(tileBgAlpha)).Border(1, liveTint.Alpha(tileBdAlpha))
-				} else {
-					tileBg := ui.RGBA(255, 255, 255, 0.52)
-					tileBd := ui.RGBA(255, 255, 255, 0.78)
-					if p.Mono && !p.Dark {
-						tileBg = ui.RGBA(255, 255, 255, 0.44)
-						tileBd = ui.RGBA(255, 255, 255, 0.68)
-					} else if p.Dark {
-						tileBg = ui.RGBA(255, 255, 255, 0.065)
-						tileBd = ui.RGBA(255, 255, 255, 0.11)
-					}
-					tile.Size(26, 26).Radius(tileRad).Margin(0, 2).
-						Background(tileBg).Border(1, tileBd)
+			tile.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+				if ringOp <= 0.01 {
+					ringSt.lastTick = time.Time{}
+					return
 				}
-				tile.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-					if ringOp <= 0.01 {
-						ringSt.lastTick = time.Time{}
-						return
-					}
-					now := pt.Now()
-					if !reduceMotion {
-						if !ringSt.lastTick.IsZero() {
-							dt := now.Sub(ringSt.lastTick).Seconds()
-							if dt > 0 && dt < 0.25 {
-								// Smooth 2.0s orbit with gentle elastic cadence (zero modulo jump)
-								ringSt.angle = math.Mod(ringSt.angle+dt*math.Pi, 2*math.Pi)
-							}
+				nowPt := pt.Now()
+				if !reduceMotion {
+					if !ringSt.lastTick.IsZero() {
+						dt := nowPt.Sub(ringSt.lastTick).Seconds()
+						if dt > 0 && dt < 0.25 {
+							// Calm 1.05s/rev Codex spinner cadence
+							ringSt.angle = math.Mod(ringSt.angle+dt*2*math.Pi/1.05, 2*math.Pi)
 						}
-						ringSt.lastTick = now
-						pt.AnimationFrameRate(36)
-					} else {
-						ringSt.lastTick = time.Time{}
 					}
-					cx, cy := r.X+r.W/2, r.Y+r.H/2
-					rad := r.W/2 + 0.5
-					arcPrim := p.RunAccent
-					arcSec := p.Primary
-					if p.Mono {
-						arcPrim = p.Text
-						arcSec = p.TextSubtle
-					} else if p.Spring {
-						arcSec = p.Accent2
-					} else if p.Nebula {
-						arcPrim = p.Primary
-						arcSec = p.Accent
-					}
-					// Twin-orbit rounded arcs with crisp breathing gaps on both ends (zero overlap dot)
-					// that smoothly sweep in/out with ringOp on idle <-> running <-> waiting transitions.
-					breath := 0.0
-					if !reduceMotion {
-						breath = 0.07 * math.Sin(ringSt.angle*2.0)
-					}
-					sweepK := ui.EaseOut(ringOp)
-					primSweep := float32((0.96*math.Pi + breath*math.Pi) * float64(sweepK))
-					secSweep := float32((0.56*math.Pi - breath*0.6*math.Pi) * float64(sweepK))
-					paintOrbArc(pt, cx, cy, rad, rad, float32(ringSt.angle), primSweep, 1.85, arcPrim.Alpha(ringOp))
-					paintOrbArc(pt, cx, cy, rad, rad, float32(ringSt.angle+1.20*math.Pi), secSweep, 1.85, arcSec.Alpha(0.68*ringOp))
-				})
-				tile.Children(func() {
-					if live {
-						ui.Box(c.Key("sb-orb-wrap-" + t.ID)).Absolute().Fill().Center().Transition(iconFadeTr).Children(func() {
-							agentOrb(c, "card-orb-"+t.ID, t.Runtime, phase, 17, running, agentOrbOpts{
-								Effort:       s.effectiveThreadEffort(t),
-								Dark:         p.Dark,
-								Theme:        p,
-								ReduceMotion: reduceMotion,
-								DisableAura:  true,
-								StartMark:    true,
-							}, ui.Element{}, 0, 0)
+					ringSt.lastTick = nowPt
+					pt.AnimationFrameRate(36)
+				} else {
+					ringSt.lastTick = time.Time{}
+				}
+				paintSidebarMiniSpinner(pt, r.X+r.W/2, r.Y+r.H/2, 6.0, 1.7, float32(ringSt.angle), ringOp, p)
+			})
+			tile.Children(func() {
+				if live && waiting {
+					ui.Box(c.Key("sb-wait-wrap-" + t.ID)).Absolute().Fill().Center().Transition(iconFadeTr).Children(func() {
+						ui.Box(c).Size(13, 13).Radius(6.5).Center().Background(p.WaitAccent.Alpha(0.20)).Children(func() {
+							ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(p.WaitAccent)
 						})
-					} else {
-						ui.Box(c.Key("sb-logo-wrap-" + t.ID)).Absolute().Fill().Center().Transition(iconFadeTr).Children(func() {
-							if hasBrandLogo(t.Runtime) {
-								runtimeLogoTinted(c, t.Runtime, 13, spec.LogoMono)
-								return
-							}
+					})
+				} else if !live {
+					ui.Box(c.Key("sb-logo-wrap-" + t.ID)).Absolute().Fill().Center().Transition(iconFadeTr).Children(func() {
+						if hasBrandLogo(t.Runtime) {
+							runtimeLogoTinted(c, t.Runtime, 14.5, spec.LogoMono)
+						} else {
 							name := runtimeName(t.Runtime)
 							if name == "" {
 								name = t.Runtime
 							}
 							ui.Text(c, monogramLetters(name)).FontSize(10).FontWeight(750).TextColor(spec.Acc).SingleLine()
-						})
-					}
-				})
-
-				// Persistent text column: title stays rock-steady while subtitle crossfades live <-> stopped.
-				textGap := float32(2)
-				if live {
-					textGap = 2.5
-				}
-				ui.Column(c.Key("sb-text-" + t.ID)).Grow(1).MinWidth(0).Gap(textGap).Children(func() {
-					if live {
-						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-							title()
-							if hovered {
-								trailing("", p.TextSubtle)
-							} else if lt := liveTimeText(); lt != "" {
-								ui.Text(c.Key("sb-dur-"+t.ID), lt).FontSize(11).FontWeight(580).FontFeatures("tnum").
-									TextColor(hue).SingleLine().Shrink(0)
-							}
-						})
-						ui.Row(c.Key("sb-sub-live-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-							ui.Row(c).Grow(1).MinWidth(0).Gap(5.5).AlignItems(ui.Center).Children(func() {
-								stLbl := ui.Text(c.Key("sb-status-lbl-"+t.ID), label).FontSize(11).FontWeight(600).TextColor(hue).SingleLine().Shrink(0)
-								if !reduceMotion && p.Transition.Duration >= 0 {
-									stLbl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 240 * time.Millisecond, Ease: ui.EaseOut}})
-								}
-								liveBranch := where
-								if hasExtras {
-									// Keep task/subagent live rows crisp by prioritizing status + project + badge.
-									liveBranch = ""
-								}
-								if projName != "" {
-									// The project hue dot naturally separates status from project without double dots.
-									ui.Row(c).Grow(1).MinWidth(0).Gap(4.5).AlignItems(ui.Center).Children(func() {
-										sidebarProjectBranchMeta(c, p, proj, liveBranch, 88, emphasized, false)
-									})
-								} else if liveBranch != "" {
-									ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.48)).SingleLine().Shrink(0)
-									ui.Text(c, liveBranch).FontSize(11).FontWeight(450).TextColor(p.TextSubtle).
-										SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-								}
-							})
-							if hasExtras {
-								extras()
-							}
-						})
-					} else {
-						ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-							title()
-							trailing(s.sidebarRowTime(now, activity), p.TextSubtle)
-						})
-						hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
-						if hasStatus || projName != "" || showBranch || hasExtras {
-							ui.Row(c.Key("sb-sub-stop-" + t.ID)).FillWidth().Gap(6).AlignItems(ui.Center).Transition(subFadeTr).Children(func() {
-								ui.Row(c).Grow(1).MinWidth(0).Gap(5.5).AlignItems(ui.Center).Children(func() {
-									if hasStatus {
-										wordCol := p.TextSubtle
-										if state == domain.Failed {
-											wordCol = hue
-										}
-										word := label
-										if state == domain.Failed {
-											word = s.tr("Failed")
-										}
-										if projName == "" {
-											ui.Box(c).Size(5.5, 5.5).Radius(2.75).Shrink(0).Background(wordCol)
-										}
-										ui.Text(c, word).FontSize(11).FontWeight(580).TextColor(wordCol).SingleLine().Shrink(0)
-										if projName == "" && showBranch {
-											ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.48)).SingleLine().Shrink(0)
-										}
-									}
-									maxProjW := float32(102)
-									if hasStatus || hasExtras {
-										maxProjW = 84
-									}
-									ui.Row(c).Grow(1).MinWidth(0).Gap(4.5).AlignItems(ui.Center).Children(func() {
-										sidebarProjectBranchMeta(c, p, proj, where, maxProjW, emphasized, false)
-									})
-								})
-								if hasExtras {
-									extras()
-								}
-							})
 						}
-					}
-				})
-			})
-
-			if live && working {
-				// 2px progress track under the text column; smoothly expands/collapses on state transition.
-				ui.Row(c.Key("sb-prog-wrap-"+t.ID)).FillWidth().Padding(7, 0, 0, 39).Transition(progTr).Children(func() {
-					ui.Box(c.Key("sb-prog-" + t.ID)).Grow(1).Height(2).Radius(1).
-						Background(p.BorderSubtle).Draw(func(pt *ui.Painter, r ui.Rect) {
-						w := r.W * 0.46
-						x := r.X
-						if !reduceMotion {
-							pt.AnimationFrameRate(24)
-							k := float32(pt.Now().UnixMilli()%2400) / 2400
-							x = r.X - w + (r.W+w)*k
-						}
-						seg := ui.Rect{X: max(r.X, x), Y: r.Y, W: min(r.X+r.W, x+w) - max(r.X, x), H: r.H}
-						if seg.W > 0 {
-							pt.FillGradient(seg, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
-								{Color: p.RunAccent, At: 0}, {Color: p.Primary, At: 1},
-							}}, 1)
+						if hasStatus {
+							dotCol := p.Warning
+							if state == domain.Failed {
+								dotCol = p.Danger
+							} else if state == domain.Queued {
+								dotCol = p.Accent
+							}
+							ui.Box(c).Absolute().Right(-1).Bottom(-1).Size(6.5, 6.5).Radius(3.25).
+								Background(dotCol).Border(1.2, p.Sidebar)
 						}
 					})
-				})
-			}
+				}
+			})
+
+			// Clean single-line title + right-aligned live elapsed time / status / timestamp.
+			ui.Row(c.Key("sb-text-"+t.ID)).Grow(1).MinWidth(0).Height(22).Gap(7).AlignItems(ui.Center).Children(func() {
+				title()
+				switch {
+				case live && waiting:
+					trailing(label, p.WaitAccent, 600)
+				case live:
+					liveCol := p.RunAccent.Alpha(0.88)
+					if p.Mono {
+						liveCol = p.TextMuted
+					} else if p.Nebula {
+						if p.Dark {
+							liveCol = ui.Hex("#C4B5FD")
+						} else {
+							liveCol = p.Primary.Alpha(0.90)
+						}
+					}
+					trailing(liveTimeText(), liveCol, 520)
+				default:
+					if !hovered && state == domain.Failed {
+						ui.Text(c, s.tr("Failed")).FontSize(10.5).FontWeight(600).TextColor(p.Danger).SingleLine().Shrink(0)
+					}
+					trailing(s.sidebarRowTime(now, activity), p.TextSubtle.Alpha(0.72), 450)
+				}
+			})
 		})
 	})
 	if row.Clicked() && !actionClicked {

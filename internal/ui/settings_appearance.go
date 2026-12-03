@@ -785,7 +785,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 					ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(7).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 						ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-						ui.TextInputBase(c.Key(keyPrefix+"-search"), query).
+						glassTextInput(c.Key(keyPrefix+"-search"), p, query).
 							Placeholder(searchPh).PlaceholderColor(p.TextSubtle).
 							Label(searchPh).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
 						if strings.TrimSpace(*query) != "" {

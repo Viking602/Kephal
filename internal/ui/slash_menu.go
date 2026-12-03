@@ -912,7 +912,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 						if activeTab == "skill" {
 							ph = s.tr("Filter skills…")
 						}
-						in := ui.TextInputBase(c.Key(tgt.keyPrefix+"-slash-search"), &menu.query).
+						in := glassTextInput(c.Key(tgt.keyPrefix+"-slash-search"), p, &menu.query).
 							Placeholder(ph).PlaceholderColor(p.TextSubtle).Label(ph).
 							Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false)
 						if menu.queryFocus {

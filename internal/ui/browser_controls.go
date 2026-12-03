@@ -56,7 +56,7 @@ func (s *desktop) browserSearchField(c *ui.Context, p palette, key string, query
 	}
 	field.Children(func() {
 		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-		ui.TextInputBase(c.Key(key), query).Label(placeholder).Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
+		glassTextInput(c.Key(key), p, query).Label(placeholder).Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
 			Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false).
 			OnChange(onChange).OnSubmit(onSubmit)
 		if *query != "" {

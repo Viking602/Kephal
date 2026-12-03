@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image"
+	"image/color"
 	"math"
 	"os"
 	"path/filepath"
@@ -351,4 +352,117 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.prefs.setGlassTransparency(defaultGlassTransparency)
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	// Install a vivid deep-blue custom wallpaper so any accidental opaque #FCFBF8
+	// fallback on atelier-island-hdr is immediately distinguishable by RGB.
+	tmpDir := t.TempDir()
+	s.settingsDataDir = tmpDir
+	s.client.DataDir = tmpDir
+	vividPath := filepath.Join(tmpDir, "vivid-wallpaper.png")
+	pngData := makeTestWallpaperPNG(t, 256, 160, func(x, y int) color.NRGBA {
+		return color.NRGBA{R: 28, G: 96, B: 196, A: 255}
+	})
+	if err := os.WriteFile(vividPath, pngData, 0o600); err != nil {
+		t.Fatalf("write vivid wallpaper: %v", err)
+	}
+	imported, err := s.importCustomWallpaperFile(vividPath)
+	if err != nil {
+		t.Fatalf("import vivid wallpaper: %v", err)
+	}
+	s.applyCustomWallpaperPath(imported)
+	s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+
+	th1 := s.snapshot.Threads[0]
+	th2 := s.snapshot.Threads[1]
+	s.selected = th1.ID
+	s.session(th1.ID).history = []domain.Entry{
+		{Seq: 1, ID: "n-1", RunID: "r-1", Kind: "input", Text: "检查顶部透明状态"},
+		{Seq: 2, ID: "n-2", RunID: "r-1", Kind: "assistant", Status: "completed", Text: "返回会话时标题栏应保持透明玻璃态，不应闪烁为实心白色。"},
+	}
+	s.session(th2.ID).history = []domain.Entry{
+		{Seq: 1, ID: "n-3", RunID: "r-2", Kind: "input", Text: "第二个会话"},
+		{Seq: 2, ID: "n-4", RunID: "r-2", Kind: "assistant", Status: "completed", Text: "第二个会话内容。"},
+	}
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, ReduceTransparency: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+
+	// Capture settled translucent header color on th1.
+	hdrBefore := tt.Image()
+	assertHeaderTranslucent := func(phase string, img *image.RGBA) {
+		t.Helper()
+		// Sample empty background space inside the 40px atelier-island-hdr (y ≈ 84, right of title).
+		for _, x := range []int{620, 780, 960} {
+			c := img.RGBAAt(x, 84)
+			// Opaque #FCFBF8 fallback is RGB(252, 251, 248); with deep-blue wallpaper showing through,
+			// the red channel must stay well below 245 and blue must exceed red.
+			if c.R >= 245 && c.G >= 245 && c.B >= 242 {
+				t.Fatalf("%s: atelier-island-hdr rendered opaque white fallback at x=%d: rgba=%+v", phase, x, c)
+			}
+			if c.B <= c.R {
+				t.Fatalf("%s: atelier-island-hdr lost blue wallpaper translucency at x=%d: rgba=%+v", phase, x, c)
+			}
+		}
+	}
+	assertHeaderTranslucent("initial-settled", hdrBefore)
+
+	// 1. Switch to New Session (新建会话), let it settle, then switch back to th1 AND th2.
+	s.openNew()
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	if !s.composingNew {
+		t.Fatal("expected composingNew=true after openNew")
+	}
+
+	// Switch from New Session back to th1: Frame 1 MUST keep settled translucent header (stageAnim inactive).
+	s.selectThread(th1)
+	tt.Frame()
+	if s.workbench.stageAnim.active {
+		t.Fatal("returning from New Session to an existing session must not activate stageAnim and bypass header glass")
+	}
+	frame1Img := tt.Image()
+	assertHeaderTranslucent("return-from-new-session-frame1", frame1Img)
+	saveShotIfRequested(t, "header-return-from-new-session-frame1", frame1Img)
+
+	// Mid-reveal frame (60ms) must also stay translucent.
+	tt.Advance(60 * time.Millisecond)
+	assertHeaderTranslucent("return-from-new-session-60ms", tt.Image())
+
+	// Also verify New Session -> a DIFFERENT session (th2) stays translucent on Frame 1.
+	s.openNew()
+	tt.Frame()
+	tt.Advance(260 * time.Millisecond)
+	s.selectThread(th2)
+	tt.Frame()
+	if s.workbench.stageAnim.active {
+		t.Fatal("switching from New Session to another session must not activate stageAnim")
+	}
+	assertHeaderTranslucent("return-from-new-session-to-th2-frame1", tt.Image())
+
+	// 2. Also verify returning from Task Board -> Session stays translucent on Frame 1.
+	s.setWorkbenchMode(workbenchBoard)
+	tt.Frame()
+	tt.Advance(260 * time.Millisecond)
+	s.selectThread(th1)
+	tt.Frame()
+	if s.workbench.stageAnim.active {
+		t.Fatal("returning from Task Board to a session must not activate stageAnim")
+	}
+	assertHeaderTranslucent("return-from-board-frame1", tt.Image())
 }
