@@ -555,9 +555,12 @@ func TestMenuSidebarProjectFilterAndModelPickerContinuity(t *testing.T) {
 			t.Fatal("sidebar filter hover highlight did not settle to 0 FPS")
 		}
 
-		// Empty filter state renders cleanly with 0 FPS.
-		s.projectFilterQuery = "zzzz-no-match"
-		tt.Frame()
+		// Type in the search field so the pointer stays inside the popover as the
+		// list shrinks, rather than hovering an unrelated session behind it.
+		if err := tt.Click(s.tr("Search projects…")); err != nil {
+			t.Fatalf("focus project search: %v", err)
+		}
+		tt.Type("zzzz-no-match")
 		settleTesterFrames(tt, 350*time.Millisecond)
 		if !tt.HasText(s.tr("No matching projects.")) {
 			t.Fatalf("expected empty filter message, texts=%v", tt.Texts())
@@ -565,6 +568,7 @@ func TestMenuSidebarProjectFilterAndModelPickerContinuity(t *testing.T) {
 		if tt.FramePending() {
 			t.Fatal("empty filter state did not settle to 0 FPS")
 		}
+		saveShotIfRequested(t, "sidebar-project-filter-empty", tt.Image())
 	})
 
 	// 2. Permission mode popover: corner open, stagger, sliding hover highlight.

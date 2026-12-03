@@ -352,11 +352,15 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if (!s.newProjectMenuOpen && !s.workbench.topProjMenuOpen) || !tt.HasText("添加项目") {
 			t.Fatalf("switch project popover did not open on real click (newOpen=%v topOpen=%v)", s.newProjectMenuOpen, s.workbench.topProjMenuOpen)
 		}
-		if err := tt.Click("lobe-workbench"); err != nil {
+		settleTesterFrames(tt, 250*time.Millisecond)
+		saveShotIfRequested(t, "new-session-project-switcher", tt.Image())
+		// The sidebar also shows the project name. Click the checkout path
+		// inside the open switcher row so we don't hit the sidebar group.
+		if err := tt.Click(s.projectFor("proj-2").Path); err != nil {
 			t.Fatalf("switch project from popover: %v", err)
 		}
-		if s.project != "proj-2" {
-			t.Fatalf("expected switched project proj-2, got %q", s.project)
+		if s.project != "proj-2" || s.newProjectMenuOpen || s.workbench.topProjMenuOpen {
+			t.Fatalf("expected project proj-2 and closed popover, got project=%q newOpen=%v topOpen=%v", s.project, s.newProjectMenuOpen, s.workbench.topProjMenuOpen)
 		}
 
 		// Verify new-session workspace mode defaults to local checkout (worktree OFF) and offers opt-in worktree for Git projects.

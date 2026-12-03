@@ -268,13 +268,24 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 		tt.Advance(16 * time.Millisecond)
 	}
 
-	// 5. Complete git diff and wait > 320ms -> calm 思考中 + 中断 remains anchored.
+	// 5. Complete git diff: hold the tool verb during the 420ms anti-strobe dwell,
+	// then flip to 思考中 in place without losing the tool count or stop control.
 	v.history[4].Status = "completed (0)"
 	v.history[4].EndedAt = tt.Now()
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
-	if !tt.HasText("思考中") || !tt.HasText("中断") {
-		t.Fatalf("expected calm 思考中 + 中断 after dwell elapses, texts=%v", tt.Texts())
+	if !tt.HasText("正在查 git") || !tt.HasText("调用了 3 个工具") {
+		t.Fatalf("expected the work bar to hold its tool verb during the dwell, texts=%v", tt.Texts())
+	}
+	for range 20 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if !tt.HasText("思考中") || tt.HasText("正在查 git") || !tt.HasText("调用了 3 个工具") {
+		t.Fatalf("expected the work bar to flip to 思考中 and retain its tool count, texts=%v", tt.Texts())
+	}
+	stop3, okStop3 := tt.AccessByRole(ui.RoleButton, "中断")
+	if dy := stop3.Bounds.Y - stop2.Bounds.Y; !okStop3 || dy < -1 || dy > 1 {
+		t.Fatalf("expected 中断 to stay anchored after the dwell (present=%v y2=%.1f y3=%.1f)", okStop3, stop2.Bounds.Y, stop3.Bounds.Y)
 	}
 
 	// 6. Run completes -> work bar morphs in-place to settled receipt and settles strictly to 0 FPS.
