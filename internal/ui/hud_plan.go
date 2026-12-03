@@ -473,8 +473,8 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 					})
 
 					// Scrollable checklist of all task names (no bottom progress ribbon)
-					ui.Scroll(c.Key("plan-track-scroll-" + t.ID)).MaxHeight(300).FillWidth().Children(func() {
-						ui.Column(c).FillWidth().Padding(6, 10, 12, 10).Gap(4).Children(func() {
+					ui.Scroll(c.Key("plan-track-scroll-" + t.ID)).MaxHeight(300).FillWidth().ScrollbarInsets(4, 0, 6, 0).Children(func() {
+						ui.Column(c).FillWidth().Padding(6, scrollbarGutter, 12, 10).Gap(4).Children(func() {
 							if ps.Plan.Explanation != "" {
 								ui.Text(c, ps.Plan.Explanation).FontSize(12).LineHeight(1.45).
 									TextColor(p.TextMuted).Padding(2, 10, 4, 10).Selectable()

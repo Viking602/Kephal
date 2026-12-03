@@ -38,7 +38,7 @@ func (s *desktop) settingsProviderDetailEditor(c *ui.Context, p palette, idx int
 	renderProviderHeaderAndConfig := func() {
 		ui.Column(c).FillWidth().Gap(10).Children(func() {
 			// 1. Compact Provider Hero Bar
-			ui.Column(c.Key("mp-prov-hero-"+provID)).FillWidth().Radius(13).Clip().
+			ui.Column(c.Key("mp-prov-hero-"+provID)).FillWidth().Radius(radiusCard).Clip().
 				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 				topRow := ui.Row(c).FillWidth().Padding(12, 14).Gap(10).AlignItems(ui.Center)
@@ -999,7 +999,7 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 			return
 		}
 		renderCardRow(i - 1)
-	}).FillWidth().Grow(1).MinHeight(0)
+	}).FillWidth().Grow(1).MinHeight(0).Padding(0, 14, 14, 0).ScrollbarInsets(4, 0, 10, 0)
 }
 
 func (s *desktop) renderInlineModelParamEditor(c *ui.Context, p palette, provIdx, mIdx int, narrow bool) {
@@ -1129,7 +1129,7 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 		}
 	}
 
-	ui.Column(c.Key("mp-fetched-drawer")).FillWidth().Padding(13, 15).Gap(10).Radius(14).
+	ui.Column(c.Key("mp-fetched-drawer")).FillWidth().Padding(13, 15).Gap(10).Radius(radiusCard).
 		Background(p.AccentSurface.Alpha(0.32)).Border(1, p.Accent.Alpha(0.35)).Children(func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Text(c, fmt.Sprintf(s.tr("Fetched %d models"), len(s.mp.fetched))).
@@ -1212,7 +1212,7 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 						}
 					})
 				})
-			}).FillWidth().Height(min(260, float32(len(visible))*rowH))
+			}).FillWidth().Height(min(260, float32(len(visible))*rowH)).Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0)
 		})
 	})
 }

@@ -95,9 +95,13 @@ func (s *desktop) mpCapabilityFilterBar(c *ui.Context, p palette, keyPrefix stri
 			o := opt
 			active := *activeFilter == o.id
 			btn := ui.ButtonBase(c.Key(keyPrefix+"-cap-"+o.id)).Label(o.label).
-				Height(26).Padding(0, 9).Gap(4.5).Radius(7).AlignItems(ui.Center).Shrink(0).
+				Height(26).Padding(0, 9).Gap(4.5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 				Cursor(ui.CursorPointer).Transition(p.Transition)
 			switch {
+			case active && p.Nebula:
+				btn.Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
+					paintLiquidActivePill(pt, r, radiusControl, p, 1)
+				})
 			case active:
 				btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
 			case btn.Hovered():
@@ -143,7 +147,7 @@ func (s *desktop) mpCapabilityPill(c *ui.Context, p palette, icon *ui.SVG, label
 	case "warning":
 		bg, bd, fg = p.WarningSurface, p.Warning.Alpha(0.28), p.Warning
 	}
-	pill := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+	pill := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
 		Background(bg).Border(1, bd)
 	pill.Children(func() {
 		if icon != nil {
@@ -159,41 +163,111 @@ func (s *desktop) mpCapabilityPill(c *ui.Context, p palette, icon *ui.SVG, label
 	}
 }
 
+// mpCapabilityIconBadge renders a compact icon-only capability tile with subtle semantic
+// frosted-glass tinting and reveals the full description in a hover tooltip.
+func (s *desktop) mpCapabilityIconBadge(c *ui.Context, p palette, key string, icon *ui.SVG, label, tip, tone string) {
+	if icon == nil {
+		return
+	}
+	bg, bd, fg := settingsGlassTint(p, 0.46, 0.34), p.BorderSubtle, p.TextMuted
+	switch tone {
+	case "primary":
+		if p.Mono {
+			if p.Dark {
+				bg, bd, fg = ui.RGBA(255, 255, 255, 0.08), ui.RGBA(255, 255, 255, 0.16), p.Text
+			} else {
+				bg, bd, fg = ui.RGBA(28, 32, 40, 0.06), ui.RGBA(28, 32, 40, 0.14), p.Text
+			}
+		} else if p.Nebula {
+			bg, bd, fg = p.Primary.Alpha(0.10), p.Primary.Alpha(0.24), p.Primary
+		} else {
+			bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.26), p.Accent
+		}
+	case "accent":
+		if p.Mono {
+			if p.Dark {
+				bg, bd, fg = ui.RGBA(255, 255, 255, 0.07), ui.RGBA(255, 255, 255, 0.14), p.TextMuted
+			} else {
+				bg, bd, fg = ui.RGBA(28, 32, 40, 0.05), ui.RGBA(28, 32, 40, 0.13), p.TextMuted
+			}
+		} else {
+			bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.24), p.Accent
+		}
+	case "success":
+		bg, bd, fg = p.SuccessSurface, p.Success.Alpha(0.24), p.Success
+	case "warning":
+		bg, bd, fg = p.WarningSurface, p.Warning.Alpha(0.26), p.Warning
+	}
+
+	tile := ui.Box(c.Key(key)).Label(label).
+		Size(24, 24).Radius(radiusBadge).Center().Shrink(0).
+		Transition(p.Transition)
+	if tile.Hovered() {
+		hovBg := fg.Alpha(0.15)
+		if p.Dark {
+			hovBg = fg.Alpha(0.22)
+		}
+		tile.Background(hovBg).Border(1, fg.Alpha(0.45))
+		if !glassIsSolid(p.GlassLevel) {
+			tile.Shadow(0, 2, 6, 0, fg.Alpha(0.16))
+		}
+	} else {
+		tile.Background(bg).Border(1, bd)
+	}
+	tile.Children(func() {
+		ui.Icon(c, icon).FontSize(12.5).TextColor(fg).Shrink(0)
+	})
+	if tip != "" {
+		overlay.Tooltip(c, tile, tip, overlay.TooltipProps{})
+	}
+}
+
 func (s *desktop) mpModelFeatureBadges(c *ui.Context, p palette, caps domain.ModelCapabilities, includeTokens bool) {
 	hasFeature := caps.IsGroup || caps.Reasoning || caps.Vision || caps.ToolCalling ||
 		caps.HasUltrafast || caps.HasFastTier || caps.NativeProtocol != ""
 
 	ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
 		if caps.IsGroup {
-			s.mpCapabilityPill(c, p, kubai.Shuffle(), s.tr("Routing group"), s.tr("Multi-upstream routing group"), "accent", false)
+			lbl := s.tr("Routing group")
+			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Multi-upstream routing group"))
+			s.mpCapabilityIconBadge(c, p, "cap-group", kubai.Shuffle(), lbl, tip, "accent")
 		}
 		if caps.Reasoning {
 			lbl := s.tr("Reasoning")
-			tip := s.tr("Supports extended thinking & reasoning")
+			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports extended thinking & reasoning"))
 			if len(caps.Efforts) > 0 {
-				if s.isZH() {
-					lbl = fmt.Sprintf("%s · %d档", lbl, len(caps.Efforts))
-				} else {
-					lbl = fmt.Sprintf("%s · %d", lbl, len(caps.Efforts))
-				}
 				names := make([]string, 0, len(caps.Efforts))
 				for _, e := range caps.Efforts {
 					names = append(names, string(e))
 				}
-				tip = fmt.Sprintf("%s: %s", s.tr("Effort levels"), strings.Join(names, " / "))
+				if s.isZH() {
+					lbl = fmt.Sprintf("%s · %d档", lbl, len(caps.Efforts))
+					tip = fmt.Sprintf("%s（%s）", lbl, strings.Join(names, " / "))
+				} else {
+					lbl = fmt.Sprintf("%s · %d", lbl, len(caps.Efforts))
+					tip = fmt.Sprintf("%s (%s)", lbl, strings.Join(names, " / "))
+				}
 			}
-			s.mpCapabilityPill(c, p, kubai.Brain(), lbl, tip, "primary", false)
+			s.mpCapabilityIconBadge(c, p, "cap-reasoning", kubai.Brain(), lbl, tip, "primary")
 		}
 		if caps.Vision {
-			s.mpCapabilityPill(c, p, kubai.Eye(), s.tr("Vision"), s.tr("Supports image & visual input"), "accent", false)
+			lbl := s.tr("Vision")
+			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports image & visual input"))
+			s.mpCapabilityIconBadge(c, p, "cap-vision", kubai.Eye(), lbl, tip, "accent")
 		}
 		if caps.ToolCalling {
-			s.mpCapabilityPill(c, p, kubai.Wrench(), s.tr("Tool calling"), s.tr("Supports function & tool calling"), "success", false)
+			lbl := s.tr("Tool calling")
+			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports function & tool calling"))
+			s.mpCapabilityIconBadge(c, p, "cap-tools", kubai.Wrench(), lbl, tip, "success")
 		}
 		if caps.HasUltrafast {
-			s.mpCapabilityPill(c, p, kubai.Zap(), s.tr("Ultrafast"), s.tr("Supports Standard / Fast / Ultrafast speed tiers"), "warning", false)
+			lbl := s.tr("Ultrafast")
+			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports Standard / Fast / Ultrafast speed tiers"))
+			s.mpCapabilityIconBadge(c, p, "cap-speed", kubai.Rocket(), lbl, tip, "warning")
 		} else if caps.HasFastTier {
-			s.mpCapabilityPill(c, p, kubai.Zap(), s.tr("Fast"), s.tr("Supports Fast priority inference tier"), "warning", false)
+			lbl := s.tr("Fast")
+			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports Fast priority inference tier"))
+			s.mpCapabilityIconBadge(c, p, "cap-speed", kubai.Zap(), lbl, tip, "warning")
 		}
 		if includeTokens || !hasFeature {
 			if caps.ContextWindow > 0 {
@@ -318,7 +392,7 @@ func (s *desktop) mpModelCard(c *ui.Context, p palette, o mpModelCardOpts) {
 	}
 
 	card := ui.Column(c.Key(o.Key)).Grow(1).Basis(0).MinWidth(0).
-		Padding(12, 14, 10, 14).Gap(9).Radius(11).
+		Padding(11, 14, 10, 14).Gap(8).Radius(radiusCard).
 		Transition(p.Transition)
 	if o.FixedHeight > 0 {
 		card.Height(o.FixedHeight)
@@ -349,7 +423,7 @@ func (s *desktop) mpModelCard(c *ui.Context, p palette, o mpModelCardOpts) {
 	card.Children(func() {
 		// 1. Header: 28x28 icon + comfortable 13.5px Name / 11px ID + Top-right control
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			iconTile := ui.Box(c).Size(28, 28).Radius(7).Center().Shrink(0).
+			iconTile := ui.Box(c).Size(28, 28).Radius(radiusControl).Center().Shrink(0).
 				Background(settingsGlassTint(p, 0.54, 0.38)).Border(1, p.BorderSubtle)
 			if o.Disabled {
 				iconTile.Opacity(0.55)
@@ -379,14 +453,16 @@ func (s *desktop) mpModelCard(c *ui.Context, p palette, o mpModelCardOpts) {
 			}
 		})
 
-		// 2. Readable Single-Line Capability Badges (token specs live calmly in the footer)
-		capWrap := ui.Box(c).FillWidth()
-		if o.Disabled {
-			capWrap.Opacity(0.55)
+		// 2. Compact Icon-Only Capability Badges (descriptions appear on hover tooltip)
+		if hasFeature || o.Caps.ContextWindow > 0 || o.Caps.MaxOutputTokens > 0 {
+			capWrap := ui.Box(c).FillWidth()
+			if o.Disabled {
+				capWrap.Opacity(0.55)
+			}
+			capWrap.Children(func() {
+				s.mpModelFeatureBadges(c, p, o.Caps, false)
+			})
 		}
-		capWrap.Children(func() {
-			s.mpModelFeatureBadges(c, p, o.Caps, false)
-		})
 
 		// 3. Footer (hairline divider + source/agent scope + calm token specs + actions)
 		if o.FooterLeft != nil || o.FooterRight != nil || showFooterTokens {

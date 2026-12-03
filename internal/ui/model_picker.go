@@ -368,7 +368,7 @@ func (s *desktop) modelSelectorPill(
 				}
 			})
 
-			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(260).FillWidth().Children(func() {
+			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 				rm := s.reduceMotion(c)
 				instant := s.themeWave.active || p.Transition.Duration < 0
 				listCol := ui.Column(c.Key(key + "-list")).FillWidth().Gap(2)
@@ -740,10 +740,19 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 		}
 		ultraBlend := clampF32(sl.AnimateTo("flow-ultra", ultraTarget, ui.Animation{Duration: 240 * time.Millisecond, NonMotion: true}), 0, 1)
 
-		// Smoothly interpolate agent colors across model switches.
-		gradFrom := sl.AnimateColor("flow-gf", spec.GradFrom, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
-		gradTo := sl.AnimateColor("flow-gt", spec.GradTo, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
-		accAnim := sl.AnimateColor("flow-acc", spec.Acc, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
+		// Smoothly harmonize effort slider fill to the active theme palette.
+		_ = spec
+		tgtGF, tgtGT, tgtAcc := p.SendGrad[0], p.SendGrad[1], p.Accent
+		if p.Mono {
+			if p.Dark {
+				tgtGF, tgtGT, tgtAcc = ui.Hex("#6C7382"), ui.Hex("#CFD5E0"), ui.Hex("#D8DCE4")
+			} else {
+				tgtGF, tgtGT, tgtAcc = ui.Hex("#252830"), ui.Hex("#5B6372"), ui.Hex("#23262D")
+			}
+		}
+		gradFrom := sl.AnimateColor("flow-gf", tgtGF, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
+		gradTo := sl.AnimateColor("flow-gt", tgtGT, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
+		accAnim := sl.AnimateColor("flow-acc", tgtAcc, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
 
 		sl.Draw(func(pt *ui.Painter, r ui.Rect) {
 			if r.W <= trackH+4 {
@@ -913,18 +922,35 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			}
 		})
 
-		// 5. Mathematically aligned clickable effort capsule pills beneath every detent stop:
-		//    flex weights [1, 2, 2, ..., 2, 1] place intermediate stop k's exact center at k/(N-1).
+		// 5. Evenly distributed clickable effort capsule pills beneath every detent stop.
+		//    Using SpaceBetween keeps edge pills ("Ultra", "最大", etc.) flush inside the
+		//    track bounds even in compact two-column widths without overflowing the right edge.
 		stepFontSize := float32(11.5)
 		stepH := float32(20)
-		stepPadX := float32(7)
+		stepPadX := float32(6.5)
 		if opts.Compact {
 			stepFontSize = 11
 			stepH = 18
 			stepPadX = 5
 		}
-		ui.Row(c).FillWidth().Height(labelRowH).AlignItems(ui.Center).Children(func() {
-			for i, lvl := range levels {
+		if len(levels) >= 6 {
+			stepFontSize = 10.5
+			stepPadX = 4
+			if opts.Compact {
+				stepFontSize = 10
+				stepPadX = 3.5
+			}
+		} else if len(levels) == 5 && !opts.Compact {
+			stepPadX = 5.5
+		}
+		labelRow := ui.Row(c).FillWidth().Height(labelRowH).AlignItems(ui.Center)
+		if len(levels) <= 1 {
+			labelRow.Justify(ui.Center)
+		} else {
+			labelRow.Justify(ui.SpaceBetween)
+		}
+		labelRow.Children(func() {
+			for _, lvl := range levels {
 				step := lvl
 				isCur := step == activeLevel
 				stepLbl := s.effortLabel(step)
@@ -932,45 +958,32 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 				if opts.StepPrefix != "" {
 					accessLbl = opts.StepPrefix + " " + stepLbl
 				}
-				cell := ui.Row(c).Height(labelRowH).AlignItems(ui.Center).MinWidth(0)
-				switch {
-				case len(levels) == 1:
-					cell.Grow(1).Justify(ui.Center)
-				case i == 0:
-					cell.Grow(1).Justify(ui.Start)
-				case i == len(levels)-1:
-					cell.Grow(1).Justify(ui.End)
-				default:
-					cell.Grow(2).Justify(ui.Center)
+				stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(accessLbl).
+					Height(stepH).Padding(0, stepPadX).Radius(stepH*0.5).Center().Shrink(0).Disabled(locked).Transition(p.Transition)
+				if !locked {
+					stepBtn.Cursor(ui.CursorPointer)
+					if !isCur && stepBtn.Hovered() {
+						stepBtn.Background(p.SurfaceHover)
+					}
 				}
-				cell.Children(func() {
-					stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(accessLbl).
-						Height(stepH).Padding(0, stepPadX).Radius(stepH*0.5).Center().Disabled(locked).Transition(p.Transition)
-					if !locked {
-						stepBtn.Cursor(ui.CursorPointer)
-						if !isCur && stepBtn.Hovered() {
-							stepBtn.Background(p.SurfaceHover)
-						}
+				fg := p.TextMuted
+				if isCur {
+					if step == domain.EffortUltra {
+						fg = p.Accent2
+						stepBtn.Background(p.Accent2.Alpha(0.12))
+					} else {
+						fg = spec.Acc
+						stepBtn.Background(spec.Acc.Alpha(0.11))
 					}
-					fg := p.TextMuted
-					if isCur {
-						if step == domain.EffortUltra {
-							fg = p.Accent2
-							stepBtn.Background(p.Accent2.Alpha(0.12))
-						} else {
-							fg = spec.Acc
-							stepBtn.Background(spec.Acc.Alpha(0.11))
-						}
-					} else if !locked && stepBtn.Hovered() {
-						fg = p.Text
+				} else if !locked && stepBtn.Hovered() {
+					fg = p.Text
+				}
+				stepBtn.Children(func() {
+					ui.Text(c, stepLbl).FontSize(stepFontSize).FontWeight(480).TextColor(fg).SingleLine()
+				}).OnClick(func() {
+					if !locked && onChange != nil && step != activeLevel {
+						onChange(step)
 					}
-					stepBtn.Children(func() {
-						ui.Text(c, stepLbl).FontSize(stepFontSize).FontWeight(480).TextColor(fg).SingleLine()
-					}).OnClick(func() {
-						if !locked && onChange != nil && step != activeLevel {
-							onChange(step)
-						}
-					})
 				})
 			}
 		})
@@ -1810,7 +1823,7 @@ func (s *desktop) unifiedModelSelectorPill(
 				})
 			})
 
-			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(300).FillWidth().Children(func() {
+			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(300).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 				rm := s.reduceMotion(c)
 				instant := s.themeWave.active || p.Transition.Duration < 0
 				listCol := ui.Column(c.Key(key + "-list")).FillWidth().Gap(2)
@@ -2039,6 +2052,9 @@ func speedTierColors(p palette, tier domain.ServiceTier) (bg, border, fg ui.Colo
 	case domain.TierFast:
 		return p.AccentSurface, p.Accent.Alpha(0.42), p.Accent, kubai.Zap()
 	case domain.TierUltrafast:
+		if p.Mono {
+			return p.AccentSurface, p.BorderStrong, p.Text, kubai.Rocket()
+		}
 		if p.Dark {
 			return ui.Hex("#8b5cf6").Alpha(0.11), ui.Hex("#a78bfa").Alpha(0.32), ui.Hex("#b5a7e8"), kubai.Rocket()
 		}

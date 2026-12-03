@@ -339,16 +339,16 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 			if wordBounds.W < 36 {
 				t.Fatalf("wordmark looks truncated: width=%.1f bounds=%+v", wordBounds.W, wordBounds)
 			}
-			backBtn, okBack := tt.AccessByRole(ui.RoleButton, "返回")
-			if !okBack {
-				t.Fatal("expected back nav button in sidebar card header")
+			projBtn, okProj := tt.AccessByRole(ui.RoleButton, "切换项目")
+			if !okProj {
+				t.Fatal("expected project switcher capsule pill in floating topbar")
 			}
-			if wordBounds.X+wordBounds.W > backBtn.Bounds.X {
-				t.Fatalf("wordmark collides with nav back button: wordRight=%.1f backLeft=%.1f", wordBounds.X+wordBounds.W, backBtn.Bounds.X)
+			if wordBounds.X+wordBounds.W > projBtn.Bounds.X {
+				t.Fatalf("wordmark collides with project switcher pill: wordRight=%.1f projLeft=%.1f", wordBounds.X+wordBounds.W, projBtn.Bounds.X)
 			}
-			navCenterY := backBtn.Bounds.Y + backBtn.Bounds.H/2
-			if dy := navCenterY - axisY; dy < -2 || dy > 2 {
-				t.Fatalf("nav button off traffic-light axis: centerY=%.1f axisY=%.1f bounds=%+v", navCenterY, axisY, backBtn.Bounds)
+			projCenterY := projBtn.Bounds.Y + projBtn.Bounds.H/2
+			if dy := projCenterY - axisY; dy < -2 || dy > 2 {
+				t.Fatalf("project pill off traffic-light axis: centerY=%.1f axisY=%.1f bounds=%+v", projCenterY, axisY, projBtn.Bounds)
 			}
 			// Simulate dragging the split divider further left and verify it stops cleanly at sidebarMinWidth.
 			if tc.name == "min-278-light" {
@@ -412,8 +412,8 @@ func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
 			seenDockPNG[key] = string(macPNG)
 		}
 	}
-	if len(themePresets) != 2 {
-		t.Fatalf("expected exactly 2 theme presets (FireFly and Nebula Glass), got %d: %+v", len(themePresets), themePresets)
+	if len(themePresets) != 3 {
+		t.Fatalf("expected exactly 3 theme presets (FireFly, Nebula Glass, and Graphite), got %d: %+v", len(themePresets), themePresets)
 	}
 	if seenDockPNG["spring-missive-light"] == seenDockPNG["spring-missive-dark"] {
 		t.Fatal("expected FireFly light and dark Dock icons to differ")
@@ -423,6 +423,12 @@ func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
 	}
 	if seenDockPNG["nebula-light"] == seenDockPNG["nebula-dark"] {
 		t.Fatal("expected Nebula light and dark Dock icons to differ")
+	}
+	if seenDockPNG["graphite-light"] == seenDockPNG["graphite-dark"] {
+		t.Fatal("expected Graphite light and dark Dock icons to differ")
+	}
+	if seenDockPNG["graphite-light"] == seenDockPNG["spring-missive-light"] {
+		t.Fatal("expected Graphite and FireFly Dock icons to differ")
 	}
 
 	for _, tc := range []struct {

@@ -499,6 +499,11 @@ type desktop struct {
 	modelEffortSwitchGen         int
 	modelDeckLastKey             string
 	modelDeckSwitchGen           int
+	modelEffortPopKey            string
+	modelConfigRowKey            string
+	modelPreferredAgent          map[string]string
+	modelPreferredEffort         map[string]domain.EffortLevel
+	modelRecentPicks             []recentModelPick
 	debugPreviewDisabledPicker   bool
 	modelPillBarRect             ui.Rect
 	modelPillRects               map[string]ui.Rect
@@ -713,8 +718,8 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 			MinHeight:            windowMinH,
 			Maximized:            initMax,
 			TitleBarStyle:        mygo.TitleBarHidden,
-			TitleBarHeight:       44,
-			TrafficLightPosition: &mygo.Point{X: 16, Y: 15},
+			TitleBarHeight:       60,
+			TrafficLightPosition: &mygo.Point{X: 24, Y: 23},
 			BackgroundColor:      "light-dark(#F4F1FF, #110E24)",
 			Content:              s.browserSurface.windowContent(ui.View(s.view)),
 		})

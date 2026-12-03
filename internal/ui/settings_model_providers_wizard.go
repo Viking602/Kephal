@@ -414,9 +414,6 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 		})
 	})
 
-	// 1b. Official CLI Native OAuth Sign-In (for any official agent not yet logged in)
-	s.renderUnloggedOfficialOAuthSection(c, p, "mp-wiz-oauth", narrow)
-
 	// 2. Searchable Provider Presets Directory (Magpie is an equal preset in Gateways & Local)
 	catKeys := []string{"", "cloud", "anthropic", "local"}
 	catLabels := []string{
@@ -948,7 +945,7 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 							}
 						})
 					})
-				}).FillWidth().Height(min(listMaxH, float32(rowCount)*approxRowH))
+				}).FillWidth().Height(min(listMaxH, float32(rowCount)*approxRowH)).Padding(0, scrollbarGutter, 0, 0).ScrollbarInsets(2, 0, 8, 0)
 			})
 		}
 

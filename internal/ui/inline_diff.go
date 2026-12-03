@@ -767,12 +767,12 @@ func (s *desktop) renderCodexInlineDiffCards(c *ui.Context, p palette, key strin
 				})
 
 				// Diff body (horizontally + vertically scrollable with bounded height)
-				ui.Scroll(c.Key(cardKey + "/scroll")).MaxHeight(320).FillWidth().Children(func() {
+				ui.Scroll(c.Key(cardKey + "/scroll")).MaxHeight(320).FillWidth().ScrollbarInsets(2, 0, 2, 0).Children(func() {
 					ui.Column(c).FillWidth().Padding(4, 0, 5, 0).Children(func() {
 						for li := range f.Lines {
 							ln := &f.Lines[li]
 							if ln.Kind == diffLineMeta {
-								ui.Row(c).FillWidth().Height(20).Padding(0, 12).AlignItems(ui.Center).Children(func() {
+								ui.Row(c).FillWidth().Height(20).Padding(0, 14, 0, 12).AlignItems(ui.Center).Children(func() {
 									ui.Text(c, ln.Text).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 								})
 								continue
@@ -813,7 +813,7 @@ func (s *desktop) renderCodexInlineDiffCards(c *ui.Context, p palette, key strin
 										TextColor(numCol).SingleLine()
 								})
 								// Syntax-highlighted code line with intra-line diff highlight (left-aligned)
-								ui.Row(c).Grow(1).MinWidth(0).Padding(2, 12, 2, 2).Justify(ui.Start).AlignItems(ui.Center).
+								ui.Row(c).Grow(1).MinWidth(0).Padding(2, 14, 2, 2).Justify(ui.Start).AlignItems(ui.Center).
 									Font(p.CodeFont).FontSize(12).LineHeight(1.48).TabSize(4).Children(func() {
 									ui.RichText(c, spans...).Shrink(1).MinWidth(0)
 								})

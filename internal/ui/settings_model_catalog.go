@@ -239,13 +239,7 @@ func (s *desktop) settingsExclusiveLoginProviderDetail(c *ui.Context, p palette,
 						}
 						ui.Text(c, sub).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 					})
-
-					avail := s.probes != nil && s.probes[rtID].Available
-					s.renderNativeOAuthActionButtons(c, p, "mp-login-oauth-"+rtID, rtID, loggedIn, avail)
 				})
-
-				// Live native OAuth login/logout banner if active
-				s.renderNativeOAuthJobBanner(c, p, "mp-login-oauth-banner-"+rtID, rtID)
 
 				// Calm Execution Agent Scope Strip (unified with Custom Providers)
 				ui.Row(c).FillWidth().Padding(9, 15).Gap(8).AlignItems(ui.Center).Wrap().
@@ -345,14 +339,13 @@ func (s *desktop) settingsExclusiveLoginProviderDetail(c *ui.Context, p palette,
 			return
 		}
 		renderLoginRow(i - 1)
-	}).FillWidth().Grow(1).MinHeight(0)
+	}).FillWidth().Grow(1).MinHeight(0).Padding(0, 14, 14, 0).ScrollbarInsets(4, 0, 10, 0)
 }
 
 // settingsModelProvidersEmptyWelcome renders a clean onboarding view when the user
 // has neither any logged-in official CLI accounts nor any custom providers configured yet.
 func (s *desktop) settingsModelProvidersEmptyWelcome(c *ui.Context, p palette) {
 	ui.Column(c).FillWidth().Gap(14).Children(func() {
-		s.renderUnloggedOfficialOAuthSection(c, p, "mp-empty-oauth", false)
 		s.settingsFlatGroup(c, p, "", func() {
 			nebulaEmptyState(c, p, kubai.Layers(),
 				s.tr("No connected model providers"),

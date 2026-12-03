@@ -1246,7 +1246,7 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 		if len(s.picker.visibleDirs) == 0 && !s.picker.scanning {
 			ui.Text(c.Key("picker-dir-empty"), s.tr("No matching directories")).FontSize(12.5).TextColor(p.TextMuted).Padding(10, 10).Transition(emptyTr)
 		} else if len(s.picker.visibleDirs) > 0 {
-			ui.Scroll(c.Key("picker-dir-scroll")).MaxHeight(260).FillWidth().Children(func() {
+			ui.Scroll(c.Key("picker-dir-scroll")).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 				listCol := ui.Column(c.Key("picker-dir-list")).FillWidth().Gap(2)
 				var hlItems []menuHighlightItem
 				var selectedKey, hoveredKey string

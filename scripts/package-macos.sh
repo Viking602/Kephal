@@ -267,27 +267,78 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 PLIST
 
 if command -v codesign >/dev/null 2>&1; then
+  SIGN_IDENTITY="${KEPHAL_SIGN_IDENTITY:--}"
+  SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
+  USE_HARDENED_RUNTIME=0
+  if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    # Developer ID distribution & notarization require Hardened Runtime + secure timestamp.
+    if [[ "${KEPHAL_HARDENED_RUNTIME:-}" == "1" ]] || [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
+      USE_HARDENED_RUNTIME=1
+      SIGN_FLAGS+=(--options runtime --timestamp)
+    fi
+  fi
+
+  TMP_ENTITLEMENTS_DIR=""
+  cleanup_sign_tmp() {
+    if [[ -n "$TMP_ENTITLEMENTS_DIR" ]]; then
+      rm -rf "$TMP_ENTITLEMENTS_DIR"
+    fi
+  }
+  trap cleanup_sign_tmp EXIT
+
+  MAIN_ENT_FLAGS=()
+  HELPER_ENT_FLAGS=()
+  if [[ "$USE_HARDENED_RUNTIME" -eq 1 ]]; then
+    TMP_ENTITLEMENTS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kephal-entitlements.XXXXXX")"
+    if [[ -n "${KEPHAL_ENTITLEMENTS:-}" ]]; then
+      MAIN_ENT_FLAGS=(--entitlements "$KEPHAL_ENTITLEMENTS")
+    else
+      cat > "$TMP_ENTITLEMENTS_DIR/app.entitlements" <<'ENTPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+  <key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>
+ENTPLIST
+      MAIN_ENT_FLAGS=(--entitlements "$TMP_ENTITLEMENTS_DIR/app.entitlements")
+    fi
+    cat > "$TMP_ENTITLEMENTS_DIR/helper.entitlements" <<'HENTPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+  <key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>
+HENTPLIST
+    HELPER_ENT_FLAGS=(--entitlements "$TMP_ENTITLEMENTS_DIR/helper.entitlements")
+  elif [[ -n "${KEPHAL_ENTITLEMENTS:-}" ]]; then
+    MAIN_ENT_FLAGS=(--entitlements "$KEPHAL_ENTITLEMENTS")
+  fi
+
   if [[ ${#BUNDLED_NATIVES[@]} -gt 0 ]]; then
     for native_file in "${BUNDLED_NATIVES[@]}"; do
-      codesign --force --sign - "$native_file" >/dev/null
+      codesign "${SIGN_FLAGS[@]}" "$native_file" >/dev/null
     done
   fi
   if [[ ${#BUNDLED_HELPERS[@]} -gt 0 ]]; then
     CEF_FW="$CONTENTS/Helpers/Kephal Browser Engine.app/Contents/Frameworks/Chromium Embedded Framework.framework"
     if [[ -d "$CEF_FW/Libraries" ]]; then
       for cef_lib in "$CEF_FW/Libraries"/*.dylib; do
-        [[ -f "$cef_lib" ]] && codesign --force --sign - "$cef_lib" >/dev/null
+        [[ -f "$cef_lib" ]] && codesign "${SIGN_FLAGS[@]}" "$cef_lib" >/dev/null
       done
     fi
     if [[ -d "$CEF_FW" ]]; then
-      codesign --force --sign - "$CEF_FW" >/dev/null
+      codesign "${SIGN_FLAGS[@]}" "$CEF_FW" >/dev/null
     fi
     for helper_app in "${BUNDLED_HELPERS[@]}"; do
-      codesign --force --sign - "$helper_app" >/dev/null
+      codesign "${SIGN_FLAGS[@]}" ${HELPER_ENT_FLAGS[@]+"${HELPER_ENT_FLAGS[@]}"} "$helper_app" >/dev/null
     done
-    codesign --force --sign - "$CONTENTS/Helpers/Kephal Browser Engine.app" >/dev/null
+    codesign "${SIGN_FLAGS[@]}" ${HELPER_ENT_FLAGS[@]+"${HELPER_ENT_FLAGS[@]}"} "$CONTENTS/Helpers/Kephal Browser Engine.app" >/dev/null
   fi
-  codesign --force --sign - "$APP_DIR" >/dev/null
+  codesign "${SIGN_FLAGS[@]}" ${MAIN_ENT_FLAGS[@]+"${MAIN_ENT_FLAGS[@]}"} "$APP_DIR" >/dev/null
 fi
 
 # Refresh macOS LaunchServices / Finder icon cache for this bundle.

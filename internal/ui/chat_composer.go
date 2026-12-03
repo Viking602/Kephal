@@ -489,7 +489,9 @@ func paintBubbleLaunchSheen(bubble ui.Element, p palette, radius float32, progre
 		return
 	}
 	glowCol := p.Accent
-	if p.Spring {
+	if p.Mono {
+		glowCol = p.TextMuted
+	} else if p.Spring {
 		glowCol = ui.Hex("#24B3A2")
 	} else if p.Nebula {
 		glowCol = p.Primary
@@ -982,14 +984,12 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 		return
 	}
 
-	if p.Spring {
-		idleBg := ui.RGBA(255, 255, 255, 0.94)
-		focusBg := ui.Hex("#FFFFFF")
-		idleBd := ui.RGBA(182, 141, 71, 0.30)
+	if p.Mono {
+		idleBg := ui.RGBA(255, 255, 255, 0.84)
+		focusBg := ui.RGBA(255, 255, 255, 0.94)
 		if p.Dark {
-			idleBg = ui.RGBA(24, 30, 50, 0.88)
-			focusBg = ui.RGBA(28, 35, 58, 0.96)
-			idleBd = ui.RGBA(255, 255, 255, 0.10)
+			idleBg = ui.RGBA(32, 35, 42, 0.72)
+			focusBg = ui.RGBA(38, 41, 49, 0.84)
 		}
 		if !hasInnerFill {
 			if focused {
@@ -999,35 +999,20 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 			}
 		}
 		if dragOver {
-			card.Background(p.AccentFill.Alpha(0.08)).Border(1.5, p.AccentFill.Alpha(0.60)).Shadow(0, 0, 20, 0, p.AccentFill.Alpha(0.20))
+			card.Background(p.SurfaceRaised).Border(1.5, p.Text.Alpha(0.42)).Shadow(0, 8, 26, 0, floatingDockGlassShadow(p))
 			return
 		}
+		idleBd := floatingDockGlassBorder(p)
+		shCol := floatingDockGlassShadow(p)
 		if focused {
-			haloA := float32(0.14)
-			if p.Dark {
-				haloA = 0.09
-			}
-			card.Border(1, ui.Transparent).Shadow(0, 8, 26, 0, p.AccentFill.Alpha(haloA))
+			card.Border(1, ui.Transparent).Shadow(0, 10, 30, 0, shCol)
 		} else {
-			card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 10, 28, 0, p.Shadow.Alpha(0.45))
+			card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 8, 26, 0, shCol)
 		}
 		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-			// Cross-fade idle mint-to-gold top hairline out as the focused glow fades in.
 			idleVis := 1 - focusT
-			if idleVis > 0.01 && r.W > 64 {
-				topA1, topA2 := float32(0.42)*idleVis, float32(0.55)*idleVis
-				if p.Dark {
-					topA1, topA2 = 0.24*idleVis, 0.28*idleVis
-				}
-				pt.FillGradient(ui.Rect{X: r.X + 28, Y: r.Y, W: r.W - 56, H: 1.5}, ui.LinearGradient{
-					Angle: 90,
-					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#248F83").Alpha(0), At: 0},
-						{Color: ui.Hex("#248F83").Alpha(topA1), At: 0.35},
-						{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.65},
-						{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
-					},
-				}, 0.75)
+			if idleVis > 0.01 {
+				paintFloatingDockTopCatchlight(pt, r, p, idleVis)
 			}
 			if focusT > 0.005 {
 				paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
@@ -1036,14 +1021,53 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 		return
 	}
 
-	// Nebula Glass composer chrome (Section 3.1 + v10/v11-light .v4 .cmp / .cmp.focus).
-	idleBg := ui.RGBA(242, 241, 248, 0.95)
-	focusBg := ui.Hex("#F1F0F8")
-	idleBd := ui.RGBA(34, 26, 82, 0.09)
+	if p.Spring {
+		idleBg := ui.RGBA(248, 252, 250, 0.74)
+		focusBg := ui.RGBA(253, 255, 254, 0.86)
+		if p.Dark {
+			idleBg = ui.RGBA(22, 30, 44, 0.74)
+			focusBg = ui.RGBA(26, 35, 52, 0.86)
+		}
+		if !hasInnerFill {
+			if focused {
+				card.Background(focusBg)
+			} else {
+				card.Background(idleBg)
+			}
+		}
+		if dragOver {
+			card.Background(p.AccentFill.Alpha(0.08)).Border(1.5, p.AccentFill.Alpha(0.60)).Shadow(0, 8, 26, 0, floatingDockGlassShadow(p))
+			return
+		}
+		idleBd := floatingDockGlassBorder(p)
+		shCol := floatingDockGlassShadow(p)
+		if focused {
+			haloA := float32(0.14)
+			if p.Dark {
+				haloA = 0.12
+			}
+			card.Border(1, ui.Transparent).Shadow(0, 10, 30, 0, p.AccentFill.Alpha(haloA))
+		} else {
+			card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 8, 26, 0, shCol)
+		}
+		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			idleVis := 1 - focusT
+			if idleVis > 0.01 {
+				paintFloatingDockTopCatchlight(pt, r, p, idleVis)
+			}
+			if focusT > 0.005 {
+				paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
+			}
+		})
+		return
+	}
+
+	// Nebula Glass composer chrome — sculpted frosted glass dock with directional catchlight.
+	idleBg := ui.RGBA(244, 243, 252, 0.74)
+	focusBg := ui.RGBA(250, 249, 255, 0.86)
 	if p.Dark {
-		idleBg = ui.RGBA(22, 17, 50, 0.80)
-		focusBg = ui.RGBA(24, 18, 56, 0.95)
-		idleBd = ui.RGBA(255, 255, 255, 0.11)
+		idleBg = ui.RGBA(22, 17, 50, 0.74)
+		focusBg = ui.RGBA(26, 20, 58, 0.86)
 	}
 	if !hasInnerFill {
 		if focused {
@@ -1053,19 +1077,25 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 		}
 	}
 	if dragOver {
-		card.Background(p.Accent.Alpha(0.07)).Border(1.5, p.Accent.Alpha(0.65)).Shadow(0, 0, 24, 0, p.Accent.Alpha(0.28))
+		card.Background(p.Accent.Alpha(0.07)).Border(1.5, p.Accent.Alpha(0.65)).Shadow(0, 8, 26, 0, floatingDockGlassShadow(p))
 		return
 	}
+	idleBd := floatingDockGlassBorder(p)
+	shCol := floatingDockGlassShadow(p)
 	if focused {
-		card.Border(1, ui.Transparent).Shadow(0, 0, 22, 0, p.PrimaryFill.Alpha(0.22))
+		card.Border(1, ui.Transparent).Shadow(0, 10, 30, 0, p.PrimaryFill.Alpha(0.20))
 	} else {
-		card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 12, 32, 0, p.Shadow.Alpha(0.35))
+		card.Border(1, idleBd.Alpha(1-focusT*0.75)).Shadow(0, 8, 26, 0, shCol)
 	}
-	if focusT > 0.005 {
-		card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+	card.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		idleVis := 1 - focusT
+		if idleVis > 0.01 {
+			paintFloatingDockTopCatchlight(pt, r, p, idleVis)
+		}
+		if focusT > 0.005 {
 			paintComposerFocusGlow(pt, r, rad, p, activeFocus, focusT, sweepT)
-		})
-	}
+		}
+	})
 }
 
 func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float32) {
@@ -1086,7 +1116,7 @@ func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float
 
 	if disabled {
 		offBg := ui.RGBA(34, 26, 82, 0.08)
-		if p.Spring && !p.Dark {
+		if (p.Spring || p.Mono) && !p.Dark {
 			offBg = ui.RGBA(35, 41, 53, 0.08)
 		} else if p.Dark {
 			offBg = ui.RGBA(255, 255, 255, 0.08)
@@ -1115,6 +1145,10 @@ func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float
 				{Color: c1, At: 1},
 			},
 		}, rad)
+		paintGlassOpticalSheen(pt, r, [4]float32{rad, rad, rad, rad},
+			ui.RGBA(255, 255, 255, 0.12),
+			ui.RGBA(255, 255, 255, 0.36),
+		)
 	})
 }
 

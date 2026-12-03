@@ -1351,7 +1351,7 @@ func (s *desktop) prChecksTab(c *ui.Context, p palette, t domain.Thread, pv *pan
 							if logOpen {
 								logText := pv.gh.prCheckLogs[ch.Name]
 								ui.Scroll(c.Key(fmt.Sprintf("pr-chk-log-box-%d", i))).FillWidth().MaxHeight(220).
-									Padding(9, 11).Radius(9).Background(p.CodeBg.Alpha(0.72)).Border(1, liquidGlassBorder(p).Alpha(0.55)).Children(func() {
+									Padding(9, scrollbarGutter, 9, 11).ScrollbarInsets(2, 0, 2, 0).Radius(9).Background(p.CodeBg.Alpha(0.72)).Border(1, liquidGlassBorder(p).Alpha(0.55)).Children(func() {
 									if logText == "" && logLoading {
 										rm := s.reduceMotion(c)
 										ui.Row(c).Gap(7).AlignItems(ui.Center).Padding(4, 0).Children(func() {

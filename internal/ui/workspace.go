@@ -1503,7 +1503,7 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 			} else if row.Focused() && (row.Shortcut(0, ui.KeyEnter) || row.Shortcut(0, ui.KeySpace)) {
 				activateRow(true)
 			}
-		}).Grow(1).MinHeight(0).Padding(0, 8, 10, 8).Gap(1)
+		}).Grow(1).MinHeight(0).Padding(0, scrollbarGutter, 10, 8).ScrollbarInsets(4, 0, 6, 0).Gap(1)
 		clearPaneNavPendingRestore(navHost, navKey)
 	})
 }
@@ -2328,7 +2328,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 						markPaneNavDrill(navHost, navKey, normP, row.FocusVisible())
 						s.openDiff(t.ID, change.Path)
 					})
-				}).Grow(1).MinHeight(0).Padding(4, 8, 10, 8).Gap(2)
+				}).Grow(1).MinHeight(0).Padding(4, scrollbarGutter, 10, 8).ScrollbarInsets(4, 0, 6, 0).Gap(2)
 				clearPaneNavPendingRestore(navHost, navKey)
 			})
 		})
@@ -2436,7 +2436,7 @@ func (s *desktop) checkBar(c *ui.Context, p palette, t domain.Thread) {
 		}
 
 		// Recent verification checks in this session
-		ui.Scroll(c.Key("recent-checks")).Grow(1).MinHeight(0).FillWidth().Children(func() {
+		ui.Scroll(c.Key("recent-checks")).Grow(1).MinHeight(0).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 			ui.Column(c).Gap(6).FillWidth().Children(func() {
 				shown := 0
 				for _, r := range s.snapshot.Runs {

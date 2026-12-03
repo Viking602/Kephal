@@ -577,7 +577,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 		overlay.Tooltip(c, refBtn, refTip, overlay.TooltipProps{})
 	})
 
-	ui.Scroll(c.Key("sb-cli-tabs-scroll")).Grow(1).MinHeight(0).FillWidth().Children(func() {
+	ui.Scroll(c.Key("sb-cli-tabs-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(0, 4, 0, 0).ScrollbarInsets(4, 0, 6, 0).Children(func() {
 		listCol := ui.Column(c.Key("sb-cli-tabs-list")).FillWidth().Padding(2, 8, 12, 8).Gap(2)
 		s.workbench.cliGlideActive = s.attachCLISidebarSelectionGlide(listCol, p, chrome, tabs, reduceMotion)
 		rowTr := sidebarRowTransition(p, reduceMotion)
@@ -1113,7 +1113,7 @@ func (s *desktop) renderKanbanColumns(c *ui.Context, p palette, items []app.Boar
 					)
 				})
 
-				ui.Scroll(c.Key("board-col-scroll-" + cs.id)).Grow(1).MinHeight(0).FillWidth().Padding(8, 8).Children(func() {
+				ui.Scroll(c.Key("board-col-scroll-" + cs.id)).Grow(1).MinHeight(0).FillWidth().Padding(8, scrollbarGutter, 8, 8).ScrollbarInsets(4, 0, 6, 0).Children(func() {
 					ui.Column(c).FillWidth().Gap(8).Children(func() {
 						for _, item := range colItems {
 							it := item

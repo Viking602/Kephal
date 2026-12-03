@@ -2194,7 +2194,7 @@ func (s *desktop) agentScopeSelector(
 					})
 				}
 				if len(allRuntimes) > 7 {
-					ui.Scroll(c.Key("ext-scope-scroll-" + key)).MaxHeight(260).FillWidth().Children(renderItems)
+					ui.Scroll(c.Key("ext-scope-scroll-" + key)).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(renderItems)
 				} else {
 					renderItems()
 				}

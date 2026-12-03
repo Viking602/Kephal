@@ -1432,8 +1432,8 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 		}
 		if strings.TrimSpace(job.Output) != "" && (job.State == app.InstallRunning || job.State == app.InstallFailed) {
 			ui.Scroll(c.Key("install-log-" + rt)).MaxHeight(120).FillWidth().Radius(6).
-				Background(p.CodeBg).Children(func() {
-				ui.Column(c).FillWidth().Padding(8, 10).Children(func() {
+				Background(p.CodeBg).ScrollbarInsets(2, 0, 2, 0).Children(func() {
+				ui.Column(c).FillWidth().Padding(8, scrollbarGutter, 8, 10).Children(func() {
 					ui.Text(c, strings.TrimSpace(job.Output)).Font(p.CodeFont).FontSize(11).LineHeight(1.45).
 						TextColor(p.TextMuted).Selectable()
 				})

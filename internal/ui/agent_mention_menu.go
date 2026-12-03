@@ -702,10 +702,10 @@ func (s *desktop) composerAgentMentionMenu(c *ui.Context, p palette, anchor ui.E
 					ui.Text(c, emptyMsg).FontSize(12.5).FontWeight(560).TextColor(p.TextMuted)
 				})
 			} else {
-				ui.Scroll(c.Key(tgt.keyPrefix+"-mention-scroll")).TrackScroll(&menu.scroll).MaxHeight(agentMentionListMaxH).FillWidth().Children(func() {
+				ui.Scroll(c.Key(tgt.keyPrefix+"-mention-scroll")).TrackScroll(&menu.scroll).MaxHeight(agentMentionListMaxH).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
 					rm := s.reduceMotion(c)
 					instant := s.themeWave.active || p.Transition.Duration < 0
-					listCol := ui.Column(c.Key(tgt.keyPrefix + "-mention-list-col")).FillWidth().Padding(6, 6).Gap(2)
+					listCol := ui.Column(c.Key(tgt.keyPrefix + "-mention-list-col")).FillWidth().Padding(6, scrollbarGutter, 6, 6).Gap(2)
 					stagger := beginMenuStagger(c, listCol, tgt.keyPrefix+"-mention", len(options), rm, instant)
 					rowTr := menuRowReflowTransition(p, rm, instant)
 					var hlItems []menuHighlightItem
@@ -1028,7 +1028,7 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 
 						// Model selection section
 						ui.Text(c, s.tr("Select model")).FontSize(11).FontWeight(600).TextColor(p.TextMuted).Padding(0, 4)
-						ui.Scroll(c.Key(chipKey+"-models-scroll")).MaxHeight(168).FillWidth().Children(func() {
+						ui.Scroll(c.Key(chipKey+"-models-scroll")).MaxHeight(168).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 							rm := s.reduceMotion(c)
 							instant := s.themeWave.active || p.Transition.Duration < 0
 							chipModels := s.runtimeModels(cur.Agent)

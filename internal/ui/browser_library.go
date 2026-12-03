@@ -238,6 +238,7 @@ func (s *desktop) browserLibrary(c *ui.Context, p palette, t domain.Thread, v *b
 				return
 			}
 			ui.Scroll(c.Key("browser-library-list-" + lib.page)).Grow(1).FillWidth().MinHeight(0).
+				Padding(0, scrollbarGutter, 0, 0).ScrollbarInsets(4, 0, 4, 0).
 				Children(func() {
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						for _, row := range rows {

@@ -305,7 +305,7 @@ func (s *desktop) settingsProviderSidebar(c *ui.Context, p palette, providers []
 	nativeCodexCount := len(s.detectedNativeCodexModels())
 	searchQ := strings.ToLower(strings.TrimSpace(s.mp.providerSearch))
 
-	ui.Column(c.Key("mp-provider-sidebar")).Width(224).Shrink(0).FillHeight().MinHeight(0).Radius(13).Clip().
+	ui.Column(c.Key("mp-provider-sidebar")).Width(224).Shrink(0).FillHeight().MinHeight(0).Radius(radiusCard).Clip().
 		Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 		Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 
@@ -316,15 +316,17 @@ func (s *desktop) settingsProviderSidebar(c *ui.Context, p palette, providers []
 		})
 
 		// Independently scrollable Provider List (Zero duplication, zero unlogged-in accounts)
-		ui.Scroll(c.Key("mp-sidebar-scroll")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(8, 8, 10, 8).Gap(12).Children(func() {
+		ui.Scroll(c.Key("mp-sidebar-scroll")).Grow(1).MinHeight(0).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
+			ui.Column(c).FillWidth().Padding(8, scrollbarGutter, 10, 8).Gap(12).Children(func() {
 				renderRow := func(item mpStripCardItem) {
 					row := ui.ButtonBase(c.Key(item.key)).Label(item.label).
-						FillWidth().Height(46).Padding(0, 9).Gap(9).Radius(9).
+						FillWidth().Height(46).Padding(0, 9).Gap(9).Radius(radiusControl).
 						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 					switch {
 					case item.active && p.Nebula:
-						row.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.55))
+						row.Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
+							paintLiquidActivePill(pt, r, radiusControl, p, 1)
+						})
 					case item.active:
 						row.Background(p.SidebarRowSelected).Border(1, p.Accent.Alpha(0.55))
 					case row.Hovered():
@@ -857,7 +859,7 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 		ui.Column(c).FillWidth().Gap(10).Padding(0, 0, 10, 0).Children(func() {
 			// 1. Compact Hero + Integrated Sync Toggle Card
 			toggleLabel := fmt.Sprintf(s.tr("Sync Codex with %s"), syncedNames)
-			ui.Column(c.Key("mp-codex-hero")).FillWidth().Radius(13).Clip().
+			ui.Column(c.Key("mp-codex-hero")).FillWidth().Radius(radiusCard).Clip().
 				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 				ui.Row(c).FillWidth().Padding(12, 15).Gap(12).AlignItems(ui.Center).Wrap().Children(func() {
@@ -894,13 +896,7 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 						}
 						ui.Text(c, sub).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 					})
-
-					codexAvail := s.probes != nil && s.probes["codex"].Available
-					s.renderNativeOAuthActionButtons(c, p, "mp-codex-oauth", "codex", loggedIn, codexAvail)
 				})
-
-				// Live native OAuth login/logout banner if active
-				s.renderNativeOAuthJobBanner(c, p, "mp-codex-oauth-banner", "codex")
 
 				// Integrated Sync Footer Strip
 				ui.Row(c).FillWidth().Padding(10, 15).Gap(12).AlignItems(ui.Center).
@@ -1012,7 +1008,7 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 			return
 		}
 		renderCodexRow(i - 1)
-	}).FillWidth().Grow(1).MinHeight(0)
+	}).FillWidth().Grow(1).MinHeight(0).Padding(0, 14, 14, 0).ScrollbarInsets(4, 0, 10, 0)
 }
 
 // --- Sticky Save Footer ---
@@ -1090,7 +1086,7 @@ func (s *desktop) mpSearchBar(c *ui.Context, p palette, key string, val *string,
 	if height <= 0 {
 		height = 32
 	}
-	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 9, 0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
+	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 9, 0, 10).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
 		Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Transition(p.Transition)
 	if box.FocusWithin() {
 		box.Background(settingsGlassTint(p, 0.78, 0.54)).BorderColor(p.Accent)
@@ -1117,7 +1113,7 @@ func (s *desktop) mpGlassTextField(c *ui.Context, p palette, key string, val *st
 	if height <= 0 {
 		height = 34
 	}
-	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 11).Radius(9).AlignItems(ui.Center).
+	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 11).Radius(radiusControl).AlignItems(ui.Center).
 		Background(settingsGlassControlBg(p, false)).Border(1, p.Border).Transition(p.Transition)
 	if box.FocusWithin() {
 		box.Background(settingsGlassControlBg(p, true)).BorderColor(p.Accent)
@@ -1170,7 +1166,7 @@ func (s *desktop) mpQuietBadge(c *ui.Context, p palette, label string, accent, m
 	if accent {
 		bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.28), p.Accent
 	}
-	ui.Row(c).Height(19).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
+	ui.Row(c).Height(19).Padding(0, 6).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
 		Background(bg).Border(1, bd).Children(func() {
 		t := ui.Text(c, label).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
 		if mono {

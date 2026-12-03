@@ -37,7 +37,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 		}
 
 		renderPreviewCard := func(w, h float32) {
-			card := ui.Box(c.Key("wallpaper-live-preview")).Size(w, h).Radius(11).Clip().Shrink(0)
+			card := ui.Box(c.Key("wallpaper-live-preview")).Size(w, h).Radius(radiusCard).Clip().Shrink(0)
 			if dragOver {
 				card.Border(1.5, p.Accent)
 			} else if hasWP {
@@ -46,7 +46,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 				card.Border(1, p.Border)
 			}
 			card.Draw(func(pt *ui.Painter, r ui.Rect) {
-				drawThemeBackdropRounded(pt, r, p, 11)
+				drawThemeBackdropRounded(pt, r, p, radiusCard)
 			})
 			card.Children(func() {
 				// Mini workbench overlay (topbar + sidebar + main frosted island) mirroring real clarity live
@@ -163,12 +163,29 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 			ui.Row(c.Key("wallpaper-gallery")).FillWidth().Gap(8).Wrap().Children(func() {
 				const tileW, tileH float32 = 82, 50
 
+				selTileBorderW := float32(1.5)
+				selTileBorderCol := p.Accent.Alpha(0.84)
+				selCheckBg := p.PrimaryFill
+				selCheckFg := p.PrimaryFg
+				if p.Mono {
+					if p.Dark {
+						selTileBorderCol = ui.RGBA(255, 255, 255, 0.56)
+					} else {
+						selTileBorderCol = ui.RGBA(28, 32, 40, 0.58)
+					}
+				} else if !p.Nebula {
+					selTileBorderW = 2
+					selTileBorderCol = p.Accent
+					selCheckBg = p.AccentFill
+					selCheckFg = ui.RGB(255, 255, 255)
+				}
+
 				// 1. Default (No Wallpaper / Pure Theme Gradients)
 				noneSelected := activeRef == ""
 				noneTile := ui.ButtonBase(c.Key("wallpaper-tile-none")).Label(s.tr("Default theme")).
-					Size(tileW, tileH).Radius(9).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+					Size(tileW, tileH).Radius(radiusControl).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 				if noneSelected {
-					noneTile.Border(2, p.Accent)
+					noneTile.Border(selTileBorderW, selTileBorderCol)
 				} else if noneTile.Hovered() {
 					noneTile.Border(1, p.BorderStrong)
 				} else {
@@ -177,7 +194,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 				purePal := p
 				purePal.Wallpaper = nil
 				noneTile.Draw(func(pt *ui.Painter, r ui.Rect) {
-					drawThemeBackdropRounded(pt, r, purePal, 9)
+					drawThemeBackdropRounded(pt, r, purePal, radiusControl)
 				})
 				noneTile.Children(func() {
 					ui.Row(c).Absolute().Bottom(0).Left(0).Right(0).Height(18).Padding(0, 6).
@@ -186,8 +203,8 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 					})
 					if noneSelected {
 						ui.Box(c).Absolute().Top(4).Right(4).Size(15, 15).Radius(7.5).Center().
-							Background(p.AccentFill).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(9.5).TextColor(ui.RGB(255, 255, 255))
+							Background(selCheckBg).Children(func() {
+							ui.Icon(c, kubai.Check()).FontSize(9.5).TextColor(selCheckFg)
 						})
 					}
 				}).OnClick(func() {
@@ -215,16 +232,16 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 					rmClicked := false
 					name := s.wallpaperDisplayName(path)
 					tile := ui.ButtonBase(c.Key(fmt.Sprintf("wallpaper-custom-%d", idx))).Label(name).
-						Size(tileW, tileH).Radius(9).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Size(tileW, tileH).Radius(radiusControl).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if sel {
-						tile.Border(2, p.Accent)
+						tile.Border(selTileBorderW, selTileBorderCol)
 					} else if tile.Hovered() {
 						tile.Border(1, p.BorderStrong)
 					} else {
 						tile.Border(1, p.Border)
 					}
 					tile.Draw(func(pt *ui.Painter, r ui.Rect) {
-						drawThemeBackdropRounded(pt, r, thumbPal, 9)
+						drawThemeBackdropRounded(pt, r, thumbPal, radiusControl)
 					})
 					hovered := tile.Hovered()
 					tile.Children(func() {
@@ -235,8 +252,8 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 						})
 						if sel && !hovered {
 							ui.Box(c).Absolute().Top(4).Right(4).Size(15, 15).Radius(7.5).Center().
-								Background(p.AccentFill).Children(func() {
-								ui.Icon(c, kubai.Check()).FontSize(9.5).TextColor(ui.RGB(255, 255, 255))
+								Background(selCheckBg).Children(func() {
+								ui.Icon(c, kubai.Check()).FontSize(9.5).TextColor(selCheckFg)
 							})
 						}
 						if hovered {
@@ -277,16 +294,16 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 
 					label := s.tr(pr.NameKey)
 					tile := ui.ButtonBase(c.Key("wallpaper-preset-" + pr.ID)).Label(label).
-						Size(tileW, tileH).Radius(9).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Size(tileW, tileH).Radius(radiusControl).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if sel {
-						tile.Border(2, p.Accent)
+						tile.Border(selTileBorderW, selTileBorderCol)
 					} else if tile.Hovered() {
 						tile.Border(1, p.BorderStrong)
 					} else {
 						tile.Border(1, p.Border)
 					}
 					tile.Draw(func(pt *ui.Painter, r ui.Rect) {
-						drawThemeBackdropRounded(pt, r, thumbPal, 9)
+						drawThemeBackdropRounded(pt, r, thumbPal, radiusControl)
 					})
 					tile.Children(func() {
 						ui.Row(c).Absolute().Bottom(0).Left(0).Right(0).Height(18).Padding(0, 5).
@@ -296,8 +313,8 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 						})
 						if sel {
 							ui.Box(c).Absolute().Top(4).Right(4).Size(15, 15).Radius(7.5).Center().
-								Background(p.AccentFill).Children(func() {
-								ui.Icon(c, kubai.Check()).FontSize(9.5).TextColor(ui.RGB(255, 255, 255))
+								Background(selCheckBg).Children(func() {
+								ui.Icon(c, kubai.Check()).FontSize(9.5).TextColor(selCheckFg)
 							})
 						}
 					}).OnClick(func() {
@@ -311,7 +328,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 
 				// 4. Quick "+ Add" dashed tile
 				addTile := ui.ButtonBase(c.Key("wallpaper-tile-add")).Label(s.tr("Add custom wallpaper")).
-					Size(tileW, tileH).Radius(9).Center().Column().Gap(3).Shrink(0).
+					Size(tileW, tileH).Radius(radiusControl).Center().Column().Gap(3).Shrink(0).
 					Border(1, p.BorderStrong).BorderStyle(ui.BorderDashed).
 					Cursor(ui.CursorPointer).Transition(p.Transition)
 				if addTile.Hovered() {

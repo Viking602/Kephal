@@ -5,7 +5,6 @@ import (
 
 	"kephal/internal/app"
 	"github.com/egoist/mygo/ui"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 )
 
@@ -118,13 +117,13 @@ func (a *cliComposeStaggerState) evalRaw(c *ui.Context, key string, dur time.Dur
 func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	const (
-		segH   float32 = 22
+		segH   float32 = 23
 		segGap float32 = 2
 		padX   float32 = 2.5
 	)
-	segW := float32(56)
+	segW := float32(48)
 	if !s.isZH() {
-		segW = 72
+		segW = 66
 	}
 	inBaseMode := s.workbench.mode == workbenchSessions || s.workbench.mode == workbenchCLI
 	targetPos := float32(0)
@@ -136,8 +135,21 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 		targetAlpha = 0.42
 	}
 
-	track := ui.Row(c.Key("hdr-cli-gui-switch")).Height(28).Padding(2, padX).Gap(segGap).Radius(9).
-		AlignItems(ui.Center).Shrink(0).Background(p.SidebarControl).Border(1, p.Border)
+	trackBg := ui.RGBA(22, 26, 34, 0.072)
+	trackBd := ui.RGBA(255, 255, 255, 0.50)
+	if p.Spring && !p.Dark {
+		trackBg = ui.RGBA(68, 62, 50, 0.085)
+		trackBd = ui.RGBA(255, 255, 255, 0.62)
+	} else if p.Nebula && !p.Mono && !p.Dark {
+		trackBg = ui.RGBA(48, 36, 108, 0.075)
+		trackBd = ui.RGBA(255, 255, 255, 0.62)
+	} else if p.Dark {
+		trackBg = ui.RGBA(255, 255, 255, 0.075)
+		trackBd = ui.RGBA(255, 255, 255, 0.09)
+	}
+
+	track := ui.Row(c.Key("hdr-cli-gui-switch")).Height(28).Padding(2.5, padX).Gap(segGap).Radius(14).
+		AlignItems(ui.Center).Shrink(0).Background(trackBg).Border(1, trackBd)
 
 	var thumbPos, thumbAlpha float32
 	if reduceMotion || p.Transition.Duration < 0 || s.themeWave.active {
@@ -161,11 +173,8 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 		x := r.X + padX + thumbPos*(segW+segGap)
 		y := r.Y + (r.H-segH)/2
 		thumbRect := ui.Rect{X: x, Y: y, W: segW, H: segH}
-		if !p.Dark {
-			pt.Shadow(thumbRect, 6.5, 0, 1, 5, 0, p.Shadow.Alpha(0.32*thumbAlpha))
-		}
-		pt.Fill(thumbRect, scaleColorAlpha(p.SurfaceRaised, thumbAlpha), 6.5)
-		pt.Stroke(thumbRect, scaleColorAlpha(p.Accent.Alpha(0.48), thumbAlpha), 6.5, 1)
+		rad := segH / 2
+		paintLiquidActivePill(pt, thumbRect, rad, p, thumbAlpha)
 	})
 
 	track.Children(func() {
@@ -173,33 +182,29 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 			cli   bool
 			key   string
 			label string
-			icon  *ui.SVG
 		}{
-			{false, "hdr-sw-gui", s.tr("Desktop"), kubai.MessageSquare()},
-			{true, "hdr-sw-cli", s.tr("Terminal"), kubai.Terminal()},
+			{false, "hdr-sw-gui", s.tr("Desktop")},
+			{true, "hdr-sw-cli", s.tr("Terminal")},
 		} {
 			o := opt
 			active := s.workbench.cliMode == o.cli && inBaseMode
 			btn := ui.ButtonBase(c.Key(o.key)).Label(o.label).
-				Width(segW).Height(segH).Gap(4.5).Radius(6.5).Center().
+				Width(segW).Height(segH).Radius(segH / 2).Center().
 				Cursor(ui.CursorPointer)
 			if !reduceMotion {
 				btn.Transition(p.Transition)
 			}
 			fg := p.TextMuted
-			icCol := p.IconMuted
+			fw := 520
 			switch {
 			case active:
 				fg = p.Text
-				icCol = p.Accent
+				fw = 640
 			case btn.Hovered():
-				btn.Background(p.SurfaceHover.Alpha(0.55))
 				fg = p.Text
-				icCol = p.Text
 			}
 			btn.Children(func() {
-				ui.Icon(c, o.icon).FontSize(12).TextColor(icCol).Shrink(0)
-				ui.Text(c, o.label).FontSize(11.5).FontWeight(560).TextColor(fg).SingleLine()
+				ui.Text(c, o.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
 			}).OnClick(func() {
 				s.setCLIMode(o.cli)
 			})
@@ -303,27 +308,11 @@ func (s *desktop) attachCLISidebarSelectionGlide(listCol ui.Element, p palette, 
 			return
 		}
 		pillR := ui.Rect{X: r.X + 8, Y: r.Y + animY, W: pillW, H: animH}
-		pt.Shadow(pillR, 10, 0, 2, 8, 0, p.Shadow.Alpha(0.24*op))
-		pt.Fill(pillR, scaleColorAlpha(p.SidebarRowSelected, op), 10)
-		pt.Stroke(pillR, scaleColorAlpha(selBd, op), 10, 1)
+		paintLiquidActivePill(pt, pillR, 11, p, op)
 	})
 
-	listCol.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-		op := clampF32(animAlpha, 0, 1)
-		if op <= 0.01 || animH <= 18 {
-			return
-		}
-		barH := max(float32(0), animH-18)
-		rib := chrome.RibbonGrad
-		pt.FillGradient(ui.Rect{X: r.X + 8 + 2.5, Y: r.Y + animY + 9, W: 2.5, H: barH}, ui.LinearGradient{
-			Angle: 180,
-			Stops: []ui.GradientStop{
-				{Color: scaleColorAlpha(rib[0], op), At: 0},
-				{Color: scaleColorAlpha(rib[1], op), At: 0.58},
-				{Color: scaleColorAlpha(rib[2], op), At: 1},
-			},
-		}, 1.25)
-	})
+	_ = chrome
+	_ = selBd
 
 	return hasTarget
 }

@@ -216,27 +216,11 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 			return
 		}
 		pillR := ui.Rect{X: r.X + 8, Y: r.Y + animY, W: pillW, H: animH}
-		pt.Shadow(pillR, 10.5, 0, 2, 8, 0, p.Shadow.Alpha(0.26*cardOp))
-		pt.Fill(pillR, scaleColorAlpha(p.SidebarRowSelected, cardOp), 10.5)
-		pt.Stroke(pillR, scaleColorAlpha(selBd, cardOp), 10.5, 1)
+		paintLiquidActivePill(pt, pillR, radiusControl, p, cardOp)
 	})
 
-	listCol.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-		ribOp := clampF32(animAlpha, 0, 1)
-		if ribOp <= 0.01 || animH <= 18 {
-			return
-		}
-		barH := max(float32(0), animH-18)
-		rib := chrome.RibbonGrad
-		pt.FillGradient(ui.Rect{X: r.X + 8 + 2.5, Y: r.Y + animY + 9, W: 2.5, H: barH}, ui.LinearGradient{
-			Angle: 180,
-			Stops: []ui.GradientStop{
-				{Color: scaleColorAlpha(rib[0], ribOp), At: 0},
-				{Color: scaleColorAlpha(rib[1], ribOp), At: 0.58},
-				{Color: scaleColorAlpha(rib[2], ribOp), At: 1},
-			},
-		}, 1.25)
-	})
+	_ = chrome
+	_ = selBd
 
 	return hasTarget
 }
@@ -460,7 +444,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				liveThreads, dayGroups := s.groupSidebarThreads(activeThreads, now)
 				reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
-				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
+				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Padding(0, 4, 0, 0).ScrollbarInsets(4, 0, 6, 0).Children(func() {
 					ui.Row(c.Key("sidebar-running-filter")).FillWidth().Padding(10, 12, 4, 18).AlignItems(ui.Center).Shrink(0).Children(func() {
 						cntEl := ui.Text(c.Key("sb-live-count"), fmt.Sprintf("%s · %d", s.tr("In progress"), len(liveThreads))).FontSize(11).FontWeight(620).
 							FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Grow(1)
@@ -764,7 +748,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 
 	actionClicked := false
 	chrome := resolveAtelierChrome(p)
-	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(10.5).
+	row := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).FillWidth().Radius(radiusControl).
 		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
 		Transition(sidebarRowTransition(p, reduceMotion))
 	// Read layout even when a row is outside the scroll clip and receives no paint callback.
@@ -784,7 +768,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 			border = p.AccentFill.Alpha(0.34)
 		}
 		shadowCol := spec.Acc2.Alpha(0.45)
-		if !p.Dark {
+		if p.Mono || !p.Dark {
 			shadowCol = p.Shadow.Alpha(0.35)
 		}
 		row.Padding(8, 10, 8, 11).Margin(0, 0, 4, 0).Background(p.SurfaceRaised).Border(1, border).
@@ -805,39 +789,15 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 			row.Background(ui.Transparent).Border(1, ui.Transparent)
 		}
 		if selected {
-			selBdAlpha := float32(0.28)
-			if p.Dark {
-				selBdAlpha = 0.34
-			}
-			selBd := p.AccentFill.Alpha(selBdAlpha)
 			row.Draw(func(pt *ui.Painter, r ui.Rect) {
 				if s.sidebarGlideActive {
 					return
 				}
-				pt.Shadow(r, 10.5, 0, 2, 8, 0, p.Shadow.Alpha(0.26))
-				pt.Fill(r, p.SidebarRowSelected, 10.5)
-				pt.Stroke(r, selBd, 10.5, 1)
+				paintLiquidActivePill(pt, r, radiusControl, p, 1)
 			})
 		}
 	}
-	row.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-		if selected && !s.sidebarGlideActive {
-			// Fallback static ribbon on initial frame before row bounds are captured.
-			rib := chrome.RibbonGrad
-			barH := max(float32(0), r.H-18)
-			if barH <= 0 {
-				return
-			}
-			pt.FillGradient(ui.Rect{X: r.X + 2.5, Y: r.Y + 9, W: 2.5, H: barH}, ui.LinearGradient{
-				Angle: 180,
-				Stops: []ui.GradientStop{
-					{Color: rib[0], At: 0},
-					{Color: rib[1], At: 0.58},
-					{Color: rib[2], At: 1},
-				},
-			}, 1.25)
-		}
-	})
+	_ = chrome
 
 	title := func() {
 		if s.titleGenInFlight[t.ID] {
@@ -914,8 +874,16 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 			stackedSubagentLogos(c, p, "sb-subs-"+t.ID, subs, 13, 3)
 		}
 		if t.TaskID != "" {
-			ui.Text(c, s.tr("Task")).FontSize(10).FontWeight(580).TextColor(p.Accent).
-				Padding(0, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
+			tagBg := ui.RGBA(255, 255, 255, 0.50)
+			tagBd := ui.RGBA(255, 255, 255, 0.74)
+			if p.Dark {
+				tagBg = ui.RGBA(255, 255, 255, 0.08)
+				tagBd = ui.RGBA(255, 255, 255, 0.14)
+			}
+			ui.Row(c).Height(16).Padding(0, 5.5).Radius(radiusBadge).Center().Shrink(0).
+				Background(tagBg).Border(1, tagBd).Children(func() {
+				ui.Text(c, s.tr("Task")).FontSize(9.5).FontWeight(580).TextColor(p.TextMuted).SingleLine()
+			})
 		}
 	}
 
@@ -976,14 +944,14 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 					tile.Size(30, 30).Radius(tileRad).Margin(0, 0).
 						Background(liveTint.Alpha(tileBgAlpha)).Border(1, liveTint.Alpha(tileBdAlpha))
 				} else {
-					tileBg := spec.Acc2.Alpha(0.09)
-					tileBd := ui.Transparent
-					if p.Spring && !p.Dark {
-						tileBg = p.Surface.Mix(spec.Acc2, 0.08)
-						tileBd = p.BorderSubtle
-					} else if p.Spring && p.Dark {
-						tileBg = ui.RGBA(255, 255, 255, 0.06).Mix(spec.Acc2, 0.10)
-						tileBd = ui.RGBA(255, 255, 255, 0.07)
+					tileBg := ui.RGBA(255, 255, 255, 0.52)
+					tileBd := ui.RGBA(255, 255, 255, 0.78)
+					if p.Mono && !p.Dark {
+						tileBg = ui.RGBA(255, 255, 255, 0.44)
+						tileBd = ui.RGBA(255, 255, 255, 0.68)
+					} else if p.Dark {
+						tileBg = ui.RGBA(255, 255, 255, 0.065)
+						tileBd = ui.RGBA(255, 255, 255, 0.11)
 					}
 					tile.Size(26, 26).Radius(tileRad).Margin(0, 2).
 						Background(tileBg).Border(1, tileBd)
@@ -1011,7 +979,10 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 					rad := r.W/2 + 0.5
 					arcPrim := p.RunAccent
 					arcSec := p.Primary
-					if p.Spring {
+					if p.Mono {
+						arcPrim = p.Text
+						arcSec = p.TextSubtle
+					} else if p.Spring {
 						arcSec = p.Accent2
 					} else if p.Nebula {
 						arcPrim = p.Primary

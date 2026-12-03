@@ -81,6 +81,12 @@ func resolveKubaiThemeColors(p palette, dark bool, phase orbPhase) kubaiMotionCo
 	// Active & Idle phases follow the active theme's signature color harmony.
 	var prim, sec ui.Color
 	switch {
+	case p.Mono && p.Dark:
+		prim = ui.Hex("#D4D4DA")
+		sec = ui.Hex("#8E8E96")
+	case p.Mono:
+		prim = ui.Hex("#2F2F33")
+		sec = ui.Hex("#6B6B73")
 	case p.Spring && p.Dark:
 		prim = p.Primary // #4AC2B2 firefly mint-teal
 		sec = p.Accent2  // #CBB27D warm champagne firefly gold

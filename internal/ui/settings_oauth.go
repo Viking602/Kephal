@@ -10,7 +10,6 @@ import (
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"kephal/internal/app"
-	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
 	"kephal/internal/ui/kubai"
 )
@@ -246,79 +245,4 @@ func (s *desktop) renderNativeOAuthJobBanner(c *ui.Context, p palette, keyPrefix
 			})
 		}
 	})
-}
-
-// renderUnloggedOfficialOAuthSection renders compact 1-click native OAuth login
-// cards for official CLI accounts that are not yet signed in (used in Add Provider
-// Step 1 and the Empty Welcome state so users can log in directly from Tab 10
-// without polluting the connected sidebar or Model Picker with unlogged-in CLIs).
-func (s *desktop) renderUnloggedOfficialOAuthSection(c *ui.Context, p palette, keyPrefix string, narrow bool) {
-	type oauthEntry struct {
-		rtID     string
-		title    string
-		logoSlug string
-		scope    string
-	}
-	synced := strings.Join(s.codexSyncedRuntimeNames(), " / ")
-	codexScope := s.tr("OpenAI Responses compatible (Codex)")
-	if synced != "" {
-		codexScope = fmt.Sprintf(s.tr("OpenAI Responses compatible (Codex / %s)"), synced)
-	}
-	candidates := []oauthEntry{
-		{rtID: "codex", title: "OpenAI (Codex)", logoSlug: "openai", scope: codexScope},
-		{rtID: "claude", title: "Claude Code", logoSlug: "claude", scope: s.tr("Claude Code client only")},
-		{rtID: "agy", title: "AGY", logoSlug: "agy", scope: s.tr("AGY client only")},
-		{rtID: "dim", title: "DimAgent", logoSlug: "dim", scope: s.tr("DimAgent client only")},
-	}
-
-	var pending []oauthEntry
-	for _, cand := range candidates {
-		if !s.isLoginAccountConnected(cand.rtID) || s.authJobs[cand.rtID].State == app.AuthRunning {
-			pending = append(pending, cand)
-		}
-	}
-	if len(pending) == 0 {
-		return
-	}
-
-	ui.Column(c.Key(keyPrefix+"-wrap")).FillWidth().Gap(8).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(0, 4).Children(func() {
-			ui.Text(c, s.tr("Official CLI OAuth login")).FontSize(12.5).FontWeight(630).TextColor(p.TextSubtle).SingleLine()
-			ui.Text(c, s.tr("Uses each agent's native OAuth flow")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-		})
-
-		cols := 2
-		if narrow {
-			cols = 1
-		}
-		for rowStart := 0; rowStart < len(pending); rowStart += cols {
-			rowEnd := min(rowStart+cols, len(pending))
-			ui.Row(c.Key(fmt.Sprintf("%s-row-%d", keyPrefix, rowStart))).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-				for _, item := range pending[rowStart:rowEnd] {
-					entry := item
-					avail := s.probes != nil && s.probes[entry.rtID].Available
-					connected := s.isLoginAccountConnected(entry.rtID)
-					ui.Column(c.Key(keyPrefix+"-card-"+entry.rtID)).Grow(1).Basis(0).MinWidth(0).Radius(12).Clip().
-						Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-						ui.Row(c).FillWidth().Padding(11, 13).Gap(10).AlignItems(ui.Center).Children(func() {
-							s.mpBrandTileNamed(c, p, entry.logoSlug, entry.title, 30, "")
-							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								ui.Text(c, entry.title).FontSize(13).FontWeight(630).TextColor(p.Text).SingleLine().Ellipsis("…")
-								ui.Text(c, entry.scope).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-							})
-							s.renderNativeOAuthActionButtons(c, p, keyPrefix+"-btn-"+entry.rtID, entry.rtID, connected, avail)
-						})
-						s.renderNativeOAuthJobBanner(c, p, keyPrefix+"-job-"+entry.rtID, entry.rtID)
-					})
-				}
-				for pad := rowEnd - rowStart; pad < cols; pad++ {
-					mpModelCardGridPlaceholder(c)
-				}
-			})
-		}
-	})
-}
-
-func (s *desktop) runtimeSupportsOfficialOAuthCard(rt string) bool {
-	return app.RuntimeSupportsNativeOAuth(rt) && domain.IsKnownRuntime(rt)
 }

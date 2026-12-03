@@ -504,30 +504,20 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 			_, wsFound := s.workspaceTarget(t, found)
 			showBottomToggle := found && !s.composingNew && s.workbench.mode == workbenchSessions
 			showRightToggle := wsFound
-			const dockSlotW float32 = 62
+			const dockSlotW float32 = 56
 			dockSlot := ui.Row(c.Key("hdr-dock-toggles-wrap")).
-				Width(dockSlotW).Height(28).AlignItems(ui.Center).Justify(ui.End).Shrink(0)
+				Width(dockSlotW).Height(28).Gap(4).AlignItems(ui.Center).Justify(ui.End).Shrink(0)
 			if showBottomToggle || showRightToggle {
-				ctrlBg := p.Surface
-				ctrlBorder := p.Border
-				if !p.Dark {
-					ctrlBorder = p.BorderSubtle
-				}
 				headerToggle := func(key, title, hk string, icon *ui.SVG, active bool, onClick func(ui.Element)) ui.Element {
-					btn := ui.ButtonBase(c.Key(key)).Label(title).Size(26, 22).Radius(6).Center().Shrink(0).
+					btn := ui.ButtonBase(c.Key(key)).Label(title).Size(26, 26).Radius(7).Center().Shrink(0).
 						Cursor(ui.CursorPointer).Transition(p.Transition)
-					icCol := p.IconMuted
-					if active {
-						btn.Background(p.SurfaceRaised).Border(1, p.Border)
+					icCol := p.TextMuted
+					if active || btn.Hovered() {
+						btn.Background(p.SurfaceHover)
 						icCol = p.Text
-					} else if btn.Hovered() {
-						btn.Background(p.SurfaceHover).Border(1, ui.Transparent)
-						icCol = p.Text
-					} else {
-						btn.Border(1, ui.Transparent)
 					}
 					btn.Children(func() {
-						ui.Icon(c, icon).FontSize(14).TextColor(icCol)
+						ui.Icon(c, icon).FontSize(15).TextColor(icCol)
 					}).OnClick(func() { onClick(btn) })
 					if !btn.Focused() {
 						overlay.Tooltip(c, btn, title, overlay.TooltipProps{Hotkey: hk})
@@ -535,21 +525,18 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 					return btn
 				}
 				dockSlot.Children(func() {
-					ui.Row(c).Height(28).Padding(0, 3).Gap(2).Radius(8).AlignItems(ui.Center).Shrink(0).
-						Background(ctrlBg).Border(1, ctrlBorder).Children(func() {
-						if showBottomToggle {
-							checksBtn := headerToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
-								s.markBottomDrawerTriggered(btn.FocusVisible(), true)
-								s.toggleTerminal(t)
-							})
-							s.consumeBottomDrawerRestoreTrigger(checksBtn)
-						}
-						if showRightToggle {
-							headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func(_ ui.Element) {
-								s.toggleWorkspacePanel()
-							})
-						}
-					})
+					if showBottomToggle {
+						checksBtn := headerToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
+							s.markBottomDrawerTriggered(btn.FocusVisible(), true)
+							s.toggleTerminal(t)
+						})
+						s.consumeBottomDrawerRestoreTrigger(checksBtn)
+					}
+					if showRightToggle {
+						headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func(_ ui.Element) {
+							s.toggleWorkspacePanel()
+						})
+					}
 				})
 			}
 		}
@@ -846,8 +833,8 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 			activeThreads, settledThreads = s.splitInboxThreads(query)
 		}
 
-		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(4, 10, 12, 10).Gap(6).Children(func() {
+		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().ScrollbarInsets(4, 0, 6, 0).Children(func() {
+			ui.Column(c).FillWidth().Padding(4, scrollbarGutter, 12, 10).Gap(6).Children(func() {
 				if len(s.snapshot.Projects) == 0 {
 					ui.Column(c).Padding(20, 14).Gap(10).Radius(12).AlignItems(ui.Center).
 						Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
@@ -1025,8 +1012,8 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 	trigger := ui.ButtonBase(c.Key("sidebar-filter-menu")).Label(s.tr("Filter threads by project")).
 		Cursor(ui.CursorPointer).Transition(p.Transition)
 	if isWide {
-		// Unified searchable project selector matching the 32px / Radius 9 control family.
-		trigger.FillWidth().Height(32).Padding(0, 9, 0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
+		// Unified searchable project selector matching the 32px / radiusControl (8px) control family.
+		trigger.FillWidth().Height(32).Padding(0, 9, 0, 10).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
 			Background(p.SidebarControl).Border(1, p.Border)
 		switch {
 		case s.filterMenuOpen:
@@ -1164,8 +1151,8 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 				}
 				showAllRow := q == "" || strings.Contains(strings.ToLower(s.tr("All projects")+" "+s.tr("Show all projects")+" all projects"), q)
 
-				ui.Scroll(c.Key("sidebar-filter-list")).MaxHeight(272).FillWidth().Children(func() {
-					listCol := ui.Column(c.Key("sidebar-filter-col")).FillWidth().Padding(5).Gap(1)
+				ui.Scroll(c.Key("sidebar-filter-list")).MaxHeight(272).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
+					listCol := ui.Column(c.Key("sidebar-filter-col")).FillWidth().Padding(5, scrollbarGutter, 5, 5).Gap(1)
 					totalRows := len(matched)
 					if showAllRow {
 						totalRows++
@@ -1522,7 +1509,7 @@ func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread
 
 		s.animatedDisclosureBody(c, sec, "settled-list", open, prog, func() {
 			ui.Box(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
-				ui.Scroll(c.Key("settled-scroll")).MaxHeight(220).FillWidth().Children(func() {
+				ui.Scroll(c.Key("settled-scroll")).MaxHeight(220).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 					ui.Column(c).FillWidth().Gap(1).Opacity(0.86).Children(func() {
 						for _, thread := range items {
 							s.settledRow(c, p, thread, now)
@@ -1550,11 +1537,9 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 		Gap(8).Radius(9).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 	switch {
 	case selected:
-		border := p.Border
-		if p.Dark {
-			border = p.BorderStrong
-		}
-		row.Background(p.SurfaceRaised).Border(1, border)
+		row.Background(ui.Transparent).Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
+			paintLiquidActivePill(pt, r, 9, p, 1)
+		})
 	case row.Hovered():
 		row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
 	default:
@@ -1582,7 +1567,16 @@ func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time
 
 	row.Children(func() {
 		spec := agentColors(t.Runtime, p.Dark)
-		ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(spec.Acc2.Alpha(0.09)).Children(func() {
+		settledTileBg := ui.RGBA(255, 255, 255, 0.48)
+		settledTileBd := ui.RGBA(255, 255, 255, 0.72)
+		if p.Mono && !p.Dark {
+			settledTileBg = ui.RGBA(255, 255, 255, 0.42)
+			settledTileBd = ui.RGBA(255, 255, 255, 0.66)
+		} else if p.Dark {
+			settledTileBg = ui.RGBA(255, 255, 255, 0.06)
+			settledTileBd = ui.RGBA(255, 255, 255, 0.10)
+		}
+		ui.Box(c).Size(22, 22).Radius(6.5).Center().Shrink(0).Margin(0, 1).Background(settledTileBg).Border(1, settledTileBd).Children(func() {
 			if hasBrandLogo(t.Runtime) {
 				runtimeLogoTinted(c, t.Runtime, 12, spec.LogoMono)
 				return
@@ -2194,8 +2188,8 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 						nebulaKbd(c, "Esc", p.TextMuted, p.BorderStrong)
 					})
 
-					ui.Scroll(c.Key("palette-list")).MaxHeight(360).FillWidth().Children(func() {
-						listCol := ui.Column(c.Key("palette-list-col")).Gap(2).Padding(6).FillWidth()
+					ui.Scroll(c.Key("palette-list")).MaxHeight(360).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
+						listCol := ui.Column(c.Key("palette-list-col")).Gap(2).Padding(6, scrollbarGutter, 6, 6).FillWidth()
 						var hlItems []menuHighlightItem
 						var selectedID, hoveredID string
 						var hlActive bool
@@ -2333,7 +2327,7 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 				return false
 			})
 
-			ui.Scroll(c.Key("palette-list")).MaxHeight(340).FillWidth().Children(func() {
+			ui.Scroll(c.Key("palette-list")).MaxHeight(340).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(4, 0, 4, 0).Children(func() {
 				listCol := ui.Column(c.Key("palette-list-col")).Gap(2).FillWidth()
 				var hlItems []menuHighlightItem
 				var selectedID, hoveredID string

@@ -505,7 +505,7 @@ func (s *desktop) reviewDialog(c *ui.Context, p palette) {
 					Variant: feedback.Soft,
 				})
 			}
-			ui.Scroll(c).MaxHeight(340).FillWidth().Children(func() {
+			ui.Scroll(c).MaxHeight(340).FillWidth().Padding(0, scrollbarGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 				ui.Column(c).Gap(8).FillWidth().Children(func() {
 					if len(review.Verdict.Findings) == 0 {
 						display.Empty(c, display.EmptyProps{

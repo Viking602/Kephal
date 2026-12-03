@@ -305,6 +305,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 
 		// User clicks the live work bar to inspect live steps on demand (flat Codex-style tool list, no ExploreGroup nesting).
 		v.expanded[workSegmentKey(runID, 0)] = true
+		tt.Frame()
 		tt.Advance(240 * time.Millisecond)
 
 		if !tt.HasText("已读取 order_service.go") || !tt.HasText("已对“CancelOrder”进行搜索") || !tt.HasText("已读取 payment_hook.go") {
@@ -327,6 +328,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		}
 		// Clicking a failed step opens its flat borderless inspector on demand.
 		v.expanded["a/fail"] = true
+		tt.Frame()
 		tt.Advance(220 * time.Millisecond)
 		if !tt.HasText("order_test.go:142: expected status=cancelled, got paid") {
 			t.Fatalf("expected failed step output when user clicks to expand, texts=%v", tt.Texts())

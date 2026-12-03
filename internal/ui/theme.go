@@ -22,6 +22,7 @@ type themePreset struct {
 var themePresets = []themePreset{
 	{ID: "spring-missive", Name: "FireFly", Swatch: "#24B3A2"},
 	{ID: "nebula", Name: "Nebula Glass", Swatch: "#8b5cf6"},
+	{ID: "graphite", Name: "Graphite", Swatch: "#2F2F2F"},
 }
 
 func isValidThemePreset(id string) bool {
@@ -37,6 +38,7 @@ type palette struct {
 	Dark   bool
 	Nebula bool
 	Spring bool
+	Mono   bool
 
 	Canvas        ui.Color
 	Bg2           ui.Color
@@ -156,6 +158,10 @@ var (
 
 func textSelectionColor(p palette) ui.Color {
 	switch {
+	case p.Mono && p.Dark:
+		return ui.RGBA(110, 146, 200, 0.28)
+	case p.Mono:
+		return ui.RGBA(56, 78, 112, 0.22)
 	case p.Nebula && !p.Spring && p.Dark:
 		return ui.RGBA(96, 165, 250, 0.34)
 	case p.Nebula && !p.Spring && !p.Dark:
@@ -167,6 +173,55 @@ func textSelectionColor(p palette) ui.Color {
 	}
 }
 
+const (
+	// Unified 4-tier concentric corner radius scale across all floating shells, cards, controls, and badges.
+	radiusShell   float32 = 14 // L0: Top command bar, floating sidebar/islands, Settings sheet, Model Picker, floating composer
+	radiusCard    float32 = 12 // L1: Settings section groups, model cards, provider hero cards, changed-files card
+	radiusControl float32 = 8  // L2: Buttons, search/text inputs, nav/session rows, filter/theme chips, preview tiles
+	radiusBadge   float32 = 6  // L3: 24x24 capability icon tiles, compact footer chips, micro badges
+
+	// Global scrollbar geometry (DIPs): a slender 4px pill centered inside an 8px hit track.
+	// While dragged, MyGo widens the thumb by +2px toward content (staying within the 8px track).
+	scrollbarThumbWidth float32 = 4
+	scrollbarTrackWidth float32 = 8
+	// Dedicated clearance between scrollable content and the container's scrollbar edge so
+	// overlay thumbs and their 8px hit track never cover cards, borders, switches, or buttons.
+	scrollbarGutter        float32 = 12
+	scrollbarCompactGutter float32 = 10
+)
+
+func themeScrollbarStyle(p palette) ui.ScrollbarStyle {
+	var thumb, hover, active ui.Color
+	switch {
+	case p.Dark:
+		thumb = ui.RGBA(255, 255, 255, 0.18)
+		hover = ui.RGBA(255, 255, 255, 0.34)
+		active = ui.RGBA(255, 255, 255, 0.52)
+	case p.Mono:
+		thumb = ui.RGBA(32, 32, 36, 0.22)
+		hover = ui.RGBA(32, 32, 36, 0.40)
+		active = ui.RGBA(32, 32, 36, 0.58)
+	case p.Spring:
+		thumb = ui.RGBA(48, 43, 36, 0.20)
+		hover = ui.RGBA(48, 43, 36, 0.38)
+		active = ui.RGBA(48, 43, 36, 0.56)
+	default:
+		thumb = ui.RGBA(34, 28, 66, 0.18)
+		hover = ui.RGBA(34, 28, 66, 0.36)
+		active = ui.RGBA(34, 28, 66, 0.54)
+	}
+	return ui.ScrollbarStyle{
+		TrackWidth: scrollbarTrackWidth,
+		ThumbWidth: scrollbarThumbWidth,
+		Radius:     scrollbarThumbWidth / 2,
+		MinLength:  28,
+		Track:      ui.Transparent,
+		Thumb:      thumb,
+		Hover:      hover,
+		Active:     active,
+	}
+}
+
 func applyThemeConfigDefaults(cfg *ltheme.Config, lp, dp palette, uiFont string) {
 	lt := cfg.Theme(false)
 	dt := cfg.Theme(true)
@@ -174,6 +229,14 @@ func applyThemeConfigDefaults(cfg *ltheme.Config, lp, dp palette, uiFont string)
 	dt.Font = uiFont
 	lt.Selection = textSelectionColor(lp)
 	dt.Selection = textSelectionColor(dp)
+	lightBar := themeScrollbarStyle(lp)
+	darkBar := themeScrollbarStyle(dp)
+	lt.Scrollbar = lightBar.Thumb
+	lt.ScrollbarWidth = lightBar.ThumbWidth
+	lt.ScrollbarStyle = lightBar
+	dt.Scrollbar = darkBar.Thumb
+	dt.ScrollbarWidth = darkBar.ThumbWidth
+	dt.ScrollbarStyle = darkBar
 }
 
 func initThemeConfigs() {
@@ -264,7 +327,12 @@ func lobeTokensFrom(p palette) ltheme.Tokens {
 		tk.Border = p.BorderStrong
 		tk.BorderSecondary = p.Border
 		tk.Split = p.BorderSubtle
-		if p.Spring {
+		if p.Mono {
+			tk.Fill = ui.RGBA(24, 24, 28, 0.068)
+			tk.FillSecondary = ui.RGBA(24, 24, 28, 0.045)
+			tk.FillTertiary = ui.RGBA(24, 24, 28, 0.028)
+			tk.FillQuaternary = ui.RGBA(24, 24, 28, 0.016)
+		} else if p.Spring {
 			tk.Fill = ui.RGBA(35, 41, 53, 0.095)
 			tk.FillSecondary = ui.RGBA(35, 41, 53, 0.06)
 			tk.FillTertiary = ui.RGBA(35, 41, 53, 0.038)
@@ -542,6 +610,56 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 			p.TerminalBg = ui.RGBA(6, 5, 16, 0.78)
 			p.TerminalFg = ui.Hex("#C9D3EE")
 			p.Shadow = ui.RGBA(0, 0, 0, 0.65)
+		case "graphite":
+			p.Nebula = true
+			p.Mono = true
+			p.Canvas = ui.Hex("#1E2026")
+			p.Bg2 = ui.Hex("#111317")
+			p.Toolbar = ui.Hex("#1B1D23")
+			p.ToolbarBorder = ui.RGBA(255, 255, 255, 0.12)
+			p.Sidebar = ui.Hex("#17191F")
+			p.SidebarBorder = ui.RGBA(255, 255, 255, 0.11)
+			p.SidebarControl = ui.RGBA(255, 255, 255, 0.065)
+			p.SidebarRowHover = ui.RGBA(255, 255, 255, 0.06)
+			p.SidebarRowSelected = ui.Hex("#282B33")
+			p.Surface = ui.Hex("#24272F")
+			p.SurfaceRaised = ui.Hex("#2C2F38")
+			p.PanelOpaque = ui.Hex("#22252C")
+			p.SurfaceHover = ui.Hex("#30343E")
+			p.SurfacePressed = ui.Hex("#353944")
+			p.Border = ui.RGBA(255, 255, 255, 0.105)
+			p.BorderSubtle = ui.RGBA(255, 255, 255, 0.062)
+			p.BorderStrong = ui.RGBA(255, 255, 255, 0.19)
+			p.Text = ui.Hex("#EFF1F5")
+			p.TextMuted = ui.Hex("#B6BCC7")
+			p.TextSubtle = ui.Hex("#A2A8B5")
+			p.MultiplierText = p.TextSubtle
+			p.IconMuted = ui.Hex("#9EA5B2")
+			p.Primary = ui.Hex("#EFF1F5")
+			p.PrimaryFill = ui.Hex("#E6E9EF")
+			p.PrimaryFg = ui.Hex("#16181D")
+			p.PrimaryHover = ui.Hex("#F7F8FA")
+			p.PrimaryPressed = ui.Hex("#D4D8E0")
+			p.Accent = ui.Hex("#D8DCE4")
+			p.AccentFill = ui.Hex("#BCC2CE")
+			p.AccentFg = ui.Hex("#15171C")
+			p.Accent2 = ui.Hex("#A5ACB8")
+			p.Accent2Fill = ui.Hex("#8B929F")
+			p.Warning = ui.Hex("#D6B66F")
+			p.WarningFill = ui.Hex("#C4A255")
+			p.Success = ui.Hex("#6EC6A2")
+			p.Danger = ui.Hex("#DB8D89")
+			p.Info = ui.Hex("#A6B7CC")
+			p.MessageSurface = ui.Hex("#2A2D36")
+			p.MessageBorder = ui.RGBA(255, 255, 255, 0.12)
+			p.CodeBg = ui.Hex("#16181D")
+			p.CodeBorder = ui.RGBA(255, 255, 255, 0.09)
+			p.TerminalBg = ui.Hex("#13151A")
+			p.TerminalFg = ui.Hex("#E7EAEF")
+			p.Shadow = ui.RGBA(0, 0, 0, 0.50)
+			p.UltraGrad = [3]ui.Color{ui.Hex("#78808F"), ui.Hex("#CBB073"), ui.Hex("#E5E8EE")}
+			p.FocusGrad = [3]ui.Color{ui.Hex("#7B8290"), ui.Hex("#D8DCE4"), ui.Hex("#585E6B")}
+			p.SendGrad = [2]ui.Color{ui.Hex("#383C46"), ui.Hex("#4F5563")}
 		}
 	} else {
 		p = palette{
@@ -691,6 +809,56 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 			p.TerminalBg = ui.RGBA(250, 249, 255, 0.92)
 			p.TerminalFg = ui.Hex("#16203B")
 			p.Shadow = ui.RGBA(60, 44, 130, 0.21)
+		case "graphite":
+			p.Nebula = true
+			p.Mono = true
+			p.Canvas = ui.Hex("#F6F7F9")
+			p.Bg2 = ui.Hex("#E4E7EC")
+			p.Toolbar = ui.Hex("#F3F5F8")
+			p.ToolbarBorder = ui.RGBA(255, 255, 255, 0.82)
+			p.Sidebar = ui.Hex("#F0F2F5")
+			p.SidebarBorder = ui.RGBA(255, 255, 255, 0.78)
+			p.SidebarControl = ui.RGBA(255, 255, 255, 0.68)
+			p.SidebarRowHover = ui.RGBA(255, 255, 255, 0.64)
+			p.SidebarRowSelected = ui.Hex("#FFFFFF")
+			p.Surface = ui.Hex("#EEF0F4")
+			p.SurfaceRaised = ui.Hex("#FFFFFF")
+			p.PanelOpaque = ui.Hex("#F5F6F9")
+			p.SurfaceHover = ui.Hex("#E6E9EF")
+			p.SurfacePressed = ui.Hex("#DCE0E8")
+			p.Border = ui.RGBA(22, 26, 34, 0.095)
+			p.BorderSubtle = ui.RGBA(22, 26, 34, 0.055)
+			p.BorderStrong = ui.RGBA(22, 26, 34, 0.165)
+			p.Text = ui.Hex("#181A1F")
+			p.TextMuted = ui.Hex("#383D46")
+			p.TextSubtle = ui.Hex("#474C56")
+			p.MultiplierText = p.TextSubtle
+			p.IconMuted = ui.Hex("#474D57")
+			p.Primary = ui.Hex("#1B1D22")
+			p.PrimaryFill = ui.Hex("#23262D")
+			p.PrimaryFg = ui.Hex("#F5F7FA")
+			p.PrimaryHover = ui.Hex("#30343D")
+			p.PrimaryPressed = ui.Hex("#14161A")
+			p.Accent = ui.Hex("#242830")
+			p.AccentFill = ui.Hex("#343944")
+			p.AccentFg = ui.Hex("#FFFFFF")
+			p.Accent2 = ui.Hex("#484E58")
+			p.Accent2Fill = ui.Hex("#636A76")
+			p.Warning = ui.Hex("#6D551F")
+			p.WarningFill = ui.Hex("#937532")
+			p.Success = ui.Hex("#225F48")
+			p.Danger = ui.Hex("#8B3F3C")
+			p.Info = ui.Hex("#344152")
+			p.MessageSurface = ui.Hex("#FFFFFF")
+			p.MessageBorder = ui.RGBA(255, 255, 255, 0.88)
+			p.CodeBg = ui.Hex("#F3F5F8")
+			p.CodeBorder = ui.RGBA(22, 26, 34, 0.08)
+			p.TerminalBg = ui.Hex("#1D1F24")
+			p.TerminalFg = ui.Hex("#E7EAEF")
+			p.Shadow = ui.RGBA(18, 24, 34, 0.09)
+			p.UltraGrad = [3]ui.Color{ui.Hex("#4A5362"), ui.Hex("#8C743E"), ui.Hex("#3B404B")}
+			p.FocusGrad = [3]ui.Color{ui.Hex("#333842"), ui.Hex("#78808E"), ui.Hex("#23262D")}
+			p.SendGrad = [2]ui.Color{ui.Hex("#202227"), ui.Hex("#333740")}
 		}
 	}
 
@@ -713,7 +881,23 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 	p.TerminalCursor = p.Accent
 
 	// V1 Breathing Trace (tool-calls-v3 §5.10) state & highlight tokens.
-	if p.Spring && !dark {
+	if p.Mono && !dark {
+		p.RunAccent = ui.Hex("#3B4554")
+		p.OkText = ui.Hex("#306A4F")
+		p.DiffAdd = ui.Hex("#306A4F")
+		p.DiffDel = ui.Hex("#944743")
+		p.FailAccent = ui.Hex("#944743")
+		p.WaitAccent = ui.Hex("#765D24")
+		p.HighlightBg = ui.RGBA(47, 47, 47, 0.09)
+	} else if p.Mono && dark {
+		p.RunAccent = ui.Hex("#A5B4C8")
+		p.OkText = ui.Hex("#6FBF9A")
+		p.DiffAdd = ui.Hex("#6FBF9A")
+		p.DiffDel = ui.Hex("#D88A86")
+		p.FailAccent = ui.Hex("#D88A86")
+		p.WaitAccent = ui.Hex("#D4B46A")
+		p.HighlightBg = ui.RGBA(255, 255, 255, 0.09)
+	} else if p.Spring && !dark {
 		p.RunAccent = ui.Hex("#117A6D")
 		p.OkText = ui.Hex("#0F7B5A")
 		p.DiffAdd = ui.Hex("#0F7B5A")
@@ -979,21 +1163,63 @@ type atelierChrome struct {
 }
 
 func resolveAtelierChrome(p palette) atelierChrome {
+	if p.Mono {
+		if p.Dark {
+			return atelierChrome{
+				TopbarBg:      p.Toolbar,
+				TopbarBorder:  ui.RGBA(255, 255, 255, 0.13),
+				SidebarBg:     p.Sidebar,
+				SidebarBorder: ui.RGBA(255, 255, 255, 0.12),
+				SidebarShadow: ui.RGBA(0, 0, 0, 0.40),
+				IslandBorder:  ui.RGBA(255, 255, 255, 0.12),
+				IslandShadow:  ui.RGBA(0, 0, 0, 0.42),
+				RightIslandBg: p.Canvas,
+				RightIslandBd: ui.RGBA(255, 255, 255, 0.12),
+				RightIslandSh: ui.RGBA(0, 0, 0, 0.40),
+				RailActiveBg:  ui.RGBA(255, 255, 255, 0.13),
+				RailActiveBd:  ui.RGBA(255, 255, 255, 0.22),
+				RailActiveFg:  p.Text,
+				BrandChipBg:   ui.RGBA(255, 255, 255, 0.08),
+				BrandChipBd:   ui.RGBA(255, 255, 255, 0.14),
+				BrandChipFg:   p.Text,
+				RibbonGrad:    [3]ui.Color{ui.Hex("#8F96A4"), ui.Hex("#D4D8E0"), ui.Hex("#7B8290")},
+			}
+		}
+		return atelierChrome{
+			TopbarBg:      p.Toolbar,
+			TopbarBorder:  ui.RGBA(255, 255, 255, 0.66),
+			SidebarBg:     p.Sidebar,
+			SidebarBorder: ui.RGBA(255, 255, 255, 0.62),
+			SidebarShadow: ui.RGBA(18, 24, 34, 0.085),
+			IslandBorder:  ui.RGBA(255, 255, 255, 0.68),
+			IslandShadow:  ui.RGBA(18, 24, 34, 0.09),
+			RightIslandBg: p.Canvas,
+			RightIslandBd: ui.RGBA(255, 255, 255, 0.66),
+			RightIslandSh: ui.RGBA(18, 24, 34, 0.085),
+			RailActiveBg:  ui.RGBA(255, 255, 255, 0.72),
+			RailActiveBd:  ui.RGBA(255, 255, 255, 0.90),
+			RailActiveFg:  p.Text,
+			BrandChipBg:   ui.RGBA(255, 255, 255, 0.45),
+			BrandChipBd:   ui.RGBA(255, 255, 255, 0.72),
+			BrandChipFg:   p.Text,
+			RibbonGrad:    [3]ui.Color{ui.Hex("#282C34"), ui.Hex("#5B6270"), ui.Hex("#363B46")},
+		}
+	}
 	if p.Spring {
 		if p.Dark {
 			return atelierChrome{
 				TopbarBg:      p.Toolbar,
-				TopbarBorder:  p.ToolbarBorder,
-				SidebarBg:     ui.RGBA(20, 26, 44, 0.84),
-				SidebarBorder: ui.RGBA(255, 255, 255, 0.095),
+				TopbarBorder:  ui.RGBA(255, 255, 255, 0.13),
+				SidebarBg:     ui.RGBA(20, 26, 44, 0.80),
+				SidebarBorder: ui.RGBA(255, 255, 255, 0.12),
 				SidebarShadow: ui.RGBA(0, 0, 0, 0.42),
-				IslandBorder:  ui.RGBA(255, 255, 255, 0.095),
+				IslandBorder:  ui.RGBA(255, 255, 255, 0.12),
 				IslandShadow:  ui.RGBA(0, 0, 0, 0.44),
 				RightIslandBg: ui.Hex("#161C2E"),
-				RightIslandBd: ui.RGBA(255, 255, 255, 0.11),
+				RightIslandBd: ui.RGBA(255, 255, 255, 0.12),
 				RightIslandSh: ui.RGBA(0, 0, 0, 0.42),
-				RailActiveBg:  ui.RGBA(36, 143, 131, 0.16),
-				RailActiveBd:  p.AccentFill.Alpha(0.32),
+				RailActiveBg:  ui.RGBA(36, 143, 131, 0.18),
+				RailActiveBd:  p.AccentFill.Alpha(0.34),
 				RailActiveFg:  p.Accent,
 				BrandChipBg:   ui.RGBA(203, 178, 125, 0.14),
 				BrandChipBd:   ui.RGBA(203, 178, 125, 0.26),
@@ -1002,18 +1228,18 @@ func resolveAtelierChrome(p palette) atelierChrome {
 			}
 		}
 		return atelierChrome{
-			TopbarBg:      p.Toolbar,
-			TopbarBorder:  p.ToolbarBorder,
-			SidebarBg:     ui.RGBA(251, 250, 245, 0.86),
-			SidebarBorder: p.Border,
-			SidebarShadow: ui.RGBA(36, 42, 53, 0.055),
-			IslandBorder:  p.Border,
-			IslandShadow:  ui.RGBA(36, 42, 53, 0.06),
-			RightIslandBg: p.SurfaceRaised,
-			RightIslandBd: p.Border,
-			RightIslandSh: p.Shadow.Alpha(0.45),
-			RailActiveBg:  ui.Hex("#FFFFFF"),
-			RailActiveBd:  p.AccentFill.Alpha(0.28),
+			TopbarBg:      ui.Hex("#F6F4EC"),
+			TopbarBorder:  ui.RGBA(255, 255, 255, 0.72),
+			SidebarBg:     ui.Hex("#F3F1E8"),
+			SidebarBorder: ui.RGBA(255, 255, 255, 0.68),
+			SidebarShadow: ui.RGBA(36, 42, 53, 0.08),
+			IslandBorder:  ui.RGBA(255, 255, 255, 0.74),
+			IslandShadow:  ui.RGBA(36, 42, 53, 0.085),
+			RightIslandBg: ui.Hex("#FBF9F4"),
+			RightIslandBd: ui.RGBA(255, 255, 255, 0.72),
+			RightIslandSh: ui.RGBA(36, 42, 53, 0.08),
+			RailActiveBg:  ui.RGBA(255, 255, 255, 0.78),
+			RailActiveBd:  ui.RGBA(255, 255, 255, 0.92),
 			RailActiveFg:  p.Primary,
 			BrandChipBg:   ui.Hex("#F5E8CA"),
 			BrandChipBd:   ui.Hex("#D8B874").Alpha(0.65),
@@ -1025,15 +1251,15 @@ func resolveAtelierChrome(p palette) atelierChrome {
 	if p.Nebula {
 		if p.Dark {
 			return atelierChrome{
-				TopbarBg:      ui.RGBA(17, 14, 36, 0.46),
-				TopbarBorder:  ui.RGBA(255, 255, 255, 0.10),
-				SidebarBg:     ui.RGBA(20, 16, 44, 0.74),
-				SidebarBorder: ui.RGBA(255, 255, 255, 0.11),
+				TopbarBg:      ui.Hex("#161230"),
+				TopbarBorder:  ui.RGBA(255, 255, 255, 0.13),
+				SidebarBg:     ui.Hex("#15112E"),
+				SidebarBorder: ui.RGBA(255, 255, 255, 0.12),
 				SidebarShadow: ui.RGBA(0, 0, 0, 0.44),
-				IslandBorder:  ui.RGBA(255, 255, 255, 0.10),
+				IslandBorder:  ui.RGBA(255, 255, 255, 0.12),
 				IslandShadow:  ui.RGBA(0, 0, 0, 0.46),
-				RightIslandBg: ui.RGBA(20, 16, 44, 0.86),
-				RightIslandBd: ui.RGBA(255, 255, 255, 0.11),
+				RightIslandBg: ui.Hex("#181434"),
+				RightIslandBd: ui.RGBA(255, 255, 255, 0.12),
 				RightIslandSh: ui.RGBA(0, 0, 0, 0.44),
 				RailActiveBg:  ui.RGBA(139, 92, 246, 0.22),
 				RailActiveBd:  p.PrimaryFill.Alpha(0.42),
@@ -1045,18 +1271,18 @@ func resolveAtelierChrome(p palette) atelierChrome {
 			}
 		}
 		return atelierChrome{
-			TopbarBg:      ui.RGBA(255, 255, 255, 0.54),
-			TopbarBorder:  ui.RGBA(76, 56, 150, 0.10),
-			SidebarBg:     ui.RGBA(255, 255, 255, 0.74),
-			SidebarBorder: ui.RGBA(76, 56, 150, 0.11),
-			SidebarShadow: ui.RGBA(109, 40, 217, 0.08),
-			IslandBorder:  ui.RGBA(76, 56, 150, 0.11),
-			IslandShadow:  ui.RGBA(109, 40, 217, 0.075),
-			RightIslandBg: ui.RGBA(255, 255, 255, 0.88),
-			RightIslandBd: ui.RGBA(76, 56, 150, 0.11),
-			RightIslandSh: ui.RGBA(109, 40, 217, 0.08),
-			RailActiveBg:  ui.Hex("#FFFFFF"),
-			RailActiveBd:  ui.RGBA(124, 58, 237, 0.26),
+			TopbarBg:      ui.Hex("#F3F0FC"),
+			TopbarBorder:  ui.RGBA(255, 255, 255, 0.72),
+			SidebarBg:     ui.Hex("#F1EEFB"),
+			SidebarBorder: ui.RGBA(255, 255, 255, 0.68),
+			SidebarShadow: ui.RGBA(68, 44, 152, 0.085),
+			IslandBorder:  ui.RGBA(255, 255, 255, 0.74),
+			IslandShadow:  ui.RGBA(68, 44, 152, 0.09),
+			RightIslandBg: ui.Hex("#F7F5FD"),
+			RightIslandBd: ui.RGBA(255, 255, 255, 0.72),
+			RightIslandSh: ui.RGBA(68, 44, 152, 0.085),
+			RailActiveBg:  ui.RGBA(255, 255, 255, 0.78),
+			RailActiveBd:  ui.RGBA(255, 255, 255, 0.92),
 			RailActiveFg:  p.Primary,
 			BrandChipBg:   ui.RGBA(124, 58, 237, 0.12),
 			BrandChipBd:   ui.RGBA(124, 58, 237, 0.26),
@@ -1114,6 +1340,10 @@ func resolveAtelierChrome(p palette) atelierChrome {
 // clarity-scaled frosted veil while strictly preserving EVERY theme's signature linear
 // and radial gradients on top.
 func drawThemeBackdropRounded(pt *ui.Painter, r ui.Rect, p palette, radius float32) {
+	if p.Mono {
+		drawMonoBackdropWithPalette(pt, r, p, radius)
+		return
+	}
 	if p.Spring {
 		drawSpringBackdropWithPalette(pt, r, p, radius)
 		return
@@ -1123,6 +1353,63 @@ func drawThemeBackdropRounded(pt *ui.Painter, r ui.Rect, p palette, radius float
 		return
 	}
 	drawPresetBackdropRounded(pt, r, p, radius)
+}
+
+func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius float32) {
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	from, to := ui.Hex("#E9ECF0"), ui.Hex("#DFE3EA")
+	if p.Dark {
+		from, to = ui.Hex("#16181D"), ui.Hex("#0D0F13")
+	}
+	pt.FillGradient(r, ui.LinearGradient{From: from, To: to, Angle: 138}, radius)
+	if p.hasWallpaper() && !pt.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
+		drawWallpaperLayer(pt, r, p, radius)
+		washA := wallpaperThemeWashAlpha(p.Dark, p.GlassLevel)
+		pt.FillGradient(r, ui.LinearGradient{
+			From:  from.Alpha(washA),
+			To:    to.Alpha(washA),
+			Angle: 138,
+		}, radius)
+	}
+	// Studio directional lighting over brushed anodized aluminum/obsidian so translucent
+	// Liquid Glass panes pick up cohesive luminous depth without any chromatic distraction.
+	if p.Dark {
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 0.10, Y: 0.03},
+			Radius: max(r.W*0.52, 440),
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(255, 255, 255, 0.055), At: 0},
+				{Color: ui.RGBA(255, 255, 255, 0), At: 0.72},
+			},
+		}, radius)
+		pt.FillRadialGradient(r, ui.RadialGradient{
+			Center: ui.Point{X: 0.90, Y: 0.92},
+			Radius: max(r.W*0.48, 400),
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(176, 194, 210, 0.038), At: 0},
+				{Color: ui.RGBA(176, 194, 210, 0), At: 0.72},
+			},
+		}, radius)
+		return
+	}
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.10, Y: 0.03},
+		Radius: max(r.W*0.56, 480),
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(255, 255, 255, 0.52), At: 0},
+			{Color: ui.RGBA(255, 255, 255, 0), At: 0.74},
+		},
+	}, radius)
+	pt.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.88, Y: 0.90},
+		Radius: max(r.W*0.50, 420),
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(232, 238, 245, 0.36), At: 0},
+			{Color: ui.RGBA(232, 238, 245, 0), At: 0.72},
+		},
+	}, radius)
 }
 
 func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius float32) {
@@ -1359,7 +1646,9 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		// eliminates 60–120M texture taps/frame and preserves GPU partial redraw while
 		// scrolling or animating active-run spinners inside atelier-main-island.
 		tintA := wallpaperIslandTintAlpha(p, p.GlassLevel)
-		if p.Spring {
+		if p.Mono {
+			pt.Fill(r, p.Canvas.Alpha(tintA), radius)
+		} else if p.Spring {
 			if p.Dark {
 				pt.Fill(r, ui.Hex("#171E32").Alpha(tintA), radius)
 				pt.FillRadialGradient(r, ui.RadialGradient{
@@ -1448,13 +1737,102 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		paintGlassOpticalSheen(pt, r, radii, scaleGlassSheen(sheen.Alpha(0.65), p.GlassLevel), scaleGlassSheen(spec.Alpha(0.75), p.GlassLevel))
 		return
 	}
+	if p.Mono {
+		if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
+			pt.Fill(r, p.Canvas, radius)
+			return
+		}
+		tintA := float32(0.76)
+		if p.Dark {
+			tintA = 0.80
+		}
+		tintA = scaleGlassTint(tintA, p.GlassLevel)
+		pt.Fill(r, p.Canvas.Alpha(tintA), radius)
+		// Subtle internal studio frost reflection + crisp top-left glass bevel so the main
+		// stage island shares one single translucent quartz-glass material with sidebar & topbar.
+		if p.Dark {
+			pt.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: 0.08, Y: 0.04},
+				Radius: max(r.W*0.48, 360),
+				Stops: []ui.GradientStop{
+					{Color: ui.RGBA(255, 255, 255, 0.032), At: 0},
+					{Color: ui.RGBA(255, 255, 255, 0), At: 0.74},
+				},
+			}, radius)
+		} else {
+			pt.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: 0.08, Y: 0.04},
+				Radius: max(r.W*0.52, 400),
+				Stops: []ui.GradientStop{
+					{Color: ui.RGBA(255, 255, 255, 0.22), At: 0},
+					{Color: ui.RGBA(255, 255, 255, 0), At: 0.74},
+				},
+			}, radius)
+		}
+		paintLiquidGlassBevel(pt, r, radius, p, false)
+		return
+	}
 	if p.Spring {
-		drawSpringIslandBg(pt, r, p.Dark, radius)
+		if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
+			drawSpringIslandBg(pt, r, p.Dark, radius)
+			return
+		}
+		tintA := scaleGlassTint(0.80, p.GlassLevel)
+		if p.Dark {
+			tintA = scaleGlassTint(0.82, p.GlassLevel)
+			pt.Fill(r, ui.Hex("#171E32").Alpha(tintA), radius)
+			pt.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: 0.94, Y: 0.94},
+				Radius: max(r.W*0.44, 360),
+				Stops: []ui.GradientStop{
+					{Color: ui.Hex("#6F7EE8").Alpha(0.13), At: 0},
+					{Color: ui.Hex("#E48BA4").Alpha(0.075), At: 0.45},
+					{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
+				},
+			}, radius)
+			pt.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: 0.08, Y: 0.04},
+				Radius: max(r.W*0.38, 300),
+				Stops: []ui.GradientStop{
+					{Color: ui.Hex("#29B2A1").Alpha(0.11), At: 0},
+					{Color: ui.Hex("#29B2A1").Alpha(0), At: 0.68},
+				},
+			}, radius)
+		} else {
+			pt.Fill(r, ui.Hex("#FCFBF8").Alpha(tintA), radius)
+			pt.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: 0.94, Y: 0.94},
+				Radius: max(r.W*0.48, 420),
+				Stops: []ui.GradientStop{
+					{Color: ui.Hex("#7484EC").Alpha(0.095), At: 0},
+					{Color: ui.Hex("#E78FA8").Alpha(0.06), At: 0.44},
+					{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
+				},
+			}, radius)
+			pt.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: 0.08, Y: 0.04},
+				Radius: max(r.W*0.42, 340),
+				Stops: []ui.GradientStop{
+					{Color: ui.Hex("#52DEC9").Alpha(0.09), At: 0},
+					{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.70},
+				},
+			}, radius)
+		}
+		paintLiquidGlassBevel(pt, r, radius, p, false)
 		return
 	}
 	if p.Nebula {
+		if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
+			if p.Dark {
+				pt.Fill(r, ui.RGB(18, 15, 40), radius)
+			} else {
+				pt.Fill(r, ui.Hex("#F7F5FD"), radius)
+			}
+			return
+		}
 		if p.Dark {
-			pt.Fill(r, ui.RGBA(18, 15, 40, 0.80), radius)
+			tintA := scaleGlassTint(0.80, p.GlassLevel)
+			pt.Fill(r, ui.RGB(18, 15, 40).Alpha(tintA), radius)
 			pt.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: 0.92, Y: 0.92},
 				Radius: max(r.W*0.44, 360),
@@ -1471,14 +1849,16 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 					{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.70},
 				},
 			}, radius)
+			paintLiquidGlassBevel(pt, r, radius, p, false)
 			return
 		}
-		pt.Fill(r, ui.RGBA(255, 255, 255, 0.82), radius)
+		tintA := scaleGlassTint(0.78, p.GlassLevel)
+		pt.Fill(r, ui.RGB(255, 255, 255).Alpha(tintA), radius)
 		pt.FillRadialGradient(r, ui.RadialGradient{
 			Center: ui.Point{X: 0.94, Y: 0.94},
 			Radius: max(r.W*0.44, 380),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#A5F3FC").Alpha(0.16), At: 0},
+				{Color: ui.Hex("#A5F3FC").Alpha(0.14), At: 0},
 				{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.72},
 			},
 		}, radius)
@@ -1486,10 +1866,11 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 			Center: ui.Point{X: 0.08, Y: 0.04},
 			Radius: max(r.W*0.38, 320),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#C4B5FD").Alpha(0.14), At: 0},
+				{Color: ui.Hex("#C4B5FD").Alpha(0.13), At: 0},
 				{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.70},
 			},
 		}, radius)
+		paintLiquidGlassBevel(pt, r, radius, p, false)
 		return
 	}
 	if p.Dark {

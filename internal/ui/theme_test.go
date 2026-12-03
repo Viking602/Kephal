@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"kephal/internal/domain"
 
@@ -154,6 +155,172 @@ func TestSpringMissiveThemeTokensAndContrast(t *testing.T) {
 		if cr < tc.min {
 			t.Errorf("spring-missive light %s (#%02X%02X%02X) contrast against PanelOpaque = %.2f:1, want >= %.1f:1",
 				tc.name, tc.col.R, tc.col.G, tc.col.B, cr, tc.min)
+		}
+	}
+}
+
+func TestGraphiteMonoThemeTokensContrastAndVisuals(t *testing.T) {
+	if !isValidThemePreset("graphite") {
+		t.Fatal("graphite must be registered as a valid theme preset")
+	}
+	light := resolvePalette("graphite", false, ui.Preferences{})
+	dark := resolvePalette("graphite", true, ui.Preferences{})
+
+	if !light.Mono || !light.Nebula || light.Spring || !dark.Mono || !dark.Nebula || dark.Spring {
+		t.Fatalf("graphite preset flags mismatch: light=(Mono:%v Nebula:%v Spring:%v) dark=(Mono:%v Nebula:%v Spring:%v)",
+			light.Mono, light.Nebula, light.Spring, dark.Mono, dark.Nebula, dark.Spring)
+	}
+	if light.PanelOpaque.A != 255 || dark.PanelOpaque.A != 255 {
+		t.Fatalf("graphite PanelOpaque must be strictly opaque: light=%+v dark=%+v", light.PanelOpaque, dark.PanelOpaque)
+	}
+
+	checkContrast := func(mode string, pal palette, bgName string, bg ui.Color) {
+		t.Helper()
+		for _, tc := range []struct {
+			name string
+			col  ui.Color
+			min  float64
+		}{
+			{"Text", pal.Text, 4.5},
+			{"TextMuted", pal.TextMuted, 4.5},
+			{"TextSubtle", pal.TextSubtle, 4.5},
+			{"Primary", pal.Primary, 4.5},
+			{"Accent", pal.Accent, 4.5},
+			{"Accent2", pal.Accent2, 4.5},
+			{"Warning", pal.Warning, 4.5},
+			{"Success", pal.Success, 4.5},
+			{"Danger", pal.Danger, 4.5},
+			{"Info", pal.Info, 4.5},
+		} {
+			cr := contrastRatio(tc.col, bg)
+			if cr < tc.min {
+				t.Errorf("graphite %s %s (#%02X%02X%02X) contrast against %s (#%02X%02X%02X) = %.2f:1, want >= %.1f:1",
+					mode, tc.name, tc.col.R, tc.col.G, tc.col.B, bgName, bg.R, bg.G, bg.B, cr, tc.min)
+			}
+		}
+	}
+	checkContrast("light", light, "PanelOpaque", light.PanelOpaque)
+	checkContrast("light", light, "Canvas", light.Canvas)
+	checkContrast("dark", dark, "PanelOpaque", dark.PanelOpaque)
+	checkContrast("dark", dark, "Canvas", dark.Canvas)
+
+	// Render full workbench, collapsed obsidian rail, Model Picker Liquid Glass popover,
+	// and Settings > Appearance in both Light & Dark.
+	for _, appearance := range []string{"light", "dark"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Theme = "graphite"
+			s.prefs.Appearance = appearance
+			s.prefs.ShowWorkspace = true
+			s.prefs.ShowChecks = false
+			s.snapshot.Approvals = nil
+			s.snapshot.Runs = nil
+			s.snapshot.Threads[0].Branch = "main"
+
+			tt := ui.NewTester(s.view, 1440, 900)
+			tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			tt.Frame()
+			tt.Advance(320 * time.Millisecond)
+			saveShotIfRequested(t, "theme-graphite-workbench-"+appearance, tt.Image())
+
+			// Collapsed 48px Minimal Rail (anodized obsidian monolith in Light mode).
+			s.prefs.SidebarHidden = true
+			tt.Frame()
+			tt.Advance(320 * time.Millisecond)
+			saveShotIfRequested(t, "theme-graphite-rail-"+appearance, tt.Image())
+			s.prefs.SidebarHidden = false
+			tt.Frame()
+			tt.Advance(320 * time.Millisecond)
+
+			// Open Cindy Model Picker Liquid Glass popover over the workbench via real trigger click.
+			tt.Click("GPT-6.2-Sol")
+			tt.Frame()
+			tt.Advance(260 * time.Millisecond)
+			if !tt.HasText("Claude Opus 5.5") {
+				t.Fatalf("Graphite %s model picker did not open on click; texts=%v", appearance, tt.Texts())
+			}
+			saveShotIfRequested(t, "theme-graphite-picker-"+appearance, tt.Image())
+			s.modelPopOpen = false
+			tt.Frame()
+
+			// Also verify Settings -> Appearance displays the Graphite theme chip and switches cleanly.
+			s.openSettings(0, "")
+			tt.Frame()
+			tt.Advance(260 * time.Millisecond)
+			if !tt.HasText("Graphite") {
+				t.Fatalf("Settings -> Appearance missing Graphite theme swatch; texts=%v", tt.Texts())
+			}
+			saveShotIfRequested(t, "theme-graphite-settings-"+appearance, tt.Image())
+
+			// Also capture Settings -> Model Providers in Graphite so brightness & concentric radii are verified.
+			s.openSettings(10, "")
+			tt.Frame()
+			tt.Advance(260 * time.Millisecond)
+			saveShotIfRequested(t, "theme-graphite-models-"+appearance, tt.Image())
+		})
+	}
+}
+
+func TestAllThemesSculptedLiquidGlassVisualParity(t *testing.T) {
+	cases := []struct {
+		id     string
+		prefix string
+		name   string
+	}{
+		{id: "spring-missive", prefix: "spring", name: "FireFly"},
+		{id: "nebula", prefix: "nebula", name: "Nebula Glass"},
+	}
+	for _, tc := range cases {
+		for _, appearance := range []string{"light", "dark"} {
+			t.Run(tc.prefix+"-"+appearance, func(t *testing.T) {
+				s := demoDesktop()
+				s.prefs.Theme = tc.id
+				s.prefs.Appearance = appearance
+				s.prefs.ShowWorkspace = true
+				s.prefs.ShowChecks = false
+				s.snapshot.Approvals = nil
+				s.snapshot.Runs = nil
+				s.snapshot.Threads[0].Branch = "main"
+
+				tt := ui.NewTester(s.view, 1440, 900)
+				tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+				tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+				tt.Frame()
+				tt.Frame()
+				tt.Advance(320 * time.Millisecond)
+				saveShotIfRequested(t, "theme-"+tc.prefix+"-workbench-"+appearance, tt.Image())
+
+				// Collapsed 48px Minimal Rail (themed deep monolith inner pill in Light mode).
+				s.prefs.SidebarHidden = true
+				tt.Frame()
+				tt.Advance(320 * time.Millisecond)
+				saveShotIfRequested(t, "theme-"+tc.prefix+"-rail-"+appearance, tt.Image())
+				s.prefs.SidebarHidden = false
+				tt.Frame()
+				tt.Advance(320 * time.Millisecond)
+
+				// Open Cindy Model Picker Liquid Glass popover via real trigger click.
+				tt.Click("GPT-6.2-Sol")
+				tt.Frame()
+				tt.Advance(260 * time.Millisecond)
+				if !tt.HasText("Claude Opus 5.5") {
+					t.Fatalf("%s %s model picker did not open on click; texts=%v", tc.name, appearance, tt.Texts())
+				}
+				saveShotIfRequested(t, "theme-"+tc.prefix+"-picker-"+appearance, tt.Image())
+				s.modelPopOpen = false
+				tt.Frame()
+
+				// Open Settings -> Appearance and verify all themes render cleanly.
+				s.openSettings(0, "")
+				tt.Frame()
+				tt.Advance(260 * time.Millisecond)
+				if !tt.HasText(tc.name) {
+					t.Fatalf("%s %s Settings -> Appearance missing theme swatch; texts=%v", tc.name, appearance, tt.Texts())
+				}
+				saveShotIfRequested(t, "theme-"+tc.prefix+"-settings-"+appearance, tt.Image())
+			})
 		}
 	}
 }

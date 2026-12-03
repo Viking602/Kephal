@@ -205,7 +205,7 @@ func (s *desktop) composerAnnotationsStrip(c *ui.Context, p palette, t domain.Th
 						})
 					})
 
-					ui.Scroll(c.Key("composer-ann-scroll-"+threadID)).FillWidth().MaxHeight(260).Children(func() {
+					ui.Scroll(c.Key("composer-ann-scroll-"+threadID)).FillWidth().MaxHeight(260).Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 						ui.Column(c).FillWidth().Gap(8).Children(func() {
 							for i := range v.annotations {
 								annID := v.annotations[i].ID

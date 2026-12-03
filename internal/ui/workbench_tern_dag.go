@@ -1131,7 +1131,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 												s.pickProject()
 											})
 										})
-										ui.Scroll(c.Key("cli-proj-pop-scroll")).MaxHeight(240).FillWidth().Children(func() {
+										ui.Scroll(c.Key("cli-proj-pop-scroll")).MaxHeight(240).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 											ui.Column(c).FillWidth().Gap(2).Children(func() {
 												for _, pr := range s.sortedVisibleProjects() {
 													item := pr
@@ -1447,7 +1447,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 				hdr = "选择托管启动终端程序"
 			}
 			ui.Text(c, hdr).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-			ui.Scroll(c.Key("cli-host-pop-scroll")).MaxHeight(250).FillWidth().Children(func() {
+			ui.Scroll(c.Key("cli-host-pop-scroll")).MaxHeight(250).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
 					for _, hOpt := range s.cliTerm.caps.Hosts {
 						h := hOpt
@@ -1545,7 +1545,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 				hdr = "选择终端启动 Shell"
 			}
 			ui.Text(c, hdr).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-			ui.Scroll(c.Key("cli-shell-pop-scroll")).MaxHeight(250).FillWidth().Children(func() {
+			ui.Scroll(c.Key("cli-shell-pop-scroll")).MaxHeight(250).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
 					for _, shOpt := range s.cliTerm.caps.Shells {
 						sh := shOpt

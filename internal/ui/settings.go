@@ -190,7 +190,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	winW, winH := c.Size()
 	reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 
-	scrimBg := ui.RGBA(24, 28, 42, 0.14)
+	scrimBg := ui.RGBA(24, 30, 44, 0.055)
 	if p.Dark {
 		scrimBg = ui.RGBA(4, 6, 14, 0.30)
 	}
@@ -200,13 +200,15 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 		} else if p.Dark {
 			scrimBg = ui.RGBA(0, 0, 0, 0.56)
 		} else {
-			scrimBg = ui.RGBA(0, 0, 0, 0.36)
+			scrimBg = ui.RGBA(0, 0, 0, 0.24)
 		}
 	}
 
 	sheetBg := p.Canvas
 	if p.Dark {
 		sheetBg = p.PanelOpaque
+	} else if p.Mono {
+		sheetBg = ui.Hex("#F8F9FB")
 	}
 	sheetBorder := liquidGlassBorder(p)
 
@@ -219,14 +221,14 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 	bottomInset := clampF32(winH*0.032, 20, 40)
 	modalW := max(winW-2*sideInset, 720)
 	modalH := max(winH-topInset-bottomInset, 500)
-	sheetRadius := float32(18)
+	sheetRadius := radiusShell
 	if narrow {
 		topInset = max(bar.Height, 14)
 		sideInset = 10
 		bottomInset = 14
 		modalW = max(winW-2*sideInset, 320)
 		modalH = max(winH-topInset-bottomInset, 420)
-		sheetRadius = 16
+		sheetRadius = radiusShell
 	}
 	navW := clampF32(modalW*0.18, 212, 256)
 
@@ -385,7 +387,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 
 func (s *desktop) settingsBackButton(c *ui.Context, p palette, withLabel bool) {
 	back := ui.ButtonBase(c.Key("close-settings")).Label(s.tr("Back to workbench")).
-		Height(28).Radius(7).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+		Height(28).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if withLabel {
 		back.Padding(0, 8, 0, 6).Gap(6)
 	} else {
@@ -404,7 +406,7 @@ func (s *desktop) settingsBackButton(c *ui.Context, p palette, withLabel bool) {
 
 func (s *desktop) settingsCloseButton(c *ui.Context, p palette) {
 	closeBtn := ui.ButtonBase(c.Key("close-settings-x")).Label(s.tr("Back to workbench")).
-		Height(28).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
+		Height(28).Padding(0, 8).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 		Cursor(ui.CursorPointer).Transition(p.Transition)
 	if closeBtn.Hovered() {
 		closeBtn.Background(settingsGlassHoverBg(p))
@@ -420,13 +422,16 @@ func (s *desktop) settingsCloseButton(c *ui.Context, p palette) {
 // (e.g. rgba(255,255,255,0.05)), so using it directly with higher tint alpha would
 // brighten cards toward white; lifting p.PanelOpaque slightly preserves dark contrast.
 func settingsSurfaceBase(p palette) ui.Color {
+	if !p.Dark {
+		if p.SurfaceRaised.A >= 200 {
+			return p.SurfaceRaised
+		}
+		return ui.Hex("#FFFFFF")
+	}
 	if p.Surface.A >= 200 {
 		return p.Surface
 	}
-	if p.Dark {
-		return frostedOpaqueFallback(p.PanelOpaque).Mix(ui.Hex("#FFFFFF"), 0.06)
-	}
-	return frostedOpaqueFallback(p.PanelOpaque)
+	return frostedOpaqueFallback(p.PanelOpaque).Mix(ui.Hex("#FFFFFF"), 0.06)
 }
 
 func settingsRailBase(p palette) ui.Color {
@@ -509,9 +514,12 @@ func settingsGlassTrackBg(p palette) ui.Color {
 
 func settingsGlassActivePillBg(p palette) ui.Color {
 	if p.Dark {
+		if p.Mono {
+			return ui.RGBA(255, 255, 255, 0.13)
+		}
 		return p.AccentSurface
 	}
-	return ui.Hex("#FFFFFF").Alpha(scaleGlassTint(0.84, p.GlassLevel))
+	return ui.RGBA(255, 255, 255, scaleGlassTint(0.76, p.GlassLevel))
 }
 
 // settingsGlassButton renders a cohesive translucent frosted-glass button or capsule
@@ -524,11 +532,10 @@ func settingsGlassButton(
 	pill, loading, disabled bool,
 	onClick func(),
 ) ui.Element {
-	rad := float32(8)
+	rad := radiusControl
 	padX := float32(10)
 	if pill {
-		rad = 999
-		padX = 12
+		padX = 11
 	}
 	reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
@@ -584,6 +591,10 @@ func settingsGlassSegmented(c *ui.Context, p palette, keyPrefix string, labels [
 			return
 		}
 		rad := min(pr.W, pr.H) * 0.5
+		if p.Nebula {
+			paintLiquidActivePill(pt, pr, rad, p, alpha)
+			return
+		}
 		if !p.Dark {
 			pt.Shadow(pr, rad, 0, 1, 4, 0, scaleColorAlpha(p.PrimaryFill.Alpha(0.08), alpha))
 		}
@@ -695,18 +706,12 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 			if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
 				return
 			}
-			rad := min(float32(9), min(pr.W, pr.H)*0.5)
-			switch {
-			case p.Nebula && !p.Dark:
-				pt.Shadow(pr, rad, 0, 2, 8, 0, scaleColorAlpha(p.PrimaryFill.Alpha(0.10), alpha))
-				pt.Fill(pr, scaleColorAlpha(ui.Hex("#FFFFFF").Alpha(scaleGlassTint(0.76, p.GlassLevel)), alpha), rad)
-				pt.Stroke(pr, scaleColorAlpha(p.Accent.Alpha(0.28), alpha), rad, 1)
-			case p.Nebula:
-				pt.Fill(pr, scaleColorAlpha(p.AccentSurface, alpha), rad)
-				pt.Stroke(pr, scaleColorAlpha(p.Accent.Alpha(0.28), alpha), rad, 1)
-			default:
-				pt.Fill(pr, scaleColorAlpha(p.SidebarRowSelected, alpha), rad)
+			rad := min(radiusControl, min(pr.W, pr.H)*0.5)
+			if p.Nebula {
+				paintLiquidActivePill(pt, pr, rad, p, alpha)
+				return
 			}
+			pt.Fill(pr, scaleColorAlpha(p.SidebarRowSelected, alpha), rad)
 		}
 		navTrack.Children(func() {
 			for _, g := range groups {
@@ -717,7 +722,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 						entry := it
 						active := s.settingsTab == entry.idx
 						btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-nav-%d", entry.idx))).Label(entry.label).
-							FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(9).
+							FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(radiusControl).
 							Justify(ui.Start).Cursor(ui.CursorPointer)
 						if !reduceMotion {
 							btn.Transition(p.Transition)
@@ -852,7 +857,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 			s.settingsModelProvidersFooter(c, p, padX, maxW)
 			return
 		}
-		ui.Scroll(c.Key(fmt.Sprintf("settings-scroll-%d", s.settingsTab))).Grow(1).FillHeight().MinHeight(0).MinWidth(0).FillWidth().Children(func() {
+		ui.Scroll(c.Key(fmt.Sprintf("settings-scroll-%d", s.settingsTab))).Grow(1).FillHeight().MinHeight(0).MinWidth(0).FillWidth().
+			ScrollbarInsets(4, 2, 8, 0).Children(func() {
 			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(topPad, padX, 24, padX).Children(func() {
 				stage := ui.Column(c.Key(fmt.Sprintf("settings-stage-%d", s.settingsTab))).
 					FillWidth().MaxWidth(maxW).MinWidth(0).Gap(sectionGap)
@@ -915,7 +921,7 @@ func (s *desktop) settingsFlatGroup(c *ui.Context, p palette, title string, buil
 		if title != "" {
 			ui.Text(c, title).FontSize(12).FontWeight(620).TextColor(p.TextSubtle).Padding(0, 4)
 		}
-		ui.Column(c).FillWidth().Radius(14).Clip().
+		ui.Column(c).FillWidth().Radius(radiusCard).Clip().
 			Material(settingsGlassCardMaterial(p)).
 			Border(1, settingsGlassCardBorder(p)).
 			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(build)

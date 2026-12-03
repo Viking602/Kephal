@@ -998,7 +998,11 @@ func renderSyntaxCode(c *ui.Context, key, src, lang, fontFamily string, fontSize
 	outer.AlignSelf(ui.Stretch).Direction(ui.LeftToRight).
 		Font(fontFamily).FontSize(fontSize).LineHeight(lineHeight).TabSize(4)
 	outer.Children(func() {
-		inner := ui.Column(c).Padding(padV, padH)
+		padBottom := padV
+		if !wrap && padV > 0 {
+			padBottom = max(padV, scrollbarGutter)
+		}
+		inner := ui.Column(c).Padding(padV, padH, padBottom, padH)
 		if !wrap {
 			inner.Shrink(0)
 		}

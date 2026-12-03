@@ -87,7 +87,7 @@ func (s *desktop) codexQuotaResetPickerModal(c *ui.Context, p palette) {
 			})
 			if len(cards) > 0 {
 				listHeight := min(float32(len(cards))*(resetCardHeight+5)-5, min(286, max(resetCardHeight, winH-186)))
-				ui.Scroll(c.Key("codex-reset-cards")).FillWidth().Height(listHeight).Children(func() {
+				ui.Scroll(c.Key("codex-reset-cards")).FillWidth().Height(listHeight).Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 					ui.Column(c).FillWidth().Gap(5).Children(func() {
 						for _, card := range cards {
 							s.quotaResetCardRow(c, p, card, now, count > 0 && s.connected)

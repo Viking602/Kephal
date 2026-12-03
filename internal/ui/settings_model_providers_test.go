@@ -102,11 +102,11 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 		t.Fatalf("selecting Magpie preset should open Step 2, got open=%v step=%d", s.mp.wizardOpen, s.mp.wizardStep)
 	}
 	s.advanceWizardToStep3()
-	settleFrames(t, tt, 150*time.Millisecond)
+	settleFrames(t, tt, 250*time.Millisecond)
 	// Scroll virtualized 2-column card list to the final row to ensure all 505 models are reachable.
 	rowCount := (len(st.Models) + 1) / 2
 	s.mp.wizModelList.ScrollTo(rowCount-1, ui.End)
-	settleFrames(t, tt, 150*time.Millisecond)
+	settleFrames(t, tt, 250*time.Millisecond)
 	if !tt.HasText("Fixture 504") {
 		t.Fatal("the complete discovery card grid should scroll past the old 80-model limit")
 	}
@@ -286,22 +286,50 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"DeepSeek",
 			"Anthropic Proxy",
 			"GPT-5.4",
-			"深度思考 · 4档",
 			"视觉",
 			"工具调用",
 			"400K",
-			"快速",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s builtin codex view missing %q; got=%v", appearance, want, tt.Texts())
 			}
+		}
+		// Model cards show compact 24x24 icon-only capability badges (accessibility labels exist
+		// for screen readers & hit testing, while full descriptions stay hidden until hover).
+		if tt.HasText("深度思考 · 4档（low / medium / high / xhigh）") || tt.HasText("快速 · 支持快速优先推理档位") {
+			t.Fatalf("appearance=%s capability hover descriptions must not be visible before hover; got=%v", appearance, tt.Texts())
+		}
+		if info, ok := tt.Access("深度思考 · 4档"); !ok || !strings.Contains(info.Description, "low / medium / high / xhigh") {
+			t.Fatalf("appearance=%s expected reasoning capability icon with effort tooltip description; ok=%v info=%+v", appearance, ok, info)
+		}
+		if info, ok := tt.Access("快速"); !ok || !strings.Contains(info.Description, "快速优先推理") {
+			t.Fatalf("appearance=%s expected fast speed capability icon with tooltip description; ok=%v info=%+v", appearance, ok, info)
+		}
+		if rFast, ok := tt.Find("快速"); !ok || rFast.W > 28 || rFast.H > 28 {
+			t.Fatalf("appearance=%s expected compact icon-only fast badge (<=28x28), got ok=%v rect=%+v", appearance, ok, rFast)
+		}
+		saveShotIfRequested(t, "mp-codex-"+appearance, tt.Image())
+		// Hover the reasoning icon badge and verify the hover tooltip appears cleanly.
+		if r, ok := tt.Find("深度思考 · 4档"); ok {
+			if r.W > 28 || r.H > 28 {
+				t.Fatalf("appearance=%s expected compact icon-only reasoning badge (<=28x28), got rect=%+v", appearance, r)
+			}
+			tt.Move(r.X+r.W*0.5, r.Y+r.H*0.5)
+			tt.Advance(750 * time.Millisecond)
+			if !tt.HasText("深度思考 · 4档（low / medium / high / xhigh）") {
+				t.Fatalf("appearance=%s hovering reasoning capability icon did not show tooltip; texts=%v", appearance, tt.Texts())
+			}
+			saveShotIfRequested(t, "mp-codex-tooltip-"+appearance, tt.Image())
+			tt.Move(4, 4)
+			tt.Advance(250 * time.Millisecond)
+		} else {
+			t.Fatalf("appearance=%s could not locate reasoning capability icon for hover test", appearance)
 		}
 		for _, unwanted := range []string{"各 Agent 模型", "跨 Agent 模型总览", "共享供应商池", "可共享"} {
 			if tt.HasText(unwanted) {
 				t.Fatalf("appearance=%s must not display duplicate/noisy label %q; got=%v", appearance, unwanted, tt.Texts())
 			}
 		}
-		saveShotIfRequested(t, "mp-codex-"+appearance, tt.Image())
 
 		// 1b. Subscription/Login Provider views: Claude Code (OAuth) & AGY (Google Login)
 		s.selectModelProvider(builtinClaudeProviderID)
@@ -360,7 +388,6 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"DeepSeek V3",
 			"DeepSeek R1",
 			"DeepSeek VL2",
-			"深度思考 · 3档",
 			"工具调用",
 			"视觉",
 			"128K",
@@ -368,6 +395,12 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s custom detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
+		}
+		if r, ok := tt.Find("深度思考 · 3档"); !ok || r.W > 28 || r.H > 28 {
+			t.Fatalf("appearance=%s custom detail card should show compact 24x24 reasoning icon; ok=%v rect=%+v", appearance, ok, r)
+		}
+		if info, ok := tt.Access("深度思考 · 3档"); !ok || !strings.Contains(info.Description, "low / medium / high") {
+			t.Fatalf("appearance=%s custom detail missing reasoning icon tooltip metadata; ok=%v info=%+v", appearance, ok, info)
 		}
 		saveShotIfRequested(t, "mp-deepseek-cards-"+appearance, tt.Image())
 
@@ -415,13 +448,18 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"同步 Magpie",
 			"v0.42.0",
 			"Daily Coding",
-			"路由分组",
 			"Claude Opus 4.6",
 			"Anthropic",
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s magpie detail view missing %q; got=%v", appearance, want, tt.Texts())
 			}
+		}
+		if r, ok := tt.Find("路由分组"); !ok || r.W > 28 || r.H > 28 {
+			t.Fatalf("appearance=%s magpie card should use compact 24x24 routing group icon; ok=%v rect=%+v", appearance, ok, r)
+		}
+		if info, ok := tt.Access("路由分组"); !ok || !strings.Contains(info.Description, "多上游") {
+			t.Fatalf("appearance=%s magpie card missing routing group icon tooltip metadata; ok=%v info=%+v", appearance, ok, info)
 		}
 
 		// 4. Add Provider Wizard: Arbitrary Custom Provider (Chinese name + any endpoint) + Searchable Presets
@@ -468,10 +506,16 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		tt.Frame()
 		mustClick(t, tt, s.tr("Add model"))
 		tt.Frame()
-		for _, want := range []string{"完成并保存", "Corp Coder R1", "深度思考", "工具调用"} {
+		for _, want := range []string{"完成并保存", "Corp Coder R1"} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s custom wizard step 3 missing %q; got=%v", appearance, want, tt.Texts())
 			}
+		}
+		if _, ok := tt.Access("深度思考"); !ok {
+			t.Fatalf("appearance=%s custom wizard step 3 missing reasoning capability icon", appearance)
+		}
+		if _, ok := tt.Access("工具调用"); !ok {
+			t.Fatalf("appearance=%s custom wizard step 3 missing tool calling capability icon", appearance)
 		}
 		s.finishAddProviderWizard()
 		tt.Frame()
@@ -909,8 +953,8 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 		},
 	}
 
-	// 1. In Cindy-style Model Picker under OpenAI (Codex) tab, model rows stay uncluttered
-	// (NO "切换到 Pi" text inside model rows) while the bottom Execution Agent deck cleanly offers Codex & Pi!
+	// 1. In Cindy v2 Model Picker under OpenAI (Codex) tab, model rows stay uncluttered
+	// (NO "切换到 Pi" text inside model rows) while clicking the row-end Quick Config pill cleanly offers Codex & Pi!
 	s.modelPopOpen = true
 	s.modelProviderTab = "codex"
 	tt := ui.NewTester(s.view, 1280, 860)
@@ -918,35 +962,31 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 	tt.Frame()
 	texts := tt.Texts()
 	listStart := -1
-	deckStart := -1
 	for i, txt := range texts {
-		if listStart < 0 && strings.Contains(txt, "个模型") {
-			listStart = i + 1
-		}
-		if listStart >= 0 && txt == "执行 Agent" {
-			deckStart = i
+		if txt == "OpenAI (Codex)" && i+1 < len(texts) && strings.HasPrefix(texts[i+1], "· ") {
+			listStart = i + 2
 			break
 		}
 	}
-	if listStart < 0 || deckStart <= listStart {
-		t.Fatalf("expected Codex model list header and Execution Agent deck; texts=%v", texts)
+	if listStart < 0 {
+		t.Fatalf("expected OpenAI (Codex) header in model list; texts=%v", texts)
 	}
-	hasEffortCount := false
-	for _, txt := range texts[listStart:deckStart] {
-		if txt == "6 档" {
-			hasEffortCount = true
-		}
+	for _, txt := range texts[listStart:] {
 		if txt == "Pi" || txt == "DimAgent" || txt == "Claude Code" || txt == "AGY" || strings.Contains(txt, "切换到 Pi") {
-			t.Fatalf("Model Picker model rows inside Codex must not display another agent pill (%q); rowTexts=%v", txt, texts[listStart:deckStart])
+			t.Fatalf("Model Picker model rows inside Codex must not display another agent pill (%q); rowTexts=%v", txt, texts[listStart:])
 		}
 	}
-	if !hasEffortCount {
-		t.Fatalf("expected Codex GPT-6.2-Sol row to keep effort count (6 档); rowTexts=%v", texts[listStart:deckStart])
+	cfgBtn, okCfg := tt.AccessByRole(ui.RoleButton, "配置模型: GPT-6.2-Sol")
+	if !okCfg {
+		t.Fatalf("expected Codex GPT-6.2-Sol row to expose Quick Config pill; texts=%v", texts)
 	}
+	tt.ClickAt(cfgBtn.Bounds.X+cfgBtn.Bounds.W/2, cfgBtn.Bounds.Y+cfgBtn.Bounds.H/2)
+	tt.Frame()
 	if _, okPiDeck := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi"); !okPiDeck {
-		t.Fatalf("expected bottom Execution Agent deck to offer Pi switch for bridged GPT-6.2-Sol; deckTexts=%v", texts[deckStart:])
+		t.Fatalf("expected Cindy Config Card to offer Pi switch for bridged GPT-6.2-Sol; texts=%v", tt.Texts())
 	}
 	s.modelPopOpen = false
+	s.modelConfigRowKey = ""
 
 	// 2. DimAgent with Magpie Codex model supports Fast and Ultrafast switching.
 	rtDim := "dim"
@@ -1258,13 +1298,19 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			saveShotIfRequested(t, "oauth-tab1-claude-running-"+appearance, tt.Image())
 			delete(s.authJobs, "claude")
 
-			// 4. Settings Tab 10 (Model Providers): connected logins show emails in sidebar; unlogged Claude hidden.
+			// 4. Settings Tab 10 (Model Providers): connected logins show emails & sync toggle,
+			//    while OAuth login / switch-account / logout buttons are shown ONLY in Tab 1 (Agent Providers).
 			s.openSettings(10, "")
 			s.selectModelProvider(builtinCodexProviderID)
 			settleFrames(t, tt, 250*time.Millisecond)
-			for _, want := range []string{"codex@example.com", "pilot@gmail.com", "dim@example.com", "同步 Codex 至 Pi / DimAgent", "切换账号", "退出登录"} {
+			for _, want := range []string{"codex@example.com", "pilot@gmail.com", "dim@example.com", "同步 Codex 至 Pi / DimAgent"} {
 				if !tt.HasText(want) {
 					t.Fatalf("Tab 10 OpenAI (Codex) missing %q; texts=%v", want, tt.Texts())
+				}
+			}
+			for _, forbidden := range []string{"OAuth 登录", "切换账号", "退出登录"} {
+				if _, ok := tt.AccessByRole(ui.RoleButton, forbidden); ok {
+					t.Fatalf("Tab 10 OpenAI (Codex) must NOT show OAuth auth button %q (login lives in Agent Providers only)", forbidden)
 				}
 			}
 			if _, hasClaude := tt.AccessByRole(ui.RoleButton, "Claude Code"); hasClaude {
@@ -1272,7 +1318,8 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			}
 			saveShotIfRequested(t, "oauth-tab10-codex-"+appearance, tt.Image())
 
-			// 5. Settings Tab 10 -> DimAgent exclusive OAuth view shows Dim-only note + Dim Pro 1 (never leaks bridged Codex model!).
+			// 5. Settings Tab 10 -> DimAgent exclusive OAuth view shows Dim-only note + Dim Pro 1
+			//    without OAuth login/switch/logout buttons (and never leaks bridged Codex model!).
 			s.selectModelProvider(builtinDimProviderID)
 			settleFrames(t, tt, 200*time.Millisecond)
 			for _, want := range []string{"dim@example.com", "Dim Pro 1", "模型列表 (1)", "OAuth 登录模型仅在 DimAgent 会话内生效。"} {
@@ -1280,17 +1327,22 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 					t.Fatalf("Tab 10 DimAgent exclusive view missing %q; texts=%v", want, tt.Texts())
 				}
 			}
+			for _, forbidden := range []string{"OAuth 登录", "切换账号", "退出登录"} {
+				if _, ok := tt.AccessByRole(ui.RoleButton, forbidden); ok {
+					t.Fatalf("Tab 10 DimAgent detail must NOT show OAuth auth button %q", forbidden)
+				}
+			}
 			if tt.HasText("openai-codex/gpt-6.2-sol") {
 				t.Fatalf("Tab 10 DimAgent OAuth view must NOT leak bridged Codex model openai-codex/gpt-6.2-sol; texts=%v", tt.Texts())
 			}
 			saveShotIfRequested(t, "oauth-tab10-dim-"+appearance, tt.Image())
 
-			// 6. Settings Tab 10 -> + Add provider Step 1 surfaces unlogged-in Claude Code for 1-click native OAuth login!
+			// 6. Settings Tab 10 -> + Add provider Step 1 must NOT show official CLI OAuth login cards.
 			s.openAddProviderWizard()
 			settleFrames(t, tt, 200*time.Millisecond)
-			for _, want := range []string{"官方 CLI 原生 OAuth 登录", "Claude Code", "OAuth 登录"} {
-				if !tt.HasText(want) {
-					t.Fatalf("Tab 10 Wizard Step 1 missing native OAuth card %q; texts=%v", want, tt.Texts())
+			for _, forbidden := range []string{"官方 CLI 原生 OAuth 登录", "OAuth 登录"} {
+				if tt.HasText(forbidden) {
+					t.Fatalf("Tab 10 Wizard Step 1 must NOT show %q; texts=%v", forbidden, tt.Texts())
 				}
 			}
 			saveShotIfRequested(t, "oauth-tab10-wizard-"+appearance, tt.Image())

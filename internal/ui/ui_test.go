@@ -224,26 +224,29 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		// Unified All-in-One Model Studio Popover: shows real probed models AND integrated Thinking Level + Speed controls in one click!
-		if !tt.HasText("GPT-6.2-Sol") || !tt.HasText("Claude Opus 5.5") || !tt.HasText("思考等级") {
-			t.Fatal("unified model studio popover did not render real probed models alongside integrated thinking level controls")
+		// Full-Height Cindy Model Picker: shows real probed models cleanly without hardcoded mock leaks!
+		if !tt.HasText("GPT-6.2-Sol") || !tt.HasText("Claude Opus 5.5") {
+			t.Fatal("model picker popover did not render real probed models")
 		}
 		if tt.HasText("gpt-5.4") || tt.HasText("claude-sonnet-4-6") {
 			t.Fatal("model picker leaked hardcoded mock models")
 		}
 
-		// Selecting a different model updates in-place inside the unified popover so Thinking Level & Speed adapt immediately!
+		// Selecting a different model commits & immediately closes the picker (Cindy 1-click select)!
 		if err := tt.Click("GPT-6.2-Sol"); err != nil {
 			t.Fatalf("select GPT-6.2-Sol: %v", err)
 		}
-		if !s.newModelPopOpen || s.newModel != "gpt-6.2-sol" {
-			t.Fatalf("selecting model should keep unified popover open for parameter tuning (open=%v model=%q)", s.newModelPopOpen, s.newModel)
+		if s.newModelPopOpen || s.newModel != "gpt-6.2-sol" {
+			t.Fatalf("selecting model should commit and close picker (open=%v model=%q)", s.newModelPopOpen, s.newModel)
 		}
 
-		// Drag integrated Flow Capsule slider all the way to Ultra (no descriptive bloat per R-24!)
+		// Click right-zone Quick Config pill to open the dedicated Thinking Level Flow Capsule slider & drag to Ultra!
+		if err := tt.Click("执行 Agent · 高"); err != nil {
+			t.Fatalf("open quick config popover for GPT-6.2-Sol: %v", err)
+		}
 		slInfo, ok := tt.AccessByRole(ui.RoleSlider, "思考等级")
 		if !ok || slInfo.Bounds.W < 80 {
-			t.Fatalf("expected integrated Flow Capsule slider inside unified popover, got ok=%v bounds=%+v", ok, slInfo.Bounds)
+			t.Fatalf("expected Flow Capsule slider inside quick config popover, got ok=%v bounds=%+v", ok, slInfo.Bounds)
 		}
 		cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
 		tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.50, cy)
@@ -255,22 +258,32 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		tt.Release(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
 		tt.Advance(400 * time.Millisecond)
 		if !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
-			t.Fatal("unified popover should show Ultra cleanly without descriptive quota bloat (R-24)")
+			t.Fatal("quick config popover should show Ultra cleanly without descriptive quota bloat (R-24)")
 		}
 
-		// Switch directly to GPT-6-Luna -> must not allow Ultra thinking level!
+		// Switch directly via "换模型" to GPT-6-Luna -> must not allow Ultra thinking level (clamps to Max)!
+		if err := tt.Click("换模型"); err != nil {
+			t.Fatalf("click 换模型: %v", err)
+		}
 		if err := tt.Click("GPT-6-Luna"); err != nil {
 			t.Fatalf("select GPT-6-Luna: %v", err)
+		}
+		if err := tt.Click("执行 Agent · 最大"); err != nil {
+			t.Fatalf("open quick config popover for GPT-6-Luna: %v", err)
 		}
 		if tt.HasText("Ultra") {
 			t.Fatal("GPT-6-Luna must not show unsupported Ultra thinking level")
 		}
 
 		// Verify standalone toolbar Speed button advertises Ultrafast for GPT-6.2-Sol and hides it for GPT-6.1 Terra (R-38)
+		if err := tt.Click("换模型"); err != nil {
+			t.Fatalf("click 换模型 back to GPT-6.2-Sol: %v", err)
+		}
 		if err := tt.Click("GPT-6.2-Sol"); err != nil {
 			t.Fatalf("select GPT-6.2-Sol: %v", err)
 		}
 		s.newModelPopOpen = false
+		s.modelEffortPopKey = ""
 		s.newSpeedPopOpen = true
 		tt.Frame()
 		if !tt.HasText("超快") {
@@ -336,8 +349,8 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if err := tt.Click("切换项目"); err != nil {
 			t.Fatalf("click switch project trigger: %v", err)
 		}
-		if !s.newProjectMenuOpen || !tt.HasText("添加项目") {
-			t.Fatalf("switch project popover did not open on real click (open=%v)", s.newProjectMenuOpen)
+		if (!s.newProjectMenuOpen && !s.workbench.topProjMenuOpen) || !tt.HasText("添加项目") {
+			t.Fatalf("switch project popover did not open on real click (newOpen=%v topOpen=%v)", s.newProjectMenuOpen, s.workbench.topProjMenuOpen)
 		}
 		if err := tt.Click("lobe-workbench"); err != nil {
 			t.Fatalf("switch project from popover: %v", err)
@@ -391,9 +404,16 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if err := tt.Click("GPT-6.2-Sol 高"); err != nil {
 			t.Fatalf("click fused thread model+effort pill: %v", err)
 		}
-		if !s.modelPopOpen || !tt.HasText("GPT-6.2-Astra") || !tt.HasText("思考等级") || !tt.HasText("高") {
-			t.Fatalf("fused pill did not open unified model studio popover directly (open=%v)", s.modelPopOpen)
+		if !s.modelPopOpen || !tt.HasText("GPT-6.2-Astra") || !tt.HasText("高") {
+			t.Fatalf("left zone of twin pill did not open full-height model picker directly (open=%v)", s.modelPopOpen)
 		}
+		if err := tt.Click("执行 Agent · 高"); err != nil {
+			t.Fatalf("click right zone quick config pill: %v", err)
+		}
+		if s.modelPopOpen || s.modelEffortPopKey == "" || !tt.HasText("思考等级") {
+			t.Fatalf("right zone of twin pill did not open Quick Agent & Effort popover (open=%v key=%q)", s.modelPopOpen, s.modelEffortPopKey)
+		}
+		s.modelEffortPopKey = ""
 		s.modelPopOpen = false
 		tt.Frame()
 		if err := tt.Click("完全访问"); err != nil {
@@ -449,12 +469,18 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		s.newSpeedPopOpen = false
 		tt.Frame()
 
-		// Open v10/v11-light Model Picker popover via a real user click on the collapsed capsule
+		// Open Cindy v2 Model Picker popover via a real user click on left zone, then open Quick Effort Popover via right zone
 		if err := tt.Click("GPT-6.2-Sol 极高"); err != nil {
-			t.Fatalf("click fused model+effort pill: %v", err)
+			t.Fatalf("click model picker pill: %v", err)
 		}
-		if !s.newModelPopOpen || !tt.HasText("极高") || !tt.HasText("GPT-6.2-Sol") || !tt.HasText("思考等级") {
-			t.Fatalf("unified model studio popover did not open via real click with models + effort (open=%v)", s.newModelPopOpen)
+		if !s.newModelPopOpen || !tt.HasText("极高") || !tt.HasText("GPT-6.2-Sol") {
+			t.Fatalf("model picker popover did not open via real click (open=%v)", s.newModelPopOpen)
+		}
+		if err := tt.Click("执行 Agent · 极高"); err != nil {
+			t.Fatalf("click right-zone quick config pill: %v", err)
+		}
+		if s.newModelPopOpen || s.modelEffortPopKey == "" || !tt.HasText("思考等级") {
+			t.Fatalf("quick config popover did not open via right-zone pill (open=%v key=%q)", s.newModelPopOpen, s.modelEffortPopKey)
 		}
 
 		// Real pointer drag across the Flow Capsule slider (no ReduceMotion!)
@@ -487,19 +513,24 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 			t.Fatalf("expected Medium after clicking step label 中, got %q", s.newEffort)
 		}
 
-		// Pick another model (GPT-6.2-Astra) directly in the same popover -> updates in place!
+		// Switch back to Model Picker via "换模型" and pick GPT-6.2-Astra -> commits & auto-closes!
+		if err := tt.Click("换模型"); err != nil {
+			t.Fatalf("click 换模型: %v", err)
+		}
 		if err := tt.Click("GPT-6.2-Astra"); err != nil {
 			t.Fatalf("pick GPT-6.2-Astra: %v", err)
 		}
-		if s.newModel != "gpt-6.2-astra" || !s.newModelPopOpen {
-			t.Fatalf("picking new model did not update in place inside unified popover (model=%q open=%v)", s.newModel, s.newModelPopOpen)
+		if s.newModel != "gpt-6.2-astra" || s.newModelPopOpen {
+			t.Fatalf("picking new model should commit and auto-close picker (model=%q open=%v)", s.newModel, s.newModelPopOpen)
 		}
-		// Clicking the already-selected model closes the popover cleanly!
+		// Re-open picker and click the already-selected model -> closes the popover cleanly!
+		s.newModelPopOpen = true
+		tt.Frame()
 		if err := tt.Click("GPT-6.2-Astra"); err != nil {
 			t.Fatalf("click active GPT-6.2-Astra to close: %v", err)
 		}
 		if s.newModelPopOpen {
-			t.Fatal("clicking already-selected model did not close unified popover")
+			t.Fatal("clicking already-selected model did not close picker popover")
 		}
 	})
 
@@ -855,7 +886,7 @@ func TestUIInteractions(t *testing.T) {
 		t.Fatal("Escape did not close Settings workspace")
 	}
 
-	// Interactive Unified Model Studio Popover -> select model -> drag integrated slider to Ultra
+	// Interactive Cindy v2 Model Picker -> 1-click select & auto-close -> open Quick Config Popover -> drag slider to Ultra
 	s.modelPopOpen = true
 	tt.Frame()
 	if err := tt.Click("GPT-6.2-Astra"); err != nil {
@@ -864,12 +895,15 @@ func TestUIInteractions(t *testing.T) {
 	if cur, ok := s.current(); !ok || cur.Model != "gpt-6.2-astra" {
 		t.Fatalf("model did not update to gpt-6.2-astra: %+v", cur)
 	}
-	if !s.modelPopOpen {
-		t.Fatalf("selecting different model should keep unified popover open for parameter tuning")
+	if s.modelPopOpen {
+		t.Fatalf("selecting model should immediately close model picker")
+	}
+	if err := tt.Click("执行 Agent · 高"); err != nil {
+		t.Fatalf("open quick config popover for GPT-6.2-Astra: %v", err)
 	}
 	slInfo, ok := tt.AccessByRole(ui.RoleSlider, "思考等级")
 	if !ok {
-		t.Fatal("expected integrated tactile thinking slider inside unified popover")
+		t.Fatal("expected tactile thinking slider inside Quick Config popover")
 	}
 	cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
 	tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
@@ -879,17 +913,17 @@ func TestUIInteractions(t *testing.T) {
 		t.Fatalf("effort did not update to ultra: %+v", cur)
 	}
 	if tt.HasText("使用额度消耗更快") {
-		t.Fatal("v10/v11-light thinking deck must not show descriptive quota warning text (R-24)")
+		t.Fatal("thinking deck must not show descriptive quota warning text (R-24)")
 	}
-	s.modelPopOpen = false
+	s.modelEffortPopKey = ""
 	tt.Frame()
 
-	// Fused pill reopens v10/v11-light Model Picker cleanly + clicking step label restores effort
-	if err := tt.Click("GPT-6.2-Astra Ultra"); err != nil {
-		t.Fatalf("click fused model+effort pill: %v", err)
+	// Right-zone quick pill reopens Quick Config popover cleanly + clicking step label restores effort
+	if err := tt.Click("执行 Agent · Ultra"); err != nil {
+		t.Fatalf("click quick effort pill: %v", err)
 	}
-	if !s.modelPopOpen || !tt.HasText("Ultra") {
-		t.Fatalf("unified model studio popover did not reopen cleanly (open=%v)", s.modelPopOpen)
+	if s.modelEffortPopKey == "" || !tt.HasText("Ultra") {
+		t.Fatalf("quick config popover did not reopen cleanly (key=%q)", s.modelEffortPopKey)
 	}
 	if err := tt.Click("高"); err != nil {
 		t.Fatalf("click effort step label 高: %v", err)
@@ -897,6 +931,7 @@ func TestUIInteractions(t *testing.T) {
 	if cur, ok := s.current(); !ok || cur.Effort != domain.EffortHigh {
 		t.Fatalf("clicking step label 高 did not update effort, got %q", cur.Effort)
 	}
+	s.modelEffortPopKey = ""
 	s.modelPopOpen = false
 
 	// Mid-session agent switching inside existing Codex thread: open picker, switch rail to Claude Code, select Claude Opus 5.5

@@ -128,8 +128,8 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	tt.Frame()
 	tt.Advance(420 * time.Millisecond)
 
-	// 1. Verify Topbar brand fuel capsule + Sidebar running rail + Top-center compact x/x pull-down tab + Telemetry footer
-	for _, want := range []string{"48%", "72%", "2%", "运行中", "3/6", "第 2 轮", "tok"} {
+	// 1. Verify Topbar compact quota capsule + Sidebar running rail + Top-center compact x/x pull-down tab + Telemetry footer
+	for _, want := range []string{"配额速览", "2%", "运行中", "3/6", "第 2 轮", "tok"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing expected Akivili HUD element %q, texts=%v", want, tt.Texts())
 		}
@@ -162,13 +162,13 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	s.statsPopOpen = false
 	tt.Advance(140 * time.Millisecond)
 
-	// 4. Click Header Quota pill -> pops open animated Provider Quota popover
+	// 4. Click Header Quota pill -> pops open animated Provider Quota popover with all providers' percentages
 	if err := tt.Click("配额速览"); err != nil {
 		t.Fatalf("click header quota pill: %v", err)
 	}
 	tt.Advance(220 * time.Millisecond)
-	if !s.quotaPopOpen || !tt.HasText("进入配额与用量看板") {
-		t.Fatalf("header quota popover did not open, open=%v texts=%v", s.quotaPopOpen, tt.Texts())
+	if !s.quotaPopOpen || !tt.HasText("进入配额与用量看板") || !tt.HasText("48%") || !tt.HasText("72%") {
+		t.Fatalf("header quota popover did not open with multi-provider breakdown, open=%v texts=%v", s.quotaPopOpen, tt.Texts())
 	}
 	s.quotaPopOpen = false
 
@@ -347,17 +347,21 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 		t.Fatal("expected strict 0 FPS idle when resting on non-Ultra thinking level (R-48)")
 	}
 	allBtn, okAll := tt.AccessByRole(ui.RoleButton, "全部模型")
+	recBtn, okRec := tt.AccessByRole(ui.RoleButton, "最近")
 	freqBtn, okF := tt.AccessByRole(ui.RoleButton, "常用")
 	agBtn, okA := tt.AccessByRole(ui.RoleButton, "AGY")
 	searchIn, okS := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
-	if !okF || !okAll || !okA || !okS {
-		t.Fatalf("expected 全部模型/常用/AGY rail buttons and search input in model picker, okAll=%v okF=%v okA=%v okS=%v", okAll, okF, okA, okS)
+	if !okF || !okAll || !okRec || !okA || !okS {
+		t.Fatalf("expected 全部模型/最近/常用/AGY rail buttons and search input in model picker, okAll=%v okRec=%v okF=%v okA=%v okS=%v", okAll, okRec, okF, okA, okS)
 	}
-	if searchIn.Bounds.Y >= allBtn.Bounds.Y || searchIn.Bounds.Y >= freqBtn.Bounds.Y || searchIn.Bounds.Y >= agBtn.Bounds.Y {
-		t.Fatalf("Search bar must be ABOVE left rail buttons (searchY=%.1f, allY=%.1f, freqY=%.1f, agY=%.1f)", searchIn.Bounds.Y, allBtn.Bounds.Y, freqBtn.Bounds.Y, agBtn.Bounds.Y)
+	if allBtn.Bounds.X+allBtn.Bounds.W > searchIn.Bounds.X {
+		t.Fatalf("left vertical rail must sit strictly left of search input (allRight=%.1f, searchX=%.1f)", allBtn.Bounds.X+allBtn.Bounds.W, searchIn.Bounds.X)
 	}
-	if math.Abs(float64(allBtn.Bounds.X-freqBtn.Bounds.X)) > 4 || math.Abs(float64(allBtn.Bounds.X-agBtn.Bounds.X)) > 4 {
-		t.Fatalf("all left-rail buttons must align vertically in one 48px column (allX=%.1f, freqX=%.1f, agX=%.1f)", allBtn.Bounds.X, freqBtn.Bounds.X, agBtn.Bounds.X)
+	if math.Abs(float64(allBtn.Bounds.X-recBtn.Bounds.X)) > 3 ||
+		math.Abs(float64(allBtn.Bounds.X-freqBtn.Bounds.X)) > 3 ||
+		math.Abs(float64(allBtn.Bounds.X-agBtn.Bounds.X)) > 3 ||
+		!(allBtn.Bounds.Y < recBtn.Bounds.Y && recBtn.Bounds.Y < freqBtn.Bounds.Y && freqBtn.Bounds.Y < agBtn.Bounds.Y) {
+		t.Fatalf("left vertical rail buttons must align vertically (all=%+v, rec=%+v, freq=%+v, ag=%+v)", allBtn.Bounds, recBtn.Bounds, freqBtn.Bounds, agBtn.Bounds)
 	}
 
 	if err := tt.Click("Claude Code"); err != nil {
@@ -369,16 +373,18 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	if s.modelProviderTab != "claude" || !tt.HasText("Claude Opus 5.5") {
 		t.Fatalf("clicking Claude rail icon did not switch list, tab=%q texts=%v", s.modelProviderTab, tt.Texts())
 	}
-	// Verify Ultra tier drives active shimmer/star animation (<= 24 FPS), while ReduceMotion stops it.
+	// Verify Ultra tier drives active shimmer/star animation (<= 24 FPS) in Quick Agent & Effort Popover, while ReduceMotion stops it.
 	s.snapshot.Threads[0].Runtime = "codex"
 	s.snapshot.Threads[0].Model = "gpt-6.2-sol"
 	s.snapshot.Threads[0].Effort = domain.EffortUltra
+	s.modelPopOpen = false
+	s.modelEffortPopKey = "composer-model-" + s.selected
 	tt.Frame()
 	for range 8 {
 		tt.Advance(42 * time.Millisecond)
 	}
 	if !tt.FramePending() {
-		t.Fatal("expected Ultra thinking tier Flow Capsule to stay animated while popover is open (R-48)")
+		t.Fatal("expected Ultra thinking tier Flow Capsule to stay animated while Quick Config popover is open (R-48)")
 	}
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -391,6 +397,7 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	// Closing the popover must immediately settle the main window back to strict 0 FPS idle.
 	s.modelPopOpen = false
+	s.modelEffortPopKey = ""
 	tt.Frame()
 	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
 		tt.Advance(16 * time.Millisecond)
@@ -1557,5 +1564,104 @@ func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
 	}
 	if !hasExactText("Group Beta") || !hasExactText("95%") || hasExactText("Group Alpha") {
 		t.Fatalf("expected Dim card to switch to Group Beta (95%%), texts=%v", tt.Texts())
+	}
+}
+
+func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name       string
+		theme      string
+		appearance string
+	}{
+		{"spring-light", "spring", "light"},
+		{"spring-dark", "spring", "dark"},
+		{"nebula-light", "nebula", "light"},
+		{"nebula-dark", "nebula", "dark"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Theme = tc.theme
+			s.prefs.Appearance = tc.appearance
+			s.prefs.Language = "zh-CN"
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.snapshot.Approvals = nil
+			s.snapshot.Runs = nil
+			s.snapshot.Threads[0].Branch = "main"
+			s.probes = seedHUDProbes(now)
+			// Keep healthy 62% remaining across probes for calm visual verification matching reference.
+			for id, info := range s.probes {
+				if info.Quota != nil {
+					for i := range info.Quota.Buckets {
+						info.Quota.Buckets[i].UsedPercent = 38
+					}
+					s.probes[id] = info
+				}
+			}
+
+			tt := ui.NewTester(s.view, 1360, 860)
+			tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+
+			projBtn, okProj := tt.AccessByRole(ui.RoleButton, "切换项目")
+			guiBtn, okGUI := tt.AccessByRole(ui.RoleButton, "桌面")
+			cliBtn, okCLI := tt.AccessByRole(ui.RoleButton, "终端")
+			quotaBtn, okQuota := tt.AccessByRole(ui.RoleButton, "配额速览")
+			botBtn, okBot := tt.AccessByRole(ui.RoleButton, "切换底部终端抽屉")
+			wsBtn, okWS := tt.AccessByRole(ui.RoleButton, "切换右侧工作区面板")
+			if !okProj || !okGUI || !okCLI || !okQuota || !okBot || !okWS {
+				t.Fatalf("missing floating topbar controls: proj=%v gui=%v cli=%v quota=%v bot=%v ws=%v",
+					okProj, okGUI, okCLI, okQuota, okBot, okWS)
+			}
+			// Topbar aligns symmetrically on the macOS traffic-light axis (60/2 = 30px; 10px top + 40px bar + 10px gap).
+			for _, pair := range []struct {
+				name string
+				b    ui.Rect
+			}{
+				{"proj", projBtn.Bounds},
+				{"gui", guiBtn.Bounds},
+				{"quota", quotaBtn.Bounds},
+				{"ws", wsBtn.Bounds},
+			} {
+				cy := pair.b.Y + pair.b.H/2
+				if math.Abs(float64(cy-30)) > 1.5 {
+					t.Fatalf("topbar control %s off traffic-light axis (30px): centerY=%.1f bounds=%+v", pair.name, cy, pair.b)
+				}
+			}
+			// Left-to-right ordering: Project < GUI < CLI < Quota < BottomToggle < WorkspaceToggle.
+			if !(projBtn.Bounds.X < guiBtn.Bounds.X && guiBtn.Bounds.X < cliBtn.Bounds.X &&
+				cliBtn.Bounds.X < quotaBtn.Bounds.X && quotaBtn.Bounds.X < botBtn.Bounds.X && botBtn.Bounds.X < wsBtn.Bounds.X) {
+				t.Fatalf("unexpected topbar control order: proj=%.0f gui=%.0f cli=%.0f quota=%.0f bot=%.0f ws=%.0f",
+					projBtn.Bounds.X, guiBtn.Bounds.X, cliBtn.Bounds.X, quotaBtn.Bounds.X, botBtn.Bounds.X, wsBtn.Bounds.X)
+			}
+			// Compact quota pill must stay narrow (<= 176px) and never bloat with multi-provider logos.
+			if quotaBtn.Bounds.W > 176 {
+				t.Fatalf("compact quota pill too wide: %.1fpx (want <=176px)", quotaBtn.Bounds.W)
+			}
+			// No Back/Forward nav clutter in the floating topbar.
+			if _, hasBack := tt.AccessByRole(ui.RoleButton, "返回"); hasBack {
+				t.Fatal("floating topbar must not render Back arrow clutter")
+			}
+
+			saveShotIfRequested(t, "topbar-v2-"+tc.name, tt.Image())
+
+			// Clicking the compact quota pill still opens the full multi-provider Quota Popover.
+			tt.ClickAt(quotaBtn.Bounds.X+quotaBtn.Bounds.W/2, quotaBtn.Bounds.Y+quotaBtn.Bounds.H/2)
+			tt.Frame()
+			if !s.quotaPopOpen || !tt.HasText("进入配额与用量看板") {
+				t.Fatalf("clicking compact quota pill did not open full Quota Popover: open=%v", s.quotaPopOpen)
+			}
+			s.quotaPopOpen = false
+			tt.Frame()
+
+			// Clicking Project capsule opens the project switcher popover in Sessions mode too!
+			tt.ClickAt(projBtn.Bounds.X+projBtn.Bounds.W/2, projBtn.Bounds.Y+projBtn.Bounds.H/2)
+			tt.Frame()
+			if !s.workbench.topProjMenuOpen || !tt.HasText("添加项目") {
+				t.Fatalf("clicking topbar project pill did not open project picker popover: open=%v", s.workbench.topProjMenuOpen)
+			}
+		})
 	}
 }

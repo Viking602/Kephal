@@ -199,7 +199,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 								})
 							})
 
-							ui.Scroll(c.Key("new-proj-pop-scroll")).MaxHeight(240).FillWidth().Children(func() {
+							ui.Scroll(c.Key("new-proj-pop-scroll")).MaxHeight(240).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 								ui.Column(c).FillWidth().Gap(2).Children(func() {
 									for _, pr := range s.sortedVisibleProjects() {
 										item := pr
@@ -326,9 +326,9 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 
 				// 2. Centered Nebula Glass Studio Composer Card
 				ui.Column(c).FillWidth().Gap(10).Margin(4, 0, 0, 0).Children(func() {
-					cardRad := float32(12)
+					cardRad := radiusCard
 					if p.Nebula {
-						cardRad = 16
+						cardRad = radiusShell
 					}
 					card := ui.Column(c.Key("new-composer-card")).FillWidth().Gap(10).Padding(13, 15, 11, 15).
 						Radius(cardRad).Transition(p.Transition)
@@ -1093,6 +1093,10 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			topPad = 70
 		}
 	}
+	barBottom := max(float32(8), bottomInset-16)
+	if v.listLastH > 0 {
+		barBottom = min(barBottom, max(float32(8), v.listLastH-topPad-64))
+	}
 	listEl := ui.List(c.Key("timeline"), &v.list, total, func(i int) {
 		chatLane(c, func() {
 			if hasOlder && i == 0 {
@@ -1125,6 +1129,7 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			s.renderTimelineListRow(c, p, t, v, row)
 		})
 	}).Grow(1).MinHeight(0).Fill().Padding(topPad, 22, bottomInset, 22).
+		ScrollbarInsets(topPad, 2, barBottom, 0).
 		TrackScroll(&v.timelineScroll).Label(s.tr("Conversation"))
 
 	// Keep the timeline pinned at the bottom across viewport resizes (e.g. toggling the

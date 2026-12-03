@@ -142,9 +142,14 @@ func (m liquidGlassMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]
 	// 1. Single-pass Metal Liquid Glass shader: curved lens bezel refraction + blur + tint + specular rim.
 	m.Glass.PaintMaterial(p, box, radii)
 
-	// 2. Crisp optical specular top sheen (subtle light catch enhancing curved glass depth).
+	// 2. Crisp optical specular top-left bevel & diagonal sheen (enhances curved Liquid Glass depth
+	// and illuminates the left/top lens lip cleanly alongside Metal's vertical rim).
 	if m.SheenTop.A > 0 {
-		paintGlassOpticalSheen(p, box, radii, m.SheenTop, ui.Transparent)
+		specA := float32(m.SheenTop.A) / 255.0 * 2.2
+		if specA > 0.82 {
+			specA = 0.82
+		}
+		paintGlassOpticalSheen(p, box, radii, m.SheenTop, ui.Color{R: m.SheenTop.R, G: m.SheenTop.G, B: m.SheenTop.B, A: uint8(clampF32(specA*255, 0, 255))})
 	}
 }
 
@@ -160,33 +165,198 @@ func paintGlassOpticalSheen(p *ui.Painter, box ui.Rect, radii [4]float32, sheenT
 	}
 	p.Clip(box, rad, func() {
 		if sheenTop.A > 0 {
-			sheenH := min(box.H*0.36, 56)
+			sheenH := min(box.H*0.44, 72)
 			if sheenH > 4 {
 				p.FillGradient(ui.Rect{X: box.X, Y: box.Y, W: box.W, H: sheenH}, ui.LinearGradient{
-					Angle: 180,
+					Angle: 152,
 					Stops: []ui.GradientStop{
 						{Color: sheenTop, At: 0},
+						{Color: sheenTop.Alpha(float32(sheenTop.A) / 255.0 * 0.42), At: 0.45},
 						{Color: sheenTop.Alpha(0), At: 1},
 					},
 				}, 0)
 			}
 		}
 		if specEdge.A > 0 {
-			inset := min(rad*0.55, 10)
+			inset := min(rad*0.52, 10)
 			w := box.W - inset*2
+			baseA := float32(specEdge.A) / 255.0
 			if w > 8 {
+				// Directional top-left luminous specular rim tapering smoothly across the top edge.
 				p.FillGradient(ui.Rect{X: box.X + inset, Y: box.Y + 0.5, W: w, H: 1}, ui.LinearGradient{
 					Angle: 90,
 					Stops: []ui.GradientStop{
 						{Color: specEdge.Alpha(0), At: 0},
-						{Color: specEdge, At: 0.16},
-						{Color: specEdge, At: 0.84},
+						{Color: specEdge, At: 0.14},
+						{Color: specEdge.Alpha(baseA * 0.82), At: 0.58},
+						{Color: specEdge.Alpha(baseA * 0.52), At: 0.88},
+						{Color: specEdge.Alpha(0), At: 1},
+					},
+				}, 0.5)
+				// Subtle bottom internal-reflection catchlight lip for physical thick-glass depth.
+				if box.H > 26 {
+					botA := baseA * 0.30
+					p.FillGradient(ui.Rect{X: box.X + inset, Y: box.Y + box.H - 1.3, W: w, H: 0.8}, ui.LinearGradient{
+						Angle: 90,
+						Stops: []ui.GradientStop{
+							{Color: specEdge.Alpha(0), At: 0},
+							{Color: specEdge.Alpha(botA * 0.65), At: 0.24},
+							{Color: specEdge.Alpha(botA), At: 0.72},
+							{Color: specEdge.Alpha(0), At: 1},
+						},
+					}, 0.4)
+				}
+			}
+			// Directional left-edge specular bevel highlight (matching top-left studio illumination).
+			leftH := min(box.H-inset*2, max(box.H*0.64, 24))
+			if leftH > 10 && box.W > 24 {
+				leftA := baseA * 0.68
+				p.FillGradient(ui.Rect{X: box.X + 0.5, Y: box.Y + inset, W: 1, H: leftH}, ui.LinearGradient{
+					Angle: 180,
+					Stops: []ui.GradientStop{
+						{Color: specEdge.Alpha(0), At: 0},
+						{Color: specEdge.Alpha(leftA), At: 0.14},
+						{Color: specEdge.Alpha(leftA * 0.38), At: 0.62},
 						{Color: specEdge.Alpha(0), At: 1},
 					},
 				}, 0.5)
 			}
 		}
 	})
+}
+
+// paintLiquidGlassBevel overlays a precision sculptural glass bevel rim (luminous top-left
+// specular catchlight + subtle bottom-right etched edge) on floating cards, islands, and docks.
+func paintLiquidGlassBevel(pt *ui.Painter, r ui.Rect, radius float32, p palette, prominent bool) {
+	if r.W <= 8 || r.H <= 8 || glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
+		return
+	}
+	var sheen, spec ui.Color
+	if p.Dark {
+		sheen = ui.RGBA(255, 255, 255, 0.046)
+		spec = ui.RGBA(255, 255, 255, 0.19)
+		if prominent {
+			sheen = ui.RGBA(255, 255, 255, 0.070)
+			spec = ui.RGBA(255, 255, 255, 0.27)
+		}
+	} else {
+		sheen = ui.RGBA(255, 255, 255, 0.23)
+		spec = ui.RGBA(255, 255, 255, 0.85)
+		if prominent {
+			sheen = ui.RGBA(255, 255, 255, 0.33)
+			spec = ui.RGBA(255, 255, 255, 0.94)
+		}
+	}
+	paintGlassOpticalSheen(pt, r, [4]float32{radius, radius, radius, radius},
+		scaleGlassSheen(sheen, p.GlassLevel),
+		scaleGlassSheen(spec, p.GlassLevel),
+	)
+}
+
+// paintLiquidActivePill paints the signature sculpted Liquid Glass active selection capsule
+// harmonized to the active theme (Graphite silver-quartz, FireFly ivory-jade, Nebula lilac-ice)
+// with crisp bright top-left specular bevel and soft floating lift.
+func paintLiquidActivePill(pt *ui.Painter, r ui.Rect, radius float32, p palette, alpha float32) {
+	op := clampF32(alpha, 0, 1)
+	if r.W <= 4 || r.H <= 4 || op <= 0.01 {
+		return
+	}
+	rad := min(radius, min(r.W, r.H)*0.5)
+	if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
+		bg := p.SidebarRowSelected
+		bd := p.BorderStrong
+		if !p.Dark && p.Mono {
+			bg = ui.Hex("#EAEDF1")
+			bd = ui.Hex("#B8BDC6")
+		} else if !p.Dark && p.Spring {
+			bg = ui.Hex("#FFFFFF")
+			bd = ui.RGBA(37, 169, 153, 0.34)
+		} else if !p.Dark && p.Nebula {
+			bg = ui.Hex("#FFFFFF")
+			bd = ui.RGBA(124, 58, 237, 0.30)
+		}
+		pt.Fill(r, scaleColorAlpha(bg, op), rad)
+		pt.Stroke(r, scaleColorAlpha(bd, op), rad, 1)
+		return
+	}
+
+	if p.Dark {
+		pt.Shadow(r, rad, 0, 5, 16, 0, ui.RGBA(0, 0, 0, 0.42*op))
+		var g0, g1, g2, rim ui.Color
+		switch {
+		case p.Spring:
+			g0 = ui.RGBA(56, 178, 164, 0.20*op)
+			g1 = ui.RGBA(74, 194, 178, 0.12*op)
+			g2 = ui.RGBA(203, 178, 125, 0.14*op)
+			rim = ui.RGBA(218, 246, 240, 0.24*op)
+		case p.Nebula && !p.Mono:
+			g0 = ui.RGBA(139, 92, 246, 0.24*op)
+			g1 = ui.RGBA(56, 189, 248, 0.13*op)
+			g2 = ui.RGBA(186, 156, 255, 0.18*op)
+			rim = ui.RGBA(232, 226, 255, 0.24*op)
+		default:
+			g0 = ui.RGBA(255, 255, 255, 0.13*op)
+			g1 = ui.RGBA(206, 224, 224, 0.095*op)
+			g2 = ui.RGBA(244, 248, 252, 0.15*op)
+			rim = ui.RGBA(255, 255, 255, 0.22*op)
+		}
+		pt.Fill(r, ui.RGBA(255, 255, 255, 0.04*op), rad)
+		pt.FillGradient(r, ui.LinearGradient{
+			Angle: 102,
+			Stops: []ui.GradientStop{
+				{Color: g0, At: 0},
+				{Color: g1, At: 0.56},
+				{Color: g2, At: 1},
+			},
+		}, rad)
+		pt.Stroke(r, rim, rad, 1)
+		paintGlassOpticalSheen(pt, r, [4]float32{rad, rad, rad, rad},
+			ui.RGBA(255, 255, 255, 0.055*op),
+			ui.RGBA(255, 255, 255, 0.34*op),
+		)
+		return
+	}
+
+	// Luminous frosted quartz-pearl glass pill with subtle theme-harmonized refraction and floating lift.
+	var shLift, shContact, g0, g1, g2, rim ui.Color
+	switch {
+	case p.Spring:
+		shLift = ui.RGBA(22, 62, 58, 0.105*op)
+		shContact = ui.RGBA(22, 62, 58, 0.05*op)
+		g0 = ui.RGBA(255, 255, 255, 0.74*op)
+		g1 = ui.RGBA(224, 246, 240, 0.68*op)
+		g2 = ui.RGBA(254, 251, 243, 0.84*op)
+		rim = ui.RGBA(255, 255, 255, 0.92*op)
+	case p.Nebula && !p.Mono:
+		shLift = ui.RGBA(56, 38, 128, 0.11*op)
+		shContact = ui.RGBA(56, 38, 128, 0.05*op)
+		g0 = ui.RGBA(255, 255, 255, 0.74*op)
+		g1 = ui.RGBA(238, 231, 255, 0.66*op)
+		g2 = ui.RGBA(232, 248, 255, 0.80*op)
+		rim = ui.RGBA(255, 255, 255, 0.92*op)
+	default:
+		shLift = ui.RGBA(18, 24, 34, 0.095*op)
+		shContact = ui.RGBA(18, 24, 34, 0.05*op)
+		g0 = ui.RGBA(255, 255, 255, 0.90*op)
+		g1 = ui.RGBA(244, 248, 250, 0.84*op)
+		g2 = ui.RGBA(255, 255, 255, 0.96*op)
+		rim = ui.RGBA(22, 26, 34, 0.075*op)
+	}
+	pt.Shadow(r, rad, 0, 5, 16, 0, shLift)
+	pt.Shadow(r, rad, 0, 1, 3, 0, shContact)
+	pt.FillGradient(r, ui.LinearGradient{
+		Angle: 98,
+		Stops: []ui.GradientStop{
+			{Color: g0, At: 0},
+			{Color: g1, At: 0.54},
+			{Color: g2, At: 1},
+		},
+	}, rad)
+	pt.Stroke(r, rim, rad, 1)
+	paintGlassOpticalSheen(pt, r, [4]float32{rad, rad, rad, rad},
+		ui.RGBA(255, 255, 255, 0.30*op),
+		ui.RGBA(255, 255, 255, 0.96*op),
+	)
 }
 
 func frostedOpaqueFallback(c ui.Color) ui.Color {
@@ -297,7 +467,7 @@ func liquidGlassBorder(p palette) ui.Color {
 	if glassIsSolid(level) {
 		return p.Border
 	}
-	rim := ui.RGBA(255, 255, 255, 0.58)
+	rim := ui.RGBA(255, 255, 255, 0.74)
 	if p.Dark {
 		rim = ui.RGBA(255, 255, 255, 0.18)
 	}
@@ -340,6 +510,13 @@ func translucentGlassMaterial(p palette, base ui.Color, lightAlpha, darkAlpha fl
 	if p.Dark {
 		a = darkAlpha
 	}
+	if p.Mono {
+		if p.Dark {
+			a = max(a, 0.44)
+		} else {
+			a = max(a, 0.40)
+		}
+	}
 	a = scaleGlassTint(a, p.GlassLevel)
 	sheen, spec := frostedGlassSheen(p.Dark, false)
 	return frostedMaterial{
@@ -366,6 +543,13 @@ func shellGlassMaterial(p palette, base ui.Color, lightAlpha, darkAlpha, radius 
 	a := lightAlpha
 	if p.Dark {
 		a = darkAlpha
+	}
+	if p.Mono {
+		if p.Dark {
+			a = max(a, 0.44)
+		} else {
+			a = max(a, 0.40)
+		}
 	}
 	a = scaleGlassTint(a, p.GlassLevel)
 	sheen, spec := frostedGlassSheen(p.Dark, false)
@@ -464,18 +648,30 @@ func liquidDockMaterial(p palette, tint, fallback ui.Color, clarity float32, byp
 }
 
 // floatingDockRadius returns the unified outer corner radius shared by floating chat docks
-// (composer card & execution plan dock) so both layers align geometrically.
+// (composer card & execution plan dock) so they align geometrically with the L0 shell islands.
 func floatingDockRadius(p palette) float32 {
 	if p.Nebula {
-		return 16
+		return radiusShell
 	}
-	return 12
+	return radiusCard
 }
 
 // floatingDockGlassTint returns the theme-calibrated Liquid Glass tint shared by floating
 // chat docks (composer card & execution plan dock). When elevated is true (focused composer
 // or expanded plan checklist), translucency gently firms up for crisp text legibility.
 func floatingDockGlassTint(p palette, elevated bool) ui.Color {
+	if p.Mono {
+		if p.Dark {
+			if elevated {
+				return ui.RGBA(34, 37, 44, 0.48)
+			}
+			return ui.RGBA(28, 31, 37, 0.36)
+		}
+		if elevated {
+			return ui.RGBA(255, 255, 255, 0.58)
+		}
+		return ui.RGBA(255, 255, 255, 0.44)
+	}
 	if p.Spring {
 		if p.Dark {
 			if elevated {
@@ -521,15 +717,21 @@ func floatingDockGlassBorder(p palette) ui.Color {
 		}
 		return p.Border
 	}
+	if p.Mono {
+		if p.Dark {
+			return ui.RGBA(255, 255, 255, 0.16)
+		}
+		return ui.RGBA(24, 30, 42, 0.11)
+	}
 	if p.Spring {
 		if p.Dark {
-			return ui.RGBA(255, 255, 255, 0.14)
+			return ui.RGBA(255, 255, 255, 0.16)
 		}
-		return ui.RGBA(182, 141, 71, 0.28)
+		return ui.RGBA(36, 48, 52, 0.11)
 	}
 	if p.Nebula {
 		if p.Dark {
-			return ui.RGBA(255, 255, 255, 0.15)
+			return ui.RGBA(255, 255, 255, 0.16)
 		}
 		return ui.RGBA(34, 26, 82, 0.11)
 	}
@@ -541,28 +743,52 @@ func floatingDockGlassBorder(p palette) ui.Color {
 
 // floatingDockGlassShadow returns the calibrated soft ambient lift for floating Liquid Glass docks.
 func floatingDockGlassShadow(p palette) ui.Color {
+	if p.Dark {
+		return ui.RGBA(0, 0, 0, 0.46)
+	}
+	if p.Mono {
+		return ui.RGBA(18, 24, 34, 0.11)
+	}
 	if p.Spring {
-		return p.Shadow.Alpha(0.45)
+		return ui.RGBA(20, 44, 44, 0.11)
 	}
 	if p.Nebula {
-		return p.Shadow.Alpha(0.36)
-	}
-	if p.Dark {
-		return ui.RGBA(0, 0, 0, 0.48)
+		return ui.RGBA(30, 22, 74, 0.11)
 	}
 	return ui.RGBA(18, 24, 38, 0.11)
 }
 
 // paintFloatingDockTopCatchlight draws the subtle luminous top-rim hairline signature of
-// Vortex floating docks (Spring mint-to-gold, Nebula iris sheen, or crystalline white edge).
+// Vortex floating docks (sculpted white studio specular lip + optional Spring mint-gold or
+// Nebula iris-cyan chromatic prism kiss).
 func paintFloatingDockTopCatchlight(pt *ui.Painter, r ui.Rect, p palette, vis float32) {
 	if glassIsSolid(p.GlassLevel) || vis <= 0.01 || r.W <= 64 {
 		return
 	}
 	inset := min(r.W*0.12, 28)
-	lineRect := ui.Rect{X: r.X + inset, Y: r.Y, W: r.W - inset*2, H: 1.5}
+	// Base directional top-left white specular glass rim shared by all Liquid Glass themes.
+	specA := float32(0.84) * vis
+	if p.Dark {
+		specA = 0.24 * vis
+	}
+	spec := scaleGlassSheen(ui.RGBA(255, 255, 255, specA), p.GlassLevel)
+	if spec.A > 0 {
+		pt.FillGradient(ui.Rect{X: r.X + inset*0.65, Y: r.Y + 0.5, W: r.W - inset*1.3, H: 1}, ui.LinearGradient{
+			Angle: 90,
+			Stops: []ui.GradientStop{
+				{Color: spec.Alpha(0), At: 0},
+				{Color: spec, At: 0.16},
+				{Color: spec.Alpha(specA * 0.72), At: 0.65},
+				{Color: spec.Alpha(0), At: 1},
+			},
+		}, 0.5)
+	}
+	if p.Mono {
+		return
+	}
+	lineRect := ui.Rect{X: r.X + inset, Y: r.Y, W: r.W - inset*2, H: 1.4}
 	if p.Spring {
-		topA1, topA2 := float32(0.42)*vis, float32(0.55)*vis
+		topA1, topA2 := float32(0.32)*vis, float32(0.42)*vis
 		if p.Dark {
 			topA1, topA2 = 0.24*vis, 0.28*vis
 		}
@@ -574,7 +800,7 @@ func paintFloatingDockTopCatchlight(pt *ui.Painter, r ui.Rect, p palette, vis fl
 				{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.65},
 				{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
 			},
-		}, 0.75)
+		}, 0.7)
 		return
 	}
 	if p.Nebula {
@@ -590,26 +816,8 @@ func paintFloatingDockTopCatchlight(pt *ui.Painter, r ui.Rect, p palette, vis fl
 				{Color: p.SendGrad[1].Alpha(a2), At: 0.65},
 				{Color: p.SendGrad[1].Alpha(0), At: 1},
 			},
-		}, 0.75)
-		return
+		}, 0.7)
 	}
-	specA := float32(0.55) * vis
-	if p.Dark {
-		specA = 0.16 * vis
-	}
-	spec := scaleGlassSheen(ui.RGBA(255, 255, 255, specA), p.GlassLevel)
-	if spec.A == 0 {
-		return
-	}
-	pt.FillGradient(ui.Rect{X: r.X + inset, Y: r.Y + 0.5, W: r.W - inset*2, H: 1}, ui.LinearGradient{
-		Angle: 90,
-		Stops: []ui.GradientStop{
-			{Color: spec.Alpha(0), At: 0},
-			{Color: spec, At: 0.22},
-			{Color: spec, At: 0.78},
-			{Color: spec.Alpha(0), At: 1},
-		},
-	}, 0.5)
 }
 
 // liquidDropdownMaterial builds vivid Liquid Glass for dropdown menus & pickers
@@ -637,6 +845,18 @@ func liquidPopoverMaterialAlpha(p palette, lightAlpha, darkAlpha, clarity float3
 	a := lightAlpha
 	if p.Dark {
 		a = darkAlpha
+	}
+	if p.Dark {
+		a = max(a, 0.38)
+	} else {
+		a = max(a, 0.34)
+	}
+	if p.Mono {
+		if p.Dark {
+			a = max(a, 0.44)
+		} else {
+			a = max(a, 0.40)
+		}
 	}
 	a = scaleGlassTint(a, p.GlassLevel)
 	sheen, _ := frostedGlassSheen(p.Dark, true)
@@ -671,9 +891,16 @@ func liquidSettingsSheetMaterial(p palette, base ui.Color, bypass bool) ui.Mater
 			BypassBlur: true,
 		}
 	}
-	a := float32(0.36)
+	a := float32(0.60)
 	if p.Dark {
-		a = 0.40
+		a = 0.50
+	}
+	if p.Mono {
+		if p.Dark {
+			a = 0.56
+		} else {
+			a = 0.66
+		}
 	}
 	a = scaleGlassTint(a, p.GlassLevel)
 	sheen, _ := frostedGlassSheen(p.Dark, false)

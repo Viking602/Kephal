@@ -344,16 +344,47 @@ func renderDiffDeltaPair(c *ui.Context, p palette, added, removed int, fontSize 
 	if added <= 0 && removed <= 0 {
 		return
 	}
+	pillStyle := p.Nebula && fontSize >= 12
 	ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
 		if added > 0 {
-			ui.Text(c, fmt.Sprintf("+%d", added)).
-				Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
-				TextColor(p.Success).SingleLine()
+			if pillStyle {
+				addBg := p.Success.Alpha(0.11)
+				addBd := p.Success.Alpha(0.24)
+				if p.Dark {
+					addBg = p.Success.Alpha(0.15)
+					addBd = p.Success.Alpha(0.28)
+				}
+				ui.Row(c).Height(20).Padding(0, 6.5).Radius(10).Center().Shrink(0).
+					Background(addBg).Border(1, addBd).Children(func() {
+					ui.Text(c, fmt.Sprintf("+%d", added)).
+						Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize-1).FontWeight(fontWeight).
+						TextColor(p.Success).SingleLine()
+				})
+			} else {
+				ui.Text(c, fmt.Sprintf("+%d", added)).
+					Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+					TextColor(p.Success).SingleLine()
+			}
 		}
 		if removed > 0 {
-			ui.Text(c, fmt.Sprintf("-%d", removed)).
-				Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
-				TextColor(p.Danger).SingleLine()
+			if pillStyle {
+				delBg := p.Danger.Alpha(0.11)
+				delBd := p.Danger.Alpha(0.24)
+				if p.Dark {
+					delBg = p.Danger.Alpha(0.15)
+					delBd = p.Danger.Alpha(0.28)
+				}
+				ui.Row(c).Height(20).Padding(0, 6.5).Radius(10).Center().Shrink(0).
+					Background(delBg).Border(1, delBd).Children(func() {
+					ui.Text(c, fmt.Sprintf("-%d", removed)).
+						Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize-1).FontWeight(fontWeight).
+						TextColor(p.Danger).SingleLine()
+				})
+			} else {
+				ui.Text(c, fmt.Sprintf("-%d", removed)).
+					Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
+					TextColor(p.Danger).SingleLine()
+			}
 		}
 	})
 }
@@ -379,7 +410,16 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 	}
 
 	cardBg := p.Surface.Alpha(0.42)
-	if !p.Dark {
+	cardBd := p.BorderSubtle
+	if p.Nebula {
+		if p.Dark {
+			cardBg = ui.RGBA(255, 255, 255, 0.048)
+			cardBd = ui.RGBA(255, 255, 255, 0.11)
+		} else {
+			cardBg = ui.RGBA(255, 255, 255, 0.42)
+			cardBd = ui.RGBA(255, 255, 255, 0.72)
+		}
+	} else if !p.Dark {
 		cardBg = p.PanelOpaque.Alpha(0.54)
 	}
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion || s.bgResumeSnap
@@ -387,7 +427,7 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 
 	renderCard := func() {
 		card := ui.Column(c.Key(row.key)).FillWidth().Margin(2, 0, 2, 0).Padding(7, 10, 7, 10).Gap(4).
-			Radius(10).Background(cardBg).Border(1, p.BorderSubtle)
+			Radius(radiusCard).Background(cardBg).Border(1, cardBd)
 
 		card.Children(func() {
 			// Header row: "17 个已更改的文件  +425  -241              ↕  [diff] 打开差异"

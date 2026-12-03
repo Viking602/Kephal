@@ -25,6 +25,40 @@ type composerMarqueeColors struct {
 }
 
 func composerMarqueePalette(p palette) composerMarqueeColors {
+	if p.Mono {
+		if p.Dark {
+			return composerMarqueeColors{
+				baseRim: ui.RGBA(255, 255, 255, 0.16),
+				beam1: [4]ui.Color{
+					ui.Hex("#52525B"),
+					ui.Hex("#8E8E96"),
+					ui.Hex("#D4D4DC"),
+					ui.Hex("#F4F4F6"),
+				},
+				beam2: [4]ui.Color{
+					ui.Hex("#3F3F46"),
+					ui.Hex("#71717A"),
+					ui.Hex("#B4B4BC"),
+					ui.Hex("#E4E4E7"),
+				},
+			}
+		}
+		return composerMarqueeColors{
+			baseRim: ui.RGBA(38, 38, 42, 0.24),
+			beam1: [4]ui.Color{
+				ui.Hex("#52525B"),
+				ui.Hex("#2F2F33"),
+				ui.Hex("#18181B"),
+				ui.Hex("#6B6B73"),
+			},
+			beam2: [4]ui.Color{
+				ui.Hex("#71717A"),
+				ui.Hex("#3F3F46"),
+				ui.Hex("#27272A"),
+				ui.Hex("#8E8E96"),
+			},
+		}
+	}
 	if p.Spring {
 		if p.Dark {
 			return composerMarqueeColors{

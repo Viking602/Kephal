@@ -665,8 +665,8 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 					}
 				}
 
-				ui.Scroll(c.Key("settings-proj-scope-list")).MaxHeight(280).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Padding(5).Gap(1).Children(func() {
+				ui.Scroll(c.Key("settings-proj-scope-list")).MaxHeight(280).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
+					ui.Column(c).FillWidth().Padding(5, scrollbarGutter, 5, 5).Gap(1).Children(func() {
 						if len(activeList) == 0 && len(archivedList) == 0 {
 							ui.Row(c).FillWidth().Padding(16, 10).Center().Children(func() {
 								ui.Text(c, s.tr("No matching projects.")).FontSize(12.5).TextColor(p.TextMuted)

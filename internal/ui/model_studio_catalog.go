@@ -587,6 +587,131 @@ func (s *desktop) findCanonicalPickerModel(groups []pickerProviderGroup, rt, eff
 	}
 }
 
+// recentModelPick remembers a recently selected (model, execution agent, effort) combo
+// for the Cindy-style Recent ("最近") rail tab.
+type recentModelPick struct {
+	CanonicalKey string
+	RuntimeID    string
+	ModelID      string
+	Effort       domain.EffortLevel
+}
+
+func (s *desktop) canonicalPreferredTarget(cm pickerCanonicalModel, currentRT string) (rt, modelID string) {
+	if s.modelPreferredAgent != nil {
+		if prefRT := strings.TrimSpace(s.modelPreferredAgent[cm.CanonicalKey]); prefRT != "" && slices.Contains(cm.EligibleAgents, prefRT) {
+			if mid := strings.TrimSpace(cm.ModelIDByRT[prefRT]); mid != "" {
+				return prefRT, mid
+			}
+		}
+	}
+	return s.canonicalSelectTarget(cm, currentRT)
+}
+
+func (s *desktop) setCanonicalPreferredAgent(cm pickerCanonicalModel, rt string) {
+	if cm.CanonicalKey == "" || rt == "" {
+		return
+	}
+	if s.modelPreferredAgent == nil {
+		s.modelPreferredAgent = make(map[string]string)
+	}
+	s.modelPreferredAgent[cm.CanonicalKey] = rt
+}
+
+func (s *desktop) setCanonicalPreferredEffort(cm pickerCanonicalModel, eff domain.EffortLevel) {
+	if cm.CanonicalKey == "" {
+		return
+	}
+	if s.modelPreferredEffort == nil {
+		s.modelPreferredEffort = make(map[string]domain.EffortLevel)
+	}
+	s.modelPreferredEffort[cm.CanonicalKey] = eff
+}
+
+func (s *desktop) resolvedCanonicalEffort(
+	cm pickerCanonicalModel,
+	rowRT, rowModelID string,
+	selected bool,
+	activeEff domain.EffortLevel,
+) (domain.EffortLevel, []domain.EffortLevel) {
+	mEfforts := s.pickerEffortsForModel(rowRT, rowModelID)
+	if len(mEfforts) == 0 && len(cm.PrimaryModel.Efforts) > 0 {
+		mEfforts = cm.PrimaryModel.Efforts
+	}
+	if len(mEfforts) == 0 {
+		return domain.EffortDefault, nil
+	}
+	if selected {
+		return s.resolvedEffort(rowRT, rowModelID, activeEff), mEfforts
+	}
+	if s.modelPreferredEffort != nil {
+		if pref, ok := s.modelPreferredEffort[cm.CanonicalKey]; ok && pref != "" && slices.Contains(mEfforts, pref) {
+			return pref, mEfforts
+		}
+	}
+	if !s.composingNew {
+		if th, ok := s.current(); ok && th.ModelEfforts != nil {
+			if saved, ok := th.ModelEfforts[domain.ModelEffortKey(rowRT, rowModelID)]; ok && saved != "" && slices.Contains(mEfforts, saved) {
+				return saved, mEfforts
+			}
+		}
+	}
+	return s.resolvedEffort(rowRT, rowModelID, domain.EffortDefault), mEfforts
+}
+
+func (s *desktop) recordRecentModelPick(cm pickerCanonicalModel, rt, mid string, eff domain.EffortLevel) {
+	if cm.CanonicalKey == "" || rt == "" || mid == "" {
+		return
+	}
+	entry := recentModelPick{
+		CanonicalKey: cm.CanonicalKey,
+		RuntimeID:    rt,
+		ModelID:      mid,
+		Effort:       eff,
+	}
+	next := make([]recentModelPick, 0, 8)
+	next = append(next, entry)
+	for _, prev := range s.modelRecentPicks {
+		if prev.CanonicalKey == entry.CanonicalKey && prev.RuntimeID == entry.RuntimeID {
+			continue
+		}
+		next = append(next, prev)
+		if len(next) >= 8 {
+			break
+		}
+	}
+	s.modelRecentPicks = next
+}
+
+func (s *desktop) formatPickerRowSubtitle(cm pickerCanonicalModel, rowRT string, showProvider bool) string {
+	if s.isAGYOrchestrator(rowRT, cm.ModelIDByRT[rowRT]) {
+		if showProvider && cm.GroupName != "" {
+			return cm.GroupName + " · " + s.tr("Planner · Executor")
+		}
+		return s.tr("Planner · Executor")
+	}
+	if showProvider && cm.GroupName != "" {
+		return cm.GroupName
+	}
+	caps := cm.PrimaryModel.ResolveCapabilities(rowRT)
+	parts := make([]string, 0, 3)
+	if caps.Reasoning {
+		parts = append(parts, s.tr("Reasoning"))
+	}
+	if caps.Vision {
+		parts = append(parts, s.tr("Vision"))
+	}
+	if caps.ToolCalling {
+		parts = append(parts, s.tr("Tool calling"))
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " · ")
+	}
+	if cm.GroupName != "" {
+		return cm.GroupName
+	}
+	return ""
+}
+
 func (s *desktop) canonicalSelectTarget(cm pickerCanonicalModel, currentRT string) (rt, modelID string) {
 	if currentRT != "" && slices.Contains(cm.EligibleAgents, currentRT) {
 		if mid := strings.TrimSpace(cm.ModelIDByRT[currentRT]); mid != "" {

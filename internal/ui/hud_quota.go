@@ -7,10 +7,11 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
+	"kephal/internal/ui/kubai"
 )
 
 // ============================================================================
@@ -635,29 +636,79 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 	}
 	reduceMotion := s.reduceMotion(c)
 
-	pillBg := p.PanelOpaque
-	if pillBg.A == 0 {
-		pillBg = p.Surface
+	// Pick the primary remaining percentage to surface on the compact capsule:
+	// surface critically low quota (<=20%) immediately; otherwise prefer the active thread's
+	// runtime quota, falling back to the tightest remaining quota across connected providers.
+	activeRT := ""
+	if s.composingNew {
+		activeRT = s.newRuntime
+	} else if cur, ok := s.current(); ok {
+		activeRT = cur.Runtime
+	}
+	summaryPct := -1.0
+	minPct := 101.0
+	activePct := -1.0
+	tipParts := make([]string, 0, len(items))
+	for _, it := range items {
+		_, wpct := nebulaTightestWindow(s, it)
+		if wpct < minPct {
+			minPct = wpct
+		}
+		if strings.EqualFold(it.Runtime, activeRT) {
+			activePct = wpct
+		}
+		tipParts = append(tipParts, fmt.Sprintf("%s %.0f%%", it.ShortName, math.Round(wpct)))
+	}
+	switch {
+	case minPct <= 20:
+		summaryPct = minPct
+	case activePct >= 0:
+		summaryPct = activePct
+	default:
+		summaryPct = minPct
+	}
+	if summaryPct < 0 || summaryPct > 100 {
+		summaryPct = 0
+	}
+
+	pillBg := ui.RGBA(255, 255, 255, 0.44)
+	pillHov := ui.RGBA(255, 255, 255, 0.68)
+	trackCol := ui.RGBA(24, 28, 36, 0.12)
+	barCol := p.Primary.Alpha(0.80)
+	if p.Mono && !p.Dark {
+		pillBg = ui.RGBA(255, 255, 255, 0.36)
+		pillHov = ui.RGBA(255, 255, 255, 0.58)
+		barCol = ui.RGBA(32, 36, 44, 0.76)
+	} else if p.Spring && !p.Dark {
+		trackCol = ui.RGBA(36, 48, 52, 0.13)
+		barCol = ui.Hex("#1E8C80")
+	} else if p.Nebula && !p.Dark {
+		trackCol = ui.RGBA(48, 36, 108, 0.13)
+		barCol = ui.Hex("#6D28D9")
+	} else if p.Dark {
+		pillBg = ui.RGBA(255, 255, 255, 0.085)
+		pillHov = ui.RGBA(255, 255, 255, 0.135)
+		trackCol = ui.RGBA(255, 255, 255, 0.15)
+		barCol = ui.RGBA(232, 234, 242, 0.80)
+		if p.Spring {
+			barCol = ui.Hex("#4AC2B2")
+		} else if p.Nebula && !p.Mono {
+			barCol = ui.Hex("#A78BFA")
+		}
+	}
+	pctCol := p.Text
+	if summaryPct <= 20 {
+		barCol = hudHealthColor(p, summaryPct)
+		pctCol = barCol
 	}
 
 	btn := ui.ButtonBase(c.Key("header-quota-pill")).Label(s.tr("Provider quota")).
-		Height(28).Padding(0, 10, 0, 10).Gap(9).Radius(9).
+		Height(28).Padding(0, 11, 0, 10).Gap(7).Radius(14).
 		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).
-		Border(1, liquidGlassBorder(p)).
+		Background(pillBg).Border(1, ui.Transparent).
 		Transition(s.withEnterMotion(p.Transition, reduceMotion, ui.Motion{Opacity: 0, Scale: 0.96, Y: -3}))
-	// header-quota-pill sits inside the static top command bar (nothing scrolls behind it),
-	// so zero-split translucent silk glass preserves its frosted luminous capsule without
-	// adding a per-frame backdrop read pass during main-window scrolling.
-	lightA, darkA := float32(0.56), float32(0.46)
 	if btn.Hovered() || s.quotaPopOpen {
-		lightA, darkA = 0.76, 0.64
-		btn.BorderColor(p.BorderStrong)
-	}
-	btn.Material(translucentGlassMaterial(p, pillBg, lightA, darkA))
-
-	trackCol := p.SurfaceHover
-	if p.Dark {
-		trackCol = p.BorderStrong.Alpha(0.55)
+		btn.Background(pillHov).BorderColor(p.Border)
 	}
 
 	chevProg := s.animatedDisclosureProgress(btn, "hdr-quota-chev", s.quotaPopOpen, reduceMotion)
@@ -676,55 +727,29 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 	(*popSt).wasOpen = s.quotaPopOpen
 	popEntered := (*popSt).entered
 
+	caption := s.tr("Provider quota")
+	if !s.isZH() {
+		caption = "Quota"
+	}
+
 	btn.Children(func() {
-		itemTrans := s.quotaCardEnterTransition(reduceMotion)
-		for idx, it := range items {
-			if idx > 0 {
-				ui.Box(c).Width(1).Height(12).Background(p.BorderSubtle).Shrink(0)
-			}
-			pct := it.MinRem
-			if it.HasWeekly {
-				pct = it.WeeklyRem
-			}
-			barCol := hudHealthColor(p, pct)
-			pctCol := p.TextMuted
-			if pct <= 15 {
-				pctCol = barCol
-			}
-			if p.Nebula {
-				// v10 design title-bar chip: 「Codex 5h 62% | Claude 周 18%」 — tightest window per provider.
-				win, wpct := nebulaTightestWindow(s, it)
-				ui.Row(c.Key("hdr-quota-item-"+it.Runtime)).AlignItems(ui.Center).Gap(5).Shrink(0).
-					Transition(itemTrans).Children(func() {
-					runtimeLogo(c, it.Runtime, 13)
-					ui.Text(c, it.ShortName).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-					ui.Text(c, win).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-					applyNumericContentTransition(
-						ui.Text(c.Key("hdr-quota-pct-"+it.Runtime), fmt.Sprintf("%.0f%%", math.Round(wpct))).FontSize(11.5).FontWeight(620).
-							FontFeatures("tnum").TextColor(hudHealthColor(p, wpct)).SingleLine(),
-						reduceMotion, s.themeWave.active,
-					)
-				})
-				continue
-			}
-			ui.Row(c.Key("hdr-quota-item-"+it.Runtime)).AlignItems(ui.Center).Gap(5).Shrink(0).
-				Transition(itemTrans).Children(func() {
-				runtimeLogo(c, it.Runtime, 13)
-				animatedFuelBar(c, "hdr-fuel-"+it.Runtime, 22, 4, float32(pct), 0, barCol, trackCol)
-				applyNumericContentTransition(
-					ui.Text(c.Key("hdr-quota-pct-"+it.Runtime), fmt.Sprintf("%.0f%%", math.Round(pct))).FontSize(11).FontWeight(560).
-						FontFeatures("tnum").TextColor(pctCol).SingleLine(),
-					reduceMotion, s.themeWave.active,
-				)
-			})
-		}
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0).Rotate(180 * chevProg)
+		ui.Icon(c, kubai.Puzzle()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+		ui.Text(c, caption).FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine().Shrink(0)
+		animatedFuelBar(c, "hdr-fuel-summary", 36, 4.5, float32(summaryPct), 0, barCol, trackCol)
+		applyNumericContentTransition(
+			ui.Text(c.Key("hdr-quota-pct-summary"), fmt.Sprintf("%.0f%%", math.Round(summaryPct))).FontSize(11.5).FontWeight(620).
+				FontFeatures("tnum").TextColor(pctCol).SingleLine(),
+			reduceMotion, s.themeWave.active,
+		)
 	}).OnClick(func() {
 		s.quotaPopOpen = !s.quotaPopOpen
 		if s.quotaPopOpen && s.connected {
 			s.probe()
 		}
 	})
+	if !btn.Focused() && !s.quotaPopOpen && len(tipParts) > 0 {
+		overlay.Tooltip(c, btn, strings.Join(tipParts, " · "), overlay.TooltipProps{})
+	}
 
 	var popFocusWithin, popPressedOutside bool
 	ui.PopoverBase(c.Key("header-quota-pop"), btn, &s.quotaPopOpen, func(panel ui.Element) {

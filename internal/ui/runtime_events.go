@@ -400,7 +400,7 @@ func (s *desktop) expandableCenteredEventDivider(
 						ui.Spacer(c)
 						action.CopyButton(c.Key("copy-"+key), fullText, action.CopyButtonProps{Size: ltheme.Small})
 					})
-					ui.Scroll(c.Key("body-"+key)).MaxHeight(140).FillWidth().Padding(6, 9).Radius(7).
+					ui.Scroll(c.Key("body-"+key)).MaxHeight(140).FillWidth().Padding(6, scrollbarGutter, 6, 9).ScrollbarInsets(2, 0, 2, 0).Radius(7).
 						Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
 						ui.Text(c, fullText).Font(p.CodeFont).FontSize(11.5).LineHeight(1.48).TextColor(p.TextMuted).Selectable()
 					})
@@ -1182,8 +1182,8 @@ func (s *desktop) renderHookInspectorPopover(
 			})
 
 			// Grouped lifecycle stage list (4 concise stage rows instead of 16 raw spam rows)
-			ui.Scroll(c.Key(key + "/list")).MaxHeight(min(300, max(120, height-100))).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Padding(6, 8, 8, 8).Gap(4).Children(func() {
+			ui.Scroll(c.Key(key + "/list")).MaxHeight(min(300, max(120, height-100))).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
+				ui.Column(c).FillWidth().Padding(6, scrollbarGutter, 8, 8).Gap(4).Children(func() {
 					for _, st := range stages {
 						dotCol := p.OkText
 						if st.failed > 0 {
@@ -1689,7 +1689,7 @@ func (s *desktop) permissionsApprovalCard(c *ui.Context, p palette, a domain.App
 			}
 		})
 
-		ui.Scroll(c.Key("perm-detail-"+a.ID)).MaxHeight(100).FillWidth().Padding(8, 10).Radius(8).
+		ui.Scroll(c.Key("perm-detail-"+a.ID)).MaxHeight(100).FillWidth().Padding(8, scrollbarGutter, 8, 10).ScrollbarInsets(2, 0, 2, 0).Radius(8).
 			Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
 			ui.Text(c, detail).Font(p.CodeFont).FontSize(11.5).LineHeight(1.45).TextColor(p.Text).Selectable()
 		})
@@ -1770,7 +1770,7 @@ func (s *desktop) approvalCard(c *ui.Context, p palette, a domain.Approval) {
 							animatedDiffStats(c, p, "appr-diff-"+a.ID, add, del, false)
 						})
 					}
-					ui.Scroll(c.Key("proposed-diff-"+a.ID)).MaxHeight(120).FillWidth().Radius(8).
+					ui.Scroll(c.Key("proposed-diff-"+a.ID)).MaxHeight(120).FillWidth().Padding(0, 4, 0, 0).ScrollbarInsets(2, 0, 2, 0).Radius(8).
 						Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
 						renderSyntaxCode(c, "approval-hl-"+a.ID, entry.Text, "diff", p.CodeFont, 11.5, 1.52, true, 8, 10)
 					})

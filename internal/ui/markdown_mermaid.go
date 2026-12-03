@@ -97,7 +97,7 @@ func (s *desktop) markdownMermaid(c *ui.Context, block *mmd.CodeBlockView, sourc
 	}
 	width, height := state.image.Size()
 	preview.Children(func() {
-		ui.ScrollHorizontal(c.Key("diagram-scroll")).AlignSelf(ui.Stretch).MinWidth(0).Children(func() {
+		ui.ScrollHorizontal(c.Key("diagram-scroll")).AlignSelf(ui.Stretch).MinWidth(0).Padding(0, 0, scrollbarCompactGutter, 0).Children(func() {
 			ui.Image(c, state.image).Size(float32(width), float32(height)).Shrink(0).Label("Mermaid diagram")
 		})
 	})

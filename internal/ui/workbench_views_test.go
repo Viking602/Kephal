@@ -531,7 +531,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 		tt.Advance(80 * time.Millisecond)
 	}
 
-	// 1. Capture exact topbar positions in GUI mode: [GUI | CLI], Bottom Terminal toggle, Right Workspace toggle.
+	// 1. Capture exact topbar positions in GUI mode: [桌面 | 终端], Bottom Terminal toggle, Right Workspace toggle.
 	guiBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, "桌面")
 	if !ok {
 		t.Fatal("expected GUI toggle button in GUI mode")
@@ -569,7 +569,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 		t.Fatal("expected GUI -> CLI transition to settle strictly to 0 FPS")
 	}
 
-	// 3. Verify [GUI | CLI] did NOT move horizontally, Bottom Drawer button is GONE,
+	// 3. Verify [桌面 | 终端] did NOT move horizontally, Bottom Drawer button is GONE,
 	//    and Right Workspace button IS PRESENT at the exact same X position!
 	guiBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, "桌面")
 	if !ok {
@@ -580,7 +580,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 		t.Fatal("expected CLI toggle button in CLI mode")
 	}
 	if absF32(guiBtnInCLI.Bounds.X-guiBtnInGUI.Bounds.X) > 0.5 || absF32(cliBtnInCLI.Bounds.X-cliBtnInGUI.Bounds.X) > 0.5 {
-		t.Fatalf("[GUI | CLI] moved horizontally on switch! GUI: %.1f->%.1f, CLI: %.1f->%.1f",
+		t.Fatalf("[桌面 | 终端] moved horizontally on switch! GUI: %.1f->%.1f, CLI: %.1f->%.1f",
 			guiBtnInGUI.Bounds.X, guiBtnInCLI.Bounds.X, cliBtnInGUI.Bounds.X, cliBtnInCLI.Bounds.X)
 	}
 	if _, hasBottom := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); hasBottom {
@@ -615,7 +615,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 		t.Fatal("expected CLI + Right Workspace Panel to settle strictly to 0 FPS")
 	}
 
-	// 5. Switch CLI -> GUI and verify [GUI | CLI] stays locked at the exact same X coordinate.
+	// 5. Switch CLI -> GUI and verify [桌面 | 终端] stays locked at the exact same X coordinate.
 	s.selected = s.snapshot.Threads[0].ID
 	if err := tt.Click("桌面"); err != nil {
 		t.Fatalf("click GUI: %v", err)
@@ -629,7 +629,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	}
 	guiBtnBack, ok := tt.AccessByRole(ui.RoleButton, "桌面")
 	if !ok || absF32(guiBtnBack.Bounds.X-guiBtnInGUI.Bounds.X) > 0.5 {
-		t.Fatalf("[GUI | CLI] shifted after returning to GUI: want %.1f got %.1f", guiBtnInGUI.Bounds.X, guiBtnBack.Bounds.X)
+		t.Fatalf("[桌面 | 终端] shifted after returning to GUI: want %.1f got %.1f", guiBtnInGUI.Bounds.X, guiBtnBack.Bounds.X)
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); !ok {
 		t.Fatal("expected bottom terminal drawer toggle restored in GUI mode")

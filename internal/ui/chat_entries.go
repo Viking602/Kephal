@@ -259,7 +259,7 @@ func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []
 			Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
 			Shadow(0, 12, 30, 0, liquidGlassShadow(p)).Transition(s.upwardPopupTransition(c))
 		ui.Scroll(c.Key(key + "/warning-list")).Label(s.tr("Warnings in this turn")).
-			MaxHeight(min(280, max(0, height-48))).FillWidth().KeepScrollbars(true).Children(func() {
+			MaxHeight(min(280, max(0, height-48))).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).KeepScrollbars(true).Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
 				for i, message := range messages {
 					if i > 0 {
@@ -393,6 +393,97 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 	})
 }
 
+// styleUserMessageBubble paints the sculpted Liquid Glass user message bubble across
+// all presets (Graphite silver-quartz, FireFly ivory-jade, Nebula lilac-ice) with soft
+// ambient lift, crisp specular rim, and directional glass bevel.
+func styleUserMessageBubble(bubble ui.Element, p palette) float32 {
+	if !p.Nebula {
+		bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
+		return 18
+	}
+	const rad = radiusShell
+	bubble.Radius(rad, rad, radiusBadge, rad).Draw(func(pt *ui.Painter, r ui.Rect) {
+		if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
+			pt.Fill(r, p.MessageSurface, rad)
+			pt.Stroke(r, p.MessageBorder, rad, 1)
+			return
+		}
+		switch {
+		case p.Mono:
+			if p.Dark {
+				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.30))
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 138,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(255, 255, 255, 0.095), At: 0},
+						{Color: ui.RGBA(255, 255, 255, 0.055), At: 1},
+					},
+				}, rad)
+				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.15), rad, 1)
+			} else {
+				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(18, 24, 34, 0.075))
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 138,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(255, 255, 255, 0.72), At: 0},
+						{Color: ui.RGBA(236, 241, 244, 0.56), At: 1},
+					},
+				}, rad)
+				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.86), rad, 1)
+			}
+		case p.Spring:
+			if p.Dark {
+				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.30))
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 136,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(46, 152, 140, 0.20), At: 0},
+						{Color: ui.RGBA(203, 178, 125, 0.12), At: 1},
+					},
+				}, rad)
+				pt.Stroke(r, ui.RGBA(218, 248, 242, 0.19), rad, 1)
+			} else {
+				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(22, 88, 82, 0.085))
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 136,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(244, 254, 250, 0.82), At: 0},
+						{Color: ui.RGBA(228, 247, 241, 0.68), At: 0.56},
+						{Color: ui.RGBA(252, 246, 234, 0.64), At: 1},
+					},
+				}, rad)
+				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.88), rad, 1)
+			}
+		default:
+			// Nebula Glass
+			if p.Dark {
+				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.30))
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 136,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(139, 92, 246, 0.22), At: 0},
+						{Color: ui.RGBA(56, 189, 248, 0.13), At: 1},
+					},
+				}, rad)
+				pt.Stroke(r, ui.RGBA(232, 226, 255, 0.19), rad, 1)
+			} else {
+				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(46, 32, 118, 0.085))
+				pt.FillGradient(r, ui.LinearGradient{
+					Angle: 136,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(248, 246, 255, 0.84), At: 0},
+						{Color: ui.RGBA(234, 230, 254, 0.68), At: 0.56},
+						{Color: ui.RGBA(228, 244, 254, 0.62), At: 1},
+					},
+				}, rad)
+				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.88), rad, 1)
+			}
+		}
+		paintLiquidGlassBevel(pt, r, rad, p, false)
+	})
+	return rad
+}
+
 func (s *desktop) queuedMessageItem(
 	c *ui.Context, p palette, t domain.Thread, v *sessionView,
 	r domain.Run, timestamp string,
@@ -419,42 +510,7 @@ func (s *desktop) queuedMessageItem(
 			hasAtts := len(r.Attachments) > 0
 			bubble := ui.Column(c.Key("queued-imm-"+r.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
 			sentActive, sentProg := v.animateSentMessage(c, bubble, r.ID)
-			sheenRad := float32(18)
-			if p.Spring && !p.Dark {
-				sheenRad = 14
-				bubble.Draw(func(pt *ui.Painter, rr ui.Rect) {
-					pt.Shadow(rr, 14, 0, 3, 14, 0, ui.Hex("#24B3A2").Alpha(0.10))
-					pt.FillGradient(rr, ui.LinearGradient{
-						Angle: 135,
-						Stops: []ui.GradientStop{
-							{Color: ui.Hex("#E2FAF4"), At: 0},
-							{Color: ui.Hex("#ECEFFE"), At: 0.56},
-							{Color: ui.Hex("#FDECF4"), At: 1},
-						},
-					}, 14)
-					pt.Stroke(rr, ui.Hex("#24B3A2").Alpha(0.32), 14, 1)
-				})
-			} else if p.Nebula {
-				bBorder := p.MessageBorder
-				a0, a1 := float32(0.16), float32(0.10)
-				bdCol := bBorder.Alpha(0.74)
-				if !p.Dark {
-					a0, a1 = 0.24, 0.15
-					bdCol = bBorder
-				}
-				bubble.Draw(func(pt *ui.Painter, rr ui.Rect) {
-					pt.FillGradient(rr, ui.LinearGradient{
-						Angle: 135,
-						Stops: []ui.GradientStop{
-							{Color: p.PrimaryFill.Alpha(a0), At: 0},
-							{Color: p.AccentFill.Alpha(a1), At: 1},
-						},
-					}, 18)
-					pt.Stroke(rr, bdCol, 18, 1)
-				})
-			} else {
-				bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
-			}
+			sheenRad := styleUserMessageBubble(bubble, p)
 			if hasAtts && txt == "" && len(r.Skills) == 0 && len(r.Delegations) == 0 {
 				bubble.Padding(6).Radius(14)
 				sheenRad = 14
@@ -759,42 +815,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				if !sentActive {
 					promoteActive, promoteProg = v.animateQueuePromotion(c, bubble, e.RunID)
 				}
-				sheenRad := float32(18)
-				if p.Spring && !p.Dark {
-					sheenRad = 14
-					bubble.Draw(func(pt *ui.Painter, r ui.Rect) {
-						pt.Shadow(r, 14, 0, 3, 14, 0, ui.Hex("#24B3A2").Alpha(0.10))
-						pt.FillGradient(r, ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: ui.Hex("#E2FAF4"), At: 0},
-								{Color: ui.Hex("#ECEFFE"), At: 0.56},
-								{Color: ui.Hex("#FDECF4"), At: 1},
-							},
-						}, 14)
-						pt.Stroke(r, ui.Hex("#24B3A2").Alpha(0.32), 14, 1)
-					})
-				} else if p.Nebula {
-					bBorder := p.MessageBorder
-					a0, a1 := float32(0.16), float32(0.10)
-					bdCol := bBorder.Alpha(0.74)
-					if !p.Dark {
-						a0, a1 = 0.24, 0.15
-						bdCol = bBorder
-					}
-					bubble.Draw(func(pt *ui.Painter, r ui.Rect) {
-						pt.FillGradient(r, ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: p.PrimaryFill.Alpha(a0), At: 0},
-								{Color: p.AccentFill.Alpha(a1), At: 1},
-							},
-						}, 18)
-						pt.Stroke(r, bdCol, 18, 1)
-					})
-				} else {
-					bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
-				}
+				sheenRad := styleUserMessageBubble(bubble, p)
 				hasAtts := len(e.Attachments) > 0
 				if body == "" && hasAtts && len(e.Skills) == 0 && len(e.Delegations) == 0 && (e.Title == "" || e.Title == "User") {
 					bubble.Padding(6).Radius(14)
@@ -1307,7 +1328,7 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 					}
 				})
 				if detail != "" {
-					ui.Scroll(c.Key("failed-scroll-"+e.ID)).MaxHeight(130).FillWidth().Padding(2, 0).Children(func() {
+					ui.Scroll(c.Key("failed-scroll-"+e.ID)).MaxHeight(130).FillWidth().Padding(2, scrollbarCompactGutter, 2, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 						ui.Text(c, detail).Font(p.CodeFont).FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
 					})
 				}

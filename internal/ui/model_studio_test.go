@@ -91,29 +91,51 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			tt.Frame()
 
 			capBtn, okCap := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol 高")
+			quickBtn, okQuick := tt.AccessByRole(ui.RoleButton, "执行 Agent · 高")
 			searchIn, okSearch := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
-			slider, okSlider := tt.AccessByRole(ui.RoleSlider, "思考等级")
 			allBtn, okAll := tt.AccessByRole(ui.RoleButton, "全部模型")
-			if !okCap || !okSearch || !okSlider || !okAll {
-				t.Fatalf("missing picker controls: cap=%v search=%v slider=%v all=%v", okCap, okSearch, okSlider, okAll)
+			recBtn, okRec := tt.AccessByRole(ui.RoleButton, "最近")
+			freqBtn, okFreq := tt.AccessByRole(ui.RoleButton, "常用")
+			codexBtn, okCodex := tt.AccessByRole(ui.RoleButton, "OpenAI (Codex)")
+			plusBtn, okPlus := tt.AccessByRole(ui.RoleButton, "模型与供应商")
+			if !okCap || !okQuick || !okSearch || !okAll || !okRec || !okFreq || !okCodex || !okPlus {
+				t.Fatalf("missing picker controls: cap=%v quick=%v search=%v all=%v rec=%v freq=%v codex=%v plus=%v",
+					okCap, okQuick, okSearch, okAll, okRec, okFreq, okCodex, okPlus)
 			}
 
 			// Picker must attach ABOVE the collapsed capsule (R-39).
-			if slider.Bounds.Y+slider.Bounds.H >= capBtn.Bounds.Y {
-				t.Fatalf("picker must open upward above capsule: sliderBottom=%.1f capTop=%.1f", slider.Bounds.Y+slider.Bounds.H, capBtn.Bounds.Y)
+			if plusBtn.Bounds.Y+plusBtn.Bounds.H >= capBtn.Bounds.Y {
+				t.Fatalf("picker must open upward above capsule: panelBottom=%.1f capTop=%.1f", plusBtn.Bounds.Y+plusBtn.Bounds.H, capBtn.Bounds.Y)
 			}
-			// Left rail sits strictly to the left of the search/list area (48px narrow rail, R-17).
-			if allBtn.Bounds.X >= searchIn.Bounds.X+12 {
-				t.Fatalf("left rail button should align near left edge of panel: allX=%.1f searchX=%.1f", allBtn.Bounds.X, searchIn.Bounds.X)
+			// Twin-zone composer pill places quick-config zone right beside model picker trigger.
+			if quickBtn.Bounds.X < capBtn.Bounds.X+capBtn.Bounds.W-1 || math.Abs(float64(quickBtn.Bounds.Y-capBtn.Bounds.Y)) > 1 {
+				t.Fatalf("quick config pill must sit flush to the right of model pill: cap=%+v quick=%+v", capBtn.Bounds, quickBtn.Bounds)
+			}
+			// Left 44px vertical rail sits strictly to the left of the search/list area (Cindy §1.2).
+			if allBtn.Bounds.X+allBtn.Bounds.W > searchIn.Bounds.X {
+				t.Fatalf("left vertical rail should sit strictly left of search input: allRight=%.1f searchX=%.1f",
+					allBtn.Bounds.X+allBtn.Bounds.W, searchIn.Bounds.X)
+			}
+			if math.Abs(float64(allBtn.Bounds.X-recBtn.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-freqBtn.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-codexBtn.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-plusBtn.Bounds.X)) > 3 {
+				t.Fatalf("vertical rail icons must align in one column: allX=%.1f recX=%.1f freqX=%.1f codexX=%.1f plusX=%.1f",
+					allBtn.Bounds.X, recBtn.Bounds.X, freqBtn.Bounds.X, codexBtn.Bounds.X, plusBtn.Bounds.X)
+			}
+			if !(allBtn.Bounds.Y < recBtn.Bounds.Y && recBtn.Bounds.Y < freqBtn.Bounds.Y && freqBtn.Bounds.Y < codexBtn.Bounds.Y && codexBtn.Bounds.Y < plusBtn.Bounds.Y) {
+				t.Fatalf("vertical rail order mismatch: allY=%.1f recY=%.1f freqY=%.1f codexY=%.1f plusY=%.1f",
+					allBtn.Bounds.Y, recBtn.Bounds.Y, freqBtn.Bounds.Y, codexBtn.Bounds.Y, plusBtn.Bounds.Y)
 			}
 
 			baseSearchY := searchIn.Bounds.Y
-			baseSliderY := slider.Bounds.Y
-			baseSpan := baseSliderY - baseSearchY
+			basePlusY := plusBtn.Bounds.Y
+			baseSpan := basePlusY - baseSearchY
 
-			// Verify strictly fixed panel geometry across All, Frequent, OpenAI (Codex), Claude, AGY, and empty search (R-19).
+			// Verify strictly fixed panel geometry across All, Recent, Frequent, OpenAI (Codex), Claude, AGY, and empty search (R-19).
 			for _, tab := range []struct{ label, id string }{
 				{"全部模型", ""},
+				{"最近", "recent"},
 				{"常用", "frequent"},
 				{"OpenAI (Codex)", "codex"},
 				{"Claude Code", "claude"},
@@ -126,13 +148,13 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 					t.Fatalf("click %q selected tab %q, want %q", tab.label, s.modelProviderTab, tab.id)
 				}
 				s2, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
-				sl2, ok2 := tt.AccessByRole(ui.RoleSlider, "思考等级")
+				p2, ok2 := tt.AccessByRole(ui.RoleButton, "模型与供应商")
 				if !ok1 || !ok2 {
-					t.Fatalf("tab %q missing search/slider", tab.label)
+					t.Fatalf("tab %q missing search/plus controls", tab.label)
 				}
-				if math.Abs(float64(s2.Bounds.Y-baseSearchY)) > 0.5 || math.Abs(float64((sl2.Bounds.Y-s2.Bounds.Y)-baseSpan)) > 0.5 {
+				if math.Abs(float64(s2.Bounds.Y-baseSearchY)) > 0.5 || math.Abs(float64((p2.Bounds.Y-s2.Bounds.Y)-baseSpan)) > 0.5 {
 					t.Fatalf("tab %q changed fixed panel height: searchY=%.1f->%.1f span=%.1f->%.1f",
-						tab.label, baseSearchY, s2.Bounds.Y, baseSpan, sl2.Bounds.Y-s2.Bounds.Y)
+						tab.label, baseSearchY, s2.Bounds.Y, baseSpan, p2.Bounds.Y-s2.Bounds.Y)
 				}
 			}
 
@@ -140,9 +162,22 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			s.modelSearch = "zz-no-match-999"
 			tt.Frame()
 			s3, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
-			sl3, ok2 := tt.AccessByRole(ui.RoleSlider, "思考等级")
-			if !ok1 || !ok2 || math.Abs(float64((sl3.Bounds.Y-s3.Bounds.Y)-baseSpan)) > 0.5 {
+			p3, ok2 := tt.AccessByRole(ui.RoleButton, "模型与供应商")
+			if !ok1 || !ok2 || math.Abs(float64((p3.Bounds.Y-s3.Bounds.Y)-baseSpan)) > 0.5 {
 				t.Fatalf("empty search changed fixed panel height")
+			}
+
+			// Clicking right-zone Quick Config pill switches directly to Quick Agent & Effort Popover above the capsule.
+			tt.ClickAt(quickBtn.Bounds.X+quickBtn.Bounds.W/2, quickBtn.Bounds.Y+quickBtn.Bounds.H/2)
+			tt.Frame()
+			slider, okSlider := tt.AccessByRole(ui.RoleSlider, "思考等级")
+			if !okSlider || s.modelPopOpen || s.modelEffortPopKey == "" {
+				t.Fatalf("right-zone quick pill must open Quick Agent & Effort Popover with slider (okSlider=%v modelPopOpen=%v effortKey=%q)",
+					okSlider, s.modelPopOpen, s.modelEffortPopKey)
+			}
+			if slider.Bounds.Y+slider.Bounds.H >= capBtn.Bounds.Y {
+				t.Fatalf("quick config popover must attach upward above capsule: sliderBottom=%.1f capTop=%.1f",
+					slider.Bounds.Y+slider.Bounds.H, capBtn.Bounds.Y)
 			}
 		})
 	}
@@ -165,7 +200,7 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	// 1. Clicking Claude in left rail ONLY browses the middle list — committed model & deck stay on Codex Ultra (R-29)!
+	// 1. Clicking Claude in left rail ONLY browses the list — committed model & capsule stay on Codex Ultra (R-29)!
 	if err := tt.Click("Claude Code"); err != nil {
 		t.Fatalf("click Claude Code rail icon: %v", err)
 	}
@@ -174,11 +209,11 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 		t.Fatalf("browsing rail must NOT commit agent/model change: got %+v", cur)
 	}
 	if !tt.HasText("Claude Opus 5.5") || !tt.HasText("Ultra") {
-		t.Fatalf("expected Claude models in middle list while bottom deck stays on Codex Ultra")
+		t.Fatalf("expected Claude models in list while capsule stays on Codex Ultra")
 	}
 
 	// 2. Clicking Claude Opus 5.5 commits cross-agent switch, applies Opus DefaultEffort (High) via Rule ③ (R-30/R-31),
-	//    and clears Codex-only ServiceTier (R-36).
+	//    clears Codex-only ServiceTier (R-36), AND immediately closes the picker (Cindy 1-click select).
 	if err := tt.Click("Claude Opus 5.5"); err != nil {
 		t.Fatalf("select Claude Opus 5.5: %v", err)
 	}
@@ -189,8 +224,15 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	if cur.ServiceTier != "" {
 		t.Fatalf("expected Codex ServiceTier cleared when switching to Claude (R-36), got %q", cur.ServiceTier)
 	}
+	if s.modelPopOpen {
+		t.Fatal("selecting a model row must immediately close the picker (Cindy 1-click select)")
+	}
 
-	// 3. Clicking Claude Haiku 5.5 (no-effort model, R-22/R-31) renders non-draggable "默认" pill and capsule "默认".
+	// 3. Re-open and click Claude Haiku 5.5 (no-effort model, R-22/R-31): auto-closes, capsule shows "默认",
+	//    and Quick Config Popover omits interactive slider.
+	s.modelPopOpen = true
+	s.modelProviderTab = "claude"
+	tt.Frame()
 	if err := tt.Click("Claude Haiku 5.5"); err != nil {
 		t.Fatalf("select Claude Haiku 5.5: %v", err)
 	}
@@ -198,14 +240,21 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	if cur.Runtime != "claude" || cur.Model != "haiku" || cur.Effort != domain.EffortDefault {
 		t.Fatalf("expected claude/haiku at EffortDefault, got rt=%q model=%q effort=%q", cur.Runtime, cur.Model, cur.Effort)
 	}
-	if _, hasSlider := tt.AccessByRole(ui.RoleSlider, "思考等级"); hasSlider {
-		t.Fatal("no-effort model must NOT render interactive slider (R-22)")
-	}
 	if _, hasCap := tt.AccessByRole(ui.RoleButton, "Claude Haiku 5.5 默认"); !hasCap {
 		t.Fatal("collapsed capsule must show '默认' for no-effort model (R-22)")
 	}
+	if err := tt.Click("执行 Agent · 默认"); err != nil {
+		t.Fatalf("open quick config popover for no-effort Haiku: %v", err)
+	}
+	if _, hasSlider := tt.AccessByRole(ui.RoleSlider, "思考等级"); hasSlider {
+		t.Fatal("no-effort model must NOT render interactive slider (R-22)")
+	}
+	s.modelEffortPopKey = ""
 
 	// 4. Switching back to Codex GPT-6.2-Sol restores saved Ultra from Thread.ModelEfforts (Rule ①, R-31)!
+	s.modelPopOpen = true
+	s.modelProviderTab = "claude"
+	tt.Frame()
 	codexBtn, okCodex := tt.AccessByRole(ui.RoleButton, "OpenAI (Codex)")
 	if !okCodex {
 		t.Fatal("missing OpenAI (Codex) rail button")
@@ -222,12 +271,27 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	}
 
 	// 5. Same-agent switch to GPT-6.2-Astra (not yet in ModelEfforts, supports Ultra) inherits current Ultra (Rule ②, R-32)!
+	s.modelPopOpen = true
+	s.modelProviderTab = "codex"
+	tt.Frame()
 	if err := tt.Click("GPT-6.2-Astra"); err != nil {
 		t.Fatalf("select same-agent GPT-6.2-Astra: %v", err)
 	}
 	cur, _ = s.current()
 	if cur.Model != "gpt-6.2-astra" || cur.Effort != domain.EffortUltra {
 		t.Fatalf("same-agent switch to model supporting Ultra should inherit Ultra (Rule ②), got model=%q effort=%q", cur.Model, cur.Effort)
+	}
+
+	// 6. Recent ("最近") tab records recent picks in MRU order and allows 1-click jump back.
+	s.modelPopOpen = true
+	tt.Frame()
+	if err := tt.Click("最近"); err != nil {
+		t.Fatalf("click Recent rail icon: %v", err)
+	}
+	for _, want := range []string{"最近使用", "GPT-6.2-Astra", "GPT-6.2-Sol", "Claude Opus 5.5"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Recent tab missing expected model %q; texts=%v", want, tt.Texts())
+		}
 	}
 }
 
@@ -298,20 +362,28 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			}
 
 			// 2. Deduplicated models grouped by real provider: OpenAI (Codex), AGY, DeepSeek.
-			for _, want := range []string{"OpenAI (Codex)", "GPT-6.2-Sol", "AGY", "Gemini 4 Neon", "DeepSeek", "DeepSeek V3", "执行 Agent"} {
+			for _, want := range []string{"OpenAI (Codex)", "GPT-6.2-Sol", "AGY", "Gemini 4 Neon", "DeepSeek", "DeepSeek V3"} {
 				if !tt.HasText(want) {
 					t.Fatalf("missing expected Cindy picker item %q; texts=%v", want, tt.Texts())
 				}
 			}
 
-			// 3. Codex model (GPT-6.2-Sol) allows switching Execution Agent: Codex <-> Pi <-> DimAgent right in bottom deck!
+			// 3. Clicking row-end Quick Config pill opens the side-floating Cindy Config Card (picker stays open!)
+			//    allowing instant Execution Agent switching: Codex <-> Pi <-> DimAgent!
+			cfgBtn, okCfg := tt.AccessByRole(ui.RoleButton, "配置模型: GPT-6.2-Sol")
+			if !okCfg {
+				t.Fatalf("expected row-end Quick Config button for GPT-6.2-Sol; texts=%v", tt.Texts())
+			}
+			tt.ClickAt(cfgBtn.Bounds.X+cfgBtn.Bounds.W/2, cfgBtn.Bounds.Y+cfgBtn.Bounds.H/2)
+			tt.Frame()
+
 			piSwitchBtn, okPi := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi")
 			if !okPi {
-				t.Fatalf("expected Codex GPT-6.2-Sol bottom deck to offer Pi agent switch; texts=%v", tt.Texts())
+				t.Fatalf("expected side Cindy Config Card for GPT-6.2-Sol to offer Pi agent switch; texts=%v", tt.Texts())
 			}
 			dimCodexBtn, okDimCodex := tt.AccessByRole(ui.RoleButton, "执行 Agent · DimAgent")
 			if !okDimCodex {
-				t.Fatalf("expected Codex GPT-6.2-Sol bottom deck to offer DimAgent switch (OpenAI Responses runtime); texts=%v", tt.Texts())
+				t.Fatalf("expected side Cindy Config Card for GPT-6.2-Sol to offer DimAgent switch; texts=%v", tt.Texts())
 			}
 			saveShotIfRequested(t, "picker-cindy-codex-all-agents-"+appearance, tt.Image())
 
@@ -355,12 +427,19 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			if cur.Runtime != "codex" || cur.Model != "deepseek/deepseek-chat" {
 				t.Fatalf("selecting DeepSeek V3 from Codex should keep Codex, got rt=%q model=%q", cur.Runtime, cur.Model)
 			}
+			if s.modelPopOpen {
+				t.Fatal("selecting DeepSeek V3 should auto-close model picker")
+			}
+			// Open right-zone Quick Agent & Effort Popover to switch DeepSeek V3 to DimAgent.
+			if err := tt.Click("执行 Agent · 默认"); err != nil {
+				t.Fatalf("open quick config popover for DeepSeek V3: %v", err)
+			}
 			if _, hasAGY := tt.AccessByRole(ui.RoleButton, "执行 Agent · AGY"); hasAGY {
 				t.Fatal("custom provider model must NEVER offer AGY as execution agent")
 			}
 			dimSwitchBtn, okDim := tt.AccessByRole(ui.RoleButton, "执行 Agent · DimAgent")
 			if !okDim {
-				t.Fatalf("expected DeepSeek V3 bottom deck to offer DimAgent switch; texts=%v", tt.Texts())
+				t.Fatalf("expected DeepSeek V3 quick config popover to offer DimAgent switch; texts=%v", tt.Texts())
 			}
 			tt.ClickAt(dimSwitchBtn.Bounds.X+dimSwitchBtn.Bounds.W/2, dimSwitchBtn.Bounds.Y+dimSwitchBtn.Bounds.H/2)
 			tt.Frame()
@@ -370,6 +449,9 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			}
 
 			// 5. AGY model (Gemini 4 Neon) auto-switches to AGY and strictly locks to AGY client ONLY!
+			if err := tt.Click("换模型"); err != nil {
+				t.Fatalf("click 换模型 from quick config popover: %v", err)
+			}
 			if err := tt.Click("AGY"); err != nil {
 				t.Fatalf("click AGY provider rail button: %v", err)
 			}
@@ -379,6 +461,9 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			cur, _ = s.current()
 			if cur.Runtime != "agy" || cur.Model != "gemini-4-neon" {
 				t.Fatalf("selecting AGY model should switch to agy/gemini-4-neon, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+			if err := tt.Click("执行 Agent · 高"); err != nil {
+				t.Fatalf("open quick config popover for Gemini 4 Neon: %v", err)
 			}
 			if !tt.HasText("仅限 AGY 客户端") {
 				t.Fatalf("AGY model must show client-only restriction; texts=%v", tt.Texts())
@@ -396,7 +481,9 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			// 6. Once Claude Code logs in, its OAuth models appear and strictly lock to Claude Code client ONLY!
 			claude.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Max"}
 			s.probes["claude"] = claude
-			tt.Frame()
+			if err := tt.Click("换模型"); err != nil {
+				t.Fatalf("click 换模型 to open picker for Claude Code: %v", err)
+			}
 			if err := tt.Click("Claude Code"); err != nil {
 				t.Fatalf("logged-in Claude Code should appear on left rail: %v", err)
 			}
@@ -406,6 +493,9 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			cur, _ = s.current()
 			if cur.Runtime != "claude" || cur.Model != "opus" {
 				t.Fatalf("selecting Claude OAuth model should switch to claude/opus, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+			if err := tt.Click("执行 Agent · 高"); err != nil {
+				t.Fatalf("open quick config popover for Claude Opus 5.5: %v", err)
 			}
 			if !tt.HasText("仅限 Claude Code 客户端") {
 				t.Fatalf("Claude OAuth model must show client-only restriction; texts=%v", tt.Texts())
@@ -426,7 +516,9 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 				{ID: "dim/dim-pro-1", Name: "Dim Pro 1", Efforts: []domain.EffortLevel{domain.EffortMedium, domain.EffortHigh}},
 			}, dimInfo.Models...)
 			s.probes["dim"] = dimInfo
-			tt.Frame()
+			if err := tt.Click("换模型"); err != nil {
+				t.Fatalf("click 换模型 to open picker for DimAgent: %v", err)
+			}
 			if err := tt.Click("DimAgent"); err != nil {
 				t.Fatalf("logged-in DimAgent OAuth should appear on left rail: %v", err)
 			}
@@ -440,6 +532,9 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			if cur.Runtime != "dim" || cur.Model != "dim/dim-pro-1" {
 				t.Fatalf("selecting Dim OAuth model should switch to dim/dim/dim-pro-1, got rt=%q model=%q", cur.Runtime, cur.Model)
 			}
+			if err := tt.Click("执行 Agent · 高"); err != nil {
+				t.Fatalf("open quick config popover for Dim Pro 1: %v", err)
+			}
 			if !tt.HasText("仅限 DimAgent 客户端") {
 				t.Fatalf("DimAgent OAuth model must show client-only restriction; texts=%v", tt.Texts())
 			}
@@ -452,6 +547,9 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			saveShotIfRequested(t, "picker-cindy-dim-locked-"+appearance, tt.Image())
 
 			// 7. Search matches provider & deduplicated models; ＋ opens Settings > Model Providers.
+			if err := tt.Click("换模型"); err != nil {
+				t.Fatalf("re-open model picker via 换模型: %v", err)
+			}
 			s.modelSearch = "deepseek"
 			tt.Frame()
 			if !tt.HasText("DeepSeek") || !tt.HasText("DeepSeek V3") {
@@ -624,16 +722,20 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	}
 	s.probes["agy"] = agyInfo
 
-	// Switch active thread to AGY Orchestrator and open Model Studio popover.
+	// Switch active thread to AGY Orchestrator and open right-zone Quick Config Popover.
 	s.snapshot.Threads[0].Runtime = "agy"
 	s.snapshot.Threads[0].Model = "gemini-pro-orchestrator-neon"
 	s.selected = s.snapshot.Threads[0].ID
-	s.modelPopOpen = true
-	s.modelProviderTab = "agy"
+	s.modelPopOpen = false
+	s.modelEffortPopKey = ""
 
 	tt := ui.NewTester(s.view, 1280, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
+
+	if err := tt.Click("执行 Agent · Neon / Hydrogen"); err != nil {
+		t.Fatalf("click right-zone Orchestrator quick config pill: %v", err)
+	}
 
 	for _, want := range []string{"Orchestrator", "Neon / Hydrogen", "计划", "执行", "Gemini 4 Neon", "Gemini 4 Hydrogen", "1/4", "1/2"} {
 		if !tt.HasText(want) {
@@ -702,6 +804,7 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	}
 
 	// Settings -> Agents -> AGY with default model = Orchestrator shows Planner & Executor rows + draggable sliders.
+	s.modelEffortPopKey = ""
 	s.modelPopOpen = false
 	cfg := s.settingsDraft.ConfigFor("agy")
 	cfg.Model = "gemini-pro-orchestrator-neon"
@@ -729,4 +832,238 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	if saved == nil || *saved != *cfg.Orchestrator || s.settingsDirty() {
 		t.Fatalf("role-only edit did not persist: %+v", saved)
 	}
+}
+
+func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
+	for _, appearance := range []string{"light", "dark"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := nebulaDemoDesktop(appearance)
+			magpie := domain.CustomModelProvider{
+				ID:      "magpie",
+				Name:    "Magpie (本地网关)",
+				API:     domain.ProviderAPIOpenAICompletions,
+				BaseURL: "https://magpie.local/v1",
+				APIKey:  "sk-test",
+				Enabled: true,
+				Agents:  []string{"codex", "claude", "pi", "dim"},
+				Models: []domain.CustomModelEntry{
+					{ID: "group/routing-auto", Name: "Claude Opus 5.5 · routing group", Enabled: true, ContextWindow: 1_000_000},
+				},
+			}
+			ds := domain.CustomModelProvider{
+				ID:      "deepseek",
+				Name:    "DeepSeek",
+				API:     domain.ProviderAPIOpenAICompletions,
+				BaseURL: "https://api.deepseek.com/v1",
+				APIKey:  "sk-test",
+				Enabled: true,
+				Agents:  []string{"codex", "pi", "dim"},
+				Models: []domain.CustomModelEntry{
+					{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, ContextWindow: 128_000},
+				},
+			}
+			s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{magpie, ds}
+			codexInfo := s.probes["codex"]
+			codexInfo.Models = append(codexInfo.Models,
+				domain.ModelInfo{ID: "magpie/group/routing-auto", Name: "Claude Opus 5.5 · routing group", CustomProviderID: "magpie", ResolvedID: "group/routing-auto"},
+				domain.ModelInfo{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat"},
+			)
+			s.probes["codex"] = codexInfo
+			claudeInfo := s.probes["claude"]
+			claudeInfo.Models = append(claudeInfo.Models, domain.ModelInfo{
+				ID: "magpie/group/routing-auto", Name: "Claude Opus 5.5 · routing group", CustomProviderID: "magpie", ResolvedID: "group/routing-auto",
+			})
+			s.probes["claude"] = claudeInfo
+			s.probes["pi"] = agent.Info{
+				Name:      "Pi",
+				Available: true,
+				Models: []domain.ModelInfo{
+					{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh, domain.EffortMax, domain.EffortUltra}},
+					{ID: "magpie/group/routing-auto", Name: "Claude Opus 5.5 · routing group", CustomProviderID: "magpie", ResolvedID: "group/routing-auto"},
+					{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat"},
+				},
+			}
+			s.probes["dim"] = agent.Info{
+				Name:      "DimAgent",
+				Available: true,
+				Models: []domain.ModelInfo{
+					{ID: "openai-codex/gpt-6.2-sol", Name: "GPT-6.2-Sol (openai-codex)", Efforts: []domain.EffortLevel{domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortXHigh, domain.EffortMax, domain.EffortUltra}},
+					{ID: "magpie/group/routing-auto", Name: "Claude Opus 5.5 · routing group", CustomProviderID: "magpie", ResolvedID: "group/routing-auto"},
+					{ID: "deepseek/deepseek-chat", Name: "DeepSeek V3", CustomProviderID: "deepseek", ResolvedID: "deepseek-chat"},
+				},
+			}
+
+			s.modelPopOpen = true
+			s.modelProviderTab = ""
+
+			tt := ui.NewTester(s.view, 1360, 860)
+			tt.Frame()
+			tt.Advance(400 * time.Millisecond)
+
+			// 1. Cindy v2 Full-Height Layout: Left 44px vertical icon rail + Right full-height directory (408px wide).
+			//    All 5 providers (Codex, Claude, AGY, Magpie, DeepSeek) sit cleanly without ANY horizontal clipping!
+			searchIn, okSearch := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
+			allBtn, okAll := tt.AccessByRole(ui.RoleButton, "全部模型")
+			recBtn, okRec := tt.AccessByRole(ui.RoleButton, "最近")
+			freqBtn, okFreq := tt.AccessByRole(ui.RoleButton, "常用")
+			codexRail, okCodexR := tt.AccessByRole(ui.RoleButton, "OpenAI (Codex)")
+			magpieRail, okMagpieR := tt.AccessByRole(ui.RoleButton, "Magpie (本地网关)")
+			dsRail, okDsR := tt.AccessByRole(ui.RoleButton, "DeepSeek")
+			plusBtn, okPlus := tt.AccessByRole(ui.RoleButton, "模型与供应商")
+			modelRow, okModel := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol")
+			if !okSearch || !okAll || !okRec || !okFreq || !okCodexR || !okMagpieR || !okDsR || !okPlus || !okModel {
+				t.Fatalf("missing vertical rail or model row: search=%v all=%v rec=%v freq=%v codex=%v magpie=%v ds=%v plus=%v model=%v",
+					okSearch, okAll, okRec, okFreq, okCodexR, okMagpieR, okDsR, okPlus, okModel)
+			}
+			panelSpanW := (searchIn.Bounds.X + searchIn.Bounds.W) - allBtn.Bounds.X + 20
+			if panelSpanW > 428 {
+				t.Fatalf("Cindy v2 picker width should stay compact (~408px), got %.1f", panelSpanW)
+			}
+			if math.Abs(float64(allBtn.Bounds.X-recBtn.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-freqBtn.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-codexRail.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-magpieRail.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-dsRail.Bounds.X)) > 3 ||
+				math.Abs(float64(allBtn.Bounds.X-plusBtn.Bounds.X)) > 3 {
+				t.Fatalf("all left vertical rail icons must align in a single vertical column: allX=%.1f recX=%.1f freqX=%.1f codexX=%.1f magpieX=%.1f dsX=%.1f plusX=%.1f",
+					allBtn.Bounds.X, recBtn.Bounds.X, freqBtn.Bounds.X, codexRail.Bounds.X, magpieRail.Bounds.X, dsRail.Bounds.X, plusBtn.Bounds.X)
+			}
+			if allBtn.Bounds.X+allBtn.Bounds.W > searchIn.Bounds.X {
+				t.Fatalf("vertical rail must stay strictly left of search/list: railRight=%.1f searchX=%.1f",
+					allBtn.Bounds.X+allBtn.Bounds.W, searchIn.Bounds.X)
+			}
+			if searchIn.Bounds.Y+searchIn.Bounds.H > modelRow.Bounds.Y {
+				t.Fatalf("search bar must sit above model list: searchBottom=%.1f modelTop=%.1f",
+					searchIn.Bounds.Y+searchIn.Bounds.H, modelRow.Bounds.Y)
+			}
+			saveShotIfRequested(t, "picker-cindy-v2-full-"+appearance, tt.Image())
+
+			// 2. Clicking row-end Quick Config pill opens the 262px side-floating Cindy Config Card to the LEFT of the picker!
+			cfgBtn, okCfg := tt.AccessByRole(ui.RoleButton, "配置模型: GPT-6.2-Sol")
+			if !okCfg {
+				t.Fatal("missing row-end Configure model pill for GPT-6.2-Sol")
+			}
+			tt.ClickAt(cfgBtn.Bounds.X+cfgBtn.Bounds.W/2, cfgBtn.Bounds.Y+cfgBtn.Bounds.H/2)
+			tt.Advance(300 * time.Millisecond)
+
+			codexPill, okCC := tt.AccessByRole(ui.RoleButton, "执行 Agent · Codex")
+			piPill, okPC := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi")
+			dimPill, okDC := tt.AccessByRole(ui.RoleButton, "执行 Agent · DimAgent")
+			slider, okSl := tt.AccessByRole(ui.RoleSlider, "思考等级")
+			ultraBtn, okUltra := tt.AccessByRole(ui.RoleButton, "Ultra")
+			if !okCC || !okPC || !okDC || !okSl || !okUltra {
+				t.Fatalf("missing side Config Card controls: codex=%v pi=%v dim=%v slider=%v ultra=%v", okCC, okPC, okDC, okSl, okUltra)
+			}
+			if slider.Bounds.X+slider.Bounds.W >= allBtn.Bounds.X {
+				t.Fatalf("side Config Card must float cleanly to the LEFT of the picker rail: cardRight=%.1f railX=%.1f",
+					slider.Bounds.X+slider.Bounds.W, allBtn.Bounds.X)
+			}
+			if slider.Bounds.Y <= codexPill.Bounds.Y {
+				t.Fatalf("thinking slider must sit below execution agent row: agentY=%.1f sliderY=%.1f",
+					codexPill.Bounds.Y, slider.Bounds.Y)
+			}
+			if math.Abs(float64(codexPill.Bounds.Y-piPill.Bounds.Y)) > 2 || math.Abs(float64(codexPill.Bounds.Y-dimPill.Bounds.Y)) > 2 {
+				t.Fatalf("execution agent pills should align on one row: codexY=%.1f piY=%.1f dimY=%.1f",
+					codexPill.Bounds.Y, piPill.Bounds.Y, dimPill.Bounds.Y)
+			}
+			// 3. 6-level slider edge pill ("Ultra") must stay flush inside slider bounds.
+			if ultraBtn.Bounds.X+ultraBtn.Bounds.W > slider.Bounds.X+slider.Bounds.W+2 {
+				t.Fatalf("6-level 'Ultra' effort pill overflowed right edge: ultraRight=%.1f sliderRight=%.1f",
+					ultraBtn.Bounds.X+ultraBtn.Bounds.W, slider.Bounds.X+slider.Bounds.W)
+			}
+
+			// 4. Switching Execution Agent pill commits engine switch, strips "(openai-codex)" bloat on capsule, and settles strictly to 0 FPS.
+			tt.ClickAt(piPill.Bounds.X+piPill.Bounds.W/2, piPill.Bounds.Y+piPill.Bounds.H/2)
+			tt.Advance(500 * time.Millisecond)
+			cur, _ := s.current()
+			if cur.Runtime != "pi" || cur.Model != "openai-codex/gpt-6.2-sol" {
+				t.Fatalf("expected Pi agent switch to commit pi/openai-codex/gpt-6.2-sol, got rt=%q model=%q", cur.Runtime, cur.Model)
+			}
+			if tt.HasText("GPT-6.2-Sol (openai-codex)") {
+				t.Fatalf("collapsed trigger capsule must strip redundant '(openai-codex)' suffix; texts=%v", tt.Texts())
+			}
+			if appearance == "light" {
+				s.prefs.Theme = "spring"
+				tt.Frame()
+				saveShotIfRequested(t, "picker-cindy-v2-side-card-spring-light", tt.Image())
+				s.prefs.Theme = "nebula"
+				tt.Frame()
+			} else {
+				saveShotIfRequested(t, "picker-cindy-v2-side-card-dark", tt.Image())
+			}
+
+			// 5. Four-agent custom provider model (Codex · Claude · Pi · Dim) Config Card shows all 4 agents cleanly.
+			s.modelProviderTab = "prov:magpie"
+			tt.Frame()
+			magpieCfgBtn, okMagCfg := tt.AccessByRole(ui.RoleButton, "配置模型: Claude Opus 5.5 · routing group")
+			if !okMagCfg {
+				t.Fatalf("missing row-end Configure model pill for 4-agent Magpie model; texts=%v", tt.Texts())
+			}
+			tt.ClickAt(magpieCfgBtn.Bounds.X+magpieCfgBtn.Bounds.W/2, magpieCfgBtn.Bounds.Y+magpieCfgBtn.Bounds.H/2)
+			tt.Advance(300 * time.Millisecond)
+			if appearance == "light" {
+				saveShotIfRequested(t, "picker-cindy-v2-4agents-light", tt.Image())
+			}
+			for _, lbl := range []string{"执行 Agent · Codex", "执行 Agent · Claude Code", "执行 Agent · Pi", "执行 Agent · DimAgent"} {
+				if _, ok := tt.AccessByRole(ui.RoleButton, lbl); !ok {
+					t.Fatalf("missing 4-agent Config Card pill %q", lbl)
+				}
+			}
+			// Clicking "应用此配置" commits the model & closes the picker!
+			if err := tt.Click("应用此配置"); err != nil {
+				t.Fatalf("click 应用此配置 on side Config Card: %v", err)
+			}
+			if s.modelPopOpen {
+				t.Fatal("clicking 应用此配置 must close the model picker")
+			}
+
+			// 6. Clicking right-zone Quick Config pill opens the dedicated Quick Agent & Effort Popover directly!
+			if err := tt.Click("执行 Agent · 默认"); err != nil {
+				t.Fatalf("click right-zone quick config pill: %v", err)
+			}
+			tt.Advance(300 * time.Millisecond)
+			if appearance == "light" {
+				s.prefs.Theme = "spring"
+				tt.Frame()
+				saveShotIfRequested(t, "picker-cindy-v2-quick-pop-spring-light", tt.Image())
+				s.prefs.Theme = "nebula"
+				tt.Frame()
+			}
+			if !tt.HasText("换模型") {
+				t.Fatal("Quick Config Popover should offer '换模型' quick-switch action")
+			}
+
+			for elapsed := time.Duration(0); tt.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
+				tt.Advance(16 * time.Millisecond)
+			}
+			if tt.FramePending() {
+				t.Fatal("model picker should settle strictly to 0 FPS after animations complete")
+			}
+		})
+	}
+
+	// 7. Narrow responsive viewport (760px) falls back smoothly to inline Config Card cleanly within [0..760].
+	sNarrow := nebulaDemoDesktop("light")
+	sNarrow.prefs.Theme = "spring"
+	sNarrow.modelPopOpen = true
+	sNarrow.modelProviderTab = ""
+	ttNarrow := ui.NewTester(sNarrow.view, 760, 820)
+	ttNarrow.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	ttNarrow.Frame()
+	cfgNarrow, okCfgN := ttNarrow.AccessByRole(ui.RoleButton, "配置模型: GPT-6.2-Sol")
+	if !okCfgN {
+		t.Fatal("narrow viewport missing row-end Configure model pill")
+	}
+	ttNarrow.ClickAt(cfgNarrow.Bounds.X+cfgNarrow.Bounds.W/2, cfgNarrow.Bounds.Y+cfgNarrow.Bounds.H/2)
+	ttNarrow.Frame()
+	searchIn, okS := ttNarrow.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
+	sliderN, okSlN := ttNarrow.AccessByRole(ui.RoleSlider, "思考等级")
+	if !okS || !okSlN {
+		t.Fatalf("narrow viewport missing inline config card controls: search=%v slider=%v", okS, okSlN)
+	}
+	if searchIn.Bounds.X < 0 || sliderN.Bounds.X < 0 || sliderN.Bounds.X+sliderN.Bounds.W > 760 {
+		t.Fatalf("narrow viewport popover/inline card clipped outside window [0..760]: searchX=%.1f slider=[%.1f..%.1f]",
+			searchIn.Bounds.X, sliderN.Bounds.X, sliderN.Bounds.X+sliderN.Bounds.W)
+	}
+	saveShotIfRequested(t, "picker-cindy-v2-narrow-inline-light", ttNarrow.Image())
 }

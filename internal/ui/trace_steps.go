@@ -1361,7 +1361,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			cmdDisplay := "$ " + cmdText
 			cmdBar := ui.Row(c.Key("tool-cmd-bar-" + e.ID)).FillWidth().AlignItems(ui.Start).Gap(6)
 			cmdBar.Children(func() {
-				ui.Scroll(c.Key("tool-cmd-" + e.ID)).MaxHeight(120).Grow(1).MinWidth(0).Children(func() {
+				ui.Scroll(c.Key("tool-cmd-" + e.ID)).MaxHeight(120).Grow(1).MinWidth(0).Padding(0, 6, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 					renderSyntaxCode(c, "cmd-hl-"+e.ID, cmdDisplay, "bash", p.CodeFont, 11.5, 1.55, true, 6, 8)
 				})
 				ui.Row(c).Padding(3, 2, 2, 4).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -1466,7 +1466,7 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			if !zh {
 				foldLbl = fmt.Sprintf("%d middle lines folded · head 200 & tail 200 kept (%.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
 			}
-			ui.Scroll(c.Key("tool-output-ht-" + e.ID)).MaxHeight(260).FillWidth().Children(func() {
+			ui.Scroll(c.Key("tool-output-ht-" + e.ID)).MaxHeight(260).FillWidth().Padding(0, 6, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					renderSyntaxCode(c, "hl-head-"+e.ID, platform.RepairMojibake(e.OutputHead), "", p.CodeFont, 11.5, 1.52, true, 6, 8)
 					ui.Row(c).FillWidth().Height(22).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1507,12 +1507,12 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 			}
 			outWrap := ui.Box(c.Key("tool-out-wrap-" + e.ID)).FillWidth()
 			outWrap.Children(func() {
-				ui.Scroll(c.Key("tool-output-" + e.ID)).MaxHeight(240).FillWidth().Children(func() {
+				ui.Scroll(c.Key("tool-output-" + e.ID)).MaxHeight(240).FillWidth().Padding(0, 10, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 					renderSyntaxCode(c, "hl-"+e.ID, displayOut, lang, p.CodeFont, 11.5, 1.52, true, 6, 8)
 				})
 				showOutCopy := outWrap.Hovered() || outWrap.FocusWithin()
 				outCopyOp := outWrap.Animate("out-copy-op", boolToF32(showOutCopy), 130*time.Millisecond)
-				copyWrap := ui.Box(c).Absolute().Top(2).Right(2).Radius(5).
+				copyWrap := ui.Box(c).Absolute().Top(2).Right(scrollbarGutter).Radius(5).
 					Background(p.Canvas.Alpha(0.88)).Opacity(outCopyOp)
 				if !showOutCopy {
 					copyWrap.PassThrough()

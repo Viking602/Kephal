@@ -1,5 +1,10 @@
 /bin/
 /dist/
+/.file/
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

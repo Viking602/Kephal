@@ -988,10 +988,10 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 							}
 						})
 					} else {
-						ui.Scroll(c.Key(tgt.keyPrefix+"-slash-scroll")).TrackScroll(&menu.scroll).MaxHeight(slashListMaxH).FillWidth().Children(func() {
+						ui.Scroll(c.Key(tgt.keyPrefix+"-slash-scroll")).TrackScroll(&menu.scroll).MaxHeight(slashListMaxH).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
 							rm := s.reduceMotion(c)
 							instant := s.themeWave.active || p.Transition.Duration < 0
-							listCol := ui.Column(c.Key(tgt.keyPrefix + "-slash-list-col")).FillWidth().Padding(6, 6).Gap(2)
+							listCol := ui.Column(c.Key(tgt.keyPrefix + "-slash-list-col")).FillWidth().Padding(6, scrollbarGutter, 6, 6).Gap(2)
 							stagger := beginMenuStagger(c, listCol, tgt.keyPrefix+"-slash", len(shown), rm, instant)
 							rowTr := menuRowReflowTransition(p, rm, instant)
 							var hlItems []menuHighlightItem

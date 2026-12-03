@@ -60,11 +60,22 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 					tile.Width(152)
 				}
 				tile.Children(func() {
-					frame := ui.Row(c).FillWidth().Height(84).Radius(10).Clip()
+					frame := ui.Row(c).FillWidth().Height(84).Radius(radiusControl).Clip()
 					if selected {
-						frame.Border(2, p.Accent)
-						if p.Nebula {
-							frame.Shadow(0, 0, 12, 0, p.Accent.Alpha(0.28))
+						if p.Mono {
+							if p.Dark {
+								frame.Border(1.5, ui.RGBA(255, 255, 255, 0.55)).Shadow(0, 4, 16, 0, ui.RGBA(0, 0, 0, 0.45))
+							} else {
+								frame.Border(1.5, ui.RGBA(28, 32, 40, 0.58)).Shadow(0, 5, 16, 0, ui.RGBA(18, 24, 34, 0.14))
+							}
+						} else if p.Nebula {
+							if p.Dark {
+								frame.Border(1.5, p.Accent.Alpha(0.82)).Shadow(0, 4, 16, 0, ui.RGBA(0, 0, 0, 0.42))
+							} else {
+								frame.Border(1.5, p.Accent.Alpha(0.78)).Shadow(0, 5, 16, 0, p.Accent.Alpha(0.16))
+							}
+						} else {
+							frame.Border(2, p.Accent)
 						}
 					} else if tile.Hovered() {
 						frame.Border(1, p.BorderStrong)
@@ -114,9 +125,13 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 				pp := resolvePalette(pr.ID, p.Dark, ui.Preferences{})
 
 				chip := ui.ButtonBase(c.Key("theme-"+pr.ID)).Label(pr.Name).
-					Height(36).Padding(0, 12).Gap(7).Radius(9).AlignItems(ui.Center).
+					Height(36).Padding(0, 12).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
 					Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 				switch {
+				case active && p.Nebula:
+					chip.Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
+						paintLiquidActivePill(pt, r, radiusControl, p, 1)
+					})
 				case active:
 					chip.Background(p.AccentSurface).Border(1.5, p.Accent)
 				case chip.Hovered():
@@ -302,39 +317,91 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 		ui.Row(c.Key("glass-transparency-controls")).AlignItems(ui.Center).Gap(10).Shrink(0).Children(func() {
 			// Live miniature Liquid Glass optical preview swatch over a vibrant backdrop.
 			preview := ui.Box(c.Key("glass-transparency-preview")).
-				Size(68, 30).Radius(9).Clip().Border(1, p.Border).Shrink(0).Center()
+				Size(68, 30).Radius(radiusControl).Clip().Border(1, p.Border).Shrink(0).Center()
 			preview.Draw(func(pt *ui.Painter, r ui.Rect) {
 				if p.hasWallpaper() && !pt.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
-					drawThemeBackdropRounded(pt, r, p, 9)
+					drawThemeBackdropRounded(pt, r, p, radiusControl)
+					return
+				}
+				if p.Mono {
+					if p.Dark {
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 135,
+							Stops: []ui.GradientStop{
+								{Color: ui.Hex("#1A1D24"), At: 0},
+								{Color: ui.Hex("#2F3542"), At: 0.52},
+								{Color: ui.Hex("#14171D"), At: 1},
+							},
+						}, radiusControl)
+						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(228, 234, 242, 0.52), 8)
+						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(110, 198, 162, 0.36), 8)
+					} else {
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 135,
+							Stops: []ui.GradientStop{
+								{Color: ui.Hex("#D2D7E0"), At: 0},
+								{Color: ui.Hex("#EFF2F7"), At: 0.50},
+								{Color: ui.Hex("#C6CDD8"), At: 1},
+							},
+						}, radiusControl)
+						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(28, 32, 40, 0.48), 8)
+						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(255, 255, 255, 0.92), 8)
+					}
+					return
+				}
+				if p.Spring {
+					if p.Dark {
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 135,
+							Stops: []ui.GradientStop{
+								{Color: ui.Hex("#132F34"), At: 0},
+								{Color: ui.Hex("#1E4745"), At: 0.52},
+								{Color: ui.Hex("#393424"), At: 1},
+							},
+						}, radiusControl)
+						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(74, 212, 194, 0.58), 8)
+						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(224, 196, 134, 0.52), 8)
+					} else {
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 135,
+							Stops: []ui.GradientStop{
+								{Color: ui.Hex("#88DCCB"), At: 0},
+								{Color: ui.Hex("#D9ECE3"), At: 0.50},
+								{Color: ui.Hex("#EBD29E"), At: 1},
+							},
+						}, radiusControl)
+						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(32, 158, 144, 0.56), 8)
+						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(255, 240, 196, 0.85), 8)
+					}
 					return
 				}
 				if p.Dark {
 					pt.FillGradient(r, ui.LinearGradient{
 						Angle: 135,
 						Stops: []ui.GradientStop{
-							{Color: ui.Hex("#1A3F4A"), At: 0},
-							{Color: ui.Hex("#392964"), At: 0.52},
-							{Color: ui.Hex("#6B2F52"), At: 1},
+							{Color: ui.Hex("#1E1A48"), At: 0},
+							{Color: ui.Hex("#43247A"), At: 0.52},
+							{Color: ui.Hex("#163E5C"), At: 1},
 						},
-					}, 9)
-					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(74, 212, 194, 0.65), 8)
-					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(182, 134, 255, 0.58), 8)
+					}, radiusControl)
+					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(167, 139, 250, 0.65), 8)
+					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(56, 189, 248, 0.58), 8)
 				} else {
 					pt.FillGradient(r, ui.LinearGradient{
 						Angle: 135,
 						Stops: []ui.GradientStop{
-							{Color: ui.Hex("#78D9C5"), At: 0},
-							{Color: ui.Hex("#95B6F8"), At: 0.52},
-							{Color: ui.Hex("#F3B4D8"), At: 1},
+							{Color: ui.Hex("#B89DFB"), At: 0},
+							{Color: ui.Hex("#D9D4F8"), At: 0.52},
+							{Color: ui.Hex("#95D5FA"), At: 1},
 						},
-					}, 9)
-					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(255, 232, 152, 0.85), 8)
-					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(96, 174, 255, 0.72), 8)
+					}, radiusControl)
+					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(124, 58, 237, 0.48), 8)
+					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(96, 184, 255, 0.72), 8)
 				}
 			})
 			preview.Children(func() {
 				ui.Box(c.Key("glass-transparency-preview-chip")).
-					Size(48, 19).Radius(6.5).Center().Clip().
+					Size(48, 19).Radius(radiusBadge).Center().Clip().
 					Material(liquidPopoverMaterial(p, false)).
 					Border(1, liquidGlassBorder(p)).
 					Children(func() {
@@ -846,7 +913,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 								})
 							})
 						}
-					}).Height(listH).FillWidth()
+					}).Height(listH).FillWidth().Padding(0, 8, 0, 0).ScrollbarInsets(4, 0, 4, 0)
 				})
 			})
 		})
