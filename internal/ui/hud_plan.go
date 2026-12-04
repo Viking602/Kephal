@@ -339,14 +339,9 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 
 	rawCount := fmt.Sprintf("%d/%d", ps.DoneCount, ps.TotalSteps)
 	winW, _ := c.Size()
-	// On desktop (>=840px) the 40px floating frosted session header spans y=0..40; tucking the
-	// top edge at y=39 merges the hanging pull-down shade seamlessly into the header hairline
-	// so the drawer emerges physically from beneath the top bar.
-	// On narrow viewports, the header sits outside conversation so y=0 attaches directly below it.
-	topOffset := float32(39)
-	if winW < 840 {
-		topOffset = 0
-	}
+	// The session header sits directly above conversation on both desktop and narrow
+	// viewports, so y=0 attaches the hanging pull-down shade flush beneath the hairline.
+	topOffset := float32(0)
 
 	tabTint := floatingDockGlassTint(p, v.planCapsuleOpen)
 	tabBorder := floatingDockGlassBorder(p)
@@ -505,7 +500,7 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 			activeTint = floatingDockGlassTint(p, true)
 			trigger.BorderColor(p.BorderStrong)
 		}
-		trigger.Material(liquidPillMaterial(p, activeTint, frostedOpaqueFallback(activeTint), true, s.themeWave.active))
+		trigger.Material(liquidPillMaterial(p, activeTint, frostedOpaqueFallback(activeTint), true, false))
 
 		// Interactive pull-down / pull-up drag gesture on the handle
 		_, dy, held := trigger.Dragged()

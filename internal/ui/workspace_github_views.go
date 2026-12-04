@@ -21,7 +21,7 @@ import (
 // --- Shared Frosted & Liquid Glass Micro-Helpers for Right Dock Panels ---
 
 func (s *desktop) ghGlassBypass() bool {
-	return s.themeWave.active || s.workbench.stageAnim.active
+	return s.workbench.stageAnim.active
 }
 
 func (s *desktop) ghGhostIconBtn(c *ui.Context, p palette, key, tip string, icon *ui.SVG, active, busy bool) ui.Element {

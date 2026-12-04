@@ -42,9 +42,9 @@ type workbenchUIState struct {
 	cliPromptFocus   bool
 	cliProjMenuOpen  bool
 	cliAgentMenuOpen bool
-	cliHostMenuOpen  bool
-	cliShellMenuOpen bool
-	topProjMenuOpen  bool
+	cliHostMenuOpen   bool
+	cliShellMenuOpen  bool
+	topBranchMenuOpen bool
 	lastSeenSpawnBlk string
 	activeBlockID    string
 	activeCaptText   string
@@ -522,7 +522,7 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 
 	// Classic Codex App top nav list: calm, flat, full-width borderless macOS rows
 	// (34px height, 13.5px legible text, 15.5px line icons, zero heavy outer boxes).
-	ui.Column(c.Key("wb-sidebar-mode-nav")).FillWidth().Padding(0, 10, 6, 10).Gap(2).Shrink(0).Children(func() {
+	ui.Column(c.Key("wb-sidebar-mode-nav")).FillWidth().Padding(0, 10, 8, 10).Gap(2).Shrink(0).Children(func() {
 		type pageItem struct {
 			mode  string
 			key   string
@@ -581,39 +581,35 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 	})
 }
 
-// sidebarNewCLIButton renders the primary [+ 新建终端 ⌘N] CTA button on the left sidebar.
+// sidebarNewCLIButton renders the flat borderless [✎ 新建终端 ⌘N] top action row on the
+// left sidebar, maintaining 1:1 visual and geometric parity with Desktop mode's New session CTA.
 func (s *desktop) sidebarNewCLIButton(c *ui.Context, p palette) {
 	lbl := "New Terminal"
 	if s.isZH() {
 		lbl = "新建终端"
 	}
-	ctaFg := ui.Hex("#FFFFFF")
-	ctaIconFg := ui.Hex("#FFFFFF")
-	kbdFg := ui.Hex("#FFFFFF")
-	kbdBd := ui.Hex("#FFFFFF").Alpha(0.32)
-	if p.Dark {
-		ctaFg = p.Text
-		ctaIconFg = p.Primary
-		kbdFg = p.TextMuted
-		kbdBd = p.SendGrad[0].Alpha(0.30)
-	}
+	newDisabled := !s.connected
 	trigger := ui.ButtonBase(c.Key("sb-new-cli-agent-trigger")).Label(lbl).
-		Grow(1).MinWidth(0).Height(32).Padding(0, 8, 0, 10).Gap(7).Radius(9).
-		AlignItems(ui.Center).Disabled(!s.connected).Transition(p.Transition)
-	if !s.connected {
-		trigger.Opacity(0.48).Cursor(ui.CursorNotAllowed)
-	} else {
-		trigger.Cursor(ui.CursorPointer)
+		Grow(1).MinWidth(0).Height(34).Padding(0, 10).Gap(10).Radius(8.5).
+		AlignItems(ui.Center).Justify(ui.Start).Disabled(newDisabled).Transition(p.Transition)
+	ctaFg := p.Text.Alpha(0.90)
+	ctaIconFg := p.IconMuted
+	switch {
+	case newDisabled:
+		trigger.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+	case trigger.Hovered():
+		trigger.Cursor(ui.CursorPointer).Background(p.SidebarRowHover).Border(1, ui.Transparent)
+		ctaFg = p.Text
+		ctaIconFg = p.Text
+	default:
+		trigger.Cursor(ui.CursorPointer).Background(ui.Transparent).Border(1, ui.Transparent)
 	}
-	hov := trigger.Hovered() || (s.workbench.cliMode && s.workbench.composingCLI)
-	trigger.Draw(func(pt *ui.Painter, r ui.Rect) {
-		drawAtelierPrimaryCTA(pt, r, p, 9, hov)
-	})
 	trigger.Children(func() {
-		ui.Icon(c, kubai.Plus()).FontSize(14.5).TextColor(ctaIconFg).Shrink(0)
-		ui.Text(c, lbl).FontSize(12.5).FontWeight(600).TextColor(ctaFg).
+		ui.Icon(c, kubai.SquarePen()).FontSize(15.5).TextColor(ctaIconFg).Shrink(0)
+		ui.Text(c, lbl).FontSize(13.5).FontWeight(520).TextColor(ctaFg).
 			SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-		nebulaKbd(c, shortcut("N"), kbdFg, kbdBd)
+		ui.Text(c, shortcut("N")).Font(p.CodeFont).FontSize(10.5).FontWeight(500).
+			TextColor(p.TextSubtle.Alpha(0.68)).SingleLine().Shrink(0)
 	}).OnClick(s.openNewCLISession)
 	overlay.Tooltip(c, trigger, lbl, overlay.TooltipProps{Hotkey: "mod+n"})
 }
@@ -643,79 +639,100 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 	tabs := s.workbench.ternStatus.Tabs
 	zh := s.isZH()
 
-	ui.Row(c.Key("sb-cli-hdr")).FillWidth().Padding(8, 10, 4, 12).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Row(c.Key("sb-cli-hdr")).FillWidth().Padding(10, 12, 6, 14).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 		lbl := "Terminals"
 		if zh {
 			lbl = "终端会话"
 		}
+		if len(tabs) > 0 {
+			liveDotCol := p.RunAccent
+			if p.Mono {
+				liveDotCol = p.Text.Alpha(0.75)
+			} else if p.Nebula {
+				liveDotCol = p.Primary
+			}
+			ui.Box(c).Size(6, 6).Radius(3).Background(liveDotCol).Shrink(0)
+		}
+		lblCol := p.TextSubtle.Alpha(0.84)
+		lblWeight := 540
+		if len(tabs) > 0 {
+			lblCol = p.Text
+			lblWeight = 580
+		}
 		ui.Text(c.Key("sb-cli-count"), fmt.Sprintf("%s · %d", lbl, len(tabs))).
-			FontSize(11).FontWeight(620).FontFeatures("tnum").TextColor(p.TextSubtle).Grow(1).SingleLine()
+			FontSize(11.5).FontWeight(lblWeight).FontFeatures("tnum").TextColor(lblCol).Grow(1).SingleLine()
 
-		shellTip := "Quick local shell"
-		if zh {
-			shellTip = "快速打开本地 Shell"
-		}
-		shellBtn := ui.ButtonBase(c.Key("sb-cli-quick-shell")).Label(shellTip).
-			Size(22, 22).Radius(6).Center().Disabled(!s.connected).Transition(p.Transition)
-		if !s.connected {
-			shellBtn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-		} else {
-			shellBtn.Cursor(ui.CursorPointer)
-			if shellBtn.Hovered() {
-				shellBtn.Background(p.SurfaceHover)
+		ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+			shellTip := "Quick local shell"
+			if zh {
+				shellTip = "快速打开本地 Shell"
 			}
-		}
-		shellBtn.Children(func() {
-			fg := p.TextSubtle
-			if shellBtn.Hovered() && s.connected {
-				fg = p.Text
+			shellBtn := ui.ButtonBase(c.Key("sb-cli-quick-shell")).Label(shellTip).
+				Size(26, 26).Radius(7).Center().Disabled(!s.connected).
+				Background(ui.Transparent).Border(1, ui.Transparent).Transition(p.Transition)
+			if !s.connected {
+				shellBtn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
+			} else {
+				shellBtn.Cursor(ui.CursorPointer)
+				if shellBtn.Hovered() {
+					shellBtn.Background(p.SidebarRowHover)
+				}
 			}
-			ui.Icon(c, kubai.Terminal()).FontSize(11.5).TextColor(fg)
-		}).OnClick(func() {
-			s.spawnTernAgentTab("shell", "", "")
-		})
-		overlay.Tooltip(c, shellBtn, shellTip, overlay.TooltipProps{})
+			shellBtn.Children(func() {
+				fg := p.IconMuted
+				if shellBtn.Hovered() && s.connected {
+					fg = p.Text
+				}
+				ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(fg)
+			}).OnClick(func() {
+				s.spawnTernAgentTab("shell", "", "")
+			})
+			overlay.Tooltip(c, shellBtn, shellTip, overlay.TooltipProps{})
 
-		cfgTip := "CLI Terminal & Shell settings"
-		if zh {
-			cfgTip = "终端与 Shell 设置"
-		}
-		cfgBtn := ui.ButtonBase(c.Key("sb-cli-settings")).Label(cfgTip).
-			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-		if cfgBtn.Hovered() {
-			cfgBtn.Background(p.SurfaceHover)
-		}
-		cfgBtn.Children(func() {
-			fg := p.TextSubtle
+			cfgTip := "CLI Terminal & Shell settings"
+			if zh {
+				cfgTip = "终端与 Shell 设置"
+			}
+			cfgBtn := ui.ButtonBase(c.Key("sb-cli-settings")).Label(cfgTip).
+				Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).
+				Background(ui.Transparent).Border(1, ui.Transparent).Transition(p.Transition)
 			if cfgBtn.Hovered() {
-				fg = p.Text
+				cfgBtn.Background(p.SidebarRowHover)
 			}
-			ui.Icon(c, kubai.SlidersHorizontal()).FontSize(11.5).TextColor(fg)
-		}).OnClick(func() {
-			s.openSettings(9, "")
-		})
-		overlay.Tooltip(c, cfgBtn, cfgTip, overlay.TooltipProps{})
+			cfgBtn.Children(func() {
+				fg := p.IconMuted
+				if cfgBtn.Hovered() {
+					fg = p.Text
+				}
+				ui.Icon(c, kubai.SlidersHorizontal()).FontSize(13.5).TextColor(fg)
+			}).OnClick(func() {
+				s.openSettings(9, "")
+			})
+			overlay.Tooltip(c, cfgBtn, cfgTip, overlay.TooltipProps{})
 
-		refTip := "Refresh"
-		if zh {
-			refTip = "刷新终端列表"
-		}
-		refBtn := ui.ButtonBase(c.Key("sb-cli-refresh")).Label(refTip).
-			Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-		if refBtn.Hovered() {
-			refBtn.Background(p.SurfaceHover)
-		}
-		refBtn.Children(func() {
-			fg := p.TextSubtle
+			refTip := "Refresh"
+			if zh {
+				refTip = "刷新终端列表"
+			}
+			refBtn := ui.ButtonBase(c.Key("sb-cli-refresh")).Label(refTip).
+				Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).
+				Background(ui.Transparent).Border(1, ui.Transparent).Transition(p.Transition)
 			if refBtn.Hovered() {
-				fg = p.Text
+				refBtn.Background(p.SidebarRowHover)
 			}
-			ic := ui.Icon(c, kubai.RefreshCw()).FontSize(11.5).TextColor(fg)
-			if s.workbench.ternLoading && !reduceMotion {
-				ic.Rotate(ic.Loop("sb-cli-ref-spin", 850*time.Millisecond, ui.Linear) * 360)
-			}
-		}).OnClick(s.refreshTernStatus)
-		overlay.Tooltip(c, refBtn, refTip, overlay.TooltipProps{})
+			refBtn.Children(func() {
+				fg := p.IconMuted
+				if refBtn.Hovered() {
+					fg = p.Text
+				}
+				if s.workbench.ternLoading {
+					paintSpinningIcon(c, "sb-cli-ref-spin", kubai.RefreshCw(), 13.5, 13.5, fg, 850*time.Millisecond, reduceMotion)
+				} else {
+					ui.Icon(c, kubai.RefreshCw()).FontSize(13.5).TextColor(fg)
+				}
+			}).OnClick(s.refreshTernStatus)
+			overlay.Tooltip(c, refBtn, refTip, overlay.TooltipProps{})
+		})
 	})
 
 	ui.Scroll(c.Key("sb-cli-tabs-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(0, 4, 0, 0).ScrollbarInsets(4, 0, 6, 0).Children(func() {
@@ -765,8 +782,14 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 				actionClicked := false
 
 				mainBtn := ui.ButtonBase(c.Key("sb-tern-sel-" + tb.BlockID)).Label(tabTitle).
-					FillWidth().Padding(7, 8, 7, 11).Gap(8).Radius(10).AlignItems(ui.Center).
+					FillWidth().Padding(7, 8, 7, 11).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Transition(rowTr)
+				if bounds := mainBtn.LayoutBounds(); bounds.H > 10 {
+					if s.workbench.cliTabRects == nil {
+						s.workbench.cliTabRects = make(map[string]ui.Rect)
+					}
+					s.workbench.cliTabRects[tb.BlockID] = bounds
+				}
 				hov := mainBtn.Hovered()
 				switch {
 				case selected && s.workbench.cliGlideActive:

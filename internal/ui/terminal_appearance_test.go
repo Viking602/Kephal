@@ -217,17 +217,13 @@ func TestBottomTerminalUsesAppearanceBackdrop(t *testing.T) {
 			tt := ui.NewTester(func(c *ui.Context) {
 				c.SetTheme(themeConfigFor("spring-missive").Theme(mode.dark))
 				ui.Row(c).Fill().Background(mode.under).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() { s.bottom(c, p, thread, false) })
+					ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() { s.terminalPanel(c, p, thread, pv) })
 					ui.Box(c).Width(10).FillHeight().Shrink(0).Background(a.resolve(p).backdrop)
 				})
 			}, width, height)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			s.prefs.BottomTab = 0
-			tt.Frame()
-			s.prefs.BottomTab = 1
 			s.page = wsPageTerminal
-			for _, state := range []string{"attached", "docked", "empty"} {
-				s.prefs.ShowWorkspace = state == "docked"
+			for _, state := range []string{"attached", "empty"} {
 				if state == "empty" {
 					pv.terminal = nil
 				}

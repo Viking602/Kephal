@@ -45,8 +45,16 @@ type fileUpdateChange struct {
 	Diff string `json:"diff"`
 }
 
+type asyncUserInputQuestion struct {
+	Title   string   `json:"title"`
+	Options []string `json:"options,omitempty"`
+}
+
 type item struct {
 	ID, Type, Text, Status                     string
+	Delivery                                   string                   `json:"delivery,omitempty"`
+	Phase                                      string                   `json:"phase,omitempty"`
+	Questions                                  []asyncUserInputQuestion `json:"questions,omitempty"`
 	Command, Cwd, AggregatedOutput, Name, Tool string
 	Server, Query, Namespace                   string
 	ExitCode                                   *int
@@ -257,6 +265,42 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 	case "turn/completed":
 		if r.turn != "" && n.Turn.ID != r.turn {
 			return nil, nil
+		}
+		for id, a := range r.pending {
+			if a.answered {
+				delete(r.pending, id)
+				if err := r.sink.ApprovalResolved(id, "resolved"); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if a.nonBlocking {
+				// Preserve unanswered non-blocking questions on the timeline so the user
+				// can still reply after turn/completed while keeping the warm server reusable.
+				if len(a.questions) > 0 && string(a.questions) != "null" {
+					raw, _ := json.Marshal(map[string]any{
+						"itemId":     a.itemID,
+						"delivery":   "async",
+						"isBlocking": false,
+						"questions":  a.questions,
+					})
+					evID := "async-ask-" + id
+					if a.itemID != "" {
+						evID = "async-ask-" + a.itemID
+					}
+					_ = r.sink.Update(agent.Update{
+						ID:     evID,
+						Kind:   "event",
+						Title:  "async_user_input",
+						Status: "completed",
+						Text:   string(raw),
+					})
+				}
+				delete(r.pending, id)
+				if err := r.sink.ApprovalResolved(id, "resolved"); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if err := r.emitFinalUsage(); err != nil {
 			return nil, err
@@ -590,6 +634,19 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 			} else {
 				r.speed.PauseGeneration(time.Now())
 			}
+		}
+		if n.Item.Type == "agentMessage" && len(n.Item.Questions) > 0 {
+			if strings.TrimSpace(n.Item.Text) != "" {
+				if u := itemUpdate(n.Item, done); u.Kind != "" {
+					if err := r.sink.Update(u); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if err := r.emitAsyncAgentQuestions(n.Item, done); err != nil {
+				return nil, err
+			}
+			return nil, nil
 		}
 		if u := itemUpdate(n.Item, done); u.Kind != "" {
 			return nil, r.sink.Update(u)
@@ -1314,10 +1371,12 @@ func (r *run) approval(msg envelope) error {
 
 	case "item/tool/requestUserInput":
 		var p struct {
-			ThreadID  string          `json:"threadId"`
-			TurnID    string          `json:"turnId"`
-			ItemID    string          `json:"itemId"`
-			Questions json.RawMessage `json:"questions"`
+			ThreadID         string          `json:"threadId"`
+			TurnID           string          `json:"turnId"`
+			ItemID           string          `json:"itemId"`
+			Questions        json.RawMessage `json:"questions"`
+			IsBlocking       *bool           `json:"isBlocking,omitempty"`
+			AutoResolutionMs *uint64         `json:"autoResolutionMs,omitempty"`
 		}
 		if err := json.Unmarshal(msg.Params, &p); err != nil {
 			return r.reject(msg.ID)
@@ -1330,20 +1389,94 @@ func (r *run) approval(msg envelope) error {
 				return nil
 			}
 		}
-		payload, _ := json.Marshal(map[string]any{"questions": p.Questions})
+		isBlocking := p.IsBlocking == nil || *p.IsBlocking
+		payloadMap := map[string]any{
+			"questions":  p.Questions,
+			"isBlocking": isBlocking,
+		}
+		ttl := 5 * time.Minute
+		if !isBlocking {
+			ttl = 15 * time.Minute
+		}
+		if p.AutoResolutionMs != nil && *p.AutoResolutionMs > 0 {
+			payloadMap["autoResolutionMs"] = *p.AutoResolutionMs
+			autoDur := time.Duration(*p.AutoResolutionMs) * time.Millisecond
+			if autoDur < 5*time.Second {
+				autoDur = 5 * time.Second
+			} else if autoDur > 30*time.Minute {
+				autoDur = 30 * time.Minute
+			}
+			ttl = autoDur
+		}
+		payload, _ := json.Marshal(payloadMap)
 		a := agent.ApprovalRequest{
 			ID: domain.ID(), ItemID: p.ItemID, Method: msg.Method,
-			Summary: agent.SafeText(string(payload), 8000), Digest: domain.Digest(msg.Params), ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+			Summary: agent.SafeText(string(payload), 8000), Digest: domain.Digest(msg.Params), ExpiresAt: time.Now().UTC().Add(ttl),
 		}
 		if err := r.sink.Approval(a); err != nil {
 			return r.respond(msg.ID, map[string]any{"answers": map[string]any{}})
 		}
 		r.pending[a.ID] = pendingApproval{
-			wireID: msg.ID, method: msg.Method, expires: a.ExpiresAt, canAccept: true,
+			wireID: msg.ID, method: msg.Method, itemID: p.ItemID, expires: a.ExpiresAt,
+			canAccept: true, nonBlocking: !isBlocking, questions: p.Questions,
 		}
 		return nil
 
 	default:
 		return r.reject(msg.ID)
 	}
+}
+
+func (r *run) emitAsyncAgentQuestions(it item, done bool) error {
+	questions := make([]map[string]any, 0, len(it.Questions))
+	for qi, q := range it.Questions {
+		title := strings.TrimSpace(q.Title)
+		if title == "" {
+			continue
+		}
+		opts := make([]map[string]string, 0, len(q.Options))
+		for _, opt := range q.Options {
+			if lbl := strings.TrimSpace(opt); lbl != "" {
+				opts = append(opts, map[string]string{"label": lbl})
+			}
+		}
+		questions = append(questions, map[string]any{
+			"id":       fmt.Sprintf("q%d", qi+1),
+			"question": title,
+			"isOther":  true,
+			"options":  opts,
+		})
+	}
+	if len(questions) == 0 {
+		return nil
+	}
+	delivery := strings.TrimSpace(it.Delivery)
+	if delivery == "" {
+		delivery = "async"
+	}
+	status := "inProgress"
+	if done {
+		status = "completed"
+	}
+	raw, err := json.Marshal(map[string]any{
+		"itemId":     it.ID,
+		"delivery":   delivery,
+		"isBlocking": false,
+		"text":       strings.TrimSpace(it.Text),
+		"questions":  questions,
+	})
+	if err != nil {
+		return err
+	}
+	evID := "async-ask-" + it.ID
+	if it.ID == "" {
+		evID = "async-ask-" + domain.ID()[:8]
+	}
+	return r.sink.Update(agent.Update{
+		ID:     evID,
+		Kind:   "event",
+		Title:  "async_user_input",
+		Status: status,
+		Text:   string(raw),
+	})
 }

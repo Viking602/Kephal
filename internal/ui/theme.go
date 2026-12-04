@@ -127,6 +127,7 @@ type palette struct {
 	WallpaperFit         ui.Fit
 	WallpaperBlur        float32
 	WallpaperTextClarity float32
+	wallpaperBlurScale   float32 // pixel-scale override when drawing into an explicit Retina ui.Canvas
 
 	// Active resolved font stacks and chat reading size from client preferences.
 	UIFont       string
@@ -444,8 +445,10 @@ func (s *desktop) applyTheme(c *ui.Context) (*ltheme.Tokens, palette) {
 		// buttons, pills, and footers never flash stale light/dark backgrounds on switch.
 		s.themeSnapFrames = 3
 	}
-	if s.themeSnapFrames > 0 {
-		s.themeSnapFrames--
+	if s.themeSnapFrames > 0 || s.themeWave.active {
+		if s.themeSnapFrames > 0 {
+			s.themeSnapFrames--
+		}
 		p.Transition = ui.ElementTransition{Duration: -1, Colors: true}
 	} else {
 		p.Transition = uiButtonTransition
@@ -1494,7 +1497,7 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 		return
 	}
 	if !p.hasWallpaper() || pt.Preferences().ReduceTransparency || glassIsSolid(p.GlassLevel) {
-		drawSpringBackdropRounded(pt, r, p.Dark, radius)
+		drawSpringBackdropRoundedScaled(pt, r, p.Dark, radius, p.wallpaperBlurScale)
 		return
 	}
 	from, to := ui.Hex("#F5F3EC"), ui.Hex("#EFECE4")
@@ -1884,8 +1887,15 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 // luminous silk canvas: ivory-pearl wash, crystal-mint morning glow, warm champagne-gold
 // bloom, iris-periwinkle & peach-rose bottom horizon, and faint 32px stationery plaid grid.
 func drawSpringBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
+	drawSpringBackdropRoundedScaled(pt, r, dark, radius, 1)
+}
+
+func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radius, pixelScale float32) {
 	if r.W <= 0 || r.H <= 0 {
 		return
+	}
+	if pixelScale <= 0 {
+		pixelScale = 1
 	}
 	if dark {
 		pt.FillGradient(r, ui.LinearGradient{
@@ -1957,13 +1967,14 @@ func drawSpringBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 
 		// Fine 32px antique-gold stationery plaid weave across the tray
 		if radius == 0 {
-			const step = float32(32)
+			step := float32(32) * pixelScale
+			lineW := max(float32(1), pixelScale)
 			lineCol := ui.Hex("#B8904C").Alpha(0.038)
 			for x := r.X + step; x < r.X+r.W; x += step {
-				pt.Fill(ui.Rect{X: x, Y: r.Y, W: 1, H: r.H}, lineCol, 0)
+				pt.Fill(ui.Rect{X: x, Y: r.Y, W: lineW, H: r.H}, lineCol, 0)
 			}
 			for y := r.Y + step; y < r.Y+r.H; y += step {
-				pt.Fill(ui.Rect{X: r.X, Y: y, W: r.W, H: 1}, lineCol, 0)
+				pt.Fill(ui.Rect{X: r.X, Y: y, W: r.W, H: lineW}, lineCol, 0)
 			}
 		}
 	}

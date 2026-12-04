@@ -744,7 +744,9 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 	}).OnClick(func() {
 		s.quotaPopOpen = !s.quotaPopOpen
 		if s.quotaPopOpen && s.connected {
-			s.probe()
+			// Quota is refreshed silently in the background by daemon RunQuotaPolling;
+			// opening the popover only hydrates the latest in-memory cache with zero live probe.
+			s.hydrateCachedQuota("")
 		}
 	})
 	if !btn.Focused() && !s.quotaPopOpen && len(tipParts) > 0 {

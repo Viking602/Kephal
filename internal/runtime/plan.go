@@ -7,10 +7,20 @@ import (
 )
 
 // PlanStep is the canonical cross-agent checklist item exchanged between runtime
-// adapters (AGY, Claude Code, Codex) and the Vortex UI.
+// adapters (AGY, Claude Code, Codex, DimAgent) and the Vortex UI.
 type PlanStep struct {
-	Step   string `json:"step"`
-	Status string `json:"status"`
+	Step     string `json:"step"`
+	Status   string `json:"status"`
+	Priority string `json:"priority,omitempty"`
+}
+
+func normalizePlanStepPriority(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "high", "medium", "low":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
 }
 
 // NormalizePlanStepStatus maps agent-specific step states onto Vortex's five
@@ -49,7 +59,11 @@ func FormatPlanPayload(steps []PlanStep, explanation string) (text string, statu
 		case "failed":
 			hasFailed = true
 		}
-		clean = append(clean, PlanStep{Step: label, Status: norm})
+		clean = append(clean, PlanStep{
+			Step:     label,
+			Status:   norm,
+			Priority: normalizePlanStepPriority(st.Priority),
+		})
 	}
 	expl := strings.TrimSpace(explanation)
 	if len(clean) == 0 && expl == "" {
@@ -77,9 +91,23 @@ func FormatPlanPayload(steps []PlanStep, explanation string) (text string, statu
 	return string(raw), status, true
 }
 
+func normalizePlanToolName(name string) string {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(low, "__"); idx >= 0 && idx+2 < len(low) {
+		low = low[idx+2:]
+	}
+	if idx := strings.LastIndexAny(low, ":/"); idx >= 0 && idx+1 < len(low) {
+		low = low[idx+1:]
+	}
+	return strings.TrimSpace(low)
+}
+
 // IsPlanToolName reports whether a tool invocation updates the agent's live step checklist.
 func IsPlanToolName(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	switch normalizePlanToolName(name) {
 	case "update_steps", "update_plan", "todowrite", "todo_write":
 		return true
 	default:
@@ -88,8 +116,8 @@ func IsPlanToolName(name string) bool {
 }
 
 // DecodeStepsPlan parses plan/checklist payloads across AGY (`update_steps`, ACP `plan`),
-// Claude Code (`TodoWrite`), and Codex (`turn/plan/updated`, `update_plan`) into Vortex's
-// canonical Kind="plan" JSON format.
+// Claude Code (`TodoWrite`), Codex (`turn/plan/updated`, `update_plan`), and DimAgent
+// (`TodoWrite` / `todo_write` with `todos` or `items`) into Vortex's canonical Kind="plan" JSON format.
 func DecodeStepsPlan(raw json.RawMessage) (text string, status string, ok bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -102,6 +130,7 @@ func DecodeStepsPlan(raw json.RawMessage) (text string, status string, ok bool) 
 		Text       string `json:"text"`
 		ActiveForm string `json:"activeForm"`
 		Status     string `json:"status"`
+		Priority   string `json:"priority"`
 	}
 	convert := func(items []rawStep) []PlanStep {
 		out := make([]PlanStep, 0, len(items))
@@ -110,7 +139,11 @@ func DecodeStepsPlan(raw json.RawMessage) (text string, status string, ok bool) 
 			if label == "" {
 				continue
 			}
-			out = append(out, PlanStep{Step: label, Status: it.Status})
+			out = append(out, PlanStep{
+				Step:     label,
+				Status:   it.Status,
+				Priority: it.Priority,
+			})
 		}
 		return out
 	}
@@ -126,6 +159,7 @@ func DecodeStepsPlan(raw json.RawMessage) (text string, status string, ok bool) 
 		Entries     []rawStep `json:"entries"`
 		Plan        []rawStep `json:"plan"`
 		Todos       []rawStep `json:"todos"`
+		Items       []rawStep `json:"items"`
 	}
 	if json.Unmarshal([]byte(trimmed), &wrapper) != nil {
 		return "", "", false
@@ -140,6 +174,8 @@ func DecodeStepsPlan(raw json.RawMessage) (text string, status string, ok bool) 
 		items = wrapper.Plan
 	case len(wrapper.Todos) > 0:
 		items = wrapper.Todos
+	case len(wrapper.Items) > 0:
+		items = wrapper.Items
 	}
 	return FormatPlanPayload(convert(items), wrapper.Explanation)
 }

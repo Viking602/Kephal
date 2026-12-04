@@ -1527,10 +1527,7 @@ func (s *desktop) loadEarlierMessagesRow(c *ui.Context, p palette, t domain.Thre
 
 			pill.Children(func() {
 				if fetching {
-					spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
-					if !reduceMotion {
-						spin.Rotate(spin.Loop("load-older-spin", 850*time.Millisecond, ui.Linear) * 360)
-					}
+					paintSpinningIcon(c, "load-older-spin-"+t.ID, kubai.LoaderCircle(), 12.5, 12.5, p.Accent, 850*time.Millisecond, reduceMotion)
 					ui.Text(c, label).FontSize(12).FontWeight(560).TextColor(p.Accent).SingleLine()
 					return
 				}
@@ -1575,15 +1572,7 @@ func (s *desktop) loadEarlierMessagesRow(c *ui.Context, p palette, t domain.Thre
 			}
 			if appear > 0.01 {
 				skel := ui.Column(c.Key("load-older-skel")).FillWidth().Gap(10).Padding(4, 0, 2, 0).Opacity(appear)
-				var breath float32 = 0.58
-				if !reduceMotion {
-					ph := skel.Loop("load-older-skel-breath", 1200*time.Millisecond, ui.Linear)
-					tri := ph * 2
-					if tri > 1 {
-						tri = 2 - tri
-					}
-					breath = 0.44 + 0.34*(tri*tri*(3-2*tri))
-				}
+				breath := wsBreathAlpha(c, reduceMotion, 0)
 				barCol := p.Border.Alpha(0.55 * breath)
 				if p.Dark {
 					barCol = p.BorderStrong.Alpha(0.52 * breath)

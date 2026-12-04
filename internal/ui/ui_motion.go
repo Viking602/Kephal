@@ -557,9 +557,11 @@ func (s *desktop) applyTabContentReveal(
 	}
 }
 
-// panelCornerOpenTransition returns a corner-anchored expansion transition for desktop
-// menus, popovers, and inline pickers (spec §2f & §3: 240ms SoftEase from Scale 0.92 with
-// AttachedOrigin + Flip support; under ReduceMotion falls back to a 150ms pure opacity fade).
+// panelCornerOpenTransition returns a crisp directional glide + opacity transition for
+// desktop menus, popovers, and inline pickers (spec §2f & §3: 240ms SoftEase; under
+// ReduceMotion falls back to a 150ms pure opacity fade). Uses pure translation + opacity
+// (no Scale) so mygo's TranslationFolder keeps nested scroll/list clips on the GPU fast
+// path instead of triggering per-frame CPU raster.(*clipMasker) mask rasterization.
 func panelCornerOpenTransition(dir motion.Side, reduceMotion, instant bool) ui.ElementTransition {
 	if instant {
 		return ui.ElementTransition{Duration: -1}
@@ -567,21 +569,21 @@ func panelCornerOpenTransition(dir motion.Side, reduceMotion, instant bool) ui.E
 	if reduceMotion {
 		return reduceMotionFadeTransition()
 	}
-	enter := ui.Motion{Opacity: 0, Scale: 0.92, Flip: true}
-	exit := ui.Motion{Opacity: 0, Scale: 0.95, Flip: true}
+	enter := ui.Motion{Opacity: 0, Flip: true}
+	exit := ui.Motion{Opacity: 0, Flip: true}
 	switch dir {
 	case motion.Top:
-		enter.Y = 4
-		exit.Y = 3
+		enter.Y = 7
+		exit.Y = 5
 	case motion.Left:
-		enter.X = 4
-		exit.X = 3
+		enter.X = 7
+		exit.X = 5
 	case motion.Right:
-		enter.X = -4
-		exit.X = -3
+		enter.X = -7
+		exit.X = -5
 	default: // motion.Bottom
-		enter.Y = -4
-		exit.Y = -3
+		enter.Y = -7
+		exit.Y = -5
 	}
 	return ui.ElementTransition{
 		Duration:     menuPanelOpenDur,

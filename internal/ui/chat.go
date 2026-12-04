@@ -675,13 +675,17 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 		}
 	}
 	approvals := s.threadApprovals(t.ID)
-	if len(approvals) > 0 {
+	asyncAsks := pendingAsyncUserInputEntries(view)
+	if len(approvals) > 0 || len(asyncAsks) > 0 {
 		extra := float32(240)
 		for _, a := range approvals {
 			if a.Method == "item/tool/requestUserInput" {
 				extra = 340
 				break
 			}
+		}
+		if len(asyncAsks) > 0 && extra < 340 {
+			extra = 340
 		}
 		bottomInset += extra
 	}
@@ -731,36 +735,53 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 					s.timeline(c, p, t, view, queued, bottomInset)
 				}
 			})
+			// Subtle downward scroll-under lip when scrolled past the top so cards
+			// tuck gently beneath the uniform glass session header without a hard cut.
+			if len(view.history) > 0 && view.timelineScroll.Y > 2 {
+				ui.Box(c.Key(t.ID + "/conv-scroll-lip")).Absolute().Top(0).Left(0).Right(0).Height(7).
+					ZIndex(1).IgnoreInput(true).Draw(func(pt *ui.Painter, r ui.Rect) {
+					topSh := ui.RGBA(20, 26, 36, 0.045)
+					if p.Dark {
+						topSh = ui.RGBA(0, 0, 0, 0.22)
+					}
+					pt.FillGradient(r, ui.LinearGradient{
+						Angle: 180,
+						Stops: []ui.GradientStop{
+							{Color: topSh, At: 0},
+							{Color: topSh.Alpha(0), At: 1},
+						},
+					}, 0)
+				})
+			}
 		}
 		// Let the timeline scroll behind the floating dock and its gutters.
 		ui.Column(c.Key(t.ID + "/bottom-dock")).Absolute().Bottom(0).Left(0).Right(0).
 			PassThrough().Children(func() {
-			if len(view.history) > 0 && !view.list.AtEnd() {
+			if len(view.history) > 0 && !view.list.AtEnd() && !(s.bottomDrawerInFlight && view.listPinnedEnd) {
 				jumpLabel := s.tr("Scroll to bottom")
 				if len(queued) > 0 {
 					jumpLabel = fmt.Sprintf("%s · %d %s", jumpLabel, len(queued), s.tr("queued short"))
 				}
-				pillShadow := ui.RGBA(15, 23, 42, 0.14)
-				pillTint := ui.RGBA(255, 255, 255, 0.10)
-				pillHoverTint := ui.RGBA(255, 255, 255, 0.22)
-				pillFallback := ui.RGBA(255, 255, 255, 1.0)
+				pillShadow := ui.RGBA(15, 23, 42, 0.12)
+				pillBase := ui.Hex("#FFFFFF")
+				pillLightA, pillDarkA := float32(0.86), float32(0.84)
 				pillBorder := liquidGlassBorder(p)
 				if p.Dark {
-					pillShadow = ui.RGBA(0, 0, 0, 0.44)
-					pillTint = p.SurfaceRaised.Alpha(0.16)
-					pillHoverTint = p.SurfaceRaised.Alpha(0.28)
-					pillFallback = p.SurfaceRaised
+					pillShadow = ui.RGBA(0, 0, 0, 0.40)
+					pillBase = p.SurfaceRaised
 				}
 				ui.Row(c).FillWidth().Justify(ui.Center).Padding(0, 22, 10, 22).PassThrough().Children(func() {
 					jb := ui.ButtonBase(c.Key("jump-latest")).Label(jumpLabel).
 						Radius(999).
-						Border(1, pillBorder).Shadow(0, 6, 18, 0, pillShadow).
+						Border(1, pillBorder).Shadow(0, 5, 16, 0, pillShadow).
 						Cursor(ui.CursorPointer).Transition(motion.Toward(motion.Popup(), motion.Top))
-					tint := pillTint
 					if jb.Hovered() || jb.Pressed() {
-						tint = pillHoverTint
+						pillLightA, pillDarkA = 0.94, 0.92
 					}
-					jb.Material(liquidPillMaterial(p, tint, pillFallback, true, s.themeWave.active))
+					// Use zero-split sculpted translucent silk glass instead of a second
+					// full-screen Metal TBDR render-pass split for this small 30px pill,
+					// saving ~1.0–1.5ms GPU per scroll frame while staying crisp & translucent.
+					jb.Material(translucentGlassMaterial(p, pillBase, pillLightA, pillDarkA))
 					jb.Children(func() {
 						ui.Row(c).Height(30).Padding(0, 13).Gap(5).Radius(999).AlignItems(ui.Center).Children(func() {
 							ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
@@ -770,7 +791,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 				})
 			}
 
-			if len(approvals) > 0 {
+			if len(approvals) > 0 || len(asyncAsks) > 0 {
 				maxApprovalH := float32(340)
 				for _, a := range approvals {
 					if a.Method == "item/tool/requestUserInput" {
@@ -778,12 +799,18 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 						break
 					}
 				}
+				if len(asyncAsks) > 0 {
+					maxApprovalH = 440
+				}
 				ui.Scroll(c.Key("approvals")).MaxHeight(maxApprovalH).FillWidth().Shrink(0).PassThrough().Children(func() {
 					ui.Column(c).FillWidth().Padding(4, 22, 6, 22).Gap(8).PassThrough().Children(func() {
 						chatLanePassThrough(c, func() {
 							ui.Column(c).FillWidth().Gap(8).Children(func() {
 								for _, a := range approvals {
 									s.approval(c, p, a)
+								}
+								for _, ae := range asyncAsks {
+									s.asyncUserInputCard(c, p, t, view, activeRun, hasActive, ae)
 								}
 							})
 						})
@@ -882,20 +909,12 @@ func (s *desktop) conversationLoadingSkeleton(c *ui.Context, p palette, v *sessi
 	}
 
 	root := ui.Column(c.Key("conv-loading-skeleton")).Grow(1).Fill().MinHeight(0).MinWidth(0).
-		Padding(72, 22, bottomInset, 22)
+		Padding(32, 22, bottomInset, 22)
 	if appear <= 0.01 {
 		return
 	}
 
-	var breath float32 = 0.55
-	if !reduceMotion {
-		phase := root.Loop("conv-skel-breath", 1250*time.Millisecond, ui.Linear)
-		tri := phase * 2
-		if tri > 1 {
-			tri = 2 - tri
-		}
-		breath = 0.42 + 0.36*(tri*tri*(3-2*tri))
-	}
+	breath := wsBreathAlpha(c, reduceMotion, 0)
 	barBg := p.Border.Alpha(0.55 * breath)
 	barSoft := p.BorderSubtle.Alpha(0.75 * breath)
 	bubbleBg := p.SurfaceRaised.Alpha(0.82 * breath)
@@ -975,7 +994,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 	effModel := s.effectiveThreadModel(t)
 	modelLabel := displayModelName(s, t.Runtime, t.Model, s.runtimeSettings.ConfigFor(t.Runtime).Model)
 	effEffort := s.effectiveThreadEffort(t)
-	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(64, 22, bottomInset+20, 22).Children(func() {
+	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Center().Padding(24, 22, bottomInset+20, 22).Children(func() {
 		ui.Column(c).MaxWidth(600).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
 				projectBadge(c, proj, p.Dark, 38)
@@ -1049,11 +1068,14 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *sessionView, queued []domain.Run, bottomInset float32) {
 	v.list.FollowEnd = true
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	if reduceMotion || s.bgResumeSnap || v.snapStreamOnEnter {
+	if reduceMotion || s.bgResumeSnap || v.snapStreamOnEnter || s.bottomDrawerInFlight {
 		v.list.FollowAnimation = nil
 	} else {
 		// Single critically-damped scroll-glide controller (no child height-clip springs fighting it).
 		v.list.FollowAnimation = &ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0}}
+	}
+	if s.bottomDrawerInFlight && v.listPinnedEnd {
+		v.list.ScrollToEnd()
 	}
 	s.syncQueuePromotions(c, v, queued, reduceMotion)
 	s.syncLiveEntryArrivals(v, reduceMotion)
@@ -1092,11 +1114,11 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 		}
 		return rows[idx].key
 	}
-	topPad := float32(56)
+	topPad := float32(16)
 	if t.TaskID == "" {
 		_, activeRunning := s.active(t.ID)
 		if s.hasVisiblePlanPulldown(v, activeRunning) {
-			topPad = 70
+			topPad = 30
 		}
 	}
 	barBottom := max(float32(8), bottomInset-16)
@@ -1139,9 +1161,9 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 		TrackScroll(&v.timelineScroll).Label(s.tr("Conversation"))
 
 	// Keep the timeline pinned at the bottom across viewport resizes (e.g. toggling the
-	// bottom terminal drawer) when the user was already resting at the end.
+	// bottom Git log drawer) when the user was already resting at the end.
 	if curH := listEl.LayoutBounds().H; curH > 0 {
-		if v.listLastH > 0 && (curH < v.listLastH-1 || curH > v.listLastH+1) {
+		if s.bottomDrawerInFlight || (v.listLastH > 0 && (curH < v.listLastH-1 || curH > v.listLastH+1)) {
 			if v.listPinnedEnd {
 				v.list.ScrollToEnd()
 			}

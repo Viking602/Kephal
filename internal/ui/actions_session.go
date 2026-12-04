@@ -252,6 +252,62 @@ func (s *desktop) steer(id, run string) {
 	s.sendDraft(id, "run.steer", run)
 }
 
+// sendAsyncAskAnswer submits a formatted answer to a non-blocking Codex async question
+// without touching or clearing the user's in-progress Composer draft: uses `run.steer`
+// while the main turn is still running, or `run.send` if the turn has already completed.
+func (s *desktop) sendAsyncAskAnswer(id, activeRunID string, hasActive bool, text string) {
+	text = strings.TrimSpace(text)
+	if id == "" || text == "" {
+		return
+	}
+	v := s.session(id)
+	s.setSettled(id, false)
+	method := "run.send"
+	if hasActive && activeRunID != "" {
+		method = "run.steer"
+	}
+	if s.writes == nil {
+		if method == "run.steer" {
+			seq := int64(len(v.history) + 1)
+			v.historyRevision++
+			v.history = append(v.history, domain.Entry{
+				Seq: seq, ID: activeRunID + "/steer-" + domain.ID()[:8], RunID: activeRunID,
+				Kind: "steer", Text: text, Status: "acknowledged",
+			})
+		} else {
+			newRun := domain.Run{
+				ID: "run-q-" + domain.ID()[:8], ThreadID: id, Kind: "agent",
+				State: domain.Queued, Input: text, CreatedAt: time.Now().UTC(),
+			}
+			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
+			s.runsChanged()
+		}
+		v.list.ScrollToEnd()
+		return
+	}
+	var input any = app.TextParams{ThreadID: id, Text: text}
+	if method == "run.steer" {
+		input = app.SteerParams{RunID: activeRunID, Text: text}
+	}
+	var sent domain.Run
+	s.call(method, input, &sent, func(err error) {
+		if err == nil && method == "run.send" && sent.ID != "" {
+			seen := false
+			for _, existing := range s.snapshot.Runs {
+				if existing.ID == sent.ID {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
+				s.runsChanged()
+			}
+			v.list.ScrollToEnd()
+		}
+	})
+}
+
 func (s *desktop) sendDraft(id, method, run string) {
 	v := s.session(id)
 	rawDraft := v.draft
@@ -751,15 +807,10 @@ func (s *desktop) openPalette() {
 	s.paletteFocus = true
 }
 
-func (s *desktop) toggleTerminal(t domain.Thread) {
-	if s.prefs.ShowChecks && s.prefs.BottomTab == 1 {
-		s.prefs.ShowChecks = false
-		return
-	}
-	s.prefs.ShowChecks = true
-	s.prefs.BottomTab = 1
-	if t.ID != "" {
-		s.tryAttachTerminal(t.ID)
+func (s *desktop) toggleBottomDrawer(t domain.Thread) {
+	s.prefs.ShowChecks = !s.prefs.ShowChecks
+	if s.prefs.ShowChecks && t.ID != "" {
+		s.ensureGitLogLoaded(t, true)
 	}
 }
 

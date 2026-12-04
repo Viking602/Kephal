@@ -1860,7 +1860,7 @@ func (s *desktop) threadSubagents(t domain.Thread) ([]subagentPanelItem, []satOr
 
 func (s *desktop) threadHasPendingApproval(threadID string) bool {
 	for _, a := range s.snapshot.Approvals {
-		if a.ThreadID == threadID && a.Decision == "" {
+		if a.ThreadID == threadID && a.Decision == "" && !isNonBlockingUserInputApproval(a) {
 			return true
 		}
 	}
@@ -1967,7 +1967,7 @@ func (s *desktop) subagentPanel(c *ui.Context, p palette, t domain.Thread, v *se
 	items, _ := s.threadSubagents(t)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	chrome := resolveAtelierChrome(p)
-	bypassGlass := s.themeWave.active || s.workbench.stageAnim.active
+	bypassGlass := s.workbench.stageAnim.active
 	zh := s.isZH()
 	now := c.Now()
 

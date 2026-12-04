@@ -540,8 +540,8 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	if !ok {
 		t.Fatal("expected CLI toggle button in GUI mode")
 	}
-	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); !ok {
-		t.Fatal("expected bottom terminal drawer toggle in GUI mode")
+	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle Git log")); !ok {
+		t.Fatal("expected bottom Git log drawer toggle in GUI mode")
 	}
 	rightBtnInGUI, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle workspace panel"))
 	if !ok {
@@ -583,8 +583,8 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 		t.Fatalf("[桌面 | 终端] moved horizontally on switch! GUI: %.1f->%.1f, CLI: %.1f->%.1f",
 			guiBtnInGUI.Bounds.X, guiBtnInCLI.Bounds.X, cliBtnInGUI.Bounds.X, cliBtnInCLI.Bounds.X)
 	}
-	if _, hasBottom := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); hasBottom {
-		t.Fatal("bottom terminal drawer button must NOT be shown in CLI mode")
+	if _, hasBottom := tt.AccessByRole(ui.RoleButton, s.tr("Toggle Git log")); hasBottom {
+		t.Fatal("bottom Git log drawer button must NOT be shown in CLI mode")
 	}
 	rightBtnInCLI, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle workspace panel"))
 	if !ok {
@@ -631,8 +631,8 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	if !ok || absF32(guiBtnBack.Bounds.X-guiBtnInGUI.Bounds.X) > 0.5 {
 		t.Fatalf("[桌面 | 终端] shifted after returning to GUI: want %.1f got %.1f", guiBtnInGUI.Bounds.X, guiBtnBack.Bounds.X)
 	}
-	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle terminal drawer")); !ok {
-		t.Fatal("expected bottom terminal drawer toggle restored in GUI mode")
+	if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Toggle Git log")); !ok {
+		t.Fatal("expected bottom Git log drawer toggle restored in GUI mode")
 	}
 
 	// Switch language, then return to Desktop before the terminal slide finishes.
@@ -1031,5 +1031,70 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 	tt.Advance(250 * time.Millisecond)
 	if tt.FramePending() {
 		t.Fatal("expected Native DAG Studio to settle cleanly to 0 FPS")
+	}
+}
+
+func TestCLISidebarMatchesDesktopSidebarStyleAndGeometry(t *testing.T) {
+	for _, appearance := range []string{"light", "dark"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Language = "zh-CN"
+			s.prefs.Theme = "spring-missive"
+			s.prefs.Appearance = appearance
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.workbench.ternLoaded = true
+			s.workbench.ternStatus = app.TernStatus{Available: true, Version: "tern 0.9.36"}
+
+			tt := ui.NewTester(s.view, 1360, 860)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			tt.Frame()
+
+			deskBtn, ok := tt.Find("新建会话")
+			if !ok {
+				t.Fatal("missing Desktop 新建会话 button")
+			}
+			deskBoard, ok := tt.Find("任务看板")
+			if !ok {
+				t.Fatal("missing Desktop 任务看板 button")
+			}
+			saveShotIfRequested(t, "sidebar-desktop-"+appearance, tt.Image())
+
+			// Switch to Terminal (CLI) mode and verify identical CTA geometry + flat borderless fill.
+			s.setCLIMode(true)
+			tt.Frame()
+			tt.Frame()
+
+			cliBtn, ok := tt.Find("新建终端")
+			if !ok {
+				t.Fatal("missing CLI 新建终端 button")
+			}
+			cliBoard, ok := tt.Find("任务看板")
+			if !ok {
+				t.Fatal("missing CLI 任务看板 button")
+			}
+			if deskBtn.X != cliBtn.X || deskBtn.Y != cliBtn.Y || deskBtn.W != cliBtn.W || deskBtn.H != cliBtn.H {
+				t.Fatalf("CTA geometry mismatch Desktop=%+v vs CLI=%+v", deskBtn, cliBtn)
+			}
+			if deskBoard.Y != cliBoard.Y {
+				t.Fatalf("任务看板 vertical position shifted between Desktop (Y=%.1f) and CLI (Y=%.1f)", deskBoard.Y, cliBoard.Y)
+			}
+
+			// Verify flat borderless rest appearance (sample empty right-center area inside 新建终端,
+			// comparing against sidebar background right next to 任务看板 — no teal solid CTA fill).
+			img := tt.Image()
+			sampleX := int(cliBtn.X + cliBtn.W*0.62)
+			sampleY := int(cliBtn.Y + cliBtn.H*0.5)
+			refX := int(cliBoard.X + cliBoard.W*0.62)
+			refY := int(cliBoard.Y + cliBoard.H*0.5)
+			cBtn := img.RGBAAt(sampleX, sampleY)
+			cRef := img.RGBAAt(refX, refY)
+			diff := absInt(int(cBtn.R)-int(cRef.R)) + absInt(int(cBtn.G)-int(cRef.G)) + absInt(int(cBtn.B)-int(cRef.B))
+			if diff > 24 {
+				t.Fatalf("expected flat borderless 新建终端 matching sidebar surface: btn=%+v ref=%+v (diff=%d)", cBtn, cRef, diff)
+			}
+			saveShotIfRequested(t, "sidebar-cli-"+appearance, img)
+		})
 	}
 }

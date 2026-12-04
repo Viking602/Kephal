@@ -39,7 +39,7 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 		if s.prefs.ShowWorkspace && s.page == wsPageTerminal {
 			s.terminalPanel(c, p, thread, pv)
 		} else {
-			s.bottom(c, p, thread, false)
+			s.terminalBody(c, p, thread, pv, "terminal-view", false, terminalWorkspace)
 		}
 	}, 620, 300)
 	tt.Frame()
@@ -72,19 +72,19 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 	if !typed {
 		t.Fatal("sidebar input did not reach the active terminal")
 	}
-	if err := tt.Click("Move to bottom"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if !tt.HasText("build log") || !tt.HasText("Split right") || !tt.HasText("Split below") || tt.HasText(directory) ||
-		tt.HasText("Pane 2") || tt.HasText("Stop terminal") {
-		t.Fatalf("bottom drawer did not restore the existing split: %v", tt.Texts())
-	}
 	if err := tt.Click("Terminal settings"); err != nil {
 		t.Fatal(err)
 	}
 	if !s.settings || s.settingsTab != 9 || !s.cliTerm.showAppearance {
 		t.Fatal("toolbar did not open built-in terminal appearance")
+	}
+	// Switching to full workspace terminal surface restores the split panes cleanly.
+	s.settings = false
+	s.prefs.ShowWorkspace = false
+	tt.Frame()
+	if !tt.HasText("build log") || !tt.HasText("Split right") || !tt.HasText("Split below") || tt.HasText(directory) ||
+		tt.HasText("Pane 2") || tt.HasText("Stop terminal") {
+		t.Fatalf("workspace terminal surface did not restore the existing split: %v", tt.Texts())
 	}
 	// A finished active pane must never offer to restart another live pane.
 	s.settings = false
@@ -145,11 +145,9 @@ func TestNativeTerminalSidebarToolbar(t *testing.T) {
 			tt.Frame()
 			status, ok := tt.Find(s.tr("Attached"))
 			settings, settingsOK := tt.AccessByRole(ui.RoleButton, s.trPair("Terminal settings", "终端设置"))
-			move, moveOK := tt.AccessByRole(ui.RoleButton, s.tr("Move to bottom"))
-			if !ok || !settingsOK || !moveOK || status.X+status.W > settings.Bounds.X ||
-				settings.Bounds.X+settings.Bounds.W > move.Bounds.X || move.Bounds.X+move.Bounds.W > width {
-				t.Fatalf("terminal toolbar overflows or overlaps at %d DIP: status %+v, settings %+v, move %+v",
-					width, status, settings.Bounds, move.Bounds)
+			if !ok || !settingsOK || status.X+status.W > settings.Bounds.X || settings.Bounds.X+settings.Bounds.W > width {
+				t.Fatalf("terminal toolbar overflows or overlaps at %d DIP: status %+v, settings %+v",
+					width, status, settings.Bounds)
 			}
 			thread.Branch = "main"
 			tt.Frame()

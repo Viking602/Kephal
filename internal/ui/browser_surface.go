@@ -622,7 +622,7 @@ func (s *desktop) browserFastInputAllowed() bool {
 	}
 	if s.settings || s.paletteOpen || s.picker.open || s.needsConfirm ||
 		s.handoff.open || s.reviewOpen || s.imageViewer.open ||
-		s.narrowSidebarDrawerOpen || s.subagentPanelOpen ||
+		s.narrowSidebarDrawerOpen || s.subagentPanelOpen || s.railProjectFlyoutID != "" ||
 		s.primaryPointerDown || s.sidebarDragActive || s.wsDragActive || s.termSplitActive ||
 		s.filterMenuOpen || s.quotaPopOpen || s.statsPopOpen || s.contextPopOpen ||
 		s.contextWindowOptionsOpen || s.modelPopOpen || s.effortPopOpen || s.speedPopOpen ||

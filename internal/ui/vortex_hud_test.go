@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"image"
 	"image/color"
 	"image/png"
@@ -13,6 +14,7 @@ import (
 
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
+	"kephal/internal/workspace"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -1605,22 +1607,28 @@ func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 
-			projBtn, okProj := tt.AccessByRole(ui.RoleButton, "切换项目")
+			if _, hasProjSwitch := tt.AccessByRole(ui.RoleButton, "切换项目"); hasProjSwitch {
+				t.Fatal("topbar project pill must be a non-interactive label (not a project switcher button)")
+			}
+			if !tt.HasText("Akivili") {
+				t.Fatal("topbar missing project name label Akivili")
+			}
+			branchBtn, okBranch := tt.AccessByRole(ui.RoleButton, "切换 Git 分支")
 			guiBtn, okGUI := tt.AccessByRole(ui.RoleButton, "桌面")
 			cliBtn, okCLI := tt.AccessByRole(ui.RoleButton, "终端")
 			quotaBtn, okQuota := tt.AccessByRole(ui.RoleButton, "配额速览")
-			botBtn, okBot := tt.AccessByRole(ui.RoleButton, "切换底部终端抽屉")
+			botBtn, okBot := tt.AccessByRole(ui.RoleButton, "切换 Git 提交记录")
 			wsBtn, okWS := tt.AccessByRole(ui.RoleButton, "切换右侧工作区面板")
-			if !okProj || !okGUI || !okCLI || !okQuota || !okBot || !okWS {
-				t.Fatalf("missing floating topbar controls: proj=%v gui=%v cli=%v quota=%v bot=%v ws=%v",
-					okProj, okGUI, okCLI, okQuota, okBot, okWS)
+			if !okBranch || !okGUI || !okCLI || !okQuota || !okBot || !okWS {
+				t.Fatalf("missing floating topbar controls: branch=%v gui=%v cli=%v quota=%v bot=%v ws=%v",
+					okBranch, okGUI, okCLI, okQuota, okBot, okWS)
 			}
 			// Topbar aligns symmetrically on the macOS traffic-light axis (60/2 = 30px; 10px top + 40px bar + 10px gap).
 			for _, pair := range []struct {
 				name string
 				b    ui.Rect
 			}{
-				{"proj", projBtn.Bounds},
+				{"branch", branchBtn.Bounds},
 				{"gui", guiBtn.Bounds},
 				{"quota", quotaBtn.Bounds},
 				{"ws", wsBtn.Bounds},
@@ -1630,11 +1638,11 @@ func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
 					t.Fatalf("topbar control %s off traffic-light axis (30px): centerY=%.1f bounds=%+v", pair.name, cy, pair.b)
 				}
 			}
-			// Left-to-right ordering: Project < GUI < CLI < Quota < BottomToggle < WorkspaceToggle.
-			if !(projBtn.Bounds.X < guiBtn.Bounds.X && guiBtn.Bounds.X < cliBtn.Bounds.X &&
+			// Left-to-right ordering: Git Branch < GUI < CLI < Quota < BottomToggle < WorkspaceToggle.
+			if !(branchBtn.Bounds.X < guiBtn.Bounds.X && guiBtn.Bounds.X < cliBtn.Bounds.X &&
 				cliBtn.Bounds.X < quotaBtn.Bounds.X && quotaBtn.Bounds.X < botBtn.Bounds.X && botBtn.Bounds.X < wsBtn.Bounds.X) {
-				t.Fatalf("unexpected topbar control order: proj=%.0f gui=%.0f cli=%.0f quota=%.0f bot=%.0f ws=%.0f",
-					projBtn.Bounds.X, guiBtn.Bounds.X, cliBtn.Bounds.X, quotaBtn.Bounds.X, botBtn.Bounds.X, wsBtn.Bounds.X)
+				t.Fatalf("unexpected topbar control order: branch=%.0f gui=%.0f cli=%.0f quota=%.0f bot=%.0f ws=%.0f",
+					branchBtn.Bounds.X, guiBtn.Bounds.X, cliBtn.Bounds.X, quotaBtn.Bounds.X, botBtn.Bounds.X, wsBtn.Bounds.X)
 			}
 			// Compact quota pill must stay narrow (<= 176px) and never bloat with multi-provider logos.
 			if quotaBtn.Bounds.W > 176 {
@@ -1656,12 +1664,94 @@ func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
 			s.quotaPopOpen = false
 			tt.Frame()
 
-			// Clicking Project capsule opens the project switcher popover in Sessions mode too!
-			tt.ClickAt(projBtn.Bounds.X+projBtn.Bounds.W/2, projBtn.Bounds.Y+projBtn.Bounds.H/2)
+			// Pre-seed cached Git branches for headless verification, then click Git branch capsule!
+			s.topBranch.targetKey = "thread:" + s.selected
+			s.topBranch.current = "akivli/ui-redesign"
+			s.topBranch.branches = []workspace.GitBranchInfo{
+				{Name: "akivli/ui-redesign", Current: true},
+				{Name: "main"},
+				{Name: "origin/feat/remote-review", Remote: true},
+			}
+			tt.ClickAt(branchBtn.Bounds.X+branchBtn.Bounds.W/2, branchBtn.Bounds.Y+branchBtn.Bounds.H/2)
 			tt.Frame()
-			if !s.workbench.topProjMenuOpen || !tt.HasText("添加项目") {
-				t.Fatalf("clicking topbar project pill did not open project picker popover: open=%v", s.workbench.topProjMenuOpen)
+			tt.Advance(250 * time.Millisecond)
+			if !s.workbench.topBranchMenuOpen || !tt.HasText("Git 分支") || !tt.HasText("main") || !tt.HasText("远程分支") {
+				t.Fatalf("clicking topbar Git branch pill did not open branch switcher popover: open=%v texts=%v",
+					s.workbench.topBranchMenuOpen, tt.Texts())
+			}
+			saveShotIfRequested(t, "topbar-branch-pop-"+tc.name, tt.Image())
+
+			// Clicking "main" button inside the branch popover switches the active branch and closes cleanly.
+			mainBtn, okMain := tt.AccessByRole(ui.RoleButton, "main")
+			if !okMain {
+				t.Fatalf("missing branch button 'main' in popover; texts=%v", tt.Texts())
+			}
+			tt.ClickAt(mainBtn.Bounds.X+mainBtn.Bounds.W/2, mainBtn.Bounds.Y+mainBtn.Bounds.H/2)
+			tt.Frame()
+			if s.workbench.topBranchMenuOpen || s.topBranch.current != "main" {
+				t.Fatalf("expected branch switched to main and popover closed, got open=%v current=%q",
+					s.workbench.topBranchMenuOpen, s.topBranch.current)
+			}
+			curT, _ := s.current()
+			if curT.Branch != "main" {
+				t.Fatalf("expected current thread branch updated to main, got %q", curT.Branch)
 			}
 		})
+	}
+}
+
+func TestQuotaSnapshotPopoverOpensSilentlyWithoutTriggeringProbe(t *testing.T) {
+	now := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	s := demoDesktop()
+	s.ctx = ctx
+	s.connected = true
+	s.writes = nil
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.probes = seedHUDProbes(now)
+	s.probing = false
+	s.probingRT = map[string]bool{}
+	s.quotaPopOpen = false
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	// 1. Opening "配额速览" must read only background-synced cached quota — NEVER launch a live probe or show "查询中…".
+	if err := tt.Click("配额速览"); err != nil {
+		t.Fatalf("click 配额速览: %v", err)
+	}
+	tt.Frame()
+	if !s.quotaPopOpen {
+		t.Fatal("expected quota popover to open on click")
+	}
+	if s.probing || len(s.probingRT) > 0 {
+		t.Fatalf("opening quota snapshot popover must NOT trigger live probe: probing=%v probingRT=%v", s.probing, s.probingRT)
+	}
+	if tt.HasText("查询中…") {
+		t.Fatalf("opening quota snapshot popover must NOT show '查询中…', texts=%v", tt.Texts())
+	}
+	if !tt.HasText("刷新配额") {
+		t.Fatalf("expected idle manual '刷新配额' button inside quota popover, texts=%v", tt.Texts())
+	}
+
+	// 2. Opening Settings -> Quota & Usage Cockpit (tab 4) with existing probes also stays silent (no auto probe).
+	if err := tt.Click("进入配额与用量看板"); err != nil {
+		t.Fatalf("click 进入配额与用量看板: %v", err)
+	}
+	tt.Frame()
+	if !s.settings || s.settingsTab != 4 {
+		t.Fatalf("expected settings tab 4 open, settings=%v tab=%d", s.settings, s.settingsTab)
+	}
+	if s.probing || len(s.probingRT) > 0 {
+		t.Fatalf("opening quota cockpit with cached probes must NOT trigger live probe: probing=%v probingRT=%v", s.probing, s.probingRT)
 	}
 }

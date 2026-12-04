@@ -115,6 +115,88 @@ func (c *Command) UpdateProject(id string, patch ProjectPatch) (domain.Project, 
 	return proj, err
 }
 
+// SyncWorkspaceBranch updates persisted Git branch & base commit metadata on the
+// matching project and every session thread sharing the same working directory so
+// topbar, sidebar, and diff baselines stay instantaneously synchronized after checkout.
+func (c *Command) SyncWorkspaceBranch(projectID, threadID, branch, baseCommit string, matchesDir func(string) bool) error {
+	branch = strings.TrimSpace(branch)
+	baseCommit = strings.TrimSpace(baseCommit)
+	if branch == "" {
+		return nil
+	}
+	if projectID != "" {
+		proj, err := one[domain.Project](c.tx, "SELECT data FROM projects WHERE id=?", projectID)
+		if err == nil {
+			if matchesDir == nil || matchesDir(proj.Path) || (proj.GitRoot != "" && matchesDir(proj.GitRoot)) {
+				if proj.Branch != branch || (baseCommit != "" && proj.BaseCommit != baseCommit) {
+					proj.Branch = branch
+					if baseCommit != "" {
+						proj.BaseCommit = baseCommit
+					}
+					if _, err := event(c.tx, "ProjectUpdated", "host", "", "", 0); err != nil {
+						return err
+					}
+					b, err := json.Marshal(proj)
+					if err != nil {
+						return err
+					}
+					if _, err := c.tx.Exec("UPDATE projects SET data=? WHERE id=?", b, proj.ID); err != nil {
+						return err
+					}
+				}
+			}
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
+	}
+
+	var rows *sql.Rows
+	var err error
+	if projectID != "" {
+		rows, err = c.tx.Query("SELECT data FROM threads WHERE project_id=?", projectID)
+	} else if threadID != "" {
+		rows, err = c.tx.Query("SELECT data FROM threads WHERE id=?", threadID)
+	} else {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var toUpdate []domain.Thread
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			rows.Close()
+			return err
+		}
+		var t domain.Thread
+		if err := json.Unmarshal(raw, &t); err != nil {
+			continue
+		}
+		if (threadID != "" && t.ID == threadID) || (matchesDir != nil && t.Worktree != "" && matchesDir(t.Worktree)) {
+			if t.Branch != branch || (baseCommit != "" && t.BaseCommit != baseCommit) {
+				t.Branch = branch
+				if baseCommit != "" {
+					t.BaseCommit = baseCommit
+				}
+				toUpdate = append(toUpdate, t)
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, t := range toUpdate {
+		if _, err := event(c.tx, "ThreadConfigChanged", "host", t.ID, "", t.Epoch); err != nil {
+			return err
+		}
+		if err := saveThread(c.tx, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // RemoveProject removes a project and its in-app session metadata from SQLite
 // without touching any directory or files on disk. Returns the removed thread IDs.
 func (c *Command) RemoveProject(id string) ([]string, error) {

@@ -260,6 +260,7 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 		s.prefs.Theme = "spring-missive"
 		s.prefs.Appearance = "light"
 		s.prefs.ReduceMotion = true
+		s.sidebarProjExpandedAll = map[string]bool{s.snapshot.Projects[0].ID: true}
 		for i := 0; i < 18; i++ {
 			s.snapshot.Threads = append(s.snapshot.Threads, domain.Thread{
 				ID:        fmt.Sprintf("sb-scroll-th-%02d", i),

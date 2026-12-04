@@ -517,6 +517,29 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 		})
 		return
 
+	case "async_user_input":
+		qs, ok := parseAsyncUserInputEvent(e)
+		if !ok {
+			return
+		}
+		preview := ""
+		if len(qs) > 0 {
+			preview = truncateInline(strings.TrimSpace(qs[0].Question), 56)
+		}
+		s.centeredEventDivider(c, p, "ev-async-ask-"+e.ID, func() {
+			ui.Icon(c, kubai.CircleHelp()).FontSize(12).TextColor(p.Accent).Shrink(0)
+			ui.Text(c, s.tr("Async question")).FontSize(11.5).FontWeight(580).TextColor(p.Text).SingleLine().Shrink(0)
+			if len(qs) > 1 {
+				dividerDot(c, p)
+				ui.Text(c, fmt.Sprintf("%d", len(qs))).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
+			}
+			if preview != "" {
+				dividerDot(c, p)
+				ui.Text(c, preview).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+			}
+		})
+		return
+
 	case "ratelimit":
 		used := jsonInt64Field(obj, "usedPercent")
 		resetsAt := jsonInt64Field(obj, "resetsAt")
@@ -1313,18 +1336,149 @@ func buildUserInputAnswers(questions []userInputQuestion, draft *userInputDraftS
 	return ans
 }
 
-// userInputApprovalCard renders a step-by-step interactive question card for
-// Codex's `item/tool/requestUserInput`, the workspace MCP `ask_user`, AGY ACP
-// questions, and Claude Code `AskUserQuestion` requests (supporting
-// single-select, multi-select, and custom free-text answers). Multi-question
-// prompts show one question at a time with Previous/Next navigation and submit
-// once the final question is completed.
-func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Approval) {
-	var body struct {
-		Questions []userInputQuestion `json:"questions"`
-	}
-	_ = json.Unmarshal([]byte(a.Summary), &body)
+type userInputSummaryBody struct {
+	Questions        []userInputQuestion `json:"questions"`
+	IsBlocking       *bool               `json:"isBlocking,omitempty"`
+	AutoResolutionMs *uint64             `json:"autoResolutionMs,omitempty"`
+}
 
+func isNonBlockingUserInputApproval(a domain.Approval) bool {
+	if a.Method != "item/tool/requestUserInput" || strings.TrimSpace(a.Summary) == "" {
+		return false
+	}
+	var body userInputSummaryBody
+	if err := json.Unmarshal([]byte(a.Summary), &body); err != nil {
+		return false
+	}
+	return body.IsBlocking != nil && !*body.IsBlocking
+}
+
+func parseAsyncUserInputEvent(e domain.Entry) ([]userInputQuestion, bool) {
+	if e.Kind != "event" || !strings.EqualFold(strings.TrimSpace(e.Title), "async_user_input") {
+		return nil, false
+	}
+	var body userInputSummaryBody
+	if err := json.Unmarshal([]byte(e.Text), &body); err != nil || len(body.Questions) == 0 {
+		return nil, false
+	}
+	return body.Questions, true
+}
+
+// pendingAsyncUserInputEntries returns unanswered non-blocking async questions
+// emitted after the latest user/steer message that have not been skipped locally.
+func pendingAsyncUserInputEntries(v *sessionView) []domain.Entry {
+	if v == nil || len(v.history) == 0 {
+		return nil
+	}
+	var rev []domain.Entry
+	for i := len(v.history) - 1; i >= 0; i-- {
+		e := v.history[i]
+		if e.Kind == "input" || e.Kind == "user" || e.Kind == "steer" {
+			break
+		}
+		if _, ok := parseAsyncUserInputEvent(e); ok {
+			if v.dismissedAsyncAsks != nil && v.dismissedAsyncAsks[e.ID] {
+				continue
+			}
+			rev = append(rev, e)
+		}
+	}
+	for l, r := 0, len(rev)-1; l < r; l, r = l+1, r-1 {
+		rev[l], rev[r] = rev[r], rev[l]
+	}
+	return rev
+}
+
+func formatUserInputAnswersText(questions []userInputQuestion, ans map[string][]string) string {
+	lines := make([]string, 0, len(questions))
+	for qi, q := range questions {
+		qid := userInputQuestionID(q, qi)
+		vals := ans[qid]
+		if len(vals) == 0 {
+			continue
+		}
+		joined := strings.Join(vals, ", ")
+		prompt := strings.TrimSpace(q.Question)
+		if prompt == "" {
+			prompt = strings.TrimSpace(q.Header)
+		}
+		if prompt != "" {
+			lines = append(lines, prompt+": "+joined)
+		} else {
+			lines = append(lines, joined)
+		}
+	}
+	if len(lines) <= 1 {
+		return strings.Join(lines, "")
+	}
+	var b strings.Builder
+	for i, ln := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("- ")
+		b.WriteString(ln)
+	}
+	return b.String()
+}
+
+// userInputApprovalCard renders a step-by-step interactive question card for
+// Codex's `item/tool/requestUserInput` (both blocking and `isBlocking: false`),
+// the workspace MCP `ask_user`, AGY ACP questions, and Claude Code `AskUserQuestion`.
+func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Approval) {
+	var body userInputSummaryBody
+	_ = json.Unmarshal([]byte(a.Summary), &body)
+	nonBlocking := body.IsBlocking != nil && !*body.IsBlocking
+	s.renderUserInputCard(c, p, a.ID, body.Questions, a.Summary, a.ExpiresAt, nonBlocking,
+		func() {
+			s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil)
+		},
+		func(ans map[string][]string) {
+			raw, _ := json.Marshal(ans)
+			s.call("approval.decide", app.ApprovalParams{
+				ID:       a.ID,
+				Digest:   a.Digest,
+				Decision: "answer:" + string(raw),
+			}, nil, nil)
+		},
+	)
+}
+
+// asyncUserInputCard renders a non-blocking interactive question card for Codex's
+// `request_user_input_async` (`agentMessage` with `delivery: "async"` + `questions`)
+// and submits answers via `run.steer` while the main turn is still running or `run.send`
+// after turn completion.
+func (s *desktop) asyncUserInputCard(c *ui.Context, p palette, t domain.Thread, v *sessionView, activeRun domain.Run, hasActive bool, e domain.Entry) {
+	qs, ok := parseAsyncUserInputEvent(e)
+	if !ok {
+		return
+	}
+	dismiss := func() {
+		if v.dismissedAsyncAsks == nil {
+			v.dismissedAsyncAsks = make(map[string]bool)
+		}
+		v.dismissedAsyncAsks[e.ID] = true
+	}
+	s.renderUserInputCard(c, p, "async-"+e.ID, qs, "", time.Time{}, true, dismiss, func(ans map[string][]string) {
+		reply := formatUserInputAnswersText(qs, ans)
+		dismiss()
+		if reply != "" {
+			s.sendAsyncAskAnswer(t.ID, activeRun.ID, hasActive, reply)
+		}
+	})
+}
+
+func (s *desktop) renderUserInputCard(
+	c *ui.Context,
+	p palette,
+	cardID string,
+	questions []userInputQuestion,
+	fallbackSummary string,
+	expiresAt time.Time,
+	nonBlocking bool,
+	onDecline func(),
+	onSubmitAnswers func(map[string][]string),
+) {
 	cardRad := float32(12)
 	cardBg := p.SurfaceRaised
 	cardBd := p.Accent.Alpha(0.38)
@@ -1333,29 +1487,29 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 		cardBg = p.Surface
 		cardBd = p.Accent.Alpha(0.45)
 	}
-	card := ui.Column(c.Key("user-input-"+a.ID)).FillWidth().Padding(14, 16).Radius(cardRad).Gap(10).
+	card := ui.Column(c.Key("user-input-"+cardID)).FillWidth().Padding(14, 16).Radius(cardRad).Gap(10).
 		Background(cardBg).Border(1, cardBd)
 	if !p.Dark {
 		card.Shadow(0, 4, 16, 0, p.Shadow)
 	}
 	draft := ui.Local(card, "draft", func() userInputDraftState {
 		return userInputDraftState{
-			selected: make(map[string]string, len(body.Questions)),
-			multi:    make(map[string]map[string]bool, len(body.Questions)),
-			custom:   make(map[string]string, len(body.Questions)),
+			selected: make(map[string]string, len(questions)),
+			multi:    make(map[string]map[string]bool, len(questions)),
+			custom:   make(map[string]string, len(questions)),
 		}
 	})
 	if draft.selected == nil {
-		draft.selected = make(map[string]string, len(body.Questions))
+		draft.selected = make(map[string]string, len(questions))
 	}
 	if draft.multi == nil {
-		draft.multi = make(map[string]map[string]bool, len(body.Questions))
+		draft.multi = make(map[string]map[string]bool, len(questions))
 	}
 	if draft.custom == nil {
-		draft.custom = make(map[string]string, len(body.Questions))
+		draft.custom = make(map[string]string, len(questions))
 	}
 
-	totalQ := len(body.Questions)
+	totalQ := len(questions)
 	if totalQ > 0 {
 		if draft.step < 0 {
 			draft.step = 0
@@ -1367,7 +1521,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 	}
 
 	answeredCount := 0
-	for qi, q := range body.Questions {
+	for qi, q := range questions {
 		if draft.hasAnswer(userInputQuestionID(q, qi), q.isMulti()) {
 			answeredCount++
 		}
@@ -1377,29 +1531,39 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 	isLast := totalQ <= 1 || draft.step >= totalQ-1
 	curAnswered := totalQ == 0
 	if totalQ > 0 {
-		curQ := body.Questions[draft.step]
+		curQ := questions[draft.step]
 		curAnswered = draft.hasAnswer(userInputQuestionID(curQ, draft.step), curQ.isMulti())
 	}
 
 	card.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, kubai.CircleHelp()).FontSize(16).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, s.tr("Input requested")).FontSize(13.5).FontWeight(640).TextColor(p.Text)
+			hdrTitle := s.tr("Input requested")
+			if nonBlocking {
+				hdrTitle = s.tr("Async question")
+			}
+			ui.Text(c, hdrTitle).FontSize(13.5).FontWeight(640).TextColor(p.Text)
 			if isMultiQ {
 				display.Tag(c, fmt.Sprintf("%d / %d", draft.step+1, totalQ), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
 				ui.Text(c, "· "+fmt.Sprintf(s.tr("%d / %d answered"), answeredCount, totalQ)).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle)
+			} else if nonBlocking {
+				display.Tag(c, s.tr("Non-blocking"), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
 			} else {
 				display.Tag(c, s.tr("Question"), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
 			}
 			ui.Spacer(c)
-			if !a.ExpiresAt.IsZero() {
-				ui.Text(c, a.ExpiresAt.Local().Format("15:04:05")).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
+			if !expiresAt.IsZero() {
+				ui.Text(c, expiresAt.Local().Format("15:04:05")).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
 			}
 		})
+		if nonBlocking {
+			ui.Text(c, s.tr("Agent keeps running in the background — reply anytime or skip.")).
+				FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+		}
 
 		if isMultiQ {
 			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-				for si, sq := range body.Questions {
+				for si, sq := range questions {
 					stepIdx := si
 					sqID := userInputQuestionID(sq, si)
 					stepAnswered := draft.hasAnswer(sqID, sq.isMulti())
@@ -1413,7 +1577,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 					} else if stepAnswered {
 						trackCol = p.Accent.Alpha(0.45)
 					}
-					seg := ui.ButtonBase(c.Key(fmt.Sprintf("step-%s-%d", a.ID, si))).
+					seg := ui.ButtonBase(c.Key(fmt.Sprintf("step-%s-%d", cardID, si))).
 						Label(fmt.Sprintf(s.tr("Question %d"), si+1)).
 						Grow(1).Height(12).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 					if !isCur && seg.Hovered() {
@@ -1429,13 +1593,13 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 		}
 
 		if totalQ == 0 {
-			ui.Text(c, a.Summary).FontSize(12.5).TextColor(p.TextMuted).Selectable()
+			ui.Text(c, fallbackSummary).FontSize(12.5).TextColor(p.TextMuted).Selectable()
 		} else {
 			qi := draft.step
-			q := body.Questions[qi]
+			q := questions[qi]
 			qid := userInputQuestionID(q, qi)
 			isMulti := q.isMulti()
-			ui.Column(c.Key(fmt.Sprintf("uiq-%s-%d", a.ID, qi))).FillWidth().Gap(6).Children(func() {
+			ui.Column(c.Key(fmt.Sprintf("uiq-%s-%d", cardID, qi))).FillWidth().Gap(6).Children(func() {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 					if q.Header != "" {
 						ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
@@ -1472,7 +1636,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 								bg = p.Accent.Alpha(0.09)
 								bd = p.Accent.Alpha(0.55)
 							}
-							btn := ui.ButtonBase(c.Key(fmt.Sprintf("opt-%s-%d-%d", a.ID, qi, oi))).Label(optLbl).
+							btn := ui.ButtonBase(c.Key(fmt.Sprintf("opt-%s-%d-%d", cardID, qi, oi))).Label(optLbl).
 								FillWidth().Padding(9, 11).Gap(9).Radius(10).AlignItems(ui.Center).Justify(ui.Start).
 								Background(bg).Border(1, bd).Cursor(ui.CursorPointer).Transition(p.Transition)
 							if !isSel && btn.Hovered() {
@@ -1528,12 +1692,12 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 						ph = s.tr("Or type a custom answer…")
 					}
 					if q.IsSecret {
-						field.InputPassword(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), &val, field.InputProps{
+						field.InputPassword(c.Key(fmt.Sprintf("in-%s-%d", cardID, qi)), &val, field.InputProps{
 							Placeholder: ph,
 							Size:        ltheme.Small,
 						}).FillWidth()
 					} else {
-						glassFieldInput(c.Key(fmt.Sprintf("in-%s-%d", a.ID, qi)), p, &val, field.InputProps{
+						glassFieldInput(c.Key(fmt.Sprintf("in-%s-%d", cardID, qi)), p, &val, field.InputProps{
 							Placeholder: ph,
 							Size:        ltheme.Small,
 						}).FillWidth()
@@ -1558,9 +1722,6 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 			footer.Justify(ui.End)
 		}
 		footer.Children(func() {
-			onDecline := func() {
-				s.call("approval.decide", app.ApprovalParams{ID: a.ID, Digest: a.Digest, Decision: "decline"}, nil, nil)
-			}
 			onPrev := func() {
 				if draft.step > 0 {
 					draft.step--
@@ -1578,30 +1739,26 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 				if !canSubmit {
 					return
 				}
-				ans := buildUserInputAnswers(body.Questions, draft)
-				raw, _ := json.Marshal(ans)
-				s.call("approval.decide", app.ApprovalParams{
-					ID:       a.ID,
-					Digest:   a.Digest,
-					Decision: "answer:" + string(raw),
-				}, nil, nil)
+				if onSubmitAnswers != nil {
+					onSubmitAnswers(buildUserInputAnswers(questions, draft))
+				}
 			}
 
 			if p.Nebula {
-				nebulaSecondaryButton(c, p, a.ID+"/decline", s.tr("Skip"), nil, 28, false, onDecline)
+				nebulaSecondaryButton(c, p, cardID+"/decline", s.tr("Skip"), nil, 28, false, onDecline)
 				if isMultiQ {
 					ui.Spacer(c)
 					if draft.step > 0 {
-						nebulaSecondaryButton(c, p, a.ID+"/prev", s.tr("Previous"), kubai.ChevronLeft(), 28, false, onPrev)
+						nebulaSecondaryButton(c, p, cardID+"/prev", s.tr("Previous"), kubai.ChevronLeft(), 28, false, onPrev)
 					}
 				}
 				if !isLast {
-					nebulaGradientButton(c, p, a.ID+"/next", s.tr("Next"), kubai.ChevronRight(), 28, !canNext, onNext)
+					nebulaGradientButton(c, p, cardID+"/next", s.tr("Next"), kubai.ChevronRight(), 28, !canNext, onNext)
 				} else {
-					nebulaGradientButton(c, p, a.ID+"/submit", s.tr("Submit answer"), kubai.SendHorizontal(), 28, !canSubmit, onSubmit)
+					nebulaGradientButton(c, p, cardID+"/submit", s.tr("Submit answer"), kubai.SendHorizontal(), 28, !canSubmit, onSubmit)
 				}
 			} else {
-				lobeBtn(c, p, a.ID+"/decline", s.tr("Skip"), btnOpts{
+				lobeBtn(c, p, cardID+"/decline", s.tr("Skip"), btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
 					Icon:    kubai.X(),
@@ -1609,7 +1766,7 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 				if isMultiQ {
 					ui.Spacer(c)
 					if draft.step > 0 {
-						lobeBtn(c, p, a.ID+"/prev", s.tr("Previous"), btnOpts{
+						lobeBtn(c, p, cardID+"/prev", s.tr("Previous"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
 							Icon:    kubai.ChevronLeft(),
@@ -1617,14 +1774,14 @@ func (s *desktop) userInputApprovalCard(c *ui.Context, p palette, a domain.Appro
 					}
 				}
 				if !isLast {
-					lobeBtn(c, p, a.ID+"/next", s.tr("Next"), btnOpts{
+					lobeBtn(c, p, cardID+"/next", s.tr("Next"), btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Small,
 						Icon:     kubai.ChevronRight(),
 						Disabled: !canNext,
 					}).OnClick(onNext)
 				} else {
-					lobeBtn(c, p, a.ID+"/submit", s.tr("Submit answer"), btnOpts{
+					lobeBtn(c, p, cardID+"/submit", s.tr("Submit answer"), btnOpts{
 						Variant:  action.Primary,
 						Size:     ltheme.Small,
 						Icon:     kubai.Check(),

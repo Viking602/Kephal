@@ -302,3 +302,72 @@ func TestUpdateDetectsNoOpAndRefreshesProbeCacheOnSuccess(t *testing.T) {
 		t.Fatalf("expected refreshed probe cache with 1.5.14 and UpdateAvailable=false, got %+v", after["agy"])
 	}
 }
+
+func TestConcurrentInstallsDoNotBlockCompletedRuntimeProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	db, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	piAdapter := &versionedProbeRuntime{version: "0.63.0", latest: "0.64.0"}
+	dimAdapter := &versionedProbeRuntime{version: "0.1.0-alpha.30", latest: "0.1.0-alpha.31"}
+	a, err := New(ctx, root, db, map[string]agent.Adapter{
+		"codex": scriptedRuntime{}, "claude": scriptedRuntime{}, "agy": scriptedRuntime{},
+		"pi": piAdapter, "dim": dimAdapter,
+	}, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); a.Wait() }()
+
+	// Seed probe cache with outdated versions for both Pi and DimAgent.
+	_ = a.probeRuntimes(ctx, ProbeParams{Runtime: "pi", Force: true})
+	_ = a.probeRuntimes(ctx, ProbeParams{Runtime: "dim", Force: true})
+
+	// Pi runs a slow update that stays running; DimAgent updates immediately.
+	a.installer.buildCmd = func(c context.Context, rt, method string) (*exec.Cmd, string, error) {
+		if rt == "pi" {
+			if goruntime.GOOS == "windows" {
+				return exec.CommandContext(c, "cmd.exe", "/c", "ping -n 15 127.0.0.1 >nul"), "official", nil
+			}
+			return exec.CommandContext(c, "sh", "-c", "sleep 15"), "official", nil
+		}
+		dimAdapter.mu.Lock()
+		dimAdapter.version = "0.1.0-alpha.31"
+		dimAdapter.mu.Unlock()
+		if goruntime.GOOS == "windows" {
+			return exec.CommandContext(c, "cmd.exe", "/c", "echo updated dim to 0.1.0-alpha.31"), "npm", nil
+		}
+		return exec.CommandContext(c, "sh", "-c", "echo updated dim to 0.1.0-alpha.31"), "npm", nil
+	}
+
+	if _, err := a.startInstall(ctx, InstallParams{Runtime: "pi", Update: true}); err != nil {
+		t.Fatalf("startInstall pi: %v", err)
+	}
+	if _, err := a.startInstall(ctx, InstallParams{Runtime: "dim", Update: true}); err != nil {
+		t.Fatalf("startInstall dim: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		jobs := a.installStatus().Jobs
+		if jobs["dim"].State == InstallSucceeded {
+			if jobs["pi"].State != InstallRunning {
+				t.Fatalf("expected pi to still be running when dim finishes, got %+v", jobs["pi"])
+			}
+			// Non-forced probe for dim MUST immediately return the refreshed version while pi is still updating.
+			after := a.probeRuntimes(ctx, ProbeParams{Runtime: "dim", Force: false})
+			if after["dim"].Version != "0.1.0-alpha.31" || after["dim"].UpdateAvailable {
+				t.Fatalf("expected refreshed dim probe while pi is running, got %+v", after["dim"])
+			}
+			_, _ = a.cancelInstall(InstallParams{Runtime: "pi"})
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for dim update to complete while pi is running: %+v", a.installStatus().Jobs)
+}

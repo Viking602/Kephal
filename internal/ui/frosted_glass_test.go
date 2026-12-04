@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"math"
@@ -383,6 +384,7 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 		t.Fatalf("import vivid wallpaper: %v", err)
 	}
 	s.applyCustomWallpaperPath(imported)
+	s.topToast = topToastState{} // clear transient wallpaper toast so its drop shadow doesn't overlap top of header
 	s.prefs.setWallpaperBlur(defaultWallpaperBlur)
 
 	th1 := s.snapshot.Threads[0]
@@ -465,4 +467,211 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 		t.Fatal("returning from Task Board to a session must not activate stageAnim")
 	}
 	assertHeaderTranslucent("return-from-board-frame1", tt.Image())
+}
+
+// TestAppearanceTogglePreservesHeaderGlassWithoutOpaqueFlash guards against
+// atelier-island-hdr flashing to a solid opaque fallback during the 380ms Light <-> Dark
+// theme reveal wave and then popping/re-rendering back to frosted glass once the wave ends.
+func TestAppearanceTogglePreservesHeaderGlassWithoutOpaqueFlash(t *testing.T) {
+	now := time.Now().UTC()
+
+	setupScene := func(withWallpaper bool) (*desktop, *ui.Tester) {
+		t.Helper()
+		s := demoDesktop()
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "dark"
+		s.prefs.Language = "zh-Hans"
+		s.prefs.ShowWorkspace = false
+		s.prefs.ShowChecks = false
+		s.prefs.setGlassTransparency(defaultGlassTransparency)
+		s.snapshot.Approvals = nil
+		s.probes = seedHUDProbes(now)
+
+		if withWallpaper {
+			tmpDir := t.TempDir()
+			s.settingsDataDir = tmpDir
+			s.client.DataDir = tmpDir
+			vividPath := filepath.Join(tmpDir, "vivid-wallpaper.png")
+			pngData := makeTestWallpaperPNG(t, 256, 160, func(x, y int) color.NRGBA {
+				return color.NRGBA{R: 28, G: 96, B: 196, A: 255}
+			})
+			if err := os.WriteFile(vividPath, pngData, 0o600); err != nil {
+				t.Fatalf("write vivid wallpaper: %v", err)
+			}
+			imported, err := s.importCustomWallpaperFile(vividPath)
+			if err != nil {
+				t.Fatalf("import vivid wallpaper: %v", err)
+			}
+			s.applyCustomWallpaperPath(imported)
+			s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+		}
+
+		// Populate enough conversation content that text sits directly behind the
+		// floating 40px atelier-island-hdr so both translucency and live blur are exercised.
+		var entries []domain.Entry
+		for i := 1; i <= 8; i++ {
+			entries = append(entries,
+				domain.Entry{Seq: int64(i*2 - 1), ID: fmt.Sprintf("in-%d", i), RunID: fmt.Sprintf("r-%d", i), Kind: "input", Text: "检查亮暗切换时标题栏磨砂玻璃的连续性"},
+				domain.Entry{Seq: int64(i * 2), ID: fmt.Sprintf("as-%d", i), RunID: fmt.Sprintf("r-%d", i), Kind: "assistant", Status: "completed", Text: "切换暗色和亮色外观时，标题栏应保持实时磨砂透明玻璃态，不应在 380ms 波纹期间闪烁为实心色块再二次重绘。"},
+			)
+		}
+		v := s.session(s.selected)
+		v.history = entries
+		v.list.FollowEnd = true
+
+		tt := ui.NewTester(s.view, 1360, 860)
+		tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+		tt.SetPreferences(ui.Preferences{ReduceMotion: false, ReduceTransparency: false, TextScale: 1})
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		return s, tt
+	}
+
+	for _, tc := range []struct {
+		name          string
+		withWallpaper bool
+	}{
+		{name: "default-firefly", withWallpaper: false},
+		{name: "vivid-wallpaper", withWallpaper: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, tt := setupScene(tc.withWallpaper)
+
+			for _, target := range []struct {
+				appearance string
+				btnLabel   string
+			}{
+				{appearance: "light", btnLabel: "切换到浅色外观"},
+				{appearance: "dark", btnLabel: "切换到深色外观"},
+			} {
+				if err := tt.Click(target.btnLabel); err != nil {
+					t.Fatalf("click %s: %v", target.btnLabel, err)
+				}
+				tt.Frame()
+				if s.prefs.Appearance != target.appearance || !s.themeWave.active {
+					t.Fatalf("expected %s themeWave active, got appearance=%q active=%v", target.appearance, s.prefs.Appearance, s.themeWave.active)
+				}
+
+				// Capture mid-wave (90ms) for visual inspection and late-wave (330ms, still active
+				// while the radial wavefront has fully passed the header) vs settled (460ms, wave ended).
+				tt.Advance(90 * time.Millisecond)
+				if !s.themeWave.active {
+					t.Fatalf("%s/%s: expected themeWave still active at 90ms", tc.name, target.appearance)
+				}
+				saveShotIfRequested(t, fmt.Sprintf("header-theme-wave-%s-%s-90ms", tc.name, target.appearance), tt.Image())
+
+				tt.Advance(240 * time.Millisecond) // t = 330ms (< 380ms themeWaveDuration)
+				if !s.themeWave.active {
+					t.Fatalf("%s/%s: expected themeWave still active at 330ms", tc.name, target.appearance)
+				}
+				lateWaveImg := tt.Image()
+
+				tt.Advance(130 * time.Millisecond) // t = 460ms (wave finished)
+				if s.themeWave.active {
+					t.Fatalf("%s/%s: expected themeWave settled by 460ms", tc.name, target.appearance)
+				}
+				settledImg := tt.Image()
+				saveShotIfRequested(t, fmt.Sprintf("header-theme-wave-%s-%s-settled", tc.name, target.appearance), settledImg)
+
+				// Compare the full 40px atelier-island-hdr strip (y=68..104, x=320..1240):
+				// if the header had bypassed blur or flashed an opaque fallback during themeWave,
+				// lateWaveImg (t=330ms) and settledImg (t=460ms) would diverge sharply once wave clears.
+				diff := avgRegionRGBDiff(lateWaveImg, settledImg, 320, 68, 1240, 104, 4)
+				if diff > 1.5 {
+					t.Fatalf("%s/%s: atelier-island-hdr popped/re-rendered when themeWave ended (avg RGB diff=%.2f between 330ms and 460ms)", tc.name, target.appearance, diff)
+				}
+
+				if tc.withWallpaper && target.appearance == "light" {
+					for _, x := range []int{620, 780, 960} {
+						c := lateWaveImg.RGBAAt(x, 84)
+						if c.R >= 245 && c.G >= 245 && c.B >= 242 {
+							t.Fatalf("%s/light: atelier-island-hdr flashed opaque white fallback at x=%d during themeWave: rgba=%+v", tc.name, x, c)
+						}
+						if c.B <= c.R {
+							t.Fatalf("%s/light: atelier-island-hdr lost blue wallpaper translucency at x=%d during themeWave: rgba=%+v", tc.name, x, c)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestHeaderGlassUniformAcrossWidthWithoutScopedBlurSeam guards against partial-width
+// backdrop blur seams (the old 804px box) and upward dark-gap smear inside atelier-island-hdr
+// on wide single-pane viewports with dark wallpapers.
+func TestHeaderGlassUniformAcrossWidthWithoutScopedBlurSeam(t *testing.T) {
+	now := time.Now().UTC()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.prefs.setGlassTransparency(defaultGlassTransparency)
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	// Dark uniform wallpaper matching high-contrast dark-gap scenarios.
+	tmpDir := t.TempDir()
+	s.settingsDataDir = tmpDir
+	s.client.DataDir = tmpDir
+	darkWP := filepath.Join(tmpDir, "dark-wallpaper.png")
+	pngData := makeTestWallpaperPNG(t, 256, 160, func(x, y int) color.NRGBA {
+		return color.NRGBA{R: 18, G: 22, B: 28, A: 255}
+	})
+	if err := os.WriteFile(darkWP, pngData, 0o600); err != nil {
+		t.Fatalf("write dark wallpaper: %v", err)
+	}
+	imported, err := s.importCustomWallpaperFile(darkWP)
+	if err != nil {
+		t.Fatalf("import dark wallpaper: %v", err)
+	}
+	s.applyCustomWallpaperPath(imported)
+	s.topToast = topToastState{} // clear transient wallpaper toast so its drop shadow doesn't overlap top of header
+	s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+
+	var entries []domain.Entry
+	for i := 1; i <= 10; i++ {
+		entries = append(entries,
+			domain.Entry{Seq: int64(i*2 - 1), ID: fmt.Sprintf("u-in-%d", i), RunID: fmt.Sprintf("u-r-%d", i), Kind: "input", Text: "检查宽屏暗色壁纸下会话标题栏的横向均匀性"},
+			domain.Entry{Seq: int64(i * 2), ID: fmt.Sprintf("u-as-%d", i), RunID: fmt.Sprintf("u-r-%d", i), Kind: "assistant", Status: "completed", Text: "标题栏应当左右完全连贯一致，中间不出现 804px 模糊切块或顶部暗缝渗色。"},
+		)
+	}
+	v := s.session(s.selected)
+	v.history = entries
+	v.list.FollowEnd = true
+
+	tt := ui.NewTester(s.view, 1600, 900)
+	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+
+	img := tt.Image()
+	saveShotIfRequested(t, "header-wide-dark-wallpaper-uniform", img)
+
+	// Main island spans roughly x=[306, 1590] (center ≈ 948, old 804px blur box edges ≈ 546 & 1350).
+	// Scan empty header space in 16px steps across both old ±402px seam positions:
+	// smooth radial theme corner gradients vary gently (< 4 RGB per 16px), whereas a scoped blur
+	// seam or dark-gap bleed produces a sharp step discontinuity.
+	for _, y := range []int{68, 82} {
+		for x := 500; x <= 1340; x += 16 {
+			a := img.RGBAAt(x, y)
+			b := img.RGBAAt(x+16, y)
+			d := math.Abs(float64(a.R)-float64(b.R)) + math.Abs(float64(a.G)-float64(b.G)) + math.Abs(float64(a.B)-float64(b.B))
+			if d > 8 {
+				t.Fatalf("header seam discontinuity at y=%d between x=%d (%+v) and x=%d (%+v): sumDiff=%.1f", y, x, a, x+16, b, d)
+			}
+		}
+	}
+	// Top of header (y=68) must not have a dark smudge pulled down from the dark gap above the island.
+	for _, x := range []int{560, 948, 1280} {
+		topPx := img.RGBAAt(x, 68)
+		midPx := img.RGBAAt(x, 82)
+		vertDiff := math.Abs(float64(topPx.R)-float64(midPx.R)) + math.Abs(float64(topPx.G)-float64(midPx.G)) + math.Abs(float64(topPx.B)-float64(midPx.B))
+		if vertDiff > 12 {
+			t.Fatalf("header top edge bled dark gap smear at x=%d: y=68 %+v vs y=82 %+v (sumDiff=%.1f)", x, topPx, midPx, vertDiff)
+		}
+	}
 }

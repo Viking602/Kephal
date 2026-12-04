@@ -833,10 +833,6 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 	bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
 	nativeModels := s.detectedNativeCodexModels()
 	syncedIDs := codexSyncedRuntimeIDs()
-	syncedNames := strings.Join(s.codexSyncedRuntimeNames(), " / ")
-	if syncedNames == "" {
-		syncedNames = runtimeName("pi")
-	}
 
 	q := strings.ToLower(strings.TrimSpace(s.mp.codexModelQuery))
 	hasSpeed := false
@@ -857,8 +853,7 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 
 	renderCodexHeader := func() {
 		ui.Column(c).FillWidth().Gap(10).Padding(0, 0, 10, 0).Children(func() {
-			// 1. Compact Hero + Integrated Sync Toggle Card
-			toggleLabel := fmt.Sprintf(s.tr("Sync Codex with %s"), syncedNames)
+			// 1. Compact Hero Card (Codex login & native models are shared by default)
 			ui.Column(c.Key("mp-codex-hero")).FillWidth().Radius(radiusCard).Clip().
 				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
@@ -895,21 +890,6 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 							}
 						}
 						ui.Text(c, sub).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-					})
-				})
-
-				// Integrated Sync Footer Strip
-				ui.Row(c).FillWidth().Padding(10, 15).Gap(12).AlignItems(ui.Center).
-					Background(settingsGlassTint(p, 0.28, 0.24)).
-					BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, toggleLabel).FontSize(12.5).FontWeight(580).TextColor(p.Text)
-						ui.Text(c, s.tr("Reads ~/.codex/auth.json strictly read-only and shares Codex models with every runtime supporting the OpenAI Responses API without mutating host files.")).
-							FontSize(11).LineHeight(1.38).TextColor(p.TextMuted)
-					})
-					nebulaToggleSwitch(c, p, "mp-bridge-codex-pi", toggleLabel, bridgeOn, false, func(next bool) {
-						v := next
-						s.settingsDraft.BridgeCodexToPi = &v
 					})
 				})
 			})

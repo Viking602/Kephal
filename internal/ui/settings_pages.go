@@ -37,7 +37,7 @@ func (s *desktop) settingsShortcutsPage(c *ui.Context, p palette) {
 		{s.tr("Send"), s.tr("Send or queue the current message in composer"), "mod+enter"},
 		{s.tr("Model picker"), s.tr("Open or close the agent and model picker"), "mod+m"},
 		{s.tr("Toggle workspace panel"), s.tr("Show or hide Files, Changes, and Handoffs"), "mod+backslash"},
-		{s.tr("Toggle terminal drawer"), s.tr("Open or collapse the persistent session terminal"), "mod+j"},
+		{s.tr("Toggle Git log"), s.tr("Open or collapse the Git branch commit log"), "mod+j"},
 		{s.tr("Settle session"), s.tr("Move active session into or out of Settled"), "mod+e"},
 	}
 

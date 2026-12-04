@@ -1002,10 +1002,18 @@ func drawWallpaperLayer(pt *ui.Painter, r ui.Rect, p palette, radius float32) bo
 		return false
 	}
 	fit := p.WallpaperFit
-	pt.Clip(r, radius, func() {
+	if radius > 0 {
+		pt.Clip(r, radius, func() {
+			pt.Image(p.Wallpaper, r, fit)
+		})
+	} else {
 		pt.Image(p.Wallpaper, r, fit)
-	})
-	if blurR := wallpaperCachedBackdropBlur(p.WallpaperBlur, p.GlassLevel); blurR > 0 {
+	}
+	blurScale := p.wallpaperBlurScale
+	if blurScale <= 0 {
+		blurScale = 1
+	}
+	if blurR := wallpaperCachedBackdropBlur(p.WallpaperBlur, p.GlassLevel) * blurScale; blurR > 0 {
 		radii := [4]float32{radius, radius, radius, radius}
 		glass.Blur{Radius: blurR}.PaintMaterial(pt, r, radii)
 	}

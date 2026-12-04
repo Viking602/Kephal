@@ -227,9 +227,6 @@ func (s *desktop) openWorkspacePage(page int) {
 	}
 	s.page = page
 	if page == wsPageTerminal {
-		if s.prefs.ShowChecks && s.prefs.BottomTab == 1 {
-			s.prefs.ShowChecks = false
-		}
 		if t, ok := s.current(); ok && t.ID != "" && s.connected && s.ctx != nil {
 			s.openTerminal(t.ID)
 		}
@@ -445,7 +442,8 @@ func wsBreathAlpha(c *ui.Context, reduceMotion bool, offset float64) float32 {
 	if reduceMotion {
 		return 0.62
 	}
-	c.AnimationFrame()
+	// Pace slow breathing skeleton opacity at 30 FPS instead of pinning 120–500Hz rebuilds.
+	c.After(33 * time.Millisecond)
 	nowMs := float64(c.Now().UnixMilli()%1500) / 1500.0
 	ph := math.Mod(nowMs+offset, 1.0) * 2 * math.Pi
 	return float32(0.42 + 0.42*(0.5+0.5*math.Sin(ph)))
@@ -455,7 +453,7 @@ func wsBreathAlpha(c *ui.Context, reduceMotion bool, offset float64) float32 {
 // borderless breathing skeleton rows directly on the frosted canvas (0 FPS at idle).
 func (s *desktop) wsLoadingView(c *ui.Context, p palette, key, label string, skeletonRows int) {
 	reduceMotion := s.reduceMotion(c)
-	bypass := s.themeWave.active || s.workbench.stageAnim.active
+	bypass := s.workbench.stageAnim.active
 	if skeletonRows <= 0 {
 		skeletonRows = 3
 	}
@@ -497,7 +495,7 @@ func (s *desktop) wsLoadingView(c *ui.Context, p palette, key, label string, ske
 // frosted canvas when opening a PR, Issue, file, or diff (0 FPS once settled).
 func (s *desktop) wsDetailLoadingView(c *ui.Context, p palette, key, label string) {
 	reduceMotion := s.reduceMotion(c)
-	bypass := s.themeWave.active || s.workbench.stageAnim.active
+	bypass := s.workbench.stageAnim.active
 	barColor := p.TextSubtle
 	if p.Dark {
 		barColor = ui.Hex("#CBD5E1")
@@ -570,7 +568,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 	s.ensureWorkspaceTabsInit()
 	pv := s.panel(t.ID)
 	chrome := resolveAtelierChrome(p)
-	bypassGlass := s.themeWave.active || s.workbench.stageAnim.active || s.page == wsPageBrowser
+	bypassGlass := s.workbench.stageAnim.active || s.page == wsPageBrowser
 	// Only wsPageLauncher scrolls underneath the 42px workspace dock bar; all other
 	// pages begin below y=42 via stage.Padding(42, 0, 0, 0). Skipping live backdrop blur
 	// on non-scrolling chrome avoids a 56px blur halo crossing the 10px split gutter
@@ -721,7 +719,9 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 							pill.Background(p.SurfaceHover)
 							fg = p.Text
 						}
-						if animateTabStrip {
+						if p.Transition.Duration < 0 {
+							pill.Transition(p.Transition)
+						} else if animateTabStrip {
 							pill.Transition(ui.ElementTransition{
 								Animation:    &tabStripAnim,
 								ExitDuration: 150 * time.Millisecond,
@@ -771,7 +771,9 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 							if closeTab.Hovered() {
 								closeTab.Background(p.SurfaceHover)
 							}
-							if !reduceMotion {
+							if p.Transition.Duration < 0 {
+								closeTab.Transition(p.Transition)
+							} else if !reduceMotion {
 								closeTab.Transition(ui.ElementTransition{Duration: 120 * time.Millisecond, Ease: ui.EaseOut, Colors: true})
 							}
 							closeTab.Children(func() {
@@ -798,7 +800,9 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 			addBtn := ui.ButtonBase(c.Key("ws-open-launcher")).Label(s.tr("Open panel")).
 				Size(26, 26).Radius(7.5).Center().Shrink(0).Cursor(ui.CursorPointer)
 			applyGlassButtonMotion(addBtn, p, reduceMotion, true)
-			if animateTabStrip {
+			if p.Transition.Duration < 0 {
+				addBtn.Transition(p.Transition)
+			} else if animateTabStrip {
 				addBtn.Transition(ui.ElementTransition{
 					Animation: &tabStripAnim,
 					Position:  true,
@@ -891,7 +895,7 @@ func (s *desktop) workspace(c *ui.Context, p palette, t domain.Thread, moving bo
 // workspaceLauncher renders the Cindy & T3 inspired serene frosted-glass "Add Panel" view
 // shown on first open or when clicking '+' in the right dock.
 func (s *desktop) workspaceLauncher(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
-	bypassGlass := s.themeWave.active || s.workbench.stageAnim.active
+	bypassGlass := s.workbench.stageAnim.active
 	isOpen := func(pg int) bool {
 		for _, openP := range s.wsOpenTabs {
 			if openP == pg {

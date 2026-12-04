@@ -114,8 +114,8 @@ func (s *desktop) renderWindowsCaptionControls(c *ui.Context, p palette, keyPref
 	closeHoverFg := ui.Hex("#FFFFFF")
 
 	btnTrans := ui.ElementTransition{Duration: 80 * time.Millisecond, Colors: true}
-	if s.reduceMotion(c) {
-		btnTrans = ui.ElementTransition{Duration: -1}
+	if s.reduceMotion(c) || p.Transition.Duration < 0 {
+		btnTrans = ui.ElementTransition{Duration: -1, Colors: true}
 	}
 
 	ui.Row(c.Key(keyPrefix)).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {

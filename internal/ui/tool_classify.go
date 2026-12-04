@@ -1651,7 +1651,8 @@ func (s *desktop) classifyComputerMCPTool(title string, e domain.Entry, running,
 
 func (s *desktop) classifyWorkspaceMCPTool(title string, e domain.Entry, running, interrupted, isErr bool, exitCode *int) (parsedTool, bool) {
 	low := strings.ToLower(strings.TrimSpace(title))
-	isNativeAsk := low == "ask_question" || low == "askuserquestion" || low == "ask_user" || low == "request_user_input"
+	isNativeAsk := low == "ask_question" || low == "askuserquestion" || low == "ask_user" ||
+		low == "request_user_input" || low == "request_user_input_async" || low == "send_message_to_user_async"
 	tool, isWorkspace := workspaceMCPToolName(title)
 	var unwrappedArgs map[string]any
 	if !isWorkspace {
@@ -1670,10 +1671,17 @@ func (s *desktop) classifyWorkspaceMCPTool(title string, e domain.Entry, running
 	switch {
 	case isNativeAsk || tool == "ask_user" || strings.Contains(low, "ask_user") || strings.Contains(low, "ask_question"):
 		icon = kubai.CircleHelp()
+		isAsyncAsk := low == "request_user_input_async" || low == "send_message_to_user_async"
 		if zh {
 			verbRun, verbDone = "正在等待你的回答", "向你提问"
+			if isAsyncAsk {
+				verbRun = "正在发送异步提问"
+			}
 		} else {
 			verbRun, verbDone = "Waiting for your answer", "Asked you a question"
+			if isAsyncAsk {
+				verbRun = "Sending async question"
+			}
 		}
 		obj = truncateInline(extractAskQuestionLabel(e.Text), 36)
 	case tool == "list_agents":
@@ -1782,19 +1790,35 @@ func extractAskQuestionLabel(raw string) string {
 			Questions []struct {
 				Header   string `json:"header"`
 				Question string `json:"question"`
+				Title    string `json:"title"`
 			} `json:"questions"`
+			Message string `json:"message"`
 		}
-		if json.Unmarshal([]byte(line), &body) == nil && len(body.Questions) > 0 {
-			q := body.Questions[0]
-			if h := strings.TrimSpace(q.Header); h != "" {
-				return h
+		if json.Unmarshal([]byte(line), &body) == nil {
+			if len(body.Questions) > 0 {
+				q := body.Questions[0]
+				if h := strings.TrimSpace(q.Header); h != "" {
+					return h
+				}
+				if qt := strings.TrimSpace(q.Question); qt != "" {
+					return qt
+				}
+				if tt := strings.TrimSpace(q.Title); tt != "" {
+					return tt
+				}
 			}
-			if qt := strings.TrimSpace(q.Question); qt != "" {
-				return qt
+			if msg := strings.TrimSpace(body.Message); msg != "" {
+				return msg
 			}
 		}
 	}
-	return extractJSONField(raw, "question")
+	if q := extractJSONField(raw, "question"); q != "" {
+		return q
+	}
+	if tt := extractJSONField(raw, "title"); tt != "" {
+		return tt
+	}
+	return extractJSONField(raw, "message")
 }
 
 func firstNonEmptyStr(vals ...string) string {

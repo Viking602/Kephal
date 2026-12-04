@@ -110,6 +110,7 @@ type dimTurn struct {
 	textStreams      map[string]*blockStreamState
 	thinkingStreams  map[string]*blockStreamState
 	tools            map[string]*dimToolState
+	planToolIDs      map[string]bool
 	approvalBranches map[string]string
 	pendingQuestions map[string]pendingQuestionEntry
 	questionThrough  map[string]uint64
@@ -170,6 +171,7 @@ func executeTurn(
 		textStreams:      make(map[string]*blockStreamState),
 		thinkingStreams:  make(map[string]*blockStreamState),
 		tools:            make(map[string]*dimToolState),
+		planToolIDs:      make(map[string]bool),
 		approvalBranches: make(map[string]string),
 		pendingQuestions: make(map[string]pendingQuestionEntry),
 		questionThrough:  make(map[string]uint64),
@@ -956,6 +958,13 @@ func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
 		if progress.CallID == "" {
 			continue
 		}
+		if t.isPlanTool(progress.CallID, progress.Name) {
+			t.planToolIDs[progress.CallID] = true
+			if strings.TrimSpace(progress.Arguments) != "" {
+				t.tryEmitPlanFromRaw(json.RawMessage(progress.Arguments))
+			}
+			continue
+		}
 		tool := t.ensureTool(progress.CallID, progress.Name)
 		if tool.argumentsCommitted || tool.status != "inProgress" || (tool.dispatched && tool.input == progress.Arguments) {
 			continue
@@ -1056,6 +1065,10 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 		var d toolUseStartDataWire
 		if json.Unmarshal(ev.Data, &d) == nil && d.CallID != "" {
 			t.finishOpenBlock("completed")
+			if t.isPlanTool(d.CallID, d.Name) {
+				t.planToolIDs[d.CallID] = true
+				return
+			}
 			st := t.ensureTool(d.CallID, d.Name)
 			t.emitTool(st)
 		}
@@ -1068,6 +1081,9 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 	case "step/tool-start":
 		var d toolStartDataWire
 		if json.Unmarshal(ev.Data, &d) == nil && d.CallID != "" {
+			if t.planToolIDs[d.CallID] {
+				return
+			}
 			st := t.ensureTool(d.CallID, "")
 			st.status = "inProgress"
 			t.emitTool(st)
@@ -1315,7 +1331,80 @@ func (t *dimTurn) resolveApproval(id, state string) {
 	}
 }
 
+func (t *dimTurn) isPlanTool(callID, name string) bool {
+	if callID != "" && t.planToolIDs[callID] {
+		return true
+	}
+	return agent.IsPlanToolName(name)
+}
+
+func (t *dimTurn) tryEmitPlanFromRaw(raw json.RawMessage) bool {
+	planJSON, planStatus, ok := agent.DecodeStepsPlan(raw)
+	if !ok {
+		return false
+	}
+	_ = t.sink.Update(agent.Update{
+		ID:     "dim-plan",
+		Kind:   "plan",
+		Title:  "Plan",
+		Text:   planJSON,
+		Status: planStatus,
+	})
+	return true
+}
+
+func (t *dimTurn) tryEmitPlanFromToolInput(input any) bool {
+	if input == nil {
+		return false
+	}
+	switch v := input.(type) {
+	case json.RawMessage:
+		return t.tryEmitPlanFromRaw(v)
+	case string:
+		return t.tryEmitPlanFromRaw(json.RawMessage(v))
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return false
+		}
+		return t.tryEmitPlanFromRaw(json.RawMessage(b))
+	}
+}
+
+func (t *dimTurn) tryEmitPlanFromToolResult(res toolResultWire) bool {
+	if len(res.StructuredContent) > 0 && t.tryEmitPlanFromToolInput(res.StructuredContent) {
+		return true
+	}
+	if len(res.Content) > 0 {
+		if t.tryEmitPlanFromRaw(res.Content) {
+			return true
+		}
+		var text string
+		if json.Unmarshal(res.Content, &text) == nil && t.tryEmitPlanFromRaw(json.RawMessage(text)) {
+			return true
+		}
+		var blocks []struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(res.Content, &blocks) == nil {
+			for _, b := range blocks {
+				if t.tryEmitPlanFromRaw(json.RawMessage(b.Text)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (t *dimTurn) emitToolCall(call toolCallWire) {
+	if t.isPlanTool(call.ID, call.Name) {
+		if call.ID != "" {
+			t.planToolIDs[call.ID] = true
+		}
+		t.tryEmitPlanFromToolInput(call.Input)
+		return
+	}
 	tool := t.ensureTool(call.ID, call.Name)
 	tool.argumentsCommitted = true
 	tool.input = ""
@@ -1326,6 +1415,15 @@ func (t *dimTurn) emitToolCall(call toolCallWire) {
 }
 
 func (t *dimTurn) finishToolCall(callID, callName string, res toolResultWire) {
+	if t.isPlanTool(callID, callName) {
+		if callID != "" {
+			t.planToolIDs[callID] = true
+		}
+		t.tryEmitPlanFromToolResult(res)
+		if res.IsError == nil || !*res.IsError {
+			return
+		}
+	}
 	st := t.ensureTool(callID, callName)
 	txt := extractDimToolOutput(res)
 	if txt != "" {

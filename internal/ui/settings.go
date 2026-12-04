@@ -336,7 +336,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 								s.settingsTab = tb.idx
 								if tb.idx == 4 {
 									s.loadUsageStats()
-									s.probe()
+									s.hydrateCachedQuota("")
 								} else if tb.idx == 6 {
 									s.loadExtensions(true)
 								} else if tb.idx == 7 {
@@ -556,10 +556,7 @@ func settingsGlassButton(
 	}
 	btn.Children(func() {
 		if loading {
-			sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
-			if !reduceMotion {
-				sp.Rotate(sp.Loop(key+"-spin", 850*time.Millisecond, ui.Linear) * 360)
-			}
+			paintSpinningIcon(c, key+"-spin", kubai.LoaderCircle(), 12.5, 12.5, p.Accent, 850*time.Millisecond, reduceMotion)
 		} else if icon != nil {
 			icCol := p.IconMuted
 			if hovered {
@@ -762,7 +759,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 							s.settingsTab = entry.idx
 							if entry.idx == 4 {
 								s.loadUsageStats()
-								s.probe()
+								s.hydrateCachedQuota("")
 							} else if entry.idx == 6 {
 								s.loadExtensions(true)
 							} else if entry.idx == 7 {

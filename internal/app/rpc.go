@@ -335,6 +335,16 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		return a.sendRuntimeAuthInput(p)
 	case "files", "file", "changes", "diff":
 		return a.workspace(ctx, req)
+	case "git.branches":
+		return a.listGitBranches(ctx, req)
+	case "git.log":
+		return a.listGitLog(ctx, req)
+	case "git.commit.detail":
+		return a.inspectGitCommit(ctx, req)
+	case "git.commit.diff":
+		return a.gitCommitFileDiff(ctx, req)
+	case "git.sync":
+		return a.runRemoteGitSync(ctx, req)
 	case "artifact":
 		p, err := params[ArtifactParams](req)
 		if err != nil {

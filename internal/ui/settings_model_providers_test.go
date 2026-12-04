@@ -282,7 +282,6 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"Claude Code",
 			"AGY",
 			"user@example.com",
-			"同步 Codex 至 Pi",
 			"DeepSeek",
 			"Anthropic Proxy",
 			"GPT-5.4",
@@ -292,6 +291,15 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s builtin codex view missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		for _, forbidden := range []string{
+			"同步 Codex 至 Pi",
+			"同步 Codex 至 Pi / DimAgent",
+			"以严格只读方式读取 ~/.codex/auth.json",
+		} {
+			if tt.HasText(forbidden) {
+				t.Fatalf("appearance=%s builtin codex view must NOT display removed sync toggle/description %q; got=%v", appearance, forbidden, tt.Texts())
 			}
 		}
 		// Model cards show compact 24x24 icon-only capability badges (accessibility labels exist
@@ -1298,14 +1306,20 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			saveShotIfRequested(t, "oauth-tab1-claude-running-"+appearance, tt.Image())
 			delete(s.authJobs, "claude")
 
-			// 4. Settings Tab 10 (Model Providers): connected logins show emails & sync toggle,
-			//    while OAuth login / switch-account / logout buttons are shown ONLY in Tab 1 (Agent Providers).
+			// 4. Settings Tab 10 (Model Providers): connected logins show emails (Codex is shared by default
+			//    without a sync toggle or verbose description), while OAuth login / switch-account / logout
+			//    buttons are shown ONLY in Tab 1 (Agent Providers).
 			s.openSettings(10, "")
 			s.selectModelProvider(builtinCodexProviderID)
 			settleFrames(t, tt, 250*time.Millisecond)
-			for _, want := range []string{"codex@example.com", "pilot@gmail.com", "dim@example.com", "同步 Codex 至 Pi / DimAgent"} {
+			for _, want := range []string{"codex@example.com", "pilot@gmail.com", "dim@example.com"} {
 				if !tt.HasText(want) {
 					t.Fatalf("Tab 10 OpenAI (Codex) missing %q; texts=%v", want, tt.Texts())
+				}
+			}
+			for _, forbidden := range []string{"同步 Codex 至 Pi", "同步 Codex 至 Pi / DimAgent", "以严格只读方式读取 ~/.codex/auth.json"} {
+				if tt.HasText(forbidden) {
+					t.Fatalf("Tab 10 OpenAI (Codex) must NOT show removed sync toggle/description %q; texts=%v", forbidden, tt.Texts())
 				}
 			}
 			for _, forbidden := range []string{"OAuth 登录", "切换账号", "退出登录"} {

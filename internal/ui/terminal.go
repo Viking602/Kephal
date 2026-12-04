@@ -6,7 +6,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
 	"kephal/internal/domain"
@@ -147,191 +146,7 @@ func (s *desktop) tryAttachTerminal(id string) {
 }
 
 func (s *desktop) bottom(c *ui.Context, p palette, t domain.Thread, compact bool) {
-	pv := s.panel(t.ID)
-	reduceMotion := s.reduceMotion(c)
-	container := ui.Column(c.Key("bottom-"+t.ID)).FillWidth().MinHeight(0).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder)
-	if !compact {
-		container.Fill()
-	}
-
-	tabKey := "bottom-body-checks"
-	if s.prefs.BottomTab == 1 {
-		tabKey = "bottom-body-terminal"
-	}
-	tabProg, tabDir := s.localRevealAnim(c, container, "bottom-tab-body-"+t.ID, tabKey, s.prefs.BottomTab, 180*time.Millisecond, reduceMotion)
-
-	container.Children(func() {
-		// Terminal Drawer Header Bar
-		ui.Row(c).Height(38).Padding(0, 12).Gap(8).AlignItems(ui.Center).Shrink(0).
-			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).Children(func() {
-			tabLabels := []string{
-				s.tr("Verification"),
-				s.tr("Terminal"),
-			}
-			tabTrack := ui.Row(c.Key("bottom-tabs")).Height(26).Padding(2, 2).Gap(2).Radius(7).
-				AlignItems(ui.Center).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
-			var tabItems []elasticPillItem
-			var tabGlide bool
-			paintBottomPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-				if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
-					return
-				}
-				rad := min(float32(5.5), min(pr.W, pr.H)*0.5)
-				pt.Fill(pr, scaleColorAlpha(p.SurfaceRaised, alpha), rad)
-				pt.Stroke(pr, scaleColorAlpha(p.Border, alpha), rad, 1)
-			}
-			tabTrack.Children(func() {
-				for i, lbl := range tabLabels {
-					idx := i
-					active := s.prefs.BottomTab == idx
-					tabKeyID := "checks"
-					if idx == 1 {
-						tabKeyID = "terminal"
-					}
-					btn := ui.ButtonBase(c.Key("bottom-tab-"+tabKeyID)).Label(lbl).
-						Height(22).Padding(0, 9).Radius(5.5).AlignItems(ui.Center).Shrink(0).
-						Cursor(ui.CursorPointer)
-					tabItems = append(tabItems, elasticPillItem{Key: tabKeyID, El: btn})
-					fg := p.TextMuted
-					if active {
-						paintElasticPillFallback(btn, &tabGlide, 0, paintBottomPill)
-						fg = p.Text
-						s.consumeBottomDrawerFocusInside(btn)
-					} else if btn.Hovered() {
-						btn.Background(p.SurfaceHover.Alpha(0.6))
-						fg = p.Text
-					}
-					btn.Children(func() {
-						ui.Text(c, lbl).FontSize(11.5).FontWeight(560).TextColor(fg).SingleLine()
-					}).OnClick(func() {
-						if s.prefs.BottomTab == idx {
-							return
-						}
-						s.prefs.BottomTab = idx
-						if idx == 1 {
-							s.tryAttachTerminal(t.ID)
-						}
-					})
-				}
-			})
-			activeTabKey := "checks"
-			if s.prefs.BottomTab == 1 {
-				activeTabKey = "terminal"
-			}
-			tabSnap := attachElasticPill(tabTrack, "bottom-tabs-"+t.ID, activeTabKey, tabItems, elasticPillOpts{
-				Axis:            elasticPillHorizontal,
-				MaxCrossSqueeze: 0.15,
-				ReduceMotion:    reduceMotion,
-				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-			}, paintBottomPill)
-			tabGlide = tabSnap.Active
-
-			if s.prefs.BottomTab == 1 && pv.terminal != nil {
-				feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeSuccess, Text: s.tr("Attached")}, nil).FontSize(11).AlignSelf(ui.Center)
-			}
-
-			proj := s.projectFor(t.ProjectID)
-			termHint := s.tr("Session terminal runs inside this project directory.")
-			if showsWorktreeContext(t, proj) {
-				termHint = s.tr("Session terminal runs inside this worktree.")
-			}
-			if branch := displayThreadBranch(t, proj); branch != "" {
-				pill := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center)
-				if p.Nebula {
-					pill.Background(p.Surface).Border(1, p.BorderSubtle)
-				}
-				pill.Children(func() {
-					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Accent)
-					ui.Text(c, branch).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
-				})
-			}
-			if p.Nebula && s.prefs.BottomTab == 1 && !compact {
-				ui.Text(c, termHint).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
-			}
-
-			ui.Spacer(c)
-
-			if s.prefs.BottomTab == 1 {
-				s.terminalToolbarActions(c, p, t.ID, pv, false)
-			}
-			if !compact {
-				closeTip, closeHotkey := s.tr("Hide"), "mod+j"
-				ownsTerminal := s.prefs.BottomTab == 1 && !(s.prefs.ShowWorkspace && s.page == wsPageTerminal)
-				if ownsTerminal {
-					closeTip, closeHotkey = s.trPair("Close terminal", "关闭终端"), ""
-				}
-				var closeBtn ui.Element
-				closeBtn = toolbarIconBtn(c, p, "toggle-checks", closeTip, closeHotkey, kubai.X(), false, false)
-				closeBtn.OnClick(func() {
-					s.markBottomDrawerClosedByKeyboard(closeBtn.FocusVisible())
-					if ownsTerminal {
-						s.closeTerminal(t.ID)
-					}
-					s.prefs.ShowChecks = false
-				})
-			}
-		})
-
-		if s.prefs.BottomTab == 0 {
-			container.Background(p.Sidebar)
-			body := ui.Column(c.Key("bottom-checks-body")).Grow(1).FillWidth().MinHeight(0)
-			if tabProg < 0.999 {
-				if reduceMotion {
-					body.Opacity(tabProg)
-				} else {
-					applyDirectionalReveal(body, tabProg, tabDir, true, 14, 0)
-				}
-			}
-			body.Children(func() {
-				s.checkBar(c, p, t)
-			})
-			return
-		}
-
-		if pv.terminalIssue != "" {
-			s.pushErrorToast(pv.terminalIssue)
-			pv.terminalIssue = ""
-		}
-
-		// Prevent mounting a single terminal view in both the bottom drawer and
-		// the right workspace panel simultaneously (which would fight over PTY resize).
-		if s.prefs.ShowWorkspace && s.page == wsPageTerminal {
-			reclaim := ui.Column(c.Key("bottom-terminal-docked-right")).Grow(1).MinHeight(120).FillWidth().Center().Gap(10).Padding(16).
-				Background(s.prefs.TerminalAppearance.resolve(p).backdrop)
-			if tabProg < 0.999 {
-				if reduceMotion {
-					reclaim.Opacity(tabProg)
-				} else {
-					applyDirectionalReveal(reclaim, tabProg, tabDir, true, 14, 0)
-				}
-			}
-			reclaim.Children(func() {
-				ui.Icon(c, kubai.SquareTerminal()).FontSize(20).TextColor(p.TextSubtle)
-				ui.Text(c, s.tr("Terminal is open in the right panel.")).FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
-				lobeBtn(c, p, "bottom-terminal-reclaim", s.tr("Move to bottom"), btnOpts{
-					Variant: action.Default,
-					Size:    ltheme.Small,
-					Icon:    kubai.PanelBottom(),
-				}).OnClick(func() {
-					s.moveTerminalToBottom(t.ID)
-				})
-			})
-			return
-		}
-
-		termWrap := ui.Column(c.Key("bottom-terminal-body")).Grow(1).FillWidth().MinHeight(0)
-		if tabProg < 0.999 {
-			if reduceMotion || pv.terminal != nil {
-				termWrap.Opacity(tabProg)
-			} else {
-				applyDirectionalReveal(termWrap, tabProg, tabDir, true, 14, 0)
-			}
-		}
-		termWrap.Children(func() {
-			s.terminalBody(c, p, t, pv, "terminal-view", compact, terminalWorkspace)
-		})
-	})
+	s.gitLogBottomDrawer(c, p, t, compact)
 }
 
 func (s *desktop) terminalToolbarActions(c *ui.Context, p palette, threadID string, pv *panelView, compact bool) {
@@ -350,15 +165,6 @@ func (s *desktop) terminalToolbarActions(c *ui.Context, p palette, threadID stri
 func (s *desktop) openTerminalAppearance() {
 	s.openSettings(9, "")
 	s.cliTerm.showAppearance = true
-}
-
-func (s *desktop) moveTerminalToBottom(threadID string) {
-	s.removeWorkspaceTab(wsPageTerminal)
-	s.prefs.ShowChecks = true
-	s.prefs.BottomTab = 1
-	if threadID != "" {
-		s.tryAttachTerminal(threadID)
-	}
 }
 
 func (s *desktop) terminalBody(c *ui.Context, p palette, t domain.Thread, pv *panelView, viewKey string, compact bool, surface terminalSurface) {
@@ -431,8 +237,6 @@ func (s *desktop) terminalPanel(c *ui.Context, p palette, t domain.Thread, pv *p
 			ui.Spacer(c)
 			workspaceToolbarActions(c.Key("ws-terminal-actions"), p).Children(func() {
 				s.terminalToolbarActions(c, p, t.ID, pv, true)
-				sidebarIconBtn(c, p, "ws-terminal-move-bottom", s.tr("Move to bottom"), "", kubai.PanelBottom(), false, false).
-					OnClick(func() { s.moveTerminalToBottom(t.ID) })
 			})
 		})
 

@@ -381,8 +381,13 @@ func lobeBtn(c *ui.Context, p palette, key, label string, o btnOpts) ui.Element 
 	}
 	b.Children(func() {
 		if o.Loading {
-			spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(iconSize)
-			spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+			spinFg := p.Text
+			if o.Danger {
+				spinFg = p.Danger
+			} else if o.Variant == action.Primary {
+				spinFg = p.PrimaryFg
+			}
+			paintSpinningIcon(c, key+"-spin", kubai.LoaderCircle(), iconSize, iconSize, spinFg, time.Second, p.ReduceMotion || c.Preferences().ReduceMotion)
 		} else if o.Icon != nil {
 			ui.Icon(c, o.Icon).FontSize(iconSize).Shrink(0)
 		}

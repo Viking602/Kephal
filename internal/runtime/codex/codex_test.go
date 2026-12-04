@@ -1154,3 +1154,207 @@ func TestBuildArgsSubagentReadOnly(t *testing.T) {
 		}
 	}
 }
+
+type askTestSink struct {
+	updates   []agent.Update
+	approvals []agent.ApprovalRequest
+	resolved  []struct{ id, state string }
+}
+
+func (s *askTestSink) Bound(string, string) error { return nil }
+func (s *askTestSink) Started(string) error       { return nil }
+func (s *askTestSink) Update(u agent.Update) error {
+	s.updates = append(s.updates, u)
+	return nil
+}
+func (s *askTestSink) Approval(req agent.ApprovalRequest) error {
+	s.approvals = append(s.approvals, req)
+	return nil
+}
+func (s *askTestSink) ApprovalResolved(id, state string) error {
+	s.resolved = append(s.resolved, struct{ id, state string }{id: id, state: state})
+	return nil
+}
+
+func TestCodexNonBlockingRequestUserInputPreservedOnTurnComplete(t *testing.T) {
+	sink := &askTestSink{}
+	r := &run{
+		thread:    "root-thr",
+		turn:      "root-turn",
+		sink:      sink,
+		pending:   make(map[string]pendingApproval),
+		subagents: make(map[string]*subAgentState),
+		speed:     agent.NewSpeedTracker(time.Now(), ""),
+	}
+
+	reqEnv := envelope{
+		ID:     json.RawMessage(`42`),
+		Method: "item/tool/requestUserInput",
+		Params: json.RawMessage(`{
+			"threadId": "root-thr",
+			"turnId": "root-turn",
+			"itemId": "ask-item-1",
+			"isBlocking": false,
+			"autoResolutionMs": 45000,
+			"questions": [
+				{
+					"id": "deploy_env",
+					"header": "Target",
+					"question": "Which environment should I prepare next?",
+					"isOther": true,
+					"options": [
+						{"label": "Staging", "description": "Deploy to staging first"},
+						{"label": "Production", "description": "Prepare release artifact"}
+					]
+				}
+			]
+		}`),
+	}
+	if _, err := r.handle(context.Background(), reqEnv); err != nil {
+		t.Fatalf("handle non-blocking requestUserInput failed: %v", err)
+	}
+	if len(sink.approvals) != 1 {
+		t.Fatalf("expected 1 approval emitted, got %d", len(sink.approvals))
+	}
+	gotReq := sink.approvals[0]
+	if gotReq.Method != "item/tool/requestUserInput" {
+		t.Fatalf("unexpected method %q", gotReq.Method)
+	}
+	ttl := gotReq.ExpiresAt.Sub(time.Now())
+	if ttl < 35*time.Second || ttl > 55*time.Second {
+		t.Fatalf("expected TTL derived from autoResolutionMs=45000, got %v", ttl)
+	}
+	var summary struct {
+		IsBlocking       *bool  `json:"isBlocking"`
+		AutoResolutionMs uint64 `json:"autoResolutionMs"`
+		Questions        []struct {
+			ID       string `json:"id"`
+			Question string `json:"question"`
+		} `json:"questions"`
+	}
+	if err := json.Unmarshal([]byte(gotReq.Summary), &summary); err != nil {
+		t.Fatalf("invalid summary JSON: %v (%s)", err, gotReq.Summary)
+	}
+	if summary.IsBlocking == nil || *summary.IsBlocking || summary.AutoResolutionMs != 45000 || len(summary.Questions) != 1 {
+		t.Fatalf("expected isBlocking=false and autoResolutionMs=45000 preserved in Summary, got %+v", summary)
+	}
+	if len(r.pending) != 1 || !r.pending[gotReq.ID].nonBlocking {
+		t.Fatalf("expected pending nonBlocking entry tracked, got %+v", r.pending)
+	}
+
+	// Main turn completes while the user hasn't answered the non-blocking ask yet.
+	out, err := r.handle(context.Background(), envelope{
+		Method: "turn/completed",
+		Params: json.RawMessage(`{"threadId":"root-thr","turn":{"id":"root-turn","status":"completed"}}`),
+	})
+	if err != nil || out == nil || out.State != domain.Completed {
+		t.Fatalf("expected turn/completed outcome, got out=%+v err=%v", out, err)
+	}
+	if len(r.pending) != 0 {
+		t.Fatalf("expected non-blocking pending map cleared on turn/completed so warm pool stays reusable, got %+v", r.pending)
+	}
+	if len(sink.resolved) != 1 || sink.resolved[0].id != gotReq.ID || sink.resolved[0].state != "resolved" {
+		t.Fatalf("expected non-blocking approval handed off and resolved cleanly, got %+v", sink.resolved)
+	}
+	var asyncEv *agent.Update
+	for i := range sink.updates {
+		if sink.updates[i].Kind == "event" && sink.updates[i].Title == "async_user_input" {
+			asyncEv = &sink.updates[i]
+			break
+		}
+	}
+	if asyncEv == nil || asyncEv.ID != "async-ask-ask-item-1" || !strings.Contains(asyncEv.Text, "Which environment should I prepare next?") {
+		t.Fatalf("expected unanswered non-blocking question persisted as async_user_input event, got updates=%+v", sink.updates)
+	}
+}
+
+func TestCodexAsyncAgentMessageQuestions(t *testing.T) {
+	sink := &askTestSink{}
+	r := &run{
+		thread:    "root-thr",
+		turn:      "root-turn",
+		sink:      sink,
+		pending:   make(map[string]pendingApproval),
+		subagents: make(map[string]*subAgentState),
+		speed:     agent.NewSpeedTracker(time.Now(), ""),
+	}
+
+	// 1. Async agentMessage carrying BOTH explanatory prose and structured questions
+	withProse := envelope{
+		Method: "item/completed",
+		Params: json.RawMessage(`{
+			"threadId": "root-thr",
+			"turnId": "root-turn",
+			"item": {
+				"type": "agentMessage",
+				"id": "msg-async-1",
+				"delivery": "async",
+				"phase": "commentary",
+				"text": "I am continuing the build while checking your preference.",
+				"questions": [
+					{
+						"title": "Include source maps in release build?",
+						"options": ["Yes, keep source maps", "No, strip them"]
+					}
+				]
+			}
+		}`),
+	}
+	if _, err := r.handle(context.Background(), withProse); err != nil {
+		t.Fatalf("handle async agentMessage with prose failed: %v", err)
+	}
+	if len(sink.updates) != 2 {
+		t.Fatalf("expected assistant update + async_user_input event, got %d: %+v", len(sink.updates), sink.updates)
+	}
+	if sink.updates[0].Kind != "assistant" || !strings.Contains(sink.updates[0].Text, "continuing the build") {
+		t.Fatalf("expected prose emitted as assistant message, got %+v", sink.updates[0])
+	}
+	ev1 := sink.updates[1]
+	if ev1.ID != "async-ask-msg-async-1" || ev1.Kind != "event" || ev1.Title != "async_user_input" {
+		t.Fatalf("unexpected async_user_input event metadata: %+v", ev1)
+	}
+	var body struct {
+		IsBlocking bool   `json:"isBlocking"`
+		Delivery   string `json:"delivery"`
+		Questions  []struct {
+			ID       string `json:"id"`
+			Question string `json:"question"`
+			IsOther  bool   `json:"isOther"`
+			Options  []struct {
+				Label string `json:"label"`
+			} `json:"options"`
+		} `json:"questions"`
+	}
+	if err := json.Unmarshal([]byte(ev1.Text), &body); err != nil {
+		t.Fatalf("unmarshal async_user_input payload: %v", err)
+	}
+	if body.IsBlocking || body.Delivery != "async" || len(body.Questions) != 1 ||
+		body.Questions[0].Question != "Include source maps in release build?" || !body.Questions[0].IsOther ||
+		len(body.Questions[0].Options) != 2 || body.Questions[0].Options[0].Label != "Yes, keep source maps" {
+		t.Fatalf("unexpected normalized async questions payload: %+v", body)
+	}
+
+	// 2. Question-only async agentMessage (empty text) must NOT emit a blank assistant bubble
+	questionOnly := envelope{
+		Method: "item/completed",
+		Params: json.RawMessage(`{
+			"threadId": "root-thr",
+			"turnId": "root-turn",
+			"item": {
+				"type": "agentMessage",
+				"id": "msg-async-2",
+				"delivery": "async",
+				"text": "",
+				"questions": [
+					{"title": "Any extra notes?"}
+				]
+			}
+		}`),
+	}
+	if _, err := r.handle(context.Background(), questionOnly); err != nil {
+		t.Fatalf("handle question-only async agentMessage failed: %v", err)
+	}
+	if len(sink.updates) != 3 || sink.updates[2].Kind != "event" || sink.updates[2].ID != "async-ask-msg-async-2" {
+		t.Fatalf("expected only async_user_input event for empty-text async agentMessage, got %+v", sink.updates[2:])
+	}
+}

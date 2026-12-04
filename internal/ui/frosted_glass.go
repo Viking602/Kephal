@@ -66,54 +66,6 @@ func (m frostedMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]floa
 	paintGlassOpticalSheen(p, box, radii, m.SheenTop, m.SpecEdge)
 }
 
-// scopedBlurFrostedMaterial wraps frostedMaterial so full-width translucent chrome
-// (tint + optical sheen + ReduceTransparency fallback) spans the entire bar, while the
-// GPU backdrop blur pass is scoped horizontally to the centered scrolling content lane
-// (e.g. 804px chatLane). This prevents scene.Differ.AddBackdrops from unioning a 2200px+
-// single-pane header with the 760px scrolling column into an >85% full-screen redraw.
-type scopedBlurFrostedMaterial struct {
-	frostedMaterial
-	maxBlurWidth            float32
-	scopeBlur               bool
-	keepTranslucentOnBypass bool
-}
-
-func (m scopedBlurFrostedMaterial) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
-	if box.W <= 0 || box.H <= 0 {
-		return
-	}
-	if p.Preferences().ReduceTransparency {
-		m.frostedMaterial.PaintMaterial(p, box, radii)
-		return
-	}
-	if m.Radius > 0 && !m.BypassBlur {
-		blurBox := box
-		blurRadii := radii
-		if m.scopeBlur && m.maxBlurWidth > 0 && box.W > m.maxBlurWidth {
-			blurBox = ui.Rect{
-				X: box.X + (box.W-m.maxBlurWidth)*0.5,
-				Y: box.Y,
-				W: m.maxBlurWidth,
-				H: box.H,
-			}
-			blurRadii = [4]float32{}
-		}
-		glass.Blur{Radius: m.Radius}.PaintMaterial(p, blurBox, blurRadii)
-	}
-	tint := m.Tint
-	if m.Radius > 0 && m.BypassBlur && !m.keepTranslucentOnBypass {
-		if m.Fallback.A > 0 {
-			tint = m.Fallback
-		} else {
-			tint = frostedOpaqueFallback(tint)
-		}
-	}
-	if tint.A > 0 {
-		p.FillRadii(box, radii, tint)
-	}
-	paintGlassOpticalSheen(p, box, radii, m.SheenTop, m.SpecEdge)
-}
-
 // liquidGlassMaterial paints Apple macOS 26-style Liquid Glass (Snell's law n=1.5
 // curved optical bezel refraction + Gaussian blur + adaptive tone mapping + directional
 // 1px specular rim via MyGo's compiled Metal glass.Effect shader), with a calibrated
@@ -645,6 +597,35 @@ func liquidDockMaterial(p palette, tint, fallback ui.Color, clarity float32, byp
 		Fallback:   fallback,
 		SheenTop:   scaleGlassSheen(sheen.Alpha(0.75), p.GlassLevel),
 		BypassBlur: bypass,
+	}
+}
+
+// translucentDockMaterial paints the floating composer dock with the exact same
+// calibrated translucent tint and optical specular sheen as liquidDockMaterial, but
+// without a live backdrop-blur TBDR render-pass split. Used transiently during the
+// 380ms theme reveal wave so Metal composites every wave frame in a single unbroken
+// render pass without flashing an opaque solid card.
+func translucentDockMaterial(p palette, tint, fallback ui.Color) ui.Material {
+	if fallback.A == 0 {
+		fallback = frostedOpaqueFallback(tint)
+	}
+	if glassIsSolid(p.GlassLevel) {
+		return frostedMaterial{
+			Radius:     0,
+			Tint:       fallback,
+			Fallback:   fallback,
+			BypassBlur: true,
+		}
+	}
+	scaledAlpha := scaleGlassTint(float32(tint.A)/255.0, p.GlassLevel)
+	scaledTint := ui.Color{R: tint.R, G: tint.G, B: tint.B, A: uint8(clampF32(scaledAlpha*255, 0, 255))}
+	sheen, spec := frostedGlassSheen(p.Dark, false)
+	return frostedMaterial{
+		Radius:   0,
+		Tint:     scaledTint,
+		Fallback: fallback,
+		SheenTop: scaleGlassSheen(sheen.Alpha(0.75), p.GlassLevel),
+		SpecEdge: scaleGlassSheen(spec, p.GlassLevel),
 	}
 }
 

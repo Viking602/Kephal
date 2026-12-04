@@ -805,6 +805,7 @@ func TestAllWorkbenchNotificationsUseUnifiedTopToast(t *testing.T) {
 	}
 
 	pv.terminalIssue = "会话终端附着失败"
+	s.page = wsPageTerminal
 	assertTopToast(t, "session_terminal_issue", "会话终端附着失败")
 	if pv.terminalIssue != "" {
 		t.Fatalf("expected pv.terminalIssue drained, got %q", pv.terminalIssue)

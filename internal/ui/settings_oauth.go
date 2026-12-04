@@ -90,10 +90,7 @@ func (s *desktop) renderNativeOAuthActionButtons(c *ui.Context, p palette, keyPr
 			}
 			ui.Row(c).Height(28).Padding(0, 10).Gap(5).Radius(8).AlignItems(ui.Center).
 				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32)).Children(func() {
-				spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(12).TextColor(p.Accent).Shrink(0)
-				if !s.reduceMotion(c) {
-					spin.Rotate(spin.Loop("oauth-spin-"+rt, time.Second, ui.Linear) * 360)
-				}
+				paintSpinningIcon(c, "oauth-spin-"+rt, kubai.LoaderCircle(), 12, 12, p.Accent, time.Second, s.reduceMotion(c))
 				ui.Text(c, lbl).FontSize(12).FontWeight(580).TextColor(p.Accent).SingleLine()
 			})
 			settingsGlassButton(c, p, keyPrefix+"-cancel", s.tr("Cancel"), kubai.X(), true, false, false, func() {
@@ -163,10 +160,7 @@ func (s *desktop) renderNativeOAuthJobBanner(c *ui.Context, p palette, keyPrefix
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			switch job.State {
 			case app.AuthRunning:
-				spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(13).TextColor(fg).Shrink(0)
-				if !s.reduceMotion(c) {
-					spin.Rotate(spin.Loop("oauth-banner-spin-"+rt, time.Second, ui.Linear) * 360)
-				}
+				paintSpinningIcon(c, "oauth-banner-spin-"+rt, kubai.LoaderCircle(), 13, 13, fg, time.Second, s.reduceMotion(c))
 			case app.AuthSucceeded:
 				ui.Icon(c, kubai.CheckCircle2()).FontSize(13.5).TextColor(fg).Shrink(0)
 			case app.AuthFailed:

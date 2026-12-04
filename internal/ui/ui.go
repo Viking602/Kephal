@@ -281,6 +281,7 @@ type sessionView struct {
 	editingQueueDraft        string
 	planCapsuleOpen          bool
 	planDismissedID          string
+	dismissedAsyncAsks       map[string]bool
 	telemetry                sessionTelemetryCache
 	timelineCache            timelineCache
 }
@@ -320,6 +321,7 @@ type panelView struct {
 	terminalCloseGeneration                    uint64
 	browser                                    browserView
 	gh                                         ghPanelState
+	gitLog                                     gitLogPanelState
 }
 
 type desktop struct {
@@ -332,6 +334,7 @@ type desktop struct {
 	localBackend                 func() *app.App
 	ensure                       func(context.Context) error
 	win                          *mygo.Window
+	postOverride                 func(func()) // test hook for s.post without a live OS window
 	target                       atomic.Value
 	changes                      chan struct{}
 	retryConnectCh               chan struct{}
@@ -381,6 +384,8 @@ type desktop struct {
 	primaryPointerDown           bool
 	themeSnapFrames              int
 	themeWave                    themeWaveState
+	backdropCur                  cachedBackdropCanvas
+	backdropOld                  cachedBackdropCanvas
 	glassSliderVal               float64
 	glassSliderDragging          bool
 	wallpaperBlurVal             float64
@@ -488,6 +493,7 @@ type desktop struct {
 	modelSearchFocus             bool
 	modelSelectedIdx             int
 	modelLastSearchKey           string
+	modelList                    ui.ListState
 	modelListScroll              ui.ScrollState
 	modelRailScroll              ui.ScrollState
 	modelRailHoverRT             string
@@ -518,6 +524,12 @@ type desktop struct {
 	modelPermMenuOpen            bool
 	quickSpeedMenuOpen           bool
 	quotaPopOpen                 bool
+	topBranch                    topBranchState
+	bottomDrawerAvailW           float32 // stage width hint so Git Log Frame 0 renders at exact final width
+	bottomDrawerInFlight         bool    // true while bottom drawer slot height is easing (keeps timeline pinned without FollowAnimation/pill strobe)
+	bottomDragActive             bool
+	bottomDragRawTopH            float32
+	railProjectFlyoutID          string // active project key whose right-side Liquid Glass session flyout is open from the 48px rail
 	coldStartProbed              bool
 	statsPopOpen                 bool
 	contextPopOpen               bool
@@ -542,6 +554,7 @@ type desktop struct {
 	navPos                       int
 	sidebarRowRects              map[string]ui.Rect
 	sidebarProjCollapsed         map[string]bool
+	sidebarProjExpandedAll       map[string]bool
 	sidebarGlideActive           bool
 	sessionSwitchGen             int
 	sessionSwitchDir             float32
@@ -578,12 +591,17 @@ type desktop struct {
 	probes                       map[string]agent.Info
 	probing                      bool
 	probingRT                    map[string]bool
+	probeGenRT                   map[string]uint64
+	pendingProbeRT               map[string]pendingRuntimeProbe
 	installJobs                  map[string]app.InstallJob
 	installOptions               map[string][]app.InstallOption
 	installPolling               bool
+	installStartPending          map[string]bool
+	installProbeSynced           map[string]time.Time
 	installMethodMenu            bool
 	authJobs                     map[string]app.AuthJob
 	authPolling                  bool
+	authStartPending             map[string]bool
 	authInputText                map[string]string
 	imageViewer                  imageLightboxState
 	browserSurface               *browserSurfaceHub
@@ -849,8 +867,14 @@ func (s *desktop) queue(call func(context.Context)) {
 }
 
 func (s *desktop) post(fn func()) {
-	if s.ctx != nil && s.ctx.Err() == nil && s.win != nil {
-		s.win.Update(fn)
+	if s.ctx != nil && s.ctx.Err() == nil {
+		if s.postOverride != nil {
+			s.postOverride(fn)
+			return
+		}
+		if s.win != nil {
+			s.win.Update(fn)
+		}
 	}
 }
 

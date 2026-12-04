@@ -1,6 +1,11 @@
 package ui
 
 import (
+	"fmt"
+	"image"
+	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -88,7 +93,7 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 			}
 
 			latest, history := observeDrawerReveal(t, tc.drawerKey)
-			pillHist := observeDrawerElasticPill(t, "bottom-tabs-"+th.ID)
+			pillHist := observeDrawerElasticPill(t, "gitlog-scope-"+th.ID)
 
 			viewFn := s.view
 			if tc.classic {
@@ -111,8 +116,8 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 
 			// 1. Click header toggle -> GPU-composited opaque slide up (zero height reflow).
 			*history = nil
-			if err := tt.Click("Toggle terminal drawer"); err != nil {
-				t.Fatalf("click Toggle terminal drawer: %v", err)
+			if err := tt.Click("Toggle Git log"); err != nil {
+				t.Fatalf("click Toggle Git log: %v", err)
 			}
 			tt.Frame()
 			if !s.prefs.ShowChecks || !latest.InFlight || !latest.Mounted || latest.SettledOpen {
@@ -145,11 +150,10 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 				t.Fatalf("expected bottom drawer handed off to settled split at 0 FPS, got %+v pending=%v", *latest, tt.FramePending())
 			}
 
-			// 2. Switch Terminal (1) <-> Verification (0) tabs: shared elastic pill runs & settles at 0 FPS.
-			// Note: toggleTerminal opens on BottomTab=1 ("Terminal").
+			// 2. Switch All branches <-> Current branch scope: shared elastic pill runs & settles at 0 FPS.
 			*pillHist = nil
-			if err := tt.Click("Verification"); err != nil {
-				t.Fatalf("click Verification tab: %v", err)
+			if err := tt.Click("Current branch"); err != nil {
+				t.Fatalf("click Current branch scope: %v", err)
 			}
 			tt.Frame()
 			for i := 0; i < 20; i++ {
@@ -162,31 +166,22 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 					sawActivePill = true
 				}
 			}
-			if s.prefs.BottomTab != 0 || !sawActivePill {
-				t.Fatalf("expected bottom tab switched to Verification with active elastic pill (tab=%d frames=%d active=%v)",
-					s.prefs.BottomTab, len(*pillHist), sawActivePill)
+			if s.panel(th.ID).gitLog.branchFilter != "HEAD" || !sawActivePill {
+				t.Fatalf("expected git log scope switched to HEAD with active elastic pill (filter=%q frames=%d active=%v)",
+					s.panel(th.ID).gitLog.branchFilter, len(*pillHist), sawActivePill)
 			}
-			// Click the bottom drawer's "Terminal" tab (Y > 200, distinct from the topbar "Terminal" CLI mode button).
-			var termTabRect ui.Rect
-			for _, acc := range tt.AccessAll() {
-				if acc.Role == ui.RoleButton && acc.Name == "Terminal" && acc.Bounds.Y > 200 {
-					termTabRect = acc.Bounds
-					break
-				}
+			if err := tt.Click("All branches"); err != nil {
+				t.Fatalf("click All branches scope: %v", err)
 			}
-			if termTabRect.W <= 0 {
-				t.Fatalf("could not locate bottom drawer Terminal tab button")
-			}
-			tt.ClickAt(termTabRect.X+termTabRect.W/2, termTabRect.Y+termTabRect.H/2)
 			tt.Frame()
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if s.prefs.BottomTab != 1 || tt.FramePending() {
-				t.Fatalf("expected Terminal tab settled at 0 FPS (tab=%d pending=%v)", s.prefs.BottomTab, tt.FramePending())
+			if s.panel(th.ID).gitLog.branchFilter != "" || tt.FramePending() {
+				t.Fatalf("expected All branches scope settled at 0 FPS (filter=%q pending=%v)", s.panel(th.ID).gitLog.branchFilter, tt.FramePending())
 			}
 
 			// 3. Mid-flight interruption: start closing, reverse back open at 32ms from live progress.
-			if err := tt.Click("Toggle terminal drawer"); err != nil {
-				t.Fatalf("click close terminal drawer: %v", err)
+			if err := tt.Click("Toggle Git log"); err != nil {
+				t.Fatalf("click close git log drawer: %v", err)
 			}
 			tt.Frame()
 			tt.Advance(32 * time.Millisecond)
@@ -194,8 +189,8 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 				t.Fatalf("expected mid-flight closing progress in (0.1, 0.95), got %+v", *latest)
 			}
 			midProg := latest.Progress
-			if err := tt.Click("Toggle terminal drawer"); err != nil {
-				t.Fatalf("click mid-flight reopen terminal drawer: %v", err)
+			if err := tt.Click("Toggle Git log"); err != nil {
+				t.Fatalf("click mid-flight reopen git log drawer: %v", err)
 			}
 			tt.Frame()
 			if !latest.Open || !latest.InFlight || latest.Progress <= 0.05 || latest.Duration >= drawerOpenDur {
@@ -208,7 +203,7 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 			}
 
 			// 4. Static exemption: window resize mid-flight snaps cleanly without continuing slide.
-			if err := tt.Click("Toggle terminal drawer"); err != nil {
+			if err := tt.Click("Toggle Git log"); err != nil {
 				t.Fatalf("click close before resize: %v", err)
 			}
 			tt.Frame()
@@ -340,18 +335,13 @@ func TestDrawerContinuityKeyboardShorterDurationAndFocusRoundTrip(t *testing.T) 
 		t.Fatalf("keyboard drawer duration (%v) must be shorter than pointer duration (%v)", drawerKeyOpenDur, drawerOpenDur)
 	}
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if !tt.Focused("Terminal") {
-		t.Fatalf("expected focus moved to active tab ('Terminal') inside Cmd+J opened bottom drawer")
+	if !tt.Focused("All branches") {
+		t.Fatalf("expected focus moved to active scope ('All branches') inside Cmd+J opened Git log drawer")
 	}
 
-	// 2. Close via keyboard Enter on Close terminal / Hide button -> restores focus cleanly to Toggle terminal drawer trigger.
-	closeLbl := "Close terminal"
-	if !tt.HasText(closeLbl) {
-		if _, ok := tt.Access(closeLbl); !ok {
-			closeLbl = "Hide"
-		}
-	}
-	for i := 0; i < 12 && !tt.Focused(closeLbl); i++ {
+	// 2. Close via keyboard Enter on Hide button -> restores focus cleanly to Toggle Git log trigger.
+	closeLbl := "Hide"
+	for i := 0; i < 16 && !tt.Focused(closeLbl); i++ {
 		tt.Key(0, ui.KeyTab)
 	}
 	if !tt.Focused(closeLbl) {
@@ -363,8 +353,8 @@ func TestDrawerContinuityKeyboardShorterDurationAndFocusRoundTrip(t *testing.T) 
 		t.Fatalf("expected Enter on %q to close bottom drawer", closeLbl)
 	}
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if !tt.Focused("Toggle terminal drawer") {
-		t.Fatalf("expected keyboard close to restore focus to 'Toggle terminal drawer' trigger")
+	if !tt.Focused("Toggle Git log") {
+		t.Fatalf("expected keyboard close to restore focus to 'Toggle Git log' trigger")
 	}
 }
 
@@ -441,5 +431,179 @@ func TestDrawerContinuityReduceMotionOSAndAppPref(t *testing.T) {
 					sawSBFade, *sbLatest, tt.FramePending())
 			}
 		})
+	}
+}
+
+func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
+	s := newDrawerContinuityDesktop("spring-missive", false)
+	s.prefs.Wallpaper = wallpaperPresetRef("alpine-dusk")
+	s.prefs.TerminalSplit = 62
+	th, ok := s.current()
+	if !ok {
+		t.Fatal("missing active thread")
+	}
+	seedDemoGitLog(s.panel(th.ID), th)
+	latest, _ := observeDrawerReveal(t, "atelier-checks-drawer")
+
+	tt := ui.NewTester(s.view, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	settleTesterFrames(tt, 400*time.Millisecond)
+
+	filmstripDir := os.Getenv("KEPHAL_DRAWER_FILMSTRIP_DIR")
+	saveFrame := func(name string, img *image.RGBA) {
+		if filmstripDir == "" || img == nil {
+			return
+		}
+		if err := os.MkdirAll(filmstripDir, 0o755); err != nil {
+			t.Fatalf("mkdir filmstrip: %v", err)
+		}
+		f, err := os.Create(filepath.Join(filmstripDir, name))
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			t.Fatalf("encode %s: %v", name, err)
+		}
+	}
+
+	composerY := func() float32 {
+		t.Helper()
+		acc, ok := tt.AccessByRole(ui.RoleButton, "Send")
+		if !ok {
+			t.Fatalf("missing composer Send button")
+		}
+		return acc.Bounds.Y
+	}
+	assertNoJumpPillStrobe := func(phase string) {
+		t.Helper()
+		if _, foundJump := tt.AccessByRole(ui.RoleButton, "Scroll to bottom"); foundJump {
+			t.Fatalf("%s: Scroll to bottom pill strobed visible while bottom-pinned timeline lifted", phase)
+		}
+	}
+
+	closedY := composerY()
+	saveFrame("00-closed.png", tt.Image())
+
+	// 1. Open bottom Git Log drawer: Composer must lift smoothly mid-flight with ZERO flicker/strobe!
+	if err := tt.Click("Toggle Git log"); err != nil {
+		t.Fatalf("click Toggle Git log: %v", err)
+	}
+	tt.Frame()
+	assertNoJumpPillStrobe("open-frame0")
+	var midYs []float32
+	var lastInFlightImg *image.RGBA
+	var firstToolbarW float32
+	for i := 1; i <= 14; i++ {
+		tt.Advance(16 * time.Millisecond)
+		assertNoJumpPillStrobe(fmt.Sprintf("open-step-%d", i))
+		if latest.InFlight {
+			midYs = append(midYs, composerY())
+			img := tt.Image()
+			lastInFlightImg = img
+			if i == 2 || i == 5 || i == 9 || i == 13 {
+				saveFrame(fmt.Sprintf("open-%02d-%dms.png", i, i*16), img)
+			}
+			if scopeBtn, okScope := tt.AccessByRole(ui.RoleButton, "All branches"); okScope && scopeBtn.Bounds.W > 1 {
+				if firstToolbarW == 0 {
+					firstToolbarW = scopeBtn.Bounds.W
+				} else if absF32(scopeBtn.Bounds.W-firstToolbarW) > 1.5 {
+					t.Fatalf("Git Log toolbar scope width jumped mid-flight: first=%.1f step%d=%.1f", firstToolbarW, i, scopeBtn.Bounds.W)
+				}
+			}
+		}
+	}
+	if len(midYs) < 4 {
+		t.Fatalf("expected multiple in-flight lift samples, got %d", len(midYs))
+	}
+	// Verify smooth monotonic upward lift during opening flight.
+	if !(midYs[len(midYs)-1] < midYs[0]-40) {
+		t.Fatalf("expected Composer to smoothly lift upward during open flight, samples=%v", midYs)
+	}
+	for i := 1; i < len(midYs); i++ {
+		if midYs[i] > midYs[i-1]+0.5 {
+			t.Fatalf("Composer jumped downward mid-open lift at sample %d: %v", i, midYs)
+		}
+	}
+
+	// Settle into docked state and verify:
+	// (a) 0-pixel handoff seam (< 4px from last 16ms ease-out tick to exact settled Y),
+	// (b) ZERO brightness/material flash inside the Git Log drawer across the in-flight -> settled handoff.
+	settleTesterFrames(tt, 400*time.Millisecond)
+	openY := composerY()
+	settledImg := tt.Image()
+	saveFrame("open-settled.png", settledImg)
+	if !latest.SettledOpen || tt.FramePending() {
+		t.Fatalf("expected bottom drawer settled open at 0 FPS, latest=%+v pending=%v", *latest, tt.FramePending())
+	}
+	if !(openY < closedY-150) {
+		t.Fatalf("expected Composer significantly lifted when open: closedY=%.1f openY=%.1f", closedY, openY)
+	}
+	if seam := absF32(midYs[len(midYs)-1] - openY); seam > 4 {
+		t.Fatalf("Composer jumped across dock handoff: lastInFlightY=%.1f settledOpenY=%.1f (seam=%.1f)", midYs[len(midYs)-1], openY, seam)
+	}
+	if lastInFlightImg != nil {
+		// Compare the Git Log interior (below its top toolbar) between last in-flight frame and settled frame.
+		// Previously swapping from a 90%-opaque overlay sheet to transparent docked glass jumped RGB by 20-50+.
+		diff := avgRegionRGBDiff(lastInFlightImg, settledImg, 420, 650, 1180, 790, 4)
+		if diff > 4.0 {
+			t.Fatalf("Git Log drawer flashed/changed material across in-flight->settled handoff: avgRGBDiff=%.2f", diff)
+		}
+	}
+
+	// 2. Interactive vertical resize handle (atelier-bottom-splitter): drag up -> higher Git Log, double-click -> 70% reset.
+	splitter, okSplit := tt.AccessByRole(ui.RoleSplitter, "Resize Git log")
+	if !okSplit {
+		t.Fatalf("missing docked bottom resize handle ('Resize Git log')")
+	}
+	prevSplit := s.prefs.TerminalSplit
+	sx := splitter.Bounds.X + splitter.Bounds.W/2
+	sy := splitter.Bounds.Y + splitter.Bounds.H/2
+	tt.Press(sx, sy)
+	tt.Move(sx, sy-64)
+	tt.Release(sx, sy-64)
+	tt.Frame()
+	if !(s.prefs.TerminalSplit < prevSplit-4) {
+		t.Fatalf("expected dragging Resize Git log upward to decrease TerminalSplit: before=%.1f after=%.1f", prevSplit, s.prefs.TerminalSplit)
+	}
+	resizedY := composerY()
+	if !(resizedY < openY-40) {
+		t.Fatalf("expected Composer to lift further after dragging splitter up: openY=%.1f resizedY=%.1f", openY, resizedY)
+	}
+	// Restore original split before verifying close flight from openY.
+	s.prefs.TerminalSplit = 62
+	tt.Frame()
+	settleTesterFrames(tt, 100*time.Millisecond)
+	openY = composerY()
+
+	// 3. Close bottom Git Log drawer: frame 0 must hold Composer at openY (no instant drop!), then glide smoothly down.
+	if err := tt.Click("Toggle Git log"); err != nil {
+		t.Fatalf("click close Toggle Git log: %v", err)
+	}
+	tt.Frame()
+	closeStartY := composerY()
+	if drop := absF32(closeStartY - openY); drop > 4 {
+		t.Fatalf("Composer teleported downward on close frame 0: openY=%.1f closeStartY=%.1f", openY, closeStartY)
+	}
+	var closeYs []float32
+	for i := 1; i <= 12; i++ {
+		tt.Advance(16 * time.Millisecond)
+		assertNoJumpPillStrobe(fmt.Sprintf("close-step-%d", i))
+		if latest.InFlight {
+			closeYs = append(closeYs, composerY())
+			if i == 3 || i == 7 {
+				saveFrame(fmt.Sprintf("close-%02d-%dms.png", i, i*16), tt.Image())
+			}
+		}
+	}
+	if len(closeYs) < 3 || !(closeYs[len(closeYs)-1] > closeYs[0]+40) {
+		t.Fatalf("expected Composer to smoothly glide downward during close flight, samples=%v", closeYs)
+	}
+	settleTesterFrames(tt, 400*time.Millisecond)
+	finalY := composerY()
+	if absF32(finalY-closedY) > 1.5 || tt.FramePending() {
+		t.Fatalf("expected Composer returned cleanly to closedY=%.1f at 0 FPS, got %.1f pending=%v", closedY, finalY, tt.FramePending())
 	}
 }

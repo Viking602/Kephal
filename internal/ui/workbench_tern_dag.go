@@ -104,7 +104,7 @@ func cliAgentCommandHint(agentKind, shellLabel string) string {
 func (s *desktop) anyOverlayOverWebView() bool {
 	return s.settings || s.paletteOpen || s.picker.open || s.narrowSidebarDrawerOpen ||
 		s.workbench.wsOverlayOpen ||
-		s.workbench.topProjMenuOpen || s.workbench.dagTplMenuOpen || s.workbench.dagAgentMenuOpen ||
+		s.workbench.topBranchMenuOpen || s.workbench.dagTplMenuOpen || s.workbench.dagAgentMenuOpen ||
 		s.workbench.cliHostMenuOpen || s.workbench.cliShellMenuOpen || s.workbench.cliProjMenuOpen || s.workbench.cliAgentMenuOpen
 }
 
@@ -826,10 +826,7 @@ func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.Te
 		Background(style.backdrop).Padding(16, 18).Gap(10).Children(func() {
 		if pv.busy {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				sp := ui.Icon(c, kubai.LoaderCircle()).FontSize(14).TextColor(p.Accent)
-				if !reduceMotion {
-					sp.Rotate(sp.Loop("cli-pty-spin-"+tb.BlockID, 850*time.Millisecond, ui.Linear) * 360)
-				}
+				paintSpinningIcon(c, "cli-pty-spin-"+tb.BlockID, kubai.LoaderCircle(), 14, 14, p.Accent, 850*time.Millisecond, reduceMotion)
 				msg := "Starting built-in terminal…"
 				if zh {
 					msg = "正在启动内置终端…"

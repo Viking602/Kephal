@@ -34,11 +34,13 @@ type FrameGPUReport struct {
 	Software            bool
 	HasGPUTiming        bool
 	GPUWhole            time.Duration
+	CPUEncode           time.Duration
 	GPUNoBackdrops      time.Duration
 	GPUPartialEst       time.Duration
 	Width, Height       int
 	OpCount             int
 	ShadowCount         int
+	MaskedClipCount     int
 	RawDamagePct        float64
 	FinalDamagePct      float64
 	PartialRedraw       bool
@@ -51,6 +53,7 @@ type FrameGPUReport struct {
 	CanvasCount         int
 	CanvasRedraws       int
 	CanvasIDs           []uint64
+	RedrawnCanvasIDs    []uint64
 }
 
 // GPUProbeOptions configures a headless GPU & scene-damage probe.
@@ -171,6 +174,7 @@ func (p *GPUProbe) Step(at time.Duration) (FrameGPUReport, error) {
 		rep.CanvasIDs = append(rep.CanvasIDs, id)
 		if prev, ok := p.canvasVer[id]; !ok || prev != ver {
 			rep.CanvasRedraws++
+			rep.RedrawnCanvasIDs = append(rep.RedrawnCanvasIDs, id)
 			p.canvasVer[id] = ver
 		}
 	})
@@ -217,6 +221,12 @@ func (p *GPUProbe) Step(at time.Duration) (FrameGPUReport, error) {
 	bounds := p.diff.Bounds()
 	for i := range s.Ops {
 		op := &s.Ops[i]
+		if op.Kind == scene.OpPushClip {
+			if cs := scene.ClipShapeOf(op, s.Stops); cs.Masks() {
+				rep.MaskedClipCount++
+			}
+			continue
+		}
 		if op.Kind == scene.OpShadow {
 			rep.ShadowCount++
 			continue
@@ -290,6 +300,9 @@ func (p *GPUProbe) Step(at time.Duration) (FrameGPUReport, error) {
 		}
 		rep.HasGPUTiming = true
 		rep.GPUWhole = d
+		if enc, ok := p.gpu.(interface{ Encoded() time.Duration }); ok {
+			rep.CPUEncode = enc.Encoded()
+		}
 
 		// Measure scene without backdrop OpEffects to isolate exact backdrop GPU cost.
 		noBD := cloneSceneWithoutBackdrops(s)

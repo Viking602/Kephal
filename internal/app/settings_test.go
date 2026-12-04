@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -226,5 +228,30 @@ func TestRuntimeSettingsAndThreadPermissionModes(t *testing.T) {
 	}
 	if err := call("thread.config", "cfg-window-stale", windowParams, nil); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("stale model choice should be rejected, got %v", err)
+	}
+}
+
+func TestCodexSharingAlwaysEnabledOnLoadAndValidate(t *testing.T) {
+	dir := t.TempDir()
+	raw := []byte(`{"bridge_codex_to_pi": false}`)
+	if err := os.WriteFile(filepath.Join(dir, settingsFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadRuntimeSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadRuntimeSettings: %v", err)
+	}
+	if !loaded.IsCodexPiBridgeEnabled() {
+		t.Fatalf("expected LoadRuntimeSettings to enable Codex sharing by default even for legacy false settings")
+	}
+	off := false
+	in := domain.DefaultRuntimeSettings()
+	in.BridgeCodexToPi = &off
+	clean, err := ValidateRuntimeSettings(in)
+	if err != nil {
+		t.Fatalf("ValidateRuntimeSettings: %v", err)
+	}
+	if !clean.IsCodexPiBridgeEnabled() {
+		t.Fatalf("expected ValidateRuntimeSettings to keep Codex sharing enabled by default")
 	}
 }

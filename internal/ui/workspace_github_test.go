@@ -110,16 +110,6 @@ func TestRightPanelFirstOpenCindyT3LauncherTabsAndExpand(t *testing.T) {
 	if !tester.HasText("打开终端") {
 		t.Fatalf("expected right-panel terminal view rendered, visible: %v", tester.Texts())
 	}
-
-	// Moving Terminal to bottom closes the right-panel Terminal tab and activates bottom terminal.
-	mustClick(t, tester, "移到底部")
-	settleFrames(t, tester, 350*time.Millisecond)
-	if !s.prefs.ShowChecks || s.prefs.BottomTab != 1 {
-		t.Fatalf("expected bottom terminal active after clicking 移到底部 (show=%v tab=%d)", s.prefs.ShowChecks, s.prefs.BottomTab)
-	}
-	if s.page == wsPageTerminal {
-		t.Fatalf("expected right-panel Terminal tab closed after moving to bottom, tabs=%v", s.wsOpenTabs)
-	}
 }
 
 func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {

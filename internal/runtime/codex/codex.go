@@ -1693,10 +1693,14 @@ func unknown(err error) agent.Outcome { return fail(err) }
 type pendingApproval struct {
 	wireID           json.RawMessage
 	method           string
+	itemID           string
 	expires          time.Time
 	canAccept        bool
 	canAcceptSession bool
+	nonBlocking      bool
+	answered         bool
 	permissions      json.RawMessage
+	questions        json.RawMessage
 }
 
 type run struct {
@@ -1779,6 +1783,7 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 				// Keep the wire identity until the provider explicitly resolves
 				// the request or the run becomes terminal.
 				p.expires = time.Time{}
+				p.answered = true
 				r.pending[control.ID] = p
 			}
 		case now := <-ticker.C:

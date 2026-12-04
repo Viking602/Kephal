@@ -22,6 +22,7 @@ func TestSidebarFilterAndSelectionScrollWithSessions(t *testing.T) {
 			s.prefs.ShowChecks = false
 			s.snapshot.Runs = nil
 			s.snapshot.Approvals = nil
+			s.sidebarProjExpandedAll = map[string]bool{s.snapshot.Threads[0].ProjectID: true}
 			for i := range 30 {
 				thread := s.snapshot.Threads[0]
 				thread.ID = fmt.Sprintf("scroll-thread-%d", i)
@@ -350,16 +351,16 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 			if wordBounds.W < 36 {
 				t.Fatalf("wordmark looks truncated: width=%.1f bounds=%+v", wordBounds.W, wordBounds)
 			}
-			projBtn, okProj := tt.AccessByRole(ui.RoleButton, "切换项目")
-			if !okProj {
-				t.Fatal("expected project switcher capsule pill in floating topbar")
+			branchBtn, okBranch := tt.AccessByRole(ui.RoleButton, "切换 Git 分支")
+			if !okBranch {
+				t.Fatal("expected Git branch switcher capsule pill in floating topbar")
 			}
-			if wordBounds.X+wordBounds.W > projBtn.Bounds.X {
-				t.Fatalf("wordmark collides with project switcher pill: wordRight=%.1f projLeft=%.1f", wordBounds.X+wordBounds.W, projBtn.Bounds.X)
+			if wordBounds.X+wordBounds.W > branchBtn.Bounds.X {
+				t.Fatalf("wordmark collides with Git branch switcher pill: wordRight=%.1f branchLeft=%.1f", wordBounds.X+wordBounds.W, branchBtn.Bounds.X)
 			}
-			projCenterY := projBtn.Bounds.Y + projBtn.Bounds.H/2
-			if dy := projCenterY - axisY; dy < -2 || dy > 2 {
-				t.Fatalf("project pill off traffic-light axis: centerY=%.1f axisY=%.1f bounds=%+v", projCenterY, axisY, projBtn.Bounds)
+			branchCenterY := branchBtn.Bounds.Y + branchBtn.Bounds.H/2
+			if dy := branchCenterY - axisY; dy < -2 || dy > 2 {
+				t.Fatalf("branch pill off traffic-light axis: centerY=%.1f axisY=%.1f bounds=%+v", branchCenterY, axisY, branchBtn.Bounds)
 			}
 			// Simulate dragging the split divider further left and verify it stops cleanly at sidebarMinWidth.
 			if tc.name == "min-278-light" {
@@ -1140,7 +1141,7 @@ func TestAppearanceCircularExpandWave(t *testing.T) {
 	// The live controls use the new palette while the wallpaper reveals underneath.
 	// Sample the uncovered strip to the right of the workbench island.
 	tt.Advance(160 * time.Millisecond)
-	if !tt.FramePending() {
+	if !s.themeWave.active {
 		t.Fatal("expected outward circular wave to keep animating at 160ms")
 	}
 	img := tt.Image()
@@ -1978,6 +1979,270 @@ func TestSidebarCodexRunningSessionsVisualAndParity(t *testing.T) {
 					t.Fatal("expected selection glide pill cleared when collapsing folder with selected running session")
 				}
 				saveShotIfRequested(t, "sidebar-codex-running-collapsed-light", tt.Image())
+			}
+		})
+	}
+}
+
+func TestSidebarProjectOrderSpacingAndFiveSessionCap(t *testing.T) {
+	now := time.Now().UTC()
+	s := nebulaDemoDesktop("light")
+	s.prefs.Theme = "firefly"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.prefs.Sidebar = sidebarDefaultWidth
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.prefs.SettledCollapsed = true
+	s.snapshot.Approvals = nil
+	s.probes = seedHUDProbes(now)
+
+	// Projects in stable order: Akivili (#1) then shark-cmdb (#2).
+	// Give shark-cmdb a brand-new running session (most recent!) and give Akivili 8 sessions.
+	s.snapshot.Projects = []domain.Project{
+		{ID: "p-akivili", Name: "Akivili", Path: `D:\code\Akivili`, Branch: "main"},
+		{ID: "p-shark", Name: "shark-cmdb", Path: `D:\code\shark-cmdb`, Branch: "master"},
+	}
+	s.project = "p-akivili"
+	s.snapshot.Threads = []domain.Thread{
+		{ID: "th-shark-new", ProjectID: "p-shark", Title: "新启动的 CMDB 同步任务", Runtime: "codex", Branch: "master"},
+		{ID: "th-ak-1", ProjectID: "p-akivili", Title: "会话 1 · 顶部架构", Runtime: "agy", Branch: "main"},
+		{ID: "th-ak-2", ProjectID: "p-akivili", Title: "会话 2 · 排查无响应", Runtime: "codex", Branch: "main"},
+		{ID: "th-ak-3", ProjectID: "p-akivili", Title: "会话 3 · 静默重试逻辑", Runtime: "agy", Branch: "main"},
+		{ID: "th-ak-4", ProjectID: "p-akivili", Title: "会话 4 · 侧边栏密度", Runtime: "claude", Branch: "main"},
+		{ID: "th-ak-5", ProjectID: "p-akivili", Title: "会话 5 · 分支切换菜单", Runtime: "codex", Branch: "main"},
+		{ID: "th-ak-6", ProjectID: "p-akivili", Title: "会话 6 · 应默认折叠", Runtime: "codex", Branch: "main"},
+		{ID: "th-ak-7", ProjectID: "p-akivili", Title: "会话 7 · 应默认折叠", Runtime: "agy", Branch: "main"},
+		{ID: "th-ak-8", ProjectID: "p-akivili", Title: "会话 8 · 应默认折叠", Runtime: "claude", Branch: "main"},
+	}
+	s.selected = "th-ak-1"
+	s.snapshot.Runs = []domain.Run{
+		{ID: "r-shark-new", ThreadID: "th-shark-new", Kind: "agent", State: domain.Running, CreatedAt: now, StartedAt: now},
+		{ID: "r-ak-1", ThreadID: "th-ak-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-1 * time.Minute), FinishedAt: now.Add(-30 * time.Second)},
+		{ID: "r-ak-2", ThreadID: "th-ak-2", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-90 * time.Second)},
+		{ID: "r-ak-3", ThreadID: "th-ak-3", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-3 * time.Minute), FinishedAt: now.Add(-150 * time.Second)},
+		{ID: "r-ak-4", ThreadID: "th-ak-4", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-4 * time.Minute), FinishedAt: now.Add(-210 * time.Second)},
+		{ID: "r-ak-5", ThreadID: "th-ak-5", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-5 * time.Minute), FinishedAt: now.Add(-270 * time.Second)},
+		{ID: "r-ak-6", ThreadID: "th-ak-6", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-6 * time.Minute), FinishedAt: now.Add(-330 * time.Second)},
+		{ID: "r-ak-7", ThreadID: "th-ak-7", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-7 * time.Minute), FinishedAt: now.Add(-390 * time.Second)},
+		{ID: "r-ak-8", ThreadID: "th-ak-8", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-8 * time.Minute), FinishedAt: now.Add(-450 * time.Second)},
+	}
+
+	tt := ui.NewTester(s.view, 1360, 880)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+	tt.Frame()
+	tt.Frame()
+
+	// 1. Stable project order: Akivili MUST remain above shark-cmdb even though shark-cmdb has a newer running session!
+	akHdr, okAk := tt.AccessByRole(ui.RoleButton, "Akivili")
+	shHdr, okSh := tt.AccessByRole(ui.RoleButton, "shark-cmdb")
+	if !okAk || !okSh {
+		t.Fatalf("missing project headers: ak=%v sh=%v", okAk, okSh)
+	}
+	if akHdr.Bounds.Y >= shHdr.Bounds.Y {
+		t.Fatalf("shark-cmdb jumped above Akivili! Akivili.Y=%.1f shark-cmdb.Y=%.1f", akHdr.Bounds.Y, shHdr.Bounds.Y)
+	}
+
+	// 2. Default 5-session cap: sessions 1..5 visible, 6..8 hidden behind "展开更多 (3)".
+	for _, vis := range []string{"会话 1 · 顶部架构", "会话 5 · 分支切换菜单", "展开更多 (3)"} {
+		if !tt.HasText(vis) {
+			t.Fatalf("expected %q visible under default 5-session cap, texts=%v", vis, tt.Texts())
+		}
+	}
+	for _, hidden := range []string{"会话 6 · 应默认折叠", "会话 7 · 应默认折叠", "会话 8 · 应默认折叠"} {
+		if tt.HasText(hidden) {
+			t.Fatalf("session %q should be folded behind '展开更多 (3)' by default", hidden)
+		}
+	}
+
+	// 3. Expanded -> next project spacing is clean (10px gap between last child and next project header).
+	moreBtn, okMore := tt.AccessByRole(ui.RoleButton, "展开更多 (3)")
+	if !okMore {
+		t.Fatal("missing '展开更多 (3)' button")
+	}
+	expGap := shHdr.Bounds.Y - (moreBtn.Bounds.Y + moreBtn.Bounds.H)
+	if expGap < 8 || expGap > 12 {
+		t.Fatalf("expected clean ~10px section gap after expanded project, got %.1f", expGap)
+	}
+
+	saveShotIfRequested(t, "sidebar-stable-order-5cap-light", tt.Image())
+
+	// 4. Clicking "展开更多 (3)" reveals sessions 6..8 and flips label to "收起更多".
+	if err := tt.Click("展开更多 (3)"); err != nil {
+		t.Fatalf("click 展开更多 (3): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("会话 6 · 应默认折叠") || !tt.HasText("会话 8 · 应默认折叠") || !tt.HasText("收起更多") {
+		t.Fatalf("expected all sessions expanded after clicking 展开更多 (3), texts=%v", tt.Texts())
+	}
+
+	// Clicking "收起更多" folds back to 5 sessions cleanly.
+	if err := tt.Click("收起更多"); err != nil {
+		t.Fatalf("click 收起更多: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("会话 6 · 应默认折叠") || !tt.HasText("展开更多 (3)") {
+		t.Fatalf("expected sessions folded back to 5 after clicking 收起更多")
+	}
+
+	// 5. Collapse Akivili -> consecutive collapsed/adjacent project header gap must be tight & even (~4px, NOT 14px!).
+	tt.ClickAt(akHdr.Bounds.X+akHdr.Bounds.W/2, akHdr.Bounds.Y+akHdr.Bounds.H/2)
+	tt.Frame()
+	akHdr2, _ := tt.AccessByRole(ui.RoleButton, "Akivili")
+	shHdr2, _ := tt.AccessByRole(ui.RoleButton, "shark-cmdb")
+	collapsedGap := shHdr2.Bounds.Y - (akHdr2.Bounds.Y + akHdr2.Bounds.H)
+	if collapsedGap < 2 || collapsedGap > 6 {
+		t.Fatalf("expected tight ~4px gap between collapsed project header and next project, got %.1f", collapsedGap)
+	}
+	saveShotIfRequested(t, "sidebar-collapsed-tight-gap-light", tt.Image())
+}
+
+func TestCollapsedRailGlassThemeProjectsAndSessionSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		theme      string
+		appearance string
+		wallpaper  string
+	}{
+		{name: "firefly-light", theme: "spring-missive", appearance: "light", wallpaper: wallpaperPresetRef("alpine-dusk")},
+		{name: "graphite-light", theme: "graphite", appearance: "light", wallpaper: ""},
+		{name: "nebula-dark", theme: "nebula-glass", appearance: "dark", wallpaper: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.ctx = nil
+			s.connected = true
+			s.writes = nil
+			s.snapshot.Runs = nil
+			s.snapshot.Approvals = nil
+			s.prefs.Theme = tc.theme
+			s.prefs.Appearance = tc.appearance
+			s.prefs.Wallpaper = tc.wallpaper
+			s.prefs.Language = "zh-Hans"
+			s.prefs.SidebarHidden = true
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.prefs.ReduceMotion = true
+
+			tt := ui.NewTester(s.view, 1280, 820)
+			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			settleTesterFrames(tt, 400*time.Millisecond)
+
+			img := tt.Image()
+			saveShotIfRequested(t, "rail-glass-"+tc.name, img)
+
+			// 1. Light themes must NEVER render the old black obsidian monolith pill or black settings box!
+			if tc.appearance == "light" {
+				if boardBtn, ok := tt.AccessByRole(ui.RoleButton, "Task Board"); ok {
+					// Sample background corner inside top nav glass well right beside Task Board icon.
+					px := img.RGBAAt(int(boardBtn.Bounds.X+2), int(boardBtn.Bounds.Y+2))
+					if px.R < 155 || px.G < 155 || px.B < 155 {
+						t.Fatalf("%s: collapsed rail top nav pill must be light frosted glass, not dark/black (rgba=%+v)", tc.name, px)
+					}
+				} else {
+					t.Fatalf("%s: missing Task Board button in collapsed rail", tc.name)
+				}
+				if setBtn, ok := tt.AccessByRole(ui.RoleButton, "设置"); ok {
+					px := img.RGBAAt(int(setBtn.Bounds.X+2), int(setBtn.Bounds.Y+2))
+					if px.R < 155 || px.G < 155 || px.B < 155 {
+						t.Fatalf("%s: collapsed rail settings button must be light frosted glass, not dark/black (rgba=%+v)", tc.name, px)
+					}
+				} else {
+					t.Fatalf("%s: missing Settings button in collapsed rail", tc.name)
+				}
+			}
+
+			// 2. Projects are visible on the collapsed rail in stable order.
+			akBtn, okAk := tt.AccessByRole(ui.RoleButton, "Akivili")
+			lwBtn, okLW := tt.AccessByRole(ui.RoleButton, "lobe-workbench")
+			if !okAk || !okLW {
+				t.Fatalf("%s: expected project badges on collapsed rail: Akivili=%v lobe-workbench=%v", tc.name, okAk, okLW)
+			}
+			if !(akBtn.Bounds.Y < lwBtn.Bounds.Y) {
+				t.Fatalf("%s: expected Akivili above lobe-workbench on collapsed rail: %.1f vs %.1f", tc.name, akBtn.Bounds.Y, lwBtn.Bounds.Y)
+			}
+
+			// 3. Idle sessions must NOT clutter the collapsed rail inline — only project badges show when idle!
+			if _, okIdle := tt.AccessByRole(ui.RoleButton, "修复 IPC 分片消息超时"); okIdle {
+				t.Fatalf("%s: idle session '修复 IPC 分片消息超时' must not be shown inline in collapsed rail", tc.name)
+			}
+
+			// 4. An actively working session DOES appear inline under its project for live visibility & 1-click switch!
+			var targetLiveID string
+			for _, th := range s.snapshot.Threads {
+				if th.Title == "修复 IPC 分片消息超时" {
+					targetLiveID = th.ID
+					break
+				}
+			}
+			if targetLiveID == "" {
+				t.Fatalf("%s: missing demo thread '修复 IPC 分片消息超时'", tc.name)
+			}
+			s.snapshot.Runs = []domain.Run{{
+				ID:        "run-rail-live",
+				ThreadID:  targetLiveID,
+				State:     domain.Running,
+				StartedAt: time.Now().Add(-15 * time.Second),
+			}}
+			tt.Frame()
+			saveShotIfRequested(t, "rail-glass-live-"+tc.name, tt.Image())
+			if err := tt.Click("修复 IPC 分片消息超时"); err != nil {
+				t.Fatalf("%s: expected live working session shown inline and directly clickable: %v", tc.name, err)
+			}
+			tt.Frame()
+			settleTesterFrames(tt, 250*time.Millisecond)
+			curTh, okCur := s.current()
+			if !okCur || curTh.Title != "修复 IPC 分片消息超时" {
+				t.Fatalf("%s: expected direct switch to live session '修复 IPC 分片消息超时', got %q", tc.name, curTh.Title)
+			}
+			// Clear running state so idle behavior returns cleanly (0 FPS).
+			s.snapshot.Runs = nil
+			tt.Frame()
+			if _, okIdle := tt.AccessByRole(ui.RoleButton, "修复 IPC 分片消息超时"); okIdle {
+				t.Fatalf("%s: finished session must disappear from inline rail when no longer live", tc.name)
+			}
+
+			// 5. Click another project badge ('lobe-workbench') -> opens right-side Liquid Glass Session Flyout.
+			if err := tt.Click("lobe-workbench"); err != nil {
+				t.Fatalf("%s: click lobe-workbench project badge failed: %v", tc.name, err)
+			}
+			tt.Frame()
+			settleTesterFrames(tt, 250*time.Millisecond)
+			if s.railProjectFlyoutID == "" || !tt.HasText("AGY 流式输出协议接入") {
+				t.Fatalf("%s: expected Liquid Glass session flyout for lobe-workbench showing 'AGY 流式输出协议接入', flyoutID=%q texts=%v",
+					tc.name, s.railProjectFlyoutID, tt.Texts())
+			}
+			saveShotIfRequested(t, "rail-glass-flyout-"+tc.name, tt.Image())
+
+			// 5. Click session inside flyout -> switches directly to that project & session, closes flyout!
+			if err := tt.Click("AGY 流式输出协议接入"); err != nil {
+				t.Fatalf("%s: click session in flyout failed: %v", tc.name, err)
+			}
+			tt.Frame()
+			settleTesterFrames(tt, 250*time.Millisecond)
+			curTh, okCur = s.current()
+			if !okCur || curTh.Title != "AGY 流式输出协议接入" || s.railProjectFlyoutID != "" {
+				t.Fatalf("%s: expected switched to 'AGY 流式输出协议接入' and flyout closed, got title=%q flyout=%q",
+					tc.name, curTh.Title, s.railProjectFlyoutID)
+			}
+
+			// 6. Open Akivili flyout and dismiss with Escape -> closes cleanly at 0 FPS.
+			if err := tt.Click("Akivili"); err != nil {
+				t.Fatalf("%s: click Akivili badge failed: %v", tc.name, err)
+			}
+			tt.Frame()
+			if s.railProjectFlyoutID == "" {
+				t.Fatalf("%s: expected Akivili flyout open", tc.name)
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+			settleTesterFrames(tt, 250*time.Millisecond)
+			if s.railProjectFlyoutID != "" || tt.FramePending() {
+				t.Fatalf("%s: expected Escape to close flyout at 0 FPS, flyout=%q pending=%v",
+					tc.name, s.railProjectFlyoutID, tt.FramePending())
 			}
 		})
 	}

@@ -692,23 +692,8 @@ func (s *desktop) formatPickerRowSubtitle(cm pickerCanonicalModel, rowRT string,
 	if showProvider && cm.GroupName != "" {
 		return cm.GroupName
 	}
-	caps := cm.PrimaryModel.ResolveCapabilities(rowRT)
-	parts := make([]string, 0, 3)
-	if caps.Reasoning {
-		parts = append(parts, s.tr("Reasoning"))
-	}
-	if caps.Vision {
-		parts = append(parts, s.tr("Vision"))
-	}
-	if caps.ToolCalling {
-		parts = append(parts, s.tr("Tool calling"))
-	}
-	if len(parts) > 0 {
-		return strings.Join(parts, " · ")
-	}
-	if cm.GroupName != "" {
-		return cm.GroupName
-	}
+	// Keep provider-grouped model rows clean and scannable (single line without repeating
+	// boilerplate capability tags on every row).
 	return ""
 }
 

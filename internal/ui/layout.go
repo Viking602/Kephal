@@ -107,7 +107,7 @@ func (s *desktop) view(c *ui.Context) {
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyJ) && found && !s.workbench.cliMode && s.workbench.mode == workbenchSessions {
 		s.markBottomDrawerTriggered(true, false)
-		s.toggleTerminal(t)
+		s.toggleBottomDrawer(t)
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyBackslash) && !narrow {
 		if _, wsFound := s.workspaceTarget(t, found); wsFound {
@@ -143,12 +143,14 @@ func (s *desktop) view(c *ui.Context) {
 	}
 	if browserHandlesEscape {
 		// Escape belongs to the browser controls while an overlay is active.
+	} else if s.railProjectFlyoutID != "" && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
+		s.railProjectFlyoutID = ""
 	} else if s.narrowSidebarDrawerOpen && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
 		s.markNarrowSidebarTriggered(true)
 		s.narrowSidebarDrawerOpen = false
 	} else if s.wsExpanded && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && c.Shortcut(0, ui.KeyEscape) {
 		s.wsExpanded = false
-	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topProjMenuOpen && !s.workbench.boardProjMenuOpen && !s.workbench.boardSourceMenuOpen && c.Shortcut(0, ui.KeyEscape) {
+	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topBranchMenuOpen && !s.workbench.boardProjMenuOpen && !s.workbench.boardSourceMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		switch s.workbench.mode {
 		case workbenchBoard:
 			switch {
@@ -232,6 +234,12 @@ func (s *desktop) view(c *ui.Context) {
 		s.quotaCockpitOpen = false
 	}
 
+	if !s.starting {
+		// workbench-backdrop covers 100% of the window opaquely right behind the shell;
+		// clearing c.Root()'s default theme background eliminates a hidden 5.18MP+ full-window
+		// solid Fill pass on every frame (idle, scrolling, and themeWave).
+		c.Root().Background(ui.Transparent)
+	}
 	root := ui.Column(c).Fill().TextColor(p.Text)
 	root.ObserveInput(func(ev ui.InputEvent) {
 		if ev.Button == 0 {
@@ -250,19 +258,29 @@ func (s *desktop) view(c *ui.Context) {
 			s.renderStartup(c, p)
 			return
 		}
-		ui.Box(c.Key("workbench-backdrop")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-			ZIndex(-2).IgnoreInput(true).Cache().Draw(func(pt *ui.Painter, r ui.Rect) {
-			drawThemeBackdropRounded(pt, r, p, 0)
-		})
-		s.renderThemeRevealWave(c, p, width, height)
+		s.renderWorkbenchBackdrop(c, p, width, height)
 		s.settingsOutsidePressed = false
-		if narrow {
-			s.header(c, p, t, found, true)
-			s.noticeBar(c, p)
-			s.compactLayout(c, p, t, found, resetPanels)
-		} else {
-			s.atelierShell(c, p, t, found, resetPanels)
+		shellWrap := ui.Column(c.Key("atelier-shell-root")).Fill().MinWidth(0).MinHeight(0)
+		if s.themeWave.active && !s.settings && !s.paletteOpen && !s.picker.open &&
+			!s.handoff.open && !s.reviewOpen && !s.imageViewer.open {
+			// During the 380ms circular theme reveal wave, cache the static foreground shell
+			// (clipped to window bounds so nested island caches keep exact coordinates with
+			// zero shadow-overhang shift) into a single GPU bitmap so Metal composites every
+			// wave frame in 2 draw calls (backdrop wave shader + foreground shell) instead of
+			// re-drawing 300+ fills, shadows, glyphs, and sub-islands every frame. MyGo
+			// automatically releases the temporary layer via dropGroupLayer() the frame the
+			// wave finishes (0 idle VRAM).
+			shellWrap.Clip().Cache()
 		}
+		shellWrap.Children(func() {
+			if narrow {
+				s.header(c, p, t, found, true)
+				s.noticeBar(c, p)
+				s.compactLayout(c, p, t, found, resetPanels)
+			} else {
+				s.atelierShell(c, p, t, found, resetPanels)
+			}
+		})
 		if s.settings {
 			s.settingsView(c, p, settingsNarrow)
 		}
@@ -344,43 +362,53 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 				chkKbd := s.syncBottomDrawerOpenState(chkOpen)
 				chkResized := detectHostBoundsResized(chkWrap, "checks-panel-stage")
 				availH := max(winH-56, 360)
-				chkTargetH := clampF32(availH*(1-s.prefs.TerminalSplit/100), 180, max(220, availH*0.65))
+				if bH := chkWrap.Bounds().H; bH > 200 {
+					availH = bH
+				}
+				minTopPct, maxTopPct := atelierTerminalSplitBounds(availH)
+				minTopH := float32(160)
+				maxTopH := max(minTopH, availH-180)
+				splitTopH := clampF32(s.prefs.TerminalSplit/100*availH, minTopH, maxTopH)
+				chkTargetH := clampF32(availH-splitTopH, 180, max(220, availH*0.65))
 				chkSnap := evalDrawerReveal(c, chkWrap, "classic-checks-drawer", chkOpen, chkKbd, reduceMotion, resetPanels, s.themeWave.active || chkResized, 0, chkTargetH)
 				chkDocked := chkSnap.SettledOpen || (chkOpen && chkSnap.ReduceMotion)
 				s.syncBottomDrawerSettledState(chkDocked)
+				if !chkDocked {
+					s.bottomDragActive = false
+					s.termSplitActive = false
+				}
 				chkWrap.Children(func() {
-					if chkDocked {
-						ui.SplitVerticalPercent(c.Key("terminal-split"), &s.prefs.TerminalSplit,
-							topWorkArea,
-							func() {
-								if chkSnap.Opacity < 0.999 {
-									ui.Box(c.Key("classic-term-fade")).Fill().MinHeight(0).Opacity(chkSnap.Opacity).Children(func() {
-										s.bottom(c, p, t, false)
-									})
-								} else {
-									s.bottom(c, p, t, false)
-								}
-							},
-						).Grow(1).MinHeight(0).Fill()
-					} else {
-						topWorkArea()
-						if chkSnap.Mounted && found {
-							sheet := ui.Box(c.Key("checks-anim-sheet")).Absolute().Bottom(0).Left(0).Right(0).
-								Height(chkTargetH).Background(p.PanelOpaque).ZIndex(2).
-								Shadow(0, -6, 18, 0, ui.RGBA(0, 0, 0, 0.14*chkSnap.Progress))
-							if !chkSnap.Open {
-								sheet.IgnoreInput(true)
-							}
-							if chkSnap.TranslateY != 0 {
-								sheet.Translate(0, chkSnap.TranslateY)
-							}
-							if chkSnap.Opacity < 0.999 {
-								sheet.Opacity(chkSnap.Opacity)
-							}
-							sheet.Children(func() {
-								s.bottom(c, p, t, false)
-							})
+					s.bottomDrawerInFlight = chkSnap.InFlight && !chkSnap.ReduceMotion
+					ui.Column(c.Key("classic-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip().Children(topWorkArea)
+					s.bottomDrawerInFlight = false
+					if chkSnap.Mounted && found {
+						liveH := chkTargetH
+						if !chkSnap.ReduceMotion && !chkDocked {
+							liveH = chkTargetH * chkSnap.Progress
 						}
+						if liveH < 0 {
+							liveH = 0
+						}
+						slot := ui.Box(c.Key("classic-gitlog-slot")).FillWidth().MinWidth(0).MinHeight(0).
+							Height(liveH).Shrink(0).Clip()
+						if !chkSnap.Open {
+							slot.IgnoreInput(true)
+						}
+						if chkSnap.Opacity < 0.999 {
+							slot.Opacity(chkSnap.Opacity)
+						}
+						slot.Children(func() {
+							inner := ui.Box(c.Key("classic-gitlog-inner")).Absolute().Top(0).Left(0).Right(0).
+								Height(chkTargetH).MinWidth(0).Clip()
+							inner.Children(func() {
+								s.bottomDrawerAvailW = chkWrap.Bounds().W
+								s.bottom(c, p, t, false)
+								s.bottomDrawerAvailW = 0
+							})
+							if chkDocked {
+								s.atelierBottomResizeHandle(c, p, availH-chkTargetH, availH, minTopH, maxTopH, minTopPct, maxTopPct)
+							}
+						})
 					}
 				})
 			}
@@ -559,9 +587,9 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 				}
 				dockSlot.Children(func() {
 					if showBottomToggle {
-						checksBtn := headerToggle("show-checks", s.tr("Toggle terminal drawer"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
+						checksBtn := headerToggle("show-checks", s.tr("Toggle Git log"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
 							s.markBottomDrawerTriggered(btn.FocusVisible(), true)
-							s.toggleTerminal(t)
+							s.toggleBottomDrawer(t)
 						})
 						s.consumeBottomDrawerRestoreTrigger(checksBtn)
 					}
@@ -1530,7 +1558,7 @@ func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread
 	open := query != "" || !s.prefs.SettledCollapsed
 	reduceMotion := s.reduceMotion(c)
 	sec := ui.Column(c.Key("settled-section")).Shrink(0).FillWidth().
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle.Alpha(0.65)).
+		BorderWidth(1, 0, 0, 0).BorderColor(sidebarSectionDividerColor(p)).
 		Padding(5, 8, 5, 8)
 	prog := s.animatedDisclosureProgress(sec, "settled-fold", open, reduceMotion)
 	sec.Children(func() {
@@ -2078,8 +2106,8 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 				},
 			},
 			paletteEntry{
-				id: "cmd:terminal", title: s.tr("Toggle terminal drawer"), group: s.tr("Commands"),
-				hotkey: "mod+j", icon: kubai.Terminal(), run: func() { s.toggleTerminal(t) },
+				id: "cmd:git-log", title: s.tr("Toggle Git log"), group: s.tr("Commands"),
+				hotkey: "mod+j", icon: kubai.GitBranch(), run: func() { s.toggleBottomDrawer(t) },
 			},
 		)
 	}

@@ -84,7 +84,7 @@ func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []d
 	zh := s.isZH()
 	pendingApprovals := 0
 	for _, a := range s.snapshot.Approvals {
-		if a.ThreadID == t.ID && a.Decision == "" {
+		if a.ThreadID == t.ID && a.Decision == "" && !isNonBlockingUserInputApproval(a) {
 			pendingApprovals++
 		}
 	}

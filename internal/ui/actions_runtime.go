@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -179,6 +180,7 @@ func (s *desktop) openSettings(tab int, rt string) {
 		s.loadSettings()
 		if s.settingsTab == 4 {
 			s.loadUsageStats()
+			s.hydrateCachedQuota("")
 		}
 		if s.settingsTab == 7 {
 			s.loadComputerStatus(false)
@@ -186,7 +188,7 @@ func (s *desktop) openSettings(tab int, rt string) {
 		if s.settingsTab == 9 {
 			s.loadCLITerminalConfig(false)
 		}
-		if s.settingsTab == 1 || s.settingsTab == 4 || len(s.probes) == 0 {
+		if s.settingsTab == 1 || len(s.probes) == 0 {
 			s.probe()
 		}
 	}
@@ -220,6 +222,166 @@ func (s *desktop) anyInstallRunning() bool {
 	return false
 }
 
+type pendingRuntimeProbe struct {
+	force       bool
+	manualQuota bool
+	coldStart   bool
+}
+
+func (s *desktop) bumpRuntimeProbeGen(rt string) {
+	if s.probeGenRT == nil {
+		s.probeGenRT = make(map[string]uint64)
+	}
+	s.probeGenRT[rt]++
+}
+
+// reconcileInstalledProbe immediately applies version/path metadata reported by a
+// completed install/update job so that agent's UI updates in the same frame without
+// waiting for other concurrent jobs or an async probe round-trip.
+func (s *desktop) reconcileInstalledProbe(rt string, job app.InstallJob) {
+	if job.State != app.InstallSucceeded {
+		return
+	}
+	if s.probes == nil {
+		s.probes = make(map[string]agent.Info)
+	}
+	info := s.probes[rt]
+	if info.Name == "" {
+		info.Name = runtimeName(rt)
+	}
+	if job.BinaryPath != "" {
+		info.Path = job.BinaryPath
+		info.Available = true
+	}
+	if job.Version != "" {
+		info.Version = job.Version
+		info.Available = true
+		if info.LatestVersion != "" {
+			info.UpdateAvailable = agent.IsNewerVersion(job.Version, info.LatestVersion)
+		} else {
+			info.UpdateAvailable = false
+		}
+	}
+	s.probes[rt] = info
+}
+
+func (s *desktop) probeIsStaleForInstallJob(rt string, job app.InstallJob) bool {
+	if job.State != app.InstallSucceeded {
+		return false
+	}
+	cur, ok := s.probes[rt]
+	if !ok || !cur.Available {
+		return job.BinaryPath != "" || job.Version != ""
+	}
+	if job.Version != "" {
+		if curVer, jobVer := shortVersionLabel(cur.Version), shortVersionLabel(job.Version); curVer != jobVer && agent.IsNewerVersion(cur.Version, job.Version) {
+			return true
+		}
+		if cur.UpdateAvailable && cur.LatestVersion != "" && !agent.IsNewerVersion(job.Version, cur.LatestVersion) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *desktop) applyInstallStatus(status app.InstallStatusResponse) {
+	s.ensureSettingsInit()
+	if len(status.Options) > 0 {
+		s.installOptions = status.Options
+	}
+	prevJobs := s.installJobs
+	nextJobs := make(map[string]app.InstallJob, len(status.Jobs)+len(s.installStartPending))
+	for rtID, job := range status.Jobs {
+		nextJobs[rtID] = job
+	}
+	// Preserve optimistic running entries while their start RPC is still in flight
+	// so a concurrent poll tick never flashes back to an older completed job.
+	for rtID := range s.installStartPending {
+		if prev, ok := prevJobs[rtID]; ok && prev.State == app.InstallRunning {
+			if srv, hasSrv := nextJobs[rtID]; !hasSrv || srv.State != app.InstallRunning {
+				nextJobs[rtID] = prev
+			}
+		}
+	}
+	s.installJobs = nextJobs
+
+	var (
+		refreshCached []string
+		refreshForced []string
+	)
+	for rtID, job := range nextJobs {
+		if s.installStartPending[rtID] {
+			continue
+		}
+		prev, hadPrev := prevJobs[rtID]
+		transitioned := hadPrev && prev.State == app.InstallRunning && job.State != app.InstallRunning
+		if transitioned {
+			switch job.State {
+			case app.InstallSucceeded:
+				if job.Action == "update" {
+					s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("updated successfully")))
+				} else {
+					s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("installed successfully")))
+				}
+			case app.InstallFailed:
+				verb := s.tr("installation failed")
+				if job.Action == "update" {
+					verb = s.tr("update failed")
+				}
+				msg := fmt.Sprintf("%s %s", runtimeName(rtID), verb)
+				if job.Message != "" {
+					msg += ": " + job.Message
+				}
+				s.pushErrorToast(msg)
+			case app.InstallCancelled:
+				verb := s.tr("installation cancelled")
+				if job.Action == "update" {
+					verb = s.tr("update cancelled")
+				}
+				s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), verb))
+			}
+		}
+
+		needsSync := transitioned
+		if !needsSync && job.State == app.InstallSucceeded {
+			syncedAt, alreadySynced := s.installProbeSynced[rtID]
+			if (!alreadySynced || (!job.FinishedAt.IsZero() && !syncedAt.Equal(job.FinishedAt))) && s.probeIsStaleForInstallJob(rtID, job) {
+				needsSync = true
+			}
+		}
+		if !needsSync {
+			continue
+		}
+		if s.installProbeSynced == nil {
+			s.installProbeSynced = make(map[string]time.Time)
+		}
+		if !job.FinishedAt.IsZero() {
+			s.installProbeSynced[rtID] = job.FinishedAt
+		} else {
+			s.installProbeSynced[rtID] = time.Now().UTC()
+		}
+		// Invalidate any stale in-flight probe for this runtime and immediately refresh
+		// ONLY the completed runtime without waiting for other concurrent updates.
+		s.bumpRuntimeProbeGen(rtID)
+		if job.State == app.InstallSucceeded {
+			s.reconcileInstalledProbe(rtID, job)
+		}
+		if job.Version == "" {
+			refreshForced = append(refreshForced, rtID)
+		} else {
+			refreshCached = append(refreshCached, rtID)
+		}
+	}
+	slices.Sort(refreshCached)
+	slices.Sort(refreshForced)
+	if len(refreshCached) > 0 {
+		s.probeRuntimesWithQueue(refreshCached, false, false, false, true)
+	}
+	if len(refreshForced) > 0 {
+		s.probeRuntimesWithQueue(refreshForced, true, false, false, true)
+	}
+}
+
 func (s *desktop) loadInstallStatus() {
 	if s.ctx == nil {
 		return
@@ -242,14 +404,9 @@ func (s *desktop) loadInstallStatus() {
 			if !hasStatus {
 				return
 			}
-			s.ensureSettingsInit()
-			wasRunning := s.anyInstallRunning()
-			s.installJobs = status.Jobs
-			nowRunning := s.anyInstallRunning()
-			if nowRunning {
+			s.applyInstallStatus(status)
+			if s.anyInstallRunning() {
 				s.ensureInstallPoll()
-			} else if wasRunning {
-				s.probeForce()
 			}
 		})
 	}()
@@ -261,7 +418,13 @@ func (s *desktop) ensureInstallPoll() {
 	}
 	s.installPolling = true
 	go func() {
-		defer s.post(func() { s.installPolling = false })
+		exitedCleanly := false
+		defer s.post(func() {
+			s.installPolling = false
+			if exitedCleanly && s.anyInstallRunning() {
+				s.ensureInstallPoll()
+			}
+		})
 		ticker := time.NewTicker(450 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -282,37 +445,10 @@ func (s *desktop) ensureInstallPoll() {
 					}
 				}
 				s.post(func() {
-					s.ensureSettingsInit()
-					prevJobs := s.installJobs
-					s.installJobs = status.Jobs
-					if len(status.Options) > 0 {
-						s.installOptions = status.Options
-					}
-					for rtID, job := range status.Jobs {
-						if prev, ok := prevJobs[rtID]; ok && prev.State == app.InstallRunning && job.State != app.InstallRunning {
-							switch job.State {
-							case app.InstallSucceeded:
-								if job.Action == "update" {
-									s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("updated successfully")))
-								} else {
-									s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("installed successfully")))
-								}
-							case app.InstallFailed:
-								msg := fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("installation failed"))
-								if job.Message != "" {
-									msg += ": " + job.Message
-								}
-								s.pushErrorToast(msg)
-							case app.InstallCancelled:
-								s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("installation cancelled")))
-							}
-						}
-					}
-					if !running {
-						s.probeForce()
-					}
+					s.applyInstallStatus(status)
 				})
 				if !running {
+					exitedCleanly = true
 					return
 				}
 			}
@@ -347,8 +483,13 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 	if s.writes == nil {
 		return
 	}
+	if s.installStartPending == nil {
+		s.installStartPending = make(map[string]bool)
+	}
+	s.installStartPending[rt] = true
 	var job app.InstallJob
 	s.callQuiet("runtime.install", app.InstallParams{Runtime: rt, Method: method, Update: update}, &job, func(err error) {
+		delete(s.installStartPending, rt)
 		if err != nil {
 			s.installJobs[rt] = app.InstallJob{
 				Runtime: rt,
@@ -358,6 +499,15 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 				Message: err.Error(),
 			}
 			s.pushErrorToast(err.Error())
+			return
+		}
+		if job.State != app.InstallRunning {
+			jobs := maps.Clone(s.installJobs)
+			if jobs == nil {
+				jobs = make(map[string]app.InstallJob)
+			}
+			jobs[rt] = job
+			s.applyInstallStatus(app.InstallStatusResponse{Jobs: jobs})
 			return
 		}
 		s.installJobs[rt] = job
@@ -398,6 +548,56 @@ func (s *desktop) anyAuthRunning() bool {
 	return false
 }
 
+func (s *desktop) applyAuthStatus(status app.AuthStatusResponse) {
+	s.ensureSettingsInit()
+	prevJobs := s.authJobs
+	nextJobs := make(map[string]app.AuthJob, len(status.Jobs)+len(s.authStartPending))
+	for rtID, job := range status.Jobs {
+		nextJobs[rtID] = job
+	}
+	for rtID := range s.authStartPending {
+		if prev, ok := prevJobs[rtID]; ok && prev.State == app.AuthRunning {
+			if srv, hasSrv := nextJobs[rtID]; !hasSrv || srv.State != app.AuthRunning {
+				nextJobs[rtID] = prev
+			}
+		}
+	}
+	s.authJobs = nextJobs
+
+	var finishedRTs []string
+	for rtID, job := range nextJobs {
+		if s.authStartPending[rtID] {
+			continue
+		}
+		if prev, ok := prevJobs[rtID]; ok && prev.State == app.AuthRunning && job.State != app.AuthRunning {
+			switch job.State {
+			case app.AuthSucceeded:
+				if job.Action == "logout" {
+					s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("signed out")))
+				} else if job.Account != nil && job.Account.Email != "" {
+					s.pushSaveToast(fmt.Sprintf("%s %s (%s)", runtimeName(rtID), s.tr("signed in"), job.Account.Email))
+				} else {
+					s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("signed in")))
+				}
+			case app.AuthFailed:
+				msg := fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("sign-in failed"))
+				if job.Message != "" {
+					msg += ": " + job.Message
+				}
+				s.pushErrorToast(msg)
+			case app.AuthCancelled:
+				s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("sign-in cancelled")))
+			}
+			s.bumpRuntimeProbeGen(rtID)
+			finishedRTs = append(finishedRTs, rtID)
+		}
+	}
+	if len(finishedRTs) > 0 {
+		slices.Sort(finishedRTs)
+		s.probeRuntimesWithQueue(finishedRTs, true, true, false, true)
+	}
+}
+
 func (s *desktop) loadAuthStatus() {
 	if s.ctx == nil || !s.connected {
 		return
@@ -408,14 +608,9 @@ func (s *desktop) loadAuthStatus() {
 			return
 		}
 		s.post(func() {
-			s.ensureSettingsInit()
-			wasRunning := s.anyAuthRunning()
-			s.authJobs = status.Jobs
-			nowRunning := s.anyAuthRunning()
-			if nowRunning {
+			s.applyAuthStatus(status)
+			if s.anyAuthRunning() {
 				s.ensureAuthPoll()
-			} else if wasRunning {
-				s.probeForceQuota()
 			}
 		})
 	}()
@@ -427,7 +622,13 @@ func (s *desktop) ensureAuthPoll() {
 	}
 	s.authPolling = true
 	go func() {
-		defer s.post(func() { s.authPolling = false })
+		exitedCleanly := false
+		defer s.post(func() {
+			s.authPolling = false
+			if exitedCleanly && s.anyAuthRunning() {
+				s.ensureAuthPoll()
+			}
+		})
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -447,36 +648,10 @@ func (s *desktop) ensureAuthPoll() {
 					}
 				}
 				s.post(func() {
-					s.ensureSettingsInit()
-					prevJobs := s.authJobs
-					s.authJobs = status.Jobs
-					for rtID, job := range status.Jobs {
-						if prev, ok := prevJobs[rtID]; ok && prev.State == app.AuthRunning && job.State != app.AuthRunning {
-							switch job.State {
-							case app.AuthSucceeded:
-								if job.Action == "logout" {
-									s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("signed out")))
-								} else if job.Account != nil && job.Account.Email != "" {
-									s.pushSaveToast(fmt.Sprintf("%s %s (%s)", runtimeName(rtID), s.tr("signed in"), job.Account.Email))
-								} else {
-									s.pushSaveToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("signed in")))
-								}
-							case app.AuthFailed:
-								msg := fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("sign-in failed"))
-								if job.Message != "" {
-									msg += ": " + job.Message
-								}
-								s.pushErrorToast(msg)
-							case app.AuthCancelled:
-								s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rtID), s.tr("sign-in cancelled")))
-							}
-						}
-					}
-					if !running {
-						s.probeForceQuota()
-					}
+					s.applyAuthStatus(status)
 				})
 				if !running {
+					exitedCleanly = true
 					return
 				}
 			}
@@ -504,8 +679,13 @@ func (s *desktop) startRuntimeAuthLogin(rt string) {
 	if s.writes == nil {
 		return
 	}
+	if s.authStartPending == nil {
+		s.authStartPending = make(map[string]bool)
+	}
+	s.authStartPending[rt] = true
 	var job app.AuthJob
 	s.callQuiet("runtime.auth.login", app.AuthLoginParams{Runtime: rt}, &job, func(err error) {
+		delete(s.authStartPending, rt)
 		if err != nil {
 			s.authJobs[rt] = app.AuthJob{
 				Runtime: rt,
@@ -514,6 +694,15 @@ func (s *desktop) startRuntimeAuthLogin(rt string) {
 				Message: err.Error(),
 			}
 			s.pushErrorToast(err.Error())
+			return
+		}
+		if job.State != app.AuthRunning {
+			jobs := maps.Clone(s.authJobs)
+			if jobs == nil {
+				jobs = make(map[string]app.AuthJob)
+			}
+			jobs[rt] = job
+			s.applyAuthStatus(app.AuthStatusResponse{Jobs: jobs})
 			return
 		}
 		s.authJobs[rt] = job
@@ -540,8 +729,13 @@ func (s *desktop) startRuntimeAuthLogout(rt string) {
 	if s.writes == nil {
 		return
 	}
+	if s.authStartPending == nil {
+		s.authStartPending = make(map[string]bool)
+	}
+	s.authStartPending[rt] = true
 	var job app.AuthJob
 	s.callQuiet("runtime.auth.logout", app.AuthLoginParams{Runtime: rt}, &job, func(err error) {
+		delete(s.authStartPending, rt)
 		if err != nil {
 			s.authJobs[rt] = app.AuthJob{
 				Runtime: rt,
@@ -550,6 +744,15 @@ func (s *desktop) startRuntimeAuthLogout(rt string) {
 				Message: err.Error(),
 			}
 			s.pushErrorToast(err.Error())
+			return
+		}
+		if job.State != app.AuthRunning {
+			jobs := maps.Clone(s.authJobs)
+			if jobs == nil {
+				jobs = make(map[string]app.AuthJob)
+			}
+			jobs[rt] = job
+			s.applyAuthStatus(app.AuthStatusResponse{Jobs: jobs})
 			return
 		}
 		s.authJobs[rt] = job
@@ -1213,6 +1416,10 @@ func (s *desktop) probeRuntimesWith(runtimeIDs []string, force bool) {
 }
 
 func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, coldStart bool) {
+	s.probeRuntimesWithQueue(runtimeIDs, force, manualQuota, coldStart, force || manualQuota)
+}
+
+func (s *desktop) probeRuntimesWithQueue(runtimeIDs []string, force, manualQuota, coldStart, queueIfBusy bool) {
 	if s.ctx == nil || len(runtimeIDs) == 0 {
 		return
 	}
@@ -1249,6 +1456,7 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, col
 		gotBuckets int
 		firstErr   string
 		firstNote  string
+		hadFresh   bool
 	}
 	var batch *manualBatchState
 	if manualQuota {
@@ -1260,10 +1468,28 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, col
 	launched := false
 	for _, rt := range runtimeIDs {
 		rt := rt
-		if rt == "" || s.probingRT[rt] {
+		if rt == "" {
+			continue
+		}
+		if s.probingRT[rt] {
+			if queueIfBusy {
+				if s.pendingProbeRT == nil {
+					s.pendingProbeRT = make(map[string]pendingRuntimeProbe)
+				}
+				cur := s.pendingProbeRT[rt]
+				cur.force = cur.force || force
+				cur.manualQuota = cur.manualQuota || manualQuota
+				if !cur.force && !cur.manualQuota {
+					cur.coldStart = cur.coldStart || coldStart
+				} else {
+					cur.coldStart = false
+				}
+				s.pendingProbeRT[rt] = cur
+			}
 			continue
 		}
 		s.probingRT[rt] = true
+		gen := s.probeGenRT[rt]
 		launched = true
 		if batch != nil {
 			batch.remaining++
@@ -1273,8 +1499,8 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, col
 			err := s.client.Call(s.ctx, "probe", "", app.ProbeParams{Runtime: rt, Force: force, ManualQuota: manualQuota, ColdStart: coldStart}, &data)
 			s.post(func() {
 				delete(s.probingRT, rt)
-				s.probing = len(s.probingRT) > 0
-				if err == nil {
+				stale := s.probeGenRT != nil && s.probeGenRT[rt] != gen
+				if err == nil && !stale {
 					if s.probes == nil {
 						s.probes = make(map[string]agent.Info, len(rts))
 					}
@@ -1297,20 +1523,28 @@ func (s *desktop) probeRuntimesOpts(runtimeIDs []string, force, manualQuota, col
 						}
 					}
 				}
+				if pending, ok := s.pendingProbeRT[rt]; ok {
+					delete(s.pendingProbeRT, rt)
+					s.probeRuntimesWithQueue([]string{rt}, pending.force, pending.manualQuota, pending.coldStart, true)
+				}
+				s.probing = len(s.probingRT) > 0
 				if batch != nil {
-					if err != nil {
-						if batch.firstErr == "" {
-							batch.firstErr = err.Error()
-						}
-					} else if info, ok := data[rt]; ok {
-						if info.Quota != nil && len(info.Quota.Buckets) > 0 {
-							batch.gotBuckets++
-						} else if info.Quota != nil && strings.TrimSpace(info.Quota.Note) != "" && batch.firstNote == "" {
-							batch.firstNote = s.tr(info.Quota.Note)
+					if !stale {
+						batch.hadFresh = true
+						if err != nil {
+							if batch.firstErr == "" {
+								batch.firstErr = err.Error()
+							}
+						} else if info, ok := data[rt]; ok {
+							if info.Quota != nil && len(info.Quota.Buckets) > 0 {
+								batch.gotBuckets++
+							} else if info.Quota != nil && strings.TrimSpace(info.Quota.Note) != "" && batch.firstNote == "" {
+								batch.firstNote = s.tr(info.Quota.Note)
+							}
 						}
 					}
 					batch.remaining--
-					if batch.remaining <= 0 {
+					if batch.remaining <= 0 && batch.hadFresh {
 						switch {
 						case batch.gotBuckets > 0:
 							if batch.singleRT != "" {

@@ -14,13 +14,12 @@ import (
 )
 
 func TestSessionTerminalCloseButtons(t *testing.T) {
-	for _, label := range []string{"Close tab", "Close terminal and workspace", "Close terminal"} {
+	for _, label := range []string{"Close tab", "Close terminal and workspace"} {
 		t.Run(label, func(t *testing.T) {
 			s := demoDesktop()
 			s.prefs.Language = "en"
-			s.prefs.BottomTab = 1
-			s.prefs.ShowChecks = label == "Close terminal"
-			s.prefs.ShowWorkspace = !s.prefs.ShowChecks
+			s.prefs.ShowChecks = false
+			s.prefs.ShowWorkspace = true
 			s.page = wsPageTerminal
 			s.wsOpenTabs = []int{wsPageTerminal}
 			thread, ok := s.current()
@@ -35,17 +34,13 @@ func TestSessionTerminalCloseButtons(t *testing.T) {
 				p := resolvePalette("spring-missive", false, c.Preferences())
 				if s.prefs.ShowWorkspace {
 					s.workspace(c, p, thread, false)
-				} else if s.prefs.ShowChecks {
-					s.bottom(c, p, thread, false)
 				}
 			}, 680, 420)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			if s.prefs.ShowWorkspace {
-				s.toggleWorkspacePanel()
-				s.toggleWorkspacePanel()
-				if pv.terminal == nil || viewCtx.Err() != nil {
-					t.Fatal("toggling workspace visibility closed the terminal")
-				}
+			s.toggleWorkspacePanel()
+			s.toggleWorkspacePanel()
+			if pv.terminal == nil || viewCtx.Err() != nil {
+				t.Fatal("toggling workspace visibility closed the terminal")
 			}
 			if err := tt.Click(label); err != nil {
 				t.Fatal(err)
@@ -53,7 +48,7 @@ func TestSessionTerminalCloseButtons(t *testing.T) {
 			if pv.terminal != nil || viewCtx.Err() == nil {
 				t.Fatal("the close button left the terminal attached")
 			}
-			if label != "Close terminal" && slices.Contains(s.wsOpenTabs, wsPageTerminal) {
+			if slices.Contains(s.wsOpenTabs, wsPageTerminal) {
 				t.Fatal("the closed workspace tab is still in the tab strip")
 			}
 			if label == "Close terminal and workspace" && s.prefs.ShowWorkspace {

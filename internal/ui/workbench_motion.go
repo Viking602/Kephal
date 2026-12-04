@@ -241,7 +241,11 @@ func (s *desktop) attachCLISidebarSelectionGlide(listCol ui.Element, p palette, 
 	}
 
 	activeRect, hasRowRect := s.workbench.cliTabRects[selectedID]
-	hasListRect := s.workbench.cliListRect.W > 40 && s.workbench.cliListRect.H > 10
+	listRect := listCol.LayoutBounds()
+	if listRect.W <= 40 || listRect.H <= 10 {
+		listRect = s.workbench.cliListRect
+	}
+	hasListRect := listRect.W > 40 && listRect.H > 10
 	hasTarget := hasActiveTab && hasRowRect && hasListRect && activeRect.H > 10
 	instant := reduceMotion || p.Transition.Duration < 0 || s.themeWave.active
 
@@ -256,7 +260,7 @@ func (s *desktop) attachCLISidebarSelectionGlide(listCol ui.Element, p palette, 
 
 	var animY, animH, animAlpha float32
 	if hasTarget {
-		relY := activeRect.Y - s.workbench.cliListRect.Y
+		relY := activeRect.Y - listRect.Y
 		relH := activeRect.H
 		if instant || !st.tracked {
 			animY = listCol.Jump("cli-sel-y", relY)
@@ -303,12 +307,15 @@ func (s *desktop) attachCLISidebarSelectionGlide(listCol ui.Element, p palette, 
 		if op <= 0.01 || animH <= 10 {
 			return
 		}
+		if animY < 0 || animY+animH > r.H+2 {
+			return
+		}
 		pillW := max(float32(0), r.W-16)
 		if pillW <= 20 {
 			return
 		}
 		pillR := ui.Rect{X: r.X + 8, Y: r.Y + animY, W: pillW, H: animH}
-		paintLiquidActivePill(pt, pillR, 11, p, op)
+		paintLiquidActivePill(pt, pillR, radiusControl, p, op)
 	})
 
 	_ = chrome

@@ -245,3 +245,151 @@ func TestNotificationOverflowIsScopedToItsSubscription(t *testing.T) {
 		t.Fatalf("other session lost its notification: got %+v, %v", got, err)
 	}
 }
+
+func TestDimTodoWriteEmitsCanonicalPlanWithoutToolPollution(t *testing.T) {
+	srv := startMockDimServer(t, "todo-plan", 4)
+	const sessionID, branchID = "todo-session", "main"
+	srv.onCall = func(conn net.Conn, id json.RawMessage, method string, params map[string]any, send func(string, any)) {
+		switch method {
+		case "session.create":
+			srv.replyOK(conn, id, map[string]any{"sessionId": sessionID})
+		case "session.submit":
+			srv.replyOK(conn, id, map[string]any{"event": map[string]any{"id": "todo-input"}})
+			sendTestTurnStart(send, sessionID, branchID, "todo-turn", "todo-input")
+
+			// 1. Streaming progress arguments for todo_write
+			send("session.model.progress", map[string]any{
+				"sessionId": sessionID, "branchId": branchID, "turnId": "todo-turn", "requestId": "req-1",
+				"tools": []any{map[string]any{
+					"callId":    "call-todo-1",
+					"name":      "todo_write",
+					"arguments": `{"todos":[{"id":"1","content":"Audit DimAgent events","status":"in_progress","priority":"high"},{"id":"2","content":"Add unit tests","status":"pending"}]}`,
+				}},
+			})
+			// 2. Committed tool-use-start, tool-call, and tool-completed with DimAgent's `items` key in structuredContent
+			sendTestTimeline(send, sessionID, branchID, "ev-use-start", 102, "step/tool-use-start", map[string]any{
+				"turn_id": "todo-turn", "request_id": "req-1", "call_id": "call-todo-1", "name": "todo_write",
+			})
+			sendTestTimeline(send, sessionID, branchID, "ev-tool-call", 103, "step/tool-call", map[string]any{
+				"turn_id": "todo-turn", "request_id": "req-1",
+				"calls": []any{map[string]any{
+					"id": "call-todo-1", "name": "todo_write",
+					"input": map[string]any{
+						"todos": []any{
+							map[string]any{"id": "1", "content": "Audit DimAgent events", "status": "in_progress", "priority": "high"},
+							map[string]any{"id": "2", "content": "Add unit tests", "status": "pending"},
+						},
+					},
+				}},
+			})
+			sendTestTimeline(send, sessionID, branchID, "ev-tool-done", 104, "step/tool-completed", map[string]any{
+				"turn_id": "todo-turn", "request_id": "req-1", "call_id": "call-todo-1",
+				"result": map[string]any{
+					"structuredContent": map[string]any{
+						"items": []any{
+							map[string]any{"id": "1", "content": "Audit DimAgent events", "status": "completed", "priority": "high"},
+							map[string]any{"id": "2", "content": "Add unit tests", "status": "in_progress", "priority": "medium"},
+						},
+					},
+				},
+			})
+
+			// 3. Regular tool call must still emit Kind="tool"
+			sendTestTimeline(send, sessionID, branchID, "ev-read-call", 105, "step/tool-call", map[string]any{
+				"turn_id": "todo-turn", "request_id": "req-2",
+				"calls": []any{map[string]any{
+					"id": "call-read-1", "name": "read_file",
+					"input": map[string]any{"path": "internal/runtime/dim/turn.go"},
+				}},
+			})
+			sendTestTimeline(send, sessionID, branchID, "ev-read-done", 106, "step/tool-completed", map[string]any{
+				"turn_id": "todo-turn", "request_id": "req-2", "call_id": "call-read-1",
+				"result": map[string]any{"content": "package dim"},
+			})
+
+			// 4. Namespaced plugin:TodoWrite completing all steps via step/tool-result
+			sendTestTimeline(send, sessionID, branchID, "ev-todo2-call", 107, "step/tool-call", map[string]any{
+				"turn_id": "todo-turn", "request_id": "req-3",
+				"calls": []any{map[string]any{
+					"id": "call-todo-2", "name": "plugin:TodoWrite",
+					"input": map[string]any{
+						"items": []any{
+							map[string]any{"id": "1", "content": "Audit DimAgent events", "status": "completed", "priority": "high"},
+							map[string]any{"id": "2", "content": "Add unit tests", "status": "completed", "priority": "medium"},
+						},
+					},
+				}},
+			})
+			sendTestTimeline(send, sessionID, branchID, "ev-todo2-res", 108, "step/tool-result", map[string]any{
+				"turn_id": "todo-turn", "request_id": "req-3",
+				"results": []any{map[string]any{
+					"call_id": "call-todo-2",
+					"result":  map[string]any{"content": "updated"},
+				}},
+			})
+
+			sendTestTimeline(send, sessionID, branchID, "ev-end", 109, "turn/end", map[string]any{
+				"turn_id": "todo-turn", "status": "completed",
+			})
+		default:
+			srv.replyOK(conn, id, map[string]any{})
+		}
+	}
+
+	ad := NewAdapter("")
+	ad.EndpointOverride = srv.endpoint
+	defer ad.Close()
+	ctx, cancel := context.WithTimeout(agent.WithDataDir(context.Background(), t.TempDir()), 5*time.Second)
+	defer cancel()
+	sink := &mockSink{}
+	out := ad.Execute(ctx, agent.Spec{
+		Thread: domain.Thread{Runtime: "dim"},
+		Run:    domain.Run{Input: "update plan"},
+	}, sink, nil)
+	if out.State != domain.Completed {
+		t.Fatalf("expected completed turn, got %+v", out)
+	}
+
+	var plans []agent.Update
+	var toolTitles []string
+	for _, u := range sink.updates {
+		switch u.Kind {
+		case "plan":
+			plans = append(plans, u)
+		case "tool":
+			toolTitles = append(toolTitles, u.Title)
+		}
+	}
+	if len(plans) < 3 {
+		t.Fatalf("expected >= 3 dim-plan updates across progress/call/completed/namespaced calls, got %d: %+v", len(plans), plans)
+	}
+	for _, p := range plans {
+		if p.ID != "dim-plan" || p.Title != "Plan" {
+			t.Fatalf("unexpected dim plan update metadata: %+v", p)
+		}
+	}
+	if plans[0].Status != "inProgress" {
+		t.Fatalf("expected initial plan status inProgress, got %q", plans[0].Status)
+	}
+	last := plans[len(plans)-1]
+	if last.Status != "completed" {
+		t.Fatalf("expected final plan status completed, got %q (%s)", last.Status, last.Text)
+	}
+	var payload struct {
+		Steps []agent.PlanStep `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(last.Text), &payload); err != nil {
+		t.Fatalf("unmarshal final plan payload: %v", err)
+	}
+	if len(payload.Steps) != 2 || payload.Steps[0].Priority != "high" || payload.Steps[0].Status != "completed" || payload.Steps[1].Status != "completed" {
+		t.Fatalf("unexpected decoded DimAgent plan steps: %+v", payload.Steps)
+	}
+	for _, title := range toolTitles {
+		if agent.IsPlanToolName(title) {
+			t.Fatalf("todo tool %q should not leak into Kind=tool timeline rows: %v", title, toolTitles)
+		}
+	}
+	if !slices.Contains(toolTitles, "read_file") {
+		t.Fatalf("expected regular read_file tool to still emit Kind=tool, got %v", toolTitles)
+	}
+}

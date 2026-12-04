@@ -639,23 +639,41 @@ type sidebarProjectGroup struct {
 // groupSidebarThreadsByProject groups all active sessions cleanly under their Project
 // folder (keeping running sessions in-place at the top of their own project folder
 // instead of pulling them out into a separate orphan box).
+// Project folder order follows sortedVisibleProjects() (pinned first, then stable name/path
+// order) so lower projects never jump to position #1 when starting a new or running session.
 func (s *desktop) groupSidebarThreadsByProject(threads []domain.Thread) (live []domain.Thread, groups []sidebarProjectGroup) {
-	idxByProj := make(map[string]int)
+	visible := s.sortedVisibleProjects()
+	slots := make([]sidebarProjectGroup, 0, len(visible))
+	idxByProj := make(map[string]int, len(visible))
+	for _, pr := range visible {
+		pid := strings.TrimSpace(pr.ID)
+		if pid == "" {
+			continue
+		}
+		if _, dup := idxByProj[pid]; dup {
+			continue
+		}
+		idxByProj[pid] = len(slots)
+		slots = append(slots, sidebarProjectGroup{
+			projectID: pid,
+			project:   pr,
+		})
+	}
 	addToProj := func(th domain.Thread, isLive bool) {
 		pid := strings.TrimSpace(th.ProjectID)
 		idx, ok := idxByProj[pid]
 		if !ok {
-			idx = len(groups)
+			idx = len(slots)
 			idxByProj[pid] = idx
-			groups = append(groups, sidebarProjectGroup{
+			slots = append(slots, sidebarProjectGroup{
 				projectID: pid,
 				project:   s.projectFor(pid),
 			})
 		}
 		if isLive {
-			groups[idx].liveCount++
+			slots[idx].liveCount++
 		}
-		groups[idx].threads = append(groups[idx].threads, th)
+		slots[idx].threads = append(slots[idx].threads, th)
 	}
 	for _, th := range threads {
 		if s.threadIsLive(th) {
@@ -666,6 +684,12 @@ func (s *desktop) groupSidebarThreadsByProject(threads []domain.Thread) (live []
 	for _, th := range threads {
 		if !s.threadIsLive(th) {
 			addToProj(th, false)
+		}
+	}
+	groups = make([]sidebarProjectGroup, 0, len(slots))
+	for _, g := range slots {
+		if len(g.threads) > 0 {
+			groups = append(groups, g)
 		}
 	}
 	return live, groups

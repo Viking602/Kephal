@@ -116,6 +116,9 @@ func LoadRuntimeSettings(dataDir string) (domain.RuntimeSettings, error) {
 	if err := json.Unmarshal(b, &loaded); err != nil {
 		return base, err
 	}
+	// Codex login & native models are always shared by default across OpenAI Responses runtimes.
+	bridgeOn := true
+	loaded.BridgeCodexToPi = &bridgeOn
 	return loaded.Clone(), nil
 }
 
@@ -172,10 +175,8 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	clean.Relay = domain.NormalizeRelayConfig(settings.Relay)
 	clean.CLITerminal = domain.NormalizeCLITerminalConfig(settings.CLITerminal)
 
+	// Codex login & native models are always shared by default across OpenAI Responses runtimes.
 	bridge := true
-	if settings.BridgeCodexToPi != nil {
-		bridge = *settings.BridgeCodexToPi
-	}
 	clean.BridgeCodexToPi = &bridge
 	autoMagpie := true
 	if settings.AutoSyncLocalMagpie != nil {

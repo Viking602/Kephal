@@ -60,9 +60,8 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 					s.changeRun("run.reconcile", run.ID)
 				})
 				nebulaSecondaryButton(c, p, "reconcile-term-"+run.ID, s.tr("Open terminal"), kubai.Terminal(), 30, false, func() {
-					s.prefs.ShowChecks = true
-					s.prefs.BottomTab = 1
-					s.openTerminal(t.ID)
+					s.prefs.ShowWorkspace = true
+					s.openWorkspacePage(wsPageTerminal)
 				})
 				ui.Spacer(c)
 				skipBtn := ui.ButtonBase(c.Key("reconcile-skip-"+run.ID)).Label(s.tr("Skip unconfirmed turn")).

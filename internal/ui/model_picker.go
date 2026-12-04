@@ -416,8 +416,7 @@ func (s *desktop) modelSelectorPill(
 					if len(models) == 0 {
 						if s.isProbingRuntime(runtimeID) {
 							ui.Row(c).FillWidth().Padding(10, 8).Gap(8).AlignItems(ui.Center).Children(func() {
-								spin := ui.Icon(c, kubai.LoaderCircle()).FontSize(13).TextColor(p.Accent).Shrink(0)
-								spin.Rotate(spin.Loop("spin", time.Second, ui.Linear) * 360)
+								paintSpinningIcon(c, "model-picker-spin-"+runtimeID, kubai.LoaderCircle(), 13, 13, p.Accent, time.Second, s.reduceMotion(c))
 								ui.Text(c, s.tr("Loading models…")).FontSize(12).TextColor(p.TextMuted)
 							})
 						} else {

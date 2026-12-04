@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -13,14 +14,17 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"kephal/internal/app"
 	"kephal/internal/domain"
+	"kephal/internal/ipc"
 	agent "kephal/internal/runtime"
 	"kephal/internal/workspace"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
@@ -349,8 +353,8 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if err := tt.Click("切换项目"); err != nil {
 			t.Fatalf("click switch project trigger: %v", err)
 		}
-		if (!s.newProjectMenuOpen && !s.workbench.topProjMenuOpen) || !tt.HasText("添加项目") {
-			t.Fatalf("switch project popover did not open on real click (newOpen=%v topOpen=%v)", s.newProjectMenuOpen, s.workbench.topProjMenuOpen)
+		if !s.newProjectMenuOpen || !tt.HasText("添加项目") {
+			t.Fatalf("switch project popover did not open on real click (newOpen=%v)", s.newProjectMenuOpen)
 		}
 		settleTesterFrames(tt, 250*time.Millisecond)
 		saveShotIfRequested(t, "new-session-project-switcher", tt.Image())
@@ -359,8 +363,8 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if err := tt.Click(s.projectFor("proj-2").Path); err != nil {
 			t.Fatalf("switch project from popover: %v", err)
 		}
-		if s.project != "proj-2" || s.newProjectMenuOpen || s.workbench.topProjMenuOpen {
-			t.Fatalf("expected project proj-2 and closed popover, got project=%q newOpen=%v topOpen=%v", s.project, s.newProjectMenuOpen, s.workbench.topProjMenuOpen)
+		if s.project != "proj-2" || s.newProjectMenuOpen {
+			t.Fatalf("expected project proj-2 and closed popover, got project=%q newOpen=%v", s.project, s.newProjectMenuOpen)
 		}
 
 		// Verify new-session workspace mode defaults to local checkout (worktree OFF) and offers opt-in worktree for Git projects.
@@ -789,8 +793,12 @@ func TestUIInteractions(t *testing.T) {
 	}
 
 	tt.Key(ui.Cmd, ui.KeyJ)
-	if !s.prefs.ShowChecks || s.prefs.BottomTab != 1 {
-		t.Fatal("Cmd/Ctrl+J did not open terminal drawer")
+	if !s.prefs.ShowChecks {
+		t.Fatal("Cmd/Ctrl+J did not open Git log drawer")
+	}
+	tt.Key(ui.Cmd, ui.KeyJ)
+	if s.prefs.ShowChecks {
+		t.Fatal("Cmd/Ctrl+J did not close Git log drawer")
 	}
 
 	tt.Key(ui.Cmd, ui.KeyK)
@@ -3294,5 +3302,527 @@ func TestSubagentIdentityCardNoRightOverflow(t *testing.T) {
 	rightGap := float32(winW) - (copyBtn.Bounds.X + copyBtn.Bounds.W)
 	if rightGap < 28 {
 		t.Fatalf("subagent identity card copy button overflowed/clipped right edge: bounds=%+v rightGap=%.1fpx (want >=28px)", copyBtn.Bounds, rightGap)
+	}
+}
+
+func TestConcurrentAgentUpdatesRefreshCompletedRuntimeImmediately(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dir := t.TempDir()
+	ln, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		probedRTs  []string
+		statusTick int
+	)
+	finishedAt := time.Now().UTC()
+	go func() {
+		_ = ipc.Serve(ctx, ln, func(_ context.Context, req ipc.Request) (any, error) {
+			switch req.Method {
+			case "runtime.install.status":
+				mu.Lock()
+				statusTick++
+				mu.Unlock()
+				// Pi is STILL updating, while DimAgent has already completed updating to 0.1.0-alpha.31.
+				return app.InstallStatusResponse{
+					Jobs: map[string]app.InstallJob{
+						"pi": {
+							Runtime: "pi",
+							Method:  "official",
+							Action:  "update",
+							State:   app.InstallRunning,
+							Message: "Updating…",
+						},
+						"dim": {
+							Runtime:    "dim",
+							Method:     "npm",
+							Action:     "update",
+							State:      app.InstallSucceeded,
+							Message:    "Update completed.",
+							BinaryPath: "/opt/homebrew/bin/dim",
+							Version:    "0.1.0-alpha.31",
+							FinishedAt: finishedAt,
+						},
+					},
+				}, nil
+			case "probe":
+				var p app.ProbeParams
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					return nil, err
+				}
+				mu.Lock()
+				probedRTs = append(probedRTs, p.Runtime)
+				mu.Unlock()
+				if p.Runtime == "dim" {
+					return map[string]agent.Info{
+						"dim": {
+							Name:            "DimAgent",
+							Path:            "/opt/homebrew/bin/dim",
+							Version:         "0.1.0-alpha.31",
+							LatestVersion:   "0.1.0-alpha.31",
+							UpdateAvailable: false,
+							Available:       true,
+							Account:         &agent.AccountInfo{LoggedIn: true},
+						},
+					}, nil
+				}
+				return map[string]agent.Info{}, nil
+			default:
+				return nil, fmt.Errorf("unexpected IPC method %q", req.Method)
+			}
+		})
+	}()
+
+	uiQueue := make(chan func(), 32)
+	drainUI := func() {
+		for {
+			select {
+			case fn := <-uiQueue:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+
+	s := demoDesktop()
+	s.ctx = ctx
+	s.connected = true
+	s.client = ipc.Client{DataDir: dir}
+	s.postOverride = func(fn func()) { uiQueue <- fn }
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.probes["pi"] = agent.Info{
+		Name:            "Pi",
+		Path:            "/opt/homebrew/bin/pi",
+		Version:         "0.63.0",
+		LatestVersion:   "0.64.0",
+		UpdateAvailable: true,
+		Available:       true,
+	}
+	s.probes["dim"] = agent.Info{
+		Name:            "DimAgent",
+		Path:            "/opt/homebrew/bin/dim",
+		Version:         "0.1.0-alpha.30",
+		LatestVersion:   "0.1.0-alpha.31",
+		UpdateAvailable: true,
+		Available:       true,
+		Account:         &agent.AccountInfo{LoggedIn: true},
+	}
+	s.installJobs = map[string]app.InstallJob{
+		"pi":  {Runtime: "pi", Method: "official", Action: "update", State: app.InstallRunning, Message: "Updating…"},
+		"dim": {Runtime: "dim", Method: "npm", Action: "update", State: app.InstallRunning, Message: "Updating…"},
+	}
+
+	s.openSettings(1, "dim")
+	// Drain status + probe callbacks triggered by loadInstallStatus / ensureInstallPoll.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		drainUI()
+		mu.Lock()
+		gotDimProbe := slices.Contains(probedRTs, "dim")
+		mu.Unlock()
+		if s.installJobs["dim"].State == app.InstallSucceeded &&
+			s.probes["dim"].Version == "0.1.0-alpha.31" &&
+			!s.probes["dim"].UpdateAvailable &&
+			gotDimProbe {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	drainUI()
+
+	// Pi MUST still be running (never waited on Pi to finish).
+	if s.installJobs["pi"].State != app.InstallRunning {
+		t.Fatalf("expected Pi to remain InstallRunning, got %+v", s.installJobs["pi"])
+	}
+	if !s.installPolling {
+		t.Fatal("expected install poller to stay active while Pi is still running")
+	}
+	// DimAgent MUST already reflect 0.1.0-alpha.31 and clear UpdateAvailable immediately!
+	dimInfo := s.probes["dim"]
+	if dimInfo.Version != "0.1.0-alpha.31" || dimInfo.UpdateAvailable {
+		t.Fatalf("expected DimAgent probe refreshed immediately while Pi is still running, got %+v", dimInfo)
+	}
+	mu.Lock()
+	gotProbed := slices.Clone(probedRTs)
+	mu.Unlock()
+	if !slices.Contains(gotProbed, "dim") {
+		t.Fatalf("expected targeted probe for dim, got %v", gotProbed)
+	}
+
+	// Render Settings -> Agent Providers and assert UI matches updated DimAgent while Pi still updates.
+	tt := ui.NewTester(s.view, 1280, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if tt.HasText("v0.1.0-alpha.30") {
+		t.Fatalf("stale pre-update version badge v0.1.0-alpha.30 still rendered while Pi updates: texts=%v", tt.Texts())
+	}
+	if !tt.HasText("v0.1.0-alpha.31") {
+		t.Fatalf("expected updated version badge v0.1.0-alpha.31, texts=%v", tt.Texts())
+	}
+	if tt.HasText("更新至 v0.1.0-alpha.31") {
+		t.Fatalf("stale update button still shown for already-updated DimAgent: texts=%v", tt.Texts())
+	}
+	if !tt.HasText(s.tr("Updating…")) {
+		t.Fatalf("expected Pi card to still show Updating… while DimAgent is refreshed: texts=%v", tt.Texts())
+	}
+}
+
+func TestCompletedUpdateIgnoresStaleInFlightProbeAndQueuesFollowUp(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dir := t.TempDir()
+	ln, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+
+	releaseStaleProbe := make(chan struct{})
+	staleProbeStarted := make(chan struct{}, 1)
+	var (
+		mu         sync.Mutex
+		probeCount int
+	)
+	go func() {
+		_ = ipc.Serve(ctx, ln, func(callCtx context.Context, req ipc.Request) (any, error) {
+			if req.Method != "probe" {
+				return nil, fmt.Errorf("unexpected IPC method %q", req.Method)
+			}
+			mu.Lock()
+			probeCount++
+			n := probeCount
+			mu.Unlock()
+			if n == 1 {
+				select {
+				case staleProbeStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseStaleProbe:
+				case <-callCtx.Done():
+					return nil, callCtx.Err()
+				}
+				// Stale pre-update response carrying the old version.
+				return map[string]agent.Info{
+					"dim": {
+						Name:            "DimAgent",
+						Path:            "/opt/homebrew/bin/dim",
+						Version:         "0.1.0-alpha.30",
+						LatestVersion:   "0.1.0-alpha.31",
+						UpdateAvailable: true,
+						Available:       true,
+					},
+				}, nil
+			}
+			// Second probe returns the freshly updated binary metadata.
+			return map[string]agent.Info{
+				"dim": {
+					Name:            "DimAgent",
+					Path:            "/opt/homebrew/bin/dim",
+					Version:         "0.1.0-alpha.31",
+					LatestVersion:   "0.1.0-alpha.31",
+					UpdateAvailable: false,
+					Available:       true,
+					Models:          []domain.ModelInfo{{ID: "dim-latest", Name: "Dim Latest"}},
+				},
+			}, nil
+		})
+	}()
+
+	uiQueue := make(chan func(), 32)
+	drainUI := func() {
+		for {
+			select {
+			case fn := <-uiQueue:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+
+	s := demoDesktop()
+	s.ctx = ctx
+	s.connected = true
+	s.client = ipc.Client{DataDir: dir}
+	s.postOverride = func(fn func()) { uiQueue <- fn }
+	s.probes["dim"] = agent.Info{
+		Name:            "DimAgent",
+		Path:            "/opt/homebrew/bin/dim",
+		Version:         "0.1.0-alpha.30",
+		LatestVersion:   "0.1.0-alpha.31",
+		UpdateAvailable: true,
+		Available:       true,
+	}
+	s.installJobs = map[string]app.InstallJob{
+		"pi":  {Runtime: "pi", Action: "update", State: app.InstallRunning},
+		"dim": {Runtime: "dim", Action: "update", State: app.InstallRunning},
+	}
+
+	// Start a pre-update probe for dim and wait until it is actively in flight.
+	s.probeRuntimesWith([]string{"dim"}, false)
+	select {
+	case <-staleProbeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial probe to start")
+	}
+
+	// Dim finishes updating while Pi is still running AND while the stale probe is still in flight.
+	s.applyInstallStatus(app.InstallStatusResponse{
+		Jobs: map[string]app.InstallJob{
+			"pi": {Runtime: "pi", Action: "update", State: app.InstallRunning},
+			"dim": {
+				Runtime:    "dim",
+				Action:     "update",
+				State:      app.InstallSucceeded,
+				BinaryPath: "/opt/homebrew/bin/dim",
+				Version:    "0.1.0-alpha.31",
+				FinishedAt: time.Now().UTC(),
+			},
+		},
+	})
+	if s.probes["dim"].Version != "0.1.0-alpha.31" || s.probes["dim"].UpdateAvailable {
+		t.Fatalf("expected immediate optimistic probe reconcile, got %+v", s.probes["dim"])
+	}
+
+	// Release the stale probe; it must NOT regress dim back to 0.1.0-alpha.30 and MUST trigger the queued post-update probe.
+	close(releaseStaleProbe)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		drainUI()
+		if s.probes["dim"].Version != "0.1.0-alpha.31" {
+			t.Fatalf("stale in-flight probe regressed DimAgent version to %q", s.probes["dim"].Version)
+		}
+		if len(s.probes["dim"].Models) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	drainUI()
+	if s.probes["dim"].Version != "0.1.0-alpha.31" || s.probes["dim"].UpdateAvailable || len(s.probes["dim"].Models) == 0 {
+		t.Fatalf("expected queued post-update probe to populate fresh catalog without regression, got %+v", s.probes["dim"])
+	}
+}
+
+func TestConcurrentAuthRefreshesCompletedRuntimeImmediately(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dir := t.TempDir()
+	ln, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+
+	var (
+		mu        sync.Mutex
+		probedRTs []string
+	)
+	go func() {
+		_ = ipc.Serve(ctx, ln, func(_ context.Context, req ipc.Request) (any, error) {
+			if req.Method != "probe" {
+				return nil, fmt.Errorf("unexpected IPC method %q", req.Method)
+			}
+			var p app.ProbeParams
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			probedRTs = append(probedRTs, p.Runtime)
+			mu.Unlock()
+			return map[string]agent.Info{
+				p.Runtime: {
+					Name:      runtimeName(p.Runtime),
+					Available: true,
+					Account:   &agent.AccountInfo{LoggedIn: true, Email: "claude@example.test"},
+				},
+			}, nil
+		})
+	}()
+
+	uiQueue := make(chan func(), 16)
+	s := demoDesktop()
+	s.ctx = ctx
+	s.connected = true
+	s.client = ipc.Client{DataDir: dir}
+	s.postOverride = func(fn func()) { uiQueue <- fn }
+	s.authJobs = map[string]app.AuthJob{
+		"codex":  {Runtime: "codex", Action: "login", State: app.AuthRunning},
+		"claude": {Runtime: "claude", Action: "login", State: app.AuthRunning},
+	}
+
+	// Claude finishes OAuth sign-in while Codex is still waiting on browser login.
+	s.applyAuthStatus(app.AuthStatusResponse{
+		Jobs: map[string]app.AuthJob{
+			"codex": {Runtime: "codex", Action: "login", State: app.AuthRunning},
+			"claude": {
+				Runtime: "claude",
+				Action:  "login",
+				State:   app.AuthSucceeded,
+				Account: &agent.AccountInfo{LoggedIn: true, Email: "claude@example.test"},
+			},
+		},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case fn := <-uiQueue:
+			fn()
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+		if acc := s.probes["claude"].Account; acc != nil && acc.Email == "claude@example.test" {
+			break
+		}
+	}
+	mu.Lock()
+	got := slices.Clone(probedRTs)
+	mu.Unlock()
+	if !slices.Equal(got, []string{"claude"}) {
+		t.Fatalf("expected immediate probe only for completed auth runtime [claude], got %v", got)
+	}
+}
+
+func TestCodexNonBlockingAskUIAndSteerSubmission(t *testing.T) {
+	// 1. Tool classifier recognizes Codex async ask tools
+	ptAsync := demoDesktop().classifyToolEntry(domain.Entry{
+		ID:     "t-async-ask",
+		Kind:   "tool",
+		Title:  "request_user_input_async",
+		Status: "completed",
+		Text:   `{"questions":[{"title":"Keep telemetry enabled?"}]}`,
+	})
+	if ptAsync.Category != toolCatMCP || ptAsync.VerbDone != "向你提问" || ptAsync.Object != "Keep telemetry enabled?" {
+		t.Fatalf("expected request_user_input_async classified as ask tool with title label, got %+v", ptAsync)
+	}
+
+	// 2. Non-blocking item/tool/requestUserInput must NOT hijack sidebar pending-approval badge or NowLine into paused wait
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowChecks = false
+	s.prefs.ShowWorkspace = false
+	now := time.Now().UTC()
+	runID := "run-nb-codex"
+	s.snapshot.Runs = []domain.Run{{
+		ID:        runID,
+		ThreadID:  s.selected,
+		Kind:      "agent",
+		State:     domain.Running,
+		StartedAt: now.Add(-12 * time.Second),
+	}}
+	s.snapshot.Approvals = []domain.Approval{{
+		ID:        "ap-nb-1",
+		ThreadID:  s.selected,
+		RunID:     runID,
+		Method:    "item/tool/requestUserInput",
+		State:     "pending",
+		Summary:   `{"isBlocking":false,"autoResolutionMs":60000,"questions":[{"id":"fmt","header":"Format","question":"Prefer JSON or YAML output?","isOther":true,"options":[{"label":"JSON"},{"label":"YAML"}]}]}`,
+		ExpiresAt: now.Add(60 * time.Second),
+	}}
+	v := s.session(s.selected)
+	v.draft = "unsent composer text"
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "nb/in", RunID: runID, Kind: "input", Title: "User", Text: "Generate config exporter"},
+		{Seq: 2, ID: "nb/t1", RunID: runID, Kind: "tool", Title: "read_file", Status: "inProgress", Text: `{"path":"internal/app/app.go"}`},
+	}
+
+	if s.threadHasPendingApproval(s.selected) {
+		t.Fatal("non-blocking item/tool/requestUserInput must not mark threadHasPendingApproval=true")
+	}
+	selThread, _ := s.thread(s.selected)
+	nowInfo := s.deriveNowLineInfo(selThread, s.snapshot.Runs[0], v.history, now)
+	if nowInfo.kind == nowKindWait {
+		t.Fatalf("non-blocking ask must not hijack NowLine into waiting state: %+v", nowInfo)
+	}
+
+	tt := ui.NewTester(s.view, 1200, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if !tt.HasText("异步提问") || !tt.HasText("后台继续运行") || !tt.HasText("Prefer JSON or YAML output?") {
+		t.Fatalf("expected non-blocking approval card rendered with async badge, got texts=%v", tt.Texts())
+	}
+
+	// 3. Persistent async_user_input event card renders above composer, submits via steer while active without clobbering draft, and dismisses
+	s.snapshot.Approvals = nil
+	v.history = append(v.history, domain.Entry{
+		Seq:    3,
+		ID:     "async-ask-msg-1",
+		RunID:  runID,
+		Kind:   "event",
+		Title:  "async_user_input",
+		Status: "completed",
+		Text:   `{"isBlocking":false,"delivery":"async","questions":[{"id":"q-0","question":"Should I also update the README?","isOther":true,"options":[{"label":"Yes, update README"},{"label":"Skip README"}]}]}`,
+	})
+	v.historyRevision++
+	tt.Frame()
+	if !tt.HasText("Should I also update the README?") || !tt.HasText("Yes, update README") {
+		t.Fatalf("expected async_user_input interactive card above composer, got texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Yes, update README"); err != nil {
+		t.Fatalf("click async option: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("提交回答"); err != nil {
+		t.Fatalf("click submit async answer: %v", err)
+	}
+	tt.Frame()
+
+	if v.draft != "unsent composer text" {
+		t.Fatalf("submitting async ask must not touch composer draft, got %q", v.draft)
+	}
+	if len(pendingAsyncUserInputEntries(v)) != 0 {
+		t.Fatalf("expected async ask dismissed after reply, still pending: %+v", pendingAsyncUserInputEntries(v))
+	}
+	last := v.history[len(v.history)-1]
+	if last.Kind != "steer" || last.RunID != runID || !strings.Contains(last.Text, "Yes, update README") {
+		t.Fatalf("expected active-run async ask answer appended as steer entry, got %+v", last)
+	}
+
+	// 4. After turn completes (idle), answering a fresh async_user_input queues a new follow-up run
+	s.snapshot.Runs[0].State = domain.Completed
+	s.snapshot.Runs[0].FinishedAt = now
+	s.runsChanged()
+	v.history = append(v.history, domain.Entry{
+		Seq:    5,
+		ID:     "async-ask-msg-2",
+		RunID:  runID,
+		Kind:   "event",
+		Title:  "async_user_input",
+		Status: "completed",
+		Text:   `{"isBlocking":false,"delivery":"async","questions":[{"id":"q-0","question":"Tag release after build?","isOther":true,"options":[{"label":"Tag v1.2.0"},{"label":"No tag"}]}]}`,
+	})
+	v.historyRevision++
+	tt.Frame()
+	if err := tt.Click("Tag v1.2.0"); err != nil {
+		t.Fatalf("click idle async option: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("提交回答"); err != nil {
+		t.Fatalf("click submit idle async answer: %v", err)
+	}
+	tt.Frame()
+	queued := s.queuedAgentRuns(s.selected)
+	if len(queued) != 1 || !strings.Contains(queued[0].Input, "Tag v1.2.0") {
+		t.Fatalf("expected idle async ask answer to enqueue follow-up run, got %+v", queued)
+	}
+	if v.draft != "unsent composer text" {
+		t.Fatalf("idle async ask submission must preserve composer draft, got %q", v.draft)
+	}
+
+	// 5. A subsequent user input entry must automatically retire earlier unanswered async asks
+	v.history = append(v.history,
+		domain.Entry{Seq: 6, ID: "async-ask-old", RunID: runID, Kind: "event", Title: "async_user_input", Status: "completed", Text: `{"questions":[{"id":"q-0","question":"Old question?"}]}`},
+		domain.Entry{Seq: 7, ID: "new-user-in", RunID: "run-next", Kind: "input", Title: "User", Text: "New prompt"},
+	)
+	if got := pendingAsyncUserInputEntries(v); len(got) != 0 {
+		t.Fatalf("expected older async_user_input before Kind=input retired, got %+v", got)
 	}
 }

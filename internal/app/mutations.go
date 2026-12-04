@@ -517,6 +517,18 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.saveFile(p, save)
+	case "git.checkout":
+		p, err := params[GitCheckoutParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.checkoutGitBranch(ctx, p, save)
+	case "git.action":
+		p, err := params[GitActionParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.runGitAction(ctx, p, save)
 	default:
 		return nil, fmt.Errorf("%w: unknown method %q", domain.ErrInvalid, req.Method)
 	}

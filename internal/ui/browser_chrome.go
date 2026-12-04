@@ -799,7 +799,9 @@ func (s *desktop) browserToolbar(c *ui.Context, p palette, t domain.Thread, v *b
 			omnibox := ui.Row(c.Key("bnav-omnibox")).Grow(1).MinWidth(0).Height(30).Padding(0, 7, 0, 3).Gap(4).
 				Radius(8).AlignItems(ui.Center).Clip().
 				Background(cp.omniboxBg).Border(1, cp.omniboxBorder)
-			if !reduceMotion {
+			if p.Transition.Duration < 0 {
+				omnibox.Transition(p.Transition)
+			} else if !reduceMotion {
 				omnibox.Transition(ui.ElementTransition{Duration: 140 * time.Millisecond, Ease: ui.EaseOut, Colors: true})
 			}
 
@@ -1032,7 +1034,7 @@ func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v 
 	st := v.engine.Status
 	inst := v.engine.Install
 	chrome := resolveAtelierChrome(p)
-	bypassGlass := s.themeWave.active || s.workbench.stageAnim.active
+	bypassGlass := s.workbench.stageAnim.active
 
 	ui.Column(c.Key("browser-setup")).Fill().Grow(1).Padding(18).Center().Children(func() {
 		ui.Column(c.Key("browser-setup-card")).FillWidth().MaxWidth(356).Padding(24, 20, 20, 20).Gap(14).
