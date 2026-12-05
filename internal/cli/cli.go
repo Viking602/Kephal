@@ -13,7 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"kephal/internal/buildinfo"
+	cefentry "kephal-browser-engine/entry"
 	"kephal/internal/ipc"
 	"kephal/internal/platform"
 	agent "kephal/internal/runtime"
@@ -24,7 +24,6 @@ import (
 	"kephal/internal/runtime/pi"
 	"kephal/internal/tools"
 	"kephal/internal/ui"
-	cefentry "kephal-browser-engine/entry"
 )
 
 // Run parses CLI arguments and dispatches to the requested application mode
@@ -50,7 +49,7 @@ func Run(args []string) error {
 	}
 	attachConsoleIfNeeded(mode, args)
 	if mode == "relay" {
-		dir, err := resolveDataDir(os.Getenv("KEPHAL_DATA_DIR"))
+		dir, err := resolveDataDir(dataDirEnv())
 		if err != nil {
 			return err
 		}
@@ -61,7 +60,7 @@ func Run(args []string) error {
 
 	var dataDir string
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
-	flags.StringVar(&dataDir, "data-dir", os.Getenv("KEPHAL_DATA_DIR"), "local database, worktrees and artifacts")
+	flags.StringVar(&dataDir, "data-dir", dataDirEnv(), "local database, worktrees and artifacts")
 	commandID := flags.String("command-id", "", "stable command ID for retrying a ctl mutation")
 	exitWithParent := flags.Bool("exit-with-parent", false, "shut down the daemon when stdin closes")
 	if err := flags.Parse(args); err != nil {
@@ -95,6 +94,9 @@ func Run(args []string) error {
 			return nil
 		}
 		defer guard.Close()
+		if _, err := restoreLegacyProfileFiles(dir); err != nil {
+			return err
+		}
 
 		_ = platform.DisableBackgroundThrottling()
 		defer platform.EnableHighResTimer()()
@@ -147,17 +149,6 @@ func attachConsoleIfNeeded(mode string, args []string) {
 			return
 		}
 	}
-}
-
-func resolveDataDir(dataDir string) (string, error) {
-	if dataDir == "" {
-		var err error
-		dataDir, err = buildinfo.DefaultDataDir()
-		if err != nil {
-			return "", err
-		}
-	}
-	return filepath.Abs(dataDir)
 }
 
 func newAdapters() map[string]agent.Adapter {

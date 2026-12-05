@@ -605,11 +605,10 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 			focused := card.FocusWithin()
 			cardTint := floatingDockGlassTint(p, focused)
 			_ = scrolling
-			if s.themeWave.active {
-				card.Material(translucentDockMaterial(p, cardTint, p.PanelOpaque))
-			} else {
-				card.Material(liquidDockMaterial(p, cardTint, p.PanelOpaque, 0.46, false))
-			}
+			// Keep live Liquid Glass active across Light <-> Dark theme waves so the composer
+			// never swaps from a flat translucent tint to glass.Glass and pops/re-renders a
+			// second time when the 380ms wave ends.
+			card.Material(liquidDockMaterial(p, cardTint, p.PanelOpaque, 0.46, false))
 			paintComposerChrome(card, p, focused, dragOver, cardRad, true)
 
 			var sessSlashTarget slashMenuTarget

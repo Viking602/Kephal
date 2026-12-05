@@ -675,3 +675,152 @@ func TestHeaderGlassUniformAcrossWidthWithoutScopedBlurSeam(t *testing.T) {
 		}
 	}
 }
+
+// TestAppearanceToggleZeroDoubleRenderAcrossChromeAndComposer guards against
+// visible second-render pops when the 380ms Light <-> Dark theme reveal wave finishes
+// across the floating composer card, the hanging task/plan bar (both handle and open sheet),
+// the top command bar, and the session header.
+func TestAppearanceToggleZeroDoubleRenderAcrossChromeAndComposer(t *testing.T) {
+	now := time.Now().UTC()
+
+	setupScene := func(withWallpaper, openPlanSheet bool) (*desktop, *ui.Tester) {
+		t.Helper()
+		s := demoDesktop()
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "dark"
+		s.prefs.Language = "zh-Hans"
+		s.prefs.ShowWorkspace = false
+		s.prefs.ShowChecks = false
+		s.prefs.setGlassTransparency(defaultGlassTransparency)
+		s.forceCustomWinControls = true
+		s.snapshot.Approvals = nil
+		s.probes = seedHUDProbes(now)
+
+		if withWallpaper {
+			tmpDir := t.TempDir()
+			s.settingsDataDir = tmpDir
+			s.client.DataDir = tmpDir
+			vividPath := filepath.Join(tmpDir, "vivid-wallpaper.png")
+			pngData := makeTestWallpaperPNG(t, 256, 160, func(x, y int) color.NRGBA {
+				r := uint8(24 + (x*48)/256)
+				g := uint8(42 + (y*64)/160)
+				b := uint8(98 + ((x+y)*72)/416)
+				return color.NRGBA{R: r, G: g, B: b, A: 255}
+			})
+			if err := os.WriteFile(vividPath, pngData, 0o600); err != nil {
+				t.Fatalf("write vivid wallpaper: %v", err)
+			}
+			imported, err := s.importCustomWallpaperFile(vividPath)
+			if err != nil {
+				t.Fatalf("import vivid wallpaper: %v", err)
+			}
+			s.applyCustomWallpaperPath(imported)
+			s.topToast = topToastState{}
+			s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+		}
+
+		var entries []domain.Entry
+		for i := 1; i <= 8; i++ {
+			entries = append(entries,
+				domain.Entry{Seq: int64(i*2 - 1), ID: fmt.Sprintf("in-%d", i), RunID: fmt.Sprintf("r-%d", i), Kind: "input", Text: "检查亮暗切换时输入框与任务栏是否存在额外二次渲染"},
+				domain.Entry{Seq: int64(i * 2), ID: fmt.Sprintf("as-%d", i), RunID: fmt.Sprintf("r-%d", i), Kind: "assistant", Status: "completed", Text: "切换浅色与深色外观时，顶部命令栏、任务进度拉帘以及底部输入框应当在波纹期间与波纹结束后保持完全一致的材质渲染，不应在 380ms 结束时突然闪烁或二次重绘。"},
+			)
+		}
+		entries = append(entries, domain.Entry{
+			Seq:   100,
+			ID:    "plan-1",
+			RunID: "r-8",
+			Kind:  "plan",
+			Text:  `{"explanation":"Verify smooth Light/Dark transition","steps":[{"step":"Inspect top command bar","status":"completed"},{"step":"Inspect hanging task bar","status":"inProgress"},{"step":"Inspect composer glass","status":"pending"}]}`,
+		})
+		v := s.session(s.selected)
+		v.history = entries
+		v.list.FollowEnd = true
+		v.planCapsuleOpen = openPlanSheet
+
+		tt := ui.NewTester(s.view, 1360, 860)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: false, ReduceTransparency: false, TextScale: 1})
+		tt.Frame()
+		tt.Advance(350 * time.Millisecond)
+		return s, tt
+	}
+
+	type region struct {
+		name           string
+		x0, y0, x1, y1 int
+	}
+
+	for _, sc := range []struct {
+		name          string
+		withWallpaper bool
+		openPlanSheet bool
+	}{
+		{name: "vivid-wallpaper-closed-plan", withWallpaper: true, openPlanSheet: false},
+		{name: "vivid-wallpaper-open-plan", withWallpaper: true, openPlanSheet: true},
+		{name: "default-firefly-closed-plan", withWallpaper: false, openPlanSheet: false},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			s, tt := setupScene(sc.withWallpaper, sc.openPlanSheet)
+			for _, target := range []struct {
+				appearance string
+				btnLabel   string
+			}{
+				{appearance: "light", btnLabel: "切换到浅色外观"},
+				{appearance: "dark", btnLabel: "切换到深色外观"},
+			} {
+				if err := tt.Click(target.btnLabel); err != nil {
+					t.Fatalf("click %s: %v", target.btnLabel, err)
+				}
+				tt.Frame()
+				frame0Img := tt.Image()
+				if s.prefs.Appearance != target.appearance || !s.themeWave.active {
+					t.Fatalf("expected %s themeWave active, got appearance=%q active=%v", target.appearance, s.prefs.Appearance, s.themeWave.active)
+				}
+
+				tt.Advance(16 * time.Millisecond)
+				frame1Img := tt.Image()
+
+				tt.Advance(314 * time.Millisecond) // t = 330ms (< 380ms)
+				if !s.themeWave.active {
+					t.Fatalf("%s/%s: expected themeWave active at 330ms", sc.name, target.appearance)
+				}
+				lateWaveImg := tt.Image()
+
+				tt.Advance(130 * time.Millisecond) // t = 460ms (settled)
+				if s.themeWave.active {
+					t.Fatalf("%s/%s: expected themeWave settled by 460ms", sc.name, target.appearance)
+				}
+				settledImg := tt.Image()
+
+				// Locate actual bounds or known window geometry (1360x860):
+				// Top command bar: y=10..50, x=14..1346
+				// Session header: y=62..100, x=300..1340
+				// Plan trigger (closed): centered in main island (~x=760..870, y=102..126)
+				// Plan sheet (open): centered (~x=560..1070, y=104..260)
+				// Composer card: centered (~x=440..1190, y=718..832)
+				regions := []region{
+					{name: "topbar", x0: 14, y0: 12, x1: 1346, y1: 48},
+					{name: "session-hdr", x0: 300, y0: 64, x1: 1340, y1: 98},
+					{name: "composer-top-half", x0: 450, y0: 720, x1: 1180, y1: 775},
+					{name: "composer-bot-half", x0: 450, y0: 775, x1: 1180, y1: 830},
+				}
+				if sc.openPlanSheet {
+					regions = append(regions, region{name: "plan-sheet", x0: 560, y0: 108, x1: 1060, y1: 250})
+				} else {
+					regions = append(regions, region{name: "plan-trigger", x0: 770, y0: 103, x1: 860, y1: 124})
+				}
+
+				for _, rg := range regions {
+					lateVsSettled := avgRegionRGBDiff(lateWaveImg, settledImg, rg.x0, rg.y0, rg.x1, rg.y1, 2)
+					f0VsF1 := avgRegionRGBDiff(frame0Img, frame1Img, rg.x0, rg.y0, rg.x1, rg.y1, 2)
+					t.Logf("[%s/%s] %-18s late(330ms)->settled(460ms) avgDiff=%.2f | f0->f1 avgDiff=%.2f",
+						sc.name, target.appearance, rg.name, lateVsSettled, f0VsF1)
+					if lateVsSettled > 1.5 {
+						t.Errorf("%s/%s: %s visibly popped/re-rendered when themeWave ended (avg RGB diff=%.2f between 330ms and 460ms)",
+							sc.name, target.appearance, rg.name, lateVsSettled)
+					}
+				}
+			}
+		})
+	}
+}

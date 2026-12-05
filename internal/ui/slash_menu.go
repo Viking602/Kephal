@@ -808,7 +808,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 			AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorBottomLeft).AttachedOrigin().
 			Margin(0, 0, 8, 0).
 			Width(520).Radius(16).
-			Material(liquidDropdownMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+			Material(liquidDropdownMaterial(p, false)).Border(1, liquidGlassBorder(p)).
 			Shadow(0, 16, 38, 0, shadow).Clip().Transition(s.upwardPopupTransition(c))
 		if panel.PressedOutside() {
 			menu.manualOpen = false

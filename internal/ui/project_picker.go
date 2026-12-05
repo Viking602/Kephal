@@ -878,7 +878,7 @@ func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 			Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16).
 			Transition(searchModalScrimTransition(p, reduceMotion, instant))
 		panel.Width(560).MaxWidth(560).Radius(radiusShell).
-			Material(liquidDialogMaterial(p, s.themeWave.active)).
+			Material(liquidDialogMaterial(p, false)).
 			Border(shellBorderInset, liquidGlassBorder(p)).Shadow(0, 16, 40, 0, liquidGlassShadow(p)).Clip().
 			Transition(searchModalSurfaceTransition(p, reduceMotion, instant, false)).Children(func() {
 			mode := s.picker.mode

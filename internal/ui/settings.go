@@ -249,7 +249,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 			Absolute().Left((winW-modalW)/2).Top(topInset+(winH-topInset-bottomInset-modalH)/2).Modal().
 			Width(modalW).Height(modalH).MaxWidth(modalW).MaxHeight(modalH).
 			Radius(sheetRadius).Clip().
-			Material(liquidSettingsSheetMaterial(p, sheetBg, s.themeWave.active)).
+			Material(liquidSettingsSheetMaterial(p, sheetBg, false)).
 			Border(1, sheetBorder).
 			Shadow(0, 28, 84, 0, liquidGlassShadow(p)).
 			Transition(sheetMotion)

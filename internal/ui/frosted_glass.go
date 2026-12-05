@@ -120,8 +120,11 @@ func paintGlassOpticalSheen(p *ui.Painter, box ui.Rect, radii [4]float32, sheenT
 		if sheenTop.A > 0 {
 			sheenH := min(box.H*0.44, 72)
 			if sheenH > 4 {
+				// Pure vertical (180°) top-to-bottom fade guarantees alpha reaches 0
+				// along the entire bottom edge [0..W] of wide bars and floating docks,
+				// preventing a tilted gradient from clipping mid-ramp into a horizontal seam.
 				p.FillGradient(ui.Rect{X: box.X, Y: box.Y, W: box.W, H: sheenH}, ui.LinearGradient{
-					Angle: 152,
+					Angle: 180,
 					Stops: []ui.GradientStop{
 						{Color: sheenTop, At: 0},
 						{Color: sheenTop.Alpha(float32(sheenTop.A) / 255.0 * 0.42), At: 0.45},
@@ -600,35 +603,6 @@ func liquidDockMaterial(p palette, tint, fallback ui.Color, clarity float32, byp
 	}
 }
 
-// translucentDockMaterial paints the floating composer dock with the exact same
-// calibrated translucent tint and optical specular sheen as liquidDockMaterial, but
-// without a live backdrop-blur TBDR render-pass split. Used transiently during the
-// 380ms theme reveal wave so Metal composites every wave frame in a single unbroken
-// render pass without flashing an opaque solid card.
-func translucentDockMaterial(p palette, tint, fallback ui.Color) ui.Material {
-	if fallback.A == 0 {
-		fallback = frostedOpaqueFallback(tint)
-	}
-	if glassIsSolid(p.GlassLevel) {
-		return frostedMaterial{
-			Radius:     0,
-			Tint:       fallback,
-			Fallback:   fallback,
-			BypassBlur: true,
-		}
-	}
-	scaledAlpha := scaleGlassTint(float32(tint.A)/255.0, p.GlassLevel)
-	scaledTint := ui.Color{R: tint.R, G: tint.G, B: tint.B, A: uint8(clampF32(scaledAlpha*255, 0, 255))}
-	sheen, spec := frostedGlassSheen(p.Dark, false)
-	return frostedMaterial{
-		Radius:   0,
-		Tint:     scaledTint,
-		Fallback: fallback,
-		SheenTop: scaleGlassSheen(sheen.Alpha(0.75), p.GlassLevel),
-		SpecEdge: scaleGlassSheen(spec, p.GlassLevel),
-	}
-}
-
 // floatingDockRadius returns the unified outer corner radius shared by floating chat docks
 // (composer card & execution plan dock) so they align geometrically with the L0 shell islands.
 func floatingDockRadius(p palette) float32 {
@@ -972,7 +946,7 @@ func liquidPopover(
 		panelFocusWithin = panel.FocusWithin()
 		pressedOutside = panel.PressedOutside()
 		panel.Padding(8).Radius(radiusShell).
-			Material(liquidDropdownMaterial(p, bypass)).
+			Material(liquidDropdownMaterial(p, false)).
 			Border(1, liquidGlassBorder(p)).
 			Shadow(0, 16, 40, 0, liquidGlassShadow(p)).
 			Clip().TextColor(p.Text).Transition(tr)
@@ -994,7 +968,7 @@ func styleLiquidMenuPanelDir(panel ui.Element, p palette, dir motion.Side, bypas
 	rm := p.ReduceMotion
 	instant := bypass || p.Transition.Duration < 0
 	panel.MinWidth(188).Padding(liquidMenuPadding).Radius(radiusShell).
-		Material(liquidDropdownMaterial(p, bypass)).
+		Material(liquidDropdownMaterial(p, false)).
 		Border(shellBorderInset, liquidGlassBorder(p)).
 		Shadow(0, 16, 40, 0, liquidGlassShadow(p)).
 		Clip().TextColor(p.Text).Transition(panelCornerOpenTransition(dir, rm, instant))
@@ -1066,7 +1040,7 @@ func liquidModalDialog(
 		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).Justify(ui.Center).AlignItems(ui.Center).Padding(24).
 			Transition(backdropTr)
 		panel.Width(width).MaxWidth(width).Radius(radiusShell).
-			Material(liquidDialogMaterial(p, bypass)).
+			Material(liquidDialogMaterial(p, false)).
 			Border(1, liquidGlassBorder(p)).
 			Shadow(0, 28, 72, 0, liquidGlassShadow(p)).
 			Clip().TextColor(p.Text).Transition(panelTr).Children(func() {
@@ -1478,7 +1452,7 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 				AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).
 				KeepFocus().AttachedOrigin().AlignItems(ui.Center).
 				Height(34).Padding(3).Radius(radiusCard).
-				Material(liquidPopoverMaterial(p, s.themeWave.active)).
+				Material(liquidPopoverMaterial(p, false)).
 				Border(1, liquidGlassBorder(p)).
 				Shadow(0, 6, 20, 0, liquidGlassShadow(p)).
 				Transition(panelCornerOpenTransition(motion.Top, s.reduceMotion(c), s.themeWave.active || p.Transition.Duration < 0))

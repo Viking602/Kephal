@@ -447,7 +447,7 @@ func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread,
 			clip.Children(func() {
 				sheet = ui.Column(c.Key("plan-track-sheet-"+t.ID)).Width(popW).Shrink(0).
 					Radius(0, 0, 14, 14).
-					Material(liquidDropdownMaterial(p, s.themeWave.active)).
+					Material(liquidDropdownMaterial(p, false)).
 					BorderWidth(0, 1, 1, 1).BorderColor(liquidGlassBorder(p)).
 					Clip().TextColor(p.Text)
 				if !isAnimatingOrDragging {

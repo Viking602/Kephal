@@ -182,7 +182,7 @@ func (s *desktop) composerAnnotationsStrip(c *ui.Context, p palette, t domain.Th
 		ui.PopoverBase(c.Key("composer-annotations-pop-"+t.ID), btn, &v.annotationsPopOpen, func(panel ui.Element) {
 			panel.AttachTo(btn, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 8, 0).AttachedOrigin()
 			panel.Width(364).Radius(14).
-				Material(liquidPopoverMaterial(p, s.themeWave.active)).
+				Material(liquidPopoverMaterial(p, false)).
 				Border(1, liquidGlassBorder(p)).
 				Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 				Clip().TextColor(p.Text).Transition(motion.Popup())
@@ -316,7 +316,7 @@ func (s *desktop) renderMessageAnnotationPins(c *ui.Context, p palette, threadID
 		ui.PopoverBase(c.Key("ann-pin-pop-"+annID), pin, &pinOpen, func(panel ui.Element) {
 			panel.AttachTo(pin, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 6, 0).AttachedOrigin()
 			panel.Width(300).Radius(12).
-				Material(liquidPopoverMaterial(p, s.themeWave.active)).
+				Material(liquidPopoverMaterial(p, false)).
 				Border(1, liquidGlassBorder(p)).
 				Shadow(0, 12, 28, 0, liquidGlassShadow(p)).
 				Clip().TextColor(p.Text).Transition(motion.Popup())

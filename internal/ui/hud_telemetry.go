@@ -438,7 +438,7 @@ func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread,
 	ui.PopoverBase(c.Key("composer-ctx-pop-"+t.ID), btn, &s.contextPopOpen, func(panel ui.Element) {
 		popTr := panelCornerOpenTransition(motion.Top, reduceMotion, instant)
 		panel.AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 8, 0).AttachedOrigin()
-		panel.Width(316).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+		panel.Width(316).Radius(16).Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
 			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).
 			Transition(popTr)
 		popFocusWithin = panel.FocusWithin()
@@ -851,7 +851,7 @@ func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread
 			panel.AttachTo(pill, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 8, 0).AttachedOrigin()
 		}
 		popTr := panelCornerOpenTransition(popSide, reduceMotion, instant)
-		panel.Width(360).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+		panel.Width(360).Radius(16).Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
 			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(popTr)
 		popFocusWithin = panel.FocusWithin()
 		popPressedOutside = panel.PressedOutside()

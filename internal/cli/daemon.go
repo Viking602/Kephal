@@ -39,7 +39,11 @@ func runDaemonWithReady(parent context.Context, dir string, adapters map[string]
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	db, err := store.Open(ctx, dir)
+	legacy, err := restoreLegacyProfileFiles(dir)
+	if err != nil {
+		return err
+	}
+	db, err := store.OpenWithLegacy(ctx, dir, legacy)
 	if err != nil {
 		return err
 	}

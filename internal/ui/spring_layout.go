@@ -1673,7 +1673,7 @@ func (s *desktop) atelierRailProjectsSection(
 		instant := s.themeWave.active || p.Transition.Duration < 0
 		ui.PopoverBase(c.Key("rail-proj-pop-"+ent.projKey), anchor, &open, func(panel ui.Element) {
 			panel.AttachTo(anchor, ui.AnchorTopEnd, ui.AnchorTopStart).Margin(0, 0, 0, 14).AttachedOrigin()
-			panel.Width(292).Radius(14).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+			panel.Width(292).Radius(14).Material(liquidDropdownMaterial(p, false)).
 				Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 				Clip().TextColor(p.Text).Transition(panelCornerOpenTransition(motion.Left, reduceMotion, instant))
 

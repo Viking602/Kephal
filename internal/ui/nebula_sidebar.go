@@ -292,7 +292,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 	ui.Box(c).Fill().MinHeight(0).Padding(outerTop, outerRight, outerBottom, outerLeft).Children(func() {
 		card := ui.Column(c).Fill().MinHeight(0).Clip()
 		if p.hasWallpaper() && !glassIsSolid(p.GlassLevel) {
-			card.Material(wallpaperShellGlassMaterial(p, p.Sidebar, 0.72, 0.72, s.themeWave.active))
+			card.Material(wallpaperShellGlassMaterial(p, p.Sidebar, 0.72, 0.72, false))
 		} else {
 			card.Background(p.Sidebar)
 		}

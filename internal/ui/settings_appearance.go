@@ -769,7 +769,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 
 		ui.PopoverBase(c.Key(keyPrefix+"-pop"), trigger, open, func(panel ui.Element) {
 			panel.AttachTo(trigger, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-			panel.Width(320).Radius(radiusShell).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+			panel.Width(320).Radius(radiusShell).Material(liquidDropdownMaterial(p, false)).
 				Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 				Clip().TextColor(p.Text).Transition(motion.Popup())
 

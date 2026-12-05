@@ -255,7 +255,7 @@ func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []
 		width, height := c.Size()
 		panel.AttachTo(icon, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 5, 0).AttachedOrigin().
 			Width(min(400, max(0, width-20))).Padding(5).Radius(12).Clip().
-			Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+			Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
 			Shadow(0, 12, 30, 0, liquidGlassShadow(p)).Transition(s.upwardPopupTransition(c))
 		ui.Scroll(c.Key(key + "/warning-list")).Label(s.tr("Warnings in this turn")).
 			MaxHeight(min(280, max(0, height-48))).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).KeepScrollbars(true).Children(func() {

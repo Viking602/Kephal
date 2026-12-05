@@ -23,7 +23,28 @@ type Store struct {
 }
 
 func Open(ctx context.Context, dir string) (*Store, error) {
-	db, err := sql.Open("sqlite", filepath.Join(dir, "kephal.sqlite"))
+	return OpenWithLegacy(ctx, dir, "")
+}
+
+// OpenWithLegacy also checks a previous default profile when the current
+// directory has no local legacy database.
+func OpenWithLegacy(ctx context.Context, dir, legacyPath string) (*Store, error) {
+	path := filepath.Join(dir, databaseName)
+	localLegacy, err := LegacyDatabasePath(dir)
+	if err != nil {
+		return nil, err
+	}
+	if localLegacy != "" {
+		legacyPath = localLegacy
+		if exists, err := databaseExists(path); err != nil {
+			return nil, err
+		} else if !exists {
+			// Keep the original database and its WAL together when there is
+			// only one database in this profile.
+			path, legacyPath = localLegacy, ""
+		}
+	}
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
 	}
@@ -32,6 +53,12 @@ func Open(ctx context.Context, dir string) (*Store, error) {
 	if err := s.init(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if legacyPath != "" {
+		if err := s.importLegacyProfile(ctx, path, legacyPath); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("restore history from %s: %w", legacyPath, err)
+		}
 	}
 	return s, nil
 }

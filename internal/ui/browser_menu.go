@@ -23,7 +23,7 @@ func (s *desktop) browserPopoverWidth(width float32) float32 {
 }
 
 func (s *desktop) styleBrowserPopover(c *ui.Context, p palette, panel ui.Element, width, padding float32) {
-	bypass := s.themeWave.active || s.workbench.stageAnim.active
+	bypass := s.workbench.stageAnim.active
 	material := liquidPopoverMaterialAlpha(p, 0.91, 0.94, 0.44, bypass)
 	// Browser popovers sit over arbitrary webpage colors. Keep enough tint for contrast.
 	minTint := p.PanelOpaque.Alpha(0.84)

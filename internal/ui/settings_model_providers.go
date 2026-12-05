@@ -1285,7 +1285,7 @@ func (s *desktop) mpModelAgentScopePill(
 
 	ui.PopoverBase(c.Key("mp-scope-pop-"+key), btn, &s.mp.modelAgentPopOpen, func(panel ui.Element) {
 		panel.AttachTo(btn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(248).Padding(10).Radius(14).Material(liquidPopoverMaterial(p, s.themeWave.active)).
+		panel.Width(248).Padding(10).Radius(14).Material(liquidPopoverMaterial(p, false)).
 			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 			Clip().TextColor(p.Text).Transition(motion.Popup())
 

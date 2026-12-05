@@ -2098,7 +2098,7 @@ func (s *desktop) agentScopeSelector(
 
 	ui.PopoverBase(c.Key("ext-scope-pop-"+key), btn, &s.ext.agentScopePopOpen, func(panel ui.Element) {
 		panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(264).Padding(10).Radius(14).Material(liquidPopoverMaterial(p, s.themeWave.active)).
+		panel.Width(264).Padding(10).Radius(14).Material(liquidPopoverMaterial(p, false)).
 			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 			Clip().TextColor(p.Text).Transition(motion.Popup())
 

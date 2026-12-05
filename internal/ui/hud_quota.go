@@ -757,7 +757,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 	ui.PopoverBase(c.Key("header-quota-pop"), btn, &s.quotaPopOpen, func(panel ui.Element) {
 		popTr := panelCornerOpenTransition(motion.Bottom, reduceMotion, s.themeWave.active)
 		panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(392).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+		panel.Width(392).Radius(16).Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
 			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(popTr)
 		popFocusWithin = panel.FocusWithin()
 		popPressedOutside = panel.PressedOutside()

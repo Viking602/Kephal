@@ -239,6 +239,23 @@ func maxCornerDist(ox, oy, w, h float32) float32 {
 	return float32(math.Hypot(float64(dx), float64(dy)))
 }
 
+// syncThemeWaveClock initializes or expires the active Light <-> Dark reveal wave
+// at the start of view() before applyTheme() runs so s.themeWave.active and p.Transition
+// stay synchronized on every frame, including the final settled frame.
+func (s *desktop) syncThemeWaveClock(c *ui.Context, winW, winH float32) {
+	if !s.themeWave.active || winW <= 0 || winH <= 0 {
+		return
+	}
+	now := c.Now()
+	if s.themeWave.startedAt.IsZero() {
+		s.themeWave.startedAt = now
+		return
+	}
+	if now.Sub(s.themeWave.startedAt) >= themeWaveDuration {
+		s.themeWave.clear()
+	}
+}
+
 // renderWorkbenchBackdrop renders the cached L0 atmospheric/wallpaper backdrop and,
 // during an active Light <-> Dark reveal wave, blends the cached new and old backdrops
 // plus the luminous wavefront rim in a single GPU Fragment shader pass.

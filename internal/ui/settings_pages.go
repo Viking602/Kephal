@@ -601,7 +601,7 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 
 	ui.PopoverBase(c.Key("settings-project-scope-pop"), trigger, &s.settingsProjectPopOpen, func(panel ui.Element) {
 		panel.AttachTo(trigger, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(296).Radius(radiusShell).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+		panel.Width(296).Radius(radiusShell).Material(liquidDropdownMaterial(p, false)).
 			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 			Clip().TextColor(p.Text).Transition(motion.Popup())
 
@@ -715,7 +715,7 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 
 		ui.PopoverBase(c.Key("proj-icon-pop-"+proj.ID), btn, &s.settingsProjectIconPopOpen, func(panel ui.Element) {
 			panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-			panel.Width(284).Padding(14).Radius(radiusShell).Material(liquidPopoverMaterial(p, s.themeWave.active)).
+			panel.Width(284).Padding(14).Radius(radiusShell).Material(liquidPopoverMaterial(p, false)).
 				Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 				Clip().TextColor(p.Text).Transition(motion.Popup())
 

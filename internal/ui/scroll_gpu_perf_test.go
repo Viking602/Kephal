@@ -495,14 +495,24 @@ func TestThemeWaveGPUProfile(t *testing.T) {
 			}
 			// Regression guards:
 			//  1. Zero CPU-rasterized MaskRadialGradient clip masks (saves ~16ms/frame & 20.7MB/frame uploads).
-			//  2. Zero live backdrop-blur TBDR render-pass splits during steady themeWave frames.
-			//  3. Paced 60 FPS cadence (<= 28 frames over 380ms).
+			//  2. Zero extra cached-canvas redraws on steady wave frames or on the final settled frame
+			//     (no temporary shellWrap.Cache() coordinate shifts or end-of-wave re-renders).
+			//  3. Steady backdrop taps stay bounded to the single down=4 floating composer Liquid Glass
+			//     pass (<= 1.0M taps) so composer/task bar never pop when themeWave ends while L1 shell
+			//     chrome remains zero-split translucent glass.
+			//  4. Paced 60 FPS cadence (<= 28 frames over 380ms).
 			if maskedClipOps != 0 {
 				t.Fatalf("[%s] expected 0 CPU-rasterized masked clip ops during themeWave, got %d", sc.name, maskedClipOps)
 			}
+			if steadyRedraws != 0 {
+				t.Fatalf("[%s] expected 0 cached-canvas redraws during steady themeWave frames, got %d", sc.name, steadyRedraws)
+			}
+			if lastRep.CanvasRedraws != 0 {
+				t.Fatalf("[%s] expected 0 cached-canvas redraws on final settled frame when themeWave ends, got %d (%v)", sc.name, lastRep.CanvasRedraws, lastRep.RedrawnCanvasIDs)
+			}
 			steadyTapsAvg := float64(steadyTaps) / float64(max(1, steadyFrames))
-			if steadyTapsAvg > 0 {
-				t.Fatalf("[%s] steady themeWave backdrop taps = %.2fM, expected 0 (no TBDR blur split during wave)", sc.name, steadyTapsAvg/1e6)
+			if steadyTapsAvg > 1_000_000 {
+				t.Fatalf("[%s] steady themeWave backdrop taps = %.2fM, expected <= 1.00M (composer down=4 only)", sc.name, steadyTapsAvg/1e6)
 			}
 			if frames > 28 {
 				t.Fatalf("[%s] expected paced 60 FPS wave (<= 28 frames over 380ms), got %d", sc.name, frames)

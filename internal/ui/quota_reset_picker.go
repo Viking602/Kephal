@@ -74,7 +74,7 @@ func (s *desktop) codexQuotaResetPickerModal(c *ui.Context, p palette) {
 		backdrop.Material(modalScrimGlassMaterial(p, backdropColor, 7)).Padding(16).
 			Transition(overlayFadeTransition(p, reduceMotion))
 		panel.Column().Label(title).Width(min(480, winW-32)).Padding(18).Gap(12).Radius(16).
-			Material(liquidDialogMaterial(p, s.themeWave.active)).
+			Material(liquidDialogMaterial(p, false)).
 			Border(1, liquidGlassBorder(p)).Shadow(0, 30, 80, 0, liquidGlassShadow(p)).
 			Transition(settingsModalTransition(p, reduceMotion)).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {

@@ -1273,7 +1273,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 					// Sibling glass surface avoids wrapping inner ui.List / ui.Scroll inside a
 					// rounded ancestor Clip(), eliminating CPU clipMasker rasterization during motion.
 					ui.Box(c.Key(opts.Key+"-studio-card-bg")).Absolute().Fill().ZIndex(-1).IgnoreInput(true).
-						Radius(radiusShell).Material(liquidPopoverMaterialAlpha(p, 0.30, 0.36, 0.42, s.themeWave.active)).
+						Radius(radiusShell).Material(liquidPopoverMaterialAlpha(p, 0.30, 0.36, 0.42, false)).
 						Border(1, liquidGlassBorder(p)).
 						Shadow(0, 16, 42, 0, panelShadow)
 
@@ -2004,7 +2004,7 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						}
 						ui.Box(c).Absolute().Fill().Radius(radiusShell).Background(scrimBg).
 							Padding(112, 16, 0, 16).AlignItems(ui.Center).Justify(ui.Start).Children(func() {
-							ui.Row(c).Padding(7, 11).Radius(10).Material(liquidPopoverMaterial(p, s.themeWave.active)).
+							ui.Row(c).Padding(7, 11).Radius(10).Material(liquidPopoverMaterial(p, false)).
 								Border(1, p.WarningFill.Alpha(0.45)).Shadow(0, 10, 24, 0, liquidGlassShadow(p)).Clip().Children(func() {
 								ui.Text(c, reason).FontSize(11).FontWeight(560).TextColor(p.Warning).SingleLine()
 							})
@@ -2073,7 +2073,7 @@ func (s *desktop) renderCindyModelConfigCard(
 	if cfg.Inline {
 		card.Background(p.Surface).Border(1, p.Accent.Alpha(0.32))
 	} else {
-		card.Material(liquidPopoverMaterialAlpha(p, 0.30, 0.36, 0.42, s.themeWave.active)).
+		card.Material(liquidPopoverMaterialAlpha(p, 0.30, 0.36, 0.42, false)).
 			Border(1, liquidGlassBorder(p)).
 			Shadow(0, 14, 38, 0, cfg.PanelShadow)
 	}

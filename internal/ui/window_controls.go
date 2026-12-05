@@ -126,9 +126,7 @@ func (s *desktop) renderWindowsCaptionControls(c *ui.Context, p palette, keyPref
 			btn := ui.ButtonBase(c.Key(key)).Label(label).
 				Size(32, 28).Radius(radiusControl).Center().Shrink(0).
 				Cursor(ui.CursorPointer)
-			if btnTrans.Duration > 0 {
-				btn.Transition(btnTrans)
-			}
+			btn.Transition(btnTrans)
 			if isMax && allowSnap {
 				btn.MaximizeButton()
 			}
@@ -150,10 +148,7 @@ func (s *desktop) renderWindowsCaptionControls(c *ui.Context, p palette, keyPref
 			}
 			btn.Background(bg)
 			btn.Children(func() {
-				ic := ui.Icon(c, glyph).FontSize(11.5).TextColor(fg)
-				if btnTrans.Duration > 0 {
-					ic.Transition(btnTrans)
-				}
+				ui.Icon(c, glyph).FontSize(11.5).TextColor(fg).Transition(btnTrans)
 			}).OnClick(onClick)
 		}
 

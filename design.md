@@ -203,7 +203,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 | --- | --- | --- | --- |
 | **L0 环境基底** | `workbench-backdrop` | 显式设备像素 `ui.Canvas`（`backdropCur` / `backdropOld` 双缓冲） | 主题线性/径向极光渐变 + FireFly 32px 古金格纹（浅色）或用户壁纸（叠加预折叠高斯模糊）。**100% 不透明覆盖全窗** |
 | **L1 静态悬浮壳层** | 顶部命令栏、左侧栏、中央主岛屿、右侧 Workspace/Subagent 岛屿、40px 会话子顶栏 | `translucentGlassMaterial` / `wallpaperShellGlassMaterial` / `wallpaperRightIslandMaterial` | **零 TBDR Pass 拆分（`Radius = 0`）**；叠加顶部斜向柔光镜面（`paintGlassOpticalSheen`）与 1px 上缘 Catchlight 高光倒角（`paintLiquidGlassBevel`）；外阴影 + 氛围径向光晕 + 玻璃着色 + 1px 边框全部融合进 `.Cache()`。**子顶栏禁堆叠第二层顶部高光，与主岛顶边浑然一体** |
-| **L2 交互悬浮坞与胶囊** | 底部悬浮 Composer 输入坞、选中胶囊、滚动到底部胶囊 | Composer：`liquidDockMaterial`（`themeWave` 时无缝切 `translucentDockMaterial`）；选中态：`paintLiquidActivePill`；回到底部：`translucentGlassMaterial` | Composer 具备真实 `glass.Glass` 实时折射与磨砂模糊（依赖 `MinHeight(115)` 锁定下采样 `down=2`）；选中态胶囊在浅色呈现立体白玉石英浮雕（顶缘高光 + 极浅底部投影），深色呈现通透主题着色玻璃 |
+| **L2 交互悬浮坞与胶囊** | 底部悬浮 Composer 输入坞、顶部任务进度胶囊/拉帘、选中胶囊、滚动到底部胶囊 | Composer：`liquidDockMaterial`；任务进度拉手/拉帘：`liquidPillMaterial` / `liquidDropdownMaterial`；选中态：`paintLiquidActivePill`；回到底部：`translucentGlassMaterial` | Composer 与任务进度条在静止、滚动及 `themeWave` 明暗切换全周期保持实时 `glass.Glass` 折射与磨砂模糊（Composer 依赖 `MinHeight(115)` 锁定下采样 `down=2`/`down=4`），绝不在波纹结束帧切换材质引发二次重绘 |
 | **L3 临时浮层与模态** | 下拉菜单、Popover、对话框、命令面板、设置液态玻璃大表（Settings Sheet） | `liquidPopoverMaterial` / `liquidDropdownMaterial` / `liquidDialogMaterial` / `liquidSettingsSheetMaterial` + `modalScrimGlassMaterial` | 高可读性实心感液态玻璃（浅色高光边 `liquidGlassBorder` + 大弥散柔影 `Shadow(0, 28, 84, 0, liquidGlassShadow)`），背景遮罩统一走 `modalScrimGlassMaterial` |
 
 ### 4.3 内置与自定义壁纸规范
@@ -215,7 +215,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 - **自定义壁纸导入约束**：支持本地常见图片格式，单文件上限 **`32 MB`**，导入解码归一化最大长边 **`2560 px`**，最多保存 **`24`** 张历史自定义壁纸，支持裁剪模式（默认 `ui.Cover`）。
 - **视觉一致性硬性禁令**：
   - **禁止在局部宽度的子盒子上使用 `scopedBlurFrostedMaterial`**（例如曾导致 804px 宽处产生明显垂直割裂线的局部模糊框）。跨宽栏位必须统一采用全宽均质透光材质。
-  - **禁止在明暗切换（`themeWave`）期间将悬浮栏/输入坞降级为实心 `Fallback`**，必须保持匹配透明度的 `translucentGlassMaterial` / `translucentDockMaterial`，杜绝结束帧“跳变闪烁”。
+  - **禁止在明暗切换（`themeWave`）期间将悬浮栏/输入坞/任务进度栏/弹层降级为实心 `Fallback` 或改切不同材质**，并禁止用临时外层 `atelier-shell-root.Cache()` 遮断实时玻璃对 `workbench-backdrop` 的采样，彻底杜绝波纹结束帧的额外二次渲染与跳变。
 
 ---
 
@@ -328,7 +328,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 - 触发点：用户点击主题/明暗切换按钮的精确屏幕坐标 `(OriginX, OriginY)`。
 - 时长与节拍：**`380ms`**，缓动 **`cubic-bezier(0.22, 0.85, 0.32, 1.0)`**，步进固定 **`16ms`（60 FPS 封顶）**——在 120Hz ProMotion 与 500Hz 高刷屏上大幅节省 GPU 功耗而视觉丝滑无断层。
 - 渲染实现：由单 Pass 编译期 GPU `Fragment` 着色器直接合成新旧两张设备像素级 `ui.Canvas` 背景，外带 **`14 DIP` 羽化过渡带**与 **`32.5 DIP` 柔和光晕波前环**。
-- **前景瞬切豁免**：在 `s.themeWave.active` 期间，将 `p.Transition = {Duration: -1, Colors: true}` 广播给全部子组件（含顶栏、工作区、浏览器栏、窗口控制键），确保文字/图标/边框瞬间就位不拖尾；同时外层 `atelier-shell-root` 启用 `.Clip().Cache()` 冻结静态前景，整帧仅提交 2 个 GPU 操作（`Effect` + `Image`），波纹结束自动释放离屏纹理。
+- **前景瞬切豁免**：在 `s.themeWave.active` 期间，将 `p.Transition = {Duration: -1, Colors: true}` 广播给全部子组件（含顶栏、工作区、浏览器栏、窗口控制键），并在 `view()` 起始即同步过期时钟（`syncThemeWaveClock`），确保文字/图标/边框在首帧一次性就位不拖尾。外层 `atelier-shell-root` 不额外包裹临时 `.Cache()`，直接复用各 L1 壳层已有的持久化 `.Cache()` 纹理，使稳态波纹帧与结束帧均保持 **0 次额外离屏画布重绘**，且 L2 液态玻璃组件始终采样真实动态波纹背景。
 
 ### 7.3 共享实时呼吸流光（`live_shimmer.go`）
 
@@ -486,15 +486,16 @@ Kephal 是全天常驻的桌面开发工具，以下性能规范属于**不可�
    - 全屏无文字背景（主题极光渐变 / 预折叠模糊壁纸）必须绘制进按设备物理像素（`pixW × pixH`）建键的双缓冲 `ui.Canvas`（`backdropCur` / `backdropOld`），避免 Affine 缩放管线开销，且免疫新图标载入 `MaskAtlas` 扩容引发的 `.Cache()` 误失效。
 5. **控制 Metal TBDR Backdrop Blur 渲染通道拆分**：
    - L1 静态悬浮壳层（顶栏、侧栏、左右中岛屿、会话子顶栏）与小尺寸浮动胶囊（回到底部按钮）**严禁使用实时 `glass.Glass` 背景模糊**，统一使用零拆分 `translucentGlassMaterial` + 预折叠模糊底图。
-   - L2 悬浮 Composer 保留真实实时玻璃模糊，但通过 **`MinHeight(115)`** 确保 1x 缩放下模糊半径 `>= 4.025px`，使 `mygo` 启用 `down=2` 下采样（约减少 **7.7×** 纹理采样次数）；在 `themeWave` 期间无缝切换为 `translucentDockMaterial`，避免整帧额外 TBDR 拆分且无任何不透明闪白。
+   - L2 悬浮 Composer 保留真实实时玻璃模糊，通过 **`MinHeight(115)`** 确保 1x 缩放下模糊半径 `>= 4.025px`，使 `mygo` 启用 `down=2`/`down=4` 下采样（约减少 **7.7×** 纹理采样次数，Retina 2x 仅 `0.74M` taps）；在 `themeWave` 期间保持同一 `liquidDockMaterial` 不降级切换，杜绝波纹结束时的二次渲染跳变。
 6. **静态前景离屏缓存纪律（`.Cache()`）**：
-   - 悬浮岛屿外阴影 + 径向光晕 + 丝绒底色 + 1px 边框在静止态合并至单张 `.Cache()` GPU 纹理；
-   - `themeWave` 播放期间将 `atelier-shell-root` 包裹 `.Clip().Cache()`，使稳态波纹帧降至 **2 个 GPU 操作**（着色器 `Effect` + 缓存前景 `Image`），波纹结束立刻移除 `.Cache()`，依赖 `mygo` 自动回收离屏纹理（`dropGroupLayer()`）。
+   - 顶栏、侧栏、中央主岛屿与右侧岛屿的外阴影 + 径向光晕 + 丝绒底色 + 1px 边框在静止态合并至各自的持久化 `.Cache()` GPU 纹理；
+   - `themeWave` 播放期间直接复用上述 L1 持久化缓存（不在 `atelier-shell-root` 叠加临时整窗 `.Cache()`），避免触发子画布坐标偏移重绘、20.7MB 瞬时显存峰值、Windows 字体灰阶抗锯齿切换以及对 L2 实时玻璃背景采样的遮断。
 7. **实测性能基线与自动化回归防线**：
-   - **Apple M3 Max（`2880×1800` Retina）明暗切换基线**：
-     - CPU 编码 + 上传：`2.08–2.36 ms`（较旧方案 `385–388 ms` 下降 **99.4%**）；
-     - `maskedClipOps`：`0`；稳态 `steadyTapsAvg`：`0`；
-     - 总 GPU 耗时（完整 380ms 动画累计）：`14.09–21.07 ms`（GPU 占空比 `3.7%–5.5%`，较初版 `170.2 ms` 下降 **89%–92%**）。
+   - **RTX 5070（`2880×1800` Retina 2x）明暗切换基线**：
+     - CPU 编码 + 上传：`0.00 ms`；`maskedClipOps`：`0`；
+     - 稳态波纹帧与波纹结束帧的离屏画布重绘数：**`0`**（仅首帧按新主题重绘 4 张 L1 持久化壳层画布）；
+     - 稳态 `steadyTapsAvg`：`0.59–0.74M`（仅单个 `down=4` 悬浮 Composer 液态玻璃通道）；
+     - 总 GPU 耗时（完整 380ms 动画累计）：`~7.6–8.1 ms`（GPU 占空比 `~2.0%`）。
    - **核心回归测试套件**（每次改动玻璃、主题、动效或布局前必须通过）：
      - `internal/ui/frosted_glass_test.go`（验证会话子顶栏零垂直割裂、零不透明闪白、透光一致性）
      - `internal/ui/theme_wave_*` / `internal/mygoimage/gpu_probe*.go`（验证 `CPUEncode`、`MaskedClipCount`、稳态 GPU 采样数与占空比）

@@ -49,6 +49,10 @@ func panelRevealProgress(el ui.Element, key string, open, reduceMotion, resetNow
 func (s *desktop) view(c *ui.Context) {
 	s.beginViewFrame(c)
 	defer s.endViewFrame()
+	width, height := c.Size()
+	if !s.starting && s.browserFull.tabID == 0 {
+		s.syncThemeWaveClock(c, width, height)
+	}
 	_, p := s.applyTheme(c)
 	c.SetMenuPresentation(ui.PopoverMenus)
 	// Handle selection changes made outside selectThreadWithHistory.
@@ -62,7 +66,6 @@ func (s *desktop) view(c *ui.Context) {
 	s.panelResetAnim = false
 
 	t, found := s.current()
-	width, height := c.Size()
 	browserHandlesEscape := s.browserOverlayHandlesEscape(c, t, found)
 	if full := s.browserFull; full.tabID != 0 {
 		tab, hasTab := full.view.tab(full.tabID)
@@ -258,18 +261,17 @@ func (s *desktop) view(c *ui.Context) {
 		}
 		s.renderWorkbenchBackdrop(c, p, width, height)
 		s.settingsOutsidePressed = false
+		// Do NOT wrap atelier-shell-root in an offscreen .Cache() during themeWave:
+		//  1. Each L1 shell background (topbar, sidebar, main island, right island) already
+		//     holds its own persistent .Cache() texture, so themeWave frames reuse them directly
+		//     with zero coordinate shifts and zero extra redraws when the wave finishes.
+		//  2. Live Liquid Glass descendants (floating composer dock, hanging task progress pill,
+		//     open plan sheet) MUST sample the real workbench-backdrop beneath the shell; an
+		//     isolated shell offscreen bitmap blinds their backdrop sampler to the wallpaper and
+		//     causes a jarring second re-render pop (10-25 RGB) the frame themeWave ends.
+		//  3. Keeps native subpixel text rendering uniform across Windows without a grayscale-AA
+		//     switch when themeWave settles.
 		shellWrap := ui.Column(c.Key("atelier-shell-root")).Fill().MinWidth(0).MinHeight(0)
-		if s.themeWave.active && !s.settings && !s.paletteOpen && !s.picker.open &&
-			!s.handoff.open && !s.reviewOpen && !s.imageViewer.open {
-			// During the 380ms circular theme reveal wave, cache the static foreground shell
-			// (clipped to window bounds so nested island caches keep exact coordinates with
-			// zero shadow-overhang shift) into a single GPU bitmap so Metal composites every
-			// wave frame in 2 draw calls (backdrop wave shader + foreground shell) instead of
-			// re-drawing 300+ fills, shadows, glyphs, and sub-islands every frame. MyGo
-			// automatically releases the temporary layer via dropGroupLayer() the frame the
-			// wave finishes (0 idle VRAM).
-			shellWrap.Clip().Cache()
-		}
 		shellWrap.Children(func() {
 			if narrow {
 				s.header(c, p, t, found, true)
@@ -647,7 +649,7 @@ func (s *desktop) renderCompactPage(c *ui.Context, p palette, t domain.Thread, f
 		}
 		width, height := c.Size()
 		chrome := resolveAtelierChrome(p)
-		bypassGlass := s.themeWave.active || s.workbench.stageAnim.active
+		bypassGlass := s.workbench.stageAnim.active
 		subOpen := s.subagentPanelOpen && found
 		if width < minConversationPaneWidth+minSubagentPaneWidth {
 			stage := ui.Column(c.Key("compact-sub-stage")).Grow(1).FillWidth().MinHeight(0).Clip()
@@ -1155,7 +1157,7 @@ func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...
 		panel.AttachTo(trigger, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
 		filterPanelFocusWithin = panel.FocusWithin()
 		filterPressedOutside = panel.PressedOutside()
-		panel.Width(284).Radius(14).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+		panel.Width(284).Radius(14).Material(liquidDropdownMaterial(p, false)).
 			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 			Clip().TextColor(p.Text).Transition(panelCornerOpenTransition(motion.Bottom, filterRM, filterInstant))
 
@@ -2174,7 +2176,7 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 			}
 			ov.Children(func() {
 				card := ui.Column(c.Key("command-palette-card")).Width(600).MaxWidth(600).Radius(16).
-					Material(liquidDialogMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+					Material(liquidDialogMaterial(p, false)).Border(1, liquidGlassBorder(p)).
 					Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().
 					Transition(modalTr)
 				if card.PressedOutside() {
@@ -2489,7 +2491,7 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 				}
 				ov.Children(func() {
 					card := ui.Column(c.Key("confirm-modal-card")).Width(440).MaxWidth(440).Padding(20).Gap(14).Radius(18).
-						Material(liquidDialogMaterial(p, s.themeWave.active)).Border(1, liquidGlassBorder(p)).
+						Material(liquidDialogMaterial(p, false)).Border(1, liquidGlassBorder(p)).
 						Shadow(0, 30, 80, 0, liquidGlassShadow(p)).
 						Transition(cardTr)
 					if card.PressedOutside() {
