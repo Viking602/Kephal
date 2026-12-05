@@ -1,50 +1,204 @@
-# Kephal
+<div align="center">
 
-用 Go 和 MyGo 构建的本地多 Agent 开发工作台。桌面界面通过本地 IPC 连接 daemon。独立运行的 daemon 可以在桌面进程退出后继续维护会话、验证和终端。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup-horizontal-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/lockup-horizontal-light.svg">
+  <img alt="Kephal" src="assets/brand/lockup-horizontal-dark.svg" height="56">
+</picture>
 
-## 启动
+<p><strong>A native, local-first multi-agent engineering workbench built with Go and MyGo.</strong></p>
 
-Windows 便携包 `kephal-windows-amd64.zip` 解压后可运行 `kephal.exe`。从源码构建需要 Go 1.27.4 和 Git。
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38BE9A.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.27.4">
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-555555.svg" alt="Platform: Windows | macOS | Linux">
+</p>
+
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+</div>
+
+---
+
+**Kephal** (developed in the `Akivili` repository) is a GPU-accelerated desktop workbench for orchestrating multiple AI coding agents side by side on your local machine. Its native desktop UI connects over local IPC to a persistent background daemon, so sessions, isolated Git worktrees, verification runs, and terminal panes survive desktop restarts.
+
+## Highlights
+
+- **Multi-Runtime Agent Orchestration** — Run **Codex**, **Claude Code**, **Antigravity (AGY)**, **Pi**, and **DimAgent** in one unified workbench with warm process pooling, zero-intrusion profile isolation, native in-app OAuth sign-in, per-session model & thinking-effort selection, live execution traces, mid-turn steering, and quota tracking.
+- **Cross-Agent Delegation & Automated Review** — Delegate subtasks across runtimes via `@agent` mentions or built-in MCP tools (`delegate_task`, `subagent_wait`, `subagent_followup`), coordinate sibling sessions with file-claim locks and bilateral messaging, hand off work across projects with frozen contracts, and run structured **Claude Review** loops (up to three revision rounds before delivery acceptance).
+- **Isolated Git Worktrees & GitHub Dock** — Every session can run in its own branch and Git worktree (plain directories are also supported). Inspect inline and side-by-side per-turn diffs, browse Git Log & branch workflows, and track Pull Requests, Issues, and CI status directly inside the workspace dock.
+- **Native VT Terminal & CLI Workbench** — Built-in Go VT terminal engine rendered natively in MyGo with split panes, scrollback, and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, persistent **Tern** terminal tabs, and a visual **DAG workflow** canvas.
+- **Pure-Go Embedded Browser & Computer Use** — Includes a **100% pure-Go (`CGO_ENABLED=0`) CEF 158** out-of-process browser engine (`sidecar/browser-engine`) powered by `purego` and shared-memory zero-copy frames, Chrome-based web verification with DOM assertions and screenshots, and progressive-disclosure **Computer Use (CUA)** with automatic password and secure-input guards.
+- **Built-in MCP Servers, Custom Providers & Plugins** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`), routes custom OpenAI / Anthropic / Magpie model providers, and supports lifecycle hooks (`hook-shim`), **moejs** JS/TS script plugins, and Pi marketplace extensions.
+- **End-to-End Encrypted Remote Relay** — Pair remote machines via QR code or SPAKE2 (`kephal relay`) to send RPCs and proxy sessions over E2EE without opening inbound ports.
+- **Atelier Floating Island UI** — Native desktop interface built on [MyGo](https://mygo.run/docs/ui) with calibrated Liquid Glass materials, multiple themes (FireFly, Nebula Glass, Graphite), light/dark modes, bilingual UI (English / Chinese), and strict **0 FPS at rest** GPU efficiency.
+
+## Supported Agent Runtimes
+
+| Runtime | Protocol / Transport | Auth & Isolation | Override Env Var |
+| --- | --- | --- | --- |
+| **Codex** | App Server JSON-RPC (warm process pool) | Native CLI OAuth / API key; zero-intrusion `CODEX_HOME` probe isolation | `VORTEX_CODEX` |
+| **Claude Code** | Headless `stream-json` + control channel | Native CLI OAuth / API key / custom Anthropic & Magpie routing | `VORTEX_CLAUDE` |
+| **Antigravity (AGY)** | ACP (`agy acp`), fallback `stream-json` | Native CLI OAuth; per-session model, effort & mode control | `VORTEX_AGY` |
+| **Pi** | Headless JSONL RPC (`pi --mode rpc`) | Multi-provider OAuth / API keys; `--agent-dir` isolation | `VORTEX_PI` |
+| **DimAgent** | Multiplexed `dim-app-server` JSON-RPC 2.0 NDJSON | Native CLI OAuth / isolated home daemon | `VORTEX_DIM` |
+
+## Getting Started
+
+### Prerequisites
+
+- **Go 1.27.4+**
+- **Git**
+- At least one supported agent CLI installed and authenticated (Codex, Claude Code, AGY, Pi, or DimAgent)
+- *(Optional)* Chrome or Chromium for external web verification checks
+
+### Build & Run from Source
+
+#### Windows (PowerShell)
 
 ```powershell
+git clone https://github.com/Viking602/Akivili.git
+cd Akivili
 .\scripts\gen-windows-rsrc.ps1
 go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
 .\bin\kephal.exe
 ```
 
-在 Windows 上运行 `scripts\package-windows.ps1` 可重新生成便携包，其中包含依赖许可。加上 `-Dev` 会生成 `kephal-dev-windows-amd64.zip`。
-
-在 macOS 上可通过 `bash scripts/package-macos.sh` 构建 `bin/Kephal.app`，加上 `--dev` 可构建 `bin/Kephal Dev.app`。在 macOS / Linux 上也可直接运行 `go run ./cmd/vortex gui`。内置终端使用 Go 实现的 VT 内核和 MyGo 原生控件，支持分屏、滚动历史和会话续接。浏览器验证使用已安装的 Chrome 或 Chromium。
-
-1. 在设置中确认运行时能被检测到，再导入一个已有提交的 Git 目录。
-2. 创建会话并发送任务。会话会生成独立分支和 worktree。在「工作区」可打开文件、比较变更、查看协作任务和浏览器证据。
-3. 在下方运行验证命令或打开终端。验证记录保留退出码、输出和对应代码快照。关闭终端面板后，重新打开即可接回同一 daemon 中的分屏和历史。
-
-需要退出整个桌面进程后继续运行终端时，先用 `kephal daemon` 启动独立后台，再用同一个数据目录打开 `kephal gui`。
-
-## 协作与审查
-
-在来源会话的「协作」面板选择另一个项目的目标会话。任务使用目标会话的运行时和基线创建独立执行会话。需求、可选契约文本及验证命令随任务保存。验证通过后，结果写入来源会话。勾选「验证通过后继续来源会话」可同时排入一轮后续消息。
-
-Codex 任务可选 Claude 审查，也可从当前 Codex 会话发起独立审查任务。Claude 读取冻结的 patch、需求、契约及测试证据，返回结构化结论。要求修改时最多排入三轮修正，每轮重新冻结并验证。点击「接收交付」时会再次比对工作树快照。
-
-浏览器验证接受本地 HTTP(S) 地址、CSS 选择器和预期文本，可选启动开发服务、填值和点击。Chrome 使用独立配置目录。检查记录保留页面、Target、断言、截图和诊断日志。
-
-## 运行时与数据目录
-
-- Release 和 Dev 分别使用 `~/.vortex` 和 `~/.vortex-dev`（Windows 下位于 `%USERPROFILE%`）。从 Vortex 升级时，Kephal 会从原位置读取会话、设置和浏览器资料。
-- 可通过 `VORTEX_DATA_DIR` 或 `--data-dir` 切换数据库、worktree 和工件目录。
-- `VORTEX_CODEX`、`VORTEX_CLAUDE`、`VORTEX_AGY`、`VORTEX_PI`、`VORTEX_CHROME` 可指定可执行文件路径。Windows 使用实际的 `.exe`。运行时沿用 CLI 自身的认证方式，模型可在新建会话时指定。
-- AGY 通过 ACP 服务（`agy acp`）接入：思考过程、工具调用、权限审批、模型 / 思考强度 / 模式按会话下发。设置 `VORTEX_AGY_TRANSPORT=stream-json` 可回退到旧的 print 模式（该模式不输出思考内容）。
-- Pi 通过原生无头 JSONL RPC（`pi --mode rpc`）接入：支持多供应商模型、思考强度切换、实时工具流、回合中引导（steer）、扩展 UI 审批卡片以及 `--agent-dir` 零侵入隔离。
-- `kephal doctor` 检查 CLI 和本地后台。支持 `gui`、`daemon`、`mcp`、`hook-shim`、`doctor`、`ctl` 入口。`mcp` 由 Codex 运行时拉起，访问范围绑定到活跃回合和已关联的协作任务。
-- 内置 MCP 的注册名分别是 `kephal`（工作区协作）、`kephal_computer`（桌面自动化）和 `kephal_browser`（内置浏览器）。例如，工作区提问工具的完整名称是 `mcp__kephal__ask_user`。
+To build a portable Windows archive (including `LICENSE`, `README.md`, and third-party dependency licenses):
 
 ```powershell
-.\bin\kephal.exe doctor
-.\bin\kephal.exe ctl snapshot
+.\scripts\package-windows.ps1         # -> dist/kephal-windows-amd64.zip
+.\scripts\package-windows.ps1 -Dev    # -> dist/kephal-dev-windows-amd64.zip
+```
+
+#### macOS
+
+```bash
+git clone https://github.com/Viking602/Akivili.git
+cd Akivili
+bash scripts/package-macos.sh         # -> bin/Kephal.app
+# Pass --dev to build bin/Kephal Dev.app
+```
+
+You can also launch directly from source without creating an `.app` bundle:
+
+```bash
+go run ./cmd/vortex gui
+```
+
+> **macOS packaging options:** Set `KEPHAL_SKIP_BROWSER_BUNDLE=1` to skip bundling Spotify CEF 158 into `Contents/Helpers`. For distribution builds, set `KEPHAL_SIGN_IDENTITY` (and optionally `KEPHAL_HARDENED_RUNTIME=1` and `KEPHAL_ENTITLEMENTS`) to sign with a Developer ID certificate.
+
+#### Linux
+
+```bash
+git clone https://github.com/Viking602/Akivili.git
+cd Akivili
+go build -o bin/kephal ./cmd/vortex
+./bin/kephal gui
+```
+
+### Basic Workflow
+
+1. Open **Settings → Runtimes** to confirm your installed agent CLIs are detected (or sign in via in-app OAuth / configure custom model providers).
+2. Import a Git repository (with at least one commit) or a plain working directory.
+3. Start a new session and send a task. Kephal provisions an isolated branch and worktree, streams thinking and tool traces in real time, and surfaces diffs, verification runs, collaboration handoffs, and browser evidence in the **Workspace** panel.
+4. Open the integrated terminal drawer to run commands inside the worktree. To keep sessions and terminals alive even after closing the desktop window, start `kephal daemon` first and connect `kephal gui` to the same data directory.
+
+## CLI Modes & Persistent Daemon
+
+The single `kephal` binary serves all desktop, daemon, diagnostic, relay, and MCP entrypoints:
+
+| Command | Description |
+| --- | --- |
+| `kephal` / `kephal gui` | Launch the native desktop workbench (single-instance per data directory). |
+| `kephal daemon` | Run the persistent background daemon independently of the GUI. |
+| `kephal doctor` | Inspect detected runtimes, Git, Chrome, Computer Use driver, and daemon connectivity as JSON. |
+| `kephal ctl <METHOD> [JSON]` | Invoke a daemon IPC method directly (supports `--command-id` for idempotent retries). |
+| `kephal relay <status\|host\|pair\|connect\|revoke\|ctl>` | Manage E2EE remote relay hosting, QR/SPAKE2 pairing, and remote RPC execution. |
+| `kephal mcp` | Stdio MCP server for `kephal` (workspace collaboration, `ask_user`, subagents, plugins). |
+| `kephal browser-mcp` | Stdio MCP server for `kephal_browser` (embedded CEF 158 browser control). |
+| `kephal computer-mcp` | Stdio MCP server for `kephal_computer` (desktop automation with secure-input guards). |
+| `kephal browser-engine` | Out-of-process pure-Go CEF 158 rendering engine entrypoint. |
+| `kephal hook-shim` | Execute shell or **moejs** JS/TS lifecycle hooks for agent events. |
+
+```bash
+# Diagnostics & IPC inspection
+kephal doctor
+kephal ctl snapshot
+```
+
+## Built-in MCP Servers
+
+Kephal registers three grant-scoped MCP servers bound to the active session turn:
+
+- **`kephal`** — Workspace coordination and cross-agent orchestration:
+  - Interactive prompts: `ask_user` (native single-select, multi-select, and free-text cards)
+  - Cross-agent delegation: `list_agents`, `delegate_task`, `subagent_status`, `subagent_wait`, `subagent_followup`, `subagent_cancel`
+  - Sibling session & handoff collaboration: `thread_list`, `session_claim_files`, `session_release_files`, `message_send`, `session_messages`, `task_status`, `artifact_read`, `artifact_publish`
+  - Plugin tools: dynamically registered `plugin_*` tools contributed by **moejs** extensions
+- **`kephal_browser`** — Progressive-disclosure embedded browser tools (`list_tools`, `call_tool`) backed by the CEF 158 sidecar with accessibility tree refs and automatic secret/password redaction.
+- **`kephal_computer`** — Progressive-disclosure desktop automation tools (`list_tools`, `call_tool`) with OS-level password and secure-input protection.
+
+## Configuration & Data Directories
+
+- **Release edition** stores its SQLite database, worktrees, logs, browser profiles, and artifacts in `~/.vortex` (`%USERPROFILE%\.vortex` on Windows).
+- **Dev edition** (built with `-tags dev`, or run with `VORTEX_DEV=1` / `VORTEX_CHANNEL=dev`) uses `~/.vortex-dev` for full side-by-side isolation while optionally reusing the Release CEF browser runtime read-only.
+- Override the data directory at any time with `--data-dir <PATH>` or `VORTEX_DATA_DIR`.
+
+### Key Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `VORTEX_DATA_DIR` | Custom directory for SQLite DB, worktrees, and artifacts. |
+| `VORTEX_DEV` / `VORTEX_CHANNEL` | Set `VORTEX_DEV=1` or `VORTEX_CHANNEL=dev` to run against the isolated Dev edition data dir. |
+| `VORTEX_CODEX`, `VORTEX_CLAUDE`, `VORTEX_AGY`, `VORTEX_PI`, `VORTEX_DIM` | Explicit executable paths for each agent runtime CLI. |
+| `VORTEX_AGY_TRANSPORT` | Set to `stream-json` to fall back from `agy acp` to legacy print mode. |
+| `VORTEX_CHROME` | Custom Chrome / Chromium binary path for web verification checks. |
+| `VORTEX_TERN` | Custom `tern` CLI binary path for persistent CLI workbench tabs. |
+| `VORTEX_BROWSER_OUT_OF_PROCESS` | Set to `0` on Windows to load CEF in-process instead of spawning `browser-engine`. |
+| `VORTEX_RELAY_URL` / `VORTEX_RELAY_KEY` | Relay server endpoint and optional registration key for `kephal relay`. |
+
+## Project Structure
+
+```text
+.
+├── cmd/vortex/              # Unified desktop, daemon, CLI, MCP & CEF subprocess entrypoint
+├── internal/
+│   ├── app/                 # Core daemon orchestration, RPC handlers, tasks, reviews, providers, relay
+│   ├── ui/                  # Native MyGo desktop UI, Atelier Liquid Glass design system, DAG & board views
+│   ├── runtime/             # Agent adapters: codex, claude, agy, pi, dim + shared protocol utilities
+│   ├── store/               # SQLite persistence, timeline indexing & embedded SQL migrations
+│   ├── terminal/            # Pure-Go VT terminal emulator, reflow, PTY & stream engine
+│   ├── browser/             # Embedded browser manager, SHM frame surface, CDP/AXTree agent & policy
+│   ├── cua/                 # Computer Use (CUA) driver facade & OS secure-input guards
+│   ├── tools/               # Built-in MCP servers (kephal, kephal_browser, kephal_computer)
+│   ├── workspace/           # Git worktrees, branch/log workflows, diffs, verification & webcheck
+│   ├── extensions/          # Hooks, MCP probing, moejs plugins & Pi marketplace compatibility
+│   ├── tern/                # Persistent Tern terminal session manager & visual DAG workflow storage
+│   ├── relay/               # SPAKE2 pairing & end-to-end encrypted relay client/host
+│   ├── ipc/                 # Local IPC transport between GUI, CLI, MCP servers & daemon
+│   └── domain/              # Shared domain models and state definitions
+├── sidecar/browser-engine/  # 100% pure-Go (CGO_ENABLED=0) CEF 158 browser engine sidecar
+├── assets/brand/            # Brand marks, lockups & platform application icons
+├── scripts/                 # Windows & macOS packaging and icon resource generation scripts
+├── design.md                # Atelier UI design language & GPU performance specification (zh-CN)
+└── docs/acceptance.md       # V1 implementation acceptance notes (zh-CN)
+```
+
+## Development & Testing
+
+```bash
 go test ./...
 go vet ./...
 ```
 
-见 [验收记录](docs/acceptance.md)。
+Additional technical documentation:
+- [UI Design System & Engineering Spec (`design.md`)](design.md)
+- [Pure-Go CEF 158 Browser Engine (`sidecar/browser-engine/README.md`)](sidecar/browser-engine/README.md)
+- [Acceptance Notes (`docs/acceptance.md`)](docs/acceptance.md)
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright © 2026 Viking602.

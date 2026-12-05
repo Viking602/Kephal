@@ -67,6 +67,7 @@ try {
     $dependencies | Set-Content -LiteralPath (Join-Path $stage 'dependencies.txt') -Encoding UTF8
     $goRoot = go env GOROOT
     Copy-Item -LiteralPath (Join-Path $goRoot 'LICENSE') -Destination (Join-Path $licenses 'go-LICENSE') -Force
+    Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination $stage -Force
     Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $stage -Force
     $docs = Join-Path $stage 'docs'
     $null = New-Item -ItemType Directory -Path $docs -Force

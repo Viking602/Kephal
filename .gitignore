@@ -1,6 +1,9 @@
 /bin/
 /dist/
 /.file/
+/docs/design-spec/
+/$prof
+*.syso
 *.p12
 *.cer
 *.mobileprovision

@@ -16,7 +16,7 @@ On Windows, the desktop starts a separate `kephal.exe browser-engine` process on
 ## Quick Local Build (100% Pure Go, ~1s)
 
 ```powershell
-cd D:\code\Akivili\sidecar\browser-engine
+cd sidecar/browser-engine
 $env:CGO_ENABLED = "0"
 go build -trimpath -ldflags "-s -w" -o .\dist\vortex-browser-engine.exe .\cmd\vortex-browser-engine
 ```
