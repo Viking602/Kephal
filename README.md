@@ -22,7 +22,7 @@
 
 ---
 
-**Kephal** (developed in the `Akivili` repository) is a GPU-accelerated desktop workbench for orchestrating multiple AI coding agents side by side on your local machine. Its native desktop UI connects over local IPC to a persistent background daemon, so sessions, isolated Git worktrees, verification runs, and terminal panes survive desktop restarts.
+**Kephal** is a GPU-accelerated desktop workbench for orchestrating multiple AI coding agents side by side on your local machine. Its native desktop UI connects over local IPC to a persistent background daemon, so sessions, isolated Git worktrees, verification runs, and terminal panes survive desktop restarts.
 
 ## Highlights
 
@@ -59,8 +59,8 @@
 #### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/Viking602/Akivili.git
-cd Akivili
+git clone https://github.com/Viking602/Kephal.git
+cd Kephal
 .\scripts\gen-windows-rsrc.ps1
 go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
 .\bin\kephal.exe
@@ -76,8 +76,8 @@ To build a portable Windows archive (including `LICENSE`, `README.md`, and third
 #### macOS
 
 ```bash
-git clone https://github.com/Viking602/Akivili.git
-cd Akivili
+git clone https://github.com/Viking602/Kephal.git
+cd Kephal
 bash scripts/package-macos.sh         # -> bin/Kephal.app
 # Pass --dev to build bin/Kephal Dev.app
 ```
@@ -93,8 +93,8 @@ go run ./cmd/vortex gui
 #### Linux
 
 ```bash
-git clone https://github.com/Viking602/Akivili.git
-cd Akivili
+git clone https://github.com/Viking602/Kephal.git
+cd Kephal
 go build -o bin/kephal ./cmd/vortex
 ./bin/kephal gui
 ```

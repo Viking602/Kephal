@@ -22,7 +22,7 @@
 
 ---
 
-**Kephal**（托管于 `Akivili` 仓库）是一个由 GPU 加速的原生桌面多 Agent 工程工作台。桌面前端通过本地 IPC 连接常驻后台 daemon，即使关闭桌面进程，会话、隔离的 Git worktree、验证任务与终端分屏依然可以持续运行并在重新打开后无损续接。
+**Kephal** 是一个由 GPU 加速的原生桌面多 Agent 工程工作台。桌面前端通过本地 IPC 连接常驻后台 daemon，即使关闭桌面进程，会话、隔离的 Git worktree、验证任务与终端分屏依然可以持续运行并在重新打开后无损续接。
 
 ## 核心特性
 
@@ -59,8 +59,8 @@
 #### Windows（PowerShell）
 
 ```powershell
-git clone https://github.com/Viking602/Akivili.git
-cd Akivili
+git clone https://github.com/Viking602/Kephal.git
+cd Kephal
 .\scripts\gen-windows-rsrc.ps1
 go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
 .\bin\kephal.exe
@@ -76,8 +76,8 @@ go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
 #### macOS
 
 ```bash
-git clone https://github.com/Viking602/Akivili.git
-cd Akivili
+git clone https://github.com/Viking602/Kephal.git
+cd Kephal
 bash scripts/package-macos.sh         # -> bin/Kephal.app
 # 加上 --dev 可构建 bin/Kephal Dev.app
 ```
@@ -93,8 +93,8 @@ go run ./cmd/vortex gui
 #### Linux
 
 ```bash
-git clone https://github.com/Viking602/Akivili.git
-cd Akivili
+git clone https://github.com/Viking602/Kephal.git
+cd Kephal
 go build -o bin/kephal ./cmd/vortex
 ./bin/kephal gui
 ```
