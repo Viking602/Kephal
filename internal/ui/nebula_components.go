@@ -193,7 +193,8 @@ func nebulaStatusPill(c *ui.Context, label string, hue ui.Color) {
 
 // nebulaCheckbox renders the Section 5.12 15×15 checkbox (SendGrad + white check when selected).
 func nebulaCheckbox(c *ui.Context, p palette, checked bool) {
-	box := ui.Box(c).Size(15, 15).Radius(4).Center().Shrink(0)
+	const checkboxRadius float32 = 4
+	box := ui.Box(c).Size(15, 15).Radius(checkboxRadius).Center().Shrink(0)
 	if checked {
 		box.Draw(func(pt *ui.Painter, r ui.Rect) {
 			pt.FillGradient(r, ui.LinearGradient{
@@ -202,7 +203,7 @@ func nebulaCheckbox(c *ui.Context, p palette, checked bool) {
 					{Color: p.SendGrad[0], At: 0},
 					{Color: p.SendGrad[1], At: 1},
 				},
-			}, 4)
+			}, checkboxRadius)
 		})
 		box.Children(func() {
 			ui.Icon(c, kubai.Check()).FontSize(10).TextColor(ui.Hex("#FFFFFF"))
@@ -212,48 +213,48 @@ func nebulaCheckbox(c *ui.Context, p palette, checked bool) {
 	}
 }
 
-// nebulaToggleSwitch renders the Section 5.12 32×18 Nebula switch (SendGrad active, 12px white thumb).
 func nebulaToggleSwitch(c *ui.Context, p palette, key, label string, checked bool, disabled bool, onChange func(bool)) {
-	btn := ui.ButtonBase(c.Key(key)).Label(label).Size(32, 18).Radius(9).Shrink(0).
+	next := checked
+	btn := ui.SwitchBase(c.Key(key), &next).Label(label).Size(32, 18).Radius(radiusPill).
 		Disabled(disabled).Transition(p.Transition)
 	if disabled {
 		btn.Opacity(0.42).Cursor(ui.CursorNotAllowed)
 	} else {
 		btn.Cursor(ui.CursorPointer)
 	}
-	target := float32(0)
-	if checked {
-		target = 1
-	}
+	target := boolToF32(next)
 	pos := target
-	if !(p.ReduceMotion || c.Preferences().ReduceMotion) {
+	if p.ReduceMotion || c.Preferences().ReduceMotion || p.Transition.Duration < 0 {
+		btn.Jump("sw-pos", target)
+	} else {
 		pos = clampF32(btn.AnimateTo("sw-pos", target, ui.Animation{Spring: ui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.12}}), 0, 1)
 	}
+	bg, border := glassChoiceTrackColors(p)
+	if btn.Hovered() && !disabled {
+		border = p.BorderStrong
+	}
 	btn.Draw(func(pt *ui.Painter, r ui.Rect) {
-		if pos > 0.05 {
-			pt.Fill(r, p.SurfacePressed, 9)
+		trackRadius := r.H / 2
+		pt.Fill(r, bg, trackRadius)
+		if pos > 0 {
 			pt.FillGradient(r, ui.LinearGradient{
 				Angle: 90,
 				Stops: []ui.GradientStop{
 					{Color: p.SendGrad[0].Alpha(pos), At: 0},
 					{Color: p.SendGrad[1].Alpha(pos), At: 1},
 				},
-			}, 9)
-		} else {
-			pt.Fill(r, p.SurfacePressed, 9)
-			pt.Stroke(r, p.Border, 9, 1)
+			}, trackRadius)
 		}
+		pt.Stroke(r, border.Mix(p.Accent.Alpha(0.55), pos), trackRadius, 1)
 		kx := r.X + 3 + pos*(r.W-18)
 		ky := r.Y + (r.H-12)/2
 		kr := ui.Rect{X: kx, Y: ky, W: 12, H: 12}
 		pt.Shadow(kr, 6, 0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.28))
 		pt.Fill(kr, ui.Hex("#FFFFFF"), 6)
 	})
-	btn.OnClick(func() {
-		if !disabled && onChange != nil {
-			onChange(!checked)
+	if btn.Changed() && next != checked && onChange != nil {
+		onChange(next)
 		}
-	})
 }
 
 // nebulaEmptyState renders the Section 5.11 empty state card (40px tile, 13/620 title, 11.5 desc, optional CTA).

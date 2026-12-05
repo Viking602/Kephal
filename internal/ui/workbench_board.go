@@ -1010,7 +1010,6 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 	st := s.workbench.boardState
 	zh := s.isZH()
 	reduceMotion := s.reduceMotion(c)
-	bypass := s.ghGlassBypass()
 
 	// Validate selected task still exists in board items.
 	var selectedItem *app.BoardItem
@@ -1097,7 +1096,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 			}
 
 			// Liquid Glass Elastic Sub-Tab Segmented Switch
-			s.renderBoardSubTabSwitch(c, p, len(st.Items), len(st.Issues), zh, reduceMotion, bypass)
+			s.renderBoardSubTabSwitch(c, p, len(st.Items), len(st.Issues), zh, reduceMotion)
 
 			ui.Spacer(c)
 
@@ -1142,7 +1141,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 		})
 
 		// ── Tier 2: Contextual Filter / GitHub Sync Strip (40px) ──
-		s.renderBoardFilterBar(c, p, st, zh, reduceMotion, bypass)
+		s.renderBoardFilterBar(c, p, st, zh, reduceMotion)
 
 		// Route GitHub sync errors through the unified top drop-down toast (deduplicated per message).
 		if st.SyncError != "" {
@@ -1186,7 +1185,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 	})
 }
 
-func (s *desktop) renderBoardSubTabSwitch(c *ui.Context, p palette, itemCount, issueCount int, zh, reduceMotion, bypass bool) {
+func (s *desktop) renderBoardSubTabSwitch(c *ui.Context, p palette, itemCount, issueCount int, zh, reduceMotion bool) {
 	type tabOpt struct {
 		idx   int
 		key   string
@@ -1201,19 +1200,20 @@ func (s *desktop) renderBoardSubTabSwitch(c *ui.Context, p palette, itemCount, i
 	if zh {
 		tabs[0].label = "看板任务"
 	}
-	track := ui.Row(c.Key("board-sub-tabs")).Padding(2.5).Gap(2).Radius(9.5).Shrink(0).
-		Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.70))
+	bg, border := glassChoiceTrackColors(p)
+	track := ui.Row(c.Key("board-sub-tabs")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).Padding(2.5).Gap(2).Radius(radiusPill).Shrink(0).
+		Background(bg).Border(1, border)
 	var pillItems []elasticPillItem
 	var glide bool
 	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-		paintLiquidElasticPill(pt, p, pr, 7, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
+		paintLiquidActivePill(pt, pr, pr.H/2, p, alpha)
 	}
 	track.Children(func() {
 		for _, tb := range tabs {
 			opt := tb
 			active := s.workbench.boardSubTab == opt.idx
-			btn := ui.ButtonBase(c.Key("board-subtab-"+opt.key)).Label(opt.label).
-				Height(24).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).
+			btn := ui.ButtonBase(c.Key("board-subtab-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
+				Height(24).Padding(0, 9).Gap(5).Radius(radiusPill).AlignItems(ui.Center).
 				Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 			applyGlassButtonMotion(btn, p, reduceMotion, false)
 			pillItems = append(pillItems, elasticPillItem{Key: opt.key, El: btn})
@@ -1224,7 +1224,7 @@ func (s *desktop) renderBoardSubTabSwitch(c *ui.Context, p palette, itemCount, i
 				fg = p.Text
 				fw = 600
 			} else if btn.Hovered() {
-				btn.Background(p.SurfaceHover.Alpha(0.55))
+				btn.Background(settingsGlassHoverBg(p))
 				fg = p.Text
 			}
 			btn.Children(func() {
@@ -1261,16 +1261,13 @@ func (s *desktop) renderBoardSubTabSwitch(c *ui.Context, p palette, itemCount, i
 	glide = snap.Active
 }
 
-func (s *desktop) renderBoardFilterBar(c *ui.Context, p palette, st app.BoardState, zh, reduceMotion, bypass bool) {
+func (s *desktop) renderBoardFilterBar(c *ui.Context, p palette, st app.BoardState, zh, reduceMotion bool) {
 	ui.Row(c.Key("board-filter-bar")).FillWidth().Height(40).Padding(0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).
 		Background(p.Surface.Alpha(0.32)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 		if s.workbench.boardSubTab == 1 {
 			// GitHub Issues contextual controls
-			repoBox := ui.Row(c).Width(216).Height(27).Padding(0, 8).Gap(6).Radius(7.5).
-				AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-			if repoBox.FocusWithin() {
-				repoBox.BorderColor(p.Accent)
-			}
+			repoBox := ui.Row(c).Width(216).Height(27).Padding(0, 8).Gap(6).AlignItems(ui.Center)
+			styleGlassField(repoBox, p, false)
 			repoBox.Children(func() {
 				ui.Icon(c, kubai.Globe()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 				glassTextInput(c.Key("board-repo-slug"), p, &s.workbench.repoSlugDraft).
@@ -1287,11 +1284,8 @@ func (s *desktop) renderBoardFilterBar(c *ui.Context, p palette, st app.BoardSta
 				Disabled(!s.connected || s.workbench.boardSyncingGH).
 				OnClick(s.syncBoardGitHubIssues)
 
-			searchBox := ui.Row(c).Width(210).Height(27).Padding(0, 8).Gap(6).Radius(7.5).
-				AlignItems(ui.Center).Background(p.Surface).Border(1, p.BorderSubtle)
-			if searchBox.FocusWithin() {
-				searchBox.BorderColor(p.Accent)
-			}
+			searchBox := ui.Row(c).Width(210).Height(27).Padding(0, 8).Gap(6).AlignItems(ui.Center)
+			styleGlassField(searchBox, p, false)
 			ph := "Filter issues…"
 			if zh {
 				ph = "筛选 Issue 标题或标签…"
@@ -1331,11 +1325,8 @@ func (s *desktop) renderBoardFilterBar(c *ui.Context, p palette, st app.BoardSta
 		}
 
 		// Kanban search field
-		searchBox := ui.Row(c).Width(216).Height(27).Padding(0, 8).Gap(6).Radius(7.5).
-			AlignItems(ui.Center).Background(p.Surface).Border(1, p.BorderSubtle)
-		if searchBox.FocusWithin() {
-			searchBox.BorderColor(p.Accent)
-		}
+		searchBox := ui.Row(c).Width(216).Height(27).Padding(0, 8).Gap(6).AlignItems(ui.Center)
+		styleGlassField(searchBox, p, false)
 		ph := "Search tasks…"
 		if zh {
 			ph = "搜索任务、标签或 Issue…"
@@ -1518,7 +1509,6 @@ func (s *desktop) renderBoardFilterBar(c *ui.Context, p palette, st app.BoardSta
 		}
 		s.ghLiquidPillBtn(c, p, "board-jump-dag", dagLbl, kubai.GitFork(), false, false, false).
 			OnClick(func() { s.setWorkbenchMode(workbenchDAG) })
-		_ = bypass
 	})
 }
 
@@ -1573,11 +1563,8 @@ func (s *desktop) renderManualTaskComposer(c *ui.Context, p palette) {
 
 			// Title + Description row
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-				titleBox := ui.Row(c).Grow(1).Height(34).Padding(0, 11).Radius(8.5).
-					AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-				if titleBox.FocusWithin() {
-					titleBox.BorderColor(p.Accent)
-				}
+				titleBox := ui.Row(c).Grow(1).Height(34).Padding(0, 11).AlignItems(ui.Center)
+				styleGlassField(titleBox, p, false)
 				ph := "Task title (e.g. Blackbox pixel settle test for player page)"
 				if zh {
 					ph = "输入任务标题（如：编写播放器切页帧耗时黑盒测试）"
@@ -1589,11 +1576,8 @@ func (s *desktop) renderManualTaskComposer(c *ui.Context, p palette) {
 						OnSubmit(s.submitManualBoardTask)
 				})
 
-				descBox := ui.Row(c).Grow(1).Height(34).Padding(0, 11).Radius(8.5).
-					AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-				if descBox.FocusWithin() {
-					descBox.BorderColor(p.Accent)
-				}
+				descBox := ui.Row(c).Grow(1).Height(34).Padding(0, 11).AlignItems(ui.Center)
+				styleGlassField(descBox, p, false)
 				dph := "Acceptance criteria / sandbox scope (optional)…"
 				if zh {
 					dph = "验收契约、目录隔离或黑盒说明（可选）…"
@@ -1713,11 +1697,8 @@ func (s *desktop) renderAITaskGenerator(c *ui.Context, p palette) {
 			})
 
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				inBox := ui.Row(c).Grow(1).Height(34).Padding(0, 11).Radius(8.5).
-					AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-				if inBox.FocusWithin() {
-					inBox.BorderColor(p.Accent)
-				}
+				inBox := ui.Row(c).Grow(1).Height(34).Padding(0, 11).AlignItems(ui.Center)
+				styleGlassField(inBox, p, false)
 				ph := "Describe the feature, PR check, or bug to decompose…"
 				if zh {
 					ph = "例如：排查播放器切页卡顿，拆分为黑盒基准复现、代码修复与强模型审查三个任务…"
@@ -2325,11 +2306,8 @@ func (s *desktop) renderBoardTaskInspector(c *ui.Context, p palette, it app.Boar
 						lbl = "任务标题"
 					}
 					ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-					box := ui.Row(c).FillWidth().Height(32).Padding(0, 9).Radius(8).
-						AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-					if box.FocusWithin() {
-						box.BorderColor(p.Accent)
-					}
+					box := ui.Row(c).FillWidth().Height(32).Padding(0, 9).AlignItems(ui.Center)
+					styleGlassField(box, p, false)
 					box.Children(func() {
 						glassTextInput(c.Key("board-insp-title"), p, &s.workbench.editTaskTitle).
 							Label(lbl).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
@@ -2467,13 +2445,10 @@ func (s *desktop) renderBoardTaskInspector(c *ui.Context, p palette, it app.Boar
 						lbl = "描述与验收契约"
 					}
 					ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-					box := ui.Column(c).FillWidth().MinHeight(110).Padding(8, 10).Radius(8).
-						Background(p.Surface).Border(1, p.Border)
-					if box.FocusWithin() {
-						box.BorderColor(p.Accent)
-					}
+					box := ui.Column(c).FillWidth().MinHeight(110).Padding(8, 10)
+					styleGlassField(box, p, false)
 					box.Children(func() {
-						ui.TextArea(c.Key("board-insp-desc"), &s.workbench.editTaskDesc).
+						glassTextArea(c.Key("board-insp-desc"), p, &s.workbench.editTaskDesc).Label(lbl).
 							FillWidth().MinHeight(94).FontSize(12).LineHeight(1.48).TextColor(p.Text).FocusRing(false)
 					})
 				})

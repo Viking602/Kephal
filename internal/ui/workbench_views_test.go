@@ -1006,10 +1006,13 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 		t.Fatalf("expected native JSON DSL editor open")
 	}
 	saveShotIfRequested(t, "dag-dsl-dark", tt.Image())
-	if err := tt.Click("← 返回画布"); err != nil {
+	if err := tt.Click("画布"); err != nil {
 		t.Fatalf("exit DSL mode: %v", err)
 	}
 	tt.Frame()
+	if d.dslMode {
+		t.Fatal("Canvas should close the JSON editor")
+	}
 
 	// Node Plugin Studio (native 3-pane IDE).
 	if err := tt.Click("节点编辑器"); err != nil {

@@ -150,8 +150,14 @@ func normalizeChangedDisplayPath(rawPath, worktree string) string {
 }
 
 func isEditToolTitle(title string) bool {
+	if title == "File changes" {
+		return true
+	}
+	if strings.HasPrefix(title, "Shell · ") {
+		return false
+	}
 	lowerTitle := strings.ToLower(strings.TrimSpace(title))
-	return title == "File changes" || lowerTitle == "edit" || lowerTitle == "write" || lowerTitle == "multiedit" ||
+	return lowerTitle == "edit" || lowerTitle == "write" || lowerTitle == "multiedit" ||
 		lowerTitle == "multi_edit" || lowerTitle == "notebookedit" || lowerTitle == "notebook_edit" ||
 		lowerTitle == "edit_file" || lowerTitle == "write_file" || lowerTitle == "write_to_file" ||
 		lowerTitle == "create_file" || lowerTitle == "delete_file" || lowerTitle == "remove_file" ||
@@ -448,10 +454,10 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 						toggleIcon = kubai.ChevronsDownUp()
 					}
 					toggleBtn := ui.ButtonBase(c.Key(row.key+"/toggle-all")).Label(toggleTip).
-						Size(26, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Size(26, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
+					styleFileListAction(toggleBtn, p)
 					icCol := p.IconMuted
-					if toggleBtn.Hovered() {
-						toggleBtn.Background(p.SurfaceHover)
+					if toggleBtn.Hovered() || toggleBtn.FocusVisible() {
 						icCol = p.Text
 					}
 					toggleBtn.Children(func() {
@@ -472,10 +478,10 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 
 				diffBtn := ui.ButtonBase(c.Key(row.key+"/open-diff")).Label(s.tr("Open diff")).
 					Height(24).Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
+					Cursor(ui.CursorPointer)
+				styleFileListAction(diffBtn, p)
 				diffFg := p.TextMuted
-				if diffBtn.Hovered() {
-					diffBtn.Background(p.SurfaceHover)
+				if diffBtn.Hovered() || diffBtn.FocusVisible() {
 					diffFg = p.Text
 				}
 				diffBtn.Children(func() {
@@ -498,10 +504,8 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 							leftPad := float32(6 + depth*16)
 							dirBtn := ui.ButtonBase(c.Key(dirKey)).Label(n.Name).Expanded(open).
 								FillWidth().Height(30).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
-								Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if dirBtn.Hovered() {
-								dirBtn.Background(p.SurfaceHover)
-							}
+								Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+							styleFileListAction(dirBtn, p)
 							prog := dirBtn.Animate("open", boolToF32(open), 140*time.Millisecond)
 							dirBtn.Children(func() {
 								ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).
@@ -533,10 +537,8 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 						}
 						fileBtn := ui.ButtonBase(c.Key(fileKey)).Label(n.Key).
 							FillWidth().Height(28).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
-							Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if fileBtn.Hovered() {
-							fileBtn.Background(p.SurfaceHover)
-						}
+							Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+						styleFileListAction(fileBtn, p)
 						fileBtn.Children(func() {
 							fileIconView(c, n.Key, 14)
 							ui.Text(c, n.Name).Font(p.CodeFont).FontSize(12).FontWeight(450).

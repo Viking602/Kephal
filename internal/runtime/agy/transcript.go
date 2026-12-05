@@ -102,31 +102,29 @@ func resolveAGYTranscriptPath(convID string) string {
 	if cid == "" || strings.ContainsAny(cid, `/\`) || cid == "." || cid == ".." {
 		return ""
 	}
-	checkRoot := func(root string) string {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			return ""
-		}
-		logsDir := filepath.Join(root, cid, ".system_generated", "logs")
-		full := filepath.Join(logsDir, "transcript_full.jsonl")
-		if info, err := os.Stat(full); err == nil && !info.IsDir() {
-			return full
-		}
-		compact := filepath.Join(logsDir, "transcript.jsonl")
-		if info, err := os.Stat(compact); err == nil && !info.IsDir() {
-			return compact
-		}
-		return ""
-	}
-	if p := checkRoot(agyTranscriptRootFn()); p != "" {
+	if p := transcriptPathInRoot(agyTranscriptRootFn(), cid); p != "" {
 		return p
 	}
 	agyIsolatedRootsMu.RLock()
 	roots := append([]string(nil), agyIsolatedRoots...)
 	agyIsolatedRootsMu.RUnlock()
 	for _, root := range roots {
-		if p := checkRoot(root); p != "" {
+		if p := transcriptPathInRoot(root, cid); p != "" {
 			return p
+		}
+	}
+	return ""
+}
+
+func transcriptPathInRoot(root, cid string) string {
+	if strings.TrimSpace(root) == "" {
+		return ""
+	}
+	logs := filepath.Join(root, cid, ".system_generated", "logs")
+	for _, name := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
+		path := filepath.Join(logs, name)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return path
 		}
 	}
 	return ""

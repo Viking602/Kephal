@@ -9,9 +9,9 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/ui/kubai"
 
 	"kephal/internal/domain"
 	"kephal/internal/platform"
@@ -249,14 +249,9 @@ func (s *desktop) renderCodexStepSummary(
 			prefix = "Editing "
 		}
 		name := strings.TrimSpace(pt.Object)
-		if name == "" {
-			if zh {
-				name = "文件"
-			} else {
-				name = "file"
-			}
-		}
-		if pt.IsRunning {
+		if pt.FileKey == "" && len(pt.EditFiles) == 0 {
+			renderText(pt.Label, p.TextMuted, 420)
+		} else if pt.IsRunning {
 			ui.Row(c).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
 				liveText(c, key+"/verb", prefix, true, reduceMotion).
 					FontSize(12.5).FontWeight(420).TextColor(p.TextMuted).SingleLine().Shrink(0)
@@ -544,56 +539,56 @@ func (s *desktop) v1ErrorCard(c *ui.Context, p palette, v *sessionView, e domain
 		Transition(traceCollapseTransition(p, reduceMotion)).Children(func() {
 		ui.Column(c).FillWidth().Padding(2, 0, 3, 16.5).Gap(4).
 			BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.75)).Children(func() {
-		// Up to 3 extracted key error lines directly on the canvas
-		if len(keyLines) > 0 {
-			ui.Column(c).FillWidth().Gap(1).Padding(1, 0, 2, 0).Children(func() {
-				for i, line := range keyLines {
-					fg := p.TextMuted
-					low := strings.ToLower(line)
-					if strings.Contains(low, "fail") || strings.Contains(low, "error") || strings.Contains(low, "fatal") || strings.Contains(low, "denied") {
-						fg = p.FailAccent
-					} else if goFileLocRe.MatchString(line) {
-						fg = p.Text
+			// Up to 3 extracted key error lines directly on the canvas
+			if len(keyLines) > 0 {
+				ui.Column(c).FillWidth().Gap(1).Padding(1, 0, 2, 0).Children(func() {
+					for i, line := range keyLines {
+						fg := p.TextMuted
+						low := strings.ToLower(line)
+						if strings.Contains(low, "fail") || strings.Contains(low, "error") || strings.Contains(low, "fatal") || strings.Contains(low, "denied") {
+							fg = p.FailAccent
+						} else if goFileLocRe.MatchString(line) {
+							fg = p.Text
+						}
+						ui.Text(c.Key(fmt.Sprintf("v1-err-l-%s-%d", e.ID, i)), line).
+							Font(p.CodeFont).FontSize(11.5).LineHeight(1.48).TextColor(fg).
+							SingleLine().Ellipsis("…").FillWidth().Selectable()
 					}
-					ui.Text(c.Key(fmt.Sprintf("v1-err-l-%s-%d", e.ID, i)), line).
-						Font(p.CodeFont).FontSize(11.5).LineHeight(1.48).TextColor(fg).
-						SingleLine().Ellipsis("…").FillWidth().Selectable()
+				})
+			}
+
+			// Borderless ghost action links
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				outLbl := s.tr("Full output")
+				if totalLines > 3 {
+					if zh {
+						outLbl = fmt.Sprintf("完整输出 · %d 行", totalLines)
+					} else {
+						outLbl = fmt.Sprintf("Full output · %d lines", totalLines)
+					}
+				}
+				open := v.expanded[e.ID]
+				outBtn := ui.ButtonBase(c.Key("v1-err-out-"+e.ID)).Label(outLbl).
+					Height(22).Padding(0, 6).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
+					Cursor(ui.CursorPointer).Transition(p.Transition)
+				if outBtn.Hovered() || open {
+					outBtn.Background(p.SurfaceHover.Alpha(0.72))
+				}
+				outBtn.Children(func() {
+					ui.Icon(c, kubai.ScrollText()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+					ui.Text(c, outLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+				}).OnClick(func() {
+					v.toggleTimelineDetails(e.ID)
+				})
+
+				copyPayload := strings.Join(keyLines, "\n")
+				if copyPayload == "" {
+					copyPayload = rawOut
+				}
+				if copyPayload != "" {
+					action.CopyButton(c.Key("v1-err-copy-"+e.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
 				}
 			})
-		}
-
-		// Borderless ghost action links
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			outLbl := s.tr("Full output")
-			if totalLines > 3 {
-				if zh {
-					outLbl = fmt.Sprintf("完整输出 · %d 行", totalLines)
-				} else {
-					outLbl = fmt.Sprintf("Full output · %d lines", totalLines)
-				}
-			}
-			open := v.expanded[e.ID]
-			outBtn := ui.ButtonBase(c.Key("v1-err-out-"+e.ID)).Label(outLbl).
-				Height(22).Padding(0, 6).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			if outBtn.Hovered() || open {
-				outBtn.Background(p.SurfaceHover.Alpha(0.72))
-			}
-			outBtn.Children(func() {
-				ui.Icon(c, kubai.ScrollText()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
-				ui.Text(c, outLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-			}).OnClick(func() {
-				v.toggleTimelineDetails(e.ID)
-			})
-
-			copyPayload := strings.Join(keyLines, "\n")
-			if copyPayload == "" {
-				copyPayload = rawOut
-			}
-			if copyPayload != "" {
-				action.CopyButton(c.Key("v1-err-copy-"+e.ID), copyPayload, action.CopyButtonProps{Size: ltheme.Small})
-			}
-		})
 		})
 	})
 }
@@ -773,13 +768,25 @@ type exploreGroupStats struct {
 	Benign   int
 	Fails    int
 	RunningN int
-	Duration time.Duration
+
+	firstStart, lastEnd time.Time
+	openEnd             bool
 }
 
-func computeExploreGroupStats(entries []domain.Entry, parsed []parsedTool, now time.Time) exploreGroupStats {
+func (st exploreGroupStats) duration(now time.Time) time.Duration {
+	end := st.lastEnd
+	if st.openEnd && now.After(end) {
+		end = now
+	}
+	if st.firstStart.IsZero() || !end.After(st.firstStart) {
+		return 0
+	}
+	return end.Sub(st.firstStart)
+}
+
+func computeExploreGroupStats(entries []domain.Entry, parsed []parsedTool) exploreGroupStats {
 	var st exploreGroupStats
 	fileSet := make(map[string]struct{}, len(parsed))
-	var minStart, maxEnd time.Time
 	for i, pt := range parsed {
 		if pt.IsRunning {
 			st.RunningN++
@@ -810,22 +817,18 @@ func computeExploreGroupStats(entries []domain.Entry, parsed []parsedTool, now t
 		}
 		if i < len(entries) && !entries[i].StartedAt.IsZero() {
 			sAt := entries[i].StartedAt
-			if minStart.IsZero() || sAt.Before(minStart) {
-				minStart = sAt
+			if st.firstStart.IsZero() || sAt.Before(st.firstStart) {
+				st.firstStart = sAt
 			}
 			eAt := entries[i].EndedAt
 			if pt.IsRunning || eAt.IsZero() {
-				eAt = now
-			}
-			if eAt.After(maxEnd) {
-				maxEnd = eAt
+				st.openEnd = true
+			} else if eAt.After(st.lastEnd) {
+				st.lastEnd = eAt
 			}
 		}
 	}
 	st.Files += len(fileSet)
-	if !minStart.IsZero() && maxEnd.After(minStart) {
-		st.Duration = maxEnd.Sub(minStart)
-	}
 	return st
 }
 
@@ -877,12 +880,13 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 	width, _ := c.Size()
 	narrow := width < 520
 
-	stats := computeExploreGroupStats(row.tools, summary.tools, now)
+	stats := summary.explore
+	duration := stats.duration(now)
 	live := stats.RunningN > 0
 	if live {
 		c.After(250 * time.Millisecond)
 	}
-	countDesc := formatExploreCounts(stats, zh)
+	countDesc := summary.exploreLabel
 
 	isRunActive := false
 	if run, ok := s.run(row.runID); ok && (run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling) {
@@ -957,12 +961,12 @@ func (s *desktop) v1ExploreGroup(c *ui.Context, p palette, v *sessionView, row *
 					}
 					ui.Text(c, bLbl).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
 				}
-				if stats.Duration >= time.Second && !narrow {
+				if duration >= time.Second && !narrow {
 					dCol := p.TextSubtle
 					if live {
 						dCol = p.RunAccent
 					}
-					ui.Text(c, fmtTraceDur(stats.Duration, zh)).Font(p.CodeFont).FontFeatures("tnum").
+					ui.Text(c, fmtTraceDur(duration, zh)).Font(p.CodeFont).FontFeatures("tnum").
 						FontSize(11).TextColor(dCol).SingleLine()
 				}
 				ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
@@ -1338,190 +1342,190 @@ func (s *desktop) v1ExpandedInspector(c *ui.Context, p palette, owner ui.Element
 
 	ui.Box(c.Key("tool-rail-"+e.ID)).FillWidth().Padding(2, 0, 6, 10).Children(func() {
 		ui.Column(c).FillWidth().Padding(2, 0, 4, 15).Gap(6).Children(func() {
-		// Multi-file edit flat inline links (no card or bordered chips)
-		if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
-			ui.Row(c.Key("tool-edit-files-" + e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-				for i, f := range pt.EditFiles {
-					ui.Row(c.Key(fmt.Sprintf("edit-f-%s-%d", e.ID, i))).Height(20).Gap(5).
-						AlignItems(ui.Center).Children(func() {
-						fileIconView(c, f.Path, 12)
-						ui.Text(c, shortBasePath(f.Path)).Font(p.CodeFont).FontSize(11).FontWeight(520).
-							TextColor(p.TextMuted).SingleLine()
-						if f.Added > 0 || f.Removed > 0 {
-							animatedDiffStats(c, p, fmt.Sprintf("fdiff-%s-%d", e.ID, i), f.Added, f.Removed, pt.IsRunning)
-						}
-					})
-				}
-			})
-		}
-
-		// Command line
-		if hasCmd {
-			cmdText := strings.Trim(pt.RawCommand, "\r\n")
-			cmdDisplay := "$ " + cmdText
-			cmdBar := ui.Row(c.Key("tool-cmd-bar-" + e.ID)).FillWidth().AlignItems(ui.Start).Gap(6)
-			cmdBar.Children(func() {
-				ui.Scroll(c.Key("tool-cmd-" + e.ID)).MaxHeight(120).Grow(1).MinWidth(0).Padding(0, 6, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-					renderSyntaxCode(c, "cmd-hl-"+e.ID, cmdDisplay, "bash", p.CodeFont, 11.5, 1.55, true, 6, 8)
-				})
-				ui.Row(c).Padding(3, 2, 2, 4).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-					if pt.ExitCode != nil && *pt.ExitCode != 0 {
-						ecCol := p.TextSubtle
-						if pt.IsRealError {
-							ecCol = p.FailAccent
-						}
-						ecLbl := fmt.Sprintf("exit %d", *pt.ExitCode)
-						if zh {
-							ecLbl = fmt.Sprintf("退出码 %d", *pt.ExitCode)
-						}
-						ui.Text(c, ecLbl).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(ecCol).SingleLine()
-					}
-					action.CopyButton(c.Key("copy-cmd-"+e.ID), cmdText, action.CopyButtonProps{Size: ltheme.Small})
-				})
-			})
-			if hasOut {
-				ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.75))
-			}
-		}
-
-		// Flat text filter links (no boxed toolbar or bordered pills)
-		showErrFilter := hasOut && (pt.IsRealError || pt.Category == toolCatTest || pt.Category == toolCatBuild)
-		showMCPToggle := hasOut && pt.Category == toolCatMCP
-		if showErrFilter || showMCPToggle {
-			ui.Row(c.Key("insp-bar-" + e.ID)).FillWidth().Height(22).Gap(10).AlignItems(ui.Center).Children(func() {
-				tabBtn := func(k, label string, active bool, onClick func()) {
-					btn := ui.ButtonBase(c.Key(k)).Label(label).Height(20).Padding(0, 4).Radius(4).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-					fg := p.TextSubtle
-					if active {
-						fg = p.Text
-					} else if btn.Hovered() {
-						fg = p.TextMuted
-					}
-					btn.Children(func() {
-						ui.Text(c, label).FontSize(11).FontWeight(500).TextColor(fg).SingleLine()
-					}).OnClick(onClick)
-				}
-				if showErrFilter {
-					allLbl := s.tr("All")
-					if totalLines > 0 {
-						allLbl = fmt.Sprintf("%s %d", allLbl, totalLines)
-					}
-					errLbl := s.tr("Errors only")
-					if zh {
-						errLbl = "只看错误"
-					}
-					tabBtn("f-all-"+e.ID, allLbl, !st.filterErrOnly, func() { st.filterErrOnly = false })
-					tabBtn("f-err-"+e.ID, errLbl, st.filterErrOnly, func() { st.filterErrOnly = true })
-				}
-				if showMCPToggle {
-					structLbl := "结构化"
-					rawLbl := "原始 JSON"
-					if !zh {
-						structLbl = "Structured"
-						rawLbl = "Raw JSON"
-					}
-					tabBtn("mcp-st-"+e.ID, structLbl, !st.rawJSON, func() { st.rawJSON = false })
-					tabBtn("mcp-raw-"+e.ID, rawLbl, st.rawJSON, func() { st.rawJSON = true })
-				}
-				ui.Spacer(c)
-				if e.OutputBytes > 64*1024 {
-					kb := float64(e.OutputBytes) / 1024.0
-					lbl := fmt.Sprintf("超过 64 KB (%.0f KB)", kb)
-					if !zh {
-						lbl = fmt.Sprintf(">64 KB (%.0f KB)", kb)
-					}
-					ui.Text(c, lbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-				}
-			})
-		}
-
-		// Structured MCP output
-		if showMCPToggle && !st.rawJSON {
-			if obj, _ := splitLeadingJSONObject(outText); len(obj) > 0 {
-				keys := make([]string, 0, len(obj))
-				for k := range obj {
-					keys = append(keys, k)
-				}
-				sort.Strings(keys)
-				ui.Column(c.Key("mcp-kv-" + e.ID)).FillWidth().Gap(4).Children(func() {
-					limit := min(len(keys), 12)
-					for _, k := range keys[:limit] {
-						valBytes, _ := json.Marshal(obj[k])
-						valStr := redactSensitiveText(truncateInline(strings.Trim(string(valBytes), `"`), 120))
-						ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
-							ui.Text(c, k).Font(p.CodeFont).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Width(116).SingleLine().Ellipsis("…").Shrink(0)
-							ui.Text(c, valStr).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).Selectable()
+			// Multi-file edit flat inline links (no card or bordered chips)
+			if (pt.Category == toolCatEdit || pt.Category == toolCatScript) && len(pt.EditFiles) > 1 {
+				ui.Row(c.Key("tool-edit-files-" + e.ID)).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+					for i, f := range pt.EditFiles {
+						ui.Row(c.Key(fmt.Sprintf("edit-f-%s-%d", e.ID, i))).Height(20).Gap(5).
+							AlignItems(ui.Center).Children(func() {
+							fileIconView(c, f.Path, 12)
+							ui.Text(c, shortBasePath(f.Path)).Font(p.CodeFont).FontSize(11).FontWeight(520).
+								TextColor(p.TextMuted).SingleLine()
+							if f.Added > 0 || f.Removed > 0 {
+								animatedDiffStats(c, p, fmt.Sprintf("fdiff-%s-%d", e.ID, i), f.Added, f.Removed, pt.IsRunning)
+							}
 						})
 					}
 				})
+			}
+
+			// Command line
+			if hasCmd {
+				cmdText := strings.Trim(pt.RawCommand, "\r\n")
+				cmdDisplay := "$ " + cmdText
+				cmdBar := ui.Row(c.Key("tool-cmd-bar-" + e.ID)).FillWidth().AlignItems(ui.Start).Gap(6)
+				cmdBar.Children(func() {
+					ui.Scroll(c.Key("tool-cmd-"+e.ID)).MaxHeight(120).Grow(1).MinWidth(0).Padding(0, 6, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
+						renderSyntaxCode(c, "cmd-hl-"+e.ID, cmdDisplay, "bash", p.CodeFont, 11.5, 1.55, true, 6, 8)
+					})
+					ui.Row(c).Padding(3, 2, 2, 4).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if pt.ExitCode != nil && *pt.ExitCode != 0 {
+							ecCol := p.TextSubtle
+							if pt.IsRealError {
+								ecCol = p.FailAccent
+							}
+							ecLbl := fmt.Sprintf("exit %d", *pt.ExitCode)
+							if zh {
+								ecLbl = fmt.Sprintf("退出码 %d", *pt.ExitCode)
+							}
+							ui.Text(c, ecLbl).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(ecCol).SingleLine()
+						}
+						action.CopyButton(c.Key("copy-cmd-"+e.ID), cmdText, action.CopyButtonProps{Size: ltheme.Small})
+					})
+				})
+				if hasOut {
+					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle.Alpha(0.75))
+				}
+			}
+
+			// Flat text filter links (no boxed toolbar or bordered pills)
+			showErrFilter := hasOut && (pt.IsRealError || pt.Category == toolCatTest || pt.Category == toolCatBuild)
+			showMCPToggle := hasOut && pt.Category == toolCatMCP
+			if showErrFilter || showMCPToggle {
+				ui.Row(c.Key("insp-bar-" + e.ID)).FillWidth().Height(22).Gap(10).AlignItems(ui.Center).Children(func() {
+					tabBtn := func(k, label string, active bool, onClick func()) {
+						btn := ui.ButtonBase(c.Key(k)).Label(label).Height(20).Padding(0, 4).Radius(4).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						fg := p.TextSubtle
+						if active {
+							fg = p.Text
+						} else if btn.Hovered() {
+							fg = p.TextMuted
+						}
+						btn.Children(func() {
+							ui.Text(c, label).FontSize(11).FontWeight(500).TextColor(fg).SingleLine()
+						}).OnClick(onClick)
+					}
+					if showErrFilter {
+						allLbl := s.tr("All")
+						if totalLines > 0 {
+							allLbl = fmt.Sprintf("%s %d", allLbl, totalLines)
+						}
+						errLbl := s.tr("Errors only")
+						if zh {
+							errLbl = "只看错误"
+						}
+						tabBtn("f-all-"+e.ID, allLbl, !st.filterErrOnly, func() { st.filterErrOnly = false })
+						tabBtn("f-err-"+e.ID, errLbl, st.filterErrOnly, func() { st.filterErrOnly = true })
+					}
+					if showMCPToggle {
+						structLbl := "结构化"
+						rawLbl := "原始 JSON"
+						if !zh {
+							structLbl = "Structured"
+							rawLbl = "Raw JSON"
+						}
+						tabBtn("mcp-st-"+e.ID, structLbl, !st.rawJSON, func() { st.rawJSON = false })
+						tabBtn("mcp-raw-"+e.ID, rawLbl, st.rawJSON, func() { st.rawJSON = true })
+					}
+					ui.Spacer(c)
+					if e.OutputBytes > 64*1024 {
+						kb := float64(e.OutputBytes) / 1024.0
+						lbl := fmt.Sprintf("超过 64 KB (%.0f KB)", kb)
+						if !zh {
+							lbl = fmt.Sprintf(">64 KB (%.0f KB)", kb)
+						}
+						ui.Text(c, lbl).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+					}
+				})
+			}
+
+			// Structured MCP output
+			if showMCPToggle && !st.rawJSON {
+				if obj, _ := splitLeadingJSONObject(outText); len(obj) > 0 {
+					keys := make([]string, 0, len(obj))
+					for k := range obj {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					ui.Column(c.Key("mcp-kv-" + e.ID)).FillWidth().Gap(4).Children(func() {
+						limit := min(len(keys), 12)
+						for _, k := range keys[:limit] {
+							valBytes, _ := json.Marshal(obj[k])
+							valStr := redactSensitiveText(truncateInline(strings.Trim(string(valBytes), `"`), 120))
+							ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+								ui.Text(c, k).Font(p.CodeFont).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Width(116).SingleLine().Ellipsis("…").Shrink(0)
+								ui.Text(c, valStr).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).Selectable()
+							})
+						}
+					})
+					return
+				}
+			}
+
+			// Long-output Head + Folded Middle + Tail view (borderless hairline divider)
+			if hasOut && !formattedEditDiff && !st.filterErrOnly && e.OutputHead != "" && e.OutputTail != "" && e.OutputLines > 400 && !st.showAllFolded {
+				omitted := max(1, e.OutputLines-400)
+				foldLbl := fmt.Sprintf("中间 %d 行已折叠 · 只保留头 200 行和尾 200 行 (共 %.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
+				if !zh {
+					foldLbl = fmt.Sprintf("%d middle lines folded · head 200 & tail 200 kept (%.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
+				}
+				ui.Scroll(c.Key("tool-output-ht-"+e.ID)).MaxHeight(260).FillWidth().Padding(0, 6, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						renderSyntaxCode(c, "hl-head-"+e.ID, platform.RepairMojibake(e.OutputHead), "", p.CodeFont, 11.5, 1.52, true, 6, 8)
+						ui.Row(c).FillWidth().Height(22).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Box(c).Width(16).Height(1).Background(p.BorderSubtle).Shrink(0)
+							ui.Text(c, foldLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+							ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
+						})
+						renderSyntaxCode(c, "hl-tail-"+e.ID, platform.RepairMojibake(e.OutputTail), "", p.CodeFont, 11.5, 1.52, true, 6, 8)
+					})
+				})
 				return
 			}
-		}
 
-		// Long-output Head + Folded Middle + Tail view (borderless hairline divider)
-		if hasOut && !formattedEditDiff && !st.filterErrOnly && e.OutputHead != "" && e.OutputTail != "" && e.OutputLines > 400 && !st.showAllFolded {
-			omitted := max(1, e.OutputLines-400)
-			foldLbl := fmt.Sprintf("中间 %d 行已折叠 · 只保留头 200 行和尾 200 行 (共 %.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
-			if !zh {
-				foldLbl = fmt.Sprintf("%d middle lines folded · head 200 & tail 200 kept (%.0f KB)", omitted, float64(max(e.OutputBytes, len(outText)))/1024.0)
-			}
-			ui.Scroll(c.Key("tool-output-ht-" + e.ID)).MaxHeight(260).FillWidth().Padding(0, 6, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					renderSyntaxCode(c, "hl-head-"+e.ID, platform.RepairMojibake(e.OutputHead), "", p.CodeFont, 11.5, 1.52, true, 6, 8)
-					ui.Row(c).FillWidth().Height(22).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Box(c).Width(16).Height(1).Background(p.BorderSubtle).Shrink(0)
-						ui.Text(c, foldLbl).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-						ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle)
-					})
-					renderSyntaxCode(c, "hl-tail-"+e.ID, platform.RepairMojibake(e.OutputTail), "", p.CodeFont, 11.5, 1.52, true, 6, 8)
-				})
-			})
-			return
-		}
-
-		// Standard or filtered output
-		if hasOut {
-			displayOut := outText
-			if st.filterErrOnly {
-				var filtered []string
-				for _, raw := range strings.Split(strings.ReplaceAll(outText, "\r\n", "\n"), "\n") {
-					low := strings.ToLower(raw)
-					if strings.Contains(low, "fail") || strings.Contains(low, "error") ||
-						strings.Contains(low, "panic") || strings.Contains(low, "fatal") ||
-						goFileLocRe.MatchString(raw) {
-						filtered = append(filtered, raw)
+			// Standard or filtered output
+			if hasOut {
+				displayOut := outText
+				if st.filterErrOnly {
+					var filtered []string
+					for _, raw := range strings.Split(strings.ReplaceAll(outText, "\r\n", "\n"), "\n") {
+						low := strings.ToLower(raw)
+						if strings.Contains(low, "fail") || strings.Contains(low, "error") ||
+							strings.Contains(low, "panic") || strings.Contains(low, "fatal") ||
+							goFileLocRe.MatchString(raw) {
+							filtered = append(filtered, raw)
+						}
+					}
+					if len(filtered) > 0 {
+						displayOut = strings.Join(filtered, "\n")
+					} else if zh {
+						displayOut = "(未匹配到错误行)"
+					} else {
+						displayOut = "(No matching error lines)"
 					}
 				}
-				if len(filtered) > 0 {
-					displayOut = strings.Join(filtered, "\n")
-				} else if zh {
-					displayOut = "(未匹配到错误行)"
-				} else {
-					displayOut = "(No matching error lines)"
+				lang := ""
+				if pt.IsDiff {
+					lang = "diff"
 				}
-			}
-			lang := ""
-			if pt.IsDiff {
-				lang = "diff"
-			}
-			outWrap := ui.Box(c.Key("tool-out-wrap-" + e.ID)).FillWidth()
-			outWrap.Children(func() {
-				ui.Scroll(c.Key("tool-output-" + e.ID)).MaxHeight(240).FillWidth().Padding(0, 10, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-					renderSyntaxCode(c, "hl-"+e.ID, displayOut, lang, p.CodeFont, 11.5, 1.52, true, 6, 8)
+				outWrap := ui.Box(c.Key("tool-out-wrap-" + e.ID)).FillWidth()
+				outWrap.Children(func() {
+					ui.Scroll(c.Key("tool-output-"+e.ID)).MaxHeight(240).FillWidth().Padding(0, 10, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
+						renderSyntaxCode(c, "hl-"+e.ID, displayOut, lang, p.CodeFont, 11.5, 1.52, true, 6, 8)
+					})
+					showOutCopy := outWrap.Hovered() || outWrap.FocusWithin()
+					outCopyOp := outWrap.Animate("out-copy-op", boolToF32(showOutCopy), 130*time.Millisecond)
+					copyWrap := ui.Box(c).Absolute().Top(2).Right(scrollbarGutter).Radius(5).
+						Background(p.Canvas.Alpha(0.88)).Opacity(outCopyOp)
+					if !showOutCopy {
+						copyWrap.PassThrough()
+					}
+					copyWrap.Children(func() {
+						action.CopyButton(c.Key("copy-out-"+e.ID), displayOut, action.CopyButtonProps{Size: ltheme.Small})
+					})
 				})
-				showOutCopy := outWrap.Hovered() || outWrap.FocusWithin()
-				outCopyOp := outWrap.Animate("out-copy-op", boolToF32(showOutCopy), 130*time.Millisecond)
-				copyWrap := ui.Box(c).Absolute().Top(2).Right(scrollbarGutter).Radius(5).
-					Background(p.Canvas.Alpha(0.88)).Opacity(outCopyOp)
-				if !showOutCopy {
-					copyWrap.PassThrough()
-				}
-				copyWrap.Children(func() {
-					action.CopyButton(c.Key("copy-out-"+e.ID), displayOut, action.CopyButtonProps{Size: ltheme.Small})
-				})
-			})
-		}
+			}
 		})
 	})
 }

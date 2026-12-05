@@ -5,16 +5,15 @@ import (
 	"sort"
 	"strings"
 
-	"kephal/internal/app"
-	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/choice"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"kephal/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 type handoffView struct {
@@ -350,10 +349,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 		ui.Column(c).Gap(12).Children(func() {
 			ui.Column(c).Gap(5).Children(func() {
 				fieldLabel(c, p, s.tr("Target session"))
-				field.Select(c.Key("handoff-target"), &h.target, field.SelectProps{
-					Options:     opts,
-					Placeholder: s.tr("Target session"),
-				}).Label(s.tr("Target session"))
+				glassSelectField(c.Key("handoff-target"), p, &h.target, s.tr("Target session"), opts)
 			})
 			ui.Column(c).Gap(5).Children(func() {
 				fieldLabel(c, p, s.tr("Task title"))
@@ -388,7 +384,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 			if canReview {
 				if selected.ID != source.ID {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						choice.Checkbox(c.Key("handoff-review"), &h.review, s.tr("Require Claude review"), choice.CheckboxProps{})
+						glassCheckbox(c.Key("handoff-review"), p, &h.review, s.tr("Require Claude review"))
 						runtimeLogo(c, "claude", 14)
 					})
 				}
@@ -402,7 +398,7 @@ func (s *desktop) handoffDialog(c *ui.Context, p palette) {
 				}
 			}
 
-			choice.Checkbox(c.Key("handoff-wake"), &h.wake, s.tr("Continue source session after verification"), choice.CheckboxProps{})
+			glassCheckbox(c.Key("handoff-wake"), p, &h.wake, s.tr("Continue source session after verification"))
 
 			ui.Row(c).Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
 				if p.Nebula {

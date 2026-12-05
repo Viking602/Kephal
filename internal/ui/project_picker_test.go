@@ -336,3 +336,210 @@ func TestProjectPickerCreateViewLayout(t *testing.T) {
 		t.Fatalf("expected clean placeholder without misleading ellipsis, got %q", nameIn.Placeholder)
 	}
 }
+
+func TestProjectPickerDirectoryGesturesAndCaret(t *testing.T) {
+	s := newSearchTestDesktop(t, "spring-missive", false)
+	root := formatBrowsedDirPath(t.TempDir())
+	folder := "项目 📁"
+	child := root + folder + "/"
+	s.picker.pathInput = root
+	s.openProjectPicker()
+	seed := func(path string, names ...string) {
+		listing := &cachedDirListing{fetchedAt: time.Now()}
+		for _, name := range names {
+			listing.entries = append(listing.entries, cachedDirEntry{name: name, lowerName: name})
+		}
+		s.putDirCache(cacheKeyForDir(filepath.FromSlash(path)), listing)
+	}
+	seed(root, folder)
+	seed(child, "nested")
+	seed(child+"nested/", "leaf")
+	t.Cleanup(s.cancelDirScan)
+	s.enterPickerMode(pickerModeLocal)
+	tt := ui.NewTester(func(c *ui.Context) {
+		s.projectPickerModal(c, resolvePalette("spring-missive", false, c.Preferences()))
+	}, 820, 620)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Key(0, ui.KeyHome)
+	row, ok := tt.AccessByRole(ui.RoleButton, folder)
+	if !ok {
+		t.Fatal("folder row missing")
+	}
+	x, y := row.Bounds.X+row.Bounds.W/2, row.Bounds.Y+row.Bounds.H/2
+	tt.ClickAt(x, y)
+	if got := s.picker.pathInput; got != child {
+		t.Fatalf("click opened %q, want %q", got, child)
+	}
+	tt.Type("x")
+	if got := s.picker.pathInput; got != child+"x" {
+		t.Fatalf("typing after opening a folder inserted at the wrong caret: %q", got)
+	}
+	tt.Key(0, ui.KeyBackspace)
+	tt.Key(0, ui.KeyHome)
+	tt.Type("z")
+	if got := s.picker.pathInput; got != "z"+child {
+		t.Fatalf("manual edit did not respect the caret: %q", got)
+	}
+	tt.Key(0, ui.KeyBackspace)
+	tt.Advance(time.Second)
+	tt.ClickAt(x, y)
+	tt.ClickAt(x, y)
+	if got := s.picker.pathInput; got != child+"nested/" {
+		t.Fatalf("double-click navigated more than once: %q", got)
+	}
+	tt.Key(0, ui.KeyHome)
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyEnter)
+	tt.Type("n")
+	if got := s.picker.pathInput; got != child+"n" {
+		t.Fatalf("typing after navigating up inserted at the wrong caret: %q", got)
+	}
+	tt.Key(0, ui.KeyHome)
+	tt.Key(0, ui.KeyTab)
+	tt.Type("x")
+	if got := s.picker.pathInput; got != child+"nested/x" {
+		t.Fatalf("typing after Tab completion inserted at the wrong caret: %q", got)
+	}
+}
+
+func TestProjectPickerHoverDragAndHeldEnter(t *testing.T) {
+	for _, appearance := range []string{"light", "dark"} {
+		t.Run(appearance, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Appearance = appearance
+			s.prefs.ShowWorkspace, s.prefs.ShowChecks = false, false
+			s.snapshot.Approvals = nil
+			root := "D:/Projects/"
+			s.picker.pathInput = root
+			s.openProjectPicker()
+			listing := &cachedDirListing{fetchedAt: time.Now()}
+			for _, name := range []string{"design", "docs", "web-app", "web-site"} {
+				listing.entries = append(listing.entries, cachedDirEntry{name: name, lowerName: name})
+			}
+			s.putDirCache(cacheKeyForDir(filepath.FromSlash(root)), listing)
+			highlight, _ := observeSearchHighlight(t, "picker-sources-hl")
+			tt := ui.NewTester(s.view, 1120, 740)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			row, ok := tt.AccessByRole(ui.RoleButton, s.tr("Local folder"))
+			if !ok {
+				t.Fatal("local folder source missing")
+			}
+			x, y := row.Bounds.X+32, row.Bounds.Y+row.Bounds.H/2
+			tt.Move(x, y)
+			tt.Scroll(x, y, 0, 30)
+			if highlight.ActiveKey != "src-new" || s.picker.mode != pickerModeSources {
+				t.Fatalf("pointer movement changed keyboard target to %q", highlight.ActiveKey)
+			}
+			tt.Press(x, y)
+			tt.Release(x+28, y)
+			if s.picker.mode != pickerModeSources {
+				t.Fatal("dragging across a source activated it")
+			}
+			tt.Key(0, ui.KeyDown)
+			settleTesterFrames(tt, 450*time.Millisecond)
+			saveShotIfRequested(t, "project-sources-"+appearance, tt.Image())
+			tt.KeyDown(ui.KeyEnter)
+			tt.KeyRepeat(0, ui.KeyEnter)
+			tt.KeyUp(ui.KeyEnter)
+			if s.picker.mode != pickerModeLocal || s.picker.submitting || s.picker.pathInput != root {
+				t.Fatalf("holding Enter repeated the action on the new page: mode=%d submitting=%v", s.picker.mode, s.picker.submitting)
+			}
+			tt.Key(0, ui.KeyDown)
+			tt.Key(0, ui.KeyDown)
+			settleTesterFrames(tt, 450*time.Millisecond)
+			saveShotIfRequested(t, "project-folders-"+appearance, tt.Image())
+			tt.Type("w")
+			tt.Key(0, ui.KeyEnter)
+			if s.picker.pathInput != root+"w" || s.picker.submitting {
+				t.Fatal("Enter acted on an ambiguous match")
+			}
+			tt.Key(0, ui.KeyHome)
+			tt.Key(0, ui.KeyTab)
+			tt.Type("x")
+			if got := s.picker.pathInput; got != root+"web-x" {
+				t.Fatalf("common prefix did not leave the caret at its end: %q", got)
+			}
+		})
+	}
+}
+
+func TestProjectPickerNativeDestinationFocus(t *testing.T) {
+	for _, mode := range []projectPickerMode{pickerModeCreate, pickerModeGitURL, pickerModeGitHub} {
+		s := newSearchTestDesktop(t, "spring-missive", false)
+		s.openProjectPicker()
+		s.enterPickerMode(mode)
+		tt := ui.NewTester(func(c *ui.Context) {
+			s.projectPickerModal(c, resolvePalette(s.prefs.Theme, false, c.Preferences()))
+		}, 820, 620)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		tt.Frame()
+		tt.Type("repo")
+		path := filepath.FromSlash("D:/资料/工作 📁")
+		s.acceptNativePickerDirectory(path, true)
+		tt.Frame()
+		tt.Type("/child")
+		if s.picker.nameOrURL != "repo" || s.picker.destParent != toSlashPath(path)+"/child" {
+			t.Fatalf("mode %d native selection put typing in the wrong place: %q, %q", mode, s.picker.nameOrURL, s.picker.destParent)
+		}
+		tt.Key(0, ui.KeyEnter)
+		if !s.picker.submitting {
+			t.Fatalf("mode %d did not submit from the chosen destination", mode)
+		}
+	}
+}
+
+func TestProjectPickerDiscardsPreviousDirectoryScan(t *testing.T) {
+	s := demoDesktop()
+	s.ctx = context.Background()
+	posted := make(chan func(), 1)
+	s.postOverride = func(fn func()) { posted <- fn }
+	root := t.TempDir()
+	s.openProjectPicker()
+	s.picker.mode = pickerModeLocal
+	s.putDirCache(cacheKeyForDir(root), &cachedDirListing{fetchedAt: time.Now(), entries: []cachedDirEntry{{name: "docs", lowerName: "docs"}}})
+	s.browsePickerDirectory(root)
+	s.picker.dirIndex = 1
+	s.browsePickerDirectory(filepath.Join(root, "missing"))
+	if !s.picker.scanning || len(s.picker.visibleDirs) != 0 || s.hasHighlightedDir() || s.picker.exactDirValid {
+		t.Fatal("previous folder remained actionable during the next scan")
+	}
+	select {
+	case stale := <-posted:
+		s.browsePickerDirectory(root)
+		stale()
+		if !s.picker.exactDirValid || s.picker.scanning || len(s.picker.visibleDirs) != 2 || s.picker.visibleDirs[1].name != "docs" {
+			t.Fatal("completion of an old scan replaced the current cached directory")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("directory scan did not post its result")
+	}
+}
+
+func TestProjectPickerKeyboardKeepsSelectedFolderVisible(t *testing.T) {
+	s := newSearchTestDesktop(t, "spring-missive", false)
+	s.openProjectPicker()
+	root := t.TempDir()
+	listing := &cachedDirListing{fetchedAt: time.Now()}
+	for i := range 18 {
+		name := fmt.Sprintf("folder-%02d", i)
+		listing.entries = append(listing.entries, cachedDirEntry{name: name, lowerName: name})
+	}
+	s.putDirCache(cacheKeyForDir(root), listing)
+	s.picker.pathInput = formatBrowsedDirPath(root)
+	s.enterPickerMode(pickerModeLocal)
+	tt := ui.NewTester(func(c *ui.Context) {
+		s.projectPickerModal(c, resolvePalette(s.prefs.Theme, false, c.Preferences()))
+	}, 820, 620)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	for range len(s.picker.visibleDirs) + 2 {
+		tt.Key(0, ui.KeyDown)
+	}
+	settleTesterFrames(tt, 350*time.Millisecond)
+	last, ok := tt.AccessByRole(ui.RoleButton, "folder-17")
+	if s.picker.dirIndex != len(s.picker.visibleDirs)-1 || !ok || last.Offscreen || last.Bounds.H < 20 {
+		t.Fatalf("last keyboard target wrapped or was out of view: index=%d last=%+v", s.picker.dirIndex, last)
+	}
+}

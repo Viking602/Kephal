@@ -352,7 +352,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 				} else {
 					disabled := !s.connected
 					nb := ui.ButtonBase(c.Key("new-session")).Label(s.tr("New session")).FillWidth().Height(34).
-						Padding(0, 8, 0, 11).Gap(8).Radius(10).AlignItems(ui.Center).Disabled(disabled).Transition(p.Transition)
+						Padding(0, 8, 0, 11).Gap(8).Radius(radiusControl).AlignItems(ui.Center).Disabled(disabled).Transition(p.Transition)
 					if disabled {
 						nb.Opacity(0.5).Cursor(ui.CursorNotAllowed)
 					} else {
@@ -365,11 +365,11 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 							if hov {
 								a = 1.0
 							}
-							pt.Shadow(r, 10, 0, 3, 14, 0, p.SendGrad[0].Alpha(0.28))
+							pt.Shadow(r, radiusControl, 0, 3, 14, 0, p.SendGrad[0].Alpha(0.28))
 							pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
 								{Color: p.SendGrad[0].Alpha(a), At: 0},
 								{Color: p.SendGrad[1].Alpha(a), At: 1},
-							}}, 10)
+							}}, radiusControl)
 							pt.Fill(ui.Rect{X: r.X + 4, Y: r.Y + 0.5, W: max(float32(0), r.W-8), H: 1}, ui.RGBA(255, 255, 255, 0.36), 0.5)
 							return
 						}
@@ -377,10 +377,10 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 						if hov {
 							a = 0.92
 						}
-						pt.Shadow(r, 10, 0, 0, 20, 0, p.SendGrad[0].Alpha(0.33))
+						pt.Shadow(r, radiusControl, 0, 0, 20, 0, p.SendGrad[0].Alpha(0.33))
 						pt.FillGradient(r, ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
 							{Color: p.SendGrad[0].Alpha(a), At: 0}, {Color: p.SendGrad[1].Alpha(a * 0.75), At: 1},
-						}}, 10)
+						}}, radiusControl)
 					})
 					nb.Children(func() {
 						ui.Icon(c, kubai.SquarePen()).FontSize(15).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
@@ -389,13 +389,8 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 					}).OnClick(openNewSession)
 				}
 
-				searchRow := ui.Row(c).FillWidth().Height(34).Padding(0, 8, 0, 11).Gap(8).Radius(10).
-					AlignItems(ui.Center).Background(p.SidebarControl).Border(1, p.Border).Transition(p.Transition)
-				if searchRow.FocusWithin() {
-					searchRow.Background(p.Surface).BorderColor(p.Accent.Alpha(0.60)).Shadow(0, 0, 0, 3, p.Accent.Alpha(0.16))
-				} else if searchRow.Hovered() {
-					searchRow.BorderColor(p.BorderStrong)
-				}
+				searchRow := ui.Row(c).FillWidth().Height(34).Padding(0, 8, 0, 11).Gap(8).AlignItems(ui.Center)
+				styleGlassField(searchRow, p, false)
 				searchRow.Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(14).TextColor(p.TextSubtle).Shrink(0)
 					in := glassTextInput(c.Key("search-sessions"), p, &s.search).
@@ -575,6 +570,19 @@ func (s *desktop) nebulaSessionStatus(p palette, t domain.Thread, state domain.S
 	default:
 		return s.tr("Idle"), nebulaSessionStatusColor(p.Dark, "idle")
 	}
+}
+
+// Show unattended waits in the same slot and color as other running activity.
+func (s *desktop) sidebarLiveActivityText(c *ui.Context, t domain.Thread, phase orbPhase, now, activity time.Time) string {
+	if phase == phaseToolWait {
+		return orbPhaseShortBadge(phase, s.isZH())
+	}
+	if run, ok := s.active(t.ID); ok {
+		if elapsed, ok := liveRunElapsed(c, run); ok {
+			return formatWorkDuration(elapsed, s.isZH(), true)
+		}
+	}
+	return s.formatRelativeTime(now, activity)
 }
 
 // sidebarDayGroup buckets stopped sessions for the Direction D timeline headers.
@@ -965,23 +973,13 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 			ui.Text(c.Key("sb-time-"+t.ID), timeText).FontSize(11).FontWeight(timeWeight).FontFeatures("tnum").TextColor(timeColor).SingleLine().Shrink(0)
 		}
 	}
-	liveTimeText := func() string {
-		lt := s.formatRelativeTime(now, activity)
-		if ar, ok := s.active(t.ID); ok {
-			if el, ok := liveRunElapsed(c, ar); ok {
-				lt = formatWorkDuration(el, s.isZH(), true)
-			}
-		}
-		return lt
-	}
-
 	iconFadeTr := sidebarCrossfadeTransition(p, reduceMotion, 0.78, 0)
 
 	row.Children(func() {
 		ui.Row(c).FillWidth().Gap(8.5).AlignItems(ui.Center).Children(func() {
 			// Fixed 18×18 leading icon slot: crisp 14px Codex spinner while working,
 			// calm amber dot while awaiting approval, frameless 14.5px brand icon when idle.
-			tile := ui.Box(c.Key("sb-tile-" + t.ID)).Size(18, 18).Center().Shrink(0)
+			tile := ui.Box(c.Key("sb-tile-"+t.ID)).Size(18, 18).Center().Shrink(0)
 			ringTarget := float32(0)
 			if live && working {
 				ringTarget = 1
@@ -1053,7 +1051,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 			})
 
 			// Clean single-line title + right-aligned live elapsed time / status / timestamp.
-			ui.Row(c.Key("sb-text-"+t.ID)).Grow(1).MinWidth(0).Height(22).Gap(7).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key("sb-text-" + t.ID)).Grow(1).MinWidth(0).Height(22).Gap(7).AlignItems(ui.Center).Children(func() {
 				title()
 				switch {
 				case live && waiting:
@@ -1069,7 +1067,7 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 							liveCol = p.Primary.Alpha(0.90)
 						}
 					}
-					trailing(liveTimeText(), liveCol, 520)
+					trailing(s.sidebarLiveActivityText(c, t, phase, now, activity), liveCol, 520)
 				default:
 					if !hovered && state == domain.Failed {
 						ui.Text(c, s.tr("Failed")).FontSize(10.5).FontWeight(600).TextColor(p.Danger).SingleLine().Shrink(0)

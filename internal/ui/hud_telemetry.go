@@ -69,7 +69,7 @@ func (s *desktop) computeSessionStats(t domain.Thread, v *sessionView, activeRun
 		modelWindow = domain.InferModelContextWindow(t.Runtime, s.effectiveThreadModel(t))
 	}
 	cache := &v.telemetry
-	historyFresh := cache.historyRev == v.historyRevision || (running && v.onlyStreamTextChangedSince(cache.historyRev))
+	historyFresh := cache.historyRev == v.historyRevision || (running && cache.historyRev >= v.usageRevision && v.onlyStreamContentChangedSince(cache.historyRev))
 	if s.win != nil && cache.valid && historyFresh && cache.runsRev == s.runsRevision &&
 		cache.modelWindow == modelWindow && cache.contextSeq == t.ContextWindowSeq &&
 		cache.activeRunID == activeRun.ID && cache.stats.Running == running &&
@@ -1132,7 +1132,7 @@ func (s *desktop) sidebarRunningCard(c *ui.Context, p palette, t domain.Thread, 
 		planMeta string
 	)
 	if sv := s.sessions[t.ID]; sv != nil {
-		if ps, ok := latestThreadPlan(sv.history); ok && ps.TotalSteps > 0 {
+		if ps, ok := s.sessionPlan(sv); ok {
 			hasPlan = true
 			planPct = (float32(ps.DoneCount) + 0.35) * 100 / float32(ps.TotalSteps)
 			if planPct > 100 {

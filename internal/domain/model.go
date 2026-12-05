@@ -198,6 +198,8 @@ type Run struct {
 	Delegations                                                           []AgentMention    `json:"Delegations,omitempty"`
 }
 
+const TruncatedOutputSuffix = "\n[… output truncated …]"
+
 type Entry struct {
 	Seq                                  int64
 	ID, RunID, Kind, Title, Text, Status string
@@ -229,6 +231,7 @@ type Artifact struct {
 type ThreadTimeline struct {
 	Entries  []Entry `json:"Entries"`
 	HasOlder bool    `json:"HasOlder"`
+	Delta    bool    `json:"Delta,omitempty"`
 }
 
 type Snapshot struct {
@@ -238,6 +241,7 @@ type Snapshot struct {
 	Threads         []Thread                  `json:"Threads"`
 	Runs            []Run                     `json:"Runs"`
 	Timeline        []Entry                   `json:"Timeline"`
+	TimelineDelta   bool                      `json:"TimelineDelta,omitempty"`
 	ExtraTimelines  map[string]ThreadTimeline `json:"ExtraTimelines,omitempty"`
 	Approvals       []Approval                `json:"Approvals"`
 	HasOlder        bool                      `json:"HasOlder"`

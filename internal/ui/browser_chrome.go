@@ -619,10 +619,6 @@ func displayElidedURL(raw string, maxHost int) string {
 type chromePalette struct {
 	toolbarBg      ui.Color
 	toolbarBorder  ui.Color
-	omniboxBg      ui.Color
-	omniboxBorder  ui.Color
-	omniboxHoverBg ui.Color
-	omniboxFocusBg ui.Color
 	navIcon        ui.Color
 	privateTint    ui.Color
 	privateBg      ui.Color
@@ -632,10 +628,6 @@ func resolveBrowserChromePalette(p palette, isPrivate bool) chromePalette {
 	cp := chromePalette{
 		toolbarBg:      p.Toolbar,
 		toolbarBorder:  p.BorderSubtle,
-		omniboxBg:      settingsGlassControlBg(p, false),
-		omniboxBorder:  p.BorderSubtle,
-		omniboxHoverBg: settingsGlassControlBg(p, true),
-		omniboxFocusBg: p.SurfaceRaised,
 		navIcon:        p.IconMuted,
 		privateTint:    p.Accent,
 		privateBg:      p.Accent.Alpha(0.13),
@@ -797,13 +789,8 @@ func (s *desktop) browserToolbar(c *ui.Context, p palette, t domain.Thread, v *b
 			}
 
 			omnibox := ui.Row(c.Key("bnav-omnibox")).Grow(1).MinWidth(0).Height(30).Padding(0, 7, 0, 3).Gap(4).
-				Radius(8).AlignItems(ui.Center).Clip().
-				Background(cp.omniboxBg).Border(1, cp.omniboxBorder)
-			if p.Transition.Duration < 0 {
-				omnibox.Transition(p.Transition)
-			} else if !reduceMotion {
-				omnibox.Transition(ui.ElementTransition{Duration: 140 * time.Millisecond, Ease: ui.EaseOut, Colors: true})
-			}
+				AlignItems(ui.Center).Clip()
+			styleGlassField(omnibox, p, false)
 
 			var addrInput ui.Element
 			omnibox.Children(func() {
@@ -855,12 +842,6 @@ func (s *desktop) browserToolbar(c *ui.Context, p palette, t domain.Thread, v *b
 				}
 			})
 			v.addressFocused = addrInput.Focused()
-			if v.addressFocused {
-				omnibox.Background(cp.omniboxFocusBg).Border(1, p.Accent.Alpha(0.68))
-				addrInput.TextColor(p.Text)
-			} else if omnibox.Hovered() {
-				omnibox.Background(cp.omniboxHoverBg)
-			}
 
 			// Keep the controls aligned as a new tab navigates to a website.
 			ui.Row(c.Key("bnav-actions")).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -1164,12 +1145,11 @@ func (s *desktop) browserNewTabPage(c *ui.Context, p palette, t domain.Thread, v
 		})
 
 		searchBox := ui.Row(c.Key("browser-ntp-search")).FillWidth().MaxWidth(440).Height(40).
-			Padding(0, 6, 0, 11).Gap(8).Radius(10).AlignItems(ui.Center).
-			Background(settingsGlassControlBg(p, false)).Border(1, p.BorderSubtle).Transition(p.Transition)
-		var ntpInput ui.Element
+			Padding(0, 6, 0, 11).Gap(8).AlignItems(ui.Center)
+		styleGlassField(searchBox, p, false)
 		searchBox.Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(15).TextColor(p.TextSubtle).Shrink(0)
-			ntpInput = glassTextInput(c.Key("browser-ntp-input"), p, &v.ntpDraft).
+			glassTextInput(c.Key("browser-ntp-input"), p, &v.ntpDraft).
 				Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false).
 				Label(s.tr("Search or enter web address")).
 				Placeholder(s.tr("Search or enter web address")).
@@ -1180,9 +1160,6 @@ func (s *desktop) browserNewTabPage(c *ui.Context, p palette, t domain.Thread, v
 					func() { goURL(v.ntpDraft) })
 			}
 		})
-		if ntpInput.Focused() {
-			searchBox.Border(1.5, p.Accent.Alpha(0.80))
-		}
 
 		ui.Row(c.Key("browser-ntp-shortcuts")).FillWidth().MaxWidth(440).Gap(6).
 			AlignItems(ui.Start).Justify(ui.Center).Children(func() {

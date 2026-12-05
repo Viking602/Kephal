@@ -34,7 +34,7 @@ func (v *markdownBlockViewport) canSkip(c *ui.Context, root ui.Element, session 
 		v.width, v.windowWidth, v.windowHeight = width, w, h
 		v.measuredAfter = c.Now()
 	}
-	if session == nil {
+	if session == nil || session.timelineScroll == nil {
 		return false
 	}
 	y := session.timelineScroll.Y

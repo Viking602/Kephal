@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"image/color"
 	"path/filepath"
 	"testing"
 	"time"
@@ -224,6 +225,85 @@ func TestTurnChangesCardRenderAndInteractions(t *testing.T) {
 	}
 	if pv := s.panel(threadID); pv.diffPath != "" {
 		t.Fatalf("expected multi-file '打开差异' to open Changes overview list, got diffPath=%q", pv.diffPath)
+	}
+}
+
+func TestTurnChangesFileRowColors(t *testing.T) {
+	for _, mode := range []string{"light", "dark"} {
+		t.Run(mode, func(t *testing.T) {
+			s := demoDesktop()
+			thread, _ := s.current()
+			view := s.session(thread.ID)
+			changes := domain.TurnChanges{Added: 40, Removed: 13, Files: []domain.ChangedFile{
+				{Path: "internal/ui/chat.go", Status: "M", Added: 32, Removed: 10},
+				{Path: "internal/ui/theme.go", Status: "M", Added: 8, Removed: 3},
+			}}
+			row := timelineRow{key: "changes", turnChanges: &changes}
+			dark := mode == "dark"
+			p := resolvePalette("spring-missive", dark, ui.Preferences{})
+			p.Transition = uiButtonTransition
+			p.Wallpaper = presetWallpaperBitmap("alpine-dusk", true)
+			tt := ui.NewTester(func(c *ui.Context) {
+				c.SetTheme(themeConfigFor("spring-missive").Theme(dark))
+				ui.Column(c).Fill().Padding(12).Draw(func(pt *ui.Painter, r ui.Rect) {
+					drawThemeBackdropRounded(pt, r, p, 0)
+				}).Children(func() { s.turnChangesCard(c, p, thread, view, row) })
+			}, 760, 164)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+
+			bounds := func(name string) ui.Rect {
+				t.Helper()
+				btn, ok := tt.AccessByRole(ui.RoleButton, name)
+				if !ok {
+					t.Fatalf("missing row %q", name)
+				}
+				return btn.Bounds
+			}
+			checkFill := func(state string, x, y float32, backdrop color.RGBA, fill ui.Color) {
+				t.Helper()
+				tt.Advance(250 * time.Millisecond)
+				want := fill.Over(ui.RGB(backdrop.R, backdrop.G, backdrop.B))
+				got := tt.Image().RGBAAt(int(x), int(y))
+				for _, pair := range [][2]uint8{{got.R, want.R}, {got.G, want.G}, {got.B, want.B}} {
+					if max(pair[0], pair[1])-min(pair[0], pair[1]) > 2 {
+						t.Fatalf("%s fill = %v, want %v over %v", state, got, fill, backdrop)
+					}
+				}
+			}
+			folder := bounds("internal/ui")
+			x, y := folder.X+folder.W/2, folder.Y+folder.H/2
+			idle := tt.Image().RGBAAt(int(x), int(y))
+			tt.Move(x, y)
+			checkFill("folder hover", x, y, idle, settingsGlassHoverBg(p))
+			tt.Press(x, y)
+			checkFill("folder press", x, y, idle, settingsGlassActivePillBg(p))
+			tt.Release(x, y)
+			tt.Move(0, 0)
+			checkFill("expanded folder after pointer leaves", x, y, idle, ui.Transparent)
+
+			file := bounds("internal/ui/chat.go")
+			fx, fy := file.X+file.W/2, file.Y+file.H/2
+			fileIdle := tt.Image().RGBAAt(int(fx), int(fy))
+			tt.Move(fx, fy)
+			checkFill("file hover", fx, fy, fileIdle, settingsGlassHoverBg(p))
+			hoverBorder := tt.Image().RGBAAt(int(fx), int(file.Y))
+			tt.Move(x, y)
+			tt.Advance(250 * time.Millisecond)
+			saveShotIfRequested(t, "turn-changes-folder-"+mode, tt.Image())
+
+			tt.Move(0, 0)
+			for i := 0; i < 6 && !tt.Focused("chat.go"); i++ {
+				tt.Key(0, ui.KeyTab)
+			}
+			if !tt.Focused("chat.go") {
+				t.Fatal("could not reach changed file by keyboard")
+			}
+			checkFill("keyboard-focused file", fx, fy, fileIdle, settingsGlassHoverBg(p))
+			if got := tt.Image().RGBAAt(int(fx), int(file.Y)); got == hoverBorder {
+				t.Fatal("keyboard focus needs a distinct outline on the file row")
+			}
+		})
 	}
 }
 

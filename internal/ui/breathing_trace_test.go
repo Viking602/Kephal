@@ -1888,7 +1888,7 @@ func TestInitialDispatchDoesNotShowQueuedAndTurnHeaderLayout(t *testing.T) {
 	// 1. deriveNowLineInfo must treat initial Dispatching (and lone Queued) as Thinking,
 	//    never "排队中", while still returning nowKindQueued when queued behind an active run.
 	th, _ := s.current()
-	if info := s.deriveNowLineInfo(th, s.snapshot.Runs[0], v.history, now); info.kind != nowKindThink {
+	if info := s.deriveNowLineInfo(th, s.snapshot.Runs[0], v, now); info.kind != nowKindThink {
 		t.Fatalf("initial Dispatching run must derive nowKindThink, got %q", info.kind)
 	}
 	loneQueued := domain.Run{ID: "lone-q", ThreadID: thID, Kind: "agent", State: domain.Queued, CreatedAt: now}

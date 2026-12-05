@@ -312,7 +312,7 @@ func (s *desktop) settingsProviderSidebar(c *ui.Context, p palette, providers []
 		// Top Search Box
 		ui.Box(c).FillWidth().Shrink(0).Padding(10, 10, 9, 10).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			s.mpSearchBar(c, p, "mp-rail-search", &s.mp.providerSearch, s.tr("Search providers…"), 30)
+			s.glassSearchInput(c, p, "mp-rail-search", &s.mp.providerSearch, s.tr("Search providers…"), 30)
 		})
 
 		// Independently scrollable Provider List (Zero duplication, zero unlogged-in accounts)
@@ -623,7 +623,7 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 
 			if len(providers) >= 4 || searchQ != "" {
 				ui.Box(c).Width(196).Shrink(0).Children(func() {
-					s.mpSearchBar(c, p, "mp-rail-search", &s.mp.providerSearch, s.tr("Search providers…"), 28)
+					s.glassSearchInput(c, p, "mp-rail-search", &s.mp.providerSearch, s.tr("Search providers…"), 28)
 				})
 			}
 		})
@@ -900,7 +900,7 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 				ui.Spacer(c)
 				if len(nativeModels) >= 4 || q != "" {
 					ui.Box(c).Width(200).Shrink(0).Children(func() {
-						s.mpSearchBar(c, p, "mp-codex-search", &s.mp.codexModelQuery, s.tr("Search models…"), 30)
+						s.glassSearchInput(c, p, "mp-codex-search", &s.mp.codexModelQuery, s.tr("Search models…"), 30)
 					})
 				}
 			})
@@ -1062,42 +1062,12 @@ func (s *desktop) mpAgentLensPill(c *ui.Context, p palette, key, rt, label strin
 	}).OnClick(onClick)
 }
 
-func (s *desktop) mpSearchBar(c *ui.Context, p palette, key string, val *string, placeholder string, height float32) {
-	if height <= 0 {
-		height = 32
-	}
-	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 9, 0, 10).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
-		Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Transition(p.Transition)
-	if box.FocusWithin() {
-		box.Background(settingsGlassTint(p, 0.78, 0.54)).BorderColor(p.Accent)
-	}
-	box.Children(func() {
-		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-		glassTextInput(c.Key(key), p, val).
-			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
-			Label(placeholder).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
-		if val != nil && *val != "" {
-			clr := ui.ButtonBase(c.Key(key+"-clr")).Label(s.tr("Clear search")).
-				Size(18, 18).Radius(9).Center().Shrink(0).Cursor(ui.CursorPointer)
-			if clr.Hovered() {
-				clr.Background(settingsGlassHoverBg(p))
-			}
-			clr.Children(func() {
-				ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted)
-			}).OnClick(func() { *val = "" })
-		}
-	})
-}
-
 func (s *desktop) mpGlassTextField(c *ui.Context, p palette, key string, val *string, placeholder string, mono bool, height float32) {
 	if height <= 0 {
 		height = 34
 	}
-	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 11).Radius(radiusControl).AlignItems(ui.Center).
-		Background(settingsGlassControlBg(p, false)).Border(1, p.Border).Transition(p.Transition)
-	if box.FocusWithin() {
-		box.Background(settingsGlassControlBg(p, true)).BorderColor(p.Accent)
-	}
+	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 11).AlignItems(ui.Center)
+	styleGlassField(box, p, false)
 	box.Children(func() {
 		in := glassTextInput(c.Key(key), p, val).
 			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
@@ -1198,7 +1168,7 @@ func (s *desktop) renderAgentSelectChip(c *ui.Context, p palette, key, rt string
 
 func (s *desktop) renderSmallTogglePill(c *ui.Context, p palette, key, label string, active bool, onClick func()) {
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(24).Padding(0, 9).Gap(4).Radius(7).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+		Height(24).Padding(0, 9).Gap(4).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if active {
 		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
 	} else if btn.Hovered() {
@@ -1217,7 +1187,7 @@ func (s *desktop) renderSmallTogglePill(c *ui.Context, p palette, key, label str
 
 func (s *desktop) renderSmallIconTogglePill(c *ui.Context, p palette, key, label string, icon *ui.SVG, active bool, onClick func()) {
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(25).Padding(0, 9).Gap(4.5).Radius(7).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+		Height(25).Padding(0, 9).Gap(4.5).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if active {
 		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
 	} else if btn.Hovered() {
@@ -1272,7 +1242,7 @@ func (s *desktop) mpModelAgentScopePill(
 	}
 
 	btn := ui.ButtonBase(c.Key("mp-scope-btn-"+key)).Label(triggerLabel).
-		Height(24).Padding(0, 7).Gap(4.5).Radius(7).AlignItems(ui.Center).Shrink(0).
+		Height(24).Padding(0, 7).Gap(4.5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 		Cursor(ui.CursorPointer).Transition(p.Transition)
 	switch {
 	case isOpen:

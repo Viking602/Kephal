@@ -850,19 +850,28 @@ func (a *App) proxyForRuntime(rt string, rtSettings domain.RuntimeSettings) (str
 	return "", ""
 }
 
-func (a *App) materializeProfile(t domain.Thread, cfg domain.RuntimeConfig) *agent.RuntimeProfile {
-	rtSettings := a.runtimeSettings()
+// prepareRuntimeSpec gives the adapter and its isolated profile the same model
+// connection. Dim uses the spec itself even for a tool-free title session.
+func (a *App) prepareRuntimeSpec(spec *agent.Spec, settings domain.RuntimeSettings) {
+	spec.ModelProviders = settings.ModelProviders
+	spec.ProxyBaseURL, spec.ProxyToken = a.proxyForRuntime(spec.Thread.Runtime, settings)
+	if spec.Run.Kind == "agent" || spec.Run.Kind == "review" || spec.Thread.Role == "title" {
+		spec.Profile = a.materializeProfile(spec, settings)
+	}
+}
+
+func (a *App) materializeProfile(spec *agent.Spec, rtSettings domain.RuntimeSettings) *agent.RuntimeProfile {
+	t, cfg := spec.Thread, spec.Config
 	var codexModels []domain.ModelInfo
 	if strings.EqualFold(t.Runtime, "pi") {
 		codexModels = a.cachedNativeCodexModels()
 	}
-	proxyBase, proxyToken := a.proxyForRuntime(t.Runtime, rtSettings)
 	if t.Role == "title" || t.Role == "reviewer" {
 		noPersist := t.Role == "title" || strings.TrimSpace(t.ProviderID) == ""
 		profile, err := extensions.MaterializeEphemeralWithProviders(
 			a.dataDir, "", t.Runtime, cfg.Env, noPersist,
-			rtSettings.ModelProviders, rtSettings.BridgeCodexToPi, codexModels,
-			proxyBase, proxyToken,
+			spec.ModelProviders, rtSettings.BridgeCodexToPi, codexModels,
+			spec.ProxyBaseURL, spec.ProxyToken,
 		)
 		if err != nil {
 			slog.Warn("materialize ephemeral runtime isolation profile failed", "runtime", t.Runtime, "role", t.Role, "error", err)
@@ -898,11 +907,11 @@ func (a *App) materializeProfile(t domain.Thread, cfg domain.RuntimeConfig) *age
 		EnableDesktopGuard: true,
 		CodexExe:           rtSettings.ConfigFor("codex").Executable,
 		ConfigEnv:          cfg.Env,
-		ModelProviders:     rtSettings.ModelProviders,
+		ModelProviders:     spec.ModelProviders,
 		BridgeCodexToPi:    rtSettings.BridgeCodexToPi,
 		CodexModels:        codexModels,
-		ProxyBaseURL:       proxyBase,
-		ProxyToken:         proxyToken,
+		ProxyBaseURL:       spec.ProxyBaseURL,
+		ProxyToken:         spec.ProxyToken,
 	})
 	if err != nil {
 		slog.Warn("materialize runtime isolation profile failed, falling back", "runtime", t.Runtime, "error", err)

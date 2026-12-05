@@ -96,11 +96,11 @@ func TestComputeSessionStatsCachesAcrossStreamTextDeltas(t *testing.T) {
 	}, false)
 	revBefore := v.historyRevision
 
-	// Stream text-only append should mark onlyStreamTextChangedSince(revBefore) == true.
+	// Appending assistant text keeps the existing timeline structure.
 	v.merge([]domain.Entry{
 		{Seq: 2, ID: "asst-1", RunID: run.ID, Kind: "assistant", Status: "inProgress", Text: "hello world"},
 	}, false)
-	if !v.onlyStreamTextChangedSince(revBefore) {
-		t.Fatalf("expected onlyStreamTextChangedSince(%d) to be true after streaming text append (rev=%d)", revBefore, v.historyRevision)
+	if !v.onlyStreamContentChangedSince(revBefore) {
+		t.Fatalf("expected a content-only update since revision %d, got revision %d", revBefore, v.historyRevision)
 	}
 }

@@ -8,8 +8,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"kephal/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/ui/kubai"
 )
 
 // Tab 8: Remote Access — Zero-account E2EE VortexRelayHost & VortexRelayClient control center.
@@ -337,7 +337,7 @@ func (s *desktop) relayHostMetaInputs(c *ui.Context, p palette, stack bool) {
 	}
 	col2.Children(func() {
 		ui.Text(c, s.tr("Registration key (optional)")).FontSize(12).FontWeight(560).TextColor(p.Text)
-		field.InputPassword(c.Key("relay-regkey-input"), &s.relay.regKey, field.InputProps{
+		s.glassPasswordField(c, p, "relay-regkey-input", &s.relay.regKey, field.InputProps{
 			Placeholder: "RELAY_REGISTRATION_KEY",
 			Size:        ltheme.Middle,
 		}).FillWidth()

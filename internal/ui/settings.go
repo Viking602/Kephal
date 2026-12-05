@@ -576,70 +576,6 @@ func settingsGlassButton(
 	return btn
 }
 
-// settingsGlassSegmented renders a frosted-glass capsule segmented toggle shared by
-// Usage analytics charts and Settings controls, using a single shared elastic pill.
-func settingsGlassSegmented(c *ui.Context, p palette, keyPrefix string, labels []string, activeIdx int, onChange func(int)) {
-	track := ui.Row(c.Key(keyPrefix+"-track")).Padding(2.5).Gap(2).Radius(999).Shrink(0).
-		Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle)
-	var items []elasticPillItem
-	var glideActive bool
-	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-		if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
-			return
-		}
-		rad := min(pr.W, pr.H) * 0.5
-		if p.Nebula {
-			paintLiquidActivePill(pt, pr, rad, p, alpha)
-			return
-		}
-		if !p.Dark {
-			pt.Shadow(pr, rad, 0, 1, 4, 0, scaleColorAlpha(p.PrimaryFill.Alpha(0.08), alpha))
-		}
-		pt.Fill(pr, scaleColorAlpha(settingsGlassActivePillBg(p), alpha), rad)
-		pt.Stroke(pr, scaleColorAlpha(p.Accent.Alpha(0.32), alpha), rad, 1)
-	}
-	track.Children(func() {
-		for idx, lbl := range labels {
-			mIdx := idx
-			active := activeIdx == mIdx
-			btn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%d", keyPrefix, mIdx))).Label(lbl).
-				Height(22).Padding(0, 9).Radius(999).AlignItems(ui.Center).Cursor(ui.CursorPointer).
-				Border(1, ui.Transparent).Transition(p.Transition)
-			items = append(items, elasticPillItem{Key: fmt.Sprintf("%d", mIdx), El: btn})
-			if active {
-				paintElasticPillFallback(btn, &glideActive, 0, paintPill)
-			} else if btn.Hovered() {
-				btn.Background(settingsGlassHoverBg(p))
-			}
-			btn.Children(func() {
-				col := p.TextMuted
-				if active {
-					col = p.Accent
-					if !p.Nebula {
-						col = p.Text
-					}
-				}
-				ui.Text(c, lbl).FontSize(11).FontWeight(500).TextColor(col).SingleLine()
-			}).OnClick(func() {
-				if onChange != nil {
-					onChange(mIdx)
-				}
-			})
-		}
-	})
-	activeKey := ""
-	if activeIdx >= 0 && activeIdx < len(labels) {
-		activeKey = fmt.Sprintf("%d", activeIdx)
-	}
-	snap := attachElasticPill(track, keyPrefix, activeKey, items, elasticPillOpts{
-		Axis:            elasticPillHorizontal,
-		MaxCrossSqueeze: 0.15,
-		ReduceMotion:    p.ReduceMotion || c.Preferences().ReduceMotion,
-		Instant:         p.Transition.Duration < 0,
-	}, paintPill)
-	glideActive = snap.Active
-}
-
 func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduceMotion bool) {
 	type navEntry struct {
 		idx   int
@@ -974,7 +910,7 @@ func (s *desktop) settingsBoxRow(c *ui.Context, p palette, title, desc string, d
 
 func (s *desktop) settingsResetIconButton(c *ui.Context, p palette, key, label string, onClick func()) {
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+		Size(26, 26).Radius(radiusControl).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if btn.Hovered() {
 		btn.Background(settingsGlassHoverBg(p))
 	}

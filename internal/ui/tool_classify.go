@@ -814,6 +814,9 @@ func (s *desktop) runStateFor(runID string) domain.State {
 }
 
 func (s *desktop) enrichToolResult(e domain.Entry, pt *parsedTool, isErr bool, exitCode *int) {
+	if pt.IsRunning && !isErr && pt.Category != toolCatTest {
+		return
+	}
 	zh := s.isZH()
 	rawOut := platform.RepairMojibake(e.Text)
 
@@ -1051,6 +1054,12 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 					pt.Label = "Edited file"
 				}
 			}
+			if !running && strings.HasSuffix(e.Text, domain.TruncatedOutputSuffix) {
+				pt.Label = "Edited (filename unavailable)"
+				if zh {
+					pt.Label = "已编辑（文件名未记录）"
+				}
+			}
 		case 1:
 			pt.FileKey = files[0].Path
 			name := shortBasePath(files[0].Path)
@@ -1282,6 +1291,30 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 		s.enrichToolResult(e, &pt, isErr, exitCode)
 		return pt
 	}
+	if lowerTitle == "wait" {
+		// Agent-targeted wait calls have already gone through the subagent parser.
+		pt := parsedTool{
+			Category:      toolCatWait,
+			Icon:          kubai.Clock(),
+			VerbRunning:   s.tr("Waiting"),
+			VerbDone:      s.tr("Wait ended"),
+			IsRunning:     running,
+			IsInterrupted: interrupted,
+			ExitCode:      exitCode,
+			Duration:      entryDuration(e, time.Now(), running),
+		}
+		pt.Label = pt.VerbDone
+		if running {
+			if run, ok := s.run(e.RunID); ok {
+				if thread, ok := s.thread(run.ThreadID); ok && thread.Runtime == "dim" {
+					pt.VerbRunning = s.tr("Waiting for a background task or a new message")
+				}
+			}
+			pt.Label = pt.VerbRunning
+		}
+		s.enrichToolResult(e, &pt, isErr, exitCode)
+		return pt
+	}
 	if lowerTitle == "sleep" {
 		dur := strings.TrimSpace(e.Text)
 		verbRun, verbDone := "正在等待", "等待"
@@ -1296,7 +1329,7 @@ func (s *desktop) classifyToolEntryUncached(e domain.Entry, runState domain.Stat
 			lbl += " " + dur
 		}
 		return parsedTool{
-			Category:      toolCatTool,
+			Category:      toolCatWait,
 			Icon:          kubai.Clock(),
 			Label:         lbl,
 			VerbRunning:   verbRun,
@@ -1460,6 +1493,8 @@ func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *u
 		}
 		cat := pt.Category
 		switch cat {
+		case toolCatWait:
+			cat = toolCatTool
 		case toolCatList:
 			cat = toolCatSearch
 		case toolCatGit, toolCatScript, toolCatBuild, toolCatTest:

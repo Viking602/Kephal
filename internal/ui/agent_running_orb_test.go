@@ -32,6 +32,9 @@ func TestOrbPhaseAndSubagentExecutorInference(t *testing.T) {
 		{"test", []domain.Entry{{RunID: "r1", Kind: "tool", Title: "shell", Status: "inProgress", Text: "go test ./..."}}, domain.Running, false, false, phaseToolTest},
 		{"edit", []domain.Entry{{RunID: "r1", Kind: "tool", Title: "edit_file", Status: "inProgress"}}, domain.Running, false, false, phaseToolEdit},
 		{"web", []domain.Entry{{RunID: "r1", Kind: "tool", Title: "web_fetch", Status: "inProgress"}}, domain.Running, false, false, phaseToolWeb},
+		{"sleep", []domain.Entry{{RunID: "r1", Kind: "tool", Title: "sleep", Status: "inProgress"}}, domain.Running, false, false, phaseToolWait},
+		{"subagent-wait", []domain.Entry{{RunID: "r1", Kind: "tool", Title: "mcp__kephal__subagent_wait", Status: "inProgress"}}, domain.Running, false, false, phaseToolWait},
+		{"shell-with-wait-in-title", []domain.Entry{{RunID: "r1", Kind: "tool", Title: "Shell · echo awaiting approval", Status: "running"}}, domain.Running, false, false, phaseToolShell},
 		{"streaming", []domain.Entry{{RunID: "r1", Kind: "assistant", Status: "inProgress", Text: "streaming"}}, domain.Running, false, false, phaseStreaming},
 	}
 	for _, tc := range phaseCases {
@@ -56,6 +59,58 @@ func TestOrbPhaseAndSubagentExecutorInference(t *testing.T) {
 		if got := inferSubagentExecutor(tc.info, tc.parent); got != tc.want {
 			t.Errorf("inferSubagentExecutor(%s) = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestDimWaitActivityAndApproval(t *testing.T) {
+	s := nebulaDemoDesktop("light")
+	s.prefs.Language = "zh-CN"
+	s.snapshot.Threads[0].Runtime = "dim"
+	th := s.snapshot.Threads[0]
+	now := time.Now().UTC()
+	run := domain.Run{ID: "dim-run", ThreadID: th.ID, Kind: "agent", State: domain.Running, StartedAt: now.Add(-25 * time.Second)}
+	s.snapshot.Runs = []domain.Run{run}
+	wait := domain.Entry{Seq: 2, ID: "tool-wait", RunID: run.ID, Kind: "tool", Title: "wait", Text: `{"timeoutMs":300000}`, Status: "inProgress", StartedAt: run.StartedAt}
+	v := s.session(th.ID)
+	v.history = []domain.Entry{
+		{Seq: 1, ID: "prompt", RunID: run.ID, Kind: "input", Text: "等待后台测试结果"},
+		wait,
+	}
+	v.expanded[workSegmentKey(run.ID, 0)] = true
+
+	tt := ui.NewTester(s.view, 1200, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if !tt.HasText("等待中") || !tt.HasText("正在等待后台任务或新消息") || tt.HasText("等待审批") {
+		t.Fatalf("unexpected sidebar or tool text during Dim wait: %v", tt.Texts())
+	}
+	saveShotIfRequested(t, "dim-wait", tt.Image())
+
+	checkActivity := func(wantPhase orbPhase, wantKind nowLineKind) {
+		t.Helper()
+		info := s.deriveNowLineInfo(th, run, v, now)
+		if ph := s.threadOrbPhase(th, run.State); ph != wantPhase || info.phase != wantPhase || info.kind != wantKind {
+			t.Fatalf("sidebar phase %v, activity phase %v and kind %v, want %v and %v", ph, info.phase, info.kind, wantPhase, wantKind)
+		}
+	}
+	checkActivity(phaseToolWait, nowKindExec)
+	s.snapshot.Approvals = []domain.Approval{{ID: "permission", ThreadID: th.ID, RunID: run.ID, Method: "dim/approval/exec"}}
+	checkActivity(phaseApproval, nowKindWait)
+	tt.Frame()
+	if !tt.HasText("等待审批") {
+		t.Fatal("pending Dim permission request should override the wait badge")
+	}
+	s.snapshot.Approvals[0].Decision = "approved"
+	checkActivity(phaseToolWait, nowKindExec)
+
+	v.history[1].Status = "completed"
+	v.history[1].Text += "\nwait ended: timeout"
+	checkActivity(phaseThinking, nowKindThink)
+	if pt := s.classifyToolEntry(v.history[1]); pt.IsRunning || pt.IsRealError || pt.Label != "等待结束" {
+		t.Fatalf("timed out wait should be a finished tool step: %+v", pt)
+	}
+	if phase := subagentOrbPhase(subagentInfo{Action: subActionWait, IsRunning: true}); phase != phaseToolWait {
+		t.Fatalf("subagent wait phase = %v, want %v", phase, phaseToolWait)
 	}
 }
 

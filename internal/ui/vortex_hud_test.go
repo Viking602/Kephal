@@ -475,7 +475,7 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	}
 
 	// Verify Reset Schedule interactive provider & day filtering settles cleanly to 0 FPS.
-	if btn, ok := ttUsage.AccessByRole(ui.RoleButton, "Codex"); !ok {
+	if btn, ok := ttUsage.AccessByRole(ui.RoleRadio, "Codex"); !ok {
 		t.Fatal("missing Codex filter pill in reset schedule")
 	} else {
 		ttUsage.ClickAt(btn.Bounds.X+btn.Bounds.W/2, btn.Bounds.Y+btn.Bounds.H/2)
@@ -483,11 +483,14 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	for elapsed := time.Duration(0); ttUsage.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
 		ttUsage.Advance(16 * time.Millisecond)
 	}
-	if s.usagePinnedQuotaRT != "codex" || ttUsage.FramePending() {
+	checked, ok := ttUsage.AccessByRole(ui.RoleRadio, "Codex")
+	if !ok || !checked.Checked || s.usagePinnedQuotaRT != "codex" || ttUsage.FramePending() {
 		t.Fatalf("reset schedule provider filter did not settle: pinned=%q pending=%v", s.usagePinnedQuotaRT, ttUsage.FramePending())
 	}
-	if allBtn, ok := ttUsage.AccessByRole(ui.RoleButton, "全部"); ok {
+	if allBtn, ok := ttUsage.AccessByRole(ui.RoleRadio, "全部"); ok {
 		ttUsage.ClickAt(allBtn.Bounds.X+allBtn.Bounds.W/2, allBtn.Bounds.Y+allBtn.Bounds.H/2)
+	} else {
+		t.Fatal("missing All filter in reset schedule")
 	}
 	for elapsed := time.Duration(0); ttUsage.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
 		ttUsage.Advance(16 * time.Millisecond)

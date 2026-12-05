@@ -156,6 +156,8 @@ type toolGroupSummary struct {
 	icon             *ui.SVG
 	added, removed   int
 	interruptedCount int
+	explore          exploreGroupStats
+	exploreLabel     string
 }
 
 func (s *desktop) toolSummary(row *timelineRow) *toolGroupSummary {
@@ -173,6 +175,8 @@ func (s *desktop) toolSummary(row *timelineRow) *toolGroupSummary {
 		}
 	}
 	summary.label, summary.icon, summary.added, summary.removed, summary.interruptedCount = s.summarizeToolGroup(summary.tools)
+	summary.explore = computeExploreGroupStats(row.tools, summary.tools)
+	summary.exploreLabel = formatExploreCounts(summary.explore, s.isZH())
 	row.toolSummary = summary
 	return summary
 }
@@ -185,6 +189,8 @@ func toolCategoryOrbPhase(pt parsedTool) orbPhase {
 		return phaseToolEdit
 	case toolCatWeb, toolCatMCP:
 		return phaseToolWeb
+	case toolCatWait:
+		return phaseToolWait
 	case toolCatTest, toolCatBuild:
 		return phaseToolTest
 	case toolCatCommand, toolCatGit:
@@ -535,103 +541,103 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 				hdrRow.Translate(0, -24*(1-appearK))
 			}
 			hdrRow.Children(func() {
-			tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).Grow(1).MinWidth(0).
-				Height(24).Padding(0, 6, 0, 2).Gap(6).Radius(6).
-				AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
-			if hasBody {
-				tr.Cursor(ui.CursorPointer).OnClick(func() {
-					*openPtr = !*openPtr
-					if v != nil {
-						v.list.HoldPlace()
+				tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).Grow(1).MinWidth(0).
+					Height(24).Padding(0, 6, 0, 2).Gap(6).Radius(6).
+					AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
+				if hasBody {
+					tr.Cursor(ui.CursorPointer).OnClick(func() {
+						*openPtr = !*openPtr
+						if v != nil {
+							v.list.HoldPlace()
+						}
+					})
+					if tr.Hovered() {
+						tr.Background(p.SurfaceHover.Alpha(0.55))
 					}
-				})
-				if tr.Hovered() {
-					tr.Background(p.SurfaceHover.Alpha(0.55))
+				} else {
+					tr.Disabled(true)
 				}
-			} else {
-				tr.Disabled(true)
-			}
 
-			tr.Children(func() {
-				ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
-					if live {
-						ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-							v1LiveStepIcon(c, key+"/live-ic", kubai.Brain(), 13.5, p.RunAccent, reduceMotion)
-						})
-					} else {
-						ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-							ui.Icon(c, kubai.Brain()).Size(13, 13).FontSize(13).TextColor(reasoningNarrationIcon(p)).Shrink(0)
-						})
-					}
-				})
-
-				ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-					var label string
-					if live {
-						if zh {
-							label = "思考中"
+				tr.Children(func() {
+					ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+						if live {
+							ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+								v1LiveStepIcon(c, key+"/live-ic", kubai.Brain(), 13.5, p.RunAccent, reduceMotion)
+							})
 						} else {
-							label = s.tr("Thinking…")
-						}
-					} else if len(entries) > 1 {
-						if totalDur >= time.Second {
-							if zh {
-								label = fmt.Sprintf("思考了 %s · %d 段", formatWorkDuration(totalDur, true, false), len(entries))
-							} else {
-								label = fmt.Sprintf("Thought for %s · %d notes", formatWorkDuration(totalDur, false, false), len(entries))
-							}
-						} else if zh {
-							label = fmt.Sprintf("已思考 · %d 段", len(entries))
-						} else {
-							label = fmt.Sprintf("Thought · %d notes", len(entries))
-						}
-					} else if totalDur >= time.Second {
-						if zh {
-							label = "思考了 " + formatWorkDuration(totalDur, true, false)
-						} else {
-							label = "Thought for " + formatWorkDuration(totalDur, false, false)
-						}
-					} else if zh {
-						label = "已思考"
-					} else {
-						label = "Thought"
-					}
-					fg := p.TextSubtle
-					if live {
-						fg = p.TextMuted
-					}
-					hdrEl := liveText(c, key+"/hdr-lbl", label, live, reduceMotion).
-						FontSize(12).FontWeight(540).FontFeatures("tnum").TextColor(fg).SingleLine().Shrink(0)
-					if !reduceMotion {
-						hdrEl.ContentTransition(traceTextMorph(false, false))
-					}
-
-					if live && totalDur >= 2*time.Second {
-						ui.Text(c.Key(key+"/live-dur"), formatWorkDuration(totalDur, zh, true)).
-							FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0).
-							Transition(traceStopBtnTransition(p, reduceMotion))
-					}
-
-					if (!open || prog < 0.85) && headline != "" {
-						prevOp := clamp01((1 - prog) * 1.45)
-						if prevOp > 0.01 {
-							ui.Row(c.Key(key + "/prev-wrap")).Gap(6).AlignItems(ui.Center).MinWidth(0).Shrink(1).Opacity(prevOp).Children(func() {
-								ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
-								ui.Text(c.Key(key+"/headline"), headline).FontSize(12).TextColor(p.TextSubtle).
-									SingleLine().Ellipsis("…").MinWidth(0)
+							ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
+								ui.Icon(c, kubai.Brain()).Size(13, 13).FontSize(13).TextColor(reasoningNarrationIcon(p)).Shrink(0)
 							})
 						}
+					})
+
+					ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+						var label string
+						if live {
+							if zh {
+								label = "思考中"
+							} else {
+								label = s.tr("Thinking…")
+							}
+						} else if len(entries) > 1 {
+							if totalDur >= time.Second {
+								if zh {
+									label = fmt.Sprintf("思考了 %s · %d 段", formatWorkDuration(totalDur, true, false), len(entries))
+								} else {
+									label = fmt.Sprintf("Thought for %s · %d notes", formatWorkDuration(totalDur, false, false), len(entries))
+								}
+							} else if zh {
+								label = fmt.Sprintf("已思考 · %d 段", len(entries))
+							} else {
+								label = fmt.Sprintf("Thought · %d notes", len(entries))
+							}
+						} else if totalDur >= time.Second {
+							if zh {
+								label = "思考了 " + formatWorkDuration(totalDur, true, false)
+							} else {
+								label = "Thought for " + formatWorkDuration(totalDur, false, false)
+							}
+						} else if zh {
+							label = "已思考"
+						} else {
+							label = "Thought"
+						}
+						fg := p.TextSubtle
+						if live {
+							fg = p.TextMuted
+						}
+						hdrEl := liveText(c, key+"/hdr-lbl", label, live, reduceMotion).
+							FontSize(12).FontWeight(540).FontFeatures("tnum").TextColor(fg).SingleLine().Shrink(0)
+						if !reduceMotion {
+							hdrEl.ContentTransition(traceTextMorph(false, false))
+						}
+
+						if live && totalDur >= 2*time.Second {
+							ui.Text(c.Key(key+"/live-dur"), formatWorkDuration(totalDur, zh, true)).
+								FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0).
+								Transition(traceStopBtnTransition(p, reduceMotion))
+						}
+
+						if (!open || prog < 0.85) && headline != "" {
+							prevOp := clamp01((1 - prog) * 1.45)
+							if prevOp > 0.01 {
+								ui.Row(c.Key(key + "/prev-wrap")).Gap(6).AlignItems(ui.Center).MinWidth(0).Shrink(1).Opacity(prevOp).Children(func() {
+									ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
+									ui.Text(c.Key(key+"/headline"), headline).FontSize(12).TextColor(p.TextSubtle).
+										SingleLine().Ellipsis("…").MinWidth(0)
+								})
+							}
+						}
+					})
+
+					if hasBody && (tr.Hovered() || !open || prog < 0.999) {
+						ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
 					}
 				})
 
-				if hasBody && (tr.Hovered() || !open || prog < 0.999) {
-					ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+				if live && isRunActive && lead.RunID != "" {
+					s.v1InterruptButton(c, p, lead.RunID, zh)
 				}
-			})
-
-			if live && isRunActive && lead.RunID != "" {
-				s.v1InterruptButton(c, p, lead.RunID, zh)
-			}
 			})
 		})
 

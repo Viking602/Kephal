@@ -556,15 +556,15 @@ func (s *desktop) atelierMorphSidebar(c *ui.Context, p palette, chrome atelierCh
 		// into a single cached GPU bitmap when settled so scrolling/hover/themeWave never
 		// re-evaluates full-height boxShadow() erf integrals or sheen linear gradients.
 		sbBg := ui.Box(c.Key("atelier-sidebar-bg")).Absolute().Fill().ZIndex(-1).IgnoreInput(true).
-			Radius(14).
+			Radius(radiusShell).
 			Material(wallpaperShellGlassMaterial(p, chrome.SidebarBg, sbLightA, sbDarkA, s.sidebarDragActive)).
-			Border(1, chrome.SidebarBorder).
+			Border(shellBorderInset, chrome.SidebarBorder).
 			Shadow(0, 4, 18, 0, chrome.SidebarShadow)
 		if sbSettled {
 			sbBg.Cache()
 		}
-		card := ui.Box(c.Key("atelier-sidebar-card")).Absolute().Top(1).Bottom(1).Left(1).Right(1).
-			MinHeight(0).Radius(13).Clip()
+		card := ui.Box(c.Key("atelier-sidebar-card")).Absolute().Top(shellBorderInset).Bottom(shellBorderInset).
+			Left(shellBorderInset).Right(shellBorderInset).MinHeight(0).Radius(radiusShellInner).Clip()
 		card.Children(func() {
 			if !settledCollapsed && s.railProjectFlyoutID != "" {
 				s.railProjectFlyoutID = ""
@@ -869,23 +869,23 @@ func drawRightIslandAmbientAura(pt *ui.Painter, r ui.Rect, p palette) {
 	}
 	if p.Mono {
 		if p.Dark {
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.12, Y: 0.06},
 				Radius: max(r.W*0.64, 260),
 				Stops: []ui.GradientStop{
 					{Color: ui.RGBA(255, 255, 255, 0.032), At: 0},
 					{Color: ui.RGBA(255, 255, 255, 0), At: 0.76},
 				},
-			}, 14)
+			}, radiusShellInner)
 		} else {
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.12, Y: 0.06},
 				Radius: max(r.W*0.66, 280),
 				Stops: []ui.GradientStop{
 					{Color: ui.RGBA(255, 255, 255, 0.22), At: 0},
 					{Color: ui.RGBA(255, 255, 255, 0), At: 0.76},
 				},
-			}, 14)
+			}, radiusShellInner)
 		}
 		return
 	}
@@ -909,30 +909,30 @@ func drawRightIslandAmbientAura(pt *ui.Painter, r ui.Rect, p palette) {
 			a1, a2, a3 = 0.16*scale, 0.13*scale, 0.10*scale
 		}
 	}
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.16, Y: 0.14},
 		Radius: max(r.W*0.72, 260),
 		Stops: []ui.GradientStop{
 			{Color: c1.Alpha(a1), At: 0},
 			{Color: c1.Alpha(0), At: 0.78},
 		},
-	}, 14)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	}, radiusShellInner)
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.86, Y: 0.42},
 		Radius: max(r.W*0.68, 240),
 		Stops: []ui.GradientStop{
 			{Color: c2.Alpha(a2), At: 0},
 			{Color: c2.Alpha(0), At: 0.78},
 		},
-	}, 14)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	}, radiusShellInner)
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.34, Y: 0.88},
 		Radius: max(r.W*0.75, 280),
 		Stops: []ui.GradientStop{
 			{Color: c3.Alpha(a3), At: 0},
 			{Color: c3.Alpha(0), At: 0.78},
 		},
-	}, 14)
+	}, radiusShellInner)
 }
 
 func (s *desktop) atelierFloatingRightIsland(c *ui.Context, p palette, chrome atelierChrome, key string, moving bool, content func()) {
@@ -951,19 +951,20 @@ func (s *desktop) atelierFloatingRightIsland(c *ui.Context, p palette, chrome at
 		// Fuse right-island drop shadow + 3-radial-gradient ambient aura + silk glass wash +
 		// 1px border into one cached GPU texture when settled so scrolling/themeWave never
 		// re-evaluates full-island boxShadow() erf integrals or radial fills.
-		bg := ui.Box(c.Key(key + "-bg")).Absolute().Fill().
+		bg := ui.Box(c.Key(key+"-bg")).Absolute().Fill().
 			ZIndex(-1).IgnoreInput(true).
-			Radius(14).Border(1, chrome.RightIslandBd).Shadow(0, 6, 22, 0, chrome.RightIslandSh).
+			Radius(radiusShell).Border(shellBorderInset, chrome.RightIslandBd).Shadow(0, 6, 22, 0, chrome.RightIslandSh).
 			Draw(func(pt *ui.Painter, r ui.Rect) {
-				inner := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: max(0, r.W-2), H: max(0, r.H-2)}
+				inner := ui.Rect{X: r.X + shellBorderInset, Y: r.Y + shellBorderInset,
+					W: max(0, r.W-2*shellBorderInset), H: max(0, r.H-2*shellBorderInset)}
 				drawRightIslandAmbientAura(pt, inner, p)
-				material.PaintMaterial(pt, inner, [4]float32{13, 13, 13, 13})
+				material.PaintMaterial(pt, inner, [4]float32{radiusShellInner, radiusShellInner, radiusShellInner, radiusShellInner})
 			})
 		if !moving && !bypass && !s.sidebarDragActive && !s.wsDragActive {
 			bg.Cache()
 		}
-		ui.Column(c.Key(key + "-glass")).Absolute().Top(1).Bottom(1).Left(1).Right(1).
-			MinWidth(0).MinHeight(0).Radius(13).Clip().Children(content)
+		ui.Column(c.Key(key + "-glass")).Absolute().Top(shellBorderInset).Bottom(shellBorderInset).
+			Left(shellBorderInset).Right(shellBorderInset).MinWidth(0).MinHeight(0).Radius(radiusShellInner).Clip().Children(content)
 	})
 }
 
@@ -1026,134 +1027,134 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 			// Cache the static topbar drop shadow + silk glass + optical sheen gradients +
 			// 1px border into one GPU texture so scrolling/hover/themeWave never re-shades them.
 			ui.Box(c.Key("atelier-cmd-topbar-bg")).Absolute().Fill().ZIndex(-1).IgnoreInput(true).
-				Radius(14).
+				Radius(radiusShell).
 				Material(wallpaperShellGlassMaterial(p, chrome.TopbarBg, topLightA, topDarkA, false)).
-				Border(1, chrome.TopbarBorder).Shadow(0, 2, 10, 0, barShadow).Cache()
+				Border(shellBorderInset, chrome.TopbarBorder).Shadow(0, 2, 10, 0, barShadow).Cache()
 			ui.Row(c.Key("atelier-cmd-topbar")).Absolute().Top(1).Bottom(1).Left(1).Right(1).
 				Padding(0, innerRightPad, 0, innerLeftPad).Gap(10).
 				AlignItems(ui.Center).DragWindow().Children(func() {
-			// ── Left: Brand Mark + Kephal | [Folder Project ▾] [GitBranch main] ──
-			projMaxW := float32(168)
-			branchMaxW := float32(148)
-			if winW < 920 {
-				projMaxW = 112
-				branchMaxW = 92
-			}
-			ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
-				vortexBrandMark(c, p, 17)
-				ui.Text(c, buildinfo.ProductName).FontSize(14).FontWeight(660).LetterSpacing(-0.2).
-					TextColor(p.Text).SingleLine().Shrink(0)
-
-				var proj domain.Project
-				var branchLabel string
-				if s.composingNew {
-					proj = s.projectFor(s.project)
-					branchLabel = strings.TrimSpace(proj.Branch)
-				} else if s.workbench.mode != "" {
-					proj = s.projectFor(s.activeBoardProjectID())
-					branchLabel = strings.TrimSpace(proj.Branch)
-				} else if found {
-					proj = s.projectFor(t.ProjectID)
-					branchLabel = displayThreadBranch(t, proj)
-				} else if s.project != "" {
-					proj = s.projectFor(s.project)
-					branchLabel = strings.TrimSpace(proj.Branch)
+				// ── Left: Brand Mark + Kephal | [Folder Project ▾] [GitBranch main] ──
+				projMaxW := float32(168)
+				branchMaxW := float32(148)
+				if winW < 920 {
+					projMaxW = 112
+					branchMaxW = 92
 				}
-				projLabel := strings.TrimSpace(proj.Name)
-				if projLabel != "" || branchLabel != "" || s.workbench.mode != "" {
-					ui.Box(c).Width(1).Height(13).Background(p.BorderStrong.Alpha(0.42)).Margin(0, 1).Shrink(0)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
+					vortexBrandMark(c, p, 17)
+					ui.Text(c, buildinfo.ProductName).FontSize(14).FontWeight(660).LetterSpacing(-0.2).
+						TextColor(p.Text).SingleLine().Shrink(0)
 
-					if projLabel != "" {
-						// Calm non-interactive project identity pill (branch switching lives on the Git branch chip).
-						ui.Row(c.Key("topbar-project-pill")).Height(26).Padding(0, 10).Gap(5.5).Radius(13).
-							AlignItems(ui.Center).MinWidth(0).Shrink(1).Border(1, branchBd).Children(func() {
-							ui.Icon(c, kubai.Folder()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-							ui.Text(c, projLabel).FontSize(12).FontWeight(560).
-								TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
+					var proj domain.Project
+					var branchLabel string
+					if s.composingNew {
+						proj = s.projectFor(s.project)
+						branchLabel = strings.TrimSpace(proj.Branch)
+					} else if s.workbench.mode != "" {
+						proj = s.projectFor(s.activeBoardProjectID())
+						branchLabel = strings.TrimSpace(proj.Branch)
+					} else if found {
+						proj = s.projectFor(t.ProjectID)
+						branchLabel = displayThreadBranch(t, proj)
+					} else if s.project != "" {
+						proj = s.projectFor(s.project)
+						branchLabel = strings.TrimSpace(proj.Branch)
+					}
+					projLabel := strings.TrimSpace(proj.Name)
+					if projLabel != "" || branchLabel != "" || s.workbench.mode != "" {
+						ui.Box(c).Width(1).Height(13).Background(p.BorderStrong.Alpha(0.42)).Margin(0, 1).Shrink(0)
+
+						if projLabel != "" {
+							// Calm non-interactive project identity pill (branch switching lives on the Git branch chip).
+							ui.Row(c.Key("topbar-project-pill")).Height(26).Padding(0, 10).Gap(5.5).Radius(13).
+								AlignItems(ui.Center).MinWidth(0).Shrink(1).Border(1, branchBd).Children(func() {
+								ui.Icon(c, kubai.Folder()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+								ui.Text(c, projLabel).FontSize(12).FontWeight(560).
+									TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
+							})
+						} else {
+							openBtn := ui.ButtonBase(c.Key("topbar-open-project")).Label(s.tr("Open project")).
+								Height(26).Padding(0, 10).Gap(5.5).Radius(13).AlignItems(ui.Center).MinWidth(0).Shrink(1).
+								Background(softPillBg).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
+							if openBtn.Hovered() {
+								openBtn.Background(softPillHov).BorderColor(p.Border)
+							}
+							openBtn.Children(func() {
+								ui.Icon(c, kubai.FolderPlus()).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
+								ui.Text(c, s.tr("Open project")).FontSize(12).FontWeight(560).
+									TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
+							}).OnClick(s.pickProject)
+						}
+
+						if branchLabel != "" {
+							s.renderTopbarBranchControl(c, p, t, found, proj, branchLabel, branchMaxW, softPillBg, softPillHov, branchBd)
+						}
+					}
+				})
+
+				ui.Spacer(c)
+
+				// ── Right: [GUI | CLI] Capsule + Compact Quota Capsule + Borderless Panel Toggles ──
+				// Keeping the trailing dock toggle slot at a constant 56px width guarantees the
+				// [GUI | CLI] switch and Quota pill stay locked at identical X coordinates across
+				// GUI <-> CLI <-> Board <-> DAG transitions (zero jump, zero topbar reflow).
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+					s.maybeLoadPluginBadges()
+					if winW >= 1060 && len(s.ext.pluginBadges) > 0 {
+						s.headerPluginBadges(c, p)
+					}
+					s.headerCLIGUISwitch(c, p)
+					if winW >= 960 {
+						s.headerQuotaPill(c, p)
+					}
+					_, wsFound := s.workspaceTarget(t, found)
+					showBottomToggle := found && !s.composingNew && s.workbench.mode == workbenchSessions
+					showRightToggle := wsFound
+
+					const dockSlotW float32 = 56
+					dockSlot := ui.Row(c.Key("atelier-dock-toggles-wrap")).
+						Width(dockSlotW).Height(28).Gap(4).AlignItems(ui.Center).Justify(ui.End).Shrink(0)
+					if showBottomToggle || showRightToggle {
+						dockSlot.Children(func() {
+							dockToggle := func(key, tip, hk string, icon *ui.SVG, active bool, onClick func(ui.Element)) ui.Element {
+								b := ui.ButtonBase(c.Key(key)).Label(tip).
+									Size(26, 26).Radius(radiusControl).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+								icCol := p.TextMuted
+								if active {
+									b.Background(softPillBg)
+									icCol = p.Text
+								} else if b.Hovered() {
+									b.Background(softPillBg)
+									icCol = p.Text
+								}
+								b.Children(func() {
+									ui.Icon(c, icon).FontSize(15).TextColor(icCol)
+								}).OnClick(func() { onClick(b) })
+								if !b.Focused() {
+									overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+								}
+								return b
+							}
+
+							if showBottomToggle {
+								checksBtn := dockToggle("show-checks", s.tr("Toggle Git log"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
+									s.markBottomDrawerTriggered(btn.FocusVisible(), true)
+									s.toggleBottomDrawer(t)
+								})
+								s.consumeBottomDrawerRestoreTrigger(checksBtn)
+							}
+							if showRightToggle {
+								dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func(_ ui.Element) {
+									s.toggleWorkspacePanel()
+								})
+							}
 						})
-					} else {
-						openBtn := ui.ButtonBase(c.Key("topbar-open-project")).Label(s.tr("Open project")).
-							Height(26).Padding(0, 10).Gap(5.5).Radius(13).AlignItems(ui.Center).MinWidth(0).Shrink(1).
-							Background(softPillBg).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if openBtn.Hovered() {
-							openBtn.Background(softPillHov).BorderColor(p.Border)
-						}
-						openBtn.Children(func() {
-							ui.Icon(c, kubai.FolderPlus()).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
-							ui.Text(c, s.tr("Open project")).FontSize(12).FontWeight(560).
-								TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(projMaxW).MinWidth(0).Shrink(1)
-						}).OnClick(s.pickProject)
 					}
-
-					if branchLabel != "" {
-						s.renderTopbarBranchControl(c, p, t, found, proj, branchLabel, branchMaxW, softPillBg, softPillHov, branchBd)
+					if showWinControls {
+						s.renderWindowsCaptionControls(c, p, "atelier-win-ctrl", !s.hasModalCoveringTopbar())
 					}
-				}
+				})
 			})
-
-			ui.Spacer(c)
-
-			// ── Right: [GUI | CLI] Capsule + Compact Quota Capsule + Borderless Panel Toggles ──
-			// Keeping the trailing dock toggle slot at a constant 56px width guarantees the
-			// [GUI | CLI] switch and Quota pill stay locked at identical X coordinates across
-			// GUI <-> CLI <-> Board <-> DAG transitions (zero jump, zero topbar reflow).
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-				s.maybeLoadPluginBadges()
-				if winW >= 1060 && len(s.ext.pluginBadges) > 0 {
-					s.headerPluginBadges(c, p)
-				}
-				s.headerCLIGUISwitch(c, p)
-				if winW >= 960 {
-					s.headerQuotaPill(c, p)
-				}
-				_, wsFound := s.workspaceTarget(t, found)
-				showBottomToggle := found && !s.composingNew && s.workbench.mode == workbenchSessions
-				showRightToggle := wsFound
-
-				const dockSlotW float32 = 56
-				dockSlot := ui.Row(c.Key("atelier-dock-toggles-wrap")).
-					Width(dockSlotW).Height(28).Gap(4).AlignItems(ui.Center).Justify(ui.End).Shrink(0)
-				if showBottomToggle || showRightToggle {
-					dockSlot.Children(func() {
-						dockToggle := func(key, tip, hk string, icon *ui.SVG, active bool, onClick func(ui.Element)) ui.Element {
-							b := ui.ButtonBase(c.Key(key)).Label(tip).
-								Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-							icCol := p.TextMuted
-							if active {
-								b.Background(softPillBg)
-								icCol = p.Text
-							} else if b.Hovered() {
-								b.Background(softPillBg)
-								icCol = p.Text
-							}
-							b.Children(func() {
-								ui.Icon(c, icon).FontSize(15).TextColor(icCol)
-							}).OnClick(func() { onClick(b) })
-							if !b.Focused() {
-								overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
-							}
-							return b
-						}
-
-						if showBottomToggle {
-							checksBtn := dockToggle("show-checks", s.tr("Toggle Git log"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
-								s.markBottomDrawerTriggered(btn.FocusVisible(), true)
-								s.toggleBottomDrawer(t)
-							})
-							s.consumeBottomDrawerRestoreTrigger(checksBtn)
-						}
-						if showRightToggle {
-							dockToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func(_ ui.Element) {
-								s.toggleWorkspacePanel()
-							})
-						}
-					})
-				}
-				if showWinControls {
-					s.renderWindowsCaptionControls(c, p, "atelier-win-ctrl", !s.hasModalCoveringTopbar())
-				}
-			})
-		})
 		})
 	})
 }
@@ -1735,7 +1736,7 @@ func (s *desktop) atelierRailProjectsSection(
 						shown = ent.threads[:flyoutDefaultLimit]
 					}
 
-					ui.Scroll(c.Key("rail-fly-scroll-"+ent.projKey)).FillWidth().MaxHeight(340).Children(func() {
+					ui.Scroll(c.Key("rail-fly-scroll-" + ent.projKey)).FillWidth().MaxHeight(340).Children(func() {
 						ui.Column(c).FillWidth().Padding(6, 6).Gap(2).Children(func() {
 							for _, thItem := range shown {
 								th := thItem
@@ -1772,12 +1773,7 @@ func (s *desktop) atelierRailProjectsSection(
 										lbl, _ := s.nebulaSessionStatus(p, th, state)
 										ui.Text(c, lbl).FontSize(10.5).FontWeight(580).TextColor(p.WaitAccent).SingleLine().Shrink(0)
 									} else if live {
-										lt := s.formatRelativeTime(now, activity)
-										if ar, ok := s.active(th.ID); ok {
-											if el, ok := liveRunElapsed(c, ar); ok {
-												lt = formatWorkDuration(el, s.isZH(), true)
-											}
-										}
+										lt := s.sidebarLiveActivityText(c, th, phase, now, activity)
 										ui.Text(c, lt).FontSize(10.5).FontWeight(540).FontFeatures("tnum").
 											TextColor(liveDotColor()).SingleLine().Shrink(0)
 									} else if ts := s.sidebarRowTime(now, activity); ts != "" {
@@ -2093,9 +2089,9 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			// Inline search strip only when a query is active (keeps top clean; Cmd+K / bottom 🔍 opens palette)
 			inlineSearchOpen := s.search != "" || s.searchFocus
 			s.animatedDisclosureOn(c, sbTopStack, "atelier-sb-inline-search", inlineSearchOpen, reduceMotion, func() {
-				searchRow := ui.Row(c.Key("atelier-sb-search-row")).FillWidth().Height(32).Padding(0, 8, 0, 10).Gap(6).Radius(radiusControl).
-					AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.AccentFill.Alpha(0.38)).Shrink(0).
-					Transition(searchBarRevealTransition(p, reduceMotion, s.themeWave.active))
+				searchRow := ui.Row(c.Key("atelier-sb-search-row")).FillWidth().Height(32).Padding(0, 8, 0, 10).Gap(6).
+					AlignItems(ui.Center).Shrink(0)
+				styleGlassField(searchRow, p, false).Transition(searchBarRevealTransition(p, reduceMotion, s.themeWave.active))
 				searchRow.Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 					in := glassTextInput(c.Key("search-sessions"), p, &s.search).
@@ -2294,8 +2290,8 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 									ui.Spacer(c)
 									if collapsed && grp.liveCount > 0 {
 										// Quiet inline Codex spinner on collapsed folders with active runs.
-										ui.Row(c.Key("sb-proj-live-"+projKey)).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-											spinBox := ui.Box(c.Key("sb-proj-spin-" + projKey)).Size(14, 14).Shrink(0)
+										ui.Row(c.Key("sb-proj-live-" + projKey)).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+											spinBox := ui.Box(c.Key("sb-proj-spin-"+projKey)).Size(14, 14).Shrink(0)
 											type grpSpinState struct {
 												angle    float64
 												lastTick time.Time
@@ -2547,233 +2543,234 @@ func (s *desktop) atelierMainIsland(c *ui.Context, p palette, chrome atelierChro
 		// full-island boxShadow() erf integrals and radial shaders every frame.
 		islandBg := ui.Box(c.Key("atelier-main-island-bg")).Absolute().Fill().
 			ZIndex(-1).IgnoreInput(true).
-			Radius(14).Border(1, chrome.IslandBorder).Shadow(0, 4, 18, 0, chrome.IslandShadow).
+			Radius(radiusShell).Border(shellBorderInset, chrome.IslandBorder).Shadow(0, 4, 18, 0, chrome.IslandShadow).
 			Draw(func(pt *ui.Painter, r ui.Rect) {
-				inner := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: max(0, r.W-2), H: max(0, r.H-2)}
-				drawAtelierIslandBgWithBypass(pt, inner, p, 13, islandBypass)
+				inner := ui.Rect{X: r.X + shellBorderInset, Y: r.Y + shellBorderInset,
+					W: max(0, r.W-2*shellBorderInset), H: max(0, r.H-2*shellBorderInset)}
+				drawAtelierIslandBgWithBypass(pt, inner, p, radiusShellInner, islandBypass)
 			})
 		if !islandBypass {
 			islandBg.Cache()
 		}
 
-		ui.Column(c.Key("atelier-main-island")).Absolute().Top(1).Bottom(1).Left(1).Right(1).
-			MinWidth(0).MinHeight(0).Radius(13).Clip().Children(func() {
+		ui.Column(c.Key("atelier-main-island")).Absolute().Top(shellBorderInset).Bottom(shellBorderInset).
+			Left(shellBorderInset).Right(shellBorderInset).MinWidth(0).MinHeight(0).Radius(radiusShellInner).Clip().Children(func() {
 
-		// ── Full-Width Translucent Glass Session Sub-Header (40px, uniform edge-to-edge) ──
-		// Sits cleanly above the clipped conversation stage using the same uniform optical
-		// glass material as the topbar and sidebar (no partial-width 804px backdrop blur
-		// patch, no dark top-gap bleed into the island, and zero GPU backdrop pass cost).
-		showSessionHdr := found && !s.composingNew && s.workbench.mode == ""
-		if showSessionHdr {
-			changeFiles, added, removed := s.atelierChangeStats(t, found)
-			activeRun, running := s.active(t.ID)
-			sessView := s.session(t.ID)
-			sessionStats := s.computeSessionStats(t, sessView, activeRun, running, c.Now())
-			hdrBase := p.Canvas
-			if p.Mono {
-				hdrBase = p.Canvas
-			} else if p.Spring {
-				hdrBase = ui.Hex("#FCFBF8")
-				if p.Dark {
-					hdrBase = ui.Hex("#171E32")
-				}
-			} else if p.Nebula {
-				hdrBase = ui.Hex("#FFFFFF")
-				if p.Dark {
-					hdrBase = ui.Hex("#120F28")
-				}
-			} else if p.Dark {
-				hdrBase = p.Canvas.Mix(p.Surface, 0.55)
-			}
-			hdrMat := translucentGlassMaterial(p, hdrBase, 0.30, 0.30)
-			// Avoid stacking a second specular sheen band on top of atelier-main-island's
-			// own Liquid Glass bevel so the top of the center island stays seamlessly flush.
-			hdrMat.SheenTop = ui.Transparent
-			hdrMat.SpecEdge = ui.Transparent
-			ui.Row(c.Key("atelier-island-hdr")).FillWidth().Height(40).Padding(0, 16).Gap(8).
-				AlignItems(ui.Center).Shrink(0).
-				Material(hdrMat).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				titleGrp := ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1)
-				if absStageDelta > 0.005 {
-					titleGrp.Translate(0, stageSlideY*0.4).Opacity(clampF32(1.0-absStageDelta*0.55, 0.45, 1.0))
-				}
-				titleGrp.Children(func() {
-					dotCol := p.AccentFill
-					if state := s.threadState(t.ID); state == domain.Failed {
-						dotCol = p.Danger
+			// ── Full-Width Translucent Glass Session Sub-Header (40px, uniform edge-to-edge) ──
+			// Sits cleanly above the clipped conversation stage using the same uniform optical
+			// glass material as the topbar and sidebar (no partial-width 804px backdrop blur
+			// patch, no dark top-gap bleed into the island, and zero GPU backdrop pass cost).
+			showSessionHdr := found && !s.composingNew && s.workbench.mode == ""
+			if showSessionHdr {
+				changeFiles, added, removed := s.atelierChangeStats(t, found)
+				activeRun, running := s.active(t.ID)
+				sessView := s.session(t.ID)
+				sessionStats := s.computeSessionStats(t, sessView, activeRun, running, c.Now())
+				hdrBase := p.Canvas
+				if p.Mono {
+					hdrBase = p.Canvas
+				} else if p.Spring {
+					hdrBase = ui.Hex("#FCFBF8")
+					if p.Dark {
+						hdrBase = ui.Hex("#171E32")
 					}
-					ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shadow(0, 0, 0, 2, dotCol.Alpha(0.18)).Shrink(0)
-					ui.Text(c, t.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-					if t.TaskID != "" {
-						display.Tag(c, s.tr("Worker"), display.TagProps{
-							Color: display.TagInfo,
-							Size:  ltheme.Small,
-							Round: true,
+				} else if p.Nebula {
+					hdrBase = ui.Hex("#FFFFFF")
+					if p.Dark {
+						hdrBase = ui.Hex("#120F28")
+					}
+				} else if p.Dark {
+					hdrBase = p.Canvas.Mix(p.Surface, 0.55)
+				}
+				hdrMat := translucentGlassMaterial(p, hdrBase, 0.30, 0.30)
+				// Avoid stacking a second specular sheen band on top of atelier-main-island's
+				// own Liquid Glass bevel so the top of the center island stays seamlessly flush.
+				hdrMat.SheenTop = ui.Transparent
+				hdrMat.SpecEdge = ui.Transparent
+				ui.Row(c.Key("atelier-island-hdr")).FillWidth().Height(40).Padding(0, 16).Gap(8).
+					AlignItems(ui.Center).Shrink(0).
+					Material(hdrMat).
+					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+					titleGrp := ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1)
+					if absStageDelta > 0.005 {
+						titleGrp.Translate(0, stageSlideY*0.4).Opacity(clampF32(1.0-absStageDelta*0.55, 0.45, 1.0))
+					}
+					titleGrp.Children(func() {
+						dotCol := p.AccentFill
+						if state := s.threadState(t.ID); state == domain.Failed {
+							dotCol = p.Danger
+						}
+						ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shadow(0, 0, 0, 2, dotCol.Alpha(0.18)).Shrink(0)
+						ui.Text(c, t.Title).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+						if t.TaskID != "" {
+							display.Tag(c, s.tr("Worker"), display.TagProps{
+								Color: display.TagInfo,
+								Size:  ltheme.Small,
+								Round: true,
+							})
+						}
+					})
+					ui.Spacer(c)
+					if state := s.threadState(t.ID); state == domain.NeedsReconcile {
+						statusPill(c, s.state(state), p.Warning, p.WarningSurface, false)
+					}
+					s.sessionTelemetryPill(c, p, t, sessionStats, activeRun, running, true)
+					if changeFiles > 0 {
+						diffBg, diffBd := ui.RGBA(255, 255, 255, 0.48), ui.RGBA(255, 255, 255, 0.78)
+						diffHovBg, diffHovBd := ui.RGBA(255, 255, 255, 0.72), ui.RGBA(255, 255, 255, 0.92)
+						if p.Dark {
+							diffBg, diffBd = ui.RGBA(255, 255, 255, 0.07), ui.RGBA(255, 255, 255, 0.14)
+							diffHovBg, diffHovBd = ui.RGBA(255, 255, 255, 0.12), ui.RGBA(255, 255, 255, 0.24)
+						}
+						diffBtn := ui.ButtonBase(c.Key("atelier-inline-diff")).Label(s.tr("Changes")).
+							Height(24).Padding(0, 9).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
+							Cursor(ui.CursorPointer).Background(diffBg).
+							Border(1, diffBd).Transition(p.Transition)
+						if diffBtn.Hovered() {
+							diffBtn.Background(diffHovBg).BorderColor(diffHovBd)
+						}
+						diffBtn.Children(func() {
+							filesLbl := fmt.Sprintf("%d files", changeFiles)
+							if s.isZH() {
+								filesLbl = fmt.Sprintf("%d 个文件", changeFiles)
+							}
+							ui.Text(c, filesLbl).FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+							renderDiffDeltaPair(c, p, added, removed, 11, 640)
+						}).OnClick(func() {
+							s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
+							if s.prefs.ShowWorkspace {
+								s.page = 1
+								s.refreshPanel()
+							}
 						})
 					}
 				})
-				ui.Spacer(c)
-				if state := s.threadState(t.ID); state == domain.NeedsReconcile {
-					statusPill(c, s.state(state), p.Warning, p.WarningSurface, false)
+			}
+
+			// ── Main Stage Content (New Session OR Conversation / Workbench Mode Stage) ──
+			// Stage entrances settle without a transform so text and WebViews stay crisp.
+			useWebViewStage := s.activeStageUsesNativeWebView()
+
+			stageBody := ui.Column(c.Key("atelier-stage-motion")).Grow(1).Fill().MinWidth(0).MinHeight(0)
+			// Avoid translating a container wrapping a native OS WebView HWND (WebView2 on Windows)
+			// every frame, which triggers synchronous Win32 SetWindowPos compositor stutter.
+			nativeReveal := float32(1)
+			if useWebViewStage {
+				nativeReveal = wbProg
+			} else {
+				applyDirectionalReveal(stageBody, wbProg, wbDir, wbHoriz, 18, 0)
+			}
+			stageBody.Children(func() {
+				if s.composingNew {
+					s.newSessionCanvas(c, p)
+					return
 				}
-				s.sessionTelemetryPill(c, p, t, sessionStats, activeRun, running, true)
-				if changeFiles > 0 {
-					diffBg, diffBd := ui.RGBA(255, 255, 255, 0.48), ui.RGBA(255, 255, 255, 0.78)
-					diffHovBg, diffHovBd := ui.RGBA(255, 255, 255, 0.72), ui.RGBA(255, 255, 255, 0.92)
-					if p.Dark {
-						diffBg, diffBd = ui.RGBA(255, 255, 255, 0.07), ui.RGBA(255, 255, 255, 0.14)
-						diffHovBg, diffHovBd = ui.RGBA(255, 255, 255, 0.12), ui.RGBA(255, 255, 255, 0.24)
-					}
-					diffBtn := ui.ButtonBase(c.Key("atelier-inline-diff")).Label(s.tr("Changes")).
-						Height(24).Padding(0, 9).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
-						Cursor(ui.CursorPointer).Background(diffBg).
-						Border(1, diffBd).Transition(p.Transition)
-					if diffBtn.Hovered() {
-						diffBtn.Background(diffHovBg).BorderColor(diffHovBd)
-					}
-					diffBtn.Children(func() {
-						filesLbl := fmt.Sprintf("%d files", changeFiles)
-						if s.isZH() {
-							filesLbl = fmt.Sprintf("%d 个文件", changeFiles)
-						}
-						ui.Text(c, filesLbl).FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
-						renderDiffDeltaPair(c, p, added, removed, 11, 640)
-					}).OnClick(func() {
-						s.prefs.ShowWorkspace = !s.prefs.ShowWorkspace
-						if s.prefs.ShowWorkspace {
-							s.page = 1
-							s.refreshPanel()
-						}
+				if s.workbench.mode != "" {
+					s.renderWorkbenchModeStage(c, p, nativeReveal)
+					return
+				}
+
+				chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
+				chkOpen := s.prefs.ShowChecks && found
+				chkKbd := s.syncBottomDrawerOpenState(chkOpen)
+				chkResized := detectHostBoundsResized(chkWrap, "atelier-checks-stage")
+				islandH := max(winH-66, 360)
+				if showSessionHdr {
+					islandH = max(winH-106, 320)
+				}
+				if bH := chkWrap.Bounds().H; bH > 200 {
+					islandH = bH
+				}
+				minTopPct, maxTopPct := atelierTerminalSplitBounds(islandH)
+				effTop := clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
+				minTopH := minConversationPaneHeight
+				maxTopH := max(minTopH, islandH-minTerminalPaneHeight)
+				maxChkH := max(minTerminalPaneHeight, islandH-minTopH)
+				splitTopH := clampF32(effTop/100*islandH, minTopH, maxTopH)
+				chkTargetH := clampF32(islandH-splitTopH, minTerminalPaneHeight, maxChkH)
+				chkSnap := evalDrawerReveal(c, chkWrap, "atelier-checks-drawer", chkOpen, chkKbd, reduceMotion, resetPanels, s.themeWave.active || chkResized, 0, chkTargetH)
+				chkDocked := chkSnap.SettledOpen || (chkOpen && chkSnap.ReduceMotion)
+				s.syncBottomDrawerSettledState(chkDocked)
+				if !chkDocked {
+					s.bottomDragActive = false
+					s.termSplitActive = false
+				}
+				// Unified single-tree flex elevation: Conversation stays permanently mounted at slot #0
+				// and the Git Log drawer grows smoothly in sibling slot #1 (0 <-> chkTargetH) while its
+				// fixed-height inner layout stays completely non-reflowing. This eliminates the remount
+				// strobe, 90%->0% glass opacity flash, text bleed-through, and Frame-0 width jump.
+				chkWrap.Children(func() {
+					s.bottomDrawerInFlight = chkSnap.InFlight && !chkSnap.ReduceMotion
+					ui.Column(c.Key("atelier-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip().Children(func() {
+						s.conversation(c, p, t, found)
 					})
-				}
-			})
-		}
-
-		// ── Main Stage Content (New Session OR Conversation / Workbench Mode Stage) ──
-		// Stage entrances settle without a transform so text and WebViews stay crisp.
-		useWebViewStage := s.activeStageUsesNativeWebView()
-
-		stageBody := ui.Column(c.Key("atelier-stage-motion")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-		// Avoid translating a container wrapping a native OS WebView HWND (WebView2 on Windows)
-		// every frame, which triggers synchronous Win32 SetWindowPos compositor stutter.
-		nativeReveal := float32(1)
-		if useWebViewStage {
-			nativeReveal = wbProg
-		} else {
-			applyDirectionalReveal(stageBody, wbProg, wbDir, wbHoriz, 18, 0)
-		}
-		stageBody.Children(func() {
-			if s.composingNew {
-				s.newSessionCanvas(c, p)
-				return
-			}
-			if s.workbench.mode != "" {
-				s.renderWorkbenchModeStage(c, p, nativeReveal)
-				return
-			}
-
-			chkWrap := ui.Column(c.Key("atelier-checks-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
-			chkOpen := s.prefs.ShowChecks && found
-			chkKbd := s.syncBottomDrawerOpenState(chkOpen)
-			chkResized := detectHostBoundsResized(chkWrap, "atelier-checks-stage")
-			islandH := max(winH-66, 360)
-			if showSessionHdr {
-				islandH = max(winH-106, 320)
-			}
-			if bH := chkWrap.Bounds().H; bH > 200 {
-				islandH = bH
-			}
-			minTopPct, maxTopPct := atelierTerminalSplitBounds(islandH)
-			effTop := clampF32(s.prefs.TerminalSplit, minTopPct, maxTopPct)
-			minTopH := minConversationPaneHeight
-			maxTopH := max(minTopH, islandH-minTerminalPaneHeight)
-			maxChkH := max(minTerminalPaneHeight, islandH-minTopH)
-			splitTopH := clampF32(effTop/100*islandH, minTopH, maxTopH)
-			chkTargetH := clampF32(islandH-splitTopH, minTerminalPaneHeight, maxChkH)
-			chkSnap := evalDrawerReveal(c, chkWrap, "atelier-checks-drawer", chkOpen, chkKbd, reduceMotion, resetPanels, s.themeWave.active || chkResized, 0, chkTargetH)
-			chkDocked := chkSnap.SettledOpen || (chkOpen && chkSnap.ReduceMotion)
-			s.syncBottomDrawerSettledState(chkDocked)
-			if !chkDocked {
-				s.bottomDragActive = false
-				s.termSplitActive = false
-			}
-			// Unified single-tree flex elevation: Conversation stays permanently mounted at slot #0
-			// and the Git Log drawer grows smoothly in sibling slot #1 (0 <-> chkTargetH) while its
-			// fixed-height inner layout stays completely non-reflowing. This eliminates the remount
-			// strobe, 90%->0% glass opacity flash, text bleed-through, and Frame-0 width jump.
-			chkWrap.Children(func() {
-				s.bottomDrawerInFlight = chkSnap.InFlight && !chkSnap.ReduceMotion
-				ui.Column(c.Key("atelier-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip().Children(func() {
-					s.conversation(c, p, t, found)
+					s.bottomDrawerInFlight = false
+					if chkSnap.Mounted && found {
+						liveH := chkTargetH
+						if !chkSnap.ReduceMotion && !chkDocked {
+							liveH = chkTargetH * chkSnap.Progress
+						}
+						if liveH < 0 {
+							liveH = 0
+						}
+						slot := ui.Box(c.Key("atelier-gitlog-slot")).FillWidth().MinWidth(0).MinHeight(0).
+							Height(liveH).Shrink(0).Clip()
+						if !chkSnap.Open {
+							slot.IgnoreInput(true)
+						}
+						if chkSnap.Opacity < 0.999 {
+							slot.Opacity(chkSnap.Opacity)
+						}
+						slot.Children(func() {
+							inner := ui.Box(c.Key("atelier-gitlog-inner")).Absolute().Top(0).Left(0).Right(0).
+								Height(chkTargetH).MinWidth(0).Clip()
+							inner.Children(func() {
+								s.bottomDrawerAvailW = chkWrap.Bounds().W
+								s.bottom(c, p, t, false)
+								s.bottomDrawerAvailW = 0
+							})
+							if chkDocked {
+								s.atelierBottomResizeHandle(c, p, islandH-chkTargetH, islandH, minTopH, maxTopH, minTopPct, maxTopPct)
+							}
+						})
+					}
 				})
-				s.bottomDrawerInFlight = false
-				if chkSnap.Mounted && found {
-					liveH := chkTargetH
-					if !chkSnap.ReduceMotion && !chkDocked {
-						liveH = chkTargetH * chkSnap.Progress
-					}
-					if liveH < 0 {
-						liveH = 0
-					}
-					slot := ui.Box(c.Key("atelier-gitlog-slot")).FillWidth().MinWidth(0).MinHeight(0).
-						Height(liveH).Shrink(0).Clip()
-					if !chkSnap.Open {
-						slot.IgnoreInput(true)
-					}
-					if chkSnap.Opacity < 0.999 {
-						slot.Opacity(chkSnap.Opacity)
+
+				// Bottom Subagent Drawer fallback when horizontal stage cannot dock the Subagent panel
+				// side by side without squeezing Conversation below minConversationPaneWidth.
+				subDrawerH := clampF32(islandH*0.42, 200, max(200, min(float32(380), islandH-minConversationPaneHeight)))
+				subResized := detectHostBoundsResized(stageBody, "atelier-sub-bottom-stage")
+				subBotSnap := evalDrawerReveal(c, stageBody, "atelier-sub-bottom-drawer", subBottomOpen, false, reduceMotion, resetPanels, s.themeWave.active || subResized, 0, subDrawerH)
+				subBotDocked := subBotSnap.SettledOpen || (subBottomOpen && subBotSnap.ReduceMotion)
+				if subBotDocked && found {
+					slot := ui.Box(c.Key("atelier-sub-bottom-slot")).FillWidth().Height(subDrawerH).Clip().Shrink(0).
+						Background(p.PanelOpaque).
+						BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75))
+					if subBotSnap.Opacity < 0.999 {
+						slot.Opacity(subBotSnap.Opacity)
 					}
 					slot.Children(func() {
-						inner := ui.Box(c.Key("atelier-gitlog-inner")).Absolute().Top(0).Left(0).Right(0).
-							Height(chkTargetH).MinWidth(0).Clip()
-						inner.Children(func() {
-							s.bottomDrawerAvailW = chkWrap.Bounds().W
-							s.bottom(c, p, t, false)
-							s.bottomDrawerAvailW = 0
-						})
-						if chkDocked {
-							s.atelierBottomResizeHandle(c, p, islandH-chkTargetH, islandH, minTopH, maxTopH, minTopPct, maxTopPct)
-						}
+						s.subagentPanel(c, p, t, s.sessions[t.ID], true)
+					})
+				} else if subBotSnap.Mounted && found {
+					sheet := ui.Box(c.Key("atelier-sub-bottom-sheet")).Absolute().Bottom(0).Left(0).Right(0).
+						Height(subDrawerH).Clip().Background(p.PanelOpaque).ZIndex(2).
+						BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75)).
+						Shadow(0, -8, 22, 0, ui.RGBA(0, 0, 0, 0.14*subBotSnap.Progress))
+					if !subBotSnap.Open {
+						sheet.IgnoreInput(true)
+					}
+					if subBotSnap.TranslateY != 0 {
+						sheet.Translate(0, subBotSnap.TranslateY)
+					}
+					if subBotSnap.Opacity < 0.999 {
+						sheet.Opacity(subBotSnap.Opacity)
+					}
+					sheet.Children(func() {
+						s.subagentPanel(c, p, t, s.sessions[t.ID], true)
 					})
 				}
 			})
-
-			// Bottom Subagent Drawer fallback when horizontal stage cannot dock the Subagent panel
-			// side by side without squeezing Conversation below minConversationPaneWidth.
-			subDrawerH := clampF32(islandH*0.42, 200, max(200, min(float32(380), islandH-minConversationPaneHeight)))
-			subResized := detectHostBoundsResized(stageBody, "atelier-sub-bottom-stage")
-			subBotSnap := evalDrawerReveal(c, stageBody, "atelier-sub-bottom-drawer", subBottomOpen, false, reduceMotion, resetPanels, s.themeWave.active || subResized, 0, subDrawerH)
-			subBotDocked := subBotSnap.SettledOpen || (subBottomOpen && subBotSnap.ReduceMotion)
-			if subBotDocked && found {
-				slot := ui.Box(c.Key("atelier-sub-bottom-slot")).FillWidth().Height(subDrawerH).Clip().Shrink(0).
-					Background(p.PanelOpaque).
-					BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75))
-				if subBotSnap.Opacity < 0.999 {
-					slot.Opacity(subBotSnap.Opacity)
-				}
-				slot.Children(func() {
-					s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-				})
-			} else if subBotSnap.Mounted && found {
-				sheet := ui.Box(c.Key("atelier-sub-bottom-sheet")).Absolute().Bottom(0).Left(0).Right(0).
-					Height(subDrawerH).Clip().Background(p.PanelOpaque).ZIndex(2).
-					BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p).Alpha(0.75)).
-					Shadow(0, -8, 22, 0, ui.RGBA(0, 0, 0, 0.14*subBotSnap.Progress))
-				if !subBotSnap.Open {
-					sheet.IgnoreInput(true)
-				}
-				if subBotSnap.TranslateY != 0 {
-					sheet.Translate(0, subBotSnap.TranslateY)
-				}
-				if subBotSnap.Opacity < 0.999 {
-					sheet.Opacity(subBotSnap.Opacity)
-				}
-				sheet.Children(func() {
-					s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-				})
-			}
-		})
 		})
 	})
 }

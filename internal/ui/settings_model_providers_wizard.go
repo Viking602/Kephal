@@ -279,7 +279,7 @@ func (s *desktop) settingsAddProviderWizard(c *ui.Context, p palette, narrow boo
 	ui.Column(c.Key("mp-wizard-stepper-wrap")).FillWidth().Gap(8).Children(func() {
 		ui.Text(c, s.tr("Add provider wizard")).FontSize(12).FontWeight(620).TextColor(p.TextSubtle).Padding(0, 4)
 
-		ui.Row(c.Key("mp-wizard-stepper")).FillWidth().Padding(11, 16).Gap(8).Radius(14).AlignItems(ui.Center).Wrap().
+		ui.Row(c.Key("mp-wizard-stepper")).FillWidth().Padding(11, 16).Gap(8).Radius(radiusCard).AlignItems(ui.Center).Wrap().
 			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 			steps := []string{
@@ -349,7 +349,7 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 	magpieRunning := magpieSt != nil && magpieSt.Running && magpieSt.Error == ""
 
 	// 1. Primary Hero Card: Add Any Arbitrary Custom Provider
-	ui.Column(c.Key("mp-wiz-custom-hero")).FillWidth().Padding(16, 18).Gap(12).Radius(14).
+	ui.Column(c.Key("mp-wiz-custom-hero")).FillWidth().Padding(16, 18).Gap(12).Radius(radiusCard).
 		Material(settingsGlassCardMaterial(p)).Border(1.5, p.Accent.Alpha(0.42)).
 		Shadow(0, 4, 18, 0, p.Accent.Alpha(0.10)).Children(func() {
 		topRow := ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center)
@@ -432,7 +432,7 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 
 	ui.Row(c.Key("mp-wiz-preset-toolbar")).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 		ui.Box(c).Grow(1).MinWidth(200).Children(func() {
-			s.mpSearchBar(c, p, "mp-wiz-preset-search", &s.mp.wizPresetSearch, s.tr("Search preset providers (OpenAI, DeepSeek, Ollama, Magpie…)"), 30)
+			s.glassSearchInput(c, p, "mp-wiz-preset-search", &s.mp.wizPresetSearch, s.tr("Search preset providers (OpenAI, DeepSeek, Ollama, Magpie…)"), 30)
 		})
 		settingsGlassSegmented(c, p, "mp-wiz-preset-cat", catLabels, activeCat, func(idx int) {
 			if idx >= 0 && idx < len(catKeys) {
@@ -476,7 +476,7 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 					ui.Text(c, subtitle).FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.82)).SingleLine().Ellipsis("…")
 				}
 			})
-			ui.Column(c).FillWidth().Padding(13, 15).Gap(10).Radius(14).Clip().
+			ui.Column(c).FillWidth().Padding(13, 15).Gap(10).Radius(radiusCard).Clip().
 				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 				for rowStart := 0; rowStart < len(items); rowStart += cols {
@@ -487,7 +487,7 @@ func (s *desktop) renderWizardStep1(c *ui.Context, p palette, narrow bool) {
 							isRunningMagpie := preset.ID == "magpie" && magpieRunning
 							btn := ui.ButtonBase(c.Key("mp-preset-"+preset.ID)).Label(preset.Name).
 								Grow(1).Basis(0).MinWidth(0).Height(presetCardH).
-								Padding(0, 12).Gap(10).Radius(11).
+								Padding(0, 12).Gap(10).Radius(radiusCard).
 								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 							if btn.Hovered() {
 								btn.Background(settingsGlassHoverBg(p)).Border(1.5, p.Accent.Alpha(0.55))
@@ -740,7 +740,7 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 
 		if s.mp.wizFetchErr != "" {
 			ui.Box(c).FillWidth().Padding(10, 18).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				ui.Row(c).FillWidth().Padding(8, 11).Gap(8).Radius(9).AlignItems(ui.Center).
+				ui.Row(c).FillWidth().Padding(8, 11).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 					Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.30)).Children(func() {
 					ui.Text(c, s.tr("Could not fetch remote model list — you can still add models manually below:")+" "+s.mp.wizFetchErr).
 						FontSize(11.5).TextColor(p.Warning).Grow(1).MinWidth(0)
@@ -802,7 +802,7 @@ func (s *desktop) renderWizardStep3(c *ui.Context, p palette, narrow bool) {
 			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				ui.Box(c).Grow(1).MinWidth(180).Children(func() {
-					s.mpSearchBar(c, p, "mp-wiz-filter", &s.mp.wizModelFilter, s.tr("Filter fetched models…"), 30)
+					s.glassSearchInput(c, p, "mp-wiz-filter", &s.mp.wizModelFilter, s.tr("Filter fetched models…"), 30)
 				})
 				if groupCnt > 0 {
 					activeScope := 0

@@ -3,9 +3,9 @@ package ui
 import (
 	"time"
 
-	"kephal/internal/app"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
+	"kephal/internal/app"
 )
 
 const (
@@ -135,19 +135,7 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 		targetAlpha = 0.42
 	}
 
-	trackBg := ui.RGBA(22, 26, 34, 0.072)
-	trackBd := ui.RGBA(255, 255, 255, 0.50)
-	if p.Spring && !p.Dark {
-		trackBg = ui.RGBA(68, 62, 50, 0.085)
-		trackBd = ui.RGBA(255, 255, 255, 0.62)
-	} else if p.Nebula && !p.Mono && !p.Dark {
-		trackBg = ui.RGBA(48, 36, 108, 0.075)
-		trackBd = ui.RGBA(255, 255, 255, 0.62)
-	} else if p.Dark {
-		trackBg = ui.RGBA(255, 255, 255, 0.075)
-		trackBd = ui.RGBA(255, 255, 255, 0.09)
-	}
-
+	trackBg, trackBd := glassChoiceTrackColors(p)
 	track := ui.Row(c.Key("hdr-cli-gui-switch")).Height(28).Padding(2.5, padX).Gap(segGap).Radius(14).
 		AlignItems(ui.Center).Shrink(0).Background(trackBg).Border(1, trackBd)
 

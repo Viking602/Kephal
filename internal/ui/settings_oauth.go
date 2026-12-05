@@ -221,8 +221,8 @@ func (s *desktop) renderNativeOAuthJobBanner(c *ui.Context, p palette, keyPrefix
 			s.ensureSettingsInit()
 			val := s.authInputText[rt]
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				box := ui.Row(c).Grow(1).MinWidth(0).Height(28).Padding(0, 8).Radius(7).AlignItems(ui.Center).
-					Background(p.Surface).Border(1, p.Border)
+				box := ui.Row(c).Grow(1).MinWidth(0).Height(28).Padding(0, 8).AlignItems(ui.Center)
+				styleGlassField(box, p, false)
 				box.Children(func() {
 					in := glassTextInput(c.Key(keyPrefix+"-input"), p, &val).
 						Placeholder(s.tr("Paste callback code or URL and press Enter…")).

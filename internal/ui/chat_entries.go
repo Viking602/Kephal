@@ -81,7 +81,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 	}
 
 	ui.Row(c.Key(row.key)).FillWidth().Height(28).Gap(8).AlignItems(ui.Center).Padding(0, 2).Children(func() {
-		_, subs := s.collectSubagentsForRun(v.history, run.ID, t.Runtime)
+		_, subs := s.collectSubagentsForRun(v, run.ID, t.Runtime)
 		zh := s.isZH()
 		agentTitle := runtimeName(t.Runtime)
 

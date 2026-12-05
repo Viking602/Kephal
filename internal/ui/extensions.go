@@ -1208,8 +1208,8 @@ func (s *desktop) settingsSkillsSection(c *ui.Context, p palette, host ui.Elemen
 
 	// Search + Origin Filter Bar
 	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-		ui.Row(c).Grow(1).MinWidth(200).Height(32).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
-			Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+		box := ui.Row(c).Grow(1).MinWidth(200).Height(32).Padding(0, 10).Gap(7).AlignItems(ui.Center)
+		styleGlassField(box, p, false).Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 			glassTextInput(c.Key("ext-skill-search"), p, &s.ext.skillQuery).
 				Placeholder(s.tr("Filter skills…")).PlaceholderColor(p.TextSubtle).
@@ -1827,8 +1827,8 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 		}
 	})
 
-	ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
-		Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+	box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(7).AlignItems(ui.Center)
+	styleGlassField(box, p, false).Children(func() {
 		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 		glassTextInput(c.Key("ext-host-search"), p, &s.ext.hostQuery).
 			Placeholder(s.tr("Search host CLI items…")).PlaceholderColor(p.TextSubtle).
@@ -2127,8 +2127,8 @@ func (s *desktop) agentScopeSelector(
 
 				// Search box appears automatically when > 6 agents are registered
 				if len(allRuntimes) > 6 {
-					ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
-						Background(settingsGlassTint(p, 0.56, 0.44)).Border(1, p.BorderSubtle).Children(func() {
+					box := ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(6).AlignItems(ui.Center)
+					styleGlassField(box, p, false).Children(func() {
 						ui.Icon(c, kubai.Search()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
 						glassTextInput(c.Key("ext-scope-q-"+key), p, &s.ext.agentScopeSearch).
 							Placeholder(s.tr("Filter agents…")).PlaceholderColor(p.TextSubtle).

@@ -8,6 +8,10 @@ import (
 
 const maxSerializedChangedFiles = 600
 
+// WritePreviewLinesKey records the full content line count when a tool's
+// JSON write arguments contain only the beginning of the file.
+const WritePreviewLinesKey = "_kephal_write_lines"
+
 // ChangedFile describes a single file modified during an agent turn.
 type ChangedFile struct {
 	Path    string `json:"path"`

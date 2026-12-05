@@ -8,9 +8,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
-	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 )
@@ -164,7 +162,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			if s.prefs.Language == "en" {
 				langIdx = 1
 			}
-			seg := action.Segmented(c.Key("language-seg"), &langIdx, []string{"简体中文", "English"}, action.SegmentedProps{Size: ltheme.Small})
+			seg := glassSegmented(c, p, "language-seg", &langIdx, []string{"简体中文", "English"}).Label(s.tr("Language"))
 			if seg.Changed() {
 				s.prefs.Language = langs[langIdx]
 				if s.win != nil {
@@ -218,7 +216,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 					hasCustom := tg.Runtime != "" || tg.Model != ""
 					if hasCustom {
 						resetBtn := ui.ButtonBase(c.Key("title-model-reset")).Label(s.tr("Reset to auto selection")).
-							Height(26).Padding(0, 9).Gap(4).Radius(13).AlignItems(ui.Center).
+							Height(26).Padding(0, 9).Gap(4).Radius(radiusControl).AlignItems(ui.Center).
 							Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition).
 							Background(settingsGlassControlBg(p, false)).Border(1, settingsGlassCardBorder(p))
 						if resetBtn.Hovered() {
@@ -267,9 +265,9 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			if s.prefs.DiffSplit {
 				diffIdx = 1
 			}
-			seg := action.Segmented(c.Key("diff-layout-seg"), &diffIdx, []string{
+			seg := glassSegmented(c, p, "diff-layout-seg", &diffIdx, []string{
 				s.tr("Unified diff"), s.tr("Split diff"),
-			}, action.SegmentedProps{Size: ltheme.Small})
+			}).Label(s.tr("Diff view layout"))
 			if seg.Changed() {
 				s.prefs.DiffSplit = diffIdx == 1
 				lbl := s.tr("Unified diff")
@@ -285,9 +283,9 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 			if s.prefs.SettledCollapsed {
 				colIdx = 1
 			}
-			seg := action.Segmented(c.Key("settled-default-seg"), &colIdx, []string{
+			seg := glassSegmented(c, p, "settled-default-seg", &colIdx, []string{
 				s.tr("Expanded"), s.tr("Collapsed"),
-			}, action.SegmentedProps{Size: ltheme.Small})
+			}).Label(s.tr("Settled sessions section"))
 			if seg.Changed() {
 				s.prefs.SettledCollapsed = colIdx == 1
 				lbl := s.tr("Expanded")
@@ -315,12 +313,9 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 
 	renderControls := func() {
 		ui.Row(c.Key("glass-transparency-controls")).AlignItems(ui.Center).Gap(10).Shrink(0).Children(func() {
-			// Live miniature Liquid Glass optical preview swatch over a vibrant backdrop.
-			preview := ui.Box(c.Key("glass-transparency-preview")).
-				Size(68, 30).Radius(radiusControl).Clip().Border(1, p.Border).Shrink(0).Center()
-			preview.Draw(func(pt *ui.Painter, r ui.Rect) {
+			settingsSliderPreview(c, p, "glass-transparency-preview", func(pt *ui.Painter, r ui.Rect) {
 				if p.hasWallpaper() && !pt.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
-					drawThemeBackdropRounded(pt, r, p, radiusControl)
+					drawThemeBackdropRounded(pt, r, p, 0)
 					return
 				}
 				if p.Mono {
@@ -332,7 +327,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 								{Color: ui.Hex("#2F3542"), At: 0.52},
 								{Color: ui.Hex("#14171D"), At: 1},
 							},
-						}, radiusControl)
+						}, 0)
 						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(228, 234, 242, 0.52), 8)
 						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(110, 198, 162, 0.36), 8)
 					} else {
@@ -343,7 +338,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 								{Color: ui.Hex("#EFF2F7"), At: 0.50},
 								{Color: ui.Hex("#C6CDD8"), At: 1},
 							},
-						}, radiusControl)
+						}, 0)
 						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(28, 32, 40, 0.48), 8)
 						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(255, 255, 255, 0.92), 8)
 					}
@@ -358,7 +353,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 								{Color: ui.Hex("#1E4745"), At: 0.52},
 								{Color: ui.Hex("#393424"), At: 1},
 							},
-						}, radiusControl)
+						}, 0)
 						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(74, 212, 194, 0.58), 8)
 						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(224, 196, 134, 0.52), 8)
 					} else {
@@ -369,7 +364,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 								{Color: ui.Hex("#D9ECE3"), At: 0.50},
 								{Color: ui.Hex("#EBD29E"), At: 1},
 							},
-						}, radiusControl)
+						}, 0)
 						pt.Fill(ui.Rect{X: r.X + 7, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(32, 158, 144, 0.56), 8)
 						pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(255, 240, 196, 0.85), 8)
 					}
@@ -383,7 +378,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 							{Color: ui.Hex("#43247A"), At: 0.52},
 							{Color: ui.Hex("#163E5C"), At: 1},
 						},
-					}, radiusControl)
+					}, 0)
 					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(167, 139, 250, 0.65), 8)
 					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(56, 189, 248, 0.58), 8)
 				} else {
@@ -394,14 +389,13 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 							{Color: ui.Hex("#D9D4F8"), At: 0.52},
 							{Color: ui.Hex("#95D5FA"), At: 1},
 						},
-					}, radiusControl)
+					}, 0)
 					pt.Fill(ui.Rect{X: r.X + 8, Y: r.Y + 4, W: 16, H: 16}, ui.RGBA(124, 58, 237, 0.48), 8)
 					pt.Fill(ui.Rect{X: r.X + r.W - 22, Y: r.Y + r.H - 17, W: 16, H: 16}, ui.RGBA(96, 184, 255, 0.72), 8)
 				}
-			})
-			preview.Children(func() {
+			}, func() {
 				ui.Box(c.Key("glass-transparency-preview-chip")).
-					Size(48, 19).Radius(radiusBadge).Center().Clip().
+					Size(48, 20).Radius(radiusBadge).Center().Clip().
 					Material(liquidPopoverMaterial(p, false)).
 					Border(1, liquidGlassBorder(p)).
 					Children(func() {
@@ -513,7 +507,7 @@ func (s *desktop) settingsGlassTransparencyRow(c *ui.Context, p palette, narrow 
 			isDefault := curPct == defaultGlassTransparency
 			resetBtn := ui.ButtonBase(c.Key("glass-transparency-reset")).
 				Label(s.tr("Reset glass transparency")).
-				Size(24, 24).Radius(7).Center().Shrink(0).
+				Size(24, 24).Radius(radiusControl).Center().Shrink(0).
 				Disabled(isDefault).Transition(p.Transition)
 			if isDefault {
 				resetBtn.Opacity(0.32).Cursor(ui.CursorDefault)
@@ -609,7 +603,7 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 					}
 				}
 				labels := []string{"13px", "14px", "15px", "16px"}
-				seg := action.Segmented(c.Key("chat-font-size-seg"), &szIdx, labels, action.SegmentedProps{Size: ltheme.Small})
+				seg := glassSegmented(c, p, "chat-font-size-seg", &szIdx, labels).Label(s.tr("Message font size"))
 				if seg.Changed() && szIdx >= 0 && szIdx < len(chatFontSizePresets) {
 					picked := chatFontSizePresets[szIdx]
 					if picked == defaultChatFontSize {
@@ -628,7 +622,7 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 				ui.Spacer(c)
 				if hasAnyCustom {
 					resetAll := ui.ButtonBase(c.Key("fonts-reset-all")).Label(s.tr("Reset to system defaults")).
-						Height(24).Padding(0, 9).Gap(4).Radius(12).AlignItems(ui.Center).
+						Height(24).Padding(0, 9).Gap(4).Radius(radiusControl).AlignItems(ui.Center).
 						Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition).
 						Background(settingsGlassControlBg(p, false)).Border(1, settingsGlassCardBorder(p))
 					if resetAll.Hovered() {
@@ -652,7 +646,7 @@ func (s *desktop) settingsTypographySection(c *ui.Context, p palette, narrow boo
 			}
 			codeSample := `func resolveFont(name string) string { return "0O1l != =>" }`
 
-			ui.Column(c).FillWidth().Padding(11, 13).Gap(6).Radius(10).
+			ui.Column(c).FillWidth().Padding(11, 13).Gap(6).Radius(radiusCard).
 				Background(p.CodeBg).Border(1, p.BorderSubtle).Children(func() {
 				ui.Text(c, proseSample).Font(p.UIFont).FontFeatures("tnum").
 					FontSize(p.ChatFontSize).LineHeight(1.58).TextColor(p.Text)
@@ -734,7 +728,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 	ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 		if curPref != "" {
 			resetBtn := ui.ButtonBase(c.Key(keyPrefix+"-reset")).Label(s.tr("Reset to system default")).
-				Size(26, 26).Radius(13).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition).
+				Size(26, 26).Radius(radiusControl).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition).
 				Background(settingsGlassControlBg(p, false)).Border(1, settingsGlassCardBorder(p))
 			if resetBtn.Hovered() {
 				resetBtn.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
@@ -749,7 +743,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 		}
 
 		trigger := ui.ButtonBase(c.Key(keyPrefix+"-trigger")).Label(triggerLabel).
-			Height(30).Padding(0, 10, 0, 11).Gap(7).Radius(999).AlignItems(ui.Center).
+			Height(30).Padding(0, 10, 0, 11).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Transition(p.Transition)
 		hovered := trigger.Hovered() || *open
 		trigger.Background(settingsGlassControlBg(p, hovered)).Border(1, settingsGlassCardBorder(p))
@@ -775,7 +769,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 
 		ui.PopoverBase(c.Key(keyPrefix+"-pop"), trigger, open, func(panel ui.Element) {
 			panel.AttachTo(trigger, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-			panel.Width(320).Radius(14).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+			panel.Width(320).Radius(radiusShell).Material(liquidDropdownMaterial(p, s.themeWave.active)).
 				Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 				Clip().TextColor(p.Text).Transition(motion.Popup())
 
@@ -859,7 +853,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 							sel := curPref == ""
 							ui.Box(c).FillWidth().Padding(4, 5, 2, 5).Children(func() {
 								row := ui.ButtonBase(c.Key(keyPrefix+"-opt-system")).Label(sysLabel).
-									FillWidth().Padding(7, 9).Gap(8).Radius(8).AlignItems(ui.Center).
+									FillWidth().Padding(7, 9).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 									Justify(ui.Start).Cursor(ui.CursorPointer)
 								styleGlassOptionRow(row, p, sel, row.Hovered())
 								row.Children(func() {
@@ -893,7 +887,7 @@ func (s *desktop) settingsFontPickerControl(c *ui.Context, p palette, target fon
 							}
 							ui.Box(c).FillWidth().Padding(1, 5).Children(func() {
 								row := ui.ButtonBase(c.Key(keyPrefix+"-opt-"+opt.Name)).Label(opt.Name).
-									FillWidth().Height(32).Padding(0, 9).Gap(8).Radius(8).AlignItems(ui.Center).
+									FillWidth().Height(32).Padding(0, 9).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 									Justify(ui.Start).Cursor(ui.CursorPointer)
 								styleGlassOptionRow(row, p, sel, row.Hovered())
 								row.Children(func() {
@@ -937,7 +931,7 @@ func (s *desktop) pushPrefSavedToast(settingName, value string) {
 }
 
 func renderMiniWindow(c *ui.Context, pp palette) {
-	w := ui.Row(c).Fill()
+	w := ui.Row(c).Fill().Cache()
 	w.Draw(func(pt *ui.Painter, r ui.Rect) {
 		drawThemeBackdropRounded(pt, r, pp, 0)
 	})
@@ -974,7 +968,7 @@ func renderMiniWindow(c *ui.Context, pp palette) {
 }
 
 func renderMiniWindowLeftHalf(c *ui.Context, pp palette) {
-	w := ui.Row(c).Fill()
+	w := ui.Row(c).Fill().Cache()
 	w.Draw(func(pt *ui.Painter, r ui.Rect) {
 		drawThemeBackdropRounded(pt, r, pp, 0)
 	})
@@ -1003,7 +997,7 @@ func renderMiniWindowLeftHalf(c *ui.Context, pp palette) {
 }
 
 func renderMiniWindowRightHalf(c *ui.Context, pp palette) {
-	w := ui.Column(c).Fill().Padding(9, 8, 9, 0).Gap(6)
+	w := ui.Column(c).Fill().Padding(9, 8, 9, 0).Gap(6).Cache()
 	w.Draw(func(pt *ui.Painter, r ui.Rect) {
 		drawThemeBackdropRounded(pt, r, pp, 0)
 	})

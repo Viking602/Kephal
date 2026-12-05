@@ -80,7 +80,7 @@ func (s *desktop) hasOtherActiveRun(threadID, excludeRunID string) bool {
 	return false
 }
 
-func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []domain.Entry, now time.Time) nowLineInfo {
+func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, v *sessionView, now time.Time) nowLineInfo {
 	zh := s.isZH()
 	pendingApprovals := 0
 	for _, a := range s.snapshot.Approvals {
@@ -88,7 +88,7 @@ func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []d
 			pendingApprovals++
 		}
 	}
-	subItems, _ := s.collectSubagentsForRun(history, run.ID, t.Runtime)
+	subItems, _ := s.collectSubagentsForRun(v, run.ID, t.Runtime)
 	var runningSubs []subagentPanelItem
 	for _, it := range subItems {
 		if it.Info.IsRunning {
@@ -121,6 +121,10 @@ func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []d
 	var longTool *domain.Entry
 	var liveThinkHeading string
 	var streamingAsst bool
+	var history []domain.Entry
+	if v != nil {
+		history = v.history
+	}
 	for i := range history {
 		e := history[i]
 		if e.RunID != run.ID {
@@ -130,15 +134,13 @@ func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []d
 		inFlight := lowSt == "" || lowSt == "inprogress" || lowSt == "running"
 		switch e.Kind {
 		case "tool":
-			if isSubagentToolEntry(e) {
+			if !inFlight || isSubagentToolEntry(e) {
 				continue
 			}
-			if inFlight {
-				runningTools = append(runningTools, e)
-				if longTool == nil && entryDuration(e, now, true) >= 3*time.Second {
-					ee := e
-					longTool = &ee
-				}
+			runningTools = append(runningTools, e)
+			if longTool == nil && entryDuration(e, now, true) >= 3*time.Second {
+				ee := e
+				longTool = &ee
 			}
 		case "reasoning":
 			if isReasoningEntryLive(e, history, true) {
@@ -231,7 +233,7 @@ func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, history []d
 }
 
 func (s *desktop) deriveNowLineState(t domain.Thread, run domain.Run, history []domain.Entry, now time.Time) (nowLineKind, string, orbPhase, []subagentPanelItem) {
-	info := s.deriveNowLineInfo(t, run, history, now)
+	info := s.deriveNowLineInfo(t, run, &sessionView{history: history}, now)
 	return info.kind, info.subText, info.phase, info.runningSubs
 }
 
@@ -493,8 +495,8 @@ func (s *desktop) v1LiveWorkBar(c *ui.Context, p palette, t domain.Thread, v *se
 	narrow := width < 480
 	now := c.Now()
 
-	info := s.deriveNowLineInfo(t, run, v.history, now)
-	subItems, subs := s.subagentsForWorkRow(v.history, t.Runtime, row)
+	info := s.deriveNowLineInfo(t, run, v, now)
+	subItems, subs := s.subagentsForWorkRow(v, t.Runtime, row)
 	elapsed, hasElapsed := liveRunElapsed(c, run)
 	stats := row.traceStats
 	expandable := len(row.folded) > 0
@@ -1044,7 +1046,7 @@ func (s *desktop) v1NowLine(c *ui.Context, p palette, t domain.Thread, v *sessio
 	narrow := width < 480
 	now := c.Now()
 
-	info := s.deriveNowLineInfo(t, run, v.history, now)
+	info := s.deriveNowLineInfo(t, run, v, now)
 	kind, subText, _, runningSubs := info.kind, info.subText, info.phase, info.runningSubs
 
 	elapsed, hasElapsed := liveRunElapsed(c, run)
@@ -1140,6 +1142,20 @@ type turnTraceStats struct {
 
 func (s *desktop) collectTurnTraceStats(rows []timelineRow, turnChanges *domain.TurnChanges) turnTraceStats {
 	var st turnTraceStats
+	// A successful Codex shell step's receipt depends on the command.
+	// Parse stdout when its detail is opened, or when discriminating errors.
+	var lastCommand string
+	var lastShell parsedTool
+	receiptTool := func(e domain.Entry) parsedTool {
+		raw, shell := strings.CutPrefix(e.Title, "Shell · ")
+		if shell && raw != "" && (e.Status == "completed" || e.Status == "completed (0)") && (e.ExitCode == nil || *e.ExitCode == 0) {
+			if raw != lastCommand {
+				lastCommand, lastShell = raw, s.classifyShellCommand(raw, false, e.ExitCode)
+			}
+			return lastShell
+		}
+		return s.classifyToolEntry(e)
+	}
 	fileSet := make(map[string]struct{}, 8)
 	if turnChanges != nil {
 		for _, f := range turnChanges.Files {
@@ -1150,7 +1166,7 @@ func (s *desktop) collectTurnTraceStats(rows []timelineRow, turnChanges *domain.
 		switch r.kind {
 		case timelineRowToolGroup, timelineRowToolStep:
 			for _, e := range r.tools {
-				pt := s.classifyToolEntry(e)
+				pt := receiptTool(e)
 				st.Steps++
 				if pt.Category == toolCatEdit || (pt.Category == toolCatScript && (len(pt.EditFiles) > 0 || pt.FileKey != "")) {
 					st.EditCalls++
@@ -1207,8 +1223,8 @@ func (s *desktop) collectTurnTraceStats(rows []timelineRow, turnChanges *domain.
 // subagentsForWorkRow returns the subagents relevant to a work header or interrupted bar.
 // Whole-turn bars and the newest live bar report the full run. Other segment
 // bars report the subagents that belong to their own steps.
-func (s *desktop) subagentsForWorkRow(history []domain.Entry, parentRuntime string, row timelineRow) ([]subagentPanelItem, []satOrbSpec) {
-	items, sats := s.collectSubagentsForRun(history, row.runID, parentRuntime)
+func (s *desktop) subagentsForWorkRow(v *sessionView, parentRuntime string, row timelineRow) ([]subagentPanelItem, []satOrbSpec) {
+	items, sats := s.collectSubagentsForRun(v, row.runID, parentRuntime)
 	if !row.isSegment || row.showTurnSubagents || len(items) == 0 {
 		return items, sats
 	}
@@ -1238,69 +1254,49 @@ func (s *desktop) subagentsForWorkRow(history []domain.Entry, parentRuntime stri
 // segment bar (e.g. aggregate explore counts or reasoning headline), never exposing individual
 // raw tool commands or file paths while collapsed.
 func (s *desktop) segmentPreviewHint(folded []timelineRow) string {
-	if len(folded) == 0 {
-		return ""
-	}
 	if len(folded) == 1 {
-		f := folded[0]
-		switch f.kind {
-		case timelineRowToolGroup:
-			if sum := s.toolSummary(&f); sum != nil {
-				if desc := formatExploreCounts(computeExploreGroupStats(f.tools, sum.tools, time.Now()), s.isZH()); desc != "" {
-					return truncateInline(desc, 48)
-				}
-				if sum.label != "" {
-					return truncateInline(sum.label, 48)
-				}
+		f := &folded[0]
+		if f.kind == timelineRowEntry && f.entry.Kind == "reasoning" {
+			if len(f.tools) > 1 {
+				return truncateInline(pickReasoningGroupHeadline(f.tools), 48)
 			}
-		case timelineRowEntry:
-			if f.entry.Kind == "reasoning" {
-				if len(f.tools) > 1 {
-					return truncateInline(pickReasoningGroupHeadline(f.tools), 48)
-				}
-				return truncateInline(cleanReasoningFirstLine(f.entry.Text), 48)
-			}
+			return truncateInline(cleanReasoningFirstLine(f.entry.Text), 48)
 		}
+	}
+	var tool *timelineRow
+	for i := range folded {
+		switch folded[i].kind {
+		case timelineRowToolStep, timelineRowToolGroup:
+			if tool != nil {
+				return ""
+			}
+			tool = &folded[i]
+		}
+	}
+	if tool == nil || tool.kind != timelineRowToolGroup {
 		return ""
 	}
-	var lastGroupHint string
-	toolRowCount := 0
-	for _, f := range folded {
-		switch f.kind {
-		case timelineRowToolStep:
-			toolRowCount++
-		case timelineRowToolGroup:
-			toolRowCount++
-			if sum := s.toolSummary(&f); sum != nil {
-				if desc := formatExploreCounts(computeExploreGroupStats(f.tools, sum.tools, time.Now()), s.isZH()); desc != "" {
-					lastGroupHint = truncateInline(desc, 44)
-				} else if sum.label != "" {
-					lastGroupHint = truncateInline(sum.label, 44)
-				}
-			}
-		}
+	limit := 44
+	if len(folded) == 1 {
+		limit = 48
 	}
-	if toolRowCount == 1 {
-		return lastGroupHint
-	}
-	return ""
+	return truncateInline(s.toolSummary(tool).exploreLabel, limit)
 }
 
 // segmentLeadIcon picks a consistent tool icon for collapsed tool segment bars
 // ("调用了 N 个工具" / "N tool calls") so single-tool segments never show mismatched
 // document/file icons next to a generic tool-call summary.
 func (s *desktop) segmentLeadIcon(folded []timelineRow) *ui.SVG {
-	hasRegularTool := false
 	hasSubagent := false
-	for _, f := range folded {
-		switch f.kind {
+	for i := range folded {
+		switch folded[i].kind {
 		case timelineRowToolStep, timelineRowToolGroup:
-			hasRegularTool = true
+			return kubai.Wrench()
 		case timelineRowSubagentGroup:
 			hasSubagent = true
 		}
 	}
-	if !hasRegularTool && hasSubagent {
+	if hasSubagent {
 		return kubai.GitFork()
 	}
 	return kubai.Wrench()
@@ -1382,7 +1378,7 @@ func (s *desktop) v1TurnSummary(c *ui.Context, p palette, t domain.Thread, v *se
 	open := v.expanded[row.key]
 	expandable := len(row.folded) > 0
 	showTurnDivider := !row.isSegment && !s.isRunActiveState(row.runID)
-	subItems, subs := s.subagentsForWorkRow(v.history, t.Runtime, row)
+	subItems, subs := s.subagentsForWorkRow(v, t.Runtime, row)
 
 	leadLbl := s.workHeaderLabel(row.duration, false)
 	titleCol := p.TextMuted
@@ -1703,7 +1699,7 @@ func (s *desktop) v1InterruptedBar(c *ui.Context, p palette, t domain.Thread, v 
 	st := row.traceStats
 	open := v.expanded[row.key]
 	expandable := len(row.folded) > 0
-	subItems, subs := s.subagentsForWorkRow(v.history, t.Runtime, row)
+	subItems, subs := s.subagentsForWorkRow(v, t.Runtime, row)
 
 	leadLbl := s.tr("Interrupted")
 	if row.duration > 0 {

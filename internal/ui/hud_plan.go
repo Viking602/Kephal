@@ -28,6 +28,22 @@ type latestPlanState struct {
 	AllDone      bool
 }
 
+type sessionPlanCache struct {
+	historyRevision uint64
+	state           latestPlanState
+	valid           bool
+}
+
+func (s *desktop) sessionPlan(v *sessionView) (latestPlanState, bool) {
+	cache := &v.planCache
+	if s.win == nil || !cache.valid || (cache.historyRevision != v.historyRevision && !v.onlyStreamContentChangedSince(cache.historyRevision)) {
+		cache.state, _ = latestThreadPlan(v.history)
+		cache.valid = true
+	}
+	cache.historyRevision = v.historyRevision
+	return cache.state, cache.state.TotalSteps > 0
+}
+
 func latestThreadPlan(history []domain.Entry) (latestPlanState, bool) {
 	for i := len(history) - 1; i >= 0; i-- {
 		e := history[i]
@@ -307,7 +323,7 @@ func (s *desktop) hasVisiblePlanPulldown(v *sessionView, running bool) bool {
 	if v == nil {
 		return false
 	}
-	ps, ok := latestThreadPlan(v.history)
+	ps, ok := s.sessionPlan(v)
 	if !ok || ps.TotalSteps == 0 || v.planDismissedID == ps.EntryID {
 		return false
 	}
@@ -326,7 +342,7 @@ type planPulldownState struct {
 }
 
 func (s *desktop) floatingPlanCapsule(c *ui.Context, p palette, t domain.Thread, v *sessionView, activeRun domain.Run, running bool) {
-	ps, ok := latestThreadPlan(v.history)
+	ps, ok := s.sessionPlan(v)
 	if !ok || ps.TotalSteps == 0 {
 		return
 	}

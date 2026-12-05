@@ -730,22 +730,18 @@ func (s *desktop) renderGitLogToolbar(
 				})
 			})
 		} else {
-			scopeTrack := ui.Row(c.Key("gitlog-scope-track")).Height(28).Padding(2, 2).Gap(2).Radius(radiusControl).
-				AlignItems(ui.Center).Shrink(0).Background(p.Surface.Alpha(0.76)).Border(1, p.BorderSubtle)
+			trackBg, trackBorder := glassChoiceTrackColors(p)
+			scopeTrack := ui.Row(c.Key("gitlog-scope-track")).Height(28).Padding(2, 2).Gap(2).Radius(999).
+				AlignItems(ui.Center).Shrink(0).Background(trackBg).Border(1, trackBorder)
 			var scopeItems []elasticPillItem
 			var scopeGlide bool
 			paintScopePill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-				if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
-					return
-				}
-				rad := min(float32(radiusBadge), min(pr.W, pr.H)*0.5)
-				pt.Fill(pr, scaleColorAlpha(p.SurfaceRaised, alpha), rad)
-				pt.Stroke(pr, scaleColorAlpha(p.Border, alpha), rad, 1)
+				paintLiquidActivePill(pt, pr, pr.H/2, p, alpha)
 			}
 			isCurrentOnly := gl.branchFilter == "HEAD"
 			scopeTrack.Children(func() {
-				allBtn := ui.ButtonBase(c.Key("gitlog-scope-all")).Label(s.tr("All branches")).
-					Height(24).Padding(0, 8.5).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
+				allBtn := ui.ButtonBase(c.Key("gitlog-scope-all")).Label(s.tr("All branches")).AccessSelected(!isCurrentOnly).
+					Height(24).Padding(0, 8.5).Radius(12).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
 				scopeItems = append(scopeItems, elasticPillItem{Key: "all", El: allBtn})
 				allFg := p.TextMuted
 				if !isCurrentOnly {
@@ -753,7 +749,7 @@ func (s *desktop) renderGitLogToolbar(
 					allFg = p.Text
 					s.consumeBottomDrawerFocusInside(allBtn)
 				} else if allBtn.Hovered() {
-					allBtn.Background(p.SurfaceHover.Alpha(0.6))
+					allBtn.Background(settingsGlassHoverBg(p))
 					allFg = p.Text
 				}
 				allBtn.Children(func() {
@@ -770,8 +766,8 @@ func (s *desktop) renderGitLogToolbar(
 				if curBranch != "" && !compact {
 					curLabel = curBranch
 				}
-				curBtn := ui.ButtonBase(c.Key("gitlog-scope-head")).Label(s.tr("Current branch")).
-					Height(24).Padding(0, 8.5).Gap(4).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
+				curBtn := ui.ButtonBase(c.Key("gitlog-scope-head")).Label(s.tr("Current branch")).AccessSelected(isCurrentOnly).
+					Height(24).Padding(0, 8.5).Gap(4).Radius(12).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
 				scopeItems = append(scopeItems, elasticPillItem{Key: "head", El: curBtn})
 				curFg := p.TextMuted
 				if isCurrentOnly {
@@ -779,7 +775,7 @@ func (s *desktop) renderGitLogToolbar(
 					curFg = p.Text
 					s.consumeBottomDrawerFocusInside(curBtn)
 				} else if curBtn.Hovered() {
-					curBtn.Background(p.SurfaceHover.Alpha(0.6))
+					curBtn.Background(settingsGlassHoverBg(p))
 					curFg = p.Text
 				}
 				curBtn.Children(func() {
@@ -813,11 +809,8 @@ func (s *desktop) renderGitLogToolbar(
 			searchW = 142
 		}
 		searchBox := ui.Row(c.Key("gitlog-search-box")).Width(searchW).Height(28).
-			Padding(0, 8).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(1).MinWidth(104).
-			Background(p.Surface.Alpha(0.76)).Border(1, p.BorderSubtle).Transition(p.Transition)
-		if searchBox.FocusWithin() {
-			searchBox.Background(p.SurfaceRaised).BorderColor(p.Primary.Alpha(0.55))
-		}
+			Padding(0, 8).Gap(5).AlignItems(ui.Center).Shrink(1).MinWidth(104)
+		styleGlassField(searchBox, p, false)
 		searchBox.Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 			prevSearch := gl.search
@@ -1044,8 +1037,8 @@ func (s *desktop) renderGitLogBranchesPane(
 						s.checkoutBranchAt(threadID, projectID, targetKey, name, src, true, false)
 					}
 				}
-				ui.Row(c).FillWidth().Height(26).Padding(0, 6).Gap(4).Radius(radiusControl).
-					AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.Primary.Alpha(0.50)).Children(func() {
+				box := ui.Row(c).FillWidth().Height(26).Padding(0, 6).Gap(4).AlignItems(ui.Center)
+				styleGlassField(box, p, false).Children(func() {
 					in := glassTextInput(c.Key("gl-br-prompt-in"), p, &gl.branchPromptDraft).
 						Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
 						Label(promptTitle).Grow(1).MinWidth(0).FontSize(11).TextColor(p.Text).FocusRing(false)
@@ -1917,8 +1910,8 @@ func (s *desktop) renderGitLogCommitInlineForm(
 					s.tr("Updated commit message"))
 			}
 		}
-		ui.Row(c.Key("gitlog-inline-form")).FillWidth().Height(28).Padding(0, 6).Gap(5).Radius(radiusControl).
-			AlignItems(ui.Center).Background(p.SurfaceRaised).Border(1, p.Primary.Alpha(0.50)).Children(func() {
+		box := ui.Row(c.Key("gitlog-inline-form")).FillWidth().Height(28).Padding(0, 6).Gap(5).AlignItems(ui.Center)
+		styleGlassField(box, p, false).Children(func() {
 			ui.Icon(c, icon).FontSize(11.5).TextColor(p.Primary).Shrink(0)
 			in := glassTextInput(c.Key("gitlog-inline-in"), p, &gl.inlineDraft).
 				Placeholder(placeholder).PlaceholderColor(p.TextSubtle).

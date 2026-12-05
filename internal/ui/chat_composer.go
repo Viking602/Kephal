@@ -13,6 +13,8 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
+const composerActionSize float32 = 30
+
 type messageLaunch struct {
 	runID           string
 	steerText       string
@@ -373,7 +375,7 @@ func (s *desktop) syncQueuePromotions(c *ui.Context, v *sessionView, queued []do
 	}
 	// Promotions only concern newly arrived entries. syncLiveEntryArrivals
 	// records this revision after promotions have seen it on each update.
-	if s.win != nil && v.knownEntries != nil && (v.arrivalsRevision == v.historyRevision || v.onlyStreamTextChangedSince(v.arrivalsRevision)) {
+	if s.win != nil && v.knownEntries != nil && (v.arrivalsRevision == v.historyRevision || v.onlyStreamContentChangedSince(v.arrivalsRevision)) {
 		return
 	}
 	for _, e := range v.history {
@@ -598,7 +600,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 			// BackdropOf uses down=2 (26 taps/px, ~0.70M taps) instead of down=1 (50 taps/px,
 			// 5.38M taps) — a ~7.7x reduction in composer blur texture fetches while keeping
 			// 100% live Liquid Glass refraction and blur during scrolling.
-			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().MinHeight(115).Radius(cardRad).Transition(p.Transition)
+			card := ui.Column(c.Key("composer-card-" + t.ID)).FillWidth().MinHeight(115).Radius(cardRad).Clip().Transition(p.Transition)
 			dragOver := s.handleComposerDrop(card, &v.attachments)
 			focused := card.FocusWithin()
 			cardTint := floatingDockGlassTint(p, focused)
@@ -642,7 +644,7 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 
 			card.Children(func() {
 				// Paint text and controls cleanly over the frosted glass composer surface.
-				ui.Column(c).FillWidth().Radius(cardRad).Clip().Children(func() {
+				ui.Column(c).FillWidth().Children(func() {
 					ui.Column(c).FillWidth().Gap(8).Padding(13, 15, 11, 15).Children(func() {
 						if dragOver && p.Nebula {
 							ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(8).AlignItems(ui.Center).
@@ -812,115 +814,40 @@ func (s *desktop) composer(c *ui.Context, p palette, t domain.Thread, state doma
 							canStop := running && activeRun.State != domain.NeedsReconcile
 							stopping := activeRun.State == domain.Cancelling
 
-							// Composer bottom-right action cluster:
-							// - Running + empty draft: the primary circular slot IS the crisp Stop button!
-							// - Running + draft typed: compact Steer (Codex) + compact Stop + primary Queue/Send button!
-							// - Idle: primary circular Send button.
-							if canStop && !hasDraft {
-								stopRad := float32(8)
-								if p.Nebula {
-									stopRad = 15
+							if canStop {
+								if hasDraft && canSteer {
+									disabled := !s.connected || v.sending || !validSteer
+									steerBtn := settingsGlassButton(c, p, "steer-run", s.tr("Steer short"), kubai.CornerDownRight(), true, false, disabled, nil).
+										Label(s.tr("Steer now")).Height(composerActionSize).Radius(composerActionSize / 2)
+									if !disabled && steerBtn.Pressed() {
+										steerBtn.Background(settingsGlassActivePillBg(p)).BorderColor(p.Accent.Alpha(0.45))
+									}
+									onSingleActivation(steerBtn, func() { s.steer(t.ID, activeRun.ID) })
+									overlay.Tooltip(c, steerBtn, s.tr("Inject as steering message into active turn"), overlay.TooltipProps{Hotkey: "alt+enter"})
 								}
-								stopBtn := ui.ButtonBase(c.Key("stop-run-primary")).Label(s.tr("Stop generation")).Disabled(stopping).
-									Size(30, 30).Radius(stopRad).Center().Shrink(0).Transition(p.Transition)
-								if stopping {
-									stopBtn.Background(p.Danger.Alpha(0.35)).Cursor(ui.CursorNotAllowed)
-								} else if p.Nebula {
-									bg := p.Danger.Alpha(0.16)
-									bd := p.Danger.Alpha(0.42)
-									if stopBtn.Pressed() {
-										bg = p.Danger.Alpha(0.28)
-									} else if stopBtn.Hovered() {
-										bg = p.Danger.Alpha(0.24)
-										bd = p.Danger.Alpha(0.60)
-									}
-									stopBtn.Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
-								} else {
-									bg := p.Danger
-									if stopBtn.Pressed() {
-										bg = p.Danger.Mix(ui.RGB(0, 0, 0), 0.16)
-									} else if stopBtn.Hovered() {
-										bg = p.Danger.Mix(ui.RGB(0, 0, 0), 0.08)
-									}
-									stopBtn.Background(bg).TextColor(ui.RGB(255, 255, 255)).Cursor(ui.CursorPointer)
+								stopBtn := s.composerStopButton(c, p, activeRun.ID, stopping)
+								if hasDraft {
+									stopBtn.Margin(0, 4)
 								}
-								stopBtn.Children(func() {
-									sqCol := ui.RGB(255, 255, 255)
-									if p.Nebula {
-										sqCol = p.Danger
-									}
-									if stopping {
-										paintSpinningIcon(c, "stop-spin-"+t.ID, kubai.LoaderCircle(), 14, 14, sqCol, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
-									} else {
-										ui.Box(c).Size(9, 9).Radius(2).Background(sqCol)
-									}
-								}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
-								overlay.Tooltip(c, stopBtn, s.tr("Stop generation (Esc)"), overlay.TooltipProps{})
-							} else {
-								if canStop {
-									if canSteer {
-										steerDisabled := !s.connected || v.sending || !validSteer
-										steerBtn := ui.ButtonBase(c.Key("steer-run")).Label(s.tr("Steer now")).
-											Disabled(steerDisabled).
-											Height(28).Padding(0, 7.5).Gap(4).Radius(8).AlignItems(ui.Center).Shrink(0).
-											Background(p.SurfaceHover).Border(1, p.Border).
-											Cursor(ui.CursorPointer).Transition(p.Transition)
-										if steerBtn.Hovered() && !steerDisabled {
-											steerBtn.Background(p.AccentSurface).BorderColor(p.Accent.Alpha(0.42))
-										}
-										steerBtn.Children(func() {
-											ui.Icon(c, kubai.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
-											ui.Text(c, s.tr("Steer short")).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
-										}).OnClick(func() { s.steer(t.ID, activeRun.ID) })
-										overlay.Tooltip(c, steerBtn, s.tr("Inject as steering message into active turn"), overlay.TooltipProps{Hotkey: "alt+enter"})
-									}
-
-									stopBtn := ui.ButtonBase(c.Key("stop-run-compact")).Label(s.tr("Stop generation")).Disabled(stopping).
-										Size(30, 30).Radius(8).Center().Shrink(0).Transition(p.Transition)
-									if stopping {
-										stopBtn.Background(p.DangerSurface.Alpha(0.5)).Border(1, p.Danger.Alpha(0.2)).Cursor(ui.CursorNotAllowed)
-									} else {
-										bg := p.DangerSurface
-										bd := p.Danger.Alpha(0.32)
-										if stopBtn.Pressed() {
-											bg = p.Danger.Alpha(0.24)
-											bd = p.Danger.Alpha(0.55)
-										} else if stopBtn.Hovered() {
-											bg = p.Danger.Alpha(0.18)
-											bd = p.Danger.Alpha(0.48)
-										}
-										stopBtn.Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
-									}
-									stopBtn.Children(func() {
-										if stopping {
-											paintSpinningIcon(c, "stop-compact-spin-"+t.ID, kubai.LoaderCircle(), 14, 13.5, p.Danger, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
-										} else {
-											ui.Box(c).Size(9, 9).Radius(2).Background(p.Danger)
-										}
-									}).OnClick(func() { s.changeRun("run.cancel", activeRun.ID) })
-									overlay.Tooltip(c, stopBtn, s.tr("Stop generation"), overlay.TooltipProps{})
-								}
-
+							}
+							if !canStop || hasDraft {
 								label := s.tr("Send")
 								if running || state == domain.Dispatching || state == domain.Running || state == domain.Cancelling || state == domain.NeedsReconcile {
 									label = s.tr("Queue message")
 								}
 								disabled := !s.connected || !validDraft || v.sending
 
-								sendRad := float32(8)
-								if p.Nebula {
-									sendRad = 15
-								}
 								sendBtn := ui.ButtonBase(c.Key("send-message")).Label(label).Disabled(disabled).
-									Size(30, 30).Radius(sendRad).Center().Shrink(0).Transition(p.Transition)
-								styleComposerSendButton(sendBtn, p, disabled, sendRad)
+									Size(composerActionSize, composerActionSize).Radius(composerActionSize / 2).Center().Shrink(0).Transition(p.Transition)
+								stylePrimaryActionButton(sendBtn, p, disabled, composerActionSize/2)
 								sendBtn.Children(func() {
 									if v.sending {
 										paintSpinningIcon(c, "send-spin-"+t.ID, kubai.LoaderCircle(), 15, 15, p.TextSubtle, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 									} else {
 										ui.Icon(c, kubai.ArrowUp()).FontSize(15)
 									}
-								}).OnClick(func() {
+								})
+								onSingleActivation(sendBtn, func() {
 									if !s.tryExecuteHostSlashCommand(sessSlashTarget) {
 										s.send(t.ID)
 									}
@@ -1102,7 +1029,36 @@ func paintComposerChrome(card ui.Element, p palette, focused, dragOver bool, rad
 	})
 }
 
-func styleComposerSendButton(btn ui.Element, p palette, disabled bool, rad float32) {
+func (s *desktop) composerStopButton(c *ui.Context, p palette, runID string, stopping bool) ui.Element {
+	label := s.tr("Stop generation")
+	btn := ui.ButtonBase(c.Key("stop-run-"+runID)).Label(label).Disabled(stopping).
+		Size(composerActionSize, composerActionSize).Radius(composerActionSize / 2).Center().Shrink(0).Transition(p.Transition)
+	bg := settingsGlassControlBg(p, false).Mix(p.DangerSurface, 0.35)
+	border := settingsGlassCardBorder(p).Mix(p.Danger, 0.24)
+	switch {
+	case stopping:
+		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
+	case btn.Pressed():
+		bg, border = p.Danger.Alpha(0.24), p.Danger.Alpha(0.55)
+	case btn.Hovered():
+		bg, border = p.Danger.Alpha(0.16), p.Danger.Alpha(0.45)
+	}
+	if !stopping {
+		btn.Cursor(ui.CursorPointer)
+	}
+	btn.Background(bg).Border(1, border).Children(func() {
+		if stopping {
+			paintSpinningIcon(c, "stop-spin-"+runID, kubai.LoaderCircle(), 14, 14, p.Danger, time.Second, s.reduceMotion(c))
+		} else {
+			ui.Box(c).Size(9, 9).Radius(2).Background(p.Danger)
+		}
+	})
+	onSingleActivation(btn, func() { s.changeRun("run.cancel", runID) })
+	overlay.Tooltip(c, btn, s.tr("Stop generation (Esc)"), overlay.TooltipProps{})
+	return btn
+}
+
+func stylePrimaryActionButton(btn ui.Element, p palette, disabled bool, rad float32) {
 	if !p.Nebula {
 		if disabled {
 			btn.Background(p.SurfaceHover).Border(1, p.BorderSubtle).TextColor(p.TextSubtle).Cursor(ui.CursorNotAllowed)

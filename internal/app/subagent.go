@@ -1535,7 +1535,6 @@ func (a *App) launchSubagentExecution(subCtx context.Context, exec *subagentExec
 			collab:      a.collab,
 		}
 		rtSettings := a.runtimeSettings()
-		proxyBase, proxyToken := a.proxyForRuntime(subThread.Runtime, rtSettings)
 		spec := agent.Spec{
 			Thread: subThread,
 			Run: domain.Run{
@@ -1544,12 +1543,9 @@ func (a *App) launchSubagentExecution(subCtx context.Context, exec *subagentExec
 				Input:     subPrompt,
 				CreatedAt: time.Now().UTC(),
 			},
-			Config:         rtCfg,
-			Profile:        a.materializeProfile(subThread, rtCfg),
-			ModelProviders: rtSettings.ModelProviders,
-			ProxyBaseURL:   proxyBase,
-			ProxyToken:     proxyToken,
+			Config: rtCfg,
 		}
+		a.prepareRuntimeSpec(&spec, rtSettings)
 		outcome := adapter.Execute(subCtx, spec, sink, exec.controls)
 		if agent.ShouldSilentRetry(outcome) {
 			silentBackoffs := a.silentRetryBackoffs()

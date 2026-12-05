@@ -4,8 +4,8 @@ import (
 	"math"
 	"strings"
 
-	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
+	"kephal/internal/domain"
 )
 
 // orbLoop selects one of the 25 procedural 3D particle-orb motion loops
@@ -58,7 +58,7 @@ const (
 	orbLoopCount
 )
 
-// orbPhase represents one of the 13 semantic agent execution phases (Section 11.4).
+// orbPhase represents the agent's current execution or attention state.
 type orbPhase uint8
 
 const (
@@ -75,6 +75,7 @@ const (
 	phaseError
 	phaseDone
 	phaseInterrupted
+	phaseToolWait
 )
 
 // orbColorMode selects how per-dot colors are computed from the preset palette (Section 11.2).
@@ -205,7 +206,7 @@ const orbStateMorphMs = 320
 // isExecOrbPhase reports the 执行中 phases (commands, tools, edits, tests, web).
 func isExecOrbPhase(ph orbPhase) bool {
 	switch ph {
-	case phaseToolShell, phaseToolSearch, phaseToolEdit, phaseToolTest, phaseToolWeb:
+	case phaseToolShell, phaseToolSearch, phaseToolEdit, phaseToolTest, phaseToolWeb, phaseToolWait:
 		return true
 	}
 	return false
@@ -279,6 +280,7 @@ var orbPhaseBaseTable = map[orbPhase]orbPhaseOverride{
 	phaseToolEdit:   {hasLoop: true, loop: loopShape},
 	phaseToolTest:   {hasLoop: true, loop: loopSolve},
 	phaseToolWeb:    {hasLoop: true, loop: loopListen},
+	phaseToolWait:   {hasLoop: true, loop: loopRings, hasSpeedMul: true, speedMul: 0.65},
 	phaseStreaming: {
 		hasLoop: true, loop: loopStream,
 		hasSpeedMul: true, speedMul: 1.35,
@@ -769,6 +771,8 @@ func orbPhaseStatusText(phase orbPhase, zh bool) string {
 			return "运行测试…"
 		case phaseToolWeb:
 			return "调用工具…"
+		case phaseToolWait:
+			return "等待中…"
 		case phaseStreaming:
 			return "输出中…"
 		case phaseApproval:
@@ -800,6 +804,8 @@ func orbPhaseStatusText(phase orbPhase, zh bool) string {
 		return "Running tests…"
 	case phaseToolWeb:
 		return "Calling tool…"
+	case phaseToolWait:
+		return "Waiting…"
 	case phaseStreaming:
 		return "Streaming…"
 	case phaseApproval:
@@ -832,6 +838,8 @@ func orbPhaseShortBadge(phase orbPhase, zh bool) string {
 			return "验证中"
 		case phaseToolWeb:
 			return "调用中"
+		case phaseToolWait:
+			return "等待中"
 		case phaseStreaming:
 			return "输出中"
 		case phaseApproval:
@@ -851,8 +859,8 @@ func orbPhaseShortBadge(phase orbPhase, zh bool) string {
 	return strings.TrimSuffix(orbPhaseStatusText(phase, false), "…")
 }
 
-// inferActiveOrbPhase maps the current run state, approvals, and latest timeline entries
-// to one of the 13 semantic Agent Running phases (Spec 11.4 & 11.11).
+// inferActiveOrbPhase derives activity from the timeline. Only a pending approval
+// request can put a running tool into phaseApproval.
 func inferActiveOrbPhase(history []domain.Entry, runID string, state domain.State, awaitingApproval, needsUserConfirm bool) orbPhase {
 	switch state {
 	case "":
@@ -877,22 +885,6 @@ func inferActiveOrbPhase(history []domain.Entry, runID string, state domain.Stat
 	if runID == "" {
 		return phaseThinking
 	}
-	toolPhase := func(e domain.Entry) orbPhase {
-		switch classifyActiveToolOrbMode(e) {
-		case orbSearching:
-			return phaseToolSearch
-		case orbSolving:
-			return phaseToolTest
-		case orbGenerating:
-			return phaseToolEdit
-		case orbListening:
-			return phaseToolWeb
-		case orbWaiting:
-			return phaseApproval
-		default:
-			return phaseToolShell
-		}
-	}
 	inFlight := func(st string) bool { return st == "" || st == "inProgress" || st == "running" }
 	// runningTool finds the newest still-running tool of the run. Runtimes stream reasoning
 	// summaries while a long command is executing; the chat's live bar keeps showing the
@@ -902,7 +894,7 @@ func inferActiveOrbPhase(history []domain.Entry, runID string, state domain.Stat
 		for i := len(history) - 1; i >= 0; i-- {
 			e := history[i]
 			if e.RunID == runID && e.Kind == "tool" && inFlight(e.Status) {
-				return toolPhase(e), true
+				return orbPhaseForOrbMode(classifyActiveToolOrbMode(e)), true
 			}
 		}
 		return phaseIdle, false
@@ -926,7 +918,7 @@ func inferActiveOrbPhase(history []domain.Entry, runID string, state domain.Stat
 			}
 		case "tool":
 			if inFlight(e.Status) {
-				return toolPhase(e)
+				return orbPhaseForOrbMode(classifyActiveToolOrbMode(e))
 			}
 		case "assistant":
 			if strings.TrimSpace(e.Text) != "" && e.Status != "completed" && e.Status != "failed" && e.Status != "interrupted" {

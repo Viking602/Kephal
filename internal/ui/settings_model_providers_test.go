@@ -552,7 +552,7 @@ func assertNoIneligibleAgentInModelProviders(t *testing.T, appearance, stage str
 	}
 }
 
-func TestPiAccountCardShowsOpenAIBridgeNotAnthropic(t *testing.T) {
+func TestPiProviderSettingsOmitBridgedAccount(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "zh-Hans"
 	s.prefs.Theme = "spring-missive"
@@ -565,7 +565,7 @@ func TestPiAccountCardShowsOpenAIBridgeNotAnthropic(t *testing.T) {
 		Account: &agent.AccountInfo{
 			LoggedIn:   true,
 			AuthMethod: "codex_bridge",
-			Email:      "viking962@icloud.com",
+			Email:      "pi-bridge@example.com",
 			Plan:       "Plus",
 		},
 		Models: []domain.ModelInfo{
@@ -578,35 +578,22 @@ func TestPiAccountCardShowsOpenAIBridgeNotAnthropic(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	for _, want := range []string{
-		"viking962@icloud.com",
+	if !tt.HasText(s.tr("Default behavior")) {
+		t.Fatal("Pi overview is missing its default settings")
+	}
+	for _, hidden := range []string{
+		"账号与额度",
+		"pi-bridge@example.com",
 		"Codex 桥接",
-		"OpenAI 账号 · 已复用 Codex 认证与模型",
+		"已复用 Codex 认证与模型",
 		"已接入来源",
-		"OpenAI (Codex) · 2 个模型",
+		"OpenAI (Codex) ·",
 	} {
-		if !tt.HasText(want) {
-			t.Fatalf("Pi account card missing expected text %q; got=%v", want, tt.Texts())
+		if tt.HasText(hidden) {
+			t.Errorf("Pi provider settings display %q", hidden)
 		}
 	}
-	allTexts := tt.Texts()
-	cardStart := -1
-	for i, txt := range allTexts {
-		if txt == "账号与额度" {
-			cardStart = i
-			break
-		}
-	}
-	if cardStart < 0 {
-		t.Fatalf("missing Pi account card header '账号与额度'; got=%v", allTexts)
-	}
-	for _, bad := range []string{"Plus", "Pro", "Anthropic OAuth", "Anthropic OAuth 账号", "openai-codex"} {
-		for _, txt := range allTexts[cardStart:] {
-			if strings.Contains(txt, bad) {
-				t.Fatalf("Pi account card should NOT render %q (found in %q); cardTexts=%v", bad, txt, allTexts[cardStart:])
-			}
-		}
-	}
+	saveShotIfRequested(t, "pi-provider-overview", tt.Image())
 }
 
 func TestModelProvidersDraftAddAndSave(t *testing.T) {
@@ -1261,13 +1248,16 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			tt := ui.NewTester(s.view, 1360, 920)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 
-			// 1. Settings Tab 1 (Agent Providers) -> DimAgent shows logged-in email, native OAuth controls, and Codex active source.
+			// DimAgent keeps its native account controls in provider settings.
 			s.openSettings(1, "dim")
 			settleFrames(t, tt, 250*time.Millisecond)
-			for _, want := range []string{"dim@example.com", "Pro", "切换账号", "退出登录", "OpenAI (Codex)"} {
+			for _, want := range []string{"dim@example.com", "Pro", "切换账号", "退出登录"} {
 				if !tt.HasText(want) {
 					t.Fatalf("Tab 1 DimAgent missing %q; texts=%v", want, tt.Texts())
 				}
+			}
+			if tt.HasText("已接入来源") || tt.HasText("OpenAI (Codex) ·") || tt.HasText("已复用 Codex 认证与模型") {
+				t.Fatal("agent provider settings display a model source or bridged account label")
 			}
 			saveShotIfRequested(t, "oauth-tab1-dim-"+appearance, tt.Image())
 

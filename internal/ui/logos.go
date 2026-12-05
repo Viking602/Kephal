@@ -353,7 +353,7 @@ var uiButtonTransition = ui.ElementTransition{
 func lobeBtn(c *ui.Context, p palette, key, label string, o btnOpts) ui.Element {
 	disabled := o.Disabled || o.Loading
 	b := ui.ButtonBase(c.Key(key)).Label(label).Disabled(disabled)
-	b = action.StyleButton(c, b, "", action.ButtonProps{Variant: o.Variant, Size: o.Size})
+	b = action.StyleButton(c, b, "", action.ButtonProps{Variant: o.Variant, Size: o.Size}).Radius(radiusControl)
 	if o.Danger {
 		bg, border, fg := p.DangerSurface, p.Danger.Alpha(0.28), p.Danger
 		if !disabled {

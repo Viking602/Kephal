@@ -38,8 +38,8 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 
 	regRTs := domain.RegisteredRuntimes()
 	if len(regRTs) > 5 {
-		ui.Row(c).FillWidth().Height(34).Padding(0, 10, 0, 12).Gap(7).Radius(9).AlignItems(ui.Center).
-			Background(p.Surface).Border(1, p.Border).Children(func() {
+		box := ui.Row(c).FillWidth().Height(34).Padding(0, 10, 0, 12).Gap(7).AlignItems(ui.Center)
+		styleGlassField(box, p, false).Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
 			glassTextInput(c.Key("settings-agent-search"), p, &s.settingsRuntimeQuery).
 				Placeholder(s.tr("Search agents…")).PlaceholderColor(p.TextSubtle).
@@ -47,7 +47,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 				Grow(1).MinWidth(0)
 			if strings.TrimSpace(s.settingsRuntimeQuery) != "" {
 				clr := ui.ButtonBase(c.Key("clear-agent-search")).Label(s.tr("Dismiss")).
-					Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
+					Size(20, 20).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer)
 				if clr.Hovered() {
 					clr.Background(p.SurfaceHover)
 				}
@@ -94,7 +94,8 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 		}
 		reflow := beginGridReflow(c, stripWrap, "settings-runtimes-grid", visibleIDs, cols, 56, 8, narrow, reduceMotion, s.themeWave.active)
 
-		ui.Column(c.Key("settings-provider-strip")).FillWidth().Gap(8).Children(func() {
+		ui.Column(c.Key("settings-provider-strip")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal | ui.Vertical).
+			FillWidth().Gap(8).Children(func() {
 			for rowStart := 0; rowStart < len(visibleRTs); rowStart += cols {
 				rowEnd := min(rowStart+cols, len(visibleRTs))
 				rowIdx := rowStart / cols
@@ -107,21 +108,20 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 						cfg := s.settingsDraft.ConfigFor(itemRT)
 						job := s.installJobs[itemRT]
 
-						card := ui.ButtonBase(c.Key("settings-rt-row-"+itemRT)).Label(name).
+						card := ui.ButtonBase(c.Key("settings-rt-row-"+itemRT)).Role(ui.RoleTab).Label(name).AccessSelected(selected).
 							Grow(1).Basis(0).MinWidth(0).Height(56).
-							Padding(0, 11).Gap(9).Radius(11).AlignItems(ui.Center).
+							Padding(0, 11).Gap(9).Radius(radiusCard).AlignItems(ui.Center).
 							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
 						reflow.apply(card, itemRT, rowIdx, colIdx)
 						switch {
-						case selected && p.Nebula:
-							card.Background(p.AccentSurface).Border(1.5, p.Accent)
-							card.Shadow(0, 4, 14, 0, p.Accent.Alpha(0.14))
 						case selected:
-							card.Background(p.SidebarRowSelected).Border(1.5, p.Accent)
+							card.Draw(func(pt *ui.Painter, r ui.Rect) {
+								paintLiquidActivePill(pt, r, radiusCard, p, 1)
+							})
 						case card.Hovered():
 							card.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
 						default:
-							card.Background(settingsGlassTint(p, 0.58, 0.52)).Border(1, p.Border)
+							card.Background(settingsGlassControlBg(p, false)).Border(1, settingsGlassCardBorder(p))
 						}
 						card.Children(func() {
 							if p.Nebula {
@@ -167,7 +167,7 @@ func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
 										if info.Account != nil && info.Account.Plan != "" {
 											meta = info.Account.Plan
 										}
-									} else if info.Account != nil && info.Account.LoggedIn {
+									} else if itemRT != "pi" && info.Account != nil && info.Account.LoggedIn {
 										if lbl := s.authMethodDisplay(itemRT, info.Account.AuthMethod); lbl != "" {
 											meta = lbl
 										}
@@ -354,7 +354,7 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 	detailCol := ui.Column(c.Key("rt-detail-col-"+rt)).FillWidth().Padding(16, 0, 24, 0).Gap(18)
 	detailCol.Children(func() {
 		// 1. Hero Provider Card
-		hero := ui.Column(c.Key("rt-hero-"+rt)).FillWidth().Padding(16, 18).Gap(12).Radius(14).Clip().
+		hero := ui.Column(c.Key("rt-hero-"+rt)).FillWidth().Padding(16, 18).Gap(12).Radius(radiusCard).Clip().
 			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
 		lastJob := ui.Local(hero, "rt-last-job-"+rt, func() *app.InstallJob { return &app.InstallJob{} })
@@ -520,18 +520,19 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 		}
 
 		// 2. Account & Quota Card (smooth disclosure when CLI becomes ready or account/quota arrives)
-		showAccQuota := info.Available && (info.Account != nil || info.Quota != nil || app.RuntimeSupportsNativeOAuth(rt))
+		showAccQuota := rt != "pi" && info.Available && (info.Account != nil || info.Quota != nil || app.RuntimeSupportsNativeOAuth(rt))
 		s.animatedDisclosureOn(c, detailCol, "rt-acc-quota-card-"+rt, showAccQuota, reduceMotion, func() {
 			s.settingsProviderAccountQuotaCard(c, p, rt, info, narrow)
 		})
 
 		// 3. Default Behavior Card
 		modeOptions := s.runtimeModeSpecs(rt)
-		var activeModeSpec modeOptionSpec
-		for _, opt := range modeOptions {
+		modeChoices := make([]glassChoice, len(modeOptions))
+		modeIndex := 0
+		for i, opt := range modeOptions {
+			modeChoices[i] = glassChoice{id: string(opt.mode), label: opt.title, icon: opt.icon}
 			if opt.mode == domain.NormalizePermissionMode(cfg.Mode) {
-				activeModeSpec = opt
-				break
+				modeIndex = i
 			}
 		}
 
@@ -546,40 +547,16 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				topRow.Children(func() {
 					ui.Text(c, s.tr("Default permissions")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
 
-					ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).AlignItems(ui.Center).
-						Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-						for _, opt := range modeOptions {
-							m := opt
-							active := domain.NormalizePermissionMode(cfg.Mode) == m.mode
-							pill := ui.ButtonBase(c.Key("mode-"+rt+"-"+string(m.mode))).Label(m.title).
-								Height(28).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-								Cursor(ui.CursorPointer).Transition(p.Transition)
-							switch {
-							case active:
-								pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
-							case pill.Hovered():
-								pill.Background(settingsGlassHoverBg(p)).Border(1, ui.Transparent)
-							default:
-								pill.Background(ui.Transparent).Border(1, ui.Transparent)
-							}
-							pill.Children(func() {
-								icCol, txtCol := p.IconMuted, p.TextMuted
-								if active {
-									icCol, txtCol = p.Text, p.Text
-								}
-								ui.Icon(c, m.icon).FontSize(12.5).TextColor(icCol).Shrink(0)
-								ui.Text(c, m.title).FontSize(12).FontWeight(500).TextColor(txtCol).SingleLine()
-							}).OnClick(func() {
-								updated := s.settingsDraft.ConfigFor(rt)
-								updated.Mode = m.mode
-								s.settingsDraft.Runtimes[rt] = updated
-								s.settingsSaved = false
-								s.settingsErr = ""
-							})
-						}
-					})
+					track := glassSegmentedChoices(c, p, "mode-"+rt, &modeIndex, modeChoices).Label(s.tr("Default permissions"))
+					if track.Changed() {
+						updated := s.settingsDraft.ConfigFor(rt)
+						updated.Mode = modeOptions[modeIndex].mode
+						s.settingsDraft.Runtimes[rt] = updated
+						s.settingsSaved = false
+						s.settingsErr = ""
+					}
 				})
-				ui.Text(c, activeModeSpec.desc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+				ui.Text(c, modeOptions[modeIndex].desc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 			})
 
 			// Row B: Default model
@@ -630,11 +607,17 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				if effTier == domain.TierStandard && cfg.ServiceTier != domain.TierDefault {
 					effTier = domain.NormalizeServiceTier(cfg.ServiceTier)
 				}
-				var activeSpeed speedTierSpec
-				for _, sp := range speedSpecs {
-					if sp.tier == effTier {
-						activeSpeed = sp
-						break
+				speedChoices := make([]glassChoice, len(speedSpecs))
+				speedIndex := 0
+				for i, sp := range speedSpecs {
+					bg, border, fg, icon := speedTierColors(p, sp.tier)
+					choice := glassChoice{id: string(sp.tier), label: sp.label, icon: icon}
+					if sp.tier != domain.TierStandard {
+						choice.fill, choice.rim, choice.ink = bg, border, fg
+					}
+					speedChoices[i] = choice
+					if effTier == sp.tier {
+						speedIndex = i
 					}
 				}
 				speedRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(16).AlignItems(ui.Center).
@@ -645,47 +628,16 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 				speedRow.Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 						ui.Text(c, s.tr("Speed tier")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
-						ui.Text(c, activeSpeed.desc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+						ui.Text(c, speedSpecs[speedIndex].desc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 					})
-					ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).AlignItems(ui.Center).
-						Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-						for _, sp := range speedSpecs {
-							opt := sp
-							active := effTier == opt.tier
-							optBg, optBorder, optFg, optIcon := speedTierColors(p, opt.tier)
-							pill := ui.ButtonBase(c.Key("speed-"+rt+"-"+string(opt.tier))).Label(opt.label).
-								Height(28).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-								Cursor(ui.CursorPointer).Transition(p.Transition)
-							switch {
-							case active && opt.tier != domain.TierStandard:
-								pill.Background(optBg).Border(1, optBorder)
-							case active:
-								pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
-							case pill.Hovered():
-								pill.Background(settingsGlassHoverBg(p)).Border(1, ui.Transparent)
-							default:
-								pill.Background(ui.Transparent).Border(1, ui.Transparent)
-							}
-							pill.Children(func() {
-								icCol, txtCol := p.IconMuted, p.TextMuted
-								if active && opt.tier != domain.TierStandard {
-									icCol, txtCol = optFg, optFg
-								} else if active {
-									icCol, txtCol = p.Text, p.Text
-								} else if opt.tier != domain.TierStandard {
-									icCol = optFg.Alpha(0.75)
-								}
-								ui.Icon(c, optIcon).FontSize(12.5).TextColor(icCol).Shrink(0)
-								ui.Text(c, opt.label).FontSize(12).FontWeight(500).TextColor(txtCol).SingleLine()
-							}).OnClick(func() {
-								updated := s.settingsDraft.ConfigFor(rt)
-								updated.ServiceTier = opt.tier
-								s.settingsDraft.Runtimes[rt] = updated
-								s.settingsSaved = false
-								s.settingsErr = ""
-							})
-						}
-					})
+					track := glassSegmentedChoices(c, p, "speed-"+rt, &speedIndex, speedChoices).Label(s.tr("Speed tier"))
+					if track.Changed() {
+						updated := s.settingsDraft.ConfigFor(rt)
+						updated.ServiceTier = speedSpecs[speedIndex].tier
+						s.settingsDraft.Runtimes[rt] = updated
+						s.settingsSaved = false
+						s.settingsErr = ""
+					}
 				})
 			}
 
@@ -709,7 +661,8 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 						s.settingsOrchestratorRows(c, p, rt, cfg, narrow)
 					} else {
 						effortLevels := s.effortsForModel(rt, cfg.Model)
-						activeEffort := effortLevels[effortIndex(effortLevels, cfg.Effort)]
+						effIndex := effortIndex(effortLevels, cfg.Effort)
+						activeEffort := effortLevels[effIndex]
 						effortDesc := s.effortDescription(activeEffort)
 						if activeEffort == domain.EffortDefault {
 							if def := s.defaultEffortForModel(rt, cfg.Model); def != domain.EffortDefault {
@@ -724,43 +677,22 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							effTop.Children(func() {
 								ui.Text(c, s.tr("Thinking level")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
 
-								ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).AlignItems(ui.Center).
-									Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-									for _, lvl := range effortLevels {
-										stepLvl := lvl
-										active := activeEffort == stepLvl
-										lbl := s.effortLabel(stepLvl)
-										pill := ui.ButtonBase(c.Key("settings-effort-"+rt+"-"+string(stepLvl))).Label(lbl).
-											Height(28).Padding(0, 9).Radius(7).AlignItems(ui.Center).Shrink(0).
-											Cursor(ui.CursorPointer).Transition(p.Transition)
-										switch {
-										case active && stepLvl == domain.EffortUltra:
-											uc := ultraAccentColor(p.Dark)
-											pill.Background(uc.Alpha(0.14)).Border(1, uc.Alpha(0.38))
-										case active:
-											pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
-										case pill.Hovered():
-											pill.Background(p.SurfaceHover).Border(1, ui.Transparent)
-										default:
-											pill.Background(ui.Transparent).Border(1, ui.Transparent)
-										}
-										pill.Children(func() {
-											txtCol := p.TextMuted
-											if active {
-												txtCol = p.Text
-												if stepLvl == domain.EffortUltra {
-													txtCol = ultraAccentColor(p.Dark)
-												}
-											}
-											ui.Text(c, lbl).FontSize(12).FontWeight(500).TextColor(txtCol).SingleLine()
-										}).OnClick(func() {
-											updated := s.settingsDraft.ConfigFor(rt)
-											updated.Effort = stepLvl
-											s.settingsDraft.Runtimes[rt] = updated
-											s.settingsSaved = false
-										})
+								choices := make([]glassChoice, len(effortLevels))
+								for i, level := range effortLevels {
+									choice := glassChoice{id: string(level), label: s.effortLabel(level)}
+									if level == domain.EffortUltra {
+										accent := ultraAccentColor(p.Dark)
+										choice.fill, choice.rim, choice.ink = accent.Alpha(0.14), accent.Alpha(0.38), accent
 									}
-								})
+									choices[i] = choice
+								}
+								track := glassSegmentedChoices(c, p, "settings-effort-"+rt, &effIndex, choices).Label(s.tr("Thinking level"))
+								if track.Changed() {
+									updated := s.settingsDraft.ConfigFor(rt)
+									updated.Effort = effortLevels[effIndex]
+									s.settingsDraft.Runtimes[rt] = updated
+									s.settingsSaved = false
+								}
 							})
 							ui.Text(c, effortDesc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 						})
@@ -793,17 +725,10 @@ func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, na
 							s.settingsSaved = false
 						}
 					})
-					lobeBtn(c, p, "browse-exe-"+rt, s.tr("Browse…"), btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-						Icon:    kubai.FolderOpen(),
-					}).OnClick(func() { s.pickExecutable(rt) })
+					settingsGlassButton(c, p, "browse-exe-"+rt, s.tr("Browse…"), kubai.FolderOpen(), false, false, false,
+						func() { s.pickExecutable(rt) })
 					if strings.TrimSpace(exeVal) != "" {
-						lobeBtn(c, p, "clear-exe-"+rt, "", btnOpts{
-							Variant: action.Default,
-							Size:    ltheme.Small,
-							Icon:    kubai.RotateCcw(),
-						}).OnClick(func() {
+						s.settingsResetIconButton(c, p, "clear-exe-"+rt, s.tr("Reset"), func() {
 							updated := s.settingsDraft.ConfigFor(rt)
 							updated.Executable = ""
 							s.settingsDraft.Runtimes[rt] = updated
@@ -918,32 +843,6 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key" || acc.AuthMethod == "openai_api_key")
 	manualQuotaCap := domain.RuntimeSupportsManualQuotaRefresh(rt)
 	showManualQuota := manualQuotaCap && acc != nil && acc.LoggedIn && !isNonSubscriptionAuthMethod(acc.AuthMethod)
-	_, hasRTCap := domain.RuntimeCustomProviderCap(rt)
-	hasBridgedCodexModels := false
-	if domain.RuntimeSupportsCodexSync(rt) && s.runtimeSettings.IsCodexPiBridgeEnabled() {
-		for _, m := range info.Models {
-			if s.isBridgedCodexModel(rt, m) {
-				hasBridgedCodexModels = true
-				break
-			}
-		}
-	}
-	codexSyncActive := domain.RuntimeSupportsCodexSync(rt) && s.runtimeSettings.IsCodexPiBridgeEnabled() &&
-		(hasBridgedCodexModels || (acc != nil && acc.LoggedIn && (acc.AuthMethod == "codex_bridge" || acc.AuthMethod == "openai" || acc.AuthMethod == "openai_api_key")))
-	hasCustomSources := false
-	if hasRTCap {
-		if codexSyncActive {
-			hasCustomSources = true
-		} else if acc != nil && acc.LoggedIn {
-			for _, prov := range s.runtimeSettings.ModelProviders {
-				if !domain.IsUnsupportedProviderAPI(prov.API) && len(prov.Clone().EnabledModelsForRuntime(rt)) > 0 {
-					hasCustomSources = true
-					break
-				}
-			}
-		}
-	}
-	showActiveSources := hasCustomSources
 
 	s.settingsBoxGroup(c, p, s.tr("Account & quota"), func() {
 		cardHost := ui.Column(c.Key("rt-acc-quota-host-" + rt)).FillWidth()
@@ -952,7 +851,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 			// Top row: Logged-in account identity + credits/resets chips
 			if acc != nil {
 				accRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center)
-				if hasBuckets || hasQuotaNote || showTokenNote || showActiveSources || showManualQuota || probingRT || hasAuthBanner {
+				if hasBuckets || hasQuotaNote || showTokenNote || showManualQuota || probingRT || hasAuthBanner {
 					accRow.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 				}
 				if narrow {
@@ -966,11 +865,7 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 						}
 						ui.Box(c).Size(32, 32).Radius(8).Center().Shrink(0).
 							Background(tileBg).Border(1, tileBd).Children(func() {
-							if rt == "pi" && acc.LoggedIn && (acc.AuthMethod == "codex_bridge" || acc.AuthMethod == "openai" || acc.AuthMethod == "openai_api_key") {
-								runtimeLogoTinted(c, "openai", 16, tileFg)
-							} else {
-								ui.Icon(c, ic).FontSize(15).TextColor(tileFg)
-							}
+							ui.Icon(c, ic).FontSize(15).TextColor(tileFg)
 						})
 						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 							ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
@@ -984,13 +879,6 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 									ui.Row(c).Height(19).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
 										Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
 										ui.Text(c, planBadge).FontSize(11).FontWeight(620).TextColor(p.Accent).SingleLine()
-									})
-								}
-								if rt == "pi" && acc.LoggedIn && acc.AuthMethod == "codex_bridge" {
-									ui.Row(c).Height(19).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-										Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.28)).Children(func() {
-										ui.Icon(c, kubai.Link2()).FontSize(10).TextColor(p.Success).Shrink(0)
-										ui.Text(c, s.tr("Codex Bridge")).FontSize(10.5).FontWeight(600).TextColor(p.Success).SingleLine()
 									})
 								}
 								if acc.Workspace != "" && !strings.EqualFold(acc.Workspace, primary) {
@@ -1075,45 +963,6 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 
 			// Smooth querying shimmer strip while probing this runtime's quota
 			s.quotaQueryShimmerBarOn(c, cardHost, p, "rt-quota-shimmer-"+rt, probingRT, reduceMotion, 0, 0)
-
-			// Active credential & custom model source summary strip for eligible runtimes
-			if showActiveSources {
-				ui.Row(c).FillWidth().Padding(10, 18).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-					ui.Text(c, s.tr("Active sources")).FontSize(11.5).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
-					if codexSyncActive {
-						codexCount := 0
-						for _, m := range info.Models {
-							if strings.HasPrefix(strings.ToLower(m.ID), "openai-codex/") || strings.HasPrefix(strings.ToLower(m.ID), "openai/") {
-								codexCount++
-							}
-						}
-						lbl := "OpenAI (Codex)"
-						if codexCount > 0 {
-							lbl = fmt.Sprintf("OpenAI (Codex) · "+s.tr("%d models"), codexCount)
-						}
-						ui.Row(c).Height(22).Padding(0, 8).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
-							Background(settingsGlassTint(p, 0.52, 0.44)).Border(1, p.Border).Children(func() {
-							runtimeLogoTinted(c, "openai", 11, p.Text)
-							ui.Text(c, lbl).FontSize(11).FontWeight(540).TextColor(p.Text).SingleLine()
-						})
-					}
-					for _, prov := range s.runtimeSettings.ModelProviders {
-						if domain.IsUnsupportedProviderAPI(prov.API) {
-							continue
-						}
-						enabled := prov.Clone().EnabledModelsForRuntime(rt)
-						if len(enabled) == 0 {
-							continue
-						}
-						ui.Row(c).Height(22).Padding(0, 8).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
-							Background(settingsGlassTint(p, 0.52, 0.44)).Border(1, p.Border).Children(func() {
-							brandMark(c, aiBrandSlug(prov.ID), 11)
-							ui.Text(c, fmt.Sprintf("%s · "+s.tr("%d models"), prov.Name, len(enabled))).
-								FontSize(11).FontWeight(540).TextColor(p.Text).SingleLine()
-						})
-					}
-				})
-			}
 
 			s.animatedDisclosureOn(c, cardHost, "rt-quota-note-"+rt, hasQuotaNote, reduceMotion, func() {
 				if quota == nil {
@@ -1257,7 +1106,7 @@ func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.
 	}
 	stagger := time.Duration(seq) * 55 * time.Millisecond
 
-	ui.Column(c.Key(key)).Grow(1).MinWidth(0).Padding(11, 13).Gap(8).Radius(10).
+	ui.Column(c.Key(key)).Grow(1).MinWidth(0).Padding(11, 13).Gap(8).Radius(radiusCard).
 		Background(settingsGlassTint(p, 0.42, 0.34)).Border(1, p.BorderSubtle).Transition(p.Transition).Children(func() {
 		// Top row: window title + remaining percentage
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -1343,7 +1192,7 @@ func (s *desktop) installActionButtons(c *ui.Context, p palette, rt string, opts
 				})
 			}
 			chosen := liquidDropdownMenu(c, "install-method-menu-"+rt, &s.installMethodMenu, func() []overlay.MenuItem { return menuItems }, p, s.themeWave.active, func(trigger ui.Element) {
-				trigger.Size(28, 28).Radius(7).Center().Shrink(0).Disabled(!s.connected).
+				trigger.Size(28, 28).Radius(radiusControl).Center().Shrink(0).Disabled(!s.connected).
 					Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 				if trigger.Hovered() || s.installMethodMenu {
 					trigger.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
@@ -1391,7 +1240,7 @@ func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.I
 		headline = fmt.Sprintf("%s %s", runtimeName(rt), verbCancel)
 	}
 
-	ui.Column(c.Key("install-panel-"+rt)).FillWidth().Padding(10, 12).Gap(8).Radius(8).
+	ui.Column(c.Key("install-panel-"+rt)).FillWidth().Padding(10, 12).Gap(8).Radius(radiusCard).
 		Background(bg).Border(1, border).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			switch job.State {

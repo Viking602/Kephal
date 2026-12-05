@@ -993,20 +993,17 @@ func (s *desktop) renderNativeDAGDSLPane(c *ui.Context, p palette, zh bool) {
 	ui.Column(c.Key("dag-dsl-root")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
 		ui.Row(c).FillWidth().Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
 			Background(p.Surface.Alpha(0.65)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			backLbl := "← Visual Canvas"
 			title := "Workflow JSON DSL"
 			fmtLbl := "Format"
 			applyLbl := "Apply & Save"
 			if zh {
-				backLbl = "← 返回画布"
 				title = "模板 JSON DSL 源码"
 				fmtLbl = "格式化"
 				applyLbl = "应用到画布并保存"
 			}
-			s.ghLiquidPillBtn(c, p, "dag-dsl-back", backLbl, nil, false, false, false).
-				OnClick(func() { d.dslMode = false; d.dslErr = "" })
+			s.renderDAGModeSwitch(c, p, zh)
 			ui.Icon(c, kubai.Code()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, title).FontSize(12.5).FontWeight(630).TextColor(p.Text).SingleLine()
+			ui.Text(c, title).FontSize(12.5).FontWeight(630).TextColor(p.Text).MinWidth(0).Shrink(1).SingleLine().Ellipsis("…")
 			if d.dslErr != "" {
 				nebulaStatusPill(c, d.dslErr, p.Danger)
 			}
@@ -1032,48 +1029,45 @@ func (s *desktop) renderNativeDAGDSLPane(c *ui.Context, p palette, zh bool) {
 	})
 }
 
+func (s *desktop) renderDAGModeSwitch(c *ui.Context, p palette, zh bool) {
+	d := &s.workbench.dag
+	mode := 0
+	if d.dslMode {
+		mode = 1
+	}
+	choices := []glassChoice{
+		{label: "Canvas", icon: kubai.GitFork()},
+		{label: "JSON", icon: kubai.Code()},
+	}
+	if zh {
+		choices[0].label = "画布"
+		choices[1].label = "DSL"
+	}
+	if glassSegmentedChoices(c, p, "dag-view-mode", &mode, choices).Changed() {
+		if mode == 1 {
+			s.openDAGDSLMode()
+		} else {
+			d.dslMode = false
+			d.dslErr = ""
+		}
+	}
+}
+
 func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, reduceMotion bool) {
 	d := &s.workbench.dag
 	bypass := s.ghGlassBypass()
 
 	bar := ui.Row(c.Key("dag-float-top-bar")).Absolute().Left(14).Top(12).ZIndex(10).
-		Height(36).Padding(0, 8).Gap(6).Radius(11).AlignItems(ui.Center).
+		Height(36).Padding(0, 8).Gap(6).Radius(radiusShell).AlignItems(ui.Center).
 		Background(p.PanelOpaque).Border(1, p.Border).Shadow(0, 8, 24, 0, p.Shadow.Alpha(0.22))
 	bar.Children(func() {
-		// View Mode Switch: Visual | DSL
-		visLbl, dslLbl := "Canvas", "JSON"
-		if zh {
-			visLbl = "画布"
-			dslLbl = "DSL"
-		}
-		modeTrack := ui.Row(c).Padding(2).Gap(2).Radius(7.5).Background(p.Surface).Border(1, p.BorderSubtle)
-		modeTrack.Children(func() {
-			vBtn := ui.ButtonBase(c.Key("dag-mode-visual")).Label(visLbl).
-				Height(22).Padding(0, 8).Gap(4).Radius(5.5).AlignItems(ui.Center).
-				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).Cursor(ui.CursorPointer)
-			vBtn.Children(func() {
-				ui.Icon(c, kubai.GitFork()).FontSize(11).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, visLbl).FontSize(11).FontWeight(600).TextColor(p.Accent).SingleLine()
-			})
-			dBtn := ui.ButtonBase(c.Key("dag-mode-dsl")).Label(dslLbl).
-				Height(22).Padding(0, 8).Gap(4).Radius(5.5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-			if dBtn.Hovered() {
-				dBtn.Background(p.SurfaceHover)
-			}
-			dBtn.Children(func() {
-				ui.Icon(c, kubai.Code()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
-				ui.Text(c, dslLbl).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-			}).OnClick(s.openDAGDSLMode)
-		})
+		s.renderDAGModeSwitch(c, p, zh)
 
 		ui.Box(c).Width(1).Height(16).Background(p.BorderSubtle).Shrink(0)
 
 		// Inline Editable Template Name
-		nameBox := ui.Row(c).Width(168).Height(25).Padding(0, 8).Radius(7).AlignItems(ui.Center).
-			Background(p.Surface).Border(1, p.BorderSubtle)
-		if nameBox.FocusWithin() {
-			nameBox.BorderColor(p.Accent)
-		}
+		nameBox := ui.Row(c).Width(168).Height(25).Padding(0, 8).AlignItems(ui.Center)
+		styleGlassField(nameBox, p, false)
 		namePH := "Template name"
 		if zh {
 			namePH = "编排模板名称"
@@ -1094,7 +1088,7 @@ func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, redu
 			addLbl = "添加节点"
 		}
 		addBtn := ui.ButtonBase(c.Key("dag-add-node-btn")).Label(addLbl).
-			Height(26).Padding(0, 9).Gap(5).Radius(7.5).AlignItems(ui.Center).Shrink(0).
+			Height(26).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 			Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer)
 		if addBtn.Hovered() || d.addMenuOpen {
 			addBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.5))
@@ -2414,11 +2408,8 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 						lbl = "流转条件 / 分支标签"
 					}
 					ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-					box := ui.Row(c).FillWidth().Height(32).Padding(0, 9).Radius(8).
-						AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-					if box.FocusWithin() {
-						box.BorderColor(p.Accent)
-					}
+					box := ui.Row(c).FillWidth().Height(32).Padding(0, 9).AlignItems(ui.Center)
+					styleGlassField(box, p, false)
 					box.Children(func() {
 						in := glassTextInput(c.Key("dag-edge-label-in"), p, &edge.Label).
 							Placeholder("accepted / retry < 3").PlaceholderColor(p.TextSubtle).
@@ -2646,13 +2637,10 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 						lbl = "本实例指令 / 脚本覆盖"
 					}
 					ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-					box := ui.Column(c).FillWidth().MinHeight(104).Padding(8, 9).Radius(8).
-						Background(p.Surface).Border(1, p.Border)
-					if box.FocusWithin() {
-						box.BorderColor(p.Accent)
-					}
+					box := ui.Column(c).FillWidth().MinHeight(104).Padding(8, 9)
+					styleGlassField(box, p, false)
 					box.Children(func() {
-						ta := ui.TextArea(c.Key("dag-insp-prompt-"+node.ID), &node.Prompt).
+						ta := glassTextArea(c.Key("dag-insp-prompt-"+node.ID), p, &node.Prompt).Label(lbl).
 							FillWidth().MinHeight(88).Font(p.CodeFont).FontSize(11.5).LineHeight(1.45).TextColor(p.Text).FocusRing(false)
 						if ta.Changed() {
 							d.dirty = true
@@ -2713,11 +2701,8 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 func dagFieldBox(c *ui.Context, p palette, key, label string, val *string, mono bool, onChange, onSubmit func()) {
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
 		ui.Text(c, label).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-		box := ui.Row(c).FillWidth().Height(30).Padding(0, 9).Radius(7.5).
-			AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-		if box.FocusWithin() {
-			box.BorderColor(p.Accent)
-		}
+		box := ui.Row(c).FillWidth().Height(30).Padding(0, 9).AlignItems(ui.Center)
+		styleGlassField(box, p, false)
 		box.Children(func() {
 			in := glassTextInput(c.Key(key), p, val).Label(label).Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
 			if mono {

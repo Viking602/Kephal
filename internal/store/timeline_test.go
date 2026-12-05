@@ -2,12 +2,76 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"kephal/internal/domain"
 )
+
+func TestForegroundTimelineStreamDelta(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	must(t, err)
+	defer db.Close()
+	thread := domain.Thread{ID: "stream", Runtime: "codex", Worktree: "stream", ProjectID: "p"}
+	_, err = db.Command(ctx, "setup", "setup", func(c *Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: thread.ProjectID, Path: "stream"}, "stream"); err != nil {
+			return nil, err
+		}
+		if _, err := c.CreateThread(thread); err != nil {
+			return nil, err
+		}
+		return c.Enqueue(thread.ID, "Check the files", "agent", true)
+	})
+	must(t, err)
+	run, _, err := db.Claim(ctx)
+	must(t, err)
+	must(t, db.Bind(ctx, run, "runtime", "model"))
+	must(t, db.Started(ctx, run, "turn", "codex"))
+	steps := make([]Update, 156)
+	for i := range steps {
+		steps[i] = Update{ID: fmt.Sprintf("step-%d", i), Kind: "tool", Title: "Shell · go test", Text: strings.Repeat("test output\n", 512), Status: "completed"}
+	}
+	steps[155].Status = "inProgress"
+	must(t, db.Updates(ctx, run, "codex", steps))
+	first, err := db.Snapshot(ctx, thread.ID)
+	must(t, err)
+	must(t, db.Updates(ctx, run, "codex", []Update{
+		{ID: "step-155", Kind: "tool", Text: "line one\n", Append: true},
+		{ID: "usage", Kind: "usage", Text: "512"},
+		{ID: "step-155", Kind: "tool", Text: "line two\n", Append: true},
+	}))
+	delta, err := db.SnapshotWithOptions(ctx, thread.ID, nil, TimelineOptions{TimelineCursors: map[string]int64{thread.ID: first.CutoffSeq}})
+	must(t, err)
+	if !delta.TimelineDelta || len(delta.Timeline) != 2 || delta.Timeline[0].Seq != first.Timeline[len(first.Timeline)-1].Seq ||
+		!strings.HasSuffix(delta.Timeline[0].Text, "line one\nline two\n") || delta.Timeline[1].Kind != "usage" {
+		t.Fatal("expected one updated command at its original position and the newly inserted usage entry")
+	}
+	full, err := db.Snapshot(ctx, thread.ID)
+	must(t, err)
+	fullWire, err := json.Marshal(full)
+	must(t, err)
+	deltaWire, err := json.Marshal(delta)
+	must(t, err)
+	t.Logf("156-step foreground snapshot: %d bytes full, %d bytes after stdout and usage", len(fullWire), len(deltaWire))
+	if len(deltaWire)*50 >= len(fullWire) {
+		t.Fatal("streaming refresh repeated historical output")
+	}
+	options := TimelineOptions{TimelineCursors: map[string]int64{thread.ID: delta.CutoffSeq}}
+	idle, err := db.SnapshotWithOptions(ctx, thread.ID, nil, options)
+	must(t, err)
+	if !idle.TimelineDelta || len(idle.Timeline) != 0 {
+		t.Fatal("an unchanged thread should have an empty delta")
+	}
+	must(t, db.Finish(ctx, run, domain.Completed, "codex", "", nil, Followup{}))
+	settled, err := db.SnapshotWithOptions(ctx, thread.ID, nil, options)
+	must(t, err)
+	if settled.TimelineDelta || len(settled.Timeline) < len(full.Timeline) {
+		t.Fatal("run completion must reconcile the full timeline")
+	}
+}
 
 func TestSnapshotIncludesChangedBackgroundTimelinesSinceCutoff(t *testing.T) {
 	ctx := context.Background()
@@ -54,6 +118,15 @@ func TestSnapshotIncludesChangedBackgroundTimelinesSinceCutoff(t *testing.T) {
 	entries := third.ExtraTimelines[background.ThreadID].Entries
 	if len(entries) == 0 || entries[len(entries)-1].Text != "Initial updated" {
 		t.Fatal("an update to an existing entry must be included using the event cutoff")
+	}
+	partial, err := db.SnapshotWithOptions(ctx, foreground.ThreadID, nil, TimelineOptions{
+		TimelineEventsAfter: second.CutoffSeq,
+		TimelineCursors:     map[string]int64{foreground.ThreadID: second.CutoffSeq, background.ThreadID: first.CutoffSeq},
+	})
+	must(t, err)
+	bg := partial.ExtraTimelines[background.ThreadID]
+	if !partial.TimelineDelta || len(partial.Timeline) != 0 || !bg.Delta || len(bg.Entries) != 1 || bg.Entries[0].Text != "Initial updated" {
+		t.Fatal("an active background timeline must resume from its own last delivered snapshot")
 	}
 }
 

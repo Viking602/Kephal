@@ -1343,10 +1343,8 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 		branchChipLbl := shortWorkspaceLabel(t.Branch, proj.Name, "")
 		ui.Row(c).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).Children(func() {
 			searchBox := ui.Row(c.Key("ws-file-filter-box")).Grow(1).MinWidth(0).Height(28).Padding(0, 8).Gap(6).
-				Radius(8).AlignItems(ui.Center).Background(settingsGlassControlBg(p, false)).Border(1, p.BorderSubtle).Transition(p.Transition)
-			if searchBox.FocusWithin() {
-				searchBox.Background(settingsGlassControlBg(p, true)).BorderColor(p.Accent.Alpha(0.55))
-			}
+				AlignItems(ui.Center)
+			styleGlassField(searchBox, p, false)
 			searchBox.Children(func() {
 				ui.Icon(c, kubai.Search()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 				glassTextInput(c.Key("ws-file-filter"), p, &pv.fileFilter).
@@ -1428,12 +1426,10 @@ func (s *desktop) fileListView(c *ui.Context, p palette, t domain.Thread, pv *pa
 				rowH = 26
 			}
 			row := ui.Row(c.Key("frow-"+f.Path)).Focusable().Label(f.Name).FillWidth().Height(rowH).Padding(0, 8, 0, 10).
-				AlignItems(ui.Center).Radius(7).Gap(8).Cursor(ui.CursorPointer).Border(1, ui.Transparent).Transition(p.Transition)
+				AlignItems(ui.Center).Radius(7).Gap(8).Cursor(ui.CursorPointer)
 			consumePaneNavRestoreRow(navHost, navKey, normP, row)
+			styleFileListAction(row, p)
 			hovered := row.Hovered() || row.FocusVisible()
-			if hovered {
-				row.Background(settingsGlassHoverBg(p)).BorderColor(settingsGlassHoverBorder(p))
-			}
 			actionClicked := false
 			row.Children(func() {
 				if f.Directory {
@@ -2103,65 +2099,17 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 					}
 					diffCtrls.Children(func() {
 						if p.Nebula {
-							// Spec 5.7, 22-turn-changes-diff / 23-side-by-side-diff: inline Unified / Split segmented control
-							diffTrack := ui.Row(c.Key("diff-mode-track-"+t.ID)).Padding(2).Gap(2).Radius(8).
-								Background(p.Surface).Border(1, p.BorderSubtle).Shrink(0)
-							var diffItems []elasticPillItem
-							var diffGlide bool
-							paintDiffPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-								if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
-									return
-								}
-								rad := min(float32(6), min(pr.W, pr.H)*0.5)
-								pt.Fill(pr, scaleColorAlpha(p.SurfaceRaised, alpha), rad)
-								pt.Stroke(pr, scaleColorAlpha(p.BorderStrong, alpha), rad, 1)
-							}
-							diffTrack.Children(func() {
-								uBtn := ui.ButtonBase(c.Key("diff-mode-unified")).Label(s.tr("Unified diff")).
-									Height(22).Padding(0, 7).Radius(6).Center().Border(1, ui.Transparent).
-									Cursor(ui.CursorPointer).Transition(p.Transition)
-								diffItems = append(diffItems, elasticPillItem{Key: "unified", El: uBtn})
-								if !s.prefs.DiffSplit {
-									paintElasticPillFallback(uBtn, &diffGlide, 0, paintDiffPill)
-								} else if uBtn.Hovered() {
-									uBtn.Background(p.SurfaceHover)
-								}
-								uCol := p.TextMuted
-								if !s.prefs.DiffSplit {
-									uCol = p.Text
-								}
-								uBtn.Children(func() {
-									ui.Text(c, s.tr("Unified")).FontSize(11).FontWeight(500).TextColor(uCol).SingleLine()
-								}).OnClick(func() { s.prefs.DiffSplit = false })
-
-								sBtn := ui.ButtonBase(c.Key("diff-mode-split")).Label(s.tr("Split diff")).
-									Height(22).Padding(0, 7).Radius(6).Center().Border(1, ui.Transparent).
-									Cursor(ui.CursorPointer).Transition(p.Transition)
-								diffItems = append(diffItems, elasticPillItem{Key: "split", El: sBtn})
-								if s.prefs.DiffSplit {
-									paintElasticPillFallback(sBtn, &diffGlide, 0, paintDiffPill)
-								} else if sBtn.Hovered() {
-									sBtn.Background(p.SurfaceHover)
-								}
-								sCol := p.TextMuted
-								if s.prefs.DiffSplit {
-									sCol = p.Text
-								}
-								sBtn.Children(func() {
-									ui.Text(c, s.tr("Side by side")).FontSize(11).FontWeight(500).TextColor(sCol).SingleLine()
-								}).OnClick(func() { s.prefs.DiffSplit = true })
-							})
-							diffActiveKey := "unified"
+							idx := 0
 							if s.prefs.DiffSplit {
-								diffActiveKey = "split"
+								idx = 1
+								}
+							layout := glassSegmentedChoices(c, p, "diff-mode-"+t.ID, &idx, []glassChoice{
+								{label: s.tr("Unified"), name: s.tr("Unified diff")},
+								{label: s.tr("Side by side"), name: s.tr("Split diff")},
+							}).Label(s.tr("Diff view layout"))
+							if layout.Changed() {
+								s.prefs.DiffSplit = idx == 1
 							}
-							diffSnap := attachElasticPill(diffTrack, "diff-mode-"+t.ID, diffActiveKey, diffItems, elasticPillOpts{
-								Axis:            elasticPillHorizontal,
-								MaxCrossSqueeze: 0.15,
-								ReduceMotion:    reduceMotion,
-								Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-							}, paintDiffPill)
-							diffGlide = diffSnap.Active
 						} else {
 							diffIcon := kubai.Columns2()
 							diffTip := s.tr("Split diff")
@@ -2297,11 +2245,9 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 					base := path.Base(change.Path)
 					dir := path.Dir(change.Path)
 					row := ui.ButtonBase(c.Key(change.Path)).Label(change.Path).FillWidth().MinHeight(38).Padding(5, 10).
-						Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Justify(ui.Start).Radius(7).Gap(8).Cursor(ui.CursorPointer)
 					consumePaneNavRestoreRow(navHost, navKey, normP, row)
-					if row.Hovered() {
-						row.Background(p.SidebarRowHover)
-					}
+					styleFileListAction(row, p)
 					row.Children(func() {
 						stBg, stFg := gitStatusPalette(p, change.Status)
 						stTxt := strings.TrimSpace(change.Status)

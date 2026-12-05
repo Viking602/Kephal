@@ -124,7 +124,7 @@ func (s *desktop) renderWindowsCaptionControls(c *ui.Context, p palette, keyPref
 
 		renderBtn := func(key, label string, glyph *ui.SVG, isClose, isMax bool, onClick func()) {
 			btn := ui.ButtonBase(c.Key(key)).Label(label).
-				Size(32, 28).Radius(8).Center().Shrink(0).
+				Size(32, 28).Radius(radiusControl).Center().Shrink(0).
 				Cursor(ui.CursorPointer)
 			if btnTrans.Duration > 0 {
 				btn.Transition(btnTrans)

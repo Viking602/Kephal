@@ -293,7 +293,7 @@ func parseJSONEditIntoDiffFiles(raw, fallbackFile string) []inlineDiffFile {
 					Text:   l,
 				})
 			}
-			added = len(srcLines)
+			added = max(len(srcLines), jsonIntField(obj, domain.WritePreviewLinesKey))
 		}
 	}
 
@@ -767,7 +767,7 @@ func (s *desktop) renderCodexInlineDiffCards(c *ui.Context, p palette, key strin
 				})
 
 				// Diff body (horizontally + vertically scrollable with bounded height)
-				ui.Scroll(c.Key(cardKey + "/scroll")).MaxHeight(320).FillWidth().ScrollbarInsets(2, 0, 2, 0).Children(func() {
+				ui.Scroll(c.Key(cardKey+"/scroll")).MaxHeight(320).FillWidth().ScrollbarInsets(2, 0, 2, 0).Children(func() {
 					ui.Column(c).FillWidth().Padding(4, 0, 5, 0).Children(func() {
 						for li := range f.Lines {
 							ln := &f.Lines[li]

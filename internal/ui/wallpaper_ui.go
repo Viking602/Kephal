@@ -7,9 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
-	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/ui/kubai"
 )
 
@@ -37,7 +35,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 		}
 
 		renderPreviewCard := func(w, h float32) {
-			card := ui.Box(c.Key("wallpaper-live-preview")).Size(w, h).Radius(radiusCard).Clip().Shrink(0)
+			card := ui.Box(c.Key("wallpaper-live-preview")).Size(w, h).Radius(radiusCard).Shrink(0)
 			if dragOver {
 				card.Border(1.5, p.Accent)
 			} else if hasWP {
@@ -45,10 +43,9 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 			} else {
 				card.Border(1, p.Border)
 			}
-			card.Draw(func(pt *ui.Painter, r ui.Rect) {
-				drawThemeBackdropRounded(pt, r, p, radiusCard)
-			})
-			card.Children(func() {
+			roundedPreviewContent(c, card, func(pt *ui.Painter, r ui.Rect) {
+				drawThemeBackdropRounded(pt, r, p, 0)
+			}, func() {
 				// Mini workbench overlay (topbar + sidebar + main frosted island) mirroring real clarity live
 				chrome := resolveAtelierChrome(p)
 				ui.Column(c).Fill().Children(func() {
@@ -62,17 +59,17 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 					})
 					// Mini body: sidebar + frosted main stage island
 					ui.Row(c).Grow(1).FillWidth().Padding(5).Gap(5).Children(func() {
-						ui.Column(c).Width(38).FillHeight().Radius(5).Clip().Padding(5, 4).Gap(3.5).
+						ui.Column(c).Width(38).FillHeight().Radius(radiusBadge).Clip().Padding(5, 4).Gap(3.5).
 							Material(wallpaperShellGlassMaterial(p, chrome.SidebarBg, 0.76, 0.76, true)).
 							Border(1, chrome.SidebarBorder).Children(func() {
 							ui.Box(c).FillWidth().Height(5).Radius(2.5).Background(p.Accent.Alpha(0.75))
 							ui.Box(c).FillWidth().Height(3.5).Radius(2).Background(p.TextMuted.Alpha(0.28))
 							ui.Box(c).Width(18).Height(3.5).Radius(2).Background(p.TextMuted.Alpha(0.20))
 						})
-						miniIsland := ui.Column(c).Grow(1).FillHeight().Radius(5.5).Clip().
+						miniIsland := ui.Column(c).Grow(1).FillHeight().Radius(radiusBadge).Clip().
 							Border(1, chrome.IslandBorder).Padding(6, 7).Gap(4)
 						miniIsland.Draw(func(pt *ui.Painter, r ui.Rect) {
-							drawAtelierIslandBgWithBypass(pt, r, p, 5.5, true)
+							drawAtelierIslandBgWithBypass(pt, r, p, radiusBadge, true)
 						})
 						miniIsland.Children(func() {
 							ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
@@ -86,7 +83,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 								ui.Box(c).Width(56).Height(3.5).Radius(2).Background(p.TextSubtle.Alpha(clampF32(lineA2, 0, 0.96)))
 							})
 							ui.Spacer(c)
-							ui.Row(c).FillWidth().Height(14).Radius(5).Padding(0, 4).AlignItems(ui.Center).Justify(ui.End).
+							ui.Row(c).FillWidth().Height(14).Radius(radiusBadge).Padding(0, 4).AlignItems(ui.Center).Justify(ui.End).
 								Material(liquidDockMaterial(p, floatingDockGlassTint(p, false), frostedOpaqueFallback(floatingDockGlassTint(p, false)), 0.46, true)).
 								Border(1, floatingDockGlassBorder(p)).Children(func() {
 								ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(p.Accent)
@@ -183,7 +180,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 				// 1. Default (No Wallpaper / Pure Theme Gradients)
 				noneSelected := activeRef == ""
 				noneTile := ui.ButtonBase(c.Key("wallpaper-tile-none")).Label(s.tr("Default theme")).
-					Size(tileW, tileH).Radius(radiusControl).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+					Size(tileW, tileH).Radius(radiusControl).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 				if noneSelected {
 					noneTile.Border(selTileBorderW, selTileBorderCol)
 				} else if noneTile.Hovered() {
@@ -193,10 +190,9 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 				}
 				purePal := p
 				purePal.Wallpaper = nil
-				noneTile.Draw(func(pt *ui.Painter, r ui.Rect) {
-					drawThemeBackdropRounded(pt, r, purePal, radiusControl)
-				})
-				noneTile.Children(func() {
+				roundedPreviewContent(c, noneTile, func(pt *ui.Painter, r ui.Rect) {
+					drawThemeBackdropRounded(pt, r, purePal, 0)
+				}, func() {
 					ui.Row(c).Absolute().Bottom(0).Left(0).Right(0).Height(18).Padding(0, 6).
 						AlignItems(ui.Center).Justify(ui.Start).Background(ui.RGBA(10, 14, 24, 0.44)).Children(func() {
 						ui.Text(c, s.tr("None")).FontSize(10).FontWeight(600).TextColor(ui.RGB(255, 255, 255)).SingleLine()
@@ -232,7 +228,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 					rmClicked := false
 					name := s.wallpaperDisplayName(path)
 					tile := ui.ButtonBase(c.Key(fmt.Sprintf("wallpaper-custom-%d", idx))).Label(name).
-						Size(tileW, tileH).Radius(radiusControl).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Size(tileW, tileH).Radius(radiusControl).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if sel {
 						tile.Border(selTileBorderW, selTileBorderCol)
 					} else if tile.Hovered() {
@@ -240,11 +236,10 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 					} else {
 						tile.Border(1, p.Border)
 					}
-					tile.Draw(func(pt *ui.Painter, r ui.Rect) {
-						drawThemeBackdropRounded(pt, r, thumbPal, radiusControl)
-					})
 					hovered := tile.Hovered()
-					tile.Children(func() {
+					roundedPreviewContent(c, tile, func(pt *ui.Painter, r ui.Rect) {
+						drawThemeBackdropRounded(pt, r, thumbPal, 0)
+					}, func() {
 						ui.Row(c).Absolute().Bottom(0).Left(0).Right(0).Height(18).Padding(0, 5).
 							AlignItems(ui.Center).Background(ui.RGBA(10, 14, 24, 0.52)).Children(func() {
 							ui.Text(c, name).FontSize(9.5).FontWeight(560).TextColor(ui.RGB(255, 255, 255)).
@@ -294,7 +289,7 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 
 					label := s.tr(pr.NameKey)
 					tile := ui.ButtonBase(c.Key("wallpaper-preset-" + pr.ID)).Label(label).
-						Size(tileW, tileH).Radius(radiusControl).Clip().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Size(tileW, tileH).Radius(radiusControl).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if sel {
 						tile.Border(selTileBorderW, selTileBorderCol)
 					} else if tile.Hovered() {
@@ -302,10 +297,9 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 					} else {
 						tile.Border(1, p.Border)
 					}
-					tile.Draw(func(pt *ui.Painter, r ui.Rect) {
-						drawThemeBackdropRounded(pt, r, thumbPal, radiusControl)
-					})
-					tile.Children(func() {
+					roundedPreviewContent(c, tile, func(pt *ui.Painter, r ui.Rect) {
+						drawThemeBackdropRounded(pt, r, thumbPal, 0)
+					}, func() {
 						ui.Row(c).Absolute().Bottom(0).Left(0).Right(0).Height(18).Padding(0, 5).
 							AlignItems(ui.Center).Background(ui.RGBA(10, 14, 24, 0.48)).Children(func() {
 							ui.Text(c, label).FontSize(9.5).FontWeight(580).TextColor(ui.RGB(255, 255, 255)).
@@ -370,9 +364,9 @@ func (s *desktop) settingsWallpaperSection(c *ui.Context, p palette, narrow bool
 				if s.prefs.wallpaperFit() == "contain" {
 					fitIdx = 1
 				}
-				seg := action.Segmented(c.Key("wallpaper-fit-seg"), &fitIdx, []string{
+				seg := glassSegmented(c, p, "wallpaper-fit-seg", &fitIdx, []string{
 					s.tr("Fill (Cover)"), s.tr("Fit (Contain)"),
-				}, action.SegmentedProps{Size: ltheme.Small})
+				}).Label(s.tr("Wallpaper fit"))
 				if seg.Changed() {
 					if fitIdx == 1 {
 						s.prefs.WallpaperFit = "contain"
@@ -496,7 +490,7 @@ func (s *desktop) settingsWallpaperBlurRow(c *ui.Context, p palette, narrow bool
 			isDefault := curPct == defaultWallpaperBlur
 			resetBtn := ui.ButtonBase(c.Key("wallpaper-blur-reset")).
 				Label(s.tr("Reset wallpaper blur")).
-				Size(24, 24).Radius(7).Center().Shrink(0).
+				Size(24, 24).Radius(radiusControl).Center().Shrink(0).
 				Disabled(isDefault).Transition(p.Transition)
 			if isDefault {
 				resetBtn.Opacity(0.32).Cursor(ui.CursorDefault)
@@ -576,24 +570,19 @@ func (s *desktop) settingsWallpaperTextClarityRow(c *ui.Context, p palette, narr
 
 	renderControls := func() {
 		ui.Row(c.Key("wallpaper-text-clarity-controls")).AlignItems(ui.Center).Gap(10).Shrink(0).Children(func() {
-			// Live typography ink-depth swatch ("Aa" primary + "Bb" muted directly over the
-			// translucent theme/wallpaper canvas with zero backing card) so users immediately
-			// see foreground text deepen (Light) or brighten (Dark) as they drag.
-			preview := ui.Row(c.Key("wallpaper-text-clarity-preview")).
-				Size(54, 28).Radius(8).Clip().Border(1, p.Border).Shrink(0).
-				AlignItems(ui.Center).Justify(ui.Center).Gap(4)
-			preview.Draw(func(pt *ui.Painter, r ui.Rect) {
+			settingsSliderPreview(c, p, "wallpaper-text-clarity-preview", func(pt *ui.Painter, r ui.Rect) {
 				if p.hasWallpaper() && !pt.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
-					drawThemeBackdropRounded(pt, r, p, 8)
+					drawThemeBackdropRounded(pt, r, p, 0)
 					wash := p.Canvas.Alpha(wallpaperIslandTintAlpha(p, p.GlassLevel) * 0.65)
-					pt.Fill(r, wash, 8)
+					pt.Fill(r, wash, 0)
 				} else {
-					pt.Fill(r, p.Canvas, 8)
+					pt.Fill(r, p.Canvas, 0)
 				}
-			})
-			preview.Children(func() {
-				ui.Text(c, "Aa").FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
-				ui.Text(c, "Bb").FontSize(11).FontWeight(500).TextColor(p.TextSubtle).SingleLine()
+			}, func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+					ui.Text(c, "Aa").FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
+					ui.Text(c, "Bb").FontSize(11).FontWeight(500).TextColor(p.TextSubtle).SingleLine()
+				})
 			})
 
 			sliderW := float32(156)
@@ -697,7 +686,7 @@ func (s *desktop) settingsWallpaperTextClarityRow(c *ui.Context, p palette, narr
 			isDefault := curPct == defaultWallpaperTextClarity
 			resetBtn := ui.ButtonBase(c.Key("wallpaper-text-clarity-reset")).
 				Label(s.tr("Reset text clarity")).
-				Size(24, 24).Radius(7).Center().Shrink(0).
+				Size(24, 24).Radius(radiusControl).Center().Shrink(0).
 				Disabled(isDefault).Transition(p.Transition)
 			if isDefault {
 				resetBtn.Opacity(0.32).Cursor(ui.CursorDefault)

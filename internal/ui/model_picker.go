@@ -6,13 +6,13 @@ import (
 	"strings"
 	"time"
 
-	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 func (s *desktop) effortLabel(e domain.EffortLevel) string {
@@ -306,33 +306,46 @@ func (s *desktop) modelSelectorPill(
 			shown = s.tr("CLI default")
 		}
 	}
-	btn := ui.ButtonBase(c.Key(key)).Label(shown).
-		Padding(0, 9).Gap(6).AlignItems(ui.Center).Disabled(disabled).
-		Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition)
+	btn := ui.ButtonBase(c.Key(key)).Label(shown).Expanded(*open && !disabled).
+		Padding(0, 9).Gap(6).AlignItems(ui.Center).Disabled(disabled)
+	styleGlassField(btn, p, false)
 	if fullWidth {
-		btn.FillWidth().Height(34).Radius(8).Justify(ui.Start)
+		btn.FillWidth().Height(34).Justify(ui.Start)
 	} else {
-		btn.Height(24).Radius(7).Shrink(0)
+		btn.Height(24).Shrink(0)
 	}
 	if disabled {
 		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
 	} else {
 		btn.Cursor(ui.CursorPointer)
-		if btn.Hovered() || *open {
-			btn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
+		if *open {
+			btn.Background(settingsGlassControlBg(p, true)).BorderColor(p.Accent.Alpha(0.75))
 		}
 	}
 
+	snap := p.ReduceMotion || c.Preferences().ReduceMotion || p.Transition.Duration < 0
+	progress, _ := s.localRevealAnim(c, btn, "model-label", shown, 0, 160*time.Millisecond, snap)
+	angle := float32(180) * boolToF32(*open && !disabled)
+	if snap {
+		btn.Jump("model-chevron", angle)
+	} else {
+		angle = btn.Animate("model-chevron", angle, 160*time.Millisecond)
+	}
 	btn.Children(func() {
-		modelLogo(c, runtimeID, effID, 14)
+		logo := modelLogo(c, runtimeID, effID, 14)
 		lbl := ui.Text(c, shown).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+		if progress < 1 {
+			alpha := 0.32 + 0.68*progress
+			logo.Opacity(alpha)
+			lbl.Opacity(alpha).Translate(0, 3*(1-progress))
+		}
 		if !fullWidth {
 			lbl.FontSize(11.5).MaxWidth(164)
 		}
 		if fullWidth {
 			lbl.Grow(1)
 		}
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
+		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0).Rotate(angle)
 	})
 
 	if disabled {

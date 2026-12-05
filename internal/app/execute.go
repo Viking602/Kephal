@@ -13,6 +13,7 @@ import (
 
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/agy"
 	"kephal/internal/store"
 	"kephal/internal/workspace"
 )
@@ -107,12 +108,12 @@ func isSingletonEntryID(id string) bool {
 }
 
 type streamSink struct {
-	ctx            context.Context
-	db             *store.Store
-	r              domain.Run
-	source         string
-	onQuota        func(agent.QuotaInfo)
-	onProgress     func(agent.Update)
+	ctx              context.Context
+	db               *store.Store
+	r                domain.Run
+	source           string
+	onQuota          func(agent.QuotaInfo)
+	onProgress       func(agent.Update)
 	mu               sync.Mutex
 	batch            []store.Update
 	err              error
@@ -182,6 +183,9 @@ func (s *streamSink) UpdateRaw(u agent.Update) error {
 func (s *streamSink) pushUpdate(u agent.Update) error {
 	if s.onProgress != nil {
 		s.onProgress(u)
+	}
+	if s.source == "agy" && u.Kind == "tool" && !u.Append {
+		u.Text = agy.TimelineWritePreview(u.Title, u.Text, store.MaxEntryText)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -315,19 +319,13 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		rtSettings := a.runtimeSettings()
 		rtCfg := rtSettings.ConfigFor(t.Runtime)
 		t.ServiceTier = a.sessionServiceTier(rtSettings, t.Runtime, t.Model, t.ServiceTier)
-		proxyBase, proxyToken := a.proxyForRuntime(t.Runtime, rtSettings)
 		spec := agent.Spec{
-			Thread:         t,
-			Run:            r,
-			Config:         rtCfg,
-			ModelProviders: rtSettings.ModelProviders,
-			ProxyBaseURL:   proxyBase,
-			ProxyToken:     proxyToken,
+			Thread: t,
+			Run:    r,
+			Config: rtCfg,
 		}
+		a.prepareRuntimeSpec(&spec, rtSettings)
 		hasWorkspaceMCP := false
-		if r.Kind == "agent" || r.Kind == "review" {
-			spec.Profile = a.materializeProfile(t, rtCfg)
-		}
 		if r.Kind == "agent" {
 			if bridged, ok := a.prepareSessionInput(t, r); ok {
 				spec.Run.Input = bridged

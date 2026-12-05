@@ -23,7 +23,7 @@ func TestLongMarkdownScrollKeepsExtentAndRestoresContent(t *testing.T) {
 	doc := source.String()
 	tt := ui.NewTester(func(c *ui.Context) {
 		v.timelineScrolling(c)
-		ui.Scroll(c).Fill().TrackScroll(&v.timelineScroll).Children(func() {
+		v.trackTimelineScroll(ui.Scroll(c).Fill()).Children(func() {
 			s.chatMarkdown(c, thread, "long-message", doc, lmarkdown.MarkdownProps{})
 		})
 	}, 600, 360)
@@ -71,7 +71,7 @@ func TestLongMarkdownCodeFoldSurvivesScrollingAndAppend(t *testing.T) {
 		v.timelineScrolling(c)
 		ui.Column(c).Fill().Children(func() {
 			ui.ButtonBase(c).Label("Outside the message").Height(25).FillWidth()
-			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.timelineScroll).Children(func() {
+			v.trackTimelineScroll(ui.Scroll(c).Grow(1).MinHeight(0).FillWidth()).Children(func() {
 				s.chatMarkdown(c, thread, "with-code", doc, lmarkdown.MarkdownProps{FullFeaturedCodeBlock: true})
 			})
 		})
@@ -133,7 +133,7 @@ func TestLongMarkdownStreamingListKeepsTailAndScrollExtent(t *testing.T) {
 	live := false
 	tt := ui.NewTester(func(c *ui.Context) {
 		v.timelineScrolling(c)
-		ui.Scroll(c).Fill().TrackScroll(&v.timelineScroll).Children(func() {
+		v.trackTimelineScroll(ui.Scroll(c).Fill()).Children(func() {
 			s.chatMarkdown(c, thread, "streaming-list", doc, lmarkdown.MarkdownProps{Animated: live})
 		})
 	}, 420, 360)

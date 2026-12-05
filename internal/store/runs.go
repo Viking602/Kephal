@@ -59,8 +59,8 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 				Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
 				Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments, Skills: r.Skills, Delegations: r.Delegations,
 			}
-			if err := put(tx, e, `INSERT INTO timeline(id,thread_id,seq,data) VALUES(?,?,?,?)
-				ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,data=excluded.data`, e.ID, t.ID, e.Seq); err != nil {
+			if err := put(tx, e, `INSERT INTO timeline(id,thread_id,seq,run_id,data) VALUES(?,?,?,?,?)
+				ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,run_id=excluded.run_id,data=excluded.data`, e.ID, t.ID, e.Seq, e.RunID); err != nil {
 				return err
 			}
 		}
@@ -225,22 +225,30 @@ func takeFirstLines(s string, maxLines int) string {
 	if maxLines <= 0 || s == "" {
 		return ""
 	}
-	lines := strings.Split(s, "\n")
-	if len(lines) <= maxLines {
-		return s
+	start := 0
+	for range maxLines {
+		i := strings.IndexByte(s[start:], '\n')
+		if i < 0 {
+			return s
+		}
+		start += i + 1
 	}
-	return strings.Join(lines[:maxLines], "\n")
+	return s[:start-1]
 }
 
 func takeLastLines(s string, maxLines int) string {
 	if maxLines <= 0 || s == "" {
 		return ""
 	}
-	lines := strings.Split(s, "\n")
-	if len(lines) <= maxLines {
-		return s
+	end := len(s)
+	for range maxLines {
+		i := strings.LastIndexByte(s[:end], '\n')
+		if i < 0 {
+			return s
+		}
+		end = i
 	}
-	return strings.Join(lines[len(lines)-maxLines:], "\n")
+	return s[end+1:]
 }
 
 func updateToolOutputRing(e *domain.Entry, text string, appendMode bool) {
@@ -257,15 +265,13 @@ func updateToolOutputRing(e *domain.Entry, text string, appendMode bool) {
 			e.OutputTail = ""
 			return
 		}
-		lines := strings.Split(trimmed, "\n")
-		e.OutputLines = len(lines)
-		if len(lines) > outputRingLines*2 || len(text) > MaxEntryText {
-			e.OutputHead = limitedRing(strings.Join(lines[:min(len(lines), outputRingLines)], "\n"), false, outputRingBytes)
-			tailStart := max(0, len(lines)-outputRingLines)
-			e.OutputTail = limitedRing(strings.Join(lines[tailStart:], "\n"), true, outputRingBytes)
+		e.OutputLines = strings.Count(trimmed, "\n") + 1
+		if e.OutputLines > outputRingLines*2 || len(text) > MaxEntryText {
+			e.OutputHead = limitedRing(takeFirstLines(trimmed, outputRingLines), false, outputRingBytes)
+			e.OutputTail = limitedRing(takeLastLines(trimmed, outputRingLines), true, outputRingBytes)
 		} else {
 			e.OutputHead = ""
-			e.OutputTail = limitedRing(strings.Join(lines[max(0, len(lines)-12):], "\n"), true, 4096)
+			e.OutputTail = limitedRing(takeLastLines(trimmed, 12), true, 4096)
 		}
 		return
 	}
@@ -309,7 +315,7 @@ func limited(text string, fromEnd bool) string {
 	for !utf8.ValidString(text) {
 		text = text[:len(text)-1]
 	}
-	return text + "\n[… output truncated …]"
+	return text + domain.TruncatedOutputSuffix
 }
 
 func (s *Store) Updates(ctx context.Context, expected domain.Run, source string, updates []Update) error {
@@ -355,7 +361,7 @@ func updateEntry(tx *sql.Tx, r domain.Run, source string, u Update) error {
 	case u.Status != "" && u.Status != "inProgress":
 		kind = "ToolFinished"
 	}
-	seq, err := event(tx, kind, source, r.ThreadID, r.ID, r.Epoch)
+	seq, err := eventForEntry(tx, kind, source, r.ThreadID, r.ID, r.Epoch, &e.Seq)
 	if err != nil {
 		return err
 	}

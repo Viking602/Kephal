@@ -11,18 +11,40 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
 	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
+func (v *sessionView) applyTimeline(tl domain.ThreadTimeline) {
+	if !tl.Delta {
+		v.discardMissingHandoffs(tl.Entries, tl.HasOlder)
+		v.merge(tl.Entries, tl.HasOlder)
+		return
+	}
+	entries := tl.Entries
+	if v.older && len(v.history) > 0 {
+		// Older pages will read their latest data when requested. Inserting an
+		// isolated old update here would move the cursor past unloaded history.
+		first, _ := slices.BinarySearchFunc(entries, v.history[0].Seq, func(e domain.Entry, seq int64) int { return cmp.Compare(e.Seq, seq) })
+		entries = entries[first:]
+	}
+	if len(entries) > 0 {
+		v.merge(entries, v.older)
+	}
+}
+
 func (v *sessionView) merge(entries []domain.Entry, hasOlder bool) {
+	cache := &v.timelineCache
+	tailOnly := cache.tailRun != "" && cache.tailRevision == v.historyRevision
 	prevOldest := int64(0)
 	if len(v.history) > 0 {
 		prevOldest = v.history[0].Seq
+	} else {
+		v.history = slices.Grow(v.history, len(entries))
 	}
 	bySeq := func(a, b domain.Entry) int { return cmp.Compare(a.Seq, b.Seq) }
 	index := v.historyIndex
@@ -35,47 +57,58 @@ func (v *sessionView) merge(entries []domain.Entry, hasOlder bool) {
 		needsSort = !slices.IsSortedFunc(v.history, bySeq)
 	}
 	changed := false
-	streamTextPosition := -1
+	onlyContent := true
+	if v.streamRevision != v.historyRevision {
+		v.streamPositions = v.streamPositions[:0]
+	}
 	for _, entry := range entries {
 		if pos, ok := index[entry.ID]; ok {
 			old := v.history[pos]
 			needsSort = needsSort || old.Seq != entry.Seq
 			if !sameTimelineEntry(old, entry) {
-				streamTextPosition = -1
-				if !changed && (entry.Kind == "assistant" || entry.Kind == "reasoning") && entry.Text != old.Text &&
-					strings.HasPrefix(entry.Text, old.Text) && strings.TrimSpace(old.Text) != "" {
-					old.Text = entry.Text
-					if sameTimelineEntry(old, entry) {
-						streamTextPosition = pos
+				tailOnly = tailOnly && pos >= cache.tailHistoryStart && entry.RunID == cache.tailRun
+				if onlyContent && isStreamingContentUpdate(old, entry) {
+					if !slices.Contains(v.streamPositions, pos) {
+						v.streamPositions = append(v.streamPositions, pos)
 					}
+				} else {
+					onlyContent = false
+				}
+				if entry.Kind == "usage" {
+					v.usageRevision = v.historyRevision + 1
 				}
 				changed = true
-				v.history[pos] = entry
+				v.history[pos] = shareToolOutput(entry)
 			}
 		} else {
+			tailOnly = tailOnly && entry.RunID == cache.tailRun
 			if n := len(v.history); n > 0 && v.history[n-1].Seq > entry.Seq {
 				needsSort = true
 			}
 			index[entry.ID] = len(v.history)
-			v.history = append(v.history, entry)
+			v.history = append(v.history, shareToolOutput(entry))
 			changed = true
-			streamTextPosition = -1
+			onlyContent = false
 		}
 	}
 	if needsSort && !slices.IsSortedFunc(v.history, bySeq) {
 		slices.SortFunc(v.history, bySeq)
 		index = nil
 		changed = true
-		streamTextPosition = -1
+		onlyContent = false
 	}
 	if changed {
-		if streamTextPosition >= 0 && (v.streamTextRevision != v.historyRevision || v.streamTextPosition != streamTextPosition) {
-			v.streamTextBase = v.historyRevision
+		if onlyContent && v.streamRevision != v.historyRevision {
+			v.streamBase = v.historyRevision
 		}
 		v.historyRevision++
-		if streamTextPosition >= 0 {
-			v.streamTextRevision = v.historyRevision
-			v.streamTextPosition = streamTextPosition
+		if tailOnly && !needsSort {
+			cache.tailRevision = v.historyRevision
+		}
+		if onlyContent {
+			v.streamRevision = v.historyRevision
+		} else {
+			v.streamPositions = v.streamPositions[:0]
 		}
 	}
 	v.historyIndex, v.historyIndexRevision = index, v.historyRevision
@@ -88,8 +121,51 @@ func (v *sessionView) merge(entries []domain.Entry, hasOlder bool) {
 	}
 }
 
-func (v *sessionView) onlyStreamTextChangedSince(revision uint64) bool {
-	return revision >= v.streamTextBase && revision < v.historyRevision && v.streamTextRevision == v.historyRevision
+// Tool previews arrive as independent JSON strings. Keep a single backing
+// string when the preview is already present verbatim in the retained output.
+func shareToolOutput(e domain.Entry) domain.Entry {
+	if e.Kind != "tool" || e.Text == "" {
+		return e
+	}
+	if e.OutputHead != "" && strings.HasPrefix(e.Text, e.OutputHead) {
+		e.OutputHead = e.Text[:len(e.OutputHead)]
+	}
+	if n := len(e.OutputTail); n > 0 {
+		end := e.Text
+		if end[len(end)-1] == '\n' && e.OutputTail[n-1] != '\n' {
+			end = end[:len(end)-1]
+		}
+		if strings.HasSuffix(end, e.OutputTail) {
+			e.OutputTail = end[len(end)-n:]
+		}
+	}
+	return e
+}
+
+func isStreamingContentUpdate(old, entry domain.Entry) bool {
+	switch entry.Kind {
+	case "assistant", "reasoning":
+		if !strings.HasPrefix(entry.Text, old.Text) || strings.TrimSpace(old.Text) == "" {
+			return false
+		}
+	case "tool":
+		// The command title determines a Codex shell step's category and files.
+		// Running stdout can change the detail text, never the step's grouping.
+		if !strings.HasPrefix(entry.Title, "Shell · ") || (entry.Status != "inProgress" && entry.Status != "running") {
+			return false
+		}
+		old.OutputHead, old.OutputTail = entry.OutputHead, entry.OutputTail
+		old.OutputLines, old.OutputBytes = entry.OutputLines, entry.OutputBytes
+	case "usage":
+	default:
+		return false
+	}
+	old.Text = entry.Text
+	return sameTimelineEntry(old, entry)
+}
+
+func (v *sessionView) onlyStreamContentChangedSince(revision uint64) bool {
+	return revision >= v.streamBase && revision < v.historyRevision && v.streamRevision == v.historyRevision
 }
 
 func (v *sessionView) discardMissingHandoffs(entries []domain.Entry, hasOlder bool) {
@@ -326,10 +402,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 
 				// 2. Centered Nebula Glass Studio Composer Card
 				ui.Column(c).FillWidth().Gap(10).Margin(4, 0, 0, 0).Children(func() {
-					cardRad := radiusCard
-					if p.Nebula {
-						cardRad = radiusShell
-					}
+					cardRad := floatingDockRadius(p)
 					card := ui.Column(c.Key("new-composer-card")).FillWidth().Gap(10).Padding(13, 15, 11, 15).
 						Radius(cardRad).Transition(p.Transition)
 					newDragOver := s.handleComposerDrop(card, &s.newAttachments)
@@ -469,20 +542,17 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 							})
 
 							disabled := !s.connected || len(avail) == 0 || (strings.TrimSpace(s.newDraft) == "" && len(s.newAttachments) == 0 && len(s.newSkills) == 0 && len(s.newDelegations) == 0) || len(s.newDraft) > app.MaxInput || s.newSending
-							sendRad := float32(8)
-							if p.Nebula {
-								sendRad = 15
-							}
 							sendBtn := ui.ButtonBase(c.Key("send-new-session")).Label(s.tr("Send")).Disabled(disabled).
-								Size(30, 30).Radius(sendRad).Center().Shrink(0).Transition(p.Transition)
-							styleComposerSendButton(sendBtn, p, disabled, sendRad)
+								Size(composerActionSize, composerActionSize).Radius(composerActionSize / 2).Center().Shrink(0).Transition(p.Transition)
+							stylePrimaryActionButton(sendBtn, p, disabled, composerActionSize/2)
 							sendBtn.Children(func() {
 								if s.newSending {
 									paintSpinningIcon(c, "new-send-spin", kubai.LoaderCircle(), 15, 15, p.TextSubtle, time.Second, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
 								} else {
 									ui.Icon(c, kubai.ArrowUp()).FontSize(15)
 								}
-							}).OnClick(func() {
+							})
+							onSingleActivation(sendBtn, func() {
 								if !s.tryExecuteHostSlashCommand(newSlashTarget) {
 									s.sendNewSession()
 								}
@@ -737,7 +807,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 			})
 			// Subtle downward scroll-under lip when scrolled past the top so cards
 			// tuck gently beneath the uniform glass session header without a hard cut.
-			if len(view.history) > 0 && view.timelineScroll.Y > 2 {
+			if len(view.history) > 0 && view.timelineScroll != nil && view.timelineScroll.Y > 2 {
 				ui.Box(c.Key(t.ID + "/conv-scroll-lip")).Absolute().Top(0).Left(0).Right(0).Height(7).
 					ZIndex(1).IgnoreInput(true).Draw(func(pt *ui.Painter, r ui.Rect) {
 					topSh := ui.RGBA(20, 26, 36, 0.045)
@@ -757,7 +827,7 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 		// Let the timeline scroll behind the floating dock and its gutters.
 		ui.Column(c.Key(t.ID + "/bottom-dock")).Absolute().Bottom(0).Left(0).Right(0).
 			PassThrough().Children(func() {
-			if len(view.history) > 0 && !view.list.AtEnd() && !(s.bottomDrawerInFlight && view.listPinnedEnd) {
+			if len(view.history) > 0 && view.canScrollToBottom() && !(s.bottomDrawerInFlight && view.listPinnedEnd) {
 				jumpLabel := s.tr("Scroll to bottom")
 				if len(queued) > 0 {
 					jumpLabel = fmt.Sprintf("%s · %d %s", jumpLabel, len(queued), s.tr("queued short"))
@@ -981,8 +1051,8 @@ func starterPromptCard(c *ui.Context, p palette, key, title, description string,
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(23, 23).Radius(radiusBadge).Center().Shrink(0).
 				Background(p.AccentSurface).Children(func() {
-					ui.Icon(c, icon).FontSize(13).TextColor(p.Accent)
-				})
+				ui.Icon(c, icon).FontSize(13).TextColor(p.Accent)
+			})
 			ui.Text(c, title).Grow(1).MinWidth(0).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
 		})
 		ui.Text(c, description).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted).MaxLines(3).Ellipsis("…")
@@ -1068,7 +1138,7 @@ func (s *desktop) welcomeCanvas(c *ui.Context, p palette, t domain.Thread, v *se
 func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *sessionView, queued []domain.Run, bottomInset float32) {
 	v.list.FollowEnd = true
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	if reduceMotion || s.bgResumeSnap || v.snapStreamOnEnter || s.bottomDrawerInFlight {
+	if reduceMotion || s.windowHidden || s.bgResumeSnap || v.snapStreamOnEnter || s.bottomDrawerInFlight {
 		v.list.FollowAnimation = nil
 	} else {
 		// Single critically-damped scroll-glide controller (no child height-clip springs fighting it).
@@ -1141,6 +1211,9 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			}
 			row := rows[idx]
 			gap := row.gap
+			if row.kind == timelineListDisclosureAnim {
+				gap *= row.disclosure.progress
+			}
 			if idx == 0 && hasOlder {
 				gap = 16
 			}
@@ -1157,8 +1230,8 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 			s.renderTimelineListRow(c, p, t, v, row)
 		})
 	}).Grow(1).MinHeight(0).Fill().Padding(topPad, 22, bottomInset, 22).
-		ScrollbarInsets(topPad, 2, barBottom, 0).
-		TrackScroll(&v.timelineScroll).Label(s.tr("Conversation"))
+		ScrollbarInsets(topPad, 2, barBottom, 0).Label(s.tr("Conversation"))
+	v.trackTimelineScroll(listEl)
 
 	// Keep the timeline pinned at the bottom across viewport resizes (e.g. toggling the
 	// bottom Git log drawer) when the user was already resting at the end.
@@ -1174,7 +1247,25 @@ func (s *desktop) timeline(c *ui.Context, p palette, t domain.Thread, v *session
 	}
 }
 
+// ListState keeps the row anchor and follow-end position across remounts.
+// TrackScroll also writes its pixel offset into a new element, so its
+// measurements must live with the mounted viewport that produced them.
+func (v *sessionView) trackTimelineScroll(viewport ui.Element) ui.Element {
+	v.timelineScroll = ui.Local(viewport, "timeline-scroll", func() ui.ScrollState {
+		return ui.ScrollState{Handle: v.list.Handle}
+	})
+	return viewport.TrackScroll(v.timelineScroll)
+}
+
+func (v *sessionView) canScrollToBottom() bool {
+	scroll := v.timelineScroll
+	return !v.list.AtEnd() && scroll != nil && scroll.MaxY-scroll.Y > 0.5
+}
+
 func (v *sessionView) timelineScrolling(c *ui.Context) bool {
+	if v.timelineScroll == nil {
+		return false
+	}
 	now := c.Now()
 	if y := v.timelineScroll.Y; y != v.lastTimelineY {
 		v.lastTimelineY = y

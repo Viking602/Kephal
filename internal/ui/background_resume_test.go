@@ -442,6 +442,106 @@ func TestSessionSwitchShowsLatestAfterReadingHistory(t *testing.T) {
 	assertPosition(b, true)
 }
 
+func TestMinimizeRestoreKeepsConversationScrollPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		readHistory      bool
+		queuedBefore     bool
+		appendHidden     bool
+		resizeBeforeHide bool
+	}{
+		{name: "at-latest"},
+		{name: "already-queued", queuedBefore: true},
+		{name: "new-output-and-queue", appendHidden: true, resizeBeforeHide: true},
+		{name: "reading-history", readHistory: true, appendHidden: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.ShowWorkspace, s.prefs.ShowChecks = false, false
+			s.sessions = nil
+			snap := domain.Snapshot{Projects: s.snapshot.Projects, Threads: s.snapshot.Threads}
+			for i := 0; i < 36; i++ {
+				id := fmt.Sprintf("message-%02d", i)
+				snap.Timeline = append(snap.Timeline, domain.Entry{Seq: int64(i + 1), ID: id, RunID: id, Kind: "input", Text: id})
+			}
+			queue := []domain.Run{
+				{ID: "queued-1", ThreadID: s.selected, Kind: "agent", State: domain.Queued, Input: "First queued message"},
+				{ID: "queued-2", ThreadID: s.selected, Kind: "agent", State: domain.Queued, Input: "Second queued message"},
+			}
+			if tc.queuedBefore {
+				snap.Runs = queue
+			}
+			s.useSnapshot(s.selected, snap)
+			v := s.session(s.selected)
+			tt := ui.NewTester(s.view, 1120, 740)
+			tt.Frame()
+			settleTesterFrames(tt, time.Second)
+			var historyY float32
+			if tc.readHistory {
+				v.list.ScrollTo(10, ui.Start)
+				tt.Frame()
+				tt.Scroll(700, 300, 0, 27)
+				r, ok := tt.Find("message-10")
+				if !ok {
+					t.Fatal("history row is missing before minimize")
+				}
+				historyY = r.Y
+			}
+			assertPosition := func(phase string, atLatest bool) {
+				t.Helper()
+				scroll := v.timelineScroll
+				if scroll == nil || scroll.MaxY <= 0 {
+					t.Fatalf("%s: expected a scrollable conversation", phase)
+				}
+				if end, jump := v.list.AtEnd(), tt.HasText(s.tr("Scroll to bottom")); end != atLatest || jump == atLatest {
+					t.Fatalf("%s: atEnd=%v jump=%v, want atEnd=%v; offset %.1f of %.1f", phase, end, jump, atLatest, scroll.Y, scroll.MaxY)
+				}
+				if atLatest {
+					if gap := scroll.MaxY - scroll.Y; gap > 1 {
+						t.Fatalf("%s: %.1f pixels short of the latest message", phase, gap)
+					}
+					return
+				}
+				if r, ok := tt.Find("message-10"); !ok || absF32(r.Y-historyY) > 1 {
+					t.Fatalf("%s: history row at %.1f (found %v), want %.1f", phase, r.Y, ok, historyY)
+				}
+			}
+			assertPosition("before minimizing", !tc.readHistory)
+			tt.SetWindowActive(false)
+			if !tc.resizeBeforeHide {
+				tt.SetWindowHidden(true)
+			}
+			tt.SetSize(1, 1)
+			if tc.resizeBeforeHide {
+				tt.SetWindowHidden(true)
+			}
+			if tc.appendHidden {
+				snap.Timeline = append(snap.Timeline, domain.Entry{Seq: 37, ID: "tail", RunID: "message-35", Kind: "assistant", Status: "completed", Text: strings.Repeat("Background output.\n\n", 40)})
+				snap.Runs = queue
+				s.useSnapshot(s.selected, snap)
+			}
+			tt.Frame()
+			tt.Advance(time.Second)
+			tt.SetSize(1120, 740)
+			s.onWindowRestored()
+			tt.SetWindowHidden(false)
+			assertPosition("first visible frame", !tc.readHistory)
+			tt.SetWindowActive(true)
+			for i := 0; i < 20; i++ {
+				tt.Advance(16 * time.Millisecond)
+				assertPosition("restored", !tc.readHistory)
+			}
+			if tc.readHistory {
+				if err := tt.Click(fmt.Sprintf("%s · %d %s", s.tr("Scroll to bottom"), len(queue), s.tr("queued short"))); err != nil {
+					t.Fatal(err)
+				}
+				settleTesterFrames(tt, time.Second)
+				assertPosition("jumped to latest", true)
+			}
+		})
+	}
+}
+
 func TestFollowSkipsDraftEventsAndReadsTheNextOutput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

@@ -332,13 +332,9 @@ func (s *desktop) renderTopbarBranchControl(
 			})
 
 			// Search / filter / create branch input
-			searchBg := p.Surface
 			searchPill := ui.Row(c.Key("topbar-branch-search-pill")).FillWidth().Height(30).
-				Padding(0, 8).Gap(6).Radius(radiusControl).AlignItems(ui.Center).
-				Background(searchBg).Border(1, p.BorderSubtle).Transition(p.Transition)
-			if searchPill.FocusWithin() {
-				searchPill.Background(p.SurfaceRaised).BorderColor(p.Accent.Alpha(0.65))
-			}
+				Padding(0, 8).Gap(6).AlignItems(ui.Center)
+			styleGlassField(searchPill, p, false)
 			searchPill.Children(func() {
 				ui.Icon(c, kubai.Search()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
 				in := glassTextInput(c.Key("topbar-branch-search"), p, &s.topBranch.search).

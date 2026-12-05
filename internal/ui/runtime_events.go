@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -9,7 +10,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/field"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -1205,7 +1205,7 @@ func (s *desktop) renderHookInspectorPopover(
 			})
 
 			// Grouped lifecycle stage list (4 concise stage rows instead of 16 raw spam rows)
-			ui.Scroll(c.Key(key + "/list")).MaxHeight(min(300, max(120, height-100))).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
+			ui.Scroll(c.Key(key+"/list")).MaxHeight(min(300, max(120, height-100))).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
 				ui.Column(c).FillWidth().Padding(6, scrollbarGutter, 8, 8).Gap(4).Children(func() {
 					for _, st := range stages {
 						dotCol := p.OkText
@@ -1367,26 +1367,31 @@ func parseAsyncUserInputEvent(e domain.Entry) ([]userInputQuestion, bool) {
 // pendingAsyncUserInputEntries returns unanswered non-blocking async questions
 // emitted after the latest user/steer message that have not been skipped locally.
 func pendingAsyncUserInputEntries(v *sessionView) []domain.Entry {
-	if v == nil || len(v.history) == 0 {
+	if v == nil {
 		return nil
 	}
-	var rev []domain.Entry
-	for i := len(v.history) - 1; i >= 0; i-- {
-		e := v.history[i]
-		if e.Kind == "input" || e.Kind == "user" || e.Kind == "steer" {
-			break
-		}
-		if _, ok := parseAsyncUserInputEvent(e); ok {
-			if v.dismissedAsyncAsks != nil && v.dismissedAsyncAsks[e.ID] {
-				continue
+	if v.asyncAsksRevision == 0 || v.asyncAsksHistoryLen != len(v.history) ||
+		(v.asyncAsksRevision != v.historyRevision && !v.onlyStreamContentChangedSince(v.asyncAsksRevision)) {
+		v.asyncAsks = nil
+		for i := len(v.history) - 1; i >= 0; i-- {
+			e := &v.history[i]
+			if e.Kind == "input" || e.Kind == "user" || e.Kind == "steer" {
+				break
 			}
-			rev = append(rev, e)
+			if e.Kind == "event" {
+				if _, ok := parseAsyncUserInputEvent(*e); ok {
+					v.asyncAsks = append(v.asyncAsks, *e)
+				}
+			}
 		}
+		slices.Reverse(v.asyncAsks)
 	}
-	for l, r := 0, len(rev)-1; l < r; l, r = l+1, r-1 {
-		rev[l], rev[r] = rev[r], rev[l]
+	v.asyncAsksRevision = v.historyRevision
+	v.asyncAsksHistoryLen = len(v.history)
+	if len(v.dismissedAsyncAsks) > 0 {
+		v.asyncAsks = slices.DeleteFunc(v.asyncAsks, func(e domain.Entry) bool { return v.dismissedAsyncAsks[e.ID] })
 	}
-	return rev
+	return v.asyncAsks
 }
 
 func formatUserInputAnswersText(questions []userInputQuestion, ans map[string][]string) string {
@@ -1465,331 +1470,6 @@ func (s *desktop) asyncUserInputCard(c *ui.Context, p palette, t domain.Thread, 
 		if reply != "" {
 			s.sendAsyncAskAnswer(t.ID, activeRun.ID, hasActive, reply)
 		}
-	})
-}
-
-func (s *desktop) renderUserInputCard(
-	c *ui.Context,
-	p palette,
-	cardID string,
-	questions []userInputQuestion,
-	fallbackSummary string,
-	expiresAt time.Time,
-	nonBlocking bool,
-	onDecline func(),
-	onSubmitAnswers func(map[string][]string),
-) {
-	cardRad := float32(12)
-	cardBg := p.SurfaceRaised
-	cardBd := p.Accent.Alpha(0.38)
-	if p.Nebula {
-		cardRad = 14
-		cardBg = p.Surface
-		cardBd = p.Accent.Alpha(0.45)
-	}
-	card := ui.Column(c.Key("user-input-"+cardID)).FillWidth().Padding(14, 16).Radius(cardRad).Gap(10).
-		Background(cardBg).Border(1, cardBd)
-	if !p.Dark {
-		card.Shadow(0, 4, 16, 0, p.Shadow)
-	}
-	draft := ui.Local(card, "draft", func() userInputDraftState {
-		return userInputDraftState{
-			selected: make(map[string]string, len(questions)),
-			multi:    make(map[string]map[string]bool, len(questions)),
-			custom:   make(map[string]string, len(questions)),
-		}
-	})
-	if draft.selected == nil {
-		draft.selected = make(map[string]string, len(questions))
-	}
-	if draft.multi == nil {
-		draft.multi = make(map[string]map[string]bool, len(questions))
-	}
-	if draft.custom == nil {
-		draft.custom = make(map[string]string, len(questions))
-	}
-
-	totalQ := len(questions)
-	if totalQ > 0 {
-		if draft.step < 0 {
-			draft.step = 0
-		} else if draft.step >= totalQ {
-			draft.step = totalQ - 1
-		}
-	} else {
-		draft.step = 0
-	}
-
-	answeredCount := 0
-	for qi, q := range questions {
-		if draft.hasAnswer(userInputQuestionID(q, qi), q.isMulti()) {
-			answeredCount++
-		}
-	}
-
-	isMultiQ := totalQ > 1
-	isLast := totalQ <= 1 || draft.step >= totalQ-1
-	curAnswered := totalQ == 0
-	if totalQ > 0 {
-		curQ := questions[draft.step]
-		curAnswered = draft.hasAnswer(userInputQuestionID(curQ, draft.step), curQ.isMulti())
-	}
-
-	card.Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, kubai.CircleHelp()).FontSize(16).TextColor(p.Accent).Shrink(0)
-			hdrTitle := s.tr("Input requested")
-			if nonBlocking {
-				hdrTitle = s.tr("Async question")
-			}
-			ui.Text(c, hdrTitle).FontSize(13.5).FontWeight(640).TextColor(p.Text)
-			if isMultiQ {
-				display.Tag(c, fmt.Sprintf("%d / %d", draft.step+1, totalQ), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
-				ui.Text(c, "· "+fmt.Sprintf(s.tr("%d / %d answered"), answeredCount, totalQ)).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle)
-			} else if nonBlocking {
-				display.Tag(c, s.tr("Non-blocking"), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
-			} else {
-				display.Tag(c, s.tr("Question"), display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
-			}
-			ui.Spacer(c)
-			if !expiresAt.IsZero() {
-				ui.Text(c, expiresAt.Local().Format("15:04:05")).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
-			}
-		})
-		if nonBlocking {
-			ui.Text(c, s.tr("Agent keeps running in the background — reply anytime or skip.")).
-				FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-		}
-
-		if isMultiQ {
-			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-				for si, sq := range questions {
-					stepIdx := si
-					sqID := userInputQuestionID(sq, si)
-					stepAnswered := draft.hasAnswer(sqID, sq.isMulti())
-					isCur := si == draft.step
-					trackCol := p.Border
-					if !p.Dark {
-						trackCol = p.BorderSubtle
-					}
-					if isCur {
-						trackCol = p.Accent
-					} else if stepAnswered {
-						trackCol = p.Accent.Alpha(0.45)
-					}
-					seg := ui.ButtonBase(c.Key(fmt.Sprintf("step-%s-%d", cardID, si))).
-						Label(fmt.Sprintf(s.tr("Question %d"), si+1)).
-						Grow(1).Height(12).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					if !isCur && seg.Hovered() {
-						trackCol = p.Accent.Alpha(0.72)
-					}
-					seg.Children(func() {
-						ui.Box(c).FillWidth().Height(4).Radius(2).Background(trackCol).Transition(p.Transition)
-					}).OnClick(func() {
-						draft.step = stepIdx
-					})
-				}
-			})
-		}
-
-		if totalQ == 0 {
-			ui.Text(c, fallbackSummary).FontSize(12.5).TextColor(p.TextMuted).Selectable()
-		} else {
-			qi := draft.step
-			q := questions[qi]
-			qid := userInputQuestionID(q, qi)
-			isMulti := q.isMulti()
-			ui.Column(c.Key(fmt.Sprintf("uiq-%s-%d", cardID, qi))).FillWidth().Gap(6).Children(func() {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					if q.Header != "" {
-						ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-							Background(p.AccentSurface).Children(func() {
-							ui.Text(c, q.Header).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
-						})
-					}
-					if isMulti {
-						ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-							Background(p.SurfaceHover).Border(1, p.BorderSubtle).Children(func() {
-							ui.Text(c, s.tr("Multi-select")).FontSize(10).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-						})
-					}
-					ui.Text(c, q.Question).FontSize(12.5).FontWeight(560).LineHeight(1.4).TextColor(p.Text).MinWidth(0).Grow(1)
-				})
-
-				if len(q.Options) > 0 {
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						for oi, opt := range q.Options {
-							optLbl := opt.Label
-							isSel := false
-							if isMulti {
-								isSel = draft.multi[qid][optLbl]
-							} else {
-								isSel = draft.selected[qid] == optLbl
-							}
-							bg := p.Surface
-							bd := p.Border
-							if !p.Nebula {
-								bg = p.Canvas
-								bd = p.BorderSubtle
-							}
-							if isSel {
-								bg = p.Accent.Alpha(0.09)
-								bd = p.Accent.Alpha(0.55)
-							}
-							btn := ui.ButtonBase(c.Key(fmt.Sprintf("opt-%s-%d-%d", cardID, qi, oi))).Label(optLbl).
-								FillWidth().Padding(9, 11).Gap(9).Radius(10).AlignItems(ui.Center).Justify(ui.Start).
-								Background(bg).Border(1, bd).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if !isSel && btn.Hovered() {
-								btn.Background(p.SurfaceHover)
-							}
-							btn.Children(func() {
-								if isMulti {
-									if isSel {
-										ui.Box(c).Size(15, 15).Radius(4.5).Center().Shrink(0).
-											Background(p.Accent).Border(1.5, p.Accent).Children(func() {
-											ui.Icon(c, kubai.Check()).FontSize(10).TextColor(p.AccentFg)
-										})
-									} else {
-										ui.Box(c).Size(15, 15).Radius(4.5).Shrink(0).Border(1.5, p.BorderStrong)
-									}
-								} else if isSel {
-									ui.Box(c).Size(15, 15).Radius(7.5).Center().Shrink(0).
-										Background(p.Accent.Alpha(0.22)).Border(1.5, p.Accent).Children(func() {
-										ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(p.Accent)
-									})
-								} else {
-									ui.Box(c).Size(15, 15).Radius(7.5).Shrink(0).Border(1.5, p.BorderStrong)
-								}
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									ui.Text(c, optLbl).FontSize(12.5).FontWeight(540).LineHeight(1.35).TextColor(p.Text).MaxLines(2).Ellipsis("…")
-									if opt.Description != "" {
-										ui.Text(c, opt.Description).FontSize(11.5).LineHeight(1.35).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
-									}
-								})
-							}).OnClick(func() {
-								if isMulti {
-									if draft.multi[qid] == nil {
-										draft.multi[qid] = make(map[string]bool, len(q.Options))
-									}
-									if draft.multi[qid][optLbl] {
-										delete(draft.multi[qid], optLbl)
-									} else {
-										draft.multi[qid][optLbl] = true
-									}
-								} else {
-									draft.selected[qid] = optLbl
-									draft.custom[qid] = ""
-								}
-							})
-						}
-					})
-				}
-
-				if q.IsOther || len(q.Options) == 0 {
-					val := draft.custom[qid]
-					ph := s.tr("Type your answer…")
-					if len(q.Options) > 0 {
-						ph = s.tr("Or type a custom answer…")
-					}
-					if q.IsSecret {
-						field.InputPassword(c.Key(fmt.Sprintf("in-%s-%d", cardID, qi)), &val, field.InputProps{
-							Placeholder: ph,
-							Size:        ltheme.Small,
-						}).FillWidth()
-					} else {
-						glassFieldInput(c.Key(fmt.Sprintf("in-%s-%d", cardID, qi)), p, &val, field.InputProps{
-							Placeholder: ph,
-							Size:        ltheme.Small,
-						}).FillWidth()
-					}
-					if val != draft.custom[qid] {
-						draft.custom[qid] = val
-						if !isMulti && strings.TrimSpace(val) != "" {
-							draft.selected[qid] = ""
-						}
-					}
-				}
-			})
-		}
-
-		// Require the active question to be answered before advancing to the next
-		// question or submitting on the final question.
-		canNext := !isLast && curAnswered
-		canSubmit := totalQ == 0 || (curAnswered && answeredCount > 0)
-
-		footer := ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center)
-		if !isMultiQ {
-			footer.Justify(ui.End)
-		}
-		footer.Children(func() {
-			onPrev := func() {
-				if draft.step > 0 {
-					draft.step--
-				}
-			}
-			onNext := func() {
-				if !canNext {
-					return
-				}
-				if draft.step < totalQ-1 {
-					draft.step++
-				}
-			}
-			onSubmit := func() {
-				if !canSubmit {
-					return
-				}
-				if onSubmitAnswers != nil {
-					onSubmitAnswers(buildUserInputAnswers(questions, draft))
-				}
-			}
-
-			if p.Nebula {
-				nebulaSecondaryButton(c, p, cardID+"/decline", s.tr("Skip"), nil, 28, false, onDecline)
-				if isMultiQ {
-					ui.Spacer(c)
-					if draft.step > 0 {
-						nebulaSecondaryButton(c, p, cardID+"/prev", s.tr("Previous"), kubai.ChevronLeft(), 28, false, onPrev)
-					}
-				}
-				if !isLast {
-					nebulaGradientButton(c, p, cardID+"/next", s.tr("Next"), kubai.ChevronRight(), 28, !canNext, onNext)
-				} else {
-					nebulaGradientButton(c, p, cardID+"/submit", s.tr("Submit answer"), kubai.SendHorizontal(), 28, !canSubmit, onSubmit)
-				}
-			} else {
-				lobeBtn(c, p, cardID+"/decline", s.tr("Skip"), btnOpts{
-					Variant: action.Default,
-					Size:    ltheme.Small,
-					Icon:    kubai.X(),
-				}).OnClick(onDecline)
-				if isMultiQ {
-					ui.Spacer(c)
-					if draft.step > 0 {
-						lobeBtn(c, p, cardID+"/prev", s.tr("Previous"), btnOpts{
-							Variant: action.Default,
-							Size:    ltheme.Small,
-							Icon:    kubai.ChevronLeft(),
-						}).OnClick(onPrev)
-					}
-				}
-				if !isLast {
-					lobeBtn(c, p, cardID+"/next", s.tr("Next"), btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Small,
-						Icon:     kubai.ChevronRight(),
-						Disabled: !canNext,
-					}).OnClick(onNext)
-				} else {
-					lobeBtn(c, p, cardID+"/submit", s.tr("Submit answer"), btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Small,
-						Icon:     kubai.Check(),
-						Disabled: !canSubmit,
-					}).OnClick(onSubmit)
-				}
-			}
-		})
 	})
 }
 

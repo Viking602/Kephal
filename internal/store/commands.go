@@ -653,8 +653,8 @@ func saveRun(tx *sql.Tx, r domain.Run) error {
 }
 
 func saveEntry(tx *sql.Tx, thread string, e domain.Entry) error {
-	return put(tx, e, `INSERT INTO timeline(id,thread_id,seq,data) VALUES(?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET data=excluded.data`, e.ID, thread, e.Seq)
+	return put(tx, e, `INSERT INTO timeline(id,thread_id,seq,run_id,data) VALUES(?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,data=excluded.data`, e.ID, thread, e.Seq, e.RunID)
 }
 
 func (c *Command) Enqueue(threadID, input, kind string, clearDraft bool) (domain.Run, error) {

@@ -180,6 +180,10 @@ const (
 	radiusCard    float32 = 12 // L1: Settings section groups, model cards, provider hero cards, changed-files card
 	radiusControl float32 = 8  // L2: Buttons, search/text inputs, nav/session rows, filter/theme chips, preview tiles
 	radiusBadge   float32 = 6  // L3: 24x24 capability icon tiles, compact footer chips, micro badges
+	radiusPill    float32 = 999
+
+	shellBorderInset float32 = 1
+	radiusShellInner         = radiusShell - shellBorderInset
 
 	// Global scrollbar geometry (DIPs): a slender 4px pill centered inside an 8px hit track.
 	// While dragged, MyGo widens the thumb by +2px toward content (staying within the 8px track).
@@ -400,9 +404,9 @@ func lobeTokensFrom(p palette) ltheme.Tokens {
 	tk.ErrorFillTertiary = p.DangerSurface
 	tk.ErrorFillQuaternary = p.Danger.Alpha(0.08)
 
-	tk.BorderRadius = 8
-	tk.BorderRadiusLG = 12
-	tk.BorderRadiusSM = 6
+	tk.BorderRadius = radiusControl
+	tk.BorderRadiusLG = radiusCard
+	tk.BorderRadiusSM = radiusBadge
 	tk.BorderRadiusXS = 4
 	return tk
 }
@@ -1082,7 +1086,7 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			Angle: 135,
 		}, radius)
 		// Top-left violet glow (#6D28D9 @ 33%)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.0},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
@@ -1091,7 +1095,7 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			},
 		}, radius)
 		// Bottom-right cyan glow (#0891B2 @ 33%)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 1.0, Y: 1.0},
 			Radius: max(r.W*0.52, 460),
 			Stops: []ui.GradientStop{
@@ -1100,7 +1104,7 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			},
 		}, radius)
 		// Upper-center-right magenta glow (#DB2777 @ 20%)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.62, Y: 0.30},
 			Radius: max(r.W*0.36, 340),
 			Stops: []ui.GradientStop{
@@ -1116,7 +1120,7 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 		To:    ui.Hex("#EEF5FB"),
 		Angle: 135,
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.08, Y: 0.0},
 		Radius: max(r.W*0.48, 420),
 		Stops: []ui.GradientStop{
@@ -1124,7 +1128,7 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.62},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 1.0, Y: 1.0},
 		Radius: max(r.W*0.52, 460),
 		Stops: []ui.GradientStop{
@@ -1132,7 +1136,7 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.62},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.62, Y: 0.30},
 		Radius: max(r.W*0.36, 340),
 		Stops: []ui.GradientStop{
@@ -1337,6 +1341,31 @@ func resolveAtelierChrome(p palette) atelierChrome {
 	}
 }
 
+// Leave the gradient in its original coordinate system. Beyond its final
+// transparent stop no pixel can change, even when the underlying glass moves.
+func fillAmbientGradient(pt *ui.Painter, r ui.Rect, g ui.RadialGradient, corner float32) {
+	if len(g.Stops) > 0 && g.Radius > 0 && r.W*r.H >= 256*256 {
+		last := g.Stops[len(g.Stops)-1]
+		if last.Color.A == 0 && last.At > 0 {
+			center := g.Center
+			if center == (ui.Point{}) {
+				center = ui.Point{X: 0.5, Y: 0.5}
+			}
+			// The painter snaps its gradient rectangle to device pixels.
+			reach := g.Radius*last.At + 2/max(pt.Scale(), 0.01)
+			cx, cy := r.X+r.W*center.X, r.Y+r.H*center.Y
+			clip := ui.Rect{X: cx - reach, Y: cy - reach, W: 2 * reach, H: 2 * reach}
+			w := min(r.X+r.W, cx+reach) - max(r.X, cx-reach)
+			h := min(r.Y+r.H, cy+reach) - max(r.Y, cy-reach)
+			if w*h < r.W*r.H*0.75 {
+				pt.Clip(clip, 0, func() { pt.FillRadialGradient(r, g, corner) })
+				return
+			}
+		}
+	}
+	pt.FillRadialGradient(r, g, corner)
+}
+
 // drawThemeBackdropRounded dispatches the atmospheric L0 workbench/modal backdrop for
 // EVERY theme preset (Spring Missive, Nebula Glass, and all tonal coding presets).
 // When a custom or preset wallpaper is active, the wallpaper is composited behind a
@@ -1379,7 +1408,7 @@ func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius fl
 	// Studio directional lighting over brushed anodized aluminum/obsidian so translucent
 	// Liquid Glass panes pick up cohesive luminous depth without any chromatic distraction.
 	if p.Dark {
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.10, Y: 0.03},
 			Radius: max(r.W*0.52, 440),
 			Stops: []ui.GradientStop{
@@ -1387,7 +1416,7 @@ func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius fl
 				{Color: ui.RGBA(255, 255, 255, 0), At: 0.72},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.90, Y: 0.92},
 			Radius: max(r.W*0.48, 400),
 			Stops: []ui.GradientStop{
@@ -1397,7 +1426,7 @@ func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius fl
 		}, radius)
 		return
 	}
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.10, Y: 0.03},
 		Radius: max(r.W*0.56, 480),
 		Stops: []ui.GradientStop{
@@ -1405,7 +1434,7 @@ func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius fl
 			{Color: ui.RGBA(255, 255, 255, 0), At: 0.74},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.88, Y: 0.90},
 		Radius: max(r.W*0.50, 420),
 		Stops: []ui.GradientStop{
@@ -1440,7 +1469,7 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 	}, radius)
 	// 4. Preserved Nebula Glass triple radial aurora glows on top.
 	if p.Dark {
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.0},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
@@ -1448,7 +1477,7 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 				{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.62},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 1.0, Y: 1.0},
 			Radius: max(r.W*0.52, 460),
 			Stops: []ui.GradientStop{
@@ -1456,7 +1485,7 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 				{Color: ui.Hex("#0891B2").Alpha(0), At: 0.62},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.62, Y: 0.30},
 			Radius: max(r.W*0.36, 340),
 			Stops: []ui.GradientStop{
@@ -1466,7 +1495,7 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 		}, radius)
 		return
 	}
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.08, Y: 0.0},
 		Radius: max(r.W*0.48, 420),
 		Stops: []ui.GradientStop{
@@ -1474,7 +1503,7 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 			{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.62},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 1.0, Y: 1.0},
 		Radius: max(r.W*0.52, 460),
 		Stops: []ui.GradientStop{
@@ -1482,7 +1511,7 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 			{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.62},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.62, Y: 0.30},
 		Radius: max(r.W*0.36, 340),
 		Stops: []ui.GradientStop{
@@ -1517,7 +1546,7 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 	}, radius)
 	// 4. Preserved FireFly multi-corner radial glows (and light plaid weave).
 	if p.Dark {
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.02},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
@@ -1525,7 +1554,7 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 				{Color: ui.Hex("#248F83").Alpha(0), At: 0.70},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.58, Y: 1.02},
 			Radius: max(r.W*0.56, 480),
 			Stops: []ui.GradientStop{
@@ -1534,7 +1563,7 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 				{Color: ui.Hex("#6674D4").Alpha(0), At: 0.76},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.92, Y: 0.06},
 			Radius: max(r.W*0.34, 320),
 			Stops: []ui.GradientStop{
@@ -1544,7 +1573,7 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 		}, radius)
 		return
 	}
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.10, Y: 0.02},
 		Radius: max(r.W*0.50, 460),
 		Stops: []ui.GradientStop{
@@ -1552,7 +1581,7 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 			{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.76},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.84, Y: 0.06},
 		Radius: max(r.W*0.40, 380),
 		Stops: []ui.GradientStop{
@@ -1560,7 +1589,7 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 			{Color: ui.Hex("#E5C787").Alpha(0), At: 0.72},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.90, Y: 0.96},
 		Radius: max(r.W*0.56, 520),
 		Stops: []ui.GradientStop{
@@ -1610,7 +1639,7 @@ func drawPresetBackdropRounded(pt *ui.Painter, r ui.Rect, p palette, radius floa
 	if p.Dark {
 		glowAlpha = 0.09
 	}
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.08, Y: 0.02},
 		Radius: max(r.W*0.44, 380),
 		Stops: []ui.GradientStop{
@@ -1618,7 +1647,7 @@ func drawPresetBackdropRounded(pt *ui.Painter, r ui.Rect, p palette, radius floa
 			{Color: p.SendGrad[0].Alpha(0), At: 0.72},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.94, Y: 0.96},
 		Radius: max(r.W*0.46, 400),
 		Stops: []ui.GradientStop{
@@ -1654,7 +1683,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		} else if p.Spring {
 			if p.Dark {
 				pt.Fill(r, ui.Hex("#171E32").Alpha(tintA), radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.94, Y: 0.94},
 					Radius: max(r.W*0.44, 360),
 					Stops: []ui.GradientStop{
@@ -1663,7 +1692,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 						{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
 					},
 				}, radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.38, 300),
 					Stops: []ui.GradientStop{
@@ -1673,7 +1702,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 				}, radius)
 			} else {
 				pt.Fill(r, ui.Hex("#FCFBF8").Alpha(tintA), radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.94, Y: 0.94},
 					Radius: max(r.W*0.48, 420),
 					Stops: []ui.GradientStop{
@@ -1682,7 +1711,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 						{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
 					},
 				}, radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.42, 340),
 					Stops: []ui.GradientStop{
@@ -1694,7 +1723,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		} else if p.Nebula {
 			if p.Dark {
 				pt.Fill(r, ui.RGB(18, 15, 40).Alpha(tintA), radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.92, Y: 0.92},
 					Radius: max(r.W*0.44, 360),
 					Stops: []ui.GradientStop{
@@ -1702,7 +1731,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 						{Color: ui.Hex("#0891B2").Alpha(0), At: 0.72},
 					},
 				}, radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.38, 300),
 					Stops: []ui.GradientStop{
@@ -1712,7 +1741,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 				}, radius)
 			} else {
 				pt.Fill(r, ui.RGB(255, 255, 255).Alpha(tintA), radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.94, Y: 0.94},
 					Radius: max(r.W*0.44, 380),
 					Stops: []ui.GradientStop{
@@ -1720,7 +1749,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 						{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.72},
 					},
 				}, radius)
-				pt.FillRadialGradient(r, ui.RadialGradient{
+				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.38, 320),
 					Stops: []ui.GradientStop{
@@ -1754,7 +1783,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		// Subtle internal studio frost reflection + crisp top-left glass bevel so the main
 		// stage island shares one single translucent quartz-glass material with sidebar & topbar.
 		if p.Dark {
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.48, 360),
 				Stops: []ui.GradientStop{
@@ -1763,7 +1792,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 				},
 			}, radius)
 		} else {
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.52, 400),
 				Stops: []ui.GradientStop{
@@ -1784,7 +1813,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		if p.Dark {
 			tintA = scaleGlassTint(0.82, p.GlassLevel)
 			pt.Fill(r, ui.Hex("#171E32").Alpha(tintA), radius)
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.94, Y: 0.94},
 				Radius: max(r.W*0.44, 360),
 				Stops: []ui.GradientStop{
@@ -1793,7 +1822,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 					{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
 				},
 			}, radius)
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.38, 300),
 				Stops: []ui.GradientStop{
@@ -1803,7 +1832,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 			}, radius)
 		} else {
 			pt.Fill(r, ui.Hex("#FCFBF8").Alpha(tintA), radius)
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.94, Y: 0.94},
 				Radius: max(r.W*0.48, 420),
 				Stops: []ui.GradientStop{
@@ -1812,7 +1841,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 					{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
 				},
 			}, radius)
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.42, 340),
 				Stops: []ui.GradientStop{
@@ -1836,7 +1865,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		if p.Dark {
 			tintA := scaleGlassTint(0.80, p.GlassLevel)
 			pt.Fill(r, ui.RGB(18, 15, 40).Alpha(tintA), radius)
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.92, Y: 0.92},
 				Radius: max(r.W*0.44, 360),
 				Stops: []ui.GradientStop{
@@ -1844,7 +1873,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 					{Color: ui.Hex("#0891B2").Alpha(0), At: 0.72},
 				},
 			}, radius)
-			pt.FillRadialGradient(r, ui.RadialGradient{
+			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.38, 300),
 				Stops: []ui.GradientStop{
@@ -1857,7 +1886,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		}
 		tintA := scaleGlassTint(0.78, p.GlassLevel)
 		pt.Fill(r, ui.RGB(255, 255, 255).Alpha(tintA), radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.94, Y: 0.94},
 			Radius: max(r.W*0.44, 380),
 			Stops: []ui.GradientStop{
@@ -1865,7 +1894,7 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 				{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.72},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.04},
 			Radius: max(r.W*0.38, 320),
 			Stops: []ui.GradientStop{
@@ -1903,7 +1932,7 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 			To:    ui.Hex("#171E35"),
 			Angle: 145,
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.02},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
@@ -1911,7 +1940,7 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 				{Color: ui.Hex("#248F83").Alpha(0), At: 0.70},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.58, Y: 1.02},
 			Radius: max(r.W*0.56, 480),
 			Stops: []ui.GradientStop{
@@ -1920,7 +1949,7 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 				{Color: ui.Hex("#6674D4").Alpha(0), At: 0.76},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.92, Y: 0.06},
 			Radius: max(r.W*0.34, 320),
 			Stops: []ui.GradientStop{
@@ -1937,7 +1966,7 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 			Angle: 145,
 		}, radius)
 		// Wide top-left crystal-mint morning glow (broad feather avoids localized muddy patch)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.10, Y: 0.02},
 			Radius: max(r.W*0.50, 460),
 			Stops: []ui.GradientStop{
@@ -1946,7 +1975,7 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 			},
 		}, radius)
 		// Upper-right warm champagne-gold sunlight wash balancing top luminance left-to-right
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.84, Y: 0.06},
 			Radius: max(r.W*0.40, 380),
 			Stops: []ui.GradientStop{
@@ -1955,7 +1984,7 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 			},
 		}, radius)
 		// Bottom-right Firefly iris-periwinkle & peach-rose starlight horizon
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.90, Y: 0.96},
 			Radius: max(r.W*0.56, 520),
 			Stops: []ui.GradientStop{
@@ -1988,7 +2017,7 @@ func drawSpringIslandBg(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
 	}
 	if dark {
 		pt.Fill(r, ui.Hex("#171E32"), radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.94, Y: 0.94},
 			Radius: max(r.W*0.44, 360),
 			Stops: []ui.GradientStop{
@@ -1997,7 +2026,7 @@ func drawSpringIslandBg(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
 				{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
 			},
 		}, radius)
-		pt.FillRadialGradient(r, ui.RadialGradient{
+		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.04},
 			Radius: max(r.W*0.38, 300),
 			Stops: []ui.GradientStop{
@@ -2008,7 +2037,7 @@ func drawSpringIslandBg(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
 		return
 	}
 	pt.Fill(r, ui.Hex("#FCFBF8"), radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.94, Y: 0.94},
 		Radius: max(r.W*0.48, 420),
 		Stops: []ui.GradientStop{
@@ -2017,7 +2046,7 @@ func drawSpringIslandBg(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
 			{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
 		},
 	}, radius)
-	pt.FillRadialGradient(r, ui.RadialGradient{
+	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.08, Y: 0.04},
 		Radius: max(r.W*0.42, 340),
 		Stops: []ui.GradientStop{

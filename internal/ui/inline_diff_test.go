@@ -12,6 +12,33 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestAGYWritePreviewShowsFullCountAndOnlyKnownFilenames(t *testing.T) {
+	s := demoDesktop()
+	entry := domain.Entry{ID: "agy-preview", Kind: "tool", Title: "write_file", Status: "completed",
+		Text: `{"Content":"first\nsecond\n","Path":"C:/repo/theme.go","_kephal_write_lines":1969}`}
+	pt := s.classifyToolEntry(entry)
+	diff := getCachedInlineDiff([]domain.Entry{entry}, pt.FileKey)
+	if pt.Object != "theme.go" || pt.Added != 1969 || len(diff) != 1 || diff[0].FileName != "theme.go" || diff[0].Added != 1969 || len(diff[0].Lines) != 2 {
+		t.Fatalf("write summary %q +%d, diff %+v", pt.Object, pt.Added, diff)
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		s.renderCodexStepSummary(c, resolvePalette("system", false, c.Preferences()), "write", pt, 1, false, 0, true)
+	}, 420, 50)
+	tt.Frame()
+	if !tt.HasText("已编辑 theme.go") || !tt.HasText("+1969") {
+		t.Fatalf("write row: %v", tt.Texts())
+	}
+	entry.Text = `{"Content":"first\nsecond` + domain.TruncatedOutputSuffix
+	pt = s.classifyToolEntry(entry)
+	tt.Frame()
+	if !tt.HasText("已编辑（文件名未记录）") || tt.HasText("已编辑 文件") || singleEditRowFileKey(pt) != "" || pt.Added != 0 {
+		t.Fatalf("unidentified write has a filename or partial line count: %v", tt.Texts())
+	}
+	if path := retainedEditPath(`{"nested":{"Path":"another.go"},"Path":"unfinished` + domain.TruncatedOutputSuffix); path != "" {
+		t.Fatalf("incomplete filename reported as %q", path)
+	}
+}
+
 func TestMultiFileEditUsesIndependentFileRows(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "zh-Hans"

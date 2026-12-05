@@ -971,7 +971,7 @@ func liquidPopover(
 		}
 		panelFocusWithin = panel.FocusWithin()
 		pressedOutside = panel.PressedOutside()
-		panel.Padding(8).Radius(16).
+		panel.Padding(8).Radius(radiusShell).
 			Material(liquidDropdownMaterial(p, bypass)).
 			Border(1, liquidGlassBorder(p)).
 			Shadow(0, 16, 40, 0, liquidGlassShadow(p)).
@@ -985,12 +985,17 @@ func styleLiquidMenuPanel(panel ui.Element, p palette, bypass bool) {
 	styleLiquidMenuPanelDir(panel, p, motion.Bottom, bypass)
 }
 
+const (
+	liquidMenuPadding float32 = 5
+	radiusMenuRow             = radiusShellInner - liquidMenuPadding
+)
+
 func styleLiquidMenuPanelDir(panel ui.Element, p palette, dir motion.Side, bypass bool) {
 	rm := p.ReduceMotion
 	instant := bypass || p.Transition.Duration < 0
-	panel.MinWidth(188).Padding(5).Radius(14).
+	panel.MinWidth(188).Padding(liquidMenuPadding).Radius(radiusShell).
 		Material(liquidDropdownMaterial(p, bypass)).
-		Border(1, liquidGlassBorder(p)).
+		Border(shellBorderInset, liquidGlassBorder(p)).
 		Shadow(0, 16, 40, 0, liquidGlassShadow(p)).
 		Clip().TextColor(p.Text).Transition(panelCornerOpenTransition(dir, rm, instant))
 }
@@ -1014,6 +1019,21 @@ func styleGlassOptionRow(row ui.Element, p palette, selected, hovered bool) {
 			}
 			row.Shadow(0, 1, 6, 0, sh)
 		}
+	}
+}
+
+// File rows in the conversation and workspace use the same glass surface.
+func styleFileListAction(row ui.Element, p palette) {
+	row.Border(1, ui.Transparent).Transition(p.Transition)
+	focused := row.FocusVisible()
+	switch {
+	case row.Pressed():
+		row.Background(settingsGlassActivePillBg(p)).BorderColor(p.Accent.Alpha(0.32))
+	case row.Hovered() || focused:
+		row.Background(settingsGlassHoverBg(p)).BorderColor(settingsGlassHoverBorder(p))
+	}
+	if focused {
+		row.BorderColor(p.Focus)
 	}
 }
 
@@ -1045,7 +1065,7 @@ func liquidModalDialog(
 	ui.DialogBase(c.Key(key), open, func(backdrop, panel ui.Element) {
 		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).Justify(ui.Center).AlignItems(ui.Center).Padding(24).
 			Transition(backdropTr)
-		panel.Width(width).MaxWidth(width).Radius(16).
+		panel.Width(width).MaxWidth(width).Radius(radiusShell).
 			Material(liquidDialogMaterial(p, bypass)).
 			Border(1, liquidGlassBorder(p)).
 			Shadow(0, 28, 72, 0, liquidGlassShadow(p)).
@@ -1055,7 +1075,7 @@ func liquidModalDialog(
 					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 					ui.Text(c, title).FontSize(14.5).FontWeight(650).TextColor(p.Text).Grow(1).SingleLine()
 					xBtn := ui.ButtonBase(c.Key(key+"-close")).Label(closeLabel).
-						Size(26, 26).Radius(8).Center().Border(1, ui.Transparent).
+						Size(26, 26).Radius(radiusControl).Center().Border(1, ui.Transparent).
 						Cursor(ui.CursorPointer).Transition(p.Transition)
 					if xBtn.Hovered() {
 						xBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
@@ -1076,7 +1096,7 @@ func renderLiquidMenuItem(c *ui.Context, row ui.Element, it overlay.MenuItem, p 
 
 func renderLiquidMenuItemWithHighlight(c *ui.Context, row ui.Element, it overlay.MenuItem, p palette, highlightOwned *bool) bool {
 	row.Label(it.Label).
-		FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(9).
+		FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(radiusMenuRow).
 		AlignItems(ui.Center).Justify(ui.Start).Disabled(it.Disabled).
 		Border(1, ui.Transparent).Transition(p.Transition)
 	active := !it.Disabled && (row.Hovered() || row.Focused() || row.Highlighted())
@@ -1110,7 +1130,7 @@ func renderLiquidMenuItemWithHighlight(c *ui.Context, row ui.Element, it overlay
 			} else {
 				dangerMix := boolToF32(it.Danger)
 				paintElasticPillFallback(row, highlightOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-					paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+					paintLiquidMenuHighlight(pt, p, pr, radiusMenuRow, dangerMix, alpha)
 				})
 			}
 		}
@@ -1215,12 +1235,12 @@ func liquidDropdownMenu(
 				}
 			})
 			snap := attachSlidingMenuHighlight(list, key+"-menu-hl", activeKey, hlItems, menuHighlightOpts{
-				Radius:            9,
+				Radius:            radiusMenuRow,
 				KeyboardTriggered: kbdHighlight,
 				ReduceMotion:      rm,
 				Instant:           instant,
 			}, func(pt *ui.Painter, pr ui.Rect, dangerMix, _, alpha float32) {
-				paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+				paintLiquidMenuHighlight(pt, p, pr, radiusMenuRow, dangerMix, alpha)
 			})
 			hlOwned = snap.Active
 		})
@@ -1289,12 +1309,12 @@ func liquidContextMenu(
 				}
 			})
 			snap := attachSlidingMenuHighlight(list, "liquid-ctx-hl", activeKey, hlItems, menuHighlightOpts{
-				Radius:            9,
+				Radius:            radiusMenuRow,
 				KeyboardTriggered: kbdHighlight,
 				ReduceMotion:      rm,
 				Instant:           instant,
 			}, func(pt *ui.Painter, pr ui.Rect, dangerMix, _, alpha float32) {
-				paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+				paintLiquidMenuHighlight(pt, p, pr, radiusMenuRow, dangerMix, alpha)
 			})
 			hlOwned = snap.Active
 		})
@@ -1457,7 +1477,7 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 			pill := ui.Row(c.Key(key+"/sel-pill")).
 				AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).
 				KeepFocus().AttachedOrigin().AlignItems(ui.Center).
-				Height(34).Padding(3).Radius(12).
+				Height(34).Padding(3).Radius(radiusCard).
 				Material(liquidPopoverMaterial(p, s.themeWave.active)).
 				Border(1, liquidGlassBorder(p)).
 				Shadow(0, 6, 20, 0, liquidGlassShadow(p)).
@@ -1465,7 +1485,7 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 			pill.Children(func() {
 				addLbl := s.tr("Add to conversation")
 				addBtn := ui.ButtonBase(c.Key(key+"/sel-pill-add")).KeepFocus().Label(addLbl).
-					Height(28).Padding(0, 11).Radius(9).AlignItems(ui.Center).
+					Height(28).Padding(0, 11).Radius(radiusControl).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Transition(p.Transition)
 				if addBtn.Hovered() {
 					addBtn.Background(settingsGlassHoverBg(p))
@@ -1481,7 +1501,7 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 
 				copyLbl := s.tr("Copy")
 				copyBtn := ui.ButtonBase(c.Key(key+"/sel-pill-copy")).KeepFocus().Label(copyLbl).
-					Height(28).Padding(0, 11).Radius(9).AlignItems(ui.Center).
+					Height(28).Padding(0, 11).Radius(radiusControl).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Transition(p.Transition)
 				if copyBtn.Hovered() {
 					copyBtn.Background(settingsGlassHoverBg(p))
@@ -1600,11 +1620,11 @@ func (s *desktop) attachSelectionContextMenu(c *ui.Context, p palette, host ui.E
 				}
 			})
 			snap := attachSlidingMenuHighlight(list, key+"/sel-menu-hl", activeKey, hlItems, menuHighlightOpts{
-				Radius:       9,
+				Radius:       radiusMenuRow,
 				ReduceMotion: rm,
 				Instant:      instant,
 			}, func(pt *ui.Painter, pr ui.Rect, dangerMix, _, alpha float32) {
-				paintLiquidMenuHighlight(pt, p, pr, 9, dangerMix, alpha)
+				paintLiquidMenuHighlight(pt, p, pr, radiusMenuRow, dangerMix, alpha)
 			})
 			hlOwned = snap.Active
 		})

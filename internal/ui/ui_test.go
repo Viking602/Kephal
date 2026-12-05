@@ -758,6 +758,66 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 	})
 }
 
+func TestComposerRunningActionGestures(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace, s.prefs.ShowChecks = false, false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs[0].State = domain.Running
+	v := s.session(s.selected)
+	v.draft = "先检查目录选择器"
+	tt := ui.NewTester(s.view, 1120, 740)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	button := func(label string) ui.Rect {
+		t.Helper()
+		info, ok := tt.AccessByRole(ui.RoleButton, s.tr(label))
+		if !ok || info.Disabled {
+			t.Fatalf("missing enabled %q button", label)
+		}
+		return info.Bounds
+	}
+	steer, stop, queue := button("Steer now"), button("Stop generation"), button("Queue message")
+	if stop.X-(steer.X+steer.W) < 7 || queue.X-(stop.X+stop.W) < 7 {
+		t.Fatalf("running actions are too close: steer=%v stop=%v queue=%v", steer, stop, queue)
+	}
+	saveShotIfRequested(t, "composer-running-actions", tt.Image())
+	x, y := steer.X+6, steer.Y+steer.H/2
+	tt.Press(x, y)
+	tt.Release(x+18, y)
+	if v.draft == "" {
+		t.Fatal("drag inside Steer consumed the draft")
+	}
+	tt.ClickAt(x+18, y)
+	if v.draft != "" || len(v.history) == 0 || v.history[len(v.history)-1].Kind != "steer" {
+		t.Fatal("single click did not steer the active run")
+	}
+	v.draft = "加入队列"
+	tt.Frame()
+	queue = button("Queue message")
+	x, y = queue.X+queue.W/2, queue.Y+queue.H/2
+	tt.ClickAt(x, y)
+	if v.draft != "" || s.snapshot.Runs[0].State != domain.Queued {
+		t.Fatal("single click did not queue the draft")
+	}
+	stop = button("Stop generation")
+	if x < stop.X || x > stop.X+stop.W || y < stop.Y || y > stop.Y+stop.H {
+		t.Fatalf("expected Stop in the former Queue slot, got %v for %v", stop, queue)
+	}
+	s.lastPrefs = clonePrefs(s.prefs)
+	v.timelineLoaded = true
+	s.writes = make(chan func(context.Context), 4)
+	tt.ClickAt(x, y)
+	if len(s.writes) != 0 {
+		t.Fatal("second click passed through Queue to Stop")
+	}
+	tt.Advance(time.Second)
+	tt.ClickAt(x, y)
+	if len(s.writes) != 1 {
+		t.Fatal("a separate click on Stop should cancel the run")
+	}
+}
+
 func TestUIInteractions(t *testing.T) {
 	s := demoDesktop()
 	s.snapshot.Approvals = nil
@@ -1065,8 +1125,10 @@ func TestUIInteractions(t *testing.T) {
 	}
 	// Seed cached folder entries so UI test clicks deterministically without external disk assumptions
 	s.picker.pathInput = "D:/code"
-	s.picker.visibleDirs = []dirRowItem{{name: "code", fullPath: "D:/code"}}
-	s.picker.exactDirValid = true
+	s.putDirCache(cacheKeyForDir(filepath.FromSlash("D:/")), &cachedDirListing{
+		entries: []cachedDirEntry{{name: "code", lowerName: "code"}}, fetchedAt: time.Now(),
+	})
+	s.refreshDirBrowser(false)
 	tt.Frame()
 	if err := tt.Click("code"); err != nil {
 		t.Fatalf("click directory row to drill in: %v", err)
@@ -3738,7 +3800,7 @@ func TestCodexNonBlockingAskUIAndSteerSubmission(t *testing.T) {
 		t.Fatal("non-blocking item/tool/requestUserInput must not mark threadHasPendingApproval=true")
 	}
 	selThread, _ := s.thread(s.selected)
-	nowInfo := s.deriveNowLineInfo(selThread, s.snapshot.Runs[0], v.history, now)
+	nowInfo := s.deriveNowLineInfo(selThread, s.snapshot.Runs[0], v, now)
 	if nowInfo.kind == nowKindWait {
 		t.Fatalf("non-blocking ask must not hijack NowLine into waiting state: %+v", nowInfo)
 	}

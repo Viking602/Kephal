@@ -197,7 +197,7 @@ func (s *desktop) settingsExclusiveLoginProviderDetail(c *ui.Context, p palette,
 	renderLoginHeader := func() {
 		ui.Column(c).FillWidth().Gap(10).Padding(0, 0, 10, 0).Children(func() {
 			// 1. Clean Cindy-style Subscription / Login Provider Hero Card
-			ui.Column(c.Key("mp-login-hero-"+rtID)).FillWidth().Radius(13).Clip().
+			ui.Column(c.Key("mp-login-hero-"+rtID)).FillWidth().Radius(radiusCard).Clip().
 				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 				ui.Row(c).FillWidth().Padding(12, 15).Gap(12).AlignItems(ui.Center).Wrap().Children(func() {
@@ -257,7 +257,7 @@ func (s *desktop) settingsExclusiveLoginProviderDetail(c *ui.Context, p palette,
 				ui.Spacer(c)
 				if len(nativeModels) >= 4 || q != "" {
 					ui.Box(c).Width(200).Shrink(0).Children(func() {
-						s.mpSearchBar(c, p, "mp-login-search-"+rtID, &s.mp.loginModelQuery, s.tr("Search models…"), 30)
+						s.glassSearchInput(c, p, "mp-login-search-"+rtID, &s.mp.loginModelQuery, s.tr("Search models…"), 30)
 					})
 				}
 			})

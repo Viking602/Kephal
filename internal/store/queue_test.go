@@ -291,6 +291,18 @@ func TestMigrationV5ToV6ThreadLeases(t *testing.T) {
 	must(t, err)
 	// Revert leases table back to v5 layout and user_version=5 to test the real upgrade path.
 	must(t, db.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DROP INDEX timeline_by_thread_run`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE timeline DROP COLUMN run_id`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP INDEX events_by_run_timing`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE events DROP COLUMN entry_seq`); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DROP TABLE leases`); err != nil {
 			return err
 		}
@@ -308,6 +320,13 @@ func TestMigrationV5ToV6ThreadLeases(t *testing.T) {
 	upgraded, err := Open(ctx, dir)
 	must(t, err)
 	defer upgraded.Close()
+
+	var inputID string
+	must(t, upgraded.db.QueryRow(`SELECT id FROM timeline WHERE thread_id=? AND
+		coalesce(run_id,json_extract(data,'$.RunID'))=? AND run_id IS NULL`, "t-mig", r.ID).Scan(&inputID))
+	if inputID != r.ID+"/input" {
+		t.Fatalf("expected the legacy input in the run index, got %q", inputID)
+	}
 
 	leased, err := upgraded.IsLeased("t-mig")
 	must(t, err)

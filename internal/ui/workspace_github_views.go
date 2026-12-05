@@ -28,7 +28,7 @@ func (s *desktop) ghGhostIconBtn(c *ui.Context, p palette, key, tip string, icon
 	bypass := s.ghGlassBypass()
 	reduceMotion := s.reduceMotion(c)
 	btn := ui.ButtonBase(c.Key(key)).Label(tip).Disabled(busy).
-		Size(26, 26).Radius(7.5).Center().Shrink(0).Cursor(ui.CursorPointer)
+		Size(26, 26).Radius(radiusControl).Center().Shrink(0).Cursor(ui.CursorPointer)
 	applyGlassButtonMotion(btn, p, reduceMotion, true)
 	icCol := p.IconMuted
 	if active {
@@ -56,7 +56,7 @@ func (s *desktop) ghLiquidPillBtn(c *ui.Context, p palette, key, label string, i
 	bypass := s.ghGlassBypass()
 	reduceMotion := s.reduceMotion(c)
 	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(26).Padding(0, 9).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
+		Height(26).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 		Cursor(ui.CursorPointer)
 	applyGlassButtonMotion(btn, p, reduceMotion, false)
 	tint := floatingDockGlassTint(p, active)
@@ -99,13 +99,13 @@ func (s *desktop) ghLiquidPillBtn(c *ui.Context, p palette, key, label string, i
 func (s *desktop) ghComposerSubmitBtn(c *ui.Context, p palette, key, label string, enabled, loading bool, onClick func()) {
 	reduceMotion := s.reduceMotion(c)
 	btn := ui.ButtonBase(c.Key(key)).Label(label).Disabled(!enabled || loading).
-		Height(28).Padding(0, 12).Gap(5).Radius(9).AlignItems(ui.Center).Shrink(0)
+		Height(28).Padding(0, 12).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0)
 	if enabled && !loading {
 		btn.Cursor(ui.CursorPointer)
 		applyGlassButtonMotion(btn, p, reduceMotion, false)
 		hov := btn.Hovered()
 		btn.Draw(func(pt *ui.Painter, r ui.Rect) {
-			drawAtelierPrimaryCTA(pt, r, p, 9, hov)
+			drawAtelierPrimaryCTA(pt, r, p, radiusControl, hov)
 		})
 	} else {
 		btn.Cursor(ui.CursorNotAllowed).
@@ -186,19 +186,20 @@ func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *pane
 				{"closed", s.tr("Closed")},
 				{"all", s.tr("All")},
 			}
-			filterTrack := ui.Row(c.Key("pr-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(9).
-				Background(p.Surface.Alpha(0.42)).Border(1, liquidGlassBorder(p).Alpha(0.65)).Shrink(0)
+			trackBg, trackBorder := glassChoiceTrackColors(p)
+			filterTrack := ui.Row(c.Key("pr-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(radiusPill).
+				Background(trackBg).Border(1, trackBorder).Shrink(0)
 			var filterItems []elasticPillItem
 			var filterGlide bool
 			paintFilterPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-				paintLiquidElasticPill(pt, p, pr, 7, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
+				paintLiquidElasticPill(pt, p, pr, pr.H/2, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
 			}
 			filterTrack.Children(func() {
 				for _, fl := range filters {
 					f := fl
 					active := pv.gh.prFilter == f.id
 					btn := ui.ButtonBase(c.Key("pr-filter-"+f.id)).Label(f.label).
-						Height(22).Padding(0, 8).Radius(7).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
+						Height(22).Padding(0, 8).Radius(radiusPill).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 					applyGlassButtonMotion(btn, p, reduceMotion, false)
 					filterItems = append(filterItems, elasticPillItem{Key: f.id, El: btn})
 					fg := p.TextMuted
@@ -986,11 +987,11 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 
 						if pv.gh.prReplyThreadID == th.ID {
 							reduceMotion := s.reduceMotion(c)
-							replyCard := ui.Column(c.Key("pr-reply-card-" + th.ID)).FillWidth().Radius(11).Margin(4, 0, 0, 0).Transition(p.Transition)
+							replyCard := ui.Column(c.Key("pr-reply-card-" + th.ID)).FillWidth().Radius(radiusCard).Clip().Margin(4, 0, 0, 0).Transition(p.Transition)
 							replyFocused := replyCard.FocusWithin()
 							replyTint := floatingDockGlassTint(p, replyFocused)
 							replyCard.Material(liquidDockMaterial(p, replyTint, frostedOpaqueFallback(replyTint), 0.46, bypass))
-							paintComposerChrome(replyCard, p, replyFocused, false, 11, true)
+							paintComposerChrome(replyCard, p, replyFocused, false, radiusCard, true)
 							replyCard.Children(func() {
 								ui.Column(c).FillWidth().Padding(9, 11, 8, 11).Gap(6).Children(func() {
 									glassTextArea(c.Key("pr-reply-ta-"+th.ID), p, &pv.gh.prReplyDraft).
@@ -1097,13 +1098,13 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 
 			// Borderless Liquid Glass Comment / Review Composer (native Vortex composer aesthetics, zero double border)
 			reduceMotion := s.reduceMotion(c)
-			compCard := ui.Column(c.Key("pr-composer")).FillWidth().Radius(14).Transition(p.Transition)
+			compCard := ui.Column(c.Key("pr-composer")).FillWidth().Radius(radiusShell).Clip().Transition(p.Transition)
 			compFocused := compCard.FocusWithin()
 			compTint := floatingDockGlassTint(p, compFocused)
 			compCard.Material(liquidDockMaterial(p, compTint, frostedOpaqueFallback(compTint), 0.46, bypass))
-			paintComposerChrome(compCard, p, compFocused, false, 14, true)
+			paintComposerChrome(compCard, p, compFocused, false, radiusShell, true)
 			compCard.Children(func() {
-				ui.Column(c).FillWidth().Radius(14).Clip().Children(func() {
+				ui.Column(c).FillWidth().Children(func() {
 					// Subtle top mode bar: 评论 | 批准 | 要求修改  ···  预览/编辑
 					ui.Row(c).FillWidth().Padding(8, 12, 7, 12).Gap(4).AlignItems(ui.Center).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
@@ -1116,7 +1117,7 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 							m := md
 							act := pv.gh.prReviewMode == m.id
 							mb := ui.ButtonBase(c.Key("pr-revmode-"+m.id)).Label(m.label).
-								Height(24).Padding(0, 9).Radius(7.5).Center().Cursor(ui.CursorPointer)
+								Height(24).Padding(0, 9).Radius(radiusPill).Center().Cursor(ui.CursorPointer)
 							applyGlassButtonMotion(mb, p, reduceMotion, false)
 							fg := p.TextMuted
 							if act {
@@ -1139,7 +1140,7 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 							lbl = s.tr("Edit")
 						}
 						prevToggle := ui.ButtonBase(c.Key("pr-compose-prev")).Label(lbl).
-							Height(24).Padding(0, 8).Gap(4).Radius(7.5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+							Height(24).Padding(0, 8).Gap(4).Radius(radiusControl).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 						applyGlassButtonMotion(prevToggle, p, reduceMotion, false)
 						pCol := p.TextMuted
 						if pv.gh.prCommentPreview {
@@ -1604,19 +1605,20 @@ func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *p
 				{"closed", s.tr("Closed")},
 				{"all", s.tr("All")},
 			}
-			issueTrack := ui.Row(c.Key("issue-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(9).
-				Background(p.Surface.Alpha(0.42)).Border(1, liquidGlassBorder(p).Alpha(0.65)).Shrink(0)
+			trackBg, trackBorder := glassChoiceTrackColors(p)
+			issueTrack := ui.Row(c.Key("issue-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(radiusPill).
+				Background(trackBg).Border(1, trackBorder).Shrink(0)
 			var issueItems []elasticPillItem
 			var issueGlide bool
 			paintIssuePill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-				paintLiquidElasticPill(pt, p, pr, 7, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
+				paintLiquidElasticPill(pt, p, pr, pr.H/2, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
 			}
 			issueTrack.Children(func() {
 				for _, fl := range filters {
 					f := fl
 					active := pv.gh.issueFilter == f.id
 					btn := ui.ButtonBase(c.Key("issue-filter-"+f.id)).Label(f.label).
-						Height(22).Padding(0, 8).Radius(7).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
+						Height(22).Padding(0, 8).Radius(radiusPill).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 					applyGlassButtonMotion(btn, p, reduceMotion, false)
 					issueItems = append(issueItems, elasticPillItem{Key: f.id, El: btn})
 					fg := p.TextMuted
@@ -2057,13 +2059,13 @@ func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv 
 					}
 
 					// Borderless Liquid Glass Issue Reply Composer
-					compCard := ui.Column(c.Key("issue-composer")).FillWidth().Radius(14).Transition(p.Transition)
+					compCard := ui.Column(c.Key("issue-composer")).FillWidth().Radius(radiusShell).Clip().Transition(p.Transition)
 					compFocused := compCard.FocusWithin()
 					compTint := floatingDockGlassTint(p, compFocused)
 					compCard.Material(liquidDockMaterial(p, compTint, frostedOpaqueFallback(compTint), 0.46, bypass))
-					paintComposerChrome(compCard, p, compFocused, false, 14, true)
+					paintComposerChrome(compCard, p, compFocused, false, radiusShell, true)
 					compCard.Children(func() {
-						ui.Column(c).FillWidth().Radius(14).Clip().Children(func() {
+						ui.Column(c).FillWidth().Children(func() {
 							ui.Row(c).FillWidth().Padding(8, 12, 7, 14).AlignItems(ui.Center).
 								BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
 								ui.Text(c, s.tr("Comment")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
@@ -2075,7 +2077,7 @@ func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv 
 									lbl = s.tr("Edit")
 								}
 								prevToggle := ui.ButtonBase(c.Key("issue-compose-prev")).Label(lbl).
-									Height(24).Padding(0, 8).Gap(4).Radius(7.5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+									Height(24).Padding(0, 8).Gap(4).Radius(radiusControl).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 								applyGlassButtonMotion(prevToggle, p, reduceMotion, false)
 								pCol := p.TextMuted
 								if pv.gh.issueCommentPreview {

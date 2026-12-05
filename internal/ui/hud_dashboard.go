@@ -1102,49 +1102,21 @@ func (s *desktop) settingsResetSchedule(c *ui.Context, p palette, items []provid
 			})
 
 			if len(items) > 1 {
-				ui.Row(c).AlignItems(ui.Center).Padding(2.5).Gap(2).Radius(999).Shrink(0).
-					Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-					renderFilterPill := func(rtID, label, display string, withLogo bool) {
-						active := activeFilterRT == rtID
-						pill := ui.ButtonBase(c.Key("sched-filter-"+rtID)).Label(label).
-							Height(24).Padding(0, 10).Gap(4.5).Radius(999).Shrink(0).
-							AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
-							Transition(p.Transition)
-						fg := p.TextMuted
-						if active {
-							pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.36))
-							if !p.Dark {
-								pill.Shadow(0, 1, 5, 0, p.PrimaryFill.Alpha(0.10))
-							}
-							fg = p.Accent
-							if !p.Nebula {
-								fg = p.Text
-							}
-						} else if pill.Hovered() {
-							pill.Background(settingsGlassHoverBg(p)).Border(1, ui.Transparent)
-							fg = p.Text
-						} else {
-							pill.Border(1, ui.Transparent)
-						}
-						pill.Children(func() {
-							if withLogo {
-								if active {
-									runtimeLogoTinted(c, rtID, 13, fg)
-								} else {
-									runtimeLogo(c, rtID, 13)
-								}
-							}
-							ui.Text(c, display).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
-						}).OnClick(func() {
-							s.usagePinnedQuotaRT = rtID
-							s.usageSchedDayFilter = 0
-						})
+				choices := []glassChoice{{label: s.tr("All"), id: "all"}}
+				selected := 0
+				for i, it := range items {
+					choices = append(choices, glassChoice{id: it.Runtime, name: it.Name, label: it.ShortName, runtime: it.Runtime})
+					if it.Runtime == activeFilterRT {
+						selected = i + 1
 					}
-					renderFilterPill("", s.tr("All"), s.tr("All"), false)
-					for _, it := range items {
-						renderFilterPill(it.Runtime, it.Name, it.ShortName, true)
-					}
-				})
+				}
+				// Clicking the current provider also clears a pinned day.
+				choices[selected].onReselect = func() { s.usageSchedDayFilter = 0 }
+				track := glassSegmentedChoices(c, p, "sched-filter", &selected, choices)
+				if track.Changed() {
+					s.usagePinnedQuotaRT = choices[selected].runtime
+					s.usageSchedDayFilter = 0
+				}
 			}
 		})
 

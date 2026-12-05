@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/choice"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
@@ -159,7 +158,7 @@ func terminalSlider(c *ui.Context, p palette, label string, value, lo, hi int, u
 	})
 }
 
-func terminalColorPicker(c *ui.Context, label string, pref *ui.Color, current ui.Color, swatch bool) {
+func terminalColorPicker(c *ui.Context, p palette, label string, pref *ui.Color, current ui.Color, swatch bool) {
 	row := ui.Row(c)
 	current = ui.RGB(current.R, current.G, current.B)
 	d := terminalDraft(row, current)
@@ -168,7 +167,10 @@ func terminalColorPicker(c *ui.Context, label string, pref *ui.Color, current ui
 		trigger = choice.ColorTriggerSwatch
 	}
 	row.Children(func() {
-		choice.ColorPicker(c, &d.value, choice.ColorPickerProps{Trigger: trigger, Size: ltheme.Small}).Label(label)
+		button := choice.ColorPicker(c, &d.value, choice.ColorPickerProps{Trigger: trigger, Size: ltheme.Small}).Label(label)
+		if !swatch {
+			styleGlassField(button.Height(28), p, false)
+		}
 		if d.applied != d.value {
 			*pref = ui.RGB(d.value.R, d.value.G, d.value.B)
 			d.applied = d.value
@@ -198,7 +200,7 @@ func (s *desktop) settingsTerminalAppearance(c *ui.Context, p palette) {
 			{"background", s.trPair("Background color", "背景颜色"), &a.Background, style.background},
 		} {
 			s.settingsFlatRow(c, p, field.label, "", true, func() {
-				terminalColorPicker(c.Key(field.key), field.label, field.pref, field.color, false)
+				terminalColorPicker(c.Key(field.key), p, field.label, field.pref, field.color, false)
 			})
 		}
 		transparency := s.trPair("Background transparency", "背景透明度")
@@ -220,20 +222,20 @@ func (s *desktop) settingsTerminalAppearance(c *ui.Context, p palette) {
 							if row == 1 {
 								name = s.trPair("Bright "+en[col], "亮"+zh[col])
 							}
-							terminalColorPicker(c.Key(i), "ANSI "+name, &a.ANSI[i], style.ansi[i], true)
+							terminalColorPicker(c.Key(i), p, "ANSI "+name, &a.ANSI[i], style.ansi[i], true)
 						}
 					})
 				}
 			})
 		})
 		s.settingsFlatRow(c, p, s.trPair("Cursor shape", "光标形状"), "", true, func() {
-			action.Segmented(c.Key("cursor-shape"), &a.CursorShape, []string{
+			glassSegmented(c, p, "cursor-shape", &a.CursorShape, []string{
 				s.trPair("Auto", "随程序"), s.trPair("Block", "方块"), s.trPair("Bar", "竖线"), s.trPair("Underline", "下划线"),
-			}, action.SegmentedProps{Size: ltheme.Small})
+			}).Label(s.trPair("Cursor shape", "光标形状"))
 		})
 		cursorColor := s.trPair("Cursor color", "光标颜色")
 		s.settingsFlatRow(c, p, cursorColor, "", true, func() {
-			terminalColorPicker(c.Key("cursor-color"), cursorColor, &a.CursorColor, style.cursor, false)
+			terminalColorPicker(c.Key("cursor-color"), p, cursorColor, &a.CursorColor, style.cursor, false)
 		})
 		opacity := s.trPair("Cursor opacity", "光标不透明度")
 		s.settingsFlatRow(c, p, opacity, "", true, func() {
@@ -243,7 +245,7 @@ func (s *desktop) settingsTerminalAppearance(c *ui.Context, p palette) {
 		})
 		style = a.resolve(p)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Padding(12, 16).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Padding(9, 12).Radius(7).Clip().
+			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Padding(9, 12).Radius(radiusControl).Clip().
 				Background(style.backdrop).Label(s.trPair("Terminal preview", "终端预览")).Children(func() {
 				ui.Text(c, "❯ ").Font(style.font.Family).FontSize(style.font.Size).TextColor(style.ansi[2]).SingleLine()
 				ui.Text(c, "git status").Font(style.font.Family).FontSize(style.font.Size).TextColor(style.foreground).SingleLine()

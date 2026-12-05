@@ -1214,11 +1214,23 @@ func inferActiveOrbMode(history []domain.Entry, runID string, state domain.State
 	return orbWorking
 }
 
+func isWaitToolName(name string) bool {
+	switch name {
+	case "wait", "sleep", "collab:wait", "wait_agent", "subagent_wait", "functions.wait":
+		return true
+	}
+	if !strings.HasSuffix(name, "subagent_wait") {
+		return false
+	}
+	tool, ok := workspaceMCPToolName(name)
+	return ok && tool == "subagent_wait"
+}
+
 func classifyActiveToolOrbMode(e domain.Entry) orbMode {
 	title := strings.ToLower(strings.TrimSpace(e.Title))
-	text := strings.ToLower(e.Text)
-	combined := title + " " + text
 	switch {
+	case isWaitToolName(title):
+		return orbWaiting
 	case strings.Contains(title, "search"), strings.Contains(title, "grep"), strings.Contains(title, "glob"),
 		strings.Contains(title, "find"), strings.Contains(title, "read"), strings.Contains(title, "list"),
 		strings.Contains(title, "view_file"), strings.Contains(title, "ls"), strings.Contains(title, "image"):
@@ -1234,10 +1246,9 @@ func classifyActiveToolOrbMode(e domain.Entry) orbMode {
 	case strings.Contains(title, "plan"), strings.Contains(title, "todo"), strings.Contains(title, "solve"),
 		strings.Contains(title, "test"), strings.Contains(title, "debug"), strings.Contains(title, "build"):
 		return orbSolving
-	case strings.Contains(title, "wait"), strings.Contains(title, "sleep"), strings.Contains(title, "approval"):
-		return orbWaiting
 	}
 	// Inspect shell commands (in either title or text) for search / read / edit / test / build cues
+	combined := title + " " + strings.ToLower(e.Text)
 	if strings.Contains(combined, "rg ") || strings.Contains(combined, "grep ") || strings.Contains(combined, "select-string") ||
 		strings.Contains(combined, "get-childitem") || strings.Contains(combined, "get-content") ||
 		strings.Contains(combined, "find ") || strings.Contains(combined, "cat ") {

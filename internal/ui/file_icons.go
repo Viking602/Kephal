@@ -1607,7 +1607,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						*copiedAt = c.Now()
 					})
 				})
-				ui.Box(c).FillWidth().Background(ui.Hex("#FFFFFF")).Children(func() {
+				ui.Box(c).FillWidth().Children(func() {
 					drawCode("sc-body", body, 1.58, 12, 14)
 				})
 			})

@@ -307,29 +307,29 @@ func parseTestOutputSummary(output string) testSummary {
 		return ts
 	}
 	seenFailed := make(map[string]struct{}, 4)
-	for _, raw := range strings.Split(output, "\n") {
+	passedTests := 0
+	for raw := range strings.SplitSeq(output, "\n") {
 		line := strings.TrimRight(raw, "\r")
-		if goTestOkPkgRe.MatchString(line) {
+		if strings.HasPrefix(line, "ok") && goTestOkPkgRe.MatchString(line) {
 			ts.Pass++
 		} else if strings.HasPrefix(line, "FAIL\t") || strings.HasPrefix(line, "FAIL ") {
 			ts.Fail++
 		} else if strings.HasPrefix(line, "?\t") && strings.Contains(line, "[no test files]") {
 			ts.Skip++
-		} else if m := goTestFailLineRe.FindStringSubmatch(line); len(m) == 2 {
-			name := m[1]
-			if _, dup := seenFailed[name]; !dup {
-				seenFailed[name] = struct{}{}
-				ts.Failed = append(ts.Failed, name)
+		} else if strings.HasPrefix(strings.TrimLeft(line, " \t\f\r"), "---") {
+			if goTestPassLineRe.MatchString(line) {
+				passedTests++
+			} else if m := goTestFailLineRe.FindStringSubmatch(line); len(m) == 2 {
+				if _, dup := seenFailed[m[1]]; !dup {
+					seenFailed[m[1]] = struct{}{}
+					ts.Failed = append(ts.Failed, m[1])
+				}
 			}
 		}
 	}
 	if ts.Pass == 0 {
 		// Single `-run TestXxx` invocation may only emit `--- PASS:`.
-		for _, raw := range strings.Split(output, "\n") {
-			if goTestPassLineRe.MatchString(strings.TrimRight(raw, "\r")) {
-				ts.Pass++
-			}
-		}
+		ts.Pass = passedTests
 	}
 	return ts
 }

@@ -12,10 +12,8 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
-	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
@@ -618,15 +616,11 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 
 func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
 	ui.Row(c).Padding(8, 14).Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-		nav.Tabs(c.Key("compact-tabs"), &s.narrowPage, nav.TabsProps{
-			Variant: nav.TabsRounded,
-			Size:    ltheme.Small,
-			Items: []nav.TabItem{
-				{Label: s.tr("Projects"), Icon: kubai.Folder()},
-				{Label: s.tr("Conversation"), Icon: kubai.Sparkles()},
-				{Label: s.tr("Workspace"), Icon: kubai.PanelRight()},
-			},
-		}, nil)
+		glassTabs(c, p, "compact-tabs", &s.narrowPage, []glassChoice{
+			{label: s.tr("Projects"), icon: kubai.Folder()},
+			{label: s.tr("Conversation"), icon: kubai.Sparkles()},
+			{label: s.tr("Workspace"), icon: kubai.PanelRight()},
+		})
 	})
 	pageKey := fmt.Sprintf("compact-page-%d", s.narrowPage)
 	if s.narrowPage == 1 && s.composingNew {
@@ -825,19 +819,8 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 		}
 		ui.Column(c).Padding(searchPadTop, 10, 6, 10).Gap(6).Shrink(0).Children(func() {
 			ui.Row(c).Height(32).Gap(5).AlignItems(ui.Center).Children(func() {
-				searchBg := p.SurfaceRaised
-				searchBorder := p.Border
-				if p.Dark {
-					searchBg = p.Surface
-					searchBorder = p.BorderSubtle
-				}
-				searchRow := ui.Row(c).Grow(1).MinWidth(0).Height(30).Padding(0, 6, 0, 8).Gap(6).Radius(8).
-					AlignItems(ui.Center).Background(searchBg).Border(1, searchBorder).Transition(p.Transition)
-				if searchRow.FocusWithin() {
-					searchRow.Background(p.SurfaceRaised).BorderColor(p.BorderStrong)
-				} else if searchRow.Hovered() {
-					searchRow.BorderColor(p.BorderStrong)
-				}
+				searchRow := ui.Row(c).Grow(1).MinWidth(0).Height(30).Padding(0, 6, 0, 8).Gap(6).AlignItems(ui.Center)
+				styleGlassField(searchRow, p, false)
 				searchRow.Children(func() {
 					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 					in := glassTextInput(c.Key("search-sessions"), p, &s.search).
@@ -2340,11 +2323,8 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 		NoFooter: true,
 	}, func() {
 		ui.Column(c).Gap(10).Children(func() {
-			in := field.SearchBar(c.Key("palette-query"), &s.paletteQuery, field.SearchBarProps{
-				Placeholder: s.tr("Jump to session or run a command…"),
-				Variant:     field.InputOutlined,
-				Size:        ltheme.Middle,
-			}).Label(s.tr("Command palette"))
+			in := s.glassSearchInput(c, p, "palette-query", &s.paletteQuery, s.tr("Jump to session or run a command…"), 32).
+				Label(s.tr("Command palette"))
 			if s.paletteFocus {
 				s.paletteFocus = false
 				in.Focus()

@@ -7,16 +7,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"kephal/internal/app"
-	"kephal/internal/domain"
-	"kephal/internal/tern"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/tern"
+	"kephal/internal/ui/kubai"
 )
 
 func cliLogoID(agentKind string) string {
@@ -150,7 +150,7 @@ func (s *desktop) workbenchBackButton(c *ui.Context, p palette, key string) {
 		}
 	}
 	btn := ui.ButtonBase(c.Key(key)).Label(lbl).
-		Height(28).Padding(0, 9).Gap(4).Radius(7.5).AlignItems(ui.Center).Shrink(0).
+		Height(28).Padding(0, 9).Gap(4).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 		Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if btn.Hovered() {
 		btn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
@@ -1050,7 +1050,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 						}
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 							backBtn := ui.ButtonBase(c.Key("cli-compose-back")).Label(backLbl).
-								Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).
+					Height(26).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).
 								Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 							if !reduceMotion {
 								backBtn.Transition(p.Transition)
@@ -1421,7 +1421,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 	}
 	hostLbl := s.activeCLIHostLabel()
 	hostBtn := ui.ButtonBase(c.Key("cli-host-picker-btn")).Label(hostTip + ": " + hostLbl).
-		Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).
+		Height(26).Padding(0, 8).Gap(5).Radius(radiusControl).AlignItems(ui.Center).
 		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 	if !reduceMotion {
 		hostBtn.Transition(p.Transition)
@@ -1519,7 +1519,7 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 	}
 	shellLbl := s.activeCLIShellLabel()
 	shellBtn := ui.ButtonBase(c.Key("cli-shell-picker-btn")).Label(shellTip + ": " + shellLbl).
-		Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).
+		Height(26).Padding(0, 8).Gap(5).Radius(radiusControl).AlignItems(ui.Center).
 		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
 	if !reduceMotion {
 		shellBtn.Transition(p.Transition)
@@ -1748,7 +1748,6 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 	}
 	zh := s.isZH()
 	reduceMotion := s.reduceMotion(c)
-	bypass := s.ghGlassBypass()
 	d := &s.workbench.dag
 
 	ui.Column(c.Key("wb-dag-workflow-stage")).Fill().MinWidth(0).MinHeight(0).Children(func() {
@@ -1765,7 +1764,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 			})
 
 			// Liquid Glass Elastic Studio Mode Switch: [模板编辑器 | 节点编辑器]
-			s.renderDAGStudioSubTabSwitch(c, p, zh, reduceMotion, bypass)
+			s.renderDAGStudioSubTabSwitch(c, p, zh, reduceMotion)
 
 			if s.workbench.dagSubTab == 1 {
 				subHint := "Declarative Node Plugin Studio · nodes/<id>/node.json"
@@ -1786,7 +1785,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 				curTplLbl = dagTemplateDisplayLabel(s.workbench.dagTemplate, zh)
 			}
 			tplBtn := ui.ButtonBase(c.Key("dag-tpl-dropdown")).Label(curTplLbl).
-				Height(28).Padding(0, 9).Gap(5).Radius(7.5).AlignItems(ui.Center).Shrink(0).
+			Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
 			if tplBtn.Hovered() || s.workbench.dagTplMenuOpen {
 				tplBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
@@ -1855,7 +1854,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 			// 2. Lead Agent Dropdown Button
 			leadName := dagLeadShortName(s.workbench.dagLeadAgent)
 			agBtn := ui.ButtonBase(c.Key("dag-agent-dropdown")).Label(leadName).
-				Height(28).Padding(0, 9).Gap(5).Radius(7.5).AlignItems(ui.Center).Shrink(0).
+			Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
 				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
 			if agBtn.Hovered() || s.workbench.dagAgentMenuOpen {
 				agBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
@@ -1904,11 +1903,8 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 				startLbl = "启动编排"
 				runJudgeLbl = "试跑门禁"
 			}
-			inBox := ui.Row(c).Grow(1).MinWidth(110).Height(29).Padding(0, 10).Gap(6).Radius(7.5).
-				AlignItems(ui.Center).Background(p.Surface).Border(1, p.Border)
-			if inBox.FocusWithin() {
-				inBox.BorderColor(p.Accent)
-			}
+			inBox := ui.Row(c).Grow(1).MinWidth(110).Height(29).Padding(0, 10).Gap(6).AlignItems(ui.Center)
+			styleGlassField(inBox, p, false)
 			inBox.Children(func() {
 				ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 				glassTextInput(c.Key("dag-goal-input"), p, &s.workbench.dagGoalDraft).
@@ -1995,7 +1991,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 	})
 }
 
-func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, reduceMotion, bypass bool) {
+func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, reduceMotion bool) {
 	tabs := []struct {
 		idx   int
 		key   string
@@ -2009,19 +2005,20 @@ func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, redu
 		tabs[0].label = "模板编辑器"
 		tabs[1].label = "节点编辑器"
 	}
-	track := ui.Row(c.Key("dag-studio-tabs")).Padding(2.5).Gap(2).Radius(9.5).Shrink(0).
-		Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.70))
+	bg, border := glassChoiceTrackColors(p)
+	track := ui.Row(c.Key("dag-studio-tabs")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).Padding(2.5).Gap(2).Radius(radiusPill).Shrink(0).
+		Background(bg).Border(1, border)
 	var pillItems []elasticPillItem
 	var glide bool
 	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-		paintLiquidElasticPill(pt, p, pr, 7, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
+		paintLiquidActivePill(pt, pr, pr.H/2, p, alpha)
 	}
 	track.Children(func() {
 		for _, tb := range tabs {
 			opt := tb
 			active := s.workbench.dagSubTab == opt.idx
-			btn := ui.ButtonBase(c.Key("dag-subtab-"+opt.key)).Label(opt.label).
-				Height(24).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).
+			btn := ui.ButtonBase(c.Key("dag-subtab-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
+				Height(24).Padding(0, 9).Gap(5).Radius(radiusPill).AlignItems(ui.Center).
 				Border(1, ui.Transparent).Cursor(ui.CursorPointer)
 			applyGlassButtonMotion(btn, p, reduceMotion, false)
 			pillItems = append(pillItems, elasticPillItem{Key: opt.key, El: btn})
@@ -2032,7 +2029,7 @@ func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, redu
 				fg = p.Text
 				fw = 600
 			} else if btn.Hovered() {
-				btn.Background(p.SurfaceHover.Alpha(0.55))
+				btn.Background(settingsGlassHoverBg(p))
 				fg = p.Text
 			}
 			btn.Children(func() {

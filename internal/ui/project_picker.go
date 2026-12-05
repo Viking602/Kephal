@@ -11,17 +11,17 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"kephal/internal/app"
-	"kephal/internal/domain"
-	"kephal/internal/workspace"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"kephal/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
+	"kephal/internal/workspace"
 )
 
 type projectPickerMode int
@@ -75,6 +75,7 @@ type projectPickerState struct {
 	open      bool
 	mode      projectPickerMode
 	needFocus bool
+	focusDest bool
 
 	// Sources screen
 	sourceQuery string
@@ -147,6 +148,7 @@ func (s *desktop) openProjectPicker() {
 	s.picker.sourceQuery = ""
 	s.picker.sourceIndex = 0
 	s.picker.needFocus = true
+	s.picker.focusDest = false
 	s.picker.submitting = false
 	s.picker.submitErr = ""
 	s.picker.canInitGit = false
@@ -167,6 +169,7 @@ func (s *desktop) enterPickerMode(mode projectPickerMode) {
 	s.cancelDirScan()
 	s.picker.mode = mode
 	s.picker.needFocus = true
+	s.picker.focusDest = false
 	s.picker.submitting = false
 	s.picker.submitErr = ""
 	s.picker.canInitGit = false
@@ -217,6 +220,7 @@ func (s *desktop) cancelDirScan() {
 	if s.picker.scanCancel != nil {
 		s.picker.scanCancel()
 		s.picker.scanCancel = nil
+		s.picker.scanGen++
 	}
 	s.picker.scanning = false
 }
@@ -457,10 +461,13 @@ func (s *desktop) refreshDirBrowser(debounce bool) {
 
 	// Cache miss -> cancel any previous scan and schedule an asynchronous bounded ReadDir.
 	s.cancelDirScan()
-	s.picker.scanGen++
 	gen := s.picker.scanGen
 	s.picker.scanning = true
 	s.picker.exactDirValid = false
+	s.picker.visibleDirs = nil
+	s.picker.totalMatches = 0
+	s.picker.truncatedScan = false
+	s.picker.dirIndex = -1
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s.picker.scanCancel = cancel
@@ -659,6 +666,14 @@ func (s *desktop) hasHighlightedDir() bool {
 	return s.picker.dirIndex >= 0 && s.picker.dirIndex < len(s.picker.visibleDirs)
 }
 
+func (p *projectPickerState) allDirMatchesVisible() bool {
+	count := len(p.visibleDirs)
+	if count > 0 && p.visibleDirs[0].isUp {
+		count--
+	}
+	return !p.truncatedScan && p.totalMatches == count
+}
+
 func (s *desktop) clampDirIndex() {
 	if len(s.picker.visibleDirs) == 0 || s.picker.dirIndex >= len(s.picker.visibleDirs) {
 		s.picker.dirIndex = -1
@@ -680,30 +695,13 @@ func formatBrowsedDirPath(fullPath string) string {
 	return strings.TrimRight(norm, "/") + "/"
 }
 
-func (s *desktop) drillIntoDir(fullPath string) {
+func (s *desktop) browsePickerDirectory(fullPath string) {
 	s.picker.pathInput = formatBrowsedDirPath(fullPath)
 	s.picker.dirIndex = -1
 	s.picker.submitErr = ""
 	s.picker.canInitGit = false
 	s.picker.needFocus = true
 	s.refreshDirBrowser(false)
-}
-
-func (s *desktop) browseUpDir(parentPath string) {
-	s.picker.pathInput = formatBrowsedDirPath(parentPath)
-	s.picker.dirIndex = -1
-	s.picker.submitErr = ""
-	s.picker.canInitGit = false
-	s.picker.needFocus = true
-	s.refreshDirBrowser(false)
-}
-
-func (s *desktop) enterDirRow(item dirRowItem) {
-	if item.isUp {
-		s.browseUpDir(item.fullPath)
-		return
-	}
-	s.drillIntoDir(item.fullPath)
 }
 
 func (s *desktop) resolveLocalSubmitPath() string {
@@ -797,6 +795,7 @@ func (s *desktop) submitCloneProject() {
 }
 
 func (s *desktop) openNativeFolderDialog(forDestParent bool) {
+	mode := s.picker.mode
 	title := s.tr("Open project")
 	if forDestParent {
 		title = s.tr("Choose parent folder")
@@ -804,6 +803,9 @@ func (s *desktop) openNativeFolderDialog(forDestParent bool) {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: s.win, Directory: true, Title: title})
 		s.post(func() {
+			if !s.picker.open || s.picker.mode != mode {
+				return
+			}
 			if err != nil {
 				s.pushErrorToast(err.Error())
 				return
@@ -811,15 +813,48 @@ func (s *desktop) openNativeFolderDialog(forDestParent bool) {
 			if len(paths) == 0 {
 				return
 			}
-			if forDestParent {
-				s.picker.destParent = toSlashPath(paths[0])
-				s.picker.needFocus = true
-				return
-			}
-			s.picker.pathInput = toSlashPath(paths[0])
-			s.submitLocalProject(paths[0], false)
+			s.acceptNativePickerDirectory(paths[0], forDestParent)
 		})
 	}()
+}
+
+func (s *desktop) acceptNativePickerDirectory(path string, forDestParent bool) {
+	if forDestParent {
+		s.picker.destParent = toSlashPath(path)
+		s.picker.needFocus = false
+		s.picker.focusDest = true
+		return
+	}
+	s.browsePickerDirectory(path)
+	s.submitLocalProject(path, false)
+}
+
+func focusPickerField(in ui.Element, value string) {
+	in.Focus()
+	end := utf8.RuneCountInString(value)
+	in.SetTextSelection(end, end)
+}
+
+// A held key may outlive the page or folder it originally activated.
+func guardPickerKeyRepeats(in ui.Element, value *string) ui.Element {
+	return in.HandleInput(func(ev ui.InputEvent) bool {
+		return ev.Kind == ui.InputKeyDown && ev.Repeat &&
+			(ev.Key == ui.KeyEnter || ev.Key == ui.KeyTab || ev.Key == ui.KeyBackspace && *value == "")
+	})
+}
+
+func (s *desktop) pickerHeaderInput(c *ui.Context, p palette, key string, value *string, placeholder, label string, icon *ui.SVG) ui.Element {
+	in := glassFieldInput(c.Key(key), p, value, field.InputProps{
+		Placeholder: placeholder,
+		Prefix:      icon,
+		Variant:     field.InputOutlined,
+		Size:        ltheme.Middle,
+	}).FontSize(13.5).LineHeight(1.4).MinHeight(28).Label(label)
+	if s.picker.needFocus {
+		s.picker.needFocus = false
+		focusPickerField(in, *value)
+	}
+	return guardPickerKeyRepeats(in, value)
 }
 
 // projectPickerModal renders the Spotlight Add Project & Fast Directory Browser.
@@ -830,7 +865,6 @@ func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 	s.ensurePickerInit()
 
 	backdropCol := ui.RGBA(0, 0, 0, 0.16)
-	panelRad := float32(16)
 	if p.Nebula {
 		backdropCol = nebulaModalBackdropColor(p.Dark)
 	} else if p.Dark {
@@ -843,9 +877,9 @@ func (s *desktop) projectPickerModal(c *ui.Context, p palette) {
 		backdrop.Material(modalScrimGlassMaterial(p, backdropCol, 7)).
 			Justify(ui.Start).AlignItems(ui.Center).Padding(84, 16, 24, 16).
 			Transition(searchModalScrimTransition(p, reduceMotion, instant))
-		panel.Width(560).MaxWidth(560).Radius(panelRad).
+		panel.Width(560).MaxWidth(560).Radius(radiusShell).
 			Material(liquidDialogMaterial(p, s.themeWave.active)).
-			Border(1, liquidGlassBorder(p)).Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().
+			Border(shellBorderInset, liquidGlassBorder(p)).Shadow(0, 16, 40, 0, liquidGlassShadow(p)).Clip().
 			Transition(searchModalSurfaceTransition(p, reduceMotion, instant, false)).Children(func() {
 			mode := s.picker.mode
 			host := ui.Column(c.Key("project-picker-page-host")).FillWidth().Clip()
@@ -884,6 +918,64 @@ type projectSourceSpec struct {
 	icon     *ui.SVG
 }
 
+func matchingProjectSources(all []projectSourceSpec, query string) []projectSourceSpec {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return all
+	}
+	var matches []projectSourceSpec
+	for _, src := range all {
+		if strings.Contains(strings.ToLower(src.title), q) || strings.Contains(strings.ToLower(src.desc), q) || strings.Contains(src.keywords, q) {
+			matches = append(matches, src)
+		}
+	}
+	return matches
+}
+
+// Only keyboard selection owns the sliding highlight. Hover gives the pointer
+// feedback without implying that Enter will activate a different row.
+func (s *desktop) pickerOptionList(c *ui.Context, p palette, key string, count, selected int, render func(int, bool) (string, ui.Element)) {
+	list := ui.Column(c.Key(key + "-list")).FillWidth().Gap(2)
+	lastSelected := ui.Local(list, "last-selected-index", func() int { return -1 })
+	reveal := selected != *lastSelected
+	*lastSelected = selected
+	items := make([]menuHighlightItem, 0, count)
+	var selectedKey string
+	var sliding bool
+	paint := func(pt *ui.Painter, rect ui.Rect, _, _, alpha float32) {
+		paintGlassRowHighlight(pt, p, rect, radiusMenuRow, 1, alpha)
+	}
+	list.Children(func() {
+		for i := range count {
+			active := i == selected
+			id, row := render(i, active)
+			items = append(items, menuHighlightItem{Key: id, El: row, Selected: active})
+			if active {
+				selectedKey = id
+				if reveal {
+					row.ScrollIntoView()
+				}
+				row.Draw(func(pt *ui.Painter, rect ui.Rect) {
+					if !sliding {
+						paint(pt, rect, 0, 1, 1)
+					}
+				})
+			} else if row.Pressed() {
+				row.Background(settingsGlassHoverBg(p)).BorderColor(settingsGlassHoverBorder(p))
+			} else if selected < 0 && row.Hovered() {
+				row.Background(scaleColorAlpha(settingsGlassHoverBg(p), 0.45))
+			}
+		}
+	})
+	snap := attachSlidingMenuHighlight(list, key+"-hl", selectedKey, items, menuHighlightOpts{
+		Radius:            radiusMenuRow,
+		ReduceMotion:      s.reduceMotion(c),
+		Instant:           s.themeWave.active || p.Transition.Duration < 0,
+		KeyboardTriggered: true,
+	}, paint)
+	sliding = snap.Active
+}
+
 func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 	allSources := []projectSourceSpec{
 		{
@@ -912,48 +1004,25 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 		},
 	}
 
-	q := strings.ToLower(strings.TrimSpace(s.picker.sourceQuery))
-	sources := make([]projectSourceSpec, 0, len(allSources))
-	for _, src := range allSources {
-		if q == "" ||
-			strings.Contains(strings.ToLower(src.title), q) ||
-			strings.Contains(strings.ToLower(src.desc), q) ||
-			strings.Contains(strings.ToLower(src.keywords), q) {
-			sources = append(sources, src)
-		}
-	}
-	if len(sources) == 0 {
-		s.picker.sourceIndex = 0
-	} else if s.picker.sourceIndex < 0 {
-		s.picker.sourceIndex = len(sources) - 1
-	} else if s.picker.sourceIndex >= len(sources) {
-		s.picker.sourceIndex = 0
-	}
-
-	// Top borderless search header
-	ui.Row(c).FillWidth().Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Height(52).Padding(0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, s.closeProjectPicker)
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := glassFieldInput(c.Key("picker-source-search"), p, &s.picker.sourceQuery, field.InputProps{
-				Placeholder: s.tr("Search…"),
-				Variant:     field.InputBorderless,
-				Size:        ltheme.Middle,
-			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(s.tr("Search…"))
-			if s.picker.needFocus {
-				s.picker.needFocus = false
-				in.Focus()
+			label := s.tr("Search…")
+			in := s.pickerHeaderInput(c, p, "picker-source-search", &s.picker.sourceQuery, label, label, kubai.Search())
+			if in.Changed() {
+				s.picker.sourceIndex = 0
 			}
 			in.OnTextKey(func(key ui.TextKey) bool {
+				sources := matchingProjectSources(allSources, key.Text())
+				if key.Text() != s.picker.sourceQuery {
+					s.picker.sourceIndex = 0
+				}
 				switch key.Key {
 				case ui.KeyDown:
-					if len(sources) > 0 {
-						s.picker.sourceIndex = (s.picker.sourceIndex + 1) % len(sources)
-					}
+					s.picker.sourceIndex = max(0, min(s.picker.sourceIndex+1, len(sources)-1))
 					return true
 				case ui.KeyUp:
-					if len(sources) > 0 {
-						s.picker.sourceIndex = (s.picker.sourceIndex - 1 + len(sources)) % len(sources)
-					}
+					s.picker.sourceIndex = max(0, s.picker.sourceIndex-1)
 					return true
 				case ui.KeyEnter:
 					if len(sources) > 0 && s.picker.sourceIndex < len(sources) {
@@ -974,7 +1043,9 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 		})
 	})
 
-	// Sources list body
+	q := strings.TrimSpace(s.picker.sourceQuery)
+	sources := matchingProjectSources(allSources, q)
+	s.picker.sourceIndex = max(0, min(s.picker.sourceIndex, len(sources)-1))
 	reduceMotion := s.reduceMotion(c)
 	instant := s.themeWave.active
 	rowTr := searchResultRowTransition(p, reduceMotion, instant)
@@ -990,116 +1061,50 @@ func (s *desktop) projectPickerSourcesView(c *ui.Context, p palette) {
 		if len(sources) == 0 {
 			ui.Text(c.Key("picker-src-empty"), s.tr("No matching sources")).FontSize(13).TextColor(p.TextMuted).Padding(16, 10).Transition(emptyTr)
 		} else {
-			listCol := ui.Column(c.Key("picker-sources-list")).FillWidth().Gap(2)
-			var hlItems []menuHighlightItem
-			var selectedKey, hoveredKey string
-			var hlActive bool
-			selBg, selBorder := p.SurfaceHover, ui.Transparent
-			if p.Nebula {
-				selBg, selBorder = p.SidebarRowSelected, p.Accent.Alpha(0.28)
-			}
-			paintSrcHL := func(pt *ui.Painter, pr ui.Rect, _, selectedMix, alpha float32) {
-				paintSearchHighlight(pt, pr, 10, p.SurfaceHover, selBg, selBorder, selectedMix, alpha)
-			}
-			listCol.Children(func() {
-				for i, src := range sources {
-					item := src
-					active := i == s.picker.sourceIndex
-					row := ui.ButtonBase(c.Key(item.id)).Label(item.title).
-						FillWidth().MinHeight(50).Padding(9, 10).Gap(12).Radius(10).AlignItems(ui.Center).
-						Justify(ui.Start).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(rowTr)
-					hov := row.Hovered()
+			s.pickerOptionList(c, p, "picker-sources", len(sources), s.picker.sourceIndex, func(i int, active bool) (string, ui.Element) {
+				item := sources[i]
+				row := ui.ButtonBase(c.Key(item.id)).Label(item.title).KeepFocus().
+					FillWidth().MinHeight(52).Padding(6, 10).Gap(10).Radius(radiusMenuRow).
+					AlignItems(ui.Center).Justify(ui.Start).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(rowTr)
+				row.Children(func() {
+					iconColor := p.IconMuted
 					if active {
-						selectedKey = item.id
+						iconColor = p.Accent
+					} else if row.Hovered() {
+						iconColor = p.Text
 					}
-					if hov {
-						hoveredKey = item.id
-					}
-					hlItems = append(hlItems, menuHighlightItem{Key: item.id, El: row, Selected: active})
-					if active || hov {
-						selMix := float32(0)
-						if active {
-							selMix = 1
-						}
-						row.Draw(func(pt *ui.Painter, r ui.Rect) {
-							if hlActive {
-								return
-							}
-							paintSrcHL(pt, r, 0, selMix, 1)
-						})
-					}
-					row.Children(func() {
-						if p.Nebula {
-							tileBg, tileBd, tileFg := p.Surface, p.BorderSubtle, p.IconMuted
-							if active {
-								tileBg, tileBd, tileFg = p.AccentSurface, p.Accent.Alpha(0.32), p.Accent
-							}
-							ui.Box(c).Size(32, 32).Radius(9).Center().Shrink(0).
-								Background(tileBg).Border(1, tileBd).Children(func() {
-								ui.Icon(c, item.icon).FontSize(16).TextColor(tileFg)
-							})
-						} else {
-							ui.Icon(c, item.icon).FontSize(18).TextColor(p.IconMuted).Shrink(0)
-						}
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Text(c, item.title).FontSize(13.5).FontWeight(580).TextColor(p.Text).SingleLine()
-							ui.Text(c, item.desc).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-						})
-					}).OnClick(func() { s.enterPickerMode(item.mode) })
-				}
+					ui.Box(c).Size(30, 30).Radius(radiusControl).Center().Shrink(0).
+						Background(settingsGlassControlBg(p, false)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+						ui.Icon(c, item.icon).FontSize(15).TextColor(iconColor)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, item.title).FontSize(13.5).FontWeight(580).TextColor(p.Text).SingleLine()
+						ui.Text(c, item.desc).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+					})
+					ui.Icon(c, kubai.ChevronRight()).FontSize(13).TextColor(iconColor).Shrink(0)
+				})
+				onSingleActivation(row, func() { s.enterPickerMode(item.mode) })
+				return item.id, row
 			})
-			if len(hlItems) > 0 {
-				activeKey, fromKbd := resolveMenuActiveHighlight(listCol, "picker-sources-hl", selectedKey, hoveredKey)
-				hlSnap := attachSlidingMenuHighlight(listCol, "picker-sources-hl", activeKey, hlItems, menuHighlightOpts{
-					ReduceMotion:      reduceMotion,
-					Instant:           instant || p.Transition.Duration < 0,
-					KeyboardTriggered: fromKbd,
-				}, paintSrcHL)
-				hlActive = hlSnap.Active
-			}
 		}
 	})
 
-	// Keyboard hints footer (exact match to Screenshot 1)
-	ui.Row(c).FillWidth().Height(40).Padding(0, 14).Gap(12).AlignItems(ui.Center).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+	pickerFooter(c, p).Children(func() {
 		s.pickerKeyHintPair(c, p, []string{"↑", "↓"}, s.tr("Move"))
 		s.pickerKeyHintPair(c, p, []string{"Enter"}, s.tr("Select"))
-		s.pickerKeyHintPair(c, p, []string{"Backspace"}, s.tr("Back"))
 		s.pickerKeyHintPair(c, p, []string{"Esc"}, s.tr("Close"))
 	})
 }
 
 func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
-	submitTarget := s.resolveLocalSubmitPath()
-	canSubmit := submitTarget != "" && !s.picker.submitting
-	hasHighlighted := s.hasHighlightedDir()
-	addShortcut := "Enter"
-	if hasHighlighted {
-		if ui.Cmd == ui.Super {
-			addShortcut = "⌘ Enter"
-		} else {
-			addShortcut = "Ctrl Enter"
-		}
-	}
-
-	// Top bar: ← | /path/to/folder | [添加 [Enter / Ctrl Enter]]
 	pathPlaceholder := s.tr("Type a folder path (e.g. ~/Projects)")
 	if runtime.GOOS == "windows" {
 		pathPlaceholder = s.tr("Type a folder path (e.g. D:/code)")
 	}
-	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Height(52).Padding(0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := glassFieldInput(c.Key("picker-local-path"), p, &s.picker.pathInput, field.InputProps{
-				Placeholder: pathPlaceholder,
-				Variant:     field.InputBorderless,
-				Size:        ltheme.Middle,
-			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(s.tr("Folder path"))
-			if s.picker.needFocus {
-				s.picker.needFocus = false
-				in.Focus()
-			}
+			in := s.pickerHeaderInput(c, p, "picker-local-path", &s.picker.pathInput, pathPlaceholder, s.tr("Folder path"), kubai.FolderOpen())
 			if in.Changed() {
 				s.picker.submitErr = ""
 				s.picker.canInitGit = false
@@ -1107,45 +1112,45 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 				s.refreshDirBrowser(true)
 			}
 			in.OnTextKey(func(key ui.TextKey) bool {
+				// Committed text may arrive before the frame which updates the row list.
+				if live := key.Text(); live != s.picker.pathInput {
+					s.picker.pathInput = live
+					s.picker.dirIndex = -1
+					s.picker.canInitGit = false
+					s.refreshDirBrowser(true)
+				}
 				switch key.Key {
 				case ui.KeyDown:
-					if len(s.picker.visibleDirs) > 0 {
-						if s.picker.dirIndex < 0 {
-							s.picker.dirIndex = 0
-						} else {
-							s.picker.dirIndex = (s.picker.dirIndex + 1) % len(s.picker.visibleDirs)
-						}
-					}
+					s.picker.dirIndex = min(s.picker.dirIndex+1, len(s.picker.visibleDirs)-1)
 					return true
 				case ui.KeyUp:
-					if len(s.picker.visibleDirs) > 0 {
-						if s.picker.dirIndex < 0 {
-							s.picker.dirIndex = len(s.picker.visibleDirs) - 1
-						} else if s.picker.dirIndex == 0 {
-							s.picker.dirIndex = -1
-						} else {
-							s.picker.dirIndex--
-						}
-					}
+					s.picker.dirIndex = max(-1, s.picker.dirIndex-1)
 					return true
 				case ui.KeyTab:
+					if key.Mods != 0 {
+						return false
+					}
 					// Shell-style Tab completion:
 					// if a row is highlighted, enter it (or go up on "..");
 					// otherwise enter a unique prefix match or extend to the longest common prefix.
 					if s.hasHighlightedDir() {
-						s.enterDirRow(s.picker.visibleDirs[s.picker.dirIndex])
+						s.browsePickerDirectory(s.picker.visibleDirs[s.picker.dirIndex].fullPath)
 						key.SetText(s.picker.pathInput)
+						return true
+					}
+					if !s.picker.allDirMatchesVisible() {
 						return true
 					}
 					q := parseDirQuery(s.picker.pathInput, s.picker.homeDir)
 					if name, fullPath, complete := tabCompleteDir(s.picker.visibleDirs, q.prefix); name != "" {
 						if complete {
-							s.drillIntoDir(fullPath)
+							s.browsePickerDirectory(fullPath)
 							key.SetText(s.picker.pathInput)
 						} else if !q.isRootList {
 							next := q.parentSlash + name
 							s.picker.pathInput = next
 							s.picker.dirIndex = -1
+							s.picker.needFocus = true
 							key.SetText(next)
 							s.refreshDirBrowser(false)
 						}
@@ -1153,36 +1158,25 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 					}
 					return true
 				case ui.KeyEnter:
-					// Keyboard submit / navigation behavior:
-					// - Ctrl/Cmd+Enter always adds the current typed directory path.
-					// - Plain Enter enters the highlighted folder row (or ".." to go up).
-					// - Plain Enter with no row highlighted adds the current typed directory path.
 					if key.Mods == ui.Cmd {
 						if target := s.resolveLocalSubmitPath(); target != "" {
 							s.submitLocalProject(target, false)
-							return true
 						}
 						return true
 					}
+					if key.Mods != 0 {
+						return false
+					}
 					if s.hasHighlightedDir() {
-						s.enterDirRow(s.picker.visibleDirs[s.picker.dirIndex])
+						s.browsePickerDirectory(s.picker.visibleDirs[s.picker.dirIndex].fullPath)
 						key.SetText(s.picker.pathInput)
-						return true
-					}
-					if !s.picker.exactDirValid && !s.picker.scanning && len(s.picker.visibleDirs) == 1 && !s.picker.visibleDirs[0].isUp {
-						s.enterDirRow(s.picker.visibleDirs[0])
+					} else if s.picker.exactDirValid {
+						s.submitLocalProject(s.resolveLocalSubmitPath(), false)
+					} else if !s.picker.truncatedScan && s.picker.totalMatches == 1 && len(s.picker.visibleDirs) == 1 && !s.picker.visibleDirs[0].isUp {
+						s.browsePickerDirectory(s.picker.visibleDirs[0].fullPath)
 						key.SetText(s.picker.pathInput)
-						return true
 					}
-					if target := s.resolveLocalSubmitPath(); target != "" {
-						s.submitLocalProject(target, false)
-						return true
-					}
-					if len(s.picker.visibleDirs) > 0 {
-						s.enterDirRow(s.picker.visibleDirs[0])
-						key.SetText(s.picker.pathInput)
-						return true
-					}
+					return true
 				case ui.KeyBackspace:
 					if key.Text() == "" {
 						s.enterPickerMode(pickerModeSources)
@@ -1196,7 +1190,15 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 			})
 		})
 
-		s.pickerSubmitKeyBtn(c, p, "picker-local-add", s.tr("Add"), addShortcut, s.picker.submitting, !canSubmit, func() {
+		submitTarget := s.resolveLocalSubmitPath()
+		addShortcut := "Enter"
+		if s.hasHighlightedDir() || !s.picker.exactDirValid {
+			addShortcut = "Ctrl Enter"
+			if ui.Cmd == ui.Super {
+				addShortcut = "⌘ Enter"
+			}
+		}
+		s.pickerSubmitKeyBtn(c, p, "picker-local-add", s.tr("Add"), addShortcut, s.picker.submitting, submitTarget == "", func() {
 			s.submitLocalProject(submitTarget, false)
 		})
 	})
@@ -1209,15 +1211,11 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 	}
 	if s.picker.canInitGit && s.picker.initGitPath != "" {
 		ui.Row(c).FillWidth().Padding(8, 14).Gap(10).AlignItems(ui.Center).
-			Background(p.SurfaceRaised).BorderWidth(1, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+			Background(settingsGlassTrackBg(p)).BorderWidth(1, 0, 1, 0).BorderColor(settingsGlassCardBorder(p)).Children(func() {
 			ui.Icon(c, kubai.FolderGit2()).FontSize(14).TextColor(p.Accent).Shrink(0)
 			ui.Text(c, s.tr("This folder is not a Git repository with an initial commit yet.")).FontSize(12).TextColor(p.TextMuted).Grow(1).MinWidth(0)
-			lobeBtn(c, p, "picker-init-git-add", s.tr("Initialize Git & Add"), btnOpts{
-				Variant: action.Primary,
-				Size:    ltheme.Small,
-				Icon:    kubai.FolderGit2(),
-				Loading: s.picker.submitting,
-			}).OnClick(func() { s.submitLocalProject(s.picker.initGitPath, true) })
+			initBtn := settingsGlassButton(c, p, "picker-init-git-add", s.tr("Initialize Git & Add"), kubai.FolderGit2(), false, s.picker.submitting, false, nil)
+			onSingleActivation(initBtn, func() { s.submitLocalProject(s.picker.initGitPath, true) })
 		})
 	}
 
@@ -1232,93 +1230,70 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 		RowTransition: rowTr,
 		ReduceMotion:  reduceMotion,
 	})
-	ui.Column(c).FillWidth().Padding(4, 10, 10, 10).Gap(2).Children(func() {
+	results := ui.Column(c.Key("picker-local-results")).FillWidth().Padding(4, 10, 10, 10).Gap(2)
+	listHeight := ui.Local(results, "list-height", func() float32 { return 34 })
+	results.Children(func() {
 		ui.Row(c).FillWidth().Padding(4, 8, 6, 8).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, s.tr("Directories")).FontSize(12).FontWeight(500).TextColor(p.TextSubtle)
 			ui.Spacer(c)
 			if s.picker.scanning {
 				feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
-			} else if s.picker.totalMatches > len(s.picker.visibleDirs) || s.picker.truncatedScan {
+			} else if !s.picker.allDirMatchesVisible() {
 				ui.Text(c, s.tr("Keep typing to narrow results")).FontSize(11).TextColor(p.TextSubtle)
 			}
 		})
 
-		if len(s.picker.visibleDirs) == 0 && !s.picker.scanning {
+		if s.picker.scanning {
+			// Keep the footer in place while the old directory is no longer clickable.
+			ui.Box(c.Key("picker-dir-pending")).FillWidth().Height(*listHeight)
+		} else if len(s.picker.visibleDirs) == 0 {
+			*listHeight = 34
 			ui.Text(c.Key("picker-dir-empty"), s.tr("No matching directories")).FontSize(12.5).TextColor(p.TextMuted).Padding(10, 10).Transition(emptyTr)
-		} else if len(s.picker.visibleDirs) > 0 {
-			ui.Scroll(c.Key("picker-dir-scroll")).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-				listCol := ui.Column(c.Key("picker-dir-list")).FillWidth().Gap(2)
-				var hlItems []menuHighlightItem
-				var selectedKey, hoveredKey string
-				var hlActive bool
-				paintDirHL := func(pt *ui.Painter, pr ui.Rect, _, selectedMix, alpha float32) {
-					paintSearchHighlight(pt, pr, 8, p.Surface, p.SurfaceHover, ui.Transparent, selectedMix, alpha)
-				}
-				listCol.Children(func() {
-					for i, item := range s.picker.visibleDirs {
-						entry := item
-						active := i == s.picker.dirIndex
-						rowKey := "dir-row-" + entry.fullPath
-						if entry.isUp {
-							rowKey = "dir-row-up"
-						}
-						row := ui.ButtonBase(c.Key(rowKey)).Label(entry.name).
-							FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(8).
-							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(rowTr)
-						hov := row.Hovered()
-						if active {
-							selectedKey = rowKey
-						}
-						if hov {
-							hoveredKey = rowKey
-						}
-						hlItems = append(hlItems, menuHighlightItem{Key: rowKey, El: row, Selected: active})
-						if active || hov {
-							selMix := float32(0)
-							if active {
-								selMix = 1
-							}
-							row.Draw(func(pt *ui.Painter, r ui.Rect) {
-								if hlActive {
-									return
-								}
-								paintDirHL(pt, r, 0, selMix, 1)
-							})
-						}
-						row.Children(func() {
-							ic := kubai.Folder()
-							if entry.isUp {
-								ic = kubai.CornerLeftUp()
-							}
-							ui.Icon(c, ic).FontSize(15).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, entry.name).FontSize(13.5).FontWeight(480).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							if entry.hint != "" {
-								ui.Text(c, entry.hint).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-							}
-						}).OnClick(func() { s.enterDirRow(entry) })
+		} else {
+			parent := parseDirQuery(s.picker.pathInput, s.picker.homeDir).parentDir
+			scroll := ui.Scroll(c.Key("picker-dir-scroll-"+cacheKeyForDir(parent))).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0)
+			if height := scroll.LayoutBounds().H; height > 0 {
+				*listHeight = height
+			}
+			scroll.Children(func() {
+				s.pickerOptionList(c, p, "picker-dir", len(s.picker.visibleDirs), s.picker.dirIndex, func(i int, active bool) (string, ui.Element) {
+					entry := s.picker.visibleDirs[i]
+					key := "dir-row-" + entry.fullPath
+					icon := kubai.Folder()
+					if entry.isUp {
+						key = "dir-up-" + entry.fullPath
+						icon = kubai.CornerLeftUp()
 					}
+					row := ui.ButtonBase(c.Key(key)).Label(entry.name).KeepFocus().
+						FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(radiusMenuRow).
+						AlignItems(ui.Center).Justify(ui.Start).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(rowTr)
+					row.Children(func() {
+						color := p.IconMuted
+						if active {
+							color = p.Accent
+						} else if row.Hovered() {
+							color = p.Text
+						}
+						ui.Icon(c, icon).FontSize(15).TextColor(color).Shrink(0)
+						ui.Text(c, entry.name).FontSize(13.5).FontWeight(480).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						if entry.hint != "" {
+							ui.Text(c, entry.hint).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+						}
+						ui.Icon(c, kubai.ChevronRight()).FontSize(13).TextColor(color).Opacity(boolToF32(row.Hovered())).Shrink(0)
+					})
+					onSingleActivation(row, func() { s.browsePickerDirectory(entry.fullPath) })
+					return key, row
 				})
-				if len(hlItems) > 0 {
-					activeKey, fromKbd := resolveMenuActiveHighlight(listCol, "picker-dir-hl", selectedKey, hoveredKey)
-					hlSnap := attachSlidingMenuHighlight(listCol, "picker-dir-hl", activeKey, hlItems, menuHighlightOpts{
-						ReduceMotion:      reduceMotion,
-						Instant:           instant || p.Transition.Duration < 0,
-						KeyboardTriggered: fromKbd,
-					}, paintDirHL)
-					hlActive = hlSnap.Active
-				}
 			})
 		}
 	})
 
-	// Footer: [↑] [↓] 移动  ([Enter] 进入 when highlighted)  [Backspace] 返回  [Esc] 关闭      在 文件资源管理器 中打开
-	ui.Row(c).FillWidth().Height(40).Padding(0, 14).Gap(10).AlignItems(ui.Center).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+	pickerFooter(c, p).Children(func() {
 		s.pickerKeyHintPair(c, p, []string{"↑", "↓"}, s.tr("Move"))
-		if hasHighlighted {
+		if s.hasHighlightedDir() {
 			s.pickerKeyHintPair(c, p, []string{"Enter"}, s.tr("Enter folder"))
 		}
-		s.pickerKeyHintPair(c, p, []string{"Backspace"}, s.tr("Back"))
+		s.pickerKeyHintPair(c, p, []string{"Tab"}, s.trPair("Complete", "补全"))
 		s.pickerKeyHintPair(c, p, []string{"Esc"}, s.tr("Close"))
 		ui.Spacer(c)
 
@@ -1328,14 +1303,8 @@ func (s *desktop) projectPickerLocalView(c *ui.Context, p palette) {
 		} else if runtime.GOOS != "windows" {
 			openLabel = s.tr("Open in File Manager")
 		}
-		nativeBtn := ui.ButtonBase(c.Key("picker-open-native-fm")).Label(openLabel).
-			Height(26).Padding(0, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-		if nativeBtn.Hovered() {
-			nativeBtn.Background(p.SurfaceHover)
-		}
-		nativeBtn.Children(func() {
-			ui.Text(c, openLabel).FontSize(12).FontWeight(500).TextColor(p.TextMuted).SingleLine()
-		}).OnClick(func() { s.openNativeFolderDialog(false) })
+		nativeBtn := settingsGlassButton(c, p, "picker-open-native-fm", openLabel, kubai.FolderOpen(), false, false, false, nil)
+		onSingleActivation(nativeBtn, func() { s.openNativeFolderDialog(false) })
 	})
 }
 
@@ -1344,18 +1313,11 @@ func (s *desktop) projectPickerCreateView(c *ui.Context, p palette) {
 	canCreate := name != "" && !s.picker.submitting
 
 	// Top input bar: ← | Project name | [创建 [Enter]]
-	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Height(52).Padding(0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := glassFieldInput(c.Key("picker-create-name"), p, &s.picker.nameOrURL, field.InputProps{
-				Placeholder: s.tr("Project name (e.g. my-app)"),
-				Variant:     field.InputBorderless,
-				Size:        ltheme.Middle,
-			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(s.tr("Project name"))
-			if s.picker.needFocus {
-				s.picker.needFocus = false
-				in.Focus()
-			}
+			in := s.pickerHeaderInput(c, p, "picker-create-name", &s.picker.nameOrURL,
+				s.tr("Project name (e.g. my-app)"), s.tr("Project name"), kubai.FolderGit2())
 			if in.Changed() {
 				s.picker.submitErr = ""
 			}
@@ -1388,10 +1350,11 @@ func (s *desktop) projectPickerCreateView(c *ui.Context, p palette) {
 		return strings.TrimRight(toSlashPath(s.picker.destParent), "/") + "/" + name
 	}())
 
-	ui.Row(c).FillWidth().Height(40).Padding(0, 14).Gap(12).AlignItems(ui.Center).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+	pickerFooter(c, p).Children(func() {
 		s.pickerKeyHintPair(c, p, []string{"Enter"}, s.tr("Create"))
-		s.pickerKeyHintPair(c, p, []string{"Backspace"}, s.tr("Back"))
+		if name == "" {
+			s.pickerKeyHintPair(c, p, []string{"Backspace"}, s.tr("Back"))
+		}
 		s.pickerKeyHintPair(c, p, []string{"Esc"}, s.tr("Close"))
 	})
 }
@@ -1404,18 +1367,10 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 		placeholder = s.tr("owner/repo (e.g. org/vortex)")
 	}
 
-	ui.Row(c).FillWidth().Height(50).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Height(52).Padding(0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 		s.pickerHeaderBackBtn(c, p, func() { s.enterPickerMode(pickerModeSources) })
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			in := glassFieldInput(c.Key("picker-clone-url"), p, &s.picker.nameOrURL, field.InputProps{
-				Placeholder: placeholder,
-				Variant:     field.InputBorderless,
-				Size:        ltheme.Middle,
-			}).FontSize(14).LineHeight(1.45).MinHeight(30).Label(placeholder)
-			if s.picker.needFocus {
-				s.picker.needFocus = false
-				in.Focus()
-			}
+			in := s.pickerHeaderInput(c, p, "picker-clone-url", &s.picker.nameOrURL, placeholder, placeholder, kubai.Link2())
 			if in.Changed() {
 				s.picker.submitErr = ""
 			}
@@ -1447,10 +1402,11 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 	}
 	s.pickerDestAndErrorBody(c, p, s.tr("Clone into"), preview)
 
-	ui.Row(c).FillWidth().Height(40).Padding(0, 14).Gap(12).AlignItems(ui.Center).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+	pickerFooter(c, p).Children(func() {
 		s.pickerKeyHintPair(c, p, []string{"Enter"}, s.tr("Clone"))
-		s.pickerKeyHintPair(c, p, []string{"Backspace"}, s.tr("Back"))
+		if raw == "" {
+			s.pickerKeyHintPair(c, p, []string{"Backspace"}, s.tr("Back"))
+		}
 		s.pickerKeyHintPair(c, p, []string{"Esc"}, s.tr("Close"))
 	})
 }
@@ -1460,17 +1416,37 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, destLabel).FontSize(12).FontWeight(500).TextColor(p.TextSubtle).Shrink(0)
 			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				glassFieldInput(c.Key("picker-dest-parent"), p, &s.picker.destParent, field.InputProps{
+				in := glassFieldInput(c.Key("picker-dest-parent"), p, &s.picker.destParent, field.InputProps{
 					Placeholder: s.defaultProjectParentDir(),
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
 				}).Font(p.CodeFont).FontSize(12).LineHeight(1.4).MinHeight(22).Label(destLabel)
+				if s.picker.focusDest {
+					s.picker.focusDest = false
+					focusPickerField(in, s.picker.destParent)
+				}
+				guardPickerKeyRepeats(in, &s.picker.destParent).OnTextKey(func(key ui.TextKey) bool {
+					switch key.Key {
+					case ui.KeyEnter:
+						if key.Mods != 0 {
+							return false
+						}
+						s.picker.destParent = key.Text()
+						if s.picker.mode == pickerModeCreate {
+							s.submitCreateProject()
+						} else {
+							s.submitCloneProject()
+						}
+						return true
+					case ui.KeyEscape:
+						s.closeProjectPicker()
+						return true
+					}
+					return false
+				})
 			})
-			lobeBtn(c, p, "picker-browse-parent", s.tr("Browse…"), btnOpts{
-				Variant: action.Default,
-				Size:    ltheme.Small,
-				Icon:    kubai.FolderOpen(),
-			}).OnClick(func() { s.openNativeFolderDialog(true) })
+			browse := settingsGlassButton(c, p, "picker-browse-parent", s.tr("Browse…"), kubai.FolderOpen(), false, false, false, nil)
+			onSingleActivation(browse, func() { s.openNativeFolderDialog(true) })
 		})
 
 		if previewPath != "" {
@@ -1487,94 +1463,48 @@ func (s *desktop) pickerDestAndErrorBody(c *ui.Context, p palette, destLabel, pr
 	})
 }
 
+func pickerFooter(c *ui.Context, p palette) ui.Element {
+	return ui.Row(c).FillWidth().Height(42).Padding(0, 12).Gap(10).AlignItems(ui.Center).
+		BorderWidth(1, 0, 0, 0).BorderColor(settingsGlassCardBorder(p))
+}
+
 func (s *desktop) pickerHeaderBackBtn(c *ui.Context, p palette, onBack func()) {
-	btn := ui.ButtonBase(c.Key("picker-back")).Label(s.tr("Back")).
-		Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-	if btn.Hovered() {
-		btn.Background(p.SurfaceHover)
-	}
+	btn := ui.ButtonBase(c.Key("picker-back")).Label(s.tr("Back")).Size(30, 30).
+		Radius(radiusControl).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
+	btn.Background(settingsGlassControlBg(p, btn.Hovered())).Border(1, settingsGlassCardBorder(p))
 	btn.Children(func() {
 		ui.Icon(c, kubai.ArrowLeft()).FontSize(15).TextColor(p.TextMuted)
-	}).OnClick(onBack)
+	})
+	onSingleActivation(btn, onBack)
 }
 
 func (s *desktop) pickerSubmitKeyBtn(c *ui.Context, p palette, key, label, shortcut string, loading, disabled bool, onClick func()) {
-	if shortcut == "" {
-		shortcut = "Enter"
-	}
-	if p.Nebula {
-		btn := ui.ButtonBase(c.Key(key)).Label(label).
-			Height(30).Padding(0, 8, 0, 12).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
-			Disabled(disabled).Transition(p.Transition)
-		if disabled {
-			btn.Background(p.SurfaceHover).Opacity(0.45).Cursor(ui.CursorNotAllowed)
-		} else {
-			btn.Cursor(ui.CursorPointer)
-			hov := btn.Hovered()
-			prs := btn.Pressed()
-			btn.Draw(func(pt *ui.Painter, r ui.Rect) {
-				c0, c1 := p.SendGrad[0], p.SendGrad[1]
-				if prs {
-					c0 = c0.Mix(ui.RGB(0, 0, 0), 0.10)
-					c1 = c1.Mix(ui.RGB(0, 0, 0), 0.10)
-				} else if hov {
-					c0 = c0.Mix(ui.RGB(255, 255, 255), 0.08)
-					c1 = c1.Mix(ui.RGB(255, 255, 255), 0.08)
-				}
-				pt.Shadow(r, 8, 0, 2, 12, 0, p.SendGrad[0].Alpha(0.28))
-				pt.FillGradient(r, ui.LinearGradient{
-					Angle: 135,
-					Stops: []ui.GradientStop{
-						{Color: c0, At: 0},
-						{Color: c1, At: 1},
-					},
-				}, 8)
-			})
-		}
-		fg := ui.Hex("#FFFFFF")
-		kbdBg := ui.RGBA(255, 255, 255, 0.18)
-		kbdBd := ui.RGBA(255, 255, 255, 0.25)
-		if disabled {
-			fg = p.TextSubtle
-			kbdBg = p.Surface
-			kbdBd = p.BorderSubtle
-		}
-		btn.Children(func() {
-			if loading {
-				feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
-			}
-			ui.Text(c, label).FontSize(12.5).FontWeight(600).TextColor(fg).SingleLine()
-			ui.Box(c).Padding(1, 5).Radius(5).Background(kbdBg).Border(1, kbdBd).Children(func() {
-				ui.Text(c, shortcut).Font(p.CodeFont).FontSize(10.5).FontWeight(540).TextColor(fg).SingleLine()
-			})
-		}).OnClick(onClick)
-		return
-	}
-	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(30).Padding(0, 6, 0, 10).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
-		Background(p.Canvas).Border(1, p.Border).Disabled(disabled).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
+	disabled = disabled || loading
+	btn := ui.ButtonBase(c.Key(key)).Label(label).Height(32).Padding(0, 7, 0, 11).Gap(6).
+		Radius(radiusControl).AlignItems(ui.Center).Shrink(0).Disabled(disabled).Transition(p.Transition)
+	stylePrimaryActionButton(btn, p, disabled, radiusControl)
+	chipBg := ui.RGBA(255, 255, 255, 0.16)
+	chipBorder := ui.RGBA(255, 255, 255, 0.30)
 	if disabled {
-		btn.Opacity(0.5)
-	} else if btn.Hovered() {
-		btn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
+		chipBg, chipBorder = settingsGlassTrackBg(p), settingsGlassCardBorder(p)
 	}
 	btn.Children(func() {
 		if loading {
 			feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
 		}
-		ui.Text(c, label).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine()
-		ui.Box(c).Padding(1, 5).Radius(5).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-			ui.Text(c, shortcut).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
+		ui.Text(c, label).FontSize(12.5).FontWeight(580).SingleLine()
+		ui.Box(c).Height(20).Padding(0, 5).Radius(radiusBadge).Center().Background(chipBg).Border(1, chipBorder).Children(func() {
+			ui.Text(c, shortcut).Font(p.CodeFont).FontSize(10.5).FontWeight(540).SingleLine()
 		})
-	}).OnClick(onClick)
+	})
+	onSingleActivation(btn, onClick)
 }
 
 func (s *desktop) pickerKeyHintPair(c *ui.Context, p palette, keys []string, label string) {
 	ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 		for _, k := range keys {
-			ui.Box(c).MinWidth(20).Height(20).Padding(0, 5).Radius(5).Center().
-				Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
+			ui.Box(c).MinWidth(20).Height(20).Padding(0, 5).Radius(radiusBadge).Center().
+				Background(settingsGlassTrackBg(p)).Border(1, settingsGlassCardBorder(p)).Children(func() {
 				ui.Text(c, k).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
 			})
 		}

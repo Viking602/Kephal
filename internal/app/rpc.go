@@ -29,13 +29,14 @@ type ProbeParams struct {
 
 type ThreadParams struct {
 	ThreadID            string
-	ExtraThreads        []string `json:"ExtraThreads,omitempty"`
-	Limit               int      `json:"Limit,omitempty"`
-	MaxTurns            int      `json:"MaxTurns,omitempty"`
-	AfterSeq            int64    `json:"AfterSeq,omitempty"`
-	Compact             bool     `json:"Compact,omitempty"`
-	SkipExtras          bool     `json:"SkipExtras,omitempty"`
-	TimelineEventsAfter int64    `json:"TimelineEventsAfter,omitempty"`
+	ExtraThreads        []string         `json:"ExtraThreads,omitempty"`
+	Limit               int              `json:"Limit,omitempty"`
+	MaxTurns            int              `json:"MaxTurns,omitempty"`
+	AfterSeq            int64            `json:"AfterSeq,omitempty"`
+	Compact             bool             `json:"Compact,omitempty"`
+	SkipExtras          bool             `json:"SkipExtras,omitempty"`
+	TimelineEventsAfter int64            `json:"TimelineEventsAfter,omitempty"`
+	TimelineCursors     map[string]int64 `json:"TimelineCursors,omitempty"`
 }
 type ProjectParams struct {
 	Path    string
@@ -171,11 +172,19 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 			Limit:               p.Limit,
 			MaxTurns:            p.MaxTurns,
 			AfterSeq:            p.AfterSeq,
-			Compact:             p.Compact,
 			SkipExtras:          p.SkipExtras,
 			TimelineEventsAfter: p.TimelineEventsAfter,
+			TimelineCursors:     p.TimelineCursors,
 		})
-		if err == nil && a.browserMgr != nil {
+		if err != nil {
+			return nil, err
+		}
+		snap.Timeline = a.prepareTimeline(ctx, snap.Timeline, p.Compact)
+		for id, extra := range snap.ExtraTimelines {
+			extra.Entries = a.prepareTimeline(ctx, extra.Entries, p.Compact)
+			snap.ExtraTimelines[id] = extra
+		}
+		if a.browserMgr != nil {
 			snap.BrowserRevision = a.browserMgr.Revision()
 		}
 		return snap, err
@@ -193,8 +202,10 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		entries, older, err := a.db.HistoryWithOptions(p.ThreadID, p.Before, store.TimelineOptions{
 			Limit:    p.Limit,
 			MaxTurns: p.MaxTurns,
-			Compact:  p.Compact,
 		})
+		if err == nil {
+			entries = a.prepareTimeline(ctx, entries, p.Compact)
+		}
 		return History{Entries: entries, HasOlder: older}, err
 	case "timeline.entry":
 		p, err := params[EntryParams](req)
@@ -204,7 +215,11 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		if strings.TrimSpace(p.EntryID) == "" {
 			return nil, fmt.Errorf("%w: entry ID is required", domain.ErrInvalid)
 		}
-		return a.db.TimelineEntry(p.ThreadID, p.EntryID)
+		entry, err := a.db.TimelineEntry(p.ThreadID, p.EntryID)
+		if err != nil {
+			return nil, err
+		}
+		return a.prepareTimeline(ctx, []domain.Entry{entry}, false)[0], nil
 	case "probe":
 		p, err := params[ProbeParams](req)
 		if err != nil {

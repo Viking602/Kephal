@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -49,12 +50,13 @@ const (
 // for bandwidth-constrained remote/mobile clients while preserving full PC defaults
 // when zero-valued.
 type TimelineOptions struct {
-	Limit               int   // max entries per page (0 = default historyPage)
-	MaxTurns            int   // if > 0, keep at most the newest MaxTurns distinct RunIDs
-	AfterSeq            int64 // if > 0, delta sync returning only entries with seq > AfterSeq
-	Compact             bool  // if true, trim oversized tool payloads while keeping metadata JSON valid
-	SkipExtras          bool  // if true, do not auto-bundle ExtraTimelines of unrelated active threads
-	TimelineEventsAfter int64 // if > 0, include only background timelines changed since this snapshot cutoff
+	Limit               int              // max entries per page (0 = default historyPage)
+	MaxTurns            int              // if > 0, keep at most the newest MaxTurns distinct RunIDs
+	AfterSeq            int64            // if > 0, delta sync returning only entries with seq > AfterSeq
+	Compact             bool             // if true, trim oversized tool payloads while keeping metadata JSON valid
+	SkipExtras          bool             // if true, do not auto-bundle ExtraTimelines of unrelated active threads
+	TimelineEventsAfter int64            // if > 0, include only background timelines changed since this snapshot cutoff
+	TimelineCursors     map[string]int64 // last snapshot applied to each known desktop timeline
 }
 
 func truncateUTF8Head(s string, maxBytes int) string {
@@ -88,7 +90,8 @@ func compactToolEntry(e domain.Entry) domain.Entry {
 		compacted := false
 		if strings.HasPrefix(trimmed, "{") {
 			var obj map[string]any
-			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj) > 0 {
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			if err := dec.Decode(&obj); err == nil && len(obj) > 0 {
 				changed := false
 				for k, v := range obj {
 					if str, ok := v.(string); ok && len(str) > compactFieldLimit {
@@ -96,9 +99,16 @@ func compactToolEntry(e domain.Entry) domain.Entry {
 						changed = true
 					}
 				}
-				if changed {
+				tail := strings.TrimSpace(trimmed[dec.InputOffset():])
+				if changed || (dec.InputOffset() <= compactOutputCap && len(tail) > compactOutputCap) {
 					if b, merr := json.Marshal(obj); merr == nil {
 						e.Text = string(b)
+						if tail != "" {
+							if len(tail) > compactOutputCap {
+								tail = truncateUTF8Head(tail, compactOutputCap) + "\n… [已折叠完整输出]"
+							}
+							e.Text += "\n" + tail
+						}
 						compacted = true
 					}
 				}
@@ -117,7 +127,9 @@ func compactToolEntry(e domain.Entry) domain.Entry {
 	return e
 }
 
-func compactEntries(rows []domain.Entry) []domain.Entry {
+// CompactEntries trims tool previews after any historical write details have
+// been recovered, before sending a compact timeline to a client.
+func CompactEntries(rows []domain.Entry) []domain.Entry {
 	for i := range rows {
 		if rows[i].Kind == "tool" {
 			rows[i] = compactToolEntry(rows[i])
@@ -167,7 +179,7 @@ func timelineWithOptions(q reader, thread string, before int64, opts TimelineOpt
 			return nil, false, err
 		}
 		if opts.Compact {
-			rows = compactEntries(rows)
+			rows = CompactEntries(rows)
 		}
 		return rows, false, nil
 	}
@@ -186,13 +198,13 @@ func timelineWithOptions(q reader, thread string, before int64, opts TimelineOpt
 		queryLimit = 160
 	}
 
-	rows, err := many[domain.Entry](q, `SELECT data FROM (
-		SELECT seq,data FROM timeline WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?
-	) ORDER BY seq`, thread, before, queryLimit+1)
+	rows, err := many[domain.Entry](q, `SELECT data FROM timeline
+		WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?`, thread, before, queryLimit+1)
 	if err != nil {
 		return nil, false, err
 	}
 
+	slices.Reverse(rows)
 	hadMoreRaw := len(rows) > queryLimit
 	if hadMoreRaw {
 		rows = rows[1:]
@@ -213,15 +225,14 @@ func timelineWithOptions(q reader, thread string, before int64, opts TimelineOpt
 				}
 			}
 			if needSnap {
-				extra, err := many[domain.Entry](q, `SELECT data FROM (
-					SELECT seq,data FROM timeline
-					WHERE thread_id=? AND seq<? AND json_extract(data,'$.RunID')=?
-					ORDER BY seq DESC LIMIT ?
-				) ORDER BY seq`, thread, rows[0].Seq, oldestRun, historyRunSnapCap)
+				extra, err := many[domain.Entry](q, `SELECT data FROM timeline
+					WHERE thread_id=? AND seq<? AND coalesce(run_id,json_extract(data,'$.RunID'))=?
+					ORDER BY seq DESC LIMIT ?`, thread, rows[0].Seq, oldestRun, historyRunSnapCap)
 				if err != nil {
 					return nil, false, err
 				}
 				if len(extra) > 0 {
+					slices.Reverse(extra)
 					rows = append(extra, rows...)
 				}
 			}
@@ -236,7 +247,7 @@ func timelineWithOptions(q reader, thread string, before int64, opts TimelineOpt
 	}
 
 	if opts.Compact {
-		rows = compactEntries(rows)
+		rows = CompactEntries(rows)
 	}
 
 	if len(rows) == 0 {
@@ -349,10 +360,11 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		return out, err
 	}
 	backfillRunTimings(tx, out.Runs)
-	out.Timeline, out.HasOlder, err = timelineWithOptions(tx, thread, 0, opts)
+	foreground, err := snapshotTimeline(tx, thread, out.CutoffSeq, opts)
 	if err != nil {
 		return out, err
 	}
+	out.Timeline, out.HasOlder, out.TimelineDelta = foreground.Entries, foreground.HasOlder, foreground.Delta
 	// Include active background timelines on initial load, and only changed ones on subsequent refreshes.
 	const maxExtraTimelines = 16
 	extraSet := make(map[string]struct{}, len(extraThreads)+4)
@@ -391,14 +403,11 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		extraOpts.AfterSeq = 0
 		out.ExtraTimelines = make(map[string]domain.ThreadTimeline, len(extraOrder))
 		for _, tid := range extraOrder {
-			entries, hasOlder, terr := timelineWithOptions(tx, tid, 0, extraOpts)
+			tl, terr := snapshotTimeline(tx, tid, out.CutoffSeq, extraOpts)
 			if terr != nil {
 				return out, terr
 			}
-			out.ExtraTimelines[tid] = domain.ThreadTimeline{
-				Entries:  entries,
-				HasOlder: hasOlder,
-			}
+			out.ExtraTimelines[tid] = tl
 		}
 	}
 	// Return all pending approvals across threads so sidebar indicators stay live
@@ -414,6 +423,40 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		return out, err
 	}
 	return out, tx.Commit()
+}
+
+func snapshotTimeline(tx *sql.Tx, thread string, cutoff int64, opts TimelineOptions) (domain.ThreadTimeline, error) {
+	after := opts.TimelineCursors[thread]
+	if thread != "" && after > 0 && after <= cutoff && cutoff-after <= deltaPageCap && opts.AfterSeq == 0 && opts.MaxTurns == 0 && opts.Limit == 0 {
+		entries, delta, err := changedTimelineEntries(tx, thread, after)
+		if err != nil {
+			return domain.ThreadTimeline{}, err
+		}
+		if delta {
+			if opts.Compact {
+				entries = CompactEntries(entries)
+			}
+			return domain.ThreadTimeline{Entries: entries, Delta: true}, nil
+		}
+	}
+	entries, older, err := timelineWithOptions(tx, thread, 0, opts)
+	return domain.ThreadTimeline{Entries: entries, HasOlder: older}, err
+}
+
+// Runtime updates keep the original entry sequence even as stdout, reasoning or
+// usage changes. Read each changed entry once inside the snapshot transaction.
+// Lifecycle and untracked events can also remove or rewrite multiple entries.
+func changedTimelineEntries(tx *sql.Tx, thread string, after int64) ([]domain.Entry, bool, error) {
+	var full bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM events WHERE seq>? AND (thread_id=? OR thread_id='')
+		AND entry_seq IS NULL AND kind NOT IN ('DraftSaved','QuotaUpdated'))`, after, thread).Scan(&full)
+	if err != nil || full {
+		return nil, false, err
+	}
+	entries, err := many[domain.Entry](tx, `SELECT data FROM timeline WHERE thread_id=? AND seq IN (
+		SELECT CASE WHEN entry_seq=0 THEN seq ELSE entry_seq END FROM events WHERE seq>? AND thread_id=?
+	) ORDER BY seq`, thread, after, thread)
+	return entries, true, err
 }
 
 func changedTimelineThreads(tx *sql.Tx, selected string, after int64, limit int) ([]string, error) {

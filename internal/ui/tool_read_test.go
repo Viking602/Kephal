@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/domain"
@@ -30,7 +29,7 @@ func TestReadSummaryShowsExpandedFilenames(t *testing.T) {
 	}
 	again := s.classifyShellCommand("cat internal/terminal/parser.go", false, nil)
 	both := []parsedTool{pt, again}
-	if got := computeExploreGroupStats(nil, both, time.Now()).Files; got != 2 {
+	if got := computeExploreGroupStats(nil, both).Files; got != 2 {
 		t.Fatalf("explore group counted %d files", got)
 	}
 	if label, _, _, _, _ := s.summarizeToolGroup(both); label != "读取了 2 个文件" {

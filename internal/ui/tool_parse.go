@@ -24,6 +24,7 @@ const (
 	toolCatCommand  toolCategory = "command"
 	toolCatWeb      toolCategory = "web"
 	toolCatSubagent toolCategory = "subagent"
+	toolCatWait     toolCategory = "wait"
 	toolCatTool     toolCategory = "tool"
 )
 
@@ -808,6 +809,34 @@ func jsonRawStringField(obj map[string]any, keys ...string) (string, bool) {
 
 var agyEditSummaryRe = regexp.MustCompile(`\(\+(\d+)\s*/\s*-(\d+)\s+lines?\)`)
 
+func retainedEditPath(raw string) string {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			break
+		}
+		name, _ := key.(string)
+		switch strings.ToLower(name) {
+		case "path", "file_path", "filepath", "targetfile", "target_file":
+			var path string
+			if dec.Decode(&path) == nil {
+				return strings.TrimSpace(path)
+			}
+			return ""
+		default:
+			var value json.RawMessage
+			if dec.Decode(&value) != nil {
+				return ""
+			}
+		}
+	}
+	return ""
+}
+
 // extractJSONEditStats computes file path and +added/-removed line counts for
 // Claude (`Edit`, `Write`, `MultiEdit`) and AGY (`edit_file`, `write_file`,
 // `replace_file_content`, `multi_replace_file_content`) JSON payloads, including
@@ -817,6 +846,13 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 	if obj == nil {
 		trimmed := strings.TrimSpace(raw)
 		if !strings.HasPrefix(trimmed, "{") {
+			return nil, 0, 0, false
+		}
+		if strings.HasSuffix(trimmed, domain.TruncatedOutputSuffix) {
+			// A clipped journal entry cannot provide complete line totals.
+			if fp := retainedEditPath(trimmed); fp != "" {
+				return []fileEditStat{{Path: fp}}, 0, 0, false
+			}
 			return nil, 0, 0, false
 		}
 		// Partial streaming JSON fallback (e.g. Claude `input_json_delta` mid-edit).
@@ -869,7 +905,7 @@ func extractJSONEditStats(raw string) ([]fileEditStat, int, int, bool) {
 			added, removed = diffBlockLines(oldStr, newStr)
 		} else if content, hasContent := jsonRawStringField(obj, "content", "Content", "CodeContent", "codeContent"); hasContent {
 			hasStructuredEdit = true
-			added = countTextLines(content)
+			added = max(countTextLines(content), jsonIntField(obj, domain.WritePreviewLinesKey))
 		}
 	}
 
@@ -1067,6 +1103,7 @@ func formatJSONEditAsDiff(raw string) (string, bool) {
 	}
 	fp := jsonStringField(obj, "file_path", "filePath", "path", "targetFile", "target_file")
 	var lines []string
+	omitted := 0
 
 	appendHunk := func(header string, hunk []string) {
 		if len(hunk) == 0 {
@@ -1128,6 +1165,7 @@ func formatJSONEditAsDiff(raw string) (string, bool) {
 			for _, l := range splitDiffLines(content) {
 				lines = append(lines, "+"+l)
 			}
+			omitted = max(0, jsonIntField(obj, domain.WritePreviewLinesKey)-countTextLines(content))
 		}
 	}
 
@@ -1140,8 +1178,11 @@ func formatJSONEditAsDiff(raw string) (string, bool) {
 	}
 
 	if len(lines) > maxDiffLines {
-		extra := len(lines) - maxDiffLines
-		lines = append(lines[:maxDiffLines], fmt.Sprintf("... (+%d more lines)", extra))
+		omitted += len(lines) - maxDiffLines
+		lines = lines[:maxDiffLines]
+	}
+	if omitted > 0 {
+		lines = append(lines, fmt.Sprintf("... (+%d more lines)", omitted))
 	}
 	return strings.Join(lines, "\n"), true
 }

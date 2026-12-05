@@ -165,7 +165,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 	if len(allProjects) == 0 {
 		s.settingsPageHeader(c, p, s.tr("Project"),
 			s.tr("Add a project from the sidebar to configure it here."), nil)
-		ui.Column(c).FillWidth().Padding(32, 24).Gap(12).Radius(14).Clip().AlignItems(ui.Center).
+		ui.Column(c).FillWidth().Padding(32, 24).Gap(12).Radius(radiusCard).Clip().AlignItems(ui.Center).
 			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
 			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
 			ui.Box(c).Size(40, 40).Radius(10).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
@@ -271,11 +271,8 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 			s.settingsBoxRow(c, p, s.tr("Name"),
 				s.tr("The name for this project in the sidebar and session lists."),
 				true, nameReset, func() {
-					box := ui.Row(c).Width(240).Height(32).Padding(0, 10).Radius(9).AlignItems(ui.Center).
-						Background(settingsGlassTint(p, 0.58, 0.42)).Border(1, settingsGlassCardBorder(p)).Transition(p.Transition)
-					if box.FocusWithin() {
-						box.Background(settingsGlassTint(p, 0.80, 0.56)).BorderColor(p.Accent)
-					}
+					box := ui.Row(c).Width(240).Height(32).Padding(0, 10).AlignItems(ui.Center)
+					styleGlassField(box, p, false)
 					box.Children(func() {
 						in := glassTextInput(c.Key("proj-name-input-"+proj.ID), p, &s.settingsProjectNameDraft).
 							Label(s.tr("Project name")).Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false)
@@ -324,43 +321,12 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 			s.settingsBoxRow(c, p, s.tr("Pin"),
 				s.tr("Pinned projects come first in project pickers."),
 				true, nil, func() {
-					pinned := proj.Pinned
-					if p.Nebula {
-						nebulaToggleSwitch(c, p, "proj-pin-switch-"+proj.ID, s.tr("Pin project"), pinned, false, func(next bool) {
-							v := next
-							s.updateProject(app.ProjectUpdateParams{
-								ProjectID: proj.ID,
-								Pinned:    &v,
-							})
-						})
-						return
-					}
-					sw := ui.SwitchBase(c.Key("proj-pin-switch-"+proj.ID), &pinned).Label(s.tr("Pin project")).
-						Size(38, 22).Padding(2).Radius(999).AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).Transition(p.Transition)
-					if pinned {
-						sw.Background(p.Accent).Justify(ui.End)
-					} else {
-						offBg := ui.Hex("#d5d9e2")
-						if p.Dark {
-							offBg = ui.Hex("#323544")
-						}
-						if sw.Hovered() {
-							offBg = offBg.Mix(p.Text, 0.08)
-						}
-						sw.Background(offBg).Justify(ui.Start)
-					}
-					sw.Children(func() {
-						ui.Box(c).Size(18, 18).Radius(9).Background(ui.Hex("#FFFFFF")).
-							Shadow(0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.22))
-					})
-					if sw.Changed() || pinned != proj.Pinned {
-						next := pinned
+					nebulaToggleSwitch(c, p, "proj-pin-switch-"+proj.ID, s.tr("Pin project"), proj.Pinned, false, func(next bool) {
 						s.updateProject(app.ProjectUpdateParams{
 							ProjectID: proj.ID,
 							Pinned:    &next,
 						})
-					}
+					})
 				})
 
 			// Row: Archive
@@ -607,7 +573,7 @@ func lastPathSegment(raw string) string {
 
 func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current domain.Project, allProjects []domain.Project) {
 	trigger := ui.ButtonBase(c.Key("settings-project-scope-trigger")).Label(s.tr("Project")+": "+current.Name).
-		Height(30).Padding(0, 10, 0, 8).Gap(7).Radius(999).AlignItems(ui.Center).
+			Height(30).Padding(0, 10, 0, 8).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).Transition(p.Transition)
 	hovered := trigger.Hovered() || s.settingsProjectPopOpen
 	trigger.Background(settingsGlassControlBg(p, hovered)).Border(1, settingsGlassCardBorder(p))
@@ -635,7 +601,7 @@ func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current
 
 	ui.PopoverBase(c.Key("settings-project-scope-pop"), trigger, &s.settingsProjectPopOpen, func(panel ui.Element) {
 		panel.AttachTo(trigger, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(296).Radius(14).Material(liquidDropdownMaterial(p, s.themeWave.active)).
+		panel.Width(296).Radius(radiusShell).Material(liquidDropdownMaterial(p, s.themeWave.active)).
 			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 			Clip().TextColor(p.Text).Transition(motion.Popup())
 
@@ -749,7 +715,7 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 
 		ui.PopoverBase(c.Key("proj-icon-pop-"+proj.ID), btn, &s.settingsProjectIconPopOpen, func(panel ui.Element) {
 			panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-			panel.Width(284).Padding(14).Radius(16).Material(liquidPopoverMaterial(p, s.themeWave.active)).
+			panel.Width(284).Padding(14).Radius(radiusShell).Material(liquidPopoverMaterial(p, s.themeWave.active)).
 				Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
 				Clip().TextColor(p.Text).Transition(motion.Popup())
 
@@ -783,27 +749,16 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 
 			panel.Children(func() {
 				ui.Column(c).FillWidth().Gap(12).Children(func() {
-					// Style segmented tabs: Monogram vs Lucide Symbol
-					ui.Row(c).FillWidth().Gap(4).Padding(3).Radius(9).
-						Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-						tabBtn := func(key, label string, active bool, onClick func()) {
-							tb := ui.ButtonBase(c.Key("icon-tab-" + key)).Label(label).
-								Grow(1).Basis(0).Height(26).Radius(6).Center().Cursor(ui.CursorPointer)
-							styleGlassOptionRow(tb, p, active, tb.Hovered())
-							fg := p.TextMuted
-							if active {
-								fg = p.Accent
-							}
-							tb.Children(func() {
-								ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(fg).SingleLine()
-							}).OnClick(onClick)
-						}
-						tabBtn("mono", s.tr("Monogram"), curKind != "lucide", func() {
-							applyIcon("monogram", curColor, "", curText)
-						})
-						tabBtn("sym", s.tr("Symbol"), curKind == "lucide", func() {
+					kind := 0
+					if curKind == "lucide" {
+						kind = 1
+					}
+					settingsGlassSegmented(c, p, "project-icon-kind", []string{s.tr("Monogram"), s.tr("Symbol")}, kind, func(next int) {
+						if next == 1 {
 							applyIcon("lucide", curColor, curSym, "")
-						})
+						} else {
+							applyIcon("monogram", curColor, "", curText)
+						}
 					})
 
 					// Color swatches row (8 curated T3 colors)
@@ -864,8 +819,8 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 						// Custom 1-2 character monogram input
 						ui.Column(c).FillWidth().Gap(6).Children(func() {
 							ui.Text(c, s.tr("Custom text")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle)
-							ui.Row(c).FillWidth().Height(32).Padding(0, 10).Radius(8).AlignItems(ui.Center).
-								Background(settingsGlassTint(p, 0.56, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+							box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).AlignItems(ui.Center)
+							styleGlassField(box, p, false).Children(func() {
 								in := glassTextInput(c.Key("icon-mono-text-"+proj.ID), p, &s.settingsProjectIconText).
 									Placeholder(monogramLetters(proj.Name)).PlaceholderColor(p.TextSubtle).
 									Label(s.tr("Custom text")).Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false)

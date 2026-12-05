@@ -2,7 +2,6 @@ package ui
 
 import (
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 )
 
@@ -19,7 +18,7 @@ func glassContextMenuOptions(p palette) ui.PopoverMenuOptions {
 			styleLiquidMenuPanelDir(panel, p, motion.Bottom, false)
 		},
 		Item: func(row ui.Element) {
-			row.Height(30).Padding(0, 9).Gap(8).Radius(9).FontSize(13).
+			row.Height(30).Padding(0, 9).Gap(8).Radius(radiusMenuRow).FontSize(13).
 				Background(ui.Transparent).Border(1, ui.Transparent).TextColor(p.Text)
 			if row.IsDisabled() {
 				row.TextColor(p.TextMuted)
@@ -37,12 +36,4 @@ func glassTextInput(c *ui.Context, p palette, value *string) ui.Element {
 
 func glassTextArea(c *ui.Context, p palette, value *string) ui.Element {
 	return glassEditMenu(ui.TextAreaBase(c, value), p)
-}
-
-func glassFieldInput(c *ui.Context, p palette, value *string, props field.InputProps) ui.Element {
-	return glassEditMenu(field.Input(c, value, props), p)
-}
-
-func glassFieldTextArea(c *ui.Context, p palette, value *string, props field.TextAreaProps) ui.Element {
-	return glassEditMenu(field.TextArea(c, value, props), p)
 }

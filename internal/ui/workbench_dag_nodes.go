@@ -322,11 +322,8 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 
 			// Quick search bar
 			ui.Row(c).FillWidth().Padding(8, 10, 4, 10).Shrink(0).Children(func() {
-				sBox := ui.Row(c).FillWidth().Height(27).Padding(0, 8).Gap(6).Radius(7).AlignItems(ui.Center).
-					Background(p.SurfaceRaised).Border(1, p.BorderSubtle)
-				if sBox.FocusWithin() {
-					sBox.BorderColor(p.Accent)
-				}
+				sBox := ui.Row(c).FillWidth().Height(27).Padding(0, 8).Gap(6).AlignItems(ui.Center)
+				styleGlassField(sBox, p, false)
 				ph := "Filter plugins…"
 				if zh {
 					ph = "筛选节点插件…"
@@ -649,8 +646,8 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 								idx := i
 								mnt := &ns.editing.Sandbox.Mounts[idx]
 								ui.Row(c.Key(fmt.Sprintf("ns-mnt-%s-%d", ns.loadedID, idx))).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
-									pBox := ui.Row(c).Grow(1).Height(27).Padding(0, 8).Radius(6.5).AlignItems(ui.Center).
-										Background(p.Surface).Border(1, p.Border)
+									pBox := ui.Row(c).Grow(1).Height(27).Padding(0, 8).AlignItems(ui.Center)
+									styleGlassField(pBox, p, false)
 									pBox.Children(func() {
 										glassTextInput(c.Key(fmt.Sprintf("ns-mnt-path-%s-%d", ns.loadedID, idx)), p, &mnt.Path).
 											Placeholder("src / tests").PlaceholderColor(p.TextSubtle).
@@ -728,8 +725,8 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 							pr := &ns.editing.Properties[idx]
 							ui.Row(c.Key(fmt.Sprintf("ns-prop-%s-%d", ns.loadedID, idx))).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
 								miniInput := func(subKey, ph string, val *string, mono bool) {
-									b := ui.Row(c).Grow(1).Basis(0).MinWidth(0).Height(27).Padding(0, 7).Radius(6.5).AlignItems(ui.Center).
-										Background(p.Surface).Border(1, p.Border)
+									b := ui.Row(c).Grow(1).Basis(0).MinWidth(0).Height(27).Padding(0, 7).AlignItems(ui.Center)
+									styleGlassField(b, p, false)
 									b.Children(func() {
 										in := glassTextInput(c.Key(subKey), p, val).Placeholder(ph).PlaceholderColor(p.TextSubtle).
 											Label(ph).Grow(1).MinWidth(0).FontSize(11).TextColor(p.Text).FocusRing(false)
@@ -863,11 +860,8 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 				if ns.jsonMode {
 					ui.Text(c, "node.json").Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.Text).SingleLine()
 				} else {
-					fBox := ui.Row(c).Width(148).Height(22).Padding(0, 7).Radius(5.5).AlignItems(ui.Center).
-						Background(p.Surface).Border(1, p.BorderSubtle)
-					if fBox.FocusWithin() {
-						fBox.BorderColor(p.Accent)
-					}
+					fBox := ui.Row(c).Width(148).Height(22).Padding(0, 7).AlignItems(ui.Center)
+					styleGlassField(fBox, p, false)
 					fBox.Children(func() {
 						in := glassTextInput(c.Key("ns-script-name-"+ns.loadedID), p, &ns.editing.ScriptName).
 							Placeholder("entrypoint.sh").PlaceholderColor(p.TextSubtle).

@@ -646,8 +646,8 @@ func (s *desktop) settingsPiMarketplaceSection(c *ui.Context, p palette, host ui
 
 	// Search Bar + Sort Control
 	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-		ui.Row(c).Grow(1).MinWidth(220).Height(34).Padding(0, 10).Gap(7).Radius(9).AlignItems(ui.Center).
-			Background(settingsGlassTint(p, 0.56, 0.44)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+		box := ui.Row(c).Grow(1).MinWidth(220).Height(34).Padding(0, 10).Gap(7).AlignItems(ui.Center)
+		styleGlassField(box, p, false).Children(func() {
 			ui.Icon(c, kubai.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
 			glassTextInput(c.Key("ext-pi-market-search"), p, &s.ext.piMarketQuery).
 				Placeholder(s.trPair("Search Pi plugins (e.g. web, subagent, safety, skills)…", "搜索 Pi 插件（如 web、subagent、safety、skills）…")).

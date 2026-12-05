@@ -639,8 +639,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 	divColor := ui.RGBA(34, 26, 82, 0.065)
 	searchDivider := ui.RGBA(34, 26, 82, 0.055)
 	railBg := ui.RGBA(34, 26, 82, 0.025)
-	searchBg := ui.RGBA(34, 26, 82, 0.038)
-	searchFocusBg := ui.RGBA(34, 26, 82, 0.060)
 	kbdBg := ui.RGBA(34, 26, 82, 0.030)
 	kbdBd := ui.RGBA(34, 26, 82, 0.120)
 	if p.Mono && !p.Dark {
@@ -648,8 +646,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		divColor = ui.RGBA(0, 0, 0, 0.09)
 		searchDivider = ui.RGBA(0, 0, 0, 0.08)
 		railBg = ui.RGBA(0, 0, 0, 0.045)
-		searchBg = ui.RGBA(0, 0, 0, 0.055)
-		searchFocusBg = ui.RGBA(255, 255, 255, 0.55)
 		kbdBg = ui.RGBA(0, 0, 0, 0.05)
 		kbdBd = ui.RGBA(0, 0, 0, 0.14)
 	} else if p.Spring && !p.Dark {
@@ -657,8 +653,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		divColor = ui.RGBA(182, 168, 140, 0.24)
 		searchDivider = ui.RGBA(182, 168, 140, 0.24)
 		railBg = ui.RGBA(182, 168, 140, 0.085)
-		searchBg = ui.RGBA(255, 255, 255, 0.45)
-		searchFocusBg = ui.RGBA(255, 255, 255, 0.72)
 		kbdBg = ui.RGBA(255, 255, 255, 0.52)
 		kbdBd = ui.RGBA(182, 168, 140, 0.35)
 	} else if p.Dark {
@@ -666,8 +660,6 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 		divColor = ui.RGBA(255, 255, 255, 0.08)
 		searchDivider = ui.RGBA(255, 255, 255, 0.07)
 		railBg = ui.RGBA(255, 255, 255, 0.032)
-		searchBg = ui.RGBA(255, 255, 255, 0.05)
-		searchFocusBg = ui.RGBA(255, 255, 255, 0.08)
 		kbdBg = ui.RGBA(255, 255, 255, 0.04)
 		kbdBd = ui.RGBA(255, 255, 255, 0.16)
 	}
@@ -1450,12 +1442,8 @@ func (s *desktop) composerModelPopover(c *ui.Context, p palette, opts composerPi
 						})
 						searchZone.Children(func() {
 							searchPill := ui.Row(c.Key(opts.Key+"-search-pill")).FillWidth().Height(30).
-								Padding(0, 9).Gap(7).Radius(radiusControl).AlignItems(ui.Center).Transition(p.Transition)
-							if searchPill.FocusWithin() && !opts.ReadOnly {
-								searchPill.Background(searchFocusBg).Border(1, p.Accent.Alpha(0.65))
-							} else {
-								searchPill.Background(searchBg).Border(1, ui.Transparent)
-							}
+									Padding(0, 9).Gap(7).AlignItems(ui.Center)
+								styleGlassField(searchPill, p, false)
 							if opts.ReadOnly {
 								searchPill.Opacity(0.60)
 							}

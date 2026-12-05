@@ -61,7 +61,7 @@ func TestVortexSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 	}
 
 	// 2. collectSubagentsForRun deduplicates wrappers, preserves vsub-1, vsub-2, and failed wrap-err
-	items, sats := s.collectSubagentsForRun(entries, "run-vx", "agy")
+	items, sats := s.collectSubagentsForRun(&sessionView{history: entries}, "run-vx", "agy")
 	if len(items) != 3 || len(sats) != 3 {
 		t.Fatalf("expected 3 subagent items (vsub-1, vsub-2, failed wrap-err), got %d", len(items))
 	}
@@ -86,7 +86,7 @@ func TestVortexSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 	legacy := []domain.Entry{
 		{Seq: 1, ID: "leg-1", RunID: "run-leg", Kind: "tool", Title: "delegate_task", Status: "completed", Text: `{"executorAgent":"codex","model":"gpt-5.4","title":"Legacy"}`},
 	}
-	legItems, _ := s.collectSubagentsForRun(legacy, "run-leg", "agy")
+	legItems, _ := s.collectSubagentsForRun(&sessionView{history: legacy}, "run-leg", "agy")
 	if len(legItems) != 1 || legItems[0].Info.Role != "Legacy" {
 		t.Fatalf("legacy non-Vortex delegate_task should remain intact, got %+v", legItems)
 	}

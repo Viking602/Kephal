@@ -48,12 +48,8 @@ func browserProgressBar(c *ui.Context, p palette, fraction float32) {
 }
 
 func (s *desktop) browserSearchField(c *ui.Context, p palette, key string, query *string, placeholder string, onChange, onSubmit func()) ui.Element {
-	field := ui.Row(c.Key(key+"-box")).MinWidth(0).Height(32).Padding(0, 8).Gap(7).
-		Radius(8).AlignItems(ui.Center).Background(settingsGlassControlBg(p, false)).
-		Border(1, p.BorderSubtle).Transition(p.Transition)
-	if field.FocusWithin() {
-		field.BorderColor(p.Accent.Alpha(0.55))
-	}
+	field := ui.Row(c.Key(key+"-box")).MinWidth(0).Height(32).Padding(0, 8).Gap(7).AlignItems(ui.Center)
+	styleGlassField(field, p, false)
 	field.Children(func() {
 		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
 		glassTextInput(c.Key(key), p, query).Label(placeholder).Placeholder(placeholder).PlaceholderColor(p.TextSubtle).

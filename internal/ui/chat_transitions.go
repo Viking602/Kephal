@@ -81,16 +81,24 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, v *sessionView, rows []time
 		clear(v.disclosureAnims)
 		return false
 	}
-	validKeys := make(map[string]struct{}, 8)
+	validKeys := make(map[string]struct{}, len(v.disclosureAnims))
+	register := func(key string) {
+		if _, active := v.disclosureAnims[key]; active {
+			validKeys[key] = struct{}{}
+		}
+	}
 	var registerKeys func(list []timelineRow, includeWorkHeaders bool)
 	registerKeys = func(list []timelineRow, includeWorkHeaders bool) {
 		for idx := range list {
+			if len(validKeys) == len(v.disclosureAnims) {
+				break
+			}
 			r := &list[idx]
 			if r.kind == timelineRowToolGroup {
-				validKeys[r.key+"/group"] = struct{}{}
+				register(r.key + "/group")
 			} else if len(r.folded) > 0 && (r.kind == timelineRowWorkHeader || r.kind == timelineRowInterruptedBar) {
 				if includeWorkHeaders {
-					validKeys[r.key] = struct{}{}
+					register(r.key)
 				}
 				if v.expanded[r.key] {
 					registerKeys(r.folded, includeWorkHeaders)
@@ -99,6 +107,9 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, v *sessionView, rows []time
 		}
 	}
 	for i := range rows {
+		if len(validKeys) == len(v.disclosureAnims) {
+			break
+		}
 		row := &rows[i]
 		// Both active-turn work headers and settled work headers animate smoothly via disclosureAnims
 		// so clicking a running tool segment glides open/closed cleanly before handing off to virtualized rows.
@@ -178,7 +189,7 @@ func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 	if v == nil || len(v.history) == 0 {
 		return
 	}
-	if s.win != nil && v.knownEntries != nil && (v.arrivalsRevision == v.historyRevision || v.onlyStreamTextChangedSince(v.arrivalsRevision)) {
+	if s.win != nil && v.knownEntries != nil && (v.arrivalsRevision == v.historyRevision || v.onlyStreamContentChangedSince(v.arrivalsRevision)) {
 		v.arrivalsRevision = v.historyRevision
 		return
 	}
@@ -484,12 +495,27 @@ type timelineListRow struct {
 	settle        *runSettleState
 	disclosure    *disclosureAnim
 	settleOpacity float32
-	detailFade    float32
+	reveal        *detailReveal
 	gap           float32
 	folded        bool
 	inSegment     bool
 	leadingGap    bool
 	toolIndex     int
+}
+
+// Nested expanded groups share progress with their visible descendants. The
+// list structure stays valid while the animation clock advances.
+type detailReveal struct {
+	anim   *disclosureAnim
+	parent *detailReveal
+}
+
+func (r *detailReveal) opacity() float32 {
+	alpha := float32(1)
+	for ; r != nil; r = r.parent {
+		alpha = min(alpha, r.anim.progress)
+	}
+	return alpha
 }
 
 func isTraceStepRow(r *timelineRow) bool {
@@ -691,7 +717,7 @@ func hasActiveTurnSettle(v *sessionView, rows []timelineRow) bool {
 	if v == nil {
 		return false
 	}
-	if len(v.liveSegGraceActive) > 0 || len(v.liveReasonGraceActive) > 0 || len(v.disclosureAnims) > 0 {
+	if len(v.liveSegGraceActive) > 0 || len(v.liveReasonGraceActive) > 0 {
 		return true
 	}
 	if len(v.entryRevealing) > 0 && slices.ContainsFunc(rows, func(row timelineRow) bool { return row.afterReasoning }) {
@@ -762,7 +788,7 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 			gap = timelineRowGap(&items[i-1], row)
 		}
 		if !isLiveTraceBundleRow(row) {
-			listRows = s.appendTimelineListRows(listRows, row, v.expanded, nil, gap, false, false)
+			listRows = s.appendTimelineListRows(listRows, row, v.expanded, nil, gap, false, false, nil)
 			i++
 			continue
 		}
@@ -822,7 +848,7 @@ func (s *desktop) appendBundledLiveItems(listRows []timelineListRow, items []tim
 			if cur.kind == timelineRowWorkHeader && len(cur.folded) > 0 &&
 				(v.disclosureAnims[cur.key] != nil || v.expanded[cur.key]) {
 				flushGroup()
-				listRows = s.appendTimelineDetails(listRows, &items[j], v.expanded, v.disclosureAnims, false)
+				listRows = s.appendTimelineDetails(listRows, &items[j], v.expanded, v.disclosureAnims, false, nil)
 			}
 			j++
 		}
@@ -839,14 +865,26 @@ func (s *desktop) timelineListRows(threadID string, v *sessionView) []timelineLi
 func (s *desktop) buildTimelineListRows(v *sessionView, rows []timelineRow) []timelineListRow {
 	settleActive := hasActiveTurnSettle(v, rows)
 	cache := &v.timelineCache
-	if !settleActive && cache.listRows != nil && maps.Equal(cache.expanded, v.expanded) {
+	sameDisclosures := !settleActive && maps.Equal(cache.expanded, v.expanded) && maps.Equal(cache.disclosures, v.disclosureAnims)
+	if cache.listRows != nil && sameDisclosures {
 		return cache.listRows
 	}
 
 	// Hand each visible detail to the same virtual list, so opening a long
 	// tool group does not turn it into a single oversized row.
-	listRows := make([]timelineListRow, 0, len(rows))
-	for i := 0; i < len(rows); {
+	start := 0
+	listRows := cache.settledListPrefix
+	cache.settledListPrefix = nil
+	if len(listRows) > 0 && sameDisclosures {
+		start = cache.firstLiveRow
+	} else {
+		listRows = make([]timelineListRow, 0, len(rows))
+	}
+	cache.firstLiveListRow = 0
+	for i := start; i < len(rows); {
+		if i == cache.firstLiveRow {
+			cache.firstLiveListRow = len(listRows)
+		}
 		row := &rows[i]
 		var prev *timelineRow
 		if i > 0 {
@@ -918,11 +956,12 @@ func (s *desktop) buildTimelineListRows(v *sessionView, rows []timelineRow) []ti
 				}
 			}
 		}
-		listRows = s.appendTimelineListRows(listRows, row, v.expanded, v.disclosureAnims, gap, false, false)
+		listRows = s.appendTimelineListRows(listRows, row, v.expanded, v.disclosureAnims, gap, false, false, nil)
 		i++
 	}
 	if !settleActive {
 		cache.expanded = maps.Clone(v.expanded)
+		cache.disclosures = maps.Clone(v.disclosureAnims)
 		cache.listRows = listRows
 	} else {
 		cache.listRows = nil
@@ -950,8 +989,8 @@ func (s *desktop) multiFileStepEdits(row *timelineRow) []fileEditStat {
 	return nil
 }
 
-func (s *desktop) appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, gap float32, folded, inSegment bool) []timelineListRow {
-	item := timelineListRow{kind: timelineListContent, key: row.key, model: row, gap: gap, folded: folded, inSegment: inSegment}
+func (s *desktop) appendTimelineListRows(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, gap float32, folded, inSegment bool, reveal *detailReveal) []timelineListRow {
+	item := timelineListRow{kind: timelineListContent, key: row.key, model: row, gap: gap, folded: folded, inSegment: inSegment, reveal: reveal}
 	if files := s.multiFileStepEdits(row); len(files) > 0 {
 		// Give each file its own virtual row while the trace statistics still
 		// refer to the one original tool call.
@@ -967,10 +1006,10 @@ func (s *desktop) appendTimelineListRows(rows []timelineListRow, row *timelineRo
 	if row.kind != timelineRowToolGroup && len(row.folded) == 0 {
 		return rows
 	}
-	return s.appendTimelineDetails(rows, row, expanded, discAnims, inSegment)
+	return s.appendTimelineDetails(rows, row, expanded, discAnims, inSegment, reveal)
 }
 
-func (s *desktop) appendTimelineDetails(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, inSegment bool) []timelineListRow {
+func (s *desktop) appendTimelineDetails(rows []timelineListRow, row *timelineRow, expanded map[string]bool, discAnims map[string]*disclosureAnim, inSegment bool, reveal *detailReveal) []timelineListRow {
 	group := row.kind == timelineRowToolGroup
 	segment := row.kind == timelineRowWorkHeader && row.isSegment
 	key := row.key
@@ -995,14 +1034,17 @@ func (s *desktop) appendTimelineDetails(rows []timelineListRow, row *timelineRow
 			animKey:    key,
 			model:      row,
 			disclosure: anim,
-			gap:        gap * anim.progress,
+			gap:        gap,
+			reveal:     reveal,
 			inSegment:  inSegment,
 		})
 	}
-	first := len(rows)
+	if anim != nil {
+		reveal = &detailReveal{anim: anim, parent: reveal}
+	}
 	if group {
 		for i, tool := range row.tools {
-			rows = append(rows, timelineListRow{kind: timelineListTool, key: row.key + "/tool/" + tool.ID, model: row, toolIndex: i, inSegment: inSegment})
+			rows = append(rows, timelineListRow{kind: timelineListTool, key: row.key + "/tool/" + tool.ID, model: row, toolIndex: i, inSegment: inSegment, reveal: reveal})
 		}
 	} else {
 		for j := range row.folded {
@@ -1010,12 +1052,7 @@ func (s *desktop) appendTimelineDetails(rows []timelineListRow, row *timelineRow
 			if segment {
 				childGap = 2
 			}
-			rows = s.appendTimelineListRows(rows, &row.folded[j], expanded, discAnims, childGap, true, inSegment)
-		}
-	}
-	if anim != nil {
-		for j := first; j < len(rows); j++ {
-			rows[j].detailFade = max(rows[j].detailFade, 1-anim.progress)
+			rows = s.appendTimelineListRows(rows, &row.folded[j], expanded, discAnims, childGap, true, inSegment, reveal)
 		}
 	}
 	return rows
@@ -1051,10 +1088,9 @@ func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Threa
 		s.renderFoldingProcessRow(c, p, t, v, row)
 		return
 	}
-	if row.detailFade > 0 {
-		fade := row.detailFade
-		row.detailFade = 0
-		ui.Column(c.Key(row.key+"/detail-reveal")).FillWidth().Opacity(1-fade).Translate(0, -fade*6).
+	if alpha := row.reveal.opacity(); alpha < 1 {
+		row.reveal = nil
+		ui.Column(c.Key(row.key+"/detail-reveal")).FillWidth().Opacity(alpha).Translate(0, -(1-alpha)*6).
 			Children(func() { s.renderTimelineListRow(c, p, t, v, row) })
 		return
 	}

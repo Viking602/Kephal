@@ -233,7 +233,7 @@ type sessionView struct {
 	annotationsFocusComposer bool
 	activeAnnotationPinID    string
 	list                     ui.ListState
-	timelineScroll           ui.ScrollState
+	timelineScroll           *ui.ScrollState
 	lastTimelineY            float32
 	listPinnedEnd            bool
 	listLastH                float32
@@ -243,9 +243,10 @@ type sessionView struct {
 	historyRevision          uint64
 	historyIndex             map[string]int
 	historyIndexRevision     uint64
-	streamTextBase           uint64
-	streamTextRevision       uint64
-	streamTextPosition       int
+	streamBase               uint64
+	streamRevision           uint64
+	streamPositions          []int
+	usageRevision            uint64
 	timelineLoaded           bool
 	snapStreamOnEnter        bool
 	loadingSince             time.Time
@@ -280,9 +281,14 @@ type sessionView struct {
 	editingQueueID           string
 	editingQueueDraft        string
 	planCapsuleOpen          bool
+	planCache                sessionPlanCache
 	planDismissedID          string
 	dismissedAsyncAsks       map[string]bool
+	asyncAsks                []domain.Entry
+	asyncAsksRevision        uint64
+	asyncAsksHistoryLen      int
 	telemetry                sessionTelemetryCache
+	subagents                *sessionSubagentIndex
 	timelineCache            timelineCache
 }
 
@@ -902,6 +908,8 @@ func (s *desktop) retryConnect() {
 func (s *desktop) watch() {
 	attached := false
 	var cutoff int64
+	var previousThread string
+	cursors := make(map[string]int64)
 	var dirty []string
 	for s.ctx.Err() == nil && !s.closing.Load() {
 		if !attached {
@@ -923,6 +931,7 @@ func (s *desktop) watch() {
 			}
 			attached = true
 			cutoff = 0
+			clear(cursors)
 			dirty = nil
 			s.post(func() {
 				if s.wasDisconnected {
@@ -941,7 +950,10 @@ func (s *desktop) watch() {
 			})
 		}
 		id := s.target.Load().(string)
-		reqParams := app.ThreadParams{ThreadID: id, ExtraThreads: dirty, TimelineEventsAfter: cutoff}
+		if id != previousThread {
+			delete(cursors, id)
+		}
+		reqParams := app.ThreadParams{ThreadID: id, ExtraThreads: dirty, TimelineEventsAfter: cutoff, TimelineCursors: cursors}
 		var snap domain.Snapshot
 		if err := s.client.Call(s.ctx, "snapshot", "", reqParams, &snap); err != nil {
 			attached = false
@@ -965,6 +977,20 @@ func (s *desktop) watch() {
 			return
 		}
 		cutoff = snap.CutoffSeq
+		previousThread = id
+		// Keep a cursor only for timelines delivered to this client. A background
+		// run may be skipped for several refreshes before it produces more output.
+		for tid := range cursors {
+			if tid != id && !slices.ContainsFunc(snap.Runs, func(r domain.Run) bool { return r.ThreadID == tid && isActiveRunState(r.State) }) {
+				delete(cursors, tid)
+			}
+		}
+		if id != "" {
+			cursors[id] = cutoff
+		}
+		for tid := range snap.ExtraTimelines {
+			cursors[tid] = cutoff
+		}
 		attached, dirty = s.follow(id, cutoff)
 	}
 }
@@ -1160,7 +1186,7 @@ func (s *desktop) wait(d time.Duration) bool {
 func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 	if id != s.selected {
 		if _, ok := s.thread(id); ok {
-			s.applyBackgroundThreadTimeline(id, domain.ThreadTimeline{Entries: snap.Timeline, HasOlder: snap.HasOlder})
+			s.applyBackgroundThreadTimeline(id, domain.ThreadTimeline{Entries: snap.Timeline, HasOlder: snap.HasOlder, Delta: snap.TimelineDelta})
 		}
 		s.applyBackgroundTimelines(snap)
 		return
@@ -1177,6 +1203,10 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 	}
 	browserChanged := snap.BrowserRevision != 0 && snap.BrowserRevision != s.snapshot.BrowserRevision
 	s.snapshot = snap
+	// Session views own the merged history. The snapshot's transport pages
+	// would otherwise keep a second set of entries and stale output alive.
+	s.snapshot.Timeline = nil
+	s.snapshot.ExtraTimelines = nil
 	if s.filterProject != "" && s.projectFor(s.filterProject).ID == "" {
 		s.filterProject = ""
 	}
@@ -1224,8 +1254,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 				s.tryAttachTerminal(t.ID)
 			}
 		}
-		view.discardMissingHandoffs(snap.Timeline, snap.HasOlder)
-		view.merge(snap.Timeline, snap.HasOlder)
+		view.applyTimeline(domain.ThreadTimeline{Entries: snap.Timeline, HasOlder: snap.HasOlder, Delta: snap.TimelineDelta})
 		view.timelineLoaded = true
 		view.loadingSince = time.Time{}
 		if s.isBackgroundFrameStalled(time.Now()) {
@@ -1266,8 +1295,7 @@ func (s *desktop) applyBackgroundTimelines(snap domain.Snapshot) {
 
 func (s *desktop) applyBackgroundThreadTimeline(threadID string, tl domain.ThreadTimeline) {
 	view := s.session(threadID)
-	view.discardMissingHandoffs(tl.Entries, tl.HasOlder)
-	view.merge(tl.Entries, tl.HasOlder)
+	view.applyTimeline(tl)
 	view.timelineLoaded = true
 	view.loadingSince = time.Time{}
 	view.historySeeded = true
@@ -1455,7 +1483,7 @@ func (s *desktop) syncBackgroundSnapshot(threadID string, v *sessionView) {
 			}
 		}
 	}
-	newEntries := seedEntries || (v.arrivalsRevision != v.historyRevision && !v.onlyStreamTextChangedSince(v.arrivalsRevision))
+	newEntries := seedEntries || (v.arrivalsRevision != v.historyRevision && !v.onlyStreamContentChangedSince(v.arrivalsRevision))
 	clearFinished := len(completedRuns) > 0 && (len(v.liveArrived) > 0 || len(v.entryRevealing) > 0)
 	if newEntries || clearFinished {
 		for _, e := range v.history {

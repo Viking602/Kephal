@@ -134,7 +134,7 @@ func kubaiKindForOrbPhase(ph orbPhase) kubaiMotionKind {
 		return kubaiMotionHurricane
 	case phaseApproval:
 		return kubaiMotionBellRing
-	case phaseConfirm:
+	case phaseConfirm, phaseToolWait:
 		return kubaiMotionHourglass
 	case phaseDone:
 		return kubaiMotionCircleCheck
@@ -183,7 +183,7 @@ func orbPhaseForOrbMode(mode orbMode) orbPhase {
 	case orbListening:
 		return phaseToolWeb
 	case orbWaiting:
-		return phaseConfirm
+		return phaseToolWait
 	default:
 		return phaseIdle
 	}

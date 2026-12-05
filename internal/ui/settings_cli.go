@@ -5,13 +5,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/action"
+	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
 	"kephal/internal/domain"
 	"kephal/internal/tern"
-	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
 	"kephal/internal/ui/kubai"
-	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type cliSettingsUIState struct {
@@ -467,7 +467,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 
 						card := ui.ButtonBase(c.Key("cli-host-opt-"+h.ID)).Label(name).
 							Grow(1).Basis(0).MinWidth(0).Height(hostCardH).Clip().
-							Padding(11, 13).Gap(5).Radius(11).
+							Padding(11, 13).Gap(5).Radius(radiusCard).
 							Column().AlignItems(ui.Start).Justify(ui.Start).
 							Disabled(dimmed)
 						if dimmed {
@@ -576,7 +576,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 			// Smooth animated disclosure for Tern custom path or Custom terminal executable & args template.
 			showHostConfig := draft.Host == domain.CLITermHostCustom || draft.Host == domain.CLITermHostTern
 			s.cliAnimatedDisclosure(c, p, "cli-host-extra-fold", showHostConfig, reduceMotion, func() {
-				ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(10).
+				ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(radiusCard).
 					Background(settingsGlassTint(p, 0.36, 0.30)).Border(1, p.BorderSubtle).Children(func() {
 					if draft.Host == domain.CLITermHostTern {
 						lbl := "Custom tern executable path (optional)"
@@ -657,7 +657,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 							}
 							pill := ui.ButtonBase(c.Key("cli-shell-opt-"+sh.ID)).Label(name).
 								Grow(1).Basis(0).MinWidth(0).Height(shellCardH).Clip().
-								Padding(0, 11).Gap(7).Radius(9).AlignItems(ui.Center).Justify(ui.Start).
+								Padding(0, 11).Gap(7).Radius(radiusControl).AlignItems(ui.Center).Justify(ui.Start).
 								Disabled(dimmed)
 							if dimmed {
 								pill.Cursor(ui.CursorNotAllowed).Opacity(0.56)
@@ -732,7 +732,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 
 			// Smooth animated disclosure for Custom Shell path + args.
 			s.cliAnimatedDisclosure(c, p, "cli-shell-extra-fold", draft.Shell == domain.CLIShellCustom, reduceMotion, func() {
-				ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(10).
+				ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(radiusCard).
 					Background(settingsGlassTint(p, 0.36, 0.30)).Border(1, p.BorderSubtle).Children(func() {
 					pLbl := "Custom shell executable path"
 					pPH := `e.g. C:\Program Files\PowerShell\7\pwsh.exe or /opt/homebrew/bin/nu`
@@ -774,7 +774,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 	}
 	s.settingsFlatGroup(c, p, prevTitle, func() {
 		ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
-			ui.Box(c).FillWidth().Padding(10, 12).Radius(9).
+			ui.Box(c).FillWidth().Padding(10, 12).Radius(radiusControl).
 				Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
 				ui.Text(c.Key("cli-launch-preview"), s.cliTerm.cachedLaunchPrev).
 					Font(p.CodeFont).FontSize(11.5).LineHeight(1.5).TextColor(p.Text).Selectable()
@@ -810,8 +810,8 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 }
 
 func (s *desktop) cliStyledTextField(c *ui.Context, p palette, key string, val *string, placeholder string) {
-	box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).Radius(8).AlignItems(ui.Center).
-		Background(settingsGlassControlBg(p, false)).Border(1, p.Border)
+	box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).AlignItems(ui.Center)
+	styleGlassField(box, p, false)
 	box.Children(func() {
 		glassTextInput(c.Key(key), p, val).
 			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).

@@ -66,9 +66,9 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 	}
 
 	// Toggle auto-generate off -> persists in runtimeSettings & settingsDraft.
-	toggleBtn, okToggle := tt.AccessByRole(ui.RoleButton, "自动生成会话标题")
-	if !okToggle {
-		t.Fatal("missing auto-title toggle button")
+	toggleBtn, okToggle := tt.AccessByRole(ui.RoleSwitch, "自动生成会话标题")
+	if !okToggle || !toggleBtn.Checked {
+		t.Fatal("expected the auto-title switch to start enabled")
 	}
 	tt.ClickAt(toggleBtn.Bounds.X+toggleBtn.Bounds.W/2, toggleBtn.Bounds.Y+toggleBtn.Bounds.H/2)
 	tt.Frame()

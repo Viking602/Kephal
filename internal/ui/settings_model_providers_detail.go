@@ -430,7 +430,7 @@ func (s *desktop) renderCustomHeadersRow(c *ui.Context, p palette, keyPrefix str
 						keys = append(keys, k)
 					}
 					sort.Strings(keys)
-					ui.Column(c).FillWidth().Radius(9).Clip().
+					ui.Column(c).FillWidth().Radius(radiusCard).Clip().
 						Background(settingsGlassTint(p, 0.36, 0.28)).Border(1, p.BorderSubtle).Children(func() {
 						for i, hk := range keys {
 							k := hk
@@ -507,38 +507,10 @@ func (s *desktop) renderProtocolSegmentedControl(c *ui.Context, p palette, keyPr
 			break
 		}
 	}
-	ui.Row(c).Padding(3).Gap(2).Radius(9).Shrink(0).Wrap().AlignItems(ui.Center).
-		Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle).Children(func() {
-		for i, lbl := range protoLabels {
-			mIdx := i
-			active := protoIdx == mIdx
-			btn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%d", keyPrefix, mIdx))).Label(lbl).
-				Height(28).Padding(0, 9).Radius(7).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			switch {
-			case active:
-				btn.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.35))
-				if !p.Dark {
-					btn.Shadow(0, 1, 4, 0, p.PrimaryFill.Alpha(0.08))
-				}
-			case btn.Hovered():
-				btn.Background(settingsGlassHoverBg(p)).Border(1, ui.Transparent)
-			default:
-				btn.Background(ui.Transparent).Border(1, ui.Transparent)
-			}
-			btn.Children(func() {
-				col := p.TextMuted
-				if active {
-					col = p.Text
-				}
-				ui.Text(c, lbl).FontSize(11.5).FontWeight(520).TextColor(col).SingleLine()
-			}).OnClick(func() {
-				if onChange != nil && mIdx >= 0 && mIdx < len(protoOrder) {
-					onChange(protoOrder[mIdx])
-				}
-			})
-		}
-	})
+	track := glassSegmented(c, p, keyPrefix, &protoIdx, protoLabels).Wrap()
+	if track.Changed() && onChange != nil {
+		onChange(protoOrder[protoIdx])
+	}
 }
 
 func (s *desktop) renderProviderAgentsRow(c *ui.Context, p palette, keyPrefix string, api domain.ProviderAPI, selectedAgents []string, narrow bool, onUpdate func([]string)) {
@@ -592,7 +564,7 @@ func (s *desktop) renderTestConnectionBanner(c *ui.Context, p palette, res *app.
 			msg += fmt.Sprintf(" (%s)", fmt.Sprintf(s.tr("%d groups"), res.GroupCount))
 		}
 	}
-	ui.Row(c).FillWidth().Padding(9, 12).Gap(8).Radius(9).AlignItems(ui.Center).
+	ui.Row(c).FillWidth().Padding(9, 12).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 		Background(bg).Border(1, bd).Children(func() {
 		if res.OK {
 			ui.Icon(c, kubai.Check()).FontSize(13).TextColor(fg).Shrink(0)
@@ -685,7 +657,7 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 			})
 
 			if s.mp.fetchErr != "" {
-				ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(9).AlignItems(ui.Center).
+				ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 					Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.30)).Children(func() {
 					ui.Text(c, s.mp.fetchErr).FontSize(11.5).TextColor(p.Danger).Grow(1).MinWidth(0)
 					dismiss := ui.ButtonBase(c.Key("mp-fetch-err-x")).Label(s.tr("Close")).
@@ -818,7 +790,7 @@ func (s *desktop) settingsProviderModelsSection(c *ui.Context, p palette, idx in
 			if showSearch {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 					ui.Box(c).Grow(1).MinWidth(170).Children(func() {
-						s.mpSearchBar(c, p, "mp-model-filter-"+provID, &s.mp.modelFilter, s.tr("Search models…"), 30)
+						s.glassSearchInput(c, p, "mp-model-filter-"+provID, &s.mp.modelFilter, s.tr("Search models…"), 30)
 					})
 					if showScope {
 						renderScope()
@@ -1135,7 +1107,7 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 			ui.Text(c, fmt.Sprintf(s.tr("Fetched %d models"), len(s.mp.fetched))).
 				FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
 			ui.Box(c).Grow(1).MinWidth(140).Children(func() {
-				s.mpSearchBar(c, p, "mp-fetch-filter", &s.mp.fetchFilter, s.tr("Filter fetched models…"), 28)
+				s.glassSearchInput(c, p, "mp-fetch-filter", &s.mp.fetchFilter, s.tr("Filter fetched models…"), 28)
 			})
 			settingsGlassButton(c, p, "mp-fetch-import-all", s.tr("Import all"), kubai.Plus(), false, false, len(visible) == 0, func() {
 				for _, fm := range visible {
@@ -1159,7 +1131,7 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 			return
 		}
 
-		ui.Column(c).FillWidth().Radius(10).Clip().
+		ui.Column(c).FillWidth().Radius(radiusCard).Clip().
 			Background(settingsGlassTint(p, 0.56, 0.42)).Border(1, p.BorderSubtle).Children(func() {
 			const rowH float32 = 56
 			s.mp.fetchedList.Key = func(i int) any { return visible[i].ID }
@@ -1185,7 +1157,7 @@ func (s *desktop) renderFetchedModelsDrawer(c *ui.Context, p palette, idx int) {
 						lbl = "✓ " + s.tr("Added")
 					}
 					btn := ui.ButtonBase(c.Key("mp-fm-add-"+fm.ID)).Label(lbl).
-						Height(24).Padding(0, 9).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
+						Height(24).Padding(0, 9).Radius(radiusControl).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
 					if added {
 						btn.Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.32))
 					} else if btn.Hovered() {

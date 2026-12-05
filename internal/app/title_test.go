@@ -106,9 +106,11 @@ func TestThreadGenerateTitleAndSettingsPersistence(t *testing.T) {
 		reply:  "修复配额刷新周期",
 		models: []domain.ModelInfo{{ID: "gemini-3-pro", IsDefault: true}, {ID: "gemini-2.5-flash"}},
 	}
+	dimFake := &fakeTitleAdapter{reply: "生成会话标题"}
 	application, err := New(ctx, root, db, map[string]agent.Adapter{
 		"codex": codexFake,
 		"agy":   agyFake,
+		"dim":   dimFake,
 	}, cancel)
 	if err != nil {
 		t.Fatal(err)
@@ -236,4 +238,35 @@ func TestThreadGenerateTitleAndSettingsPersistence(t *testing.T) {
 	if forced.Title != "修复配额刷新周期" {
 		t.Fatalf("forced regenerate title = %q, want 修复配额刷新周期", forced.Title)
 	}
+
+	t.Run("Dim title model connection", func(t *testing.T) {
+		settings := domain.DefaultRuntimeSettings()
+		settings.TitleGenerator = domain.TitleGeneratorConfig{Runtime: "dim", Model: "local/title-mini"}
+		settings.ModelProviders = []domain.CustomModelProvider{{
+			ID: "local", Name: "Local", API: domain.ProviderAPIOpenAIResponses,
+			BaseURL: "http://127.0.0.1:1234/v1", Enabled: true, Agents: []string{"dim"},
+			Models: []domain.CustomModelEntry{{ID: "title-mini", Name: "Title Mini", Enabled: true}},
+		}}
+		if err := call("settings.save", "save-dim-title", settings, &st); err != nil {
+			t.Fatal(err)
+		}
+		var result domain.Thread
+		if err := call("thread.generate_title", "", GenerateTitleParams{ThreadID: thr.ID, Prompt: "测试标题生成"}, &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Title != dimFake.reply || len(dimFake.specs) != 1 {
+			t.Fatalf("Dim title %q, calls %d", result.Title, len(dimFake.specs))
+		}
+		spec := dimFake.specs[0]
+		if _, model, ok := domain.ResolveCustomModel(spec.ModelProviders, spec.Thread.Runtime, spec.Thread.Model); !ok || model.ID != "title-mini" {
+			t.Fatal("Dim title session cannot resolve its configured provider model")
+		}
+		proxy := application.providerProxy
+		if proxy == nil || spec.ProxyBaseURL != proxy.BaseURL() || spec.ProxyToken != proxy.Token() {
+			t.Fatal("Dim title session did not receive the active model bridge connection")
+		}
+		if spec.Thread.Role != "title" || spec.Thread.ID != "" || spec.Tools != nil || spec.Profile == nil || len(spec.Profile.MCPServers) != 0 {
+			t.Fatal("Dim title generation needs an isolated session without workspace tools")
+		}
+	})
 }

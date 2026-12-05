@@ -98,8 +98,8 @@ func many[T any](q reader, query string, args ...any) ([]T, error) {
 	}
 	defer rows.Close()
 	var output []T
+	var b sql.RawBytes
 	for rows.Next() {
-		var b []byte
 		var v T
 		if err := rows.Scan(&b); err != nil {
 			return nil, err
@@ -122,8 +122,12 @@ func put(tx *sql.Tx, v any, query string, args ...any) error {
 }
 
 func event(tx *sql.Tx, kind, source, thread, run string, epoch int64) (int64, error) {
-	result, err := tx.Exec(`INSERT INTO events(event_id,kind,source,thread_id,run_id,epoch,at,schema_version)
-		VALUES(?,?,?,?,?,?,?,1)`, domain.ID(), kind, source, thread, run, epoch, time.Now().UTC().Format(time.RFC3339Nano))
+	return eventForEntry(tx, kind, source, thread, run, epoch, nil)
+}
+
+func eventForEntry(tx *sql.Tx, kind, source, thread, run string, epoch int64, entrySeq *int64) (int64, error) {
+	result, err := tx.Exec(`INSERT INTO events(event_id,kind,source,thread_id,run_id,epoch,at,schema_version,entry_seq)
+		VALUES(?,?,?,?,?,?,?,1,?)`, domain.ID(), kind, source, thread, run, epoch, time.Now().UTC().Format(time.RFC3339Nano), entrySeq)
 	if err != nil {
 		return 0, err
 	}
