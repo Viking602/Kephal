@@ -69,8 +69,8 @@ go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
 生成 Windows 便携压缩包（自动包含 `LICENSE`、`README.md` 与第三方依赖许可）：
 
 ```powershell
-.\scripts\package-windows.ps1         # -> dist/kephal-windows-amd64.zip
-.\scripts\package-windows.ps1 -Dev    # -> dist/kephal-dev-windows-amd64.zip
+.\scripts\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe（单文件安装包，内含 CEF 158 浏览器引擎）
+.\scripts\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
 
 #### macOS
@@ -78,8 +78,8 @@ go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-bash scripts/package-macos.sh         # -> bin/Kephal.app
-# 加上 --dev 可构建 bin/Kephal Dev.app
+bash scripts/package-macos.sh         # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg（内置 CEF 158 浏览器引擎）
+# 加上 --dev 可构建 Kephal Dev，加上 --no-dmg 仅生成 .app 包
 ```
 
 也可直接从源码启动而无需打包 `.app`：

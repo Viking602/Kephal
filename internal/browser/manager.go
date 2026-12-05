@@ -1357,7 +1357,7 @@ func (m *Manager) maybeUpdateCEF(now time.Time) {
 			return
 		}
 		running, err := ResolveInstalledEngine(m.dataDir)
-		if err != nil || running.Override || running.CEFDir == "" ||
+		if err != nil || running.Override || running.Bundled || running.CEFDir == "" ||
 			!strings.HasPrefix(running.Version, TargetCEFMajor) {
 			return
 		}

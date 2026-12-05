@@ -59,6 +59,7 @@ type InstallState struct {
 	Status          EngineStatus `json:"status"`
 	Version         string       `json:"version,omitempty"`
 	BinaryPath      string       `json:"binary_path,omitempty"`
+	Bundled         bool         `json:"bundled,omitempty"`
 	SourceURL       string       `json:"source_url,omitempty"`
 	DownloadedBytes int64        `json:"downloaded_bytes,omitempty"`
 	TotalBytes      int64        `json:"total_bytes,omitempty"`
@@ -88,6 +89,7 @@ type InstalledEngine struct {
 	ExtraEnv     []string
 	CEFDir       string
 	ChromiumPath string
+	Bundled      bool
 	Override     bool
 }
 
@@ -172,39 +174,8 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 	exe, exeErr := os.Executable()
 	useEmbeddedCEF := runtime.GOOS != "darwin" && exeErr == nil && !isGoTestBinary(exe)
 	if exeErr == nil {
-		exeDir := filepath.Dir(exe)
-		bundledCandidates := []string{
-			filepath.Join(exeDir, "..", "Helpers", EngineBundleName),
-			filepath.Join(exeDir, EngineBundleName),
-		}
-		for _, bundle := range bundledCandidates {
-			bundle = filepath.Clean(bundle)
-			cefDir := findBundledCEF(bundle)
-			if cefDir != "" && useEmbeddedCEF {
-				return &InstalledEngine{
-					Version:    "bundled",
-					BundleDir:  bundle,
-					BinaryPath: exe,
-					ExtraArgs:  []string{"browser-engine"},
-					ExtraEnv:   append([]string{"CEF_PATH=" + cefDir}, platformExtraEnv(bundle)...),
-					CEFDir:     cefDir,
-				}, nil
-			}
-			adjacent := filepath.Join(bundle, EngineBinRel)
-			if info, err := os.Stat(adjacent); err == nil && !info.IsDir() {
-				var extraEnv []string
-				if cefDir != "" {
-					extraEnv = append(extraEnv, "CEF_PATH="+cefDir)
-					extraEnv = append(extraEnv, platformExtraEnv(bundle)...)
-				}
-				return &InstalledEngine{
-					Version:    "bundled",
-					BundleDir:  bundle,
-					BinaryPath: adjacent,
-					ExtraEnv:   extraEnv,
-					CEFDir:     cefDir,
-				}, nil
-			}
+		if bundled := resolveBundledEngineFromExe(exe, useEmbeddedCEF); bundled != nil {
+			return bundled, nil
 		}
 	}
 	type candidate struct {
@@ -230,6 +201,14 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 				continue
 			}
 			bundle := filepath.Join(root, e.Name(), EngineBundleName)
+			if _, serr := os.Stat(bundle); errors.Is(serr, os.ErrNotExist) {
+				// Read-only fallback for pre-rename legacy installs in <dataDir>/browser-engine.
+				legacyName := strings.Replace(EngineBundleName, "Kephal", "Vortex", 1)
+				legacyBundle := filepath.Join(root, e.Name(), legacyName)
+				if info, lerr := os.Stat(legacyBundle); lerr == nil && info.IsDir() {
+					bundle = legacyBundle
+				}
+			}
 			cefDir := findBundledCEF(bundle)
 			chrPath := findBundledChromium(bundle)
 			if cefDir != "" {
@@ -523,8 +502,84 @@ func NewInstaller(dataDir string) *Installer {
 		ins.state.Status = EngineInstalled
 		ins.state.Version = installed.Version
 		ins.state.BinaryPath = installed.BinaryPath
+		ins.state.Bundled = installed.Bundled
 	}
 	return ins
+}
+
+func bundledVersionOrDefault(bundleDir string) string {
+	if b, err := os.ReadFile(filepath.Join(bundleDir, "engine.json")); err == nil {
+		var meta portableEngineMeta
+		if json.Unmarshal(b, &meta) == nil && strings.TrimSpace(meta.Version) != "" {
+			return strings.TrimSpace(meta.Version)
+		}
+	}
+	return "bundled"
+}
+
+// resolveBundledEngineFromExe searches for a CEF browser engine packaged directly
+// alongside the Kephal installation (inside Kephal.app/Contents/Helpers on macOS, or
+// in <installDir>/Kephal Browser Engine, <installDir>/browser-engine, or <installDir>
+// on Windows/Linux). Bundled runtimes always take precedence over <dataDir>/browser-engine.
+func resolveBundledEngineFromExe(exe string, useEmbeddedCEF bool) *InstalledEngine {
+	exeDirs := []string{filepath.Dir(exe)}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		rdir := filepath.Dir(resolved)
+		if !strings.EqualFold(filepath.Clean(rdir), filepath.Clean(exeDirs[0])) {
+			exeDirs = append(exeDirs, rdir)
+		}
+	}
+	seen := make(map[string]bool)
+	var bundledCandidates []string
+	addCand := func(p string) {
+		p = filepath.Clean(p)
+		key := strings.ToLower(p)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		bundledCandidates = append(bundledCandidates, p)
+	}
+	for _, exeDir := range exeDirs {
+		addCand(filepath.Join(exeDir, "..", "Helpers", EngineBundleName))
+		addCand(filepath.Join(exeDir, EngineBundleName))
+		addCand(filepath.Join(exeDir, "browser-engine"))
+		if runtime.GOOS != "darwin" {
+			addCand(exeDir)
+		}
+	}
+	for _, bundle := range bundledCandidates {
+		cefDir := findBundledCEF(bundle)
+		ver := bundledVersionOrDefault(bundle)
+		if cefDir != "" && useEmbeddedCEF {
+			return &InstalledEngine{
+				Version:    ver,
+				BundleDir:  bundle,
+				BinaryPath: exe,
+				ExtraArgs:  []string{"browser-engine"},
+				ExtraEnv:   append([]string{"CEF_PATH=" + cefDir}, platformExtraEnv(bundle)...),
+				CEFDir:     cefDir,
+				Bundled:    true,
+			}
+		}
+		adjacent := filepath.Join(bundle, EngineBinRel)
+		if info, err := os.Stat(adjacent); err == nil && !info.IsDir() {
+			var extraEnv []string
+			if cefDir != "" {
+				extraEnv = append(extraEnv, "CEF_PATH="+cefDir)
+				extraEnv = append(extraEnv, platformExtraEnv(bundle)...)
+			}
+			return &InstalledEngine{
+				Version:    ver,
+				BundleDir:  bundle,
+				BinaryPath: adjacent,
+				ExtraEnv:   extraEnv,
+				CEFDir:     cefDir,
+				Bundled:    true,
+			}
+		}
+	}
+	return nil
 }
 
 func (ins *Installer) State() InstallState {
@@ -555,6 +610,25 @@ func (ins *Installer) StartDownload(ctx context.Context, sourceOverride string, 
 	src := strings.TrimSpace(sourceOverride)
 	if src == "" {
 		src = ins.sourceURL
+	}
+	// When a browser engine is already bundled alongside the app installation,
+	// do not download a duplicate runtime into <dataDir>/browser-engine unless
+	// an explicit custom source override was supplied.
+	if src == "" {
+		if existing, err := ResolveInstalledEngine(ins.dataDir); err == nil && existing.Bundled {
+			ins.state = InstallState{
+				Status:     EngineInstalled,
+				Version:    existing.Version,
+				BinaryPath: existing.BinaryPath,
+				Bundled:    true,
+			}
+			st := ins.state
+			ins.mu.Unlock()
+			if onDone != nil {
+				go onDone(existing, nil)
+			}
+			return st
+		}
 	}
 	dlCtx, cancel := context.WithCancel(ctx)
 	ins.cancel = cancel

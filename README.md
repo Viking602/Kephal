@@ -69,8 +69,8 @@ go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
 To build a portable Windows archive (including `LICENSE`, `README.md`, and third-party dependency licenses):
 
 ```powershell
-.\scripts\package-windows.ps1         # -> dist/kephal-windows-amd64.zip
-.\scripts\package-windows.ps1 -Dev    # -> dist/kephal-dev-windows-amd64.zip
+.\scripts\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe (all-in-one installer with bundled CEF 158 browser engine)
+.\scripts\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
 
 #### macOS
@@ -78,8 +78,8 @@ To build a portable Windows archive (including `LICENSE`, `README.md`, and third
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-bash scripts/package-macos.sh         # -> bin/Kephal.app
-# Pass --dev to build bin/Kephal Dev.app
+bash scripts/package-macos.sh         # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg (bundled CEF 158 browser engine)
+# Pass --dev for Kephal Dev, or --no-dmg to build only the .app bundle
 ```
 
 You can also launch directly from source without creating an `.app` bundle:

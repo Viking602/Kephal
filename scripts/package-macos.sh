@@ -3,22 +3,54 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEV_MODE=0
-if [[ "${1:-}" == "--dev" ]]; then
-  DEV_MODE=1
-  shift
-fi
+BUILD_DMG=1
+DMG_OUT=""
+APP_DIR=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dev)
+      DEV_MODE=1
+      shift
+      ;;
+    --no-dmg)
+      BUILD_DMG=0
+      shift
+      ;;
+    --dmg)
+      DMG_OUT="${2:-}"
+      if [[ -z "$DMG_OUT" ]]; then
+        echo "error: --dmg requires an output path" >&2
+        exit 1
+      fi
+      shift 2
+      ;;
+    *)
+      if [[ -z "$APP_DIR" ]]; then
+        APP_DIR="$1"
+      else
+        echo "error: unexpected argument: $1" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
 if [[ "$DEV_MODE" -eq 1 ]]; then
   BIN_NAME="kephal-dev"
   DISPLAY_NAME="Kephal Dev"
+  DMG_PREFIX="Kephal-Dev"
   BUNDLE_ID="dev.kephal.desktop.dev"
   BUILD_ARGS=(-tags dev)
 else
   BIN_NAME="kephal"
   DISPLAY_NAME="Kephal"
+  DMG_PREFIX="Kephal"
   BUNDLE_ID="dev.kephal.desktop"
   BUILD_ARGS=(-tags mygo_noinspector)
 fi
-APP_DIR="${1:-$ROOT/bin/$DISPLAY_NAME.app}"
+APP_DIR="${APP_DIR:-$ROOT/bin/$DISPLAY_NAME.app}"
 [[ "$APP_DIR" == /* ]] || APP_DIR="$PWD/$APP_DIR"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -70,7 +102,8 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
     mkdir -p "$CEF_CACHE_DIR"
     EXISTING_FW=""
     for cand in \
-      "$HOME/.kephal/browser-engine"/*/Kephal\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework; do
+      "$HOME/.kephal/browser-engine"/*/Kephal\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework \
+      "$HOME/.kephal/browser-engine"/*/Vortex\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework; do
       if [[ -f "$cand/Chromium Embedded Framework" ]]; then
         EXISTING_FW="$cand"
         break
@@ -146,6 +179,13 @@ HPLIST
     BUNDLED_HELPERS+=("$HAPP")
   done
   rm -f "$TMP_HELPER_BIN"
+  cat > "$BR_APP/engine.json" <<ENGJSON
+{
+  "version": "${ENGINE_VER}",
+  "cef_version": "${CEF_FULL_VERSION}",
+  "cef_rel": "Contents/Frameworks"
+}
+ENGJSON
   xattr -dr com.apple.quarantine "$BR_APP" >/dev/null 2>&1 || true
 fi
 
@@ -345,3 +385,48 @@ touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built $APP_DIR"
+
+# Package a self-contained macOS .dmg installer containing Kephal.app (with the
+# bundled CEF browser engine inside Contents/Helpers) and an /Applications symlink.
+if [[ "$BUILD_DMG" -eq 1 ]]; then
+  if ! command -v hdiutil >/dev/null 2>&1; then
+    echo "error: hdiutil is required to build a macOS .dmg image" >&2
+    exit 1
+  fi
+  if [[ -z "$DMG_OUT" ]]; then
+    mkdir -p "$ROOT/dist"
+    DMG_OUT="$ROOT/dist/${DMG_PREFIX}-darwin-${TARGET_ARCH}.dmg"
+  else
+    [[ "$DMG_OUT" == /* ]] || DMG_OUT="$PWD/$DMG_OUT"
+    mkdir -p "$(dirname "$DMG_OUT")"
+  fi
+
+  DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/kephal-dmg.XXXXXX")"
+  cleanup_all_tmp() {
+    rm -rf "$DMG_STAGE"
+    if [[ -n "${TMP_ENTITLEMENTS_DIR:-}" ]]; then
+      rm -rf "$TMP_ENTITLEMENTS_DIR"
+    fi
+  }
+  trap cleanup_all_tmp EXIT
+
+  cp -cR "$APP_DIR" "$DMG_STAGE/$(basename "$APP_DIR")" 2>/dev/null || cp -R "$APP_DIR" "$DMG_STAGE/$(basename "$APP_DIR")"
+  ln -s /Applications "$DMG_STAGE/Applications"
+
+  TMP_DMG="${DMG_OUT}.tmp.dmg"
+  rm -f "$TMP_DMG" "$DMG_OUT"
+  hdiutil create \
+    -volname "$DISPLAY_NAME" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$TMP_DMG" >/dev/null
+  mv -f "$TMP_DMG" "$DMG_OUT"
+
+  if command -v codesign >/dev/null 2>&1 && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "" ]] && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "-" ]]; then
+    codesign --force --sign "$KEPHAL_SIGN_IDENTITY" --timestamp "$DMG_OUT" >/dev/null
+  fi
+
+  echo "Packaged $DMG_OUT"
+fi

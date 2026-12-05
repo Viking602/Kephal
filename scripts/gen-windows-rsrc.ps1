@@ -1,5 +1,6 @@
 param(
     [switch]$Dev,
+    [switch]$Setup,
     [string]$OutPath
 )
 
@@ -13,7 +14,21 @@ if (-not (Test-Path -LiteralPath $ico)) {
     throw "Missing Windows icon: $ico"
 }
 
-if ($Dev) {
+if ($Setup) {
+    if ($Dev) {
+        $fileDesc     = 'Kephal Dev Setup'
+        $prodName     = 'Kephal Dev'
+        $origName     = 'Kephal-Dev-Setup-windows-amd64.exe'
+        $intName      = 'kephal-dev-setup'
+        $assemblyName = 'Kephal.Setup.Dev'
+    } else {
+        $fileDesc     = 'Kephal Setup'
+        $prodName     = 'Kephal'
+        $origName     = 'Kephal-Setup-windows-amd64.exe'
+        $intName      = 'kephal-setup'
+        $assemblyName = 'Kephal.Setup'
+    }
+} elseif ($Dev) {
     $fileDesc     = 'Kephal Dev'
     $prodName     = 'Kephal Dev'
     $origName     = 'kephal-dev.exe'

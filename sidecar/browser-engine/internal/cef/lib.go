@@ -54,11 +54,14 @@ func ResolveCEFDir() string {
 		dir := filepath.Dir(exe)
 		candidates := []string{
 			dir,
+			filepath.Join(dir, "Kephal Browser Engine"),
+			filepath.Join(dir, "browser-engine"),
 			filepath.Join(dir, "cef"),
 			filepath.Join(dir, "Release"),
 		}
 		if runtime.GOOS == "darwin" {
 			candidates = append(candidates,
+				filepath.Join(dir, "..", "Helpers", "Kephal Browser Engine.app", "Contents", "Frameworks"),
 				filepath.Join(dir, "..", "Frameworks"),
 				filepath.Join(dir, "..", "..", ".."),
 			)
