@@ -400,6 +400,18 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			consecutiveSilent := 0
 			totalSilent := 0
 			attemptSeq := 0
+			openRetryDiags := make(map[string]agent.Update)
+			settleOpenRetryDiags := func(status string) {
+				if len(openRetryDiags) == 0 {
+					return
+				}
+				for id, u := range openRetryDiags {
+					u.Status = status
+					_ = sink.UpdateRaw(u)
+					delete(openRetryDiags, id)
+				}
+				_ = sink.flush()
+			}
 			for {
 				if ctx.Err() != nil || a.isStopping() {
 					break
@@ -441,13 +453,27 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 						"willRetry":   willRetry,
 						"error":       outcome.Detail,
 					})
-					_ = sink.UpdateRaw(agent.Update{
+					u := agent.Update{
 						ID:     retryID,
 						Kind:   "diagnostic",
 						Title:  "retry",
 						Status: status,
 						Text:   string(payload),
-					})
+					}
+					if status == "warning" || status == "inProgress" {
+						// Any earlier visible retry attempt that was still open has been superseded.
+						for prevID, prev := range openRetryDiags {
+							if prevID != retryID {
+								prev.Status = "failed"
+								_ = sink.UpdateRaw(prev)
+								delete(openRetryDiags, prevID)
+							}
+						}
+						openRetryDiags[retryID] = u
+					} else {
+						delete(openRetryDiags, retryID)
+					}
+					_ = sink.UpdateRaw(u)
 					_ = sink.flush()
 				}
 
@@ -553,6 +579,19 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				if outcome.State != domain.Failed {
 					break
 				}
+			}
+			if len(openRetryDiags) > 0 {
+				finalRetryStatus := "failed"
+				switch outcome.State {
+				case domain.Completed:
+					finalRetryStatus = "completed"
+				case domain.Interrupted:
+					finalRetryStatus = "cancelled"
+				}
+				if ctx.Err() != nil || a.isStopping() {
+					finalRetryStatus = "cancelled"
+				}
+				settleOpenRetryDiags(finalRetryStatus)
 			}
 			sink.setAttemptPrefix("")
 		}

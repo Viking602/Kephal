@@ -306,6 +306,16 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 			return nil, err
 		}
 		out := completion(n.Turn)
+		retryStatus := "failed"
+		switch out.State {
+		case domain.Completed:
+			retryStatus = "completed"
+		case domain.Interrupted:
+			retryStatus = "cancelled"
+		}
+		if err := r.settleOpenRetries(retryStatus); err != nil {
+			return nil, err
+		}
 		return &out, nil
 	case "serverRequest/resolved":
 		for id, a := range r.pending {
@@ -318,6 +328,9 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 		"item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta":
 		if n.ItemID == "" || n.Delta == "" {
 			return nil, nil
+		}
+		if err := r.settleOpenRetries("completed"); err != nil {
+			return nil, err
 		}
 		u := agent.Update{ID: n.ItemID, Kind: "tool", Text: n.Delta, Append: true}
 		now := time.Now()
@@ -369,6 +382,9 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 			expl = *n.Explanation
 		}
 		if raw, status, ok := agent.FormatPlanPayload(steps, expl); ok {
+			if err := r.settleOpenRetries("completed"); err != nil {
+				return nil, err
+			}
 			return nil, r.sink.Update(agent.Update{
 				ID:     "turn-plan",
 				Kind:   "plan",
@@ -535,13 +551,24 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 			"willRetry": n.WillRetry,
 			"code":      strings.Trim(strings.TrimSpace(string(n.Error.CodexErrorInfo)), `"`),
 		})
-		return nil, r.sink.Update(agent.Update{
+		u := agent.Update{
 			ID:     "err-" + domain.ID()[:8],
 			Kind:   "diagnostic",
 			Title:  title,
 			Status: status,
 			Text:   string(raw),
-		})
+		}
+		if n.WillRetry {
+			if err := r.settleOpenRetries("failed"); err != nil {
+				return nil, err
+			}
+			r.openRetries = append(r.openRetries, u)
+		} else {
+			if err := r.settleOpenRetries("failed"); err != nil {
+				return nil, err
+			}
+		}
+		return nil, r.sink.Update(u)
 	case "warning", "guardianWarning", "configWarning", "windows/worldWritableWarning":
 		body := strings.TrimSpace(n.Message)
 		if body == "" {
@@ -624,6 +651,9 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 				}
 			}
 			if u := r.subAgentUpdate(ctx, n.Item, done); u.Kind != "" {
+				if err := r.settleOpenRetries("completed"); err != nil {
+					return nil, err
+				}
 				return nil, r.sink.Update(u)
 			}
 			return nil, nil
@@ -649,6 +679,9 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 			return nil, nil
 		}
 		if u := itemUpdate(n.Item, done); u.Kind != "" {
+			if err := r.settleOpenRetries("completed"); err != nil {
+				return nil, err
+			}
 			return nil, r.sink.Update(u)
 		}
 	case "thread/tokenUsage/updated":
@@ -671,6 +704,21 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 		}
 	}
 	return nil, nil
+}
+
+func (r *run) settleOpenRetries(status string) error {
+	if len(r.openRetries) == 0 {
+		return nil
+	}
+	open := r.openRetries
+	r.openRetries = nil
+	for _, u := range open {
+		u.Status = status
+		if err := r.sink.Update(u); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func decodeReasoningContent(raw json.RawMessage) []string {

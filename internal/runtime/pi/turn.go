@@ -72,8 +72,9 @@ type rpcTurn struct {
 	msgHasTextDelta     bool
 	msgHasThinkingDelta bool
 
-	tools   map[string]*rpcToolState
-	pending map[string]rpcPendingUI
+	tools       map[string]*rpcToolState
+	pending     map[string]rpcPendingUI
+	openRetries []agent.Update
 
 	// Last assistant failure / stop state observed across the run.
 	lastStopReason string
@@ -578,6 +579,7 @@ func (t *rpcTurn) handle(env rpcEnvelope) bool {
 		t.handleMessageEnd(env.Raw)
 
 	case "tool_execution_start":
+		t.settleOpenRetries("completed")
 		t.handleToolStart(env.Raw)
 
 	case "tool_execution_update":
@@ -647,14 +649,17 @@ func (t *rpcTurn) handle(env rpcEnvelope) bool {
 		}
 		_ = json.UnmarshalNoCopy(env.Raw, &ev)
 		t.finishOpen("completed")
+		t.settleOpenRetries("failed")
 		msg := fmt.Sprintf("Retrying (%d/%d): %s", ev.Attempt, ev.MaxAttempts, strings.TrimSpace(ev.ErrorMessage))
-		_ = t.sink.Update(agent.Update{
+		u := agent.Update{
 			ID:     fmt.Sprintf("pi-retry-%s-%d", t.turnID, ev.Attempt),
 			Kind:   "event",
 			Title:  "retry",
 			Text:   marshalJSONString(map[string]any{"attempt": ev.Attempt, "maxAttempts": ev.MaxAttempts, "delayMs": ev.DelayMs, "message": msg}),
 			Status: "inProgress",
-		})
+		}
+		t.openRetries = append(t.openRetries, u)
+		_ = t.sink.Update(u)
 
 	case "auto_retry_end":
 		var ev struct {
@@ -670,8 +675,16 @@ func (t *rpcTurn) handle(env rpcEnvelope) bool {
 			msg = firstNonEmpty(ev.FinalError, "Retry exhausted.")
 			t.lastErrorMsg = msg
 		}
+		targetID := fmt.Sprintf("pi-retry-%s-%d", t.turnID, max(1, ev.Attempt))
+		for _, prev := range t.openRetries {
+			if prev.ID != targetID {
+				prev.Status = "failed"
+				_ = t.sink.Update(prev)
+			}
+		}
+		t.openRetries = nil
 		_ = t.sink.Update(agent.Update{
-			ID:     fmt.Sprintf("pi-retry-%s-%d", t.turnID, max(1, ev.Attempt)),
+			ID:     targetID,
 			Kind:   "event",
 			Title:  "retry",
 			Text:   marshalJSONString(map[string]any{"success": ev.Success, "attempt": ev.Attempt, "message": msg}),
@@ -730,6 +743,7 @@ func (t *rpcTurn) handleMessageUpdate(raw json.RawMessage) {
 	switch ae.Type {
 	case "text_delta":
 		if ae.Delta != "" {
+			t.settleOpenRetries("completed")
 			t.msgHasTextDelta = true
 			t.emitText("assistant", ae.Delta)
 			t.speed.RecordDelta(now, ae.Delta)
@@ -737,6 +751,7 @@ func (t *rpcTurn) handleMessageUpdate(raw json.RawMessage) {
 		}
 	case "thinking_delta":
 		if ae.Delta != "" {
+			t.settleOpenRetries("completed")
 			t.msgHasThinkingDelta = true
 			t.emitText("reasoning", ae.Delta)
 			t.speed.RecordDelta(now, ae.Delta)
@@ -1258,7 +1273,19 @@ func (t *rpcTurn) finishOpen(status string) {
 	t.openKind, t.openID = "", ""
 }
 
+func (t *rpcTurn) settleOpenRetries(status string) {
+	if len(t.openRetries) == 0 {
+		return
+	}
+	for _, u := range t.openRetries {
+		u.Status = status
+		_ = t.sink.Update(u)
+	}
+	t.openRetries = nil
+}
+
 func (t *rpcTurn) end(status string) {
+	t.settleOpenRetries(status)
 	t.finishOpen(status)
 	for _, st := range t.tools {
 		if st.status == "inProgress" {

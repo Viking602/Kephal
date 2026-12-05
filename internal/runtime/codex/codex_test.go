@@ -807,6 +807,15 @@ func TestCodexFullEventCoverageAndInteractiveRequests(t *testing.T) {
 	if titles["Image · /tmp/shot.png"] == 0 {
 		t.Fatalf("missing imageView tool update: titles=%+v", titles)
 	}
+	finalRetryStatus := ""
+	for _, u := range sink.updates {
+		if u.Kind == "diagnostic" && u.Title == "retry" {
+			finalRetryStatus = u.Status
+		}
+	}
+	if finalRetryStatus != "completed" {
+		t.Fatalf("expected Codex retry diagnostic to settle to completed after subsequent item progress, got %q", finalRetryStatus)
+	}
 }
 
 func TestCodexTokenUsageBucketCacheNormalization(t *testing.T) {

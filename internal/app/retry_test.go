@@ -665,3 +665,47 @@ func TestSilentRetryStopsImmediatelyOnCancelWithoutDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiAttemptHostAutoRetrySettlesAllEarlierRetryDiagnostics(t *testing.T) {
+	rt := &scriptedRetryRuntime{
+		handler: func(attempt int, spec agent.Spec, sink agent.Sink, _ <-chan agent.Control) agent.Outcome {
+			_ = sink.Bound("sess-multi-retry", spec.Thread.Model)
+			_ = sink.Started("turn-multi")
+			if attempt < 2 {
+				out := agent.Result(domain.Failed, "HTTP 503 temporary upstream timeout")
+				out.Retryable = true
+				return out
+			}
+			_ = sink.Update(agent.Update{ID: "msg-ok", Kind: "assistant", Title: "AGY", Text: "Recovered on second retry.", Status: "completed"})
+			return agent.Result(domain.Completed, "")
+		},
+	}
+
+	a, db, thr, call, waitRun := setupRetryTestApp(t, rt, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond})
+	_ = a
+	var r1 domain.Run
+	call("run.send", "send-multi-retry", TextParams{ThreadID: thr.ID, Text: "recover twice"}, &r1)
+	waitRun(r1.ID, domain.Completed)
+
+	snap, err := db.Snapshot(context.Background(), thr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawCompleted, sawFailed int
+	for _, e := range snap.Timeline {
+		if e.RunID != r1.ID || e.Kind != "diagnostic" || e.Title != "retry" {
+			continue
+		}
+		switch e.Status {
+		case "completed":
+			sawCompleted++
+		case "failed":
+			sawFailed++
+		default:
+			t.Fatalf("retry diagnostic %q remained unsettled with status %q (%s)", e.ID, e.Status, e.Text)
+		}
+	}
+	if sawCompleted != 1 || sawFailed != 1 {
+		t.Fatalf("expected 1 failed earlier attempt + 1 completed recovered attempt, got failed=%d completed=%d", sawFailed, sawCompleted)
+	}
+}

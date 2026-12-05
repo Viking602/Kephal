@@ -123,6 +123,7 @@ type dimTurn struct {
 	lastStepUsage    domain.UsageMetrics
 	hasUsage         bool
 	lastError        string
+	openRetries      []agent.Update
 	turnEnded        bool
 	turnEndStatus    string
 	turnEndReason    string
@@ -943,6 +944,7 @@ func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
 	if p.Thinking != "" || p.ThinkingOffset > 0 {
 		st := t.streamState(t.thinkingStreams, reqKey)
 		if delta := st.applyProgress(p.ThinkingOffset, p.Thinking); delta != "" {
+			t.settleOpenRetries("completed")
 			t.emitStreamDelta("reasoning", delta)
 			t.speed.RecordDelta(now, delta)
 		}
@@ -950,6 +952,7 @@ func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
 	if p.Text != "" || p.TextOffset > 0 {
 		st := t.streamState(t.textStreams, reqKey)
 		if delta := st.applyProgress(p.TextOffset, p.Text); delta != "" {
+			t.settleOpenRetries("completed")
 			t.emitStreamDelta("assistant", delta)
 			t.speed.RecordDelta(now, delta)
 		}
@@ -961,6 +964,7 @@ func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
 		if t.isPlanTool(progress.CallID, progress.Name) {
 			t.planToolIDs[progress.CallID] = true
 			if strings.TrimSpace(progress.Arguments) != "" {
+				t.settleOpenRetries("completed")
 				t.tryEmitPlanFromRaw(json.RawMessage(progress.Arguments))
 			}
 			continue
@@ -969,18 +973,16 @@ func (t *dimTurn) onModelProgress(p modelProgressNoticeWire) {
 		if tool.argumentsCommitted || tool.status != "inProgress" || (tool.dispatched && tool.input == progress.Arguments) {
 			continue
 		}
+		t.settleOpenRetries("completed")
 		t.finishOpenBlock("completed")
 		tool.input = progress.Arguments
 		t.emitTool(tool)
 	}
 	if p.Retry != nil && p.Retry.Attempt > 0 {
-		_ = t.sink.Update(agent.Update{
-			ID:     fmt.Sprintf("dim-retry-%s-%d", reqKey, p.Retry.Attempt),
-			Kind:   "event",
-			Title:  "retry",
-			Text:   marshalJSONString(map[string]any{"attempt": p.Retry.Attempt, "maxAttempts": p.Retry.MaxAttempts, "message": p.Retry.Reason}),
-			Status: "inProgress",
-		})
+		t.recordOpenRetry(
+			fmt.Sprintf("dim-retry-%s-%d", reqKey, p.Retry.Attempt),
+			marshalJSONString(map[string]any{"attempt": p.Retry.Attempt, "maxAttempts": p.Retry.MaxAttempts, "message": p.Retry.Reason}),
+		)
 	}
 	if t.speed.ShouldEmit(now) {
 		t.emitLiveUsage(now, false)
@@ -1002,6 +1004,7 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 		var d toolCallDataWire
 		if json.Unmarshal(ev.Data, &d) == nil {
 			if active {
+				t.settleOpenRetries("completed")
 				t.finishOpenBlock("completed")
 			}
 			for _, call := range d.Calls {
@@ -1048,6 +1051,7 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 		if json.Unmarshal(ev.Data, &d) == nil {
 			st := t.streamState(t.thinkingStreams, firstNonEmpty(d.RequestID, "default"))
 			if missing := st.applyCommitted(d.Delta); missing != "" {
+				t.settleOpenRetries("completed")
 				t.emitStreamDelta("reasoning", missing)
 				t.speed.RecordDelta(now, missing)
 			}
@@ -1057,6 +1061,7 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 		if json.Unmarshal(ev.Data, &d) == nil {
 			st := t.streamState(t.textStreams, firstNonEmpty(d.RequestID, "default"))
 			if missing := st.applyCommitted(d.Delta); missing != "" {
+				t.settleOpenRetries("completed")
 				t.emitStreamDelta("assistant", missing)
 				t.speed.RecordDelta(now, missing)
 			}
@@ -1064,6 +1069,7 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 	case "step/tool-use-start":
 		var d toolUseStartDataWire
 		if json.Unmarshal(ev.Data, &d) == nil && d.CallID != "" {
+			t.settleOpenRetries("completed")
 			t.finishOpenBlock("completed")
 			if t.isPlanTool(d.CallID, d.Name) {
 				t.planToolIDs[d.CallID] = true
@@ -1075,12 +1081,14 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 	case "step/tool-use":
 		var d toolUseDataWire
 		if json.Unmarshal(ev.Data, &d) == nil && d.Call.ID != "" {
+			t.settleOpenRetries("completed")
 			t.finishOpenBlock("completed")
 			t.emitToolCall(d.Call)
 		}
 	case "step/tool-start":
 		var d toolStartDataWire
 		if json.Unmarshal(ev.Data, &d) == nil && d.CallID != "" {
+			t.settleOpenRetries("completed")
 			if t.planToolIDs[d.CallID] {
 				return
 			}
@@ -1094,9 +1102,15 @@ func (t *dimTurn) onTimelineEvent(ctx context.Context, branchID string, ev rawEv
 			t.finishOpenBlock("completed")
 			t.speed.PauseGeneration(now)
 			if d.Status == "failed" {
+				t.settleOpenRetries("failed")
 				t.lastError = formatDimModelFailure(d)
-			} else if d.Status == "cancelled" && d.Reason != "" {
-				t.lastError = d.Reason
+			} else if d.Status == "cancelled" {
+				t.settleOpenRetries("cancelled")
+				if d.Reason != "" {
+					t.lastError = d.Reason
+				}
+			} else {
+				t.settleOpenRetries("completed")
 			}
 		}
 	case "model/usage":
@@ -1648,7 +1662,43 @@ func (t *dimTurn) emitTool(st *dimToolState) {
 	st.dispatched = true
 }
 
+func (t *dimTurn) recordOpenRetry(id, text string) {
+	for i := range t.openRetries {
+		if t.openRetries[i].ID == id {
+			if t.openRetries[i].Text == text {
+				return
+			}
+			t.openRetries[i].Text = text
+			_ = t.sink.Update(t.openRetries[i])
+			return
+		}
+	}
+	// Any earlier pending retry attempt failed before advancing to this attempt.
+	t.settleOpenRetries("failed")
+	u := agent.Update{
+		ID:     id,
+		Kind:   "event",
+		Title:  "retry",
+		Text:   text,
+		Status: "inProgress",
+	}
+	t.openRetries = append(t.openRetries, u)
+	_ = t.sink.Update(u)
+}
+
+func (t *dimTurn) settleOpenRetries(status string) {
+	if len(t.openRetries) == 0 {
+		return
+	}
+	for _, u := range t.openRetries {
+		u.Status = status
+		_ = t.sink.Update(u)
+	}
+	t.openRetries = nil
+}
+
 func (t *dimTurn) finishAll(status string) {
+	t.settleOpenRetries(status)
 	t.finishOpenBlock(status)
 	for _, st := range t.tools {
 		if st.status == "inProgress" {

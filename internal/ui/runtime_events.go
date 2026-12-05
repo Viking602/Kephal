@@ -693,7 +693,7 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	switch titleKey {
 	case "retry":
-		switch strings.ToLower(strings.TrimSpace(e.Status)) {
+		switch effectiveRetryStatus(s, v, e, isRunActive) {
 		case "completed":
 			ic = kubai.Check()
 			toneCol = p.Success
@@ -759,6 +759,82 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 	}
 
 	s.expandableCenteredEventDivider(c, p, v, "diag:"+e.ID, ic, toneCol, spinIcon, label, titleCol, msgText)
+}
+
+// effectiveRetryStatus resolves the display status of a "retry" timeline entry.
+// When the recorded status is still pending ("inProgress", "warning", or ""),
+// it inspects subsequent entries in the same run (and the run's terminal state
+// once settled) so recovered or historical retries never remain stuck showing
+// "Retrying request".
+func effectiveRetryStatus(s *desktop, v *sessionView, e domain.Entry, isRunActive bool) string {
+	raw := strings.ToLower(strings.TrimSpace(e.Status))
+	switch raw {
+	case "completed", "failed", "cancelled", "interrupted":
+		return raw
+	}
+	if v != nil && e.RunID != "" {
+		hasProgress := false
+		supersededBeforeProgress := false
+		resultStatus := ""
+		for i := len(v.history) - 1; i >= 0; i-- {
+			next := v.history[i]
+			if next.Seq <= e.Seq {
+				break
+			}
+			if next.RunID != e.RunID {
+				continue
+			}
+			switch next.Kind {
+			case "tool", "reasoning", "assistant", "plan", "subagent":
+				hasProgress = true
+				supersededBeforeProgress = false
+			case "result":
+				if resultStatus == "" {
+					switch domain.State(strings.TrimSpace(next.Status)) {
+					case domain.Failed:
+						resultStatus = "failed"
+					case domain.Interrupted:
+						resultStatus = "cancelled"
+					default:
+						resultStatus = "completed"
+					}
+				}
+			case "event", "diagnostic":
+				if strings.EqualFold(strings.TrimSpace(next.Title), "retry") {
+					supersededBeforeProgress = true
+				}
+			}
+		}
+		if supersededBeforeProgress {
+			return "failed"
+		}
+		if hasProgress {
+			return "completed"
+		}
+		if resultStatus != "" {
+			return resultStatus
+		}
+	}
+	if !isRunActive {
+		if s != nil && e.RunID != "" {
+			for i := len(s.snapshot.Runs) - 1; i >= 0; i-- {
+				r := s.snapshot.Runs[i]
+				if r.ID != e.RunID {
+					continue
+				}
+				switch r.State {
+				case domain.Failed:
+					return "failed"
+				case domain.Interrupted:
+					return "cancelled"
+				default:
+					return "completed"
+				}
+			}
+		}
+		return "completed"
+	}
+	return raw
 }
 
 func (s *desktop) expandableQuietEventRow(c *ui.Context, p palette, v *sessionView, key string, ic *ui.SVG, icCol ui.Color, label, detail string, running bool) {

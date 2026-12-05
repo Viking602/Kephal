@@ -1711,6 +1711,7 @@ type run struct {
 	sink         agent.Sink
 	pending      map[string]pendingApproval
 	subagents    map[string]*subAgentState
+	openRetries  []agent.Update
 	cancelling   bool
 	speed        *agent.SpeedTracker
 }

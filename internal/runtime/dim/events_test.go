@@ -393,3 +393,67 @@ func TestDimTodoWriteEmitsCanonicalPlanWithoutToolPollution(t *testing.T) {
 		t.Fatalf("expected regular read_file tool to still emit Kind=tool, got %v", toolTitles)
 	}
 }
+
+func TestDimRetryEventSettlesWhenProgressResumes(t *testing.T) {
+	srv := startMockDimServer(t, "retry-settle", 4)
+	const sessionID, branchID = "retry-session", "main"
+	srv.onCall = func(conn net.Conn, id json.RawMessage, method string, params map[string]any, send func(string, any)) {
+		switch method {
+		case "session.create":
+			srv.replyOK(conn, id, map[string]any{"sessionId": sessionID})
+		case "session.submit":
+			srv.replyOK(conn, id, map[string]any{"event": map[string]any{"id": "retry-input"}})
+			sendTestTurnStart(send, sessionID, branchID, "retry-turn", "retry-input")
+			// Attempt 1 fails transiently with strict stream error
+			send("session.model.progress", map[string]any{
+				"sessionId": sessionID, "branchId": branchID, "turnId": "retry-turn", "requestId": "req-1",
+				"retry": map[string]any{"attempt": 1, "maxAttempts": 3, "reason": "invalid response data: Strict stream: the stream ended without a response.completed"},
+			})
+			// Attempt 2 starts before recovery
+			send("session.model.progress", map[string]any{
+				"sessionId": sessionID, "branchId": branchID, "turnId": "retry-turn", "requestId": "req-1",
+				"retry": map[string]any{"attempt": 2, "maxAttempts": 3, "reason": "invalid response data: Strict stream: the stream ended without a response.completed"},
+			})
+			// Attempt 2 succeeds and resumes thinking & text
+			send("session.model.progress", map[string]any{
+				"sessionId": sessionID, "branchId": branchID, "turnId": "retry-turn", "requestId": "req-1",
+				"thinking": "Inspecting hero name construction",
+			})
+			sendTestTimeline(send, sessionID, branchID, "ev-text", 102, "step/text", map[string]any{
+				"turn_id": "retry-turn", "request_id": "req-1", "delta": "Recovered cleanly.",
+			})
+			sendTestTimeline(send, sessionID, branchID, "ev-end", 103, "turn/end", map[string]any{
+				"turn_id": "retry-turn", "status": "completed",
+			})
+		default:
+			srv.replyOK(conn, id, map[string]any{})
+		}
+	}
+
+	ad := NewAdapter("")
+	ad.EndpointOverride = srv.endpoint
+	defer ad.Close()
+	ctx, cancel := context.WithTimeout(agent.WithDataDir(context.Background(), t.TempDir()), 5*time.Second)
+	defer cancel()
+	sink := &mockSink{}
+	out := ad.Execute(ctx, agent.Spec{
+		Thread: domain.Thread{Runtime: "dim"},
+		Run:    domain.Run{Input: "check hero name"},
+	}, sink, nil)
+	if out.State != domain.Completed {
+		t.Fatalf("expected completed turn, got %+v", out)
+	}
+
+	finalRetryStatus := make(map[string]string)
+	for _, u := range sink.updates {
+		if u.Title == "retry" {
+			finalRetryStatus[u.ID] = u.Status
+		}
+	}
+	if finalRetryStatus["dim-retry-req-1-1"] != "failed" {
+		t.Fatalf("expected superseded attempt 1 to settle as failed, got %+v", finalRetryStatus)
+	}
+	if finalRetryStatus["dim-retry-req-1-2"] != "completed" {
+		t.Fatalf("expected recovered attempt 2 to settle as completed, got %+v", finalRetryStatus)
+	}
+}
