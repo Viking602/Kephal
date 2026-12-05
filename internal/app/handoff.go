@@ -23,7 +23,13 @@ func (a *App) prepareSessionInput(t domain.Thread, r domain.Run) (string, bool) 
 		return r.Input, false
 	}
 	entries, err := a.db.ThreadTimeline(t.ID)
-	if err != nil || len(entries) == 0 {
+	if err != nil {
+		if strings.TrimSpace(t.HandoffSummary) == "" {
+			return r.Input, false
+		}
+		entries = nil
+	}
+	if len(entries) == 0 && strings.TrimSpace(t.HandoffSummary) == "" {
 		return r.Input, false
 	}
 	return BuildSessionHandoffPrompt(t, r, entries)
@@ -177,7 +183,8 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 	if len(pendingTools) > 0 && len(items) > 0 {
 		flushToolsTo(len(items) - 1)
 	}
-	if len(items) == 0 {
+	checkpointSummary := strings.TrimSpace(t.HandoffSummary)
+	if len(items) == 0 && checkpointSummary == "" {
 		return run.Input, false
 	}
 
@@ -206,11 +213,19 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 			sourceName, sourceName,
 		))
 	} else if strings.EqualFold(sourceName, targetName) {
-		sections = append(sections, fmt.Sprintf(
-			"You are seamlessly continuing an existing %s coding session in the same workspace whose previous native session could not be resumed. "+
-				"Treat the prior conversation history below as your own session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.",
-			targetName,
-		))
+		if t.NativeEvicted {
+			sections = append(sections, fmt.Sprintf(
+				"You are seamlessly continuing an existing %s coding session in the same workspace whose local native runtime cache was archived or reclaimed to save disk space. "+
+					"Treat the checkpoint summary and prior conversation history below as your own session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.",
+				targetName,
+			))
+		} else {
+			sections = append(sections, fmt.Sprintf(
+				"You are seamlessly continuing an existing %s coding session in the same workspace whose previous native session could not be resumed. "+
+					"Treat the prior conversation history below as your own session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.",
+				targetName,
+			))
+		}
 	} else {
 		sections = append(sections, fmt.Sprintf(
 			"You are seamlessly continuing an existing coding session that was converted from %s to %s in the same workspace. "+
@@ -232,6 +247,9 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 	if len(meta) > 0 {
 		sections = append(sections, strings.Join(meta, "\n"))
 	}
+	if !isDelta && checkpointSummary != "" {
+		sections = append(sections, "Archived session checkpoint summary:\n"+truncateRunes(checkpointSummary, 3600))
+	}
 
 	split := len(items) - handoffRecentCount
 	if split < 0 {
@@ -244,18 +262,23 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 	for _, it := range recent {
 		recentBlocks = append(recentBlocks, formatHandoffRecent(it))
 	}
-	recentHeading := "Recent conversation history:"
-	if isDelta {
-		recentHeading = "Intervening conversation turns:"
+	recentSection := ""
+	if len(recentBlocks) > 0 {
+		recentHeading := "Recent conversation history:"
+		if isDelta {
+			recentHeading = "Intervening conversation turns:"
+		}
+		recentSection = recentHeading + "\n" + strings.Join(recentBlocks, "\n\n")
 	}
-	recentSection := recentHeading + "\n" + strings.Join(recentBlocks, "\n\n")
 
 	if len(earlier) > 0 {
 		used := 0
 		for _, s := range sections {
 			used += len([]rune(s)) + 2
 		}
-		used += len([]rune(recentSection)) + 2
+		if recentSection != "" {
+			used += len([]rune(recentSection)) + 2
+		}
 		worstHeader := earlierSummaryHeader(len(earlier))
 		remaining := handoffMaxBudgetRunes - used - len([]rune(worstHeader)) - 1
 
@@ -281,7 +304,9 @@ func BuildSessionHandoffPrompt(t domain.Thread, run domain.Run, entries []domain
 		}
 	}
 
-	sections = append(sections, recentSection)
+	if recentSection != "" {
+		sections = append(sections, recentSection)
+	}
 	contextBody := truncateRunes(strings.TrimSpace(strings.Join(sections, "\n\n")), handoffMaxBudgetRunes)
 
 	tag := "session_handoff"

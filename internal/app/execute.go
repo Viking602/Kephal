@@ -644,7 +644,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				follow.Review = review
 				outcome.Detail = "Claude review: " + review.Verdict.Decision
 			}
-		} else if outcome.State == domain.Completed {
+		} else if outcome.State == domain.Completed && (r.TaskID != "" || t.TaskID != "") {
 			captureCtx, cancelCapture := context.WithTimeout(ctx, 15*time.Second)
 			snapshot, err := workspace.Capture(captureCtx, t)
 			cancelCapture()

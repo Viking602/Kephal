@@ -1396,8 +1396,20 @@ func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, fo
 	}()
 }
 
+func (s *desktop) threadArchived(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, th := range s.snapshot.Threads {
+		if th.ID == id {
+			return th.Archived || th.StorageTier == domain.StorageTierArchived
+		}
+	}
+	return false
+}
+
 func (s *desktop) isSettled(id string) bool {
-	if !s.prefs.Settled[id] {
+	if !s.prefs.Settled[id] && !s.threadArchived(id) {
 		return false
 	}
 	switch s.threadState(id) {
@@ -1418,5 +1430,18 @@ func (s *desktop) setSettled(id string, settled bool) {
 		s.prefs.Settled[id] = true
 	} else {
 		delete(s.prefs.Settled, id)
+	}
+	if s.writes == nil || strings.TrimSpace(s.client.DataDir) == "" {
+		return
+	}
+	switch s.threadState(id) {
+	case domain.Queued, domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
+		return
+	}
+	archived := s.threadArchived(id)
+	if settled && !archived {
+		s.callQuiet("thread.archive", app.ArchiveThreadParams{ThreadID: id}, nil, nil)
+	} else if !settled && archived {
+		s.callQuiet("thread.unarchive", app.UnarchiveThreadParams{ThreadID: id}, nil, nil)
 	}
 }

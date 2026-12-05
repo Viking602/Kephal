@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -306,6 +307,18 @@ func (c *Command) RemoveProject(id string) ([]string, error) {
 			[]any{id},
 		},
 		{
+			`DELETE FROM timeline_chunks WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)`,
+			[]any{id},
+		},
+		{
+			`DELETE FROM run_usage WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?) OR run_id IN (SELECT id FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?))`,
+			[]any{id, id},
+		},
+		{
+			`DELETE FROM thread_blobs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)`,
+			[]any{id},
+		},
+		{
 			`DELETE FROM runs WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)`,
 			[]any{id},
 		},
@@ -338,12 +351,19 @@ func (c *Command) CreateThread(thread domain.Thread) (domain.Thread, error) {
 			thread.ModelEfforts[k] = domain.NormalizeEffortLevel(thread.Effort)
 		}
 	}
+	now := time.Now().UTC()
+	if thread.StorageTier == "" {
+		thread.StorageTier = domain.StorageTierWarm
+	}
+	if thread.LastActiveAt.IsZero() {
+		thread.LastActiveAt = now
+	}
 	seq, err := event(c.tx, "ThreadCreated", "host", thread.ID, "", 0)
 	if err != nil {
 		return thread, err
 	}
-	return thread, put(c.tx, thread, "INSERT INTO threads(id,project_id,worktree,ordinal,data) VALUES(?,?,?,?,?)",
-		thread.ID, thread.ProjectID, thread.Worktree, seq)
+	return thread, put(c.tx, thread, `INSERT INTO threads(id,project_id,worktree,ordinal,storage_tier,last_active_at,data) VALUES(?,?,?,?,?,?,?)`,
+		thread.ID, thread.ProjectID, thread.Worktree, seq, thread.StorageTier, thread.LastActiveAt.Format(time.RFC3339Nano))
 }
 
 func cloneAgentMentions(delegations []domain.AgentMention) []domain.AgentMention {
@@ -478,18 +498,18 @@ func (c *Command) UpdateThreadConfig(id string, update ThreadConfigUpdate) (doma
 		if nextRT != "" && nextRT != t.Runtime {
 			prevRT := t.Runtime
 			switchedRuntime = true
-			var maxConvSeq int64
-			if err := c.tx.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM timeline
-				WHERE thread_id=? AND json_extract(CAST(data AS TEXT),'$.Kind') IN ('input','steer','assistant','tool','task','result')`,
-				t.ID).Scan(&maxConvSeq); err != nil {
-				return domain.Thread{}, err
-			}
 			if t.RuntimeSessions == nil {
 				t.RuntimeSessions = make(map[string]string)
 			}
 			if t.RuntimeSessionSeqs == nil {
 				t.RuntimeSessionSeqs = make(map[string]int64)
 			}
+			targetSeq := t.RuntimeSessionSeqs[nextRT]
+			maxConvSeq, unsyncedCount, err := threadConvStatsTx(c.tx, t.ID, targetSeq)
+			if err != nil {
+				return domain.Thread{}, err
+			}
+			handoffUnsync = unsyncedCount
 			if t.ProviderID != "" {
 				t.RuntimeSessions[prevRT] = t.ProviderID
 				if t.RuntimeSessionSeqs[prevRT] == 0 && maxConvSeq > 0 {
@@ -533,12 +553,6 @@ func (c *Command) UpdateThreadConfig(id string, update ThreadConfigUpdate) (doma
 						t.Effort = domain.EffortDefault
 					}
 				}
-			}
-			targetSeq := t.RuntimeSessionSeqs[nextRT]
-			if err := c.tx.QueryRow(`SELECT COUNT(*) FROM timeline
-				WHERE thread_id=? AND seq>? AND json_extract(CAST(data AS TEXT),'$.Kind') IN ('input','steer','assistant','task')`,
-				t.ID, targetSeq).Scan(&handoffUnsync); err != nil {
-				return domain.Thread{}, err
 			}
 			handoffEntryID = fmt.Sprintf("%s/handoff/%d", t.ID, maxConvSeq)
 			if handoffUnsync > 0 {
@@ -635,11 +649,33 @@ func (c *Command) UpdateThreadConfig(id string, update ThreadConfigUpdate) (doma
 }
 
 func saveThread(tx *sql.Tx, t domain.Thread) error {
+	tier := t.StorageTier
+	if tier == "" {
+		if t.Archived {
+			tier = domain.StorageTierArchived
+		} else {
+			tier = domain.StorageTierWarm
+		}
+		t.StorageTier = tier
+	}
 	b, err := json.Marshal(t)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec("UPDATE threads SET data=? WHERE id=?", b, t.ID)
+	lastActive := ""
+	if !t.LastActiveAt.IsZero() {
+		lastActive = t.LastActiveAt.UTC().Format(time.RFC3339Nano)
+	}
+	archivedAt := ""
+	if !t.ArchivedAt.IsZero() {
+		archivedAt = t.ArchivedAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err = tx.Exec(`UPDATE threads
+		SET data=?, storage_tier=?,
+		    last_active_at=CASE WHEN ?<>'' THEN ? ELSE last_active_at END,
+		    archived_at=?, archive_mode=?, archive_bytes=?
+		WHERE id=?`,
+		b, tier, lastActive, lastActive, archivedAt, t.ArchiveMode, t.ArchiveBytes, t.ID)
 	return err
 }
 
@@ -653,6 +689,7 @@ func saveRun(tx *sql.Tx, r domain.Run) error {
 }
 
 func saveEntry(tx *sql.Tx, thread string, e domain.Entry) error {
+	e = stripEntryForStorage(e, false)
 	return put(tx, e, `INSERT INTO timeline(id,thread_id,seq,run_id,data) VALUES(?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,data=excluded.data`, e.ID, thread, e.Seq, e.RunID)
 }
@@ -762,4 +799,166 @@ func (c *Command) FileSaved(thread string) (bool, error) {
 	}
 	err = c.staleTaskForThread(thread)
 	return err == nil, err
+}
+
+// DeleteThreadResult holds metadata needed for post-commit disk cleanup after deleting a thread.
+type DeleteThreadResult struct {
+	ThreadID       string
+	NativeSessions map[string]string
+}
+
+// DeleteThread removes a single session thread and all its SQLite records (runs, timeline,
+// chunks, usage, tasks, approvals, artifacts) without touching workspace source files.
+func (c *Command) DeleteThread(id string) (DeleteThreadResult, error) {
+	t, err := one[domain.Thread](c.tx, "SELECT data FROM threads WHERE id=?", id)
+	if err != nil {
+		return DeleteThreadResult{}, err
+	}
+	var active int
+	if err := c.tx.QueryRow(`SELECT COUNT(*) FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile')`, id).Scan(&active); err != nil {
+		return DeleteThreadResult{}, err
+	}
+	if active > 0 {
+		return DeleteThreadResult{}, fmt.Errorf("%w: stop active runs before deleting this session", domain.ErrConflict)
+	}
+
+	nativeSessions := make(map[string]string)
+	for rt, sid := range t.RuntimeSessions {
+		if strings.TrimSpace(rt) != "" && strings.TrimSpace(sid) != "" {
+			nativeSessions[strings.ToLower(strings.TrimSpace(rt))] = strings.TrimSpace(sid)
+		}
+	}
+	if strings.TrimSpace(t.Runtime) != "" && strings.TrimSpace(t.ProviderID) != "" {
+		nativeSessions[strings.ToLower(strings.TrimSpace(t.Runtime))] = strings.TrimSpace(t.ProviderID)
+	}
+
+	stmts := []struct {
+		sql  string
+		args []any
+	}{
+		{
+			`DELETE FROM mailbox_notes
+			 WHERE sender_thread_id=? OR target_thread_id=?
+			    OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=? OR target_thread_id=? OR worker_thread_id=?)`,
+			[]any{id, id, id, id, id},
+		},
+		{
+			`DELETE FROM messages
+			 WHERE sender_thread_id=? OR target_thread_id=?
+			    OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=? OR target_thread_id=? OR worker_thread_id=?)`,
+			[]any{id, id, id, id, id},
+		},
+		{
+			`DELETE FROM reviews
+			 WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)
+			    OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=? OR target_thread_id=? OR worker_thread_id=?)`,
+			[]any{id, id, id, id},
+		},
+		{
+			`DELETE FROM tasks WHERE source_thread_id=? OR target_thread_id=? OR worker_thread_id=?`,
+			[]any{id, id, id},
+		},
+		{
+			`DELETE FROM published_artifacts
+			 WHERE thread_id=?
+			    OR artifact_id IN (SELECT id FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?))`,
+			[]any{id, id},
+		},
+		{`DELETE FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)`, []any{id}},
+		{`DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)`, []any{id}},
+		{`DELETE FROM outbox WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)`, []any{id}},
+		{`DELETE FROM leases WHERE thread_id=? OR run_id IN (SELECT id FROM runs WHERE thread_id=?)`, []any{id, id}},
+		{`DELETE FROM timeline WHERE thread_id=?`, []any{id}},
+		{`DELETE FROM timeline_chunks WHERE thread_id=?`, []any{id}},
+		{`DELETE FROM run_usage WHERE thread_id=? OR run_id IN (SELECT id FROM runs WHERE thread_id=?)`, []any{id, id}},
+		{`DELETE FROM thread_blobs WHERE thread_id=?`, []any{id}},
+		{`DELETE FROM runs WHERE thread_id=?`, []any{id}},
+		{`DELETE FROM threads WHERE id=?`, []any{id}},
+	}
+	for _, st := range stmts {
+		if _, err := c.tx.Exec(st.sql, st.args...); err != nil {
+			return DeleteThreadResult{}, err
+		}
+	}
+	if _, err := event(c.tx, "ThreadDeleted", "host", id, "", t.Epoch); err != nil {
+		return DeleteThreadResult{}, err
+	}
+	return DeleteThreadResult{ThreadID: id, NativeSessions: nativeSessions}, nil
+}
+
+// MarkNativeSessionEvicted clears a thread's native provider session handle after its
+// on-disk native cache was reclaimed by LRU eviction, storing a handoff summary so the
+// next turn transparently resumes via Canonical Store handoff.
+func (s *Store) MarkNativeSessionEvicted(ctx context.Context, threadID, runtimeID, summary string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		t, err := one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", threadID)
+		if err != nil {
+			return err
+		}
+		var active int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile')`, threadID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return domain.ErrConflict
+		}
+		rt := strings.ToLower(strings.TrimSpace(runtimeID))
+		if rt == "" || strings.EqualFold(t.Runtime, rt) {
+			t.ProviderID = ""
+		}
+		if t.RuntimeSessions != nil {
+			if rt == "" {
+				t.RuntimeSessions = nil
+			} else {
+				delete(t.RuntimeSessions, rt)
+			}
+		}
+		if t.RuntimeSessionSeqs != nil {
+			if rt == "" {
+				t.RuntimeSessionSeqs = nil
+			} else {
+				delete(t.RuntimeSessionSeqs, rt)
+			}
+		}
+		t.NativeEvicted = true
+		if strings.TrimSpace(summary) != "" {
+			t.HandoffSummary = strings.TrimSpace(summary)
+		}
+		return saveThread(tx, t)
+	})
+}
+
+// ListThreadsWithNativeSessions returns non-archived warm threads that hold a bound
+// native provider session for runtimeID, ordered oldest-active first (LRU eviction order).
+func (s *Store) ListThreadsWithNativeSessions(runtimeID string) ([]domain.Thread, error) {
+	rt := strings.ToLower(strings.TrimSpace(runtimeID))
+	rows, err := s.db.Query(`SELECT data FROM threads
+		WHERE storage_tier = 'warm'
+		  AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread_id = threads.id AND r.state IN ('dispatching','running','cancelling','needs_reconcile'))
+		ORDER BY last_active_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Thread
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var t domain.Thread
+		if json.Unmarshal(raw, &t) != nil {
+			continue
+		}
+		if rt == "" {
+			if t.ProviderID != "" || len(t.RuntimeSessions) > 0 {
+				out = append(out, t)
+			}
+			continue
+		}
+		if (strings.EqualFold(t.Runtime, rt) && t.ProviderID != "") || (t.RuntimeSessions != nil && t.RuntimeSessions[rt] != "") {
+			out = append(out, t)
+		}
+	}
+	return out, rows.Err()
 }

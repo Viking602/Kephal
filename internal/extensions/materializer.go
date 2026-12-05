@@ -1402,6 +1402,12 @@ func prepareIsolatedCodexHome(stagedHome, homeDir string) error {
 			return err
 		}
 	}
+	// Share a single Codex packages cache across Kephal's isolated Codex profiles
+	// (<dataDir>/runtime-profiles/codex/shared-packages) so home/cli/subagent never
+	// duplicate gigabytes of downloaded packages while staying strictly inside dataDir.
+	sharedPackages := filepath.Join(filepath.Dir(stagedHome), "shared-packages")
+	unlinkIfPointsOutside(filepath.Join(stagedHome, "packages"), filepath.Dir(stagedHome))
+	_ = ensureLinkedPersistentDir(sharedPackages, filepath.Join(stagedHome, "packages"))
 	if strings.TrimSpace(homeDir) != "" {
 		realCodexHome := filepath.Join(homeDir, ".codex")
 		if canonicalDirKey(realCodexHome) != canonicalDirKey(stagedHome) {

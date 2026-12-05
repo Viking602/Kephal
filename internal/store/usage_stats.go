@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MoeForge/moego/json"
-
 	"kephal/internal/domain"
 )
 
@@ -195,8 +193,10 @@ func (s *Store) UsageStats(ctx context.Context, now time.Time) (domain.UsageStat
 		}
 	}
 
-	// Query only usage timeline entries (ordered by seq ASC so latest entry per run wins).
-	rows, err := tx.QueryContext(ctx, `SELECT thread_id, data FROM timeline WHERE json_extract(CAST(data AS TEXT), '$.Kind') = 'usage' ORDER BY seq ASC`)
+	// Read materialized per-run usage telemetry from run_usage (index scan, <1ms,
+	// survives run chunking and thread archiving).
+	rows, err := tx.QueryContext(ctx, `SELECT run_id, thread_id, total_tokens, input_tokens, output_tokens,
+		cache_read_tokens, cache_write_tokens, duration_ms, tokens_per_sec FROM run_usage`)
 	if err != nil {
 		return out, err
 	}
@@ -210,22 +210,22 @@ func (s *Store) UsageStats(ctx context.Context, now time.Time) (domain.UsageStat
 	latestByRun := make(map[string]usageRec)
 	var orphanUsages []usageRec
 	for rows.Next() {
-		var tid string
-		var raw []byte
-		if err := rows.Scan(&tid, &raw); err != nil {
+		var rec usageRec
+		if err := rows.Scan(
+			&rec.runID,
+			&rec.threadID,
+			&rec.metrics.TotalTokens,
+			&rec.metrics.InputTokens,
+			&rec.metrics.OutputTokens,
+			&rec.metrics.CacheReadTokens,
+			&rec.metrics.CacheWriteTokens,
+			&rec.metrics.DurationMs,
+			&rec.metrics.TokensPerSec,
+		); err != nil {
 			return out, err
 		}
-		var e domain.Entry
-		if err := json.Unmarshal(raw, &e); err != nil {
-			continue
-		}
-		m, ok := domain.ParseUsage(e.Text)
-		if !ok {
-			continue
-		}
-		rec := usageRec{threadID: tid, runID: e.RunID, metrics: m}
-		if e.RunID != "" {
-			latestByRun[e.RunID] = rec
+		if rec.runID != "" {
+			latestByRun[rec.runID] = rec
 		} else {
 			orphanUsages = append(orphanUsages, rec)
 		}

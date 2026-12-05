@@ -104,6 +104,25 @@ func (p Project) EffectiveWorkspaceMode() WorkspaceMode {
 	return WorkspaceLocal
 }
 
+const (
+	StorageTierHot      = "hot"
+	StorageTierWarm     = "warm"
+	StorageTierArchived = "archived"
+
+	ArchiveModeLossless  = "lossless"
+	ArchiveModeCompacted = "compacted"
+)
+
+// NormalizeArchiveMode canonicalizes an archive compression mode ("lossless" or "compacted").
+func NormalizeArchiveMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ArchiveModeCompacted:
+		return ArchiveModeCompacted
+	default:
+		return ArchiveModeLossless
+	}
+}
+
 type Thread struct {
 	ID, ProjectID, Title, Runtime, Model, ProviderID string
 	Worktree, Branch, BaseCommit, Draft, InstanceID  string
@@ -122,6 +141,14 @@ type Thread struct {
 	ContextWindow                                    int64                  `json:"ContextWindow,omitempty"`
 	ContextWindowSeq                                 int64                  `json:"ContextWindowSeq,omitempty"` // Ignore window reports recorded before this configuration change.
 	WorkspaceMode                                    WorkspaceMode          `json:"WorkspaceMode,omitempty"`
+	Archived                                         bool                   `json:"Archived,omitempty"`
+	StorageTier                                      string                 `json:"StorageTier,omitempty"`
+	LastActiveAt                                     time.Time              `json:"LastActiveAt,omitempty"`
+	ArchivedAt                                       time.Time              `json:"ArchivedAt,omitempty"`
+	ArchiveMode                                      string                 `json:"ArchiveMode,omitempty"`
+	ArchiveBytes                                     int64                  `json:"ArchiveBytes,omitempty"`
+	HandoffSummary                                   string                 `json:"HandoffSummary,omitempty"`
+	NativeEvicted                                    bool                   `json:"NativeEvicted,omitempty"`
 }
 
 // ModelEffortKey returns the canonical per-session effort memory key ("<runtime>/<model>").

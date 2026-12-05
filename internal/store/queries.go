@@ -163,20 +163,43 @@ func trimToRecentTurns(rows []domain.Entry, maxTurns int) []domain.Entry {
 	return rows
 }
 
-func timeline(q reader, thread string, before int64) ([]domain.Entry, bool, error) {
-	return timelineWithOptions(q, thread, before, TimelineOptions{})
+func (s *Store) timeline(q reader, thread string, before int64) ([]domain.Entry, bool, error) {
+	return s.timelineWithOptions(q, thread, before, TimelineOptions{})
 }
 
-func timelineWithOptions(q reader, thread string, before int64, opts TimelineOptions) ([]domain.Entry, bool, error) {
+func (s *Store) isThreadArchived(q reader, thread string) bool {
+	if thread == "" {
+		return false
+	}
+	var tier string
+	if err := q.QueryRow("SELECT storage_tier FROM threads WHERE id=?", thread).Scan(&tier); err != nil {
+		return false
+	}
+	return tier == domain.StorageTierArchived
+}
+
+func (s *Store) timelineWithOptions(q reader, thread string, before int64, opts TimelineOptions) ([]domain.Entry, bool, error) {
 	if thread == "" {
 		return []domain.Entry{}, false, nil
 	}
-	// Delta sync: return only entries with seq > AfterSeq.
+	if s.isThreadArchived(q, thread) {
+		return s.archiveTimelineWithOptions(thread, before, opts)
+	}
+
+	// Delta sync: return only entries with seq > AfterSeq across hot timeline and warm chunks.
 	if opts.AfterSeq > 0 {
-		rows, err := many[domain.Entry](q, `SELECT data FROM timeline
+		hotRows, err := many[domain.Entry](q, `SELECT data FROM timeline
 			WHERE thread_id=? AND seq>? ORDER BY seq LIMIT ?`, thread, opts.AfterSeq, deltaPageCap)
 		if err != nil {
 			return nil, false, err
+		}
+		chunkRows, err := loadThreadChunksAfterSeq(q, thread, opts.AfterSeq)
+		if err != nil {
+			return nil, false, err
+		}
+		rows := mergeSortedEntries(chunkRows, hotRows)
+		if len(rows) > deltaPageCap {
+			rows = rows[:deltaPageCap]
 		}
 		if opts.Compact {
 			rows = CompactEntries(rows)
@@ -198,16 +221,24 @@ func timelineWithOptions(q reader, thread string, before int64, opts TimelineOpt
 		queryLimit = 160
 	}
 
-	rows, err := many[domain.Entry](q, `SELECT data FROM timeline
+	hotRows, err := many[domain.Entry](q, `SELECT data FROM timeline
 		WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?`, thread, before, queryLimit+1)
 	if err != nil {
 		return nil, false, err
 	}
+	slices.Reverse(hotRows)
 
-	slices.Reverse(rows)
-	hadMoreRaw := len(rows) > queryLimit
-	if hadMoreRaw {
-		rows = rows[1:]
+	chunkRows, hasOlderChunks, err := loadThreadChunksBeforeSeq(q, thread, before, queryLimit+1)
+	if err != nil {
+		return nil, false, err
+	}
+
+	rows := mergeSortedEntries(chunkRows, hotRows)
+	hadMoreRaw := len(rows) > queryLimit || hasOlderChunks
+	if len(rows) > queryLimit {
+		rows = rows[len(rows)-queryLimit:]
+	}
+	if hadMoreRaw && len(rows) > 0 {
 		// Keep the oldest included RunID complete so a single turn with many tool calls
 		// is never split in half (hiding the user's prompt behind "Load earlier messages").
 		if oldestRun := rows[0].RunID; oldestRun != "" {
@@ -225,14 +256,34 @@ func timelineWithOptions(q reader, thread string, before int64, opts TimelineOpt
 				}
 			}
 			if needSnap {
-				extra, err := many[domain.Entry](q, `SELECT data FROM timeline
+				extraHot, err := many[domain.Entry](q, `SELECT data FROM timeline
 					WHERE thread_id=? AND seq<? AND coalesce(run_id,json_extract(data,'$.RunID'))=?
 					ORDER BY seq DESC LIMIT ?`, thread, rows[0].Seq, oldestRun, historyRunSnapCap)
 				if err != nil {
 					return nil, false, err
 				}
+				slices.Reverse(extraHot)
+				var extraChunk []domain.Entry
+				if chunks, cerr := loadRunChunkRows(q, thread, oldestRun); cerr == nil && len(chunks) > 0 {
+					for _, ch := range chunks {
+						decoded, derr := decodeChunkPayload(ch.Codec, ch.Payload)
+						if derr != nil {
+							return nil, false, derr
+						}
+						for _, e := range decoded {
+							if e.Seq < rows[0].Seq {
+								extraChunk = append(extraChunk, e)
+							}
+						}
+					}
+				} else if cerr != nil {
+					return nil, false, cerr
+				}
+				extra := mergeSortedEntries(extraChunk, extraHot)
+				if len(extra) > historyRunSnapCap {
+					extra = extra[len(extra)-historyRunSnapCap:]
+				}
 				if len(extra) > 0 {
-					slices.Reverse(extra)
 					rows = append(extra, rows...)
 				}
 			}
@@ -256,33 +307,61 @@ func timelineWithOptions(q reader, thread string, before int64, opts TimelineOpt
 	if !hadMoreRaw && !trimmedByTurns {
 		return rows, false, nil
 	}
-	var older int
-	if err := q.QueryRow(`SELECT 1 FROM timeline WHERE thread_id=? AND seq<? LIMIT 1`, thread, rows[0].Seq).Scan(&older); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return rows, false, nil
-		}
+	older, err := hasOlderTimelineTx(q, thread, rows[0].Seq)
+	if err != nil {
 		return nil, false, err
 	}
-	return rows, true, nil
+	return rows, older, nil
 }
 
 func (s *Store) History(thread string, before int64) ([]domain.Entry, bool, error) {
-	return timeline(s.db, thread, before)
+	return s.timeline(s.db, thread, before)
 }
 
 func (s *Store) HistoryWithOptions(thread string, before int64, opts TimelineOptions) ([]domain.Entry, bool, error) {
-	return timelineWithOptions(s.db, thread, before, opts)
+	return s.timelineWithOptions(s.db, thread, before, opts)
 }
 
 func (s *Store) TimelineEntry(thread, entryID string) (domain.Entry, error) {
+	var (
+		e   domain.Entry
+		err error
+	)
 	if thread != "" {
-		return one[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? AND id=?", thread, entryID)
+		e, err = one[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? AND id=?", thread, entryID)
+	} else {
+		e, err = one[domain.Entry](s.db, "SELECT data FROM timeline WHERE id=?", entryID)
 	}
-	return one[domain.Entry](s.db, "SELECT data FROM timeline WHERE id=?", entryID)
+	if err == nil {
+		return hydrateEntry(e), nil
+	}
+	if !errors.Is(err, domain.ErrNotFound) {
+		return domain.Entry{}, err
+	}
+	if e, cerr := lookupEntryInChunksTx(s.db, thread, entryID); cerr == nil {
+		return hydrateEntry(e), nil
+	} else if !errors.Is(cerr, domain.ErrNotFound) {
+		return domain.Entry{}, cerr
+	}
+	if thread != "" && s.isThreadArchived(s.db, thread) {
+		return s.archiveTimelineEntry(thread, entryID)
+	}
+	return domain.Entry{}, domain.ErrNotFound
 }
 
 func (s *Store) ThreadTimeline(thread string) ([]domain.Entry, error) {
-	return many[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? ORDER BY seq", thread)
+	if s.isThreadArchived(s.db, thread) {
+		return s.archiveAllEntries(thread)
+	}
+	hotRows, err := many[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? ORDER BY seq", thread)
+	if err != nil {
+		return nil, err
+	}
+	chunkRows, err := loadAllThreadChunks(s.db, thread)
+	if err != nil {
+		return nil, err
+	}
+	return mergeSortedEntries(chunkRows, hotRows), nil
 }
 
 func backfillRunTimings(q reader, runs []domain.Run) {
@@ -360,7 +439,7 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		return out, err
 	}
 	backfillRunTimings(tx, out.Runs)
-	foreground, err := snapshotTimeline(tx, thread, out.CutoffSeq, opts)
+	foreground, err := s.snapshotTimeline(tx, thread, out.CutoffSeq, opts)
 	if err != nil {
 		return out, err
 	}
@@ -403,7 +482,7 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		extraOpts.AfterSeq = 0
 		out.ExtraTimelines = make(map[string]domain.ThreadTimeline, len(extraOrder))
 		for _, tid := range extraOrder {
-			tl, terr := snapshotTimeline(tx, tid, out.CutoffSeq, extraOpts)
+			tl, terr := s.snapshotTimeline(tx, tid, out.CutoffSeq, extraOpts)
 			if terr != nil {
 				return out, terr
 			}
@@ -425,7 +504,7 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 	return out, tx.Commit()
 }
 
-func snapshotTimeline(tx *sql.Tx, thread string, cutoff int64, opts TimelineOptions) (domain.ThreadTimeline, error) {
+func (s *Store) snapshotTimeline(tx *sql.Tx, thread string, cutoff int64, opts TimelineOptions) (domain.ThreadTimeline, error) {
 	after := opts.TimelineCursors[thread]
 	if thread != "" && after > 0 && after <= cutoff && cutoff-after <= deltaPageCap && opts.AfterSeq == 0 && opts.MaxTurns == 0 && opts.Limit == 0 {
 		entries, delta, err := changedTimelineEntries(tx, thread, after)
@@ -439,7 +518,7 @@ func snapshotTimeline(tx *sql.Tx, thread string, cutoff int64, opts TimelineOpti
 			return domain.ThreadTimeline{Entries: entries, Delta: true}, nil
 		}
 	}
-	entries, older, err := timelineWithOptions(tx, thread, 0, opts)
+	entries, older, err := s.timelineWithOptions(tx, thread, 0, opts)
 	return domain.ThreadTimeline{Entries: entries, HasOlder: older}, err
 }
 
@@ -456,7 +535,7 @@ func changedTimelineEntries(tx *sql.Tx, thread string, after int64) ([]domain.En
 	entries, err := many[domain.Entry](tx, `SELECT data FROM timeline WHERE thread_id=? AND seq IN (
 		SELECT CASE WHEN entry_seq=0 THEN seq ELSE entry_seq END FROM events WHERE seq>? AND thread_id=?
 	) ORDER BY seq`, thread, after, thread)
-	return entries, true, err
+	return hydrateEntries(entries), true, err
 }
 
 func changedTimelineThreads(tx *sql.Tx, selected string, after int64, limit int) ([]string, error) {

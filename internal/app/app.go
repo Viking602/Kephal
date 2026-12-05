@@ -130,6 +130,8 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 	a.tern.SetTabSpawner(a.spawnCLITab)
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
 	a.relay.MaybeAutoStart(ctx)
+	db.CleanupStaleArchiveTemps()
+	go a.storageMaintenanceLoop(ctx)
 	go a.schedule(ctx)
 	return a, nil
 }
@@ -195,6 +197,11 @@ func (a *App) schedule(ctx context.Context) {
 			a.browserMgr.Shutdown()
 		}
 		a.closeProviderProxy()
+		if a.db != nil {
+			mCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = a.db.Maintain(mCtx, store.MaintainOptions{})
+			cancel()
+		}
 	}()
 	defer a.workers.Wait()
 	wakeup := make(chan struct{}, 1)

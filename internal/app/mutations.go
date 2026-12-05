@@ -107,6 +107,8 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		a.closeThreadTerminals(removedThreads)
 		a.evictThreadSessions(removedThreads)
 		a.revokeThreadTokens(removedThreads)
+		a.removeThreadArchives(removedThreads)
+		_, _ = a.gcOrphanArtifacts()
 		if a.browserMgr != nil {
 			for _, threadID := range append(removedThreads, "cli-proj:"+projectID) {
 				for _, tab := range a.browserMgr.ListTabs(threadID) {
@@ -182,6 +184,53 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		return save(func(c *store.Command) (any, error) {
 			return c.SetThreadTitle(p.ThreadID, p.Title, "")
 		})
+	case "thread.archive":
+		p, err := params[ArchiveThreadParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.archiveThread(ctx, p)
+	case "thread.unarchive":
+		p, err := params[UnarchiveThreadParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.unarchiveThread(ctx, p.ThreadID)
+	case "thread.delete":
+		p, err := params[DeleteThreadParams](req)
+		if err != nil {
+			return nil, err
+		}
+		tid := strings.TrimSpace(p.ThreadID)
+		if tid == "" {
+			return nil, fmt.Errorf("%w: thread ID is required", domain.ErrInvalid)
+		}
+		var delRes store.DeleteThreadResult
+		res, err := save(func(c *store.Command) (any, error) {
+			dr, derr := c.DeleteThread(tid)
+			if derr != nil {
+				return nil, derr
+			}
+			delRes = dr
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		a.closeThreadTerminals([]string{tid})
+		a.evictThreadSessions([]string{tid})
+		a.revokeThreadTokens([]string{tid})
+		a.removeThreadArchives([]string{tid})
+		if len(delRes.NativeSessions) > 0 {
+			a.reclaimNativeSessions(delRes.NativeSessions)
+		}
+		_, _ = a.gcOrphanArtifacts()
+		if a.browserMgr != nil {
+			for _, tab := range a.browserMgr.ListTabs(tid) {
+				_ = a.browserMgr.CloseTab(tab.Snapshot.TabID)
+			}
+		}
+		return res, nil
 	case "thread.mode":
 		p, err := params[ThreadModeParams](req)
 		if err != nil {
@@ -440,6 +489,13 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 				control <- a.steerControl(t, id, msg)
 			}
 			return out, err
+		}
+		if req.Method == "run.send" || req.Method == "run.check" {
+			if th, terr := a.db.Thread(p.ThreadID); terr == nil && (th.Archived || th.StorageTier == domain.StorageTierArchived) {
+				if _, uerr := a.db.UnarchiveThread(ctx, p.ThreadID); uerr != nil {
+					return nil, fmt.Errorf("restore archived session: %w", uerr)
+				}
+			}
 		}
 		if req.Method == "run.send" && len(delegations) > 0 {
 			if th, err := a.db.Thread(p.ThreadID); err == nil {

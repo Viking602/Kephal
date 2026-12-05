@@ -34,9 +34,12 @@ func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
 		}
 		t.Epoch++
 		t.InstanceID = domain.ID()
+		now := time.Now().UTC()
+		t.StorageTier = domain.StorageTierHot
+		t.LastActiveAt = now
 		r.State, r.Epoch, r.InstanceID = domain.Dispatching, t.Epoch, t.InstanceID
 		if r.StartedAt.IsZero() {
-			r.StartedAt = time.Now().UTC()
+			r.StartedAt = now
 		}
 		if err := saveThread(tx, t); err != nil {
 			return err
@@ -399,6 +402,11 @@ func updateEntry(tx *sql.Tx, r domain.Run, source string, u Update) error {
 	} else if u.Text != "" {
 		e.Text = limited(u.Text, false)
 	}
+	if e.Kind == "usage" && e.Text != "" {
+		if err := upsertRunUsageTx(tx, r.ThreadID, r.ID, e.Text); err != nil {
+			return err
+		}
+	}
 	return saveEntry(tx, r.ThreadID, e)
 }
 
@@ -683,6 +691,25 @@ func finish(tx *sql.Tx, r domain.Run, source string, artifact *domain.Artifact, 
 	if r.Kind == "agent" && (r.State == domain.Completed || (r.State == domain.Interrupted && prevOutboxState == "acknowledged")) {
 		if err := markRuntimeSessionSynced(tx, r.ThreadID, seq); err != nil {
 			return err
+		}
+	}
+	// Freeze settled run entries into a zstd-compressed warm chunk and mark the thread warm.
+	if r.State != domain.NeedsReconcile {
+		if _, _, _, err := packRunIntoChunkTx(tx, r.ThreadID, r.ID); err != nil {
+			return err
+		}
+		if t, terr := one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", r.ThreadID); terr == nil {
+			t.LastActiveAt = r.FinishedAt
+			if !t.Archived {
+				t.StorageTier = domain.StorageTierWarm
+			}
+			if t.ProviderID != "" {
+				t.NativeEvicted = false
+			}
+			t.HandoffSummary = ""
+			if err := saveThread(tx, t); err != nil {
+				return err
+			}
 		}
 	}
 	return advanceTask(tx, r, follow)

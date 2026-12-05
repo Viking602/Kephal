@@ -405,6 +405,14 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return a.generateThreadTitle(ctx, p)
+	case "storage.stats":
+		return a.storageOverview(ctx)
+	case "storage.maintain":
+		p, err := params[StorageMaintainParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.runStorageMaintenance(ctx, p)
 	case "shutdown":
 		return a.beginShutdown(ctx, true)
 	}

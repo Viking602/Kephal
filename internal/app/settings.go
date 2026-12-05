@@ -174,6 +174,7 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	clean.ComputerUse = domain.NormalizeComputerUseConfig(settings.ComputerUse)
 	clean.Relay = domain.NormalizeRelayConfig(settings.Relay)
 	clean.CLITerminal = domain.NormalizeCLITerminalConfig(settings.CLITerminal)
+	clean.Storage = domain.NormalizeStorageConfig(settings.Storage)
 
 	// Codex login & native models are always shared by default across OpenAI Responses runtimes.
 	bridge := true

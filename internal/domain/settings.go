@@ -532,6 +532,56 @@ func NormalizeTitleGeneratorConfig(c TitleGeneratorConfig) TitleGeneratorConfig 
 	return c
 }
 
+// StorageConfig controls tiered session compression, automatic archival, and
+// bounded per-runtime native session cache eviction.
+type StorageConfig struct {
+	AutoArchiveDays        int    `json:"auto_archive_days,omitempty"`         // Days of inactivity before auto-archiving (default: 14)
+	ArchiveMode            string `json:"archive_mode,omitempty"`              // "lossless" (default) or "compacted"
+	NativeCacheMaxMB       int    `json:"native_cache_max_mb,omitempty"`       // Soft cap per runtime profile in MiB (default: 200)
+	NativeCacheMaxSessions int    `json:"native_cache_max_sessions,omitempty"` // Max warm native sessions per runtime (default: 10)
+	DisableAutoArchive     bool   `json:"disable_auto_archive,omitempty"`
+	DisableNativeCacheGC   bool   `json:"disable_native_cache_gc,omitempty"`
+}
+
+const (
+	DefaultAutoArchiveDays        = 14
+	DefaultNativeCacheMaxMB       = 200
+	DefaultNativeCacheMaxSessions = 10
+)
+
+// DefaultStorageConfig returns recommended bounded-storage defaults.
+func DefaultStorageConfig() StorageConfig {
+	return StorageConfig{
+		AutoArchiveDays:        DefaultAutoArchiveDays,
+		ArchiveMode:            ArchiveModeLossless,
+		NativeCacheMaxMB:       DefaultNativeCacheMaxMB,
+		NativeCacheMaxSessions: DefaultNativeCacheMaxSessions,
+	}
+}
+
+// NormalizeStorageConfig clamps and fills defaults for storage policy settings.
+func NormalizeStorageConfig(c StorageConfig) StorageConfig {
+	if c.AutoArchiveDays <= 0 {
+		c.AutoArchiveDays = DefaultAutoArchiveDays
+	} else if c.AutoArchiveDays > 3650 {
+		c.AutoArchiveDays = 3650
+	}
+	c.ArchiveMode = NormalizeArchiveMode(c.ArchiveMode)
+	if c.NativeCacheMaxMB <= 0 {
+		c.NativeCacheMaxMB = DefaultNativeCacheMaxMB
+	} else if c.NativeCacheMaxMB < 32 {
+		c.NativeCacheMaxMB = 32
+	} else if c.NativeCacheMaxMB > 10240 {
+		c.NativeCacheMaxMB = 10240
+	}
+	if c.NativeCacheMaxSessions <= 0 {
+		c.NativeCacheMaxSessions = DefaultNativeCacheMaxSessions
+	} else if c.NativeCacheMaxSessions > 500 {
+		c.NativeCacheMaxSessions = 500
+	}
+	return c
+}
+
 // RuntimeSettings persists user-configured launch settings across runtimes.
 type RuntimeSettings struct {
 	Runtimes            map[string]RuntimeConfig `json:"runtimes"`
@@ -542,6 +592,7 @@ type RuntimeSettings struct {
 	ComputerUse         ComputerUseConfig        `json:"computer_use,omitempty"`
 	Relay               RelayConfig              `json:"relay,omitempty"`
 	CLITerminal         CLITerminalConfig        `json:"cli_terminal,omitempty"`
+	Storage             StorageConfig            `json:"storage,omitempty"`
 }
 
 // IsCodexPiBridgeEnabled reports whether Codex credentials and models should be bridged into Pi.
@@ -571,6 +622,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		BridgeCodexToPi:     &bridgeOn,
 		AutoSyncLocalMagpie: &autoMagpie,
 		CLITerminal:         DefaultCLITerminalConfig(),
+		Storage:             DefaultStorageConfig(),
 	}
 	for _, rt := range rts {
 		out.Runtimes[rt.ID] = RuntimeConfig{Mode: DefaultPermissionMode}
@@ -591,6 +643,7 @@ func (s RuntimeSettings) Clone() RuntimeSettings {
 		ComputerUse:         NormalizeComputerUseConfig(s.ComputerUse),
 		Relay:               NormalizeRelayConfig(s.Relay),
 		CLITerminal:         NormalizeCLITerminalConfig(s.CLITerminal),
+		Storage:             NormalizeStorageConfig(s.Storage),
 	}
 	if len(s.ModelProviders) > 0 {
 		out.ModelProviders = make([]CustomModelProvider, 0, len(s.ModelProviders))

@@ -16,10 +16,11 @@ import (
 )
 
 type Store struct {
-	db      *sql.DB
-	dir     string
-	mu      sync.Mutex
-	changed chan struct{}
+	db       *sql.DB
+	dir      string
+	mu       sync.Mutex
+	changed  chan struct{}
+	archives *archiveCache
 }
 
 func Open(ctx context.Context, dir string) (*Store, error) {
@@ -28,7 +29,7 @@ func Open(ctx context.Context, dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, dir: dir, changed: make(chan struct{})}
+	s := &Store{db: db, dir: dir, changed: make(chan struct{}), archives: newArchiveCache(8)}
 	if err := s.init(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -36,7 +37,14 @@ func Open(ctx context.Context, dir string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Dir() string { return s.dir }
+
+func (s *Store) Close() error {
+	if s.archives != nil {
+		s.archives.Clear()
+	}
+	return s.db.Close()
+}
 
 // EmitEvent records a global daemon event (such as QuotaUpdated) and wakes
 // connected UI event followers.

@@ -10,9 +10,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/klauspost/compress/zstd"
 
 	"kephal/internal/domain"
 )
@@ -229,6 +232,50 @@ func captureGitPatch(ctx context.Context, dir, baseCommit string, trackedPaths [
 	return "", lastErr
 }
 
+var (
+	artifactEncOnce sync.Once
+	artifactEnc     *zstd.Encoder
+	artifactDecOnce sync.Once
+	artifactDec     *zstd.Decoder
+)
+
+const maxArtifactSize = 16 << 20
+
+func artifactEncoder() *zstd.Encoder {
+	artifactEncOnce.Do(func() {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		if err == nil {
+			artifactEnc = enc
+		}
+	})
+	return artifactEnc
+}
+
+func artifactDecoder() *zstd.Decoder {
+	artifactDecOnce.Do(func() {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxArtifactSize*2))
+		if err == nil {
+			artifactDec = dec
+		}
+	})
+	return artifactDec
+}
+
+func decodeArtifactZstd(compressed []byte) ([]byte, error) {
+	dec := artifactDecoder()
+	if dec == nil {
+		return nil, errors.New("zstd decoder unavailable")
+	}
+	raw, err := dec.DecodeAll(compressed, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxArtifactSize {
+		return nil, errors.New("artifact exceeds maximum allowed size")
+	}
+	return raw, nil
+}
+
 func SaveArtifact(dir, runID, kind string, value any) (domain.Artifact, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -239,37 +286,69 @@ func SaveArtifact(dir, runID, kind string, value any) (domain.Artifact, error) {
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return domain.Artifact{}, err
 	}
-	name := filepath.Join(parent, hash+".json")
-	if old, err := os.ReadFile(name); err == nil {
-		if domain.Digest(old) != hash {
+	zstPath := filepath.Join(parent, hash+".json.zst")
+	legacyPath := filepath.Join(parent, hash+".json")
+
+	if oldZst, err := os.ReadFile(zstPath); err == nil {
+		decoded, derr := decodeArtifactZstd(oldZst)
+		if derr != nil || domain.Digest(decoded) != hash {
 			return domain.Artifact{}, errors.New("artifact digest mismatch")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return domain.Artifact{}, err
 	} else {
+		enc := artifactEncoder()
+		if enc == nil {
+			return domain.Artifact{}, errors.New("zstd encoder unavailable")
+		}
+		compressed := enc.EncodeAll(raw, make([]byte, 0, len(raw)/4+64))
 		temp, err := os.CreateTemp(parent, ".artifact-")
 		if err != nil {
 			return domain.Artifact{}, err
 		}
 		defer os.Remove(temp.Name())
-		_, writeErr := temp.Write(raw)
+		_, writeErr := temp.Write(compressed)
 		if writeErr == nil {
 			writeErr = temp.Sync()
 		}
 		if err = errors.Join(writeErr, temp.Close()); err != nil {
 			return domain.Artifact{}, err
 		}
-		if err := os.Rename(temp.Name(), name); err != nil {
+		if err := os.Rename(temp.Name(), zstPath); err != nil {
 			return domain.Artifact{}, err
 		}
+		// Clean up any legacy uncompressed duplicate once the zstd file is safely on disk.
+		_ = os.Remove(legacyPath)
 	}
 	return domain.Artifact{ID: domain.ID(), RunID: runID, Kind: kind, Digest: hash, Size: int64(len(raw))}, nil
 }
 
 func LoadArtifact(dir string, a domain.Artifact) ([]byte, error) {
-	if decoded, err := hex.DecodeString(a.Digest); err != nil || len(decoded) != 32 || a.Size > 16<<20 {
+	if decoded, err := hex.DecodeString(a.Digest); err != nil || len(decoded) != 32 || a.Size > maxArtifactSize || a.Size < 0 {
 		return nil, fmt.Errorf("invalid artifact metadata or size")
 	}
+	zstPath := filepath.Join(dir, "artifacts", a.Digest+".json.zst")
+	if info, err := os.Stat(zstPath); err == nil {
+		if !info.Mode().IsRegular() || info.Size() > maxArtifactSize+4096 {
+			return nil, fmt.Errorf("artifact size mismatch")
+		}
+		compressed, err := os.ReadFile(zstPath)
+		if err != nil {
+			return nil, err
+		}
+		b, err := decodeArtifactZstd(compressed)
+		if err != nil {
+			return nil, fmt.Errorf("decompress artifact: %w", err)
+		}
+		if int64(len(b)) != a.Size || domain.Digest(b) != a.Digest {
+			return nil, fmt.Errorf("artifact digest mismatch")
+		}
+		return b, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	// Backward-compatible fallback for legacy uncompressed .json artifacts.
 	path := filepath.Join(dir, "artifacts", a.Digest+".json")
 	info, err := os.Stat(path)
 	if err != nil {
@@ -286,4 +365,70 @@ func LoadArtifact(dir string, a domain.Artifact) ([]byte, error) {
 		return nil, fmt.Errorf("artifact digest mismatch")
 	}
 	return b, nil
+}
+
+// DeleteArtifactFile removes both compressed and legacy uncompressed files for digest.
+func DeleteArtifactFile(dir, digest string) int64 {
+	if decoded, err := hex.DecodeString(digest); err != nil || len(decoded) != 32 {
+		return 0
+	}
+	var freed int64
+	for _, ext := range []string{".json.zst", ".json"} {
+		p := filepath.Join(dir, "artifacts", digest+ext)
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			if os.Remove(p) == nil {
+				freed += info.Size()
+			}
+		}
+	}
+	return freed
+}
+
+// GCArtifacts removes unreferenced artifact files and stale temporary files from <dir>/artifacts.
+// It never removes subdirectories such as artifacts/cua.
+func GCArtifacts(dir string, keepDigests map[string]struct{}) (deleted int, freedBytes int64, err error) {
+	parent := filepath.Join(dir, "artifacts")
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		var digest string
+		isTemp := strings.HasPrefix(name, ".artifact-")
+		switch {
+		case strings.HasSuffix(name, ".json.zst"):
+			digest = strings.TrimSuffix(name, ".json.zst")
+		case strings.HasSuffix(name, ".json"):
+			digest = strings.TrimSuffix(name, ".json")
+		case isTemp:
+			// Clean up orphaned temporary artifact writes.
+		default:
+			continue
+		}
+		if !isTemp {
+			if decoded, derr := hex.DecodeString(digest); derr != nil || len(decoded) != 32 {
+				continue
+			}
+			if _, ok := keepDigests[digest]; ok {
+				continue
+			}
+		}
+		full := filepath.Join(parent, name)
+		info, serr := ent.Info()
+		if serr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if rerr := os.Remove(full); rerr == nil {
+			deleted++
+			freedBytes += info.Size()
+		}
+	}
+	return deleted, freedBytes, nil
 }

@@ -212,3 +212,73 @@ func TestCaptureFallsBackGracefullyWhenTrackedDiffExceedsGitOutputLimit(t *testi
 		t.Fatalf("LoadArtifact failed: %v", err)
 	}
 }
+
+func TestArtifactZstdCompressionLegacyFallbackAndGC(t *testing.T) {
+	dataDir := t.TempDir()
+	bigPayload := map[string]any{
+		"Patch": strings.Repeat("+func example() { return 42 }\n", 4000),
+		"Head":  "abc123",
+	}
+
+	art, err := SaveArtifact(dataDir, "run-zst", "snapshot", bigPayload)
+	if err != nil {
+		t.Fatalf("SaveArtifact failed: %v", err)
+	}
+	zstPath := filepath.Join(dataDir, "artifacts", art.Digest+".json.zst")
+	info, err := os.Stat(zstPath)
+	if err != nil {
+		t.Fatalf("expected compressed .json.zst file on disk: %v", err)
+	}
+	if info.Size() >= art.Size/4 {
+		t.Fatalf("expected strong zstd compression on repetitive patch: raw=%d compressed=%d", art.Size, info.Size())
+	}
+	loaded, err := LoadArtifact(dataDir, art)
+	if err != nil || int64(len(loaded)) != art.Size {
+		t.Fatalf("LoadArtifact(.json.zst) failed: err=%v len=%d want=%d", err, len(loaded), art.Size)
+	}
+
+	// Legacy uncompressed .json fallback must remain readable.
+	legacyRaw := []byte(`{"legacy":true,"note":"still readable"}`)
+	legacyDigest := domain.Digest(legacyRaw)
+	legacyPath := filepath.Join(dataDir, "artifacts", legacyDigest+".json")
+	if err := os.WriteFile(legacyPath, legacyRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyArt := domain.Artifact{ID: "art-leg", RunID: "run-leg", Kind: "snapshot", Digest: legacyDigest, Size: int64(len(legacyRaw))}
+	gotLegacy, err := LoadArtifact(dataDir, legacyArt)
+	if err != nil || !bytes.Equal(gotLegacy, legacyRaw) {
+		t.Fatalf("legacy .json LoadArtifact failed: err=%v got=%q", err, string(gotLegacy))
+	}
+
+	// Create an orphan artifact, a temp file, and a protected artifacts/cua subdirectory.
+	orphanPath := filepath.Join(dataDir, "artifacts", domain.Digest([]byte("orphan"))+".json.zst")
+	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := filepath.Join(dataDir, "artifacts", ".artifact-stale123")
+	if err := os.WriteFile(tmpPath, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cuaFile := filepath.Join(dataDir, "artifacts", "cua", "sess-1", "shot.png")
+	if err := os.MkdirAll(filepath.Dir(cuaFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cuaFile, []byte("png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	keep := map[string]struct{}{art.Digest: {}}
+	deleted, freed, err := GCArtifacts(dataDir, keep)
+	if err != nil {
+		t.Fatalf("GCArtifacts failed: %v", err)
+	}
+	if deleted != 3 || freed <= 0 {
+		t.Fatalf("expected 3 deleted files (legacy + orphan + tmp), got deleted=%d freed=%d", deleted, freed)
+	}
+	if _, err := os.Stat(zstPath); err != nil {
+		t.Fatalf("kept artifact should remain: %v", err)
+	}
+	if _, err := os.Stat(cuaFile); err != nil {
+		t.Fatalf("artifacts/cua subdirectory must not be touched by GCArtifacts: %v", err)
+	}
+}
