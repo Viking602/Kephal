@@ -29,7 +29,7 @@
 - **多运行时统一编排** — 在同一工作台中并行调度 **Codex**、**Claude Code**、**Antigravity (AGY)**、**Pi** 与 **DimAgent**，支持常驻进程池、零侵入配置隔离、应用内原生 OAuth 登录、按会话选择模型与思考强度、实时执行轨迹、回合中引导（steer）与配额监控。
 - **跨 Agent 委派与自动化审查** — 支持通过 `@agent` 或内置 MCP 工具（`delegate_task`、`subagent_wait`、`subagent_followup`）跨运行时委派子任务；同项目并行会话可通过文件锁（`session_claim_files`）与双向消息协作；支持跨项目契约交接，以及最多三轮自动修正的 **Claude 审查**闭环。
 - **隔离 Git Worktree 与 GitHub 工作区** — 每个会话均可运行在独立分支与 Git worktree 中（同时支持纯目录模式）。内置单栏 / 并排回合差异对比、Git Log 与分支管理，以及右侧工作区停靠栏中的 PR / Issue / CI 状态视图。
-- **原生 VT 终端与 CLI 工作台** — 内置纯 Go 实现的 VT 终端内核与 MyGo 原生渲染控件，支持分屏、滚动历史与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、持久化 **Tern** 终端标签页与原生 **DAG 工作流**编排画布。
+- **原生 VT 终端与 CLI 工作台** — 内置纯 Go 实现的 VT 终端内核与 MyGo 原生渲染控件，支持分屏、滚动历史、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、持久化 **Tern** 终端标签页与原生 **DAG 工作流**编排画布。
 - **纯 Go 内嵌浏览器与桌面自动化** — 集成 **100% 纯 Go（`CGO_ENABLED=0`）的 CEF 158** 独立进程浏览器引擎（`sidecar/browser-engine`），通过 `purego` 与零拷贝共享内存渲染；支持基于 Chrome 的 Web 断言与截图取证，以及带密码框 / 安全输入拦截保护的渐进式 **Computer Use (CUA)**。
 - **内置 MCP、自定义模型供应商与扩展体系** — 提供绑定活跃回合权限的三大内置 MCP 服务（`kephal`、`kephal_browser`、`kephal_computer`），支持自定义 OpenAI / Anthropic / Magpie 模型供应商路由，以及生命周期 Hook（`hook-shim`）、**moejs** JS/TS 脚本插件与 Pi 市场兼容。
 - **端到端加密远程中继（E2EE Relay）** — 通过二维码或 SPAKE2 配对（`kephal relay`），无需暴露本地端口即可从远端设备加密连接并调用本机 daemon。

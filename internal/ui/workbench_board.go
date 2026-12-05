@@ -808,8 +808,11 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 					s.workbench.cliTabRects[tb.BlockID] = r
 				})
 				mainBtn.Children(func() {
+					tabStatus, _ := s.cliTabProgramStatus(tb)
 					dotCol := p.TextSubtle.Alpha(0.55)
-					if tb.Live {
+					if tabStatus != nil {
+						dotCol = resolveProgramStatusVisual(p, *tabStatus).dot
+					} else if tb.Live {
 						dotCol = p.Success
 					}
 					ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
@@ -828,26 +831,32 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 							wt = 600
 						}
 						ui.Text(c, tabTitle).FontSize(12.5).FontWeight(wt).TextColor(p.Text).SingleLine().Ellipsis("…")
-						parts := make([]string, 0, 3)
-						if dir := cliShortDirName(tb.Cwd); dir != "" {
-							parts = append(parts, dir)
-						}
-						if sh := strings.TrimSpace(tb.ShellLabel); sh != "" {
-							parts = append(parts, sh)
-						}
-						if s.workbench.cliPTYs != nil {
-							if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
-								if n := pv.term.paneCount(); n > 1 {
-									if zh {
-										parts = append(parts, fmt.Sprintf("%d 窗格", n))
-									} else {
-										parts = append(parts, fmt.Sprintf("%d panes", n))
+						if tabStatus != nil {
+							vis := resolveProgramStatusVisual(p, *tabStatus)
+							ui.Text(c, programStatusHeadline(*tabStatus, zh)).FontSize(10.5).FontWeight(560).
+								FontFeatures("tnum").TextColor(vis.fg).SingleLine().Ellipsis("…")
+						} else {
+							parts := make([]string, 0, 3)
+							if dir := cliShortDirName(tb.Cwd); dir != "" {
+								parts = append(parts, dir)
+							}
+							if sh := strings.TrimSpace(tb.ShellLabel); sh != "" {
+								parts = append(parts, sh)
+							}
+							if s.workbench.cliPTYs != nil {
+								if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
+									if n := pv.term.paneCount(); n > 1 {
+										if zh {
+											parts = append(parts, fmt.Sprintf("%d 窗格", n))
+										} else {
+											parts = append(parts, fmt.Sprintf("%d panes", n))
+										}
 									}
 								}
 							}
-						}
-						if len(parts) > 0 {
-							ui.Text(c, strings.Join(parts, " · ")).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							if len(parts) > 0 {
+								ui.Text(c, strings.Join(parts, " · ")).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							}
 						}
 					})
 					if hov || selected {

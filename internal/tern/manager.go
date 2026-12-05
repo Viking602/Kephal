@@ -49,9 +49,10 @@ type AgentTab struct {
 	Live        bool   `json:"live"`
 	Shown       bool   `json:"shown"`
 	Focused     bool   `json:"focused"`
-	Exited      *int   `json:"exited,omitempty"`
-	PortalURL   string `json:"portal_url"`
-	WebGPUURL   string `json:"webgpu_url"`
+	Exited        *int                    `json:"exited,omitempty"`
+	ProgramStatus *terminal.ProgramStatus `json:"program_status,omitempty"`
+	PortalURL     string                  `json:"portal_url"`
+	WebGPUURL     string                  `json:"webgpu_url"`
 }
 
 // DefaultKephalSession is Kephal's dedicated persistent Tern session name so random

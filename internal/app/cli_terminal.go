@@ -584,6 +584,7 @@ func (ct *cliTerminals) snapshotTabs() ([]tern.AgentTab, string) {
 		m.Focused = id == ct.activeID
 		size, live, code := s.term.Status()
 		m.Cols, m.Rows, m.Live = size.Cols, size.Rows, live
+		m.ProgramStatus = s.term.PrimaryProgramStatus()
 		if !live {
 			m.Exited = &code
 		} else {

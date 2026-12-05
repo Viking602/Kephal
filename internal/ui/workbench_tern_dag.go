@@ -649,8 +649,11 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 				titleGrp.Translate(0, (1-subProg)*6*subDir)
 			}
 			titleGrp.Children(func() {
+				tabStatus, tabStatuses := s.cliTabProgramStatus(*activeTab)
 				dot := p.TextSubtle.Alpha(0.55)
-				if activeTab.Live {
+				if tabStatus != nil {
+					dot = resolveProgramStatusVisual(p, *tabStatus).dot
+				} else if activeTab.Live {
 					dot = p.Success
 				}
 				ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(dot).Shrink(0)
@@ -660,6 +663,9 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 					ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
 				}
 				ui.Text(c, s.cliTabDisplayTitle(*activeTab)).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+				if tabStatus != nil {
+					s.renderProgramStatusPill(c, p, "cli-hdr-osc7501", *tabStatus, tabStatuses, 240)
+				}
 
 				hostLbl := activeTab.HostLabel
 				if hostLbl == "" {

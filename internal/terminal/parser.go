@@ -111,7 +111,7 @@ func (p *parser) byte(s *screen, b byte) {
 		case b == 0x1b:
 			p.state = stringEscape
 		case b == 0x07 && p.kind == ']':
-			p.finishString(s)
+			p.finishString(s, 1)
 		case !p.overlong:
 			if len(p.payload) >= maxControlPayload {
 				p.overlong, p.payload = true, nil
@@ -122,7 +122,7 @@ func (p *parser) byte(s *screen, b byte) {
 		return
 	case stringEscape:
 		if b == '\\' {
-			p.finishString(s)
+			p.finishString(s, 2)
 		} else if b == 0x1b && p.kind == 'P' &&
 			(p.overlong || bytes.HasPrefix(p.payload, []byte("tmux;"))) {
 			p.state = controlString
@@ -223,7 +223,7 @@ func (p *parser) reply(text string) {
 	}
 }
 
-func (p *parser) finishString(s *screen) {
+func (p *parser) finishString(s *screen, termLen int) {
 	data, kind, overlong := p.payload, p.kind, p.overlong
 	p.state, p.payload = ground, nil
 	if overlong {
@@ -252,8 +252,12 @@ func (p *parser) finishString(s *screen) {
 				}
 				p.reply(fmt.Sprintf("\x1b]%s;rgb:%04x/%04x/%04x\x1b\\", command, uint16(r)*0x101, uint16(g)*0x101, uint16(b)*0x101))
 			}
+		case "133":
+			s.handleOSC133(value)
 		case "1337":
 			s.itermImage(value)
+		case "7501":
+			s.handleOSC7501(p, value, 2+len(data)+termLen)
 		}
 	case '_':
 		if len(data) > 0 && data[0] == 'G' {
@@ -508,6 +512,9 @@ func (s *screen) reset() {
 	s.main = s.newBuffer()
 	s.resetTabs()
 	s.graphics.clear(s.rev)
+	if s.programStatus.clearAll() {
+		s.statusRev = s.rev
+	}
 }
 
 func (s *screen) home() {

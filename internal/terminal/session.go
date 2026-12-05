@@ -147,6 +147,9 @@ func (s *Session) run(p *pane) {
 		defer s.mu.Unlock()
 		if s.panes[p.id] == p && !s.closed {
 			p.ended, p.exitCode, p.screen.rev = true, code, s.seq+1
+			if p.screen.programStatus.pruneEphemeral() {
+				p.screen.statusRev = p.screen.rev
+			}
 			s.notify()
 		}
 	})
@@ -377,6 +380,26 @@ func (s *Session) Status() (Size, bool, int) {
 	return size, false, code
 }
 
+// PrimaryProgramStatus returns the highest-priority OSC 7501 status record
+// across all panes in the session (or nil when none are active).
+func (s *Session) PrimaryProgramStatus() *ProgramStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var all []ProgramStatus
+	ids := make([]int, 0, len(s.panes))
+	for id := range s.panes {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		p := s.panes[id]
+		if snap := p.screen.programStatus.snapshot(); len(snap) > 0 {
+			all = append(all, snap...)
+		}
+	}
+	return SelectPrimaryProgramStatus(all)
+}
+
 func (s *Session) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -521,6 +544,15 @@ func (s *Session) frame(after int64) Frame {
 			snap.History = append(snap.History, sc.history.at(i).line.wire(i))
 		}
 		sc.graphics.frame(&snap, after)
+		if after == 0 {
+			if statuses := sc.programStatus.snapshot(); len(statuses) > 0 {
+				snap.ProgramStatusChanged = true
+				snap.ProgramStatuses = statuses
+			}
+		} else if sc.statusRev > after {
+			snap.ProgramStatusChanged = true
+			snap.ProgramStatuses = sc.programStatus.snapshot()
+		}
 		f.Panes = append(f.Panes, snap)
 	}
 	return f

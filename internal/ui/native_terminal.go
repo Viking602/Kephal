@@ -522,8 +522,12 @@ func applyTerminalPane(old *terminalDisplayPane, patch terminal.PaneFrame) (*ter
 	if old != nil {
 		p.epoch, p.assets = old.epoch, old.assets
 		p.Placements = old.Placements
+		if !patch.ProgramStatusChanged {
+			p.ProgramStatuses = old.ProgramStatuses
+		}
 		copy(p.Rows, old.Rows)
 	}
+	p.ProgramStatusChanged = false
 	for _, row := range patch.Rows {
 		if row.Index >= 0 && row.Index < len(p.Rows) {
 			p.Rows[row.Index] = row
@@ -729,6 +733,7 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 			}
 			label += fmt.Sprintf("%s %d", s.tr("Exit"), data.ExitCode)
 		}
+		paneStatus := terminal.SelectPrimaryProgramStatus(data.ProgramStatuses)
 		if label != "" || showPaneControls {
 			hdrH := float32(26)
 			if v.surface == terminalCLI {
@@ -738,7 +743,9 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 				Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 				if v.surface == terminalCLI && len(d.panes) > 1 {
 					dotCol := p.TextSubtle.Alpha(0.55)
-					if id == d.active {
+					if paneStatus != nil {
+						dotCol = resolveProgramStatusVisual(p, *paneStatus).dot
+					} else if id == d.active {
 						dotCol = p.Accent
 					}
 					ui.Box(c).Size(5.5, 5.5).Radius(3).Background(dotCol).Shrink(0)
@@ -749,6 +756,9 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 						fg = p.Text
 					}
 					ui.Text(c, label).FontSize(11).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
+				}
+				if paneStatus != nil {
+					s.renderProgramStatusPill(c, p, fmt.Sprintf("pane-osc7501-%d", id), *paneStatus, data.ProgramStatuses, 220)
 				}
 				if !showPaneControls {
 					return

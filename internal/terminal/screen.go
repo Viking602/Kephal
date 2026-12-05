@@ -265,6 +265,8 @@ type screen struct {
 	clusterCache          [64]cachedCluster
 	parser                parser
 	graphics              graphics
+	programStatus         programStatusStore
+	statusRev             int64
 }
 
 const historyLimit = 1 << 20

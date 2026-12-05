@@ -8,6 +8,7 @@ import (
 	"kephal/internal/app"
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
+	"kephal/internal/terminal"
 )
 
 func isIPCNotFound(err error) bool {
@@ -67,6 +68,27 @@ func (s *desktop) cliTabDisplayTitle(tb app.TernTab) string {
 		}
 	}
 	return tb.Title
+}
+
+// cliTabProgramStatus resolves the tab's live OSC 7501 program status from its
+// attached built-in PTY view when available, falling back to the daemon snapshot.
+func (s *desktop) cliTabProgramStatus(tb app.TernTab) (*terminal.ProgramStatus, []terminal.ProgramStatus) {
+	if s.workbench.cliPTYs != nil {
+		if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
+			all := pv.term.liveProgramStatuses()
+			if primary := terminal.SelectPrimaryProgramStatus(all); primary != nil {
+				return primary, all
+			}
+			if pv.term.display.Load() != nil {
+				return nil, nil
+			}
+		}
+	}
+	if tb.ProgramStatus != nil {
+		cp := *tb.ProgramStatus
+		return &cp, []terminal.ProgramStatus{cp}
+	}
+	return nil, nil
 }
 
 func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {

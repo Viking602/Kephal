@@ -115,12 +115,14 @@ type PaneFrame struct {
 	HistoryEnd      int64
 	Alternate       bool
 	MouseTracking   bool
-	GraphicsChanged bool
-	Placements      []Placement `json:",omitempty"`
-	Images          []Image     `json:",omitempty"`
-	ImageIDs        []int64     `json:",omitempty"`
-	Ended           bool
-	ExitCode        int
+	GraphicsChanged      bool
+	Placements           []Placement     `json:",omitempty"`
+	Images               []Image         `json:",omitempty"`
+	ImageIDs             []int64         `json:",omitempty"`
+	ProgramStatusChanged bool            `json:",omitempty"`
+	ProgramStatuses      []ProgramStatus `json:",omitempty"`
+	Ended                bool
+	ExitCode             int
 }
 
 type Frame struct {

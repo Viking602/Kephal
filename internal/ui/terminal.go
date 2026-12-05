@@ -225,14 +225,19 @@ func (s *desktop) terminalPanel(c *ui.Context, p palette, t domain.Thread, pv *p
 				})
 			}
 			if pv.terminal != nil {
-				status, dot := s.tr("Attached"), p.Success
-				if pv.terminal.allExited() {
-					status, dot = s.trPair("Exited", "已退出"), p.TextSubtle
+				allStatuses := pv.terminal.liveProgramStatuses()
+				if primary := pv.terminal.liveProgramStatus(); primary != nil {
+					s.renderProgramStatusPill(c, p, "ws-terminal-osc7501", *primary, allStatuses, 180)
+				} else {
+					status, dot := s.tr("Attached"), p.Success
+					if pv.terminal.allExited() {
+						status, dot = s.trPair("Exited", "已退出"), p.TextSubtle
+					}
+					ui.Row(c.Key("ws-terminal-status")).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Box(c).Size(5, 5).Radius(2.5).Background(dot).Shrink(0)
+						ui.Text(c, status).FontSize(11).TextColor(p.TextMuted).SingleLine()
+					})
 				}
-				ui.Row(c.Key("ws-terminal-status")).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Box(c).Size(5, 5).Radius(2.5).Background(dot).Shrink(0)
-					ui.Text(c, status).FontSize(11).TextColor(p.TextMuted).SingleLine()
-				})
 			}
 			ui.Spacer(c)
 			workspaceToolbarActions(c.Key("ws-terminal-actions"), p).Children(func() {
