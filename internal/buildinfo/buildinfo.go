@@ -19,14 +19,10 @@ func Channel() string {
 	if compiledChannel == ChannelDev {
 		return ChannelDev
 	}
-	channel, dev := os.Getenv("KEPHAL_CHANNEL"), os.Getenv("KEPHAL_DEV")
-	if channel == "" && dev == "" {
-		channel, dev = os.Getenv("VORTEX_CHANNEL"), os.Getenv("VORTEX_DEV")
-	}
-	if strings.EqualFold(strings.TrimSpace(channel), ChannelDev) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("KEPHAL_CHANNEL")), ChannelDev) {
 		return ChannelDev
 	}
-	switch strings.ToLower(strings.TrimSpace(dev)) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KEPHAL_DEV"))) {
 	case "1", "true", "yes", "dev":
 		return ChannelDev
 	}

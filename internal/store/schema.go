@@ -14,17 +14,6 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-var schemaMigrations = []string{
-	"migrations/001_initial.sql",
-	"migrations/002_tasks.sql",
-	"migrations/003_reviews.sql",
-	"migrations/004_tools.sql",
-	"migrations/005_plain_dirs.sql",
-	"migrations/006_thread_leases.sql",
-	"migrations/007_timeline_event_entry.sql",
-	"migrations/008_timeline_run_index.sql",
-}
-
 func (s *Store) init(ctx context.Context) error {
 	for _, statement := range []string{
 		"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL",
@@ -38,10 +27,20 @@ func (s *Store) init(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > len(schemaMigrations) {
+	files := []string{
+		"migrations/001_initial.sql",
+		"migrations/002_tasks.sql",
+		"migrations/003_reviews.sql",
+		"migrations/004_tools.sql",
+		"migrations/005_plain_dirs.sql",
+		"migrations/006_thread_leases.sql",
+		"migrations/007_timeline_event_entry.sql",
+		"migrations/008_timeline_run_index.sql",
+	}
+	if version > len(files) {
 		return fmt.Errorf("database version %d requires a newer kephal", version)
 	}
-	if version < len(schemaMigrations) {
+	if version < len(files) {
 		if version > 0 {
 			dir := filepath.Join(s.dir, "backups")
 			if err := os.MkdirAll(dir, 0700); err != nil {
@@ -55,7 +54,7 @@ func (s *Store) init(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 			return err
 		}
-		for _, filename := range schemaMigrations[version:] {
+		for _, filename := range files[version:] {
 			schema, err := migrations.ReadFile(filename)
 			if err != nil {
 				_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
