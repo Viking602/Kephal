@@ -1,6 +1,6 @@
 package browser
 
-import "vortex.dev/machframe"
+import "kephal.dev/machframe"
 
 type textureReceiver struct {
 	listener *machframe.Listener

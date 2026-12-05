@@ -1364,7 +1364,7 @@ func (s *desktop) projectPickerCloneView(c *ui.Context, p palette, isGitHub bool
 	canClone := raw != "" && !s.picker.submitting
 	placeholder := s.tr("https://github.com/owner/repo.git")
 	if isGitHub {
-		placeholder = s.tr("owner/repo (e.g. org/vortex)")
+		placeholder = s.tr("owner/repo (e.g. org/kephal)")
 	}
 
 	ui.Row(c).FillWidth().Height(52).Padding(0, 12).Gap(8).AlignItems(ui.Center).Children(func() {

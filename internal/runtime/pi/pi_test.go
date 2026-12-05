@@ -19,9 +19,9 @@ import (
 )
 
 // TestMain lets the compiled test binary act as a deterministic fake `pi` CLI
-// when VORTEX_FAKE_PI=1 is set in the child environment.
+// when KEPHAL_FAKE_PI=1 is set in the child environment.
 func TestMain(m *testing.M) {
-	if os.Getenv("VORTEX_FAKE_PI") == "1" {
+	if os.Getenv("KEPHAL_FAKE_PI") == "1" {
 		os.Exit(runFakePiCLI(os.Args[1:]))
 	}
 	os.Exit(m.Run())
@@ -44,7 +44,7 @@ func runFakePiCLI(args []string) int {
 	}
 
 	// Track process spawns when a counter file is configured.
-	if spawnFile := os.Getenv("VORTEX_FAKE_PI_SPAWNS"); spawnFile != "" {
+	if spawnFile := os.Getenv("KEPHAL_FAKE_PI_SPAWNS"); spawnFile != "" {
 		f, err := os.OpenFile(spawnFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err == nil {
 			_, _ = fmt.Fprintln(f, "spawn")
@@ -60,7 +60,7 @@ func runFakePiCLI(args []string) int {
 	}
 	_ = os.WriteFile(sessionFile, []byte(`{"type":"session","id":"sess-1"}`+"\n"), 0o600)
 
-	scenario := os.Getenv("VORTEX_FAKE_PI_SCENARIO")
+	scenario := os.Getenv("KEPHAL_FAKE_PI_SCENARIO")
 	var (
 		writeMu       sync.Mutex
 		activeModel   = map[string]any{"id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5", "provider": "anthropic", "reasoning": true, "contextWindow": 200000, "maxTokens": 64000, "input": []string{"text", "image"}}
@@ -363,7 +363,7 @@ func fakePiConfig(t *testing.T, extraEnv ...domain.EnvVar) domain.RuntimeConfig 
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := append([]domain.EnvVar{{Key: "VORTEX_FAKE_PI", Value: "1"}}, extraEnv...)
+	env := append([]domain.EnvVar{{Key: "KEPHAL_FAKE_PI", Value: "1"}}, extraEnv...)
 	return domain.RuntimeConfig{
 		Executable: exe,
 		Env:        env,
@@ -418,7 +418,7 @@ func TestPiExecuteStreamToolAndPoolReuse(t *testing.T) {
 	ad := NewAdapter("")
 	defer ad.Close()
 
-	cfg := fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SPAWNS", Value: spawnFile})
+	cfg := fakePiConfig(t, domain.EnvVar{Key: "KEPHAL_FAKE_PI_SPAWNS", Value: spawnFile})
 	worktree := t.TempDir()
 
 	// Turn 1: fresh launch + thinking + edit tool + assistant text + usage.
@@ -483,7 +483,7 @@ func TestPiRoutesQualifiedProviderModelOnStart(t *testing.T) {
 			spec := agent.Spec{
 				Thread:         domain.Thread{ID: "thr-provider", Runtime: "pi", Model: "magpie/nested", Worktree: t.TempDir()},
 				Run:            domain.Run{ID: "run-provider", Input: "hello provider"},
-				Config:         fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SCENARIO", Value: scenario}),
+				Config:         fakePiConfig(t, domain.EnvVar{Key: "KEPHAL_FAKE_PI_SCENARIO", Value: scenario}),
 				ModelProviders: []domain.CustomModelProvider{p},
 			}
 			sink := &recordSink{}
@@ -518,7 +518,7 @@ func TestPiSteerCancelApprovalAndCompact(t *testing.T) {
 		out := ad.Execute(context.Background(), agent.Spec{
 			Thread: domain.Thread{ID: "thr-steer", Runtime: "pi", Worktree: worktree},
 			Run:    domain.Run{ID: "run-steer", Input: "go"},
-			Config: fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SCENARIO", Value: "steer"}),
+			Config: fakePiConfig(t, domain.EnvVar{Key: "KEPHAL_FAKE_PI_SCENARIO", Value: "steer"}),
 		}, sink, controls)
 		if out.State != domain.Completed {
 			t.Fatalf("steer failed: %+v", out)
@@ -544,7 +544,7 @@ func TestPiSteerCancelApprovalAndCompact(t *testing.T) {
 		out := ad.Execute(context.Background(), agent.Spec{
 			Thread: domain.Thread{ID: "thr-cancel", Runtime: "pi", Worktree: worktree},
 			Run:    domain.Run{ID: "run-cancel", Input: "go"},
-			Config: fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SCENARIO", Value: "cancel"}),
+			Config: fakePiConfig(t, domain.EnvVar{Key: "KEPHAL_FAKE_PI_SCENARIO", Value: "cancel"}),
 		}, sink, controls)
 		if out.State != domain.Interrupted {
 			t.Fatalf("expected Interrupted, got %+v", out)
@@ -567,7 +567,7 @@ func TestPiSteerCancelApprovalAndCompact(t *testing.T) {
 		out := ad.Execute(context.Background(), agent.Spec{
 			Thread: domain.Thread{ID: "thr-ui", Runtime: "pi", Worktree: worktree},
 			Run:    domain.Run{ID: "run-ui", Input: "deploy"},
-			Config: fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SCENARIO", Value: "approval"}),
+			Config: fakePiConfig(t, domain.EnvVar{Key: "KEPHAL_FAKE_PI_SCENARIO", Value: "approval"}),
 		}, sink, controls)
 		if out.State != domain.Completed {
 			t.Fatalf("approval flow failed: %+v", out)
@@ -607,7 +607,7 @@ func TestPiSteerCancelApprovalAndCompact(t *testing.T) {
 		out := ad.Execute(context.Background(), agent.Spec{
 			Thread: domain.Thread{ID: "thr-leg", Runtime: "pi", Worktree: worktree},
 			Run:    domain.Run{ID: "run-leg", Input: "hi"},
-			Config: fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SCENARIO", Value: "legacy_no_settled"}),
+			Config: fakePiConfig(t, domain.EnvVar{Key: "KEPHAL_FAKE_PI_SCENARIO", Value: "legacy_no_settled"}),
 		}, sink, make(chan agent.Control, 4))
 		if out.State != domain.Completed || sink.textByKind("assistant") != "legacy ok" {
 			t.Fatalf("legacy settle failed: out=%+v text=%q", out, sink.textByKind("assistant"))
@@ -616,7 +616,7 @@ func TestPiSteerCancelApprovalAndCompact(t *testing.T) {
 		outH := ad.Execute(context.Background(), agent.Spec{
 			Thread: domain.Thread{ID: "thr-handled", Runtime: "pi", Worktree: worktree},
 			Run:    domain.Run{ID: "run-handled", Input: "/custom"},
-			Config: fakePiConfig(t, domain.EnvVar{Key: "VORTEX_FAKE_PI_SCENARIO", Value: "handled"}),
+			Config: fakePiConfig(t, domain.EnvVar{Key: "KEPHAL_FAKE_PI_SCENARIO", Value: "handled"}),
 		}, &recordSink{}, make(chan agent.Control, 4))
 		if outH.State != domain.Completed {
 			t.Fatalf("handled disposition failed: %+v", outH)
@@ -652,7 +652,7 @@ func TestPiExtensionNotifyInfoCustomMessagesAndEvictAll(t *testing.T) {
 	sink := &recordSink{}
 	turn := &rpcTurn{sink: sink, tools: map[string]*rpcToolState{}, pending: map[string]rpcPendingUI{}}
 
-	// Info-level extension notify should be forwarded to Vortex timeline notice events.
+	// Info-level extension notify should be forwarded to Kephal timeline notice events.
 	turn.handleExtensionUI(rpcEnvelope{
 		Type: "extension_ui_request",
 		Raw:  []byte(`{"method":"notify","notifyType":"info","message":"Plugin ready"}`),

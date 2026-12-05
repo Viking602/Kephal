@@ -18,28 +18,28 @@ import (
 	"testing"
 	"time"
 
-	cefentry "vortex-browser-engine/entry"
+	cefentry "kephal-browser-engine/entry"
 )
 
 func TestBrowserScrollSmoothnessAndGPUBench(t *testing.T) {
-	if os.Getenv("VORTEX_BROWSER_SCROLL_BENCH") != "1" {
-		t.Skip("set VORTEX_BROWSER_SCROLL_BENCH=1 to run live CEF 158 RTX 5070 scroll/GPU benchmark")
+	if os.Getenv("KEPHAL_BROWSER_SCROLL_BENCH") != "1" {
+		t.Skip("set KEPHAL_BROWSER_SCROLL_BENCH=1 to run live CEF 158 RTX 5070 scroll/GPU benchmark")
 	}
 	if runtime.GOOS != "windows" {
 		t.Skip("windows-only live GPU benchmark")
 	}
 
 	home, _ := os.UserHomeDir()
-	dataDir := filepath.Join(home, ".vortex")
+	dataDir := filepath.Join(home, ".kephal")
 	inst, err := ResolveInstalledEngine(dataDir)
 	if err != nil {
 		t.Fatalf("ResolveInstalledEngine: %v", err)
 	}
-	// Allow overriding engine binary via env (supports both merged vortex.exe /
-	// vortex-dev.exe and standalone vortex-browser-engine.exe).
+	// Allow overriding engine binary via env (supports both merged kephal.exe /
+	// kephal-dev.exe and standalone kephal-browser-engine.exe).
 	binPath := inst.BinaryPath
 	extraArgs := append([]string(nil), inst.ExtraArgs...)
-	if override := strings.TrimSpace(os.Getenv("VORTEX_BENCH_ENGINE_BIN")); override != "" {
+	if override := strings.TrimSpace(os.Getenv("KEPHAL_BENCH_ENGINE_BIN")); override != "" {
 		binPath = override
 		base := strings.ToLower(filepath.Base(override))
 		if !strings.Contains(base, "browser-engine") {
@@ -395,15 +395,15 @@ func TestBrowserScrollSmoothnessAndGPUBench(t *testing.T) {
 }
 
 func TestInProcessCEF158DirectChildren(t *testing.T) {
-	if os.Getenv("VORTEX_BROWSER_INPROC_SMOKE") != "1" {
-		t.Skip("set VORTEX_BROWSER_INPROC_SMOKE=1 to run live in-process CEF 158 verification")
+	if os.Getenv("KEPHAL_BROWSER_INPROC_SMOKE") != "1" {
+		t.Skip("set KEPHAL_BROWSER_INPROC_SMOKE=1 to run live in-process CEF 158 verification")
 	}
 	if runtime.GOOS != "windows" {
 		t.Skip("windows-only live CEF in-process smoke test")
 	}
 
 	home, _ := os.UserHomeDir()
-	inst, err := ResolveInstalledEngine(filepath.Join(home, ".vortex"))
+	inst, err := ResolveInstalledEngine(filepath.Join(home, ".kephal"))
 	if err != nil {
 		t.Fatalf("ResolveInstalledEngine: %v", err)
 	}

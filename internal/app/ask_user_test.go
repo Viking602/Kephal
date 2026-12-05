@@ -122,7 +122,7 @@ func TestAppAskUserToolInteractiveRoundTripAndBackgroundSnapshot(t *testing.T) {
 	if spec.Tools == nil || spec.Tools.Token == "" {
 		t.Fatal("expected live tool grant on running AGY session")
 	}
-	if !strings.Contains(spec.Run.Input, "<vortex_interactive_ask>") {
+	if !strings.Contains(spec.Run.Input, "<kephal_interactive_ask>") {
 		t.Fatalf("expected first AGY turn to receive one-time interactive ask guidance, got %q", spec.Run.Input)
 	}
 	// Second check on same thread should NOT inject duplicate hint.

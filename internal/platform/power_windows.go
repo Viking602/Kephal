@@ -55,7 +55,7 @@ func EnableHighResTimer() func() {
 // DisableBackgroundThrottling opts the current process out of Windows 11
 // EcoQoS execution throttling and background timer resolution throttling so
 // streaming agent turns, IPC polling, and token/s timing keep working at full
-// accuracy even when the Vortex window is unfocused, covered, or minimized.
+// accuracy even when the Kephal window is unfocused, covered, or minimized.
 func DisableBackgroundThrottling() error {
 	return disableProcessPowerThrottling(windows.CurrentProcess())
 }

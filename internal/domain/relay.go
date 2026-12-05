@@ -2,7 +2,7 @@ package domain
 
 import "strings"
 
-// RelayConfig persists user-configured Vortex Relay Host settings in settings.json.
+// RelayConfig persists user-configured Kephal Relay Host settings in settings.json.
 // RelayURL defaults to empty so users configure their own Cloudflare Workers or self-hosted relay.
 type RelayConfig struct {
 	Enabled         bool   `json:"enabled,omitempty"`
@@ -43,7 +43,7 @@ type RelayPairingView struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// RelaySavedHost represents a saved remote Vortex Host entry for Peer PC Client mode (secret redacted).
+// RelaySavedHost represents a saved remote Kephal Host entry for Peer PC Client mode (secret redacted).
 type RelaySavedHost struct {
 	ID              string `json:"id"`
 	HostName        string `json:"host_name"`
@@ -55,7 +55,7 @@ type RelaySavedHost struct {
 	LastConnectedAt string `json:"last_connected_at,omitempty"`
 }
 
-// RelayClientView describes Vortex's Peer PC Client connection to a remote Vortex Host.
+// RelayClientView describes Kephal's Peer PC Client connection to a remote Kephal Host.
 type RelayClientView struct {
 	Connected  bool             `json:"connected"`
 	HostID     string           `json:"host_id,omitempty"`

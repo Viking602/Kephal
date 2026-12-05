@@ -28,15 +28,15 @@ type PairResult struct {
 	SAS        string          `json:"sas,omitempty"`
 }
 
-// ClientConnectOptions configures VortexRelayClient.Connect.
+// ClientConnectOptions configures KephalRelayClient.Connect.
 type ClientConnectOptions struct {
 	Timeout time.Duration
 	OnClose func(code int, reason string)
 	OnError func(err error)
 }
 
-// VortexRelayClient is the Mobile / Peer PC E2EE tunnel client.
-type VortexRelayClient struct {
+// KephalRelayClient is the Mobile / Peer PC E2EE tunnel client.
+type KephalRelayClient struct {
 	Credential *PeerCredential
 	SAS        string
 	HostName   string
@@ -75,7 +75,7 @@ type httpHeadResult struct {
 type clientVirtualWS struct {
 	id     string
 	path   string
-	client *VortexRelayClient
+	client *KephalRelayClient
 	openCh chan error
 	closed atomic.Bool
 
@@ -134,7 +134,7 @@ type clientVirtualStream struct {
 	id         string
 	channel    string
 	meta       map[string]any
-	client     *VortexRelayClient
+	client     *KephalRelayClient
 	openCh     chan error
 	pr         *io.PipeReader
 	pw         *io.PipeWriter
@@ -316,7 +316,7 @@ func PairWithCode(ctx context.Context, relayURL, pairingCode string, opts PairOp
 	}
 }
 
-// PairWithQR pairs or imports a credential from a `vortex-relay://` QR URI.
+// PairWithQR pairs or imports a credential from a `kephal-relay://` QR URI.
 func PairWithQR(ctx context.Context, qrURI string, opts PairOptions) (*PairResult, error) {
 	parsed, err := ParseQRURI(qrURI)
 	if err != nil {
@@ -339,7 +339,7 @@ func PairWithQR(ctx context.Context, qrURI string, opts PairOptions) (*PairResul
 }
 
 // ConnectWithStaticCode connects directly using a 256-bit static connect code.
-func ConnectWithStaticCode(ctx context.Context, relayURL, connectCode string, opts ClientConnectOptions) (*VortexRelayClient, error) {
+func ConnectWithStaticCode(ctx context.Context, relayURL, connectCode string, opts ClientConnectOptions) (*KephalRelayClient, error) {
 	cred, _, err := DeriveStaticCredential(relayURL, connectCode, "")
 	if err != nil {
 		return nil, err
@@ -348,7 +348,7 @@ func ConnectWithStaticCode(ctx context.Context, relayURL, connectCode string, op
 }
 
 // Connect establishes an authenticated, forward-secret E2EE tunnel using a saved PeerCredential.
-func Connect(ctx context.Context, cred *PeerCredential, opts ClientConnectOptions) (*VortexRelayClient, error) {
+func Connect(ctx context.Context, cred *PeerCredential, opts ClientConnectOptions) (*KephalRelayClient, error) {
 	if cred == nil {
 		return nil, errors.New("credential is required")
 	}
@@ -425,7 +425,7 @@ func Connect(ctx context.Context, cred *PeerCredential, opts ClientConnectOption
 	}
 
 	credCopy := *cred
-	c := &VortexRelayClient{
+	c := &KephalRelayClient{
 		Credential:     &credCopy,
 		SAS:            session.SAS,
 		HostName:       hostName,
@@ -444,16 +444,16 @@ func Connect(ctx context.Context, cred *PeerCredential, opts ClientConnectOption
 	return c, nil
 }
 
-func (c *VortexRelayClient) Done() <-chan struct{} { return c.done }
+func (c *KephalRelayClient) Done() <-chan struct{} { return c.done }
 
-func (c *VortexRelayClient) Close(code int, reason string) error {
+func (c *KephalRelayClient) Close(code int, reason string) error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	return c.ws.Close(code, reason)
 }
 
-func (c *VortexRelayClient) sendMux(typ byte, header any, payload []byte) error {
+func (c *KephalRelayClient) sendMux(typ byte, header any, payload []byte) error {
 	if c.closed.Load() {
 		return errors.New("E2EE tunnel is closed")
 	}
@@ -474,7 +474,7 @@ func (c *VortexRelayClient) sendMux(typ byte, header any, payload []byte) error 
 }
 
 // DoHTTP sends an end-to-end encrypted HTTP request (supports streaming uploads and SSE responses).
-func (c *VortexRelayClient) DoHTTP(ctx context.Context, method, path string, headers http.Header, body io.Reader) (*http.Response, error) {
+func (c *KephalRelayClient) DoHTTP(ctx context.Context, method, path string, headers http.Header, body io.Reader) (*http.Response, error) {
 	if c.closed.Load() {
 		return nil, errors.New("E2EE tunnel is closed")
 	}
@@ -555,7 +555,7 @@ func (c *VortexRelayClient) DoHTTP(ctx context.Context, method, path string, hea
 }
 
 // OpenWebSocket opens a virtual WebSocket tunneled inside the E2EE session.
-func (c *VortexRelayClient) OpenWebSocket(ctx context.Context, path string, protocols []string) (VirtualWebSocket, error) {
+func (c *KephalRelayClient) OpenWebSocket(ctx context.Context, path string, protocols []string) (VirtualWebSocket, error) {
 	if c.closed.Load() {
 		return nil, errors.New("E2EE tunnel is closed")
 	}
@@ -596,7 +596,7 @@ func (c *VortexRelayClient) OpenWebSocket(ctx context.Context, path string, prot
 }
 
 // SendMessage sends an E2EE custom message (JSON, string, or []byte) on a named channel.
-func (c *VortexRelayClient) SendMessage(channel string, payload any, opts *MessageOptions) error {
+func (c *KephalRelayClient) SendMessage(channel string, payload any, opts *MessageOptions) error {
 	ct, body, err := encodeMessagePayload(payload)
 	if err != nil {
 		return err
@@ -614,7 +614,7 @@ func (c *VortexRelayClient) SendMessage(channel string, payload any, opts *Messa
 }
 
 // OnMessage registers a listener for E2EE messages on a channel (use "*" for all channels).
-func (c *VortexRelayClient) OnMessage(channel string, fn func(E2EEMessage)) {
+func (c *KephalRelayClient) OnMessage(channel string, fn func(E2EEMessage)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if channel == "*" {
@@ -625,7 +625,7 @@ func (c *VortexRelayClient) OnMessage(channel string, fn func(E2EEMessage)) {
 }
 
 // OpenStream opens a bidirectional E2EE byte stream on a named channel.
-func (c *VortexRelayClient) OpenStream(ctx context.Context, channel string, meta map[string]any) (VirtualStream, error) {
+func (c *KephalRelayClient) OpenStream(ctx context.Context, channel string, meta map[string]any) (VirtualStream, error) {
 	if c.closed.Load() {
 		return nil, errors.New("E2EE tunnel is closed")
 	}
@@ -670,7 +670,7 @@ func (c *VortexRelayClient) OpenStream(ctx context.Context, channel string, meta
 }
 
 // Ping measures end-to-end encrypted round-trip latency to the Host.
-func (c *VortexRelayClient) Ping(ctx context.Context) (time.Duration, error) {
+func (c *KephalRelayClient) Ping(ctx context.Context) (time.Duration, error) {
 	if c.closed.Load() {
 		return 0, errors.New("E2EE tunnel is closed")
 	}
@@ -702,7 +702,7 @@ func (c *VortexRelayClient) Ping(ctx context.Context) (time.Duration, error) {
 	}
 }
 
-func (c *VortexRelayClient) readLoop() {
+func (c *KephalRelayClient) readLoop() {
 	defer func() {
 		code, reason, _ := c.ws.CloseInfo()
 		c.handleClosed(code, reason)
@@ -740,7 +740,7 @@ func (c *VortexRelayClient) readLoop() {
 	}
 }
 
-func (c *VortexRelayClient) dispatchMuxFrame(frame MuxFrame) {
+func (c *KephalRelayClient) dispatchMuxFrame(frame MuxFrame) {
 	hdr := frame.Header
 	id := headerString(hdr, "id")
 
@@ -1005,7 +1005,7 @@ func (c *VortexRelayClient) dispatchMuxFrame(frame MuxFrame) {
 	}
 }
 
-func (c *VortexRelayClient) handleClosed(code int, reason string) {
+func (c *KephalRelayClient) handleClosed(code int, reason string) {
 	c.closed.Store(true)
 	err := fmt.Errorf("E2EE tunnel closed (%d): %s", code, reason)
 	c.mu.Lock()

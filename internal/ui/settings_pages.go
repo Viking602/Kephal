@@ -144,7 +144,7 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 	})
 }
 
-// Tab 4: Usage & stats (Vortex Horizontal Quota Deck + 7-Day Reset Schedule + Telemetry Bento)
+// Tab 4: Usage & stats (Kephal Horizontal Quota Deck + 7-Day Reset Schedule + Telemetry Bento)
 func (s *desktop) settingsUsagePage(c *ui.Context, p palette, narrow bool) {
 	s.settingsPageHeader(c, p, s.tr("Usage & stats"),
 		s.tr("Overview of sessions, agent turns, token usage, and project activity on this machine."), func() {
@@ -206,7 +206,7 @@ func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
 		}
 	}
 
-	// 1. Top Scope Sentence Bar: 设置应用于 [AI Vortex ⌄] ... [+ 添加项目]
+	// 1. Top Scope Sentence Bar: 设置应用于 [AI Kephal ⌄] ... [+ 添加项目]
 	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Padding(0, 2).Children(func() {
 		ui.Text(c, s.tr("Applying settings for")).FontSize(13.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
 		s.settingsProjectScopeSelector(c, p, proj, allProjects)

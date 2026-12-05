@@ -163,7 +163,7 @@ func TestAppSharedWorkspaceFileClaimsAndBilateralMessaging(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Start Session 1 alone -> solo session must NOT receive <vortex_shared_workspace> noise.
+	// 1. Start Session 1 alone -> solo session must NOT receive <kephal_shared_workspace> noise.
 	var r1 domain.Run
 	if err := call("run.send", "send-col-1", TextParams{ThreadID: t1.ID, Text: "polish chat UI"}, &r1); err != nil {
 		t.Fatal(err)
@@ -175,7 +175,7 @@ func TestAppSharedWorkspaceFileClaimsAndBilateralMessaging(t *testing.T) {
 	tok1 := rt.tokens[r1.ID]
 	in1 := rt.inputs[r1.ID]
 	rt.mu.Unlock()
-	if strings.Contains(in1, "<vortex_shared_workspace>") {
+	if strings.Contains(in1, "<kephal_shared_workspace>") {
 		t.Fatalf("solo session should not get shared workspace prompt overhead, got: %s", in1)
 	}
 
@@ -192,7 +192,7 @@ func TestAppSharedWorkspaceFileClaimsAndBilateralMessaging(t *testing.T) {
 		t.Fatalf("unexpected claim1: %+v", claim1)
 	}
 
-	// 3. Start Session 2 concurrently in the SAME project directory -> receives <vortex_shared_workspace>
+	// 3. Start Session 2 concurrently in the SAME project directory -> receives <kephal_shared_workspace>
 	//    listing Session 1 and its claimed files!
 	var r2 domain.Run
 	if err := call("run.send", "send-col-2", TextParams{ThreadID: t2.ID, Text: "work on backend"}, &r2); err != nil {
@@ -205,7 +205,7 @@ func TestAppSharedWorkspaceFileClaimsAndBilateralMessaging(t *testing.T) {
 	tok2 := rt.tokens[r2.ID]
 	in2 := rt.inputs[r2.ID]
 	rt.mu.Unlock()
-	if !strings.Contains(in2, "<vortex_shared_workspace>") || !strings.Contains(in2, "internal/ui/chat.go") || !strings.Contains(in2, t1.ID) {
+	if !strings.Contains(in2, "<kephal_shared_workspace>") || !strings.Contains(in2, "internal/ui/chat.go") || !strings.Contains(in2, t1.ID) {
 		t.Fatalf("expected concurrent Session 2 prompt to include sibling session & claimed file, got:\n%s", in2)
 	}
 

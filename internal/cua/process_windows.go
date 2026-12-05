@@ -307,13 +307,13 @@ func listWindowsFallbackPlatform(ctx context.Context) (map[string]any, bool) {
 			"bounds":                    map[string]any{"x": int(rw.rect.Left), "y": int(rw.rect.Top), "width": int(rw.rect.Right - rw.rect.Left), "height": int(rw.rect.Bottom - rw.rect.Top)},
 			"minimized":                 rw.minimized,
 			"is_on_screen":              rw.visible && !rw.minimized,
-			"source":                    "vortex_win32_fallback",
+			"source":                    "kephal_win32_fallback",
 			"accessibility_unavailable": true,
 		})
 	}
 	return map[string]any{
 		"ok":                        true,
-		"source":                    "vortex_win32_fallback",
+		"source":                    "kephal_win32_fallback",
 		"degraded":                  true,
 		"accessibility_unavailable": true,
 		"windows":                   wins,

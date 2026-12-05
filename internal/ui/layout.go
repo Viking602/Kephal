@@ -768,7 +768,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 
 	brandMarkBadge := func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-			vortexBrandMark(c, p, 15)
+			kephalBrandMark(c, p, 15)
 			ui.Text(c, buildinfo.ProductName).FontSize(14).FontWeight(700).LetterSpacing(-0.2).TextColor(p.Text).SingleLine().Shrink(0)
 		})
 	}
@@ -786,7 +786,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 			}
 			hdr.Children(func() {
 				if bar.Left > 0 {
-					// macOS titlebar: [traffic lights] [|] [A] Vortex   ← →
+					// macOS titlebar: [traffic lights] [|] [A] Kephal   ← →
 					sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", kubai.PanelLeft(), false, false).
 						OnClick(func() { s.prefs.SidebarHidden = true })
 					brandMarkBadge()
@@ -1745,17 +1745,17 @@ func showsWorktreeContext(t domain.Thread, proj domain.Project) bool {
 	return t.WorkspaceMode == domain.WorkspaceWorktree || proj.EffectiveWorkspaceMode() == domain.WorkspaceWorktree || t.TaskID != ""
 }
 
-// splitAutoWorktreeBranch detects Vortex's auto-generated worktree branches ("vortex/<id>").
+// splitAutoWorktreeBranch detects Kephal's auto-generated worktree branches ("kephal/<id>").
 func splitAutoWorktreeBranch(branch string) (prefix, suffix string, ok bool) {
 	b := strings.TrimSpace(branch)
-	if sfx, matched := strings.CutPrefix(b, "vortex/"); matched && sfx != "" {
-		return "vortex/", sfx, true
+	if sfx, matched := strings.CutPrefix(b, "kephal/"); matched && sfx != "" {
+		return "kephal/", sfx, true
 	}
 	return "", "", false
 }
 
 // isAutoWorktreeBranch reports whether branch is an auto-generated internal worktree
-// branch such as "vortex/<12+ hex>" or "<prefix>/<thread-id>".
+// branch such as "kephal/<12+ hex>" or "<prefix>/<thread-id>".
 func isAutoWorktreeBranch(branch, threadID string) bool {
 	b := strings.TrimSpace(branch)
 	if b == "" {
@@ -1936,7 +1936,7 @@ func (s *desktop) empty(c *ui.Context, p palette, title, body, actionLabel strin
 	ui.Column(c).Grow(1).MinHeight(0).MinWidth(0).FillWidth().Center().Padding(28).Background(emptyBg).Children(func() {
 		ui.Column(c).MaxWidth(440).Gap(14).AlignItems(ui.Center).Children(func() {
 			if p.Nebula {
-				vortexBrandMark(c, p, 44)
+				kephalBrandMark(c, p, 44)
 			} else {
 				heroOrbSquircle(c, p, "empty-hero-orb", 56, "")
 			}

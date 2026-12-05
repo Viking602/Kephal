@@ -2,7 +2,7 @@ package wire
 
 import "encoding/json"
 
-// EngineRevision pins the wire protocol version shared 1:1 with Vortex Go
+// EngineRevision pins the wire protocol version shared 1:1 with Kephal Go
 // (`internal/browser/protocol.go`).
 const EngineRevision uint32 = 1
 

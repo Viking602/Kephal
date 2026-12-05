@@ -41,7 +41,7 @@ func (r RefusalCode) Message(hasWorkspace bool) string {
 }
 
 // PreviewScheme is the isolated sandboxed preview URL scheme replacing raw file://.
-const PreviewScheme = "vortex-preview"
+const PreviewScheme = "kephal-preview"
 
 // IsPortShorthand reports whether s is a ":port" or ":port/path" local dev shorthand.
 func IsPortShorthand(s string) bool {
@@ -166,7 +166,7 @@ func ResolveAddress(input string) string {
 	return WithScheme(v)
 }
 
-// CheckNavigation enforces Vortex's URL security policy identically across Go and CEF.
+// CheckNavigation enforces Kephal's URL security policy identically across Go and CEF.
 // Raw file://, embedded credentials, and internal chrome/devtools schemes are refused.
 func CheckNavigation(rawURL string, isMainFrame bool, allowPreview bool) RefusalCode {
 	v := strings.TrimSpace(rawURL)
@@ -270,7 +270,7 @@ func ElideHostLeft(raw string, maxHostChars int) (scheme, host, rest string, eli
 }
 
 // AllowedCDPMethods is the strict allow-list of DevTools Protocol methods exposed
-// through Vortex's controlled browser agent interface (matching opencode-rune's safety stance).
+// through Kephal's controlled browser agent interface (matching opencode-rune's safety stance).
 var allowedCDPMethods = map[string]bool{
 	"Accessibility.enable":                true,
 	"Accessibility.getFullAXTree":         true,
@@ -343,7 +343,7 @@ func IsWindowsDeviceName(name string) bool {
 }
 
 // VerifyWorkspacePath verifies that rel resolves physically inside worktree (preventing
-// symlink escapes, traversal, dotfiles/secrets, and Windows device names) for vortex-preview://.
+// symlink escapes, traversal, dotfiles/secrets, and Windows device names) for kephal-preview://.
 func VerifyWorkspacePath(worktree, rel string) (string, error) {
 	if strings.TrimSpace(worktree) == "" {
 		return "", errors.New("workspace root is empty")

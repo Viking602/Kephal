@@ -5,7 +5,7 @@ const dagCanvasHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vortex · 模板编辑器 & 节点编辑器</title>
+<title>Kephal · 模板编辑器 & 节点编辑器</title>
 <style>
   :root {
     --bg: #0e1018; --grid: rgba(255,255,255,0.055);
@@ -409,7 +409,7 @@ const dagCanvasHTML = `<!doctype html>
           <span>4. 节点配置表单设计器 (Properties Schema)</span>
           <button class="btn" id="np-add-prop" type="button" style="padding:3px 8px;font-size:11px">+ 添加表单参数</button>
         </h5>
-        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">在此定义的参数，会在「模板编辑器」选中该节点时自动渲染为可视化输入表单，并通过环境变量 <code>VORTEX_NODE_PROPS_JSON</code> 注入脚本。</div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">在此定义的参数，会在「模板编辑器」选中该节点时自动渲染为可视化输入表单，并通过环境变量 <code>KEPHAL_NODE_PROPS_JSON</code> 注入脚本。</div>
         <div id="np-props-list"></div>
       </div>
     </div>

@@ -76,7 +76,7 @@ func avgSpatialSharpness(img *image.RGBA, x0, y0, x1, y1, step int) float64 {
 
 func saveShotIfRequested(t *testing.T, name string, img *image.RGBA) {
 	t.Helper()
-	dir := os.Getenv("VORTEX_WALLPAPER_SHOT_DIR")
+	dir := os.Getenv("KEPHAL_WALLPAPER_SHOT_DIR")
 	if dir == "" || img == nil {
 		return
 	}

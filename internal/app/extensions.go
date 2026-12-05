@@ -250,7 +250,7 @@ func (a *App) checkPiPluginCompat(ctx context.Context, p PiCompatCheckParams) (d
 
 func (a *App) createExtensionSkill(p CreateSkillParams) (domain.ExtensionsState, error) {
 	home, _ := os.UserHomeDir()
-	// Strict 0-intrusion: Vortex-created skills ALWAYS stay inside <dataDir>/extensions/skills
+	// Strict 0-intrusion: Kephal-created skills ALWAYS stay inside <dataDir>/extensions/skills
 	// and never write into ~/.agents or host CLI directories.
 	sk, err := extensions.CreateSkill(a.dataDir, home, p.Name, p.Description, p.Body, false)
 	if err != nil {
@@ -676,7 +676,7 @@ func (a *App) evaluatePluginBadges(ctx context.Context, p PluginBadgesParams) []
 }
 
 func (a *App) importMCPJSON(p ImportMCPJSONParams) (domain.ExtensionsState, error) {
-	parsed, err := extensions.ParseMCPJSONSnippet([]byte(p.JSON), domain.OriginVortex, "")
+	parsed, err := extensions.ParseMCPJSONSnippet([]byte(p.JSON), domain.OriginKephal, "")
 	if err != nil {
 		return domain.ExtensionsState{}, fmt.Errorf("%w: invalid MCP JSON: %v", domain.ErrInvalid, err)
 	}
@@ -747,7 +747,7 @@ func resolveSkillMDPath(raw string) string {
 	return filepath.Join(filepath.Clean(p), "SKILL.md")
 }
 
-// isWritableSkillPath enforces strict 0-intrusion: Vortex may ONLY edit SKILL.md
+// isWritableSkillPath enforces strict 0-intrusion: Kephal may ONLY edit SKILL.md
 // files residing strictly inside <a.dataDir>/extensions/ (never host or ~/.agents).
 func (a *App) isWritableSkillPath(skillMD string) bool {
 	if !strings.EqualFold(filepath.Base(skillMD), "SKILL.md") || strings.TrimSpace(a.dataDir) == "" {

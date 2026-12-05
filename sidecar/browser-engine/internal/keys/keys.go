@@ -6,7 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/wire"
 )
 
 type KeySpec struct {
@@ -113,7 +113,7 @@ func LookupNamed(name string) (KeySpec, bool) {
 	return s, ok
 }
 
-// CDPModifiers converts Vortex modifier bits into Chromium DevTools Input modifier bitmask:
+// CDPModifiers converts Kephal modifier bits into Chromium DevTools Input modifier bitmask:
 // Alt=1, Ctrl=2, Meta/Command=4, Shift=8.
 func CDPModifiers(bits uint8) int {
 	m := 0

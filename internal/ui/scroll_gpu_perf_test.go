@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	vorteximage "github.com/egoist/mygo/vorteximage"
+	kephalimage "github.com/egoist/mygo/kephalimage"
 
 	"kephal/internal/browser"
 	"kephal/internal/domain"
@@ -192,7 +192,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				s.browserSurface.updateBitmapMainScaled(77, 1, benchBrowserFrame)
 			}
 
-			probe, err := vorteximage.NewGPUProbe(s.view, vorteximage.GPUProbeOptions{
+			probe, err := kephalimage.NewGPUProbe(s.view, kephalimage.GPUProbeOptions{
 				Width:     winW,
 				Height:    winH,
 				Scale:     1,
@@ -242,7 +242,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				canvasRedraws   int
 				rawDamageSum    float64
 				finalDamageSum  float64
-				lastRep         vorteximage.FrameGPUReport
+				lastRep         kephalimage.FrameGPUReport
 			)
 			rows := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2}
 			for i := 0; i < measureFrames; i++ {
@@ -376,7 +376,7 @@ func TestThemeWaveGPUProfile(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			s, _ := buildScrollGPUBenchDesktop(t, sc.showWorkspace, sc.withWallpaper, false)
-			probe, err := vorteximage.NewGPUProbe(s.view, vorteximage.GPUProbeOptions{
+			probe, err := kephalimage.NewGPUProbe(s.view, kephalimage.GPUProbeOptions{
 				Width:     winW,
 				Height:    winH,
 				Scale:     scale,
@@ -421,7 +421,7 @@ func TestThemeWaveGPUProfile(t *testing.T) {
 				maskedClipOps   int
 				totalTaps       int64
 				midAt           time.Duration
-				lastRep         vorteximage.FrameGPUReport
+				lastRep         kephalimage.FrameGPUReport
 				frame1Redraws   int
 				steadyRedraws   int
 				steadyFrames    int
@@ -621,7 +621,7 @@ func TestNewSessionModelPickerOpenGPUPerf(t *testing.T) {
 	}}
 	s.openNew()
 
-	probe, err := vorteximage.NewGPUProbe(s.view, vorteximage.GPUProbeOptions{
+	probe, err := kephalimage.NewGPUProbe(s.view, kephalimage.GPUProbeOptions{
 		Width:     winW,
 		Height:    winH,
 		Scale:     scale,
@@ -665,7 +665,7 @@ func TestNewSessionModelPickerOpenGPUPerf(t *testing.T) {
 		maxOps     int
 		maxSh      int
 		maxTaps    int64
-		lastRep    vorteximage.FrameGPUReport
+		lastRep    kephalimage.FrameGPUReport
 	)
 	const measureN = 30
 	for i := 0; i < measureN; i++ {

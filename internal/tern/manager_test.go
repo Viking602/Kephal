@@ -33,7 +33,7 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 			t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
 		}
 	}
-	m := NewManager(filepath.Join(tmp, "vortex-data"))
+	m := NewManager(filepath.Join(tmp, "kephal-data"))
 	m.SetIsolatedEnv(cfgDir, sock)
 	t.Cleanup(func() {
 		_, _ = m.runTern(context.Background(), "kill", "session", "Default")
@@ -47,11 +47,11 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 		t.Fatalf("EnsureStarted: %v", err)
 	}
 
-	// Create an unrelated personal 'Default' session in Tern and ensure Vortex Status ignores it.
+	// Create an unrelated personal 'Default' session in Tern and ensure Kephal Status ignores it.
 	_, _ = m.runTern(ctx, "new", "session", "Default", "--cwd", tmp, "--keep-open", "--json", "--", "sh", "-c", "cat")
 	stEmpty, err := m.Status(ctx)
 	if err != nil {
-		t.Fatalf("Status before Vortex spawn: %v", err)
+		t.Fatalf("Status before Kephal spawn: %v", err)
 	}
 	if len(stEmpty.Tabs) != 0 {
 		t.Fatalf("expected personal Default session tabs to be excluded, got %+v", stEmpty.Tabs)
@@ -257,7 +257,7 @@ func TestWriteEphemeralTernEnvFileExecutesAndSelfDeletes(t *testing.T) {
 			t.Fatalf("writeEphemeralTernEnvFile (missing bin): %v", merr)
 		}
 		missingCmd := BuildTernLaunchCommandWithSpec("codex", "", "", ResolvedShell{ID: domain.CLIShellSh, Label: "sh", Path: "/usr/bin/true", Dialect: "posix"}, &AgentLaunchSpec{
-			Executable:  "/nonexistent/vortex-missing-cli-bin",
+			Executable:  "/nonexistent/kephal-missing-cli-bin",
 			EnvFile:     missingPath,
 			EnvFileKeys: missingKeys,
 		})

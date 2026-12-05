@@ -11,19 +11,19 @@ import (
 	"strings"
 	"time"
 
-	"vortex-browser-engine/internal/platform"
+	"kephal-browser-engine/internal/platform"
 )
 
 // FindChromiumExecutable locates a Chromium-based browser binary in priority order:
-//  1. VORTEX_CHROMIUM_BIN environment variable
+//  1. KEPHAL_CHROMIUM_BIN environment variable
 //  2. Bundled chromium/chrome beside the sidecar binary
 //  3. Standard OS installation paths & PATH (Chrome, Edge, Chromium, Brave)
 func FindChromiumExecutable() (string, error) {
-	if env := strings.TrimSpace(os.Getenv("VORTEX_CHROMIUM_BIN")); env != "" {
+	if env := strings.TrimSpace(os.Getenv("KEPHAL_CHROMIUM_BIN")); env != "" {
 		if st, err := os.Stat(env); err == nil && !st.IsDir() {
 			return env, nil
 		}
-		return "", fmt.Errorf("VORTEX_CHROMIUM_BIN %q not found", env)
+		return "", fmt.Errorf("KEPHAL_CHROMIUM_BIN %q not found", env)
 	}
 
 	var candidates []string
@@ -99,7 +99,7 @@ func FindChromiumExecutable() (string, error) {
 			return p, nil
 		}
 	}
-	return "", errors.New("no Chromium/Chrome/Edge executable found (set VORTEX_CHROMIUM_BIN or install Chrome/Edge)")
+	return "", errors.New("no Chromium/Chrome/Edge executable found (set KEPHAL_CHROMIUM_BIN or install Chrome/Edge)")
 }
 
 type chromiumProc struct {

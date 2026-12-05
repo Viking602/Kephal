@@ -19,7 +19,7 @@ import (
 const (
 	Version    = "0.1.0"
 	Protocol   = 3
-	E2EEWSPath = "/__vortex_e2ee__"
+	E2EEWSPath = "/__kephal_e2ee__"
 )
 
 const (

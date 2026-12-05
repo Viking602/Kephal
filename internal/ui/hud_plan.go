@@ -187,7 +187,7 @@ func planExpandTogglePill(c *ui.Context, p palette, expanded bool, prog float32,
 	})
 }
 
-// renderPlanStepRail draws the unified Vortex vertical orbital rail checklist with
+// renderPlanStepRail draws the unified Kephal vertical orbital rail checklist with
 // crystalline inset translucent glass capsules for active/failed steps and zero rail breaks.
 func renderPlanStepRail(c *ui.Context, p palette, keyPrefix string, steps []parsedPlanStep, tr func(string) string) {
 	ui.Column(c).FillWidth().Gap(0).Children(func() {

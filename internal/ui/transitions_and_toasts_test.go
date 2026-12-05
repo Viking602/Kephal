@@ -410,7 +410,7 @@ func TestAdditionalDisclosuresSmoothTransitions(t *testing.T) {
 			Name:        "second-kit",
 			Version:     "1.0.0",
 			Description: "Second plugin to measure smooth vertical push.",
-			Origin:      domain.OriginVortex,
+			Origin:      domain.OriginKephal,
 			Enabled:     true,
 		})
 		s.openSettings(6, "")
@@ -485,7 +485,7 @@ func TestAdditionalDisclosuresSmoothTransitions(t *testing.T) {
 			Active:      true,
 			Kind:        "spake2",
 			PairingCode: "7K4M-9P2X",
-			QRURI:       "vortex-relay://pair?v=1&c=7K4M-9P2X",
+			QRURI:       "kephal-relay://pair?v=1&c=7K4M-9P2X",
 		}
 		tt.Frame()
 		if !tt.FramePending() {

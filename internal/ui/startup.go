@@ -72,7 +72,7 @@ func (s *desktop) renderStartup(c *ui.Context, p palette) {
 	layer.Children(func() {
 		ui.Column(c.Key("startup-mark")).AlignItems(ui.Center).Gap(14).Opacity(markOpacity).Translate(0, markY).
 			Children(func() {
-				vortexBrandMark(c, p, 44)
+				kephalBrandMark(c, p, 44)
 				ui.Text(c, s.tr("Loading…")).FontSize(13).FontWeight(500).TextColor(p.TextMuted)
 			})
 	})

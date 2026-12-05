@@ -8,7 +8,7 @@ import (
 	"kephal/internal/buildinfo"
 	"kephal/internal/cli"
 	"kephal/internal/platform"
-	cefentry "vortex-browser-engine/entry"
+	cefentry "kephal-browser-engine/entry"
 )
 
 func init() {

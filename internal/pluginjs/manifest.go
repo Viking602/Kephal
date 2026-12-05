@@ -253,7 +253,7 @@ func ParseManifest(pluginDir string) (*Manifest, bool, error) {
 			})
 		}
 
-		// Tools (exposed to Agents via Vortex built-in MCP server)
+		// Tools (exposed to Agents via Kephal built-in MCP server)
 		seenTool := make(map[string]bool)
 		for _, t := range raw.Contributes.Tools {
 			tName := sanitizeToolName(t.Name)
@@ -504,9 +504,9 @@ export function formatRunLabel(pluginName: string, count: number, arg: string): 
 }
 `
 
-	indexTS := fmt.Sprintf(`// %s — Embedded Vortex Plugin powered by MoeForge/moejs (pure-Go ES2024 + TypeScript).
+	indexTS := fmt.Sprintf(`// %s — Embedded Kephal Plugin powered by MoeForge/moejs (pure-Go ES2024 + TypeScript).
 // Edit this file and click "Reload" in Settings > Extensions > Plugins to hot-reload immediately.
-import { kv, ui, context, plugin } from "vortex:sdk";
+import { kv, ui, context, plugin } from "kephal:sdk";
 import { formatRunLabel } from "./helpers.ts";
 
 interface HookEvent {

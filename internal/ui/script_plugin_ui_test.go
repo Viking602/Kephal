@@ -31,7 +31,7 @@ func TestScriptPluginSettingsUIAndTopbarBadge(t *testing.T) {
 				Description: "Embedded moejs TypeScript plugin",
 				Path:        "/tmp/pr-guardian",
 				Format:      domain.PluginFormatScript,
-				Origin:      domain.OriginVortex,
+				Origin:      domain.OriginKephal,
 				Enabled:     true,
 				Script: &domain.PluginScriptConfig{
 					Entry:         "index.ts",

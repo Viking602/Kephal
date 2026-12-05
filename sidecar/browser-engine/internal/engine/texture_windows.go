@@ -9,7 +9,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"vortex-browser-engine/internal/output"
+	"kephal-browser-engine/internal/output"
 )
 
 const textureFormat = "d3d11"

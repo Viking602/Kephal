@@ -12,13 +12,13 @@ import (
 	"sync"
 	"time"
 
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/engine"
-	"vortex-browser-engine/internal/server"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/engine"
+	"kephal-browser-engine/internal/server"
 )
 
 // InProcessOptions configures an in-process CEF 158 browser-engine server
-// running on a dedicated OS thread inside the main Vortex GUI process so all
+// running on a dedicated OS thread inside the main Kephal GUI process so all
 // Chromium subprocesses (--type=gpu-process, --type=renderer, --type=utility)
 // are direct 1-hop children of the main GUI window process.
 type InProcessOptions struct {
@@ -64,7 +64,7 @@ func StartInProcess(ctx context.Context, opts InProcessOptions) (*InProcessServe
 		_ = os.Setenv("CEF_PATH", opts.CEFDir)
 	}
 	if opts.ProfileDir != "" {
-		_ = os.Setenv("VORTEX_BROWSER_PROFILE", opts.ProfileDir)
+		_ = os.Setenv("KEPHAL_BROWSER_PROFILE", opts.ProfileDir)
 	}
 	srv := &InProcessServer{
 		stopCh: make(chan struct{}),
@@ -153,11 +153,11 @@ func MaybeExecuteSubprocess() (bool, int) {
 	return cef.MaybeExecuteSubprocess()
 }
 
-// RunCLI runs the pure-Go CEF 158 / CDP browser-engine server (`vortex browser-engine`).
+// RunCLI runs the pure-Go CEF 158 / CDP browser-engine server (`kephal browser-engine`).
 func RunCLI(args []string) error {
 	runtime.LockOSThread()
 	fs := flag.NewFlagSet("browser-engine", flag.ContinueOnError)
-	sock := fs.String("socket", filepath.Join(os.TempDir(), "vortex-browser-engine.sock"), "private AF_UNIX socket path")
+	sock := fs.String("socket", filepath.Join(os.TempDir(), "kephal-browser-engine.sock"), "private AF_UNIX socket path")
 	profile := fs.String("profile", "", "browser profile directory")
 	printCefDir := fs.Bool("print-cef-dir", false, "print resolved CEF runtime directory and exit")
 	if err := fs.Parse(args); err != nil {
@@ -169,10 +169,10 @@ func RunCLI(args []string) error {
 	}
 	profDir := *profile
 	if profDir == "" {
-		profDir = os.Getenv("VORTEX_BROWSER_PROFILE")
+		profDir = os.Getenv("KEPHAL_BROWSER_PROFILE")
 	}
 	if profDir == "" {
-		profDir = filepath.Join(os.TempDir(), "vortex-browser-profile")
+		profDir = filepath.Join(os.TempDir(), "kephal-browser-profile")
 	}
 	return server.Run(server.Options{
 		SocketPath: *sock,

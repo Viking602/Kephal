@@ -164,17 +164,17 @@ func unwrapAGYWorkspaceMCPCall(e domain.Entry) (toolName string, args map[string
 	return toolName, args, rest, true
 }
 
-type hostVortexRunSubagents struct {
+type hostKephalRunSubagents struct {
 	any bool
 	ids map[string]bool
 }
 
-func hostVortexSubagentsByRun(entries []domain.Entry) map[string]hostVortexRunSubagents {
-	var out map[string]hostVortexRunSubagents
+func hostKephalSubagentsByRun(entries []domain.Entry) map[string]hostKephalRunSubagents {
+	var out map[string]hostKephalRunSubagents
 	for _, e := range entries {
-		if e.Kind == "tool" && strings.EqualFold(strings.TrimSpace(e.Title), "vortex:subagent") {
+		if e.Kind == "tool" && strings.EqualFold(strings.TrimSpace(e.Title), "kephal:subagent") {
 			if out == nil {
-				out = make(map[string]hostVortexRunSubagents, 2)
+				out = make(map[string]hostKephalRunSubagents, 2)
 			}
 			cur := out[e.RunID]
 			cur.any = true
@@ -220,7 +220,7 @@ func extractWrapperSubagentIDs(args map[string]any, trailing string) []string {
 	return ids
 }
 
-func isHiddenVortexSubagentWrapper(e domain.Entry, hostRuns map[string]hostVortexRunSubagents) bool {
+func isHiddenKephalSubagentWrapper(e domain.Entry, hostRuns map[string]hostKephalRunSubagents) bool {
 	if len(hostRuns) == 0 || e.Kind != "tool" || strings.HasPrefix(e.Title, "Shell · ") || e.Title == "File changes" {
 		return false
 	}
@@ -281,7 +281,7 @@ func isSubagentToolEntry(e domain.Entry) bool {
 		return false
 	}
 	lower := strings.ToLower(title)
-	if lower == "vortex:subagent" {
+	if lower == "kephal:subagent" {
 		return true
 	}
 	if tl, _, _, ok := unwrapAGYWorkspaceMCPCall(e); ok {
@@ -628,8 +628,8 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 	base := normalizedToolBaseName(title)
 	if sub, ok := strings.CutPrefix(lowerTitle, "collab:"); ok {
 		base = "collab:" + strings.TrimSpace(sub)
-	} else if lowerTitle == "vortex:subagent" {
-		base = "vortex:subagent"
+	} else if lowerTitle == "kephal:subagent" {
+		base = "kephal:subagent"
 	} else if tl, args, rest, ok := unwrapAGYWorkspaceMCPCall(e); ok {
 		base = tl
 		if args != nil {
@@ -754,7 +754,7 @@ func (s *desktop) parseSubagentEntry(e domain.Entry) subagentInfo {
 
 	// Map action, role, agent type, and prompt cleanly per tool family.
 	switch base {
-	case "vortex:subagent":
+	case "kephal:subagent":
 		info.Action = subActionSpawn
 		info.Prompt = jsonStringField(obj, "prompt", "task")
 		info.Role = jsonStringField(obj, "title", "role", "name")
@@ -1593,7 +1593,7 @@ func (s *desktop) findTaskForEntry(t domain.Thread, e domain.Entry) (domain.Task
 	return domain.Task{}, false
 }
 
-// taskTimelineCard renders Vortex's delegated task / handoff trace item as a flat
+// taskTimelineCard renders Kephal's delegated task / handoff trace item as a flat
 // borderless left-rail block (no card box).
 func (s *desktop) taskTimelineCard(c *ui.Context, p palette, t domain.Thread, e domain.Entry) {
 	stLower := strings.ToLower(strings.TrimSpace(e.Status))
@@ -1786,7 +1786,7 @@ func (s *desktop) subagentIndex(v *sessionView) *sessionSubagentIndex {
 		return idx
 	}
 	idx = &sessionSubagentIndex{historyRevision: v.historyRevision}
-	hosts := hostVortexSubagentsByRun(v.history)
+	hosts := hostKephalSubagentsByRun(v.history)
 	for pos := range v.history {
 		e := &v.history[pos]
 		if !isSubagentToolEntry(*e) {
@@ -1797,7 +1797,7 @@ func (s *desktop) subagentIndex(v *sessionView) *sessionSubagentIndex {
 			idx.byRun = make(map[string][]int)
 		}
 		idx.runForEntry[e.ID] = e.RunID
-		if !isHiddenVortexSubagentWrapper(*e, hosts) {
+		if !isHiddenKephalSubagentWrapper(*e, hosts) {
 			idx.byRun[e.RunID] = append(idx.byRun[e.RunID], pos)
 			idx.all = append(idx.all, pos)
 		}

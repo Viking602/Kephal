@@ -85,7 +85,7 @@ func BuildArgs(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess
 }
 
 // BuildArgsWithProviders extends BuildArgs with custom OpenAI-compatible model provider
-// routing (`-c model_provider=vortex_<slug>` and upstream model ID resolution).
+// routing (`-c model_provider=kephal_<slug>` and upstream model ID resolution).
 func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *agent.ToolAccess, providers []domain.CustomModelProvider) ([]string, map[string]any, error) {
 	resolvedModel := strings.TrimSpace(t.Model)
 	if resolvedModel == "" {
@@ -947,9 +947,9 @@ func readConfigDefaults(ctx context.Context, r *rpc) (ConfigDefaults, bool) {
 func codexEnv(extra []domain.EnvVar) []string {
 	env := agent.BuildEnv(os.Environ(), []string{"CODEX_THREAD_ID", "CODEX_SQLITE_HOME", agent.ToolTokenEnv}, extra)
 	// Preserve a desktop originator so Codex app-server's startup refresh keeps full
-	// desktop models in Vortex's isolated CODEX_HOME, and default Python tools to UTF-8.
+	// desktop models in Kephal's isolated CODEX_HOME, and default Python tools to UTF-8.
 	defaults := []struct{ key, val string }{
-		{"CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Vortex"},
+		{"CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Kephal"},
 		{"PYTHONUTF8", "1"},
 		{"PYTHONIOENCODING", "utf-8"},
 	}
@@ -969,7 +969,7 @@ func codexEnv(extra []domain.EnvVar) []string {
 	return env
 }
 
-// prepareCodexProbeHome builds a strictly 0-intrusion CODEX_HOME inside Vortex's
+// prepareCodexProbeHome builds a strictly 0-intrusion CODEX_HOME inside Kephal's
 // data directory (or a cleaned-up temp dir when DataDir is unset) reusing ONLY
 // the user's login file (~/.codex/auth.json) so probes never write SQLite DBs,
 // global state, or models_cache.json into ~/.codex.
@@ -987,7 +987,7 @@ func prepareCodexProbeHome(ctx context.Context, cfgEnv []domain.EnvVar) ([]domai
 			return nil, cleanup
 		}
 	} else {
-		tmp, err := os.MkdirTemp("", "vortex-codex-probe-*")
+		tmp, err := os.MkdirTemp("", "kephal-codex-probe-*")
 		if err != nil {
 			return nil, cleanup
 		}
@@ -995,7 +995,7 @@ func prepareCodexProbeHome(ctx context.Context, cfgEnv []domain.EnvVar) ([]domai
 		cleanup = func() { _ = os.RemoveAll(tmp) }
 	}
 	cfgPath := filepath.Join(probeHome, "config.toml")
-	minimalTOML := []byte("# Managed by Vortex probe isolation.\n\n[features]\napps = false\nplugins = false\nhooks = false\n")
+	minimalTOML := []byte("# Managed by Kephal probe isolation.\n\n[features]\napps = false\nplugins = false\nhooks = false\n")
 	if cur, err := os.ReadFile(cfgPath); err != nil || string(cur) != string(minimalTOML) {
 		_ = os.WriteFile(cfgPath, minimalTOML, 0o600)
 	}
@@ -1095,7 +1095,7 @@ func listModels(ctx context.Context, r *rpc) []domain.ModelInfo {
 }
 
 // ParseSkillsList decodes a Codex app-server `skills/list` result payload into
-// Vortex AgentCommand skill entries.
+// Kephal AgentCommand skill entries.
 func ParseSkillsList(raw json.RawMessage) []domain.AgentCommand {
 	var resp struct {
 		Data []struct {
@@ -1319,7 +1319,7 @@ func open(ctx context.Context, resolved platform.ResolvedExecutable, cwd string,
 func initialize(ctx context.Context, r *rpc) error {
 	err := r.call(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]string{
-			"name": "vortex", "title": "vortex", "version": "0.1.0",
+			"name": "kephal", "title": "kephal", "version": "0.1.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -1345,7 +1345,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	if err != nil {
 		return fail(err)
 	}
-	// Preserve Vortex's qualified `<providerID>/<modelID>` label in Bound() when executing a
+	// Preserve Kephal's qualified `<providerID>/<modelID>` label in Bound() when executing a
 	// custom provider model so multi-provider threads keep their exact provider routing across turns.
 	selectedModel := strings.TrimSpace(spec.Thread.Model)
 	if selectedModel == "" {

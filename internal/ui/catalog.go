@@ -906,7 +906,7 @@ var zhHans = map[string]string{
 	"Previous image":       "上一张",
 	"Next image":           "下一张",
 
-	// Vortex Cockpit HUD (Telemetry Pill, Execution Track, Turn Telemetry, Quota Cockpit & Reset Matrix)
+	// Kephal Cockpit HUD (Telemetry Pill, Execution Track, Turn Telemetry, Quota Cockpit & Reset Matrix)
 	"Astral":             "星轨",
 	"Provider quota":     "配额速览",
 	"Quota overview":     "配额驾驶舱",
@@ -1263,7 +1263,7 @@ var zhHans = map[string]string{
 	"Timeout (s)":                      "超时 (秒)",
 	"Shell command":                    "执行命令",
 	"Hook shell command is required":   "请输入钩子执行命令",
-	"Unified shim injects VORTEX_RUNTIME, VORTEX_HOOK_EVENT, VORTEX_TOOL_NAME, VORTEX_CWD, and translates exit 2 into each agent's native block response.": "桥接模式会自动注入 VORTEX_RUNTIME、VORTEX_HOOK_EVENT、VORTEX_TOOL_NAME、VORTEX_CWD，并将 exit 2 自动翻译为各 Agent 的原生拦截响应。",
+	"Unified shim injects KEPHAL_RUNTIME, KEPHAL_HOOK_EVENT, KEPHAL_TOOL_NAME, KEPHAL_CWD, and translates exit 2 into each agent's native block response.": "桥接模式会自动注入 KEPHAL_RUNTIME、KEPHAL_HOOK_EVENT、KEPHAL_TOOL_NAME、KEPHAL_CWD，并将 exit 2 自动翻译为各 Agent 的原生拦截响应。",
 	"Cross-agent shim (Recommended)":         "跨 Agent 桥接（推荐）",
 	"Native raw command":                     "原生命令透传",
 	"Hook saved":                             "钩子已保存",
@@ -1364,14 +1364,14 @@ var zhHans = map[string]string{
 	"User-first control": "人工操作优先",
 	"Automatically yields whenever you are using the mouse or keyboard, preferring non-intrusive background actions.": "检测到你正在操作键鼠时自动避让，不抢占前台焦点，优先使用无打扰后台操作。",
 
-	// Remote Access (Vortex Relay E2EE)
+	// Remote Access (Kephal Relay E2EE)
 	"Remote Access": "远程连接",
 	"Zero-account end-to-end encrypted relay for mobile and peer PC access.": "零账号端到端加密中继，支持手机与远程电脑安全访问本机 Kephal。",
 	"Host PC (Accept remote connections)":                                    "本机作为主机（接受远程连接）",
 	"Enable Relay Host":                                                      "启用中继主机",
 	"Publish this Kephal daemon over an outbound E2EE WebSocket tunnel. No account or public IP required.": "通过出站端到端加密 WebSocket 隧道对外提供访问，无需账号或公网 IP。",
 	"Relay server URL": "中继服务器地址",
-	"Cloudflare Workers or self-hosted vortex-relay URL (leave blank until deployed).": "填入自部署的 Cloudflare Workers 或 Node/Docker vortex-relay 地址。",
+	"Cloudflare Workers or self-hosted kephal-relay URL (leave blank until deployed).": "填入自部署的 Cloudflare Workers 或 Node/Docker kephal-relay 地址。",
 	"Host display name":                                        "主机显示名称",
 	"Shown on paired mobile devices and peer PCs.":             "在已配对手机或远程电脑上显示的名称。",
 	"Registration key (optional)":                              "注册密钥（可选）",
@@ -1409,7 +1409,7 @@ var zhHans = map[string]string{
 	"Relay host connected and ready for end-to-end encrypted peers.": "中继主机已连接，等待端到端加密设备接入。",
 	"Relay host disconnected.":                                       "中继主机已断开连接。",
 	"Device revoked and disconnected.":                               "已撤销该设备授权并立即断开连接。",
-	"Paste a vortex-relay:// QR URI first.":                          "请先粘贴 vortex-relay:// 配对链接。",
+	"Paste a kephal-relay:// QR URI first.":                          "请先粘贴 kephal-relay:// 配对链接。",
 	"Enter both the Relay URL and 8-character pairing code.":         "请同时填写中继地址与 8 位配对短码。",
 	"Paired and connected to remote Kephal host.":                    "已成功配对并连接到远程 Kephal 主机。",
 	"Connected to remote host over E2EE tunnel.":                     "已通过端到端加密隧道连接到远程主机。",

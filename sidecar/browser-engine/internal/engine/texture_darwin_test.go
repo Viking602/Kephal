@@ -5,9 +5,9 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/output"
-	"vortex.dev/machframe"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/output"
+	"kephal.dev/machframe"
 )
 
 func TestMacMetalPublishAndPixelsCropLetterboxContentArea(t *testing.T) {

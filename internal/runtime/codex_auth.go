@@ -15,7 +15,7 @@ import (
 )
 
 // CodexHostAuth holds read-only credentials discovered from ~/.codex/auth.json
-// (or $CODEX_HOME/auth.json / OPENAI_API_KEY) so Vortex can display Codex auth status
+// (or $CODEX_HOME/auth.json / OPENAI_API_KEY) so Kephal can display Codex auth status
 // and seamlessly bridge Codex login & models into isolated Pi sessions.
 type CodexHostAuth struct {
 	HasOAuth     bool
@@ -35,7 +35,7 @@ func (a CodexHostAuth) Authenticated() bool {
 	return a.HasOAuth || strings.TrimSpace(a.APIKey) != ""
 }
 
-// ToAccountInfo converts CodexHostAuth into Vortex's standard AccountInfo summary.
+// ToAccountInfo converts CodexHostAuth into Kephal's standard AccountInfo summary.
 func (a CodexHostAuth) ToAccountInfo() *AccountInfo {
 	if a.HasOAuth {
 		return &AccountInfo{
@@ -311,7 +311,7 @@ func ResolveAPIKeyRef(raw string, env []string) string {
 }
 
 // ReadCodexCachedModels performs a lightweight read-only scan of Codex's cached model
-// catalog (`models_cache.json`) from Vortex's isolated Codex profile or ~/.codex.
+// catalog (`models_cache.json`) from Kephal's isolated Codex profile or ~/.codex.
 func ReadCodexCachedModels(homeDir, dataDir string) []domain.ModelInfo {
 	var candidates []string
 	if d := strings.TrimSpace(dataDir); d != "" {
@@ -587,33 +587,33 @@ func CodexModelsForPiBridge(codexModels []domain.ModelInfo, auth CodexHostAuth) 
 	return out
 }
 
-// PiProxyOptions optionally configures Vortex's local loopback proxy for dynamic
+// PiProxyOptions optionally configures Kephal's local loopback proxy for dynamic
 // Codex OAuth forwarding into Pi (matching Cindy's placeholder-JWT proxy design).
 type PiProxyOptions struct {
-	CodexProxyURL string // e.g. http://127.0.0.1:54321/_vortex/pi-codex
+	CodexProxyURL string // e.g. http://127.0.0.1:54321/_kephal/pi-codex
 	ProxyToken    string
 }
 
 // PiCodexPlaceholderJWT produces an unsigned JWT carrying `chatgpt_account_id` and
-// Vortex's local proxy auth token so Pi's `openai-codex` adapter extracts account_id
+// Kephal's local proxy auth token so Pi's `openai-codex` adapter extracts account_id
 // without ever writing real host OAuth tokens into staged Pi files.
 func PiCodexPlaceholderJWT(proxyToken, accountID string) string {
 	acct := strings.TrimSpace(accountID)
 	if acct == "" {
-		acct = "vortex-pi-proxy"
+		acct = "kephal-pi-proxy"
 	}
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
 	body, _ := json.Marshal(map[string]any{
 		"https://api.openai.com/auth": map[string]any{
 			"chatgpt_account_id": acct,
 		},
-		"vortex_proxy_token": strings.TrimSpace(proxyToken),
+		"kephal_proxy_token": strings.TrimSpace(proxyToken),
 	})
 	pay := base64.RawURLEncoding.EncodeToString(body)
 	return hdr + "." + pay + "."
 }
 
-// StagePiAuthAndModels writes Vortex-managed merged `auth.json` and `models.json`
+// StagePiAuthAndModels writes Kephal-managed merged `auth.json` and `models.json`
 // strictly inside `stagedDir` (NEVER touching host `~/.pi/agent` or `~/.codex`).
 func StagePiAuthAndModels(stagedDir, homeDir string, env []string, bridgeCodex bool, codexModels []domain.ModelInfo, customProviders []domain.CustomModelProvider) error {
 	return StagePiAuthAndModelsWithProxy(stagedDir, homeDir, env, bridgeCodex, codexModels, customProviders, PiProxyOptions{})
@@ -651,12 +651,12 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 			if useCodexProxy {
 				acct := strings.TrimSpace(codexAuth.AccountID)
 				if acct == "" {
-					acct = "vortex-pi-proxy"
+					acct = "kephal-pi-proxy"
 				}
 				authDoc["openai-codex"] = map[string]any{
 					"type":      "oauth",
 					"access":    PiCodexPlaceholderJWT(proxy.ProxyToken, acct),
-					"refresh":   "vortex-proxy-managed",
+					"refresh":   "kephal-proxy-managed",
 					"expires":   time.Now().Add(365 * 24 * time.Hour).UnixMilli(),
 					"accountId": acct,
 				}
@@ -730,7 +730,7 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 				provEntry["baseUrl"] = strings.TrimRight(strings.TrimSpace(proxy.CodexProxyURL), "/")
 				provEntry["api"] = apiProto
 				hdrs := cloneStringMap(provEntry["headers"])
-				hdrs["X-Vortex-Proxy-Token"] = proxy.ProxyToken
+				hdrs["X-Kephal-Proxy-Token"] = proxy.ProxyToken
 				provEntry["headers"] = hdrs
 			} else {
 				if _, ok := provEntry["baseUrl"]; !ok {
@@ -1064,7 +1064,7 @@ func mergePiModelSpecs(existing any, additions []map[string]any) []any {
 }
 
 // writeJSONFileNoFollow atomically writes JSON to dst after removing any existing symlink
-// so Vortex NEVER follows a symlink back into host ~/.pi/agent/.
+// so Kephal NEVER follows a symlink back into host ~/.pi/agent/.
 func writeJSONFileNoFollow(dst string, doc any) error {
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -1078,7 +1078,7 @@ func writeJSONFileNoFollow(dst string, doc any) error {
 	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		_ = os.Remove(dst)
 	}
-	f, err := os.CreateTemp(dir, ".vortex-pi-*")
+	f, err := os.CreateTemp(dir, ".kephal-pi-*")
 	if err != nil {
 		return err
 	}

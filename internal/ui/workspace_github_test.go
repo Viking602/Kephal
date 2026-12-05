@@ -126,7 +126,7 @@ func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {
 	s.page = wsPageFiles
 
 	pv := s.panel(s.selected)
-	mdContent := "# Vortex Architecture\n\nSupports **PR review**, `CI watch`, and live Markdown preview.\n\n- Item A\n- Item B\n"
+	mdContent := "# Kephal Architecture\n\nSupports **PR review**, `CI watch`, and live Markdown preview.\n\n- Item A\n- Item B\n"
 	pv.file = workspace.File{Path: "README.md", Text: mdContent}
 	buf := editor.NewBuffer(mdContent)
 	pv.edit = &editor.State{Buffer: buf, Font: ui.Font{Family: s.codeFontFamily(), Size: 13}, SoftWrap: true}
@@ -141,7 +141,7 @@ func TestWorkspaceMarkdownPreviewAndSourceToggle(t *testing.T) {
 	if !tester.HasText("预览") || !tester.HasText("源码") {
 		t.Fatal("expected Preview / Source segmented toggle in Markdown file header")
 	}
-	if !tester.HasText("Vortex Architecture") {
+	if !tester.HasText("Kephal Architecture") {
 		t.Fatal("expected rendered Markdown heading text in preview mode")
 	}
 
@@ -258,7 +258,7 @@ func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
 
 	pv := s.panel(s.selected)
 	pv.gh.ensureDefaults()
-	pv.gh.repoSlug = "acme/vortex"
+	pv.gh.repoSlug = "acme/kephal"
 	pv.gh.branch = "feat/pr-dock"
 	pv.gh.ghAvailable = true
 	pv.gh.ghAuthed = true
@@ -271,7 +271,7 @@ func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
 		Author:            "bob",
 		HeadRef:           "feat/pr-dock",
 		BaseRef:           "main",
-		URL:               "https://github.com/acme/vortex/pull/42",
+		URL:               "https://github.com/acme/kephal/pull/42",
 		CreatedAt:         now.Add(-2 * time.Hour),
 		UpdatedAt:         now.Add(-10 * time.Minute),
 		Additions:         320,
@@ -291,7 +291,7 @@ func TestWorkspacePRPanelFullWorkflowAndMonitorFix(t *testing.T) {
 	pv.gh.prList = []app.GitHubPRSummary{summary}
 	pv.gh.prDetail = &app.GitHubPRDetail{
 		GitHubPRSummary: summary,
-		RepoSlug:        "acme/vortex",
+		RepoSlug:        "acme/kephal",
 		CurrentBranch:   "feat/pr-dock",
 		Body:            "## What changed\n- Added **Cindy/T3** right panel\n- Added PR merge & CI monitor",
 		Reviewers:       []string{"carol"},
@@ -417,7 +417,7 @@ func TestWorkspaceIssuePanelAndAgentDispatch(t *testing.T) {
 
 	pv := s.panel(s.selected)
 	pv.gh.ensureDefaults()
-	pv.gh.repoSlug = "acme/vortex"
+	pv.gh.repoSlug = "acme/kephal"
 	pv.gh.ghAvailable = true
 	pv.gh.ghAuthed = true
 	pv.gh.issueLoaded = true
@@ -426,7 +426,7 @@ func TestWorkspaceIssuePanelAndAgentDispatch(t *testing.T) {
 		Title:         "Support Markdown preview in workspace",
 		State:         "open",
 		Author:        "alice",
-		URL:           "https://github.com/acme/vortex/issues/7",
+		URL:           "https://github.com/acme/kephal/issues/7",
 		CreatedAt:     now.Add(-3 * time.Hour),
 		UpdatedAt:     now.Add(-15 * time.Minute),
 		Labels:        []string{"enhancement"},
@@ -435,7 +435,7 @@ func TestWorkspaceIssuePanelAndAgentDispatch(t *testing.T) {
 	pv.gh.issueList = []app.GitHubIssueSummary{iss}
 	pv.gh.issueDetail = &app.GitHubIssueDetail{
 		GitHubIssueSummary: iss,
-		RepoSlug:           "acme/vortex",
+		RepoSlug:           "acme/kephal",
 		Body:               "Please render `.md` files with headings and syntax-highlighted code blocks.",
 		Milestone:          "v1.2",
 		Comments: []app.GitHubComment{
@@ -486,7 +486,7 @@ func TestWorkspacePRAndIssueLoadingAndEmptyStates(t *testing.T) {
 
 	pv := s.panel(s.selected)
 	pv.gh.ensureDefaults()
-	pv.gh.repoSlug = "acme/vortex"
+	pv.gh.repoSlug = "acme/kephal"
 	pv.gh.ghAvailable = true
 	pv.gh.ghAuthed = true
 	pv.gh.prLoaded = false

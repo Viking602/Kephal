@@ -491,7 +491,7 @@ func fetchGitHubIssues(ctx context.Context, slug, cwd string) ([]GitHubIssue, er
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Vortex-Workbench")
+	req.Header.Set("User-Agent", "Kephal-Workbench")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("连接 GitHub 失败: %w", err)

@@ -14,11 +14,9 @@ import (
 )
 
 const (
-	EngineBundleName       = "Kephal Browser Engine.app"
-	LegacyEngineBundleName = "Vortex Browser Engine.app"
-	EngineBinRel           = "Contents/MacOS/kephal-browser-engine"
-	LegacyEngineBinRel     = "Contents/MacOS/vortex-browser-engine"
-	EngineHelperBinName    = "kephal-browser-engine-helper"
+	EngineBundleName    = "Kephal Browser Engine.app"
+	EngineBinRel        = "Contents/MacOS/kephal-browser-engine"
+	EngineHelperBinName = "kephal-browser-engine-helper"
 )
 
 type darwinHelperSpec struct {
@@ -34,11 +32,11 @@ var darwinHelperSpecs = []darwinHelperSpec{
 	{suffix: " (Alerts)", idSuffix: "helper.alerts"},
 }
 
-// EngineSocketPath returns a short private AF_UNIX path inside /tmp/vortex-<uid>
+// EngineSocketPath returns a short private AF_UNIX path inside /tmp/kephal-<uid>
 // (macOS sockaddr_un.sun_path is limited to 104 bytes).
 func EngineSocketPath(dataDir string) string {
 	key := domain.Digest([]byte(dataDir))
-	return filepath.Join("/tmp", fmt.Sprintf("vortex-%d", os.Getuid()), "br-"+key[:20]+".sock")
+	return filepath.Join("/tmp", fmt.Sprintf("kephal-%d", os.Getuid()), "br-"+key[:20]+".sock")
 }
 
 // VerifyEngineTrust verifies the macOS Developer ID signature of the .app bundle.
@@ -55,25 +53,19 @@ func VerifyEngineTrust(bundleDir, expectedTeam string) error {
 }
 
 func darwinPrimaryHelperBin(bundleDir string) string {
-	for _, name := range []string{"Kephal Browser Engine Helper", "Vortex Browser Engine Helper"} {
-		cand := filepath.Join(bundleDir, "Contents", "Frameworks", name+".app", "Contents", "MacOS", name)
-		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-			return cand
-		}
-	}
 	return filepath.Join(bundleDir, "Contents", "Frameworks", "Kephal Browser Engine Helper.app", "Contents", "MacOS", "Kephal Browser Engine Helper")
 }
 
 func platformExtraEnv(bundleDir string) []string {
 	helperBin := darwinPrimaryHelperBin(bundleDir)
 	if info, err := os.Stat(helperBin); err == nil && !info.IsDir() {
-		return []string{"VORTEX_CEF_SUBPROCESS=" + helperBin}
+		return []string{"KEPHAL_CEF_SUBPROCESS=" + helperBin}
 	}
 	return nil
 }
 
 func findDarwinHelperSource(enginesRoot, sidecarBin string) string {
-	helperNames := []string{EngineHelperBinName, "vortex-browser-engine-helper"}
+	helperNames := []string{EngineHelperBinName}
 	var cands []string
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
@@ -84,9 +76,7 @@ func findDarwinHelperSource(enginesRoot, sidecarBin string) string {
 				filepath.Join(exeDir, "..", "Resources", hn),
 			)
 		}
-		for _, bn := range []string{EngineBundleName, LegacyEngineBundleName} {
-			cands = append(cands, darwinPrimaryHelperBin(filepath.Join(exeDir, "..", "Helpers", bn)))
-		}
+		cands = append(cands, darwinPrimaryHelperBin(filepath.Join(exeDir, "..", "Helpers", EngineBundleName)))
 	}
 	if sidecarBin != "" {
 		for _, hn := range helperNames {
@@ -98,9 +88,7 @@ func findDarwinHelperSource(enginesRoot, sidecarBin string) string {
 			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasPrefix(e.Name(), "stage-") {
 				continue
 			}
-			for _, bn := range []string{EngineBundleName, LegacyEngineBundleName} {
-				cands = append(cands, darwinPrimaryHelperBin(filepath.Join(enginesRoot, e.Name(), bn)))
-			}
+			cands = append(cands, darwinPrimaryHelperBin(filepath.Join(enginesRoot, e.Name(), EngineBundleName)))
 		}
 	}
 	for _, cand := range cands {
@@ -165,8 +153,6 @@ func prepareInstalledEngineBundle(bundleDir, version, enginesRoot string) error 
 	if sidecarSrc == "" {
 		if info, err := os.Stat(mainBin); err == nil && !info.IsDir() {
 			sidecarSrc = mainBin
-		} else if legacyInfo, lerr := os.Stat(filepath.Join(bundleDir, LegacyEngineBinRel)); lerr == nil && !legacyInfo.IsDir() {
-			sidecarSrc = filepath.Join(bundleDir, LegacyEngineBinRel)
 		} else if exe, err := os.Executable(); err == nil && !isGoTestBinary(exe) {
 			sidecarSrc = exe
 		}

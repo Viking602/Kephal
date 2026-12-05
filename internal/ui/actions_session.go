@@ -703,7 +703,7 @@ func (s *desktop) openNew() {
 		if projMatchesRT && activeProj.DefaultServiceTier != domain.TierDefault {
 			s.newServiceTier = domain.NormalizeServiceTier(activeProj.DefaultServiceTier)
 		} else {
-			// Preserve TierDefault ("") when Vortex settings leave speed blank so each
+			// Preserve TierDefault ("") when Kephal settings leave speed blank so each
 			// Codex model inherits its real probed default (including ~/.codex/config.toml).
 			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
 		}
@@ -1057,7 +1057,7 @@ func (s *desktop) sendNewSession() {
 		var createdWS domain.WorkspaceMode
 		if proj.HasGitBaseline() && wsMode == domain.WorkspaceWorktree {
 			createdWS = domain.WorkspaceWorktree
-			createdBranch = "vortex/" + createdID
+			createdBranch = "kephal/" + createdID
 		}
 		created := domain.Thread{
 			ID:             createdID,

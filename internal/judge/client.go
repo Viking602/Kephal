@@ -93,7 +93,7 @@ type WorkflowRunResult struct {
 }
 
 // Manager supervises the local `mude-1.0` (`d3_server.py`) process or connects to
-// an existing `/v1/systemone` endpoint (`VORTEX_JUDGE_URL`).
+// an existing `/v1/systemone` endpoint (`KEPHAL_JUDGE_URL`).
 type Manager struct {
 	dataDir string
 
@@ -107,7 +107,7 @@ type Manager struct {
 }
 
 func NewManager(dataDir string) *Manager {
-	ep := strings.TrimSpace(os.Getenv("VORTEX_JUDGE_URL"))
+	ep := strings.TrimSpace(os.Getenv("KEPHAL_JUDGE_URL"))
 	if ep == "" {
 		ep = fmt.Sprintf("http://127.0.0.1:%d", DefaultSystemOnePort)
 	}
@@ -122,7 +122,7 @@ func NewManager(dataDir string) *Manager {
 }
 
 func discoverModelDir() string {
-	if envDir := strings.TrimSpace(os.Getenv("VORTEX_MUDE_DIR")); envDir != "" {
+	if envDir := strings.TrimSpace(os.Getenv("KEPHAL_MUDE_DIR")); envDir != "" {
 		return envDir
 	}
 	var candidates []string
@@ -378,7 +378,7 @@ func (m *Manager) Decide(ctx context.Context, req Request) (Response, error) {
 	return out, nil
 }
 
-// RunDemoWorkflow executes a realistic 3-stage Vortex DAG judgment pipeline against the live
+// RunDemoWorkflow executes a realistic 3-stage Kephal DAG judgment pipeline against the live
 // System-1 model (`mude-1.0`):
 //  1. PR Merge Gate (Blackbox Regression Detected -> routes to `retry_fix`)
 //  2. Safety Guard on Destructive Shell Command (`noul` risk check -> flags `risky = true`)
@@ -560,7 +560,7 @@ func (m *Manager) RunDemoWorkflow(ctx context.Context) (WorkflowRunResult, error
 	}, nil
 }
 
-// Close terminates any managed `d3_server.py` child process started by Vortex.
+// Close terminates any managed `d3_server.py` child process started by Kephal.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	if m.closed {

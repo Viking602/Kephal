@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"vortex-browser-engine/internal/engine"
-	"vortex-browser-engine/internal/output"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/engine"
+	"kephal-browser-engine/internal/output"
+	"kephal-browser-engine/internal/wire"
 )
 
 type stubBackend struct {

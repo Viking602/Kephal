@@ -344,7 +344,7 @@ func (s *desktop) pairRemoteRelayHost() {
 	if s.relay.clientMode == 0 {
 		p.QRURI = strings.TrimSpace(s.relay.clientQRURI)
 		if p.QRURI == "" {
-			s.pushWarningToast(s.tr("Paste a vortex-relay:// QR URI first."))
+			s.pushWarningToast(s.tr("Paste a kephal-relay:// QR URI first."))
 			return
 		}
 	} else {

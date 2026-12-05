@@ -231,7 +231,7 @@ func (s *desktop) newSessionCanvas(c *ui.Context, p palette) {
 				// 1. Clean centered Brand Hero + headline + project switcher
 				ui.Column(c).Gap(10).AlignItems(ui.Center).Children(func() {
 					if p.Nebula {
-						vortexBrandMark(c, p, 44)
+						kephalBrandMark(c, p, 44)
 						ui.Text(c, fmt.Sprintf(s.tr("What shall we build in %s?"), proj.Name)).
 							FontSize(26).FontWeight(700).TextColor(p.Text).TextAlign(ui.Center)
 					} else {

@@ -9,7 +9,7 @@ import (
 )
 
 // orbLoop selects one of the 25 procedural 3D particle-orb motion loops
-// defined in Vortex Section 11.3 (ported line-by-line from orb-engine.js).
+// defined in Kephal Section 11.3 (ported line-by-line from orb-engine.js).
 type orbLoop uint8
 
 const (

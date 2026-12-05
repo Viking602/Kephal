@@ -18,7 +18,7 @@ import (
 
 const (
 	crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	QRScheme          = "vortex-relay"
+	QRScheme          = "kephal-relay"
 )
 
 // GeneratePairingCode generates a Crockford Base32 short pairing code (default 2x4 -> "XXXX-XXXX").
@@ -76,7 +76,7 @@ func DerivePairingSlot(pairingCode string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return SHA256Hex("vortex-relay/pair-slot/v1:" + normalized), nil
+	return SHA256Hex("kephal-relay/pair-slot/v1:" + normalized), nil
 }
 
 // HostTunnelIdentity is stored locally on the Host PC (never sent in full to the relay).
@@ -106,7 +106,7 @@ func GenerateHostTunnelIdentity(existingSecret string) (*HostTunnelIdentity, err
 	if len(secretBytes) != 32 {
 		return nil, errors.New("hostTunnelSecret must be 32 bytes")
 	}
-	routingBytes, err := hkdfSHA256(secretBytes, []byte("vortex-relay/tunnel-salt/v1"), []byte("vortex-relay/routing-token/v1"), 32)
+	routingBytes, err := hkdfSHA256(secretBytes, []byte("kephal-relay/tunnel-salt/v1"), []byte("kephal-relay/routing-token/v1"), 32)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +181,7 @@ func DeriveStaticCredential(relayURL, connectCode, hostName string) (*PeerCreden
 	if err != nil || len(raw) < 16 {
 		return nil, "", errors.New("static connect code must be at least 128 bits")
 	}
-	salt := []byte("vortex-relay/static-salt/v1")
+	salt := []byte("kephal-relay/static-salt/v1")
 	routingBytes, err := hkdfSHA256(raw, salt, []byte("routing-token"), 32)
 	if err != nil {
 		return nil, "", err
@@ -210,7 +210,7 @@ func DeriveStaticCredential(relayURL, connectCode, hostName string) (*PeerCreden
 	}, tokenHash, nil
 }
 
-// BuildPairQRURI builds `vortex-relay://pair?v=1&r=...&c=...[&n=...]`.
+// BuildPairQRURI builds `kephal-relay://pair?v=1&r=...&c=...[&n=...]`.
 func BuildPairQRURI(relayURL, pairingCode, hostName string) (string, error) {
 	normRelay, err := NormalizeRelayHTTPURL(relayURL)
 	if err != nil {
@@ -226,7 +226,7 @@ func BuildPairQRURI(relayURL, pairingCode, hostName string) (string, error) {
 	return fmt.Sprintf("%s://pair?%s", QRScheme, q.Encode()), nil
 }
 
-// BuildConnectQRURI builds `vortex-relay://connect?v=1&r=...&k=...[&n=...]`.
+// BuildConnectQRURI builds `kephal-relay://connect?v=1&r=...&k=...[&n=...]`.
 func BuildConnectQRURI(relayURL, connectCode, hostName string) (string, error) {
 	normRelay, err := NormalizeRelayHTTPURL(relayURL)
 	if err != nil {
@@ -242,7 +242,7 @@ func BuildConnectQRURI(relayURL, connectCode, hostName string) (string, error) {
 	return fmt.Sprintf("%s://connect?%s", QRScheme, q.Encode()), nil
 }
 
-// BuildDirectCredentialQRURI builds `vortex-relay://cred?v=1&r=...&rt=...&pid=...&ps=...`.
+// BuildDirectCredentialQRURI builds `kephal-relay://cred?v=1&r=...&rt=...&pid=...&ps=...`.
 func BuildDirectCredentialQRURI(cred *PeerCredential) (string, error) {
 	normRelay, err := NormalizeRelayHTTPURL(cred.RelayURL)
 	if err != nil {
@@ -263,7 +263,7 @@ func BuildDirectCredentialQRURI(cred *PeerCredential) (string, error) {
 	return fmt.Sprintf("%s://cred?%s", QRScheme, q.Encode()), nil
 }
 
-// ParsedQRURI represents a parsed vortex-relay:// URI.
+// ParsedQRURI represents a parsed kephal-relay:// URI.
 type ParsedQRURI struct {
 	Kind        string // "pair" | "connect" | "cred"
 	Version     int
@@ -274,7 +274,7 @@ type ParsedQRURI struct {
 	Credential  *PeerCredential
 }
 
-// ParseQRURI parses a `vortex-relay://` pair, connect, or cred URI.
+// ParseQRURI parses a `kephal-relay://` pair, connect, or cred URI.
 func ParseQRURI(raw string) (*ParsedQRURI, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {

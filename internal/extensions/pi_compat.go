@@ -635,7 +635,7 @@ func AnalyzeLocalPiPluginCompat(path string) *domain.PiCompatReport {
 		for _, ex := range meta.NativeExtras {
 			capsMap[ex] = true
 		}
-		if len(scanSkillRoot(filepath.Join(clean, "skills"), domain.OriginVortex)) > 0 || len(meta.SkillRoots) > 0 {
+		if len(scanSkillRoot(filepath.Join(clean, "skills"), domain.OriginKephal)) > 0 || len(meta.SkillRoots) > 0 {
 			capsMap["skills"] = true
 		}
 
@@ -831,7 +831,7 @@ func fetchNPMPackumentLatest(ctx context.Context, pkgName string) (npmPackumentL
 		return npmPackumentLatest{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Vortex-Pi-Marketplace/1.0")
+	req.Header.Set("User-Agent", "Kephal-Pi-Marketplace/1.0")
 
 	resp, err := piMarketHTTP.Do(req)
 	if err != nil {
@@ -879,7 +879,7 @@ func fetchGitHubPackageJSON(ctx context.Context, repoPath string) (npmPackumentL
 		if err != nil {
 			continue
 		}
-		req.Header.Set("User-Agent", "Vortex-Pi-Marketplace/1.0")
+		req.Header.Set("User-Agent", "Kephal-Pi-Marketplace/1.0")
 		resp, err := piMarketHTTP.Do(req)
 		if err != nil {
 			continue
@@ -924,7 +924,7 @@ func looksLikeBareNPMPackageName(src string) bool {
 
 // CheckPiPluginCompatibility inspects any Pi plugin source (`npm:...`, bare npm package name,
 // `git:...`, GitHub URL, or local file/directory) BEFORE installing and produces a full
-// Vortex compatibility report + installed status.
+// Kephal compatibility report + installed status.
 func CheckPiPluginCompatibility(ctx context.Context, source, home string, installed []domain.ManagedPlugin) (domain.PiCompatCheckResult, error) {
 	src := strings.TrimSpace(source)
 	if src == "" {
@@ -1027,7 +1027,7 @@ func CheckPiPluginCompatibility(ctx context.Context, source, home string, instal
 			expanded = filepath.Join(h, expanded[2:])
 		}
 	}
-	up, ok := InspectPluginPath(expanded, domain.OriginVortex)
+	up, ok := InspectPluginPath(expanded, domain.OriginKephal)
 	if !ok {
 		return domain.PiCompatCheckResult{}, fmt.Errorf("%w: no valid Pi extension or plugin manifest found at %s", domain.ErrInvalid, expanded)
 	}

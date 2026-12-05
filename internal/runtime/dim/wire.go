@@ -817,29 +817,29 @@ func parseDimQuestions(rawInput map[string]any) ([]dimQuestion, bool) {
 	return out, true
 }
 
-func buildVortexAskUserSummary(qs []dimQuestion) (string, error) {
-	type vortexOpt struct {
+func buildKephalAskUserSummary(qs []dimQuestion) (string, error) {
+	type kephalOpt struct {
 		Label       string `json:"label"`
 		Description string `json:"description,omitempty"`
 	}
-	type vortexQ struct {
+	type kephalQ struct {
 		ID          string      `json:"id"`
 		Header      string      `json:"header,omitempty"`
 		Question    string      `json:"question"`
 		IsOther     bool        `json:"isOther"`
 		MultiSelect bool        `json:"multiSelect,omitempty"`
-		Options     []vortexOpt `json:"options,omitempty"`
+		Options     []kephalOpt `json:"options,omitempty"`
 	}
-	out := make([]vortexQ, 0, len(qs))
+	out := make([]kephalQ, 0, len(qs))
 	for _, q := range qs {
-		opts := make([]vortexOpt, 0, len(q.Options))
+		opts := make([]kephalOpt, 0, len(q.Options))
 		for _, o := range q.Options {
-			opts = append(opts, vortexOpt{
+			opts = append(opts, kephalOpt{
 				Label:       o.Label,
 				Description: o.Description,
 			})
 		}
-		out = append(out, vortexQ{
+		out = append(out, kephalQ{
 			ID:          q.ID,
 			Header:      q.Header,
 			Question:    q.Question,

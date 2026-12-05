@@ -1773,7 +1773,7 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 		return res, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Vortex-Workbench")
+	req.Header.Set("User-Agent", "Kephal-Workbench")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return res, fmt.Errorf("连接 GitHub 失败: %w", err)

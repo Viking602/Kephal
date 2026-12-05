@@ -1,6 +1,6 @@
 //go:build darwin
 
-package vorteximage
+package kephalimage
 
 import (
 	"runtime"

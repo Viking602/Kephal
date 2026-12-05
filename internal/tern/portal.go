@@ -155,7 +155,7 @@ const portalPageHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vortex · Tern Agent Viewport</title>
+<title>Kephal · Tern Agent Viewport</title>
 <style>
   :root {
     --bg: #0f111a;

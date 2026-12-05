@@ -54,9 +54,9 @@ type AgentTab struct {
 	WebGPUURL   string `json:"webgpu_url"`
 }
 
-// DefaultVortexSession is Vortex's dedicated persistent Tern session name so random
-// personal host shell panes never clutter Vortex's Agent CLI tab list.
-const DefaultVortexSession = "vortex-agents"
+// DefaultKephalSession is Kephal's dedicated persistent Tern session name so random
+// personal host shell panes never clutter Kephal's Agent CLI tab list.
+const DefaultKephalSession = "kephal-agents"
 
 // WorkflowMeta summarizes a built-in or human-saved custom DAG workflow definition.
 type WorkflowMeta struct {
@@ -105,7 +105,7 @@ type SendParams struct {
 	Value   string `json:"value"`
 }
 
-// Manager supervises Vortex's connection to the persistent host Tern daemon,
+// Manager supervises Kephal's connection to the persistent host Tern daemon,
 // `tern web serve`, and the local 127.0.0.1 WebView portal.
 type Manager struct {
 	dataDir string
@@ -139,7 +139,7 @@ func NewManager(dataDir string) *Manager {
 		portalToken: tok,
 		cliConfig:   domain.DefaultCLITerminalConfig(),
 		managedSessions: map[string]bool{
-			DefaultVortexSession: true,
+			DefaultKephalSession: true,
 		},
 	}
 }
@@ -174,7 +174,7 @@ func (m *Manager) isManagedSession(name string) bool {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
-	if trimmed == DefaultVortexSession || strings.HasPrefix(lower, "vortex-") {
+	if trimmed == DefaultKephalSession || strings.HasPrefix(lower, "kephal-") {
 		return true
 	}
 	m.mu.Lock()
@@ -236,8 +236,8 @@ func (m *Manager) commandEnvWithConfigDir(overrideConfigDir string) []string {
 	base := os.Environ()
 	out := make([]string, 0, len(base)+2)
 	for _, kv := range base {
-		// Strip pane/window scoping env vars so Vortex always inspects and manages
-		// top-level Tern sessions even when Vortex itself was launched inside a Tern pane.
+		// Strip pane/window scoping env vars so Kephal always inspects and manages
+		// top-level Tern sessions even when Kephal itself was launched inside a Tern pane.
 		if strings.HasPrefix(kv, "TERN_PANE=") || strings.HasPrefix(kv, "TERN_WINDOW_KEY=") {
 			continue
 		}
@@ -274,7 +274,7 @@ func userTernSettingsPath() string {
 	return ""
 }
 
-// prepareTernShellConfigDir writes a Vortex-managed Tern settings.json overriding only
+// prepareTernShellConfigDir writes a Kephal-managed Tern settings.json overriding only
 // `"shell"` to `sh.Path` (preserving the user's other Tern preferences). Passing it via
 // `TERN_CONFIG_DIR` on `tern new session/tab` instructs Tern to spawn the exact chosen shell
 // natively as the block's program while talking to the user's existing persistent Tern daemon.
@@ -738,7 +738,7 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 			PortalURL:  portalBase,
 			DAGURL:     dagURL,
 			Workflows:  workflows,
-			Diagnostic: "未在 PATH 中检测到 tern 可执行文件（可通过 VORTEX_TERN 指定路径）。",
+			Diagnostic: "未在 PATH 中检测到 tern 可执行文件（可通过 KEPHAL_TERN 指定路径）。",
 		}, nil
 	}
 
@@ -792,7 +792,7 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 					displayTitle = strings.TrimSpace(blk.Title)
 				}
 				if displayTitle == "" {
-					if sess.Name != "" && sess.Name != "Default" && sess.Name != DefaultVortexSession {
+					if sess.Name != "" && sess.Name != "Default" && sess.Name != DefaultKephalSession {
 						displayTitle = sess.Name
 					} else {
 						displayTitle = fmt.Sprintf("%s #%d", strings.ToUpper(kind), tab.Number)
@@ -937,7 +937,7 @@ func writeEphemeralTernEnvFile(dataDir string, sh ResolvedShell, extraEnv []stri
 		content = []byte(b.String())
 	}
 
-	f, err := os.CreateTemp(envDir, "vortex-env-*"+ext)
+	f, err := os.CreateTemp(envDir, "kephal-env-*"+ext)
 	if err != nil {
 		return "", nil, err
 	}
@@ -962,7 +962,7 @@ func sweepStaleTernEnvFiles(dir string, maxAge time.Duration) {
 	}
 	cutoff := time.Now().Add(-maxAge)
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasPrefix(ent.Name(), "vortex-env-") {
+		if ent.IsDir() || !strings.HasPrefix(ent.Name(), "kephal-env-") {
 			continue
 		}
 		info, err := ent.Info()
@@ -1047,7 +1047,7 @@ func (m *Manager) SpawnAgentTab(ctx context.Context, p SpawnParams) (AgentTab, e
 
 	sessName := strings.TrimSpace(p.SessionName)
 	if sessName == "" {
-		sessName = DefaultVortexSession
+		sessName = DefaultKephalSession
 	}
 	m.mu.Lock()
 	if m.managedSessions == nil {
@@ -1248,7 +1248,7 @@ func (m *Manager) CloseTab(ctx context.Context, blockID string) error {
 	return err
 }
 
-// Close stops Vortex's auxiliary HTTP portal and `tern web serve` helper while leaving
+// Close stops Kephal's auxiliary HTTP portal and `tern web serve` helper while leaving
 // the persistent host `tern daemon` and all running agent tabs untouched.
 func (m *Manager) Close() {
 	m.mu.Lock()

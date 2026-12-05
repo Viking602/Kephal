@@ -344,7 +344,7 @@ func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, 
 		return err
 	}
 
-	// 2. Build capability-gated `globalThis.vortex` host SDK.
+	// 2. Build capability-gated `globalThis.kephal` host SDK.
 	ctxObj := map[string]any{
 		"runtime":     opts.Runtime,
 		"event":       opts.Event,
@@ -356,7 +356,7 @@ func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, 
 		ctxObj["threadTitle"] = opts.ThreadTitle
 	}
 
-	vortexObj := map[string]any{
+	kephalObj := map[string]any{
 		"plugin": map[string]any{
 			"id":          m.ID,
 			"name":        m.Name,
@@ -367,7 +367,7 @@ func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, 
 	}
 
 	if ps.kv {
-		vortexObj["kv"] = map[string]any{
+		kephalObj["kv"] = map[string]any{
 			"get": moejs.NativeFunc(func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 				key := strings.TrimSpace(moejs.Arg(args, 0).String())
 				if key == "" {
@@ -465,10 +465,10 @@ func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, 
 		})
 	}
 	if len(uiObj) > 0 {
-		vortexObj["ui"] = uiObj
+		kephalObj["ui"] = uiObj
 	}
 
-	return rt.SetGlobal("vortex", vortexObj)
+	return rt.SetGlobal("kephal", kephalObj)
 }
 
 func normalizeBadge(pluginID string, b domain.PluginBadge) domain.PluginBadge {

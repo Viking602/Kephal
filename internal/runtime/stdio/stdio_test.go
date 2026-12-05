@@ -14,7 +14,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("VORTEX_STDIO_HELPER") == "1" {
+	if os.Getenv("KEPHAL_STDIO_HELPER") == "1" {
 		runStdioHelper()
 		os.Exit(0)
 	}
@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 }
 
 func runStdioHelper() {
-	switch os.Getenv("VORTEX_STDIO_MODE") {
+	switch os.Getenv("KEPHAL_STDIO_MODE") {
 	case "large-stdout":
 		// Emit a >10 MiB JSON line followed by a normal follow-up frame.
 		payload := strings.Repeat("x", 10<<20)
@@ -97,7 +97,7 @@ func TestOpenHandlesLinesLargerThan8MiB(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	env := append(os.Environ(), "VORTEX_STDIO_HELPER=1", "VORTEX_STDIO_MODE=large-stdout")
+	env := append(os.Environ(), "KEPHAL_STDIO_HELPER=1", "KEPHAL_STDIO_MODE=large-stdout")
 	proc, err := Open(ctx, exe, "", nil, env)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestWriteHandlesPayloadsLargerThan8MiB(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	env := append(os.Environ(), "VORTEX_STDIO_HELPER=1", "VORTEX_STDIO_MODE=echo")
+	env := append(os.Environ(), "KEPHAL_STDIO_HELPER=1", "KEPHAL_STDIO_MODE=echo")
 	proc, err := Open(ctx, exe, "", nil, env)
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +179,7 @@ func TestOpenRejectsInvalidJSON(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	env := append(os.Environ(), "VORTEX_STDIO_HELPER=1", "VORTEX_STDIO_MODE=invalid-json")
+	env := append(os.Environ(), "KEPHAL_STDIO_HELPER=1", "KEPHAL_STDIO_MODE=invalid-json")
 	proc, err := Open(ctx, exe, "", nil, env)
 	if err != nil {
 		t.Fatal(err)

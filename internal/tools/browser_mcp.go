@@ -25,7 +25,7 @@ type browserCallToolInput struct {
 
 // ServeBrowser runs the host-managed browser MCP server over stdio, exposing
 // progressive-disclosure `list_tools` and `call_tool` bridged over local IPC to
-// Vortex daemon's CEF sidecar browser manager.
+// Kephal daemon's CEF sidecar browser manager.
 func ServeBrowser(ctx context.Context, client ipc.Client, token, threadID string) error {
 	if len(token) < 40 || len(token) > 128 {
 		return errors.New(domain.BuiltinBrowserMCPID + " MCP server requires a live Kephal session grant")

@@ -287,7 +287,7 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 
 	sessionRef := strings.TrimSpace(spec.Thread.ProviderID)
 	// If resuming a stored session file path that no longer exists on disk, signal
-	// SessionNotFound cleanly so Vortex retries with a fresh Pi session.
+	// SessionNotFound cleanly so Kephal retries with a fresh Pi session.
 	if sessionRef != "" && looksLikeFilePath(sessionRef) {
 		if _, statErr := os.Stat(sessionRef); os.IsNotExist(statErr) {
 			return agent.Outcome{
@@ -329,18 +329,18 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 	initTier := resolvePiTurnServiceTier(want.Model, spec.ModelProviders, want.ServiceTier)
 	if tierFile != "" {
 		writePiServiceTierState(tierFile, initTier)
-		extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_SERVICE_TIER_FILE", Value: tierFile})
+		extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_SERVICE_TIER_FILE", Value: tierFile})
 	} else if spec.Thread.Role != "title" {
 		if wire := domain.CodexWireServiceTier(initTier); wire != "" {
-			extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_SERVICE_TIER", Value: wire})
+			extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_SERVICE_TIER", Value: wire})
 		} else {
-			extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_SERVICE_TIER", Value: "default"})
+			extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_SERVICE_TIER", Value: "default"})
 		}
 	}
 	if spec.Thread.Role == "subagent-readonly" {
-		extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_PERMISSION_MODE", Value: "subagent-readonly"})
+		extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_PERMISSION_MODE", Value: "subagent-readonly"})
 	} else if spec.Thread.Role != "title" {
-		extraEnv = append(extraEnv, domain.EnvVar{Key: "VORTEX_PI_PERMISSION_MODE", Value: string(want.Mode)})
+		extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_PERMISSION_MODE", Value: string(want.Mode)})
 	}
 	env := piEnv(extraEnv)
 

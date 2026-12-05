@@ -126,7 +126,7 @@ func buildNPMSearchText(query, category string) string {
 }
 
 // SearchPiMarketplace queries npm registry for Pi packages (`keywords:pi-package`),
-// annotating every card with instant Vortex compatibility pre-checks and local install status.
+// annotating every card with instant Kephal compatibility pre-checks and local install status.
 func SearchPiMarketplace(ctx context.Context, opts PiMarketplaceSearchOptions) (domain.PiMarketplaceSearchResult, error) {
 	q := strings.TrimSpace(opts.Query)
 	cat := normalizeMarketCategory(opts.Category)
@@ -180,7 +180,7 @@ func SearchPiMarketplace(ctx context.Context, opts PiMarketplaceSearchOptions) (
 		return domain.PiMarketplaceSearchResult{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Vortex-Pi-Marketplace/1.0")
+	req.Header.Set("User-Agent", "Kephal-Pi-Marketplace/1.0")
 
 	resp, err := piMarketHTTP.Do(req)
 	if err != nil {

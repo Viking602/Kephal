@@ -1,5 +1,5 @@
 # Builds and packages the 100% Pure-Go (CGO_ENABLED=0, ZERO Rust, ZERO C compiler)
-# Vortex Browser Engine with Spotify CEF 158.0.6 for Windows.
+# Kephal Browser Engine with Spotify CEF 158.0.6 for Windows.
 #
 # Usage:
 #   pwsh sidecar/browser-engine/scripts/package-windows.ps1 [-Arch amd64|arm64] [-Out <dir>]
@@ -27,7 +27,7 @@ if (-not $Revision) { throw 'EngineRevision not found in internal/browser/protoc
 $Version = "$ChromiumBuild.$Revision"
 
 $stage = Join-Path $Out "stage-cef-$Arch"
-$bundle = Join-Path $stage 'Vortex Browser Engine'
+$bundle = Join-Path $stage 'Kephal Browser Engine'
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $bundle | Out-Null
 
@@ -70,8 +70,8 @@ try {
     Remove-Item -Recurse -Force $unpack
   }
 
-  Write-Host "Building 100% Pure-Go CEF 158 vortex-browser-engine ($Version, windows/$Arch, CGO_ENABLED=0)..."
-  go build -trimpath -ldflags '-s -w -H=windowsgui' -o (Join-Path $bundle 'vortex-browser-engine.exe') ./cmd/vortex-browser-engine
+  Write-Host "Building 100% Pure-Go CEF 158 kephal-browser-engine ($Version, windows/$Arch, CGO_ENABLED=0)..."
+  go build -trimpath -ldflags '-s -w -H=windowsgui' -o (Join-Path $bundle 'kephal-browser-engine.exe') ./cmd/kephal-browser-engine
   if ($LASTEXITCODE -ne 0) { throw 'go build failed' }
 
   New-Item -ItemType Directory -Force (Join-Path $bundle 'locales') | Out-Null
@@ -87,7 +87,7 @@ try {
   Pop-Location
 }
 
-$zipName = "Vortex-Browser-Engine-$Version-windows-$Arch.zip"
+$zipName = "Kephal-Browser-Engine-$Version-windows-$Arch.zip"
 $zipPath = Join-Path $Out $zipName
 Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
 Compress-Archive -Path $bundle -DestinationPath $zipPath -CompressionLevel Optimal

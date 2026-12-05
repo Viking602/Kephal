@@ -85,7 +85,7 @@ func (s *desktop) importLocalPluginPath() {
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.plugin.import", app.ImportPluginParams{
 		SourceDir:   src,
-		Origin:      domain.OriginVortex,
+		Origin:      domain.OriginKephal,
 		IntoShared:  false,
 		Worktree:    s.activeExtensionsWorktree(),
 		ProjectPath: s.activeExtensionsProjectPath(),
@@ -543,7 +543,7 @@ func (s *desktop) saveHookForm() {
 		Command:    cmd,
 		TimeoutSec: timeout,
 		Mode:       mode,
-		Origin:     domain.OriginVortex,
+		Origin:     domain.OriginKephal,
 		Enabled:    true,
 	}
 
@@ -1390,7 +1390,7 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 					Variant:     field.InputOutlined,
 					Size:        ltheme.Small,
 				}).Font(p.CodeFont).FontSize(12)
-				ui.Text(c, s.tr("Unified shim injects VORTEX_RUNTIME, VORTEX_HOOK_EVENT, VORTEX_TOOL_NAME, VORTEX_CWD, and translates exit 2 into each agent's native block response.")).
+				ui.Text(c, s.tr("Unified shim injects KEPHAL_RUNTIME, KEPHAL_HOOK_EVENT, KEPHAL_TOOL_NAME, KEPHAL_CWD, and translates exit 2 into each agent's native block response.")).
 					FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
 			})
 

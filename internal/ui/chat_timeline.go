@@ -595,7 +595,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		metrics       *domain.UsageMetrics
 	}
 	usage := make(map[string]turnUsage)
-	hostSubagentRuns := hostVortexSubagentsByRun(history)
+	hostSubagentRuns := hostKephalSubagentsByRun(history)
 	for _, e := range history {
 		if e.RunID != "" {
 			switch e.Kind {
@@ -611,7 +611,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				}
 			}
 		}
-		if isHiddenVortexSubagentWrapper(e, hostSubagentRuns) {
+		if isHiddenKephalSubagentWrapper(e, hostSubagentRuns) {
 			continue
 		}
 		if e.Kind == "usage" || (e.Kind == "result" && e.Status == string(domain.Completed) && e.Text == "") {

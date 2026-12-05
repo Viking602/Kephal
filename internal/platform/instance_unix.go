@@ -18,7 +18,7 @@ import (
 func instanceActivateSocketPath(dataDir string) string {
 	// Keep AF_UNIX paths well under the 104-byte macOS sun_path limit.
 	sum := sha256.Sum256([]byte(filepath.Clean(dataDir)))
-	return filepath.Join("/tmp", fmt.Sprintf("vortex-%d", os.Getuid()), "gui-"+hex.EncodeToString(sum[:12])+".sock")
+	return filepath.Join("/tmp", fmt.Sprintf("kephal-%d", os.Getuid()), "gui-"+hex.EncodeToString(sum[:12])+".sock")
 }
 
 func listenInstanceActivate(dataDir string) (net.Listener, func(), error) {

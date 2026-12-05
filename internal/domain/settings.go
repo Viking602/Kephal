@@ -180,7 +180,7 @@ func EffectiveServiceTier(threadTier, runtimeDefault ServiceTier) ServiceTier {
 	return n
 }
 
-// CodexWireServiceTier maps a normalized Vortex ServiceTier to the exact wire
+// CodexWireServiceTier maps a normalized Kephal ServiceTier to the exact wire
 // `service_tier` value expected by OpenAI/ChatGPT Codex Responses APIs:
 // Fast -> "priority", Ultrafast -> "ultrafast", Standard/Default -> "".
 func CodexWireServiceTier(tier ServiceTier) string {

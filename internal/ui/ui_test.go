@@ -2250,9 +2250,9 @@ func TestImagePasteAndRedesignedWorkspaceSidebar(t *testing.T) {
 	// Use realistic long auto-generated worktree branch + uncommitted changes flag to test shortened header & subtle warning pill
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == s.selected {
-			s.snapshot.Threads[i].Branch = "vortex/59ddc72e7b4fbb8167af2ee8"
+			s.snapshot.Threads[i].Branch = "kephal/59ddc72e7b4fbb8167af2ee8"
 			s.snapshot.Threads[i].BaseCommit = "abc1234"
-			s.snapshot.Threads[i].Worktree = "/Users/viking/.vortex/worktrees/59ddc72e7b4fbb8167af2ee8"
+			s.snapshot.Threads[i].Worktree = "/Users/viking/.kephal/worktrees/59ddc72e7b4fbb8167af2ee8"
 		}
 	}
 	for i := range s.snapshot.Projects {
@@ -2331,8 +2331,8 @@ func TestImagePasteAndRedesignedWorkspaceSidebar(t *testing.T) {
 	tt.Frame()
 
 	// Verify shortened worktree branch label (NOT raw 24-char hex) and clickable breadcrumbs
-	if !tt.HasText("vortex/59ddc72e") {
-		t.Fatal("expected shortened workspace branch label vortex/59ddc72e")
+	if !tt.HasText("kephal/59ddc72e") {
+		t.Fatal("expected shortened workspace branch label kephal/59ddc72e")
 	}
 	if !tt.HasText("根目录") || !tt.HasText("src") || !tt.HasText("views") {
 		t.Fatal("expected interactive workspace breadcrumbs")
@@ -3131,13 +3131,13 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 	}{
 		{
 			name:   "auto worktree hex id resolves to project branch",
-			thread: domain.Thread{ID: "1364c07e0eb50a3ff88c0961", Branch: "vortex/1364c07e0eb50a3ff88c0961"},
+			thread: domain.Thread{ID: "1364c07e0eb50a3ff88c0961", Branch: "kephal/1364c07e0eb50a3ff88c0961"},
 			proj:   projMain,
 			want:   "main",
 		},
 		{
 			name:   "auto worktree matching thread id resolves to project branch",
-			thread: domain.Thread{ID: "thr-custom-id", Branch: "vortex/thr-custom-id"},
+			thread: domain.Thread{ID: "thr-custom-id", Branch: "kephal/thr-custom-id"},
 			proj:   projMain,
 			want:   "main",
 		},
@@ -3148,10 +3148,10 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 			want:   "main",
 		},
 		{
-			name:   "human named vortex branch preserved",
-			thread: domain.Thread{ID: "thr-1", Branch: "vortex/ui-redesign"},
+			name:   "human named kephal branch preserved",
+			thread: domain.Thread{ID: "thr-1", Branch: "kephal/ui-redesign"},
 			proj:   projMain,
-			want:   "vortex/ui-redesign",
+			want:   "kephal/ui-redesign",
 		},
 		{
 			name:   "regular feature branch preserved",
@@ -3183,7 +3183,7 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 	optInProj := localProj
 	optInProj.WorkspaceMode = domain.WorkspaceWorktree
 	localThread := domain.Thread{ID: "t-loc", ProjectID: localProj.ID, Worktree: "/repo/demo", Branch: "main"}
-	isolatedThread := domain.Thread{ID: "t-wt", ProjectID: localProj.ID, Worktree: "/home/dev/.vortex/worktrees/t-wt", Branch: "vortex/t-wt"}
+	isolatedThread := domain.Thread{ID: "t-wt", ProjectID: localProj.ID, Worktree: "/home/dev/.kephal/worktrees/t-wt", Branch: "kephal/t-wt"}
 	if showsWorktreeContext(localThread, localProj) {
 		t.Fatal("local checkout session must not show worktree context")
 	}
@@ -3227,8 +3227,8 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 			Title:     "扫描一下当前项目",
 			Runtime:   "agy",
 			Model:     "gemini-3.1-pro",
-			Branch:    "vortex/1364c07e0eb50a3ff88c0961",
-			Worktree:  `C:\Users\dev\.vortex\worktrees\1364c07e0eb50a3ff88c0961`,
+			Branch:    "kephal/1364c07e0eb50a3ff88c0961",
+			Worktree:  `C:\Users\dev\.kephal\worktrees\1364c07e0eb50a3ff88c0961`,
 		},
 		{
 			ID:        "a9f12c40e12b9d7711223344",
@@ -3236,8 +3236,8 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 			Title:     "优化侧边栏卡片交互与分支展示",
 			Runtime:   "codex",
 			Model:     "gpt-5.4",
-			Branch:    "vortex/a9f12c40e12b9d7711223344",
-			Worktree:  `C:\Users\dev\.vortex\worktrees\a9f12c40e12b9d7711223344`,
+			Branch:    "kephal/a9f12c40e12b9d7711223344",
+			Worktree:  `C:\Users\dev\.kephal\worktrees\a9f12c40e12b9d7711223344`,
 		},
 	}
 	s.snapshot.Runs = []domain.Run{
@@ -3263,7 +3263,7 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 	tt.Frame()
 
 	// Verify auto worktree branch IDs are NOT rendered; real branch names ARE rendered.
-	for _, forbidden := range []string{"vortex/1364c07e0eb50a3ff88c0961", "vortex/a9f12c40e12b9d7711223344"} {
+	for _, forbidden := range []string{"kephal/1364c07e0eb50a3ff88c0961", "kephal/a9f12c40e12b9d7711223344"} {
 		if tt.HasText(forbidden) {
 			t.Fatalf("sidebar card should not render raw auto worktree branch %q, texts=%v", forbidden, tt.Texts())
 		}

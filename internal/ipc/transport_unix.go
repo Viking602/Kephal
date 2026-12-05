@@ -16,7 +16,7 @@ import (
 )
 
 func socketPath(dir string) string {
-	return filepath.Join("/tmp", fmt.Sprintf("vortex-%d", os.Getuid()), domain.Digest([]byte(dir))[:28]+".sock")
+	return filepath.Join("/tmp", fmt.Sprintf("kephal-%d", os.Getuid()), domain.Digest([]byte(dir))[:28]+".sock")
 }
 
 type lockedListener struct {

@@ -352,11 +352,11 @@ func (s *desktop) renderTopToast(c *ui.Context, p palette, winW float32) {
 	topMargin := float32(12)
 	maxPillW := clampF32(winW-40, 220, 620)
 
-	ui.Overlay(c.Key("vortex-top-toast-overlay"), func() {
+	ui.Overlay(c.Key("kephal-top-toast-overlay"), func() {
 		// Top-edge clipped PassThrough host: clicks outside the pills always fall through
 		// to the Settings modal / workbench underneath, while every notification emerges
 		// straight down from y=0 and tucks cleanly back above y=0 when retracting.
-		strip := ui.Column(c.Key("vortex-top-toast-strip")).
+		strip := ui.Column(c.Key("kephal-top-toast-strip")).
 			Absolute().Top(0).Left(0).Width(winW).
 			AlignItems(ui.Center).
 			Padding(topMargin, 16, 22, 16).Gap(8).
@@ -441,7 +441,7 @@ func (s *desktop) renderTopToast(c *ui.Context, p palette, winW float32) {
 				pillBg, pillBorder, badgeAlpha := topToastPillStyle(p, accent)
 				slideY := -(float32(60)) * (1 - pos)
 
-				pill := ui.Row(c.Key("vortex-top-toast-pill")).
+				pill := ui.Row(c.Key("kephal-top-toast-pill")).
 					Role(ui.RoleAlert).Label(t.msg).
 					MinHeight(38).MaxWidth(maxPillW).
 					Padding(7, 10, 7, 12).Gap(9).Radius(19).
@@ -487,7 +487,7 @@ func (s *desktop) renderTopToast(c *ui.Context, p palette, winW float32) {
 						FontSize(12.5).FontWeight(580).LineHeight(1.38).TextColor(p.Text).
 						Shrink(1).MinWidth(0)
 
-					xBtn := ui.ButtonBase(c.Key("vortex-top-toast-dismiss")).Label(s.tr("Dismiss")).
+					xBtn := ui.ButtonBase(c.Key("kephal-top-toast-dismiss")).Label(s.tr("Dismiss")).
 						Size(22, 22).Radius(11).Center().Shrink(0).Cursor(ui.CursorPointer)
 					if xBtn.Hovered() {
 						xBtn.Background(settingsGlassHoverBg(p))

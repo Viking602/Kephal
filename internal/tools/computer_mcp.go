@@ -24,7 +24,7 @@ type computerCallToolInput struct {
 
 // ServeComputer runs the host-managed computer MCP server over stdio,
 // exposing only progressive-disclosure `list_tools` and `call_tool` and bridging
-// calls over local IPC to the Vortex daemon's CUA facade.
+// calls over local IPC to the Kephal daemon's CUA facade.
 func ServeComputer(ctx context.Context, client ipc.Client, token, threadID string) error {
 	if len(token) < 40 || len(token) > 128 {
 		return errors.New(domain.BuiltinComputerMCPID + " MCP server requires a live Kephal session grant")

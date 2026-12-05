@@ -51,7 +51,7 @@ type acpTool struct {
 	exitCode                  *int
 }
 
-// acpTurn maps one session/prompt round-trip onto Vortex timeline updates.
+// acpTurn maps one session/prompt round-trip onto Kephal timeline updates.
 type acpTurn struct {
 	conn  *acpConn
 	spec  agent.Spec
@@ -94,7 +94,7 @@ func (t *acpTurn) diag(key, msg string) {
 
 // configure applies model, thinking level and mode with session/set_config_option. Unknown
 // values are reported as warnings instead of failing the turn, except when the ACP process
-// failed to load its model catalog at all (in which case we fail fast so Vortex can evict
+// failed to load its model catalog at all (in which case we fail fast so Kephal can evict
 // the degraded process and retry cleanly).
 func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 	st := t.conn.snapshot()
@@ -556,7 +556,7 @@ func (t *acpTurn) finish(res promptResult) (agent.Outcome, bool) {
 		// AGY ACP server emits terminal errors (e.g. "\n⚠ There was a network issue
 		// connecting to the server, please try again.\n" or "\n⚠ Verification Required\n")
 		// as a final agent_message_chunk followed by stopReason="end_turn". Convert those
-		// into a Failed outcome so Vortex can auto-retry transient errors or surface clear
+		// into a Failed outcome so Kephal can auto-retry transient errors or surface clear
 		// diagnostics + Continue/Retry actions instead of stopping silently as "completed".
 		if t.heldWarningMsg != "" {
 			msg := t.heldWarningMsg
@@ -1276,7 +1276,7 @@ func isReadOnlyAGYTool(kind, name, title string) bool {
 	return k == "read" || k == "search" || k == "fetch" || k == "think"
 }
 
-// permission turns session/request_permission into an Vortex approval card.
+// permission turns session/request_permission into an Kephal approval card.
 func (t *acpTurn) permission(m rpcMsg) {
 	var p struct {
 		ToolCall json.RawMessage `json:"toolCall"`
@@ -1370,7 +1370,7 @@ func pickPermissionOption(options []acpPermOption, decision string) string {
 	return ""
 }
 
-// askQuestion bridges native ACP interactive question requests onto Vortex's
+// askQuestion bridges native ACP interactive question requests onto Kephal's
 // unified `item/tool/requestUserInput` card so AGY's native ask_question flow
 // renders identically to Codex and the workspace MCP ask_user.
 func (t *acpTurn) askQuestion(m rpcMsg) {

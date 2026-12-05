@@ -20,9 +20,9 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-var pairCredAAD = []byte("vortex-pair-cred-v1")
+var pairCredAAD = []byte("kephal-pair-cred-v1")
 
-// HostStatus represents the current outbound relay tunnel state of VortexRelayHost.
+// HostStatus represents the current outbound relay tunnel state of KephalRelayHost.
 type HostStatus string
 
 const (
@@ -39,7 +39,7 @@ type ConnectedPeerInfo struct {
 	SAS      string `json:"sas"`
 }
 
-// HostOptions configures a VortexRelayHost instance.
+// HostOptions configures a KephalRelayHost instance.
 type HostOptions struct {
 	RelayURL          string
 	HostName          string
@@ -145,8 +145,8 @@ type DirectInviteResult struct {
 	QRURI      string          `json:"qrUri"`
 }
 
-// VortexRelayHost runs the Host PC reverse-tunnel agent with strict mandatory E2EE.
-type VortexRelayHost struct {
+// KephalRelayHost runs the Host PC reverse-tunnel agent with strict mandatory E2EE.
+type KephalRelayHost struct {
 	relayURL          string
 	hostName          string
 	registrationKey   string
@@ -191,7 +191,7 @@ const (
 
 type activePeerSession struct {
 	socketID  string
-	host      *VortexRelayHost
+	host      *KephalRelayHost
 	stage     peerStage
 	handshake *E2EEHostHandshake
 	session   *E2EESession
@@ -332,8 +332,8 @@ func (st *hostVirtualStream) Abort(message string) error {
 	return st.sess.sendMux(MuxStreamErr, map[string]any{"id": st.id, "message": message}, nil)
 }
 
-// NewHost creates a new VortexRelayHost with validated options.
-func NewHost(opts HostOptions) (*VortexRelayHost, error) {
+// NewHost creates a new KephalRelayHost with validated options.
+func NewHost(opts HostOptions) (*KephalRelayHost, error) {
 	normRelay, err := NormalizeRelayHTTPURL(opts.RelayURL)
 	if err != nil {
 		return nil, err
@@ -366,7 +366,7 @@ func NewHost(opts HostOptions) (*VortexRelayHost, error) {
 			},
 		}
 	}
-	return &VortexRelayHost{
+	return &KephalRelayHost{
 		relayURL:           normRelay,
 		hostName:           hostName,
 		registrationKey:    strings.TrimSpace(opts.RegistrationKey),
@@ -387,16 +387,16 @@ func NewHost(opts HostOptions) (*VortexRelayHost, error) {
 	}, nil
 }
 
-func (h *VortexRelayHost) RelayURL() string { return h.relayURL }
-func (h *VortexRelayHost) HostName() string { return h.hostName }
+func (h *KephalRelayHost) RelayURL() string { return h.relayURL }
+func (h *KephalRelayHost) HostName() string { return h.hostName }
 
-func (h *VortexRelayHost) Status() HostStatus {
+func (h *KephalRelayHost) Status() HostStatus {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.status
 }
 
-func (h *VortexRelayHost) TunnelIdentity() *HostTunnelIdentity {
+func (h *KephalRelayHost) TunnelIdentity() *HostTunnelIdentity {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if h.identity == nil {
@@ -406,7 +406,7 @@ func (h *VortexRelayHost) TunnelIdentity() *HostTunnelIdentity {
 	return &cp
 }
 
-func (h *VortexRelayHost) ConnectedPeers() []ConnectedPeerInfo {
+func (h *KephalRelayHost) ConnectedPeers() []ConnectedPeerInfo {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	out := make([]ConnectedPeerInfo, 0, len(h.sessions))
@@ -420,19 +420,19 @@ func (h *VortexRelayHost) ConnectedPeers() []ConnectedPeerInfo {
 	return out
 }
 
-func (h *VortexRelayHost) OnHTTP(fn HostHTTPHandler) {
+func (h *KephalRelayHost) OnHTTP(fn HostHTTPHandler) {
 	h.mu.Lock()
 	h.httpHandler = fn
 	h.mu.Unlock()
 }
 
-func (h *VortexRelayHost) OnWebSocket(fn HostWebSocketHandler) {
+func (h *KephalRelayHost) OnWebSocket(fn HostWebSocketHandler) {
 	h.mu.Lock()
 	h.wsHandler = fn
 	h.mu.Unlock()
 }
 
-func (h *VortexRelayHost) OnMessage(channel string, fn HostMessageHandler) {
+func (h *KephalRelayHost) OnMessage(channel string, fn HostMessageHandler) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if channel == "*" {
@@ -442,7 +442,7 @@ func (h *VortexRelayHost) OnMessage(channel string, fn HostMessageHandler) {
 	h.msgHandlers[channel] = append(h.msgHandlers[channel], fn)
 }
 
-func (h *VortexRelayHost) OnStream(channel string, fn HostStreamHandler) {
+func (h *KephalRelayHost) OnStream(channel string, fn HostStreamHandler) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if channel == "*" {
@@ -452,7 +452,7 @@ func (h *VortexRelayHost) OnStream(channel string, fn HostStreamHandler) {
 	h.streamHandlers[channel] = append(h.streamHandlers[channel], fn)
 }
 
-func (h *VortexRelayHost) SendMessage(peerIDOrSocketID, channel string, payload any, opts *MessageOptions) error {
+func (h *KephalRelayHost) SendMessage(peerIDOrSocketID, channel string, payload any, opts *MessageOptions) error {
 	sess := h.findReadySession(peerIDOrSocketID)
 	if sess == nil {
 		return fmt.Errorf("peer %s is not connected", peerIDOrSocketID)
@@ -460,7 +460,7 @@ func (h *VortexRelayHost) SendMessage(peerIDOrSocketID, channel string, payload 
 	return sess.sendMessage(channel, payload, opts)
 }
 
-func (h *VortexRelayHost) BroadcastMessage(channel string, payload any) error {
+func (h *KephalRelayHost) BroadcastMessage(channel string, payload any) error {
 	h.mu.RLock()
 	var targets []*activePeerSession
 	for _, s := range h.sessions {
@@ -481,7 +481,7 @@ func (h *VortexRelayHost) BroadcastMessage(channel string, payload any) error {
 	return firstErr
 }
 
-func (h *VortexRelayHost) ListPeers() ([]AuthorizedPeer, error) {
+func (h *KephalRelayHost) ListPeers() ([]AuthorizedPeer, error) {
 	stored, err := h.peerStore.ListPeers()
 	if err != nil {
 		return nil, err
@@ -495,7 +495,7 @@ func (h *VortexRelayHost) ListPeers() ([]AuthorizedPeer, error) {
 	return stored, nil
 }
 
-func (h *VortexRelayHost) RevokePeer(peerID string) (bool, error) {
+func (h *KephalRelayHost) RevokePeer(peerID string) (bool, error) {
 	deleted, err := h.peerStore.DeletePeer(peerID)
 	if err != nil {
 		return false, err
@@ -520,7 +520,7 @@ func (h *VortexRelayHost) RevokePeer(peerID string) (bool, error) {
 
 // Start initializes identity, connects outbound to the relay, registers the tunnel,
 // and launches the read/keepalive/reconnect loop.
-func (h *VortexRelayHost) Start(ctx context.Context) error {
+func (h *KephalRelayHost) Start(ctx context.Context) error {
 	h.mu.Lock()
 	h.stopped = false
 	if h.lifeCancel != nil {
@@ -572,7 +572,7 @@ func (h *VortexRelayHost) Start(ctx context.Context) error {
 }
 
 // Stop shuts down the relay tunnel, active peer sessions, and auto-reconnect loop.
-func (h *VortexRelayHost) Stop() error {
+func (h *KephalRelayHost) Stop() error {
 	h.mu.Lock()
 	h.stopped = true
 	cancel := h.lifeCancel
@@ -598,7 +598,7 @@ func (h *VortexRelayHost) Stop() error {
 }
 
 // CreateDirectInvite issues a direct per-peer credential (or static connect code) QR invite.
-func (h *VortexRelayHost) CreateDirectInvite(label string) (*DirectInviteResult, error) {
+func (h *KephalRelayHost) CreateDirectInvite(label string) (*DirectInviteResult, error) {
 	id := h.TunnelIdentity()
 	if id == nil {
 		return nil, errors.New("call Start() before creating an invite")
@@ -645,7 +645,7 @@ func (h *VortexRelayHost) CreateDirectInvite(label string) (*DirectInviteResult,
 
 // CreatePairingSession opens a short-lived SPAKE2 pairing slot on the relay and returns
 // the short code + QR URI handle for onboarding a new mobile device or peer PC.
-func (h *VortexRelayHost) CreatePairingSession(ctx context.Context, opts PairingSessionOptions) (*PairingSessionHandle, error) {
+func (h *KephalRelayHost) CreatePairingSession(ctx context.Context, opts PairingSessionOptions) (*PairingSessionHandle, error) {
 	id := h.TunnelIdentity()
 	if id == nil {
 		return nil, errors.New("call Start() before creating a pairing session")
@@ -677,7 +677,7 @@ func (h *VortexRelayHost) CreatePairingSession(ctx context.Context, opts Pairing
 	}
 	headers := map[string]string{}
 	if h.registrationKey != "" {
-		headers["x-vortex-relay-key"] = h.registrationKey
+		headers["x-kephal-relay-key"] = h.registrationKey
 	}
 	ws, err := dialWS(ctx, wsURL, wsDialOptions{Headers: headers, Timeout: 15 * time.Second})
 	if err != nil {
@@ -942,7 +942,7 @@ func (h *VortexRelayHost) CreatePairingSession(ctx context.Context, opts Pairing
 	}
 }
 
-func (h *VortexRelayHost) setStatus(st HostStatus) {
+func (h *KephalRelayHost) setStatus(st HostStatus) {
 	h.mu.Lock()
 	changed := h.status != st
 	h.status = st
@@ -953,7 +953,7 @@ func (h *VortexRelayHost) setStatus(st HostStatus) {
 	}
 }
 
-func (h *VortexRelayHost) emitError(err error) {
+func (h *KephalRelayHost) emitError(err error) {
 	if err == nil {
 		return
 	}
@@ -965,7 +965,7 @@ func (h *VortexRelayHost) emitError(err error) {
 	}
 }
 
-func (h *VortexRelayHost) connectOnce(ctx context.Context) error {
+func (h *KephalRelayHost) connectOnce(ctx context.Context) error {
 	h.setStatus(HostStatusConnecting)
 	id := h.TunnelIdentity()
 	if id == nil {
@@ -1042,7 +1042,7 @@ func (h *VortexRelayHost) connectOnce(ctx context.Context) error {
 	}
 }
 
-func (h *VortexRelayHost) serveSocket(ws *wsConn) {
+func (h *KephalRelayHost) serveSocket(ws *wsConn) {
 	pingDone := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(h.pingInterval)
@@ -1101,7 +1101,7 @@ func (h *VortexRelayHost) serveSocket(ws *wsConn) {
 	}
 }
 
-func (h *VortexRelayHost) reconnectLoop(lifeCtx context.Context) {
+func (h *KephalRelayHost) reconnectLoop(lifeCtx context.Context) {
 	attempt := 0
 	for {
 		h.mu.RLock()
@@ -1131,7 +1131,7 @@ func (h *VortexRelayHost) reconnectLoop(lifeCtx context.Context) {
 	}
 }
 
-func (h *VortexRelayHost) sendRelayJSON(frame any) {
+func (h *KephalRelayHost) sendRelayJSON(frame any) {
 	h.mu.RLock()
 	ws := h.socket
 	h.mu.RUnlock()
@@ -1145,7 +1145,7 @@ func (h *VortexRelayHost) sendRelayJSON(frame any) {
 	_ = ws.SendText(string(b))
 }
 
-func (h *VortexRelayHost) sendPeerWSFrame(socketID string, data []byte, isBinary bool) error {
+func (h *KephalRelayHost) sendPeerWSFrame(socketID string, data []byte, isBinary bool) error {
 	h.mu.RLock()
 	ws := h.socket
 	proto := h.negotiatedProto
@@ -1172,7 +1172,7 @@ func (h *VortexRelayHost) sendPeerWSFrame(socketID string, data []byte, isBinary
 	return ws.SendText(string(b))
 }
 
-func (h *VortexRelayHost) onRelayBinary(raw []byte) {
+func (h *KephalRelayHost) onRelayBinary(raw []byte) {
 	kind, id, payload, ok := DecodeBinary(raw)
 	if !ok {
 		return
@@ -1185,7 +1185,7 @@ func (h *VortexRelayHost) onRelayBinary(raw []byte) {
 	}
 }
 
-func (h *VortexRelayHost) onRelayJSON(frame map[string]any) {
+func (h *KephalRelayHost) onRelayJSON(frame map[string]any) {
 	t := headerString(frame, "t")
 	id := headerString(frame, "id")
 	switch t {
@@ -1244,7 +1244,7 @@ func (h *VortexRelayHost) onRelayJSON(frame map[string]any) {
 	}
 }
 
-func (h *VortexRelayHost) onPeerRawMessage(socketID string, data []byte, isBinary bool) {
+func (h *KephalRelayHost) onPeerRawMessage(socketID string, data []byte, isBinary bool) {
 	h.mu.RLock()
 	sess := h.sessions[socketID]
 	h.mu.RUnlock()
@@ -1266,7 +1266,7 @@ func (h *VortexRelayHost) onPeerRawMessage(socketID string, data []byte, isBinar
 	}
 }
 
-func (h *VortexRelayHost) processPeerMessage(sess *activePeerSession, data []byte, isBinary bool) error {
+func (h *KephalRelayHost) processPeerMessage(sess *activePeerSession, data []byte, isBinary bool) error {
 	switch sess.stage {
 	case stageAwaitingHello:
 		if isBinary {
@@ -1427,7 +1427,7 @@ func encodeMessagePayload(payload any) (contentType string, body []byte, err err
 	}
 }
 
-func (h *VortexRelayHost) dispatchMuxFrame(sess *activePeerSession, frame MuxFrame) {
+func (h *KephalRelayHost) dispatchMuxFrame(sess *activePeerSession, frame MuxFrame) {
 	peer := sess.info
 	hdr := frame.Header
 	id := headerString(hdr, "id")
@@ -1670,7 +1670,7 @@ func (h *VortexRelayHost) dispatchMuxFrame(sess *activePeerSession, frame MuxFra
 	}
 }
 
-func (h *VortexRelayHost) executeInnerHTTP(sess *activePeerSession, id string, req *HostHTTPRequest) {
+func (h *KephalRelayHost) executeInnerHTTP(sess *activePeerSession, id string, req *HostHTTPRequest) {
 	defer func() {
 		sess.mu.Lock()
 		if st := sess.httpRequests[id]; st != nil {
@@ -1776,7 +1776,7 @@ func (h *VortexRelayHost) executeInnerHTTP(sess *activePeerSession, id string, r
 	_ = sess.sendMux(MuxHTTPResEnd, map[string]any{"id": id}, nil)
 }
 
-func (h *VortexRelayHost) openInnerWebSocket(sess *activePeerSession, id, reqPath string, protocols []string) {
+func (h *KephalRelayHost) openInnerWebSocket(sess *activePeerSession, id, reqPath string, protocols []string) {
 	h.mu.RLock()
 	wsHandler := h.wsHandler
 	targetURL := h.targetHTTPURL
@@ -1834,7 +1834,7 @@ func (h *VortexRelayHost) openInnerWebSocket(sess *activePeerSession, id, reqPat
 	}
 }
 
-func (h *VortexRelayHost) findReadySession(peerIDOrSocketID string) *activePeerSession {
+func (h *KephalRelayHost) findReadySession(peerIDOrSocketID string) *activePeerSession {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if s := h.sessions[peerIDOrSocketID]; s != nil {
@@ -1856,7 +1856,7 @@ func (h *VortexRelayHost) findReadySession(peerIDOrSocketID string) *activePeerS
 	return nil
 }
 
-func (h *VortexRelayHost) cleanupSession(socketID string) {
+func (h *KephalRelayHost) cleanupSession(socketID string) {
 	h.mu.Lock()
 	sess := h.sessions[socketID]
 	delete(h.sessions, socketID)

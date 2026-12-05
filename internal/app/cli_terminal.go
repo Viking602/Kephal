@@ -189,7 +189,7 @@ func formatCLICachedPreview(cfg domain.CLITerminalConfig, hosts []domain.CLITerm
 }
 
 // buildCLIAgentLaunchSpec materializes a strictly zero-intrusive interactive CLI profile
-// for Vortex-managed Agent CLI tabs (`claude`, `codex`, `agy`). All mutable runtime state,
+// for Kephal-managed Agent CLI tabs (`claude`, `codex`, `agy`). All mutable runtime state,
 // configs, hooks, skills, and MCP files stay inside `<dataDir>/runtime-profiles/`, reusing
 // ONLY existing host login credentials. Plain `"shell"` tabs return (nil, nil).
 func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchSpec, []string) {
@@ -372,7 +372,7 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 		title = fmt.Sprintf("%s #%d", strings.ToUpper(p.AgentKind), seq)
 	}
 	meta := tern.AgentTab{
-		SessionName: "vortex-builtin",
+		SessionName: "kephal-builtin",
 		TabNumber:   seq,
 		TabName:     title,
 		BlockID:     blockID,
@@ -426,7 +426,7 @@ func (a *App) spawnExternalCLITab(p tern.SpawnParams, cfg domain.CLITerminalConf
 	}
 	blockID := fmt.Sprintf("%s%d", cliExternalPrefix, seq)
 	meta := tern.AgentTab{
-		SessionName: "vortex-external",
+		SessionName: "kephal-external",
 		TabNumber:   seq,
 		TabName:     title,
 		BlockID:     blockID,

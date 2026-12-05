@@ -20,11 +20,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"vortex-browser-engine/internal/keys"
-	"vortex-browser-engine/internal/output"
-	"vortex-browser-engine/internal/policy"
-	"vortex-browser-engine/internal/shm"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/keys"
+	"kephal-browser-engine/internal/output"
+	"kephal-browser-engine/internal/policy"
+	"kephal-browser-engine/internal/shm"
+	"kephal-browser-engine/internal/wire"
 )
 
 type rawScreencastFrame struct {

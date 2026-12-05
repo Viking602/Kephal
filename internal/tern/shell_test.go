@@ -52,9 +52,9 @@ func TestBuildAgentCommandAcrossShellDialects(t *testing.T) {
 func TestBuildAgentCommandWithSpecIsolationAcrossDialects(t *testing.T) {
 	spec := &AgentLaunchSpec{
 		Executable: "/opt/bin/agy",
-		ExtraArgs:  []string{"--gemini_dir", "/Users/me/.vortex/runtime-profiles/agy/cli-wt-1"},
+		ExtraArgs:  []string{"--gemini_dir", "/Users/me/.kephal/runtime-profiles/agy/cli-wt-1"},
 		Env: []domain.EnvVar{
-			{Key: "VORTEX_AGY_BRAIN_DIR", Value: "/Users/me/.vortex/runtime-profiles/agy/state/brain"},
+			{Key: "KEPHAL_AGY_BRAIN_DIR", Value: "/Users/me/.kephal/runtime-profiles/agy/state/brain"},
 			{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
 			{Key: "BAD;INJECT", Value: "nope"},
 		},
@@ -68,7 +68,7 @@ func TestBuildAgentCommandWithSpecIsolationAcrossDialects(t *testing.T) {
 	for _, want := range []string{
 		`[ -x '/opt/bin/agy' ]`,
 		`unset CLAUDECODE CODEX_THREAD_ID;`,
-		`exec env VORTEX_AGY_BRAIN_DIR='/Users/me/.vortex/runtime-profiles/agy/state/brain' AGY_CLI_DISABLE_AUTO_UPDATE='true' '/opt/bin/agy' --gemini_dir '/Users/me/.vortex/runtime-profiles/agy/cli-wt-1' -i 'check diff'`,
+		`exec env KEPHAL_AGY_BRAIN_DIR='/Users/me/.kephal/runtime-profiles/agy/state/brain' AGY_CLI_DISABLE_AUTO_UPDATE='true' '/opt/bin/agy' --gemini_dir '/Users/me/.kephal/runtime-profiles/agy/cli-wt-1' -i 'check diff'`,
 	} {
 		if !strings.Contains(zshScript, want) {
 			t.Fatalf("POSIX isolated script missing %q:\n%s", want, zshScript)
@@ -84,23 +84,23 @@ func TestBuildAgentCommandWithSpecIsolationAcrossDialects(t *testing.T) {
 	fishScript := fishCmd[len(fishCmd)-1]
 	if !strings.Contains(fishScript, `set -e CLAUDECODE CODEX_THREAD_ID;`) ||
 		!strings.Contains(fishScript, `test -x '/opt/bin/agy'`) ||
-		!strings.Contains(fishScript, `--gemini_dir '/Users/me/.vortex/runtime-profiles/agy/cli-wt-1' -i 'check O\'Brien'`) {
+		!strings.Contains(fishScript, `--gemini_dir '/Users/me/.kephal/runtime-profiles/agy/cli-wt-1' -i 'check O\'Brien'`) {
 		t.Fatalf("unexpected Fish isolated script:\n%s", fishScript)
 	}
 
 	// 3. PowerShell (restores env in finally block)
 	psSh := ResolvedShell{ID: domain.CLIShellPwsh, Label: "PowerShell 7", Path: "pwsh.exe", Dialect: "pwsh"}
 	claudeSpec := &AgentLaunchSpec{
-		ExtraArgs: []string{"--setting-sources=", "--strict-mcp-config", "--mcp-config", `C:\vortex\mcp.json`},
-		Env:       []domain.EnvVar{{Key: "CLAUDE_CONFIG_DIR", Value: `C:\vortex\claude\cli`}},
+		ExtraArgs: []string{"--setting-sources=", "--strict-mcp-config", "--mcp-config", `C:\kephal\mcp.json`},
+		Env:       []domain.EnvVar{{Key: "CLAUDE_CONFIG_DIR", Value: `C:\kephal\claude\cli`}},
 		UnsetEnv:  []string{"CLAUDECODE"},
 	}
 	psCmd := buildAgentCommandWithShellSpec("claude", "", "hello", psSh, claudeSpec)
 	psScript := psCmd[len(psCmd)-1]
 	for _, want := range []string{
 		`Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue;`,
-		`$env:CLAUDE_CONFIG_DIR = 'C:\vortex\claude\cli';`,
-		`& claude '--setting-sources=' --strict-mcp-config --mcp-config 'C:\vortex\mcp.json' 'hello'`,
+		`$env:CLAUDE_CONFIG_DIR = 'C:\kephal\claude\cli';`,
+		`& claude '--setting-sources=' --strict-mcp-config --mcp-config 'C:\kephal\mcp.json' 'hello'`,
 		`finally`,
 	} {
 		if !strings.Contains(psScript, want) {
@@ -111,12 +111,12 @@ func TestBuildAgentCommandWithSpecIsolationAcrossDialects(t *testing.T) {
 	// 4. CMD (uses setlocal / endlocal)
 	cmdSh := ResolvedShell{ID: domain.CLIShellCMD, Label: "CMD", Path: "cmd.exe", Dialect: "cmd"}
 	codexSpec := &AgentLaunchSpec{
-		Env:      []domain.EnvVar{{Key: "CODEX_HOME", Value: `C:\vortex\codex\cli`}},
+		Env:      []domain.EnvVar{{Key: "CODEX_HOME", Value: `C:\kephal\codex\cli`}},
 		UnsetEnv: []string{"CODEX_THREAD_ID"},
 	}
 	cmdToks := buildAgentCommandWithShellSpec("codex", "", "run tests", cmdSh, codexSpec)
 	cmdScript := cmdToks[len(cmdToks)-1]
-	for _, want := range []string{`setlocal`, `set "CODEX_THREAD_ID="`, `set "CODEX_HOME=C:\vortex\codex\cli"`, `codex "run tests"`, `endlocal`} {
+	for _, want := range []string{`setlocal`, `set "CODEX_THREAD_ID="`, `set "CODEX_HOME=C:\kephal\codex\cli"`, `codex "run tests"`, `endlocal`} {
 		if !strings.Contains(cmdScript, want) {
 			t.Fatalf("CMD isolated script missing %q:\n%s", want, cmdScript)
 		}
@@ -126,7 +126,7 @@ func TestBuildAgentCommandWithSpecIsolationAcrossDialects(t *testing.T) {
 	nuSh := ResolvedShell{ID: domain.CLIShellNushell, Label: "Nushell", Path: "/opt/homebrew/bin/nu", Dialect: "nu"}
 	nuCmd := buildAgentCommandWithShellSpec("codex", "", "hi", nuSh, codexSpec)
 	nuScript := nuCmd[len(nuCmd)-1]
-	if !strings.Contains(nuScript, `do { hide-env -i CODEX_THREAD_ID; with-env { CODEX_HOME: 'C:\vortex\codex\cli' } { ^codex 'hi' } }`) {
+	if !strings.Contains(nuScript, `do { hide-env -i CODEX_THREAD_ID; with-env { CODEX_HOME: 'C:\kephal\codex\cli' } { ^codex 'hi' } }`) {
 		t.Fatalf("unexpected Nushell isolated script:\n%s", nuScript)
 	}
 
@@ -134,9 +134,9 @@ func TestBuildAgentCommandWithSpecIsolationAcrossDialects(t *testing.T) {
 	wslSh := ResolvedShell{ID: domain.CLIShellWSL, Label: "WSL", Path: "wsl.exe", Dialect: "wsl"}
 	wslSpec := &AgentLaunchSpec{
 		Executable: `C:\Users\me\.local\bin\codex.exe`,
-		ExtraArgs:  []string{"--gemini_dir", `C:\Users\me\.vortex\agy`},
+		ExtraArgs:  []string{"--gemini_dir", `C:\Users\me\.kephal\agy`},
 		Env: []domain.EnvVar{
-			{Key: "CODEX_HOME", Value: `C:\Users\me\.vortex\codex\cli`},
+			{Key: "CODEX_HOME", Value: `C:\Users\me\.kephal\codex\cli`},
 			{Key: "DISABLE_AUTOUPDATER", Value: "1"},
 		},
 		UnsetEnv: []string{"CODEX_THREAD_ID"},
@@ -349,7 +349,7 @@ func TestResolveTernBinaryUnderMinimalLaunchServicesPATH(t *testing.T) {
 	}
 
 	t.Setenv("HOME", fakeHome)
-	t.Setenv("VORTEX_TERN", "")
+	t.Setenv("KEPHAL_TERN", "")
 	// Simulate macOS Finder / LaunchServices minimal PATH without ~/.local/bin or /opt/homebrew/bin.
 	t.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
 

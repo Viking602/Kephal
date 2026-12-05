@@ -262,7 +262,7 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 	}, &optInThr); err != nil {
 		t.Fatalf("thread.create per-session worktree: %v", err)
 	}
-	if optInThr.Worktree == proj.Path || optInThr.Branch != "vortex/"+optInThr.ID || optInThr.WorkspaceMode != domain.WorkspaceWorktree {
+	if optInThr.Worktree == proj.Path || optInThr.Branch != "kephal/"+optInThr.ID || optInThr.WorkspaceMode != domain.WorkspaceWorktree {
 		t.Fatalf("expected per-session worktree opt-in, got worktree=%q branch=%q ws=%q", optInThr.Worktree, optInThr.Branch, optInThr.WorkspaceMode)
 	}
 
@@ -276,7 +276,7 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 		t.Fatal("expected error for invalid WorkspaceMode")
 	}
 
-	newName := "Vortex Custom"
+	newName := "Kephal Custom"
 	pinned := true
 	archived := true
 	defRT := "codex"
@@ -323,7 +323,7 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 	if err := call("thread.create", "thr-wt-001", CreateParams{ProjectID: proj.ID, Title: "Opt-in worktree session", Runtime: "codex"}, &thr); err != nil {
 		t.Fatalf("thread.create: %v", err)
 	}
-	if thr.Worktree == proj.Path || thr.Branch != "vortex/"+thr.ID || thr.WorkspaceMode != domain.WorkspaceWorktree {
+	if thr.Worktree == proj.Path || thr.Branch != "kephal/"+thr.ID || thr.WorkspaceMode != domain.WorkspaceWorktree {
 		t.Fatalf("expected WorkspaceWorktree thread to create isolated worktree, got worktree=%q branch=%q ws=%q", thr.Worktree, thr.Branch, thr.WorkspaceMode)
 	}
 	if thr.Model != "gpt-6.2-sol" || thr.Effort != domain.EffortHigh || thr.ServiceTier != domain.TierFast {

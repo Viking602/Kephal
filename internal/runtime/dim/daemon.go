@@ -103,7 +103,7 @@ func resolveHomes(ctx context.Context, profileEnv []domain.EnvVar) (productHome,
 		home := filepath.Join(dataDir, "runtime-profiles", "dim", "home")
 		return home, filepath.Join(home, "rust")
 	}
-	home := filepath.Join(os.TempDir(), "vortex-dim-home")
+	home := filepath.Join(os.TempDir(), "kephal-dim-home")
 	return home, filepath.Join(home, "rust")
 }
 

@@ -36,10 +36,10 @@ func TestCaptureFreezesUntrackedBinaryLargeAndSymlinkFiles(t *testing.T) {
 
 	// 1. Untracked binary file (e.g. macOS .icns / PNG icon) — previously failed Capture!
 	binV1 := []byte{0x69, 0x63, 0x6e, 0x73, 0x00, 0x00, 0x00, 0x10, 0xff, 0xd8, 0x01, 0x02}
-	writeBytes("assets/brand/vortex.icns", binV1)
+	writeBytes("assets/brand/kephal.icns", binV1)
 
 	// 2. Untracked small UTF-8 text file — must still capture inline AddedText.
-	textSrc := "package brand\n\nconst Name = \"Vortex 涡心\"\n"
+	textSrc := "package brand\n\nconst Name = \"Kephal 涡心\"\n"
 	writeBytes("assets/brand/meta.go", []byte(textSrc))
 
 	// 3. Untracked large file (> MaxFile 512 KiB) — must hash without failing editor size limit.
@@ -63,7 +63,7 @@ func TestCaptureFreezesUntrackedBinaryLargeAndSymlinkFiles(t *testing.T) {
 		byPath[f.Path] = f
 	}
 
-	icns, ok := byPath["assets/brand/vortex.icns"]
+	icns, ok := byPath["assets/brand/kephal.icns"]
 	if !ok {
 		t.Fatalf("missing untracked binary file in snapshot: %+v", snap1.Files)
 	}
@@ -91,7 +91,7 @@ func TestCaptureFreezesUntrackedBinaryLargeAndSymlinkFiles(t *testing.T) {
 	// Verify 1-byte mutation to the untracked binary file changes its snapshot digest.
 	binV2 := append([]byte(nil), binV1...)
 	binV2[len(binV2)-1] ^= 0xff
-	writeBytes("assets/brand/vortex.icns", binV2)
+	writeBytes("assets/brand/kephal.icns", binV2)
 
 	snap2, err := Capture(ctx, thread)
 	if err != nil {
@@ -99,7 +99,7 @@ func TestCaptureFreezesUntrackedBinaryLargeAndSymlinkFiles(t *testing.T) {
 	}
 	var icns2 SnapshotFile
 	for _, f := range snap2.Files {
-		if f.Path == "assets/brand/vortex.icns" {
+		if f.Path == "assets/brand/kephal.icns" {
 			icns2 = f
 			break
 		}
@@ -115,7 +115,7 @@ func TestCaptureFreezesUntrackedBinaryLargeAndSymlinkFiles(t *testing.T) {
 		t.Fatalf("SaveArtifact failed: %v", err)
 	}
 	loaded, err := LoadArtifact(dataDir, art)
-	if err != nil || !strings.Contains(string(loaded), "assets/brand/vortex.icns") {
+	if err != nil || !strings.Contains(string(loaded), "assets/brand/kephal.icns") {
 		t.Fatalf("LoadArtifact round-trip failed: err=%v len=%d", err, len(loaded))
 	}
 }

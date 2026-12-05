@@ -67,7 +67,7 @@ func TestProviderProxyDynamicCodexBridgeForPi(t *testing.T) {
 	px.codexOAuthUpstream = upstream.URL
 
 	// 1. Unauthorized request must be rejected with 401.
-	resp, err := http.Post(px.BaseURL()+"/_vortex/pi-codex/codex/responses", "application/json", strings.NewReader(`{}`))
+	resp, err := http.Post(px.BaseURL()+"/_kephal/pi-codex/codex/responses", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestProviderProxyDynamicCodexBridgeForPi(t *testing.T) {
 	placeholderJWT := agent.PiCodexPlaceholderJWT(px.Token(), "acct_v1")
 	doReq := func() *http.Response {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/pi-codex/codex/responses", strings.NewReader(`{"model":"gpt-5.4"}`))
+		req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/pi-codex/codex/responses", strings.NewReader(`{"model":"gpt-5.4"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -222,7 +222,7 @@ func TestProviderProxyCodexResponsesOverChatCompletionsSSE(t *testing.T) {
 		},
 	}
 	reqBytes, _ := json.Marshal(responsesPayload)
-	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-chat/deepseek/responses", bytes.NewReader(reqBytes))
+	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/codex-chat/deepseek/responses", bytes.NewReader(reqBytes))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func TestProviderProxyCodexResponsesOverChatCompletionsNonStreaming(t *testing.T
 	}
 	defer px.Close()
 
-	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-chat/deepseek/responses",
+	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/codex-chat/deepseek/responses",
 		strings.NewReader(`{"model":"deepseek-chat","stream":false,"input":"hello"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -416,7 +416,7 @@ func TestProviderProxyDimTierInjection(t *testing.T) {
 	defer px.Close()
 
 	for _, tier := range []string{"priority", "ultrafast"} {
-		req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/dim-tier/magpie/"+tier+"/responses",
+		req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/dim-tier/magpie/"+tier+"/responses",
 			strings.NewReader(`{"model":"codex/gpt-6.2-sol","stream":true,"input":"hi"}`))
 		if err != nil {
 			t.Fatal(err)
@@ -494,8 +494,8 @@ func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
 	px.codexOAuthUpstream = upstream.URL
 	px.codexAPIUpstream = upstream.URL + "/v1"
 
-	// 1. ChatGPT OAuth mode: /_vortex/codex-responses/tier/priority/responses
-	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-responses/tier/priority/responses",
+	// 1. ChatGPT OAuth mode: /_kephal/codex-responses/tier/priority/responses
+	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/codex-responses/tier/priority/responses",
 		strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"max_output_tokens":4096,"input":"hi"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -526,7 +526,7 @@ func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
 
 	// 2. OpenAI API Key mode: forwards to /v1/responses with Bearer sk-...
 	writeAuth(`{"OPENAI_API_KEY":"sk-openai-direct"}`)
-	req2, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-responses/responses",
+	req2, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/codex-responses/responses",
 		strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"input":"hi"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -549,7 +549,7 @@ func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
 	// 3. Disabled sync setting rejects with 403 Forbidden.
 	off := false
 	settings.BridgeCodexToPi = &off
-	req3, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_vortex/codex-responses/responses",
+	req3, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/codex-responses/responses",
 		strings.NewReader(`{"model":"gpt-6.2-sol","input":"hi"}`))
 	if err != nil {
 		t.Fatal(err)

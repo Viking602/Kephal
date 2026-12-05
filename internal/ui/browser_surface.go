@@ -27,7 +27,7 @@ type pendingSurfaceFrame struct {
 
 // browserSurfaceHub maintains the direct GUI <-> Sidecar AF_UNIX connection
 // ("surface" role) so high-frequency SHM frames and user pointer/keyboard/wheel
-// events bypass the Vortex Daemon RPC hop completely.
+// events bypass the Kephal Daemon RPC hop completely.
 type browserSurfaceHub struct {
 	mu                sync.Mutex
 	sockPath          string
@@ -127,13 +127,13 @@ type paceTimerHandle interface {
 }
 
 // browserFrameQueueDepth overrides the automatic GPU texture dejitter queue
-// depth when > 0 (via VORTEX_BROWSER_FRAME_QUEUE=1..4 or tests). When 0
+// depth when > 0 (via KEPHAL_BROWSER_FRAME_QUEUE=1..4 or tests). When 0
 // (default), queueDepthLocked uses 3 frames for high-refresh streams (>=100 Hz,
 // absorbing Chromium FrameSinkVideoCapturer 8-12 ms arrival jitter without
 // dropping valid bunched frames) and 2 frames for 60 Hz streams.
-// VORTEX_BROWSER_FRAME_QUEUE=1 restores latest-wins.
+// KEPHAL_BROWSER_FRAME_QUEUE=1 restores latest-wins.
 var browserFrameQueueDepth = func() int {
-	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("VORTEX_BROWSER_FRAME_QUEUE"))); err == nil {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_FRAME_QUEUE"))); err == nil {
 		return min(max(n, 1), 4)
 	}
 	return 0
@@ -1608,7 +1608,7 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 			}
 			if hub.isIMEComposing(tabID) && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
 				// While the OS IME is actively composing, keep plain keys (e.g.
-				// Enter/Backspace/Escape/Arrows) out of CEF and Vortex global
+				// Enter/Backspace/Escape/Arrows) out of CEF and Kephal global
 				// shortcuts so the IME owns candidate navigation & cancellation.
 				return true
 			}

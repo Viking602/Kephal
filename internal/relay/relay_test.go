@@ -105,7 +105,7 @@ func TestE2EEHandshakeAndRecordCipherSequenceDefense(t *testing.T) {
 		t.Fatalf("SAS mismatch: %s vs %s", clientSess.SAS, hostSess.SAS)
 	}
 
-	rec0, err := clientSess.Encrypt([]byte("hello vortex"))
+	rec0, err := clientSess.Encrypt([]byte("hello kephal"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestE2EEHandshakeAndRecordCipherSequenceDefense(t *testing.T) {
 	}
 	// Correct order succeeds
 	pt0, err := hostSess.Decrypt(rec0)
-	if err != nil || string(pt0) != "hello vortex" {
+	if err != nil || string(pt0) != "hello kephal" {
 		t.Fatalf("decrypt rec0: %q %v", pt0, err)
 	}
 	// Replay of rec0 must fail
@@ -442,14 +442,14 @@ func TestHostClientEndToEndOverInProcessRelay(t *testing.T) {
 
 	host, err := NewHost(HostOptions{
 		RelayURL:  srv.URL,
-		HostName:  "Vortex Studio",
+		HostName:  "Kephal Studio",
 		PeerStore: NewMemoryPeerStore(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	host.OnMessage("vortex.rpc", func(msg E2EEMessage, peer ConnectedPeerInfo) {
-		_ = host.SendMessage(peer.SocketID, "vortex.rpc", map[string]any{
+	host.OnMessage("kephal.rpc", func(msg E2EEMessage, peer ConnectedPeerInfo) {
+		_ = host.SendMessage(peer.SocketID, "kephal.rpc", map[string]any{
 			"ok":   true,
 			"echo": msg.Data,
 		}, &MessageOptions{ReplyTo: msg.ID})
@@ -524,10 +524,10 @@ func TestHostClientEndToEndOverInProcessRelay(t *testing.T) {
 
 	// 3. E2EE Custom Message RPC
 	replyCh := make(chan E2EEMessage, 1)
-	client.OnMessage("vortex.rpc", func(msg E2EEMessage) {
+	client.OnMessage("kephal.rpc", func(msg E2EEMessage) {
 		replyCh <- msg
 	})
-	if err := client.SendMessage("vortex.rpc", map[string]any{"hello": "world"}, &MessageOptions{ID: "m1"}); err != nil {
+	if err := client.SendMessage("kephal.rpc", map[string]any{"hello": "world"}, &MessageOptions{ID: "m1"}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -611,12 +611,12 @@ func TestHostClientEndToEndOverInProcessRelay(t *testing.T) {
 	}
 }
 
-func TestCrossLanguageInteropWithNodeVortexRelay(t *testing.T) {
-	relayDir := "/Users/viking/GolandProjects/vortex-relay"
+func TestCrossLanguageInteropWithNodeKephalRelay(t *testing.T) {
+	relayDir := "/Users/viking/GolandProjects/kephal-relay"
 	serverJS := filepath.Join(relayDir, "dist", "node", "server.js")
 	sdkJS := filepath.Join(relayDir, "dist", "sdk", "index.js")
 	if _, err := os.Stat(serverJS); err != nil {
-		t.Skip("vortex-relay dist/node/server.js not present locally")
+		t.Skip("kephal-relay dist/node/server.js not present locally")
 	}
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node binary not installed")
@@ -634,7 +634,7 @@ func TestCrossLanguageInteropWithNodeVortexRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	// Start REAL Node.js vortex-relay server
+	// Start REAL Node.js kephal-relay server
 	srvCmd := exec.CommandContext(ctx, "node", "-e", fmt.Sprintf(
 		`import(%q).then(m => m.createNodeRelayServer({ host: '127.0.0.1', port: %d })).then(() => console.log('RELAY_READY'))`,
 		serverJS, port,
@@ -662,20 +662,20 @@ func TestCrossLanguageInteropWithNodeVortexRelay(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !ready {
-		t.Fatalf("Node vortex-relay server did not become ready:\n%s", srvOut.String())
+		t.Fatalf("Node kephal-relay server did not become ready:\n%s", srvOut.String())
 	}
 
-	// Start Go VortexRelayHost against REAL Node vortex-relay!
+	// Start Go KephalRelayHost against REAL Node kephal-relay!
 	host, err := NewHost(HostOptions{
 		RelayURL:  relayURL,
-		HostName:  "Go Vortex Host",
+		HostName:  "Go Kephal Host",
 		PeerStore: NewMemoryPeerStore(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	host.OnMessage("vortex.rpc", func(msg E2EEMessage, peer ConnectedPeerInfo) {
-		_ = host.SendMessage(peer.SocketID, "vortex.rpc", map[string]any{
+	host.OnMessage("kephal.rpc", func(msg E2EEMessage, peer ConnectedPeerInfo) {
+		_ = host.SendMessage(peer.SocketID, "kephal.rpc", map[string]any{
 			"from": "go-host",
 			"echo": msg.Data,
 		}, &MessageOptions{ReplyTo: msg.ID})
@@ -702,23 +702,23 @@ func TestCrossLanguageInteropWithNodeVortexRelay(t *testing.T) {
 		t.Fatalf("expected 403 for plaintext HTTP, got %d", plainResp.StatusCode)
 	}
 
-	// Pair REAL TypeScript VortexRelayClient with our Go VortexRelayHost via SPAKE2 + E2EE!
+	// Pair REAL TypeScript KephalRelayClient with our Go KephalRelayHost via SPAKE2 + E2EE!
 	pair, err := host.CreatePairingSession(ctx, PairingSessionOptions{TTLSeconds: 120})
 	if err != nil {
 		t.Fatal(err)
 	}
 	tsScript := fmt.Sprintf(`
-import { VortexRelayClient } from %q;
-const { credential, sas } = await VortexRelayClient.pairWithQr(%q, { deviceName: 'TS Mobile Client' });
-const client = await VortexRelayClient.connect(credential);
+import { KephalRelayClient } from %q;
+const { credential, sas } = await KephalRelayClient.pairWithQr(%q, { deviceName: 'TS Mobile Client' });
+const client = await KephalRelayClient.connect(credential);
 const rtt = await client.ping();
 const res = await client.fetch('/health');
 const body = await res.json();
 const replyPromise = new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error('rpc timeout')), 5000);
-  client.onMessage('vortex.rpc', msg => { clearTimeout(timer); resolve(msg.data); });
+  client.onMessage('kephal.rpc', msg => { clearTimeout(timer); resolve(msg.data); });
 });
-await client.sendMessage('vortex.rpc', { ping: 'from-ts' }, { id: 'ts-1' });
+await client.sendMessage('kephal.rpc', { ping: 'from-ts' }, { id: 'ts-1' });
 const rpcReply = await replyPromise;
 client.close();
 console.log(JSON.stringify({ sas, tunnelSas: client.sas, rtt, body, rpcReply }));
@@ -728,7 +728,7 @@ console.log(JSON.stringify({ sas, tunnelSas: client.sas, rtt, body, rpcReply }))
 	cliCmd.Dir = relayDir
 	outBytes, err := cliCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("TS VortexRelayClient <-> Go VortexRelayHost interop failed: %v\nOutput:\n%s", err, string(outBytes))
+		t.Fatalf("TS KephalRelayClient <-> Go KephalRelayHost interop failed: %v\nOutput:\n%s", err, string(outBytes))
 	}
 	hostPaired, err := pair.WaitForPeer(ctx)
 	if err != nil {
@@ -739,16 +739,16 @@ console.log(JSON.stringify({ sas, tunnelSas: client.sas, rtt, body, rpcReply }))
 		t.Fatalf("unexpected TS<->Go interop output (hostSAS=%s): %s", hostPaired.SAS, outStr)
 	}
 
-	// Reverse direction: REAL TypeScript VortexRelayHost <-> REAL Node relay <-> Go VortexRelayClient!
+	// Reverse direction: REAL TypeScript KephalRelayHost <-> REAL Node relay <-> Go KephalRelayClient!
 	tsHostScript := fmt.Sprintf(`
-import { VortexRelayHost, MemoryPeerStore } from %q;
-const host = new VortexRelayHost({
+import { KephalRelayHost, MemoryPeerStore } from %q;
+const host = new KephalRelayHost({
   relayUrl: %q,
-  hostName: 'TS Vortex Host',
+  hostName: 'TS Kephal Host',
   peerStore: new MemoryPeerStore(),
 });
-host.onMessage('vortex.rpc', (msg, peer) => {
-  void host.sendMessage(peer.socketId, 'vortex.rpc', { from: 'ts-host', echo: msg.data }, { replyTo: msg.id });
+host.onMessage('kephal.rpc', (msg, peer) => {
+  void host.sendMessage(peer.socketId, 'kephal.rpc', { from: 'ts-host', echo: msg.data }, { replyTo: msg.id });
 });
 host.onHttp(async () => Response.json({ ok: true, host: 'ts' }));
 await host.start();
@@ -785,12 +785,12 @@ setTimeout(() => { void host.stop().then(() => process.exit(0)); }, 15000);
 		}
 	}
 	if tsPairCode == "" {
-		t.Fatalf("TS VortexRelayHost did not output PAIR_CODE; stderr:\n%s", tsHostErr.String())
+		t.Fatalf("TS KephalRelayHost did not output PAIR_CODE; stderr:\n%s", tsHostErr.String())
 	}
 
 	goPairRes, err := PairWithCode(ctx, relayURL, tsPairCode, PairOptions{DeviceName: "Go Peer Client"})
 	if err != nil {
-		t.Fatalf("Go PairWithCode <-> TS VortexRelayHost failed: %v\nstderr:\n%s", err, tsHostErr.String())
+		t.Fatalf("Go PairWithCode <-> TS KephalRelayHost failed: %v\nstderr:\n%s", err, tsHostErr.String())
 	}
 	var tsHostSAS string
 	for scanner.Scan() {
@@ -806,17 +806,17 @@ setTimeout(() => { void host.stop().then(() => process.exit(0)); }, 15000);
 
 	goClient, err := Connect(ctx, goPairRes.Credential, ClientConnectOptions{})
 	if err != nil {
-		t.Fatalf("Go Connect <-> TS VortexRelayHost failed: %v", err)
+		t.Fatalf("Go Connect <-> TS KephalRelayHost failed: %v", err)
 	}
 	defer goClient.Close(1000, "done")
 
 	if _, err := goClient.Ping(ctx); err != nil {
-		t.Fatalf("Go Ping <-> TS VortexRelayHost failed: %v", err)
+		t.Fatalf("Go Ping <-> TS KephalRelayHost failed: %v", err)
 	}
 
 	rpcCh := make(chan E2EEMessage, 1)
-	goClient.OnMessage("vortex.rpc", func(msg E2EEMessage) { rpcCh <- msg })
-	if err := goClient.SendMessage("vortex.rpc", map[string]any{"ping": "from-go"}, &MessageOptions{ID: "go-1"}); err != nil {
+	goClient.OnMessage("kephal.rpc", func(msg E2EEMessage) { rpcCh <- msg })
+	if err := goClient.SendMessage("kephal.rpc", map[string]any{"ping": "from-go"}, &MessageOptions{ID: "go-1"}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -825,12 +825,12 @@ setTimeout(() => { void host.stop().then(() => process.exit(0)); }, 15000);
 			t.Fatalf("unexpected Go->TS RPC reply: %+v raw=%s", rep, string(rep.Raw))
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for TS VortexRelayHost RPC reply")
+		t.Fatal("timed out waiting for TS KephalRelayHost RPC reply")
 	}
 
 	tsHTTPResp, err := goClient.DoHTTP(ctx, http.MethodGet, "/health", nil, nil)
 	if err != nil {
-		t.Fatalf("Go DoHTTP <-> TS VortexRelayHost failed: %v", err)
+		t.Fatalf("Go DoHTTP <-> TS KephalRelayHost failed: %v", err)
 	}
 	tsHTTPBody, _ := io.ReadAll(tsHTTPResp.Body)
 	_ = tsHTTPResp.Body.Close()

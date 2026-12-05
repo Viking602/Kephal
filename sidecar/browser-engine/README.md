@@ -4,7 +4,7 @@ Standalone **100% pure-Go (`CGO_ENABLED=0`)** out-of-process browser rendering s
 
 ## Architecture
 
-On Windows, the desktop starts a separate `kephal.exe browser-engine` process on demand. Its Chromium subprocesses use the same executable with `--type=...`. Set `VORTEX_BROWSER_OUT_OF_PROCESS=0` to load CEF inside the Windows desktop process for comparison.
+On Windows, the desktop starts a separate `kephal.exe browser-engine` process on demand. Its Chromium subprocesses use the same executable with `--type=...`. Set `KEPHAL_BROWSER_OUT_OF_PROCESS=0` to load CEF inside the Windows desktop process for comparison.
 
 - **Pure-Go CEF 158 C-API (`internal/cef/`)**: Exact 64-bit CEF API `15800` struct definitions (`cef_api_hash(15800, 0)`), cross-platform `purego.NewCallback` trampolines, GC-pinned handler blocks with zero Go pointers in C-visible memory, single-binary CEF subprocess dispatch (`cef.MaybeExecuteSubprocess()` at startup).
 - **Real Embedded Chromium OSR (`internal/engine/backend_cef.go`)**: Windowless Chromium (`windowless_rendering_enabled = 1`, `external_message_pump = 1`), real `on_paint` BGRA→RGBA directly into a 3-slot zero-copy shared-memory ring buffer (`CreateFileMappingW` on Windows, `0600` file-backed `mmap` on macOS/Linux), genuine desktop Chrome 158 UA (`navigator.webdriver === false`), and in-process CDP via `send_dev_tools_message` + `add_dev_tools_message_observer`.
@@ -18,7 +18,7 @@ On Windows, the desktop starts a separate `kephal.exe browser-engine` process on
 ```powershell
 cd sidecar/browser-engine
 $env:CGO_ENABLED = "0"
-go build -trimpath -ldflags "-s -w" -o .\dist\vortex-browser-engine.exe .\cmd\vortex-browser-engine
+go build -trimpath -ldflags "-s -w" -o .\dist\kephal-browser-engine.exe .\cmd\kephal-browser-engine
 ```
 
 ## Cross-Platform Release Packaging (All `CGO_ENABLED=0`)

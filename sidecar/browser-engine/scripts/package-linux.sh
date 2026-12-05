@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds and packages the 100% Pure-Go (CGO_ENABLED=0, ZERO Rust, ZERO C compiler)
-# Vortex Browser Engine with Spotify CEF 158.0.6 for Linux.
+# Kephal Browser Engine with Spotify CEF 158.0.6 for Linux.
 #
 # Usage:
 #   sidecar/browser-engine/scripts/package-linux.sh [--arch amd64|arm64] [<out-dir>]
@@ -58,7 +58,7 @@ VERSION="$CHROMIUM_BUILD.$REVISION"
 
 WORK="$(mktemp -d "$OUT_DIR/.linux.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-APP="$WORK/Vortex Browser Engine"
+APP="$WORK/Kephal Browser Engine"
 mkdir -p "$APP/locales"
 
 cd "$ENGINE_DIR"
@@ -93,7 +93,7 @@ if [ ! -f "$CEF_DIR/libcef.so" ]; then
 fi
 
 CGO_ENABLED=0 GOOS=linux GOARCH="$GO_ARCH" go build -trimpath -ldflags '-s -w' \
-  -o "$APP/vortex-browser-engine" ./cmd/vortex-browser-engine
+  -o "$APP/kephal-browser-engine" ./cmd/kephal-browser-engine
 
 cp -a "$CEF_DIR/libcef.so" "$APP/"
 for f in chrome_100_percent.pak chrome_200_percent.pak icudtl.dat resources.pak v8_context_snapshot.bin CREDITS.html LICENSE.txt libvulkan.so.1 libvk_swiftshader.so vk_swiftshader_icd.json; do
@@ -103,8 +103,8 @@ if [ -d "$CEF_DIR/locales" ]; then
   cp -a "$CEF_DIR/locales/"*.pak "$APP/locales/" 2>/dev/null || true
 fi
 
-TAR_NAME="Vortex-Browser-Engine-$VERSION-linux-$GO_ARCH.tar.gz"
-tar -C "$WORK" -czf "$OUT_DIR/$TAR_NAME" "Vortex Browser Engine"
+TAR_NAME="Kephal-Browser-Engine-$VERSION-linux-$GO_ARCH.tar.gz"
+tar -C "$WORK" -czf "$OUT_DIR/$TAR_NAME" "Kephal Browser Engine"
 SIZE="$(stat -c %s "$OUT_DIR/$TAR_NAME")"
 SHA="$(sha256sum "$OUT_DIR/$TAR_NAME" | cut -d' ' -f1)"
 TARGET_KEY="linux-$GO_ARCH"

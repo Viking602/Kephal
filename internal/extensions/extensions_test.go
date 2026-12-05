@@ -74,7 +74,7 @@ func TestStoreSaveLoadAndValidate(t *testing.T) {
 
 	// Reserved ID rejected
 	bad := domain.DefaultExtensionSettings()
-	for _, id := range []string{"kephal", "kephal_computer", "kephal_browser", "vortex"} {
+	for _, id := range []string{"kephal", "kephal_computer", "kephal_browser", "kephal"} {
 		bad.MCPServers = []domain.MCPServerConfig{{ID: id, Transport: domain.MCPTransportStdio, Command: "echo"}}
 		if _, err := ValidateSettings(bad); err == nil {
 			t.Fatalf("expected reserved MCP ID %q to fail validation", id)
@@ -293,12 +293,12 @@ func TestMaterializeAllThreeRuntimesIsolation(t *testing.T) {
 	if len(cxProf.Env) != 1 || cxProf.Env[0].Key != "CODEX_HOME" || !strings.HasPrefix(cxProf.Env[0].Value, dataDir) {
 		t.Fatalf("expected ONLY CODEX_HOME inside dataDir (never CODEX_SQLITE_HOME), got %+v", cxProf.Env)
 	}
-	// ONLY auth.json symlinked; sessions is a local Vortex dir, SQLite/models_cache NOT linked to host.
+	// ONLY auth.json symlinked; sessions is a local Kephal dir, SQLite/models_cache NOT linked to host.
 	if _, err := os.Lstat(filepath.Join(cxProf.WorkDir, "auth.json")); err != nil {
 		t.Fatalf("codex staged home missing auth.json symlink: %v", err)
 	}
 	if isLink, info, err := isReparseOrSymlink(filepath.Join(cxProf.WorkDir, "sessions")); err != nil || isLink || !info.IsDir() {
-		t.Fatalf("codex sessions must be a Vortex-local directory (not a symlink to ~/.codex), isLink=%v err=%v", isLink, err)
+		t.Fatalf("codex sessions must be a Kephal-local directory (not a symlink to ~/.codex), isLink=%v err=%v", isLink, err)
 	}
 	for _, forbidden := range []string{"state_5.sqlite", "models_cache.json", "session_index.jsonl"} {
 		if _, err := os.Lstat(filepath.Join(cxProf.WorkDir, forbidden)); err == nil {
@@ -339,14 +339,14 @@ func TestMaterializeAllThreeRuntimesIsolation(t *testing.T) {
 	}
 	brainResolved, err := filepath.EvalSymlinks(filepath.Join(agyProf.WorkDir, "antigravity-cli", "brain"))
 	if err != nil {
-		t.Fatalf("agy staged dir missing Vortex-owned brain link: %v", err)
+		t.Fatalf("agy staged dir missing Kephal-owned brain link: %v", err)
 	}
 	wantStatePrefix, _ := filepath.EvalSymlinks(filepath.Join(dataDir, "runtime-profiles", "agy", "state"))
 	if wantStatePrefix == "" {
 		wantStatePrefix = filepath.Join(dataDir, "runtime-profiles", "agy", "state")
 	}
 	if !strings.HasPrefix(brainResolved, wantStatePrefix) {
-		t.Fatalf("agy brain must resolve inside Vortex dataDir (%s), got %s", wantStatePrefix, brainResolved)
+		t.Fatalf("agy brain must resolve inside Kephal dataDir (%s), got %s", wantStatePrefix, brainResolved)
 	}
 	if _, err := os.Lstat(filepath.Join(agyProf.WorkDir, "antigravity-cli", "skills")); err == nil {
 		t.Fatal("agy staged dir must NOT symlink unmanaged antigravity-cli/skills")
@@ -463,7 +463,7 @@ func TestPluginUnpackingHooksAndProjectOverrides(t *testing.T) {
 			ProjectPath:  repo, // Canonical project root triggers ProjectOverrides!
 			Runtime:      rt,
 			Settings:     settings,
-			VortexExe:    "/usr/local/bin/vortex",
+			KephalExe:    "/usr/local/bin/kephal",
 			SkipTrustRPC: true,
 		})
 		if err != nil {
@@ -513,14 +513,14 @@ func TestHookShimCrossAgentProtocol(t *testing.T) {
 	payload := `{"toolCall":{"name":"run_command"},"cwd":"/tmp"}`
 
 	denyCmd := `echo "no rm -rf" >&2; exit 2`
-	allowCmd := `test "$VORTEX_RUNTIME" = "agy" && test "$VORTEX_TOOL_NAME" = "run_command"`
-	codexBlockCmd := `echo "blocked-$VORTEX_RUNTIME-$VORTEX_HOOK_EVENT" >&2; exit 2`
-	dryCmd := "echo ok-$VORTEX_TOOL_NAME"
+	allowCmd := `test "$KEPHAL_RUNTIME" = "agy" && test "$KEPHAL_TOOL_NAME" = "run_command"`
+	codexBlockCmd := `echo "blocked-$KEPHAL_RUNTIME-$KEPHAL_HOOK_EVENT" >&2; exit 2`
+	dryCmd := "echo ok-$KEPHAL_TOOL_NAME"
 	if runtime.GOOS == "windows" {
 		denyCmd = `echo no rm -rf 1>&2 & exit /b 2`
-		allowCmd = `if "%VORTEX_RUNTIME%"=="agy" if "%VORTEX_TOOL_NAME%"=="run_command" exit /b 0`
-		codexBlockCmd = `echo blocked-%VORTEX_RUNTIME%-%VORTEX_HOOK_EVENT% 1>&2 & exit /b 2`
-		dryCmd = `echo ok-%VORTEX_TOOL_NAME%`
+		allowCmd = `if "%KEPHAL_RUNTIME%"=="agy" if "%KEPHAL_TOOL_NAME%"=="run_command" exit /b 0`
+		codexBlockCmd = `echo blocked-%KEPHAL_RUNTIME%-%KEPHAL_HOOK_EVENT% 1>&2 & exit /b 2`
+		dryCmd = `echo ok-%KEPHAL_TOOL_NAME%`
 	}
 
 	// 1. AGY block (exit 2 -> exit 0 + JSON {"decision":"deny","reason":"no rm -rf"})
@@ -583,7 +583,7 @@ func TestCodexMaterializeZeroIntrusionDetachesLegacyLinks(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(realCodex, "auth.json"), []byte(`{"token":"user-login"}`), 0o600)
 	_ = os.WriteFile(filepath.Join(realCodex, "models_cache.json"), []byte(`{"host":true}`), 0o600)
 
-	// Simulate an older Vortex install that had outgoing symlinks into ~/.codex.
+	// Simulate an older Kephal install that had outgoing symlinks into ~/.codex.
 	stagedHome := filepath.Join(dataDir, "runtime-profiles", "codex", "home")
 	_ = os.MkdirAll(stagedHome, 0o700)
 	_ = ensureSymlink(realSessions, filepath.Join(stagedHome, "sessions"))
@@ -603,7 +603,7 @@ func TestCodexMaterializeZeroIntrusionDetachesLegacyLinks(t *testing.T) {
 	if len(prof.Env) != 1 || prof.Env[0].Key != "CODEX_HOME" || prof.Env[0].Value != stagedHome {
 		t.Fatalf("expected ONLY CODEX_HOME=%q (never CODEX_SQLITE_HOME), got %+v", stagedHome, prof.Env)
 	}
-	// Legacy outgoing links must be detached and replaced with Vortex-local sessions dir.
+	// Legacy outgoing links must be detached and replaced with Kephal-local sessions dir.
 	if isLink, info, err := isReparseOrSymlink(filepath.Join(stagedHome, "sessions")); err != nil || isLink || !info.IsDir() {
 		t.Fatalf("expected legacy sessions symlink detached and replaced with local dir, isLink=%v err=%v", isLink, err)
 	}
@@ -637,11 +637,11 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 		{ID: "docs", Transport: domain.MCPTransportHTTP, URL: "https://docs.example.com/mcp", Enabled: true},
 	}
 
-	// Reserved ID vortex_computer must fail validation for user configs
+	// Reserved ID kephal_computer must fail validation for user configs
 	bad := domain.DefaultExtensionSettings()
-	bad.MCPServers = []domain.MCPServerConfig{{ID: "vortex_computer", Transport: domain.MCPTransportStdio, Command: "echo", Enabled: true}}
+	bad.MCPServers = []domain.MCPServerConfig{{ID: "kephal_computer", Transport: domain.MCPTransportStdio, Command: "echo", Enabled: true}}
 	if _, err := ValidateSettings(bad); err == nil {
-		t.Fatal("expected reserved MCP ID 'vortex_computer' to fail validation")
+		t.Fatal("expected reserved MCP ID 'kephal_computer' to fail validation")
 	}
 
 	for _, rt := range []string{"claude", "codex", "agy"} {
@@ -653,7 +653,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 			Settings:           settings,
 			ComputerUseEnabled: true,
 			EnableDesktopGuard: true,
-			VortexExe:          "/usr/local/bin/vortex",
+			KephalExe:          "/usr/local/bin/kephal",
 			SkipTrustRPC:       true,
 		})
 		if err != nil {
@@ -665,19 +665,19 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 				t.Fatalf("%s failed to suppress raw cua-driver skill", rt)
 			}
 		}
-		hasVortexCUA, hasDocs := false, false
+		hasKephalCUA, hasDocs := false, false
 		for _, id := range profOn.EnabledMCPs {
 			if id == "cua-driver" {
 				t.Fatalf("%s failed to suppress raw cua-driver MCP", rt)
 			}
 			if id == "kephal_computer" {
-				hasVortexCUA = true
+				hasKephalCUA = true
 			}
 			if id == "docs" {
 				hasDocs = true
 			}
 		}
-		if !hasVortexCUA || !hasDocs {
+		if !hasKephalCUA || !hasDocs {
 			t.Fatalf("%s expected kephal_computer and docs MCPs, got %v", rt, profOn.EnabledMCPs)
 		}
 		if sumOn.EnabledHookCount < 1 {
@@ -693,7 +693,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 			Settings:           settings,
 			ComputerUseEnabled: false,
 			EnableDesktopGuard: true,
-			VortexExe:          "/usr/local/bin/vortex",
+			KephalExe:          "/usr/local/bin/kephal",
 			SkipTrustRPC:       true,
 		})
 		if err != nil {
@@ -705,7 +705,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 
 		if rt == "codex" {
 			// Re-materialize ON to verify the Codex hook, MCP config and rules.
-			vortexExe := filepath.Join(tmp, "Vortex's Install", "vortex.exe")
+			kephalExe := filepath.Join(tmp, "Kephal's Install", "kephal.exe")
 			_, _, err := Materialize(MaterializeOptions{
 				DataDir:            dataDir,
 				HomeDir:            home,
@@ -714,7 +714,7 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 				Settings:           settings,
 				ComputerUseEnabled: true,
 				EnableDesktopGuard: true,
-				VortexExe:          vortexExe,
+				KephalExe:          kephalExe,
 				SkipTrustRPC:       true,
 			})
 			if err != nil {
@@ -724,12 +724,12 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			hooks := ParseHooksJSON(hooksBytes, domain.OriginVortex, "", "")
+			hooks := ParseHooksJSON(hooksBytes, domain.OriginKephal, "", "")
 			if len(hooks) != 1 || hooks[0].Event != domain.HookPreToolUse || hooks[0].Matcher != "Bash" {
 				t.Fatalf("expected one Codex pre-tool shell guard, got %+v", hooks)
 			}
 			if runtime.GOOS == "windows" {
-				wantPath := "& '" + filepath.Join(tmp, "Vortex''s Install", "vortex.exe") + "' guard-desktop-input"
+				wantPath := "& '" + filepath.Join(tmp, "Kephal''s Install", "kephal.exe") + "' guard-desktop-input"
 				if !strings.Contains(hooks[0].Command, wantPath) || !strings.HasSuffix(hooks[0].Command, "| Write-Output; exit $LASTEXITCODE") {
 					t.Fatalf("expected a PowerShell invocation preserving the guard's exit code, got %q", hooks[0].Command)
 				}
@@ -739,12 +739,12 @@ func TestComputerUseMaterializationAndGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			tomlStr := string(tomlStrBytes)
-			for _, want := range []string{"[mcp_servers.kephal_computer]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, "computer-mcp"} {
+			for _, want := range []string{"[mcp_servers.kephal_computer]", `env_vars = ["KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID"]`, "computer-mcp"} {
 				if !strings.Contains(tomlStr, want) {
 					t.Fatalf("codex config.toml missing %q:\n%s", want, tomlStr)
 				}
 			}
-			rulesBytes, err := os.ReadFile(filepath.Join(profOn.WorkDir, "rules", "vortex-computer-use.rules"))
+			rulesBytes, err := os.ReadFile(filepath.Join(profOn.WorkDir, "rules", "kephal-computer-use.rules"))
 			if err != nil || !strings.Contains(string(rulesBytes), `decision = "forbidden"`) {
 				t.Fatalf("codex rules missing forbidden rule: err=%v body=%s", err, string(rulesBytes))
 			}
@@ -770,7 +770,7 @@ func TestMaterializeRegistersKephalMCPServers(t *testing.T) {
 			EnableWorkspaceMCP: true,
 			ComputerUseEnabled: true,
 			BrowserMCPEnabled:  true,
-			VortexExe:          "/usr/local/bin/kephal",
+			KephalExe:          "/usr/local/bin/kephal",
 			SkipTrustRPC:       true,
 		})
 		if err != nil {
@@ -790,7 +790,7 @@ func TestMaterializeRegistersKephalMCPServers(t *testing.T) {
 				t.Fatal(err)
 			}
 			tomlStr := string(tomlBytes)
-			for _, want := range []string{"[mcp_servers.kephal]", "[mcp_servers.kephal_computer]", "[mcp_servers.kephal_browser]", `env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]`, `"mcp"`} {
+			for _, want := range []string{"[mcp_servers.kephal]", "[mcp_servers.kephal_computer]", "[mcp_servers.kephal_browser]", `env_vars = ["KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID"]`, `"mcp"`} {
 				if !strings.Contains(tomlStr, want) {
 					t.Fatalf("codex config.toml missing %q:\n%s", want, tomlStr)
 				}
@@ -905,15 +905,15 @@ func TestAGYMaterializeZeroIntrusionAndWindowsHookQuoting(t *testing.T) {
 		EnableWorkspaceMCP: true,
 		ComputerUseEnabled: true,
 		EnableDesktopGuard: true,
-		VortexExe:          filepath.Join(tmp, "vortex.exe"),
+		KephalExe:          filepath.Join(tmp, "kephal.exe"),
 		SkipTrustRPC:       true,
 	})
 	if err != nil {
 		t.Fatalf("AGY Materialize: %v", err)
 	}
-	// Host standalone conversation MUST NOT appear in Vortex's isolated AGY conversations dir.
+	// Host standalone conversation MUST NOT appear in Kephal's isolated AGY conversations dir.
 	if _, err := os.Stat(filepath.Join(prof.WorkDir, "antigravity-cli", "conversations", "standalone-conv.db")); !os.IsNotExist(err) {
-		t.Fatalf("expected AGY conversations isolated inside Vortex dataDir (not linked to host ~/.gemini), err=%v", err)
+		t.Fatalf("expected AGY conversations isolated inside Kephal dataDir (not linked to host ~/.gemini), err=%v", err)
 	}
 	// Login token MUST be reused.
 	if _, err := os.Lstat(filepath.Join(prof.WorkDir, "antigravity-cli", "antigravity-oauth-token")); err != nil {
@@ -923,7 +923,7 @@ func TestAGYMaterializeZeroIntrusionAndWindowsHookQuoting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read agy hooks.json: %v", err)
 	}
-	if runtime.GOOS == "windows" && strings.Contains(string(hooksBytes), "'"+filepath.Join(tmp, "vortex.exe")+"'") {
+	if runtime.GOOS == "windows" && strings.Contains(string(hooksBytes), "'"+filepath.Join(tmp, "kephal.exe")+"'") {
 		t.Fatalf("Windows hooks.json must not single-quote executable for cmd /c:\n%s", string(hooksBytes))
 	}
 	// Verify Unmanaged (CleanStartup=false) STILL stays isolated inside dataDir while exposing built-in MCP servers for ACP fallback
@@ -938,7 +938,7 @@ func TestAGYMaterializeZeroIntrusionAndWindowsHookQuoting(t *testing.T) {
 		Settings:           offSettings,
 		EnableWorkspaceMCP: true,
 		ComputerUseEnabled: true,
-		VortexExe:          filepath.Join(tmp, "vortex.exe"),
+		KephalExe:          filepath.Join(tmp, "kephal.exe"),
 		SkipTrustRPC:       true,
 	})
 	if err != nil {
@@ -952,7 +952,7 @@ func TestAGYMaterializeZeroIntrusionAndWindowsHookQuoting(t *testing.T) {
 	}
 }
 
-func TestAGYMaterializeMigratesLegacyStagedConversationsIntoVortexStateWithoutTouchingHost(t *testing.T) {
+func TestAGYMaterializeMigratesLegacyStagedConversationsIntoKephalStateWithoutTouchingHost(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	dataDir := filepath.Join(tmp, "data")
@@ -990,10 +990,10 @@ func TestAGYMaterializeMigratesLegacyStagedConversationsIntoVortexStateWithoutTo
 		t.Fatal(err)
 	}
 	newerTime := time.Now().Add(-10 * time.Minute)
-	if err := os.WriteFile(filepath.Join(stagedConvs, "vortex-legacy.db"), []byte("vortex-db-bytes"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(stagedConvs, "kephal-legacy.db"), []byte("kephal-db-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chtimes(filepath.Join(stagedConvs, "vortex-legacy.db"), newerTime, newerTime)
+	_ = os.Chtimes(filepath.Join(stagedConvs, "kephal-legacy.db"), newerTime, newerTime)
 	// Also plant a legacy outgoing symlink to host brain & jetski_state.pbtxt to verify safe detachment.
 	_ = ensureSymlink(filepath.Join(realAppData, "jetski_state.pbtxt"), filepath.Join(stagedAppData, "jetski_state.pbtxt"))
 
@@ -1009,18 +1009,18 @@ func TestAGYMaterializeMigratesLegacyStagedConversationsIntoVortexStateWithoutTo
 		t.Fatalf("AGY Materialize with legacy staged dirs: %v", err)
 	}
 
-	// Verify Vortex-local conversations migrated into dataDir/runtime-profiles/agy/state/conversations.
+	// Verify Kephal-local conversations migrated into dataDir/runtime-profiles/agy/state/conversations.
 	stateConvs := filepath.Join(dataDir, "runtime-profiles", "agy", "state", "conversations")
-	if raw, err := os.ReadFile(filepath.Join(stateConvs, "vortex-legacy.db")); err != nil || string(raw) != "vortex-db-bytes" {
-		t.Fatalf("expected legacy Vortex conversation migrated into Vortex state dir, err=%v body=%q", err, string(raw))
+	if raw, err := os.ReadFile(filepath.Join(stateConvs, "kephal-legacy.db")); err != nil || string(raw) != "kephal-db-bytes" {
+		t.Fatalf("expected legacy Kephal conversation migrated into Kephal state dir, err=%v body=%q", err, string(raw))
 	}
 	// Verify legacy jetski_state.pbtxt symlink was detached.
 	if _, err := os.Lstat(filepath.Join(prof.WorkDir, "antigravity-cli", "jetski_state.pbtxt")); !os.IsNotExist(err) {
 		t.Fatalf("expected legacy host jetski_state.pbtxt symlink detached, err=%v", err)
 	}
 	// Verify host ~/.gemini/antigravity-cli/conversations was NEVER written to!
-	if _, err := os.Stat(filepath.Join(realConvs, "vortex-legacy.db")); !os.IsNotExist(err) {
-		t.Fatalf("Vortex must NEVER migrate or write files into host ~/.gemini/antigravity-cli/conversations")
+	if _, err := os.Stat(filepath.Join(realConvs, "kephal-legacy.db")); !os.IsNotExist(err) {
+		t.Fatalf("Kephal must NEVER migrate or write files into host ~/.gemini/antigravity-cli/conversations")
 	}
 	if raw, err := os.ReadFile(hostSentinel); err != nil || string(raw) != "host-untouched" {
 		t.Fatalf("host sentinel modified: err=%v body=%q", err, string(raw))
@@ -1065,7 +1065,7 @@ func TestMaterializeZeroIntrusionCreatesNothingInHostAgentDirsAndEphemeral(t *te
 			Settings:           domain.DefaultExtensionSettings(),
 			EnableWorkspaceMCP: true,
 			EnableDesktopGuard: true,
-			VortexExe:          "/usr/local/bin/vortex",
+			KephalExe:          "/usr/local/bin/kephal",
 			SkipTrustRPC:       true,
 		}); err != nil {
 			t.Fatalf("Materialize %s: %v", rt, err)
@@ -1140,7 +1140,7 @@ func TestMaterializeInteractiveCLIZeroIntrusionAcrossRuntimes(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(wantCodexCLI, "auth.json")); err != nil {
 		t.Fatalf("expected Codex CLI profile to link auth.json: %v", err)
 	}
-	if cfgBytes, err := os.ReadFile(filepath.Join(wantCodexCLI, "config.toml")); err != nil || strings.Contains(string(cfgBytes), "[mcp_servers.kephal]") || strings.Contains(string(cfgBytes), "[mcp_servers.vortex]") {
+	if cfgBytes, err := os.ReadFile(filepath.Join(wantCodexCLI, "config.toml")); err != nil || strings.Contains(string(cfgBytes), "[mcp_servers.kephal]") || strings.Contains(string(cfgBytes), "[mcp_servers.kephal]") {
 		t.Fatalf("expected Codex CLI config.toml without the GUI-only workspace MCP, err=%v body=%s", err, string(cfgBytes))
 	}
 

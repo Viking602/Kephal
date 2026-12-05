@@ -371,7 +371,7 @@ func BuildPlainShellCommand(cfg domain.CLITerminalConfig) []string {
 	return args
 }
 
-// AgentLaunchSpec carries Vortex-managed runtime executable, isolation flags,
+// AgentLaunchSpec carries Kephal-managed runtime executable, isolation flags,
 // and scoped non-secret environment overrides applied when launching an interactive
 // Agent CLI tab so CLI mode stays strictly zero-intrusive across Built-in, Tern,
 // and External terminals.
@@ -1078,7 +1078,7 @@ func ResolveTernBinary(customPath string) string {
 	if p := resolveCandidate(customPath); p != "" {
 		return p
 	}
-	if env := strings.TrimSpace(os.Getenv("VORTEX_TERN")); env != "" {
+	if env := strings.TrimSpace(os.Getenv("KEPHAL_TERN")); env != "" {
 		if p := resolveCandidate(env); p != "" {
 			return p
 		}
@@ -1124,7 +1124,7 @@ func BuildLaunchPreview(cfg domain.CLITerminalConfig) string {
 		if bin == "" {
 			bin = "tern"
 		}
-		return fmt.Sprintf("TERN_CONFIG_DIR(shell=%s) %s new tab vortex-agents --cwd <cwd>", sh.Path, filepath.Base(bin))
+		return fmt.Sprintf("TERN_CONFIG_DIR(shell=%s) %s new tab kephal-agents --cwd <cwd>", sh.Path, filepath.Base(bin))
 	case domain.CLITermHostWT:
 		return fmt.Sprintf("wt.exe -w 0 new-tab -d <cwd> -- %s", sh.Path)
 	case domain.CLITermHostWezTerm:

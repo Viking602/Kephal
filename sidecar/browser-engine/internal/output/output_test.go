@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/wire"
 )
 
 func TestHubAsyncOrderedBurstAndRemove(t *testing.T) {

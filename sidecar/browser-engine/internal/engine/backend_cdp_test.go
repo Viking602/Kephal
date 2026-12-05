@@ -3,7 +3,7 @@ package engine
 import (
 	"testing"
 
-	"vortex-browser-engine/internal/shm"
+	"kephal-browser-engine/internal/shm"
 )
 
 func TestCDPScreencastRejectsLateDecodedFrames(t *testing.T) {

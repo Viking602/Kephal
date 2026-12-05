@@ -42,7 +42,7 @@ func newWindowlessInfo() WindowInfo {
 
 func makeMainArgs(args []string) (MainArgs, *runtime.Pinner) {
 	if len(args) == 0 {
-		args = []string{"vortex-browser-engine"}
+		args = []string{"kephal-browser-engine"}
 	}
 	var p runtime.Pinner
 	ptrs := make([]uintptr, len(args)+1)

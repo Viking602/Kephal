@@ -2,7 +2,7 @@ package browser
 
 import "encoding/json"
 
-// EngineRevision pins the wire protocol version shared between Vortex Go and
+// EngineRevision pins the wire protocol version shared between Kephal Go and
 // the standalone Go OSR sidecar (`sidecar/browser-engine`).
 const EngineRevision = 1
 
@@ -143,7 +143,7 @@ type DownloadFile struct {
 	SourceURL string        `json:"source_url,omitempty"`
 }
 
-// HostMsg is a line-delimited JSON command sent from Vortex (Daemon or GUI) to the CEF sidecar.
+// HostMsg is a line-delimited JSON command sent from Kephal (Daemon or GUI) to the CEF sidecar.
 type HostMsg struct {
 	Type string `json:"type"`
 

@@ -32,7 +32,7 @@ func SharedHookKey(origin domain.ExtensionOrigin, id string) string {
 	return "shared-hook:" + s
 }
 
-// ManagedHookKey returns the canonical key for a Vortex-managed hook.
+// ManagedHookKey returns the canonical key for a Kephal-managed hook.
 func ManagedHookKey(id string) string {
 	return "managed-hook:" + strings.ToLower(strings.TrimSpace(id))
 }
@@ -102,7 +102,7 @@ func ParseHooksJSON(raw []byte, origin domain.ExtensionOrigin, sourcePath, plugi
 				}
 				id := Slugify(fmt.Sprintf("%s-%s-%d", baseName, ev, seq))
 				mode := domain.HookModeNative
-				if origin == domain.OriginSharedAgents || origin == domain.OriginProjectAgents || origin == domain.OriginVortex {
+				if origin == domain.OriginSharedAgents || origin == domain.OriginProjectAgents || origin == domain.OriginKephal {
 					mode = domain.HookModeUnified
 				}
 				out = append(out, domain.HookConfig{
@@ -171,8 +171,8 @@ func ParseHooksJSON(raw []byte, origin domain.ExtensionOrigin, sourcePath, plugi
 	return out
 }
 
-// DiscoverVisibleHooks discovers all lifecycle hooks visible and manageable in Vortex:
-// project .agents/hooks.json, global ~/.agents/hooks.json, and Vortex-managed hooks.
+// DiscoverVisibleHooks discovers all lifecycle hooks visible and manageable in Kephal:
+// project .agents/hooks.json, global ~/.agents/hooks.json, and Kephal-managed hooks.
 func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree string) []domain.HookItem {
 	var out []domain.HookItem
 	seenKey := make(map[string]struct{})
@@ -283,8 +283,8 @@ func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCand
 	return out
 }
 
-// RunHookShim is the entrypoint for `vortex hook-shim --runtime <rt> --event <ev> [--id <id>] [--cwd <dir>] [--timeout <sec>] -- <shellCmd>`.
-// It normalizes Claude Code, Codex, and AGY hook stdin JSON into uniform VORTEX_*
+// RunHookShim is the entrypoint for `kephal hook-shim --runtime <rt> --event <ev> [--id <id>] [--cwd <dir>] [--timeout <sec>] -- <shellCmd>`.
+// It normalizes Claude Code, Codex, and AGY hook stdin JSON into uniform KEPHAL_*
 // environment variables and translates universal exit codes (0=allow, 2=block with
 // stderr/stdout reason) into the exact protocol expected by the target CLI!
 func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeoutSec int, shellCmd string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -320,12 +320,12 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	cmd.Env = agent.BuildEnv(os.Environ(), nil, []domain.EnvVar{
-		{Key: "VORTEX_RUNTIME", Value: rt},
-		{Key: "VORTEX_HOOK_EVENT", Value: string(ev)},
-		{Key: "VORTEX_HOOK_ID", Value: hookID},
-		{Key: "VORTEX_TOOL_NAME", Value: toolName},
-		{Key: "VORTEX_CWD", Value: effectiveCwd},
-		{Key: "VORTEX_PAYLOAD_JSON", Value: strings.TrimSpace(string(rawInput))},
+		{Key: "KEPHAL_RUNTIME", Value: rt},
+		{Key: "KEPHAL_HOOK_EVENT", Value: string(ev)},
+		{Key: "KEPHAL_HOOK_ID", Value: hookID},
+		{Key: "KEPHAL_TOOL_NAME", Value: toolName},
+		{Key: "KEPHAL_CWD", Value: effectiveCwd},
+		{Key: "KEPHAL_PAYLOAD_JSON", Value: strings.TrimSpace(string(rawInput))},
 	})
 	platform.Hide(cmd)
 
@@ -476,7 +476,7 @@ func TestHookWithManager(ctx context.Context, mgr *pluginjs.Manager, raw domain.
 		"hook_event_name": string(hk.Event),
 		"hookEventName":   string(hk.Event),
 		"tool_name":       "Bash",
-		"toolCall":        map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "echo vortex-hook-test"}},
+		"toolCall":        map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "echo kephal-hook-test"}},
 		"cwd":             worktree,
 		"dry_run":         true,
 	})

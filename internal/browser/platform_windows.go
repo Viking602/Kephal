@@ -12,10 +12,8 @@ import (
 )
 
 const (
-	EngineBundleName       = "Kephal Browser Engine"
-	LegacyEngineBundleName = "Vortex Browser Engine"
-	EngineBinRel           = "kephal-browser-engine.exe"
-	LegacyEngineBinRel     = "vortex-browser-engine.exe"
+	EngineBundleName = "Kephal Browser Engine"
+	EngineBinRel     = "kephal-browser-engine.exe"
 )
 
 // EngineSocketPath returns the per-dataDir private AF_UNIX socket path for the browser engine.

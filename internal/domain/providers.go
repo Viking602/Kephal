@@ -795,7 +795,7 @@ func SuggestProviderSlug(name, baseURL string) string {
 }
 
 // CustomModelQualifiedID returns the unambiguous `<providerID>/<modelID>` identifier
-// used in Vortex's model picker and thread model selection.
+// used in Kephal's model picker and thread model selection.
 func CustomModelQualifiedID(providerID, modelID string) string {
 	pid := SanitizeProviderSlug(providerID)
 	mid := strings.TrimSpace(modelID)
@@ -815,7 +815,7 @@ func CodexProviderConfigKey(providerID string) (configKey, envVar string) {
 	if slug == "" {
 		slug = "custom"
 	}
-	return "vortex_" + slug, "VORTEX_PROVIDER_" + strings.ToUpper(slug) + "_API_KEY"
+	return "kephal_" + slug, "KEPHAL_PROVIDER_" + strings.ToUpper(slug) + "_API_KEY"
 }
 
 // ResolveCustomModel looks up a thread/config model ID against enabled user-configured
@@ -861,7 +861,7 @@ func ResolveCustomModel(providers []CustomModelProvider, rt, rawModel string) (C
 	return provider, model, found
 }
 
-// ToModelInfo converts a CustomModelEntry under provider p into a Vortex ModelInfo.
+// ToModelInfo converts a CustomModelEntry under provider p into a Kephal ModelInfo.
 func (m CustomModelEntry) ToModelInfo(p CustomModelProvider, rt string) ModelInfo {
 	qid := CustomModelQualifiedID(p.ID, m.ID)
 	name := strings.TrimSpace(m.Name)

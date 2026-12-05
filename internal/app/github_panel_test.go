@@ -42,7 +42,7 @@ func withFakeGH(t *testing.T, slug, branch string, run func(ctx context.Context,
 
 func TestGitHubPRListAndCurrentBranchPinning(t *testing.T) {
 	a := &App{}
-	withFakeGH(t, "acme/vortex", "feat/pr-dock", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+	withFakeGH(t, "acme/kephal", "feat/pr-dock", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
 		if len(args) < 2 || args[0] != "pr" || args[1] != "list" {
 			t.Fatalf("unexpected gh args: %v", args)
 		}
@@ -55,7 +55,7 @@ func TestGitHubPRListAndCurrentBranchPinning(t *testing.T) {
 				"author": {"login": "alice"},
 				"headRefName": "fix/other",
 				"baseRefName": "main",
-				"url": "https://github.com/acme/vortex/pull/10",
+				"url": "https://github.com/acme/kephal/pull/10",
 				"additions": 12,
 				"deletions": 3,
 				"changedFiles": 1,
@@ -76,7 +76,7 @@ func TestGitHubPRListAndCurrentBranchPinning(t *testing.T) {
 				"author": {"login": "bob"},
 				"headRefName": "feat/pr-dock",
 				"baseRefName": "main",
-				"url": "https://github.com/acme/vortex/pull/42",
+				"url": "https://github.com/acme/kephal/pull/42",
 				"additions": 320,
 				"deletions": 40,
 				"changedFiles": 6,
@@ -94,14 +94,14 @@ func TestGitHubPRListAndCurrentBranchPinning(t *testing.T) {
 	})
 
 	raw, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.list", GitHubListParams{
-		Repo:  "acme/vortex",
+		Repo:  "acme/kephal",
 		State: "open",
 	}))
 	if err != nil {
 		t.Fatalf("github.pr.list failed: %v", err)
 	}
 	res := raw.(GitHubPRListResult)
-	if !res.GHAvailable || !res.GHAuthenticated || res.RepoSlug != "acme/vortex" {
+	if !res.GHAvailable || !res.GHAuthenticated || res.RepoSlug != "acme/kephal" {
 		t.Fatalf("unexpected header state: %+v", res)
 	}
 	if len(res.PRs) != 2 {
@@ -121,7 +121,7 @@ func TestGitHubPRListAndCurrentBranchPinning(t *testing.T) {
 
 func TestGitHubPRDetailGraphQLParsing(t *testing.T) {
 	a := &App{}
-	withFakeGH(t, "acme/vortex", "feat/pr-dock", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+	withFakeGH(t, "acme/kephal", "feat/pr-dock", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
 		if len(args) < 2 || args[0] != "api" || args[1] != "graphql" {
 			t.Fatalf("expected graphql call, got %v", args)
 		}
@@ -134,7 +134,7 @@ func TestGitHubPRDetailGraphQLParsing(t *testing.T) {
 						"body": "## Summary\n- Adds PR panel\n- Adds **Markdown** preview",
 						"state": "OPEN",
 						"isDraft": false,
-						"url": "https://github.com/acme/vortex/pull/42",
+						"url": "https://github.com/acme/kephal/pull/42",
 						"additions": 210,
 						"deletions": 15,
 						"changedFiles": 3,
@@ -179,14 +179,14 @@ func TestGitHubPRDetailGraphQLParsing(t *testing.T) {
 											"name": "build",
 											"status": "COMPLETED",
 											"conclusion": "SUCCESS",
-											"detailsUrl": "https://github.com/acme/vortex/actions/runs/99901/job/1"
+											"detailsUrl": "https://github.com/acme/kephal/actions/runs/99901/job/1"
 										},
 										{
 											"__typename": "CheckRun",
 											"name": "go-test",
 											"status": "COMPLETED",
 											"conclusion": "FAILURE",
-											"detailsUrl": "https://github.com/acme/vortex/actions/runs/99902/job/2",
+											"detailsUrl": "https://github.com/acme/kephal/actions/runs/99902/job/2",
 											"title": "TestWorkspace failed",
 											"summary": "expected true, got false",
 											"checkSuite": {"workflowRun": {"databaseId": 99902, "workflow": {"name": "CI"}}}
@@ -208,7 +208,7 @@ func TestGitHubPRDetailGraphQLParsing(t *testing.T) {
 	})
 
 	raw, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.detail", GitHubDetailParams{
-		Repo:   "acme/vortex",
+		Repo:   "acme/kephal",
 		Number: 42,
 	}))
 	if err != nil {
@@ -243,11 +243,11 @@ func TestGitHubPRDetailGraphQLParsing(t *testing.T) {
 func TestGitHubPRMutationsAndCheckLog(t *testing.T) {
 	a := &App{}
 	var seenCalls [][]string
-	withFakeGH(t, "acme/vortex", "feat/pr-dock", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+	withFakeGH(t, "acme/kephal", "feat/pr-dock", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
 		seenCalls = append(seenCalls, append([]string(nil), args...))
 		switch {
 		case len(args) >= 2 && args[0] == "pr" && args[1] == "create":
-			return []byte("https://github.com/acme/vortex/pull/77\n"), "", nil
+			return []byte("https://github.com/acme/kephal/pull/77\n"), "", nil
 		case len(args) >= 2 && args[0] == "run" && args[1] == "view":
 			return []byte(strings.Repeat("FAIL: TestFoo\n", 1200)), "", nil
 		default:
@@ -257,37 +257,37 @@ func TestGitHubPRMutationsAndCheckLog(t *testing.T) {
 
 	// 1. General comment
 	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.comment", GitHubCommentParams{
-		Repo: "acme/vortex", Number: 42, Body: "Fixed!",
+		Repo: "acme/kephal", Number: 42, Body: "Fixed!",
 	})); err != nil {
 		t.Fatalf("pr comment failed: %v", err)
 	}
 	// 2. Inline review thread reply
 	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.comment", GitHubCommentParams{
-		Repo: "acme/vortex", Number: 42, Body: "Done in latest commit", ReplyThreadID: "PRRT_1",
+		Repo: "acme/kephal", Number: 42, Body: "Done in latest commit", ReplyThreadID: "PRRT_1",
 	})); err != nil {
 		t.Fatalf("pr thread reply failed: %v", err)
 	}
 	// 3. Resolve thread
 	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.resolve_thread", GitHubResolveThreadParams{
-		Repo: "acme/vortex", ReviewThreadID: "PRRT_1", Resolve: true,
+		Repo: "acme/kephal", ReviewThreadID: "PRRT_1", Resolve: true,
 	})); err != nil {
 		t.Fatalf("resolve thread failed: %v", err)
 	}
 	// 4. Approve review
 	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.review", GitHubReviewParams{
-		Repo: "acme/vortex", Number: 42, Event: "APPROVE", Body: "LGTM",
+		Repo: "acme/kephal", Number: 42, Event: "APPROVE", Body: "LGTM",
 	})); err != nil {
 		t.Fatalf("review approve failed: %v", err)
 	}
 	// 5. Squash merge + delete branch
 	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.merge", GitHubMergeParams{
-		Repo: "acme/vortex", Number: 42, Method: "squash", DeleteBranch: true,
+		Repo: "acme/kephal", Number: 42, Method: "squash", DeleteBranch: true,
 	})); err != nil {
 		t.Fatalf("pr merge failed: %v", err)
 	}
 	// 6. Create PR
 	createdRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.create", GitHubPRCreateParams{
-		Repo: "acme/vortex", Title: "New feature", Body: "Details", Base: "main", Draft: true,
+		Repo: "acme/kephal", Title: "New feature", Body: "Details", Base: "main", Draft: true,
 	}))
 	if err != nil {
 		t.Fatalf("pr create failed: %v", err)
@@ -298,7 +298,7 @@ func TestGitHubPRMutationsAndCheckLog(t *testing.T) {
 	}
 	// 7. Check log with truncation
 	logRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.check_log", GitHubCheckLogParams{
-		Repo: "acme/vortex", DetailsURL: "https://github.com/acme/vortex/actions/runs/99902/job/2", CheckName: "go-test",
+		Repo: "acme/kephal", DetailsURL: "https://github.com/acme/kephal/actions/runs/99902/job/2", CheckName: "go-test",
 	}))
 	if err != nil {
 		t.Fatalf("pr check log failed: %v", err)
@@ -317,16 +317,16 @@ func TestGitHubPRMutationsAndCheckLog(t *testing.T) {
 
 func TestGitHubIssuesListDetailCommentAndState(t *testing.T) {
 	a := &App{}
-	withFakeGH(t, "acme/vortex", "main", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+	withFakeGH(t, "acme/kephal", "main", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
 		switch {
 		case len(args) >= 2 && args[0] == "issue" && args[1] == "list":
 			return []byte(`[
-				{"number": 7, "title": "Markdown preview support", "state": "OPEN", "author": {"login": "alice"}, "url": "https://github.com/acme/vortex/issues/7", "labels": [{"name": "feature"}], "assignees": [{"login": "bob"}], "comments": [{"id": "1"}]}
+				{"number": 7, "title": "Markdown preview support", "state": "OPEN", "author": {"login": "alice"}, "url": "https://github.com/acme/kephal/issues/7", "labels": [{"name": "feature"}], "assignees": [{"login": "bob"}], "comments": [{"id": "1"}]}
 			]`), "", nil
 		case len(args) >= 2 && args[0] == "issue" && args[1] == "view":
 			return []byte(`{
 				"number": 7, "title": "Markdown preview support", "body": "# Need preview\nRender tables and code.", "state": "OPEN",
-				"author": {"login": "alice"}, "url": "https://github.com/acme/vortex/issues/7",
+				"author": {"login": "alice"}, "url": "https://github.com/acme/kephal/issues/7",
 				"labels": [{"name": "feature"}], "assignees": [{"login": "bob"}], "milestone": {"title": "v1.2"},
 				"comments": [{"id": "IC_7", "author": {"login": "bob"}, "body": "Working on it!"}]
 			}`), "", nil
@@ -337,7 +337,7 @@ func TestGitHubIssuesListDetailCommentAndState(t *testing.T) {
 		}
 	})
 
-	listRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.list", GitHubListParams{Repo: "acme/vortex"}))
+	listRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.list", GitHubListParams{Repo: "acme/kephal"}))
 	if err != nil {
 		t.Fatalf("issue list failed: %v", err)
 	}
@@ -346,7 +346,7 @@ func TestGitHubIssuesListDetailCommentAndState(t *testing.T) {
 		t.Fatalf("unexpected issue list: %+v", list)
 	}
 
-	detRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.detail", GitHubDetailParams{Repo: "acme/vortex", Number: 7}))
+	detRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.detail", GitHubDetailParams{Repo: "acme/kephal", Number: 7}))
 	if err != nil {
 		t.Fatalf("issue detail failed: %v", err)
 	}
@@ -355,10 +355,10 @@ func TestGitHubIssuesListDetailCommentAndState(t *testing.T) {
 		t.Fatalf("unexpected issue detail: %+v", det)
 	}
 
-	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.comment", GitHubCommentParams{Repo: "acme/vortex", Number: 7, Body: "Shipped!"})); err != nil {
+	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.comment", GitHubCommentParams{Repo: "acme/kephal", Number: 7, Body: "Shipped!"})); err != nil {
 		t.Fatalf("issue comment failed: %v", err)
 	}
-	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.state", GitHubIssueStateParams{Repo: "acme/vortex", Number: 7, Action: "close"})); err != nil {
+	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.state", GitHubIssueStateParams{Repo: "acme/kephal", Number: 7, Action: "close"})); err != nil {
 		t.Fatalf("issue close failed: %v", err)
 	}
 }
@@ -371,9 +371,9 @@ func TestGitHubPRListMissingGHGraceful(t *testing.T) {
 		gitDetectFn = origGit
 	})
 	ghResolveBinFn = func() string { return "" }
-	gitDetectFn = func(dir string) (string, string) { return "acme/vortex", "main" }
+	gitDetectFn = func(dir string) (string, string) { return "acme/kephal", "main" }
 
-	raw, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.list", GitHubListParams{Repo: "acme/vortex"}))
+	raw, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.list", GitHubListParams{Repo: "acme/kephal"}))
 	if err != nil {
 		t.Fatalf("missing gh should return structured result, not hard error: %v", err)
 	}
@@ -407,7 +407,7 @@ func TestGitHubPRReviewReplyUsesStdinJSONForAtMention(t *testing.T) {
 		gitDetectFn = origGit
 	})
 	ghResolveBinFn = func() string { return "/opt/homebrew/bin/gh" }
-	gitDetectFn = func(dir string) (string, string) { return "acme/vortex", "main" }
+	gitDetectFn = func(dir string) (string, string) { return "acme/kephal", "main" }
 
 	var gotArgs []string
 	var gotStdin []byte
@@ -419,7 +419,7 @@ func TestGitHubPRReviewReplyUsesStdinJSONForAtMention(t *testing.T) {
 
 	replyBody := "@/etc/passwd and @alice please review"
 	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.pr.comment", GitHubCommentParams{
-		Repo:          "acme/vortex",
+		Repo:          "acme/kephal",
 		Number:        2,
 		Body:          replyBody,
 		ReplyThreadID: "PRRT_99",

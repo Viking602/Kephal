@@ -35,7 +35,7 @@ try {
     # Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName) for this edition
     # so Windows Explorer, Taskbar, and Task Manager display the app icon and group processes.
     $rsrcScript = Join-Path $PSScriptRoot 'gen-windows-rsrc.ps1'
-    $sysoPath = Join-Path $source 'cmd\vortex\resource_windows_amd64.syso'
+    $sysoPath = Join-Path $source 'cmd\kephal\resource_windows_amd64.syso'
     if ($Dev) {
         & $rsrcScript -Dev -OutPath $sysoPath
     } else {
@@ -44,7 +44,7 @@ try {
 
     # Build the unified binary (GUI + in-process daemon + merged pure-Go CEF 158 browser-engine).
     try {
-        go build -trimpath -tags $buildTags -ldflags="-H windowsgui" -o (Join-Path $stage $exeName) ./cmd/vortex
+        go build -trimpath -tags $buildTags -ldflags="-H windowsgui" -o (Join-Path $stage $exeName) ./cmd/kephal
         if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
     } finally {
         if ($Dev) {
@@ -53,7 +53,7 @@ try {
         }
     }
 
-    $entries = go list -tags $buildTags -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/vortex
+    $entries = go list -tags $buildTags -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/kephal
     if ($LASTEXITCODE -ne 0) { throw 'Could not list linked Go modules' }
     $dependencies = foreach ($entry in ($entries | Where-Object { $_ } | Sort-Object -Unique)) {
         $module, $version, $location = $entry -split '\|', 3

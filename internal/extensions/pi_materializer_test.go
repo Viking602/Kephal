@@ -56,7 +56,7 @@ func TestPiMaterializerZeroIntrusionIsolation(t *testing.T) {
 		Settings:           settings,
 		EnableWorkspaceMCP: true,
 		EnableDesktopGuard: true,
-		VortexExe:          "/usr/local/bin/vortex",
+		KephalExe:          "/usr/local/bin/kephal",
 	})
 	if err != nil {
 		t.Fatalf("Materialize(pi) failed: %v", err)
@@ -68,9 +68,9 @@ func TestPiMaterializerZeroIntrusionIsolation(t *testing.T) {
 		t.Fatalf("expected staged WorkDir inside dataDir, got %q", prof.WorkDir)
 	}
 
-	// Verify CLI flags enforce clean isolation + builtin:mcp + vortex-bridge.mjs + staged skills.
+	// Verify CLI flags enforce clean isolation + builtin:mcp + kephal-bridge.mjs + staged skills.
 	joined := strings.Join(prof.ExtraArgs, " ")
-	for _, want := range []string{"--agent-dir", "--session-dir", "--no-extensions", "--no-skills", "--no-approve", "-e builtin:mcp", "--skill", "vortex-bridge.mjs"} {
+	for _, want := range []string{"--agent-dir", "--session-dir", "--no-extensions", "--no-skills", "--no-approve", "-e builtin:mcp", "--skill", "kephal-bridge.mjs"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing expected Pi CLI flag %q in %v", want, prof.ExtraArgs)
 		}
@@ -105,12 +105,12 @@ func TestPiMaterializerZeroIntrusionIsolation(t *testing.T) {
 	}
 
 	// Verify staged bridge JS contains desktop input guard hook.
-	bridgeRaw, err := os.ReadFile(filepath.Join(prof.WorkDir, "vortex-bridge.mjs"))
+	bridgeRaw, err := os.ReadFile(filepath.Join(prof.WorkDir, "kephal-bridge.mjs"))
 	if err != nil {
-		t.Fatalf("read vortex-bridge.mjs: %v", err)
+		t.Fatalf("read kephal-bridge.mjs: %v", err)
 	}
-	if !strings.Contains(string(bridgeRaw), "guard-desktop-input") || !strings.Contains(string(bridgeRaw), "VORTEX_PI_PERMISSION_MODE") {
-		t.Fatalf("unexpected vortex-bridge.mjs contents")
+	if !strings.Contains(string(bridgeRaw), "guard-desktop-input") || !strings.Contains(string(bridgeRaw), "KEPHAL_PI_PERMISSION_MODE") {
+		t.Fatalf("unexpected kephal-bridge.mjs contents")
 	}
 
 	// Verify ephemeral isolation works cleanly and stays inside dataDir.
@@ -181,7 +181,7 @@ func TestCustomProvidersMaterializeForPiAndCodex(t *testing.T) {
 		},
 	}
 
-	// 1. Materialize Codex: should emit [model_providers.vortex_openrouter] + env key, and exclude Google Gemini.
+	// 1. Materialize Codex: should emit [model_providers.kephal_openrouter] + env key, and exclude Google Gemini.
 	codexProf, _, err := Materialize(MaterializeOptions{
 		DataDir:        dataDir,
 		HomeDir:        home,
@@ -201,26 +201,26 @@ func TestCustomProvidersMaterializeForPiAndCodex(t *testing.T) {
 	}
 	tomlStr := string(tomlRaw)
 	for _, want := range []string{
-		"[model_providers.vortex_openrouter]",
+		"[model_providers.kephal_openrouter]",
 		`base_url = "https://openrouter.ai/api/v1"`,
-		`env_key = "VORTEX_PROVIDER_OPENROUTER_API_KEY"`,
+		`env_key = "KEPHAL_PROVIDER_OPENROUTER_API_KEY"`,
 		`wire_api = "chat"`,
 	} {
 		if !strings.Contains(tomlStr, want) {
 			t.Fatalf("expected %q in codex config.toml:\n%s", want, tomlStr)
 		}
 	}
-	if strings.Contains(tomlStr, "vortex_google") {
+	if strings.Contains(tomlStr, "kephal_google") {
 		t.Fatalf("non-OpenAI Google Gemini provider leaked into codex config.toml:\n%s", tomlStr)
 	}
 	foundEnv := false
 	for _, kv := range codexProf.Env {
-		if kv.Key == "VORTEX_PROVIDER_OPENROUTER_API_KEY" && kv.Value == "sk-or-test" {
+		if kv.Key == "KEPHAL_PROVIDER_OPENROUTER_API_KEY" && kv.Value == "sk-or-test" {
 			foundEnv = true
 		}
 	}
 	if !foundEnv {
-		t.Fatalf("expected VORTEX_PROVIDER_OPENROUTER_API_KEY in codex profile env, got %+v", codexProf.Env)
+		t.Fatalf("expected KEPHAL_PROVIDER_OPENROUTER_API_KEY in codex profile env, got %+v", codexProf.Env)
 	}
 
 	// 2. Materialize Pi: should bridge Codex auth/models AND include both OpenRouter and Google Gemini.
@@ -318,13 +318,13 @@ func TestCustomProvidersMaterializeWithLocalProxy(t *testing.T) {
 	}
 	tomlStr := string(tomlRaw)
 	for _, want := range []string{
-		"[model_providers.vortex_deepseek]",
-		`base_url = "http://127.0.0.1:54321/_vortex/codex-chat/deepseek"`,
-		`env_key = "VORTEX_PROXY_TOKEN"`,
+		"[model_providers.kephal_deepseek]",
+		`base_url = "http://127.0.0.1:54321/_kephal/codex-chat/deepseek"`,
+		`env_key = "KEPHAL_PROXY_TOKEN"`,
 		`wire_api = "responses"`,
-		"[model_providers.vortex_openai_direct]",
+		"[model_providers.kephal_openai_direct]",
 		`base_url = "https://api.openai.com/v1"`,
-		`env_key = "VORTEX_PROVIDER_OPENAI_DIRECT_API_KEY"`,
+		`env_key = "KEPHAL_PROVIDER_OPENAI_DIRECT_API_KEY"`,
 	} {
 		if !strings.Contains(tomlStr, want) {
 			t.Fatalf("expected %q in proxied codex config.toml:\n%s", want, tomlStr)
@@ -335,12 +335,12 @@ func TestCustomProvidersMaterializeWithLocalProxy(t *testing.T) {
 	}
 	hasProxyEnv := false
 	for _, kv := range codexProf.Env {
-		if kv.Key == "VORTEX_PROXY_TOKEN" && kv.Value == "vtx_tok_local" {
+		if kv.Key == "KEPHAL_PROXY_TOKEN" && kv.Value == "vtx_tok_local" {
 			hasProxyEnv = true
 		}
 	}
 	if !hasProxyEnv {
-		t.Fatalf("expected VORTEX_PROXY_TOKEN in codex profile env, got %+v", codexProf.Env)
+		t.Fatalf("expected KEPHAL_PROXY_TOKEN in codex profile env, got %+v", codexProf.Env)
 	}
 
 	// 2. Pi with local proxy uses placeholder JWT (never copies real host token) and points openai-codex to local proxy.
@@ -371,7 +371,7 @@ func TestCustomProvidersMaterializeWithLocalProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(piModelsRaw), "http://127.0.0.1:54321/_vortex/pi-codex") {
+	if !strings.Contains(string(piModelsRaw), "http://127.0.0.1:54321/_kephal/pi-codex") {
 		t.Fatalf("expected proxied Pi models.json to route openai-codex through local loopback proxy:\n%s", piModelsRaw)
 	}
 }
@@ -393,7 +393,7 @@ func TestMagpieMaterializeCodexAndPi(t *testing.T) {
 		},
 	}).Clone()
 
-	// 1. Codex uses direct native Responses endpoint on Magpie (no /_vortex/codex-chat/ proxy) + magpie-codex token.
+	// 1. Codex uses direct native Responses endpoint on Magpie (no /_kephal/codex-chat/ proxy) + magpie-codex token.
 	codexProf, _, err := Materialize(MaterializeOptions{
 		DataDir:        dataDir,
 		HomeDir:        home,
@@ -415,26 +415,26 @@ func TestMagpieMaterializeCodexAndPi(t *testing.T) {
 	}
 	tomlStr := string(tomlRaw)
 	for _, want := range []string{
-		"[model_providers.vortex_magpie]",
+		"[model_providers.kephal_magpie]",
 		`base_url = "http://127.0.0.1:3425/v1"`,
 		`wire_api = "responses"`,
-		`env_key = "VORTEX_PROVIDER_MAGPIE_API_KEY"`,
+		`env_key = "KEPHAL_PROVIDER_MAGPIE_API_KEY"`,
 	} {
 		if !strings.Contains(tomlStr, want) {
 			t.Fatalf("expected %q in magpie codex config.toml:\n%s", want, tomlStr)
 		}
 	}
-	if strings.Contains(tomlStr, "/_vortex/codex-chat/") {
+	if strings.Contains(tomlStr, "/_kephal/codex-chat/") {
 		t.Fatalf("expected Magpie to bypass Chat<->Responses proxy bridge in Codex:\n%s", tomlStr)
 	}
 	var gotKey string
 	for _, kv := range codexProf.Env {
-		if kv.Key == "VORTEX_PROVIDER_MAGPIE_API_KEY" {
+		if kv.Key == "KEPHAL_PROVIDER_MAGPIE_API_KEY" {
 			gotKey = kv.Value
 		}
 	}
 	if gotKey != "magpie-codex" {
-		t.Fatalf("expected VORTEX_PROVIDER_MAGPIE_API_KEY=magpie-codex, got %q (env=%+v)", gotKey, codexProf.Env)
+		t.Fatalf("expected KEPHAL_PROVIDER_MAGPIE_API_KEY=magpie-codex, got %q (env=%+v)", gotKey, codexProf.Env)
 	}
 
 	// 2. Pi materializes Magpie with /v1, openai-responses, and magpie-pi token.
@@ -739,7 +739,7 @@ func TestPiBridgeExtensionBeforeProviderRequestServiceTier(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := t.TempDir()
-	bridgeFile := filepath.Join(tmp, "vortex-bridge.mjs")
+	bridgeFile := filepath.Join(tmp, "kephal-bridge.mjs")
 	tierFile := filepath.Join(tmp, "turn-tier.txt")
 	if err := os.WriteFile(bridgeFile, jsBytes, 0o600); err != nil {
 		t.Fatal(err)
@@ -751,7 +751,7 @@ import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const bridgePath = process.env.BRIDGE_PATH;
-const tierPath = process.env.VORTEX_PI_SERVICE_TIER_FILE;
+const tierPath = process.env.KEPHAL_PI_SERVICE_TIER_FILE;
 
 const handlers = new Map();
 const fakePi = {
@@ -810,7 +810,7 @@ assert.equal(out, undefined);
 	cmd := exec.Command(nodeExe, harness)
 	cmd.Env = append(os.Environ(),
 		"BRIDGE_PATH="+bridgeFile,
-		"VORTEX_PI_SERVICE_TIER_FILE="+tierFile,
+		"KEPHAL_PI_SERVICE_TIER_FILE="+tierFile,
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Pi bridge before_provider_request harness failed: %v\n%s", err, string(out))

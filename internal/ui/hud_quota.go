@@ -15,7 +15,7 @@ import (
 )
 
 // ============================================================================
-// GPU-Budgeted Motion Presets & Vector Cockpit Primitives (Vortex HUD)
+// GPU-Budgeted Motion Presets & Vector Cockpit Primitives (Kephal HUD)
 // ============================================================================
 
 const (
@@ -36,7 +36,7 @@ type arcGaugeColorState struct {
 	target      ui.Color
 }
 
-// cockpitArcGauge draws Vortex's signature open-bottom 270° instrument arc gauge
+// cockpitArcGauge draws Kephal's signature open-bottom 270° instrument arc gauge
 // (sweeping smoothly from -135° to +135° with a luminous end-cap node).
 // Supports both smooth mount-entrance sweep (bounded to 420ms) and live value transitions
 // via finite AnimateTo, dropping to 0 FPS (0% GPU) immediately upon settling.
@@ -188,7 +188,7 @@ func animatedFuelBar(c *ui.Context, key string, w, h, pct float32, delay time.Du
 	return el
 }
 
-// orbitalStatusNode paints Vortex's theme-adaptive Kubai Line task progress status glyph.
+// orbitalStatusNode paints Kephal's theme-adaptive Kubai Line task progress status glyph.
 // Active mode runs smooth vector animation (list-checks in headers, 8-spoke loader in compact tabs);
 // settled/idle modes render crisp static Kubai Line icons at strictly 0 FPS.
 func orbitalStatusNode(c *ui.Context, key string, size float32, active, done bool, p palette) ui.Element {

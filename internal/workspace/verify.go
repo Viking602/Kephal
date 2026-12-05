@@ -33,7 +33,7 @@ func checkCommand(cwd, text string) (*exec.Cmd, error) {
 		"$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
 		"$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" +
 		"$ProgressPreference = 'SilentlyContinue'\n$global:LASTEXITCODE = 0\n" + text +
-		"\n$vortexSucceeded = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $vortexSucceeded) { exit 1 }\nexit 0"
+		"\n$kephalSucceeded = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $kephalSucceeded) { exit 1 }\nexit 0"
 	units := utf16.Encode([]rune(script))
 	bytes := make([]byte, len(units)*2)
 	for i, u := range units {

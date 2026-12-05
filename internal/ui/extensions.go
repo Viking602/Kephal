@@ -690,7 +690,7 @@ func (s *desktop) saveMCPForm() {
 	cfg := domain.MCPServerConfig{
 		ID:      id,
 		Name:    strings.TrimSpace(s.ext.mcpName),
-		Origin:  domain.OriginVortex,
+		Origin:  domain.OriginKephal,
 		Enabled: true,
 	}
 	if cfg.Name == "" {

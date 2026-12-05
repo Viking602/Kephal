@@ -39,11 +39,11 @@
 
 | 运行时 | 接入协议 / 传输方式 | 认证与隔离 | 路径覆盖环境变量 |
 | --- | --- | --- | --- |
-| **Codex** | App Server JSON-RPC（常驻进程池） | 原生 CLI OAuth / API Key；零侵入 `CODEX_HOME` 探测隔离 | `VORTEX_CODEX` |
-| **Claude Code** | 无头 `stream-json` + 控制通道 | 原生 CLI OAuth / API Key / 自定义 Anthropic 与 Magpie 路由 | `VORTEX_CLAUDE` |
-| **Antigravity (AGY)** | ACP（`agy acp`），可回退 `stream-json` | 原生 CLI OAuth；按会话下发模型、思考强度与模式 | `VORTEX_AGY` |
-| **Pi** | 原生无头 JSONL RPC（`pi --mode rpc`） | 多供应商 OAuth / API Key；`--agent-dir` 零侵入隔离 | `VORTEX_PI` |
-| **DimAgent** | 多路复用 `dim-app-server` JSON-RPC 2.0 NDJSON | 原生 CLI OAuth / 独立主目录 daemon | `VORTEX_DIM` |
+| **Codex** | App Server JSON-RPC（常驻进程池） | 原生 CLI OAuth / API Key；零侵入 `CODEX_HOME` 探测隔离 | `KEPHAL_CODEX` |
+| **Claude Code** | 无头 `stream-json` + 控制通道 | 原生 CLI OAuth / API Key / 自定义 Anthropic 与 Magpie 路由 | `KEPHAL_CLAUDE` |
+| **Antigravity (AGY)** | ACP（`agy acp`），可回退 `stream-json` | 原生 CLI OAuth；按会话下发模型、思考强度与模式 | `KEPHAL_AGY` |
+| **Pi** | 原生无头 JSONL RPC（`pi --mode rpc`） | 多供应商 OAuth / API Key；`--agent-dir` 零侵入隔离 | `KEPHAL_PI` |
+| **DimAgent** | 多路复用 `dim-app-server` JSON-RPC 2.0 NDJSON | 原生 CLI OAuth / 独立主目录 daemon | `KEPHAL_DIM` |
 
 ## 快速开始
 
@@ -62,7 +62,7 @@
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
 .\scripts\gen-windows-rsrc.ps1
-go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
+go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
 .\bin\kephal.exe
 ```
 
@@ -85,7 +85,7 @@ bash scripts/package-macos.sh         # -> bin/Kephal.app
 也可直接从源码启动而无需打包 `.app`：
 
 ```bash
-go run ./cmd/vortex gui
+go run ./cmd/kephal gui
 ```
 
 > **macOS 打包选项：** 设置 `KEPHAL_SKIP_BROWSER_BUNDLE=1` 可跳过将 Spotify CEF 158 打包进 `Contents/Helpers`。如需正式分发签名，可设置 `KEPHAL_SIGN_IDENTITY`（及可选的 `KEPHAL_HARDENED_RUNTIME=1`、`KEPHAL_ENTITLEMENTS`）。
@@ -95,7 +95,7 @@ go run ./cmd/vortex gui
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-go build -o bin/kephal ./cmd/vortex
+go build -o bin/kephal ./cmd/kephal
 ./bin/kephal gui
 ```
 
@@ -143,28 +143,28 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 
 ## 配置与数据目录
 
-- **Release 版本**默认使用 `~/.vortex`（Windows 下为 `%USERPROFILE%\.vortex`）存放 SQLite 数据库、worktree、日志、浏览器资料与工件，便于从 Vortex 平滑原地升级。
-- **Dev 版本**（使用 `-tags dev` 构建，或运行时设置 `VORTEX_DEV=1` / `VORTEX_CHANNEL=dev`）使用 `~/.vortex-dev` 与正式版完全隔离，同时可只读复用正式版已下载的 CEF 浏览器运行时。
-- 随时可通过 `--data-dir <PATH>` 或环境变量 `VORTEX_DATA_DIR` 指定自定义数据目录。
+- **Release 版本**默认使用 `~/.kephal`（Windows 下为 `%USERPROFILE%\.kephal`）存放 SQLite 数据库、worktree、日志、浏览器资料与工件。
+- **Dev 版本**（使用 `-tags dev` 构建，或运行时设置 `KEPHAL_DEV=1` / `KEPHAL_CHANNEL=dev`）使用 `~/.kephal-dev` 与正式版完全隔离，同时可只读复用正式版已下载的 CEF 浏览器运行时。
+- 随时可通过 `--data-dir <PATH>` 或环境变量 `KEPHAL_DATA_DIR` 指定自定义数据目录。
 
 ### 常用环境变量
 
 | 环境变量 | 说明 |
 | --- | --- |
-| `VORTEX_DATA_DIR` | 指定 SQLite 数据库、worktree 与工件存储目录。 |
-| `VORTEX_DEV` / `VORTEX_CHANNEL` | 设置 `VORTEX_DEV=1` 或 `VORTEX_CHANNEL=dev` 切换至隔离的 Dev 数据目录。 |
-| `VORTEX_CODEX`、`VORTEX_CLAUDE`、`VORTEX_AGY`、`VORTEX_PI`、`VORTEX_DIM` | 手动指定各 Agent 运行时 CLI 可执行文件路径。 |
-| `VORTEX_AGY_TRANSPORT` | 设为 `stream-json` 可从 `agy acp` 回退到旧版 print 模式。 |
-| `VORTEX_CHROME` | 指定外部 Web 验证使用的 Chrome / Chromium 可执行文件路径。 |
-| `VORTEX_TERN` | 指定 CLI 工作台使用的 `tern` 可执行文件路径。 |
-| `VORTEX_BROWSER_OUT_OF_PROCESS` | 在 Windows 上设为 `0` 可将 CEF 切换为进程内加载以供对比调试。 |
-| `VORTEX_RELAY_URL` / `VORTEX_RELAY_KEY` | 配置 `kephal relay` 的中继服务地址与可选注册密钥。 |
+| `KEPHAL_DATA_DIR` | 指定 SQLite 数据库、worktree 与工件存储目录。 |
+| `KEPHAL_DEV` / `KEPHAL_CHANNEL` | 设置 `KEPHAL_DEV=1` 或 `KEPHAL_CHANNEL=dev` 切换至隔离的 Dev 数据目录。 |
+| `KEPHAL_CODEX`、`KEPHAL_CLAUDE`、`KEPHAL_AGY`、`KEPHAL_PI`、`KEPHAL_DIM` | 手动指定各 Agent 运行时 CLI 可执行文件路径。 |
+| `KEPHAL_AGY_TRANSPORT` | 设为 `stream-json` 可从 `agy acp` 回退到旧版 print 模式。 |
+| `KEPHAL_CHROME` | 指定外部 Web 验证使用的 Chrome / Chromium 可执行文件路径。 |
+| `KEPHAL_TERN` | 指定 CLI 工作台使用的 `tern` 可执行文件路径。 |
+| `KEPHAL_BROWSER_OUT_OF_PROCESS` | 在 Windows 上设为 `0` 可将 CEF 切换为进程内加载以供对比调试。 |
+| `KEPHAL_RELAY_URL` / `KEPHAL_RELAY_KEY` | 配置 `kephal relay` 的中继服务地址与可选注册密钥。 |
 
 ## 目录结构
 
 ```text
 .
-├── cmd/vortex/              # 桌面、后台、CLI、MCP 与 CEF 子进程统一入口
+├── cmd/kephal/              # 桌面、后台、CLI、MCP 与 CEF 子进程统一入口
 ├── internal/
 │   ├── app/                 # 核心 daemon 编排、RPC 处理、任务、审查、供应商与中继管理
 │   ├── ui/                  # MyGo 原生桌面界面、Atelier Liquid Glass 设计系统、看板与 DAG 画布

@@ -7,7 +7,7 @@ import (
 )
 
 // ProviderConfigMode describes how a coding agent runtime consumes custom
-// third-party model providers configured in Vortex.
+// third-party model providers configured in Kephal.
 type ProviderConfigMode string
 
 const (
@@ -353,7 +353,7 @@ func RuntimeCustomProviderCap(id string) (*CustomProviderCapability, bool) {
 	return cloneCustomProviderCap(desc.Capabilities.CustomProviders), true
 }
 
-// RuntimeNeedsProviderBridge reports whether runtime id requires Vortex's local
+// RuntimeNeedsProviderBridge reports whether runtime id requires Kephal's local
 // loopback proxy translation to execute custom provider wire protocol api.
 func RuntimeNeedsProviderBridge(id string, api ProviderAPI) bool {
 	cap, ok := RuntimeCustomProviderCap(id)

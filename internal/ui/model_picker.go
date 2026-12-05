@@ -1331,7 +1331,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		return
 	}
 
-	// Theme-adaptive pure-flat capsule spectrum that follows the active Vortex theme
+	// Theme-adaptive pure-flat capsule spectrum that follows the active Kephal theme
 	// (FireFly emerald-teal + champagne-gold, Nebula violet + cyan, Light & Dark)
 	// and deepens cleanly from Low -> High -> Ultra with zero hardcoded off-theme colors.
 	intelFrac := clampF32(animFrac, 0, 1)

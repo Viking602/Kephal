@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"vortex-browser-engine/internal/engine"
-	"vortex-browser-engine/internal/output"
-	"vortex-browser-engine/internal/platform"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/engine"
+	"kephal-browser-engine/internal/output"
+	"kephal-browser-engine/internal/platform"
+	"kephal-browser-engine/internal/wire"
 )
 
 const (
@@ -79,7 +79,7 @@ func Run(opts Options) error {
 	}
 	if opts.BackendFactory == nil {
 		if opts.Language == "" {
-			opts.Language = os.Getenv("VORTEX_BROWSER_LANGUAGE")
+			opts.Language = os.Getenv("KEPHAL_BROWSER_LANGUAGE")
 		}
 		opts.BackendFactory = engine.DefaultFactory(opts.Language)
 	}

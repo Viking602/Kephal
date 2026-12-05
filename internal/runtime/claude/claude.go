@@ -1120,8 +1120,8 @@ func summarizeChildToolTarget(input json.RawMessage) string {
 
 func claudeEnv(extra []domain.EnvVar) []string {
 	env := agent.BuildEnv(os.Environ(), []string{"CLAUDECODE", "CODEX_THREAD_ID", agent.ToolTokenEnv}, extra)
-	// Suppress background CLI self-updater during Vortex-managed invocations;
-	// updates are surfaced explicitly in Vortex Settings.
+	// Suppress background CLI self-updater during Kephal-managed invocations;
+	// updates are surfaced explicitly in Kephal Settings.
 	return agent.WithDefaultEnv(env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
 }
 
@@ -1231,7 +1231,7 @@ func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConf
 	return eff, extra, strip, domain.CustomModelQualifiedID(prov.ID, entry.ID)
 }
 
-// prepareClaudeProbeConfigDir isolates CLAUDE_CONFIG_DIR inside Vortex's dataDir
+// prepareClaudeProbeConfigDir isolates CLAUDE_CONFIG_DIR inside Kephal's dataDir
 // whenever Claude auth does not depend exclusively on macOS Keychain lookup keyed
 // by the default config dir. Only login credentials (.credentials.json) are linked.
 func prepareClaudeProbeConfigDir(ctx context.Context, cfgEnv []domain.EnvVar) ([]domain.EnvVar, func()) {
@@ -1269,7 +1269,7 @@ func prepareClaudeProbeConfigDir(ctx context.Context, cfgEnv []domain.EnvVar) ([
 			return nil, cleanup
 		}
 	} else {
-		tmp, err := os.MkdirTemp("", "vortex-claude-probe-*")
+		tmp, err := os.MkdirTemp("", "kephal-claude-probe-*")
 		if err != nil {
 			return nil, cleanup
 		}
@@ -1316,7 +1316,7 @@ func (Codec) ProbeCatalog(ctx context.Context, resolved platform.ResolvedExecuta
 
 	if err := p.Write(map[string]any{
 		"type":       "control_request",
-		"request_id": "vortex-probe",
+		"request_id": "kephal-probe",
 		"request":    map[string]any{"subtype": "initialize"},
 	}); err != nil {
 		return nil, agent.DiscoverRuntimeCommands("claude", "", nil)

@@ -37,20 +37,20 @@ const (
 	maxWireLineSize = 32 * 1024 * 1024
 )
 
-// RunCLI runs the built-in pure-Go OSR browser engine sidecar (`vortex browser-engine`).
+// RunCLI runs the built-in pure-Go OSR browser engine sidecar (`kephal browser-engine`).
 func RunCLI(args []string) error {
 	fs := flag.NewFlagSet("browser-engine", flag.ContinueOnError)
-	sock := fs.String("socket", filepath.Join(os.TempDir(), "vortex-browser-engine.sock"), "AF_UNIX socket path")
+	sock := fs.String("socket", filepath.Join(os.TempDir(), "kephal-browser-engine.sock"), "AF_UNIX socket path")
 	profile := fs.String("profile", "", "browser profile directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	profDir := strings.TrimSpace(*profile)
 	if profDir == "" {
-		profDir = strings.TrimSpace(os.Getenv("VORTEX_BROWSER_PROFILE"))
+		profDir = strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_PROFILE"))
 	}
 	if profDir == "" {
-		profDir = filepath.Join(os.TempDir(), "vortex-browser-profile")
+		profDir = filepath.Join(os.TempDir(), "kephal-browser-profile")
 	}
 	return Run(*sock, profDir, func() {
 		_, _ = os.Stdout.WriteString("listening\n")
@@ -254,9 +254,9 @@ func (r *shmRing) paintImage(frameID uint64, scale float32, img image.Image, h *
 			r.pool = nil
 		}
 		pid := nextPoolSeq.Add(1)
-		name := filepath.Join(r.shmDir, fmt.Sprintf("vortex-br-%d-%d.shm", os.Getpid(), pid))
+		name := filepath.Join(r.shmDir, fmt.Sprintf("kephal-br-%d-%d.shm", os.Getpid(), pid))
 		if runtime.GOOS == "windows" {
-			name = fmt.Sprintf("Local\\vortex-br-%d-%d", os.Getpid(), pid)
+			name = fmt.Sprintf("Local\\kephal-br-%d-%d", os.Getpid(), pid)
 		} else {
 			_ = os.MkdirAll(r.shmDir, 0o700)
 		}
@@ -1706,7 +1706,7 @@ var namedVK = map[string]int{
 }
 
 func findChromiumBinary() (string, error) {
-	if env := strings.TrimSpace(os.Getenv("VORTEX_CHROMIUM_BIN")); env != "" {
+	if env := strings.TrimSpace(os.Getenv("KEPHAL_CHROMIUM_BIN")); env != "" {
 		if st, err := os.Stat(env); err == nil && !st.IsDir() {
 			return env, nil
 		}

@@ -9,8 +9,8 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
-	"vortex-browser-engine/internal/output"
-	"vortex.dev/machframe"
+	"kephal-browser-engine/internal/output"
+	"kephal.dev/machframe"
 )
 
 const textureFormat = "iosurface"

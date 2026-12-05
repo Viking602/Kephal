@@ -20,7 +20,7 @@ type ToolDef struct {
 	InputSchema map[string]any `json:"input_schema"`
 }
 
-// CallContext scopes a browser tool call to the calling Vortex thread.
+// CallContext scopes a browser tool call to the calling Kephal thread.
 type CallContext struct {
 	ThreadID string
 	Worktree string

@@ -958,7 +958,7 @@ type thinkingLogoWidgetState struct {
 	morphStart  time.Time
 }
 
-// thinkingLogoOrb renders Vortex's Theme-Adaptive Animated Kubai Line status icon
+// thinkingLogoOrb renders Kephal's Theme-Adaptive Animated Kubai Line status icon
 // (zero particles): each semantic orbMode maps to a crisp multi-layer Kubai Line vector
 // glyph tinted dynamically from the active theme palette with smooth cross-mode transitions
 // and strict 0 FPS at rest / ReduceMotion.
@@ -1126,8 +1126,8 @@ func thinkingOrb(
 	}, dotColor, host, orbCenterXInHost, orbCenterYInHost)
 }
 
-// heroOrbSquircle renders Vortex's theme-harmonious architectural squircle hosting the
-// crisp vector brand mark (or Vortex v6 mark when brand is empty) with subtle theme tint
+// heroOrbSquircle renders Kephal's theme-harmonious architectural squircle hosting the
+// crisp vector brand mark (or Kephal v6 mark when brand is empty) with subtle theme tint
 // and smooth hover micro-lift (zero particles, strictly 0 FPS at rest).
 func heroOrbSquircle(c *ui.Context, p palette, key string, boxSize float32, brand string) ui.Element {
 	bg := p.SurfaceRaised
@@ -1163,7 +1163,7 @@ func heroOrbSquircle(c *ui.Context, p palette, key string, boxSize float32, bran
 		}
 		wrap.Children(func() {
 			if strings.TrimSpace(brand) == "" {
-				vortexBrandMark(c, p, markSz*0.86)
+				kephalBrandMark(c, p, markSz*0.86)
 				return
 			}
 			if hasBrandLogo(brand) {

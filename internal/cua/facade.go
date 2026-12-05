@@ -62,7 +62,7 @@ type ToolDefinition struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-// CallContext identifies the calling Vortex thread, workspace root, and cancellation context.
+// CallContext identifies the calling Kephal thread, workspace root, and cancellation context.
 type CallContext struct {
 	SessionID string
 	Worktree  string
@@ -75,7 +75,7 @@ type CallResult struct {
 	IsError bool           `json:"is_error"`
 }
 
-// Facade enforces Vortex's safety guards, schema adaptation, snapshot tracking,
+// Facade enforces Kephal's safety guards, schema adaptation, snapshot tracking,
 // managed screenshots, and recovery logic in front of the cua-driver MCP pool.
 type Facade struct {
 	dataDir         string
@@ -1394,7 +1394,7 @@ func sanitizePathSegment(s string) string {
 
 // --- Schema Adaptation & Result Post-Processing ---
 
-// stripHostOnlyDriverArgs removes Vortex host-side filter parameters (matching Cindy's Pl)
+// stripHostOnlyDriverArgs removes Kephal host-side filter parameters (matching Cindy's Pl)
 // before forwarding arguments to cua-driver, which enforces additionalProperties:false.
 func stripHostOnlyDriverArgs(toolName string, args map[string]any) map[string]any {
 	out := cloneShallowMap(args)
@@ -1450,7 +1450,7 @@ func prepareLaunchAppDriverArgs(args map[string]any, schemas map[string]DriverTo
 	return out
 }
 
-// AdaptDriverArgs translates Vortex's canonical tool args into the exact shape
+// AdaptDriverArgs translates Kephal's canonical tool args into the exact shape
 // advertised by the locally installed cua-driver version.
 func AdaptDriverArgs(toolName string, args map[string]any, schemas map[string]DriverToolSchema, desktopCaptureValidated bool) (map[string]any, error) {
 	sc, ok := schemas[toolName]

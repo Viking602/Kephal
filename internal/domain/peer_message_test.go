@@ -28,8 +28,8 @@ func TestFormatAndParsePeerMessage(t *testing.T) {
 	if !strings.Contains(env.ReplyHint, "via kephal.message_send") {
 		t.Fatalf("expected Kephal reply hint, got %q", env.ReplyHint)
 	}
-	legacy := strings.Replace(wire, "via kephal.message_send", "via vortex.message_send", 1)
-	if old, ok := ParsePeerMessage(legacy); !ok || old.Body != wantBody || !strings.Contains(old.ReplyHint, "via vortex.message_send") {
+	legacy := strings.Replace(wire, "via kephal.message_send", "via kephal.message_send", 1)
+	if old, ok := ParsePeerMessage(legacy); !ok || old.Body != wantBody || !strings.Contains(old.ReplyHint, "via kephal.message_send") {
 		t.Fatalf("expected legacy reply hint to be recognized: ok=%v envelope=%+v", ok, old)
 	}
 }

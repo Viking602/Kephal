@@ -141,7 +141,7 @@ func negotiateHello(ctx context.Context, endpoint string) (*rpcClient, error) {
 		err = client.Call(ctx, "hello", helloParams{
 			ProtocolVersion: version,
 			ClientKind:      "other",
-			ClientName:      "vortex",
+			ClientName:      "kephal",
 		}, &res)
 		if err == nil {
 			client.hello = res

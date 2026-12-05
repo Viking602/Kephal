@@ -133,7 +133,7 @@ func discoverFavicon(ctx context.Context, pageURL string, call faviconCDP) strin
 	if actual.String() != page.String() {
 		return ""
 	}
-	raw, err = call(ctx, "Page.createIsolatedWorld", map[string]any{"frameId": frame.ID, "worldName": "vortex-favicon"})
+	raw, err = call(ctx, "Page.createIsolatedWorld", map[string]any{"frameId": frame.ID, "worldName": "kephal-favicon"})
 	var world struct{ ExecutionContextID int }
 	if err != nil || json.Unmarshal(raw, &world) != nil || world.ExecutionContextID == 0 {
 		return ""

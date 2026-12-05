@@ -3,7 +3,7 @@ package shm
 import (
 	"testing"
 
-	"vortex-browser-engine/internal/output"
+	"kephal-browser-engine/internal/output"
 )
 
 func TestPickSlotPreservesFramesUntilRead(t *testing.T) {

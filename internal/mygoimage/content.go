@@ -1,4 +1,4 @@
-package vorteximage
+package kephalimage
 
 import (
 	"github.com/egoist/mygo"
@@ -22,7 +22,7 @@ const (
 )
 
 // SurfaceEvent is the platform-neutral subset of platform.SurfaceEvent exposed
-// to Vortex's browser surface fast path.
+// to Kephal's browser surface fast path.
 type SurfaceEvent struct {
 	Kind     SurfaceEventKind
 	X, Y     float64

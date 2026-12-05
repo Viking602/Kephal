@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"vortex-browser-engine/internal/output"
+	"kephal-browser-engine/internal/output"
 )
 
 // These frames are produced and acknowledged on the CEF UI thread. A slot is

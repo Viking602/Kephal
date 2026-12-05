@@ -113,7 +113,7 @@ func TestParseInitModels(t *testing.T) {
 		"type": "control_response",
 		"response": {
 			"subtype": "success",
-			"request_id": "vortex-probe",
+			"request_id": "kephal-probe",
 			"response": {
 				"models": [
 					{

@@ -5,9 +5,9 @@ import (
 	"strings"
 )
 
-// IsNavigationAllowed enforces the sidecar-side URL policy matching Vortex's
+// IsNavigationAllowed enforces the sidecar-side URL policy matching Kephal's
 // Go policy (`internal/browser/policy`): only http, https, about:blank, and
-// vortex-preview are allowed; raw file://, javascript:, and credentialed URLs
+// kephal-preview are allowed; raw file://, javascript:, and credentialed URLs
 // are unconditionally refused.
 func IsNavigationAllowed(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
@@ -28,7 +28,7 @@ func IsNavigationAllowed(raw string) bool {
 			return false
 		}
 		return true
-	case "vortex-preview":
+	case "kephal-preview":
 		return u.Host != ""
 	default:
 		return false

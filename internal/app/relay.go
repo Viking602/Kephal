@@ -50,7 +50,7 @@ type RelayPeerRevokeParams struct {
 	PeerID string `json:"peer_id"`
 }
 
-// RelayClientPairParams pairs this Vortex instance as a Peer PC Client via `relay.client.pair`.
+// RelayClientPairParams pairs this Kephal instance as a Peer PC Client via `relay.client.pair`.
 type RelayClientPairParams struct {
 	QRURI       string `json:"qr_uri,omitempty"`
 	RelayURL    string `json:"relay_url,omitempty"`
@@ -104,14 +104,14 @@ type relayManager struct {
 
 	mu                  sync.Mutex
 	cfg                 domain.RelayConfig
-	host                *relay.VortexRelayHost
+	host                *relay.KephalRelayHost
 	hostStatus          relay.HostStatus
 	lastError           string
 	activePair          *relay.PairingSessionHandle
 	pendingDirectPeerID string
 	lastPairedPeerID    string
 	pairingView         domain.RelayPairingView
-	client              *relay.VortexRelayClient
+	client              *relay.KephalRelayClient
 	clientHostID        string
 	clientRTTMs         int64
 	clientErr           string
@@ -145,7 +145,7 @@ func (m *relayManager) MaybeAutoStart(ctx context.Context) {
 		startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		if err := m.startHostLockedOrFresh(startCtx, cfg); err != nil {
-			slog.Warn("vortex relay host auto-start failed", "error", err)
+			slog.Warn("kephal relay host auto-start failed", "error", err)
 		}
 	}()
 }
@@ -262,8 +262,8 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 		return err
 	}
 
-	// Wire Vortex's E2EE RPC & SSE handlers directly into the Host multiplexer.
-	h.OnMessage("vortex.rpc", func(msg relay.E2EEMessage, peer relay.ConnectedPeerInfo) {
+	// Wire Kephal's E2EE RPC & SSE handlers directly into the Host multiplexer.
+	h.OnMessage("kephal.rpc", func(msg relay.E2EEMessage, peer relay.ConnectedPeerInfo) {
 		m.handleRemoteRPCMessage(h, msg, peer)
 	})
 	h.OnHTTP(func(req *relay.HostHTTPRequest, peer relay.ConnectedPeerInfo) (*relay.HostHTTPResponse, error) {
@@ -315,10 +315,10 @@ func isRemoteRPCAllowed(method string) bool {
 	return true
 }
 
-func (m *relayManager) handleRemoteRPCMessage(h *relay.VortexRelayHost, msg relay.E2EEMessage, peer relay.ConnectedPeerInfo) {
+func (m *relayManager) handleRemoteRPCMessage(h *relay.KephalRelayHost, msg relay.E2EEMessage, peer relay.ConnectedPeerInfo) {
 	var env relayRPCEnvelope
 	if err := json.Unmarshal(msg.Raw, &env); err != nil {
-		_ = h.SendMessage(peer.SocketID, "vortex.rpc", relayRPCReply{ID: msg.ID, Error: "invalid RPC request JSON"}, &relay.MessageOptions{ReplyTo: msg.ID})
+		_ = h.SendMessage(peer.SocketID, "kephal.rpc", relayRPCReply{ID: msg.ID, Error: "invalid RPC request JSON"}, &relay.MessageOptions{ReplyTo: msg.ID})
 		return
 	}
 	reqID := env.ID
@@ -326,7 +326,7 @@ func (m *relayManager) handleRemoteRPCMessage(h *relay.VortexRelayHost, msg rela
 		reqID = msg.ID
 	}
 	if !isRemoteRPCAllowed(env.Method) {
-		_ = h.SendMessage(peer.SocketID, "vortex.rpc", relayRPCReply{ID: reqID, Error: fmt.Sprintf("method %q is not permitted over relay", env.Method)}, &relay.MessageOptions{ReplyTo: msg.ID})
+		_ = h.SendMessage(peer.SocketID, "kephal.rpc", relayRPCReply{ID: reqID, Error: fmt.Sprintf("method %q is not permitted over relay", env.Method)}, &relay.MessageOptions{ReplyTo: msg.ID})
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
@@ -346,7 +346,7 @@ func (m *relayManager) handleRemoteRPCMessage(h *relay.VortexRelayHost, msg rela
 	} else {
 		reply.Error = merr.Error()
 	}
-	_ = h.SendMessage(peer.SocketID, "vortex.rpc", reply, &relay.MessageOptions{ReplyTo: msg.ID})
+	_ = h.SendMessage(peer.SocketID, "kephal.rpc", reply, &relay.MessageOptions{ReplyTo: msg.ID})
 }
 
 func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.ConnectedPeerInfo) (*relay.HostHTTPResponse, error) {
@@ -361,7 +361,7 @@ func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.Conn
 		m.mu.Unlock()
 		return jsonHTTPResp(http.StatusOK, map[string]any{
 			"ok":       true,
-			"backend":  "vortex",
+			"backend":  "kephal",
 			"version":  relay.Version,
 			"hostName": hn,
 		}), nil
@@ -428,7 +428,7 @@ func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.Conn
 		return &relay.HostHTTPResponse{Status: http.StatusOK, Headers: hdr, Body: pr}, nil
 
 	default:
-		return jsonHTTPResp(http.StatusNotFound, map[string]any{"error": "unknown vortex relay endpoint"}), nil
+		return jsonHTTPResp(http.StatusNotFound, map[string]any{"error": "unknown kephal relay endpoint"}), nil
 	}
 }
 
@@ -771,7 +771,7 @@ func (a *App) relayRPC(ctx context.Context, req ipc.Request) (any, error) {
 	}
 }
 
-func (m *relayManager) ensureHostReady(ctx context.Context) (*relay.VortexRelayHost, error) {
+func (m *relayManager) ensureHostReady(ctx context.Context) (*relay.KephalRelayHost, error) {
 	m.mu.Lock()
 	host := m.host
 	cfg := m.cfg
@@ -1004,7 +1004,7 @@ func (m *relayManager) clientConnectByID(ctx context.Context, hostID string) err
 		return fmt.Errorf("%w: remote host %q not found", domain.ErrNotFound, hostID)
 	}
 
-	var cl *relay.VortexRelayClient
+	var cl *relay.KephalRelayClient
 	cl, err := relay.Connect(ctx, target.Credential, relay.ClientConnectOptions{
 		Timeout: 20 * time.Second,
 		OnClose: func(_ int, reason string) {
@@ -1042,7 +1042,7 @@ func (m *relayManager) clientConnectByID(ctx context.Context, hostID string) err
 		return err
 	}
 
-	cl.OnMessage("vortex.rpc", func(msg relay.E2EEMessage) {
+	cl.OnMessage("kephal.rpc", func(msg relay.E2EEMessage) {
 		var rep relayRPCReply
 		if json.Unmarshal(msg.Raw, &rep) != nil {
 			return
@@ -1099,7 +1099,7 @@ func (m *relayManager) clientDisconnect() {
 
 func (m *relayManager) clientRemoveHost(hostID string) error {
 	m.mu.Lock()
-	var toClose *relay.VortexRelayClient
+	var toClose *relay.KephalRelayClient
 	if m.clientHostID == hostID {
 		toClose = m.client
 		m.client = nil
@@ -1165,7 +1165,7 @@ func (m *relayManager) clientCallRPC(ctx context.Context, p RelayClientRPCParams
 		CommandID: p.CommandID,
 		Params:    p.Params,
 	}
-	if err := cl.SendMessage("vortex.rpc", env, &relay.MessageOptions{ID: reqID}); err != nil {
+	if err := cl.SendMessage("kephal.rpc", env, &relay.MessageOptions{ID: reqID}); err != nil {
 		return nil, err
 	}
 	select {

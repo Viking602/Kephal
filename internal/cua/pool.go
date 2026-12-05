@@ -57,7 +57,7 @@ type driverSession struct {
 	mu              sync.Mutex
 }
 
-// DriverPool manages one long-lived `cua-driver mcp` child process per Vortex thread.
+// DriverPool manages one long-lived `cua-driver mcp` child process per Kephal thread.
 type DriverPool struct {
 	mu           sync.Mutex
 	sessions     map[string]*driverSession
@@ -270,7 +270,7 @@ func connectDriverMCP(ctx context.Context, sessionKey, driverSessionID, bin stri
 	cmd := exec.Command(bin, mcpArgs...)
 	hideCmdWindow(cmd)
 	transport := &mcp.CommandTransport{Command: cmd}
-	client := mcp.NewClient(&mcp.Implementation{Name: "vortex-cua-host", Version: "0.1.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "kephal-cua-host", Version: "0.1.0"}, nil)
 	conn, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start cua-driver %s: %w", strings.Join(mcpArgs, " "), err)
@@ -554,7 +554,7 @@ func sanitizeGoalLabel(goal string) string {
 }
 
 func formatDriverSessionID(goal, sessionKey string, gen uint64) string {
-	prefix := "vortex"
+	prefix := "kephal"
 	if g := sanitizeGoalLabel(goal); g != "" {
 		slug := strings.ToLower(strings.ReplaceAll(g, " ", "-"))
 		if len(slug) > 24 {
@@ -568,7 +568,7 @@ func formatDriverSessionID(goal, sessionKey string, gen uint64) string {
 		if len(clean) > 16 {
 			clean = clean[:16]
 		}
-		prefix = "vortex-" + clean
+		prefix = "kephal-" + clean
 	}
 	return fmt.Sprintf("%s-cua-%s-%d", prefix, randomShortHex(3), gen)
 }

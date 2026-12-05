@@ -233,7 +233,7 @@ func windowMatchesQuery(win map[string]any, appName, bundleID, title string, pin
 	if stripped := stripExeSuffix(queryLower); stripped != "" && stripped != queryLower && strings.Contains(haystack, stripped) {
 		return true
 	}
-	// Multi-token AND match (e.g. "google chrome" or "vortex 设置")
+	// Multi-token AND match (e.g. "google chrome" or "kephal 设置")
 	tokens := strings.Fields(queryLower)
 	if len(tokens) > 1 {
 		allMatch := true

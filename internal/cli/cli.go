@@ -24,7 +24,7 @@ import (
 	"kephal/internal/runtime/pi"
 	"kephal/internal/tools"
 	"kephal/internal/ui"
-	cefentry "vortex-browser-engine/entry"
+	cefentry "kephal-browser-engine/entry"
 )
 
 // Run parses CLI arguments and dispatches to the requested application mode
@@ -50,7 +50,7 @@ func Run(args []string) error {
 	}
 	attachConsoleIfNeeded(mode, args)
 	if mode == "relay" {
-		dir, err := resolveDataDir(os.Getenv("VORTEX_DATA_DIR"))
+		dir, err := resolveDataDir(os.Getenv("KEPHAL_DATA_DIR"))
 		if err != nil {
 			return err
 		}
@@ -61,7 +61,7 @@ func Run(args []string) error {
 
 	var dataDir string
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
-	flags.StringVar(&dataDir, "data-dir", os.Getenv("VORTEX_DATA_DIR"), "local database, worktrees and artifacts")
+	flags.StringVar(&dataDir, "data-dir", os.Getenv("KEPHAL_DATA_DIR"), "local database, worktrees and artifacts")
 	commandID := flags.String("command-id", "", "stable command ID for retrying a ctl mutation")
 	exitWithParent := flags.Bool("exit-with-parent", false, "shut down the daemon when stdin closes")
 	if err := flags.Parse(args); err != nil {
@@ -83,8 +83,8 @@ func Run(args []string) error {
 
 	switch mode {
 	case "gui":
-		// Enforce strictly one GUI main process per edition (Release ~/.vortex
-		// vs DEV ~/.vortex-dev). A duplicate launch restores & focuses the
+		// Enforce strictly one GUI main process per edition (Release ~/.kephal
+		// vs DEV ~/.kephal-dev). A duplicate launch restores & focuses the
 		// running window and exits cleanly.
 		guard, acquired, err := platform.AcquireSingleInstance(dir)
 		if err != nil {
@@ -162,11 +162,11 @@ func resolveDataDir(dataDir string) (string, error) {
 
 func newAdapters() map[string]agent.Adapter {
 	return map[string]agent.Adapter{
-		"codex":  codex.NewAdapter(os.Getenv("VORTEX_CODEX")),
-		"claude": claude.Adapter(os.Getenv("VORTEX_CLAUDE")),
-		"agy":    agy.Adapter(os.Getenv("VORTEX_AGY")),
-		"pi":     pi.NewAdapter(os.Getenv("VORTEX_PI")),
-		"dim":    dim.NewAdapter(os.Getenv("VORTEX_DIM")),
+		"codex":  codex.NewAdapter(os.Getenv("KEPHAL_CODEX")),
+		"claude": claude.Adapter(os.Getenv("KEPHAL_CLAUDE")),
+		"agy":    agy.Adapter(os.Getenv("KEPHAL_AGY")),
+		"pi":     pi.NewAdapter(os.Getenv("KEPHAL_PI")),
+		"dim":    dim.NewAdapter(os.Getenv("KEPHAL_DIM")),
 	}
 }
 

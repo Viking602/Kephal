@@ -1,4 +1,4 @@
-module vortex.dev/machframe
+module kephal.dev/machframe
 
 go 1.26.0
 

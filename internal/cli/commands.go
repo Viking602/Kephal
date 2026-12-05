@@ -88,7 +88,7 @@ func runHookShim(args []string) int {
 	timeoutSec := fs.Int("timeout", 30, "hook timeout in seconds")
 	pluginDir := fs.String("plugin-dir", "", "optional moejs script plugin root directory")
 	handler := fs.String("handler", "", "optional exported JS/TS handler name")
-	dataDir := fs.String("data-dir", os.Getenv("VORTEX_DATA_DIR"), "optional Kephal data directory for plugin KV/data")
+	dataDir := fs.String("data-dir", os.Getenv("KEPHAL_DATA_DIR"), "optional Kephal data directory for plugin KV/data")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

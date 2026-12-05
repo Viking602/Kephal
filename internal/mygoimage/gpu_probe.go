@@ -1,4 +1,4 @@
-package vorteximage
+package kephalimage
 
 import (
 	"fmt"

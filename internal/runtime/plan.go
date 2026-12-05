@@ -7,7 +7,7 @@ import (
 )
 
 // PlanStep is the canonical cross-agent checklist item exchanged between runtime
-// adapters (AGY, Claude Code, Codex, DimAgent) and the Vortex UI.
+// adapters (AGY, Claude Code, Codex, DimAgent) and the Kephal UI.
 type PlanStep struct {
 	Step     string `json:"step"`
 	Status   string `json:"status"`
@@ -23,7 +23,7 @@ func normalizePlanStepPriority(raw string) string {
 	}
 }
 
-// NormalizePlanStepStatus maps agent-specific step states onto Vortex's five
+// NormalizePlanStepStatus maps agent-specific step states onto Kephal's five
 // canonical states: completed, inProgress, failed, skipped, or pending.
 func NormalizePlanStepStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -117,7 +117,7 @@ func IsPlanToolName(name string) bool {
 
 // DecodeStepsPlan parses plan/checklist payloads across AGY (`update_steps`, ACP `plan`),
 // Claude Code (`TodoWrite`), Codex (`turn/plan/updated`, `update_plan`), and DimAgent
-// (`TodoWrite` / `todo_write` with `todos` or `items`) into Vortex's canonical Kind="plan" JSON format.
+// (`TodoWrite` / `todo_write` with `todos` or `items`) into Kephal's canonical Kind="plan" JSON format.
 func DecodeStepsPlan(raw json.RawMessage) (text string, status string, ok bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {

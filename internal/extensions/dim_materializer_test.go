@@ -13,7 +13,7 @@ import (
 
 func TestDimMaterializerIsolationAndRegularFileSkills(t *testing.T) {
 	tmp := t.TempDir()
-	dataDir := filepath.Join(tmp, "vortex-data")
+	dataDir := filepath.Join(tmp, "kephal-data")
 	homeDir := filepath.Join(tmp, "user-home")
 	hostDimDir := filepath.Join(homeDir, ".dimcode")
 	if err := os.MkdirAll(hostDimDir, 0o700); err != nil {
@@ -85,7 +85,7 @@ func TestDimMaterializerIsolationAndRegularFileSkills(t *testing.T) {
 		Runtime:            "dim",
 		DataDir:            dataDir,
 		HomeDir:            homeDir,
-		VortexExe:          "/usr/local/bin/vortex",
+		KephalExe:          "/usr/local/bin/kephal",
 		EnableDesktopGuard: true,
 	}, plan)
 	if err != nil {
@@ -164,7 +164,7 @@ func TestDimMaterializerIsolationAndRegularFileSkills(t *testing.T) {
 
 	guardPlan := buildResolvedPlan(MaterializeOptions{
 		Runtime:            "dim",
-		VortexExe:          "/usr/local/bin/vortex",
+		KephalExe:          "/usr/local/bin/kephal",
 		EnableDesktopGuard: true,
 	})
 	if len(guardPlan.EnabledHooks) == 0 || guardPlan.EnabledHooks[0].Config.Matcher != "exec|execute" {

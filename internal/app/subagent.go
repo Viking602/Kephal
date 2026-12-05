@@ -1236,7 +1236,7 @@ func (sub *managedSubagent) emitTimelineUpdate(force bool) {
 	_ = sink.UpdateRaw(agent.Update{
 		ID:     entryID,
 		Kind:   "tool",
-		Title:  "vortex:subagent",
+		Title:  "kephal:subagent",
 		Status: status,
 		Text:   text,
 	})
@@ -1465,7 +1465,7 @@ func (s *subagentSink) Update(u agent.Update) error {
 func (a *App) buildSubagentPrompt(prompt string, readOnly bool, priorPrompt, priorOutput string) string {
 	var parts []string
 	if readOnly {
-		parts = append(parts, "<vortex_subagent_readonly>\nYou are running as a read-only subagent. Inspect files, run read-only diagnostics/tests if needed, and report findings clearly, but do NOT modify, create, or delete any files.\n</vortex_subagent_readonly>")
+		parts = append(parts, "<kephal_subagent_readonly>\nYou are running as a read-only subagent. Inspect files, run read-only diagnostics/tests if needed, and report findings clearly, but do NOT modify, create, or delete any files.\n</kephal_subagent_readonly>")
 	}
 	if priorPrompt != "" || priorOutput != "" {
 		var b strings.Builder
@@ -2303,9 +2303,9 @@ func subagentMCPToolRefs(rt string) (toolRef, listRef string) {
 }
 
 // appendSubagentDelegationContext injects either:
-//  1. An explicit every-turn `<vortex_agent_mention_directive>` whenever structured `delegations`
+//  1. An explicit every-turn `<kephal_agent_mention_directive>` whenever structured `delegations`
 //     are attached or `rawUserInput` contains `@<agent>` mentions (pre-resolving cached models & efforts).
-//  2. Otherwise, a lazy one-time `<vortex_subagent_delegation>` hint on the first turn of a
+//  2. Otherwise, a lazy one-time `<kephal_subagent_delegation>` hint on the first turn of a
 //     thread+runtime that expresses natural-language subagent/cross-agent delegation intent.
 func (a *App) appendSubagentRecoveryOrDelegationContext(t domain.Thread, hasWorkspaceMCP bool, r domain.Run, specInput string) string {
 	if !hasWorkspaceMCP || a.subagents == nil || t.Role != "" {
@@ -2315,7 +2315,7 @@ func (a *App) appendSubagentRecoveryOrDelegationContext(t domain.Thread, hasWork
 		rt := strings.ToLower(strings.TrimSpace(t.Runtime))
 		toolRef, _ := subagentMCPToolRefs(rt)
 		var b strings.Builder
-		b.WriteString("<vortex_subagent_recovery>\n")
+		b.WriteString("<kephal_subagent_recovery>\n")
 		b.WriteString("The previous turn attempt crashed or was interrupted, and the following Kephal subagent(s) were already started for this turn:\n")
 		for _, s := range subs {
 			mode := "writable"
@@ -2329,7 +2329,7 @@ func (a *App) appendSubagentRecoveryOrDelegationContext(t domain.Thread, hasWork
 			b.WriteByte('\n')
 		}
 		fmt.Fprintf(&b, "Call `subagent_status` / `subagent_wait` on any needed subagent(s) above instead of respawning duplicates with %s.\n", toolRef)
-		b.WriteString("</vortex_subagent_recovery>\n\n")
+		b.WriteString("</kephal_subagent_recovery>\n\n")
 		b.WriteString(specInput)
 		return b.String()
 	}
@@ -2396,7 +2396,7 @@ func (a *App) delegationContextWithSettings(t domain.Thread, hasWorkspaceMCP boo
 		cached := a.cachedRuntimes(rtSettings, "")
 
 		var b strings.Builder
-		b.WriteString("<vortex_agent_mention_directive>\n")
+		b.WriteString("<kephal_agent_mention_directive>\n")
 		fmt.Fprintf(&b, "The user explicitly `@`-mentioned the following Kephal agent(s) to run as delegated subagent(s) for this turn. You MUST delegate the requested subtask(s) by calling %s rather than answering on their behalf or using runtime-native single-agent tools.\n", toolRef)
 		for idx, m := range merged {
 			label := "@" + m.Agent
@@ -2444,7 +2444,7 @@ func (a *App) delegationContextWithSettings(t domain.Thread, hasWorkspaceMCP boo
 			b.WriteString("Multiple `@agent` delegations detected: launch independent subtasks concurrently with `background: true` and collect them with `subagent_wait`.\n")
 		}
 		fmt.Fprintf(&b, "Use `read_only: true` for review/audit/analysis tasks unless file edits are explicitly requested. You may call %s to inspect other models, and follow any remaining main-agent instructions after collecting the subagent results.\n", listRef)
-		b.WriteString("</vortex_agent_mention_directive>\n\n")
+		b.WriteString("</kephal_agent_mention_directive>\n\n")
 		b.WriteString(specInput)
 		return b.String()
 	}
@@ -2469,11 +2469,11 @@ func (a *App) delegationContextWithSettings(t domain.Thread, hasWorkspaceMCP boo
 	}
 
 	var b strings.Builder
-	b.WriteString("<vortex_subagent_delegation>\n")
+	b.WriteString("<kephal_subagent_delegation>\n")
 	fmt.Fprintf(&b, "To delegate work to a specific coding agent, model, or thinking effort in Kephal (available agents: %s), call %s rather than your runtime-native single-agent tool.\n", availList, toolRef)
 	b.WriteString("Parameters: `agent` (e.g. `codex`, `claude`, `agy`, `pi`), `model` (exact ID or display name like `\"Astra 6.2\"`), `effort` (`low`|`medium`|`high`|`xhigh`|`max`|`ultra`), `read_only` (`true` for reviews/audits), `background` (`true` for parallel tasks + `subagent_wait`), `title`, `prompt`.\n")
 	fmt.Fprintf(&b, "Use %s to inspect exact models/efforts, and `subagent_status` / `subagent_followup` / `subagent_cancel` to manage delegated subagents.\n", listRef)
-	b.WriteString("</vortex_subagent_delegation>\n\n")
+	b.WriteString("</kephal_subagent_delegation>\n\n")
 	b.WriteString(specInput)
 	return b.String()
 }

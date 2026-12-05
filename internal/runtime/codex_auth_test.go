@@ -205,7 +205,7 @@ func TestStagePiAuthAndModelsWithProxyUsesPlaceholderJWT(t *testing.T) {
 		[]domain.ModelInfo{{ID: "gpt-5.4", Name: "GPT-5.4"}},
 		nil,
 		PiProxyOptions{
-			CodexProxyURL: "http://127.0.0.1:43210/_vortex/pi-codex",
+			CodexProxyURL: "http://127.0.0.1:43210/_kephal/pi-codex",
 			ProxyToken:    "vtx_proxy_tok_123",
 		},
 	)
@@ -225,7 +225,7 @@ func TestStagePiAuthAndModelsWithProxyUsesPlaceholderJWT(t *testing.T) {
 		t.Fatal(err)
 	}
 	oc := authMap["openai-codex"]
-	if oc["accountId"] != "acct_proxy_99" || oc["refresh"] != "vortex-proxy-managed" {
+	if oc["accountId"] != "acct_proxy_99" || oc["refresh"] != "kephal-proxy-managed" {
 		t.Fatalf("unexpected placeholder openai-codex auth entry: %+v", oc)
 	}
 	claims := parseOpenAIJWTClaims(oc["access"].(string))
@@ -247,7 +247,7 @@ func TestStagePiAuthAndModelsWithProxyUsesPlaceholderJWT(t *testing.T) {
 		t.Fatal(err)
 	}
 	ocProv := modelsDoc.Providers["openai-codex"]
-	if ocProv.BaseURL != "http://127.0.0.1:43210/_vortex/pi-codex" || ocProv.Headers["X-Vortex-Proxy-Token"] != "vtx_proxy_tok_123" {
+	if ocProv.BaseURL != "http://127.0.0.1:43210/_kephal/pi-codex" || ocProv.Headers["X-Kephal-Proxy-Token"] != "vtx_proxy_tok_123" {
 		t.Fatalf("expected openai-codex routed via local loopback proxy, got %+v", ocProv)
 	}
 }

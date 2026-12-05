@@ -10,12 +10,12 @@ fi
 if [[ "$DEV_MODE" -eq 1 ]]; then
   BIN_NAME="kephal-dev"
   DISPLAY_NAME="Kephal Dev"
-  BUNDLE_ID="dev.vortex.desktop.dev"
+  BUNDLE_ID="dev.kephal.desktop.dev"
   BUILD_ARGS=(-tags dev)
 else
   BIN_NAME="kephal"
   DISPLAY_NAME="Kephal"
-  BUNDLE_ID="dev.vortex.desktop"
+  BUNDLE_ID="dev.kephal.desktop"
   BUILD_ARGS=(-tags mygo_noinspector)
 fi
 APP_DIR="${1:-$ROOT/bin/$DISPLAY_NAME.app}"
@@ -23,7 +23,7 @@ APP_DIR="${1:-$ROOT/bin/$DISPLAY_NAME.app}"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
-ICNS_SRC="$ROOT/assets/brand/vortex.icns"
+ICNS_SRC="$ROOT/assets/brand/kephal.icns"
 
 if [[ ! -f "$ICNS_SRC" ]]; then
   echo "missing icon: $ICNS_SRC" >&2
@@ -37,7 +37,7 @@ TARGET_KEY="darwin-${TARGET_ARCH}"
 
 (
   cd "$ROOT"
-  GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -o "$MACOS_DIR/$BIN_NAME" ./cmd/vortex
+  GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
 )
 
 # Bundle the built-in browser runtime (Kephal Browser Engine.app + Spotify CEF 158) inside
@@ -70,8 +70,7 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
     mkdir -p "$CEF_CACHE_DIR"
     EXISTING_FW=""
     for cand in \
-      "$HOME/.vortex/browser-engine"/*/Kephal\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework \
-      "$HOME/.vortex/browser-engine"/*/Vortex\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework; do
+      "$HOME/.kephal/browser-engine"/*/Kephal\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework; do
       if [[ -f "$cand/Chromium Embedded Framework" ]]; then
         EXISTING_FW="$cand"
         break
@@ -106,9 +105,9 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
   (
     cd "$ROOT/sidecar/browser-engine"
     CGO_ENABLED=0 GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" \
-      go build -trimpath -ldflags '-s -w' -o "$BR_APP/Contents/MacOS/kephal-browser-engine" ./cmd/vortex-browser-engine
+      go build -trimpath -ldflags '-s -w' -o "$BR_APP/Contents/MacOS/kephal-browser-engine" ./cmd/kephal-browser-engine
     CGO_ENABLED=0 GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" \
-      go build -trimpath -ldflags '-s -w' -o "$TMP_HELPER_BIN" ./cmd/vortex-browser-engine-helper
+      go build -trimpath -ldflags '-s -w' -o "$TMP_HELPER_BIN" ./cmd/kephal-browser-engine-helper
   )
 
   cat > "$BR_APP/Contents/Info.plist" <<BRPLIST
@@ -158,7 +157,7 @@ sha256_file() {
 
 NATIVE_SPECS="$(
   cd "$ROOT"
-  GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" go list -deps -f '{{.Dir}}' ./cmd/vortex \
+  GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" go list -deps -f '{{.Dir}}' ./cmd/kephal \
     | python3 -c '
 import json, os, re, sys
 

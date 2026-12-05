@@ -22,7 +22,7 @@ import (
 // piCLIExecutor runs a Pi CLI subcommand inside an isolated agent-dir (overridable in unit tests).
 var piCLIExecutor = runPiPackageCLI
 
-// PiPackageStoreDir returns Vortex's strictly isolated Pi package store directory
+// PiPackageStoreDir returns Kephal's strictly isolated Pi package store directory
 // (`<dataDir>/extensions/pi-store`), ensuring `pi install` / `pi update` / `pi remove`
 // NEVER mutate host `~/.pi/agent` or global npm packages.
 func PiPackageStoreDir(dataDir string) string {
@@ -240,7 +240,7 @@ func findSingleRootPiExtFile(root string) string {
 }
 
 // resolvePiExtensionMountPath returns the exact `-e <path>` argument for Pi to load a
-// Vortex-managed Pi plugin cleanly under `--no-extensions`.
+// Kephal-managed Pi plugin cleanly under `--no-extensions`.
 // For a wrapped single-file extension directory (no package.json / extensions/ / index.*),
 // it returns the single `.ts`/`.js`/`.mjs` file path; for a Pi package or multi-file
 // extension directory, it returns the directory itself so Pi resolves its full manifest.
@@ -439,7 +439,7 @@ func runPiPackageCLI(ctx context.Context, piExe, storeDir string, subArgs []stri
 }
 
 // InstallPiPackage installs a Pi plugin/package (npm, git, URL, or local file/directory)
-// strictly inside Vortex's private isolated storage (`<dataDir>/extensions/pi-store/` or
+// strictly inside Kephal's private isolated storage (`<dataDir>/extensions/pi-store/` or
 // `<dataDir>/extensions/plugins/`), guaranteeing ZERO intrusion on host `~/.pi/agent`
 // and host global npm packages.
 func InstallPiPackage(ctx context.Context, dataDir, home, piExe, source string, cfgEnv []domain.EnvVar) (domain.ManagedPlugin, error) {
@@ -466,7 +466,7 @@ func InstallPiPackage(ctx context.Context, dataDir, home, piExe, source string, 
 				expanded = filepath.Join(h, expanded[2:])
 			}
 		}
-		return ImportPluginWithSource(dataDir, home, expanded, "", domain.OriginVortex, false)
+		return ImportPluginWithSource(dataDir, home, expanded, "", domain.OriginKephal, false)
 	}
 
 	storeDir := PiPackageStoreDir(dataDir)
@@ -479,7 +479,7 @@ func InstallPiPackage(ctx context.Context, dataDir, home, piExe, source string, 
 		return domain.ManagedPlugin{}, fmt.Errorf("installed Pi package %q could not be located inside isolated store %s", src, storeDir)
 	}
 
-	up, ok := InspectPluginDir(installedDir, domain.OriginVortex)
+	up, ok := InspectPluginDir(installedDir, domain.OriginKephal)
 	name := filepath.Base(installedDir)
 	version := ""
 	desc := ""
@@ -508,7 +508,7 @@ func InstallPiPackage(ctx context.Context, dataDir, home, piExe, source string, 
 		Path:        installedDir,
 		Source:      src,
 		Format:      domain.PluginFormatPi,
-		Origin:      domain.OriginVortex,
+		Origin:      domain.OriginKephal,
 		Enabled:     true,
 		Runtimes:    runtimes,
 	}, nil
@@ -531,7 +531,7 @@ func UpdatePiPackage(ctx context.Context, dataDir, piExe, source, existingPath s
 	if installedDir == "" {
 		installedDir = existingPath
 	}
-	up, ok := InspectPluginDir(installedDir, domain.OriginVortex)
+	up, ok := InspectPluginDir(installedDir, domain.OriginKephal)
 	name := filepath.Base(installedDir)
 	version, desc := "", ""
 	if ok {
@@ -547,12 +547,12 @@ func UpdatePiPackage(ctx context.Context, dataDir, piExe, source, existingPath s
 		Path:        installedDir,
 		Source:      src,
 		Format:      domain.PluginFormatPi,
-		Origin:      domain.OriginVortex,
+		Origin:      domain.OriginKephal,
 		Enabled:     true,
 	}, nil
 }
 
-// RemovePiPackage removes a Pi package strictly inside Vortex's isolated store
+// RemovePiPackage removes a Pi package strictly inside Kephal's isolated store
 // (`<dataDir>/extensions/pi-store/`), NEVER touching host `~/.pi/agent`.
 func RemovePiPackage(ctx context.Context, dataDir, piExe, source, pluginPath string, cfgEnv []domain.EnvVar) error {
 	storeDir := PiPackageStoreDir(dataDir)
@@ -573,7 +573,7 @@ func RemovePiPackage(ctx context.Context, dataDir, piExe, source, pluginPath str
 }
 
 // scanHostPiPlugins performs a strictly read-only scan of host `~/.pi/agent` extensions
-// and installed packages so users can selectively privatize/import them into Vortex.
+// and installed packages so users can selectively privatize/import them into Kephal.
 func scanHostPiPlugins(home string, addCandidate func(path string, origin domain.ExtensionOrigin, source string)) {
 	piAgentDir := filepath.Join(home, ".pi", "agent")
 

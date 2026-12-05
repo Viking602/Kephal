@@ -104,7 +104,7 @@ func SpawnAndAttachSidecarWithArgs(ctx context.Context, binPath string, extraArg
 	args = append(args, extraArgs...)
 	args = append(args, "--socket", sockPath, "--profile", profileDir)
 	cmd := exec.Command(binPath, args...)
-	cmd.Env = append(os.Environ(), "VORTEX_BROWSER_PROFILE="+profileDir)
+	cmd.Env = append(os.Environ(), "KEPHAL_BROWSER_PROFILE="+profileDir)
 	cmd.Env = append(cmd.Env, extraEnv...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -178,7 +178,7 @@ func (sc *SidecarConn) startLoops() {
 		ShmFrames:    true,
 	}
 	if sc.role == "surface" && sc.cb.OnTexture != nil && os.Getenv("MYGO_GPU") != "0" &&
-		os.Getenv("VORTEX_BROWSER_GPU") != "0" {
+		os.Getenv("KEPHAL_BROWSER_GPU") != "0" {
 		sc.texture = newTextureReceiver()
 		if sc.texture != nil {
 			hello.Texture, hello.TexturePort = sc.texture.hello()

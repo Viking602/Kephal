@@ -187,7 +187,7 @@ func formatCLIPreviewInMemory(cfg domain.CLITerminalConfig, hosts []domain.CLITe
 		if bin == "" {
 			bin = "tern"
 		}
-		return fmt.Sprintf("TERN_CONFIG_DIR(shell=%s) %s new tab vortex-agents --cwd <cwd>", shellPath, filepath.Base(bin))
+		return fmt.Sprintf("TERN_CONFIG_DIR(shell=%s) %s new tab kephal-agents --cwd <cwd>", shellPath, filepath.Base(bin))
 	case domain.CLITermHostWT:
 		return fmt.Sprintf("wt.exe -w 0 new-tab -d <cwd> -- %s", shellPath)
 	case domain.CLITermHostWezTerm:

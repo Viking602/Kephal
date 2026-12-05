@@ -139,7 +139,7 @@ func agySettingsFilePaths(env []string) []string {
 	return paths
 }
 
-// prepareAGYProbeHome isolates `agy models` and `agy -p /usage` under a Vortex-owned
+// prepareAGYProbeHome isolates `agy models` and `agy -p /usage` under a Kephal-owned
 // HOME directory (<dataDir>/runtime-profiles/agy/probe-home or a temporary directory)
 // with ONLY login credentials (macOS Keychains, Linux keyrings, gcloud ADC file,
 // antigravity-oauth-token, installation_id) and read-only runtime assets (bin, builtin)
@@ -160,7 +160,7 @@ func prepareAGYProbeHome(ctx context.Context, baseEnv []string) ([]string, func(
 			return baseEnv, func() {}
 		}
 	} else {
-		tmp, err := os.MkdirTemp("", "vortex-agy-probe-*")
+		tmp, err := os.MkdirTemp("", "kephal-agy-probe-*")
 		if err != nil {
 			return baseEnv, func() {}
 		}
@@ -292,17 +292,17 @@ func probeAGYUsageCLI(ctx context.Context, resolved platform.ResolvedExecutable,
 	cliCtx, cancel := context.WithTimeout(ctx, agyCLITimeout)
 	defer cancel()
 
-	tmpDir, err := os.MkdirTemp("", "vortex-agy-usage-*")
+	tmpDir, err := os.MkdirTemp("", "kephal-agy-usage-*")
 	if err != nil {
 		return nil, nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 
-	agentDir := filepath.Join(tmpDir, ".agents", "agents", "vortex-usage")
+	agentDir := filepath.Join(tmpDir, ".agents", "agents", "kephal-usage")
 	if err := os.MkdirAll(agentDir, 0o700); err == nil {
 		agentDoc := strings.Join([]string{
 			"---",
-			"name: vortex-usage",
+			"name: kephal-usage",
 			"description: Read CLI usage only",
 			"mainAgent: true",
 			"subagent: false",
@@ -344,7 +344,7 @@ func probeAGYUsageCLI(ctx context.Context, resolved platform.ResolvedExecutable,
 	args := append(append([]string(nil), resolved.PrefixArgs...),
 		"-p", "/usage",
 		"--output-format", "json",
-		"--agent", "vortex-usage",
+		"--agent", "kephal-usage",
 		"--print-timeout", fmt.Sprintf("%ds", timeoutSec),
 	)
 	cmd := exec.CommandContext(cliCtx, resolved.Path, args...)

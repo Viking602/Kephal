@@ -12,7 +12,7 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
-// Tab 8: Remote Access — Zero-account E2EE VortexRelayHost & VortexRelayClient control center.
+// Tab 8: Remote Access — Zero-account E2EE KephalRelayHost & KephalRelayClient control center.
 func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 	if !s.relay.loaded && !s.relay.loading && s.connected {
 		s.loadRelayStatus()
@@ -36,7 +36,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 		s.relay.state.LastError = ""
 	}
 
-	// --- Section 1: Host PC (VortexRelayHost) ---
+	// --- Section 1: Host PC (KephalRelayHost) ---
 	s.settingsFlatGroup(c, p, s.tr("Host PC (Accept remote connections)"), func() {
 		statusLbl, statusCol, statusBg := s.relayStatusBadge(p, st.Status, st.ConnectedCount)
 		s.settingsFlatRow(c, p,
@@ -62,10 +62,10 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 			// Relay URL
 			ui.Column(c).FillWidth().Gap(5).Children(func() {
 				ui.Text(c, s.tr("Relay server URL")).FontSize(12.5).FontWeight(560).TextColor(p.Text)
-				ui.Text(c, s.tr("Cloudflare Workers or self-hosted vortex-relay URL (leave blank until deployed).")).
+				ui.Text(c, s.tr("Cloudflare Workers or self-hosted kephal-relay URL (leave blank until deployed).")).
 					FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted)
 				glassFieldInput(c.Key("relay-url-input"), p, &s.relay.relayURL, field.InputProps{
-					Placeholder: "https://vortex-relay.<your-subdomain>.workers.dev",
+					Placeholder: "https://kephal-relay.<your-subdomain>.workers.dev",
 					Size:        ltheme.Middle,
 				}).FillWidth()
 			})
@@ -202,7 +202,7 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 		}
 	})
 
-	// --- Section 3: Peer PC Client Mode (VortexRelayClient) ---
+	// --- Section 3: Peer PC Client Mode (KephalRelayClient) ---
 	s.settingsFlatGroup(c, p, s.tr("Connect to a Remote Host (Peer Client)"), func() {
 		cl := st.Client
 		s.animatedDisclosure(c, "relay-client-connected", cl.Connected, reduceMotion, func() {
@@ -258,14 +258,14 @@ func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
 			modeStage.Children(func() {
 				if s.relay.clientMode == 0 {
 					glassFieldInput(c.Key("relay-client-qr-in"), p, &s.relay.clientQRURI, field.InputProps{
-						Placeholder: "vortex-relay://pair?v=1&r=...&c=7K4M-9P2X",
+						Placeholder: "kephal-relay://pair?v=1&r=...&c=7K4M-9P2X",
 						Size:        ltheme.Middle,
 					}).FillWidth()
 				} else {
 					ui.Row(c).FillWidth().Gap(10).Children(func() {
 						ui.Box(c).Grow(2).MinWidth(0).Children(func() {
 							glassFieldInput(c.Key("relay-client-url-in"), p, &s.relay.clientURL, field.InputProps{
-								Placeholder: "https://vortex-relay.<your-subdomain>.workers.dev",
+								Placeholder: "https://kephal-relay.<your-subdomain>.workers.dev",
 								Size:        ltheme.Middle,
 							}).FillWidth()
 						})

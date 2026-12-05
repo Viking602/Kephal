@@ -40,7 +40,7 @@ func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 // ProbeMCP performs a lightweight live MCP handshake (initialize + tools/list)
-// using Vortex's built-in Go MCP SDK client without launching any Agent CLI.
+// using Kephal's built-in Go MCP SDK client without launching any Agent CLI.
 func ProbeMCP(parent context.Context, raw domain.MCPServerConfig) domain.MCPProbeResult {
 	cfg := raw.Clone()
 	timeout := 12 * time.Second
@@ -51,7 +51,7 @@ func ProbeMCP(parent context.Context, raw domain.MCPServerConfig) domain.MCPProb
 	defer cancel()
 
 	start := time.Now()
-	client := mcp.NewClient(&mcp.Implementation{Name: "vortex-probe", Version: "0.1.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "kephal-probe", Version: "0.1.0"}, nil)
 
 	var transport mcp.Transport
 	switch cfg.Transport {

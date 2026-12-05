@@ -7,8 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"vortex-browser-engine/internal/output"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/output"
+	"kephal-browser-engine/internal/wire"
 )
 
 const RingSlots = 3

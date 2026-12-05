@@ -21,7 +21,7 @@ import (
 )
 
 // Codec decodes AGY's print-mode stream-json output. It backs the legacy transport
-// (StreamAdapter, VORTEX_AGY_TRANSPORT=stream-json) and the CLI probes; live turns use the
+// (StreamAdapter, KEPHAL_AGY_TRANSPORT=stream-json) and the CLI probes; live turns use the
 // ACP adapter in acp.go.
 type Codec struct{}
 

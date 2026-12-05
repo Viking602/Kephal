@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"unsafe"
 
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/policy"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/policy"
+	"kephal-browser-engine/internal/wire"
 )
 
 func (t *cefTab) sitePermissions(msg wire.HostMsg) {

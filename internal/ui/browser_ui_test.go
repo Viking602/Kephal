@@ -22,7 +22,7 @@ import (
 
 func saveOptionalBrowserShot(t *testing.T, tester *ui.Tester, name string) {
 	t.Helper()
-	dir := os.Getenv("VORTEX_BROWSER_SHOT_DIR")
+	dir := os.Getenv("KEPHAL_BROWSER_SHOT_DIR")
 	if dir == "" {
 		return
 	}
@@ -532,7 +532,7 @@ func TestInteractiveBrowserChromeLayoutAndNoChecks(t *testing.T) {
 		{
 			Snapshot: browser.TabSnapshot{
 				TabID:       10,
-				URL:         "https://github.com/google/vortex",
+				URL:         "https://github.com/google/kephal",
 				Title:       "Dev Dashboard",
 				CanGoBack:   true,
 				Loading:     true,
@@ -579,7 +579,7 @@ func TestInteractiveBrowserChromeLayoutAndNoChecks(t *testing.T) {
 
 	// Open floating Find bar
 	pv.browser.findOpen = true
-	pv.browser.findQuery = "vortex"
+	pv.browser.findQuery = "kephal"
 	settleFrames(t, tester, 600*time.Millisecond)
 	for _, want := range []string{"Dev Dashboard", "Local Preview", "125%", "2 / 5"} {
 		if !tester.HasText(want) {

@@ -50,7 +50,7 @@ type ConfigurableCodec interface {
 
 // CustomModelCodec is optionally implemented by stream-json codecs that resolve
 // user-configured custom model providers into bare CLI model flags, per-run
-// environment overrides, stripped auth vars, and qualified Vortex bound IDs.
+// environment overrides, stripped auth vars, and qualified Kephal bound IDs.
 type CustomModelCodec interface {
 	ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider) (effectiveThread domain.Thread, extraEnv []domain.EnvVar, stripEnv []string, boundModel string)
 }
@@ -935,8 +935,8 @@ func childEnvWithStrip(extraStrip []string, extra []domain.EnvVar) []string {
 	strip = append(strip, "CLAUDECODE", "CODEX_THREAD_ID")
 	strip = append(strip, extraStrip...)
 	env := agent.BuildEnv(os.Environ(), strip, extra)
-	// Suppress background CLI self-updater during Vortex-managed invocations;
-	// updates are surfaced explicitly in Vortex Settings.
+	// Suppress background CLI self-updater during Kephal-managed invocations;
+	// updates are surfaced explicitly in Kephal Settings.
 	return agent.WithDefaultEnv(env,
 		domain.EnvVar{Key: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
 		domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"},

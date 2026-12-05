@@ -3,7 +3,7 @@ package browser
 import (
 	"fmt"
 
-	"github.com/egoist/mygo/vorteximage"
+	"github.com/egoist/mygo/kephalimage"
 	"golang.org/x/sys/windows"
 )
 
@@ -17,17 +17,17 @@ type cachedTextureHandle struct {
 type textureReceiver struct {
 	engine  windows.Handle
 	stream  uint64
-	probe   *vorteximage.TextureProbe
+	probe   *kephalimage.TextureProbe
 	handles map[uint64]cachedTextureHandle
 	order   []uint64
 }
 
 func newTextureReceiver() *textureReceiver {
-	probe := vorteximage.NewTextureProbe()
+	probe := kephalimage.NewTextureProbe()
 	if probe == nil {
 		return nil
 	}
-	return &textureReceiver{stream: vorteximage.NewTextureStream(), probe: probe}
+	return &textureReceiver{stream: kephalimage.NewTextureStream(), probe: probe}
 }
 
 func (r *textureReceiver) hello() (string, string) { return "d3d11", "" }

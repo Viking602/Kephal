@@ -269,7 +269,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 				ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
 					ui.Row(c).Height(44).Padding(0, 12, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).
 						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-						vortexBrandMark(c, p, 15)
+						kephalBrandMark(c, p, 15)
 						ui.Text(c, s.tr("Settings")).FontSize(14.5).FontWeight(650).TextColor(p.Text).SingleLine()
 						ui.Spacer(c)
 						if s.settingsTab == 1 {
@@ -627,7 +627,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 		BorderWidth(0, 1, 0, 0).BorderColor(railBorder).Children(func() {
 		// Modal sheet title header
 		ui.Row(c).Height(50).Padding(0, 14, 0, 16).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-			vortexBrandMark(c, p, 16)
+			kephalBrandMark(c, p, 16)
 			ui.Text(c, s.tr("Settings")).FontSize(14.5).FontWeight(650).TextColor(p.Text).SingleLine()
 		})
 

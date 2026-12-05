@@ -17,7 +17,7 @@ func createRegion(shmDir string, poolID uint64, totalBytes int) (*region, error)
 	if err := os.MkdirAll(shmDir, 0o700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(shmDir, fmt.Sprintf("vortex-cef-%d-%d.shm", os.Getpid(), poolID))
+	path := filepath.Join(shmDir, fmt.Sprintf("kephal-cef-%d-%d.shm", os.Getpid(), poolID))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err

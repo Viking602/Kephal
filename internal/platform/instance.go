@@ -17,9 +17,9 @@ type activateAck struct {
 	HWND uintptr `json:"hwnd,omitempty"`
 }
 
-// SingleInstance guards a Vortex GUI edition (isolated by dataDir) so at most
-// one main GUI process runs per edition (e.g. one Release in ~/.vortex and one
-// DEV in ~/.vortex-dev). A secondary launch signals the active instance over a
+// SingleInstance guards a Kephal GUI edition (isolated by dataDir) so at most
+// one main GUI process runs per edition (e.g. one Release in ~/.kephal and one
+// DEV in ~/.kephal-dev). A secondary launch signals the active instance over a
 // private local endpoint so the existing window restores and comes to the front.
 type SingleInstance struct {
 	lockFile *os.File

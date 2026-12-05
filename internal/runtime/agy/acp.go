@@ -17,10 +17,10 @@ import (
 	"kephal/internal/runtime/streamjson"
 )
 
-// TransportEnv selects how Vortex talks to AGY. The default is the ACP server
+// TransportEnv selects how Kephal talks to AGY. The default is the ACP server
 // (`agy acp`); "stream-json" restores the legacy print-mode adapter, which cannot show
 // reasoning text.
-const TransportEnv = "VORTEX_AGY_TRANSPORT"
+const TransportEnv = "KEPHAL_AGY_TRANSPORT"
 
 const agyRestriction = "Supports supervised, auto-accept edits, auto, and full-access modes."
 

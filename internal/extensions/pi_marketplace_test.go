@@ -285,7 +285,7 @@ export default function (pi) {
   pi.on("tool_call", async (_e, ctx) => { await ctx.ui.confirm("Proceed?", "ok"); });
 }
 `), 0o600)
-	upClean, ok := InspectPluginPath(cleanExt, domain.OriginVortex)
+	upClean, ok := InspectPluginPath(cleanExt, domain.OriginKephal)
 	if !ok || upClean.Item.PiCompat == nil || upClean.Item.PiCompat.Level != domain.PiCompatCompatible {
 		t.Fatalf("expected clean local .ts compatible, got ok=%v compat=%+v", ok, upClean.Item.PiCompat)
 	}

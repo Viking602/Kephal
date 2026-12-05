@@ -309,7 +309,7 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 		card.Children(func() {
 			// ── Top: Escape Orbit brand mark + native wordmark + nav ──
 			ui.Row(c).Height(headerH).Padding(headerPadTop, rightPad, headerPadBottom, leftPad).Gap(4).AlignItems(ui.Center).Shrink(0).DragWindow().Children(func() {
-				vortexSidebarBrand(c, p)
+				kephalSidebarBrand(c, p)
 				ui.Spacer(c)
 				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 					navBtn := func(key, title string, icon *ui.SVG, disabled bool, onClick func()) {

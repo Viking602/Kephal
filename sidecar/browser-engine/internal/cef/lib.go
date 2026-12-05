@@ -308,7 +308,7 @@ func MaybeExecuteSubprocess() (bool, int) {
 func ExecuteSubprocess() int {
 	l, err := Load(ResolveCEFDir())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "vortex-browser-engine subprocess: %v\n", err)
+		fmt.Fprintf(os.Stderr, "kephal-browser-engine subprocess: %v\n", err)
 		return 1
 	}
 	initCallbacks()
@@ -346,10 +346,10 @@ func Initialize(opts InitOptions) (*Lib, error) {
 	initCallbacks()
 	if opts.GPUCompositor {
 		// CEF child processes run the same command-line callback.
-		_ = os.Setenv("VORTEX_CEF_GPU_COMPOSITOR", "1")
+		_ = os.Setenv("KEPHAL_CEF_GPU_COMPOSITOR", "1")
 	}
 	if opts.AdapterLUID != "" {
-		_ = os.Setenv("VORTEX_CEF_ADAPTER_LUID", opts.AdapterLUID)
+		_ = os.Setenv("KEPHAL_CEF_ADAPTER_LUID", opts.AdapterLUID)
 	}
 
 	_ = os.MkdirAll(opts.ProfileDir, 0o700)

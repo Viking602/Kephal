@@ -65,7 +65,7 @@ type imageViewerMorphSnapshot struct {
 var testImageViewerObserver func(snap imageViewerMorphSnapshot)
 
 // isPreviewableImagePath reports whether p has an image file extension that
-// Vortex's built-in image viewer can render natively.
+// Kephal's built-in image viewer can render natively.
 func isPreviewableImagePath(p string) bool {
 	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg":
@@ -975,7 +975,7 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 	}
 
 	ui.Overlay(c, func() {
-		layer := ui.Box(c.Key("vortex-image-lightbox")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+		layer := ui.Box(c.Key("kephal-image-lightbox")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
 			Background(scaleColorAlpha(backdropCol, backdropAlpha)).Cursor(ui.CursorDefault)
 		if closing {
 			layer.IgnoreInput(true)

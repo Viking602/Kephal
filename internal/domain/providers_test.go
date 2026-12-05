@@ -180,7 +180,7 @@ func TestCustomModelResolveAndEffectiveAgents(t *testing.T) {
 	}
 
 	cfgKey, envVar := CodexProviderConfigKey("deepseek-prod")
-	if cfgKey != "vortex_deepseek_prod" || envVar != "VORTEX_PROVIDER_DEEPSEEK_PROD_API_KEY" {
+	if cfgKey != "kephal_deepseek_prod" || envVar != "KEPHAL_PROVIDER_DEEPSEEK_PROD_API_KEY" {
 		t.Fatalf("unexpected codex config key/env: %q / %q", cfgKey, envVar)
 	}
 

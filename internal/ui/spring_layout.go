@@ -1041,7 +1041,7 @@ func (s *desktop) atelierTopCommandBar(c *ui.Context, p palette, chrome atelierC
 					branchMaxW = 92
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Shrink(1).Children(func() {
-					vortexBrandMark(c, p, 17)
+					kephalBrandMark(c, p, 17)
 					ui.Text(c, buildinfo.ProductName).FontSize(14).FontWeight(660).LetterSpacing(-0.2).
 						TextColor(p.Text).SingleLine().Shrink(0)
 

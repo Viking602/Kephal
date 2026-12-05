@@ -13,7 +13,7 @@ const (
 	OriginSystem        ExtensionOrigin = "system"
 	OriginSharedAgents  ExtensionOrigin = "shared-agents"
 	OriginProjectAgents ExtensionOrigin = "project-agents"
-	OriginVortex        ExtensionOrigin = "vortex"
+	OriginKephal        ExtensionOrigin = "kephal"
 	OriginHostClaude    ExtensionOrigin = "host-claude"
 	OriginHostCodex     ExtensionOrigin = "host-codex"
 	OriginHostAGY       ExtensionOrigin = "host-agy"
@@ -25,7 +25,7 @@ const (
 func HostOriginForRuntime(rt string) ExtensionOrigin {
 	id := strings.ToLower(strings.TrimSpace(rt))
 	if id == "" {
-		return OriginVortex
+		return OriginKephal
 	}
 	return ExtensionOrigin("host-" + id)
 }
@@ -90,7 +90,7 @@ func RuntimeFilterAllows(runtimes []string, rt string) bool {
 	return false
 }
 
-// ManagedSkill represents a skill explicitly created in or imported into Vortex.
+// ManagedSkill represents a skill explicitly created in or imported into Kephal.
 type ManagedSkill struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
@@ -123,19 +123,17 @@ const (
 	BuiltinWorkspaceMCPID = "kephal"
 	BuiltinComputerMCPID  = "kephal_computer"
 	BuiltinBrowserMCPID   = "kephal_browser"
-
-	legacyWorkspaceMCPID = "vortex"
 )
 
-// CanonicalBuiltinMCPID maps current and legacy built-in server IDs to their
-// current IDs. It returns an empty string for other servers.
+// CanonicalBuiltinMCPID maps built-in server IDs to their canonical IDs.
+// It returns an empty string for other servers.
 func CanonicalBuiltinMCPID(id string) string {
 	switch strings.ToLower(strings.TrimSpace(id)) {
-	case BuiltinWorkspaceMCPID, legacyWorkspaceMCPID:
+	case BuiltinWorkspaceMCPID:
 		return BuiltinWorkspaceMCPID
-	case BuiltinComputerMCPID, "vortex_computer":
+	case BuiltinComputerMCPID:
 		return BuiltinComputerMCPID
-	case BuiltinBrowserMCPID, "vortex_browser":
+	case BuiltinBrowserMCPID:
 		return BuiltinBrowserMCPID
 	default:
 		return ""
@@ -250,7 +248,7 @@ func NormalizeHookEvent(raw HookEvent) HookEvent {
 	}
 }
 
-// HookEventSupportsRuntime reports whether runtime rt natively (or via Vortex shim) supports event.
+// HookEventSupportsRuntime reports whether runtime rt natively (or via Kephal shim) supports event.
 func HookEventSupportsRuntime(ev HookEvent, rt string) bool {
 	rt = strings.ToLower(strings.TrimSpace(rt))
 	if rt == "" || !IsKnownRuntime(rt) {
@@ -268,11 +266,11 @@ func HookEventSupportsRuntime(ev HookEvent, rt string) bool {
 	}
 }
 
-// HookMode controls whether a hook runs via Vortex's cross-agent shim or raw native command.
+// HookMode controls whether a hook runs via Kephal's cross-agent shim or raw native command.
 type HookMode string
 
 const (
-	HookModeUnified HookMode = "unified" // Wrapped with `vortex hook-shim` for normalized env/exit-code behavior across all CLIs.
+	HookModeUnified HookMode = "unified" // Wrapped with `kephal hook-shim` for normalized env/exit-code behavior across all CLIs.
 	HookModeNative  HookMode = "native"  // Direct raw shell command passed straight to the CLI hook runner.
 )
 
@@ -369,7 +367,7 @@ type PluginHookSpec struct {
 	TimeoutSec int       `json:"timeout_sec,omitempty"`
 }
 
-// PluginBadge is a lightweight declarative status pill rendered natively by the Vortex UI.
+// PluginBadge is a lightweight declarative status pill rendered natively by the Kephal UI.
 type PluginBadge struct {
 	PluginID string `json:"plugin_id,omitempty"`
 	ID       string `json:"id"`
@@ -404,7 +402,7 @@ type PluginInvokeResult struct {
 	Error      string           `json:"error,omitempty"`
 }
 
-// ManagedPlugin represents a plugin bundle explicitly imported or registered in Vortex.
+// ManagedPlugin represents a plugin bundle explicitly imported or registered in Kephal.
 type ManagedPlugin struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
@@ -448,7 +446,7 @@ func (p ProjectExtensionOverride) Clone() ProjectExtensionOverride {
 	}
 }
 
-// ExtensionSettings persists Vortex's clean-startup policy, .agents overrides,
+// ExtensionSettings persists Kephal's clean-startup policy, .agents overrides,
 // managed Skills / MCP / Plugins / Hooks, and per-project overrides in extensions.json.
 type ExtensionSettings struct {
 	Version               int                                 `json:"version,omitempty"`
@@ -552,7 +550,7 @@ func (s ExtensionSettings) Clone() ExtensionSettings {
 	return out
 }
 
-// SkillItem is one visible skill entry surfaced in Vortex's Extensions UI.
+// SkillItem is one visible skill entry surfaced in Kephal's Extensions UI.
 type SkillItem struct {
 	Key         string          `json:"key"`
 	Name        string          `json:"name"`
@@ -567,7 +565,7 @@ type SkillItem struct {
 	Editable    bool            `json:"editable,omitempty"`
 }
 
-// MCPItem is one visible MCP server entry surfaced in Vortex's Extensions UI.
+// MCPItem is one visible MCP server entry surfaced in Kephal's Extensions UI.
 type MCPItem struct {
 	Key      string          `json:"key"`
 	Config   MCPServerConfig `json:"config"`
@@ -575,7 +573,7 @@ type MCPItem struct {
 	ReadOnly bool            `json:"read_only,omitempty"`
 }
 
-// PluginItem is one visible plugin bundle surfaced in Vortex's Extensions UI,
+// PluginItem is one visible plugin bundle surfaced in Kephal's Extensions UI,
 // including unpacked counts of its Skills, MCPs, Hooks, embedded moejs script
 // capabilities, and any Claude-native extras.
 type PluginItem struct {
@@ -595,7 +593,7 @@ type PluginItem struct {
 	HookEvents        []HookEvent         `json:"hook_events,omitempty"`
 	ClaudeNativeExtra []string            `json:"claude_native_extra,omitempty"` // e.g. ["commands", "agents", "lsp"]
 	PiNativeExtra     []string            `json:"pi_native_extra,omitempty"`     // e.g. ["extensions", "prompts", "themes"]
-	PiCompat          *PiCompatReport     `json:"pi_compat,omitempty"`           // Static Vortex RPC compatibility report for Pi plugins
+	PiCompat          *PiCompatReport     `json:"pi_compat,omitempty"`           // Static Kephal RPC compatibility report for Pi plugins
 	Script            *PluginScriptConfig `json:"script,omitempty"`
 	ScriptCommands    []PluginCommandSpec `json:"script_commands,omitempty"`
 	ScriptTools       []PluginToolSpec    `json:"script_tools,omitempty"`
@@ -604,7 +602,7 @@ type PluginItem struct {
 	ScriptError       string              `json:"script_error,omitempty"`
 }
 
-// HookItem is one visible lifecycle hook entry surfaced in Vortex's Extensions UI.
+// HookItem is one visible lifecycle hook entry surfaced in Kephal's Extensions UI.
 type HookItem struct {
 	Key      string     `json:"key"`
 	Config   HookConfig `json:"config"`
@@ -709,7 +707,7 @@ type ExtensionsState struct {
 	DataDir         string                             `json:"data_dir,omitempty"`
 }
 
-// PiCompatLevel classifies how well a Pi plugin/package works inside Vortex's
+// PiCompatLevel classifies how well a Pi plugin/package works inside Kephal's
 // isolated headless RPC runtime (`pi --mode rpc`, 0-intrusion private store).
 type PiCompatLevel string
 
@@ -731,7 +729,7 @@ type PiCompatIssue struct {
 }
 
 // PiCompatReport summarizes compatibility of a Pi package/plugin with the current
-// Vortex runtime (OS, arch, headless RPC mode, builtin:mcp, no-Anthropic policy).
+// Kephal runtime (OS, arch, headless RPC mode, builtin:mcp, no-Anthropic policy).
 type PiCompatReport struct {
 	Level          PiCompatLevel   `json:"level"`
 	HardBlocked    bool            `json:"hard_blocked,omitempty"`

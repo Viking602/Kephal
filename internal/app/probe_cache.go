@@ -381,15 +381,15 @@ func probeConfigHash(rt string, cfg domain.RuntimeConfig) string {
 	write("extra", strings.TrimSpace(cfg.ExtraArgs))
 	switch strings.ToLower(strings.TrimSpace(rt)) {
 	case "codex":
-		write("env_override", os.Getenv("VORTEX_CODEX"))
+		write("env_override", os.Getenv("KEPHAL_CODEX"))
 	case "claude":
-		write("env_override", os.Getenv("VORTEX_CLAUDE"))
+		write("env_override", os.Getenv("KEPHAL_CLAUDE"))
 	case "agy":
-		write("env_override", os.Getenv("VORTEX_AGY"))
+		write("env_override", os.Getenv("KEPHAL_AGY"))
 	case "pi":
-		write("env_override", os.Getenv("VORTEX_PI"))
+		write("env_override", os.Getenv("KEPHAL_PI"))
 	case "dim":
-		write("env_override", os.Getenv("VORTEX_DIM"))
+		write("env_override", os.Getenv("KEPHAL_DIM"))
 	}
 	if len(cfg.Env) > 0 {
 		envs := make([]domain.EnvVar, len(cfg.Env))

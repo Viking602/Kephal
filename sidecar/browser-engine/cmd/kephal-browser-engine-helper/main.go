@@ -4,7 +4,7 @@ import (
 	"os"
 	"runtime"
 
-	"vortex-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/cef"
 )
 
 func init() {

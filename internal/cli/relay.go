@@ -23,12 +23,12 @@ import (
 )
 
 // runRelay handles `kephal relay <subcommand>`:
-//   - status   : show live Host & Client relay status from the running Vortex daemon
-//   - host     : run a standalone E2EE VortexRelayHost (or configure & print QR pairing)
+//   - status   : show live Host & Client relay status from the running Kephal daemon
+//   - host     : run a standalone E2EE KephalRelayHost (or configure & print QR pairing)
 //   - pair     : pair a Peer PC Client via --qr or --relay + --code
 //   - connect  : connect a Peer PC Client (--cred or saved --host-id) with --ping or local --listen proxy
-//   - revoke   : revoke a paired peer on the running Vortex daemon
-//   - ctl      : execute a Vortex RPC against the currently connected remote Host over E2EE
+//   - revoke   : revoke a paired peer on the running Kephal daemon
+//   - ctl      : execute a Kephal RPC against the currently connected remote Host over E2EE
 func runRelay(ctx context.Context, dataDir string, client ipc.Client, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: kephal relay <status|host|pair|connect|revoke|ctl> [flags]")
@@ -105,10 +105,10 @@ func runRelay(ctx context.Context, dataDir string, client ipc.Client, args []str
 
 func runRelayStandaloneHost(parent context.Context, dataDir string, args []string) error {
 	fs := flag.NewFlagSet("relay host", flag.ContinueOnError)
-	relayURL := fs.String("relay", os.Getenv("VORTEX_RELAY_URL"), "Relay server URL (e.g. https://vortex-relay.<you>.workers.dev)")
+	relayURL := fs.String("relay", os.Getenv("KEPHAL_RELAY_URL"), "Relay server URL (e.g. https://kephal-relay.<you>.workers.dev)")
 	targetURL := fs.String("target", "", "Optional local HTTP/WS target URL to reverse-proxy inside E2EE")
 	hostName := fs.String("name", "", "Display host name")
-	regKey := fs.String("key", os.Getenv("VORTEX_RELAY_KEY"), "Optional relay registration key")
+	regKey := fs.String("key", os.Getenv("KEPHAL_RELAY_KEY"), "Optional relay registration key")
 	storePath := fs.String("store", filepath.Join(dataDir, "relay", "host.json"), "Peer store JSON path")
 	noPair := fs.Bool("no-pair", false, "Skip opening an initial SPAKE2 pairing session")
 	ttl := fs.Int("ttl", 300, "Initial pairing code TTL in seconds")
@@ -129,16 +129,16 @@ func runRelayStandaloneHost(parent context.Context, dataDir string, args []strin
 		TargetHTTPURL:   *targetURL,
 		PeerStore:       relay.NewFilePeerStore(*storePath),
 		OnStatusChange: func(st relay.HostStatus) {
-			fmt.Fprintf(os.Stderr, "[vortex-relay] host status: %s\n", st)
+			fmt.Fprintf(os.Stderr, "[kephal-relay] host status: %s\n", st)
 		},
 		OnPeerConnected: func(peer relay.ConnectedPeerInfo) {
-			fmt.Fprintf(os.Stderr, "[vortex-relay] peer connected: %s (%s) SAS=%s\n", peer.Label, peer.PeerID, peer.SAS)
+			fmt.Fprintf(os.Stderr, "[kephal-relay] peer connected: %s (%s) SAS=%s\n", peer.Label, peer.PeerID, peer.SAS)
 		},
 		OnPeerDisconnected: func(peer relay.ConnectedPeerInfo) {
-			fmt.Fprintf(os.Stderr, "[vortex-relay] peer disconnected: %s (%s)\n", peer.Label, peer.PeerID)
+			fmt.Fprintf(os.Stderr, "[kephal-relay] peer disconnected: %s (%s)\n", peer.Label, peer.PeerID)
 		},
 		OnError: func(err error) {
-			fmt.Fprintf(os.Stderr, "[vortex-relay] error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[kephal-relay] error: %v\n", err)
 		},
 	})
 	if err != nil {
@@ -167,11 +167,11 @@ func runRelayStandaloneHost(parent context.Context, dataDir string, args []strin
 			res, werr := pair.WaitForPeer(ctx)
 			if werr != nil {
 				if ctx.Err() == nil {
-					fmt.Fprintf(os.Stderr, "[vortex-relay] pairing ended: %v\n", werr)
+					fmt.Fprintf(os.Stderr, "[kephal-relay] pairing ended: %v\n", werr)
 				}
 				return
 			}
-			fmt.Fprintf(os.Stderr, "[vortex-relay] paired device %q (%s) SAS=%s\n", res.Peer.Label, res.Peer.PeerID, res.SAS)
+			fmt.Fprintf(os.Stderr, "[kephal-relay] paired device %q (%s) SAS=%s\n", res.Peer.Label, res.Peer.PeerID, res.SAS)
 		}()
 	}
 
@@ -181,9 +181,9 @@ func runRelayStandaloneHost(parent context.Context, dataDir string, args []strin
 
 func runRelayPair(ctx context.Context, client ipc.Client, args []string) error {
 	fs := flag.NewFlagSet("relay pair", flag.ContinueOnError)
-	relayURL := fs.String("relay", os.Getenv("VORTEX_RELAY_URL"), "Relay server URL")
+	relayURL := fs.String("relay", os.Getenv("KEPHAL_RELAY_URL"), "Relay server URL")
 	code := fs.String("code", "", "Short pairing code (e.g. 7K4M-9P2X)")
-	qrURI := fs.String("qr", "", "QR URI (vortex-relay://...)")
+	qrURI := fs.String("qr", "", "QR URI (kephal-relay://...)")
 	deviceName := fs.String("name", "", "Device name shown on the Host")
 	outPath := fs.String("out", "", "Save PeerCredential JSON to this file (0600); if omitted, saves into Kephal daemon")
 	connectNow := fs.Bool("connect", false, "Connect immediately when pairing via Kephal daemon")

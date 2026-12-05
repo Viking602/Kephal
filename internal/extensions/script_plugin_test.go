@@ -57,8 +57,8 @@ func TestScriptPluginEndToEndDiscoveryMaterializeAndHookShim(t *testing.T) {
 		t.Fatalf("expected DiscoverManagedCommands to expose plugin slash command, got %+v", cmds)
 	}
 
-	// 4. buildHookCommand emits `vortex hook-shim --plugin-dir ... --handler onPreToolUse`.
-	cmdStr := buildHookCommand(up.Hooks[0].Config, "codex", "/usr/local/bin/vortex", dataDir)
+	// 4. buildHookCommand emits `kephal hook-shim --plugin-dir ... --handler onPreToolUse`.
+	cmdStr := buildHookCommand(up.Hooks[0].Config, "codex", "/usr/local/bin/kephal", dataDir)
 	if !strings.Contains(cmdStr, "hook-shim") || !strings.Contains(cmdStr, "--plugin-dir") || !strings.Contains(cmdStr, "onPreToolUse") {
 		t.Fatalf("unexpected script hook command line: %s", cmdStr)
 	}

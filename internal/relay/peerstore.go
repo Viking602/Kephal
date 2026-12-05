@@ -106,7 +106,7 @@ type hostStateFile struct {
 }
 
 // FilePeerStore persists Host identity and authorized peers in a 0600 JSON file
-// compatible with vortex-relay's FilePeerStore (`host.json`).
+// compatible with kephal-relay's FilePeerStore (`host.json`).
 type FilePeerStore struct {
 	mu       sync.Mutex
 	filePath string

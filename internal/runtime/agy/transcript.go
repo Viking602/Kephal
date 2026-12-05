@@ -23,9 +23,9 @@ var (
 	agyIsolatedRoots    []string
 )
 
-// RegisterIsolatedBrainRoot registers a Vortex-owned AGY brain root (e.g.
+// RegisterIsolatedBrainRoot registers a Kephal-owned AGY brain root (e.g.
 // <dataDir>/runtime-profiles/agy/state/brain) so legacy stream-json transcript
-// syncing resolves conversations inside Vortex's isolated directory first.
+// syncing resolves conversations inside Kephal's isolated directory first.
 func RegisterIsolatedBrainRoot(root string) {
 	root = strings.TrimSpace(root)
 	if root == "" {
@@ -42,7 +42,7 @@ func RegisterIsolatedBrainRoot(root string) {
 }
 
 func defaultAGYTranscriptRoot() string {
-	if v := strings.TrimSpace(os.Getenv("VORTEX_AGY_BRAIN_DIR")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("KEPHAL_AGY_BRAIN_DIR")); v != "" {
 		return v
 	}
 	home, err := os.UserHomeDir()

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"vortex-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/cef"
 )
 
 func TestWindowsDXGIAdapterDescSize(t *testing.T) {

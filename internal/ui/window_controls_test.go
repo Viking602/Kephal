@@ -12,7 +12,7 @@ import (
 
 func saveCroppedTopRightShot(t *testing.T, name string, full *image.RGBA) {
 	t.Helper()
-	dir := os.Getenv("VORTEX_WALLPAPER_SHOT_DIR")
+	dir := os.Getenv("KEPHAL_WALLPAPER_SHOT_DIR")
 	if dir == "" || full == nil {
 		return
 	}

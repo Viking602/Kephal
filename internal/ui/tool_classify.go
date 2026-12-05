@@ -1568,7 +1568,7 @@ func (s *desktop) summarizeToolGroup(parsed []parsedTool) (label string, icon *u
 
 func (s *desktop) classifyComputerMCPTool(title string, e domain.Entry, running, interrupted, isErr bool, exitCode *int) (parsedTool, bool) {
 	low := strings.ToLower(strings.TrimSpace(title))
-	if !strings.Contains(low, domain.BuiltinComputerMCPID) && !strings.Contains(low, "vortex_computer") {
+	if !strings.Contains(low, domain.BuiltinComputerMCPID) {
 		return parsedTool{}, false
 	}
 	zh := s.isZH()

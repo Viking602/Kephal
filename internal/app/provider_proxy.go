@@ -27,15 +27,15 @@ import (
 const (
 	defaultCodexOAuthUpstream = "https://chatgpt.com/backend-api"
 	defaultCodexAPIUpstream   = "https://api.openai.com/v1"
-	proxyTokenHeader          = "X-Vortex-Proxy-Token"
+	proxyTokenHeader          = "X-Kephal-Proxy-Token"
 )
 
 // providerProxy is a per-daemon local loopback HTTP server (127.0.0.1:0) that provides:
-//  1. Dynamic Codex OAuth forwarding for Pi (`/_vortex/pi-codex/...`): Pi sends an
+//  1. Dynamic Codex OAuth forwarding for Pi (`/_kephal/pi-codex/...`): Pi sends an
 //     unsigned placeholder JWT carrying chatgpt_account_id; the proxy reads the freshest
 //     ~/.codex/auth.json right at request time and injects real Authorization/account headers.
 //  2. OpenAI Responses API <-> Chat Completions protocol translation for Codex
-//     (`/_vortex/codex-chat/{providerID}/responses`): allows Codex CLI (which speaks Responses
+//     (`/_kephal/codex-chat/{providerID}/responses`): allows Codex CLI (which speaks Responses
 //     API natively) to seamlessly drive Chat Completions providers like DeepSeek, OpenRouter,
 //     SiliconFlow, xAI, and Ollama without relying on deprecated `wire_api = "chat"`.
 type providerProxy struct {
@@ -165,7 +165,7 @@ func extractPlaceholderProxyToken(jwt string) string {
 		return ""
 	}
 	var claims struct {
-		ProxyToken string `json:"vortex_proxy_token"`
+		ProxyToken string `json:"kephal_proxy_token"`
 	}
 	if json.Unmarshal(payload, &claims) != nil {
 		return ""
@@ -179,13 +179,13 @@ func (p *providerProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case strings.HasPrefix(r.URL.Path, "/_vortex/pi-codex"):
+	case strings.HasPrefix(r.URL.Path, "/_kephal/pi-codex"):
 		p.handlePiCodexProxy(w, r)
-	case strings.HasPrefix(r.URL.Path, "/_vortex/codex-responses"):
+	case strings.HasPrefix(r.URL.Path, "/_kephal/codex-responses"):
 		p.handleCodexResponsesProxy(w, r)
-	case strings.HasPrefix(r.URL.Path, "/_vortex/codex-chat/"):
+	case strings.HasPrefix(r.URL.Path, "/_kephal/codex-chat/"):
 		p.handleCodexChatBridge(w, r)
-	case strings.HasPrefix(r.URL.Path, "/_vortex/dim-tier/"):
+	case strings.HasPrefix(r.URL.Path, "/_kephal/dim-tier/"):
 		p.handleDimTierProxy(w, r)
 	default:
 		writeProxyJSONError(w, http.StatusNotFound, "unknown proxy route")
@@ -198,12 +198,12 @@ func writeProxyJSONError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{
 			"message": msg,
-			"type":    "vortex_proxy_error",
+			"type":    "kephal_proxy_error",
 		},
 	})
 }
 
-// --- Route 1: Dynamic Codex Auth Proxy for Pi (`/_vortex/pi-codex/...`) ---
+// --- Route 1: Dynamic Codex Auth Proxy for Pi (`/_kephal/pi-codex/...`) ---
 
 func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Request) {
 	settings := p.getSettings()
@@ -218,7 +218,7 @@ func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	subPath := strings.TrimPrefix(r.URL.Path, "/_vortex/pi-codex")
+	subPath := strings.TrimPrefix(r.URL.Path, "/_kephal/pi-codex")
 	if subPath == "" {
 		subPath = "/"
 	}
@@ -263,7 +263,7 @@ func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Reques
 	streamCopyWithFlush(w, resp.Body)
 }
 
-// --- Route 1b: Generic OpenAI Responses Proxy for Codex OAuth / API Key (`/_vortex/codex-responses/...`) ---
+// --- Route 1b: Generic OpenAI Responses Proxy for Codex OAuth / API Key (`/_kephal/codex-responses/...`) ---
 // Enables ANY runtime supporting the OpenAI Responses API (such as DimAgent and future OpenAI Responses
 // clients) to execute OpenAI (Codex) models using the user's fresh ~/.codex/auth.json credentials.
 
@@ -280,7 +280,7 @@ func (p *providerProxy) handleCodexResponsesProxy(w http.ResponseWriter, r *http
 		return
 	}
 
-	subPath := strings.TrimPrefix(r.URL.Path, "/_vortex/codex-responses")
+	subPath := strings.TrimPrefix(r.URL.Path, "/_kephal/codex-responses")
 	wireTier := ""
 	if strings.HasPrefix(subPath, "/tier/") {
 		rest := strings.TrimPrefix(subPath, "/tier/")
@@ -388,10 +388,10 @@ func (p *providerProxy) handleCodexResponsesProxy(w http.ResponseWriter, r *http
 	streamCopyWithFlush(w, resp.Body)
 }
 
-// --- Route 3: DimAgent Custom/Magpie Service Tier Injection (`/_vortex/dim-tier/{providerID}/{tier}/...`) ---
+// --- Route 3: DimAgent Custom/Magpie Service Tier Injection (`/_kephal/dim-tier/{providerID}/{tier}/...`) ---
 
 func (p *providerProxy) handleDimTierProxy(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/_vortex/dim-tier/")
+	rest := strings.TrimPrefix(r.URL.Path, "/_kephal/dim-tier/")
 	provID, afterProv, ok := strings.Cut(rest, "/")
 	if !ok {
 		writeProxyJSONError(w, http.StatusBadRequest, "missing provider id or tier")
@@ -483,10 +483,10 @@ func (p *providerProxy) handleDimTierProxy(w http.ResponseWriter, r *http.Reques
 	streamCopyWithFlush(w, resp.Body)
 }
 
-// --- Route 2: Codex Responses API <-> Chat Completions Bridge (`/_vortex/codex-chat/{providerID}/...`) ---
+// --- Route 2: Codex Responses API <-> Chat Completions Bridge (`/_kephal/codex-chat/{providerID}/...`) ---
 
 func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/_vortex/codex-chat/")
+	rest := strings.TrimPrefix(r.URL.Path, "/_kephal/codex-chat/")
 	provID, subPath, _ := strings.Cut(rest, "/")
 	provID = domain.SanitizeProviderSlug(provID)
 	if provID == "" {
@@ -1292,7 +1292,7 @@ func copySafeForwardHeaders(dst, src http.Header) {
 		switch low {
 		case "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
 			"te", "trailers", "transfer-encoding", "upgrade", "content-length",
-			"authorization", "x-vortex-proxy-token", "chatgpt-account-id":
+			"authorization", "x-kephal-proxy-token", "chatgpt-account-id":
 			continue
 		}
 		for _, v := range vals {

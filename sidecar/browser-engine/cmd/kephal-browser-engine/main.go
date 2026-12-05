@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/server"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/server"
 )
 
 func init() {
@@ -24,7 +24,7 @@ func main() {
 		os.Exit(code)
 	}
 
-	sock := flag.String("socket", filepath.Join(os.TempDir(), "vortex-browser-engine.sock"), "private AF_UNIX socket path")
+	sock := flag.String("socket", filepath.Join(os.TempDir(), "kephal-browser-engine.sock"), "private AF_UNIX socket path")
 	profile := flag.String("profile", "", "browser profile directory")
 	printCefDir := flag.Bool("print-cef-dir", false, "print resolved CEF runtime directory and exit")
 	flag.Parse()
@@ -36,10 +36,10 @@ func main() {
 
 	profDir := *profile
 	if profDir == "" {
-		profDir = os.Getenv("VORTEX_BROWSER_PROFILE")
+		profDir = os.Getenv("KEPHAL_BROWSER_PROFILE")
 	}
 	if profDir == "" {
-		profDir = filepath.Join(os.TempDir(), "vortex-browser-profile")
+		profDir = filepath.Join(os.TempDir(), "kephal-browser-profile")
 	}
 
 	err := server.Run(server.Options{
@@ -51,7 +51,7 @@ func main() {
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "vortex-browser-engine: %v\n", err)
+		fmt.Fprintf(os.Stderr, "kephal-browser-engine: %v\n", err)
 		os.Exit(1)
 	}
 }

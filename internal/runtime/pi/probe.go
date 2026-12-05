@@ -217,7 +217,7 @@ func preparePiProbeAgentDir(ctx context.Context, baseEnv []string, bridgeCfg age
 			return "", func() {}
 		}
 	} else {
-		tmp, err := os.MkdirTemp("", "vortex-pi-probe-*")
+		tmp, err := os.MkdirTemp("", "kephal-pi-probe-*")
 		if err != nil {
 			return "", func() {}
 		}
@@ -233,7 +233,7 @@ func preparePiProbeAgentDir(ctx context.Context, baseEnv []string, bridgeCfg age
 	var proxyOpts agent.PiProxyOptions
 	if strings.TrimSpace(bridgeCfg.ProxyBaseURL) != "" && strings.TrimSpace(bridgeCfg.ProxyToken) != "" {
 		proxyOpts = agent.PiProxyOptions{
-			CodexProxyURL: strings.TrimRight(bridgeCfg.ProxyBaseURL, "/") + "/_vortex/pi-codex",
+			CodexProxyURL: strings.TrimRight(bridgeCfg.ProxyBaseURL, "/") + "/_kephal/pi-codex",
 			ProxyToken:    bridgeCfg.ProxyToken,
 		}
 	}

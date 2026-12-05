@@ -38,7 +38,7 @@ func (s *Store) init(ctx context.Context) error {
 		"migrations/008_timeline_run_index.sql",
 	}
 	if version > len(files) {
-		return fmt.Errorf("database version %d requires a newer vortex", version)
+		return fmt.Errorf("database version %d requires a newer kephal", version)
 	}
 	if version < len(files) {
 		if version > 0 {
@@ -46,7 +46,7 @@ func (s *Store) init(ctx context.Context) error {
 			if err := os.MkdirAll(dir, 0700); err != nil {
 				return err
 			}
-			name := filepath.Join(dir, fmt.Sprintf("vortex-schema-%d-%s.sqlite", version, time.Now().UTC().Format("20060102T150405.000000000Z")))
+			name := filepath.Join(dir, fmt.Sprintf("kephal-schema-%d-%s.sqlite", version, time.Now().UTC().Format("20060102T150405.000000000Z")))
 			if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", name); err != nil {
 				return fmt.Errorf("database backup before migration: %w", err)
 			}

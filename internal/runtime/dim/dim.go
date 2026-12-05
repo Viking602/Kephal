@@ -6,7 +6,7 @@ import (
 	agent "kephal/internal/runtime"
 )
 
-// Compile-time assertions confirming full Vortex adapter interface compliance.
+// Compile-time assertions confirming full Kephal adapter interface compliance.
 var (
 	_ agent.Adapter        = (*Adapter)(nil)
 	_ agent.Configurable   = (*Adapter)(nil)

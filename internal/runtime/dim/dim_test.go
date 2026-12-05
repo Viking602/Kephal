@@ -1082,7 +1082,7 @@ func TestDimServiceTierParsingAndMagpieProxyRouting(t *testing.T) {
 		t.Fatalf("unexpected mapped Dim service tiers: tiers=%+v def=%q", tiers, def)
 	}
 
-	// 2. Magpie Codex model with Fast/Ultrafast routes via /_vortex/dim-tier proxy when proxy is available.
+	// 2. Magpie Codex model with Fast/Ultrafast routes via /_kephal/dim-tier proxy when proxy is available.
 	magpie := (domain.CustomModelProvider{
 		ID:      "magpie",
 		Name:    "Magpie",
@@ -1119,12 +1119,12 @@ func TestDimServiceTierParsingAndMagpieProxyRouting(t *testing.T) {
 	if activeUltra != domain.TierUltrafast || stUltra == nil || stUltra.Connection == nil {
 		t.Fatalf("expected Ultrafast active for Magpie Codex model in Dim, got tier=%q startup=%+v", activeUltra, stUltra)
 	}
-	if stUltra.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/dim-tier/magpie/ultrafast" || stUltra.Connection.Headers["X-Vortex-Proxy-Token"] != "tok-dim-123" {
+	if stUltra.Connection.BaseURL != "http://127.0.0.1:45678/_kephal/dim-tier/magpie/ultrafast" || stUltra.Connection.Headers["X-Kephal-Proxy-Token"] != "tok-dim-123" {
 		t.Fatalf("expected Dim Magpie Ultrafast routed through dim-tier proxy, got %+v", stUltra.Connection)
 	}
 
 	_, stFast, _, _, activeFast := resolveDimCustomModelWithTier(spec, "magpie/codex/gpt-6.2-sol", domain.TierFast)
-	if activeFast != domain.TierFast || stFast.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/dim-tier/magpie/priority" {
+	if activeFast != domain.TierFast || stFast.Connection.BaseURL != "http://127.0.0.1:45678/_kephal/dim-tier/magpie/priority" {
 		t.Fatalf("expected Dim Magpie Fast routed with wire tier priority, got tier=%q conn=%+v", activeFast, stFast.Connection)
 	}
 
@@ -1159,20 +1159,20 @@ func TestDimBridgedCodexStartupConnection(t *testing.T) {
 		t.Fatalf("unexpected Standard bridged Codex selection: sel=%+v bound=%q tier=%q", selStd, boundStd, tierStd)
 	}
 	if stStd == nil || stStd.Connection == nil || stStd.Connection.APIFormat != "openai-responses" ||
-		stStd.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/codex-responses" ||
-		stStd.Connection.Headers["X-Vortex-Proxy-Token"] != "tok-codex-999" {
+		stStd.Connection.BaseURL != "http://127.0.0.1:45678/_kephal/codex-responses" ||
+		stStd.Connection.Headers["X-Kephal-Proxy-Token"] != "tok-codex-999" {
 		t.Fatalf("unexpected Standard bridged Codex startup.connection: %+v", stStd)
 	}
 
 	_, stFast, _, _, tierFast := resolveDimCustomModelWithTier(spec, "openai-codex/gpt-6.2-sol", domain.TierFast)
 	if tierFast != domain.TierFast || stFast == nil || stFast.Connection == nil ||
-		stFast.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/codex-responses/tier/priority" {
+		stFast.Connection.BaseURL != "http://127.0.0.1:45678/_kephal/codex-responses/tier/priority" {
 		t.Fatalf("expected Fast bridged Codex routed via priority tier, got tier=%q startup=%+v", tierFast, stFast)
 	}
 
 	_, stUltra, _, _, tierUltra := resolveDimCustomModelWithTier(spec, "openai/gpt-6.2-sol", domain.TierUltrafast)
 	if tierUltra != domain.TierUltrafast || stUltra == nil || stUltra.Connection == nil ||
-		stUltra.Connection.BaseURL != "http://127.0.0.1:45678/_vortex/codex-responses/tier/ultrafast" {
+		stUltra.Connection.BaseURL != "http://127.0.0.1:45678/_kephal/codex-responses/tier/ultrafast" {
 		t.Fatalf("expected Ultrafast bridged OpenAI routed via ultrafast tier, got tier=%q startup=%+v", tierUltra, stUltra)
 	}
 }

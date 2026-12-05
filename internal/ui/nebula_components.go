@@ -8,12 +8,12 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
-// vortexSidebarBrand renders the open theme-adaptive Vortex v6 brand mark + wordmark
+// kephalSidebarBrand renders the open theme-adaptive Kephal v6 brand mark + wordmark
 // (+ subtle champagne-gold FireFly badge when FireFly theme is active).
-func vortexSidebarBrand(c *ui.Context, p palette) ui.Element {
+func kephalSidebarBrand(c *ui.Context, p palette) ui.Element {
 	if p.Spring {
 		return ui.Row(c).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
-			vortexBrandMark(c, p, 17)
+			kephalBrandMark(c, p, 17)
 			ui.Text(c, buildinfo.ProductName).FontSize(14.5).FontWeight(700).LetterSpacing(-0.2).
 				TextColor(p.Text).SingleLine().Shrink(0)
 			ui.Row(c).Height(18).Padding(0, 6).Radius(9).AlignItems(ui.Center).Shrink(0).
@@ -23,7 +23,7 @@ func vortexSidebarBrand(c *ui.Context, p palette) ui.Element {
 		})
 	}
 	return ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-		vortexBrandMark(c, p, 16)
+		kephalBrandMark(c, p, 16)
 		ui.Text(c, buildinfo.ProductName).FontSize(14.5).FontWeight(650).LetterSpacing(-0.25).
 			TextColor(p.Text).SingleLine().Shrink(0)
 	})

@@ -60,7 +60,7 @@ func localURL(raw string) bool {
 }
 
 func FindChrome() (string, error) {
-	if path := os.Getenv("VORTEX_CHROME"); path != "" {
+	if path := os.Getenv("KEPHAL_CHROME"); path != "" {
 		return platform.FindExecutable(path)
 	}
 	var paths []string
@@ -80,7 +80,7 @@ func FindChrome() (string, error) {
 			return exe, nil
 		}
 	}
-	return "", errors.New("Chrome or Chromium was not found. Configure VORTEX_CHROME with its executable path.")
+	return "", errors.New("Chrome or Chromium was not found. Configure KEPHAL_CHROME with its executable path.")
 }
 
 func Check(ctx context.Context, dir string, s Spec) (Evidence, error) {

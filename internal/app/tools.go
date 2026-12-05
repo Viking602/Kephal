@@ -361,7 +361,7 @@ func (a *App) toolReadArtifact(thread string, p ToolParams) (any, error) {
 		}
 	}
 	if artifact.Size > 112<<10 {
-		return nil, fmt.Errorf("artifact exceeds the MCP response limit; inspect %s in vortex", artifact.ID)
+		return nil, fmt.Errorf("artifact exceeds the MCP response limit; inspect %s in kephal", artifact.ID)
 	}
 	data, err := workspace.LoadArtifact(a.dataDir, artifact)
 	return json.RawMessage(data), err

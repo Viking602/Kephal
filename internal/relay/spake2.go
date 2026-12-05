@@ -8,7 +8,7 @@ import (
 )
 
 // RFC 9382 SPAKE2 over NIST P-256 (secp256r1).
-// Bit-for-bit wire-compatible with vortex-relay/src/crypto/spake2.ts.
+// Bit-for-bit wire-compatible with kephal-relay/src/crypto/spake2.ts.
 
 const (
 	spake2MCompressedHex = "02886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f"
@@ -146,7 +146,7 @@ func randomP256Scalar() (*big.Int, error) {
 }
 
 func deriveSpake2W(password, ctx string) (*big.Int, []byte, error) {
-	okm, err := hkdfSHA256([]byte(password), []byte("vortex-relay/spake2-w/v1"), []byte(ctx), 48)
+	okm, err := hkdfSHA256([]byte(password), []byte("kephal-relay/spake2-w/v1"), []byte(ctx), 48)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -191,9 +191,9 @@ type Spake2Session struct {
 	idClient []byte
 }
 
-// NewSpake2Session initializes a SPAKE2 session with default Vortex identifiers.
+// NewSpake2Session initializes a SPAKE2 session with default Kephal identifiers.
 func NewSpake2Session(role Spake2Role, password string) (*Spake2Session, error) {
-	return NewSpake2SessionWithContext(role, password, "vortex-relay-pair-v1", "vortex-host", "vortex-client")
+	return NewSpake2SessionWithContext(role, password, "kephal-relay-pair-v1", "kephal-host", "kephal-client")
 }
 
 // NewSpake2SessionWithContext initializes a SPAKE2 session with explicit context/identity strings.
@@ -265,7 +265,7 @@ func (s *Spake2Session) Finish(peerShare []byte) (*Spake2Result, error) {
 		lvEncode(s.wBytes),
 	)
 	ttHash := sha256Bytes(transcript)
-	keyMaterial, err := hkdfSHA256(ttHash, []byte("vortex-relay/spake2-keys/v1"), []byte("session-and-confirmation"), 96)
+	keyMaterial, err := hkdfSHA256(ttHash, []byte("kephal-relay/spake2-keys/v1"), []byte("session-and-confirmation"), 96)
 	if err != nil {
 		return nil, err
 	}

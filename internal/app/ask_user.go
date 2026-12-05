@@ -535,7 +535,7 @@ func (a *App) appendInteractiveAskContext(t domain.Thread, hasWorkspaceMCP bool,
 		return input
 	}
 	var b strings.Builder
-	b.WriteString("<vortex_interactive_ask>\n")
+	b.WriteString("<kephal_interactive_ask>\n")
 	server := domain.BuiltinWorkspaceMCPID
 	qualifiedAsk := "mcp__" + server + "__ask_user"
 	switch rt {
@@ -546,7 +546,7 @@ func (a *App) appendInteractiveAskContext(t domain.Thread, hasWorkspaceMCP bool,
 	default:
 		fmt.Fprintf(&b, "When you need to ask the user clarifying questions or present multiple-choice options in Kephal, prefer the `%s` MCP tool `ask_user` (`%s`) if native `AskUserQuestion` is unavailable in headless mode, rather than printing plain-text numbered option lists.\n", server, qualifiedAsk)
 	}
-	b.WriteString("</vortex_interactive_ask>\n\n")
+	b.WriteString("</kephal_interactive_ask>\n\n")
 	b.WriteString(input)
 	return b.String()
 }

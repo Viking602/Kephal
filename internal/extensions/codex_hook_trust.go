@@ -76,7 +76,7 @@ func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) 
 		"id":      1,
 		"method":  "initialize",
 		"params": map[string]any{
-			"clientInfo":   map[string]string{"name": "vortex-trust", "version": "0.1.0"},
+			"clientInfo":   map[string]string{"name": "kephal-trust", "version": "0.1.0"},
 			"capabilities": map[string]any{"experimentalApi": true},
 		},
 	}); err != nil {

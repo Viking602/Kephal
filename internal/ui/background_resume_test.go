@@ -99,7 +99,7 @@ func TestBackgroundHiddenAndRestoreNoCatchUpExplosion(t *testing.T) {
 	}
 	runStart := now.Add(-15 * time.Second)
 	initialSnap := domain.Snapshot{
-		Projects: []domain.Project{{ID: "proj-1", Name: "Vortex", Path: `C:\repo`}},
+		Projects: []domain.Project{{ID: "proj-1", Name: "Kephal", Path: `C:\repo`}},
 		Threads:  []domain.Thread{baseThread},
 		Runs: []domain.Run{{
 			ID:        "run-1",
@@ -276,7 +276,7 @@ func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *t
 		Runtime:   "codex",
 		Model:     "gpt-5.4",
 	}
-	proj := domain.Project{ID: "proj-1", Name: "Vortex", Path: "/repo"}
+	proj := domain.Project{ID: "proj-1", Name: "Kephal", Path: "/repo"}
 	s := &desktop{
 		connected:       true,
 		selected:        thA.ID,
@@ -342,7 +342,7 @@ func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *t
 			thA.ID: {
 				Entries: []domain.Entry{
 					{Seq: 1, ID: "a-u1", RunID: runA.ID, Kind: "user", Text: runA.Input},
-					{Seq: 2, ID: "a-t1", RunID: runA.ID, Kind: "tool", Title: "mcp__vortex__ask_user", Status: "inProgress", Text: `{"questions":[{"header":"范围","question":"需要修改哪些模块？"}]}`},
+					{Seq: 2, ID: "a-t1", RunID: runA.ID, Kind: "tool", Title: "mcp__kephal__ask_user", Status: "inProgress", Text: `{"questions":[{"header":"范围","question":"需要修改哪些模块？"}]}`},
 					{Seq: 3, ID: "a-m1", RunID: runA.ID, Kind: "assistant", Title: "AGY", Status: "inProgress", Text: bgText},
 				},
 			},
@@ -632,7 +632,7 @@ func TestUserInputCardStepByStepNextAndFinalSubmit(t *testing.T) {
 		},
 	}
 
-	proj := domain.Project{ID: "proj-wizard", Name: "Vortex", Path: "/tmp/vortex"}
+	proj := domain.Project{ID: "proj-wizard", Name: "Kephal", Path: "/tmp/kephal"}
 	th := domain.Thread{ID: "th-wizard", ProjectID: proj.ID, Title: "多题分步提问", Runtime: "agy"}
 	run := domain.Run{ID: "run-w1", ThreadID: th.ID, Kind: "agent", Input: "帮我确认配置", State: domain.Running, CreatedAt: now, StartedAt: now}
 	summary := `{"questions":[` +

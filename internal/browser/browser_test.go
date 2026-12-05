@@ -100,7 +100,7 @@ func TestShmPoolRoundTripZeroCopyRGBAAndBGRA(t *testing.T) {
 	name := filepath.Join(dir, "test-frame.shm")
 	// On Windows, CreateShmPool expects a mapping object name (without drive colon/backslashes except Local\).
 	if os.PathSeparator == '\\' {
-		name = fmt.Sprintf("Local\\vortex-test-shm-%d", time.Now().UnixNano())
+		name = fmt.Sprintf("Local\\kephal-test-shm-%d", time.Now().UnixNano())
 	}
 
 	const (
@@ -229,7 +229,7 @@ func TestInstallerResumableDownloadAndSafeExtract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("zip create: %v", err)
 	}
-	payload := bytes.Repeat([]byte("VORTEX-CEF-TEST-BINARY-"), 256)
+	payload := bytes.Repeat([]byte("KEPHAL-CEF-TEST-BINARY-"), 256)
 	_, _ = w.Write(payload)
 	_ = zw.Close()
 
@@ -358,9 +358,9 @@ func TestInstallerOfficialChromiumManifestAndResume(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("VORTEX_BROWSER_ENGINE_BIN", "")
-	t.Setenv("VORTEX_BROWSER_ENGINE_SOURCE", "")
-	t.Setenv("VORTEX_CHROMIUM_MANIFEST_URL", srv.URL+"/manifest.json")
+	t.Setenv("KEPHAL_BROWSER_ENGINE_BIN", "")
+	t.Setenv("KEPHAL_BROWSER_ENGINE_SOURCE", "")
+	t.Setenv("KEPHAL_CHROMIUM_MANIFEST_URL", srv.URL+"/manifest.json")
 
 	dataDir := t.TempDir()
 	engVer := fmt.Sprintf("158.0.8127.88.%d", browser.EngineRevision)
@@ -470,10 +470,10 @@ func TestInstallerOfficialSpotifyCEFAndPriority(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("VORTEX_BROWSER_ENGINE_BIN", "")
-	t.Setenv("VORTEX_BROWSER_ENGINE_SOURCE", "")
-	t.Setenv("VORTEX_CHROMIUM_MANIFEST_URL", "")
-	t.Setenv("VORTEX_CEF_INDEX_URL", srv.URL+"/index.json")
+	t.Setenv("KEPHAL_BROWSER_ENGINE_BIN", "")
+	t.Setenv("KEPHAL_BROWSER_ENGINE_SOURCE", "")
+	t.Setenv("KEPHAL_CHROMIUM_MANIFEST_URL", "")
+	t.Setenv("KEPHAL_CEF_INDEX_URL", srv.URL+"/index.json")
 
 	dataDir := t.TempDir()
 	root := browser.EnginesRoot(dataDir)
@@ -547,7 +547,7 @@ func TestMockSidecarEndToEndSHMAndAgentAXTree(t *testing.T) {
 	// Real SHM pool written by mock sidecar
 	shmName := filepath.Join(dataDir, "mock-sidecar.shm")
 	if os.PathSeparator == '\\' {
-		shmName = fmt.Sprintf("Local\\vortex-mock-sidecar-%d", time.Now().UnixNano())
+		shmName = fmt.Sprintf("Local\\kephal-mock-sidecar-%d", time.Now().UnixNano())
 	}
 	shmWriter, err := browser.CreateShmPool(42, shmName, 2, 2, 8, 3, 16, "rgba")
 	if err != nil {
@@ -830,14 +830,14 @@ func TestDarwinResolveRepairsIncompleteSpotifyCEFBundle(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS bundle repair test")
 	}
-	t.Setenv("VORTEX_BROWSER_ENGINE_BIN", "")
+	t.Setenv("KEPHAL_BROWSER_ENGINE_BIN", "")
 
 	dataDir := t.TempDir()
 	root := browser.EnginesRoot(dataDir)
 
 	// Seed an older version holding the sidecar binary (simulating companion binary availability),
 	// and a newer version holding only the extracted Spotify CEF framework (missing Info.plist,
-	// Contents/MacOS/vortex-browser-engine, and Contents/Frameworks/Vortex Browser Engine Helper*.app).
+	// Contents/MacOS/kephal-browser-engine, and Contents/Frameworks/Kephal Browser Engine Helper*.app).
 	oldVer := fmt.Sprintf("158.0.8127.88.%d", browser.EngineRevision)
 	oldBin := filepath.Join(root, oldVer, browser.EngineBundleName, browser.EngineBinRel)
 	if err := os.MkdirAll(filepath.Dir(oldBin), 0o755); err != nil {
@@ -883,11 +883,11 @@ func TestDarwinResolveRepairsIncompleteSpotifyCEFBundle(t *testing.T) {
 	}
 	hasSubprocessEnv := false
 	for _, kv := range resolved.ExtraEnv {
-		if strings.HasPrefix(kv, "VORTEX_CEF_SUBPROCESS=") && strings.HasSuffix(kv, "Kephal Browser Engine Helper") {
+		if strings.HasPrefix(kv, "KEPHAL_CEF_SUBPROCESS=") && strings.HasSuffix(kv, "Kephal Browser Engine Helper") {
 			hasSubprocessEnv = true
 		}
 	}
 	if !hasSubprocessEnv {
-		t.Fatalf("expected VORTEX_CEF_SUBPROCESS in ExtraEnv, got %v", resolved.ExtraEnv)
+		t.Fatalf("expected KEPHAL_CEF_SUBPROCESS in ExtraEnv, got %v", resolved.ExtraEnv)
 	}
 }

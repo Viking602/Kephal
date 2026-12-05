@@ -11,16 +11,14 @@ import (
 )
 
 const (
-	EngineBundleName       = "Kephal Browser Engine"
-	LegacyEngineBundleName = "Vortex Browser Engine"
-	EngineBinRel           = "kephal-browser-engine"
-	LegacyEngineBinRel     = "vortex-browser-engine"
+	EngineBundleName = "Kephal Browser Engine"
+	EngineBinRel     = "kephal-browser-engine"
 )
 
 // EngineSocketPath returns a short private AF_UNIX socket path for Linux.
 func EngineSocketPath(dataDir string) string {
 	key := domain.Digest([]byte(dataDir))
-	return filepath.Join("/tmp", fmt.Sprintf("vortex-%d", os.Getuid()), "br-"+key[:20]+".sock")
+	return filepath.Join("/tmp", fmt.Sprintf("kephal-%d", os.Getuid()), "br-"+key[:20]+".sock")
 }
 
 // VerifyEngineTrust on Linux relies on the SHA-256 archive digest verified during install.

@@ -23,7 +23,7 @@ type Store struct {
 }
 
 func Open(ctx context.Context, dir string) (*Store, error) {
-	db, err := sql.Open("sqlite", filepath.Join(dir, "vortex.sqlite"))
+	db, err := sql.Open("sqlite", filepath.Join(dir, "kephal.sqlite"))
 	if err != nil {
 		return nil, err
 	}

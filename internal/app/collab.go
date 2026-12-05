@@ -574,7 +574,7 @@ func (a *App) appendSharedWorkspaceContext(ctx context.Context, t domain.Thread,
 	}
 
 	var b strings.Builder
-	b.WriteString("<vortex_shared_workspace>\n")
+	b.WriteString("<kephal_shared_workspace>\n")
 	if len(activePeers) > 0 {
 		b.WriteString("Other Kephal sessions are running concurrently in this same project directory (shared workspace, not isolated worktrees):\n")
 		for _, line := range activePeers {
@@ -594,7 +594,7 @@ func (a *App) appendSharedWorkspaceContext(ctx context.Context, t domain.Thread,
 		}
 		fmt.Fprintf(&b, "Reply via %s.message_send if coordination is needed.\n", domain.BuiltinWorkspaceMCPID)
 	}
-	b.WriteString("</vortex_shared_workspace>\n\n")
+	b.WriteString("</kephal_shared_workspace>\n\n")
 	b.WriteString(input)
 	return b.String()
 }

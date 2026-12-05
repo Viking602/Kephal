@@ -5,7 +5,7 @@ import (
 	"net"
 	"sync"
 
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/wire"
 )
 
 type Role uint8
@@ -63,7 +63,7 @@ func (c *clientConn) close() {
 	c.mu.Unlock()
 }
 
-// Hub routes NDJSON EngineMsg events to simultaneously connected Vortex Daemon
+// Hub routes NDJSON EngineMsg events to simultaneously connected Kephal Daemon
 // ("control") and MyGo GUI ("surface") AF_UNIX clients.
 type Hub struct {
 	mu      sync.RWMutex

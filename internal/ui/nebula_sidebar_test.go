@@ -381,18 +381,18 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 	}
 }
 
-func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
-	if len(vortexMacDockIconPNG) < 1000 || string(vortexMacDockIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
-		t.Fatalf("expected valid embedded macOS Dock PNG icon, got %d bytes", len(vortexMacDockIconPNG))
+func TestKephalEscapeOrbitBrandAssetsAndHero(t *testing.T) {
+	if len(kephalMacDockIconPNG) < 1000 || string(kephalMacDockIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("expected valid embedded macOS Dock PNG icon, got %d bytes", len(kephalMacDockIconPNG))
 	}
-	if len(vortexWinAppIconPNG) < 1000 || string(vortexWinAppIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
-		t.Fatalf("expected valid embedded Windows/Linux PNG icon, got %d bytes", len(vortexWinAppIconPNG))
+	if len(kephalWinAppIconPNG) < 1000 || string(kephalWinAppIconPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("expected valid embedded Windows/Linux PNG icon, got %d bytes", len(kephalWinAppIconPNG))
 	}
-	if vortexBrandIcon == nil {
-		t.Fatal("expected monochrome Vortex v6 SVG brand icon to parse cleanly")
+	if kephalBrandIcon == nil {
+		t.Fatal("expected monochrome Kephal v6 SVG brand icon to parse cleanly")
 	}
 
-	// Verify OKLCH theme-adaptive Vortex v6 derivation achieves >= 3:1 contrast, parses cleanly,
+	// Verify OKLCH theme-adaptive Kephal v6 derivation achieves >= 3:1 contrast, parses cleanly,
 	// and dynamically renders valid theme-specific macOS Dock & Windows/Linux PNG icons across
 	// every theme preset in both Light and Dark modes.
 	seenDockPNG := make(map[string]string)
@@ -401,18 +401,18 @@ func TestVortexEscapeOrbitBrandAssetsAndHero(t *testing.T) {
 			p := resolvePalette(pr.ID, dark, ui.Preferences{})
 			acc := frostedOpaqueFallback(paletteBrandAccent(p))
 			bg := paletteBrandSurface(p)
-			tk := deriveVortexMarkTokens(acc, bg, dark)
+			tk := deriveKephalMarkTokens(acc, bg, dark)
 			if cr := vxContrast(vxHexToRGB(tk.Mono), vxColorToRGB(bg)); cr < 2.95 {
 				t.Fatalf("theme %s (dark=%v) derived mono %s has low contrast %.2f against %+v", pr.ID, dark, tk.Mono, cr, bg)
 			}
-			if vortexBrandSVGForPalette(p, false) == nil || vortexBrandSVGForPalette(p, true) == nil {
+			if kephalBrandSVGForPalette(p, false) == nil || kephalBrandSVGForPalette(p, true) == nil {
 				t.Fatalf("theme %s (dark=%v) returned nil brand SVG", pr.ID, dark)
 			}
-			macPNG := vortexAppIconPNG(p, true)
+			macPNG := kephalAppIconPNG(p, true)
 			if len(macPNG) < 2000 || string(macPNG[:8]) != "\x89PNG\r\n\x1a\n" {
 				t.Fatalf("theme %s (dark=%v) returned invalid dynamic macOS Dock PNG (%d bytes)", pr.ID, dark, len(macPNG))
 			}
-			winPNG := vortexAppIconPNG(p, false)
+			winPNG := kephalAppIconPNG(p, false)
 			if len(winPNG) < 1000 || string(winPNG[:8]) != "\x89PNG\r\n\x1a\n" {
 				t.Fatalf("theme %s (dark=%v) returned invalid dynamic Windows/Linux PNG (%d bytes)", pr.ID, dark, len(winPNG))
 			}

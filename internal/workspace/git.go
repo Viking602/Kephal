@@ -176,7 +176,7 @@ func InitAndImport(ctx context.Context, path string) (domain.Project, error) {
 		}
 	}
 	if _, err := git(ctx, dir, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
-		if _, err := git(ctx, dir, "-c", "user.name=Vortex", "-c", "user.email=vortex@local",
+		if _, err := git(ctx, dir, "-c", "user.name=Kephal", "-c", "user.email=kephal@local",
 			"commit", "--allow-empty", "-m", "Initial commit"); err != nil {
 			return p, err
 		}
@@ -218,7 +218,7 @@ func CreateRepo(ctx context.Context, parentDir, name string) (domain.Project, er
 	if _, err := git(ctx, target, "add", "."); err != nil {
 		return p, err
 	}
-	if _, err := git(ctx, target, "-c", "user.name=Vortex", "-c", "user.email=vortex@local",
+	if _, err := git(ctx, target, "-c", "user.name=Kephal", "-c", "user.email=kephal@local",
 		"commit", "--allow-empty", "-m", "Initial commit"); err != nil {
 		return p, err
 	}
@@ -343,7 +343,7 @@ func Prepare(ctx context.Context, dataDir string, project domain.Project, thread
 		return err
 	}
 	thread.Worktree = filepath.Join(parent, thread.ID)
-	thread.Branch = "vortex/" + thread.ID
+	thread.Branch = "kephal/" + thread.ID
 	thread.BaseCommit = project.BaseCommit
 	if _, err := os.Lstat(thread.Worktree); err == nil {
 		// Recover a worktree created just before the command receipt was committed.

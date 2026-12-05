@@ -21,7 +21,7 @@ import (
 
 const maxRingLogsPerPlugin = 120
 
-// InvokeOptions carries per-call execution context from the Vortex host.
+// InvokeOptions carries per-call execution context from the Kephal host.
 type InvokeOptions struct {
 	Worktree    string
 	ProjectPath string
@@ -32,7 +32,7 @@ type InvokeOptions struct {
 	Timeout     time.Duration
 }
 
-// HookRunOutcome translates a moejs script hook return value into Vortex's unified
+// HookRunOutcome translates a moejs script hook return value into Kephal's unified
 // exit-code & stdout/stderr protocol (0 = allow, 2 = intentional block).
 type HookRunOutcome struct {
 	Allowed   bool
@@ -467,7 +467,7 @@ func applyStructuredDirective(out *domain.PluginInvokeResult, pluginID string, r
 }
 
 // InvokeHook executes a script plugin lifecycle hook handler and translates its return value
-// ({action:"deny"|"block"|"allow", decision, reason, message, output}) into Vortex's
+// ({action:"deny"|"block"|"allow", decision, reason, message, output}) into Kephal's
 // unified hook exit code protocol (0 = allow, 2 = intentional block).
 func (m *Manager) InvokeHook(ctx context.Context, pluginDir, eventName, handler string, rawPayload []byte, opts InvokeOptions) (HookRunOutcome, error) {
 	opts.Event = eventName

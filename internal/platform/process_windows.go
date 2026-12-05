@@ -66,7 +66,7 @@ func enrollAndResume(job windows.Handle, pid uint32) error {
 	defer windows.CloseHandle(h)
 	if canDisableThrottle {
 		// Prevent Windows 11 EcoQoS / background timer throttling on child agent CLIs
-		// while the Vortex GUI window is unfocused, occluded, or minimized.
+		// while the Kephal GUI window is unfocused, occluded, or minimized.
 		_ = disableProcessPowerThrottling(h)
 	}
 	if err := windows.AssignProcessToJobObject(job, h); err != nil {

@@ -320,12 +320,12 @@ func TestAppRelayHostClientPairingAndE2EERPC(t *testing.T) {
 		t.Fatalf("expected connected peer client, got %+v", cliSt.Client)
 	}
 
-	// 5. Execute real Vortex RPC (`ping`) over E2EE tunnel from Client App -> Host App!
+	// 5. Execute real Kephal RPC (`ping`) over E2EE tunnel from Client App -> Host App!
 	var rpcOut ConnectInfo
 	if err := call(clientApp, "relay.client.rpc", RelayClientRPCParams{Method: "ping"}, &rpcOut); err != nil {
 		t.Fatalf("relay.client.rpc ping: %v", err)
 	}
-	if rpcOut.Backend != "vortex" {
+	if rpcOut.Backend != "kephal" {
 		t.Fatalf("unexpected remote ping result: %+v", rpcOut)
 	}
 

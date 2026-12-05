@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	driverEnvOverride = "VORTEX_CUA_DRIVER"
+	driverEnvOverride = "KEPHAL_CUA_DRIVER"
 	macAppBundlePath  = "/Applications/CuaDriver.app"
 	macAppBinaryPath  = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
 )
@@ -240,7 +240,7 @@ func startMacDaemonSilently(ctx context.Context, bin string) (bool, int) {
 }
 
 // InterpretPermissions converts cua-driver `permissions status --json` output into
-// Vortex's canonical permission state, including stale Screen Recording detection
+// Kephal's canonical permission state, including stale Screen Recording detection
 // and TCC attribution verification (matching Cindy's rules).
 func InterpretPermissions(goos string, raw map[string]any) domain.ComputerPermissionState {
 	if goos != "darwin" {

@@ -177,7 +177,7 @@ func TestTurnChangesExcludesUpstreamMergeResetAndBranchSync(t *testing.T) {
 	// Create an upstream branch ahead with multiple unrelated files (simulating origin/main).
 	mustGit("checkout", "-b", "upstream-main")
 	writeFile("assets/brand/logo.svg", "<svg>v2</svg>\n")
-	writeFile("cmd/vortex/main.go", "package main\n\nfunc main() {}\n")
+	writeFile("cmd/kephal/main.go", "package main\n\nfunc main() {}\n")
 	writeFile("internal/extensions/scanner.go", "package extensions\n\nfunc Scan() {}\n")
 	mustGit("add", "-A")
 	mustGit("commit", "-m", "upstream rebrand and extensions")

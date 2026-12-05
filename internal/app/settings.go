@@ -221,15 +221,15 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 func PreviewRuntime(runtimeID string, thread domain.Thread, cfg domain.RuntimeConfig) agent.LaunchPreview {
 	switch strings.ToLower(strings.TrimSpace(runtimeID)) {
 	case "codex":
-		return (codex.Adapter{Executable: os.Getenv("VORTEX_CODEX")}).Preview(thread, cfg)
+		return (codex.Adapter{Executable: os.Getenv("KEPHAL_CODEX")}).Preview(thread, cfg)
 	case "claude":
-		return claude.Adapter(os.Getenv("VORTEX_CLAUDE")).Preview(thread, cfg)
+		return claude.Adapter(os.Getenv("KEPHAL_CLAUDE")).Preview(thread, cfg)
 	case "agy":
-		return agy.Adapter(os.Getenv("VORTEX_AGY")).Preview(thread, cfg)
+		return agy.Adapter(os.Getenv("KEPHAL_AGY")).Preview(thread, cfg)
 	case "pi":
-		return pi.NewAdapter(os.Getenv("VORTEX_PI")).Preview(thread, cfg)
+		return pi.NewAdapter(os.Getenv("KEPHAL_PI")).Preview(thread, cfg)
 	case "dim":
-		return dim.NewAdapter(os.Getenv("VORTEX_DIM")).Preview(thread, cfg)
+		return dim.NewAdapter(os.Getenv("KEPHAL_DIM")).Preview(thread, cfg)
 	default:
 		return agent.LaunchPreview{
 			Executable: runtimeID,

@@ -1,4 +1,4 @@
-module github.com/egoist/mygo/vorteximage
+module github.com/egoist/mygo/kephalimage
 
 go 1.27.3
 

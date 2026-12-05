@@ -591,7 +591,7 @@ func isASCIIAlpha(b byte) bool {
 func isRefinableShellOrSubagentTitle(title string) bool {
 	low := strings.ToLower(strings.TrimSpace(title))
 	switch low {
-	case "bash", "powershell", "run_command", "shell", "agent", "task", "invoke_subagent", "call_mcp_tool", "vortex:subagent":
+	case "bash", "powershell", "run_command", "shell", "agent", "task", "invoke_subagent", "call_mcp_tool", "kephal:subagent":
 		return true
 	}
 	if server, toolName, ok := domain.SplitBuiltinMCPToolName(title); ok && server == domain.BuiltinWorkspaceMCPID && (toolName == "delegate_task" || toolName == "subagent_followup") {
@@ -616,7 +616,7 @@ func hasStructuredCommandInput(title, text string) bool {
 	case "call_mcp_tool":
 		return extractAttributionJSONString(trimmed, "ServerName", "serverName", "server_name", "server") != "" &&
 			extractAttributionJSONString(trimmed, "ToolName", "toolName", "tool_name", "tool") != ""
-	case "vortex:subagent":
+	case "kephal:subagent":
 		return true
 	default:
 		return true
@@ -697,8 +697,8 @@ func classifyObservedTool(title, text, worktree string) (class observedToolClass
 	}
 
 	// 8. Subagent invocations: read-only ONLY for explicitly read-only subagent types
-	if lowTitle == "vortex:subagent" {
-		if isReadOnlyVortexSubagentPayload(text, false) {
+	if lowTitle == "kephal:subagent" {
+		if isReadOnlyKephalSubagentPayload(text, false) {
 			return toolClassReadOnly, nil, false, false
 		}
 		return toolClassMutating, nil, false, false
@@ -744,13 +744,13 @@ func isReadOnlyWorkspaceMCPCall(server, toolName, text string, wrapped bool) boo
 		"list_agents", "subagent_status", "subagent_wait", "subagent_followup", "subagent_cancel":
 		return true
 	case "delegate_task":
-		return isReadOnlyVortexSubagentPayload(text, wrapped)
+		return isReadOnlyKephalSubagentPayload(text, wrapped)
 	default:
 		return false
 	}
 }
 
-func isReadOnlyVortexSubagentPayload(raw string, wrapped bool) bool {
+func isReadOnlyKephalSubagentPayload(raw string, wrapped bool) bool {
 	obj, _ := splitLeadingJSON(raw)
 	if obj == nil {
 		return false

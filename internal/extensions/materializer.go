@@ -37,9 +37,9 @@ type MaterializeOptions struct {
 	ComputerUseEnabled bool   // Inject the computer MCP and suppress duplicate raw cua-driver skill/MCP.
 	BrowserMCPEnabled  bool   // Inject the browser MCP backed by Kephal's CEF browser manager.
 	EnableDesktopGuard bool   // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
-	VortexExe          string                       // Absolute path to vortex binary for `vortex hook-shim`, `computer-mcp`, and `guard-desktop-input`.
+	KephalExe          string                       // Absolute path to kephal binary for `kephal hook-shim`, `computer-mcp`, and `guard-desktop-input`.
 	CodexExe           string                       // Optional custom codex executable for auto-signing Codex hook trusted_hash.
-	ConfigEnv          []domain.EnvVar              // Optional Vortex per-runtime custom env vars (used to detect explicit API-key/token auth).
+	ConfigEnv          []domain.EnvVar              // Optional Kephal per-runtime custom env vars (used to detect explicit API-key/token auth).
 	SkipTrustRPC       bool                         // Set in offline unit tests to skip spawning codex app-server for trusted_hash lookup.
 	ModelProviders     []domain.CustomModelProvider // User-configured model providers (currently eligible for "pi" and "codex").
 	BridgeCodexToPi    *bool                        // When nil or true, bridge ~/.codex/auth.json & native Codex models into isolated Pi.
@@ -97,7 +97,7 @@ func ProjectOverrideKey(projectPath string) string {
 // process loads ONLY:
 //  1. Its own built-in system capabilities,
 //  2. Enabled universal .agents / .agent items (Skills, MCP, Plugins, Hooks), and
-//  3. Enabled Vortex-managed / imported extensions, honoring per-project overrides.
+//  3. Enabled Kephal-managed / imported extensions, honoring per-project overrides.
 func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.RuntimeIsolationSummary, error) {
 	rt := strings.ToLower(strings.TrimSpace(opts.Runtime))
 	home := strings.TrimSpace(opts.HomeDir)
@@ -106,9 +106,9 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 	}
 	opts.Runtime = rt
 	opts.HomeDir = home
-	if strings.TrimSpace(opts.VortexExe) == "" {
+	if strings.TrimSpace(opts.KephalExe) == "" {
 		if exe, err := os.Executable(); err == nil {
-			opts.VortexExe = exe
+			opts.KephalExe = exe
 		}
 	}
 
@@ -218,7 +218,7 @@ func MaterializeEphemeralWithProviders(dataDir, homeDir, rt string, cfgEnv []dom
 				"--include-default-customizations=false",
 			},
 			Env: []domain.EnvVar{
-				{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(appDataDir, "brain")},
+				{Key: "KEPHAL_AGY_BRAIN_DIR", Value: filepath.Join(appDataDir, "brain")},
 			},
 			WorkDir: stagedGemini,
 		}, nil
@@ -292,8 +292,8 @@ func MaterializeEphemeralWithProviders(dataDir, homeDir, rt string, cfgEnv []dom
 	}
 }
 
-// materializeUnmanagedIsolated keeps Vortex's own runtime state and configs strictly
-// inside opts.DataDir even when CleanStartup is toggled off, so Vortex NEVER mutates
+// materializeUnmanagedIsolated keeps Kephal's own runtime state and configs strictly
+// inside opts.DataDir even when CleanStartup is toggled off, so Kephal NEVER mutates
 // host ~/.codex, ~/.gemini/antigravity-cli, or ~/.claude directories.
 func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, summary domain.RuntimeIsolationSummary) (*agent.RuntimeProfile, domain.RuntimeIsolationSummary, error) {
 	prof := &agent.RuntimeProfile{
@@ -321,7 +321,7 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 		stagedHome := filepath.Join(opts.DataDir, "runtime-profiles", "codex", homeDirName)
 		if err := prepareIsolatedCodexHome(stagedHome, opts.HomeDir); err == nil {
 			// Copy host config.toml read-only when present so unmanaged mode honors user prefs
-			// without ever letting Vortex write back into ~/.codex/, then append Vortex custom providers.
+			// without ever letting Kephal write back into ~/.codex/, then append Kephal custom providers.
 			realCfg := filepath.Join(opts.HomeDir, ".codex", "config.toml")
 			var cfgBytes []byte
 			if raw, rerr := os.ReadFile(realCfg); rerr == nil {
@@ -358,9 +358,9 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 		appDataDir := filepath.Join(stagedGemini, "antigravity-cli")
 		stateRoot := filepath.Join(opts.DataDir, "runtime-profiles", "agy", "state")
 		if os.MkdirAll(configDir, 0o700) == nil && os.MkdirAll(appDataDir, 0o700) == nil {
-			linkAGYVortexState(opts.DataDir, stateRoot, appDataDir)
+			linkAGYKephalState(opts.DataDir, stateRoot, appDataDir)
 			linkAGYLoginAndRuntimeAssets(opts.HomeDir, appDataDir)
-			// Copy read-only host config files (never symlink!) so Vortex never mutates ~/.gemini/config.
+			// Copy read-only host config files (never symlink!) so Kephal never mutates ~/.gemini/config.
 			realCfgDir := filepath.Join(opts.HomeDir, ".gemini", "config")
 			for _, f := range []string{"mcp_config.json", "hooks.json"} {
 				if raw, rerr := os.ReadFile(filepath.Join(realCfgDir, f)); rerr == nil {
@@ -368,7 +368,7 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 				}
 			}
 			prof.ExtraArgs = []string{agyGemFlag, stagedGemini}
-			prof.Env = []domain.EnvVar{{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")}}
+			prof.Env = []domain.EnvVar{{Key: "KEPHAL_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")}}
 			prof.WorkDir = stagedGemini
 		}
 	case "claude":
@@ -406,7 +406,7 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 			unlinkIfPointsOutside(filepath.Join(stagedAgent, "sessions"), opts.DataDir)
 			_ = ensureLinkedPersistentDir(sessionsDir, filepath.Join(stagedAgent, "sessions"))
 			stagePiCredentialsAndModels(opts.HomeDir, stagedAgent, opts.ConfigEnv, opts.isCodexPiBridgeEnabled(), opts.CodexModels, opts.ModelProviders, opts.ProxyBaseURL, opts.ProxyToken)
-			// Copy read-only host settings/mcp files (never symlink!) so Vortex never mutates ~/.pi/agent.
+			// Copy read-only host settings/mcp files (never symlink!) so Kephal never mutates ~/.pi/agent.
 			realAgent := filepath.Join(opts.HomeDir, ".pi", "agent")
 			for _, f := range []string{"settings.json", "mcp.json"} {
 				if raw, rerr := os.ReadFile(filepath.Join(realAgent, f)); rerr == nil {
@@ -463,7 +463,7 @@ func SummarizeAll(settings domain.ExtensionSettings, home, worktree, projectPath
 }
 
 // DiscoverManagedCommands returns the exact slash-command and skill catalog that
-// should appear in Vortex's composer (`/` and `$` menus) when clean startup is ON,
+// should appear in Kephal's composer (`/` and `$` menus) when clean startup is ON,
 // including embedded moejs script plugin slash commands.
 func DiscoverManagedCommands(settings domain.ExtensionSettings, rt, home, worktree, projectPath string, probed []domain.AgentCommand) []domain.AgentCommand {
 	rt = strings.ToLower(strings.TrimSpace(rt))
@@ -578,7 +578,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	seenSkillName := make(map[string]struct{})
 	for _, sk := range visibleSkills {
 		effEnabled := applyBoolOverride(sk.Enabled, projOv.Skills, sk.Key)
-		// Capability routing: when Vortex Computer Automation is enabled, suppress raw cua-driver CLI skills
+		// Capability routing: when Kephal Computer Automation is enabled, suppress raw cua-driver CLI skills
 		// so agents use the built-in computer MCP.
 		if opts.ComputerUseEnabled && isSuppressedRawCUASkill(sk.Name) {
 			effEnabled = false
@@ -662,7 +662,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	}
 
 	// 4b. Built-in workspace and session collaboration MCP.
-	if opts.EnableWorkspaceMCP && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
+	if opts.EnableWorkspaceMCP && !opts.ReadOnlyPlan && strings.TrimSpace(opts.KephalExe) != "" {
 		mcpArgs := []string{"mcp"}
 		if strings.TrimSpace(opts.DataDir) != "" {
 			mcpArgs = append(mcpArgs, "--data-dir", opts.DataDir)
@@ -673,18 +673,18 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 				ID:                domain.BuiltinWorkspaceMCPID,
 				Name:              "Kephal Workspace Collaboration",
 				Transport:         domain.MCPTransportStdio,
-				Command:           opts.VortexExe,
+				Command:           opts.KephalExe,
 				Args:              mcpArgs,
 				StartupTimeoutSec: 20,
 				ToolTimeoutSec:    660,
 				Enabled:           true,
-				Origin:            domain.OriginVortex,
+				Origin:            domain.OriginKephal,
 			},
 		})
 	}
 
 	// 5. Built-in computer automation MCP.
-	if opts.ComputerUseEnabled && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
+	if opts.ComputerUseEnabled && !opts.ReadOnlyPlan && strings.TrimSpace(opts.KephalExe) != "" {
 		cuaArgs := []string{"computer-mcp"}
 		if strings.TrimSpace(opts.DataDir) != "" {
 			cuaArgs = append(cuaArgs, "--data-dir", opts.DataDir)
@@ -695,12 +695,12 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 				ID:                domain.BuiltinComputerMCPID,
 				Name:              "Kephal Computer Automation",
 				Transport:         domain.MCPTransportStdio,
-				Command:           opts.VortexExe,
+				Command:           opts.KephalExe,
 				Args:              cuaArgs,
 				StartupTimeoutSec: 30,
 				ToolTimeoutSec:    120,
 				Enabled:           true,
-				Origin:            domain.OriginVortex,
+				Origin:            domain.OriginKephal,
 			},
 		})
 	}
@@ -712,7 +712,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 			browserReady = true
 		}
 	}
-	if browserReady && !opts.ReadOnlyPlan && strings.TrimSpace(opts.VortexExe) != "" {
+	if browserReady && !opts.ReadOnlyPlan && strings.TrimSpace(opts.KephalExe) != "" {
 		brArgs := []string{"browser-mcp"}
 		if strings.TrimSpace(opts.DataDir) != "" {
 			brArgs = append(brArgs, "--data-dir", opts.DataDir)
@@ -723,18 +723,18 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 				ID:                domain.BuiltinBrowserMCPID,
 				Name:              "Kephal Built-in Browser",
 				Transport:         domain.MCPTransportStdio,
-				Command:           opts.VortexExe,
+				Command:           opts.KephalExe,
 				Args:              brArgs,
 				StartupTimeoutSec: 30,
 				ToolTimeoutSec:    120,
 				Enabled:           true,
-				Origin:            domain.OriginVortex,
+				Origin:            domain.OriginKephal,
 			},
 		})
 	}
 
 	// 6. Built-in cross-runtime Shell Desktop Input Guard hook (anti-bypass)
-	if opts.EnableDesktopGuard && strings.TrimSpace(opts.VortexExe) != "" {
+	if opts.EnableDesktopGuard && strings.TrimSpace(opts.KephalExe) != "" {
 		matcher := "Bash"
 		if opts.Runtime == "agy" {
 			matcher = "run_command|Bash|shell"
@@ -744,17 +744,17 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 			matcher = "exec|execute"
 		}
 		guardArgs := fmt.Sprintf("guard-desktop-input --runtime %s --enabled=%t", opts.Runtime, opts.ComputerUseEnabled)
-		guardCmd := shellQuoteForPlatform(opts.VortexExe) + " " + guardArgs
+		guardCmd := shellQuoteForPlatform(opts.KephalExe) + " " + guardArgs
 		if goruntime.GOOS == "windows" && opts.Runtime == "codex" {
 			// Codex runs Windows hooks in PowerShell. The pipeline waits for the GUI
 			// executable, and the explicit exit preserves its blocking exit code.
-			exe := strings.NewReplacer("'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019").Replace(opts.VortexExe)
+			exe := strings.NewReplacer("'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019").Replace(opts.KephalExe)
 			guardCmd = fmt.Sprintf("$ErrorActionPreference = 'Stop'; & '%s' %s | Write-Output; exit $LASTEXITCODE", exe, guardArgs)
 		}
 		enabledHooks = append(enabledHooks, domain.HookItem{
-			Key: "builtin-hook:vortex-desktop-input-guard",
+			Key: "builtin-hook:kephal-desktop-input-guard",
 			Config: domain.HookConfig{
-				ID:         "vortex-desktop-input-guard",
+				ID:         "kephal-desktop-input-guard",
 				Name:       "Kephal Desktop Input Guard",
 				Event:      domain.HookPreToolUse,
 				Matcher:    matcher,
@@ -762,7 +762,7 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 				TimeoutSec: 5,
 				Mode:       domain.HookModeNative,
 				Enabled:    true,
-				Origin:     domain.OriginVortex,
+				Origin:     domain.OriginKephal,
 			},
 		})
 	}
@@ -871,7 +871,7 @@ func codexDesktopGuardRules(computerUseEnabled bool) string {
 	if !computerUseEnabled {
 		justification = "Direct cua-driver CLI automation is blocked; ask the user to enable Computer Automation in Kephal Settings > Automation."
 	}
-	return fmt.Sprintf(`# Managed by Vortex desktop input guard.
+	return fmt.Sprintf(`# Managed by Kephal desktop input guard.
 prefix_rule(
     pattern = [
         "cua-driver",
@@ -943,10 +943,10 @@ func shellQuoteForPlatform(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func buildHookCommand(hk domain.HookConfig, rt, vortexExe, dataDir string) string {
-	if hk.IsScriptHook() && strings.TrimSpace(vortexExe) != "" {
+func buildHookCommand(hk domain.HookConfig, rt, kephalExe, dataDir string) string {
+	if hk.IsScriptHook() && strings.TrimSpace(kephalExe) != "" {
 		parts := []string{
-			shellQuoteForPlatform(vortexExe),
+			shellQuoteForPlatform(kephalExe),
 			"hook-shim",
 			"--runtime", rt,
 			"--event", string(hk.Event),
@@ -970,11 +970,11 @@ func buildHookCommand(hk domain.HookConfig, rt, vortexExe, dataDir string) strin
 		return joined
 	}
 	cmd := strings.TrimSpace(hk.Command)
-	if hk.Mode == domain.HookModeNative || strings.TrimSpace(vortexExe) == "" {
+	if hk.Mode == domain.HookModeNative || strings.TrimSpace(kephalExe) == "" {
 		return cmd
 	}
 	parts := []string{
-		shellQuoteForPlatform(vortexExe),
+		shellQuoteForPlatform(kephalExe),
 		"hook-shim",
 		"--runtime", rt,
 		"--event", string(hk.Event),
@@ -996,7 +996,7 @@ func buildHookCommand(hk domain.HookConfig, rt, vortexExe, dataDir string) strin
 	return joined
 }
 
-func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe, dataDir string) map[string][]map[string]any {
+func buildClaudeCodexHooksMap(items []domain.HookItem, rt, kephalExe, dataDir string) map[string][]map[string]any {
 	byEvent := make(map[string][]map[string]any)
 	for _, it := range items {
 		hk := it.Config
@@ -1005,7 +1005,7 @@ func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe, dataDir st
 		}
 		handler := map[string]any{
 			"type":    "command",
-			"command": buildHookCommand(hk, rt, vortexExe, dataDir),
+			"command": buildHookCommand(hk, rt, kephalExe, dataDir),
 		}
 		if hk.TimeoutSec > 0 {
 			handler["timeout"] = hk.TimeoutSec
@@ -1022,7 +1022,7 @@ func buildClaudeCodexHooksMap(items []domain.HookItem, rt, vortexExe, dataDir st
 	return byEvent
 }
 
-func buildAGYHooksJSON(items []domain.HookItem, vortexExe, dataDir string) ([]byte, error) {
+func buildAGYHooksJSON(items []domain.HookItem, kephalExe, dataDir string) ([]byte, error) {
 	root := make(map[string]any, len(items))
 	for i, it := range items {
 		hk := it.Config
@@ -1035,13 +1035,13 @@ func buildAGYHooksJSON(items []domain.HookItem, vortexExe, dataDir string) ([]by
 		}
 		handler := map[string]any{
 			"type":    "command",
-			"command": buildHookCommand(hk, "agy", vortexExe, dataDir),
+			"command": buildHookCommand(hk, "agy", kephalExe, dataDir),
 		}
 		if hk.TimeoutSec > 0 {
 			handler["timeout"] = hk.TimeoutSec
 		}
 
-		name := fmt.Sprintf("vortex-%s-%d", Slugify(hk.ID), i)
+		name := fmt.Sprintf("kephal-%s-%d", Slugify(hk.ID), i)
 		entry := map[string]any{"enabled": true}
 		if hk.Event == domain.HookPreToolUse || hk.Event == domain.HookPostToolUse {
 			matcher := hk.Matcher
@@ -1104,9 +1104,9 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 
 	// 2. Write clean settings.json with managed/plugin hooks or disableAllHooks=true,
 	// forwarding ONLY standalone login/auth env keys from ~/.claude/settings.json when
-	// not explicitly overridden in Vortex Runtime Settings.
+	// not explicitly overridden in Kephal Runtime Settings.
 	settingsPath := filepath.Join(stageDir, "settings.json")
-	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "claude", opts.VortexExe, opts.DataDir)
+	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "claude", opts.KephalExe, opts.DataDir)
 	settingsDoc := map[string]any{}
 	if len(hooksMap) == 0 {
 		settingsDoc["disableAllHooks"] = true
@@ -1162,7 +1162,7 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		if err := os.MkdirAll(filepath.Join(pluginDir, ".claude-plugin"), 0o700); err != nil {
 			return nil, summary, err
 		}
-		manifest := []byte("{\n  \"name\": \"vortex\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Vortex managed & shared .agents skills\"\n}\n")
+		manifest := []byte("{\n  \"name\": \"kephal\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Kephal managed & shared .agents skills\"\n}\n")
 		if err := writeFileAtomic(filepath.Join(pluginDir, ".claude-plugin", "plugin.json"), manifest, 0o600); err != nil {
 			return nil, summary, err
 		}
@@ -1209,7 +1209,7 @@ func hasEnvVarKey(vars []domain.EnvVar, key string) bool {
 }
 
 // readClaudeHostAuthEnv extracts ONLY standalone auth/endpoint env vars from
-// ~/.claude/settings.json (strictly read-only) so Vortex's `--setting-sources ""`
+// ~/.claude/settings.json (strictly read-only) so Kephal's `--setting-sources ""`
 // isolation reuses the user's original login without loading host hooks/MCP/skills.
 func readClaudeHostAuthEnv(homeDir string) map[string]string {
 	if strings.TrimSpace(homeDir) == "" {
@@ -1237,7 +1237,7 @@ func readClaudeHostAuthEnv(homeDir string) map[string]string {
 	return out
 }
 
-// prepareClaudeIsolatedConfigDir configures CLAUDE_CONFIG_DIR inside Vortex's
+// prepareClaudeIsolatedConfigDir configures CLAUDE_CONFIG_DIR inside Kephal's
 // own directory whenever Claude auth does not rely exclusively on a macOS
 // Keychain item keyed by default CLAUDE_CONFIG_DIR. Only login credentials
 // (.credentials.json symlink and non-symlinked oauthAccount seed) are reused.
@@ -1326,7 +1326,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 		return nil, summary, err
 	}
 
-	// Symlink Vortex-managed, plugin-unpacked, & .agent (singular) skills into stagedHome/skills/.
+	// Symlink Kephal-managed, plugin-unpacked, & .agent (singular) skills into stagedHome/skills/.
 	var extraCodexSkills []domain.SkillItem
 	for _, sk := range plan.EnabledSkills {
 		if !isNativeCodexAgentsDir(sk.Path) || sk.PluginID != "" {
@@ -1339,7 +1339,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 
 	// Materialize hooks.json and resolve Codex trusted_hash entries so user-enabled hooks run cleanly!
 	hooksPath := filepath.Join(stagedHome, "hooks.json")
-	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "codex", opts.VortexExe, opts.DataDir)
+	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "codex", opts.KephalExe, opts.DataDir)
 	hooksEnabled := len(hooksMap) > 0
 	var hookTrust map[string]string
 	if hooksEnabled {
@@ -1363,7 +1363,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 	}
 
 	// Write or remove Codex execution policy rules blocking direct cua-driver CLI bypasses.
-	rulesPath := filepath.Join(stagedHome, "rules", "vortex-computer-use.rules")
+	rulesPath := filepath.Join(stagedHome, "rules", "kephal-computer-use.rules")
 	if opts.EnableDesktopGuard {
 		if err := writeFileAtomic(rulesPath, []byte(codexDesktopGuardRules(opts.ComputerUseEnabled)), 0o600); err != nil {
 			return nil, summary, err
@@ -1385,7 +1385,7 @@ func (codexMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan)
 	}, summary, nil
 }
 
-// prepareIsolatedCodexHome creates a strictly 0-intrusion CODEX_HOME inside Vortex's
+// prepareIsolatedCodexHome creates a strictly 0-intrusion CODEX_HOME inside Kephal's
 // own directory: ONLY login credentials (auth.json) are symlinked from ~/.codex.
 // Sessions, SQLite databases, session_index.jsonl, models_cache.json, config.toml,
 // hooks.json, rules, and skills all live strictly inside stagedHome. Any legacy
@@ -1416,7 +1416,7 @@ func prepareIsolatedCodexHome(stagedHome, homeDir string) error {
 
 // codexIsolatedEnv returns the 0-intrusion environment override for Codex:
 // CODEX_HOME isolates config.toml, hooks, skills, plugins, sessions, and SQLite
-// strictly inside Vortex's directory; CODEX_SQLITE_HOME is never pointed at ~/.codex.
+// strictly inside Kephal's directory; CODEX_SQLITE_HOME is never pointed at ~/.codex.
 func codexIsolatedEnv(stagedHome string) []domain.EnvVar {
 	return []domain.EnvVar{
 		{Key: "CODEX_HOME", Value: stagedHome},
@@ -1438,7 +1438,7 @@ func buildCodexConfigTOMLWithProviders(disabledSkills []domain.SkillItem, enable
 
 func buildCodexConfigTOMLWithProvidersProxy(disabledSkills []domain.SkillItem, enabledMCPs []domain.MCPItem, hooksEnabled bool, hookTrust map[string]string, providers []domain.CustomModelProvider, proxyBaseURL string) []byte {
 	var b strings.Builder
-	b.WriteString("# Managed by Vortex clean-startup runtime isolation.\n\n")
+	b.WriteString("# Managed by Kephal clean-startup runtime isolation.\n\n")
 	b.WriteString("[features]\n")
 	b.WriteString("apps = false\n")
 	b.WriteString("plugins = false\n")
@@ -1473,7 +1473,7 @@ func buildCodexConfigTOMLWithProvidersProxy(disabledSkills []domain.SkillItem, e
 		}
 	}
 
-	// Auto-trust managed hooks explicitly enabled in Vortex.
+	// Auto-trust managed hooks explicitly enabled in Kephal.
 	if hooksEnabled && len(hookTrust) > 0 {
 		keys := sortedMapKeys(hookTrust)
 		for _, k := range keys {
@@ -1505,7 +1505,7 @@ func buildCodexConfigTOMLWithProvidersProxy(disabledSkills []domain.SkillItem, e
 				b.WriteString("cwd = " + strconv.Quote(srv.Cwd) + "\n")
 			}
 			if domain.CanonicalBuiltinMCPID(srv.ID) != "" {
-				b.WriteString(`env_vars = ["VORTEX_WORKSPACE_TOKEN", "VORTEX_THREAD_ID"]` + "\n")
+				b.WriteString(`env_vars = ["KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID"]` + "\n")
 			}
 		}
 		if srv.StartupTimeoutSec > 0 {
@@ -1535,15 +1535,15 @@ func buildCodexConfigTOMLWithProvidersProxy(disabledSkills []domain.SkillItem, e
 	return []byte(b.String())
 }
 
-// buildCodexCustomProvidersTOML renders `[model_providers.vortex_<slug>]` blocks for
+// buildCodexCustomProvidersTOML renders `[model_providers.kephal_<slug>]` blocks for
 // every enabled OpenAI-compatible user-configured model provider targeting Codex.
 func buildCodexCustomProvidersTOML(providers []domain.CustomModelProvider) string {
 	return buildCodexCustomProvidersTOMLWithProxy(providers, "")
 }
 
-// buildCodexCustomProvidersTOMLWithProxy renders `[model_providers.vortex_<slug>]` blocks.
+// buildCodexCustomProvidersTOMLWithProxy renders `[model_providers.kephal_<slug>]` blocks.
 // When proxyBaseURL is provided and a provider uses OpenAI Chat Completions, Codex is routed
-// through Vortex's local loopback Responses<->Chat bridge (`wire_api = "responses"`) so all
+// through Kephal's local loopback Responses<->Chat bridge (`wire_api = "responses"`) so all
 // Codex CLI versions reliably drive Chat Completions endpoints without deprecated `wire_api = "chat"`.
 func buildCodexCustomProvidersTOMLWithProxy(providers []domain.CustomModelProvider, proxyBaseURL string) string {
 	proxyBase := strings.TrimRight(strings.TrimSpace(proxyBaseURL), "/")
@@ -1575,8 +1575,8 @@ func buildCodexCustomProvidersTOMLWithProxy(providers []domain.CustomModelProvid
 			wireAPI = "responses"
 		}
 		if useChatBridge {
-			targetURL = proxyBase + "/_vortex/codex-chat/" + p.ID
-			envVar = "VORTEX_PROXY_TOKEN"
+			targetURL = proxyBase + "/_kephal/codex-chat/" + p.ID
+			envVar = "KEPHAL_PROXY_TOKEN"
 			wireAPI = "responses"
 		}
 		b.WriteString("\n[model_providers." + formatTOMLKey(cfgKey) + "]\n")
@@ -1594,8 +1594,8 @@ func buildCodexCustomProvidersTOMLWithProxy(providers []domain.CustomModelProvid
 	return b.String()
 }
 
-// codexCustomProviderEnvVars returns `VORTEX_PROVIDER_<SLUG>_API_KEY` environment
-// variables matching the `[model_providers.vortex_<slug>]` blocks emitted into config.toml.
+// codexCustomProviderEnvVars returns `KEPHAL_PROVIDER_<SLUG>_API_KEY` environment
+// variables matching the `[model_providers.kephal_<slug>]` blocks emitted into config.toml.
 func codexCustomProviderEnvVars(providers []domain.CustomModelProvider, cfgEnv []domain.EnvVar) []domain.EnvVar {
 	return codexCustomProviderEnvVarsWithProxy(providers, cfgEnv, "", "")
 }
@@ -1640,7 +1640,7 @@ func codexCustomProviderEnvVarsWithProxy(providers []domain.CustomModelProvider,
 		out = append(out, domain.EnvVar{Key: envVar, Value: key})
 	}
 	if needProxyToken && strings.TrimSpace(proxyToken) != "" {
-		out = append(out, domain.EnvVar{Key: "VORTEX_PROXY_TOKEN", Value: strings.TrimSpace(proxyToken)})
+		out = append(out, domain.EnvVar{Key: "KEPHAL_PROXY_TOKEN", Value: strings.TrimSpace(proxyToken)})
 	}
 	return out
 }
@@ -1727,10 +1727,10 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	}
 
 	// Keep ALL AGY session/runtime state (brain, conversations, annotations, implicit,
-	// persistent_terminals, cache, jetski_state.pbtxt) strictly inside Vortex's own
+	// persistent_terminals, cache, jetski_state.pbtxt) strictly inside Kephal's own
 	// directory (<dataDir>/runtime-profiles/agy/state) so standalone `agy` in ~/.gemini
 	// is 100% untouched. Reuse ONLY login credentials and read-only CLI runtime assets.
-	linkAGYVortexState(opts.DataDir, stateRoot, appDataDir)
+	linkAGYKephalState(opts.DataDir, stateRoot, appDataDir)
 	linkAGYLoginAndRuntimeAssets(opts.HomeDir, appDataDir)
 
 	// Write pure config/mcp_config.json and AGY-native config/hooks.json.
@@ -1741,7 +1741,7 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	if err := writeFileAtomic(filepath.Join(configDir, "mcp_config.json"), mcpBody, 0o600); err != nil {
 		return nil, summary, err
 	}
-	agyHooksBody, err := buildAGYHooksJSON(plan.EnabledHooks, opts.VortexExe, opts.DataDir)
+	agyHooksBody, err := buildAGYHooksJSON(plan.EnabledHooks, opts.KephalExe, opts.DataDir)
 	if err != nil {
 		return nil, summary, err
 	}
@@ -1749,7 +1749,7 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 		return nil, summary, err
 	}
 
-	// Stage enabled global .agents, Vortex-managed, and unpacked plugin skills into config/skills/.
+	// Stage enabled global .agents, Kephal-managed, and unpacked plugin skills into config/skills/.
 	var stagedSkills []domain.SkillItem
 	for _, sk := range plan.EnabledSkills {
 		if sk.Origin != domain.OriginProjectAgents || sk.PluginID != "" {
@@ -1775,7 +1775,7 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 		CleanStartup:  true,
 		ExtraArgs:     extraArgs,
 		Env: []domain.EnvVar{
-			{Key: "VORTEX_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")},
+			{Key: "KEPHAL_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")},
 		},
 		WorkDir:       stagedGemini,
 		EnabledSkills: toAgentSkillCommands("agy", plan.EnabledSkills),
@@ -1785,11 +1785,11 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	}, summary, nil
 }
 
-// linkAGYVortexState binds AGY's mutable runtime subdirectories strictly into Vortex's
+// linkAGYKephalState binds AGY's mutable runtime subdirectories strictly into Kephal's
 // shared stateRoot inside dataDir. Any legacy symlinks pointing outside dataDir (such as
 // into ~/.gemini/antigravity-cli) are safely unlinked without touching the host directory,
-// while any legacy Vortex-local real directories are losslessly migrated into stateRoot.
-func linkAGYVortexState(dataDir, stateRoot, appDataDir string) {
+// while any legacy Kephal-local real directories are losslessly migrated into stateRoot.
+func linkAGYKephalState(dataDir, stateRoot, appDataDir string) {
 	_ = os.MkdirAll(stateRoot, 0o700)
 	for _, sub := range []string{"brain", "annotations", "conversations", "implicit", "persistent_terminals", "cache"} {
 		dst := filepath.Join(appDataDir, sub)
@@ -1802,7 +1802,7 @@ func linkAGYVortexState(dataDir, stateRoot, appDataDir string) {
 
 // linkAGYLoginAndRuntimeAssets symlinks ONLY the user's standalone login credentials
 // (antigravity-oauth-token, installation_id) and read-only CLI runtime assets (bin, builtin)
-// from ~/.gemini/antigravity-cli into Vortex's isolated appDataDir.
+// from ~/.gemini/antigravity-cli into Kephal's isolated appDataDir.
 func linkAGYLoginAndRuntimeAssets(homeDir, appDataDir string) {
 	if strings.TrimSpace(homeDir) == "" {
 		return

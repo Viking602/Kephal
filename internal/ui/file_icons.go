@@ -17,7 +17,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	mdparser "github.com/egoist/mygo/ui/markdown/parser"
-	mmd "github.com/egoist/mygo/vorteximage/markdown"
+	mmd "github.com/egoist/mygo/kephalimage/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/code"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"

@@ -110,7 +110,7 @@ func ValidateSettings(settings domain.ExtensionSettings) (domain.ExtensionSettin
 			sk.Name = filepath.Base(sk.Path)
 		}
 		if sk.Origin == "" {
-			sk.Origin = domain.OriginVortex
+			sk.Origin = domain.OriginKephal
 		}
 		key := strings.ToLower(sk.ID)
 		if _, dup := seenSkill[key]; dup {
@@ -141,7 +141,7 @@ func ValidateSettings(settings domain.ExtensionSettings) (domain.ExtensionSettin
 			srv.Name = srv.ID
 		}
 		if srv.Origin == "" {
-			srv.Origin = domain.OriginVortex
+			srv.Origin = domain.OriginKephal
 		}
 		if srv.StartupTimeoutSec < 0 || srv.StartupTimeoutSec > 600 {
 			return clean, fmt.Errorf("%w: MCP %q startup_timeout_sec must be between 0 and 600", domain.ErrInvalid, srv.ID)
@@ -192,7 +192,7 @@ func ValidateSettings(settings domain.ExtensionSettings) (domain.ExtensionSettin
 			pl.Name = filepath.Base(pl.Path)
 		}
 		if pl.Origin == "" {
-			pl.Origin = domain.OriginVortex
+			pl.Origin = domain.OriginKephal
 		}
 		key := strings.ToLower(pl.ID)
 		if _, dup := seenPlugin[key]; dup {
@@ -229,7 +229,7 @@ func ValidateSettings(settings domain.ExtensionSettings) (domain.ExtensionSettin
 			return clean, fmt.Errorf("%w: hook %q timeout_sec must be between 0 and 600", domain.ErrInvalid, hk.ID)
 		}
 		if hk.Origin == "" {
-			hk.Origin = domain.OriginVortex
+			hk.Origin = domain.OriginKephal
 		}
 		key := strings.ToLower(hk.ID)
 		if _, dup := seenHook[key]; dup {

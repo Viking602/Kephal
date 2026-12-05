@@ -41,7 +41,7 @@ const (
 	EngineFailed       EngineStatus = "failed"
 )
 
-// EngineIndex is the published release manifest served at VORTEX_BROWSER_ENGINE_SOURCE.
+// EngineIndex is the published release manifest served at KEPHAL_BROWSER_ENGINE_SOURCE.
 type EngineIndex struct {
 	Version string                      `json:"version"`
 	Targets map[string]EngineTargetSpec `json:"targets"`
@@ -67,15 +67,15 @@ type InstallState struct {
 
 // DefaultSpotifyCEFIndexURL is Spotify's official CEF CDN release manifest used
 // for zero-config one-click CEF 158 runtime download when no custom
-// VORTEX_BROWSER_ENGINE_SOURCE CDN is configured. Can be overridden via
-// VORTEX_CEF_INDEX_URL (e.g. corporate mirror or unit test server).
+// KEPHAL_BROWSER_ENGINE_SOURCE CDN is configured. Can be overridden via
+// KEPHAL_CEF_INDEX_URL (e.g. corporate mirror or unit test server).
 var DefaultSpotifyCEFIndexURL = "https://cef-builds.spotifycdn.com/index.json"
 
 // TargetCEFMajor pins the CEF major version matching sidecar/browser-engine/internal/cef (ABI 15800).
 const TargetCEFMajor = "158."
 
 // DefaultChromeForTestingIndexURL is Google's official Chrome for Testing release
-// manifest (kept for explicit VORTEX_CHROMIUM_MANIFEST_URL fallback).
+// manifest (kept for explicit KEPHAL_CHROMIUM_MANIFEST_URL fallback).
 var DefaultChromeForTestingIndexURL = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
 
 // InstalledEngine identifies a verified pure-Go CEF 158 sidecar executable
@@ -110,15 +110,15 @@ func EnginesRoot(dataDir string) string {
 }
 
 // isGoTestBinary reports whether exe is a temporary `go test` executable that
-// does not expose the `vortex browser-engine` CLI entrypoint.
+// does not expose the `kephal browser-engine` CLI entrypoint.
 func isGoTestBinary(exe string) bool {
 	base := strings.ToLower(filepath.Base(exe))
 	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
 }
 
 // engineSearchRoots returns the directories scanned for installed browser engines.
-// For the isolated DEV data directory (~/.vortex-dev), it also falls back read-only
-// to the Release engine store (~/.vortex/browser-engine) so DEV never has to
+// For the isolated DEV data directory (~/.kephal-dev), it also falls back read-only
+// to the Release engine store (~/.kephal/browser-engine) so DEV never has to
 // re-download the ~150 MB CEF 158 runtime. Hermetic temp dirs in tests are untouched.
 func engineSearchRoots(dataDir string) []string {
 	primary := EnginesRoot(dataDir)
@@ -127,7 +127,7 @@ func engineSearchRoots(dataDir string) []string {
 	if err != nil || home == "" {
 		return roots
 	}
-	devDir := filepath.Clean(filepath.Join(home, ".vortex-dev"))
+	devDir := filepath.Clean(filepath.Join(home, ".kephal-dev"))
 	if strings.EqualFold(filepath.Clean(dataDir), devDir) {
 		if relData, err := buildinfo.SharedReleaseDataDir(); err == nil {
 			shared := EnginesRoot(relData)
@@ -140,16 +140,16 @@ func engineSearchRoots(dataDir string) []string {
 }
 
 // ResolveInstalledEngine locates an engine binary in priority order:
-//  1. VORTEX_BROWSER_ENGINE_BIN environment override (local dev / testing)
-//  2. Side-by-side bundle in the Vortex executable directory (bundled portable builds)
+//  1. KEPHAL_BROWSER_ENGINE_BIN environment override (local dev / testing)
+//  2. Side-by-side bundle in the Kephal executable directory (bundled portable builds)
 //  3. Highest accepted version installed under <dataDir>/browser-engine/<version>/
-//     (and ~/.vortex/browser-engine read-only fallback when running in ~/.vortex-dev)
+//     (and ~/.kephal/browser-engine read-only fallback when running in ~/.kephal-dev)
 //
-// On Windows and Linux, CEF 158 runs through the merged `vortex browser-engine`
+// On Windows and Linux, CEF 158 runs through the merged `kephal browser-engine`
 // subcommand so all Chromium child processes use the desktop executable
 // and are grouped with the main application in Task Manager.
 func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
-	if override := strings.TrimSpace(os.Getenv("VORTEX_BROWSER_ENGINE_BIN")); override != "" {
+	if override := strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_ENGINE_BIN")); override != "" {
 		info, err := os.Stat(override)
 		if err == nil && !info.IsDir() {
 			dir := filepath.Dir(override)
@@ -167,7 +167,7 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 				Override:   true,
 			}, nil
 		}
-		return nil, fmt.Errorf("VORTEX_BROWSER_ENGINE_BIN %q not found: %w", override, err)
+		return nil, fmt.Errorf("KEPHAL_BROWSER_ENGINE_BIN %q not found: %w", override, err)
 	}
 	exe, exeErr := os.Executable()
 	useEmbeddedCEF := runtime.GOOS != "darwin" && exeErr == nil && !isGoTestBinary(exe)
@@ -176,8 +176,6 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 		bundledCandidates := []string{
 			filepath.Join(exeDir, "..", "Helpers", EngineBundleName),
 			filepath.Join(exeDir, EngineBundleName),
-			filepath.Join(exeDir, "..", "Helpers", LegacyEngineBundleName),
-			filepath.Join(exeDir, LegacyEngineBundleName),
 		}
 		for _, bundle := range bundledCandidates {
 			bundle = filepath.Clean(bundle)
@@ -192,22 +190,20 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 					CEFDir:     cefDir,
 				}, nil
 			}
-			for _, binRel := range []string{EngineBinRel, LegacyEngineBinRel} {
-				adjacent := filepath.Join(bundle, binRel)
-				if info, err := os.Stat(adjacent); err == nil && !info.IsDir() {
-					var extraEnv []string
-					if cefDir != "" {
-						extraEnv = append(extraEnv, "CEF_PATH="+cefDir)
-						extraEnv = append(extraEnv, platformExtraEnv(bundle)...)
-					}
-					return &InstalledEngine{
-						Version:    "bundled",
-						BundleDir:  bundle,
-						BinaryPath: adjacent,
-						ExtraEnv:   extraEnv,
-						CEFDir:     cefDir,
-					}, nil
+			adjacent := filepath.Join(bundle, EngineBinRel)
+			if info, err := os.Stat(adjacent); err == nil && !info.IsDir() {
+				var extraEnv []string
+				if cefDir != "" {
+					extraEnv = append(extraEnv, "CEF_PATH="+cefDir)
+					extraEnv = append(extraEnv, platformExtraEnv(bundle)...)
 				}
+				return &InstalledEngine{
+					Version:    "bundled",
+					BundleDir:  bundle,
+					BinaryPath: adjacent,
+					ExtraEnv:   extraEnv,
+					CEFDir:     cefDir,
+				}, nil
 			}
 		}
 	}
@@ -234,12 +230,6 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 				continue
 			}
 			bundle := filepath.Join(root, e.Name(), EngineBundleName)
-			if _, serr := os.Stat(bundle); serr != nil {
-				legacyBundle := filepath.Join(root, e.Name(), LegacyEngineBundleName)
-				if _, lerr := os.Stat(legacyBundle); lerr == nil {
-					bundle = legacyBundle
-				}
-			}
 			cefDir := findBundledCEF(bundle)
 			chrPath := findBundledChromium(bundle)
 			if cefDir != "" {
@@ -254,7 +244,7 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 				extraEnv = append(extraEnv, platformExtraEnv(bundle)...)
 			}
 			if chrPath != "" {
-				extraEnv = append(extraEnv, "VORTEX_CHROMIUM_BIN="+chrPath)
+				extraEnv = append(extraEnv, "KEPHAL_CHROMIUM_BIN="+chrPath)
 			}
 			// On Windows and Linux, run CEF 158 directly through the merged
 			// `kephal browser-engine` subcommand so every Chromium subprocess
@@ -273,12 +263,6 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 			}
 			bin := filepath.Join(bundle, EngineBinRel)
 			info, err := os.Stat(bin)
-			if err != nil || info.IsDir() {
-				legacyBin := filepath.Join(bundle, LegacyEngineBinRel)
-				if linfo, lerr := os.Stat(legacyBin); lerr == nil && !linfo.IsDir() {
-					bin, info, err = legacyBin, linfo, nil
-				}
-			}
 			if err == nil && !info.IsDir() {
 				if cefDir != "" && runtime.GOOS != "darwin" {
 					if comp, compInfo := findExeCompanionBinary(); comp != "" && compInfo.ModTime().After(info.ModTime()) {
@@ -289,7 +273,7 @@ func ResolveInstalledEngine(dataDir string) (*InstalledEngine, error) {
 				cands = append(cands, candidate{ver: e.Name(), dir: bundle, bin: bin, env: extraEnv, cefDir: cefDir, chr: chrPath})
 				continue
 			}
-			// Pure-Go CEF runtime paired with a companion vortex-browser-engine binary
+			// Pure-Go CEF runtime paired with a companion kephal-browser-engine binary
 			// (macOS Helper bundle or `go test` harness), falling back to merged CLI.
 			if cefDir != "" {
 				if comp := findCompanionEngineBinary(root); comp != "" {
@@ -425,36 +409,23 @@ func findExeCompanionBinary() (string, os.FileInfo) {
 		return "", nil
 	}
 	exeDir := filepath.Dir(exe)
-	for _, binName := range []string{filepath.Base(EngineBinRel), filepath.Base(LegacyEngineBinRel)} {
-		cand := filepath.Join(exeDir, binName)
-		if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
-			return cand, info
-		}
+	cand := filepath.Join(exeDir, filepath.Base(EngineBinRel))
+	if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+		return cand, info
 	}
 	return "", nil
 }
 
 func findCompanionEngineBinary(enginesRoot string) string {
-	binNames := []string{filepath.Base(EngineBinRel), filepath.Base(LegacyEngineBinRel)}
-	bundleNames := []string{EngineBundleName, LegacyEngineBundleName}
-	binRels := []string{EngineBinRel, LegacyEngineBinRel}
+	binName := filepath.Base(EngineBinRel)
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
-		var cands []string
-		for _, bn := range binNames {
-			cands = append(cands,
-				filepath.Join(exeDir, bn),
-				filepath.Join(exeDir, "..", "Helpers", bn),
-				filepath.Join(exeDir, "..", "Resources", bn),
-			)
-		}
-		for _, bnd := range bundleNames {
-			for _, rel := range binRels {
-				cands = append(cands,
-					filepath.Join(exeDir, "..", "Helpers", bnd, rel),
-					filepath.Join(exeDir, bnd, rel),
-				)
-			}
+		cands := []string{
+			filepath.Join(exeDir, binName),
+			filepath.Join(exeDir, "..", "Helpers", binName),
+			filepath.Join(exeDir, "..", "Resources", binName),
+			filepath.Join(exeDir, "..", "Helpers", EngineBundleName, EngineBinRel),
+			filepath.Join(exeDir, EngineBundleName, EngineBinRel),
 		}
 		for _, cand := range cands {
 			if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
@@ -467,13 +438,9 @@ func findCompanionEngineBinary(enginesRoot string) string {
 			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasPrefix(e.Name(), "stage-") {
 				continue
 			}
-			for _, bnd := range bundleNames {
-				for _, rel := range binRels {
-					cand := filepath.Join(enginesRoot, e.Name(), bnd, rel)
-					if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
-						return cand
-					}
-				}
+			cand := filepath.Join(enginesRoot, e.Name(), EngineBundleName, EngineBinRel)
+			if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+				return cand
 			}
 		}
 	}
@@ -543,8 +510,8 @@ type Installer struct {
 }
 
 func NewInstaller(dataDir string) *Installer {
-	src := strings.TrimSpace(os.Getenv("VORTEX_BROWSER_ENGINE_SOURCE"))
-	trust := strings.TrimSpace(os.Getenv("VORTEX_BROWSER_ENGINE_TRUST"))
+	src := strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_ENGINE_SOURCE"))
+	trust := strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_ENGINE_TRUST"))
 	ins := &Installer{
 		dataDir:    dataDir,
 		sourceURL:  src,
@@ -577,7 +544,7 @@ func (ins *Installer) Cancel() {
 }
 
 // StartDownload begins an asynchronous resumable engine install from sourceURL (or
-// VORTEX_BROWSER_ENGINE_SOURCE). Calls onDone when complete.
+// KEPHAL_BROWSER_ENGINE_SOURCE). Calls onDone when complete.
 func (ins *Installer) StartDownload(ctx context.Context, sourceOverride string, onDone func(*InstalledEngine, error)) InstallState {
 	ins.mu.Lock()
 	if ins.state.Status == EngineDownloading || ins.state.Status == EngineVerifying {
@@ -591,8 +558,8 @@ func (ins *Installer) StartDownload(ctx context.Context, sourceOverride string, 
 	}
 	dlCtx, cancel := context.WithCancel(ctx)
 	ins.cancel = cancel
-	chromiumManifest := strings.TrimSpace(os.Getenv("VORTEX_CHROMIUM_MANIFEST_URL"))
-	cefIndexURL := strings.TrimSpace(os.Getenv("VORTEX_CEF_INDEX_URL"))
+	chromiumManifest := strings.TrimSpace(os.Getenv("KEPHAL_CHROMIUM_MANIFEST_URL"))
+	cefIndexURL := strings.TrimSpace(os.Getenv("KEPHAL_CEF_INDEX_URL"))
 	if cefIndexURL == "" {
 		cefIndexURL = DefaultSpotifyCEFIndexURL
 	}
@@ -665,7 +632,7 @@ func spotifyCEFPlatform() (string, error) {
 // installOfficialCEF downloads Spotify's official CEF 158 minimal distribution
 // (.tar.bz2) with HTTP Range resume and SHA-1 verification, extracts runtime
 // binaries/resources using pure-Go compress/bzip2 + archive/tar, and pairs them
-// with Vortex's pure-Go CEF sidecar binary.
+// with Kephal's pure-Go CEF sidecar binary.
 func (ins *Installer) installOfficialCEF(ctx context.Context, indexURL string) (*InstalledEngine, error) {
 	plat, err := spotifyCEFPlatform()
 	if err != nil {
@@ -791,12 +758,12 @@ func (ins *Installer) installOfficialCEF(ctx context.Context, indexURL string) (
 	}
 
 	// Assemble platform bundle metadata & helper apps (on macOS, populates Info.plist,
-	// Contents/MacOS/vortex-browser-engine, and the 5 Helper.app bundles).
+	// Contents/MacOS/kephal-browser-engine, and the 5 Helper.app bundles).
 	if err := prepareInstalledEngineBundle(bundleStage, engVer, root); err != nil {
 		return nil, err
 	}
 	if runtime.GOOS != "darwin" {
-		// Copy companion pure-Go vortex-browser-engine sidecar into the bundle if present.
+		// Copy companion pure-Go kephal-browser-engine sidecar into the bundle if present.
 		stagedBin := filepath.Join(bundleStage, EngineBinRel)
 		if comp := findCompanionEngineBinary(root); comp != "" {
 			if err := copyExecutableFile(comp, stagedBin); err != nil {
@@ -1021,8 +988,8 @@ func chromeForTestingPlatform() (string, error) {
 }
 
 // installOfficialChromium downloads Google's official Chrome for Testing portable
-// Chromium build with HTTP Range resume, safely extracts it into the Vortex dataDir,
-// and wires it to Vortex's built-in pure-Go browser-engine sidecar.
+// Chromium build with HTTP Range resume, safely extracts it into the Kephal dataDir,
+// and wires it to Kephal's built-in pure-Go browser-engine sidecar.
 func (ins *Installer) installOfficialChromium(ctx context.Context, manifestURL string) (*InstalledEngine, error) {
 	plat, err := chromeForTestingPlatform()
 	if err != nil {
@@ -1124,7 +1091,7 @@ func (ins *Installer) installOfficialChromium(ctx context.Context, manifestURL s
 		BundleDir:    finalBundle,
 		BinaryPath:   exe,
 		ExtraArgs:    []string{"browser-engine"},
-		ExtraEnv:     []string{"VORTEX_CHROMIUM_BIN=" + finalChr},
+		ExtraEnv:     []string{"KEPHAL_CHROMIUM_BIN=" + finalChr},
 		ChromiumPath: finalChr,
 	}, nil
 }

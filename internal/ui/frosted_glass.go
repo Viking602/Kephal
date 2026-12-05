@@ -741,7 +741,7 @@ func floatingDockGlassShadow(p palette) ui.Color {
 }
 
 // paintFloatingDockTopCatchlight draws the subtle luminous top-rim hairline signature of
-// Vortex floating docks (sculpted white studio specular lip + optional Spring mint-gold or
+// Kephal floating docks (sculpted white studio specular lip + optional Spring mint-gold or
 // Nebula iris-cyan chromatic prism kiss).
 func paintFloatingDockTopCatchlight(pt *ui.Painter, r ui.Rect, p palette, vis float32) {
 	if glassIsSolid(p.GlassLevel) || vis <= 0.01 || r.W <= 64 {
@@ -1000,7 +1000,7 @@ func styleLiquidMenuPanelDir(panel ui.Element, p palette, dir motion.Side, bypas
 		Clip().TextColor(p.Text).Transition(panelCornerOpenTransition(dir, rm, instant))
 }
 
-// styleGlassOptionRow applies Vortex's unified crystalline Liquid Glass selected & hover
+// styleGlassOptionRow applies Kephal's unified crystalline Liquid Glass selected & hover
 // capsule styling to option rows inside floating popovers, replacing flat opaque fills.
 func styleGlassOptionRow(row ui.Element, p palette, selected, hovered bool) {
 	row.Border(1, ui.Transparent).Transition(p.Transition)

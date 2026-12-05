@@ -8,7 +8,7 @@ require (
 	github.com/chromedp/chromedp v0.14.2
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v0.10.0
-	github.com/egoist/mygo/vorteximage v0.0.0
+	github.com/egoist/mygo/kephalimage v0.0.0
 	github.com/gobwas/ws v1.4.0
 	github.com/lobehub/lobe-mygo v0.0.0-20261116124832-d88b4ad7f238
 	github.com/modelcontextprotocol/go-sdk v1.8.0
@@ -19,15 +19,15 @@ require (
 	golang.org/x/text v0.43.0
 	modernc.org/sqlite v1.44.3
 	rsc.io/qr v0.2.0
-	vortex-browser-engine v0.0.0
-	vortex.dev/machframe v0.0.0
+	kephal-browser-engine v0.0.0
+	kephal.dev/machframe v0.0.0
 )
 
-replace github.com/egoist/mygo/vorteximage => ./internal/mygoimage
+replace github.com/egoist/mygo/kephalimage => ./internal/mygoimage
 
-replace vortex-browser-engine => ./sidecar/browser-engine
+replace kephal-browser-engine => ./sidecar/browser-engine
 
-replace vortex.dev/machframe => ./sidecar/browser-engine/machframe
+replace kephal.dev/machframe => ./sidecar/browser-engine/machframe
 
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.5 // indirect

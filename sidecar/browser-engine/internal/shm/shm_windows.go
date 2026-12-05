@@ -21,7 +21,7 @@ func createRegion(_ string, poolID uint64, totalBytes int) (*region, error) {
 	if totalBytes <= 0 {
 		return nil, fmt.Errorf("invalid shm size %d", totalBytes)
 	}
-	name := fmt.Sprintf("Local\\vortex-cef-%d-%d", os.Getpid(), poolID)
+	name := fmt.Sprintf("Local\\kephal-cef-%d-%d", os.Getpid(), poolID)
 	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, err

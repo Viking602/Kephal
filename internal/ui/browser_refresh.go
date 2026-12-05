@@ -3,13 +3,13 @@ package ui
 import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/vorteximage"
+	"github.com/egoist/mygo/kephalimage"
 )
 
 func (h *browserSurfaceHub) windowContent(view mygo.Content) mygo.Content {
-	return vorteximage.FrameContent{
+	return kephalimage.FrameContent{
 		Content: view,
-		OnAttach: func(host vorteximage.FrameHost) {
+		OnAttach: func(host kephalimage.FrameHost) {
 			h.mu.Lock()
 			h.requestPaint = host.RequestPaint
 			h.setNativeCursor = host.SetCursor
@@ -17,7 +17,7 @@ func (h *browserSurfaceHub) windowContent(view mygo.Content) mygo.Content {
 			h.getSurfaceRefreshRate = host.RefreshRate
 			h.mu.Unlock()
 		},
-		OnEvent: func(ev vorteximage.SurfaceEvent) bool {
+		OnEvent: func(ev kephalimage.SurfaceEvent) bool {
 			return h.handleFastSurfaceEvent(browserSurfaceInputEvent{
 				kind:     browserFastEventKind(ev.Kind),
 				x:        ev.X,

@@ -6,9 +6,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $OutPath) {
-    $OutPath = Join-Path $root 'cmd\vortex\resource_windows_amd64.syso'
+    $OutPath = Join-Path $root 'cmd\kephal\resource_windows_amd64.syso'
 }
-$ico = Join-Path $root 'assets\brand\vortex.ico'
+$ico = Join-Path $root 'assets\brand\kephal.ico'
 if (-not (Test-Path -LiteralPath $ico)) {
     throw "Missing Windows icon: $ico"
 }
@@ -18,13 +18,13 @@ if ($Dev) {
     $prodName     = 'Kephal Dev'
     $origName     = 'kephal-dev.exe'
     $intName      = 'kephal-dev'
-    $assemblyName = 'Vortex.Desktop.Dev'
+    $assemblyName = 'Kephal.Desktop.Dev'
 } else {
     $fileDesc     = 'Kephal'
     $prodName     = 'Kephal'
     $origName     = 'kephal.exe'
     $intName      = 'kephal'
-    $assemblyName = 'Vortex.Desktop'
+    $assemblyName = 'Kephal.Desktop'
 }
 
 # Build a Win32-compatible .ico where small frames (<=64px) are uncompressed
@@ -126,7 +126,7 @@ function Convert-IcoToWin32Compatible {
     }
 }
 
-$tmpPrefix = Join-Path ([System.IO.Path]::GetTempPath()) ("vortex-rsrc-" + [guid]::NewGuid().ToString('N'))
+$tmpPrefix = Join-Path ([System.IO.Path]::GetTempPath()) ("kephal-rsrc-" + [guid]::NewGuid().ToString('N'))
 $tmpRc       = "$tmpPrefix.rc"
 $tmpIco      = "$tmpPrefix.ico"
 $tmpManifest = "$tmpPrefix.manifest"

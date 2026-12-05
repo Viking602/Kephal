@@ -47,7 +47,7 @@ type PeerAuthLookupResult struct {
 
 // DerivePSK derives the 32-byte per-peer pre-shared key from peerSecret.
 func DerivePSK(peerID string, peerSecret []byte) ([]byte, error) {
-	return hkdfSHA256(peerSecret, []byte("vortex-relay/e2ee-salt/v1"), []byte("vortex-relay/psk/"+peerID), 32)
+	return hkdfSHA256(peerSecret, []byte("kephal-relay/e2ee-salt/v1"), []byte("kephal-relay/psk/"+peerID), 32)
 }
 
 func clientHelloMAC(psk []byte, peerID string, clientPub, clientNonce []byte) []byte {
@@ -56,7 +56,7 @@ func clientHelloMAC(psk []byte, peerID string, clientPub, clientNonce []byte) []
 
 func handshakeTranscriptHash(peerID string, clientPub, clientNonce, hostPub, hostNonce []byte) []byte {
 	return sha256Bytes(concatBytes(
-		[]byte("vortex-e2ee-v1|"+peerID+"|"),
+		[]byte("kephal-e2ee-v1|"+peerID+"|"),
 		clientPub,
 		clientNonce,
 		hostPub,
@@ -76,11 +76,11 @@ type derivedSessionKeys struct {
 }
 
 func deriveSessionKeys(ecdhSecret, psk, th []byte) (*derivedSessionKeys, error) {
-	master, err := hkdfSHA256(concatBytes(ecdhSecret, psk), th, []byte("vortex-relay/session-master/v1"), 32)
+	master, err := hkdfSHA256(concatBytes(ecdhSecret, psk), th, []byte("kephal-relay/session-master/v1"), 32)
 	if err != nil {
 		return nil, err
 	}
-	expanded, err := hkdfSHA256(master, th, []byte("vortex-relay/session-keys/v1"), 152)
+	expanded, err := hkdfSHA256(master, th, []byte("kephal-relay/session-keys/v1"), 152)
 	if err != nil {
 		return nil, err
 	}

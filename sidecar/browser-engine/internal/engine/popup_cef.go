@@ -3,10 +3,10 @@ package engine
 import (
 	"path/filepath"
 
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/policy"
-	"vortex-browser-engine/internal/shm"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/policy"
+	"kephal-browser-engine/internal/shm"
+	"kephal-browser-engine/internal/wire"
 )
 
 type cefPopupKey struct {

@@ -5,9 +5,9 @@ import (
 	"os"
 	"strings"
 
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/output"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/output"
+	"kephal-browser-engine/internal/wire"
 )
 
 // Backend is the unified 100% pure-Go (CGO_ENABLED=0) browser engine interface:
@@ -29,11 +29,11 @@ type Backend interface {
 type Factory func(profileDir string, hub *output.Hub, wakePump func(delayMs int64)) Backend
 
 // DefaultFactory selects pure-Go CEF 158 OSR whenever libcef is available (or
-// VORTEX_BROWSER_BACKEND=cef), falling back to CDPBackend only if libcef is absent
-// or VORTEX_BROWSER_BACKEND=cdp is explicitly requested.
+// KEPHAL_BROWSER_BACKEND=cef), falling back to CDPBackend only if libcef is absent
+// or KEPHAL_BROWSER_BACKEND=cdp is explicitly requested.
 func DefaultFactory(language string) Factory {
 	return func(profileDir string, hub *output.Hub, wakePump func(int64)) Backend {
-		pref := strings.ToLower(strings.TrimSpace(os.Getenv("VORTEX_BROWSER_BACKEND")))
+		pref := strings.ToLower(strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_BACKEND")))
 		if pref == "cdp" {
 			return NewCDPBackend(profileDir, hub, language)
 		}

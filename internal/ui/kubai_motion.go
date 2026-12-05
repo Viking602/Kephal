@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// kubaiMotionKind identifies one of Vortex's theme-adaptive animated Kubai Line
+// kubaiMotionKind identifies one of Kephal's theme-adaptive animated Kubai Line
 // status glyphs (sourced from MIT-licensed https://icons.kubai.design/icons/?style=line).
 // Every icon is composed of crisp 24x24 vector SVG layers painted with active theme
 // primary / secondary / soft-tint colors and smooth per-part micro-motion — zero particles.
@@ -40,7 +40,7 @@ type kubaiMotionColors struct {
 }
 
 // resolveKubaiThemeColors derives crisp two-tone line-duo colors directly from the
-// active Vortex theme palette (FireFly teal+gold, Nebula violet+cyan, Light & Dark)
+// active Kephal theme palette (FireFly teal+gold, Nebula violet+cyan, Light & Dark)
 // plus semantic overrides for waiting, completed, error, and interrupted states.
 func resolveKubaiThemeColors(p palette, dark bool, phase orbPhase) kubaiMotionColors {
 	if p.Primary.A == 0 && p.Accent.A == 0 {
@@ -255,7 +255,7 @@ type kubaiMotionAssets struct {
 	globeEquator *ui.SVG
 	globeWest    *ui.SVG
 	globeEast    *ui.SVG
-	// hurricane (Vortex swirl)
+	// hurricane (Kephal swirl)
 	hurrEyeFill   *ui.SVG
 	hurrEyeStroke *ui.SVG
 	hurrArm0      *ui.SVG
@@ -546,7 +546,7 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 		pt.Icon(a.globeRing, dst, prim)
 
 	case kubaiMotionHurricane:
-		// Vortex's signature twin-arm swirl rotating smoothly around a breathing eye.
+		// Kephal's signature twin-arm swirl rotating smoothly around a breathing eye.
 		rot := float32(0)
 		eyeScale := float32(1.0)
 		if animate {

@@ -31,7 +31,7 @@ func SharedPluginKey(origin domain.ExtensionOrigin, slug string) string {
 	return "shared-plugin:" + s
 }
 
-// ManagedPluginKey returns the canonical key for a Vortex-managed plugin.
+// ManagedPluginKey returns the canonical key for a Kephal-managed plugin.
 func ManagedPluginKey(id string) string {
 	return "managed-plugin:" + strings.ToLower(strings.TrimSpace(id))
 }
@@ -382,7 +382,7 @@ func CreateScriptPlugin(dataDir, name, description string) (domain.ManagedPlugin
 		Description: desc,
 		Path:        dir,
 		Format:      domain.PluginFormatScript,
-		Origin:      domain.OriginVortex,
+		Origin:      domain.OriginKephal,
 		Enabled:     true,
 	}, nil
 }
@@ -430,8 +430,8 @@ func hasNonEmptyJSON(raw json.RawMessage) bool {
 	return s != "" && s != "null" && s != "{}" && s != "[]" && s != `""`
 }
 
-// DiscoverVisiblePlugins discovers all plugins visible and manageable in Vortex:
-// project .agents/plugins, global ~/.agents/plugins, and Vortex-managed plugins.
+// DiscoverVisiblePlugins discovers all plugins visible and manageable in Kephal:
+// project .agents/plugins, global ~/.agents/plugins, and Kephal-managed plugins.
 func DiscoverVisiblePlugins(settings domain.ExtensionSettings, home, worktree string) []UnpackedPlugin {
 	var out []UnpackedPlugin
 	seenKey := make(map[string]struct{})
@@ -487,11 +487,11 @@ func DiscoverVisiblePlugins(settings domain.ExtensionSettings, home, worktree st
 		scanPluginsRoot(filepath.Join(root, "plugins"), domain.OriginSharedAgents)
 	}
 
-	// 3. Vortex-managed / imported plugins
+	// 3. Kephal-managed / imported plugins
 	for _, pl := range settings.ManagedPlugins {
 		origin := pl.Origin
 		if origin == "" {
-			origin = domain.OriginVortex
+			origin = domain.OriginKephal
 		}
 		up, ok := InspectPluginPath(pl.Path, origin)
 		if !ok {
@@ -673,9 +673,9 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 }
 
 // ImportPlugin imports a local plugin directory (Claude, Codex, AGY, Pi, or generic bundle)
-// or standalone Pi extension file (`.ts`, `.js`, `.mjs`) into Vortex-managed storage or
+// or standalone Pi extension file (`.ts`, `.js`, `.mjs`) into Kephal-managed storage or
 // universal ~/.agents/plugins/. Oversized plugins (> 64 MiB or > 4000 files) fall back to
-// safe read-only in-place referencing when importing to Vortex.
+// safe read-only in-place referencing when importing to Kephal.
 func ImportPlugin(dataDir, home, srcDir string, origin domain.ExtensionOrigin, intoShared bool) (domain.ManagedPlugin, error) {
 	return ImportPluginWithSource(dataDir, home, srcDir, "", origin, intoShared)
 }
@@ -726,7 +726,7 @@ func ImportPluginWithSource(dataDir, home, srcPath, source string, origin domain
 			}
 		}
 		if origin == "" {
-			origin = domain.OriginVortex
+			origin = domain.OriginKephal
 		}
 	}
 

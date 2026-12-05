@@ -4,7 +4,7 @@ import (
 	"image"
 	"unsafe"
 
-	"vortex-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/cef"
 )
 
 // cefAcceleratedPaintInfo matches the prefix of CEF 158's

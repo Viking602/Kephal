@@ -514,7 +514,7 @@ func resolveDimBridgedCodexModel(spec agent.Spec, rawModel string, requestedTier
 		return nil, nil, "", 0, domain.TierStandard, false
 	}
 
-	effURL := proxyBase + "/_vortex/codex-responses"
+	effURL := proxyBase + "/_kephal/codex-responses"
 	activeTier = domain.TierStandard
 	if requestedTier == domain.TierFast || requestedTier == domain.TierUltrafast {
 		if wireTier := domain.CodexWireServiceTier(requestedTier); wireTier != "" {
@@ -528,7 +528,7 @@ func resolveDimBridgedCodexModel(spec agent.Spec, rawModel string, requestedTier
 			APIFormat: "openai-responses",
 			BaseURL:   effURL,
 			APIKey:    proxyToken,
-			Headers:   map[string]string{"X-Vortex-Proxy-Token": proxyToken},
+			Headers:   map[string]string{"X-Kephal-Proxy-Token": proxyToken},
 		},
 	}
 	if ctxWin > 0 {
@@ -600,11 +600,11 @@ func resolveDimCustomModelWithTier(spec agent.Spec, rawModel string, requestedTi
 	activeTier = resolveDimCustomServiceTier(prov, entry, effAPI, requestedTier)
 	if wireTier := domain.CodexWireServiceTier(activeTier); wireTier != "" &&
 		strings.TrimSpace(spec.ProxyBaseURL) != "" && strings.TrimSpace(spec.ProxyToken) != "" {
-		effURL = strings.TrimRight(strings.TrimSpace(spec.ProxyBaseURL), "/") + "/_vortex/dim-tier/" + prov.ID + "/" + wireTier
+		effURL = strings.TrimRight(strings.TrimSpace(spec.ProxyBaseURL), "/") + "/_kephal/dim-tier/" + prov.ID + "/" + wireTier
 		if headers == nil {
 			headers = make(map[string]string, 1)
 		}
-		headers["X-Vortex-Proxy-Token"] = strings.TrimSpace(spec.ProxyToken)
+		headers["X-Kephal-Proxy-Token"] = strings.TrimSpace(spec.ProxyToken)
 	} else if activeTier != domain.TierStandard && (strings.TrimSpace(spec.ProxyBaseURL) == "" || strings.TrimSpace(spec.ProxyToken) == "") {
 		activeTier = domain.TierStandard
 	}
@@ -1258,7 +1258,7 @@ func (t *dimTurn) onAskUserToolCall(branchID, eventID, requestID string, call to
 	if !ok {
 		return
 	}
-	summary, err := buildVortexAskUserSummary(qs)
+	summary, err := buildKephalAskUserSummary(qs)
 	if err != nil {
 		return
 	}

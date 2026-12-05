@@ -4,14 +4,14 @@ import (
 	"kephal/internal/browser"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/vorteximage"
+	"github.com/egoist/mygo/kephalimage"
 )
 
 func updateBrowserTexture(old ui.ImageSource, frame browser.TextureFrame) (ui.ImageSource, bool) {
-	img, _ := old.(*vorteximage.SharedIOSurface)
+	img, _ := old.(*kephalimage.SharedIOSurface)
 	inPlace := img != nil && img.SizeMatches(frame.Width, frame.Height)
 	if img == nil {
-		img = vorteximage.NewSharedIOSurface()
+		img = kephalimage.NewSharedIOSurface()
 	}
 	if !img.Update(frame.Handle, frame.Width, frame.Height) {
 		return nil, false

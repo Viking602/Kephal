@@ -34,7 +34,7 @@ func TestClampSubagentTotalTimeout(t *testing.T) {
 }
 
 func TestAddSubagentToolsRegistersValidSchemas(t *testing.T) {
-	server := mcp.NewServer(&mcp.Implementation{Name: "vortex-test", Version: "0.0.1"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "kephal-test", Version: "0.0.1"}, nil)
 	addSubagentTools(server, ipc.Client{}, "test-token")
 
 	tServer, tClient := mcp.NewInMemoryTransports()
@@ -47,7 +47,7 @@ func TestAddSubagentToolsRegistersValidSchemas(t *testing.T) {
 	}
 	defer ss.Close()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "vortex-test-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "kephal-test-client", Version: "0.0.1"}, nil)
 	cs, err := client.Connect(ctx, tClient, nil)
 	if err != nil {
 		t.Fatalf("client.Connect failed: %v", err)
@@ -163,7 +163,7 @@ func TestSubagentMCPToolsPollCancelAndFreshDecode(t *testing.T) {
 		})
 	}()
 
-	server := mcp.NewServer(&mcp.Implementation{Name: "vortex-test", Version: "0.0.1"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "kephal-test", Version: "0.0.1"}, nil)
 	addSubagentTools(server, ipc.Client{DataDir: dataDir}, "tok-1")
 	tServer, tClient := mcp.NewInMemoryTransports()
 	baseCtx, cancelBase := context.WithTimeout(context.Background(), 10*time.Second)
@@ -173,7 +173,7 @@ func TestSubagentMCPToolsPollCancelAndFreshDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ss.Close()
-	client := mcp.NewClient(&mcp.Implementation{Name: "vortex-test-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "kephal-test-client", Version: "0.0.1"}, nil)
 	cs, err := client.Connect(baseCtx, tClient, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"kephal/internal/browser/policy"
-	cefentry "vortex-browser-engine/entry"
+	cefentry "kephal-browser-engine/entry"
 )
 
-// TabRecord is the Daemon's authoritative state for a browser tab owned by a Vortex Thread.
+// TabRecord is the Daemon's authoritative state for a browser tab owned by a Kephal Thread.
 type TabRecord struct {
 	Snapshot      TabSnapshot       `json:"snapshot"`
 	ThreadID      string            `json:"thread_id"`
@@ -172,7 +172,7 @@ func NewManager(dataDir string, onChange func()) *Manager {
 }
 
 // SetInProcessEngine allows the Windows GUI to host CEF when
-// VORTEX_BROWSER_OUT_OF_PROCESS is explicitly set to 0.
+// KEPHAL_BROWSER_OUT_OF_PROCESS is explicitly set to 0.
 func (m *Manager) SetInProcessEngine(allow bool) {
 	m.mu.Lock()
 	m.allowInProcess = allow
@@ -213,7 +213,7 @@ func (m *Manager) shouldUseInProcessEngine() bool {
 	if runtime.GOOS != "windows" {
 		return false
 	}
-	if strings.TrimSpace(os.Getenv("VORTEX_BROWSER_OUT_OF_PROCESS")) != "0" {
+	if strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_OUT_OF_PROCESS")) != "0" {
 		return false
 	}
 	if exe, err := os.Executable(); err == nil && isGoTestBinary(exe) {
@@ -386,7 +386,7 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 		// If in-process CEF failed to start (e.g., already shut down), fall back to out-of-process sidecar.
 	}
 
-	extraEnv := append(eng.ExtraEnv, "VORTEX_BROWSER_LANGUAGE="+language)
+	extraEnv := append(eng.ExtraEnv, "KEPHAL_BROWSER_LANGUAGE="+language)
 	sc, err := SpawnAndAttachSidecarWithArgs(ctx, eng.BinaryPath, eng.ExtraArgs, extraEnv, sockPath, profileDir, cb)
 	if err != nil {
 		m.mu.Lock()
@@ -1352,8 +1352,8 @@ func (m *Manager) maybeUpdateCEF(now time.Time) {
 	m.mu.Unlock()
 
 	go func() {
-		if m.installer.sourceURL != "" || os.Getenv("VORTEX_CEF_INDEX_URL") != "" ||
-			os.Getenv("VORTEX_CHROMIUM_MANIFEST_URL") != "" {
+		if m.installer.sourceURL != "" || os.Getenv("KEPHAL_CEF_INDEX_URL") != "" ||
+			os.Getenv("KEPHAL_CHROMIUM_MANIFEST_URL") != "" {
 			return
 		}
 		running, err := ResolveInstalledEngine(m.dataDir)

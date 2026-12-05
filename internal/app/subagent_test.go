@@ -313,11 +313,11 @@ func TestSubagentDelegationSyncParallelFollowupAndCancel(t *testing.T) {
 		t.Fatal("timed out waiting for parent run")
 	}
 	tok := parentSpec.Tools.Token
-	if !strings.Contains(parentSpec.Run.Input, "<vortex_subagent_delegation>") {
-		t.Fatalf("expected first turn to inject <vortex_subagent_delegation>, got %q", parentSpec.Run.Input)
+	if !strings.Contains(parentSpec.Run.Input, "<kephal_subagent_delegation>") {
+		t.Fatalf("expected first turn to inject <kephal_subagent_delegation>, got %q", parentSpec.Run.Input)
 	}
 	if second := a.appendSubagentDelegationContext(thr, true, nil, "second turn", "second turn"); second != "second turn" {
-		t.Fatalf("expected second turn to omit <vortex_subagent_delegation>, got %q", second)
+		t.Fatalf("expected second turn to omit <kephal_subagent_delegation>, got %q", second)
 	}
 	if subIn := a.appendSubagentDelegationContext(domain.Thread{ID: "sub-x", Runtime: "codex", Role: "subagent"}, true, nil, "sub prompt", "sub prompt"); subIn != "sub prompt" {
 		t.Fatalf("subagent role must never receive delegation hint, got %q", subIn)
@@ -329,7 +329,7 @@ func TestSubagentDelegationSyncParallelFollowupAndCancel(t *testing.T) {
 	if got := a.appendSubagentDelegationContext(fresh, true, nil, "call api pipeline", "call api pipeline"); got != "call api pipeline" {
 		t.Fatalf("word-bounded matching must not false-trigger on api/pipeline, got %q", got)
 	}
-	if got := a.appendSubagentDelegationContext(fresh, true, nil, "用pi帮我审查代码", "用pi帮我审查代码"); !strings.Contains(got, "<vortex_subagent_delegation>") {
+	if got := a.appendSubagentDelegationContext(fresh, true, nil, "用pi帮我审查代码", "用pi帮我审查代码"); !strings.Contains(got, "<kephal_subagent_delegation>") {
 		t.Fatalf("expected CJK + word-bounded runtime prompt to trigger one-time hint, got %q", got)
 	}
 	if got := a.appendSubagentDelegationContext(fresh, true, nil, "再用 codex subagent 检查一遍", "再用 codex subagent 检查一遍"); got != "再用 codex subagent 检查一遍" {
@@ -368,7 +368,7 @@ func TestSubagentDelegationSyncParallelFollowupAndCancel(t *testing.T) {
 		t.Fatalf("expected bound session ID, output, and 1 step, got %+v", res)
 	}
 	codexCalls := codexRT.snapshotCalls()
-	if len(codexCalls) != 1 || codexCalls[0].Thread.Role != "subagent-readonly" || !strings.Contains(codexCalls[0].Run.Input, "<vortex_subagent_readonly>") {
+	if len(codexCalls) != 1 || codexCalls[0].Thread.Role != "subagent-readonly" || !strings.Contains(codexCalls[0].Run.Input, "<kephal_subagent_readonly>") {
 		t.Fatalf("expected subagent-readonly role & prompt guard, got %+v", codexCalls)
 	}
 	if codexCalls[0].Profile != nil {
@@ -387,7 +387,7 @@ func TestSubagentDelegationSyncParallelFollowupAndCancel(t *testing.T) {
 		if err := call("snapshot", "", ThreadParams{ThreadID: thr.ID}, &snap); err == nil {
 			tl = tl[:0]
 			for _, e := range snap.Timeline {
-				if e.Kind == "tool" && e.Title == "vortex:subagent" {
+				if e.Kind == "tool" && e.Title == "kephal:subagent" {
 					tl = append(tl, e)
 				}
 			}
@@ -398,7 +398,7 @@ func TestSubagentDelegationSyncParallelFollowupAndCancel(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if len(tl) == 0 || tl[0].Status != "completed" || !strings.Contains(tl[0].Text, `"modelName":"Astra 6.2"`) || !strings.Contains(tl[0].Text, `"_steps"`) {
-		t.Fatalf("expected completed vortex:subagent entry in parent timeline, got %+v", tl)
+		t.Fatalf("expected completed kephal:subagent entry in parent timeline, got %+v", tl)
 	}
 
 	// 3. Workdir traversal rejection
@@ -553,21 +553,21 @@ func TestSubagentPermissionNonEscalationAndCancellation(t *testing.T) {
 	t.Fatal("expected parent run.cancel to cancel child subagent")
 }
 
-func TestClassifyObservedToolVortexSubagent(t *testing.T) {
+func TestClassifyObservedToolKephalSubagent(t *testing.T) {
 	cases := []struct {
 		name, title, text string
 		want              observedToolClass
 	}{
-		{"host-readonly", "vortex:subagent", `{"executorAgent":"codex","readOnly":true}`, toolClassReadOnly},
-		{"host-write", "vortex:subagent", `{"executorAgent":"codex","readOnly":false}`, toolClassMutating},
+		{"host-readonly", "kephal:subagent", `{"executorAgent":"codex","readOnly":true}`, toolClassReadOnly},
+		{"host-write", "kephal:subagent", `{"executorAgent":"codex","readOnly":false}`, toolClassMutating},
 		{"codex-list-agents", "kephal / list_agents", `{}`, toolClassReadOnly},
 		{"claude-subagent-status", "mcp__kephal__subagent_status", `{}`, toolClassReadOnly},
-		{"legacy-claude-subagent-status", "mcp__vortex__subagent_status", `{}`, toolClassReadOnly},
+		{"legacy-claude-subagent-status", "mcp__kephal__subagent_status", `{}`, toolClassReadOnly},
 		{"codex-delegate-ro", "kephal / delegate_task", `{"agent":"codex","read_only":true}`, toolClassReadOnly},
 		{"codex-delegate-rw", "kephal / delegate_task", `{"agent":"codex","read_only":false}`, toolClassMutating},
 		{"agy-delegate-ro", "call_mcp_tool", `{"ServerName":"kephal","ToolName":"delegate_task","Arguments":{"agent":"codex","read_only":true}}`, toolClassReadOnly},
 		{"agy-delegate-rw", "call_mcp_tool", `{"ServerName":"kephal","ToolName":"delegate_task","Arguments":{"agent":"codex","mode":"write"}}`, toolClassMutating},
-		{"legacy-agy-delegate-ro", "call_mcp_tool", `{"ServerName":"vortex","ToolName":"delegate_task","Arguments":{"read_only":true}}`, toolClassReadOnly},
+		{"legacy-agy-delegate-ro", "call_mcp_tool", `{"ServerName":"kephal","ToolName":"delegate_task","Arguments":{"read_only":true}}`, toolClassReadOnly},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -598,20 +598,20 @@ func TestSubagentAgentMentionDirectiveInjection(t *testing.T) {
 
 	thr := domain.Thread{ID: "thr-mention-001", Runtime: "agy"}
 
-	// Turn 1: explicit @codex/Astra-6.2:high injects <vortex_agent_mention_directive> with pre-resolved model ID.
+	// Turn 1: explicit @codex/Astra-6.2:high injects <kephal_agent_mention_directive> with pre-resolved model ID.
 	t1Raw := "@codex/Astra-6.2:high 帮我 review"
 	t1 := a.appendSubagentDelegationContext(thr, true, nil, t1Raw, "<handoff>\n"+t1Raw)
-	if !strings.Contains(t1, "<vortex_agent_mention_directive>") ||
+	if !strings.Contains(t1, "<kephal_agent_mention_directive>") ||
 		!strings.Contains(t1, `agent="codex"`) ||
 		!strings.Contains(t1, `model="gpt-6.2-astra"`) ||
 		!strings.Contains(t1, `effort="high"`) {
 		t.Fatalf("Turn 1 missing resolved @codex directive:\n%s", t1)
 	}
 
-	// Turn 2 on SAME thread: explicit @claude/opus-4-6:max ALSO injects <vortex_agent_mention_directive> (every-turn).
+	// Turn 2 on SAME thread: explicit @claude/opus-4-6:max ALSO injects <kephal_agent_mention_directive> (every-turn).
 	t2Raw := "@claude/opus-4-6:max 检查鉴权"
 	t2 := a.appendSubagentDelegationContext(thr, true, nil, t2Raw, t2Raw)
-	if !strings.Contains(t2, "<vortex_agent_mention_directive>") ||
+	if !strings.Contains(t2, "<kephal_agent_mention_directive>") ||
 		!strings.Contains(t2, `agent="claude"`) ||
 		!strings.Contains(t2, `model="claude-opus-4-6"`) ||
 		!strings.Contains(t2, `effort="max"`) {
@@ -634,7 +634,7 @@ func TestSubagentAgentMentionDirectiveInjection(t *testing.T) {
 		Effort:   domain.EffortHigh,
 		ReadOnly: &roTrue,
 	}}, "帮我审查代码并验证问题", "帮我审查代码并验证问题")
-	if !strings.Contains(structOut, "<vortex_agent_mention_directive>") ||
+	if !strings.Contains(structOut, "<kephal_agent_mention_directive>") ||
 		!strings.Contains(structOut, `agent="codex"`) ||
 		!strings.Contains(structOut, `model="gpt-6.2-astra"`) ||
 		!strings.Contains(structOut, `effort="high"`) ||
@@ -643,7 +643,7 @@ func TestSubagentAgentMentionDirectiveInjection(t *testing.T) {
 	}
 
 	// Non-mention email and subagent role must NOT inject directive.
-	if got := a.appendSubagentDelegationContext(thr, true, nil, "contact dev@codex.ai", "contact dev@codex.ai"); strings.Contains(got, "<vortex_agent_mention_directive>") {
+	if got := a.appendSubagentDelegationContext(thr, true, nil, "contact dev@codex.ai", "contact dev@codex.ai"); strings.Contains(got, "<kephal_agent_mention_directive>") {
 		t.Fatalf("email address must not trigger @agent directive:\n%s", got)
 	}
 	if got := a.appendSubagentDelegationContext(domain.Thread{ID: "sub-m", Runtime: "codex", Role: "subagent"}, true, nil, "@claude check", "@claude check"); got != "@claude check" {
@@ -792,10 +792,10 @@ func TestSubagentReviewSecurityFollowupAndRecovery(t *testing.T) {
 		t.Fatalf("expected writable claude subagent with ProviderSessionID, got %+v", rwRes)
 	}
 
-	// appendSubagentRecoveryOrDelegationContext emits <vortex_subagent_recovery> instead of duplicate mentions when run already spawned children.
+	// appendSubagentRecoveryOrDelegationContext emits <kephal_subagent_recovery> instead of duplicate mentions when run already spawned children.
 	recPrompt := a.appendSubagentRecoveryOrDelegationContext(agyThr, true, r1, r1.Input)
-	if !strings.Contains(recPrompt, "<vortex_subagent_recovery>") || strings.Contains(recPrompt, "<vortex_agent_mention_directive>") {
-		t.Fatalf("expected <vortex_subagent_recovery> without duplicate mention directive, got:\n%s", recPrompt)
+	if !strings.Contains(recPrompt, "<kephal_subagent_recovery>") || strings.Contains(recPrompt, "<kephal_agent_mention_directive>") {
+		t.Fatalf("expected <kephal_subagent_recovery> without duplicate mention directive, got:\n%s", recPrompt)
 	}
 
 	// Release run 1 -> queued qRun becomes active -> release qRun so thread.mode can change when idle.
@@ -866,7 +866,7 @@ func TestSubagentReviewSecurityFollowupAndRecovery(t *testing.T) {
 	// appendSubagentDelegationContext skips peer messages, distinguishes RO/RW @codex, and strips multiline m.Raw.
 	peerBody := domain.FormatPeerMessage("Other", "codex", "thr-peer", "@codex should not trigger directive")
 	if got := a.appendSubagentDelegationContext(agyThr, true, nil, peerBody, peerBody); got != peerBody {
-		t.Fatalf("peer message must not trigger <vortex_agent_mention_directive>, got:\n%s", got)
+		t.Fatalf("peer message must not trigger <kephal_agent_mention_directive>, got:\n%s", got)
 	}
 	multiOut := a.appendSubagentDelegationContext(agyThr, true, []domain.AgentMention{
 		{Agent: "codex", ReadOnly: &roTrue, Raw: "@codex\nEVIL_LINE"},

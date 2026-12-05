@@ -36,7 +36,7 @@ func TestACPFallbackUsesCurrentBuiltinMCPNames(t *testing.T) {
 
 	spec.Profile = &agent.RuntimeProfile{MCPServers: []domain.MCPServerConfig{
 		{ID: "kephal", Command: "kephal"},
-		{ID: "vortex_computer", Command: "kephal", Args: []string{"computer-mcp"}},
+		{ID: "kephal_computer", Command: "kephal", Args: []string{"computer-mcp"}},
 		{ID: "custom", Command: "custom"},
 	}}
 	servers = buildACPFallbackMCPServers(spec)

@@ -1074,7 +1074,7 @@ func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.Ter
 							if proj.Name != "" {
 								projectBadge(c, proj, p.Dark, 32)
 							} else {
-								vortexBrandMark(c, p, 32)
+								kephalBrandMark(c, p, 32)
 							}
 							ui.Column(c).Gap(2).MinWidth(0).Grow(1).AlignItems(ui.Start).Children(func() {
 								headline := "New Terminal"

@@ -3,7 +3,7 @@ package server
 import (
 	"testing"
 
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/wire"
 )
 
 func TestCoalesceLoopEvents(t *testing.T) {

@@ -77,13 +77,10 @@ func ParsePeerMessage(raw string) (PeerMessageEnvelope, bool) {
 	body := strings.TrimSpace(rest)
 	replyHint := ""
 	if senderThreadID != "" {
-		for _, serverID := range []string{BuiltinWorkspaceMCPID, legacyWorkspaceMCPID} {
-			expectedSuffix := peerMessageReplyHint(senderThreadID, serverID)
-			if text, found := strings.CutSuffix(body, expectedSuffix); found {
-				replyHint = expectedSuffix
-				body = strings.TrimSpace(text)
-				break
-			}
+		expectedSuffix := peerMessageReplyHint(senderThreadID, BuiltinWorkspaceMCPID)
+		if text, found := strings.CutSuffix(body, expectedSuffix); found {
+			replyHint = expectedSuffix
+			body = strings.TrimSpace(text)
 		}
 	}
 

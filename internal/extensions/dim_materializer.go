@@ -15,7 +15,7 @@ import (
 
 // --- DimAgent Materializer (dim-app-server direct RPC isolation) ---
 
-const dimManagedMarker = ".vortex-managed"
+const dimManagedMarker = ".kephal-managed"
 
 type dimMaterializer struct{}
 
@@ -52,7 +52,7 @@ func (dimMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 
 	// Write <dimHome>/hooks.json in Dim's native HooksDocument JSON schema.
 	// Managed MCP servers are NOT written to mcp.json; they attach transiently per turn via TemporaryMcp.
-	hooksBody, err := buildDimHooksDocumentJSON(plan.EnabledHooks, opts.VortexExe, opts.DataDir)
+	hooksBody, err := buildDimHooksDocumentJSON(plan.EnabledHooks, opts.KephalExe, opts.DataDir)
 	if err != nil {
 		return nil, summary, fmt.Errorf("build dim hooks.json: %w", err)
 	}
@@ -80,7 +80,7 @@ func dimHomePath(dataDir string) string {
 
 // ensureDimHome prepares the single stable isolated Dim product home and
 // bootstraps read-only credentials (auth.json, device-id) from host ~/.dimcode
-// when missing in Vortex's isolated store.
+// when missing in Kephal's isolated store.
 func ensureDimHome(dataDir, homeDir string) (string, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return "", fmt.Errorf("%w: data directory is required for DimAgent isolation", domain.ErrInvalid)
@@ -148,7 +148,7 @@ func syncDimRegularSkillDirs(skillsDir string, skills []domain.SkillItem) error 
 		desired[name] = sk
 	}
 
-	// Clean up stale Vortex-managed skill directories (or stray symlinks) without touching user dirs.
+	// Clean up stale Kephal-managed skill directories (or stray symlinks) without touching user dirs.
 	if entries, err := os.ReadDir(skillsDir); err == nil {
 		for _, entry := range entries {
 			p := filepath.Join(skillsDir, entry.Name())
@@ -224,7 +224,7 @@ func copyDimSkillRegularFiles(srcDir, dstDir string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(dstDir, dimManagedMarker), []byte("managed-by-vortex\n"), 0o600)
+	return writeFileAtomic(filepath.Join(dstDir, dimManagedMarker), []byte("managed-by-kephal\n"), 0o600)
 }
 
 type dimHookHandlerSetting struct {
@@ -243,7 +243,7 @@ type dimHooksDocument struct {
 	DisableAllHooks bool                      `json:"disableAllHooks"`
 }
 
-func buildDimHooksDocumentJSON(hooks []domain.HookItem, vortexExe, dataDir string) ([]byte, error) {
+func buildDimHooksDocumentJSON(hooks []domain.HookItem, kephalExe, dataDir string) ([]byte, error) {
 	doc := dimHooksDocument{
 		Hooks:           make(map[string][]dimHookGroup),
 		DisableAllHooks: false,
@@ -253,7 +253,7 @@ func buildDimHooksDocumentJSON(hooks []domain.HookItem, vortexExe, dataDir strin
 		if !domain.HookEventSupportsRuntime(hk.Event, "dim") {
 			continue
 		}
-		cmd := buildHookCommand(hk, "dim", vortexExe, dataDir)
+		cmd := buildHookCommand(hk, "dim", kephalExe, dataDir)
 		if strings.TrimSpace(cmd) == "" {
 			continue
 		}

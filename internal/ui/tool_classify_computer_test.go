@@ -26,11 +26,11 @@ func TestClassifyComputerMCPTool(t *testing.T) {
 	shotEntry := domain.Entry{
 		Kind:   "tool",
 		Title:  "mcp__kephal_computer__call_tool",
-		Text:   `{"name":"get_window_state","args":{"pid":42,"window_id":7,"app_name":"Finder"},"screenshot_out_file":"/tmp/vortex/artifacts/cua/t1/window-1.png"}`,
+		Text:   `{"name":"get_window_state","args":{"pid":42,"window_id":7,"app_name":"Finder"},"screenshot_out_file":"/tmp/kephal/artifacts/cua/t1/window-1.png"}`,
 		Status: "completed",
 	}
 	pt2 := d.classifyToolEntry(shotEntry)
-	if pt2.Category != toolCatMCP || pt2.FileKey != "/tmp/vortex/artifacts/cua/t1/window-1.png" {
+	if pt2.Category != toolCatMCP || pt2.FileKey != "/tmp/kephal/artifacts/cua/t1/window-1.png" {
 		t.Fatalf("expected screenshot_out_file extracted into FileKey, got %+v", pt2)
 	}
 	if !strings.Contains(pt2.Label, "观察界面") || !strings.Contains(pt2.Object, "get_window_state") {
@@ -41,7 +41,7 @@ func TestClassifyComputerMCPTool(t *testing.T) {
 	d.prefs.Language = "en"
 	clickEntry := domain.Entry{
 		Kind:   "tool",
-		Title:  "vortex_computer · call_tool",
+		Title:  "kephal_computer · call_tool",
 		Text:   `{"name":"click","args":{"pid":10,"window_id":3}}`,
 		Status: "running",
 	}
@@ -77,7 +77,7 @@ func TestClassifyWorkspaceMCPTool(t *testing.T) {
 	d.prefs.Language = "en"
 	inbox := d.classifyToolEntry(domain.Entry{
 		Kind:   "tool",
-		Title:  "vortex · session_messages",
+		Title:  "kephal · session_messages",
 		Text:   `{}`,
 		Status: "completed",
 	})

@@ -52,7 +52,7 @@ type orbDotFrame struct {
 	hl         float32
 }
 
-// agentOrbOpts configures Vortex's theme-adaptive Kubai Line animated status widget.
+// agentOrbOpts configures Kephal's theme-adaptive Kubai Line animated status widget.
 type agentOrbOpts struct {
 	Effort        domain.EffortLevel
 	Dark          bool
@@ -568,7 +568,7 @@ func paintOrbDashedRing(pt *ui.Painter, cx, cy, rad, strokeW float32, col ui.Col
 	}
 }
 
-// agentOrb renders Vortex's Section 11 parameterized Thinking Orb (with optional orbiting
+// agentOrb renders Kephal's Section 11 parameterized Thinking Orb (with optional orbiting
 // executor-native subagent satellites, 25 loops, 13 phases, 520ms cross-morph, auto-throttle,
 // and strict ReduceMotion / 0-FPS idle compliance).
 func agentOrb(

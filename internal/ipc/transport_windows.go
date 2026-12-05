@@ -17,7 +17,7 @@ func pipePath(dir string) (string, string, error) {
 	}
 	sid := user.User.Sid.String()
 	key := domain.Digest([]byte(sid + "/" + strings.ToLower(dir)))
-	return `\\.\pipe\vortex-` + key[:28], sid, nil
+	return `\\.\pipe\kephal-` + key[:28], sid, nil
 }
 
 func Listen(dir string) (net.Listener, error) {

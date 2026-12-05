@@ -39,11 +39,11 @@
 
 | Runtime | Protocol / Transport | Auth & Isolation | Override Env Var |
 | --- | --- | --- | --- |
-| **Codex** | App Server JSON-RPC (warm process pool) | Native CLI OAuth / API key; zero-intrusion `CODEX_HOME` probe isolation | `VORTEX_CODEX` |
-| **Claude Code** | Headless `stream-json` + control channel | Native CLI OAuth / API key / custom Anthropic & Magpie routing | `VORTEX_CLAUDE` |
-| **Antigravity (AGY)** | ACP (`agy acp`), fallback `stream-json` | Native CLI OAuth; per-session model, effort & mode control | `VORTEX_AGY` |
-| **Pi** | Headless JSONL RPC (`pi --mode rpc`) | Multi-provider OAuth / API keys; `--agent-dir` isolation | `VORTEX_PI` |
-| **DimAgent** | Multiplexed `dim-app-server` JSON-RPC 2.0 NDJSON | Native CLI OAuth / isolated home daemon | `VORTEX_DIM` |
+| **Codex** | App Server JSON-RPC (warm process pool) | Native CLI OAuth / API key; zero-intrusion `CODEX_HOME` probe isolation | `KEPHAL_CODEX` |
+| **Claude Code** | Headless `stream-json` + control channel | Native CLI OAuth / API key / custom Anthropic & Magpie routing | `KEPHAL_CLAUDE` |
+| **Antigravity (AGY)** | ACP (`agy acp`), fallback `stream-json` | Native CLI OAuth; per-session model, effort & mode control | `KEPHAL_AGY` |
+| **Pi** | Headless JSONL RPC (`pi --mode rpc`) | Multi-provider OAuth / API keys; `--agent-dir` isolation | `KEPHAL_PI` |
+| **DimAgent** | Multiplexed `dim-app-server` JSON-RPC 2.0 NDJSON | Native CLI OAuth / isolated home daemon | `KEPHAL_DIM` |
 
 ## Getting Started
 
@@ -62,7 +62,7 @@
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
 .\scripts\gen-windows-rsrc.ps1
-go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/vortex
+go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
 .\bin\kephal.exe
 ```
 
@@ -85,7 +85,7 @@ bash scripts/package-macos.sh         # -> bin/Kephal.app
 You can also launch directly from source without creating an `.app` bundle:
 
 ```bash
-go run ./cmd/vortex gui
+go run ./cmd/kephal gui
 ```
 
 > **macOS packaging options:** Set `KEPHAL_SKIP_BROWSER_BUNDLE=1` to skip bundling Spotify CEF 158 into `Contents/Helpers`. For distribution builds, set `KEPHAL_SIGN_IDENTITY` (and optionally `KEPHAL_HARDENED_RUNTIME=1` and `KEPHAL_ENTITLEMENTS`) to sign with a Developer ID certificate.
@@ -95,7 +95,7 @@ go run ./cmd/vortex gui
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-go build -o bin/kephal ./cmd/vortex
+go build -o bin/kephal ./cmd/kephal
 ./bin/kephal gui
 ```
 
@@ -143,28 +143,28 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 
 ## Configuration & Data Directories
 
-- **Release edition** stores its SQLite database, worktrees, logs, browser profiles, and artifacts in `~/.vortex` (`%USERPROFILE%\.vortex` on Windows).
-- **Dev edition** (built with `-tags dev`, or run with `VORTEX_DEV=1` / `VORTEX_CHANNEL=dev`) uses `~/.vortex-dev` for full side-by-side isolation while optionally reusing the Release CEF browser runtime read-only.
-- Override the data directory at any time with `--data-dir <PATH>` or `VORTEX_DATA_DIR`.
+- **Release edition** stores its SQLite database, worktrees, logs, browser profiles, and artifacts in `~/.kephal` (`%USERPROFILE%\.kephal` on Windows).
+- **Dev edition** (built with `-tags dev`, or run with `KEPHAL_DEV=1` / `KEPHAL_CHANNEL=dev`) uses `~/.kephal-dev` for full side-by-side isolation while optionally reusing the Release CEF browser runtime read-only.
+- Override the data directory at any time with `--data-dir <PATH>` or `KEPHAL_DATA_DIR`.
 
 ### Key Environment Variables
 
 | Variable | Description |
 | --- | --- |
-| `VORTEX_DATA_DIR` | Custom directory for SQLite DB, worktrees, and artifacts. |
-| `VORTEX_DEV` / `VORTEX_CHANNEL` | Set `VORTEX_DEV=1` or `VORTEX_CHANNEL=dev` to run against the isolated Dev edition data dir. |
-| `VORTEX_CODEX`, `VORTEX_CLAUDE`, `VORTEX_AGY`, `VORTEX_PI`, `VORTEX_DIM` | Explicit executable paths for each agent runtime CLI. |
-| `VORTEX_AGY_TRANSPORT` | Set to `stream-json` to fall back from `agy acp` to legacy print mode. |
-| `VORTEX_CHROME` | Custom Chrome / Chromium binary path for web verification checks. |
-| `VORTEX_TERN` | Custom `tern` CLI binary path for persistent CLI workbench tabs. |
-| `VORTEX_BROWSER_OUT_OF_PROCESS` | Set to `0` on Windows to load CEF in-process instead of spawning `browser-engine`. |
-| `VORTEX_RELAY_URL` / `VORTEX_RELAY_KEY` | Relay server endpoint and optional registration key for `kephal relay`. |
+| `KEPHAL_DATA_DIR` | Custom directory for SQLite DB, worktrees, and artifacts. |
+| `KEPHAL_DEV` / `KEPHAL_CHANNEL` | Set `KEPHAL_DEV=1` or `KEPHAL_CHANNEL=dev` to run against the isolated Dev edition data dir. |
+| `KEPHAL_CODEX`, `KEPHAL_CLAUDE`, `KEPHAL_AGY`, `KEPHAL_PI`, `KEPHAL_DIM` | Explicit executable paths for each agent runtime CLI. |
+| `KEPHAL_AGY_TRANSPORT` | Set to `stream-json` to fall back from `agy acp` to legacy print mode. |
+| `KEPHAL_CHROME` | Custom Chrome / Chromium binary path for web verification checks. |
+| `KEPHAL_TERN` | Custom `tern` CLI binary path for persistent CLI workbench tabs. |
+| `KEPHAL_BROWSER_OUT_OF_PROCESS` | Set to `0` on Windows to load CEF in-process instead of spawning `browser-engine`. |
+| `KEPHAL_RELAY_URL` / `KEPHAL_RELAY_KEY` | Relay server endpoint and optional registration key for `kephal relay`. |
 
 ## Project Structure
 
 ```text
 .
-├── cmd/vortex/              # Unified desktop, daemon, CLI, MCP & CEF subprocess entrypoint
+├── cmd/kephal/              # Unified desktop, daemon, CLI, MCP & CEF subprocess entrypoint
 ├── internal/
 │   ├── app/                 # Core daemon orchestration, RPC handlers, tasks, reviews, providers, relay
 │   ├── ui/                  # Native MyGo desktop UI, Atelier Liquid Glass design system, DAG & board views

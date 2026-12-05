@@ -162,7 +162,7 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	}
 	switch req.Method {
 	case "ping":
-		return ConnectInfo{Version: "0.1.0", Backend: "vortex"}, nil
+		return ConnectInfo{Version: "0.1.0", Backend: "kephal"}, nil
 	case "snapshot":
 		p, err := params[ThreadParams](req)
 		if err != nil {

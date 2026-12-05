@@ -263,7 +263,7 @@ func (t *rpcTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 	defer detach()
 
 	prompt, images := t.promptPayload()
-	// Handle Vortex's `/compact` slash command natively through Pi RPC `compact`.
+	// Handle Kephal's `/compact` slash command natively through Pi RPC `compact`.
 	if isCompactPrompt(prompt) {
 		return t.runCompact(ctx, prompt, events)
 	}
@@ -1077,7 +1077,7 @@ func (t *rpcTurn) handleExtensionUI(env rpcEnvelope) {
 		}
 		return
 	case "setStatus", "setWidget", "setTitle", "set_editor_text":
-		// Fire-and-forget TUI chrome updates; safely ignored in Vortex.
+		// Fire-and-forget TUI chrome updates; safely ignored in Kephal.
 		return
 	}
 

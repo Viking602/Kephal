@@ -437,7 +437,7 @@ func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
 		Added:   846,
 		Removed: 48,
 		Files: []domain.ChangedFile{
-			{Path: "cmd/vortex/main.go", Status: "M", Added: 2, Removed: 0},
+			{Path: "cmd/kephal/main.go", Status: "M", Added: 2, Removed: 0},
 			{Path: "internal/ui/chat.go", Status: "M", Added: 420, Removed: 24},
 			{Path: "internal/ui/turn_changes.go", Status: "M", Added: 424, Removed: 24},
 		},

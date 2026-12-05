@@ -82,7 +82,7 @@ func SharedSkillKey(origin domain.ExtensionOrigin, slug string) string {
 	return "shared:" + s
 }
 
-// ManagedSkillKey returns the canonical key for a Vortex-managed skill.
+// ManagedSkillKey returns the canonical key for a Kephal-managed skill.
 func ManagedSkillKey(id string) string {
 	return "managed:" + strings.ToLower(strings.TrimSpace(id))
 }
@@ -97,7 +97,7 @@ func SharedMCPKey(origin domain.ExtensionOrigin, id string) string {
 	return "shared-mcp:" + s
 }
 
-// ManagedMCPKey returns the canonical key for a Vortex-managed MCP server.
+// ManagedMCPKey returns the canonical key for a Kephal-managed MCP server.
 func ManagedMCPKey(id string) string {
 	return "managed-mcp:" + strings.ToLower(strings.TrimSpace(id))
 }
@@ -154,7 +154,7 @@ func scanSkillRoot(skillsDir string, origin domain.ExtensionOrigin) []rawSkillEn
 }
 
 // DiscoverVisibleSkills builds the unified list of all skills visible and
-// manageable in Vortex: project .agents, global ~/.agents, and Vortex-managed skills.
+// manageable in Kephal: project .agents, global ~/.agents, and Kephal-managed skills.
 // Universal .agents items are enabled by default unless overridden in settings.
 func DiscoverVisibleSkills(settings domain.ExtensionSettings, home, worktree string) []domain.SkillItem {
 	var out []domain.SkillItem
@@ -203,7 +203,7 @@ func DiscoverVisibleSkills(settings domain.ExtensionSettings, home, worktree str
 		}
 	}
 
-	// 3. Vortex-managed / imported skills
+	// 3. Kephal-managed / imported skills
 	for _, sk := range settings.ManagedSkills {
 		dir := strings.TrimSpace(sk.Path)
 		if dir == "" {
@@ -238,7 +238,7 @@ func DiscoverVisibleSkills(settings domain.ExtensionSettings, home, worktree str
 		seenKey[key] = struct{}{}
 		origin := sk.Origin
 		if origin == "" {
-			origin = domain.OriginVortex
+			origin = domain.OriginKephal
 		}
 		out = append(out, domain.SkillItem{
 			Key:         key,
@@ -267,7 +267,7 @@ func originRank(o domain.ExtensionOrigin) int {
 	switch o {
 	case domain.OriginProjectAgents:
 		return 0
-	case domain.OriginVortex:
+	case domain.OriginKephal:
 		return 1
 	case domain.OriginHostClaude, domain.OriginHostCodex, domain.OriginHostAGY, domain.OriginHostPi:
 		return 2
@@ -292,7 +292,7 @@ func isReservedMCPID(id string) bool {
 }
 
 // DiscoverVisibleMCPs builds the unified list of all MCP servers visible and
-// manageable in Vortex: project .agents, global ~/.agents, and Vortex-managed servers.
+// manageable in Kephal: project .agents, global ~/.agents, and Kephal-managed servers.
 func DiscoverVisibleMCPs(settings domain.ExtensionSettings, home, worktree string) []domain.MCPItem {
 	var out []domain.MCPItem
 	seenID := make(map[string]struct{})
@@ -316,7 +316,7 @@ func DiscoverVisibleMCPs(settings domain.ExtensionSettings, home, worktree strin
 		})
 	}
 
-	// 1. Vortex-managed MCP servers take explicit priority if IDs match.
+	// 1. Kephal-managed MCP servers take explicit priority if IDs match.
 	for _, srv := range settings.MCPServers {
 		lowID := strings.ToLower(strings.TrimSpace(srv.ID))
 		if lowID == "" || isReservedMCPID(lowID) {
@@ -361,7 +361,7 @@ func DiscoverVisibleMCPs(settings domain.ExtensionSettings, home, worktree strin
 }
 
 // DiscoverSystemSkills collects each agent's built-in system skills and commands
-// that Vortex always preserves under clean startup.
+// that Kephal always preserves under clean startup.
 func DiscoverSystemSkills(home string) map[string][]domain.AgentCommand {
 	h := strings.TrimSpace(home)
 	if h == "" {
@@ -882,7 +882,7 @@ func firstNonEmpty(vals ...string) string {
 }
 
 // ImportSkill copies a valid skill directory (containing SKILL.md) into either
-// universal ~/.agents/skills/<slug> or Vortex's managed <dataDir>/extensions/skills/<slug>.
+// universal ~/.agents/skills/<slug> or Kephal's managed <dataDir>/extensions/skills/<slug>.
 func ImportSkill(dataDir, home, srcDir string, origin domain.ExtensionOrigin, intoShared bool) (domain.ManagedSkill, string, error) {
 	src := strings.TrimSpace(srcDir)
 	if src == "" {
@@ -925,7 +925,7 @@ func ImportSkill(dataDir, home, srcDir string, origin domain.ExtensionOrigin, in
 	}
 
 	if origin == "" {
-		origin = domain.OriginVortex
+		origin = domain.OriginKephal
 	}
 	if intoShared {
 		origin = domain.OriginSharedAgents
@@ -941,7 +941,7 @@ func ImportSkill(dataDir, home, srcDir string, origin domain.ExtensionOrigin, in
 }
 
 // CreateSkill creates a new SKILL.md directory in universal ~/.agents/skills/<slug>
-// or Vortex's managed <dataDir>/extensions/skills/<slug>.
+// or Kephal's managed <dataDir>/extensions/skills/<slug>.
 func CreateSkill(dataDir, home, name, description, body string, intoShared bool) (domain.ManagedSkill, error) {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
@@ -968,7 +968,7 @@ func CreateSkill(dataDir, home, name, description, body string, intoShared bool)
 		origin = domain.OriginSharedAgents
 	} else {
 		destParent = filepath.Join(dataDir, "extensions", "skills")
-		origin = domain.OriginVortex
+		origin = domain.OriginKephal
 	}
 	destDir := filepath.Join(destParent, slug)
 	if err := os.MkdirAll(destDir, 0o700); err != nil {

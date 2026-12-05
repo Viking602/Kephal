@@ -94,7 +94,7 @@ func (s *desktop) ghLiquidPillBtn(c *ui.Context, p palette, key, label string, i
 	return btn
 }
 
-// ghComposerSubmitBtn renders a crisp, refined Vortex-style primary submit pill for
+// ghComposerSubmitBtn renders a crisp, refined Kephal-style primary submit pill for
 // PR/Issue Liquid Glass composers (subtle frosted capsule when empty, luminous gradient CTA when ready).
 func (s *desktop) ghComposerSubmitBtn(c *ui.Context, p palette, key, label string, enabled, loading bool, onClick func()) {
 	reduceMotion := s.reduceMotion(c)
@@ -1096,7 +1096,7 @@ func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *p
 				})
 			}
 
-			// Borderless Liquid Glass Comment / Review Composer (native Vortex composer aesthetics, zero double border)
+			// Borderless Liquid Glass Comment / Review Composer (native Kephal composer aesthetics, zero double border)
 			reduceMotion := s.reduceMotion(c)
 			compCard := ui.Column(c.Key("pr-composer")).FillWidth().Radius(radiusShell).Clip().Transition(p.Transition)
 			compFocused := compCard.FocusWithin()

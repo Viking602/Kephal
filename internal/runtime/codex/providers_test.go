@@ -36,7 +36,7 @@ func TestBuildArgsWithCustomModelProviders(t *testing.T) {
 		},
 	}
 
-	// 1. Custom Codex-enabled model routes via -c model_provider=vortex_deepseek and strips provider prefix in params["model"].
+	// 1. Custom Codex-enabled model routes via -c model_provider=kephal_deepseek and strips provider prefix in params["model"].
 	args, params, err := BuildArgsWithProviders(
 		domain.Thread{Runtime: "codex", Model: "deepseek/deepseek-chat"},
 		domain.RuntimeConfig{},
@@ -46,8 +46,8 @@ func TestBuildArgsWithCustomModelProviders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildArgsWithProviders failed: %v", err)
 	}
-	if !slices.Contains(args, "model_provider=vortex_deepseek") {
-		t.Fatalf("expected -c model_provider=vortex_deepseek in args, got %v", args)
+	if !slices.Contains(args, "model_provider=kephal_deepseek") {
+		t.Fatalf("expected -c model_provider=kephal_deepseek in args, got %v", args)
 	}
 	if params["model"] != "deepseek-chat" {
 		t.Fatalf("expected stripped upstream model 'deepseek-chat', got %v", params["model"])
@@ -67,7 +67,7 @@ func TestBuildArgsWithCustomModelProviders(t *testing.T) {
 		t.Fatalf("BuildArgsWithProviders native failed: %v", err)
 	}
 	for _, a := range nativeArgs {
-		if a == "model_provider=vortex_deepseek" {
+		if a == "model_provider=kephal_deepseek" {
 			t.Fatalf("unexpected model_provider override for native Codex model: %v", nativeArgs)
 		}
 	}
@@ -86,7 +86,7 @@ func TestBuildArgsWithCustomModelProviders(t *testing.T) {
 		t.Fatalf("BuildArgsWithProviders pi-only failed: %v", err)
 	}
 	for _, a := range piOnlyArgs {
-		if a == "model_provider=vortex_deepseek" {
+		if a == "model_provider=kephal_deepseek" {
 			t.Fatalf("expected no model_provider override for pi-only model, got %v", piOnlyArgs)
 		}
 	}
@@ -112,7 +112,7 @@ func TestBuildArgsWithCustomModelProviders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildArgsWithProviders magpie failed: %v", err)
 	}
-	if !slices.Contains(magArgs, "model_provider=vortex_magpie") || magParams["model"] != "group/daily-coding" {
+	if !slices.Contains(magArgs, "model_provider=kephal_magpie") || magParams["model"] != "group/daily-coding" {
 		t.Fatalf("unexpected Codex Magpie args/params: args=%v params=%+v", magArgs, magParams)
 	}
 }

@@ -14,17 +14,17 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
-//go:embed brand/vortex-mac-512.png
-var vortexMacDockIconPNG []byte
+//go:embed brand/kephal-mac-512.png
+var kephalMacDockIconPNG []byte
 
-//go:embed brand/vortex-win-256.png
-var vortexWinAppIconPNG []byte
+//go:embed brand/kephal-win-256.png
+var kephalWinAppIconPNG []byte
 
-// Vortex v6 ("创世涡心") monochrome currentColor mark (Strategy A) for small / monochrome contexts.
-var vortexBrandIcon = ui.MustParseSVG([]byte(
+// Kephal v6 ("创世涡心") monochrome currentColor mark (Strategy A) for small / monochrome contexts.
+var kephalBrandIcon = ui.MustParseSVG([]byte(
 	`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="32" height="16">` +
-		`<path d="` + vortexV6SmLoopPath + `" fill="currentColor" fill-rule="evenodd"/>` +
-		`<path d="` + vortexV6SmStarPath + `" fill="currentColor"/>` +
+		`<path d="` + kephalV6SmLoopPath + `" fill="currentColor" fill-rule="evenodd"/>` +
+		`<path d="` + kephalV6SmStarPath + `" fill="currentColor"/>` +
 		`</svg>`,
 ))
 

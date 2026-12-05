@@ -411,7 +411,7 @@ func initCallbacks() {
 				// CPU OSR (shared_texture_enabled=0) uses Chromium's Viz software
 				// compositor (CefHostDisplayClientOSR), delivering immediate BGRA
 				// frames on every paint and resize without FrameSinkVideoCapturer stalls.
-				if os.Getenv("VORTEX_CEF_GPU_COMPOSITOR") != "1" {
+				if os.Getenv("KEPHAL_CEF_GPU_COMPOSITOR") != "1" {
 					flags = append(flags, "disable-gpu", "disable-gpu-compositing")
 				}
 				for _, sw := range flags {
@@ -428,7 +428,7 @@ func initCallbacks() {
 					{"renderer-process-limit", "4"},
 					{"disable-features", "MediaRouter,DialMediaRouteProvider,CastMediaRouteProvider,WebRtcHideLocalIpsWithMdns,ConnectionAllowlists,AutofillServerCommunication,NetworkTimeServiceQuerying,SafeBrowsingHashPrefixRealTimeLookups,Translate,OptimizationHints,OnDeviceModelService,StackSamplingProfiler,ThreadProfiler,HeapProfiling,EnableHangWatcher,SpareRendererForSitePerProcess,AudioServiceOutOfProcess"},
 				}
-				if luid := strings.TrimSpace(os.Getenv("VORTEX_CEF_ADAPTER_LUID")); luid != "" && runtime.GOOS == "windows" {
+				if luid := strings.TrimSpace(os.Getenv("KEPHAL_CEF_ADAPTER_LUID")); luid != "" && runtime.GOOS == "windows" {
 					kvs = append(kvs, [2]string{"use-adapter-luid", luid})
 				}
 				if runtime.GOOS == "linux" {

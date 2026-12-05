@@ -416,7 +416,7 @@ var (
 
 func rpcTrace(dir string, payload any) {
 	rpcTraceOnce.Do(func() {
-		if p := strings.TrimSpace(os.Getenv("VORTEX_PI_RPC_TRACE")); p != "" {
+		if p := strings.TrimSpace(os.Getenv("KEPHAL_PI_RPC_TRACE")); p != "" {
 			if f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
 				rpcTraceFile = f
 			}

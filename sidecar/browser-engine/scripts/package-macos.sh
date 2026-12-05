@@ -96,9 +96,9 @@ if [ ! -d "$CEF_DIR/Chromium Embedded Framework.framework" ]; then
 fi
 
 CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -trimpath -ldflags '-s -w' \
-  -o "$APP/Contents/MacOS/kephal-browser-engine" ./cmd/vortex-browser-engine
+  -o "$APP/Contents/MacOS/kephal-browser-engine" ./cmd/kephal-browser-engine
 CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -trimpath -ldflags '-s -w' \
-  -o "$WORK/kephal-browser-engine-helper" ./cmd/vortex-browser-engine-helper
+  -o "$WORK/kephal-browser-engine-helper" ./cmd/kephal-browser-engine-helper
 
 cp -R "$CEF_DIR/Chromium Embedded Framework.framework" "$APP/Contents/Frameworks/"
 for PAIR in ":helper" " (GPU):helper.gpu" " (Renderer):helper.renderer" " (Plugin):helper.plugin" " (Alerts):helper.alerts"; do

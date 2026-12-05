@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	virtualSDKSpecifier = "vortex:sdk"
+	virtualSDKSpecifier = "kephal:sdk"
 	maxPluginSourceSize = 2 << 20 // 2 MiB per module file
 	maxPluginModuleScan = 64
 )
@@ -27,13 +27,13 @@ var (
 	virtualSDKErr  error
 )
 
-// virtualSDKModule returns the immutable ES module for `import { ... } from "vortex:sdk"`.
-// It forwards reads dynamically to globalThis.vortex (injected per sandbox runtime according
+// virtualSDKModule returns the immutable ES module for `import { ... } from "kephal:sdk"`.
+// It forwards reads dynamically to globalThis.kephal (injected per sandbox runtime according
 // to the plugin's declared permissions) so one compiled module serves every plugin safely.
 func virtualSDKModule() (*moejs.Module, error) {
 	virtualSDKOnce.Do(func() {
 		const src = `
-const root = globalThis.vortex || {};
+const root = globalThis.kephal || {};
 export const plugin = root.plugin || {};
 export const context = root.context || {};
 export const kv = root.kv || {
@@ -176,7 +176,7 @@ func buildBundle(pluginDir string) (*compiledBundle, error) {
 	compiled[manifest.EntryRel] = entryMod
 
 	hostResolve := func(referrer moejs.Referrer, specifier string) (*moejs.Module, error) {
-		if specifier == virtualSDKSpecifier || specifier == "vortex" {
+		if specifier == virtualSDKSpecifier || specifier == "kephal" {
 			return virtualSDKModule()
 		}
 		refName := ""

@@ -34,7 +34,7 @@ type NodeSandbox struct {
 	Mounts     []NodeMount `json:"mounts,omitempty"`
 }
 
-// NodeRunner defines how Vortex executes the Node Plugin (`agent`, `exec`, `jev`, `human`).
+// NodeRunner defines how Kephal executes the Node Plugin (`agent`, `exec`, `jev`, `human`).
 type NodeRunner struct {
 	Kind          string   `json:"kind"`              // "agent", "exec", "jev", "human"
 	Runtime       string   `json:"runtime,omitempty"` // "claude", "codex", "agy", "mude-1.0", "openjev-9b", "shell"
@@ -104,7 +104,7 @@ func builtinNodePlugins() []NodePlugin {
 			},
 			Sandbox: NodeSandbox{
 				Mode:       "container",
-				Image:      "ghcr.io/vortex-nodes/gui-headless-bench:latest",
+				Image:      "ghcr.io/kephal-nodes/gui-headless-bench:latest",
 				GPU:        true,
 				DummyAudio: true,
 				Mounts: []NodeMount{
@@ -114,7 +114,7 @@ func builtinNodePlugins() []NodePlugin {
 			},
 			Runner:     NodeRunner{Kind: "exec", Runtime: "shell", Command: []string{"python3", "entrypoint.py"}},
 			ScriptName: "entrypoint.py",
-			ScriptBody: "#!/usr/bin/env python3\nimport json, os, sys\n\nprops = json.loads(os.environ.get('VORTEX_NODE_PROPS_JSON', '{}'))\nprint(f\"[gui-ab-pixel-bench] plan={props.get('click_plan')} max_settle_ms={props.get('max_settle_ms', 60)}\")\n# 在此编写 A/B 二进制渲染帧采样与像素差分逻辑，输出选定的出口分支：\nprint(json.dumps({\"port\": \"passed\", \"ttfp_ms\": 18.4, \"settle_ms\": 41.2, \"diff_ratio\": 0.0}))\n",
+			ScriptBody: "#!/usr/bin/env python3\nimport json, os, sys\n\nprops = json.loads(os.environ.get('KEPHAL_NODE_PROPS_JSON', '{}'))\nprint(f\"[gui-ab-pixel-bench] plan={props.get('click_plan')} max_settle_ms={props.get('max_settle_ms', 60)}\")\n# 在此编写 A/B 二进制渲染帧采样与像素差分逻辑，输出选定的出口分支：\nprint(json.dumps({\"port\": \"passed\", \"ttfp_ms\": 18.4, \"settle_ms\": 41.2, \"diff_ratio\": 0.0}))\n",
 			Builtin:    true,
 		},
 		{

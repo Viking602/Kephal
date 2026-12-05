@@ -1,6 +1,6 @@
 //go:build !windows
 
-package vorteximage
+package kephalimage
 
 // macOS (CADisplayLink + Metal) and Linux (GTK frame clock + OpenGL) already
 // pace frames natively at the display refresh rate without DWM heuristics.

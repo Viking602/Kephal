@@ -58,7 +58,7 @@ func codexAuthFilePath(env []string) string {
 }
 
 // readCodexLocalAccount performs a fast, read-only lookup of Codex's local auth.json
-// (or OPENAI_API_KEY) so Vortex still displays account email, plan, and auth method
+// (or OPENAI_API_KEY) so Kephal still displays account email, plan, and auth method
 // even when `account/read` stalls or times out during app-server probing.
 func readCodexLocalAccount(env []string) *agent.AccountInfo {
 	if p := codexAuthFilePath(env); p != "" {

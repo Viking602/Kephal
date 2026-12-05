@@ -292,7 +292,7 @@ func verifyDimBinary(ctx context.Context, res *resolvedExecutable) error {
 	defer cancel()
 
 	// Fast sanity check against legacy/unsupported script wrappers unless test mode skips it.
-	if os.Getenv("VORTEX_DIM_SKIP_RUST_CHECK") != "1" {
+	if os.Getenv("KEPHAL_DIM_SKIP_RUST_CHECK") != "1" {
 		if isTextWrapperScript(res.Path) && !res.IsAppServerBinary {
 			// Verify --version output still identifies dimcode cleanly; if native ELF/PE/Mach-O it isn't a text script.
 		}
@@ -311,7 +311,7 @@ func verifyDimBinary(ctx context.Context, res *resolvedExecutable) error {
 		ver = strings.TrimSpace(string(out))
 	}
 	lower := strings.ToLower(ver)
-	if os.Getenv("VORTEX_DIM_SKIP_RUST_CHECK") != "1" &&
+	if os.Getenv("KEPHAL_DIM_SKIP_RUST_CHECK") != "1" &&
 		!strings.Contains(lower, "dim") &&
 		!isSemverish(ver) {
 		return fmt.Errorf("unexpected --version output for dim binary: %q", agent.SafeText(ver, 120))

@@ -444,7 +444,7 @@ func TestFacadeListWindowsAndAppsHostFilteringWithStrictDriverSchema(t *testing.
 					"windows": []any{
 						map[string]any{"pid": 100, "window_id": 1001, "app_name": "chrome.exe", "title": "Google Search - Google Chrome", "is_on_screen": true, "minimized": false},
 						map[string]any{"pid": 200, "window_id": 2002, "app_name": "StarRail.exe", "title": "崩坏：星穹铁道", "is_on_screen": true, "minimized": false},
-						map[string]any{"pid": 300, "window_id": 3003, "app_name": "vortex.exe", "title": "Vortex - D:\\code\\Akivili", "is_on_screen": false, "minimized": true},
+						map[string]any{"pid": 300, "window_id": 3003, "app_name": "kephal.exe", "title": "Kephal - D:\\code\\Akivili", "is_on_screen": false, "minimized": true},
 					},
 				}, nil
 			case "list_apps":
@@ -490,9 +490,9 @@ func TestFacadeListWindowsAndAppsHostFilteringWithStrictDriverSchema(t *testing.
 		t.Fatalf("expected process_name=chrome to match chrome.exe: %+v", resProc.Payload)
 	}
 
-	resAlias := facade.CallTool(context.Background(), cctx, "list_windows", map[string]any{"app": "vortex"})
+	resAlias := facade.CallTool(context.Background(), cctx, "list_windows", map[string]any{"app": "kephal"})
 	if resAlias.IsError || len(resAlias.Payload["data"].(map[string]any)["windows"].([]any)) != 1 {
-		t.Fatalf("expected app=vortex alias to match vortex.exe: %+v", resAlias.Payload)
+		t.Fatalf("expected app=kephal alias to match kephal.exe: %+v", resAlias.Payload)
 	}
 
 	// Verify driver never received host-only filter keys
@@ -598,7 +598,7 @@ func TestFacadeLaunchAppWindowsRecovery(t *testing.T) {
 			case "list_windows":
 				return map[string]any{
 					"windows": []any{
-						map[string]any{"pid": 60596, "window_id": 400816, "app_name": "vortex.exe", "title": "Vortex", "is_on_screen": true},
+						map[string]any{"pid": 60596, "window_id": 400816, "app_name": "kephal.exe", "title": "Kephal", "is_on_screen": true},
 					},
 				}, nil
 			default:
@@ -630,10 +630,10 @@ func TestFacadeLaunchAppWindowsRecovery(t *testing.T) {
 		t.Fatalf("expected WeChat recovery via clean desktop path, res=%+v lastArgs=%+v", res3.Payload, lastLaunchArgs)
 	}
 
-	// 4. Running app "vortex" (not in list_apps) locates vortex.exe via list_windows
-	res4 := facade.CallTool(context.Background(), cctx, "launch_app", map[string]any{"name": "vortex"})
+	// 4. Running app "kephal" (not in list_apps) locates kephal.exe via list_windows
+	res4 := facade.CallTool(context.Background(), cctx, "launch_app", map[string]any{"name": "kephal"})
 	if res4.IsError {
-		t.Fatalf("expected running vortex.exe to be located, got %+v", res4.Payload)
+		t.Fatalf("expected running kephal.exe to be located, got %+v", res4.Payload)
 	}
 	data4 := res4.Payload["data"].(map[string]any)
 	if data4["located"] != true || data4["pid"] != 60596 {

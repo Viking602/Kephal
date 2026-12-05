@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/engine"
-	"vortex-browser-engine/internal/keys"
-	"vortex-browser-engine/internal/policy"
-	"vortex-browser-engine/internal/server"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/engine"
+	"kephal-browser-engine/internal/keys"
+	"kephal-browser-engine/internal/policy"
+	"kephal-browser-engine/internal/server"
+	"kephal-browser-engine/internal/wire"
 )
 
 const backgroundAnimationProbe = `new Promise(resolve => {
@@ -53,7 +53,7 @@ func TestSidecarPolicyAndKeys(t *testing.T) {
 //   - Real Chrome Accessibility.getFullAXTree CDP query
 //   - Clean shutdown with zero leaked processes
 func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
-	t.Setenv("VORTEX_BROWSER_BACKEND", "cdp")
+	t.Setenv("KEPHAL_BROWSER_BACKEND", "cdp")
 	if _, err := engine.FindChromiumExecutable(); err != nil {
 		t.Skipf("no Chromium/Chrome/Edge installed for live E2E test: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 		default:
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Vortex Go Engine Test</title></head>
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Kephal Go Engine Test</title></head>
 		<body style="background:#2078dc;color:#fff;font-family:sans-serif;padding:24px;">
 			<h1>Hello From Pure Go Sidecar</h1>
 			<button id="go-btn">Launch</button>
@@ -79,7 +79,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 	defer pageSrv.Close()
 
 	tmp := t.TempDir()
-	sockPath := filepath.Join(tmp, "vortex-engine.sock")
+	sockPath := filepath.Join(tmp, "kephal-engine.sock")
 	profileDir := filepath.Join(tmp, "profile")
 
 	readyCh := make(chan struct{})
@@ -252,7 +252,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 	// Wait for title load + real SHM pool + real SHM frame from live Chrome!
 	select {
 	case title := <-gotTitle:
-		if title != "Vortex Go Engine Test" {
+		if title != "Kephal Go Engine Test" {
 			t.Fatalf("unexpected page title: %q", title)
 		}
 	case <-time.After(20 * time.Second):
@@ -447,7 +447,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 }
 
 // TestGoSidecarRealCEF158OSRAndAXTree runs the compiled 100% pure-Go (CGO_ENABLED=0)
-// `vortex-browser-engine` binary against a real Spotify CEF 158 `libcef` runtime
+// `kephal-browser-engine` binary against a real Spotify CEF 158 `libcef` runtime
 // (when CEF_PATH points to a flat CEF bundle) and verifies:
 //   - Real CEF 158 OSR frames delivered via 3-slot BGRA SHM across HiDPI resizes
 //   - Real in-process CDP (`send_dev_tools_message`) with ZERO remote debugging port
@@ -455,7 +455,7 @@ func TestGoSidecarRealChromiumSHMAndAXTree(t *testing.T) {
 //   - Real CEF OSR mouse click + keyboard input modifying the live DOM
 //   - Clean shutdown with zero leaked child processes
 func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
-	useTexture := os.Getenv("VORTEX_TEST_CEF_GPU") == "1" && runtime.GOOS == "windows"
+	useTexture := os.Getenv("KEPHAL_TEST_CEF_GPU") == "1" && runtime.GOOS == "windows"
 	cefDir := cef.ResolveCEFDir()
 	if !cef.HasLibrary(cefDir) {
 		t.Skipf("no libcef runtime found at %q (set CEF_PATH to run live CEF 158 OSR test)", cefDir)
@@ -472,7 +472,7 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 		default:
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Vortex Pure-Go CEF 158</title></head>
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Kephal Pure-Go CEF 158</title></head>
 		<body style="margin:0;background:#2078dc;color:#fff;font-family:sans-serif;padding:24px;">
 			<h1>Hello From Pure-Go CEF 158 OSR</h1>
 			<button id="go-btn" style="width:160px;height:44px;" onclick="this.dataset.clicked='yes';document.title='Clicked OK'">Launch</button>
@@ -483,14 +483,14 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 
 	// Build pure-Go (CGO_ENABLED=0) binary or use the one already in cefDir so CEF
 	// child processes (--type=renderer / --type=gpu-process) launch with libcef beside them.
-	binName := "vortex-browser-engine"
+	binName := "kephal-browser-engine"
 	if runtime.GOOS == "windows" {
-		binName = "vortex-browser-engine.exe"
+		binName = "kephal-browser-engine.exe"
 	}
 	binPath := filepath.Join(cefDir, binName)
 	if _, err := os.Stat(binPath); err != nil || runtime.GOOS == "windows" {
 		binPath = filepath.Join(t.TempDir(), binName)
-		buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/vortex-browser-engine")
+		buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/kephal-browser-engine")
 		buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, berr := buildCmd.CombinedOutput(); berr != nil {
 			t.Fatalf("CGO_ENABLED=0 go build failed: %v\n%s", berr, string(out))
@@ -498,11 +498,11 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
-	sockPath := filepath.Join(tmp, "vortex-cef.sock")
+	sockPath := filepath.Join(tmp, "kephal-cef.sock")
 	profileDir := filepath.Join(tmp, "profile")
 
 	cmd := exec.Command(binPath, "--socket", sockPath, "--profile", profileDir)
-	cmd.Env = append(os.Environ(), "CEF_PATH="+cefDir, "VORTEX_BROWSER_BACKEND=cef", "VORTEX_BROWSER_LANGUAGE=zh-CN")
+	cmd.Env = append(os.Environ(), "CEF_PATH="+cefDir, "KEPHAL_BROWSER_BACKEND=cef", "KEPHAL_BROWSER_LANGUAGE=zh-CN")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("stdout pipe: %v", err)
@@ -689,7 +689,7 @@ func TestGoSidecarRealCEF158OSRAndAXTree(t *testing.T) {
 			}
 		}
 	}
-	waitTitle("Vortex Pure-Go CEF 158")
+	waitTitle("Kephal Pure-Go CEF 158")
 
 	if !useTexture {
 		select {

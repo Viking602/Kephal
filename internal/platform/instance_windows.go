@@ -35,7 +35,7 @@ func instancePipePath(dataDir string) (string, string, error) {
 	sid := user.User.Sid.String()
 	clean := strings.ToLower(filepath.Clean(dataDir))
 	sum := sha256.Sum256([]byte(sid + "/gui/" + clean))
-	return `\\.\pipe\vortex-gui-` + hex.EncodeToString(sum[:14]), sid, nil
+	return `\\.\pipe\kephal-gui-` + hex.EncodeToString(sum[:14]), sid, nil
 }
 
 func listenInstanceActivate(dataDir string) (net.Listener, func(), error) {

@@ -14,15 +14,15 @@ const (
 
 // Channel returns the active build/runtime channel ("release" or "dev").
 // A binary built with `-tags dev` is always "dev"; a default release binary
-// can also opt into "dev" at runtime via VORTEX_DEV=1 or VORTEX_CHANNEL=dev.
+// can also opt into "dev" at runtime via KEPHAL_DEV=1 or KEPHAL_CHANNEL=dev.
 func Channel() string {
 	if compiledChannel == ChannelDev {
 		return ChannelDev
 	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("VORTEX_CHANNEL")), ChannelDev) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("KEPHAL_CHANNEL")), ChannelDev) {
 		return ChannelDev
 	}
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("VORTEX_DEV"))) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KEPHAL_DEV"))) {
 	case "1", "true", "yes", "dev":
 		return ChannelDev
 	}
@@ -48,9 +48,9 @@ func AppTitle() string {
 // Keep the IDs stable for existing taskbar pins.
 func AppUserModelID() string {
 	if IsDev() {
-		return "dev.vortex.desktop.dev"
+		return "dev.kephal.desktop.dev"
 	}
-	return "dev.vortex.desktop"
+	return "dev.kephal.desktop"
 }
 
 // BinaryBaseName returns the canonical executable stem ("kephal" or "kephal-dev").
@@ -62,12 +62,11 @@ func BinaryBaseName() string {
 }
 
 // DefaultDataDirName returns the default home subdirectory for the active edition.
-// Keep the existing directories so upgrades can open user data in place.
 func DefaultDataDirName() string {
 	if IsDev() {
-		return ".vortex-dev"
+		return ".kephal-dev"
 	}
-	return ".vortex"
+	return ".kephal"
 }
 
 // DefaultDataDir returns the absolute default data directory for the active edition.
@@ -79,7 +78,7 @@ func DefaultDataDir() (string, error) {
 	return filepath.Join(home, DefaultDataDirName()), nil
 }
 
-// SharedReleaseDataDir returns the standard Release data directory (~/.vortex),
+// SharedReleaseDataDir returns the standard Release data directory (~/.kephal),
 // allowing DEV builds to reuse an already-downloaded CEF browser-engine runtime
 // read-only without duplicating ~150 MB on disk.
 func SharedReleaseDataDir() (string, error) {
@@ -87,5 +86,5 @@ func SharedReleaseDataDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".vortex"), nil
+	return filepath.Join(home, ".kephal"), nil
 }

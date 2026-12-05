@@ -43,7 +43,7 @@ func (a *Adapter) Preview(t domain.Thread, cfg domain.RuntimeConfig) agent.Launc
 	if !res.IsAppServerBinary {
 		args = append(args, "app-server")
 	}
-	args = append(args, "--no-ws", "--product-home", "<vortex-dim-home>")
+	args = append(args, "--no-ws", "--product-home", "<kephal-dim-home>")
 
 	rpcParams := map[string]any{
 		"protocolVersion":  protocolVersionMax,

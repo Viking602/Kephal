@@ -4,7 +4,7 @@ import "strings"
 
 // CLITerminalHost constants identify the managed terminal program/backend used by CLI Mode.
 const (
-	CLITermHostBuiltin    = "builtin"    // Vortex native Go multi-tab PTY terminal
+	CLITermHostBuiltin    = "builtin"    // Kephal native Go multi-tab PTY terminal
 	CLITermHostTern       = "tern"       // Host Tern persistent daemon + WebView portal
 	CLITermHostWT         = "wt"         // Windows Terminal (wt.exe)
 	CLITermHostWezTerm    = "wezterm"    // WezTerm

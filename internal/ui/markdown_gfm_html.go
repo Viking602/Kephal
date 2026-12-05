@@ -315,7 +315,7 @@ func fetchAndDecodeRemoteImage(parent context.Context, rawURL string) (ui.ImageS
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("User-Agent", "Vortex-Workbench/1.0")
+	req.Header.Set("User-Agent", "Kephal-Workbench/1.0")
 	req.Header.Set("Accept", "image/png,image/webp,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8")
 	resp, err := remoteHTTPClient.Do(req)
 	if err != nil {

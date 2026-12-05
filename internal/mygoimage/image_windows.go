@@ -1,4 +1,4 @@
-package vorteximage
+package kephalimage
 
 import (
 	"fmt"
@@ -13,7 +13,7 @@ import (
 )
 
 // MyGo v0.10 uses a low, increasing NativeID counter for Media Foundation.
-// Vortex uses the upper half of the namespace for its own shared textures.
+// Kephal uses the upper half of the namespace for its own shared textures.
 var nextTextureStream atomic.Uint64
 
 func NewTextureStream() uint64 { return nextTextureStream.Add(1)<<32 | (1 << 63) }

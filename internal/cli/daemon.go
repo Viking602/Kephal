@@ -80,8 +80,8 @@ func ping(ctx context.Context, client ipc.Client) error {
 	if err := client.Call(ctx, "ping", "", nil, &info); err != nil {
 		return err
 	}
-	if info.Backend != "vortex" {
-		return errors.New("unexpected backend on vortex endpoint")
+	if info.Backend != "kephal" {
+		return errors.New("unexpected backend on kephal endpoint")
 	}
 	return nil
 }

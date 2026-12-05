@@ -16,13 +16,13 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"vortex-browser-engine/internal/cef"
-	"vortex-browser-engine/internal/keys"
-	"vortex-browser-engine/internal/output"
-	"vortex-browser-engine/internal/platform"
-	"vortex-browser-engine/internal/policy"
-	"vortex-browser-engine/internal/shm"
-	"vortex-browser-engine/internal/wire"
+	"kephal-browser-engine/internal/cef"
+	"kephal-browser-engine/internal/keys"
+	"kephal-browser-engine/internal/output"
+	"kephal-browser-engine/internal/platform"
+	"kephal-browser-engine/internal/policy"
+	"kephal-browser-engine/internal/shm"
+	"kephal-browser-engine/internal/wire"
 )
 
 type cefTab struct {
@@ -128,13 +128,13 @@ func NewCEFBackend(profileDir string, hub *output.Hub, wakePump func(int64), lan
 }
 
 func resolveSubprocessPath(cefDir string) string {
-	if p := strings.TrimSpace(os.Getenv("VORTEX_CEF_SUBPROCESS")); p != "" {
+	if p := strings.TrimSpace(os.Getenv("KEPHAL_CEF_SUBPROCESS")); p != "" {
 		return p
 	}
 	if runtime.GOOS == "darwin" {
 		helperRels := []string{
 			"Kephal Browser Engine Helper.app/Contents/MacOS/Kephal Browser Engine Helper",
-			"Vortex Browser Engine Helper.app/Contents/MacOS/Vortex Browser Engine Helper",
+			"Kephal Browser Engine Helper.app/Contents/MacOS/Kephal Browser Engine Helper",
 		}
 		var dirs []string
 		if exe, err := os.Executable(); err == nil {
@@ -160,14 +160,14 @@ func resolveSubprocessPath(cefDir string) string {
 	base := strings.ToLower(filepath.Base(exe))
 	isTestBin := strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
 	if !isTestBin {
-		// Standalone vortex-browser-engine handles --type=... directly at main() startup.
+		// Standalone kephal-browser-engine handles --type=... directly at main() startup.
 		return exe
 	}
 	// When invoked from `go test`, never let CEF respawn *.test.exe recursively:
 	// look for a built helper/sidecar binary beside CEF or executable.
-	names := []string{"vortex-browser-engine", "vortex-browser-engine-helper"}
+	names := []string{"kephal-browser-engine", "kephal-browser-engine-helper"}
 	if runtime.GOOS == "windows" {
-		names = []string{"vortex-browser-engine.exe", "vortex-browser-engine-helper.exe"}
+		names = []string{"kephal-browser-engine.exe", "kephal-browser-engine-helper.exe"}
 	}
 	for _, dir := range []string{cefDir, filepath.Dir(cefDir), filepath.Dir(exe)} {
 		for _, n := range names {
@@ -183,7 +183,7 @@ func resolveSubprocessPath(cefDir string) string {
 func (b *CEFBackend) Start() error {
 	cefDir := cef.ResolveCEFDir()
 	cef.SetPumpHandler(b.wakePump)
-	if os.Getenv("VORTEX_BROWSER_GPU") != "0" && os.Getenv("VORTEX_CEF_GPU_COMPOSITOR") != "0" {
+	if os.Getenv("KEPHAL_BROWSER_GPU") != "0" && os.Getenv("KEPHAL_CEF_GPU_COMPOSITOR") != "0" {
 		b.gpu = newAcceleratedSource()
 	}
 

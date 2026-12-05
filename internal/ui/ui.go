@@ -735,7 +735,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		initDark := s.prefs.Appearance == "dark"
 		initPal := resolvePalette(s.prefs.Theme, initDark, ui.Preferences{})
 		if runtime.GOOS == "darwin" {
-			if pngBytes := vortexAppIconPNG(initPal, true); len(pngBytes) > 0 {
+			if pngBytes := kephalAppIconPNG(initPal, true); len(pngBytes) > 0 {
 				_ = mygo.App.Dock.SetIcon(pngBytes)
 			}
 		}
@@ -771,7 +771,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		}
 		s.browserSurface.trackDisplay(s.win)
 		if runtime.GOOS != "darwin" {
-			if pngBytes := vortexAppIconPNG(initPal, false); len(pngBytes) > 0 {
+			if pngBytes := kephalAppIconPNG(initPal, false); len(pngBytes) > 0 {
 				_ = s.win.SetIcon(pngBytes)
 			}
 		}
@@ -795,12 +795,12 @@ func (s *desktop) syncAppIcon(p palette, themeKey string) {
 	}
 	s.lastAppIconKey = themeKey
 	if runtime.GOOS == "darwin" {
-		if pngBytes := vortexAppIconPNG(p, true); len(pngBytes) > 0 {
+		if pngBytes := kephalAppIconPNG(p, true); len(pngBytes) > 0 {
 			_ = mygo.App.Dock.SetIcon(pngBytes)
 		}
 		return
 	}
-	if pngBytes := vortexAppIconPNG(p, false); len(pngBytes) > 0 {
+	if pngBytes := kephalAppIconPNG(p, false); len(pngBytes) > 0 {
 		_ = s.win.SetIcon(pngBytes)
 	}
 }

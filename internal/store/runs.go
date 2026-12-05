@@ -111,7 +111,7 @@ func (s *Store) Bind(ctx context.Context, expected domain.Run, providerID, model
 }
 
 // ResetProviderSession clears a missing native session ID for the thread's active runtime
-// so the owning run can start a fresh session and replay Vortex's timeline context.
+// so the owning run can start a fresh session and replay Kephal's timeline context.
 func (s *Store) ResetProviderSession(ctx context.Context, expected domain.Run, missingProviderID string) (domain.Thread, error) {
 	var updated domain.Thread
 	err := s.write(ctx, func(tx *sql.Tx) error {

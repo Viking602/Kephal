@@ -16,7 +16,7 @@ import (
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 	"github.com/egoist/mygo/ui"
-	mmd "github.com/egoist/mygo/vorteximage/markdown"
+	mmd "github.com/egoist/mygo/kephalimage/markdown"
 	"kephal/internal/workspace/webcheck"
 )
 

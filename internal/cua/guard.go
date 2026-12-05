@@ -78,7 +78,7 @@ var (
 )
 
 // IsShellDesktopInputCommand reports whether a shell command string attempts to
-// synthesize desktop keyboard/mouse input or bypass Vortex by calling cua-driver CLI directly.
+// synthesize desktop keyboard/mouse input or bypass Kephal by calling cua-driver CLI directly.
 func IsShellDesktopInputCommand(command string) bool {
 	if strings.TrimSpace(command) == "" {
 		return false
@@ -464,7 +464,7 @@ func stringSliceArg(v any) []string {
 	}
 }
 
-// --- PreToolUse Hook Runner for `vortex guard-desktop-input` ---
+// --- PreToolUse Hook Runner for `kephal guard-desktop-input` ---
 
 // RunShellGuardHook evaluates a PreToolUse hook payload from stdin across Claude,
 // Codex, and AGY, returning exit code and writing runtime-appropriate output.

@@ -699,10 +699,10 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 						return "4. Properties Form Schema"
 					}(), func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-							hint := "Exposed in Template Inspector via VORTEX_NODE_PROPS_JSON"
+							hint := "Exposed in Template Inspector via KEPHAL_NODE_PROPS_JSON"
 							addP := "+ Add Property"
 							if zh {
-								hint = "选中节点时自动渲染为配置表单并注入 VORTEX_NODE_PROPS_JSON"
+								hint = "选中节点时自动渲染为配置表单并注入 KEPHAL_NODE_PROPS_JSON"
 								addP = "+ 添加参数"
 							}
 							ui.Text(c, hint).FontSize(10.5).TextColor(p.TextSubtle).Grow(1).SingleLine().Ellipsis("…")

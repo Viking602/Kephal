@@ -1,6 +1,6 @@
 //go:build windows
 
-package vorteximage
+package kephalimage
 
 import (
 	"os"

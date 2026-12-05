@@ -15,7 +15,7 @@ var testPipeSeq atomic.Int64
 
 func listenTestEndpoint(t *testing.T, name string) (net.Listener, string) {
 	t.Helper()
-	ep := fmt.Sprintf(`\\.\pipe\vortex-dim-test-%s-%d`, name, testPipeSeq.Add(1))
+	ep := fmt.Sprintf(`\\.\pipe\kephal-dim-test-%s-%d`, name, testPipeSeq.Add(1))
 	ln, err := winio.ListenPipe(ep, &winio.PipeConfig{
 		SecurityDescriptor: "",
 		MessageMode:        false,
