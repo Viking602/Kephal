@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	pr3MotionDur        = 200 * time.Millisecond
+	uiMotionDur         = 200 * time.Millisecond
 	wbStageRevealDur    = 190 * time.Millisecond
 	wbSidebarRevealDur  = 180 * time.Millisecond
 	cliSubViewRevealDur = 200 * time.Millisecond
@@ -17,14 +17,59 @@ const (
 	cliComposeStagDur   = 240 * time.Millisecond
 )
 
-func pr3ElementTransition(p palette, reduceMotion bool) ui.ElementTransition {
+// uiMotionTransition is the shared 200 ms element transition (motion.SoftEase)
+// for changed UI; it snaps under reduce motion and during theme snaps.
+func uiMotionTransition(p palette, reduceMotion bool) ui.ElementTransition {
 	if reduceMotion || p.Transition.Duration < 0 {
 		return ui.ElementTransition{Duration: -1}
 	}
 	return ui.ElementTransition{
-		Duration: pr3MotionDur,
+		Duration: uiMotionDur,
 		Ease:     motion.SoftEase,
 	}
+}
+
+// liquidSegmentGeom is the fixed geometry of a two-segment liquid-glass track.
+type liquidSegmentGeom struct {
+	SegW, SegH, Gap, PadX float32
+	// Stretch and Squeeze are the mid-flight capsule stretch (of SegW) and
+	// cross-axis squeeze (of SegH) ratios.
+	Stretch, Squeeze float32
+}
+
+// animateLiquidSegmentThumb glides the shared selection capsule of a fixed-width
+// two-segment track to targetPos (0 = first segment, 1 = second) over uiMotionDur
+// and paints it in track.Draw; it returns the current position. instant snaps
+// (reduce motion, theme snap). seedFrom, when non-nil, restores that position on
+// the first frame after the track remounts so the glide continues across views.
+func animateLiquidSegmentThumb(track ui.Element, p palette, key string, targetPos float32, g liquidSegmentGeom, instant bool, seedFrom *float32) float32 {
+	var thumbPos float32
+	if seedFrom != nil {
+		seeded := ui.Local(track, key+"-seeded", func() bool { return false })
+		if instant {
+			*seeded = true
+		} else if !*seeded {
+			*seeded = true
+			track.Jump(key, *seedFrom)
+		}
+	}
+	if instant {
+		thumbPos = track.Jump(key, targetPos)
+	} else {
+		thumbPos = clampF32(track.AnimateTo(key, targetPos, ui.Animation{
+			Duration: uiMotionDur,
+			Ease:     motion.SoftEase,
+		}), 0, 1)
+	}
+	track.Draw(func(pt *ui.Painter, r ui.Rect) {
+		mid := 4 * thumbPos * (1 - thumbPos)
+		stretchW := g.SegW * g.Stretch * mid
+		h := g.SegH - g.SegH*g.Squeeze*mid
+		x := r.X + g.PadX + thumbPos*(g.SegW+g.Gap) - stretchW*0.5
+		y := r.Y + (r.H-h)*0.5
+		paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: g.SegW + stretchW, H: h}, h*0.5, p, 1)
+	})
+	return thumbPos
 }
 
 // presenceAnim drives deterministic 0<->1 cubic ease-out mount/unmount transitions
@@ -290,7 +335,7 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 	dotProg, dotVis := s.workbench.cliLiveDotAnim.eval(
 		c,
 		!s.workbench.cliMode && liveCLICount > 0,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		s.themeWave.active || p.Transition.Duration < 0,
 	)

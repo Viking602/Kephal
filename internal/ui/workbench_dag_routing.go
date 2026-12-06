@@ -2,6 +2,7 @@ package ui
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -182,10 +183,10 @@ func routeDAGEdges(nodes []app.DAGNode, edges []app.DAGEdge) []dagEdgeRoute {
 		tx, ty := dagInputPortPos(dst)
 
 		route := dagEdgeRoute{From: k.from, BackEdge: k.back}
-		route.EdgeIdxs = append([]int{anchor}, without(idxs, anchor)...)
+		route.EdgeIdxs = append([]int{anchor}, slices.DeleteFunc(slices.Clone(idxs), func(i int) bool { return i == anchor })...)
 		var labels []string
 		for _, i := range idxs {
-			if l := dagEdgeDisplayLabel(edges[i]); l != "" && !containsStr(labels, l) {
+			if l := dagEdgeDisplayLabel(edges[i]); l != "" && !slices.Contains(labels, l) {
 				labels = append(labels, l)
 			}
 		}
@@ -216,25 +217,6 @@ func routeDAGEdges(nodes []app.DAGNode, edges []app.DAGEdge) []dagEdgeRoute {
 
 	placeDAGEdgeLabels(routes, nodes)
 	return routes
-}
-
-func without(xs []int, v int) []int {
-	out := make([]int, 0, len(xs))
-	for _, x := range xs {
-		if x != v {
-			out = append(out, x)
-		}
-	}
-	return out
-}
-
-func containsStr(xs []string, v string) bool {
-	for _, x := range xs {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }
 
 // bestDAGRoute picks the cheapest collision-free orthogonal path from an output

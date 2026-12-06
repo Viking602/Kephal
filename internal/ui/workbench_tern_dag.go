@@ -11,7 +11,6 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
@@ -825,7 +824,7 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 				reopenBtn := ui.ButtonBase(c.Key("cli-hdr-reopen")).Label(reopenLbl).
 					Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
 					Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.45)).
-					Cursor(ui.CursorPointer).Transition(pr3ElementTransition(p, reduceMotion))
+					Cursor(ui.CursorPointer).Transition(uiMotionTransition(p, reduceMotion))
 				if reopenBtn.Hovered() {
 					reopenBtn.Background(p.Accent.Alpha(0.22)).BorderColor(p.Accent.Alpha(0.70))
 				}
@@ -1856,7 +1855,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 	}
 	zh := s.isZH()
 	reduceMotion := s.reduceMotion(c)
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	motionTr := uiMotionTransition(p, reduceMotion)
 	d := &s.workbench.dag
 	winW, _ := c.Size()
 	stageW := s.dagStageWidth(c)
@@ -1865,7 +1864,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 		c,
 		fmt.Sprintf("subtab:%d", s.workbench.dagSubTab),
 		s.workbench.dagSubTab,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		bypassAnim,
 	)
@@ -1920,7 +1919,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 					}
 					tplBtn := ui.ButtonBase(c.Key("dag-tpl-dropdown")).Label(curTplLbl).
 						Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(1).MinWidth(0).
-						Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
+						Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(motionTr)
 					if tplBtn.Hovered() || s.workbench.dagTplMenuOpen {
 						tplBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
 					}
@@ -1952,7 +1951,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 										}
 										row := ui.ButtonBase(c.Key("dag-tpl-opt-" + w.ID)).Label(w.Name).
 											FillWidth().Height(30).Padding(0, 6, 0, 10).Gap(8).Radius(radiusMenuRow).
-											AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(pr3Tr)
+											AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(motionTr)
 										if row.Hovered() {
 											row.Background(p.SurfaceHover)
 										}
@@ -1964,7 +1963,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 												delTip = "删除工作流"
 											}
 											delBtn := ui.ButtonBase(c.Key("dag-tpl-del-" + w.ID)).Label(delTip).
-												Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+												Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 											delFg := p.TextSubtle.Alpha(0.55)
 											if delBtn.Hovered() {
 												delBtn.Background(p.DangerSurface)
@@ -2040,7 +2039,7 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 }
 
 func (s *desktop) renderDAGLaunchCapsule(c *ui.Context, p palette, zh, reduceMotion, fullWidth bool) {
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	motionTr := uiMotionTransition(p, reduceMotion)
 	capRow := ui.Row(c.Key("dag-launch-capsule")).Height(30).Padding(0, 3, 0, 6).Gap(6).Radius(9).AlignItems(ui.Center).
 		Background(p.Surface).Border(1, p.Border)
 	if fullWidth {
@@ -2053,7 +2052,7 @@ func (s *desktop) renderDAGLaunchCapsule(c *ui.Context, p palette, zh, reduceMot
 		leadName := dagLeadShortName(s.workbench.dagLeadAgent)
 		agBtn := ui.ButtonBase(c.Key("dag-agent-dropdown")).Label(leadName).
 			Height(24).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-			Cursor(ui.CursorPointer).Transition(pr3Tr)
+			Cursor(ui.CursorPointer).Transition(motionTr)
 		if agBtn.Hovered() || s.workbench.dagAgentMenuOpen {
 			agBtn.Background(p.SurfaceHover)
 		}
@@ -2110,7 +2109,7 @@ func (s *desktop) renderDAGLaunchCapsule(c *ui.Context, p palette, zh, reduceMot
 
 		runBtn := ui.ButtonBase(c.Key("dag-launch-lead-btn")).Label(startLbl).
 			Height(24).Padding(0, 10).Gap(4).Radius(6.5).AlignItems(ui.Center).Shrink(0).
-			Disabled(!s.connected || s.workbench.dagLaunching).Transition(pr3Tr)
+			Disabled(!s.connected || s.workbench.dagLaunching).Transition(motionTr)
 		if !s.connected || s.workbench.dagLaunching {
 			runBtn.Opacity(0.48).Cursor(ui.CursorNotAllowed)
 		} else {
@@ -2174,35 +2173,18 @@ func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, redu
 		Height(segH+5).Padding(2.5, padX).Gap(segGap).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).
 		Background(bg).Border(1, border)
 
-	var thumbPos float32
-	if reduceMotion || p.Transition.Duration < 0 || s.themeWave.active {
-		thumbPos = track.Jump("dag-subtab-pos", targetPos)
-	} else {
-		thumbPos = clampF32(track.AnimateTo("dag-subtab-pos", targetPos, ui.Animation{
-			Duration: pr3MotionDur,
-			Ease:     motion.SoftEase,
-		}), 0, 1)
-	}
-	s.workbench.dag.lastSubTabThumbPos = thumbPos
+	s.workbench.dag.lastSubTabThumbPos = animateLiquidSegmentThumb(track, p, "dag-subtab-pos", targetPos,
+		liquidSegmentGeom{SegW: segW, SegH: segH, Gap: segGap, PadX: padX, Stretch: 0.14, Squeeze: 0.06},
+		reduceMotion || p.Transition.Duration < 0 || s.themeWave.active, nil)
 
-	track.Draw(func(pt *ui.Painter, r ui.Rect) {
-		mid := 4 * thumbPos * (1 - thumbPos)
-		stretchW := segW * 0.14 * mid
-		squeezeH := segH * 0.06 * mid
-		h := segH - squeezeH
-		x := r.X + padX + thumbPos*(segW+segGap) - stretchW*0.5
-		y := r.Y + (r.H-h)*0.5
-		paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: segW + stretchW, H: h}, h*0.5, p, 1)
-	})
-
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	motionTr := uiMotionTransition(p, reduceMotion)
 	track.Children(func() {
 		for _, tb := range tabs {
 			opt := tb
 			active := s.workbench.dagSubTab == opt.idx
 			btn := ui.ButtonBase(c.Key("dag-subtab-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
 				Width(segW).Height(segH).Gap(4).Radius(radiusPill).Center().
-				Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(pr3Tr)
+				Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(motionTr)
 			fg := p.TextMuted
 			fw := 520
 			if active {

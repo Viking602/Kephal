@@ -12,7 +12,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
@@ -1258,7 +1257,7 @@ func (s *desktop) renderNativeDAGTemplateStudio(c *ui.Context, p palette) {
 		c,
 		dslKey,
 		dslOrder,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		s.themeWave.active || p.Transition.Duration < 0,
 	)
@@ -1277,7 +1276,7 @@ func (s *desktop) renderNativeDAGTemplateStudio(c *ui.Context, p palette) {
 	inspProg, inspVis := d.inspectorAnim.eval(
 		c,
 		hasInspector,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		s.themeWave.active || p.Transition.Duration < 0,
 	)
@@ -1327,7 +1326,7 @@ func (s *desktop) renderDAGEmptyCanvasCard(c *ui.Context, p palette, zh, reduceM
 	prog, vis := d.emptyStateAnim.eval(
 		c,
 		wantOpen,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		s.themeWave.active || p.Transition.Duration < 0,
 	)
@@ -1446,34 +1445,11 @@ func (s *desktop) renderDAGModeSwitch(c *ui.Context, p palette, zh bool) {
 		Height(segH+5).Padding(2.5, padX).Gap(segGap).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).
 		Background(bg).Border(1, border)
 
-	seeded := ui.Local(track, "dag-dsl-seeded", func() bool { return false })
-	var thumbPos float32
-	if reduceMotion || p.Transition.Duration < 0 || s.themeWave.active {
-		*seeded = true
-		thumbPos = track.Jump("dag-dsl-pos", targetPos)
-	} else {
-		if !*seeded {
-			*seeded = true
-			track.Jump("dag-dsl-pos", d.lastDSLThumbPos)
-		}
-		thumbPos = clampF32(track.AnimateTo("dag-dsl-pos", targetPos, ui.Animation{
-			Duration: pr3MotionDur,
-			Ease:     motion.SoftEase,
-		}), 0, 1)
-	}
-	d.lastDSLThumbPos = thumbPos
+	d.lastDSLThumbPos = animateLiquidSegmentThumb(track, p, "dag-dsl-pos", targetPos,
+		liquidSegmentGeom{SegW: segW, SegH: segH, Gap: segGap, PadX: padX, Stretch: 0.14, Squeeze: 0.06},
+		reduceMotion || p.Transition.Duration < 0 || s.themeWave.active, &d.lastDSLThumbPos)
 
-	track.Draw(func(pt *ui.Painter, r ui.Rect) {
-		mid := 4 * thumbPos * (1 - thumbPos)
-		stretchW := segW * 0.14 * mid
-		squeezeH := segH * 0.06 * mid
-		h := segH - squeezeH
-		x := r.X + padX + thumbPos*(segW+segGap) - stretchW*0.5
-		y := r.Y + (r.H-h)*0.5
-		paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: segW + stretchW, H: h}, h*0.5, p, 1)
-	})
-
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	motionTr := uiMotionTransition(p, reduceMotion)
 	opts := []struct {
 		dsl   bool
 		key   string
@@ -1493,7 +1469,7 @@ func (s *desktop) renderDAGModeSwitch(c *ui.Context, p palette, zh bool) {
 			active := d.dslMode == opt.dsl
 			btn := ui.ButtonBase(c.Key("dag-view-mode-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
 				Width(segW).Height(segH).Gap(4).Radius(radiusPill).Center().
-				Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(pr3Tr)
+				Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(motionTr)
 			fg := p.TextMuted
 			fw := 520
 			if active {
@@ -1541,7 +1517,7 @@ func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, redu
 	editProg, editVis := d.toolbarEditAnim.eval(
 		c,
 		hasActiveWorkflow,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		s.themeWave.active || p.Transition.Duration < 0,
 	)
@@ -1561,7 +1537,7 @@ func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, redu
 		}
 		addBtn := ui.ButtonBase(c.Key("dag-add-node-btn")).Label(addLbl).
 			Height(26).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-			Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3ElementTransition(p, reduceMotion))
+			Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(uiMotionTransition(p, reduceMotion))
 		if addBtn.Hovered() || d.addMenuOpen {
 			addBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.5))
 		}
@@ -1615,7 +1591,7 @@ func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, redu
 					vis := resolveDAGKindVisual(np.Category, p)
 					row := ui.ButtonBase(c.Key(key)).Label(np.Name).
 						FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-						Cursor(ui.CursorPointer).Transition(pr3ElementTransition(p, reduceMotion))
+						Cursor(ui.CursorPointer).Transition(uiMotionTransition(p, reduceMotion))
 					if row.Hovered() {
 						row.Background(p.SurfaceHover)
 					}
@@ -1741,7 +1717,7 @@ func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, redu
 				}
 				saveBtn := ui.ButtonBase(c.Key("dag-save-tpl")).Label(saveLbl).
 					Height(25).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-					Cursor(ui.CursorPointer).Transition(pr3ElementTransition(p, reduceMotion))
+					Cursor(ui.CursorPointer).Transition(uiMotionTransition(p, reduceMotion))
 				if d.dirty {
 					saveBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
 				} else {
@@ -1790,7 +1766,7 @@ func (s *desktop) renderDAGFloatingBottomControls(c *ui.Context, p palette, zh, 
 				lockTip = "允许拖拽（点击锁定）"
 			}
 		}
-		pr3Tr := pr3ElementTransition(p, reduceMotion)
+		motionTr := uiMotionTransition(p, reduceMotion)
 		s.ghGhostIconBtn(c, p, "dag-ctrl-fit", fitTip, kubai.LocateFixed(), false, false).
 			OnClick(func() { s.triggerFitAndCenterDAGCanvas(d.lastCanvasRect) })
 
@@ -1815,7 +1791,7 @@ func (s *desktop) renderDAGFloatingBottomControls(c *ui.Context, p palette, zh, 
 
 		pctLbl := fmt.Sprintf("%d%%", int(math.Round(float64(d.scale*100))))
 		pctBtn := ui.ButtonBase(c.Key("dag-ctrl-zoom-pct")).Label("Reset zoom to 100%").
-			Height(24).MinWidth(42).Padding(0, 5).Radius(6).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+			Height(24).MinWidth(42).Padding(0, 5).Radius(6).Center().Cursor(ui.CursorPointer).Transition(motionTr)
 		if pctBtn.Hovered() {
 			pctBtn.Background(p.SurfaceHover)
 		}
@@ -1995,13 +1971,13 @@ func (s *desktop) stepDAGCanvasAnims(c *ui.Context, p palette) (layoutProg, mast
 			c.AnimationFrame()
 		} else {
 			elapsed := now.Sub(d.camAnim.startedAt)
-			if elapsed >= pr3MotionDur {
+			if elapsed >= uiMotionDur {
 				d.panX = d.camAnim.toPanX
 				d.panY = d.camAnim.toPanY
 				d.scale = d.camAnim.toScale
 				d.camAnim = dagCameraAnim{}
 			} else {
-				t := clamp01(float32(elapsed) / float32(pr3MotionDur))
+				t := clamp01(float32(elapsed) / float32(uiMotionDur))
 				inv := 1 - t
 				eased := 1 - inv*inv*inv
 				d.panX = d.camAnim.fromPanX + (d.camAnim.toPanX-d.camAnim.fromPanX)*eased
@@ -2025,11 +2001,11 @@ func (s *desktop) stepDAGCanvasAnims(c *ui.Context, p palette) (layoutProg, mast
 			c.AnimationFrame()
 		} else {
 			elapsed := now.Sub(d.layoutAnim.startedAt)
-			if elapsed >= pr3MotionDur {
+			if elapsed >= uiMotionDur {
 				d.layoutAnim = dagLayoutAnim{}
 				layoutProg = 1
 			} else {
-				t := clamp01(float32(elapsed) / float32(pr3MotionDur))
+				t := clamp01(float32(elapsed) / float32(uiMotionDur))
 				inv := 1 - t
 				layoutProg = 1 - inv*inv*inv
 				c.AnimationFrame()
@@ -2039,7 +2015,7 @@ func (s *desktop) stepDAGCanvasAnims(c *ui.Context, p palette) (layoutProg, mast
 
 	// 3. 200ms Master Controller card entrance on live run attach.
 	_, _, hasMaster := s.dagMasterCardSpec()
-	masterProg, _ = d.masterCardAnim.eval(c, hasMaster, pr3MotionDur, reduceMotion, s.themeWave.active || p.Transition.Duration < 0)
+	masterProg, _ = d.masterCardAnim.eval(c, hasMaster, uiMotionDur, reduceMotion, s.themeWave.active || p.Transition.Duration < 0)
 	return layoutProg, masterProg
 }
 
@@ -3307,7 +3283,7 @@ func dagRunnerDisplayShort(runner string) string {
 
 func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMotion bool, selNodeID string, selEdgeIdx int, panelW, panelProg float32) {
 	d := &s.workbench.dag
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	motionTr := uiMotionTransition(p, reduceMotion)
 
 	contentKey := "none"
 	contentOrder := 0
@@ -3322,7 +3298,7 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 		contentOrder = 2
 	}
 	bypassContent := s.themeWave.active || p.Transition.Duration < 0 || d.inspectorAnim.active
-	contentProg, contentDir, _ := d.inspectorContentAnim.eval(c, contentKey, contentOrder, pr3MotionDur, reduceMotion, bypassContent)
+	contentProg, contentDir, _ := d.inspectorContentAnim.eval(c, contentKey, contentOrder, uiMotionDur, reduceMotion, bypassContent)
 
 	panel := ui.Column(c.Key("dag-inspector-panel")).Width(panelW).MinWidth(0).FillHeight().MinHeight(0).Shrink(0).Clip().
 		Background(p.PanelOpaque).BorderWidth(0, 0, 0, 1).BorderColor(p.Border)
@@ -3361,7 +3337,7 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 					}
 					ui.Icon(c, kubai.Link2()).FontSize(13.5).TextColor(p.Warning).Shrink(0)
 					ui.Text(c, hdr).FontSize(13).FontWeight(640).TextColor(p.Text).Grow(1).SingleLine()
-					cls := ui.ButtonBase(c.Key("dag-edge-insp-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+					cls := ui.ButtonBase(c.Key("dag-edge-insp-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer).Transition(motionTr)
 					if cls.Hovered() {
 						cls.Background(p.SurfaceHover)
 					}
@@ -3400,7 +3376,7 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 									port := op
 									active := edge.FromPort == port
 									btn := ui.ButtonBase(c.Key("dag-edge-port-" + port)).Label(port).
-										Height(24).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+										Height(24).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer).Transition(motionTr)
 									if active {
 										btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
 									} else {
@@ -3520,7 +3496,7 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 					hdr = "节点实例配置"
 				}
 				ui.Text(c, hdr).FontSize(13).FontWeight(640).TextColor(p.Text).Grow(1).SingleLine()
-				cls := ui.ButtonBase(c.Key("dag-node-insp-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+				cls := ui.ButtonBase(c.Key("dag-node-insp-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer).Transition(motionTr)
 				if cls.Hovered() {
 					cls.Background(p.SurfaceHover)
 				}
@@ -3544,7 +3520,7 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 							edLbl = "编辑原型 →"
 						}
 						eb := ui.ButtonBase(c.Key("dag-insp-jump-plugin")).Label(edLbl).
-							Height(21).Padding(0, 7).Radius(5.5).Center().Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
+							Height(21).Padding(0, 7).Radius(5.5).Center().Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(motionTr)
 						eb.Children(func() {
 							ui.Text(c, edLbl).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
 						}).OnClick(func() {
@@ -3666,7 +3642,7 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 				})
 
 				// Agent model / effort pins (empty = runtime default) and node identity extra.
-				if dagRunnerIsAgent(node.Runner, node.Kind) {
+				if tern.RunnerCategory(node.Runner, node.Kind) == "agent" {
 					mLbl, eLbl := "Model (empty = runtime default)", "Effort (low/medium/high/xhigh/max)"
 					if zh {
 						mLbl, eLbl = "模型（留空 = 运行时默认）", "推理强度 (low/medium/high/xhigh/max)"
@@ -3860,7 +3836,7 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 
 			delBtn := ui.ButtonBase(c.Key("dag-insp-del")).Label("Delete").
 				Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).
-				Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.32)).Transition(pr3Tr)
+				Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.32)).Transition(motionTr)
 			if delBtn.Hovered() {
 				delBtn.Background(p.Danger.Alpha(0.24))
 			}
@@ -3890,17 +3866,6 @@ func dagFieldBox(c *ui.Context, p palette, key, label string, val *string, mono 
 			}
 		})
 	})
-}
-
-func dagRunnerIsAgent(runner, kind string) bool {
-	switch strings.ToLower(strings.TrimSpace(runner)) {
-	case "claude", "codex", "agy", "pi", "dim":
-		return true
-	case "":
-		k := strings.ToLower(strings.TrimSpace(kind))
-		return k == "agent" || k == "trigger" || k == "verification"
-	}
-	return false
 }
 
 // formatDAGNodeExtra renders node extra metadata as sorted "key=value, …" text.

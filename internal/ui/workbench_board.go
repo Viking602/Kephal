@@ -589,11 +589,11 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 	dagBadgeProg, dagBadgeVis := s.workbench.dagNavBadgeAnim.eval(
 		c,
 		dagBadgeCount > 0,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		s.themeWave.active || p.Transition.Duration < 0,
 	)
-	navTr := pr3ElementTransition(p, reduceMotion)
+	navTr := uiMotionTransition(p, reduceMotion)
 
 	// Classic Codex App top nav list: calm, flat, full-width borderless macOS rows
 	// (34px height, 13.5px legible text, 15.5px line icons, zero heavy outer boxes).
